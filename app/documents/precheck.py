@@ -4,15 +4,18 @@
 # @File    : precheck.py
 """上传同步预检、魔数与容器壳套图识别、CMap 乱码探针及标签规格差异否决器。"""
 
-import io
 import re
 import struct
 import xml.etree.ElementTree as ET
 import zipfile
+import zlib
 from typing import Any
 
 from app.core.custom_exception import CustomException
 from app.documents.decoders import (
+    DEFAULT_MAX_ZIP_COMPRESSION_RATIO,
+    DEFAULT_MAX_ZIP_ENTRIES,
+    DEFAULT_MAX_ZIP_UNCOMPRESSED_BYTES,
     DocumentFormat,
     count_tiff_pages,
     decode_doc,
@@ -23,7 +26,9 @@ from app.documents.decoders import (
     decode_xls,
     decode_xlsb,
     detect_document_format,
+    is_encrypted_ooxml_ole2,
     sample_pdf_pages,
+    validate_zip_archive_bounded,
 )
 
 _IMAGE_FORMATS: frozenset[DocumentFormat] = frozenset(
@@ -68,8 +73,86 @@ _SCAN_PAGE_MARKERS: tuple[bytes, ...] = (
 )
 _CID_PATTERN = re.compile(r"\(cid:\d+\)")
 
+_SPEC_ASCII_UNITS: tuple[str, ...] = (
+    "mva",
+    "kva",
+    "mpa",
+    "kpa",
+    "ghz",
+    "mhz",
+    "khz",
+    "kwh",
+    "mwh",
+    "mah",
+    "rpm",
+    "bar",
+    "tb",
+    "gb",
+    "mb",
+    "kb",
+    "gw",
+    "mw",
+    "kw",
+    "kv",
+    "mv",
+    "ka",
+    "ma",
+    "pa",
+    "km",
+    "mm",
+    "cm",
+    "μm",
+    "µm",
+    "um",
+    "nm",
+    "hz",
+    "°c",
+    "db",
+    "kg",
+    "mg",
+    "ml",
+    "ms",
+    "μs",
+    "µs",
+    "us",
+    "ns",
+    "wh",
+    "va",
+    "ah",
+    "w",
+    "v",
+    "a",
+    "m",
+    "g",
+    "l",
+    "s",
+)
+_SPEC_NON_ASCII_UNITS: tuple[str, ...] = (
+    "摄氏度",
+    "千伏",
+    "兆瓦",
+    "千瓦",
+    "兆帕",
+    "千帕",
+    "毫米",
+    "厘米",
+    "千米",
+    "微米",
+    "纳米",
+    "千克",
+    "毫克",
+    "毫升",
+    "毫秒",
+    "米",
+    "℃",
+    "%",
+)
 _SPEC_UNIT_PATTERN = re.compile(
-    r"(?P<num>\d+(?:\.\d+)?)\s*(?P<unit>tb|gb|mb|kb|ms|s|mm|cm|m|kg|g|℃|°c|%|hz|ghz|mhz|w|kw|v|a|l|ml)",
+    r"(?P<num>\d+(?:\.\d+)?)\s*(?P<unit>(?:"
+    + "|".join(re.escape(unit) for unit in _SPEC_ASCII_UNITS)
+    + r")(?![A-Za-z])|"
+    + "|".join(re.escape(unit) for unit in _SPEC_NON_ASCII_UNITS)
+    + r")",
     re.IGNORECASE,
 )
 _VERSION_OR_UNIT_PATTERN = re.compile(
@@ -89,21 +172,23 @@ _ANTONYM_PAIRS: tuple[tuple[str, str], ...] = (
 )
 
 
-def _validate_zip_container(raw_bytes: bytes) -> None:
-    """校验 ZIP 容器完整性并拦截路径穿越攻击。"""
+def _validate_zip_container(
+    raw_bytes: bytes,
+    *,
+    max_uncompressed_bytes: int = DEFAULT_MAX_ZIP_UNCOMPRESSED_BYTES,
+    max_compression_ratio: float = DEFAULT_MAX_ZIP_COMPRESSION_RATIO,
+    max_entries: int = DEFAULT_MAX_ZIP_ENTRIES,
+) -> None:
+    """校验 ZIP 容器完整性、路径穿越、加密条目及流式有界解压上限。"""
     try:
-        with zipfile.ZipFile(io.BytesIO(raw_bytes)) as archive:
-            for member_name in archive.namelist():
-                normalized = member_name.replace("\\", "/")
-                parts = normalized.split("/")
-                has_drive_prefix = bool(parts and ":" in parts[0])
-                if normalized.startswith("/") or ".." in parts or has_drive_prefix:
-                    raise CustomException(
-                        status_code=422,
-                        detail=f"ERR_ZIP_SLIP: 检测到非法压缩包路径穿越条目 {member_name}",
-                        custom_code=42203,
-                    )
-    except zipfile.BadZipFile as exc:
+        validate_zip_archive_bounded(
+            raw_bytes,
+            max_uncompressed_bytes=max_uncompressed_bytes,
+            max_compression_ratio=max_compression_ratio,
+            max_entries=max_entries,
+            check_zip_slip=True,
+        )
+    except (zipfile.BadZipFile, zlib.error) as exc:
         raise CustomException(
             status_code=422,
             detail="ERR_BAD_ZIP: 压缩包或 Office/OFD 文件损坏，无法解压",
@@ -211,6 +296,10 @@ def precheck_upload(
     vision_providers: list[str],
     vision_policy: str = "strict",
     filename: str = "",
+    *,
+    max_zip_uncompressed_bytes: int = DEFAULT_MAX_ZIP_UNCOMPRESSED_BYTES,
+    max_zip_compression_ratio: float = DEFAULT_MAX_ZIP_COMPRESSION_RATIO,
+    max_zip_entries: int = DEFAULT_MAX_ZIP_ENTRIES,
 ) -> list[dict[str, Any]]:
     """执行上传入口同步预检（空文件、超限、魔数与容器安全、加密、纯扫描件、壳套图与混合扫描页）。
 
@@ -221,12 +310,15 @@ def precheck_upload(
         vision_providers: 当前可用的外部视觉解析提供方列表。
         vision_policy: 混合扫描页策略（``strict`` 或 ``allow_partial``）。
         filename: 可选原始文件名，用于辅助格式识别。
+        max_zip_uncompressed_bytes: ZIP 容器允许的累计最大解压字节数（默认 50MB）。
+        max_zip_compression_ratio: ZIP 单条目允许的最大压缩比（默认 100.0）。
+        max_zip_entries: ZIP 容器允许的最大条目数（默认 2000）。
 
     Returns:
         非阻断性告警列表（例如 ``allow_partial`` 策略下的扫描页跳过告警）。
 
     Raises:
-        CustomException: 当文件为空、超限、加密、损坏、缺少视觉服务或存在 Zip Slip 时抛出。
+        CustomException: 当文件为空、超限、加密、损坏、缺少视觉服务或存在 Zip Slip / Zip 炸弹时抛出。
     """
     if not raw_bytes:
         raise CustomException(
@@ -240,6 +332,13 @@ def precheck_upload(
             status_code=413,
             detail=f"上传文件大小 {len(raw_bytes)} 字节超出上限 {max_upload_bytes} 字节",
             custom_code=41301,
+        )
+
+    if is_encrypted_ooxml_ole2(raw_bytes):
+        raise CustomException(
+            status_code=422,
+            detail="ERR_DOC_ENCRYPTED: 检测到密码加密的 OOXML OLE2 容器文档，请先解除密码保护",
+            custom_code=42202,
         )
 
     normalized_mime = mime_type.lower().strip()
@@ -301,7 +400,12 @@ def precheck_upload(
         return warnings
 
     if doc_format in _ZIP_CONTAINER_FORMATS:
-        _validate_zip_container(raw_bytes)
+        _validate_zip_container(
+            raw_bytes,
+            max_uncompressed_bytes=max_zip_uncompressed_bytes,
+            max_compression_ratio=max_zip_compression_ratio,
+            max_entries=max_zip_entries,
+        )
         if doc_format == DocumentFormat.XLSB:
             _check_xlsb_container(raw_bytes)
         elif doc_format in _SHELL_SCAN_FORMATS:

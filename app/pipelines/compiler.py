@@ -106,26 +106,125 @@ def _check_port_compatibility(
     node_id: str,
     spec: OperatorSpec,
     actual_types: list[str],
+    *,
+    context_label: str = "",
 ) -> None:
     """校验上游输出端口类型与当前算子输入契约是否兼容。"""
     expected_types = spec.input_types
-    if not expected_types or "any" in expected_types:
+    if not expected_types:
         return
 
-    if len(expected_types) == 1:
+    if "any" in expected_types:
+        if actual_types:
+            return
+    elif len(expected_types) == 1:
         expected = expected_types[0]
-        if all(actual == expected for actual in actual_types):
+        if actual_types and all(actual == expected for actual in actual_types):
             return
     elif len(actual_types) == len(expected_types) and all(
         expected == "any" or actual == expected for actual, expected in zip(actual_types, expected_types, strict=True)
     ):
         return
 
+    prefix = f"{context_label}: " if context_label else ""
     raise CustomException(
         status_code=400,
-        detail=f"节点 {node_id}({spec.op_id}) 输入端口类型不兼容: 期望 {list(expected_types)}，实际 {actual_types}",
+        detail=f"{prefix}节点 {node_id}({spec.op_id}) 输入端口类型不兼容: 期望 {list(expected_types)}，实际 {actual_types}",
         custom_code=40025,
     )
+
+
+def _validate_fallback_graph(nodes: dict[str, CompiledNode]) -> None:
+    """独立校验 on_unavailable 降级目标存在性与降级边无环性。"""
+    fallback_targets: dict[str, str] = {}
+    for node_id, node in nodes.items():
+        if not isinstance(node.on_unavailable, dict):
+            continue
+        fallback_target = node.on_unavailable["use"]
+        if fallback_target == node_id:
+            raise CustomException(
+                status_code=400,
+                detail=f"节点 {node_id} 的降级目标不能指向自身",
+                custom_code=40028,
+            )
+        if fallback_target != "input" and fallback_target not in nodes:
+            raise CustomException(
+                status_code=400,
+                detail=f"节点 {node_id} 的降级目标不存在: {fallback_target}",
+                custom_code=40028,
+            )
+        fallback_targets[node_id] = fallback_target
+
+    for start_id in fallback_targets:
+        visited: set[str] = {start_id}
+        current = fallback_targets[start_id]
+        while current in fallback_targets:
+            if current in visited:
+                raise CustomException(
+                    status_code=400,
+                    detail=f"流水线降级链存在循环依赖: {start_id} -> {current}",
+                    custom_code=40027,
+                )
+            visited.add(current)
+            current = fallback_targets[current]
+
+
+def _validate_fallback_port_compatibility(
+    nodes: dict[str, CompiledNode],
+    node_specs: dict[str, OperatorSpec],
+    input_type: str,
+    output_key: str,
+) -> None:
+    """校验所有 on_unavailable: {use: target} 降级目标输出类型与下游消费端口兼容。"""
+    downstream_map: dict[str, list[str]] = {node_id: [] for node_id in nodes}
+    fallback_consumers: dict[str, list[str]] = {node_id: [] for node_id in nodes}
+    for node_id, node in nodes.items():
+        for src in node.upstream_ids:
+            if src != "input" and src in downstream_map:
+                downstream_map[src].append(node_id)
+        if isinstance(node.on_unavailable, dict):
+            target = node.on_unavailable["use"]
+            if target != "input" and target in fallback_consumers:
+                fallback_consumers[target].append(node_id)
+
+    def _collect_effective_consumers(primary_id: str) -> list[tuple[str, str]]:
+        """收集直接或经由降级链消费该节点的 (下游节点ID, 被替换上游ID) 列表。"""
+        consumers: list[tuple[str, str]] = []
+        visited: set[str] = set()
+        stack: list[str] = [primary_id]
+        while stack:
+            cur = stack.pop()
+            if cur in visited:
+                continue
+            visited.add(cur)
+            consumers.extend((consumer_id, cur) for consumer_id in downstream_map.get(cur, ()))
+            stack.extend(fallback_consumers.get(cur, ()))
+        return consumers
+
+    for node_id, node in nodes.items():
+        if not isinstance(node.on_unavailable, dict):
+            continue
+        fallback_target = node.on_unavailable["use"]
+        fallback_type = input_type if fallback_target == "input" else nodes[fallback_target].output_type
+
+        for consumer_id, replaced_src in _collect_effective_consumers(node_id):
+            consumer = nodes[consumer_id]
+            substituted_types = [
+                fallback_type if src == replaced_src else (input_type if src == "input" else nodes[src].output_type) for src in consumer.upstream_ids
+            ]
+            _check_port_compatibility(
+                consumer_id,
+                node_specs[consumer_id],
+                substituted_types,
+                context_label=f"节点 {node_id} 降级目标 {fallback_target}({fallback_type}) 与下游不兼容",
+            )
+
+        if node_id == output_key and node.output_type != "any" and fallback_type != "any" and fallback_type != node.output_type:
+            raise CustomException(
+                status_code=400,
+                detail=(f"出口节点 {node_id}({node.op}) 的降级目标 {fallback_target} 输出类型 {fallback_type} 与主输出类型 {node.output_type} 不兼容"),
+                custom_code=40025,
+            )
 
 
 def _compute_topological_layers(nodes: dict[str, CompiledNode]) -> tuple[tuple[str, ...], ...]:
@@ -185,9 +284,7 @@ def _validate_dag_connectivity(nodes: dict[str, CompiledNode], output_node_id: s
                 reverse_adj[node_id].add(src)
         if isinstance(node.on_unavailable, dict):
             fallback_target = node.on_unavailable["use"]
-            forward_adj[fallback_target].add(node_id)
             if fallback_target != "input":
-                forward_adj[node_id].add(fallback_target)
                 reverse_adj[node_id].add(fallback_target)
 
     # 1. 从入口 "input" 出发执行前向 BFS，拦截孤立不可达节点
@@ -344,7 +441,14 @@ def compile_pipeline(
                 custom_code=40018,
             )
 
-        upstream_ids = _parse_upstream_ids(node_id, raw_node.get("from"))
+        raw_from = raw_node.get("from")
+        if raw_from is None and spec.input_types:
+            raise CustomException(
+                status_code=400,
+                detail=f"节点 {node_id}({op_id}) 缺少必填的 from 上游声明，需要输入端口 {list(spec.input_types)}",
+                custom_code=40025,
+            )
+        upstream_ids = _parse_upstream_ids(node_id, raw_from)
 
         raw_params = raw_node.get("with")
         if raw_params is not None and not isinstance(raw_params, dict):
@@ -370,6 +474,18 @@ def compile_pipeline(
             timeout_ms = raw_timeout
 
         on_unavailable = _parse_on_unavailable(node_id, raw_node.get("on_unavailable"))
+        is_fail_closed = bool(
+            getattr(spec, "fail_closed", False)
+            or spec.default_params.get("fail_closed", False)
+            or merged_params.get("fail_closed", False)
+            or raw_node.get("fail_closed", False),
+        )
+        if is_fail_closed and on_unavailable is not None:
+            raise CustomException(
+                status_code=400,
+                detail=f"节点 {node_id}({op_id}) 为 fail_closed 算子，禁止配置 on_unavailable 降级策略",
+                custom_code=40025,
+            )
 
         compiled_nodes[node_id] = CompiledNode(
             node_id=node_id,
@@ -383,12 +499,14 @@ def compile_pipeline(
         node_specs[node_id] = spec
         ordered_node_ids.append(node_id)
 
+    cleaned_input_type = input_type.strip()
+    node_actual_types: dict[str, list[str]] = {}
     for node_id in ordered_node_ids:
         node = compiled_nodes[node_id]
         actual_types: list[str] = []
         for src in node.upstream_ids:
             if src == "input":
-                actual_types.append(input_type.strip())
+                actual_types.append(cleaned_input_type)
                 continue
             upstream_node = compiled_nodes.get(src)
             if upstream_node is None:
@@ -398,24 +516,9 @@ def compile_pipeline(
                     custom_code=40025,
                 )
             actual_types.append(upstream_node.output_type)
+        node_actual_types[node_id] = actual_types
 
-        if actual_types:
-            _check_port_compatibility(node_id, node_specs[node_id], actual_types)
-
-        if isinstance(node.on_unavailable, dict):
-            fallback_target = node.on_unavailable["use"]
-            if fallback_target == node_id:
-                raise CustomException(
-                    status_code=400,
-                    detail=f"节点 {node_id} 的降级目标不能指向自身",
-                    custom_code=40028,
-                )
-            if fallback_target != "input" and fallback_target not in compiled_nodes:
-                raise CustomException(
-                    status_code=400,
-                    detail=f"节点 {node_id} 的降级目标不存在: {fallback_target}",
-                    custom_code=40028,
-                )
+    _validate_fallback_graph(compiled_nodes)
 
     output_key = output_node_id.strip()
     if output_key not in compiled_nodes:
@@ -427,6 +530,11 @@ def compile_pipeline(
 
     layers = _compute_topological_layers(compiled_nodes)
     _validate_dag_connectivity(compiled_nodes, output_key)
+
+    for node_id in ordered_node_ids:
+        _check_port_compatibility(node_id, node_specs[node_id], node_actual_types[node_id])
+
+    _validate_fallback_port_compatibility(compiled_nodes, node_specs, cleaned_input_type, output_key)
 
     normalized_nodes: list[dict[str, Any]] = []
     for node_id in ordered_node_ids:

@@ -93,30 +93,39 @@ async def ensure_default_binding(
         )
     ).scalar_one_or_none()
 
-    if default_release is None:
-        default_release = await register_immutable_release(
+    try:
+        if default_release is None:
+            default_release = await register_immutable_release(
+                db,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                release_code=DEFAULT_RELEASE_CODE,
+                release_version=1,
+                compiled_digest=_compute_definition_digest(DEFAULT_RELEASE_DEFINITION),
+                definition_json=DEFAULT_RELEASE_DEFINITION,
+                index_contract_json=dict(DEFAULT_RELEASE_DEFINITION.get("index_contract", {})),
+                dependency_lock_json={
+                    "operator_pack": "builtin@1.0.0",
+                },
+                creator="system",
+                auto_commit=False,
+            )
+
+        new_binding = await switch_binding_cas(
             db,
             tenant_id=tenant_id,
             kb_id=kb_id,
-            release_code=DEFAULT_RELEASE_CODE,
-            release_version=1,
-            compiled_digest=_compute_definition_digest(DEFAULT_RELEASE_DEFINITION),
-            definition_json=DEFAULT_RELEASE_DEFINITION,
-            index_contract_json=dict(DEFAULT_RELEASE_DEFINITION.get("index_contract", {})),
-            dependency_lock_json={
-                "operator_pack": "builtin@1.0.0",
-            },
-            creator="system",
+            target_release_code=default_release.release_code,
+            target_generation=1,
+            expected_revision=None,
+            auto_commit=False,
         )
-
-    new_binding = await switch_binding_cas(
-        db,
-        tenant_id=tenant_id,
-        kb_id=kb_id,
-        target_release_code=default_release.release_code,
-        target_generation=1,
-        expected_revision=None,
-    )
+        await db.commit()
+    except Exception:
+        await db.rollback()
+        raise
+    await db.refresh(new_binding)
+    await db.refresh(default_release)
     return (new_binding, default_release)
 
 
@@ -212,28 +221,38 @@ async def publish_kb_release(
     if resolved_expected_revision is None and existing_binding is not None:
         resolved_expected_revision = int(existing_binding.revision)
 
-    release = await register_immutable_release(
-        db,
-        tenant_id=tenant_id,
-        kb_id=kb_id,
-        release_code=release_code,
-        release_version=next_version,
-        compiled_digest=compiled_digest,
-        definition_json=definition,
-        index_contract_json=dict(definition.get("index_contract", {})),
-        dependency_lock_json={
-            "operator_pack": "builtin@1.0.0",
-        },
-        creator=creator,
-    )
-    binding = await switch_binding_cas(
-        db,
-        tenant_id=tenant_id,
-        kb_id=kb_id,
-        target_release_code=release.release_code,
-        target_generation=None,
-        expected_revision=resolved_expected_revision,
-    )
+    try:
+        release = await register_immutable_release(
+            db,
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            release_code=release_code,
+            release_version=next_version,
+            compiled_digest=compiled_digest,
+            definition_json=definition,
+            index_contract_json=dict(definition.get("index_contract", {})),
+            dependency_lock_json={
+                "operator_pack": "builtin@1.0.0",
+            },
+            creator=creator,
+            auto_commit=False,
+        )
+        binding = await switch_binding_cas(
+            db,
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            target_release_code=release.release_code,
+            target_generation=None,
+            expected_revision=resolved_expected_revision,
+            auto_commit=False,
+        )
+        await db.commit()
+    except Exception:
+        await db.rollback()
+        raise
+
+    await db.refresh(release)
+    await db.refresh(binding)
     return {
         "tenant_id": tenant_id,
         "kb_id": kb_id,

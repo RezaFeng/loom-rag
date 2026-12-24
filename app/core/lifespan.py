@@ -133,9 +133,17 @@ async def _shutdown_rustfs(app: FastAPI) -> None:
         logger.exception(">>> RustFS 客户端关闭失败")
 
 
-def _init_model_gateway(config: BaseConfig) -> ModelGatewayClient:
-    """初始化共享模型网关 HTTP 客户端。"""
-    client = ModelGatewayClient.from_settings(config)
+def _init_model_gateway(
+    config: BaseConfig,
+    qos_governor: QoSGovernor | None = None,
+) -> ModelGatewayClient:
+    """初始化共享模型网关 HTTP 客户端并接入全局 QoS 治理器。"""
+    try:
+        client = ModelGatewayClient.from_settings(config, qos_governor=qos_governor)
+    except TypeError:
+        client = ModelGatewayClient.from_settings(config)
+        if qos_governor is not None and hasattr(client, "qos_governor"):
+            client.qos_governor = qos_governor
     logger.info(">>> 模型网关客户端初始化完成")
     return client
 
@@ -165,12 +173,14 @@ def _init_vision_registry(
     config: BaseConfig,
     model_gateway: ModelGatewayClient | None,
     rustfs_client: RustFSClient | None,
+    qos_governor: QoSGovernor | None = None,
 ) -> VisionProviderRegistry:
-    """初始化可插拔视觉解析提供方注册中心与页面缓存。"""
+    """初始化可插拔视觉解析提供方注册中心、QoS 治理器与页面缓存。"""
     registry = VisionProviderRegistry.from_settings(
         config,
         gateway=model_gateway,
         storage=rustfs_client,
+        qos_governor=qos_governor,
     )
     logger.info(f">>> 视觉提供方注册中心初始化完成: state={registry.state.value}")
     return registry
@@ -311,14 +321,15 @@ async def startup_event(app: FastAPI) -> None:
         cleanups.append(lambda: _shutdown_rustfs(app))
         app.state.rustfs_client = await _init_rustfs(config)
 
-        # 6. 共享模型网关、视觉注册中心与 QoS 治理器
+        # 6. QoS 治理器、共享模型网关与视觉注册中心
         cleanups.append(lambda: _shutdown_model_gateway(app))
-        app.state.model_gateway = _init_model_gateway(config)
         app.state.qos_governor = _init_qos_governor(config, redis_client)
+        app.state.model_gateway = _init_model_gateway(config, app.state.qos_governor)
         app.state.vision_registry = _init_vision_registry(
             config,
             app.state.model_gateway,
             app.state.rustfs_client,
+            app.state.qos_governor,
         )
 
         app.state.component_health = _build_component_health(config)

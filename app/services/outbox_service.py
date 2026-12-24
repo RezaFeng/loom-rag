@@ -2,7 +2,7 @@
 # @Time    : 2026-12-24 17:08:00
 # @Author  : yangyuexiong
 # @File    : outbox_service.py
-"""多实例事务发件箱（Outbox）幂等入队、租约认领与位掩码确认服务。"""
+"""多实例事务发件箱（Outbox）幂等入队、租约认领、局部重试死信保护与蓝绿提升服务。"""
 
 import re
 from datetime import timedelta
@@ -14,14 +14,20 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import BaseConfig, get_config
 from app.core.custom_exception import CustomException
-from app.core.enums import OutboxEventType
+from app.core.enums import DocumentLifecycleStatus, OutboxEventType
 from app.integrations.opensearch import BulkClassification, OpenSearchGateway, classify_bulk_items
 from app.models.base import shanghai_now
-from app.models.document import KbDocChunk
+from app.models.document import KbDocChunk, KbDocument
 from app.models.outbox import KbOutboxEvent
 from app.retrieval.index_backend import HybridChunkIndexStore, chunk_index_store, chunk_record_from_orm
+from app.utils.uuid_tools import deterministic_uuid5
 
 _INDEX_SEGMENT_SANITIZE_PATTERN = re.compile(r"[^a-z0-9_-]+")
+
+MAX_OUTBOX_RETRIES = 5
+OUTBOX_STATUS_FAILED = "FAILED"
+OUTBOX_STATUS_RETRYING = "RETRYING"
+OUTBOX_STATUS_COMPLETED = "COMPLETED"
 
 
 def _build_opensearch_index_name(tenant_id: str, kb_id: str) -> str:
@@ -39,6 +45,21 @@ def is_outbox_target_completed(done_mask: int, target_mask: int) -> bool:
 def has_outbox_target_bit(target_mask: int, target_bit: int) -> bool:
     """按位判定指定目标位掩码是否命中事件的目标位集合。"""
     return target_bit > 0 and (target_mask & target_bit) != 0
+
+
+def _merge_unique_ids(existing: Any, incoming: list[str]) -> list[str]:
+    """按原序去重合并切块 ID 列表。"""
+    merged: list[str] = []
+    if isinstance(existing, list):
+        for item in existing:
+            text = str(item).strip()
+            if text and text not in merged:
+                merged.append(text)
+    for item in incoming:
+        text = str(item).strip()
+        if text and text not in merged:
+            merged.append(text)
+    return merged
 
 
 async def enqueue_outbox_event(
@@ -95,7 +116,7 @@ async def enqueue_outbox_event(
         build_uid=build_uid,
         dedup_key=dedup_key,
         event_type=event_type.value,
-        payload_json=payload,
+        payload_json=dict(payload),
         target_mask=target_mask,
         done_mask=0,
         locked_until=None,
@@ -114,31 +135,41 @@ async def claim_pending_outbox_batch(
     *,
     batch_size: int = 50,
     lease_seconds: int = 30,
+    max_retries: int = MAX_OUTBOX_RETRIES,
 ) -> list[KbOutboxEvent]:
-    """按租约机制批量认领待消费或租约过期的发件箱事件。
+    """按租约机制批量认领待消费或租约过期的发件箱事件，自动跳过终态死信事件。
 
     Args:
         db: 异步数据库会话。
         batch_size: 单批次最大认领条数。
         lease_seconds: 租约锁定时长（秒）。
+        max_retries: 允许的最大失败重试次数上限，达到后视为死信不再认领。
 
     Returns:
         本次成功认领并写入租约截止时间的 KbOutboxEvent 列表。
 
     Raises:
-        ValueError: 当 batch_size 或 lease_seconds 小于 1 时抛出。
+        ValueError: 当 batch_size、lease_seconds 或 max_retries 小于 1 时抛出。
     """
     if batch_size < 1:
         raise ValueError("batch_size 必须大于等于 1")
     if lease_seconds < 1:
         raise ValueError("lease_seconds 必须大于等于 1")
+    if max_retries < 1:
+        raise ValueError("max_retries 必须大于等于 1")
 
     now = shanghai_now(naive=True)
     lease_deadline = now + timedelta(seconds=lease_seconds)
+    status_expr = KbOutboxEvent.payload_json["status"].as_string()
     stmt = (
         select(KbOutboxEvent)
         .where(
             KbOutboxEvent.done_mask.bitwise_and(KbOutboxEvent.target_mask) != KbOutboxEvent.target_mask,
+            KbOutboxEvent.retry_count < max_retries,
+            or_(
+                status_expr.is_(None),
+                status_expr != OUTBOX_STATUS_FAILED,
+            ),
             or_(
                 KbOutboxEvent.locked_until.is_(None),
                 KbOutboxEvent.locked_until <= now,
@@ -159,13 +190,92 @@ async def claim_pending_outbox_batch(
     return events
 
 
+async def _finalize_upsert_index_promotion(
+    db: AsyncSession,
+    event: KbOutboxEvent,
+) -> KbOutboxEvent | None:
+    """在 UPSERT_INDEX 全部目标位确认后提升文档蓝绿生效版本并为旧构建入队 DELETE_VERSION。"""
+    payload = dict(event.payload_json or {})
+    raw_target_version = payload.get("target_version")
+    raw_target_build_uid = payload.get("target_build_uid")
+    raw_previous_build_uid = payload.get("previous_build_uid")
+
+    target_version = int(raw_target_version) if raw_target_version is not None else None
+    target_build_uid = str(raw_target_build_uid).strip() if raw_target_build_uid else None
+    previous_build_uid = str(raw_previous_build_uid).strip() if raw_previous_build_uid else None
+
+    if target_version is not None or target_build_uid is not None:
+        doc = (
+            await db.execute(
+                select(KbDocument).where(
+                    KbDocument.tenant_id == event.tenant_id,
+                    KbDocument.kb_id == event.kb_id,
+                    KbDocument.doc_uid == event.doc_uid,
+                ),
+            )
+        ).scalar_one_or_none()
+        if doc is not None and doc.lifecycle_status != DocumentLifecycleStatus.DELETED.value:
+            current_active_version = int(doc.active_version or 0)
+            if target_version is None or target_version >= current_active_version:
+                if target_version is not None:
+                    doc.active_version = target_version
+                if target_build_uid is not None:
+                    doc.active_build_uid = target_build_uid
+                staged_docpack_key = payload.get("docpack_object_key")
+                if isinstance(staged_docpack_key, str) and staged_docpack_key:
+                    doc.docpack_object_key = staged_docpack_key
+                staged_lifecycle = payload.get("lifecycle_status")
+                if (
+                    isinstance(staged_lifecycle, str)
+                    and staged_lifecycle
+                    and (doc.lifecycle_status == DocumentLifecycleStatus.INGESTING.value or staged_lifecycle == DocumentLifecycleStatus.ABOLISHED.value)
+                ):
+                    doc.lifecycle_status = staged_lifecycle
+                staged_superseded_by = payload.get("superseded_by_doc_uid")
+                if isinstance(staged_superseded_by, str) and staged_superseded_by:
+                    doc.superseded_by_doc_uid = staged_superseded_by
+
+    effective_new_build_uid = target_build_uid or event.build_uid
+    if previous_build_uid and previous_build_uid != effective_new_build_uid:
+        prev_version = int(payload.get("previous_version") or max(1, int(event.doc_version) - 1))
+        delete_dedup_key = deterministic_uuid5(
+            "outbox",
+            event.tenant_id,
+            event.kb_id,
+            event.doc_uid,
+            prev_version,
+            previous_build_uid,
+            OutboxEventType.DELETE_VERSION.value,
+        )
+        return await enqueue_outbox_event(
+            db,
+            tenant_id=event.tenant_id,
+            kb_id=event.kb_id,
+            doc_uid=event.doc_uid,
+            doc_version=prev_version,
+            build_uid=previous_build_uid,
+            dedup_key=delete_dedup_key,
+            event_type=OutboxEventType.DELETE_VERSION,
+            payload={
+                "doc_uid": event.doc_uid,
+                "previous_build_uid": previous_build_uid,
+                "superseded_by_build_uid": effective_new_build_uid,
+                "keep_build_uid": effective_new_build_uid,
+                "reason": "blue_green_superseded",
+            },
+            target_mask=int(event.target_mask),
+            auto_commit=False,
+        )
+    return None
+
+
 async def ack_outbox_target(
     db: AsyncSession,
     *,
     event_id: int,
     completed_bit: int,
 ) -> int:
-    """确认发件箱事件的指定目标位，全部目标完成后释放租约锁。
+    """确认发件箱事件的指定目标位；全部目标完成后释放租约锁并执行蓝绿版本提升。
 
     Args:
         db: 异步数据库会话。
@@ -202,6 +312,13 @@ async def ack_outbox_target(
     event.done_mask = updated_mask
     if is_outbox_target_completed(updated_mask, target_mask):
         event.locked_until = None
+        updated_payload = dict(event.payload_json or {})
+        updated_payload.pop("retryable_chunk_ids", None)
+        if updated_payload.get("status") in {OUTBOX_STATUS_RETRYING, OUTBOX_STATUS_FAILED}:
+            updated_payload["status"] = OUTBOX_STATUS_COMPLETED
+        event.payload_json = updated_payload
+        if event.event_type == OutboxEventType.UPSERT_INDEX.value:
+            await _finalize_upsert_index_promotion(db, event)
     await db.commit()
     return updated_mask
 
@@ -211,23 +328,33 @@ async def fail_outbox_attempt(
     *,
     event_id: int,
     backoff_seconds: int = 15,
+    max_retries: int = MAX_OUTBOX_RETRIES,
+    dead_letter: bool = False,
+    dead_letter_reason: str | None = None,
+    payload_patch: dict[str, Any] | None = None,
 ) -> int:
-    """记录发件箱事件消费失败并设置退避重试时间。
+    """记录发件箱事件消费失败并设置退避重试时间；超限或永久失败时标记终态 ``FAILED`` 死信。
 
     Args:
         db: 异步数据库会话。
         event_id: 发件箱事件主键 ID。
         backoff_seconds: 失败后的退避等待秒数。
+        max_retries: 最大失败重试次数上限（默认 ``MAX_OUTBOX_RETRIES``）。
+        dead_letter: 是否立即标记为终态死信（如仅余永久失败项时）。
+        dead_letter_reason: 死信原因说明。
+        payload_patch: 需要合并写入 ``payload_json`` 的额外状态字段（如 ``retryable_chunk_ids``）。
 
     Returns:
         递增后的 retry_count 值。
 
     Raises:
-        ValueError: 当 backoff_seconds 小于 0 时抛出。
+        ValueError: 当 backoff_seconds 小于 0 或 max_retries 小于 1 时抛出。
         CustomException: 当指定 event_id 不存在时抛出 404 异常。
     """
     if backoff_seconds < 0:
         raise ValueError("backoff_seconds 不能为负数")
+    if max_retries < 1:
+        raise ValueError("max_retries 必须大于等于 1")
 
     event = (
         await db.execute(
@@ -243,7 +370,22 @@ async def fail_outbox_attempt(
 
     updated_retry = int(event.retry_count) + 1
     event.retry_count = updated_retry
-    event.locked_until = shanghai_now(naive=True) + timedelta(seconds=backoff_seconds)
+    is_terminal_dead_letter = dead_letter or updated_retry >= max_retries
+
+    updated_payload = dict(event.payload_json or {})
+    if payload_patch:
+        updated_payload.update(payload_patch)
+
+    if is_terminal_dead_letter:
+        updated_payload["status"] = OUTBOX_STATUS_FAILED
+        updated_payload["dead_lettered"] = True
+        updated_payload["dead_letter_reason"] = dead_letter_reason or ("max_retries_exceeded" if updated_retry >= max_retries else "permanent_failures")
+        event.locked_until = None
+    else:
+        updated_payload["status"] = OUTBOX_STATUS_RETRYING
+        event.locked_until = shanghai_now(naive=True) + timedelta(seconds=backoff_seconds)
+
+    event.payload_json = updated_payload
     await db.commit()
     return updated_retry
 
@@ -265,8 +407,9 @@ async def dispatch_single_outbox_event(
     index_store: HybridChunkIndexStore | None = None,
     settings: BaseConfig | None = None,
     backoff_seconds: int = 15,
+    max_retries: int = MAX_OUTBOX_RETRIES,
 ) -> dict[str, Any]:
-    """派发单条事务发件箱事件到内存索引与 OpenSearch，仅在全部目标成功时确认位掩码。
+    """派发单条事务发件箱事件到 OpenSearch 与内存索引，支持局部重试、死信熔断与蓝绿提升。
 
     Args:
         session: 异步数据库会话。
@@ -275,9 +418,10 @@ async def dispatch_single_outbox_event(
         index_store: 可选混合切块索引存储实例；为空时使用全局单例。
         settings: 可选应用配置实例。
         backoff_seconds: 派发失败时的退避重试秒数。
+        max_retries: 最大失败重试次数上限（默认 ``MAX_OUTBOX_RETRIES``）。
 
     Returns:
-        包含事件 ID、类型、确认状态及批量错误明细的派发结果字典。
+        包含事件 ID、类型、确认状态、死信标记及批量错误明细的派发结果字典。
     """
     cfg = settings or get_config()
     store = index_store or chunk_index_store
@@ -290,6 +434,17 @@ async def dispatch_single_outbox_event(
     index_name = _build_opensearch_index_name(event.tenant_id, event.kb_id)
     event_id = int(event.id)
     target_mask = int(event.target_mask)
+    payload = dict(event.payload_json or {})
+
+    if payload.get("status") == OUTBOX_STATUS_FAILED or int(event.retry_count) >= max_retries:
+        return {
+            "event_id": event_id,
+            "event_type": event.event_type,
+            "acked": False,
+            "dead_lettered": True,
+            "status": OUTBOX_STATUS_FAILED,
+            "retry_count": int(event.retry_count),
+        }
 
     try:
         if event.event_type == OutboxEventType.UPSERT_INDEX.value:
@@ -302,15 +457,20 @@ async def dispatch_single_outbox_event(
                 stmt = stmt.where(KbDocChunk.build_uid == event.build_uid)
             stmt = stmt.order_by(KbDocChunk.chunk_index.asc())
             chunk_rows = list((await session.execute(stmt)).scalars().all())
-            chunks = [chunk_record_from_orm(row) for row in chunk_rows]
+            all_chunks = [chunk_record_from_orm(row) for row in chunk_rows]
 
-            store.delete_document_builds(event.tenant_id, event.kb_id, event.doc_uid)
-            if chunks and event.build_uid is not None:
-                store.upsert_build(event.tenant_id, event.kb_id, event.doc_uid, event.build_uid, chunks)
+            raw_retryable_ids = payload.get("retryable_chunk_ids")
+            if isinstance(raw_retryable_ids, list) and raw_retryable_ids:
+                retry_id_set = {str(cid) for cid in raw_retryable_ids}
+                chunks_to_send = [chunk for chunk in all_chunks if chunk.chunk_uid in retry_id_set]
+            else:
+                chunks_to_send = all_chunks
 
-            if gateway is not None and chunks:
+            accumulated_permanent = _merge_unique_ids(payload.get("permanent_failure_ids"), [])
+
+            if gateway is not None and chunks_to_send:
                 bulk_body: list[dict[str, Any]] = []
-                for chunk in chunks:
+                for chunk in chunks_to_send:
                     bulk_body.append(
                         {
                             "index": {
@@ -350,34 +510,82 @@ async def dispatch_single_outbox_event(
                         session,
                         event_id=event_id,
                         backoff_seconds=backoff_seconds,
+                        max_retries=max_retries,
+                        dead_letter_reason=str(exc),
                     )
+                    is_dead = retry_count >= max_retries
                     return {
                         "event_id": event_id,
                         "event_type": event.event_type,
                         "acked": False,
+                        "dead_lettered": is_dead,
+                        "status": OUTBOX_STATUS_FAILED if is_dead else OUTBOX_STATUS_RETRYING,
                         "retry_count": retry_count,
                         "error": str(exc),
                     }
 
                 classification = _coerce_bulk_classification(raw_bulk)
                 if classification.has_errors:
+                    merged_permanent = _merge_unique_ids(accumulated_permanent, classification.permanent_ids)
+                    only_permanent = bool(classification.permanent_failures) and not classification.retryable_failures
                     logger.warning(
                         f"Outbox UPSERT_INDEX OpenSearch 存在批量项失败: event_id={event_id}, "
-                        f"retryable={classification.retryable_ids}, permanent={classification.permanent_ids}",
+                        f"retryable={classification.retryable_ids}, permanent={merged_permanent}",
                     )
+                    patch: dict[str, Any] = {
+                        "retryable_chunk_ids": list(classification.retryable_ids),
+                    }
+                    if merged_permanent:
+                        patch["permanent_failure_ids"] = merged_permanent
                     retry_count = await fail_outbox_attempt(
                         session,
                         event_id=event_id,
                         backoff_seconds=backoff_seconds,
+                        max_retries=max_retries,
+                        dead_letter=only_permanent,
+                        dead_letter_reason="permanent_failures" if only_permanent else None,
+                        payload_patch=patch,
                     )
+                    is_dead = only_permanent or retry_count >= max_retries
                     return {
                         "event_id": event_id,
                         "event_type": event.event_type,
                         "acked": False,
+                        "dead_lettered": is_dead,
+                        "status": OUTBOX_STATUS_FAILED if is_dead else OUTBOX_STATUS_RETRYING,
                         "retry_count": retry_count,
                         "retryable_ids": classification.retryable_ids,
-                        "permanent_ids": classification.permanent_ids,
+                        "permanent_ids": merged_permanent,
                     }
+
+            if accumulated_permanent:
+                retry_count = await fail_outbox_attempt(
+                    session,
+                    event_id=event_id,
+                    backoff_seconds=backoff_seconds,
+                    max_retries=max_retries,
+                    dead_letter=True,
+                    dead_letter_reason="permanent_failures",
+                    payload_patch={
+                        "retryable_chunk_ids": [],
+                        "permanent_failure_ids": accumulated_permanent,
+                    },
+                )
+                return {
+                    "event_id": event_id,
+                    "event_type": event.event_type,
+                    "acked": False,
+                    "dead_lettered": True,
+                    "status": OUTBOX_STATUS_FAILED,
+                    "retry_count": retry_count,
+                    "retryable_ids": [],
+                    "permanent_ids": accumulated_permanent,
+                }
+
+            # 仅在外部检索引擎全部写入成功后切换内存索引并提升文档生效版本。
+            store.delete_document_builds(event.tenant_id, event.kb_id, event.doc_uid)
+            if all_chunks and event.build_uid is not None:
+                store.upsert_build(event.tenant_id, event.kb_id, event.doc_uid, event.build_uid, all_chunks)
 
             done_mask = await ack_outbox_target(
                 session,
@@ -389,21 +597,23 @@ async def dispatch_single_outbox_event(
                 "event_type": event.event_type,
                 "acked": True,
                 "done_mask": done_mask,
-                "chunk_count": len(chunks),
+                "chunk_count": len(all_chunks),
             }
 
         if event.event_type == OutboxEventType.DELETE_VERSION.value:
-            store.delete_document_builds(event.tenant_id, event.kb_id, event.doc_uid)
-
+            raw_retryable_del_ids = payload.get("retryable_chunk_ids")
             if gateway is not None:
-                del_stmt = select(KbDocChunk.chunk_uid).where(
-                    KbDocChunk.tenant_id == event.tenant_id,
-                    KbDocChunk.kb_id == event.kb_id,
-                    KbDocChunk.doc_uid == event.doc_uid,
-                )
-                if event.build_uid is not None:
-                    del_stmt = del_stmt.where(KbDocChunk.build_uid == event.build_uid)
-                chunk_uids = [str(uid) for uid in (await session.execute(del_stmt)).scalars().all()]
+                if isinstance(raw_retryable_del_ids, list) and raw_retryable_del_ids:
+                    chunk_uids = [str(uid) for uid in raw_retryable_del_ids]
+                else:
+                    del_stmt = select(KbDocChunk.chunk_uid).where(
+                        KbDocChunk.tenant_id == event.tenant_id,
+                        KbDocChunk.kb_id == event.kb_id,
+                        KbDocChunk.doc_uid == event.doc_uid,
+                    )
+                    if event.build_uid is not None:
+                        del_stmt = del_stmt.where(KbDocChunk.build_uid == event.build_uid)
+                    chunk_uids = [str(uid) for uid in (await session.execute(del_stmt)).scalars().all()]
 
                 if chunk_uids:
                     delete_body: list[dict[str, Any]] = [
@@ -423,39 +633,77 @@ async def dispatch_single_outbox_event(
                             session,
                             event_id=event_id,
                             backoff_seconds=backoff_seconds,
+                            max_retries=max_retries,
+                            dead_letter_reason=str(exc),
                         )
+                        is_dead = retry_count >= max_retries
                         return {
                             "event_id": event_id,
                             "event_type": event.event_type,
                             "acked": False,
+                            "dead_lettered": is_dead,
+                            "status": OUTBOX_STATUS_FAILED if is_dead else OUTBOX_STATUS_RETRYING,
                             "retry_count": retry_count,
                             "error": str(exc),
                         }
 
                     classification = _coerce_bulk_classification(raw_del)
-                    real_failures = [
-                        item
-                        for item in (*classification.retryable_failures, *classification.permanent_failures)
-                        if not (item.action == "delete" and item.status == 404 and not item.error_type)
+                    real_retryable = [
+                        item for item in classification.retryable_failures if not (item.action == "delete" and item.status == 404 and not item.error_type)
                     ]
-                    if real_failures:
+                    real_permanent = [
+                        item for item in classification.permanent_failures if not (item.action == "delete" and item.status == 404 and not item.error_type)
+                    ]
+                    if real_retryable or real_permanent:
+                        retryable_ids = [item.item_id for item in real_retryable if item.item_id is not None]
+                        permanent_ids = [item.item_id for item in real_permanent if item.item_id is not None]
+                        only_permanent = bool(real_permanent) and not real_retryable
                         logger.warning(
-                            f"Outbox DELETE_VERSION OpenSearch 存在删除失败项: event_id={event_id}, "
-                            f"retryable={classification.retryable_ids}, permanent={classification.permanent_ids}",
+                            f"Outbox DELETE_VERSION OpenSearch 存在删除失败项: event_id={event_id}, retryable={retryable_ids}, permanent={permanent_ids}",
                         )
                         retry_count = await fail_outbox_attempt(
                             session,
                             event_id=event_id,
                             backoff_seconds=backoff_seconds,
+                            max_retries=max_retries,
+                            dead_letter=only_permanent,
+                            dead_letter_reason="permanent_failures" if only_permanent else None,
+                            payload_patch={
+                                "retryable_chunk_ids": retryable_ids,
+                                **({"permanent_failure_ids": permanent_ids} if permanent_ids else {}),
+                            },
                         )
+                        is_dead = only_permanent or retry_count >= max_retries
                         return {
                             "event_id": event_id,
                             "event_type": event.event_type,
                             "acked": False,
+                            "dead_lettered": is_dead,
+                            "status": OUTBOX_STATUS_FAILED if is_dead else OUTBOX_STATUS_RETRYING,
                             "retry_count": retry_count,
-                            "retryable_ids": classification.retryable_ids,
-                            "permanent_ids": classification.permanent_ids,
+                            "retryable_ids": retryable_ids,
+                            "permanent_ids": permanent_ids,
                         }
+
+            keep_build_uid = payload.get("keep_build_uid") or payload.get("superseded_by_build_uid")
+            if not keep_build_uid:
+                active_build = (
+                    await session.execute(
+                        select(KbDocument.active_build_uid).where(
+                            KbDocument.tenant_id == event.tenant_id,
+                            KbDocument.kb_id == event.kb_id,
+                            KbDocument.doc_uid == event.doc_uid,
+                        ),
+                    )
+                ).scalar_one_or_none()
+                if active_build and active_build != event.build_uid:
+                    keep_build_uid = str(active_build)
+            store.delete_document_builds(
+                event.tenant_id,
+                event.kb_id,
+                event.doc_uid,
+                keep_build_uid=str(keep_build_uid) if keep_build_uid else None,
+            )
 
             done_mask = await ack_outbox_target(
                 session,
@@ -493,11 +741,16 @@ async def dispatch_single_outbox_event(
             session,
             event_id=event_id,
             backoff_seconds=backoff_seconds,
+            max_retries=max_retries,
+            dead_letter=True,
+            dead_letter_reason=f"unsupported_event_type:{event.event_type}",
         )
         return {
             "event_id": event_id,
             "event_type": event.event_type,
             "acked": False,
+            "dead_lettered": True,
+            "status": OUTBOX_STATUS_FAILED,
             "retry_count": retry_count,
             "error": f"unsupported_event_type:{event.event_type}",
         }

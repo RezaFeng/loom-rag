@@ -16,8 +16,10 @@ import zlib
 from dataclasses import dataclass, field
 from enum import StrEnum
 from html.parser import HTMLParser
+from types import TracebackType
 from typing import Any
 
+from app.core.custom_exception import CustomException
 from app.core.enums import ContentLayer
 
 _W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
@@ -36,6 +38,15 @@ _BIGTIFF_BE_SIGNATURE = b"MM\x00+"
 _GIF_SIGNATURES: tuple[bytes, ...] = (b"GIF87a", b"GIF89a")
 _ZIP_SIGNATURES: tuple[bytes, ...] = (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")
 _OLE2_SIGNATURE = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+_ENC_INFO_UTF16LE = "EncryptionInfo".encode("utf-16-le")
+_ENC_PKG_UTF16LE = "EncryptedPackage".encode("utf-16-le")
+
+DEFAULT_MAX_ZIP_UNCOMPRESSED_BYTES = 50 * 1024 * 1024
+DEFAULT_MAX_ZIP_COMPRESSION_RATIO = 100.0
+DEFAULT_MAX_ZIP_ENTRIES = 2000
+_ZIP_READ_CHUNK_SIZE = 65536
+_MAX_PDF_BFRANGE_SPAN = 65536
+_MAX_PDF_STREAM_DECOMPRESSED_BYTES = 50 * 1024 * 1024
 
 _OLE2_ENDOFCHAIN = 0xFFFFFFFE
 _OLE2_FREESECT = 0xFFFFFFFF
@@ -99,6 +110,23 @@ _PDF_KIDS_ARRAY_PATTERN = re.compile(rb"/Kids\s*\[([^\]]*)\]", re.DOTALL)
 _PDF_CONTENTS_ARRAY_PATTERN = re.compile(rb"/Contents\s*\[([^\]]*)\]", re.DOTALL)
 _PDF_CONTENTS_REF_PATTERN = re.compile(rb"/Contents\s+(\d+)\s+(\d+)\s+R\b")
 _PDF_REF_PATTERN = re.compile(rb"(\d+)\s+(\d+)\s+R\b")
+_PDF_OBJSTM_TYPE_PATTERN = re.compile(rb"/Type\s*/ObjStm\b")
+_PDF_XREF_TYPE_PATTERN = re.compile(rb"/Type\s*/XRef\b")
+_PDF_N_PATTERN = re.compile(rb"/N\s+(\d+)\b")
+_PDF_FIRST_PATTERN = re.compile(rb"/First\s+(\d+)\b")
+_PDF_RESOURCES_REF_PATTERN = re.compile(rb"/Resources\s+(\d+)\s+(\d+)\s+R\b")
+_PDF_RESOURCES_INLINE_PATTERN = re.compile(rb"/Resources\s*<<")
+_PDF_FONT_REF_PATTERN = re.compile(rb"/Font\s+(\d+)\s+(\d+)\s+R\b")
+_PDF_FONT_INLINE_PATTERN = re.compile(rb"/Font\s*<<")
+_PDF_FONT_ENTRY_REF_PATTERN = re.compile(rb"/([^\s/()<>[\]{}%]+)\s+(\d+)\s+(\d+)\s+R\b")
+_PDF_TOUNICODE_REF_PATTERN = re.compile(rb"/ToUnicode\s+(\d+)\s+(\d+)\s+R\b")
+_PDF_CMAP_BFCHAR_BLOCK_PATTERN = re.compile(rb"beginbfchar\b(.*?)\bendbfchar", re.DOTALL)
+_PDF_CMAP_BFRANGE_BLOCK_PATTERN = re.compile(rb"beginbfrange\b(.*?)\bendbfrange", re.DOTALL)
+_PDF_CMAP_HEX_PATTERN = re.compile(rb"<([0-9A-Fa-f\s]+)>")
+_PDF_CMAP_BFRANGE_ENTRY_PATTERN = re.compile(
+    rb"<([0-9A-Fa-f\s]+)>\s*<([0-9A-Fa-f\s]+)>\s*(?:<([0-9A-Fa-f\s]+)>|\[([^\]]*)\])",
+    re.DOTALL,
+)
 _PDF_DELIMITERS = frozenset(b" \t\r\n\f\x00()<>[]{}/%")
 
 _DOCX_HEADING_STYLE_PATTERN = re.compile(r"^(?:heading\s*|标题\s*)([1-6])$", re.IGNORECASE)
@@ -356,6 +384,222 @@ def _extract_embedded_images(blob: bytes) -> list[tuple[bytes, str]]:
     return images
 
 
+def is_encrypted_ooxml_ole2(raw_bytes: bytes) -> bool:
+    """检测字节流是否为密码加密的 OOXML OLE2 容器（含 EncryptionInfo 与 EncryptedPackage）。"""
+    if not raw_bytes.startswith(_OLE2_SIGNATURE):
+        return False
+    try:
+        streams = _parse_ole2_streams(raw_bytes)
+    except (ValueError, struct.error):
+        streams = {}
+    lower_streams = {name.lower() for name in streams}
+    if "encryptioninfo" in lower_streams and "encryptedpackage" in lower_streams:
+        return True
+    return _ENC_INFO_UTF16LE in raw_bytes and _ENC_PKG_UTF16LE in raw_bytes
+
+
+def _check_zip_member_path_safe(member_name: str) -> None:
+    """校验 ZIP 成员路径不包含绝对路径、盘符前缀或父目录穿越。"""
+    normalized = member_name.replace("\\", "/")
+    parts = normalized.split("/")
+    has_drive_prefix = bool(parts and ":" in parts[0])
+    if normalized.startswith("/") or ".." in parts or has_drive_prefix:
+        raise CustomException(
+            status_code=422,
+            detail=f"ERR_ZIP_SLIP: 检测到非法压缩包路径穿越条目 {member_name}",
+            custom_code=42203,
+        )
+
+
+class BoundedZipReader:
+    """流式有界 ZIP 读取器：强制校验条目数、加密标志、声明与实际累计解压字节及压缩比。"""
+
+    def __init__(
+        self,
+        raw_bytes: bytes,
+        *,
+        max_uncompressed_bytes: int = DEFAULT_MAX_ZIP_UNCOMPRESSED_BYTES,
+        max_compression_ratio: float = DEFAULT_MAX_ZIP_COMPRESSION_RATIO,
+        max_entries: int = DEFAULT_MAX_ZIP_ENTRIES,
+        check_zip_slip: bool = False,
+    ) -> None:
+        """打开 ZIP 字节流并执行目录级条目数、加密、路径安全与压缩比预检。"""
+        if is_encrypted_ooxml_ole2(raw_bytes):
+            raise CustomException(
+                status_code=422,
+                detail="ERR_DOC_ENCRYPTED: 检测到密码加密的 OOXML OLE2 容器文档，请先解除密码保护",
+                custom_code=42202,
+            )
+        self._max_uncompressed_bytes = max_uncompressed_bytes
+        self._max_compression_ratio = max_compression_ratio
+        self._max_entries = max_entries
+        self._cumulative_bytes = 0
+        self._archive = zipfile.ZipFile(io.BytesIO(raw_bytes))
+        try:
+            self._validate_directory(check_zip_slip=check_zip_slip)
+        except Exception:
+            self._archive.close()
+            raise
+
+    def __enter__(self) -> BoundedZipReader:
+        """进入上下文管理器并返回当前有界读取器。"""
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        """退出上下文管理器并关闭底层 ZipFile 句柄。"""
+        del exc_type, exc_val, exc_tb
+        self.close()
+
+    def close(self) -> None:
+        """关闭底层 ZIP 容器句柄。"""
+        self._archive.close()
+
+    def namelist(self) -> list[str]:
+        """返回压缩包内全部条目名称列表。"""
+        return self._archive.namelist()
+
+    def infolist(self) -> list[zipfile.ZipInfo]:
+        """返回压缩包内全部 ZipInfo 元数据列表。"""
+        return self._archive.infolist()
+
+    def _check_ratio(self, info: zipfile.ZipInfo, uncompressed_bytes: int) -> None:
+        """校验单条目压缩比是否超出允许阈值。"""
+        if uncompressed_bytes <= 0:
+            return
+        if info.compress_size <= 0:
+            raise CustomException(
+                status_code=413,
+                detail=f"ERR_DOC_TOO_LARGE: 检测到异常 ZIP 压缩比（条目 {info.filename}）",
+                custom_code=41302,
+            )
+        if (uncompressed_bytes / info.compress_size) > self._max_compression_ratio:
+            raise CustomException(
+                status_code=413,
+                detail=(
+                    f"ERR_DOC_TOO_LARGE: ZIP 条目 {info.filename} 压缩比"
+                    f"（{uncompressed_bytes / info.compress_size:.1f}x）超出上限 {self._max_compression_ratio:.1f}x"
+                ),
+                custom_code=41302,
+            )
+
+    def _validate_directory(self, *, check_zip_slip: bool) -> None:
+        """在解压前校验中央目录中的条目数、路径穿越、加密标记及声明解压总量。"""
+        infos = self._archive.infolist()
+        if len(infos) > self._max_entries:
+            raise CustomException(
+                status_code=413,
+                detail=f"ERR_DOC_TOO_LARGE: ZIP 容器条目数 {len(infos)} 超出上限 {self._max_entries}",
+                custom_code=41302,
+            )
+
+        declared_total = 0
+        for info in infos:
+            if check_zip_slip:
+                _check_zip_member_path_safe(info.filename)
+            if info.flag_bits & 0x1:
+                raise CustomException(
+                    status_code=422,
+                    detail=f"ERR_DOC_ENCRYPTED: 检测到加密 ZIP 条目 {info.filename}，请先解除密码保护",
+                    custom_code=42202,
+                )
+            if info.is_dir():
+                continue
+            declared_size = max(info.file_size, 0)
+            declared_total += declared_size
+            if declared_total > self._max_uncompressed_bytes:
+                raise CustomException(
+                    status_code=413,
+                    detail=(f"ERR_DOC_TOO_LARGE: ZIP 容器声明解压总量 {declared_total} 字节超出上限 {self._max_uncompressed_bytes} 字节"),
+                    custom_code=41302,
+                )
+            self._check_ratio(info, declared_size)
+
+    def _stream_entry(self, info: zipfile.ZipInfo, *, collect: bool) -> bytes:
+        """通过分块 zf.open(info) 流式读取单个条目并实时累加未压缩字节预算。"""
+        if info.flag_bits & 0x1:
+            raise CustomException(
+                status_code=422,
+                detail=f"ERR_DOC_ENCRYPTED: 检测到加密 ZIP 条目 {info.filename}，请先解除密码保护",
+                custom_code=42202,
+            )
+        if info.is_dir():
+            return b""
+
+        declared_size = max(info.file_size, 0)
+        if self._cumulative_bytes + declared_size > self._max_uncompressed_bytes:
+            raise CustomException(
+                status_code=413,
+                detail=(f"ERR_DOC_TOO_LARGE: ZIP 条目 {info.filename} 解压体积将超出累计上限 {self._max_uncompressed_bytes} 字节"),
+                custom_code=41302,
+            )
+        self._check_ratio(info, declared_size)
+
+        chunks: list[bytes] = []
+        entry_bytes = 0
+        try:
+            with self._archive.open(info, "r") as stream:
+                while True:
+                    chunk = stream.read(_ZIP_READ_CHUNK_SIZE)
+                    if not chunk:
+                        break
+                    chunk_len = len(chunk)
+                    entry_bytes += chunk_len
+                    self._cumulative_bytes += chunk_len
+                    if self._cumulative_bytes > self._max_uncompressed_bytes:
+                        raise CustomException(
+                            status_code=413,
+                            detail=(f"ERR_DOC_TOO_LARGE: ZIP 容器累计解压体积超出上限 {self._max_uncompressed_bytes} 字节（条目 {info.filename}）"),
+                            custom_code=41302,
+                        )
+                    self._check_ratio(info, entry_bytes)
+                    if collect:
+                        chunks.append(chunk)
+        except RuntimeError as exc:
+            if "encrypted" in str(exc).lower():
+                raise CustomException(
+                    status_code=422,
+                    detail=f"ERR_DOC_ENCRYPTED: 检测到加密 ZIP 条目 {info.filename}，请先解除密码保护",
+                    custom_code=42202,
+                ) from exc
+            raise
+
+        return b"".join(chunks) if collect else b""
+
+    def read(self, member: str | zipfile.ZipInfo) -> bytes:
+        """有界流式读取指定 ZIP 条目内容，禁止无界 archive.read()。"""
+        info = member if isinstance(member, zipfile.ZipInfo) else self._archive.getinfo(member)
+        return self._stream_entry(info, collect=True)
+
+    def verify_all_entries(self) -> None:
+        """以恒定内存流式扫描全部条目，防范伪造 file_size 的 ZIP 炸弹。"""
+        for info in self._archive.infolist():
+            self._stream_entry(info, collect=False)
+
+
+def validate_zip_archive_bounded(
+    raw_bytes: bytes,
+    *,
+    max_uncompressed_bytes: int = DEFAULT_MAX_ZIP_UNCOMPRESSED_BYTES,
+    max_compression_ratio: float = DEFAULT_MAX_ZIP_COMPRESSION_RATIO,
+    max_entries: int = DEFAULT_MAX_ZIP_ENTRIES,
+    check_zip_slip: bool = True,
+) -> None:
+    """对 ZIP 容器执行完整有界流式安全校验（条目数、Zip Slip、加密条目与解压炸弹）。"""
+    with BoundedZipReader(
+        raw_bytes,
+        max_uncompressed_bytes=max_uncompressed_bytes,
+        max_compression_ratio=max_compression_ratio,
+        max_entries=max_entries,
+        check_zip_slip=check_zip_slip,
+    ) as reader:
+        reader.verify_all_entries()
+
+
 def _detect_zip_container_format(raw_bytes: bytes) -> DocumentFormat:
     """根据 ZIP 内部特征条目区分 DOCX、XLSX、XLSB、PPTX、OFD 或普通 ZIP。"""
     try:
@@ -488,8 +732,128 @@ def detect_document_format(
 
 
 # ---------------------------------------------------------------------------
-# PDF 解析与 16 页分层采样器
+# PDF 解析与 16 页分层采样器（含 PDF 1.5+ /ObjStm 与 /ToUnicode CMap 支持）
 # ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _ToUnicodeCMap:
+    """PDF ``/ToUnicode`` CMap 字符码字节序列到 Unicode 文本的映射表。"""
+
+    mapping: dict[bytes, str]
+    code_lengths: tuple[int, ...]
+
+    def decode(self, raw_data: bytes) -> str:
+        """将 PDF 字符串原始字节通过 CMap 解码为 Unicode 文本，未命中时回退默认解码。"""
+        if not raw_data:
+            return ""
+        out: list[str] = []
+        pos = 0
+        total = len(raw_data)
+        matched_any = False
+        two_byte_only = self.code_lengths == (2,)
+
+        while pos < total:
+            matched = False
+            for code_len in self.code_lengths:
+                if pos + code_len <= total:
+                    mapped = self.mapping.get(raw_data[pos : pos + code_len])
+                    if mapped is not None:
+                        out.append(mapped)
+                        pos += code_len
+                        matched = True
+                        matched_any = True
+                        break
+            if not matched:
+                if two_byte_only and pos + 2 <= total and raw_data[pos] == 0x00 and 0x20 <= raw_data[pos + 1] <= 0x7E:
+                    out.append(chr(raw_data[pos + 1]))
+                    pos += 2
+                else:
+                    out.append(chr(raw_data[pos]))
+                    pos += 1
+
+        if not matched_any:
+            return _decode_pdf_bytes_to_str(raw_data)
+        return "".join(out)
+
+
+def _decode_cmap_hex_token(raw_hex: bytes) -> bytes | None:
+    """将 CMap 十六进制尖括号内容解码为原始字节。"""
+    cleaned = re.sub(rb"\s+", b"", raw_hex)
+    if not cleaned:
+        return None
+    if len(cleaned) % 2 == 1:
+        cleaned += b"0"
+    try:
+        return bytes.fromhex(cleaned.decode("ascii"))
+    except ValueError:
+        return None
+
+
+def _decode_cmap_unicode_bytes(dst_bytes: bytes) -> str:
+    """将 ToUnicode CMap 目标字节序列按 UTF-16BE（单字节回退 Latin-1）解码为字符串。"""
+    if not dst_bytes:
+        return ""
+    if len(dst_bytes) == 1:
+        return chr(dst_bytes[0])
+    if len(dst_bytes) % 2 == 1:
+        dst_bytes = b"\x00" + dst_bytes
+    return dst_bytes.decode("utf-16-be", errors="replace")
+
+
+def _parse_tounicode_cmap(cmap_bytes: bytes) -> _ToUnicodeCMap | None:
+    """解析 PDF ``/ToUnicode`` CMap 流中的 ``beginbfchar`` 与 ``beginbfrange`` 映射段。"""
+    mapping: dict[bytes, str] = {}
+
+    for block_match in _PDF_CMAP_BFCHAR_BLOCK_PATTERN.finditer(cmap_bytes):
+        tokens = _PDF_CMAP_HEX_PATTERN.findall(block_match.group(1))
+        for idx in range(0, len(tokens) - 1, 2):
+            src_bytes = _decode_cmap_hex_token(tokens[idx])
+            dst_bytes = _decode_cmap_hex_token(tokens[idx + 1])
+            if src_bytes and dst_bytes:
+                mapping[src_bytes] = _decode_cmap_unicode_bytes(dst_bytes)
+
+    for block_match in _PDF_CMAP_BFRANGE_BLOCK_PATTERN.finditer(cmap_bytes):
+        for entry_match in _PDF_CMAP_BFRANGE_ENTRY_PATTERN.finditer(block_match.group(1)):
+            lo_bytes = _decode_cmap_hex_token(entry_match.group(1))
+            hi_bytes = _decode_cmap_hex_token(entry_match.group(2))
+            if not lo_bytes or not hi_bytes or len(lo_bytes) != len(hi_bytes):
+                continue
+            lo_int = int.from_bytes(lo_bytes, "big")
+            hi_int = int.from_bytes(hi_bytes, "big")
+            if hi_int < lo_int or (hi_int - lo_int) > _MAX_PDF_BFRANGE_SPAN:
+                continue
+            src_len = len(lo_bytes)
+
+            direct_dst_hex = entry_match.group(3)
+            array_dst_raw = entry_match.group(4)
+            if direct_dst_hex is not None:
+                dst_start_bytes = _decode_cmap_hex_token(direct_dst_hex)
+                if not dst_start_bytes:
+                    continue
+                dst_len = len(dst_start_bytes)
+                dst_base = int.from_bytes(dst_start_bytes, "big")
+                max_val = (1 << (dst_len * 8)) - 1
+                for offset in range(hi_int - lo_int + 1):
+                    dst_val = dst_base + offset
+                    if dst_val > max_val:
+                        break
+                    src_key = (lo_int + offset).to_bytes(src_len, "big")
+                    mapping[src_key] = _decode_cmap_unicode_bytes(dst_val.to_bytes(dst_len, "big"))
+            elif array_dst_raw is not None:
+                arr_tokens = _PDF_CMAP_HEX_PATTERN.findall(array_dst_raw)
+                for offset, dst_hex in enumerate(arr_tokens):
+                    code = lo_int + offset
+                    if code > hi_int:
+                        break
+                    dst_bytes = _decode_cmap_hex_token(dst_hex)
+                    if dst_bytes:
+                        mapping[code.to_bytes(src_len, "big")] = _decode_cmap_unicode_bytes(dst_bytes)
+
+    if not mapping:
+        return None
+    code_lengths = tuple(sorted({len(key) for key in mapping}, reverse=True))
+    return _ToUnicodeCMap(mapping=mapping, code_lengths=code_lengths)
 
 
 def _decode_pdf_bytes_to_str(raw_data: bytes) -> str:
@@ -504,8 +868,8 @@ def _decode_pdf_bytes_to_str(raw_data: bytes) -> str:
         return raw_data.decode("latin-1", errors="replace")
 
 
-def _parse_pdf_literal_string(data: bytes, start: int) -> tuple[str, int]:
-    """从 ``(`` 位置解析 PDF 字面量字符串（支持嵌套括号与转义序列）。"""
+def _parse_pdf_literal_bytes(data: bytes, start: int) -> tuple[bytes, int]:
+    """从 ``(`` 位置解析 PDF 字面量字符串的原始字节（支持嵌套括号与转义序列）。"""
     pos = start + 1
     length = len(data)
     depth = 1
@@ -568,22 +932,34 @@ def _parse_pdf_literal_string(data: bytes, start: int) -> tuple[str, int]:
             out.append(ch)
             pos += 1
 
-    return _decode_pdf_bytes_to_str(bytes(out)), pos
+    return bytes(out), pos
 
 
-def _parse_pdf_hex_string(data: bytes, start: int) -> tuple[str, int]:
-    """从 ``<`` 位置解析 PDF 十六进制字符串。"""
+def _parse_pdf_literal_string(data: bytes, start: int) -> tuple[str, int]:
+    """从 ``(`` 位置解析 PDF 字面量字符串并解码为文本。"""
+    raw_bytes, next_pos = _parse_pdf_literal_bytes(data, start)
+    return _decode_pdf_bytes_to_str(raw_bytes), next_pos
+
+
+def _parse_pdf_hex_bytes(data: bytes, start: int) -> tuple[bytes, int]:
+    """从 ``<`` 位置解析 PDF 十六进制字符串的原始字节。"""
     end = data.find(b">", start + 1)
     if end == -1:
-        return "", len(data)
+        return b"", len(data)
     hex_raw = re.sub(rb"\s+", b"", data[start + 1 : end])
     if len(hex_raw) % 2 == 1:
         hex_raw += b"0"
     try:
         decoded_bytes = bytes.fromhex(hex_raw.decode("ascii"))
     except ValueError:
-        return "", end + 1
-    return _decode_pdf_bytes_to_str(decoded_bytes), end + 1
+        return b"", end + 1
+    return decoded_bytes, end + 1
+
+
+def _parse_pdf_hex_string(data: bytes, start: int) -> tuple[str, int]:
+    """从 ``<`` 位置解析 PDF 十六进制字符串并解码为文本。"""
+    raw_bytes, next_pos = _parse_pdf_hex_bytes(data, start)
+    return _decode_pdf_bytes_to_str(raw_bytes), next_pos
 
 
 def _skip_pdf_dict(data: bytes, start: int) -> int:
@@ -599,17 +975,23 @@ def _skip_pdf_dict(data: bytes, start: int) -> int:
             depth -= 1
             pos += 2
         elif data[pos] == ord("("):
-            _, pos = _parse_pdf_literal_string(data, pos)
+            _, pos = _parse_pdf_literal_bytes(data, pos)
         else:
             pos += 1
     return pos
 
 
-def _parse_pdf_array(data: bytes, start: int) -> tuple[list[str], int]:
-    """解析 PDF 内容流中的数组 ``[...]``，收集其中的文本片段。"""
+def _extract_pdf_dict_slice(data: bytes, dict_start: int) -> bytes:
+    """从 ``<<`` 起始偏移提取配对闭合的 PDF 字典切片。"""
+    end_pos = _skip_pdf_dict(data, dict_start)
+    return data[dict_start:end_pos]
+
+
+def _parse_pdf_array_bytes(data: bytes, start: int) -> tuple[list[bytes], int]:
+    """解析 PDF 内容流中的数组 ``[...]``，收集其中的原始字符串字节片段。"""
     pos = start + 1
     length = len(data)
-    items: list[str] = []
+    items: list[bytes] = []
 
     while pos < length:
         ch = data[pos]
@@ -619,18 +1001,18 @@ def _parse_pdf_array(data: bytes, start: int) -> tuple[list[str], int]:
         if ch == ord("]"):
             return items, pos + 1
         if ch == ord("("):
-            text, pos = _parse_pdf_literal_string(data, pos)
-            items.append(text)
+            raw_item, pos = _parse_pdf_literal_bytes(data, pos)
+            items.append(raw_item)
             continue
         if ch == ord("<"):
             if data[pos : pos + 2] == b"<<":
                 pos = _skip_pdf_dict(data, pos)
             else:
-                text, pos = _parse_pdf_hex_string(data, pos)
-                items.append(text)
+                raw_item, pos = _parse_pdf_hex_bytes(data, pos)
+                items.append(raw_item)
             continue
         if ch == ord("["):
-            nested, pos = _parse_pdf_array(data, pos)
+            nested, pos = _parse_pdf_array_bytes(data, pos)
             items.extend(nested)
             continue
         if ch == ord("%"):
@@ -643,11 +1025,15 @@ def _parse_pdf_array(data: bytes, start: int) -> tuple[list[str], int]:
     return items, pos
 
 
-def _extract_pdf_stream_layers(stream_bytes: bytes) -> tuple[str, str, bool]:
-    """解析 PDF 内容流算子，按文本渲染模式分离正文层与 3 Tr / 7 Tr 不可见层。
+def _extract_pdf_stream_layers(
+    stream_bytes: bytes,
+    font_cmaps: dict[bytes, _ToUnicodeCMap] | None = None,
+) -> tuple[str, str, bool]:
+    """解析 PDF 内容流算子，结合 ``/ToUnicode`` CMap 分离正文层与 3 Tr / 7 Tr 不可见层。
 
     Args:
         stream_bytes: 解压后的 PDF 内容流字节。
+        font_cmaps: 可选的页面字体名称到 ``_ToUnicodeCMap`` 映射表。
 
     Returns:
         三元组 ``(body_text, invisible_text, has_image_op)``。
@@ -655,11 +1041,19 @@ def _extract_pdf_stream_layers(stream_bytes: bytes) -> tuple[str, str, bool]:
     pos = 0
     length = len(stream_bytes)
     operands: list[tuple[str, Any]] = []
-    tr_stack: list[int] = []
+    state_stack: list[tuple[int, bytes | None]] = []
     current_tr = 0
+    current_font: bytes | None = None
     body_parts: list[str] = []
     invisible_parts: list[str] = []
     has_image_op = False
+    active_cmaps = font_cmaps or {}
+
+    def _decode_raw_text(raw_item: bytes) -> str:
+        cmap = active_cmaps.get(current_font) if current_font is not None else None
+        if cmap is not None:
+            return cmap.decode(raw_item)
+        return _decode_pdf_bytes_to_str(raw_item)
 
     def _record_text(fragment: str) -> None:
         cleaned = fragment.strip()
@@ -680,18 +1074,18 @@ def _extract_pdf_stream_layers(stream_bytes: bytes) -> tuple[str, str, bool]:
             pos = length if nl == -1 else nl + 1
             continue
         if ch == ord("("):
-            text, pos = _parse_pdf_literal_string(stream_bytes, pos)
-            operands.append(("str", text))
+            raw_str, pos = _parse_pdf_literal_bytes(stream_bytes, pos)
+            operands.append(("str", raw_str))
             continue
         if ch == ord("<"):
             if stream_bytes[pos : pos + 2] == b"<<":
                 pos = _skip_pdf_dict(stream_bytes, pos)
             else:
-                text, pos = _parse_pdf_hex_string(stream_bytes, pos)
-                operands.append(("str", text))
+                raw_str, pos = _parse_pdf_hex_bytes(stream_bytes, pos)
+                operands.append(("str", raw_str))
             continue
         if ch == ord("["):
-            arr_items, pos = _parse_pdf_array(stream_bytes, pos)
+            arr_items, pos = _parse_pdf_array_bytes(stream_bytes, pos)
             operands.append(("arr", arr_items))
             continue
         if ch == ord("/"):
@@ -723,11 +1117,17 @@ def _extract_pdf_stream_layers(stream_bytes: bytes) -> tuple[str, str, bool]:
                 continue
 
         if token == b"q":
-            tr_stack.append(current_tr)
+            state_stack.append((current_tr, current_font))
             operands.clear()
         elif token == b"Q":
-            if tr_stack:
-                current_tr = tr_stack.pop()
+            if state_stack:
+                current_tr, current_font = state_stack.pop()
+            operands.clear()
+        elif token == b"Tf":
+            for kind, value in reversed(operands):
+                if kind == "name":
+                    current_font = value
+                    break
             operands.clear()
         elif token == b"Tr":
             if operands and operands[-1][0] == "num":
@@ -736,13 +1136,13 @@ def _extract_pdf_stream_layers(stream_bytes: bytes) -> tuple[str, str, bool]:
         elif token in (b"Tj", b"'", b'"'):
             for kind, value in reversed(operands):
                 if kind == "str":
-                    _record_text(value)
+                    _record_text(_decode_raw_text(value))
                     break
             operands.clear()
         elif token == b"TJ":
             for kind, value in reversed(operands):
                 if kind == "arr":
-                    _record_text("".join(value))
+                    _record_text("".join(_decode_raw_text(item) for item in value))
                     break
             operands.clear()
         elif token == b"Do":
@@ -761,23 +1161,73 @@ def _extract_pdf_stream_layers(stream_bytes: bytes) -> tuple[str, str, bool]:
 
 
 def _decompress_pdf_stream(dict_bytes: bytes, stream_bytes: bytes) -> bytes:
-    """对声明 ``/FlateDecode`` 的 PDF 流执行 zlib 解压。"""
+    """对声明 ``/FlateDecode`` 的 PDF 流执行有界 zlib 解压。"""
     if not _PDF_FLATE_PATTERN.search(dict_bytes):
         return stream_bytes
     stripped = stream_bytes.strip(b"\r\n")
     for candidate in (stream_bytes, stripped):
-        try:
-            return zlib.decompress(candidate)
-        except zlib.error:
+        for wbits in (zlib.MAX_WBITS, -zlib.MAX_WBITS):
             try:
-                return zlib.decompress(candidate, -zlib.MAX_WBITS)
+                decompressor = zlib.decompressobj(wbits)
+                return decompressor.decompress(candidate, _MAX_PDF_STREAM_DECOMPRESSED_BYTES)
             except zlib.error:
                 continue
     return stream_bytes
 
 
+def _extract_pdf_objstm_objects(
+    dict_bytes: bytes,
+    stream_bytes: bytes,
+) -> list[tuple[tuple[int, int], bytes, bytes | None]]:
+    """解析 PDF 1.5+ ``/ObjStm`` 压缩对象流中的嵌入式间接对象定义。"""
+    n_match = _PDF_N_PATTERN.search(dict_bytes)
+    first_match = _PDF_FIRST_PATTERN.search(dict_bytes)
+    if n_match is None or first_match is None:
+        return []
+
+    n_objs = int(n_match.group(1))
+    first_offset = int(first_match.group(1))
+    if n_objs <= 0 or first_offset < 0 or first_offset > len(stream_bytes):
+        return []
+
+    header_tokens = stream_bytes[:first_offset].split()
+    pair_count = min(n_objs, len(header_tokens) // 2)
+    entries: list[tuple[int, int]] = []
+    for idx in range(pair_count):
+        try:
+            obj_num = int(header_tokens[idx * 2])
+            rel_offset = int(header_tokens[idx * 2 + 1])
+        except ValueError:
+            break
+        if rel_offset < 0:
+            continue
+        entries.append((obj_num, rel_offset))
+
+    if not entries:
+        return []
+
+    sorted_offsets = sorted({rel for _, rel in entries})
+    next_offset_map: dict[int, int] = {}
+    for idx, rel in enumerate(sorted_offsets):
+        if idx + 1 < len(sorted_offsets):
+            next_offset_map[rel] = sorted_offsets[idx + 1]
+
+    extracted: list[tuple[tuple[int, int], bytes, bytes | None]] = []
+    stream_len = len(stream_bytes)
+    for obj_num, rel_offset in entries:
+        start = first_offset + rel_offset
+        if start >= stream_len:
+            continue
+        next_rel = next_offset_map.get(rel_offset)
+        end = min(stream_len, first_offset + next_rel) if next_rel is not None else stream_len
+        if end < start:
+            continue
+        extracted.append(((obj_num, 0), stream_bytes[start:end].strip(), None))
+    return extracted
+
+
 def _parse_pdf_objects(raw_bytes: bytes) -> list[tuple[tuple[int, int], bytes, bytes | None]]:
-    """按顺序扫描 PDF 间接对象，提取对象字典及可选的解压流数据。"""
+    """按顺序扫描 PDF 间接对象并展开 PDF 1.5+ ``/ObjStm`` 压缩对象流。"""
     objects: list[tuple[tuple[int, int], bytes, bytes | None]] = []
     pos = 0
     length = len(raw_bytes)
@@ -829,6 +1279,8 @@ def _parse_pdf_objects(raw_bytes: bytes) -> list[tuple[tuple[int, int], bytes, b
             else:
                 decompressed = _decompress_pdf_stream(dict_bytes, raw_stream)
             objects.append((obj_key, dict_bytes, decompressed))
+            if decompressed and _PDF_OBJSTM_TYPE_PATTERN.search(dict_bytes):
+                objects.extend(_extract_pdf_objstm_objects(dict_bytes, decompressed))
 
             after_endobj = raw_bytes.find(b"endobj", next_pos)
             pos = after_endobj + 6 if after_endobj != -1 else next_pos
@@ -844,39 +1296,104 @@ def _parse_pdf_objects(raw_bytes: bytes) -> list[tuple[tuple[int, int], bytes, b
     return objects
 
 
-def _extract_pdf_page_streams(raw_bytes: bytes) -> list[tuple[bytes, bool]]:
-    """按页面顺序提取 PDF 每页的内容流字节及扫描页标记。
+def _resolve_pdf_resources_dict(
+    node_dict: bytes,
+    obj_map: dict[tuple[int, int], tuple[bytes, bytes | None]],
+) -> bytes:
+    """从页面或父级 /Pages 字典中提取 /Resources 字典字节（支持间接引用与内联字典）。"""
+    ref_match = _PDF_RESOURCES_REF_PATTERN.search(node_dict)
+    if ref_match is not None:
+        ref_entry = obj_map.get((int(ref_match.group(1)), int(ref_match.group(2))))
+        if ref_entry is not None:
+            return ref_entry[0]
+    inline_match = _PDF_RESOURCES_INLINE_PATTERN.search(node_dict)
+    if inline_match is not None:
+        return _extract_pdf_dict_slice(node_dict, inline_match.end() - 2)
+    return b""
 
-    返回列表元素为 ``(content_stream_bytes, is_explicit_scan_marker)``。
+
+def _resolve_pdf_page_font_cmaps(
+    resources_dict: bytes,
+    obj_map: dict[tuple[int, int], tuple[bytes, bytes | None]],
+    cmap_cache: dict[tuple[int, int], _ToUnicodeCMap | None],
+) -> dict[bytes, _ToUnicodeCMap]:
+    """解析页面 /Resources 中的 /Font 映射表并加载各字体关联的 /ToUnicode CMap。"""
+    if not resources_dict:
+        return {}
+
+    font_dict = b""
+    font_ref = _PDF_FONT_REF_PATTERN.search(resources_dict)
+    if font_ref is not None:
+        font_entry = obj_map.get((int(font_ref.group(1)), int(font_ref.group(2))))
+        if font_entry is not None:
+            font_dict = font_entry[0]
+    else:
+        font_inline = _PDF_FONT_INLINE_PATTERN.search(resources_dict)
+        if font_inline is not None:
+            font_dict = _extract_pdf_dict_slice(resources_dict, font_inline.end() - 2)
+
+    if not font_dict:
+        return {}
+
+    cmaps: dict[bytes, _ToUnicodeCMap] = {}
+    for entry_match in _PDF_FONT_ENTRY_REF_PATTERN.finditer(font_dict):
+        font_name = entry_match.group(1)
+        font_obj_key = (int(entry_match.group(2)), int(entry_match.group(3)))
+        font_obj = obj_map.get(font_obj_key)
+        if font_obj is None:
+            continue
+        tu_match = _PDF_TOUNICODE_REF_PATTERN.search(font_obj[0])
+        if tu_match is None:
+            continue
+        tu_key = (int(tu_match.group(1)), int(tu_match.group(2)))
+        if tu_key not in cmap_cache:
+            tu_obj = obj_map.get(tu_key)
+            tu_stream = tu_obj[1] if tu_obj is not None else None
+            cmap_cache[tu_key] = _parse_tounicode_cmap(tu_stream) if tu_stream else None
+        parsed_cmap = cmap_cache[tu_key]
+        if parsed_cmap is not None:
+            cmaps[font_name] = parsed_cmap
+
+    return cmaps
+
+
+def _extract_pdf_page_streams(raw_bytes: bytes) -> list[tuple[bytes, bool, dict[bytes, _ToUnicodeCMap]]]:
+    """按页面顺序提取 PDF 每页的内容流字节、扫描页标记及字体 ToUnicode CMap。
+
+    返回列表元素为 ``(content_stream_bytes, is_explicit_scan_marker, font_cmaps)``。
     """
     if b"---PAGE---" in raw_bytes or any(marker in raw_bytes for marker in _SCAN_PAGE_MARKERS):
-        result: list[tuple[bytes, bool]] = []
+        result: list[tuple[bytes, bool, dict[bytes, _ToUnicodeCMap]]] = []
         for segment in raw_bytes.split(b"---PAGE---"):
             is_scan = any(marker in segment for marker in _SCAN_PAGE_MARKERS)
-            result.append((segment, is_scan))
+            result.append((segment, is_scan, {}))
         return result
 
     objects = _parse_pdf_objects(raw_bytes)
     obj_map: dict[tuple[int, int], tuple[bytes, bytes | None]] = {obj_key: (dict_bytes, stream_bytes) for obj_key, dict_bytes, stream_bytes in objects}
+    cmap_cache: dict[tuple[int, int], _ToUnicodeCMap | None] = {}
 
-    ordered_page_keys: list[tuple[int, int]] = []
+    ordered_pages: list[tuple[tuple[int, int], bytes]] = []
     visited_tree: set[tuple[int, int]] = set()
 
-    def _collect_kids(node_key: tuple[int, int]) -> None:
+    def _collect_kids(node_key: tuple[int, int], inherited_resources: bytes = b"") -> None:
         if node_key in visited_tree or node_key not in obj_map:
             return
         visited_tree.add(node_key)
         node_dict, _ = obj_map[node_key]
+        own_resources = _resolve_pdf_resources_dict(node_dict, obj_map)
+        effective_resources = own_resources or inherited_resources
         if _PDF_PAGES_TYPE_PATTERN.search(node_dict):
             kids_match = _PDF_KIDS_ARRAY_PATTERN.search(node_dict)
             if kids_match is not None:
                 for ref_match in _PDF_REF_PATTERN.finditer(kids_match.group(1)):
-                    _collect_kids((int(ref_match.group(1)), int(ref_match.group(2))))
+                    _collect_kids((int(ref_match.group(1)), int(ref_match.group(2))), effective_resources)
         elif _PDF_PAGE_TYPE_PATTERN.search(node_dict):
-            ordered_page_keys.append(node_key)
+            ordered_pages.append((node_key, effective_resources))
 
-    root_match = _PDF_ROOT_REF_PATTERN.search(raw_bytes)
-    if root_match is not None:
+    root_matches = list(_PDF_ROOT_REF_PATTERN.finditer(raw_bytes))
+    if root_matches:
+        root_match = root_matches[-1]
         catalog_key = (int(root_match.group(1)), int(root_match.group(2)))
         catalog_entry = obj_map.get(catalog_key)
         if catalog_entry is not None:
@@ -884,14 +1401,15 @@ def _extract_pdf_page_streams(raw_bytes: bytes) -> list[tuple[bytes, bool]]:
             if pages_ref is not None:
                 _collect_kids((int(pages_ref.group(1)), int(pages_ref.group(2))))
 
-    if not ordered_page_keys:
+    if not ordered_pages:
         for obj_key, dict_bytes, _ in objects:
             if _PDF_PAGE_TYPE_PATTERN.search(dict_bytes):
-                ordered_page_keys.append(obj_key)
+                own_res = _resolve_pdf_resources_dict(dict_bytes, obj_map)
+                ordered_pages.append((obj_key, own_res))
 
-    if ordered_page_keys:
-        page_streams: list[tuple[bytes, bool]] = []
-        for page_key in ordered_page_keys:
+    if ordered_pages:
+        page_streams: list[tuple[bytes, bool, dict[bytes, _ToUnicodeCMap]]] = []
+        for page_key, effective_resources in ordered_pages:
             page_dict, _ = obj_map[page_key]
             content_refs: list[tuple[int, int]] = []
             arr_match = _PDF_CONTENTS_ARRAY_PATTERN.search(page_dict)
@@ -907,15 +1425,24 @@ def _extract_pdf_page_streams(raw_bytes: bytes) -> list[tuple[bytes, bool]]:
                 ref_entry = obj_map.get(ref_key)
                 if ref_entry is not None and ref_entry[1]:
                     merged_chunks.append(ref_entry[1])
-            page_streams.append((b"\n".join(merged_chunks), False))
+            font_cmaps = _resolve_pdf_page_font_cmaps(effective_resources, obj_map, cmap_cache)
+            page_streams.append((b"\n".join(merged_chunks), False, font_cmaps))
         return page_streams
 
-    # 兜底：存在流对象但缺少 /Type /Page 元数据时，汇总非图像流对象
-    non_empty_streams = [stream_bytes for _, dict_bytes, stream_bytes in objects if stream_bytes and not _PDF_IMAGE_SUBTYPE_PATTERN.search(dict_bytes)]
+    # 兜底：存在流对象但缺少 /Type /Page 元数据时，汇总非图像、非 ObjStm/XRef/CMap 流对象
+    non_empty_streams = [
+        stream_bytes
+        for _, dict_bytes, stream_bytes in objects
+        if stream_bytes
+        and not _PDF_IMAGE_SUBTYPE_PATTERN.search(dict_bytes)
+        and not _PDF_OBJSTM_TYPE_PATTERN.search(dict_bytes)
+        and not _PDF_XREF_TYPE_PATTERN.search(dict_bytes)
+        and b"begincmap" not in stream_bytes
+    ]
     if non_empty_streams:
-        return [(stream_bytes, False) for stream_bytes in non_empty_streams]
+        return [(stream_bytes, False, {}) for stream_bytes in non_empty_streams]
 
-    return [(raw_bytes, False)]
+    return [(raw_bytes, False, {})]
 
 
 def sample_pdf_pages(raw_bytes: bytes, max_samples: int = 16) -> PDFSampleResult:
@@ -960,7 +1487,7 @@ def sample_pdf_pages(raw_bytes: bytes, max_samples: int = 16) -> PDFSampleResult
     scan_pages = 0
 
     for idx in indices:
-        stream_bytes, explicit_scan = page_streams[idx]
+        stream_bytes, explicit_scan, font_cmaps = page_streams[idx]
         if explicit_scan:
             samples.append(
                 PDFPageSample(
@@ -974,7 +1501,7 @@ def sample_pdf_pages(raw_bytes: bytes, max_samples: int = 16) -> PDFSampleResult
             scan_pages += 1
             continue
 
-        body_text, invisible_text, has_image_op = _extract_pdf_stream_layers(stream_bytes)
+        body_text, invisible_text, has_image_op = _extract_pdf_stream_layers(stream_bytes, font_cmaps=font_cmaps)
         visible_chars = _count_visible_chars(body_text)
         invisible_chars = _count_visible_chars(invisible_text)
         is_scan = visible_chars == 0 or (has_image_op and visible_chars < _MIN_PDF_IMAGE_PAGE_CHARS)
@@ -1003,7 +1530,7 @@ def sample_pdf_pages(raw_bytes: bytes, max_samples: int = 16) -> PDFSampleResult
 
 
 def decode_pdf(raw_bytes: bytes) -> DecodedDocument:
-    """使用标准库解析 PDF 文档，提取逐页正文与 3 Tr / 7 Tr 不可见层文本。"""
+    """使用标准库解析 PDF 文档，提取逐页正文（支持 /ObjStm 与 /ToUnicode CMap）及不可见层文本。"""
     is_encrypted = bool(_PDF_ENCRYPT_PATTERN.search(raw_bytes))
     if is_encrypted:
         return DecodedDocument(
@@ -1018,7 +1545,7 @@ def decode_pdf(raw_bytes: bytes) -> DecodedDocument:
     pages: list[DecodedPage] = []
     body_texts: list[str] = []
 
-    for page_no, (stream_bytes, explicit_scan) in enumerate(page_streams, start=1):
+    for page_no, (stream_bytes, explicit_scan, font_cmaps) in enumerate(page_streams, start=1):
         if explicit_scan:
             pages.append(
                 DecodedPage(
@@ -1032,7 +1559,7 @@ def decode_pdf(raw_bytes: bytes) -> DecodedDocument:
             )
             continue
 
-        body_text, invisible_text, has_image_op = _extract_pdf_stream_layers(stream_bytes)
+        body_text, invisible_text, has_image_op = _extract_pdf_stream_layers(stream_bytes, font_cmaps=font_cmaps)
         visible_chars = _count_visible_chars(body_text)
         is_scan = visible_chars == 0 or (has_image_op and visible_chars < _MIN_PDF_IMAGE_PAGE_CHARS)
 
@@ -1160,7 +1687,7 @@ def _parse_docx_table(tbl_elem: ET.Element) -> list[list[str]]:
 
 def decode_docx(raw_bytes: bytes) -> DecodedDocument:
     """解析 DOCX 容器中的标题、段落、合并单元格表格及内嵌媒体计数。"""
-    with zipfile.ZipFile(io.BytesIO(raw_bytes)) as archive:
+    with BoundedZipReader(raw_bytes) as archive:
         names = archive.namelist()
         media_entries = sorted(
             (name for name in names if name.replace("\\", "/").lower().startswith("word/media/") and not name.endswith("/")),
@@ -1280,7 +1807,7 @@ def _parse_cell_ref(ref: str) -> tuple[int, int] | None:
     return row_idx, col_idx
 
 
-def _parse_xlsx_shared_strings(archive: zipfile.ZipFile, lower_map: dict[str, str]) -> list[str]:
+def _parse_xlsx_shared_strings(archive: BoundedZipReader, lower_map: dict[str, str]) -> list[str]:
     """解析 ``xl/sharedStrings.xml`` 共享字符串表。"""
     entry = lower_map.get("xl/sharedstrings.xml")
     if entry is None:
@@ -1295,7 +1822,7 @@ def _parse_xlsx_shared_strings(archive: zipfile.ZipFile, lower_map: dict[str, st
     return strings
 
 
-def _resolve_xlsx_sheets(archive: zipfile.ZipFile, lower_map: dict[str, str]) -> list[tuple[str, str]]:
+def _resolve_xlsx_sheets(archive: BoundedZipReader, lower_map: dict[str, str]) -> list[tuple[str, str]]:
     """按 ``xl/workbook.xml`` 声明顺序解析工作表名称与对应 XML 路径。"""
     rel_targets: dict[str, str] = {}
     rels_entry = lower_map.get("xl/_rels/workbook.xml.rels")
@@ -1429,7 +1956,7 @@ def _parse_xlsx_worksheet(xml_bytes: bytes, shared_strings: list[str]) -> list[l
 
 def decode_xlsx(raw_bytes: bytes) -> DecodedDocument:
     """解析 XLSX 工作簿，将每个工作表转换为独立页与结构化表格。"""
-    with zipfile.ZipFile(io.BytesIO(raw_bytes)) as archive:
+    with BoundedZipReader(raw_bytes) as archive:
         lower_map = {name.replace("\\", "/").lstrip("/").lower(): name for name in archive.namelist()}
         shared_strings = _parse_xlsx_shared_strings(archive, lower_map)
         sheets = _resolve_xlsx_sheets(archive, lower_map)
@@ -1492,7 +2019,7 @@ def decode_xlsx(raw_bytes: bytes) -> DecodedDocument:
 # ---------------------------------------------------------------------------
 
 
-def _resolve_pptx_slides(archive: zipfile.ZipFile, lower_map: dict[str, str]) -> list[str]:
+def _resolve_pptx_slides(archive: BoundedZipReader, lower_map: dict[str, str]) -> list[str]:
     """按 ``ppt/presentation.xml`` 幻灯片顺序解析 slide XML 路径列表。"""
     rel_targets: dict[str, str] = {}
     rels_entry = lower_map.get("ppt/_rels/presentation.xml.rels")
@@ -1530,7 +2057,7 @@ def _resolve_pptx_slides(archive: zipfile.ZipFile, lower_map: dict[str, str]) ->
 
 
 def _find_pptx_notes_entry(
-    archive: zipfile.ZipFile,
+    archive: BoundedZipReader,
     lower_map: dict[str, str],
     slide_entry: str,
 ) -> str | None:
@@ -1605,7 +2132,7 @@ def _parse_pptx_table(tbl_elem: ET.Element) -> list[list[str]]:
 
 
 def _find_pptx_slide_image_entry(
-    archive: zipfile.ZipFile,
+    archive: BoundedZipReader,
     lower_map: dict[str, str],
     slide_entry: str,
 ) -> str | None:
@@ -1634,7 +2161,7 @@ def _find_pptx_slide_image_entry(
 
 def decode_pptx(raw_bytes: bytes) -> DecodedDocument:
     """解析 PPTX 幻灯片正文、表格、``ContentLayer.NOTES`` 备注层及媒体计数。"""
-    with zipfile.ZipFile(io.BytesIO(raw_bytes)) as archive:
+    with BoundedZipReader(raw_bytes) as archive:
         names = archive.namelist()
         lower_map = {name.replace("\\", "/").lstrip("/").lower(): name for name in names}
         media_entries = sorted(
@@ -1643,6 +2170,7 @@ def decode_pptx(raw_bytes: bytes) -> DecodedDocument:
         )
         media_count = len(media_entries)
         slides = _resolve_pptx_slides(archive, lower_map)
+        image_cache: dict[str, bytes] = {}
 
         pages: list[DecodedPage] = []
         body_texts: list[str] = []
@@ -1710,7 +2238,11 @@ def decode_pptx(raw_bytes: bytes) -> DecodedDocument:
             slide_img_entry = _find_pptx_slide_image_entry(archive, lower_map, slide_entry)
             if slide_img_entry is None and media_entries:
                 slide_img_entry = media_entries[page_no - 1] if page_no - 1 < len(media_entries) else media_entries[0]
-            slide_img_bytes = archive.read(slide_img_entry) if slide_img_entry is not None else None
+            slide_img_bytes: bytes | None = None
+            if slide_img_entry is not None:
+                if slide_img_entry not in image_cache:
+                    image_cache[slide_img_entry] = archive.read(slide_img_entry)
+                slide_img_bytes = image_cache[slide_img_entry]
             slide_img_mime = _guess_image_mime(slide_img_entry or "", slide_img_bytes)
 
             page_body = "\n".join(page_text_parts)
@@ -1744,7 +2276,7 @@ def decode_pptx(raw_bytes: bytes) -> DecodedDocument:
 # ---------------------------------------------------------------------------
 
 
-def _resolve_ofd_page_entries(archive: zipfile.ZipFile, lower_map: dict[str, str]) -> tuple[list[str], bool]:
+def _resolve_ofd_page_entries(archive: BoundedZipReader, lower_map: dict[str, str]) -> tuple[list[str], bool]:
     """解析 ``OFD.xml`` 获取有序页面 ``Content.xml`` 路径列表及电子签章存在标记。"""
     has_signatures = any(key.endswith(("signatures.xml", ".esl")) for key in lower_map)
     page_entries: list[str] = []
@@ -1787,7 +2319,7 @@ def _resolve_ofd_page_entries(archive: zipfile.ZipFile, lower_map: dict[str, str
 
 def decode_ofd(raw_bytes: bytes) -> DecodedDocument:
     """解析 OFD 国家标准版式文档，提取 ``TextCode`` 文本、签章标记与图像资源计数。"""
-    with zipfile.ZipFile(io.BytesIO(raw_bytes)) as archive:
+    with BoundedZipReader(raw_bytes) as archive:
         names = archive.namelist()
         lower_map = {name.replace("\\", "/").lstrip("/").lower(): name for name in names}
         image_entries = sorted(
@@ -1796,6 +2328,7 @@ def decode_ofd(raw_bytes: bytes) -> DecodedDocument:
         )
         media_count = len(image_entries)
         page_entries, has_signatures = _resolve_ofd_page_entries(archive, lower_map)
+        image_cache: dict[str, bytes] = {}
 
         pages: list[DecodedPage] = []
         body_texts: list[str] = []
@@ -1821,7 +2354,9 @@ def decode_ofd(raw_bytes: bytes) -> DecodedDocument:
             page_img_mime = "image/png"
             if image_entries:
                 img_entry = image_entries[page_no - 1] if page_no - 1 < len(image_entries) else image_entries[0]
-                page_img_bytes = archive.read(img_entry)
+                if img_entry not in image_cache:
+                    image_cache[img_entry] = archive.read(img_entry)
+                page_img_bytes = image_cache[img_entry]
                 page_img_mime = _guess_image_mime(img_entry, page_img_bytes)
 
             page_text = "\n".join(text_lines)
@@ -2607,6 +3142,12 @@ def _parse_doc_blocks(raw_text: str) -> list[DecodedBlock]:
 
 def decode_doc(raw_bytes: bytes) -> DecodedDocument:
     """解析传统 Word 二进制 ``.doc``（MS-DOC），提取正文、表格、加密状态与内嵌图像。"""
+    if is_encrypted_ooxml_ole2(raw_bytes):
+        raise CustomException(
+            status_code=422,
+            detail="ERR_DOC_ENCRYPTED: 检测到密码加密的 OOXML OLE2 容器文档，请先解除密码保护",
+            custom_code=42202,
+        )
     streams = _parse_ole2_streams(raw_bytes)
     word_doc = _lookup_stream_ci(streams, "WordDocument")
     if word_doc is None or len(word_doc) < 32:
@@ -2965,6 +3506,12 @@ def _parse_biff8_worksheet(
 
 def decode_xls(raw_bytes: bytes) -> DecodedDocument:
     """解析传统 Excel BIFF8 ``.xls`` 工作簿，支持加密检测、SST+CONTINUE、单元格数值与合并区域。"""
+    if is_encrypted_ooxml_ole2(raw_bytes):
+        raise CustomException(
+            status_code=422,
+            detail="ERR_DOC_ENCRYPTED: 检测到密码加密的 OOXML OLE2 容器文档，请先解除密码保护",
+            custom_code=42202,
+        )
     streams = _parse_ole2_streams(raw_bytes)
     workbook = _lookup_stream_ci(streams, "Workbook", "Book")
     if workbook is None or len(workbook) < 8:
@@ -3117,6 +3664,12 @@ def _extract_ppt_notes_slide_ref(data: bytes, start: int, end: int) -> int | Non
 
 def decode_ppt(raw_bytes: bytes) -> DecodedDocument:
     """解析传统 PowerPoint ``.ppt`` 二进制演示文稿，提取幻灯片正文、备注层与内嵌图像。"""
+    if is_encrypted_ooxml_ole2(raw_bytes):
+        raise CustomException(
+            status_code=422,
+            detail="ERR_DOC_ENCRYPTED: 检测到密码加密的 OOXML OLE2 容器文档，请先解除密码保护",
+            custom_code=42202,
+        )
     streams = _parse_ole2_streams(raw_bytes)
     ppt_stream = _lookup_stream_ci(streams, "PowerPoint Document")
     if ppt_stream is None or len(ppt_stream) < 8:
@@ -3368,7 +3921,7 @@ def _read_biff12_wide_string(payload: bytes, offset: int) -> tuple[str, int]:
     return payload[start:end].decode("utf-16-le", errors="replace"), end
 
 
-def _parse_xlsb_shared_strings(archive: zipfile.ZipFile, lower_map: dict[str, str]) -> list[str]:
+def _parse_xlsb_shared_strings(archive: BoundedZipReader, lower_map: dict[str, str]) -> list[str]:
     """解析 ``xl/sharedStrings.bin`` 中的 ``BrtSSTItem``（0x0013）共享字符串表。"""
     entry = lower_map.get("xl/sharedstrings.bin")
     if entry is None:
@@ -3381,7 +3934,7 @@ def _parse_xlsb_shared_strings(archive: zipfile.ZipFile, lower_map: dict[str, st
     return strings
 
 
-def _resolve_xlsb_sheets(archive: zipfile.ZipFile, lower_map: dict[str, str]) -> list[tuple[str, str]]:
+def _resolve_xlsb_sheets(archive: BoundedZipReader, lower_map: dict[str, str]) -> list[tuple[str, str]]:
     """解析 ``xl/workbook.bin`` 中的 ``BrtBundleSh``（0x009C）与关系表以获取有序工作表路径。"""
     wb_entry = lower_map.get("xl/workbook.bin")
     if wb_entry is None:
@@ -3478,7 +4031,7 @@ def _parse_xlsb_worksheet(sheet_bytes: bytes, shared_strings: list[str]) -> list
 
 def decode_xlsb(raw_bytes: bytes) -> DecodedDocument:
     """解析二进制 Excel BIFF12 ``.xlsb`` 工作簿为结构化工作表表格。"""
-    with zipfile.ZipFile(io.BytesIO(raw_bytes)) as archive:
+    with BoundedZipReader(raw_bytes) as archive:
         lower_map = {name.replace("\\", "/").lstrip("/").lower(): name for name in archive.namelist()}
         shared_strings = _parse_xlsb_shared_strings(archive, lower_map)
         sheets = _resolve_xlsb_sheets(archive, lower_map)
@@ -3551,6 +4104,12 @@ def decode_document(
     Returns:
         结构化的 ``DecodedDocument`` 结果。
     """
+    if is_encrypted_ooxml_ole2(raw_bytes):
+        raise CustomException(
+            status_code=422,
+            detail="ERR_DOC_ENCRYPTED: 检测到密码加密的 OOXML OLE2 容器文档，请先解除密码保护",
+            custom_code=42202,
+        )
     doc_format = detect_document_format(filename, raw_bytes, mime_type=mime_type)
 
     if doc_format == DocumentFormat.PDF:
@@ -3602,6 +4161,10 @@ def decode_document(
 
 
 __all__ = [
+    "DEFAULT_MAX_ZIP_COMPRESSION_RATIO",
+    "DEFAULT_MAX_ZIP_ENTRIES",
+    "DEFAULT_MAX_ZIP_UNCOMPRESSED_BYTES",
+    "BoundedZipReader",
     "DecodedBlock",
     "DecodedDocument",
     "DecodedPage",
@@ -3625,6 +4188,8 @@ __all__ = [
     "decode_xlsb",
     "decode_xlsx",
     "detect_document_format",
+    "is_encrypted_ooxml_ole2",
     "parse_html_table_to_rows",
     "sample_pdf_pages",
+    "validate_zip_archive_bounded",
 ]

@@ -7,6 +7,8 @@
 import base64
 import hashlib
 import inspect
+import re
+import time
 from collections.abc import Awaitable, Callable, Sequence
 from enum import StrEnum
 from typing import Any, Protocol, runtime_checkable
@@ -15,11 +17,14 @@ from loguru import logger
 from pydantic import BaseModel, Field, ValidationError
 
 from app.core.custom_exception import CustomException
-from app.core.enums import BBoxPrecision, VisionProviderKind
+from app.core.enums import BBoxPrecision, CircuitCompartment, QoSPriority, VisionProviderKind
 from app.integrations.model_gateway import ModelGatewayClient, ModelGatewayError
+from app.integrations.qos import WEIGHT_TEXT_UNIT, WEIGHT_VLM_PAGE, LeaseToken, QoSGovernor
 from app.integrations.storage import RustFSClient
 
 VisionTransport = Callable[[dict[str, Any]], dict[str, Any] | Awaitable[dict[str, Any]]]
+
+_MODEL_VER_SANITIZE_PATTERN = re.compile(r"[^a-zA-Z0-9._-]+")
 
 DEFAULT_QWEN_TEMPERATURE = 0.0
 DEFAULT_QWEN_REPETITION_PENALTY = 1.02
@@ -91,6 +96,65 @@ class VisionPageResult(BaseModel):
         examples=[False],
     )
 
+    def to_markdown(self) -> str:
+        """将页面正文与结构化表格渲染为完整 Markdown，保留表格标题并转义单元格管道符。"""
+        parts: list[str] = []
+        cleaned_text = self.text.strip()
+        if cleaned_text:
+            parts.append(cleaned_text)
+        for table in self.tables:
+            rendered = render_vision_table_markdown(table)
+            if rendered:
+                parts.append(rendered)
+        return "\n\n".join(parts)
+
+
+def escape_markdown_table_cell(value: Any) -> str:
+    r"""对 Markdown 表格单元格文本执行换行折叠与管道符转义（``|`` -> ``\|``）。"""
+    text = "" if value is None else str(value)
+    collapsed = text.replace("\r\n", " ").replace("\r", " ").replace("\n", " ").strip()
+    return collapsed.replace("|", r"\|")
+
+
+def render_vision_table_markdown(table: dict[str, Any]) -> str:
+    """将视觉解析产出的表格字典渲染为 Markdown，保留 ``title`` 并转义单元格中的 ``|``。
+
+    Args:
+        table: 包含可选 ``title``、``headers`` 及 ``rows`` 字段的视觉表格字典。
+
+    Returns:
+        渲染后的 Markdown 字符串；若无标题且无有效行则返回空字符串。
+    """
+    if not isinstance(table, dict):
+        return ""
+
+    raw_title = table.get("title")
+    title = str(raw_title).strip() if isinstance(raw_title, str) else ""
+
+    all_rows: list[list[str]] = []
+    raw_headers = table.get("headers")
+    if isinstance(raw_headers, list) and raw_headers:
+        all_rows.append([escape_markdown_table_cell(cell) for cell in raw_headers])
+
+    raw_rows = table.get("rows")
+    if isinstance(raw_rows, list):
+        all_rows.extend([escape_markdown_table_cell(cell) for cell in row] for row in raw_rows if isinstance(row, (list, tuple)))
+
+    lines: list[str] = []
+    if title:
+        lines.append(f"### {title}")
+
+    if all_rows:
+        col_count = max(len(row) for row in all_rows)
+        if col_count > 0:
+            padded_rows = [row + [""] * (col_count - len(row)) for row in all_rows]
+            header_row = padded_rows[0]
+            lines.append("| " + " | ".join(header_row) + " |")
+            lines.append("| " + " | ".join("---" for _ in range(col_count)) + " |")
+            lines.extend("| " + " | ".join(data_row) + " |" for data_row in padded_rows[1:])
+
+    return "\n".join(lines)
+
 
 @runtime_checkable
 class VisionProvider(Protocol):
@@ -114,15 +178,29 @@ def compute_image_sha256(image_bytes: bytes) -> str:
     return hashlib.sha256(image_bytes).hexdigest()
 
 
-def build_vision_cache_key(provider_kind: VisionProviderKind | str, image_sha256: str) -> str:
-    """构造视觉解析 SHA-256 页面缓存对象键。"""
+def _normalize_cache_model_ver(model_ver: str) -> str:
+    """规范化视觉缓存键中的模型版本段，避免路径穿越与空段。"""
+    cleaned = _MODEL_VER_SANITIZE_PATTERN.sub("_", str(model_ver or "").strip()).strip("._")
+    return cleaned or "default"
+
+
+def build_vision_cache_key(
+    provider_kind: VisionProviderKind | str,
+    image_sha256: str,
+    page_no: int = 1,
+    model_ver: str = "",
+) -> str:
+    """按 ``(provider_kind, model_ver, sha256, page_no)`` 构造视觉解析页面缓存对象键。"""
     kind_value = provider_kind.value if isinstance(provider_kind, VisionProviderKind) else str(provider_kind).strip().lower()
     digest = image_sha256.strip().lower()
     if not kind_value:
         raise ValueError("provider_kind 不能为空")
     if len(digest) < 4:
         raise ValueError("image_sha256 长度不能少于 4 个字符")
-    return f"vision_cache/{kind_value}/{digest}.json"
+    if int(page_no) < 1:
+        raise ValueError("page_no 必须大于等于 1")
+    normalized_ver = _normalize_cache_model_ver(model_ver)
+    return f"vision_cache/{kind_value}/{normalized_ver}/{digest}_p{int(page_no)}.json"
 
 
 def _has_meaningful_chars(segment: str) -> bool:
@@ -296,12 +374,14 @@ class _BaseVisionProvider:
         endpoint_path: str | None = None,
         timeout_seconds: float | None = None,
         transport: VisionTransport | None = None,
+        model_ver: str = "",
     ) -> None:
-        """初始化视觉提供方的模型网关、接口路径、超时预算与可注入传输适配器。"""
+        """初始化视觉提供方的模型网关、接口路径、超时预算、模型版本与可注入传输适配器。"""
         self.gateway = gateway
         self.endpoint_path = endpoint_path or self.default_endpoint_path
         self.timeout_seconds = timeout_seconds
         self._transport = transport
+        self.model_ver = str(model_ver or "").strip()
 
     def _build_payload(
         self,
@@ -309,15 +389,20 @@ class _BaseVisionProvider:
         *,
         page_no: int,
         mime_type: str,
+        prefer_layout: bool = False,
     ) -> dict[str, Any]:
         """构造发送至视觉后端的标准化 JSON 请求载荷。"""
-        return {
+        payload: dict[str, Any] = {
             "provider": self.kind.value,
             "page_no": page_no,
             "mime_type": mime_type,
             "image_base64": base64.b64encode(image_bytes).decode("ascii"),
             "image_sha256": compute_image_sha256(image_bytes),
+            "prefer_layout": bool(prefer_layout),
         }
+        if self.model_ver:
+            payload["model_ver"] = self.model_ver
+        return payload
 
     async def _invoke(self, payload: dict[str, Any]) -> dict[str, Any]:
         """优先调用可注入本地传输函数，否则经 ModelGatewayClient 发送异步 HTTP 请求。"""
@@ -346,8 +431,9 @@ class _BaseVisionProvider:
         self,
         image_bytes: bytes,
         *,
-        page_no: int,
+        page_no: int = 1,
         mime_type: str = "image/png",
+        prefer_layout: bool = False,
     ) -> VisionPageResult:
         """解析单页图像并返回结构化页面结果。"""
         if page_no < 1:
@@ -359,6 +445,7 @@ class _BaseVisionProvider:
             image_bytes,
             page_no=page_no,
             mime_type=mime_type,
+            prefer_layout=prefer_layout,
         )
         response = await self._invoke(payload)
         text = _extract_response_text(response)
@@ -414,6 +501,7 @@ class QwenVlmFallbackProvider(_BaseVisionProvider):
         endpoint_path: str | None = None,
         timeout_seconds: float | None = None,
         transport: VisionTransport | None = None,
+        model_ver: str = "",
         model_name: str = "qwen-vl",
         temperature: float = DEFAULT_QWEN_TEMPERATURE,
         repetition_penalty: float = DEFAULT_QWEN_REPETITION_PENALTY,
@@ -427,6 +515,7 @@ class QwenVlmFallbackProvider(_BaseVisionProvider):
             endpoint_path=endpoint_path,
             timeout_seconds=timeout_seconds,
             transport=transport,
+            model_ver=model_ver,
         )
         self.model_name = model_name
         self.temperature = float(temperature)
@@ -441,12 +530,14 @@ class QwenVlmFallbackProvider(_BaseVisionProvider):
         *,
         page_no: int,
         mime_type: str,
+        prefer_layout: bool = False,
     ) -> dict[str, Any]:
         """构造包含防重复循环采样参数的 VLM 请求载荷。"""
         base_payload = super()._build_payload(
             image_bytes,
             page_no=page_no,
             mime_type=mime_type,
+            prefer_layout=prefer_layout,
         )
         base_payload.update(
             {
@@ -462,14 +553,16 @@ class QwenVlmFallbackProvider(_BaseVisionProvider):
         self,
         image_bytes: bytes,
         *,
-        page_no: int,
+        page_no: int = 1,
         mime_type: str = "image/png",
+        prefer_layout: bool = False,
     ) -> VisionPageResult:
         """执行 VLM 页面解析并应用 N-gram 重复循环熔断与精度降级保护。"""
         raw_result = await super().parse_page(
             image_bytes,
             page_no=page_no,
             mime_type=mime_type,
+            prefer_layout=prefer_layout,
         )
         trimmed_text, loop_detected = detect_and_trim_ngram_loop(
             raw_result.text,
@@ -491,7 +584,7 @@ class QwenVlmFallbackProvider(_BaseVisionProvider):
 
 
 class VisionPageCache:
-    """基于 RustFS 的单页视觉解析 SHA-256 持久化缓存。"""
+    """基于 RustFS 的单页视觉解析 ``(provider_kind, model_ver, sha256, page_no)`` 持久化缓存。"""
 
     def __init__(
         self,
@@ -507,11 +600,17 @@ class VisionPageCache:
         provider_kind: VisionProviderKind,
         image_bytes: bytes,
         *,
-        page_no: int,
+        page_no: int = 1,
+        model_ver: str = "",
     ) -> VisionPageResult | None:
-        """按提供方与图像 SHA-256 查询缓存，命中时返回 ``cached=True`` 的页面结果。"""
+        """按 ``(provider_kind, model_ver, sha256, page_no)`` 查询缓存，命中时返回 ``cached=True`` 的页面结果。"""
         digest = compute_image_sha256(image_bytes)
-        cache_key = build_vision_cache_key(provider_kind, digest)
+        cache_key = build_vision_cache_key(
+            provider_kind,
+            digest,
+            page_no=page_no,
+            model_ver=model_ver,
+        )
         try:
             raw_bytes = await self.storage.get_object(self.bucket, cache_key)
         except FileNotFoundError:
@@ -538,12 +637,22 @@ class VisionPageCache:
         provider_kind: VisionProviderKind,
         image_bytes: bytes,
         result: VisionPageResult,
+        *,
+        page_no: int | None = None,
+        model_ver: str = "",
     ) -> str:
-        """将视觉单页解析结果写入 ``vision_cache/{provider_kind}/{sha256}.json``。"""
+        """将视觉单页解析结果写入 ``vision_cache/{provider_kind}/{model_ver}/{sha256}_p{page_no}.json``。"""
         digest = compute_image_sha256(image_bytes)
-        cache_key = build_vision_cache_key(provider_kind, digest)
+        resolved_page_no = result.page_no if page_no is None else int(page_no)
+        cache_key = build_vision_cache_key(
+            provider_kind,
+            digest,
+            page_no=resolved_page_no,
+            model_ver=model_ver,
+        )
         payload = result.model_copy(
             update={
+                "page_no": resolved_page_no,
                 "cached": False,
             },
         ).model_dump_json()
@@ -567,7 +676,7 @@ _RECOVERABLE_PROVIDER_ERRORS = (
 
 
 class VisionProviderRegistry:
-    """视觉解析提供方注册中心，支持四态路由、优先级降级与 SHA-256 缓存。"""
+    """视觉解析提供方注册中心，支持四态路由、QoS 治理、优先级降级与页面缓存。"""
 
     def __init__(
         self,
@@ -577,8 +686,10 @@ class VisionProviderRegistry:
         storage: RustFSClient | None = None,
         cache_bucket: str | None = None,
         low_confidence_threshold: float = DEFAULT_LOW_CONFIDENCE_THRESHOLD,
+        qos_governor: QoSGovernor | None = None,
+        default_qos_priority: QoSPriority = QoSPriority.P1_FASTTRACK,
     ) -> None:
-        """初始化视觉提供方注册表与可选页面缓存。"""
+        """初始化视觉提供方注册表、可选 QoS 治理器与可选页面缓存。"""
         self._providers: dict[VisionProviderKind, VisionProvider] = {}
         if cache is not None:
             self.cache: VisionPageCache | None = cache
@@ -587,6 +698,8 @@ class VisionProviderRegistry:
         else:
             self.cache = None
         self.low_confidence_threshold = max(0.0, min(1.0, float(low_confidence_threshold)))
+        self.qos_governor = qos_governor
+        self.default_qos_priority = default_qos_priority
         if providers:
             for provider in providers:
                 self.register(provider)
@@ -598,6 +711,7 @@ class VisionProviderRegistry:
         *,
         gateway: ModelGatewayClient | None = None,
         storage: RustFSClient | None = None,
+        qos_governor: QoSGovernor | None = None,
     ) -> "VisionProviderRegistry":
         """根据配置中的 ``KB_VISION_PROVIDERS`` 组装视觉提供方注册中心。"""
         raw_names = getattr(settings, "KB_VISION_PROVIDERS", []) or []
@@ -614,6 +728,7 @@ class VisionProviderRegistry:
             providers=providers,
             storage=storage,
             cache_bucket=getattr(settings, "RUSTFS_BUCKET_RAW", None),
+            qos_governor=qos_governor,
         )
 
     def register(self, provider: VisionProvider) -> None:
@@ -668,23 +783,120 @@ class VisionProviderRegistry:
         )
         return [self._providers[kind] for kind in order if kind in self._providers]
 
+    @staticmethod
+    def _provider_cache_model_ver(provider: VisionProvider, explicit_model_ver: str) -> str:
+        """解析缓存键使用的模型版本号，调用方显式指定优先于提供方实例属性。"""
+        if explicit_model_ver.strip():
+            return explicit_model_ver.strip()
+        return str(getattr(provider, "model_ver", "") or "").strip()
+
+    @staticmethod
+    def _provider_qos_weight(provider: VisionProvider) -> int:
+        """按视觉提供方类型计算 QoS 算力权重（VLM 占 3，OCR 占 1）。"""
+        if provider.kind == VisionProviderKind.QWEN_VLM:
+            return WEIGHT_VLM_PAGE
+        return WEIGHT_TEXT_UNIT
+
+    async def _invoke_provider(
+        self,
+        provider: VisionProvider,
+        image_bytes: bytes,
+        *,
+        page_no: int,
+        mime_type: str,
+        prefer_layout: bool,
+        priority: QoSPriority,
+    ) -> VisionPageResult:
+        """在可选 QoS 租约与熔断保护下调用单个视觉解析提供方。"""
+        governor = self.qos_governor
+        lease_token: LeaseToken | None = None
+        if governor is not None:
+            lease_token = await governor.acquire(
+                compartment=CircuitCompartment.VISION,
+                priority=priority,
+                weight=self._provider_qos_weight(provider),
+            )
+            if lease_token is None:
+                raise VisionProviderUnavailableError(
+                    f"视觉提供方 {provider.kind.value} 被 QoS 治理拒绝或熔断: priority={priority.value}",
+                )
+
+        parse_kwargs: dict[str, Any] = {
+            "page_no": page_no,
+            "mime_type": mime_type,
+        }
+        try:
+            sig = inspect.signature(provider.parse_page)
+            if "prefer_layout" in sig.parameters or any(param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()):
+                parse_kwargs["prefer_layout"] = prefer_layout
+        except (TypeError, ValueError):
+            pass
+
+        started = time.perf_counter()
+        try:
+            result = await provider.parse_page(image_bytes, **parse_kwargs)
+            if governor is not None:
+                governor.record_success(
+                    CircuitCompartment.VISION,
+                    rtt_seconds=max(0.0, time.perf_counter() - started),
+                )
+            return result
+        except Exception as exc:
+            if governor is not None:
+                raw_status = getattr(exc, "status_code", None)
+                status_code = int(raw_status) if isinstance(raw_status, int) else None
+                await governor.record_failure_async(
+                    CircuitCompartment.VISION,
+                    status_code=status_code,
+                )
+            raise
+        finally:
+            if governor is not None and lease_token is not None:
+                await governor.release(lease_token)
+
+    async def recognize_page(
+        self,
+        image_bytes: bytes,
+        *,
+        page_no: int = 1,
+        mime_type: str = "image/png",
+        prefer_layout: bool = False,
+        use_cache: bool = True,
+        model_ver: str = "",
+        priority: QoSPriority | str | None = None,
+    ) -> VisionPageResult:
+        """按四态路由与页面缓存识别单页图像（``parse_page_with_fallback`` 的便捷语义入口）。"""
+        return await self.parse_page_with_fallback(
+            image_bytes,
+            page_no=page_no,
+            mime_type=mime_type,
+            prefer_layout=prefer_layout,
+            use_cache=use_cache,
+            model_ver=model_ver,
+            priority=priority,
+        )
+
     async def parse_page_with_fallback(
         self,
         image_bytes: bytes,
         *,
-        page_no: int,
+        page_no: int = 1,
         mime_type: str = "image/png",
         prefer_layout: bool = False,
         use_cache: bool = True,
+        model_ver: str = "",
+        priority: QoSPriority | str | None = None,
     ) -> VisionPageResult:
-        """按四态路由链依次解析单页图像，支持 SHA-256 缓存命中与低置信度/异常降级回退。
+        """按四态路由链依次解析单页图像，支持 QoS 治理、缓存命中与低置信度/异常降级回退。
 
         Args:
             image_bytes: 单页图像原始字节流。
             page_no: 页码（从 1 开始）。
             mime_type: 图像 MIME 类型，默认 ``image/png``。
-            prefer_layout: 是否优先路由至复杂版面解析器（MinerU）。
-            use_cache: 是否启用 SHA-256 页面缓存读写。
+            prefer_layout: 是否优先路由至复杂版面解析器（MinerU）并透传至请求载荷。
+            use_cache: 是否启用 ``(provider_kind, model_ver, sha256, page_no)`` 页面缓存读写。
+            model_ver: 可选显式模型版本标识，用于区分不同版本缓存条目。
+            priority: 可选 QoS 调度优先级（默认 ``self.default_qos_priority``）。
 
         Returns:
             最终采纳的 ``VisionPageResult``。
@@ -699,28 +911,37 @@ class VisionProviderRegistry:
                 custom_code=42201,
             )
 
+        effective_priority = (
+            self.default_qos_priority if priority is None else (priority if isinstance(priority, QoSPriority) else QoSPriority(str(priority).strip().lower()))
+        )
         chain = self._resolve_chain(prefer_layout=prefer_layout)
         best_result: VisionPageResult | None = None
+        best_model_ver = ""
         last_error: Exception | None = None
         had_failure = False
 
         for index, provider in enumerate(chain):
             has_next = index < len(chain) - 1
+            cache_model_ver = self._provider_cache_model_ver(provider, model_ver)
 
             if use_cache and self.cache is not None:
                 cached_result = await self.cache.get(
                     provider.kind,
                     image_bytes,
                     page_no=page_no,
+                    model_ver=cache_model_ver,
                 )
                 if cached_result is not None:
                     return cached_result
 
             try:
-                result = await provider.parse_page(
+                result = await self._invoke_provider(
+                    provider,
                     image_bytes,
                     page_no=page_no,
                     mime_type=mime_type,
+                    prefer_layout=prefer_layout,
+                    priority=effective_priority,
                 )
             except _RECOVERABLE_PROVIDER_ERRORS as exc:
                 had_failure = True
@@ -732,6 +953,7 @@ class VisionProviderRegistry:
             if needs_fallback:
                 if best_result is None or result.confidence > best_result.confidence:
                     best_result = result
+                    best_model_ver = cache_model_ver
                 logger.info(
                     f"视觉提供方结果置信度偏低或为空，尝试降级增强: provider={provider.kind.value}, confidence={result.confidence}, page_no={page_no}",
                 )
@@ -742,7 +964,13 @@ class VisionProviderRegistry:
             }
             final_result = result.model_copy(update=degraded_patch) if had_failure and not result.degraded else result
             if use_cache and self.cache is not None:
-                await self.cache.put(provider.kind, image_bytes, final_result)
+                await self.cache.put(
+                    provider.kind,
+                    image_bytes,
+                    final_result,
+                    page_no=page_no,
+                    model_ver=cache_model_ver,
+                )
             return final_result
 
         if best_result is not None:
@@ -751,7 +979,13 @@ class VisionProviderRegistry:
             }
             final_best = best_result.model_copy(update=degraded_patch) if had_failure and not best_result.degraded else best_result
             if use_cache and self.cache is not None:
-                await self.cache.put(final_best.provider_kind, image_bytes, final_best)
+                await self.cache.put(
+                    final_best.provider_kind,
+                    image_bytes,
+                    final_best,
+                    page_no=page_no,
+                    model_ver=best_model_ver,
+                )
             return final_best
 
         raise CustomException(
@@ -782,4 +1016,6 @@ __all__ = [
     "build_vision_cache_key",
     "compute_image_sha256",
     "detect_and_trim_ngram_loop",
+    "escape_markdown_table_cell",
+    "render_vision_table_markdown",
 ]

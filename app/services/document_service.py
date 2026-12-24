@@ -1152,13 +1152,14 @@ async def execute_claimed_ingest_run(
         final_ingest_status = DocumentIngestStatus.COMPLETED_WITH_DEGRADATION.value if has_degradation else DocumentIngestStatus.COMPLETED.value
         final_run_status = IngestRunStatus.DEGRADED.value if has_degradation else IngestRunStatus.SUCCEEDED.value
 
+        # 暂存蓝绿目标版本到 Outbox 载荷：在 UPSERT_INDEX 确认前保留既有 active_version/active_build_uid 避免检索黑窗。
+        previous_active_version = int(doc.active_version or 0)
+        previous_build_uid = doc.active_build_uid
+        previous_lifecycle_status = str(doc.lifecycle_status)
+
         doc_update_values: dict[str, Any] = {
             "std_series_key": dom.std_series_key,
             "std_year": dom.std_year,
-            "active_version": doc_version,
-            "active_build_uid": build_uid,
-            "docpack_object_key": docpack_object_key,
-            "lifecycle_status": target_lifecycle,
             "ingest_status": final_ingest_status,
             "heartbeat_time": None,
         }
@@ -1197,6 +1198,21 @@ async def execute_claimed_ingest_run(
             final_checkpoint["last_window_page"] = window_checkpoints[-1].get("page_end")
         ingest_run.checkpoint_json = final_checkpoint
 
+        outbox_payload: dict[str, Any] = {
+            "doc_uid": doc.doc_uid,
+            "doc_version": doc_version,
+            "build_uid": build_uid,
+            "target_version": doc_version,
+            "target_build_uid": build_uid,
+            "previous_version": previous_active_version,
+            "previous_build_uid": previous_build_uid,
+            "chunk_count": len(chunks),
+            "lifecycle_status": target_lifecycle,
+            "docpack_object_key": docpack_object_key,
+        }
+        if superseded_by_uid is not None:
+            outbox_payload["superseded_by_doc_uid"] = superseded_by_uid
+
         outbox_event = await enqueue_outbox_event(
             session,
             tenant_id=tenant_id,
@@ -1214,14 +1230,7 @@ async def execute_claimed_ingest_run(
                 OutboxEventType.UPSERT_INDEX.value,
             ),
             event_type=OutboxEventType.UPSERT_INDEX,
-            payload={
-                "doc_uid": doc.doc_uid,
-                "doc_version": doc_version,
-                "build_uid": build_uid,
-                "chunk_count": len(chunks),
-                "lifecycle_status": target_lifecycle,
-                "docpack_object_key": docpack_object_key,
-            },
+            payload=outbox_payload,
             auto_commit=False,
         )
 
@@ -1291,13 +1300,14 @@ async def execute_claimed_ingest_run(
         if owned_gateway is not None:
             await owned_gateway.close()
 
-    await dispatch_single_outbox_event(
+    dispatch_result = await dispatch_single_outbox_event(
         session,
         outbox_event,
         opensearch_gateway=opensearch_gateway,
         index_store=index_store,
         settings=cfg,
     )
+    promoted = bool(dispatch_result.get("acked"))
 
     return {
         "http_status": 200,
@@ -1306,13 +1316,15 @@ async def execute_claimed_ingest_run(
         "build_uid": build_uid,
         "release_code": release_code,
         "doc_version": doc_version,
-        "active_version": doc_version,
-        "lifecycle_status": target_lifecycle,
+        "active_version": doc_version if promoted else previous_active_version,
+        "active_build_uid": build_uid if promoted else previous_build_uid,
+        "lifecycle_status": target_lifecycle if promoted else previous_lifecycle_status,
         "ingest_status": final_ingest_status,
         "run_status": final_run_status,
         "chunk_count": len(chunks),
         "warnings": all_warnings,
         "docpack_object_key": docpack_object_key,
+        "outbox_acked": promoted,
         "idempotent_hit": False,
     }
 

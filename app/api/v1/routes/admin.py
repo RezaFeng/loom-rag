@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.deps import TenantScope, get_db_session, get_tenant_scope
 from app.components.builtin import ensure_builtin_operators_registered
 from app.core.config import BaseConfig, get_config
+from app.core.custom_exception import CustomException
 from app.core.response import api_response
 from app.integrations.qos import QoSGovernor
 from app.pipelines.registry import global_operator_registry
@@ -28,7 +29,11 @@ from app.schemas.pipeline import (
 from app.services.document_service import list_canonical_tags
 from app.services.release_service import publish_kb_release, validate_single_pipeline
 
-router = APIRouter(prefix="/admin", tags=["管理与诊断"])
+router = APIRouter(
+    prefix="/admin",
+    tags=["管理与诊断"],
+    dependencies=[Depends(get_tenant_scope)],
+)
 
 
 @router.get(
@@ -37,12 +42,14 @@ router = APIRouter(prefix="/admin", tags=["管理与诊断"])
     summary="查询已注册的版本化算子目录",
 )
 async def list_operators(
+    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
     kind: Annotated[
         str | None,
         Query(min_length=1, max_length=32, description="按算子类型过滤（ingest/retrieve）"),
     ] = None,
 ) -> JSONResponse:
     """确保内置算子已注册并返回版本化算子规格元数据列表。"""
+    del scope
     ensure_builtin_operators_registered()
     specs = [spec.to_metadata() for spec in global_operator_registry.list_specs(kind=kind)]
     return api_response(data=specs)
@@ -55,8 +62,10 @@ async def list_operators(
 )
 async def validate_pipeline_release(
     payload: PipelineValidateIn,
+    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
 ) -> JSONResponse:
     """执行 YAML/JSON 流水线静态类型、环路、端口兼容性与在线写算子校验。"""
+    del scope
     compiled = validate_single_pipeline(payload.definition)
     result = PipelineValidateOut(
         valid=True,
@@ -82,6 +91,12 @@ async def publish_release(
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> JSONResponse:
     """静态校验发布定义中的全部入库与检索图，登记不可变快照并原子切换知识库绑定。"""
+    if "*" not in scope.authorized_kb_ids and kb_id not in scope.authorized_kb_ids:
+        raise CustomException(
+            status_code=403,
+            detail="当前请求未获目标知识库访问授权",
+            custom_code=40301,
+        )
     result = await publish_kb_release(
         db,
         tenant_id=scope.tenant_id,
@@ -101,8 +116,10 @@ async def publish_release(
 )
 async def read_qos_metrics(
     request: Request,
+    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
 ) -> JSONResponse:
     """输出当前实例或集群级 QoS 信号量、Min-RTT AIMD 与熔断隔离舱实时快照。"""
+    del scope
     settings: BaseConfig = getattr(request.app.state, "settings", None) or get_config()
     governor: QoSGovernor | None = getattr(request.app.state, "qos_governor", None)
     if governor is None:
