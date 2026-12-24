@@ -181,7 +181,8 @@ class DifyRecordOut(BaseModel):
     score: float = Field(
         ...,
         ge=0.0,
-        description="相关性评分",
+        le=1.0,
+        description="归一化后的相关性评分（范围 [0.0, 1.0]）",
         examples=[0.92],
     )
     title: str = Field(

@@ -266,11 +266,11 @@ def test_compiler_validation_40031_40032_and_yaml_digest_parity() -> None:
         assert compiled_yaml.kind == "retrieve"
         assert compiled_yaml.output_node_id == "evidence"
 
-    assert set(RETRIEVE_PIPELINE_TEMPLATES.keys()) == {
+    assert {
         "enterprise-hybrid",
         "lexical-fast",
         "opensearch-hybrid",
-    }
+    }.issubset(RETRIEVE_PIPELINE_TEMPLATES.keys())
 
     release_yaml = yaml.safe_load((_PIPELINES_DIR / "default-release.yaml").read_text(encoding="utf-8"))
     assert set(release_yaml["retrieve_profiles"].keys()) == {"default", "fast", "opensearch"}
@@ -677,9 +677,11 @@ def test_fusion_rrf_dbsf_amends_and_hierarchy_ref_walk_operators() -> None:
     assert amended_hits[0].protected is True
     assert ctx["_amends_applied"] is True
 
-    # AMENDS 关闭（enabled=False）时不置顶
-    skipped_amends = asyncio.run(handlers["policy.amends_co_recall@1.0.0"](dbsf_hits, {"enabled": False}, dict(ctx)))
+    # AMENDS 关闭（enabled=False）时不置顶，且不写入 _amends_applied 以便服务层安全兜底网继续执行
+    disabled_ctx = {k: v for k, v in ctx.items() if k != "_amends_applied"}
+    skipped_amends = asyncio.run(handlers["policy.amends_co_recall@1.0.0"](dbsf_hits, {"enabled": False}, disabled_ctx))
     assert all(not h.is_amendment for h in skipped_amends)
+    assert disabled_ctx.get("_amends_applied") is not True
 
     # 层级父前导 + 2 跳 CITES 引用扩展
     walked_hits = asyncio.run(

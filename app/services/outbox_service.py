@@ -14,12 +14,25 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import BaseConfig, get_config
 from app.core.custom_exception import CustomException
-from app.core.enums import DocumentLifecycleStatus, OutboxEventType
-from app.integrations.opensearch import BulkClassification, OpenSearchGateway, classify_bulk_items
+from app.core.enums import DocumentLifecycleStatus, OutboxEventType, QoSPriority
+from app.integrations.model_gateway import ModelGatewayClient
+from app.integrations.opensearch import (
+    DEFAULT_DENSE_VECTOR_DIM,
+    DENSE_VECTOR_FIELD,
+    BulkClassification,
+    OpenSearchGateway,
+    classify_bulk_items,
+    ensure_chunk_index,
+)
 from app.models.base import shanghai_now
 from app.models.document import KbDocChunk, KbDocument
 from app.models.outbox import KbOutboxEvent
-from app.retrieval.index_backend import HybridChunkIndexStore, chunk_index_store, chunk_record_from_orm
+from app.retrieval.index_backend import (
+    HybridChunkIndexStore,
+    chunk_index_store,
+    chunk_record_from_orm,
+    compute_local_dense_vector,
+)
 from app.utils.uuid_tools import deterministic_uuid5
 
 _INDEX_SEGMENT_SANITIZE_PATTERN = re.compile(r"[^a-z0-9_-]+")
@@ -399,11 +412,82 @@ def _coerce_bulk_classification(raw_result: Any) -> BulkClassification:
     return BulkClassification()
 
 
+def _parse_embeddings_response(response: dict[str, Any], expected_count: int) -> list[list[float]] | None:
+    """解析模型网关 ``/v1/embeddings`` 响应为等长浮点稠密向量列表。"""
+    if expected_count <= 0:
+        return []
+
+    raw_data = response.get("data")
+    if isinstance(raw_data, list):
+        indexed: list[tuple[int, list[float]]] = []
+        for pos, item in enumerate(raw_data):
+            if not isinstance(item, dict):
+                continue
+            vec = item.get("embedding")
+            if isinstance(vec, list) and vec and all(isinstance(val, int | float) and not isinstance(val, bool) for val in vec):
+                indexed.append((int(item.get("index", pos)), [float(val) for val in vec]))
+        if len(indexed) == expected_count:
+            indexed.sort(key=lambda pair: pair[0])
+            return [vec for _, vec in indexed]
+
+    raw_embeddings = response.get("embeddings")
+    if isinstance(raw_embeddings, list) and len(raw_embeddings) == expected_count:
+        parsed: list[list[float]] = [
+            [float(val) for val in vec]
+            for vec in raw_embeddings
+            if isinstance(vec, list) and vec and all(isinstance(val, int | float) and not isinstance(val, bool) for val in vec)
+        ]
+        if len(parsed) == expected_count:
+            return parsed
+
+    single_vec = response.get("embedding")
+    if (
+        expected_count == 1
+        and isinstance(single_vec, list)
+        and single_vec
+        and all(isinstance(val, int | float) and not isinstance(val, bool) for val in single_vec)
+    ):
+        return [[float(val) for val in single_vec]]
+
+    return None
+
+
+async def _resolve_chunk_dense_vectors(
+    chunks: list[Any],
+    *,
+    model_gateway: ModelGatewayClient | None,
+    embedding_model: str,
+    dimensions: int,
+) -> list[list[float]]:
+    """为待索引切块生成稠密向量：配置模型网关时调用 ``/v1/embeddings``，离线或异常时回退确定性本地投影。"""
+    texts = [f"{chunk.doc_title} {chunk.heading_path} {chunk.chunk_text}".strip() for chunk in chunks]
+    if not texts:
+        return []
+
+    if model_gateway is not None and model_gateway.base_url.strip():
+        try:
+            response = await model_gateway.embeddings(
+                payload={
+                    "model": embedding_model,
+                    "input": texts,
+                },
+                priority=QoSPriority.P2_BULK,
+            )
+            parsed = _parse_embeddings_response(response, len(texts))
+            if parsed is not None:
+                return parsed
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"Outbox 批量向量化调用失败，回退确定性本地稠密投影: {type(exc).__name__}: {exc}")
+
+    return [compute_local_dense_vector(text, dimensions=dimensions) for text in texts]
+
+
 async def dispatch_single_outbox_event(
     session: AsyncSession,
     event: KbOutboxEvent,
     *,
     opensearch_gateway: OpenSearchGateway | None = None,
+    model_gateway: ModelGatewayClient | None = None,
     index_store: HybridChunkIndexStore | None = None,
     settings: BaseConfig | None = None,
     backoff_seconds: int = 15,
@@ -415,6 +499,7 @@ async def dispatch_single_outbox_event(
         session: 异步数据库会话。
         event: 已认领或刚入队的 KbOutboxEvent 实例。
         opensearch_gateway: 可选注入的 OpenSearch 异步网关；为空且配置启用时自动按配置构造。
+        model_gateway: 可选注入的模型网关客户端，用于生成 OpenSearch ``dense_vec`` 向量。
         index_store: 可选混合切块索引存储实例；为空时使用全局单例。
         settings: 可选应用配置实例。
         backoff_seconds: 派发失败时的退避重试秒数。
@@ -430,6 +515,12 @@ async def dispatch_single_outbox_event(
     if gateway is None and cfg.OPENSEARCH_ENABLED:
         gateway = OpenSearchGateway.from_settings(cfg)
         owns_gateway = True
+
+    owns_model_gateway = False
+    active_model_gateway: ModelGatewayClient | None = model_gateway
+    if active_model_gateway is None and cfg.MODEL_GATEWAY_BASE_URL:
+        active_model_gateway = ModelGatewayClient.from_settings(cfg)
+        owns_model_gateway = True
 
     index_name = _build_opensearch_index_name(event.tenant_id, event.kb_id)
     event_id = int(event.id)
@@ -469,8 +560,20 @@ async def dispatch_single_outbox_event(
             accumulated_permanent = _merge_unique_ids(payload.get("permanent_failure_ids"), [])
 
             if gateway is not None and chunks_to_send:
+                embedding_model = str(getattr(cfg, "MODEL_EMBEDDING_NAME", "") or "").strip() or "embedding-default"
+                embedding_dim = max(
+                    1,
+                    int(getattr(cfg, "MODEL_EMBEDDING_DIMENSIONS", DEFAULT_DENSE_VECTOR_DIM) or DEFAULT_DENSE_VECTOR_DIM),
+                )
+                dense_vectors = await _resolve_chunk_dense_vectors(
+                    chunks_to_send,
+                    model_gateway=active_model_gateway,
+                    embedding_model=embedding_model,
+                    dimensions=embedding_dim,
+                )
+                resolved_dim = len(dense_vectors[0]) if dense_vectors else embedding_dim
                 bulk_body: list[dict[str, Any]] = []
-                for chunk in chunks_to_send:
+                for chunk, dense_vec in zip(chunks_to_send, dense_vectors, strict=True):
                     bulk_body.append(
                         {
                             "index": {
@@ -500,9 +603,16 @@ async def dispatch_single_outbox_event(
                             "tag_facets": list(chunk.tag_facets),
                             "prov_boxes": list(chunk.prov_boxes),
                             "token_count": chunk.token_count,
+                            DENSE_VECTOR_FIELD: dense_vec,
                         },
                     )
                 try:
+                    await ensure_chunk_index(
+                        gateway,
+                        tenant_id=event.tenant_id,
+                        kb_id=event.kb_id,
+                        dimension=resolved_dim,
+                    )
                     raw_bulk = await gateway.bulk_write(bulk_body)
                 except Exception as exc:  # noqa: BLE001
                     logger.warning(f"Outbox UPSERT_INDEX OpenSearch 派发异常: event_id={event_id}, err={exc}")
@@ -757,3 +867,5 @@ async def dispatch_single_outbox_event(
     finally:
         if owns_gateway and gateway is not None:
             await gateway.close()
+        if owns_model_gateway and active_model_gateway is not None:
+            await active_model_gateway.close()

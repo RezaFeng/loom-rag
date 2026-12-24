@@ -4,6 +4,7 @@
 # @File    : index_backend.py
 """内存多租户混合检索引擎（BM25 + 稀疏向量余弦 + 精确锚点池）。"""
 
+import hashlib
 import math
 import re
 import threading
@@ -61,6 +62,32 @@ def compute_sparse_vector(text: str) -> dict[str, float]:
     return {token: round(val / norm, 6) for token, val in counts.items()}
 
 
+def compute_local_dense_vector(text: str, dimensions: int = 1024) -> list[float]:
+    """基于符号特征哈希计算确定性 L2 归一化稠密向量（用于离线或未配置模型网关兜底）。
+
+    Args:
+        text: 待向量化文本。
+        dimensions: 目标稠密向量维度（默认 1024）。
+
+    Returns:
+        长度为 ``dimensions`` 的 L2 单位长度浮点向量（全空文本回退单位基向量以兼容 cosinesimil）。
+    """
+    dim = max(1, int(dimensions))
+    vec = [0.0] * dim
+    for token in tokenize_text(text):
+        digest = hashlib.blake2b(token.encode("utf-8"), digest_size=8).digest()
+        raw_int = int.from_bytes(digest, "big")
+        bucket = raw_int % dim
+        sign = 1.0 if ((raw_int >> 63) & 1) == 0 else -1.0
+        vec[bucket] += sign
+
+    norm = math.sqrt(sum(val * val for val in vec))
+    if norm <= 0.0:
+        vec[0] = 1.0
+        return vec
+    return [round(val / norm, 6) for val in vec]
+
+
 def _cosine_similarity(vec_a: dict[str, float], vec_b: dict[str, float]) -> float:
     """计算两个已归一化稀疏向量的余弦相似度。"""
     if not vec_a or not vec_b:
@@ -76,16 +103,20 @@ def _cosine_similarity(vec_a: dict[str, float], vec_b: dict[str, float]) -> floa
 
 
 def _matches_tag_filters(chunk: ChunkRecord, tag_filters: list[str] | None) -> bool:
-    """判断切块标签是否满足调用方显式过滤条件。"""
+    """判断切块标签分面是否满足全部显式标签过滤条件（与 OpenSearch 与 PG 门控保持 AND 语义一致）。"""
     if not tag_filters:
         return True
-    chunk_tags_lower = {tag.lower() for tag in chunk.tag_facets}
-    for tag in tag_filters:
-        normalized = tag.lower().strip()
-        tail = normalized.split(":", 1)[-1]
-        if normalized in chunk_tags_lower or tail in chunk_tags_lower:
-            return True
-    return False
+    for expected in tag_filters:
+        cleaned = expected.strip()
+        if not cleaned:
+            continue
+        if ":" in cleaned:
+            matched = any(facet == cleaned for facet in chunk.tag_facets)
+        else:
+            matched = any(facet == cleaned or facet.endswith(f":{cleaned}") for facet in chunk.tag_facets)
+        if not matched:
+            return False
+    return True
 
 
 def _resolve_allowed_build_uids(
@@ -618,6 +649,7 @@ __all__ = [
     "HybridChunkIndexStore",
     "chunk_index_store",
     "chunk_record_from_orm",
+    "compute_local_dense_vector",
     "compute_sparse_vector",
     "tokenize_text",
 ]

@@ -38,12 +38,9 @@ nodes:
   - id: visible
     op: gate.pg_visibility@1.0.0
     from: fused
-  - id: amended
-    op: policy.amends_co_recall@1.0.0
-    from: visible
   - id: expanded
     op: graph.hierarchy_ref_walk@1.0.0
-    from: amended
+    from: visible
     with:
       max_hops: 1
       max_extra: 4
@@ -57,16 +54,19 @@ nodes:
       confidence_threshold: 0.55
     on_unavailable:
       use: expanded
+  - id: amended
+    op: policy.amends_co_recall@1.0.0
+    from: multihop
   - id: reranked
     op: rank.cross_encoder@1.0.0
     from:
       - routed
-      - multihop
+      - amended
     with:
       limit: 50
     timeout_ms: 450
     on_unavailable:
-      use: multihop
+      use: amended
   - id: ranked
     op: rank.dpp@1.0.0
     from: reranked

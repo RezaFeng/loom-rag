@@ -9,13 +9,14 @@ import time
 from datetime import date
 from typing import Any
 
+from loguru import logger
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.components.builtin import build_retrieve_handlers, ensure_builtin_operators_registered
 from app.core.config import BaseConfig, get_config
 from app.core.custom_exception import CustomException
-from app.core.enums import DocReferenceStatus, DocRelationType, DocumentLifecycleStatus
+from app.core.enums import DocReferenceStatus, DocRelationType, DocumentLifecycleStatus, QoSPriority
 from app.integrations.model_gateway import ModelGatewayClient
 from app.integrations.opensearch import OpenSearchGateway
 from app.models.base import shanghai_now
@@ -43,14 +44,18 @@ from app.services.release_service import ensure_default_binding
 
 
 def _matches_tag_filters(chunk_facets: list[str], tag_filters: list[str]) -> bool:
-    """校验切块标签分面是否满足全部显式标签过滤条件。"""
+    """校验切块标签分面是否满足全部显式标签过滤条件（与 OpenSearch 与本地索引 AND 语义一致）。"""
     if not tag_filters:
         return True
     for expected in tag_filters:
         cleaned = expected.strip()
         if not cleaned:
             continue
-        if not any(facet == cleaned or facet.endswith(f":{cleaned}") for facet in chunk_facets):
+        if ":" in cleaned:
+            matched = any(facet == cleaned for facet in chunk_facets)
+        else:
+            matched = any(facet == cleaned or facet.endswith(f":{cleaned}") for facet in chunk_facets)
+        if not matched:
             return False
     return True
 
@@ -341,35 +346,69 @@ async def _collect_amends_pins(
 
     std_key_to_doc_uid = {snap.std_series_key: uid for uid, snap in visibility_map.items() if uid in target_doc_uids and snap.std_series_key}
     base_score = max((hit.score for hit in verified_hits), default=1.0)
-    existing_by_doc: dict[str, RecallHit] = {}
+    existing_hits_by_doc: dict[str, list[RecallHit]] = {}
     for hit in verified_hits:
-        existing_by_doc.setdefault(hit.chunk.doc_uid, hit)
+        existing_hits_by_doc.setdefault(hit.chunk.doc_uid, []).append(hit)
 
     pinned_hits: list[RecallHit] = []
-    seen_amend_docs: set[str] = set()
+    seen_amend_keys: set[tuple[str, str]] = set()
+    doc_chunks_cache: dict[tuple[str, str], list[ChunkRecord]] = {}
 
     for ref in amend_refs:
         amend_doc = amend_doc_map.get(ref.src_doc_uid)
-        if amend_doc is None or amend_doc.doc_uid in seen_amend_docs or not amend_doc.active_build_uid:
+        if amend_doc is None or not amend_doc.active_build_uid:
             continue
-        seen_amend_docs.add(amend_doc.doc_uid)
 
         target_doc_uid = ref.dst_doc_uid or (std_key_to_doc_uid.get(ref.dst_std_key) if ref.dst_std_key else None)
-        existing_hit = existing_by_doc.get(amend_doc.doc_uid)
-        if existing_hit is not None:
-            chosen_chunk = existing_hit.chunk
-        else:
-            doc_chunks = await _load_doc_chunks_with_db_fallback(
-                db,
-                tenant_id=tenant_id,
-                kb_id=kb_id,
-                doc_uid=amend_doc.doc_uid,
-                build_uid=amend_doc.active_build_uid,
-                index_store=index_store,
-            )
+        dst_clause = ref.dst_clause.strip() if isinstance(ref.dst_clause, str) and ref.dst_clause.strip() else None
+
+        chosen_chunk: ChunkRecord | None = None
+        existing_amend_hits = existing_hits_by_doc.get(amend_doc.doc_uid, [])
+        if dst_clause is None and existing_amend_hits:
+            chosen_chunk = existing_amend_hits[0].chunk
+        elif dst_clause is not None and existing_amend_hits:
+            for existing_hit in existing_amend_hits:
+                if _chunk_matches_clause(existing_hit.chunk, dst_clause):
+                    chosen_chunk = existing_hit.chunk
+                    break
+
+        if chosen_chunk is None:
+            cache_key = (amend_doc.doc_uid, amend_doc.active_build_uid)
+            if cache_key not in doc_chunks_cache:
+                doc_chunks_cache[cache_key] = await _load_doc_chunks_with_db_fallback(
+                    db,
+                    tenant_id=tenant_id,
+                    kb_id=kb_id,
+                    doc_uid=amend_doc.doc_uid,
+                    build_uid=amend_doc.active_build_uid,
+                    index_store=index_store,
+                )
+            doc_chunks = doc_chunks_cache[cache_key]
             if not doc_chunks:
                 continue
-            chosen_chunk = doc_chunks[0]
+            if ref.src_node_id:
+                node_chunks = [chunk for chunk in doc_chunks if chunk.node_id == ref.src_node_id]
+                if node_chunks:
+                    chosen_chunk = _select_chunk_for_clause(node_chunks, dst_clause)
+            if chosen_chunk is None:
+                chosen_chunk = _select_chunk_for_clause(doc_chunks, dst_clause)
+
+        amend_dedup_key = (amend_doc.doc_uid, chosen_chunk.chunk_uid)
+        if amend_dedup_key in seen_amend_keys:
+            continue
+        seen_amend_keys.add(amend_dedup_key)
+
+        # 同时保护配对宿主条款（优先保护匹配 dst_clause 的宿主块，否则保护宿主最高分块），避免精排/预算裁剪出现孤立修订单。
+        if target_doc_uid:
+            host_hits = existing_hits_by_doc.get(target_doc_uid, [])
+            if host_hits:
+                clause_matched_hosts = [hit for hit in host_hits if dst_clause is not None and _chunk_matches_clause(hit.chunk, dst_clause)]
+                if clause_matched_hosts:
+                    for host_hit in clause_matched_hosts:
+                        host_hit.protected = True
+                else:
+                    top_host = max(host_hits, key=lambda item: (item.score, -item.rank))
+                    top_host.protected = True
 
         visibility_map[amend_doc.doc_uid] = _doc_to_visibility_snapshot(amend_doc)
         pin_score = round(base_score + 0.05, 6)
@@ -465,13 +504,23 @@ async def _collect_parent_preamble_hits(
     return parent_hits
 
 
+def _chunk_matches_clause(chunk: ChunkRecord, dst_clause: str | None) -> bool:
+    """判断单个切块标题路径或正文是否命中目标条款号。"""
+    if not dst_clause:
+        return False
+    needle = dst_clause.strip()
+    if not needle:
+        return False
+    return needle in chunk.heading_path or f"第{needle}条" in chunk.chunk_text or needle in chunk.chunk_text
+
+
 def _select_chunk_for_clause(chunks: list[ChunkRecord], dst_clause: str | None) -> ChunkRecord:
     """优先选择匹配目标条款号的切块，未命中时回退首块。"""
     if dst_clause:
         needle = dst_clause.strip()
         if needle:
             for chunk in chunks:
-                if needle in chunk.heading_path or needle in chunk.chunk_text:
+                if _chunk_matches_clause(chunk, needle):
                     return chunk
     return chunks[0]
 
@@ -709,6 +758,63 @@ def _extract_candidate_hits(raw_output: Any) -> list[RecallHit]:
     return []
 
 
+def _parse_single_embedding_response(response: dict[str, Any]) -> list[float] | None:
+    """从模型网关 ``/v1/embeddings`` 响应中提取单条查询浮点稠密向量。"""
+    raw_data = response.get("data")
+    if isinstance(raw_data, list) and raw_data:
+        first = raw_data[0]
+        if isinstance(first, dict):
+            vec = first.get("embedding")
+            if isinstance(vec, list) and vec and all(isinstance(val, int | float) and not isinstance(val, bool) for val in vec):
+                return [float(val) for val in vec]
+
+    raw_embeddings = response.get("embeddings")
+    if isinstance(raw_embeddings, list) and raw_embeddings:
+        first_vec = raw_embeddings[0]
+        if isinstance(first_vec, list) and first_vec and all(isinstance(val, int | float) and not isinstance(val, bool) for val in first_vec):
+            return [float(val) for val in first_vec]
+
+    single_vec = response.get("embedding")
+    if isinstance(single_vec, list) and single_vec and all(isinstance(val, int | float) and not isinstance(val, bool) for val in single_vec):
+        return [float(val) for val in single_vec]
+
+    return None
+
+
+async def _resolve_online_query_dense_vector(
+    *,
+    query: str,
+    opensearch_gateway: OpenSearchGateway | None,
+    model_gateway: ModelGatewayClient | None,
+    embedding_model: str,
+) -> tuple[list[float] | None, str | None]:
+    """在在线 OpenSearch 检索且配置模型网关时以 P0_ONLINE 优先级生成查询稠密向量。
+
+    当向量接口超时、熔断或异常时记录降级原因并返回 ``None``，使检索自动平滑降级为词法/离线召回。
+    """
+    if opensearch_gateway is None or model_gateway is None or not model_gateway.base_url.strip():
+        return (None, None)
+
+    cleaned_query = query.strip()
+    if not cleaned_query:
+        return (None, None)
+
+    online_timeout = min(max(0.05, float(model_gateway.read_timeout_seconds)), 0.8)
+    try:
+        response = await model_gateway.embeddings(
+            payload={
+                "model": embedding_model or "embedding-default",
+                "input": [cleaned_query],
+            },
+            priority=QoSPriority.P0_ONLINE,
+            timeout_seconds=online_timeout,
+        )
+        return (_parse_single_embedding_response(response), None)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"在线查询向量化失败，降级为词法/离线召回: {type(exc).__name__}: {exc}")
+        return (None, f"query_embedding_fallback:{type(exc).__name__}")
+
+
 def _collect_degradation_signals(
     traces: list[PipelineStageTrace],
     exec_context: dict[str, Any],
@@ -932,6 +1038,14 @@ async def execute_retrieval(
                 return count
 
         reranker_model = str(getattr(cfg, "MODEL_RERANKER_NAME", "") or "")
+        embedding_model = str(getattr(cfg, "MODEL_EMBEDDING_NAME", "") or "").strip() or "embedding-default"
+        query_dense_vector, embedding_degradation = await _resolve_online_query_dense_vector(
+            query=query,
+            opensearch_gateway=gateway,
+            model_gateway=active_model_gateway,
+            embedding_model=embedding_model,
+        )
+
         handlers = build_retrieve_handlers(
             index_store,
             opensearch_gateway=gateway,
@@ -957,6 +1071,10 @@ async def execute_retrieval(
             "active_policies": active_policies,
             "store": index_store,
         }
+        if query_dense_vector is not None:
+            exec_context["query_vector"] = query_dense_vector
+        if embedding_degradation is not None:
+            exec_context["_degradation_reasons"] = [embedding_degradation]
         raw_output, traces = await execute_pipeline(
             compiled=compiled,
             initial_input=query,
@@ -1011,9 +1129,15 @@ async def execute_retrieval(
                 amends_started = time.perf_counter()
                 pinned_hits = await _amends_callback(verified_hits, visibility_map)
                 pinned_uids = {hit.chunk.chunk_uid for hit in pinned_hits}
+                amended_host_uids = {hit.amendment_of_doc_uid for hit in pinned_hits if hit.amendment_of_doc_uid}
+                remaining_verified = [hit for hit in verified_hits if hit.chunk.chunk_uid not in pinned_uids]
+                for host_doc_uid in amended_host_uids:
+                    host_hits = [hit for hit in remaining_verified if hit.chunk.doc_uid == host_doc_uid]
+                    if host_hits and not any(hit.protected for hit in host_hits):
+                        host_hits[0].protected = True
                 verified_hits = [
                     *pinned_hits,
-                    *(hit for hit in verified_hits if hit.chunk.chunk_uid not in pinned_uids),
+                    *remaining_verified,
                 ]
                 traces.append(
                     PipelineStageTrace(
@@ -1068,8 +1192,12 @@ async def execute_retrieval(
             "_meta": meta_payload,
         }
         if debug_trace:
+            raw_fusion_metrics = exec_context.get("_fusion_metrics")
+            raw_multihop_terms = exec_context.get("_multihop_terms")
             response["trace"] = {
                 "stages": [stage.to_dict() for stage in traces],
+                "fusion_metrics": dict(raw_fusion_metrics) if isinstance(raw_fusion_metrics, dict) else {},
+                "multihop_terms": [str(term) for term in raw_multihop_terms] if isinstance(raw_multihop_terms, list) else [],
             }
         return response
     finally:
@@ -1077,3 +1205,271 @@ async def execute_retrieval(
             await gateway.close()
         if owns_model_gateway and active_model_gateway is not None:
             await active_model_gateway.close()
+
+
+def _index_citations(raw_citations: Any) -> dict[str, dict[str, Any]]:
+    """将列表或字典形式的 _meta.citations 统一索引为按 ref_id 映射的字典。"""
+    if isinstance(raw_citations, dict):
+        return {str(key): val for key, val in raw_citations.items() if isinstance(val, dict)}
+    if isinstance(raw_citations, list):
+        return {str(item["ref_id"]): item for item in raw_citations if isinstance(item, dict) and item.get("ref_id")}
+    return {}
+
+
+def _normalize_dify_scores(raw_scores: list[float]) -> list[float]:
+    """将检索原始分值单调归一化至 [0.0, 1.0] 区间，满足 Dify 阈值过滤契约。"""
+    if not raw_scores:
+        return []
+    clamped = [max(0.0, float(val)) for val in raw_scores]
+    max_score = max(clamped)
+    if max_score > 1.0:
+        return [round(min(1.0, max(0.0, val / max_score)), 6) for val in clamped]
+    return [round(min(1.0, max(0.0, val)), 6) for val in clamped]
+
+
+def _tag_value_matches(tag_facets: list[str], target: str, *, allow_substring: bool = False) -> bool:
+    """判断标签列表是否命中目标标签值（支持完整前缀精确匹配、无前缀后缀匹配及可选子串匹配）。"""
+    cleaned = target.strip()
+    if not cleaned:
+        return False
+    if ":" in cleaned:
+        if any(facet == cleaned for facet in tag_facets):
+            return True
+        return allow_substring and any(cleaned.lower() in facet.lower() for facet in tag_facets)
+    if any(facet == cleaned or facet.endswith(f":{cleaned}") for facet in tag_facets):
+        return True
+    return allow_substring and any(cleaned.lower() in facet.lower() for facet in tag_facets)
+
+
+def _evaluate_dify_field_operator(field_value: Any, operator: str, expected: Any) -> bool:
+    """按 Dify 元数据过滤比较算子评估单个字段值是否匹配。"""
+    op = operator.strip().lower().replace("_", " ")
+    if op == "empty":
+        return field_value is None or field_value == "" or field_value == []
+    if op == "not empty":
+        return not (field_value is None or field_value == "" or field_value == [])
+
+    if op in {"is", "=", "eq"}:
+        if isinstance(field_value, list):
+            return _tag_value_matches([str(item) for item in field_value], str(expected or ""))
+        if field_value is None:
+            return expected is None
+        return str(field_value) == str(expected)
+
+    if op in {"is not", "!=", "ne"}:
+        return not _evaluate_dify_field_operator(field_value, "is", expected)
+
+    if op == "contains":
+        target = str(expected or "")
+        if isinstance(field_value, list):
+            return _tag_value_matches([str(item) for item in field_value], target, allow_substring=True)
+        if field_value is None:
+            return False
+        return target.lower() in str(field_value).lower()
+
+    if op == "not contains":
+        return not _evaluate_dify_field_operator(field_value, "contains", expected)
+
+    if op == "in":
+        if isinstance(expected, list | tuple | set):
+            targets = [str(item).strip() for item in expected if str(item).strip()]
+        elif expected is None:
+            targets = []
+        else:
+            targets = [part.strip() for part in str(expected).split(",") if part.strip()]
+        if not targets:
+            return False
+        if isinstance(field_value, list):
+            str_items = [str(item) for item in field_value]
+            return any(_tag_value_matches(str_items, target) for target in targets)
+        if field_value is None:
+            return False
+        return str(field_value) in targets
+
+    if op == "not in":
+        return not _evaluate_dify_field_operator(field_value, "in", expected)
+
+    if op in {"start with", "starts with"}:
+        target = str(expected or "").lower()
+        if isinstance(field_value, list):
+            return any(str(item).lower().startswith(target) for item in field_value)
+        return field_value is not None and str(field_value).lower().startswith(target)
+
+    if op in {"end with", "ends with"}:
+        target = str(expected or "").lower()
+        if isinstance(field_value, list):
+            return any(str(item).lower().endswith(target) for item in field_value)
+        return field_value is not None and str(field_value).lower().endswith(target)
+
+    if op in {">", ">=", "<", "<="}:
+        try:
+            left = float(field_value)
+            right = float(expected)
+        except (TypeError, ValueError):
+            return False
+        if op == ">":
+            return left > right
+        if op == ">=":
+            return left >= right
+        if op == "<":
+            return left < right
+        return left <= right
+
+    return True
+
+
+def _matches_dify_metadata_condition(
+    field_map: dict[str, Any],
+    metadata_condition: dict[str, Any] | None,
+) -> bool:
+    """按 Dify ``metadata_condition``（logical_operator + conditions）过滤候选记录。"""
+    if not isinstance(metadata_condition, dict):
+        return True
+    raw_conditions = metadata_condition.get("conditions")
+    if not isinstance(raw_conditions, list) or not raw_conditions:
+        return True
+
+    logical_op = str(metadata_condition.get("logical_operator") or "and").strip().lower()
+    results: list[bool] = []
+    for cond in raw_conditions:
+        if not isinstance(cond, dict):
+            continue
+        raw_name = cond.get("name")
+        if isinstance(raw_name, list):
+            field_names = [str(name).strip() for name in raw_name if str(name).strip()]
+        elif isinstance(raw_name, str) and raw_name.strip():
+            field_names = [raw_name.strip()]
+        else:
+            continue
+
+        operator = str(cond.get("comparison_operator") or cond.get("operator") or "is").strip()
+        expected = cond.get("value")
+        matched_any_name = False
+        for field_name in field_names:
+            normalized_key = field_name.lower()
+            if normalized_key == "tags":
+                field_val = field_map.get("tags")
+            elif normalized_key in {"title", "doc_title"}:
+                field_val = field_map.get("title")
+            else:
+                field_val = field_map.get(field_name, field_map.get(normalized_key))
+            if _evaluate_dify_field_operator(field_val, operator, expected):
+                matched_any_name = True
+                break
+        results.append(matched_any_name)
+
+    if not results:
+        return True
+    if logical_op == "or":
+        return any(results)
+    return all(results)
+
+
+async def execute_dify_retrieval(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    query: str,
+    top_k: int = 5,
+    score_threshold: float = 0.0,
+    metadata_condition: dict[str, Any] | None = None,
+    allow_historical: bool = False,
+    store: HybridChunkIndexStore | None = None,
+    opensearch_gateway: OpenSearchGateway | None = None,
+    model_gateway: ModelGatewayClient | None = None,
+    settings: BaseConfig | None = None,
+) -> list[dict[str, Any]]:
+    """执行 Dify 外部知识库标准检索、元数据条件过滤与 [0.0, 1.0] 分值归一化。
+
+    Args:
+        db: 异步数据库会话。
+        tenant_id: 租户标识。
+        kb_id: 目标知识库标识。
+        query: 用户检索问句。
+        top_k: Dify 期望返回的片段条数上限。
+        score_threshold: 归一化后最低相关性分数阈值（范围 ``[0.0, 1.0]``）。
+        metadata_condition: 可选 Dify ``metadata_condition`` 复合条件字典。
+        allow_historical: 调用方是否持有历史模式授权。
+        store: 可选本地混合索引存储实例。
+        opensearch_gateway: 可选 OpenSearch 异步网关实例。
+        model_gateway: 可选内网模型网关客户端实例。
+        settings: 可选应用配置实例。
+
+    Returns:
+        符合 Dify 外部知识库协议契约的 ``records`` 列表。
+    """
+    has_conditions = isinstance(metadata_condition, dict) and isinstance(metadata_condition.get("conditions"), list) and bool(metadata_condition["conditions"])
+    requested_top_k = max(1, int(top_k))
+    fetch_top_k = min(max(requested_top_k * 4, 20), 50) if has_conditions else requested_top_k
+
+    result = await execute_retrieval(
+        db,
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        query=query,
+        profile="default",
+        top_k=fetch_top_k,
+        include_abolished=False,
+        allow_historical=allow_historical,
+        store=store,
+        opensearch_gateway=opensearch_gateway,
+        model_gateway=model_gateway,
+        settings=settings,
+    )
+
+    evidences = list(result.get("evidences", []))
+    if not evidences:
+        return []
+
+    citation_index = _index_citations(result.get("_meta", {}).get("citations"))
+    normalized_scores = _normalize_dify_scores([float(item.get("score", 0.0)) for item in evidences])
+    threshold = float(score_threshold)
+
+    records: list[dict[str, Any]] = []
+    for item, norm_score in zip(evidences, normalized_scores, strict=True):
+        if norm_score < threshold:
+            continue
+        ref_id = str(item.get("ref_id") or "")
+        citation_meta = citation_index.get(ref_id, {})
+        title = str(item.get("doc_title") or item.get("title") or kb_id)
+        tag_facets = [str(tag) for tag in item.get("tag_facets") or []]
+        metadata: dict[str, Any] = {
+            "doc_uid": item.get("doc_uid") or citation_meta.get("doc_uid"),
+            "doc_version": citation_meta.get("doc_version"),
+            "build_uid": citation_meta.get("build_uid"),
+            "chunk_uid": item.get("chunk_uid") or citation_meta.get("chunk_uid"),
+            "node_id": citation_meta.get("node_id"),
+            "page_start": item.get("page_start") or citation_meta.get("page_start", 1),
+            "heading_path": item.get("heading_path") or citation_meta.get("heading_path", ""),
+            "std_code": citation_meta.get("std_code"),
+            "doc_year": citation_meta.get("doc_year"),
+            "lifecycle_status": item.get("lifecycle_status") or citation_meta.get("lifecycle_status"),
+            "is_amendment": bool(item.get("is_amendment", citation_meta.get("is_amendment", False))),
+            "amendment_of_doc_uid": item.get("amendment_of_doc_uid") or citation_meta.get("amendment_of_doc_uid"),
+            "is_ref_walk": bool(item.get("is_ref_walk", citation_meta.get("is_ref_walk", False))),
+            "prov_boxes": list(citation_meta.get("prov_boxes") or []),
+            "ref_id": ref_id,
+            "tag_facets": tag_facets,
+        }
+        field_map: dict[str, Any] = {
+            **metadata,
+            "title": title,
+            "doc_title": title,
+            "tags": tag_facets,
+        }
+        if not _matches_dify_metadata_condition(field_map, metadata_condition):
+            continue
+
+        records.append(
+            {
+                "content": str(item.get("content") or item.get("text") or item.get("chunk_text") or ""),
+                "score": norm_score,
+                "title": title,
+                "metadata": metadata,
+            },
+        )
+        if len(records) >= requested_top_k:
+            break
+
+    return records

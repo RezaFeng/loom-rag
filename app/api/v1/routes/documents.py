@@ -62,6 +62,7 @@ async def create_document(
     settings: BaseConfig = getattr(request.app.state, "settings", None) or get_config()
     storage_client = getattr(request.app.state, "rustfs_client", None)
     opensearch_gateway = getattr(request.app.state, "opensearch_gateway", None)
+    model_gateway = getattr(request.app.state, "model_gateway", None)
     vision_registry = getattr(request.app.state, "vision_registry", None)
     result = await submit_document(
         db,
@@ -79,6 +80,7 @@ async def create_document(
         settings=settings,
         storage_client=storage_client,
         opensearch_gateway=opensearch_gateway,
+        model_gateway=model_gateway,
         vision_registry=vision_registry,
     )
     http_status = int(result.pop("http_status", 200))

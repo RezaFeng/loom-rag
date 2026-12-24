@@ -165,6 +165,9 @@ class BaseConfig(BaseSettings):
 
     MODEL_GATEWAY_BASE_URL: str = ""
     MODEL_GATEWAY_API_KEY: str = ""
+    MODEL_EMBEDDING_NAME: str = ""
+    MODEL_EMBEDDING_DIMENSIONS: int = 1024
+    MODEL_RERANKER_NAME: str = ""
     MODEL_CONNECT_TIMEOUT_SECONDS: float = 3.0
     MODEL_READ_TIMEOUT_SECONDS: float = 30.0
     MODEL_RERANK_TIMEOUT_MS: int = 450

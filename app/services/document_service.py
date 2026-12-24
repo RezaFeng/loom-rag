@@ -639,6 +639,7 @@ async def execute_claimed_ingest_run(
     worker_id: str = "worker-local",
     storage_client: RustFSClient | None = None,
     opensearch_gateway: OpenSearchGateway | None = None,
+    model_gateway: ModelGatewayClient | None = None,
     vision_registry: VisionProviderRegistry | None = None,
     window_budget: WindowBudgetConfig | None = None,
     settings: BaseConfig | None = None,
@@ -655,6 +656,7 @@ async def execute_claimed_ingest_run(
         worker_id: 执行节点或任务标识。
         storage_client: 可选注入的 RustFS 对象存储客户端。
         opensearch_gateway: 可选注入的 OpenSearch 异步网关。
+        model_gateway: 可选注入的模型网关客户端，用于入库向量化。
         vision_registry: 可选注入的视觉解析提供方注册中心。
         window_budget: 可选窗口化解析预算配置。
         settings: 可选应用配置实例。
@@ -1214,6 +1216,7 @@ async def execute_claimed_ingest_run(
         session,
         outbox_event,
         opensearch_gateway=opensearch_gateway,
+        model_gateway=model_gateway,
         index_store=index_store,
         settings=cfg,
     )
@@ -1258,6 +1261,7 @@ async def submit_document(
     store: HybridChunkIndexStore | None = None,
     storage_client: RustFSClient | None = None,
     opensearch_gateway: OpenSearchGateway | None = None,
+    model_gateway: ModelGatewayClient | None = None,
     vision_registry: VisionProviderRegistry | None = None,
 ) -> dict[str, Any]:
     """执行文档同步预检、原件持久化、幂等短路及双态（200 同步 / 202 异步）入库编排。
@@ -1280,6 +1284,7 @@ async def submit_document(
         store: 可选混合切块索引存储实例。
         storage_client: 可选对象存储客户端实例。
         opensearch_gateway: 可选 OpenSearch 异步网关实例。
+        model_gateway: 可选模型网关客户端实例。
         vision_registry: 可选视觉解析提供方注册中心实例。
 
     Returns:
@@ -1475,6 +1480,7 @@ async def submit_document(
                 worker_id="api-inline",
                 storage_client=storage,
                 opensearch_gateway=opensearch_gateway,
+                model_gateway=model_gateway,
                 vision_registry=vision_registry,
                 settings=cfg,
                 store=index_store,

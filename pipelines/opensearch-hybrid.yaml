@@ -30,25 +30,25 @@ nodes:
   - id: visible
     op: gate.pg_visibility@1.0.0
     from: fused
-  - id: amended
-    op: policy.amends_co_recall@1.0.0
-    from: visible
   - id: expanded
     op: graph.hierarchy_ref_walk@1.0.0
-    from: amended
+    from: visible
     with:
       max_hops: 1
       max_extra: 4
       expand_parent: true
+  - id: amended
+    op: policy.amends_co_recall@1.0.0
+    from: expanded
   - id: diverse
     op: rank.mmr@1.0.0
-    from: expanded
+    from: amended
     with:
       top_k: 16
       lambda_mult: 0.75
     timeout_ms: 450
     on_unavailable:
-      use: expanded
+      use: amended
   - id: evidence
     op: evidence.pack@1.0.0
     from: diverse

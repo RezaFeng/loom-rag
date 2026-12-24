@@ -5,6 +5,7 @@
 """双通道证据与溯源引用装配器（可见性门控、出处完整性、Token 预算与短锚点打包）。"""
 
 import re
+from dataclasses import replace
 from typing import Any
 
 from app.core.enums import BBoxPrecision, DocumentLifecycleStatus
@@ -12,16 +13,45 @@ from app.pipelines.contracts import DocVisibilitySnapshot, EvidenceSet, RecallHi
 
 _CJK_RUN_PATTERN = re.compile(r"[\u4e00-\u9fff]+")
 _ASCII_TOKEN_PATTERN = re.compile(r"[A-Za-z0-9_./-]+")
+_SINGLE_TOKEN_PATTERN = re.compile(r"[\u4e00-\u9fff]|[A-Za-z0-9_./-]+")
+
+
+def _estimate_text_tokens(text: str) -> int:
+    """基于中英文词元估算文本 Token 数。"""
+    if not text:
+        return 0
+    cjk_count = sum(len(match.group(0)) for match in _CJK_RUN_PATTERN.finditer(text))
+    ascii_count = len(_ASCII_TOKEN_PATTERN.findall(text))
+    return max(cjk_count + ascii_count, 1)
 
 
 def _estimate_hit_tokens(hit: RecallHit) -> int:
     """优先使用切块记录的 Token 数，缺失时基于中英文词元估算。"""
     if hit.chunk.token_count > 0:
         return hit.chunk.token_count
-    text = hit.chunk.chunk_text or ""
-    cjk_count = sum(len(match.group(0)) for match in _CJK_RUN_PATTERN.finditer(text))
-    ascii_count = len(_ASCII_TOKEN_PATTERN.findall(text))
-    return max(cjk_count + ascii_count, 1)
+    return max(_estimate_text_tokens(hit.chunk.chunk_text or ""), 1)
+
+
+def _truncate_text_to_token_budget(text: str, max_tokens: int) -> tuple[str, int]:
+    """按词元边界干净截断文本，使其估算 Token 数严格不超过 ``max_tokens``。"""
+    budget = max(1, int(max_tokens))
+    if not text:
+        return ("", 0)
+
+    count = 0
+    end_pos = 0
+    for match in _SINGLE_TOKEN_PATTERN.finditer(text):
+        count += 1
+        end_pos = match.end()
+        if count >= budget:
+            break
+
+    if count == 0:
+        trimmed = text[:budget].rstrip()
+        return (trimmed, min(max(_estimate_text_tokens(trimmed), 1), budget))
+
+    trimmed = text[:end_pos].rstrip()
+    return (trimmed, min(count, budget))
 
 
 def _normalize_prov_boxes(page_start: int, prov_boxes: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -192,7 +222,22 @@ def validate_and_pack_evidence(
     amendment_tier = [entry for entry in validated if entry[0].is_amendment]
     protected_tier = [entry for entry in validated if entry[0].protected and not entry[0].is_amendment]
     ordinary_tier = [entry for entry in validated if not entry[0].is_amendment and not entry[0].protected]
-    prioritized = [*amendment_tier, *protected_tier, *ordinary_tier]
+
+    # 将每条修订块与其配对的受保护宿主块紧邻成对排列，避免多修订单场景在 top_k/预算裁剪时出现孤立修订单。
+    paired_protected_indices: set[int] = set()
+    paired_priority: list[tuple[RecallHit, str, list[dict[str, Any]], int]] = []
+    for amend_entry in amendment_tier:
+        paired_priority.append(amend_entry)
+        host_uid = amend_entry[0].amendment_of_doc_uid
+        if host_uid:
+            for p_idx, prot_entry in enumerate(protected_tier):
+                if p_idx not in paired_protected_indices and prot_entry[0].chunk.doc_uid == host_uid:
+                    paired_priority.append(prot_entry)
+                    paired_protected_indices.add(p_idx)
+                    break
+
+    remaining_protected = [entry for idx, entry in enumerate(protected_tier) if idx not in paired_protected_indices]
+    prioritized = [*paired_priority, *remaining_protected, *ordinary_tier]
 
     effective_top_k = max(top_k, 0)
     effective_max_tokens = max(max_tokens, 1)
@@ -207,7 +252,30 @@ def validate_and_pack_evidence(
         if len(selected_entries) >= effective_top_k:
             dropped_by_top_k += 1
             continue
-        entry_tokens = entry[3]
+        hit, lifecycle_status, norm_boxes, entry_tokens = entry
+        if not selected_entries and entry_tokens > effective_max_tokens:
+            trimmed_text, trimmed_tokens = _truncate_text_to_token_budget(hit.chunk.chunk_text, effective_max_tokens)
+            effective_tokens = max(1, min(trimmed_tokens, effective_max_tokens)) if trimmed_text else effective_max_tokens
+            trimmed_chunk = replace(
+                hit.chunk,
+                chunk_text=trimmed_text,
+                token_count=effective_tokens,
+            )
+            trimmed_hit = RecallHit(
+                chunk=trimmed_chunk,
+                score=hit.score,
+                channel=hit.channel,
+                rank=hit.rank,
+                protected=hit.protected,
+                is_amendment=hit.is_amendment,
+                amendment_of_doc_uid=hit.amendment_of_doc_uid,
+                is_ref_walk=hit.is_ref_walk,
+                channel_scores=dict(hit.channel_scores),
+            )
+            selected_entries.append((trimmed_hit, lifecycle_status, norm_boxes, effective_tokens))
+            total_tokens += effective_tokens
+            truncated_by_budget = True
+            continue
         if selected_entries and (total_tokens + entry_tokens) > effective_max_tokens:
             truncated_by_budget = True
             dropped_by_budget += 1

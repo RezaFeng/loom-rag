@@ -350,14 +350,9 @@ DEFAULT_HYBRID_RETRIEVE_PIPELINE: dict[str, Any] = {
             "from": "fused",
         },
         {
-            "id": "amended",
-            "op": "policy.amends_co_recall@1.0.0",
-            "from": "visible",
-        },
-        {
             "id": "expanded",
             "op": "graph.hierarchy_ref_walk@1.0.0",
-            "from": "amended",
+            "from": "visible",
             "with": {
                 "max_hops": 1,
                 "max_extra": 4,
@@ -378,18 +373,23 @@ DEFAULT_HYBRID_RETRIEVE_PIPELINE: dict[str, Any] = {
             },
         },
         {
+            "id": "amended",
+            "op": "policy.amends_co_recall@1.0.0",
+            "from": "multihop",
+        },
+        {
             "id": "reranked",
             "op": "rank.cross_encoder@1.0.0",
             "from": [
                 "routed",
-                "multihop",
+                "amended",
             ],
             "with": {
                 "limit": 50,
             },
             "timeout_ms": 450,
             "on_unavailable": {
-                "use": "multihop",
+                "use": "amended",
             },
         },
         {
@@ -535,14 +535,9 @@ DEFAULT_OPENSEARCH_RETRIEVE_PIPELINE: dict[str, Any] = {
             "from": "fused",
         },
         {
-            "id": "amended",
-            "op": "policy.amends_co_recall@1.0.0",
-            "from": "visible",
-        },
-        {
             "id": "expanded",
             "op": "graph.hierarchy_ref_walk@1.0.0",
-            "from": "amended",
+            "from": "visible",
             "with": {
                 "max_hops": 1,
                 "max_extra": 4,
@@ -550,16 +545,21 @@ DEFAULT_OPENSEARCH_RETRIEVE_PIPELINE: dict[str, Any] = {
             },
         },
         {
+            "id": "amended",
+            "op": "policy.amends_co_recall@1.0.0",
+            "from": "expanded",
+        },
+        {
             "id": "diverse",
             "op": "rank.mmr@1.0.0",
-            "from": "expanded",
+            "from": "amended",
             "with": {
                 "top_k": 16,
                 "lambda_mult": 0.75,
             },
             "timeout_ms": 450,
             "on_unavailable": {
-                "use": "expanded",
+                "use": "amended",
             },
         },
         {
@@ -657,6 +657,7 @@ def resolve_pipeline_reference(
         )
 
     return copy.deepcopy(candidate)
+
 
 DEFAULT_RELEASE_DEFINITION: dict[str, Any] = {
     "kind": "release",

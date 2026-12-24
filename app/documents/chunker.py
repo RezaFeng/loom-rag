@@ -109,12 +109,17 @@ def _split_long_text(text: str, target_tokens: int) -> list[str]:
 
 
 def _flatten_tag_facets(tags: dict[str, list[str]]) -> list[str]:
-    """将五维标签字典展平为分面标签列表。"""
+    """将五维标签字典展平为 ``dimension:value`` 规范分面标签列表。"""
     facets: list[str] = []
-    for values in tags.values():
-        for value in values:
-            if value not in facets:
-                facets.append(value)
+    for dimension, values in tags.items():
+        dim = dimension.strip()
+        for raw_value in values:
+            val = raw_value.strip()
+            if not val:
+                continue
+            facet = val if ":" in val or not dim else f"{dim}:{val}"
+            if facet not in facets:
+                facets.append(facet)
     return facets
 
 

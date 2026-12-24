@@ -1088,34 +1088,62 @@ def build_retrieve_handlers(
         params: dict[str, Any],
         context: dict[str, Any],
     ) -> list[RecallHit]:
-        """按发布策略执行 AMENDS 修订文档强制联带置顶并去重。"""
+        """按发布策略执行 AMENDS 修订文档强制联带置顶并去重，同时保护配对宿主条款。"""
         hits = _flatten_ranked_hits(node_input)
         enabled = bool(params.get("enabled", True))
+        if not enabled:
+            return hits
+
         resolved_policies = _resolve_active_policies(active_policies, context)
-        context["_amends_applied"] = True
-
-        if not enabled or POLICY_AMENDS_CO_RECALL not in resolved_policies or amends_callback is None or not hits:
+        if POLICY_AMENDS_CO_RECALL not in resolved_policies or amends_callback is None:
             return hits
 
+        if not hits:
+            context["_amends_applied"] = True
+            return hits
+
+        cloned_hits = [
+            RecallHit(
+                chunk=hit.chunk,
+                score=hit.score,
+                channel=hit.channel,
+                rank=hit.rank,
+                protected=hit.protected,
+                is_amendment=hit.is_amendment,
+                amendment_of_doc_uid=hit.amendment_of_doc_uid,
+                is_ref_walk=hit.is_ref_walk,
+                channel_scores=dict(hit.channel_scores),
+            )
+            for hit in hits
+        ]
         visibility_map = _get_mutable_visibility_map(context)
-        raw_pinned = await amends_callback(hits, visibility_map)
+        raw_pinned = await amends_callback(cloned_hits, visibility_map)
+        context["_amends_applied"] = True
         if not raw_pinned:
-            return hits
+            return cloned_hits
 
         pinned_hits: list[RecallHit] = []
         pinned_keys: set[tuple[str, str, int, str, str]] = set()
         pinned_chunk_uids: set[str] = set()
+        amended_host_doc_uids: set[str] = set()
         for pinned in raw_pinned:
             key = _hit_dedup_key(pinned)
             if key in pinned_keys or pinned.chunk.chunk_uid in pinned_chunk_uids:
                 continue
             pinned.protected = True
             pinned.is_amendment = True
+            if pinned.amendment_of_doc_uid:
+                amended_host_doc_uids.add(pinned.amendment_of_doc_uid)
             pinned_keys.add(key)
             pinned_chunk_uids.add(pinned.chunk.chunk_uid)
             pinned_hits.append(pinned)
 
-        remaining = [hit for hit in hits if _hit_dedup_key(hit) not in pinned_keys and hit.chunk.chunk_uid not in pinned_chunk_uids]
+        remaining = [hit for hit in cloned_hits if _hit_dedup_key(hit) not in pinned_keys and hit.chunk.chunk_uid not in pinned_chunk_uids]
+        for host_doc_uid in amended_host_doc_uids:
+            host_candidates = [hit for hit in remaining if hit.chunk.doc_uid == host_doc_uid]
+            if host_candidates and not any(hit.protected for hit in host_candidates):
+                host_candidates[0].protected = True
+
         combined = [*pinned_hits, *remaining]
         for idx, hit in enumerate(combined, start=1):
             hit.rank = idx

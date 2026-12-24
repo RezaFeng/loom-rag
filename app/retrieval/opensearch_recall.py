@@ -7,7 +7,13 @@
 from collections.abc import Sequence
 from typing import Any
 
-from app.integrations.opensearch import OpenSearchGateway, build_chunk_index_name
+from app.integrations.opensearch import (
+    DENSE_VECTOR_FIELD,
+    OpenSearchGateway,
+    build_chunk_index_mapping,
+    build_chunk_index_name,
+    ensure_chunk_index,
+)
 from app.pipelines.contracts import ChunkRecord, QueryPlan, RecallHit
 from app.retrieval.index_backend import compute_sparse_vector
 
@@ -424,7 +430,7 @@ async def search_opensearch_dense(
                     "must": [
                         {
                             "knn": {
-                                "embedding": {
+                                DENSE_VECTOR_FIELD: {
                                     "vector": list(effective_vector),
                                     "k": limit,
                                 },
@@ -798,7 +804,7 @@ async def search_opensearch_hybrid(
         should_clauses.append(
             {
                 "knn": {
-                    "embedding": {
+                    DENSE_VECTOR_FIELD: {
                         "vector": list(effective_vector),
                         "k": limit,
                         "boost": 2.0,
@@ -899,6 +905,9 @@ async def search_opensearch_hybrid(
 
 
 __all__ = [
+    "DENSE_VECTOR_FIELD",
+    "build_chunk_index_mapping",
+    "ensure_chunk_index",
     "hydrate_chunk_from_source",
     "search_opensearch_anchor",
     "search_opensearch_bm25",

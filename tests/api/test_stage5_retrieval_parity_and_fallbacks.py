@@ -587,7 +587,7 @@ def test_slow_reranker_timeout_and_opensearch_branch_unavailable_fallbacks(isola
         assert slow_data["_meta"]["degraded"] is True
         stages = {st["node_id"]: st for st in slow_data["trace"]["stages"]}
         assert stages["reranked"]["status"] == "fallback"
-        assert stages["reranked"]["detail"]["fallback_node"] == "multihop"
+        assert stages["reranked"]["detail"]["fallback_node"] == "amended"
         assert any("reranked" in r for r in slow_data["_meta"]["degradation_reasons"])
 
         # 2. OpenSearch 整体故障 -> 默认回退本地索引并标记 degraded=True
