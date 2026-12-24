@@ -13,6 +13,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.api import api_router
+from app.api.v1.routes.mcp import router as mcp_router
 from app.core.config import BASE_DIR, BaseConfig, get_config
 from app.core.custom_exception import CustomException
 from app.core.enums import ServiceStatus
@@ -107,6 +108,7 @@ def create_app(settings: BaseConfig | None = None) -> FastAPI:
 
     register_exception_handlers(application, debug)
     application.include_router(api_router)
+    application.include_router(mcp_router)
 
     static_dir = Path(__file__).resolve().parent / "static"
     application.mount("/static", StaticFiles(directory=str(static_dir)), name="static")

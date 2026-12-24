@@ -1,0 +1,1784 @@
+# -*- coding: utf-8 -*-
+# @Time    : 2026-12-24 18:40:00
+# @Author  : yangyuexiong
+# @File    : mcp_service.py
+"""无状态 MCP（Streamable HTTP）JSON-RPC 2.0 调度与四大防爆核心工具实现。"""
+
+import base64
+import binascii
+import hashlib
+import hmac
+import importlib
+import json
+import re
+import time
+from datetime import date
+from typing import Any
+
+from pydantic import ValidationError
+from sqlalchemy import or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.config import BaseConfig, get_config
+from app.core.custom_exception import CustomException
+from app.core.enums import ContentLayer, DocReferenceStatus, DocRelationType, DocumentLifecycleStatus
+from app.integrations.model_gateway import ModelGatewayClient
+from app.integrations.opensearch import OpenSearchGateway
+from app.integrations.storage import RustFSClient
+from app.models.base import shanghai_now
+from app.models.document import KbDocChunk, KbDocTree, KbDocument
+from app.models.lineage import KbDocReference
+from app.models.taxonomy import KbTableMeta
+from app.schemas.mcp import (
+    JSONRPC_INVALID_PARAMS,
+    JSONRPC_METHOD_NOT_FOUND,
+    JSONRPC_VERSION,
+    KB_INSPECT_FAST_PATH_MAX_TOKENS,
+    KB_QUERY_TABLE_MAX_LIMIT,
+    KB_READ_DEFAULT_MAX_TOKENS,
+    KB_READ_MAX_TOKENS_CAP,
+    KB_SEARCH_MAX_TOKENS_CAP,
+    KB_SEARCH_MAX_TOP_K,
+    MCP_PROTOCOL_VERSION,
+    MCP_SERVER_NAME,
+    MCP_SERVER_VERSION,
+    JsonRpcRequest,
+    McpInspectDocArgs,
+    McpQueryTableArgs,
+    McpReadArgs,
+    McpSearchArgs,
+    McpToolCallParams,
+    get_mcp_tool_descriptors,
+)
+from app.services.retrieval_service import execute_retrieval
+
+_CJK_RUN_PATTERN = re.compile(r"[\u4e00-\u9fff]+")
+_ASCII_TOKEN_PATTERN = re.compile(r"[A-Za-z0-9_./-]+")
+_SINGLE_TOKEN_PATTERN = re.compile(r"[\u4e00-\u9fff]|[A-Za-z0-9_./-]+")
+_PAGE_RANGE_STR_PATTERN = re.compile(r"^\s*(\d+)(?:\s*[-:,~]\s*(\d+))?\s*$")
+
+_OUTLINE_PART_SIZE = 50
+_DEFAULT_CURSOR_TTL_SECONDS = 3600
+_VISIBLE_BODY_LAYERS = frozenset({ContentLayer.BODY.value, "BODY", ""})
+
+
+class McpInvalidParamsError(Exception):
+    """MCP JSON-RPC ``-32602`` 参数或游标校验失败异常。"""
+
+    def __init__(self, message: str, *, error_code: str = "INVALID_PARAMS", data: Any = None) -> None:
+        """初始化参数错误详情与机器可读错误码。"""
+        super().__init__(message)
+        self.message = message
+        self.error_code = error_code
+        self.data = data
+
+
+class McpMethodNotFoundError(Exception):
+    """MCP JSON-RPC ``-32601`` 方法或工具不存在异常。"""
+
+    def __init__(self, message: str) -> None:
+        """初始化方法/工具未找到错误摘要。"""
+        super().__init__(message)
+        self.message = message
+
+
+def _estimate_tokens(text: str) -> int:
+    """基于中英文词元估算文本 Token 数量。"""
+    if not text:
+        return 0
+    cjk_count = sum(len(match.group(0)) for match in _CJK_RUN_PATTERN.finditer(text))
+    ascii_count = len(_ASCII_TOKEN_PATTERN.findall(text))
+    return max(cjk_count + ascii_count, 1)
+
+
+def _truncate_to_token_budget(text: str, max_tokens: int) -> tuple[str, int]:
+    """按词元边界安全截断文本，确保返回文本的估算 Token 数严格不超过 ``max_tokens``。"""
+    budget = max(1, int(max_tokens))
+    if not text:
+        return ("", 0)
+    if _estimate_tokens(text) <= budget:
+        return (text, _estimate_tokens(text))
+
+    count = 0
+    end_pos = 0
+    for match in _SINGLE_TOKEN_PATTERN.finditer(text):
+        count += 1
+        end_pos = match.end()
+        if count >= budget:
+            break
+
+    if count == 0:
+        trimmed = text[:budget].rstrip()
+        return (trimmed, min(max(_estimate_tokens(trimmed), 1), budget))
+
+    trimmed = text[:end_pos].rstrip()
+    return (trimmed, min(count, budget))
+
+
+def _resolve_cursor_hmac_secret(settings: BaseConfig | None = None) -> bytes:
+    """解析用于签署与校验无状态 MCP 分页游标的 HMAC-SHA256 服务端密钥。"""
+    cfg = settings or get_config()
+    for attr in (
+        "MCP_CURSOR_SECRET",
+        "SECRET_KEY",
+        "AUTH_GATEWAY_HMAC_SECRET",
+        "WEBHOOK_HMAC_SECRET",
+        "AUTH_GATEWAY_TOKEN",
+    ):
+        raw = str(getattr(cfg, attr, "") or "").strip()
+        if raw:
+            return raw.encode("utf-8")
+    fallback_seed = f"{cfg.APP_NAME}:{cfg.ENV_NAME}:mcp-stateless-cursor-hmac"
+    return hashlib.sha256(fallback_seed.encode("utf-8")).digest()
+
+
+def _b64url_encode(raw: bytes) -> str:
+    """将字节串编码为无尾部填充的 Base64URL 字符串。"""
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def _b64url_decode(encoded: str) -> bytes:
+    """解码无填充或带填充的 Base64URL 字符串，格式非法时抛出参数异常。"""
+    if not encoded or not encoded.isascii():
+        raise McpInvalidParamsError("翻页游标编码非法", error_code="CURSOR_MALFORMED")
+    padding = "=" * ((4 - len(encoded) % 4) % 4)
+    try:
+        return base64.urlsafe_b64decode(f"{encoded}{padding}".encode("ascii"))
+    except (binascii.Error, ValueError) as exc:
+        raise McpInvalidParamsError("翻页游标 Base64URL 解码失败", error_code="CURSOR_MALFORMED") from exc
+
+
+def encode_read_cursor(
+    *,
+    tenant_id: str,
+    kb_id: str,
+    doc_uid: str,
+    build_uid: str,
+    offset: int,
+    limit: int,
+    node_id: str | None = None,
+    page_range: tuple[int, int] | None = None,
+    ttl_seconds: int = _DEFAULT_CURSOR_TTL_SECONDS,
+    now_ts: int | None = None,
+    settings: BaseConfig | None = None,
+) -> str:
+    """生成 HMAC-SHA256 签名的无状态 ``kb_read`` 分页游标。
+
+    载荷绑定 ``(tenant_id, kb_id, doc_uid, build_uid, offset, limit)`` 与过期时间，
+    确保无服务端会话状态且杜绝篡改、重放过期及跨租户越权使用。
+    """
+    issued_at = int(time.time()) if now_ts is None else int(now_ts)
+    payload: dict[str, Any] = {
+        "v": 1,
+        "tenant_id": tenant_id,
+        "kb_id": kb_id,
+        "doc_uid": doc_uid,
+        "build_uid": build_uid,
+        "offset": int(offset),
+        "limit": int(limit),
+        "iat": issued_at,
+        "exp": issued_at + max(1, int(ttl_seconds)),
+    }
+    if node_id is not None:
+        payload["node_id"] = node_id
+    if page_range is not None:
+        payload["page_range"] = [int(page_range[0]), int(page_range[1])]
+
+    canonical = json.dumps(payload, separators=(",", ":"), sort_keys=True, ensure_ascii=False).encode("utf-8")
+    payload_b64 = _b64url_encode(canonical)
+    secret = _resolve_cursor_hmac_secret(settings)
+    signature = hmac.new(secret, payload_b64.encode("ascii"), hashlib.sha256).digest()
+    sig_b64 = _b64url_encode(signature)
+    return f"{payload_b64}.{sig_b64}"
+
+
+def decode_and_verify_read_cursor(
+    cursor: str,
+    *,
+    expected_tenant_id: str,
+    expected_kb_id: str,
+    expected_doc_uid: str | None = None,
+    expected_build_uid: str | None = None,
+    now_ts: int | None = None,
+    settings: BaseConfig | None = None,
+) -> dict[str, Any]:
+    """验签并校验无状态 ``kb_read`` 分页游标的完整性、有效期及租户/文档/构建绑定。"""
+    cleaned = cursor.strip()
+    parts = cleaned.split(".")
+    if len(parts) != 2 or not parts[0] or not parts[1]:
+        raise McpInvalidParamsError("翻页游标格式非法", error_code="CURSOR_MALFORMED")
+
+    payload_b64, sig_b64 = parts
+    actual_sig = _b64url_decode(sig_b64)
+    secret = _resolve_cursor_hmac_secret(settings)
+    expected_sig = hmac.new(secret, payload_b64.encode("ascii"), hashlib.sha256).digest()
+    if not hmac.compare_digest(actual_sig, expected_sig):
+        raise McpInvalidParamsError("翻页游标 HMAC 签名校验失败", error_code="CURSOR_SIGNATURE_INVALID")
+
+    raw_payload = _b64url_decode(payload_b64)
+    try:
+        payload = json.loads(raw_payload.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise McpInvalidParamsError("翻页游标载荷解析失败", error_code="CURSOR_MALFORMED") from exc
+
+    if not isinstance(payload, dict):
+        raise McpInvalidParamsError("翻页游标载荷必须为 JSON 对象", error_code="CURSOR_MALFORMED")
+
+    required_str_keys = ("tenant_id", "kb_id", "doc_uid", "build_uid")
+    for key in required_str_keys:
+        val = payload.get(key)
+        if not isinstance(val, str) or not val.strip():
+            raise McpInvalidParamsError(f"翻页游标缺少合法字段 {key}", error_code="CURSOR_MALFORMED")
+
+    raw_offset = payload.get("offset")
+    raw_limit = payload.get("limit")
+    raw_exp = payload.get("exp")
+    if (
+        isinstance(raw_offset, bool)
+        or not isinstance(raw_offset, int)
+        or raw_offset < 0
+        or isinstance(raw_limit, bool)
+        or not isinstance(raw_limit, int)
+        or raw_limit < 1
+        or isinstance(raw_exp, bool)
+        or not isinstance(raw_exp, int)
+    ):
+        raise McpInvalidParamsError("翻页游标分页参数或过期时间非法", error_code="CURSOR_MALFORMED")
+
+    current_ts = int(time.time()) if now_ts is None else int(now_ts)
+    if current_ts > raw_exp:
+        raise McpInvalidParamsError("翻页游标已过期，请重新发起读取", error_code="CURSOR_EXPIRED")
+
+    if payload["tenant_id"] != expected_tenant_id or payload["kb_id"] != expected_kb_id:
+        raise McpInvalidParamsError("翻页游标与当前租户或知识库隔离范围不匹配", error_code="CURSOR_SCOPE_MISMATCH")
+
+    if expected_doc_uid is not None and payload["doc_uid"] != expected_doc_uid:
+        raise McpInvalidParamsError("翻页游标与目标文档标识不匹配", error_code="CURSOR_DOC_MISMATCH")
+
+    if expected_build_uid is not None and payload["build_uid"] != expected_build_uid:
+        raise McpInvalidParamsError("目标文档构建版本已切换，翻页游标已失效", error_code="CURSOR_BUILD_MISMATCH")
+
+    return payload
+
+
+def _resolve_target_kb_id(
+    *,
+    requested_kb_id: str | None,
+    default_kb_id: str,
+    authorized_kb_ids: frozenset[str],
+) -> str:
+    """校验并返回单个目标知识库标识，越权访问时抛出 403 业务异常。"""
+    target = (requested_kb_id or default_kb_id).strip()
+    if not target or target not in authorized_kb_ids:
+        raise CustomException(
+            status_code=403,
+            detail="当前请求未获目标知识库访问授权",
+            custom_code=40301,
+        )
+    return target
+
+
+def _resolve_target_kb_ids(
+    *,
+    requested_kb_ids: list[str] | None,
+    default_kb_id: str,
+    authorized_kb_ids: frozenset[str],
+) -> list[str]:
+    """校验并返回去重后的目标知识库标识列表。"""
+    if not requested_kb_ids:
+        return [_resolve_target_kb_id(requested_kb_id=None, default_kb_id=default_kb_id, authorized_kb_ids=authorized_kb_ids)]
+
+    resolved: list[str] = []
+    seen: set[str] = set()
+    for raw_kb in requested_kb_ids:
+        cleaned = str(raw_kb).strip()
+        if not cleaned:
+            continue
+        if cleaned not in authorized_kb_ids:
+            raise CustomException(
+                status_code=403,
+                detail=f"当前请求未获目标知识库访问授权: kb_id={cleaned}",
+                custom_code=40301,
+            )
+        if cleaned not in seen:
+            seen.add(cleaned)
+            resolved.append(cleaned)
+
+    if not resolved:
+        return [_resolve_target_kb_id(requested_kb_id=None, default_kb_id=default_kb_id, authorized_kb_ids=authorized_kb_ids)]
+    return resolved
+
+
+def _is_document_accessible(
+    doc: KbDocument,
+    *,
+    include_abolished: bool,
+    today: date,
+) -> bool:
+    """判断文档是否具备生效构建并处于当前访问模式下允许读取的生命周期状态。"""
+    if doc.active_version <= 0 or not doc.active_build_uid:
+        return False
+    allowed_statuses = {DocumentLifecycleStatus.ACTIVE.value}
+    if include_abolished:
+        allowed_statuses.add(DocumentLifecycleStatus.ABOLISHED.value)
+    if doc.lifecycle_status not in allowed_statuses:
+        return False
+    return not (not include_abolished and doc.effective_date is not None and doc.effective_date > today)
+
+
+async def _load_accessible_document(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    doc_uid: str,
+    include_abolished: bool,
+    allow_historical: bool,
+) -> KbDocument:
+    """按租户、知识库与生命周期门控加载单篇可访问的生效文档。"""
+    if include_abolished and not allow_historical:
+        raise CustomException(
+            status_code=403,
+            detail="查询历史废止文档需要历史模式授权",
+            custom_code=40302,
+        )
+
+    doc = (
+        await db.execute(
+            select(KbDocument).where(
+                KbDocument.tenant_id == tenant_id,
+                KbDocument.kb_id == kb_id,
+                KbDocument.doc_uid == doc_uid,
+            ),
+        )
+    ).scalar_one_or_none()
+    today = shanghai_now().date()
+    if doc is None or not _is_document_accessible(doc, include_abolished=include_abolished, today=today):
+        raise CustomException(
+            status_code=404,
+            detail=f"文档不存在或尚未生效: doc_uid={doc_uid}",
+            custom_code=40401,
+        )
+    return doc
+
+
+def _extract_table_columns(schema_json: dict[str, Any] | None) -> list[str]:
+    """从 ``KbTableMeta.schema_json`` 中稳健提取规范化列名列表。"""
+    if not isinstance(schema_json, dict):
+        return []
+    raw_column_names = schema_json.get("column_names")
+    if isinstance(raw_column_names, list) and raw_column_names:
+        return [str(item).strip() for item in raw_column_names if str(item).strip()]
+    raw_columns = schema_json.get("columns")
+    if isinstance(raw_columns, list):
+        names: list[str] = []
+        for item in raw_columns:
+            if isinstance(item, str) and item.strip():
+                names.append(item.strip())
+            elif isinstance(item, dict):
+                col_name = str(item.get("name") or item.get("column") or item.get("original_name") or "").strip()
+                if col_name:
+                    names.append(col_name)
+        return names
+    if isinstance(raw_columns, dict):
+        return [str(key).strip() for key in raw_columns if str(key).strip()]
+    return [str(key).strip() for key in schema_json if str(key).strip() and key not in {"version", "metadata"}]
+
+
+def _project_outline_node(node: dict[str, Any]) -> dict[str, Any] | None:
+    """将统一 DOM 树节点裁剪为防爆轻量化目录大纲节点（不包含整段正文）。"""
+    layer = str(node.get("layer") or ContentLayer.BODY.value)
+    if layer not in _VISIBLE_BODY_LAYERS:
+        return None
+
+    raw_children = node.get("children")
+    children: list[dict[str, Any]] = []
+    if isinstance(raw_children, list):
+        for child in raw_children:
+            if isinstance(child, dict):
+                projected = _project_outline_node(child)
+                if projected is not None:
+                    children.append(projected)
+
+    title = str(node.get("title") or "").strip()
+    text = str(node.get("text") or "").strip()
+    node_tokens = _estimate_tokens(f"{title} {text}".strip()) if (title or text) else 0
+    return {
+        "node_id": str(node.get("node_id") or ""),
+        "parent_id": node.get("parent_id"),
+        "kind": str(node.get("kind") or "section"),
+        "title": title or str(node.get("node_id") or ""),
+        "level": int(node.get("level") or 0),
+        "page_no": int(node.get("page_no") or 1),
+        "token_count": node_tokens,
+        "children_count": len(children),
+        "children": children,
+    }
+
+
+def _flatten_dom_body_units(
+    root_nodes: list[Any],
+    *,
+    doc_uid: str,
+    doc_title: str,
+) -> list[dict[str, Any]]:
+    """当文档尚无持久切块行时，按前序遍历从 DOM 树提取正文阅读单元。"""
+    units: list[dict[str, Any]] = []
+
+    def _walk(node: Any, ancestor_titles: list[str]) -> None:
+        if not isinstance(node, dict):
+            return
+        layer = str(node.get("layer") or ContentLayer.BODY.value)
+        if layer not in _VISIBLE_BODY_LAYERS:
+            return
+        title = str(node.get("title") or "").strip()
+        text = str(node.get("text") or "").strip()
+        current_path = [*ancestor_titles, title] if title else list(ancestor_titles)
+        if text or title:
+            body_text = f"{title}\n{text}".strip() if (title and text and not text.startswith(title)) else (text or title)
+            units.append(
+                {
+                    "chunk_uid": f"{doc_uid}:{node.get('node_id') or len(units)}",
+                    "chunk_index": len(units),
+                    "node_id": str(node.get("node_id") or f"n{len(units)}"),
+                    "parent_node_id": node.get("parent_id"),
+                    "heading_path": current_path or [doc_title],
+                    "page_no": int(node.get("page_no") or 1),
+                    "content": body_text,
+                    "token_count": _estimate_tokens(body_text),
+                },
+            )
+        raw_children = node.get("children")
+        if isinstance(raw_children, list):
+            for child in raw_children:
+                _walk(child, current_path)
+
+    for root in root_nodes:
+        _walk(root, [])
+    return units
+
+
+def _index_dom_nodes(root_nodes: list[Any]) -> tuple[dict[str, dict[str, Any]], dict[str, list[str]]]:
+    """构建 DOM 节点索引与节点祖先标题链映射。"""
+    node_map: dict[str, dict[str, Any]] = {}
+    ancestors_map: dict[str, list[str]] = {}
+
+    def _walk(node: Any, ancestor_titles: list[str]) -> None:
+        if not isinstance(node, dict):
+            return
+        node_id = str(node.get("node_id") or "").strip()
+        title = str(node.get("title") or "").strip()
+        current_path = [*ancestor_titles, title] if title else list(ancestor_titles)
+        if node_id:
+            node_map[node_id] = node
+            ancestors_map[node_id] = current_path
+        raw_children = node.get("children")
+        if isinstance(raw_children, list):
+            for child in raw_children:
+                _walk(child, current_path)
+
+    for root in root_nodes:
+        _walk(root, [])
+    return (node_map, ancestors_map)
+
+
+def _collect_subtree_node_ids(node: dict[str, Any]) -> set[str]:
+    """收集目标 DOM 节点及其可见子孙节点的全部 ``node_id``。"""
+    ids: set[str] = set()
+
+    def _walk(current: Any) -> None:
+        if not isinstance(current, dict):
+            return
+        layer = str(current.get("layer") or ContentLayer.BODY.value)
+        if layer not in _VISIBLE_BODY_LAYERS:
+            return
+        nid = str(current.get("node_id") or "").strip()
+        if nid:
+            ids.add(nid)
+        raw_children = current.get("children")
+        if isinstance(raw_children, list):
+            for child in raw_children:
+                _walk(child)
+
+    _walk(node)
+    return ids
+
+
+def _parse_page_range(raw_range: list[int] | str | dict[str, int] | None) -> tuple[int, int] | None:
+    """解析并校验 ``kb_read`` 的 ``page_range`` 入参为闭区间 ``(start, end)``。"""
+    if raw_range is None:
+        return None
+    start: int
+    end: int
+    if isinstance(raw_range, list):
+        if len(raw_range) == 1:
+            start = end = int(raw_range[0])
+        elif len(raw_range) == 2:
+            start, end = int(raw_range[0]), int(raw_range[1])
+        else:
+            raise McpInvalidParamsError("page_range 列表长度必须为 1 或 2", error_code="INVALID_PAGE_RANGE")
+    elif isinstance(raw_range, dict):
+        if "start" not in raw_range or "end" not in raw_range:
+            raise McpInvalidParamsError("page_range 对象必须包含 start 与 end 字段", error_code="INVALID_PAGE_RANGE")
+        start, end = int(raw_range["start"]), int(raw_range["end"])
+    elif isinstance(raw_range, str):
+        match = _PAGE_RANGE_STR_PATTERN.match(raw_range)
+        if match is None:
+            raise McpInvalidParamsError("page_range 字符串格式须为 'start-end' 或单页数字", error_code="INVALID_PAGE_RANGE")
+        start = int(match.group(1))
+        end = int(match.group(2)) if match.group(2) is not None else start
+    else:
+        raise McpInvalidParamsError("page_range 类型不受支持", error_code="INVALID_PAGE_RANGE")
+
+    if start < 1 or end < start:
+        raise McpInvalidParamsError("page_range 必须满足 1 <= start <= end", error_code="INVALID_PAGE_RANGE")
+    return (start, end)
+
+
+async def _load_active_amends_notices_for_doc(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    doc: KbDocument,
+    max_tokens_budget: int = 800,
+) -> tuple[list[dict[str, Any]], int]:
+    """查询指向目标文档的活跃 ``AMENDS`` 局部修订文档并提取强制置顶通知条款。"""
+    conditions: list[Any] = [KbDocReference.dst_doc_uid == doc.doc_uid]
+    if doc.std_series_key:
+        conditions.append(
+            (KbDocReference.dst_doc_uid.is_(None)) & (KbDocReference.dst_std_key == doc.std_series_key),
+        )
+
+    amend_refs = list(
+        (
+            await db.execute(
+                select(KbDocReference)
+                .where(
+                    KbDocReference.tenant_id == tenant_id,
+                    KbDocReference.kb_id == kb_id,
+                    KbDocReference.rel_type == DocRelationType.AMENDS.value,
+                    KbDocReference.ref_status == DocReferenceStatus.ACTIVE.value,
+                    or_(*conditions),
+                )
+                .order_by(KbDocReference.id.asc()),
+            )
+        )
+        .scalars()
+        .all(),
+    )
+    if not amend_refs:
+        return ([], 0)
+
+    src_uids = sorted({ref.src_doc_uid for ref in amend_refs})
+    today = shanghai_now().date()
+    amend_docs = list(
+        (
+            await db.execute(
+                select(KbDocument).where(
+                    KbDocument.tenant_id == tenant_id,
+                    KbDocument.kb_id == kb_id,
+                    KbDocument.doc_uid.in_(src_uids),
+                    KbDocument.lifecycle_status == DocumentLifecycleStatus.ACTIVE.value,
+                ),
+            )
+        )
+        .scalars()
+        .all(),
+    )
+    amend_doc_map = {item.doc_uid: item for item in amend_docs if _is_document_accessible(item, include_abolished=False, today=today)}
+    if not amend_doc_map:
+        return ([], 0)
+
+    notices: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, str | None]] = set()
+    used_tokens = 0
+    budget = max(32, int(max_tokens_budget))
+
+    for ref in amend_refs:
+        amend_doc = amend_doc_map.get(ref.src_doc_uid)
+        if amend_doc is None or not amend_doc.active_build_uid:
+            continue
+
+        dedup_key = (amend_doc.doc_uid, ref.dst_clause)
+        if dedup_key in seen_keys:
+            continue
+        seen_keys.add(dedup_key)
+
+        chunk_rows = list(
+            (
+                await db.execute(
+                    select(KbDocChunk)
+                    .where(
+                        KbDocChunk.tenant_id == tenant_id,
+                        KbDocChunk.kb_id == kb_id,
+                        KbDocChunk.doc_uid == amend_doc.doc_uid,
+                        KbDocChunk.build_uid == amend_doc.active_build_uid,
+                    )
+                    .order_by(KbDocChunk.chunk_index.asc()),
+                )
+            )
+            .scalars()
+            .all(),
+        )
+        chosen: KbDocChunk | None = None
+        if ref.src_node_id:
+            chosen = next((row for row in chunk_rows if row.node_id == ref.src_node_id), None)
+        if chosen is None and ref.dst_clause:
+            needle = ref.dst_clause.strip()
+            chosen = next(
+                (row for row in chunk_rows if needle and (needle in row.content_text or any(needle in h for h in (row.heading_path or [])))),
+                None,
+            )
+        if chosen is None and chunk_rows:
+            chosen = chunk_rows[0]
+
+        raw_excerpt = chosen.content_text if chosen is not None else amend_doc.title
+        remaining = budget - used_tokens
+        if remaining <= 0:
+            break
+        excerpt, excerpt_tokens = _truncate_to_token_budget(raw_excerpt, remaining)
+        used_tokens += excerpt_tokens
+
+        notices.append(
+            {
+                "doc_uid": amend_doc.doc_uid,
+                "doc_title": amend_doc.title,
+                "amendment_of_doc_uid": doc.doc_uid,
+                "dst_clause": ref.dst_clause,
+                "src_node_id": chosen.node_id if chosen is not None else ref.src_node_id,
+                "heading_path": list(chosen.heading_path or []) if chosen is not None else [amend_doc.title],
+                "page_no": int(chosen.page_no) if chosen is not None else 1,
+                "excerpt": excerpt,
+                "token_count": excerpt_tokens,
+            },
+        )
+
+    return (notices, used_tokens)
+
+
+async def _load_outgoing_references_for_slice(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    doc: KbDocument,
+    slice_node_ids: set[str],
+) -> list[dict[str, Any]]:
+    """查询目标阅读范围的活跃出边引用（``CITES`` / ``AMENDS``），并补充目标文档元信息。"""
+    refs = list(
+        (
+            await db.execute(
+                select(KbDocReference)
+                .where(
+                    KbDocReference.tenant_id == tenant_id,
+                    KbDocReference.kb_id == kb_id,
+                    KbDocReference.src_doc_uid == doc.doc_uid,
+                    KbDocReference.rel_type.in_([DocRelationType.CITES.value, DocRelationType.AMENDS.value]),
+                    KbDocReference.ref_status == DocReferenceStatus.ACTIVE.value,
+                    or_(
+                        KbDocReference.src_build_uid.is_(None),
+                        KbDocReference.src_build_uid == doc.active_build_uid,
+                    ),
+                )
+                .order_by(KbDocReference.id.asc()),
+            )
+        )
+        .scalars()
+        .all(),
+    )
+
+    scoped_refs = [ref for ref in refs if ref.src_node_id is None or not slice_node_ids or ref.src_node_id in slice_node_ids]
+    if not scoped_refs:
+        return []
+
+    dst_uids = {ref.dst_doc_uid for ref in scoped_refs if ref.dst_doc_uid}
+    dst_std_keys = {ref.dst_std_key for ref in scoped_refs if not ref.dst_doc_uid and ref.dst_std_key}
+    target_conditions: list[Any] = []
+    if dst_uids:
+        target_conditions.append(KbDocument.doc_uid.in_(dst_uids))
+    if dst_std_keys:
+        target_conditions.append(KbDocument.std_series_key.in_(dst_std_keys))
+
+    target_by_uid: dict[str, KbDocument] = {}
+    target_by_std: dict[str, KbDocument] = {}
+    if target_conditions:
+        target_docs = list(
+            (
+                await db.execute(
+                    select(KbDocument).where(
+                        KbDocument.tenant_id == tenant_id,
+                        KbDocument.kb_id == kb_id,
+                        KbDocument.lifecycle_status == DocumentLifecycleStatus.ACTIVE.value,
+                        or_(*target_conditions),
+                    ),
+                )
+            )
+            .scalars()
+            .all(),
+        )
+        for target in target_docs:
+            target_by_uid[target.doc_uid] = target
+            if target.std_series_key and target.std_series_key not in target_by_std:
+                target_by_std[target.std_series_key] = target
+
+    refs_out: list[dict[str, Any]] = []
+    seen: set[tuple[str, str | None, str | None, str | None, str | None]] = set()
+    for ref in scoped_refs:
+        resolved_doc = target_by_uid.get(ref.dst_doc_uid) if ref.dst_doc_uid else (target_by_std.get(ref.dst_std_key) if ref.dst_std_key else None)
+        resolved_uid = ref.dst_doc_uid or (resolved_doc.doc_uid if resolved_doc is not None else None)
+        dedup_key = (ref.rel_type, ref.src_node_id, resolved_uid, ref.dst_std_key, ref.dst_clause)
+        if dedup_key in seen:
+            continue
+        seen.add(dedup_key)
+        refs_out.append(
+            {
+                "rel_type": ref.rel_type,
+                "src_node_id": ref.src_node_id,
+                "dst_doc_uid": resolved_uid,
+                "dst_std_key": ref.dst_std_key,
+                "dst_clause": ref.dst_clause,
+                "dst_doc_title": resolved_doc.title if resolved_doc is not None else None,
+                "dst_lifecycle_status": resolved_doc.lifecycle_status if resolved_doc is not None else None,
+            },
+        )
+    return refs_out
+
+
+def _index_citations_by_ref_id(raw_citations: Any) -> dict[str, dict[str, Any]]:
+    """将 ``_meta.citations`` 列表或字典标准化为按 ``ref_id`` 索引的字典。"""
+    if isinstance(raw_citations, dict):
+        return {str(key): dict(val) for key, val in raw_citations.items() if isinstance(val, dict)}
+    if isinstance(raw_citations, list):
+        return {str(item["ref_id"]): dict(item) for item in raw_citations if isinstance(item, dict) and item.get("ref_id")}
+    return {}
+
+
+async def execute_mcp_search(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    default_kb_id: str,
+    authorized_kb_ids: frozenset[str],
+    allow_historical: bool,
+    args: McpSearchArgs,
+    opensearch_gateway: OpenSearchGateway | None = None,
+    model_gateway: ModelGatewayClient | None = None,
+    settings: BaseConfig | None = None,
+) -> dict[str, Any]:
+    """执行 MCP ``kb_search`` 工具：委托 ``execute_retrieval`` 并强制硬卡 ``<= 3500`` Token 预算。"""
+    target_kb_ids = _resolve_target_kb_ids(
+        requested_kb_ids=args.kb_ids,
+        default_kb_id=default_kb_id,
+        authorized_kb_ids=authorized_kb_ids,
+    )
+    effective_top_k = min(max(1, int(args.top_k)), KB_SEARCH_MAX_TOP_K)
+    effective_max_tokens = min(max(1, int(args.max_tokens)), KB_SEARCH_MAX_TOKENS_CAP)
+
+    merged_tag_filters = [item.strip() for item in args.tag_filters if item.strip()]
+    filter_year: int | None = None
+    filter_std_code: str | None = None
+    if isinstance(args.filters, dict):
+        for key in ("tags", "tag_filters"):
+            raw_tags = args.filters.get(key)
+            if isinstance(raw_tags, list):
+                for raw_tag in raw_tags:
+                    cleaned = str(raw_tag).strip()
+                    if cleaned and cleaned not in merged_tag_filters:
+                        merged_tag_filters.append(cleaned)
+        raw_year = args.filters.get("doc_year", args.filters.get("year"))
+        if isinstance(raw_year, int) and not isinstance(raw_year, bool):
+            filter_year = raw_year
+        raw_std = args.filters.get("std_code")
+        if isinstance(raw_std, str) and raw_std.strip():
+            filter_std_code = raw_std.strip().lower()
+
+    has_post_filter = filter_year is not None or filter_std_code is not None
+    fetch_top_k = min(max(effective_top_k * 3, 20), 30) if has_post_filter else effective_top_k
+
+    combined_entries: list[tuple[dict[str, Any], dict[str, Any], str]] = []
+    merged_facets: dict[str, int] = {}
+    any_degraded = False
+
+    for kb_id in target_kb_ids:
+        retrieval_result = await execute_retrieval(
+            db,
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            query=args.query,
+            profile=args.profile,
+            top_k=fetch_top_k,
+            include_abolished=args.include_abolished,
+            allow_historical=allow_historical,
+            tag_filters=merged_tag_filters,
+            debug_trace=False,
+            opensearch_gateway=opensearch_gateway,
+            model_gateway=model_gateway,
+            settings=settings,
+        )
+        meta = retrieval_result.get("_meta") or {}
+        if bool(meta.get("degraded", False)):
+            any_degraded = True
+        citation_map = _index_citations_by_ref_id(meta.get("citations"))
+
+        for facet_key, count in (retrieval_result.get("facets") or {}).items():
+            merged_facets[str(facet_key)] = merged_facets.get(str(facet_key), 0) + int(count)
+
+        for ev in retrieval_result.get("evidences") or []:
+            if not isinstance(ev, dict):
+                continue
+            ref_id = str(ev.get("ref_id") or "")
+            citation = dict(citation_map.get(ref_id, {}))
+            combined_entries.append((dict(ev), citation, kb_id))
+
+    if has_post_filter:
+        surviving_host_uids: set[str] = set()
+        non_amend_kept: list[tuple[dict[str, Any], dict[str, Any], str]] = []
+        amend_candidates: list[tuple[dict[str, Any], dict[str, Any], str]] = []
+        for ev, citation, kb_id in combined_entries:
+            if bool(ev.get("is_amendment", False)):
+                amend_candidates.append((ev, citation, kb_id))
+                continue
+            cand_year = citation.get("doc_year")
+            cand_std = str(citation.get("std_code") or "").strip().lower()
+            if filter_year is not None and cand_year != filter_year:
+                continue
+            if filter_std_code is not None and filter_std_code not in cand_std:
+                continue
+            non_amend_kept.append((ev, citation, kb_id))
+            doc_uid = str(ev.get("doc_uid") or citation.get("doc_uid") or "")
+            if doc_uid:
+                surviving_host_uids.add(doc_uid)
+
+        amend_kept = [
+            entry for entry in amend_candidates if not entry[0].get("amendment_of_doc_uid") or str(entry[0].get("amendment_of_doc_uid")) in surviving_host_uids
+        ]
+        combined_entries = [*amend_kept, *non_amend_kept]
+
+    # 置顶 AMENDS 修订命中，其余按得分降序排列。
+    combined_entries.sort(
+        key=lambda item: (
+            0 if bool(item[0].get("is_amendment", False)) else 1,
+            -float(item[0].get("score", 0.0)),
+        ),
+    )
+
+    compact_hits: list[dict[str, Any]] = []
+    aligned_citations: list[dict[str, Any]] = []
+    amends_notices: list[dict[str, Any]] = []
+    used_tokens = 0
+    truncated = False
+
+    for idx, (ev, citation, kb_id) in enumerate(combined_entries, start=1):
+        if len(compact_hits) >= effective_top_k:
+            truncated = True
+            break
+
+        raw_content = str(ev.get("content") or ev.get("text") or ev.get("chunk_text") or "").strip()
+        # 去除旧 ref 锚点后再统一重编 [ref:cN]，确保多库合并后 1-to-1 对齐。
+        cleaned_content = re.sub(r"^\[ref:c\d+\]\s*", "", raw_content)
+        new_ref_id = f"c{len(compact_hits) + 1}"
+        new_anchor = f"[ref:{new_ref_id}]"
+        anchored_content = f"{new_anchor} {cleaned_content}".strip()
+        hit_tokens = _estimate_tokens(anchored_content)
+
+        remaining = effective_max_tokens - used_tokens
+        if remaining <= 0:
+            truncated = True
+            break
+
+        if hit_tokens > remaining:
+            if not compact_hits or remaining >= 24:
+                anchored_content, hit_tokens = _truncate_to_token_budget(anchored_content, remaining)
+                truncated = True
+            else:
+                truncated = True
+                break
+
+        used_tokens += hit_tokens
+        is_amendment = bool(ev.get("is_amendment", False))
+        amendment_of = ev.get("amendment_of_doc_uid") or citation.get("amendment_of_doc_uid")
+        doc_uid = str(ev.get("doc_uid") or citation.get("doc_uid") or "")
+        doc_title = str(ev.get("doc_title") or citation.get("doc_title") or "")
+        heading_path = ev.get("heading_path") or citation.get("heading_path") or ""
+
+        compact_hit = {
+            "ref_id": new_ref_id,
+            "anchor": new_anchor,
+            "kb_id": kb_id,
+            "doc_uid": doc_uid,
+            "doc_title": doc_title,
+            "heading_path": heading_path,
+            "content": anchored_content,
+            "score": round(float(ev.get("score", 0.0)), 6),
+            "rank": len(compact_hits) + 1,
+            "is_amendment": is_amendment,
+            "amendment_of_doc_uid": amendment_of,
+            "tag_facets": list(ev.get("tag_facets") or []),
+            "token_count": hit_tokens,
+        }
+        compact_hits.append(compact_hit)
+
+        aligned_citation = {
+            **citation,
+            "ref_id": new_ref_id,
+            "anchor": new_anchor,
+            "kb_id": kb_id,
+            "doc_uid": doc_uid,
+            "doc_title": doc_title,
+            "is_amendment": is_amendment,
+            "amendment_of_doc_uid": amendment_of,
+        }
+        aligned_citations.append(aligned_citation)
+
+        if is_amendment:
+            amends_notices.append(
+                {
+                    "ref_id": new_ref_id,
+                    "doc_uid": doc_uid,
+                    "doc_title": doc_title,
+                    "amendment_of_doc_uid": amendment_of,
+                    "heading_path": heading_path,
+                    "excerpt": anchored_content,
+                },
+            )
+
+        if idx < len(combined_entries) and used_tokens >= effective_max_tokens:
+            truncated = True
+            break
+
+    return {
+        "query": args.query,
+        "kb_ids": target_kb_ids,
+        "hits": compact_hits,
+        "amends_notices": amends_notices,
+        "facets": merged_facets,
+        "citations": aligned_citations,
+        "total_tokens": used_tokens,
+        "max_tokens": effective_max_tokens,
+        "truncated": truncated,
+        "degraded": any_degraded,
+    }
+
+
+async def execute_mcp_inspect_doc(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    default_kb_id: str,
+    authorized_kb_ids: frozenset[str],
+    allow_historical: bool,
+    args: McpInspectDocArgs,
+) -> dict[str, Any]:
+    """执行 MCP ``kb_inspect_doc`` 工具：返回文档元数据、目录大纲、表格清单及短文档直出快路径。"""
+    target_kb_id = _resolve_target_kb_id(
+        requested_kb_id=args.kb_id,
+        default_kb_id=default_kb_id,
+        authorized_kb_ids=authorized_kb_ids,
+    )
+    doc = await _load_accessible_document(
+        db,
+        tenant_id=tenant_id,
+        kb_id=target_kb_id,
+        doc_uid=args.doc_uid,
+        include_abolished=args.include_abolished,
+        allow_historical=allow_historical,
+    )
+    active_build_uid = str(doc.active_build_uid)
+
+    tree = (
+        await db.execute(
+            select(KbDocTree).where(
+                KbDocTree.tenant_id == tenant_id,
+                KbDocTree.kb_id == target_kb_id,
+                KbDocTree.doc_uid == doc.doc_uid,
+                KbDocTree.build_uid == active_build_uid,
+            ),
+        )
+    ).scalar_one_or_none()
+    if tree is None:
+        raise CustomException(
+            status_code=404,
+            detail=f"文档生效构建的目录树尚未生成: doc_uid={doc.doc_uid}",
+            custom_code=40402,
+        )
+
+    table_rows = list(
+        (
+            await db.execute(
+                select(KbTableMeta)
+                .where(
+                    KbTableMeta.tenant_id == tenant_id,
+                    KbTableMeta.kb_id == target_kb_id,
+                    KbTableMeta.doc_uid == doc.doc_uid,
+                    KbTableMeta.build_uid == active_build_uid,
+                )
+                .order_by(KbTableMeta.id.asc()),
+            )
+        )
+        .scalars()
+        .all(),
+    )
+    tables = [
+        {
+            "table_uid": row.table_uid,
+            "table_title": row.table_title or "",
+            "row_count": int(row.row_count),
+            "columns": _extract_table_columns(row.schema_json),
+            "kv_context": dict(row.kv_context_json) if isinstance(row.kv_context_json, dict) else None,
+        }
+        for row in table_rows
+    ]
+
+    tree_dict = dict(tree.tree_json or {})
+    raw_roots = tree_dict.get("root_nodes")
+    root_nodes = raw_roots if isinstance(raw_roots, list) else []
+    full_outline = [projected for node in root_nodes if isinstance(node, dict) and (projected := _project_outline_node(node)) is not None]
+
+    total_parts = max(1, (len(full_outline) + _OUTLINE_PART_SIZE - 1) // _OUTLINE_PART_SIZE)
+    part = min(max(1, int(args.part)), total_parts)
+    start_idx = (part - 1) * _OUTLINE_PART_SIZE
+    outline_slice = full_outline[start_idx : start_idx + _OUTLINE_PART_SIZE]
+
+    total_tokens = int(tree.total_tokens)
+    fast_path = total_tokens <= KB_INSPECT_FAST_PATH_MAX_TOKENS
+    inline_content: str | None = None
+
+    if fast_path:
+        chunk_rows = list(
+            (
+                await db.execute(
+                    select(KbDocChunk)
+                    .where(
+                        KbDocChunk.tenant_id == tenant_id,
+                        KbDocChunk.kb_id == target_kb_id,
+                        KbDocChunk.doc_uid == doc.doc_uid,
+                        KbDocChunk.build_uid == active_build_uid,
+                    )
+                    .order_by(KbDocChunk.chunk_index.asc()),
+                )
+            )
+            .scalars()
+            .all(),
+        )
+        if chunk_rows:
+            assembled = "\n\n".join(str(row.content_text).strip() for row in chunk_rows if str(row.content_text).strip())
+        else:
+            units = _flatten_dom_body_units(root_nodes, doc_uid=doc.doc_uid, doc_title=doc.title)
+            assembled = "\n\n".join(str(unit["content"]).strip() for unit in units if str(unit["content"]).strip())
+        inline_content, _ = _truncate_to_token_budget(assembled, KB_INSPECT_FAST_PATH_MAX_TOKENS)
+
+    amends_notices, _ = await _load_active_amends_notices_for_doc(
+        db,
+        tenant_id=tenant_id,
+        kb_id=target_kb_id,
+        doc=doc,
+        max_tokens_budget=400,
+    )
+
+    return {
+        "doc_uid": doc.doc_uid,
+        "kb_id": target_kb_id,
+        "title": doc.title,
+        "mime_type": doc.mime_type,
+        "active_version": int(doc.active_version),
+        "active_build_uid": active_build_uid,
+        "lifecycle_status": doc.lifecycle_status,
+        "std_series_key": doc.std_series_key,
+        "std_year": doc.std_year,
+        "effective_date": doc.effective_date.isoformat() if doc.effective_date is not None else None,
+        "total_tokens": total_tokens,
+        "fast_path": fast_path,
+        "inline_content": inline_content,
+        "outline": outline_slice,
+        "part": part,
+        "total_parts": total_parts,
+        "has_more_outline": part < total_parts,
+        "tables": tables,
+        "amends_notices": amends_notices,
+        "warnings": list(tree.warnings_json or []),
+    }
+
+
+def _build_parent_preamble(
+    *,
+    doc_title: str,
+    first_unit: dict[str, Any],
+    all_units: list[dict[str, Any]],
+    returned_chunk_uids: set[str],
+    dom_node_map: dict[str, dict[str, Any]],
+    dom_ancestors_map: dict[str, list[str]],
+    max_tokens_budget: int,
+) -> tuple[dict[str, Any], int]:
+    """为当前精读分片构造祖先章节标题路径与父章前导导言（严格受 Token 预算约束）。"""
+    node_id = str(first_unit.get("node_id") or "")
+    parent_node_id = first_unit.get("parent_node_id")
+
+    raw_heading_path = first_unit.get("heading_path")
+    heading_path = [str(item).strip() for item in raw_heading_path if str(item).strip()] if isinstance(raw_heading_path, list) else []
+    if not heading_path and node_id and node_id in dom_ancestors_map:
+        heading_path = list(dom_ancestors_map[node_id])
+    if not heading_path:
+        heading_path = [doc_title]
+
+    preamble_parts: list[str] = []
+    if parent_node_id:
+        parent_unit = next(
+            (unit for unit in all_units if unit["node_id"] == parent_node_id and unit["chunk_uid"] not in returned_chunk_uids),
+            None,
+        )
+        if parent_unit is not None and str(parent_unit.get("content") or "").strip():
+            preamble_parts.append(str(parent_unit["content"]).strip())
+        elif str(parent_node_id) in dom_node_map:
+            parent_dom = dom_node_map[str(parent_node_id)]
+            p_title = str(parent_dom.get("title") or "").strip()
+            p_text = str(parent_dom.get("text") or "").strip()
+            combined = f"{p_title}: {p_text}".strip(": ")
+            if combined:
+                preamble_parts.append(combined)
+
+    if not preamble_parts:
+        preamble_parts.append(" > ".join(heading_path))
+
+    raw_preamble = "\n".join(preamble_parts)
+    bounded_preamble, preamble_tokens = _truncate_to_token_budget(raw_preamble, max(16, max_tokens_budget))
+    return (
+        {
+            "heading_path": heading_path,
+            "parent_node_id": parent_node_id,
+            "preamble_text": bounded_preamble,
+        },
+        preamble_tokens,
+    )
+
+
+async def execute_mcp_read(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    default_kb_id: str,
+    authorized_kb_ids: frozenset[str],
+    allow_historical: bool,
+    args: McpReadArgs,
+    settings: BaseConfig | None = None,
+) -> dict[str, Any]:
+    """执行 MCP ``kb_read`` 工具：严格 ``<= 6000`` Token 预算精读、父章导言、AMENDS 置顶、出边引用与无状态 HMAC 游标翻页。"""
+    cfg = settings or get_config()
+    target_kb_id = _resolve_target_kb_id(
+        requested_kb_id=args.kb_id,
+        default_kb_id=default_kb_id,
+        authorized_kb_ids=authorized_kb_ids,
+    )
+
+    cursor_payload: dict[str, Any] | None = None
+    if args.cursor:
+        cursor_payload = decode_and_verify_read_cursor(
+            args.cursor,
+            expected_tenant_id=tenant_id,
+            expected_kb_id=target_kb_id,
+            expected_doc_uid=args.doc_uid,
+            settings=cfg,
+        )
+
+    resolved_doc_uid = args.doc_uid or (str(cursor_payload["doc_uid"]) if cursor_payload is not None else "")
+    if not resolved_doc_uid:
+        raise McpInvalidParamsError("kb_read 缺少目标 doc_uid", error_code="MISSING_DOC_UID")
+
+    doc = await _load_accessible_document(
+        db,
+        tenant_id=tenant_id,
+        kb_id=target_kb_id,
+        doc_uid=resolved_doc_uid,
+        include_abolished=args.include_abolished,
+        allow_historical=allow_historical,
+    )
+    active_build_uid = str(doc.active_build_uid)
+
+    if cursor_payload is not None and cursor_payload["build_uid"] != active_build_uid:
+        raise McpInvalidParamsError("目标文档构建版本已切换，翻页游标已失效", error_code="CURSOR_BUILD_MISMATCH")
+
+    cursor_node_id = cursor_payload.get("node_id") if cursor_payload else None
+    if cursor_node_id is not None and args.node_id is not None and args.node_id != cursor_node_id:
+        raise McpInvalidParamsError("翻页游标与请求节点范围不匹配", error_code="CURSOR_RANGE_MISMATCH")
+    effective_node_id = args.node_id if args.node_id is not None else cursor_node_id
+    parsed_page_range = _parse_page_range(args.page_range)
+    if cursor_payload and isinstance(cursor_payload.get("page_range"), list) and len(cursor_payload["page_range"]) == 2:
+        cursor_page_range = (int(cursor_payload["page_range"][0]), int(cursor_payload["page_range"][1]))
+        if parsed_page_range is not None and parsed_page_range != cursor_page_range:
+            raise McpInvalidParamsError("翻页游标与请求页码范围不匹配", error_code="CURSOR_RANGE_MISMATCH")
+        if parsed_page_range is None:
+            parsed_page_range = cursor_page_range
+
+    if args.max_tokens is not None:
+        requested_budget = int(args.max_tokens)
+    elif cursor_payload is not None:
+        requested_budget = int(cursor_payload["limit"])
+    else:
+        requested_budget = KB_READ_DEFAULT_MAX_TOKENS
+    effective_max_tokens = min(max(1, requested_budget), KB_READ_MAX_TOKENS_CAP)
+
+    tree = (
+        await db.execute(
+            select(KbDocTree).where(
+                KbDocTree.tenant_id == tenant_id,
+                KbDocTree.kb_id == target_kb_id,
+                KbDocTree.doc_uid == doc.doc_uid,
+                KbDocTree.build_uid == active_build_uid,
+            ),
+        )
+    ).scalar_one_or_none()
+    tree_dict = dict(tree.tree_json or {}) if tree is not None else {}
+    raw_roots = tree_dict.get("root_nodes")
+    root_nodes = raw_roots if isinstance(raw_roots, list) else []
+    dom_node_map, dom_ancestors_map = _index_dom_nodes(root_nodes)
+
+    chunk_rows = list(
+        (
+            await db.execute(
+                select(KbDocChunk)
+                .where(
+                    KbDocChunk.tenant_id == tenant_id,
+                    KbDocChunk.kb_id == target_kb_id,
+                    KbDocChunk.doc_uid == doc.doc_uid,
+                    KbDocChunk.build_uid == active_build_uid,
+                )
+                .order_by(KbDocChunk.chunk_index.asc()),
+            )
+        )
+        .scalars()
+        .all(),
+    )
+
+    all_units: list[dict[str, Any]]
+    if chunk_rows:
+        all_units = [
+            {
+                "chunk_uid": row.chunk_uid,
+                "chunk_index": int(row.chunk_index),
+                "node_id": row.node_id,
+                "parent_node_id": row.parent_node_id,
+                "heading_path": list(row.heading_path or []) or [doc.title],
+                "page_no": int(row.page_no),
+                "content": str(row.content_text or ""),
+                "token_count": int(row.token_count) if int(row.token_count) > 0 else _estimate_tokens(str(row.content_text or "")),
+            }
+            for row in chunk_rows
+        ]
+    else:
+        all_units = _flatten_dom_body_units(root_nodes, doc_uid=doc.doc_uid, doc_title=doc.title)
+
+    scoped_units = all_units
+    if effective_node_id:
+        target_node = dom_node_map.get(str(effective_node_id))
+        subtree_ids = _collect_subtree_node_ids(target_node) if target_node is not None else {str(effective_node_id)}
+        matched = [unit for unit in all_units if unit["node_id"] in subtree_ids or unit.get("parent_node_id") in subtree_ids]
+        if matched:
+            scoped_units = matched
+        elif target_node is not None:
+            scoped_units = _flatten_dom_body_units([target_node], doc_uid=doc.doc_uid, doc_title=doc.title)
+        else:
+            raise CustomException(
+                status_code=404,
+                detail=f"文档节点不存在: node_id={effective_node_id}",
+                custom_code=40405,
+            )
+    elif parsed_page_range is not None:
+        start_page, end_page = parsed_page_range
+        scoped_units = [unit for unit in all_units if start_page <= int(unit["page_no"]) <= end_page]
+
+    offset = int(cursor_payload["offset"]) if cursor_payload is not None else 0
+    if offset > len(scoped_units):
+        raise McpInvalidParamsError("翻页游标偏移量超出文档范围", error_code="CURSOR_OFFSET_OUT_OF_RANGE")
+
+    # 预分配 AMENDS 与父章导言预算，保证整体返回严格 <= effective_max_tokens <= 6000。
+    amends_budget = min(600, max(32, effective_max_tokens // 4)) if effective_max_tokens >= 120 else 0
+    amends_notices: list[dict[str, Any]] = []
+    amends_tokens = 0
+    if amends_budget > 0:
+        amends_notices, amends_tokens = await _load_active_amends_notices_for_doc(
+            db,
+            tenant_id=tenant_id,
+            kb_id=target_kb_id,
+            doc=doc,
+            max_tokens_budget=amends_budget,
+        )
+
+    preamble_budget = min(300, max(16, (effective_max_tokens - amends_tokens) // 4)) if effective_max_tokens - amends_tokens >= 48 else 0
+    parent_preamble: dict[str, Any] = {
+        "heading_path": [doc.title],
+        "parent_node_id": None,
+        "preamble_text": "",
+    }
+    preamble_tokens = 0
+    if offset < len(scoped_units) and preamble_budget > 0:
+        parent_preamble, preamble_tokens = _build_parent_preamble(
+            doc_title=doc.title,
+            first_unit=scoped_units[offset],
+            all_units=all_units,
+            returned_chunk_uids={scoped_units[offset]["chunk_uid"]},
+            dom_node_map=dom_node_map,
+            dom_ancestors_map=dom_ancestors_map,
+            max_tokens_budget=preamble_budget,
+        )
+
+    items_budget = max(1, effective_max_tokens - amends_tokens - preamble_tokens)
+    selected_items: list[dict[str, Any]] = []
+    items_tokens = 0
+    next_offset = offset
+    truncated_item = False
+
+    while next_offset < len(scoped_units):
+        unit = scoped_units[next_offset]
+        unit_text = str(unit["content"])
+        unit_tokens = _estimate_tokens(unit_text)
+        remaining = items_budget - items_tokens
+
+        if unit_tokens <= remaining:
+            selected_items.append(
+                {
+                    "chunk_uid": unit["chunk_uid"],
+                    "chunk_index": unit["chunk_index"],
+                    "node_id": unit["node_id"],
+                    "parent_node_id": unit["parent_node_id"],
+                    "heading_path": unit["heading_path"],
+                    "page_no": unit["page_no"],
+                    "content": unit_text,
+                    "token_count": unit_tokens,
+                },
+            )
+            items_tokens += unit_tokens
+            next_offset += 1
+        elif not selected_items:
+            trimmed_text, trimmed_tokens = _truncate_to_token_budget(unit_text, remaining)
+            selected_items.append(
+                {
+                    "chunk_uid": unit["chunk_uid"],
+                    "chunk_index": unit["chunk_index"],
+                    "node_id": unit["node_id"],
+                    "parent_node_id": unit["parent_node_id"],
+                    "heading_path": unit["heading_path"],
+                    "page_no": unit["page_no"],
+                    "content": trimmed_text,
+                    "token_count": trimmed_tokens,
+                },
+            )
+            items_tokens += trimmed_tokens
+            next_offset += 1
+            truncated_item = True
+            break
+        else:
+            break
+
+    slice_node_ids = {str(item["node_id"]) for item in selected_items if item.get("node_id")}
+    refs_out = await _load_outgoing_references_for_slice(
+        db,
+        tenant_id=tenant_id,
+        kb_id=target_kb_id,
+        doc=doc,
+        slice_node_ids=slice_node_ids,
+    )
+
+    has_more = next_offset < len(scoped_units)
+    next_cursor: str | None = None
+    next_section_title: str | None = None
+    if has_more:
+        next_cursor = encode_read_cursor(
+            tenant_id=tenant_id,
+            kb_id=target_kb_id,
+            doc_uid=doc.doc_uid,
+            build_uid=active_build_uid,
+            offset=next_offset,
+            limit=effective_max_tokens,
+            node_id=str(effective_node_id) if effective_node_id else None,
+            page_range=parsed_page_range,
+            settings=cfg,
+        )
+        upcoming = scoped_units[next_offset]
+        upcoming_path = upcoming.get("heading_path") or []
+        next_section_title = str(upcoming_path[-1]) if upcoming_path else str(upcoming.get("node_id") or "")
+
+    stop_hint = "STOP_IF_SUFFICIENT" if has_more else "END_OF_DOCUMENT"
+    total_tokens = preamble_tokens + items_tokens + amends_tokens
+
+    return {
+        "doc_uid": doc.doc_uid,
+        "kb_id": target_kb_id,
+        "title": doc.title,
+        "active_version": int(doc.active_version),
+        "active_build_uid": active_build_uid,
+        "lifecycle_status": doc.lifecycle_status,
+        "parent_preamble": parent_preamble,
+        "amends_notices": amends_notices,
+        "items": selected_items,
+        "content": "\n\n".join(str(item["content"]) for item in selected_items),
+        "refs_out": refs_out,
+        "offset": offset,
+        "next_offset": next_offset,
+        "total_items": len(scoped_units),
+        "has_more": has_more,
+        "next_cursor": next_cursor,
+        "next_section_title": next_section_title,
+        "stop_hint": stop_hint,
+        "total_tokens": total_tokens,
+        "max_tokens": effective_max_tokens,
+        "truncated": truncated_item or has_more,
+    }
+
+
+async def execute_mcp_query_table(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    default_kb_id: str,
+    authorized_kb_ids: frozenset[str],
+    args: McpQueryTableArgs,
+    storage_client: RustFSClient | None = None,
+    settings: BaseConfig | None = None,
+) -> dict[str, Any]:
+    """执行 MCP ``kb_query_table`` 工具：强制 ``limit <= 50`` 与租户范围并委托结构化表格查询服务。"""
+    target_kb_id = _resolve_target_kb_id(
+        requested_kb_id=args.kb_id,
+        default_kb_id=default_kb_id,
+        authorized_kb_ids=authorized_kb_ids,
+    )
+    effective_limit = min(max(1, int(args.limit)), KB_QUERY_TABLE_MAX_LIMIT)
+    query_spec: dict[str, Any] = {
+        "filters": list(args.filters),
+        "group_by": list(args.group_by),
+        "aggregations": list(args.aggregations),
+        "auto_correct_columns": bool(args.auto_correct_columns),
+        "limit": effective_limit,
+    }
+    if args.order_by is not None:
+        query_spec["order_by"] = args.order_by
+    if args.select is not None:
+        query_spec["select"] = list(args.select)
+
+    try:
+        table_service = importlib.import_module("app.services.table_service")
+        query_fn = table_service.query_structured_table
+    except (ModuleNotFoundError, AttributeError) as exc:
+        raise CustomException(
+            status_code=503,
+            detail="结构化表格查询服务尚未就绪",
+            custom_code=50320,
+        ) from exc
+
+    cfg = settings or get_config()
+    raw_result = await query_fn(
+        db,
+        tenant_id=tenant_id,
+        kb_id=target_kb_id,
+        table_uid=args.table_uid,
+        query_spec=query_spec,
+        storage_client=storage_client,
+        settings=cfg,
+    )
+    result = dict(raw_result) if isinstance(raw_result, dict) else {"rows": list(raw_result)}
+    raw_rows = result.get("rows")
+    if isinstance(raw_rows, list) and len(raw_rows) > KB_QUERY_TABLE_MAX_LIMIT:
+        result["rows"] = raw_rows[:KB_QUERY_TABLE_MAX_LIMIT]
+        result["truncated"] = True
+    result.setdefault("table_uid", args.table_uid)
+    result.setdefault("kb_id", target_kb_id)
+    result["applied_limit"] = effective_limit
+    return result
+
+
+def _render_tool_text(tool_name: str, payload: dict[str, Any]) -> str:
+    """将工具结构化结果渲染为紧凑可读的 MCP 文本块。"""
+    if tool_name == "kb_search":
+        lines: list[str] = []
+        amends = payload.get("amends_notices") or []
+        if amends:
+            lines.append("[AMENDS NOTICE]")
+            lines.extend(f"- {notice.get('doc_title')}: {notice.get('excerpt')}" for notice in amends)
+        lines.extend(str(hit.get("content") or "") for hit in (payload.get("hits") or []))
+        if not lines:
+            return "未命中匹配的生效知识条目。"
+        return "\n\n".join(lines)
+
+    if tool_name == "kb_inspect_doc":
+        if payload.get("fast_path") and payload.get("inline_content"):
+            return str(payload["inline_content"])
+        return json.dumps(
+            {
+                "doc_uid": payload.get("doc_uid"),
+                "title": payload.get("title"),
+                "total_tokens": payload.get("total_tokens"),
+                "fast_path": payload.get("fast_path"),
+                "outline_count": len(payload.get("outline") or []),
+                "tables_count": len(payload.get("tables") or []),
+            },
+            ensure_ascii=False,
+        )
+
+    if tool_name == "kb_read":
+        sections: list[str] = []
+        amends = payload.get("amends_notices") or []
+        if amends:
+            sections.append("[AMENDS NOTICE]\n" + "\n".join(f"- {a.get('doc_title')}: {a.get('excerpt')}" for a in amends))
+        preamble_text = str((payload.get("parent_preamble") or {}).get("preamble_text") or "").strip()
+        if preamble_text:
+            sections.append(f"[PARENT PREAMBLE]\n{preamble_text}")
+        body = str(payload.get("content") or "").strip()
+        if body:
+            sections.append(body)
+        return "\n\n".join(sections) if sections else "当前范围无可读取正文。"
+
+    return json.dumps(payload, ensure_ascii=False)
+
+
+def build_jsonrpc_result(req_id: str | int | None, result: dict[str, Any]) -> dict[str, Any]:
+    """构建标准 JSON-RPC 2.0 成功响应信封。"""
+    return {
+        "jsonrpc": JSONRPC_VERSION,
+        "id": req_id,
+        "result": result,
+    }
+
+
+def build_jsonrpc_error(
+    req_id: str | int | None,
+    *,
+    code: int,
+    message: str,
+    data: Any = None,
+) -> dict[str, Any]:
+    """构建标准 JSON-RPC 2.0 错误响应信封。"""
+    error_obj: dict[str, Any] = {
+        "code": int(code),
+        "message": message,
+    }
+    if data is not None:
+        error_obj["data"] = data
+    return {
+        "jsonrpc": JSONRPC_VERSION,
+        "id": req_id,
+        "error": error_obj,
+    }
+
+
+async def dispatch_mcp_jsonrpc(
+    db: AsyncSession,
+    *,
+    rpc_request: JsonRpcRequest,
+    tenant_id: str,
+    kb_id: str,
+    authorized_kb_ids: frozenset[str],
+    allow_historical: bool,
+    storage_client: RustFSClient | None = None,
+    opensearch_gateway: OpenSearchGateway | None = None,
+    model_gateway: ModelGatewayClient | None = None,
+    settings: BaseConfig | None = None,
+) -> tuple[int, dict[str, Any] | None]:
+    """执行无状态 MCP JSON-RPC 2.0 方法分发，返回 ``(http_status, body_or_none)``。"""
+    method = rpc_request.method
+    req_id = rpc_request.id
+    params = rpc_request.params
+
+    if method in {"notifications/initialized", "notifications/cancelled"}:
+        if req_id is None:
+            return (202, None)
+        return (200, build_jsonrpc_result(req_id, {}))
+
+    if method == "initialize":
+        return (
+            200,
+            build_jsonrpc_result(
+                req_id,
+                {
+                    "protocolVersion": MCP_PROTOCOL_VERSION,
+                    "capabilities": {
+                        "tools": {
+                            "listChanged": False,
+                        },
+                    },
+                    "serverInfo": {
+                        "name": MCP_SERVER_NAME,
+                        "version": MCP_SERVER_VERSION,
+                    },
+                },
+            ),
+        )
+
+    if method == "ping":
+        return (200, build_jsonrpc_result(req_id, {}))
+
+    if method == "tools/list":
+        return (
+            200,
+            build_jsonrpc_result(
+                req_id,
+                {
+                    "tools": get_mcp_tool_descriptors(),
+                },
+            ),
+        )
+
+    if method == "tools/call":
+        if not isinstance(params, dict):
+            return (
+                200,
+                build_jsonrpc_error(
+                    req_id,
+                    code=JSONRPC_INVALID_PARAMS,
+                    message="tools/call 缺少有效的 params 对象",
+                ),
+            )
+        try:
+            call_params = McpToolCallParams.model_validate(params)
+        except ValidationError as exc:
+            return (
+                200,
+                build_jsonrpc_error(
+                    req_id,
+                    code=JSONRPC_INVALID_PARAMS,
+                    message="tools/call 参数校验失败",
+                    data=exc.errors(),
+                ),
+            )
+
+        tool_name = call_params.name
+        tool_args = call_params.arguments
+
+        try:
+            if tool_name == "kb_search":
+                parsed_search = McpSearchArgs.model_validate(tool_args)
+                structured = await execute_mcp_search(
+                    db,
+                    tenant_id=tenant_id,
+                    default_kb_id=kb_id,
+                    authorized_kb_ids=authorized_kb_ids,
+                    allow_historical=allow_historical,
+                    args=parsed_search,
+                    opensearch_gateway=opensearch_gateway,
+                    model_gateway=model_gateway,
+                    settings=settings,
+                )
+            elif tool_name == "kb_inspect_doc":
+                parsed_inspect = McpInspectDocArgs.model_validate(tool_args)
+                structured = await execute_mcp_inspect_doc(
+                    db,
+                    tenant_id=tenant_id,
+                    default_kb_id=kb_id,
+                    authorized_kb_ids=authorized_kb_ids,
+                    allow_historical=allow_historical,
+                    args=parsed_inspect,
+                )
+            elif tool_name == "kb_read":
+                parsed_read = McpReadArgs.model_validate(tool_args)
+                structured = await execute_mcp_read(
+                    db,
+                    tenant_id=tenant_id,
+                    default_kb_id=kb_id,
+                    authorized_kb_ids=authorized_kb_ids,
+                    allow_historical=allow_historical,
+                    args=parsed_read,
+                    settings=settings,
+                )
+            elif tool_name == "kb_query_table":
+                parsed_table = McpQueryTableArgs.model_validate(tool_args)
+                structured = await execute_mcp_query_table(
+                    db,
+                    tenant_id=tenant_id,
+                    default_kb_id=kb_id,
+                    authorized_kb_ids=authorized_kb_ids,
+                    args=parsed_table,
+                    storage_client=storage_client,
+                    settings=settings,
+                )
+            else:
+                return (
+                    200,
+                    build_jsonrpc_error(
+                        req_id,
+                        code=JSONRPC_METHOD_NOT_FOUND,
+                        message=f"未知 MCP 工具: {tool_name}",
+                    ),
+                )
+        except ValidationError as exc:
+            return (
+                200,
+                build_jsonrpc_error(
+                    req_id,
+                    code=JSONRPC_INVALID_PARAMS,
+                    message=f"工具 {tool_name} 入参校验失败",
+                    data=exc.errors(),
+                ),
+            )
+        except McpInvalidParamsError as exc:
+            return (
+                200,
+                build_jsonrpc_error(
+                    req_id,
+                    code=JSONRPC_INVALID_PARAMS,
+                    message=exc.message,
+                    data={
+                        "error_code": exc.error_code,
+                        **({"detail": exc.data} if exc.data is not None else {}),
+                    },
+                ),
+            )
+        except CustomException as exc:
+            return (
+                200,
+                build_jsonrpc_result(
+                    req_id,
+                    {
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": str(exc.detail),
+                            },
+                        ],
+                        "structuredContent": {
+                            "error": str(exc.detail),
+                            "status_code": int(exc.status_code),
+                            "custom_code": int(exc.custom_code),
+                        },
+                        "isError": True,
+                    },
+                ),
+            )
+
+        return (
+            200,
+            build_jsonrpc_result(
+                req_id,
+                {
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": _render_tool_text(tool_name, structured),
+                        },
+                    ],
+                    "structuredContent": structured,
+                    "isError": False,
+                },
+            ),
+        )
+
+    return (
+        200,
+        build_jsonrpc_error(
+            req_id,
+            code=JSONRPC_METHOD_NOT_FOUND,
+            message=f"不支持的 JSON-RPC 方法: {method}",
+        ),
+    )
+
+
+__all__ = [
+    "McpInvalidParamsError",
+    "McpMethodNotFoundError",
+    "build_jsonrpc_error",
+    "build_jsonrpc_result",
+    "decode_and_verify_read_cursor",
+    "dispatch_mcp_jsonrpc",
+    "encode_read_cursor",
+    "execute_mcp_inspect_doc",
+    "execute_mcp_query_table",
+    "execute_mcp_read",
+    "execute_mcp_search",
+]

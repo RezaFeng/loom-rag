@@ -47,6 +47,7 @@ from app.documents.preview import (
     is_valid_png,
     render_page_preview,
 )
+from app.documents.table_store import DEFAULT_MIN_STRUCTURED_TABLE_ROWS
 from app.documents.tagging import (
     FIVE_TAG_DIMENSIONS,
     flatten_five_dim_facets,
@@ -84,6 +85,7 @@ from app.schemas.pagination import page_size, query_result
 from app.services.fencing_service import claim_document_execution, renew_document_heartbeat
 from app.services.outbox_service import dispatch_single_outbox_event, enqueue_outbox_event
 from app.services.release_service import ensure_default_binding
+from app.services.table_service import delete_structured_tables_for_document, persist_structured_tables_for_build
 from app.utils.uuid_tools import deterministic_uuid5, generate_uuid7
 
 _PIPELINES_DIR = Path(__file__).resolve().parents[2] / "pipelines"
@@ -732,6 +734,7 @@ async def execute_claimed_ingest_run(
     window_budget: WindowBudgetConfig | None = None,
     settings: BaseConfig | None = None,
     store: HybridChunkIndexStore | None = None,
+    min_table_rows: int = DEFAULT_MIN_STRUCTURED_TABLE_ROWS,
     is_cancelled_callback: Callable[[], Awaitable[bool] | bool] | None = None,
 ) -> dict[str, Any] | None:
     """认领文档独占执行权并完整运行入库流水线、切块与归档持久化、蓝绿切换及发件箱派发。
@@ -750,6 +753,7 @@ async def execute_claimed_ingest_run(
         window_budget: 可选窗口化解析预算配置。
         settings: 可选应用配置实例。
         store: 可选混合切块索引存储实例。
+        min_table_rows: 结构化大表导出列存双轨的最小有效数据行数阈值，默认 20。
         is_cancelled_callback: 可选额外协作取消探测回调（与数据库 CANCELLED 状态取逻辑或）。
 
     Returns:
@@ -1239,6 +1243,19 @@ async def execute_claimed_ingest_run(
         for chunk in chunks:
             session.add(_build_chunk_orm_row(chunk))
 
+        persisted_tables = await persist_structured_tables_for_build(
+            session,
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            doc_uid=doc.doc_uid,
+            doc_version=doc_version,
+            build_uid=build_uid,
+            dom=dom,
+            chunks=chunks,
+            storage=storage,
+            min_rows=min_table_rows,
+        )
+
         target_lifecycle, superseded_by_uid = await _check_pending_tombstones(
             session,
             tenant_id=tenant_id,
@@ -1277,6 +1294,7 @@ async def execute_claimed_ingest_run(
             "doc_sha256": doc_sha256,
             "release_code": release_code,
             "chunk_count": len(chunks),
+            "table_count": len(persisted_tables),
             "docpack_object_key": docpack_object_key,
         }
         if existing_build is not None:
@@ -1372,6 +1390,7 @@ async def execute_claimed_ingest_run(
             "pipeline_name": compiled.name,
             "compiled_digest": compiled.compiled_digest,
             "chunk_count": len(chunks),
+            "table_count": len(persisted_tables),
             "warning_count": len(all_warnings),
             "lifecycle_status": target_lifecycle,
             "docpack_object_key": docpack_object_key,
@@ -1583,6 +1602,7 @@ async def execute_claimed_ingest_run(
         "ingest_status": final_ingest_status,
         "run_status": final_run_status,
         "chunk_count": len(chunks),
+        "table_count": len(persisted_tables),
         "warnings": all_warnings,
         "docpack_object_key": docpack_object_key,
         "outbox_acked": promoted,
@@ -2218,8 +2238,9 @@ async def delete_document(
     store: HybridChunkIndexStore | None = None,
     settings: BaseConfig | None = None,
     opensearch_gateway: OpenSearchGateway | None = None,
+    storage_client: RustFSClient | None = None,
 ) -> dict[str, Any]:
-    """逻辑删除文档、清理内存倒排索引并写入与派发 DELETE_VERSION 事务发件箱。"""
+    """逻辑删除文档、清理关联结构化表格元数据及内存倒排索引并写入与派发 DELETE_VERSION 事务发件箱。"""
     doc = (
         await db.execute(
             select(KbDocument).where(
@@ -2240,6 +2261,16 @@ async def delete_document(
     doc.lifecycle_status = DocumentLifecycleStatus.DELETED.value
     doc.active_version = 0
     doc.active_build_uid = None
+
+    cfg = settings or get_config()
+    storage = _resolve_storage_client(storage_client, cfg)
+    await delete_structured_tables_for_document(
+        db,
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        doc_uid=doc.doc_uid,
+        storage=storage,
+    )
 
     outbox_event = await enqueue_outbox_event(
         db,
