@@ -1,0 +1,221 @@
+# -*- coding: utf-8 -*-
+# @Time    : 2026-12-24 16:05:00
+# @Author  : yangyuexiong
+# @File    : config.py
+"""应用配置定义与多环境加载。"""
+
+import os
+from functools import lru_cache
+from pathlib import Path
+from urllib.parse import quote
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from app.core.enums import Environment
+
+BASE_DIR = Path(__file__).resolve().parents[2]
+DEFAULT_ENV = Environment.DEVELOPMENT.value
+ENV_FILE_ENV_VAR = "ENV_FILE"
+ENV_FILE_MAP = {
+    Environment.DEVELOPMENT.value: ".env.development",
+    Environment.TEST.value: ".env.test",
+    Environment.STAGING.value: ".env.staging",
+    Environment.PRODUCTION.value: ".env.production",
+}
+
+
+def normalize_env(env: str | None) -> str:
+    """将环境名称或别名规范化为受支持的配置环境。"""
+    value = (env or "").strip().lower()
+    mapping = {
+        "dev": Environment.DEVELOPMENT.value,
+        "development": Environment.DEVELOPMENT.value,
+        "test": Environment.TEST.value,
+        "testing": Environment.TEST.value,
+        "prod": Environment.PRODUCTION.value,
+        "production": Environment.PRODUCTION.value,
+        "stage": Environment.STAGING.value,
+        "staging": Environment.STAGING.value,
+    }
+    return mapping.get(value, value or DEFAULT_ENV)
+
+
+def resolve_env_files(env_name: str) -> list[Path]:
+    """按优先级装载环境配置，开发者本地配置最后覆盖。"""
+    if env_name not in ENV_FILE_MAP:
+        raise ValueError(f"不支持的运行环境 ENV: {env_name}")
+
+    paths: list[Path] = []
+
+    explicit = os.getenv(ENV_FILE_ENV_VAR)
+    if explicit:
+        explicit_path = Path(explicit)
+        if not explicit_path.is_absolute():
+            explicit_path = BASE_DIR / explicit_path
+        if not explicit_path.exists():
+            raise FileNotFoundError(f"{ENV_FILE_ENV_VAR} 指定的文件不存在: {explicit_path}")
+        paths.append(explicit_path)
+
+    base_env = BASE_DIR / ".env"
+    if base_env.exists():
+        paths.append(base_env)
+
+    env_specific = BASE_DIR / ENV_FILE_MAP[env_name]
+    if env_specific.exists():
+        paths.append(env_specific)
+
+    local_env = BASE_DIR / ".env.development.local"
+    if env_name == Environment.DEVELOPMENT.value and local_env.exists():
+        paths.append(local_env)
+
+    return paths
+
+
+class BaseConfig(BaseSettings):
+    """应用全局配置模型，参数按前缀分组顺序声明。"""
+
+    model_config = SettingsConfigDict(
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    DOCS_TITLE: str = "Loom RAG 企业知识库服务"
+    DOCS_DESCRIPTION: str = "企业级外部多模态知识库引擎 API"
+    DOCS_SUMMARY: str = "可编排文档解析、混合检索与版本生命周期治理"
+    DOCS_VERSION: str = "0.1.0"
+    DOCS_OPENAPI_URL: str = "/openapi.json"
+    DOCS_ENABLE: bool = True
+
+    APP_NAME: str = "loom-rag"
+    ENV: str = Environment.DEVELOPMENT.value
+    DB_BACKEND: str = "sqlite"
+    SECRET_KEY: str = ""
+    DEBUG: bool = True
+    RUN_HOST: str = "127.0.0.1"
+    RUN_PORT: int = 8080
+
+    ALLOW_ORIGINS: list[str] = ["*"]
+    ALLOW_CREDENTIALS: bool = False
+    ALLOW_METHODS: list[str] = ["*"]
+    ALLOW_HEADERS: list[str] = ["*"]
+
+    POSTGRESQL_HOSTNAME: str = "127.0.0.1"
+    POSTGRESQL_USERNAME: str = "postgres"
+    POSTGRESQL_PASSWORD: str = ""
+    POSTGRESQL_PORT: int = 5432
+    POSTGRESQL_DATABASE: str = "loom_rag"
+
+    SQLITE_DATABASE: str = "loom_rag.db"
+
+    REDIS_HOST: str = "127.0.0.1"
+    REDIS_PORT: int = 6379
+    REDIS_PWD: str = ""
+    REDIS_DB: int = 0
+    REDIS_ENABLED: bool = False
+    DECODE_RESPONSES: bool = True
+
+    CELERY_BROKER_URL: str | None = None
+    CELERY_RESULT_BACKEND: str | None = None
+    CELERY_TASK_QUEUE: str = "loom_rag_task_queue"
+
+    SENSITIVE_HEADERS: str = "authorization,cookie,set-cookie,x-api-key"
+
+    KB_DEFAULT_TENANT_ID: str = "default-tenant"
+    KB_DEFAULT_KB_ID: str = "default-kb"
+    KB_OFFLINE_STRICT: bool = True
+    KB_ENABLE_CONSOLE: bool = True
+    KB_MAX_UPLOAD_BYTES: int = 104857600
+    KB_VISION_PROVIDERS: list[str] = []
+
+    @property
+    def ENV_NAME(self) -> str:
+        """返回当前环境的规范名称。"""
+        return normalize_env(self.ENV)
+
+    @property
+    def IS_DEV(self) -> bool:
+        """判断当前是否为开发环境。"""
+        return self.ENV_NAME == Environment.DEVELOPMENT.value
+
+    @property
+    def IS_TEST(self) -> bool:
+        """判断当前是否为测试环境。"""
+        return self.ENV_NAME == Environment.TEST.value
+
+    @property
+    def IS_STAGING(self) -> bool:
+        """判断当前是否为预发布环境。"""
+        return self.ENV_NAME == Environment.STAGING.value
+
+    @property
+    def IS_PROD(self) -> bool:
+        """判断当前是否为生产环境。"""
+        return self.ENV_NAME == Environment.PRODUCTION.value
+
+    @property
+    def MASK_SENSITIVE_HEADERS(self) -> bool:
+        """判断日志中是否屏蔽敏感请求头。"""
+        return True
+
+    @property
+    def sensitive_header_set(self) -> set[str]:
+        """解析敏感请求头名称集合。"""
+        return {item.strip().lower() for item in self.SENSITIVE_HEADERS.split(",") if item.strip()}
+
+    @property
+    def redis_url(self) -> str:
+        """构建包含解码选项的 Redis 连接地址。"""
+        auth = f":{quote(self.REDIS_PWD, safe='')}@" if self.REDIS_PWD else ""
+        return f"redis://{auth}{self.REDIS_HOST}:{self.REDIS_PORT}/{self.REDIS_DB}?decode_responses={self.DECODE_RESPONSES}"
+
+    @property
+    def redis_transport_url(self) -> str:
+        """构建供 Celery 使用的 Redis 传输地址。"""
+        auth = f":{quote(self.REDIS_PWD, safe='')}@" if self.REDIS_PWD else ""
+        return f"redis://{auth}{self.REDIS_HOST}:{self.REDIS_PORT}/{self.REDIS_DB}"
+
+    @property
+    def celery_broker_url(self) -> str:
+        """返回显式配置或基于 Redis 的任务代理地址。"""
+        return self.CELERY_BROKER_URL or self.redis_transport_url
+
+    @property
+    def celery_result_backend(self) -> str:
+        """返回显式配置或基于 Redis 的任务结果存储地址。"""
+        return self.CELERY_RESULT_BACKEND or self.redis_transport_url
+
+    @property
+    def pg_async_url(self) -> str:
+        """构建 PostgreSQL 异步连接地址。"""
+        return (
+            f"postgresql+asyncpg://{self.POSTGRESQL_USERNAME}:{quote(self.POSTGRESQL_PASSWORD, safe='')}"
+            f"@{self.POSTGRESQL_HOSTNAME}:{self.POSTGRESQL_PORT}/{self.POSTGRESQL_DATABASE}"
+        )
+
+    @property
+    def sqlite_async_url(self) -> str:
+        """构建 SQLite 异步连接地址。"""
+        if self.SQLITE_DATABASE == ":memory:":
+            return "sqlite+aiosqlite:///:memory:"
+        path = Path(self.SQLITE_DATABASE).expanduser()
+        if not path.is_absolute():
+            path = BASE_DIR / path
+        return f"sqlite+aiosqlite:///{path}"
+
+    @property
+    def database_url(self) -> str:
+        """根据数据库后端配置返回异步数据库连接串。"""
+        backend = (self.DB_BACKEND or "sqlite").strip().lower()
+        if backend in ("postgresql", "postgres", "opengauss"):
+            return self.pg_async_url
+        if backend == "sqlite":
+            return self.sqlite_async_url
+        raise ValueError(f"不支持的数据库后端 DB_BACKEND: {backend}")
+
+
+@lru_cache
+def get_config() -> BaseConfig:
+    """按当前环境变量装载并缓存应用配置。"""
+    env_name = normalize_env(os.getenv("FAST_API_ENV") or os.getenv("ENV"))
+    env_files = resolve_env_files(env_name)
+    return BaseConfig(_env_file=env_files if env_files else None)

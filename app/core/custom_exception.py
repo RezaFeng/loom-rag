@@ -1,0 +1,25 @@
+# -*- coding: utf-8 -*-
+# @Time    : 2026-12-24 16:05:00
+# @Author  : yangyuexiong
+# @File    : custom_exception.py
+"""自定义业务异常定义。"""
+
+from typing import Any
+
+from fastapi import HTTPException
+
+
+class CustomException(HTTPException):
+    """统一业务异常，携带业务状态码与可选错误详情。"""
+
+    def __init__(
+        self,
+        status_code: int = 400,
+        detail: str = "出现异常",
+        custom_code: int | None = None,
+        data: Any = None,
+    ) -> None:
+        """保存 HTTP 状态码、业务错误码及可选附加数据。"""
+        super().__init__(status_code=status_code, detail=detail)
+        self.custom_code = status_code if custom_code is None else custom_code
+        self.data = data
