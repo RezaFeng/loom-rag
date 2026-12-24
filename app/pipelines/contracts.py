@@ -169,6 +169,9 @@ class ChunkRecord:
     prov_boxes: list[dict[str, Any]]
     token_count: int
     token_vector: dict[str, float] = field(default_factory=dict)
+    concept_uids: list[str] = field(default_factory=list)
+    entity_uids: list[str] = field(default_factory=list)
+    assertions: list[dict[str, Any]] = field(default_factory=list)
 
 
 _INDEX_BUNDLE_KEYS = frozenset(
@@ -259,6 +262,8 @@ class RecallHit:
     amendment_of_doc_uid: str | None = None
     is_ref_walk: bool = False
     channel_scores: dict[str, float] = field(default_factory=dict)
+    applicability: dict[str, Any] | None = None
+    concept_uids: list[str] = field(default_factory=list)
 
 
 _EVIDENCE_SET_KEYS = frozenset(

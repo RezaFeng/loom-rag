@@ -575,11 +575,128 @@ DEFAULT_OPENSEARCH_RETRIEVE_PIPELINE: dict[str, Any] = {
     "output": "evidence",
 }
 
+DEFAULT_ONTOLOGY_RETRIEVE_PIPELINE: dict[str, Any] = {
+    "kind": "retrieve",
+    "name": "ontology-assisted",
+    "version": 1,
+    "input": "query/v1",
+    "nodes": [
+        {
+            "id": "plan",
+            "op": "query.analyze@1.0.0",
+            "from": "input",
+        },
+        {
+            "id": "routed",
+            "op": "query.route@1.0.0",
+            "from": "plan",
+        },
+        {
+            "id": "lexical",
+            "op": "recall.bm25@1.0.0",
+            "from": "routed",
+            "with": {
+                "limit": 60,
+            },
+        },
+        {
+            "id": "semantic",
+            "op": "recall.dense@1.0.0",
+            "from": "routed",
+            "with": {
+                "limit": 60,
+            },
+            "timeout_ms": 800,
+            "on_unavailable": "skip",
+        },
+        {
+            "id": "concept",
+            "op": "recall.concept@1.0.0",
+            "from": "routed",
+            "with": {
+                "limit": 40,
+                "expand_direction": "both",
+            },
+            "timeout_ms": 800,
+            "on_unavailable": "skip",
+        },
+        {
+            "id": "fused",
+            "op": "fusion.rrf@1.0.0",
+            "from": [
+                "lexical",
+                "semantic",
+                "concept",
+            ],
+            "with": {
+                "k": 60,
+            },
+        },
+        {
+            "id": "visible",
+            "op": "gate.pg_visibility@1.0.0",
+            "from": "fused",
+        },
+        {
+            "id": "expanded",
+            "op": "graph.hierarchy_ref_walk@1.0.0",
+            "from": "visible",
+            "with": {
+                "max_hops": 1,
+                "max_extra": 4,
+                "expand_parent": True,
+            },
+        },
+        {
+            "id": "amended",
+            "op": "policy.amends_co_recall@1.0.0",
+            "from": "expanded",
+        },
+        {
+            "id": "applicable",
+            "op": "evidence.applicability@1.0.0",
+            "from": "amended",
+            "with": {
+                "filter_excluded": False,
+                "filter_mismatched": False,
+            },
+            "timeout_ms": 1000,
+            "on_unavailable": {
+                "use": "amended",
+            },
+        },
+        {
+            "id": "ranked",
+            "op": "rank.dpp@1.0.0",
+            "from": "applicable",
+            "with": {
+                "top_k": 16,
+                "relevance_weight": 0.75,
+            },
+            "timeout_ms": 450,
+            "on_unavailable": {
+                "use": "applicable",
+            },
+        },
+        {
+            "id": "evidence",
+            "op": "evidence.pack@1.0.0",
+            "from": "ranked",
+            "with": {
+                "top_k": 8,
+                "max_tokens": 3500,
+            },
+        },
+    ],
+    "output": "evidence",
+}
+
 RETRIEVE_PIPELINE_TEMPLATES: dict[str, dict[str, Any]] = {
     "enterprise-hybrid": DEFAULT_HYBRID_RETRIEVE_PIPELINE,
     "lexical-fast": DEFAULT_LEXICAL_RETRIEVE_PIPELINE,
     "lexical-only": DEFAULT_LEXICAL_RETRIEVE_PIPELINE,
     "opensearch-hybrid": DEFAULT_OPENSEARCH_RETRIEVE_PIPELINE,
+    "ontology-assisted": DEFAULT_ONTOLOGY_RETRIEVE_PIPELINE,
 }
 
 
@@ -709,6 +826,7 @@ __all__ = [
     "DEFAULT_IMAGE_INGEST_PIPELINE",
     "DEFAULT_LEXICAL_RETRIEVE_PIPELINE",
     "DEFAULT_OFFICE_INGEST_PIPELINE",
+    "DEFAULT_ONTOLOGY_RETRIEVE_PIPELINE",
     "DEFAULT_OPENSEARCH_RETRIEVE_PIPELINE",
     "DEFAULT_PDF_INGEST_PIPELINE",
     "DEFAULT_RELEASE_CODE",

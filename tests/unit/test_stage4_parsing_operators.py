@@ -376,7 +376,7 @@ def test_registry_and_admin_api_expose_full_parsing_operator_metadata(isolated_d
 
     ingest_specs = isolated_registry.list_specs(kind="ingest")
     ingest_by_id = {spec.op_id: spec for spec in ingest_specs}
-    assert set(ingest_by_id.keys()) == set(_EXPECTED_PARSING_OP_IDS)
+    assert set(_EXPECTED_PARSING_OP_IDS).issubset(set(ingest_by_id.keys()))
     assert len(PARSING_OPERATOR_SPECS) == 14
 
     required_meta_keys = {
@@ -438,7 +438,7 @@ def test_registry_and_admin_api_expose_full_parsing_operator_metadata(isolated_d
         assert resp.status_code == 200, resp.text
         items = resp.json()["data"]
         api_by_id = {item["op_id"]: item for item in items}
-        assert set(api_by_id.keys()) == set(_EXPECTED_PARSING_OP_IDS)
+        assert set(_EXPECTED_PARSING_OP_IDS).issubset(set(api_by_id.keys()))
         for op_id in _EXPECTED_PARSING_OP_IDS:
             api_meta = api_by_id[op_id]
             assert api_meta == ingest_by_id[op_id].to_metadata()

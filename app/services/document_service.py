@@ -22,8 +22,7 @@ from sqlalchemy import delete, or_, select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.components.builtin import ensure_builtin_operators_registered
-from app.components.parsing import build_ingest_handlers
+from app.components.builtin import build_ingest_handlers, ensure_builtin_operators_registered
 from app.core.config import BaseConfig, get_config
 from app.core.custom_exception import CustomException
 from app.core.enums import (
@@ -83,6 +82,7 @@ from app.pipelines.templates import (
 from app.retrieval.index_backend import HybridChunkIndexStore, chunk_index_store
 from app.schemas.pagination import page_size, query_result
 from app.services.fencing_service import claim_document_execution, renew_document_heartbeat
+from app.services.ontology_service import link_chunks_to_ontology
 from app.services.outbox_service import dispatch_single_outbox_event, enqueue_outbox_event
 from app.services.release_service import ensure_default_binding
 from app.services.table_service import delete_structured_tables_for_document, persist_structured_tables_for_build
@@ -1008,6 +1008,18 @@ async def execute_claimed_ingest_run(
             )
             await session.commit()
 
+        async def _ontology_link_port(
+            chunks: list[ChunkRecord],
+            context: dict[str, Any],
+        ) -> dict[str, dict[str, list[str]]]:
+            del context
+            return await link_chunks_to_ontology(
+                session,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                chunks=chunks,
+            )
+
         ingest_handlers = build_ingest_handlers(
             doc_title=doc.title,
             tenant_id=tenant_id,
@@ -1038,6 +1050,7 @@ async def execute_claimed_ingest_run(
             "save_window_checkpoint": _save_window_checkpoint,
             "load_latest_window_checkpoint": _load_latest_window_checkpoint,
             "is_cancelled": _is_cancelled,
+            "ontology_link_port": _ontology_link_port,
         }
         bundle, traces = await execute_pipeline(
             compiled=compiled,

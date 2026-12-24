@@ -22,6 +22,7 @@ from app.integrations.opensearch import OpenSearchGateway
 from app.models.base import shanghai_now
 from app.models.document import KbDocChunk, KbDocument
 from app.models.lineage import KbDocReference
+from app.ontology.applicability import ClauseApplicabilityRule
 from app.pipelines.compiler import compile_pipeline
 from app.pipelines.contracts import (
     ChunkRecord,
@@ -32,7 +33,11 @@ from app.pipelines.contracts import (
     RecallHit,
 )
 from app.pipelines.executor import execute_pipeline
-from app.pipelines.templates import DEFAULT_HYBRID_RETRIEVE_PIPELINE, resolve_pipeline_reference
+from app.pipelines.templates import (
+    DEFAULT_HYBRID_RETRIEVE_PIPELINE,
+    RETRIEVE_PIPELINE_TEMPLATES,
+    resolve_pipeline_reference,
+)
 from app.profiles.policies import (
     POLICY_AMENDS_CO_RECALL,
     POLICY_CURRENT_VERSION,
@@ -41,6 +46,11 @@ from app.profiles.policies import (
 from app.retrieval.citations import validate_and_pack_evidence
 from app.retrieval.index_backend import HybridChunkIndexStore, chunk_index_store, chunk_record_from_orm
 from app.services.lexicon_service import load_kb_synonyms
+from app.services.ontology_service import (
+    load_applicability_rules_for_hits,
+    load_concept_nodes_and_seeds,
+    recall_chunks_by_concepts,
+)
 from app.services.release_service import ensure_default_binding
 
 
@@ -877,6 +887,7 @@ async def execute_retrieval(
     tag_filters: list[str] | None = None,
     debug_trace: bool = False,
     synonyms: dict[str, list[str]] | None = None,
+    query_facts: dict[str, Any] | None = None,
     store: HybridChunkIndexStore | None = None,
     opensearch_gateway: OpenSearchGateway | None = None,
     model_gateway: ModelGatewayClient | None = None,
@@ -896,6 +907,7 @@ async def execute_retrieval(
         tag_filters: 可选显式标签过滤列表。
         debug_trace: 是否输出逐算子耗时与追踪明细。
         synonyms: 可选调用方注入的静态同义词映射表（将与数据库及配置同义词合并）。
+        query_facts: 可选查询事实槽位字典，供本体适用性算子按开放世界规则评估条款。
         store: 可选混合切块索引存储实例。
         opensearch_gateway: 可选 OpenSearch 异步网关实例；为空且启用 OpenSearch 时按配置构造。
         model_gateway: 可选内网模型网关客户端实例，用于 Cross-Encoder 精排调用。
@@ -958,6 +970,9 @@ async def execute_retrieval(
         if isinstance(retrieve_profiles, dict) and profile in retrieve_profiles:
             resolved_profile = profile
             profile_definition = retrieve_profiles[profile]
+        elif profile in RETRIEVE_PIPELINE_TEMPLATES:
+            resolved_profile = profile
+            profile_definition = RETRIEVE_PIPELINE_TEMPLATES[profile]
         elif isinstance(retrieve_profiles, dict) and "default" in retrieve_profiles:
             resolved_profile = "default"
             profile_definition = retrieve_profiles["default"]
@@ -1058,6 +1073,51 @@ async def execute_retrieval(
                 hydrated_locally = True
                 return count
 
+        async def _concept_recall_port(
+            query_plan: QueryPlan,
+            expanded_concept_uids: list[str],
+            context: dict[str, Any],
+        ) -> list[RecallHit]:
+            async with db_lock:
+                return await recall_chunks_by_concepts(
+                    db,
+                    tenant_id=tenant_id,
+                    kb_id=kb_id,
+                    query_plan=query_plan,
+                    expanded_concept_uids=expanded_concept_uids,
+                    index_store=index_store,
+                    allowed_build_uids=allowed_build_uids,
+                    limit=max(int(context.get("top_k", top_k)) * 4, 20),
+                )
+
+        applicability_annotated_hits: list[RecallHit] = []
+
+        async def _applicability_rules_port(
+            hits: list[RecallHit],
+            context: dict[str, Any],
+        ) -> dict[str, list[ClauseApplicabilityRule]]:
+            del context
+            applicability_annotated_hits.clear()
+            applicability_annotated_hits.extend(hits)
+            async with db_lock:
+                return await load_applicability_rules_for_hits(
+                    db,
+                    tenant_id=tenant_id,
+                    kb_id=kb_id,
+                    hits=hits,
+                )
+
+        uses_ontology_ops = any(node.op.startswith(("recall.concept@", "evidence.applicability@", "ontology.")) for node in compiled.nodes.values())
+        concept_nodes: list[Any] = []
+        seed_concept_uids: list[str] = []
+        if uses_ontology_ops:
+            concept_nodes, seed_concept_uids = await load_concept_nodes_and_seeds(
+                db,
+                tenant_id,
+                kb_id,
+                query,
+            )
+
         reranker_model = str(getattr(cfg, "MODEL_RERANKER_NAME", "") or "")
         embedding_model = str(getattr(cfg, "MODEL_EMBEDDING_NAME", "") or "").strip() or "embedding-default"
         db_synonyms = await load_kb_synonyms(db, tenant_id, kb_id)
@@ -1101,6 +1161,11 @@ async def execute_retrieval(
             "active_policies": active_policies,
             "synonyms": merged_synonyms,
             "store": index_store,
+            "query_facts": dict(query_facts or {}),
+            "concept_nodes": concept_nodes,
+            "seed_concept_uids": seed_concept_uids,
+            "concept_recall_port": _concept_recall_port,
+            "applicability_rules_port": _applicability_rules_port,
         }
         if query_dense_vector is not None:
             exec_context["query_vector"] = query_dense_vector
@@ -1209,6 +1274,20 @@ async def execute_retrieval(
             "degradation_reasons": degradation_reasons,
             "validation": dict(evidence_set.validation_summary),
         }
+        raw_applicability_summary = exec_context.get("_applicability_summary")
+        if isinstance(raw_applicability_summary, dict):
+            meta_payload["applicability"] = dict(raw_applicability_summary)
+
+        hit_applicability_by_chunk = {
+            hit.chunk.chunk_uid: dict(hit.applicability) for hit in (*applicability_annotated_hits, *evidence_set.hits) if isinstance(hit.applicability, dict)
+        }
+        packed_evidences: list[dict[str, Any]] = []
+        for ev in evidence_set.evidences:
+            ev_copy = dict(ev)
+            ev_chunk_uid = str(ev_copy.get("chunk_uid") or "")
+            if ev_chunk_uid in hit_applicability_by_chunk and "applicability" not in ev_copy:
+                ev_copy["applicability"] = hit_applicability_by_chunk[ev_chunk_uid]
+            packed_evidences.append(ev_copy)
 
         query_plan = exec_context.get("_query_plan")
         intent = query_plan.intent if isinstance(query_plan, QueryPlan) else "StandardHybrid"
@@ -1218,17 +1297,19 @@ async def execute_retrieval(
             "profile": resolved_profile,
             "release_code": binding.active_release_code,
             "intent": intent,
-            "evidences": list(evidence_set.evidences),
+            "evidences": packed_evidences,
             "facets": dict(evidence_set.facets),
             "_meta": meta_payload,
         }
         if debug_trace:
             raw_fusion_metrics = exec_context.get("_fusion_metrics")
             raw_multihop_terms = exec_context.get("_multihop_terms")
+            raw_ontology_metrics = exec_context.get("_ontology_metrics")
             response["trace"] = {
                 "stages": [stage.to_dict() for stage in traces],
                 "fusion_metrics": dict(raw_fusion_metrics) if isinstance(raw_fusion_metrics, dict) else {},
                 "multihop_terms": [str(term) for term in raw_multihop_terms] if isinstance(raw_multihop_terms, list) else [],
+                **({"ontology_metrics": dict(raw_ontology_metrics)} if isinstance(raw_ontology_metrics, dict) else {}),
             }
         return response
     finally:
