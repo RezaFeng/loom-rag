@@ -10,7 +10,6 @@ import binascii
 import hashlib
 import html
 import json
-from collections.abc import Callable
 from dataclasses import asdict
 from datetime import date
 from pathlib import Path
@@ -22,6 +21,7 @@ from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.components.builtin import ensure_builtin_operators_registered
+from app.components.parsing import build_ingest_handlers
 from app.core.config import BaseConfig, get_config
 from app.core.custom_exception import CustomException
 from app.core.enums import (
@@ -34,17 +34,13 @@ from app.core.enums import (
     IngestRunStatus,
     LineageRelType,
     OutboxEventType,
-    TagDimension,
 )
-from app.documents.chunker import chunk_unified_dom
+from app.documents.decoders import DocumentFormat, detect_document_format
 from app.documents.docpack import DocPackRangeReader, build_indexed_zip64_docpack
-from app.documents.dom_builder import build_unified_dom_windowed
 from app.documents.precheck import precheck_upload, spec_diff_veto
 from app.documents.window_runner import (
-    PageVisionResolver,
     VisionResolvedPage,
     WindowBudgetConfig,
-    WindowCheckpointSink,
 )
 from app.integrations.model_gateway import ModelGatewayClient
 from app.integrations.opensearch import OpenSearchGateway
@@ -59,7 +55,14 @@ from app.models.taxonomy import KbCanonicalTag
 from app.pipelines.compiler import compile_pipeline
 from app.pipelines.contracts import ChunkRecord, DOMNode, SourceRef, UnifiedDOM
 from app.pipelines.executor import execute_pipeline
-from app.pipelines.templates import DEFAULT_PDF_INGEST_PIPELINE, DEFAULT_TEXT_INGEST_PIPELINE
+from app.pipelines.templates import (
+    DEFAULT_IMAGE_INGEST_PIPELINE,
+    DEFAULT_OFFICE_INGEST_PIPELINE,
+    DEFAULT_PDF_INGEST_PIPELINE,
+    DEFAULT_SPREADSHEET_INGEST_PIPELINE,
+    DEFAULT_TEXT_INGEST_PIPELINE,
+    INGEST_PIPELINE_TEMPLATES,
+)
 from app.retrieval.index_backend import HybridChunkIndexStore, chunk_index_store
 from app.schemas.pagination import page_size, query_result
 from app.services.fencing_service import claim_document_execution, renew_document_heartbeat
@@ -68,6 +71,26 @@ from app.services.release_service import ensure_default_binding
 from app.utils.uuid_tools import deterministic_uuid5, generate_uuid7
 
 _PIPELINES_DIR = Path(__file__).resolve().parents[2] / "pipelines"
+
+_FORMAT_PIPELINE_MAP: dict[DocumentFormat, dict[str, Any]] = {
+    DocumentFormat.PDF: DEFAULT_PDF_INGEST_PIPELINE,
+    DocumentFormat.OFD: DEFAULT_PDF_INGEST_PIPELINE,
+    DocumentFormat.PNG: DEFAULT_IMAGE_INGEST_PIPELINE,
+    DocumentFormat.JPEG: DEFAULT_IMAGE_INGEST_PIPELINE,
+    DocumentFormat.TIFF: DEFAULT_IMAGE_INGEST_PIPELINE,
+    DocumentFormat.GIF: DEFAULT_IMAGE_INGEST_PIPELINE,
+    DocumentFormat.DOCX: DEFAULT_OFFICE_INGEST_PIPELINE,
+    DocumentFormat.DOC: DEFAULT_OFFICE_INGEST_PIPELINE,
+    DocumentFormat.PPTX: DEFAULT_OFFICE_INGEST_PIPELINE,
+    DocumentFormat.PPT: DEFAULT_OFFICE_INGEST_PIPELINE,
+    DocumentFormat.XLSX: DEFAULT_SPREADSHEET_INGEST_PIPELINE,
+    DocumentFormat.XLSB: DEFAULT_SPREADSHEET_INGEST_PIPELINE,
+    DocumentFormat.XLS: DEFAULT_SPREADSHEET_INGEST_PIPELINE,
+    DocumentFormat.CSV: DEFAULT_SPREADSHEET_INGEST_PIPELINE,
+    DocumentFormat.HTML: DEFAULT_TEXT_INGEST_PIPELINE,
+    DocumentFormat.MARKDOWN: DEFAULT_TEXT_INGEST_PIPELINE,
+    DocumentFormat.TEXT: DEFAULT_TEXT_INGEST_PIPELINE,
+}
 
 
 def _serialize_chunk(chunk: ChunkRecord) -> dict[str, Any]:
@@ -90,29 +113,6 @@ def _serialize_chunk(chunk: ChunkRecord) -> dict[str, Any]:
         "prov_boxes": list(chunk.prov_boxes),
         "token_count": chunk.token_count,
     }
-
-
-def _merge_caller_tags(dom: UnifiedDOM, caller_tags: list[str] | None) -> None:
-    """将调用方透传标签合入 UnifiedDOM 标签映射中。"""
-    if not caller_tags:
-        return
-    valid_dimensions = {dim.value for dim in TagDimension}
-    for raw_tag in caller_tags:
-        cleaned = raw_tag.strip()
-        if not cleaned:
-            continue
-        if ":" in cleaned:
-            raw_dim, raw_val = cleaned.split(":", 1)
-            dimension = raw_dim.strip() if raw_dim.strip() in valid_dimensions else TagDimension.ORG_DOMAIN.value
-            value = raw_val.strip()
-        else:
-            dimension = TagDimension.ORG_DOMAIN.value
-            value = cleaned
-        if not value:
-            continue
-        bucket = dom.tags.setdefault(dimension, [])
-        if value not in bucket:
-            bucket.append(value)
 
 
 async def _check_pending_tombstones(
@@ -535,11 +535,13 @@ def _normalize_vision_tables(raw_tables: list[Any]) -> list[list[list[str]]]:
 def _resolve_ingest_pipeline_definition(
     release: KbRelease,
     mime_type: str,
+    filename: str = "",
+    raw_bytes: bytes = b"",
 ) -> dict[str, Any] | str:
-    """根据知识库发布绑定与文档 MIME 类型解析待编译的入库流水线定义。"""
+    """根据知识库发布绑定、文档 MIME 类型及魔数格式探测结果解析待编译的入库流水线定义。"""
     normalized_mime = mime_type.lower().strip()
     ingest_routes = release.definition_json.get("ingest_routes", {})
-    if isinstance(ingest_routes, dict) and normalized_mime in ingest_routes:
+    if isinstance(ingest_routes, dict) and normalized_mime and normalized_mime != "application/octet-stream" and normalized_mime in ingest_routes:
         route_def = ingest_routes[normalized_mime]
         if isinstance(route_def, dict):
             return route_def
@@ -548,148 +550,18 @@ def _resolve_ingest_pipeline_definition(
             yaml_path = _PIPELINES_DIR / f"{base_name}.yaml"
             if yaml_path.exists():
                 return yaml_path.read_text(encoding="utf-8")
-            if base_name == "native-pdf":
-                return DEFAULT_PDF_INGEST_PIPELINE
-            return DEFAULT_TEXT_INGEST_PIPELINE
+            if base_name in INGEST_PIPELINE_TEMPLATES:
+                return INGEST_PIPELINE_TEMPLATES[base_name]
+
+    detected_format = detect_document_format(filename, raw_bytes, normalized_mime)
+    family_pipeline = _FORMAT_PIPELINE_MAP.get(detected_format)
+    if family_pipeline is not None:
+        return family_pipeline
 
     default_yaml = _PIPELINES_DIR / "default_ingest.yaml"
     if default_yaml.exists():
         return default_yaml.read_text(encoding="utf-8")
-
-    if normalized_mime == "application/pdf":
-        return DEFAULT_PDF_INGEST_PIPELINE
     return DEFAULT_TEXT_INGEST_PIPELINE
-
-
-def _build_ingest_handlers(
-    *,
-    doc_title: str,
-    tenant_id: str,
-    kb_id: str,
-    doc_uid: str,
-    doc_version: int,
-    build_uid: str,
-    vision_policy: str,
-    caller_tags: list[str] | None,
-    vision_resolver: PageVisionResolver | None = None,
-    window_budget: WindowBudgetConfig | None = None,
-    on_window_checkpoint: WindowCheckpointSink | None = None,
-) -> dict[str, Callable[..., Any]]:
-    """构造版本化入库流水线算子执行句柄映射表。"""
-
-    def _handle_text_decode(
-        node_input: SourceRef,
-        params: dict[str, Any],
-        context: dict[str, Any],
-    ) -> dict[str, Any]:
-        del params, context
-        return {
-            "source": node_input,
-            "mode": "text",
-        }
-
-    def _handle_pdf_decode(
-        node_input: SourceRef,
-        params: dict[str, Any],
-        context: dict[str, Any],
-    ) -> dict[str, Any]:
-        del params, context
-        return {
-            "source": node_input,
-            "mode": "pdf",
-        }
-
-    def _handle_page_probe(
-        node_input: dict[str, Any],
-        params: dict[str, Any],
-        context: dict[str, Any],
-    ) -> dict[str, Any]:
-        del params, context
-        return {
-            **node_input,
-            "probed": True,
-        }
-
-    async def _handle_dom_assemble(
-        node_input: Any,
-        params: dict[str, Any],
-        context: dict[str, Any],
-    ) -> UnifiedDOM:
-        del params, context
-        source = node_input["source"] if isinstance(node_input, dict) and isinstance(node_input.get("source"), SourceRef) else node_input
-        dom, _checkpoints = await build_unified_dom_windowed(
-            source,
-            doc_title=doc_title,
-            allow_partial_vision=vision_policy == "allow_partial",
-            vision_resolver=vision_resolver,
-            window_budget=window_budget,
-            on_window_checkpoint=on_window_checkpoint,
-        )
-        _merge_caller_tags(dom, caller_tags)
-        return dom
-
-    async def _handle_chunk_hybrid(
-        node_input: UnifiedDOM,
-        params: dict[str, Any],
-        context: dict[str, Any],
-    ) -> list[ChunkRecord]:
-        del context
-        target_tokens = int(params.get("target_tokens", 640))
-        max_table_rows = int(params.get("max_table_rows_per_chunk", 12))
-        return await asyncio.to_thread(
-            chunk_unified_dom,
-            node_input,
-            tenant_id=tenant_id,
-            kb_id=kb_id,
-            doc_uid=doc_uid,
-            doc_version=doc_version,
-            build_uid=build_uid,
-            target_tokens=target_tokens,
-            max_table_rows_per_chunk=max_table_rows,
-        )
-
-    def _handle_index_prepare(
-        node_input: Any,
-        params: dict[str, Any],
-        context: dict[str, Any],
-    ) -> dict[str, Any]:
-        del params, context
-        if isinstance(node_input, list) and len(node_input) >= 2:
-            dom = node_input[0]
-            chunks = node_input[1]
-        else:
-            raise CustomException(
-                status_code=500,
-                detail="index.prepare@1.0.0 缺少上游 UnifiedDOM 或切块集合输入",
-                custom_code=50023,
-            )
-        return {
-            "dom": dom,
-            "chunks": chunks,
-            "chunk_count": len(chunks),
-            "total_tokens": int(dom.total_tokens),
-        }
-
-    def _handle_index_write(
-        node_input: dict[str, Any],
-        params: dict[str, Any],
-        context: dict[str, Any],
-    ) -> dict[str, Any]:
-        del params, context
-        return {
-            **node_input,
-            "write_prepared": True,
-        }
-
-    return {
-        "text.decode@1.0.0": _handle_text_decode,
-        "pdf.decode@1.0.0": _handle_pdf_decode,
-        "page.probe@1.0.0": _handle_page_probe,
-        "dom.assemble@1.0.0": _handle_dom_assemble,
-        "chunk.hybrid@1.0.0": _handle_chunk_hybrid,
-        "index.prepare@1.0.0": _handle_index_prepare,
-        "index.write@1.0.0": _handle_index_write,
-    }
 
 
 def _build_chunk_orm_row(chunk: ChunkRecord) -> KbDocChunk:
@@ -889,7 +761,12 @@ async def execute_claimed_ingest_run(
         if release is None:
             _, release = await ensure_default_binding(session, tenant_id, kb_id)
 
-        pipeline_def = _resolve_ingest_pipeline_definition(release, doc.mime_type)
+        pipeline_def = _resolve_ingest_pipeline_definition(
+            release,
+            doc.mime_type,
+            filename=doc.title,
+            raw_bytes=raw_bytes,
+        )
         ensure_builtin_operators_registered()
         compiled = compile_pipeline(pipeline_def)
 
@@ -929,6 +806,8 @@ async def execute_claimed_ingest_run(
             cp_copy = dict(checkpoint)
             window_checkpoints.append(cp_copy)
             current_cp = dict(ingest_run.checkpoint_json or {})
+            current_cp["pipeline_name"] = compiled.name
+            current_cp["compiled_digest"] = compiled.compiled_digest
             current_cp["window_checkpoints"] = list(window_checkpoints)
             current_cp["last_window_page"] = cp_copy.get("page_end")
             ingest_run.checkpoint_json = current_cp
@@ -941,7 +820,7 @@ async def execute_claimed_ingest_run(
             )
             await session.commit()
 
-        ingest_handlers = _build_ingest_handlers(
+        ingest_handlers = build_ingest_handlers(
             doc_title=doc.title,
             tenant_id=tenant_id,
             kb_id=kb_id,
@@ -954,21 +833,31 @@ async def execute_claimed_ingest_run(
             window_budget=window_budget,
             on_window_checkpoint=_on_window_checkpoint,
         )
-        bundle, _traces = await execute_pipeline(
+        exec_context: dict[str, Any] = {
+            "tenant_id": tenant_id,
+            "kb_id": kb_id,
+            "doc_uid": doc.doc_uid,
+            "run_uid": run_uid,
+            "build_uid": build_uid,
+            "worker_id": worker_id,
+            "vision_policy": vision_policy,
+        }
+        bundle, traces = await execute_pipeline(
             compiled=compiled,
             initial_input=source,
             handlers=ingest_handlers,
-            context={
-                "tenant_id": tenant_id,
-                "kb_id": kb_id,
-                "doc_uid": doc.doc_uid,
-                "run_uid": run_uid,
-                "build_uid": build_uid,
-                "worker_id": worker_id,
-            },
+            context=exec_context,
         )
         dom: UnifiedDOM = bundle["dom"]
         chunks: list[ChunkRecord] = list(bundle["chunks"])
+        operator_metrics = bundle.get("operator_metrics") if isinstance(bundle.get("operator_metrics"), dict) else {}
+        vision_metrics = dict(
+            exec_context.get("_vision_metrics") or operator_metrics.get("vision") or operator_metrics.get("vision_metrics") or {},
+        )
+        repair_metrics = dict(
+            exec_context.get("_repair_metrics") or operator_metrics.get("repair") or operator_metrics.get("repair_metrics") or {},
+        )
+        operator_traces = [trace.to_dict() for trace in traces]
         all_warnings: list[dict[str, Any]] = [*precheck_warnings, *dom.warnings]
 
         still_owner = await renew_document_heartbeat(
@@ -1188,11 +1077,16 @@ async def execute_claimed_ingest_run(
         final_checkpoint: dict[str, Any] = {
             "worker_id": worker_id,
             "epoch": epoch,
+            "pipeline_name": compiled.name,
+            "compiled_digest": compiled.compiled_digest,
             "chunk_count": len(chunks),
             "warning_count": len(all_warnings),
             "lifecycle_status": target_lifecycle,
             "docpack_object_key": docpack_object_key,
             "window_checkpoints": list(window_checkpoints),
+            "operator_traces": operator_traces,
+            "vision_metrics": vision_metrics,
+            "repair_metrics": repair_metrics,
         }
         if window_checkpoints:
             final_checkpoint["last_window_page"] = window_checkpoints[-1].get("page_end")

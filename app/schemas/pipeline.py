@@ -60,6 +60,51 @@ class OperatorSpecOut(BaseModel):
             },
         ],
     )
+    allowed_params: list[str] | None = Field(
+        default=None,
+        description="算子允许在 with 中声明的参数白名单（为空表示不限制）",
+        examples=[["top_k"]],
+    )
+    param_schema: dict[str, dict[str, Any]] = Field(
+        default_factory=dict,
+        description="算子参数静态校验规则映射（支持 type/min/max/enum）",
+        examples=[
+            {
+                "top_k": {
+                    "type": "int",
+                    "min": 1,
+                    "max": 200,
+                },
+            },
+        ],
+    )
+    failure_semantics: str = Field(
+        default="fail_fast",
+        min_length=1,
+        max_length=64,
+        description="算子异常失败语义策略（如 fail_fast、degrade_or_fail）",
+        examples=["fail_fast"],
+    )
+    required_capabilities: list[str] = Field(
+        default_factory=list,
+        description="算子运行依赖的外部能力标识列表（如 vision）",
+        examples=[[]],
+    )
+    resource_budget: dict[str, Any] = Field(
+        default_factory=dict,
+        description="算子超时、并发与输入规模资源预算声明",
+        examples=[
+            {
+                "default_timeout_ms": None,
+                "max_timeout_ms": 30000,
+                "max_concurrency": 1,
+                "max_input_bytes": None,
+                "max_pages": None,
+                "max_window_pages": None,
+                "max_window_pixels": None,
+            },
+        ],
+    )
 
 
 class PipelineValidateIn(BaseModel):

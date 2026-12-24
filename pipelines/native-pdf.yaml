@@ -9,18 +9,27 @@ nodes:
   - id: probed
     op: page.probe@1.0.0
     from: pages
+  - id: resolved
+    op: vision.resolve@1.0.0
+    from: probed
+    with:
+      window_pages: 32
+      mixed_missing: strict
   - id: tree
     op: dom.assemble@1.0.0
-    from: probed
+    from: resolved
+  - id: repaired
+    op: structure.repair@1.0.0
+    from: tree
   - id: chunks
     op: chunk.hybrid@1.0.0
-    from: tree
+    from: repaired
     with:
       target_tokens: 640
       max_table_rows_per_chunk: 12
   - id: bundle
     op: index.prepare@1.0.0
     from:
-      - tree
+      - repaired
       - chunks
 output: bundle

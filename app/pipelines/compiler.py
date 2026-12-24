@@ -102,6 +102,159 @@ def _parse_on_unavailable(node_id: str, raw_policy: Any) -> str | dict[str, str]
     )
 
 
+def _validate_param_value(
+    node_id: str,
+    op_id: str,
+    param_name: str,
+    value: Any,
+    rule: dict[str, Any],
+) -> None:
+    """按单条参数 Schema 规则校验节点参数类型、上下界与枚举取值。"""
+    expected_type = rule.get("type")
+    if expected_type is not None:
+        if expected_type == "int":
+            type_valid = not isinstance(value, bool) and isinstance(value, int)
+        elif expected_type == "float":
+            type_valid = not isinstance(value, bool) and isinstance(value, int | float)
+        elif expected_type == "str":
+            type_valid = isinstance(value, str)
+        elif expected_type == "bool":
+            type_valid = isinstance(value, bool)
+        elif expected_type == "list[str]":
+            type_valid = isinstance(value, list) and all(isinstance(item, str) for item in value)
+        else:
+            raise CustomException(
+                status_code=400,
+                detail=f"节点 {node_id}({op_id}) 参数 {param_name} 声明了不支持的 Schema 类型: {expected_type}",
+                custom_code=40031,
+            )
+
+        if not type_valid:
+            raise CustomException(
+                status_code=400,
+                detail=f"节点 {node_id}({op_id}) 参数 {param_name} 类型不合法: 期望 {expected_type}，实际 {type(value).__name__}",
+                custom_code=40031,
+            )
+
+    min_value = rule.get("min")
+    if min_value is not None:
+        if isinstance(value, bool) or not isinstance(value, int | float):
+            raise CustomException(
+                status_code=400,
+                detail=f"节点 {node_id}({op_id}) 参数 {param_name} 必须为数值类型以满足最小值约束 {min_value}",
+                custom_code=40031,
+            )
+        if value < min_value:
+            raise CustomException(
+                status_code=400,
+                detail=f"节点 {node_id}({op_id}) 参数 {param_name}={value} 小于最小允许值 {min_value}",
+                custom_code=40031,
+            )
+
+    max_value = rule.get("max")
+    if max_value is not None:
+        if isinstance(value, bool) or not isinstance(value, int | float):
+            raise CustomException(
+                status_code=400,
+                detail=f"节点 {node_id}({op_id}) 参数 {param_name} 必须为数值类型以满足最大值约束 {max_value}",
+                custom_code=40031,
+            )
+        if value > max_value:
+            raise CustomException(
+                status_code=400,
+                detail=f"节点 {node_id}({op_id}) 参数 {param_name}={value} 大于最大允许值 {max_value}",
+                custom_code=40031,
+            )
+
+    enum_values = rule.get("enum")
+    if enum_values is not None:
+        if expected_type == "list[str]" and isinstance(value, list):
+            invalid_items = [item for item in value if item not in enum_values]
+            if invalid_items:
+                raise CustomException(
+                    status_code=400,
+                    detail=f"节点 {node_id}({op_id}) 参数 {param_name} 包含非法枚举值 {invalid_items}，允许值: {list(enum_values)}",
+                    custom_code=40031,
+                )
+        elif not any(value == opt and isinstance(value, bool) is isinstance(opt, bool) for opt in enum_values):
+            raise CustomException(
+                status_code=400,
+                detail=f"节点 {node_id}({op_id}) 参数 {param_name}={value!r} 不在允许枚举值范围内: {list(enum_values)}",
+                custom_code=40031,
+            )
+
+
+def _resolve_node_params(
+    node_id: str,
+    spec: OperatorSpec,
+    raw_params: Any,
+) -> dict[str, Any]:
+    """校验并合并算子默认参数与节点 ``with`` 参数。"""
+    if raw_params is not None and not isinstance(raw_params, dict):
+        raise CustomException(
+            status_code=400,
+            detail=f"节点 {node_id} 的 with 参数必须为字典对象",
+            custom_code=40022,
+        )
+
+    provided_params: dict[str, Any] = raw_params or {}
+    if spec.allowed_params is not None:
+        allowed_set = set(spec.allowed_params)
+        unknown_keys = sorted(str(key) for key in provided_params if key not in allowed_set)
+        if unknown_keys:
+            raise CustomException(
+                status_code=400,
+                detail=f"节点 {node_id}({spec.op_id}) 包含未允许的参数: {', '.join(unknown_keys)}",
+                custom_code=40031,
+            )
+
+    effective_params: dict[str, Any] = {
+        **spec.default_params,
+        **provided_params,
+    }
+    for param_name, value in effective_params.items():
+        rule = spec.param_schema.get(param_name)
+        if rule is not None:
+            _validate_param_value(
+                node_id=node_id,
+                op_id=spec.op_id,
+                param_name=param_name,
+                value=value,
+                rule=rule,
+            )
+    return effective_params
+
+
+def _resolve_node_timeout(
+    node_id: str,
+    spec: OperatorSpec,
+    raw_timeout: Any,
+) -> int | None:
+    """校验节点 ``timeout_ms`` 并按算子资源预算补齐默认超时。"""
+    timeout_ms: int | None = None
+    if raw_timeout is not None:
+        if isinstance(raw_timeout, bool) or not isinstance(raw_timeout, int) or raw_timeout <= 0:
+            raise CustomException(
+                status_code=400,
+                detail=f"节点 {node_id} 的 timeout_ms 必须为正整数",
+                custom_code=40022,
+            )
+        timeout_ms = raw_timeout
+
+    max_timeout_ms = spec.resource_budget.max_timeout_ms
+    if max_timeout_ms is not None and timeout_ms is not None and timeout_ms > max_timeout_ms:
+        raise CustomException(
+            status_code=400,
+            detail=f"节点 {node_id}({spec.op_id}) 的 timeout_ms={timeout_ms} 超过算子最大超时预算 {max_timeout_ms}",
+            custom_code=40032,
+        )
+
+    if timeout_ms is None and spec.resource_budget.default_timeout_ms is not None:
+        timeout_ms = spec.resource_budget.default_timeout_ms
+
+    return timeout_ms
+
+
 def _check_port_compatibility(
     node_id: str,
     spec: OperatorSpec,
@@ -470,29 +623,8 @@ def compile_pipeline(
             )
         upstream_ids = _parse_upstream_ids(node_id, raw_from)
 
-        raw_params = raw_node.get("with")
-        if raw_params is not None and not isinstance(raw_params, dict):
-            raise CustomException(
-                status_code=400,
-                detail=f"节点 {node_id} 的 with 参数必须为字典对象",
-                custom_code=40022,
-            )
-        merged_params = {
-            **spec.default_params,
-            **(raw_params or {}),
-        }
-
-        raw_timeout = raw_node.get("timeout_ms")
-        timeout_ms: int | None = None
-        if raw_timeout is not None:
-            if isinstance(raw_timeout, bool) or not isinstance(raw_timeout, int) or raw_timeout <= 0:
-                raise CustomException(
-                    status_code=400,
-                    detail=f"节点 {node_id} 的 timeout_ms 必须为正整数",
-                    custom_code=40022,
-                )
-            timeout_ms = raw_timeout
-
+        effective_params = _resolve_node_params(node_id, spec, raw_node.get("with"))
+        timeout_ms = _resolve_node_timeout(node_id, spec, raw_node.get("timeout_ms"))
         on_unavailable = _parse_on_unavailable(node_id, raw_node.get("on_unavailable"))
         is_fail_closed = bool(
             getattr(spec, "fail_closed", False)
@@ -512,7 +644,7 @@ def compile_pipeline(
             node_id=node_id,
             op=op_id,
             upstream_ids=upstream_ids,
-            params=merged_params,
+            params=effective_params,
             timeout_ms=timeout_ms,
             on_unavailable=on_unavailable,
             output_type=spec.output_type,

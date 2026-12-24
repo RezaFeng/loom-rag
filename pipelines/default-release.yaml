@@ -2,10 +2,23 @@ kind: release
 name: default-enterprise
 version: 1
 ingest_routes:
+  application/pdf: pdf-multimodal@1
+  application/ofd: pdf-multimodal@1
+  image/png: image-vision@1
+  image/jpeg: image-vision@1
+  image/tiff: image-vision@1
+  image/gif: image-vision@1
+  application/vnd.openxmlformats-officedocument.wordprocessingml.document: office-document@1
+  application/msword: office-document@1
+  application/vnd.openxmlformats-officedocument.presentationml.presentation: office-document@1
+  application/vnd.ms-powerpoint: office-document@1
+  application/vnd.openxmlformats-officedocument.spreadsheetml.sheet: spreadsheet-table@1
+  application/vnd.ms-excel.sheet.binary.macroenabled.12: spreadsheet-table@1
+  application/vnd.ms-excel: spreadsheet-table@1
+  text/csv: spreadsheet-table@1
+  text/html: structured-text@1
   text/markdown: structured-text@1
   text/plain: structured-text@1
-  text/html: structured-text@1
-  application/pdf: native-pdf@1
 retrieve_profiles:
   default: enterprise-hybrid@1
   fast: lexical-only@1

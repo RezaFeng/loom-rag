@@ -7,9 +7,15 @@
 from collections.abc import Callable
 from typing import Any
 
+from app.components.parsing import PARSING_OPERATOR_SPECS, build_ingest_handlers
 from app.integrations.opensearch import OpenSearchGateway
 from app.pipelines.contracts import QueryPlan, RecallHit
-from app.pipelines.registry import OperatorRegistry, OperatorSpec, global_operator_registry
+from app.pipelines.registry import (
+    OperatorRegistry,
+    OperatorResourceBudget,
+    OperatorSpec,
+    global_operator_registry,
+)
 from app.retrieval.citations import pack_dual_citations
 from app.retrieval.fusion_dpp import fuse_adaptive_dbsf, fuse_rrf, rerank_cholesky_dpp
 from app.retrieval.index_backend import HybridChunkIndexStore, chunk_index_store
@@ -20,70 +26,23 @@ from app.retrieval.opensearch_recall import (
 )
 from app.retrieval.query_ops import analyze_query, route_query_intent
 
-_BUILTIN_OPERATOR_SPECS: tuple[OperatorSpec, ...] = (
-    OperatorSpec(
-        op_id="text.decode@1.0.0",
-        kind="ingest",
-        input_types=("source_ref/v1",),
-        output_type="unit_stream/v1",
-        description="解码纯文本、Markdown 与 HTML 源文件为统一页流",
-    ),
-    OperatorSpec(
-        op_id="pdf.decode@1.0.0",
-        kind="ingest",
-        input_types=("source_ref/v1",),
-        output_type="unit_stream/v1",
-        description="提取原生 PDF 文本流与分页结构",
-    ),
-    OperatorSpec(
-        op_id="page.probe@1.0.0",
-        kind="ingest",
-        input_types=("unit_stream/v1",),
-        output_type="unit_stream/v1",
-        description="逐页执行 CMap 乱码探针与扫描页体检",
-    ),
-    OperatorSpec(
-        op_id="dom.assemble@1.0.0",
-        kind="ingest",
-        input_types=("unit_stream/v1",),
-        output_type="dom_ref/v1",
-        description="组装统一文档结构树（Unified DOM）并抽取跨文档关系",
-    ),
-    OperatorSpec(
-        op_id="chunk.hybrid@1.0.0",
-        kind="ingest",
-        input_types=("dom_ref/v1",),
-        output_type="chunk_set/v1",
-        description="树感知混合切块（祖先路径注入与表格 safeCut 行合并保护）",
-        default_params={
-            "target_tokens": 640,
-            "max_table_rows_per_chunk": 12,
-        },
-    ),
-    OperatorSpec(
-        op_id="index.prepare@1.0.0",
-        kind="ingest",
-        input_types=(
-            "dom_ref/v1",
-            "chunk_set/v1",
-        ),
-        output_type="index_bundle/v1",
-        description="打包索引构建清单与校验摘要",
-    ),
-    OperatorSpec(
-        op_id="index.write@1.0.0",
-        kind="ingest",
-        input_types=("index_bundle/v1",),
-        output_type="write_receipt/v1",
-        description="将构建清单写入底层检索引擎（写算子，在线检索图禁用）",
-        is_write_op=True,
-    ),
+_RETRIEVE_OPERATOR_SPECS: tuple[OperatorSpec, ...] = (
     OperatorSpec(
         op_id="query.analyze@1.0.0",
         kind="retrieve",
         input_types=("query/v1",),
         output_type="query_plan/v1",
         description="解析查询文号、条款、年份、同义词扩展与历史碎词兼容对",
+        default_params={},
+        allowed_params=(),
+        param_schema={},
+        failure_semantics="fail_fast",
+        required_capabilities=(),
+        resource_budget=OperatorResourceBudget(
+            default_timeout_ms=2_000,
+            max_timeout_ms=10_000,
+            max_concurrency=16,
+        ),
     ),
     OperatorSpec(
         op_id="query.route@1.0.0",
@@ -91,6 +50,16 @@ _BUILTIN_OPERATOR_SPECS: tuple[OperatorSpec, ...] = (
         input_types=("query_plan/v1",),
         output_type="query_plan/v1",
         description="零 LLM 四级查询意图路由",
+        default_params={},
+        allowed_params=(),
+        param_schema={},
+        failure_semantics="fail_fast",
+        required_capabilities=(),
+        resource_budget=OperatorResourceBudget(
+            default_timeout_ms=1_000,
+            max_timeout_ms=5_000,
+            max_concurrency=16,
+        ),
     ),
     OperatorSpec(
         op_id="recall.bm25@1.0.0",
@@ -101,6 +70,21 @@ _BUILTIN_OPERATOR_SPECS: tuple[OperatorSpec, ...] = (
         default_params={
             "limit": 60,
         },
+        allowed_params=("limit",),
+        param_schema={
+            "limit": {
+                "type": "int",
+                "min": 1,
+                "max": 500,
+            },
+        },
+        failure_semantics="fail_fast",
+        required_capabilities=(),
+        resource_budget=OperatorResourceBudget(
+            default_timeout_ms=3_000,
+            max_timeout_ms=15_000,
+            max_concurrency=8,
+        ),
     ),
     OperatorSpec(
         op_id="recall.dense@1.0.0",
@@ -111,6 +95,27 @@ _BUILTIN_OPERATOR_SPECS: tuple[OperatorSpec, ...] = (
         default_params={
             "limit": 60,
         },
+        allowed_params=(
+            "limit",
+            "model",
+        ),
+        param_schema={
+            "limit": {
+                "type": "int",
+                "min": 1,
+                "max": 500,
+            },
+            "model": {
+                "type": "str",
+            },
+        },
+        failure_semantics="degrade_or_skip",
+        required_capabilities=("embedding",),
+        resource_budget=OperatorResourceBudget(
+            default_timeout_ms=3_000,
+            max_timeout_ms=15_000,
+            max_concurrency=8,
+        ),
     ),
     OperatorSpec(
         op_id="recall.anchor@1.0.0",
@@ -121,6 +126,21 @@ _BUILTIN_OPERATOR_SPECS: tuple[OperatorSpec, ...] = (
         default_params={
             "limit": 20,
         },
+        allowed_params=("limit",),
+        param_schema={
+            "limit": {
+                "type": "int",
+                "min": 1,
+                "max": 200,
+            },
+        },
+        failure_semantics="degrade_or_skip",
+        required_capabilities=(),
+        resource_budget=OperatorResourceBudget(
+            default_timeout_ms=2_000,
+            max_timeout_ms=10_000,
+            max_concurrency=8,
+        ),
     ),
     OperatorSpec(
         op_id="fusion.rrf@1.0.0",
@@ -131,6 +151,21 @@ _BUILTIN_OPERATOR_SPECS: tuple[OperatorSpec, ...] = (
         default_params={
             "k": 60,
         },
+        allowed_params=("k",),
+        param_schema={
+            "k": {
+                "type": "int",
+                "min": 1,
+                "max": 1_000,
+            },
+        },
+        failure_semantics="fail_fast",
+        required_capabilities=(),
+        resource_budget=OperatorResourceBudget(
+            default_timeout_ms=2_000,
+            max_timeout_ms=10_000,
+            max_concurrency=16,
+        ),
     ),
     OperatorSpec(
         op_id="fusion.dbsf@1.0.0",
@@ -141,6 +176,21 @@ _BUILTIN_OPERATOR_SPECS: tuple[OperatorSpec, ...] = (
         default_params={
             "k": 60,
         },
+        allowed_params=("k",),
+        param_schema={
+            "k": {
+                "type": "int",
+                "min": 1,
+                "max": 1_000,
+            },
+        },
+        failure_semantics="degrade_or_fallback",
+        required_capabilities=(),
+        resource_budget=OperatorResourceBudget(
+            default_timeout_ms=2_000,
+            max_timeout_ms=10_000,
+            max_concurrency=16,
+        ),
     ),
     OperatorSpec(
         op_id="rank.cross_encoder@1.0.0",
@@ -154,6 +204,21 @@ _BUILTIN_OPERATOR_SPECS: tuple[OperatorSpec, ...] = (
         default_params={
             "limit": 50,
         },
+        allowed_params=("limit",),
+        param_schema={
+            "limit": {
+                "type": "int",
+                "min": 1,
+                "max": 500,
+            },
+        },
+        failure_semantics="degrade_or_fallback",
+        required_capabilities=("reranker",),
+        resource_budget=OperatorResourceBudget(
+            default_timeout_ms=2_000,
+            max_timeout_ms=10_000,
+            max_concurrency=8,
+        ),
     ),
     OperatorSpec(
         op_id="rank.dpp@1.0.0",
@@ -165,6 +230,29 @@ _BUILTIN_OPERATOR_SPECS: tuple[OperatorSpec, ...] = (
             "top_k": 16,
             "relevance_weight": 0.75,
         },
+        allowed_params=(
+            "top_k",
+            "relevance_weight",
+        ),
+        param_schema={
+            "top_k": {
+                "type": "int",
+                "min": 1,
+                "max": 200,
+            },
+            "relevance_weight": {
+                "type": "float",
+                "min": 0.0,
+                "max": 1.0,
+            },
+        },
+        failure_semantics="degrade_or_fallback",
+        required_capabilities=(),
+        resource_budget=OperatorResourceBudget(
+            default_timeout_ms=2_000,
+            max_timeout_ms=10_000,
+            max_concurrency=8,
+        ),
     ),
     OperatorSpec(
         op_id="evidence.pack@1.0.0",
@@ -175,7 +263,27 @@ _BUILTIN_OPERATOR_SPECS: tuple[OperatorSpec, ...] = (
         default_params={
             "top_k": 8,
         },
+        allowed_params=("top_k",),
+        param_schema={
+            "top_k": {
+                "type": "int",
+                "min": 1,
+                "max": 100,
+            },
+        },
+        failure_semantics="fail_fast",
+        required_capabilities=(),
+        resource_budget=OperatorResourceBudget(
+            default_timeout_ms=2_000,
+            max_timeout_ms=10_000,
+            max_concurrency=16,
+        ),
     ),
+)
+
+_BUILTIN_OPERATOR_SPECS: tuple[OperatorSpec, ...] = (
+    *PARSING_OPERATOR_SPECS,
+    *_RETRIEVE_OPERATOR_SPECS,
 )
 
 
@@ -420,6 +528,8 @@ def build_retrieve_handlers(
 
 
 __all__ = [
+    "PARSING_OPERATOR_SPECS",
+    "build_ingest_handlers",
     "build_retrieve_handlers",
     "ensure_builtin_operators_registered",
 ]

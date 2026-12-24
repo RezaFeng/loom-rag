@@ -12,7 +12,7 @@ from typing import Any
 
 from app.core.custom_exception import CustomException
 from app.pipelines.compiler import CompiledNode, CompiledPipeline
-from app.pipelines.contracts import PipelineStageTrace
+from app.pipelines.contracts import ChunkRecord, IndexBundle, PipelineStageTrace, UnifiedDOM, UnitStream
 from app.pipelines.registry import global_operator_registry
 
 _RECOVERABLE_NODE_ERRORS = (
@@ -27,7 +27,43 @@ _RECOVERABLE_NODE_ERRORS = (
 
 def _summarize_output(output: Any) -> dict[str, Any]:
     """提取节点输出摘要用于阶段追踪诊断。"""
+    if isinstance(output, UnitStream):
+        summary: dict[str, Any] = {
+            "schema_version": output.schema_version,
+            "input_family": output.input_family,
+            "doc_format": output.doc_format,
+            "page_count": len(output.pages),
+            "probed": output.probed,
+            "vision_resolved": output.vision_resolved,
+            "warning_count": len(output.warnings),
+        }
+        if output.metrics:
+            summary["metrics"] = dict(output.metrics)
+        return summary
+    if isinstance(output, UnifiedDOM):
+        return {
+            "schema_version": "dom_ref/v1",
+            "root_node_count": len(output.root_nodes),
+            "page_probe_count": len(output.page_probes),
+            "relation_count": len(output.relations),
+            "warning_count": len(output.warnings),
+            "total_tokens": output.total_tokens,
+        }
+    if isinstance(output, IndexBundle):
+        return {
+            "schema_version": output.schema_version,
+            "chunk_count": output.chunk_count,
+            "total_tokens": output.total_tokens,
+            "bundle_sha256": output.bundle_sha256,
+            "write_prepared": output.write_prepared,
+        }
     if isinstance(output, list):
+        if output and all(isinstance(item, ChunkRecord) for item in output):
+            return {
+                "count": len(output),
+                "total_tokens": sum(item.token_count for item in output),
+                "table_chunk_count": sum(1 for item in output if "| ---" in item.raw_text),
+            }
         return {
             "count": len(output),
         }
@@ -201,21 +237,27 @@ async def execute_pipeline(
     outputs: dict[str, Any] = {}
     traces: list[PipelineStageTrace] = []
 
-    for layer in compiled.layers:
-        layer_results = await asyncio.gather(
-            *[
-                _execute_node(
-                    node=compiled.nodes[node_id],
-                    initial_input=initial_input,
-                    outputs=outputs,
-                    handlers=handlers,
-                    exec_context=exec_context,
-                )
-                for node_id in layer
-            ]
-        )
-        for node_id, output, trace in layer_results:
-            outputs[node_id] = output
-            traces.append(trace)
+    try:
+        for layer in compiled.layers:
+            layer_results = await asyncio.gather(
+                *[
+                    _execute_node(
+                        node=compiled.nodes[node_id],
+                        initial_input=initial_input,
+                        outputs=outputs,
+                        handlers=handlers,
+                        exec_context=exec_context,
+                    )
+                    for node_id in layer
+                ]
+            )
+            for node_id, output, trace in layer_results:
+                outputs[node_id] = output
+                traces.append(trace)
+    finally:
+        if context is not None:
+            for key, value in exec_context.items():
+                if key.startswith("_"):
+                    context[key] = value
 
     return (outputs[compiled.output_node_id], traces)

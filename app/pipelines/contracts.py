@@ -38,6 +38,50 @@ class PageProbeReport:
 
 
 @dataclass
+class UnitPage:
+    """跨解析算子传递的单页规范化单元载荷。"""
+
+    page_no: int
+    raw_text: str = ""
+    blocks: list[Any] = field(default_factory=list)
+    invisible_blocks: list[Any] = field(default_factory=list)
+    notes_blocks: list[Any] = field(default_factory=list)
+    is_scan_page: bool = False
+    has_red_seal: bool = False
+    visible_char_count: int = 0
+    image_bytes: bytes | None = None
+    image_mime_type: str = "image/png"
+    probe: PageProbeReport | None = None
+    vision_text: str | None = None
+    vision_tables: list[list[list[str]]] = field(default_factory=list)
+    vision_precision: BBoxPrecision | None = None
+    vision_provider: str | None = None
+    vision_confidence: float | None = None
+    vision_degraded: bool = False
+    vision_cached: bool = False
+    vision_skipped: bool = False
+
+
+@dataclass
+class UnitStream:
+    """解码、探针与视觉解析阶段之间传递的统一页流契约。"""
+
+    source: SourceRef
+    input_family: str
+    doc_format: str
+    pages: list[UnitPage] = field(default_factory=list)
+    schema_version: str = "unit_stream/v1"
+    media_count: int = 0
+    has_signatures: bool = False
+    is_encrypted: bool = False
+    probed: bool = False
+    vision_resolved: bool = False
+    window_plans: list[dict[str, Any]] = field(default_factory=list)
+    warnings: list[dict[str, Any]] = field(default_factory=list)
+    metrics: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
 class DOMNode:
     """统一文档结构树（Unified DOM）节点。"""
 
@@ -125,6 +169,50 @@ class ChunkRecord:
     prov_boxes: list[dict[str, Any]]
     token_count: int
     token_vector: dict[str, float] = field(default_factory=dict)
+
+
+_INDEX_BUNDLE_KEYS = frozenset(
+    {
+        "dom",
+        "chunks",
+        "chunk_count",
+        "total_tokens",
+        "bundle_sha256",
+        "schema_version",
+        "write_prepared",
+        "operator_metrics",
+    }
+)
+
+
+@dataclass
+class IndexBundle:
+    """面向索引准备与落盘写入算子的标准打包契约。"""
+
+    dom: UnifiedDOM
+    chunks: list[ChunkRecord]
+    chunk_count: int
+    total_tokens: int
+    bundle_sha256: str
+    schema_version: str = "index_bundle/v1"
+    write_prepared: bool = False
+    operator_metrics: dict[str, Any] = field(default_factory=dict)
+
+    def __getitem__(self, key: str) -> Any:
+        """按字段名提供字典兼容访问。"""
+        if key not in _INDEX_BUNDLE_KEYS:
+            raise KeyError(key)
+        return getattr(self, key)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        """按字段名读取值，字段不存在时返回默认值。"""
+        if key not in _INDEX_BUNDLE_KEYS:
+            return default
+        return getattr(self, key)
+
+    def __contains__(self, key: object) -> bool:
+        """判断给定键是否为索引包公开字段。"""
+        return isinstance(key, str) and key in _INDEX_BUNDLE_KEYS
 
 
 @dataclass

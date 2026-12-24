@@ -11,6 +11,31 @@ from app.core.custom_exception import CustomException
 
 
 @dataclass(frozen=True)
+class OperatorResourceBudget:
+    """单个流水线算子的静态资源与超时预算约束。"""
+
+    default_timeout_ms: int | None = None
+    max_timeout_ms: int | None = None
+    max_concurrency: int = 1
+    max_input_bytes: int | None = None
+    max_pages: int | None = None
+    max_window_pages: int | None = None
+    max_window_pixels: int | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        """导出可供管理端与编译器消费的资源预算字典。"""
+        return {
+            "default_timeout_ms": self.default_timeout_ms,
+            "max_timeout_ms": self.max_timeout_ms,
+            "max_concurrency": self.max_concurrency,
+            "max_input_bytes": self.max_input_bytes,
+            "max_pages": self.max_pages,
+            "max_window_pages": self.max_window_pages,
+            "max_window_pixels": self.max_window_pixels,
+        }
+
+
+@dataclass(frozen=True)
 class OperatorSpec:
     """单个版本化流水线算子的静态元信息与端口契约。"""
 
@@ -21,6 +46,11 @@ class OperatorSpec:
     description: str
     is_write_op: bool = False
     default_params: dict[str, Any] = field(default_factory=dict)
+    allowed_params: tuple[str, ...] | None = None
+    param_schema: dict[str, dict[str, Any]] = field(default_factory=dict)
+    failure_semantics: str = "fail_fast"
+    required_capabilities: tuple[str, ...] = ()
+    resource_budget: OperatorResourceBudget = field(default_factory=OperatorResourceBudget)
 
     def to_metadata(self) -> dict[str, Any]:
         """导出供管理端与编译器展示的算子元数据字典。"""
@@ -32,6 +62,11 @@ class OperatorSpec:
             "description": self.description,
             "is_write_op": self.is_write_op,
             "default_params": dict(self.default_params),
+            "allowed_params": list(self.allowed_params) if self.allowed_params is not None else None,
+            "param_schema": {key: dict(rule) for key, rule in self.param_schema.items()},
+            "failure_semantics": self.failure_semantics,
+            "required_capabilities": list(self.required_capabilities),
+            "resource_budget": self.resource_budget.to_dict(),
         }
 
 

@@ -1,0 +1,35 @@
+kind: ingest
+name: pdf-multimodal
+version: 1
+input: source_ref/v1
+nodes:
+  - id: pages
+    op: pdf.decode@1.0.0
+    from: input
+  - id: probed
+    op: page.probe@1.0.0
+    from: pages
+  - id: resolved
+    op: vision.resolve@1.0.0
+    from: probed
+    with:
+      window_pages: 32
+      mixed_missing: strict
+  - id: tree
+    op: dom.assemble@1.0.0
+    from: resolved
+  - id: repaired
+    op: structure.repair@1.0.0
+    from: tree
+  - id: chunks
+    op: chunk.hybrid@1.0.0
+    from: repaired
+    with:
+      target_tokens: 640
+      max_table_rows_per_chunk: 12
+  - id: bundle
+    op: index.prepare@1.0.0
+    from:
+      - repaired
+      - chunks
+output: bundle
