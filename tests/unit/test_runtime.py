@@ -157,3 +157,29 @@ def test_bounded_sync_executor_runs_off_event_loop_thread() -> None:
     finally:
         executor.shutdown_sync_executor(wait=True)
         assert executor.get_sync_executor() is None
+
+
+def test_build_async_engine_applies_pool_budget_for_postgresql_and_skips_for_sqlite(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """验证 PostgreSQL 异步引擎应用配置的连接池参数，且 SQLite 引擎可无冲突构建。"""
+    custom_cfg = config.BaseConfig(
+        ENV="test",
+        DB_POOL_SIZE=7,
+        DB_MAX_OVERFLOW=13,
+        DB_POOL_TIMEOUT_SECONDS=25,
+        DB_POOL_RECYCLE_SECONDS=1800,
+    )
+    monkeypatch.setattr(session, "get_config", lambda: custom_cfg)
+
+    pg_engine = session.build_async_engine("postgresql+asyncpg://user:pass@127.0.0.1:5432/db", echo=False)
+    sqlite_engine = session.build_async_engine("sqlite+aiosqlite:///:memory:", echo=False)
+    try:
+        assert pg_engine.pool.size() == 7
+        assert pg_engine.pool._max_overflow == 13
+        assert pg_engine.pool._timeout == 25
+        assert pg_engine.pool._recycle == 1800
+        assert sqlite_engine.url.drivername == "sqlite+aiosqlite"
+    finally:
+        asyncio.run(pg_engine.dispose())
+        asyncio.run(sqlite_engine.dispose())

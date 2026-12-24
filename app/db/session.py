@@ -5,6 +5,7 @@
 """异步 SQLAlchemy 2.0 引擎与请求级会话管理。"""
 
 from collections.abc import AsyncGenerator
+from typing import Any
 
 from loguru import logger
 from sqlalchemy import Connection, inspect, text
@@ -19,15 +20,24 @@ project_config = get_config()
 
 def build_async_engine(database_url: str | None = None, echo: bool | None = None) -> AsyncEngine:
     """构建异步 SQLAlchemy 数据库引擎。"""
-    url = database_url or project_config.database_url
-    enable_echo = project_config.DEBUG if echo is None else echo
-    return create_async_engine(
-        url,
-        pool_pre_ping=True,
-        pool_recycle=3600,
-        echo=enable_echo,
-        hide_parameters=True,
-    )
+    config = get_config()
+    url = database_url or config.database_url
+    enable_echo = config.DEBUG if echo is None else echo
+    engine_kwargs: dict[str, Any] = {
+        "pool_pre_ping": True,
+        "echo": enable_echo,
+        "hide_parameters": True,
+    }
+    if not url.startswith("sqlite"):
+        engine_kwargs.update(
+            {
+                "pool_size": config.DB_POOL_SIZE,
+                "max_overflow": config.DB_MAX_OVERFLOW,
+                "pool_timeout": config.DB_POOL_TIMEOUT_SECONDS,
+                "pool_recycle": config.DB_POOL_RECYCLE_SECONDS,
+            },
+        )
+    return create_async_engine(url, **engine_kwargs)
 
 
 engine = build_async_engine()

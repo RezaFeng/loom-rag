@@ -4,6 +4,7 @@
 # @File    : qos.py
 """共享内网算力反压与 QoS 治理模块（加权租约信号量、Min-RTT AIMD 与五舱熔断器）。"""
 
+import math
 import time
 import uuid
 from collections import deque
@@ -306,6 +307,50 @@ class WeightedLeaseSemaphore:
             "active_leases": len(self._memory_leases),
         }
 
+    async def snapshot_async(self) -> dict[str, Any]:
+        """异步返回信号量水位指标快照，Redis 模式下读取集群级实时 ZSET 租约。"""
+        if self._redis is None:
+            return self.snapshot()
+
+        now_ts = float(self._clock())
+        await self._redis.zremrangebyscore(self.redis_key, "-inf", now_ts)
+        members = await self._redis.zrange(self.redis_key, 0, -1)
+
+        total_used = 0
+        p0_used = 0
+        p1_used = 0
+        p2_used = 0
+        for raw_member in members:
+            member_text = raw_member.decode("utf-8") if isinstance(raw_member, bytes) else str(raw_member)
+            parts = member_text.split("|", 2)
+            if len(parts) < 2:
+                continue
+            priority_value = parts[0]
+            try:
+                weight = int(parts[1])
+            except ValueError:
+                continue
+            total_used += weight
+            if priority_value == QoSPriority.P0_ONLINE.value:
+                p0_used += weight
+            elif priority_value == QoSPriority.P1_FASTTRACK.value:
+                p1_used += weight
+            else:
+                p2_used += weight
+
+        return {
+            "backend": "redis",
+            "total_capacity": self.total_capacity,
+            "reserved_p0": self.reserved_p0,
+            "reserved_p1": self.reserved_p1,
+            "idle_quota": self.idle_quota,
+            "total_used": total_used,
+            "p0_used": p0_used,
+            "p1_used": p1_used,
+            "p2_used": p2_used,
+            "active_leases": len(members),
+        }
+
 
 class WindowedMinRttAimd:
     """滑动窗口 Min-RTT 延迟膨胀监测与离线并发 AIMD 退避控制器。"""
@@ -323,8 +368,10 @@ class WindowedMinRttAimd:
         max_cooldown_seconds: float = 60.0,
         sample_window_size: int = 64,
         clock: Callable[[], float] = time.monotonic,
+        redis_client: Any | None = None,
+        redis_prefix: str = "loom_rag:qos",
     ) -> None:
-        """初始化滑动窗口 RTT 追踪与指数退避参数。"""
+        """初始化滑动窗口 RTT 追踪、指数退避参数与可选的跨实例 Redis 协调客户端。"""
         self.min_window = max(1, int(min_window))
         self.max_window = max(self.min_window, int(max_window))
         self.current_window = max(self.min_window, min(self.max_window, int(initial_window)))
@@ -336,6 +383,8 @@ class WindowedMinRttAimd:
         self.max_cooldown_seconds = max(self.throttle_lock_seconds, float(max_cooldown_seconds))
         self._samples: deque[float] = deque(maxlen=max(1, int(sample_window_size)))
         self._clock = clock
+        self._redis = redis_client
+        self.redis_prefix = redis_prefix
         self.base_rtt: float | None = None
         self.ewma_rtt: float | None = None
         self._backoff_level: int = 0
@@ -345,6 +394,24 @@ class WindowedMinRttAimd:
     def is_in_cooldown(self) -> bool:
         """判断离线批量通道当前是否处于 429/503 冷却退避期。"""
         return float(self._clock()) < self._cooldown_until
+
+    async def is_in_cooldown_async(self) -> bool:
+        """异步判断离线批量通道是否处于本地或跨实例 Redis 全局冷却退避期。"""
+        if self.is_in_cooldown():
+            return True
+        if self._redis is None:
+            return False
+
+        raw_deadline = await self._redis.get(f"{self.redis_prefix}:cooldown_until")
+        if raw_deadline is None:
+            return False
+
+        deadline_text = raw_deadline.decode("utf-8") if isinstance(raw_deadline, bytes) else str(raw_deadline)
+        try:
+            cooldown_until_epoch = float(deadline_text)
+        except ValueError:
+            return False
+        return cooldown_until_epoch > time.time()
 
     def effective_bulk_limit(self) -> int:
         """返回当前允许 P2_BULK 使用的动态并发窗口上限。"""
@@ -390,6 +457,46 @@ class WindowedMinRttAimd:
             f"触发模型池限流退避: status_code={status_code}, backoff_level={self._backoff_level}, cooldown={cooldown:.1f}s, window={self.current_window}",
         )
         return cooldown
+
+    async def record_throttle_async(self, status_code: int = 429) -> bool:
+        """异步记录 429/503 限流事件，在 Redis 分布式 3 秒节流锁保护下触发全局指数退避冷却。"""
+        if self._redis is None:
+            now_ts = float(self._clock())
+            if now_ts < self._throttle_lock_until:
+                return False
+            self.record_throttle(status_code=status_code)
+            return True
+
+        lock_key = f"{self.redis_prefix}:throttle_lock"
+        acquired = await self._redis.set(
+            lock_key,
+            "1",
+            ex=max(1, math.ceil(self.throttle_lock_seconds)),
+            nx=True,
+        )
+        if not acquired:
+            return False
+
+        now_ts = float(self._clock())
+        self._backoff_level += 1
+        cooldown = min(
+            self.max_cooldown_seconds,
+            self.throttle_lock_seconds * (2 ** (self._backoff_level - 1)),
+        )
+        self._throttle_lock_until = now_ts + self.throttle_lock_seconds
+        self._cooldown_until = now_ts + cooldown
+        self.current_window = max(self.min_window, int(self.current_window * self.multiplicative_decrease))
+
+        cooldown_until_epoch = time.time() + cooldown
+        await self._redis.set(
+            f"{self.redis_prefix}:cooldown_until",
+            str(cooldown_until_epoch),
+            ex=max(1, math.ceil(cooldown)),
+        )
+        logger.warning(
+            f"触发分布式模型池限流退避: status_code={status_code}, backoff_level={self._backoff_level}, cooldown={cooldown:.1f}s, window={self.current_window}",
+        )
+        return True
 
     def snapshot(self) -> dict[str, Any]:
         """返回当前 RTT 与 AIMD 窗口观测快照。"""
@@ -517,11 +624,15 @@ class QoSGovernor:
         semaphore: WeightedLeaseSemaphore,
         aimd: WindowedMinRttAimd,
         circuit_breaker: CompartmentCircuitBreaker,
+        redis_client: Any | None = None,
+        redis_prefix: str = "loom_rag:qos",
     ) -> None:
-        """装配三大反压与熔断组件。"""
+        """装配三大反压与熔断组件及可选的跨实例 Redis 客户端。"""
         self.semaphore = semaphore
         self.aimd = aimd
         self.circuit_breaker = circuit_breaker
+        self._redis = redis_client
+        self.redis_prefix = redis_prefix
 
     @classmethod
     def from_settings(
@@ -529,6 +640,7 @@ class QoSGovernor:
         settings: Any,
         redis_client: Any | None = None,
         clock: Callable[[], float] | None = None,
+        redis_prefix: str = "loom_rag:qos",
     ) -> "QoSGovernor":
         """根据应用配置构造 QoSGovernor 实例。"""
         total_capacity = int(getattr(settings, "QOS_TOTAL_WEIGHT_CAPACITY", 32))
@@ -546,6 +658,7 @@ class QoSGovernor:
             reserved_p1=reserved_p1,
             lease_ttl_seconds=lease_ttl,
             redis_client=redis_client,
+            redis_key=f"{redis_prefix}:leases",
             clock=clock or time.time,
         )
         aimd = WindowedMinRttAimd(
@@ -554,6 +667,8 @@ class QoSGovernor:
             max_window=idle_quota,
             inflation_factor=inflation_factor,
             clock=clock or time.monotonic,
+            redis_client=redis_client,
+            redis_prefix=redis_prefix,
         )
         circuit_breaker = CompartmentCircuitBreaker(
             failure_threshold=failure_threshold,
@@ -564,6 +679,8 @@ class QoSGovernor:
             semaphore=semaphore,
             aimd=aimd,
             circuit_breaker=circuit_breaker,
+            redis_client=redis_client,
+            redis_prefix=redis_prefix,
         )
 
     async def acquire(
@@ -579,7 +696,9 @@ class QoSGovernor:
             return None
 
         tier = priority if isinstance(priority, QoSPriority) else QoSPriority(str(priority).strip().lower())
-        bulk_limit = self.aimd.effective_bulk_limit() if tier == QoSPriority.P2_BULK else None
+        bulk_limit: int | None = None
+        if tier == QoSPriority.P2_BULK:
+            bulk_limit = 0 if await self.aimd.is_in_cooldown_async() else self.aimd.current_window
         return await self.semaphore.acquire(
             priority=tier,
             weight=weight,
@@ -604,10 +723,30 @@ class QoSGovernor:
         if status_code in THROTTLE_STATUS_CODES:
             self.aimd.record_throttle(status_code=status_code)
 
+    async def record_failure_async(self, compartment: CircuitCompartment | str, status_code: int | None = None) -> bool:
+        """异步记录失败调用；遇 429/503 时通过分布式节流锁触发全局离线退避冷却。"""
+        self.circuit_breaker.record_failure(compartment)
+        if status_code in THROTTLE_STATUS_CODES:
+            return await self.aimd.record_throttle_async(status_code=status_code)
+        return False
+
     def snapshot_metrics(self) -> dict[str, Any]:
         """输出可供管理端点与监控台消费的 JSON 可序列化指标快照。"""
         return {
             "semaphore": self.semaphore.snapshot(),
             "aimd": self.aimd.snapshot(),
+            "circuits": self.circuit_breaker.snapshot(),
+        }
+
+    async def snapshot_metrics_async(self) -> dict[str, Any]:
+        """异步输出包含集群级 Redis 租约水位与全局冷却状态的 JSON 可序列化指标快照。"""
+        aimd_snapshot = self.aimd.snapshot()
+        in_cooldown = await self.aimd.is_in_cooldown_async()
+        aimd_snapshot["in_cooldown"] = in_cooldown
+        if in_cooldown:
+            aimd_snapshot["effective_bulk_limit"] = 0
+        return {
+            "semaphore": await self.semaphore.snapshot_async(),
+            "aimd": aimd_snapshot,
             "circuits": self.circuit_breaker.snapshot(),
         }

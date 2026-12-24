@@ -7,12 +7,14 @@
 import asyncio
 import json
 import threading
+import time
 from typing import Any
 
 import httpx
 import pytest
 from celery.signals import worker_process_init, worker_process_shutdown
 
+from app.core.config import BaseConfig
 from app.core.enums import (
     CircuitCompartment as CoreCircuitCompartment,
 )
@@ -175,6 +177,185 @@ def test_qos_governor_snapshot_json_serializable() -> None:
     assert "semaphore" in serialized
     assert "aimd" in serialized
     assert "circuits" in serialized
+
+
+class _FakeRedis:
+    """模拟支持 NX 过期键、ZSET 与加权租约 Lua 脚本的异步 Redis 客户端。"""
+
+    def __init__(self) -> None:
+        """初始化内存键值与有序集合存储。"""
+        self._kv: dict[str, tuple[str, float | None]] = {}
+        self._zsets: dict[str, dict[str, float]] = {}
+
+    def _evict_key_if_expired(self, key: str) -> None:
+        """驱逐已过期的字符串键。"""
+        entry = self._kv.get(key)
+        if entry is not None and entry[1] is not None and entry[1] <= time.time():
+            self._kv.pop(key, None)
+
+    async def set(
+        self,
+        key: str,
+        value: str,
+        ex: int | None = None,
+        nx: bool = False,
+    ) -> bool | None:
+        """写入字符串键并支持 EX 过期时间与 NX 原子互斥。"""
+        self._evict_key_if_expired(key)
+        if nx and key in self._kv:
+            return None
+        expires_at = (time.time() + ex) if ex is not None else None
+        self._kv[key] = (str(value), expires_at)
+        return True
+
+    async def get(self, key: str) -> str | None:
+        """读取未过期的字符串键值。"""
+        self._evict_key_if_expired(key)
+        entry = self._kv.get(key)
+        return entry[0] if entry is not None else None
+
+    async def zremrangebyscore(self, key: str, min_score: str | float, max_score: float) -> int:
+        """按分值范围驱逐有序集合中的过期租约。"""
+        del min_score
+        zset = self._zsets.get(key)
+        if not zset:
+            return 0
+        expired = [member for member, score in zset.items() if score <= float(max_score)]
+        for member in expired:
+            zset.pop(member, None)
+        return len(expired)
+
+    async def zrange(self, key: str, start: int, stop: int) -> list[str]:
+        """按分值升序返回有序集合成员列表。"""
+        zset = self._zsets.get(key, {})
+        ordered = [member for member, _ in sorted(zset.items(), key=lambda item: item[1])]
+        end_idx = None if stop == -1 else stop + 1
+        return ordered[start:end_idx]
+
+    async def eval(self, script: str, numkeys: int, *args: Any) -> int:
+        """模拟执行加权租约获取与释放 Lua 脚本。"""
+        del numkeys
+        key = str(args[0])
+        if "ZREMRANGEBYSCORE" not in script:
+            member = str(args[1])
+            zset = self._zsets.get(key, {})
+            return 1 if zset.pop(member, None) is not None else 0
+
+        now_ts = float(args[1])
+        ttl_seconds = float(args[2])
+        lease_id = str(args[3])
+        priority = str(args[4])
+        weight = int(args[5])
+        total_capacity = int(args[6])
+        reserved_p0 = int(args[7])
+        reserved_p1 = int(args[8])
+        bulk_limit = int(args[9])
+
+        await self.zremrangebyscore(key, "-inf", now_ts)
+        zset = self._zsets.setdefault(key, {})
+
+        total_used = 0
+        p1_used = 0
+        p2_used = 0
+        for member in zset:
+            parts = member.split("|", 2)
+            m_priority = parts[0]
+            m_weight = int(parts[1])
+            total_used += m_weight
+            if m_priority == QoSPriority.P1_FASTTRACK.value:
+                p1_used += m_weight
+            elif m_priority == QoSPriority.P2_BULK.value:
+                p2_used += m_weight
+
+        if total_used + weight > total_capacity:
+            return 0
+        non_p0_cap = max(0, total_capacity - reserved_p0)
+        if priority == QoSPriority.P1_FASTTRACK.value and (p1_used + p2_used + weight) > non_p0_cap:
+            return 0
+        if priority == QoSPriority.P2_BULK.value:
+            idle_quota = max(0, total_capacity - reserved_p0 - reserved_p1)
+            effective_cap = min(idle_quota, bulk_limit) if bulk_limit >= 0 else idle_quota
+            if (p2_used + weight) > effective_cap or (p1_used + p2_used + weight) > non_p0_cap:
+                return 0
+
+        member = f"{priority}|{weight}|{lease_id}"
+        zset[member] = now_ts + ttl_seconds
+        return 1
+
+
+def test_qos_governor_distributed_throttle_lock_and_shared_cooldown() -> None:
+    """验证多实例共享 Redis 时通过 3s NX 节流锁去重 429 并同步全局冷却状态。"""
+    fake_redis = _FakeRedis()
+    settings = BaseConfig(
+        QOS_TOTAL_WEIGHT_CAPACITY=16,
+        QOS_RESERVED_P0_WEIGHT=4,
+        QOS_RESERVED_P1_WEIGHT=4,
+    )
+    gov_a = QoSGovernor.from_settings(settings, redis_client=fake_redis)
+    gov_b = QoSGovernor.from_settings(settings, redis_client=fake_redis)
+
+    async def _verify() -> None:
+        """执行跨实例并发 429 节流锁去重与全局冷却校验。"""
+        results = await asyncio.gather(
+            gov_a.aimd.record_throttle_async(status_code=429),
+            gov_b.aimd.record_throttle_async(status_code=429),
+        )
+        assert results.count(True) == 1
+        assert results.count(False) == 1
+
+        assert await gov_a.aimd.is_in_cooldown_async() is True
+        assert await gov_b.aimd.is_in_cooldown_async() is True
+
+        # 全局冷却期间，另一个实例的 P2_BULK 被拒绝，但 P0_ONLINE 仍可放行
+        assert await gov_b.acquire(CircuitCompartment.EMBEDDING, QoSPriority.P2_BULK, weight=1) is None
+        p0_token = await gov_b.acquire(CircuitCompartment.EMBEDDING, QoSPriority.P0_ONLINE, weight=1)
+        assert p0_token is not None
+        assert await gov_b.release(p0_token) is True
+
+    asyncio.run(_verify())
+
+
+def test_qos_governor_snapshot_metrics_async_reads_cluster_redis_leases() -> None:
+    """验证 snapshot_metrics_async 在 Redis 模式下聚合跨实例实时 ZSET 租约水位。"""
+    fake_redis = _FakeRedis()
+    now = [1000.0]
+    settings = BaseConfig(
+        QOS_TOTAL_WEIGHT_CAPACITY=16,
+        QOS_RESERVED_P0_WEIGHT=4,
+        QOS_RESERVED_P1_WEIGHT=4,
+    )
+    gov_a = QoSGovernor.from_settings(settings, redis_client=fake_redis, clock=lambda: now[0])
+    gov_b = QoSGovernor.from_settings(settings, redis_client=fake_redis, clock=lambda: now[0])
+
+    async def _verify() -> None:
+        """验证两个实例分别申请租约后，异步指标快照反映全集群实时水位并驱逐过期租约。"""
+        tok_a = await gov_a.acquire(CircuitCompartment.VISION, QoSPriority.P0_ONLINE, weight=WEIGHT_VLM_PAGE, ttl_seconds=10.0)
+        tok_b = await gov_b.acquire(CircuitCompartment.EMBEDDING, QoSPriority.P1_FASTTRACK, weight=2, ttl_seconds=30.0)
+        assert tok_a is not None
+        assert tok_b is not None
+
+        metrics_a = await gov_a.snapshot_metrics_async()
+        metrics_b = await gov_b.snapshot_metrics_async()
+        for metrics in (metrics_a, metrics_b):
+            sem = metrics["semaphore"]
+            assert sem["backend"] == "redis"
+            assert sem["total_used"] == 5
+            assert sem["p0_used"] == 3
+            assert sem["p1_used"] == 2
+            assert sem["p2_used"] == 0
+            assert sem["active_leases"] == 2
+
+        # 推进时钟使 tok_a 过期，snapshot_metrics_async 应自动驱逐并返回剩余集群水位
+        now[0] += 15.0
+        after_eviction = await gov_a.snapshot_metrics_async()
+        assert after_eviction["semaphore"]["total_used"] == 2
+        assert after_eviction["semaphore"]["p0_used"] == 0
+        assert after_eviction["semaphore"]["p1_used"] == 2
+        assert after_eviction["semaphore"]["active_leases"] == 1
+
+        assert await gov_b.release(tok_b) is True
+
+    asyncio.run(_verify())
 
 
 def test_opensearch_classify_bulk_items_split() -> None:

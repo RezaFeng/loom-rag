@@ -88,7 +88,6 @@ class BaseConfig(BaseSettings):
 
     APP_NAME: str = "loom-rag"
     ENV: str = Environment.DEVELOPMENT.value
-    DB_BACKEND: str = "sqlite"
     SECRET_KEY: str = ""
     DEBUG: bool = True
     RUN_HOST: str = "127.0.0.1"
@@ -98,6 +97,12 @@ class BaseConfig(BaseSettings):
     ALLOW_CREDENTIALS: bool = False
     ALLOW_METHODS: list[str] = ["*"]
     ALLOW_HEADERS: list[str] = ["*"]
+
+    DB_BACKEND: str = "sqlite"
+    DB_POOL_SIZE: int = 10
+    DB_MAX_OVERFLOW: int = 20
+    DB_POOL_TIMEOUT_SECONDS: int = 30
+    DB_POOL_RECYCLE_SECONDS: int = 3600
 
     POSTGRESQL_HOSTNAME: str = "127.0.0.1"
     POSTGRESQL_USERNAME: str = "postgres"
