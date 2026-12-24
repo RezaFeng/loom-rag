@@ -4,15 +4,16 @@
 # @File    : fencing_service.py
 """多实例防脑裂围栏令牌、Poison Pill 熔断与自愈 Reconciler 服务。"""
 
+import time
 from datetime import timedelta
 from typing import Any, cast
 
-from sqlalchemy import select, text, update
+from sqlalchemy import ColumnElement, or_, select, text, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums import DocumentIngestStatus
-from app.models.base import shanghai_now
+from app.models.base import shanghai_datetime, shanghai_now
 from app.models.document import KbDocument
 
 
@@ -23,8 +24,12 @@ async def claim_document_execution(
     kb_id: str,
     doc_uid: str,
     poison_threshold: int = 4,
+    stale_timeout_seconds: int = 60,
 ) -> int | None:
-    """原子 CAS 认领文档解析执行权并递增防脑裂围栏代数。
+    """原子互斥 CAS 认领文档解析执行权并递增防脑裂围栏代数。
+
+    仅当文档处于 ``QUEUED`` / ``FAILED`` 状态，或处于 ``PROCESSING`` 状态且心跳为空或已超过
+    ``stale_timeout_seconds`` 超时阈值时允许认领；处于终态、已熔断或持有新鲜心跳的文档直接返回 ``None``。
 
     Args:
         db: 异步数据库会话。
@@ -32,44 +37,92 @@ async def claim_document_execution(
         kb_id: 知识库标识。
         doc_uid: 文档唯一标识。
         poison_threshold: 连续崩溃触发毒文档熔断的阈值。
+        stale_timeout_seconds: 判定执行中心跳僵死可接管的超时秒数阈值。
 
     Returns:
-        认领成功时返回新的 processing_epoch；文档不存在、已熔断或超阈值时返回 None。
+        认领成功时返回新的 processing_epoch；文档不存在、已有存活节点持有新鲜心跳、处于终态、已熔断或 CAS 竞争失败时返回 None。
 
     Raises:
-        ValueError: 当 poison_threshold 小于 1 时抛出。
+        ValueError: 当 poison_threshold 小于 1 或 stale_timeout_seconds 小于 0 时抛出。
     """
     if poison_threshold < 1:
         raise ValueError("poison_threshold 必须大于等于 1")
+    if stale_timeout_seconds < 0:
+        raise ValueError("stale_timeout_seconds 不能为负数")
 
-    now = shanghai_now(naive=True)
-    stmt = (
-        update(KbDocument)
-        .where(
-            KbDocument.tenant_id == tenant_id,
-            KbDocument.kb_id == kb_id,
-            KbDocument.doc_uid == doc_uid,
-            KbDocument.ingest_status != DocumentIngestStatus.POISONED.value,
-            KbDocument.crash_count < poison_threshold,
+    row = (
+        await db.execute(
+            select(
+                KbDocument.processing_epoch,
+                KbDocument.ingest_status,
+                KbDocument.crash_count,
+                KbDocument.heartbeat_time,
+            ).where(
+                KbDocument.tenant_id == tenant_id,
+                KbDocument.kb_id == kb_id,
+                KbDocument.doc_uid == doc_uid,
+            ),
         )
-        .values(
-            processing_epoch=KbDocument.processing_epoch + 1,
-            ingest_status=DocumentIngestStatus.PROCESSING.value,
-            heartbeat_time=now,
-        )
-    )
-    result = cast(CursorResult[Any], await db.execute(stmt))
-    if (result.rowcount or 0) == 0:
+    ).one_or_none()
+    if row is None:
         return None
 
-    epoch_stmt = select(KbDocument.processing_epoch).where(
+    observed_epoch = int(row.processing_epoch or 0)
+    observed_status = str(row.ingest_status)
+    crash_count = int(row.crash_count or 0)
+    observed_heartbeat = shanghai_datetime(row.heartbeat_time, naive=True)
+
+    if observed_status == DocumentIngestStatus.POISONED.value or crash_count >= poison_threshold:
+        return None
+
+    now = shanghai_now(naive=True)
+    stale_cutoff = now - timedelta(seconds=stale_timeout_seconds)
+    is_queued_or_failed = observed_status in {
+        DocumentIngestStatus.QUEUED.value,
+        DocumentIngestStatus.FAILED.value,
+    }
+    is_stale_processing = observed_status == DocumentIngestStatus.PROCESSING.value and (observed_heartbeat is None or observed_heartbeat <= stale_cutoff)
+    if not (is_queued_or_failed or is_stale_processing):
+        return None
+
+    next_epoch = observed_epoch + 1
+    now_ts = int(time.time())
+    where_clauses: list[ColumnElement[bool]] = [
         KbDocument.tenant_id == tenant_id,
         KbDocument.kb_id == kb_id,
         KbDocument.doc_uid == doc_uid,
+        KbDocument.processing_epoch == observed_epoch,
+        KbDocument.ingest_status == observed_status,
+        KbDocument.ingest_status != DocumentIngestStatus.POISONED.value,
+        KbDocument.crash_count < poison_threshold,
+    ]
+    if observed_status == DocumentIngestStatus.PROCESSING.value:
+        # 在 SQL WHERE 中复核心跳超时条件，防止并发心跳续约后发生脑裂误接管。
+        where_clauses.append(
+            or_(
+                KbDocument.heartbeat_time.is_(None),
+                KbDocument.heartbeat_time <= stale_cutoff,
+            ),
+        )
+
+    stmt = (
+        update(KbDocument)
+        .where(*where_clauses)
+        .values(
+            processing_epoch=next_epoch,
+            ingest_status=DocumentIngestStatus.PROCESSING.value,
+            heartbeat_time=now,
+            update_time=now,
+            update_timestamp=now_ts,
+        )
+        .execution_options(synchronize_session="fetch")
     )
-    new_epoch = (await db.execute(epoch_stmt)).scalar_one()
+    result = cast(CursorResult[Any], await db.execute(stmt))
+    if (result.rowcount or 0) != 1:
+        return None
+
     await db.commit()
-    return int(new_epoch)
+    return next_epoch
 
 
 async def renew_document_heartbeat(

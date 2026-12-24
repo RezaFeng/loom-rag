@@ -4,7 +4,7 @@
 # @File    : __init__.py
 """ORM 模型包入口，新增业务模型后必须在此显式导入并加入 __all__。"""
 
-from app.models.document import KbDocBuild, KbDocTree, KbDocument, KbIngestRun
+from app.models.document import KbDocBuild, KbDocChunk, KbDocTree, KbDocument, KbIngestRun
 from app.models.lineage import KbDocReference, KbPendingLineageTombstone
 from app.models.ontology import KbAssertion, KbConcept, KbEntity
 from app.models.outbox import KbOutboxEvent
@@ -17,6 +17,7 @@ __all__ = [
     "KbCanonicalTag",
     "KbConcept",
     "KbDocBuild",
+    "KbDocChunk",
     "KbDocReference",
     "KbDocTree",
     "KbDocument",

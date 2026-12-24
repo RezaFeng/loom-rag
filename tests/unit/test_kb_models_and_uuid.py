@@ -2,7 +2,7 @@
 # @Time    : 2026-12-24 17:15:00
 # @Author  : yangyuexiong
 # @File    : test_kb_models_and_uuid.py
-"""验证 14 张核心 ORM 模型元数据约束、UUIDv7/UUIDv5 工具及双时态序列化行为。"""
+"""验证 15 张核心 ORM 模型元数据约束、UUIDv7/UUIDv5 工具及双时态序列化行为。"""
 
 import asyncio
 import re
@@ -13,9 +13,10 @@ from pathlib import Path
 from sqlalchemy import select
 
 import app.models  # noqa: F401 - 确保全部业务模型注册至 Base.metadata。
-from app.core.enums import OntologyReviewStatus
+from app.core.enums import BBoxPrecision, ContentLayer, OntologyReviewStatus
 from app.db import session as db_session
 from app.models.base import Base
+from app.models.document import KbDocChunk
 from app.models.ontology import KbAssertion
 from app.utils.uuid_tools import deterministic_uuid5, generate_uuid7
 
@@ -25,6 +26,7 @@ EXPECTED_KB_TABLES = {
     "kb_documents",
     "kb_ingest_runs",
     "kb_doc_builds",
+    "kb_doc_chunks",
     "kb_doc_trees",
     "kb_doc_references",
     "kb_pending_lineage_tombstones",
@@ -38,9 +40,10 @@ EXPECTED_KB_TABLES = {
 CHINESE_CHAR_PATTERN = re.compile(r"[\u4e00-\u9fff]")
 
 
-def test_all_14_kb_tables_registered_with_chinese_comments_and_no_fk() -> None:
-    """验证 14 张核心表均已注册、表与列均含中文注释且无任何数据库物理外键。"""
+def test_all_15_kb_tables_registered_with_chinese_comments_and_no_fk() -> None:
+    """验证 15 张核心表均已注册、表与列均含中文注释且无任何数据库物理外键。"""
     registered_tables = set(Base.metadata.tables.keys())
+    assert len(EXPECTED_KB_TABLES) == 15
     assert EXPECTED_KB_TABLES.issubset(registered_tables)
 
     for table_name in sorted(EXPECTED_KB_TABLES):
@@ -151,5 +154,82 @@ def test_bitemporal_kb_assertion_persistence_and_shanghai_to_dict(isolated_db: P
             assert serialized["system_to"] is None
             assert re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}", serialized["create_time"])
             assert re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}", serialized["update_time"])
+
+    asyncio.run(_run())
+
+
+def test_kb_doc_chunk_persistence_and_composite_indexes(isolated_db: Path) -> None:
+    """验证 KbDocChunk 复合索引定义及跨会话持久化回读能力。"""
+    del isolated_db
+
+    table = Base.metadata.tables["kb_doc_chunks"]
+    index_columns = {idx.name: [col.name for col in idx.columns] for idx in table.indexes}
+    assert index_columns["idx_kb_doc_chunks_scope_build"] == ["tenant_id", "kb_id", "build_uid"]
+    assert index_columns["idx_kb_doc_chunks_doc_build"] == ["tenant_id", "doc_uid", "build_uid"]
+    assert index_columns["idx_kb_doc_chunks_tenant_chunk"] == ["tenant_id", "chunk_uid"]
+
+    async def _run() -> None:
+        """写入并跨会话回读 KbDocChunk 记录，校验默认值与 JSON 字段完整性。"""
+        doc_uid = generate_uuid7()
+        build_uid = generate_uuid7()
+        chunk_uid = deterministic_uuid5("chunk", build_uid, 0)
+
+        async with db_session.AsyncSessionLocal() as db:
+            chunk = KbDocChunk(
+                tenant_id="tenant-chunk",
+                kb_id="kb-general",
+                doc_uid=doc_uid,
+                doc_version=1,
+                build_uid=build_uid,
+                chunk_uid=chunk_uid,
+                chunk_index=0,
+                node_id="node-1",
+                parent_node_id="root",
+                doc_title="企业知识库通用操作指南",
+                doc_series="STD-2026-001",
+                doc_year=2026,
+                heading_path=["总则", "第 1 条"],
+                page_no=2,
+                bbox_precision=BBoxPrecision.EXACT_ELEMENT.value,
+                bbox_json=[
+                    {
+                        "page_no": 2,
+                        "bbox": [10.0, 20.0, 200.0, 80.0],
+                    },
+                ],
+                content_layer=ContentLayer.BODY.value,
+                content_text="总则 > 第 1 条\n通用业务操作规范正文内容。",
+                raw_text="通用业务操作规范正文内容。",
+                kv_header="适用范围：通用业务线",
+                tags_json=["doc_type:guide", "subject:operations"],
+                token_count=18,
+                token_vector_json={
+                    "通用": 0.6,
+                    "规范": 0.8,
+                },
+                content_hash="b" * 64,
+            )
+            db.add(chunk)
+            await db.commit()
+
+        async with db_session.AsyncSessionLocal() as db:
+            loaded = (
+                await db.execute(
+                    select(KbDocChunk).where(
+                        KbDocChunk.tenant_id == "tenant-chunk",
+                        KbDocChunk.chunk_uid == chunk_uid,
+                    ),
+                )
+            ).scalar_one()
+            assert loaded.doc_uid == doc_uid
+            assert loaded.build_uid == build_uid
+            assert loaded.heading_path == ["总则", "第 1 条"]
+            assert loaded.bbox_precision == BBoxPrecision.EXACT_ELEMENT.value
+            assert loaded.content_layer == ContentLayer.BODY.value
+            assert loaded.tags_json == ["doc_type:guide", "subject:operations"]
+            assert loaded.token_vector_json == {
+                "通用": 0.6,
+                "规范": 0.8,
+            }
 
     asyncio.run(_run())
