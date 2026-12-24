@@ -152,6 +152,7 @@ class RustFSClient:
         """异步上传字节对象到指定桶与对象键。"""
 
         def _put() -> dict[str, Any]:
+            """在同步线程中执行 S3 put_object 上传。"""
             client = self._get_client()
             params: dict[str, Any] = {
                 "Bucket": bucket,
@@ -187,6 +188,7 @@ class RustFSClient:
             range_header = f"bytes=0-{end}"
 
         def _get() -> bytes:
+            """在同步线程中执行 S3 get_object 读取并关闭响应流。"""
             client = self._get_client()
             params: dict[str, Any] = {
                 "Bucket": bucket,
@@ -209,6 +211,7 @@ class RustFSClient:
         """异步查询对象元信息与内容长度。"""
 
         def _head() -> dict[str, Any]:
+            """在同步线程中执行 S3 head_object 元信息查询。"""
             client = self._get_client()
             return dict(
                 client.head_object(
@@ -223,6 +226,7 @@ class RustFSClient:
         """探测 RustFS 服务连通性。"""
 
         def _ping() -> bool:
+            """在同步线程中执行 S3 list_buckets 连通性探测。"""
             client = self._get_client()
             client.list_buckets()
             return True

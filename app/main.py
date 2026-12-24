@@ -130,12 +130,18 @@ def create_app(settings: BaseConfig | None = None) -> FastAPI:
                     detail="当前处于严格离线模式且未预置本地 Swagger 静态资源，请直接访问 /openapi.json",
                     custom_code=50301,
                 )
+            if (static_dir / "favicon.png").exists():
+                favicon_url = "/static/favicon.png"
+            elif config.KB_OFFLINE_STRICT:
+                favicon_url = ""
+            else:
+                favicon_url = "https://fastapi.tiangolo.com/img/favicon.png"
             return get_swagger_ui_html(
                 openapi_url=application.openapi_url or "/openapi.json",
                 title=f"{application.title} Swagger UI",
                 swagger_js_url="/static/swagger-ui-bundle.js" if local_assets else "https://cdn.jsdelivr.net/npm/swagger-ui-dist@5.18.2/swagger-ui-bundle.js",
                 swagger_css_url="/static/swagger-ui.css" if local_assets else "https://cdn.jsdelivr.net/npm/swagger-ui-dist@5.18.2/swagger-ui.css",
-                swagger_favicon_url="/static/favicon.png" if (static_dir / "favicon.png").exists() else "https://fastapi.tiangolo.com/img/favicon.png",
+                swagger_favicon_url=favicon_url,
             )
 
     _mount_console_spa(application, config)

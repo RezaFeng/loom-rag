@@ -89,6 +89,7 @@ def on_worker_process_shutdown(**kwargs: Any) -> None:
     from app.db import redis_client, session
 
     async def _cleanup() -> None:
+        """异步释放当前 Worker 子进程的 Redis 与数据库连接池。"""
         try:
             await redis_client.close_redis_connection_pool()
         except Exception:
