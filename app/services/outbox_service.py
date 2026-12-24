@@ -16,6 +16,16 @@ from app.models.base import shanghai_now
 from app.models.outbox import KbOutboxEvent
 
 
+def is_outbox_target_completed(done_mask: int, target_mask: int) -> bool:
+    """按位判定发件箱事件的所有目标位是否均已确认完成。"""
+    return (done_mask & target_mask) == target_mask
+
+
+def has_outbox_target_bit(target_mask: int, target_bit: int) -> bool:
+    """按位判定指定目标位掩码是否命中事件的目标位集合。"""
+    return target_bit > 0 and (target_mask & target_bit) != 0
+
+
 async def enqueue_outbox_event(
     db: AsyncSession,
     *,
@@ -110,7 +120,7 @@ async def claim_pending_outbox_batch(
     stmt = (
         select(KbOutboxEvent)
         .where(
-            KbOutboxEvent.done_mask < KbOutboxEvent.target_mask,
+            KbOutboxEvent.done_mask.bitwise_and(KbOutboxEvent.target_mask) != KbOutboxEvent.target_mask,
             or_(
                 KbOutboxEvent.locked_until.is_(None),
                 KbOutboxEvent.locked_until <= now,
@@ -148,7 +158,7 @@ async def ack_outbox_target(
         按位或更新后的 done_mask 值。
 
     Raises:
-        ValueError: 当 completed_bit 小于等于 0 时抛出。
+        ValueError: 当 completed_bit 小于等于 0 或未命中 target_mask 时抛出。
         CustomException: 当指定 event_id 不存在时抛出 404 异常。
     """
     if completed_bit <= 0:
@@ -166,9 +176,13 @@ async def ack_outbox_target(
             custom_code=40410,
         )
 
-    updated_mask = int(event.done_mask) | completed_bit
+    target_mask = int(event.target_mask)
+    if not has_outbox_target_bit(target_mask, completed_bit):
+        raise ValueError(f"completed_bit={completed_bit} 未命中事件目标位掩码 target_mask={target_mask}")
+
+    updated_mask = int(event.done_mask) | (completed_bit & target_mask)
     event.done_mask = updated_mask
-    if updated_mask >= int(event.target_mask):
+    if is_outbox_target_completed(updated_mask, target_mask):
         event.locked_until = None
     await db.commit()
     return updated_mask

@@ -11,7 +11,7 @@ from sqlalchemy import JSON, Index, Integer, String, UniqueConstraint
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
-from app.core.enums import OntologyReviewStatus
+from app.core.enums import ConceptRelationType, OntologyReviewStatus
 from app.models.base import CustomBaseModel, ShanghaiDateTime, shanghai_now
 
 JSON_VARIANT = JSON().with_variant(JSONB(), "postgresql")
@@ -36,7 +36,12 @@ class KbConcept(CustomBaseModel):
     concept_code: Mapped[str] = mapped_column(String(128), nullable=False, comment="概念编码")
     canonical_label: Mapped[str] = mapped_column(String(256), nullable=False, comment="概念规范名称")
     parent_concept_uid: Mapped[str | None] = mapped_column(String(36), nullable=True, comment="父概念唯一标识")
-    relation_kind: Mapped[str] = mapped_column(String(32), nullable=False, default="is_a", comment="层级关系类型（is_a/part_of）")
+    relation_kind: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        default=ConceptRelationType.IS_A.value,
+        comment="层级关系类型（is_a/part_of）",
+    )
     attributes_schema_json: Mapped[dict[str, Any]] = mapped_column(
         JSON_VARIANT,
         nullable=False,

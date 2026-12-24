@@ -184,6 +184,13 @@ class OutboxEventType(StrEnum):
 # --- 领域本体审核领域枚举 ---
 
 
+class ConceptRelationType(StrEnum):
+    """本体概念层级关系类型枚举。"""
+
+    IS_A = "is_a"
+    PART_OF = "part_of"
+
+
 class OntologyReviewStatus(StrEnum):
     """本体概念与适用性断言审核状态枚举。"""
 
@@ -198,6 +205,7 @@ __all__ = [
     "BBoxPrecision",
     "CircuitCompartment",
     "CircuitState",
+    "ConceptRelationType",
     "ContentLayer",
     "DocReferenceStatus",
     "DocRelationType",

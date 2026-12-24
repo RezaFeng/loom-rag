@@ -27,6 +27,7 @@ async def register_immutable_release(
     index_contract_json: dict[str, Any],
     dependency_lock_json: dict[str, Any] | None = None,
     creator: str | None = None,
+    auto_commit: bool = True,
 ) -> KbRelease:
     """登记不可变知识库发布快照，严禁覆写既有 release_code。
 
@@ -41,6 +42,7 @@ async def register_immutable_release(
         index_contract_json: 索引映射与向量空间契约快照。
         dependency_lock_json: 外部依赖与模型版本锁快照。
         creator: 发布创建人标识。
+        auto_commit: 是否自动提交事务；为 False 时仅 flush，由外层事务统一提交或回滚。
 
     Returns:
         持久化后的不可变 KbRelease 记录。
@@ -78,7 +80,8 @@ async def register_immutable_release(
     )
     db.add(release)
     await db.flush()
-    await db.commit()
+    if auto_commit:
+        await db.commit()
     await db.refresh(release)
     return release
 
@@ -91,6 +94,7 @@ async def switch_binding_cas(
     target_release_code: str,
     target_generation: int | None = None,
     expected_revision: int | None = None,
+    auto_commit: bool = True,
 ) -> KbBinding:
     """基于乐观锁版本号 CAS 原子切换知识库当前生效发布版本与索引代际。
 
@@ -101,6 +105,7 @@ async def switch_binding_cas(
         target_release_code: 目标切换的已发布 release_code。
         target_generation: 可选的目标索引代际；为空时首次绑定默认为 1，后续切换沿用当前代际。
         expected_revision: 期望的当前绑定版本号；首次绑定允许 None 或 0，已有绑定必须显式提供。
+        auto_commit: 是否自动提交事务；为 False 时仅 flush，由外层事务统一提交或回滚。
 
     Returns:
         切换并刷新后的 KbBinding 记录。
@@ -156,7 +161,8 @@ async def switch_binding_cas(
         )
         db.add(binding)
         await db.flush()
-        await db.commit()
+        if auto_commit:
+            await db.commit()
         await db.refresh(binding)
         return binding
 
@@ -180,6 +186,7 @@ async def switch_binding_cas(
             active_generation=target_generation if target_generation is not None else KbBinding.active_generation,
             revision=KbBinding.revision + 1,
         )
+        .execution_options(synchronize_session="fetch")
     )
     result = cast(CursorResult[Any], await db.execute(stmt))
     if (result.rowcount or 0) == 0:
@@ -189,7 +196,10 @@ async def switch_binding_cas(
             custom_code=40911,
         )
 
-    await db.commit()
+    if auto_commit:
+        await db.commit()
+    else:
+        await db.flush()
     updated_binding = (
         await db.execute(
             select(KbBinding).where(
