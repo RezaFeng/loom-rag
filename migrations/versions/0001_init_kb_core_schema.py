@@ -2,7 +2,7 @@
 # @Time    : 2026-12-24 17:09:10
 # @Author  : yangyuexiong
 # @File    : 0001_init_kb_core_schema.py
-"""init_kb_core_schema"""
+"""初始化 14 张核心知识库数据表结构。"""
 
 import sqlalchemy as sa
 from alembic import op
@@ -32,7 +32,10 @@ def upgrade() -> None:
         sa.Column("target_concept_uid", sa.String(length=36), nullable=False, comment="目标受控概念唯一标识"),
         sa.Column("all_of_json", sa.JSON().with_variant(postgresql.JSONB(astext_type=sa.Text()), "postgresql"), nullable=False, comment="适用必要条件交集列表"),
         sa.Column(
-            "except_if_json", sa.JSON().with_variant(postgresql.JSONB(astext_type=sa.Text()), "postgresql"), nullable=False, comment="显式例外排除条件列表"
+            "except_if_json",
+            sa.JSON().with_variant(postgresql.JSONB(astext_type=sa.Text()), "postgresql"),
+            nullable=False,
+            comment="显式例外排除条件列表",
         ),
         sa.Column(
             "evidence_refs_json",
@@ -75,7 +78,9 @@ def upgrade() -> None:
         sa.PrimaryKeyConstraint("id"),
         sa.UniqueConstraint("tenant_id", "kb_id", name="uq_kb_bindings_scope"),
         comment="知识库当前生效发布与索引代际绑定表",
-        postgresql_with={"fillfactor": "80"},
+        postgresql_with={
+            "fillfactor": "80",
+        },
     )
     op.create_table(
         "kb_canonical_tags",
@@ -185,7 +190,10 @@ def upgrade() -> None:
         sa.Column("doc_version", sa.Integer(), nullable=False, comment="文档版本号"),
         sa.Column("build_uid", sa.String(length=36), nullable=False, comment="构建唯一标识"),
         sa.Column(
-            "tree_json", sa.JSON().with_variant(postgresql.JSONB(astext_type=sa.Text()), "postgresql"), nullable=False, comment="轻量化文档导航 DOM 目录树"
+            "tree_json",
+            sa.JSON().with_variant(postgresql.JSONB(astext_type=sa.Text()), "postgresql"),
+            nullable=False,
+            comment="轻量化文档导航 DOM 目录树",
         ),
         sa.Column("total_tokens", sa.Integer(), nullable=False, comment="文档总 Token 数估算"),
         sa.Column("warnings_json", sa.JSON().with_variant(postgresql.JSONB(astext_type=sa.Text()), "postgresql"), nullable=True, comment="解析与质检告警列表"),
@@ -234,7 +242,9 @@ def upgrade() -> None:
         sa.UniqueConstraint("doc_uid", name="uq_kb_documents_doc_uid"),
         sa.UniqueConstraint("tenant_id", "kb_id", "client_doc_id", name="uq_kb_documents_scope_client_doc_id"),
         comment="文档热状态与版本围栏主表",
-        postgresql_with={"fillfactor": "80"},
+        postgresql_with={
+            "fillfactor": "80",
+        },
     )
     op.create_index("idx_kb_documents_reconcile", "kb_documents", ["ingest_status", "heartbeat_time"], unique=False)
     op.create_index("idx_kb_documents_scope_lifecycle", "kb_documents", ["tenant_id", "kb_id", "lifecycle_status"], unique=False)
@@ -278,7 +288,10 @@ def upgrade() -> None:
         sa.Column("run_status", sa.String(length=32), nullable=False, comment="执行运行状态"),
         sa.Column("current_stage", sa.String(length=64), nullable=False, comment="当前执行阶段名称"),
         sa.Column(
-            "checkpoint_json", sa.JSON().with_variant(postgresql.JSONB(astext_type=sa.Text()), "postgresql"), nullable=True, comment="断点续跑检查点快照"
+            "checkpoint_json",
+            sa.JSON().with_variant(postgresql.JSONB(astext_type=sa.Text()), "postgresql"),
+            nullable=True,
+            comment="断点续跑检查点快照",
         ),
         sa.Column("error_code", sa.String(length=64), nullable=True, comment="失败错误码"),
         sa.Column("error_detail", sa.Text(), nullable=True, comment="失败错误详情"),
@@ -357,7 +370,10 @@ def upgrade() -> None:
             comment="依赖模型与算子锁定清单",
         ),
         sa.Column(
-            "definition_json", sa.JSON().with_variant(postgresql.JSONB(astext_type=sa.Text()), "postgresql"), nullable=False, comment="发布流水线定义快照"
+            "definition_json",
+            sa.JSON().with_variant(postgresql.JSONB(astext_type=sa.Text()), "postgresql"),
+            nullable=False,
+            comment="发布流水线定义快照",
         ),
         sa.Column(
             "index_contract_json",
