@@ -7,6 +7,14 @@
 from enum import StrEnum
 
 
+class AuthMode(StrEnum):
+    """多租户鉴权与可信边界模式枚举。"""
+
+    DEV_PASSTHROUGH = "dev_passthrough"
+    SERVICE_TOKEN = "service_token"  # noqa: S105
+    GATEWAY_HMAC = "gateway_hmac"
+
+
 class Environment(StrEnum):
     """运行环境枚举。"""
 
@@ -59,6 +67,7 @@ class VisionProviderKind(StrEnum):
 
 
 __all__ = [
+    "AuthMode",
     "CircuitCompartment",
     "CircuitState",
     "Environment",

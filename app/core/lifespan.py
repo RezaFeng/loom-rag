@@ -16,7 +16,7 @@ from fastapi import FastAPI
 from loguru import logger
 
 from app.core.config import BaseConfig, get_config, normalize_env
-from app.core.enums import Environment, ServiceStatus
+from app.core.enums import AuthMode, Environment, ServiceStatus
 from app.core.executor import init_sync_executor, run_in_sync_executor, shutdown_sync_executor
 from app.db.redis_client import close_redis_connection_pool, create_redis_connection_pool
 from app.db.session import close_db, init_db
@@ -210,18 +210,46 @@ async def _run_cleanups_reverse(cleanups: list[Callable[[], Awaitable[None]]]) -
             logger.exception(">>> 生命周期资源逆序回收异常")
 
 
-async def startup_event(app: FastAPI) -> None:
-    """执行应用启动校验与外部资源初始化，失败时按逆序回收已初始化资源。"""
-    config: BaseConfig = getattr(app.state, "settings", None) or project_config
-    _log_startup_info(config)
-
+def validate_startup_security(config: BaseConfig) -> None:
+    """在连接外部资源前校验受保护环境密钥与多租户鉴权模式配置。"""
     protected_envs = {
         Environment.STAGING.value,
         Environment.PRODUCTION.value,
     }
     runtime_env = normalize_env(os.getenv("FAST_API_ENV") or os.getenv("ENV") or config.ENV_NAME)
-    if (config.ENV_NAME in protected_envs or runtime_env in protected_envs) and len(config.SECRET_KEY.strip()) < 32:
+    is_protected_env = config.ENV_NAME in protected_envs or runtime_env in protected_envs
+
+    if is_protected_env and len(config.SECRET_KEY.strip()) < 32:
         raise RuntimeError("生产和预发布环境必须配置至少 32 字符的 SECRET_KEY")
+
+    if is_protected_env and config.AUTH_MODE == AuthMode.DEV_PASSTHROUGH:
+        raise RuntimeError("生产和预发布环境禁止使用 AUTH_MODE=dev_passthrough，请配置 service_token 或 gateway_hmac")
+
+    if config.AUTH_CLOCK_SKEW_SECONDS < 0:
+        raise RuntimeError("AUTH_CLOCK_SKEW_SECONDS 不能为负数")
+
+    if config.AUTH_MODE == AuthMode.SERVICE_TOKEN:
+        try:
+            credentials = config.parse_service_credentials()
+        except ValueError as exc:
+            raise RuntimeError(f"AUTH_SERVICE_CREDENTIALS_JSON 配置无效: {exc}") from exc
+        if not config.AUTH_GATEWAY_TOKEN.strip() and not credentials:
+            raise RuntimeError("AUTH_MODE=service_token 时必须配置 AUTH_GATEWAY_TOKEN 或 AUTH_SERVICE_CREDENTIALS_JSON")
+    elif config.AUTH_MODE == AuthMode.GATEWAY_HMAC:
+        if not config.AUTH_GATEWAY_HMAC_SECRET.strip():
+            raise RuntimeError("AUTH_MODE=gateway_hmac 时必须配置 AUTH_GATEWAY_HMAC_SECRET")
+    elif config.AUTH_SERVICE_CREDENTIALS_JSON.strip():
+        try:
+            config.parse_service_credentials()
+        except ValueError as exc:
+            raise RuntimeError(f"AUTH_SERVICE_CREDENTIALS_JSON 配置无效: {exc}") from exc
+
+
+async def startup_event(app: FastAPI) -> None:
+    """执行应用启动校验与外部资源初始化，失败时按逆序回收已初始化资源。"""
+    config: BaseConfig = getattr(app.state, "settings", None) or project_config
+    _log_startup_info(config)
+    validate_startup_security(config)
 
     app.state.project_config = config.model_dump()
     app.state.sync_executor = None

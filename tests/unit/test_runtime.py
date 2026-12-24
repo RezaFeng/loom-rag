@@ -15,6 +15,7 @@ from sqlalchemy import Column, Integer, Table
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from app.core import config, executor, lifespan
+from app.core.enums import AuthMode
 from app.db import session
 from app.main import create_app
 from app.models.base import Base
@@ -62,6 +63,117 @@ def test_weak_secret_rejected_in_protected_envs(environment: str, monkeypatch: p
         pass
 
     init_db_mock.assert_not_awaited()
+
+
+@pytest.mark.parametrize("environment", ["staging", "production"])
+def test_auth_startup_guard_rejects_dev_passthrough_and_missing_secrets(
+    environment: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """验证预发布与生产环境启动守卫拒绝 dev_passthrough 及缺少必需密钥的 service_token/gateway_hmac 配置。"""
+    monkeypatch.setenv("ENV", environment)
+    init_db_mock = AsyncMock()
+    monkeypatch.setattr(lifespan, "_init_db", init_db_mock)
+    strong_secret = "s" * 40
+
+    passthrough_app = create_app(
+        config.BaseConfig(
+            ENV=environment,
+            SECRET_KEY=strong_secret,
+            AUTH_MODE=AuthMode.DEV_PASSTHROUGH,
+        ),
+    )
+    with pytest.raises(RuntimeError, match="dev_passthrough"), TestClient(passthrough_app):
+        pass
+
+    missing_token_app = create_app(
+        config.BaseConfig(
+            ENV=environment,
+            SECRET_KEY=strong_secret,
+            AUTH_MODE=AuthMode.SERVICE_TOKEN,
+            AUTH_GATEWAY_TOKEN="",
+            AUTH_SERVICE_CREDENTIALS_JSON="",
+        ),
+    )
+    with pytest.raises(RuntimeError, match="AUTH_GATEWAY_TOKEN"), TestClient(missing_token_app):
+        pass
+
+    empty_json_app = create_app(
+        config.BaseConfig(
+            ENV=environment,
+            SECRET_KEY=strong_secret,
+            AUTH_MODE=AuthMode.SERVICE_TOKEN,
+            AUTH_GATEWAY_TOKEN="",
+            AUTH_SERVICE_CREDENTIALS_JSON="{}",
+        ),
+    )
+    with pytest.raises(RuntimeError, match="AUTH_GATEWAY_TOKEN"), TestClient(empty_json_app):
+        pass
+
+    missing_hmac_app = create_app(
+        config.BaseConfig(
+            ENV=environment,
+            SECRET_KEY=strong_secret,
+            AUTH_MODE=AuthMode.GATEWAY_HMAC,
+            AUTH_GATEWAY_HMAC_SECRET="",
+        ),
+    )
+    with pytest.raises(RuntimeError, match="AUTH_GATEWAY_HMAC_SECRET"), TestClient(missing_hmac_app):
+        pass
+
+    bad_json_app = create_app(
+        config.BaseConfig(
+            ENV=environment,
+            SECRET_KEY=strong_secret,
+            AUTH_MODE=AuthMode.SERVICE_TOKEN,
+            AUTH_SERVICE_CREDENTIALS_JSON="{not-valid-json",
+        ),
+    )
+    with pytest.raises(RuntimeError, match="AUTH_SERVICE_CREDENTIALS_JSON"), TestClient(bad_json_app):
+        pass
+
+    # 配置强密钥与合法鉴权凭据时应通过启动安全守卫
+    lifespan.validate_startup_security(
+        config.BaseConfig(
+            ENV=environment,
+            SECRET_KEY=strong_secret,
+            AUTH_MODE=AuthMode.SERVICE_TOKEN,
+            AUTH_GATEWAY_TOKEN="valid-gw-token",
+        ),
+    )
+    lifespan.validate_startup_security(
+        config.BaseConfig(
+            ENV=environment,
+            SECRET_KEY=strong_secret,
+            AUTH_MODE=AuthMode.GATEWAY_HMAC,
+            AUTH_GATEWAY_HMAC_SECRET="valid-hmac-secret",
+        ),
+    )
+
+    init_db_mock.assert_not_awaited()
+
+
+def test_env_files_declare_rustfs_local_dir_and_protected_auth_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    """验证各环境配置文件声明 RUSTFS_LOCAL_DIR 且预发布/生产默认使用 service_token。"""
+    monkeypatch.delenv("AUTH_MODE", raising=False)
+    monkeypatch.delenv("RUSTFS_LOCAL_DIR", raising=False)
+    monkeypatch.delenv("AUTH_SERVICE_CREDENTIALS_JSON", raising=False)
+
+    dev_cfg = config.BaseConfig(_env_file=config.BASE_DIR / ".env.development")
+    test_cfg = config.BaseConfig(_env_file=config.BASE_DIR / ".env.test")
+    staging_cfg = config.BaseConfig(_env_file=config.BASE_DIR / ".env.staging")
+    prod_cfg = config.BaseConfig(_env_file=config.BASE_DIR / ".env.production")
+
+    assert dev_cfg.RUSTFS_LOCAL_DIR == ".loom_storage"
+    assert test_cfg.RUSTFS_LOCAL_DIR == ".loom_storage"
+    assert staging_cfg.RUSTFS_LOCAL_DIR == ".loom_storage"
+    assert prod_cfg.RUSTFS_LOCAL_DIR == ".loom_storage"
+
+    assert dev_cfg.AUTH_MODE == AuthMode.DEV_PASSTHROUGH
+    assert test_cfg.AUTH_MODE == AuthMode.DEV_PASSTHROUGH
+    assert staging_cfg.AUTH_MODE == AuthMode.SERVICE_TOKEN
+    assert prod_cfg.AUTH_MODE == AuthMode.SERVICE_TOKEN
+    assert prod_cfg.parse_service_credentials() == {}
 
 
 def test_partial_startup_reverse_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:

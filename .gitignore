@@ -12,6 +12,7 @@ __pycache__/
 /*.db-shm
 .env.development.local
 .impeccable/
+.loom_storage/
 dist/
 build/
 *.egg-info/

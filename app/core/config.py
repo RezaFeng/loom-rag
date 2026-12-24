@@ -4,14 +4,16 @@
 # @File    : config.py
 """应用配置定义与多环境加载。"""
 
+import json
 import os
+from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from urllib.parse import quote
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from app.core.enums import Environment
+from app.core.enums import AuthMode, Environment
 
 BASE_DIR = Path(__file__).resolve().parents[2]
 DEFAULT_ENV = Environment.DEVELOPMENT.value
@@ -69,6 +71,16 @@ def resolve_env_files(env_name: str) -> list[Path]:
         paths.append(local_env)
 
     return paths
+
+
+@dataclass(frozen=True)
+class ServiceCredential:
+    """服务令牌绑定的不可变租户与知识库授权凭据。"""
+
+    tenant_id: str
+    authorized_kb_ids: tuple[str, ...]
+    allow_historical: bool = False
+    kb_id: str | None = None
 
 
 class BaseConfig(BaseSettings):
@@ -149,6 +161,7 @@ class BaseConfig(BaseSettings):
     RUSTFS_BUCKET_PARQUET: str = "kb-parquet"
     RUSTFS_MAX_POOL_CONNECTIONS: int = 32
     RUSTFS_ENABLED: bool = False
+    RUSTFS_LOCAL_DIR: str = ".loom_storage"
 
     MODEL_GATEWAY_BASE_URL: str = ""
     MODEL_GATEWAY_API_KEY: str = ""
@@ -165,6 +178,12 @@ class BaseConfig(BaseSettings):
     QOS_CIRCUIT_RECOVERY_SECONDS: float = 30.0
 
     EXECUTOR_SYNC_MAX_WORKERS: int = 16
+
+    AUTH_MODE: AuthMode = AuthMode.DEV_PASSTHROUGH
+    AUTH_GATEWAY_TOKEN: str = ""
+    AUTH_SERVICE_CREDENTIALS_JSON: str = ""
+    AUTH_GATEWAY_HMAC_SECRET: str = ""
+    AUTH_CLOCK_SKEW_SECONDS: int = 300
 
     @property
     def ENV_NAME(self) -> str:
@@ -250,6 +269,73 @@ class BaseConfig(BaseSettings):
         if backend == "sqlite":
             return self.sqlite_async_url
         raise ValueError(f"不支持的数据库后端 DB_BACKEND: {backend}")
+
+    def parse_service_credentials(self) -> dict[str, ServiceCredential]:
+        """解析 AUTH_SERVICE_CREDENTIALS_JSON 为强类型服务凭据映射。
+
+        Returns:
+            以服务令牌为键、ServiceCredential 为值的字典；配置为空时返回空字典。
+
+        Raises:
+            ValueError: 当 JSON 格式非法或凭据字段不满足契约时抛出。
+        """
+        raw = self.AUTH_SERVICE_CREDENTIALS_JSON.strip()
+        if not raw:
+            return {}
+        try:
+            payload = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise ValueError("AUTH_SERVICE_CREDENTIALS_JSON 不是合法的 JSON 字符串") from exc
+
+        if not isinstance(payload, dict):
+            raise ValueError("AUTH_SERVICE_CREDENTIALS_JSON 必须是 JSON 对象映射")
+
+        credentials: dict[str, ServiceCredential] = {}
+        for token_key, entry in payload.items():
+            if not isinstance(token_key, str) or not token_key.strip():
+                raise ValueError("AUTH_SERVICE_CREDENTIALS_JSON 中的服务令牌键必须为非空字符串")
+            if not isinstance(entry, dict):
+                raise ValueError("AUTH_SERVICE_CREDENTIALS_JSON 中的每项凭据必须为 JSON 对象")
+
+            raw_tenant = entry.get("tenant_id")
+            if not isinstance(raw_tenant, str) or not raw_tenant.strip() or len(raw_tenant.strip()) > 64:
+                raise ValueError("服务凭据 tenant_id 必须为 1~64 字符的非空字符串")
+            tenant_id = raw_tenant.strip()
+
+            raw_kbs = entry.get("authorized_kb_ids")
+            if not isinstance(raw_kbs, list) or not raw_kbs:
+                raise ValueError("服务凭据 authorized_kb_ids 必须为非空字符串列表")
+            deduped_kbs: list[str] = []
+            seen_kbs: set[str] = set()
+            for kb_item in raw_kbs:
+                if not isinstance(kb_item, str) or not kb_item.strip() or len(kb_item.strip()) > 64:
+                    raise ValueError("服务凭据 authorized_kb_ids 元素必须为 1~64 字符的非空字符串")
+                cleaned_kb = kb_item.strip()
+                if cleaned_kb not in seen_kbs:
+                    seen_kbs.add(cleaned_kb)
+                    deduped_kbs.append(cleaned_kb)
+
+            raw_allow_historical = entry.get("allow_historical", False)
+            if not isinstance(raw_allow_historical, bool):
+                raise ValueError("服务凭据 allow_historical 必须为布尔值")
+
+            raw_kb_id = entry.get("kb_id")
+            kb_id: str | None = None
+            if raw_kb_id is not None:
+                if not isinstance(raw_kb_id, str) or not raw_kb_id.strip() or len(raw_kb_id.strip()) > 64:
+                    raise ValueError("服务凭据 kb_id 必须为 1~64 字符的非空字符串")
+                kb_id = raw_kb_id.strip()
+                if kb_id not in seen_kbs:
+                    raise ValueError("服务凭据 kb_id 必须包含在 authorized_kb_ids 中")
+
+            credentials[token_key.strip()] = ServiceCredential(
+                tenant_id=tenant_id,
+                authorized_kb_ids=tuple(deduped_kbs),
+                allow_historical=raw_allow_historical,
+                kb_id=kb_id,
+            )
+
+        return credentials
 
 
 @lru_cache

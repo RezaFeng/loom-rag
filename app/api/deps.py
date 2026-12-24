@@ -2,20 +2,25 @@
 # @Time    : 2026-12-24 16:40:00
 # @Author  : yangyuexiong
 # @File    : deps.py
-"""路由层通用依赖注入（多租户授权范围与数据库会话）。"""
+"""路由层通用依赖注入（多租户授权范围、可信鉴权边界与数据库会话）。"""
 
+import hashlib
+import hmac
+import time
+from collections.abc import Iterable
 from dataclasses import dataclass
 
-from fastapi import Header
+from fastapi import Header, Request
 
-from app.core.config import get_config
+from app.core.config import BaseConfig, ServiceCredential, get_config
 from app.core.custom_exception import CustomException
+from app.core.enums import AuthMode
 from app.db.session import get_db_session
 
 
 @dataclass(frozen=True)
 class TenantScope:
-    """外部智能体平台透传的多租户、授权知识库集合与历史检索范围。"""
+    """外部智能体平台透传或服务端凭据绑定的多租户、授权知识库集合与历史检索范围。"""
 
     tenant_id: str
     kb_id: str
@@ -23,27 +28,68 @@ class TenantScope:
     allow_historical: bool = False
 
 
-def get_tenant_scope(
-    x_tenant_id: str | None = Header(default=None, alias="X-Tenant-ID"),
-    x_kb_id: str | None = Header(default=None, alias="X-KB-ID"),
-    x_authorized_kb_ids: str | None = Header(default=None, alias="X-Authorized-KB-IDs"),
-    x_allow_historical: bool = Header(default=False, alias="X-Allow-Historical"),
-) -> TenantScope:
-    """解析并校验请求头中的租户、目标知识库与授权知识库范围。
+def build_gateway_hmac_payload(
+    *,
+    timestamp: int,
+    tenant_id: str,
+    kb_id: str,
+    authorized_kb_ids: Iterable[str] | None,
+    allow_historical: bool,
+) -> str:
+    r"""构造 gateway_hmac 模式的规范签名载荷。
 
-    Args:
-        x_tenant_id: 请求头透传的租户标识。
-        x_kb_id: 请求头透传的目标知识库标识。
-        x_authorized_kb_ids: 可选的逗号分隔授权知识库标识集合，提供时与目标库求交集。
-        x_allow_historical: 是否授权访问历史版本内容。
-
-    Returns:
-        校验通过的不可变 TenantScope 实例。
-
-    Raises:
-        CustomException: 当标识为空、超长或目标知识库不在授权集合中时抛出。
+    规范格式为 5 行换行分隔文本：
+        "{timestamp}\n{tenant_id}\n{kb_id}\n{sorted_authorized_kb_ids_csv}\n{allow_historical_lower}"
+    其中第 4 段在未显式提供 X-Authorized-KB-IDs 时规范化为目标 kb_id，在显式提供空集合时为空串，
+    以确保“未传头”与“空授权集合”具有不同签名，避免请求头剥离提权。
     """
-    settings = get_config()
+    cleaned_tenant = tenant_id.strip()
+    cleaned_kb = kb_id.strip()
+    normalized_kbs = ([cleaned_kb] if cleaned_kb else []) if authorized_kb_ids is None else sorted({item.strip() for item in authorized_kb_ids if item.strip()})
+    return f"{timestamp}\n{cleaned_tenant}\n{cleaned_kb}\n{','.join(normalized_kbs)}\n{str(allow_historical).lower()}"
+
+
+def compute_gateway_hmac_signature(
+    *,
+    secret: str,
+    timestamp: int,
+    tenant_id: str,
+    kb_id: str,
+    authorized_kb_ids: Iterable[str] | None,
+    allow_historical: bool,
+) -> str:
+    """基于 HMAC-SHA256 计算 gateway_hmac 请求头十六进制签名。"""
+    payload = build_gateway_hmac_payload(
+        timestamp=timestamp,
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        authorized_kb_ids=authorized_kb_ids,
+        allow_historical=allow_historical,
+    )
+    return hmac.new(secret.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def _extract_service_token(authorization: str | None, x_service_token: str | None) -> str | None:
+    """从 Authorization Bearer 或 X-Service-Token 请求头提取服务令牌。"""
+    if authorization and authorization.strip():
+        scheme, _, token = authorization.strip().partition(" ")
+        if scheme.lower() == "bearer" and token.strip():
+            return token.strip()
+        return None
+    if x_service_token and x_service_token.strip():
+        return x_service_token.strip()
+    return None
+
+
+def _parse_forwarded_tenant_scope(
+    *,
+    settings: BaseConfig,
+    x_tenant_id: str | None,
+    x_kb_id: str | None,
+    x_authorized_kb_ids: str | None,
+    x_allow_historical: bool,
+) -> TenantScope:
+    """解析并校验可信网关或开发环境透传的租户、目标知识库与授权知识库交集。"""
     tenant_id = (x_tenant_id or settings.KB_DEFAULT_TENANT_ID).strip()
     kb_id = (x_kb_id or settings.KB_DEFAULT_KB_ID).strip()
     if not tenant_id or not kb_id:
@@ -73,8 +119,200 @@ def get_tenant_scope(
     )
 
 
+def _build_scope_from_credential(
+    *,
+    settings: BaseConfig,
+    credential: ServiceCredential,
+    x_kb_id: str | None,
+) -> TenantScope:
+    """严格根据服务端绑定凭据构建 TenantScope，防止客户端请求头越权篡改租户、知识库集合与历史可见性。"""
+    authorized_kb_ids = frozenset(credential.authorized_kb_ids)
+    if x_kb_id is not None and x_kb_id.strip():
+        kb_id = x_kb_id.strip()
+        if len(kb_id) > 64:
+            raise CustomException(status_code=400, detail="租户标识或知识库标识长度超过 64 字符限制", custom_code=40002)
+        if kb_id not in authorized_kb_ids:
+            raise CustomException(
+                status_code=403,
+                detail="当前请求未获目标知识库访问授权",
+                custom_code=40301,
+            )
+    elif credential.kb_id:
+        kb_id = credential.kb_id
+    elif settings.KB_DEFAULT_KB_ID in authorized_kb_ids:
+        kb_id = settings.KB_DEFAULT_KB_ID
+    else:
+        kb_id = credential.authorized_kb_ids[0]
+
+    return TenantScope(
+        tenant_id=credential.tenant_id,
+        kb_id=kb_id,
+        authorized_kb_ids=authorized_kb_ids,
+        allow_historical=credential.allow_historical,
+    )
+
+
+def _authenticate_service_token(
+    *,
+    settings: BaseConfig,
+    x_tenant_id: str | None,
+    x_kb_id: str | None,
+    x_authorized_kb_ids: str | None,
+    x_allow_historical: bool,
+    authorization: str | None,
+    x_service_token: str | None,
+) -> TenantScope:
+    """在 service_token 模式下验证凭据并解析受控的 TenantScope。"""
+    presented_token = _extract_service_token(authorization, x_service_token)
+    if presented_token is None:
+        raise CustomException(status_code=401, detail="缺少有效的服务鉴权令牌", custom_code=40101)
+
+    try:
+        credentials = settings.parse_service_credentials()
+    except ValueError as exc:
+        raise CustomException(status_code=500, detail="服务端鉴权凭据配置异常", custom_code=50001) from exc
+
+    matched_credential: ServiceCredential | None = None
+    for configured_token, credential in credentials.items():
+        if hmac.compare_digest(presented_token, configured_token):
+            matched_credential = credential
+
+    if matched_credential is not None:
+        return _build_scope_from_credential(
+            settings=settings,
+            credential=matched_credential,
+            x_kb_id=x_kb_id,
+        )
+
+    gateway_token = settings.AUTH_GATEWAY_TOKEN.strip()
+    if gateway_token and hmac.compare_digest(presented_token, gateway_token):
+        return _parse_forwarded_tenant_scope(
+            settings=settings,
+            x_tenant_id=x_tenant_id,
+            x_kb_id=x_kb_id,
+            x_authorized_kb_ids=x_authorized_kb_ids,
+            x_allow_historical=x_allow_historical,
+        )
+
+    raise CustomException(status_code=401, detail="服务鉴权令牌无效", custom_code=40101)
+
+
+def _verify_gateway_hmac(
+    *,
+    settings: BaseConfig,
+    x_tenant_id: str | None,
+    x_kb_id: str | None,
+    x_authorized_kb_ids: str | None,
+    x_allow_historical: bool,
+    x_gateway_timestamp: str | None,
+    x_gateway_signature: str | None,
+) -> None:
+    """在 gateway_hmac 模式下校验时间戳偏差窗口与 HMAC-SHA256 请求头签名。"""
+    secret = settings.AUTH_GATEWAY_HMAC_SECRET.strip()
+    if not secret:
+        raise CustomException(status_code=401, detail="网关 HMAC 鉴权未配置密钥", custom_code=40101)
+    if x_gateway_timestamp is None or not x_gateway_timestamp.strip():
+        raise CustomException(status_code=401, detail="缺少网关签名时间戳", custom_code=40101)
+    if x_gateway_signature is None or not x_gateway_signature.strip():
+        raise CustomException(status_code=401, detail="缺少网关请求签名", custom_code=40101)
+
+    try:
+        timestamp = int(x_gateway_timestamp.strip())
+    except ValueError as exc:
+        raise CustomException(status_code=401, detail="网关签名时间戳格式无效", custom_code=40101) from exc
+
+    if abs(time.time() - timestamp) > settings.AUTH_CLOCK_SKEW_SECONDS:
+        raise CustomException(status_code=401, detail="网关签名时间戳超出允许时钟偏差窗口", custom_code=40101)
+
+    tenant_id = (x_tenant_id or settings.KB_DEFAULT_TENANT_ID).strip()
+    kb_id = (x_kb_id or settings.KB_DEFAULT_KB_ID).strip()
+    parsed_authorized = None if x_authorized_kb_ids is None else [item.strip() for item in x_authorized_kb_ids.split(",") if item.strip()]
+    expected_signature = compute_gateway_hmac_signature(
+        secret=secret,
+        timestamp=timestamp,
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        authorized_kb_ids=parsed_authorized,
+        allow_historical=x_allow_historical,
+    )
+    if not hmac.compare_digest(x_gateway_signature.strip().lower(), expected_signature):
+        raise CustomException(status_code=401, detail="网关请求签名校验失败", custom_code=40101)
+
+
+def get_tenant_scope(
+    request: Request,
+    x_tenant_id: str | None = Header(default=None, alias="X-Tenant-ID"),
+    x_kb_id: str | None = Header(default=None, alias="X-KB-ID"),
+    x_authorized_kb_ids: str | None = Header(default=None, alias="X-Authorized-KB-IDs"),
+    x_allow_historical: bool = Header(default=False, alias="X-Allow-Historical"),
+    authorization: str | None = Header(default=None, alias="Authorization"),
+    x_service_token: str | None = Header(default=None, alias="X-Service-Token"),
+    x_gateway_timestamp: str | None = Header(default=None, alias="X-Gateway-Timestamp"),
+    x_gateway_signature: str | None = Header(default=None, alias="X-Gateway-Signature"),
+) -> TenantScope:
+    """按当前 AUTH_MODE 鉴权并解析请求的多租户、目标知识库与授权知识库范围。
+
+    支持三种鉴权模式：
+    - dev_passthrough：仅限开发/测试环境，直接解析透传头。
+    - service_token：校验 Bearer / X-Service-Token；命中绑定服务凭据时严格使用凭据声明的
+      tenant_id、authorized_kb_ids 与 allow_historical，忽略客户端伪造头；命中网关共享令牌时信任透传头。
+    - gateway_hmac：校验 X-Gateway-Timestamp（±AUTH_CLOCK_SKEW_SECONDS 内）与 X-Gateway-Signature
+      （对 build_gateway_hmac_payload 规范载荷计算的 HMAC-SHA256 十六进制摘要）。
+
+    Args:
+        request: 当前 FastAPI 请求对象，用于读取应用级配置。
+        x_tenant_id: 请求头透传的租户标识。
+        x_kb_id: 请求头透传的目标知识库标识。
+        x_authorized_kb_ids: 可选的逗号分隔授权知识库标识集合，提供时与目标库求交集。
+        x_allow_historical: 是否授权访问历史版本内容。
+        authorization: 可选的 Authorization: Bearer <token> 请求头。
+        x_service_token: 可选的 X-Service-Token 请求头。
+        x_gateway_timestamp: gateway_hmac 模式下的 Unix 秒级时间戳请求头。
+        x_gateway_signature: gateway_hmac 模式下的 HMAC-SHA256 十六进制签名请求头。
+
+    Returns:
+        校验通过的不可变 TenantScope 实例。
+
+    Raises:
+        CustomException: 当鉴权失败（401）、标识非法（400）或目标知识库未获授权（403）时抛出。
+    """
+    settings: BaseConfig = getattr(request.app.state, "settings", None) or get_config()
+
+    if settings.AUTH_MODE == AuthMode.SERVICE_TOKEN:
+        return _authenticate_service_token(
+            settings=settings,
+            x_tenant_id=x_tenant_id,
+            x_kb_id=x_kb_id,
+            x_authorized_kb_ids=x_authorized_kb_ids,
+            x_allow_historical=x_allow_historical,
+            authorization=authorization,
+            x_service_token=x_service_token,
+        )
+
+    if settings.AUTH_MODE == AuthMode.GATEWAY_HMAC:
+        _verify_gateway_hmac(
+            settings=settings,
+            x_tenant_id=x_tenant_id,
+            x_kb_id=x_kb_id,
+            x_authorized_kb_ids=x_authorized_kb_ids,
+            x_allow_historical=x_allow_historical,
+            x_gateway_timestamp=x_gateway_timestamp,
+            x_gateway_signature=x_gateway_signature,
+        )
+
+    return _parse_forwarded_tenant_scope(
+        settings=settings,
+        x_tenant_id=x_tenant_id,
+        x_kb_id=x_kb_id,
+        x_authorized_kb_ids=x_authorized_kb_ids,
+        x_allow_historical=x_allow_historical,
+    )
+
+
 __all__ = [
     "TenantScope",
+    "build_gateway_hmac_payload",
+    "compute_gateway_hmac_signature",
     "get_db_session",
     "get_tenant_scope",
 ]
