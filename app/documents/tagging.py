@@ -621,6 +621,33 @@ def _parse_five_dim_llm_json(
     return result
 
 
+def _propagate_document_tags_to_sections(
+    sections: Sequence[SectionTagResult],
+    doc_tags: Mapping[str, Sequence[str]],
+) -> list[SectionTagResult]:
+    """将 LLM/缓存产出的文档级五维标签同步到 H1 章节标签中（保留章节级非默认规则命中，替换通用兜底值与文档类型）。"""
+    propagated: list[SectionTagResult] = []
+    for sec in sections:
+        merged_tags: dict[str, list[str]] = {}
+        for dim in FIVE_TAG_DIMENSIONS:
+            doc_vals = [str(v).strip() for v in doc_tags.get(dim, ()) if str(v).strip()]
+            sec_vals = [str(v).strip() for v in sec.tags.get(dim, ()) if str(v).strip()]
+            default_val = _DEFAULT_DIMENSION_FALLBACKS[dim]
+            if doc_vals and (dim == "doc_type" or not sec_vals or sec_vals == [default_val]):
+                merged_tags[dim] = doc_vals
+            else:
+                merged_tags[dim] = sec_vals if sec_vals else (doc_vals or [default_val])
+        propagated.append(
+            SectionTagResult(
+                heading=sec.heading,
+                node_id=sec.node_id,
+                tags=merged_tags,
+                tag_facets=flatten_five_dim_facets(merged_tags),
+            )
+        )
+    return propagated
+
+
 async def tag_document_with_llm_skeleton(
     title: str,
     headings: Sequence[str],
@@ -663,7 +690,7 @@ async def tag_document_with_llm_skeleton(
     if cached_tags is not None:
         return DocumentTaggingResult(
             document_tags=cached_tags,
-            sections=rule_result.sections,
+            sections=_propagate_document_tags_to_sections(rule_result.sections, cached_tags),
             template_hash=template_hash,
             source="llm_skeleton_cache",
             cache_hit=True,
@@ -717,7 +744,7 @@ async def tag_document_with_llm_skeleton(
         active_cache.set(cache_key, llm_tags)
         return DocumentTaggingResult(
             document_tags=llm_tags,
-            sections=rule_result.sections,
+            sections=_propagate_document_tags_to_sections(rule_result.sections, llm_tags),
             template_hash=template_hash,
             source="llm_skeleton",
             cache_hit=False,

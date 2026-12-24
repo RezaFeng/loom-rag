@@ -45,6 +45,7 @@ from app.services.outbox_service import (
     enqueue_outbox_event,
     validate_webhook_url,
 )
+from app.services.retrieval_service import execute_retrieval
 from app.utils.uuid_tools import deterministic_uuid5, generate_uuid7
 
 
@@ -930,6 +931,18 @@ def test_kb_llm_tagging_enabled_live_ingest_path_and_gateway_lifecycle(
             assert len(llm_requests) == 1
             assert created_clients
             assert created_clients[-1]._client is None
+
+            # 验证 LLM 骨架标签已正确传播至 H1 章节切块，tag_filters 可稳定命中
+            filtered_ret = await execute_retrieval(
+                session,
+                tenant_id="tenant-llm-live",
+                kb_id="kb-llm-live",
+                query="网关接口协议集成规范",
+                tag_filters=["org_domain:研发工程", "doc_type:架构设计"],
+                settings=cfg_enabled,
+            )
+            assert len(filtered_ret["evidences"]) >= 1
+            assert filtered_ret["evidences"][0]["doc_uid"] == queued["doc_uid"]
 
         # 2) 默认 KB_LLM_TAGGING_ENABLED=False + KB_OFFLINE_STRICT=True 不触发任何 LLM 打标调用
         cfg_disabled = BaseConfig(
