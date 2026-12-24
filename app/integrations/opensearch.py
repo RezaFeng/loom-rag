@@ -4,10 +4,29 @@
 # @File    : opensearch.py
 """OpenSearch 异步网关与批量写入逐项响应分类器。"""
 
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
 from loguru import logger
+
+_INDEX_SEGMENT_SANITIZE_PATTERN = re.compile(r"[^a-z0-9_-]+")
+
+
+def build_chunk_index_name(tenant_id: str, kb_id: str) -> str:
+    """按租户与知识库生成规范化的 OpenSearch 切块索引名。
+
+    Args:
+        tenant_id: 租户标识。
+        kb_id: 知识库标识。
+
+    Returns:
+        规范化的小写 OpenSearch 索引名称。
+    """
+    tenant_part = _INDEX_SEGMENT_SANITIZE_PATTERN.sub("_", tenant_id.strip().lower()).strip("_") or "default"
+    kb_part = _INDEX_SEGMENT_SANITIZE_PATTERN.sub("_", kb_id.strip().lower()).strip("_") or "default"
+    return f"kb_chunks_{tenant_part}_{kb_part}"
+
 
 RETRYABLE_HTTP_STATUSES = frozenset(
     {
@@ -189,6 +208,25 @@ class OpenSearchGateway:
         client = self._get_client()
         response = await client.bulk(body=body, refresh=refresh)
         return self.classify_bulk_items(response)
+
+    async def search_documents(
+        self,
+        *,
+        index: str,
+        body: dict[str, Any],
+    ) -> dict[str, Any]:
+        """执行 OpenSearch 异步检索查询并返回原始响应字典。
+
+        Args:
+            index: 目标索引名称。
+            body: OpenSearch 3.x 查询 DSL 字典。
+
+        Returns:
+            OpenSearch 返回的检索响应字典。
+        """
+        client = self._get_client()
+        response = await client.search(index=index, body=body)
+        return dict(response) if isinstance(response, dict) else {}
 
     async def ping(self) -> bool:
         """探测 OpenSearch 集群连通性。"""

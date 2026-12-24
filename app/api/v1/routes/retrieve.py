@@ -6,7 +6,7 @@
 
 from typing import Annotated
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -25,11 +25,14 @@ router = APIRouter(tags=["知识检索"])
     summary="执行标准混合检索与双层引用打包",
 )
 async def retrieve_knowledge(
+    request: Request,
     payload: RetrieveIn,
     scope: Annotated[TenantScope, Depends(get_tenant_scope)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> JSONResponse:
     """执行知识库绑定检索流水线、PG 可见性门控、策略驱动修订置顶并返回双层引用。"""
+    opensearch_gateway = getattr(request.app.state, "opensearch_gateway", None)
+    settings = getattr(request.app.state, "settings", None)
     result = await execute_retrieval(
         db,
         tenant_id=scope.tenant_id,
@@ -41,5 +44,7 @@ async def retrieve_knowledge(
         allow_historical=scope.allow_historical,
         tag_filters=payload.tag_filters,
         debug_trace=payload.debug_trace,
+        opensearch_gateway=opensearch_gateway,
+        settings=settings,
     )
     return api_response(data=result)

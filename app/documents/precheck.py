@@ -6,6 +6,7 @@
 
 import io
 import re
+import struct
 import xml.etree.ElementTree as ET
 import zipfile
 from typing import Any
@@ -14,9 +15,13 @@ from app.core.custom_exception import CustomException
 from app.documents.decoders import (
     DocumentFormat,
     count_tiff_pages,
+    decode_doc,
     decode_docx,
     decode_ofd,
+    decode_ppt,
     decode_pptx,
+    decode_xls,
+    decode_xlsb,
     detect_document_format,
     sample_pdf_pages,
 )
@@ -29,10 +34,18 @@ _IMAGE_FORMATS: frozenset[DocumentFormat] = frozenset(
         DocumentFormat.GIF,
     },
 )
+_OLE2_FORMATS: frozenset[DocumentFormat] = frozenset(
+    {
+        DocumentFormat.DOC,
+        DocumentFormat.XLS,
+        DocumentFormat.PPT,
+    },
+)
 _ZIP_CONTAINER_FORMATS: frozenset[DocumentFormat] = frozenset(
     {
         DocumentFormat.DOCX,
         DocumentFormat.XLSX,
+        DocumentFormat.XLSB,
         DocumentFormat.PPTX,
         DocumentFormat.OFD,
         DocumentFormat.ZIP,
@@ -132,6 +145,60 @@ def _check_shell_scan_container(
         )
 
 
+def _check_ole2_document(
+    raw_bytes: bytes,
+    doc_format: DocumentFormat,
+    has_vision: bool,
+) -> None:
+    """校验传统 OLE2 Office（DOC/XLS/PPT）完整性、加密状态与壳套图扫描文档。"""
+    try:
+        if doc_format == DocumentFormat.DOC:
+            decoded = decode_doc(raw_bytes)
+        elif doc_format == DocumentFormat.XLS:
+            decoded = decode_xls(raw_bytes)
+        elif doc_format == DocumentFormat.PPT:
+            decoded = decode_ppt(raw_bytes)
+        else:
+            return
+    except (ValueError, struct.error) as exc:
+        raise CustomException(
+            status_code=422,
+            detail=f"ERR_BAD_OLE2: {doc_format.value.upper()} OLE2 复合文档结构损坏或流解析失败",
+            custom_code=42204,
+        ) from exc
+
+    if decoded.is_encrypted:
+        raise CustomException(
+            status_code=422,
+            detail=f"ERR_ENCRYPTED_DOCUMENT: 检测到加密 {doc_format.value.upper()} 文档，请先解除密码保护",
+            custom_code=42202,
+        )
+
+    if doc_format in (DocumentFormat.DOC, DocumentFormat.PPT):
+        visible_chars = len(re.sub(r"\s+", "", decoded.full_text))
+        if visible_chars < _SHELL_SCAN_MIN_CHARS and decoded.media_count > 0 and not has_vision:
+            raise CustomException(
+                status_code=422,
+                detail=(
+                    f"ERR_NO_VISION_PROVIDER: 检测到 {doc_format.value.upper()} 壳套图扫描文档"
+                    f"（可见正文 {visible_chars} 字、内嵌图片 {decoded.media_count} 张），且未配置可用视觉解析服务"
+                ),
+                custom_code=42201,
+            )
+
+
+def _check_xlsb_container(raw_bytes: bytes) -> None:
+    """校验 XLSB BIFF12 二进制工作簿结构完整性。"""
+    try:
+        decode_xlsb(raw_bytes)
+    except (zipfile.BadZipFile, ET.ParseError, ValueError, struct.error) as exc:
+        raise CustomException(
+            status_code=422,
+            detail="ERR_BAD_XLSB: XLSB BIFF12 工作簿内部结构损坏或记录越界",
+            custom_code=42204,
+        ) from exc
+
+
 def _has_scan_marker(raw_bytes: bytes) -> bool:
     """检查字节流中是否包含显式扫描页标记。"""
     return any(marker in raw_bytes for marker in _SCAN_PAGE_MARKERS)
@@ -229,9 +296,15 @@ def precheck_upload(
                 )
         return warnings
 
+    if doc_format in _OLE2_FORMATS:
+        _check_ole2_document(raw_bytes, doc_format, has_vision)
+        return warnings
+
     if doc_format in _ZIP_CONTAINER_FORMATS:
         _validate_zip_container(raw_bytes)
-        if doc_format in _SHELL_SCAN_FORMATS:
+        if doc_format == DocumentFormat.XLSB:
+            _check_xlsb_container(raw_bytes)
+        elif doc_format in _SHELL_SCAN_FORMATS:
             _check_shell_scan_container(raw_bytes, doc_format, has_vision)
         return warnings
 

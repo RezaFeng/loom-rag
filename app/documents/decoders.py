@@ -35,6 +35,33 @@ _BIGTIFF_LE_SIGNATURE = b"II+\x00"
 _BIGTIFF_BE_SIGNATURE = b"MM\x00+"
 _GIF_SIGNATURES: tuple[bytes, ...] = (b"GIF87a", b"GIF89a")
 _ZIP_SIGNATURES: tuple[bytes, ...] = (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")
+_OLE2_SIGNATURE = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+
+_OLE2_ENDOFCHAIN = 0xFFFFFFFE
+_OLE2_FREESECT = 0xFFFFFFFF
+_OLE2_MAXREGSECT = 0xFFFFFFFA
+_OLE2_DIR_ENTRY_SIZE = 128
+_OLE2_MAX_SECTORS = 1_000_000
+
+_IMAGE_MIME_BY_EXT: dict[str, str] = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".tif": "image/tiff",
+    ".tiff": "image/tiff",
+    ".webp": "image/webp",
+    ".bmp": "image/bmp",
+}
+_BIFF_ERROR_MAP: dict[int, str] = {
+    0x00: "#NULL!",
+    0x07: "#DIV/0!",
+    0x0F: "#VALUE!",
+    0x17: "#REF!",
+    0x1D: "#NAME?",
+    0x24: "#NUM!",
+    0x2A: "#N/A",
+}
 
 _SCAN_PAGE_MARKERS: tuple[bytes, ...] = (
     b"---SCAN_PAGE---",
@@ -92,6 +119,10 @@ class DocumentFormat(StrEnum):
     TIFF = "tiff"
     GIF = "gif"
     PDF = "pdf"
+    DOC = "doc"
+    XLS = "xls"
+    PPT = "ppt"
+    XLSB = "xlsb"
     DOCX = "docx"
     XLSX = "xlsx"
     PPTX = "pptx"
@@ -117,7 +148,7 @@ class DecodedBlock:
 
 @dataclass(frozen=True)
 class DecodedPage:
-    """单页解码结果，包含正文层、不可见层与备注层。"""
+    """单页解码结果，包含正文层、不可见层、备注层与可选视觉页图像字节。"""
 
     page_no: int
     blocks: list[DecodedBlock] = field(default_factory=list)
@@ -127,6 +158,8 @@ class DecodedPage:
     is_scan_page: bool = False
     has_red_seal: bool = False
     visible_char_count: int = 0
+    image_bytes: bytes | None = None
+    image_mime_type: str = "image/png"
 
 
 @dataclass(frozen=True)
@@ -256,8 +289,75 @@ def count_tiff_pages(raw_bytes: bytes) -> int:
     return 1
 
 
+def _guess_image_mime(name: str = "", data: bytes | None = None) -> str:
+    """结合魔数与扩展名推断图像 MIME 类型。"""
+    if data:
+        if data.startswith(_PNG_SIGNATURE):
+            return "image/png"
+        if data.startswith(_JPEG_SIGNATURE):
+            return "image/jpeg"
+        if data.startswith(_GIF_SIGNATURES):
+            return "image/gif"
+        if data.startswith((_TIFF_LE_SIGNATURE, _TIFF_BE_SIGNATURE, _BIGTIFF_LE_SIGNATURE, _BIGTIFF_BE_SIGNATURE)):
+            return "image/tiff"
+        if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+            return "image/webp"
+        if data.startswith(b"BM"):
+            return "image/bmp"
+
+    lower = name.lower()
+    for ext, mime in _IMAGE_MIME_BY_EXT.items():
+        if lower.endswith(ext):
+            return mime
+    return "image/png"
+
+
+def _extract_embedded_images(blob: bytes) -> list[tuple[bytes, str]]:
+    """从二进制流中扫描并提取内嵌 PNG、JPEG 或 GIF 图像字节与 MIME 类型。"""
+    images: list[tuple[bytes, str]] = []
+    pos = 0
+    length = len(blob)
+
+    while pos < length:
+        candidates: list[tuple[int, str]] = []
+        png_pos = blob.find(_PNG_SIGNATURE, pos)
+        if png_pos != -1:
+            candidates.append((png_pos, "png"))
+        jpeg_pos = blob.find(_JPEG_SIGNATURE, pos)
+        if jpeg_pos != -1:
+            candidates.append((jpeg_pos, "jpeg"))
+        gif87_pos = blob.find(b"GIF87a", pos)
+        if gif87_pos != -1:
+            candidates.append((gif87_pos, "gif"))
+        gif89_pos = blob.find(b"GIF89a", pos)
+        if gif89_pos != -1:
+            candidates.append((gif89_pos, "gif"))
+
+        if not candidates:
+            break
+
+        start, kind = min(candidates, key=lambda item: item[0])
+        if kind == "png":
+            iend = blob.find(b"IEND", start + len(_PNG_SIGNATURE))
+            end = min(length, iend + 8) if iend != -1 else length
+            images.append((blob[start:end], "image/png"))
+            pos = max(end, start + len(_PNG_SIGNATURE))
+        elif kind == "jpeg":
+            eoi = blob.find(b"\xff\xd9", start + len(_JPEG_SIGNATURE))
+            end = min(length, eoi + 2) if eoi != -1 else length
+            images.append((blob[start:end], "image/jpeg"))
+            pos = max(end, start + len(_JPEG_SIGNATURE))
+        else:
+            trailer = blob.find(b"\x3b", start + 6)
+            end = min(length, trailer + 1) if trailer != -1 else length
+            images.append((blob[start:end], "image/gif"))
+            pos = max(end, start + 6)
+
+    return images
+
+
 def _detect_zip_container_format(raw_bytes: bytes) -> DocumentFormat:
-    """根据 ZIP 内部特征条目区分 DOCX、XLSX、PPTX、OFD 或普通 ZIP。"""
+    """根据 ZIP 内部特征条目区分 DOCX、XLSX、XLSB、PPTX、OFD 或普通 ZIP。"""
     try:
         with zipfile.ZipFile(io.BytesIO(raw_bytes)) as archive:
             names = {name.replace("\\", "/").lstrip("/") for name in archive.namelist()}
@@ -267,6 +367,8 @@ def _detect_zip_container_format(raw_bytes: bytes) -> DocumentFormat:
     lower_names = {name.lower() for name in names}
     if "word/document.xml" in lower_names:
         return DocumentFormat.DOCX
+    if "xl/workbook.bin" in lower_names:
+        return DocumentFormat.XLSB
     if "xl/workbook.xml" in lower_names:
         return DocumentFormat.XLSX
     if "ppt/presentation.xml" in lower_names:
@@ -276,12 +378,40 @@ def _detect_zip_container_format(raw_bytes: bytes) -> DocumentFormat:
     return DocumentFormat.ZIP
 
 
+def _detect_ole2_container_format(
+    raw_bytes: bytes,
+    filename: str = "",
+    mime_type: str = "",
+) -> DocumentFormat:
+    """检查 OLE2（MS-CFB）目录流以区分 DOC、XLS 与 PPT。"""
+    try:
+        streams = _parse_ole2_streams(raw_bytes)
+    except ValueError:
+        streams = {}
+
+    lower_streams = {name.lower() for name in streams}
+    if "worddocument" in lower_streams:
+        return DocumentFormat.DOC
+    if "workbook" in lower_streams or "book" in lower_streams:
+        return DocumentFormat.XLS
+    if "powerpoint document" in lower_streams:
+        return DocumentFormat.PPT
+
+    normalized_mime = mime_type.lower().strip()
+    lower_name = filename.lower().strip()
+    if normalized_mime in ("application/vnd.ms-excel", "application/msexcel") or lower_name.endswith(".xls"):
+        return DocumentFormat.XLS
+    if normalized_mime in ("application/vnd.ms-powerpoint", "application/mspowerpoint") or lower_name.endswith(".ppt"):
+        return DocumentFormat.PPT
+    return DocumentFormat.DOC
+
+
 def detect_document_format(
     filename: str,
     raw_bytes: bytes,
     mime_type: str = "",
 ) -> DocumentFormat:
-    """结合魔数签名、ZIP 容器内条目、MIME 类型与扩展名识别文档格式。
+    """结合魔数签名、OLE2/ZIP 容器内条目、MIME 类型与扩展名识别文档格式。
 
     Args:
         filename: 原始文件名（可为空）。
@@ -301,6 +431,8 @@ def detect_document_format(
         return DocumentFormat.GIF
     if b"%PDF-" in raw_bytes[:1024]:
         return DocumentFormat.PDF
+    if raw_bytes.startswith(_OLE2_SIGNATURE):
+        return _detect_ole2_container_format(raw_bytes, filename=filename, mime_type=mime_type)
     if raw_bytes.startswith(_ZIP_SIGNATURES):
         return _detect_zip_container_format(raw_bytes)
 
@@ -320,6 +452,15 @@ def detect_document_format(
 
     if normalized_mime == "application/pdf" or lower_name.endswith(".pdf"):
         return DocumentFormat.PDF
+
+    if normalized_mime == "application/msword" or lower_name.endswith(".doc"):
+        return DocumentFormat.DOC
+    if normalized_mime in ("application/vnd.ms-excel", "application/msexcel") or lower_name.endswith(".xls"):
+        return DocumentFormat.XLS
+    if normalized_mime in ("application/vnd.ms-powerpoint", "application/mspowerpoint") or lower_name.endswith(".ppt"):
+        return DocumentFormat.PPT
+    if normalized_mime == "application/vnd.ms-excel.sheet.binary.macroenabled.12" or lower_name.endswith(".xlsb"):
+        return DocumentFormat.XLSB
 
     if normalized_mime == "application/vnd.openxmlformats-officedocument.wordprocessingml.document" or lower_name.endswith(".docx"):
         return DocumentFormat.DOCX
@@ -1021,7 +1162,17 @@ def decode_docx(raw_bytes: bytes) -> DecodedDocument:
     """解析 DOCX 容器中的标题、段落、合并单元格表格及内嵌媒体计数。"""
     with zipfile.ZipFile(io.BytesIO(raw_bytes)) as archive:
         names = archive.namelist()
-        media_count = sum(1 for name in names if name.replace("\\", "/").lower().startswith("word/media/") and not name.endswith("/"))
+        media_entries = sorted(
+            (name for name in names if name.replace("\\", "/").lower().startswith("word/media/") and not name.endswith("/")),
+            key=_natural_sort_key,
+        )
+        media_count = len(media_entries)
+        primary_image_bytes: bytes | None = None
+        primary_image_mime = "image/png"
+        if media_entries:
+            primary_image_bytes = archive.read(media_entries[0])
+            primary_image_mime = _guess_image_mime(media_entries[0], primary_image_bytes)
+
         doc_entry = next((name for name in names if name.replace("\\", "/").lower() == "word/document.xml"), None)
         if doc_entry is None:
             return DecodedDocument(
@@ -1094,6 +1245,8 @@ def decode_docx(raw_bytes: bytes) -> DecodedDocument:
         raw_text=full_text,
         is_scan_page=visible_chars < 30 and media_count > 0,
         visible_char_count=visible_chars,
+        image_bytes=primary_image_bytes,
+        image_mime_type=primary_image_mime,
     )
     return DecodedDocument(
         doc_format=DocumentFormat.DOCX,
@@ -1451,12 +1604,44 @@ def _parse_pptx_table(tbl_elem: ET.Element) -> list[list[str]]:
     return rows
 
 
+def _find_pptx_slide_image_entry(
+    archive: zipfile.ZipFile,
+    lower_map: dict[str, str],
+    slide_entry: str,
+) -> str | None:
+    """查找与指定幻灯片关联的首张媒体图片条目路径。"""
+    slide_norm = slide_entry.replace("\\", "/").lstrip("/")
+    slide_basename = slide_norm.rsplit("/", 1)[-1]
+    rels_key = f"ppt/slides/_rels/{slide_basename}.rels".lower()
+    if rels_key not in lower_map:
+        return None
+    rels_root = _parse_xml_safe(archive.read(lower_map[rels_key]))
+    for rel in rels_root:
+        if _local_tag(rel.tag) != "Relationship":
+            continue
+        rel_type = rel.attrib.get("Type", "").lower()
+        target = rel.attrib.get("Target", "").replace("\\", "/")
+        if "image" in rel_type or "/media/" in target.lower():
+            clean_target = target.lstrip("./")
+            while clean_target.startswith("../"):
+                clean_target = clean_target[3:]
+            if not clean_target.lower().startswith("ppt/"):
+                clean_target = f"ppt/{clean_target}"
+            if clean_target.lower() in lower_map:
+                return lower_map[clean_target.lower()]
+    return None
+
+
 def decode_pptx(raw_bytes: bytes) -> DecodedDocument:
     """解析 PPTX 幻灯片正文、表格、``ContentLayer.NOTES`` 备注层及媒体计数。"""
     with zipfile.ZipFile(io.BytesIO(raw_bytes)) as archive:
         names = archive.namelist()
         lower_map = {name.replace("\\", "/").lstrip("/").lower(): name for name in names}
-        media_count = sum(1 for name in names if name.replace("\\", "/").lower().startswith("ppt/media/") and not name.endswith("/"))
+        media_entries = sorted(
+            (name for name in names if name.replace("\\", "/").lower().startswith("ppt/media/") and not name.endswith("/")),
+            key=_natural_sort_key,
+        )
+        media_count = len(media_entries)
         slides = _resolve_pptx_slides(archive, lower_map)
 
         pages: list[DecodedPage] = []
@@ -1522,6 +1707,12 @@ def decode_pptx(raw_bytes: bytes) -> DecodedDocument:
                     for note_text in notes_paras
                 )
 
+            slide_img_entry = _find_pptx_slide_image_entry(archive, lower_map, slide_entry)
+            if slide_img_entry is None and media_entries:
+                slide_img_entry = media_entries[page_no - 1] if page_no - 1 < len(media_entries) else media_entries[0]
+            slide_img_bytes = archive.read(slide_img_entry) if slide_img_entry is not None else None
+            slide_img_mime = _guess_image_mime(slide_img_entry or "", slide_img_bytes)
+
             page_body = "\n".join(page_text_parts)
             body_texts.append(page_body)
             visible_chars = _count_visible_chars(page_body)
@@ -1533,6 +1724,8 @@ def decode_pptx(raw_bytes: bytes) -> DecodedDocument:
                     raw_text=page_body,
                     is_scan_page=visible_chars == 0 and media_count > 0,
                     visible_char_count=visible_chars,
+                    image_bytes=slide_img_bytes,
+                    image_mime_type=slide_img_mime,
                 ),
             )
 
@@ -1597,7 +1790,11 @@ def decode_ofd(raw_bytes: bytes) -> DecodedDocument:
     with zipfile.ZipFile(io.BytesIO(raw_bytes)) as archive:
         names = archive.namelist()
         lower_map = {name.replace("\\", "/").lstrip("/").lower(): name for name in names}
-        media_count = sum(1 for name in names if not name.endswith("/") and any(name.lower().endswith(ext) for ext in _IMAGE_EXTENSIONS))
+        image_entries = sorted(
+            (name for name in names if not name.endswith("/") and any(name.lower().endswith(ext) for ext in _IMAGE_EXTENSIONS)),
+            key=_natural_sort_key,
+        )
+        media_count = len(image_entries)
         page_entries, has_signatures = _resolve_ofd_page_entries(archive, lower_map)
 
         pages: list[DecodedPage] = []
@@ -1620,6 +1817,13 @@ def decode_ofd(raw_bytes: bytes) -> DecodedDocument:
                 )
                 for line in text_lines
             ]
+            page_img_bytes: bytes | None = None
+            page_img_mime = "image/png"
+            if image_entries:
+                img_entry = image_entries[page_no - 1] if page_no - 1 < len(image_entries) else image_entries[0]
+                page_img_bytes = archive.read(img_entry)
+                page_img_mime = _guess_image_mime(img_entry, page_img_bytes)
+
             page_text = "\n".join(text_lines)
             body_texts.append(page_text)
             visible_chars = _count_visible_chars(page_text)
@@ -1631,6 +1835,8 @@ def decode_ofd(raw_bytes: bytes) -> DecodedDocument:
                     is_scan_page=visible_chars == 0 and media_count > 0,
                     has_red_seal=has_signatures,
                     visible_char_count=visible_chars,
+                    image_bytes=page_img_bytes,
+                    image_mime_type=page_img_mime,
                 ),
             )
 
@@ -1960,6 +2166,1376 @@ def decode_text_or_markdown(raw_bytes: bytes, doc_format: DocumentFormat) -> Dec
     )
 
 
+# ---------------------------------------------------------------------------
+# MS-CFB (OLE2) 容器与传统 Office (.doc / .xls / .ppt) / BIFF12 (.xlsb) 解码器
+# ---------------------------------------------------------------------------
+
+
+def _decode_legacy_ansi(raw: bytes, fallback_encoding: str = "cp1252") -> str:
+    """解码传统 Office 8 位 ANSI 字节流（优先识别 GB18030 中文，否则回退 CP1252）。"""
+    if not raw:
+        return ""
+    if all(byte < 0x80 for byte in raw):
+        return raw.decode("ascii")
+    try:
+        gb_text = raw.decode("gb18030")
+    except UnicodeDecodeError:
+        gb_text = ""
+    if gb_text and any(0x4E00 <= ord(ch) <= 0x9FFF or 0x3000 <= ord(ch) <= 0x303F or 0xFF00 <= ord(ch) <= 0xFFEF for ch in gb_text):
+        return gb_text
+    return raw.decode(fallback_encoding, errors="replace")
+
+
+def _format_excel_number(value: float) -> str:
+    """将 Excel 浮点数值格式化为无尾随零的字符串。"""
+    if value != value or abs(value) == float("inf"):
+        return ""
+    if value.is_integer() and abs(value) < 1e15:
+        return str(int(value))
+    return f"{value:.12g}"
+
+
+def _decode_rk_number(rk_val: int) -> str:
+    """解码 BIFF8 / BIFF12 32 位 RK 压缩数值。"""
+    div100 = bool(rk_val & 0x01)
+    is_int = bool(rk_val & 0x02)
+    if is_int:
+        signed_val = rk_val >> 2
+        if rk_val & 0x80000000:
+            signed_val -= 1 << 30
+        num = signed_val / 100.0 if div100 else float(signed_val)
+    else:
+        raw_double = struct.pack("<II", 0, rk_val & 0xFFFFFFFC)
+        num = struct.unpack("<d", raw_double)[0]
+        if div100:
+            num /= 100.0
+    return _format_excel_number(num)
+
+
+def _expand_merge_grid(
+    grid: dict[tuple[int, int], str],
+    merges: list[tuple[int, int, int, int]],
+) -> list[list[str]]:
+    """展开单元格网格与合并区域（横向复制表头值，纵向续行填充 ``^``）。"""
+    max_row = -1
+    max_col = -1
+    for r_idx, c_idx in grid:
+        max_row = max(max_row, r_idx)
+        max_col = max(max_col, c_idx)
+
+    for r1, r2, c1, c2 in merges:
+        if r2 < r1 or c2 < c1:
+            continue
+        anchor_val = grid.get((r1, c1), "")
+        max_row = max(max_row, r2)
+        max_col = max(max_col, c2)
+        for r in range(r1, r2 + 1):
+            for c in range(c1, c2 + 1):
+                if r == r1 and c == c1:
+                    continue
+                grid[(r, c)] = "^" if r > r1 else anchor_val
+
+    if max_row < 0 or max_col < 0:
+        return []
+
+    rows: list[list[str]] = []
+    for r in range(max_row + 1):
+        row = [grid.get((r, c), "") for c in range(max_col + 1)]
+        if any(cell.strip() for cell in row):
+            rows.append(row)
+    return rows
+
+
+def _parse_ole2_streams(raw_bytes: bytes) -> dict[str, bytes]:
+    """使用纯 Python 标准库解析 MS-CFB（OLE2）复合文档的所有命名流。
+
+    支持 v3（512 字节扇区）与 v4（4096 字节扇区）、DIFAT、FAT、MiniFAT 及目录项解析，
+    并对扇区越界、循环链和头部损坏执行严格防卫校验。
+
+    Args:
+        raw_bytes: OLE2 复合文档原始字节流。
+
+    Returns:
+        流名称到字节内容的映射字典。
+
+    Raises:
+        ValueError: 当 OLE2 头部、FAT、MiniFAT 或目录流损坏/越界/成环时抛出。
+    """
+    if len(raw_bytes) < 512 or not raw_bytes.startswith(_OLE2_SIGNATURE):
+        raise ValueError("非法的 OLE2 CFBF 文件头或长度不足 512 字节")
+
+    major_version = struct.unpack_from("<H", raw_bytes, 0x1A)[0]
+    byte_order = struct.unpack_from("<H", raw_bytes, 0x1C)[0]
+    if byte_order != 0xFFFE:
+        raise ValueError(f"非法的 OLE2 字节序标记: {byte_order:#x}")
+
+    sector_shift = struct.unpack_from("<H", raw_bytes, 0x1E)[0]
+    mini_sector_shift = struct.unpack_from("<H", raw_bytes, 0x20)[0]
+    if sector_shift not in (9, 12):
+        raise ValueError(f"不支持的 OLE2 扇区位移: {sector_shift}")
+    if mini_sector_shift < 1 or mini_sector_shift >= sector_shift:
+        raise ValueError(f"非法的 OLE2 Mini 扇区位移: {mini_sector_shift}")
+
+    sector_size = 1 << sector_shift
+    mini_sector_size = 1 << mini_sector_shift
+    if len(raw_bytes) < sector_size:
+        raise ValueError("OLE2 文件长度不足一个完整扇区")
+
+    num_fat_sectors = struct.unpack_from("<I", raw_bytes, 0x2C)[0]
+    first_dir_sector = struct.unpack_from("<I", raw_bytes, 0x30)[0]
+    mini_stream_cutoff = struct.unpack_from("<I", raw_bytes, 0x38)[0]
+    first_minifat_sector = struct.unpack_from("<I", raw_bytes, 0x3C)[0]
+    num_minifat_sectors = struct.unpack_from("<I", raw_bytes, 0x40)[0]
+    first_difat_sector = struct.unpack_from("<I", raw_bytes, 0x44)[0]
+    num_difat_sectors = struct.unpack_from("<I", raw_bytes, 0x48)[0]
+
+    total_file_sectors = (len(raw_bytes) - sector_size) // sector_size
+    if total_file_sectors <= 0 or num_fat_sectors == 0 or num_fat_sectors > total_file_sectors:
+        raise ValueError("OLE2 扇区数量或 FAT 扇区计数异常")
+
+    def _read_sector(sid: int) -> bytes:
+        offset = (sid + 1) * sector_size
+        if sid < 0 or offset < sector_size or offset + sector_size > len(raw_bytes):
+            raise ValueError(f"OLE2 扇区 {sid} 偏移越界")
+        return raw_bytes[offset : offset + sector_size]
+
+    difat_entries: list[int] = list(struct.unpack_from("<109I", raw_bytes, 0x4C))
+    difat_sid = first_difat_sector
+    visited_difat: set[int] = set()
+    entries_per_sector = sector_size // 4
+    for _ in range(num_difat_sectors):
+        if difat_sid in (_OLE2_ENDOFCHAIN, _OLE2_FREESECT):
+            break
+        if difat_sid > _OLE2_MAXREGSECT or difat_sid in visited_difat:
+            raise ValueError("OLE2 DIFAT 链存在非法索引或循环引用")
+        visited_difat.add(difat_sid)
+        sec_vals = struct.unpack(f"<{entries_per_sector}I", _read_sector(difat_sid))
+        difat_entries.extend(sec_vals[:-1])
+        difat_sid = sec_vals[-1]
+
+    fat_sector_ids = [sid for sid in difat_entries if sid <= _OLE2_MAXREGSECT][:num_fat_sectors]
+    if len(fat_sector_ids) < num_fat_sectors:
+        raise ValueError("OLE2 DIFAT 提供的 FAT 扇区数量不足")
+
+    fat: list[int] = []
+    for fat_sid in fat_sector_ids:
+        fat.extend(struct.unpack(f"<{entries_per_sector}I", _read_sector(fat_sid)))
+
+    def _read_fat_chain(start_sid: int, expected_size: int | None = None) -> bytes:
+        if start_sid in (_OLE2_ENDOFCHAIN, _OLE2_FREESECT):
+            if expected_size is not None and expected_size > 0:
+                raise ValueError("OLE2 非空流起始扇区无效")
+            return b""
+        sid = start_sid
+        visited: set[int] = set()
+        chunks: list[bytes] = []
+        max_steps = min(len(fat) + 1, _OLE2_MAX_SECTORS)
+        while sid != _OLE2_ENDOFCHAIN:
+            if sid > _OLE2_MAXREGSECT or sid >= len(fat):
+                raise ValueError(f"OLE2 FAT 链包含非法扇区号: {sid}")
+            if sid in visited or len(visited) >= max_steps:
+                raise ValueError(f"OLE2 FAT 链检测到循环引用: {sid}")
+            visited.add(sid)
+            chunks.append(_read_sector(sid))
+            if expected_size is not None and len(chunks) * sector_size >= expected_size:
+                break
+            sid = fat[sid]
+        joined = b"".join(chunks)
+        if expected_size is not None:
+            if len(joined) < expected_size:
+                raise ValueError("OLE2 流扇区数据长度小于目录声明大小")
+            return joined[:expected_size]
+        return joined
+
+    dir_bytes = _read_fat_chain(first_dir_sector)
+    if len(dir_bytes) < _OLE2_DIR_ENTRY_SIZE:
+        raise ValueError("OLE2 目录流为空或已损坏")
+
+    root_entry: tuple[int, int] | None = None
+    stream_entries: list[tuple[str, int, int]] = []
+    for offset in range(0, len(dir_bytes) - _OLE2_DIR_ENTRY_SIZE + 1, _OLE2_DIR_ENTRY_SIZE):
+        entry = dir_bytes[offset : offset + _OLE2_DIR_ENTRY_SIZE]
+        obj_type = entry[0x42]
+        if obj_type == 0:
+            continue
+        name_len = struct.unpack_from("<H", entry, 0x40)[0]
+        if name_len > 64:
+            raise ValueError(f"OLE2 目录项名称长度非法: {name_len}")
+        raw_name = entry[: max(0, name_len - 2)]
+        name = raw_name.decode("utf-16-le", errors="replace").rstrip("\x00")
+        start_sector = struct.unpack_from("<I", entry, 0x74)[0]
+        stream_size = struct.unpack_from("<Q", entry, 0x78)[0] if major_version >= 4 else struct.unpack_from("<I", entry, 0x78)[0]
+
+        if obj_type == 5 and root_entry is None:
+            root_entry = (start_sector, stream_size)
+        elif obj_type == 2 and name:
+            stream_entries.append((name, start_sector, stream_size))
+
+    if root_entry is None:
+        raise ValueError("OLE2 复合文档缺少 Root Entry")
+
+    minifat: list[int] = []
+    if first_minifat_sector not in (_OLE2_ENDOFCHAIN, _OLE2_FREESECT) and num_minifat_sectors > 0:
+        minifat_bytes = _read_fat_chain(first_minifat_sector, expected_size=num_minifat_sectors * sector_size)
+        minifat = list(struct.unpack(f"<{len(minifat_bytes) // 4}I", minifat_bytes))
+
+    root_start, root_size = root_entry
+    mini_stream = _read_fat_chain(root_start, expected_size=root_size) if root_size > 0 and root_start not in (_OLE2_ENDOFCHAIN, _OLE2_FREESECT) else b""
+
+    def _read_minifat_chain(start_sid: int, expected_size: int) -> bytes:
+        if expected_size == 0:
+            return b""
+        if start_sid in (_OLE2_ENDOFCHAIN, _OLE2_FREESECT):
+            raise ValueError("OLE2 Mini 流起始扇区无效")
+        sid = start_sid
+        visited: set[int] = set()
+        chunks: list[bytes] = []
+        while sid != _OLE2_ENDOFCHAIN:
+            if sid > _OLE2_MAXREGSECT or sid >= len(minifat):
+                raise ValueError(f"OLE2 MiniFAT 索引非法: {sid}")
+            if sid in visited:
+                raise ValueError(f"OLE2 MiniFAT 链检测到循环引用: {sid}")
+            visited.add(sid)
+            m_off = sid * mini_sector_size
+            if m_off + mini_sector_size > len(mini_stream):
+                raise ValueError(f"OLE2 Mini 流扇区 {sid} 越界")
+            chunks.append(mini_stream[m_off : m_off + mini_sector_size])
+            if len(chunks) * mini_sector_size >= expected_size:
+                break
+            sid = minifat[sid]
+        joined = b"".join(chunks)
+        if len(joined) < expected_size:
+            raise ValueError("OLE2 Mini 流长度小于声明大小")
+        return joined[:expected_size]
+
+    streams: dict[str, bytes] = {}
+    for name, start_sector, stream_size in stream_entries:
+        if stream_size == 0:
+            streams[name] = b""
+        elif stream_size < mini_stream_cutoff and mini_stream and minifat:
+            streams[name] = _read_minifat_chain(start_sector, stream_size)
+        else:
+            streams[name] = _read_fat_chain(start_sector, expected_size=stream_size)
+
+    return streams
+
+
+def _lookup_stream_ci(streams: dict[str, bytes], *candidates: str) -> bytes | None:
+    """按大小写无关名称依次查找 OLE2 流。"""
+    lower_map = {key.lower(): val for key, val in streams.items()}
+    for name in candidates:
+        found = lower_map.get(name.lower())
+        if found is not None:
+            return found
+    return None
+
+
+# ---------------------------------------------------------------------------
+# 传统 Word (.doc) 解码器
+# ---------------------------------------------------------------------------
+
+
+def _extract_doc_text_from_clx(word_doc: bytes, clx: bytes) -> str:
+    """解析 MS-DOC ``Clx`` 中的 ``Pcdt``（0x02）Piece Table 并拼接压缩 ANSI 与 UTF-16LE 文本段。"""
+    pos = 0
+    clx_len = len(clx)
+    while pos < clx_len:
+        clxt = clx[pos]
+        pos += 1
+        if clxt == 0x01:
+            if pos + 2 > clx_len:
+                break
+            cb_grpprl = struct.unpack_from("<H", clx, pos)[0]
+            pos += 2 + cb_grpprl
+            continue
+        if clxt == 0x02:
+            if pos + 4 > clx_len:
+                break
+            lcb = struct.unpack_from("<I", clx, pos)[0]
+            pos += 4
+            if lcb < 4 or pos + lcb > clx_len:
+                break
+            plc_pcd = clx[pos : pos + lcb]
+            piece_count = (lcb - 4) // 12
+            if piece_count <= 0:
+                return ""
+            cps = struct.unpack_from(f"<{piece_count + 1}I", plc_pcd, 0)
+            pcd_base = (piece_count + 1) * 4
+            fragments: list[str] = []
+            for idx in range(piece_count):
+                cp_start = cps[idx]
+                cp_end = cps[idx + 1]
+                if cp_end <= cp_start:
+                    continue
+                char_count = cp_end - cp_start
+                fc_compressed = struct.unpack_from("<I", plc_pcd, pcd_base + idx * 8 + 2)[0]
+                is_compressed = bool(fc_compressed & 0x40000000)
+                raw_fc = fc_compressed & 0x3FFFFFFF
+                if is_compressed:
+                    byte_offset = raw_fc // 2
+                    byte_end = min(len(word_doc), byte_offset + char_count)
+                    if byte_offset < byte_end:
+                        fragments.append(_decode_legacy_ansi(word_doc[byte_offset:byte_end]))
+                else:
+                    byte_offset = raw_fc
+                    byte_end = min(len(word_doc), byte_offset + char_count * 2)
+                    if byte_offset < byte_end:
+                        raw_slice = word_doc[byte_offset:byte_end]
+                        if len(raw_slice) % 2 == 1:
+                            raw_slice = raw_slice[:-1]
+                        fragments.append(raw_slice.decode("utf-16-le", errors="replace"))
+            return "".join(fragments)
+        break
+    return ""
+
+
+def _strip_doc_field_codes(text: str) -> str:
+    r"""剥离 MS-DOC 域指令（\x13..\x14 显示值 \x15），仅保留可见显示文本。"""
+    out: list[str] = []
+    depth = 0
+    in_instruction = False
+    for ch in text:
+        code = ord(ch)
+        if code == 0x13:
+            depth += 1
+            in_instruction = True
+        elif code == 0x14:
+            if depth > 0:
+                in_instruction = False
+        elif code == 0x15:
+            if depth > 0:
+                depth -= 1
+                in_instruction = depth > 0
+        elif not in_instruction:
+            out.append(ch)
+    return "".join(out)
+
+
+def _clean_doc_segment(text: str) -> str:
+    """清理 Word 二进制文本片段中的非打印控制符。"""
+    cleaned_chars: list[str] = []
+    for ch in text:
+        code = ord(ch)
+        if ch in ("\t", "\n"):
+            cleaned_chars.append(ch)
+        elif code in (0x0B, 0x0C):
+            cleaned_chars.append("\n")
+        elif code >= 0x20:
+            cleaned_chars.append(ch)
+    return " ".join("".join(cleaned_chars).split())
+
+
+def _parse_doc_blocks(raw_text: str) -> list[DecodedBlock]:
+    r"""将 MS-DOC 提取文本拆分为段落块与基于 ``\x07`` 标记的表格块。"""
+    text = _strip_doc_field_codes(raw_text)
+    blocks: list[DecodedBlock] = []
+    table_rows: list[list[str]] = []
+    current_row: list[str] = []
+    buf: list[str] = []
+    last_was_cell_end = False
+
+    def _flush_table() -> None:
+        nonlocal table_rows
+        if table_rows:
+            table_text = "\n".join(" | ".join(row) for row in table_rows)
+            blocks.append(
+                DecodedBlock(
+                    kind="table",
+                    text=table_text,
+                    table_rows=table_rows,
+                    layer=ContentLayer.BODY,
+                ),
+            )
+            table_rows = []
+
+    for ch in text:
+        if ch == "\x07":
+            cell_text = _clean_doc_segment("".join(buf))
+            buf.clear()
+            if last_was_cell_end and not cell_text:
+                if current_row and any(cell for cell in current_row):
+                    table_rows.append(current_row)
+                current_row = []
+                last_was_cell_end = False
+            else:
+                current_row.append(cell_text)
+                last_was_cell_end = True
+        elif ch in ("\r", "\n"):
+            segment = _clean_doc_segment("".join(buf))
+            buf.clear()
+            if current_row:
+                if segment:
+                    current_row.append(segment)
+                if any(cell for cell in current_row):
+                    table_rows.append(current_row)
+                current_row = []
+            elif segment:
+                _flush_table()
+                blocks.append(
+                    DecodedBlock(
+                        kind="paragraph",
+                        text=segment,
+                        layer=ContentLayer.BODY,
+                    ),
+                )
+            last_was_cell_end = False
+        else:
+            buf.append(ch)
+            if ch not in (" ", "\t"):
+                last_was_cell_end = False
+
+    tail = _clean_doc_segment("".join(buf))
+    if current_row:
+        if tail:
+            current_row.append(tail)
+        if any(cell for cell in current_row):
+            table_rows.append(current_row)
+        _flush_table()
+    else:
+        _flush_table()
+        if tail:
+            blocks.append(
+                DecodedBlock(
+                    kind="paragraph",
+                    text=tail,
+                    layer=ContentLayer.BODY,
+                ),
+            )
+
+    return blocks
+
+
+def decode_doc(raw_bytes: bytes) -> DecodedDocument:
+    """解析传统 Word 二进制 ``.doc``（MS-DOC），提取正文、表格、加密状态与内嵌图像。"""
+    streams = _parse_ole2_streams(raw_bytes)
+    word_doc = _lookup_stream_ci(streams, "WordDocument")
+    if word_doc is None or len(word_doc) < 32:
+        raise ValueError("DOC 文档缺少有效的 WordDocument 流或 FIB 头部")
+
+    flags = struct.unpack_from("<H", word_doc, 0x0A)[0]
+    is_encrypted = bool(flags & 0x0100)
+    if is_encrypted:
+        return DecodedDocument(
+            doc_format=DocumentFormat.DOC,
+            pages=[],
+            full_text="",
+            is_encrypted=True,
+            page_count=0,
+        )
+
+    use_1table = bool(flags & 0x0200)
+    table_stream = _lookup_stream_ci(streams, "1Table" if use_1table else "0Table")
+    if table_stream is None:
+        table_stream = _lookup_stream_ci(streams, "0Table" if use_1table else "1Table")
+
+    ccp_text = 0
+    fc_clx = 0
+    lcb_clx = 0
+    fib_end = 32
+    if len(word_doc) >= 34:
+        csw = struct.unpack_from("<H", word_doc, 0x20)[0]
+        pos = 0x22 + csw * 2
+        if pos + 2 <= len(word_doc):
+            cslw = struct.unpack_from("<H", word_doc, pos)[0]
+            lw_start = pos + 2
+            if cslw >= 4 and lw_start + 16 <= len(word_doc):
+                ccp_text = struct.unpack_from("<I", word_doc, lw_start + 12)[0]
+            pos = lw_start + cslw * 4
+            if pos + 2 <= len(word_doc):
+                cb_rg_fc_lcb = struct.unpack_from("<H", word_doc, pos)[0]
+                fc_lcb_start = pos + 2
+                fib_end = min(len(word_doc), fc_lcb_start + cb_rg_fc_lcb * 8)
+                clx_pair_offset = fc_lcb_start + 33 * 8
+                if cb_rg_fc_lcb > 33 and clx_pair_offset + 8 <= len(word_doc):
+                    fc_clx, lcb_clx = struct.unpack_from("<II", word_doc, clx_pair_offset)
+
+    extracted_text = ""
+    if table_stream is not None and lcb_clx > 0 and fc_clx + lcb_clx <= len(table_stream):
+        extracted_text = _extract_doc_text_from_clx(word_doc, table_stream[fc_clx : fc_clx + lcb_clx])
+        if ccp_text > 0 and len(extracted_text) > ccp_text:
+            extracted_text = extracted_text[:ccp_text]
+
+    if not extracted_text and ccp_text > 0:
+        fc_min = struct.unpack_from("<I", word_doc, 0x18)[0]
+        text_start = fc_min if 0 < fc_min < len(word_doc) else min(fib_end, len(word_doc))
+        raw_slice = word_doc[text_start : min(len(word_doc), text_start + ccp_text)]
+        extracted_text = _decode_legacy_ansi(raw_slice)
+
+    blocks = _parse_doc_blocks(extracted_text)
+    full_text = "\n".join(block.text for block in blocks if block.text.strip())
+    visible_chars = _count_visible_chars(full_text)
+
+    images: list[tuple[bytes, str]] = []
+    for stream_name in ("Pictures", "Data"):
+        stream_data = _lookup_stream_ci(streams, stream_name)
+        if not stream_data:
+            continue
+        found_imgs = _extract_embedded_images(stream_data)
+        if found_imgs:
+            images.extend(found_imgs)
+        elif stream_name == "Pictures":
+            images.append((stream_data, _guess_image_mime("", stream_data)))
+
+    media_count = len(images)
+    primary_img_bytes = images[0][0] if images else None
+    primary_img_mime = images[0][1] if images else "image/png"
+
+    page = DecodedPage(
+        page_no=1,
+        blocks=blocks,
+        raw_text=full_text,
+        is_scan_page=visible_chars < 30 and media_count > 0,
+        visible_char_count=visible_chars,
+        image_bytes=primary_img_bytes,
+        image_mime_type=primary_img_mime,
+    )
+    return DecodedDocument(
+        doc_format=DocumentFormat.DOC,
+        pages=[page],
+        full_text=full_text,
+        media_count=media_count,
+        is_encrypted=False,
+        page_count=1,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 传统 Excel BIFF8 (.xls) 解码器
+# ---------------------------------------------------------------------------
+
+
+def _biff8_codepage_to_encoding(codepage: int) -> str:
+    """将 BIFF8 CODEPAGE 编号映射为 Python 编码名。"""
+    if codepage == 65001:
+        return "utf-8"
+    if codepage in (936, 54936):
+        return "gb18030"
+    if codepage == 950:
+        return "big5"
+    if codepage == 932:
+        return "cp932"
+    if codepage == 949:
+        return "cp949"
+    return "cp1252"
+
+
+def _read_biff8_xl_string(
+    payload: bytes,
+    offset: int,
+    *,
+    short_len: bool = False,
+    encoding: str = "cp1252",
+) -> tuple[str, int]:
+    """解析 BIFF8 ``XLUnicodeString`` 或 ``ShortXLUnicodeString``。"""
+    if short_len:
+        if offset + 2 > len(payload):
+            return "", len(payload)
+        cch = payload[offset]
+        flags = payload[offset + 1]
+        pos = offset + 2
+    else:
+        if offset + 3 > len(payload):
+            return "", len(payload)
+        cch = struct.unpack_from("<H", payload, offset)[0]
+        flags = payload[offset + 2]
+        pos = offset + 3
+
+    high_byte = bool(flags & 0x01)
+    ext_st = bool(flags & 0x04)
+    rich_st = bool(flags & 0x08)
+
+    c_run = 0
+    if rich_st and pos + 2 <= len(payload):
+        c_run = struct.unpack_from("<H", payload, pos)[0]
+        pos += 2
+    cb_ext = 0
+    if ext_st and pos + 4 <= len(payload):
+        cb_ext = struct.unpack_from("<I", payload, pos)[0]
+        pos += 4
+
+    byte_len = cch * 2 if high_byte else cch
+    end_pos = min(len(payload), pos + byte_len)
+    raw_chars = payload[pos:end_pos]
+    text = raw_chars.decode("utf-16-le", errors="replace") if high_byte else _decode_legacy_ansi(raw_chars, fallback_encoding=encoding)
+    next_pos = min(len(payload), end_pos + c_run * 4 + cb_ext)
+    return text, next_pos
+
+
+def _parse_biff8_sst(chunks: list[bytes], encoding: str = "cp1252") -> list[str]:
+    """解析 BIFF8 ``SST``（0x00FC）及其后续 ``CONTINUE``（0x003C）跨记录共享字符串表。"""
+    if not chunks or len(chunks[0]) < 8:
+        return []
+
+    chunk_idx = 0
+    pos = 8
+    unique_count = struct.unpack_from("<I", chunks[0], 4)[0]
+
+    def _ensure_bytes(needed: int) -> bool:
+        nonlocal chunk_idx, pos
+        while chunk_idx < len(chunks) and pos >= len(chunks[chunk_idx]):
+            chunk_idx += 1
+            pos = 0
+        return chunk_idx < len(chunks) and pos + needed <= len(chunks[chunk_idx])
+
+    def _read_raw(count: int) -> bytes:
+        nonlocal chunk_idx, pos
+        out = bytearray()
+        remaining = count
+        while remaining > 0 and chunk_idx < len(chunks):
+            avail = len(chunks[chunk_idx]) - pos
+            if avail <= 0:
+                chunk_idx += 1
+                pos = 0
+                continue
+            take = min(remaining, avail)
+            out.extend(chunks[chunk_idx][pos : pos + take])
+            pos += take
+            remaining -= take
+        return bytes(out)
+
+    strings: list[str] = []
+    for _ in range(unique_count):
+        if not _ensure_bytes(3):
+            break
+        cch = struct.unpack_from("<H", chunks[chunk_idx], pos)[0]
+        flags = chunks[chunk_idx][pos + 2]
+        pos += 3
+
+        high_byte = bool(flags & 0x01)
+        ext_st = bool(flags & 0x04)
+        rich_st = bool(flags & 0x08)
+
+        c_run = struct.unpack("<H", _read_raw(2))[0] if rich_st else 0
+        cb_ext = struct.unpack("<I", _read_raw(4))[0] if ext_st else 0
+
+        remaining_chars = cch
+        parts: list[str] = []
+        while remaining_chars > 0 and chunk_idx < len(chunks):
+            avail = len(chunks[chunk_idx]) - pos
+            if avail <= 0:
+                chunk_idx += 1
+                pos = 0
+                if chunk_idx >= len(chunks) or not chunks[chunk_idx]:
+                    break
+                grbit = chunks[chunk_idx][0]
+                high_byte = bool(grbit & 0x01)
+                pos = 1
+                avail = len(chunks[chunk_idx]) - pos
+            if avail <= 0:
+                continue
+            if high_byte:
+                can_chars = min(remaining_chars, avail // 2)
+                if can_chars == 0:
+                    chunk_idx += 1
+                    pos = 0
+                    continue
+                raw_slice = chunks[chunk_idx][pos : pos + can_chars * 2]
+                parts.append(raw_slice.decode("utf-16-le", errors="replace"))
+                pos += can_chars * 2
+                remaining_chars -= can_chars
+            else:
+                can_chars = min(remaining_chars, avail)
+                raw_slice = chunks[chunk_idx][pos : pos + can_chars]
+                parts.append(_decode_legacy_ansi(raw_slice, fallback_encoding=encoding))
+                pos += can_chars
+                remaining_chars -= can_chars
+
+        if c_run > 0:
+            _read_raw(c_run * 4)
+        if cb_ext > 0:
+            _read_raw(cb_ext)
+
+        strings.append("".join(parts))
+
+    return strings
+
+
+def _iter_biff8_records(stream: bytes, start_offset: int = 0) -> list[tuple[int, bytes]]:
+    """从指定偏移读取一段 BIFF8 子流（从 BOF 到对应 EOF）。"""
+    records: list[tuple[int, bytes]] = []
+    pos = start_offset
+    length = len(stream)
+    bof_depth = 0
+
+    while pos + 4 <= length:
+        rec_id, rec_len = struct.unpack_from("<HH", stream, pos)
+        pos += 4
+        if pos + rec_len > length:
+            raise ValueError(f"XLS BIFF8 记录 {rec_id:#06x} 长度越界")
+        payload = stream[pos : pos + rec_len]
+        pos += rec_len
+        records.append((rec_id, payload))
+
+        if rec_id == 0x0809:
+            bof_depth += 1
+        elif rec_id == 0x000A:
+            bof_depth -= 1
+            if bof_depth <= 0:
+                break
+
+    return records
+
+
+def _parse_biff8_worksheet(
+    stream: bytes,
+    start_offset: int,
+    shared_strings: list[str],
+    encoding: str,
+) -> list[list[str]]:
+    """解析单个 BIFF8 工作表子流为展开合并单元格后的二维表格行。"""
+    records = _iter_biff8_records(stream, start_offset=start_offset)
+    grid: dict[tuple[int, int], str] = {}
+    merges: list[tuple[int, int, int, int]] = []
+    pending_formula_cell: tuple[int, int] | None = None
+
+    for rec_id, payload in records:
+        if rec_id == 0x0207 and pending_formula_cell is not None:
+            text, _ = _read_biff8_xl_string(payload, 0, short_len=False, encoding=encoding)
+            cleaned = " ".join(text.split())
+            if cleaned:
+                grid[pending_formula_cell] = cleaned
+            pending_formula_cell = None
+            continue
+
+        pending_formula_cell = None
+
+        if rec_id == 0x00FD and len(payload) >= 10:
+            row, col, _, sst_idx = struct.unpack_from("<HHHI", payload, 0)
+            if 0 <= sst_idx < len(shared_strings):
+                cleaned = " ".join(shared_strings[sst_idx].split())
+                if cleaned:
+                    grid[(row, col)] = cleaned
+        elif rec_id in (0x0204, 0x00D6) and len(payload) >= 8:
+            row, col, _ = struct.unpack_from("<HHH", payload, 0)
+            text, _ = _read_biff8_xl_string(payload, 6, short_len=False, encoding=encoding)
+            cleaned = " ".join(text.split())
+            if cleaned:
+                grid[(row, col)] = cleaned
+        elif rec_id == 0x0203 and len(payload) >= 14:
+            row, col, _, num_val = struct.unpack_from("<HHHd", payload, 0)
+            formatted = _format_excel_number(num_val)
+            if formatted:
+                grid[(row, col)] = formatted
+        elif rec_id == 0x027E and len(payload) >= 10:
+            row, col, _, rk_val = struct.unpack_from("<HHHI", payload, 0)
+            formatted = _decode_rk_number(rk_val)
+            if formatted:
+                grid[(row, col)] = formatted
+        elif rec_id == 0x00BD and len(payload) >= 12:
+            row, col_first = struct.unpack_from("<HH", payload, 0)
+            col_last = struct.unpack_from("<H", payload, len(payload) - 2)[0]
+            offset = 4
+            for col in range(col_first, col_last + 1):
+                if offset + 6 > len(payload) - 2:
+                    break
+                _, rk_val = struct.unpack_from("<HI", payload, offset)
+                formatted = _decode_rk_number(rk_val)
+                if formatted:
+                    grid[(row, col)] = formatted
+                offset += 6
+        elif rec_id == 0x0006 and len(payload) >= 14:
+            row, col, _ = struct.unpack_from("<HHH", payload, 0)
+            if payload[12:14] == b"\xff\xff":
+                kind_byte = payload[6]
+                if kind_byte == 0x00:
+                    pending_formula_cell = (row, col)
+                elif kind_byte == 0x01:
+                    grid[(row, col)] = "TRUE" if payload[8] else "FALSE"
+                elif kind_byte == 0x02:
+                    grid[(row, col)] = _BIFF_ERROR_MAP.get(payload[8], "#ERROR!")
+            else:
+                num_val = struct.unpack_from("<d", payload, 6)[0]
+                formatted = _format_excel_number(num_val)
+                if formatted:
+                    grid[(row, col)] = formatted
+        elif rec_id == 0x0205 and len(payload) >= 8:
+            row, col, _, val, is_err = struct.unpack_from("<HHHBB", payload, 0)
+            grid[(row, col)] = _BIFF_ERROR_MAP.get(val, "#ERROR!") if is_err else ("TRUE" if val else "FALSE")
+        elif rec_id == 0x00E5 and len(payload) >= 2:
+            merge_count = struct.unpack_from("<H", payload, 0)[0]
+            for idx in range(merge_count):
+                m_off = 2 + idx * 8
+                if m_off + 8 > len(payload):
+                    break
+                r1, r2, c1, c2 = struct.unpack_from("<HHHH", payload, m_off)
+                merges.append((r1, r2, c1, c2))
+
+    return _expand_merge_grid(grid, merges)
+
+
+def decode_xls(raw_bytes: bytes) -> DecodedDocument:
+    """解析传统 Excel BIFF8 ``.xls`` 工作簿，支持加密检测、SST+CONTINUE、单元格数值与合并区域。"""
+    streams = _parse_ole2_streams(raw_bytes)
+    workbook = _lookup_stream_ci(streams, "Workbook", "Book")
+    if workbook is None or len(workbook) < 8:
+        raise ValueError("XLS 文档缺少有效的 Workbook/Book 流")
+
+    global_records = _iter_biff8_records(workbook, start_offset=0)
+    if not global_records:
+        raise ValueError("XLS Workbook 流不包含有效的 BIFF 记录")
+
+    encoding = "cp1252"
+    sheets: list[tuple[str, int]] = []
+    sst_chunks: list[bytes] = []
+    collecting_sst = False
+
+    for rec_id, payload in global_records:
+        if rec_id == 0x002F:
+            return DecodedDocument(
+                doc_format=DocumentFormat.XLS,
+                pages=[],
+                full_text="",
+                is_encrypted=True,
+                page_count=0,
+            )
+
+        if rec_id == 0x00FC:
+            sst_chunks = [payload]
+            collecting_sst = True
+            continue
+        if rec_id == 0x003C and collecting_sst:
+            sst_chunks.append(payload)
+            continue
+        collecting_sst = False
+
+        if rec_id == 0x0042 and len(payload) >= 2:
+            codepage = struct.unpack_from("<H", payload, 0)[0]
+            encoding = _biff8_codepage_to_encoding(codepage)
+        elif rec_id == 0x0085 and len(payload) >= 8:
+            bof_offset = struct.unpack_from("<I", payload, 0)[0]
+            sheet_type = payload[5]
+            if sheet_type == 0 and bof_offset < len(workbook):
+                sheet_name, _ = _read_biff8_xl_string(payload, 6, short_len=True, encoding=encoding)
+                sheets.append((sheet_name or f"Sheet{len(sheets) + 1}", bof_offset))
+
+    shared_strings = _parse_biff8_sst(sst_chunks, encoding=encoding)
+    pages: list[DecodedPage] = []
+    all_texts: list[str] = []
+
+    for page_no, (sheet_name, bof_offset) in enumerate(sheets, start=1):
+        table_rows = _parse_biff8_worksheet(workbook, bof_offset, shared_strings, encoding)
+        blocks: list[DecodedBlock] = []
+        page_text_parts: list[str] = []
+
+        if sheet_name:
+            blocks.append(
+                DecodedBlock(
+                    kind="heading",
+                    title=sheet_name,
+                    text=sheet_name,
+                    level=2,
+                    layer=ContentLayer.BODY,
+                ),
+            )
+            page_text_parts.append(sheet_name)
+
+        if table_rows:
+            table_text = "\n".join(" | ".join(row) for row in table_rows)
+            blocks.append(
+                DecodedBlock(
+                    kind="table",
+                    title=sheet_name,
+                    text=table_text,
+                    table_rows=table_rows,
+                    layer=ContentLayer.BODY,
+                ),
+            )
+            page_text_parts.append(table_text)
+
+        page_text = "\n".join(page_text_parts)
+        all_texts.append(page_text)
+        pages.append(
+            DecodedPage(
+                page_no=page_no,
+                blocks=blocks,
+                raw_text=page_text,
+                is_scan_page=False,
+                visible_char_count=_count_visible_chars(page_text),
+            ),
+        )
+
+    return DecodedDocument(
+        doc_format=DocumentFormat.XLS,
+        pages=pages,
+        full_text="\n".join(text for text in all_texts if text),
+        is_encrypted=False,
+        page_count=len(pages),
+    )
+
+
+# ---------------------------------------------------------------------------
+# 传统 PowerPoint (.ppt) 解码器
+# ---------------------------------------------------------------------------
+
+
+def _decode_ppt_text_atom(rec_type: int, payload: bytes) -> list[str]:
+    """解码 PowerPoint ``TextCharsAtom``（0x0FA0）或 ``TextBytesAtom``（0x0FA8）文本行。"""
+    if not payload:
+        return []
+    if rec_type == 0x0FA0:
+        trimmed = payload[:-1] if len(payload) % 2 == 1 else payload
+        text = trimmed.decode("utf-16-le", errors="replace")
+    else:
+        text = _decode_legacy_ansi(payload)
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n").replace("\x0b", "\n")
+    return [line.strip() for line in normalized.splitlines() if line.strip()]
+
+
+def _collect_ppt_text_atoms(data: bytes, start: int, end: int) -> list[str]:
+    """递归遍历 PowerPoint 容器区间，按顺序收集全部文本原子内容。"""
+    lines: list[str] = []
+    pos = start
+    while pos + 8 <= end:
+        ver_inst, rec_type, rec_len = struct.unpack_from("<HHI", data, pos)
+        payload_start = pos + 8
+        payload_end = payload_start + rec_len
+        if payload_end > end:
+            raise ValueError(f"PPT 记录 {rec_type:#06x} 长度越界")
+        rec_ver = ver_inst & 0x000F
+        if rec_type in (0x0FA0, 0x0FA8):
+            lines.extend(_decode_ppt_text_atom(rec_type, data[payload_start:payload_end]))
+        elif rec_ver == 0x0F:
+            lines.extend(_collect_ppt_text_atoms(data, payload_start, payload_end))
+        pos = payload_end
+    return lines
+
+
+def _extract_ppt_notes_slide_ref(data: bytes, start: int, end: int) -> int | None:
+    """从 ``NotesContainer``（0x03F0）中的 ``NotesAtom``（0x03F1）读取关联的 ``slideIdRef``。"""
+    pos = start
+    while pos + 8 <= end:
+        _, rec_type, rec_len = struct.unpack_from("<HHI", data, pos)
+        payload_start = pos + 8
+        payload_end = payload_start + rec_len
+        if payload_end > end:
+            break
+        if rec_type == 0x03F1 and rec_len >= 4:
+            return int(struct.unpack_from("<I", data, payload_start)[0])
+        pos = payload_end
+    return None
+
+
+def decode_ppt(raw_bytes: bytes) -> DecodedDocument:
+    """解析传统 PowerPoint ``.ppt`` 二进制演示文稿，提取幻灯片正文、备注层与内嵌图像。"""
+    streams = _parse_ole2_streams(raw_bytes)
+    ppt_stream = _lookup_stream_ci(streams, "PowerPoint Document")
+    if ppt_stream is None or len(ppt_stream) < 8:
+        raise ValueError("PPT 文档缺少有效的 PowerPoint Document 流")
+
+    if _lookup_stream_ci(streams, "EncryptedSummary") is not None:
+        return DecodedDocument(
+            doc_format=DocumentFormat.PPT,
+            pages=[],
+            full_text="",
+            is_encrypted=True,
+            page_count=0,
+        )
+
+    slide_container_entries: list[tuple[int | None, list[str]]] = []
+    slwt_slide_entries: list[tuple[int | None, list[str]]] = []
+    slwt_notes_entries: list[tuple[int | None, list[str]]] = []
+    notes_container_entries: list[tuple[int | None, list[str]]] = []
+    is_encrypted = False
+
+    def _walk_records(start: int, end: int) -> None:
+        nonlocal is_encrypted
+        pos = start
+        while pos + 8 <= end:
+            ver_inst, rec_type, rec_len = struct.unpack_from("<HHI", ppt_stream, pos)
+            payload_start = pos + 8
+            payload_end = payload_start + rec_len
+            if payload_end > end:
+                raise ValueError(f"PPT 记录 {rec_type:#06x} 长度越界")
+            rec_ver = ver_inst & 0x000F
+            rec_inst = (ver_inst >> 4) & 0x0FFF
+
+            if rec_type == 0x2F14:
+                is_encrypted = True
+                return
+            if rec_type == 0x03EE:
+                slide_lines = _collect_ppt_text_atoms(ppt_stream, payload_start, payload_end)
+                slide_container_entries.append((None, slide_lines))
+            elif rec_type == 0x03F0:
+                slide_id_ref = _extract_ppt_notes_slide_ref(ppt_stream, payload_start, payload_end)
+                note_lines = _collect_ppt_text_atoms(ppt_stream, payload_start, payload_end)
+                notes_container_entries.append((slide_id_ref, note_lines))
+            elif rec_type == 0x0FF0:
+                target_list = slwt_notes_entries if rec_inst == 2 else (slwt_slide_entries if rec_inst != 0 else None)
+                if target_list is not None:
+                    cur_slide_id: int | None = None
+                    cur_lines: list[str] = []
+                    has_persist = False
+                    sub_pos = payload_start
+                    while sub_pos + 8 <= payload_end:
+                        _, sub_type, sub_len = struct.unpack_from("<HHI", ppt_stream, sub_pos)
+                        sub_p_start = sub_pos + 8
+                        sub_p_end = sub_p_start + sub_len
+                        if sub_p_end > payload_end:
+                            raise ValueError(f"PPT SlideListWithText 子记录 {sub_type:#06x} 越界")
+                        if sub_type == 0x03F3:
+                            if has_persist:
+                                target_list.append((cur_slide_id, cur_lines))
+                            has_persist = True
+                            cur_slide_id = int(struct.unpack_from("<I", ppt_stream, sub_p_start + 12)[0]) if sub_len >= 16 else None
+                            cur_lines = []
+                        elif sub_type in (0x0FA0, 0x0FA8):
+                            cur_lines.extend(_decode_ppt_text_atom(sub_type, ppt_stream[sub_p_start:sub_p_end]))
+                        sub_pos = sub_p_end
+                    if has_persist or cur_lines:
+                        target_list.append((cur_slide_id, cur_lines))
+            elif rec_ver == 0x0F:
+                _walk_records(payload_start, payload_end)
+                if is_encrypted:
+                    return
+
+            pos = payload_end
+
+    _walk_records(0, len(ppt_stream))
+
+    if is_encrypted:
+        return DecodedDocument(
+            doc_format=DocumentFormat.PPT,
+            pages=[],
+            full_text="",
+            is_encrypted=True,
+            page_count=0,
+        )
+
+    pictures_stream = _lookup_stream_ci(streams, "Pictures")
+    images: list[tuple[bytes, str]] = []
+    if pictures_stream:
+        found_imgs = _extract_embedded_images(pictures_stream)
+        if found_imgs:
+            images.extend(found_imgs)
+        else:
+            images.append((pictures_stream, _guess_image_mime("", pictures_stream)))
+    media_count = len(images)
+
+    # 合并 SlideListWithText 与 SlideContainer（优先保留 slideId 并按顺序去重文本）
+    merged_slides: list[tuple[int | None, list[str]]] = []
+    max_slides = max(len(slwt_slide_entries), len(slide_container_entries))
+    for idx in range(max_slides):
+        slide_id = slwt_slide_entries[idx][0] if idx < len(slwt_slide_entries) else None
+        combined: list[str] = []
+        seen_lines: set[str] = set()
+        if idx < len(slwt_slide_entries):
+            for line in slwt_slide_entries[idx][1]:
+                if line not in seen_lines:
+                    combined.append(line)
+                    seen_lines.add(line)
+        if idx < len(slide_container_entries):
+            for line in slide_container_entries[idx][1]:
+                if line not in seen_lines:
+                    combined.append(line)
+                    seen_lines.add(line)
+        merged_slides.append((slide_id, combined))
+
+    if not merged_slides and (notes_container_entries or slwt_notes_entries or media_count > 0):
+        merged_slides.append((None, []))
+
+    notes_by_slide_id: dict[int, list[str]] = {}
+    positional_notes: list[list[str]] = []
+    source_notes = notes_container_entries if notes_container_entries else slwt_notes_entries
+    for slide_ref, note_lines in source_notes:
+        if not note_lines:
+            continue
+        if slide_ref is not None and slide_ref > 0:
+            notes_by_slide_id.setdefault(slide_ref, []).extend(note_lines)
+        positional_notes.append(note_lines)
+
+    pages: list[DecodedPage] = []
+    body_texts: list[str] = []
+
+    for idx, (slide_id, slide_lines) in enumerate(merged_slides):
+        page_no = idx + 1
+        blocks: list[DecodedBlock] = []
+        for line_idx, line in enumerate(slide_lines):
+            if line_idx == 0:
+                blocks.append(
+                    DecodedBlock(
+                        kind="heading",
+                        title=line,
+                        text=line,
+                        level=2,
+                        layer=ContentLayer.BODY,
+                    ),
+                )
+            else:
+                blocks.append(
+                    DecodedBlock(
+                        kind="paragraph",
+                        text=line,
+                        layer=ContentLayer.BODY,
+                    ),
+                )
+
+        matched_notes: list[str] = []
+        if slide_id is not None and slide_id in notes_by_slide_id:
+            matched_notes = notes_by_slide_id[slide_id]
+        elif idx < len(positional_notes):
+            matched_notes = positional_notes[idx]
+
+        notes_blocks = [
+            DecodedBlock(
+                kind="notes",
+                title=f"第{page_no}页备注",
+                text=note_text,
+                layer=ContentLayer.NOTES,
+            )
+            for note_text in matched_notes
+        ]
+
+        page_img_bytes: bytes | None = None
+        page_img_mime = "image/png"
+        if images:
+            img_item = images[idx] if idx < len(images) else images[0]
+            page_img_bytes, page_img_mime = img_item
+
+        page_body = "\n".join(slide_lines)
+        body_texts.append(page_body)
+        visible_chars = _count_visible_chars(page_body)
+        pages.append(
+            DecodedPage(
+                page_no=page_no,
+                blocks=blocks,
+                notes_blocks=notes_blocks,
+                raw_text=page_body,
+                is_scan_page=visible_chars == 0 and media_count > 0,
+                visible_char_count=visible_chars,
+                image_bytes=page_img_bytes,
+                image_mime_type=page_img_mime,
+            ),
+        )
+
+    full_text = "\n".join(text for text in body_texts if text)
+    return DecodedDocument(
+        doc_format=DocumentFormat.PPT,
+        pages=pages,
+        full_text=full_text,
+        media_count=media_count,
+        is_encrypted=False,
+        page_count=len(pages),
+    )
+
+
+# ---------------------------------------------------------------------------
+# 二进制 Excel BIFF12 (.xlsb) 解码器
+# ---------------------------------------------------------------------------
+
+
+def _read_biff12_varint(data: bytes, pos: int, max_bytes: int) -> tuple[int, int]:
+    """读取 BIFF12 变长 7 位编码整数（用于记录 ID 与记录长度）。"""
+    value = 0
+    shift = 0
+    for idx in range(max_bytes):
+        if pos >= len(data):
+            raise ValueError("XLSB BIFF12 变长整数提前截断")
+        byte = data[pos]
+        pos += 1
+        value |= (byte & 0x7F) << shift
+        if (byte & 0x80) == 0:
+            return value, pos
+        shift += 7
+        if idx == max_bytes - 1:
+            raise ValueError("XLSB BIFF12 变长整数超过最大字节数")
+    raise ValueError("XLSB BIFF12 变长整数解析失败")
+
+
+def _iter_biff12_records(data: bytes) -> list[tuple[int, bytes]]:
+    """遍历 BIFF12 流中的全部变长记录，返回 ``(record_id, payload)`` 列表。"""
+    records: list[tuple[int, bytes]] = []
+    pos = 0
+    length = len(data)
+    while pos < length:
+        rec_id, pos = _read_biff12_varint(data, pos, max_bytes=2)
+        rec_len, pos = _read_biff12_varint(data, pos, max_bytes=4)
+        if pos + rec_len > length:
+            raise ValueError(f"XLSB BIFF12 记录 {rec_id:#06x} 长度 {rec_len} 超出流边界")
+        records.append((rec_id, data[pos : pos + rec_len]))
+        pos += rec_len
+    return records
+
+
+def _read_biff12_wide_string(payload: bytes, offset: int) -> tuple[str, int]:
+    """解析 BIFF12 ``XLWideString``（4 字节字符数 + UTF-16LE）。"""
+    if offset + 4 > len(payload):
+        raise ValueError("XLSB XLWideString 长度头越界")
+    cch = struct.unpack_from("<I", payload, offset)[0]
+    start = offset + 4
+    end = start + cch * 2
+    if end > len(payload):
+        raise ValueError("XLSB XLWideString 内容超出记录长度")
+    return payload[start:end].decode("utf-16-le", errors="replace"), end
+
+
+def _parse_xlsb_shared_strings(archive: zipfile.ZipFile, lower_map: dict[str, str]) -> list[str]:
+    """解析 ``xl/sharedStrings.bin`` 中的 ``BrtSSTItem``（0x0013）共享字符串表。"""
+    entry = lower_map.get("xl/sharedstrings.bin")
+    if entry is None:
+        return []
+    strings: list[str] = []
+    for rec_id, payload in _iter_biff12_records(archive.read(entry)):
+        if rec_id == 0x0013 and len(payload) >= 5:
+            text, _ = _read_biff12_wide_string(payload, 1)
+            strings.append(text)
+    return strings
+
+
+def _resolve_xlsb_sheets(archive: zipfile.ZipFile, lower_map: dict[str, str]) -> list[tuple[str, str]]:
+    """解析 ``xl/workbook.bin`` 中的 ``BrtBundleSh``（0x009C）与关系表以获取有序工作表路径。"""
+    wb_entry = lower_map.get("xl/workbook.bin")
+    if wb_entry is None:
+        raise ValueError("XLSB 工作簿缺少 xl/workbook.bin")
+
+    rel_targets: dict[str, str] = {}
+    rels_entry = lower_map.get("xl/_rels/workbook.bin.rels")
+    if rels_entry is not None:
+        rels_root = _parse_xml_safe(archive.read(rels_entry))
+        for rel in rels_root:
+            if _local_tag(rel.tag) != "Relationship":
+                continue
+            rel_id = rel.attrib.get("Id", "")
+            target = rel.attrib.get("Target", "").replace("\\", "/").lstrip("/")
+            if rel_id and target:
+                if not target.lower().startswith("xl/"):
+                    target = f"xl/{target}"
+                rel_targets[rel_id] = target
+
+    sheets: list[tuple[str, str]] = []
+    sheet_idx = 0
+    for rec_id, payload in _iter_biff12_records(archive.read(wb_entry)):
+        if rec_id != 0x009C or len(payload) < 16:
+            continue
+        sheet_idx += 1
+        rel_id, next_pos = _read_biff12_wide_string(payload, 8)
+        sheet_name, _ = _read_biff12_wide_string(payload, next_pos)
+        target_path = rel_targets.get(rel_id)
+        if target_path and target_path.lower() in lower_map:
+            sheets.append((sheet_name or f"Sheet{sheet_idx}", lower_map[target_path.lower()]))
+        else:
+            fallback_key = f"xl/worksheets/sheet{sheet_idx}.bin"
+            if fallback_key in lower_map:
+                sheets.append((sheet_name or f"Sheet{sheet_idx}", lower_map[fallback_key]))
+
+    if sheets:
+        return sheets
+
+    fallback_entries = sorted(
+        (name for key, name in lower_map.items() if key.startswith("xl/worksheets/sheet") and key.endswith(".bin")),
+        key=_natural_sort_key,
+    )
+    return [(f"Sheet{idx}", entry) for idx, entry in enumerate(fallback_entries, start=1)]
+
+
+def _parse_xlsb_worksheet(sheet_bytes: bytes, shared_strings: list[str]) -> list[list[str]]:
+    """解析单个 XLSB BIFF12 工作表记录流并展开 ``BrtMergeCell``（0x00B0）。"""
+    grid: dict[tuple[int, int], str] = {}
+    merges: list[tuple[int, int, int, int]] = []
+    current_row = -1
+
+    for rec_id, payload in _iter_biff12_records(sheet_bytes):
+        if rec_id == 0x0000 and len(payload) >= 4:
+            current_row = struct.unpack_from("<I", payload, 0)[0]
+        elif rec_id == 0x0001:
+            continue
+        elif rec_id == 0x0002 and len(payload) >= 12 and current_row >= 0:
+            col = struct.unpack_from("<I", payload, 0)[0]
+            rk_val = struct.unpack_from("<I", payload, 8)[0]
+            formatted = _decode_rk_number(rk_val)
+            if formatted:
+                grid[(current_row, col)] = formatted
+        elif rec_id == 0x0003 and len(payload) >= 9 and current_row >= 0:
+            col = struct.unpack_from("<I", payload, 0)[0]
+            grid[(current_row, col)] = _BIFF_ERROR_MAP.get(payload[8], "#ERROR!")
+        elif rec_id == 0x0004 and len(payload) >= 9 and current_row >= 0:
+            col = struct.unpack_from("<I", payload, 0)[0]
+            grid[(current_row, col)] = "TRUE" if payload[8] else "FALSE"
+        elif rec_id in (0x0005, 0x0009) and len(payload) >= 16 and current_row >= 0:
+            col = struct.unpack_from("<I", payload, 0)[0]
+            num_val = struct.unpack_from("<d", payload, 8)[0]
+            formatted = _format_excel_number(num_val)
+            if formatted:
+                grid[(current_row, col)] = formatted
+        elif rec_id in (0x0006, 0x0008) and len(payload) >= 12 and current_row >= 0:
+            col = struct.unpack_from("<I", payload, 0)[0]
+            text, _ = _read_biff12_wide_string(payload, 8)
+            cleaned = " ".join(text.split())
+            if cleaned:
+                grid[(current_row, col)] = cleaned
+        elif rec_id == 0x0007 and len(payload) >= 12 and current_row >= 0:
+            col = struct.unpack_from("<I", payload, 0)[0]
+            isst = struct.unpack_from("<I", payload, 8)[0]
+            if 0 <= isst < len(shared_strings):
+                cleaned = " ".join(shared_strings[isst].split())
+                if cleaned:
+                    grid[(current_row, col)] = cleaned
+        elif rec_id == 0x00B0 and len(payload) >= 16:
+            r1, r2, c1, c2 = struct.unpack_from("<IIII", payload, 0)
+            merges.append((r1, r2, c1, c2))
+
+    return _expand_merge_grid(grid, merges)
+
+
+def decode_xlsb(raw_bytes: bytes) -> DecodedDocument:
+    """解析二进制 Excel BIFF12 ``.xlsb`` 工作簿为结构化工作表表格。"""
+    with zipfile.ZipFile(io.BytesIO(raw_bytes)) as archive:
+        lower_map = {name.replace("\\", "/").lstrip("/").lower(): name for name in archive.namelist()}
+        shared_strings = _parse_xlsb_shared_strings(archive, lower_map)
+        sheets = _resolve_xlsb_sheets(archive, lower_map)
+
+        pages: list[DecodedPage] = []
+        all_texts: list[str] = []
+
+        for page_no, (sheet_name, entry_name) in enumerate(sheets, start=1):
+            table_rows = _parse_xlsb_worksheet(archive.read(entry_name), shared_strings)
+            blocks: list[DecodedBlock] = []
+            page_text_parts: list[str] = []
+
+            if sheet_name:
+                blocks.append(
+                    DecodedBlock(
+                        kind="heading",
+                        title=sheet_name,
+                        text=sheet_name,
+                        level=2,
+                        layer=ContentLayer.BODY,
+                    ),
+                )
+                page_text_parts.append(sheet_name)
+
+            if table_rows:
+                table_text = "\n".join(" | ".join(row) for row in table_rows)
+                blocks.append(
+                    DecodedBlock(
+                        kind="table",
+                        title=sheet_name,
+                        text=table_text,
+                        table_rows=table_rows,
+                        layer=ContentLayer.BODY,
+                    ),
+                )
+                page_text_parts.append(table_text)
+
+            page_text = "\n".join(page_text_parts)
+            all_texts.append(page_text)
+            pages.append(
+                DecodedPage(
+                    page_no=page_no,
+                    blocks=blocks,
+                    raw_text=page_text,
+                    is_scan_page=False,
+                    visible_char_count=_count_visible_chars(page_text),
+                ),
+            )
+
+    return DecodedDocument(
+        doc_format=DocumentFormat.XLSB,
+        pages=pages,
+        full_text="\n".join(text for text in all_texts if text),
+        page_count=len(pages),
+    )
+
+
 def decode_document(
     filename: str,
     raw_bytes: bytes,
@@ -1979,6 +3555,14 @@ def decode_document(
 
     if doc_format == DocumentFormat.PDF:
         return decode_pdf(raw_bytes)
+    if doc_format == DocumentFormat.DOC:
+        return decode_doc(raw_bytes)
+    if doc_format == DocumentFormat.XLS:
+        return decode_xls(raw_bytes)
+    if doc_format == DocumentFormat.PPT:
+        return decode_ppt(raw_bytes)
+    if doc_format == DocumentFormat.XLSB:
+        return decode_xlsb(raw_bytes)
     if doc_format == DocumentFormat.DOCX:
         return decode_docx(raw_bytes)
     if doc_format == DocumentFormat.XLSX:
@@ -1993,6 +3577,7 @@ def decode_document(
         return decode_csv(raw_bytes)
     if doc_format in (DocumentFormat.PNG, DocumentFormat.JPEG, DocumentFormat.TIFF, DocumentFormat.GIF):
         page_count = count_tiff_pages(raw_bytes) if doc_format == DocumentFormat.TIFF else 1
+        img_mime = _guess_image_mime(filename, raw_bytes)
         pages = [
             DecodedPage(
                 page_no=idx,
@@ -2000,6 +3585,8 @@ def decode_document(
                 raw_text="",
                 is_scan_page=True,
                 visible_char_count=0,
+                image_bytes=raw_bytes,
+                image_mime_type=img_mime,
             )
             for idx in range(1, page_count + 1)
         ]
@@ -2024,14 +3611,18 @@ __all__ = [
     "convert_embedded_html_tables",
     "count_tiff_pages",
     "decode_csv",
+    "decode_doc",
     "decode_document",
     "decode_docx",
     "decode_html",
     "decode_ofd",
     "decode_pdf",
+    "decode_ppt",
     "decode_pptx",
     "decode_text_bytes",
     "decode_text_or_markdown",
+    "decode_xls",
+    "decode_xlsb",
     "decode_xlsx",
     "detect_document_format",
     "parse_html_table_to_rows",

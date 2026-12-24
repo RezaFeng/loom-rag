@@ -15,6 +15,7 @@ from app.core.config import BaseConfig, get_config
 from app.db import session as db_session
 from app.integrations.opensearch import OpenSearchGateway
 from app.integrations.storage import RustFSClient
+from app.integrations.vision_spi import VisionProviderRegistry
 from app.retrieval.index_backend import HybridChunkIndexStore
 from app.services.document_service import execute_claimed_ingest_run
 from app.services.fencing_service import reconcile_stale_documents
@@ -39,11 +40,15 @@ async def _execute_ingest_job(
     worker_id: str | None = None,
     storage_client: RustFSClient | None = None,
     opensearch_gateway: OpenSearchGateway | None = None,
+    vision_registry: VisionProviderRegistry | None = None,
     settings: BaseConfig | None = None,
     store: HybridChunkIndexStore | None = None,
 ) -> dict[str, Any]:
     """按仅传 ID 契约完整执行已认领的文档入库流水线与发件箱派发。"""
     resolved_worker_id = worker_id or f"celery-worker-{os.getpid()}"
+    cfg = settings or get_config()
+    storage = storage_client if storage_client is not None else RustFSClient.from_settings(cfg)
+    active_vision = vision_registry if vision_registry is not None else VisionProviderRegistry.from_settings(cfg, storage=storage)
     async with db_session.AsyncSessionLocal() as db:
         result = await execute_claimed_ingest_run(
             db,
@@ -52,9 +57,10 @@ async def _execute_ingest_job(
             doc_uid=doc_uid,
             run_uid=run_uid,
             worker_id=resolved_worker_id,
-            storage_client=storage_client,
+            storage_client=storage,
             opensearch_gateway=opensearch_gateway,
-            settings=settings,
+            vision_registry=active_vision,
+            settings=cfg,
             store=store,
         )
         if result is None:

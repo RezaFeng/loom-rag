@@ -64,6 +64,8 @@ async def dify_retrieval(
             custom_code=40301,
         )
 
+    opensearch_gateway = getattr(request.app.state, "opensearch_gateway", None)
+    settings = getattr(request.app.state, "settings", None)
     result = await execute_retrieval(
         db,
         tenant_id=scope.tenant_id,
@@ -73,6 +75,8 @@ async def dify_retrieval(
         top_k=payload.retrieval_setting.top_k,
         include_abolished=False,
         allow_historical=scope.allow_historical,
+        opensearch_gateway=opensearch_gateway,
+        settings=settings,
     )
 
     score_threshold = float(payload.retrieval_setting.score_threshold)

@@ -7,11 +7,17 @@
 from collections.abc import Callable
 from typing import Any
 
+from app.integrations.opensearch import OpenSearchGateway
 from app.pipelines.contracts import QueryPlan, RecallHit
 from app.pipelines.registry import OperatorRegistry, OperatorSpec, global_operator_registry
 from app.retrieval.citations import pack_dual_citations
 from app.retrieval.fusion_dpp import fuse_adaptive_dbsf, fuse_rrf, rerank_cholesky_dpp
 from app.retrieval.index_backend import HybridChunkIndexStore, chunk_index_store
+from app.retrieval.opensearch_recall import (
+    search_opensearch_anchor,
+    search_opensearch_bm25,
+    search_opensearch_dense,
+)
 from app.retrieval.query_ops import analyze_query, route_query_intent
 
 _BUILTIN_OPERATOR_SPECS: tuple[OperatorSpec, ...] = (
@@ -203,11 +209,13 @@ def _normalize_ranked_lists(node_input: Any) -> list[list[RecallHit]]:
 
 def build_retrieve_handlers(
     store: HybridChunkIndexStore | None = None,
+    opensearch_gateway: OpenSearchGateway | None = None,
 ) -> dict[str, Callable[..., Any]]:
     """构造在线检索流水线全部内置算子的可执行处理函数映射表。
 
     Args:
         store: 混合检索引擎实例；为空时默认使用全局单例 ``chunk_index_store``。
+        opensearch_gateway: 可选 OpenSearch 异步网关；提供时多路召回直连 OpenSearch 读路径。
 
     Returns:
         ``op_id`` 到处理函数 ``(node_input, params, context) -> Any`` 的映射字典。
@@ -242,12 +250,21 @@ def build_retrieve_handlers(
         context["_query_plan"] = node_input
         return node_input
 
-    def _handle_recall_bm25(
+    async def _handle_recall_bm25(
         node_input: QueryPlan,
         params: dict[str, Any],
         context: dict[str, Any],
     ) -> list[RecallHit]:
         limit = int(params.get("limit", 60))
+        if opensearch_gateway is not None:
+            return await search_opensearch_bm25(
+                opensearch_gateway,
+                tenant_id=str(context["tenant_id"]),
+                kb_id=str(context["kb_id"]),
+                query_plan=node_input,
+                limit=limit,
+                tag_filters=context.get("tag_filters"),
+            )
         return active_store.search_bm25(
             tenant_id=str(context["tenant_id"]),
             kb_id=str(context["kb_id"]),
@@ -256,12 +273,22 @@ def build_retrieve_handlers(
             tag_filters=context.get("tag_filters"),
         )
 
-    def _handle_recall_dense(
+    async def _handle_recall_dense(
         node_input: QueryPlan,
         params: dict[str, Any],
         context: dict[str, Any],
     ) -> list[RecallHit]:
         limit = int(params.get("limit", 60))
+        if opensearch_gateway is not None:
+            return await search_opensearch_dense(
+                opensearch_gateway,
+                tenant_id=str(context["tenant_id"]),
+                kb_id=str(context["kb_id"]),
+                query_plan=node_input,
+                limit=limit,
+                tag_filters=context.get("tag_filters"),
+                query_vector=context.get("query_vector"),
+            )
         return active_store.search_dense(
             tenant_id=str(context["tenant_id"]),
             kb_id=str(context["kb_id"]),
@@ -270,12 +297,21 @@ def build_retrieve_handlers(
             tag_filters=context.get("tag_filters"),
         )
 
-    def _handle_recall_anchor(
+    async def _handle_recall_anchor(
         node_input: QueryPlan,
         params: dict[str, Any],
         context: dict[str, Any],
     ) -> list[RecallHit]:
         limit = int(params.get("limit", 20))
+        if opensearch_gateway is not None:
+            return await search_opensearch_anchor(
+                opensearch_gateway,
+                tenant_id=str(context["tenant_id"]),
+                kb_id=str(context["kb_id"]),
+                query_plan=node_input,
+                limit=limit,
+                tag_filters=context.get("tag_filters"),
+            )
         return active_store.search_anchor(
             tenant_id=str(context["tenant_id"]),
             kb_id=str(context["kb_id"]),

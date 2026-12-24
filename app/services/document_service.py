@@ -8,9 +8,8 @@ import asyncio
 import base64
 import binascii
 import hashlib
-import io
+import html
 import json
-import zipfile
 from collections.abc import Callable
 from dataclasses import asdict
 from datetime import date
@@ -38,10 +37,18 @@ from app.core.enums import (
     TagDimension,
 )
 from app.documents.chunker import chunk_unified_dom
-from app.documents.dom_builder import build_unified_dom
+from app.documents.docpack import DocPackRangeReader, build_indexed_zip64_docpack
+from app.documents.dom_builder import build_unified_dom_windowed
 from app.documents.precheck import precheck_upload, spec_diff_veto
+from app.documents.window_runner import (
+    PageVisionResolver,
+    VisionResolvedPage,
+    WindowBudgetConfig,
+    WindowCheckpointSink,
+)
 from app.integrations.opensearch import OpenSearchGateway
 from app.integrations.storage import RustFSClient
+from app.integrations.vision_spi import VisionProviderRegistry
 from app.models.base import shanghai_now
 from app.models.document import KbDocBuild, KbDocChunk, KbDocTree, KbDocument, KbIngestRun
 from app.models.lineage import KbDocReference, KbPendingLineageTombstone
@@ -49,7 +56,7 @@ from app.models.outbox import KbOutboxEvent
 from app.models.release import KbRelease
 from app.models.taxonomy import KbCanonicalTag
 from app.pipelines.compiler import compile_pipeline
-from app.pipelines.contracts import ChunkRecord, SourceRef, UnifiedDOM
+from app.pipelines.contracts import ChunkRecord, DOMNode, SourceRef, UnifiedDOM
 from app.pipelines.executor import execute_pipeline
 from app.pipelines.templates import DEFAULT_PDF_INGEST_PIPELINE, DEFAULT_TEXT_INGEST_PIPELINE
 from app.retrieval.index_backend import HybridChunkIndexStore, chunk_index_store
@@ -474,43 +481,54 @@ def _dispatch_ingest_async(
     )
 
 
-def _build_docpack_zip_bytes(
-    *,
-    manifest: dict[str, Any],
-    dom_payload: dict[str, Any],
-    chunks_payload: list[dict[str, Any]],
-) -> bytes:
-    """打包包含 manifest.json、dom.json 与 chunks.json 的 Indexed ZIP64 归档包。"""
-    dom_bytes = json.dumps(dom_payload, ensure_ascii=False, indent=2).encode("utf-8")
-    chunks_bytes = json.dumps(chunks_payload, ensure_ascii=False, indent=2).encode("utf-8")
+def _render_table_html(node: DOMNode) -> bytes:
+    """将 DOM 表格节点渲染为 UTF-8 HTML 表格片段字节流。"""
+    rows = node.table_rows or []
+    parts: list[str] = ["<table>"]
+    if node.title:
+        parts.append(f"<caption>{html.escape(node.title)}</caption>")
+    for row_idx, row in enumerate(rows):
+        tag = "th" if row_idx == 0 else "td"
+        cells = "".join(f"<{tag}>{html.escape(str(cell))}</{tag}>" for cell in row)
+        parts.append(f"<tr>{cells}</tr>")
+    parts.append("</table>")
+    return "\n".join(parts).encode("utf-8")
 
-    indexed_manifest = {
-        **manifest,
-        "schema_version": "docpack/v1",
-        "files": {
-            "dom.json": {
-                "size_bytes": len(dom_bytes),
-                "sha256": hashlib.sha256(dom_bytes).hexdigest(),
-            },
-            "chunks.json": {
-                "size_bytes": len(chunks_bytes),
-                "sha256": hashlib.sha256(chunks_bytes).hexdigest(),
-            },
-        },
-    }
-    manifest_bytes = json.dumps(indexed_manifest, ensure_ascii=False, indent=2).encode("utf-8")
 
-    buffer = io.BytesIO()
-    with zipfile.ZipFile(
-        buffer,
-        mode="w",
-        compression=zipfile.ZIP_DEFLATED,
-        allowZip64=True,
-    ) as archive:
-        archive.writestr("manifest.json", manifest_bytes)
-        archive.writestr("dom.json", dom_bytes)
-        archive.writestr("chunks.json", chunks_bytes)
-    return buffer.getvalue()
+def _collect_table_html_entries(dom: UnifiedDOM) -> dict[str, bytes]:
+    """遍历 UnifiedDOM 收集全部表格节点并渲染为 tables/{node_id}.html 附加条目。"""
+    entries: dict[str, bytes] = {}
+
+    def _walk(nodes: list[DOMNode]) -> None:
+        for node in nodes:
+            if node.kind == "table" and node.table_rows:
+                entries[f"tables/{node.node_id}.html"] = _render_table_html(node)
+            if node.children:
+                _walk(node.children)
+
+    _walk(dom.root_nodes)
+    return entries
+
+
+def _normalize_vision_tables(raw_tables: list[Any]) -> list[list[list[str]]]:
+    """将视觉提供方返回的表格字典或二维行列表规范化为标准单元格行集合。"""
+    normalized: list[list[list[str]]] = []
+    for item in raw_tables:
+        if isinstance(item, dict):
+            rows_acc: list[list[str]] = []
+            headers = item.get("headers")
+            if isinstance(headers, list) and headers:
+                rows_acc.append([str(cell) for cell in headers])
+            raw_rows = item.get("rows")
+            if isinstance(raw_rows, list):
+                rows_acc.extend([str(cell) for cell in row] for row in raw_rows if isinstance(row, list))
+            if rows_acc:
+                normalized.append(rows_acc)
+        elif isinstance(item, list):
+            rows_acc = [[str(cell) for cell in row] for row in item if isinstance(row, list)]
+            if rows_acc:
+                normalized.append(rows_acc)
+    return normalized
 
 
 def _resolve_ingest_pipeline_definition(
@@ -552,6 +570,9 @@ def _build_ingest_handlers(
     build_uid: str,
     vision_policy: str,
     caller_tags: list[str] | None,
+    vision_resolver: PageVisionResolver | None = None,
+    window_budget: WindowBudgetConfig | None = None,
+    on_window_checkpoint: WindowCheckpointSink | None = None,
 ) -> dict[str, Callable[..., Any]]:
     """构造版本化入库流水线算子执行句柄映射表。"""
 
@@ -595,11 +616,13 @@ def _build_ingest_handlers(
     ) -> UnifiedDOM:
         del params, context
         source = node_input["source"] if isinstance(node_input, dict) and isinstance(node_input.get("source"), SourceRef) else node_input
-        dom = await asyncio.to_thread(
-            build_unified_dom,
+        dom, _checkpoints = await build_unified_dom_windowed(
             source,
             doc_title=doc_title,
             allow_partial_vision=vision_policy == "allow_partial",
+            vision_resolver=vision_resolver,
+            window_budget=window_budget,
+            on_window_checkpoint=on_window_checkpoint,
         )
         _merge_caller_tags(dom, caller_tags)
         return dom
@@ -752,6 +775,8 @@ async def execute_claimed_ingest_run(
     worker_id: str = "worker-local",
     storage_client: RustFSClient | None = None,
     opensearch_gateway: OpenSearchGateway | None = None,
+    vision_registry: VisionProviderRegistry | None = None,
+    window_budget: WindowBudgetConfig | None = None,
     settings: BaseConfig | None = None,
     store: HybridChunkIndexStore | None = None,
 ) -> dict[str, Any] | None:
@@ -766,6 +791,8 @@ async def execute_claimed_ingest_run(
         worker_id: 执行节点或任务标识。
         storage_client: 可选注入的 RustFS 对象存储客户端。
         opensearch_gateway: 可选注入的 OpenSearch 异步网关。
+        vision_registry: 可选注入的视觉解析提供方注册中心。
+        window_budget: 可选窗口化解析预算配置。
         settings: 可选应用配置实例。
         store: 可选混合切块索引存储实例。
 
@@ -775,6 +802,7 @@ async def execute_claimed_ingest_run(
     cfg = settings or get_config()
     storage = _resolve_storage_client(storage_client, cfg)
     index_store = store or chunk_index_store
+    active_vision = vision_registry if vision_registry is not None else VisionProviderRegistry.from_settings(cfg, storage=storage)
 
     epoch = await claim_document_execution(
         session,
@@ -861,6 +889,46 @@ async def execute_claimed_ingest_run(
             raw_bytes=raw_bytes,
             object_key=raw_object_key,
         )
+        window_checkpoints: list[dict[str, Any]] = []
+
+        async def _vision_resolver(
+            page_no: int,
+            page_bytes: bytes,
+            page_mime: str,
+        ) -> VisionResolvedPage | None:
+            if not active_vision.is_available():
+                return None
+            vision_result = await active_vision.parse_page_with_fallback(
+                page_bytes,
+                page_no=page_no,
+                mime_type=page_mime,
+            )
+            return VisionResolvedPage(
+                page_no=vision_result.page_no,
+                text=vision_result.text,
+                tables=_normalize_vision_tables(vision_result.tables),
+                bbox_precision=vision_result.bbox_precision,
+                degraded=vision_result.degraded,
+                provider_kind=vision_result.provider_kind.value,
+                cached=vision_result.cached,
+            )
+
+        async def _on_window_checkpoint(checkpoint: dict[str, Any]) -> None:
+            cp_copy = dict(checkpoint)
+            window_checkpoints.append(cp_copy)
+            current_cp = dict(ingest_run.checkpoint_json or {})
+            current_cp["window_checkpoints"] = list(window_checkpoints)
+            current_cp["last_window_page"] = cp_copy.get("page_end")
+            ingest_run.checkpoint_json = current_cp
+            await renew_document_heartbeat(
+                session,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                doc_uid=doc.doc_uid,
+                expected_epoch=epoch,
+            )
+            await session.commit()
+
         ingest_handlers = _build_ingest_handlers(
             doc_title=doc.title,
             tenant_id=tenant_id,
@@ -870,6 +938,9 @@ async def execute_claimed_ingest_run(
             build_uid=build_uid,
             vision_policy=vision_policy,
             caller_tags=caller_tags,
+            vision_resolver=_vision_resolver if active_vision.is_available() else None,
+            window_budget=window_budget,
+            on_window_checkpoint=_on_window_checkpoint,
         )
         bundle, _traces = await execute_pipeline(
             compiled=compiled,
@@ -948,11 +1019,13 @@ async def execute_claimed_ingest_run(
             "warning_count": len(all_warnings),
             "created_at": shanghai_now().isoformat(),
         }
+        table_entries = _collect_table_html_entries(dom)
         zip_bytes = await asyncio.to_thread(
-            _build_docpack_zip_bytes,
+            build_indexed_zip64_docpack,
             manifest=docpack_manifest,
             dom_payload=dom_archive_payload,
             chunks_payload=chunks_archive_payload,
+            extra_entries=table_entries or None,
         )
         await storage.put_object(
             storage.bucket_docpack,
@@ -1062,7 +1135,8 @@ async def execute_claimed_ingest_run(
                 ),
             )
 
-        has_degradation = bool(all_warnings)
+        has_vision_degraded = any(item.get("code") == "VISION_DEGRADED" for item in all_warnings)
+        has_degradation = has_vision_degraded or bool(all_warnings)
         final_ingest_status = DocumentIngestStatus.COMPLETED_WITH_DEGRADATION.value if has_degradation else DocumentIngestStatus.COMPLETED.value
         final_run_status = IngestRunStatus.DEGRADED.value if has_degradation else IngestRunStatus.SUCCEEDED.value
 
@@ -1098,14 +1172,18 @@ async def execute_claimed_ingest_run(
         ingest_run.current_stage = "completed"
         ingest_run.error_code = None
         ingest_run.error_detail = None
-        ingest_run.checkpoint_json = {
+        final_checkpoint: dict[str, Any] = {
             "worker_id": worker_id,
             "epoch": epoch,
             "chunk_count": len(chunks),
             "warning_count": len(all_warnings),
             "lifecycle_status": target_lifecycle,
             "docpack_object_key": docpack_object_key,
+            "window_checkpoints": list(window_checkpoints),
         }
+        if window_checkpoints:
+            final_checkpoint["last_window_page"] = window_checkpoints[-1].get("page_end")
+        ingest_run.checkpoint_json = final_checkpoint
 
         outbox_event = await enqueue_outbox_event(
             session,
@@ -1243,6 +1321,7 @@ async def submit_document(
     store: HybridChunkIndexStore | None = None,
     storage_client: RustFSClient | None = None,
     opensearch_gateway: OpenSearchGateway | None = None,
+    vision_registry: VisionProviderRegistry | None = None,
 ) -> dict[str, Any]:
     """执行文档同步预检、原件持久化、幂等短路及双态（200 同步 / 202 异步）入库编排。
 
@@ -1264,6 +1343,7 @@ async def submit_document(
         store: 可选混合切块索引存储实例。
         storage_client: 可选对象存储客户端实例。
         opensearch_gateway: 可选 OpenSearch 异步网关实例。
+        vision_registry: 可选视觉解析提供方注册中心实例。
 
     Returns:
         包含 http_status、文档与构建元数据、切块数及告警列表的结果字典。
@@ -1280,11 +1360,17 @@ async def submit_document(
         raw_bytes=raw_bytes,
     )
 
+    effective_vision_providers: list[str] = list(cfg.KB_VISION_PROVIDERS)
+    if vision_registry is not None and vision_registry.is_available():
+        for kind in vision_registry.list_kinds():
+            if kind.value not in effective_vision_providers:
+                effective_vision_providers.append(kind.value)
+
     precheck_warnings = precheck_upload(
         raw_bytes=resolved_raw_bytes,
         mime_type=mime_type,
         max_upload_bytes=cfg.KB_MAX_UPLOAD_BYTES,
-        vision_providers=cfg.KB_VISION_PROVIDERS,
+        vision_providers=effective_vision_providers,
         vision_policy=vision_policy,
         filename=title,
     )
@@ -1452,6 +1538,7 @@ async def submit_document(
                 worker_id="api-inline",
                 storage_client=storage,
                 opensearch_gateway=opensearch_gateway,
+                vision_registry=vision_registry,
                 settings=cfg,
                 store=index_store,
             ),
@@ -1620,6 +1707,147 @@ async def get_document_dom(
         "tree": dict(tree.tree_json or {}),
         "warnings": list(tree.warnings_json or []),
     }
+
+
+async def read_document_docpack(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    doc_uid: str,
+    entry_name: str | None = None,
+    storage_client: RustFSClient | None = None,
+    settings: BaseConfig | None = None,
+) -> dict[str, Any]:
+    """通过 HTTP Range 随机访问读取文档 Indexed ZIP64 归档包目录或单个条目。
+
+    Args:
+        db: 异步数据库会话。
+        tenant_id: 租户标识。
+        kb_id: 知识库标识。
+        doc_uid: 文档全局唯一标识。
+        entry_name: 可选目标归档条目名（如 ``dom.json``、``chunks.json``、``tables/n2.html``）。
+        storage_client: 可选注入的 RustFS 对象存储客户端。
+        settings: 可选应用配置实例。
+
+    Returns:
+        包含归档索引条目列表及可选单条目解码内容的响应字典。
+
+    Raises:
+        CustomException: 当文档、归档包或目标条目不存在（404）或条目名非法（400）时抛出。
+    """
+    doc = (
+        await db.execute(
+            select(KbDocument).where(
+                KbDocument.tenant_id == tenant_id,
+                KbDocument.kb_id == kb_id,
+                KbDocument.doc_uid == doc_uid,
+            ),
+        )
+    ).scalar_one_or_none()
+    if doc is None:
+        raise CustomException(
+            status_code=404,
+            detail=f"文档不存在: doc_uid={doc_uid}",
+            custom_code=40401,
+        )
+
+    docpack_key = doc.docpack_object_key
+    if not docpack_key:
+        raise CustomException(
+            status_code=404,
+            detail=f"文档归档包尚未生成: doc_uid={doc_uid}",
+            custom_code=40404,
+        )
+
+    cfg = settings or get_config()
+    storage = _resolve_storage_client(storage_client, cfg)
+    try:
+        docpack_index = await DocPackRangeReader.read_index(
+            storage,
+            storage.bucket_docpack,
+            docpack_key,
+        )
+    except FileNotFoundError as exc:
+        raise CustomException(
+            status_code=404,
+            detail=f"文档归档包对象不存在: doc_uid={doc_uid}",
+            custom_code=40404,
+        ) from exc
+
+    entries_list = [meta.to_dict() for meta in docpack_index.entries.values()]
+    doc_version = int(doc.active_version or doc.latest_version or 1)
+    result: dict[str, Any] = {
+        "doc_uid": doc.doc_uid,
+        "doc_version": doc_version,
+        "build_uid": doc.active_build_uid,
+        "docpack_object_key": docpack_key,
+        "entries": entries_list,
+        "entry_name": None,
+        "content_type": None,
+        "content_encoding": None,
+        "size_bytes": None,
+        "sha256": None,
+        "content": None,
+    }
+    if entry_name is None:
+        return result
+
+    try:
+        entry_bytes = await DocPackRangeReader.read_entry(
+            storage,
+            storage.bucket_docpack,
+            docpack_key,
+            entry_name,
+            index=docpack_index,
+        )
+    except KeyError as exc:
+        raise CustomException(
+            status_code=404,
+            detail=f"归档包中不存在指定条目: entry={entry_name}",
+            custom_code=40405,
+        ) from exc
+    except FileNotFoundError as exc:
+        raise CustomException(
+            status_code=404,
+            detail=f"文档归档包对象不存在: doc_uid={doc_uid}",
+            custom_code=40404,
+        ) from exc
+    except ValueError as exc:
+        raise CustomException(
+            status_code=400,
+            detail=f"非法的归档条目路径: {exc}",
+            custom_code=40031,
+        ) from exc
+
+    meta = docpack_index.get(entry_name)
+    default_content_type = "application/json" if entry_name.lower().endswith(".json") else "application/octet-stream"
+    resolved_content_type = meta.content_type if meta is not None else default_content_type
+    resolved_sha256 = meta.sha256 if meta is not None else hashlib.sha256(entry_bytes).hexdigest()
+
+    decoded_content: Any
+    content_encoding: str
+    if resolved_content_type.startswith("application/json") or entry_name.lower().endswith(".json"):
+        decoded_content = json.loads(entry_bytes.decode("utf-8"))
+        content_encoding = "json"
+    elif resolved_content_type.startswith("text/") or entry_name.lower().endswith((".html", ".htm", ".txt", ".md", ".svg")):
+        decoded_content = entry_bytes.decode("utf-8")
+        content_encoding = "utf-8"
+    else:
+        decoded_content = base64.b64encode(entry_bytes).decode("ascii")
+        content_encoding = "base64"
+
+    result.update(
+        {
+            "entry_name": meta.name if meta is not None else entry_name,
+            "content_type": resolved_content_type,
+            "content_encoding": content_encoding,
+            "size_bytes": len(entry_bytes),
+            "sha256": resolved_sha256,
+            "content": decoded_content,
+        },
+    )
+    return result
 
 
 async def list_document_chunks(

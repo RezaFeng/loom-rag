@@ -19,6 +19,7 @@ from app.schemas.document import (
     DocumentCreateIn,
     DocumentDeleteOut,
     DocumentDetailOut,
+    DocumentDocPackOut,
     DocumentDomOut,
     DocumentSubmitOut,
     IngestRunOut,
@@ -31,6 +32,7 @@ from app.services.document_service import (
     get_ingest_run,
     list_document_chunks,
     list_outbox_events,
+    read_document_docpack,
     submit_document,
 )
 
@@ -60,6 +62,7 @@ async def create_document(
     settings: BaseConfig = getattr(request.app.state, "settings", None) or get_config()
     storage_client = getattr(request.app.state, "rustfs_client", None)
     opensearch_gateway = getattr(request.app.state, "opensearch_gateway", None)
+    vision_registry = getattr(request.app.state, "vision_registry", None)
     result = await submit_document(
         db,
         tenant_id=scope.tenant_id,
@@ -76,6 +79,7 @@ async def create_document(
         settings=settings,
         storage_client=storage_client,
         opensearch_gateway=opensearch_gateway,
+        vision_registry=vision_registry,
     )
     http_status = int(result.pop("http_status", 200))
     return api_response(http_code=http_status, code=http_status, data=result)
@@ -119,6 +123,40 @@ async def read_document_dom(
         doc_uid=doc_uid,
     )
     return api_response(data=dom_payload)
+
+
+@router.get(
+    "/documents/{doc_uid}/docpack",
+    response_model=ApiResponseOut[DocumentDocPackOut],
+    summary="按 HTTP Range 随机读取文档 Indexed ZIP64 归档包目录或单条目",
+)
+async def read_docpack_resource(
+    request: Request,
+    doc_uid: Annotated[str, Path(min_length=1, max_length=36, description="文档全局唯一标识")],
+    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    entry: Annotated[
+        str | None,
+        Query(
+            min_length=1,
+            max_length=256,
+            description="可选归档包条目路径（如 dom.json、chunks.json、tables/n2.html）；省略时返回目录索引",
+        ),
+    ] = None,
+) -> JSONResponse:
+    """通过 HTTP Range 随机访问读取文档归档包索引或指定单条目，避免整包下载。"""
+    settings: BaseConfig = getattr(request.app.state, "settings", None) or get_config()
+    storage_client = getattr(request.app.state, "rustfs_client", None)
+    docpack_payload = await read_document_docpack(
+        db,
+        tenant_id=scope.tenant_id,
+        kb_id=scope.kb_id,
+        doc_uid=doc_uid,
+        entry_name=entry,
+        storage_client=storage_client,
+        settings=settings,
+    )
+    return api_response(data=docpack_payload)
 
 
 @router.get(

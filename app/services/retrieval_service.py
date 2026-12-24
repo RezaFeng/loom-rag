@@ -12,17 +12,19 @@ from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.components.builtin import build_retrieve_handlers, ensure_builtin_operators_registered
+from app.core.config import BaseConfig, get_config
 from app.core.custom_exception import CustomException
 from app.core.enums import DocReferenceStatus, DocRelationType, DocumentLifecycleStatus
+from app.integrations.opensearch import OpenSearchGateway
 from app.models.document import KbDocChunk, KbDocument
 from app.models.lineage import KbDocReference
 from app.pipelines.compiler import compile_pipeline
-from app.pipelines.contracts import PipelineStageTrace, QueryPlan, RecallHit
+from app.pipelines.contracts import ChunkRecord, PipelineStageTrace, QueryPlan, RecallHit
 from app.pipelines.executor import execute_pipeline
 from app.pipelines.templates import DEFAULT_HYBRID_RETRIEVE_PIPELINE
 from app.profiles.policies import POLICY_AMENDS_CO_RECALL
 from app.retrieval.citations import pack_dual_citations
-from app.retrieval.index_backend import HybridChunkIndexStore, chunk_index_store
+from app.retrieval.index_backend import HybridChunkIndexStore, chunk_index_store, chunk_record_from_orm
 from app.services.release_service import ensure_default_binding
 
 
@@ -173,6 +175,44 @@ async def _apply_pg_visibility_gate(
     return (verified_hits, verified_docs)
 
 
+async def _load_doc_chunks_with_db_fallback(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    doc_uid: str,
+    build_uid: str,
+    index_store: HybridChunkIndexStore,
+) -> list[ChunkRecord]:
+    """优先从内存索引读取文档生效切块，缺失时从 kb_doc_chunks 按构建主键回补读取。"""
+    doc_chunks = index_store.list_doc_chunks(
+        tenant_id,
+        kb_id,
+        doc_uid,
+        build_uid=build_uid,
+    )
+    if doc_chunks:
+        return doc_chunks
+
+    chunk_rows = list(
+        (
+            await db.execute(
+                select(KbDocChunk)
+                .where(
+                    KbDocChunk.tenant_id == tenant_id,
+                    KbDocChunk.kb_id == kb_id,
+                    KbDocChunk.doc_uid == doc_uid,
+                    KbDocChunk.build_uid == build_uid,
+                )
+                .order_by(KbDocChunk.chunk_index.asc()),
+            )
+        )
+        .scalars()
+        .all(),
+    )
+    return [chunk_record_from_orm(row) for row in chunk_rows]
+
+
 async def _collect_amends_pins(
     db: AsyncSession,
     *,
@@ -253,11 +293,13 @@ async def _collect_amends_pins(
         if existing_hit is not None:
             chosen_chunk = existing_hit.chunk
         else:
-            doc_chunks = index_store.list_doc_chunks(
-                tenant_id,
-                kb_id,
-                amend_doc.doc_uid,
+            doc_chunks = await _load_doc_chunks_with_db_fallback(
+                db,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                doc_uid=amend_doc.doc_uid,
                 build_uid=amend_doc.active_build_uid,
+                index_store=index_store,
             )
             if not doc_chunks:
                 continue
@@ -336,7 +378,14 @@ async def _collect_cites_ref_walk(
     for doc in target_docs:
         if len(ref_hits) >= max_extra or not doc.active_build_uid:
             break
-        chunks = index_store.list_doc_chunks(tenant_id, kb_id, doc.doc_uid, build_uid=doc.active_build_uid)
+        chunks = await _load_doc_chunks_with_db_fallback(
+            db,
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            doc_uid=doc.doc_uid,
+            build_uid=doc.active_build_uid,
+            index_store=index_store,
+        )
         if not chunks:
             continue
         chosen = chunks[0]
@@ -374,6 +423,8 @@ async def execute_retrieval(
     tag_filters: list[str] | None = None,
     debug_trace: bool = False,
     store: HybridChunkIndexStore | None = None,
+    opensearch_gateway: OpenSearchGateway | None = None,
+    settings: BaseConfig | None = None,
 ) -> dict[str, Any]:
     """执行知识库绑定检索流水线、PG 可见性门控、策略驱动修订置顶与双层引用打包。
 
@@ -389,6 +440,8 @@ async def execute_retrieval(
         tag_filters: 可选显式标签过滤列表。
         debug_trace: 是否输出逐算子耗时与追踪明细。
         store: 可选混合切块索引存储实例。
+        opensearch_gateway: 可选 OpenSearch 异步网关实例；为空且启用 OpenSearch 时按配置构造。
+        settings: 可选应用配置实例。
 
     Returns:
         包含 evidences、facets、_meta 及可选 trace 的检索结果字典。
@@ -403,176 +456,198 @@ async def execute_retrieval(
             custom_code=40302,
         )
 
+    cfg = settings or get_config()
     index_store = store or chunk_index_store
-    await _ensure_active_builds_hydrated(
-        db,
-        tenant_id=tenant_id,
-        kb_id=kb_id,
-        include_abolished=include_abolished,
-        index_store=index_store,
-    )
-    binding, release = await ensure_default_binding(db, tenant_id, kb_id)
+    owns_gateway = False
+    gateway: OpenSearchGateway | None = opensearch_gateway
+    if gateway is None and cfg.OPENSEARCH_ENABLED:
+        gateway = OpenSearchGateway.from_settings(cfg)
+        owns_gateway = True
 
-    retrieve_profiles = release.definition_json.get("retrieve_profiles", {})
-    if isinstance(retrieve_profiles, dict) and profile in retrieve_profiles:
-        resolved_profile = profile
-        profile_definition = retrieve_profiles[profile]
-    elif isinstance(retrieve_profiles, dict) and "default" in retrieve_profiles:
-        resolved_profile = "default"
-        profile_definition = retrieve_profiles["default"]
-    else:
-        resolved_profile = "default"
-        profile_definition = DEFAULT_HYBRID_RETRIEVE_PIPELINE
+    try:
+        if gateway is None:
+            await _ensure_active_builds_hydrated(
+                db,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                include_abolished=include_abolished,
+                index_store=index_store,
+            )
+        binding, release = await ensure_default_binding(db, tenant_id, kb_id)
 
-    ensure_builtin_operators_registered()
-    compiled = compile_pipeline(profile_definition)
+        retrieve_profiles = release.definition_json.get("retrieve_profiles", {})
+        if isinstance(retrieve_profiles, dict) and profile in retrieve_profiles:
+            resolved_profile = profile
+            profile_definition = retrieve_profiles[profile]
+        elif isinstance(retrieve_profiles, dict) and "default" in retrieve_profiles:
+            resolved_profile = "default"
+            profile_definition = retrieve_profiles["default"]
+        else:
+            resolved_profile = "default"
+            profile_definition = DEFAULT_HYBRID_RETRIEVE_PIPELINE
 
-    raw_handlers = dict(build_retrieve_handlers(index_store))
-    captured_plan: list[QueryPlan] = []
-    captured_hits: list[RecallHit] = []
+        ensure_builtin_operators_registered()
+        compiled = compile_pipeline(profile_definition)
 
-    if "query.analyze@1.0.0" in raw_handlers:
-        orig_analyze: Callable[..., Any] = raw_handlers["query.analyze@1.0.0"]
+        raw_handlers = dict(
+            build_retrieve_handlers(
+                index_store,
+                opensearch_gateway=gateway,
+            ),
+        )
+        captured_plan: list[QueryPlan] = []
+        captured_hits: list[RecallHit] = []
 
-        def _wrapped_analyze(node_input: Any, params: dict[str, Any], ctx: dict[str, Any]) -> Any:
-            """捕获查询分析产出的 QueryPlan 以便输出路由意图。"""
-            plan = orig_analyze(node_input, params, ctx)
-            if isinstance(plan, QueryPlan):
-                captured_plan.append(plan)
-            return plan
+        if "query.analyze@1.0.0" in raw_handlers:
+            orig_analyze: Callable[..., Any] = raw_handlers["query.analyze@1.0.0"]
 
-        raw_handlers["query.analyze@1.0.0"] = _wrapped_analyze
+            def _wrapped_analyze(node_input: Any, params: dict[str, Any], ctx: dict[str, Any]) -> Any:
+                """捕获查询分析产出的 QueryPlan 以便输出路由意图。"""
+                plan = orig_analyze(node_input, params, ctx)
+                if isinstance(plan, QueryPlan):
+                    captured_plan.append(plan)
+                return plan
 
-    if "evidence.pack@1.0.0" in raw_handlers:
-        orig_pack: Callable[..., Any] = raw_handlers["evidence.pack@1.0.0"]
+            raw_handlers["query.analyze@1.0.0"] = _wrapped_analyze
 
-        def _wrapped_pack(node_input: Any, params: dict[str, Any], ctx: dict[str, Any]) -> Any:
-            """捕获打包前的候选 RecallHit 列表以便执行 PG 可见性门控与修订置顶。"""
-            if isinstance(node_input, list):
-                captured_hits.extend(item for item in node_input if isinstance(item, RecallHit))
-            return orig_pack(node_input, params, ctx)
+        if "evidence.pack@1.0.0" in raw_handlers:
+            orig_pack: Callable[..., Any] = raw_handlers["evidence.pack@1.0.0"]
 
-        raw_handlers["evidence.pack@1.0.0"] = _wrapped_pack
+            def _wrapped_pack(node_input: Any, params: dict[str, Any], ctx: dict[str, Any]) -> Any:
+                """捕获打包前的候选 RecallHit 列表以便执行 PG 可见性门控与修订置顶。"""
+                if isinstance(node_input, list):
+                    captured_hits.extend(item for item in node_input if isinstance(item, RecallHit))
+                return orig_pack(node_input, params, ctx)
 
-    exec_context: dict[str, Any] = {
-        "tenant_id": tenant_id,
-        "kb_id": kb_id,
-        "top_k": max(top_k * 2, 16),
-        "tag_filters": list(tag_filters or []),
-        "store": index_store,
-    }
-    raw_output, traces = await execute_pipeline(
-        compiled=compiled,
-        initial_input=query,
-        handlers=raw_handlers,
-        context=exec_context,
-    )
+            raw_handlers["evidence.pack@1.0.0"] = _wrapped_pack
 
-    candidate_hits: list[RecallHit]
-    if captured_hits:
-        candidate_hits = captured_hits
-    elif isinstance(raw_output, list):
-        candidate_hits = [item for item in raw_output if isinstance(item, RecallHit)]
-    else:
-        candidate_hits = []
+        exec_context: dict[str, Any] = {
+            "tenant_id": tenant_id,
+            "kb_id": kb_id,
+            "top_k": max(top_k * 2, 16),
+            "tag_filters": list(tag_filters or []),
+            "store": index_store,
+        }
+        raw_output, traces = await execute_pipeline(
+            compiled=compiled,
+            initial_input=query,
+            handlers=raw_handlers,
+            context=exec_context,
+        )
 
-    gate_started = time.perf_counter()
-    verified_hits, verified_docs = await _apply_pg_visibility_gate(
-        db,
-        tenant_id=tenant_id,
-        kb_id=kb_id,
-        hits=candidate_hits,
-        include_abolished=include_abolished,
-        tag_filters=list(tag_filters or []),
-    )
-    traces.append(
-        PipelineStageTrace(
-            node_id="pg_visibility_gate",
-            op="gate.pg_visibility@1.0.0",
-            duration_ms=round((time.perf_counter() - gate_started) * 1000.0, 3),
-            status="ok",
-            detail={
-                "input_count": len(candidate_hits),
-                "verified_count": len(verified_hits),
-                "include_abolished": include_abolished,
-            },
-        ),
-    )
+        candidate_hits: list[RecallHit]
+        if captured_hits:
+            candidate_hits = captured_hits
+        elif isinstance(raw_output, list):
+            candidate_hits = [item for item in raw_output if isinstance(item, RecallHit)]
+        else:
+            candidate_hits = []
 
-    policies = release.definition_json.get("policies", [])
-    amends_enabled = isinstance(policies, list) and POLICY_AMENDS_CO_RECALL in policies
-
-    amends_started = time.perf_counter()
-    pinned_hits: list[RecallHit] = []
-    pinned_chunk_uids: set[str] = set()
-    if amends_enabled:
-        pinned_hits, pinned_chunk_uids = await _collect_amends_pins(
+        gate_started = time.perf_counter()
+        verified_hits, verified_docs = await _apply_pg_visibility_gate(
             db,
             tenant_id=tenant_id,
             kb_id=kb_id,
-            verified_hits=verified_hits,
-            verified_docs=verified_docs,
-            index_store=index_store,
+            hits=candidate_hits,
+            include_abolished=include_abolished,
+            tag_filters=list(tag_filters or []),
         )
-    traces.append(
-        PipelineStageTrace(
-            node_id="amends_co_recall",
-            op="policy.amends_co_recall@1.0.0",
-            duration_ms=round((time.perf_counter() - amends_started) * 1000.0, 3),
-            status="ok" if amends_enabled else "skipped",
-            detail={
-                "enabled": amends_enabled,
-                "pinned_count": len(pinned_hits),
-            },
-        ),
-    )
+        traces.append(
+            PipelineStageTrace(
+                node_id="pg_visibility_gate",
+                op="gate.pg_visibility@1.0.0",
+                duration_ms=round((time.perf_counter() - gate_started) * 1000.0, 3),
+                status="ok",
+                detail={
+                    "input_count": len(candidate_hits),
+                    "verified_count": len(verified_hits),
+                    "include_abolished": include_abolished,
+                },
+            ),
+        )
 
-    remaining_verified = [hit for hit in verified_hits if hit.chunk.chunk_uid not in pinned_chunk_uids]
-    combined_hits: list[RecallHit] = [*pinned_hits, *remaining_verified]
+        policies = release.definition_json.get("policies", [])
+        amends_enabled = isinstance(policies, list) and POLICY_AMENDS_CO_RECALL in policies
 
-    existing_chunk_uids = {hit.chunk.chunk_uid for hit in combined_hits}
-    ref_walk_hits = await _collect_cites_ref_walk(
-        db,
-        tenant_id=tenant_id,
-        kb_id=kb_id,
-        verified_docs=verified_docs,
-        existing_chunk_uids=existing_chunk_uids,
-        index_store=index_store,
-        max_extra=max(0, top_k - len(combined_hits)),
-    )
-    if ref_walk_hits:
-        combined_hits.extend(ref_walk_hits)
+        amends_started = time.perf_counter()
+        pinned_hits: list[RecallHit] = []
+        pinned_chunk_uids: set[str] = set()
+        if amends_enabled:
+            pinned_hits, pinned_chunk_uids = await _collect_amends_pins(
+                db,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                verified_hits=verified_hits,
+                verified_docs=verified_docs,
+                index_store=index_store,
+            )
+        traces.append(
+            PipelineStageTrace(
+                node_id="amends_co_recall",
+                op="policy.amends_co_recall@1.0.0",
+                duration_ms=round((time.perf_counter() - amends_started) * 1000.0, 3),
+                status="ok" if amends_enabled else "skipped",
+                detail={
+                    "enabled": amends_enabled,
+                    "pinned_count": len(pinned_hits),
+                },
+            ),
+        )
 
-    final_hits = combined_hits[:top_k]
-    packed = pack_dual_citations(final_hits, top_k=top_k)
-    facets = _compute_facets(final_hits)
-    intent = captured_plan[0].intent if captured_plan else "StandardHybrid"
+        remaining_verified = [hit for hit in verified_hits if hit.chunk.chunk_uid not in pinned_chunk_uids]
+        combined_hits: list[RecallHit] = [*pinned_hits, *remaining_verified]
 
-    response: dict[str, Any] = {
-        "query": query,
-        "profile": resolved_profile,
-        "release_code": binding.active_release_code,
-        "intent": intent,
-        "evidences": packed.get("evidences", []),
-        "facets": facets,
-        "_meta": packed.get(
-            "_meta",
-            {
-                "citations": {},
-            },
-        ),
-    }
-    if debug_trace:
-        response["trace"] = {
-            "stages": [
+        existing_chunk_uids = {hit.chunk.chunk_uid for hit in combined_hits}
+        ref_walk_hits = await _collect_cites_ref_walk(
+            db,
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            verified_docs=verified_docs,
+            existing_chunk_uids=existing_chunk_uids,
+            index_store=index_store,
+            max_extra=max(0, top_k - len(combined_hits)),
+        )
+        if ref_walk_hits:
+            combined_hits.extend(ref_walk_hits)
+
+        final_hits = combined_hits[:top_k]
+        packed = pack_dual_citations(final_hits, top_k=top_k)
+        meta_payload = dict(
+            packed.get(
+                "_meta",
                 {
-                    "node_id": stage.node_id,
-                    "op": stage.op,
-                    "duration_ms": stage.duration_ms,
-                    "status": stage.status,
-                    "detail": stage.detail,
-                }
-                for stage in traces
-            ],
+                    "citations": [],
+                },
+            ),
+        )
+        meta_payload["retrieval_backend"] = "opensearch" if gateway is not None else "local_hybrid_store"
+
+        facets = _compute_facets(final_hits)
+        intent = captured_plan[0].intent if captured_plan else "StandardHybrid"
+
+        response: dict[str, Any] = {
+            "query": query,
+            "profile": resolved_profile,
+            "release_code": binding.active_release_code,
+            "intent": intent,
+            "evidences": packed.get("evidences", []),
+            "facets": facets,
+            "_meta": meta_payload,
         }
-    return response
+        if debug_trace:
+            response["trace"] = {
+                "stages": [
+                    {
+                        "node_id": stage.node_id,
+                        "op": stage.op,
+                        "duration_ms": stage.duration_ms,
+                        "status": stage.status,
+                        "detail": stage.detail,
+                    }
+                    for stage in traces
+                ],
+            }
+        return response
+    finally:
+        if owns_gateway and gateway is not None:
+            await gateway.close()

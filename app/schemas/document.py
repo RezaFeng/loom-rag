@@ -342,6 +342,77 @@ class DocumentDomOut(BaseModel):
     )
 
 
+class DocumentDocPackOut(BaseModel):
+    """文档 Indexed ZIP64 归档包目录索引与单条目随机读取响应契约。"""
+
+    doc_uid: str = Field(
+        ...,
+        min_length=1,
+        max_length=36,
+        description="文档全局唯一标识",
+        examples=["0194b1a0-0000-7000-8000-000000000001"],
+    )
+    doc_version: int = Field(
+        ...,
+        ge=1,
+        description="当前生效文档版本号",
+        examples=[1],
+    )
+    build_uid: str | None = Field(
+        default=None,
+        max_length=36,
+        description="当前生效构建唯一标识",
+        examples=["0194b1a0-0000-7000-8000-000000000003"],
+    )
+    docpack_object_key: str = Field(
+        ...,
+        min_length=1,
+        max_length=512,
+        description="归档包对象存储键",
+        examples=["ab/cd/0194b1a0-0000-7000-8000-000000000001_v1.zip"],
+    )
+    entries: list[dict[str, Any]] = Field(
+        default_factory=list,
+        description="Indexed ZIP64 归档包内全部条目的偏移与压缩元数据列表",
+        examples=[[]],
+    )
+    entry_name: str | None = Field(
+        default=None,
+        max_length=256,
+        description="本次随机读取的归档条目名称（未指定 entry 参数时为空）",
+        examples=["dom.json"],
+    )
+    content_type: str | None = Field(
+        default=None,
+        max_length=128,
+        description="目标条目的媒体类型",
+        examples=["application/json"],
+    )
+    content_encoding: str | None = Field(
+        default=None,
+        max_length=32,
+        description="返回内容解码方式（json / utf-8 / base64）",
+        examples=["json"],
+    )
+    size_bytes: int | None = Field(
+        default=None,
+        ge=0,
+        description="目标条目解压后的字节长度",
+        examples=[2048],
+    )
+    sha256: str | None = Field(
+        default=None,
+        max_length=64,
+        description="目标条目解压后的 SHA-256 摘要",
+        examples=["e3b0c44298fc1c149afbf4c8996fb924"],
+    )
+    content: Any = Field(
+        default=None,
+        description="目标条目的解码内容（JSON 对象/列表、UTF-8 文本或 Base64 字节串）",
+        examples=[None],
+    )
+
+
 class DocumentChunkOut(BaseModel):
     """单个文档检索切块响应契约。"""
 
