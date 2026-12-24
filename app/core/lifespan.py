@@ -28,6 +28,7 @@ from app.integrations.storage import RustFSClient
 from app.integrations.vision_spi import VisionProviderRegistry
 from app.models.base import shanghai_now
 from app.schemas.system import ComponentHealthOut
+from app.tasks.ingest_tasks import ensure_task_dispatchers_registered
 
 
 def _log_startup_info(config: BaseConfig) -> None:
@@ -294,8 +295,9 @@ async def startup_event(app: FastAPI) -> None:
 
     cleanups: list[Callable[[], Awaitable[None]]] = []
     try:
-        # 0. 幂等注册内置版本化流水线算子
+        # 0. 幂等注册内置版本化流水线算子与异步任务派发器
         ensure_builtin_operators_registered()
+        ensure_task_dispatchers_registered()
 
         # 1. 有界同步线程池
         cleanups.append(lambda: _shutdown_executor(app))

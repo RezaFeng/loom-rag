@@ -12,9 +12,12 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.components.builtin import ensure_builtin_operators_registered
+from app.core.config import BaseConfig, get_config
 from app.core.custom_exception import CustomException
+from app.integrations.qos import QoSGovernor
 from app.models.release import KbBinding, KbRelease
 from app.pipelines.compiler import CompiledPipeline, compile_pipeline
+from app.pipelines.registry import global_operator_registry
 from app.pipelines.templates import DEFAULT_RELEASE_CODE, DEFAULT_RELEASE_DEFINITION
 from app.services.binding_service import register_immutable_release, switch_binding_cas
 
@@ -36,6 +39,37 @@ def validate_single_pipeline(definition: dict[str, Any] | str) -> CompiledPipeli
     """
     ensure_builtin_operators_registered()
     return compile_pipeline(definition)
+
+
+def list_registered_operators(kind: str | None = None) -> list[dict[str, Any]]:
+    """确保内置算子已注册并返回版本化算子规格元数据列表。
+
+    Args:
+        kind: 可选算子类型过滤条件（如 ``ingest`` 或 ``retrieve``）。
+
+    Returns:
+        已注册版本化算子的元数据字典列表。
+    """
+    ensure_builtin_operators_registered()
+    return [spec.to_metadata() for spec in global_operator_registry.list_specs(kind=kind)]
+
+
+async def get_qos_metrics_snapshot(
+    *,
+    governor: QoSGovernor | None = None,
+    settings: BaseConfig | None = None,
+) -> dict[str, Any]:
+    """查询当前实例或集群级 QoS 信号量、Min-RTT AIMD 与五舱熔断实时快照。
+
+    Args:
+        governor: 可选已初始化的 QoS 治理器实例；未提供时按配置构造。
+        settings: 可选应用配置实例；未提供时读取全局配置。
+
+    Returns:
+        QoS 水位与熔断隔离舱实时指标字典。
+    """
+    active_governor = governor if governor is not None else QoSGovernor.from_settings(settings or get_config())
+    return await active_governor.snapshot_metrics_async()
 
 
 async def ensure_default_binding(

@@ -11,12 +11,9 @@ from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import TenantScope, get_db_session, get_tenant_scope
-from app.components.builtin import ensure_builtin_operators_registered
 from app.core.config import BaseConfig, get_config
 from app.core.custom_exception import CustomException
 from app.core.response import api_response
-from app.integrations.qos import QoSGovernor
-from app.pipelines.registry import global_operator_registry
 from app.schemas.common import ApiResponseOut
 from app.schemas.pipeline import (
     OperatorSpecOut,
@@ -27,7 +24,12 @@ from app.schemas.pipeline import (
     TagPoolOut,
 )
 from app.services.document_service import list_canonical_tags
-from app.services.release_service import publish_kb_release, validate_single_pipeline
+from app.services.release_service import (
+    get_qos_metrics_snapshot,
+    list_registered_operators,
+    publish_kb_release,
+    validate_single_pipeline,
+)
 
 router = APIRouter(
     prefix="/admin",
@@ -50,8 +52,7 @@ async def list_operators(
 ) -> JSONResponse:
     """确保内置算子已注册并返回版本化算子规格元数据列表。"""
     del scope
-    ensure_builtin_operators_registered()
-    specs = [spec.to_metadata() for spec in global_operator_registry.list_specs(kind=kind)]
+    specs = list_registered_operators(kind=kind)
     return api_response(data=specs)
 
 
@@ -121,10 +122,10 @@ async def read_qos_metrics(
     """输出当前实例或集群级 QoS 信号量、Min-RTT AIMD 与熔断隔离舱实时快照。"""
     del scope
     settings: BaseConfig = getattr(request.app.state, "settings", None) or get_config()
-    governor: QoSGovernor | None = getattr(request.app.state, "qos_governor", None)
-    if governor is None:
-        governor = QoSGovernor.from_settings(settings)
-    metrics = await governor.snapshot_metrics_async()
+    metrics = await get_qos_metrics_snapshot(
+        governor=getattr(request.app.state, "qos_governor", None),
+        settings=settings,
+    )
     return api_response(data=metrics)
 
 

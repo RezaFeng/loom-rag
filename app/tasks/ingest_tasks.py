@@ -19,6 +19,7 @@ from app.db import session as db_session
 from app.integrations.opensearch import OpenSearchGateway
 from app.integrations.qos import QoSGovernor
 from app.integrations.storage import RustFSClient
+from app.integrations.task_dispatch import register_ingest_task_dispatcher
 from app.integrations.vision_spi import VisionProviderRegistry
 from app.models.document import KbDocument, KbIngestRun
 from app.retrieval.index_backend import HybridChunkIndexStore
@@ -286,6 +287,29 @@ def dispatch_ingest_task(
         raise
 
 
+def _forward_dispatch_ingest_task(
+    *,
+    tenant_id: str,
+    kb_id: str,
+    doc_uid: str,
+    run_uid: str,
+    is_bulk: bool = False,
+) -> str:
+    """在调用时动态转发至 ``dispatch_ingest_task``，兼容运行时替换与单测桩拦截。"""
+    return dispatch_ingest_task(
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        doc_uid=doc_uid,
+        run_uid=run_uid,
+        is_bulk=is_bulk,
+    )
+
+
+def ensure_task_dispatchers_registered() -> None:
+    """幂等注册文档异步入库任务派发器到基础设施注册表。"""
+    register_ingest_task_dispatcher(_forward_dispatch_ingest_task)
+
+
 async def _reconcile_stale_job(
     stale_timeout_seconds: int = 60,
     poison_threshold: int = 4,
@@ -430,3 +454,6 @@ def dispatch_outbox_batch_task(
         包含认领数、确认数与失败数的执行摘要字典。
     """
     return _run_async(_dispatch_outbox_batch_job(batch_size, lease_seconds))
+
+
+ensure_task_dispatchers_registered()

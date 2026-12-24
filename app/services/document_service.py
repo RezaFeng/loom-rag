@@ -45,6 +45,7 @@ from app.documents.window_runner import (
 from app.integrations.model_gateway import ModelGatewayClient
 from app.integrations.opensearch import OpenSearchGateway
 from app.integrations.storage import RustFSClient
+from app.integrations.task_dispatch import dispatch_registered_ingest_task
 from app.integrations.vision_spi import VisionProviderRegistry
 from app.models.base import shanghai_now
 from app.models.document import KbDocBuild, KbDocChunk, KbDocTree, KbDocument, KbIngestRun
@@ -469,11 +470,8 @@ def _dispatch_ingest_async(
     run_uid: str,
     is_bulk: bool = False,
 ) -> str:
-    """按仅传 ID 契约派发异步入库 Celery 任务。"""
-    # 延迟导入：打破 document_service 与 ingest_tasks 的顶层循环依赖。
-    from app.tasks import ingest_tasks
-
-    return ingest_tasks.dispatch_ingest_task(
+    """按仅传 ID 契约通过基础设施派发器注册表投递异步入库任务。"""
+    return dispatch_registered_ingest_task(
         tenant_id=tenant_id,
         kb_id=kb_id,
         doc_uid=doc_uid,
