@@ -5,21 +5,40 @@
 """PR #8 Slice 2 端到端测试：本体治理服务、REST API（/v1/ontology/*）、双时态审批替代、适用性评估、文档影响分析与在线端口接线。"""
 
 import asyncio
+import json
+import zipfile
 from datetime import datetime, timedelta, timezone
+from io import BytesIO
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
+import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
 
 from app.core.config import BaseConfig
-from app.core.enums import Environment
+from app.core.custom_exception import CustomException
+from app.core.enums import DocumentLifecycleStatus, Environment, OntologyReviewStatus
 from app.db import session as db_session
 from app.integrations.storage import RustFSClient
 from app.main import create_app
-from app.models.base import TZ
-from app.pipelines.contracts import ChunkRecord
+from app.models.base import TZ, shanghai_now
+from app.models.document import KbDocument, KbIngestRun
+from app.models.ontology import KbAssertion, KbConcept
+from app.pipelines.contracts import ChunkRecord, QueryPlan, RecallHit
+from app.retrieval.index_backend import chunk_index_store
+from app.services import ontology_service
 from app.services.document_service import submit_document
-from app.services.ontology_service import link_chunks_to_ontology
+from app.services.ontology_service import (
+    create_concept,
+    create_entity,
+    link_chunks_to_ontology,
+    load_applicability_rules_for_hits,
+    recall_chunks_by_concepts,
+    review_assertion,
+)
 from app.services.retrieval_service import execute_retrieval
 
 
@@ -474,7 +493,7 @@ def test_applicability_evaluate_open_world_exclusion_isolation_and_stored_rules(
         assert iso_data["excluded_clause_ids"] == ["clause-A"]
         assert iso_data["applicable_clause_ids"] == ["clause-B"]
 
-        # 3. 冲突检测：两条均 applicable 且 conclusion 相互矛盾的条款应标记 conflict。
+        # 3. 冲突检测：两条均 applicable 且 conclusion 相互矛盾的条款应标记 conflict，并暴露 conflict_clause_ids / mismatched_clause_ids。
         r_conflict = client.post(
             "/v1/ontology/applicability/evaluate",
             headers=headers,
@@ -487,6 +506,22 @@ def test_applicability_evaluate_open_world_exclusion_isolation_and_stored_rules(
         conf_data = r_conflict.json()["data"]
         assert conf_data["overall_status"] == "conflict"
         assert len(conf_data["conflicts"]) >= 1
+        assert set(conf_data["conflict_clause_ids"]) == {"clause-A", "clause-B"}
+        assert conf_data["mismatched_clause_ids"] == []
+
+        r_mismatch = client.post(
+            "/v1/ontology/applicability/evaluate",
+            headers=headers,
+            json={
+                "facts": {"service_tier": "tier-2", "pressure_bar": 5, "operating_mode": "production"},
+                "rules": rules,
+            },
+        )
+        assert r_mismatch.status_code == 200, r_mismatch.text
+        mismatch_data = r_mismatch.json()["data"]
+        assert mismatch_data["overall_status"] == "mismatched"
+        assert set(mismatch_data["mismatched_clause_ids"]) == {"clause-A", "clause-B"}
+        assert mismatch_data["conflict_clause_ids"] == []
 
         # 4. 知识库持久化 APPROVED 断言评估（忽略未批准 CANDIDATE）。
         concept_uid = client.post(
@@ -927,4 +962,812 @@ def test_live_ontology_assisted_retrieval_and_ingest_link_port(isolated_db: Path
             )
             assert ingested["http_status"] == 200
 
+            # 验证 [P2-2]: final_checkpoint 持久化 ontology_metrics，且 docpack chunks.json 保留 concept_uids/entity_uids/assertions。
+            run_row = (
+                await db.execute(
+                    select(KbIngestRun).where(
+                        KbIngestRun.tenant_id == tenant_id,
+                        KbIngestRun.kb_id == kb_id,
+                        KbIngestRun.run_uid == str(ingested["run_uid"]),
+                    ),
+                )
+            ).scalar_one()
+            cp = dict(run_row.checkpoint_json or {})
+            assert "ontology_metrics" in cp
+            assert cp["ontology_metrics"].get("link", {}).get("linked_chunks", 0) >= 1
+
+            docpack_bytes = await storage.get_object(
+                storage.bucket_docpack,
+                str(cp["docpack_object_key"]),
+            )
+            with zipfile.ZipFile(BytesIO(docpack_bytes), "r") as zf:
+                archived_chunks = json.loads(zf.read("chunks.json").decode("utf-8"))
+            assert len(archived_chunks) >= 1
+            first_chunk = archived_chunks[0]
+            assert "concept_uids" in first_chunk
+            assert "entity_uids" in first_chunk
+            assert "assertions" in first_chunk
+            assert sub_concept_uid in first_chunk["concept_uids"]
+            assert entity_uid in first_chunk["entity_uids"]
+
     asyncio.run(_verify_live_ingest_pipeline())
+
+    # 4. 验证 [P2-1]: HTTP POST /v1/retrieve 直接转发 query_facts 至 ontology-assisted 流水线。
+    with TestClient(app) as client:
+        r_http_applicable = client.post(
+            "/v1/retrieve",
+            headers=headers,
+            json={
+                "query": "工业阀门 检漏",
+                "profile": "ontology-assisted",
+                "top_k": 5,
+                "query_facts": {"operating_mode": "production", "trial_phase": False},
+            },
+        )
+        assert r_http_applicable.status_code == 200, r_http_applicable.text
+        http_app_data = r_http_applicable.json()["data"]
+        assert http_app_data["_meta"]["applicability"]["applicable_clause_ids"] == ["cryo/clause-4"]
+        assert http_app_data["evidences"][0]["applicability"]["overall_status"] == "applicable"
+
+        r_http_excluded = client.post(
+            "/v1/retrieve",
+            headers=headers,
+            json={
+                "query": "工业阀门 检漏",
+                "profile": "ontology-assisted",
+                "top_k": 5,
+                "query_facts": {"operating_mode": "production", "trial_phase": True},
+            },
+        )
+        assert r_http_excluded.status_code == 200, r_http_excluded.text
+        http_exc_data = r_http_excluded.json()["data"]
+        assert http_exc_data["_meta"]["applicability"]["excluded_clause_ids"] == ["cryo/clause-4"]
+        assert http_exc_data["evidences"][0]["applicability"]["overall_status"] == "excluded"
+
+
+def test_p1_lifecycle_and_active_version_gating_across_applicability_and_ports(isolated_db: Path) -> None:
+    """回归验证 [P1-1]：已删除、已废止、未生效及蓝绿升级旧版文档断言在适用性评估与在线检索端口均被严格排除。"""
+    _ = isolated_db
+    tenant_id = "tenant-ont-p1-gate"
+    kb_id = "kb-ont-p1-gate"
+    settings = _make_settings()
+    storage = RustFSClient.from_settings(settings)
+
+    async def _seed_docs() -> dict[str, dict[str, Any]]:
+        async with db_session.AsyncSessionLocal() as db:
+            d_del = await submit_document(
+                db,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                title="deleted_manual.md",
+                content="# 已删除手册\n\n压差阀常规巡检要求。\n",
+                mime_type="text/markdown",
+                client_doc_id="p1-doc-deleted",
+                settings=settings,
+                storage_client=storage,
+            )
+            d_abo = await submit_document(
+                db,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                title="abolished_manual.md",
+                content="# 已废止手册\n\n压差阀旧版巡检要求。\n",
+                mime_type="text/markdown",
+                client_doc_id="p1-doc-abolished",
+                settings=settings,
+                storage_client=storage,
+            )
+            d_fut = await submit_document(
+                db,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                title="future_manual.md",
+                content="# 未生效手册\n\n压差阀未来版本巡检要求。\n",
+                mime_type="text/markdown",
+                client_doc_id="p1-doc-future",
+                settings=settings,
+                storage_client=storage,
+            )
+            d_upg_v1 = await submit_document(
+                db,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                title="upgraded_manual.md",
+                content="# 升级手册 V1\n\n压差阀第一版巡检要求。\n",
+                mime_type="text/markdown",
+                client_doc_id="p1-doc-upgraded",
+                settings=settings,
+                storage_client=storage,
+            )
+            return {
+                "deleted": d_del,
+                "abolished": d_abo,
+                "future": d_fut,
+                "upgraded_v1": d_upg_v1,
+            }
+
+    seeded = asyncio.run(_seed_docs())
+    app = create_app(settings=settings)
+    headers = _headers(tenant_id, kb_id)
+
+    with TestClient(app) as client:
+        concept_uid = client.post(
+            "/v1/ontology/concepts",
+            headers=headers,
+            json={
+                "concept_code": "pressure_relief_valve",
+                "canonical_label": "压差调节阀",
+                "review_status": "APPROVED",
+            },
+        ).json()["data"]["concept_uid"]
+
+        # 为 4 份文档分别创建 APPROVED 断言（均记录于 doc_version=1）。
+        for key, clause_id in [
+            ("deleted", "clause/deleted-v1"),
+            ("abolished", "clause/abolished-v1"),
+            ("future", "clause/future-v1"),
+            ("upgraded_v1", "clause/upgraded-v1"),
+        ]:
+            resp = client.post(
+                "/v1/ontology/assertions",
+                headers=headers,
+                json={
+                    "subject_ref": clause_id,
+                    "target_concept_uid": concept_uid,
+                    "doc_uid": seeded[key]["doc_uid"],
+                    "predicate": "APPLIES_TO",
+                    "all_of": [{"field": "mode", "op": "eq", "value": "normal"}],
+                    "conclusion": f"concl_{key}",
+                    "review_status": "APPROVED",
+                },
+            )
+            assert resp.status_code == 201, resp.text
+
+    # 变更文档生命周期并执行蓝绿升级（v1 -> v2）。
+    async def _mutate_states() -> dict[str, Any]:
+        async with db_session.AsyncSessionLocal() as db:
+            future_date = shanghai_now().date() + timedelta(days=30)
+            await db.execute(
+                update(KbDocument)
+                .where(
+                    KbDocument.tenant_id == tenant_id,
+                    KbDocument.kb_id == kb_id,
+                    KbDocument.doc_uid == seeded["deleted"]["doc_uid"],
+                )
+                .values(lifecycle_status=DocumentLifecycleStatus.DELETED.value),
+            )
+            await db.execute(
+                update(KbDocument)
+                .where(
+                    KbDocument.tenant_id == tenant_id,
+                    KbDocument.kb_id == kb_id,
+                    KbDocument.doc_uid == seeded["abolished"]["doc_uid"],
+                )
+                .values(lifecycle_status=DocumentLifecycleStatus.ABOLISHED.value),
+            )
+            await db.execute(
+                update(KbDocument)
+                .where(
+                    KbDocument.tenant_id == tenant_id,
+                    KbDocument.kb_id == kb_id,
+                    KbDocument.doc_uid == seeded["future"]["doc_uid"],
+                )
+                .values(effective_date=future_date),
+            )
+            await db.commit()
+
+            upgraded_v2 = await submit_document(
+                db,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                title="upgraded_manual.md",
+                content="# 升级手册 V2\n\n压差阀第二版全新巡检要求。\n",
+                mime_type="text/markdown",
+                client_doc_id="p1-doc-upgraded",
+                settings=settings,
+                storage_client=storage,
+            )
+            assert upgraded_v2["doc_version"] == 2
+            assert upgraded_v2["active_version"] == 2
+            return upgraded_v2
+
+    upgraded_v2 = asyncio.run(_mutate_states())
+
+    with TestClient(app) as client:
+        # 1. evaluate_applicability：按概念评估（无 doc_uid）应全部排除这 4 条失效/旧版断言。
+        r_concept_eval = client.post(
+            "/v1/ontology/applicability/evaluate",
+            headers=headers,
+            json={"facts": {"mode": "normal"}, "target_concept_uid": concept_uid},
+        )
+        assert r_concept_eval.status_code == 200, r_concept_eval.text
+        assert r_concept_eval.json()["data"]["evaluated_rule_count"] == 0
+        assert r_concept_eval.json()["data"]["applicable_clause_ids"] == []
+
+        # 2. evaluate_applicability：显式指定已删除 doc_uid 须返回 404。
+        r_del_eval = client.post(
+            "/v1/ontology/applicability/evaluate",
+            headers=headers,
+            json={"facts": {"mode": "normal"}, "doc_uid": seeded["deleted"]["doc_uid"]},
+        )
+        assert r_del_eval.status_code == 404
+        assert r_del_eval.json()["code"] == 40404
+
+        # 3. evaluate_applicability：显式指定已废止/未生效/已升级 doc_uid（当前视角）均应排除旧规则。
+        for key in ("abolished", "future", "upgraded_v1"):
+            r_eval = client.post(
+                "/v1/ontology/applicability/evaluate",
+                headers=headers,
+                json={"facts": {"mode": "normal"}, "doc_uid": seeded[key]["doc_uid"]},
+            )
+            assert r_eval.status_code == 200, r_eval.text
+            assert r_eval.json()["data"]["evaluated_rule_count"] == 0
+
+        # 4. 历史回放视角（valid_at 非空）允许回放非 DELETED 的已废止文档断言。
+        r_hist_abo = client.post(
+            "/v1/ontology/applicability/evaluate",
+            headers=headers,
+            json={
+                "facts": {"mode": "normal"},
+                "doc_uid": seeded["abolished"]["doc_uid"],
+                "valid_at": shanghai_now().isoformat(),
+            },
+        )
+        assert r_hist_abo.status_code == 200, r_hist_abo.text
+        assert r_hist_abo.json()["data"]["applicable_clause_ids"] == ["clause/abolished-v1"]
+
+    # 5. 验证 load_applicability_rules_for_hits 与 recall_chunks_by_concepts 严格排除失效与旧版断言。
+    async def _verify_ports_exclude_stale() -> None:
+        async with db_session.AsyncSessionLocal() as db:
+
+            def _make_hit(doc_uid: str, doc_version: int, build_uid: str, suffix: str) -> RecallHit:
+                return RecallHit(
+                    chunk=ChunkRecord(
+                        chunk_uid=f"hit-{suffix}",
+                        tenant_id=tenant_id,
+                        kb_id=kb_id,
+                        doc_uid=doc_uid,
+                        doc_version=doc_version,
+                        build_uid=build_uid,
+                        chunk_index=0,
+                        node_id="n1",
+                        parent_node_id=None,
+                        doc_title="manual",
+                        heading_path="manual",
+                        chunk_text="text",
+                        raw_text="text",
+                        page_start=1,
+                        std_code=None,
+                        doc_year=None,
+                        tag_facets=[],
+                        prov_boxes=[],
+                        token_count=10,
+                    ),
+                    score=0.9,
+                    channel="bm25",
+                    rank=1,
+                )
+
+            hits = [
+                _make_hit(seeded["deleted"]["doc_uid"], 1, seeded["deleted"]["build_uid"], "del"),
+                _make_hit(seeded["abolished"]["doc_uid"], 1, seeded["abolished"]["build_uid"], "abo"),
+                _make_hit(seeded["future"]["doc_uid"], 1, seeded["future"]["build_uid"], "fut"),
+                _make_hit(upgraded_v2["doc_uid"], 2, upgraded_v2["build_uid"], "upg-v2"),
+            ]
+            rules_map = await load_applicability_rules_for_hits(
+                db,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                hits=hits,
+            )
+            assert rules_map == {}
+
+            # 允许历史模式时命中 abolished/future 文档规则，deleted 与升级旧版 v1->v2 仍被严格排除。
+            hist_rules_map = await load_applicability_rules_for_hits(
+                db,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                hits=hits,
+                include_abolished=True,
+            )
+            assert set(hist_rules_map.keys()) == {"hit-abo", "hit-fut"}
+            assert "hit-del" not in hist_rules_map
+            assert "hit-upg-v2" not in hist_rules_map
+
+            # recall_chunks_by_concepts（allowed_build_uids=None）应排除全部失效/未来/旧版断言对应文档。
+            recalled = await recall_chunks_by_concepts(
+                db,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                query_plan=QueryPlan(raw_query="压差调节阀", expanded_terms=["压差调节阀"]),
+                expanded_concept_uids=[concept_uid],
+                index_store=chunk_index_store,
+                allowed_build_uids=None,
+            )
+            assert recalled == []
+
+    asyncio.run(_verify_ports_exclude_stale())
+
+    # 6. 为升级后的 v2 文档补录一条 doc_version=2 APPROVED 断言，验证仅 v2 规则生效。
+    with TestClient(app) as client:
+        r_v2_assert = client.post(
+            "/v1/ontology/assertions",
+            headers=headers,
+            json={
+                "subject_ref": "clause/upgraded-v2",
+                "target_concept_uid": concept_uid,
+                "doc_uid": upgraded_v2["doc_uid"],
+                "predicate": "APPLIES_TO",
+                "all_of": [{"field": "mode", "op": "eq", "value": "normal"}],
+                "conclusion": "concl_upgraded_v2",
+                "review_status": "APPROVED",
+            },
+        )
+        assert r_v2_assert.status_code == 201, r_v2_assert.text
+        assert r_v2_assert.json()["data"]["doc_version"] == 2
+
+        r_eval_v2 = client.post(
+            "/v1/ontology/applicability/evaluate",
+            headers=headers,
+            json={"facts": {"mode": "normal"}, "target_concept_uid": concept_uid},
+        )
+        assert r_eval_v2.status_code == 200
+        assert r_eval_v2.json()["data"]["evaluated_rule_count"] == 1
+        assert r_eval_v2.json()["data"]["applicable_clause_ids"] == ["clause/upgraded-v2"]
+
+    async def _verify_ports_accept_v2() -> None:
+        async with db_session.AsyncSessionLocal() as db:
+            v2_hit = RecallHit(
+                chunk=ChunkRecord(
+                    chunk_uid="hit-upg-v2-live",
+                    tenant_id=tenant_id,
+                    kb_id=kb_id,
+                    doc_uid=upgraded_v2["doc_uid"],
+                    doc_version=2,
+                    build_uid=upgraded_v2["build_uid"],
+                    chunk_index=0,
+                    node_id="n1",
+                    parent_node_id=None,
+                    doc_title="upgraded_manual.md",
+                    heading_path="upgraded_manual.md",
+                    chunk_text="text",
+                    raw_text="text",
+                    page_start=1,
+                    std_code=None,
+                    doc_year=None,
+                    tag_facets=[],
+                    prov_boxes=[],
+                    token_count=10,
+                ),
+                score=0.9,
+                channel="bm25",
+                rank=1,
+            )
+            rules_map = await load_applicability_rules_for_hits(
+                db,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                hits=[v2_hit],
+            )
+            assert list(rules_map.keys()) == ["hit-upg-v2-live"]
+            assert [r.clause_id for r in rules_map["hit-upg-v2-live"]] == ["clause/upgraded-v2"]
+
+            recalled = await recall_chunks_by_concepts(
+                db,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                query_plan=QueryPlan(raw_query="压差调节阀", expanded_terms=["压差调节阀"]),
+                expanded_concept_uids=[concept_uid],
+                index_store=chunk_index_store,
+                allowed_build_uids=None,
+            )
+            assert len(recalled) >= 1
+            assert all(hit.chunk.doc_uid == upgraded_v2["doc_uid"] and hit.chunk.doc_version == 2 for hit in recalled)
+
+    asyncio.run(_verify_ports_accept_v2())
+
+
+def test_p1_impact_excludes_rejected_stale_and_deleted_assertions(isolated_db: Path) -> None:
+    """回归验证 [P1-1]：文档影响分析排除 REJECTED 误报断言以及下游旧版本/已删除文档污染，同时保留 rejected 统计。"""
+    _ = isolated_db
+    tenant_id = "tenant-ont-p1-impact"
+    kb_id = "kb-ont-p1-impact"
+    settings = _make_settings()
+    storage = RustFSClient.from_settings(settings)
+
+    async def _seed_docs() -> dict[str, str]:
+        async with db_session.AsyncSessionLocal() as db:
+            d_main = await submit_document(
+                db,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                title="main_spec.md",
+                content="# 主规范\n\n换热机组运行规范。\n",
+                mime_type="text/markdown",
+                client_doc_id="p1-imp-main",
+                settings=settings,
+                storage_client=storage,
+            )
+            d_false_peer = await submit_document(
+                db,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                title="false_peer.md",
+                content="# 误报关联文档\n\n仅绑定到被拒绝概念。\n",
+                mime_type="text/markdown",
+                client_doc_id="p1-imp-false-peer",
+                settings=settings,
+                storage_client=storage,
+            )
+            d_rejected_peer = await submit_document(
+                db,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                title="rejected_peer.md",
+                content="# 下游被拒断言文档\n\n仅含被拒断言。\n",
+                mime_type="text/markdown",
+                client_doc_id="p1-imp-rej-peer",
+                settings=settings,
+                storage_client=storage,
+            )
+            d_stale_peer = await submit_document(
+                db,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                title="stale_peer.md",
+                content="# 旧版下游文档 V1\n\n旧版本绑定到真实概念。\n",
+                mime_type="text/markdown",
+                client_doc_id="p1-imp-stale-peer",
+                settings=settings,
+                storage_client=storage,
+            )
+            d_deleted_peer = await submit_document(
+                db,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                title="deleted_peer.md",
+                content="# 已删下游文档\n\n绑定到真实概念。\n",
+                mime_type="text/markdown",
+                client_doc_id="p1-imp-del-peer",
+                settings=settings,
+                storage_client=storage,
+            )
+            return {
+                "main": str(d_main["doc_uid"]),
+                "false_peer": str(d_false_peer["doc_uid"]),
+                "rejected_peer": str(d_rejected_peer["doc_uid"]),
+                "stale_peer": str(d_stale_peer["doc_uid"]),
+                "deleted_peer": str(d_deleted_peer["doc_uid"]),
+            }
+
+    docs = asyncio.run(_seed_docs())
+    app = create_app(settings=settings)
+    headers = _headers(tenant_id, kb_id)
+
+    with TestClient(app) as client:
+        real_concept = client.post(
+            "/v1/ontology/concepts",
+            headers=headers,
+            json={"concept_code": "heat_exchanger", "canonical_label": "换热机组", "review_status": "APPROVED"},
+        ).json()["data"]["concept_uid"]
+        false_concept = client.post(
+            "/v1/ontology/concepts",
+            headers=headers,
+            json={"concept_code": "false_positive_concept", "canonical_label": "误报概念", "review_status": "APPROVED"},
+        ).json()["data"]["concept_uid"]
+        false_entity = client.post(
+            "/v1/ontology/entities",
+            headers=headers,
+            json={
+                "concept_uid": false_concept,
+                "namespace": "site-z",
+                "external_asset_code": "FP-01",
+                "entity_name": "误报资产实体",
+            },
+        ).json()["data"]["entity_uid"]
+
+        # 主文档：1 条真实 APPROVED 断言 + 1 条人工 REJECTED 误报断言。
+        assert (
+            client.post(
+                "/v1/ontology/assertions",
+                headers=headers,
+                json={
+                    "subject_ref": "main/real-clause",
+                    "target_concept_uid": real_concept,
+                    "doc_uid": docs["main"],
+                    "predicate": "APPLIES_TO",
+                    "review_status": "APPROVED",
+                },
+            ).status_code
+            == 201
+        )
+        fp_assertion_uid = client.post(
+            "/v1/ontology/assertions",
+            headers=headers,
+            json={
+                "subject_ref": "main/fp-clause",
+                "subject_entity_uid": false_entity,
+                "target_concept_uid": false_concept,
+                "doc_uid": docs["main"],
+                "predicate": "APPLIES_TO",
+                "review_status": "CANDIDATE",
+            },
+        ).json()["data"]["assertion_uid"]
+        assert (
+            client.post(
+                f"/v1/ontology/assertions/{fp_assertion_uid}/review",
+                headers=headers,
+                json={"action": "REJECT"},
+            ).status_code
+            == 200
+        )
+
+        # 下游 1：绑定在被拒概念 false_concept 上，不应被主文档 REJECTED 断言拉入影响范围。
+        assert (
+            client.post(
+                "/v1/ontology/assertions",
+                headers=headers,
+                json={
+                    "subject_ref": "fp_peer/clause",
+                    "target_concept_uid": false_concept,
+                    "doc_uid": docs["false_peer"],
+                    "predicate": "APPLIES_TO",
+                    "review_status": "APPROVED",
+                },
+            ).status_code
+            == 201
+        )
+
+        # 下游 2：绑定在 real_concept 上但已被 REJECTED。
+        rej_peer_uid = client.post(
+            "/v1/ontology/assertions",
+            headers=headers,
+            json={
+                "subject_ref": "rej_peer/clause",
+                "target_concept_uid": real_concept,
+                "doc_uid": docs["rejected_peer"],
+                "predicate": "APPLIES_TO",
+                "review_status": "CANDIDATE",
+            },
+        ).json()["data"]["assertion_uid"]
+        assert (
+            client.post(
+                f"/v1/ontology/assertions/{rej_peer_uid}/review",
+                headers=headers,
+                json={"action": "REJECT"},
+            ).status_code
+            == 200
+        )
+
+        # 下游 3：v1 断言绑定在 real_concept 上，随后文档升级为 v2。
+        assert (
+            client.post(
+                "/v1/ontology/assertions",
+                headers=headers,
+                json={
+                    "subject_ref": "stale_peer/clause-v1",
+                    "target_concept_uid": real_concept,
+                    "doc_uid": docs["stale_peer"],
+                    "predicate": "APPLIES_TO",
+                    "review_status": "APPROVED",
+                },
+            ).status_code
+            == 201
+        )
+
+        # 下游 4：绑定在 real_concept 上，随后文档被标记为 DELETED。
+        assert (
+            client.post(
+                "/v1/ontology/assertions",
+                headers=headers,
+                json={
+                    "subject_ref": "del_peer/clause",
+                    "target_concept_uid": real_concept,
+                    "doc_uid": docs["deleted_peer"],
+                    "predicate": "APPLIES_TO",
+                    "review_status": "APPROVED",
+                },
+            ).status_code
+            == 201
+        )
+
+    async def _upgrade_and_delete_peers() -> None:
+        async with db_session.AsyncSessionLocal() as db:
+            await submit_document(
+                db,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                title="stale_peer.md",
+                content="# 新版下游文档 V2\n\n升级后不再引用旧断言。\n",
+                mime_type="text/markdown",
+                client_doc_id="p1-imp-stale-peer",
+                settings=settings,
+                storage_client=storage,
+            )
+            await db.execute(
+                update(KbDocument)
+                .where(
+                    KbDocument.tenant_id == tenant_id,
+                    KbDocument.kb_id == kb_id,
+                    KbDocument.doc_uid == docs["deleted_peer"],
+                )
+                .values(lifecycle_status=DocumentLifecycleStatus.DELETED.value),
+            )
+            await db.commit()
+
+    asyncio.run(_upgrade_and_delete_peers())
+
+    with TestClient(app) as client:
+        r_impact = client.get(f"/v1/ontology/impact/{docs['main']}", headers=headers)
+        assert r_impact.status_code == 200, r_impact.text
+        impact = r_impact.json()["data"]
+
+        assert impact["summary"]["approved_assertions"] == 1
+        assert impact["summary"]["rejected_assertions"] == 1
+        assert len(impact["assertions"]["rejected"]) == 1
+        assert impact["direct_concept_uids"] == [real_concept]
+        assert impact["closure_concept_uids"] == [real_concept]
+        assert false_concept not in impact["direct_concept_uids"]
+        assert false_concept not in impact["closure_concept_uids"]
+        assert all(ent["entity_uid"] != false_entity for ent in impact["entities"])
+        assert impact["downstream_documents"] == []
+
+
+def test_p1_atomic_cas_review_assertion_and_integrity_error_conflict(isolated_db: Path) -> None:
+    """回归验证 [P1-2]：review_assertion 原子 CAS 防重复审核与回滚，及并发唯一索引冲突转 409/40951。"""
+    _ = isolated_db
+    tenant_id = "tenant-ont-p1-cas"
+    kb_id = "kb-ont-p1-cas"
+    app = create_app(settings=_make_settings())
+    headers = _headers(tenant_id, kb_id)
+
+    with TestClient(app) as client:
+        concept_uid = client.post(
+            "/v1/ontology/concepts",
+            headers=headers,
+            json={"concept_code": "turbine_unit", "canonical_label": "涡轮机组", "review_status": "APPROVED"},
+        ).json()["data"]["concept_uid"]
+
+        v1_uid = client.post(
+            "/v1/ontology/assertions",
+            headers=headers,
+            json={
+                "subject_ref": "turbine/policy-1",
+                "target_concept_uid": concept_uid,
+                "predicate": "APPLIES_TO",
+                "review_status": "APPROVED",
+            },
+        ).json()["data"]["assertion_uid"]
+
+        cand_uid = client.post(
+            "/v1/ontology/assertions",
+            headers=headers,
+            json={
+                "subject_ref": "turbine/policy-1",
+                "target_concept_uid": concept_uid,
+                "predicate": "APPLIES_TO",
+                "review_status": "CANDIDATE",
+            },
+        ).json()["data"]["assertion_uid"]
+
+        # 1. 顺序重复审核：第二次审核须返回 409/40952。
+        r_first = client.post(
+            f"/v1/ontology/assertions/{cand_uid}/review",
+            headers=headers,
+            json={"action": "APPROVE"},
+        )
+        assert r_first.status_code == 200
+        assert r_first.json()["data"]["superseded_assertion_uids"] == [v1_uid]
+
+        r_second = client.post(
+            f"/v1/ontology/assertions/{cand_uid}/review",
+            headers=headers,
+            json={"action": "APPROVE"},
+        )
+        assert r_second.status_code == 409
+        assert r_second.json()["code"] == 40952
+
+        # 2. 模拟真并发 CAS 竞争：候选断言在初始 SELECT 后被另一事务抢先置为 REJECTED，
+        # 当前审批事务的 CAS UPDATE 命中 0 行后须完整回滚（不得误将现有 APPROVED 断言置为 SUPERSEDED）并返回 409/40952。
+        race_cand_uid = client.post(
+            "/v1/ontology/assertions",
+            headers=headers,
+            json={
+                "subject_ref": "turbine/policy-1",
+                "target_concept_uid": concept_uid,
+                "predicate": "APPLIES_TO",
+                "review_status": "CANDIDATE",
+            },
+        ).json()["data"]["assertion_uid"]
+
+    async def _simulate_cas_race_and_integrity_errors() -> None:
+        orig_supersede = ontology_service._supersede_open_approved_assertions
+
+        async def _racing_supersede(*args: Any, **kwargs: Any) -> tuple[list[str], datetime]:
+            # 在当前会话进入写事务前，由另一独立会话抢先将 race_cand_uid 置为 REJECTED，触发后续 CAS rowcount == 0。
+            async with db_session.AsyncSessionLocal() as rival_db:
+                await rival_db.execute(
+                    update(KbAssertion)
+                    .where(
+                        KbAssertion.tenant_id == tenant_id,
+                        KbAssertion.kb_id == kb_id,
+                        KbAssertion.assertion_uid == race_cand_uid,
+                    )
+                    .values(review_status=OntologyReviewStatus.REJECTED.value),
+                )
+                await rival_db.commit()
+            return await orig_supersede(*args, **kwargs)
+
+        async with db_session.AsyncSessionLocal() as db:
+            with (
+                patch.object(ontology_service, "_supersede_open_approved_assertions", side_effect=_racing_supersede),
+                pytest.raises(CustomException) as exc_info,
+            ):
+                await review_assertion(
+                    db,
+                    tenant_id,
+                    kb_id,
+                    race_cand_uid,
+                    action="APPROVE",
+                )
+            assert exc_info.value.status_code == 409
+            assert exc_info.value.custom_code == 40952
+
+        # 验证回滚彻底：原生效断言 cand_uid 仍保持 APPROVED 且 system_to 为空。
+        async with db_session.AsyncSessionLocal() as check_db:
+            current_approved = (
+                await check_db.execute(
+                    select(KbAssertion).where(
+                        KbAssertion.tenant_id == tenant_id,
+                        KbAssertion.kb_id == kb_id,
+                        KbAssertion.assertion_uid == cand_uid,
+                    ),
+                )
+            ).scalar_one()
+            assert current_approved.review_status == OntologyReviewStatus.APPROVED.value
+            assert current_approved.system_to is None
+
+        # 3. 真实数据库唯一约束冲突（软删除概念绕过前置检查触发 SQLite IntegrityError）-> 409/40951。
+        async with db_session.AsyncSessionLocal() as db:
+            db.add(
+                KbConcept(
+                    concept_uid="soft-del-concept-uid",
+                    tenant_id=tenant_id,
+                    kb_id=kb_id,
+                    concept_code="dup_race_concept",
+                    canonical_label="软删除占位概念",
+                    is_deleted=1,
+                ),
+            )
+            await db.commit()
+
+            with pytest.raises(CustomException) as concept_exc:
+                await create_concept(
+                    db,
+                    tenant_id,
+                    kb_id,
+                    concept_code="dup_race_concept",
+                    canonical_label="并发重复概念",
+                )
+            assert concept_exc.value.status_code == 409
+            assert concept_exc.value.custom_code == 40951
+
+        # 4. create_entity 并发写入冲突抛出 IntegrityError -> 回滚并转 409/40951。
+        async with db_session.AsyncSessionLocal() as db:
+            with (
+                patch.object(db, "flush", side_effect=IntegrityError("INSERT", {}, Exception("UNIQUE constraint failed"))),
+                pytest.raises(CustomException) as entity_exc,
+            ):
+                await create_entity(
+                    db,
+                    tenant_id,
+                    kb_id,
+                    concept_uid=concept_uid,
+                    namespace="site-race",
+                    external_asset_code="RACE-ENT-01",
+                    entity_name="并发重复实体",
+                )
+            assert entity_exc.value.status_code == 409
+            assert entity_exc.value.custom_code == 40951
+
+    asyncio.run(_simulate_cas_race_and_integrity_errors())

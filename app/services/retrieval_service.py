@@ -1105,6 +1105,7 @@ async def execute_retrieval(
                     tenant_id=tenant_id,
                     kb_id=kb_id,
                     hits=hits,
+                    include_abolished=include_abolished,
                 )
 
         uses_ontology_ops = any(node.op.startswith(("recall.concept@", "evidence.applicability@", "ontology.")) for node in compiled.nodes.values())

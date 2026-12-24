@@ -6,12 +6,16 @@
 
 from __future__ import annotations
 
+import hashlib
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, is_dataclass
-from datetime import datetime, timedelta
-from typing import Any
+from datetime import date, datetime, timedelta
+from typing import Any, cast
 
-from sqlalchemy import or_, select
+from sqlalchemy import or_, select, text, update
+from sqlalchemy.engine import CursorResult
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
@@ -61,6 +65,15 @@ _SCHEMA_HINT_KEYS: frozenset[str] = frozenset(
 def _to_naive_shanghai(value: datetime | None) -> datetime | None:
     """将日期时间规范化为无时区的上海本地时间以便与持久化列统一比较。"""
     return shanghai_datetime(value, naive=True)
+
+
+def _is_doc_currently_visible(doc: KbDocument, *, today: date) -> bool:
+    """校验文档在当前视角下是否满足 ACTIVE 生命周期、有效激活版本与生效日期约束。"""
+    if doc.lifecycle_status != DocumentLifecycleStatus.ACTIVE.value:
+        return False
+    if int(doc.active_version or 0) <= 0:
+        return False
+    return not (doc.effective_date is not None and doc.effective_date > today)
 
 
 def _format_dt(value: datetime | None) -> str | None:
@@ -357,7 +370,16 @@ async def create_concept(
         review_status=review_status,
     )
     session.add(created)
-    await session.commit()
+    try:
+        await session.flush()
+        await session.commit()
+    except IntegrityError as exc:
+        await session.rollback()
+        raise CustomException(
+            status_code=409,
+            detail=f"概念编码或唯一标识冲突: {cleaned_code}",
+            custom_code=40951,
+        ) from exc
     await session.refresh(created)
 
     updated_nodes = _build_concept_nodes([*existing_concepts, created])
@@ -588,7 +610,16 @@ async def create_entity(
         attributes_json=merged_attrs,
     )
     session.add(entity)
-    await session.commit()
+    try:
+        await session.flush()
+        await session.commit()
+    except IntegrityError as exc:
+        await session.rollback()
+        raise CustomException(
+            status_code=409,
+            detail=f"命名空间 {cleaned_namespace} 下外部资产编码已存在: {cleaned_asset_code}",
+            custom_code=40951,
+        ) from exc
     await session.refresh(entity)
     return _serialize_entity(entity)
 
@@ -784,6 +815,28 @@ def _validate_assertion_against_concept(
         )
 
 
+async def _acquire_assertion_supersession_lock(
+    session: AsyncSession,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    subject_ref: str,
+    predicate: str,
+) -> None:
+    """在 PostgreSQL 方言下获取事务级咨询锁以串行化同一主语与谓词的并发审批替代。"""
+    bind = session.get_bind()
+    dialect_name = bind.dialect.name if bind is not None else ""
+    if dialect_name != "postgresql":
+        return
+    lock_payload = f"{tenant_id}\x1f{kb_id}\x1f{subject_ref}\x1f{predicate}".encode()
+    lock_key = int.from_bytes(
+        hashlib.blake2b(lock_payload, digest_size=8).digest(),
+        byteorder="big",
+        signed=True,
+    )
+    await session.execute(text("SELECT pg_advisory_xact_lock(:lock_key)"), {"lock_key": lock_key})
+
+
 async def _supersede_open_approved_assertions(
     session: AsyncSession,
     *,
@@ -796,7 +849,15 @@ async def _supersede_open_approved_assertions(
     explicit_timestamp: bool,
 ) -> tuple[list[str], datetime]:
     """原子闭合同一 (tenant_id, kb_id, subject_ref, predicate) 下所有开放 APPROVED 断言。"""
-    stmt = select(KbAssertion).where(
+    await _acquire_assertion_supersession_lock(
+        session,
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        subject_ref=subject_ref,
+        predicate=predicate,
+    )
+
+    stmt = select(KbAssertion.assertion_uid, KbAssertion.system_from).where(
         KbAssertion.tenant_id == tenant_id,
         KbAssertion.kb_id == kb_id,
         KbAssertion.subject_ref == subject_ref,
@@ -808,28 +869,52 @@ async def _supersede_open_approved_assertions(
     if exclude_assertion_uid:
         stmt = stmt.where(KbAssertion.assertion_uid != exclude_assertion_uid)
 
-    open_rows = list((await session.execute(stmt.order_by(KbAssertion.id.asc()))).scalars().all())
+    open_rows = list((await session.execute(stmt.order_by(KbAssertion.id.asc()))).all())
     if not open_rows:
         return ([], superseded_at)
 
     effective_ts = superseded_at
     if not explicit_timestamp:
-        max_existing_from = max((row.system_from for row in open_rows if row.system_from is not None), default=None)
+        max_existing_from = max((sys_from for _, sys_from in open_rows if sys_from is not None), default=None)
         if max_existing_from is not None and effective_ts <= max_existing_from:
             effective_ts = max_existing_from + timedelta(microseconds=1)
 
     superseded_uids: list[str] = []
+    final_closed_to = effective_ts
     final_new_system_from = effective_ts
-    for old_row in open_rows:
+    for old_uid, old_sys_from in open_rows:
         closed_system_to, new_system_from = compute_supersession_window(
-            existing_system_from=old_row.system_from,
+            existing_system_from=old_sys_from,
             superseded_at=effective_ts,
         )
-        old_row.system_to = closed_system_to
-        old_row.review_status = OntologyReviewStatus.SUPERSEDED.value
-        old_row.touch()
-        superseded_uids.append(old_row.assertion_uid)
+        superseded_uids.append(str(old_uid))
+        final_closed_to = closed_system_to
         final_new_system_from = new_system_from
+
+    now_audit = shanghai_now(naive=True)
+    now_epoch_ts = int(time.time())
+    upd = (
+        update(KbAssertion)
+        .where(
+            KbAssertion.tenant_id == tenant_id,
+            KbAssertion.kb_id == kb_id,
+            KbAssertion.subject_ref == subject_ref,
+            KbAssertion.predicate == predicate,
+            KbAssertion.review_status == OntologyReviewStatus.APPROVED.value,
+            KbAssertion.system_to.is_(None),
+            or_(KbAssertion.is_deleted.is_(None), KbAssertion.is_deleted == 0),
+        )
+        .values(
+            review_status=OntologyReviewStatus.SUPERSEDED.value,
+            system_to=final_closed_to,
+            update_time=now_audit,
+            update_timestamp=now_epoch_ts,
+        )
+        .execution_options(synchronize_session="fetch")
+    )
+    if exclude_assertion_uid:
+        upd = upd.where(KbAssertion.assertion_uid != exclude_assertion_uid)
+    await session.execute(upd)
 
     return (superseded_uids, final_new_system_from)
 
@@ -1140,6 +1225,8 @@ async def review_assertion(
 
     explicit_ts = reviewed_at is not None
     now_ts = _to_naive_shanghai(reviewed_at) or shanghai_now(naive=True)
+    now_audit = shanghai_now(naive=True)
+    now_epoch_ts = int(time.time())
     superseded_uids: list[str] = []
 
     if target_status == OntologyReviewStatus.APPROVED.value:
@@ -1157,19 +1244,46 @@ async def review_assertion(
             superseded_at=now_ts,
             explicit_timestamp=explicit_ts,
         )
-        row.valid_from = next_valid_from
-        row.valid_to = next_valid_to
-        row.review_status = OntologyReviewStatus.APPROVED.value
-        row.system_from = effective_system_from
-        row.system_to = None
-        row.touch()
+        cas_values: dict[str, Any] = {
+            "valid_from": next_valid_from,
+            "valid_to": next_valid_to,
+            "review_status": OntologyReviewStatus.APPROVED.value,
+            "system_from": effective_system_from,
+            "system_to": None,
+            "update_time": now_audit,
+            "update_timestamp": now_epoch_ts,
+        }
     else:
         close_ts = now_ts
         if not explicit_ts and row.system_from is not None and close_ts < row.system_from:
             close_ts = row.system_from
-        row.review_status = OntologyReviewStatus.REJECTED.value
-        row.system_to = close_ts
-        row.touch()
+        cas_values = {
+            "review_status": OntologyReviewStatus.REJECTED.value,
+            "system_to": close_ts,
+            "update_time": now_audit,
+            "update_timestamp": now_epoch_ts,
+        }
+
+    cas_stmt = (
+        update(KbAssertion)
+        .where(
+            KbAssertion.tenant_id == tenant_id,
+            KbAssertion.kb_id == kb_id,
+            KbAssertion.assertion_uid == assertion_uid,
+            KbAssertion.review_status == OntologyReviewStatus.CANDIDATE.value,
+            or_(KbAssertion.is_deleted.is_(None), KbAssertion.is_deleted == 0),
+        )
+        .values(**cas_values)
+        .execution_options(synchronize_session="fetch")
+    )
+    cas_result = cast(CursorResult[Any], await session.execute(cas_stmt))
+    if (cas_result.rowcount or 0) != 1:
+        await session.rollback()
+        raise CustomException(
+            status_code=409,
+            detail=f"断言已被其他请求审核，无法重复审核: {assertion_uid}",
+            custom_code=40952,
+        )
 
     await session.commit()
     await session.refresh(row)
@@ -1211,6 +1325,30 @@ async def evaluate_applicability(
     system_at: datetime | None = None,
 ) -> dict[str, Any]:
     """基于开放世界语义与多条款隔离评估显式规则或当前知识库生效 APPROVED 断言规则。"""
+    bitemporal_mode = valid_at is not None or system_at is not None
+    now_ts = shanghai_now(naive=True)
+    today = now_ts.date()
+    cleaned_doc_uid = doc_uid.strip() if isinstance(doc_uid, str) and doc_uid.strip() else None
+
+    explicit_doc: KbDocument | None = None
+    if cleaned_doc_uid is not None:
+        explicit_doc = (
+            await session.execute(
+                select(KbDocument).where(
+                    KbDocument.tenant_id == tenant_id,
+                    KbDocument.kb_id == kb_id,
+                    KbDocument.doc_uid == cleaned_doc_uid,
+                    KbDocument.lifecycle_status != DocumentLifecycleStatus.DELETED.value,
+                ),
+            )
+        ).scalar_one_or_none()
+        if explicit_doc is None:
+            raise CustomException(
+                status_code=404,
+                detail=f"来源文档不存在于当前知识库: {cleaned_doc_uid}",
+                custom_code=40404,
+            )
+
     resolved_rules: list[ClauseApplicabilityRule] = []
     if rules is not None:
         for rule in rules:
@@ -1226,9 +1364,9 @@ async def evaluate_applicability(
                         conclusion=str(rule["conclusion"]) if isinstance(rule.get("conclusion"), str) else None,
                     ),
                 )
+    elif explicit_doc is not None and not bitemporal_mode and not _is_doc_currently_visible(explicit_doc, today=today):
+        resolved_rules = []
     else:
-        bitemporal_mode = valid_at is not None or system_at is not None
-        now_ts = shanghai_now(naive=True)
         resolved_valid_at = _to_naive_shanghai(valid_at) or now_ts
         resolved_system_at = _to_naive_shanghai(system_at) or now_ts
 
@@ -1252,12 +1390,30 @@ async def evaluate_applicability(
                 KbAssertion.system_to.is_(None),
             )
 
-        if doc_uid is not None and doc_uid.strip():
-            stmt = stmt.where(KbAssertion.doc_uid == doc_uid.strip())
+        if cleaned_doc_uid is not None:
+            stmt = stmt.where(KbAssertion.doc_uid == cleaned_doc_uid)
         if target_concept_uid is not None and target_concept_uid.strip():
             stmt = stmt.where(KbAssertion.target_concept_uid == target_concept_uid.strip())
 
         assertion_rows = list((await session.execute(stmt.order_by(KbAssertion.id.asc()))).scalars().all())
+        host_doc_uids = sorted({row.doc_uid for row in assertion_rows if row.doc_uid})
+        host_docs_by_uid: dict[str, KbDocument] = {}
+        if host_doc_uids:
+            host_doc_rows = list(
+                (
+                    await session.execute(
+                        select(KbDocument).where(
+                            KbDocument.tenant_id == tenant_id,
+                            KbDocument.kb_id == kb_id,
+                            KbDocument.doc_uid.in_(host_doc_uids),
+                        ),
+                    )
+                )
+                .scalars()
+                .all(),
+            )
+            host_docs_by_uid = {doc_row.doc_uid: doc_row for doc_row in host_doc_rows}
+
         for row in assertion_rows:
             if not is_bitemporal_visible(
                 valid_from=row.valid_from,
@@ -1268,6 +1424,14 @@ async def evaluate_applicability(
                 system_at=resolved_system_at,
             ):
                 continue
+            if row.doc_uid:
+                host_doc = host_docs_by_uid.get(row.doc_uid)
+                if host_doc is None or host_doc.lifecycle_status == DocumentLifecycleStatus.DELETED.value:
+                    continue
+                if not bitemporal_mode and not _is_doc_currently_visible(host_doc, today=today):
+                    continue
+                if int(row.doc_version or 0) > 0 and int(row.doc_version) != int(host_doc.active_version or 0):
+                    continue
             resolved_rules.append(_assertion_to_rule(row))
 
     evaluation = evaluate_clauses_with_isolation(resolved_rules, dict(facts))
@@ -1277,7 +1441,9 @@ async def evaluate_applicability(
         "outcomes": [_normalize_outcome_item(item) for item in raw_outcomes],
         "applicable_clause_ids": [str(cid) for cid in (evaluation.get("applicable_clause_ids") or [])],
         "excluded_clause_ids": [str(cid) for cid in (evaluation.get("excluded_clause_ids") or [])],
+        "mismatched_clause_ids": [str(cid) for cid in (evaluation.get("mismatched_clause_ids") or [])],
         "pending_clause_ids": [str(cid) for cid in (evaluation.get("pending_clause_ids") or [])],
+        "conflict_clause_ids": [str(cid) for cid in (evaluation.get("conflict_clause_ids") or [])],
         "missing_slots": [str(slot) for slot in (evaluation.get("missing_slots") or [])],
         "conflicts": [dict(c) for c in (evaluation.get("conflicts") or []) if isinstance(c, Mapping)],
         "evaluated_rule_count": len(resolved_rules),
@@ -1337,6 +1503,8 @@ async def analyze_document_ontology_impact(
         serialized = _serialize_assertion(row)
         bucket_key = row.review_status.lower()
         grouped_assertions.setdefault(bucket_key, []).append(serialized)
+        if row.review_status == OntologyReviewStatus.REJECTED.value:
+            continue
         if row.target_concept_uid and row.target_concept_uid not in direct_concept_uids:
             direct_concept_uids.append(row.target_concept_uid)
         if serialized["subject_entity_uid"]:
@@ -1371,25 +1539,32 @@ async def analyze_document_ontology_impact(
     linked_entity_uids = {entity.entity_uid for entity in linked_entity_rows}
     linked_entities = [_serialize_entity(entity) for entity in linked_entity_rows]
 
-    # 查找共享概念闭包或共享实体的其他文档断言。
+    # 查找共享概念闭包或共享实体的其他文档断言（排除已拒绝、已删除文档与过时版本断言）。
     downstream_meta: dict[str, dict[str, set[str]]] = {}
     if closure_set or linked_entity_uids:
-        other_assertions = list(
+        other_assertion_rows = list(
             (
                 await session.execute(
-                    select(KbAssertion).where(
+                    select(KbAssertion, KbDocument)
+                    .join(
+                        KbDocument,
+                        (KbDocument.tenant_id == KbAssertion.tenant_id) & (KbDocument.kb_id == KbAssertion.kb_id) & (KbDocument.doc_uid == KbAssertion.doc_uid),
+                    )
+                    .where(
                         KbAssertion.tenant_id == tenant_id,
                         KbAssertion.kb_id == kb_id,
                         KbAssertion.doc_uid != doc_uid,
                         KbAssertion.doc_uid != "",
+                        KbAssertion.review_status != OntologyReviewStatus.REJECTED.value,
                         or_(KbAssertion.is_deleted.is_(None), KbAssertion.is_deleted == 0),
+                        KbDocument.lifecycle_status != DocumentLifecycleStatus.DELETED.value,
                     ),
                 )
-            )
-            .scalars()
-            .all(),
+            ).all(),
         )
-        for other in other_assertions:
+        for other, other_doc in other_assertion_rows:
+            if int(other.doc_version or 0) > 0 and int(other.doc_version) != int(other_doc.active_version or 0):
+                continue
             _, meta = _decode_all_of_json(other.all_of_json)
             other_entity_uid = str(meta["subject_entity_uid"]) if isinstance(meta.get("subject_entity_uid"), str) else None
             matched_concept = other.target_concept_uid in closure_set
@@ -1620,9 +1795,45 @@ async def recall_chunks_by_concepts(
     ]
 
     allowed_build_set = set(allowed_build_uids) if allowed_build_uids is not None else None
+    today = now_ts.date()
+    candidate_doc_uids = sorted({row.doc_uid for row in visible_assertions if row.doc_uid})
+    eligible_docs_by_uid: dict[str, KbDocument] = {}
+    docs_ordered: list[KbDocument] = []
+
+    if candidate_doc_uids:
+        doc_stmt = select(KbDocument).where(
+            KbDocument.tenant_id == tenant_id,
+            KbDocument.kb_id == kb_id,
+            KbDocument.doc_uid.in_(candidate_doc_uids),
+            KbDocument.active_version > 0,
+            KbDocument.active_build_uid.is_not(None),
+            KbDocument.lifecycle_status != DocumentLifecycleStatus.DELETED.value,
+        )
+        if allowed_build_set is None:
+            doc_stmt = doc_stmt.where(
+                KbDocument.lifecycle_status == DocumentLifecycleStatus.ACTIVE.value,
+                or_(KbDocument.effective_date.is_(None), KbDocument.effective_date <= today),
+            )
+        docs = list((await session.execute(doc_stmt.order_by(KbDocument.doc_uid.asc()))).scalars().all())
+        for doc in docs:
+            if not doc.active_build_uid:
+                continue
+            if allowed_build_set is not None:
+                if doc.active_build_uid not in allowed_build_set:
+                    continue
+            elif not _is_doc_currently_visible(doc, today=today):
+                continue
+            eligible_docs_by_uid[doc.doc_uid] = doc
+            docs_ordered.append(doc)
+
     preferred_nodes_by_doc: dict[str, set[str]] = {}
     doc_priority: dict[str, float] = {}
     for row in visible_assertions:
+        host_doc = eligible_docs_by_uid.get(row.doc_uid)
+        if host_doc is None:
+            continue
+        if int(row.doc_version or 0) > 0 and int(row.doc_version) != int(host_doc.active_version or 0):
+            continue
         doc_priority[row.doc_uid] = max(doc_priority.get(row.doc_uid, 0.0), 1.0)
         if row.node_id:
             preferred_nodes_by_doc.setdefault(row.doc_uid, set()).add(row.node_id)
@@ -1631,27 +1842,11 @@ async def recall_chunks_by_concepts(
     seen_chunk_uids: set[str] = set()
 
     if doc_priority:
-        docs = list(
-            (
-                await session.execute(
-                    select(KbDocument).where(
-                        KbDocument.tenant_id == tenant_id,
-                        KbDocument.kb_id == kb_id,
-                        KbDocument.doc_uid.in_(sorted(doc_priority.keys())),
-                        KbDocument.active_version > 0,
-                        KbDocument.active_build_uid.is_not(None),
-                        KbDocument.lifecycle_status != DocumentLifecycleStatus.DELETED.value,
-                    ),
-                )
-            )
-            .scalars()
-            .all(),
-        )
-        for doc in docs:
+        for doc in docs_ordered:
+            if doc.doc_uid not in doc_priority:
+                continue
             build_uid = doc.active_build_uid
             if not build_uid:
-                continue
-            if allowed_build_set is not None and build_uid not in allowed_build_set:
                 continue
 
             doc_chunks = index_store.list_doc_chunks(tenant_id, kb_id, doc.doc_uid, build_uid=build_uid)
@@ -1781,6 +1976,7 @@ async def load_applicability_rules_for_hits(
     tenant_id: str,
     kb_id: str,
     hits: Sequence[RecallHit],
+    include_abolished: bool = False,
 ) -> dict[str, list[ClauseApplicabilityRule]]:
     """为已通过可见性门控的检索命中加载当前生效 APPROVED 适用性规则映射。"""
     if not hits:
@@ -1791,6 +1987,36 @@ async def load_applicability_rules_for_hits(
         return {}
 
     now_ts = shanghai_now(naive=True)
+    today = now_ts.date()
+    doc_rows = list(
+        (
+            await session.execute(
+                select(KbDocument).where(
+                    KbDocument.tenant_id == tenant_id,
+                    KbDocument.kb_id == kb_id,
+                    KbDocument.doc_uid.in_(doc_uids),
+                    KbDocument.active_version > 0,
+                    KbDocument.lifecycle_status != DocumentLifecycleStatus.DELETED.value,
+                ),
+            )
+        )
+        .scalars()
+        .all(),
+    )
+    visible_docs: dict[str, KbDocument] = {}
+    allowed_statuses = {DocumentLifecycleStatus.ACTIVE.value}
+    if include_abolished:
+        allowed_statuses.add(DocumentLifecycleStatus.ABOLISHED.value)
+    for doc_row in doc_rows:
+        if doc_row.lifecycle_status not in allowed_statuses:
+            continue
+        if not include_abolished and not _is_doc_currently_visible(doc_row, today=today):
+            continue
+        visible_docs[doc_row.doc_uid] = doc_row
+
+    if not visible_docs:
+        return {}
+
     assertion_rows = list(
         (
             await session.execute(
@@ -1798,7 +2024,7 @@ async def load_applicability_rules_for_hits(
                 .where(
                     KbAssertion.tenant_id == tenant_id,
                     KbAssertion.kb_id == kb_id,
-                    KbAssertion.doc_uid.in_(doc_uids),
+                    KbAssertion.doc_uid.in_(sorted(visible_docs.keys())),
                     KbAssertion.review_status == OntologyReviewStatus.APPROVED.value,
                     KbAssertion.system_to.is_(None),
                     or_(KbAssertion.is_deleted.is_(None), KbAssertion.is_deleted == 0),
@@ -1810,7 +2036,7 @@ async def load_applicability_rules_for_hits(
         .all(),
     )
 
-    rules_by_doc: dict[str, list[tuple[str | None, ClauseApplicabilityRule]]] = {}
+    rules_by_doc: dict[str, list[tuple[int, str | None, ClauseApplicabilityRule]]] = {}
     for row in assertion_rows:
         if not is_bitemporal_visible(
             valid_from=row.valid_from,
@@ -1821,14 +2047,21 @@ async def load_applicability_rules_for_hits(
             system_at=now_ts,
         ):
             continue
-        rules_by_doc.setdefault(row.doc_uid, []).append((row.node_id, _assertion_to_rule(row)))
+        rules_by_doc.setdefault(row.doc_uid, []).append(
+            (int(row.doc_version or 0), row.node_id, _assertion_to_rule(row)),
+        )
 
     if not rules_by_doc:
         return {}
 
     mapped: dict[str, list[ClauseApplicabilityRule]] = {}
     for hit in hits:
-        doc_entries = rules_by_doc.get(hit.chunk.doc_uid, [])
+        host_doc = visible_docs.get(hit.chunk.doc_uid)
+        if host_doc is None or int(host_doc.active_version or 0) != int(hit.chunk.doc_version):
+            continue
+        doc_entries = [
+            (node_id, rule) for doc_ver, node_id, rule in rules_by_doc.get(hit.chunk.doc_uid, []) if doc_ver <= 0 or doc_ver == hit.chunk.doc_version
+        ]
         if not doc_entries:
             continue
         chunk_rules = [rule for node_id, rule in doc_entries if node_id is None or node_id == hit.chunk.node_id]

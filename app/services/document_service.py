@@ -193,6 +193,9 @@ def _serialize_chunk(chunk: ChunkRecord) -> dict[str, Any]:
         "tag_facets": list(chunk.tag_facets),
         "prov_boxes": list(chunk.prov_boxes),
         "token_count": chunk.token_count,
+        "concept_uids": list(chunk.concept_uids),
+        "entity_uids": list(chunk.entity_uids),
+        "assertions": [dict(item) for item in chunk.assertions],
     }
 
 
@@ -1147,6 +1150,9 @@ async def execute_claimed_ingest_run(
         repair_metrics = dict(
             exec_context.get("_repair_metrics") or operator_metrics.get("repair") or operator_metrics.get("repair_metrics") or {},
         )
+        ontology_metrics = dict(
+            exec_context.get("_ontology_metrics") or operator_metrics.get("ontology") or operator_metrics.get("ontology_metrics") or {},
+        )
         operator_traces = [trace.to_dict() for trace in traces]
         all_warnings: list[dict[str, Any]] = [*precheck_warnings, *dom.warnings]
 
@@ -1411,6 +1417,7 @@ async def execute_claimed_ingest_run(
             "operator_traces": operator_traces,
             "vision_metrics": vision_metrics,
             "repair_metrics": repair_metrics,
+            "ontology_metrics": ontology_metrics,
         }
         if window_checkpoints:
             final_checkpoint["last_window_page"] = window_checkpoints[-1].get("page_end")

@@ -516,6 +516,21 @@ class DocumentChunkOut(BaseModel):
         description="切块估算 Token 数",
         examples=[120],
     )
+    concept_uids: list[str] = Field(
+        default_factory=list,
+        description="切块关联的受控本体概念标识列表",
+        examples=[[]],
+    )
+    entity_uids: list[str] = Field(
+        default_factory=list,
+        description="切块关联的受控资产实体标识列表",
+        examples=[[]],
+    )
+    assertions: list[dict[str, Any]] = Field(
+        default_factory=list,
+        description="切块抽取或绑定的候选断言载荷列表",
+        examples=[[]],
+    )
 
 
 class DocumentChunkPageOut(BaseModel):

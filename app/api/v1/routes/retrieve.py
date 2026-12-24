@@ -44,6 +44,7 @@ async def retrieve_knowledge(
         include_abolished=payload.include_abolished,
         allow_historical=scope.allow_historical,
         tag_filters=payload.tag_filters,
+        query_facts=payload.query_facts,
         debug_trace=payload.debug_trace,
         opensearch_gateway=opensearch_gateway,
         model_gateway=model_gateway,

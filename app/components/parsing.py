@@ -2314,6 +2314,8 @@ def build_ingest_handlers(
             operator_metrics["vision"] = dict(context["_vision_metrics"])
         if isinstance(context.get("_repair_metrics"), dict):
             operator_metrics["repair"] = dict(context["_repair_metrics"])
+        if isinstance(context.get("_ontology_metrics"), dict):
+            operator_metrics["ontology"] = dict(context["_ontology_metrics"])
 
         return IndexBundle(
             dom=dom,

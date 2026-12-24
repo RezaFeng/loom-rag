@@ -44,6 +44,11 @@ class RetrieveIn(BaseModel):
         description="显式标签过滤条件列表",
         examples=[["org_domain:信息安全"]],
     )
+    query_facts: dict[str, Any] | None = Field(
+        default=None,
+        description="可选查询事实槽位键值对（供本体适用性算子按开放世界语义判定条款）",
+        examples=[None],
+    )
     debug_trace: bool = Field(
         default=False,
         description="是否返回逐算子耗时与融合明细的白盒诊断瀑布流",
