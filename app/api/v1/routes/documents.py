@@ -235,6 +235,7 @@ async def remove_document(
 ) -> JSONResponse:
     """将文档标记为已删除、清除索引切块并写入 DELETE_VERSION 事务发件箱。"""
     settings: BaseConfig = getattr(request.app.state, "settings", None) or get_config()
+    storage_client = getattr(request.app.state, "rustfs_client", None)
     opensearch_gateway = getattr(request.app.state, "opensearch_gateway", None)
     result = await delete_document(
         db,
@@ -243,6 +244,7 @@ async def remove_document(
         doc_uid=doc_uid,
         settings=settings,
         opensearch_gateway=opensearch_gateway,
+        storage_client=storage_client,
     )
     return api_response(data=result)
 

@@ -190,6 +190,7 @@ class BaseConfig(BaseSettings):
     AUTH_CLOCK_SKEW_SECONDS: int = 300
 
     WEBHOOK_HMAC_SECRET: str = ""
+    MCP_CURSOR_SECRET: str = ""
 
     @property
     def ENV_NAME(self) -> str:

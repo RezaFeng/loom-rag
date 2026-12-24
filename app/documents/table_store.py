@@ -25,6 +25,8 @@ MAX_QUERY_LIMIT = 50
 DEFAULT_QUERY_LIMIT = 20
 FUZZY_COLUMN_CUTOFF = 0.75
 COLUMNAR_FORMAT_VERSION = "columnar_json_zlib/v1"
+DEFAULT_MAX_COMPRESSED_TABLE_BYTES = 16 * 1024 * 1024
+DEFAULT_MAX_UNCOMPRESSED_TABLE_BYTES = 64 * 1024 * 1024
 
 SUPPORTED_FILTER_OPS: frozenset[str] = frozenset(
     {
@@ -71,6 +73,7 @@ _BOOL_FALSE_TOKENS: frozenset[str] = frozenset({"false", "no", "否"})
 
 _MARKDOWN_SEP_PATTERN = re.compile(r"^\s*\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?\s*$")
 _HEADER_UNIT_PATTERN = re.compile(r"[（(\[]([^（）()\[\]]{1,24})[）)\]]\s*$")
+_ORDER_BY_DIR_SUFFIX_PATTERN = re.compile(r"^(?P<col>.+?)\s+(?P<dir>asc|desc)$", re.IGNORECASE)
 
 _KNOWN_TRAILING_UNITS: tuple[str, ...] = (
     # 复合速率与比例单位（长词优先匹配）
@@ -554,11 +557,36 @@ def serialize_columnar_table(payload: Mapping[str, Any]) -> bytes:
     return zlib.compress(raw_json, level=6)
 
 
-def deserialize_columnar_table(blob: bytes) -> dict[str, Any]:
-    """解压并校验标准库 zlib 列式 JSON 表格载荷。"""
+def deserialize_columnar_table(
+    blob: bytes,
+    max_compressed_bytes: int = DEFAULT_MAX_COMPRESSED_TABLE_BYTES,
+    max_uncompressed_bytes: int = DEFAULT_MAX_UNCOMPRESSED_TABLE_BYTES,
+) -> dict[str, Any]:
+    """有界解压并校验标准库 zlib 列式 JSON 表格载荷，防止压缩炸弹耗尽内存。"""
+    max_compressed_limit = max(1, int(max_compressed_bytes))
+    max_uncompressed_limit = max(1, int(max_uncompressed_bytes))
+
+    if len(blob) > max_compressed_limit:
+        raise CustomException(
+            status_code=413,
+            detail=f"结构化表格列存压缩数据超出安全上限（{len(blob)} > {max_compressed_limit} 字节）",
+            custom_code=41302,
+        )
+
     try:
-        decompressed = zlib.decompress(blob)
-        parsed = json.loads(decompressed.decode("utf-8"))
+        decompressor = zlib.decompressobj()
+        raw = decompressor.decompress(blob, max_uncompressed_limit + 1)
+        if len(raw) > max_uncompressed_limit or bool(decompressor.unconsumed_tail):
+            raise CustomException(
+                status_code=413,
+                detail=f"结构化表格列存解压体积超出安全上限（>{max_uncompressed_limit} 字节）",
+                custom_code=41302,
+            )
+        if not decompressor.eof:
+            raise zlib.error("不完整的 zlib 压缩流")
+        parsed = json.loads(raw.decode("utf-8"))
+    except CustomException:
+        raise
     except (zlib.error, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise CustomException(
             status_code=500,
@@ -573,6 +601,72 @@ def deserialize_columnar_table(blob: bytes) -> dict[str, Any]:
             custom_code=50042,
         )
     return parsed
+
+
+def _parse_order_by_string(raw_expr: str) -> list[dict[str, str]]:
+    """将字符串简写排序表达式（如 ``'-col'``、``'col desc'``、``'a, -b'``）规范化为标准排序规则列表。"""
+    cleaned = raw_expr.strip()
+    if not cleaned:
+        raise CustomException(status_code=400, detail="order_by 排序列名不能为空", custom_code=40046)
+
+    parsed_rules: list[dict[str, str]] = []
+    for raw_part in cleaned.split(","):
+        part = raw_part.strip()
+        if not part:
+            raise CustomException(status_code=400, detail="order_by 包含空的排序项", custom_code=40046)
+
+        direction = "asc"
+        if part.startswith("-"):
+            direction = "desc"
+            col_expr = part[1:].strip()
+        elif part.startswith("+"):
+            direction = "asc"
+            col_expr = part[1:].strip()
+        else:
+            match = _ORDER_BY_DIR_SUFFIX_PATTERN.match(part)
+            if match is not None:
+                col_expr = match.group("col").strip()
+                direction = match.group("dir").strip().lower()
+            else:
+                col_expr = part
+
+        if not col_expr:
+            raise CustomException(status_code=400, detail="order_by 排序列名不能为空", custom_code=40046)
+        parsed_rules.append({"column": col_expr, "direction": direction})
+
+    return parsed_rules
+
+
+def normalize_order_by_spec(raw_order_by: Any) -> list[dict[str, str]]:
+    """将多种形式的 ``order_by`` 入参（字符串简写、单对象或规则列表）规范化为 ``[{"column", "direction"}]``。"""
+    if raw_order_by is None:
+        return []
+    if isinstance(raw_order_by, str):
+        return _parse_order_by_string(raw_order_by)
+    if isinstance(raw_order_by, Mapping):
+        raw_items: list[Any] = [raw_order_by]
+    elif isinstance(raw_order_by, Sequence) and not isinstance(raw_order_by, (str, bytes)):
+        raw_items = list(raw_order_by)
+    else:
+        raise CustomException(status_code=400, detail="order_by 必须为排序规则列表或字符串简写", custom_code=40046)
+
+    normalized: list[dict[str, str]] = []
+    for item in raw_items:
+        if isinstance(item, str):
+            normalized.extend(_parse_order_by_string(item))
+        elif isinstance(item, Mapping):
+            raw_col = str(item.get("column") or "").strip()
+            direction = str(item.get("direction") or "asc").strip().lower()
+            if direction not in SUPPORTED_SORT_DIRECTIONS:
+                raise CustomException(
+                    status_code=400,
+                    detail=f"不支持的排序方向 '{direction}'，仅允许 asc 或 desc",
+                    custom_code=40046,
+                )
+            normalized.append({"column": raw_col, "direction": direction})
+        else:
+            raise CustomException(status_code=400, detail="单条排序规则必须为对象字典或字符串简写", custom_code=40046)
+    return normalized
 
 
 def _resolve_column_name(
@@ -1087,31 +1181,14 @@ def execute_table_query(
         total_matched_rows = len(filtered_indices)
 
     # 6. 解析并执行 order_by
-    raw_order_by = query_spec.get("order_by")
-    order_items: list[Any]
-    if raw_order_by is None:
-        order_items = []
-    elif isinstance(raw_order_by, Mapping):
-        order_items = [raw_order_by]
-    elif isinstance(raw_order_by, Sequence) and not isinstance(raw_order_by, (str, bytes)):
-        order_items = list(raw_order_by)
-    else:
-        raise CustomException(status_code=400, detail="order_by 必须为排序规则列表", custom_code=40046)
+    order_items = normalize_order_by_spec(query_spec.get("order_by"))
 
     order_valid_cols = output_columns if is_aggregated else valid_columns
     order_orig_map = {col: col for col in order_valid_cols} if is_aggregated else original_to_name
     resolved_order_by: list[tuple[str, str]] = []
     for item in order_items:
-        if not isinstance(item, Mapping):
-            raise CustomException(status_code=400, detail="单条排序规则必须为对象字典", custom_code=40046)
-        raw_col = str(item.get("column") or "").strip()
-        direction = str(item.get("direction") or "asc").strip().lower()
-        if direction not in SUPPORTED_SORT_DIRECTIONS:
-            raise CustomException(
-                status_code=400,
-                detail=f"不支持的排序方向 '{direction}'，仅允许 asc 或 desc",
-                custom_code=40046,
-            )
+        raw_col = item["column"]
+        direction = item["direction"]
         col_name = _resolve_column_name(
             raw_col,
             valid_columns=order_valid_cols,
@@ -1170,6 +1247,8 @@ def execute_table_query(
 
 __all__ = [
     "COLUMNAR_FORMAT_VERSION",
+    "DEFAULT_MAX_COMPRESSED_TABLE_BYTES",
+    "DEFAULT_MAX_UNCOMPRESSED_TABLE_BYTES",
     "DEFAULT_MIN_STRUCTURED_TABLE_ROWS",
     "DEFAULT_QUERY_LIMIT",
     "FUZZY_COLUMN_CUTOFF",
@@ -1184,5 +1263,6 @@ __all__ = [
     "deserialize_columnar_table",
     "execute_table_query",
     "extract_structured_tables",
+    "normalize_order_by_spec",
     "serialize_columnar_table",
 ]

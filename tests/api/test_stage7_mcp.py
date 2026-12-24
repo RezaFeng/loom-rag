@@ -22,13 +22,14 @@ from app.core.enums import (
     DocumentLifecycleStatus,
 )
 from app.db import session as db_session
+from app.documents.tagging import estimate_token_count
 from app.integrations.storage import RustFSClient
 from app.main import create_app
 from app.models.document import KbDocChunk, KbDocTree, KbDocument
 from app.models.lineage import KbDocReference
 from app.models.taxonomy import KbTableMeta
 from app.pipelines.contracts import DOMNode, UnifiedDOM
-from app.services.mcp_service import encode_read_cursor
+from app.services.mcp_service import McpInvalidParamsError, decode_and_verify_read_cursor, encode_read_cursor
 from app.services.table_service import persist_structured_tables_for_build
 from app.utils.uuid_tools import deterministic_uuid5, generate_uuid7
 
@@ -60,6 +61,7 @@ def _make_settings(**overrides: Any) -> BaseConfig:
     defaults: dict[str, Any] = {
         "ENV": "test",
         "SECRET_KEY": "stage7-mcp-test-hmac-secret-key",
+        "MCP_CURSOR_SECRET": "stage7-mcp-test-cursor-hmac-secret",
         "OPENSEARCH_ENABLED": False,
         "REDIS_ENABLED": False,
         "MODEL_GATEWAY_BASE_URL": "",
@@ -1236,3 +1238,488 @@ def test_mcp_kb_query_table_delegation_and_end_to_end(isolated_db: Path, monkeyp
         assert captured["query_spec"]["limit"] == 50
         assert captured["query_spec"]["group_by"] == ["department"]
         assert captured["settings_present"] is True
+
+
+def test_mcp_cursor_secret_declared_and_fail_closed_in_prod_staging() -> None:
+    """验证 BaseConfig 声明 MCP_CURSOR_SECRET、禁止复用 AUTH_GATEWAY_TOKEN，且在 staging/prod 未配置时快速失败。"""
+    cfg_a = _make_settings(MCP_CURSOR_SECRET="cursor-secret-alpha")
+    cfg_b = _make_settings(MCP_CURSOR_SECRET="cursor-secret-beta")
+    assert cfg_a.MCP_CURSOR_SECRET == "cursor-secret-alpha"
+
+    cursor = encode_read_cursor(
+        tenant_id="t1",
+        kb_id="kb1",
+        doc_uid="doc1",
+        build_uid="b1",
+        offset=0,
+        char_offset=12,
+        limit=1000,
+        settings=cfg_a,
+    )
+    decoded = decode_and_verify_read_cursor(
+        cursor,
+        expected_tenant_id="t1",
+        expected_kb_id="kb1",
+        settings=cfg_a,
+    )
+    assert decoded["char_offset"] == 12
+
+    # 不同 MCP_CURSOR_SECRET 必须验签失败（确认未使用 extra="ignore" 丢弃字段）。
+    with pytest.raises(McpInvalidParamsError) as exc_diff:
+        decode_and_verify_read_cursor(
+            cursor,
+            expected_tenant_id="t1",
+            expected_kb_id="kb1",
+            settings=cfg_b,
+        )
+    assert exc_diff.value.error_code == "CURSOR_SIGNATURE_INVALID"
+
+    # 在 staging 与 production 中未配置 MCP_CURSOR_SECRET 时（即使设置了 SECRET_KEY 与 AUTH_GATEWAY_TOKEN），必须 fail-closed 抛 RuntimeError。
+    for protected_env in ("staging", "production"):
+        cfg_protected = BaseConfig(
+            ENV=protected_env,
+            MCP_CURSOR_SECRET="",
+            SECRET_KEY="x" * 64,
+            AUTH_GATEWAY_TOKEN="bearer-gateway-token-must-not-be-reused",
+            AUTH_GATEWAY_HMAC_SECRET="gw-hmac-secret",
+            WEBHOOK_HMAC_SECRET="wh-hmac-secret",
+        )
+        with pytest.raises(RuntimeError, match="MCP_CURSOR_SECRET"):
+            encode_read_cursor(
+                tenant_id="t1",
+                kb_id="kb1",
+                doc_uid="doc1",
+                build_uid="b1",
+                offset=0,
+                limit=500,
+                settings=cfg_protected,
+            )
+
+    # 在 test/dev 环境未配置 MCP_CURSOR_SECRET 时使用确定性回退密钥，且不依赖 AUTH_GATEWAY_TOKEN。
+    dev_tok_1 = BaseConfig(ENV="test", MCP_CURSOR_SECRET="", AUTH_GATEWAY_TOKEN="token-one")
+    dev_tok_2 = BaseConfig(ENV="test", MCP_CURSOR_SECRET="", AUTH_GATEWAY_TOKEN="token-two")
+    dev_cursor = encode_read_cursor(
+        tenant_id="t1",
+        kb_id="kb1",
+        doc_uid="doc1",
+        build_uid="b1",
+        offset=0,
+        limit=500,
+        now_ts=1_900_000_000,
+        settings=dev_tok_1,
+    )
+    decoded_dev = decode_and_verify_read_cursor(
+        dev_cursor,
+        expected_tenant_id="t1",
+        expected_kb_id="kb1",
+        now_ts=1_900_000_010,
+        settings=dev_tok_2,
+    )
+    assert decoded_dev["offset"] == 0
+
+
+def test_mcp_kb_search_rendered_text_strictly_capped_at_3500_with_large_amends(isolated_db: Path) -> None:
+    """验证携带超长 AMENDS 修订命中时，kb_search 渲染文本严格 <= max_tokens <= 3500 且不重复渲染修订正文。"""
+    del isolated_db
+    tenant_id = "tenant-search-cap"
+    kb_id = "kb-search-cap"
+    hdrs = _headers(tenant_id=tenant_id, kb_id=kb_id)
+
+    host_chunks = [
+        {
+            "node_id": f"cap-host-{i}",
+            "heading_path": ["企业网络准入规范", f"第{i}条 准入控制"],
+            "content": (f"第{i}条 STRICTTOKENLIMIT 宿主规范正文条目：" + ("终端设备接入企业内部网络前必须完成证书核验与合规基线扫描。" * 45)),
+            "page_no": i,
+            "token_count": 1300,
+            "tags": ["org_domain:信息安全"],
+        }
+        for i in range(1, 6)
+    ]
+    host_doc_uid, _ = _seed_document_fixture(
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        title="企业网络准入规范",
+        total_tokens=6500,
+        std_series_key="CORP-NAC-01",
+        std_year=2025,
+        tree_nodes=[],
+        chunks_spec=host_chunks,
+    )
+
+    amend_content = "修订条款 STRICTTOKENLIMIT 局部补遗：" + ("新增零信任持续鉴权与每小时令牌刷新强制要求，涵盖全部远程接入节点。" * 95)
+    amend_doc_uid, _ = _seed_document_fixture(
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        title="企业网络准入规范第2号局部修订单",
+        total_tokens=2800,
+        tree_nodes=[],
+        chunks_spec=[
+            {
+                "node_id": "cap-amend-1",
+                "heading_path": ["企业网络准入规范第2号局部修订单", "修订条款 1"],
+                "content": amend_content,
+                "page_no": 1,
+                "token_count": 2800,
+                "tags": ["doc_type:修订单", "org_domain:信息安全"],
+            },
+        ],
+    )
+    _seed_reference(
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        src_doc_uid=amend_doc_uid,
+        rel_type=DocRelationType.AMENDS.value,
+        dst_doc_uid=host_doc_uid,
+        dst_clause="1",
+    )
+
+    app = create_app(_make_settings())
+    with TestClient(app) as client:
+        # 1. 请求超额 max_tokens=99999 -> 服务端渲染文本严格 <= 3500，且修订 ref_id 仅出现一次（无重复渲染）。
+        res_max = _rpc_call(
+            client,
+            path="/mcp",
+            headers=hdrs,
+            method="tools/call",
+            params={
+                "name": "kb_search",
+                "arguments": {
+                    "query": "STRICTTOKENLIMIT 终端设备接入 零信任",
+                    "max_tokens": 99999,
+                    "top_k": 10,
+                },
+            },
+            req_id=70,
+        )["result"]
+        assert res_max["isError"] is False
+        sc_max = res_max["structuredContent"]
+        rendered_max = res_max["content"][0]["text"]
+        assert sc_max["max_tokens"] == 3500
+        assert sc_max["total_tokens"] <= 3500
+        assert estimate_token_count(rendered_max) <= sc_max["max_tokens"] <= 3500
+        assert "[AMENDS NOTICE]" in rendered_max
+        assert len(sc_max["amends_notices"]) >= 1
+        amend_ref = f"[ref:{sc_max['amends_notices'][0]['ref_id']}]"
+        assert rendered_max.count(amend_ref) == 1
+
+        # 2. 较小预算 max_tokens=150 同样严格遵守渲染文本 Token 上限。
+        res_small = _rpc_call(
+            client,
+            path="/mcp",
+            headers=hdrs,
+            method="tools/call",
+            params={
+                "name": "kb_search",
+                "arguments": {
+                    "query": "STRICTTOKENLIMIT 终端设备接入 零信任",
+                    "max_tokens": 150,
+                    "top_k": 10,
+                },
+            },
+            req_id=71,
+        )["result"]
+        assert res_small["isError"] is False
+        sc_small = res_small["structuredContent"]
+        rendered_small = res_small["content"][0]["text"]
+        assert sc_small["max_tokens"] == 150
+        assert sc_small["total_tokens"] <= 150
+        assert estimate_token_count(rendered_small) <= 150
+
+
+def test_mcp_kb_read_oversized_single_chunk_char_offset_and_omitted_kb_id(isolated_db: Path) -> None:
+    """验证 kb_read 对超长单切块使用 char_offset 多页续读不丢尾部，以及省略 kb_id 时沿用游标内已授权 kb_id。"""
+    del isolated_db
+    tenant_id = "tenant-char-offset"
+    primary_kb = "kb-primary"
+    secondary_kb = "kb-secondary"
+    forbidden_kb = "kb-forbidden"
+
+    oversized_body = (
+        "START_MARKER_ALPHA "
+        + ("企业级存储系统在发生主备切换时需按既定一致性校验流程完成日志回放与校验和核对。" * 18)
+        + " MID_MARKER_BETA "
+        + ("全部节点完成状态同步后方可重新开放写入流量并上报健康检查指标。" * 18)
+        + " TAIL_MARKER_OMEGA"
+    )
+    second_chunk_body = "SECOND_CHUNK_MARKER_FINAL 后续独立条款正文内容。"
+
+    doc_uid, build_uid = _seed_document_fixture(
+        tenant_id=tenant_id,
+        kb_id=secondary_kb,
+        title="超长单切块续读测试文档",
+        total_tokens=2600,
+        tree_nodes=[],
+        chunks_spec=[
+            {
+                "node_id": "oversized-1",
+                "heading_path": ["超长单切块续读测试文档", "第1节 超长条款"],
+                "content": oversized_body,
+                "page_no": 1,
+                "token_count": 2000,
+            },
+            {
+                "node_id": "normal-2",
+                "heading_path": ["超长单切块续读测试文档", "第2节 后续条款"],
+                "content": second_chunk_body,
+                "page_no": 2,
+                "token_count": 30,
+            },
+        ],
+    )
+
+    # 另建仅含 1 个超长切块的文档，验证未读完前绝不提前输出 END_OF_DOCUMENT。
+    single_only_uid, _ = _seed_document_fixture(
+        tenant_id=tenant_id,
+        kb_id=primary_kb,
+        title="纯单切块超长文档",
+        total_tokens=2000,
+        tree_nodes=[],
+        chunks_spec=[
+            {
+                "node_id": "solo-1",
+                "heading_path": ["纯单切块超长文档", "全文"],
+                "content": oversized_body,
+                "page_no": 1,
+                "token_count": 2000,
+            },
+        ],
+    )
+
+    creds = json.dumps(
+        {
+            "svc-multi-kb-token": {
+                "tenant_id": tenant_id,
+                "kb_id": primary_kb,
+                "authorized_kb_ids": [primary_kb, secondary_kb],
+                "allow_historical": False,
+            },
+        },
+    )
+    settings = _make_settings(
+        AUTH_MODE=AuthMode.SERVICE_TOKEN,
+        AUTH_SERVICE_CREDENTIALS_JSON=creds,
+    )
+    app = create_app(settings)
+    hdrs = {"Authorization": "Bearer svc-multi-kb-token"}
+
+    with TestClient(app) as client:
+        # Part A: 纯单切块超长文档多页续读，校验无字符丢失/重复且每页均 <= max_tokens。
+        solo_pieces: list[str] = []
+        solo_cursor: str | None = None
+        solo_pages = 0
+        while True:
+            args: dict[str, Any] = {"doc_uid": single_only_uid, "max_tokens": 220} if solo_cursor is None else {"cursor": solo_cursor}
+            resp = _rpc_call(
+                client,
+                path="/mcp",
+                headers=hdrs,
+                method="tools/call",
+                params={"name": "kb_read", "arguments": args},
+                req_id=80 + solo_pages,
+            )["result"]
+            assert resp["isError"] is False
+            sc = resp["structuredContent"]
+            assert sc["total_tokens"] <= 220
+            solo_pieces.extend(item["content"] for item in sc["items"])
+            solo_pages += 1
+            if sc["has_more"]:
+                assert sc["stop_hint"] == "STOP_IF_SUFFICIENT"
+                assert sc["next_cursor"] is not None
+                assert sc["next_offset"] == 0
+                assert sc["next_char_offset"] > 0
+                solo_cursor = sc["next_cursor"]
+            else:
+                assert sc["stop_hint"] == "END_OF_DOCUMENT"
+                assert sc["next_cursor"] is None
+                break
+
+        assert solo_pages >= 4
+        assert "".join(solo_pieces) == oversized_body
+        assert "START_MARKER_ALPHA" in "".join(solo_pieces)
+        assert "MID_MARKER_BETA" in "".join(solo_pieces)
+        assert "TAIL_MARKER_OMEGA" in "".join(solo_pieces)
+
+        # Part B: 二级授权库 kb-secondary 发起读取后，后续仅传 cursor（省略 kb_id 与 doc_uid）续读直至切到下一 chunk。
+        first_sec = _rpc_call(
+            client,
+            path="/mcp",
+            headers=hdrs,
+            method="tools/call",
+            params={
+                "name": "kb_read",
+                "arguments": {
+                    "doc_uid": doc_uid,
+                    "kb_id": secondary_kb,
+                    "max_tokens": 300,
+                },
+            },
+            req_id=95,
+        )["result"]
+        assert first_sec["isError"] is False
+        first_sc = first_sec["structuredContent"]
+        assert first_sc["kb_id"] == secondary_kb
+        assert first_sc["has_more"] is True
+        assert first_sc["stop_hint"] == "STOP_IF_SUFFICIENT"
+
+        sec_chunks_by_node: dict[str, list[str]] = {}
+        for item in first_sc["items"]:
+            sec_chunks_by_node.setdefault(item["node_id"], []).append(item["content"])
+
+        cur = first_sc["next_cursor"]
+        step = 0
+        while cur is not None:
+            step += 1
+            nxt = _rpc_call(
+                client,
+                path="/mcp",
+                headers=hdrs,
+                method="tools/call",
+                params={"name": "kb_read", "arguments": {"cursor": cur}},
+                req_id=95 + step,
+            )["result"]
+            assert nxt["isError"] is False
+            nxt_sc = nxt["structuredContent"]
+            assert nxt_sc["kb_id"] == secondary_kb
+            for item in nxt_sc["items"]:
+                sec_chunks_by_node.setdefault(item["node_id"], []).append(item["content"])
+            cur = nxt_sc["next_cursor"]
+
+        assert "".join(sec_chunks_by_node["oversized-1"]) == oversized_body
+        assert "".join(sec_chunks_by_node["normal-2"]) == second_chunk_body
+
+        # 未授权知识库的游标（kb-forbidden 不在 authorized_kb_ids）即便省略 kb_id 也必须被拒绝。
+        forbidden_cursor = encode_read_cursor(
+            tenant_id=tenant_id,
+            kb_id=forbidden_kb,
+            doc_uid=doc_uid,
+            build_uid=build_uid,
+            offset=0,
+            char_offset=10,
+            limit=300,
+            settings=settings,
+        )
+        forbidden_resp = _rpc_call(
+            client,
+            path="/mcp",
+            headers=hdrs,
+            method="tools/call",
+            params={"name": "kb_read", "arguments": {"cursor": forbidden_cursor}},
+            req_id=120,
+        )
+        assert forbidden_resp["error"]["code"] == -32602
+        assert forbidden_resp["error"]["data"]["error_code"] == "CURSOR_SCOPE_MISMATCH"
+
+
+def test_mcp_kb_query_table_order_by_string_shorthand(isolated_db: Path) -> None:
+    """验证 kb_query_table 支持 tools/list 声明的 order_by 字符串简写（如 '-amount'、'amount desc'、'amount'）。"""
+    del isolated_db
+    tenant_id = "tenant-tbl-order"
+    kb_id = "kb-tbl-order"
+    settings = _make_settings()
+    app = create_app(settings)
+    hdrs = _headers(tenant_id=tenant_id, kb_id=kb_id)
+
+    doc_uid, build_uid = _seed_document_fixture(
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        title="2025年度采购排序台账",
+        total_tokens=1200,
+        tree_nodes=[],
+        chunks_spec=[],
+    )
+    table_rows = [["item_name", "amount"]] + [[f"item-{i:02d}", f"{i * 10}元"] for i in range(1, 26)]
+    dom = UnifiedDOM(
+        doc_title="2025年度采购排序台账",
+        std_series_key=None,
+        std_year=2025,
+        is_draft=False,
+        root_nodes=[
+            DOMNode(
+                node_id="tbl-order-1",
+                parent_id=None,
+                kind="table",
+                title="排序测试表",
+                text="",
+                level=1,
+                layer=ContentLayer.BODY,
+                page_no=1,
+                table_rows=table_rows,
+            ),
+        ],
+        total_tokens=1200,
+    )
+
+    async def _seed_tbl() -> str:
+        storage = RustFSClient.from_settings(settings)
+        async with db_session.AsyncSessionLocal() as session:
+            persisted = await persist_structured_tables_for_build(
+                session,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                doc_uid=doc_uid,
+                doc_version=1,
+                build_uid=build_uid,
+                dom=dom,
+                storage=storage,
+                min_rows=20,
+            )
+            await session.commit()
+            return str(persisted[0]["table_uid"])
+
+    table_uid = asyncio.run(_seed_tbl())
+
+    with TestClient(app) as client:
+        desc_res = _rpc_call(
+            client,
+            path="/mcp",
+            headers=hdrs,
+            method="tools/call",
+            params={
+                "name": "kb_query_table",
+                "arguments": {
+                    "table_uid": table_uid,
+                    "order_by": "-amount",
+                    "limit": 3,
+                },
+            },
+            req_id=130,
+        )["result"]
+        assert desc_res["isError"] is False
+        assert [row["amount"] for row in desc_res["structuredContent"]["rows"]] == [250, 240, 230]
+
+        desc_kw_res = _rpc_call(
+            client,
+            path="/mcp",
+            headers=hdrs,
+            method="tools/call",
+            params={
+                "name": "kb_query_table",
+                "arguments": {
+                    "table_uid": table_uid,
+                    "order_by": "amount desc",
+                    "limit": 3,
+                },
+            },
+            req_id=131,
+        )["result"]
+        assert desc_kw_res["isError"] is False
+        assert [row["amount"] for row in desc_kw_res["structuredContent"]["rows"]] == [250, 240, 230]
+
+        asc_res = _rpc_call(
+            client,
+            path="/mcp",
+            headers=hdrs,
+            method="tools/call",
+            params={
+                "name": "kb_query_table",
+                "arguments": {
+                    "table_uid": table_uid,
+                    "order_by": "amount",
+                    "limit": 3,
+                },
+            },
+            req_id=132,
+        )["result"]
+        assert asc_res["isError"] is False
+        assert [row["amount"] for row in asc_res["structuredContent"]["rows"]] == [10, 20, 30]

@@ -11,7 +11,7 @@ from collections.abc import Sequence
 from typing import Any
 
 from loguru import logger
-from sqlalchemy import delete, select
+from sqlalchemy import delete, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import BaseConfig, get_config
@@ -26,6 +26,7 @@ from app.documents.table_store import (
     serialize_columnar_table,
 )
 from app.integrations.storage import RustFSClient
+from app.models.base import shanghai_now
 from app.models.document import KbDocument
 from app.models.taxonomy import KbTableMeta
 from app.pipelines.contracts import ChunkRecord, UnifiedDOM
@@ -221,6 +222,7 @@ async def list_structured_tables(
         结构化表格元数据字典列表。
     """
     capped_limit = max(1, min(int(limit), 200))
+    today = shanghai_now().date()
     stmt = (
         select(KbTableMeta, KbDocument)
         .join(
@@ -233,6 +235,7 @@ async def list_structured_tables(
             KbDocument.lifecycle_status == DocumentLifecycleStatus.ACTIVE.value,
             KbDocument.active_build_uid.is_not(None),
             KbTableMeta.build_uid == KbDocument.active_build_uid,
+            or_(KbDocument.effective_date.is_(None), KbDocument.effective_date <= today),
         )
         .order_by(KbTableMeta.id.asc())
         .limit(capped_limit)
@@ -271,6 +274,7 @@ async def query_structured_table(
     Raises:
         CustomException: 表格不存在/跨租户/非生效构建（404）或查询 DSL 非法（400）时抛出。
     """
+    today = shanghai_now().date()
     stmt = (
         select(KbTableMeta, KbDocument)
         .join(
@@ -284,6 +288,7 @@ async def query_structured_table(
             KbDocument.lifecycle_status == DocumentLifecycleStatus.ACTIVE.value,
             KbDocument.active_build_uid.is_not(None),
             KbTableMeta.build_uid == KbDocument.active_build_uid,
+            or_(KbDocument.effective_date.is_(None), KbDocument.effective_date <= today),
         )
     )
     row = (await session.execute(stmt)).one_or_none()
@@ -296,15 +301,20 @@ async def query_structured_table(
 
     table, doc = row
     cfg = settings or get_config()
+    owns_storage = storage_client is None
     storage = _resolve_storage_client(storage_client, cfg)
     try:
-        blob = await storage.get_object(storage.bucket_parquet, table.parquet_object_key)
-    except FileNotFoundError as exc:
-        raise CustomException(
-            status_code=404,
-            detail=f"结构化表格列存对象缺失: table_uid={table_uid}",
-            custom_code=40441,
-        ) from exc
+        try:
+            blob = await storage.get_object(storage.bucket_parquet, table.parquet_object_key)
+        except FileNotFoundError as exc:
+            raise CustomException(
+                status_code=404,
+                detail=f"结构化表格列存对象缺失: table_uid={table_uid}",
+                custom_code=40441,
+            ) from exc
+    finally:
+        if owns_storage:
+            await storage.close()
 
     columnar_payload = await asyncio.to_thread(deserialize_columnar_table, blob)
     query_result = await asyncio.to_thread(execute_table_query, columnar_payload, query_spec)

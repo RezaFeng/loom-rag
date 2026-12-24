@@ -5,6 +5,8 @@
 """PR #7 Slice 1 端到端测试：Ch. 8 双轨结构化表格抽取、量纲清洗、列存压缩、只读查询 DSL 与多租户可见性隔离。"""
 
 import asyncio
+import zlib
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +31,7 @@ from app.documents.table_store import (
 )
 from app.integrations.storage import RustFSClient
 from app.main import create_app
+from app.models.base import shanghai_now
 from app.models.document import KbDocument
 from app.models.taxonomy import KbTableMeta
 from app.services.document_service import delete_document, submit_document
@@ -606,3 +609,184 @@ def test_execute_table_query_edge_cases() -> None:
     with pytest.raises(CustomException) as bad_sum:
         execute_table_query(payload, {"aggregations": [{"column": "name", "func": "sum"}]})
     assert bad_sum.value.status_code == 400
+
+    # order_by 字符串简写（"-col" / "col desc" / "col asc" / 多列逗号分隔）
+    desc_res = execute_table_query(payload, {"order_by": "-score"})
+    assert [row["score"] for row in desc_res["rows"]] == [30, 20, 10]
+
+    desc_kw_res = execute_table_query(payload, {"order_by": "score desc"})
+    assert [row["score"] for row in desc_kw_res["rows"]] == [30, 20, 10]
+
+    asc_res = execute_table_query(payload, {"order_by": "score"})
+    assert [row["score"] for row in asc_res["rows"]] == [10, 20, 30]
+
+    multi_res = execute_table_query(payload, {"order_by": "note asc, -score"})
+    assert [(row["note"], row["score"]) for row in multi_res["rows"]] == [
+        ("ok", 30),
+        ("ok", 10),
+        ("warn", 20),
+    ]
+
+
+def test_deserialize_columnar_table_rejects_zlib_bomb_and_oversized_payload() -> None:
+    """验证有界 zlib 解压拦截高压缩比炸弹与超长压缩输入（413 / 41302）及截断损坏流（500 / 50041）。"""
+    # 1. 高压缩比 zlib 炸弹：压缩后仅数 KB，解压后超过 2 MiB，传入 64 KiB 上限时必须报 41302。
+    bomb_json = b'{"columns":{},"schema":{},"pad":"' + (b"A" * (2 * 1024 * 1024)) + b'"}'
+    bomb_blob = zlib.compress(bomb_json, level=9)
+    assert len(bomb_blob) < 16 * 1024
+
+    with pytest.raises(CustomException) as bomb_exc:
+        deserialize_columnar_table(bomb_blob, max_uncompressed_bytes=64 * 1024)
+    assert bomb_exc.value.status_code == 413
+    assert bomb_exc.value.custom_code == 41302
+
+    # 2. 压缩体本身超过 max_compressed_bytes 时直接报 41302，不触发解压。
+    with pytest.raises(CustomException) as comp_exc:
+        deserialize_columnar_table(bomb_blob, max_compressed_bytes=64)
+    assert comp_exc.value.status_code == 413
+    assert comp_exc.value.custom_code == 41302
+
+    # 3. 截断的不完整 zlib 流报 50041。
+    valid_blob = serialize_columnar_table({"columns": {"a": [1]}, "schema": {"columns": []}})
+    with pytest.raises(CustomException) as trunc_exc:
+        deserialize_columnar_table(valid_blob[:-4])
+    assert trunc_exc.value.status_code == 500
+    assert trunc_exc.value.custom_code == 50041
+
+
+def test_future_effective_date_structured_tables_hidden_everywhere(isolated_db: Path) -> None:
+    """验证未来生效日期（effective_date > today）文档的结构化表格在列表与查询接口中均被严格隐藏。"""
+    _ = isolated_db
+    tenant_id = "tenant-future-tbl"
+    kb_id = "kb-future-tbl"
+    future_date = shanghai_now().date() + timedelta(days=30)
+    today = shanghai_now().date()
+    app = _create_app_with_tables()
+
+    with TestClient(app) as client:
+        submit_resp = client.post(
+            "/v1/documents",
+            headers=_headers(tenant_id, kb_id),
+            json={
+                "title": "future_metrics.md",
+                "content": _build_metrics_markdown(24, title="未来生效指标表"),
+                "mime_type": "text/markdown",
+                "client_doc_id": "future-doc-1",
+                "effective_date": future_date.isoformat(),
+            },
+        )
+        assert submit_resp.status_code == 200, submit_resp.text
+        doc_uid = submit_resp.json()["data"]["doc_uid"]
+
+        # GET /v1/tables 必须隐藏未来生效文档的结构化表格。
+        list_resp = client.get("/v1/tables", headers=_headers(tenant_id, kb_id))
+        assert list_resp.status_code == 200
+        assert list_resp.json()["data"] == []
+
+        async def _get_raw_table_uid() -> str:
+            async with db_session.AsyncSessionLocal() as db:
+                row = (
+                    await db.execute(
+                        select(KbTableMeta).where(
+                            KbTableMeta.tenant_id == tenant_id,
+                            KbTableMeta.kb_id == kb_id,
+                            KbTableMeta.doc_uid == doc_uid,
+                        ),
+                    )
+                ).scalar_one()
+                return row.table_uid
+
+        table_uid = asyncio.run(_get_raw_table_uid())
+
+        # 直接查询该 table_uid 必须返回 404。
+        q_future = client.post(f"/v1/tables/{table_uid}/query", headers=_headers(tenant_id, kb_id), json={})
+        assert q_future.status_code == 404
+
+        # 将 effective_date 调整为今天后，列表与查询均恢复可见。
+        async def _activate_today() -> None:
+            async with db_session.AsyncSessionLocal() as db:
+                doc = (
+                    await db.execute(
+                        select(KbDocument).where(
+                            KbDocument.tenant_id == tenant_id,
+                            KbDocument.kb_id == kb_id,
+                            KbDocument.doc_uid == doc_uid,
+                        ),
+                    )
+                ).scalar_one()
+                doc.effective_date = today
+                await db.commit()
+
+        asyncio.run(_activate_today())
+
+        list_now = client.get("/v1/tables", headers=_headers(tenant_id, kb_id))
+        assert list_now.status_code == 200
+        assert [item["table_uid"] for item in list_now.json()["data"]] == [table_uid]
+
+        q_now = client.post(f"/v1/tables/{table_uid}/query", headers=_headers(tenant_id, kb_id), json={"limit": 5})
+        assert q_now.status_code == 200
+        assert q_now.json()["data"]["returned_rows"] == 5
+
+
+def test_delete_document_route_cleans_parquet_and_closes_fallback_storage(
+    isolated_db: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """验证 DELETE /v1/documents/{doc_uid} 透传 app.state.rustfs_client 清理列存，且缺省回退客户端会被关闭。"""
+    _ = isolated_db
+    tenant_id = "tenant-del-p2"
+    kb_id = "kb-del-p2"
+    app = _create_app_with_tables()
+
+    with TestClient(app) as client:
+        submit_resp = client.post(
+            "/v1/documents",
+            headers=_headers(tenant_id, kb_id),
+            json={
+                "title": "cleanup_metrics.md",
+                "content": _build_metrics_markdown(22, title="待删除指标表"),
+                "mime_type": "text/markdown",
+                "client_doc_id": "cleanup-doc-1",
+            },
+        )
+        assert submit_resp.status_code == 200
+        doc_uid = submit_resp.json()["data"]["doc_uid"]
+
+        tables = client.get("/v1/tables", headers=_headers(tenant_id, kb_id)).json()["data"]
+        assert len(tables) == 1
+        table_uid = tables[0]["table_uid"]
+        parquet_key = tables[0]["parquet_object_key"]
+
+        # 验证 query_structured_table 未传入 storage_client 时会关闭本地构造的回退客户端。
+        close_calls = 0
+        original_close = RustFSClient.close
+
+        async def _tracked_close(self: RustFSClient) -> None:
+            nonlocal close_calls
+            close_calls += 1
+            await original_close(self)
+
+        monkeypatch.setattr(RustFSClient, "close", _tracked_close)
+
+        async def _query_with_fallback_storage() -> None:
+            async with db_session.AsyncSessionLocal() as db:
+                res = await query_structured_table(
+                    db,
+                    tenant_id=tenant_id,
+                    kb_id=kb_id,
+                    table_uid=table_uid,
+                    query_spec={"limit": 3},
+                    settings=_make_settings(),
+                )
+                assert res["returned_rows"] == 3
+
+        asyncio.run(_query_with_fallback_storage())
+        assert close_calls == 1
+
+        # 通过 HTTP DELETE /v1/documents/{doc_uid} 删除文档并确认对象存储列存已被清理。
+        app_storage: RustFSClient = app.state.rustfs_client
+        assert asyncio.run(app_storage.exists(app_storage.bucket_parquet, parquet_key))
+
+        del_resp = client.delete(f"/v1/documents/{doc_uid}", headers=_headers(tenant_id, kb_id))
+        assert del_resp.status_code == 200
+        assert not asyncio.run(app_storage.exists(app_storage.bucket_parquet, parquet_key))

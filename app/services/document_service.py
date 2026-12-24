@@ -2263,14 +2263,19 @@ async def delete_document(
     doc.active_build_uid = None
 
     cfg = settings or get_config()
+    owns_storage = storage_client is None
     storage = _resolve_storage_client(storage_client, cfg)
-    await delete_structured_tables_for_document(
-        db,
-        tenant_id=tenant_id,
-        kb_id=kb_id,
-        doc_uid=doc.doc_uid,
-        storage=storage,
-    )
+    try:
+        await delete_structured_tables_for_document(
+            db,
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            doc_uid=doc.doc_uid,
+            storage=storage,
+        )
+    finally:
+        if owns_storage:
+            await storage.close()
 
     outbox_event = await enqueue_outbox_event(
         db,

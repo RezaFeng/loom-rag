@@ -22,6 +22,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import BaseConfig, get_config
 from app.core.custom_exception import CustomException
 from app.core.enums import ContentLayer, DocReferenceStatus, DocRelationType, DocumentLifecycleStatus
+from app.documents.table_store import normalize_order_by_spec
+from app.documents.tagging import estimate_token_count
 from app.integrations.model_gateway import ModelGatewayClient
 from app.integrations.opensearch import OpenSearchGateway
 from app.integrations.storage import RustFSClient
@@ -52,9 +54,7 @@ from app.schemas.mcp import (
 )
 from app.services.retrieval_service import execute_retrieval
 
-_CJK_RUN_PATTERN = re.compile(r"[\u4e00-\u9fff]+")
-_ASCII_TOKEN_PATTERN = re.compile(r"[A-Za-z0-9_./-]+")
-_SINGLE_TOKEN_PATTERN = re.compile(r"[\u4e00-\u9fff]|[A-Za-z0-9_./-]+")
+_SINGLE_TOKEN_PATTERN = re.compile(r"[\u4e00-\u9fff]|[A-Za-z0-9_./-]+|[^\s\w]")
 _PAGE_RANGE_STR_PATTERN = re.compile(r"^\s*(\d+)(?:\s*[-:,~]\s*(\d+))?\s*$")
 
 _OUTLINE_PART_SIZE = 50
@@ -83,21 +83,18 @@ class McpMethodNotFoundError(Exception):
 
 
 def _estimate_tokens(text: str) -> int:
-    """基于中英文词元估算文本 Token 数量。"""
-    if not text:
-        return 0
-    cjk_count = sum(len(match.group(0)) for match in _CJK_RUN_PATTERN.finditer(text))
-    ascii_count = len(_ASCII_TOKEN_PATTERN.findall(text))
-    return max(cjk_count + ascii_count, 1)
+    """基于统一中英文词元与标点规则估算文本 Token 数量。"""
+    return estimate_token_count(text)
 
 
-def _truncate_to_token_budget(text: str, max_tokens: int) -> tuple[str, int]:
-    """按词元边界安全截断文本，确保返回文本的估算 Token 数严格不超过 ``max_tokens``。"""
+def _slice_to_token_budget(text: str, max_tokens: int) -> tuple[str, int]:
+    """按词元边界截取前缀切片（保留完整字符边界用于游标续读），确保估算 Token 数 <= ``max_tokens``。"""
     budget = max(1, int(max_tokens))
     if not text:
         return ("", 0)
-    if _estimate_tokens(text) <= budget:
-        return (text, _estimate_tokens(text))
+    total = _estimate_tokens(text)
+    if total <= budget:
+        return (text, total)
 
     count = 0
     end_pos = 0
@@ -108,26 +105,32 @@ def _truncate_to_token_budget(text: str, max_tokens: int) -> tuple[str, int]:
             break
 
     if count == 0:
-        trimmed = text[:budget].rstrip()
-        return (trimmed, min(max(_estimate_tokens(trimmed), 1), budget))
+        sliced = text[:budget]
+        return (sliced, min(_estimate_tokens(sliced), budget))
 
-    trimmed = text[:end_pos].rstrip()
-    return (trimmed, min(count, budget))
+    sliced = text[:end_pos]
+    return (sliced, min(count, budget))
+
+
+def _truncate_to_token_budget(text: str, max_tokens: int) -> tuple[str, int]:
+    """按词元边界安全截断文本，确保返回文本的估算 Token 数严格不超过 ``max_tokens``。"""
+    sliced, token_count = _slice_to_token_budget(text, max_tokens)
+    trimmed = sliced.rstrip()
+    return (trimmed, min(_estimate_tokens(trimmed), token_count))
 
 
 def _resolve_cursor_hmac_secret(settings: BaseConfig | None = None) -> bytes:
-    """解析用于签署与校验无状态 MCP 分页游标的 HMAC-SHA256 服务端密钥。"""
+    """解析用于签署与校验无状态 MCP 分页游标的 HMAC-SHA256 服务端密钥。
+
+    仅读取专用配置项 ``MCP_CURSOR_SECRET``，不复用 Bearer 网关令牌；
+    在预发布与生产环境中未配置时快速失败（fail-closed），仅在开发与测试环境允许确定性本地回退密钥。
+    """
     cfg = settings or get_config()
-    for attr in (
-        "MCP_CURSOR_SECRET",
-        "SECRET_KEY",
-        "AUTH_GATEWAY_HMAC_SECRET",
-        "WEBHOOK_HMAC_SECRET",
-        "AUTH_GATEWAY_TOKEN",
-    ):
-        raw = str(getattr(cfg, attr, "") or "").strip()
-        if raw:
-            return raw.encode("utf-8")
+    raw = cfg.MCP_CURSOR_SECRET.strip()
+    if raw:
+        return raw.encode("utf-8")
+    if cfg.IS_PROD or cfg.IS_STAGING or not (cfg.IS_DEV or cfg.IS_TEST):
+        raise RuntimeError("生产和预发布环境必须配置 MCP_CURSOR_SECRET 以签署无状态 MCP 分页游标")
     fallback_seed = f"{cfg.APP_NAME}:{cfg.ENV_NAME}:mcp-stateless-cursor-hmac"
     return hashlib.sha256(fallback_seed.encode("utf-8")).digest()
 
@@ -156,6 +159,7 @@ def encode_read_cursor(
     build_uid: str,
     offset: int,
     limit: int,
+    char_offset: int = 0,
     node_id: str | None = None,
     page_range: tuple[int, int] | None = None,
     ttl_seconds: int = _DEFAULT_CURSOR_TTL_SECONDS,
@@ -164,7 +168,7 @@ def encode_read_cursor(
 ) -> str:
     """生成 HMAC-SHA256 签名的无状态 ``kb_read`` 分页游标。
 
-    载荷绑定 ``(tenant_id, kb_id, doc_uid, build_uid, offset, limit)`` 与过期时间，
+    载荷绑定 ``(tenant_id, kb_id, doc_uid, build_uid, offset, char_offset, limit)`` 与过期时间，
     确保无服务端会话状态且杜绝篡改、重放过期及跨租户越权使用。
     """
     issued_at = int(time.time()) if now_ts is None else int(now_ts)
@@ -175,6 +179,7 @@ def encode_read_cursor(
         "doc_uid": doc_uid,
         "build_uid": build_uid,
         "offset": int(offset),
+        "char_offset": max(0, int(char_offset)),
         "limit": int(limit),
         "iat": issued_at,
         "exp": issued_at + max(1, int(ttl_seconds)),
@@ -196,7 +201,8 @@ def decode_and_verify_read_cursor(
     cursor: str,
     *,
     expected_tenant_id: str,
-    expected_kb_id: str,
+    expected_kb_id: str | None = None,
+    authorized_kb_ids: frozenset[str] | None = None,
     expected_doc_uid: str | None = None,
     expected_build_uid: str | None = None,
     now_ts: int | None = None,
@@ -231,12 +237,16 @@ def decode_and_verify_read_cursor(
             raise McpInvalidParamsError(f"翻页游标缺少合法字段 {key}", error_code="CURSOR_MALFORMED")
 
     raw_offset = payload.get("offset")
+    raw_char_offset = payload.get("char_offset", 0)
     raw_limit = payload.get("limit")
     raw_exp = payload.get("exp")
     if (
         isinstance(raw_offset, bool)
         or not isinstance(raw_offset, int)
         or raw_offset < 0
+        or isinstance(raw_char_offset, bool)
+        or not isinstance(raw_char_offset, int)
+        or raw_char_offset < 0
         or isinstance(raw_limit, bool)
         or not isinstance(raw_limit, int)
         or raw_limit < 1
@@ -244,12 +254,20 @@ def decode_and_verify_read_cursor(
         or not isinstance(raw_exp, int)
     ):
         raise McpInvalidParamsError("翻页游标分页参数或过期时间非法", error_code="CURSOR_MALFORMED")
+    payload["char_offset"] = raw_char_offset
 
     current_ts = int(time.time()) if now_ts is None else int(now_ts)
     if current_ts > raw_exp:
         raise McpInvalidParamsError("翻页游标已过期，请重新发起读取", error_code="CURSOR_EXPIRED")
 
-    if payload["tenant_id"] != expected_tenant_id or payload["kb_id"] != expected_kb_id:
+    if payload["tenant_id"] != expected_tenant_id:
+        raise McpInvalidParamsError("翻页游标与当前租户或知识库隔离范围不匹配", error_code="CURSOR_SCOPE_MISMATCH")
+
+    cursor_kb_id = payload["kb_id"]
+    if expected_kb_id is not None:
+        if cursor_kb_id != expected_kb_id:
+            raise McpInvalidParamsError("翻页游标与当前租户或知识库隔离范围不匹配", error_code="CURSOR_SCOPE_MISMATCH")
+    elif authorized_kb_ids is not None and cursor_kb_id not in authorized_kb_ids:
         raise McpInvalidParamsError("翻页游标与当前租户或知识库隔离范围不匹配", error_code="CURSOR_SCOPE_MISMATCH")
 
     if expected_doc_uid is not None and payload["doc_uid"] != expected_doc_uid:
@@ -867,6 +885,8 @@ async def execute_mcp_search(
     aligned_citations: list[dict[str, Any]] = []
     amends_notices: list[dict[str, Any]] = []
     used_tokens = 0
+    has_amends_header = False
+    amends_header_tokens = _estimate_tokens("[AMENDS NOTICE]")
     truncated = False
 
     for idx, (ev, citation, kb_id) in enumerate(combined_entries, start=1):
@@ -880,27 +900,84 @@ async def execute_mcp_search(
         new_ref_id = f"c{len(compact_hits) + 1}"
         new_anchor = f"[ref:{new_ref_id}]"
         anchored_content = f"{new_anchor} {cleaned_content}".strip()
-        hit_tokens = _estimate_tokens(anchored_content)
+
+        is_amendment = bool(ev.get("is_amendment", False))
+        amendment_of = ev.get("amendment_of_doc_uid") or citation.get("amendment_of_doc_uid")
+        doc_uid = str(ev.get("doc_uid") or citation.get("doc_uid") or "")
+        doc_title = str(ev.get("doc_title") or citation.get("doc_title") or "").strip()
+        heading_path = ev.get("heading_path") or citation.get("heading_path") or ""
 
         remaining = effective_max_tokens - used_tokens
         if remaining <= 0:
             truncated = True
             break
 
-        if hit_tokens > remaining:
-            if not compact_hits or remaining >= 24:
-                anchored_content, hit_tokens = _truncate_to_token_budget(anchored_content, remaining)
+        if is_amendment:
+            header_overhead = amends_header_tokens if not has_amends_header else 0
+            notice_title = doc_title
+            notice_prefix = f"- {notice_title}: " if notice_title else "- "
+            prefix_overhead = _estimate_tokens(notice_prefix)
+            content_budget = remaining - header_overhead - prefix_overhead
+            if content_budget <= 0 and notice_title:
+                # 预算极小时缩减修订标题包装开销，优先保留锚点与核心修订摘录。
+                notice_title = ""
+                notice_prefix = "- "
+                prefix_overhead = _estimate_tokens(notice_prefix)
+                content_budget = remaining - header_overhead - prefix_overhead
+            if content_budget <= 0:
                 truncated = True
-            else:
+                if compact_hits:
+                    break
+                continue
+
+            raw_hit_tokens = _estimate_tokens(anchored_content)
+            if raw_hit_tokens > content_budget:
+                if not compact_hits or content_budget >= 24:
+                    anchored_content, _ = _truncate_to_token_budget(anchored_content, content_budget)
+                    truncated = True
+                else:
+                    truncated = True
+                    break
+
+            rendered_line = f"{notice_prefix}{anchored_content}".strip()
+            line_tokens = _estimate_tokens(rendered_line)
+            if header_overhead + line_tokens > remaining:
+                overflow = (header_overhead + line_tokens) - remaining
+                shrunk_budget = max(1, _estimate_tokens(anchored_content) - overflow)
+                anchored_content, _ = _truncate_to_token_budget(anchored_content, shrunk_budget)
+                rendered_line = f"{notice_prefix}{anchored_content}".strip()
+                line_tokens = _estimate_tokens(rendered_line)
+                truncated = True
+
+            entry_tokens = header_overhead + line_tokens
+            if entry_tokens > remaining:
                 truncated = True
                 break
 
-        used_tokens += hit_tokens
-        is_amendment = bool(ev.get("is_amendment", False))
-        amendment_of = ev.get("amendment_of_doc_uid") or citation.get("amendment_of_doc_uid")
-        doc_uid = str(ev.get("doc_uid") or citation.get("doc_uid") or "")
-        doc_title = str(ev.get("doc_title") or citation.get("doc_title") or "")
-        heading_path = ev.get("heading_path") or citation.get("heading_path") or ""
+            hit_tokens = _estimate_tokens(anchored_content)
+            used_tokens += entry_tokens
+            has_amends_header = True
+            amends_notices.append(
+                {
+                    "ref_id": new_ref_id,
+                    "doc_uid": doc_uid,
+                    "doc_title": notice_title,
+                    "amendment_of_doc_uid": amendment_of,
+                    "heading_path": heading_path,
+                    "excerpt": anchored_content,
+                    "token_count": line_tokens,
+                },
+            )
+        else:
+            hit_tokens = _estimate_tokens(anchored_content)
+            if hit_tokens > remaining:
+                if not compact_hits or remaining >= 24:
+                    anchored_content, hit_tokens = _truncate_to_token_budget(anchored_content, remaining)
+                    truncated = True
+                else:
+                    truncated = True
+                    break
+            used_tokens += hit_tokens
 
         compact_hit = {
             "ref_id": new_ref_id,
@@ -930,18 +1007,6 @@ async def execute_mcp_search(
             "amendment_of_doc_uid": amendment_of,
         }
         aligned_citations.append(aligned_citation)
-
-        if is_amendment:
-            amends_notices.append(
-                {
-                    "ref_id": new_ref_id,
-                    "doc_uid": doc_uid,
-                    "doc_title": doc_title,
-                    "amendment_of_doc_uid": amendment_of,
-                    "heading_path": heading_path,
-                    "excerpt": anchored_content,
-                },
-            )
 
         if idx < len(combined_entries) and used_tokens >= effective_max_tokens:
             truncated = True
@@ -1164,20 +1229,40 @@ async def execute_mcp_read(
 ) -> dict[str, Any]:
     """执行 MCP ``kb_read`` 工具：严格 ``<= 6000`` Token 预算精读、父章导言、AMENDS 置顶、出边引用与无状态 HMAC 游标翻页。"""
     cfg = settings or get_config()
-    target_kb_id = _resolve_target_kb_id(
-        requested_kb_id=args.kb_id,
-        default_kb_id=default_kb_id,
-        authorized_kb_ids=authorized_kb_ids,
-    )
-
     cursor_payload: dict[str, Any] | None = None
     if args.cursor:
-        cursor_payload = decode_and_verify_read_cursor(
-            args.cursor,
-            expected_tenant_id=tenant_id,
-            expected_kb_id=target_kb_id,
-            expected_doc_uid=args.doc_uid,
-            settings=cfg,
+        if args.kb_id is not None:
+            target_kb_id = _resolve_target_kb_id(
+                requested_kb_id=args.kb_id,
+                default_kb_id=default_kb_id,
+                authorized_kb_ids=authorized_kb_ids,
+            )
+            cursor_payload = decode_and_verify_read_cursor(
+                args.cursor,
+                expected_tenant_id=tenant_id,
+                expected_kb_id=target_kb_id,
+                expected_doc_uid=args.doc_uid,
+                settings=cfg,
+            )
+        else:
+            cursor_payload = decode_and_verify_read_cursor(
+                args.cursor,
+                expected_tenant_id=tenant_id,
+                expected_kb_id=None,
+                authorized_kb_ids=authorized_kb_ids,
+                expected_doc_uid=args.doc_uid,
+                settings=cfg,
+            )
+            target_kb_id = _resolve_target_kb_id(
+                requested_kb_id=str(cursor_payload["kb_id"]),
+                default_kb_id=default_kb_id,
+                authorized_kb_ids=authorized_kb_ids,
+            )
+    else:
+        target_kb_id = _resolve_target_kb_id(
+            requested_kb_id=args.kb_id,
+            default_kb_id=default_kb_id,
+            authorized_kb_ids=authorized_kb_ids,
         )
 
     resolved_doc_uid = args.doc_uid or (str(cursor_payload["doc_uid"]) if cursor_payload is not None else "")
@@ -1287,8 +1372,14 @@ async def execute_mcp_read(
         scoped_units = [unit for unit in all_units if start_page <= int(unit["page_no"]) <= end_page]
 
     offset = int(cursor_payload["offset"]) if cursor_payload is not None else 0
+    char_offset = int(cursor_payload.get("char_offset", 0)) if cursor_payload is not None else 0
     if offset > len(scoped_units):
         raise McpInvalidParamsError("翻页游标偏移量超出文档范围", error_code="CURSOR_OFFSET_OUT_OF_RANGE")
+    if offset == len(scoped_units):
+        if char_offset > 0:
+            raise McpInvalidParamsError("翻页游标字符偏移量超出文档范围", error_code="CURSOR_OFFSET_OUT_OF_RANGE")
+    elif char_offset > 0 and char_offset >= len(str(scoped_units[offset]["content"])):
+        raise McpInvalidParamsError("翻页游标字符偏移量超出当前分片长度", error_code="CURSOR_OFFSET_OUT_OF_RANGE")
 
     # 预分配 AMENDS 与父章导言预算，保证整体返回严格 <= effective_max_tokens <= 6000。
     amends_budget = min(600, max(32, effective_max_tokens // 4)) if effective_max_tokens >= 120 else 0
@@ -1325,11 +1416,14 @@ async def execute_mcp_read(
     selected_items: list[dict[str, Any]] = []
     items_tokens = 0
     next_offset = offset
+    next_char_offset = char_offset
     truncated_item = False
 
     while next_offset < len(scoped_units):
         unit = scoped_units[next_offset]
-        unit_text = str(unit["content"])
+        full_unit_text = str(unit["content"])
+        active_char_offset = next_char_offset if next_offset == offset else 0
+        unit_text = full_unit_text[active_char_offset:] if active_char_offset > 0 else full_unit_text
         unit_tokens = _estimate_tokens(unit_text)
         remaining = items_budget - items_tokens
 
@@ -1344,12 +1438,25 @@ async def execute_mcp_read(
                     "page_no": unit["page_no"],
                     "content": unit_text,
                     "token_count": unit_tokens,
+                    "char_offset": active_char_offset,
+                    "truncated": False,
                 },
             )
             items_tokens += unit_tokens
             next_offset += 1
+            next_char_offset = 0
         elif not selected_items:
-            trimmed_text, trimmed_tokens = _truncate_to_token_budget(unit_text, remaining)
+            trimmed_text, trimmed_tokens = _slice_to_token_budget(unit_text, remaining)
+            candidate_char_offset = active_char_offset + len(trimmed_text)
+            if not full_unit_text[candidate_char_offset:].strip():
+                trimmed_text = unit_text
+                next_offset += 1
+                next_char_offset = 0
+                item_has_remainder = False
+            else:
+                next_char_offset = candidate_char_offset
+                item_has_remainder = True
+                truncated_item = True
             selected_items.append(
                 {
                     "chunk_uid": unit["chunk_uid"],
@@ -1360,13 +1467,14 @@ async def execute_mcp_read(
                     "page_no": unit["page_no"],
                     "content": trimmed_text,
                     "token_count": trimmed_tokens,
+                    "char_offset": active_char_offset,
+                    "truncated": item_has_remainder,
                 },
             )
             items_tokens += trimmed_tokens
-            next_offset += 1
-            truncated_item = True
             break
         else:
+            next_char_offset = 0
             break
 
     slice_node_ids = {str(item["node_id"]) for item in selected_items if item.get("node_id")}
@@ -1388,6 +1496,7 @@ async def execute_mcp_read(
             doc_uid=doc.doc_uid,
             build_uid=active_build_uid,
             offset=next_offset,
+            char_offset=next_char_offset,
             limit=effective_max_tokens,
             node_id=str(effective_node_id) if effective_node_id else None,
             page_range=parsed_page_range,
@@ -1413,7 +1522,9 @@ async def execute_mcp_read(
         "content": "\n\n".join(str(item["content"]) for item in selected_items),
         "refs_out": refs_out,
         "offset": offset,
+        "char_offset": char_offset,
         "next_offset": next_offset,
+        "next_char_offset": next_char_offset,
         "total_items": len(scoped_units),
         "has_more": has_more,
         "next_cursor": next_cursor,
@@ -1450,7 +1561,7 @@ async def execute_mcp_query_table(
         "limit": effective_limit,
     }
     if args.order_by is not None:
-        query_spec["order_by"] = args.order_by
+        query_spec["order_by"] = normalize_order_by_spec(args.order_by)
     if args.select is not None:
         query_spec["select"] = list(args.select)
 
@@ -1490,13 +1601,28 @@ def _render_tool_text(tool_name: str, payload: dict[str, Any]) -> str:
     if tool_name == "kb_search":
         lines: list[str] = []
         amends = payload.get("amends_notices") or []
+        amend_ref_ids: set[str] = set()
         if amends:
             lines.append("[AMENDS NOTICE]")
-            lines.extend(f"- {notice.get('doc_title')}: {notice.get('excerpt')}" for notice in amends)
-        lines.extend(str(hit.get("content") or "") for hit in (payload.get("hits") or []))
-        if not lines:
-            return "未命中匹配的生效知识条目。"
-        return "\n\n".join(lines)
+            for notice in amends:
+                ref_id = str(notice.get("ref_id") or "").strip()
+                if ref_id:
+                    amend_ref_ids.add(ref_id)
+                doc_title = str(notice.get("doc_title") or "").strip()
+                excerpt = str(notice.get("excerpt") or "").strip()
+                lines.append(f"- {doc_title}: {excerpt}".strip() if doc_title else f"- {excerpt}".strip())
+        for hit in payload.get("hits") or []:
+            ref_id = str(hit.get("ref_id") or "").strip()
+            if ref_id and ref_id in amend_ref_ids:
+                continue
+            content = str(hit.get("content") or "").strip()
+            if content:
+                lines.append(content)
+        rendered = "\n\n".join(lines) if lines else "未命中匹配的生效知识条目。"
+        max_tokens = min(max(1, int(payload.get("max_tokens") or KB_SEARCH_MAX_TOKENS_CAP)), KB_SEARCH_MAX_TOKENS_CAP)
+        if _estimate_tokens(rendered) > max_tokens:
+            rendered, _ = _truncate_to_token_budget(rendered, max_tokens)
+        return rendered
 
     if tool_name == "kb_inspect_doc":
         if payload.get("fast_path") and payload.get("inline_content"):

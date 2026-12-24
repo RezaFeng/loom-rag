@@ -162,7 +162,7 @@ class McpQueryTableArgs(BaseModel):
     filters: list[dict[str, Any]] = Field(default_factory=list, max_length=32, description="结构化列过滤条件列表")
     group_by: list[str] = Field(default_factory=list, max_length=16, description="分组聚合列名列表")
     aggregations: list[dict[str, Any]] = Field(default_factory=list, max_length=16, description="聚合计算表达式列表")
-    order_by: list[dict[str, Any]] | dict[str, Any] | str | None = Field(default=None, description="排序规则定义")
+    order_by: list[dict[str, Any] | str] | dict[str, Any] | str | None = Field(default=None, description="排序规则定义")
     select: list[str] | None = Field(default=None, max_length=64, description="可选返回列名投影列表")
     auto_correct_columns: bool = Field(default=True, description="是否启用模糊列名自动纠偏")
     limit: int = Field(default=KB_QUERY_TABLE_MAX_LIMIT, ge=1, description="最大返回行数（服务端硬上限 50）")
