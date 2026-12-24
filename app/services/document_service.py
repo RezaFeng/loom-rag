@@ -36,6 +36,7 @@ from app.core.enums import (
     IngestRunStatus,
     LineageRelType,
     OutboxEventType,
+    TagDimension,
 )
 from app.documents.decoders import DocumentFormat, detect_document_format
 from app.documents.docpack import DocPackRangeReader, build_indexed_zip64_docpack
@@ -46,7 +47,11 @@ from app.documents.preview import (
     is_valid_png,
     render_page_preview,
 )
-from app.documents.tagging import flatten_five_dim_facets, tag_document_with_llm_skeleton
+from app.documents.tagging import (
+    FIVE_TAG_DIMENSIONS,
+    flatten_five_dim_facets,
+    tag_document_with_llm_skeleton,
+)
 from app.documents.window_runner import (
     RunCancelledError,
     VisionResolvedPage,
@@ -102,6 +107,69 @@ _FORMAT_PIPELINE_MAP: dict[DocumentFormat, dict[str, Any]] = {
     DocumentFormat.MARKDOWN: DEFAULT_TEXT_INGEST_PIPELINE,
     DocumentFormat.TEXT: DEFAULT_TEXT_INGEST_PIPELINE,
 }
+
+
+_OUTBOX_REDACTED_KEYS: frozenset[str] = frozenset(
+    {
+        "webhook_secret",
+        "secret",
+        "authorization",
+        "token",
+        "api_key",
+        "password",
+    },
+)
+_OUTBOX_REDACTED_PLACEHOLDER = "***REDACTED***"
+
+
+def _redact_sensitive_payload(value: Any) -> Any:
+    """递归脱敏发件箱载荷中的密钥、令牌与口令等敏感字段。"""
+    if isinstance(value, dict):
+        sanitized: dict[str, Any] = {}
+        for key, item in value.items():
+            if str(key).strip().lower() in _OUTBOX_REDACTED_KEYS:
+                sanitized[key] = _OUTBOX_REDACTED_PLACEHOLDER
+            else:
+                sanitized[key] = _redact_sensitive_payload(item)
+        return sanitized
+    if isinstance(value, list):
+        return [_redact_sensitive_payload(item) for item in value]
+    return value
+
+
+def _normalize_caller_tag_facets(caller_tags: list[str]) -> set[str]:
+    """将调用方透传标签规范化为 ``dimension:value`` 分面集合以便章节级打标保留。"""
+    valid_dims = {dim.value for dim in TagDimension}
+    facets: set[str] = set()
+    for raw_tag in caller_tags:
+        cleaned = raw_tag.strip()
+        if not cleaned:
+            continue
+        if ":" in cleaned:
+            raw_dim, raw_val = cleaned.split(":", 1)
+            dim = raw_dim.strip() if raw_dim.strip() in valid_dims else TagDimension.ORG_DOMAIN.value
+            val = raw_val.strip()
+        else:
+            dim = TagDimension.ORG_DOMAIN.value
+            val = cleaned
+        if val:
+            facets.add(f"{dim}:{val}")
+    return facets
+
+
+def _index_subtree_node_ids(root_node: DOMNode) -> set[str]:
+    """收集 DOM 节点及其所有可见子孙节点的 node_id 集合。"""
+    ids: set[str] = set()
+
+    def _walk(node: DOMNode) -> None:
+        if node.layer in {ContentLayer.INVISIBLE, ContentLayer.NOTES}:
+            return
+        ids.add(node.node_id)
+        for child in node.children:
+            _walk(child)
+
+    _walk(root_node)
+    return ids
 
 
 def _serialize_chunk(chunk: ChunkRecord) -> dict[str, Any]:
@@ -977,15 +1045,33 @@ async def execute_claimed_ingest_run(
             raise RunCancelledError("入库执行在流水线完成后检测到取消信号，中止蓝绿切换与索引落盘")
         dom: UnifiedDOM = bundle["dom"]
         chunks: list[ChunkRecord] = list(bundle["chunks"])
-        five_dim_headings = [node.title for node in dom.root_nodes if node.title]
+        visible_root_nodes = [node for node in dom.root_nodes if node.layer not in {ContentLayer.INVISIBLE, ContentLayer.NOTES}]
+        h1_section_nodes = [node for node in visible_root_nodes if node.kind in {"heading", "section"} and node.title.strip()]
+        tagging_sections = h1_section_nodes if h1_section_nodes else visible_root_nodes
+        five_dim_headings = (
+            [node.title.strip() for node in h1_section_nodes] if h1_section_nodes else [node.title.strip() for node in visible_root_nodes if node.title.strip()]
+        )
         five_dim_excerpt = chunks[0].raw_text[:800] if chunks else ""
+
+        tagging_gateway: ModelGatewayClient | None = None
+        if cfg.KB_LLM_TAGGING_ENABLED or not cfg.KB_OFFLINE_STRICT:
+            if model_gateway is not None:
+                tagging_gateway = model_gateway
+            elif owned_gateway is not None:
+                tagging_gateway = owned_gateway
+            elif cfg.MODEL_GATEWAY_BASE_URL:
+                owned_gateway = ModelGatewayClient.from_settings(cfg)
+                tagging_gateway = owned_gateway
+
         five_dim_result = await tag_document_with_llm_skeleton(
             title=dom.doc_title,
             headings=five_dim_headings,
             sample_excerpt=five_dim_excerpt,
-            sections=dom.root_nodes,
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            sections=tagging_sections,
             std_series_key=dom.std_series_key,
-            model_gateway=owned_gateway if (owned_gateway is not None and not cfg.KB_OFFLINE_STRICT) else None,
+            model_gateway=tagging_gateway,
         )
         for dim_name, dim_values in five_dim_result.document_tags.items():
             existing_dim_values = list(dom.tags.get(dim_name, []))
@@ -993,11 +1079,50 @@ async def execute_claimed_ingest_run(
                 if dim_val not in existing_dim_values:
                     existing_dim_values.append(dim_val)
             dom.tags[dim_name] = existing_dim_values
+
         five_dim_facets = flatten_five_dim_facets(five_dim_result.document_tags)
+        section_facets_by_heading: dict[str, list[str]] = {}
+        section_facets_by_node_id: dict[str, list[str]] = {}
+        if h1_section_nodes:
+            sec_by_root_id = {sec.node_id: sec for sec in five_dim_result.sections if sec.node_id}
+            for sec in five_dim_result.sections:
+                sec_heading = sec.heading.strip()
+                if sec_heading and sec_heading not in section_facets_by_heading:
+                    section_facets_by_heading[sec_heading] = list(sec.tag_facets)
+            for h1_node in h1_section_nodes:
+                matched_sec = sec_by_root_id.get(h1_node.node_id)
+                if matched_sec is not None:
+                    for descendant_id in _index_subtree_node_ids(h1_node):
+                        section_facets_by_node_id[descendant_id] = list(matched_sec.tag_facets)
+
+        caller_facet_set = _normalize_caller_tag_facets(caller_tags)
+        doc_title_clean = dom.doc_title.strip()
         for chunk in chunks:
-            for facet in five_dim_facets:
-                if facet not in chunk.tag_facets:
-                    chunk.tag_facets.append(facet)
+            matched_section_facets: list[str] | None = None
+            if h1_section_nodes:
+                matched_section_facets = section_facets_by_node_id.get(chunk.node_id)
+                if matched_section_facets is None and chunk.parent_node_id:
+                    matched_section_facets = section_facets_by_node_id.get(chunk.parent_node_id)
+                if matched_section_facets is None and chunk.heading_path:
+                    path_parts = [part.strip() for part in chunk.heading_path.split(" > ") if part.strip()]
+                    if len(path_parts) >= 2 and path_parts[0] == doc_title_clean:
+                        matched_section_facets = section_facets_by_heading.get(path_parts[1])
+                    if matched_section_facets is None:
+                        for part in path_parts:
+                            if part != doc_title_clean and part in section_facets_by_heading:
+                                matched_section_facets = section_facets_by_heading[part]
+                                break
+
+            if matched_section_facets is not None:
+                preserved_facets = [facet for facet in chunk.tag_facets if facet in caller_facet_set or facet.split(":", 1)[0] not in FIVE_TAG_DIMENSIONS]
+                for facet in matched_section_facets:
+                    if facet not in preserved_facets:
+                        preserved_facets.append(facet)
+                chunk.tag_facets[:] = preserved_facets
+            else:
+                for facet in five_dim_facets:
+                    if facet not in chunk.tag_facets:
+                        chunk.tag_facets.append(facet)
         operator_metrics = bundle.get("operator_metrics") if isinstance(bundle.get("operator_metrics"), dict) else {}
         vision_metrics = dict(
             exec_context.get("_vision_metrics") or operator_metrics.get("vision") or operator_metrics.get("vision_metrics") or {},
@@ -1021,7 +1146,26 @@ async def execute_claimed_ingest_run(
             )
             return None
 
-        ingest_run.current_stage = "persisting_bundle"
+        if await _is_cancelled():
+            raise RunCancelledError("入库执行在归档落盘前检测到取消信号，中止提交")
+
+        stage_cas_result = cast(
+            CursorResult[Any],
+            await session.execute(
+                update(KbIngestRun)
+                .where(
+                    KbIngestRun.tenant_id == tenant_id,
+                    KbIngestRun.kb_id == kb_id,
+                    KbIngestRun.run_uid == run_uid,
+                    KbIngestRun.run_status != IngestRunStatus.CANCELLED.value,
+                )
+                .values(current_stage="persisting_bundle")
+                .execution_options(synchronize_session="fetch"),
+            ),
+        )
+        if (stage_cas_result.rowcount or 0) != 1:
+            await session.rollback()
+            raise RunCancelledError("入库执行切换 persisting_bundle 阶段时检测到任务已取消")
         await session.commit()
 
         docpack_object_key = RustFSClient.build_docpack_key(doc_sha256, doc.doc_uid, doc_version)
@@ -1203,6 +1347,10 @@ async def execute_claimed_ingest_run(
         if superseded_by_uid is not None:
             doc_update_values["superseded_by_doc_uid"] = superseded_by_uid
 
+        if await _is_cancelled():
+            await session.rollback()
+            raise RunCancelledError("入库执行在最终提交与发件箱入队前检测到取消信号，中止提交")
+
         fenced_ok = await fenced_update_document(
             session,
             tenant_id=tenant_id,
@@ -1218,10 +1366,6 @@ async def execute_claimed_ingest_run(
             )
             return None
 
-        ingest_run.run_status = final_run_status
-        ingest_run.current_stage = "completed"
-        ingest_run.error_code = None
-        ingest_run.error_detail = None
         final_checkpoint: dict[str, Any] = {
             "worker_id": worker_id,
             "epoch": epoch,
@@ -1238,7 +1382,30 @@ async def execute_claimed_ingest_run(
         }
         if window_checkpoints:
             final_checkpoint["last_window_page"] = window_checkpoints[-1].get("page_end")
-        ingest_run.checkpoint_json = final_checkpoint
+
+        cas_run_result = cast(
+            CursorResult[Any],
+            await session.execute(
+                update(KbIngestRun)
+                .where(
+                    KbIngestRun.tenant_id == tenant_id,
+                    KbIngestRun.kb_id == kb_id,
+                    KbIngestRun.run_uid == run_uid,
+                    KbIngestRun.run_status != IngestRunStatus.CANCELLED.value,
+                )
+                .values(
+                    run_status=final_run_status,
+                    current_stage="completed",
+                    error_code=None,
+                    error_detail=None,
+                    checkpoint_json=final_checkpoint,
+                )
+                .execution_options(synchronize_session="fetch"),
+            ),
+        )
+        if (cas_run_result.rowcount or 0) != 1:
+            await session.rollback()
+            raise RunCancelledError("入库执行最终提交 CAS 检测到任务已被取消，已回滚并中止发件箱入队")
 
         outbox_payload: dict[str, Any] = {
             "doc_uid": doc.doc_uid,
@@ -1365,6 +1532,7 @@ async def execute_claimed_ingest_run(
                 KbIngestRun.tenant_id == tenant_id,
                 KbIngestRun.kb_id == kb_id,
                 KbIngestRun.run_uid == run_uid,
+                KbIngestRun.run_status != IngestRunStatus.CANCELLED.value,
             )
             .values(
                 run_status=IngestRunStatus.FAILED.value,
@@ -2239,9 +2407,26 @@ async def get_document_page_preview(
             if page_chunks:
                 excerpt = "\n".join(str(row.raw_text or row.content_text) for row in page_chunks if (row.raw_text or row.content_text))[:1600]
 
-        if doc.raw_object_key and (doc.mime_type.lower().strip() in {"application/pdf", "image/png"} or external_renderer is not None):
+        effective_raw_object_key: str | None = None
+        if doc.active_build_uid:
+            active_build = (
+                await db.execute(
+                    select(KbDocBuild).where(
+                        KbDocBuild.tenant_id == tenant_id,
+                        KbDocBuild.kb_id == kb_id,
+                        KbDocBuild.doc_uid == doc_uid,
+                        KbDocBuild.build_uid == doc.active_build_uid,
+                    ),
+                )
+            ).scalar_one_or_none()
+            if active_build is not None and active_build.raw_object_key:
+                effective_raw_object_key = str(active_build.raw_object_key)
+        if not effective_raw_object_key:
+            effective_raw_object_key = doc.raw_object_key
+
+        if effective_raw_object_key and (doc.mime_type.lower().strip() in {"application/pdf", "image/png"} or external_renderer is not None):
             try:
-                raw_bytes = await storage.get_object(storage.bucket_raw, doc.raw_object_key)
+                raw_bytes = await storage.get_object(storage.bucket_raw, effective_raw_object_key)
             except FileNotFoundError:
                 raw_bytes = None
 
@@ -2452,7 +2637,7 @@ async def list_outbox_events(
             "doc_version": int(row.doc_version),
             "build_uid": row.build_uid,
             "event_type": row.event_type,
-            "payload": dict(row.payload_json or {}),
+            "payload": _redact_sensitive_payload(dict(row.payload_json or {})),
             "target_mask": int(row.target_mask),
             "done_mask": int(row.done_mask),
             "retry_count": int(row.retry_count),

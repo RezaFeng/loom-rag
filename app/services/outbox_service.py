@@ -13,7 +13,7 @@ import re
 import socket
 from datetime import timedelta
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlunparse
 
 import httpx
 from loguru import logger
@@ -44,6 +44,7 @@ from app.retrieval.index_backend import (
 from app.utils.uuid_tools import deterministic_uuid5
 
 _INDEX_SEGMENT_SANITIZE_PATTERN = re.compile(r"[^a-z0-9_-]+")
+_OBFUSCATED_IPV4_PART_PATTERN = re.compile(r"^(?:0x[0-9a-f]+|0[0-7]+|\d+)$")
 
 MAX_OUTBOX_RETRIES = 5
 OUTBOX_STATUS_FAILED = "FAILED"
@@ -112,6 +113,18 @@ def _is_blocked_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> boo
     return any(ip_obj in network for network in _BLOCKED_WEBHOOK_NETWORKS)
 
 
+def _is_obfuscated_ipv4_literal(hostname: str) -> bool:
+    """检测整数、八进制、十六进制或缩略点分等混淆 IPv4 字面量（如 2852039166、0x7f000001、0177.0.0.1、127.1）。"""
+    parts = hostname.split(".")
+    if 1 <= len(parts) <= 4 and all(_OBFUSCATED_IPV4_PART_PATTERN.match(part) for part in parts):
+        return True
+    try:
+        socket.inet_aton(hostname)
+    except OSError:
+        return False
+    return True
+
+
 def validate_webhook_url(
     raw_url: str,
     *,
@@ -129,7 +142,7 @@ def validate_webhook_url(
         校验通过的规范化 URL 字符串。
 
     Raises:
-        WebhookSSRFError: 当协议非法、主机缺失或命中私网/回环/链路本地/元数据地址时抛出。
+        WebhookSSRFError: 当协议非法、主机缺失或命中私网/回环/链路本地/元数据/混淆 IP 地址时抛出。
     """
     cleaned = raw_url.strip()
     if not cleaned:
@@ -157,8 +170,13 @@ def validate_webhook_url(
     except ValueError:
         ip_obj = None
 
-    if ip_obj is not None and _is_blocked_ip(ip_obj):
-        raise WebhookSSRFError(f"禁止向私网、回环或元数据 IP 投递 Webhook: {hostname}")
+    if ip_obj is not None:
+        if _is_blocked_ip(ip_obj):
+            raise WebhookSSRFError(f"禁止向私网、回环或元数据 IP 投递 Webhook: {hostname}")
+        return cleaned
+
+    if _is_obfuscated_ipv4_literal(hostname):
+        raise WebhookSSRFError(f"禁止使用整数、八进制、十六进制或缩略混淆 IPv4 地址投递 Webhook: {hostname}")
 
     return cleaned
 
@@ -168,11 +186,11 @@ async def _validate_resolved_webhook_ips(
     *,
     env_name: str,
     allow_private_urls: bool,
-) -> None:
-    """在真实网络投递前解析域名并复核全部 DNS 解析结果，防止 DNS 重绑定 SSRF。"""
+) -> str | None:
+    """解析并校验全部目标 IP（Fail-Closed），返回首个合规 IP 以固定连接防止 DNS 重绑定 TOCTOU。"""
     is_strict_env = env_name in {Environment.STAGING.value, Environment.PRODUCTION.value}
     if allow_private_urls and not is_strict_env:
-        return
+        return None
 
     parsed = urlparse(url)
     hostname = (parsed.hostname or "").strip().lower().rstrip(".")
@@ -180,29 +198,75 @@ async def _validate_resolved_webhook_ips(
         raise WebhookSSRFError("Webhook URL 缺少有效主机名")
 
     try:
-        ipaddress.ip_address(hostname)
-        return
+        ip_obj = ipaddress.ip_address(hostname)
     except ValueError:
-        pass
+        ip_obj = None
+
+    if ip_obj is not None:
+        if _is_blocked_ip(ip_obj):
+            raise WebhookSSRFError(f"禁止向私网、回环或元数据 IP 投递 Webhook: {hostname}")
+        return str(ip_obj)
+
+    if _is_obfuscated_ipv4_literal(hostname):
+        raise WebhookSSRFError(f"禁止使用整数、八进制、十六进制或缩略混淆 IPv4 地址投递 Webhook: {hostname}")
 
     port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
     loop = asyncio.get_running_loop()
     try:
         infos = await loop.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
-    except OSError:
-        return
+    except OSError as exc:
+        raise WebhookSSRFError(f"Webhook 域名 DNS 解析失败（Fail-Closed 阻断）: {hostname}") from exc
 
+    resolved_ips: list[str] = []
     for info in infos:
         sockaddr = info[4]
         if not sockaddr:
             continue
         raw_ip = str(sockaddr[0]).split("%", 1)[0]
         try:
-            ip_obj = ipaddress.ip_address(raw_ip)
+            resolved_ip_obj = ipaddress.ip_address(raw_ip)
         except ValueError:
             continue
-        if _is_blocked_ip(ip_obj):
+        if _is_blocked_ip(resolved_ip_obj):
             raise WebhookSSRFError(f"Webhook 域名解析命中受阻断私网地址: {hostname} -> {raw_ip}")
+        normalized_ip = str(resolved_ip_obj)
+        if normalized_ip not in resolved_ips:
+            resolved_ips.append(normalized_ip)
+
+    if not resolved_ips:
+        raise WebhookSSRFError(f"Webhook 域名未解析到任何有效 IP 地址: {hostname}")
+    return resolved_ips[0]
+
+
+def _build_pinned_webhook_target(
+    validated_url: str,
+    pinned_ip: str,
+) -> tuple[str, str, dict[str, Any] | None]:
+    """将目标 URL 主机改写为已校验的固定 IP，并返回原始 Host 请求头与 HTTPS SNI 扩展。"""
+    parsed = urlparse(validated_url)
+    orig_hostname = (parsed.hostname or "").strip().lower().rstrip(".")
+    orig_port = parsed.port
+    host_display = f"[{orig_hostname}]" if ":" in orig_hostname else orig_hostname
+    host_header = f"{host_display}:{orig_port}" if orig_port is not None else host_display
+
+    pinned_host = f"[{pinned_ip}]" if ":" in pinned_ip else pinned_ip
+    pinned_hostport = f"{pinned_host}:{orig_port}" if orig_port is not None else pinned_host
+    if parsed.username is not None:
+        userinfo = f"{parsed.username}:{parsed.password}@" if parsed.password is not None else f"{parsed.username}@"
+        pinned_netloc = f"{userinfo}{pinned_hostport}"
+    else:
+        pinned_netloc = pinned_hostport
+
+    pinned_url = urlunparse((parsed.scheme, pinned_netloc, parsed.path, parsed.params, parsed.query, ""))
+    is_ip_literal = False
+    try:
+        ipaddress.ip_address(orig_hostname)
+        is_ip_literal = True
+    except ValueError:
+        is_ip_literal = False
+
+    extensions: dict[str, Any] | None = {"sni_hostname": orig_hostname} if parsed.scheme.lower() == "https" and orig_hostname and not is_ip_literal else None
+    return pinned_url, host_header, extensions
 
 
 def _build_webhook_payload_bytes(event: KbOutboxEvent, payload: dict[str, Any]) -> bytes:
@@ -247,18 +311,18 @@ async def _deliver_webhook_notify_event(
     target_mask = int(event.target_mask)
     raw_url = str(payload.get("webhook_url") or payload.get("url") or payload.get("target_url") or "").strip()
 
+    pinned_ip: str | None = None
     try:
         validated_url = validate_webhook_url(
             raw_url,
             env_name=cfg.ENV_NAME,
             allow_private_urls=allow_private_urls,
         )
-        if http_client is None:
-            await _validate_resolved_webhook_ips(
-                validated_url,
-                env_name=cfg.ENV_NAME,
-                allow_private_urls=allow_private_urls,
-            )
+        pinned_ip = await _validate_resolved_webhook_ips(
+            validated_url,
+            env_name=cfg.ENV_NAME,
+            allow_private_urls=allow_private_urls,
+        )
     except WebhookSSRFError as exc:
         logger.warning(f"Outbox WEBHOOK_NOTIFY 触发 SSRF/URL 校验阻断: event_id={event_id}, err={exc}")
         retry_count = await fail_outbox_attempt(
@@ -308,14 +372,25 @@ async def _deliver_webhook_notify_event(
     )
 
     owns_client = http_client is None
-    client = http_client or httpx.AsyncClient(timeout=timeout_cfg, follow_redirects=False)
+    request_url = validated_url
+    request_extensions: dict[str, Any] | None = None
+    if owns_client and pinned_ip is not None:
+        request_url, host_header, request_extensions = _build_pinned_webhook_target(validated_url, pinned_ip)
+        headers["Host"] = host_header
+
+    client = http_client or httpx.AsyncClient(
+        timeout=timeout_cfg,
+        follow_redirects=False,
+        trust_env=False,
+    )
     try:
         response = await client.post(
-            validated_url,
+            request_url,
             content=body_bytes,
             headers=headers,
             timeout=timeout_cfg,
             follow_redirects=False,
+            extensions=request_extensions,
         )
     except (httpx.TimeoutException, httpx.RequestError) as exc:
         logger.warning(f"Outbox WEBHOOK_NOTIFY 网络投递异常: event_id={event_id}, url={validated_url}, err={exc}")

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import html
+import re
 import shutil
 import subprocess
 import tempfile
@@ -21,6 +22,15 @@ _DEFAULT_SVG_WIDTH = 840
 _DEFAULT_SVG_HEIGHT = 1188
 _DEFAULT_MAX_LINES = 28
 _DEFAULT_MAX_COLS = 64
+_XML10_ILLEGAL_CTRL_PATTERN = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+
+
+def _sanitize_xml10_text(text: str) -> str:
+    """移除 XML 1.0 非法控制字符（保留 TAB/LF/CR），防止 SVG 解析失败。"""
+    if not text:
+        return ""
+    return _XML10_ILLEGAL_CTRL_PATTERN.sub("", text)
+
 
 ExternalPngRenderer = Callable[[bytes, int, int], bytes | None]
 
@@ -287,10 +297,11 @@ def render_svg_page_preview(
     Returns:
         UTF-8 编码的合法 SVG 字节流。
     """
-    safe_title = html.escape(_truncate_by_cols(doc_title.strip() or "Untitled Document", 54), quote=True)
+    cleaned_title = _sanitize_xml10_text(doc_title)
+    safe_title = html.escape(_truncate_by_cols(cleaned_title.strip() or "Untitled Document", 54), quote=True)
     page_badge = f"Page {page_no} / {total_pages}" if total_pages is not None and total_pages >= page_no else f"Page {page_no}"
-    safe_badge = html.escape(page_badge, quote=True)
-    lines = _wrap_text_lines(excerpt)
+    safe_badge = html.escape(_sanitize_xml10_text(page_badge), quote=True)
+    lines = _wrap_text_lines(_sanitize_xml10_text(excerpt))
 
     body_tspans: list[str] = []
     start_y = 168
@@ -299,7 +310,7 @@ def render_svg_page_preview(
         y_pos = start_y + idx * line_height
         if not line:
             continue
-        escaped_line = html.escape(line, quote=True)
+        escaped_line = html.escape(_sanitize_xml10_text(line), quote=True)
         body_tspans.append(
             f'  <text x="64" y="{y_pos}" font-family="Noto Sans CJK SC, PingFang SC, Microsoft YaHei, sans-serif" '
             f'font-size="16" fill="#1F2937">{escaped_line}</text>',

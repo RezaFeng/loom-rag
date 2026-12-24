@@ -510,7 +510,8 @@ async def publish_kb_release(
     Returns:
         包含发布版本与切换后绑定状态的结果字典。
     """
-    compiled_digests = _validate_release_pipelines(definition)
+    _, compiled_retrieve, compiled_digests = _compile_release_pipelines(definition)
+    _check_release_policies(definition, compiled_retrieve)
     digest_payload = {
         "compiled_digests": compiled_digests,
         "definition": definition,

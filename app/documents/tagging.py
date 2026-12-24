@@ -16,7 +16,7 @@ from typing import Any, Protocol
 
 from loguru import logger
 
-from app.core.enums import QoSPriority
+from app.core.enums import ContentLayer, QoSPriority
 from app.pipelines.contracts import DOMNode, UnifiedDOM
 
 FIVE_TAG_DIMENSIONS: tuple[str, ...] = (
@@ -300,7 +300,9 @@ def classify_five_dimensions(
 
 
 def _collect_node_subtree_text(node: DOMNode) -> str:
-    """递归收集 DOM 节点及其全部子孙节点的标题与正文文本。"""
+    """递归收集 DOM 节点及其可见子孙节点的标题与正文文本（自动过滤隐藏层与备注层）。"""
+    if node.layer in {ContentLayer.INVISIBLE, ContentLayer.NOTES}:
+        return ""
     parts: list[str] = []
     if node.title.strip():
         parts.append(node.title.strip())
@@ -455,7 +457,7 @@ def tag_h1_sections(
 
 
 def tag_dom_by_h1_sections(dom: UnifiedDOM) -> DocumentTaggingResult:
-    """直接对 ``UnifiedDOM`` 按 H1 顶层章节节点执行五维规则打标。"""
+    """直接对 ``UnifiedDOM`` 按可见 H1 顶层章节节点执行五维规则打标。"""
     h1_inputs = [
         H1SectionInput(
             heading=root.title.strip() or dom.doc_title,
@@ -463,7 +465,7 @@ def tag_dom_by_h1_sections(dom: UnifiedDOM) -> DocumentTaggingResult:
             node_id=root.node_id,
         )
         for root in dom.root_nodes
-        if root.level <= 1 or root.kind in {"section", "heading", "document"}
+        if root.layer not in {ContentLayer.INVISIBLE, ContentLayer.NOTES} and (root.level <= 1 or root.kind in {"section", "heading", "document"})
     ]
     return tag_h1_sections(
         title=dom.doc_title,
@@ -624,6 +626,8 @@ async def tag_document_with_llm_skeleton(
     headings: Sequence[str],
     sample_excerpt: str = "",
     *,
+    tenant_id: str = "",
+    kb_id: str = "",
     sections: Sequence[H1SectionInput | DOMNode | tuple[str, str] | Mapping[str, Any]] | None = None,
     std_series_key: str | None = None,
     model_gateway: ChatCompletionsGateway | None = None,
@@ -632,9 +636,9 @@ async def tag_document_with_llm_skeleton(
     cache: SkeletonTagCache | None = None,
     timeout_seconds: float | None = 15.0,
 ) -> DocumentTaggingResult:
-    """结合五维 H1 规则基线与可选 <900 Token LLM 骨架打标（P2_BULK + 模板哈希缓存）。
+    """结合五维 H1 规则基线与可选 <900 Token LLM 骨架打标（P2_BULK + 租户隔离模板哈希缓存）。
 
-    当相同规范化 H1 骨架已命中缓存时直接复用缓存标签且不触发模型调用；
+    当相同租户/知识库下相同规范化 H1 骨架已命中缓存时直接复用缓存标签且不触发模型调用；
     当模型网关未配置或调用失败时，优雅回退至五维规则打标结果。
     """
     effective_sections: Sequence[H1SectionInput | DOMNode | tuple[str, str] | Mapping[str, Any]]
@@ -652,9 +656,10 @@ async def tag_document_with_llm_skeleton(
     )
     resolved_headings = list(headings) if headings else [sec.heading for sec in rule_result.sections if sec.heading]
     template_hash = compute_skeleton_template_hash(resolved_headings, fallback_title=title)
+    cache_key = f"{tenant_id}:{kb_id}:{template_hash}"
     active_cache = cache if cache is not None else default_skeleton_tag_cache
 
-    cached_tags = active_cache.get(template_hash)
+    cached_tags = active_cache.get(cache_key)
     if cached_tags is not None:
         return DocumentTaggingResult(
             document_tags=cached_tags,
@@ -709,7 +714,7 @@ async def tag_document_with_llm_skeleton(
         )
         raw_content = _extract_llm_content(response)
         llm_tags = _parse_five_dim_llm_json(raw_content, rule_result.document_tags)
-        active_cache.set(template_hash, llm_tags)
+        active_cache.set(cache_key, llm_tags)
         return DocumentTaggingResult(
             document_tags=llm_tags,
             sections=rule_result.sections,

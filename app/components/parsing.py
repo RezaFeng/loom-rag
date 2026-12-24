@@ -1940,14 +1940,14 @@ def build_ingest_handlers(
             for plan in plans
         ]
 
-        resumed_through_window_idx: int | None = None
+        resumed_page_end = 0
         effective_loader = load_latest_window_checkpoint if load_latest_window_checkpoint is not None else context.get("load_latest_window_checkpoint")
         if effective_loader is not None and callable(effective_loader):
             loaded_cp = await effective_loader()
-            if isinstance(loaded_cp, dict) and loaded_cp.get("window_idx") is not None:
-                loaded_idx = int(loaded_cp["window_idx"])
-                if loaded_idx >= 0:
-                    resumed_through_window_idx = loaded_idx
+            if isinstance(loaded_cp, dict):
+                parsed_page_end = int(loaded_cp.get("page_end", 0) or 0)
+                if parsed_page_end > 0:
+                    resumed_page_end = parsed_page_end
 
         vision_needed_pages = [page for page in stream.pages if page.is_scan_page or (page.probe is not None and page.probe.needs_vision)]
         vision_needed_set = {page.page_no for page in vision_needed_pages}
@@ -2007,6 +2007,7 @@ def build_ingest_handlers(
         degraded_pages = 0
         skipped_pages = 0
         resumed_skipped_windows = 0
+        resumed_skipped_pages = 0
         window_count = len(plans)
 
         if vision_pages_total > 0:
@@ -2043,15 +2044,18 @@ def build_ingest_handlers(
                     model_ver=model_ver,
                 )
                 for plan in plans:
-                    if resumed_through_window_idx is not None and plan.window_index <= resumed_through_window_idx:
-                        resumed_skipped_windows += 1
-                        continue
                     await check_run_cancelled(
                         effective_is_cancelled,
                         stage="vision.resolve.window",
                         window_index=plan.window_index,
                     )
-                    window_vision_nos = [page_no for page_no in plan.page_nos if page_no in vision_needed_set]
+                    if resumed_page_end > 0 and plan.page_end <= resumed_page_end:
+                        resumed_skipped_windows += 1
+                        resumed_skipped_pages += sum(1 for page_no in plan.page_nos if page_no in vision_needed_set)
+                        continue
+                    window_vision_nos = [page_no for page_no in plan.page_nos if page_no in vision_needed_set and page_no > resumed_page_end]
+                    if resumed_page_end > 0:
+                        resumed_skipped_pages += sum(1 for page_no in plan.page_nos if page_no in vision_needed_set and page_no <= resumed_page_end)
                     coalesced_ranges = coalesce_page_ranges(window_vision_nos)
                     for range_start, range_end in coalesced_ranges:
                         for page_no in range(range_start, range_end + 1):
@@ -2138,6 +2142,9 @@ def build_ingest_handlers(
             "resumed_skipped_windows": resumed_skipped_windows,
             "window_count": window_count,
         }
+        if resumed_page_end > 0:
+            vision_metrics["resumed_skipped_pages"] = resumed_skipped_pages
+            vision_metrics["resumed_page_end"] = resumed_page_end
         stream.vision_resolved = True
         stream.metrics["vision"] = vision_metrics
         context["_vision_metrics"] = vision_metrics

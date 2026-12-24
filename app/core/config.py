@@ -140,6 +140,7 @@ class BaseConfig(BaseSettings):
     KB_DEFAULT_TENANT_ID: str = "default-tenant"
     KB_DEFAULT_KB_ID: str = "default-kb"
     KB_OFFLINE_STRICT: bool = True
+    KB_LLM_TAGGING_ENABLED: bool = False
     KB_ENABLE_CONSOLE: bool = True
     KB_MAX_UPLOAD_BYTES: int = 104857600
     KB_VISION_PROVIDERS: list[str] = []
@@ -187,6 +188,8 @@ class BaseConfig(BaseSettings):
     AUTH_SERVICE_CREDENTIALS_JSON: str = ""
     AUTH_GATEWAY_HMAC_SECRET: str = ""
     AUTH_CLOCK_SKEW_SECONDS: int = 300
+
+    WEBHOOK_HMAC_SECRET: str = ""
 
     @property
     def ENV_NAME(self) -> str:

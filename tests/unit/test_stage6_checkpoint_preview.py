@@ -6,6 +6,7 @@
 
 import asyncio
 import json
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
@@ -44,6 +45,7 @@ from app.services.document_service import (
     build_window_checkpoint_key,
     cancel_ingest_run,
     execute_claimed_ingest_run,
+    get_document_page_preview,
     submit_document,
 )
 
@@ -860,3 +862,323 @@ def test_adr_0001_native_dag_engine_document_present() -> None:
     assert "fail-closed" in content.lower()
     assert "compiled_digest" in content
     assert "import-linter" in content
+
+
+def test_post_pipeline_cancel_race_atomic_cas_blocks_promotion(
+    isolated_db: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """验证流水线完成后的并发取消竞态被原子 SQL CAS 拦截，不覆盖 CANCELLED 且不翻转 active_version / 不入队 UPSERT_INDEX。"""
+    del isolated_db
+    storage = RustFSClient(enabled=False, local_dir=tmp_path / "rustfs_cas_cancel")
+
+    async def _scenario() -> None:
+        async with db_session.AsyncSessionLocal() as session:
+            v1_res = await submit_document(
+                session,
+                tenant_id="tenant-cas",
+                kb_id="kb-cas",
+                title="cas-policy.md",
+                content="# 第一章 V1 基线\n初始生效版本正文。",
+                mime_type="text/markdown",
+                client_doc_id="doc-cas-001",
+                wait_timeout_ms=8000,
+                storage_client=storage,
+            )
+            assert v1_res["active_version"] == 1
+            v1_build_uid = v1_res["build_uid"]
+            doc_uid = v1_res["doc_uid"]
+
+            v2_queued = await submit_document(
+                session,
+                tenant_id="tenant-cas",
+                kb_id="kb-cas",
+                title="cas-policy.md",
+                content="# 第一章 V2 变更\n在最终提交前发生并发取消。",
+                mime_type="text/markdown",
+                client_doc_id="doc-cas-001",
+                wait_timeout_ms=0,
+                storage_client=storage,
+            )
+            run_uid_v2 = v2_queued["run_uid"]
+
+            # 场景 A：流水线完成后、DocPack 归档上传期间（尚未进入最终 DB 写事务）独立会话并发调用 cancel_ingest_run，
+            # 验证最终落盘前重检与原子 CAS 阻止提交、不覆盖 CANCELLED、不翻转 active_version、不入队 UPSERT_INDEX。
+            real_put = storage.put_object
+            docpack_cancel_triggered = {"done": False}
+
+            async def _put_docpack_with_concurrent_cancel(
+                bucket: str,
+                key: str,
+                body: bytes,
+                content_type: str = "application/octet-stream",
+                metadata: dict[str, str] | None = None,
+            ) -> dict[str, Any]:
+                res = await real_put(bucket, key, body, content_type=content_type, metadata=metadata)
+                if key.endswith(".zip") and not docpack_cancel_triggered["done"]:
+                    docpack_cancel_triggered["done"] = True
+                    async with db_session.AsyncSessionLocal() as cancel_session:
+                        cancel_out = await cancel_ingest_run(
+                            cancel_session,
+                            tenant_id="tenant-cas",
+                            kb_id="kb-cas",
+                            run_uid=run_uid_v2,
+                        )
+                        assert cancel_out["run_status"] == IngestRunStatus.CANCELLED.value
+                return res
+
+            storage.put_object = _put_docpack_with_concurrent_cancel  # type: ignore[method-assign]
+            cancelled_result = await execute_claimed_ingest_run(
+                session,
+                tenant_id="tenant-cas",
+                kb_id="kb-cas",
+                doc_uid=doc_uid,
+                run_uid=run_uid_v2,
+                storage_client=storage,
+            )
+            storage.put_object = real_put  # type: ignore[method-assign]
+            assert docpack_cancel_triggered["done"] is True
+            assert cancelled_result is not None
+            assert cancelled_result["run_status"] == IngestRunStatus.CANCELLED.value
+            assert cancelled_result["cancelled"] is True
+            assert cancelled_result["active_version"] == 1
+            assert cancelled_result["active_build_uid"] == v1_build_uid
+            assert cancelled_result["outbox_acked"] is False
+
+            # 场景 B：模拟 _is_cancelled() 已返回 False 后、紧邻最终 SQL CAS UPDATE 之前数据库行转为 CANCELLED，
+            # 验证原子 SQL CAS (WHERE run_status != 'CANCELLED') 命中 rowcount == 0 并回滚、不入队 UPSERT_INDEX。
+            v3_queued = await submit_document(
+                session,
+                tenant_id="tenant-cas",
+                kb_id="kb-cas",
+                title="cas-policy.md",
+                content="# 第一章 V3 原子 CAS 竞态\n在 _is_cancelled 通过后触发并发取消。",
+                mime_type="text/markdown",
+                client_doc_id="doc-cas-001",
+                wait_timeout_ms=0,
+                storage_client=storage,
+            )
+            run_uid_v3 = v3_queued["run_uid"]
+
+            from sqlalchemy import update as sa_update
+
+            from app.services import document_service as doc_svc_mod
+
+            orig_fenced_update = doc_svc_mod.fenced_update_document
+            cas_race_triggered = {"done": False}
+
+            async def _racing_fenced_update(*args: Any, **kwargs: Any) -> bool:
+                result = await orig_fenced_update(*args, **kwargs)
+                values = kwargs.get("values") or {}
+                if not cas_race_triggered["done"] and values.get("ingest_status") != "FAILED":
+                    cas_race_triggered["done"] = True
+                    # 在同一连接上模拟外部并发事务于 CAS UPDATE 前将 run_status 置为 CANCELLED
+                    await session.execute(
+                        sa_update(KbIngestRun).where(KbIngestRun.run_uid == run_uid_v3).values(run_status=IngestRunStatus.CANCELLED.value),
+                    )
+                return result
+
+            monkeypatch.setattr(doc_svc_mod, "fenced_update_document", _racing_fenced_update)
+
+            cas_cancelled_result = await execute_claimed_ingest_run(
+                session,
+                tenant_id="tenant-cas",
+                kb_id="kb-cas",
+                doc_uid=doc_uid,
+                run_uid=run_uid_v3,
+                storage_client=storage,
+            )
+            assert cas_race_triggered["done"] is True
+            assert cas_cancelled_result is not None
+            assert cas_cancelled_result["run_status"] == IngestRunStatus.CANCELLED.value
+            assert cas_cancelled_result["cancelled"] is True
+            assert cas_cancelled_result["active_version"] == 1
+            assert cas_cancelled_result["active_build_uid"] == v1_build_uid
+            assert cas_cancelled_result["outbox_acked"] is False
+
+            run_row_v2 = (await session.execute(select(KbIngestRun).where(KbIngestRun.run_uid == run_uid_v2))).scalar_one()
+            assert run_row_v2.run_status == IngestRunStatus.CANCELLED.value
+            run_row_v3 = (await session.execute(select(KbIngestRun).where(KbIngestRun.run_uid == run_uid_v3))).scalar_one()
+            assert run_row_v3.run_status == IngestRunStatus.CANCELLED.value
+
+            doc_row = (await session.execute(select(KbDocument).where(KbDocument.doc_uid == doc_uid))).scalar_one()
+            assert doc_row.active_version == 1
+            assert doc_row.active_build_uid == v1_build_uid
+
+            non_v1_outbox_count = (
+                await session.execute(
+                    select(func.count())
+                    .select_from(KbOutboxEvent)
+                    .where(
+                        KbOutboxEvent.doc_uid == doc_uid,
+                        KbOutboxEvent.doc_version > 1,
+                        KbOutboxEvent.event_type == OutboxEventType.UPSERT_INDEX.value,
+                    ),
+                )
+            ).scalar_one()
+            assert non_v1_outbox_count == 0
+
+    asyncio.run(_scenario())
+
+
+def test_vision_resolve_page_based_checkpoint_resume_with_mismatched_window_sizes() -> None:
+    """验证 vision.resolve 按 page_end 逐页跳过断点续跑：vision 窗=64 且 DOM 检查点 page_end=32 时仍解析第 33..40 页。"""
+    total_pages = 40
+    scan_pages = [UnitPage(page_no=idx, raw_text="", is_scan_page=True) for idx in range(1, total_pages + 1)]
+    source = SourceRef(
+        filename="scan-40p.pdf",
+        mime_type="application/pdf",
+        sha256="b" * 64,
+        size_bytes=128,
+        raw_bytes=b"%PDF-1.4\n%%EOF",
+        object_key="bb/bb/" + "b" * 64,
+    )
+    stream = UnitStream(
+        source=source,
+        input_family="pdf_ofd",
+        doc_format="pdf",
+        pages=scan_pages,
+    )
+
+    vision_called_pages: list[int] = []
+
+    async def _vision_stub(page_no: int, _b: bytes, _m: str) -> VisionResolvedPage:
+        vision_called_pages.append(page_no)
+        return VisionResolvedPage(page_no=page_no, text=f"第{page_no}页扫描文本")
+
+    async def _load_dom_window0_cp() -> dict[str, Any]:
+        return {
+            "schema_version": "window_checkpoint/v1",
+            "window_idx": 0,
+            "page_start": 1,
+            "page_end": 32,
+            "page_nos": list(range(1, 33)),
+        }
+
+    handlers = build_ingest_handlers(
+        doc_title="scan-40p.pdf",
+        tenant_id="tenant-v",
+        kb_id="kb-v",
+        doc_uid="doc-v",
+        doc_version=1,
+        build_uid="build-v",
+        vision_resolver=_vision_stub,
+        load_latest_window_checkpoint=_load_dom_window0_cp,
+    )
+
+    ctx: dict[str, Any] = {}
+    out_stream = asyncio.run(
+        handlers["vision.resolve@1.0.0"](
+            stream,
+            {"window_pages": 64, "max_window_pixels": 1_000_000_000},
+            ctx,
+        ),
+    )
+
+    assert len(out_stream.window_plans) == 1
+    assert vision_called_pages == list(range(33, 41))
+    assert ctx["_vision_metrics"]["resolved_pages"] == 8
+    assert ctx["_vision_metrics"]["resumed_skipped_pages"] == 32
+    assert ctx["_vision_metrics"]["resumed_page_end"] == 32
+    for page in out_stream.pages:
+        if page.page_no <= 32:
+            assert page.vision_text is None
+        else:
+            assert page.vision_text == f"第{page.page_no}页扫描文本"
+
+
+def test_page_preview_uses_active_build_raw_key_xml10_sanitization_and_publish_policy_validation(
+    isolated_db: Path,
+    isolated_rustfs_local_dir: Path,
+    tmp_path: Path,
+) -> None:
+    """验证 P2 修复：预览按 active_build_uid 读取原件、SVG 剥离 XML 1.0 非法控制字符、publish 与 preview 一致校验策略。"""
+    del isolated_db
+
+    # 1) SVG 剥离 XML 1.0 非法控制字符，保证生成严格合法 XML
+    svg_bytes = render_svg_page_preview(
+        doc_title="规范\x00标题\x08测试\x1f",
+        page_no=1,
+        excerpt="正文\x01包含\x0b非法\x0c控制\x1e字符\t保留制表与\n换行",
+        total_pages=2,
+    )
+    root = ET.fromstring(svg_bytes)  # noqa: S314
+    assert root.tag.endswith("svg")
+    svg_text = svg_bytes.decode("utf-8")
+    for illegal in ("\x00", "\x01", "\x08", "\x0b", "\x0c", "\x1e", "\x1f"):
+        assert illegal not in svg_text
+
+    # 2) 当 v2 排队覆盖 doc.raw_object_key 但尚未晋升时，预览仍读取 active_build_uid 对应的 v1 原件
+    storage = RustFSClient(enabled=False, local_dir=tmp_path / "rustfs_active_raw")
+
+    async def _active_build_raw_scenario() -> None:
+        v1_bytes = b"%PDF-1.4\nBT (Chapter 1 V1 Active Raw Content) Tj ET"
+        v2_bytes = b"%PDF-1.4\nBT (Chapter 1 V2 Pending Raw Content) Tj ET"
+        async with db_session.AsyncSessionLocal() as session:
+            v1_res = await submit_document(
+                session,
+                tenant_id="tenant-raw",
+                kb_id="kb-raw",
+                title="versioned.pdf",
+                raw_bytes=v1_bytes,
+                mime_type="application/pdf",
+                client_doc_id="doc-raw-001",
+                wait_timeout_ms=8000,
+                storage_client=storage,
+            )
+            doc_uid = v1_res["doc_uid"]
+            assert v1_res["active_version"] == 1
+
+            # 提交 v2 异步排队（更新了 doc.raw_object_key 为 v2，但 active_build_uid 仍指向 v1）
+            v2_queued = await submit_document(
+                session,
+                tenant_id="tenant-raw",
+                kb_id="kb-raw",
+                title="versioned.pdf",
+                raw_bytes=v2_bytes,
+                mime_type="application/pdf",
+                client_doc_id="doc-raw-001",
+                wait_timeout_ms=0,
+                storage_client=storage,
+            )
+            assert v2_queued["http_status"] == 202
+
+            seen_raw: list[bytes] = []
+
+            def _capture_renderer(raw_data: bytes, _page_no: int, _dpi: int) -> bytes | None:
+                seen_raw.append(raw_data)
+                return _TINY_VALID_PNG
+
+            preview = await get_document_page_preview(
+                session,
+                tenant_id="tenant-raw",
+                kb_id="kb-raw",
+                doc_uid=doc_uid,
+                page_no=1,
+                storage_client=storage,
+                external_renderer=_capture_renderer,
+                enable_cli_renderer=False,
+            )
+            assert preview["media_type"] == "image/png"
+            assert seen_raw == [v1_bytes]
+
+    asyncio.run(_active_build_raw_scenario())
+
+    # 3) publish_kb_release 与 preview_kb_release 一致执行策略白名单校验
+    headers = {"X-Tenant-Id": "tenant-pub-pol", "X-Kb-Id": "kb-pub-pol"}
+    test_app = create_app(BaseConfig(ENV="test", RUSTFS_LOCAL_DIR=str(isolated_rustfs_local_dir)))
+    with TestClient(test_app) as client:
+        bad_publish_resp = client.post(
+            "/v1/admin/kbs/kb-pub-pol/releases",
+            headers=headers,
+            json={
+                "release_code": "bad-policy@1",
+                "definition": {
+                    "ingest_routes": {"text/markdown": DEFAULT_TEXT_INGEST_PIPELINE},
+                    "retrieve_profiles": {"default": DEFAULT_HYBRID_RETRIEVE_PIPELINE},
+                    "policies": ["unknown-policy@9"],
+                },
+            },
+        )
+        assert bad_publish_resp.status_code == 400
