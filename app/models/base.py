@@ -76,18 +76,18 @@ class CustomBaseModel(Base):
             raise TypeError(f"{cls.__name__} 必须显式声明 __table_name__")
         return f"{cls.__table_prefix__}{suffix}"
 
-    @declared_attr  # type: ignore[arg-type]
-    def id(cls) -> Mapped[int] | None:
+    @declared_attr
+    def id(cls) -> Mapped[int]:
         """在启用自增主键开关时声明主键列。"""
         if not getattr(cls, "__enable_auto_id__", True):
-            return None
+            return None  # type: ignore[return-value]
         return mapped_column(Integer, primary_key=True, autoincrement=True, comment="主键 ID", sort_order=-1000)
 
-    @declared_attr  # type: ignore[arg-type]
-    def create_time(cls) -> Mapped[datetime] | None:
+    @declared_attr
+    def create_time(cls) -> Mapped[datetime]:
         """在启用审计字段开关时声明创建时间列。"""
         if not getattr(cls, "__enable_audit_columns__", True):
-            return None
+            return None  # type: ignore[return-value]
         return mapped_column(
             ShanghaiDateTime(),
             nullable=False,
@@ -96,11 +96,11 @@ class CustomBaseModel(Base):
             sort_order=1000,
         )
 
-    @declared_attr  # type: ignore[arg-type]
-    def update_time(cls) -> Mapped[datetime] | None:
+    @declared_attr
+    def update_time(cls) -> Mapped[datetime]:
         """在启用审计字段开关时声明更新时间列。"""
         if not getattr(cls, "__enable_audit_columns__", True):
-            return None
+            return None  # type: ignore[return-value]
         return mapped_column(
             ShanghaiDateTime(),
             nullable=False,
@@ -110,11 +110,11 @@ class CustomBaseModel(Base):
             sort_order=1001,
         )
 
-    @declared_attr  # type: ignore[arg-type]
-    def create_timestamp(cls) -> Mapped[int] | None:
+    @declared_attr
+    def create_timestamp(cls) -> Mapped[int]:
         """在启用审计字段开关时声明创建秒级时间戳。"""
         if not getattr(cls, "__enable_audit_columns__", True):
-            return None
+            return None  # type: ignore[return-value]
         return mapped_column(
             BigInteger,
             nullable=False,
@@ -123,11 +123,11 @@ class CustomBaseModel(Base):
             sort_order=1002,
         )
 
-    @declared_attr  # type: ignore[arg-type]
-    def update_timestamp(cls) -> Mapped[int] | None:
+    @declared_attr
+    def update_timestamp(cls) -> Mapped[int]:
         """在启用审计字段开关时声明更新秒级时间戳。"""
         if not getattr(cls, "__enable_audit_columns__", True):
-            return None
+            return None  # type: ignore[return-value]
         return mapped_column(
             BigInteger,
             nullable=False,
@@ -137,18 +137,18 @@ class CustomBaseModel(Base):
             sort_order=1003,
         )
 
-    @declared_attr  # type: ignore[arg-type]
-    def is_deleted(cls) -> Mapped[int | None] | None:
+    @declared_attr
+    def is_deleted(cls) -> Mapped[int | None]:
         """在启用审计字段开关时声明逻辑删除标识。"""
         if not getattr(cls, "__enable_audit_columns__", True):
-            return None
+            return None  # type: ignore[return-value]
         return mapped_column(BigInteger, nullable=True, default=0, comment="逻辑删除标识（0未删除，1已删除）", sort_order=1004)
 
-    @declared_attr  # type: ignore[arg-type]
-    def status(cls) -> Mapped[int | None] | None:
+    @declared_attr
+    def status(cls) -> Mapped[int | None]:
         """在启用审计字段开关时声明通用状态标识。"""
         if not getattr(cls, "__enable_audit_columns__", True):
-            return None
+            return None  # type: ignore[return-value]
         return mapped_column(BigInteger, nullable=True, default=1, comment="通用状态（1启用，0停用）", sort_order=1005)
 
     def touch(self) -> None:

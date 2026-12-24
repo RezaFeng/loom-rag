@@ -6,10 +6,8 @@
 
 from typing import Any
 
-from fastapi import HTTPException
 
-
-class CustomException(HTTPException):
+class CustomException(Exception):
     """统一业务异常，携带业务状态码与可选错误详情。"""
 
     def __init__(
@@ -20,6 +18,8 @@ class CustomException(HTTPException):
         data: Any = None,
     ) -> None:
         """保存 HTTP 状态码、业务错误码及可选附加数据。"""
-        super().__init__(status_code=status_code, detail=detail)
+        super().__init__(detail)
+        self.status_code = status_code
+        self.detail = detail
         self.custom_code = status_code if custom_code is None else custom_code
         self.data = data

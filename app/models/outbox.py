@@ -1,0 +1,43 @@
+# -*- coding: utf-8 -*-
+# @Time    : 2026-12-24 17:10:00
+# @Author  : yangyuexiong
+# @File    : outbox.py
+"""跨存储一致性事务发件箱 ORM 模型定义。"""
+
+from datetime import datetime
+from typing import Any
+
+from sqlalchemy import JSON, Index, Integer, SmallInteger, String, UniqueConstraint
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.orm import Mapped, mapped_column
+
+from app.models.base import CustomBaseModel, ShanghaiDateTime
+
+JSON_VARIANT = JSON().with_variant(JSONB(), "postgresql")
+
+
+class KbOutboxEvent(CustomBaseModel):
+    """跨存储一致性事务发件箱模型（驱动索引同步与 Webhook 通知）。"""
+
+    __table_name__ = "outbox_events"
+    __table_args__ = (
+        UniqueConstraint("dedup_key", name="uq_kb_outbox_events_dedup_key"),
+        Index("idx_kb_outbox_pending", "done_mask", "target_mask", "id"),
+        Index("idx_kb_outbox_scope_doc", "tenant_id", "kb_id", "doc_uid"),
+        {
+            "comment": "跨存储一致性事务发件箱表",
+        },
+    )
+
+    tenant_id: Mapped[str] = mapped_column(String(64), nullable=False, comment="租户标识")
+    kb_id: Mapped[str] = mapped_column(String(64), nullable=False, comment="知识库标识")
+    doc_uid: Mapped[str] = mapped_column(String(36), nullable=False, comment="关联文档唯一标识")
+    doc_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, comment="关联文档版本号")
+    build_uid: Mapped[str | None] = mapped_column(String(36), nullable=True, comment="关联构建唯一标识")
+    dedup_key: Mapped[str] = mapped_column(String(128), nullable=False, comment="事件幂等去重键")
+    event_type: Mapped[str] = mapped_column(String(32), nullable=False, comment="发件箱事件类型")
+    payload_json: Mapped[dict[str, Any]] = mapped_column(JSON_VARIANT, nullable=False, default=dict, comment="事件负载 JSON")
+    target_mask: Mapped[int] = mapped_column(Integer, nullable=False, default=1, comment="目标消费位图掩码（Bit0=OpenSearch，Bit1=Qdrant）")
+    done_mask: Mapped[int] = mapped_column(Integer, nullable=False, default=0, comment="已完成目标位图掩码")
+    locked_until: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), nullable=True, comment="消费租约锁定截止时间")
+    retry_count: Mapped[int] = mapped_column(SmallInteger, nullable=False, default=0, comment="失败重试次数")
