@@ -48,7 +48,6 @@ async def _execute_ingest_job(
     resolved_worker_id = worker_id or f"celery-worker-{os.getpid()}"
     cfg = settings or get_config()
     storage = storage_client if storage_client is not None else RustFSClient.from_settings(cfg)
-    active_vision = vision_registry if vision_registry is not None else VisionProviderRegistry.from_settings(cfg, storage=storage)
     async with db_session.AsyncSessionLocal() as db:
         result = await execute_claimed_ingest_run(
             db,
@@ -59,7 +58,7 @@ async def _execute_ingest_job(
             worker_id=resolved_worker_id,
             storage_client=storage,
             opensearch_gateway=opensearch_gateway,
-            vision_registry=active_vision,
+            vision_registry=vision_registry,
             settings=cfg,
             store=store,
         )

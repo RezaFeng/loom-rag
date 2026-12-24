@@ -3585,7 +3585,7 @@ def decode_document(
                 raw_text="",
                 is_scan_page=True,
                 visible_char_count=0,
-                image_bytes=raw_bytes,
+                image_bytes=raw_bytes if page_count == 1 else None,
                 image_mime_type=img_mime,
             )
             for idx in range(1, page_count + 1)

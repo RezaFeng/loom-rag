@@ -46,6 +46,7 @@ from app.documents.window_runner import (
     WindowBudgetConfig,
     WindowCheckpointSink,
 )
+from app.integrations.model_gateway import ModelGatewayClient
 from app.integrations.opensearch import OpenSearchGateway
 from app.integrations.storage import RustFSClient
 from app.integrations.vision_spi import VisionProviderRegistry
@@ -802,7 +803,6 @@ async def execute_claimed_ingest_run(
     cfg = settings or get_config()
     storage = _resolve_storage_client(storage_client, cfg)
     index_store = store or chunk_index_store
-    active_vision = vision_registry if vision_registry is not None else VisionProviderRegistry.from_settings(cfg, storage=storage)
 
     epoch = await claim_document_execution(
         session,
@@ -812,6 +812,18 @@ async def execute_claimed_ingest_run(
     )
     if epoch is None:
         return None
+
+    owned_gateway: ModelGatewayClient | None = None
+    if vision_registry is not None:
+        active_vision = vision_registry
+    else:
+        if cfg.KB_VISION_PROVIDERS and cfg.MODEL_GATEWAY_BASE_URL:
+            owned_gateway = ModelGatewayClient.from_settings(cfg)
+        active_vision = VisionProviderRegistry.from_settings(
+            cfg,
+            gateway=owned_gateway,
+            storage=storage,
+        )
 
     try:
         doc = (
@@ -1275,6 +1287,9 @@ async def execute_claimed_ingest_run(
             f"文档入库执行失败: tenant_id={tenant_id}, kb_id={kb_id}, doc_uid={doc_uid}, run_uid={run_uid}",
         )
         raise
+    finally:
+        if owned_gateway is not None:
+            await owned_gateway.close()
 
     await dispatch_single_outbox_event(
         session,

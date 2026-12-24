@@ -14,6 +14,8 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
+import httpx
+import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
@@ -27,6 +29,7 @@ from app.core.enums import (
 from app.db import session as db_session
 from app.documents.decoders import DecodedPage
 from app.documents.window_runner import WindowBudgetConfig, plan_page_windows
+from app.integrations.model_gateway import ModelGatewayClient
 from app.integrations.opensearch import OpenSearchGateway
 from app.integrations.storage import RustFSClient
 from app.integrations.vision_spi import (
@@ -1546,3 +1549,143 @@ def test_windowed_pass_runner_70_pages_stitching_heading_and_pixel_shrink(isolat
                 return str(doc_row.ingest_status)
 
         assert asyncio.run(_check_active()) == DocumentIngestStatus.COMPLETED.value
+
+
+def _build_multipage_tiff_bytes(page_count: int = 2) -> bytes:
+    """构造含多 IFD 链表的标准 Little-Endian TIFF 二进制字节流。"""
+    out = bytearray(b"II" + struct.pack("<HI", 42, 8))
+    for idx in range(page_count):
+        next_offset = 8 + (idx + 1) * 6 if idx + 1 < page_count else 0
+        out.extend(struct.pack("<HI", 0, next_offset))
+    return bytes(out)
+
+
+def test_celery_worker_default_vision_registry_uses_model_gateway_and_multipage_tiff_cache(
+    isolated_db: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """验证默认 Celery Worker（vision_registry=None）按配置构造 ModelGatewayClient 并关闭连接，同时验证多页 TIFF 不发生缓存碰撞。"""
+    del isolated_db
+    worker_cfg = BaseConfig(
+        ENV="test",
+        KB_OFFLINE_STRICT=True,
+        KB_VISION_PROVIDERS=["paddleocr"],
+        MODEL_GATEWAY_BASE_URL="http://vision-gateway.internal",
+    )
+
+    gateway_requests: list[tuple[str, dict[str, Any]]] = []
+    created_clients: list[ModelGatewayClient] = []
+
+    def _mock_http_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        gateway_requests.append((str(request.url), body))
+        page_no = int(body["page_no"])
+        return httpx.Response(
+            status_code=200,
+            json={
+                "text": (f"# 第{page_no}页 网关视觉识别条款\n第{page_no}.1条 异步 Worker 经由模型网关识别结果 WORKER-GW-P{page_no}。"),
+                "bbox_precision": BBoxPrecision.EXACT_ELEMENT.value,
+                "confidence": 0.94,
+            },
+        )
+
+    orig_from_settings = ModelGatewayClient.from_settings
+
+    def _patched_from_settings(cls: type[ModelGatewayClient], settings: Any) -> ModelGatewayClient:
+        client_obj = orig_from_settings(settings)
+        client_obj._transport = httpx.MockTransport(_mock_http_handler)
+        created_clients.append(client_obj)
+        return client_obj
+
+    monkeypatch.setattr(ModelGatewayClient, "from_settings", classmethod(_patched_from_settings))
+
+    app = create_app(worker_cfg)
+    with TestClient(app) as client:
+        hdrs = _headers("tenant-celery-vis", "kb-celery-vis")
+
+        # 1. PNG 经 wait_timeout_ms=0 入队 -> 默认 Celery Worker（vision_registry=None）经 ModelGatewayClient 完成解析
+        png_resp = client.post(
+            "/v1/documents?wait_timeout_ms=0",
+            headers=hdrs,
+            json={
+                "title": "celery_gw_scan.png",
+                "content_base64": base64.b64encode(_make_png(b"celery-gw-png")).decode("ascii"),
+                "mime_type": "image/png",
+            },
+        )
+        assert png_resp.status_code == 202, png_resp.text
+        png_queued = png_resp.json()["data"]
+
+        png_job = asyncio.run(
+            ingest_tasks._execute_ingest_job(
+                "tenant-celery-vis",
+                "kb-celery-vis",
+                png_queued["doc_uid"],
+                png_queued["run_uid"],
+                storage_client=app.state.rustfs_client,
+                vision_registry=None,
+                settings=worker_cfg,
+            ),
+        )
+        assert png_job["status"] == "completed"
+        assert png_job["ingest_status"] == DocumentIngestStatus.COMPLETED.value
+        assert len(gateway_requests) == 1
+        assert gateway_requests[0][0] == "http://vision-gateway.internal/v1/vision/paddleocr"
+        # 验证 execute_claimed_ingest_run 在 finally 中关闭了自建 ModelGatewayClient
+        assert created_clients[-1]._client is None
+
+        ret_png = client.post(
+            "/v1/retrieve",
+            headers=hdrs,
+            json={"query": "WORKER-GW-P1 异步 Worker 模型网关", "top_k": 5},
+        )
+        assert ret_png.status_code == 200
+        assert any(ev["doc_uid"] == png_queued["doc_uid"] for ev in ret_png.json()["data"]["evidences"])
+
+        # 2. 2 页 TIFF 经默认 Celery Worker 解析：两页拥有不同的 image_sha256，不发生 VisionPageCache 碰撞
+        tiff_bytes = _build_multipage_tiff_bytes(page_count=2)
+        tiff_resp = client.post(
+            "/v1/documents?wait_timeout_ms=0",
+            headers=hdrs,
+            json={
+                "title": "multipage_scan.tiff",
+                "content_base64": base64.b64encode(tiff_bytes).decode("ascii"),
+                "mime_type": "image/tiff",
+            },
+        )
+        assert tiff_resp.status_code == 202, tiff_resp.text
+        tiff_queued = tiff_resp.json()["data"]
+
+        before_tiff_calls = len(gateway_requests)
+        tiff_job = asyncio.run(
+            ingest_tasks._execute_ingest_job(
+                "tenant-celery-vis",
+                "kb-celery-vis",
+                tiff_queued["doc_uid"],
+                tiff_queued["run_uid"],
+                storage_client=app.state.rustfs_client,
+                vision_registry=None,
+                settings=worker_cfg,
+            ),
+        )
+        assert tiff_job["status"] == "completed"
+        assert tiff_job["ingest_status"] == DocumentIngestStatus.COMPLETED.value
+
+        tiff_reqs = gateway_requests[before_tiff_calls:]
+        assert len(tiff_reqs) == 2
+        assert [req[1]["page_no"] for req in tiff_reqs] == [1, 2]
+        assert tiff_reqs[0][1]["image_sha256"] != tiff_reqs[1][1]["image_sha256"]
+        assert created_clients[-1]._client is None
+
+        tiff_chunks = client.get(f"/v1/documents/{tiff_queued['doc_uid']}/chunks", headers=hdrs).json()["data"]["records"]
+        merged_tiff_text = "\n".join(c["chunk_text"] for c in tiff_chunks)
+        assert "WORKER-GW-P1" in merged_tiff_text
+        assert "WORKER-GW-P2" in merged_tiff_text
+
+        ret_tiff = client.post(
+            "/v1/retrieve",
+            headers=hdrs,
+            json={"query": "WORKER-GW-P2 网关视觉识别条款", "top_k": 5},
+        )
+        assert ret_tiff.status_code == 200
+        assert any(ev["doc_uid"] == tiff_queued["doc_uid"] for ev in ret_tiff.json()["data"]["evidences"])
