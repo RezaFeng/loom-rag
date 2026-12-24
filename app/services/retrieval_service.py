@@ -21,7 +21,7 @@ from app.models.lineage import KbDocReference
 from app.pipelines.compiler import compile_pipeline
 from app.pipelines.contracts import ChunkRecord, PipelineStageTrace, QueryPlan, RecallHit
 from app.pipelines.executor import execute_pipeline
-from app.pipelines.templates import DEFAULT_HYBRID_RETRIEVE_PIPELINE
+from app.pipelines.templates import DEFAULT_HYBRID_RETRIEVE_PIPELINE, resolve_pipeline_reference
 from app.profiles.policies import POLICY_AMENDS_CO_RECALL
 from app.retrieval.citations import pack_dual_citations
 from app.retrieval.index_backend import HybridChunkIndexStore, chunk_index_store, chunk_record_from_orm
@@ -487,7 +487,7 @@ async def execute_retrieval(
             profile_definition = DEFAULT_HYBRID_RETRIEVE_PIPELINE
 
         ensure_builtin_operators_registered()
-        compiled = compile_pipeline(profile_definition)
+        compiled = compile_pipeline(resolve_pipeline_reference(profile_definition, expected_kind="retrieve"))
 
         raw_handlers = dict(
             build_retrieve_handlers(

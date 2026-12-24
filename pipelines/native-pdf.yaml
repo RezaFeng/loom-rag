@@ -1,5 +1,5 @@
 kind: ingest
-name: native-pdf
+name: pdf-multimodal
 version: 1
 input: source_ref/v1
 nodes:

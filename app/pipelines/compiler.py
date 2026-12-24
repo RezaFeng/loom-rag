@@ -28,6 +28,7 @@ class CompiledNode:
     timeout_ms: int | None
     on_unavailable: str | dict[str, str] | None
     output_type: str
+    max_concurrency: int | None = None
 
 
 @dataclass(frozen=True)
@@ -630,7 +631,7 @@ def compile_pipeline(
             getattr(spec, "fail_closed", False)
             or getattr(spec, "failure_semantics", "") == "fail_closed"
             or spec.default_params.get("fail_closed", False)
-            or merged_params.get("fail_closed", False)
+            or effective_params.get("fail_closed", False)
             or raw_node.get("fail_closed", False),
         )
         if is_fail_closed and on_unavailable is not None:
@@ -640,6 +641,8 @@ def compile_pipeline(
                 custom_code=40025,
             )
 
+        raw_max_concurrency = spec.resource_budget.max_concurrency
+        max_concurrency = max(1, int(raw_max_concurrency)) if raw_max_concurrency is not None else None
         compiled_nodes[node_id] = CompiledNode(
             node_id=node_id,
             op=op_id,
@@ -648,6 +651,7 @@ def compile_pipeline(
             timeout_ms=timeout_ms,
             on_unavailable=on_unavailable,
             output_type=spec.output_type,
+            max_concurrency=max_concurrency,
         )
         node_specs[node_id] = spec
         ordered_node_ids.append(node_id)

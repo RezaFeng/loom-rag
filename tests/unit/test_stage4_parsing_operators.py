@@ -832,12 +832,14 @@ def test_direct_probe_vision_dom_assemble_without_double_vision_call() -> None:
     assert probed.pages[2].probe is not None
     assert probed.pages[2].probe.is_garbled is True
 
-    # 通过 page.resolve@1.0.0（vision.resolve 协议别名）解析页 2 与页 3
+    # 通过 page.resolve@1.0.0（vision.resolve 协议别名）解析页 2 与页 3，透传未篡改的原始字节流
     resolved = asyncio.run(handlers["page.resolve@1.0.0"](probed, {"window_pages": 16}, ctx))
     assert resolved.vision_resolved is True
     assert len(vision_calls) == 2
     assert [call[0] for call in vision_calls] == [2, 3]
-    assert vision_calls[0][1] != vision_calls[1][1]
+    expected_sha = hashlib.sha256(source.raw_bytes).hexdigest()
+    assert vision_calls[0][1] == expected_sha
+    assert vision_calls[1][1] == expected_sha
     assert ctx["_vision_metrics"] == {
         "vision_pages_total": 2,
         "resolved_pages": 2,

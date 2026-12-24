@@ -18,7 +18,7 @@ from app.integrations.qos import QoSGovernor
 from app.models.release import KbBinding, KbRelease
 from app.pipelines.compiler import CompiledPipeline, compile_pipeline
 from app.pipelines.registry import global_operator_registry
-from app.pipelines.templates import DEFAULT_RELEASE_CODE, DEFAULT_RELEASE_DEFINITION
+from app.pipelines.templates import DEFAULT_RELEASE_CODE, DEFAULT_RELEASE_DEFINITION, resolve_pipeline_reference
 from app.services.binding_service import register_immutable_release, switch_binding_cas
 
 
@@ -29,16 +29,16 @@ def _compute_definition_digest(payload: dict[str, Any]) -> str:
 
 
 def validate_single_pipeline(definition: dict[str, Any] | str) -> CompiledPipeline:
-    """确保内置算子已注册并静态编译校验单条流水线定义。
+    """确保内置算子已注册并静态编译校验单条流水线定义或模板引用。
 
     Args:
-        definition: 流水线 YAML 字符串或 JSON 定义字典。
+        definition: 流水线 YAML 字符串、模板引用（如 ``pdf-multimodal@1``）或 JSON 定义字典。
 
     Returns:
         编译并校验通过的不可变 CompiledPipeline 对象。
     """
     ensure_builtin_operators_registered()
-    return compile_pipeline(definition)
+    return compile_pipeline(resolve_pipeline_reference(definition))
 
 
 def list_registered_operators(kind: str | None = None) -> list[dict[str, Any]]:
@@ -179,7 +179,8 @@ def _validate_release_pipelines(definition: dict[str, Any]) -> dict[str, str]:
     compiled_digests: dict[str, str] = {}
     if isinstance(ingest_routes, dict):
         for route_name, route_def in ingest_routes.items():
-            compiled = compile_pipeline(route_def)
+            resolved_route = resolve_pipeline_reference(route_def, expected_kind="ingest")
+            compiled = compile_pipeline(resolved_route)
             if compiled.kind != "ingest":
                 raise CustomException(
                     status_code=400,
@@ -190,7 +191,8 @@ def _validate_release_pipelines(definition: dict[str, Any]) -> dict[str, str]:
 
     if isinstance(retrieve_profiles, dict):
         for profile_name, profile_def in retrieve_profiles.items():
-            compiled = compile_pipeline(profile_def)
+            resolved_profile = resolve_pipeline_reference(profile_def, expected_kind="retrieve")
+            compiled = compile_pipeline(resolved_profile)
             if compiled.kind != "retrieve":
                 raise CustomException(
                     status_code=400,

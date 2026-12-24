@@ -5,15 +5,19 @@
 """基于拓扑分层的异步流水线并发执行器。"""
 
 import asyncio
+import functools
 import inspect
 import time
 from collections.abc import Callable
 from typing import Any
+from weakref import WeakKeyDictionary
 
 from app.core.custom_exception import CustomException
 from app.pipelines.compiler import CompiledNode, CompiledPipeline
 from app.pipelines.contracts import ChunkRecord, IndexBundle, PipelineStageTrace, UnifiedDOM, UnitStream
 from app.pipelines.registry import global_operator_registry
+
+_OPERATOR_SEMAPHORES: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[tuple[str, int], asyncio.Semaphore]] = WeakKeyDictionary()
 
 _RECOVERABLE_NODE_ERRORS = (
     TimeoutError,
@@ -121,6 +125,44 @@ def _resolve_fallback(
     return None
 
 
+def _is_async_handler(handler: Callable[..., Any]) -> bool:
+    """判断算子处理函数本身是否为协程函数（含 functools.partial 与异步可调用对象）。"""
+    target: Any = handler
+    while isinstance(target, functools.partial):
+        target = target.func
+    if inspect.iscoroutinefunction(target):
+        return True
+    if not isinstance(target, type) and callable(target):
+        return inspect.iscoroutinefunction(type(target).__call__)
+    return False
+
+
+def _resolve_node_max_concurrency(node: CompiledNode) -> int | None:
+    """解析节点的单算子并发上限，优先取编译计划快照，缺省回退至全局注册表。"""
+    if node.max_concurrency is not None:
+        return max(1, int(node.max_concurrency))
+    try:
+        spec = global_operator_registry.get(node.op)
+    except CustomException:
+        return None
+    budget_limit = spec.resource_budget.max_concurrency
+    return max(1, int(budget_limit)) if budget_limit is not None else None
+
+
+def _get_operator_semaphore(op_id: str, max_concurrency: int | None) -> asyncio.Semaphore | None:
+    """按当前事件循环与算子标识获取共享并发控制信号量。"""
+    if max_concurrency is None or max_concurrency < 1:
+        return None
+    loop = asyncio.get_running_loop()
+    per_loop = _OPERATOR_SEMAPHORES.setdefault(loop, {})
+    key = (op_id, max_concurrency)
+    semaphore = per_loop.get(key)
+    if semaphore is None:
+        semaphore = asyncio.Semaphore(max_concurrency)
+        per_loop[key] = semaphore
+    return semaphore
+
+
 async def _execute_node(
     node: CompiledNode,
     initial_input: Any,
@@ -128,7 +170,7 @@ async def _execute_node(
     handlers: dict[str, Callable[..., Any]],
     exec_context: dict[str, Any],
 ) -> tuple[str, Any, PipelineStageTrace]:
-    """执行单个流水线节点并处理超时与降级回退。"""
+    """执行单个流水线节点，统一执行同步线程卸载、单算子并发信号量、超时与降级回退。"""
     started_at = time.perf_counter()
     handler = handlers.get(node.op)
     if handler is None:
@@ -151,16 +193,28 @@ async def _execute_node(
 
     upstream_values = [initial_input if src == "input" else outputs[src] for src in node.upstream_ids]
     node_input: Any = upstream_values[0] if len(upstream_values) == 1 else upstream_values
+    semaphore = _get_operator_semaphore(node.op, _resolve_node_max_concurrency(node))
+    is_async = _is_async_handler(handler)
+
+    async def _invoke_handler() -> Any:
+        if is_async:
+            return await handler(node_input, node.params, exec_context)
+        raw_result = await asyncio.to_thread(handler, node_input, node.params, exec_context)
+        if inspect.isawaitable(raw_result):
+            return await raw_result
+        return raw_result
+
+    async def _invoke_guarded() -> Any:
+        if semaphore is None:
+            return await _invoke_handler()
+        async with semaphore:
+            return await _invoke_handler()
 
     try:
-        raw_result = handler(node_input, node.params, exec_context)
-        if inspect.isawaitable(raw_result):
-            if node.timeout_ms is not None:
-                output = await asyncio.wait_for(raw_result, timeout=node.timeout_ms / 1000.0)
-            else:
-                output = await raw_result
+        if node.timeout_ms is not None:
+            output = await asyncio.wait_for(_invoke_guarded(), timeout=node.timeout_ms / 1000.0)
         else:
-            output = raw_result
+            output = await _invoke_guarded()
     except _RECOVERABLE_NODE_ERRORS as exc:
         duration_ms = round((time.perf_counter() - started_at) * 1000.0, 3)
         is_fail_closed = False

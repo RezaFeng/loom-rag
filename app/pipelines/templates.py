@@ -2,9 +2,19 @@
 # @Time    : 2026-12-24 17:25:00
 # @Author  : yangyuexiong
 # @File    : templates.py
-"""版本化默认入库（五类输入族）、检索流水线模板与企业默认发布定义。"""
+"""版本化默认入库（五类输入族）、检索流水线模板、引用解析器与企业默认发布定义。"""
 
+import copy
+import re
+from pathlib import Path
 from typing import Any
+
+import yaml
+
+from app.core.custom_exception import CustomException
+
+_PIPELINES_DIR = Path(__file__).resolve().parents[2] / "pipelines"
+_PIPELINE_REF_PATTERN = re.compile(r"^(?P<name>[A-Za-z0-9][A-Za-z0-9._-]*)(?:@(?P<version>\d+))?$")
 
 DEFAULT_RELEASE_CODE = "default-enterprise@1"
 
@@ -405,6 +415,88 @@ DEFAULT_LEXICAL_RETRIEVE_PIPELINE: dict[str, Any] = {
     "output": "evidence",
 }
 
+RETRIEVE_PIPELINE_TEMPLATES: dict[str, dict[str, Any]] = {
+    "enterprise-hybrid": DEFAULT_HYBRID_RETRIEVE_PIPELINE,
+    "lexical-only": DEFAULT_LEXICAL_RETRIEVE_PIPELINE,
+}
+
+
+def resolve_pipeline_reference(
+    ref_or_def: dict[str, Any] | str,
+    *,
+    expected_kind: str | None = None,
+) -> dict[str, Any] | str:
+    """将模板引用字符串（如 ``pdf-multimodal@1``、``native-pdf@1``、``enterprise-hybrid@1``）解析为流水线定义字典。
+
+    完整字典定义或包含多行/键值语法的原始 YAML 字符串保持原样透传给编译器。
+
+    Args:
+        ref_or_def: 流水线定义字典、原始 YAML 文本或 ``<name>@<version>`` 模板引用字符串。
+        expected_kind: 可选预期流水线类型（``ingest`` 或 ``retrieve``），用于同名模板消歧。
+
+    Returns:
+        解析得到的流水线定义字典，或保持原样的原始 YAML 文本。
+
+    Raises:
+        CustomException: 当传入空字符串或无法匹配到对应版本模板引用时抛出 40020 异常。
+    """
+    if isinstance(ref_or_def, dict):
+        return ref_or_def
+
+    if not isinstance(ref_or_def, str):
+        return ref_or_def
+
+    stripped = ref_or_def.strip()
+    if not stripped:
+        raise CustomException(
+            status_code=400,
+            detail="流水线定义或模板引用不能为空",
+            custom_code=40020,
+        )
+
+    match = _PIPELINE_REF_PATTERN.match(stripped)
+    if match is None:
+        return ref_or_def
+
+    base_name = match.group("name")
+    raw_version = match.group("version")
+    requested_version = int(raw_version) if raw_version is not None else None
+
+    if expected_kind == "retrieve":
+        search_tables = (RETRIEVE_PIPELINE_TEMPLATES, INGEST_PIPELINE_TEMPLATES)
+    else:
+        search_tables = (INGEST_PIPELINE_TEMPLATES, RETRIEVE_PIPELINE_TEMPLATES)
+
+    candidate: dict[str, Any] | None = None
+    for table in search_tables:
+        if base_name in table:
+            candidate = table[base_name]
+            break
+
+    if candidate is None:
+        yaml_path = _PIPELINES_DIR / f"{base_name}.yaml"
+        if yaml_path.is_file():
+            loaded = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict) and loaded.get("kind") in ("ingest", "retrieve"):
+                candidate = loaded
+
+    if candidate is None:
+        raise CustomException(
+            status_code=400,
+            detail=f"未找到流水线模板引用: {stripped}",
+            custom_code=40020,
+        )
+
+    if requested_version is not None and int(candidate.get("version", 0)) != requested_version:
+        raise CustomException(
+            status_code=400,
+            detail=f"流水线模板引用版本不匹配: {stripped}（可用版本: {candidate.get('version')}）",
+            custom_code=40020,
+        )
+
+    return copy.deepcopy(candidate)
+
+
 DEFAULT_RELEASE_DEFINITION: dict[str, Any] = {
     "kind": "release",
     "name": "default-enterprise",
@@ -460,4 +552,6 @@ __all__ = [
     "DEFAULT_SPREADSHEET_INGEST_PIPELINE",
     "DEFAULT_TEXT_INGEST_PIPELINE",
     "INGEST_PIPELINE_TEMPLATES",
+    "RETRIEVE_PIPELINE_TEMPLATES",
+    "resolve_pipeline_reference",
 ]

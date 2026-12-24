@@ -6,6 +6,7 @@
 
 import asyncio
 import base64
+import hashlib
 import io
 import json
 import re
@@ -1674,7 +1675,9 @@ def test_celery_worker_default_vision_registry_uses_model_gateway_and_multipage_
         tiff_reqs = gateway_requests[before_tiff_calls:]
         assert len(tiff_reqs) == 2
         assert [req[1]["page_no"] for req in tiff_reqs] == [1, 2]
-        assert tiff_reqs[0][1]["image_sha256"] != tiff_reqs[1][1]["image_sha256"]
+        expected_tiff_sha256 = hashlib.sha256(tiff_bytes).hexdigest()
+        assert tiff_reqs[0][1]["image_sha256"] == expected_tiff_sha256
+        assert tiff_reqs[1][1]["image_sha256"] == expected_tiff_sha256
         assert created_clients[-1]._client is None
 
         tiff_chunks = client.get(f"/v1/documents/{tiff_queued['doc_uid']}/chunks", headers=hdrs).json()["data"]["records"]

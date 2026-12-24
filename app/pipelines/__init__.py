@@ -25,6 +25,9 @@ from app.pipelines.templates import (
     DEFAULT_RELEASE_CODE,
     DEFAULT_RELEASE_DEFINITION,
     DEFAULT_TEXT_INGEST_PIPELINE,
+    INGEST_PIPELINE_TEMPLATES,
+    RETRIEVE_PIPELINE_TEMPLATES,
+    resolve_pipeline_reference,
 )
 
 __all__ = [
@@ -34,6 +37,8 @@ __all__ = [
     "DEFAULT_RELEASE_CODE",
     "DEFAULT_RELEASE_DEFINITION",
     "DEFAULT_TEXT_INGEST_PIPELINE",
+    "INGEST_PIPELINE_TEMPLATES",
+    "RETRIEVE_PIPELINE_TEMPLATES",
     "ChunkRecord",
     "CompiledNode",
     "CompiledPipeline",
@@ -50,4 +55,5 @@ __all__ = [
     "compile_pipeline",
     "execute_pipeline",
     "global_operator_registry",
+    "resolve_pipeline_reference",
 ]

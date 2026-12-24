@@ -395,7 +395,7 @@ def _build_vision_page_payload(
     decoded: DecodedDocument,
     source: SourceRef,
 ) -> tuple[bytes, str]:
-    """构造传入视觉解析回调的页面字节流与 MIME 类型。"""
+    """构造传入视觉解析回调的页面原始字节流与 MIME 类型（不篡改字节，由 page_no 区分页缓存键）。"""
     page_image_bytes = getattr(page, "image_bytes", None)
     if isinstance(page_image_bytes, (bytes, bytearray)) and len(page_image_bytes) > 0:
         raw_page_bytes = bytes(page_image_bytes)
@@ -403,13 +403,8 @@ def _build_vision_page_payload(
         page_mime = explicit_mime.strip() if isinstance(explicit_mime, str) and explicit_mime.strip() else _sniff_image_mime(raw_page_bytes)
         return raw_page_bytes, page_mime
 
-    is_single_page_image = decoded.doc_format in _SINGLE_PAGE_IMAGE_FORMATS or (decoded.doc_format == DocumentFormat.TIFF and len(decoded.pages) <= 1)
-    if is_single_page_image:
-        return source.raw_bytes, _IMAGE_MIME_BY_FORMAT[decoded.doc_format]
-
-    page_bytes = source.raw_bytes + f"#page={page.page_no}".encode()
     page_mime = _IMAGE_MIME_BY_FORMAT.get(decoded.doc_format) or source.mime_type or "image/png"
-    return page_bytes, page_mime
+    return source.raw_bytes, page_mime
 
 
 def _normalize_vision_table(raw_table: Any) -> tuple[list[list[str]], str]:

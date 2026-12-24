@@ -62,7 +62,7 @@ from app.pipelines.templates import (
     DEFAULT_PDF_INGEST_PIPELINE,
     DEFAULT_SPREADSHEET_INGEST_PIPELINE,
     DEFAULT_TEXT_INGEST_PIPELINE,
-    INGEST_PIPELINE_TEMPLATES,
+    resolve_pipeline_reference,
 )
 from app.retrieval.index_backend import HybridChunkIndexStore, chunk_index_store
 from app.schemas.pagination import page_size, query_result
@@ -541,15 +541,8 @@ def _resolve_ingest_pipeline_definition(
     ingest_routes = release.definition_json.get("ingest_routes", {})
     if isinstance(ingest_routes, dict) and normalized_mime and normalized_mime != "application/octet-stream" and normalized_mime in ingest_routes:
         route_def = ingest_routes[normalized_mime]
-        if isinstance(route_def, dict):
-            return route_def
-        if isinstance(route_def, str):
-            base_name = route_def.split("@", 1)[0].strip()
-            yaml_path = _PIPELINES_DIR / f"{base_name}.yaml"
-            if yaml_path.exists():
-                return yaml_path.read_text(encoding="utf-8")
-            if base_name in INGEST_PIPELINE_TEMPLATES:
-                return INGEST_PIPELINE_TEMPLATES[base_name]
+        if isinstance(route_def, (dict, str)):
+            return resolve_pipeline_reference(route_def, expected_kind="ingest")
 
     detected_format = detect_document_format(filename, raw_bytes, normalized_mime)
     family_pipeline = _FORMAT_PIPELINE_MAP.get(detected_format)
@@ -782,6 +775,9 @@ async def execute_claimed_ingest_run(
             page_no: int,
             page_bytes: bytes,
             page_mime: str,
+            *,
+            prefer_layout: bool = False,
+            model_ver: str = "",
         ) -> VisionResolvedPage | None:
             if not active_vision.is_available():
                 return None
@@ -789,6 +785,8 @@ async def execute_claimed_ingest_run(
                 page_bytes,
                 page_no=page_no,
                 mime_type=page_mime,
+                prefer_layout=prefer_layout,
+                model_ver=model_ver,
             )
             return VisionResolvedPage(
                 page_no=vision_result.page_no,
@@ -799,6 +797,23 @@ async def execute_claimed_ingest_run(
                 provider_kind=vision_result.provider_kind.value,
                 cached=vision_result.cached,
             )
+
+        async def _on_heartbeat(checkpoint: dict[str, Any] | None = None) -> None:
+            if checkpoint is not None:
+                current_cp = dict(ingest_run.checkpoint_json or {})
+                current_cp["pipeline_name"] = compiled.name
+                current_cp["compiled_digest"] = compiled.compiled_digest
+                if checkpoint.get("page_end") is not None:
+                    current_cp["vision_last_window_page"] = checkpoint.get("page_end")
+                ingest_run.checkpoint_json = current_cp
+            await renew_document_heartbeat(
+                session,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                doc_uid=doc.doc_uid,
+                expected_epoch=epoch,
+            )
+            await session.commit()
 
         async def _on_window_checkpoint(checkpoint: dict[str, Any]) -> None:
             cp_copy = dict(checkpoint)
@@ -828,6 +843,7 @@ async def execute_claimed_ingest_run(
             vision_policy=vision_policy,
             caller_tags=caller_tags,
             vision_resolver=_vision_resolver if active_vision.is_available() else None,
+            vision_registry=active_vision,
             window_budget=window_budget,
             on_window_checkpoint=_on_window_checkpoint,
         )
@@ -839,6 +855,8 @@ async def execute_claimed_ingest_run(
             "build_uid": build_uid,
             "worker_id": worker_id,
             "vision_policy": vision_policy,
+            "on_heartbeat": _on_heartbeat,
+            "on_window_checkpoint": _on_window_checkpoint,
         }
         bundle, traces = await execute_pipeline(
             compiled=compiled,

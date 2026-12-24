@@ -20,7 +20,8 @@ from app.models.base import CustomBaseModel
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 APP_ROOT = REPO_ROOT / "app"
-API_V1_ROOT = APP_ROOT / "api" / "v1"
+API_ROOT = APP_ROOT / "api"
+API_V1_ROOT = API_ROOT / "v1"
 COMPOSITION_ROOTS = frozenset(
     {
         "app.main",
@@ -148,6 +149,7 @@ PACKAGE_ALLOWLIST: dict[str, frozenset[str]] = {
             "core",
             "db",
             "integrations",
+            "models",
             "retrieval",
             "services",
             "utils",
@@ -380,7 +382,7 @@ def check_module_package_allowlist(module_name: str, source: str, filename: str 
 
 
 def build_import_graphs(module_sources: Mapping[str, str]) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
-    """根据模块源码映射构建模块级有向依赖图与包级有向依赖图。"""
+    """根据模块源码映射构建模块级有向依赖图（含隐式父包 __init__.py 边）与包级有向依赖图。"""
     known_modules = set(module_sources.keys())
     module_graph: dict[str, set[str]] = defaultdict(set)
     package_graph: dict[str, set[str]] = defaultdict(set)
@@ -401,6 +403,16 @@ def build_import_graphs(module_sources: Mapping[str, str]) -> tuple[dict[str, se
                         resolved_targets.add(record.module)
             elif record.module in known_modules:
                 resolved_targets.add(record.module)
+
+            # 导入子模块 `from app.x.y import z` 在 Python 运行时会隐式执行外部父包 `app.x.__init__`。
+            implicit_parents: set[str] = set()
+            for target_module in resolved_targets:
+                parts = target_module.split(".")
+                for depth in range(1, len(parts)):
+                    ancestor = ".".join(parts[:depth])
+                    if ancestor in known_modules and ancestor != module_name and not module_name.startswith(f"{ancestor}."):
+                        implicit_parents.add(ancestor)
+            resolved_targets.update(implicit_parents)
 
             for target_module in resolved_targets:
                 if target_module != module_name:
@@ -491,8 +503,8 @@ def find_undocumented_lazy_imports(file_label: str, source: str) -> list[str]:
     return violations
 
 
-def find_api_v1_persistence_violations(file_label: str, source: str) -> list[str]:
-    """检测 API v1 路由源码中的直接事务调用、ORM 查询调用或非法持久层导入。"""
+def find_api_persistence_violations(file_label: str, source: str) -> list[str]:
+    """检测 app/api 路由层源码中的直接事务调用、ORM 查询调用或非法持久层导入。"""
     tree = ast.parse(source, filename=file_label)
     violations: list[str] = []
 
@@ -520,6 +532,9 @@ def find_api_v1_persistence_violations(file_label: str, source: str) -> list[str
                 )
 
     return violations
+
+
+find_api_v1_persistence_violations = find_api_persistence_violations
 
 
 def find_non_api_framework_violations(file_label: str, source: str) -> list[str]:
@@ -648,15 +663,15 @@ def test_lazy_imports_require_explicit_rationale_comment() -> None:
 
 
 def test_api_v1_routes_forbid_transactions_and_direct_orm_queries() -> None:
-    """验证 app/api/v1 路由层严禁直接调用事务提交/回滚、执行原生查询或导入 ORM 模型。"""
+    """验证 app/api 全部路由层文件（含 v1 及未来 mcp 等子包）严禁直接调用事务、执行查询或导入 ORM 模型。"""
     violations: list[str] = []
 
-    for file_path in sorted(path for path in API_V1_ROOT.rglob("*.py") if "__pycache__" not in path.parts):
+    for file_path in sorted(path for path in API_ROOT.rglob("*.py") if "__pycache__" not in path.parts):
         rel_path = file_path.relative_to(REPO_ROOT).as_posix()
         source = file_path.read_text(encoding="utf-8")
-        violations.extend(find_api_v1_persistence_violations(file_label=rel_path, source=source))
+        violations.extend(find_api_persistence_violations(file_label=rel_path, source=source))
 
-    assert not violations, "API v1 路由层持久层边界违规:\n" + "\n".join(violations)
+    assert not violations, "API 路由层持久层边界违规:\n" + "\n".join(violations)
 
 
 def test_non_api_packages_forbid_fastapi_and_starlette_request() -> None:
@@ -737,15 +752,26 @@ def test_domain_agnostic_general_kb_platform_and_detector_self_test() -> None:
     detected_cycles = find_directed_cycles(synthetic_module_graph)
     assert detected_cycles == [["app.alpha", "app.beta"]], f"循环依赖检测器未捕获合成环: {detected_cycles}"
 
+    # 检测器自测 1b：合成经由隐式父包 __init__.py 触发的循环依赖 app.alpha -> app.beta.worker -> app.alpha.leaf (隐含 app.alpha)
+    implicit_init_cycle_sources = {
+        "app.alpha": "from app.beta import worker\n",
+        "app.alpha.leaf": "VALUE = 1\n",
+        "app.beta": "",
+        "app.beta.worker": "from app.alpha.leaf import VALUE\n",
+    }
+    implicit_graph, _ = build_import_graphs(implicit_init_cycle_sources)
+    implicit_cycles = find_directed_cycles(implicit_graph)
+    assert implicit_cycles == [["app.alpha", "app.beta.worker"]], f"隐式父包 __init__.py 循环依赖未被捕获: {implicit_cycles}"
+
     # 检测器自测 2：合成缺少 `# 延迟导入：` 注释的函数内延迟导入，确认可被拦截且补全注释后放行。
     undocumented_lazy_src = "def _load() -> None:\n    from app.db import session\n    _ = session\n"
     documented_lazy_src = "def _load() -> None:\n    # 延迟导入：按需加载会话模块。\n    from app.db import session\n    _ = session\n"
     assert find_undocumented_lazy_imports("app/synthetic_lazy.py", undocumented_lazy_src), "延迟导入检测器未捕获无注释延迟导入"
     assert not find_undocumented_lazy_imports("app/synthetic_lazy.py", documented_lazy_src), "带合规注释的延迟导入不应误报"
 
-    # 检测器自测 3：合成路由函数中的 await db.commit()，确认 API v1 边界检测器可捕获。
+    # 检测器自测 3：合成路由函数中的 await db.commit()（覆盖 v1 及未来 mcp 子包），确认 API 边界检测器可捕获。
     bad_route_src = "async def create_item(db) -> None:\n    await db.commit()\n"
-    route_violations = find_api_v1_persistence_violations("app/api/v1/routes/synthetic.py", bad_route_src)
+    route_violations = find_api_persistence_violations("app/api/mcp/routes.py", bad_route_src)
     assert any(".commit()" in item for item in route_violations), f"路由事务检测器未捕获 .commit(): {route_violations}"
 
     # 检测器自测 4：合成 app.services -> app.tasks 逆向导入，确认包依赖白名单检测器可捕获。

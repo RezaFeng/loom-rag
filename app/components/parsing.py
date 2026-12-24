@@ -6,14 +6,15 @@
 
 import asyncio
 import hashlib
+import inspect
 import io
 import json
 import re
 import struct
 import xml.etree.ElementTree as ET
 import zipfile
-from collections.abc import Callable, Sequence
-from typing import Any
+from collections.abc import Awaitable, Callable, Sequence
+from typing import Any, cast
 
 from app.core.custom_exception import CustomException
 from app.core.enums import BBoxPrecision, ContentLayer, TagDimension
@@ -42,12 +43,14 @@ from app.documents.decoders import (
 from app.documents.precheck import probe_text_garbled
 from app.documents.window_runner import (
     PageVisionResolver,
+    VisionResolvedPage,
     WindowBudgetConfig,
     WindowCheckpointSink,
     WindowedPassRunner,
     coalesce_page_ranges,
     plan_page_windows,
 )
+from app.integrations.vision_spi import VisionProviderRegistry
 from app.pipelines.contracts import (
     ChunkRecord,
     DOMNode,
@@ -890,7 +893,7 @@ def _decode_image_to_stream(
         )
 
     img_mime = _IMAGE_MIME_BY_FORMAT[doc_format]
-    # 单帧图像直接携带原始字节；多页 TIFF 保持 image_bytes=None，以便视觉阶段按页拼接页号后缀区分缓存键。
+    # 单帧图像直接携带原始字节；多页 TIFF 保持 image_bytes=None，视觉阶段透传原始字节并由 page_no 隔离缓存键。
     pages = [
         UnitPage(
             page_no=idx,
@@ -1252,7 +1255,7 @@ def _sniff_image_mime(image_bytes: bytes) -> str:
 
 
 def _build_unit_page_vision_payload(page: UnitPage, stream: UnitStream) -> tuple[bytes, str]:
-    """构造传入视觉解析提供方的单页字节流与 MIME 类型，保证多页文档每页哈希互异。"""
+    """构造传入视觉解析提供方的单页原始字节流与 MIME 类型（不篡改字节，由 page_no 隔离缓存键）。"""
     if isinstance(page.image_bytes, bytes) and len(page.image_bytes) > 0:
         page_mime = page.image_mime_type.strip() if page.image_mime_type.strip() else _sniff_image_mime(page.image_bytes)
         return page.image_bytes, page_mime
@@ -1262,13 +1265,73 @@ def _build_unit_page_vision_payload(page: UnitPage, stream: UnitStream) -> tuple
     except ValueError:
         doc_format = DocumentFormat.TEXT
 
-    is_single_page_image = doc_format in _SINGLE_PAGE_IMAGE_FORMATS or (doc_format == DocumentFormat.TIFF and len(stream.pages) <= 1)
-    if is_single_page_image:
-        return stream.source.raw_bytes, _IMAGE_MIME_BY_FORMAT[doc_format]
-
-    page_bytes = stream.source.raw_bytes + f"#page={page.page_no}".encode()
     page_mime = _IMAGE_MIME_BY_FORMAT.get(doc_format) or stream.source.mime_type or "image/png"
-    return page_bytes, page_mime
+    return stream.source.raw_bytes, page_mime
+
+
+def _normalize_vision_result_tables(raw_tables: Sequence[Any]) -> list[list[list[str]]]:
+    """将视觉提供方返回的表格字典或二维行列表规范化为标准二维字符串矩阵列表。"""
+    normalized: list[list[list[str]]] = []
+    for item in raw_tables:
+        if isinstance(item, dict):
+            rows_acc: list[list[str]] = []
+            headers = item.get("headers")
+            if isinstance(headers, list) and headers:
+                rows_acc.append([str(cell) for cell in headers])
+            raw_rows = item.get("rows")
+            if isinstance(raw_rows, list):
+                rows_acc.extend([str(cell) for cell in row] for row in raw_rows if isinstance(row, list))
+            if rows_acc:
+                normalized.append(rows_acc)
+        elif isinstance(item, list):
+            rows_acc = [[str(cell) for cell in row] for row in item if isinstance(row, list)]
+            if rows_acc:
+                normalized.append(rows_acc)
+    return normalized
+
+
+def _build_vision_resolver_kwargs(
+    resolver: Callable[..., Any],
+    *,
+    prefer_layout: bool,
+    model_ver: str,
+) -> dict[str, Any]:
+    """按视觉回调签名构造可选的 ``prefer_layout`` 与 ``model_ver`` 关键字参数。"""
+    kwargs: dict[str, Any] = {}
+    try:
+        sig = inspect.signature(resolver)
+    except (TypeError, ValueError):
+        return kwargs
+    has_var_kw = any(param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values())
+    if has_var_kw or "prefer_layout" in sig.parameters:
+        kwargs["prefer_layout"] = prefer_layout
+    if has_var_kw or "model_ver" in sig.parameters:
+        kwargs["model_ver"] = model_ver
+    return kwargs
+
+
+async def _invoke_heartbeat_callback(
+    callback: Callable[..., Any] | None,
+    checkpoint: dict[str, Any],
+) -> None:
+    """在窗口或批次边界安全触发租约心跳续期或检查点回调（兼容无参/单参与同步/异步回调）。"""
+    if callback is None:
+        return
+    accepts_arg = True
+    try:
+        sig = inspect.signature(callback)
+        positional_params = [
+            param for param in sig.parameters.values() if param.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        ]
+        has_varargs = any(param.kind == inspect.Parameter.VAR_POSITIONAL for param in sig.parameters.values())
+        if not positional_params and not has_varargs:
+            accepts_arg = False
+    except (TypeError, ValueError):
+        accepts_arg = True
+
+    result = callback(checkpoint) if accepts_arg else callback()
+    if inspect.isawaitable(result):
+        await result
 
 
 def _probe_unit_stream(
@@ -1709,6 +1772,7 @@ def build_ingest_handlers(
     vision_policy: str = "strict",
     caller_tags: list[str] | None = None,
     vision_resolver: PageVisionResolver | None = None,
+    vision_registry: VisionProviderRegistry | None = None,
     window_budget: WindowBudgetConfig | None = None,
     on_window_checkpoint: WindowCheckpointSink | None = None,
 ) -> dict[str, Callable[..., Any]]:
@@ -1724,6 +1788,7 @@ def build_ingest_handlers(
         vision_policy: 混合扫描页默认策略（``strict`` 或 ``allow_partial``）。
         caller_tags: 调用方透传标签列表。
         vision_resolver: 可选异步单页视觉解析回调。
+        vision_registry: 可选视觉提供方注册中心（未提供 ``vision_resolver`` 时直接调用）。
         window_budget: 可选窗口预算覆盖配置（优先于算子默认窗口参数）。
         on_window_checkpoint: 可选异步窗口检查点持久化回调。
 
@@ -1869,10 +1934,50 @@ def build_ingest_handlers(
 
         effective_policy = str(context.get("vision_policy") or vision_policy or "strict")
         mixed_missing = str(params.get("mixed_missing", "strict"))
+        prefer_layout = bool(params.get("prefer_layout", False))
+        model_ver = str(context.get("vision_model_ver") or context.get("model_ver") or "")
         allow_partial = effective_policy == "allow_partial" or mixed_missing in (
             "mark",
             "allow_partial",
         )
+        heartbeat_cb = context.get("on_heartbeat") or context.get("on_window_checkpoint") or on_window_checkpoint
+
+        active_resolver: Callable[..., Awaitable[VisionResolvedPage | None]] | None = None
+        if vision_resolver is not None:
+            active_resolver = cast(Callable[..., Awaitable[VisionResolvedPage | None]], vision_resolver)
+        else:
+            ctx_registry = context.get("vision_registry")
+            effective_registry: VisionProviderRegistry | None = (
+                vision_registry if vision_registry is not None else (ctx_registry if isinstance(ctx_registry, VisionProviderRegistry) else None)
+            )
+            if effective_registry is not None and effective_registry.is_available():
+
+                async def _registry_resolver(
+                    target_page_no: int,
+                    target_page_bytes: bytes,
+                    target_page_mime: str,
+                    *,
+                    prefer_layout: bool = False,
+                    model_ver: str = "",
+                ) -> VisionResolvedPage | None:
+                    vision_result = await effective_registry.parse_page_with_fallback(
+                        target_page_bytes,
+                        page_no=target_page_no,
+                        mime_type=target_page_mime,
+                        prefer_layout=prefer_layout,
+                        model_ver=model_ver,
+                    )
+                    return VisionResolvedPage(
+                        page_no=vision_result.page_no,
+                        text=vision_result.text,
+                        tables=_normalize_vision_result_tables(vision_result.tables),
+                        bbox_precision=vision_result.bbox_precision,
+                        degraded=vision_result.degraded,
+                        provider_kind=vision_result.provider_kind.value,
+                        cached=vision_result.cached,
+                    )
+
+                active_resolver = _registry_resolver
 
         vision_pages_total = len(vision_needed_pages)
         resolved_pages = 0
@@ -1884,7 +1989,7 @@ def build_ingest_handlers(
 
         if vision_pages_total > 0:
             is_pure_scan = len(stream.pages) > 0 and vision_pages_total == len(stream.pages)
-            if vision_resolver is None:
+            if active_resolver is None:
                 if is_pure_scan:
                     raise CustomException(
                         status_code=422,
@@ -1910,6 +2015,11 @@ def build_ingest_handlers(
                     )
             else:
                 skipped_page_nos: list[int] = []
+                resolver_kwargs = _build_vision_resolver_kwargs(
+                    active_resolver,
+                    prefer_layout=prefer_layout,
+                    model_ver=model_ver,
+                )
                 for plan in plans:
                     window_vision_nos = [page_no for page_no in plan.page_nos if page_no in vision_needed_set]
                     coalesced_ranges = coalesce_page_ranges(window_vision_nos)
@@ -1917,7 +2027,7 @@ def build_ingest_handlers(
                         for page_no in range(range_start, range_end + 1):
                             page = pages_by_no[page_no]
                             page_bytes, page_mime = _build_unit_page_vision_payload(page, stream)
-                            resolved = await vision_resolver(page_no, page_bytes, page_mime)
+                            resolved = await active_resolver(page_no, page_bytes, page_mime, **resolver_kwargs)
                             provider_calls += 1
                             if resolved is not None:
                                 page.vision_text = resolved.text
@@ -1962,6 +2072,22 @@ def build_ingest_handlers(
                                     custom_code=42205,
                                 )
 
+                    if heartbeat_cb is not None and callable(heartbeat_cb):
+                        await _invoke_heartbeat_callback(
+                            heartbeat_cb,
+                            {
+                                "stage": "vision.resolve",
+                                "window_index": plan.window_index,
+                                "page_start": plan.page_start,
+                                "page_end": plan.page_end,
+                                "page_count": len(plan.page_nos),
+                                "shrink_reason": plan.shrink_reason,
+                                "coalesced_vision_ranges": [[start, end] for start, end in coalesced_ranges],
+                                "resolved_pages": resolved_pages,
+                                "provider_calls": provider_calls,
+                            },
+                        )
+
                 if skipped_page_nos:
                     stream.warnings.append(
                         {
@@ -1996,6 +2122,14 @@ def build_ingest_handlers(
         effective_policy = str(context.get("vision_policy") or vision_policy or "strict")
         allow_partial = effective_policy == "allow_partial" or any(page.vision_skipped for page in stream.pages)
         runner = WindowedPassRunner(budget=window_budget)
+        raw_checkpoint_cb = on_window_checkpoint or context.get("on_window_checkpoint") or context.get("on_heartbeat")
+        effective_checkpoint_sink: WindowCheckpointSink | None = None
+        if raw_checkpoint_cb is not None and callable(raw_checkpoint_cb):
+
+            async def _effective_checkpoint_sink(checkpoint: dict[str, Any]) -> None:
+                await _invoke_heartbeat_callback(raw_checkpoint_cb, checkpoint)
+
+            effective_checkpoint_sink = _effective_checkpoint_sink
 
         if stream.vision_resolved:
             vision_texts: dict[int, str] = {}
@@ -2021,7 +2155,7 @@ def build_ingest_handlers(
                 vision_texts=vision_texts,
                 vision_precisions=vision_precisions,
                 vision_resolver=None,
-                on_window_checkpoint=on_window_checkpoint,
+                on_window_checkpoint=effective_checkpoint_sink,
             )
         else:
             dom, _checkpoints = await runner.run(
@@ -2030,7 +2164,7 @@ def build_ingest_handlers(
                 doc_title=doc_title,
                 allow_partial_vision=allow_partial,
                 vision_resolver=vision_resolver,
-                on_window_checkpoint=on_window_checkpoint,
+                on_window_checkpoint=effective_checkpoint_sink,
             )
 
         if not bool(params.get("extract_relations", True)):
