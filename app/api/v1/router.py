@@ -10,6 +10,7 @@ from app.api.v1.routes.admin import router as admin_router
 from app.api.v1.routes.dify import router as dify_router
 from app.api.v1.routes.documents import router as documents_router
 from app.api.v1.routes.health import router as health_router
+from app.api.v1.routes.lexicon import router as lexicon_router
 from app.api.v1.routes.retrieve import router as retrieve_router
 
 api_v1_router = APIRouter(prefix="/v1")
@@ -17,6 +18,7 @@ api_v1_router.include_router(health_router)
 api_v1_router.include_router(documents_router)
 api_v1_router.include_router(retrieve_router)
 api_v1_router.include_router(dify_router)
+api_v1_router.include_router(lexicon_router)
 api_v1_router.include_router(admin_router)
 
 __all__ = [

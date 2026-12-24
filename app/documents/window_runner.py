@@ -6,11 +6,13 @@
 
 from __future__ import annotations
 
+import inspect
 import re
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import Any
 
+from app.core.custom_exception import CustomException
 from app.core.enums import BBoxPrecision, ContentLayer, TagDimension
 from app.documents.decoders import DecodedBlock, DecodedDocument, DecodedPage, DocumentFormat
 from app.documents.precheck import probe_text_garbled
@@ -96,6 +98,117 @@ class VisionResolvedPage:
 
 PageVisionResolver = Callable[[int, bytes, str], Awaitable[VisionResolvedPage | None]]
 WindowCheckpointSink = Callable[[dict[str, Any]], Awaitable[None]]
+WindowCheckpointSaver = Callable[[int, dict[str, Any]], Awaitable[None]]
+WindowCheckpointLoader = Callable[[], Awaitable[dict[str, Any] | None]]
+CancelCheckCallback = Callable[[], Awaitable[bool] | bool]
+
+
+class RunCancelledError(CustomException):
+    """合作式取消中断异常：在窗口边界检测到取消信号时安全中止解析。"""
+
+    def __init__(
+        self,
+        detail: str = "入库执行已被协作取消",
+        *,
+        custom_code: int = 40999,
+    ) -> None:
+        """初始化取消中断异常。"""
+        super().__init__(
+            status_code=409,
+            detail=detail,
+            custom_code=custom_code,
+        )
+
+
+async def check_run_cancelled(
+    is_cancelled: CancelCheckCallback | None,
+    *,
+    stage: str = "window_runner",
+    window_index: int | None = None,
+) -> None:
+    """检查协作取消回调，若已触发取消则立即抛出 ``RunCancelledError``。"""
+    if is_cancelled is None:
+        return
+    raw_flag = is_cancelled()
+    cancelled = bool(await raw_flag) if inspect.isawaitable(raw_flag) else bool(raw_flag)
+    if cancelled:
+        suffix = f"（stage={stage}, window_index={window_index}）" if window_index is not None else f"（stage={stage}）"
+        raise RunCancelledError(f"入库执行在窗口边界检测到取消信号并已中止{suffix}")
+
+
+def _deserialize_dom_node(payload: dict[str, Any]) -> DOMNode:
+    """将检查点中的节点字典递归反序列化为 ``DOMNode`` 实例。"""
+    raw_layer = str(payload.get("layer") or ContentLayer.BODY.value)
+    try:
+        layer = ContentLayer(raw_layer)
+    except ValueError:
+        layer = ContentLayer.BODY
+
+    raw_precision = str(payload.get("precision") or BBoxPrecision.EXACT_ELEMENT.value)
+    try:
+        precision = BBoxPrecision(raw_precision)
+    except ValueError:
+        precision = BBoxPrecision.PAGE_ANCHOR
+
+    raw_bbox = payload.get("bbox")
+    bbox = [int(v) for v in raw_bbox] if isinstance(raw_bbox, list) and len(raw_bbox) == 4 else [0, 0, 1000, 1000]
+
+    raw_table_rows = payload.get("table_rows")
+    table_rows: list[list[str]] | None = None
+    if isinstance(raw_table_rows, list):
+        table_rows = [[str(cell) for cell in row] for row in raw_table_rows if isinstance(row, list)]
+
+    raw_kv = payload.get("kv_header")
+    kv_header: dict[str, str] | None = None
+    if isinstance(raw_kv, dict):
+        kv_header = {str(k): str(v) for k, v in raw_kv.items()}
+
+    raw_children = payload.get("children")
+    children = [_deserialize_dom_node(child) for child in raw_children if isinstance(child, dict)] if isinstance(raw_children, list) else []
+
+    raw_parent = payload.get("parent_id")
+    return DOMNode(
+        node_id=str(payload.get("node_id") or ""),
+        parent_id=str(raw_parent) if raw_parent is not None else None,
+        kind=str(payload.get("kind") or "paragraph"),
+        title=str(payload.get("title") or ""),
+        text=str(payload.get("text") or ""),
+        level=int(payload.get("level") or 0),
+        layer=layer,
+        page_no=int(payload.get("page_no") or 1),
+        bbox=bbox,
+        precision=precision,
+        table_rows=table_rows,
+        kv_header=kv_header,
+        children=children,
+    )
+
+
+def _index_dom_nodes(nodes: Sequence[DOMNode]) -> dict[str, DOMNode]:
+    """遍历 DOM 节点树并建立 ``node_id -> DOMNode`` 索引映射。"""
+    index: dict[str, DOMNode] = {}
+
+    def _walk(items: Sequence[DOMNode]) -> None:
+        for node in items:
+            index[node.node_id] = node
+            if node.children:
+                _walk(node.children)
+
+    _walk(nodes)
+    return index
+
+
+def _deserialize_page_probe(payload: dict[str, Any]) -> PageProbeReport:
+    """将检查点中的单页探针字典反序列化为 ``PageProbeReport``。"""
+    return PageProbeReport(
+        page_no=int(payload.get("page_no") or 1),
+        visible_chars=int(payload.get("visible_chars") or 0),
+        bad_char_ratio=float(payload.get("bad_char_ratio") or 0.0),
+        cjk_coverage=float(payload.get("cjk_coverage") or 1.0),
+        is_garbled=bool(payload.get("is_garbled", False)),
+        needs_vision=bool(payload.get("needs_vision", False)),
+        has_red_seal=bool(payload.get("has_red_seal", False)),
+    )
 
 
 @dataclass
@@ -106,6 +219,41 @@ class CrossWindowState:
     open_table: DOMNode | None = None
     open_table_last_page: int = 0
     node_counter: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        """将跨窗口状态序列化为可持久化 JSON 字典。"""
+        return {
+            "heading_stack_node_ids": [node.node_id for node in self.heading_stack],
+            "active_heading_path": [node.title for node in self.heading_stack if node.title],
+            "open_table_node_id": self.open_table.node_id if self.open_table is not None else None,
+            "open_table_last_page": int(self.open_table_last_page),
+            "node_counter": int(self.node_counter),
+        }
+
+    @classmethod
+    def from_dict(
+        cls,
+        payload: dict[str, Any],
+        nodes_by_id: dict[str, DOMNode],
+    ) -> CrossWindowState:
+        """基于反序列化后的节点索引还原 ``CrossWindowState`` 对象引用。"""
+        raw_stack_ids = payload.get("heading_stack_node_ids")
+        heading_stack: list[DOMNode] = []
+        if isinstance(raw_stack_ids, list):
+            for raw_id in raw_stack_ids:
+                matched = nodes_by_id.get(str(raw_id))
+                if matched is not None:
+                    heading_stack.append(matched)
+
+        raw_open_table_id = payload.get("open_table_node_id")
+        open_table = nodes_by_id.get(str(raw_open_table_id)) if isinstance(raw_open_table_id, str) and raw_open_table_id else None
+
+        return cls(
+            heading_stack=heading_stack,
+            open_table=open_table,
+            open_table_last_page=int(payload.get("open_table_last_page") or 0),
+            node_counter=int(payload.get("node_counter") or 0),
+        )
 
 
 def _estimate_block_bytes(blocks: Sequence[DecodedBlock]) -> int:
@@ -986,7 +1134,7 @@ class _WindowedDOMAccumulator:
         coalesced_vision_ranges: list[tuple[int, int]],
         nodes_before: int,
     ) -> dict[str, Any]:
-        """构造单窗口执行结束后的可序列化检查点字典。"""
+        """构造单窗口执行结束后的可序列化检查点摘要字典。"""
         return {
             "window_index": plan.window_index,
             "page_start": plan.page_start,
@@ -998,6 +1146,99 @@ class _WindowedDOMAccumulator:
             "open_table_node_id": self.state.open_table.node_id if self.state.open_table is not None else None,
             "emitted_nodes": self.state.node_counter - nodes_before,
         }
+
+    def export_checkpoint_state(
+        self,
+        plan: PageWindowPlan,
+        *,
+        checkpoint_summary: dict[str, Any],
+        checkpoints: Sequence[dict[str, Any]],
+        nodes_before: int,
+    ) -> dict[str, Any]:
+        """导出完整可续跑的窗口检查点快照（含跨窗状态、节点树与本窗增量节点/页）。"""
+        window_page_set = set(plan.page_nos)
+        emitted_window_nodes: list[dict[str, Any]] = []
+
+        def _collect_window_nodes(nodes: Sequence[DOMNode]) -> None:
+            for node in nodes:
+                numeric_id = int(node.node_id[1:]) if node.node_id.startswith("n") and node.node_id[1:].isdigit() else 0
+                if numeric_id > nodes_before or node.page_no in window_page_set:
+                    emitted_window_nodes.append(
+                        {
+                            "node_id": node.node_id,
+                            "parent_id": node.parent_id,
+                            "kind": node.kind,
+                            "title": node.title,
+                            "page_no": node.page_no,
+                            "layer": str(node.layer),
+                        },
+                    )
+                if node.children:
+                    _collect_window_nodes(node.children)
+
+        _collect_window_nodes(self.root_nodes)
+        emitted_pages = [asdict(probe) for probe in self.page_probes if probe.page_no in window_page_set]
+
+        return {
+            "schema_version": "window_checkpoint/v1",
+            "window_idx": plan.window_index,
+            "page_start": plan.page_start,
+            "page_end": plan.page_end,
+            "page_nos": list(plan.page_nos),
+            "cross_window_state": self.state.to_dict(),
+            "inferred_title": self.inferred_title,
+            "root_nodes": [node.to_tree_dict() for node in self.root_nodes],
+            "page_probes": [asdict(probe) for probe in self.page_probes],
+            "warnings": list(self.warnings),
+            "body_text_parts": list(self.body_text_parts),
+            "emitted_window_nodes": emitted_window_nodes,
+            "emitted_pages": emitted_pages,
+            "summary": dict(checkpoint_summary),
+            "checkpoints": [dict(item) for item in checkpoints],
+        }
+
+    def restore_checkpoint_state(self, payload: dict[str, Any]) -> list[dict[str, Any]]:
+        """从持久化的窗口检查点快照完整恢复累积器状态与历史窗口摘要列表。"""
+        raw_root_nodes = payload.get("root_nodes")
+        if isinstance(raw_root_nodes, list):
+            self.root_nodes = [_deserialize_dom_node(item) for item in raw_root_nodes if isinstance(item, dict)]
+        else:
+            self.root_nodes = []
+
+        nodes_by_id = _index_dom_nodes(self.root_nodes)
+        raw_state = payload.get("cross_window_state")
+        if isinstance(raw_state, dict):
+            self.state = CrossWindowState.from_dict(raw_state, nodes_by_id)
+        else:
+            self.state = CrossWindowState(node_counter=len(nodes_by_id))
+
+        raw_probes = payload.get("page_probes")
+        if isinstance(raw_probes, list):
+            self.page_probes = [_deserialize_page_probe(item) for item in raw_probes if isinstance(item, dict)]
+        else:
+            self.page_probes = []
+
+        raw_warnings = payload.get("warnings")
+        if isinstance(raw_warnings, list):
+            self.warnings = [dict(item) for item in raw_warnings if isinstance(item, dict)]
+
+        raw_body_parts = payload.get("body_text_parts")
+        if isinstance(raw_body_parts, list):
+            self.body_text_parts = [str(part) for part in raw_body_parts]
+        else:
+            self.body_text_parts = []
+
+        raw_title = payload.get("inferred_title")
+        if isinstance(raw_title, str) and raw_title.strip():
+            self.inferred_title = raw_title
+
+        raw_checkpoints = payload.get("checkpoints")
+        if isinstance(raw_checkpoints, list):
+            return [dict(item) for item in raw_checkpoints if isinstance(item, dict)]
+        raw_summary = payload.get("summary")
+        if isinstance(raw_summary, dict):
+            return [dict(raw_summary)]
+        return []
 
     def finalize(self) -> UnifiedDOM:
         """汇总全文元数据、文档关系、五维规则标签并输出最终 ``UnifiedDOM``。"""
@@ -1046,8 +1287,11 @@ class WindowedPassRunner:
         vision_precisions: dict[int, BBoxPrecision] | None = None,
         vision_resolver: PageVisionResolver | None = None,
         on_window_checkpoint: WindowCheckpointSink | None = None,
+        save_window_checkpoint: WindowCheckpointSaver | None = None,
+        load_latest_window_checkpoint: WindowCheckpointLoader | None = None,
+        is_cancelled: CancelCheckCallback | None = None,
     ) -> tuple[UnifiedDOM, list[dict[str, Any]]]:
-        """按动态窗口异步执行文档解析、连续扫描页视觉回调与跨窗 DOM 归并。
+        """按动态窗口异步执行文档解析、连续扫描页视觉回调、断点续跑与协作取消检查。
 
         Args:
             decoded: 多格式解码器输出的页面集合。
@@ -1057,11 +1301,15 @@ class WindowedPassRunner:
             vision_texts: 可选预置页码到视觉文本的映射（优先于回调）。
             vision_precisions: 可选预置页码到边界框精度的映射。
             vision_resolver: 可选异步单页视觉解析回调。
-            on_window_checkpoint: 可选异步窗口检查点持久化回调。
+            on_window_checkpoint: 可选异步窗口摘要检查点回调（用于心跳与轻量进度上报）。
+            save_window_checkpoint: 可选可续跑窗口快照持久化回调 ``(window_idx, state_payload)``。
+            load_latest_window_checkpoint: 可选最新窗口快照加载回调，用于重试时跳过已完成窗口。
+            is_cancelled: 可选协作取消探测回调，在每个窗口边界检查并中止执行。
 
         Returns:
             二元组 ``(unified_dom, window_checkpoints)``。
         """
+        await check_run_cancelled(is_cancelled, stage="window_runner.start")
         plans = plan_page_windows(decoded.pages, self.budget)
         pages_by_no: dict[int, DecodedPage] = {page.page_no: page for page in decoded.pages}
         accumulator = _WindowedDOMAccumulator(
@@ -1071,8 +1319,26 @@ class WindowedPassRunner:
             allow_partial_vision=allow_partial_vision,
         )
         checkpoints: list[dict[str, Any]] = []
+        start_window_idx = 0
+
+        if load_latest_window_checkpoint is not None:
+            loaded_state = await load_latest_window_checkpoint()
+            if isinstance(loaded_state, dict) and loaded_state.get("window_idx") is not None:
+                loaded_window_idx = int(loaded_state["window_idx"])
+                if loaded_window_idx >= 0:
+                    checkpoints = accumulator.restore_checkpoint_state(loaded_state)
+                    start_window_idx = loaded_window_idx + 1
 
         for plan in plans:
+            if plan.window_index < start_window_idx:
+                continue
+
+            await check_run_cancelled(
+                is_cancelled,
+                stage="window_runner.before_window",
+                window_index=plan.window_index,
+            )
+
             nodes_before = accumulator.state.node_counter
             window_pages = [pages_by_no[page_no] for page_no in plan.page_nos]
             vision_page_nos = _find_window_vision_pages(window_pages)
@@ -1106,9 +1372,18 @@ class WindowedPassRunner:
                 nodes_before=nodes_before,
             )
             checkpoints.append(checkpoint)
+            if save_window_checkpoint is not None:
+                state_payload = accumulator.export_checkpoint_state(
+                    plan,
+                    checkpoint_summary=checkpoint,
+                    checkpoints=checkpoints,
+                    nodes_before=nodes_before,
+                )
+                await save_window_checkpoint(plan.window_index, state_payload)
             if on_window_checkpoint is not None:
                 await on_window_checkpoint(checkpoint)
 
+        await check_run_cancelled(is_cancelled, stage="window_runner.finalize")
         return accumulator.finalize(), checkpoints
 
     def run_sync(
@@ -1168,13 +1443,18 @@ class WindowedPassRunner:
 
 
 __all__ = [
+    "CancelCheckCallback",
     "CrossWindowState",
     "PageVisionResolver",
     "PageWindowPlan",
+    "RunCancelledError",
     "VisionResolvedPage",
     "WindowBudgetConfig",
+    "WindowCheckpointLoader",
+    "WindowCheckpointSaver",
     "WindowCheckpointSink",
     "WindowedPassRunner",
+    "check_run_cancelled",
     "coalesce_page_ranges",
     "plan_page_windows",
 ]

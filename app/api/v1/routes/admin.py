@@ -19,6 +19,8 @@ from app.schemas.pipeline import (
     OperatorSpecOut,
     PipelineValidateIn,
     PipelineValidateOut,
+    ReleasePreviewIn,
+    ReleasePreviewOut,
     ReleasePublishIn,
     ReleasePublishOut,
     TagPoolOut,
@@ -27,6 +29,7 @@ from app.services.document_service import list_canonical_tags
 from app.services.release_service import (
     get_qos_metrics_snapshot,
     list_registered_operators,
+    preview_kb_release,
     publish_kb_release,
     validate_single_pipeline,
 )
@@ -78,6 +81,34 @@ async def validate_pipeline_release(
         layers=[list(layer) for layer in compiled.layers],
     )
     return api_response(data=result.model_dump())
+
+
+@router.post(
+    "/releases/preview",
+    response_model=ApiResponseOut[ReleasePreviewOut],
+    summary="隔离预演编译候选发布定义并对比当前生效绑定（零落库）",
+)
+async def preview_release(
+    payload: ReleasePreviewIn,
+    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> JSONResponse:
+    """静态编译候选发布中的全部入库路由与检索 Profile，校验策略并输出与当前生效绑定的差异，不写库不切流。"""
+    target_kb_id = payload.kb_id or scope.kb_id
+    if "*" not in scope.authorized_kb_ids and target_kb_id not in scope.authorized_kb_ids:
+        raise CustomException(
+            status_code=403,
+            detail="当前请求未获目标知识库访问授权",
+            custom_code=40301,
+        )
+    result = await preview_kb_release(
+        db,
+        tenant_id=scope.tenant_id,
+        kb_id=target_kb_id,
+        definition=payload.definition,
+        release_code=payload.release_code,
+    )
+    return api_response(data=result)
 
 
 @router.post(

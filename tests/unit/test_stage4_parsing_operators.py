@@ -848,6 +848,7 @@ def test_direct_probe_vision_dom_assemble_without_double_vision_call() -> None:
         "degraded_pages": 1,
         "skipped_pages": 0,
         "window_count": 1,
+        "resumed_skipped_windows": 0,
     }
     assert any(w["code"] == "VISION_DEGRADED" and w["page_no"] == 3 for w in resolved.warnings)
 

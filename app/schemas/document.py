@@ -664,6 +664,63 @@ class IngestRunOut(BaseModel):
     )
 
 
+class IngestRunCancelOut(BaseModel):
+    """入库执行协作取消结果响应契约。"""
+
+    run_uid: str = Field(
+        ...,
+        min_length=1,
+        max_length=36,
+        description="入库执行唯一标识",
+        examples=["0194b1a0-0000-7000-8000-000000000002"],
+    )
+    tenant_id: str = Field(
+        ...,
+        min_length=1,
+        max_length=64,
+        description="租户标识",
+        examples=["default-tenant"],
+    )
+    kb_id: str = Field(
+        ...,
+        min_length=1,
+        max_length=64,
+        description="知识库标识",
+        examples=["default-kb"],
+    )
+    doc_uid: str = Field(
+        ...,
+        min_length=1,
+        max_length=36,
+        description="关联文档唯一标识",
+        examples=["0194b1a0-0000-7000-8000-000000000001"],
+    )
+    run_status: str = Field(
+        ...,
+        min_length=1,
+        max_length=32,
+        description="取消后的入库执行状态",
+        examples=["CANCELLED"],
+    )
+    current_stage: str = Field(
+        ...,
+        min_length=1,
+        max_length=64,
+        description="取消后的执行阶段标识",
+        examples=["cancelled"],
+    )
+    cancelled: bool = Field(
+        default=True,
+        description="是否处于已取消状态",
+        examples=[True],
+    )
+    already_terminal: bool = Field(
+        default=False,
+        description="请求前是否已处于取消终态（幂等命中）",
+        examples=[False],
+    )
+
+
 class OutboxEventOut(BaseModel):
     """增量事件游标单条发件箱事件契约。"""
 

@@ -272,6 +272,258 @@ class ReleasePublishOut(BaseModel):
     )
 
 
+class ReleasePreviewIn(BaseModel):
+    """知识库候选发布定义隔离预演（Dry-Run）请求契约。"""
+
+    kb_id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=64,
+        description="可选目标知识库标识（默认使用当前请求租户作用域 kb_id）",
+        examples=["default-kb"],
+    )
+    release_code: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=128,
+        description="可选候选发布编码（仅用于预览输出，不会落库）",
+        examples=["enterprise-standard@2"],
+    )
+    definition: dict[str, Any] = Field(
+        ...,
+        description="包含 ingest_routes、retrieve_profiles 及可选 policies 的候选发布定义",
+        examples=[
+            {
+                "ingest_routes": {},
+                "retrieve_profiles": {},
+            },
+        ],
+    )
+
+
+class CompiledGraphPreviewOut(BaseModel):
+    """单条入库路由或检索 Profile 的编译预演摘要契约。"""
+
+    key: str = Field(
+        ...,
+        min_length=1,
+        max_length=256,
+        description="图唯一键（格式为 ingest:<mime> 或 retrieve:<profile>）",
+        examples=["retrieve:default"],
+    )
+    kind: str = Field(
+        ...,
+        min_length=1,
+        max_length=32,
+        description="流水线类型（ingest/retrieve）",
+        examples=["retrieve"],
+    )
+    route_or_profile: str = Field(
+        ...,
+        min_length=1,
+        max_length=192,
+        description="路由 MIME 类型或检索 Profile 名称",
+        examples=["default"],
+    )
+    name: str = Field(
+        ...,
+        min_length=1,
+        max_length=128,
+        description="编译后流水线名称",
+        examples=["enterprise-hybrid"],
+    )
+    version: int = Field(
+        ...,
+        ge=1,
+        description="编译后流水线版本号",
+        examples=[1],
+    )
+    compiled_digest: str = Field(
+        ...,
+        min_length=1,
+        max_length=128,
+        description="单图确定性编译 SHA-256 摘要",
+        examples=["a1b2c3d4e5f6"],
+    )
+    node_count: int = Field(
+        ...,
+        ge=1,
+        description="图内算子节点总数",
+        examples=[12],
+    )
+    layer_count: int = Field(
+        ...,
+        ge=1,
+        description="拓扑分层并发执行层数",
+        examples=[9],
+    )
+    layers: list[list[str]] = Field(
+        default_factory=list,
+        description="Kahn 拓扑分层后的并行节点 ID 列表",
+        examples=[[["plan"], ["routed"]]],
+    )
+
+
+class ReleaseDiffOut(BaseModel):
+    """候选发布定义与当前生效绑定之间的结构差异契约。"""
+
+    has_active_binding: bool = Field(
+        default=False,
+        description="目标知识库当前是否已存在生效绑定",
+        examples=[True],
+    )
+    changed: bool = Field(
+        default=True,
+        description="候选发布与当前生效绑定相比是否存在变更",
+        examples=[True],
+    )
+    active_release_code: str | None = Field(
+        default=None,
+        max_length=128,
+        description="当前生效的发布编码（尚无绑定时为空）",
+        examples=["default-enterprise@1"],
+    )
+    active_compiled_digest: str | None = Field(
+        default=None,
+        max_length=128,
+        description="当前生效发布的编译摘要（尚无绑定时为空）",
+        examples=["e3b0c44298fc1c14"],
+    )
+    added_routes: list[str] = Field(
+        default_factory=list,
+        description="新增的入库路由键列表",
+        examples=[[]],
+    )
+    removed_routes: list[str] = Field(
+        default_factory=list,
+        description="移除的入库路由键列表",
+        examples=[[]],
+    )
+    modified_routes: list[str] = Field(
+        default_factory=list,
+        description="编译摘要发生变化的入库路由键列表",
+        examples=[[]],
+    )
+    unchanged_routes: list[str] = Field(
+        default_factory=list,
+        description="编译摘要未发生变化的入库路由键列表",
+        examples=[[]],
+    )
+    added_profiles: list[str] = Field(
+        default_factory=list,
+        description="新增的检索 Profile 列表",
+        examples=[[]],
+    )
+    removed_profiles: list[str] = Field(
+        default_factory=list,
+        description="移除的检索 Profile 列表",
+        examples=[[]],
+    )
+    modified_profiles: list[str] = Field(
+        default_factory=list,
+        description="编译摘要发生变化的检索 Profile 列表",
+        examples=[[]],
+    )
+    unchanged_profiles: list[str] = Field(
+        default_factory=list,
+        description="编译摘要未发生变化的检索 Profile 列表",
+        examples=[[]],
+    )
+    added_policies: list[str] = Field(
+        default_factory=list,
+        description="新增声明的策略列表",
+        examples=[[]],
+    )
+    removed_policies: list[str] = Field(
+        default_factory=list,
+        description="移除的策略列表",
+        examples=[[]],
+    )
+    index_contract_changed: bool = Field(
+        default=False,
+        description="索引契约（index_contract）是否发生变化",
+        examples=[False],
+    )
+
+
+class ReleasePreviewOut(BaseModel):
+    """知识库候选发布隔离预演结果响应契约（严格零落库）。"""
+
+    dry_run: bool = Field(
+        default=True,
+        description="是否处于零落库预演模式",
+        examples=[True],
+    )
+    valid: bool = Field(
+        default=True,
+        description="全部图与策略是否通过静态编译校验",
+        examples=[True],
+    )
+    tenant_id: str = Field(
+        ...,
+        min_length=1,
+        max_length=64,
+        description="租户标识",
+        examples=["default-tenant"],
+    )
+    kb_id: str = Field(
+        ...,
+        min_length=1,
+        max_length=64,
+        description="目标知识库标识",
+        examples=["default-kb"],
+    )
+    release_code: str | None = Field(
+        default=None,
+        max_length=128,
+        description="候选发布编码（可选）",
+        examples=["enterprise-standard@2"],
+    )
+    compiled_digest: str = Field(
+        ...,
+        min_length=1,
+        max_length=128,
+        description="候选发布整体确定性 SHA-256 摘要",
+        examples=["e3b0c44298fc1c14"],
+    )
+    compiled_digests: dict[str, str] = Field(
+        default_factory=dict,
+        description="各入库路由与检索 Profile 的独立编译摘要映射",
+        examples=[{}],
+    )
+    ingest_route_count: int = Field(
+        ...,
+        ge=0,
+        description="候选发布包含的入库路由数量",
+        examples=[1],
+    )
+    retrieve_profile_count: int = Field(
+        ...,
+        ge=0,
+        description="候选发布包含的检索 Profile 数量",
+        examples=[1],
+    )
+    graphs: list[CompiledGraphPreviewOut] = Field(
+        default_factory=list,
+        description="每条编译通过图的节点数与拓扑分层明细",
+        examples=[[]],
+    )
+    policies: list[str] = Field(
+        default_factory=list,
+        description="候选发布声明并校验通过的策略列表",
+        examples=[["current-version@1", "source-required@1"]],
+    )
+    policy_checks: dict[str, Any] = Field(
+        default_factory=dict,
+        description="策略一致性校验详情与告警列表",
+        examples=[{}],
+    )
+    diff: ReleaseDiffOut = Field(
+        ...,
+        description="与当前生效绑定相比的结构差异详情",
+    )
+
+
 class CanonicalTagOut(BaseModel):
     """标准标签池单条标签响应契约。"""
 

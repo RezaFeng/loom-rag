@@ -4,17 +4,25 @@
 # @File    : outbox_service.py
 """多实例事务发件箱（Outbox）幂等入队、租约认领、局部重试死信保护与蓝绿提升服务。"""
 
+import asyncio
+import hashlib
+import hmac
+import ipaddress
+import json
 import re
+import socket
 from datetime import timedelta
 from typing import Any
+from urllib.parse import urlparse
 
+import httpx
 from loguru import logger
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import BaseConfig, get_config
 from app.core.custom_exception import CustomException
-from app.core.enums import DocumentLifecycleStatus, OutboxEventType, QoSPriority
+from app.core.enums import DocumentLifecycleStatus, Environment, OutboxEventType, QoSPriority
 from app.integrations.model_gateway import ModelGatewayClient
 from app.integrations.opensearch import (
     DEFAULT_DENSE_VECTOR_DIM,
@@ -41,6 +49,346 @@ MAX_OUTBOX_RETRIES = 5
 OUTBOX_STATUS_FAILED = "FAILED"
 OUTBOX_STATUS_RETRYING = "RETRYING"
 OUTBOX_STATUS_COMPLETED = "COMPLETED"
+
+DEFAULT_WEBHOOK_TIMEOUT_SECONDS = 5.0
+MAX_WEBHOOK_TIMEOUT_SECONDS = 30.0
+WEBHOOK_SIGNATURE_HEADER = "X-Loom-Signature"
+
+_ALLOWED_WEBHOOK_SCHEMES: frozenset[str] = frozenset({"http", "https"})
+_BLOCKED_WEBHOOK_HOSTNAMES: frozenset[str] = frozenset(
+    {
+        "localhost",
+        "localhost.localdomain",
+        "metadata.google.internal",
+        "metadata",
+    },
+)
+_BLOCKED_WEBHOOK_NETWORKS: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (
+    ipaddress.ip_network("0.0.0.0/8"),
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("100.64.0.0/10"),
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("::/128"),
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("fc00::/7"),
+    ipaddress.ip_network("fe80::/10"),
+)
+_WEBHOOK_INTERNAL_PAYLOAD_KEYS: frozenset[str] = frozenset(
+    {
+        "url",
+        "webhook_url",
+        "target_url",
+        "secret",
+        "webhook_secret",
+        "timeout_seconds",
+        "status",
+        "dead_lettered",
+        "dead_letter_reason",
+        "last_http_status",
+        "last_error",
+    },
+)
+
+
+class WebhookSSRFError(ValueError):
+    """Webhook 目标地址触发 SSRF 安全策略拒绝异常。"""
+
+
+def compute_webhook_signature(body_bytes: bytes, secret: str) -> str:
+    """计算 Webhook 请求体的 ``sha256=<hex>`` HMAC-SHA256 签名值。"""
+    digest = hmac.new(secret.encode("utf-8"), body_bytes, hashlib.sha256).hexdigest()
+    return f"sha256={digest}"
+
+
+def _is_blocked_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """判断单个 IPv4/IPv6 地址（含 IPv4 映射地址）是否命中私网、回环或元数据阻断段。"""
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        return _is_blocked_ip(ip_obj.ipv4_mapped)
+    if ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_unspecified or ip_obj.is_multicast:
+        return True
+    return any(ip_obj in network for network in _BLOCKED_WEBHOOK_NETWORKS)
+
+
+def validate_webhook_url(
+    raw_url: str,
+    *,
+    env_name: str = Environment.PRODUCTION.value,
+    allow_private_urls: bool = False,
+) -> str:
+    """校验 Webhook 目标 URL 协议与 SSRF 私网/元数据地址阻断规则。
+
+    Args:
+        raw_url: 待投递的 Webhook URL 字符串。
+        env_name: 当前运行环境名称（在 ``staging``/``production`` 下无条件拒绝私网地址）。
+        allow_private_urls: 仅在 ``development``/``test`` 环境下允许显式放行私网/回环测试地址。
+
+    Returns:
+        校验通过的规范化 URL 字符串。
+
+    Raises:
+        WebhookSSRFError: 当协议非法、主机缺失或命中私网/回环/链路本地/元数据地址时抛出。
+    """
+    cleaned = raw_url.strip()
+    if not cleaned:
+        raise WebhookSSRFError("webhook_url 不能为空")
+
+    parsed = urlparse(cleaned)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in _ALLOWED_WEBHOOK_SCHEMES:
+        raise WebhookSSRFError(f"不支持的 Webhook URL 协议: {scheme or 'empty'}")
+
+    hostname = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not hostname:
+        raise WebhookSSRFError("Webhook URL 缺少有效主机名")
+
+    is_strict_env = env_name in {Environment.STAGING.value, Environment.PRODUCTION.value}
+    permit_private = allow_private_urls and not is_strict_env
+    if permit_private:
+        return cleaned
+
+    if hostname in _BLOCKED_WEBHOOK_HOSTNAMES or hostname.endswith((".localhost", ".local", ".internal")):
+        raise WebhookSSRFError(f"禁止向本地或内部主机投递 Webhook: {hostname}")
+
+    try:
+        ip_obj = ipaddress.ip_address(hostname)
+    except ValueError:
+        ip_obj = None
+
+    if ip_obj is not None and _is_blocked_ip(ip_obj):
+        raise WebhookSSRFError(f"禁止向私网、回环或元数据 IP 投递 Webhook: {hostname}")
+
+    return cleaned
+
+
+async def _validate_resolved_webhook_ips(
+    url: str,
+    *,
+    env_name: str,
+    allow_private_urls: bool,
+) -> None:
+    """在真实网络投递前解析域名并复核全部 DNS 解析结果，防止 DNS 重绑定 SSRF。"""
+    is_strict_env = env_name in {Environment.STAGING.value, Environment.PRODUCTION.value}
+    if allow_private_urls and not is_strict_env:
+        return
+
+    parsed = urlparse(url)
+    hostname = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not hostname:
+        raise WebhookSSRFError("Webhook URL 缺少有效主机名")
+
+    try:
+        ipaddress.ip_address(hostname)
+        return
+    except ValueError:
+        pass
+
+    port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+    loop = asyncio.get_running_loop()
+    try:
+        infos = await loop.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+    except OSError:
+        return
+
+    for info in infos:
+        sockaddr = info[4]
+        if not sockaddr:
+            continue
+        raw_ip = str(sockaddr[0]).split("%", 1)[0]
+        try:
+            ip_obj = ipaddress.ip_address(raw_ip)
+        except ValueError:
+            continue
+        if _is_blocked_ip(ip_obj):
+            raise WebhookSSRFError(f"Webhook 域名解析命中受阻断私网地址: {hostname} -> {raw_ip}")
+
+
+def _build_webhook_payload_bytes(event: KbOutboxEvent, payload: dict[str, Any]) -> bytes:
+    """构造确定性规范化 JSON 字节串以便发送与 HMAC-SHA256 签名一致。"""
+    raw_body = payload.get("body")
+    if isinstance(raw_body, dict):
+        event_data: dict[str, Any] = dict(raw_body)
+    elif isinstance(payload.get("data"), dict):
+        event_data = dict(payload["data"])
+    else:
+        event_data = {key: val for key, val in payload.items() if key not in _WEBHOOK_INTERNAL_PAYLOAD_KEYS}
+
+    envelope: dict[str, Any] = {
+        "event_id": int(event.id),
+        "event_type": event.event_type,
+        "tenant_id": event.tenant_id,
+        "kb_id": event.kb_id,
+        "doc_uid": event.doc_uid,
+        "doc_version": int(event.doc_version),
+        "build_uid": event.build_uid,
+        "dedup_key": event.dedup_key,
+        "data": event_data,
+    }
+    return json.dumps(envelope, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
+
+
+async def _deliver_webhook_notify_event(
+    session: AsyncSession,
+    *,
+    event: KbOutboxEvent,
+    payload: dict[str, Any],
+    cfg: BaseConfig,
+    backoff_seconds: int,
+    max_retries: int,
+    http_client: httpx.AsyncClient | None,
+    webhook_timeout_seconds: float,
+    webhook_secret: str | None,
+    allow_private_urls: bool,
+) -> dict[str, Any]:
+    """执行 ``WEBHOOK_NOTIFY`` 真实 HTTP POST 投递、HMAC 签名、SSRF 防护与 4xx/5xx 分类重试。"""
+    event_id = int(event.id)
+    target_mask = int(event.target_mask)
+    raw_url = str(payload.get("webhook_url") or payload.get("url") or payload.get("target_url") or "").strip()
+
+    try:
+        validated_url = validate_webhook_url(
+            raw_url,
+            env_name=cfg.ENV_NAME,
+            allow_private_urls=allow_private_urls,
+        )
+        if http_client is None:
+            await _validate_resolved_webhook_ips(
+                validated_url,
+                env_name=cfg.ENV_NAME,
+                allow_private_urls=allow_private_urls,
+            )
+    except WebhookSSRFError as exc:
+        logger.warning(f"Outbox WEBHOOK_NOTIFY 触发 SSRF/URL 校验阻断: event_id={event_id}, err={exc}")
+        retry_count = await fail_outbox_attempt(
+            session,
+            event_id=event_id,
+            backoff_seconds=backoff_seconds,
+            max_retries=max_retries,
+            dead_letter=True,
+            dead_letter_reason=f"ssrf_blocked:{exc}",
+            payload_patch={"last_error": str(exc)},
+        )
+        return {
+            "event_id": event_id,
+            "event_type": event.event_type,
+            "acked": False,
+            "dead_lettered": True,
+            "status": OUTBOX_STATUS_FAILED,
+            "retry_count": retry_count,
+            "error": str(exc),
+        }
+
+    raw_timeout = payload.get("timeout_seconds")
+    effective_timeout = webhook_timeout_seconds
+    if isinstance(raw_timeout, int | float) and not isinstance(raw_timeout, bool) and float(raw_timeout) > 0:
+        effective_timeout = float(raw_timeout)
+    bounded_timeout = min(max(0.2, float(effective_timeout)), MAX_WEBHOOK_TIMEOUT_SECONDS)
+
+    body_bytes = _build_webhook_payload_bytes(event, payload)
+    headers: dict[str, str] = {
+        "Content-Type": "application/json; charset=utf-8",
+        "X-Loom-Event": event.event_type,
+        "X-Loom-Delivery": event.dedup_key,
+    }
+    resolved_secret = (
+        webhook_secret.strip()
+        if isinstance(webhook_secret, str)
+        else (str(payload.get("webhook_secret") or payload.get("secret") or "").strip() or str(getattr(cfg, "WEBHOOK_HMAC_SECRET", "") or "").strip())
+    )
+    if resolved_secret:
+        headers[WEBHOOK_SIGNATURE_HEADER] = compute_webhook_signature(body_bytes, resolved_secret)
+
+    timeout_cfg = httpx.Timeout(
+        connect=min(3.0, bounded_timeout),
+        read=bounded_timeout,
+        write=bounded_timeout,
+        pool=min(3.0, bounded_timeout),
+    )
+
+    owns_client = http_client is None
+    client = http_client or httpx.AsyncClient(timeout=timeout_cfg, follow_redirects=False)
+    try:
+        response = await client.post(
+            validated_url,
+            content=body_bytes,
+            headers=headers,
+            timeout=timeout_cfg,
+            follow_redirects=False,
+        )
+    except (httpx.TimeoutException, httpx.RequestError) as exc:
+        logger.warning(f"Outbox WEBHOOK_NOTIFY 网络投递异常: event_id={event_id}, url={validated_url}, err={exc}")
+        retry_count = await fail_outbox_attempt(
+            session,
+            event_id=event_id,
+            backoff_seconds=backoff_seconds,
+            max_retries=max_retries,
+            dead_letter=False,
+            dead_letter_reason=f"webhook_network_error:{type(exc).__name__}",
+            payload_patch={"last_error": str(exc)},
+        )
+        is_dead = retry_count >= max_retries
+        return {
+            "event_id": event_id,
+            "event_type": event.event_type,
+            "acked": False,
+            "dead_lettered": is_dead,
+            "status": OUTBOX_STATUS_FAILED if is_dead else OUTBOX_STATUS_RETRYING,
+            "retry_count": retry_count,
+            "error": str(exc),
+        }
+    finally:
+        if owns_client:
+            await client.aclose()
+
+    status_code = int(response.status_code)
+    if 200 <= status_code < 300:
+        logger.info(
+            f"Outbox WEBHOOK_NOTIFY 投递成功: event_id={event_id}, status={status_code}, doc_uid={event.doc_uid}",
+        )
+        done_mask = await ack_outbox_target(
+            session,
+            event_id=event_id,
+            completed_bit=target_mask,
+        )
+        return {
+            "event_id": event_id,
+            "event_type": event.event_type,
+            "acked": True,
+            "done_mask": done_mask,
+            "http_status": status_code,
+            "webhook_url": validated_url,
+        }
+
+    is_retryable_status = status_code == 429 or status_code >= 500
+    is_permanent = not is_retryable_status
+    logger.warning(
+        f"Outbox WEBHOOK_NOTIFY 返回非 2xx 响应: event_id={event_id}, status={status_code}, permanent={is_permanent}",
+    )
+    retry_count = await fail_outbox_attempt(
+        session,
+        event_id=event_id,
+        backoff_seconds=backoff_seconds,
+        max_retries=max_retries,
+        dead_letter=is_permanent,
+        dead_letter_reason=f"webhook_http_{status_code}",
+        payload_patch={
+            "last_http_status": status_code,
+            "last_error": f"HTTP {status_code}",
+        },
+    )
+    is_dead = is_permanent or retry_count >= max_retries
+    return {
+        "event_id": event_id,
+        "event_type": event.event_type,
+        "acked": False,
+        "dead_lettered": is_dead,
+        "status": OUTBOX_STATUS_FAILED if is_dead else OUTBOX_STATUS_RETRYING,
+        "http_status": status_code,
+        "retry_count": retry_count,
+        "error": f"HTTP {status_code}",
+    }
 
 
 def _build_opensearch_index_name(tenant_id: str, kb_id: str) -> str:
@@ -492,6 +840,10 @@ async def dispatch_single_outbox_event(
     settings: BaseConfig | None = None,
     backoff_seconds: int = 15,
     max_retries: int = MAX_OUTBOX_RETRIES,
+    http_client: httpx.AsyncClient | None = None,
+    webhook_timeout_seconds: float = DEFAULT_WEBHOOK_TIMEOUT_SECONDS,
+    webhook_secret: str | None = None,
+    allow_private_urls: bool = False,
 ) -> dict[str, Any]:
     """派发单条事务发件箱事件到 OpenSearch 与内存索引，支持局部重试、死信熔断与蓝绿提升。
 
@@ -504,6 +856,10 @@ async def dispatch_single_outbox_event(
         settings: 可选应用配置实例。
         backoff_seconds: 派发失败时的退避重试秒数。
         max_retries: 最大失败重试次数上限（默认 ``MAX_OUTBOX_RETRIES``）。
+        http_client: 可选注入的 ``httpx.AsyncClient``（用于 ``WEBHOOK_NOTIFY`` 投递与单测传输注入）。
+        webhook_timeout_seconds: ``WEBHOOK_NOTIFY`` 单次 HTTP POST 超时秒数上限（默认 5.0 秒）。
+        webhook_secret: 可选显式传入的 Webhook HMAC-SHA256 签名密钥。
+        allow_private_urls: 仅在 ``development``/``test`` 环境下允许显式放行私网/回环 Webhook 测试地址。
 
     Returns:
         包含事件 ID、类型、确认状态、死信标记及批量错误明细的派发结果字典。
@@ -827,10 +1183,7 @@ async def dispatch_single_outbox_event(
                 "done_mask": done_mask,
             }
 
-        if event.event_type in {
-            OutboxEventType.STATUS_SWITCH.value,
-            OutboxEventType.WEBHOOK_NOTIFY.value,
-        }:
+        if event.event_type == OutboxEventType.STATUS_SWITCH.value:
             logger.info(
                 f"Outbox 事件已处理: event_id={event_id}, event_type={event.event_type}, doc_uid={event.doc_uid}",
             )
@@ -845,6 +1198,20 @@ async def dispatch_single_outbox_event(
                 "acked": True,
                 "done_mask": done_mask,
             }
+
+        if event.event_type == OutboxEventType.WEBHOOK_NOTIFY.value:
+            return await _deliver_webhook_notify_event(
+                session,
+                event=event,
+                payload=payload,
+                cfg=cfg,
+                backoff_seconds=backoff_seconds,
+                max_retries=max_retries,
+                http_client=http_client,
+                webhook_timeout_seconds=webhook_timeout_seconds,
+                webhook_secret=webhook_secret,
+                allow_private_urls=allow_private_urls,
+            )
 
         logger.warning(f"未知 Outbox 事件类型: event_id={event_id}, event_type={event.event_type}")
         retry_count = await fail_outbox_attempt(

@@ -42,11 +42,15 @@ from app.documents.decoders import (
 )
 from app.documents.precheck import probe_text_garbled
 from app.documents.window_runner import (
+    CancelCheckCallback,
     PageVisionResolver,
     VisionResolvedPage,
     WindowBudgetConfig,
+    WindowCheckpointLoader,
+    WindowCheckpointSaver,
     WindowCheckpointSink,
     WindowedPassRunner,
+    check_run_cancelled,
     coalesce_page_ranges,
     plan_page_windows,
 )
@@ -1775,6 +1779,9 @@ def build_ingest_handlers(
     vision_registry: VisionProviderRegistry | None = None,
     window_budget: WindowBudgetConfig | None = None,
     on_window_checkpoint: WindowCheckpointSink | None = None,
+    save_window_checkpoint: WindowCheckpointSaver | None = None,
+    load_latest_window_checkpoint: WindowCheckpointLoader | None = None,
+    is_cancelled: CancelCheckCallback | None = None,
 ) -> dict[str, Callable[..., Any]]:
     """构造全部版本化入库解析算子的可执行处理函数映射表。
 
@@ -1790,7 +1797,10 @@ def build_ingest_handlers(
         vision_resolver: 可选异步单页视觉解析回调。
         vision_registry: 可选视觉提供方注册中心（未提供 ``vision_resolver`` 时直接调用）。
         window_budget: 可选窗口预算覆盖配置（优先于算子默认窗口参数）。
-        on_window_checkpoint: 可选异步窗口检查点持久化回调。
+        on_window_checkpoint: 可选异步窗口摘要检查点持久化回调。
+        save_window_checkpoint: 可选窗口状态检查点持久化回调 ``(window_idx, state_payload)``。
+        load_latest_window_checkpoint: 可选最新窗口状态检查点加载回调，用于断点续跑。
+        is_cancelled: 可选协作取消检测回调，在窗口边界安全中止解析。
 
     Returns:
         ``op_id`` 到处理函数 ``(node_input, params, context) -> Any`` 的映射字典。
@@ -1900,6 +1910,8 @@ def build_ingest_handlers(
         params: dict[str, Any],
         context: dict[str, Any],
     ) -> UnitStream:
+        effective_is_cancelled = is_cancelled if is_cancelled is not None else context.get("is_cancelled")
+        await check_run_cancelled(effective_is_cancelled, stage="vision.resolve.start")
         stream = _coerce_unit_stream(node_input)
         if not stream.probed:
             _probe_unit_stream(stream)
@@ -1927,6 +1939,15 @@ def build_ingest_handlers(
             }
             for plan in plans
         ]
+
+        resumed_through_window_idx: int | None = None
+        effective_loader = load_latest_window_checkpoint if load_latest_window_checkpoint is not None else context.get("load_latest_window_checkpoint")
+        if effective_loader is not None and callable(effective_loader):
+            loaded_cp = await effective_loader()
+            if isinstance(loaded_cp, dict) and loaded_cp.get("window_idx") is not None:
+                loaded_idx = int(loaded_cp["window_idx"])
+                if loaded_idx >= 0:
+                    resumed_through_window_idx = loaded_idx
 
         vision_needed_pages = [page for page in stream.pages if page.is_scan_page or (page.probe is not None and page.probe.needs_vision)]
         vision_needed_set = {page.page_no for page in vision_needed_pages}
@@ -1985,6 +2006,7 @@ def build_ingest_handlers(
         cache_hits = 0
         degraded_pages = 0
         skipped_pages = 0
+        resumed_skipped_windows = 0
         window_count = len(plans)
 
         if vision_pages_total > 0:
@@ -2021,6 +2043,14 @@ def build_ingest_handlers(
                     model_ver=model_ver,
                 )
                 for plan in plans:
+                    if resumed_through_window_idx is not None and plan.window_index <= resumed_through_window_idx:
+                        resumed_skipped_windows += 1
+                        continue
+                    await check_run_cancelled(
+                        effective_is_cancelled,
+                        stage="vision.resolve.window",
+                        window_index=plan.window_index,
+                    )
                     window_vision_nos = [page_no for page_no in plan.page_nos if page_no in vision_needed_set]
                     coalesced_ranges = coalesce_page_ranges(window_vision_nos)
                     for range_start, range_end in coalesced_ranges:
@@ -2097,6 +2127,7 @@ def build_ingest_handlers(
                         },
                     )
 
+        await check_run_cancelled(effective_is_cancelled, stage="vision.resolve.end")
         vision_metrics: dict[str, Any] = {
             "vision_pages_total": vision_pages_total,
             "resolved_pages": resolved_pages,
@@ -2104,6 +2135,7 @@ def build_ingest_handlers(
             "cache_hits": cache_hits,
             "degraded_pages": degraded_pages,
             "skipped_pages": skipped_pages,
+            "resumed_skipped_windows": resumed_skipped_windows,
             "window_count": window_count,
         }
         stream.vision_resolved = True
@@ -2116,6 +2148,11 @@ def build_ingest_handlers(
         params: dict[str, Any],
         context: dict[str, Any],
     ) -> UnifiedDOM:
+        effective_is_cancelled = is_cancelled if is_cancelled is not None else context.get("is_cancelled")
+        effective_saver = save_window_checkpoint if save_window_checkpoint is not None else context.get("save_window_checkpoint")
+        effective_loader = load_latest_window_checkpoint if load_latest_window_checkpoint is not None else context.get("load_latest_window_checkpoint")
+        await check_run_cancelled(effective_is_cancelled, stage="dom.assemble.start")
+
         stream = _coerce_unit_stream(node_input)
         decoded = _unit_stream_to_decoded_document(stream)
 
@@ -2146,7 +2183,7 @@ def build_ingest_handlers(
                     vision_texts[page.page_no] = "\n\n".join(parts)
                     vision_precisions[page.page_no] = page.vision_precision or BBoxPrecision.PAGE_ANCHOR
 
-            # 上游 vision.resolve 已完成视觉解析，传入 vision_resolver=None 杜绝重复调用外部提供方，同时保留窗口检查点。
+            # 上游 vision.resolve 已完成视觉解析，传入 vision_resolver=None 杜绝重复调用外部提供方，同时保留窗口检查点与断点续跑。
             dom, _checkpoints = await runner.run(
                 decoded,
                 source=stream.source,
@@ -2156,6 +2193,9 @@ def build_ingest_handlers(
                 vision_precisions=vision_precisions,
                 vision_resolver=None,
                 on_window_checkpoint=effective_checkpoint_sink,
+                save_window_checkpoint=effective_saver,
+                load_latest_window_checkpoint=effective_loader,
+                is_cancelled=effective_is_cancelled,
             )
         else:
             dom, _checkpoints = await runner.run(
@@ -2165,6 +2205,9 @@ def build_ingest_handlers(
                 allow_partial_vision=allow_partial,
                 vision_resolver=vision_resolver,
                 on_window_checkpoint=effective_checkpoint_sink,
+                save_window_checkpoint=effective_saver,
+                load_latest_window_checkpoint=effective_loader,
+                is_cancelled=effective_is_cancelled,
             )
 
         if not bool(params.get("extract_relations", True)):

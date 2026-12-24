@@ -40,7 +40,26 @@ from app.profiles.policies import (
 )
 from app.retrieval.citations import validate_and_pack_evidence
 from app.retrieval.index_backend import HybridChunkIndexStore, chunk_index_store, chunk_record_from_orm
+from app.services.lexicon_service import load_kb_synonyms
 from app.services.release_service import ensure_default_binding
+
+
+def _merge_synonym_maps(*sources: dict[str, list[str]] | None) -> dict[str, list[str]]:
+    """合并多来源（配置、发布快照、数据库与调用方注入）同义词映射并按原序去重。"""
+    merged: dict[str, list[str]] = {}
+    for source in sources:
+        if not isinstance(source, dict):
+            continue
+        for raw_term, raw_aliases in source.items():
+            term = str(raw_term).strip()
+            if not term or not isinstance(raw_aliases, list):
+                continue
+            bucket = merged.setdefault(term, [])
+            for raw_alias in raw_aliases:
+                alias = str(raw_alias).strip()
+                if alias and alias != term and alias not in bucket:
+                    bucket.append(alias)
+    return merged
 
 
 def _matches_tag_filters(chunk_facets: list[str], tag_filters: list[str]) -> bool:
@@ -857,6 +876,7 @@ async def execute_retrieval(
     allow_historical: bool = False,
     tag_filters: list[str] | None = None,
     debug_trace: bool = False,
+    synonyms: dict[str, list[str]] | None = None,
     store: HybridChunkIndexStore | None = None,
     opensearch_gateway: OpenSearchGateway | None = None,
     model_gateway: ModelGatewayClient | None = None,
@@ -875,6 +895,7 @@ async def execute_retrieval(
         allow_historical: 调用方是否持有历史检索模式授权。
         tag_filters: 可选显式标签过滤列表。
         debug_trace: 是否输出逐算子耗时与追踪明细。
+        synonyms: 可选调用方注入的静态同义词映射表（将与数据库及配置同义词合并）。
         store: 可选混合切块索引存储实例。
         opensearch_gateway: 可选 OpenSearch 异步网关实例；为空且启用 OpenSearch 时按配置构造。
         model_gateway: 可选内网模型网关客户端实例，用于 Cross-Encoder 精排调用。
@@ -1039,6 +1060,15 @@ async def execute_retrieval(
 
         reranker_model = str(getattr(cfg, "MODEL_RERANKER_NAME", "") or "")
         embedding_model = str(getattr(cfg, "MODEL_EMBEDDING_NAME", "") or "").strip() or "embedding-default"
+        db_synonyms = await load_kb_synonyms(db, tenant_id, kb_id)
+        release_synonyms = release.definition_json.get("synonyms") if isinstance(release.definition_json, dict) else None
+        config_synonyms = getattr(cfg, "KB_STATIC_SYNONYMS", None)
+        merged_synonyms = _merge_synonym_maps(
+            config_synonyms if isinstance(config_synonyms, dict) else None,
+            release_synonyms if isinstance(release_synonyms, dict) else None,
+            db_synonyms,
+            synonyms,
+        )
         query_dense_vector, embedding_degradation = await _resolve_online_query_dense_vector(
             query=query,
             opensearch_gateway=gateway,
@@ -1069,6 +1099,7 @@ async def execute_retrieval(
             "allow_historical": allow_historical,
             "allowed_build_uids": allowed_build_uids,
             "active_policies": active_policies,
+            "synonyms": merged_synonyms,
             "store": index_store,
         }
         if query_dense_vector is not None:

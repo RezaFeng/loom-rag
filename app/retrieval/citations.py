@@ -68,6 +68,31 @@ def _normalize_prov_boxes(page_start: int, prov_boxes: list[dict[str, Any]]) -> 
     ]
 
 
+def _build_preview_url(
+    doc_uid: str,
+    page_start: int | None,
+    prov_boxes: list[dict[str, Any]] | None = None,
+) -> str | None:
+    """根据文档标识与页码构造标准页预览端点路径（缺省回退至第 1 页）。"""
+    clean_uid = doc_uid.strip()
+    if not clean_uid:
+        return None
+
+    resolved_page = 0
+    if isinstance(page_start, int) and page_start >= 1:
+        resolved_page = page_start
+    elif prov_boxes:
+        for box in prov_boxes:
+            if isinstance(box, dict):
+                raw_page = box.get("page_no")
+                if isinstance(raw_page, int) and raw_page >= 1:
+                    resolved_page = raw_page
+                    break
+
+    page_no = resolved_page if resolved_page >= 1 else 1
+    return f"/v1/documents/{clean_uid}/pages/{page_no}/preview"
+
+
 def pack_dual_citations(hits: list[RecallHit], top_k: int = 8) -> dict[str, Any]:
     """将最终候选命中装配为精简 LLM 证据列表与完整旁路溯源元数据。
 
@@ -121,6 +146,7 @@ def pack_dual_citations(hits: list[RecallHit], top_k: int = 8) -> dict[str, Any]
                 "build_uid": chunk.build_uid,
                 "node_id": chunk.node_id,
                 "page_start": chunk.page_start,
+                "preview_url": _build_preview_url(chunk.doc_uid, chunk.page_start, list(chunk.prov_boxes)),
                 "prov_boxes": list(chunk.prov_boxes),
                 "doc_title": chunk.doc_title,
                 "heading_path": chunk.heading_path,
@@ -341,6 +367,7 @@ def validate_and_pack_evidence(
                 "build_uid": chunk.build_uid,
                 "node_id": chunk.node_id,
                 "page_start": chunk.page_start,
+                "preview_url": _build_preview_url(chunk.doc_uid, chunk.page_start, norm_boxes),
                 "prov_boxes": norm_boxes,
                 "doc_title": chunk.doc_title,
                 "heading_path": chunk.heading_path,

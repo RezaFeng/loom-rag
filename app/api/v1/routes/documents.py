@@ -7,7 +7,7 @@
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Path, Query, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import TenantScope, get_db_session, get_tenant_scope
@@ -22,13 +22,16 @@ from app.schemas.document import (
     DocumentDocPackOut,
     DocumentDomOut,
     DocumentSubmitOut,
+    IngestRunCancelOut,
     IngestRunOut,
     OutboxEventListOut,
 )
 from app.services.document_service import (
+    cancel_ingest_run,
     delete_document,
     get_document_detail,
     get_document_dom,
+    get_document_page_preview,
     get_ingest_run,
     list_document_chunks,
     list_outbox_events,
@@ -162,6 +165,40 @@ async def read_docpack_resource(
 
 
 @router.get(
+    "/documents/{doc_uid}/pages/{page_no}/preview",
+    summary="获取文档指定页码预览图（PNG 缓存/光栅化或离线 SVG）",
+)
+async def read_document_page_preview(
+    request: Request,
+    doc_uid: Annotated[str, Path(min_length=1, max_length=36, description="文档全局唯一标识")],
+    page_no: Annotated[int, Path(ge=1, le=100_000, description="目标页码（从 1 开始）")],
+    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> Response:
+    """按租户与知识库隔离范围渲染并返回文档单页预览图，附带 ETag 与 Cache-Control。"""
+    settings: BaseConfig = getattr(request.app.state, "settings", None) or get_config()
+    storage_client = getattr(request.app.state, "rustfs_client", None)
+    preview = await get_document_page_preview(
+        db,
+        tenant_id=scope.tenant_id,
+        kb_id=scope.kb_id,
+        doc_uid=doc_uid,
+        page_no=page_no,
+        storage_client=storage_client,
+        settings=settings,
+    )
+    return Response(
+        content=preview["content"],
+        media_type=preview["media_type"],
+        headers={
+            "Cache-Control": "private, max-age=300",
+            "ETag": f'"{preview["etag"]}"',
+            "X-Preview-Renderer": preview["renderer"],
+        },
+    )
+
+
+@router.get(
     "/documents/{doc_uid}/chunks",
     response_model=ApiResponseOut[DocumentChunkPageOut],
     summary="分页查询文档生效切块列表",
@@ -228,6 +265,26 @@ async def read_ingest_run(
         run_uid=run_uid,
     )
     return api_response(data=run_data)
+
+
+@router.post(
+    "/runs/{run_uid}/cancel",
+    response_model=ApiResponseOut[IngestRunCancelOut],
+    summary="协作取消单次文档入库执行记录",
+)
+async def request_cancel_ingest_run(
+    run_uid: Annotated[str, Path(min_length=1, max_length=36, description="入库执行唯一标识")],
+    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> JSONResponse:
+    """按租户与知识库隔离范围将待执行或运行中的入库任务标记为 CANCELLED，触发窗口边界安全中止。"""
+    cancel_data = await cancel_ingest_run(
+        db,
+        tenant_id=scope.tenant_id,
+        kb_id=scope.kb_id,
+        run_uid=run_uid,
+    )
+    return api_response(data=cancel_data)
 
 
 @router.get(

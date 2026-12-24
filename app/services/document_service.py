@@ -9,7 +9,9 @@ import base64
 import binascii
 import hashlib
 import html
+import inspect
 import json
+from collections.abc import Awaitable, Callable
 from dataclasses import asdict
 from datetime import date
 from pathlib import Path
@@ -38,7 +40,15 @@ from app.core.enums import (
 from app.documents.decoders import DocumentFormat, detect_document_format
 from app.documents.docpack import DocPackRangeReader, build_indexed_zip64_docpack
 from app.documents.precheck import precheck_upload, spec_diff_veto
+from app.documents.preview import (
+    ExternalPngRenderer,
+    extract_page_excerpt_from_tree,
+    is_valid_png,
+    render_page_preview,
+)
+from app.documents.tagging import flatten_five_dim_facets, tag_document_with_llm_skeleton
 from app.documents.window_runner import (
+    RunCancelledError,
     VisionResolvedPage,
     WindowBudgetConfig,
 )
@@ -629,6 +639,16 @@ async def fenced_update_document(
     return (result.rowcount or 0) == 1
 
 
+def build_window_checkpoint_key(run_uid: str, window_idx: int) -> str:
+    """构造单次入库执行的窗口检查点对象存储键。"""
+    return f"checkpoints/{run_uid}/window_{window_idx}.json"
+
+
+def build_page_preview_key(doc_uid: str, doc_version: int, page_no: int) -> str:
+    """构造单页 PNG 预览缓存的对象存储键。"""
+    return f"previews/{doc_uid}/v{doc_version}/page_{page_no}.png"
+
+
 async def execute_claimed_ingest_run(
     session: AsyncSession,
     *,
@@ -644,6 +664,7 @@ async def execute_claimed_ingest_run(
     window_budget: WindowBudgetConfig | None = None,
     settings: BaseConfig | None = None,
     store: HybridChunkIndexStore | None = None,
+    is_cancelled_callback: Callable[[], Awaitable[bool] | bool] | None = None,
 ) -> dict[str, Any] | None:
     """认领文档独占执行权并完整运行入库流水线、切块与归档持久化、蓝绿切换及发件箱派发。
 
@@ -661,9 +682,10 @@ async def execute_claimed_ingest_run(
         window_budget: 可选窗口化解析预算配置。
         settings: 可选应用配置实例。
         store: 可选混合切块索引存储实例。
+        is_cancelled_callback: 可选额外协作取消探测回调（与数据库 CANCELLED 状态取逻辑或）。
 
     Returns:
-        执行成功时返回构建结果摘要字典；若因围栏被其他存活节点占用而无法认领则返回 ``None``。
+        执行成功或协作取消时返回结果摘要字典；若因围栏被其他存活节点占用而无法认领则返回 ``None``。
     """
     cfg = settings or get_config()
     storage = _resolve_storage_client(storage_client, cfg)
@@ -690,6 +712,14 @@ async def execute_claimed_ingest_run(
             storage=storage,
         )
 
+    previous_active_version = 0
+    previous_build_uid: str | None = None
+    previous_lifecycle_status = DocumentLifecycleStatus.INGESTING.value
+    previous_docpack_key: str | None = None
+    doc_version = 1
+    build_uid = ""
+    release_code = ""
+
     try:
         doc = (
             await session.execute(
@@ -712,13 +742,10 @@ async def execute_claimed_ingest_run(
         if doc is None or ingest_run is None:
             return None
 
-        saved_checkpoint = dict(ingest_run.checkpoint_json or {})
-        vision_policy = str(saved_checkpoint.get("vision_policy") or "strict")
-        raw_caller_tags = saved_checkpoint.get("caller_tags")
-        caller_tags = [str(tag) for tag in raw_caller_tags] if isinstance(raw_caller_tags, list) else []
-        raw_precheck_warnings = saved_checkpoint.get("precheck_warnings")
-        precheck_warnings = [dict(item) for item in raw_precheck_warnings if isinstance(item, dict)] if isinstance(raw_precheck_warnings, list) else []
-
+        previous_active_version = int(doc.active_version or 0)
+        previous_build_uid = doc.active_build_uid
+        previous_lifecycle_status = str(doc.lifecycle_status)
+        previous_docpack_key = doc.docpack_object_key
         doc_version = int(ingest_run.doc_version)
         generation = int(ingest_run.generation)
         build_uid = str(ingest_run.build_uid)
@@ -726,6 +753,16 @@ async def execute_claimed_ingest_run(
         effective_date = doc.effective_date
         doc_sha256 = str(doc.doc_sha256)
         raw_object_key = str(doc.raw_object_key)
+
+        if ingest_run.run_status == IngestRunStatus.CANCELLED.value:
+            raise RunCancelledError("入库执行在启动前已被标记为 CANCELLED")
+
+        saved_checkpoint = dict(ingest_run.checkpoint_json or {})
+        vision_policy = str(saved_checkpoint.get("vision_policy") or "strict")
+        raw_caller_tags = saved_checkpoint.get("caller_tags")
+        caller_tags = [str(tag) for tag in raw_caller_tags] if isinstance(raw_caller_tags, list) else []
+        raw_precheck_warnings = saved_checkpoint.get("precheck_warnings")
+        precheck_warnings = [dict(item) for item in raw_precheck_warnings if isinstance(item, dict)] if isinstance(raw_precheck_warnings, list) else []
 
         ingest_run.run_epoch = epoch
         ingest_run.run_status = IngestRunStatus.RUNNING.value
@@ -772,6 +809,70 @@ async def execute_claimed_ingest_run(
             object_key=raw_object_key,
         )
         window_checkpoints: list[dict[str, Any]] = []
+        latest_saved_window_idx: int | None = (
+            int(saved_checkpoint["latest_window_checkpoint_idx"]) if isinstance(saved_checkpoint.get("latest_window_checkpoint_idx"), int) else None
+        )
+
+        async def _save_window_checkpoint(window_idx: int, state_payload: dict[str, Any]) -> None:
+            nonlocal latest_saved_window_idx
+            cp_key = build_window_checkpoint_key(run_uid, window_idx)
+            cp_bytes = json.dumps(state_payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            await storage.put_object(
+                storage.bucket_docpack,
+                cp_key,
+                cp_bytes,
+                content_type="application/json",
+            )
+            latest_saved_window_idx = window_idx
+            current_cp = dict(ingest_run.checkpoint_json or {})
+            current_cp["latest_window_checkpoint_idx"] = window_idx
+            current_cp["latest_window_checkpoint_key"] = cp_key
+            ingest_run.checkpoint_json = current_cp
+
+        async def _load_latest_window_checkpoint() -> dict[str, Any] | None:
+            candidate_idx: int | None = None
+            probe_start = latest_saved_window_idx if latest_saved_window_idx is not None and latest_saved_window_idx >= 0 else 0
+
+            # 从已记录索引或 0 向前探测最新存在的窗口检查点，容忍 S3 写入后 PG 尚未提交的崩溃边界。
+            if await storage.exists(storage.bucket_docpack, build_window_checkpoint_key(run_uid, probe_start)):
+                candidate_idx = probe_start
+                next_idx = probe_start + 1
+                while await storage.exists(storage.bucket_docpack, build_window_checkpoint_key(run_uid, next_idx)):
+                    candidate_idx = next_idx
+                    next_idx += 1
+            elif probe_start > 0:
+                for back_idx in range(probe_start - 1, -1, -1):
+                    if await storage.exists(storage.bucket_docpack, build_window_checkpoint_key(run_uid, back_idx)):
+                        candidate_idx = back_idx
+                        break
+
+            if candidate_idx is None:
+                return None
+
+            raw_cp = await storage.get_object(
+                storage.bucket_docpack,
+                build_window_checkpoint_key(run_uid, candidate_idx),
+            )
+            parsed = json.loads(raw_cp.decode("utf-8"))
+            if isinstance(parsed, dict):
+                return parsed
+            return None
+
+        async def _is_cancelled() -> bool:
+            if is_cancelled_callback is not None:
+                cb_result = is_cancelled_callback()
+                if bool(await cb_result) if inspect.isawaitable(cb_result) else bool(cb_result):
+                    return True
+            current_status = (
+                await session.execute(
+                    select(KbIngestRun.run_status).where(
+                        KbIngestRun.tenant_id == tenant_id,
+                        KbIngestRun.kb_id == kb_id,
+                        KbIngestRun.run_uid == run_uid,
+                    ),
+                )
+            ).scalar_one_or_none()
+            return current_status == IngestRunStatus.CANCELLED.value
 
         async def _vision_resolver(
             page_no: int,
@@ -848,6 +949,9 @@ async def execute_claimed_ingest_run(
             vision_registry=active_vision,
             window_budget=window_budget,
             on_window_checkpoint=_on_window_checkpoint,
+            save_window_checkpoint=_save_window_checkpoint,
+            load_latest_window_checkpoint=_load_latest_window_checkpoint,
+            is_cancelled=_is_cancelled,
         )
         exec_context: dict[str, Any] = {
             "tenant_id": tenant_id,
@@ -859,6 +963,9 @@ async def execute_claimed_ingest_run(
             "vision_policy": vision_policy,
             "on_heartbeat": _on_heartbeat,
             "on_window_checkpoint": _on_window_checkpoint,
+            "save_window_checkpoint": _save_window_checkpoint,
+            "load_latest_window_checkpoint": _load_latest_window_checkpoint,
+            "is_cancelled": _is_cancelled,
         }
         bundle, traces = await execute_pipeline(
             compiled=compiled,
@@ -866,8 +973,31 @@ async def execute_claimed_ingest_run(
             handlers=ingest_handlers,
             context=exec_context,
         )
+        if await _is_cancelled():
+            raise RunCancelledError("入库执行在流水线完成后检测到取消信号，中止蓝绿切换与索引落盘")
         dom: UnifiedDOM = bundle["dom"]
         chunks: list[ChunkRecord] = list(bundle["chunks"])
+        five_dim_headings = [node.title for node in dom.root_nodes if node.title]
+        five_dim_excerpt = chunks[0].raw_text[:800] if chunks else ""
+        five_dim_result = await tag_document_with_llm_skeleton(
+            title=dom.doc_title,
+            headings=five_dim_headings,
+            sample_excerpt=five_dim_excerpt,
+            sections=dom.root_nodes,
+            std_series_key=dom.std_series_key,
+            model_gateway=owned_gateway if (owned_gateway is not None and not cfg.KB_OFFLINE_STRICT) else None,
+        )
+        for dim_name, dim_values in five_dim_result.document_tags.items():
+            existing_dim_values = list(dom.tags.get(dim_name, []))
+            for dim_val in dim_values:
+                if dim_val not in existing_dim_values:
+                    existing_dim_values.append(dim_val)
+            dom.tags[dim_name] = existing_dim_values
+        five_dim_facets = flatten_five_dim_facets(five_dim_result.document_tags)
+        for chunk in chunks:
+            for facet in five_dim_facets:
+                if facet not in chunk.tag_facets:
+                    chunk.tag_facets.append(facet)
         operator_metrics = bundle.get("operator_metrics") if isinstance(bundle.get("operator_metrics"), dict) else {}
         vision_metrics = dict(
             exec_context.get("_vision_metrics") or operator_metrics.get("vision") or operator_metrics.get("vision_metrics") or {},
@@ -1147,6 +1277,56 @@ async def execute_claimed_ingest_run(
         )
 
         await session.commit()
+    except RunCancelledError as exc:
+        await session.rollback()
+        await session.execute(
+            update(KbIngestRun)
+            .where(
+                KbIngestRun.tenant_id == tenant_id,
+                KbIngestRun.kb_id == kb_id,
+                KbIngestRun.run_uid == run_uid,
+            )
+            .values(
+                run_status=IngestRunStatus.CANCELLED.value,
+                current_stage="cancelled",
+                error_code="RUN_CANCELLED",
+                error_detail=str(exc.detail)[:2000],
+            ),
+        )
+        await fenced_update_document(
+            session,
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            doc_uid=doc_uid,
+            expected_epoch=epoch,
+            values={
+                "ingest_status": DocumentIngestStatus.FAILED.value,
+                "heartbeat_time": None,
+            },
+        )
+        await session.commit()
+        logger.info(
+            f"文档入库执行已协作取消（未翻转生效版本）: tenant_id={tenant_id}, kb_id={kb_id}, doc_uid={doc_uid}, run_uid={run_uid}",
+        )
+        return {
+            "http_status": 200,
+            "doc_uid": doc_uid,
+            "run_uid": run_uid,
+            "build_uid": build_uid,
+            "release_code": release_code,
+            "doc_version": doc_version,
+            "active_version": previous_active_version,
+            "active_build_uid": previous_build_uid,
+            "lifecycle_status": previous_lifecycle_status,
+            "ingest_status": DocumentIngestStatus.FAILED.value,
+            "run_status": IngestRunStatus.CANCELLED.value,
+            "cancelled": True,
+            "chunk_count": 0,
+            "warnings": [],
+            "docpack_object_key": previous_docpack_key,
+            "outbox_acked": False,
+            "idempotent_hit": False,
+        }
     except asyncio.CancelledError:
         await session.rollback()
         await fenced_update_document(
@@ -1932,6 +2112,268 @@ async def delete_document(
         "doc_uid": doc.doc_uid,
         "lifecycle_status": doc.lifecycle_status,
         "deleted": True,
+    }
+
+
+async def get_document_page_preview(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    doc_uid: str,
+    page_no: int,
+    storage_client: RustFSClient | None = None,
+    settings: BaseConfig | None = None,
+    external_renderer: ExternalPngRenderer | None = None,
+    enable_cli_renderer: bool = True,
+) -> dict[str, Any]:
+    """按租户隔离范围渲染或读取文档指定页码的预览图（PNG 或 100% 离线 SVG）。
+
+    Args:
+        db: 异步数据库会话。
+        tenant_id: 租户标识。
+        kb_id: 知识库标识。
+        doc_uid: 文档全局唯一标识。
+        page_no: 目标页码（1 基）。
+        storage_client: 可选注入的 RustFS 对象存储客户端。
+        settings: 可选应用配置实例。
+        external_renderer: 可选注入的外部 PNG 渲染适配器。
+        enable_cli_renderer: 是否允许探测并调用本机 ``pdftoppm`` / ``pdfium_cli``。
+
+    Returns:
+        包含 ``content``、``media_type``、``etag``、``renderer`` 与 ``page_no`` 的字典。
+
+    Raises:
+        CustomException: 当 ``page_no < 1``（400）或文档不存在/不属于当前租户（404）时抛出。
+    """
+    if page_no < 1:
+        raise CustomException(
+            status_code=400,
+            detail="page_no 必须大于等于 1",
+            custom_code=40002,
+        )
+
+    doc = (
+        await db.execute(
+            select(KbDocument).where(
+                KbDocument.tenant_id == tenant_id,
+                KbDocument.kb_id == kb_id,
+                KbDocument.doc_uid == doc_uid,
+            ),
+        )
+    ).scalar_one_or_none()
+    if doc is None or doc.lifecycle_status == DocumentLifecycleStatus.DELETED.value:
+        raise CustomException(
+            status_code=404,
+            detail=f"文档不存在: doc_uid={doc_uid}",
+            custom_code=40401,
+        )
+
+    cfg = settings or get_config()
+    storage = _resolve_storage_client(storage_client, cfg)
+    effective_version = int(doc.active_version or doc.latest_version or 1)
+    preview_cache_key = build_page_preview_key(doc.doc_uid, effective_version, page_no)
+
+    cached_png: bytes | None = None
+    cached_source = "rustfs_cache"
+    if await storage.exists(storage.bucket_docpack, preview_cache_key):
+        try:
+            candidate_png = await storage.get_object(storage.bucket_docpack, preview_cache_key)
+            if is_valid_png(candidate_png):
+                cached_png = candidate_png
+        except FileNotFoundError:
+            cached_png = None
+
+    if cached_png is None and doc.docpack_object_key:
+        try:
+            docpack_index = await DocPackRangeReader.read_index(
+                storage,
+                storage.bucket_docpack,
+                doc.docpack_object_key,
+            )
+            for candidate_entry in (f"pages/page_{page_no}.png", f"previews/page_{page_no}.png"):
+                if docpack_index.get(candidate_entry) is not None:
+                    entry_bytes = await DocPackRangeReader.read_entry(
+                        storage,
+                        storage.bucket_docpack,
+                        doc.docpack_object_key,
+                        candidate_entry,
+                        index=docpack_index,
+                    )
+                    if is_valid_png(entry_bytes):
+                        cached_png = entry_bytes
+                        cached_source = "docpack_cache"
+                        break
+        except (FileNotFoundError, KeyError, ValueError):
+            cached_png = None
+
+    excerpt = ""
+    total_pages: int | None = None
+    raw_bytes: bytes | None = None
+
+    if cached_png is None:
+        tree_stmt = select(KbDocTree).where(
+            KbDocTree.tenant_id == tenant_id,
+            KbDocTree.kb_id == kb_id,
+            KbDocTree.doc_uid == doc_uid,
+        )
+        tree_stmt = tree_stmt.where(KbDocTree.build_uid == doc.active_build_uid) if doc.active_build_uid else tree_stmt.order_by(KbDocTree.id.desc()).limit(1)
+        tree = (await db.execute(tree_stmt)).scalar_one_or_none()
+        if tree is not None and isinstance(tree.tree_json, dict):
+            excerpt, total_pages = extract_page_excerpt_from_tree(tree.tree_json, page_no)
+
+        if not excerpt:
+            chunk_stmt = (
+                select(KbDocChunk)
+                .where(
+                    KbDocChunk.tenant_id == tenant_id,
+                    KbDocChunk.kb_id == kb_id,
+                    KbDocChunk.doc_uid == doc_uid,
+                    KbDocChunk.page_no == page_no,
+                )
+                .order_by(KbDocChunk.chunk_index.asc())
+            )
+            if doc.active_build_uid:
+                chunk_stmt = chunk_stmt.where(KbDocChunk.build_uid == doc.active_build_uid)
+            page_chunks = list((await db.execute(chunk_stmt)).scalars().all())
+            if page_chunks:
+                excerpt = "\n".join(str(row.raw_text or row.content_text) for row in page_chunks if (row.raw_text or row.content_text))[:1600]
+
+        if doc.raw_object_key and (doc.mime_type.lower().strip() in {"application/pdf", "image/png"} or external_renderer is not None):
+            try:
+                raw_bytes = await storage.get_object(storage.bucket_raw, doc.raw_object_key)
+            except FileNotFoundError:
+                raw_bytes = None
+
+    rendered = await asyncio.to_thread(
+        render_page_preview,
+        doc_title=doc.title,
+        page_no=page_no,
+        excerpt=excerpt,
+        total_pages=total_pages,
+        cached_png=cached_png,
+        cached_source=cached_source,
+        raw_bytes=raw_bytes,
+        mime_type=doc.mime_type,
+        enable_cli_renderer=enable_cli_renderer,
+        external_renderer=external_renderer,
+    )
+
+    if rendered.media_type == "image/png" and rendered.renderer in {"pdftoppm", "pdfium", "external_renderer"}:
+        try:
+            await storage.put_object(
+                storage.bucket_docpack,
+                preview_cache_key,
+                rendered.content,
+                content_type="image/png",
+            )
+        except OSError:
+            logger.debug(f"缓存页预览 PNG 失败，忽略继续返回: key={preview_cache_key}")
+
+    return {
+        "content": rendered.content,
+        "media_type": rendered.media_type,
+        "etag": rendered.etag,
+        "renderer": rendered.renderer,
+        "page_no": rendered.page_no,
+    }
+
+
+async def cancel_ingest_run(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    run_uid: str,
+) -> dict[str, Any]:
+    """按租户与知识库隔离范围协作取消单次文档入库执行任务。
+
+    Args:
+        db: 异步数据库会话。
+        tenant_id: 租户标识。
+        kb_id: 知识库标识。
+        run_uid: 入库执行唯一标识。
+
+    Returns:
+        取消后的入库执行状态摘要字典。
+
+    Raises:
+        CustomException: 当记录不存在或不属于当前租户（404）、或已处于非取消终态（409）时抛出。
+    """
+    run = (
+        await db.execute(
+            select(KbIngestRun).where(
+                KbIngestRun.tenant_id == tenant_id,
+                KbIngestRun.kb_id == kb_id,
+                KbIngestRun.run_uid == run_uid,
+            ),
+        )
+    ).scalar_one_or_none()
+    if run is None:
+        raise CustomException(
+            status_code=404,
+            detail=f"入库执行记录不存在: run_uid={run_uid}",
+            custom_code=40403,
+        )
+
+    if run.run_status == IngestRunStatus.CANCELLED.value:
+        return {
+            "run_uid": run.run_uid,
+            "tenant_id": run.tenant_id,
+            "kb_id": run.kb_id,
+            "doc_uid": run.doc_uid,
+            "run_status": run.run_status,
+            "current_stage": run.current_stage,
+            "cancelled": True,
+            "already_terminal": True,
+        }
+
+    terminal_non_cancel = {
+        IngestRunStatus.SUCCEEDED.value,
+        IngestRunStatus.DEGRADED.value,
+        IngestRunStatus.FAILED.value,
+    }
+    if run.run_status in terminal_non_cancel:
+        raise CustomException(
+            status_code=409,
+            detail=f"入库执行已处于终态 {run.run_status}，无法取消",
+            custom_code=40921,
+        )
+
+    previous_status = run.run_status
+    run.run_status = IngestRunStatus.CANCELLED.value
+    run.current_stage = "cancelled"
+    run.error_code = "RUN_CANCELLED"
+    run.error_detail = "收到协作取消请求，将在窗口边界安全中止"
+    cp = dict(run.checkpoint_json or {})
+    cp["cancelled_at"] = shanghai_now().isoformat()
+    run.checkpoint_json = cp
+
+    if previous_status == IngestRunStatus.PENDING.value:
+        doc = (
+            await db.execute(
+                select(KbDocument).where(
+                    KbDocument.tenant_id == tenant_id,
+                    KbDocument.kb_id == kb_id,
+                    KbDocument.doc_uid == run.doc_uid,
+                ),
+            )
+        ).scalar_one_or_none()
+        if doc is not None and doc.ingest_status == DocumentIngestStatus.QUEUED.value:
+            doc.ingest_status = DocumentIngestStatus.FAILED.value
+            doc.heartbeat_time = None
+
+    await db.commit()
+    await db.refresh(run)
+    return {
+        "run_uid": run.run_uid,
+        "tenant_id": run.tenant_id,
+        "kb_id": run.kb_id,
+        "doc_uid": run.doc_uid,
+        "run_status": run.run_status,
+        "current_stage": run.current_stage,
+        "cancelled": True,
+        "already_terminal": False,
     }
 
 
