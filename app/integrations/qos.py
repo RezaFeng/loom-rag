@@ -1,0 +1,614 @@
+# -*- coding: utf-8 -*-
+# @Time    : 2026-12-24 16:39:00
+# @Author  : yangyuexiong
+# @File    : qos.py
+"""共享内网算力反压与 QoS 治理模块（加权租约信号量、Min-RTT AIMD 与五舱熔断器）。"""
+
+import time
+import uuid
+from collections import deque
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from typing import Any
+
+from loguru import logger
+
+from app.core.enums import CircuitCompartment, CircuitState, QoSPriority
+
+WEIGHT_VLM_PAGE = 3
+WEIGHT_TEXT_UNIT = 1
+THROTTLE_STATUS_CODES = frozenset(
+    {
+        429,
+        503,
+    },
+)
+
+
+LUA_ACQUIRE_LEASE = """
+local key = KEYS[1]
+local now_ts = tonumber(ARGV[1])
+local ttl_seconds = tonumber(ARGV[2])
+local lease_id = ARGV[3]
+local priority = ARGV[4]
+local weight = tonumber(ARGV[5])
+local total_capacity = tonumber(ARGV[6])
+local reserved_p0 = tonumber(ARGV[7])
+local reserved_p1 = tonumber(ARGV[8])
+local bulk_limit = tonumber(ARGV[9])
+
+redis.call('ZREMRANGEBYSCORE', key, '-inf', now_ts)
+
+local members = redis.call('ZRANGE', key, 0, -1)
+local total_used = 0
+local p0_used = 0
+local p1_used = 0
+local p2_used = 0
+
+for _, member in ipairs(members) do
+    local p, w = string.match(member, '^([^|]+)|(%d+)|')
+    local mw = tonumber(w) or 0
+    total_used = total_used + mw
+    if p == 'p0_online' then
+        p0_used = p0_used + mw
+    elseif p == 'p1_fasttrack' then
+        p1_used = p1_used + mw
+    else
+        p2_used = p2_used + mw
+    end
+end
+
+if total_used + weight > total_capacity then
+    return 0
+end
+
+if priority == 'p1_fasttrack' then
+    local non_p0_cap = math.max(0, total_capacity - reserved_p0)
+    if (p1_used + p2_used + weight) > non_p0_cap then
+        return 0
+    end
+elseif priority == 'p2_bulk' then
+    local non_p0_cap = math.max(0, total_capacity - reserved_p0)
+    local idle_quota = math.max(0, total_capacity - reserved_p0 - reserved_p1)
+    local effective_cap = idle_quota
+    if bulk_limit >= 0 and bulk_limit < effective_cap then
+        effective_cap = bulk_limit
+    end
+    if (p2_used + weight) > effective_cap then
+        return 0
+    end
+    if (p1_used + p2_used + weight) > non_p0_cap then
+        return 0
+    end
+end
+
+local member = priority .. '|' .. tostring(weight) .. '|' .. lease_id
+redis.call('ZADD', key, now_ts + ttl_seconds, member)
+redis.call('EXPIRE', key, math.max(1, math.ceil(ttl_seconds * 2)))
+return 1
+"""
+
+LUA_RELEASE_LEASE = """
+local key = KEYS[1]
+local member = ARGV[1]
+return redis.call('ZREM', key, member)
+"""
+
+
+@dataclass(frozen=True, slots=True)
+class LeaseToken:
+    """已签发的加权算力租约凭证。"""
+
+    lease_id: str
+    priority: QoSPriority
+    weight: int
+    member: str
+    expires_at: float
+
+
+class WeightedLeaseSemaphore:
+    """基于 Redis Lua ZSET 与内存回退模式的三级优先级加权租约信号量。"""
+
+    def __init__(
+        self,
+        total_capacity: int = 32,
+        reserved_p0: int = 8,
+        reserved_p1: int = 8,
+        lease_ttl_seconds: float = 60.0,
+        redis_client: Any | None = None,
+        redis_key: str = "loom_rag:qos:leases",
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        """初始化容量水位、租约过期时间与可选的异步 Redis 客户端。"""
+        if total_capacity < 1:
+            raise ValueError("total_capacity 必须大于等于 1")
+        if reserved_p0 < 0 or reserved_p1 < 0:
+            raise ValueError("reserved_p0 与 reserved_p1 不能为负数")
+        if reserved_p0 + reserved_p1 > total_capacity:
+            raise ValueError("reserved_p0 + reserved_p1 不能超过 total_capacity")
+
+        self.total_capacity = int(total_capacity)
+        self.reserved_p0 = int(reserved_p0)
+        self.reserved_p1 = int(reserved_p1)
+        self.lease_ttl_seconds = max(1.0, float(lease_ttl_seconds))
+        self._redis = redis_client
+        self.redis_key = redis_key
+        self._clock = clock
+        self._memory_leases: dict[str, tuple[QoSPriority, int, float]] = {}
+
+    @property
+    def idle_quota(self) -> int:
+        """返回可供 P2_BULK 离线任务使用的基础空闲配额。"""
+        return max(0, self.total_capacity - self.reserved_p0 - self.reserved_p1)
+
+    @staticmethod
+    def _coerce_priority(priority: QoSPriority | str) -> QoSPriority:
+        """将优先级字符串或枚举统一转换为 QoSPriority。"""
+        if isinstance(priority, QoSPriority):
+            return priority
+        return QoSPriority(str(priority).strip().lower())
+
+    def _evict_expired_memory(self, now_ts: float) -> int:
+        """驱逐内存模式中已过期的死租约并返回驱逐数量。"""
+        expired_members = [member for member, (_, _, expires_at) in self._memory_leases.items() if expires_at <= now_ts]
+        for member in expired_members:
+            self._memory_leases.pop(member, None)
+        return len(expired_members)
+
+    def _memory_usage(self, now_ts: float) -> tuple[int, int, int, int]:
+        """统计内存模式下的各优先级已占权重。"""
+        self._evict_expired_memory(now_ts)
+        total_used = 0
+        p0_used = 0
+        p1_used = 0
+        p2_used = 0
+        for priority, weight, _ in self._memory_leases.values():
+            total_used += weight
+            if priority == QoSPriority.P0_ONLINE:
+                p0_used += weight
+            elif priority == QoSPriority.P1_FASTTRACK:
+                p1_used += weight
+            else:
+                p2_used += weight
+        return total_used, p0_used, p1_used, p2_used
+
+    def _can_acquire(
+        self,
+        priority: QoSPriority,
+        weight: int,
+        total_used: int,
+        p1_used: int,
+        p2_used: int,
+        bulk_limit: int | None,
+    ) -> bool:
+        """校验目标优先级和权重在当前水位下是否允许获取租约。"""
+        if total_used + weight > self.total_capacity:
+            return False
+        if priority == QoSPriority.P0_ONLINE:
+            return True
+
+        non_p0_cap = max(0, self.total_capacity - self.reserved_p0)
+        if priority == QoSPriority.P1_FASTTRACK:
+            return (p1_used + p2_used + weight) <= non_p0_cap
+
+        effective_bulk_cap = self.idle_quota if bulk_limit is None else min(self.idle_quota, max(0, int(bulk_limit)))
+        return (p2_used + weight) <= effective_bulk_cap and (p1_used + p2_used + weight) <= non_p0_cap
+
+    async def acquire(
+        self,
+        priority: QoSPriority | str,
+        weight: int = WEIGHT_TEXT_UNIT,
+        lease_id: str | None = None,
+        ttl_seconds: float | None = None,
+        bulk_limit: int | None = None,
+    ) -> LeaseToken | None:
+        """按优先级和权重申请租约，超额时返回 None。"""
+        if weight < 1:
+            raise ValueError("weight 必须大于等于 1")
+
+        tier = self._coerce_priority(priority)
+        ttl = self.lease_ttl_seconds if ttl_seconds is None else max(0.1, float(ttl_seconds))
+        token_id = lease_id or uuid.uuid4().hex
+        now_ts = float(self._clock())
+        member = f"{tier.value}|{weight}|{token_id}"
+
+        if self._redis is not None:
+            effective_bulk_arg = -1 if bulk_limit is None else max(0, int(bulk_limit))
+            granted = await self._redis.eval(
+                LUA_ACQUIRE_LEASE,
+                1,
+                self.redis_key,
+                now_ts,
+                ttl,
+                token_id,
+                tier.value,
+                weight,
+                self.total_capacity,
+                self.reserved_p0,
+                self.reserved_p1,
+                effective_bulk_arg,
+            )
+            if int(granted) != 1:
+                return None
+            return LeaseToken(
+                lease_id=token_id,
+                priority=tier,
+                weight=weight,
+                member=member,
+                expires_at=now_ts + ttl,
+            )
+
+        total_used, _, p1_used, p2_used = self._memory_usage(now_ts)
+        if not self._can_acquire(
+            priority=tier,
+            weight=weight,
+            total_used=total_used,
+            p1_used=p1_used,
+            p2_used=p2_used,
+            bulk_limit=bulk_limit,
+        ):
+            return None
+
+        expires_at = now_ts + ttl
+        self._memory_leases[member] = (tier, weight, expires_at)
+        return LeaseToken(
+            lease_id=token_id,
+            priority=tier,
+            weight=weight,
+            member=member,
+            expires_at=expires_at,
+        )
+
+    async def release(self, token: LeaseToken | str) -> bool:
+        """主动释放已持有的加权租约。"""
+        member = token.member if isinstance(token, LeaseToken) else str(token)
+        if self._redis is not None:
+            removed = await self._redis.eval(LUA_RELEASE_LEASE, 1, self.redis_key, member)
+            return int(removed) > 0
+        return self._memory_leases.pop(member, None) is not None
+
+    @asynccontextmanager
+    async def lease(
+        self,
+        priority: QoSPriority | str,
+        weight: int = WEIGHT_TEXT_UNIT,
+        ttl_seconds: float | None = None,
+        bulk_limit: int | None = None,
+    ) -> AsyncIterator[LeaseToken | None]:
+        """以异步上下文方式申请并在退出时自动释放租约。"""
+        token = await self.acquire(
+            priority=priority,
+            weight=weight,
+            ttl_seconds=ttl_seconds,
+            bulk_limit=bulk_limit,
+        )
+        try:
+            yield token
+        finally:
+            if token is not None:
+                await self.release(token)
+
+    def snapshot(self) -> dict[str, Any]:
+        """返回当前信号量配置与内存水位指标快照。"""
+        now_ts = float(self._clock())
+        total_used, p0_used, p1_used, p2_used = self._memory_usage(now_ts)
+        return {
+            "backend": "redis" if self._redis is not None else "memory",
+            "total_capacity": self.total_capacity,
+            "reserved_p0": self.reserved_p0,
+            "reserved_p1": self.reserved_p1,
+            "idle_quota": self.idle_quota,
+            "total_used": total_used,
+            "p0_used": p0_used,
+            "p1_used": p1_used,
+            "p2_used": p2_used,
+            "active_leases": len(self._memory_leases),
+        }
+
+
+class WindowedMinRttAimd:
+    """滑动窗口 Min-RTT 延迟膨胀监测与离线并发 AIMD 退避控制器。"""
+
+    def __init__(
+        self,
+        initial_window: int = 16,
+        min_window: int = 1,
+        max_window: int = 32,
+        inflation_factor: float = 2.5,
+        ewma_alpha: float = 0.25,
+        multiplicative_decrease: float = 0.5,
+        additive_increase: int = 1,
+        throttle_lock_seconds: float = 3.0,
+        max_cooldown_seconds: float = 60.0,
+        sample_window_size: int = 64,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        """初始化滑动窗口 RTT 追踪与指数退避参数。"""
+        self.min_window = max(1, int(min_window))
+        self.max_window = max(self.min_window, int(max_window))
+        self.current_window = max(self.min_window, min(self.max_window, int(initial_window)))
+        self.inflation_factor = max(1.1, float(inflation_factor))
+        self.ewma_alpha = min(1.0, max(0.01, float(ewma_alpha)))
+        self.multiplicative_decrease = min(0.95, max(0.1, float(multiplicative_decrease)))
+        self.additive_increase = max(1, int(additive_increase))
+        self.throttle_lock_seconds = max(0.1, float(throttle_lock_seconds))
+        self.max_cooldown_seconds = max(self.throttle_lock_seconds, float(max_cooldown_seconds))
+        self._samples: deque[float] = deque(maxlen=max(1, int(sample_window_size)))
+        self._clock = clock
+        self.base_rtt: float | None = None
+        self.ewma_rtt: float | None = None
+        self._backoff_level: int = 0
+        self._cooldown_until: float = 0.0
+        self._throttle_lock_until: float = 0.0
+
+    def is_in_cooldown(self) -> bool:
+        """判断离线批量通道当前是否处于 429/503 冷却退避期。"""
+        return float(self._clock()) < self._cooldown_until
+
+    def effective_bulk_limit(self) -> int:
+        """返回当前允许 P2_BULK 使用的动态并发窗口上限。"""
+        if self.is_in_cooldown():
+            return 0
+        return self.current_window
+
+    def record_success(self, rtt_seconds: float) -> int:
+        """记录一次成功请求延迟并按 Min-RTT AIMD 规则调节离线并发窗口。"""
+        sample = max(0.0001, float(rtt_seconds))
+        self._samples.append(sample)
+        self.base_rtt = min(self._samples)
+        if self.ewma_rtt is None:
+            self.ewma_rtt = sample
+        else:
+            self.ewma_rtt = self.ewma_alpha * sample + (1.0 - self.ewma_alpha) * self.ewma_rtt
+
+        if not self.is_in_cooldown():
+            self._backoff_level = 0
+
+        if self.base_rtt > 0 and self.ewma_rtt > self.inflation_factor * self.base_rtt:
+            shrunk = int(self.current_window * self.multiplicative_decrease)
+            self.current_window = max(self.min_window, shrunk)
+        elif not self.is_in_cooldown():
+            self.current_window = min(self.max_window, self.current_window + self.additive_increase)
+        return self.current_window
+
+    def record_throttle(self, status_code: int = 429) -> float:
+        """记录 429/503 限流事件，在 3 秒节流锁保护下触发指数退避冷却。"""
+        now_ts = float(self._clock())
+        if now_ts < self._throttle_lock_until:
+            return max(0.0, self._cooldown_until - now_ts)
+
+        self._backoff_level += 1
+        cooldown = min(
+            self.max_cooldown_seconds,
+            self.throttle_lock_seconds * (2 ** (self._backoff_level - 1)),
+        )
+        self._throttle_lock_until = now_ts + self.throttle_lock_seconds
+        self._cooldown_until = now_ts + cooldown
+        self.current_window = max(self.min_window, int(self.current_window * self.multiplicative_decrease))
+        logger.warning(
+            f"触发模型池限流退避: status_code={status_code}, backoff_level={self._backoff_level}, cooldown={cooldown:.1f}s, window={self.current_window}",
+        )
+        return cooldown
+
+    def snapshot(self) -> dict[str, Any]:
+        """返回当前 RTT 与 AIMD 窗口观测快照。"""
+        now_ts = float(self._clock())
+        return {
+            "current_window": self.current_window,
+            "effective_bulk_limit": self.effective_bulk_limit(),
+            "min_window": self.min_window,
+            "max_window": self.max_window,
+            "inflation_factor": self.inflation_factor,
+            "base_rtt_seconds": round(self.base_rtt, 6) if self.base_rtt is not None else None,
+            "ewma_rtt_seconds": round(self.ewma_rtt, 6) if self.ewma_rtt is not None else None,
+            "in_cooldown": now_ts < self._cooldown_until,
+            "cooldown_remaining_seconds": round(max(0.0, self._cooldown_until - now_ts), 3),
+            "backoff_level": self._backoff_level,
+        }
+
+
+@dataclass(slots=True)
+class _CompartmentBucket:
+    """单舱熔断内部状态容器。"""
+
+    state: CircuitState = CircuitState.CLOSED
+    failure_count: int = 0
+    opened_at: float | None = None
+    half_open_in_flight: bool = False
+
+
+class CompartmentCircuitBreaker:
+    """五舱独立熔断器（VISION / LLM_TAGGING / EMBEDDING / RERANKER / OPENSEARCH）。"""
+
+    def __init__(
+        self,
+        failure_threshold: int = 5,
+        recovery_timeout_seconds: float = 30.0,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        """初始化五舱熔断阈值与半开恢复冷却时间。"""
+        self.failure_threshold = max(1, int(failure_threshold))
+        self.recovery_timeout_seconds = max(0.1, float(recovery_timeout_seconds))
+        self._clock = clock
+        self._buckets: dict[CircuitCompartment, _CompartmentBucket] = {compartment: _CompartmentBucket() for compartment in CircuitCompartment}
+
+    @staticmethod
+    def _coerce_compartment(compartment: CircuitCompartment | str) -> CircuitCompartment:
+        """将舱位字符串或枚举统一转换为 CircuitCompartment。"""
+        if isinstance(compartment, CircuitCompartment):
+            return compartment
+        return CircuitCompartment(str(compartment).strip().lower())
+
+    def _refresh_state(self, bucket: _CompartmentBucket) -> CircuitState:
+        """在冷却时间到期后将 OPEN 状态自动推进至 HALF_OPEN。"""
+        if bucket.state == CircuitState.OPEN and bucket.opened_at is not None:
+            if (float(self._clock()) - bucket.opened_at) >= self.recovery_timeout_seconds:
+                bucket.state = CircuitState.HALF_OPEN
+                bucket.half_open_in_flight = False
+        return bucket.state
+
+    def get_state(self, compartment: CircuitCompartment | str) -> CircuitState:
+        """查询指定隔离舱当前的熔断状态。"""
+        bucket = self._buckets[self._coerce_compartment(compartment)]
+        return self._refresh_state(bucket)
+
+    def allow_request(self, compartment: CircuitCompartment | str) -> bool:
+        """判断指定隔离舱当前是否放行请求。"""
+        bucket = self._buckets[self._coerce_compartment(compartment)]
+        state = self._refresh_state(bucket)
+        if state == CircuitState.CLOSED:
+            return True
+        if state == CircuitState.HALF_OPEN and not bucket.half_open_in_flight:
+            bucket.half_open_in_flight = True
+            return True
+        return False
+
+    def record_success(self, compartment: CircuitCompartment | str) -> CircuitState:
+        """记录指定隔离舱成功调用，并在半开探测通过后恢复 CLOSED。"""
+        bucket = self._buckets[self._coerce_compartment(compartment)]
+        bucket.state = CircuitState.CLOSED
+        bucket.failure_count = 0
+        bucket.opened_at = None
+        bucket.half_open_in_flight = False
+        return bucket.state
+
+    def record_failure(self, compartment: CircuitCompartment | str) -> CircuitState:
+        """记录指定隔离舱失败调用，达到阈值或半开失败时切换为 OPEN。"""
+        key = self._coerce_compartment(compartment)
+        bucket = self._buckets[key]
+        state = self._refresh_state(bucket)
+        now_ts = float(self._clock())
+
+        if state == CircuitState.HALF_OPEN:
+            bucket.state = CircuitState.OPEN
+            bucket.opened_at = now_ts
+            bucket.half_open_in_flight = False
+            bucket.failure_count += 1
+            logger.warning(f"隔离舱半开探测失败，重新熔断: compartment={key.value}")
+            return bucket.state
+
+        bucket.failure_count += 1
+        if bucket.failure_count >= self.failure_threshold:
+            bucket.state = CircuitState.OPEN
+            bucket.opened_at = now_ts
+            bucket.half_open_in_flight = False
+            logger.warning(f"隔离舱触发熔断: compartment={key.value}, failures={bucket.failure_count}")
+        return bucket.state
+
+    def snapshot(self) -> dict[str, dict[str, Any]]:
+        """返回五舱独立熔断状态的 JSON 可序列化快照。"""
+        result: dict[str, dict[str, Any]] = {}
+        for compartment, bucket in self._buckets.items():
+            state = self._refresh_state(bucket)
+            result[compartment.value] = {
+                "state": state.value,
+                "failure_count": bucket.failure_count,
+                "failure_threshold": self.failure_threshold,
+                "recovery_timeout_seconds": self.recovery_timeout_seconds,
+            }
+        return result
+
+
+class QoSGovernor:
+    """整合加权租约信号量、Min-RTT AIMD 与五舱熔断器的统一 QoS 治理门面。"""
+
+    def __init__(
+        self,
+        semaphore: WeightedLeaseSemaphore,
+        aimd: WindowedMinRttAimd,
+        circuit_breaker: CompartmentCircuitBreaker,
+    ) -> None:
+        """装配三大反压与熔断组件。"""
+        self.semaphore = semaphore
+        self.aimd = aimd
+        self.circuit_breaker = circuit_breaker
+
+    @classmethod
+    def from_settings(
+        cls,
+        settings: Any,
+        redis_client: Any | None = None,
+        clock: Callable[[], float] | None = None,
+    ) -> "QoSGovernor":
+        """根据应用配置构造 QoSGovernor 实例。"""
+        total_capacity = int(getattr(settings, "QOS_TOTAL_WEIGHT_CAPACITY", 32))
+        reserved_p0 = int(getattr(settings, "QOS_RESERVED_P0_WEIGHT", 8))
+        reserved_p1 = int(getattr(settings, "QOS_RESERVED_P1_WEIGHT", 8))
+        lease_ttl = float(getattr(settings, "QOS_LEASE_TTL_SECONDS", 60))
+        inflation_factor = float(getattr(settings, "QOS_RTT_INFLATION_FACTOR", 2.5))
+        failure_threshold = int(getattr(settings, "QOS_CIRCUIT_FAILURE_THRESHOLD", 5))
+        recovery_seconds = float(getattr(settings, "QOS_CIRCUIT_RECOVERY_SECONDS", 30.0))
+
+        idle_quota = max(1, total_capacity - reserved_p0 - reserved_p1)
+        semaphore = WeightedLeaseSemaphore(
+            total_capacity=total_capacity,
+            reserved_p0=reserved_p0,
+            reserved_p1=reserved_p1,
+            lease_ttl_seconds=lease_ttl,
+            redis_client=redis_client,
+            clock=clock or time.time,
+        )
+        aimd = WindowedMinRttAimd(
+            initial_window=idle_quota,
+            min_window=1,
+            max_window=idle_quota,
+            inflation_factor=inflation_factor,
+            clock=clock or time.monotonic,
+        )
+        circuit_breaker = CompartmentCircuitBreaker(
+            failure_threshold=failure_threshold,
+            recovery_timeout_seconds=recovery_seconds,
+            clock=clock or time.monotonic,
+        )
+        return cls(
+            semaphore=semaphore,
+            aimd=aimd,
+            circuit_breaker=circuit_breaker,
+        )
+
+    async def acquire(
+        self,
+        compartment: CircuitCompartment | str,
+        priority: QoSPriority | str,
+        weight: int = WEIGHT_TEXT_UNIT,
+        lease_id: str | None = None,
+        ttl_seconds: float | None = None,
+    ) -> LeaseToken | None:
+        """先校验目标舱位熔断态，再按优先级申请加权租约（P0_ONLINE 无视离线退避）。"""
+        if not self.circuit_breaker.allow_request(compartment):
+            return None
+
+        tier = priority if isinstance(priority, QoSPriority) else QoSPriority(str(priority).strip().lower())
+        bulk_limit = self.aimd.effective_bulk_limit() if tier == QoSPriority.P2_BULK else None
+        return await self.semaphore.acquire(
+            priority=tier,
+            weight=weight,
+            lease_id=lease_id,
+            ttl_seconds=ttl_seconds,
+            bulk_limit=bulk_limit,
+        )
+
+    async def release(self, token: LeaseToken | str) -> bool:
+        """释放由本治理器签发的算力租约。"""
+        return await self.semaphore.release(token)
+
+    def record_success(self, compartment: CircuitCompartment | str, rtt_seconds: float | None = None) -> None:
+        """记录成功调用并更新熔断状态与 RTT AIMD 窗口。"""
+        self.circuit_breaker.record_success(compartment)
+        if rtt_seconds is not None:
+            self.aimd.record_success(rtt_seconds)
+
+    def record_failure(self, compartment: CircuitCompartment | str, status_code: int | None = None) -> None:
+        """记录失败调用；遇 429/503 时联动触发全局离线退避冷却。"""
+        self.circuit_breaker.record_failure(compartment)
+        if status_code in THROTTLE_STATUS_CODES:
+            self.aimd.record_throttle(status_code=status_code)
+
+    def snapshot_metrics(self) -> dict[str, Any]:
+        """输出可供管理端点与监控台消费的 JSON 可序列化指标快照。"""
+        return {
+            "semaphore": self.semaphore.snapshot(),
+            "aimd": self.aimd.snapshot(),
+            "circuits": self.circuit_breaker.snapshot(),
+        }

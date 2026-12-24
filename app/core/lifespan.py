@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-# @Time    : 2026-12-24 16:06:00
+# @Time    : 2026-12-24 16:45:00
 # @Author  : yangyuexiong
 # @File    : lifespan.py
 """应用启动与关闭生命周期管理。"""
@@ -8,16 +8,24 @@ import datetime
 import os
 import platform
 import threading
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
+from typing import Any
 
 from fastapi import FastAPI
 from loguru import logger
 
 from app.core.config import BaseConfig, get_config, normalize_env
-from app.core.enums import Environment
+from app.core.enums import Environment, ServiceStatus
+from app.core.executor import init_sync_executor, run_in_sync_executor, shutdown_sync_executor
 from app.db.redis_client import close_redis_connection_pool, create_redis_connection_pool
 from app.db.session import close_db, init_db
+from app.integrations.model_gateway import ModelGatewayClient
+from app.integrations.opensearch import OpenSearchGateway
+from app.integrations.qos import QoSGovernor
+from app.integrations.storage import RustFSClient
+from app.schemas.system import ComponentHealthOut
 
 project_config = get_config()
 
@@ -32,24 +40,26 @@ def _log_startup_info(config: BaseConfig) -> None:
     logger.info(f"进程 PID: {os.getpid()} / 父进程 PPID: {os.getppid()} / 线程 ID: {threading.get_ident()}")
 
 
+def _init_executor(config: BaseConfig) -> ThreadPoolExecutor:
+    """初始化全局有界同步线程池。"""
+    executor = init_sync_executor(config.EXECUTOR_SYNC_MAX_WORKERS)
+    logger.info(f">>> 同步线程池初始化完成: max_workers={config.EXECUTOR_SYNC_MAX_WORKERS}")
+    return executor
+
+
+async def _shutdown_executor(app: FastAPI) -> None:
+    """关闭全局有界同步线程池并清理应用状态引用。"""
+    try:
+        shutdown_sync_executor(wait=True)
+    except Exception:
+        logger.exception(">>> 同步线程池关闭失败")
+    finally:
+        app.state.sync_executor = None
+
+
 async def _init_db() -> None:
     """初始化数据库连接池并核对映射结构。"""
     await init_db()
-
-
-async def _init_redis() -> None:
-    """初始化 Redis 连接池并校验连通性。"""
-    pool = await create_redis_connection_pool()
-    await pool.ping()
-    logger.info(">>> Redis 连接池初始化完成")
-
-
-async def _shutdown_redis() -> None:
-    """关闭 Redis 连接池并记录异常。"""
-    try:
-        await close_redis_connection_pool()
-    except Exception:
-        logger.exception(">>> Redis 连接池关闭失败")
 
 
 async def _shutdown_db() -> None:
@@ -60,8 +70,148 @@ async def _shutdown_db() -> None:
         logger.exception(">>> 数据库连接池关闭失败")
 
 
+async def _init_redis() -> Any:
+    """初始化 Redis 连接池并校验连通性。"""
+    pool = await create_redis_connection_pool()
+    await pool.ping()
+    logger.info(">>> Redis 连接池初始化完成")
+    return pool
+
+
+async def _shutdown_redis(app: FastAPI | None = None) -> None:
+    """关闭 Redis 连接池并记录异常。"""
+    try:
+        await close_redis_connection_pool()
+    except Exception:
+        logger.exception(">>> Redis 连接池关闭失败")
+    finally:
+        if app is not None:
+            app.state.redis_client = None
+
+
+async def _init_opensearch(config: BaseConfig) -> OpenSearchGateway:
+    """初始化 OpenSearch 异步网关并探测集群连通性。"""
+    gateway = OpenSearchGateway.from_settings(config)
+    if not await gateway.ping():
+        await gateway.close()
+        raise RuntimeError("OpenSearch 集群连通性探测失败")
+    logger.info(">>> OpenSearch 客户端初始化完成")
+    return gateway
+
+
+async def _shutdown_opensearch(app: FastAPI) -> None:
+    """关闭 OpenSearch 客户端连接池。"""
+    gateway: OpenSearchGateway | None = getattr(app.state, "opensearch_gateway", None)
+    app.state.opensearch_gateway = None
+    if gateway is None:
+        return
+    try:
+        await gateway.close()
+    except Exception:
+        logger.exception(">>> OpenSearch 客户端关闭失败")
+
+
+async def _init_rustfs(config: BaseConfig) -> RustFSClient:
+    """初始化 RustFS 对象存储客户端并探测服务连通性。"""
+    client = RustFSClient.from_settings(config, sync_runner=run_in_sync_executor)
+    if not await client.ping():
+        await client.close()
+        raise RuntimeError("RustFS 对象存储连通性探测失败")
+    logger.info(">>> RustFS 客户端初始化完成")
+    return client
+
+
+async def _shutdown_rustfs(app: FastAPI) -> None:
+    """关闭 RustFS 客户端连接池。"""
+    client: RustFSClient | None = getattr(app.state, "rustfs_client", None)
+    app.state.rustfs_client = None
+    if client is None:
+        return
+    try:
+        await client.close()
+    except Exception:
+        logger.exception(">>> RustFS 客户端关闭失败")
+
+
+def _init_model_gateway(config: BaseConfig) -> ModelGatewayClient:
+    """初始化共享模型网关 HTTP 客户端。"""
+    client = ModelGatewayClient.from_settings(config)
+    logger.info(">>> 模型网关客户端初始化完成")
+    return client
+
+
+async def _shutdown_model_gateway(app: FastAPI) -> None:
+    """关闭共享模型网关 HTTP 连接池并清理 QoS 治理器引用。"""
+    client: ModelGatewayClient | None = getattr(app.state, "model_gateway", None)
+    app.state.model_gateway = None
+    app.state.qos_governor = None
+    if client is None:
+        return
+    try:
+        await client.close()
+    except Exception:
+        logger.exception(">>> 模型网关客户端关闭失败")
+
+
+def _init_qos_governor(config: BaseConfig, redis_client: Any | None) -> QoSGovernor:
+    """初始化全局 QoS 反压与熔断治理器。"""
+    governor = QoSGovernor.from_settings(config, redis_client=redis_client)
+    logger.info(">>> QoS 治理器初始化完成")
+    return governor
+
+
+def _build_component_health(config: BaseConfig) -> dict[str, ComponentHealthOut]:
+    """根据已成功启动的资源状态组装组件健康摘要。"""
+    return {
+        "executor": ComponentHealthOut(
+            status=ServiceStatus.OK,
+            enabled=True,
+            detail=f"max_workers={config.EXECUTOR_SYNC_MAX_WORKERS}",
+        ),
+        "database": ComponentHealthOut(
+            status=ServiceStatus.OK,
+            enabled=True,
+            detail=f"backend={config.DB_BACKEND}",
+        ),
+        "redis": ComponentHealthOut(
+            status=ServiceStatus.OK,
+            enabled=config.REDIS_ENABLED,
+            detail="连接正常" if config.REDIS_ENABLED else "未启用",
+        ),
+        "opensearch": ComponentHealthOut(
+            status=ServiceStatus.OK,
+            enabled=config.OPENSEARCH_ENABLED,
+            detail="连接正常" if config.OPENSEARCH_ENABLED else "未启用",
+        ),
+        "rustfs": ComponentHealthOut(
+            status=ServiceStatus.OK,
+            enabled=config.RUSTFS_ENABLED,
+            detail="连接正常" if config.RUSTFS_ENABLED else "未启用",
+        ),
+        "model_gateway": ComponentHealthOut(
+            status=ServiceStatus.OK,
+            enabled=bool(config.MODEL_GATEWAY_BASE_URL),
+            detail="连接池就绪" if config.MODEL_GATEWAY_BASE_URL else "未配置网关地址",
+        ),
+        "qos_governor": ComponentHealthOut(
+            status=ServiceStatus.OK,
+            enabled=True,
+            detail="redis" if config.REDIS_ENABLED else "memory",
+        ),
+    }
+
+
+async def _run_cleanups_reverse(cleanups: list[Callable[[], Awaitable[None]]]) -> None:
+    """按初始化逆序执行全部资源回收回调。"""
+    for cleanup in reversed(cleanups):
+        try:
+            await cleanup()
+        except Exception:
+            logger.exception(">>> 生命周期资源逆序回收异常")
+
+
 async def startup_event(app: FastAPI) -> None:
-    """执行应用启动校验与外部资源初始化，失败时回收已获取资源。"""
+    """执行应用启动校验与外部资源初始化，失败时按逆序回收已初始化资源。"""
     config: BaseConfig = getattr(app.state, "settings", None) or project_config
     _log_startup_info(config)
 
@@ -73,24 +223,67 @@ async def startup_event(app: FastAPI) -> None:
     if (config.ENV_NAME in protected_envs or runtime_env in protected_envs) and len(config.SECRET_KEY.strip()) < 32:
         raise RuntimeError("生产和预发布环境必须配置至少 32 字符的 SECRET_KEY")
 
+    app.state.project_config = config.model_dump()
+    app.state.sync_executor = None
+    app.state.redis_client = None
+    app.state.opensearch_gateway = None
+    app.state.rustfs_client = None
+    app.state.model_gateway = None
+    app.state.qos_governor = None
+    app.state.component_health = {}
+
+    cleanups: list[Callable[[], Awaitable[None]]] = []
     try:
-        app.state.project_config = config.model_dump()
+        # 1. 有界同步线程池
+        cleanups.append(lambda: _shutdown_executor(app))
+        app.state.sync_executor = _init_executor(config)
+
+        # 2. 异步数据库连接池
+        cleanups.append(_shutdown_db)
         await _init_db()
+
+        # 3. 可选 Redis 连接池
+        redis_client: Any | None = None
         if config.REDIS_ENABLED:
-            await _init_redis()
+            cleanups.append(lambda: _shutdown_redis(app))
+            redis_client = await _init_redis()
+            app.state.redis_client = redis_client
+
+        # 4. 可选 OpenSearch 客户端
+        if config.OPENSEARCH_ENABLED:
+            cleanups.append(lambda: _shutdown_opensearch(app))
+            app.state.opensearch_gateway = await _init_opensearch(config)
+
+        # 5. 可选 RustFS 对象存储客户端
+        if config.RUSTFS_ENABLED:
+            cleanups.append(lambda: _shutdown_rustfs(app))
+            app.state.rustfs_client = await _init_rustfs(config)
+
+        # 6. 共享模型网关与 QoS 治理器
+        cleanups.append(lambda: _shutdown_model_gateway(app))
+        app.state.model_gateway = _init_model_gateway(config)
+        app.state.qos_governor = _init_qos_governor(config, redis_client)
+
+        app.state.component_health = _build_component_health(config)
     except Exception:
-        logger.exception("应用启动失败，开始回收已初始化资源")
-        await _shutdown_redis()
-        await _shutdown_db()
+        logger.exception("应用启动失败，开始按逆序回收已初始化资源")
+        await _run_cleanups_reverse(cleanups)
         raise
 
 
 async def shutdown_event(app: FastAPI) -> None:
-    """执行应用关闭资源清理。"""
-    del app
+    """按启动逆序执行应用关闭资源清理。"""
     logger.info(">>> shutdown")
-    await _shutdown_redis()
-    await _shutdown_db()
+    await _run_cleanups_reverse(
+        [
+            lambda: _shutdown_executor(app),
+            _shutdown_db,
+            lambda: _shutdown_redis(app),
+            lambda: _shutdown_opensearch(app),
+            lambda: _shutdown_rustfs(app),
+            lambda: _shutdown_model_gateway(app),
+        ],
+    )
 
 
 @asynccontextmanager

@@ -1,19 +1,19 @@
 # -*- coding: utf-8 -*-
-# @Time    : 2026-12-24 16:08:00
+# @Time    : 2026-12-24 16:45:00
 # @Author  : yangyuexiong
 # @File    : main.py
-"""FastAPI 应用工厂与路由/中间件装配入口。"""
+"""FastAPI 应用工厂与路由/中间件/控制台静态托管装配入口。"""
 
 from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.openapi.docs import get_swagger_ui_html
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.api import api_router
-from app.core.config import BaseConfig, get_config
+from app.core.config import BASE_DIR, BaseConfig, get_config
 from app.core.custom_exception import CustomException
 from app.core.enums import ServiceStatus
 from app.core.exception_handlers import register_exception_handlers
@@ -22,8 +22,50 @@ from app.core.middleware import RequestContextMiddleware
 from app.core.response import api_response
 
 
+def _resolve_console_dist_dir(config: BaseConfig) -> Path:
+    """解析控制台前端产物目录的绝对路径。"""
+    raw_dir = Path(config.KB_CONSOLE_DIST_DIR).expanduser()
+    if not raw_dir.is_absolute():
+        raw_dir = BASE_DIR / raw_dir
+    return raw_dir.resolve()
+
+
+def _mount_console_spa(application: FastAPI, config: BaseConfig) -> None:
+    """按配置在 /console 路径下挂载内置调试控制台及限定范围的 SPA 深链回退。"""
+    if not config.KB_ENABLE_CONSOLE:
+        return
+
+    console_dir = _resolve_console_dist_dir(config)
+    console_index = console_dir / "index.html"
+    if not console_dir.is_dir() or not console_index.is_file():
+        return
+
+    assets_dir = console_dir / "assets"
+    if assets_dir.is_dir():
+        application.mount(
+            "/console/assets",
+            StaticFiles(directory=str(assets_dir)),
+            name="console-assets",
+        )
+
+    @application.get("/console", summary="访问内置调试控制台首页", include_in_schema=False)
+    async def console_root() -> FileResponse:
+        """返回内置调试控制台 SPA 入口页。"""
+        return FileResponse(console_index)
+
+    @application.get("/console/{full_path:path}", summary="内置调试控制台静态资源与深链回退", include_in_schema=False)
+    async def console_spa_fallback(full_path: str) -> FileResponse:
+        """优先返回 /console 目录内的静态文件，其余深链统一回退到 index.html。"""
+        normalized = full_path.strip("/")
+        if normalized:
+            candidate = (console_dir / normalized).resolve()
+            if candidate.is_relative_to(console_dir) and candidate.is_file():
+                return FileResponse(candidate)
+        return FileResponse(console_index)
+
+
 def create_app(settings: BaseConfig | None = None) -> FastAPI:
-    """创建并装配 FastAPI 应用，注册生命周期、中间件、异常处理与路由。"""
+    """创建并装配 FastAPI 应用，注册生命周期、中间件、异常处理、路由与可选控制台。"""
     config = settings or get_config()
     debug = config.DEBUG
 
@@ -96,6 +138,7 @@ def create_app(settings: BaseConfig | None = None) -> FastAPI:
                 swagger_favicon_url="/static/favicon.png" if (static_dir / "favicon.png").exists() else "https://fastapi.tiangolo.com/img/favicon.png",
             )
 
+    _mount_console_spa(application, config)
     return application
 
 

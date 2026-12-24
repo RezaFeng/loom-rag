@@ -1,12 +1,11 @@
 # -*- coding: utf-8 -*-
-# @Time    : 2026-12-24 16:08:00
+# @Time    : 2026-12-24 16:40:00
 # @Author  : yangyuexiong
 # @File    : __init__.py
-"""v1 版本路由聚合模块。"""
+"""v1 版本 API 路由包。"""
 
-from fastapi import APIRouter
+from app.api.v1.router import api_v1_router
 
-from app.api.v1.health import router as health_router
-
-api_v1_router = APIRouter(prefix="/v1")
-api_v1_router.include_router(health_router)
+__all__ = [
+    "api_v1_router",
+]

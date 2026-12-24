@@ -126,6 +126,40 @@ class BaseConfig(BaseSettings):
     KB_ENABLE_CONSOLE: bool = True
     KB_MAX_UPLOAD_BYTES: int = 104857600
     KB_VISION_PROVIDERS: list[str] = []
+    KB_CONSOLE_DIST_DIR: str = "web/dist"
+
+    OPENSEARCH_HOSTS: list[str] = ["http://127.0.0.1:9200"]
+    OPENSEARCH_USERNAME: str = ""
+    OPENSEARCH_PASSWORD: str = ""
+    OPENSEARCH_VERIFY_CERTS: bool = False
+    OPENSEARCH_TIMEOUT_SECONDS: float = 10.0
+    OPENSEARCH_ENABLED: bool = False
+
+    RUSTFS_ENDPOINT_URL: str = "http://127.0.0.1:9000"
+    RUSTFS_ACCESS_KEY: str = ""
+    RUSTFS_SECRET_KEY: str = ""
+    RUSTFS_REGION: str = "cn-north-1"
+    RUSTFS_BUCKET_RAW: str = "kb-raw"
+    RUSTFS_BUCKET_DOCPACK: str = "kb-docpack"
+    RUSTFS_BUCKET_PARQUET: str = "kb-parquet"
+    RUSTFS_MAX_POOL_CONNECTIONS: int = 32
+    RUSTFS_ENABLED: bool = False
+
+    MODEL_GATEWAY_BASE_URL: str = ""
+    MODEL_GATEWAY_API_KEY: str = ""
+    MODEL_CONNECT_TIMEOUT_SECONDS: float = 3.0
+    MODEL_READ_TIMEOUT_SECONDS: float = 30.0
+    MODEL_RERANK_TIMEOUT_MS: int = 450
+
+    QOS_TOTAL_WEIGHT_CAPACITY: int = 32
+    QOS_RESERVED_P0_WEIGHT: int = 8
+    QOS_RESERVED_P1_WEIGHT: int = 8
+    QOS_LEASE_TTL_SECONDS: int = 60
+    QOS_RTT_INFLATION_FACTOR: float = 2.5
+    QOS_CIRCUIT_FAILURE_THRESHOLD: int = 5
+    QOS_CIRCUIT_RECOVERY_SECONDS: float = 30.0
+
+    EXECUTOR_SYNC_MAX_WORKERS: int = 16
 
     @property
     def ENV_NAME(self) -> str:
