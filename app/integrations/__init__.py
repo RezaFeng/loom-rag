@@ -39,14 +39,16 @@ from app.integrations.storage import (
 )
 
 __all__ = [
+    "HARD_RERANK_BUDGET_MS",
+    "LUA_ACQUIRE_LEASE",
+    "LUA_RELEASE_LEASE",
+    "WEIGHT_TEXT_UNIT",
+    "WEIGHT_VLM_PAGE",
     "BulkClassification",
     "BulkItemFailure",
     "CircuitCompartment",
     "CircuitState",
     "CompartmentCircuitBreaker",
-    "HARD_RERANK_BUDGET_MS",
-    "LUA_ACQUIRE_LEASE",
-    "LUA_RELEASE_LEASE",
     "LeaseToken",
     "ModelGatewayClient",
     "ModelGatewayError",
@@ -56,8 +58,6 @@ __all__ = [
     "QoSGovernor",
     "QoSPriority",
     "RustFSClient",
-    "WEIGHT_TEXT_UNIT",
-    "WEIGHT_VLM_PAGE",
     "WeightedLeaseSemaphore",
     "WindowedMinRttAimd",
     "build_docpack_key",

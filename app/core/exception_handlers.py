@@ -76,17 +76,19 @@ def register_exception_handlers(app: FastAPI, debug: bool) -> None:
     async def validation_exception_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
         """将请求参数校验失败转换为统一错误响应。"""
         request_id = _get_request_id(request)
-        error_messages: list[dict[str, Any]] = []
-        if debug:
-            for error in exc.errors():
-                error_messages.append(
-                    {
-                        "type": "validation_error",
-                        "msg": error.get("msg"),
-                        "loc": list(error.get("loc", ())),
-                        "error_type": error.get("type"),
-                    },
-                )
+        error_messages: list[dict[str, Any]] = (
+            [
+                {
+                    "type": "validation_error",
+                    "msg": error.get("msg"),
+                    "loc": list(error.get("loc", ())),
+                    "error_type": error.get("type"),
+                }
+                for error in exc.errors()
+            ]
+            if debug
+            else []
+        )
         return _build_error_response(
             code=400,
             message="缺少必要的参数或参数类型错误",

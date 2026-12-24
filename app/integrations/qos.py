@@ -442,10 +442,9 @@ class CompartmentCircuitBreaker:
 
     def _refresh_state(self, bucket: _CompartmentBucket) -> CircuitState:
         """在冷却时间到期后将 OPEN 状态自动推进至 HALF_OPEN。"""
-        if bucket.state == CircuitState.OPEN and bucket.opened_at is not None:
-            if (float(self._clock()) - bucket.opened_at) >= self.recovery_timeout_seconds:
-                bucket.state = CircuitState.HALF_OPEN
-                bucket.half_open_in_flight = False
+        if bucket.state == CircuitState.OPEN and bucket.opened_at is not None and (float(self._clock()) - bucket.opened_at) >= self.recovery_timeout_seconds:
+            bucket.state = CircuitState.HALF_OPEN
+            bucket.half_open_in_flight = False
         return bucket.state
 
     def get_state(self, compartment: CircuitCompartment | str) -> CircuitState:

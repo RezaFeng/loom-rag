@@ -8,7 +8,7 @@ import json
 import time
 from datetime import date, datetime
 from decimal import Decimal
-from typing import Any
+from typing import Any, ClassVar
 
 import pytz
 from sqlalchemy import BigInteger, DateTime, Integer, event
@@ -36,10 +36,7 @@ def shanghai_datetime(value: datetime | None, *, naive: bool = False) -> datetim
     """将时间统一转换到上海时区，保留空值并支持去除时区信息。"""
     if value is None:
         return None
-    if value.tzinfo is None:
-        localized_value = TZ.localize(value)
-    else:
-        localized_value = value.astimezone(TZ)
+    localized_value = TZ.localize(value) if value.tzinfo is None else value.astimezone(TZ)
     if naive:
         return localized_value.replace(tzinfo=None)
     return localized_value
@@ -65,7 +62,7 @@ class CustomBaseModel(Base):
     """业务持久化模型抽象基类，统一前缀、自增主键与审计时间字段。"""
 
     __abstract__ = True
-    _json_string_fields: set[str] = set()
+    _json_string_fields: ClassVar[set[str]] = set()
     __table_prefix__ = TABLE_PREFIX
     __table_name__: str | None = None
     __enable_auto_id__ = True
@@ -79,14 +76,14 @@ class CustomBaseModel(Base):
             raise TypeError(f"{cls.__name__} 必须显式声明 __table_name__")
         return f"{cls.__table_prefix__}{suffix}"
 
-    @declared_attr
+    @declared_attr  # type: ignore[arg-type]
     def id(cls) -> Mapped[int] | None:
         """在启用自增主键开关时声明主键列。"""
         if not getattr(cls, "__enable_auto_id__", True):
             return None
         return mapped_column(Integer, primary_key=True, autoincrement=True, comment="主键 ID", sort_order=-1000)
 
-    @declared_attr
+    @declared_attr  # type: ignore[arg-type]
     def create_time(cls) -> Mapped[datetime] | None:
         """在启用审计字段开关时声明创建时间列。"""
         if not getattr(cls, "__enable_audit_columns__", True):
@@ -99,7 +96,7 @@ class CustomBaseModel(Base):
             sort_order=1000,
         )
 
-    @declared_attr
+    @declared_attr  # type: ignore[arg-type]
     def update_time(cls) -> Mapped[datetime] | None:
         """在启用审计字段开关时声明更新时间列。"""
         if not getattr(cls, "__enable_audit_columns__", True):
@@ -113,7 +110,7 @@ class CustomBaseModel(Base):
             sort_order=1001,
         )
 
-    @declared_attr
+    @declared_attr  # type: ignore[arg-type]
     def create_timestamp(cls) -> Mapped[int] | None:
         """在启用审计字段开关时声明创建秒级时间戳。"""
         if not getattr(cls, "__enable_audit_columns__", True):
@@ -126,7 +123,7 @@ class CustomBaseModel(Base):
             sort_order=1002,
         )
 
-    @declared_attr
+    @declared_attr  # type: ignore[arg-type]
     def update_timestamp(cls) -> Mapped[int] | None:
         """在启用审计字段开关时声明更新秒级时间戳。"""
         if not getattr(cls, "__enable_audit_columns__", True):
@@ -140,14 +137,14 @@ class CustomBaseModel(Base):
             sort_order=1003,
         )
 
-    @declared_attr
+    @declared_attr  # type: ignore[arg-type]
     def is_deleted(cls) -> Mapped[int | None] | None:
         """在启用审计字段开关时声明逻辑删除标识。"""
         if not getattr(cls, "__enable_audit_columns__", True):
             return None
         return mapped_column(BigInteger, nullable=True, default=0, comment="逻辑删除标识（0未删除，1已删除）", sort_order=1004)
 
-    @declared_attr
+    @declared_attr  # type: ignore[arg-type]
     def status(cls) -> Mapped[int | None] | None:
         """在启用审计字段开关时声明通用状态标识。"""
         if not getattr(cls, "__enable_audit_columns__", True):

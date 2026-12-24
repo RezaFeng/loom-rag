@@ -92,11 +92,11 @@ def on_worker_process_shutdown(**kwargs: Any) -> None:
         """异步释放当前 Worker 子进程的 Redis 与数据库连接池。"""
         try:
             await redis_client.close_redis_connection_pool()
-        except Exception:
+        except Exception:  # noqa: BLE001
             logger.exception(f"Celery Worker 子进程关闭 Redis 连接池失败: pid={os.getpid()}")
         try:
             await session.close_db()
-        except Exception:
+        except Exception:  # noqa: BLE001
             logger.exception(f"Celery Worker 子进程关闭数据库连接池失败: pid={os.getpid()}")
 
     _run_lifecycle_coro(_cleanup())

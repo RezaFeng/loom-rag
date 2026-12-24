@@ -233,7 +233,7 @@ class RustFSClient:
 
         try:
             return bool(await self._run_sync(_ping))
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             logger.warning(f"RustFS 连通性探测失败: {exc}")
             return False
 

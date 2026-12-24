@@ -4,7 +4,6 @@
 # @File    : lifespan.py
 """应用启动与关闭生命周期管理。"""
 
-import datetime
 import os
 import platform
 import threading
@@ -25,6 +24,7 @@ from app.integrations.model_gateway import ModelGatewayClient
 from app.integrations.opensearch import OpenSearchGateway
 from app.integrations.qos import QoSGovernor
 from app.integrations.storage import RustFSClient
+from app.models.base import shanghai_now
 from app.schemas.system import ComponentHealthOut
 
 project_config = get_config()
@@ -34,7 +34,7 @@ def _log_startup_info(config: BaseConfig) -> None:
     """记录应用启动时的环境、进程与线程信息。"""
     fast_api_env = os.getenv("FAST_API_ENV") or os.getenv("ENV") or config.ENV
     logger.info(">>> startup")
-    logger.info(f"时间: {datetime.datetime.now()}")
+    logger.info(f"时间: {shanghai_now()}")
     logger.info(f"操作系统: {platform.system()}")
     logger.info(f"当前环境: {fast_api_env} (config: {config.ENV_NAME})")
     logger.info(f"进程 PID: {os.getpid()} / 父进程 PPID: {os.getppid()} / 线程 ID: {threading.get_ident()}")
@@ -51,7 +51,7 @@ async def _shutdown_executor(app: FastAPI) -> None:
     """关闭全局有界同步线程池并清理应用状态引用。"""
     try:
         shutdown_sync_executor(wait=True)
-    except Exception:
+    except Exception:  # noqa: BLE001
         logger.exception(">>> 同步线程池关闭失败")
     finally:
         app.state.sync_executor = None
@@ -66,7 +66,7 @@ async def _shutdown_db() -> None:
     """关闭数据库连接池并记录异常。"""
     try:
         await close_db()
-    except Exception:
+    except Exception:  # noqa: BLE001
         logger.exception(">>> 数据库连接池关闭失败")
 
 
@@ -82,7 +82,7 @@ async def _shutdown_redis(app: FastAPI | None = None) -> None:
     """关闭 Redis 连接池并记录异常。"""
     try:
         await close_redis_connection_pool()
-    except Exception:
+    except Exception:  # noqa: BLE001
         logger.exception(">>> Redis 连接池关闭失败")
     finally:
         if app is not None:
@@ -107,7 +107,7 @@ async def _shutdown_opensearch(app: FastAPI) -> None:
         return
     try:
         await gateway.close()
-    except Exception:
+    except Exception:  # noqa: BLE001
         logger.exception(">>> OpenSearch 客户端关闭失败")
 
 
@@ -129,7 +129,7 @@ async def _shutdown_rustfs(app: FastAPI) -> None:
         return
     try:
         await client.close()
-    except Exception:
+    except Exception:  # noqa: BLE001
         logger.exception(">>> RustFS 客户端关闭失败")
 
 
@@ -149,7 +149,7 @@ async def _shutdown_model_gateway(app: FastAPI) -> None:
         return
     try:
         await client.close()
-    except Exception:
+    except Exception:  # noqa: BLE001
         logger.exception(">>> 模型网关客户端关闭失败")
 
 
@@ -206,7 +206,7 @@ async def _run_cleanups_reverse(cleanups: list[Callable[[], Awaitable[None]]]) -
     for cleanup in reversed(cleanups):
         try:
             await cleanup()
-        except Exception:
+        except Exception:  # noqa: BLE001
             logger.exception(">>> 生命周期资源逆序回收异常")
 
 

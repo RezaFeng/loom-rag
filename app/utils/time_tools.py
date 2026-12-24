@@ -19,8 +19,5 @@ class TimeTools:
         """将时间对象或 ISO 时间字符串转换为标准上海时间字符串。"""
         if isinstance(value, str):
             return value
-        if value.tzinfo is None:
-            localized = SHANGHAI_TZ.localize(value)
-        else:
-            localized = value.astimezone(SHANGHAI_TZ)
+        localized = SHANGHAI_TZ.localize(value) if value.tzinfo is None else value.astimezone(SHANGHAI_TZ)
         return localized.strftime("%Y-%m-%d %H:%M:%S")

@@ -25,8 +25,13 @@ dependencies = [
 
 [dependency-groups]
 dev = [
+    "deptry>=0.25.1",
+    "import-linter>=2.18",
+    "mypy>=2.5.0",
     "pytest>=8.3,<10",
     "ruff>=0.11,<1",
+    "types-pytz>=2026.6.0.20261223",
+    "types-pyyaml>=6.0.12.20261223",
 ]
 
 [build-system]
@@ -54,13 +59,139 @@ select = [
     "UP",
     "B",
     "ASYNC",
+    "FAST",
+    "ANN",
+    "TID",
+    "SLF",
+    "BLE",
+    "S",
+    "T10",
+    "T20",
+    "DTZ",
+    "D",
+    "PT",
+    "C4",
+    "PIE",
+    "SIM",
+    "PERF",
+    "RUF",
 ]
 ignore = [
     "UP009",
-    "B008",
+    "ANN401",
+    "D400",
+    "D415",
+    "RUF001",
+    "RUF002",
+    "RUF003",
+    "SIM300",
 ]
+
+[tool.ruff.lint.flake8-bugbear]
+extend-immutable-calls = [
+    "fastapi.Depends",
+    "fastapi.params.Depends",
+    "fastapi.Header",
+    "fastapi.params.Header",
+    "fastapi.Query",
+    "fastapi.params.Query",
+    "fastapi.Path",
+    "fastapi.params.Path",
+    "fastapi.Body",
+    "fastapi.params.Body",
+    "fastapi.Cookie",
+    "fastapi.params.Cookie",
+    "fastapi.Security",
+    "fastapi.params.Security",
+]
+
+[tool.ruff.lint.flake8-tidy-imports]
+ban-relative-imports = "all"
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"requests".msg = "禁止使用同步 requests，请改用 httpx.AsyncClient"
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "S105", "S106", "SLF001"]
+"migrations/**" = ["D", "E402"]
 
 [tool.ruff.format]
 quote-style = "double"
 indent-style = "space"
 skip-magic-trailing-comma = false
+
+[tool.importlinter]
+root_packages = ["app"]
+include_external_packages = true
+
+[[tool.importlinter.contracts]]
+name = "Enforce layered architecture (API -> Service -> Components -> Pipelines -> DB -> Models)"
+type = "layers"
+layers = [
+    "app.api",
+    "app.services",
+    "app.components",
+    "app.pipelines",
+    "app.db",
+    "app.models",
+]
+
+[[tool.importlinter.contracts]]
+name = "Prevent non-API layers from importing FastAPI framework objects"
+type = "forbidden"
+source_modules = [
+    "app.services",
+    "app.models",
+    "app.schemas",
+    "app.db",
+    "app.integrations",
+    "app.components",
+    "app.pipelines",
+    "app.documents",
+    "app.retrieval",
+    "app.ontology",
+    "app.profiles",
+    "app.tasks",
+    "app.utils",
+]
+forbidden_modules = [
+    "fastapi",
+]
+
+[tool.deptry]
+known_first_party = ["app"]
+extend_exclude = ["tests", "migrations", "docs", "scripts", "pipelines"]
+
+[tool.deptry.per_rule_ignores]
+DEP002 = ["aiosqlite", "alembic", "asyncpg", "pyyaml", "uvicorn"]
+DEP003 = ["botocore", "kombu", "starlette"]
+
+[tool.mypy]
+python_version = "3.12"
+plugins = ["pydantic.mypy"]
+check_untyped_defs = true
+disallow_untyped_defs = true
+disallow_incomplete_defs = true
+no_implicit_optional = true
+warn_redundant_casts = true
+warn_unused_ignores = true
+warn_return_any = false
+exclude = ["^docs/", "^migrations/", "^tests/"]
+
+[tool.pydantic-mypy]
+init_forbid_extra = true
+init_typed = true
+warn_required_dynamic_aliases = true
+
+[[tool.mypy.overrides]]
+module = [
+    "boto3.*",
+    "botocore.*",
+    "celery.*",
+    "kombu.*",
+    "opensearchpy.*",
+]
+ignore_missing_imports = true

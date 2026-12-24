@@ -136,10 +136,10 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
                 "path": path,
             }
             if request.url.query:
-                query_dict = {key: value for key, value in parse_qsl(request.url.query, keep_blank_values=True)}
+                query_dict = dict(parse_qsl(request.url.query, keep_blank_values=True))
                 log_payload["query"] = mask_mapping(query_dict, self.sensitive_headers) if self.mask_sensitive_headers else query_dict
             if self.log_headers:
-                raw_headers = {key: value for key, value in request.headers.items()}
+                raw_headers = dict(request.headers.items())
                 log_payload["headers"] = mask_mapping(raw_headers, self.sensitive_headers) if self.mask_sensitive_headers else raw_headers
             if self.log_body and request.method in ("POST", "PUT", "PATCH"):
                 body_bytes = await request.body()

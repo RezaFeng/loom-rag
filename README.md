@@ -61,6 +61,9 @@ uv run local_run.py
 ```bash
 uv run ruff check .
 uv run ruff format --check .
+uv run lint-imports
+uv run deptry .
+uv run mypy app
 ENV=test uv run alembic upgrade head
 ENV=test uv run alembic check
 ENV=test uv run pytest -q

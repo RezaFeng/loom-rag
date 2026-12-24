@@ -195,7 +195,7 @@ class OpenSearchGateway:
         try:
             client = self._get_client()
             return bool(await client.ping())
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             logger.warning(f"OpenSearch 连通性探测失败: {exc}")
             return False
 
