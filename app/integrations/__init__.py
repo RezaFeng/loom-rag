@@ -9,6 +9,7 @@ from app.integrations.model_gateway import (
     ModelGatewayClient,
     ModelGatewayError,
     ModelGatewayHTTPError,
+    ModelGatewayQoSRejectedError,
     ModelGatewayTimeoutError,
 )
 from app.integrations.opensearch import (
@@ -53,6 +54,7 @@ __all__ = [
     "ModelGatewayClient",
     "ModelGatewayError",
     "ModelGatewayHTTPError",
+    "ModelGatewayQoSRejectedError",
     "ModelGatewayTimeoutError",
     "OpenSearchGateway",
     "QoSGovernor",

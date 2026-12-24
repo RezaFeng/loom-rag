@@ -2,12 +2,16 @@
 # @Time    : 2026-12-24 16:39:00
 # @Author  : yangyuexiong
 # @File    : model_gateway.py
-"""内网模型网关异步 HTTP 客户端，支持显式超时与 450ms Rerank 硬预算。"""
+"""内网模型网关异步 HTTP 客户端，支持显式超时、450ms Rerank 硬预算与可选 QoS 治理。"""
 
+import time
 from typing import Any
 
 import httpx
 from loguru import logger
+
+from app.core.enums import CircuitCompartment, QoSPriority
+from app.integrations.qos import WEIGHT_TEXT_UNIT, LeaseToken, QoSGovernor
 
 HARD_RERANK_BUDGET_MS = 450
 
@@ -18,6 +22,10 @@ class ModelGatewayError(RuntimeError):
 
 class ModelGatewayTimeoutError(ModelGatewayError, TimeoutError):
     """模型网关请求超时异常。"""
+
+
+class ModelGatewayQoSRejectedError(ModelGatewayError):
+    """模型网关请求被 QoS 租约信号量或熔断器拒绝异常。"""
 
 
 class ModelGatewayHTTPError(ModelGatewayError):
@@ -41,8 +49,9 @@ class ModelGatewayClient:
         rerank_timeout_ms: int = HARD_RERANK_BUDGET_MS,
         client: httpx.AsyncClient | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
+        qos_governor: QoSGovernor | None = None,
     ) -> None:
-        """初始化模型网关地址、超时预算与可选外部 HTTP 客户端。"""
+        """初始化模型网关地址、超时预算、可选外部 HTTP 客户端及可选 QoS 治理器。"""
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.connect_timeout_seconds = max(0.05, float(connect_timeout_seconds))
@@ -51,9 +60,14 @@ class ModelGatewayClient:
         self._client = client
         self._owns_client = client is None
         self._transport = transport
+        self.qos_governor = qos_governor
 
     @classmethod
-    def from_settings(cls, settings: Any) -> "ModelGatewayClient":
+    def from_settings(
+        cls,
+        settings: Any,
+        qos_governor: QoSGovernor | None = None,
+    ) -> "ModelGatewayClient":
         """根据应用配置构造 ModelGatewayClient 实例。"""
         return cls(
             base_url=getattr(settings, "MODEL_GATEWAY_BASE_URL", ""),
@@ -61,6 +75,7 @@ class ModelGatewayClient:
             connect_timeout_seconds=getattr(settings, "MODEL_CONNECT_TIMEOUT_SECONDS", 3.0),
             read_timeout_seconds=getattr(settings, "MODEL_READ_TIMEOUT_SECONDS", 30.0),
             rerank_timeout_ms=getattr(settings, "MODEL_RERANK_TIMEOUT_MS", HARD_RERANK_BUDGET_MS),
+            qos_governor=qos_governor,
         )
 
     @property
@@ -68,6 +83,18 @@ class ModelGatewayClient:
         """返回受 450ms 硬预算封顶的 Rerank 超时时间（秒）。"""
         capped_ms = min(self.rerank_timeout_ms, HARD_RERANK_BUDGET_MS)
         return capped_ms / 1000.0
+
+    @staticmethod
+    def _infer_compartment(path: str) -> CircuitCompartment:
+        """根据请求路径推断默认的熔断隔离舱。"""
+        lowered = path.lower()
+        if "rerank" in lowered:
+            return CircuitCompartment.RERANKER
+        if "embed" in lowered:
+            return CircuitCompartment.EMBEDDING
+        if "vision" in lowered or "ocr" in lowered or "vlm" in lowered:
+            return CircuitCompartment.VISION
+        return CircuitCompartment.LLM_TAGGING
 
     def _build_timeout(self, timeout_seconds: float | None = None) -> httpx.Timeout:
         """构造显式 connect/read/write/pool 超时对象。"""
@@ -103,6 +130,9 @@ class ModelGatewayClient:
         payload: dict[str, Any],
         timeout_seconds: float | None = None,
         headers: dict[str, str] | None = None,
+        priority: QoSPriority | str = QoSPriority.P0_ONLINE,
+        compartment: CircuitCompartment | str | None = None,
+        weight: int = WEIGHT_TEXT_UNIT,
     ) -> dict[str, Any]:
         """向内网模型网关发送 JSON POST 请求并解析 JSON 响应。
 
@@ -111,16 +141,37 @@ class ModelGatewayClient:
             payload: JSON 请求体字典。
             timeout_seconds: 可选的单次请求读取超时秒数。
             headers: 可选的附加请求头。
+            priority: 可选 QoS 调度优先级（默认 P0_ONLINE）。
+            compartment: 可选熔断隔离舱，未指定时按路径自动推断。
+            weight: 可选加权租约权重（默认文本权重 1）。
 
         Returns:
             解析后的 JSON 字典响应。
 
         Raises:
+            ModelGatewayQoSRejectedError: 启用 QoS 治理且当前隔离舱熔断或租约不足时抛出。
             ModelGatewayTimeoutError: 请求超过设定超时预算时抛出。
             ModelGatewayHTTPError: 模型服务返回非 2xx HTTP 状态码时抛出。
         """
+        governor = self.qos_governor
+        resolved_compartment: CircuitCompartment | str = compartment if compartment is not None else self._infer_compartment(path)
+        lease_token: LeaseToken | None = None
+
+        if governor is not None:
+            lease_token = await governor.acquire(
+                compartment=resolved_compartment,
+                priority=priority,
+                weight=weight,
+            )
+            if lease_token is None:
+                logger.warning(
+                    f"模型网关请求被 QoS 治理拒绝或熔断: path={path}, compartment={resolved_compartment}, priority={priority}",
+                )
+                raise ModelGatewayQoSRejectedError(f"模型网关请求被 QoS 治理拒绝或熔断: {path}")
+
         client = self._get_client()
         timeout = self._build_timeout(timeout_seconds)
+        started = time.perf_counter()
         try:
             response = await client.post(
                 path,
@@ -130,18 +181,99 @@ class ModelGatewayClient:
             )
             response.raise_for_status()
             data = response.json()
+            if governor is not None:
+                governor.record_success(
+                    resolved_compartment,
+                    rtt_seconds=max(0.0, time.perf_counter() - started),
+                )
             if isinstance(data, dict):
                 return data
             return {
                 "data": data,
             }
         except httpx.TimeoutException as exc:
+            if governor is not None:
+                await governor.record_failure_async(resolved_compartment, status_code=None)
             logger.warning(f"模型网关请求超时: path={path}, timeout={timeout.read}s")
             raise ModelGatewayTimeoutError(f"模型网关请求超时: {path}") from exc
         except httpx.HTTPStatusError as exc:
             status_code = exc.response.status_code
+            if governor is not None and (status_code == 429 or status_code >= 500):
+                await governor.record_failure_async(resolved_compartment, status_code=status_code)
             logger.warning(f"模型网关返回错误状态码: path={path}, status_code={status_code}")
             raise ModelGatewayHTTPError(status_code=status_code, message=f"模型网关请求失败，状态码: {status_code}") from exc
+        except Exception:
+            if governor is not None:
+                await governor.record_failure_async(resolved_compartment, status_code=None)
+            raise
+        finally:
+            if governor is not None and lease_token is not None:
+                await governor.release(lease_token)
+
+    async def chat_completions(
+        self,
+        payload: dict[str, Any],
+        priority: QoSPriority | str = QoSPriority.P0_ONLINE,
+        timeout_seconds: float | None = None,
+        headers: dict[str, str] | None = None,
+        compartment: CircuitCompartment | str = CircuitCompartment.LLM_TAGGING,
+        weight: int = WEIGHT_TEXT_UNIT,
+        path: str = "/v1/chat/completions",
+    ) -> dict[str, Any]:
+        """调用内网对话补全接口并按指定优先级接入 QoS 治理。"""
+        return await self.post_json(
+            path=path,
+            payload=payload,
+            timeout_seconds=timeout_seconds,
+            headers=headers,
+            priority=priority,
+            compartment=compartment,
+            weight=weight,
+        )
+
+    async def embeddings(
+        self,
+        payload: dict[str, Any],
+        priority: QoSPriority | str = QoSPriority.P0_ONLINE,
+        timeout_seconds: float | None = None,
+        headers: dict[str, str] | None = None,
+        compartment: CircuitCompartment | str = CircuitCompartment.EMBEDDING,
+        weight: int = WEIGHT_TEXT_UNIT,
+        path: str = "/v1/embeddings",
+    ) -> dict[str, Any]:
+        """调用内网向量化接口并按指定优先级接入 QoS 治理。"""
+        return await self.post_json(
+            path=path,
+            payload=payload,
+            timeout_seconds=timeout_seconds,
+            headers=headers,
+            priority=priority,
+            compartment=compartment,
+            weight=weight,
+        )
+
+    async def rerank(
+        self,
+        payload: dict[str, Any],
+        priority: QoSPriority | str = QoSPriority.P0_ONLINE,
+        timeout_seconds: float | None = None,
+        headers: dict[str, str] | None = None,
+        compartment: CircuitCompartment | str = CircuitCompartment.RERANKER,
+        weight: int = WEIGHT_TEXT_UNIT,
+        path: str = "/v1/rerank",
+    ) -> dict[str, Any]:
+        """调用内网精排接口，强制执行 450ms 硬超时预算并接入 QoS 治理。"""
+        hard_cap_seconds = HARD_RERANK_BUDGET_MS / 1000.0
+        effective_timeout = self.rerank_timeout_seconds if timeout_seconds is None else min(max(0.01, float(timeout_seconds)), hard_cap_seconds)
+        return await self.post_json(
+            path=path,
+            payload=payload,
+            timeout_seconds=effective_timeout,
+            headers=headers,
+            priority=priority,
+            compartment=compartment,
+            weight=weight,
+        )
 
     async def close(self) -> None:
         """关闭共享 httpx.AsyncClient 连接池。"""

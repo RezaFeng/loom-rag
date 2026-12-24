@@ -9,6 +9,16 @@ from pydantic import BaseModel, Field
 from app.core.enums import ServiceStatus
 
 
+class RootHealthOut(BaseModel):
+    """根路径基础存活状态响应模型。"""
+
+    status: ServiceStatus = Field(
+        default=ServiceStatus.OK,
+        description="服务基础存活状态",
+        examples=[ServiceStatus.OK],
+    )
+
+
 class ComponentHealthOut(BaseModel):
     """单个基础设施组件健康状态契约。"""
 

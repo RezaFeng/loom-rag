@@ -15,8 +15,6 @@ import app.models  # noqa: F401 - 注册所有 ORM 模型以校验数据库表�
 from app.core.config import get_config
 from app.models.base import Base
 
-project_config = get_config()
-
 
 def build_async_engine(database_url: str | None = None, echo: bool | None = None) -> AsyncEngine:
     """构建异步 SQLAlchemy 数据库引擎。"""

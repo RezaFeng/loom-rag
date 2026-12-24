@@ -20,6 +20,8 @@ from app.core.exception_handlers import register_exception_handlers
 from app.core.lifespan import lifespan
 from app.core.middleware import RequestContextMiddleware
 from app.core.response import api_response
+from app.schemas.common import ApiResponseOut
+from app.schemas.system import RootHealthOut
 
 
 def _resolve_console_dist_dir(config: BaseConfig) -> Path:
@@ -109,7 +111,12 @@ def create_app(settings: BaseConfig | None = None) -> FastAPI:
     static_dir = Path(__file__).resolve().parent / "static"
     application.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
 
-    @application.get("/", summary="检查根路径服务存活状态", tags=["系统健康"])
+    @application.get(
+        "/",
+        response_model=ApiResponseOut[RootHealthOut],
+        summary="检查根路径服务存活状态",
+        tags=["系统健康"],
+    )
     async def root_health() -> JSONResponse:
         """返回统一格式的基础服务存活响应。"""
         return api_response(

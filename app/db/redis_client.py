@@ -9,7 +9,6 @@ from redis.asyncio import Redis
 
 from app.core.config import get_config
 
-project_config = get_config()
 redis_pool: Redis | None = None
 
 
@@ -20,7 +19,8 @@ async def create_redis_connection_pool(force: bool = False) -> Redis:
         return redis_pool
     if redis_pool and force:
         await close_redis_connection_pool()
-    redis_pool = Redis.from_url(project_config.redis_url)
+    config = get_config()
+    redis_pool = Redis.from_url(config.redis_url)
     logger.info("Redis 连接池已创建")
     return redis_pool
 
