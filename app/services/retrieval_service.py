@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.components.builtin import build_retrieve_handlers, ensure_builtin_operators_registered
 from app.core.custom_exception import CustomException
 from app.core.enums import DocReferenceStatus, DocRelationType, DocumentLifecycleStatus
-from app.models.document import KbDocument
+from app.models.document import KbDocChunk, KbDocument
 from app.models.lineage import KbDocReference
 from app.pipelines.compiler import compile_pipeline
 from app.pipelines.contracts import PipelineStageTrace, QueryPlan, RecallHit
@@ -46,6 +46,80 @@ def _compute_facets(hits: list[RecallHit]) -> dict[str, int]:
         for facet in hit.chunk.tag_facets:
             facets[facet] = facets.get(facet, 0) + 1
     return facets
+
+
+async def _ensure_active_builds_hydrated(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    include_abolished: bool,
+    index_store: HybridChunkIndexStore,
+) -> int:
+    """检查当前知识库全部可见生效文档，对内存索引缺失的构建自动从 kb_doc_chunks 回填。"""
+    allowed_statuses = [DocumentLifecycleStatus.ACTIVE.value]
+    if include_abolished:
+        allowed_statuses.append(DocumentLifecycleStatus.ABOLISHED.value)
+
+    visible_docs = list(
+        (
+            await db.execute(
+                select(KbDocument).where(
+                    KbDocument.tenant_id == tenant_id,
+                    KbDocument.kb_id == kb_id,
+                    KbDocument.active_version > 0,
+                    KbDocument.active_build_uid.is_not(None),
+                    KbDocument.lifecycle_status.in_(allowed_statuses),
+                ),
+            )
+        )
+        .scalars()
+        .all(),
+    )
+    missing_pairs: list[tuple[str, str]] = []
+    for doc in visible_docs:
+        build_uid = doc.active_build_uid
+        if build_uid is None:
+            continue
+        if not index_store.has_build(tenant_id, kb_id, doc.doc_uid, build_uid):
+            missing_pairs.append((doc.doc_uid, build_uid))
+
+    if not missing_pairs:
+        return 0
+
+    missing_build_uids = [build_uid for _, build_uid in missing_pairs]
+    chunk_rows = list(
+        (
+            await db.execute(
+                select(KbDocChunk)
+                .where(
+                    KbDocChunk.tenant_id == tenant_id,
+                    KbDocChunk.kb_id == kb_id,
+                    KbDocChunk.build_uid.in_(missing_build_uids),
+                )
+                .order_by(KbDocChunk.doc_uid.asc(), KbDocChunk.chunk_index.asc()),
+            )
+        )
+        .scalars()
+        .all(),
+    )
+
+    grouped: dict[tuple[str, str], list[KbDocChunk]] = {}
+    for row in chunk_rows:
+        grouped.setdefault((row.doc_uid, row.build_uid), []).append(row)
+
+    hydrated_count = 0
+    for doc_uid, build_uid in missing_pairs:
+        rows = grouped.get((doc_uid, build_uid), [])
+        if rows:
+            hydrated_count += index_store.hydrate_build_from_rows(
+                tenant_id,
+                kb_id,
+                doc_uid,
+                build_uid,
+                rows,
+            )
+    return hydrated_count
 
 
 async def _apply_pg_visibility_gate(
@@ -330,6 +404,13 @@ async def execute_retrieval(
         )
 
     index_store = store or chunk_index_store
+    await _ensure_active_builds_hydrated(
+        db,
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        include_abolished=include_abolished,
+        index_store=index_store,
+    )
     binding, release = await ensure_default_binding(db, tenant_id, kb_id)
 
     retrieve_profiles = release.definition_json.get("retrieve_profiles", {})

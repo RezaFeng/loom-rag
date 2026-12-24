@@ -240,8 +240,9 @@ def chunk_unified_dom(
                     heading_path = " > ".join(next_stack)
                     for piece in _split_long_text(node.text.strip(), target_tokens):
                         _emit_chunk(node, heading_path, piece)
-                if node.children:
-                    _traverse(node.children, next_stack)
+                body_children = [child for child in node.children if child.layer == ContentLayer.BODY]
+                if body_children:
+                    _traverse(body_children, next_stack)
                 elif not node.text.strip() and node.title:
                     _emit_chunk(node, " > ".join(next_stack), node.title)
                 continue

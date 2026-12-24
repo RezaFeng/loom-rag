@@ -70,9 +70,11 @@ def _load_raw_mapping(raw_definition: str | dict[str, Any]) -> dict[str, Any]:
 
 def _parse_upstream_ids(node_id: str, raw_from: Any) -> tuple[str, ...]:
     """解析节点的 ``from`` 字段并规范化为上游节点元组。"""
+    if raw_from is None:
+        return ()
     if isinstance(raw_from, str) and raw_from.strip():
         return (raw_from.strip(),)
-    if isinstance(raw_from, list) and raw_from and all(isinstance(item, str) and item.strip() for item in raw_from):
+    if isinstance(raw_from, list) and all(isinstance(item, str) and item.strip() for item in raw_from):
         return tuple(item.strip() for item in raw_from)
     raise CustomException(
         status_code=400,
@@ -164,6 +166,65 @@ def _compute_topological_layers(nodes: dict[str, CompiledNode]) -> tuple[tuple[s
             custom_code=40027,
         )
     return tuple(layers)
+
+
+def _validate_dag_connectivity(nodes: dict[str, CompiledNode], output_node_id: str) -> None:
+    """校验有向无环图的前向入口可达性（40029）与反向出口可达性（40030）。"""
+    forward_adj: dict[str, set[str]] = {
+        "input": set(),
+    }
+    reverse_adj: dict[str, set[str]] = {}
+    for node_id in nodes:
+        forward_adj[node_id] = set()
+        reverse_adj[node_id] = set()
+
+    for node_id, node in nodes.items():
+        for src in node.upstream_ids:
+            forward_adj[src].add(node_id)
+            if src != "input":
+                reverse_adj[node_id].add(src)
+        if isinstance(node.on_unavailable, dict):
+            fallback_target = node.on_unavailable["use"]
+            forward_adj[fallback_target].add(node_id)
+            if fallback_target != "input":
+                forward_adj[node_id].add(fallback_target)
+                reverse_adj[node_id].add(fallback_target)
+
+    # 1. 从入口 "input" 出发执行前向 BFS，拦截孤立不可达节点
+    reachable_from_input: set[str] = set()
+    queue: list[str] = list(forward_adj["input"])
+    while queue:
+        current = queue.pop()
+        if current in reachable_from_input:
+            continue
+        reachable_from_input.add(current)
+        queue.extend(nxt for nxt in forward_adj.get(current, ()) if nxt not in reachable_from_input)
+
+    unreachable_nodes = sorted(node_id for node_id in nodes if node_id not in reachable_from_input)
+    if unreachable_nodes:
+        raise CustomException(
+            status_code=400,
+            detail=f"流水线存在从入口不可达的孤立节点: {', '.join(unreachable_nodes)}",
+            custom_code=40029,
+        )
+
+    # 2. 从出口节点出发沿数据与降级依赖边反向遍历，拦截无法到达出口的死端节点
+    can_reach_output: set[str] = set()
+    rev_queue: list[str] = [output_node_id]
+    while rev_queue:
+        current = rev_queue.pop()
+        if current in can_reach_output:
+            continue
+        can_reach_output.add(current)
+        rev_queue.extend(pred for pred in reverse_adj.get(current, ()) if pred not in can_reach_output)
+
+    dead_end_nodes = sorted(node_id for node_id in nodes if node_id not in can_reach_output)
+    if dead_end_nodes:
+        raise CustomException(
+            status_code=400,
+            detail=f"流水线存在无法到达出口节点 {output_node_id} 的死端节点: {', '.join(dead_end_nodes)}",
+            custom_code=40030,
+        )
 
 
 def compile_pipeline(
@@ -338,7 +399,8 @@ def compile_pipeline(
                 )
             actual_types.append(upstream_node.output_type)
 
-        _check_port_compatibility(node_id, node_specs[node_id], actual_types)
+        if actual_types:
+            _check_port_compatibility(node_id, node_specs[node_id], actual_types)
 
         if isinstance(node.on_unavailable, dict):
             fallback_target = node.on_unavailable["use"]
@@ -364,6 +426,7 @@ def compile_pipeline(
         )
 
     layers = _compute_topological_layers(compiled_nodes)
+    _validate_dag_connectivity(compiled_nodes, output_key)
 
     normalized_nodes: list[dict[str, Any]] = []
     for node_id in ordered_node_ids:

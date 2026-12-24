@@ -4,17 +4,30 @@
 # @File    : document_service.py
 """文档提交、蓝绿版本切换、血缘废止级联、DOM/切块查询与发件箱事件服务。"""
 
+import asyncio
+import base64
+import binascii
 import hashlib
+import io
+import json
+import zipfile
+from collections.abc import Callable
 from dataclasses import asdict
 from datetime import date
-from typing import Any
+from pathlib import Path
+from typing import Any, cast
 
-from sqlalchemy import or_, select, update
+from loguru import logger
+from sqlalchemy import delete, or_, select, update
+from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.components.builtin import ensure_builtin_operators_registered
 from app.core.config import BaseConfig, get_config
 from app.core.custom_exception import CustomException
 from app.core.enums import (
+    BBoxPrecision,
+    ContentLayer,
     DocReferenceStatus,
     DocRelationType,
     DocumentIngestStatus,
@@ -27,17 +40,26 @@ from app.core.enums import (
 from app.documents.chunker import chunk_unified_dom
 from app.documents.dom_builder import build_unified_dom
 from app.documents.precheck import precheck_upload, spec_diff_veto
-from app.models.document import KbDocBuild, KbDocTree, KbDocument, KbIngestRun
+from app.integrations.opensearch import OpenSearchGateway
+from app.integrations.storage import RustFSClient
+from app.models.base import shanghai_now
+from app.models.document import KbDocBuild, KbDocChunk, KbDocTree, KbDocument, KbIngestRun
 from app.models.lineage import KbDocReference, KbPendingLineageTombstone
 from app.models.outbox import KbOutboxEvent
+from app.models.release import KbRelease
 from app.models.taxonomy import KbCanonicalTag
+from app.pipelines.compiler import compile_pipeline
 from app.pipelines.contracts import ChunkRecord, SourceRef, UnifiedDOM
+from app.pipelines.executor import execute_pipeline
+from app.pipelines.templates import DEFAULT_PDF_INGEST_PIPELINE, DEFAULT_TEXT_INGEST_PIPELINE
 from app.retrieval.index_backend import HybridChunkIndexStore, chunk_index_store
 from app.schemas.pagination import page_size, query_result
-from app.services.fencing_service import claim_document_execution
-from app.services.outbox_service import enqueue_outbox_event
+from app.services.fencing_service import claim_document_execution, renew_document_heartbeat
+from app.services.outbox_service import dispatch_single_outbox_event, enqueue_outbox_event
 from app.services.release_service import ensure_default_binding
 from app.utils.uuid_tools import deterministic_uuid5, generate_uuid7
+
+_PIPELINES_DIR = Path(__file__).resolve().parents[2] / "pipelines"
 
 
 def _serialize_chunk(chunk: ChunkRecord) -> dict[str, Any]:
@@ -362,13 +384,855 @@ async def _upsert_canonical_tags(
             by_canonical[cleaned] = created
 
 
+def _resolve_raw_bytes(
+    *,
+    content: str | None = None,
+    content_base64: str | None = None,
+    raw_bytes: bytes | None = None,
+) -> bytes:
+    """将请求传入的原始字节、Base64 字符串或 UTF-8 文本规范化为字节流。"""
+    if raw_bytes is not None:
+        if not raw_bytes:
+            raise CustomException(
+                status_code=400,
+                detail="上传文档内容不能为空",
+                custom_code=40001,
+            )
+        return raw_bytes
+    if content_base64 is not None:
+        compact = "".join(content_base64.split())
+        if not compact:
+            raise CustomException(
+                status_code=400,
+                detail="content_base64 不能为空白字符串",
+                custom_code=40001,
+            )
+        try:
+            decoded = base64.b64decode(compact, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise CustomException(
+                status_code=400,
+                detail="content_base64 不是合法的 Base64 编码",
+                custom_code=40001,
+            ) from exc
+        if not decoded:
+            raise CustomException(
+                status_code=400,
+                detail="content_base64 解码后的内容不能为空",
+                custom_code=40001,
+            )
+        return decoded
+    if content is not None:
+        encoded = content.encode("utf-8")
+        if not encoded:
+            raise CustomException(
+                status_code=400,
+                detail="上传文档内容不能为空",
+                custom_code=40001,
+            )
+        return encoded
+    raise CustomException(
+        status_code=400,
+        detail="content 与 content_base64 至少需提供一项",
+        custom_code=40001,
+    )
+
+
+def _resolve_storage_client(
+    storage_client: RustFSClient | None,
+    settings: BaseConfig,
+) -> RustFSClient:
+    """返回已注入的对象存储客户端，未注入时按应用配置构造默认客户端。"""
+    if storage_client is not None:
+        return storage_client
+    return RustFSClient.from_settings(settings)
+
+
+async def _storage_get_bytes(storage: RustFSClient, bucket: str, key: str) -> bytes:
+    """从对象存储读取完整原始字节。"""
+    return await storage.get_object(bucket, key)
+
+
+def _dispatch_ingest_async(
+    *,
+    tenant_id: str,
+    kb_id: str,
+    doc_uid: str,
+    run_uid: str,
+    is_bulk: bool = False,
+) -> str:
+    """按仅传 ID 契约派发异步入库 Celery 任务。"""
+    # 延迟导入：打破 document_service 与 ingest_tasks 的顶层循环依赖。
+    from app.tasks import ingest_tasks
+
+    return ingest_tasks.dispatch_ingest_task(
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        doc_uid=doc_uid,
+        run_uid=run_uid,
+        is_bulk=is_bulk,
+    )
+
+
+def _build_docpack_zip_bytes(
+    *,
+    manifest: dict[str, Any],
+    dom_payload: dict[str, Any],
+    chunks_payload: list[dict[str, Any]],
+) -> bytes:
+    """打包包含 manifest.json、dom.json 与 chunks.json 的 Indexed ZIP64 归档包。"""
+    dom_bytes = json.dumps(dom_payload, ensure_ascii=False, indent=2).encode("utf-8")
+    chunks_bytes = json.dumps(chunks_payload, ensure_ascii=False, indent=2).encode("utf-8")
+
+    indexed_manifest = {
+        **manifest,
+        "schema_version": "docpack/v1",
+        "files": {
+            "dom.json": {
+                "size_bytes": len(dom_bytes),
+                "sha256": hashlib.sha256(dom_bytes).hexdigest(),
+            },
+            "chunks.json": {
+                "size_bytes": len(chunks_bytes),
+                "sha256": hashlib.sha256(chunks_bytes).hexdigest(),
+            },
+        },
+    }
+    manifest_bytes = json.dumps(indexed_manifest, ensure_ascii=False, indent=2).encode("utf-8")
+
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(
+        buffer,
+        mode="w",
+        compression=zipfile.ZIP_DEFLATED,
+        allowZip64=True,
+    ) as archive:
+        archive.writestr("manifest.json", manifest_bytes)
+        archive.writestr("dom.json", dom_bytes)
+        archive.writestr("chunks.json", chunks_bytes)
+    return buffer.getvalue()
+
+
+def _resolve_ingest_pipeline_definition(
+    release: KbRelease,
+    mime_type: str,
+) -> dict[str, Any] | str:
+    """根据知识库发布绑定与文档 MIME 类型解析待编译的入库流水线定义。"""
+    normalized_mime = mime_type.lower().strip()
+    ingest_routes = release.definition_json.get("ingest_routes", {})
+    if isinstance(ingest_routes, dict) and normalized_mime in ingest_routes:
+        route_def = ingest_routes[normalized_mime]
+        if isinstance(route_def, dict):
+            return route_def
+        if isinstance(route_def, str):
+            base_name = route_def.split("@", 1)[0].strip()
+            yaml_path = _PIPELINES_DIR / f"{base_name}.yaml"
+            if yaml_path.exists():
+                return yaml_path.read_text(encoding="utf-8")
+            if base_name == "native-pdf":
+                return DEFAULT_PDF_INGEST_PIPELINE
+            return DEFAULT_TEXT_INGEST_PIPELINE
+
+    default_yaml = _PIPELINES_DIR / "default_ingest.yaml"
+    if default_yaml.exists():
+        return default_yaml.read_text(encoding="utf-8")
+
+    if normalized_mime == "application/pdf":
+        return DEFAULT_PDF_INGEST_PIPELINE
+    return DEFAULT_TEXT_INGEST_PIPELINE
+
+
+def _build_ingest_handlers(
+    *,
+    doc_title: str,
+    tenant_id: str,
+    kb_id: str,
+    doc_uid: str,
+    doc_version: int,
+    build_uid: str,
+    vision_policy: str,
+    caller_tags: list[str] | None,
+) -> dict[str, Callable[..., Any]]:
+    """构造版本化入库流水线算子执行句柄映射表。"""
+
+    def _handle_text_decode(
+        node_input: SourceRef,
+        params: dict[str, Any],
+        context: dict[str, Any],
+    ) -> dict[str, Any]:
+        del params, context
+        return {
+            "source": node_input,
+            "mode": "text",
+        }
+
+    def _handle_pdf_decode(
+        node_input: SourceRef,
+        params: dict[str, Any],
+        context: dict[str, Any],
+    ) -> dict[str, Any]:
+        del params, context
+        return {
+            "source": node_input,
+            "mode": "pdf",
+        }
+
+    def _handle_page_probe(
+        node_input: dict[str, Any],
+        params: dict[str, Any],
+        context: dict[str, Any],
+    ) -> dict[str, Any]:
+        del params, context
+        return {
+            **node_input,
+            "probed": True,
+        }
+
+    async def _handle_dom_assemble(
+        node_input: Any,
+        params: dict[str, Any],
+        context: dict[str, Any],
+    ) -> UnifiedDOM:
+        del params, context
+        source = node_input["source"] if isinstance(node_input, dict) and isinstance(node_input.get("source"), SourceRef) else node_input
+        dom = await asyncio.to_thread(
+            build_unified_dom,
+            source,
+            doc_title=doc_title,
+            allow_partial_vision=vision_policy == "allow_partial",
+        )
+        _merge_caller_tags(dom, caller_tags)
+        return dom
+
+    async def _handle_chunk_hybrid(
+        node_input: UnifiedDOM,
+        params: dict[str, Any],
+        context: dict[str, Any],
+    ) -> list[ChunkRecord]:
+        del context
+        target_tokens = int(params.get("target_tokens", 640))
+        max_table_rows = int(params.get("max_table_rows_per_chunk", 12))
+        return await asyncio.to_thread(
+            chunk_unified_dom,
+            node_input,
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            doc_uid=doc_uid,
+            doc_version=doc_version,
+            build_uid=build_uid,
+            target_tokens=target_tokens,
+            max_table_rows_per_chunk=max_table_rows,
+        )
+
+    def _handle_index_prepare(
+        node_input: Any,
+        params: dict[str, Any],
+        context: dict[str, Any],
+    ) -> dict[str, Any]:
+        del params, context
+        if isinstance(node_input, list) and len(node_input) >= 2:
+            dom = node_input[0]
+            chunks = node_input[1]
+        else:
+            raise CustomException(
+                status_code=500,
+                detail="index.prepare@1.0.0 缺少上游 UnifiedDOM 或切块集合输入",
+                custom_code=50023,
+            )
+        return {
+            "dom": dom,
+            "chunks": chunks,
+            "chunk_count": len(chunks),
+            "total_tokens": int(dom.total_tokens),
+        }
+
+    def _handle_index_write(
+        node_input: dict[str, Any],
+        params: dict[str, Any],
+        context: dict[str, Any],
+    ) -> dict[str, Any]:
+        del params, context
+        return {
+            **node_input,
+            "write_prepared": True,
+        }
+
+    return {
+        "text.decode@1.0.0": _handle_text_decode,
+        "pdf.decode@1.0.0": _handle_pdf_decode,
+        "page.probe@1.0.0": _handle_page_probe,
+        "dom.assemble@1.0.0": _handle_dom_assemble,
+        "chunk.hybrid@1.0.0": _handle_chunk_hybrid,
+        "index.prepare@1.0.0": _handle_index_prepare,
+        "index.write@1.0.0": _handle_index_write,
+    }
+
+
+def _build_chunk_orm_row(chunk: ChunkRecord) -> KbDocChunk:
+    """将内存 ChunkRecord 映射为待持久化的 KbDocChunk ORM 实例。"""
+    heading_parts = [part.strip() for part in chunk.heading_path.split(" > ") if part.strip()] if chunk.heading_path else []
+    first_precision = BBoxPrecision.PAGE_ANCHOR.value
+    if chunk.prov_boxes:
+        raw_prec = chunk.prov_boxes[0].get("precision")
+        if isinstance(raw_prec, str) and raw_prec:
+            first_precision = raw_prec
+
+    return KbDocChunk(
+        tenant_id=chunk.tenant_id,
+        kb_id=chunk.kb_id,
+        doc_uid=chunk.doc_uid,
+        doc_version=chunk.doc_version,
+        build_uid=chunk.build_uid,
+        chunk_uid=chunk.chunk_uid,
+        chunk_index=chunk.chunk_index,
+        node_id=chunk.node_id,
+        parent_node_id=chunk.parent_node_id,
+        doc_title=chunk.doc_title,
+        doc_series=chunk.std_code,
+        doc_year=chunk.doc_year,
+        heading_path=heading_parts,
+        page_no=chunk.page_start,
+        bbox_precision=first_precision,
+        bbox_json=list(chunk.prov_boxes),
+        content_layer=ContentLayer.BODY.value,
+        content_text=chunk.chunk_text,
+        raw_text=chunk.raw_text,
+        kv_header=None,
+        tags_json=list(chunk.tag_facets),
+        token_count=chunk.token_count,
+        token_vector_json=dict(chunk.token_vector),
+        content_hash=hashlib.sha256(chunk.chunk_text.encode("utf-8")).hexdigest(),
+    )
+
+
+async def fenced_update_document(
+    session: AsyncSession,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    doc_uid: str,
+    expected_epoch: int,
+    values: dict[str, Any],
+) -> bool:
+    """按防脑裂围栏代数原子更新文档主表，避免失联旧 Worker 覆盖新构建。
+
+    Args:
+        session: 异步数据库会话。
+        tenant_id: 租户标识。
+        kb_id: 知识库标识。
+        doc_uid: 文档唯一标识。
+        expected_epoch: 当前 Worker 持有的围栏代数。
+        values: 待更新字段键值对。
+
+    Returns:
+        命中且恰好更新一行时返回 ``True``，围栏失效时返回 ``False``。
+    """
+    stmt = (
+        update(KbDocument)
+        .where(
+            KbDocument.tenant_id == tenant_id,
+            KbDocument.kb_id == kb_id,
+            KbDocument.doc_uid == doc_uid,
+            KbDocument.processing_epoch == expected_epoch,
+        )
+        .values(**values)
+        .execution_options(synchronize_session="fetch")
+    )
+    result = cast(CursorResult[Any], await session.execute(stmt))
+    return (result.rowcount or 0) == 1
+
+
+async def execute_claimed_ingest_run(
+    session: AsyncSession,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    doc_uid: str,
+    run_uid: str,
+    worker_id: str = "worker-local",
+    storage_client: RustFSClient | None = None,
+    opensearch_gateway: OpenSearchGateway | None = None,
+    settings: BaseConfig | None = None,
+    store: HybridChunkIndexStore | None = None,
+) -> dict[str, Any] | None:
+    """认领文档独占执行权并完整运行入库流水线、切块与归档持久化、蓝绿切换及发件箱派发。
+
+    Args:
+        session: 异步数据库会话。
+        tenant_id: 租户标识。
+        kb_id: 知识库标识。
+        doc_uid: 文档全局唯一标识。
+        run_uid: 入库执行唯一标识。
+        worker_id: 执行节点或任务标识。
+        storage_client: 可选注入的 RustFS 对象存储客户端。
+        opensearch_gateway: 可选注入的 OpenSearch 异步网关。
+        settings: 可选应用配置实例。
+        store: 可选混合切块索引存储实例。
+
+    Returns:
+        执行成功时返回构建结果摘要字典；若因围栏被其他存活节点占用而无法认领则返回 ``None``。
+    """
+    cfg = settings or get_config()
+    storage = _resolve_storage_client(storage_client, cfg)
+    index_store = store or chunk_index_store
+
+    epoch = await claim_document_execution(
+        session,
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        doc_uid=doc_uid,
+    )
+    if epoch is None:
+        return None
+
+    try:
+        doc = (
+            await session.execute(
+                select(KbDocument).where(
+                    KbDocument.tenant_id == tenant_id,
+                    KbDocument.kb_id == kb_id,
+                    KbDocument.doc_uid == doc_uid,
+                ),
+            )
+        ).scalar_one_or_none()
+        ingest_run = (
+            await session.execute(
+                select(KbIngestRun).where(
+                    KbIngestRun.tenant_id == tenant_id,
+                    KbIngestRun.kb_id == kb_id,
+                    KbIngestRun.run_uid == run_uid,
+                ),
+            )
+        ).scalar_one_or_none()
+        if doc is None or ingest_run is None:
+            return None
+
+        saved_checkpoint = dict(ingest_run.checkpoint_json or {})
+        vision_policy = str(saved_checkpoint.get("vision_policy") or "strict")
+        raw_caller_tags = saved_checkpoint.get("caller_tags")
+        caller_tags = [str(tag) for tag in raw_caller_tags] if isinstance(raw_caller_tags, list) else []
+        raw_precheck_warnings = saved_checkpoint.get("precheck_warnings")
+        precheck_warnings = [dict(item) for item in raw_precheck_warnings if isinstance(item, dict)] if isinstance(raw_precheck_warnings, list) else []
+
+        doc_version = int(ingest_run.doc_version)
+        generation = int(ingest_run.generation)
+        build_uid = str(ingest_run.build_uid)
+        release_code = str(ingest_run.release_code)
+        effective_date = doc.effective_date
+        doc_sha256 = str(doc.doc_sha256)
+        raw_object_key = str(doc.raw_object_key)
+
+        ingest_run.run_epoch = epoch
+        ingest_run.run_status = IngestRunStatus.RUNNING.value
+        ingest_run.current_stage = "loading_source"
+        ingest_run.checkpoint_json = {
+            **saved_checkpoint,
+            "worker_id": worker_id,
+            "epoch": epoch,
+        }
+        await session.commit()
+
+        raw_bytes = await _storage_get_bytes(storage, storage.bucket_raw, raw_object_key)
+
+        ingest_run.current_stage = "executing_pipeline"
+        await session.commit()
+
+        release = (
+            await session.execute(
+                select(KbRelease).where(
+                    KbRelease.tenant_id == tenant_id,
+                    KbRelease.kb_id == kb_id,
+                    KbRelease.release_code == release_code,
+                ),
+            )
+        ).scalar_one_or_none()
+        if release is None:
+            _, release = await ensure_default_binding(session, tenant_id, kb_id)
+
+        pipeline_def = _resolve_ingest_pipeline_definition(release, doc.mime_type)
+        ensure_builtin_operators_registered()
+        compiled = compile_pipeline(pipeline_def)
+
+        source = SourceRef(
+            filename=doc.title,
+            mime_type=doc.mime_type,
+            sha256=doc_sha256,
+            size_bytes=len(raw_bytes),
+            raw_bytes=raw_bytes,
+            object_key=raw_object_key,
+        )
+        ingest_handlers = _build_ingest_handlers(
+            doc_title=doc.title,
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            doc_uid=doc.doc_uid,
+            doc_version=doc_version,
+            build_uid=build_uid,
+            vision_policy=vision_policy,
+            caller_tags=caller_tags,
+        )
+        bundle, _traces = await execute_pipeline(
+            compiled=compiled,
+            initial_input=source,
+            handlers=ingest_handlers,
+            context={
+                "tenant_id": tenant_id,
+                "kb_id": kb_id,
+                "doc_uid": doc.doc_uid,
+                "run_uid": run_uid,
+                "build_uid": build_uid,
+                "worker_id": worker_id,
+            },
+        )
+        dom: UnifiedDOM = bundle["dom"]
+        chunks: list[ChunkRecord] = list(bundle["chunks"])
+        all_warnings: list[dict[str, Any]] = [*precheck_warnings, *dom.warnings]
+
+        still_owner = await renew_document_heartbeat(
+            session,
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            doc_uid=doc.doc_uid,
+            expected_epoch=epoch,
+        )
+        if not still_owner:
+            logger.warning(
+                f"入库执行围栏已易主，放弃落盘: tenant_id={tenant_id}, kb_id={kb_id}, doc_uid={doc_uid}, epoch={epoch}",
+            )
+            return None
+
+        ingest_run.current_stage = "persisting_bundle"
+        await session.commit()
+
+        docpack_object_key = RustFSClient.build_docpack_key(doc_sha256, doc.doc_uid, doc_version)
+        tree_payload: dict[str, Any] = {
+            "doc_title": dom.doc_title,
+            "std_series_key": dom.std_series_key,
+            "std_year": dom.std_year,
+            "is_draft": dom.is_draft,
+            "root_nodes": [node.to_tree_dict() for node in dom.root_nodes],
+            "page_probes": [asdict(probe) for probe in dom.page_probes],
+        }
+        dom_archive_payload: dict[str, Any] = {
+            **tree_payload,
+            "total_tokens": dom.total_tokens,
+            "tags": dom.tags,
+            "relations": [
+                {
+                    "rel_type": rel.rel_type.value,
+                    "dst_std_key": rel.dst_std_key,
+                    "dst_year": rel.dst_year,
+                    "dst_clause": rel.dst_clause,
+                    "src_node_id": rel.src_node_id,
+                }
+                for rel in dom.relations
+            ],
+            "warnings": all_warnings,
+        }
+        chunks_archive_payload = [_serialize_chunk(chunk) for chunk in chunks]
+        docpack_manifest: dict[str, Any] = {
+            "tenant_id": tenant_id,
+            "kb_id": kb_id,
+            "doc_uid": doc.doc_uid,
+            "doc_version": doc_version,
+            "generation": generation,
+            "build_uid": build_uid,
+            "release_code": release_code,
+            "doc_sha256": doc_sha256,
+            "title": doc.title,
+            "mime_type": doc.mime_type,
+            "raw_object_key": raw_object_key,
+            "docpack_object_key": docpack_object_key,
+            "chunk_count": len(chunks),
+            "total_tokens": dom.total_tokens,
+            "warning_count": len(all_warnings),
+            "created_at": shanghai_now().isoformat(),
+        }
+        zip_bytes = await asyncio.to_thread(
+            _build_docpack_zip_bytes,
+            manifest=docpack_manifest,
+            dom_payload=dom_archive_payload,
+            chunks_payload=chunks_archive_payload,
+        )
+        await storage.put_object(
+            storage.bucket_docpack,
+            docpack_object_key,
+            zip_bytes,
+            content_type="application/zip",
+        )
+
+        # 持久化切块到 kb_doc_chunks（支持同一 build_uid 重试幂等覆盖）。
+        await session.execute(
+            delete(KbDocChunk).where(
+                KbDocChunk.tenant_id == tenant_id,
+                KbDocChunk.kb_id == kb_id,
+                KbDocChunk.doc_uid == doc.doc_uid,
+                KbDocChunk.build_uid == build_uid,
+            ),
+        )
+        for chunk in chunks:
+            session.add(_build_chunk_orm_row(chunk))
+
+        target_lifecycle, superseded_by_uid = await _check_pending_tombstones(
+            session,
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            dom=dom,
+        )
+
+        await _process_relations_and_lineage(
+            session,
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            doc=doc,
+            build_uid=build_uid,
+            dom=dom,
+            effective_date=effective_date,
+        )
+        await _upsert_canonical_tags(
+            session,
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            tags=dom.tags,
+        )
+
+        existing_build = (
+            await session.execute(
+                select(KbDocBuild).where(
+                    KbDocBuild.tenant_id == tenant_id,
+                    KbDocBuild.kb_id == kb_id,
+                    KbDocBuild.doc_uid == doc.doc_uid,
+                    KbDocBuild.doc_version == doc_version,
+                    KbDocBuild.generation == generation,
+                ),
+            )
+        ).scalar_one_or_none()
+        build_manifest = {
+            "doc_sha256": doc_sha256,
+            "release_code": release_code,
+            "chunk_count": len(chunks),
+            "docpack_object_key": docpack_object_key,
+        }
+        if existing_build is not None:
+            existing_build.build_uid = build_uid
+            existing_build.raw_object_key = raw_object_key
+            existing_build.docpack_object_key = docpack_object_key
+            existing_build.chunk_count = len(chunks)
+            existing_build.manifest_json = build_manifest
+        else:
+            session.add(
+                KbDocBuild(
+                    tenant_id=tenant_id,
+                    kb_id=kb_id,
+                    doc_uid=doc.doc_uid,
+                    doc_version=doc_version,
+                    generation=generation,
+                    build_uid=build_uid,
+                    raw_object_key=raw_object_key,
+                    docpack_object_key=docpack_object_key,
+                    chunk_count=len(chunks),
+                    manifest_json=build_manifest,
+                ),
+            )
+
+        existing_tree = (
+            await session.execute(
+                select(KbDocTree).where(
+                    KbDocTree.doc_uid == doc.doc_uid,
+                    KbDocTree.doc_version == doc_version,
+                    KbDocTree.build_uid == build_uid,
+                ),
+            )
+        ).scalar_one_or_none()
+        if existing_tree is not None:
+            existing_tree.tree_json = tree_payload
+            existing_tree.total_tokens = dom.total_tokens
+            existing_tree.warnings_json = all_warnings
+        else:
+            session.add(
+                KbDocTree(
+                    tenant_id=tenant_id,
+                    kb_id=kb_id,
+                    doc_uid=doc.doc_uid,
+                    doc_version=doc_version,
+                    build_uid=build_uid,
+                    tree_json=tree_payload,
+                    total_tokens=dom.total_tokens,
+                    warnings_json=all_warnings,
+                ),
+            )
+
+        has_degradation = bool(all_warnings)
+        final_ingest_status = DocumentIngestStatus.COMPLETED_WITH_DEGRADATION.value if has_degradation else DocumentIngestStatus.COMPLETED.value
+        final_run_status = IngestRunStatus.DEGRADED.value if has_degradation else IngestRunStatus.SUCCEEDED.value
+
+        doc_update_values: dict[str, Any] = {
+            "std_series_key": dom.std_series_key,
+            "std_year": dom.std_year,
+            "active_version": doc_version,
+            "active_build_uid": build_uid,
+            "docpack_object_key": docpack_object_key,
+            "lifecycle_status": target_lifecycle,
+            "ingest_status": final_ingest_status,
+            "heartbeat_time": None,
+        }
+        if superseded_by_uid is not None:
+            doc_update_values["superseded_by_doc_uid"] = superseded_by_uid
+
+        fenced_ok = await fenced_update_document(
+            session,
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            doc_uid=doc.doc_uid,
+            expected_epoch=epoch,
+            values=doc_update_values,
+        )
+        if not fenced_ok:
+            await session.rollback()
+            logger.warning(
+                f"蓝绿切换围栏校验失败，回滚旧 Worker 提交: tenant_id={tenant_id}, kb_id={kb_id}, doc_uid={doc_uid}, epoch={epoch}",
+            )
+            return None
+
+        ingest_run.run_status = final_run_status
+        ingest_run.current_stage = "completed"
+        ingest_run.error_code = None
+        ingest_run.error_detail = None
+        ingest_run.checkpoint_json = {
+            "worker_id": worker_id,
+            "epoch": epoch,
+            "chunk_count": len(chunks),
+            "warning_count": len(all_warnings),
+            "lifecycle_status": target_lifecycle,
+            "docpack_object_key": docpack_object_key,
+        }
+
+        outbox_event = await enqueue_outbox_event(
+            session,
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            doc_uid=doc.doc_uid,
+            doc_version=doc_version,
+            build_uid=build_uid,
+            dedup_key=deterministic_uuid5(
+                "outbox",
+                tenant_id,
+                kb_id,
+                doc.doc_uid,
+                doc_version,
+                build_uid,
+                OutboxEventType.UPSERT_INDEX.value,
+            ),
+            event_type=OutboxEventType.UPSERT_INDEX,
+            payload={
+                "doc_uid": doc.doc_uid,
+                "doc_version": doc_version,
+                "build_uid": build_uid,
+                "chunk_count": len(chunks),
+                "lifecycle_status": target_lifecycle,
+                "docpack_object_key": docpack_object_key,
+            },
+            auto_commit=False,
+        )
+
+        await session.commit()
+    except asyncio.CancelledError:
+        await session.rollback()
+        await fenced_update_document(
+            session,
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            doc_uid=doc_uid,
+            expected_epoch=epoch,
+            values={
+                "ingest_status": DocumentIngestStatus.QUEUED.value,
+                "heartbeat_time": None,
+            },
+        )
+        await session.execute(
+            update(KbIngestRun)
+            .where(
+                KbIngestRun.tenant_id == tenant_id,
+                KbIngestRun.kb_id == kb_id,
+                KbIngestRun.run_uid == run_uid,
+                KbIngestRun.run_status == IngestRunStatus.RUNNING.value,
+            )
+            .values(
+                run_status=IngestRunStatus.PENDING.value,
+                current_stage="queued",
+            ),
+        )
+        await session.commit()
+        raise
+    except Exception as exc:
+        await session.rollback()
+        error_code = str(getattr(exc, "custom_code", "INGEST_ERROR"))
+        error_detail = str(exc)[:2000]
+        await session.execute(
+            update(KbIngestRun)
+            .where(
+                KbIngestRun.tenant_id == tenant_id,
+                KbIngestRun.kb_id == kb_id,
+                KbIngestRun.run_uid == run_uid,
+            )
+            .values(
+                run_status=IngestRunStatus.FAILED.value,
+                error_code=error_code,
+                error_detail=error_detail,
+            ),
+        )
+        await fenced_update_document(
+            session,
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            doc_uid=doc_uid,
+            expected_epoch=epoch,
+            values={
+                "ingest_status": DocumentIngestStatus.FAILED.value,
+                "heartbeat_time": None,
+            },
+        )
+        await session.commit()
+        logger.exception(
+            f"文档入库执行失败: tenant_id={tenant_id}, kb_id={kb_id}, doc_uid={doc_uid}, run_uid={run_uid}",
+        )
+        raise
+
+    await dispatch_single_outbox_event(
+        session,
+        outbox_event,
+        opensearch_gateway=opensearch_gateway,
+        index_store=index_store,
+        settings=cfg,
+    )
+
+    return {
+        "http_status": 200,
+        "doc_uid": doc_uid,
+        "run_uid": run_uid,
+        "build_uid": build_uid,
+        "release_code": release_code,
+        "doc_version": doc_version,
+        "active_version": doc_version,
+        "lifecycle_status": target_lifecycle,
+        "ingest_status": final_ingest_status,
+        "run_status": final_run_status,
+        "chunk_count": len(chunks),
+        "warnings": all_warnings,
+        "docpack_object_key": docpack_object_key,
+        "idempotent_hit": False,
+    }
+
+
 async def submit_document(
     db: AsyncSession,
     *,
     tenant_id: str,
     kb_id: str,
     title: str,
-    content: str,
+    content: str | None = None,
+    content_base64: str | None = None,
+    raw_bytes: bytes | None = None,
     mime_type: str = "text/markdown",
     client_doc_id: str | None = None,
     effective_date: date | None = None,
@@ -377,15 +1241,19 @@ async def submit_document(
     wait_timeout_ms: int = 8000,
     settings: BaseConfig | None = None,
     store: HybridChunkIndexStore | None = None,
+    storage_client: RustFSClient | None = None,
+    opensearch_gateway: OpenSearchGateway | None = None,
 ) -> dict[str, Any]:
-    """执行文档同步预检、幂等短路、蓝绿隔离构建、血缘级联与事务发件箱入队。
+    """执行文档同步预检、原件持久化、幂等短路及双态（200 同步 / 202 异步）入库编排。
 
     Args:
         db: 异步数据库会话。
         tenant_id: 租户标识。
         kb_id: 知识库标识。
         title: 文档标题。
-        content: 文档正文内容。
+        content: 可选文档 UTF-8 文本正文内容。
+        content_base64: 可选文档原始二进制 Base64 编码字符串。
+        raw_bytes: 可选直接传入的原始字节流。
         mime_type: 文档 MIME 类型。
         client_doc_id: 可选上游业务系统幂等文档标识。
         effective_date: 可选文档生效日期。
@@ -394,6 +1262,8 @@ async def submit_document(
         wait_timeout_ms: 同步等待超时毫秒数（0 表示直接异步受理返回 202）。
         settings: 可选配置实例。
         store: 可选混合切块索引存储实例。
+        storage_client: 可选对象存储客户端实例。
+        opensearch_gateway: 可选 OpenSearch 异步网关实例。
 
     Returns:
         包含 http_status、文档与构建元数据、切块数及告警列表的结果字典。
@@ -402,17 +1272,23 @@ async def submit_document(
         CustomException: 预检失败（400/413/422）或围栏认领冲突（409）时抛出。
     """
     cfg = settings or get_config()
+    storage = _resolve_storage_client(storage_client, cfg)
     index_store = store or chunk_index_store
-    raw_bytes = content.encode("utf-8")
+    resolved_raw_bytes = _resolve_raw_bytes(
+        content=content,
+        content_base64=content_base64,
+        raw_bytes=raw_bytes,
+    )
 
     precheck_warnings = precheck_upload(
-        raw_bytes=raw_bytes,
+        raw_bytes=resolved_raw_bytes,
         mime_type=mime_type,
         max_upload_bytes=cfg.KB_MAX_UPLOAD_BYTES,
         vision_providers=cfg.KB_VISION_PROVIDERS,
         vision_policy=vision_policy,
+        filename=title,
     )
-    doc_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    doc_sha256 = hashlib.sha256(resolved_raw_bytes).hexdigest()
     binding, _release = await ensure_default_binding(db, tenant_id, kb_id)
 
     existing_doc: KbDocument | None = None
@@ -476,6 +1352,15 @@ async def submit_document(
             "idempotent_hit": True,
         }
 
+    # 先持久化原件字节到 RustFS，再落库文档与执行记录，确保 Worker 纯按 ID 读取。
+    raw_object_key = RustFSClient.build_raw_key(doc_sha256)
+    await storage.put_object(
+        storage.bucket_raw,
+        raw_object_key,
+        resolved_raw_bytes,
+        content_type=mime_type,
+    )
+
     if existing_doc is not None:
         doc = existing_doc
         next_version = int(doc.latest_version) + 1
@@ -485,8 +1370,8 @@ async def submit_document(
         doc.latest_version = next_version
         doc.effective_date = effective_date
         doc.ingest_status = DocumentIngestStatus.QUEUED.value
-        doc.raw_object_key = f"raw/{tenant_id}/{kb_id}/{doc.doc_uid}/v{next_version}"
-        await db.commit()
+        doc.heartbeat_time = None
+        doc.raw_object_key = raw_object_key
     else:
         doc_uid = generate_uuid7()
         next_version = 1
@@ -506,33 +1391,41 @@ async def submit_document(
             ingest_status=DocumentIngestStatus.QUEUED.value,
             processing_epoch=0,
             crash_count=0,
-            raw_object_key=f"raw/{tenant_id}/{kb_id}/{doc_uid}/v1",
+            raw_object_key=raw_object_key,
         )
         db.add(doc)
-        await db.commit()
 
     run_uid = generate_uuid7()
     build_uid = generate_uuid7()
+    queued_run = KbIngestRun(
+        run_uid=run_uid,
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        doc_uid=doc.doc_uid,
+        doc_version=next_version,
+        generation=int(binding.active_generation),
+        release_code=binding.active_release_code,
+        build_uid=build_uid,
+        run_epoch=int(doc.processing_epoch),
+        run_status=IngestRunStatus.PENDING.value,
+        current_stage="queued",
+        checkpoint_json={
+            "wait_timeout_ms": wait_timeout_ms,
+            "vision_policy": vision_policy,
+            "caller_tags": list(caller_tags or []),
+            "precheck_warnings": precheck_warnings,
+        },
+    )
+    db.add(queued_run)
+    await db.commit()
 
     if wait_timeout_ms == 0:
-        queued_run = KbIngestRun(
-            run_uid=run_uid,
+        _dispatch_ingest_async(
             tenant_id=tenant_id,
             kb_id=kb_id,
             doc_uid=doc.doc_uid,
-            doc_version=next_version,
-            generation=int(binding.active_generation),
-            release_code=binding.active_release_code,
-            build_uid=build_uid,
-            run_epoch=int(doc.processing_epoch),
-            run_status=IngestRunStatus.PENDING.value,
-            current_stage="queued",
-            checkpoint_json={
-                "wait_timeout_ms": 0,
-            },
+            run_uid=run_uid,
         )
-        db.add(queued_run)
-        await db.commit()
         return {
             "http_status": 202,
             "doc_uid": doc.doc_uid,
@@ -548,184 +1441,89 @@ async def submit_document(
             "idempotent_hit": False,
         }
 
-    epoch = await claim_document_execution(
-        db,
-        tenant_id=tenant_id,
-        kb_id=kb_id,
-        doc_uid=doc.doc_uid,
-    )
-    if epoch is None:
+    try:
+        executed = await asyncio.wait_for(
+            execute_claimed_ingest_run(
+                db,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                doc_uid=doc.doc_uid,
+                run_uid=run_uid,
+                worker_id="api-inline",
+                storage_client=storage,
+                opensearch_gateway=opensearch_gateway,
+                settings=cfg,
+                store=index_store,
+            ),
+            timeout=wait_timeout_ms / 1000.0,
+        )
+    except TimeoutError:
+        await db.rollback()
+        refreshed_doc = (
+            await db.execute(
+                select(KbDocument).where(
+                    KbDocument.tenant_id == tenant_id,
+                    KbDocument.kb_id == kb_id,
+                    KbDocument.doc_uid == doc.doc_uid,
+                ),
+            )
+        ).scalar_one_or_none()
+        if refreshed_doc is not None and refreshed_doc.ingest_status == DocumentIngestStatus.PROCESSING.value:
+            refreshed_doc.ingest_status = DocumentIngestStatus.QUEUED.value
+            refreshed_doc.heartbeat_time = None
+            refreshed_run = (
+                await db.execute(
+                    select(KbIngestRun).where(
+                        KbIngestRun.tenant_id == tenant_id,
+                        KbIngestRun.kb_id == kb_id,
+                        KbIngestRun.run_uid == run_uid,
+                    ),
+                )
+            ).scalar_one_or_none()
+            if refreshed_run is not None and refreshed_run.run_status == IngestRunStatus.RUNNING.value:
+                refreshed_run.run_status = IngestRunStatus.PENDING.value
+                refreshed_run.current_stage = "queued"
+            await db.commit()
+        _dispatch_ingest_async(
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            doc_uid=doc.doc_uid,
+            run_uid=run_uid,
+        )
+        return {
+            "http_status": 202,
+            "doc_uid": doc.doc_uid,
+            "run_uid": run_uid,
+            "build_uid": build_uid,
+            "release_code": binding.active_release_code,
+            "doc_version": next_version,
+            "active_version": int(refreshed_doc.active_version) if refreshed_doc is not None else int(doc.active_version),
+            "lifecycle_status": refreshed_doc.lifecycle_status if refreshed_doc is not None else doc.lifecycle_status,
+            "ingest_status": DocumentIngestStatus.QUEUED.value,
+            "chunk_count": 0,
+            "warnings": precheck_warnings,
+            "idempotent_hit": False,
+        }
+
+    if executed is None:
         raise CustomException(
             status_code=409,
             detail=f"文档当前无法认领入库执行权: doc_uid={doc.doc_uid}",
             custom_code=40920,
         )
 
-    ingest_run = KbIngestRun(
-        run_uid=run_uid,
-        tenant_id=tenant_id,
-        kb_id=kb_id,
-        doc_uid=doc.doc_uid,
-        doc_version=next_version,
-        generation=int(binding.active_generation),
-        release_code=binding.active_release_code,
-        build_uid=build_uid,
-        run_epoch=epoch,
-        run_status=IngestRunStatus.RUNNING.value,
-        current_stage="dom_build",
-    )
-    db.add(ingest_run)
-    await db.flush()
-
-    source = SourceRef(
-        filename=title,
-        mime_type=mime_type,
-        sha256=doc_sha256,
-        size_bytes=len(raw_bytes),
-        raw_bytes=raw_bytes,
-        object_key=doc.raw_object_key,
-    )
-    dom = build_unified_dom(
-        source,
-        doc_title=title,
-        allow_partial_vision=vision_policy == "allow_partial",
-    )
-    _merge_caller_tags(dom, caller_tags)
-    all_warnings: list[dict[str, Any]] = [*precheck_warnings, *dom.warnings]
-
-    chunks = chunk_unified_dom(
-        dom,
-        tenant_id=tenant_id,
-        kb_id=kb_id,
-        doc_uid=doc.doc_uid,
-        doc_version=next_version,
-        build_uid=build_uid,
-    )
-
-    doc.std_series_key = dom.std_series_key
-    doc.std_year = dom.std_year
-
-    target_lifecycle, superseded_by_uid = await _check_pending_tombstones(
-        db,
-        tenant_id=tenant_id,
-        kb_id=kb_id,
-        dom=dom,
-    )
-    if superseded_by_uid is not None:
-        doc.superseded_by_doc_uid = superseded_by_uid
-
-    await _process_relations_and_lineage(
-        db,
-        tenant_id=tenant_id,
-        kb_id=kb_id,
-        doc=doc,
-        build_uid=build_uid,
-        dom=dom,
-        effective_date=effective_date,
-    )
-    await _upsert_canonical_tags(
-        db,
-        tenant_id=tenant_id,
-        kb_id=kb_id,
-        tags=dom.tags,
-    )
-
-    db.add(
-        KbDocBuild(
-            tenant_id=tenant_id,
-            kb_id=kb_id,
-            doc_uid=doc.doc_uid,
-            doc_version=next_version,
-            generation=int(binding.active_generation),
-            build_uid=build_uid,
-            raw_object_key=doc.raw_object_key,
-            chunk_count=len(chunks),
-            manifest_json={
-                "doc_sha256": doc_sha256,
-                "release_code": binding.active_release_code,
-                "chunk_count": len(chunks),
-            },
-        ),
-    )
-    db.add(
-        KbDocTree(
-            tenant_id=tenant_id,
-            kb_id=kb_id,
-            doc_uid=doc.doc_uid,
-            doc_version=next_version,
-            build_uid=build_uid,
-            tree_json={
-                "doc_title": dom.doc_title,
-                "std_series_key": dom.std_series_key,
-                "std_year": dom.std_year,
-                "is_draft": dom.is_draft,
-                "root_nodes": [node.to_tree_dict() for node in dom.root_nodes],
-                "page_probes": [asdict(probe) for probe in dom.page_probes],
-            },
-            total_tokens=dom.total_tokens,
-            warnings_json=all_warnings,
-        ),
-    )
-
-    has_degradation = bool(all_warnings)
-    doc.active_version = next_version
-    doc.active_build_uid = build_uid
-    doc.lifecycle_status = target_lifecycle
-    doc.ingest_status = DocumentIngestStatus.COMPLETED_WITH_DEGRADATION.value if has_degradation else DocumentIngestStatus.COMPLETED.value
-    doc.heartbeat_time = None
-
-    ingest_run.run_status = IngestRunStatus.DEGRADED.value if has_degradation else IngestRunStatus.SUCCEEDED.value
-    ingest_run.current_stage = "completed"
-    ingest_run.checkpoint_json = {
-        "chunk_count": len(chunks),
-        "warning_count": len(all_warnings),
-        "lifecycle_status": target_lifecycle,
-    }
-
-    await db.commit()
-
-    # 蓝绿切换：清除旧构建尾块并写入新构建切块。
-    index_store.delete_document_builds(tenant_id, kb_id, doc.doc_uid)
-    index_store.upsert_build(tenant_id, kb_id, doc.doc_uid, build_uid, chunks)
-
-    await enqueue_outbox_event(
-        db,
-        tenant_id=tenant_id,
-        kb_id=kb_id,
-        doc_uid=doc.doc_uid,
-        doc_version=next_version,
-        build_uid=build_uid,
-        dedup_key=deterministic_uuid5(
-            "outbox",
-            tenant_id,
-            kb_id,
-            doc.doc_uid,
-            next_version,
-            build_uid,
-            OutboxEventType.UPSERT_INDEX.value,
-        ),
-        event_type=OutboxEventType.UPSERT_INDEX,
-        payload={
-            "doc_uid": doc.doc_uid,
-            "doc_version": next_version,
-            "build_uid": build_uid,
-            "chunk_count": len(chunks),
-            "lifecycle_status": target_lifecycle,
-        },
-    )
-
     return {
         "http_status": 200,
-        "doc_uid": doc.doc_uid,
-        "run_uid": run_uid,
-        "build_uid": build_uid,
-        "release_code": binding.active_release_code,
-        "doc_version": next_version,
-        "active_version": int(doc.active_version),
-        "lifecycle_status": doc.lifecycle_status,
-        "ingest_status": doc.ingest_status,
-        "chunk_count": len(chunks),
-        "warnings": all_warnings,
+        "doc_uid": executed["doc_uid"],
+        "run_uid": executed["run_uid"],
+        "build_uid": executed["build_uid"],
+        "release_code": executed["release_code"],
+        "doc_version": executed["doc_version"],
+        "active_version": executed["active_version"],
+        "lifecycle_status": executed["lifecycle_status"],
+        "ingest_status": executed["ingest_status"],
+        "chunk_count": executed["chunk_count"],
+        "warnings": executed["warnings"],
         "idempotent_hit": False,
     }
 
@@ -772,6 +1570,7 @@ async def get_document_detail(
         "ingest_status": doc.ingest_status,
         "processing_epoch": int(doc.processing_epoch),
         "crash_count": int(doc.crash_count),
+        "docpack_object_key": doc.docpack_object_key,
     }
 
 
@@ -854,6 +1653,32 @@ async def list_document_chunks(
     if doc.lifecycle_status == DocumentLifecycleStatus.DELETED.value or not doc.active_build_uid:
         return query_result(records=[], now_page=page, total=0)
 
+    if not index_store.has_build(tenant_id, kb_id, doc_uid, doc.active_build_uid):
+        chunk_rows = list(
+            (
+                await db.execute(
+                    select(KbDocChunk)
+                    .where(
+                        KbDocChunk.tenant_id == tenant_id,
+                        KbDocChunk.kb_id == kb_id,
+                        KbDocChunk.doc_uid == doc_uid,
+                        KbDocChunk.build_uid == doc.active_build_uid,
+                    )
+                    .order_by(KbDocChunk.chunk_index.asc()),
+                )
+            )
+            .scalars()
+            .all(),
+        )
+        if chunk_rows:
+            index_store.hydrate_build_from_rows(
+                tenant_id,
+                kb_id,
+                doc_uid,
+                doc.active_build_uid,
+                chunk_rows,
+            )
+
     all_chunks = index_store.list_doc_chunks(
         tenant_id,
         kb_id,
@@ -872,8 +1697,10 @@ async def delete_document(
     kb_id: str,
     doc_uid: str,
     store: HybridChunkIndexStore | None = None,
+    settings: BaseConfig | None = None,
+    opensearch_gateway: OpenSearchGateway | None = None,
 ) -> dict[str, Any]:
-    """逻辑删除文档、清理内存倒排索引并写入 DELETE_VERSION 事务发件箱。"""
+    """逻辑删除文档、清理内存倒排索引并写入与派发 DELETE_VERSION 事务发件箱。"""
     doc = (
         await db.execute(
             select(KbDocument).where(
@@ -894,12 +1721,8 @@ async def delete_document(
     doc.lifecycle_status = DocumentLifecycleStatus.DELETED.value
     doc.active_version = 0
     doc.active_build_uid = None
-    await db.commit()
 
-    index_store = store or chunk_index_store
-    index_store.delete_document_builds(tenant_id, kb_id, doc_uid)
-
-    await enqueue_outbox_event(
+    outbox_event = await enqueue_outbox_event(
         db,
         tenant_id=tenant_id,
         kb_id=kb_id,
@@ -921,6 +1744,17 @@ async def delete_document(
             "previous_build_uid": previous_build_uid,
             "lifecycle_status": DocumentLifecycleStatus.DELETED.value,
         },
+        auto_commit=False,
+    )
+    await db.commit()
+
+    index_store = store or chunk_index_store
+    await dispatch_single_outbox_event(
+        db,
+        outbox_event,
+        opensearch_gateway=opensearch_gateway,
+        index_store=index_store,
+        settings=settings,
     )
 
     return {

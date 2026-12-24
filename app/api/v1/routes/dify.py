@@ -6,7 +6,7 @@
 
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, Header
+from fastapi import APIRouter, Depends, Header, Request
 from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -33,21 +33,31 @@ def _index_citations(raw_citations: Any) -> dict[str, dict[str, Any]]:
     summary="Dify 外部知识库标准检索接口",
 )
 async def dify_retrieval(
+    request: Request,
     payload: DifyRetrievalIn,
     db: Annotated[AsyncSession, Depends(get_db_session)],
     x_tenant_id: Annotated[str | None, Header(alias="X-Tenant-ID")] = None,
     x_kb_id: Annotated[str | None, Header(alias="X-KB-ID")] = None,
     x_authorized_kb_ids: Annotated[str | None, Header(alias="X-Authorized-KB-IDs")] = None,
     x_allow_historical: Annotated[bool, Header(alias="X-Allow-Historical")] = False,
+    authorization: Annotated[str | None, Header(alias="Authorization")] = None,
+    x_service_token: Annotated[str | None, Header(alias="X-Service-Token")] = None,
+    x_gateway_timestamp: Annotated[str | None, Header(alias="X-Gateway-Timestamp")] = None,
+    x_gateway_signature: Annotated[str | None, Header(alias="X-Gateway-Signature")] = None,
 ) -> JSONResponse:
     """校验授权知识库集合并按 Dify 外部知识库协议格式返回 records 列表。"""
     scope = get_tenant_scope(
+        request=request,
         x_tenant_id=x_tenant_id,
         x_kb_id=x_kb_id or payload.knowledge_id,
         x_authorized_kb_ids=x_authorized_kb_ids,
         x_allow_historical=x_allow_historical,
+        authorization=authorization,
+        x_service_token=x_service_token,
+        x_gateway_timestamp=x_gateway_timestamp,
+        x_gateway_signature=x_gateway_signature,
     )
-    if x_authorized_kb_ids is not None and payload.knowledge_id not in scope.authorized_kb_ids:
+    if payload.knowledge_id not in scope.authorized_kb_ids:
         raise CustomException(
             status_code=403,
             detail="当前请求未获目标知识库访问授权",

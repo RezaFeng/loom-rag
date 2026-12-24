@@ -5,23 +5,22 @@
 """文档异步入库、陈旧心跳自愈与发件箱批量派发 Celery 任务入口。"""
 
 import asyncio
+import os
 from typing import Any
 
+from celery.app.task import Task as CeleryTask
 from loguru import logger
-from sqlalchemy import select
 
-from app.core.enums import DocumentIngestStatus, IngestRunStatus
+from app.core.config import BaseConfig, get_config
 from app.db import session as db_session
-from app.models.document import KbDocument, KbIngestRun
-from app.services.fencing_service import (
-    claim_document_execution,
-    reconcile_stale_documents,
-    record_worker_crash,
-)
+from app.integrations.opensearch import OpenSearchGateway
+from app.integrations.storage import RustFSClient
+from app.retrieval.index_backend import HybridChunkIndexStore
+from app.services.document_service import execute_claimed_ingest_run
+from app.services.fencing_service import reconcile_stale_documents
 from app.services.outbox_service import (
-    ack_outbox_target,
     claim_pending_outbox_batch,
-    fail_outbox_attempt,
+    dispatch_single_outbox_event,
 )
 from app.tasks.celery_app import QUEUE_P1_FASTTRACK, QUEUE_P2_BULK, celery_app
 
@@ -36,18 +35,31 @@ async def _execute_ingest_job(
     kb_id: str,
     doc_uid: str,
     run_uid: str,
+    *,
+    worker_id: str | None = None,
+    storage_client: RustFSClient | None = None,
+    opensearch_gateway: OpenSearchGateway | None = None,
+    settings: BaseConfig | None = None,
+    store: HybridChunkIndexStore | None = None,
 ) -> dict[str, Any]:
-    """按仅传 ID 契约在数据库会话中认领围栏并推进异步入库任务状态。"""
+    """按仅传 ID 契约完整执行已认领的文档入库流水线与发件箱派发。"""
+    resolved_worker_id = worker_id or f"celery-worker-{os.getpid()}"
     async with db_session.AsyncSessionLocal() as db:
-        epoch = await claim_document_execution(
+        result = await execute_claimed_ingest_run(
             db,
             tenant_id=tenant_id,
             kb_id=kb_id,
             doc_uid=doc_uid,
+            run_uid=run_uid,
+            worker_id=resolved_worker_id,
+            storage_client=storage_client,
+            opensearch_gateway=opensearch_gateway,
+            settings=settings,
+            store=store,
         )
-        if epoch is None:
+        if result is None:
             logger.warning(
-                f"异步入库任务无法认领执行权（文档不存在或已熔断）: tenant_id={tenant_id}, kb_id={kb_id}, doc_uid={doc_uid}",
+                f"异步入库任务无法认领执行权（已有存活节点持有或已熔断）: tenant_id={tenant_id}, kb_id={kb_id}, doc_uid={doc_uid}",
             )
             return {
                 "status": "skipped",
@@ -55,48 +67,16 @@ async def _execute_ingest_job(
                 "run_uid": run_uid,
             }
 
-        try:
-            run = (
-                await db.execute(
-                    select(KbIngestRun).where(
-                        KbIngestRun.tenant_id == tenant_id,
-                        KbIngestRun.kb_id == kb_id,
-                        KbIngestRun.run_uid == run_uid,
-                    ),
-                )
-            ).scalar_one_or_none()
-            doc = (
-                await db.execute(
-                    select(KbDocument).where(
-                        KbDocument.tenant_id == tenant_id,
-                        KbDocument.kb_id == kb_id,
-                        KbDocument.doc_uid == doc_uid,
-                    ),
-                )
-            ).scalar_one_or_none()
-
-            if run is not None:
-                run.run_epoch = epoch
-                run.run_status = IngestRunStatus.RUNNING.value
-                run.current_stage = "worker_claimed"
-            if doc is not None and doc.ingest_status == DocumentIngestStatus.PROCESSING.value:
-                doc.processing_epoch = epoch
-            await db.commit()
-            return {
-                "status": "claimed",
-                "doc_uid": doc_uid,
-                "run_uid": run_uid,
-                "epoch": epoch,
-            }
-        except RuntimeError:
-            await record_worker_crash(
-                db,
-                tenant_id=tenant_id,
-                kb_id=kb_id,
-                doc_uid=doc_uid,
-                expected_epoch=epoch,
-            )
-            raise
+        return {
+            "status": "completed",
+            "doc_uid": doc_uid,
+            "run_uid": run_uid,
+            "build_uid": result["build_uid"],
+            "chunk_count": result["chunk_count"],
+            "ingest_status": result["ingest_status"],
+            "run_status": result["run_status"],
+            "docpack_object_key": result.get("docpack_object_key"),
+        }
 
 
 @celery_app.task(
@@ -144,16 +124,34 @@ def dispatch_ingest_task(
         Celery 异步任务标识字符串。
     """
     target_queue = QUEUE_P2_BULK if is_bulk else QUEUE_P1_FASTTRACK
-    async_result = run_ingest_task.apply_async(
-        args=(
-            tenant_id,
-            kb_id,
-            doc_uid,
-            run_uid,
-        ),
-        queue=target_queue,
-    )
-    return str(async_result.id)
+    settings = get_config()
+    apply_async_fn = run_ingest_task.apply_async
+    is_default_apply_async = getattr(apply_async_fn, "__func__", None) is CeleryTask.apply_async
+    if not settings.REDIS_ENABLED and not settings.CELERY_BROKER_URL and not celery_app.conf.task_always_eager and is_default_apply_async:
+        logger.warning(
+            f"离线单机模式未启用 Celery Broker，任务保留在 QUEUED 状态等待执行: run_uid={run_uid}",
+        )
+        return f"local-queued:{run_uid}"
+
+    try:
+        async_result = apply_async_fn(
+            args=(
+                tenant_id,
+                kb_id,
+                doc_uid,
+                run_uid,
+            ),
+            queue=target_queue,
+            retry=False,
+        )
+        return str(async_result.id)
+    except Exception as exc:
+        if not settings.REDIS_ENABLED and not settings.CELERY_BROKER_URL:
+            logger.warning(
+                f"离线单机模式未连接 Celery Broker，任务保留在 QUEUED 状态等待执行: run_uid={run_uid}, err={exc}",
+            )
+            return f"local-queued:{run_uid}"
+        raise
 
 
 async def _reconcile_stale_job(
@@ -196,8 +194,12 @@ def reconcile_stale_documents_task(
 async def _dispatch_outbox_batch_job(
     batch_size: int = 50,
     lease_seconds: int = 30,
+    *,
+    opensearch_gateway: OpenSearchGateway | None = None,
+    index_store: HybridChunkIndexStore | None = None,
+    settings: BaseConfig | None = None,
 ) -> dict[str, Any]:
-    """异步批量认领并确认待派发的事务发件箱事件。"""
+    """异步批量认领并真实派发事务发件箱事件，仅在全部目标成功时确认。"""
     async with db_session.AsyncSessionLocal() as db:
         events = await claim_pending_outbox_batch(
             db,
@@ -207,15 +209,16 @@ async def _dispatch_outbox_batch_job(
         acked = 0
         failed = 0
         for event in events:
-            try:
-                await ack_outbox_target(
-                    db,
-                    event_id=event.id,
-                    completed_bit=int(event.target_mask),
-                )
+            result = await dispatch_single_outbox_event(
+                db,
+                event,
+                opensearch_gateway=opensearch_gateway,
+                index_store=index_store,
+                settings=settings,
+            )
+            if result.get("acked"):
                 acked += 1
-            except RuntimeError:
-                await fail_outbox_attempt(db, event_id=event.id)
+            else:
                 failed += 1
         return {
             "claimed": len(events),

@@ -1,38 +1,53 @@
 # -*- coding: utf-8 -*-
-# @Time    : 2026-12-24 17:24:00
+# @Time    : 2026-12-24 18:12:00
 # @Author  : yangyuexiong
 # @File    : precheck.py
-"""上传同步预检、CMap 乱码探针与标签规格差异否决器。"""
+"""上传同步预检、魔数与容器壳套图识别、CMap 乱码探针及标签规格差异否决器。"""
 
 import io
 import re
+import xml.etree.ElementTree as ET
 import zipfile
 from typing import Any
 
 from app.core.custom_exception import CustomException
+from app.documents.decoders import (
+    DocumentFormat,
+    count_tiff_pages,
+    decode_docx,
+    decode_ofd,
+    decode_pptx,
+    detect_document_format,
+    sample_pdf_pages,
+)
 
-_IMAGE_MIME_PREFIX = "image/"
-_ZIP_LIKE_MIMES: frozenset[str] = frozenset(
+_IMAGE_FORMATS: frozenset[DocumentFormat] = frozenset(
     {
-        "application/zip",
-        "application/x-zip-compressed",
-        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-        "application/ofd",
+        DocumentFormat.PNG,
+        DocumentFormat.JPEG,
+        DocumentFormat.TIFF,
+        DocumentFormat.GIF,
     },
 )
-_IMAGE_SIGNATURES: tuple[bytes, ...] = (
-    b"\x89PNG\r\n\x1a\n",
-    b"\xff\xd8\xff",
-    b"GIF87a",
-    b"GIF89a",
-    b"II*\x00",
-    b"MM\x00*",
+_ZIP_CONTAINER_FORMATS: frozenset[DocumentFormat] = frozenset(
+    {
+        DocumentFormat.DOCX,
+        DocumentFormat.XLSX,
+        DocumentFormat.PPTX,
+        DocumentFormat.OFD,
+        DocumentFormat.ZIP,
+    },
 )
+_SHELL_SCAN_FORMATS: frozenset[DocumentFormat] = frozenset(
+    {
+        DocumentFormat.DOCX,
+        DocumentFormat.PPTX,
+        DocumentFormat.OFD,
+    },
+)
+_SHELL_SCAN_MIN_CHARS = 30
+_PDF_PRECHECK_MAX_SAMPLES = 16
 
-_PDF_BT_PATTERN = re.compile(rb"\bBT\b")
-_PDF_TEXT_OP_PATTERN = re.compile(rb"\b(?:Tj|TJ)\b")
 _SCAN_PAGE_MARKERS: tuple[bytes, ...] = (
     b"---SCAN_PAGE---",
     b"<!--SCAN_PAGE-->",
@@ -61,18 +76,6 @@ _ANTONYM_PAIRS: tuple[tuple[str, str], ...] = (
 )
 
 
-def _is_image_payload(raw_bytes: bytes, mime_type: str) -> bool:
-    """判断上传字节流是否为纯图片文件。"""
-    if mime_type.startswith(_IMAGE_MIME_PREFIX):
-        return True
-    return any(raw_bytes.startswith(sig) for sig in _IMAGE_SIGNATURES)
-
-
-def _is_zip_payload(raw_bytes: bytes, mime_type: str) -> bool:
-    """判断上传字节流是否为 ZIP/Office/OFD 容器格式。"""
-    return mime_type in _ZIP_LIKE_MIMES or raw_bytes.startswith(b"PK\x03\x04")
-
-
 def _validate_zip_container(raw_bytes: bytes) -> None:
     """校验 ZIP 容器完整性并拦截路径穿越攻击。"""
     try:
@@ -80,7 +83,8 @@ def _validate_zip_container(raw_bytes: bytes) -> None:
             for member_name in archive.namelist():
                 normalized = member_name.replace("\\", "/")
                 parts = normalized.split("/")
-                if normalized.startswith("/") or ".." in parts:
+                has_drive_prefix = bool(parts and ":" in parts[0])
+                if normalized.startswith("/") or ".." in parts or has_drive_prefix:
                     raise CustomException(
                         status_code=422,
                         detail=f"ERR_ZIP_SLIP: 检测到非法压缩包路径穿越条目 {member_name}",
@@ -94,6 +98,40 @@ def _validate_zip_container(raw_bytes: bytes) -> None:
         ) from exc
 
 
+def _check_shell_scan_container(
+    raw_bytes: bytes,
+    doc_format: DocumentFormat,
+    has_vision: bool,
+) -> None:
+    """检测 DOCX/PPTX/OFD 壳套图扫描文档（正文少于 30 字符且含内嵌媒体图片）。"""
+    try:
+        if doc_format == DocumentFormat.DOCX:
+            decoded = decode_docx(raw_bytes)
+        elif doc_format == DocumentFormat.PPTX:
+            decoded = decode_pptx(raw_bytes)
+        elif doc_format == DocumentFormat.OFD:
+            decoded = decode_ofd(raw_bytes)
+        else:
+            return
+    except (zipfile.BadZipFile, ET.ParseError, ValueError) as exc:
+        raise CustomException(
+            status_code=422,
+            detail="ERR_BAD_ZIP: Office/OFD 容器内部结构损坏或包含非法 XML 声明",
+            custom_code=42204,
+        ) from exc
+
+    visible_chars = len(re.sub(r"\s+", "", decoded.full_text))
+    if visible_chars < _SHELL_SCAN_MIN_CHARS and decoded.media_count > 0 and not has_vision:
+        raise CustomException(
+            status_code=422,
+            detail=(
+                f"ERR_NO_VISION_PROVIDER: 检测到 {doc_format.value.upper()} 壳套图扫描文档"
+                f"（可见正文 {visible_chars} 字、内嵌图片 {decoded.media_count} 张），且未配置可用视觉解析服务"
+            ),
+            custom_code=42201,
+        )
+
+
 def _has_scan_marker(raw_bytes: bytes) -> bool:
     """检查字节流中是否包含显式扫描页标记。"""
     return any(marker in raw_bytes for marker in _SCAN_PAGE_MARKERS)
@@ -105,8 +143,9 @@ def precheck_upload(
     max_upload_bytes: int,
     vision_providers: list[str],
     vision_policy: str = "strict",
+    filename: str = "",
 ) -> list[dict[str, Any]]:
-    """执行上传入口同步预检（空文件、超限、加密、纯扫描件、混合扫描页与压缩包安全）。
+    """执行上传入口同步预检（空文件、超限、魔数与容器安全、加密、纯扫描件、壳套图与混合扫描页）。
 
     Args:
         raw_bytes: 上传文件原始字节流。
@@ -114,12 +153,13 @@ def precheck_upload(
         max_upload_bytes: 允许的最大文件字节数。
         vision_providers: 当前可用的外部视觉解析提供方列表。
         vision_policy: 混合扫描页策略（``strict`` 或 ``allow_partial``）。
+        filename: 可选原始文件名，用于辅助格式识别。
 
     Returns:
         非阻断性告警列表（例如 ``allow_partial`` 策略下的扫描页跳过告警）。
 
     Raises:
-        CustomException: 当文件为空、超限、加密、缺少视觉服务或存在 Zip Slip 时抛出。
+        CustomException: 当文件为空、超限、加密、损坏、缺少视觉服务或存在 Zip Slip 时抛出。
     """
     if not raw_bytes:
         raise CustomException(
@@ -138,41 +178,47 @@ def precheck_upload(
     normalized_mime = mime_type.lower().strip()
     has_vision = len(vision_providers) > 0
     warnings: list[dict[str, Any]] = []
+    doc_format = detect_document_format(filename, raw_bytes, mime_type=normalized_mime)
 
-    if _is_image_payload(raw_bytes, normalized_mime):
+    if doc_format in _IMAGE_FORMATS:
         if not has_vision:
+            if doc_format == DocumentFormat.TIFF:
+                tiff_pages = count_tiff_pages(raw_bytes)
+                detail = f"ERR_NO_VISION_PROVIDER: 未配置可用视觉解析服务，无法解析 {tiff_pages} 页 TIFF 图像文档"
+            else:
+                detail = "ERR_NO_VISION_PROVIDER: 未配置可用视觉解析服务，无法解析纯图片文档"
             raise CustomException(
                 status_code=422,
-                detail="ERR_NO_VISION_PROVIDER: 未配置可用视觉解析服务，无法解析纯图片文档",
+                detail=detail,
                 custom_code=42201,
             )
         return warnings
 
-    is_pdf = normalized_mime == "application/pdf" or raw_bytes.startswith(b"%PDF-")
-    if is_pdf:
-        if b"/Encrypt" in raw_bytes:
+    if doc_format == DocumentFormat.PDF:
+        sample = sample_pdf_pages(raw_bytes, max_samples=_PDF_PRECHECK_MAX_SAMPLES)
+        if sample.is_encrypted:
             raise CustomException(
                 status_code=422,
                 detail="ERR_ENCRYPTED_DOCUMENT: 检测到加密 PDF 文档，请先解除密码保护",
                 custom_code=42202,
             )
 
-        has_text_ops = bool(_PDF_BT_PATTERN.search(raw_bytes) and _PDF_TEXT_OP_PATTERN.search(raw_bytes))
-        has_scan = _has_scan_marker(raw_bytes)
-
-        if not has_text_ops and not has_vision:
+        if sample.digital_pages == 0 and not has_vision:
             raise CustomException(
                 status_code=422,
                 detail="ERR_NO_VISION_PROVIDER: 检测到纯扫描 PDF 且未配置可用视觉解析服务",
                 custom_code=42201,
             )
 
-        if has_text_ops and has_scan and not has_vision:
+        if sample.digital_pages > 0 and sample.scan_pages > 0 and not has_vision:
             if vision_policy == "allow_partial":
                 warnings.append(
                     {
                         "code": "PARTIAL_VISION_SKIPPED",
                         "message": "文档包含扫描页，已按 allow_partial 策略跳过扫描页并放行数字页",
+                        "total_pages": sample.total_pages,
+                        "sampled_pages": len(sample.sampled_pages),
+                        "scan_pages": sample.scan_pages,
                     },
                 )
             else:
@@ -183,8 +229,10 @@ def precheck_upload(
                 )
         return warnings
 
-    if _is_zip_payload(raw_bytes, normalized_mime):
+    if doc_format in _ZIP_CONTAINER_FORMATS:
         _validate_zip_container(raw_bytes)
+        if doc_format in _SHELL_SCAN_FORMATS:
+            _check_shell_scan_container(raw_bytes, doc_format, has_vision)
         return warnings
 
     if _has_scan_marker(raw_bytes) and not has_vision:

@@ -1,26 +1,17 @@
 # -*- coding: utf-8 -*-
-# @Time    : 2026-12-24 17:24:00
+# @Time    : 2026-12-24 18:14:00
 # @Author  : yangyuexiong
 # @File    : dom_builder.py
-"""统一文档结构（Unified DOM）解析器与结构修复器。"""
+"""统一文档结构（Unified DOM）多格式解析器与五层结构构建器。"""
 
 import re
-from html import unescape
 from typing import Any
 
 from app.core.enums import BBoxPrecision, ContentLayer, TagDimension
+from app.documents.decoders import DecodedBlock, DocumentFormat, decode_document
 from app.documents.precheck import probe_text_garbled
 from app.pipelines.contracts import DOMNode, PageProbeReport, SourceRef, UnifiedDOM
 from app.profiles.policies import extract_doc_series_metadata, extract_document_relations
-
-_PDF_TJ_PATTERN = re.compile(rb"\((?P<text>(?:\\.|[^\\()])*)\)\s*Tj")
-_PDF_TJ_ARRAY_PATTERN = re.compile(rb"\[(?P<array>[^\]]*)\]\s*TJ")
-_PDF_INNER_STR_PATTERN = re.compile(rb"\((?P<text>(?:\\.|[^\\()])*)\)")
-
-_HTML_TABLE_PATTERN = re.compile(r"<table\b[^>]*>(.*?)</table>", re.IGNORECASE | re.DOTALL)
-_HTML_ROW_PATTERN = re.compile(r"<tr\b[^>]*>(.*?)</tr>", re.IGNORECASE | re.DOTALL)
-_HTML_CELL_PATTERN = re.compile(r"<t[hd]\b[^>]*>(.*?)</t[hd]>", re.IGNORECASE | re.DOTALL)
-_HTML_TAG_PATTERN = re.compile(r"<[^>]+>")
 
 _MD_HEADING_PATTERN = re.compile(r"^(?P<hashes>#{1,6})\s+(?P<title>.+?)\s*$")
 _CN_PART_CHAPTER_PATTERN = re.compile(r"^第[一二三四五六七八九十百千\d]+[篇章]\s*.*$")
@@ -35,86 +26,6 @@ _SPEC_TAG_PATTERN = re.compile(
     re.IGNORECASE,
 )
 _TOKEN_ESTIMATE_PATTERN = re.compile(r"[\u4e00-\u9fff]|[A-Za-z0-9_./-]+")
-
-
-def _unescape_pdf_literal(raw_fragment: bytes) -> str:
-    """反转义 PDF 字面量字符串并按 UTF-8 解码。"""
-    text = raw_fragment.decode("utf-8", errors="replace")
-    replacements = (
-        ("\\(", "("),
-        ("\\)", ")"),
-        ("\\\\", "\\"),
-        ("\\n", "\n"),
-        ("\\r", "\r"),
-        ("\\t", "\t"),
-    )
-    for src, dst in replacements:
-        text = text.replace(src, dst)
-    return text
-
-
-def _decode_pdf_bytes(raw_bytes: bytes) -> str:
-    """从原生 PDF 文本流中提取页面文本及分页/扫描页标记。"""
-    if b"---PAGE---" in raw_bytes or b"---SCAN_PAGE---" in raw_bytes:
-        raw_text = raw_bytes.decode("utf-8", errors="replace")
-        pages: list[str] = []
-        for segment in raw_text.split("---PAGE---"):
-            if "---SCAN_PAGE---" in segment:
-                pages.append("---SCAN_PAGE---")
-                continue
-            seg_bytes = segment.encode("utf-8", errors="replace")
-            extracted = _extract_pdf_tj_text(seg_bytes)
-            pages.append(extracted if extracted else segment.strip())
-        return "\n---PAGE---\n".join(pages)
-
-    extracted = _extract_pdf_tj_text(raw_bytes)
-    if extracted:
-        return extracted
-    return raw_bytes.decode("utf-8", errors="replace")
-
-
-def _extract_pdf_tj_text(raw_bytes: bytes) -> str:
-    """提取 PDF 字节流中的 Tj 与 TJ 文本算子内容。"""
-    fragments: list[tuple[int, str]] = [(match.start(), _unescape_pdf_literal(match.group("text"))) for match in _PDF_TJ_PATTERN.finditer(raw_bytes)]
-    for match in _PDF_TJ_ARRAY_PATTERN.finditer(raw_bytes):
-        parts = [_unescape_pdf_literal(inner.group("text")) for inner in _PDF_INNER_STR_PATTERN.finditer(match.group("array"))]
-        if parts:
-            fragments.append((match.start(), "".join(parts)))
-    fragments.sort(key=lambda item: item[0])
-    return "\n".join(frag for _, frag in fragments if frag.strip())
-
-
-def _convert_html_tables_to_markdown(text: str) -> str:
-    """将文本中的 HTML 表格片段规范化为管道分隔表格行。"""
-    if "<table" not in text.lower():
-        return text
-
-    def _replace_table(match: re.Match[str]) -> str:
-        table_html = match.group(1)
-        md_lines: list[str] = []
-        for row_match in _HTML_ROW_PATTERN.finditer(table_html):
-            cells: list[str] = []
-            for cell_match in _HTML_CELL_PATTERN.finditer(row_match.group(1)):
-                cell_text = unescape(_HTML_TAG_PATTERN.sub("", cell_match.group(1)))
-                cells.append(" ".join(cell_text.split()))
-            if cells:
-                md_lines.append("| " + " | ".join(cells) + " |")
-        return "\n" + "\n".join(md_lines) + "\n"
-
-    return _HTML_TABLE_PATTERN.sub(_replace_table, text)
-
-
-def _decode_source_text(source: SourceRef) -> str:
-    """按 MIME 类型与文件头解码源文件为统一文本。"""
-    normalized_mime = source.mime_type.lower().strip()
-    if normalized_mime == "application/pdf" or source.raw_bytes.startswith(b"%PDF-"):
-        decoded = _decode_pdf_bytes(source.raw_bytes)
-    else:
-        try:
-            decoded = source.raw_bytes.decode("utf-8")
-        except UnicodeDecodeError:
-            decoded = source.raw_bytes.decode("gb18030", errors="replace")
-    return _convert_html_tables_to_markdown(decoded)
 
 
 def _detect_heading(line: str) -> tuple[int, str] | None:
@@ -231,28 +142,31 @@ def build_unified_dom(
     source: SourceRef,
     doc_title: str | None = None,
     allow_partial_vision: bool = False,
+    vision_texts: dict[int, str] | None = None,
 ) -> UnifiedDOM:
-    """将源文档解码并构建为统一文档结构（Unified DOM）。
+    """将多格式源文档解码并构建为五层统一文档结构（Unified DOM）。
 
-    支持 Markdown、TXT、HTML/Markdown 表格及原生 PDF 文本流，构建自然层级条款树，
-    处理 ``---PAGE---`` 分页与 ``---SCAN_PAGE---`` 扫描页占位，识别 KV 表头与明细表变点，
-    并执行逐页乱码探针、标准元数据/关系抽取及五维规则打标。
+    通过 ``app.documents.decoders`` 支持 DOCX、XLSX、PPTX、OFD、HTML、CSV、PDF、
+    Markdown 与纯文本解码，构建自然层级条款树，保留 ``ContentLayer.INVISIBLE``（PDF 3/7 Tr）
+    与 ``ContentLayer.NOTES``（PPTX 演讲备注）隔离层，处理扫描页占位或 ``vision_texts``
+    OCR 结果注入，并执行逐页乱码探针、标准元数据/关系抽取及五维规则打标。
 
     Args:
         source: 只读源文件引用。
         doc_title: 可选文档标题，缺省时从首个一级标题或文件名推导。
-        allow_partial_vision: 为 ``True`` 时在扫描页位置插入 ``NodeVisionSkip`` 占位并记录告警。
+        allow_partial_vision: 为 ``True`` 时在无 OCR 的扫描页位置插入 ``NodeVisionSkip`` 占位并记录告警。
+        vision_texts: 可选页码（1 基）到视觉 OCR 文本的映射，用于为扫描页或乱码页注入正文内容。
 
     Returns:
         构建完成的 ``UnifiedDOM`` 对象。
     """
-    decoded_text = _decode_source_text(source)
-    pages = decoded_text.split("---PAGE---")
+    decoded = decode_document(source.filename, source.raw_bytes, mime_type=source.mime_type)
 
     root_nodes: list[DOMNode] = []
     heading_stack: list[DOMNode] = []
     page_probes: list[PageProbeReport] = []
-    warnings: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = list(decoded.warnings)
+    body_text_parts: list[str] = []
     node_counter = 0
     inferred_title = doc_title
 
@@ -270,100 +184,86 @@ def build_unified_dom(
             node.parent_id = None
             root_nodes.append(node)
 
-    for page_index, raw_page in enumerate(pages, start=1):
-        page_text = raw_page.strip()
-        if "---SCAN_PAGE---" in page_text:
-            page_probes.append(
-                PageProbeReport(
-                    page_no=page_index,
-                    visible_chars=0,
-                    bad_char_ratio=0.0,
-                    cjk_coverage=1.0,
-                    is_garbled=False,
-                    needs_vision=True,
-                    has_red_seal=False,
-                ),
-            )
-            if allow_partial_vision:
-                skip_node = DOMNode(
-                    node_id=_next_node_id(),
-                    parent_id=None,
-                    kind="NodeVisionSkip",
-                    title=f"第{page_index}页扫描页占位",
-                    text=f"[第{page_index}页为扫描页，当前无可用视觉解析服务，已跳过该页识别]",
-                    level=1,
-                    layer=ContentLayer.BODY,
-                    page_no=page_index,
-                    precision=BBoxPrecision.PAGE_ANCHOR,
-                )
-                _attach_node(skip_node)
-                warnings.append(
-                    {
-                        "code": "VISION_SKIP_PAGE",
-                        "page_no": page_index,
-                        "node_id": skip_node.node_id,
-                        "message": f"第 {page_index} 页为扫描页，已插入 NodeVisionSkip 占位符",
-                    },
-                )
-            continue
-
-        is_garbled, bad_ratio, cjk_cov = probe_text_garbled(page_text)
-        visible_chars = len(re.sub(r"\s+", "", page_text))
-        page_probes.append(
-            PageProbeReport(
-                page_no=page_index,
-                visible_chars=visible_chars,
-                bad_char_ratio=bad_ratio,
-                cjk_coverage=cjk_cov,
-                is_garbled=is_garbled,
-                needs_vision=is_garbled,
-                has_red_seal=False,
-            ),
+    def _push_heading(level: int, heading_title: str, page_no: int) -> None:
+        nonlocal inferred_title
+        if inferred_title is None and level == 1:
+            inferred_title = heading_title
+        while heading_stack and heading_stack[-1].level >= level:
+            heading_stack.pop()
+        heading_node = DOMNode(
+            node_id=_next_node_id(),
+            parent_id=None,
+            kind="heading",
+            title=heading_title,
+            text="",
+            level=level,
+            layer=ContentLayer.BODY,
+            page_no=page_no,
+            precision=BBoxPrecision.EXACT_ELEMENT,
         )
-        if is_garbled:
-            warnings.append(
-                {
-                    "code": "GARBLED_TEXT_DETECTED",
-                    "page_no": page_index,
-                    "bad_char_ratio": bad_ratio,
-                    "cjk_coverage": cjk_cov,
-                    "message": f"第 {page_index} 页检测到乱码特征，建议启用视觉 OCR 复核",
-                },
-            )
+        _attach_node(heading_node)
+        heading_stack.append(heading_node)
 
+    def _attach_table(raw_table_rows: list[list[str]], page_no: int, explicit_title: str = "") -> None:
+        if not raw_table_rows:
+            return
+        kv_header, detail_rows = _split_kv_header_and_detail(raw_table_rows)
+        table_text = "\n".join(" | ".join(row) for row in detail_rows)
+        fallback_title = heading_stack[-1].title if heading_stack else "表格"
+        table_node = DOMNode(
+            node_id=_next_node_id(),
+            parent_id=None,
+            kind="table",
+            title=explicit_title or fallback_title,
+            text=table_text,
+            level=(heading_stack[-1].level + 1) if heading_stack else 1,
+            layer=ContentLayer.BODY,
+            page_no=page_no,
+            precision=BBoxPrecision.EXACT_ELEMENT,
+            table_rows=detail_rows,
+            kv_header=kv_header,
+        )
+        _attach_node(table_node)
+
+    def _attach_paragraph(text: str, page_no: int) -> None:
+        cleaned = text.strip()
+        if not cleaned:
+            return
+        para_node = DOMNode(
+            node_id=_next_node_id(),
+            parent_id=None,
+            kind="paragraph",
+            title="",
+            text=cleaned,
+            level=(heading_stack[-1].level + 1) if heading_stack else 1,
+            layer=ContentLayer.BODY,
+            page_no=page_no,
+            precision=BBoxPrecision.EXACT_ELEMENT,
+        )
+        _attach_node(para_node)
+
+    def _parse_lines_into_dom(page_text: str, page_no: int) -> None:
         lines = page_text.splitlines()
         idx = 0
         paragraph_buffer: list[str] = []
 
-        def _flush_paragraph(buf: list[str], current_page: int) -> None:
-            if not buf:
+        def _flush_paragraph() -> None:
+            if not paragraph_buffer:
                 return
-            merged = "\n".join(buf).strip()
-            buf.clear()
-            if not merged:
-                return
-            para_node = DOMNode(
-                node_id=_next_node_id(),
-                parent_id=None,
-                kind="paragraph",
-                title="",
-                text=merged,
-                level=(heading_stack[-1].level + 1) if heading_stack else 1,
-                layer=ContentLayer.BODY,
-                page_no=current_page,
-                precision=BBoxPrecision.EXACT_ELEMENT,
-            )
-            _attach_node(para_node)
+            merged = "\n".join(paragraph_buffer).strip()
+            paragraph_buffer.clear()
+            if merged:
+                _attach_paragraph(merged, page_no)
 
         while idx < len(lines):
             stripped = lines[idx].strip()
             if not stripped:
-                _flush_paragraph(paragraph_buffer, page_index)
+                _flush_paragraph()
                 idx += 1
                 continue
 
             if "|" in stripped and stripped.count("|") >= 2:
-                _flush_paragraph(paragraph_buffer, page_index)
+                _flush_paragraph()
                 raw_table_rows: list[list[str]] = []
                 while idx < len(lines):
                     row_line = lines[idx].strip()
@@ -374,61 +274,187 @@ def build_unified_dom(
                         if any(cell for cell in parsed_row):
                             raw_table_rows.append(parsed_row)
                     idx += 1
-
-                if raw_table_rows:
-                    kv_header, detail_rows = _split_kv_header_and_detail(raw_table_rows)
-                    table_text = "\n".join(" | ".join(row) for row in detail_rows)
-                    table_node = DOMNode(
-                        node_id=_next_node_id(),
-                        parent_id=None,
-                        kind="table",
-                        title=heading_stack[-1].title if heading_stack else "表格",
-                        text=table_text,
-                        level=(heading_stack[-1].level + 1) if heading_stack else 1,
-                        layer=ContentLayer.BODY,
-                        page_no=page_index,
-                        precision=BBoxPrecision.EXACT_ELEMENT,
-                        table_rows=detail_rows,
-                        kv_header=kv_header,
-                    )
-                    _attach_node(table_node)
+                _attach_table(raw_table_rows, page_no)
                 continue
 
             heading_info = _detect_heading(stripped)
             if heading_info is not None:
-                _flush_paragraph(paragraph_buffer, page_index)
+                _flush_paragraph()
                 level, heading_title = heading_info
-                if inferred_title is None and level == 1:
-                    inferred_title = heading_title
-                while heading_stack and heading_stack[-1].level >= level:
-                    heading_stack.pop()
-                heading_node = DOMNode(
-                    node_id=_next_node_id(),
-                    parent_id=None,
-                    kind="heading",
-                    title=heading_title,
-                    text="",
-                    level=level,
-                    layer=ContentLayer.BODY,
-                    page_no=page_index,
-                    precision=BBoxPrecision.EXACT_ELEMENT,
-                )
-                _attach_node(heading_node)
-                heading_stack.append(heading_node)
+                _push_heading(level, heading_title, page_no)
                 idx += 1
                 continue
 
             paragraph_buffer.append(stripped)
             idx += 1
 
-        _flush_paragraph(paragraph_buffer, page_index)
+        _flush_paragraph()
 
+    def _attach_structured_blocks(blocks: list[DecodedBlock], page_no: int) -> None:
+        for block in blocks:
+            if block.kind == "heading":
+                heading_title = (block.title or block.text).strip()
+                if heading_title:
+                    _push_heading(block.level, heading_title, page_no)
+            elif block.kind == "table" and block.table_rows:
+                _attach_table(block.table_rows, page_no, explicit_title=block.title)
+            else:
+                para_text = block.text.strip()
+                if not para_text:
+                    continue
+                if "\n" not in para_text:
+                    heading_info = _detect_heading(para_text)
+                    if heading_info is not None:
+                        _push_heading(heading_info[0], heading_info[1], page_no)
+                        continue
+                _attach_paragraph(para_text, page_no)
+
+    for page in decoded.pages:
+        page_index = page.page_no
+        ocr_text = vision_texts.get(page_index, "").strip() if vision_texts else ""
+
+        if page.is_scan_page:
+            if ocr_text:
+                is_garbled, bad_ratio, cjk_cov = probe_text_garbled(ocr_text)
+                visible_chars = len(re.sub(r"\s+", "", ocr_text))
+                page_probes.append(
+                    PageProbeReport(
+                        page_no=page_index,
+                        visible_chars=visible_chars,
+                        bad_char_ratio=bad_ratio,
+                        cjk_coverage=cjk_cov,
+                        is_garbled=is_garbled,
+                        needs_vision=is_garbled,
+                        has_red_seal=page.has_red_seal,
+                    ),
+                )
+                body_text_parts.append(ocr_text)
+                _parse_lines_into_dom(ocr_text, page_index)
+            else:
+                page_probes.append(
+                    PageProbeReport(
+                        page_no=page_index,
+                        visible_chars=0,
+                        bad_char_ratio=0.0,
+                        cjk_coverage=1.0,
+                        is_garbled=False,
+                        needs_vision=True,
+                        has_red_seal=page.has_red_seal,
+                    ),
+                )
+                if allow_partial_vision:
+                    skip_node = DOMNode(
+                        node_id=_next_node_id(),
+                        parent_id=None,
+                        kind="NodeVisionSkip",
+                        title=f"第{page_index}页扫描页占位",
+                        text=f"[第{page_index}页为扫描页，当前无可用视觉解析服务，已跳过该页识别]",
+                        level=1,
+                        layer=ContentLayer.BODY,
+                        page_no=page_index,
+                        precision=BBoxPrecision.PAGE_ANCHOR,
+                    )
+                    _attach_node(skip_node)
+                    warnings.append(
+                        {
+                            "code": "VISION_SKIP_PAGE",
+                            "page_no": page_index,
+                            "node_id": skip_node.node_id,
+                            "message": f"第 {page_index} 页为扫描页，已插入 NodeVisionSkip 占位符",
+                        },
+                    )
+        else:
+            page_text = page.raw_text
+            is_garbled, bad_ratio, cjk_cov = probe_text_garbled(page_text)
+            if is_garbled and ocr_text:
+                ocr_garbled, ocr_bad_ratio, ocr_cjk_cov = probe_text_garbled(ocr_text)
+                page_probes.append(
+                    PageProbeReport(
+                        page_no=page_index,
+                        visible_chars=len(re.sub(r"\s+", "", ocr_text)),
+                        bad_char_ratio=ocr_bad_ratio,
+                        cjk_coverage=ocr_cjk_cov,
+                        is_garbled=ocr_garbled,
+                        needs_vision=ocr_garbled,
+                        has_red_seal=page.has_red_seal,
+                    ),
+                )
+                body_text_parts.append(ocr_text)
+                _parse_lines_into_dom(ocr_text, page_index)
+            else:
+                visible_chars = len(re.sub(r"\s+", "", page_text))
+                page_probes.append(
+                    PageProbeReport(
+                        page_no=page_index,
+                        visible_chars=visible_chars,
+                        bad_char_ratio=bad_ratio,
+                        cjk_coverage=cjk_cov,
+                        is_garbled=is_garbled,
+                        needs_vision=is_garbled,
+                        has_red_seal=page.has_red_seal,
+                    ),
+                )
+                if is_garbled:
+                    warnings.append(
+                        {
+                            "code": "GARBLED_TEXT_DETECTED",
+                            "page_no": page_index,
+                            "bad_char_ratio": bad_ratio,
+                            "cjk_coverage": cjk_cov,
+                            "message": f"第 {page_index} 页检测到乱码特征，建议启用视觉 OCR 复核",
+                        },
+                    )
+
+                if page_text.strip():
+                    body_text_parts.append(page_text)
+
+                if page.blocks and decoded.doc_format not in (DocumentFormat.MARKDOWN, DocumentFormat.TEXT, DocumentFormat.PDF):
+                    _attach_structured_blocks(page.blocks, page_index)
+                else:
+                    _parse_lines_into_dom(page_text, page_index)
+
+        # 隔离挂载非正文层（PDF 3/7 Tr 不可见层与 PPTX 备注层），避免污染正文标题栈与切块
+        for inv_block in page.invisible_blocks:
+            if not inv_block.text.strip():
+                continue
+            root_nodes.append(
+                DOMNode(
+                    node_id=_next_node_id(),
+                    parent_id=None,
+                    kind="invisible_text",
+                    title=f"第{page_index}页不可见文本层",
+                    text=inv_block.text.strip(),
+                    level=1,
+                    layer=ContentLayer.INVISIBLE,
+                    page_no=page_index,
+                    precision=BBoxPrecision.PAGE_ANCHOR,
+                ),
+            )
+
+        for note_block in page.notes_blocks:
+            if not note_block.text.strip():
+                continue
+            root_nodes.append(
+                DOMNode(
+                    node_id=_next_node_id(),
+                    parent_id=None,
+                    kind="notes",
+                    title=note_block.title or f"第{page_index}页备注",
+                    text=note_block.text.strip(),
+                    level=1,
+                    layer=ContentLayer.NOTES,
+                    page_no=page_index,
+                    precision=BBoxPrecision.PAGE_ANCHOR,
+                ),
+            )
+
+    body_full_text = "\n".join(part for part in body_text_parts if part)
     final_title = inferred_title or source.filename or "未命名文档"
-    metadata_text = f"{final_title}\n{decoded_text}"
+    metadata_text = f"{final_title}\n{body_full_text}"
     std_series_key, std_year, is_draft = extract_doc_series_metadata(metadata_text)
-    relations = extract_document_relations(decoded_text, std_series_key, std_year)
-    tags = _extract_rule_tags(final_title, decoded_text, std_series_key)
-    total_tokens = _estimate_tokens(decoded_text)
+    relations = extract_document_relations(body_full_text, std_series_key, std_year)
+    tags = _extract_rule_tags(final_title, body_full_text, std_series_key)
+    total_tokens = _estimate_tokens(body_full_text)
 
     return UnifiedDOM(
         doc_title=final_title,

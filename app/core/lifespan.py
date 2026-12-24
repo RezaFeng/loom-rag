@@ -25,10 +25,9 @@ from app.integrations.model_gateway import ModelGatewayClient
 from app.integrations.opensearch import OpenSearchGateway
 from app.integrations.qos import QoSGovernor
 from app.integrations.storage import RustFSClient
+from app.integrations.vision_spi import VisionProviderRegistry
 from app.models.base import shanghai_now
 from app.schemas.system import ComponentHealthOut
-
-project_config = get_config()
 
 
 def _log_startup_info(config: BaseConfig) -> None:
@@ -142,10 +141,11 @@ def _init_model_gateway(config: BaseConfig) -> ModelGatewayClient:
 
 
 async def _shutdown_model_gateway(app: FastAPI) -> None:
-    """关闭共享模型网关 HTTP 连接池并清理 QoS 治理器引用。"""
+    """关闭共享模型网关 HTTP 连接池并清理 QoS 与视觉注册中心引用。"""
     client: ModelGatewayClient | None = getattr(app.state, "model_gateway", None)
     app.state.model_gateway = None
     app.state.qos_governor = None
+    app.state.vision_registry = None
     if client is None:
         return
     try:
@@ -159,6 +159,21 @@ def _init_qos_governor(config: BaseConfig, redis_client: Any | None) -> QoSGover
     governor = QoSGovernor.from_settings(config, redis_client=redis_client)
     logger.info(">>> QoS 治理器初始化完成")
     return governor
+
+
+def _init_vision_registry(
+    config: BaseConfig,
+    model_gateway: ModelGatewayClient | None,
+    rustfs_client: RustFSClient | None,
+) -> VisionProviderRegistry:
+    """初始化可插拔视觉解析提供方注册中心与页面缓存。"""
+    registry = VisionProviderRegistry.from_settings(
+        config,
+        gateway=model_gateway,
+        storage=rustfs_client,
+    )
+    logger.info(f">>> 视觉提供方注册中心初始化完成: state={registry.state.value}")
+    return registry
 
 
 def _build_component_health(config: BaseConfig) -> dict[str, ComponentHealthOut]:
@@ -187,12 +202,17 @@ def _build_component_health(config: BaseConfig) -> dict[str, ComponentHealthOut]
         "rustfs": ComponentHealthOut(
             status=ServiceStatus.OK,
             enabled=config.RUSTFS_ENABLED,
-            detail="连接正常" if config.RUSTFS_ENABLED else "未启用",
+            detail="连接正常" if config.RUSTFS_ENABLED else f"local:{config.RUSTFS_LOCAL_DIR}",
         ),
         "model_gateway": ComponentHealthOut(
             status=ServiceStatus.OK,
             enabled=bool(config.MODEL_GATEWAY_BASE_URL),
             detail="连接池就绪" if config.MODEL_GATEWAY_BASE_URL else "未配置网关地址",
+        ),
+        "vision": ComponentHealthOut(
+            status=ServiceStatus.OK,
+            enabled=bool(config.KB_VISION_PROVIDERS),
+            detail=",".join(config.KB_VISION_PROVIDERS) if config.KB_VISION_PROVIDERS else "NO_VISION",
         ),
         "qos_governor": ComponentHealthOut(
             status=ServiceStatus.OK,
@@ -248,7 +268,7 @@ def validate_startup_security(config: BaseConfig) -> None:
 
 async def startup_event(app: FastAPI) -> None:
     """执行应用启动校验与外部资源初始化，失败时按逆序回收已初始化资源。"""
-    config: BaseConfig = getattr(app.state, "settings", None) or project_config
+    config: BaseConfig = getattr(app.state, "settings", None) or get_config()
     _log_startup_info(config)
     validate_startup_security(config)
 
@@ -259,6 +279,7 @@ async def startup_event(app: FastAPI) -> None:
     app.state.rustfs_client = None
     app.state.model_gateway = None
     app.state.qos_governor = None
+    app.state.vision_registry = None
     app.state.component_health = {}
 
     cleanups: list[Callable[[], Awaitable[None]]] = []
@@ -286,15 +307,19 @@ async def startup_event(app: FastAPI) -> None:
             cleanups.append(lambda: _shutdown_opensearch(app))
             app.state.opensearch_gateway = await _init_opensearch(config)
 
-        # 5. 可选 RustFS 对象存储客户端
-        if config.RUSTFS_ENABLED:
-            cleanups.append(lambda: _shutdown_rustfs(app))
-            app.state.rustfs_client = await _init_rustfs(config)
+        # 5. RustFS 对象存储客户端（远端 S3 或本地持久化目录后端）
+        cleanups.append(lambda: _shutdown_rustfs(app))
+        app.state.rustfs_client = await _init_rustfs(config)
 
-        # 6. 共享模型网关与 QoS 治理器
+        # 6. 共享模型网关、视觉注册中心与 QoS 治理器
         cleanups.append(lambda: _shutdown_model_gateway(app))
         app.state.model_gateway = _init_model_gateway(config)
         app.state.qos_governor = _init_qos_governor(config, redis_client)
+        app.state.vision_registry = _init_vision_registry(
+            config,
+            app.state.model_gateway,
+            app.state.rustfs_client,
+        )
 
         app.state.component_health = _build_component_health(config)
     except Exception:

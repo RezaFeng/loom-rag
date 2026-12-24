@@ -7,6 +7,8 @@
 import math
 import re
 import threading
+from collections.abc import Sequence
+from typing import Any
 
 from app.pipelines.contracts import ChunkRecord, QueryPlan, RecallHit
 
@@ -86,6 +88,65 @@ def _matches_tag_filters(chunk: ChunkRecord, tag_filters: list[str] | None) -> b
     return False
 
 
+def chunk_record_from_orm(row: Any) -> ChunkRecord:
+    """将持久化的 ``KbDocChunk`` ORM 行还原为内存混合检索 ``ChunkRecord``。
+
+    Args:
+        row: 数据库 ``KbDocChunk`` ORM 实例或具有相同属性的对象。
+
+    Returns:
+        可用于 BM25、稀疏向量与锚点检索的不可变 ``ChunkRecord`` 对象。
+    """
+    raw_heading = getattr(row, "heading_path", None)
+    heading_path = " > ".join(str(part).strip() for part in raw_heading if str(part).strip()) if isinstance(raw_heading, list) else str(raw_heading or "")
+
+    raw_bbox = getattr(row, "bbox_json", None)
+    prov_boxes: list[dict[str, Any]]
+    if isinstance(raw_bbox, list):
+        prov_boxes = [dict(item) for item in raw_bbox if isinstance(item, dict)]
+    elif isinstance(raw_bbox, dict):
+        prov_boxes = [dict(raw_bbox)]
+    else:
+        prov_boxes = []
+
+    content_text = str(getattr(row, "content_text", "") or "")
+    raw_text_val = getattr(row, "raw_text", None)
+    raw_text = str(raw_text_val) if raw_text_val is not None else content_text
+
+    raw_tags = getattr(row, "tags_json", None)
+    tag_facets = [str(tag) for tag in raw_tags] if isinstance(raw_tags, list) else []
+
+    raw_vec = getattr(row, "token_vector_json", None)
+    token_vector = {str(key): float(val) for key, val in raw_vec.items()} if isinstance(raw_vec, dict) and raw_vec else compute_sparse_vector(content_text)
+
+    parent_node = getattr(row, "parent_node_id", None)
+    doc_series = getattr(row, "doc_series", None)
+    doc_year = getattr(row, "doc_year", None)
+
+    return ChunkRecord(
+        chunk_uid=str(row.chunk_uid),
+        tenant_id=str(row.tenant_id),
+        kb_id=str(row.kb_id),
+        doc_uid=str(row.doc_uid),
+        doc_version=int(row.doc_version),
+        build_uid=str(row.build_uid),
+        chunk_index=int(row.chunk_index),
+        node_id=str(row.node_id),
+        parent_node_id=str(parent_node) if parent_node is not None else None,
+        doc_title=str(row.doc_title),
+        heading_path=heading_path,
+        chunk_text=content_text,
+        raw_text=raw_text,
+        page_start=int(row.page_no),
+        std_code=str(doc_series) if doc_series is not None else None,
+        doc_year=int(doc_year) if doc_year is not None else None,
+        tag_facets=tag_facets,
+        prov_boxes=prov_boxes,
+        token_count=int(row.token_count),
+        token_vector=token_vector,
+    )
+
+
 class HybridChunkIndexStore:
     """按 ``(tenant_id, kb_id)`` 严格隔离的混合检索引擎存储。"""
 
@@ -118,6 +179,62 @@ class HybridChunkIndexStore:
         with self._lock:
             bucket = self._buckets.setdefault(bucket_key, {})
             stale_ids = [uid for uid, rec in bucket.items() if rec.doc_uid == doc_uid and rec.build_uid == build_uid]
+            for uid in stale_ids:
+                del bucket[uid]
+            for chunk in chunks:
+                bucket[chunk.chunk_uid] = chunk
+            return len(chunks)
+
+    def has_build(
+        self,
+        tenant_id: str,
+        kb_id: str,
+        doc_uid: str,
+        build_uid: str,
+    ) -> bool:
+        """检查指定文档构建是否已在当前内存索引中完成加载。
+
+        Args:
+            tenant_id: 租户 ID。
+            kb_id: 知识库 ID。
+            doc_uid: 文档唯一标识。
+            build_uid: 构建唯一标识。
+
+        Returns:
+            若内存桶中存在属于该构建的切块返回 ``True``，否则返回 ``False``。
+        """
+        bucket_key = (tenant_id, kb_id)
+        with self._lock:
+            bucket = self._buckets.get(bucket_key)
+            if not bucket:
+                return False
+            return any(rec.doc_uid == doc_uid and rec.build_uid == build_uid for rec in bucket.values())
+
+    def hydrate_build_from_rows(
+        self,
+        tenant_id: str,
+        kb_id: str,
+        doc_uid: str,
+        build_uid: str,
+        rows: Sequence[Any],
+    ) -> int:
+        """从数据库 ``KbDocChunk`` ORM 行列表回填文档生效构建到内存索引。
+
+        Args:
+            tenant_id: 租户 ID。
+            kb_id: 知识库 ID。
+            doc_uid: 文档唯一标识。
+            build_uid: 目标生效构建唯一标识。
+            rows: 数据库查询返回的 ``KbDocChunk`` ORM 对象序列。
+
+        Returns:
+            成功回填的切块数量。
+        """
+        chunks = sorted((chunk_record_from_orm(row) for row in rows), key=lambda item: item.chunk_index)
+        bucket_key = (tenant_id, kb_id)
+        with self._lock:
+            bucket = self._buckets.setdefault(bucket_key, {})
+            stale_ids = [uid for uid, rec in bucket.items() if rec.doc_uid == doc_uid]
             for uid in stale_ids:
                 del bucket[uid]
             for chunk in chunks:
@@ -444,6 +561,7 @@ chunk_index_store = HybridChunkIndexStore()
 __all__ = [
     "HybridChunkIndexStore",
     "chunk_index_store",
+    "chunk_record_from_orm",
     "compute_sparse_vector",
     "tokenize_text",
 ]

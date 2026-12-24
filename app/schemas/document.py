@@ -4,10 +4,12 @@
 # @File    : document.py
 """文档提交、详情、DOM 目录树、切块分页、执行记录与增量事件契约。"""
 
+import base64
+import binascii
 from datetime import date
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class DocumentCreateIn(BaseModel):
@@ -20,12 +22,19 @@ class DocumentCreateIn(BaseModel):
         description="文档标题",
         examples=["ISO/IEC 27001-2022 信息安全管理体系要求"],
     )
-    content: str = Field(
-        ...,
+    content: str | None = Field(
+        default=None,
         min_length=1,
         max_length=10_000_000,
-        description="文档原始内容（支持 Markdown、纯文本或内联 PDF 文本流）",
+        description="文档原始内容（支持 Markdown、纯文本或内联 PDF 文本流，与 content_base64 二选一）",
         examples=["# 第1章 总则\n本规范代替 ISO/IEC 27001-2013。"],
+    )
+    content_base64: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=14_000_000,
+        description="文档原始二进制内容的 Base64 编码（支持 DOCX/XLSX/PPTX/OFD/PDF 等文件，与 content 二选一）",
+        examples=["IyDnrKwx56ugIOaAu+WImeOAgg=="],
     )
     mime_type: str = Field(
         default="text/markdown",
@@ -57,6 +66,32 @@ class DocumentCreateIn(BaseModel):
         description="调用方附加的业务标签列表",
         examples=[["org_domain:信息安全", "doc_type:管理规范"]],
     )
+
+    @model_validator(mode="after")
+    def validate_content_source(self) -> "DocumentCreateIn":
+        """校验文档至少提供文本内容或合法的非空 Base64 原始字节。"""
+        if self.content is None and self.content_base64 is None:
+            raise ValueError("content 与 content_base64 至少需提供一项")
+        if self.content_base64 is not None:
+            compact = "".join(self.content_base64.split())
+            if not compact:
+                raise ValueError("content_base64 不能为空白字符串")
+            try:
+                decoded = base64.b64decode(compact, validate=True)
+            except (binascii.Error, ValueError) as exc:
+                raise ValueError("content_base64 不是合法的 Base64 编码") from exc
+            if not decoded:
+                raise ValueError("content_base64 解码后的内容不能为空")
+        return self
+
+    def decode_raw_bytes(self) -> bytes:
+        """将请求中的 Base64 或 UTF-8 文本解码为原始字节流。"""
+        if self.content_base64 is not None:
+            compact = "".join(self.content_base64.split())
+            return base64.b64decode(compact, validate=True)
+        if self.content is not None:
+            return self.content.encode("utf-8")
+        raise ValueError("content 与 content_base64 至少需提供一项")
 
 
 class DocumentSubmitOut(BaseModel):
@@ -252,6 +287,12 @@ class DocumentDetailOut(BaseModel):
         ge=0,
         description="连续崩溃次数",
         examples=[0],
+    )
+    docpack_object_key: str | None = Field(
+        default=None,
+        max_length=512,
+        description="归档包对象存储键",
+        examples=["ab/cd/0194b1a0-0000-7000-8000-000000000001_v1.zip"],
     )
 
 

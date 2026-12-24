@@ -1,0 +1,785 @@
+# -*- coding: utf-8 -*-
+# @Time    : 2026-12-24 18:10:00
+# @Author  : yangyuexiong
+# @File    : vision_spi.py
+"""可插拔内网视觉解析提供方 SPI、四态路由器、Qwen 重复循环熔断器与 SHA-256 页面缓存。"""
+
+import base64
+import hashlib
+import inspect
+from collections.abc import Awaitable, Callable, Sequence
+from enum import StrEnum
+from typing import Any, Protocol, runtime_checkable
+
+from loguru import logger
+from pydantic import BaseModel, Field, ValidationError
+
+from app.core.custom_exception import CustomException
+from app.core.enums import BBoxPrecision, VisionProviderKind
+from app.integrations.model_gateway import ModelGatewayClient, ModelGatewayError
+from app.integrations.storage import RustFSClient
+
+VisionTransport = Callable[[dict[str, Any]], dict[str, Any] | Awaitable[dict[str, Any]]]
+
+DEFAULT_QWEN_TEMPERATURE = 0.0
+DEFAULT_QWEN_REPETITION_PENALTY = 1.02
+DEFAULT_QWEN_MAX_TOKENS = 2048
+DEFAULT_NGRAM_SIZE = 6
+DEFAULT_NGRAM_MAX_REPEATS = 3
+DEFAULT_LOW_CONFIDENCE_THRESHOLD = 0.6
+
+
+class VisionRoutingState(StrEnum):
+    """视觉解析提供方四态路由状态枚举。"""
+
+    NO_VISION = "NO_VISION"
+    SINGLE_OCR = "SINGLE_OCR"
+    OCR_PLUS_VLM = "OCR_PLUS_VLM"
+    FULL_TRIAD = "FULL_TRIAD"
+
+
+class VisionProviderError(RuntimeError):
+    """视觉解析提供方调用异常基类。"""
+
+
+class VisionProviderUnavailableError(VisionProviderError):
+    """视觉解析提供方未配置传输通道或服务不可用异常。"""
+
+
+class VisionPageResult(BaseModel):
+    """单页视觉解析输出契约。"""
+
+    page_no: int = Field(
+        ge=1,
+        description="页码（从 1 开始）",
+        examples=[1],
+    )
+    text: str = Field(
+        default="",
+        description="识别得到的页面正文文本",
+        examples=["示例文档第一页正文"],
+    )
+    tables: list[dict[str, Any]] = Field(
+        default_factory=list,
+        description="识别得到的结构化表格列表",
+        examples=[[]],
+    )
+    bbox_precision: BBoxPrecision = Field(
+        default=BBoxPrecision.PAGE_ANCHOR,
+        description="边界框定位精度等级",
+        examples=[BBoxPrecision.PAGE_ANCHOR],
+    )
+    confidence: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=1.0,
+        description="页面视觉解析置信度（0~1）",
+        examples=[0.95],
+    )
+    degraded: bool = Field(
+        default=False,
+        description="是否处于视觉降级或重复循环截断状态",
+        examples=[False],
+    )
+    provider_kind: VisionProviderKind = Field(
+        description="产出结果的视觉解析提供方类型",
+        examples=[VisionProviderKind.PADDLEOCR],
+    )
+    cached: bool = Field(
+        default=False,
+        description="是否命中 SHA-256 页面缓存",
+        examples=[False],
+    )
+
+
+@runtime_checkable
+class VisionProvider(Protocol):
+    """可插拔内网视觉解析提供方协议。"""
+
+    kind: VisionProviderKind
+
+    async def parse_page(
+        self,
+        image_bytes: bytes,
+        *,
+        page_no: int,
+        mime_type: str = "image/png",
+    ) -> VisionPageResult:
+        """解析单页图像字节流并返回结构化页面结果。"""
+        ...
+
+
+def compute_image_sha256(image_bytes: bytes) -> str:
+    """计算单页图像字节流的 SHA-256 十六进制摘要。"""
+    return hashlib.sha256(image_bytes).hexdigest()
+
+
+def build_vision_cache_key(provider_kind: VisionProviderKind | str, image_sha256: str) -> str:
+    """构造视觉解析 SHA-256 页面缓存对象键。"""
+    kind_value = provider_kind.value if isinstance(provider_kind, VisionProviderKind) else str(provider_kind).strip().lower()
+    digest = image_sha256.strip().lower()
+    if not kind_value:
+        raise ValueError("provider_kind 不能为空")
+    if len(digest) < 4:
+        raise ValueError("image_sha256 长度不能少于 4 个字符")
+    return f"vision_cache/{kind_value}/{digest}.json"
+
+
+def _has_meaningful_chars(segment: str) -> bool:
+    """判断片段是否包含足够的字母或汉字，避免对分隔符与空白误触发截断。"""
+    return sum(1 for ch in segment if ch.isalpha()) >= 2
+
+
+def detect_and_trim_ngram_loop(
+    text: str,
+    n: int = DEFAULT_NGRAM_SIZE,
+    max_repeats: int = DEFAULT_NGRAM_MAX_REPEATS,
+) -> tuple[str, bool]:
+    """检测并截断 VLM 失控的 N-gram 重复生成循环。
+
+    同时支持按空白分词的英文短语与连续汉字字符窗口：当任一有效 N-gram 连续重复
+    达到 ``max_repeats`` 次，或在局部紧邻窗口内出现次数超过 ``max_repeats`` 次时，
+    在第二次重复起始处截断文本并返回 ``(trimmed_text, True)``。
+
+    Args:
+        text: 待检测的 VLM 输出文本。
+        n: N-gram 窗口大小，默认为 6。
+        max_repeats: 允许的最大重复次数阈值，默认为 3。
+
+    Returns:
+        二元组 ``(processed_text, loop_detected)``。
+
+    Raises:
+        ValueError: 当 ``n < 1`` 或 ``max_repeats < 1`` 时抛出。
+    """
+    if n < 1:
+        raise ValueError("n 必须大于等于 1")
+    if max_repeats < 1:
+        raise ValueError("max_repeats 必须大于等于 1")
+    if not text:
+        return ("", False)
+
+    # 1. 英文/空白分词级 N-gram 重复检测
+    token_spans: list[tuple[str, int]] = []
+    idx = 0
+    text_len = len(text)
+    while idx < text_len:
+        while idx < text_len and text[idx].isspace():
+            idx += 1
+        if idx >= text_len:
+            break
+        start = idx
+        while idx < text_len and not text[idx].isspace():
+            idx += 1
+        token_spans.append((text[start:idx], start))
+
+    if len(token_spans) >= n:
+        token_occurrences: dict[tuple[str, ...], list[int]] = {}
+        token_window = max(32, n * 8)
+        for pos in range(len(token_spans) - n + 1):
+            token_gram = tuple(token_spans[pos + offset][0] for offset in range(n))
+            if not _has_meaningful_chars("".join(token_gram)):
+                continue
+            occ = token_occurrences.setdefault(token_gram, [])
+            occ.append(pos)
+
+            # 判定连续重复或紧邻窗口内超限重复
+            if len(occ) >= max_repeats:
+                recent = occ[-max_repeats:]
+                is_exact_consecutive = all(
+                    text[token_spans[recent[k]][1] : token_spans[recent[k + 1]][1]] == text[token_spans[recent[0]][1] : token_spans[recent[1]][1]]
+                    for k in range(len(recent) - 1)
+                )
+                if is_exact_consecutive:
+                    cut_char = token_spans[recent[1]][1]
+                    return (text[:cut_char].rstrip(), True)
+
+            if len(occ) > max_repeats:
+                recent_window = occ[-(max_repeats + 1) :]
+                if all(recent_window[k + 1] - recent_window[k] <= token_window for k in range(len(recent_window) - 1)):
+                    cut_char = token_spans[recent_window[1]][1]
+                    return (text[:cut_char].rstrip(), True)
+
+    # 2. 字符级 N-gram 重复检测（覆盖无空格中文与连续重复片段）
+    if len(text) < n * 2:
+        return (text, False)
+
+    char_window = max(200, n * 32)
+    char_occurrences: dict[str, list[int]] = {}
+    for pos in range(len(text) - n + 1):
+        char_gram = text[pos : pos + n]
+        if not _has_meaningful_chars(char_gram):
+            continue
+        occ = char_occurrences.setdefault(char_gram, [])
+        # 跳过重叠匹配，仅记录非重叠的新起始位置
+        if occ and pos - occ[-1] < n:
+            continue
+        occ.append(pos)
+
+        if len(occ) >= max_repeats:
+            recent = occ[-max_repeats:]
+            step = recent[1] - recent[0]
+            if step <= char_window:
+                unit = text[recent[0] : recent[1]]
+                is_exact_periodic = all(recent[k + 1] - recent[k] == step and text[recent[k] : recent[k + 1]] == unit for k in range(len(recent) - 1))
+                if is_exact_periodic:
+                    return (text[: recent[1]].rstrip(), True)
+
+        if len(occ) > max_repeats:
+            recent_window = occ[-(max_repeats + 1) :]
+            if all(recent_window[k + 1] - recent_window[k] <= char_window for k in range(len(recent_window) - 1)):
+                return (text[: recent_window[1]].rstrip(), True)
+
+    return (text, False)
+
+
+def _coerce_bbox_precision(raw_value: Any, default: BBoxPrecision) -> BBoxPrecision:
+    """将外部响应中的精度字段规范化为 BBoxPrecision 枚举值。"""
+    if isinstance(raw_value, BBoxPrecision):
+        return raw_value
+    if isinstance(raw_value, str):
+        cleaned = raw_value.strip()
+        for member in BBoxPrecision:
+            if cleaned in {member.value, member.name}:
+                return member
+    return default
+
+
+def _coerce_confidence(raw_value: Any, default: float = 0.0) -> float:
+    """将响应中的置信度值约束至 [0.0, 1.0] 合法区间。"""
+    try:
+        numeric = float(raw_value)
+    except (TypeError, ValueError):
+        return default
+    return max(0.0, min(1.0, numeric))
+
+
+def _coerce_tables(raw_tables: Any) -> list[dict[str, Any]]:
+    """将响应中的表格列表安全规范化为字典列表。"""
+    if not isinstance(raw_tables, list):
+        return []
+    return [dict(item) for item in raw_tables if isinstance(item, dict)]
+
+
+def _extract_response_text(response: dict[str, Any]) -> str:
+    """从标准响应或 OpenAI 兼容 choices 结构中提取页面文本。"""
+    direct_text = response.get("text")
+    if isinstance(direct_text, str):
+        return direct_text
+    markdown_text = response.get("markdown")
+    if isinstance(markdown_text, str):
+        return markdown_text
+    choices = response.get("choices")
+    if isinstance(choices, list) and choices:
+        first_choice = choices[0]
+        if isinstance(first_choice, dict):
+            message = first_choice.get("message")
+            if isinstance(message, dict) and isinstance(message.get("content"), str):
+                return message["content"]
+            choice_text = first_choice.get("text")
+            if isinstance(choice_text, str):
+                return choice_text
+    return ""
+
+
+class _BaseVisionProvider:
+    """封装通用传输调度与响应解析逻辑的视觉提供方基类。"""
+
+    kind: VisionProviderKind
+    default_bbox_precision: BBoxPrecision = BBoxPrecision.PAGE_ANCHOR
+    default_endpoint_path: str = "/v1/vision/parse"
+
+    def __init__(
+        self,
+        *,
+        gateway: ModelGatewayClient | None = None,
+        endpoint_path: str | None = None,
+        timeout_seconds: float | None = None,
+        transport: VisionTransport | None = None,
+    ) -> None:
+        """初始化视觉提供方的模型网关、接口路径、超时预算与可注入传输适配器。"""
+        self.gateway = gateway
+        self.endpoint_path = endpoint_path or self.default_endpoint_path
+        self.timeout_seconds = timeout_seconds
+        self._transport = transport
+
+    def _build_payload(
+        self,
+        image_bytes: bytes,
+        *,
+        page_no: int,
+        mime_type: str,
+    ) -> dict[str, Any]:
+        """构造发送至视觉后端的标准化 JSON 请求载荷。"""
+        return {
+            "provider": self.kind.value,
+            "page_no": page_no,
+            "mime_type": mime_type,
+            "image_base64": base64.b64encode(image_bytes).decode("ascii"),
+            "image_sha256": compute_image_sha256(image_bytes),
+        }
+
+    async def _invoke(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """优先调用可注入本地传输函数，否则经 ModelGatewayClient 发送异步 HTTP 请求。"""
+        if self._transport is not None:
+            raw_resp = self._transport(payload)
+            if inspect.isawaitable(raw_resp):
+                resolved = await raw_resp
+            else:
+                resolved = raw_resp
+            if not isinstance(resolved, dict):
+                raise VisionProviderError(f"视觉提供方 {self.kind.value} 返回响应必须为字典对象")
+            return resolved
+
+        if self.gateway is None or not self.gateway.base_url:
+            raise VisionProviderUnavailableError(
+                f"视觉提供方 {self.kind.value} 未配置可用模型网关地址或本地传输适配器",
+            )
+
+        return await self.gateway.post_json(
+            path=self.endpoint_path,
+            payload=payload,
+            timeout_seconds=self.timeout_seconds,
+        )
+
+    async def parse_page(
+        self,
+        image_bytes: bytes,
+        *,
+        page_no: int,
+        mime_type: str = "image/png",
+    ) -> VisionPageResult:
+        """解析单页图像并返回结构化页面结果。"""
+        if page_no < 1:
+            raise ValueError("page_no 必须大于等于 1")
+        if not image_bytes:
+            raise ValueError("image_bytes 不能为空")
+
+        payload = self._build_payload(
+            image_bytes,
+            page_no=page_no,
+            mime_type=mime_type,
+        )
+        response = await self._invoke(payload)
+        text = _extract_response_text(response)
+        tables = _coerce_tables(response.get("tables"))
+        bbox_precision = _coerce_bbox_precision(
+            response.get("bbox_precision"),
+            self.default_bbox_precision,
+        )
+        confidence = _coerce_confidence(
+            response.get("confidence"),
+            default=0.9 if text.strip() else 0.0,
+        )
+        degraded = bool(response.get("degraded", False))
+        return VisionPageResult(
+            page_no=page_no,
+            text=text,
+            tables=tables,
+            bbox_precision=bbox_precision,
+            confidence=confidence,
+            degraded=degraded,
+            provider_kind=self.kind,
+            cached=False,
+        )
+
+
+class PaddleOCRProvider(_BaseVisionProvider):
+    """PaddleOCR 内网高速版面与文字识别提供方。"""
+
+    kind = VisionProviderKind.PADDLEOCR
+    default_bbox_precision = BBoxPrecision.EXACT_ELEMENT
+    default_endpoint_path = "/v1/vision/paddleocr"
+
+
+class MinerUProvider(_BaseVisionProvider):
+    """MinerU 内网复杂版面、公式与跨页表格解析提供方。"""
+
+    kind = VisionProviderKind.MINERU
+    default_bbox_precision = BBoxPrecision.REGION_BAND
+    default_endpoint_path = "/v1/vision/mineru"
+
+
+class QwenVlmFallbackProvider(_BaseVisionProvider):
+    """Qwen 视觉大模型兜底提供方，内置确定性采样参数与 N-gram 重复循环熔断器。"""
+
+    kind = VisionProviderKind.QWEN_VLM
+    default_bbox_precision = BBoxPrecision.PAGE_ANCHOR
+    default_endpoint_path = "/v1/vision/qwen-vlm"
+
+    def __init__(
+        self,
+        *,
+        gateway: ModelGatewayClient | None = None,
+        endpoint_path: str | None = None,
+        timeout_seconds: float | None = None,
+        transport: VisionTransport | None = None,
+        model_name: str = "qwen-vl",
+        temperature: float = DEFAULT_QWEN_TEMPERATURE,
+        repetition_penalty: float = DEFAULT_QWEN_REPETITION_PENALTY,
+        max_tokens: int = DEFAULT_QWEN_MAX_TOKENS,
+        ngram_size: int = DEFAULT_NGRAM_SIZE,
+        max_ngram_repeats: int = DEFAULT_NGRAM_MAX_REPEATS,
+    ) -> None:
+        """初始化 Qwen VLM 兜底提供方，默认锁定 temperature=0.0 与 repetition_penalty=1.02。"""
+        super().__init__(
+            gateway=gateway,
+            endpoint_path=endpoint_path,
+            timeout_seconds=timeout_seconds,
+            transport=transport,
+        )
+        self.model_name = model_name
+        self.temperature = float(temperature)
+        self.repetition_penalty = float(repetition_penalty)
+        self.max_tokens = max(1, int(max_tokens))
+        self.ngram_size = max(1, int(ngram_size))
+        self.max_ngram_repeats = max(1, int(max_ngram_repeats))
+
+    def _build_payload(
+        self,
+        image_bytes: bytes,
+        *,
+        page_no: int,
+        mime_type: str,
+    ) -> dict[str, Any]:
+        """构造包含防重复循环采样参数的 VLM 请求载荷。"""
+        base_payload = super()._build_payload(
+            image_bytes,
+            page_no=page_no,
+            mime_type=mime_type,
+        )
+        base_payload.update(
+            {
+                "model": self.model_name,
+                "temperature": self.temperature,
+                "repetition_penalty": self.repetition_penalty,
+                "max_tokens": self.max_tokens,
+            },
+        )
+        return base_payload
+
+    async def parse_page(
+        self,
+        image_bytes: bytes,
+        *,
+        page_no: int,
+        mime_type: str = "image/png",
+    ) -> VisionPageResult:
+        """执行 VLM 页面解析并应用 N-gram 重复循环熔断与精度降级保护。"""
+        raw_result = await super().parse_page(
+            image_bytes,
+            page_no=page_no,
+            mime_type=mime_type,
+        )
+        trimmed_text, loop_detected = detect_and_trim_ngram_loop(
+            raw_result.text,
+            n=self.ngram_size,
+            max_repeats=self.max_ngram_repeats,
+        )
+        if loop_detected:
+            logger.warning(
+                f"Qwen VLM 触发 N-gram 重复循环熔断: page_no={page_no}, raw_len={len(raw_result.text)}, trimmed_len={len(trimmed_text)}",
+            )
+            return raw_result.model_copy(
+                update={
+                    "text": trimmed_text,
+                    "degraded": True,
+                    "bbox_precision": BBoxPrecision.PAGE_ANCHOR,
+                },
+            )
+        return raw_result
+
+
+class VisionPageCache:
+    """基于 RustFS 的单页视觉解析 SHA-256 持久化缓存。"""
+
+    def __init__(
+        self,
+        storage: RustFSClient,
+        bucket: str | None = None,
+    ) -> None:
+        """初始化视觉页面缓存的底层对象存储客户端与目标桶。"""
+        self.storage = storage
+        self.bucket = bucket or getattr(storage, "bucket_raw", "kb-raw")
+
+    async def get(
+        self,
+        provider_kind: VisionProviderKind,
+        image_bytes: bytes,
+        *,
+        page_no: int,
+    ) -> VisionPageResult | None:
+        """按提供方与图像 SHA-256 查询缓存，命中时返回 ``cached=True`` 的页面结果。"""
+        digest = compute_image_sha256(image_bytes)
+        cache_key = build_vision_cache_key(provider_kind, digest)
+        try:
+            raw_bytes = await self.storage.get_object(self.bucket, cache_key)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            logger.warning(f"读取视觉页面缓存失败（降级为未命中）: key={cache_key}, error={exc}")
+            return None
+
+        try:
+            parsed = VisionPageResult.model_validate_json(raw_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, ValidationError, ValueError) as exc:
+            logger.warning(f"视觉页面缓存反序列化失败（忽略损坏条目）: key={cache_key}, error={exc}")
+            return None
+
+        return parsed.model_copy(
+            update={
+                "page_no": page_no,
+                "cached": True,
+            },
+        )
+
+    async def put(
+        self,
+        provider_kind: VisionProviderKind,
+        image_bytes: bytes,
+        result: VisionPageResult,
+    ) -> str:
+        """将视觉单页解析结果写入 ``vision_cache/{provider_kind}/{sha256}.json``。"""
+        digest = compute_image_sha256(image_bytes)
+        cache_key = build_vision_cache_key(provider_kind, digest)
+        payload = result.model_copy(
+            update={
+                "cached": False,
+            },
+        ).model_dump_json()
+        await self.storage.put_object(
+            bucket=self.bucket,
+            key=cache_key,
+            body=payload.encode("utf-8"),
+            content_type="application/json",
+        )
+        return cache_key
+
+
+_RECOVERABLE_PROVIDER_ERRORS = (
+    VisionProviderError,
+    ModelGatewayError,
+    TimeoutError,
+    OSError,
+    RuntimeError,
+    ValueError,
+)
+
+
+class VisionProviderRegistry:
+    """视觉解析提供方注册中心，支持四态路由、优先级降级与 SHA-256 缓存。"""
+
+    def __init__(
+        self,
+        providers: Sequence[VisionProvider] | None = None,
+        *,
+        cache: VisionPageCache | None = None,
+        storage: RustFSClient | None = None,
+        cache_bucket: str | None = None,
+        low_confidence_threshold: float = DEFAULT_LOW_CONFIDENCE_THRESHOLD,
+    ) -> None:
+        """初始化视觉提供方注册表与可选页面缓存。"""
+        self._providers: dict[VisionProviderKind, VisionProvider] = {}
+        if cache is not None:
+            self.cache: VisionPageCache | None = cache
+        elif storage is not None:
+            self.cache = VisionPageCache(storage=storage, bucket=cache_bucket)
+        else:
+            self.cache = None
+        self.low_confidence_threshold = max(0.0, min(1.0, float(low_confidence_threshold)))
+        if providers:
+            for provider in providers:
+                self.register(provider)
+
+    @classmethod
+    def from_settings(
+        cls,
+        settings: Any,
+        *,
+        gateway: ModelGatewayClient | None = None,
+        storage: RustFSClient | None = None,
+    ) -> "VisionProviderRegistry":
+        """根据配置中的 ``KB_VISION_PROVIDERS`` 组装视觉提供方注册中心。"""
+        raw_names = getattr(settings, "KB_VISION_PROVIDERS", []) or []
+        providers: list[VisionProvider] = []
+        for raw_name in raw_names:
+            normalized = str(raw_name).strip().lower()
+            if normalized == VisionProviderKind.PADDLEOCR.value:
+                providers.append(PaddleOCRProvider(gateway=gateway))
+            elif normalized == VisionProviderKind.MINERU.value:
+                providers.append(MinerUProvider(gateway=gateway))
+            elif normalized == VisionProviderKind.QWEN_VLM.value:
+                providers.append(QwenVlmFallbackProvider(gateway=gateway))
+        return cls(
+            providers=providers,
+            storage=storage,
+            cache_bucket=getattr(settings, "RUSTFS_BUCKET_RAW", None),
+        )
+
+    def register(self, provider: VisionProvider) -> None:
+        """注册或替换指定类型的视觉解析提供方。"""
+        self._providers[provider.kind] = provider
+
+    def unregister(self, kind: VisionProviderKind) -> None:
+        """注销指定类型的视觉解析提供方。"""
+        self._providers.pop(kind, None)
+
+    def get(self, kind: VisionProviderKind) -> VisionProvider | None:
+        """按提供方类型查询已注册实例。"""
+        return self._providers.get(kind)
+
+    def list_kinds(self) -> list[VisionProviderKind]:
+        """返回已注册的视觉解析提供方类型列表。"""
+        return list(self._providers.keys())
+
+    @property
+    def state(self) -> VisionRoutingState:
+        """根据当前已注册提供方组合计算四态路由模式。"""
+        registered = set(self._providers.keys())
+        if not registered:
+            return VisionRoutingState.NO_VISION
+        has_paddle = VisionProviderKind.PADDLEOCR in registered
+        has_mineru = VisionProviderKind.MINERU in registered
+        has_vlm = VisionProviderKind.QWEN_VLM in registered
+        if has_paddle and has_mineru and has_vlm:
+            return VisionRoutingState.FULL_TRIAD
+        if has_vlm and (has_paddle or has_mineru):
+            return VisionRoutingState.OCR_PLUS_VLM
+        return VisionRoutingState.SINGLE_OCR
+
+    def is_available(self) -> bool:
+        """判断当前是否存在至少一个可用视觉解析提供方。"""
+        return self.state != VisionRoutingState.NO_VISION
+
+    def _resolve_chain(self, *, prefer_layout: bool) -> list[VisionProvider]:
+        """按路由优先级生成当前可用的提供方执行链。"""
+        order = (
+            (
+                VisionProviderKind.MINERU,
+                VisionProviderKind.PADDLEOCR,
+                VisionProviderKind.QWEN_VLM,
+            )
+            if prefer_layout
+            else (
+                VisionProviderKind.PADDLEOCR,
+                VisionProviderKind.MINERU,
+                VisionProviderKind.QWEN_VLM,
+            )
+        )
+        return [self._providers[kind] for kind in order if kind in self._providers]
+
+    async def parse_page_with_fallback(
+        self,
+        image_bytes: bytes,
+        *,
+        page_no: int,
+        mime_type: str = "image/png",
+        prefer_layout: bool = False,
+        use_cache: bool = True,
+    ) -> VisionPageResult:
+        """按四态路由链依次解析单页图像，支持 SHA-256 缓存命中与低置信度/异常降级回退。
+
+        Args:
+            image_bytes: 单页图像原始字节流。
+            page_no: 页码（从 1 开始）。
+            mime_type: 图像 MIME 类型，默认 ``image/png``。
+            prefer_layout: 是否优先路由至复杂版面解析器（MinerU）。
+            use_cache: 是否启用 SHA-256 页面缓存读写。
+
+        Returns:
+            最终采纳的 ``VisionPageResult``。
+
+        Raises:
+            CustomException: 当未配置视觉提供方（42201）或所有提供方均失败（50201）时抛出。
+        """
+        if not self.is_available():
+            raise CustomException(
+                status_code=422,
+                detail="ERR_NO_VISION_PROVIDER: 未注册任何可用视觉解析提供方",
+                custom_code=42201,
+            )
+
+        chain = self._resolve_chain(prefer_layout=prefer_layout)
+        best_result: VisionPageResult | None = None
+        last_error: Exception | None = None
+        had_failure = False
+
+        for index, provider in enumerate(chain):
+            has_next = index < len(chain) - 1
+
+            if use_cache and self.cache is not None:
+                cached_result = await self.cache.get(
+                    provider.kind,
+                    image_bytes,
+                    page_no=page_no,
+                )
+                if cached_result is not None:
+                    return cached_result
+
+            try:
+                result = await provider.parse_page(
+                    image_bytes,
+                    page_no=page_no,
+                    mime_type=mime_type,
+                )
+            except _RECOVERABLE_PROVIDER_ERRORS as exc:
+                had_failure = True
+                last_error = exc
+                logger.warning(f"视觉提供方调用失败，准备尝试降级链下一节点: provider={provider.kind.value}, page_no={page_no}, error={exc}")
+                continue
+
+            needs_fallback = has_next and (not result.text.strip() or result.confidence < self.low_confidence_threshold)
+            if needs_fallback:
+                if best_result is None or result.confidence > best_result.confidence:
+                    best_result = result
+                logger.info(
+                    f"视觉提供方结果置信度偏低或为空，尝试降级增强: provider={provider.kind.value}, confidence={result.confidence}, page_no={page_no}",
+                )
+                continue
+
+            degraded_patch = {
+                "degraded": True,
+            }
+            final_result = result.model_copy(update=degraded_patch) if had_failure and not result.degraded else result
+            if use_cache and self.cache is not None:
+                await self.cache.put(provider.kind, image_bytes, final_result)
+            return final_result
+
+        if best_result is not None:
+            degraded_patch = {
+                "degraded": True,
+            }
+            final_best = best_result.model_copy(update=degraded_patch) if had_failure and not best_result.degraded else best_result
+            if use_cache and self.cache is not None:
+                await self.cache.put(final_best.provider_kind, image_bytes, final_best)
+            return final_best
+
+        raise CustomException(
+            status_code=502,
+            detail=f"所有视觉解析提供方均调用失败: {last_error}",
+            custom_code=50201,
+        ) from last_error
+
+
+__all__ = [
+    "DEFAULT_LOW_CONFIDENCE_THRESHOLD",
+    "DEFAULT_NGRAM_MAX_REPEATS",
+    "DEFAULT_NGRAM_SIZE",
+    "DEFAULT_QWEN_MAX_TOKENS",
+    "DEFAULT_QWEN_REPETITION_PENALTY",
+    "DEFAULT_QWEN_TEMPERATURE",
+    "MinerUProvider",
+    "PaddleOCRProvider",
+    "QwenVlmFallbackProvider",
+    "VisionPageCache",
+    "VisionPageResult",
+    "VisionProvider",
+    "VisionProviderError",
+    "VisionProviderRegistry",
+    "VisionProviderUnavailableError",
+    "VisionRoutingState",
+    "VisionTransport",
+    "build_vision_cache_key",
+    "compute_image_sha256",
+    "detect_and_trim_ngram_loop",
+]

@@ -58,12 +58,15 @@ async def create_document(
 ) -> JSONResponse:
     """接收文档提交，执行同步预检、幂等短路、蓝绿版本切换并写入事务发件箱。"""
     settings: BaseConfig = getattr(request.app.state, "settings", None) or get_config()
+    storage_client = getattr(request.app.state, "rustfs_client", None)
+    opensearch_gateway = getattr(request.app.state, "opensearch_gateway", None)
     result = await submit_document(
         db,
         tenant_id=scope.tenant_id,
         kb_id=scope.kb_id,
         title=payload.title,
         content=payload.content,
+        content_base64=payload.content_base64,
         mime_type=payload.mime_type,
         client_doc_id=payload.client_doc_id,
         effective_date=payload.effective_date,
@@ -71,6 +74,8 @@ async def create_document(
         caller_tags=payload.caller_tags,
         wait_timeout_ms=wait_timeout_ms,
         settings=settings,
+        storage_client=storage_client,
+        opensearch_gateway=opensearch_gateway,
     )
     http_status = int(result.pop("http_status", 200))
     return api_response(http_code=http_status, code=http_status, data=result)
@@ -146,16 +151,21 @@ async def read_document_chunks(
     summary="逻辑删除文档并清理索引",
 )
 async def remove_document(
+    request: Request,
     doc_uid: Annotated[str, Path(min_length=1, max_length=36, description="文档全局唯一标识")],
     scope: Annotated[TenantScope, Depends(get_tenant_scope)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> JSONResponse:
     """将文档标记为已删除、清除索引切块并写入 DELETE_VERSION 事务发件箱。"""
+    settings: BaseConfig = getattr(request.app.state, "settings", None) or get_config()
+    opensearch_gateway = getattr(request.app.state, "opensearch_gateway", None)
     result = await delete_document(
         db,
         tenant_id=scope.tenant_id,
         kb_id=scope.kb_id,
         doc_uid=doc_uid,
+        settings=settings,
+        opensearch_gateway=opensearch_gateway,
     )
     return api_response(data=result)
 

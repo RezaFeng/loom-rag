@@ -2,16 +2,23 @@
 # @Time    : 2026-12-24 16:39:00
 # @Author  : yangyuexiong
 # @File    : storage.py
-"""RustFS（S3 兼容）冷对象存储客户端与内容寻址对象键构造器。"""
+"""RustFS（S3 兼容）冷对象存储客户端、本地持久化后端与内容寻址对象键构造器。"""
 
+import hashlib
+import os
+import tempfile
 from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 from loguru import logger
 
+from app.core.config import get_config
 from app.core.executor import run_in_sync_executor
 
 SyncRunner = Callable[..., Awaitable[Any]]
+DEFAULT_LOCAL_DIR = ".loom_storage"
 
 
 def _normalize_sha256(sha256: str) -> str:
@@ -49,8 +56,22 @@ def build_parquet_key(tenant_id: str, kb_id: str, table_uid: str) -> str:
     return f"{normalized_tenant}/{normalized_kb}/{normalized_table}.parquet"
 
 
+def _is_not_found_s3_error(exc: Exception) -> bool:
+    """判断 boto3/botocore 异常是否对应对象不存在（404 / NoSuchKey / NotFound）。"""
+    response = getattr(exc, "response", None)
+    if not isinstance(response, dict):
+        return False
+    error_info = response.get("Error")
+    if isinstance(error_info, dict):
+        code = str(error_info.get("Code", ""))
+        if code in {"404", "NoSuchKey", "NotFound", "NoSuchBucket"}:
+            return True
+    meta = response.get("ResponseMetadata")
+    return isinstance(meta, dict) and meta.get("HTTPStatusCode") == 404
+
+
 class RustFSClient:
-    """封装 boto3 S3 客户端的异步 RustFS 访问门面。"""
+    """封装 boto3 S3 客户端与本地磁盘持久化后端的异步 RustFS 访问门面。"""
 
     def __init__(
         self,
@@ -64,10 +85,12 @@ class RustFSClient:
         max_pool_connections: int = 32,
         connect_timeout: float = 5.0,
         read_timeout: float = 30.0,
+        enabled: bool = False,
+        local_dir: str | Path | None = None,
         client: Any | None = None,
         sync_runner: SyncRunner | None = None,
     ) -> None:
-        """初始化 RustFS 客户端配置与可选的外部 SDK 实例。"""
+        """初始化 RustFS 客户端配置、本地持久化根目录与可选外部 SDK 实例。"""
         self.endpoint_url = endpoint_url
         self.access_key = access_key
         self.secret_key = secret_key
@@ -78,6 +101,9 @@ class RustFSClient:
         self.max_pool_connections = max(1, int(max_pool_connections))
         self.connect_timeout = float(connect_timeout)
         self.read_timeout = float(read_timeout)
+        self.enabled = bool(enabled)
+        resolved_dir = local_dir if local_dir is not None else getattr(get_config(), "RUSTFS_LOCAL_DIR", DEFAULT_LOCAL_DIR)
+        self.local_root = Path(resolved_dir).expanduser().resolve()
         self._client = client
         self._sync_runner = sync_runner
 
@@ -93,8 +119,15 @@ class RustFSClient:
             bucket_docpack=getattr(settings, "RUSTFS_BUCKET_DOCPACK", "kb-docpack"),
             bucket_parquet=getattr(settings, "RUSTFS_BUCKET_PARQUET", "kb-parquet"),
             max_pool_connections=getattr(settings, "RUSTFS_MAX_POOL_CONNECTIONS", 32),
+            enabled=bool(getattr(settings, "RUSTFS_ENABLED", False)),
+            local_dir=getattr(settings, "RUSTFS_LOCAL_DIR", DEFAULT_LOCAL_DIR),
             sync_runner=sync_runner,
         )
+
+    @property
+    def use_local_backend(self) -> bool:
+        """判断是否启用本地磁盘持久化模式（未启用远端 RustFS 且未注入外部 S3 客户端）。"""
+        return (not self.enabled) and (self._client is None)
 
     @staticmethod
     def build_raw_key(sha256: str) -> str:
@@ -110,6 +143,43 @@ class RustFSClient:
     def build_parquet_key(tenant_id: str, kb_id: str, table_uid: str) -> str:
         """构造结构化明细表对象键。"""
         return build_parquet_key(tenant_id, kb_id, table_uid)
+
+    def resolve_local_path(self, bucket: str, key: str) -> Path:
+        """解析并严格校验本地磁盘对象路径，防止路径穿越逃逸根目录。
+
+        Args:
+            bucket: 目标存储桶名称。
+            key: 存储对象键。
+
+        Returns:
+            受限在 ``local_root / bucket`` 之下的安全绝对路径。
+
+        Raises:
+            ValueError: 当桶名或对象键为空、为绝对路径或包含 ``..`` 穿越片段时抛出。
+        """
+        bucket_clean = bucket.strip()
+        if not bucket_clean or "/" in bucket_clean or "\\" in bucket_clean or "\x00" in bucket_clean or bucket_clean in {".", ".."}:
+            raise ValueError(f"非法的存储桶名称: {bucket!r}")
+
+        if not key or "\x00" in key:
+            raise ValueError(f"非法的对象键: {key!r}")
+
+        normalized_key = key.replace("\\", "/")
+        if normalized_key.startswith("/") or normalized_key.endswith("/"):
+            raise ValueError(f"对象键不能为绝对路径或目录路径: {key!r}")
+
+        parts = normalized_key.split("/")
+        if any(part in {"", ".", ".."} for part in parts):
+            raise ValueError(f"对象键包含非法路径穿越片段: {key!r}")
+
+        bucket_root = (self.local_root / bucket_clean).resolve()
+        if not bucket_root.is_relative_to(self.local_root) or bucket_root == self.local_root:
+            raise ValueError(f"存储桶路径越界: {bucket!r}")
+
+        target_path = (bucket_root / Path(*parts)).resolve()
+        if not target_path.is_relative_to(bucket_root) or target_path == bucket_root:
+            raise ValueError(f"对象路径越界，拒绝访问: bucket={bucket!r}, key={key!r}")
+        return target_path
 
     def _get_client(self) -> Any:
         """延迟初始化底层 boto3 S3 客户端以保持模块导入轻量。"""
@@ -137,7 +207,7 @@ class RustFSClient:
         return self._client
 
     async def _run_sync(self, func: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
-        """将阻塞 SDK 调用卸载至受限同步线程池执行。"""
+        """将阻塞 SDK 或磁盘 I/O 调用卸载至受限同步线程池执行。"""
         runner = self._sync_runner or run_in_sync_executor
         return await runner(func, *args, **kwargs)
 
@@ -149,7 +219,35 @@ class RustFSClient:
         content_type: str = "application/octet-stream",
         metadata: dict[str, str] | None = None,
     ) -> dict[str, Any]:
-        """异步上传字节对象到指定桶与对象键。"""
+        """异步上传字节对象到指定桶与对象键（远端 S3 或本地持久化磁盘）。"""
+        if self.use_local_backend:
+            target_path = self.resolve_local_path(bucket, key)
+
+            def _put_local() -> dict[str, Any]:
+                """在同步线程中以原子替换方式写入本地持久化文件。"""
+                target_path.parent.mkdir(parents=True, exist_ok=True)
+                fd, tmp_name = tempfile.mkstemp(prefix=".loom_tmp_", dir=str(target_path.parent))
+                tmp_path = Path(tmp_name)
+                try:
+                    with os.fdopen(fd, "wb") as handle:
+                        handle.write(body)
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                    os.replace(tmp_path, target_path)
+                except Exception:
+                    tmp_path.unlink(missing_ok=True)
+                    raise
+
+                digest = hashlib.sha256(body).hexdigest()
+                return {
+                    "ETag": f'"{digest}"',
+                    "ContentLength": len(body),
+                    "ContentType": content_type,
+                    "Metadata": dict(metadata or {}),
+                    "LocalPath": str(target_path),
+                }
+
+            return await self._run_sync(_put_local)
 
         def _put() -> dict[str, Any]:
             """在同步线程中执行 S3 put_object 上传。"""
@@ -166,6 +264,10 @@ class RustFSClient:
 
         return await self._run_sync(_put)
 
+    async def get_object(self, bucket: str, key: str) -> bytes:
+        """异步读取指定桶与对象键的完整字节内容。"""
+        return await self.get_object_range(bucket=bucket, key=key)
+
     async def get_object_range(
         self,
         bucket: str,
@@ -178,6 +280,25 @@ class RustFSClient:
             raise ValueError("start 不能小于 0")
         if start is not None and end is not None and end < start:
             raise ValueError("end 不能小于 start")
+
+        if self.use_local_backend:
+            target_path = self.resolve_local_path(bucket, key)
+
+            def _get_local() -> bytes:
+                """在同步线程中按需读取本地持久化对象字节或区间片段。"""
+                if not target_path.is_file():
+                    raise FileNotFoundError(f"对象不存在: {bucket}/{key}")
+                if start is None and end is None:
+                    return target_path.read_bytes()
+                offset = start or 0
+                with target_path.open("rb") as handle:
+                    handle.seek(offset)
+                    if end is None:
+                        return handle.read()
+                    length = end - offset + 1
+                    return handle.read(max(0, length))
+
+            return await self._run_sync(_get_local)
 
         range_header: str | None = None
         if start is not None and end is not None:
@@ -196,7 +317,12 @@ class RustFSClient:
             }
             if range_header is not None:
                 params["Range"] = range_header
-            response = client.get_object(**params)
+            try:
+                response = client.get_object(**params)
+            except Exception as exc:
+                if _is_not_found_s3_error(exc):
+                    raise FileNotFoundError(f"对象不存在: {bucket}/{key}") from exc
+                raise
             stream = response["Body"]
             try:
                 return bytes(stream.read())
@@ -208,22 +334,90 @@ class RustFSClient:
         return await self._run_sync(_get)
 
     async def head_object(self, bucket: str, key: str) -> dict[str, Any]:
-        """异步查询对象元信息与内容长度。"""
+        """异步查询对象元信息与内容长度，对象缺失时抛出 FileNotFoundError。"""
+        if self.use_local_backend:
+            target_path = self.resolve_local_path(bucket, key)
+
+            def _head_local() -> dict[str, Any]:
+                """在同步线程中查询本地对象文件元数据。"""
+                if not target_path.is_file():
+                    raise FileNotFoundError(f"对象不存在: {bucket}/{key}")
+                stat = target_path.stat()
+                return {
+                    "ContentLength": stat.st_size,
+                    "LastModified": datetime.fromtimestamp(stat.st_mtime, tz=UTC),
+                    "LocalPath": str(target_path),
+                }
+
+            return await self._run_sync(_head_local)
 
         def _head() -> dict[str, Any]:
             """在同步线程中执行 S3 head_object 元信息查询。"""
             client = self._get_client()
-            return dict(
-                client.head_object(
-                    Bucket=bucket,
-                    Key=key,
-                ),
-            )
+            try:
+                return dict(
+                    client.head_object(
+                        Bucket=bucket,
+                        Key=key,
+                    ),
+                )
+            except Exception as exc:
+                if _is_not_found_s3_error(exc):
+                    raise FileNotFoundError(f"对象不存在: {bucket}/{key}") from exc
+                raise
 
         return await self._run_sync(_head)
 
+    async def exists(self, bucket: str, key: str) -> bool:
+        """异步探测对象是否存在，不存在时返回 False。"""
+        if self.use_local_backend:
+            target_path = self.resolve_local_path(bucket, key)
+            return bool(await self._run_sync(target_path.is_file))
+        try:
+            await self.head_object(bucket=bucket, key=key)
+            return True
+        except FileNotFoundError:
+            return False
+
+    async def delete_object(self, bucket: str, key: str) -> bool:
+        """异步删除指定桶与对象键；对象不存在时幂等返回 False。"""
+        if self.use_local_backend:
+            target_path = self.resolve_local_path(bucket, key)
+
+            def _delete_local() -> bool:
+                """在同步线程中删除本地持久化对象文件。"""
+                if not target_path.is_file():
+                    return False
+                target_path.unlink()
+                return True
+
+            return bool(await self._run_sync(_delete_local))
+
+        def _delete() -> bool:
+            """在同步线程中执行 S3 delete_object 删除。"""
+            client = self._get_client()
+            client.delete_object(
+                Bucket=bucket,
+                Key=key,
+            )
+            return True
+
+        return bool(await self._run_sync(_delete))
+
     async def ping(self) -> bool:
-        """探测 RustFS 服务连通性。"""
+        """探测 RustFS 服务或本地持久化目录连通性。"""
+        if self.use_local_backend:
+
+            def _ping_local() -> bool:
+                """确保本地持久化根目录存在且可访问。"""
+                self.local_root.mkdir(parents=True, exist_ok=True)
+                return self.local_root.is_dir()
+
+            try:
+                return bool(await self._run_sync(_ping_local))
+            except OSError as exc:
+                logger.warning(f"本地对象存储目录不可用: {exc}")
+                return False
 
         def _ping() -> bool:
             """在同步线程中执行 S3 list_buckets 连通性探测。"""
