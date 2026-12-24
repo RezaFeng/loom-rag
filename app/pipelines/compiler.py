@@ -137,7 +137,17 @@ def _check_port_compatibility(
 def _validate_fallback_graph(nodes: dict[str, CompiledNode]) -> None:
     """独立校验 on_unavailable 降级目标存在性与降级边无环性。"""
     fallback_targets: dict[str, str] = {}
+    _list_compatible_ports = frozenset({"ranked_list/v1", "chunk_set/v1", "any"})
+
     for node_id, node in nodes.items():
+        if node.on_unavailable == "skip":
+            if node.output_type not in _list_compatible_ports:
+                raise CustomException(
+                    status_code=400,
+                    detail=(f"节点 {node_id}({node.op}) 输出类型 {node.output_type} 不支持 on_unavailable: skip（仅列表兼容端口允许 skip）"),
+                    custom_code=40025,
+                )
+            continue
         if not isinstance(node.on_unavailable, dict):
             continue
         fallback_target = node.on_unavailable["use"]
@@ -201,7 +211,17 @@ def _validate_fallback_port_compatibility(
             stack.extend(fallback_consumers.get(cur, ()))
         return consumers
 
+    _list_compatible_ports = frozenset({"ranked_list/v1", "chunk_set/v1", "any"})
+
     for node_id, node in nodes.items():
+        if node.on_unavailable == "skip":
+            if node.output_type not in _list_compatible_ports:
+                raise CustomException(
+                    status_code=400,
+                    detail=(f"节点 {node_id}({node.op}) 输出类型 {node.output_type} 不支持 on_unavailable: skip（仅列表兼容端口允许 skip）"),
+                    custom_code=40025,
+                )
+            continue
         if not isinstance(node.on_unavailable, dict):
             continue
         fallback_target = node.on_unavailable["use"]
@@ -476,6 +496,7 @@ def compile_pipeline(
         on_unavailable = _parse_on_unavailable(node_id, raw_node.get("on_unavailable"))
         is_fail_closed = bool(
             getattr(spec, "fail_closed", False)
+            or getattr(spec, "failure_semantics", "") == "fail_closed"
             or spec.default_params.get("fail_closed", False)
             or merged_params.get("fail_closed", False)
             or raw_node.get("fail_closed", False),

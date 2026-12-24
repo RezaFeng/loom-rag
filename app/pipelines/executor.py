@@ -13,6 +13,7 @@ from typing import Any
 from app.core.custom_exception import CustomException
 from app.pipelines.compiler import CompiledNode, CompiledPipeline
 from app.pipelines.contracts import PipelineStageTrace
+from app.pipelines.registry import global_operator_registry
 
 _RECOVERABLE_NODE_ERRORS = (
     TimeoutError,
@@ -126,13 +127,27 @@ async def _execute_node(
             output = raw_result
     except _RECOVERABLE_NODE_ERRORS as exc:
         duration_ms = round((time.perf_counter() - started_at) * 1000.0, 3)
-        fallback = _resolve_fallback(
-            node=node,
-            initial_input=initial_input,
-            outputs=outputs,
-            reason=str(exc) or type(exc).__name__,
-            error_type=type(exc).__name__,
-            duration_ms=duration_ms,
+        is_fail_closed = False
+        if isinstance(exc, CustomException) and exc.custom_code == 50311:
+            is_fail_closed = True
+        else:
+            try:
+                spec = global_operator_registry.get(node.op)
+                if getattr(spec, "fail_closed", False) or getattr(spec, "failure_semantics", "") == "fail_closed":
+                    is_fail_closed = True
+            except CustomException:
+                pass
+        fallback = (
+            None
+            if is_fail_closed
+            else _resolve_fallback(
+                node=node,
+                initial_input=initial_input,
+                outputs=outputs,
+                reason=str(exc) or type(exc).__name__,
+                error_type=type(exc).__name__,
+                duration_ms=duration_ms,
+            )
         )
         if fallback is not None:
             return (node.node_id, fallback[0], fallback[1])

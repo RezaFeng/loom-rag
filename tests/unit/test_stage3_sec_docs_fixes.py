@@ -687,6 +687,27 @@ def test_compiler_forbids_on_unavailable_on_fail_closed_operator() -> None:
         assert exc.value.custom_code in (40021, 40025)
 
 
+def test_compiler_rejects_on_unavailable_skip_on_scalar_port() -> None:
+    """验证标量端口算子（query_plan/v1、evidence_set/v1 等）禁止配置 on_unavailable: skip（40025）。"""
+    registry = ensure_builtin_operators_registered()
+    scalar_skip_def: dict[str, Any] = {
+        "kind": "retrieve",
+        "name": "scalar-skip-violation",
+        "version": 1,
+        "input": "query/v1",
+        "nodes": [
+            {"id": "plan", "op": "query.analyze@1.0.0", "from": "input", "on_unavailable": "skip"},
+            {"id": "bm25", "op": "recall.bm25@1.0.0", "from": "plan"},
+            {"id": "evidence", "op": "evidence.pack@1.0.0", "from": "bm25"},
+        ],
+        "output": "evidence",
+    }
+    with pytest.raises(CustomException) as exc:
+        compile_pipeline(scalar_skip_def, registry=registry)
+    assert exc.value.status_code == 400
+    assert exc.value.custom_code == 40025
+
+
 def test_compiler_rejects_unrooted_fallback_node_and_omitted_from() -> None:
     """验证未挂接入口的降级目标无法绕过 40029，且非入口算子省略 from 无法绕过 40025。"""
     registry = ensure_builtin_operators_registered()
