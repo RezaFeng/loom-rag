@@ -301,9 +301,14 @@ DEFAULT_HYBRID_RETRIEVE_PIPELINE: dict[str, Any] = {
             "from": "input",
         },
         {
+            "id": "routed",
+            "op": "query.route@1.0.0",
+            "from": "plan",
+        },
+        {
             "id": "lexical",
             "op": "recall.bm25@1.0.0",
-            "from": "plan",
+            "from": "routed",
             "with": {
                 "limit": 60,
             },
@@ -311,7 +316,7 @@ DEFAULT_HYBRID_RETRIEVE_PIPELINE: dict[str, Any] = {
         {
             "id": "semantic",
             "op": "recall.dense@1.0.0",
-            "from": "plan",
+            "from": "routed",
             "with": {
                 "limit": 60,
             },
@@ -321,7 +326,7 @@ DEFAULT_HYBRID_RETRIEVE_PIPELINE: dict[str, Any] = {
         {
             "id": "anchor",
             "op": "recall.anchor@1.0.0",
-            "from": "plan",
+            "from": "routed",
             "with": {
                 "limit": 20,
             },
@@ -340,16 +345,64 @@ DEFAULT_HYBRID_RETRIEVE_PIPELINE: dict[str, Any] = {
             },
         },
         {
+            "id": "visible",
+            "op": "gate.pg_visibility@1.0.0",
+            "from": "fused",
+        },
+        {
+            "id": "amended",
+            "op": "policy.amends_co_recall@1.0.0",
+            "from": "visible",
+        },
+        {
+            "id": "expanded",
+            "op": "graph.hierarchy_ref_walk@1.0.0",
+            "from": "amended",
+            "with": {
+                "max_hops": 1,
+                "max_extra": 4,
+                "expand_parent": True,
+            },
+        },
+        {
+            "id": "multihop",
+            "op": "recall.stat_multihop@1.0.0",
+            "from": "expanded",
+            "with": {
+                "max_terms": 4,
+                "limit": 20,
+                "confidence_threshold": 0.55,
+            },
+            "on_unavailable": {
+                "use": "expanded",
+            },
+        },
+        {
+            "id": "reranked",
+            "op": "rank.cross_encoder@1.0.0",
+            "from": [
+                "routed",
+                "multihop",
+            ],
+            "with": {
+                "limit": 50,
+            },
+            "timeout_ms": 450,
+            "on_unavailable": {
+                "use": "multihop",
+            },
+        },
+        {
             "id": "ranked",
             "op": "rank.dpp@1.0.0",
-            "from": "fused",
+            "from": "reranked",
             "with": {
                 "top_k": 16,
                 "relevance_weight": 0.75,
             },
             "timeout_ms": 450,
             "on_unavailable": {
-                "use": "fused",
+                "use": "reranked",
             },
         },
         {
@@ -358,6 +411,7 @@ DEFAULT_HYBRID_RETRIEVE_PIPELINE: dict[str, Any] = {
             "from": "ranked",
             "with": {
                 "top_k": 8,
+                "max_tokens": 3500,
             },
         },
     ],
@@ -366,7 +420,7 @@ DEFAULT_HYBRID_RETRIEVE_PIPELINE: dict[str, Any] = {
 
 DEFAULT_LEXICAL_RETRIEVE_PIPELINE: dict[str, Any] = {
     "kind": "retrieve",
-    "name": "lexical-only",
+    "name": "lexical-fast",
     "version": 1,
     "input": "query/v1",
     "nodes": [
@@ -376,9 +430,14 @@ DEFAULT_LEXICAL_RETRIEVE_PIPELINE: dict[str, Any] = {
             "from": "input",
         },
         {
+            "id": "routed",
+            "op": "query.route@1.0.0",
+            "from": "plan",
+        },
+        {
             "id": "lexical",
             "op": "recall.bm25@1.0.0",
-            "from": "plan",
+            "from": "routed",
             "with": {
                 "limit": 60,
             },
@@ -386,7 +445,7 @@ DEFAULT_LEXICAL_RETRIEVE_PIPELINE: dict[str, Any] = {
         {
             "id": "anchor",
             "op": "recall.anchor@1.0.0",
-            "from": "plan",
+            "from": "routed",
             "with": {
                 "limit": 20,
             },
@@ -404,11 +463,112 @@ DEFAULT_LEXICAL_RETRIEVE_PIPELINE: dict[str, Any] = {
             },
         },
         {
+            "id": "visible",
+            "op": "gate.pg_visibility@1.0.0",
+            "from": "fused",
+        },
+        {
+            "id": "amended",
+            "op": "policy.amends_co_recall@1.0.0",
+            "from": "visible",
+        },
+        {
             "id": "evidence",
             "op": "evidence.pack@1.0.0",
-            "from": "fused",
+            "from": "amended",
             "with": {
                 "top_k": 8,
+                "max_tokens": 3500,
+            },
+        },
+    ],
+    "output": "evidence",
+}
+
+DEFAULT_OPENSEARCH_RETRIEVE_PIPELINE: dict[str, Any] = {
+    "kind": "retrieve",
+    "name": "opensearch-hybrid",
+    "version": 1,
+    "input": "query/v1",
+    "nodes": [
+        {
+            "id": "plan",
+            "op": "query.analyze@1.0.0",
+            "from": "input",
+        },
+        {
+            "id": "routed",
+            "op": "query.route@1.0.0",
+            "from": "plan",
+        },
+        {
+            "id": "os_hybrid",
+            "op": "recall.opensearch@1.0.0",
+            "from": "routed",
+            "with": {
+                "limit": 60,
+            },
+        },
+        {
+            "id": "anchor",
+            "op": "recall.anchor@1.0.0",
+            "from": "routed",
+            "with": {
+                "limit": 20,
+            },
+            "on_unavailable": "skip",
+        },
+        {
+            "id": "fused",
+            "op": "fusion.dbsf@1.0.0",
+            "from": [
+                "os_hybrid",
+                "anchor",
+            ],
+            "with": {
+                "k": 60,
+            },
+        },
+        {
+            "id": "visible",
+            "op": "gate.pg_visibility@1.0.0",
+            "from": "fused",
+        },
+        {
+            "id": "amended",
+            "op": "policy.amends_co_recall@1.0.0",
+            "from": "visible",
+        },
+        {
+            "id": "expanded",
+            "op": "graph.hierarchy_ref_walk@1.0.0",
+            "from": "amended",
+            "with": {
+                "max_hops": 1,
+                "max_extra": 4,
+                "expand_parent": True,
+            },
+        },
+        {
+            "id": "diverse",
+            "op": "rank.mmr@1.0.0",
+            "from": "expanded",
+            "with": {
+                "top_k": 16,
+                "lambda_mult": 0.75,
+            },
+            "timeout_ms": 450,
+            "on_unavailable": {
+                "use": "expanded",
+            },
+        },
+        {
+            "id": "evidence",
+            "op": "evidence.pack@1.0.0",
+            "from": "diverse",
+            "with": {
+                "top_k": 8,
+                "max_tokens": 3500,
             },
         },
     ],
@@ -417,7 +577,9 @@ DEFAULT_LEXICAL_RETRIEVE_PIPELINE: dict[str, Any] = {
 
 RETRIEVE_PIPELINE_TEMPLATES: dict[str, dict[str, Any]] = {
     "enterprise-hybrid": DEFAULT_HYBRID_RETRIEVE_PIPELINE,
+    "lexical-fast": DEFAULT_LEXICAL_RETRIEVE_PIPELINE,
     "lexical-only": DEFAULT_LEXICAL_RETRIEVE_PIPELINE,
+    "opensearch-hybrid": DEFAULT_OPENSEARCH_RETRIEVE_PIPELINE,
 }
 
 
@@ -496,7 +658,6 @@ def resolve_pipeline_reference(
 
     return copy.deepcopy(candidate)
 
-
 DEFAULT_RELEASE_DEFINITION: dict[str, Any] = {
     "kind": "release",
     "name": "default-enterprise",
@@ -523,6 +684,7 @@ DEFAULT_RELEASE_DEFINITION: dict[str, Any] = {
     "retrieve_profiles": {
         "default": DEFAULT_HYBRID_RETRIEVE_PIPELINE,
         "fast": DEFAULT_LEXICAL_RETRIEVE_PIPELINE,
+        "opensearch": DEFAULT_OPENSEARCH_RETRIEVE_PIPELINE,
     },
     "index_contract": {
         "schema": "chunks/v1",
@@ -546,6 +708,7 @@ __all__ = [
     "DEFAULT_IMAGE_INGEST_PIPELINE",
     "DEFAULT_LEXICAL_RETRIEVE_PIPELINE",
     "DEFAULT_OFFICE_INGEST_PIPELINE",
+    "DEFAULT_OPENSEARCH_RETRIEVE_PIPELINE",
     "DEFAULT_PDF_INGEST_PIPELINE",
     "DEFAULT_RELEASE_CODE",
     "DEFAULT_RELEASE_DEFINITION",

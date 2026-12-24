@@ -295,9 +295,9 @@ def test_tombstone_draft_exemption_and_amends_policy_cascade(isolated_db: Path) 
         assert ret_without_amends.status_code == 200
         ret_off_data = ret_without_amends.json()["data"]
         assert all(ev["is_amendment"] is False for ev in ret_off_data["evidences"])
-        amends_stage = next(s for s in ret_off_data["trace"]["stages"] if s["node_id"] == "amends_co_recall")
-        assert amends_stage["status"] == "skipped"
-        assert amends_stage["detail"]["enabled"] is False
+        amends_stage = next(s for s in ret_off_data["trace"]["stages"] if s["op"] == "policy.amends_co_recall@1.0.0")
+        assert amends_stage["node_id"] == "amended"
+        assert amends_stage["detail"].get("amendment_count", 0) == 0
 
         # 5. 上传正式 2027 版代替 2025 版，验证 2025 废止且其 AMENDS 修订单级联 SUPERSEDED_CASCADE
         resp_2027 = client.post(
@@ -429,7 +429,7 @@ def test_precheck_mixed_pdf_isolation_dify_and_admin_endpoints(isolated_db: Path
         )
         assert validate_resp.status_code == 200
         assert validate_resp.json()["data"]["valid"] is True
-        assert validate_resp.json()["data"]["node_count"] == 7
+        assert validate_resp.json()["data"]["node_count"] == 13
 
         qos_resp = client.get("/v1/admin/qos/metrics", headers=hdrs)
         assert qos_resp.status_code == 200

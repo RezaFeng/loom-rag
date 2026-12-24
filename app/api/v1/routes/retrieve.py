@@ -32,6 +32,7 @@ async def retrieve_knowledge(
 ) -> JSONResponse:
     """执行知识库绑定检索流水线、PG 可见性门控、策略驱动修订置顶并返回双层引用。"""
     opensearch_gateway = getattr(request.app.state, "opensearch_gateway", None)
+    model_gateway = getattr(request.app.state, "model_gateway", None)
     settings = getattr(request.app.state, "settings", None)
     result = await execute_retrieval(
         db,
@@ -45,6 +46,7 @@ async def retrieve_knowledge(
         tag_filters=payload.tag_filters,
         debug_trace=payload.debug_trace,
         opensearch_gateway=opensearch_gateway,
+        model_gateway=model_gateway,
         settings=settings,
     )
     return api_response(data=result)

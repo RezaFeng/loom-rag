@@ -623,8 +623,20 @@ class _FakeAsyncOpenSearchClient:
         """按 OpenSearch DSL 子句计算单篇文档匹配得分（0 表示未命中）。"""
         if "term" in clause:
             field_name, expected = next(iter(clause["term"].items()))
+            if isinstance(expected, dict):
+                expected_val = str(expected.get("value"))
+                boost = float(expected.get("boost", 1.0))
+            else:
+                expected_val = str(expected)
+                boost = 1.0
             values = self._field_values(doc, field_name)
-            return 1.0 if any(v == str(expected) for v in values) else 0.0
+            return boost if any(v == expected_val for v in values) else 0.0
+
+        if "terms" in clause:
+            field_name, expected_list = next(iter(clause["terms"].items()))
+            expected_set = {str(item) for item in expected_list} if isinstance(expected_list, list) else {str(expected_list)}
+            values = self._field_values(doc, field_name)
+            return 1.0 if any(v in expected_set for v in values) else 0.0
 
         if "wildcard" in clause:
             field_name, pattern = next(iter(clause["wildcard"].items()))
@@ -634,9 +646,14 @@ class _FakeAsyncOpenSearchClient:
 
         if "match_phrase" in clause:
             field_name, phrase = next(iter(clause["match_phrase"].items()))
-            phrase_str = str(phrase).lower()
+            if isinstance(phrase, dict):
+                phrase_str = str(phrase.get("query") or "").lower()
+                boost = float(phrase.get("boost", 1.5))
+            else:
+                phrase_str = str(phrase).lower()
+                boost = 1.5
             values = self._field_values(doc, field_name)
-            return 1.5 if any(phrase_str in v.lower() for v in values) else 0.0
+            return boost if phrase_str and any(phrase_str in v.lower() for v in values) else 0.0
 
         if "multi_match" in clause:
             mm = clause["multi_match"]

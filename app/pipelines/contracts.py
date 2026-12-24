@@ -227,6 +227,23 @@ class QueryPlan:
     year: int | None = None
     intent: str = "StandardHybrid"
     detected_tags: list[str] = field(default_factory=list)
+    synonym_weights: dict[str, float] = field(default_factory=dict)
+    allowed_build_uids: tuple[str, ...] | None = None
+    query_vector: dict[str, float] | list[float] | None = None
+
+
+@dataclass(frozen=True)
+class DocVisibilitySnapshot:
+    """文档当前可见性与生效版本只读快照（用于门控校验与证据打包）。"""
+
+    doc_uid: str
+    active_version: int
+    active_build_uid: str | None
+    lifecycle_status: str
+    std_series_key: str | None = None
+    std_year: int | None = None
+    effective_date: str | None = None
+    superseded_by: str | None = None
 
 
 @dataclass
@@ -242,6 +259,86 @@ class RecallHit:
     amendment_of_doc_uid: str | None = None
     is_ref_walk: bool = False
     channel_scores: dict[str, float] = field(default_factory=dict)
+
+
+_EVIDENCE_SET_KEYS = frozenset(
+    {
+        "schema_version",
+        "evidences",
+        "citations",
+        "facets",
+        "hits",
+        "total_evidence_tokens",
+        "truncated_by_budget",
+        "degraded",
+        "degradation_reasons",
+        "validation_summary",
+    },
+)
+
+
+@dataclass
+class EvidenceSet:
+    """经过可见性、出处与预算校验的标准化检索证据集合契约。"""
+
+    evidences: list[dict[str, Any]]
+    citations: list[dict[str, Any]]
+    facets: dict[str, int] = field(default_factory=dict)
+    hits: list[RecallHit] = field(default_factory=list)
+    total_evidence_tokens: int = 0
+    truncated_by_budget: bool = False
+    degraded: bool = False
+    degradation_reasons: list[str] = field(default_factory=list)
+    validation_summary: dict[str, Any] = field(default_factory=dict)
+    schema_version: str = "evidence_set/v1"
+
+    def _build_meta(self) -> dict[str, Any]:
+        """构造旁路元数据字典，保持与双层引用协议字段一致。"""
+        return {
+            "citations": self.citations,
+            "validation": self.validation_summary,
+            "degraded": self.degraded,
+            "degradation_reasons": list(self.degradation_reasons),
+        }
+
+    def __getitem__(self, key: str) -> Any:
+        """按字段名提供字典兼容访问，支持 ``_meta`` 旁路视图。"""
+        if key == "_meta":
+            return self._build_meta()
+        if key not in _EVIDENCE_SET_KEYS:
+            raise KeyError(key)
+        return getattr(self, key)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        """按字段名读取值，字段不存在时返回默认值。"""
+        if key == "_meta":
+            return self._build_meta()
+        if key not in _EVIDENCE_SET_KEYS:
+            return default
+        return getattr(self, key)
+
+    def __contains__(self, key: object) -> bool:
+        """判断给定键是否为证据集公开字段或 ``_meta``。"""
+        return isinstance(key, str) and (key == "_meta" or key in _EVIDENCE_SET_KEYS)
+
+    def to_dict(self) -> dict[str, Any]:
+        """序列化为兼容下游协议的字典表示。"""
+        return {
+            "schema_version": self.schema_version,
+            "evidences": list(self.evidences),
+            "facets": dict(self.facets),
+            "hits": list(self.hits),
+            "total_evidence_tokens": self.total_evidence_tokens,
+            "truncated_by_budget": self.truncated_by_budget,
+            "degraded": self.degraded,
+            "degradation_reasons": list(self.degradation_reasons),
+            "_meta": {
+                "citations": list(self.citations),
+                "validation": dict(self.validation_summary),
+                "degraded": self.degraded,
+                "degradation_reasons": list(self.degradation_reasons),
+            },
+        }
 
 
 @dataclass

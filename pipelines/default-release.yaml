@@ -21,7 +21,8 @@ ingest_routes:
   text/plain: structured-text@1
 retrieve_profiles:
   default: enterprise-hybrid@1
-  fast: lexical-only@1
+  fast: lexical-fast@1
+  opensearch: opensearch-hybrid@1
 index_contract:
   schema: chunks/v1
   analyzer: zh_v1

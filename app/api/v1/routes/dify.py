@@ -65,6 +65,7 @@ async def dify_retrieval(
         )
 
     opensearch_gateway = getattr(request.app.state, "opensearch_gateway", None)
+    model_gateway = getattr(request.app.state, "model_gateway", None)
     settings = getattr(request.app.state, "settings", None)
     result = await execute_retrieval(
         db,
@@ -76,6 +77,7 @@ async def dify_retrieval(
         include_abolished=False,
         allow_historical=scope.allow_historical,
         opensearch_gateway=opensearch_gateway,
+        model_gateway=model_gateway,
         settings=settings,
     )
 
@@ -97,9 +99,17 @@ async def dify_retrieval(
                     "doc_uid": item.get("doc_uid") or citation_meta.get("doc_uid"),
                     "doc_version": citation_meta.get("doc_version"),
                     "build_uid": citation_meta.get("build_uid"),
+                    "chunk_uid": item.get("chunk_uid") or citation_meta.get("chunk_uid"),
+                    "node_id": citation_meta.get("node_id"),
                     "page_start": item.get("page_start") or citation_meta.get("page_start", 1),
-                    "heading_path": item.get("heading_path", ""),
-                    "is_amendment": bool(item.get("is_amendment", False)),
+                    "heading_path": item.get("heading_path") or citation_meta.get("heading_path", ""),
+                    "std_code": citation_meta.get("std_code"),
+                    "doc_year": citation_meta.get("doc_year"),
+                    "lifecycle_status": citation_meta.get("lifecycle_status"),
+                    "is_amendment": bool(item.get("is_amendment", citation_meta.get("is_amendment", False))),
+                    "amendment_of_doc_uid": item.get("amendment_of_doc_uid") or citation_meta.get("amendment_of_doc_uid"),
+                    "is_ref_walk": bool(item.get("is_ref_walk", citation_meta.get("is_ref_walk", False))),
+                    "prov_boxes": list(citation_meta.get("prov_boxes") or []),
                     "ref_id": ref_id,
                 },
             },

@@ -2,8 +2,9 @@
 # @Time    : 2026-12-24 20:20:00
 # @Author  : yangyuexiong
 # @File    : opensearch_recall.py
-"""OpenSearch 3.x 在线多路召回（BM25、向量/语义兜底、精确锚点）与零冷存储 _source 水化。"""
+"""OpenSearch 3.x 在线多路召回（BM25、向量/语义兜底、精确锚点、统一混合召回）与零冷存储 _source 水化。"""
 
+from collections.abc import Sequence
 from typing import Any
 
 from app.integrations.opensearch import OpenSearchGateway, build_chunk_index_name
@@ -11,18 +12,30 @@ from app.pipelines.contracts import ChunkRecord, QueryPlan, RecallHit
 from app.retrieval.index_backend import compute_sparse_vector
 
 _MULTI_MATCH_FIELDS: list[str] = [
-    "chunk_text^2.0",
-    "heading_path^1.5",
-    "doc_title^1.2",
+    "doc_title^3.0",
+    "heading_path^2.0",
+    "chunk_text^1.0",
 ]
+
+
+def _resolve_allowed_build_uids(
+    allowed_build_uids: set[str] | Sequence[str] | None,
+    query_plan: QueryPlan,
+) -> set[str] | None:
+    """解析生效构建白名单集合，优先采用显式入参，其次回落至查询计划。"""
+    raw = allowed_build_uids if allowed_build_uids is not None else query_plan.allowed_build_uids
+    if raw is None:
+        return None
+    return {str(uid).strip() for uid in raw if str(uid).strip()}
 
 
 def _build_base_filters(
     tenant_id: str,
     kb_id: str,
     tag_filters: list[str] | None = None,
+    allowed_build_uids: set[str] | Sequence[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """构造租户、知识库及可选标签分面的 OpenSearch bool.filter 条件列表。"""
+    """构造租户、知识库、生效构建白名单及可选标签分面的 OpenSearch bool.filter 条件列表。"""
     filters: list[dict[str, Any]] = [
         {
             "term": {
@@ -35,6 +48,15 @@ def _build_base_filters(
             },
         },
     ]
+    if allowed_build_uids is not None:
+        sorted_uids = sorted({str(uid).strip() for uid in allowed_build_uids if str(uid).strip()})
+        filters.append(
+            {
+                "terms": {
+                    "build_uid": sorted_uids,
+                },
+            },
+        )
     for raw_tag in tag_filters or []:
         cleaned = raw_tag.strip()
         if not cleaned:
@@ -91,7 +113,7 @@ def hydrate_chunk_from_source(
     """直接从 OpenSearch 命中的 _source 字段水化 ChunkRecord（零 RustFS 读放大）。
 
     当 _source 未携带稀疏词频向量时，基于 derived_source 原则直接由 chunk_text
-    现场计算 L2 归一化稀疏向量供后续 Cholesky DPP 多样性重排使用。
+    现场计算 L2 归一化稀疏向量供后续 Cholesky DPP 与 MMR 多样性重排使用。
 
     Args:
         source: OpenSearch 单条命中的 ``_source`` 字典。
@@ -172,40 +194,29 @@ def _sparse_cosine(vec_a: dict[str, float], vec_b: dict[str, float]) -> float:
     return score
 
 
-async def search_opensearch_bm25(
-    gateway: OpenSearchGateway,
-    *,
-    tenant_id: str,
-    kb_id: str,
-    query_plan: QueryPlan,
-    limit: int = 60,
-    tag_filters: list[str] | None = None,
-) -> list[RecallHit]:
-    """通过 OpenSearch 3.x DSL 执行多字段加权 BM25 词法召回。
-
-    Args:
-        gateway: OpenSearch 异步网关实例。
-        tenant_id: 租户标识。
-        kb_id: 知识库标识。
-        query_plan: 查询解析计划（含同义词扩展与历史碎词兼容对）。
-        limit: 召回候选上限。
-        tag_filters: 可选显式标签过滤条件列表。
-
-    Returns:
-        按相关性降序排列的 BM25 命中列表。
-    """
-    if limit <= 0:
-        return []
-
+def _build_lexical_should_clauses(query_plan: QueryPlan) -> list[dict[str, Any]]:
+    """构造多字段加权 BM25、短语提权、同义词扩展与历史碎词兼容子句。"""
     should_clauses: list[dict[str, Any]] = []
-    if query_plan.raw_query.strip():
+    cleaned_raw = query_plan.raw_query.strip()
+    if cleaned_raw:
         should_clauses.append(
             {
                 "multi_match": {
-                    "query": query_plan.raw_query,
+                    "query": cleaned_raw,
                     "fields": list(_MULTI_MATCH_FIELDS),
                     "type": "best_fields",
                     "boost": 1.0,
+                },
+            },
+        )
+        should_clauses.append(
+            {
+                "match_phrase": {
+                    "chunk_text": {
+                        "query": cleaned_raw,
+                        "slop": 2,
+                        "boost": 1.5,
+                    },
                 },
             },
         )
@@ -213,13 +224,14 @@ async def search_opensearch_bm25(
         cleaned_term = term.strip()
         if not cleaned_term:
             continue
+        syn_boost = float(query_plan.synonym_weights.get(cleaned_term, 0.75))
         should_clauses.append(
             {
                 "multi_match": {
                     "query": cleaned_term,
                     "fields": list(_MULTI_MATCH_FIELDS),
                     "type": "best_fields",
-                    "boost": 0.75,
+                    "boost": syn_boost,
                 },
             },
         )
@@ -245,7 +257,63 @@ async def search_opensearch_bm25(
                 },
             },
         )
+    return should_clauses
 
+
+def _evaluate_anchor_match(chunk: ChunkRecord, query_plan: QueryPlan) -> tuple[bool, bool, bool]:
+    """判定切块是否精确匹配查询计划中的文档系列编号、条款号与年份。"""
+    target_std = query_plan.std_code.upper() if query_plan.std_code else None
+    target_clause = query_plan.clause_no
+
+    std_matched = False
+    if target_std is not None:
+        if chunk.std_code is not None:
+            std_matched = chunk.std_code.upper() == target_std
+        else:
+            compact = target_std.replace("_", " ")
+            upper_text = chunk.chunk_text.upper()
+            upper_title = chunk.doc_title.upper()
+            std_matched = target_std in upper_text or compact in upper_text or target_std in upper_title or compact in upper_title
+
+    clause_matched = False
+    if target_clause is not None:
+        clause_matched = target_clause in chunk.heading_path or f"第{target_clause}条" in chunk.chunk_text or target_clause in chunk.chunk_text
+
+    year_matched = query_plan.year is not None and chunk.doc_year == query_plan.year
+    return (std_matched, clause_matched, year_matched)
+
+
+async def search_opensearch_bm25(
+    gateway: OpenSearchGateway,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    query_plan: QueryPlan,
+    limit: int = 60,
+    tag_filters: list[str] | None = None,
+    allowed_build_uids: set[str] | Sequence[str] | None = None,
+) -> list[RecallHit]:
+    """通过 OpenSearch 3.x DSL 执行多字段加权 BM25 词法召回。
+
+    Args:
+        gateway: OpenSearch 异步网关实例。
+        tenant_id: 租户标识。
+        kb_id: 知识库标识。
+        query_plan: 查询解析计划（含同义词扩展与历史碎词兼容对）。
+        limit: 召回候选上限。
+        tag_filters: 可选显式标签过滤条件列表。
+        allowed_build_uids: 可选允许检索的生效构建标识集合；传入空集合时直接返回空列表。
+
+    Returns:
+        按相关性降序排列的 BM25 命中列表。
+    """
+    if limit <= 0:
+        return []
+    allowed_set = _resolve_allowed_build_uids(allowed_build_uids, query_plan)
+    if allowed_set is not None and not allowed_set:
+        return []
+
+    should_clauses = _build_lexical_should_clauses(query_plan)
     if not should_clauses:
         return []
 
@@ -253,7 +321,12 @@ async def search_opensearch_bm25(
         "size": limit,
         "query": {
             "bool": {
-                "filter": _build_base_filters(tenant_id, kb_id, tag_filters),
+                "filter": _build_base_filters(
+                    tenant_id,
+                    kb_id,
+                    tag_filters,
+                    allowed_build_uids=allowed_set,
+                ),
                 "should": should_clauses,
                 "minimum_should_match": 1,
             },
@@ -276,6 +349,8 @@ async def search_opensearch_bm25(
         )
         if chunk is None:
             continue
+        if allowed_set is not None and chunk.build_uid not in allowed_set:
+            continue
         raw_score = float(raw_hit.get("_score") or 0.0)
         score = round(raw_score if raw_score > 0.0 else 0.01, 6)
         results.append(
@@ -289,6 +364,8 @@ async def search_opensearch_bm25(
                 },
             ),
         )
+        if len(results) >= limit:
+            break
     return results
 
 
@@ -300,6 +377,7 @@ async def search_opensearch_dense(
     query_plan: QueryPlan,
     limit: int = 60,
     tag_filters: list[str] | None = None,
+    allowed_build_uids: set[str] | Sequence[str] | None = None,
     query_vector: list[float] | None = None,
 ) -> list[RecallHit]:
     """通过 OpenSearch 3.x DSL 执行稠密 k-NN 或离线语义回退召回。
@@ -311,20 +389,33 @@ async def search_opensearch_dense(
         query_plan: 查询解析计划。
         limit: 召回候选上限。
         tag_filters: 可选显式标签过滤条件列表。
-        query_vector: 可选稠密向量；为空时使用语义扩展 multi_match 兜底查询。
+        allowed_build_uids: 可选允许检索的生效构建标识集合；传入空集合时直接返回空列表。
+        query_vector: 可选稠密向量；为空时尝试读取查询计划向量或使用语义扩展 multi_match 兜底。
 
     Returns:
         按语义相关性降序排列的 dense 通道命中列表。
     """
     if limit <= 0:
         return []
-
-    query_text = " ".join([query_plan.raw_query, *query_plan.expanded_terms]).strip()
-    if not query_vector and not query_text:
+    allowed_set = _resolve_allowed_build_uids(allowed_build_uids, query_plan)
+    if allowed_set is not None and not allowed_set:
         return []
 
-    filters = _build_base_filters(tenant_id, kb_id, tag_filters)
-    if query_vector:
+    effective_vector = query_vector
+    if effective_vector is None and isinstance(query_plan.query_vector, list) and query_plan.query_vector:
+        effective_vector = query_plan.query_vector
+
+    query_text = " ".join([query_plan.raw_query, *query_plan.expanded_terms]).strip()
+    if not effective_vector and not query_text:
+        return []
+
+    filters = _build_base_filters(
+        tenant_id,
+        kb_id,
+        tag_filters,
+        allowed_build_uids=allowed_set,
+    )
+    if effective_vector:
         body: dict[str, Any] = {
             "size": limit,
             "query": {
@@ -334,7 +425,7 @@ async def search_opensearch_dense(
                         {
                             "knn": {
                                 "embedding": {
-                                    "vector": list(query_vector),
+                                    "vector": list(effective_vector),
                                     "k": limit,
                                 },
                             },
@@ -366,7 +457,10 @@ async def search_opensearch_dense(
     index_name = build_chunk_index_name(tenant_id, kb_id)
     response = await gateway.search_documents(index=index_name, body=body)
     raw_hits = _extract_raw_hits(response)
-    query_sparse_vec = compute_sparse_vector(query_text) if query_text else {}
+    if isinstance(query_plan.query_vector, dict) and query_plan.query_vector:
+        query_sparse_vec = {str(k): float(v) for k, v in query_plan.query_vector.items()}
+    else:
+        query_sparse_vec = compute_sparse_vector(query_text) if query_text else {}
 
     scored: list[tuple[float, ChunkRecord]] = []
     for raw_hit in raw_hits:
@@ -381,8 +475,10 @@ async def search_opensearch_dense(
         )
         if chunk is None:
             continue
+        if allowed_set is not None and chunk.build_uid not in allowed_set:
+            continue
         raw_score = float(raw_hit.get("_score") or 0.0)
-        if query_vector and raw_score > 0.0:
+        if effective_vector and raw_score > 0.0:
             score = raw_score
         else:
             sim = _sparse_cosine(query_sparse_vec, chunk.token_vector)
@@ -412,6 +508,7 @@ async def search_opensearch_anchor(
     query_plan: QueryPlan,
     limit: int = 20,
     tag_filters: list[str] | None = None,
+    allowed_build_uids: set[str] | Sequence[str] | None = None,
 ) -> list[RecallHit]:
     """通过 OpenSearch 3.x DSL 执行精确文号与条款号锚点召回。
 
@@ -422,11 +519,15 @@ async def search_opensearch_anchor(
         query_plan: 查询解析计划。
         limit: 召回候选上限。
         tag_filters: 可选显式标签过滤条件列表。
+        allowed_build_uids: 可选允许检索的生效构建标识集合；传入空集合时直接返回空列表。
 
     Returns:
         携带 ``protected`` 保送标记的锚点命中列表。
     """
     if (query_plan.std_code is None and query_plan.clause_no is None) or limit <= 0:
+        return []
+    allowed_set = _resolve_allowed_build_uids(allowed_build_uids, query_plan)
+    if allowed_set is not None and not allowed_set:
         return []
 
     must_clauses: list[dict[str, Any]] = []
@@ -510,7 +611,12 @@ async def search_opensearch_anchor(
         )
 
     bool_query: dict[str, Any] = {
-        "filter": _build_base_filters(tenant_id, kb_id, tag_filters),
+        "filter": _build_base_filters(
+            tenant_id,
+            kb_id,
+            tag_filters,
+            allowed_build_uids=allowed_set,
+        ),
         "must": must_clauses,
     }
     if should_clauses:
@@ -542,21 +648,10 @@ async def search_opensearch_anchor(
         )
         if chunk is None:
             continue
+        if allowed_set is not None and chunk.build_uid not in allowed_set:
+            continue
 
-        std_matched = False
-        if target_std is not None:
-            if chunk.std_code is not None:
-                std_matched = chunk.std_code.upper() == target_std
-            else:
-                compact = target_std.replace("_", " ")
-                upper_text = chunk.chunk_text.upper()
-                std_matched = target_std in upper_text or compact in upper_text
-
-        clause_matched = False
-        if target_clause is not None:
-            clause_matched = target_clause in chunk.heading_path or f"第{target_clause}条" in chunk.chunk_text or target_clause in chunk.chunk_text
-
-        year_matched = query_plan.year is not None and chunk.doc_year == query_plan.year
+        std_matched, clause_matched, year_matched = _evaluate_anchor_match(chunk, query_plan)
 
         if target_std is not None and target_clause is not None:
             if std_matched and clause_matched:
@@ -589,9 +684,224 @@ async def search_opensearch_anchor(
     ]
 
 
+async def search_opensearch_hybrid(
+    gateway: OpenSearchGateway,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    query_plan: QueryPlan,
+    limit: int = 60,
+    tag_filters: list[str] | None = None,
+    allowed_build_uids: set[str] | Sequence[str] | None = None,
+    query_vector: list[float] | None = None,
+) -> list[RecallHit]:
+    """通过单次 OpenSearch 3.x 统一混合查询融合词法 BM25、同义词/碎词、精确锚点与向量提权。
+
+    Args:
+        gateway: OpenSearch 异步网关实例。
+        tenant_id: 租户标识。
+        kb_id: 知识库标识。
+        query_plan: 查询解析计划。
+        limit: 召回候选上限。
+        tag_filters: 可选显式标签过滤条件列表。
+        allowed_build_uids: 可选允许检索的生效构建标识集合；传入空集合时直接返回空列表。
+        query_vector: 可选稠密向量；为空时自动叠加稀疏向量余弦相似度提权。
+
+    Returns:
+        按保送优先与综合得分降序排列的统一混合召回命中列表。
+    """
+    if limit <= 0:
+        return []
+    allowed_set = _resolve_allowed_build_uids(allowed_build_uids, query_plan)
+    if allowed_set is not None and not allowed_set:
+        return []
+
+    effective_vector = query_vector
+    if effective_vector is None and isinstance(query_plan.query_vector, list) and query_plan.query_vector:
+        effective_vector = query_plan.query_vector
+
+    should_clauses = _build_lexical_should_clauses(query_plan)
+
+    if query_plan.std_code is not None:
+        compact_std = query_plan.std_code.replace("_", " ")
+        should_clauses.append(
+            {
+                "bool": {
+                    "should": [
+                        {
+                            "term": {
+                                "std_code": query_plan.std_code,
+                            },
+                        },
+                        {
+                            "term": {
+                                "std_code": query_plan.std_code.upper(),
+                            },
+                        },
+                        {
+                            "match_phrase": {
+                                "doc_title": compact_std,
+                            },
+                        },
+                        {
+                            "match_phrase": {
+                                "chunk_text": compact_std,
+                            },
+                        },
+                    ],
+                    "minimum_should_match": 1,
+                    "boost": 3.0,
+                },
+            },
+        )
+
+    if query_plan.clause_no is not None:
+        should_clauses.append(
+            {
+                "bool": {
+                    "should": [
+                        {
+                            "match_phrase": {
+                                "heading_path": query_plan.clause_no,
+                            },
+                        },
+                        {
+                            "match_phrase": {
+                                "chunk_text": f"第{query_plan.clause_no}条",
+                            },
+                        },
+                        {
+                            "match_phrase": {
+                                "chunk_text": query_plan.clause_no,
+                            },
+                        },
+                    ],
+                    "minimum_should_match": 1,
+                    "boost": 2.0,
+                },
+            },
+        )
+
+    if query_plan.year is not None:
+        should_clauses.append(
+            {
+                "term": {
+                    "doc_year": {
+                        "value": query_plan.year,
+                        "boost": 1.2,
+                    },
+                },
+            },
+        )
+
+    if effective_vector:
+        should_clauses.append(
+            {
+                "knn": {
+                    "embedding": {
+                        "vector": list(effective_vector),
+                        "k": limit,
+                        "boost": 2.0,
+                    },
+                },
+            },
+        )
+
+    if not should_clauses:
+        return []
+
+    body: dict[str, Any] = {
+        "size": limit,
+        "query": {
+            "bool": {
+                "filter": _build_base_filters(
+                    tenant_id,
+                    kb_id,
+                    tag_filters,
+                    allowed_build_uids=allowed_set,
+                ),
+                "should": should_clauses,
+                "minimum_should_match": 1,
+            },
+        },
+    }
+    index_name = build_chunk_index_name(tenant_id, kb_id)
+    response = await gateway.search_documents(index=index_name, body=body)
+    raw_hits = _extract_raw_hits(response)
+
+    query_text = " ".join([query_plan.raw_query, *query_plan.expanded_terms]).strip()
+    if isinstance(query_plan.query_vector, dict) and query_plan.query_vector:
+        query_sparse_vec = {str(k): float(v) for k, v in query_plan.query_vector.items()}
+    else:
+        query_sparse_vec = compute_sparse_vector(query_text) if query_text else {}
+
+    scored: list[tuple[float, bool, float, float, ChunkRecord]] = []
+    for raw_hit in raw_hits:
+        source = raw_hit.get("_source")
+        if not isinstance(source, dict):
+            continue
+        chunk = hydrate_chunk_from_source(
+            source,
+            fallback_tenant_id=tenant_id,
+            fallback_kb_id=kb_id,
+            fallback_chunk_uid=str(raw_hit.get("_id") or ""),
+        )
+        if chunk is None:
+            continue
+        if allowed_set is not None and chunk.build_uid not in allowed_set:
+            continue
+
+        raw_score = float(raw_hit.get("_score") or 0.0)
+        base_score = raw_score if raw_score > 0.0 else 0.01
+        sparse_sim = _sparse_cosine(query_sparse_vec, chunk.token_vector)
+
+        std_matched, clause_matched, year_matched = _evaluate_anchor_match(chunk, query_plan)
+        is_protected = False
+        anchor_bonus = 0.0
+        if query_plan.std_code is not None and query_plan.clause_no is not None:
+            if std_matched and clause_matched:
+                is_protected = True
+                anchor_bonus = 1.0 if year_matched or query_plan.year is None else 0.8
+            elif std_matched:
+                anchor_bonus = 0.35
+        elif query_plan.std_code is not None and std_matched:
+            is_protected = True
+            anchor_bonus = 0.85 if year_matched or query_plan.year is None else 0.65
+        elif query_plan.clause_no is not None and clause_matched:
+            is_protected = True
+            anchor_bonus = 0.75
+
+        combined_score = round(base_score + sparse_sim * 0.5 + anchor_bonus, 6)
+        scored.append((combined_score, is_protected, round(base_score, 6), round(sparse_sim, 6), chunk))
+
+    scored.sort(key=lambda item: (not item[1], -item[0], item[4].chunk_uid))
+    results: list[RecallHit] = []
+    for idx, (combined_score, is_protected, lexical_score, sparse_sim, chunk) in enumerate(scored[:limit], start=1):
+        ch_scores: dict[str, float] = {
+            "opensearch_hybrid": combined_score,
+            "bm25": lexical_score,
+        }
+        if sparse_sim > 0.0:
+            ch_scores["sparse"] = sparse_sim
+        if is_protected:
+            ch_scores["anchor"] = 1.0
+        results.append(
+            RecallHit(
+                chunk=chunk,
+                score=combined_score,
+                channel="opensearch_hybrid",
+                rank=idx,
+                protected=is_protected,
+                channel_scores=ch_scores,
+            ),
+        )
+    return results
+
+
 __all__ = [
     "hydrate_chunk_from_source",
     "search_opensearch_anchor",
     "search_opensearch_bm25",
     "search_opensearch_dense",
+    "search_opensearch_hybrid",
 ]

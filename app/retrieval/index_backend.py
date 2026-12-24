@@ -88,6 +88,17 @@ def _matches_tag_filters(chunk: ChunkRecord, tag_filters: list[str] | None) -> b
     return False
 
 
+def _resolve_allowed_build_uids(
+    allowed_build_uids: set[str] | Sequence[str] | None,
+    query_plan: QueryPlan,
+) -> set[str] | None:
+    """解析生效构建白名单集合，优先采用显式入参，其次回落至查询计划。"""
+    raw = allowed_build_uids if allowed_build_uids is not None else query_plan.allowed_build_uids
+    if raw is None:
+        return None
+    return {str(uid).strip() for uid in raw if str(uid).strip()}
+
+
 def chunk_record_from_orm(row: Any) -> ChunkRecord:
     """将持久化的 ``KbDocChunk`` ORM 行还原为内存混合检索 ``ChunkRecord``。
 
@@ -328,8 +339,11 @@ class HybridChunkIndexStore:
         query_plan: QueryPlan,
         limit: int = 60,
         tag_filters: list[str] | None = None,
+        allowed_build_uids: set[str] | Sequence[str] | None = None,
     ) -> list[RecallHit]:
-        """执行多字段加权 Okapi BM25 词法召回（支持同义词扩展与历史碎词双轨兜底）。
+        """执行多字段加权 Okapi BM25 词法召回（支持生效构建下推、同义词权重与短语提权）。
+
+        字段权重与 OpenSearch 保持严格对等：``doc_title=3.0``、``heading_path=2.0``、``chunk_text=1.0``。
 
         Args:
             tenant_id: 租户 ID。
@@ -337,28 +351,37 @@ class HybridChunkIndexStore:
             query_plan: 查询解析计划。
             limit: 返回候选上限。
             tag_filters: 可选标签过滤条件。
+            allowed_build_uids: 可选允许检索的生效构建标识集合；传入空集合时直接返回空列表。
 
         Returns:
             按相关性降序排列的 BM25 命中列表。
         """
+        if limit <= 0:
+            return []
+        allowed_set = _resolve_allowed_build_uids(allowed_build_uids, query_plan)
+        if allowed_set is not None and not allowed_set:
+            return []
+
         bucket_key = (tenant_id, kb_id)
         with self._lock:
-            candidates = [rec for rec in self._buckets.get(bucket_key, {}).values() if _matches_tag_filters(rec, tag_filters)]
-        if not candidates or limit <= 0:
+            candidates = [
+                rec
+                for rec in self._buckets.get(bucket_key, {}).values()
+                if (allowed_set is None or rec.build_uid in allowed_set) and _matches_tag_filters(rec, tag_filters)
+            ]
+        if not candidates:
             return []
 
         base_terms = tokenize_text(query_plan.raw_query)
-        expanded_terms: list[str] = []
-        for term in query_plan.expanded_terms:
-            expanded_terms.extend(tokenize_text(term))
-        if not base_terms and not expanded_terms:
-            return []
-
         term_weights: dict[str, float] = {}
         for token in base_terms:
             term_weights[token] = max(term_weights.get(token, 0.0), 1.0)
-        for token in expanded_terms:
-            term_weights[token] = max(term_weights.get(token, 0.0), 0.75)
+        for term in query_plan.expanded_terms:
+            syn_weight = float(query_plan.synonym_weights.get(term, 0.75))
+            for token in tokenize_text(term):
+                term_weights[token] = max(term_weights.get(token, 0.0), syn_weight)
+        if not term_weights:
+            return []
 
         doc_tokens_list: list[tuple[ChunkRecord, list[str], list[str], list[str]]] = []
         doc_freq: dict[str, int] = {}
@@ -379,6 +402,7 @@ class HybridChunkIndexStore:
         avg_dl = total_len / max(num_docs, 1)
         k1 = 1.5
         b = 0.75
+        raw_phrase = query_plan.raw_query.strip().lower()
 
         scored: list[tuple[float, ChunkRecord]] = []
         for chunk, title_toks, heading_toks, body_toks in doc_tokens_list:
@@ -400,6 +424,14 @@ class HybridChunkIndexStore:
                 idf = math.log(1.0 + (num_docs - df + 0.5) / (df + 0.5))
                 denom = tf + k1 * (1.0 - b + b * (doc_len / max(avg_dl, 1.0)))
                 score += q_weight * idf * (tf * (k1 + 1.0) / denom)
+
+            if len(raw_phrase) >= 2:
+                if raw_phrase in chunk.doc_title.lower():
+                    score += 1.5
+                if raw_phrase in chunk.heading_path.lower():
+                    score += 1.0
+                if raw_phrase in chunk.chunk_text.lower():
+                    score += 0.6
 
             if query_plan.legacy_phrase_pairs:
                 lower_text = chunk.chunk_text.lower()
@@ -431,6 +463,7 @@ class HybridChunkIndexStore:
         query_plan: QueryPlan,
         limit: int = 60,
         tag_filters: list[str] | None = None,
+        allowed_build_uids: set[str] | Sequence[str] | None = None,
     ) -> list[RecallHit]:
         """基于归一化稀疏向量执行离线余弦相似度语义召回。
 
@@ -440,18 +473,32 @@ class HybridChunkIndexStore:
             query_plan: 查询解析计划。
             limit: 返回候选上限。
             tag_filters: 可选标签过滤条件。
+            allowed_build_uids: 可选允许检索的生效构建标识集合；传入空集合时直接返回空列表。
 
         Returns:
             按余弦相似度降序排列的语义命中列表。
         """
-        bucket_key = (tenant_id, kb_id)
-        with self._lock:
-            candidates = [rec for rec in self._buckets.get(bucket_key, {}).values() if _matches_tag_filters(rec, tag_filters)]
-        if not candidates or limit <= 0:
+        if limit <= 0:
+            return []
+        allowed_set = _resolve_allowed_build_uids(allowed_build_uids, query_plan)
+        if allowed_set is not None and not allowed_set:
             return []
 
-        query_text = " ".join([query_plan.raw_query, *query_plan.expanded_terms]).strip()
-        query_vec = compute_sparse_vector(query_text)
+        bucket_key = (tenant_id, kb_id)
+        with self._lock:
+            candidates = [
+                rec
+                for rec in self._buckets.get(bucket_key, {}).values()
+                if (allowed_set is None or rec.build_uid in allowed_set) and _matches_tag_filters(rec, tag_filters)
+            ]
+        if not candidates:
+            return []
+
+        if isinstance(query_plan.query_vector, dict) and query_plan.query_vector:
+            query_vec = {str(k): float(v) for k, v in query_plan.query_vector.items()}
+        else:
+            query_text = " ".join([query_plan.raw_query, *query_plan.expanded_terms]).strip()
+            query_vec = compute_sparse_vector(query_text)
         if not query_vec:
             return []
 
@@ -483,6 +530,7 @@ class HybridChunkIndexStore:
         query_plan: QueryPlan,
         limit: int = 20,
         tag_filters: list[str] | None = None,
+        allowed_build_uids: set[str] | Sequence[str] | None = None,
     ) -> list[RecallHit]:
         """执行精确文号与条款号锚点召回，为精确命中块打上 ``protected=True`` 保送标记。
 
@@ -492,17 +540,25 @@ class HybridChunkIndexStore:
             query_plan: 查询解析计划。
             limit: 返回候选上限。
             tag_filters: 可选标签过滤条件。
+            allowed_build_uids: 可选允许检索的生效构建标识集合；传入空集合时直接返回空列表。
 
         Returns:
             精确锚点命中列表。
         """
-        if query_plan.std_code is None and query_plan.clause_no is None:
+        if (query_plan.std_code is None and query_plan.clause_no is None) or limit <= 0:
+            return []
+        allowed_set = _resolve_allowed_build_uids(allowed_build_uids, query_plan)
+        if allowed_set is not None and not allowed_set:
             return []
 
         bucket_key = (tenant_id, kb_id)
         with self._lock:
-            candidates = [rec for rec in self._buckets.get(bucket_key, {}).values() if _matches_tag_filters(rec, tag_filters)]
-        if not candidates or limit <= 0:
+            candidates = [
+                rec
+                for rec in self._buckets.get(bucket_key, {}).values()
+                if (allowed_set is None or rec.build_uid in allowed_set) and _matches_tag_filters(rec, tag_filters)
+            ]
+        if not candidates:
             return []
 
         target_std = query_plan.std_code.upper() if query_plan.std_code else None

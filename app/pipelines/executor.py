@@ -14,7 +14,16 @@ from weakref import WeakKeyDictionary
 
 from app.core.custom_exception import CustomException
 from app.pipelines.compiler import CompiledNode, CompiledPipeline
-from app.pipelines.contracts import ChunkRecord, IndexBundle, PipelineStageTrace, UnifiedDOM, UnitStream
+from app.pipelines.contracts import (
+    ChunkRecord,
+    EvidenceSet,
+    IndexBundle,
+    PipelineStageTrace,
+    QueryPlan,
+    RecallHit,
+    UnifiedDOM,
+    UnitStream,
+)
 from app.pipelines.registry import global_operator_registry
 
 _OPERATOR_SEMAPHORES: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[tuple[str, int], asyncio.Semaphore]] = WeakKeyDictionary()
@@ -61,12 +70,37 @@ def _summarize_output(output: Any) -> dict[str, Any]:
             "bundle_sha256": output.bundle_sha256,
             "write_prepared": output.write_prepared,
         }
+    if isinstance(output, QueryPlan):
+        return {
+            "intent": output.intent,
+            "std_code": output.std_code,
+            "clause_no": output.clause_no,
+            "year": output.year,
+            "expanded_term_count": len(output.expanded_terms),
+            "detected_tags": list(output.detected_tags),
+        }
+    if isinstance(output, EvidenceSet):
+        return {
+            "schema_version": output.schema_version,
+            "evidence_count": len(output.evidences),
+            "citation_count": len(output.citations),
+            "total_evidence_tokens": output.total_evidence_tokens,
+            "truncated_by_budget": output.truncated_by_budget,
+            "degraded": output.degraded,
+        }
     if isinstance(output, list):
         if output and all(isinstance(item, ChunkRecord) for item in output):
             return {
                 "count": len(output),
                 "total_tokens": sum(item.token_count for item in output),
                 "table_chunk_count": sum(1 for item in output if "| ---" in item.raw_text),
+            }
+        if output and all(isinstance(item, RecallHit) for item in output):
+            return {
+                "count": len(output),
+                "protected_count": sum(1 for item in output if item.protected),
+                "amendment_count": sum(1 for item in output if item.is_amendment),
+                "ref_walk_count": sum(1 for item in output if item.is_ref_walk),
             }
         return {
             "count": len(output),
