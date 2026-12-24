@@ -1,0 +1,299 @@
+export type NavSection = 'home' | 'kb' | 'retrieval' | 'ontology' | 'integrations' | 'monitor';
+
+export type FileExtKind = 'pdf' | 'ofd' | 'xlsx' | 'docx' | 'md' | 'txt';
+
+export type DocLifecycleState = 'ACTIVE' | 'PENDING_EFFECTIVE' | 'ABOLISHED' | 'SUPERSEDED_CASCADE' | 'DELETED' | 'INGESTING';
+export type DocIngestState = 'QUEUED' | 'PROCESSING' | 'COMPLETED' | 'COMPLETED_WITH_DEGRADATION' | 'FAILED' | 'POISONED';
+
+export interface KnowledgeBaseSummary {
+  kbId: string;
+  name: string;
+  templateName: string;
+  embeddingModel: string;
+  docCount: number;
+  configVersion: string;
+  ontologyEnabled: boolean;
+  status: 'normal' | 'parsing';
+  updatedAt: string;
+  storageLabel: string;
+  indexVersion: string;
+  defaultProfile: string;
+  effectivePolicy: string;
+}
+
+export interface DirectoryNode {
+  id: string;
+  kbId: string;
+  parentId: string | null;
+  name: string;
+  defaultTags: string[];
+  children?: DirectoryNode[];
+}
+
+export interface DocumentRecord {
+  docUid: string;
+  kbId: string;
+  directoryId: string;
+  title: string;
+  stdCode: string;
+  fileExt: FileExtKind;
+  pageCount: number;
+  version: string;
+  lifecycleStatus: DocLifecycleState;
+  ingestStatus: DocIngestState;
+  ingestProgress?: number;
+  amendmentNote?: string;
+  chunkCount: number;
+  tableCount: number;
+  updatedAt: string;
+  tags: string[];
+  runUid?: string;
+  mimeType: string;
+  docpackObjectKey?: string;
+  totalTokens?: number;
+}
+
+export interface UploadQueueItem {
+  id: string;
+  fileName: string;
+  sizeBytes: number;
+  fileExt: FileExtKind;
+  mimeType: string;
+  content?: string;
+  contentBase64?: string;
+  precheckStatus: 'ready' | 'vision_required' | 'encrypted' | 'duplicate';
+  precheckDetail: string;
+  targetDirectoryId: string;
+  tags: string[];
+}
+
+export interface ContentLayerFlags {
+  BODY: boolean;
+  FURNITURE: boolean;
+  BACKGROUND: boolean;
+  INVISIBLE: boolean;
+  NOTES: boolean;
+}
+
+export interface ProvBox {
+  bbox: [number, number, number, number];
+  pageNo: number;
+  layer: keyof ContentLayerFlags;
+  precision: 'PrecExactElement' | 'PrecRegionBand' | 'PrecPageAnchor';
+  label: string;
+  chunkUid?: string;
+}
+
+export interface DomOutlineNode {
+  nodeId: string;
+  title: string;
+  level: number;
+  pageRange: string;
+  tokenCount: number;
+  keyItems?: string[];
+  children?: DomOutlineNode[];
+}
+
+export interface DocumentChunkView {
+  chunkUid: string;
+  chunkIndex: number;
+  nodeId: string;
+  headingPath: string;
+  chunkText: string;
+  pageStart: number;
+  tokenCount: number;
+  tagFacets: string[];
+  layer: keyof ContentLayerFlags;
+  provBoxes: ProvBox[];
+  kind?: 'kv_header' | 'table' | 'clause' | 'reference' | 'seal_note';
+  tableSummary?: {
+    tableTitle: string;
+    headers: string[];
+    rows: string[][];
+    sourcePages: string[];
+  };
+}
+
+export interface StructuredTableMeta {
+  tableUid: string;
+  docUid: string;
+  docTitle: string;
+  tableTitle: string;
+  columns: string[];
+  rowCount: number;
+  kvContext?: Record<string, string>;
+}
+
+export interface StructuredTableQueryResult {
+  tableUid: string;
+  tableTitle: string;
+  columns: string[];
+  rows: Record<string, unknown>[];
+  totalMatchedRows: number;
+  returnedRows: number;
+  truncated: boolean;
+  columnCorrections: Record<string, string>;
+  summaryStats: {
+    totalMatchedRows: number;
+    columns: Record<string, { count: number; min: number | null; max: number | null; sum: number | null; avg: number | null; unit: string | null }>;
+  };
+}
+
+export interface RetrievalHit {
+  rank: number;
+  refKey: string;
+  docUid: string;
+  docTitle: string;
+  stdCode: string;
+  pageStart: number;
+  headingPath: string;
+  excerpt: string;
+  fusedScore: number;
+  matchTag: string;
+  lifecycleStatus: DocLifecycleState;
+  tags: string[];
+  isAmendmentPinned?: boolean;
+  amendmentSummary?: string;
+  provBoxes: ProvBox[];
+}
+
+export interface RetrievalStageTrace {
+  step: number;
+  title: string;
+  detail: string;
+  durationMs: number;
+  ratio: number;
+  highlight?: boolean;
+}
+
+export interface RetrievalResponseView {
+  query: string;
+  profile: string;
+  releaseCode: string;
+  intent: string;
+  totalDurationMs: number;
+  keywordWeight: number;
+  semanticWeight: number;
+  hits: RetrievalHit[];
+  facets: Record<string, number>;
+  stages: RetrievalStageTrace[];
+  rawMeta: Record<string, unknown>;
+}
+
+export interface QaMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  steps?: { label: string; detail: string; durationMs: number }[];
+  amendmentAlert?: string;
+  citations?: { refNum: number; docUid: string; docTitle: string; stdCode: string; pageNo: number; excerpt: string; status: string; effectiveDate: string; tags: string[]; kvItems: [string, string][] }[];
+}
+
+export interface OntologyConceptNode {
+  conceptUid: string;
+  conceptCode: string;
+  label: string;
+  category: string;
+  subtitle: string;
+  reviewStatus: 'APPROVED' | 'CANDIDATE' | 'REJECTED' | 'SUPERSEDED';
+  parentConceptUid: string | null;
+  relationKind: 'is_a' | 'part_of';
+  aliases: string[];
+  attributes: Record<string, string>;
+  position: { x: number; y: number };
+  tone: 'default' | 'primary' | 'violet' | 'warning';
+}
+
+export interface OntologyRelationEdge {
+  id: string;
+  sourceUid: string;
+  targetUid: string;
+  label: string;
+  kind: 'apply' | 'cite' | 'amend' | 'include';
+}
+
+export interface OntologyRuleItem {
+  assertionUid: string;
+  conceptUid: string;
+  conceptLabel: string;
+  subjectRef: string;
+  predicateLabel: string;
+  allOfText: string[];
+  exceptIfText: string[];
+  exceptionNote: string;
+  sourceRef: string;
+  sourceDocUid?: string;
+  reviewStatus: 'APPROVED' | 'CANDIDATE' | 'REJECTED' | 'SUPERSEDED';
+  hasConflict?: boolean;
+  conclusion?: string;
+  validFrom?: string;
+  validTo?: string;
+}
+
+export interface CanonicalTagRecord {
+  id: number;
+  dimension: 'spec_param' | 'subject' | 'org_domain' | 'doc_type' | 'business_activity';
+  canonicalName: string;
+  aliases: string[];
+  docFreq: number;
+  source: 'auto_extract' | 'auto_discover' | 'manual' | 'review_needed';
+  scopeLabel: string;
+}
+
+export interface TombstoneRecord {
+  id: number;
+  abolishedStdCode: string;
+  replacedByCode: string;
+  replacedByDocUid?: string;
+  reasonLabel: string;
+  interceptCount: number;
+  status: 'active' | 'lifted';
+  effectiveDate?: string;
+  relType: 'SUPERSEDES' | 'AMENDS';
+}
+
+export interface ReleaseHistoryRow {
+  releaseCode: string;
+  indexVersion: string;
+  summary: string;
+  status: 'active' | 'rollbackable' | 'archived';
+  publishedAt: string;
+}
+
+export interface ApiCredentialRow {
+  id: string;
+  name: string;
+  prefix: string;
+  scope: 'retrieve_only' | 'admin_read' | 'ingest_write';
+  scopeLabel: string;
+  createdAt: string;
+  revoked: boolean;
+}
+
+export interface QosCompartmentView {
+  key: string;
+  label: string;
+  subtitle: string;
+  thresholdText: string;
+  fallbackText: string;
+  state: 'closed' | 'half_open' | 'open';
+  latencyMs: number;
+  failures: number;
+}
+
+export interface SystemEventRow {
+  seq: number;
+  time: string;
+  queueLabel: string;
+  title: string;
+  statusLabel: string;
+  tone: 'success' | 'info' | 'warning' | 'danger';
+  durationLabel: string;
+}
+
+export interface RuntimeStatus {
+  mode: 'live' | 'offline-demo';
+  backendHealthy: boolean;
+  lastCheckedAt: string;
+  errorMessage?: string;
+}

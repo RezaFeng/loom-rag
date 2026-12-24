@@ -1,0 +1,135 @@
+import { describe, expect, it, vi } from 'vitest';
+import { render, screen, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { AnimateUIProvider } from '@animate-ui/react/provider';
+import { ReducedMotionConfig } from '@animate-ui/react/utils/motion';
+import { Tooltip } from '@animate-ui/react/primitives/base-ui/tooltip';
+import { AppToastProvider } from '@/components/ui/toast';
+import { App } from '@/App';
+
+function renderConsole() {
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  return render(
+    <AnimateUIProvider tempo={0.75} checkAnimation="pop" reducedMotion="user">
+      <ReducedMotionConfig>
+        <QueryClientProvider client={qc}>
+          <Tooltip.Provider>
+            <AppToastProvider>
+              <App />
+            </AppToastProvider>
+          </Tooltip.Provider>
+        </QueryClientProvider>
+      </ReducedMotionConfig>
+    </AnimateUIProvider>,
+  );
+}
+
+describe('企业知识库服务控制台', () => {
+  it('默认渲染首页总览并展示通用企业知识库卡片与离线降级提示', async () => {
+    vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('offline'));
+    renderConsole();
+
+    expect(screen.getByText('我的知识库')).toBeInTheDocument();
+    expect(screen.getAllByText('企业制度与合规库').length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText('产品技术文档库')).toBeInTheDocument();
+    expect(await screen.findByText('离线演示模式')).toBeInTheDocument();
+  });
+
+  it('侧边栏展开收起按钮位于底部并可切换导航标签及文档解析对照', async () => {
+    vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('offline'));
+    const user = userEvent.setup();
+    renderConsole();
+
+    const expandBtn = screen.getByRole('button', { name: '展开侧边栏' });
+    await user.click(expandBtn);
+    expect(screen.getByRole('button', { name: '收起侧边栏' })).toBeInTheDocument();
+    expect(screen.getByText('管理员')).toBeInTheDocument();
+
+    const nav = screen.getByRole('navigation', { name: '一级菜单' });
+    await user.click(within(nav).getByRole('button', { name: '知识库' }));
+    expect(screen.getByText('知识库目录')).toBeInTheDocument();
+    const docLink = screen.getByText('ISO/IEC 27001-2022 信息安全管理体系要求.pdf');
+    expect(docLink).toBeInTheDocument();
+
+    await user.click(docLink);
+    expect(await screen.findByText('电子原件页')).toBeInTheDocument();
+    expect(screen.getByText('解析切片 (4)')).toBeInTheDocument();
+  });
+
+  it('支持打开新建知识库弹窗并新增企业知识库', async () => {
+    vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('offline'));
+    const user = userEvent.setup();
+    renderConsole();
+
+    await user.click(screen.getByRole('button', { name: '新建知识库' }));
+    const dialog = await screen.findByRole('dialog');
+    const input = within(dialog).getByLabelText('知识库名称');
+    await user.type(input, '客户支持手册库');
+    await user.click(within(dialog).getByRole('button', { name: '创建知识库' }));
+
+    expect(await screen.findByText('客户支持手册库')).toBeInTheDocument();
+  });
+
+  it('知识库页支持打开上传文档抽屉与库配置视图', async () => {
+    vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('offline'));
+    const user = userEvent.setup();
+    renderConsole();
+
+    const nav = screen.getByRole('navigation', { name: '一级菜单' });
+    await user.click(within(nav).getByRole('button', { name: '知识库' }));
+    await user.click(screen.getByRole('button', { name: '上传文档' }));
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByText('待入库队列')).toBeInTheDocument();
+    await user.click(within(dialog).getByRole('button', { name: '取消' }));
+
+    await user.click(screen.getByRole('tab', { name: '库配置' }));
+    expect(await screen.findByText('文档解析规则')).toBeInTheDocument();
+    expect(screen.getByText('配置变更与回滚记录')).toBeInTheDocument();
+  });
+
+  it('检索测试页支持召回诊断、方案对比抽屉与 MCP 工具离线调测', async () => {
+    vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('offline'));
+    const user = userEvent.setup();
+    renderConsole();
+
+    const nav = screen.getByRole('navigation', { name: '一级菜单' });
+    await user.click(within(nav).getByRole('button', { name: '检索测试' }));
+    expect(await screen.findByText('检索过程（9 步）')).toBeInTheDocument();
+    expect(screen.getByText('问题解析与词条识别')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: '方案对比' }));
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByText('检索方案对比')).toBeInTheDocument();
+    await user.click(within(dialog).getByRole('button', { name: '关闭' }));
+
+    await user.click(within(nav).getByRole('button', { name: '开放接入' }));
+    expect(await screen.findByText('kb_query_table')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '发送调用' }));
+    expect(await screen.findByText('离线演示响应')).toBeInTheDocument();
+  });
+
+  it('本体知识与系统监控页完整呈现中文自然术语与降级策略抽屉', async () => {
+    vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('offline'));
+    const user = userEvent.setup();
+    renderConsole();
+
+    const nav = screen.getByRole('navigation', { name: '一级菜单' });
+    await user.click(within(nav).getByRole('button', { name: '本体知识' }));
+    expect((await screen.findAllByText('核心业务系统')).length).toBeGreaterThanOrEqual(1);
+
+    await user.click(screen.getByRole('tab', { name: '词库与标签' }));
+    expect(await screen.findByText('标准标签总数')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('tab', { name: '标准版本' }));
+    expect(await screen.findByText('已废止标准拦截名单')).toBeInTheDocument();
+
+    await user.click(within(nav).getByRole('button', { name: '系统监控' }));
+    expect(await screen.findByText('任务并发配额与分时段限流')).toBeInTheDocument();
+    expect(screen.getByText('在线检索队列（保障即时响应）')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: '降级策略' }));
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByText('服务异常自动降级策略')).toBeInTheDocument();
+  });
+});

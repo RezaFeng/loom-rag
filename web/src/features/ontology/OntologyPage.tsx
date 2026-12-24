@@ -1,0 +1,1181 @@
+import { useEffect, useState } from 'react';
+import {
+  Download,
+  Minus,
+  Plus,
+  Sparkles,
+  Trash2,
+} from 'lucide-react';
+import { AppButton } from '@/components/ui/button';
+import { AppBadge } from '@/components/ui/badge';
+import { AppDialog, AppSheet } from '@/components/ui/overlays';
+import { AppInput, AppSelect, AppSwitch, SearchInput } from '@/components/ui/controls';
+import { DIMENSION_META, INITIAL_CONCEPTS, INITIAL_EDGES, INITIAL_RULES, INITIAL_TAGS, INITIAL_TOMBSTONES } from '@/data/demo-data';
+import { ApiClientError, kbApi } from '@/lib/api-client';
+import { useToast } from '@/components/ui/toast';
+import { cn } from '@/lib/utils';
+import type {
+  CanonicalTagRecord,
+  DocumentRecord,
+  OntologyConceptNode,
+  OntologyRelationEdge,
+  OntologyRuleItem,
+  TombstoneRecord,
+} from '@/types/console';
+
+const PREDICATE_LABELS: Record<string, string> = {
+  APPLIES_TO: '适用于',
+  REQUIRES: '要求',
+  EXCLUDES: '排除',
+  AMENDS: '修订',
+  SUPERSEDES: '替代',
+};
+
+const OVERALL_STATUS_LABELS: Record<string, string> = {
+  applicable: '规则适用',
+  excluded: '命中例外排除',
+  mismatched: '条件不匹配',
+  pending_confirmation: '待补充条件确认',
+  conflict: '存在条款冲突',
+  no_rules: '暂无匹配规则',
+};
+
+function formatConditionItem(item: unknown): string {
+  if (typeof item === 'string') return item;
+  if (!item || typeof item !== 'object') return String(item);
+  const obj = item as Record<string, unknown>;
+  const field = String(obj.field ?? obj.slot ?? '');
+  const op = String(obj.op ?? 'eq');
+  const val = String(obj.value ?? '');
+  const opLabel = op === 'gt' ? '大于' : op === 'gte' ? '不小于' : op === 'lt' ? '小于' : op === 'lte' ? '不大于' : op === 'ne' ? '不等于' : '=';
+  return field ? `${field}${opLabel}${val}` : JSON.stringify(obj);
+}
+
+function summarizeSchemaAttrs(raw: unknown): Record<string, string> {
+  if (!raw || typeof raw !== 'object') return {};
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (v && typeof v === 'object') {
+      const def = v as Record<string, unknown>;
+      const typeStr = def.type ? String(def.type) : '对象属性';
+      const enumStr = Array.isArray(def.enum) ? ` (${def.enum.join('/')})` : '';
+      out[k] = `${typeStr}${enumStr}`;
+    } else {
+      out[k] = String(v ?? '');
+    }
+  }
+  return out;
+}
+
+export interface OntologyPageProps {
+  kbId: string;
+  isLiveMode: boolean;
+  documents: DocumentRecord[];
+  activeTab: 'graph' | 'rules' | 'lexicon' | 'versions';
+  createRelationOpen: boolean;
+  onCreateRelationOpenChange: (open: boolean) => void;
+  registerSupersedeOpen: boolean;
+  onRegisterSupersedeOpenChange: (open: boolean) => void;
+}
+
+export function OntologyPage({
+  kbId,
+  isLiveMode,
+  documents,
+  activeTab,
+  createRelationOpen,
+  onCreateRelationOpenChange,
+  registerSupersedeOpen,
+  onRegisterSupersedeOpenChange,
+}: OntologyPageProps) {
+  const { pushToast } = useToast();
+  const [concepts, setConcepts] = useState<OntologyConceptNode[]>(isLiveMode ? [] : INITIAL_CONCEPTS);
+  const [edges, setEdges] = useState<OntologyRelationEdge[]>(isLiveMode ? [] : INITIAL_EDGES);
+  const [rules, setRules] = useState<OntologyRuleItem[]>(isLiveMode ? [] : INITIAL_RULES);
+  const [tags, setTags] = useState<CanonicalTagRecord[]>(isLiveMode ? [] : INITIAL_TAGS);
+  const [tombstones, setTombstones] = useState<TombstoneRecord[]>(isLiveMode ? [] : INITIAL_TOMBSTONES);
+
+  const [graphSearch, setGraphSearch] = useState('');
+  const [graphFilter, setGraphFilter] = useState<'all' | 'apply' | 'amend' | 'cite'>('all');
+  const [graphZoom, setGraphZoom] = useState(100);
+  const [selectedConceptUid, setSelectedConceptUid] = useState<string>(isLiveMode ? '' : 'con-core-system');
+
+  const [selectedRuleConcept, setSelectedRuleConcept] = useState<string>(isLiveMode ? 'all' : 'con-core-system');
+  const [evalInput, setEvalInput] = useState('系统等级=L3, 部署模式=生产环境, 账号类型=管理账号');
+  const [evalResultText, setEvalResultText] = useState('');
+
+  const [relSubject, setRelSubject] = useState('《访问规范》第 6 条');
+  const [relType, setRelType] = useState('APPLIES_TO');
+  const [relTarget, setRelTarget] = useState(isLiveMode ? '' : 'con-core-system');
+  const [relConditions, setRelConditions] = useState<Array<{ key: string; op: string; val: string }>>([
+    { key: '系统等级', op: 'eq', val: 'L3' },
+  ]);
+  const [relExceptions, setRelExceptions] = useState<Array<{ key: string; op: string; val: string }>>([
+    { key: '场景', op: 'eq', val: '应急演练豁免' },
+  ]);
+  const [relEffective, setRelEffective] = useState('2025-09-01');
+  const [relSource, setRelSource] = useState('ENT-SEC-2025-018 第 6.2 条');
+
+  const [activeDim, setActiveDim] = useState<'all' | CanonicalTagRecord['dimension']>('all');
+  const [tagSearch, setTagSearch] = useState('');
+  const [editingTag, setEditingTag] = useState<CanonicalTagRecord | null>(null);
+  const [tagNameInput, setTagNameInput] = useState('');
+  const [tagDimInput, setTagDimInput] = useState<CanonicalTagRecord['dimension']>('subject');
+  const [tagAliasInput, setTagAliasInput] = useState('');
+  const [tagScopeInput, setTagScopeInput] = useState('全部知识库');
+
+  const [oldStdCode, setOldStdCode] = useState('ENT-SEC-2022-004');
+  const [replacingDocUid, setReplacingDocUid] = useState(documents[0]?.docUid ?? '');
+  const [supersedeType, setSupersedeType] = useState<'SUPERSEDES' | 'AMENDS'>('SUPERSEDES');
+  const [supersedeDate, setSupersedeDate] = useState('2025-09-01');
+  const [cascadeAmend, setCascadeAmend] = useState(true);
+  const [blockReingest, setBlockReingest] = useState(true);
+
+  useEffect(() => {
+    let active = true;
+    Promise.allSettled([
+      kbApi.listConcepts(kbId),
+      kbApi.listAssertions(kbId),
+      kbApi.getTagPool(kbId),
+    ]).then(([cRes, aRes, tRes]) => {
+      if (!active) return;
+      if (cRes.status === 'fulfilled') {
+        const mapped = cRes.value.items.map((item, idx) => ({
+          conceptUid: String(item.concept_uid),
+          conceptCode: String(item.concept_code ?? `c_${idx}`),
+          label: String(item.canonical_label ?? item.concept_code ?? '概念'),
+          category: String(item.relation_kind === 'part_of' ? '组件' : '受控对象'),
+          subtitle: String(item.concept_code ?? ''),
+          reviewStatus: String(item.review_status ?? 'APPROVED') as OntologyConceptNode['reviewStatus'],
+          parentConceptUid: item.parent_concept_uid ? String(item.parent_concept_uid) : null,
+          relationKind: (item.relation_kind === 'part_of' ? 'part_of' : 'is_a') as 'is_a' | 'part_of',
+          aliases: [],
+          attributes: summarizeSchemaAttrs(item.attributes_schema_json),
+          position: { x: 60 + (idx % 3) * 230, y: 60 + Math.floor(idx / 3) * 160 },
+          tone: idx === 0 ? ('primary' as const) : ('default' as const),
+        }));
+        setConcepts(mapped);
+        const derivedEdges: OntologyRelationEdge[] = mapped
+          .filter((c) => Boolean(c.parentConceptUid))
+          .map((c, idx) => ({
+            id: `edge-${idx}`,
+            sourceUid: c.parentConceptUid!,
+            targetUid: c.conceptUid,
+            label: c.relationKind === 'part_of' ? '包含组件' : '子概念',
+            kind: c.relationKind === 'part_of' ? 'include' : 'apply',
+          }));
+        setEdges(derivedEdges);
+        setSelectedConceptUid(mapped[0]?.conceptUid ?? '');
+        setRelTarget(mapped[0]?.conceptUid ?? '');
+        setSelectedRuleConcept('all');
+      } else if (!isLiveMode) {
+        setConcepts(INITIAL_CONCEPTS);
+        setEdges(INITIAL_EDGES);
+      }
+      if (aRes.status === 'fulfilled') {
+        setRules(
+          aRes.value.items.map((a) => ({
+            assertionUid: String(a.assertion_uid),
+            conceptUid: String(a.target_concept_uid ?? ''),
+            conceptLabel: String(a.subject_ref ?? ''),
+            subjectRef: String(a.subject_ref ?? ''),
+            predicateLabel: PREDICATE_LABELS[String(a.predicate ?? '')] ?? String(a.predicate ?? '适用于'),
+            allOfText: Array.isArray(a.all_of) ? a.all_of.map(formatConditionItem) : [],
+            exceptIfText: Array.isArray(a.except_if) ? a.except_if.map(formatConditionItem) : [],
+            exceptionNote: Array.isArray(a.except_if) && a.except_if.length > 0 ? '存在例外' : '—',
+            sourceRef: String(a.node_id ?? a.doc_uid ?? '来源条款'),
+            sourceDocUid: a.doc_uid ? String(a.doc_uid) : undefined,
+            reviewStatus: String(a.review_status ?? 'CANDIDATE') as OntologyRuleItem['reviewStatus'],
+            conclusion: a.conclusion ? String(a.conclusion) : undefined,
+          })),
+        );
+      } else if (!isLiveMode) {
+        setRules(INITIAL_RULES);
+      }
+      if (tRes.status === 'fulfilled') {
+        setTags(
+          tRes.value.tags.map((t) => ({
+            id: t.id,
+            dimension: (t.dimension in DIMENSION_META ? t.dimension : 'subject') as CanonicalTagRecord['dimension'],
+            canonicalName: t.canonical_name,
+            aliases: t.aliases,
+            docFreq: t.doc_freq,
+            source: 'auto_extract',
+            scopeLabel: '当前知识库',
+          })),
+        );
+        setTombstones(
+          tRes.value.tombstones.map((tm) => ({
+            id: tm.id,
+            abolishedStdCode: tm.target_std_key,
+            replacedByCode: tm.declared_by_doc_uid,
+            reasonLabel: tm.rel_type === 'AMENDS' ? '局部修订关联' : '标准替代废止',
+            interceptCount: 0,
+            status: 'active',
+            effectiveDate: tm.effective_date ?? undefined,
+            relType: tm.rel_type === 'AMENDS' ? 'AMENDS' : 'SUPERSEDES',
+          })),
+        );
+      } else if (!isLiveMode) {
+        setTags(INITIAL_TAGS);
+        setTombstones(INITIAL_TOMBSTONES);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [kbId, isLiveMode]);
+
+  const selectedConcept = concepts.find((c) => c.conceptUid === selectedConceptUid) ?? concepts[0];
+
+  const handleReviewRule = async (assertionUid: string, action: 'APPROVE' | 'REJECT') => {
+    try {
+      await kbApi.reviewAssertion(kbId, assertionUid, action);
+    } catch (err) {
+      if (isLiveMode && err instanceof ApiClientError) {
+        pushToast(`规则审核失败：${err.message}`, 'danger');
+        return;
+      }
+    }
+    setRules((prev) =>
+      prev.map((r) =>
+        r.assertionUid === assertionUid
+          ? { ...r, reviewStatus: action === 'APPROVE' ? 'APPROVED' : 'REJECTED', hasConflict: false }
+          : r,
+      ),
+    );
+    pushToast(action === 'APPROVE' ? '规则已核对并生效' : '规则已驳回', 'success');
+  };
+
+  const handleEvaluateRules = async () => {
+    const facts: Record<string, string> = {};
+    for (const part of evalInput.split(/[,，]/)) {
+      const [k, v] = part.split('=').map((s) => s.trim());
+      if (k && v) facts[k] = v;
+    }
+    try {
+      const res = await kbApi.evaluateApplicability(
+        kbId,
+        facts,
+        selectedRuleConcept === 'all' ? undefined : selectedRuleConcept,
+      );
+      const count = Number(res.evaluated_rule_count ?? 0);
+      const statusText = OVERALL_STATUS_LABELS[String(res.overall_status ?? '')] ?? String(res.overall_status ?? '已核验');
+      setEvalResultText(`评估完成：${statusText}，共核验 ${count} 条规则`);
+    } catch (err) {
+      if (isLiveMode && err instanceof ApiClientError) {
+        pushToast(`适用性评估失败：${err.message}`, 'danger');
+        return;
+      }
+      setEvalResultText('离线演示评估：命中 1 条现行适用规则（每月执行权限复核），例外排除 0 条');
+    }
+  };
+
+  const handleCreateRelation = async () => {
+    try {
+      const created = await kbApi.createAssertion(kbId, {
+        subject_ref: relSubject,
+        predicate: relType,
+        target_concept_uid: relTarget || undefined,
+        all_of: relConditions.map((c) => ({ field: c.key, op: c.op, value: c.val })),
+        except_if: relExceptions.map((c) => ({ field: c.key, op: c.op, value: c.val })),
+        evidence_refs: [relSource],
+        valid_from: relEffective ? `${relEffective}T00:00:00+08:00` : undefined,
+      });
+      const newItem: OntologyRuleItem = {
+        assertionUid: String(created.assertion_uid ?? `rule-new-${Date.now()}`),
+        conceptUid: relTarget,
+        conceptLabel: concepts.find((c) => c.conceptUid === relTarget)?.label ?? '受控概念',
+        subjectRef: relSubject,
+        predicateLabel: PREDICATE_LABELS[relType] ?? '适用于',
+        allOfText: relConditions.map((c) => `${c.key}=${c.val}`),
+        exceptIfText: relExceptions.map((c) => `${c.key}=${c.val}`),
+        exceptionNote: relExceptions.length > 0 ? '存在例外' : '—',
+        sourceRef: relSource,
+        reviewStatus: 'CANDIDATE',
+        validFrom: relEffective,
+      };
+      setRules((prev) => [newItem, ...prev]);
+      onCreateRelationOpenChange(false);
+      pushToast('已提交审核队列，核对通过后正式生效', 'success');
+    } catch (err) {
+      if (isLiveMode && err instanceof ApiClientError) {
+        pushToast(`提交本体关系失败：${err.message}`, 'danger');
+        return;
+      }
+      const newItem: OntologyRuleItem = {
+        assertionUid: `rule-new-${Date.now()}`,
+        conceptUid: relTarget,
+        conceptLabel: concepts.find((c) => c.conceptUid === relTarget)?.label ?? '核心业务系统',
+        subjectRef: relSubject,
+        predicateLabel: PREDICATE_LABELS[relType] ?? '适用于',
+        allOfText: relConditions.map((c) => `${c.key}=${c.val}`),
+        exceptIfText: relExceptions.map((c) => `${c.key}=${c.val}`),
+        exceptionNote: relExceptions.length > 0 ? '存在例外' : '—',
+        sourceRef: relSource,
+        reviewStatus: 'CANDIDATE',
+        validFrom: relEffective,
+      };
+      setRules((prev) => [newItem, ...prev]);
+      onCreateRelationOpenChange(false);
+      pushToast('已加入离线演示审核队列', 'info');
+    }
+  };
+
+  const handleBootstrapLexicon = async () => {
+    try {
+      const res = await kbApi.bootstrapLexicon(kbId);
+      pushToast(`文档自动发现完成：新增 ${res.created_terms} 条词条`, 'success');
+    } catch {
+      pushToast('离线演示模式：已完成语料词频与别名扫描（新增 12 条候选）', 'info');
+    }
+  };
+
+  const handleExportDict = async () => {
+    let text = '核心业务系统\n访问控制\n合规审计\n局部修改单\n';
+    try {
+      text = await kbApi.exportIkDict(kbId);
+    } catch {
+      // offline fallback dictionary
+    }
+    const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `lexicon-${kbId}.txt`;
+    a.click();
+    URL.revokeObjectURL(url);
+    pushToast('已导出专业分词词典文件', 'success');
+  };
+
+  const openEditTag = (tag: CanonicalTagRecord) => {
+    setEditingTag(tag);
+    setTagNameInput(tag.canonicalName);
+    setTagDimInput(tag.dimension);
+    setTagAliasInput(tag.aliases.join('，'));
+    setTagScopeInput(tag.scopeLabel);
+  };
+
+  const handleSaveTag = () => {
+    if (!editingTag || !tagNameInput.trim()) return;
+    const aliases = tagAliasInput
+      .split(/[,，]/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    setTags((prev) =>
+      prev.map((t) =>
+        t.id === editingTag.id
+          ? { ...t, canonicalName: tagNameInput.trim(), dimension: tagDimInput, aliases, scopeLabel: tagScopeInput }
+          : t,
+      ),
+    );
+    setEditingTag(null);
+    pushToast(isLiveMode ? '标准标签已在当前控制台本地预览更新' : '标准标签已更新', isLiveMode ? 'info' : 'success');
+  };
+
+  const handleConfirmSupersede = () => {
+    const repDoc = documents.find((d) => d.docUid === replacingDocUid);
+    setTombstones((prev) => [
+      {
+        id: Date.now(),
+        abolishedStdCode: oldStdCode.trim() || 'ENT-LEGACY-001',
+        replacedByCode: repDoc?.stdCode ?? '现行标准',
+        replacedByDocUid: repDoc?.docUid,
+        reasonLabel: cascadeAmend ? '新旧替代并同步废止关联修订单' : '新旧替代登记',
+        interceptCount: 0,
+        status: blockReingest ? 'active' : 'lifted',
+        effectiveDate: supersedeDate,
+        relType: supersedeType,
+      },
+      ...prev,
+    ]);
+    onRegisterSupersedeOpenChange(false);
+    pushToast(isLiveMode ? '已在当前控制台本地预览登记替代关系' : '已登记替代关系并更新拦截名单', isLiveMode ? 'info' : 'success');
+  };
+
+  if (activeTab === 'rules') {
+    const visibleRules = rules.filter((r) => selectedRuleConcept === 'all' || r.conceptUid === selectedRuleConcept);
+    return (
+      <div className="flex-1 min-h-0 flex overflow-hidden">
+        <aside className="w-[248px] shrink-0 bg-canvas border-r border-nw-line p-3.5 flex flex-col gap-2.5 overflow-y-auto scrollbar-thin">
+          <span className="text-[13px] font-semibold text-nw-ink px-1">概念与分类</span>
+          <button
+            type="button"
+            onClick={() => setSelectedRuleConcept('all')}
+            className={cn(
+              'h-8 px-2.5 rounded-[8px] text-left text-[13px] transition-colors',
+              selectedRuleConcept === 'all' ? 'bg-nav-active-bg text-nw-type-accent font-medium' : 'text-nw-body [@media(hover:hover)_and_(pointer:fine)]:hover:bg-surface-muted',
+            )}
+          >
+            全部规则（{rules.length}）
+          </button>
+          {concepts.map((c) => (
+            <button
+              key={c.conceptUid}
+              type="button"
+              onClick={() => setSelectedRuleConcept(c.conceptUid)}
+              className={cn(
+                'h-8 px-2.5 rounded-[8px] text-left text-[13px] truncate transition-colors',
+                selectedRuleConcept === c.conceptUid ? 'bg-nav-active-bg text-nw-type-accent font-medium' : 'text-nw-body [@media(hover:hover)_and_(pointer:fine)]:hover:bg-surface-muted',
+              )}
+            >
+              {c.label}
+            </button>
+          ))}
+        </aside>
+
+        <div className="flex-1 min-w-0 overflow-y-auto scrollbar-thin px-6 py-4 flex flex-col gap-4">
+          <div className="p-3.5 rounded-[10px] border border-nw-line bg-canvas flex flex-wrap items-center gap-2.5">
+            <span className="text-[12px] font-semibold text-nw-ink shrink-0">适用性即时评估</span>
+            <AppInput
+              compact
+              value={evalInput}
+              onChange={(e) => setEvalInput(e.target.value)}
+              placeholder="输入事实条件，例如：系统等级=L3, 部署模式=生产环境"
+              className="flex-1 min-w-[240px]"
+            />
+            <AppButton variant="outline" size="sm" onClick={() => void handleEvaluateRules()}>
+              执行评估
+            </AppButton>
+            {evalResultText && <AppBadge tone="info">{evalResultText}</AppBadge>}
+          </div>
+
+          <div className="bg-canvas border border-nw-line rounded-[12px] overflow-x-auto">
+            <table className="w-full border-collapse">
+              <thead>
+                <tr className="h-10 bg-surface-subtle border-b border-nw-line text-left">
+                  <th scope="col" className="px-4 text-[12px] font-semibold text-nw-muted">来源条款与关系</th>
+                  <th scope="col" className="px-4 text-[12px] font-semibold text-nw-muted">适用条件</th>
+                  <th scope="col" className="px-4 text-[12px] font-semibold text-nw-muted">例外情况</th>
+                  <th scope="col" className="px-4 text-[12px] font-semibold text-nw-muted">原文出处</th>
+                  <th scope="col" className="px-4 text-[12px] font-semibold text-nw-muted">审核状态</th>
+                  <th scope="col" className="px-4 text-[12px] font-semibold text-nw-muted">操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                {visibleRules.length === 0 ? (
+                  <tr>
+                    <td colSpan={6} className="py-14 text-center text-[13px] text-nw-muted">
+                      当前筛选条件下暂无规则记录，可点击右上角新增本体关系提交审核。
+                    </td>
+                  </tr>
+                ) : (
+                  visibleRules.map((rule) => (
+                  <tr
+                    key={rule.assertionUid}
+                    className={cn(
+                      'h-[58px] border-b border-border-row last:border-b-0',
+                      rule.hasConflict && 'bg-semantic-warning-bg/35',
+                    )}
+                  >
+                    <td className="px-4 text-[13px] font-medium text-nw-ink whitespace-nowrap">
+                      {rule.subjectRef} {rule.predicateLabel}
+                    </td>
+                    <td className="px-4 text-[12px] text-nw-body max-w-[260px] truncate">{rule.allOfText.join('，')}</td>
+                    <td className="px-4 whitespace-nowrap">
+                      {rule.exceptIfText.length > 0 ? <AppBadge tone="warning">存在例外</AppBadge> : <span className="text-nw-muted">—</span>}
+                    </td>
+                    <td className="px-4 text-[12px] text-nw-type-accent whitespace-nowrap">{rule.sourceRef}</td>
+                    <td className="px-4 whitespace-nowrap">
+                      {rule.hasConflict ? (
+                        <AppBadge tone="warning">冲突待核</AppBadge>
+                      ) : rule.reviewStatus === 'APPROVED' ? (
+                        <AppBadge tone="success">已核对</AppBadge>
+                      ) : rule.reviewStatus === 'REJECTED' ? (
+                        <AppBadge tone="danger">已驳回</AppBadge>
+                      ) : (
+                        <AppBadge tone="info">待审核</AppBadge>
+                      )}
+                    </td>
+                    <td className="px-4 whitespace-nowrap">
+                      <div className="flex items-center gap-3">
+                        {rule.reviewStatus !== 'APPROVED' && (
+                          <AppButton variant="link" className="text-[12px]" onClick={() => void handleReviewRule(rule.assertionUid, 'APPROVE')}>
+                            通过
+                          </AppButton>
+                        )}
+                        {rule.reviewStatus === 'CANDIDATE' && (
+                          <AppButton variant="link" className="text-[12px] text-semantic-danger-ink" onClick={() => void handleReviewRule(rule.assertionUid, 'REJECT')}>
+                            驳回
+                          </AppButton>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                )))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (activeTab === 'lexicon') {
+    const filteredTags = tags.filter((t) => {
+      if (activeDim !== 'all' && t.dimension !== activeDim) return false;
+      if (tagSearch.trim()) {
+        const q = tagSearch.trim().toLowerCase();
+        return t.canonicalName.toLowerCase().includes(q) || t.aliases.some((a) => a.toLowerCase().includes(q));
+      }
+      return true;
+    });
+
+    return (
+      <div className="flex-1 min-h-0 flex flex-col overflow-hidden px-6 py-4 gap-4">
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5 shrink-0">
+          {[
+            { label: '标准标签总数', value: String(tags.length), cls: 'text-nw-ink' },
+            { label: '待审核候选词', value: '12', cls: 'text-nw-accent' },
+            { label: '疑似冲突项', value: '2', cls: 'text-semantic-warning-ink' },
+            { label: '生效同义词组', value: String(tags.reduce((s, t) => s + t.aliases.length, 0)), cls: 'text-semantic-success-ink' },
+          ].map((k) => (
+            <div key={k.label} className="bg-canvas border border-nw-line rounded-[10px] px-[18px] py-3.5 flex flex-col gap-1">
+              <span className="text-[12px] font-medium text-nw-muted">{k.label}</span>
+              <span className={cn('text-[22px] font-semibold tabular-nums', k.cls)}>{k.value}</span>
+            </div>
+          ))}
+        </div>
+
+        <div className="flex-1 min-h-0 flex gap-4 overflow-hidden">
+          <aside className="w-[220px] shrink-0 bg-canvas border border-nw-line rounded-[12px] p-3 flex flex-col gap-1 overflow-y-auto">
+            <span className="text-[12px] font-semibold text-nw-muted px-2 pb-1">按分类维度筛选</span>
+            <button
+              type="button"
+              onClick={() => setActiveDim('all')}
+              className={cn(
+                'h-8 px-2.5 rounded-[8px] flex items-center justify-between text-[13px]',
+                activeDim === 'all' ? 'bg-nav-active-bg text-nw-type-accent font-medium' : 'text-nw-body [@media(hover:hover)_and_(pointer:fine)]:hover:bg-surface-muted',
+              )}
+            >
+              <span>全部维度</span>
+              <span className="text-[12px] tabular-nums">{tags.length}</span>
+            </button>
+            {(Object.keys(DIMENSION_META) as Array<CanonicalTagRecord['dimension']>).map((dim) => (
+              <button
+                key={dim}
+                type="button"
+                onClick={() => setActiveDim(dim)}
+                className={cn(
+                  'h-8 px-2.5 rounded-[8px] flex items-center justify-between text-[13px]',
+                  activeDim === dim ? 'bg-nav-active-bg text-nw-type-accent font-medium' : 'text-nw-body [@media(hover:hover)_and_(pointer:fine)]:hover:bg-surface-muted',
+                )}
+              >
+                <span>{DIMENSION_META[dim].label}</span>
+                <span className="text-[12px] text-nw-muted tabular-nums">{tags.filter((t) => t.dimension === dim).length}</span>
+              </button>
+            ))}
+          </aside>
+
+          <div className="flex-1 min-w-0 flex flex-col gap-3 overflow-hidden">
+            <div className="flex flex-wrap items-center justify-between gap-2.5 shrink-0">
+              <SearchInput value={tagSearch} onChange={setTagSearch} placeholder="搜索标准标签或别名..." className="w-[260px]" />
+              <div className="flex items-center gap-2">
+                <AppButton variant="outline" size="sm" onClick={() => void handleExportDict()}>
+                  <Download className="w-3.5 h-3.5" strokeWidth={1.75} />
+                  专业词典导出
+                </AppButton>
+                <AppButton variant="outline" size="sm" onClick={() => void handleBootstrapLexicon()}>
+                  <Sparkles className="w-3.5 h-3.5" strokeWidth={1.75} />
+                  文档自动发现
+                </AppButton>
+              </div>
+            </div>
+
+            <div className="flex-1 overflow-auto bg-canvas border border-nw-line rounded-[12px]">
+              <table className="w-full border-collapse">
+                <thead>
+                  <tr className="h-10 bg-surface-subtle border-b border-nw-line text-left sticky top-0">
+                    <th scope="col" className="px-4 text-[12px] font-semibold text-nw-muted">标签名称</th>
+                    <th scope="col" className="px-4 text-[12px] font-semibold text-nw-muted">分类维度</th>
+                    <th scope="col" className="px-4 text-[12px] font-semibold text-nw-muted">已合并简称 / 同义词</th>
+                    <th scope="col" className="px-4 text-[12px] font-semibold text-nw-muted">命中文档</th>
+                    <th scope="col" className="px-4 text-[12px] font-semibold text-nw-muted">来源</th>
+                    <th scope="col" className="px-4 text-[12px] font-semibold text-nw-muted">操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {filteredTags.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} className="py-14 text-center text-[13px] text-nw-muted">
+                        当前维度或搜索条件下暂无标准标签。
+                      </td>
+                    </tr>
+                  ) : (
+                    filteredTags.map((tag) => (
+                    <tr key={tag.id} className="h-12 border-b border-border-row last:border-b-0 [@media(hover:hover)_and_(pointer:fine)]:hover:bg-surface-hover">
+                      <td className="px-4 text-[13px] font-medium text-nw-ink whitespace-nowrap">{tag.canonicalName}</td>
+                      <td className="px-4 whitespace-nowrap">
+                        <AppBadge tone="neutral">{DIMENSION_META[tag.dimension].label}</AppBadge>
+                      </td>
+                      <td className="px-4 text-[12px] text-nw-body">{tag.aliases.join('，') || '—'}</td>
+                      <td className="px-4 text-[12px] text-nw-ink tabular-nums whitespace-nowrap">{tag.docFreq} 篇</td>
+                      <td className="px-4 whitespace-nowrap">
+                        <AppBadge
+                          tone={
+                            tag.source === 'review_needed'
+                              ? 'warning'
+                              : tag.source === 'auto_discover'
+                                ? 'info'
+                                : tag.source === 'manual'
+                                  ? 'neutral'
+                                  : 'success'
+                          }
+                        >
+                          {tag.source === 'auto_extract'
+                            ? '系统自动提取'
+                            : tag.source === 'auto_discover'
+                              ? '文档自动发现'
+                              : tag.source === 'manual'
+                                ? '人工维护'
+                                : '需人工复核'}
+                        </AppBadge>
+                      </td>
+                      <td className="px-4 whitespace-nowrap">
+                        <AppButton variant="link" className="text-[12px]" onClick={() => openEditTag(tag)}>
+                          编辑
+                        </AppButton>
+                      </td>
+                    </tr>
+                  )))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        {/* 03.07 编辑标准标签弹窗 */}
+        <AppDialog
+          open={Boolean(editingTag)}
+          onOpenChange={(open) => {
+            if (!open) setEditingTag(null);
+          }}
+          title="编辑标准标签"
+          width="md"
+          footer={
+            <div className="w-full flex items-center justify-between">
+              <AppButton
+                variant="danger"
+                size="sm"
+                onClick={() => {
+                  if (editingTag) {
+                    setTags((prev) => prev.filter((t) => t.id !== editingTag.id));
+                    pushToast('已删除标签', 'info');
+                  }
+                  setEditingTag(null);
+                }}
+              >
+                <Trash2 className="w-3.5 h-3.5" strokeWidth={1.75} />
+                删除标签
+              </AppButton>
+              <div className="flex items-center gap-2">
+                <AppButton variant="outline" size="sm" onClick={() => setEditingTag(null)}>
+                  取消
+                </AppButton>
+                <AppButton variant="primary" size="sm" onClick={handleSaveTag}>
+                  保存修改
+                </AppButton>
+              </div>
+            </div>
+          }
+        >
+          <div className="flex flex-col gap-1.5">
+            <label htmlFor="tag-canonical-input" className="text-[12px] font-medium text-nw-body">标签名称</label>
+            <AppInput id="tag-canonical-input" value={tagNameInput} onChange={(e) => setTagNameInput(e.target.value)} />
+          </div>
+          <div className="flex flex-col gap-1.5">
+            <span className="text-[12px] font-medium text-nw-body">分类维度</span>
+            <AppSelect
+              value={tagDimInput}
+              onValueChange={(v) => setTagDimInput(v as CanonicalTagRecord['dimension'])}
+              options={(Object.keys(DIMENSION_META) as Array<CanonicalTagRecord['dimension']>).map((d) => ({
+                value: d,
+                label: DIMENSION_META[d].label,
+              }))}
+              ariaLabel="分类维度"
+            />
+          </div>
+          <div className="flex flex-col gap-1.5">
+            <label htmlFor="tag-aliases-input" className="text-[12px] font-medium text-nw-body">同义词与简称（逗号分隔）</label>
+            <AppInput id="tag-aliases-input" value={tagAliasInput} onChange={(e) => setTagAliasInput(e.target.value)} />
+          </div>
+          <div className="flex flex-col gap-1.5">
+            <span className="text-[12px] font-medium text-nw-body">适用范围</span>
+            <AppSelect
+              value={tagScopeInput}
+              onValueChange={setTagScopeInput}
+              options={[
+                { value: '全部知识库', label: '全部知识库' },
+                { value: '企业制度与合规库', label: '企业制度与合规库' },
+                { value: '数据治理与质量', label: '数据治理与质量' },
+              ]}
+              ariaLabel="适用范围"
+            />
+          </div>
+        </AppDialog>
+      </div>
+    );
+  }
+
+  if (activeTab === 'versions') {
+    return (
+      <div className="flex-1 overflow-y-auto scrollbar-thin px-6 py-5 flex flex-col gap-5">
+        <section className="bg-canvas border border-nw-line rounded-[12px] p-5 flex flex-col gap-4">
+          <div className="flex items-center justify-between gap-3">
+            <h2 className="text-[14px] font-semibold text-nw-ink">标准版本关系：ISO/IEC 27001 信息安全管理体系要求</h2>
+            <AppBadge tone="info">版本链自动校验</AppBadge>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4 items-center">
+            <div className="p-4 rounded-[10px] border border-nw-line bg-surface-subtle flex flex-col gap-1.5">
+              <div className="flex items-center justify-between">
+                <span className="font-mono text-[12px] text-nw-muted">ISO/IEC 27001-2013</span>
+                <AppBadge tone="neutral">已废止</AppBadge>
+              </div>
+              <span className="text-[13px] font-semibold text-nw-body">信息安全管理体系要求（旧版）</span>
+              <span className="text-[12px] text-nw-muted tabular-nums">118 切片 历史归档</span>
+            </div>
+
+            <div className="p-4 rounded-[10px] border-2 border-nw-accent bg-surface-hover flex flex-col gap-1.5">
+              <div className="flex items-center justify-between">
+                <span className="font-mono text-[12px] text-nw-type-accent">ISO/IEC 27001-2022</span>
+                <AppBadge tone="success">现行有效 v4</AppBadge>
+              </div>
+              <span className="text-[13px] font-semibold text-nw-ink">信息安全管理体系要求</span>
+              <span className="text-[12px] text-nw-muted tabular-nums">136 切片 4 表（整体替代旧版）</span>
+            </div>
+
+            <div className="p-4 rounded-[10px] border border-semantic-warning-border bg-semantic-warning-bg/50 flex flex-col gap-1.5">
+              <div className="flex items-center justify-between">
+                <span className="font-mono text-[12px] text-semantic-warning-ink">ENT-AMD-2025-001</span>
+                <AppBadge tone="warning">局部修订</AppBadge>
+              </div>
+              <span className="text-[13px] font-semibold text-nw-ink">第 6.2 条局部修改单（2025 第 1 号）</span>
+              <span className="text-[12px] text-nw-muted tabular-nums">2025-09-01 生效 联动置顶</span>
+            </div>
+          </div>
+        </section>
+
+        <section className="flex flex-col gap-2.5">
+          <h2 className="text-[14px] font-semibold text-nw-ink">已废止标准拦截名单</h2>
+          <div className="bg-canvas border border-nw-line rounded-[12px] overflow-x-auto">
+            <table className="w-full border-collapse">
+              <thead>
+                <tr className="h-10 bg-surface-subtle border-b border-nw-line text-left">
+                  <th scope="col" className="px-4 text-[12px] font-semibold text-nw-muted">被禁止的旧标准文号</th>
+                  <th scope="col" className="px-4 text-[12px] font-semibold text-nw-muted">替代新标准</th>
+                  <th scope="col" className="px-4 text-[12px] font-semibold text-nw-muted">关联说明</th>
+                  <th scope="col" className="px-4 text-[12px] font-semibold text-nw-muted">已拦截次数</th>
+                  <th scope="col" className="px-4 text-[12px] font-semibold text-nw-muted">状态</th>
+                  <th scope="col" className="px-4 text-[12px] font-semibold text-nw-muted">操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                {tombstones.length === 0 ? (
+                  <tr>
+                    <td colSpan={6} className="py-12 text-center text-[13px] text-nw-muted">
+                      当前知识库暂无已废止标准拦截记录。
+                    </td>
+                  </tr>
+                ) : (
+                  tombstones.map((tm) => (
+                  <tr key={tm.id} className="h-12 border-b border-border-row last:border-b-0">
+                    <td className="px-4 font-mono text-[12px] font-medium text-nw-ink whitespace-nowrap">{tm.abolishedStdCode}</td>
+                    <td className="px-4 font-mono text-[12px] text-nw-type-accent whitespace-nowrap">{tm.replacedByCode}</td>
+                    <td className="px-4 text-[12px] text-nw-body">{tm.reasonLabel}</td>
+                    <td className="px-4 whitespace-nowrap">
+                      {tm.interceptCount > 0 ? <AppBadge tone="warning">已拦截 {tm.interceptCount} 次</AppBadge> : <span className="text-nw-muted">无拦截</span>}
+                    </td>
+                    <td className="px-4 whitespace-nowrap">
+                      <AppBadge tone={tm.status === 'active' ? 'success' : 'neutral'}>
+                        {tm.status === 'active' ? '拦截生效中' : '已解除'}
+                      </AppBadge>
+                    </td>
+                    <td className="px-4 whitespace-nowrap">
+                      <AppButton
+                        variant="link"
+                        className="text-[12px]"
+                        onClick={() => {
+                          setTombstones((prev) =>
+                            prev.map((row) =>
+                              row.id === tm.id ? { ...row, status: row.status === 'active' ? 'lifted' : 'active' } : row,
+                            ),
+                          );
+                          pushToast(tm.status === 'active' ? '已解除拦截' : '已重新启用拦截', 'info');
+                        }}
+                      >
+                        {tm.status === 'active' ? '解除拦截' : '重新启用'}
+                      </AppButton>
+                    </td>
+                  </tr>
+                )))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        {/* 03.06 登记替代关系弹窗 */}
+        <AppDialog
+          open={registerSupersedeOpen}
+          onOpenChange={onRegisterSupersedeOpenChange}
+          title="登记标准替代关系"
+          width="md"
+          footer={
+            <>
+              <AppButton variant="outline" size="sm" onClick={() => onRegisterSupersedeOpenChange(false)}>
+                取消
+              </AppButton>
+              <AppButton variant="primary" size="sm" onClick={handleConfirmSupersede}>
+                确认登记
+              </AppButton>
+            </>
+          }
+        >
+          <div className="flex flex-col gap-1.5">
+            <label htmlFor="old-std-input" className="text-[12px] font-medium text-nw-body">被废止的旧标准文号</label>
+            <AppInput id="old-std-input" value={oldStdCode} onChange={(e) => setOldStdCode(e.target.value)} />
+          </div>
+          <div className="flex flex-col gap-1.5">
+            <span className="text-[12px] font-medium text-nw-body">替代新标准</span>
+            <AppSelect
+              value={replacingDocUid}
+              onValueChange={setReplacingDocUid}
+              options={documents.map((d) => ({ value: d.docUid, label: d.title }))}
+              ariaLabel="替代新标准"
+            />
+          </div>
+          <div className="grid grid-cols-2 gap-3.5">
+            <div className="flex flex-col gap-1.5">
+              <span className="text-[12px] font-medium text-nw-body">关系类型</span>
+              <AppSelect
+                value={supersedeType}
+                onValueChange={(v) => setSupersedeType(v as 'SUPERSEDES' | 'AMENDS')}
+                options={[
+                  { value: 'SUPERSEDES', label: '整体替代' },
+                  { value: 'AMENDS', label: '局部修订' },
+                ]}
+                ariaLabel="关系类型"
+              />
+            </div>
+            <div className="flex flex-col gap-1.5">
+              <label htmlFor="supersede-date" className="text-[12px] font-medium text-nw-body">生效日期</label>
+              <AppInput id="supersede-date" value={supersedeDate} onChange={(e) => setSupersedeDate(e.target.value)} />
+            </div>
+          </div>
+          <div className="flex items-center justify-between gap-3 p-3 rounded-[10px] bg-surface-subtle border border-nw-line">
+            <div className="flex flex-col">
+              <span className="text-[13px] font-medium text-nw-ink">同步废止关联修订单</span>
+              <span className="text-[12px] text-nw-muted">将旧版附属局部修订单一并标记为已废止</span>
+            </div>
+            <AppSwitch checked={cascadeAmend} onCheckedChange={setCascadeAmend} ariaLabel="同步废止关联修订单" />
+          </div>
+          <div className="flex items-center justify-between gap-3 p-3 rounded-[10px] bg-surface-subtle border border-nw-line">
+            <div className="flex flex-col">
+              <span className="text-[13px] font-medium text-nw-ink">禁止旧版再次入库</span>
+              <span className="text-[12px] text-nw-muted">后续重复上传旧版文件时自动拦截并提示</span>
+            </div>
+            <AppSwitch checked={blockReingest} onCheckedChange={setBlockReingest} ariaLabel="禁止旧版再次入库" />
+          </div>
+        </AppDialog>
+      </div>
+    );
+  }
+
+  // 03.01 本体图谱 + 03.03 新建本体关系抽屉
+  const filteredConcepts = concepts.filter((c) => !graphSearch.trim() || c.label.includes(graphSearch.trim()));
+  const visibleEdges = edges.filter((e) => graphFilter === 'all' || e.kind === graphFilter);
+
+  return (
+    <div className="flex-1 min-h-0 flex overflow-hidden">
+      <div className="flex-1 min-w-0 bg-page-bg p-5 flex flex-col gap-3 overflow-hidden">
+        <div className="flex flex-wrap items-center justify-between gap-2.5 shrink-0">
+          <div className="flex items-center gap-2">
+            <SearchInput value={graphSearch} onChange={setGraphSearch} placeholder="定位概念或条款..." className="w-[220px]" />
+            <div className="inline-flex items-center h-8 p-0.5 rounded-[8px] bg-surface-muted border border-nw-line">
+              {(
+                [
+                  ['all', '全部'],
+                  ['apply', '适用'],
+                  ['amend', '修订'],
+                  ['cite', '引用'],
+                ] as const
+              ).map(([k, label]) => (
+                <button
+                  key={k}
+                  type="button"
+                  onClick={() => setGraphFilter(k)}
+                  className={cn(
+                    'h-7 px-3 rounded-[6px] text-[12px] font-medium transition-colors',
+                    graphFilter === k ? 'bg-canvas text-nw-ink' : 'text-nw-muted',
+                  )}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+          <div className="inline-flex items-center border border-border-control rounded-[8px] h-8 px-1 gap-1 bg-canvas">
+            <button type="button" aria-label="缩小图谱" onClick={() => setGraphZoom((z) => Math.max(80, z - 10))} className="w-6 h-6 inline-flex items-center justify-center">
+              <Minus className="w-3.5 h-3.5" strokeWidth={1.75} />
+            </button>
+            <span className="text-[12px] tabular-nums w-10 text-center">{graphZoom}%</span>
+            <button type="button" aria-label="放大图谱" onClick={() => setGraphZoom((z) => Math.min(130, z + 10))} className="w-6 h-6 inline-flex items-center justify-center">
+              <Plus className="w-3.5 h-3.5" strokeWidth={1.75} />
+            </button>
+          </div>
+        </div>
+
+        <div className="flex-1 rounded-[12px] border border-nw-line bg-canvas overflow-auto scrollbar-thin relative p-6">
+          <div
+            style={{ transform: `scale(${graphZoom / 100})`, transformOrigin: 'top left' }}
+            className="relative w-[760px] h-[440px]"
+          >
+            <svg className="absolute inset-0 w-full h-full pointer-events-none" viewBox="0 0 760 440">
+              {visibleEdges.map((edge) => {
+                const src = concepts.find((c) => c.conceptUid === edge.sourceUid);
+                const dst = concepts.find((c) => c.conceptUid === edge.targetUid);
+                if (!src || !dst) return null;
+                const x1 = src.position.x + 92;
+                const y1 = src.position.y + 38;
+                const x2 = dst.position.x + 92;
+                const y2 = dst.position.y + 38;
+                const color =
+                  edge.kind === 'apply' ? '#2264E5' : edge.kind === 'amend' ? '#B45309' : edge.kind === 'cite' ? '#7050D8' : '#65758C';
+                return (
+                  <g key={edge.id}>
+                    <line x1={x1} y1={y1} x2={x2} y2={y2} stroke={color} strokeWidth="2" />
+                    <rect x={(x1 + x2) / 2 - 32} y={(y1 + y2) / 2 - 11} width="64" height="22" rx="6" fill="#FFFFFF" stroke={color} strokeWidth="1" />
+                    <text x={(x1 + x2) / 2} y={(y1 + y2) / 2 + 4} textAnchor="middle" fill={color} fontSize="11" fontWeight="500">
+                      {edge.label}
+                    </text>
+                  </g>
+                );
+              })}
+            </svg>
+
+            {filteredConcepts.map((node) => {
+              const selected = node.conceptUid === selectedConceptUid;
+              return (
+                <button
+                  key={node.conceptUid}
+                  type="button"
+                  onClick={() => setSelectedConceptUid(node.conceptUid)}
+                  style={{ left: node.position.x, top: node.position.y }}
+                  className={cn(
+                    'absolute w-[184px] p-3.5 rounded-[10px] border text-left transition-colors bg-canvas shadow-[0_2px_8px_rgba(16,31,69,0.04)] flex flex-col gap-1',
+                    selected
+                      ? 'border-2 border-nw-accent bg-surface-hover'
+                      : node.tone === 'warning'
+                        ? 'border-semantic-warning-border bg-semantic-warning-bg/35'
+                        : node.tone === 'violet'
+                          ? 'border-semantic-violet-border bg-semantic-violet-bg/35'
+                          : 'border-nw-line [@media(hover:hover)_and_(pointer:fine)]:hover:border-border-control-hover',
+                  )}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[13px] font-semibold text-nw-ink truncate">{node.label}</span>
+                    <AppBadge
+                      dense
+                      tone={node.tone === 'primary' ? 'info' : node.tone === 'warning' ? 'warning' : node.tone === 'violet' ? 'violet' : 'neutral'}
+                    >
+                      {node.category}
+                    </AppBadge>
+                  </div>
+                  <span className="text-[11px] text-nw-muted truncate">{node.subtitle}</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      </div>
+
+      {selectedConcept && (
+        <aside className="w-[312px] shrink-0 bg-canvas border-l border-nw-line p-5 flex flex-col gap-4 overflow-y-auto scrollbar-thin">
+          <div className="flex items-start justify-between gap-2">
+            <div className="min-w-0">
+              <h2 className="text-[16px] font-semibold text-nw-ink truncate">{selectedConcept.label}</h2>
+              <span className="text-[12px] text-nw-muted">{selectedConcept.category}</span>
+            </div>
+            <AppBadge tone={selectedConcept.reviewStatus === 'APPROVED' ? 'success' : 'info'}>
+              {selectedConcept.reviewStatus === 'APPROVED' ? '已生效' : '待审核'}
+            </AppBadge>
+          </div>
+
+          <div className="p-3.5 rounded-[10px] bg-surface-subtle border border-nw-line flex flex-col gap-2">
+            <span className="text-[12px] font-semibold text-nw-ink">概念属性</span>
+            {Object.entries(selectedConcept.attributes).length === 0 ? (
+              <span className="text-[12px] text-nw-muted">暂无扩展属性</span>
+            ) : (
+              Object.entries(selectedConcept.attributes).map(([k, v]) => (
+                <div key={k} className="flex items-center justify-between gap-2 text-[12px]">
+                  <span className="text-nw-muted">{k}</span>
+                  <span className="font-medium text-nw-ink truncate">{String(v)}</span>
+                </div>
+              ))
+            )}
+          </div>
+
+          <div className="flex flex-col gap-2">
+            <span className="text-[12px] font-semibold text-nw-ink">同义词与简称</span>
+            <div className="flex flex-wrap gap-1.5">
+              {selectedConcept.aliases.length > 0 ? (
+                selectedConcept.aliases.map((a) => <AppBadge key={a} tone="neutral">{a}</AppBadge>)
+              ) : (
+                <span className="text-[12px] text-nw-muted">暂无别名</span>
+              )}
+            </div>
+          </div>
+
+          <div className="mt-auto pt-3 border-t border-nw-line flex gap-2">
+            <AppButton variant="primary" size="sm" className="flex-1" onClick={() => onCreateRelationOpenChange(true)}>
+              新增关系
+            </AppButton>
+          </div>
+        </aside>
+      )}
+
+      {/* 03.03 新建本体关系抽屉 */}
+      <AppSheet
+        open={createRelationOpen}
+        onOpenChange={onCreateRelationOpenChange}
+        title="新建本体关系"
+        width="sm"
+        footer={
+          <>
+            <AppButton variant="outline" size="sm" onClick={() => onCreateRelationOpenChange(false)}>
+              取消
+            </AppButton>
+            <AppButton variant="primary" size="sm" onClick={() => void handleCreateRelation()}>
+              提交审核
+            </AppButton>
+          </>
+        }
+      >
+        <div className="flex flex-col gap-1.5">
+          <label htmlFor="rel-subject" className="text-[12px] font-medium text-nw-body">主体节点</label>
+          <AppInput id="rel-subject" value={relSubject} onChange={(e) => setRelSubject(e.target.value)} />
+        </div>
+        <div className="grid grid-cols-2 gap-3">
+          <div className="flex flex-col gap-1.5">
+            <span className="text-[12px] font-medium text-nw-body">关系类型</span>
+            <AppSelect
+              value={relType}
+              onValueChange={setRelType}
+              options={[
+                { value: 'APPLIES_TO', label: '适用于' },
+                { value: 'AMENDS', label: '修订' },
+                { value: 'EXCLUDES', label: '排除' },
+              ]}
+              ariaLabel="关系类型"
+            />
+          </div>
+          <div className="flex flex-col gap-1.5">
+            <span className="text-[12px] font-medium text-nw-body">目标概念</span>
+            <AppSelect
+              value={relTarget}
+              onValueChange={setRelTarget}
+              options={concepts.map((c) => ({ value: c.conceptUid, label: c.label }))}
+              ariaLabel="目标概念"
+            />
+          </div>
+        </div>
+
+        <div className="flex flex-col gap-2">
+          <div className="flex items-center justify-between">
+            <span className="text-[12px] font-medium text-nw-body">适用前提条件（需同时满足）</span>
+            <AppButton
+              variant="outline"
+              size="sm"
+              className="h-7 text-[12px]"
+              onClick={() => setRelConditions((prev) => [...prev, { key: '部署模式', op: 'eq', val: '生产环境' }])}
+            >
+              <Plus className="w-3 h-3" strokeWidth={1.75} />
+              添加条件
+            </AppButton>
+          </div>
+          {relConditions.map((c, idx) => (
+            <div key={idx} className="grid grid-cols-[1fr_74px_1fr_28px] gap-2 items-center">
+              <AppInput
+                compact
+                value={c.key}
+                onChange={(e) => setRelConditions((prev) => prev.map((row, i) => (i === idx ? { ...row, key: e.target.value } : row)))}
+              />
+              <AppSelect
+                compact
+                value={c.op}
+                onValueChange={(v) => setRelConditions((prev) => prev.map((row, i) => (i === idx ? { ...row, op: v } : row)))}
+                options={[{ value: 'eq', label: '等于' }, { value: 'gt', label: '大于' }]}
+                ariaLabel="比较运算"
+              />
+              <AppInput
+                compact
+                value={c.val}
+                onChange={(e) => setRelConditions((prev) => prev.map((row, i) => (i === idx ? { ...row, val: e.target.value } : row)))}
+              />
+              <button
+                type="button"
+                aria-label="删除条件"
+                onClick={() => setRelConditions((prev) => prev.filter((_, i) => i !== idx))}
+                className="h-7 w-7 rounded-[6px] inline-flex items-center justify-center text-nw-muted [@media(hover:hover)_and_(pointer:fine)]:hover:bg-semantic-danger-bg [@media(hover:hover)_and_(pointer:fine)]:hover:text-semantic-danger-ink"
+              >
+                <Trash2 className="w-3.5 h-3.5" strokeWidth={1.75} />
+              </button>
+            </div>
+          ))}
+        </div>
+
+        <div className="flex flex-col gap-2">
+          <div className="flex items-center justify-between">
+            <span className="text-[12px] font-medium text-nw-body">例外排除条件（满足即排除）</span>
+            <AppButton
+              variant="outline"
+              size="sm"
+              className="h-7 text-[12px]"
+              onClick={() => setRelExceptions((prev) => [...prev, { key: '场景', op: 'eq', val: '测试环境' }])}
+            >
+              <Plus className="w-3 h-3" strokeWidth={1.75} />
+              添加例外
+            </AppButton>
+          </div>
+          {relExceptions.map((c, idx) => (
+            <div key={idx} className="grid grid-cols-[1fr_74px_1fr_28px] gap-2 items-center">
+              <AppInput
+                compact
+                value={c.key}
+                onChange={(e) => setRelExceptions((prev) => prev.map((row, i) => (i === idx ? { ...row, key: e.target.value } : row)))}
+              />
+              <AppSelect
+                compact
+                value={c.op}
+                onValueChange={(v) => setRelExceptions((prev) => prev.map((row, i) => (i === idx ? { ...row, op: v } : row)))}
+                options={[{ value: 'eq', label: '等于' }, { value: 'ne', label: '不等于' }]}
+                ariaLabel="例外运算"
+              />
+              <AppInput
+                compact
+                value={c.val}
+                onChange={(e) => setRelExceptions((prev) => prev.map((row, i) => (i === idx ? { ...row, val: e.target.value } : row)))}
+              />
+              <button
+                type="button"
+                aria-label="删除例外"
+                onClick={() => setRelExceptions((prev) => prev.filter((_, i) => i !== idx))}
+                className="h-7 w-7 rounded-[6px] inline-flex items-center justify-center text-nw-muted [@media(hover:hover)_and_(pointer:fine)]:hover:bg-semantic-danger-bg [@media(hover:hover)_and_(pointer:fine)]:hover:text-semantic-danger-ink"
+              >
+                <Trash2 className="w-3.5 h-3.5" strokeWidth={1.75} />
+              </button>
+            </div>
+          ))}
+        </div>
+
+        <div className="flex flex-col gap-1.5">
+          <label htmlFor="rel-effective" className="text-[12px] font-medium text-nw-body">生效日期</label>
+          <AppInput id="rel-effective" value={relEffective} onChange={(e) => setRelEffective(e.target.value)} />
+        </div>
+        <div className="flex flex-col gap-1.5">
+          <label htmlFor="rel-source" className="text-[12px] font-medium text-nw-body">原文出处</label>
+          <AppInput id="rel-source" value={relSource} onChange={(e) => setRelSource(e.target.value)} />
+        </div>
+      </AppSheet>
+    </div>
+  );
+}
