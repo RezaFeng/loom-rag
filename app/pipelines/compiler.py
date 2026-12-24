@@ -1,0 +1,408 @@
+# -*- coding: utf-8 -*-
+# @Time    : 2026-12-24 17:25:00
+# @Author  : yangyuexiong
+# @File    : compiler.py
+"""声明式流水线 YAML/字典编译器与静态拓扑校验器。"""
+
+import hashlib
+import json
+from dataclasses import dataclass
+from typing import Any
+
+import yaml
+
+from app.core.custom_exception import CustomException
+from app.pipelines.registry import OperatorRegistry, OperatorSpec, global_operator_registry
+
+VALID_PIPELINE_KINDS = frozenset({"ingest", "retrieve"})
+
+
+@dataclass(frozen=True)
+class CompiledNode:
+    """编译完成后的单节点静态执行计划。"""
+
+    node_id: str
+    op: str
+    upstream_ids: tuple[str, ...]
+    params: dict[str, Any]
+    timeout_ms: int | None
+    on_unavailable: str | dict[str, str] | None
+    output_type: str
+
+
+@dataclass(frozen=True)
+class CompiledPipeline:
+    """编译完成并锁定摘要的不可变流水线 DAG 计划。"""
+
+    kind: str
+    name: str
+    version: int
+    input_type: str
+    output_node_id: str
+    nodes: dict[str, CompiledNode]
+    layers: tuple[tuple[str, ...], ...]
+    compiled_digest: str
+    normalized_definition: dict[str, Any]
+
+
+def _load_raw_mapping(raw_definition: str | dict[str, Any]) -> dict[str, Any]:
+    """将 YAML 字符串或原始字典解析为顶层配置字典。"""
+    if isinstance(raw_definition, str):
+        try:
+            loaded = yaml.safe_load(raw_definition)
+        except yaml.YAMLError as exc:
+            raise CustomException(
+                status_code=400,
+                detail=f"流水线 YAML 解析失败: {exc}",
+                custom_code=40020,
+            ) from exc
+    else:
+        loaded = raw_definition
+
+    if not isinstance(loaded, dict):
+        raise CustomException(
+            status_code=400,
+            detail="流水线定义必须为键值对映射对象",
+            custom_code=40020,
+        )
+    return loaded
+
+
+def _parse_upstream_ids(node_id: str, raw_from: Any) -> tuple[str, ...]:
+    """解析节点的 ``from`` 字段并规范化为上游节点元组。"""
+    if isinstance(raw_from, str) and raw_from.strip():
+        return (raw_from.strip(),)
+    if isinstance(raw_from, list) and raw_from and all(isinstance(item, str) and item.strip() for item in raw_from):
+        return tuple(item.strip() for item in raw_from)
+    raise CustomException(
+        status_code=400,
+        detail=f"节点 {node_id} 缺少合法的 from 上游声明",
+        custom_code=40025,
+    )
+
+
+def _parse_on_unavailable(node_id: str, raw_policy: Any) -> str | dict[str, str] | None:
+    """校验并规范化节点的 ``on_unavailable`` 降级策略。"""
+    if raw_policy is None:
+        return None
+    if raw_policy == "skip":
+        return "skip"
+    if isinstance(raw_policy, dict) and set(raw_policy.keys()) == {"use"}:
+        target = raw_policy.get("use")
+        if isinstance(target, str) and target.strip():
+            return {
+                "use": target.strip(),
+            }
+    raise CustomException(
+        status_code=400,
+        detail=f"节点 {node_id} 的 on_unavailable 降级配置不合法，仅支持 'skip' 或 {{use: '<node_id>'}}",
+        custom_code=40028,
+    )
+
+
+def _check_port_compatibility(
+    node_id: str,
+    spec: OperatorSpec,
+    actual_types: list[str],
+) -> None:
+    """校验上游输出端口类型与当前算子输入契约是否兼容。"""
+    expected_types = spec.input_types
+    if not expected_types or "any" in expected_types:
+        return
+
+    if len(expected_types) == 1:
+        expected = expected_types[0]
+        if all(actual == expected for actual in actual_types):
+            return
+    elif len(actual_types) == len(expected_types) and all(
+        expected == "any" or actual == expected for actual, expected in zip(actual_types, expected_types, strict=True)
+    ):
+        return
+
+    raise CustomException(
+        status_code=400,
+        detail=f"节点 {node_id}({spec.op_id}) 输入端口类型不兼容: 期望 {list(expected_types)}，实际 {actual_types}",
+        custom_code=40025,
+    )
+
+
+def _compute_topological_layers(nodes: dict[str, CompiledNode]) -> tuple[tuple[str, ...], ...]:
+    """使用 Kahn 算法执行拓扑分层并检测有向环。"""
+    in_degree: dict[str, int] = dict.fromkeys(nodes, 0)
+    dependents: dict[str, set[str]] = {node_id: set() for node_id in nodes}
+
+    for node_id, node in nodes.items():
+        dependency_ids: set[str] = {src for src in node.upstream_ids if src != "input"}
+        if isinstance(node.on_unavailable, dict):
+            fallback_target = node.on_unavailable["use"]
+            if fallback_target != "input":
+                dependency_ids.add(fallback_target)
+
+        for dep_id in dependency_ids:
+            dependents[dep_id].add(node_id)
+            in_degree[node_id] += 1
+
+    ready = sorted(node_id for node_id, deg in in_degree.items() if deg == 0)
+    layers: list[tuple[str, ...]] = []
+    visited = 0
+
+    while ready:
+        layers.append(tuple(ready))
+        visited += len(ready)
+        next_ready: list[str] = []
+        for current in ready:
+            for child in dependents[current]:
+                in_degree[child] -= 1
+                if in_degree[child] == 0:
+                    next_ready.append(child)
+        ready = sorted(next_ready)
+
+    if visited != len(nodes):
+        raise CustomException(
+            status_code=400,
+            detail="流水线存在循环依赖，无法完成拓扑编译",
+            custom_code=40027,
+        )
+    return tuple(layers)
+
+
+def compile_pipeline(
+    raw_definition: str | dict[str, Any],
+    registry: OperatorRegistry | None = None,
+) -> CompiledPipeline:
+    """编译并静态校验单条入库或检索流水线定义。
+
+    Args:
+        raw_definition: YAML 文本或已反序列化的流水线定义字典。
+        registry: 可选算子注册表；为空时默认使用 ``global_operator_registry``。
+
+    Returns:
+        包含拓扑并发层与确定性 SHA-256 摘要的 ``CompiledPipeline``。
+
+    Raises:
+        CustomException: 当语法、算子注册、写算子禁令、端口类型、降级目标或环检测失败时抛出。
+    """
+    active_registry = registry if registry is not None else global_operator_registry
+    definition = _load_raw_mapping(raw_definition)
+
+    kind = definition.get("kind")
+    if not isinstance(kind, str) or kind not in VALID_PIPELINE_KINDS:
+        raise CustomException(
+            status_code=400,
+            detail=f"不支持的流水线类型: {kind!r}，仅支持 ingest 或 retrieve",
+            custom_code=40021,
+        )
+
+    name = definition.get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise CustomException(
+            status_code=400,
+            detail="流水线缺少有效的 name 名称",
+            custom_code=40021,
+        )
+
+    version = definition.get("version")
+    if isinstance(version, bool) or not isinstance(version, int) or version < 1:
+        raise CustomException(
+            status_code=400,
+            detail="流水线 version 必须为大于等于 1 的整数",
+            custom_code=40021,
+        )
+
+    input_type = definition.get("input")
+    if not isinstance(input_type, str) or not input_type.strip():
+        raise CustomException(
+            status_code=400,
+            detail="流水线缺少有效的 input 入口契约类型",
+            custom_code=40021,
+        )
+
+    raw_nodes = definition.get("nodes")
+    if not isinstance(raw_nodes, list) or not raw_nodes:
+        raise CustomException(
+            status_code=400,
+            detail="流水线必须声明至少一个节点",
+            custom_code=40021,
+        )
+
+    output_node_id = definition.get("output")
+    if not isinstance(output_node_id, str) or not output_node_id.strip():
+        raise CustomException(
+            status_code=400,
+            detail="流水线缺少有效的 output 出口节点标识",
+            custom_code=40021,
+        )
+
+    compiled_nodes: dict[str, CompiledNode] = {}
+    node_specs: dict[str, OperatorSpec] = {}
+    ordered_node_ids: list[str] = []
+
+    for raw_node in raw_nodes:
+        if not isinstance(raw_node, dict):
+            raise CustomException(
+                status_code=400,
+                detail="流水线节点定义必须为字典对象",
+                custom_code=40022,
+            )
+
+        node_id = raw_node.get("id")
+        if not isinstance(node_id, str) or not node_id.strip():
+            raise CustomException(
+                status_code=400,
+                detail="流水线节点缺少有效的 id 字段",
+                custom_code=40022,
+            )
+        node_id = node_id.strip()
+        if node_id == "input":
+            raise CustomException(
+                status_code=400,
+                detail="节点 id 不能使用保留关键字 'input'",
+                custom_code=40022,
+            )
+        if node_id in compiled_nodes:
+            raise CustomException(
+                status_code=400,
+                detail=f"流水线节点 ID 重复: {node_id}",
+                custom_code=40022,
+            )
+
+        op_id = raw_node.get("op")
+        if not isinstance(op_id, str) or not op_id.strip():
+            raise CustomException(
+                status_code=400,
+                detail=f"节点 {node_id} 缺少有效的 op 算子标识",
+                custom_code=40023,
+            )
+        op_id = op_id.strip()
+        spec = active_registry.get(op_id)
+
+        if kind == "retrieve" and spec.is_write_op:
+            raise CustomException(
+                status_code=400,
+                detail=f"在线检索流水线禁止调用写算子: {op_id}（节点 {node_id}）",
+                custom_code=40018,
+            )
+
+        upstream_ids = _parse_upstream_ids(node_id, raw_node.get("from"))
+
+        raw_params = raw_node.get("with")
+        if raw_params is not None and not isinstance(raw_params, dict):
+            raise CustomException(
+                status_code=400,
+                detail=f"节点 {node_id} 的 with 参数必须为字典对象",
+                custom_code=40022,
+            )
+        merged_params = {
+            **spec.default_params,
+            **(raw_params or {}),
+        }
+
+        raw_timeout = raw_node.get("timeout_ms")
+        timeout_ms: int | None = None
+        if raw_timeout is not None:
+            if isinstance(raw_timeout, bool) or not isinstance(raw_timeout, int) or raw_timeout <= 0:
+                raise CustomException(
+                    status_code=400,
+                    detail=f"节点 {node_id} 的 timeout_ms 必须为正整数",
+                    custom_code=40022,
+                )
+            timeout_ms = raw_timeout
+
+        on_unavailable = _parse_on_unavailable(node_id, raw_node.get("on_unavailable"))
+
+        compiled_nodes[node_id] = CompiledNode(
+            node_id=node_id,
+            op=op_id,
+            upstream_ids=upstream_ids,
+            params=merged_params,
+            timeout_ms=timeout_ms,
+            on_unavailable=on_unavailable,
+            output_type=spec.output_type,
+        )
+        node_specs[node_id] = spec
+        ordered_node_ids.append(node_id)
+
+    for node_id in ordered_node_ids:
+        node = compiled_nodes[node_id]
+        actual_types: list[str] = []
+        for src in node.upstream_ids:
+            if src == "input":
+                actual_types.append(input_type.strip())
+                continue
+            upstream_node = compiled_nodes.get(src)
+            if upstream_node is None:
+                raise CustomException(
+                    status_code=400,
+                    detail=f"节点 {node_id} 引用了不存在的上游节点: {src}",
+                    custom_code=40025,
+                )
+            actual_types.append(upstream_node.output_type)
+
+        _check_port_compatibility(node_id, node_specs[node_id], actual_types)
+
+        if isinstance(node.on_unavailable, dict):
+            fallback_target = node.on_unavailable["use"]
+            if fallback_target == node_id:
+                raise CustomException(
+                    status_code=400,
+                    detail=f"节点 {node_id} 的降级目标不能指向自身",
+                    custom_code=40028,
+                )
+            if fallback_target != "input" and fallback_target not in compiled_nodes:
+                raise CustomException(
+                    status_code=400,
+                    detail=f"节点 {node_id} 的降级目标不存在: {fallback_target}",
+                    custom_code=40028,
+                )
+
+    output_key = output_node_id.strip()
+    if output_key not in compiled_nodes:
+        raise CustomException(
+            status_code=400,
+            detail=f"流水线出口节点不存在: {output_key}",
+            custom_code=40025,
+        )
+
+    layers = _compute_topological_layers(compiled_nodes)
+
+    normalized_nodes: list[dict[str, Any]] = []
+    for node_id in ordered_node_ids:
+        node = compiled_nodes[node_id]
+        normalized_nodes.append(
+            {
+                "id": node.node_id,
+                "op": node.op,
+                "from": list(node.upstream_ids),
+                "with": node.params,
+                "timeout_ms": node.timeout_ms,
+                "on_unavailable": node.on_unavailable,
+            }
+        )
+
+    normalized_definition: dict[str, Any] = {
+        "kind": kind,
+        "name": name.strip(),
+        "version": version,
+        "input": input_type.strip(),
+        "nodes": normalized_nodes,
+        "output": output_key,
+    }
+    canonical_json = json.dumps(
+        normalized_definition,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    compiled_digest = hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
+
+    return CompiledPipeline(
+        kind=kind,
+        name=name.strip(),
+        version=version,
+        input_type=input_type.strip(),
+        output_node_id=output_key,
+        nodes=compiled_nodes,
+        layers=layers,
+        compiled_digest=compiled_digest,
+        normalized_definition=normalized_definition,
+    )

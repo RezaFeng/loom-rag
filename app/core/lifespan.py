@@ -15,6 +15,7 @@ from typing import Any
 from fastapi import FastAPI
 from loguru import logger
 
+from app.components.builtin import ensure_builtin_operators_registered
 from app.core.config import BaseConfig, get_config, normalize_env
 from app.core.enums import AuthMode, Environment, ServiceStatus
 from app.core.executor import init_sync_executor, run_in_sync_executor, shutdown_sync_executor
@@ -262,6 +263,9 @@ async def startup_event(app: FastAPI) -> None:
 
     cleanups: list[Callable[[], Awaitable[None]]] = []
     try:
+        # 0. 幂等注册内置版本化流水线算子
+        ensure_builtin_operators_registered()
+
         # 1. 有界同步线程池
         cleanups.append(lambda: _shutdown_executor(app))
         app.state.sync_executor = _init_executor(config)

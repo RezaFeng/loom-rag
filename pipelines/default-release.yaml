@@ -1,0 +1,23 @@
+kind: release
+name: default-enterprise
+version: 1
+ingest_routes:
+  text/markdown: structured-text@1
+  text/plain: structured-text@1
+  text/html: structured-text@1
+  application/pdf: native-pdf@1
+retrieve_profiles:
+  default: enterprise-hybrid@1
+  fast: lexical-only@1
+index_contract:
+  schema: chunks/v1
+  analyzer: zh_v1
+  embedding:
+    model: sparse_local_v1
+    revision: r1
+    dimensions: 1024
+    metric: cosine
+policies:
+  - current-version@1
+  - source-required@1
+  - amends-co-recall@1

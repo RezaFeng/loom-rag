@@ -1,0 +1,637 @@
+# -*- coding: utf-8 -*-
+# @Time    : 2026-12-24 17:25:00
+# @Author  : yangyuexiong
+# @File    : document.py
+"""文档提交、详情、DOM 目录树、切块分页、执行记录与增量事件契约。"""
+
+from datetime import date
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field
+
+
+class DocumentCreateIn(BaseModel):
+    """文档入库提交请求契约。"""
+
+    title: str = Field(
+        ...,
+        min_length=1,
+        max_length=512,
+        description="文档标题",
+        examples=["ISO/IEC 27001-2022 信息安全管理体系要求"],
+    )
+    content: str = Field(
+        ...,
+        min_length=1,
+        max_length=10_000_000,
+        description="文档原始内容（支持 Markdown、纯文本或内联 PDF 文本流）",
+        examples=["# 第1章 总则\n本规范代替 ISO/IEC 27001-2013。"],
+    )
+    mime_type: str = Field(
+        default="text/markdown",
+        min_length=1,
+        max_length=128,
+        description="文档 MIME 类型",
+        examples=["text/markdown"],
+    )
+    client_doc_id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=256,
+        description="上游业务系统幂等文档标识（用于同文档幂等短路与蓝绿升版）",
+        examples=["iso-27001-2022"],
+    )
+    effective_date: date | None = Field(
+        default=None,
+        description="文档生效日期",
+        examples=["2025-05-01"],
+    )
+    vision_policy: Literal["strict", "allow_partial"] = Field(
+        default="strict",
+        description="无视觉模型时遇到混合扫描页的策略（strict 拒收 / allow_partial 降级跳过）",
+        examples=["strict"],
+    )
+    caller_tags: list[str] = Field(
+        default_factory=list,
+        max_length=64,
+        description="调用方附加的业务标签列表",
+        examples=[["org_domain:信息安全", "doc_type:管理规范"]],
+    )
+
+
+class DocumentSubmitOut(BaseModel):
+    """文档提交与蓝绿构建结果响应契约。"""
+
+    doc_uid: str = Field(
+        ...,
+        min_length=1,
+        max_length=36,
+        description="文档全局唯一标识（UUIDv7）",
+        examples=["0194b1a0-0000-7000-8000-000000000001"],
+    )
+    run_uid: str = Field(
+        ...,
+        min_length=1,
+        max_length=36,
+        description="本次入库执行唯一标识（UUIDv7）",
+        examples=["0194b1a0-0000-7000-8000-000000000002"],
+    )
+    build_uid: str = Field(
+        ...,
+        min_length=1,
+        max_length=36,
+        description="本次隔离写入构建唯一标识（UUIDv7）",
+        examples=["0194b1a0-0000-7000-8000-000000000003"],
+    )
+    release_code: str = Field(
+        ...,
+        min_length=1,
+        max_length=128,
+        description="本次入库使用的知识库发布编码",
+        examples=["default-enterprise@1"],
+    )
+    doc_version: int = Field(
+        ...,
+        ge=1,
+        description="本次提交对应的文档源版本号",
+        examples=[1],
+    )
+    active_version: int = Field(
+        ...,
+        ge=0,
+        description="当前对外检索可见的生效版本号",
+        examples=[1],
+    )
+    lifecycle_status: str = Field(
+        ...,
+        min_length=1,
+        max_length=32,
+        description="文档业务生命周期状态",
+        examples=["ACTIVE"],
+    )
+    ingest_status: str = Field(
+        ...,
+        min_length=1,
+        max_length=32,
+        description="文档入库流水线执行状态",
+        examples=["COMPLETED"],
+    )
+    chunk_count: int = Field(
+        ...,
+        ge=0,
+        description="本次构建产出的有效切块数量",
+        examples=[12],
+    )
+    warnings: list[dict[str, Any]] = Field(
+        default_factory=list,
+        description="预检与解析阶段产生的告警列表",
+        examples=[[]],
+    )
+    idempotent_hit: bool = Field(
+        default=False,
+        description="是否命中同内容幂等短路",
+        examples=[False],
+    )
+
+
+class DocumentDetailOut(BaseModel):
+    """文档热状态详情响应契约。"""
+
+    doc_uid: str = Field(
+        ...,
+        min_length=1,
+        max_length=36,
+        description="文档全局唯一标识",
+        examples=["0194b1a0-0000-7000-8000-000000000001"],
+    )
+    tenant_id: str = Field(
+        ...,
+        min_length=1,
+        max_length=64,
+        description="租户标识",
+        examples=["default-tenant"],
+    )
+    kb_id: str = Field(
+        ...,
+        min_length=1,
+        max_length=64,
+        description="知识库标识",
+        examples=["default-kb"],
+    )
+    client_doc_id: str | None = Field(
+        default=None,
+        max_length=256,
+        description="上游业务系统幂等文档标识",
+        examples=["iso-27001-2022"],
+    )
+    title: str = Field(
+        ...,
+        min_length=1,
+        max_length=512,
+        description="文档标题",
+        examples=["ISO/IEC 27001-2022 信息安全管理体系要求"],
+    )
+    mime_type: str = Field(
+        ...,
+        min_length=1,
+        max_length=128,
+        description="文档 MIME 类型",
+        examples=["text/markdown"],
+    )
+    std_series_key: str | None = Field(
+        default=None,
+        max_length=128,
+        description="归一化文档系列号",
+        examples=["ISO/IEC_27001"],
+    )
+    std_year: int | None = Field(
+        default=None,
+        ge=1900,
+        le=2999,
+        description="标准发布年份",
+        examples=[2025],
+    )
+    doc_sha256: str = Field(
+        ...,
+        min_length=1,
+        max_length=64,
+        description="原件 SHA-256 摘要",
+        examples=["e3b0c44298fc1c149afbf4c8996fb924"],
+    )
+    latest_version: int = Field(
+        ...,
+        ge=1,
+        description="最新写入版本号",
+        examples=[1],
+    )
+    active_version: int = Field(
+        ...,
+        ge=0,
+        description="当前读可见版本号",
+        examples=[1],
+    )
+    active_build_uid: str | None = Field(
+        default=None,
+        max_length=36,
+        description="当前生效构建唯一标识",
+        examples=["0194b1a0-0000-7000-8000-000000000003"],
+    )
+    lifecycle_status: str = Field(
+        ...,
+        min_length=1,
+        max_length=32,
+        description="文档业务生命周期状态",
+        examples=["ACTIVE"],
+    )
+    effective_date: date | None = Field(
+        default=None,
+        description="文档生效日期",
+        examples=["2025-05-01"],
+    )
+    superseded_by_doc_uid: str | None = Field(
+        default=None,
+        max_length=36,
+        description="替代本文档的新文档唯一标识",
+        examples=[None],
+    )
+    ingest_status: str = Field(
+        ...,
+        min_length=1,
+        max_length=32,
+        description="文档入库状态",
+        examples=["COMPLETED"],
+    )
+    processing_epoch: int = Field(
+        ...,
+        ge=0,
+        description="当前执行围栏令牌代数",
+        examples=[1],
+    )
+    crash_count: int = Field(
+        ...,
+        ge=0,
+        description="连续崩溃次数",
+        examples=[0],
+    )
+
+
+class DocumentDomOut(BaseModel):
+    """文档统一 DOM 导航目录树与告警响应契约。"""
+
+    doc_uid: str = Field(
+        ...,
+        min_length=1,
+        max_length=36,
+        description="文档全局唯一标识",
+        examples=["0194b1a0-0000-7000-8000-000000000001"],
+    )
+    doc_version: int = Field(
+        ...,
+        ge=1,
+        description="文档版本号",
+        examples=[1],
+    )
+    build_uid: str = Field(
+        ...,
+        min_length=1,
+        max_length=36,
+        description="构建唯一标识",
+        examples=["0194b1a0-0000-7000-8000-000000000003"],
+    )
+    total_tokens: int = Field(
+        ...,
+        ge=0,
+        description="文档总 Token 估算值",
+        examples=[1280],
+    )
+    tree: dict[str, Any] = Field(
+        default_factory=dict,
+        description="统一 DOM 目录树与页级探针详情",
+        examples=[
+            {
+                "doc_title": "ISO/IEC 27001-2022",
+                "root_nodes": [],
+            },
+        ],
+    )
+    warnings: list[dict[str, Any]] = Field(
+        default_factory=list,
+        description="解析与降级告警列表",
+        examples=[[]],
+    )
+
+
+class DocumentChunkOut(BaseModel):
+    """单个文档检索切块响应契约。"""
+
+    chunk_uid: str = Field(
+        ...,
+        min_length=1,
+        max_length=36,
+        description="切块确定性唯一标识（UUIDv5）",
+        examples=["9a7b3c4d-0000-5000-8000-000000000001"],
+    )
+    doc_uid: str = Field(
+        ...,
+        min_length=1,
+        max_length=36,
+        description="所属文档唯一标识",
+        examples=["0194b1a0-0000-7000-8000-000000000001"],
+    )
+    doc_version: int = Field(
+        ...,
+        ge=1,
+        description="所属文档版本号",
+        examples=[1],
+    )
+    build_uid: str = Field(
+        ...,
+        min_length=1,
+        max_length=36,
+        description="所属构建唯一标识",
+        examples=["0194b1a0-0000-7000-8000-000000000003"],
+    )
+    chunk_index: int = Field(
+        ...,
+        ge=0,
+        description="文档内切块顺序索引（从 0 开始）",
+        examples=[0],
+    )
+    node_id: str = Field(
+        ...,
+        min_length=1,
+        max_length=64,
+        description="对应 DOM 节点标识",
+        examples=["n-1"],
+    )
+    parent_node_id: str | None = Field(
+        default=None,
+        max_length=64,
+        description="父级 DOM 节点标识",
+        examples=["n-0"],
+    )
+    doc_title: str = Field(
+        ...,
+        min_length=1,
+        max_length=512,
+        description="所属文档标题",
+        examples=["ISO/IEC 27001-2022 信息安全管理体系要求"],
+    )
+    heading_path: str = Field(
+        ...,
+        max_length=1024,
+        description="祖先章节路径前缀",
+        examples=["ISO/IEC 27001-2022 > 第1章 总则"],
+    )
+    chunk_text: str = Field(
+        ...,
+        min_length=1,
+        description="带祖先路径上下文的检索切块正文",
+        examples=["[路径: ISO/IEC 27001-2022 > 第1章 总则]\n本规范适用于企业信息安全管理体系建设与评审。"],
+    )
+    page_start: int = Field(
+        ...,
+        ge=1,
+        description="切块起始页码（从 1 开始）",
+        examples=[1],
+    )
+    std_code: str | None = Field(
+        default=None,
+        max_length=128,
+        description="所属文档系列号",
+        examples=["ISO/IEC_27001"],
+    )
+    doc_year: int | None = Field(
+        default=None,
+        ge=1900,
+        le=2999,
+        description="所属文档年份",
+        examples=[2022],
+    )
+    tag_facets: list[str] = Field(
+        default_factory=list,
+        description="切块携带的标签分面列表",
+        examples=[["doc_type:管理规范", "org_domain:信息安全"]],
+    )
+    prov_boxes: list[dict[str, Any]] = Field(
+        default_factory=list,
+        description="版面溯源坐标边界框列表",
+        examples=[[]],
+    )
+    token_count: int = Field(
+        ...,
+        ge=0,
+        description="切块估算 Token 数",
+        examples=[120],
+    )
+
+
+class DocumentChunkPageOut(BaseModel):
+    """文档切块分页响应契约。"""
+
+    records: list[DocumentChunkOut] = Field(
+        default_factory=list,
+        description="当前页切块列表",
+        examples=[[]],
+    )
+    now_page: int = Field(
+        ...,
+        ge=1,
+        description="当前页码",
+        examples=[1],
+    )
+    total: int = Field(
+        ...,
+        ge=0,
+        description="切块总条数",
+        examples=[12],
+    )
+
+
+class DocumentDeleteOut(BaseModel):
+    """文档逻辑删除响应契约。"""
+
+    doc_uid: str = Field(
+        ...,
+        min_length=1,
+        max_length=36,
+        description="被删除的文档唯一标识",
+        examples=["0194b1a0-0000-7000-8000-000000000001"],
+    )
+    lifecycle_status: str = Field(
+        ...,
+        min_length=1,
+        max_length=32,
+        description="删除后的文档生命周期状态",
+        examples=["DELETED"],
+    )
+    deleted: bool = Field(
+        default=True,
+        description="是否删除成功",
+        examples=[True],
+    )
+
+
+class IngestRunOut(BaseModel):
+    """单次文档入库执行详情响应契约。"""
+
+    run_uid: str = Field(
+        ...,
+        min_length=1,
+        max_length=36,
+        description="入库执行唯一标识",
+        examples=["0194b1a0-0000-7000-8000-000000000002"],
+    )
+    tenant_id: str = Field(
+        ...,
+        min_length=1,
+        max_length=64,
+        description="租户标识",
+        examples=["default-tenant"],
+    )
+    kb_id: str = Field(
+        ...,
+        min_length=1,
+        max_length=64,
+        description="知识库标识",
+        examples=["default-kb"],
+    )
+    doc_uid: str = Field(
+        ...,
+        min_length=1,
+        max_length=36,
+        description="关联文档唯一标识",
+        examples=["0194b1a0-0000-7000-8000-000000000001"],
+    )
+    doc_version: int = Field(
+        ...,
+        ge=1,
+        description="目标文档版本号",
+        examples=[1],
+    )
+    generation: int = Field(
+        ...,
+        ge=1,
+        description="目标索引代际号",
+        examples=[1],
+    )
+    release_code: str = Field(
+        ...,
+        min_length=1,
+        max_length=128,
+        description="执行绑定的发布编码",
+        examples=["default-enterprise@1"],
+    )
+    build_uid: str = Field(
+        ...,
+        min_length=1,
+        max_length=36,
+        description="隔离写入构建唯一标识",
+        examples=["0194b1a0-0000-7000-8000-000000000003"],
+    )
+    run_epoch: int = Field(
+        ...,
+        ge=0,
+        description="执行围栏令牌代数",
+        examples=[1],
+    )
+    run_status: str = Field(
+        ...,
+        min_length=1,
+        max_length=32,
+        description="执行运行状态",
+        examples=["SUCCEEDED"],
+    )
+    current_stage: str = Field(
+        ...,
+        min_length=1,
+        max_length=64,
+        description="当前执行阶段名称",
+        examples=["completed"],
+    )
+    checkpoint: dict[str, Any] | None = Field(
+        default=None,
+        description="断点续跑检查点快照",
+        examples=[
+            {
+                "chunk_count": 12,
+            },
+        ],
+    )
+    error_code: str | None = Field(
+        default=None,
+        max_length=64,
+        description="失败错误码",
+        examples=[None],
+    )
+    error_detail: str | None = Field(
+        default=None,
+        max_length=2000,
+        description="失败错误详情",
+        examples=[None],
+    )
+
+
+class OutboxEventOut(BaseModel):
+    """增量事件游标单条发件箱事件契约。"""
+
+    seq: int = Field(
+        ...,
+        ge=1,
+        description="全局单调递增事件序号",
+        examples=[1],
+    )
+    doc_uid: str = Field(
+        ...,
+        min_length=1,
+        max_length=36,
+        description="关联文档唯一标识",
+        examples=["0194b1a0-0000-7000-8000-000000000001"],
+    )
+    doc_version: int = Field(
+        ...,
+        ge=1,
+        description="关联文档版本号",
+        examples=[1],
+    )
+    build_uid: str | None = Field(
+        default=None,
+        max_length=36,
+        description="关联构建唯一标识",
+        examples=["0194b1a0-0000-7000-8000-000000000003"],
+    )
+    event_type: str = Field(
+        ...,
+        min_length=1,
+        max_length=32,
+        description="发件箱事件类型",
+        examples=["UPSERT_INDEX"],
+    )
+    payload: dict[str, Any] = Field(
+        default_factory=dict,
+        description="事件负载 JSON 字典",
+        examples=[
+            {
+                "chunk_count": 12,
+            },
+        ],
+    )
+    target_mask: int = Field(
+        ...,
+        ge=1,
+        description="目标消费位图掩码",
+        examples=[1],
+    )
+    done_mask: int = Field(
+        ...,
+        ge=0,
+        description="已完成目标位图掩码",
+        examples=[0],
+    )
+    retry_count: int = Field(
+        ...,
+        ge=0,
+        description="重试次数",
+        examples=[0],
+    )
+
+
+class OutboxEventListOut(BaseModel):
+    """增量拉取事件游标响应契约。"""
+
+    events: list[OutboxEventOut] = Field(
+        default_factory=list,
+        description="增量事件列表（按 seq 升序）",
+        examples=[[]],
+    )
+    next_seq: int = Field(
+        ...,
+        ge=0,
+        description="下一次增量拉取使用的游标序号",
+        examples=[1],
+    )
+    has_more: bool = Field(
+        default=False,
+        description="是否仍有更多未拉取事件",
+        examples=[False],
+    )

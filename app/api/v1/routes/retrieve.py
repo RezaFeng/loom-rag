@@ -1,0 +1,45 @@
+# -*- coding: utf-8 -*-
+# @Time    : 2026-12-24 17:32:00
+# @Author  : yangyuexiong
+# @File    : retrieve.py
+"""标准在线混合检索与白盒诊断路由。"""
+
+from typing import Annotated
+
+from fastapi import APIRouter, Depends
+from fastapi.responses import JSONResponse
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.api.deps import TenantScope, get_db_session, get_tenant_scope
+from app.core.response import api_response
+from app.schemas.common import ApiResponseOut
+from app.schemas.retrieval import RetrieveIn, RetrieveOut
+from app.services.retrieval_service import execute_retrieval
+
+router = APIRouter(tags=["知识检索"])
+
+
+@router.post(
+    "/retrieve",
+    response_model=ApiResponseOut[RetrieveOut],
+    summary="执行标准混合检索与双层引用打包",
+)
+async def retrieve_knowledge(
+    payload: RetrieveIn,
+    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> JSONResponse:
+    """执行知识库绑定检索流水线、PG 可见性门控、策略驱动修订置顶并返回双层引用。"""
+    result = await execute_retrieval(
+        db,
+        tenant_id=scope.tenant_id,
+        kb_id=scope.kb_id,
+        query=payload.query,
+        profile=payload.profile,
+        top_k=payload.top_k,
+        include_abolished=payload.include_abolished,
+        allow_historical=scope.allow_historical,
+        tag_filters=payload.tag_filters,
+        debug_trace=payload.debug_trace,
+    )
+    return api_response(data=result)

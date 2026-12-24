@@ -1,0 +1,202 @@
+# -*- coding: utf-8 -*-
+# @Time    : 2026-12-24 17:32:00
+# @Author  : yangyuexiong
+# @File    : documents.py
+"""文档双态入库、详情、DOM 目录树、切块分页、执行状态与增量事件路由。"""
+
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, Path, Query, Request
+from fastapi.responses import JSONResponse
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.api.deps import TenantScope, get_db_session, get_tenant_scope
+from app.core.config import BaseConfig, get_config
+from app.core.response import api_response
+from app.schemas.common import ApiResponseOut
+from app.schemas.document import (
+    DocumentChunkPageOut,
+    DocumentCreateIn,
+    DocumentDeleteOut,
+    DocumentDetailOut,
+    DocumentDomOut,
+    DocumentSubmitOut,
+    IngestRunOut,
+    OutboxEventListOut,
+)
+from app.services.document_service import (
+    delete_document,
+    get_document_detail,
+    get_document_dom,
+    get_ingest_run,
+    list_document_chunks,
+    list_outbox_events,
+    submit_document,
+)
+
+router = APIRouter(tags=["文档管理"])
+
+
+@router.post(
+    "/documents",
+    response_model=ApiResponseOut[DocumentSubmitOut],
+    summary="提交文档并执行预检与蓝绿构建",
+)
+async def create_document(
+    request: Request,
+    payload: DocumentCreateIn,
+    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    wait_timeout_ms: Annotated[
+        int,
+        Query(
+            ge=0,
+            le=60000,
+            description="同步等待超时毫秒数（0 表示直接异步受理返回 202）",
+        ),
+    ] = 8000,
+) -> JSONResponse:
+    """接收文档提交，执行同步预检、幂等短路、蓝绿版本切换并写入事务发件箱。"""
+    settings: BaseConfig = getattr(request.app.state, "settings", None) or get_config()
+    result = await submit_document(
+        db,
+        tenant_id=scope.tenant_id,
+        kb_id=scope.kb_id,
+        title=payload.title,
+        content=payload.content,
+        mime_type=payload.mime_type,
+        client_doc_id=payload.client_doc_id,
+        effective_date=payload.effective_date,
+        vision_policy=payload.vision_policy,
+        caller_tags=payload.caller_tags,
+        wait_timeout_ms=wait_timeout_ms,
+        settings=settings,
+    )
+    http_status = int(result.pop("http_status", 200))
+    return api_response(http_code=http_status, code=http_status, data=result)
+
+
+@router.get(
+    "/documents/{doc_uid}",
+    response_model=ApiResponseOut[DocumentDetailOut],
+    summary="查询单篇文档热状态详情",
+)
+async def read_document_detail(
+    doc_uid: Annotated[str, Path(min_length=1, max_length=36, description="文档全局唯一标识")],
+    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> JSONResponse:
+    """按租户与知识库隔离范围返回文档热状态与版本围栏信息。"""
+    detail = await get_document_detail(
+        db,
+        tenant_id=scope.tenant_id,
+        kb_id=scope.kb_id,
+        doc_uid=doc_uid,
+    )
+    return api_response(data=detail)
+
+
+@router.get(
+    "/documents/{doc_uid}/dom",
+    response_model=ApiResponseOut[DocumentDomOut],
+    summary="查询文档统一 DOM 目录树与解析告警",
+)
+async def read_document_dom(
+    doc_uid: Annotated[str, Path(min_length=1, max_length=36, description="文档全局唯一标识")],
+    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> JSONResponse:
+    """返回文档当前生效构建的统一 DOM 导航目录树、页级探针结果与告警列表。"""
+    dom_payload = await get_document_dom(
+        db,
+        tenant_id=scope.tenant_id,
+        kb_id=scope.kb_id,
+        doc_uid=doc_uid,
+    )
+    return api_response(data=dom_payload)
+
+
+@router.get(
+    "/documents/{doc_uid}/chunks",
+    response_model=ApiResponseOut[DocumentChunkPageOut],
+    summary="分页查询文档生效切块列表",
+)
+async def read_document_chunks(
+    doc_uid: Annotated[str, Path(min_length=1, max_length=36, description="文档全局唯一标识")],
+    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    page: Annotated[int, Query(ge=1, description="当前页码（从 1 开始）")] = 1,
+    size: Annotated[int, Query(ge=1, le=200, description="每页切块条数")] = 20,
+) -> JSONResponse:
+    """分页返回文档当前生效构建生成的检索切块明细。"""
+    page_data = await list_document_chunks(
+        db,
+        tenant_id=scope.tenant_id,
+        kb_id=scope.kb_id,
+        doc_uid=doc_uid,
+        page=page,
+        size=size,
+    )
+    return api_response(data=page_data)
+
+
+@router.delete(
+    "/documents/{doc_uid}",
+    response_model=ApiResponseOut[DocumentDeleteOut],
+    summary="逻辑删除文档并清理索引",
+)
+async def remove_document(
+    doc_uid: Annotated[str, Path(min_length=1, max_length=36, description="文档全局唯一标识")],
+    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> JSONResponse:
+    """将文档标记为已删除、清除索引切块并写入 DELETE_VERSION 事务发件箱。"""
+    result = await delete_document(
+        db,
+        tenant_id=scope.tenant_id,
+        kb_id=scope.kb_id,
+        doc_uid=doc_uid,
+    )
+    return api_response(data=result)
+
+
+@router.get(
+    "/runs/{run_uid}",
+    response_model=ApiResponseOut[IngestRunOut],
+    summary="查询单次文档入库执行记录",
+)
+async def read_ingest_run(
+    run_uid: Annotated[str, Path(min_length=1, max_length=36, description="入库执行唯一标识")],
+    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> JSONResponse:
+    """返回单次入库执行的状态、围栏代数、检查点快照及错误信息。"""
+    run_data = await get_ingest_run(
+        db,
+        tenant_id=scope.tenant_id,
+        kb_id=scope.kb_id,
+        run_uid=run_uid,
+    )
+    return api_response(data=run_data)
+
+
+@router.get(
+    "/events",
+    response_model=ApiResponseOut[OutboxEventListOut],
+    summary="按序号游标增量拉取发件箱事件",
+)
+async def pull_outbox_events(
+    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    after_seq: Annotated[int, Query(ge=0, description="上次已消费事件序号游标")] = 0,
+    limit: Annotated[int, Query(ge=1, le=200, description="单次拉取最大事件条数")] = 50,
+) -> JSONResponse:
+    """按严格递增序号游标拉取当前知识库的增量变更事件。"""
+    events_data = await list_outbox_events(
+        db,
+        tenant_id=scope.tenant_id,
+        kb_id=scope.kb_id,
+        after_seq=after_seq,
+        limit=limit,
+    )
+    return api_response(data=events_data)

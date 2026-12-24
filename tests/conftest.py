@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from app.core import config as config_module
 from app.db import session as db_session
 from app.models.base import Base
+from app.retrieval.index_backend import chunk_index_store
 
 
 @pytest.fixture
@@ -31,9 +32,11 @@ def isolated_db(tmp_path: Path) -> Iterator[Path]:
     old_engine = db_session.engine
     db_session.configure_engine(test_engine)
     config_module.get_config.cache_clear()
+    chunk_index_store.reset()
     try:
         yield db_file
     finally:
+        chunk_index_store.reset()
         asyncio.run(test_engine.dispose())
         db_session.configure_engine(old_engine)
         config_module.get_config.cache_clear()

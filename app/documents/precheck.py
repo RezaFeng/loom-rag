@@ -1,0 +1,302 @@
+# -*- coding: utf-8 -*-
+# @Time    : 2026-12-24 17:24:00
+# @Author  : yangyuexiong
+# @File    : precheck.py
+"""上传同步预检、CMap 乱码探针与标签规格差异否决器。"""
+
+import io
+import re
+import zipfile
+from typing import Any
+
+from app.core.custom_exception import CustomException
+
+_IMAGE_MIME_PREFIX = "image/"
+_ZIP_LIKE_MIMES: frozenset[str] = frozenset(
+    {
+        "application/zip",
+        "application/x-zip-compressed",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "application/ofd",
+    },
+)
+_IMAGE_SIGNATURES: tuple[bytes, ...] = (
+    b"\x89PNG\r\n\x1a\n",
+    b"\xff\xd8\xff",
+    b"GIF87a",
+    b"GIF89a",
+    b"II*\x00",
+    b"MM\x00*",
+)
+
+_PDF_BT_PATTERN = re.compile(rb"\bBT\b")
+_PDF_TEXT_OP_PATTERN = re.compile(rb"\b(?:Tj|TJ)\b")
+_SCAN_PAGE_MARKERS: tuple[bytes, ...] = (
+    b"---SCAN_PAGE---",
+    b"<!--SCAN_PAGE-->",
+    b"[SCAN_PAGE]",
+)
+_CID_PATTERN = re.compile(r"\(cid:\d+\)")
+
+_SPEC_UNIT_PATTERN = re.compile(
+    r"(?P<num>\d+(?:\.\d+)?)\s*(?P<unit>tb|gb|mb|kb|ms|s|mm|cm|m|kg|g|℃|°c|%|hz|ghz|mhz|w|kw|v|a|l|ml)",
+    re.IGNORECASE,
+)
+_VERSION_OR_UNIT_PATTERN = re.compile(
+    r"(?:#\s*(?P<hash_num>\d+)|(?P<num_hash>\d+)\s*#|(?<![A-Za-z0-9])v(?P<ver>\d+(?:\.\d+)*)(?![A-Za-z0-9]))",
+    re.IGNORECASE,
+)
+_ANTONYM_PAIRS: tuple[tuple[str, str], ...] = (
+    ("高", "低"),
+    ("内", "外"),
+    ("主", "备"),
+    ("正", "反"),
+    ("上", "下"),
+    ("进", "出"),
+    ("开", "合"),
+    ("送", "停"),
+    ("冷", "热"),
+)
+
+
+def _is_image_payload(raw_bytes: bytes, mime_type: str) -> bool:
+    """判断上传字节流是否为纯图片文件。"""
+    if mime_type.startswith(_IMAGE_MIME_PREFIX):
+        return True
+    return any(raw_bytes.startswith(sig) for sig in _IMAGE_SIGNATURES)
+
+
+def _is_zip_payload(raw_bytes: bytes, mime_type: str) -> bool:
+    """判断上传字节流是否为 ZIP/Office/OFD 容器格式。"""
+    return mime_type in _ZIP_LIKE_MIMES or raw_bytes.startswith(b"PK\x03\x04")
+
+
+def _validate_zip_container(raw_bytes: bytes) -> None:
+    """校验 ZIP 容器完整性并拦截路径穿越攻击。"""
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw_bytes)) as archive:
+            for member_name in archive.namelist():
+                normalized = member_name.replace("\\", "/")
+                parts = normalized.split("/")
+                if normalized.startswith("/") or ".." in parts:
+                    raise CustomException(
+                        status_code=422,
+                        detail=f"ERR_ZIP_SLIP: 检测到非法压缩包路径穿越条目 {member_name}",
+                        custom_code=42203,
+                    )
+    except zipfile.BadZipFile as exc:
+        raise CustomException(
+            status_code=422,
+            detail="ERR_BAD_ZIP: 压缩包或 Office/OFD 文件损坏，无法解压",
+            custom_code=42204,
+        ) from exc
+
+
+def _has_scan_marker(raw_bytes: bytes) -> bool:
+    """检查字节流中是否包含显式扫描页标记。"""
+    return any(marker in raw_bytes for marker in _SCAN_PAGE_MARKERS)
+
+
+def precheck_upload(
+    raw_bytes: bytes,
+    mime_type: str,
+    max_upload_bytes: int,
+    vision_providers: list[str],
+    vision_policy: str = "strict",
+) -> list[dict[str, Any]]:
+    """执行上传入口同步预检（空文件、超限、加密、纯扫描件、混合扫描页与压缩包安全）。
+
+    Args:
+        raw_bytes: 上传文件原始字节流。
+        mime_type: 文件 MIME 类型。
+        max_upload_bytes: 允许的最大文件字节数。
+        vision_providers: 当前可用的外部视觉解析提供方列表。
+        vision_policy: 混合扫描页策略（``strict`` 或 ``allow_partial``）。
+
+    Returns:
+        非阻断性告警列表（例如 ``allow_partial`` 策略下的扫描页跳过告警）。
+
+    Raises:
+        CustomException: 当文件为空、超限、加密、缺少视觉服务或存在 Zip Slip 时抛出。
+    """
+    if not raw_bytes:
+        raise CustomException(
+            status_code=400,
+            detail="上传文件不能为空",
+            custom_code=40030,
+        )
+
+    if len(raw_bytes) > max_upload_bytes:
+        raise CustomException(
+            status_code=413,
+            detail=f"上传文件大小 {len(raw_bytes)} 字节超出上限 {max_upload_bytes} 字节",
+            custom_code=41301,
+        )
+
+    normalized_mime = mime_type.lower().strip()
+    has_vision = len(vision_providers) > 0
+    warnings: list[dict[str, Any]] = []
+
+    if _is_image_payload(raw_bytes, normalized_mime):
+        if not has_vision:
+            raise CustomException(
+                status_code=422,
+                detail="ERR_NO_VISION_PROVIDER: 未配置可用视觉解析服务，无法解析纯图片文档",
+                custom_code=42201,
+            )
+        return warnings
+
+    is_pdf = normalized_mime == "application/pdf" or raw_bytes.startswith(b"%PDF-")
+    if is_pdf:
+        if b"/Encrypt" in raw_bytes:
+            raise CustomException(
+                status_code=422,
+                detail="ERR_ENCRYPTED_DOCUMENT: 检测到加密 PDF 文档，请先解除密码保护",
+                custom_code=42202,
+            )
+
+        has_text_ops = bool(_PDF_BT_PATTERN.search(raw_bytes) and _PDF_TEXT_OP_PATTERN.search(raw_bytes))
+        has_scan = _has_scan_marker(raw_bytes)
+
+        if not has_text_ops and not has_vision:
+            raise CustomException(
+                status_code=422,
+                detail="ERR_NO_VISION_PROVIDER: 检测到纯扫描 PDF 且未配置可用视觉解析服务",
+                custom_code=42201,
+            )
+
+        if has_text_ops and has_scan and not has_vision:
+            if vision_policy == "allow_partial":
+                warnings.append(
+                    {
+                        "code": "PARTIAL_VISION_SKIPPED",
+                        "message": "文档包含扫描页，已按 allow_partial 策略跳过扫描页并放行数字页",
+                    },
+                )
+            else:
+                raise CustomException(
+                    status_code=422,
+                    detail="ERR_PARTIAL_VISION_REQUIRED: 混合 PDF 包含扫描页，请配置视觉服务或显式指定 allow_partial",
+                    custom_code=42205,
+                )
+        return warnings
+
+    if _is_zip_payload(raw_bytes, normalized_mime):
+        _validate_zip_container(raw_bytes)
+        return warnings
+
+    if _has_scan_marker(raw_bytes) and not has_vision:
+        if vision_policy == "allow_partial":
+            warnings.append(
+                {
+                    "code": "PARTIAL_VISION_SKIPPED",
+                    "message": "文档包含扫描页标记，已按 allow_partial 策略跳过扫描页",
+                },
+            )
+        else:
+            raise CustomException(
+                status_code=422,
+                detail="ERR_PARTIAL_VISION_REQUIRED: 文档包含扫描页，请配置视觉服务或显式指定 allow_partial",
+                custom_code=42205,
+            )
+
+    return warnings
+
+
+def _is_gb2312_level1_char(ch: str) -> bool:
+    """判断单个汉字是否属于 GB2312 一级常用字（3,755 字）。"""
+    try:
+        encoded = ch.encode("gb2312")
+    except UnicodeEncodeError:
+        return False
+    if len(encoded) != 2:
+        return False
+    lead, trail = encoded[0], encoded[1]
+    if 0xB0 <= lead <= 0xD6:
+        return True
+    return lead == 0xD7 and trail <= 0xF9
+
+
+def probe_text_garbled(text: str) -> tuple[bool, float, float]:
+    """执行中文 CMap 乱码探针检测。
+
+    统计坏字符（``U+FFFD``、PUA 私用区 ``U+E000..U+F8FF`` 及 ``(cid:...)``）占比，
+    并对中文为主的文本计算 GB2312 一级常用字覆盖率。
+
+    Args:
+        text: 待检测的页面或段落文本。
+
+    Returns:
+        三元组 ``(is_garbled, bad_char_ratio, cjk_coverage)``。
+    """
+    stripped = re.sub(r"\s+", "", text)
+    if not stripped:
+        return False, 0.0, 1.0
+
+    cid_matches = _CID_PATTERN.findall(stripped)
+    cid_count = len(cid_matches)
+    without_cid = _CID_PATTERN.sub("", stripped)
+
+    bad_char_count = cid_count
+    cjk_count = 0
+    common_cjk_count = 0
+
+    for ch in without_cid:
+        code = ord(ch)
+        if ch == "\ufffd" or 0xE000 <= code <= 0xF8FF:
+            bad_char_count += 1
+        elif 0x4E00 <= code <= 0x9FFF:
+            cjk_count += 1
+            if _is_gb2312_level1_char(ch):
+                common_cjk_count += 1
+
+    total_units = len(without_cid) + cid_count
+    bad_char_ratio = round(bad_char_count / total_units, 4) if total_units > 0 else 0.0
+    cjk_coverage = round(common_cjk_count / cjk_count, 4) if cjk_count >= 6 else 1.0
+
+    is_garbled = bad_char_ratio >= 0.03 or (cjk_count >= 6 and cjk_coverage < 0.55)
+    return is_garbled, bad_char_ratio, cjk_coverage
+
+
+def spec_diff_veto(tag_a: str, tag_b: str) -> bool:
+    """硬件否决规格、编号、版本或反义修饰词冲突的标签归并。
+
+    当两个候选标签在数值量纲（如 ``16GB`` vs ``32GB``、``100ms`` vs ``500ms``）、
+    版本或序号（如 ``v1`` vs ``v2``、``#1`` vs ``#2``）或通用方向反义词对
+    （高/低、内/外、主/备、正/反、上/下、进/出）存在差异时，返回 ``True`` 强制拒绝合并。
+
+    Args:
+        tag_a: 候选标签 A。
+        tag_b: 候选标签 B。
+
+    Returns:
+        冲突需要否决合并时返回 ``True``，否则返回 ``False``。
+    """
+    specs_a = {(m.group("num"), m.group("unit").lower()) for m in _SPEC_UNIT_PATTERN.finditer(tag_a)}
+    specs_b = {(m.group("num"), m.group("unit").lower()) for m in _SPEC_UNIT_PATTERN.finditer(tag_b)}
+    if (specs_a or specs_b) and specs_a != specs_b:
+        return True
+
+    units_a = {(m.group("hash_num") or m.group("num_hash") or f"v{m.group('ver')}") for m in _VERSION_OR_UNIT_PATTERN.finditer(tag_a)}
+    units_b = {(m.group("hash_num") or m.group("num_hash") or f"v{m.group('ver')}") for m in _VERSION_OR_UNIT_PATTERN.finditer(tag_b)}
+    if (units_a or units_b) and units_a != units_b:
+        return True
+
+    for left, right in _ANTONYM_PAIRS:
+        a_has_left = left in tag_a and right not in tag_a
+        a_has_right = right in tag_a and left not in tag_a
+        b_has_left = left in tag_b and right not in tag_b
+        b_has_right = right in tag_b and left not in tag_b
+        if (a_has_left and b_has_right) or (a_has_right and b_has_left):
+            return True
+
+    return False
+
+
+__all__ = [
+    "precheck_upload",
+    "probe_text_garbled",
+    "spec_diff_veto",
+]

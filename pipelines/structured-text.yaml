@@ -1,0 +1,23 @@
+kind: ingest
+name: structured-text
+version: 1
+input: source_ref/v1
+nodes:
+  - id: decoded
+    op: text.decode@1.0.0
+    from: input
+  - id: tree
+    op: dom.assemble@1.0.0
+    from: decoded
+  - id: chunks
+    op: chunk.hybrid@1.0.0
+    from: tree
+    with:
+      target_tokens: 640
+      max_table_rows_per_chunk: 12
+  - id: bundle
+    op: index.prepare@1.0.0
+    from:
+      - tree
+      - chunks
+output: bundle

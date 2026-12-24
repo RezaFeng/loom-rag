@@ -1,0 +1,449 @@
+# -*- coding: utf-8 -*-
+# @Time    : 2026-12-24 17:27:00
+# @Author  : yangyuexiong
+# @File    : index_backend.py
+"""内存多租户混合检索引擎（BM25 + 稀疏向量余弦 + 精确锚点池）。"""
+
+import math
+import re
+import threading
+
+from app.pipelines.contracts import ChunkRecord, QueryPlan, RecallHit
+
+_STD_CODE_TOKEN_PATTERN = re.compile(
+    r"[A-Za-z]{2,8}(?:[/-][A-Za-z]{1,6})?\s*[-_]?\s*\d+(?:\.\d+)*(?:-\d{4})?",
+)
+_ASCII_TOKEN_PATTERN = re.compile(r"#?\d+(?:\.\d+)*[A-Za-z]*|[A-Za-z][A-Za-z0-9_./-]*")
+_CJK_RUN_PATTERN = re.compile(r"[\u4e00-\u9fff]+")
+
+
+def tokenize_text(text: str) -> list[str]:
+    """对中英文混合文本执行分词，保留文档系列编号并切分中文单字/二元组。
+
+    Args:
+        text: 待分词文本。
+
+    Returns:
+        小写标准化词元列表。
+    """
+    tokens: list[str] = []
+    for match in _STD_CODE_TOKEN_PATTERN.finditer(text):
+        normalized = re.sub(r"\s+", "_", match.group(0).strip()).lower()
+        tokens.append(normalized)
+    tokens.extend(match.group(0).lower() for match in _ASCII_TOKEN_PATTERN.finditer(text))
+    for match in _CJK_RUN_PATTERN.finditer(text):
+        run = match.group(0)
+        tokens.extend(run)
+        if len(run) >= 2:
+            tokens.extend(run[i : i + 2] for i in range(len(run) - 1))
+    return tokens
+
+
+def compute_sparse_vector(text: str) -> dict[str, float]:
+    """计算 L2 归一化的稀疏词频向量，用于离线语义召回与 DPP 相似度计算。
+
+    Args:
+        text: 待向量化文本。
+
+    Returns:
+        词元到归一化权重的稀疏向量字典。
+    """
+    counts: dict[str, float] = {}
+    for token in tokenize_text(text):
+        counts[token] = counts.get(token, 0.0) + 1.0
+    if not counts:
+        return {}
+    norm = math.sqrt(sum(val * val for val in counts.values()))
+    if norm <= 0.0:
+        return {}
+    return {token: round(val / norm, 6) for token, val in counts.items()}
+
+
+def _cosine_similarity(vec_a: dict[str, float], vec_b: dict[str, float]) -> float:
+    """计算两个已归一化稀疏向量的余弦相似度。"""
+    if not vec_a or not vec_b:
+        return 0.0
+    if len(vec_a) > len(vec_b):
+        vec_a, vec_b = vec_b, vec_a
+    score = 0.0
+    for token, weight in vec_a.items():
+        other = vec_b.get(token)
+        if other is not None:
+            score += weight * other
+    return score
+
+
+def _matches_tag_filters(chunk: ChunkRecord, tag_filters: list[str] | None) -> bool:
+    """判断切块标签是否满足调用方显式过滤条件。"""
+    if not tag_filters:
+        return True
+    chunk_tags_lower = {tag.lower() for tag in chunk.tag_facets}
+    for tag in tag_filters:
+        normalized = tag.lower().strip()
+        tail = normalized.split(":", 1)[-1]
+        if normalized in chunk_tags_lower or tail in chunk_tags_lower:
+            return True
+    return False
+
+
+class HybridChunkIndexStore:
+    """按 ``(tenant_id, kb_id)`` 严格隔离的混合检索引擎存储。"""
+
+    def __init__(self) -> None:
+        """初始化线程安全的多租户索引存储结构。"""
+        self._lock = threading.RLock()
+        self._buckets: dict[tuple[str, str], dict[str, ChunkRecord]] = {}
+
+    def upsert_build(
+        self,
+        tenant_id: str,
+        kb_id: str,
+        doc_uid: str,
+        build_uid: str,
+        chunks: list[ChunkRecord],
+    ) -> int:
+        """按文档构建批次幂等写入或替换切块记录。
+
+        Args:
+            tenant_id: 租户 ID。
+            kb_id: 知识库 ID。
+            doc_uid: 文档唯一标识。
+            build_uid: 本次构建唯一标识。
+            chunks: 待写入的切块列表。
+
+        Returns:
+            成功写入的切块数量。
+        """
+        bucket_key = (tenant_id, kb_id)
+        with self._lock:
+            bucket = self._buckets.setdefault(bucket_key, {})
+            stale_ids = [uid for uid, rec in bucket.items() if rec.doc_uid == doc_uid and rec.build_uid == build_uid]
+            for uid in stale_ids:
+                del bucket[uid]
+            for chunk in chunks:
+                bucket[chunk.chunk_uid] = chunk
+            return len(chunks)
+
+    def delete_document_builds(
+        self,
+        tenant_id: str,
+        kb_id: str,
+        doc_uid: str,
+        keep_build_uid: str | None = None,
+    ) -> int:
+        """删除指定文档的全部构建或保留生效构建后清理历史残余块。
+
+        Args:
+            tenant_id: 租户 ID。
+            kb_id: 知识库 ID。
+            doc_uid: 文档唯一标识。
+            keep_build_uid: 可选保留的生效构建 ID；为 ``None`` 时删除该文档全部块。
+
+        Returns:
+            实际删除的切块数量。
+        """
+        bucket_key = (tenant_id, kb_id)
+        with self._lock:
+            bucket = self._buckets.get(bucket_key)
+            if not bucket:
+                return 0
+            to_delete = [uid for uid, rec in bucket.items() if rec.doc_uid == doc_uid and (keep_build_uid is None or rec.build_uid != keep_build_uid)]
+            for uid in to_delete:
+                del bucket[uid]
+            return len(to_delete)
+
+    def list_doc_chunks(
+        self,
+        tenant_id: str,
+        kb_id: str,
+        doc_uid: str,
+        build_uid: str | None = None,
+    ) -> list[ChunkRecord]:
+        """按块序号升序列出指定文档的切块。
+
+        Args:
+            tenant_id: 租户 ID。
+            kb_id: 知识库 ID。
+            doc_uid: 文档唯一标识。
+            build_uid: 可选构建 ID 过滤。
+
+        Returns:
+            按 ``chunk_index`` 升序排列的切块列表。
+        """
+        bucket_key = (tenant_id, kb_id)
+        with self._lock:
+            bucket = self._buckets.get(bucket_key, {})
+            matched = [rec for rec in bucket.values() if rec.doc_uid == doc_uid and (build_uid is None or rec.build_uid == build_uid)]
+        return sorted(matched, key=lambda item: item.chunk_index)
+
+    def get_doc_chunks_by_node(
+        self,
+        tenant_id: str,
+        kb_id: str,
+        doc_uid: str,
+        node_id: str,
+        build_uid: str | None = None,
+    ) -> list[ChunkRecord]:
+        """按文档与 DOM 节点标识查询对应切块。
+
+        Args:
+            tenant_id: 租户 ID。
+            kb_id: 知识库 ID。
+            doc_uid: 文档唯一标识。
+            node_id: 目标 DOM 节点 ID。
+            build_uid: 可选构建 ID 过滤。
+
+        Returns:
+            按 ``chunk_index`` 升序排列的节点切块列表。
+        """
+        bucket_key = (tenant_id, kb_id)
+        with self._lock:
+            bucket = self._buckets.get(bucket_key, {})
+            matched = [
+                rec for rec in bucket.values() if rec.doc_uid == doc_uid and rec.node_id == node_id and (build_uid is None or rec.build_uid == build_uid)
+            ]
+        return sorted(matched, key=lambda item: item.chunk_index)
+
+    def search_bm25(
+        self,
+        tenant_id: str,
+        kb_id: str,
+        query_plan: QueryPlan,
+        limit: int = 60,
+        tag_filters: list[str] | None = None,
+    ) -> list[RecallHit]:
+        """执行多字段加权 Okapi BM25 词法召回（支持同义词扩展与历史碎词双轨兜底）。
+
+        Args:
+            tenant_id: 租户 ID。
+            kb_id: 知识库 ID。
+            query_plan: 查询解析计划。
+            limit: 返回候选上限。
+            tag_filters: 可选标签过滤条件。
+
+        Returns:
+            按相关性降序排列的 BM25 命中列表。
+        """
+        bucket_key = (tenant_id, kb_id)
+        with self._lock:
+            candidates = [rec for rec in self._buckets.get(bucket_key, {}).values() if _matches_tag_filters(rec, tag_filters)]
+        if not candidates or limit <= 0:
+            return []
+
+        base_terms = tokenize_text(query_plan.raw_query)
+        expanded_terms: list[str] = []
+        for term in query_plan.expanded_terms:
+            expanded_terms.extend(tokenize_text(term))
+        if not base_terms and not expanded_terms:
+            return []
+
+        term_weights: dict[str, float] = {}
+        for token in base_terms:
+            term_weights[token] = max(term_weights.get(token, 0.0), 1.0)
+        for token in expanded_terms:
+            term_weights[token] = max(term_weights.get(token, 0.0), 0.75)
+
+        doc_tokens_list: list[tuple[ChunkRecord, list[str], list[str], list[str]]] = []
+        doc_freq: dict[str, int] = {}
+        total_len = 0
+
+        for chunk in candidates:
+            title_toks = tokenize_text(chunk.doc_title)
+            heading_toks = tokenize_text(chunk.heading_path)
+            body_toks = tokenize_text(chunk.chunk_text)
+            doc_tokens_list.append((chunk, title_toks, heading_toks, body_toks))
+            total_len += max(len(body_toks), 1)
+            unique_terms = set(title_toks) | set(heading_toks) | set(body_toks)
+            for tok in unique_terms:
+                if tok in term_weights:
+                    doc_freq[tok] = doc_freq.get(tok, 0) + 1
+
+        num_docs = len(doc_tokens_list)
+        avg_dl = total_len / max(num_docs, 1)
+        k1 = 1.5
+        b = 0.75
+
+        scored: list[tuple[float, ChunkRecord]] = []
+        for chunk, title_toks, heading_toks, body_toks in doc_tokens_list:
+            tf_weighted: dict[str, float] = {}
+            for tok in title_toks:
+                tf_weighted[tok] = tf_weighted.get(tok, 0.0) + 3.0
+            for tok in heading_toks:
+                tf_weighted[tok] = tf_weighted.get(tok, 0.0) + 2.0
+            for tok in body_toks:
+                tf_weighted[tok] = tf_weighted.get(tok, 0.0) + 1.0
+
+            doc_len = max(len(body_toks), 1)
+            score = 0.0
+            for tok, q_weight in term_weights.items():
+                tf = tf_weighted.get(tok, 0.0)
+                if tf <= 0.0:
+                    continue
+                df = doc_freq.get(tok, 0)
+                idf = math.log(1.0 + (num_docs - df + 0.5) / (df + 0.5))
+                denom = tf + k1 * (1.0 - b + b * (doc_len / max(avg_dl, 1.0)))
+                score += q_weight * idf * (tf * (k1 + 1.0) / denom)
+
+            if query_plan.legacy_phrase_pairs:
+                lower_text = chunk.chunk_text.lower()
+                for part_a, part_b in query_plan.legacy_phrase_pairs:
+                    if part_a.lower() in lower_text and part_b.lower() in lower_text:
+                        score += 1.6
+
+            if score > 0.0:
+                scored.append((score, chunk))
+
+        scored.sort(key=lambda item: (-item[0], item[1].chunk_uid))
+        return [
+            RecallHit(
+                chunk=chunk,
+                score=round(score, 6),
+                channel="bm25",
+                rank=idx,
+                channel_scores={
+                    "bm25": round(score, 6),
+                },
+            )
+            for idx, (score, chunk) in enumerate(scored[:limit], start=1)
+        ]
+
+    def search_dense(
+        self,
+        tenant_id: str,
+        kb_id: str,
+        query_plan: QueryPlan,
+        limit: int = 60,
+        tag_filters: list[str] | None = None,
+    ) -> list[RecallHit]:
+        """基于归一化稀疏向量执行离线余弦相似度语义召回。
+
+        Args:
+            tenant_id: 租户 ID。
+            kb_id: 知识库 ID。
+            query_plan: 查询解析计划。
+            limit: 返回候选上限。
+            tag_filters: 可选标签过滤条件。
+
+        Returns:
+            按余弦相似度降序排列的语义命中列表。
+        """
+        bucket_key = (tenant_id, kb_id)
+        with self._lock:
+            candidates = [rec for rec in self._buckets.get(bucket_key, {}).values() if _matches_tag_filters(rec, tag_filters)]
+        if not candidates or limit <= 0:
+            return []
+
+        query_text = " ".join([query_plan.raw_query, *query_plan.expanded_terms]).strip()
+        query_vec = compute_sparse_vector(query_text)
+        if not query_vec:
+            return []
+
+        scored: list[tuple[float, ChunkRecord]] = []
+        for chunk in candidates:
+            chunk_vec = chunk.token_vector if chunk.token_vector else compute_sparse_vector(chunk.chunk_text)
+            sim = _cosine_similarity(query_vec, chunk_vec)
+            if sim > 0.0:
+                scored.append((sim, chunk))
+
+        scored.sort(key=lambda item: (-item[0], item[1].chunk_uid))
+        return [
+            RecallHit(
+                chunk=chunk,
+                score=round(score, 6),
+                channel="dense",
+                rank=idx,
+                channel_scores={
+                    "dense": round(score, 6),
+                },
+            )
+            for idx, (score, chunk) in enumerate(scored[:limit], start=1)
+        ]
+
+    def search_anchor(
+        self,
+        tenant_id: str,
+        kb_id: str,
+        query_plan: QueryPlan,
+        limit: int = 20,
+        tag_filters: list[str] | None = None,
+    ) -> list[RecallHit]:
+        """执行精确文号与条款号锚点召回，为精确命中块打上 ``protected=True`` 保送标记。
+
+        Args:
+            tenant_id: 租户 ID。
+            kb_id: 知识库 ID。
+            query_plan: 查询解析计划。
+            limit: 返回候选上限。
+            tag_filters: 可选标签过滤条件。
+
+        Returns:
+            精确锚点命中列表。
+        """
+        if query_plan.std_code is None and query_plan.clause_no is None:
+            return []
+
+        bucket_key = (tenant_id, kb_id)
+        with self._lock:
+            candidates = [rec for rec in self._buckets.get(bucket_key, {}).values() if _matches_tag_filters(rec, tag_filters)]
+        if not candidates or limit <= 0:
+            return []
+
+        target_std = query_plan.std_code.upper() if query_plan.std_code else None
+        target_clause = query_plan.clause_no
+
+        scored: list[tuple[float, bool, ChunkRecord]] = []
+        for chunk in candidates:
+            std_matched = False
+            if target_std is not None and chunk.std_code is not None:
+                std_matched = chunk.std_code.upper() == target_std
+            elif target_std is not None:
+                compact_std = target_std.replace("_", " ")
+                std_matched = target_std in chunk.chunk_text.upper() or compact_std in chunk.chunk_text.upper()
+
+            clause_matched = False
+            if target_clause is not None:
+                clause_matched = target_clause in chunk.heading_path or f"第{target_clause}条" in chunk.chunk_text or target_clause in chunk.chunk_text
+
+            year_matched = query_plan.year is not None and chunk.doc_year == query_plan.year
+
+            if target_std is not None and target_clause is not None:
+                if std_matched and clause_matched:
+                    score = 1.0 if year_matched or query_plan.year is None else 0.92
+                    scored.append((score, True, chunk))
+                elif std_matched:
+                    scored.append((0.75, False, chunk))
+            elif target_std is not None and std_matched:
+                score = 0.95 if year_matched or query_plan.year is None else 0.85
+                scored.append((score, True, chunk))
+            elif target_clause is not None and clause_matched:
+                scored.append((0.88, True, chunk))
+
+        scored.sort(key=lambda item: (-item[0], item[2].chunk_uid))
+        return [
+            RecallHit(
+                chunk=chunk,
+                score=round(score, 6),
+                channel="anchor",
+                rank=idx,
+                protected=is_protected,
+                channel_scores={
+                    "anchor": round(score, 6),
+                },
+            )
+            for idx, (score, is_protected, chunk) in enumerate(scored[:limit], start=1)
+        ]
+
+    def reset(self) -> None:
+        """清空全部内存索引数据（用于测试隔离）。"""
+        with self._lock:
+            self._buckets.clear()
+
+
+chunk_index_store = HybridChunkIndexStore()
+
+__all__ = [
+    "HybridChunkIndexStore",
+    "chunk_index_store",
+    "compute_sparse_vector",
+    "tokenize_text",
+]
