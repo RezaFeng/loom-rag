@@ -27,6 +27,8 @@ from app.documents.decoders import (
     decode_xlsb,
     detect_document_format,
     is_encrypted_ooxml_ole2,
+    probe_image_red_seal,
+    probe_image_skew_angle,
     sample_pdf_pages,
     validate_zip_archive_bounded,
 )
@@ -37,6 +39,7 @@ _IMAGE_FORMATS: frozenset[DocumentFormat] = frozenset(
         DocumentFormat.JPEG,
         DocumentFormat.TIFF,
         DocumentFormat.GIF,
+        DocumentFormat.WEBP,
     },
 )
 _OLE2_FORMATS: frozenset[DocumentFormat] = frozenset(
@@ -522,6 +525,8 @@ def spec_diff_veto(tag_a: str, tag_b: str) -> bool:
 
 __all__ = [
     "precheck_upload",
+    "probe_image_red_seal",
+    "probe_image_skew_angle",
     "probe_text_garbled",
     "spec_diff_veto",
 ]

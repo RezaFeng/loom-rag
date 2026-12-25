@@ -7,12 +7,15 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import struct
 import zlib
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
+
+import zstandard
 
 DOCPACK_SCHEMA_VERSION = "docpack/v1"
 DOCPACK_INDEX_ENTRY_NAME = "_index.json"
@@ -21,6 +24,10 @@ DOCPACK_EOCD_COMMENT_PREFIX = "LOOM_DOCPACK_IDX:"
 ZIP_METHOD_STORE = 0
 ZIP_METHOD_DEFLATE = 8
 ZIP_METHOD_ZSTD = 93
+
+DEFAULT_MAX_ZSTD_UNCOMPRESSED_BYTES = 128 * 1024 * 1024
+_ZSTD_STREAM_CHUNK_SIZE = 65536
+_ZSTD_DEFAULT_LEVEL = 3
 
 _ZIP_LOCAL_HEADER_SIG = b"PK\x03\x04"
 _ZIP_CENTRAL_HEADER_SIG = b"PK\x01\x02"
@@ -93,9 +100,52 @@ class RangeReadableStorage(Protocol):
         ...
 
 
+def zstd_compress(raw_bytes: bytes, *, level: int = _ZSTD_DEFAULT_LEVEL) -> bytes:
+    """使用原生 ``zstandard`` 以指定压缩级别压缩字节流（ZIP64 Codec 93）。"""
+    compressor = zstandard.ZstdCompressor(level=level)
+    return bytes(compressor.compress(raw_bytes))
+
+
+def zstd_decompress_bounded(
+    compressed_bytes: bytes,
+    *,
+    max_uncompressed_bytes: int = DEFAULT_MAX_ZSTD_UNCOMPRESSED_BYTES,
+) -> bytes:
+    """使用 ``zstandard`` 执行严格有界流式解压，阻断 Zstd 解压炸弹。"""
+    if max_uncompressed_bytes <= 0:
+        raise ValueError(f"max_uncompressed_bytes 必须大于 0: {max_uncompressed_bytes}")
+    if not compressed_bytes:
+        return b""
+
+    try:
+        frame_params = zstandard.get_frame_parameters(compressed_bytes)
+    except zstandard.ZstdError as exc:
+        raise ValueError(f"非法 Zstd 压缩帧头: {exc}") from exc
+
+    if frame_params.content_size != zstandard.CONTENTSIZE_UNKNOWN and frame_params.content_size > max_uncompressed_bytes:
+        raise ValueError(f"Zstd 解压声明体积 {frame_params.content_size} 字节超出上限 {max_uncompressed_bytes} 字节")
+
+    dctx = zstandard.ZstdDecompressor()
+    output = bytearray()
+    try:
+        with dctx.stream_reader(io.BytesIO(compressed_bytes), read_across_frames=True) as reader:
+            while True:
+                remaining = max_uncompressed_bytes - len(output)
+                chunk = reader.read(min(_ZSTD_STREAM_CHUNK_SIZE, remaining + 1))
+                if not chunk:
+                    break
+                output.extend(chunk)
+                if len(output) > max_uncompressed_bytes:
+                    raise ValueError(f"Zstd 流式解压体积超出上限 {max_uncompressed_bytes} 字节，疑似解压炸弹")
+    except zstandard.ZstdError as exc:
+        raise ValueError(f"Zstd 解压失败: {exc}") from exc
+
+    return bytes(output)
+
+
 @dataclass(frozen=True)
 class CompressionCodec:
-    """可插拔的归档条目压缩编解码器（如可选注册的 Zstd method 93）。"""
+    """可插拔的归档条目压缩编解码器（内置注册原生 Zstd method 93）。"""
 
     method_id: int
     name: str
@@ -103,7 +153,16 @@ class CompressionCodec:
     decompress: Callable[[bytes], bytes]
 
 
-_CUSTOM_CODECS: dict[int, CompressionCodec] = {}
+DEFAULT_ZSTD_CODEC = CompressionCodec(
+    method_id=ZIP_METHOD_ZSTD,
+    name="zstd",
+    compress=zstd_compress,
+    decompress=zstd_decompress_bounded,
+)
+
+_CUSTOM_CODECS: dict[int, CompressionCodec] = {
+    ZIP_METHOD_ZSTD: DEFAULT_ZSTD_CODEC,
+}
 
 
 def register_docpack_codec(codec: CompressionCodec) -> None:
@@ -270,19 +329,29 @@ def _select_compression(
     entry_name: str,
     raw_bytes: bytes,
     *,
-    prefer_zstd: bool = False,
+    preferred_compression: int = ZIP_METHOD_ZSTD,
 ) -> tuple[int, str, bytes]:
-    """按条目类型与体积执行自适应压缩选择（小载荷/预压缩媒体直存，文本/JSON 自适应压缩）。"""
+    """按条目类型与体积执行自适应压缩选择（元数据/小载荷/预压缩媒体直存，文本/JSON 默认 Zstd Codec 93）。"""
     lower = entry_name.lower()
     if lower in _ALWAYS_STORE_NAMES or len(raw_bytes) < _MIN_COMPRESS_BYTES or lower.endswith(_PRECOMPRESSED_EXTENSIONS):
         return ZIP_METHOD_STORE, "store", raw_bytes
 
-    if prefer_zstd:
+    if preferred_compression == ZIP_METHOD_STORE:
+        return ZIP_METHOD_STORE, "store", raw_bytes
+
+    if preferred_compression == ZIP_METHOD_ZSTD:
         zstd_codec = get_docpack_codec(ZIP_METHOD_ZSTD)
         if zstd_codec is not None:
             zstd_data = zstd_codec.compress(raw_bytes)
             if len(zstd_data) < len(raw_bytes):
                 return zstd_codec.method_id, zstd_codec.name, zstd_data
+            return ZIP_METHOD_STORE, "store", raw_bytes
+    elif preferred_compression not in (ZIP_METHOD_DEFLATE, ZIP_METHOD_STORE):
+        custom_codec = get_docpack_codec(preferred_compression)
+        if custom_codec is not None:
+            compressed = custom_codec.compress(raw_bytes)
+            if len(compressed) < len(raw_bytes):
+                return custom_codec.method_id, custom_codec.name, compressed
             return ZIP_METHOD_STORE, "store", raw_bytes
 
     deflated = _raw_deflate_compress(raw_bytes)
@@ -291,16 +360,35 @@ def _select_compression(
     return ZIP_METHOD_STORE, "store", raw_bytes
 
 
-def _decompress_entry_payload(method: int, compressed_bytes: bytes) -> bytes:
-    """按 ZIP 压缩方式解压单个条目载荷。"""
+def _decompress_entry_payload(
+    method: int,
+    compressed_bytes: bytes,
+    *,
+    max_uncompressed_bytes: int = DEFAULT_MAX_ZSTD_UNCOMPRESSED_BYTES,
+) -> bytes:
+    """按 ZIP 压缩方式有界解压单个条目载荷，防解压炸弹。"""
     if method == ZIP_METHOD_STORE:
+        if len(compressed_bytes) > max_uncompressed_bytes:
+            raise ValueError(f"DocPack STORE 条目体积 {len(compressed_bytes)} 超出上限 {max_uncompressed_bytes}")
         return compressed_bytes
     if method == ZIP_METHOD_DEFLATE:
-        return zlib.decompress(compressed_bytes, -zlib.MAX_WBITS)
+        decompressor = zlib.decompressobj(-zlib.MAX_WBITS)
+        out = decompressor.decompress(compressed_bytes, max_uncompressed_bytes + 1)
+        if len(out) > max_uncompressed_bytes or decompressor.unconsumed_tail:
+            raise ValueError(f"Deflate 解压体积超出上限 {max_uncompressed_bytes} 字节")
+        tail = decompressor.flush()
+        if len(out) + len(tail) > max_uncompressed_bytes:
+            raise ValueError(f"Deflate 解压体积超出上限 {max_uncompressed_bytes} 字节")
+        return out + tail
 
     codec = get_docpack_codec(method)
     if codec is not None:
-        return codec.decompress(compressed_bytes)
+        if codec is DEFAULT_ZSTD_CODEC:
+            return zstd_decompress_bounded(compressed_bytes, max_uncompressed_bytes=max_uncompressed_bytes)
+        decompressed = codec.decompress(compressed_bytes)
+        if len(decompressed) > max_uncompressed_bytes:
+            raise ValueError(f"DocPack 自定义编解码器 {codec.name} 解压体积超出上限 {max_uncompressed_bytes} 字节")
+        return decompressed
 
     raise ValueError(f"不支持的 DocPack 压缩方式: {method}")
 
@@ -431,11 +519,13 @@ def build_indexed_zip64_docpack(
     dom_payload: dict[str, Any],
     chunks_payload: list[dict[str, Any]],
     extra_entries: dict[str, bytes] | None = None,
-    prefer_zstd: bool = False,
+    preferred_compression: int = ZIP_METHOD_ZSTD,
+    prefer_zstd: bool | None = None,
 ) -> bytes:
     """构建显式标准 ZIP64 结构的 Indexed DocPack 归档字节流。
 
     每个条目均写入标准 ZIP64 Local Header 与 Central Directory 扩展字段，
+    默认对可压缩条目使用原生 Zstd Codec 93（同时兼容 DEFLATE 与 STORE），
     归档末尾以无压缩（``ZIP_STORED``）方式追加 ``_index.json`` 并在 EOCD 注释中写入
     ``LOOM_DOCPACK_IDX:<data_offset>:<length>:<sha256_16>`` 指针，支持单次尾部 Range 读取索引。
 
@@ -444,11 +534,18 @@ def build_indexed_zip64_docpack(
         dom_payload: 序列化后的 Unified DOM 字典。
         chunks_payload: 序列化后的文档切块列表。
         extra_entries: 可选附加条目字典（如 ``tables/{node_id}.html`` 或图片资产）。
-        prefer_zstd: 若已通过 ``register_docpack_codec`` 注册 Zstd（93）编解码器，是否优先使用 Zstd。
+        preferred_compression: 可压缩条目的首选 ZIP 压缩方式，默认 ``ZIP_METHOD_ZSTD`` (93)。
+        prefer_zstd: 向后兼容开关；显式传入 ``True``/``False`` 时覆盖 ``preferred_compression``。
 
     Returns:
-        可通过标准 ``zipfile.ZipFile`` 与 ``DocPackRangeReader`` 读取的 ZIP64 字节流。
+        可通过 ``DocPackRangeReader`` 按 Range 随机访问的标准 ZIP64 字节流。
     """
+    effective_compression = preferred_compression
+    if prefer_zstd is True:
+        effective_compression = ZIP_METHOD_ZSTD
+    elif prefer_zstd is False:
+        effective_compression = ZIP_METHOD_DEFLATE
+
     dom_bytes = json.dumps(dom_payload, ensure_ascii=False, indent=2).encode("utf-8")
     chunks_bytes = json.dumps(chunks_payload, ensure_ascii=False, indent=2).encode("utf-8")
 
@@ -504,7 +601,7 @@ def build_indexed_zip64_docpack(
         method, codec_name, compressed_bytes = _select_compression(
             entry_name,
             raw_bytes,
-            prefer_zstd=prefer_zstd,
+            preferred_compression=effective_compression,
         )
         crc_val = zlib.crc32(raw_bytes) & _ZIP_UINT32_MAX
         sha_val = hashlib.sha256(raw_bytes).hexdigest()
@@ -715,8 +812,10 @@ class DocPackRangeReader:
         key: str,
         entry_name: str,
         index: DocPackIndex | None = None,
+        *,
+        max_uncompressed_bytes: int = DEFAULT_MAX_ZSTD_UNCOMPRESSED_BYTES,
     ) -> bytes:
-        """按条目精确偏移单次 Range 读取、按需解压并校验 CRC32 与 SHA-256。
+        """按条目精确偏移单次 Range 读取、有界按需解压并校验 CRC32 与 SHA-256。
 
         Args:
             storage: 实现 ``RangeReadableStorage`` 协议的对象存储客户端。
@@ -724,13 +823,14 @@ class DocPackRangeReader:
             key: DocPack 对象键。
             entry_name: 目标条目名（如 ``manifest.json``、``dom.json``、``tables/t1.html``）。
             index: 可选已读取的 ``DocPackIndex``；传入时跳过索引读取直接单次切片。
+            max_uncompressed_bytes: 单条目允许的最大解压字节上限（解压炸弹防线）。
 
         Returns:
             解压并通过 CRC32 与 SHA-256 双重校验的原始条目字节流。
 
         Raises:
             KeyError: 当目标条目不存在于索引中时抛出。
-            ValueError: 当读取长度、压缩算法、CRC32 或 SHA-256 校验失败时抛出。
+            ValueError: 当读取长度、压缩算法、解压体积上限、CRC32 或 SHA-256 校验失败时抛出。
         """
         normalized_name = _normalize_entry_name(entry_name)
         active_index = index if index is not None else await DocPackRangeReader.read_index(storage, bucket, key)
@@ -752,6 +852,9 @@ class DocPackRangeReader:
         if meta is None:
             raise KeyError(f"DocPack 条目不存在: {entry_name}")
 
+        if meta.uncompressed_size > max_uncompressed_bytes:
+            raise ValueError(f"DocPack 条目 {normalized_name} 声明解压体积 {meta.uncompressed_size} 字节超出上限 {max_uncompressed_bytes} 字节")
+
         if meta.compressed_size == 0:
             compressed_bytes = b""
         else:
@@ -764,7 +867,11 @@ class DocPackRangeReader:
             if len(compressed_bytes) != meta.compressed_size:
                 raise ValueError(f"DocPack 条目 {normalized_name} Range 长度不匹配: 期望 {meta.compressed_size}，实际 {len(compressed_bytes)}")
 
-        raw_bytes = _decompress_entry_payload(meta.compression_method, compressed_bytes)
+        raw_bytes = _decompress_entry_payload(
+            meta.compression_method,
+            compressed_bytes,
+            max_uncompressed_bytes=max_uncompressed_bytes,
+        )
         if len(raw_bytes) != meta.uncompressed_size:
             raise ValueError(f"DocPack 条目 {normalized_name} 解压长度不匹配: 期望 {meta.uncompressed_size}，实际 {len(raw_bytes)}")
 
@@ -780,6 +887,8 @@ class DocPackRangeReader:
 
 
 __all__ = [
+    "DEFAULT_MAX_ZSTD_UNCOMPRESSED_BYTES",
+    "DEFAULT_ZSTD_CODEC",
     "DOCPACK_EOCD_COMMENT_PREFIX",
     "DOCPACK_INDEX_ENTRY_NAME",
     "DOCPACK_SCHEMA_VERSION",
@@ -795,4 +904,6 @@ __all__ = [
     "get_docpack_codec",
     "register_docpack_codec",
     "unregister_docpack_codec",
+    "zstd_compress",
+    "zstd_decompress_bounded",
 ]

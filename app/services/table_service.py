@@ -19,8 +19,11 @@ from app.core.custom_exception import CustomException
 from app.core.enums import DocumentLifecycleStatus
 from app.documents.table_store import (
     DEFAULT_MIN_STRUCTURED_TABLE_ROWS,
+    PARQUET_MAGIC,
     build_table_columnar_key,
     deserialize_columnar_table,
+    deserialize_parquet_arrow_table,
+    execute_arrow_table_query,
     execute_table_query,
     extract_structured_tables,
     serialize_columnar_table,
@@ -116,12 +119,12 @@ async def persist_structured_tables_for_build(
             table_uid=table_uid,
         )
         columnar_payload = table.to_columnar_payload(table_uid=table_uid)
-        compressed_blob = await asyncio.to_thread(serialize_columnar_table, columnar_payload)
+        parquet_blob = await asyncio.to_thread(serialize_columnar_table, columnar_payload)
         await storage.put_object(
             storage.bucket_parquet,
             object_key,
-            compressed_blob,
-            content_type="application/octet-stream",
+            parquet_blob,
+            content_type="application/vnd.apache.parquet",
             metadata={
                 "tenant_id": tenant_id,
                 "kb_id": kb_id,
@@ -316,8 +319,12 @@ async def query_structured_table(
         if owns_storage:
             await storage.close()
 
-    columnar_payload = await asyncio.to_thread(deserialize_columnar_table, blob)
-    query_result = await asyncio.to_thread(execute_table_query, columnar_payload, query_spec)
+    if blob[:4] == PARQUET_MAGIC:
+        arrow_table, table_meta = await asyncio.to_thread(deserialize_parquet_arrow_table, blob)
+        query_result = await asyncio.to_thread(execute_arrow_table_query, arrow_table, table_meta, query_spec)
+    else:
+        columnar_payload = await asyncio.to_thread(deserialize_columnar_table, blob)
+        query_result = await asyncio.to_thread(execute_table_query, columnar_payload, query_spec)
     return {
         "table_uid": table.table_uid,
         "doc_uid": table.doc_uid,

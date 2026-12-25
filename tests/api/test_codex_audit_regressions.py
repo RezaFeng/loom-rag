@@ -464,25 +464,29 @@ def test_finding_1_and_2_async_ingest_rustfs_and_zip64_docpack(
         assert run_after.status_code == 200
         assert run_after.json()["data"]["run_status"] == IngestRunStatus.SUCCEEDED.value
 
-        # Finding #2: 验证 Indexed ZIP64 DocPack 落盘并包含完整 manifest.json / dom.json / chunks.json
+        # Finding #2: 验证 Indexed ZIP64 DocPack 落盘并包含完整 manifest.json / dom.json / chunks.json（Zstd Codec 93）
         docpack_disk_path = isolated_rustfs_local_dir / "kb-docpack" / docpack_key
         assert docpack_disk_path.is_file()
         with zipfile.ZipFile(docpack_disk_path, "r") as zf:
             names = set(zf.namelist())
             assert {"manifest.json", "dom.json", "chunks.json"}.issubset(names)
             manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
-            dom_raw = zf.read("dom.json")
-            chunks_raw = zf.read("chunks.json")
-            dom_obj = json.loads(dom_raw.decode("utf-8"))
-            chunks_obj = json.loads(chunks_raw.decode("utf-8"))
 
-            assert manifest["schema_version"] == "docpack/v1"
-            assert manifest["doc_uid"] == doc_uid
-            assert manifest["files"]["dom.json"]["sha256"] == hashlib.sha256(dom_raw).hexdigest()
-            assert manifest["files"]["chunks.json"]["sha256"] == hashlib.sha256(chunks_raw).hexdigest()
-            assert dom_obj["doc_title"] == "async-ingest-guide.md"
-            assert len(chunks_obj) >= 1
-            assert any("ASYNC_RUSTFS_ZIP64_VERIFIED_991" in c["chunk_text"] for c in chunks_obj)
+        from app.documents.docpack import DocPackRangeReader
+
+        local_storage = RustFSClient(enabled=False, local_dir=isolated_rustfs_local_dir)
+        dom_raw = asyncio.run(DocPackRangeReader.read_entry(local_storage, "kb-docpack", docpack_key, "dom.json"))
+        chunks_raw = asyncio.run(DocPackRangeReader.read_entry(local_storage, "kb-docpack", docpack_key, "chunks.json"))
+        dom_obj = json.loads(dom_raw.decode("utf-8"))
+        chunks_obj = json.loads(chunks_raw.decode("utf-8"))
+
+        assert manifest["schema_version"] == "docpack/v1"
+        assert manifest["doc_uid"] == doc_uid
+        assert manifest["files"]["dom.json"]["sha256"] == hashlib.sha256(dom_raw).hexdigest()
+        assert manifest["files"]["chunks.json"]["sha256"] == hashlib.sha256(chunks_raw).hexdigest()
+        assert dom_obj["doc_title"] == "async-ingest-guide.md"
+        assert len(chunks_obj) >= 1
+        assert any("ASYNC_RUSTFS_ZIP64_VERIFIED_991" in c["chunk_text"] for c in chunks_obj)
 
         # 验证异步完成后文档可被检索命中
         ret_resp = client.post(

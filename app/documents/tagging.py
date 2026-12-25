@@ -6,7 +6,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import re
 from collections import OrderedDict
@@ -14,6 +13,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
+import xxhash
 from loguru import logger
 
 from app.core.enums import ContentLayer, QoSPriority
@@ -405,10 +405,10 @@ def normalize_h1_skeleton(headings: Sequence[str], *, fallback_title: str = "") 
 
 
 def compute_skeleton_template_hash(headings: Sequence[str], *, fallback_title: str = "") -> str:
-    """对规范化后的 H1 骨架计算确定性 SHA-256 十六进制模板哈希。"""
+    """对规范化后的 H1 骨架计算确定性 xxhash64 十六进制模板哈希。"""
     skeleton = normalize_h1_skeleton(headings, fallback_title=fallback_title)
-    payload = "\n".join(skeleton).encode("utf-8")
-    return hashlib.sha256(payload).hexdigest()
+    normalized = "\n".join(skeleton)
+    return str(xxhash.xxh64(normalized.encode("utf-8")).hexdigest())
 
 
 def tag_h1_sections(

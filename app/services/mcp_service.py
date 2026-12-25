@@ -12,6 +12,7 @@ import importlib
 import json
 import re
 import time
+from collections.abc import Mapping
 from datetime import date
 from typing import Any
 
@@ -24,6 +25,13 @@ from app.core.custom_exception import CustomException
 from app.core.enums import ContentLayer, DocReferenceStatus, DocRelationType, DocumentLifecycleStatus
 from app.documents.table_store import normalize_order_by_spec
 from app.documents.tagging import estimate_token_count
+from app.integrations.mcp_server import (
+    McpHttpResponse,
+    build_mcp_call_tool_result,
+    build_mcp_protocol_error,
+    create_loom_mcp_server,
+    handle_mcp_streamable_http_request,
+)
 from app.integrations.model_gateway import ModelGatewayClient
 from app.integrations.opensearch import OpenSearchGateway
 from app.integrations.storage import RustFSClient
@@ -1685,6 +1693,150 @@ def build_jsonrpc_error(
     }
 
 
+async def execute_mcp_tool_call(
+    db: AsyncSession,
+    *,
+    tool_name: str,
+    arguments: dict[str, Any],
+    tenant_id: str,
+    kb_id: str,
+    authorized_kb_ids: frozenset[str],
+    allow_historical: bool,
+    storage_client: RustFSClient | None = None,
+    opensearch_gateway: OpenSearchGateway | None = None,
+    model_gateway: ModelGatewayClient | None = None,
+    settings: BaseConfig | None = None,
+) -> dict[str, Any]:
+    """按工具名称校验入参并分发执行四大防爆 MCP 核心工具。"""
+    if tool_name == "kb_search":
+        parsed_search = McpSearchArgs.model_validate(arguments)
+        return await execute_mcp_search(
+            db,
+            tenant_id=tenant_id,
+            default_kb_id=kb_id,
+            authorized_kb_ids=authorized_kb_ids,
+            allow_historical=allow_historical,
+            args=parsed_search,
+            opensearch_gateway=opensearch_gateway,
+            model_gateway=model_gateway,
+            settings=settings,
+        )
+    if tool_name == "kb_inspect_doc":
+        parsed_inspect = McpInspectDocArgs.model_validate(arguments)
+        return await execute_mcp_inspect_doc(
+            db,
+            tenant_id=tenant_id,
+            default_kb_id=kb_id,
+            authorized_kb_ids=authorized_kb_ids,
+            allow_historical=allow_historical,
+            args=parsed_inspect,
+        )
+    if tool_name == "kb_read":
+        parsed_read = McpReadArgs.model_validate(arguments)
+        return await execute_mcp_read(
+            db,
+            tenant_id=tenant_id,
+            default_kb_id=kb_id,
+            authorized_kb_ids=authorized_kb_ids,
+            allow_historical=allow_historical,
+            args=parsed_read,
+            settings=settings,
+        )
+    if tool_name == "kb_query_table":
+        parsed_table = McpQueryTableArgs.model_validate(arguments)
+        return await execute_mcp_query_table(
+            db,
+            tenant_id=tenant_id,
+            default_kb_id=kb_id,
+            authorized_kb_ids=authorized_kb_ids,
+            args=parsed_table,
+            storage_client=storage_client,
+            settings=settings,
+        )
+    raise McpMethodNotFoundError(f"未知 MCP 工具: {tool_name}")
+
+
+async def handle_mcp_http_request(
+    db: AsyncSession,
+    *,
+    scope: Mapping[str, Any],
+    raw_body: bytes,
+    tenant_id: str,
+    kb_id: str,
+    authorized_kb_ids: frozenset[str],
+    allow_historical: bool,
+    storage_client: RustFSClient | None = None,
+    opensearch_gateway: OpenSearchGateway | None = None,
+    model_gateway: ModelGatewayClient | None = None,
+    settings: BaseConfig | None = None,
+) -> McpHttpResponse:
+    """基于官方 MCP Python SDK 无状态 Streamable HTTP 传输层处理单次 HTTP JSON-RPC 请求。"""
+
+    async def _tool_executor(name: str, arguments: dict[str, Any]) -> Any:
+        try:
+            structured = await execute_mcp_tool_call(
+                db,
+                tool_name=name,
+                arguments=arguments,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                authorized_kb_ids=authorized_kb_ids,
+                allow_historical=allow_historical,
+                storage_client=storage_client,
+                opensearch_gateway=opensearch_gateway,
+                model_gateway=model_gateway,
+                settings=settings,
+            )
+        except McpMethodNotFoundError as exc:
+            raise build_mcp_protocol_error(
+                JSONRPC_METHOD_NOT_FOUND,
+                exc.message,
+            ) from exc
+        except ValidationError as exc:
+            raise build_mcp_protocol_error(
+                JSONRPC_INVALID_PARAMS,
+                f"工具 {name} 入参校验失败",
+                data=exc.errors(),
+            ) from exc
+        except McpInvalidParamsError as exc:
+            raise build_mcp_protocol_error(
+                JSONRPC_INVALID_PARAMS,
+                exc.message,
+                data={
+                    "error_code": exc.error_code,
+                    **({"detail": exc.data} if exc.data is not None else {}),
+                },
+            ) from exc
+        except CustomException as exc:
+            return build_mcp_call_tool_result(
+                text=str(exc.detail),
+                structured_content={
+                    "error": str(exc.detail),
+                    "status_code": int(exc.status_code),
+                    "custom_code": int(exc.custom_code),
+                },
+                is_error=True,
+            )
+
+        return build_mcp_call_tool_result(
+            text=_render_tool_text(name, structured),
+            structured_content=structured,
+            is_error=False,
+        )
+
+    server = create_loom_mcp_server(
+        get_mcp_tool_descriptors(),
+        _tool_executor,
+        server_name=MCP_SERVER_NAME,
+        server_version=MCP_SERVER_VERSION,
+    )
+    return await handle_mcp_streamable_http_request(
+        server,
+        scope=scope,
+        raw_body=raw_body,
+    )
+
+
 async def dispatch_mcp_jsonrpc(
     db: AsyncSession,
     *,
@@ -1769,60 +1921,28 @@ async def dispatch_mcp_jsonrpc(
         tool_args = call_params.arguments
 
         try:
-            if tool_name == "kb_search":
-                parsed_search = McpSearchArgs.model_validate(tool_args)
-                structured = await execute_mcp_search(
-                    db,
-                    tenant_id=tenant_id,
-                    default_kb_id=kb_id,
-                    authorized_kb_ids=authorized_kb_ids,
-                    allow_historical=allow_historical,
-                    args=parsed_search,
-                    opensearch_gateway=opensearch_gateway,
-                    model_gateway=model_gateway,
-                    settings=settings,
-                )
-            elif tool_name == "kb_inspect_doc":
-                parsed_inspect = McpInspectDocArgs.model_validate(tool_args)
-                structured = await execute_mcp_inspect_doc(
-                    db,
-                    tenant_id=tenant_id,
-                    default_kb_id=kb_id,
-                    authorized_kb_ids=authorized_kb_ids,
-                    allow_historical=allow_historical,
-                    args=parsed_inspect,
-                )
-            elif tool_name == "kb_read":
-                parsed_read = McpReadArgs.model_validate(tool_args)
-                structured = await execute_mcp_read(
-                    db,
-                    tenant_id=tenant_id,
-                    default_kb_id=kb_id,
-                    authorized_kb_ids=authorized_kb_ids,
-                    allow_historical=allow_historical,
-                    args=parsed_read,
-                    settings=settings,
-                )
-            elif tool_name == "kb_query_table":
-                parsed_table = McpQueryTableArgs.model_validate(tool_args)
-                structured = await execute_mcp_query_table(
-                    db,
-                    tenant_id=tenant_id,
-                    default_kb_id=kb_id,
-                    authorized_kb_ids=authorized_kb_ids,
-                    args=parsed_table,
-                    storage_client=storage_client,
-                    settings=settings,
-                )
-            else:
-                return (
-                    200,
-                    build_jsonrpc_error(
-                        req_id,
-                        code=JSONRPC_METHOD_NOT_FOUND,
-                        message=f"未知 MCP 工具: {tool_name}",
-                    ),
-                )
+            structured = await execute_mcp_tool_call(
+                db,
+                tool_name=tool_name,
+                arguments=tool_args,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                authorized_kb_ids=authorized_kb_ids,
+                allow_historical=allow_historical,
+                storage_client=storage_client,
+                opensearch_gateway=opensearch_gateway,
+                model_gateway=model_gateway,
+                settings=settings,
+            )
+        except McpMethodNotFoundError as exc:
+            return (
+                200,
+                build_jsonrpc_error(
+                    req_id,
+                    code=JSONRPC_METHOD_NOT_FOUND,
+                    message=exc.message,
+                ),
+            )
         except ValidationError as exc:
             return (
                 200,
@@ -1896,6 +2016,7 @@ async def dispatch_mcp_jsonrpc(
 
 
 __all__ = [
+    "McpHttpResponse",
     "McpInvalidParamsError",
     "McpMethodNotFoundError",
     "build_jsonrpc_error",
@@ -1907,4 +2028,6 @@ __all__ = [
     "execute_mcp_query_table",
     "execute_mcp_read",
     "execute_mcp_search",
+    "execute_mcp_tool_call",
+    "handle_mcp_http_request",
 ]

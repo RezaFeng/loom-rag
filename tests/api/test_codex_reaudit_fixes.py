@@ -996,7 +996,7 @@ def test_indexed_zip64_docpack_and_range_random_access_api(isolated_db: Path) ->
         f"第{idx}条 归档批次编号 ARCHIVE-BATCH-{idx:03d} 必须校验 SHA-256 摘要并记录条目偏移量，"
         f"随机读取客户端需通过字节区间切片按需提取目标内容，避免产生整包下载带宽放大。"
         f"校验标记 REF-SEG-{idx:03d}-ALPHA-{idx * 17:04d}。\n"
-        for idx in range(1, 26)
+        for idx in range(1, 36)
     )
     sections.append(
         "## 1.26 归档压缩策略表\n\n"
@@ -1032,16 +1032,20 @@ def test_indexed_zip64_docpack_and_range_random_access_api(isolated_db: Path) ->
         assert b"PK\x06\x06" in raw_zip
         assert b"PK\x06\x07" in raw_zip
 
+        from app.documents.docpack import ZIP_METHOD_ZSTD, DocPackRangeReader
+
         with zipfile.ZipFile(io.BytesIO(raw_zip)) as zf:
-            assert zf.testzip() is None
             info_by_name = {info.filename: info for info in zf.infolist()}
             assert info_by_name["manifest.json"].compress_type == zipfile.ZIP_STORED
             assert info_by_name["_index.json"].compress_type == zipfile.ZIP_STORED
-            assert info_by_name["dom.json"].compress_type == zipfile.ZIP_DEFLATED
-            assert info_by_name["chunks.json"].compress_type == zipfile.ZIP_DEFLATED
+            assert info_by_name["dom.json"].compress_type == ZIP_METHOD_ZSTD
+            assert info_by_name["chunks.json"].compress_type == ZIP_METHOD_ZSTD
             table_html_names = [name for name in info_by_name if name.startswith("tables/") and name.endswith(".html")]
             assert len(table_html_names) == 1
-            expected_dom = json.loads(zf.read("dom.json").decode("utf-8"))
+
+        expected_dom = json.loads(
+            asyncio.run(DocPackRangeReader.read_entry(real_storage, real_storage.bucket_docpack, docpack_key, "dom.json")).decode("utf-8")
+        )
 
         # 用 Spy 包装 app.state.rustfs_client，验证 GET /v1/documents/{doc_uid}/docpack?entry=dom.json 全程零 get_object
         spy_storage = _SpyRustFSClient(real_storage)

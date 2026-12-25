@@ -8,20 +8,54 @@ dependencies = [
     "aiosqlite>=0.20,<1",
     "alembic>=1.15,<2",
     "asyncpg>=0.30,<1",
+    "beautifulsoup4>=4.12,<5",
     "boto3>=1.35,<2",
     "celery>=5.4,<6",
+    "docling>=2.15,<3",
+    "docling-core>=2.0,<3",
+    "duckdb>=1.1,<2",
     "fastapi>=0.115,<1",
+    "haystack-ai>=2.9,<3",
     "httpx>=0.28,<1",
     "loguru>=0.7,<1",
+    "lxml>=5.3,<6",
+    "markdown-it-py>=3.0,<5",
+    "mcp>=1.6,<2",
+    "olefile>=0.47,<1",
+    "openpyxl>=3.1,<4",
     "opensearch-py>=2.8,<4",
+    "opentelemetry-api>=1.28,<2",
+    "opentelemetry-sdk>=1.28,<2",
+    "pikepdf>=9.0,<11",
+    "pillow>=11.0,<12",
+    "polars>=1.15,<2",
+    "pyarrow>=18.0,<22",
     "pydantic>=2.10,<3",
     "pydantic-settings>=2.7,<3",
+    "pypdfium2>=4.30,<6",
+    "python-calamine>=0.3,<1",
+    "python-docx>=1.1,<2",
+    "python-pptx>=1.0,<2",
     "pytz>=2024.1",
+    "pyxlsb>=1.0.10,<2",
     "pyyaml>=6.0,<7",
     "redis>=5.0,<6",
     "sqlalchemy[asyncio]>=2.0.36,<3",
+    "sqlglot>=25.0,<30",
     "uvicorn>=0.34,<1",
+    "xlrd>=2.0,<3",
+    "xxhash>=3.5,<4",
+    "zstandard>=0.23,<1",
 ]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu" }]
+torchvision = [{ index = "pytorch-cpu" }]
 
 [dependency-groups]
 dev = [
@@ -256,9 +290,21 @@ forbidden_modules = [
 known_first_party = ["app"]
 extend_exclude = ["tests", "migrations", "docs", "scripts", "pipelines"]
 
+[tool.deptry.package_module_name_map]
+beautifulsoup4 = "bs4"
+docling-core = "docling_core"
+haystack-ai = "haystack"
+markdown-it-py = "markdown_it"
+opentelemetry-api = "opentelemetry"
+opentelemetry-sdk = "opentelemetry"
+pillow = "PIL"
+python-calamine = "python_calamine"
+python-docx = "docx"
+python-pptx = "pptx"
+
 [tool.deptry.per_rule_ignores]
 DEP002 = ["aiosqlite", "alembic", "asyncpg", "pyyaml", "uvicorn"]
-DEP003 = ["botocore", "kombu", "starlette"]
+DEP003 = ["anyio", "botocore", "kombu", "starlette"]
 
 [tool.mypy]
 python_version = "3.12"
@@ -281,8 +327,31 @@ warn_required_dynamic_aliases = true
 module = [
     "boto3.*",
     "botocore.*",
+    "bs4.*",
     "celery.*",
+    "docling.*",
+    "docling_core.*",
+    "docx.*",
+    "duckdb.*",
+    "haystack.*",
     "kombu.*",
+    "lxml.*",
+    "markdown_it.*",
+    "mcp.*",
+    "olefile.*",
+    "openpyxl.*",
     "opensearchpy.*",
+    "pikepdf.*",
+    "PIL.*",
+    "polars.*",
+    "pptx.*",
+    "pyarrow.*",
+    "pypdfium2.*",
+    "python_calamine.*",
+    "pyxlsb.*",
+    "sqlglot.*",
+    "xlrd.*",
+    "xxhash.*",
+    "zstandard.*",
 ]
 ignore_missing_imports = true

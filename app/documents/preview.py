@@ -2,7 +2,7 @@
 # @Time    : 2026-12-24 23:10:00
 # @Author  : yangyuexiong
 # @File    : preview.py
-"""文档单页预览渲染器（支持缓存 PNG、可插拔外部 CLI 光栅化及 100% 离线确定性 SVG 回退）。"""
+"""文档单页预览渲染器（支持缓存 PNG、进程内 PDFium 光栅化、可选 CLI 及 100% 离线确定性 SVG 回退）。"""
 
 from __future__ import annotations
 
@@ -16,6 +16,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from app.documents.decoders import render_pdf_page_png
 
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 _DEFAULT_SVG_WIDTH = 840
@@ -406,7 +408,22 @@ def render_page_preview(
             )
 
     normalized_mime = mime_type.lower().strip()
-    if enable_cli_renderer and raw_bytes and (normalized_mime == "application/pdf" or b"%PDF-" in raw_bytes[:1024]):
+    is_pdf = raw_bytes is not None and len(raw_bytes) > 0 and (normalized_mime == "application/pdf" or b"%PDF-" in raw_bytes[:1024])
+    if is_pdf and raw_bytes is not None:
+        try:
+            pdfium_png = render_pdf_page_png(raw_bytes, page_no, dpi=dpi)
+        except Exception:  # noqa: BLE001
+            pdfium_png = None
+        if is_valid_png(pdfium_png) and pdfium_png is not None:
+            return RenderedPagePreview(
+                content=pdfium_png,
+                media_type="image/png",
+                page_no=page_no,
+                renderer="pypdfium2",
+                etag=_compute_etag(pdfium_png),
+            )
+
+    if enable_cli_renderer and is_pdf and raw_bytes is not None:
         cli_result = render_pdf_page_via_cli(raw_bytes, page_no, dpi=dpi)
         if cli_result is not None:
             png_bytes, tool_name = cli_result

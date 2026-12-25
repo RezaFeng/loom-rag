@@ -855,7 +855,7 @@ def test_release_dry_run_preview_zero_mutation_and_diff(
 
 def test_adr_0001_native_dag_engine_document_present() -> None:
     """验证 ADR-0001 架构决策记录存在且涵盖全部核心选型依据。"""
-    adr_path = REPO_ROOT / "docs" / "ADR-0001-native-dag-engine.md"
+    adr_path = REPO_ROOT / "docs" / "ADR-0001-haystack-v2-runtime.md"
     assert adr_path.is_file()
     content = adr_path.read_text(encoding="utf-8")
     assert "Haystack 2.x" in content

@@ -6,9 +6,7 @@
 
 import asyncio
 import json
-import zipfile
 from datetime import datetime, timedelta, timezone
-from io import BytesIO
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -976,12 +974,15 @@ def test_live_ontology_assisted_retrieval_and_ingest_link_port(isolated_db: Path
             assert "ontology_metrics" in cp
             assert cp["ontology_metrics"].get("link", {}).get("linked_chunks", 0) >= 1
 
-            docpack_bytes = await storage.get_object(
+            from app.documents.docpack import DocPackRangeReader
+
+            chunks_raw = await DocPackRangeReader.read_entry(
+                storage,
                 storage.bucket_docpack,
                 str(cp["docpack_object_key"]),
+                "chunks.json",
             )
-            with zipfile.ZipFile(BytesIO(docpack_bytes), "r") as zf:
-                archived_chunks = json.loads(zf.read("chunks.json").decode("utf-8"))
+            archived_chunks = json.loads(chunks_raw.decode("utf-8"))
             assert len(archived_chunks) >= 1
             first_chunk = archived_chunks[0]
             assert "concept_uids" in first_chunk

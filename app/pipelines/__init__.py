@@ -17,6 +17,14 @@ from app.pipelines.contracts import (
     UnifiedDOM,
 )
 from app.pipelines.executor import execute_pipeline
+from app.pipelines.haystack_runtime import (
+    PIPELINE_INPUT_NODE_ID,
+    build_haystack_async_pipeline,
+    build_haystack_pipeline,
+    chunk_record_to_haystack_document,
+    create_haystack_operator_component,
+    haystack_document_to_chunk_record,
+)
 from app.pipelines.registry import OperatorRegistry, OperatorSpec, global_operator_registry
 from app.pipelines.templates import (
     DEFAULT_HYBRID_RETRIEVE_PIPELINE,
@@ -38,6 +46,7 @@ __all__ = [
     "DEFAULT_RELEASE_DEFINITION",
     "DEFAULT_TEXT_INGEST_PIPELINE",
     "INGEST_PIPELINE_TEMPLATES",
+    "PIPELINE_INPUT_NODE_ID",
     "RETRIEVE_PIPELINE_TEMPLATES",
     "ChunkRecord",
     "CompiledNode",
@@ -52,8 +61,13 @@ __all__ = [
     "RecallHit",
     "SourceRef",
     "UnifiedDOM",
+    "build_haystack_async_pipeline",
+    "build_haystack_pipeline",
+    "chunk_record_to_haystack_document",
     "compile_pipeline",
+    "create_haystack_operator_component",
     "execute_pipeline",
     "global_operator_registry",
+    "haystack_document_to_chunk_record",
     "resolve_pipeline_reference",
 ]

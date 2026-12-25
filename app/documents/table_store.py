@@ -2,19 +2,28 @@
 # @Time    : 2026-12-25 02:35:00
 # @Author  : yangyuexiong
 # @File    : table_store.py
-"""双轨结构化表格抽取、数值量纲剥离清洗、列存压缩序列化与只读查询 DSL 执行引擎。"""
+"""双轨结构化表格抽取、数值量纲剥离清洗、Apache Parquet（Polars+PyArrow）列存与 SQLGlot+DuckDB 只读沙箱引擎。"""
 
 from __future__ import annotations
 
 import difflib
+import io
 import json
 import math
 import re
 import zlib
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Any
+
+import duckdb
+import polars as pl
+import pyarrow as pa
+import pyarrow.parquet as pq
+import sqlglot
+from sqlglot import exp
 
 from app.core.custom_exception import CustomException
 from app.core.enums import ContentLayer
@@ -24,9 +33,17 @@ DEFAULT_MIN_STRUCTURED_TABLE_ROWS = 20
 MAX_QUERY_LIMIT = 50
 DEFAULT_QUERY_LIMIT = 20
 FUZZY_COLUMN_CUTOFF = 0.75
-COLUMNAR_FORMAT_VERSION = "columnar_json_zlib/v1"
+COLUMNAR_FORMAT_VERSION = "apache_parquet_zstd/v2"
+LEGACY_COLUMNAR_FORMAT_VERSION = "columnar_json_zlib/v1"
+PARQUET_MAGIC = b"PAR1"
+PARQUET_META_KEY = b"loom_table_meta"
+RAW_COLUMN_PREFIX = "__raw__"
+AUTHORIZED_TABLE_NAME = "authorized_table"
 DEFAULT_MAX_COMPRESSED_TABLE_BYTES = 16 * 1024 * 1024
 DEFAULT_MAX_UNCOMPRESSED_TABLE_BYTES = 64 * 1024 * 1024
+
+_TOTAL_GROUPS_ALIAS = "__loom_total_groups__"
+_TOTAL_FILTERED_ALIAS = "__loom_total_filtered__"
 
 SUPPORTED_FILTER_OPS: frozenset[str] = frozenset(
     {
@@ -50,6 +67,71 @@ SUPPORTED_AGG_FUNCS: frozenset[str] = frozenset(
     },
 )
 SUPPORTED_SORT_DIRECTIONS: frozenset[str] = frozenset({"asc", "desc"})
+
+_FORBIDDEN_SQL_NODES: tuple[type[exp.Expression], ...] = (
+    exp.DDL,
+    exp.DML,
+    exp.Insert,
+    exp.Update,
+    exp.Delete,
+    exp.Drop,
+    exp.Create,
+    exp.Copy,
+    exp.Command,
+    exp.Pragma,
+    exp.Attach,
+    exp.Set,
+    exp.Alter,
+    exp.Merge,
+    exp.TruncateTable,
+    exp.LoadData,
+    exp.Union,
+    exp.Intersect,
+    exp.Except,
+    exp.With,
+    exp.Subquery,
+    exp.ReadCSV,
+    exp.ReadParquet,
+)
+
+_FORBIDDEN_EXTERNAL_FUNCTIONS: frozenset[str] = frozenset(
+    {
+        "read_parquet",
+        "parquet_scan",
+        "parquet_metadata",
+        "parquet_schema",
+        "read_csv",
+        "read_csv_auto",
+        "csv_scan",
+        "read_json",
+        "read_json_auto",
+        "read_ndjson",
+        "read_ndjson_auto",
+        "json_scan",
+        "read_text",
+        "read_blob",
+        "glob",
+        "httpfs",
+        "sqlite_scan",
+        "sqlite_attach",
+        "postgres_scan",
+        "postgres_attach",
+        "mysql_scan",
+        "iceberg_scan",
+        "delta_scan",
+        "duckdb_settings",
+        "duckdb_extensions",
+        "duckdb_databases",
+        "duckdb_secrets",
+        "duckdb_tables",
+        "duckdb_views",
+        "current_setting",
+        "getenv",
+        "copy_database",
+        "export_database",
+        "import_database",
+    },
+)
 
 _NULL_TOKENS: frozenset[str] = frozenset(
     {
@@ -225,7 +307,7 @@ class ExtractedStructuredTable:
     raw_columns: dict[str, list[str]]
 
     def to_columnar_payload(self, *, table_uid: str) -> dict[str, Any]:
-        """构建待 zlib 压缩写入对象存储的列式 JSON 载荷。"""
+        """构建待编码写入 Apache Parquet 对象存储的列式载荷字典。"""
         return {
             "format": COLUMNAR_FORMAT_VERSION,
             "table_uid": table_uid,
@@ -246,7 +328,7 @@ def build_table_columnar_key(
     build_uid: str,
     table_uid: str,
 ) -> str:
-    """构造结构化表格列存压缩对象键 ``kb-parquet/{tenant_id}/{kb_id}/{build_uid}/{table_uid}.json.zlib``。"""
+    """构造结构化表格 Apache Parquet 对象键 ``{tenant_id}/{kb_id}/{build_uid}/{table_uid}.parquet``。"""
     parts = {
         "tenant_id": tenant_id.strip(),
         "kb_id": kb_id.strip(),
@@ -256,7 +338,7 @@ def build_table_columnar_key(
     for name, val in parts.items():
         if not val or "/" in val or "\\" in val or ".." in val or "\x00" in val:
             raise ValueError(f"非法的列存对象键参数 {name}: {val!r}")
-    return f"kb-parquet/{parts['tenant_id']}/{parts['kb_id']}/{parts['build_uid']}/{parts['table_uid']}.json.zlib"
+    return f"{parts['tenant_id']}/{parts['kb_id']}/{parts['build_uid']}/{parts['table_uid']}.parquet"
 
 
 def clean_numeric_cell(raw_text: str) -> CleanedCell:
@@ -551,18 +633,217 @@ def extract_structured_tables(
     return extracted
 
 
+def _infer_column_type_from_values(values: Sequence[Any]) -> str:
+    """在缺少显式 schema 列定义时，从列值列表安全推导逻辑类型。"""
+    non_null = [v for v in values if v is not None]
+    if not non_null:
+        return "string"
+    if all(isinstance(v, bool) for v in non_null):
+        return "boolean"
+    if all(isinstance(v, int) and not isinstance(v, bool) for v in non_null):
+        return "integer"
+    if all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in non_null):
+        return "float"
+    return "string"
+
+
+def _logical_type_to_polars_dtype(logical_type: str) -> pl.DataType:
+    """将逻辑列类型字符串映射为强类型 Polars DataType。"""
+    if logical_type == "integer":
+        return pl.Int64()
+    if logical_type == "float":
+        return pl.Float64()
+    if logical_type == "boolean":
+        return pl.Boolean()
+    return pl.String()
+
+
+def _arrow_type_to_logical_type(arrow_type: pa.DataType) -> str:
+    """将 PyArrow 字段类型反向映射为逻辑列类型。"""
+    if pa.types.is_boolean(arrow_type):
+        return "boolean"
+    if pa.types.is_integer(arrow_type):
+        return "integer"
+    if pa.types.is_floating(arrow_type) or pa.types.is_decimal(arrow_type):
+        return "float"
+    return "string"
+
+
+def _coerce_series_values(values: Sequence[Any], logical_type: str) -> list[Any]:
+    """按目标逻辑类型规范化列值序列，避免混合类型导致 Polars Series 构造异常。"""
+    if logical_type == "integer":
+        return [int(v) if v is not None else None for v in values]
+    if logical_type == "float":
+        return [float(v) if v is not None else None for v in values]
+    if logical_type == "boolean":
+        return [bool(v) if v is not None else None for v in values]
+    return [str(v) if v is not None else None for v in values]
+
+
+def _payload_to_arrow_table(payload: Mapping[str, Any]) -> tuple[pa.Table, dict[str, Any]]:
+    """使用 Polars 构造强类型列存 DataFrame 与伴随 ``__raw__`` 原始文本列，转换为附带元数据的 PyArrow Table。"""
+    raw_schema = payload.get("schema")
+    schema_obj: Mapping[str, Any] = raw_schema if isinstance(raw_schema, Mapping) else {}
+    raw_cols_candidate = schema_obj.get("columns")
+    raw_col_defs: Sequence[Any] = raw_cols_candidate if isinstance(raw_cols_candidate, Sequence) else []
+    raw_columns_obj = payload.get("columns")
+    columns_data: Mapping[str, Any] = raw_columns_obj if isinstance(raw_columns_obj, Mapping) else {}
+    raw_display_obj = payload.get("raw_columns")
+    raw_columns_data: Mapping[str, Any] = raw_display_obj if isinstance(raw_display_obj, Mapping) else {}
+
+    schema_types: dict[str, str] = {}
+    schema_units: dict[str, str | None] = {}
+    ordered_columns: list[str] = []
+    for col_def in raw_col_defs:
+        if not isinstance(col_def, Mapping) or "name" not in col_def:
+            continue
+        col_name = str(col_def["name"])
+        if col_name in columns_data and col_name not in ordered_columns:
+            ordered_columns.append(col_name)
+        schema_types[col_name] = str(col_def.get("type") or "string")
+        unit_val = col_def.get("unit")
+        schema_units[col_name] = str(unit_val) if isinstance(unit_val, str) and unit_val else None
+
+    for key in columns_data:
+        col_name = str(key)
+        if col_name not in ordered_columns:
+            ordered_columns.append(col_name)
+
+    if payload.get("row_count") is not None:
+        row_count = int(payload["row_count"])
+    elif ordered_columns:
+        row_count = len(columns_data[ordered_columns[0]])
+    else:
+        row_count = 0
+
+    existing_col_set = set(ordered_columns)
+    series_list: list[pl.Series] = []
+    column_types: dict[str, str] = {}
+    column_units: dict[str, str | None] = {}
+    raw_column_map: dict[str, str] = {}
+
+    for col_name in ordered_columns:
+        raw_vals_list = list(columns_data.get(col_name, []))
+        logical_type = schema_types.get(col_name) or _infer_column_type_from_values(raw_vals_list)
+        column_types[col_name] = logical_type
+        column_units[col_name] = schema_units.get(col_name)
+        coerced_vals = _coerce_series_values(raw_vals_list, logical_type)
+        series_list.append(pl.Series(name=col_name, values=coerced_vals, dtype=_logical_type_to_polars_dtype(logical_type)))
+
+        if col_name in raw_columns_data:
+            raw_display_vals = [str(v) for v in raw_columns_data[col_name]]
+            differs = len(raw_display_vals) != len(coerced_vals) or any(
+                raw_val != ("" if cleaned_val is None else str(cleaned_val)) for cleaned_val, raw_val in zip(coerced_vals, raw_display_vals, strict=True)
+            )
+            if differs:
+                candidate_raw_name = f"{RAW_COLUMN_PREFIX}{col_name}"
+                while candidate_raw_name in existing_col_set:
+                    candidate_raw_name = f"{RAW_COLUMN_PREFIX}{candidate_raw_name}"
+                existing_col_set.add(candidate_raw_name)
+                aligned_raws = list(raw_display_vals[: len(coerced_vals)])
+                if len(aligned_raws) < len(coerced_vals):
+                    aligned_raws.extend([""] * (len(coerced_vals) - len(aligned_raws)))
+                series_list.append(pl.Series(name=candidate_raw_name, values=aligned_raws, dtype=pl.String()))
+                raw_column_map[col_name] = candidate_raw_name
+
+    df = pl.DataFrame(series_list) if series_list else pl.DataFrame()
+    arrow_table: pa.Table = df.to_arrow()
+
+    loom_meta: dict[str, Any] = {
+        "format": COLUMNAR_FORMAT_VERSION,
+        "table_uid": payload.get("table_uid"),
+        "table_title": payload.get("table_title"),
+        "node_id": payload.get("node_id"),
+        "page_no": payload.get("page_no"),
+        "row_count": row_count,
+        "kv_context": dict(payload["kv_context"]) if isinstance(payload.get("kv_context"), Mapping) else None,
+        "schema": dict(schema_obj),
+        "column_names": ordered_columns,
+        "column_types": column_types,
+        "column_units": column_units,
+        "raw_column_names": list(raw_column_map.values()),
+        "raw_column_map": raw_column_map,
+    }
+    existing_metadata = dict(arrow_table.schema.metadata or {})
+    existing_metadata[PARQUET_META_KEY] = json.dumps(loom_meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    arrow_table = arrow_table.replace_schema_metadata(existing_metadata)
+    return arrow_table, loom_meta
+
+
 def serialize_columnar_table(payload: Mapping[str, Any]) -> bytes:
-    """将列式 JSON 载荷序列化并使用标准库 zlib 压缩为紧凑字节流。"""
-    raw_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    return zlib.compress(raw_json, level=6)
+    """将结构化表格列式载荷编码为标准 Zstd 压缩的 Apache Parquet（``PAR1``）字节流。
+
+    通过 ``Polars`` 构造强类型列与伴随 ``__raw__<col>`` 原始展示列，转换为 ``PyArrow`` 表并附加
+    ``b"loom_table_meta"`` 元数据后写出标准 ``.parquet`` 二进制流。
+    """
+    arrow_table, _loom_meta = _payload_to_arrow_table(payload)
+    buf = io.BytesIO()
+    pq.write_table(arrow_table, buf, compression="zstd")
+    return buf.getvalue()
 
 
-def deserialize_columnar_table(
+def _synthesize_meta_from_arrow(arrow_table: pa.Table) -> dict[str, Any]:
+    """当读取外部未附带 ``loom_table_meta`` 的标准 Parquet 文件时，按 Arrow Schema 推导表元数据。"""
+    logical_cols: list[str] = []
+    raw_col_map: dict[str, str] = {}
+    all_names = list(arrow_table.column_names)
+    for name in all_names:
+        if name.startswith(RAW_COLUMN_PREFIX):
+            target = name[len(RAW_COLUMN_PREFIX) :]
+            if target in all_names:
+                raw_col_map[target] = name
+                continue
+        logical_cols.append(name)
+
+    col_types: dict[str, str] = {}
+    col_units: dict[str, str | None] = {}
+    schema_cols: list[dict[str, Any]] = []
+    for name in logical_cols:
+        field = arrow_table.schema.field(name)
+        inferred = _arrow_type_to_logical_type(field.type)
+        col_types[name] = inferred
+        col_units[name] = None
+        schema_cols.append(
+            {
+                "name": name,
+                "original_name": name,
+                "type": inferred,
+                "unit": None,
+                "units": [],
+                "nullable": field.nullable,
+                "non_null_count": arrow_table.num_rows - int(arrow_table.column(name).null_count),
+                "sample_values": [],
+                "sample_raw_values": [],
+            },
+        )
+    return {
+        "format": COLUMNAR_FORMAT_VERSION,
+        "table_uid": None,
+        "table_title": None,
+        "node_id": None,
+        "page_no": None,
+        "row_count": int(arrow_table.num_rows),
+        "kv_context": None,
+        "schema": {
+            "format": COLUMNAR_FORMAT_VERSION,
+            "columns": schema_cols,
+            "column_names": logical_cols,
+            "unit_map": {},
+        },
+        "column_names": logical_cols,
+        "column_types": col_types,
+        "column_units": col_units,
+        "raw_column_names": list(raw_col_map.values()),
+        "raw_column_map": raw_col_map,
+    }
+
+
+def deserialize_parquet_arrow_table(
     blob: bytes,
     max_compressed_bytes: int = DEFAULT_MAX_COMPRESSED_TABLE_BYTES,
     max_uncompressed_bytes: int = DEFAULT_MAX_UNCOMPRESSED_TABLE_BYTES,
-) -> dict[str, Any]:
-    """有界解压并校验标准库 zlib 列式 JSON 表格载荷，防止压缩炸弹耗尽内存。"""
+) -> tuple[pa.Table, dict[str, Any]]:
+    """有界读取并校验 Apache Parquet 字节流，预检 Footer 元数据防止 Parquet 解压炸弹耗尽内存。"""
     max_compressed_limit = max(1, int(max_compressed_bytes))
     max_uncompressed_limit = max(1, int(max_uncompressed_bytes))
 
@@ -573,6 +854,142 @@ def deserialize_columnar_table(
             custom_code=41302,
         )
 
+    if len(blob) < 12 or blob[:4] != PARQUET_MAGIC or blob[-4:] != PARQUET_MAGIC:
+        raise CustomException(
+            status_code=500,
+            detail="结构化表格 Parquet 列存数据损坏，无法解析",
+            custom_code=50041,
+        )
+
+    try:
+        pf = pq.ParquetFile(io.BytesIO(blob))
+        file_meta = pf.metadata
+        num_rows = int(file_meta.num_rows)
+        if num_rows > max_uncompressed_limit:
+            raise CustomException(
+                status_code=413,
+                detail=f"结构化表格 Parquet 行数超出安全上限（{num_rows} > {max_uncompressed_limit}）",
+                custom_code=41302,
+            )
+
+        total_meta_uncompressed = 0
+        for rg_idx in range(file_meta.num_row_groups):
+            rg = file_meta.row_group(rg_idx)
+            rg_bytes = int(rg.total_byte_size)
+            col_bytes = sum(int(rg.column(c_idx).total_uncompressed_size) for c_idx in range(rg.num_columns))
+            total_meta_uncompressed += max(rg_bytes, col_bytes)
+
+        if total_meta_uncompressed > max_uncompressed_limit:
+            raise CustomException(
+                status_code=413,
+                detail=f"结构化表格 Parquet 解压体积超出安全上限（{total_meta_uncompressed} > {max_uncompressed_limit} 字节）",
+                custom_code=41302,
+            )
+
+        if file_meta.num_row_groups == 0:
+            arrow_table = pf.read()
+        else:
+            rg_tables: list[pa.Table] = []
+            accumulated_nbytes = 0
+            for rg_idx in range(file_meta.num_row_groups):
+                rg_table = pf.read_row_group(rg_idx)
+                accumulated_nbytes += int(rg_table.nbytes)
+                if accumulated_nbytes > max_uncompressed_limit:
+                    raise CustomException(
+                        status_code=413,
+                        detail=f"结构化表格 Parquet 展开体积超出安全上限（{accumulated_nbytes} > {max_uncompressed_limit} 字节）",
+                        custom_code=41302,
+                    )
+                rg_tables.append(rg_table)
+            arrow_table = rg_tables[0] if len(rg_tables) == 1 else pa.concat_tables(rg_tables)
+    except CustomException:
+        raise
+    except (pa.ArrowInvalid, pa.ArrowException, OSError, ValueError) as exc:
+        raise CustomException(
+            status_code=500,
+            detail="结构化表格 Parquet 列存数据损坏，无法解析",
+            custom_code=50041,
+        ) from exc
+
+    raw_schema_meta = arrow_table.schema.metadata or pf.schema_arrow.metadata or {}
+    meta_bytes = raw_schema_meta.get(PARQUET_META_KEY)
+    if meta_bytes is not None:
+        try:
+            loom_meta = json.loads(meta_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise CustomException(
+                status_code=500,
+                detail="结构化表格 Parquet 元数据载荷损坏",
+                custom_code=50042,
+            ) from exc
+        if not isinstance(loom_meta, dict) or not isinstance(loom_meta.get("schema"), dict):
+            raise CustomException(
+                status_code=500,
+                detail="结构化表格 Parquet 元数据格式不合法",
+                custom_code=50042,
+            )
+    else:
+        loom_meta = _synthesize_meta_from_arrow(arrow_table)
+
+    return arrow_table, loom_meta
+
+
+def deserialize_columnar_table(
+    blob: bytes,
+    max_compressed_bytes: int = DEFAULT_MAX_COMPRESSED_TABLE_BYTES,
+    max_uncompressed_bytes: int = DEFAULT_MAX_UNCOMPRESSED_TABLE_BYTES,
+) -> dict[str, Any]:
+    """有界解析 Apache Parquet（``PAR1``）列存字节流，并兼容旧版 ``.json.zlib`` 有界解压回退。"""
+    max_compressed_limit = max(1, int(max_compressed_bytes))
+    max_uncompressed_limit = max(1, int(max_uncompressed_bytes))
+
+    if len(blob) > max_compressed_limit:
+        raise CustomException(
+            status_code=413,
+            detail=f"结构化表格列存压缩数据超出安全上限（{len(blob)} > {max_compressed_limit} 字节）",
+            custom_code=41302,
+        )
+
+    if blob[:4] == PARQUET_MAGIC:
+        arrow_table, loom_meta = deserialize_parquet_arrow_table(
+            blob,
+            max_compressed_bytes=max_compressed_limit,
+            max_uncompressed_bytes=max_uncompressed_limit,
+        )
+        py_dict = arrow_table.to_pydict()
+        raw_col_map: dict[str, str] = dict(loom_meta.get("raw_column_map") or {})
+        raw_logical_cols = loom_meta.get("column_names")
+        if isinstance(raw_logical_cols, list):
+            logical_cols = [str(c) for c in raw_logical_cols]
+        else:
+            raw_set = set(raw_col_map.values())
+            logical_cols = [c for c in arrow_table.column_names if c not in raw_set]
+
+        columns: dict[str, list[Any]] = {col: list(py_dict.get(col, [])) for col in logical_cols}
+        raw_columns: dict[str, list[str]] = {}
+        for col in logical_cols:
+            raw_col_name = raw_col_map.get(col)
+            if raw_col_name and raw_col_name in py_dict:
+                raw_columns[col] = ["" if v is None else str(v) for v in py_dict[raw_col_name]]
+            else:
+                raw_columns[col] = ["" if v is None else str(v) for v in columns[col]]
+
+        meta_row_count = loom_meta.get("row_count")
+        resolved_row_count = int(meta_row_count) if meta_row_count is not None else int(arrow_table.num_rows)
+        return {
+            "format": str(loom_meta.get("format") or COLUMNAR_FORMAT_VERSION),
+            "table_uid": loom_meta.get("table_uid"),
+            "table_title": loom_meta.get("table_title"),
+            "node_id": loom_meta.get("node_id"),
+            "page_no": loom_meta.get("page_no"),
+            "row_count": resolved_row_count,
+            "kv_context": loom_meta.get("kv_context"),
+            "schema": dict(loom_meta.get("schema") or {}),
+            "columns": columns,
+            "raw_columns": raw_columns,
+        }
+
+    # 兼容历史遗留非 PAR1 的 .json.zlib 列存对象（保留严格有界解压防炸弹）。
     try:
         decompressor = zlib.decompressobj()
         raw = decompressor.decompress(blob, max_uncompressed_limit + 1)
@@ -753,16 +1170,187 @@ def _coerce_boolean_operand(value: Any, *, column: str) -> bool:
     )
 
 
-def _evaluate_filter_condition(
+def _round_stat(value: float) -> float:
+    """对数值统计结果执行 6 位有效小数规整，消除二进制浮点尾差。"""
+    return round(float(value), 6)
+
+
+def _normalize_duckdb_value(value: Any, *, logical_type: str | None = None, round_float: bool = False) -> Any:
+    """将 DuckDB 返回值规范化为标准 JSON 兼容 Python 标量。"""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, Decimal):
+        if logical_type == "integer":
+            return int(value)
+        return _round_stat(float(value)) if round_float else float(value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return None
+        return _round_stat(value) if round_float else value
+    if isinstance(value, int):
+        return int(value)
+    return value
+
+
+def validate_readonly_duckdb_sql(
+    sql: str,
+    allowed_columns: Collection[str],
     *,
-    cell_val: Any,
-    raw_val: str,
+    allowed_tables: Collection[str] = (AUTHORIZED_TABLE_NAME,),
+) -> exp.Select:
+    """使用 SQLGlot 解析并严格校验只读 DuckDB SELECT 语句 AST，拒绝一切 DDL/DML/外部 I/O 与越权列访问。"""
+    stripped = sql.strip()
+    if not stripped:
+        raise CustomException(status_code=400, detail="待校验 SQL 语句不能为空", custom_code=40047)
+
+    try:
+        parsed_statements = [stmt for stmt in sqlglot.parse(stripped, read="duckdb") if stmt is not None]
+    except sqlglot.errors.ParseError as exc:
+        raise CustomException(status_code=400, detail=f"SQLGlot 方言解析失败: {exc}", custom_code=40047) from exc
+
+    if len(parsed_statements) != 1:
+        raise CustomException(
+            status_code=400,
+            detail="安全门禁仅允许执行单条只读 SELECT 语句",
+            custom_code=40047,
+        )
+
+    try:
+        tree = sqlglot.parse_one(stripped, read="duckdb")
+    except sqlglot.errors.ParseError as exc:
+        raise CustomException(status_code=400, detail=f"SQLGlot 单语句解析失败: {exc}", custom_code=40047) from exc
+
+    if not isinstance(tree, exp.Select):
+        raise CustomException(
+            status_code=400,
+            detail=f"安全门禁仅允许只读 SELECT 语句，已拦截: {type(tree).__name__}",
+            custom_code=40047,
+        )
+
+    allowed_table_set = {str(tbl) for tbl in allowed_tables}
+    allowed_col_set = {str(col) for col in allowed_columns}
+
+    table_nodes: list[exp.Table] = []
+    for node in tree.walk():
+        if isinstance(node, _FORBIDDEN_SQL_NODES):
+            raise CustomException(
+                status_code=400,
+                detail=f"安全门禁已拦截禁止的 SQL 语句或表达式节点: {type(node).__name__}",
+                custom_code=40047,
+            )
+        if isinstance(node, exp.Anonymous):
+            fn_name = (node.name or node.sql_name() or "anonymous").lower()
+            raise CustomException(
+                status_code=400,
+                detail=f"安全门禁已拦截未授权函数或表函数调用: {fn_name}",
+                custom_code=40047,
+            )
+        if isinstance(node, exp.Func):
+            sql_fn = (node.sql_name() or "").lower()
+            node_fn = str(getattr(node, "name", "") or "").lower()
+            if sql_fn in _FORBIDDEN_EXTERNAL_FUNCTIONS or node_fn in _FORBIDDEN_EXTERNAL_FUNCTIONS or sql_fn.startswith("read_") or node_fn.startswith("read_"):
+                raise CustomException(
+                    status_code=400,
+                    detail=f"安全门禁已拦截外部 I/O 或系统探测函数: {sql_fn or node_fn}",
+                    custom_code=40047,
+                )
+        if isinstance(node, exp.Table):
+            table_nodes.append(node)
+            if not isinstance(node.this, exp.Identifier):
+                raise CustomException(
+                    status_code=400,
+                    detail="安全门禁已拦截非标识符表数据源或表函数",
+                    custom_code=40047,
+                )
+            if node.db or node.catalog:
+                raise CustomException(
+                    status_code=400,
+                    detail="安全门禁禁止跨库或跨 Schema 表访问",
+                    custom_code=40047,
+                )
+            if node.name not in allowed_table_set:
+                raise CustomException(
+                    status_code=400,
+                    detail=f"安全门禁已拦截未授权表访问: {node.name}",
+                    custom_code=40047,
+                )
+
+    if not table_nodes:
+        raise CustomException(
+            status_code=400,
+            detail="安全门禁要求只读查询必须显式访问已授权表对象",
+            custom_code=40047,
+        )
+
+    select_aliases: set[str] = {expr.alias for expr in tree.expressions if isinstance(expr, exp.Alias) and expr.alias}
+    sorted_allowed_cols = sorted(allowed_col_set)
+
+    for col_node in tree.find_all(exp.Column):
+        if col_node.table and col_node.table not in allowed_table_set:
+            raise CustomException(
+                status_code=400,
+                detail=f"安全门禁已拦截未授权表限定符: {col_node.table}",
+                custom_code=40047,
+            )
+        col_name = col_node.name
+        in_order_by = col_node.find_ancestor(exp.Order) is not None
+        effective_allowed = (allowed_col_set | select_aliases) if in_order_by else allowed_col_set
+        if col_name not in effective_allowed:
+            suggestions = difflib.get_close_matches(col_name, sorted_allowed_cols, n=3, cutoff=FUZZY_COLUMN_CUTOFF)
+            available_str = ", ".join(sorted_allowed_cols)
+            if suggestions:
+                detail = f"未知列名 '{col_name}'，您是否想查询: {', '.join(suggestions)}（可用列: {available_str}）"
+            else:
+                detail = f"未知列名 '{col_name}'（可用列: {available_str}）"
+            raise CustomException(
+                status_code=400,
+                detail=detail,
+                custom_code=40041,
+                data={
+                    "unknown_column": col_name,
+                    "suggestions": suggestions,
+                    "available_columns": sorted_allowed_cols,
+                },
+            )
+
+    return tree
+
+
+def create_locked_duckdb_sandbox(
+    arrow_table: pa.Table,
+    *,
+    table_name: str = AUTHORIZED_TABLE_NAME,
+) -> duckdb.DuckDBPyConnection:
+    """创建并锁定内存只读 DuckDB 沙箱，注册已授权 Arrow 表后立即关闭外部访问、扩展加载并锁定配置。"""
+    conn = duckdb.connect(":memory:")
+    try:
+        conn.register(table_name, arrow_table)
+        conn.execute("SET enable_external_access = false")
+        conn.execute("SET autoinstall_known_extensions = false")
+        conn.execute("SET autoload_known_extensions = false")
+        conn.execute("SET memory_limit = '256MB'")
+        conn.execute("SET threads = 2")
+        conn.execute("SET lock_configuration = true")
+    except Exception:
+        conn.close()
+        raise
+    return conn
+
+
+def _compile_filter_expression(
+    *,
     col_name: str,
     col_type: str,
     op: str,
     target_value: Any,
-) -> bool:
-    """对单行单元格执行类型感知的只读 DSL 过滤求值。"""
+    raw_column_map: Mapping[str, str],
+    params: list[Any],
+) -> exp.Expression:
+    """将单条过滤条件编译为参数化 SQLGlot AST 布尔表达式（绝不将用户值拼接进 SQL 字符串）。"""
+    col_expr = exp.column(col_name, quoted=True)
+
     if op == "in":
         if not isinstance(target_value, (list, tuple, set)):
             raise CustomException(
@@ -770,192 +1358,182 @@ def _evaluate_filter_condition(
                 detail=f"操作符 'in' 要求 value 为数组列表（列: {col_name}）",
                 custom_code=40044,
             )
-        if cell_val is None:
-            return any(item is None for item in target_value)
+        has_null = any(item is None for item in target_value)
+        non_null_raw = [item for item in target_value if item is not None]
         if col_type in {"integer", "float"}:
-            numeric_targets = [_coerce_numeric_operand(item, column=col_name) for item in target_value if item is not None]
-            return float(cell_val) in numeric_targets
-        if col_type == "boolean":
-            bool_targets = [_coerce_boolean_operand(item, column=col_name) for item in target_value if item is not None]
-            return bool(cell_val) in bool_targets
-        str_targets = {str(item) for item in target_value if item is not None}
-        return str(cell_val) in str_targets
+            coerced_items: list[Any] = [_coerce_numeric_operand(item, column=col_name) for item in non_null_raw]
+        elif col_type == "boolean":
+            coerced_items = [_coerce_boolean_operand(item, column=col_name) for item in non_null_raw]
+        else:
+            coerced_items = [str(item) for item in non_null_raw]
+
+        if not coerced_items and not has_null:
+            return exp.Boolean(this=False)
+        if not coerced_items and has_null:
+            return exp.Is(this=col_expr, expression=exp.Null())
+
+        placeholders = [exp.Placeholder() for _ in coerced_items]
+        params.extend(coerced_items)
+        in_expr: exp.Expression = exp.In(this=col_expr, expressions=placeholders)
+        if has_null:
+            return exp.Paren(this=exp.Or(this=in_expr, expression=exp.Is(this=col_expr, expression=exp.Null())))
+        return in_expr
 
     if op == "contains":
         if target_value is None:
-            return False
-        needle = str(target_value).lower()
-        haystack = raw_val.lower() if col_type in {"integer", "float"} else ("" if cell_val is None else str(cell_val).lower())
-        return needle in haystack
-
-    if cell_val is None:
-        if op == "eq":
-            return target_value is None
-        if op == "ne":
-            return target_value is not None
-        return False
+            return exp.Boolean(this=False)
+        raw_col_name = raw_column_map.get(col_name)
+        target_col_expr = exp.column(raw_col_name, quoted=True) if (col_type in {"integer", "float"} and raw_col_name) else col_expr
+        haystack_expr = exp.Lower(
+            this=exp.Coalesce(
+                this=exp.Cast(this=target_col_expr, to=exp.DataType.build("VARCHAR")),
+                expressions=[exp.Literal.string("")],
+            ),
+        )
+        params.append(str(target_value))
+        return exp.Contains(this=haystack_expr, expression=exp.Lower(this=exp.Placeholder()))
 
     if target_value is None:
-        return op == "ne"
+        if op == "eq":
+            return exp.Is(this=col_expr, expression=exp.Null())
+        if op == "ne":
+            return exp.Not(this=exp.Is(this=col_expr, expression=exp.Null()))
+        return exp.Boolean(this=False)
 
     if col_type in {"integer", "float"}:
-        lhs = float(cell_val)
-        rhs = _coerce_numeric_operand(target_value, column=col_name)
-        if op == "eq":
-            return lhs == rhs
-        if op == "ne":
-            return lhs != rhs
-        if op == "gt":
-            return lhs > rhs
-        if op == "gte":
-            return lhs >= rhs
-        if op == "lt":
-            return lhs < rhs
-        if op == "lte":
-            return lhs <= rhs
-        return False
+        bound_val: Any = _coerce_numeric_operand(target_value, column=col_name)
+    elif col_type == "boolean":
+        if op not in {"eq", "ne"}:
+            raise CustomException(
+                status_code=400,
+                detail=f"布尔列 '{col_name}' 不支持大小比较操作符 '{op}'",
+                custom_code=40044,
+            )
+        bound_val = _coerce_boolean_operand(target_value, column=col_name)
+    else:
+        bound_val = str(target_value)
 
-    if col_type == "boolean":
-        lhs_b = bool(cell_val)
-        rhs_b = _coerce_boolean_operand(target_value, column=col_name)
-        if op == "eq":
-            return lhs_b == rhs_b
-        if op == "ne":
-            return lhs_b != rhs_b
-        raise CustomException(
-            status_code=400,
-            detail=f"布尔列 '{col_name}' 不支持大小比较操作符 '{op}'",
-            custom_code=40044,
+    params.append(bound_val)
+    placeholder = exp.Placeholder()
+    if op == "eq":
+        return exp.EQ(this=col_expr, expression=placeholder)
+    if op == "ne":
+        return exp.Paren(
+            this=exp.Or(
+                this=exp.Is(this=col_expr, expression=exp.Null()),
+                expression=exp.NEQ(this=col_expr, expression=placeholder),
+            ),
+        )
+    if op == "gt":
+        return exp.GT(this=col_expr, expression=placeholder)
+    if op == "gte":
+        return exp.GTE(this=col_expr, expression=placeholder)
+    if op == "lt":
+        return exp.LT(this=col_expr, expression=placeholder)
+    if op == "lte":
+        return exp.LTE(this=col_expr, expression=placeholder)
+    return exp.Boolean(this=False)
+
+
+def _compile_where_clause(
+    resolved_filters: Sequence[tuple[str, str, Any]],
+    *,
+    column_types: Mapping[str, str],
+    raw_column_map: Mapping[str, str],
+) -> tuple[exp.Expression | None, list[Any]]:
+    """将全部过滤条件合取编译为单一 SQLGlot WHERE 表达式与参数绑定列表。"""
+    params: list[Any] = []
+    combined: exp.Expression | None = None
+    for col_name, op, target_val in resolved_filters:
+        cond = _compile_filter_expression(
+            col_name=col_name,
+            col_type=column_types.get(col_name, "string"),
+            op=op,
+            target_value=target_val,
+            raw_column_map=raw_column_map,
+            params=params,
+        )
+        combined = cond if combined is None else exp.And(this=combined, expression=cond)
+    return combined, params
+
+
+def _build_summary_stats_sql(
+    *,
+    numeric_columns: Sequence[str],
+    where_expr: exp.Expression | None,
+) -> str:
+    """使用 SQLGlot AST 构建在 DuckDB 内一步完成全量过滤集数值列 summary_stats 的只读 SELECT SQL。"""
+    projections: list[exp.Expression] = [
+        exp.Alias(this=exp.Count(this=exp.Star()), alias=exp.to_identifier(_TOTAL_FILTERED_ALIAS, quoted=True)),
+    ]
+    for idx, col_name in enumerate(numeric_columns):
+        col_expr = exp.column(col_name, quoted=True)
+        projections.extend(
+            [
+                exp.Alias(this=exp.Count(this=col_expr), alias=exp.to_identifier(f"__cnt_{idx}", quoted=True)),
+                exp.Alias(this=exp.Min(this=col_expr), alias=exp.to_identifier(f"__min_{idx}", quoted=True)),
+                exp.Alias(this=exp.Max(this=col_expr), alias=exp.to_identifier(f"__max_{idx}", quoted=True)),
+                exp.Alias(this=exp.Sum(this=col_expr), alias=exp.to_identifier(f"__sum_{idx}", quoted=True)),
+                exp.Alias(this=exp.Avg(this=col_expr), alias=exp.to_identifier(f"__avg_{idx}", quoted=True)),
+            ],
         )
 
-    lhs_s = str(cell_val)
-    rhs_s = str(target_value)
-    if op == "eq":
-        return lhs_s == rhs_s
-    if op == "ne":
-        return lhs_s != rhs_s
-    if op == "gt":
-        return lhs_s > rhs_s
-    if op == "gte":
-        return lhs_s >= rhs_s
-    if op == "lt":
-        return lhs_s < rhs_s
-    if op == "lte":
-        return lhs_s <= rhs_s
-    return False
+    stmt = exp.select(*projections).from_(exp.table_(AUTHORIZED_TABLE_NAME, quoted=True))
+    if where_expr is not None:
+        stmt = stmt.where(where_expr.copy())
+    return stmt.sql(dialect="duckdb")
 
 
-def _round_stat(value: float) -> float:
-    """对数值统计结果执行 6 位有效小数规整，消除二进制浮点尾差。"""
-    return round(float(value), 6)
-
-
-def _compute_numeric_summary_columns(
-    *,
-    filtered_indices: Sequence[int],
-    columns_data: Mapping[str, Sequence[Any]],
-    column_types: Mapping[str, str],
-    column_units: Mapping[str, str | None],
-    ordered_columns: Sequence[str],
-) -> dict[str, dict[str, Any]]:
-    """在应用 limit 截断之前，对全量过滤命中行计算所有数值列的统计摘要。"""
-    stats_by_col: dict[str, dict[str, Any]] = {}
-    for col_name in ordered_columns:
-        if column_types.get(col_name) not in {"integer", "float"}:
-            continue
-        col_values = columns_data.get(col_name, ())
-        nums = [float(col_values[idx]) for idx in filtered_indices if idx < len(col_values) and col_values[idx] is not None]
-        if nums:
-            total = sum(nums)
-            stats_by_col[col_name] = {
-                "count": len(nums),
-                "min": _round_stat(min(nums)),
-                "max": _round_stat(max(nums)),
-                "sum": _round_stat(total),
-                "avg": _round_stat(total / len(nums)),
-                "unit": column_units.get(col_name),
-            }
-        else:
-            stats_by_col[col_name] = {
-                "count": 0,
-                "min": None,
-                "max": None,
-                "sum": None,
-                "avg": None,
-                "unit": column_units.get(col_name),
-            }
-    return stats_by_col
-
-
-def _sort_rows_nulls_last(
-    rows: list[dict[str, Any]],
-    *,
-    order_rules: Sequence[tuple[str, str]],
-    paired_raw_rows: list[dict[str, str]] | None = None,
-) -> tuple[list[dict[str, Any]], list[dict[str, str]] | None]:
-    """按多列排序规则稳定排序，且始终将空值排在末尾（NULLS LAST）。"""
-    if not order_rules or len(rows) <= 1:
-        return rows, paired_raw_rows
-
-    indices = list(range(len(rows)))
-    for col_name, direction in reversed(order_rules):
-        reverse = direction == "desc"
-        non_null_indices = [idx for idx in indices if rows[idx].get(col_name) is not None]
-        null_indices = [idx for idx in indices if rows[idx].get(col_name) is None]
-
-        def _sort_key(idx: int, col: str = col_name) -> tuple[int, Any]:
-            val = rows[idx].get(col)
-            if isinstance(val, bool):
-                return (0, int(val))
-            if isinstance(val, (int, float)):
-                return (0, float(val))
-            return (1, str(val))
-
-        non_null_indices.sort(key=_sort_key, reverse=reverse)
-        indices = non_null_indices + null_indices
-
-    sorted_rows = [rows[idx] for idx in indices]
-    sorted_raw = [paired_raw_rows[idx] for idx in indices] if paired_raw_rows is not None else None
-    return sorted_rows, sorted_raw
-
-
-def execute_table_query(
-    columnar_payload: Mapping[str, Any],
+def execute_arrow_table_query(
+    arrow_table: pa.Table,
+    table_meta: Mapping[str, Any],
     query_spec: Mapping[str, Any],
 ) -> dict[str, Any]:
-    """在内存只读沙箱中对列式 JSON 载荷执行结构化查询 DSL（零 eval/exec、零原始 SQL 拼接）。
+    """在锁定只读 DuckDB 沙箱中对 PyArrow 表执行 SQLGlot 校验后的参数化只读查询 DSL。
 
     支持 ``select``、``filters``（``eq/ne/gt/gte/lt/lte/in/contains``）、``group_by``、
     ``aggregations``（``count/sum/avg/min/max``）、``order_by``、``limit <= 50`` 硬截断、
     白名单列名校验与 ``difflib`` 模糊纠偏，以及截断前全量命中集的 ``summary_stats`` 统计。
     """
-    schema_obj = columnar_payload.get("schema", {})
-    raw_col_defs = schema_obj.get("columns", [])
-    columns_data: dict[str, list[Any]] = columnar_payload.get("columns", {})
-    raw_columns_data: dict[str, list[str]] = columnar_payload.get("raw_columns", {})
-    row_count = int(columnar_payload.get("row_count", 0))
+    raw_schema = table_meta.get("schema")
+    schema_obj: Mapping[str, Any] = raw_schema if isinstance(raw_schema, Mapping) else {}
+    raw_cols_candidate = schema_obj.get("columns")
+    raw_col_defs: Sequence[Any] = raw_cols_candidate if isinstance(raw_cols_candidate, Sequence) else []
+    raw_column_map: dict[str, str] = {str(k): str(v) for k, v in (table_meta.get("raw_column_map") or {}).items() if str(v) in arrow_table.column_names}
+    raw_col_names_set = set(raw_column_map.values())
 
     valid_columns: list[str] = []
     original_to_name: dict[str, str] = {}
     column_types: dict[str, str] = {}
     column_units: dict[str, str | None] = {}
     for col_def in raw_col_defs:
-        if not isinstance(col_def, Mapping):
+        if not isinstance(col_def, Mapping) or "name" not in col_def:
             continue
         name = str(col_def["name"])
+        if name not in arrow_table.column_names:
+            continue
         original = str(col_def.get("original_name") or name)
         valid_columns.append(name)
         if original not in original_to_name:
             original_to_name[original] = name
-        column_types[name] = str(col_def.get("type") or "string")
+        column_types[name] = str(col_def.get("type") or _arrow_type_to_logical_type(arrow_table.schema.field(name).type))
         unit_val = col_def.get("unit")
         column_units[name] = str(unit_val) if isinstance(unit_val, str) and unit_val else None
 
     if not valid_columns:
-        valid_columns = list(columns_data.keys())
+        meta_col_names = table_meta.get("column_names")
+        if isinstance(meta_col_names, list):
+            valid_columns = [str(c) for c in meta_col_names if str(c) in arrow_table.column_names]
+        else:
+            valid_columns = [name for name in arrow_table.column_names if name not in raw_col_names_set]
+        raw_meta_types = table_meta.get("column_types")
+        meta_types: Mapping[str, Any] = raw_meta_types if isinstance(raw_meta_types, Mapping) else {}
+        raw_meta_units = table_meta.get("column_units")
+        meta_units: Mapping[str, Any] = raw_meta_units if isinstance(raw_meta_units, Mapping) else {}
         for name in valid_columns:
-            column_types.setdefault(name, "string")
-            column_units.setdefault(name, None)
+            column_types.setdefault(name, str(meta_types.get(name) or _arrow_type_to_logical_type(arrow_table.schema.field(name).type)))
+            unit_val = meta_units.get(name)
+            column_units.setdefault(name, str(unit_val) if isinstance(unit_val, str) and unit_val else None)
 
     auto_correct = bool(query_spec.get("auto_correct_columns", False))
     corrections: dict[str, str] = {}
@@ -964,21 +1542,13 @@ def execute_table_query(
     if raw_limit is None:
         effective_limit = DEFAULT_QUERY_LIMIT
     elif isinstance(raw_limit, bool) or not isinstance(raw_limit, int):
-        raise CustomException(
-            status_code=400,
-            detail="limit 必须为正整数",
-            custom_code=40045,
-        )
+        raise CustomException(status_code=400, detail="limit 必须为正整数", custom_code=40045)
     elif raw_limit < 1:
-        raise CustomException(
-            status_code=400,
-            detail="limit 必须大于等于 1",
-            custom_code=40045,
-        )
+        raise CustomException(status_code=400, detail="limit 必须大于等于 1", custom_code=40045)
     else:
         effective_limit = min(raw_limit, MAX_QUERY_LIMIT)
 
-    # 1. 解析并校验 filters
+    # 1. 解析并白名单校验 filters
     raw_filters = query_spec.get("filters") or []
     if not isinstance(raw_filters, Sequence) or isinstance(raw_filters, (str, bytes)):
         raise CustomException(status_code=400, detail="filters 必须为过滤条件列表", custom_code=40042)
@@ -1006,51 +1576,22 @@ def execute_table_query(
         )
         resolved_filters.append((col_name, raw_op, item.get("value")))
 
-    # 2. 执行行过滤
-    filtered_indices: list[int] = []
-    for row_idx in range(row_count):
-        matched = True
-        for col_name, op, target_val in resolved_filters:
-            col_vals = columns_data.get(col_name, [])
-            raw_vals = raw_columns_data.get(col_name, [])
-            cell_val = col_vals[row_idx] if row_idx < len(col_vals) else None
-            raw_val = raw_vals[row_idx] if row_idx < len(raw_vals) else ""
-            if not _evaluate_filter_condition(
-                cell_val=cell_val,
-                raw_val=raw_val,
-                col_name=col_name,
-                col_type=column_types.get(col_name, "string"),
-                op=op,
-                target_value=target_val,
-            ):
-                matched = False
-                break
-        if matched:
-            filtered_indices.append(row_idx)
-
-    # 3. 在应用 limit 前对全量过滤集计算数值列 summary_stats
-    numeric_summary_columns = _compute_numeric_summary_columns(
-        filtered_indices=filtered_indices,
-        columns_data=columns_data,
-        column_types=column_types,
-        column_units=column_units,
-        ordered_columns=valid_columns,
-    )
-
-    # 4. 解析 group_by 与 aggregations
+    # 2. 解析并校验 group_by 与 aggregations
     raw_group_by = query_spec.get("group_by") or []
     if not isinstance(raw_group_by, Sequence) or isinstance(raw_group_by, (str, bytes)):
         raise CustomException(status_code=400, detail="group_by 必须为列名列表", custom_code=40043)
-    resolved_group_by: list[str] = [
-        _resolve_column_name(
-            str(col),
-            valid_columns=valid_columns,
-            original_to_name=original_to_name,
-            auto_correct=auto_correct,
-            corrections=corrections,
-        )
-        for col in raw_group_by
-    ]
+    resolved_group_by: list[str] = list(
+        dict.fromkeys(
+            _resolve_column_name(
+                str(col),
+                valid_columns=valid_columns,
+                original_to_name=original_to_name,
+                auto_correct=auto_correct,
+                corrections=corrections,
+            )
+            for col in raw_group_by
+        ),
+    )
 
     raw_aggregations = query_spec.get("aggregations") or []
     if not isinstance(raw_aggregations, Sequence) or isinstance(raw_aggregations, (str, bytes)):
@@ -1093,12 +1634,9 @@ def execute_table_query(
     if resolved_group_by and not resolved_aggs:
         resolved_aggs.append(("*", "count", "row_count"))
 
-    # 5. 构建输出行与输出列定义
+    # 3. 确定输出列元数据
     out_column_types: dict[str, str] = {}
     out_column_units: dict[str, str | None] = {}
-    result_rows: list[dict[str, Any]] = []
-    paired_raw_rows: list[dict[str, str]] | None = None
-
     if is_aggregated:
         output_columns = list(resolved_group_by)
         for col_name in resolved_group_by:
@@ -1116,42 +1654,6 @@ def execute_table_query(
             else:
                 out_column_types[alias] = column_types.get(src_col, "string")
                 out_column_units[alias] = column_units.get(src_col)
-
-        groups: dict[tuple[Any, ...], list[int]] = {}
-        if resolved_group_by:
-            for row_idx in filtered_indices:
-                key = tuple(columns_data[col][row_idx] for col in resolved_group_by)
-                groups.setdefault(key, []).append(row_idx)
-        else:
-            groups[()] = list(filtered_indices)
-
-        for group_key, group_indices in groups.items():
-            row_dict: dict[str, Any] = dict(zip(resolved_group_by, group_key, strict=True))
-            for src_col, func_name, alias in resolved_aggs:
-                if func_name == "count":
-                    if src_col == "*":
-                        row_dict[alias] = len(group_indices)
-                    else:
-                        col_vals = columns_data[src_col]
-                        row_dict[alias] = sum(1 for idx in group_indices if col_vals[idx] is not None)
-                else:
-                    col_vals = columns_data[src_col]
-                    non_null_vals = [col_vals[idx] for idx in group_indices if col_vals[idx] is not None]
-                    if not non_null_vals:
-                        row_dict[alias] = None
-                    elif func_name == "sum":
-                        row_dict[alias] = _round_stat(sum(float(v) for v in non_null_vals))
-                    elif func_name == "avg":
-                        row_dict[alias] = _round_stat(sum(float(v) for v in non_null_vals) / len(non_null_vals))
-                    elif func_name == "min":
-                        min_val = min(non_null_vals)
-                        row_dict[alias] = _round_stat(min_val) if isinstance(min_val, float) else min_val
-                    elif func_name == "max":
-                        max_val = max(non_null_vals)
-                        row_dict[alias] = _round_stat(max_val) if isinstance(max_val, float) else max_val
-            result_rows.append(row_dict)
-
-        total_matched_rows = len(result_rows) if resolved_group_by else len(filtered_indices)
     else:
         raw_select = query_spec.get("select")
         if raw_select is not None:
@@ -1174,56 +1676,200 @@ def execute_table_query(
             out_column_types[col_name] = column_types.get(col_name, "string")
             out_column_units[col_name] = column_units.get(col_name)
 
-        paired_raw_rows = []
-        for row_idx in filtered_indices:
-            result_rows.append({col: columns_data[col][row_idx] for col in output_columns})
-            paired_raw_rows.append({col: raw_columns_data[col][row_idx] for col in output_columns})
-        total_matched_rows = len(filtered_indices)
-
-    # 6. 解析并执行 order_by
+    # 4. 解析并校验 order_by
     order_items = normalize_order_by_spec(query_spec.get("order_by"))
-
     order_valid_cols = output_columns if is_aggregated else valid_columns
     order_orig_map = {col: col for col in order_valid_cols} if is_aggregated else original_to_name
     resolved_order_by: list[tuple[str, str]] = []
     for item in order_items:
-        raw_col = item["column"]
-        direction = item["direction"]
         col_name = _resolve_column_name(
-            raw_col,
+            item["column"],
             valid_columns=order_valid_cols,
             original_to_name=order_orig_map,
             auto_correct=auto_correct,
             corrections=corrections,
         )
-        resolved_order_by.append((col_name, direction))
+        resolved_order_by.append((col_name, item["direction"]))
 
+    # 空列边界快速返回
+    if not valid_columns:
+        empty_summary: dict[str, Any] = {
+            "total_matched_rows": 0,
+            "returned_rows": 0,
+            "truncated": False,
+            "columns": {},
+        }
+        return {
+            "columns": output_columns,
+            "column_types": out_column_types,
+            "column_units": out_column_units,
+            "rows": [],
+            "raw_rows": None if is_aggregated else [],
+            "total_matched_rows": 0,
+            "returned_rows": 0,
+            "truncated": False,
+            "summary_stats": empty_summary,
+            "column_corrections": corrections,
+        }
+
+    # 5. 编译参数化 WHERE AST 与全量 summary_stats SQL
+    where_expr, where_params = _compile_where_clause(
+        resolved_filters,
+        column_types=column_types,
+        raw_column_map=raw_column_map,
+    )
+    numeric_columns = [col for col in valid_columns if column_types.get(col) in {"integer", "float"}]
+    summary_sql = _build_summary_stats_sql(numeric_columns=numeric_columns, where_expr=where_expr)
+
+    # 6. 编译主查询 SQLGlot AST
+    sql_allowed_columns = set(valid_columns) | set(raw_column_map.values())
+    main_projections: list[exp.Expression] = []
+    unique_select_cols: list[str] = []
+    selected_raw_cols: list[tuple[str, str]] = []
+
+    if is_aggregated:
+        main_projections.extend(exp.column(col_name, quoted=True) for col_name in resolved_group_by)
+        for src_col, func_name, alias in resolved_aggs:
+            if func_name == "count":
+                agg_expr: exp.Expression = exp.Count(this=exp.Star() if src_col == "*" else exp.column(src_col, quoted=True))
+            elif func_name == "sum":
+                agg_expr = exp.Sum(this=exp.column(src_col, quoted=True))
+            elif func_name == "avg":
+                agg_expr = exp.Avg(this=exp.column(src_col, quoted=True))
+            elif func_name == "min":
+                agg_expr = exp.Min(this=exp.column(src_col, quoted=True))
+            else:
+                agg_expr = exp.Max(this=exp.column(src_col, quoted=True))
+            main_projections.append(exp.Alias(this=agg_expr, alias=exp.to_identifier(alias, quoted=True)))
+
+        if resolved_group_by:
+            main_projections.append(
+                exp.Alias(
+                    this=exp.Window(this=exp.Count(this=exp.Star())),
+                    alias=exp.to_identifier(_TOTAL_GROUPS_ALIAS, quoted=True),
+                ),
+            )
+    else:
+        unique_select_cols = list(dict.fromkeys(output_columns))
+        main_projections.extend(exp.column(col_name, quoted=True) for col_name in unique_select_cols)
+        for col_name in unique_select_cols:
+            raw_col_name = raw_column_map.get(col_name)
+            if raw_col_name:
+                selected_raw_cols.append((col_name, raw_col_name))
+                main_projections.append(exp.column(raw_col_name, quoted=True))
+
+    main_stmt = exp.select(*main_projections).from_(exp.table_(AUTHORIZED_TABLE_NAME, quoted=True))
+    if where_expr is not None:
+        main_stmt = main_stmt.where(where_expr.copy())
+    if resolved_group_by:
+        main_stmt = main_stmt.group_by(*(exp.column(col, quoted=True) for col in resolved_group_by))
     if resolved_order_by:
-        if not is_aggregated and any(col not in output_columns for col, _ in resolved_order_by):
-            # 允许按未出现在 select 投影中的合法列排序：先带排序列排序再裁回输出列。
-            sort_cols = [col for col, _ in resolved_order_by if col not in output_columns]
-            augmented_rows = [
-                {**row, **{col: columns_data[col][row_idx] for col in sort_cols}} for row_idx, row in zip(filtered_indices, result_rows, strict=True)
-            ]
-            sorted_aug, paired_raw_rows = _sort_rows_nulls_last(
-                augmented_rows,
-                order_rules=resolved_order_by,
-                paired_raw_rows=paired_raw_rows,
-            )
-            result_rows = [{col: row[col] for col in output_columns} for row in sorted_aug]
-        else:
-            result_rows, paired_raw_rows = _sort_rows_nulls_last(
-                result_rows,
-                order_rules=resolved_order_by,
-                paired_raw_rows=paired_raw_rows,
-            )
+        order_exprs = [
+            exp.Ordered(this=exp.column(col_name, quoted=True), desc=(direction == "desc"), nulls_first=False) for col_name, direction in resolved_order_by
+        ]
+        main_stmt = main_stmt.order_by(*order_exprs)
+    main_stmt = main_stmt.limit(effective_limit)
+    main_sql = main_stmt.sql(dialect="duckdb")
 
-    # 7. 应用 limit <= 50 硬截断
-    total_result_candidates = len(result_rows)
-    limited_rows = result_rows[:effective_limit]
-    limited_raw_rows = paired_raw_rows[:effective_limit] if paired_raw_rows is not None else None
-    returned_rows = len(limited_rows)
-    truncated = total_result_candidates > returned_rows
+    # 7. SQLGlot 反向解析并执行只读安全门禁校验（主查询 + summary_stats 均通过安全门禁）
+    validate_readonly_duckdb_sql(summary_sql, allowed_columns=sql_allowed_columns)
+    validate_readonly_duckdb_sql(main_sql, allowed_columns=sql_allowed_columns)
+
+    # 8. 在锁定只读内存 DuckDB 沙箱中执行参数化查询与全量统计
+    conn = create_locked_duckdb_sandbox(arrow_table)
+    try:
+        summary_row = conn.execute(summary_sql, where_params).fetchone()
+        fetched_rows = conn.execute(main_sql, where_params).fetchall()
+    except duckdb.Error as exc:
+        raise CustomException(
+            status_code=400,
+            detail=f"DuckDB 只读沙箱查询执行失败: {exc}",
+            custom_code=40048,
+        ) from exc
+    finally:
+        conn.close()
+
+    total_filtered_rows = int(summary_row[0]) if summary_row is not None and summary_row[0] is not None else 0
+    numeric_summary_columns: dict[str, dict[str, Any]] = {}
+    for idx, col_name in enumerate(numeric_columns):
+        base = 1 + idx * 5
+        cnt_val = int(summary_row[base]) if summary_row is not None and summary_row[base] is not None else 0
+        if cnt_val > 0 and summary_row is not None:
+            numeric_summary_columns[col_name] = {
+                "count": cnt_val,
+                "min": _round_stat(float(summary_row[base + 1])),
+                "max": _round_stat(float(summary_row[base + 2])),
+                "sum": _round_stat(float(summary_row[base + 3])),
+                "avg": _round_stat(float(summary_row[base + 4])),
+                "unit": column_units.get(col_name),
+            }
+        else:
+            numeric_summary_columns[col_name] = {
+                "count": 0,
+                "min": None,
+                "max": None,
+                "sum": None,
+                "avg": None,
+                "unit": column_units.get(col_name),
+            }
+
+    limited_rows: list[dict[str, Any]] = []
+    limited_raw_rows: list[dict[str, str]] | None = None
+
+    if is_aggregated:
+        total_groups = 0
+        group_count = len(resolved_group_by)
+        agg_count = len(resolved_aggs)
+        for row_tuple in fetched_rows:
+            row_dict: dict[str, Any] = {}
+            for g_idx, g_col in enumerate(resolved_group_by):
+                row_dict[g_col] = _normalize_duckdb_value(row_tuple[g_idx], logical_type=column_types.get(g_col))
+            for a_idx, (src_col, func_name, alias) in enumerate(resolved_aggs):
+                raw_val = row_tuple[group_count + a_idx]
+                if func_name == "count":
+                    row_dict[alias] = int(raw_val) if raw_val is not None else 0
+                elif func_name in {"sum", "avg"}:
+                    row_dict[alias] = _round_stat(float(raw_val)) if raw_val is not None else None
+                else:
+                    src_type = column_types.get(src_col)
+                    row_dict[alias] = _normalize_duckdb_value(
+                        raw_val,
+                        logical_type=src_type,
+                        round_float=(src_type == "float"),
+                    )
+            if resolved_group_by:
+                total_groups = int(row_tuple[group_count + agg_count])
+            limited_rows.append(row_dict)
+
+        returned_rows = len(limited_rows)
+        if resolved_group_by:
+            total_matched_rows = total_groups
+            truncated = total_groups > returned_rows
+        else:
+            total_matched_rows = total_filtered_rows
+            truncated = False
+    else:
+        limited_raw_rows = []
+        clean_len = len(unique_select_cols)
+        raw_idx_by_col = {col_name: clean_len + pos for pos, (col_name, _raw_name) in enumerate(selected_raw_cols)}
+        for row_tuple in fetched_rows:
+            clean_map = {
+                col_name: _normalize_duckdb_value(row_tuple[pos], logical_type=column_types.get(col_name)) for pos, col_name in enumerate(unique_select_cols)
+            }
+            limited_rows.append({col: clean_map[col] for col in output_columns})
+            raw_row: dict[str, str] = {}
+            for col in output_columns:
+                if col in raw_idx_by_col:
+                    raw_cell = row_tuple[raw_idx_by_col[col]]
+                    raw_row[col] = "" if raw_cell is None else str(raw_cell)
+                else:
+                    clean_val = clean_map[col]
+                    raw_row[col] = "" if clean_val is None else str(clean_val)
+            limited_raw_rows.append(raw_row)
+
+        returned_rows = len(limited_rows)
+        total_matched_rows = total_filtered_rows
+        truncated = total_filtered_rows > returned_rows
 
     summary_stats: dict[str, Any] = {
         "total_matched_rows": total_matched_rows,
@@ -1245,14 +1891,28 @@ def execute_table_query(
     }
 
 
+def execute_table_query(
+    columnar_payload: Mapping[str, Any],
+    query_spec: Mapping[str, Any],
+) -> dict[str, Any]:
+    """将列式载荷字典转换为 Arrow 表并在 SQLGlot+DuckDB 只读沙箱中执行查询 DSL。"""
+    arrow_table, loom_meta = _payload_to_arrow_table(columnar_payload)
+    return execute_arrow_table_query(arrow_table, loom_meta, query_spec)
+
+
 __all__ = [
+    "AUTHORIZED_TABLE_NAME",
     "COLUMNAR_FORMAT_VERSION",
     "DEFAULT_MAX_COMPRESSED_TABLE_BYTES",
     "DEFAULT_MAX_UNCOMPRESSED_TABLE_BYTES",
     "DEFAULT_MIN_STRUCTURED_TABLE_ROWS",
     "DEFAULT_QUERY_LIMIT",
     "FUZZY_COLUMN_CUTOFF",
+    "LEGACY_COLUMNAR_FORMAT_VERSION",
     "MAX_QUERY_LIMIT",
+    "PARQUET_MAGIC",
+    "PARQUET_META_KEY",
+    "RAW_COLUMN_PREFIX",
     "SUPPORTED_AGG_FUNCS",
     "SUPPORTED_FILTER_OPS",
     "CleanedCell",
@@ -1260,9 +1920,13 @@ __all__ = [
     "build_structured_table_from_rows",
     "build_table_columnar_key",
     "clean_numeric_cell",
+    "create_locked_duckdb_sandbox",
     "deserialize_columnar_table",
+    "deserialize_parquet_arrow_table",
+    "execute_arrow_table_query",
     "execute_table_query",
     "extract_structured_tables",
     "normalize_order_by_spec",
     "serialize_columnar_table",
+    "validate_readonly_duckdb_sql",
 ]

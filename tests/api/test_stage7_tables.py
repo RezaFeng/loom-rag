@@ -150,10 +150,11 @@ def test_numeric_unit_stripping_cleaner_and_columnar_roundtrip() -> None:
     assert extracted.raw_columns["monthly_cost"] == ["￥1,250.00", "￥980.00", "￥1,500.50"]
 
     key = build_table_columnar_key("t-1", "kb-1", "b-1", "tbl-1")
-    assert key == "kb-parquet/t-1/kb-1/b-1/tbl-1.json.zlib"
+    assert key == "t-1/kb-1/b-1/tbl-1.parquet"
 
     payload = extracted.to_columnar_payload(table_uid="tbl-1")
     blob = serialize_columnar_table(payload)
+    assert blob[:4] == b"PAR1"
     restored = deserialize_columnar_table(blob)
     assert restored == payload
 
@@ -204,10 +205,12 @@ def test_dual_track_threshold_markdown_and_csv_ingest_persistence(isolated_db: P
             md_meta = md_tables[0]
             assert md_meta["row_count"] == 60
             assert md_meta["build_uid"] == large_res["build_uid"]
-            expected_prefix = f"kb-parquet/{tenant_id}/{kb_id}/{large_res['build_uid']}/"
+            expected_prefix = f"{tenant_id}/{kb_id}/{large_res['build_uid']}/"
             assert md_meta["parquet_object_key"].startswith(expected_prefix)
-            assert md_meta["parquet_object_key"].endswith(".json.zlib")
+            assert md_meta["parquet_object_key"].endswith(".parquet")
             assert await storage.exists(storage.bucket_parquet, md_meta["parquet_object_key"])
+            stored_blob = await storage.get_object(storage.bucket_parquet, md_meta["parquet_object_key"])
+            assert stored_blob[:4] == b"PAR1"
             assert md_meta["table_schema"]["unit_map"]["response_time"] == "ms"
             assert md_meta["table_schema"]["unit_map"]["availability"] == "%"
             assert md_meta["table_schema"]["unit_map"]["monthly_cost"] == "￥"
@@ -496,7 +499,7 @@ def test_tenant_isolation_active_build_visibility_and_delete_cleanup(isolated_db
                         kv_context_json=None,
                         schema_json={"column_names": ["a"], "columns": []},
                         row_count=30,
-                        parquet_object_key=f"kb-parquet/{tenant_a}/{kb_1}/staged/staged.json.zlib",
+                        parquet_object_key=f"{tenant_a}/{kb_1}/staged/staged.parquet",
                     ),
                 )
                 await db.commit()
