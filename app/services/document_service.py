@@ -11,7 +11,7 @@ import hashlib
 import html
 import inspect
 import json
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection
 from dataclasses import asdict
 from datetime import date
 from pathlib import Path
@@ -67,7 +67,7 @@ from app.models.document import KbDocBuild, KbDocChunk, KbDocTree, KbDocument, K
 from app.models.lineage import KbDocReference, KbPendingLineageTombstone
 from app.models.outbox import KbOutboxEvent
 from app.models.release import KbRelease
-from app.models.taxonomy import KbCanonicalTag
+from app.models.taxonomy import KbCanonicalTag, KbTableMeta
 from app.pipelines.compiler import compile_pipeline
 from app.pipelines.contracts import ChunkRecord, DOMNode, SourceRef, UnifiedDOM
 from app.pipelines.executor import execute_pipeline
@@ -1315,6 +1315,8 @@ async def execute_claimed_ingest_run(
             "chunk_count": len(chunks),
             "table_count": len(persisted_tables),
             "docpack_object_key": docpack_object_key,
+            "caller_tags": caller_tags,
+            "directory_id": str(saved_checkpoint.get("directory_id") or ""),
         }
         if existing_build is not None:
             existing_build.build_uid = build_uid
@@ -1644,6 +1646,9 @@ async def submit_document(
     effective_date: date | None = None,
     vision_policy: str = "strict",
     caller_tags: list[str] | None = None,
+    directory_id: str | None = None,
+    force_reparse: bool = False,
+    existing_doc_uid: str | None = None,
     wait_timeout_ms: int = 8000,
     settings: BaseConfig | None = None,
     store: HybridChunkIndexStore | None = None,
@@ -1667,6 +1672,9 @@ async def submit_document(
         effective_date: 可选文档生效日期。
         vision_policy: 无视觉提供方时的混合扫描页处理策略（strict / allow_partial）。
         caller_tags: 可选调用方标签列表。
+        directory_id: 可选控制台归属目录标识。
+        force_reparse: 是否跳过同哈希幂等短路并强制触发新一版构建。
+        existing_doc_uid: 可选既有文档唯一标识（重解析时用于直接原地升版）。
         wait_timeout_ms: 同步等待超时毫秒数（0 表示直接异步受理返回 202）。
         settings: 可选配置实例。
         store: 可选混合切块索引存储实例。
@@ -1708,7 +1716,17 @@ async def submit_document(
     binding, _release = await ensure_default_binding(db, tenant_id, kb_id)
 
     existing_doc: KbDocument | None = None
-    if client_doc_id:
+    if existing_doc_uid:
+        existing_doc = (
+            await db.execute(
+                select(KbDocument).where(
+                    KbDocument.tenant_id == tenant_id,
+                    KbDocument.kb_id == kb_id,
+                    KbDocument.doc_uid == existing_doc_uid,
+                ),
+            )
+        ).scalar_one_or_none()
+    elif client_doc_id:
         existing_doc = (
             await db.execute(
                 select(KbDocument).where(
@@ -1720,7 +1738,8 @@ async def submit_document(
         ).scalar_one_or_none()
 
     if (
-        existing_doc is not None
+        not force_reparse
+        and existing_doc is not None
         and existing_doc.doc_sha256 == doc_sha256
         and existing_doc.lifecycle_status != DocumentLifecycleStatus.DELETED.value
         and existing_doc.active_version > 0
@@ -1829,6 +1848,7 @@ async def submit_document(
             "wait_timeout_ms": wait_timeout_ms,
             "vision_policy": vision_policy,
             "caller_tags": list(caller_tags or []),
+            "directory_id": directory_id or "",
             "precheck_warnings": precheck_warnings,
         },
     )
@@ -2769,3 +2789,555 @@ async def list_canonical_tags(
             for row in tombstone_rows
         ],
     }
+
+
+async def list_documents(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    authorized_kb_ids: Collection[str],
+    all_kbs: bool = False,
+    q: str | None = None,
+    lifecycle_status: str | None = None,
+    ingest_status: str | None = None,
+    include_deleted: bool = False,
+    page: int = 1,
+    size: int = 50,
+) -> dict[str, Any]:
+    """按租户与知识库隔离范围分页列出真实文档及其切块、表格、目录、标签与修订摘要。"""
+    stmt = select(KbDocument).where(KbDocument.tenant_id == tenant_id)
+    if all_kbs:
+        if "*" not in authorized_kb_ids:
+            stmt = stmt.where(KbDocument.kb_id.in_(list(authorized_kb_ids)))
+    else:
+        stmt = stmt.where(KbDocument.kb_id == kb_id)
+
+    if not include_deleted:
+        stmt = stmt.where(KbDocument.lifecycle_status != DocumentLifecycleStatus.DELETED.value)
+    if lifecycle_status and lifecycle_status.strip():
+        stmt = stmt.where(KbDocument.lifecycle_status == lifecycle_status.strip().upper())
+    if ingest_status and ingest_status.strip():
+        stmt = stmt.where(KbDocument.ingest_status == ingest_status.strip().upper())
+
+    all_docs = list((await db.execute(stmt.order_by(KbDocument.id.desc()))).scalars().all())
+    if q and q.strip():
+        keyword = q.strip().lower()
+        all_docs = [
+            doc
+            for doc in all_docs
+            if keyword in doc.title.lower() or (doc.std_series_key and keyword in doc.std_series_key.lower())
+        ]
+
+    total = len(all_docs)
+    offset = (max(1, page) - 1) * max(1, size)
+    page_docs = all_docs[offset : offset + size]
+    if not page_docs:
+        return {"records": [], "now_page": page, "total": total}
+
+    doc_uids = [doc.doc_uid for doc in page_docs]
+    active_build_uids = [doc.active_build_uid for doc in page_docs if doc.active_build_uid]
+
+    builds_by_uid: dict[str, KbDocBuild] = {}
+    trees_by_build: dict[str, KbDocTree] = {}
+    table_counts_by_build: dict[str, int] = {}
+    chunk_tags_by_build: dict[str, list[str]] = {}
+    max_page_by_build: dict[str, int] = {}
+
+    if active_build_uids:
+        for b in (await db.execute(select(KbDocBuild).where(KbDocBuild.build_uid.in_(active_build_uids)))).scalars().all():
+            builds_by_uid[b.build_uid] = b
+        for t in (await db.execute(select(KbDocTree).where(KbDocTree.build_uid.in_(active_build_uids)))).scalars().all():
+            trees_by_build[t.build_uid] = t
+        for tbl in (await db.execute(select(KbTableMeta).where(KbTableMeta.build_uid.in_(active_build_uids)))).scalars().all():
+            table_counts_by_build[tbl.build_uid] = table_counts_by_build.get(tbl.build_uid, 0) + 1
+        chunk_rows = (
+            await db.execute(
+                select(KbDocChunk.build_uid, KbDocChunk.page_no, KbDocChunk.tags_json).where(
+                    KbDocChunk.build_uid.in_(active_build_uids),
+                ),
+            )
+        ).all()
+        for b_uid, pg_no, t_json in chunk_rows:
+            max_page_by_build[b_uid] = max(max_page_by_build.get(b_uid, 1), int(pg_no or 1))
+            if isinstance(t_json, list):
+                existing_tags = chunk_tags_by_build.setdefault(b_uid, [])
+                for raw_t in t_json:
+                    label = str(raw_t).split(":", 1)[-1].strip()
+                    if label and label not in existing_tags and len(existing_tags) < 12:
+                        existing_tags.append(label)
+
+    latest_run_by_doc: dict[str, KbIngestRun] = {}
+    for run in (
+        await db.execute(
+            select(KbIngestRun)
+            .where(KbIngestRun.tenant_id == tenant_id, KbIngestRun.doc_uid.in_(doc_uids))
+            .order_by(KbIngestRun.id.desc()),
+        )
+    ).scalars().all():
+        if run.doc_uid not in latest_run_by_doc:
+            latest_run_by_doc[run.doc_uid] = run
+
+    amends_by_dst: dict[str, str] = {}
+    for ref in (
+        await db.execute(
+            select(KbDocReference).where(
+                KbDocReference.tenant_id == tenant_id,
+                KbDocReference.dst_doc_uid.in_(doc_uids),
+                KbDocReference.rel_type == DocRelationType.AMENDS.value,
+                KbDocReference.ref_status == DocReferenceStatus.ACTIVE.value,
+            ),
+        )
+    ).scalars().all():
+        if ref.dst_doc_uid and ref.dst_doc_uid not in amends_by_dst:
+            amends_by_dst[ref.dst_doc_uid] = f"含局部修订（{ref.dst_clause or '关联修订单'}）"
+
+    records: list[dict[str, Any]] = []
+    for doc in page_docs:
+        build = builds_by_uid.get(doc.active_build_uid or "")
+        tree = trees_by_build.get(doc.active_build_uid or "")
+        latest_run = latest_run_by_doc.get(doc.doc_uid)
+        manifest = dict(build.manifest_json or {}) if build is not None else {}
+        checkpoint = dict(latest_run.checkpoint_json or {}) if latest_run is not None else {}
+
+        page_count = max_page_by_build.get(doc.active_build_uid or "", 1)
+        if tree is not None and isinstance(tree.tree_json, dict):
+            probes = tree.tree_json.get("page_probes")
+            if isinstance(probes, list) and len(probes) > page_count:
+                page_count = len(probes)
+
+        manifest_tags = [
+            str(t).split(":", 1)[-1].strip()
+            for t in (manifest.get("caller_tags") or checkpoint.get("caller_tags") or [])
+            if str(t).strip()
+        ]
+        merged_tags = list(dict.fromkeys([*manifest_tags, *chunk_tags_by_build.get(doc.active_build_uid or "", [])]))
+        directory_id = str(manifest.get("directory_id") or checkpoint.get("directory_id") or "")
+        updated_ts = doc.update_time or doc.create_time or shanghai_now()
+        records.append(
+            {
+                "doc_uid": doc.doc_uid,
+                "kb_id": doc.kb_id,
+                "title": doc.title,
+                "mime_type": doc.mime_type,
+                "std_series_key": doc.std_series_key,
+                "std_year": int(doc.std_year) if doc.std_year is not None else None,
+                "active_version": int(doc.active_version),
+                "latest_version": int(doc.latest_version),
+                "lifecycle_status": doc.lifecycle_status,
+                "ingest_status": doc.ingest_status,
+                "chunk_count": int(build.chunk_count) if build is not None else 0,
+                "table_count": int(table_counts_by_build.get(doc.active_build_uid or "", 0)),
+                "page_count": max(1, page_count),
+                "total_tokens": int(tree.total_tokens) if tree is not None else 0,
+                "tags": merged_tags,
+                "directory_id": directory_id,
+                "run_uid": latest_run.run_uid if latest_run is not None else None,
+                "amendment_note": amends_by_dst.get(doc.doc_uid),
+                "docpack_object_key": doc.docpack_object_key,
+                "updated_at": updated_ts.isoformat(),
+            },
+        )
+    return {"records": records, "now_page": page, "total": total}
+
+
+async def update_document_metadata(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    doc_uid: str,
+    tags: list[str] | None = None,
+    directory_id: str | None = None,
+    store: HybridChunkIndexStore | None = None,
+) -> dict[str, Any]:
+    """更新文档的业务标签与归属目录，同步持久化到构建清单、切块与标准标签池。"""
+    doc = (
+        await db.execute(
+            select(KbDocument).where(
+                KbDocument.tenant_id == tenant_id,
+                KbDocument.kb_id == kb_id,
+                KbDocument.doc_uid == doc_uid,
+            ),
+        )
+    ).scalar_one_or_none()
+    if doc is None:
+        raise CustomException(status_code=404, detail=f"文档不存在: doc_uid={doc_uid}", custom_code=40401)
+
+    normalized_facets = sorted(_normalize_caller_tag_facets(tags)) if tags is not None else None
+    updated_chunks: list[KbDocChunk] = []
+    if doc.active_build_uid:
+        build = (
+            await db.execute(select(KbDocBuild).where(KbDocBuild.build_uid == doc.active_build_uid))
+        ).scalar_one_or_none()
+        if build is not None:
+            manifest = dict(build.manifest_json or {})
+            if tags is not None:
+                manifest["caller_tags"] = [t.strip() for t in tags if t.strip()]
+            if directory_id is not None:
+                manifest["directory_id"] = directory_id
+            build.manifest_json = manifest
+
+        if normalized_facets is not None:
+            updated_chunks = list(
+                (
+                    await db.execute(
+                        select(KbDocChunk).where(
+                            KbDocChunk.tenant_id == tenant_id,
+                            KbDocChunk.kb_id == kb_id,
+                            KbDocChunk.build_uid == doc.active_build_uid,
+                        ),
+                    )
+                )
+                .scalars()
+                .all(),
+            )
+            for ch in updated_chunks:
+                ch.tags_json = list(normalized_facets)
+            if normalized_facets:
+                dim_map: dict[str, list[str]] = {}
+                for facet in normalized_facets:
+                    dim, val = facet.split(":", 1)
+                    dim_map.setdefault(dim, []).append(val)
+                await _upsert_canonical_tags(db, tenant_id=tenant_id, kb_id=kb_id, tags=dim_map)
+
+    await db.commit()
+    active_store = store or chunk_index_store
+    if normalized_facets is not None and doc.active_build_uid and updated_chunks:
+        active_store.hydrate_build_from_rows(tenant_id, kb_id, doc_uid, doc.active_build_uid, updated_chunks)
+
+    return {
+        "doc_uid": doc.doc_uid,
+        "tags": [t.strip() for t in (tags or []) if t.strip()],
+        "directory_id": directory_id or "",
+    }
+
+
+async def reparse_document(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    doc_uid: str,
+    wait_timeout_ms: int = 12000,
+    settings: BaseConfig | None = None,
+    storage_client: RustFSClient | None = None,
+    opensearch_gateway: OpenSearchGateway | None = None,
+    model_gateway: ModelGatewayClient | None = None,
+    vision_registry: VisionProviderRegistry | None = None,
+) -> dict[str, Any]:
+    """从对象存储读取原件并强制触发新一版蓝绿解析构建。"""
+    doc = (
+        await db.execute(
+            select(KbDocument).where(
+                KbDocument.tenant_id == tenant_id,
+                KbDocument.kb_id == kb_id,
+                KbDocument.doc_uid == doc_uid,
+            ),
+        )
+    ).scalar_one_or_none()
+    if doc is None:
+        raise CustomException(status_code=404, detail=f"文档不存在: doc_uid={doc_uid}", custom_code=40401)
+
+    cfg = settings or get_config()
+    storage = _resolve_storage_client(storage_client, cfg)
+    raw_bytes = await _storage_get_bytes(storage, storage.bucket_raw, doc.raw_object_key)
+
+    caller_tags: list[str] = []
+    directory_id: str | None = None
+    if doc.active_build_uid:
+        build = (
+            await db.execute(select(KbDocBuild).where(KbDocBuild.build_uid == doc.active_build_uid))
+        ).scalar_one_or_none()
+        if build is not None and isinstance(build.manifest_json, dict):
+            raw_tags = build.manifest_json.get("caller_tags")
+            if isinstance(raw_tags, list):
+                caller_tags = [str(t) for t in raw_tags if str(t).strip()]
+            raw_dir = build.manifest_json.get("directory_id")
+            if isinstance(raw_dir, str) and raw_dir:
+                directory_id = raw_dir
+
+    return await submit_document(
+        db,
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        title=doc.title,
+        raw_bytes=raw_bytes,
+        mime_type=doc.mime_type,
+        client_doc_id=doc.client_doc_id,
+        effective_date=doc.effective_date,
+        caller_tags=caller_tags,
+        directory_id=directory_id,
+        force_reparse=True,
+        existing_doc_uid=doc.doc_uid,
+        wait_timeout_ms=wait_timeout_ms,
+        settings=cfg,
+        storage_client=storage,
+        opensearch_gateway=opensearch_gateway,
+        model_gateway=model_gateway,
+        vision_registry=vision_registry,
+    )
+
+
+async def update_canonical_tag(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    tag_id: int,
+    canonical_name: str | None = None,
+    dimension: str | None = None,
+    aliases: list[str] | None = None,
+) -> dict[str, Any]:
+    """更新标准标签池中的标签名称、维度与同义词别名列表。"""
+    row = (
+        await db.execute(
+            select(KbCanonicalTag).where(
+                KbCanonicalTag.id == tag_id,
+                KbCanonicalTag.tenant_id == tenant_id,
+                KbCanonicalTag.kb_id == kb_id,
+            ),
+        )
+    ).scalar_one_or_none()
+    if row is None:
+        raise CustomException(status_code=404, detail=f"标准标签不存在: id={tag_id}", custom_code=40416)
+
+    if canonical_name is not None and canonical_name.strip():
+        row.canonical_name = canonical_name.strip()
+    if dimension is not None and dimension.strip():
+        row.dimension = dimension.strip()
+    if aliases is not None:
+        row.aliases_json = list(dict.fromkeys(a.strip() for a in aliases if a.strip()))
+
+    await db.commit()
+    await db.refresh(row)
+    return {
+        "id": int(row.id),
+        "dimension": row.dimension,
+        "canonical_name": row.canonical_name,
+        "aliases": list(row.aliases_json or []),
+        "doc_freq": int(row.doc_freq),
+        "merged_into_id": int(row.merged_into_id) if row.merged_into_id is not None else None,
+    }
+
+
+async def delete_canonical_tag(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    tag_id: int,
+) -> dict[str, Any]:
+    """删除标准标签池中的指定标签记录。"""
+    row = (
+        await db.execute(
+            select(KbCanonicalTag).where(
+                KbCanonicalTag.id == tag_id,
+                KbCanonicalTag.tenant_id == tenant_id,
+                KbCanonicalTag.kb_id == kb_id,
+            ),
+        )
+    ).scalar_one_or_none()
+    if row is None:
+        raise CustomException(status_code=404, detail=f"标准标签不存在: id={tag_id}", custom_code=40416)
+    await db.delete(row)
+    await db.commit()
+    return {"id": tag_id, "deleted": True}
+
+
+async def get_kb_lineage(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    kb_id: str,
+) -> dict[str, Any]:
+    """查询知识库真实文档版本血缘链、跨文档关系边与废止拦截墓碑。"""
+    docs = list(
+        (
+            await db.execute(
+                select(KbDocument)
+                .where(
+                    KbDocument.tenant_id == tenant_id,
+                    KbDocument.kb_id == kb_id,
+                    KbDocument.lifecycle_status != DocumentLifecycleStatus.DELETED.value,
+                )
+                .order_by(KbDocument.id.desc()),
+            )
+        )
+        .scalars()
+        .all(),
+    )
+    docs_by_uid = {doc.doc_uid: doc for doc in docs}
+    refs = list(
+        (
+            await db.execute(
+                select(KbDocReference)
+                .where(
+                    KbDocReference.tenant_id == tenant_id,
+                    KbDocReference.kb_id == kb_id,
+                    KbDocReference.ref_status == DocReferenceStatus.ACTIVE.value,
+                )
+                .order_by(KbDocReference.id.desc()),
+            )
+        )
+        .scalars()
+        .all(),
+    )
+    tombstones = list(
+        (
+            await db.execute(
+                select(KbPendingLineageTombstone)
+                .where(
+                    KbPendingLineageTombstone.tenant_id == tenant_id,
+                    KbPendingLineageTombstone.kb_id == kb_id,
+                )
+                .order_by(KbPendingLineageTombstone.id.desc()),
+            )
+        )
+        .scalars()
+        .all(),
+    )
+
+    series_groups: dict[str, list[dict[str, Any]]] = {}
+    for doc in docs:
+        key = doc.std_series_key or doc.title
+        series_groups.setdefault(key, []).append(
+            {
+                "doc_uid": doc.doc_uid,
+                "title": doc.title,
+                "std_code": doc.std_series_key or f"DOC-v{int(doc.active_version or doc.latest_version)}",
+                "std_year": int(doc.std_year) if doc.std_year is not None else None,
+                "active_version": int(doc.active_version),
+                "lifecycle_status": doc.lifecycle_status,
+                "superseded_by_doc_uid": doc.superseded_by_doc_uid,
+                "effective_date": doc.effective_date.isoformat() if doc.effective_date else None,
+            },
+        )
+
+    return {
+        "tenant_id": tenant_id,
+        "kb_id": kb_id,
+        "version_groups": [
+            {"series_key": sk, "documents": items}
+            for sk, items in series_groups.items()
+        ],
+        "relations": [
+            {
+                "id": int(ref.id),
+                "src_doc_uid": ref.src_doc_uid,
+                "src_title": docs_by_uid[ref.src_doc_uid].title if ref.src_doc_uid in docs_by_uid else ref.src_doc_uid,
+                "rel_type": ref.rel_type,
+                "dst_doc_uid": ref.dst_doc_uid,
+                "dst_title": docs_by_uid[ref.dst_doc_uid].title if ref.dst_doc_uid and ref.dst_doc_uid in docs_by_uid else (ref.dst_std_key or "未入库目标"),
+                "dst_std_key": ref.dst_std_key,
+                "dst_clause": ref.dst_clause,
+            }
+            for ref in refs
+        ],
+        "tombstones": [
+            {
+                "id": int(tm.id),
+                "target_std_key": tm.target_std_key,
+                "target_max_year": int(tm.target_max_year) if tm.target_max_year is not None else None,
+                "declared_by_doc_uid": tm.declared_by_doc_uid,
+                "declared_by_title": docs_by_uid[tm.declared_by_doc_uid].title if tm.declared_by_doc_uid in docs_by_uid else tm.declared_by_doc_uid,
+                "rel_type": tm.rel_type,
+                "effective_date": tm.effective_date.isoformat() if tm.effective_date is not None else None,
+            }
+            for tm in tombstones
+        ],
+    }
+
+
+async def create_lineage_tombstone(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    target_std_key: str,
+    declared_by_doc_uid: str,
+    rel_type: str = "SUPERSEDES",
+    effective_date: date | None = None,
+    abolish_matching_docs: bool = True,
+) -> dict[str, Any]:
+    """人工登记标准替代或修订墓碑，并在需要时同步废止库内匹配旧版文档。"""
+    cleaned_key = target_std_key.strip()
+    tombstone = KbPendingLineageTombstone(
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        target_std_key=cleaned_key,
+        target_max_year=None,
+        declared_by_doc_uid=declared_by_doc_uid,
+        rel_type=rel_type,
+        effective_date=effective_date,
+    )
+    db.add(tombstone)
+
+    abolished_uids: list[str] = []
+    if rel_type == LineageRelType.SUPERSEDES.value and abolish_matching_docs:
+        candidates = list(
+            (
+                await db.execute(
+                    select(KbDocument).where(
+                        KbDocument.tenant_id == tenant_id,
+                        KbDocument.kb_id == kb_id,
+                        KbDocument.doc_uid != declared_by_doc_uid,
+                        KbDocument.lifecycle_status != DocumentLifecycleStatus.DELETED.value,
+                    ),
+                )
+            )
+            .scalars()
+            .all(),
+        )
+        lowered = cleaned_key.lower()
+        for doc in candidates:
+            if (doc.std_series_key and doc.std_series_key.lower() == lowered) or lowered in doc.title.lower():
+                doc.lifecycle_status = DocumentLifecycleStatus.ABOLISHED.value
+                doc.superseded_by_doc_uid = declared_by_doc_uid
+                abolished_uids.append(doc.doc_uid)
+                db.add(
+                    KbDocReference(
+                        tenant_id=tenant_id,
+                        kb_id=kb_id,
+                        src_doc_uid=declared_by_doc_uid,
+                        rel_type=DocRelationType.SUPERSEDES.value,
+                        dst_doc_uid=doc.doc_uid,
+                        dst_std_key=cleaned_key,
+                        ref_status=DocReferenceStatus.ACTIVE.value,
+                    ),
+                )
+
+    await db.commit()
+    await db.refresh(tombstone)
+    return {
+        "id": int(tombstone.id),
+        "target_std_key": tombstone.target_std_key,
+        "declared_by_doc_uid": tombstone.declared_by_doc_uid,
+        "rel_type": tombstone.rel_type,
+        "effective_date": tombstone.effective_date.isoformat() if tombstone.effective_date else None,
+        "abolished_doc_uids": abolished_uids,
+    }
+
+
+async def delete_lineage_tombstone(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    tombstone_id: int,
+) -> dict[str, Any]:
+    """删除指定的待决废止拦截墓碑记录。"""
+    row = (
+        await db.execute(
+            select(KbPendingLineageTombstone).where(
+                KbPendingLineageTombstone.id == tombstone_id,
+                KbPendingLineageTombstone.tenant_id == tenant_id,
+                KbPendingLineageTombstone.kb_id == kb_id,
+            ),
+        )
+    ).scalar_one_or_none()
+    if row is None:
+        raise CustomException(status_code=404, detail=f"拦截记录不存在: id={tombstone_id}", custom_code=40417)
+    await db.delete(row)
+    await db.commit()
+    return {"id": tombstone_id, "deleted": True}

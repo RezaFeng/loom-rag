@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { Collapsible } from '@animate-ui/react/primitives/base-ui/collapsible';
 import {
   ChevronDown,
@@ -23,7 +23,7 @@ import {
 } from '@/lib/api-client';
 import { useToast } from '@/components/ui/toast';
 import { cn } from '@/lib/utils';
-import type { KnowledgeBaseSummary, QaMessage, RetrievalHit, RetrievalResponseView } from '@/types/console';
+import type { DocumentRecord, KnowledgeBaseSummary, QaMessage, RetrievalHit, RetrievalResponseView } from '@/types/console';
 
 const PROFILE_OPTIONS = [
   { value: 'default', label: '方案：混合检索默认' },
@@ -41,6 +41,7 @@ export interface RetrievalPageProps {
   kbs: KnowledgeBaseSummary[];
   activeKbId: string;
   isLiveMode: boolean;
+  documents?: DocumentRecord[];
   onChangeKb: (kbId: string) => void;
   activeTab: 'diagnostics' | 'qa';
   compareOpen: boolean;
@@ -49,10 +50,98 @@ export interface RetrievalPageProps {
   onLatestResultChange?: (res: RetrievalResponseView) => void;
 }
 
+const EMPTY_LIVE_RESULT: RetrievalResponseView = {
+  query: '',
+  profile: 'default',
+  releaseCode: '',
+  intent: '常规混合检索',
+  totalDurationMs: 0,
+  keywordWeight: 58,
+  semanticWeight: 42,
+  hits: [],
+  facets: {},
+  stages: [],
+  rawMeta: {},
+};
+
+function mapRetrieveApiResponse(res: {
+  query: string;
+  profile: string;
+  release_code: string;
+  intent: string;
+  evidences: Array<Record<string, unknown>>;
+  facets: Record<string, number>;
+  _meta: Record<string, unknown>;
+  trace?: Record<string, unknown> | null;
+}): RetrievalResponseView {
+  const rawCitations = (res._meta?.citations as Array<Record<string, unknown>> | undefined) ?? [];
+  const citeByRef = new Map<string, Record<string, unknown>>();
+  for (const c of rawCitations) {
+    if (c && typeof c === 'object' && c.ref_id) citeByRef.set(String(c.ref_id), c);
+  }
+  const mappedHits: RetrievalHit[] = (Array.isArray(res.evidences) ? res.evidences : []).map((ev, idx) => {
+    const refKey = String(ev.ref_id ?? ev.ref ?? `c${idx + 1}`);
+    const cite = citeByRef.get(refKey);
+    const rawBoxes = Array.isArray(cite?.prov_boxes) ? cite.prov_boxes : [];
+    const provBoxes = rawBoxes
+      .filter((b): b is Record<string, unknown> => Boolean(b && typeof b === 'object'))
+      .map((b) => ({
+        bbox: (Array.isArray(b.bbox) && b.bbox.length === 4 ? b.bbox : [0, 0, 1000, 1000]) as [number, number, number, number],
+        pageNo: Number(b.page_no ?? cite?.page_start ?? 1),
+        layer: 'BODY' as const,
+        precision: (b.precision as 'PrecExactElement' | 'PrecRegionBand' | 'PrecPageAnchor') ?? 'PrecPageAnchor',
+        label: '命中区域',
+      }));
+    return {
+      rank: Number(ev.rank ?? idx + 1),
+      refKey,
+      docUid: String(ev.doc_uid ?? cite?.doc_uid ?? `doc-${idx}`),
+      docTitle: String(ev.doc_title ?? cite?.doc_title ?? '企业制度文档'),
+      stdCode: String(cite?.std_code ?? ev.std_code ?? 'DOC'),
+      pageStart: Number(cite?.page_start ?? ev.page_start ?? 1),
+      headingPath: String(ev.heading_path ?? cite?.heading_path ?? '正文'),
+      excerpt: String(ev.raw_text ?? ev.content ?? ev.text ?? ev.chunk_text ?? ''),
+      fusedScore: Number(ev.score ?? 0),
+      matchTag: ev.is_amendment ? '修订补丁' : ev.protected ? '精准文号优先' : ev.is_ref_walk ? '关联引用补全' : '混合融合',
+      lifecycleStatus: String(ev.lifecycle_status ?? 'ACTIVE') as RetrievalHit['lifecycleStatus'],
+      tags: Array.isArray(ev.tag_facets) ? ev.tag_facets.map((t) => formatFacetLabel(String(t))) : ['现行'],
+      isAmendmentPinned: Boolean(ev.is_amendment),
+      amendmentSummary: ev.is_amendment ? '已自动置顶关联最新局部修订条款' : undefined,
+      provBoxes,
+    };
+  });
+  const traceStagesRaw = (res.trace?.stages as Array<Record<string, unknown>> | undefined) ?? [];
+  const totalMs = traceStagesRaw.reduce((sum, s) => sum + Number(s.duration_ms ?? 0), 0);
+  const formattedFacets: Record<string, number> = {};
+  for (const [fk, fv] of Object.entries(res.facets ?? {})) {
+    formattedFacets[formatFacetLabel(fk)] = fv;
+  }
+  return {
+    query: res.query,
+    profile: res.profile,
+    releaseCode: res.release_code,
+    intent: formatIntentLabel(res.intent),
+    totalDurationMs: Math.max(1, Math.round(totalMs || 1)),
+    keywordWeight: 58,
+    semanticWeight: 42,
+    hits: mappedHits,
+    facets: formattedFacets,
+    stages: traceStagesRaw.map((st, idx) => ({
+      step: idx + 1,
+      title: translateOpName(String(st.op ?? ''), String(st.node_id ?? `步骤 ${idx + 1}`)),
+      detail: formatTraceDetail(st.detail),
+      durationMs: Number(Number(st.duration_ms ?? 0).toFixed(2)),
+      ratio: Math.min(100, Math.max(8, Math.round((Number(st.duration_ms ?? 1) / Math.max(1, totalMs || 20)) * 100))),
+    })),
+    rawMeta: res._meta ?? {},
+  };
+}
+
 export function RetrievalPage({
   kbs,
   activeKbId,
   isLiveMode,
+  documents = [],
   onChangeKb,
   activeTab,
   compareOpen,
@@ -61,117 +150,153 @@ export function RetrievalPage({
   onLatestResultChange,
 }: RetrievalPageProps) {
   const { pushToast } = useToast();
-  const [query, setQuery] = useState(INITIAL_RETRIEVAL_DEMO.query);
+  const seedDocQuery = documents[0]?.title.replace(/\.[^.]+$/, '') ?? '';
+  const [query, setQuery] = useState(() => (isLiveMode ? seedDocQuery : INITIAL_RETRIEVAL_DEMO.query));
   const [profile, setProfile] = useState('default');
   const [domainFilter, setDomainFilter] = useState('all');
+  const [domainOptions, setDomainOptions] = useState<Array<{ value: string; label: string }>>([
+    { value: 'all', label: '领域：全部范围' },
+    { value: 'org_domain:信息安全', label: '领域：信息安全' },
+    { value: 'org_domain:数据治理', label: '领域：数据治理' },
+  ]);
   const [includeAbolished, setIncludeAbolished] = useState(false);
   const [running, setRunning] = useState(false);
-  const [result, setResult] = useState<RetrievalResponseView>(INITIAL_RETRIEVAL_DEMO);
-  const [selectedRef, setSelectedRef] = useState<string>('c1');
+  const [result, setResult] = useState<RetrievalResponseView>(isLiveMode ? EMPTY_LIVE_RESULT : INITIAL_RETRIEVAL_DEMO);
+  const [selectedRef, setSelectedRef] = useState<string>(isLiveMode ? '' : 'c1');
   const [difySummary, setDifySummary] = useState<string>('');
 
-  const [qaMessages, setQaMessages] = useState<QaMessage[]>(INITIAL_QA_MESSAGES);
+  const [qaMessages, setQaMessages] = useState<QaMessage[]>(() =>
+    isLiveMode
+      ? [
+          {
+            id: 'qa-live-welcome',
+            role: 'assistant',
+            content:
+              documents.length > 0
+                ? `已连接知识库（共 ${documents.length} 篇实时文档）。请输入业务问题，系统将执行真实混合检索并附带原文溯源引用。`
+                : '当前知识库暂无文档，请先在「知识库」页面上传文档后再进行实时问答。',
+          },
+        ]
+      : INITIAL_QA_MESSAGES,
+  );
   const [qaInput, setQaInput] = useState('');
   const [activeCitationIdx, setActiveCitationIdx] = useState(0);
 
   const [planA, setPlanA] = useState('default');
   const [planB, setPlanB] = useState('fast');
+  const [comparePairKey, setComparePairKey] = useState('');
+  const [compareResA, setCompareResA] = useState<RetrievalResponseView | null>(null);
+  const [compareResB, setCompareResB] = useState<RetrievalResponseView | null>(null);
+
+  const effectiveQuery = query || (isLiveMode ? seedDocQuery : '');
+  const activeCompareKey = `${planA}:${planB}:${effectiveQuery.trim()}`;
+  const compareLoading = isLiveMode && compareOpen && Boolean(effectiveQuery.trim()) && comparePairKey !== activeCompareKey;
+
+  const executeLiveSearch = useCallback(
+    async (targetQuery: string, silent = false) => {
+      const q = targetQuery.trim();
+      if (!q) return;
+      setRunning(true);
+      setDifySummary('');
+      try {
+        const res = await kbApi.retrieve(
+          activeKbId,
+          {
+            query: q,
+            profile,
+            top_k: 8,
+            include_abolished: includeAbolished,
+            tag_filters: domainFilter === 'all' ? [] : [domainFilter],
+            debug_trace: true,
+          },
+          includeAbolished,
+        );
+        const nextResult = mapRetrieveApiResponse(res);
+        setResult(nextResult);
+        onLatestResultChange?.(nextResult);
+        setSelectedRef(nextResult.hits[0]?.refKey ?? '');
+        if (!silent) pushToast(`检索诊断完成，命中 ${nextResult.hits.length} 条结果`, 'success');
+      } catch (err) {
+        if (isLiveMode && err instanceof ApiClientError) {
+          if (!silent) pushToast(`检索失败：${err.message}`, 'danger');
+          return;
+        }
+        if (!isLiveMode) {
+          setResult({ ...INITIAL_RETRIEVAL_DEMO, query: q });
+          if (!silent) pushToast('已使用离线演示数据完成召回诊断', 'info');
+        }
+      } finally {
+        setRunning(false);
+      }
+    },
+    [activeKbId, domainFilter, includeAbolished, isLiveMode, onLatestResultChange, profile, pushToast],
+  );
+
+  useEffect(() => {
+    if (!isLiveMode) return;
+    let active = true;
+    kbApi
+      .getTagPool(activeKbId)
+      .then((pool) => {
+        if (!active) return;
+        const dynamicOpts = pool.tags.slice(0, 12).map((t) => ({
+          value: `${t.dimension}:${t.canonical_name}`,
+          label: `标签：${t.canonical_name}`,
+        }));
+        setDomainOptions([{ value: 'all', label: '领域：全部范围' }, ...dynamicOpts]);
+        setDomainFilter('all');
+      })
+      .catch(() => {
+        if (active) setDomainOptions([{ value: 'all', label: '领域：全部范围' }]);
+      });
+
+    if (seedDocQuery) {
+      kbApi
+        .retrieve(activeKbId, { query: seedDocQuery, profile: 'default', top_k: 8, debug_trace: true })
+        .then((res) => {
+          if (!active) return;
+          const next = mapRetrieveApiResponse(res);
+          setResult(next);
+          onLatestResultChange?.(next);
+          setSelectedRef(next.hits[0]?.refKey ?? '');
+        })
+        .catch(() => {});
+    }
+    return () => {
+      active = false;
+    };
+  }, [isLiveMode, activeKbId, seedDocQuery, onLatestResultChange]);
+
+  useEffect(() => {
+    if (!compareOpen || !isLiveMode) return;
+    const q = effectiveQuery.trim();
+    if (!q) return;
+    let active = true;
+    const targetKey = `${planA}:${planB}:${q}`;
+    Promise.all([
+      kbApi.retrieve(activeKbId, { query: q, profile: planA, top_k: 5, debug_trace: true }),
+      kbApi.retrieve(activeKbId, { query: q, profile: planB, top_k: 5, debug_trace: true }),
+    ])
+      .then(([resA, resB]) => {
+        if (!active) return;
+        setCompareResA(mapRetrieveApiResponse(resA));
+        setCompareResB(mapRetrieveApiResponse(resB));
+        setComparePairKey(targetKey);
+      })
+      .catch(() => {
+        if (active) {
+          setCompareResA(null);
+          setCompareResB(null);
+          setComparePairKey(targetKey);
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [compareOpen, isLiveMode, activeKbId, planA, planB, effectiveQuery]);
 
   const runSearch = async () => {
-    const q = query.trim();
-    if (!q) return;
-    setRunning(true);
-    setDifySummary('');
-    try {
-      const res = await kbApi.retrieve(
-        activeKbId,
-        {
-          query: q,
-          profile,
-          top_k: 8,
-          include_abolished: includeAbolished,
-          tag_filters: domainFilter === 'all' ? [] : [domainFilter],
-          debug_trace: true,
-        },
-        includeAbolished,
-      );
-      const rawCitations = (res._meta?.citations as Array<Record<string, unknown>> | undefined) ?? [];
-      const citeByRef = new Map<string, Record<string, unknown>>();
-      for (const c of rawCitations) {
-        if (c && typeof c === 'object' && c.ref_id) citeByRef.set(String(c.ref_id), c);
-      }
-      const mappedHits: RetrievalHit[] = (Array.isArray(res.evidences) ? res.evidences : []).map((ev, idx) => {
-        const refKey = String(ev.ref_id ?? ev.ref ?? `c${idx + 1}`);
-        const cite = citeByRef.get(refKey);
-        const rawBoxes = Array.isArray(cite?.prov_boxes) ? cite.prov_boxes : [];
-        const provBoxes = rawBoxes
-          .filter((b): b is Record<string, unknown> => Boolean(b && typeof b === 'object'))
-          .map((b) => ({
-            bbox: (Array.isArray(b.bbox) && b.bbox.length === 4 ? b.bbox : [0, 0, 1000, 1000]) as [number, number, number, number],
-            pageNo: Number(b.page_no ?? cite?.page_start ?? 1),
-            layer: 'BODY' as const,
-            precision: (b.precision as 'PrecExactElement' | 'PrecRegionBand' | 'PrecPageAnchor') ?? 'PrecPageAnchor',
-            label: '命中区域',
-          }));
-        return {
-          rank: Number(ev.rank ?? idx + 1),
-          refKey,
-          docUid: String(ev.doc_uid ?? cite?.doc_uid ?? `doc-${idx}`),
-          docTitle: String(ev.doc_title ?? cite?.doc_title ?? '企业制度文档'),
-          stdCode: String(cite?.std_code ?? ev.std_code ?? 'DOC'),
-          pageStart: Number(cite?.page_start ?? ev.page_start ?? 1),
-          headingPath: String(ev.heading_path ?? cite?.heading_path ?? '正文'),
-          excerpt: String(ev.raw_text ?? ev.content ?? ev.text ?? ev.chunk_text ?? ''),
-          fusedScore: Number(ev.score ?? 0),
-          matchTag: ev.is_amendment ? '修订补丁' : ev.protected ? '精准文号优先' : ev.is_ref_walk ? '关联引用补全' : '混合融合',
-          lifecycleStatus: String(ev.lifecycle_status ?? 'ACTIVE') as RetrievalHit['lifecycleStatus'],
-          tags: Array.isArray(ev.tag_facets) ? ev.tag_facets.map((t) => formatFacetLabel(String(t))) : ['现行'],
-          isAmendmentPinned: Boolean(ev.is_amendment),
-          amendmentSummary: ev.is_amendment ? '已自动置顶关联最新局部修订条款' : undefined,
-          provBoxes,
-        };
-      });
-      const traceStagesRaw = (res.trace?.stages as Array<Record<string, unknown>> | undefined) ?? [];
-      const totalMs = traceStagesRaw.reduce((sum, s) => sum + Number(s.duration_ms ?? 0), 0);
-      const formattedFacets: Record<string, number> = {};
-      for (const [fk, fv] of Object.entries(res.facets ?? {})) {
-        formattedFacets[formatFacetLabel(fk)] = fv;
-      }
-      const nextResult: RetrievalResponseView = {
-        query: res.query,
-        profile: res.profile,
-        releaseCode: res.release_code,
-        intent: formatIntentLabel(res.intent),
-        totalDurationMs: Math.max(1, Math.round(totalMs || 1)),
-        keywordWeight: 58,
-        semanticWeight: 42,
-        hits: mappedHits,
-        facets: formattedFacets,
-        stages: traceStagesRaw.length
-          ? traceStagesRaw.map((st, idx) => ({
-              step: idx + 1,
-              title: translateOpName(String(st.op ?? ''), String(st.node_id ?? `步骤 ${idx + 1}`)),
-              detail: formatTraceDetail(st.detail),
-              durationMs: Number(Number(st.duration_ms ?? 0).toFixed(2)),
-              ratio: Math.min(100, Math.max(8, Math.round((Number(st.duration_ms ?? 1) / Math.max(1, totalMs || 20)) * 100))),
-            }))
-          : INITIAL_RETRIEVAL_DEMO.stages,
-        rawMeta: res._meta ?? {},
-      };
-      setResult(nextResult);
-      onLatestResultChange?.(nextResult);
-      if (mappedHits.length > 0) setSelectedRef(mappedHits[0].refKey);
-      pushToast(`检索诊断完成，命中 ${mappedHits.length} 条结果`, 'success');
-    } catch (err) {
-      if (isLiveMode && err instanceof ApiClientError) {
-        pushToast(`检索失败：${err.message}`, 'danger');
-        return;
-      }
-      setResult({ ...INITIAL_RETRIEVAL_DEMO, query: q });
-      pushToast('已使用离线演示数据完成召回诊断', 'info');
-    } finally {
-      setRunning(false);
-    }
+    await executeLiveSearch(effectiveQuery, false);
   };
 
   const runDifyCheck = async () => {
@@ -413,7 +538,7 @@ export function RetrievalPage({
         <div className="bg-canvas border border-nw-line rounded-[12px] p-3.5 flex flex-col gap-3">
           <div className="flex items-center gap-2.5">
             <AppInput
-              value={query}
+              value={effectiveQuery}
               onChange={(e) => setQuery(e.target.value)}
               placeholder="输入业务问题、规范名称或条款编号..."
               onKeyDown={(e) => {
@@ -439,11 +564,7 @@ export function RetrievalPage({
               compact
               value={domainFilter}
               onValueChange={setDomainFilter}
-              options={[
-                { value: 'all', label: '领域：全部范围' },
-                { value: 'org_domain:信息安全', label: '领域：信息安全' },
-                { value: 'org_domain:数据治理', label: '领域：数据治理' },
-              ]}
+              options={domainOptions}
               ariaLabel="按领域筛选"
             />
             <label className="inline-flex items-center gap-2 text-[12px] text-nw-body ml-1">
@@ -644,62 +765,127 @@ export function RetrievalPage({
           </div>
         </div>
 
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-          {[
-            { label: '前 5 命中率', val: '0.94 / 0.71', delta: '提升 0.23', tone: 'success' as const },
-            { label: '综合相关性', val: '0.88 / 0.62', delta: '提升 0.26', tone: 'success' as const },
-            { label: '修订补丁命中', val: '命中 / 未召回', delta: '避免引用旧版风险', tone: 'info' as const },
-            { label: '响应耗时', val: '142 / 72 ms', delta: '多出 70 ms', tone: 'warning' as const },
-          ].map((m) => (
-            <div key={m.label} className="p-3.5 rounded-[10px] border border-nw-line bg-surface-subtle flex flex-col gap-1.5">
-              <span className="text-[12px] text-nw-muted">{m.label}</span>
-              <span className="text-[14px] font-semibold text-nw-ink tabular-nums">{m.val}</span>
-              <AppBadge tone={m.tone} dense>{m.delta}</AppBadge>
-            </div>
-          ))}
-        </div>
+        {(() => {
+          const hitsA = isLiveMode ? (compareResA?.hits ?? []) : result.hits.slice(0, 3);
+          const hitsB = isLiveMode ? (compareResB?.hits ?? []) : [];
+          const avgA = hitsA.length ? hitsA.reduce((s, h) => s + h.fusedScore, 0) / hitsA.length : 0;
+          const avgB = hitsB.length ? hitsB.reduce((s, h) => s + h.fusedScore, 0) / hitsB.length : 0;
+          const durA = compareResA?.totalDurationMs ?? result.totalDurationMs;
+          const durB = compareResB?.totalDurationMs ?? 72;
+          const amendA = hitsA.some((h) => h.isAmendmentPinned);
+          const amendB = hitsB.some((h) => h.isAmendmentPinned);
+          const cards = isLiveMode
+            ? [
+                {
+                  label: '命中条数 (A / B)',
+                  val: `${hitsA.length} / ${hitsB.length}`,
+                  delta: compareLoading ? '计算中...' : `差值 ${hitsA.length - hitsB.length >= 0 ? '+' : ''}${hitsA.length - hitsB.length}`,
+                  tone: 'success' as const,
+                },
+                {
+                  label: '平均融合分 (A / B)',
+                  val: `${avgA.toFixed(3)} / ${avgB.toFixed(3)}`,
+                  delta: `差值 ${(avgA - avgB) >= 0 ? '+' : ''}${(avgA - avgB).toFixed(3)}`,
+                  tone: 'success' as const,
+                },
+                {
+                  label: '修订补丁命中',
+                  val: `${amendA ? '命中' : '无'} / ${amendB ? '命中' : '无'}`,
+                  delta: amendA && !amendB ? '方案 A 覆盖修订补丁' : '实时核验',
+                  tone: 'info' as const,
+                },
+                {
+                  label: '响应耗时',
+                  val: `${durA} / ${durB} ms`,
+                  delta: `差值 ${durA - durB >= 0 ? '+' : ''}${durA - durB} ms`,
+                  tone: 'warning' as const,
+                },
+              ]
+            : [
+                { label: '前 5 命中率', val: '0.94 / 0.71', delta: '提升 0.23', tone: 'success' as const },
+                { label: '综合相关性', val: '0.88 / 0.62', delta: '提升 0.26', tone: 'success' as const },
+                { label: '修订补丁命中', val: '命中 / 未召回', delta: '避免引用旧版风险', tone: 'info' as const },
+                { label: '响应耗时', val: '142 / 72 ms', delta: '多出 70 ms', tone: 'warning' as const },
+              ];
+          return (
+            <>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                {cards.map((m) => (
+                  <div key={m.label} className="p-3.5 rounded-[10px] border border-nw-line bg-surface-subtle flex flex-col gap-1.5">
+                    <span className="text-[12px] text-nw-muted">{m.label}</span>
+                    <span className="text-[14px] font-semibold text-nw-ink tabular-nums">{m.val}</span>
+                    <AppBadge tone={m.tone} dense>{m.delta}</AppBadge>
+                  </div>
+                ))}
+              </div>
 
-        <div className="grid grid-cols-2 gap-3.5">
-          <div className="flex flex-col gap-2.5">
-            <div className="flex items-center justify-between">
-              <span className="text-[13px] font-semibold text-nw-ink">混合检索策略</span>
-              <AppBadge tone="info" dense>含语义与修订联动</AppBadge>
-            </div>
-            {result.hits.slice(0, 3).map((hit) => (
-              <div key={hit.refKey} className="p-3.5 rounded-[10px] border border-nw-line bg-canvas flex flex-col gap-1.5">
-                <div className="flex items-center justify-between">
-                  <span className="text-[12px] font-semibold text-nw-type-accent tabular-nums">第 {hit.rank} 名 {hit.fusedScore.toFixed(3)}</span>
-                  <AppBadge tone="success" dense>{hit.matchTag}</AppBadge>
+              <div className="grid grid-cols-2 gap-3.5">
+                <div className="flex flex-col gap-2.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[13px] font-semibold text-nw-ink">方案 A（{planA}）</span>
+                    <AppBadge tone="info" dense>{compareLoading ? '检索中...' : `${hitsA.length} 条命中`}</AppBadge>
+                  </div>
+                  {hitsA.length === 0 ? (
+                    <div className="p-4 rounded-[10px] border border-nw-line text-[12px] text-nw-muted">暂无命中结果</div>
+                  ) : (
+                    hitsA.slice(0, 3).map((hit) => (
+                      <div key={hit.refKey} className="p-3.5 rounded-[10px] border border-nw-line bg-canvas flex flex-col gap-1.5">
+                        <div className="flex items-center justify-between">
+                          <span className="text-[12px] font-semibold text-nw-type-accent tabular-nums">第 {hit.rank} 名 {hit.fusedScore.toFixed(3)}</span>
+                          <AppBadge tone="success" dense>{hit.matchTag}</AppBadge>
+                        </div>
+                        <span className="text-[12px] font-medium text-nw-ink truncate">{hit.docTitle}</span>
+                        <p className="text-[12px] text-nw-body line-clamp-2">{hit.excerpt}</p>
+                      </div>
+                    ))
+                  )}
                 </div>
-                <span className="text-[12px] font-medium text-nw-ink truncate">{hit.docTitle}</span>
-                <p className="text-[12px] text-nw-body line-clamp-2">{hit.excerpt}</p>
-              </div>
-            ))}
-          </div>
 
-          <div className="flex flex-col gap-2.5">
-            <div className="flex items-center justify-between">
-              <span className="text-[13px] font-semibold text-nw-ink">仅关键词检索</span>
-              <AppBadge tone="neutral" dense>纯词法匹配</AppBadge>
-            </div>
-            <div className="p-3.5 rounded-[10px] border border-nw-line bg-canvas flex flex-col gap-1.5">
-              <div className="flex items-center justify-between">
-                <span className="text-[12px] font-semibold text-nw-ink tabular-nums">第 1 名 0.812</span>
-                <AppBadge tone="neutral" dense>同义词未展开</AppBadge>
+                <div className="flex flex-col gap-2.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[13px] font-semibold text-nw-ink">方案 B（{planB}）</span>
+                    <AppBadge tone="neutral" dense>{compareLoading ? '检索中...' : isLiveMode ? `${hitsB.length} 条命中` : '纯词法匹配'}</AppBadge>
+                  </div>
+                  {isLiveMode ? (
+                    hitsB.length === 0 ? (
+                      <div className="p-4 rounded-[10px] border border-nw-line text-[12px] text-nw-muted">暂无命中结果</div>
+                    ) : (
+                      hitsB.slice(0, 3).map((hit) => (
+                        <div key={hit.refKey} className="p-3.5 rounded-[10px] border border-nw-line bg-canvas flex flex-col gap-1.5">
+                          <div className="flex items-center justify-between">
+                            <span className="text-[12px] font-semibold text-nw-ink tabular-nums">第 {hit.rank} 名 {hit.fusedScore.toFixed(3)}</span>
+                            <AppBadge tone="neutral" dense>{hit.matchTag}</AppBadge>
+                          </div>
+                          <span className="text-[12px] font-medium text-nw-ink truncate">{hit.docTitle}</span>
+                          <p className="text-[12px] text-nw-body line-clamp-2">{hit.excerpt}</p>
+                        </div>
+                      ))
+                    )
+                  ) : (
+                    <>
+                      <div className="p-3.5 rounded-[10px] border border-nw-line bg-canvas flex flex-col gap-1.5">
+                        <div className="flex items-center justify-between">
+                          <span className="text-[12px] font-semibold text-nw-ink tabular-nums">第 1 名 0.812</span>
+                          <AppBadge tone="neutral" dense>同义词未展开</AppBadge>
+                        </div>
+                        <span className="text-[12px] font-medium text-nw-ink truncate">ENT-SEC-2025-018 访问控制规范.pdf</span>
+                        <p className="text-[12px] text-nw-body line-clamp-2">L3 核心管理账号每月复核一次。</p>
+                      </div>
+                      <div className="p-3.5 rounded-[10px] border border-semantic-danger-border bg-semantic-danger-bg/50 flex flex-col gap-1.5">
+                        <div className="flex items-center justify-between">
+                          <span className="text-[12px] font-semibold text-semantic-danger-ink">第 2 名 0.520</span>
+                          <AppBadge tone="danger" dense>缺失修订补丁</AppBadge>
+                        </div>
+                        <span className="text-[12px] font-medium text-nw-ink truncate">数据访问规范第 6.2 条局部修改单</span>
+                        <p className="text-[12px] text-nw-body">仅按关键词未能排入前 3 名，存在合规漏查风险。</p>
+                      </div>
+                    </>
+                  )}
+                </div>
               </div>
-              <span className="text-[12px] font-medium text-nw-ink truncate">ENT-SEC-2025-018 访问控制规范.pdf</span>
-              <p className="text-[12px] text-nw-body line-clamp-2">L3 核心管理账号每月复核一次。</p>
-            </div>
-            <div className="p-3.5 rounded-[10px] border border-semantic-danger-border bg-semantic-danger-bg/50 flex flex-col gap-1.5">
-              <div className="flex items-center justify-between">
-                <span className="text-[12px] font-semibold text-semantic-danger-ink">第 2 名 0.520</span>
-                <AppBadge tone="danger" dense>缺失修订补丁</AppBadge>
-              </div>
-              <span className="text-[12px] font-medium text-nw-ink truncate">数据访问规范第 6.2 条局部修改单</span>
-              <p className="text-[12px] text-nw-body">仅按关键词未能排入前 3 名，存在合规漏查风险。</p>
-            </div>
-          </div>
-        </div>
+            </>
+          );
+        })()}
       </AppSheet>
     </div>
   );

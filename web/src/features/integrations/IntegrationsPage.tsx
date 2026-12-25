@@ -1,15 +1,15 @@
-import { useEffect, useState } from 'react';
-import { Play, Plus } from 'lucide-react';
+import { useCallback, useEffect, useState } from 'react';
+import { Play, Plus, RefreshCw } from 'lucide-react';
 import { AppButton } from '@/components/ui/button';
 import { AppBadge } from '@/components/ui/badge';
 import { AppSheet } from '@/components/ui/overlays';
 import { AppCopyButton, AppInput, AppSelect } from '@/components/ui/controls';
 import { INITIAL_CREDENTIALS, INITIAL_EVENTS, INITIAL_STRUCTURED_TABLES } from '@/data/demo-data';
-import { formatEventTypeLabel, getSavedApiKey, kbApi, mapTableMeta, setSavedApiKey } from '@/lib/api-client';
+import { formatEventTypeLabel, getSavedApiKey, kbApi, mapCredentialRow, mapTableMeta, setSavedApiKey } from '@/lib/api-client';
 import { callMcpTool, type McpCallResponse, type McpToolName } from '@/lib/mcp-client';
 import { useToast } from '@/components/ui/toast';
 import { cn } from '@/lib/utils';
-import type { ApiCredentialRow, StructuredTableMeta, SystemEventRow } from '@/types/console';
+import type { ApiCredentialRow, DocumentRecord, StructuredTableMeta, SystemEventRow } from '@/types/console';
 
 const TOOL_CARDS: Array<{ name: McpToolName; desc: string }> = [
   { name: 'kb_search', desc: '多路混合检索' },
@@ -20,79 +20,123 @@ const TOOL_CARDS: Array<{ name: McpToolName; desc: string }> = [
 
 export interface IntegrationsPageProps {
   kbId: string;
+  isLiveMode: boolean;
+  documents?: DocumentRecord[];
   activeTab: 'mcp' | 'rest' | 'events';
   keysOpen: boolean;
   onKeysOpenChange: (open: boolean) => void;
 }
 
-export function IntegrationsPage({ kbId, activeTab, keysOpen, onKeysOpenChange }: IntegrationsPageProps) {
+export function IntegrationsPage({ kbId, isLiveMode, documents = [], activeTab, keysOpen, onKeysOpenChange }: IntegrationsPageProps) {
   const { pushToast } = useToast();
   const [selectedTool, setSelectedTool] = useState<McpToolName>('kb_query_table');
-  const [tables, setTables] = useState<StructuredTableMeta[]>(INITIAL_STRUCTURED_TABLES);
-  const [selectedTableUid, setSelectedTableUid] = useState(INITIAL_STRUCTURED_TABLES[0].tableUid);
-  const [searchQuery, setSearchQuery] = useState('L3 核心系统权限复核周期');
-  const [docUidInput, setDocUidInput] = useState('doc-access-policy-2025');
-  const [nodeIdInput, setNodeIdInput] = useState('n-2-2');
-  const [filtersJson, setFiltersJson] = useState('[{"column":"权限级别","op":"contains","value":"L3"}]');
+  const [tables, setTables] = useState<StructuredTableMeta[]>(isLiveMode ? [] : INITIAL_STRUCTURED_TABLES);
+  const [selectedTableUid, setSelectedTableUid] = useState(isLiveMode ? '' : INITIAL_STRUCTURED_TABLES[0].tableUid);
+  const [searchQuery, setSearchQuery] = useState(isLiveMode ? '' : 'L3 核心系统权限复核周期');
+  const [docUidInput, setDocUidInput] = useState(isLiveMode ? (documents[0]?.docUid ?? '') : 'doc-access-policy-2025');
+  const [nodeIdInput, setNodeIdInput] = useState(isLiveMode ? '' : 'n-2-2');
+  const [filtersJson, setFiltersJson] = useState(isLiveMode ? '[]' : '[{"column":"权限级别","op":"contains","value":"L3"}]');
   const [limitInput, setLimitInput] = useState('20');
 
   const [calling, setCalling] = useState(false);
   const [response, setResponse] = useState<McpCallResponse | null>(null);
-  const [events, setEvents] = useState<SystemEventRow[]>(INITIAL_EVENTS);
+  const [events, setEvents] = useState<SystemEventRow[]>(isLiveMode ? [] : INITIAL_EVENTS);
 
-  const [credentials, setCredentials] = useState<ApiCredentialRow[]>(INITIAL_CREDENTIALS);
+  const [credentials, setCredentials] = useState<ApiCredentialRow[]>(isLiveMode ? [] : INITIAL_CREDENTIALS);
   const [newKeyName, setNewKeyName] = useState('');
   const [localTokenInput, setLocalTokenInput] = useState(getSavedApiKey());
 
   const originBase = typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:8080';
+
+  const loadEvents = useCallback(() => {
+    kbApi
+      .getEvents(kbId, 0, 50)
+      .then((res) => {
+        const list = (res.events ?? []) as Array<Record<string, unknown>>;
+        setEvents(
+          list.map((ev, idx) => ({
+            seq: Number(ev.seq ?? idx + 1),
+            time: `序号 ${Number(ev.seq ?? idx + 1)}`,
+            queueLabel: formatEventTypeLabel(String(ev.event_type ?? '变更事件')),
+            title: `文档 ${String(ev.doc_uid ?? '')} 版本 ${String(ev.doc_version ?? 1)}`,
+            statusLabel: Number(ev.done_mask ?? 0) >= Number(ev.target_mask ?? 1) ? '已完成' : '待投递',
+            tone: Number(ev.done_mask ?? 0) >= Number(ev.target_mask ?? 1) ? 'success' : 'info',
+            durationLabel: '实时',
+          })),
+        );
+      })
+      .catch(() => {
+        if (isLiveMode) setEvents([]);
+      });
+  }, [kbId, isLiveMode]);
+
+  const effectiveDocUid = docUidInput || (isLiveMode ? (documents[0]?.docUid ?? '') : 'doc-access-policy-2025');
+  const effectiveSearchQuery =
+    searchQuery || (isLiveMode ? (documents[0]?.title.replace(/\.[^.]+$/, '') ?? '') : 'L3 核心系统权限复核周期');
 
   useEffect(() => {
     let active = true;
     kbApi
       .listTables(kbId)
       .then((rows) => {
-        if (active && rows.length > 0) {
-          const mapped = mapTableMeta(rows);
-          setTables(mapped);
-          setSelectedTableUid(mapped[0].tableUid);
-        }
+        if (!active) return;
+        const mapped = mapTableMeta(rows);
+        setTables(mapped);
+        setSelectedTableUid(mapped[0]?.tableUid ?? '');
+        if (isLiveMode) setFiltersJson('[]');
       })
-      .catch(() => {});
+      .catch(() => {
+        if (active && isLiveMode) {
+          setTables([]);
+          setSelectedTableUid('');
+        }
+      });
+    if (isLiveMode) {
+      kbApi
+        .listCredentials()
+        .then((rows) => {
+          if (active) setCredentials(rows.map(mapCredentialRow));
+        })
+        .catch(() => {
+          if (active) setCredentials([]);
+        });
+    }
     if (activeTab === 'events') {
       kbApi
-        .getEvents(kbId, 0, 30)
+        .getEvents(kbId, 0, 50)
         .then((res) => {
+          if (!active) return;
           const list = (res.events ?? []) as Array<Record<string, unknown>>;
-          if (active && list.length > 0) {
-            setEvents(
-              list.map((ev, idx) => ({
-                seq: Number(ev.seq ?? idx + 1),
-                time: `序号 ${Number(ev.seq ?? idx + 1)}`,
-                queueLabel: formatEventTypeLabel(String(ev.event_type ?? '变更事件')),
-                title: `文档 ${String(ev.doc_uid ?? '')} 版本 ${String(ev.doc_version ?? 1)}`,
-                statusLabel: Number(ev.done_mask ?? 0) >= Number(ev.target_mask ?? 1) ? '已完成' : '待投递',
-                tone: Number(ev.done_mask ?? 0) >= Number(ev.target_mask ?? 1) ? 'success' : 'info',
-                durationLabel: '实时',
-              })),
-            );
-          }
+          setEvents(
+            list.map((ev, idx) => ({
+              seq: Number(ev.seq ?? idx + 1),
+              time: `序号 ${Number(ev.seq ?? idx + 1)}`,
+              queueLabel: formatEventTypeLabel(String(ev.event_type ?? '变更事件')),
+              title: `文档 ${String(ev.doc_uid ?? '')} 版本 ${String(ev.doc_version ?? 1)}`,
+              statusLabel: Number(ev.done_mask ?? 0) >= Number(ev.target_mask ?? 1) ? '已完成' : '待投递',
+              tone: Number(ev.done_mask ?? 0) >= Number(ev.target_mask ?? 1) ? 'success' : 'info',
+              durationLabel: '实时',
+            })),
+          );
         })
-        .catch(() => {});
+        .catch(() => {
+          if (active && isLiveMode) setEvents([]);
+        });
     }
     return () => {
       active = false;
     };
-  }, [kbId, activeTab]);
+  }, [kbId, activeTab, isLiveMode]);
 
   const handleInvoke = async () => {
     setCalling(true);
     let args: Record<string, unknown> = {};
     if (selectedTool === 'kb_search') {
-      args = { query: searchQuery, top_k: 5 };
+      args = { query: effectiveSearchQuery, top_k: 5 };
     } else if (selectedTool === 'kb_inspect_doc') {
-      args = { doc_uid: docUidInput };
+      args = { doc_uid: effectiveDocUid };
     } else if (selectedTool === 'kb_read') {
-      args = { doc_uid: docUidInput, node_id: nodeIdInput };
+      args = { doc_uid: effectiveDocUid, node_id: nodeIdInput || undefined };
     } else {
       let parsedFilters: unknown[] = [];
       try {
@@ -112,8 +156,19 @@ export function IntegrationsPage({ kbId, activeTab, keysOpen, onKeysOpenChange }
     setCalling(false);
   };
 
-  const handleCreateCredential = () => {
+  const handleCreateCredential = async () => {
     const label = newKeyName.trim() || `接入凭证 ${credentials.length + 1}`;
+    if (isLiveMode) {
+      try {
+        const created = await kbApi.createCredential({ name: label, scope: 'retrieve_only' });
+        setCredentials((prev) => [mapCredentialRow(created), ...prev]);
+        setNewKeyName('');
+        pushToast('已创建并持久化开放接入凭证', 'success');
+      } catch (err) {
+        pushToast(`创建凭证失败：${err instanceof Error ? err.message : '请求异常'}`, 'danger');
+      }
+      return;
+    }
     const rand = Math.random().toString(16).slice(2, 6);
     const tail = Math.random().toString(16).slice(2, 6);
     setCredentials((prev) => [
@@ -130,6 +185,21 @@ export function IntegrationsPage({ kbId, activeTab, keysOpen, onKeysOpenChange }
     ]);
     setNewKeyName('');
     pushToast('已生成本地测试凭证', 'success');
+  };
+
+  const handleRevokeCredential = async (credId: string) => {
+    if (isLiveMode) {
+      try {
+        await kbApi.revokeCredential(credId);
+        setCredentials((prev) => prev.map((c) => (c.id === credId ? { ...c, revoked: true } : c)));
+        pushToast('已吊销该凭证', 'warning');
+      } catch (err) {
+        pushToast(`吊销失败：${err instanceof Error ? err.message : '请求异常'}`, 'danger');
+      }
+      return;
+    }
+    setCredentials((prev) => prev.map((c) => (c.id === credId ? { ...c, revoked: true } : c)));
+    pushToast('已吊销该凭证', 'warning');
   };
 
   if (activeTab === 'rest') {
@@ -180,7 +250,13 @@ export function IntegrationsPage({ kbId, activeTab, keysOpen, onKeysOpenChange }
         <div className="bg-canvas border border-nw-line rounded-[12px] overflow-x-auto">
           <div className="px-5 py-3.5 border-b border-nw-line flex items-center justify-between">
             <h2 className="text-[14px] font-semibold text-nw-ink">增量事件流游标</h2>
-            <AppBadge tone="info">支持单向网络拉取同步</AppBadge>
+            <div className="flex items-center gap-2">
+              <AppBadge tone="info">支持单向网络拉取同步</AppBadge>
+              <AppButton variant="outline" size="sm" onClick={loadEvents}>
+                <RefreshCw className="w-3.5 h-3.5" strokeWidth={1.75} />
+                刷新
+              </AppButton>
+            </div>
           </div>
           <table className="w-full border-collapse">
             <thead>
@@ -193,15 +269,23 @@ export function IntegrationsPage({ kbId, activeTab, keysOpen, onKeysOpenChange }
               </tr>
             </thead>
             <tbody>
-              {events.map((ev) => (
-                <tr key={ev.seq} className="h-11 border-b border-border-row last:border-b-0">
-                  <td className="px-4 font-mono text-[12px] text-nw-muted tabular-nums">{ev.seq}</td>
-                  <td className="px-4 text-[12px] text-nw-muted tabular-nums whitespace-nowrap">{ev.time}</td>
-                  <td className="px-4 whitespace-nowrap"><AppBadge tone="neutral">{ev.queueLabel}</AppBadge></td>
-                  <td className="px-4 text-[13px] text-nw-ink">{ev.title}</td>
-                  <td className="px-4 whitespace-nowrap"><AppBadge tone={ev.tone === 'success' ? 'success' : 'info'}>{ev.statusLabel}</AppBadge></td>
+              {events.length === 0 ? (
+                <tr>
+                  <td colSpan={5} className="py-12 text-center text-[13px] text-nw-muted">
+                    当前知识库暂无增量变更事件记录。
+                  </td>
                 </tr>
-              ))}
+              ) : (
+                events.map((ev) => (
+                  <tr key={ev.seq} className="h-11 border-b border-border-row last:border-b-0">
+                    <td className="px-4 font-mono text-[12px] text-nw-muted tabular-nums">{ev.seq}</td>
+                    <td className="px-4 text-[12px] text-nw-muted tabular-nums whitespace-nowrap">{ev.time}</td>
+                    <td className="px-4 whitespace-nowrap"><AppBadge tone="neutral">{ev.queueLabel}</AppBadge></td>
+                    <td className="px-4 text-[13px] text-nw-ink">{ev.title}</td>
+                    <td className="px-4 whitespace-nowrap"><AppBadge tone={ev.tone === 'success' ? 'success' : 'info'}>{ev.statusLabel}</AppBadge></td>
+                  </tr>
+                ))
+              )}
             </tbody>
           </table>
         </div>
@@ -242,14 +326,14 @@ export function IntegrationsPage({ kbId, activeTab, keysOpen, onKeysOpenChange }
           {selectedTool === 'kb_search' && (
             <div className="flex flex-col gap-1.5">
               <label htmlFor="mcp-query" className="text-[12px] text-nw-body">检索问句</label>
-              <AppInput id="mcp-query" value={searchQuery} onChange={(e) => setSearchQuery(e.target.value)} />
+              <AppInput id="mcp-query" value={effectiveSearchQuery} onChange={(e) => setSearchQuery(e.target.value)} />
             </div>
           )}
 
           {(selectedTool === 'kb_inspect_doc' || selectedTool === 'kb_read') && (
             <div className="flex flex-col gap-1.5">
               <label htmlFor="mcp-doc-uid" className="text-[12px] text-nw-body">目标文档标识</label>
-              <AppInput id="mcp-doc-uid" value={docUidInput} onChange={(e) => setDocUidInput(e.target.value)} className="font-mono text-[12px]" />
+              <AppInput id="mcp-doc-uid" value={effectiveDocUid} onChange={(e) => setDocUidInput(e.target.value)} className="font-mono text-[12px]" />
             </div>
           )}
 
@@ -352,36 +436,37 @@ export function IntegrationsPage({ kbId, activeTab, keysOpen, onKeysOpenChange }
             placeholder="输入凭证用途名称..."
             className="flex-1"
           />
-          <AppButton variant="primary" size="sm" onClick={handleCreateCredential}>
+          <AppButton variant="primary" size="sm" onClick={() => void handleCreateCredential()}>
             <Plus className="w-3.5 h-3.5" strokeWidth={1.75} />
             生成新凭证
           </AppButton>
         </div>
 
         <div className="border border-nw-line rounded-[10px] overflow-hidden">
-          {credentials.map((cred) => (
-            <div key={cred.id} className="p-3 border-b border-border-row last:border-b-0 flex items-center justify-between gap-2">
-              <div className="min-w-0 flex flex-col">
-                <span className="text-[13px] font-medium text-nw-ink truncate">{cred.name}</span>
-                <span className="text-[11px] font-mono text-nw-muted">{cred.prefix}</span>
+          {credentials.length === 0 ? (
+            <div className="p-6 text-center text-[12px] text-nw-muted">暂无已创建的接入凭证，点击上方按钮生成。</div>
+          ) : (
+            credentials.map((cred) => (
+              <div key={cred.id} className="p-3 border-b border-border-row last:border-b-0 flex items-center justify-between gap-2">
+                <div className="min-w-0 flex flex-col">
+                  <span className="text-[13px] font-medium text-nw-ink truncate">{cred.name}</span>
+                  <span className="text-[11px] font-mono text-nw-muted">{cred.prefix}</span>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <AppBadge tone={cred.revoked ? 'neutral' : 'info'}>{cred.revoked ? '已吊销' : cred.scopeLabel}</AppBadge>
+                  {!cred.revoked && (
+                    <AppButton
+                      variant="link"
+                      className="text-[12px] text-semantic-danger-ink"
+                      onClick={() => void handleRevokeCredential(cred.id)}
+                    >
+                      吊销
+                    </AppButton>
+                  )}
+                </div>
               </div>
-              <div className="flex items-center gap-2 shrink-0">
-                <AppBadge tone={cred.revoked ? 'neutral' : 'info'}>{cred.revoked ? '已吊销' : cred.scopeLabel}</AppBadge>
-                {!cred.revoked && (
-                  <AppButton
-                    variant="link"
-                    className="text-[12px] text-semantic-danger-ink"
-                    onClick={() => {
-                      setCredentials((prev) => prev.map((c) => (c.id === cred.id ? { ...c, revoked: true } : c)));
-                      pushToast('已吊销该凭证', 'warning');
-                    }}
-                  >
-                    吊销
-                  </AppButton>
-                )}
-              </div>
-            </div>
-          ))}
+            ))
+          )}
         </div>
 
         <div className="flex flex-col gap-2 pt-2 border-t border-nw-line">

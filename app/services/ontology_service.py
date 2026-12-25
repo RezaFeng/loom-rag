@@ -2134,12 +2134,180 @@ async def link_chunks_to_ontology(
     return links
 
 
+_RULE_TRIGGER_KEYWORDS: tuple[str, ...] = (
+    "须",
+    "应当",
+    "必须",
+    "禁止",
+    "不得",
+    "复核",
+    "审批",
+    "周期",
+    "时限",
+    "shall",
+    "must",
+    "required",
+)
+
+
+async def extract_candidate_assertions_from_kb(
+    session: AsyncSession,
+    tenant_id: str,
+    kb_id: str,
+    *,
+    max_rules: int = 20,
+) -> dict[str, Any]:
+    """扫描当前知识库生效文档切块中的规范性条款，自动抽取候选本体概念与待审核规则断言。"""
+    docs = list(
+        (
+            await session.execute(
+                select(KbDocument).where(
+                    KbDocument.tenant_id == tenant_id,
+                    KbDocument.kb_id == kb_id,
+                    KbDocument.lifecycle_status == DocumentLifecycleStatus.ACTIVE.value,
+                    KbDocument.active_build_uid.is_not(None),
+                ),
+            )
+        )
+        .scalars()
+        .all(),
+    )
+    active_build_uids = [doc.active_build_uid for doc in docs if doc.active_build_uid]
+    if not active_build_uids:
+        return {"scanned_chunks": 0, "created_concepts": 0, "created_assertions": 0, "items": []}
+
+    chunks = list(
+        (
+            await session.execute(
+                select(KbDocChunk)
+                .where(
+                    KbDocChunk.tenant_id == tenant_id,
+                    KbDocChunk.kb_id == kb_id,
+                    KbDocChunk.build_uid.in_(active_build_uids),
+                )
+                .order_by(KbDocChunk.id.asc())
+                .limit(300),
+            )
+        )
+        .scalars()
+        .all(),
+    )
+
+    existing_concepts = list(
+        (
+            await session.execute(
+                select(KbConcept).where(
+                    KbConcept.tenant_id == tenant_id,
+                    KbConcept.kb_id == kb_id,
+                    or_(KbConcept.is_deleted.is_(None), KbConcept.is_deleted == 0),
+                ),
+            )
+        )
+        .scalars()
+        .all(),
+    )
+    created_concepts = 0
+    if not existing_concepts:
+        default_concept = KbConcept(
+            concept_uid=generate_uuid7(),
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            concept_code="kb_governed_clause",
+            canonical_label="通用受控条款对象",
+            parent_concept_uid=None,
+            relation_kind=ConceptRelationType.IS_A.value,
+            attributes_schema_json={},
+            review_status=OntologyReviewStatus.APPROVED.value,
+        )
+        session.add(default_concept)
+        await session.flush()
+        existing_concepts.append(default_concept)
+        created_concepts += 1
+
+    existing_refs = set(
+        (
+            await session.execute(
+                select(KbAssertion.subject_ref).where(
+                    KbAssertion.tenant_id == tenant_id,
+                    KbAssertion.kb_id == kb_id,
+                    or_(KbAssertion.is_deleted.is_(None), KbAssertion.is_deleted == 0),
+                ),
+            )
+        )
+        .scalars()
+        .all(),
+    )
+
+    created_items: list[dict[str, Any]] = []
+    target_concept = existing_concepts[0]
+    now_naive = shanghai_now(naive=True)
+
+    for chunk in chunks:
+        if len(created_items) >= max_rules:
+            break
+        raw_text = (chunk.raw_text or chunk.content_text or "").strip()
+        if len(raw_text) < 12:
+            continue
+        lowered = raw_text.lower()
+        if not any(kw in lowered for kw in _RULE_TRIGGER_KEYWORDS):
+            continue
+
+        heading = " / ".join(chunk.heading_path or []) or chunk.doc_title
+        subject_ref = f"{chunk.doc_title}#{chunk.node_id}"[:180]
+        if subject_ref in existing_refs:
+            continue
+
+        matched_concept = target_concept
+        for concept in existing_concepts:
+            if concept.canonical_label.lower() in lowered or concept.concept_code.lower() in lowered:
+                matched_concept = concept
+                break
+
+        predicate = "EXCLUDES" if ("禁止" in raw_text or "不得" in raw_text) else "APPLIES_TO"
+        summary_text = raw_text.replace("\n", " ").strip()[:180]
+        assertion = KbAssertion(
+            assertion_uid=generate_uuid7(),
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            doc_uid=chunk.doc_uid,
+            doc_version=int(chunk.doc_version),
+            build_uid=chunk.build_uid,
+            node_id=chunk.node_id,
+            subject_ref=subject_ref,
+            predicate=predicate,
+            target_concept_uid=matched_concept.concept_uid,
+            all_of_json=[
+                {"field": "source_section", "op": "eq", "value": heading[:64]},
+                {"__meta__": True, "conclusion": summary_text},
+            ],
+            except_if_json=[],
+            evidence_refs_json=[f"{chunk.doc_title} 第 {int(chunk.page_no)} 页"],
+            review_status=OntologyReviewStatus.CANDIDATE.value,
+            valid_from=now_naive,
+            valid_to=None,
+            system_from=now_naive,
+            system_to=None,
+        )
+        session.add(assertion)
+        existing_refs.add(subject_ref)
+        created_items.append(_serialize_assertion(assertion))
+
+    await session.commit()
+    return {
+        "scanned_chunks": len(chunks),
+        "created_concepts": created_concepts,
+        "created_assertions": len(created_items),
+        "items": created_items,
+    }
+
+
 __all__ = [
     "analyze_document_ontology_impact",
     "create_assertion",
     "create_concept",
     "create_entity",
     "evaluate_applicability",
+    "extract_candidate_assertions_from_kb",
     "link_chunks_to_ontology",
     "list_assertions",
     "list_concepts",

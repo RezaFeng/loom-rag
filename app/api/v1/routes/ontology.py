@@ -31,6 +31,8 @@ from app.schemas.ontology import (
     EntityCreateIn,
     EntityListOut,
     EntityOut,
+    OntologyExtractIn,
+    OntologyExtractOut,
 )
 from app.services.ontology_service import (
     analyze_document_ontology_impact,
@@ -38,6 +40,7 @@ from app.services.ontology_service import (
     create_concept,
     create_entity,
     evaluate_applicability,
+    extract_candidate_assertions_from_kb,
     list_assertions,
     list_concepts,
     list_entities,
@@ -326,5 +329,25 @@ async def get_document_ontology_impact(
         scope.tenant_id,
         scope.kb_id,
         doc_uid,
+    )
+    return api_response(data=result)
+
+
+@router.post(
+    "/extract",
+    response_model=ApiResponseOut[OntologyExtractOut],
+    summary="从知识库生效文档自动抽取候选本体概念与待审核规则断言",
+)
+async def extract_ontology_rules(
+    payload: OntologyExtractIn,
+    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> JSONResponse:
+    """扫描当前知识库生效文档切块中的规范性条款并批量入队待审核本体断言。"""
+    result = await extract_candidate_assertions_from_kb(
+        db,
+        scope.tenant_id,
+        scope.kb_id,
+        max_rules=payload.max_rules,
     )
     return api_response(data=result)

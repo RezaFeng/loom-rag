@@ -9,16 +9,24 @@ import { useToast } from '@/components/ui/toast';
 import type { QosCompartmentView, SystemEventRow } from '@/types/console';
 
 export interface MonitorPageProps {
+  isLiveMode: boolean;
   activeTab: 'engines' | 'queues' | 'components';
   degradeOpen: boolean;
   onDegradeOpenChange: (open: boolean) => void;
   probeTick: number;
 }
 
-export function MonitorPage({ activeTab, degradeOpen, onDegradeOpenChange, probeTick }: MonitorPageProps) {
+export function MonitorPage({ isLiveMode, activeTab, degradeOpen, onDegradeOpenChange, probeTick }: MonitorPageProps) {
   const { pushToast } = useToast();
   const [compartments, setCompartments] = useState<QosCompartmentView[]>(INITIAL_QOS_COMPARTMENTS);
-  const [events] = useState<SystemEventRow[]>(INITIAL_EVENTS);
+  const [events, setEvents] = useState<SystemEventRow[]>(isLiveMode ? [] : INITIAL_EVENTS);
+  const [engines, setEngines] = useState<Array<{ key: string; name: string; status: string; badge: string; detail: string; metric: string }>>([
+    { key: 'doc_parser', name: 'OCR 识别服务', status: 'online', badge: '在线', detail: '扫描 / 表格 / 签章', metric: '38 ms' },
+    { key: 'tabular_engine', name: '复杂版面解析', status: 'online', badge: '在线', detail: '公式 / 复杂版面', metric: '112 ms' },
+    { key: 'vision_engine', name: '视觉多模态模型', status: 'standby', badge: '待命可用', detail: '兜底视觉识别', metric: '260 ms' },
+    { key: 'model_gateway', name: '向量与重排服务', status: 'online', badge: '在线', detail: '向量化 / 精排', metric: 'P95 62 ms' },
+  ]);
+  const [abnormalDocs, setAbnormalDocs] = useState<Array<Record<string, unknown>>>([]);
   const [infraStatus, setInfraStatus] = useState<Array<{ name: string; state: 'online' | 'disabled' | 'down' }>>([
     { name: '对象存储', state: 'online' },
     { name: '数据库', state: 'online' },
@@ -42,7 +50,7 @@ export function MonitorPage({ activeTab, degradeOpen, onDegradeOpenChange, probe
       if (!comp || comp.enabled === false) return 'disabled';
       return comp.status === 'unavailable' ? 'down' : 'online';
     };
-    Promise.allSettled([kbApi.checkHealth(), kbApi.getQosMetrics()]).then(([hRes, qRes]) => {
+    Promise.allSettled([kbApi.checkHealth(), kbApi.getQosMetrics(), kbApi.getMonitorOverview()]).then(([hRes, qRes, mRes]) => {
       if (!active) return;
       if (hRes.status === 'fulfilled' && hRes.value.components) {
         const comps = hRes.value.components;
@@ -53,7 +61,35 @@ export function MonitorPage({ activeTab, degradeOpen, onDegradeOpenChange, probe
           { name: '检索索引', state: toInfraState(comps.opensearch) },
         ]);
       }
+      if (mRes.status === 'fulfilled' && mRes.value) {
+        if (Array.isArray(mRes.value.engines) && mRes.value.engines.length > 0) {
+          setEngines(mRes.value.engines);
+        }
+        const liveActivity = (mRes.value.activity ?? []).map((item, idx) => {
+          const st = String(item.status ?? 'DONE');
+          const isOk = st === 'SUCCEEDED' || st === 'DONE';
+          const isErr = st === 'FAILED' || st === 'CANCELLED';
+          return {
+            seq: Number(item.seq ?? idx + 1),
+            time: String(item.time ?? ''),
+            queueLabel: String(item.queue_label ?? '系统事件'),
+            title: String(item.title ?? ''),
+            statusLabel: isOk ? '已完成' : isErr ? '失败' : st,
+            tone: (isOk ? 'success' : isErr ? 'danger' : 'info') as SystemEventRow['tone'],
+            durationLabel: '实时',
+          };
+        });
+        setEvents(liveActivity);
+        setAbnormalDocs(Array.isArray(mRes.value.abnormal_documents) ? mRes.value.abnormal_documents : []);
+      } else if (isLiveMode) {
+        setEvents([]);
+        setAbnormalDocs([]);
+      }
       if (qRes.status === 'fulfilled' && qRes.value) {
+        const policy = (qRes.value.runtime_policy ?? {}) as Record<string, unknown>;
+        if ('day_bulk_quota' in policy) setDayQuota(String(policy.day_bulk_quota));
+        if ('night_bulk_quota' in policy) setNightQuota(String(policy.night_bulk_quota));
+        if ('pause_bulk' in policy) setPauseBulk(Boolean(policy.pause_bulk));
         const sem = (qRes.value.semaphore ?? {}) as Record<string, unknown>;
         const total = Number(sem.total_capacity ?? 32);
         if (total > 0) {
@@ -96,7 +132,26 @@ export function MonitorPage({ activeTab, degradeOpen, onDegradeOpenChange, probe
     return () => {
       active = false;
     };
-  }, [probeTick]);
+  }, [probeTick, isLiveMode]);
+
+  const handleApplyQosPolicy = async () => {
+    if (isLiveMode) {
+      try {
+        await kbApi.updateQosPolicy({
+          day_bulk_quota: Math.max(0, Number(dayQuota) || 0),
+          night_bulk_quota: Math.max(0, Number(nightQuota) || 0),
+          pause_bulk: pauseBulk,
+        });
+        onDegradeOpenChange(false);
+        pushToast('QoS 分时段限流策略已实时生效', 'success');
+      } catch (err) {
+        pushToast(`策略更新失败：${err instanceof Error ? err.message : '请求异常'}`, 'danger');
+      }
+      return;
+    }
+    onDegradeOpenChange(false);
+    pushToast('策略已在当前控制台预览生效', 'info');
+  };
 
   const halfOpenCount = compartments.filter((c) => c.state !== 'closed').length;
 
@@ -143,7 +198,20 @@ export function MonitorPage({ activeTab, degradeOpen, onDegradeOpenChange, probe
               </div>
             ))}
           </div>
-          <div className="px-5 pb-5 text-[12px] text-nw-muted">当前无连续解析失败被隔离的异常文档。</div>
+          {abnormalDocs.length === 0 ? (
+            <div className="px-5 pb-5 text-[12px] text-nw-muted">当前无连续解析失败被隔离的异常文档。</div>
+          ) : (
+            <div className="px-5 pb-5 flex flex-col gap-2">
+              {abnormalDocs.map((doc) => (
+                <div key={String(doc.doc_uid)} className="p-3 rounded-[8px] border border-semantic-danger-border bg-semantic-danger-bg/40 flex items-center justify-between text-[12px]">
+                  <span className="font-medium text-nw-ink truncate">{String(doc.title ?? doc.doc_uid)}</span>
+                  <AppBadge tone="danger">
+                    {String(doc.ingest_status ?? 'FAILED')} · 失败 {Number(doc.crash_count ?? 0)} 次
+                  </AppBadge>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       </div>
     );
@@ -152,19 +220,14 @@ export function MonitorPage({ activeTab, degradeOpen, onDegradeOpenChange, probe
   return (
     <div className="flex-1 overflow-y-auto scrollbar-thin px-6 py-5 flex flex-col gap-4">
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
-        {[
-          { name: 'OCR 识别服务', latency: '38 ms', desc: '扫描 / 表格 / 签章', badge: '在线', tone: 'success' as const },
-          { name: '复杂版面解析', latency: '112 ms', desc: '公式 / 复杂版面', badge: '在线', tone: 'success' as const },
-          { name: '视觉多模态模型', latency: '260 ms', desc: '兜底视觉识别', badge: '待命可用', tone: 'info' as const },
-          { name: '向量与重排服务', latency: 'P95 62 ms', desc: '向量化 / 精排', badge: '在线', tone: 'success' as const },
-        ].map((eng) => (
-          <div key={eng.name} className="bg-canvas border border-nw-line rounded-[10px] px-[18px] py-4 flex flex-col gap-2">
+        {engines.map((eng) => (
+          <div key={eng.key} className="bg-canvas border border-nw-line rounded-[10px] px-[18px] py-4 flex flex-col gap-2">
             <div className="flex items-center justify-between gap-2">
               <span className="text-[13px] font-semibold text-nw-ink">{eng.name}</span>
-              <AppBadge tone={eng.tone}>{eng.badge}</AppBadge>
+              <AppBadge tone={eng.status === 'online' ? 'success' : 'info'}>{eng.badge}</AppBadge>
             </div>
-            <span className="text-[20px] font-semibold text-nw-ink tabular-nums">{eng.latency}</span>
-            <span className="text-[12px] text-nw-muted">{eng.desc}</span>
+            <span className="text-[20px] font-semibold text-nw-ink tabular-nums">{eng.metric}</span>
+            <span className="text-[12px] text-nw-muted">{eng.detail}</span>
           </div>
         ))}
       </div>
@@ -234,16 +297,24 @@ export function MonitorPage({ activeTab, degradeOpen, onDegradeOpenChange, probe
                 </tr>
               </thead>
               <tbody>
-                {events.map((ev) => (
-                  <tr key={ev.seq} className="h-11 border-b border-border-row last:border-b-0">
-                    <td className="px-4 text-[12px] text-nw-muted tabular-nums whitespace-nowrap">{ev.time}</td>
-                    <td className="px-4 whitespace-nowrap"><AppBadge tone="neutral">{ev.queueLabel}</AppBadge></td>
-                    <td className="px-4 text-[12px] text-nw-ink truncate max-w-[320px]">{ev.title}</td>
-                    <td className="px-4 whitespace-nowrap">
-                      <AppBadge tone={ev.tone === 'success' ? 'success' : 'info'}>{ev.statusLabel}</AppBadge>
+                {events.length === 0 ? (
+                  <tr>
+                    <td colSpan={4} className="py-10 text-center text-[12px] text-nw-muted">
+                      暂无实时任务与发件箱事件记录。
                     </td>
                   </tr>
-                ))}
+                ) : (
+                  events.map((ev, idx) => (
+                    <tr key={`${ev.seq}-${idx}`} className="h-11 border-b border-border-row last:border-b-0">
+                      <td className="px-4 text-[12px] text-nw-muted tabular-nums whitespace-nowrap">{ev.time}</td>
+                      <td className="px-4 whitespace-nowrap"><AppBadge tone="neutral">{ev.queueLabel}</AppBadge></td>
+                      <td className="px-4 text-[12px] text-nw-ink truncate max-w-[320px]">{ev.title}</td>
+                      <td className="px-4 whitespace-nowrap">
+                        <AppBadge tone={ev.tone === 'success' ? 'success' : ev.tone === 'danger' ? 'danger' : 'info'}>{ev.statusLabel}</AppBadge>
+                      </td>
+                    </tr>
+                  ))
+                )}
               </tbody>
             </table>
           </div>
@@ -273,10 +344,7 @@ export function MonitorPage({ activeTab, degradeOpen, onDegradeOpenChange, probe
             <AppButton
               variant="primary"
               size="sm"
-              onClick={() => {
-                onDegradeOpenChange(false);
-                pushToast('策略已在当前控制台预览生效（服务端配置需通过环境变量持久化）', 'info');
-              }}
+              onClick={() => void handleApplyQosPolicy()}
             >
               应用策略
             </AppButton>

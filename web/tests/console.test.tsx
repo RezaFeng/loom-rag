@@ -132,4 +132,97 @@ describe('企业知识库服务控制台', () => {
     const dialog = await screen.findByRole('dialog');
     expect(within(dialog).getByText('服务异常自动降级策略')).toBeInTheDocument();
   });
+
+  it('在线模式下加载真实后端知识库与文档数据且不残留静态演示条目', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const jsonResp = (data: unknown) =>
+        new Response(JSON.stringify({ code: 200, message: 'ok', data }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      if (url.includes('/v1/health')) {
+        return jsonResp({ status: 'ok', app_name: 'loom-rag', env: 'dev', components: { database: { enabled: true, status: 'ok' } } });
+      }
+      if (url.includes('/v1/admin/kbs/') && url.includes('/directories')) {
+        return jsonResp([]);
+      }
+      if (url.includes('/v1/admin/kbs/') && url.includes('/releases')) {
+        return jsonResp({
+          tenant_id: 'default-tenant',
+          kb_id: 'kb-live-prod',
+          active_release_code: 'console-init@1',
+          active_generation: 1,
+          revision: 1,
+          previous_release_code: null,
+          items: [{ release_code: 'console-init@1', release_version: 1, index_version: '第 1 版', compiled_digest: 'abc', summary: '初始版本', status: 'active', published_at: '2026-12-25 10:00' }],
+        });
+      }
+      if (url.includes('/v1/admin/kbs')) {
+        return jsonResp([
+          {
+            kb_id: 'kb-live-prod',
+            name: '真实在线生产库',
+            template_name: '制度标准解析模板',
+            embedding_model: 'sparse_local_v1',
+            doc_count: 1,
+            parsing_count: 0,
+            chunk_count: 12,
+            table_count: 1,
+            total_tokens: 1500,
+            config_version: '配置 v1',
+            active_release_code: 'console-init@1',
+            active_generation: 1,
+            revision: 1,
+            ontology_enabled: true,
+            status: 'normal',
+            updated_at: '2026-12-25T10:00:00Z',
+          },
+        ]);
+      }
+      if (url.includes('/v1/documents')) {
+        return jsonResp({
+          records: [
+            {
+              doc_uid: 'doc-live-001',
+              kb_id: 'kb-live-prod',
+              title: '真实在线入库规范.pdf',
+              mime_type: 'application/pdf',
+              std_series_key: 'LIVE-2026-001',
+              active_version: 1,
+              latest_version: 1,
+              lifecycle_status: 'ACTIVE',
+              ingest_status: 'COMPLETED',
+              chunk_count: 12,
+              table_count: 1,
+              page_count: 5,
+              total_tokens: 1500,
+              tags: ['生产合规'],
+              directory_id: '',
+              updated_at: '2026-12-25T10:00:00Z',
+            },
+          ],
+          now_page: 1,
+          total: 1,
+        });
+      }
+      if (url.includes('/v1/admin/monitor/overview')) {
+        return jsonResp({
+          engines: [],
+          online_engine_count: 2,
+          total_engine_count: 4,
+          qos: {},
+          activity: [],
+          abnormal_documents: [],
+        });
+      }
+      return jsonResp({});
+    });
+
+    renderConsole();
+    expect((await screen.findAllByText('真实在线生产库')).length).toBeGreaterThanOrEqual(1);
+    expect(await screen.findByText('真实在线入库规范.pdf')).toBeInTheDocument();
+    expect(screen.queryByText('ISO/IEC 27001-2022 信息安全管理体系要求.pdf')).not.toBeInTheDocument();
+    expect(screen.queryByText('离线演示模式')).not.toBeInTheDocument();
+  });
 });

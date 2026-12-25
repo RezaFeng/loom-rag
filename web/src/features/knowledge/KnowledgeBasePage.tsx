@@ -100,7 +100,9 @@ export interface KnowledgeBasePageProps {
   onSaveDirectory: (dir: { id?: string; parentId: string | null; name: string; defaultTags: string[] }) => void;
   onCancelRun: (docUid: string, runUid: string) => void;
   onReparseDocument: (docUid: string) => void;
+  onDeleteDocument: (docUid: string) => void;
   onPublishRelease: (summary: string) => void;
+  onRollbackRelease: (releaseCode: string) => void;
 }
 
 export function KnowledgeBasePage({
@@ -118,7 +120,9 @@ export function KnowledgeBasePage({
   onSaveDirectory,
   onCancelRun,
   onReparseDocument,
+  onDeleteDocument,
   onPublishRelease,
+  onRollbackRelease,
 }: KnowledgeBasePageProps) {
   const { pushToast } = useToast();
   const [selectedDirId, setSelectedDirId] = useState<string>('all');
@@ -349,12 +353,19 @@ export function KnowledgeBasePage({
                   重新解析
                 </AppButton>
               )}
+              <AppButton
+                variant="link"
+                onClick={() => onDeleteDocument(doc.docUid)}
+                className="text-[12px] text-semantic-danger-ink"
+              >
+                删除
+              </AppButton>
             </div>
           );
         },
       },
     ],
-    [onCancelRun, onReparseDocument, onViewDocument],
+    [onCancelRun, onDeleteDocument, onReparseDocument, onViewDocument],
   );
 
   const table = useReactTable({
@@ -469,6 +480,7 @@ export function KnowledgeBasePage({
             mime_type: item.mimeType,
             vision_policy: visionPolicy,
             caller_tags: mergedTags,
+            directory_id: uploadTargetDirId || undefined,
           },
           8000,
         );
@@ -575,7 +587,7 @@ export function KnowledgeBasePage({
       if (isLiveMode) {
         try {
           await kbApi.previewRelease(kb.kbId, nextCode, defPayload);
-          await kbApi.publishRelease(kb.kbId, nextCode, defPayload);
+          await kbApi.publishRelease(kb.kbId, nextCode, defPayload, configSummary);
           onPublishRelease(configSummary);
           pushToast(`已发布新版本 ${nextCode} 并原子切换生效`, 'success');
         } catch (err) {
@@ -715,7 +727,7 @@ export function KnowledgeBasePage({
                         <AppButton
                           variant="link"
                           className="text-[12px] text-nw-type-muted"
-                          onClick={() => pushToast(`已准备回滚至 ${row.releaseCode}`, 'warning')}
+                          onClick={() => onRollbackRelease(row.releaseCode)}
                         >
                           回滚
                         </AppButton>

@@ -72,6 +72,7 @@ export interface OntologyPageProps {
   isLiveMode: boolean;
   documents: DocumentRecord[];
   activeTab: 'graph' | 'rules' | 'lexicon' | 'versions';
+  refreshTick?: number;
   createRelationOpen: boolean;
   onCreateRelationOpenChange: (open: boolean) => void;
   registerSupersedeOpen: boolean;
@@ -83,6 +84,7 @@ export function OntologyPage({
   isLiveMode,
   documents,
   activeTab,
+  refreshTick = 0,
   createRelationOpen,
   onCreateRelationOpenChange,
   registerSupersedeOpen,
@@ -94,6 +96,13 @@ export function OntologyPage({
   const [rules, setRules] = useState<OntologyRuleItem[]>(isLiveMode ? [] : INITIAL_RULES);
   const [tags, setTags] = useState<CanonicalTagRecord[]>(isLiveMode ? [] : INITIAL_TAGS);
   const [tombstones, setTombstones] = useState<TombstoneRecord[]>(isLiveMode ? [] : INITIAL_TOMBSTONES);
+  const [lineageGroups, setLineageGroups] = useState<Array<{ series_key: string; documents: Array<Record<string, unknown>> }>>([]);
+  const [lineageRelations, setLineageRelations] = useState<Array<Record<string, unknown>>>([]);
+  const [createConceptOpen, setCreateConceptOpen] = useState(false);
+  const [newConceptCode, setNewConceptCode] = useState('');
+  const [newConceptLabel, setNewConceptLabel] = useState('');
+  const [newConceptParent, setNewConceptParent] = useState('none');
+  const [localRefreshTick, setLocalRefreshTick] = useState(0);
 
   const [graphSearch, setGraphSearch] = useState('');
   const [graphFilter, setGraphFilter] = useState<'all' | 'apply' | 'amend' | 'cite'>('all');
@@ -131,13 +140,16 @@ export function OntologyPage({
   const [cascadeAmend, setCascadeAmend] = useState(true);
   const [blockReingest, setBlockReingest] = useState(true);
 
+  const effectiveReplacingDocUid = replacingDocUid || documents[0]?.docUid || '';
+
   useEffect(() => {
     let active = true;
     Promise.allSettled([
       kbApi.listConcepts(kbId),
       kbApi.listAssertions(kbId),
       kbApi.getTagPool(kbId),
-    ]).then(([cRes, aRes, tRes]) => {
+      kbApi.getLineage(kbId),
+    ]).then(([cRes, aRes, tRes, lRes]) => {
       if (!active) return;
       if (cRes.status === 'fulfilled') {
         const mapped = cRes.value.items.map((item, idx) => ({
@@ -168,7 +180,10 @@ export function OntologyPage({
         setSelectedConceptUid(mapped[0]?.conceptUid ?? '');
         setRelTarget(mapped[0]?.conceptUid ?? '');
         setSelectedRuleConcept('all');
-      } else if (!isLiveMode) {
+      } else if (isLiveMode) {
+        setConcepts([]);
+        setEdges([]);
+      } else {
         setConcepts(INITIAL_CONCEPTS);
         setEdges(INITIAL_EDGES);
       }
@@ -189,7 +204,9 @@ export function OntologyPage({
             conclusion: a.conclusion ? String(a.conclusion) : undefined,
           })),
         );
-      } else if (!isLiveMode) {
+      } else if (isLiveMode) {
+        setRules([]);
+      } else {
         setRules(INITIAL_RULES);
       }
       if (tRes.status === 'fulfilled') {
@@ -216,15 +233,40 @@ export function OntologyPage({
             relType: tm.rel_type === 'AMENDS' ? 'AMENDS' : 'SUPERSEDES',
           })),
         );
-      } else if (!isLiveMode) {
+      } else if (isLiveMode) {
+        setTags([]);
+        setTombstones([]);
+      } else {
         setTags(INITIAL_TAGS);
         setTombstones(INITIAL_TOMBSTONES);
+      }
+      if (lRes.status === 'fulfilled') {
+        setLineageGroups(lRes.value.version_groups ?? []);
+        setLineageRelations(lRes.value.relations ?? []);
+        if (Array.isArray(lRes.value.tombstones)) {
+          setTombstones(
+            lRes.value.tombstones.map((tm) => ({
+              id: Number(tm.id),
+              abolishedStdCode: String(tm.target_std_key ?? ''),
+              replacedByCode: String(tm.declared_by_title ?? tm.declared_by_doc_uid ?? ''),
+              replacedByDocUid: tm.declared_by_doc_uid ? String(tm.declared_by_doc_uid) : undefined,
+              reasonLabel: tm.rel_type === 'AMENDS' ? '局部修订关联' : '标准替代废止',
+              interceptCount: 0,
+              status: 'active',
+              effectiveDate: tm.effective_date ? String(tm.effective_date) : undefined,
+              relType: tm.rel_type === 'AMENDS' ? 'AMENDS' : 'SUPERSEDES',
+            })),
+          );
+        }
+      } else if (isLiveMode) {
+        setLineageGroups([]);
+        setLineageRelations([]);
       }
     });
     return () => {
       active = false;
     };
-  }, [kbId, isLiveMode]);
+  }, [kbId, isLiveMode, refreshTick, localRefreshTick]);
 
   const selectedConcept = concepts.find((c) => c.conceptUid === selectedConceptUid) ?? concepts[0];
 
@@ -356,12 +398,75 @@ export function OntologyPage({
     setTagScopeInput(tag.scopeLabel);
   };
 
-  const handleSaveTag = () => {
+  const handleCreateConcept = async () => {
+    const code = newConceptCode.trim();
+    const label = newConceptLabel.trim();
+    if (!code || !label) {
+      pushToast('请填写概念编码与名称', 'warning');
+      return;
+    }
+    if (isLiveMode) {
+      try {
+        await kbApi.createConcept(kbId, {
+          concept_code: code,
+          canonical_label: label,
+          parent_concept_uid: newConceptParent === 'none' ? undefined : newConceptParent,
+          relation_kind: 'is_a',
+          review_status: 'APPROVED',
+        });
+        setCreateConceptOpen(false);
+        setNewConceptCode('');
+        setNewConceptLabel('');
+        setNewConceptParent('none');
+        setLocalRefreshTick((t) => t + 1);
+        pushToast(`已创建受控概念「${label}」`, 'success');
+      } catch (err) {
+        pushToast(`创建概念失败：${err instanceof Error ? err.message : '请求异常'}`, 'danger');
+      }
+      return;
+    }
+    setConcepts((prev) => [
+      ...prev,
+      {
+        conceptUid: `con-${Date.now()}`,
+        conceptCode: code,
+        label,
+        category: '受控对象',
+        subtitle: code,
+        reviewStatus: 'APPROVED',
+        parentConceptUid: newConceptParent === 'none' ? null : newConceptParent,
+        relationKind: 'is_a',
+        aliases: [],
+        attributes: {},
+        position: { x: 60 + (prev.length % 3) * 230, y: 60 + Math.floor(prev.length / 3) * 160 },
+        tone: 'default',
+      },
+    ]);
+    setCreateConceptOpen(false);
+    pushToast(`已创建概念「${label}」`, 'success');
+  };
+
+  const handleSaveTag = async () => {
     if (!editingTag || !tagNameInput.trim()) return;
     const aliases = tagAliasInput
       .split(/[,，]/)
       .map((s) => s.trim())
       .filter(Boolean);
+    if (isLiveMode) {
+      try {
+        await kbApi.updateTag(kbId, editingTag.id, {
+          canonical_name: tagNameInput.trim(),
+          dimension: tagDimInput,
+          aliases,
+        });
+        setEditingTag(null);
+        setLocalRefreshTick((t) => t + 1);
+        pushToast('标准标签已持久化更新', 'success');
+      } catch (err) {
+        pushToast(`更新标签失败：${err instanceof Error ? err.message : '请求异常'}`, 'danger');
+      }
+      return;
+    }
     setTags((prev) =>
       prev.map((t) =>
         t.id === editingTag.id
@@ -370,11 +475,49 @@ export function OntologyPage({
       ),
     );
     setEditingTag(null);
-    pushToast(isLiveMode ? '标准标签已在当前控制台本地预览更新' : '标准标签已更新', isLiveMode ? 'info' : 'success');
+    pushToast('标准标签已更新', 'success');
   };
 
-  const handleConfirmSupersede = () => {
-    const repDoc = documents.find((d) => d.docUid === replacingDocUid);
+  const handleDeleteTag = async (tagId: number) => {
+    if (isLiveMode) {
+      try {
+        await kbApi.deleteTag(kbId, tagId);
+        setEditingTag(null);
+        setLocalRefreshTick((t) => t + 1);
+        pushToast('标准标签已删除', 'success');
+      } catch (err) {
+        pushToast(`删除标签失败：${err instanceof Error ? err.message : '请求异常'}`, 'danger');
+      }
+      return;
+    }
+    setTags((prev) => prev.filter((t) => t.id !== tagId));
+    setEditingTag(null);
+    pushToast('已删除标签', 'info');
+  };
+
+  const handleConfirmSupersede = async () => {
+    const repDoc = documents.find((d) => d.docUid === effectiveReplacingDocUid);
+    if (isLiveMode) {
+      if (!oldStdCode.trim() || !effectiveReplacingDocUid) {
+        pushToast('请填写被废止旧标准文号并选择替代新文档', 'warning');
+        return;
+      }
+      try {
+        await kbApi.createTombstone(kbId, {
+          target_std_key: oldStdCode.trim(),
+          declared_by_doc_uid: effectiveReplacingDocUid,
+          rel_type: supersedeType,
+          effective_date: supersedeDate || undefined,
+          abolish_matching_docs: cascadeAmend,
+        });
+        onRegisterSupersedeOpenChange(false);
+        setLocalRefreshTick((t) => t + 1);
+        pushToast('已持久化登记替代关系与废止拦截名单', 'success');
+      } catch (err) {
+        pushToast(`登记替代关系失败：${err instanceof Error ? err.message : '请求异常'}`, 'danger');
+      }
+      return;
+    }
     setTombstones((prev) => [
       {
         id: Date.now(),
@@ -390,7 +533,26 @@ export function OntologyPage({
       ...prev,
     ]);
     onRegisterSupersedeOpenChange(false);
-    pushToast(isLiveMode ? '已在当前控制台本地预览登记替代关系' : '已登记替代关系并更新拦截名单', isLiveMode ? 'info' : 'success');
+    pushToast('已登记替代关系并更新拦截名单', 'success');
+  };
+
+  const handleDeleteTombstone = async (tombstoneId: number) => {
+    if (isLiveMode) {
+      try {
+        await kbApi.deleteTombstone(kbId, tombstoneId);
+        setLocalRefreshTick((t) => t + 1);
+        pushToast('已解除并删除拦截记录', 'success');
+      } catch (err) {
+        pushToast(`解除拦截失败：${err instanceof Error ? err.message : '请求异常'}`, 'danger');
+      }
+      return;
+    }
+    setTombstones((prev) =>
+      prev.map((row) =>
+        row.id === tombstoneId ? { ...row, status: row.status === 'active' ? 'lifted' : 'active' } : row,
+      ),
+    );
+    pushToast('已更新拦截状态', 'info');
   };
 
   if (activeTab === 'rules') {
@@ -524,12 +686,23 @@ export function OntologyPage({
     return (
       <div className="flex-1 min-h-0 flex flex-col overflow-hidden px-6 py-4 gap-4">
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5 shrink-0">
-          {[
-            { label: '标准标签总数', value: String(tags.length), cls: 'text-nw-ink' },
-            { label: '待审核候选词', value: '12', cls: 'text-nw-accent' },
-            { label: '疑似冲突项', value: '2', cls: 'text-semantic-warning-ink' },
-            { label: '生效同义词组', value: String(tags.reduce((s, t) => s + t.aliases.length, 0)), cls: 'text-semantic-success-ink' },
-          ].map((k) => (
+          {(() => {
+            const candidateCount = isLiveMode ? tags.filter((t) => t.docFreq <= 1).length : 12;
+            const aliasSeen = new Set<string>();
+            let conflictCount = 0;
+            for (const t of tags) {
+              for (const a of t.aliases) {
+                if (aliasSeen.has(a)) conflictCount += 1;
+                aliasSeen.add(a);
+              }
+            }
+            return [
+              { label: '标准标签总数', value: String(tags.length), cls: 'text-nw-ink' },
+              { label: '待审核候选词', value: String(candidateCount), cls: 'text-nw-accent' },
+              { label: '疑似冲突项', value: String(isLiveMode ? conflictCount : 2), cls: 'text-semantic-warning-ink' },
+              { label: '生效同义词组', value: String(tags.reduce((s, t) => s + t.aliases.length, 0)), cls: 'text-semantic-success-ink' },
+            ];
+          })().map((k) => (
             <div key={k.label} className="bg-canvas border border-nw-line rounded-[10px] px-[18px] py-3.5 flex flex-col gap-1">
               <span className="text-[12px] font-medium text-nw-muted">{k.label}</span>
               <span className={cn('text-[22px] font-semibold tabular-nums', k.cls)}>{k.value}</span>
@@ -658,11 +831,7 @@ export function OntologyPage({
                 variant="danger"
                 size="sm"
                 onClick={() => {
-                  if (editingTag) {
-                    setTags((prev) => prev.filter((t) => t.id !== editingTag.id));
-                    pushToast('已删除标签', 'info');
-                  }
-                  setEditingTag(null);
+                  if (editingTag) void handleDeleteTag(editingTag.id);
                 }}
               >
                 <Trash2 className="w-3.5 h-3.5" strokeWidth={1.75} />
@@ -672,7 +841,7 @@ export function OntologyPage({
                 <AppButton variant="outline" size="sm" onClick={() => setEditingTag(null)}>
                   取消
                 </AppButton>
-                <AppButton variant="primary" size="sm" onClick={handleSaveTag}>
+                <AppButton variant="primary" size="sm" onClick={() => void handleSaveTag()}>
                   保存修改
                 </AppButton>
               </div>
@@ -722,37 +891,73 @@ export function OntologyPage({
       <div className="flex-1 overflow-y-auto scrollbar-thin px-6 py-5 flex flex-col gap-5">
         <section className="bg-canvas border border-nw-line rounded-[12px] p-5 flex flex-col gap-4">
           <div className="flex items-center justify-between gap-3">
-            <h2 className="text-[14px] font-semibold text-nw-ink">标准版本关系：ISO/IEC 27001 信息安全管理体系要求</h2>
+            <h2 className="text-[14px] font-semibold text-nw-ink">
+              {isLiveMode ? '当前知识库文档版本与血缘关系' : '标准版本关系：ISO/IEC 27001 信息安全管理体系要求'}
+            </h2>
             <AppBadge tone="info">版本链自动校验</AppBadge>
           </div>
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4 items-center">
-            <div className="p-4 rounded-[10px] border border-nw-line bg-surface-subtle flex flex-col gap-1.5">
-              <div className="flex items-center justify-between">
-                <span className="font-mono text-[12px] text-nw-muted">ISO/IEC 27001-2013</span>
-                <AppBadge tone="neutral">已废止</AppBadge>
+          {isLiveMode ? (
+            lineageGroups.length === 0 && lineageRelations.length === 0 ? (
+              <div className="py-8 text-center text-[13px] text-nw-muted">
+                当前知识库暂无文档版本链，可上传文档或点击右上角「登记替代关系」。
               </div>
-              <span className="text-[13px] font-semibold text-nw-body">信息安全管理体系要求（旧版）</span>
-              <span className="text-[12px] text-nw-muted tabular-nums">118 切片 历史归档</span>
-            </div>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                {lineageGroups.flatMap((g) => g.documents).slice(0, 6).map((d) => {
+                  const isAbolished = String(d.lifecycle_status) === 'ABOLISHED';
+                  return (
+                    <div
+                      key={String(d.doc_uid)}
+                      className={cn(
+                        'p-4 rounded-[10px] border flex flex-col gap-1.5',
+                        isAbolished ? 'border-nw-line bg-surface-subtle' : 'border-nw-accent bg-surface-hover',
+                      )}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-mono text-[12px] text-nw-type-accent truncate">{String(d.std_code ?? 'DOC')}</span>
+                        <AppBadge tone={isAbolished ? 'neutral' : 'success'}>
+                          {isAbolished ? '已废止' : `现行 v${Number(d.active_version ?? 1)}`}
+                        </AppBadge>
+                      </div>
+                      <span className="text-[13px] font-semibold text-nw-ink truncate">{String(d.title ?? '')}</span>
+                      <span className="text-[12px] text-nw-muted">
+                        {d.effective_date ? `生效日期 ${String(d.effective_date)}` : '已纳入版本校验'}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            )
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4 items-center">
+              <div className="p-4 rounded-[10px] border border-nw-line bg-surface-subtle flex flex-col gap-1.5">
+                <div className="flex items-center justify-between">
+                  <span className="font-mono text-[12px] text-nw-muted">ISO/IEC 27001-2013</span>
+                  <AppBadge tone="neutral">已废止</AppBadge>
+                </div>
+                <span className="text-[13px] font-semibold text-nw-body">信息安全管理体系要求（旧版）</span>
+                <span className="text-[12px] text-nw-muted tabular-nums">118 切片 历史归档</span>
+              </div>
 
-            <div className="p-4 rounded-[10px] border-2 border-nw-accent bg-surface-hover flex flex-col gap-1.5">
-              <div className="flex items-center justify-between">
-                <span className="font-mono text-[12px] text-nw-type-accent">ISO/IEC 27001-2022</span>
-                <AppBadge tone="success">现行有效 v4</AppBadge>
+              <div className="p-4 rounded-[10px] border-2 border-nw-accent bg-surface-hover flex flex-col gap-1.5">
+                <div className="flex items-center justify-between">
+                  <span className="font-mono text-[12px] text-nw-type-accent">ISO/IEC 27001-2022</span>
+                  <AppBadge tone="success">现行有效 v4</AppBadge>
+                </div>
+                <span className="text-[13px] font-semibold text-nw-ink">信息安全管理体系要求</span>
+                <span className="text-[12px] text-nw-muted tabular-nums">136 切片 4 表（整体替代旧版）</span>
               </div>
-              <span className="text-[13px] font-semibold text-nw-ink">信息安全管理体系要求</span>
-              <span className="text-[12px] text-nw-muted tabular-nums">136 切片 4 表（整体替代旧版）</span>
-            </div>
 
-            <div className="p-4 rounded-[10px] border border-semantic-warning-border bg-semantic-warning-bg/50 flex flex-col gap-1.5">
-              <div className="flex items-center justify-between">
-                <span className="font-mono text-[12px] text-semantic-warning-ink">ENT-AMD-2025-001</span>
-                <AppBadge tone="warning">局部修订</AppBadge>
+              <div className="p-4 rounded-[10px] border border-semantic-warning-border bg-semantic-warning-bg/50 flex flex-col gap-1.5">
+                <div className="flex items-center justify-between">
+                  <span className="font-mono text-[12px] text-semantic-warning-ink">ENT-AMD-2025-001</span>
+                  <AppBadge tone="warning">局部修订</AppBadge>
+                </div>
+                <span className="text-[13px] font-semibold text-nw-ink">第 6.2 条局部修改单（2025 第 1 号）</span>
+                <span className="text-[12px] text-nw-muted tabular-nums">2025-09-01 生效 联动置顶</span>
               </div>
-              <span className="text-[13px] font-semibold text-nw-ink">第 6.2 条局部修改单（2025 第 1 号）</span>
-              <span className="text-[12px] text-nw-muted tabular-nums">2025-09-01 生效 联动置顶</span>
             </div>
-          </div>
+          )}
         </section>
 
         <section className="flex flex-col gap-2.5">
@@ -794,16 +999,9 @@ export function OntologyPage({
                       <AppButton
                         variant="link"
                         className="text-[12px]"
-                        onClick={() => {
-                          setTombstones((prev) =>
-                            prev.map((row) =>
-                              row.id === tm.id ? { ...row, status: row.status === 'active' ? 'lifted' : 'active' } : row,
-                            ),
-                          );
-                          pushToast(tm.status === 'active' ? '已解除拦截' : '已重新启用拦截', 'info');
-                        }}
+                        onClick={() => void handleDeleteTombstone(tm.id)}
                       >
-                        {tm.status === 'active' ? '解除拦截' : '重新启用'}
+                        {isLiveMode ? '删除拦截' : tm.status === 'active' ? '解除拦截' : '重新启用'}
                       </AppButton>
                     </td>
                   </tr>
@@ -824,7 +1022,7 @@ export function OntologyPage({
               <AppButton variant="outline" size="sm" onClick={() => onRegisterSupersedeOpenChange(false)}>
                 取消
               </AppButton>
-              <AppButton variant="primary" size="sm" onClick={handleConfirmSupersede}>
+              <AppButton variant="primary" size="sm" onClick={() => void handleConfirmSupersede()}>
                 确认登记
               </AppButton>
             </>
@@ -837,7 +1035,7 @@ export function OntologyPage({
           <div className="flex flex-col gap-1.5">
             <span className="text-[12px] font-medium text-nw-body">替代新标准</span>
             <AppSelect
-              value={replacingDocUid}
+              value={effectiveReplacingDocUid}
               onValueChange={setReplacingDocUid}
               options={documents.map((d) => ({ value: d.docUid, label: d.title }))}
               ariaLabel="替代新标准"
@@ -913,14 +1111,20 @@ export function OntologyPage({
               ))}
             </div>
           </div>
-          <div className="inline-flex items-center border border-border-control rounded-[8px] h-8 px-1 gap-1 bg-canvas">
-            <button type="button" aria-label="缩小图谱" onClick={() => setGraphZoom((z) => Math.max(80, z - 10))} className="w-6 h-6 inline-flex items-center justify-center">
-              <Minus className="w-3.5 h-3.5" strokeWidth={1.75} />
-            </button>
-            <span className="text-[12px] tabular-nums w-10 text-center">{graphZoom}%</span>
-            <button type="button" aria-label="放大图谱" onClick={() => setGraphZoom((z) => Math.min(130, z + 10))} className="w-6 h-6 inline-flex items-center justify-center">
+          <div className="flex items-center gap-2">
+            <AppButton variant="outline" size="sm" onClick={() => setCreateConceptOpen(true)}>
               <Plus className="w-3.5 h-3.5" strokeWidth={1.75} />
-            </button>
+              新增概念
+            </AppButton>
+            <div className="inline-flex items-center border border-border-control rounded-[8px] h-8 px-1 gap-1 bg-canvas">
+              <button type="button" aria-label="缩小图谱" onClick={() => setGraphZoom((z) => Math.max(80, z - 10))} className="w-6 h-6 inline-flex items-center justify-center">
+                <Minus className="w-3.5 h-3.5" strokeWidth={1.75} />
+              </button>
+              <span className="text-[12px] tabular-nums w-10 text-center">{graphZoom}%</span>
+              <button type="button" aria-label="放大图谱" onClick={() => setGraphZoom((z) => Math.min(130, z + 10))} className="w-6 h-6 inline-flex items-center justify-center">
+                <Plus className="w-3.5 h-3.5" strokeWidth={1.75} />
+              </button>
+            </div>
           </div>
         </div>
 
@@ -1176,6 +1380,54 @@ export function OntologyPage({
           <AppInput id="rel-source" value={relSource} onChange={(e) => setRelSource(e.target.value)} />
         </div>
       </AppSheet>
+
+      <AppDialog
+        open={createConceptOpen}
+        onOpenChange={setCreateConceptOpen}
+        title="新增受控本体概念"
+        width="sm"
+        footer={
+          <>
+            <AppButton variant="outline" size="sm" onClick={() => setCreateConceptOpen(false)}>
+              取消
+            </AppButton>
+            <AppButton variant="primary" size="sm" onClick={() => void handleCreateConcept()}>
+              创建概念
+            </AppButton>
+          </>
+        }
+      >
+        <div className="flex flex-col gap-1.5">
+          <label htmlFor="new-concept-code" className="text-[12px] font-medium text-nw-body">概念编码（英文标识）</label>
+          <AppInput
+            id="new-concept-code"
+            value={newConceptCode}
+            onChange={(e) => setNewConceptCode(e.target.value)}
+            placeholder="例如：data_export_control"
+          />
+        </div>
+        <div className="flex flex-col gap-1.5">
+          <label htmlFor="new-concept-label" className="text-[12px] font-medium text-nw-body">概念规范名称</label>
+          <AppInput
+            id="new-concept-label"
+            value={newConceptLabel}
+            onChange={(e) => setNewConceptLabel(e.target.value)}
+            placeholder="例如：敏感数据导出控制"
+          />
+        </div>
+        <div className="flex flex-col gap-1.5">
+          <span className="text-[12px] font-medium text-nw-body">父级概念（可选）</span>
+          <AppSelect
+            value={newConceptParent}
+            onValueChange={setNewConceptParent}
+            options={[
+              { value: 'none', label: '无（顶级概念）' },
+              ...concepts.map((c) => ({ value: c.conceptUid, label: c.label })),
+            ]}
+            ariaLabel="父级概念"
+          />
+        </div>
+      </AppDialog>
     </div>
   );
 }

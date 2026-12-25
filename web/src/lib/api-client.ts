@@ -1,7 +1,13 @@
 import type {
+  ApiCredentialRow,
   ContentLayerFlags,
+  DirectoryNode,
   DocumentChunkView,
+  DocumentRecord,
   DomOutlineNode,
+  FileExtKind,
+  KnowledgeBaseSummary,
+  ReleaseHistoryRow,
   StructuredTableMeta,
   StructuredTableQueryResult,
 } from '@/types/console';
@@ -158,6 +164,7 @@ export const kbApi = {
       client_doc_id?: string;
       vision_policy?: 'strict' | 'allow_partial';
       caller_tags?: string[];
+      directory_id?: string;
     },
     waitTimeoutMs = 8000,
   ) =>
@@ -178,6 +185,57 @@ export const kbApi = {
       kbId,
       body: JSON.stringify(payload),
       timeoutMs: Math.max(waitTimeoutMs + 4000, 12000),
+    }),
+
+  listDocuments: (
+    kbId: string,
+    params?: { allKbs?: boolean; q?: string; page?: number; size?: number },
+  ) => {
+    const qs = new URLSearchParams();
+    if (params?.allKbs) qs.set('all_kbs', 'true');
+    if (params?.q) qs.set('q', params.q);
+    qs.set('page', String(params?.page ?? 1));
+    qs.set('size', String(params?.size ?? 100));
+    return apiFetch<{ records: Array<Record<string, unknown>>; now_page: number; total: number }>(
+      `/v1/documents?${qs.toString()}`,
+      { kbId },
+    );
+  },
+
+  deleteDocument: (kbId: string, docUid: string) =>
+    apiFetch<{ doc_uid: string; deleted: boolean }>(`/v1/documents/${encodeURIComponent(docUid)}`, {
+      method: 'DELETE',
+      kbId,
+    }),
+
+  updateDocumentMetadata: (
+    kbId: string,
+    docUid: string,
+    payload: { tags?: string[]; directory_id?: string | null },
+  ) =>
+    apiFetch<{ doc_uid: string; tags: string[]; directory_id: string }>(
+      `/v1/documents/${encodeURIComponent(docUid)}/metadata`,
+      {
+        method: 'PATCH',
+        kbId,
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  reparseDocument: (kbId: string, docUid: string, waitTimeoutMs = 12000) =>
+    apiFetch<{
+      doc_uid: string;
+      run_uid: string;
+      build_uid: string;
+      doc_version: number;
+      active_version: number;
+      lifecycle_status: string;
+      ingest_status: string;
+      chunk_count: number;
+    }>(`/v1/documents/${encodeURIComponent(docUid)}/reparse?wait_timeout_ms=${waitTimeoutMs}`, {
+      method: 'POST',
+      kbId,
+      timeoutMs: Math.max(waitTimeoutMs + 4000, 16000),
     }),
 
   getDocument: (kbId: string, docUid: string) =>
@@ -378,13 +436,222 @@ export const kbApi = {
       body: JSON.stringify({ kb_id: kbId, release_code: releaseCode, definition }),
     }),
 
-  publishRelease: (kbId: string, releaseCode: string, definition: Record<string, unknown>) =>
+  publishRelease: (kbId: string, releaseCode: string, definition: Record<string, unknown>, summary?: string) =>
     apiFetch<Record<string, unknown>>(`/v1/admin/kbs/${encodeURIComponent(kbId)}/releases`, {
       method: 'POST',
       kbId,
-      body: JSON.stringify({ release_code: releaseCode, definition }),
+      body: JSON.stringify({ release_code: releaseCode, definition, summary }),
+    }),
+
+  listKbs: () => apiFetch<Array<Record<string, unknown>>>('/v1/admin/kbs'),
+
+  createKb: (payload: {
+    name: string;
+    kb_id?: string;
+    template_name?: string;
+    embedding_model?: string;
+    ontology_enabled?: boolean;
+  }) =>
+    apiFetch<Record<string, unknown>>('/v1/admin/kbs', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  getKbDirectories: (kbId: string) =>
+    apiFetch<DirectoryNode[]>(`/v1/admin/kbs/${encodeURIComponent(kbId)}/directories`, { kbId }),
+
+  saveKbDirectories: (kbId: string, directories: DirectoryNode[]) =>
+    apiFetch<DirectoryNode[]>(`/v1/admin/kbs/${encodeURIComponent(kbId)}/directories`, {
+      method: 'PUT',
+      kbId,
+      body: JSON.stringify({ directories }),
+    }),
+
+  listKbReleases: (kbId: string) =>
+    apiFetch<{
+      tenant_id: string;
+      kb_id: string;
+      active_release_code: string;
+      active_generation: number;
+      revision: number;
+      previous_release_code: string | null;
+      items: Array<Record<string, unknown>>;
+    }>(`/v1/admin/kbs/${encodeURIComponent(kbId)}/releases`, { kbId }),
+
+  activateKbRelease: (kbId: string, releaseCode: string) =>
+    apiFetch<Record<string, unknown>>(
+      `/v1/admin/kbs/${encodeURIComponent(kbId)}/releases/${encodeURIComponent(releaseCode)}/activate`,
+      { method: 'POST', kbId },
+    ),
+
+  updateTag: (
+    kbId: string,
+    tagId: number,
+    payload: { canonical_name?: string; dimension?: string; aliases?: string[] },
+  ) =>
+    apiFetch<Record<string, unknown>>(`/v1/admin/tags/${tagId}`, {
+      method: 'PATCH',
+      kbId,
+      body: JSON.stringify(payload),
+    }),
+
+  deleteTag: (kbId: string, tagId: number) =>
+    apiFetch<{ id: number; deleted: boolean }>(`/v1/admin/tags/${tagId}`, {
+      method: 'DELETE',
+      kbId,
+    }),
+
+  getLineage: (kbId: string) =>
+    apiFetch<{
+      tenant_id: string;
+      kb_id: string;
+      version_groups: Array<{ series_key: string; documents: Array<Record<string, unknown>> }>;
+      relations: Array<Record<string, unknown>>;
+      tombstones: Array<Record<string, unknown>>;
+    }>('/v1/admin/lineage', { kbId }),
+
+  createTombstone: (
+    kbId: string,
+    payload: {
+      target_std_key: string;
+      declared_by_doc_uid: string;
+      rel_type: 'SUPERSEDES' | 'AMENDS';
+      effective_date?: string;
+      abolish_matching_docs?: boolean;
+    },
+  ) =>
+    apiFetch<Record<string, unknown>>('/v1/admin/tombstones', {
+      method: 'POST',
+      kbId,
+      body: JSON.stringify(payload),
+    }),
+
+  deleteTombstone: (kbId: string, tombstoneId: number) =>
+    apiFetch<{ id: number; deleted: boolean }>(`/v1/admin/tombstones/${tombstoneId}`, {
+      method: 'DELETE',
+      kbId,
+    }),
+
+  extractOntologyRules: (kbId: string, maxRules = 20) =>
+    apiFetch<{ scanned_chunks: number; created_concepts: number; created_assertions: number; items: Array<Record<string, unknown>> }>(
+      '/v1/ontology/extract',
+      {
+        method: 'POST',
+        kbId,
+        body: JSON.stringify({ max_rules: maxRules }),
+      },
+    ),
+
+  getMonitorOverview: () =>
+    apiFetch<{
+      engines: Array<{ key: string; name: string; status: string; badge: string; detail: string; metric: string }>;
+      online_engine_count: number;
+      total_engine_count: number;
+      qos: Record<string, unknown>;
+      activity: Array<Record<string, unknown>>;
+      abnormal_documents: Array<Record<string, unknown>>;
+    }>('/v1/admin/monitor/overview'),
+
+  updateQosPolicy: (payload: { day_bulk_quota?: number; night_bulk_quota?: number; pause_bulk?: boolean }) =>
+    apiFetch<Record<string, unknown>>('/v1/admin/qos/policy', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  listCredentials: () => apiFetch<Array<Record<string, unknown>>>('/v1/admin/credentials'),
+
+  createCredential: (payload: { name: string; scope?: string }) =>
+    apiFetch<Record<string, unknown>>('/v1/admin/credentials', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  revokeCredential: (credId: string) =>
+    apiFetch<Record<string, unknown>>(`/v1/admin/credentials/${encodeURIComponent(credId)}`, {
+      method: 'DELETE',
     }),
 };
+
+export function inferFileExtFromTitleOrMime(title: string, mimeType: string): FileExtKind {
+  const lower = title.toLowerCase();
+  if (lower.endsWith('.ofd') || mimeType.includes('ofd')) return 'ofd';
+  if (lower.endsWith('.xlsx') || lower.endsWith('.xls') || lower.endsWith('.csv') || mimeType.includes('sheet') || mimeType.includes('excel')) return 'xlsx';
+  if (lower.endsWith('.docx') || lower.endsWith('.doc') || mimeType.includes('word')) return 'docx';
+  if (lower.endsWith('.md') || mimeType.includes('markdown')) return 'md';
+  if (lower.endsWith('.txt') || mimeType === 'text/plain') return 'txt';
+  return 'pdf';
+}
+
+export function mapKbSummary(raw: Record<string, unknown>): KnowledgeBaseSummary {
+  const tokens = Number(raw.total_tokens ?? 0);
+  const chunks = Number(raw.chunk_count ?? 0);
+  const tables = Number(raw.table_count ?? 0);
+  return {
+    kbId: String(raw.kb_id ?? 'default-kb'),
+    name: String(raw.name ?? raw.kb_id ?? '未命名知识库'),
+    templateName: String(raw.template_name ?? '制度标准解析模板'),
+    embeddingModel: String(raw.embedding_model ?? 'sparse_local_v1'),
+    docCount: Number(raw.doc_count ?? 0),
+    configVersion: String(raw.config_version ?? '配置 v1'),
+    ontologyEnabled: Boolean(raw.ontology_enabled ?? true),
+    status: raw.status === 'parsing' ? 'parsing' : 'normal',
+    updatedAt: String(raw.updated_at ?? new Date().toISOString()),
+    storageLabel: `${chunks} 切片 · ${tables} 表 · ${tokens} 字`,
+    indexVersion: `第 ${Number(raw.active_generation ?? 1)} 版`,
+    defaultProfile: '混合检索',
+    effectivePolicy: '仅查现行，自动拦截旧版，置顶修订单',
+  };
+}
+
+export function mapDocumentRecord(raw: Record<string, unknown>): DocumentRecord {
+  const title = String(raw.title ?? raw.doc_uid ?? '未命名文档');
+  const mimeType = String(raw.mime_type ?? 'application/pdf');
+  const ver = Number(raw.active_version || raw.latest_version || 1);
+  return {
+    docUid: String(raw.doc_uid ?? ''),
+    kbId: String(raw.kb_id ?? 'default-kb'),
+    directoryId: String(raw.directory_id ?? ''),
+    title,
+    stdCode: String(raw.std_series_key || `DOC-v${ver}`),
+    fileExt: inferFileExtFromTitleOrMime(title, mimeType),
+    pageCount: Math.max(1, Number(raw.page_count ?? 1)),
+    version: `v${ver}`,
+    lifecycleStatus: String(raw.lifecycle_status ?? 'ACTIVE') as DocumentRecord['lifecycleStatus'],
+    ingestStatus: String(raw.ingest_status ?? 'COMPLETED') as DocumentRecord['ingestStatus'],
+    amendmentNote: raw.amendment_note ? String(raw.amendment_note) : undefined,
+    chunkCount: Number(raw.chunk_count ?? 0),
+    tableCount: Number(raw.table_count ?? 0),
+    updatedAt: String(raw.updated_at ?? new Date().toISOString()),
+    tags: Array.isArray(raw.tags) ? raw.tags.map(String) : [],
+    runUid: raw.run_uid ? String(raw.run_uid) : undefined,
+    mimeType,
+    docpackObjectKey: raw.docpack_object_key ? String(raw.docpack_object_key) : undefined,
+    totalTokens: Number(raw.total_tokens ?? 0),
+  };
+}
+
+export function mapReleaseHistoryRow(raw: Record<string, unknown>): ReleaseHistoryRow {
+  const st = String(raw.status ?? 'rollbackable');
+  return {
+    releaseCode: String(raw.release_code ?? 'default@1'),
+    indexVersion: String(raw.index_version ?? '第 1 版'),
+    summary: String(raw.summary ?? '配置变更'),
+    status: st === 'active' ? 'active' : st === 'archived' ? 'archived' : 'rollbackable',
+    publishedAt: String(raw.published_at ?? ''),
+  };
+}
+
+export function mapCredentialRow(raw: Record<string, unknown>): ApiCredentialRow {
+  return {
+    id: String(raw.id ?? ''),
+    name: String(raw.name ?? '接入凭证'),
+    prefix: String(raw.prefix ?? 'lk-rag-...'),
+    scope: (String(raw.scope ?? 'retrieve_only') as ApiCredentialRow['scope']),
+    scopeLabel: String(raw.scope_label ?? '仅限检索'),
+    createdAt: String(raw.created_at ?? ''),
+    revoked: Boolean(raw.revoked),
+  };
+}
 
 const VALID_LAYERS = new Set<keyof ContentLayerFlags>(['BODY', 'FURNITURE', 'BACKGROUND', 'INVISIBLE', 'NOTES']);
 

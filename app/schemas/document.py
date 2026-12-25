@@ -66,6 +66,11 @@ class DocumentCreateIn(BaseModel):
         description="调用方附加的业务标签列表",
         examples=[["org_domain:信息安全", "doc_type:管理规范"]],
     )
+    directory_id: str | None = Field(
+        default=None,
+        max_length=128,
+        description="可选控制台归属目录标识",
+    )
 
     @model_validator(mode="after")
     def validate_content_source(self) -> "DocumentCreateIn":
@@ -819,3 +824,43 @@ class OutboxEventListOut(BaseModel):
         description="是否仍有更多未拉取事件",
         examples=[False],
     )
+
+
+class DocumentMetadataUpdateIn(BaseModel):
+    """更新文档标签与归属目录请求契约。"""
+
+    tags: list[str] | None = Field(default=None, max_length=64, description="替换后的业务标签列表")
+    directory_id: str | None = Field(default=None, max_length=128, description="更新后的归属目录标识")
+
+
+class DocumentListItemOut(BaseModel):
+    """文档分页列表单条记录契约。"""
+
+    doc_uid: str
+    kb_id: str
+    title: str
+    mime_type: str
+    std_series_key: str | None = None
+    std_year: int | None = None
+    active_version: int = 0
+    latest_version: int = 1
+    lifecycle_status: str
+    ingest_status: str
+    chunk_count: int = 0
+    table_count: int = 0
+    page_count: int = 1
+    total_tokens: int = 0
+    tags: list[str] = Field(default_factory=list)
+    directory_id: str = ""
+    run_uid: str | None = None
+    amendment_note: str | None = None
+    docpack_object_key: str | None = None
+    updated_at: str
+
+
+class DocumentListPageOut(BaseModel):
+    """文档分页列表响应契约。"""
+
+    records: list[DocumentListItemOut] = Field(default_factory=list)
+    now_page: int = 1
+    total: int = 0

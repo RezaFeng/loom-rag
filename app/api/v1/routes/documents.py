@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import TenantScope, get_db_session, get_tenant_scope
 from app.core.config import BaseConfig, get_config
+from app.core.enums import AuthMode
 from app.core.response import api_response
 from app.schemas.common import ApiResponseOut
 from app.schemas.document import (
@@ -21,6 +22,8 @@ from app.schemas.document import (
     DocumentDetailOut,
     DocumentDocPackOut,
     DocumentDomOut,
+    DocumentListPageOut,
+    DocumentMetadataUpdateIn,
     DocumentSubmitOut,
     IngestRunCancelOut,
     IngestRunOut,
@@ -34,9 +37,12 @@ from app.services.document_service import (
     get_document_page_preview,
     get_ingest_run,
     list_document_chunks,
+    list_documents,
     list_outbox_events,
     read_document_docpack,
+    reparse_document,
     submit_document,
+    update_document_metadata,
 )
 
 router = APIRouter(tags=["文档管理"])
@@ -79,12 +85,100 @@ async def create_document(
         effective_date=payload.effective_date,
         vision_policy=payload.vision_policy,
         caller_tags=payload.caller_tags,
+        directory_id=payload.directory_id,
         wait_timeout_ms=wait_timeout_ms,
         settings=settings,
         storage_client=storage_client,
         opensearch_gateway=opensearch_gateway,
         model_gateway=model_gateway,
         vision_registry=vision_registry,
+    )
+    http_status = int(result.pop("http_status", 200))
+    return api_response(http_code=http_status, code=http_status, data=result)
+
+
+@router.get(
+    "/documents",
+    response_model=ApiResponseOut[DocumentListPageOut],
+    summary="分页查询知识库文档列表",
+)
+async def read_documents_list(
+    request: Request,
+    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    all_kbs: Annotated[bool, Query(description="是否跨授权知识库汇总查询（用于首页最近动态）")] = False,
+    q: Annotated[str | None, Query(max_length=128, description="按标题或标准号关键词搜索")] = None,
+    lifecycle_status: Annotated[str | None, Query(max_length=32, description="按生命周期状态筛选")] = None,
+    ingest_status: Annotated[str | None, Query(max_length=32, description="按解析状态筛选")] = None,
+    page: Annotated[int, Query(ge=1, description="当前页码（从 1 开始）")] = 1,
+    size: Annotated[int, Query(ge=1, le=200, description="每页文档条数")] = 50,
+) -> JSONResponse:
+    """分页返回当前知识库或全租户授权知识库下的真实文档记录。"""
+    settings: BaseConfig = getattr(request.app.state, "settings", None) or get_config()
+    effective_kb_ids = {"*"} if settings.AUTH_MODE == AuthMode.DEV_PASSTHROUGH.value else scope.authorized_kb_ids
+    data = await list_documents(
+        db,
+        tenant_id=scope.tenant_id,
+        kb_id=scope.kb_id,
+        authorized_kb_ids=effective_kb_ids,
+        all_kbs=all_kbs,
+        q=q,
+        lifecycle_status=lifecycle_status,
+        ingest_status=ingest_status,
+        page=page,
+        size=size,
+    )
+    return api_response(data=data)
+
+
+@router.patch(
+    "/documents/{doc_uid}/metadata",
+    response_model=ApiResponseOut[dict[str, object]],
+    summary="更新文档业务标签与归属目录",
+)
+async def patch_document_metadata(
+    doc_uid: Annotated[str, Path(min_length=1, max_length=36, description="文档全局唯一标识")],
+    payload: DocumentMetadataUpdateIn,
+    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> JSONResponse:
+    """持久化更新文档标签与归属目录并同步刷新检索切块分面。"""
+    updated = await update_document_metadata(
+        db,
+        tenant_id=scope.tenant_id,
+        kb_id=scope.kb_id,
+        doc_uid=doc_uid,
+        tags=payload.tags,
+        directory_id=payload.directory_id,
+    )
+    return api_response(data=updated)
+
+
+@router.post(
+    "/documents/{doc_uid}/reparse",
+    response_model=ApiResponseOut[DocumentSubmitOut],
+    summary="基于已存储原件强制重新解析并生成新版本构建",
+)
+async def trigger_reparse_document(
+    request: Request,
+    doc_uid: Annotated[str, Path(min_length=1, max_length=36, description="文档全局唯一标识")],
+    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    wait_timeout_ms: Annotated[int, Query(ge=0, le=60000)] = 12000,
+) -> JSONResponse:
+    """从对象存储读取文档原件并重新执行蓝绿解析构建。"""
+    settings: BaseConfig = getattr(request.app.state, "settings", None) or get_config()
+    result = await reparse_document(
+        db,
+        tenant_id=scope.tenant_id,
+        kb_id=scope.kb_id,
+        doc_uid=doc_uid,
+        wait_timeout_ms=wait_timeout_ms,
+        settings=settings,
+        storage_client=getattr(request.app.state, "rustfs_client", None),
+        opensearch_gateway=getattr(request.app.state, "opensearch_gateway", None),
+        model_gateway=getattr(request.app.state, "model_gateway", None),
+        vision_registry=getattr(request.app.state, "vision_registry", None),
     )
     http_status = int(result.pop("http_status", 200))
     return api_response(http_code=http_status, code=http_status, data=result)

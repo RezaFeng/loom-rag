@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import {
   Activity,
   Download,
@@ -23,7 +23,13 @@ import { OntologyPage } from '@/features/ontology/OntologyPage';
 import { IntegrationsPage } from '@/features/integrations/IntegrationsPage';
 import { MonitorPage } from '@/features/monitor/MonitorPage';
 import { INITIAL_DIRECTORIES, INITIAL_DOCUMENTS, INITIAL_KBS, INITIAL_RELEASE_HISTORY } from '@/data/demo-data';
-import { downloadJsonFile, kbApi } from '@/lib/api-client';
+import {
+  downloadJsonFile,
+  kbApi,
+  mapDocumentRecord,
+  mapKbSummary,
+  mapReleaseHistoryRow,
+} from '@/lib/api-client';
 import { useToast } from '@/components/ui/toast';
 import type {
   DirectoryNode,
@@ -100,7 +106,10 @@ export function App() {
   const [activeKbId, setActiveKbId] = useState<string>(INITIAL_KBS[0].kbId);
   const [directories, setDirectories] = useState<DirectoryNode[]>(INITIAL_DIRECTORIES);
   const [documents, setDocuments] = useState<DocumentRecord[]>(INITIAL_DOCUMENTS);
+  const [recentDocuments, setRecentDocuments] = useState<DocumentRecord[]>(INITIAL_DOCUMENTS);
   const [releaseHistory, setReleaseHistory] = useState<ReleaseHistoryRow[]>(INITIAL_RELEASE_HISTORY);
+  const [onlineEngineText, setOnlineEngineText] = useState<string>('4/4 在线');
+  const [ontologyRefreshTick, setOntologyRefreshTick] = useState(0);
 
   const [kbTab, setKbTab] = useState<'docs' | 'config'>('docs');
   const [viewingDoc, setViewingDoc] = useState<DocumentRecord | null>(null);
@@ -140,6 +149,57 @@ export function App() {
     document.title = viewingDoc ? `${viewingDoc.title} | 企业知识库服务控制台` : PAGE_TITLES[activeNav];
   }, [activeNav, viewingDoc]);
 
+  const loadLiveGlobalData = useCallback(async (preferredKbId?: string) => {
+    const [kbsRes, recentRes, monRes] = await Promise.allSettled([
+      kbApi.listKbs(),
+      kbApi.listDocuments(preferredKbId || 'default-kb', { allKbs: true, page: 1, size: 30 }),
+      kbApi.getMonitorOverview(),
+    ]);
+    let resolvedKbId = preferredKbId;
+    if (kbsRes.status === 'fulfilled') {
+      const mappedKbs = kbsRes.value.map(mapKbSummary);
+      setKbs(mappedKbs);
+      if (mappedKbs.length > 0) {
+        const currentExists = resolvedKbId && mappedKbs.some((k) => k.kbId === resolvedKbId);
+        if (!currentExists) {
+          resolvedKbId = mappedKbs.find((k) => k.docCount > 0)?.kbId ?? mappedKbs[0].kbId;
+        }
+        setActiveKbId(resolvedKbId!);
+      }
+    }
+    if (recentRes.status === 'fulfilled') {
+      setRecentDocuments(recentRes.value.records.map(mapDocumentRecord));
+    } else {
+      setRecentDocuments([]);
+    }
+    if (monRes.status === 'fulfilled') {
+      setOnlineEngineText(`${monRes.value.online_engine_count}/${monRes.value.total_engine_count} 在线`);
+    }
+  }, []);
+
+  const loadLiveKbData = useCallback(async (targetKbId: string) => {
+    const [docsRes, dirsRes, relRes] = await Promise.allSettled([
+      kbApi.listDocuments(targetKbId, { page: 1, size: 100 }),
+      kbApi.getKbDirectories(targetKbId),
+      kbApi.listKbReleases(targetKbId),
+    ]);
+    if (docsRes.status === 'fulfilled') {
+      setDocuments(docsRes.value.records.map(mapDocumentRecord));
+    } else {
+      setDocuments([]);
+    }
+    if (dirsRes.status === 'fulfilled') {
+      setDirectories(Array.isArray(dirsRes.value) ? dirsRes.value : []);
+    } else {
+      setDirectories([]);
+    }
+    if (relRes.status === 'fulfilled') {
+      setReleaseHistory(relRes.value.items.map(mapReleaseHistoryRow));
+    } else {
+      setReleaseHistory([]);
+    }
+  }, []);
+
   useEffect(() => {
     let active = true;
     kbApi
@@ -151,6 +211,7 @@ export function App() {
           backendHealthy: res.status !== 'unavailable',
           lastCheckedAt: new Date().toISOString(),
         });
+        void loadLiveGlobalData();
       })
       .catch(() => {
         if (!active) return;
@@ -163,7 +224,37 @@ export function App() {
     return () => {
       active = false;
     };
-  }, [probeTick]);
+  }, [probeTick, loadLiveGlobalData]);
+
+  useEffect(() => {
+    if (!isLiveMode || !activeKbId) return;
+    let active = true;
+    Promise.allSettled([
+      kbApi.listDocuments(activeKbId, { page: 1, size: 100 }),
+      kbApi.getKbDirectories(activeKbId),
+      kbApi.listKbReleases(activeKbId),
+    ]).then(([docsRes, dirsRes, relRes]) => {
+      if (!active) return;
+      if (docsRes.status === 'fulfilled') {
+        setDocuments(docsRes.value.records.map(mapDocumentRecord));
+      } else {
+        setDocuments([]);
+      }
+      if (dirsRes.status === 'fulfilled') {
+        setDirectories(Array.isArray(dirsRes.value) ? dirsRes.value : []);
+      } else {
+        setDirectories([]);
+      }
+      if (relRes.status === 'fulfilled') {
+        setReleaseHistory(relRes.value.items.map(mapReleaseHistoryRow));
+      } else {
+        setReleaseHistory([]);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [isLiveMode, activeKbId]);
 
   const activeKb = kbs.find((k) => k.kbId === activeKbId) ?? kbs[0];
 
@@ -178,7 +269,25 @@ export function App() {
     }
   };
 
-  const handleCreateKb = (payload: { name: string; templateName: string; embeddingModel: string; ontologyEnabled: boolean }) => {
+  const handleCreateKb = async (payload: { name: string; templateName: string; embeddingModel: string; ontologyEnabled: boolean }) => {
+    if (isLiveMode) {
+      try {
+        const created = await kbApi.createKb({
+          name: payload.name,
+          template_name: payload.templateName,
+          embedding_model: payload.embeddingModel,
+          ontology_enabled: payload.ontologyEnabled,
+        });
+        const mapped = mapKbSummary(created);
+        setKbs((prev) => [mapped, ...prev]);
+        setActiveKbId(mapped.kbId);
+        pushToast(`已创建知识库「${mapped.name}」`, 'success');
+        void loadLiveGlobalData(mapped.kbId);
+      } catch (err) {
+        pushToast(`创建知识库失败：${err instanceof Error ? err.message : '请求异常'}`, 'danger');
+      }
+      return;
+    }
     const newKb: KnowledgeBaseSummary = {
       kbId: `kb-${Date.now()}`,
       name: payload.name,
@@ -200,32 +309,41 @@ export function App() {
   };
 
   const handleSaveDirectory = (dir: { id?: string; parentId: string | null; name: string; defaultTags: string[] }) => {
-    if (dir.id) {
-      setDirectories((prev) => {
-        const [withoutTarget, removed] = removeDirectoryById(prev, dir.id!);
+    setDirectories((prev) => {
+      let nextList: DirectoryNode[];
+      if (dir.id) {
+        const [withoutTarget, removed] = removeDirectoryById(prev, dir.id);
         if (!removed) return prev;
         const updated: DirectoryNode = { ...removed, parentId: dir.parentId, name: dir.name, defaultTags: dir.defaultTags };
-        if (!dir.parentId) return [...withoutTarget, updated];
-        const [next, inserted] = insertDirectoryNode(withoutTarget, dir.parentId, updated);
-        return inserted ? next : [...withoutTarget, updated];
-      });
-      return;
-    }
-    const created: DirectoryNode = {
-      id: `dir-${Date.now()}`,
-      kbId: activeKbId,
-      parentId: dir.parentId,
-      name: dir.name,
-      defaultTags: dir.defaultTags,
-      children: [],
-    };
-    if (!dir.parentId) {
-      setDirectories((prev) => [...prev, created]);
-      return;
-    }
-    setDirectories((prev) => {
-      const [next, inserted] = insertDirectoryNode(prev, dir.parentId!, created);
-      return inserted ? next : [...prev, created];
+        if (!dir.parentId) {
+          nextList = [...withoutTarget, updated];
+        } else {
+          const [next, inserted] = insertDirectoryNode(withoutTarget, dir.parentId, updated);
+          nextList = inserted ? next : [...withoutTarget, updated];
+        }
+      } else {
+        const created: DirectoryNode = {
+          id: `dir-${Date.now()}`,
+          kbId: activeKbId,
+          parentId: dir.parentId,
+          name: dir.name,
+          defaultTags: dir.defaultTags,
+          children: [],
+        };
+        if (!dir.parentId) {
+          nextList = [...prev, created];
+        } else {
+          const [next, inserted] = insertDirectoryNode(prev, dir.parentId, created);
+          nextList = inserted ? next : [...prev, created];
+        }
+      }
+      if (isLiveMode) {
+        const kbScopedDirs = nextList.filter((d) => d.kbId === activeKbId);
+        void kbApi.saveKbDirectories(activeKbId, kbScopedDirs).catch((err) => {
+          pushToast(`目录保存失败：${err instanceof Error ? err.message : '请求异常'}`, 'danger');
+        });
+      }
+      return nextList;
     });
   };
 
@@ -242,9 +360,17 @@ export function App() {
     pushToast('已请求中止该文档解析任务', 'warning');
   };
 
-  const handleReparseDocument = (docUid: string) => {
+  const handleReparseDocument = async (docUid: string) => {
     if (isLiveMode) {
-      pushToast('重新解析请通过上传抽屉提交同文档新版本', 'info');
+      try {
+        pushToast('正在重新解析文档，请稍候...', 'info');
+        await kbApi.reparseDocument(activeKbId, docUid);
+        pushToast('文档重新解析完成并已切换生效版本', 'success');
+        await loadLiveKbData(activeKbId);
+        await loadLiveGlobalData(activeKbId);
+      } catch (err) {
+        pushToast(`重新解析失败：${err instanceof Error ? err.message : '请求异常'}`, 'danger');
+      }
       return;
     }
     setDocuments((prev) =>
@@ -253,13 +379,85 @@ export function App() {
     pushToast('离线演示：已模拟加入重新解析队列', 'info');
   };
 
+  const handleDeleteDocument = async (docUid: string) => {
+    if (isLiveMode) {
+      try {
+        await kbApi.deleteDocument(activeKbId, docUid);
+        setDocuments((prev) => prev.filter((d) => d.docUid !== docUid));
+        setRecentDocuments((prev) => prev.filter((d) => d.docUid !== docUid));
+        if (viewingDoc?.docUid === docUid) setViewingDoc(null);
+        pushToast('文档已删除并清理索引', 'success');
+        void loadLiveGlobalData(activeKbId);
+      } catch (err) {
+        pushToast(`删除文档失败：${err instanceof Error ? err.message : '请求异常'}`, 'danger');
+      }
+      return;
+    }
+    setDocuments((prev) => prev.filter((d) => d.docUid !== docUid));
+    pushToast('离线演示：已移除文档', 'info');
+  };
+
+  const handleUpdateDocumentTags = async (docUid: string, tags: string[]) => {
+    if (isLiveMode) {
+      try {
+        await kbApi.updateDocumentMetadata(activeKbId, docUid, { tags });
+        setDocuments((prev) => prev.map((d) => (d.docUid === docUid ? { ...d, tags } : d)));
+        pushToast('文档标签已持久化更新', 'success');
+      } catch (err) {
+        pushToast(`标签更新失败：${err instanceof Error ? err.message : '请求异常'}`, 'danger');
+      }
+      return;
+    }
+    setDocuments((prev) => prev.map((d) => (d.docUid === docUid ? { ...d, tags } : d)));
+  };
+
   const handlePublishRelease = (summary: string) => {
+    if (isLiveMode) {
+      void loadLiveKbData(activeKbId);
+      void loadLiveGlobalData(activeKbId);
+      return;
+    }
     const nextCode = `v${releaseHistory.length + 1}`;
     setReleaseHistory((prev) => [
       { releaseCode: nextCode, indexVersion: activeKb.indexVersion, summary, status: 'active', publishedAt: new Date().toISOString().slice(0, 16).replace('T', ' ') },
       ...prev.map((r) => (r.status === 'active' ? { ...r, status: 'rollbackable' as const } : r)),
     ]);
     setKbs((prev) => prev.map((k) => (k.kbId === activeKbId ? { ...k, configVersion: `配置 ${nextCode}` } : k)));
+  };
+
+  const handleRollbackRelease = async (releaseCode: string) => {
+    if (isLiveMode) {
+      try {
+        await kbApi.activateKbRelease(activeKbId, releaseCode);
+        pushToast(`已原子切换生效配置至 ${releaseCode}`, 'success');
+        await loadLiveKbData(activeKbId);
+        await loadLiveGlobalData(activeKbId);
+      } catch (err) {
+        pushToast(`配置切换失败：${err instanceof Error ? err.message : '请求异常'}`, 'danger');
+      }
+      return;
+    }
+    setReleaseHistory((prev) =>
+      prev.map((r) => ({
+        ...r,
+        status: r.releaseCode === releaseCode ? 'active' : 'rollbackable',
+      })),
+    );
+    pushToast(`离线演示：已切换至 ${releaseCode}`, 'info');
+  };
+
+  const handleExtractOntologyRules = async () => {
+    if (isLiveMode) {
+      try {
+        const res = await kbApi.extractOntologyRules(activeKbId, 20);
+        setOntologyRefreshTick((t) => t + 1);
+        pushToast(`已扫描 ${res.scanned_chunks} 条切片，抽取 ${res.created_assertions} 条待审核规则`, 'success');
+      } catch (err) {
+        pushToast(`抽取规则失败：${err instanceof Error ? err.message : '请求异常'}`, 'danger');
+      }
+      return;
+    }
+    pushToast('请在新建本体关系抽屉中录入或核对提取规则', 'info');
   };
 
   const openDocumentPreviewById = async (docUid: string) => {
@@ -355,7 +553,7 @@ export function App() {
           <Download className="w-3.5 h-3.5" strokeWidth={1.75} />
           导出解析结果
         </AppButton>
-        <AppButton variant="primary" size="sm" onClick={() => handleReparseDocument(viewingDoc.docUid)}>
+        <AppButton variant="primary" size="sm" onClick={() => void handleReparseDocument(viewingDoc.docUid)}>
           <RefreshCw className="w-3.5 h-3.5" strokeWidth={1.75} />
           重新解析
         </AppButton>
@@ -440,7 +638,7 @@ export function App() {
         </AppButton>
       ) : (
         <>
-          <AppButton variant="outline" size="sm" onClick={() => pushToast('请在新建本体关系抽屉中录入或核对提取规则', 'info')}>
+          <AppButton variant="outline" size="sm" onClick={() => void handleExtractOntologyRules()}>
             从文档提取规则
           </AppButton>
           <AppButton variant="primary" size="sm" onClick={() => setCreateRelationOpen(true)}>
@@ -531,11 +729,11 @@ export function App() {
       {activeNav === 'home' && (
         <HomePage
           kbs={kbs}
-          documents={documents}
-          onlineEngineText="4/4 在线"
+          documents={isLiveMode ? recentDocuments : documents}
+          onlineEngineText={onlineEngineText}
           createOpen={createKbOpen}
           onCreateOpenChange={setCreateKbOpen}
-          onCreateKb={handleCreateKb}
+          onCreateKb={(payload) => void handleCreateKb(payload)}
           onEnterKb={(kbId, initialTab = 'docs') => {
             setActiveKbId(kbId);
             setKbTab(initialTab);
@@ -556,7 +754,7 @@ export function App() {
 
       {activeNav === 'kb' && !viewingDoc && (
         <KnowledgeBasePage
-          key={activeKb.kbId}
+          key={`${activeKb.kbId}-${isLiveMode ? 'live' : 'demo'}`}
           kb={activeKb}
           isLiveMode={isLiveMode}
           activeTab={kbTab}
@@ -568,23 +766,30 @@ export function App() {
           onViewDocument={(doc) => setViewingDoc(doc)}
           onDocumentAdded={(doc) => {
             setDocuments((prev) => [doc, ...prev]);
+            setRecentDocuments((prev) => [doc, ...prev]);
             setKbs((prev) => prev.map((k) => (k.kbId === doc.kbId ? { ...k, docCount: k.docCount + 1 } : k)));
+            if (isLiveMode) {
+              void loadLiveKbData(activeKbId);
+              void loadLiveGlobalData(activeKbId);
+            }
           }}
-          onUpdateDocumentTags={(docUid, tags) =>
-            setDocuments((prev) => prev.map((d) => (d.docUid === docUid ? { ...d, tags } : d)))
-          }
+          onUpdateDocumentTags={(docUid, tags) => void handleUpdateDocumentTags(docUid, tags)}
           onSaveDirectory={handleSaveDirectory}
           onCancelRun={(docUid, runUid) => void handleCancelRun(docUid, runUid)}
-          onReparseDocument={handleReparseDocument}
+          onReparseDocument={(docUid) => void handleReparseDocument(docUid)}
+          onDeleteDocument={(docUid) => void handleDeleteDocument(docUid)}
           onPublishRelease={handlePublishRelease}
+          onRollbackRelease={(code) => void handleRollbackRelease(code)}
         />
       )}
 
       {activeNav === 'retrieval' && (
         <RetrievalPage
+          key={`${activeKbId}-${isLiveMode ? 'live' : 'demo'}`}
           kbs={kbs}
           activeKbId={activeKbId}
           isLiveMode={isLiveMode}
+          documents={documents}
           onChangeKb={setActiveKbId}
           activeTab={retrievalTab}
           compareOpen={compareOpen}
@@ -596,10 +801,12 @@ export function App() {
 
       {activeNav === 'ontology' && (
         <OntologyPage
+          key={`${activeKbId}-${isLiveMode ? 'live' : 'demo'}`}
           kbId={activeKbId}
           isLiveMode={isLiveMode}
           documents={documents}
           activeTab={ontologyTab}
+          refreshTick={ontologyRefreshTick}
           createRelationOpen={createRelationOpen}
           onCreateRelationOpenChange={setCreateRelationOpen}
           registerSupersedeOpen={registerSupersedeOpen}
@@ -609,7 +816,10 @@ export function App() {
 
       {activeNav === 'integrations' && (
         <IntegrationsPage
+          key={`${activeKbId}-${isLiveMode ? 'live' : 'demo'}`}
           kbId={activeKbId}
+          isLiveMode={isLiveMode}
+          documents={documents}
           activeTab={integrationsTab}
           keysOpen={keysOpen}
           onKeysOpenChange={setKeysOpen}
@@ -618,6 +828,8 @@ export function App() {
 
       {activeNav === 'monitor' && (
         <MonitorPage
+          key={isLiveMode ? 'live' : 'demo'}
+          isLiveMode={isLiveMode}
           activeTab={monitorTab}
           degradeOpen={degradeOpen}
           onDegradeOpenChange={setDegradeOpen}

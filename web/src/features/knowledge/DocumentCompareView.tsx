@@ -79,6 +79,7 @@ export function DocumentCompareView({ doc, kbId, isLiveMode }: DocumentCompareVi
           { name: 'tables/t1.html', size_bytes: 6140, compression: 'store' },
         ],
   );
+  const [domWarnings, setDomWarnings] = useState<Array<Record<string, unknown>>>([]);
   const [previewObjectUrl, setPreviewObjectUrl] = useState<string | null>(null);
   const [previewFailed, setPreviewFailed] = useState(false);
 
@@ -110,6 +111,7 @@ export function DocumentCompareView({ doc, kbId, isLiveMode }: DocumentCompareVi
         if (Array.isArray(treeObj?.page_probes)) {
           setDomProbePages(treeObj.page_probes.length);
         }
+        setDomWarnings(Array.isArray(domRes.value.warnings) ? domRes.value.warnings : []);
       } else if (!isLiveMode) {
         setOutline(INITIAL_DOM_OUTLINE);
       }
@@ -545,7 +547,20 @@ export function DocumentCompareView({ doc, kbId, isLiveMode }: DocumentCompareVi
           <div role="tabpanel" className="flex-1 overflow-y-auto scrollbar-thin p-4 flex flex-col gap-3">
             <div className="p-3.5 rounded-[10px] bg-surface-subtle border border-nw-line flex flex-col gap-1.5">
               <span className="text-[13px] font-semibold text-nw-ink">页面级自动探针摘要</span>
-              <span className="text-[12px] text-nw-body">文字层检测正常，无乱码偏移；背景水印已隔离至独立层。</span>
+              <span className="text-[12px] text-nw-body">
+                {domProbePages > 0
+                  ? `已完成 ${domProbePages} 页版面与文字层探针检测，共提取 ${chunks.length} 条切块、${tables.length} 张结构化表格。`
+                  : `已提取 ${chunks.length} 条切块、${tables.length} 张结构化表格，无乱码偏移。`}
+              </span>
+              {domWarnings.length > 0 && (
+                <div className="flex flex-col gap-1 pt-1">
+                  {domWarnings.map((w, idx) => (
+                    <span key={idx} className="text-[11px] text-semantic-warning-ink">
+                      [{String(w.code ?? 'WARN')}] {String(w.message ?? JSON.stringify(w))}
+                    </span>
+                  ))}
+                </div>
+              )}
             </div>
 
             <div className="border border-nw-line rounded-[10px] overflow-hidden">

@@ -206,6 +206,12 @@ class ReleasePublishIn(BaseModel):
         description="发布创建人标识",
         examples=["admin"],
     )
+    summary: str | None = Field(
+        default=None,
+        max_length=512,
+        description="可选发布变更摘要说明",
+        examples=["优化企业文档混合检索与表格直查规则"],
+    )
 
 
 class ReleasePublishOut(BaseModel):
@@ -637,3 +643,120 @@ class TagPoolOut(BaseModel):
         description="当前知识库待决废止与修订墓碑列表",
         examples=[[]],
     )
+
+
+class KnowledgeBaseCreateIn(BaseModel):
+    """创建或初始化知识库工作空间请求契约。"""
+
+    kb_id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=64,
+        description="可选自定义知识库标识（不传时自动生成）",
+    )
+    name: str = Field(
+        ...,
+        min_length=1,
+        max_length=128,
+        description="知识库显示名称",
+    )
+    template_name: str = Field(
+        default="制度标准解析模板",
+        min_length=1,
+        max_length=128,
+        description="默认解析模板名称",
+    )
+    embedding_model: str = Field(
+        default="sparse_local_v1",
+        min_length=1,
+        max_length=128,
+        description="默认向量模型名称",
+    )
+    ontology_enabled: bool = Field(
+        default=True,
+        description="是否启用本体知识规则",
+    )
+
+
+class KnowledgeBaseSummaryOut(BaseModel):
+    """知识库工作空间概览响应契约。"""
+
+    kb_id: str
+    name: str
+    template_name: str
+    embedding_model: str
+    doc_count: int = 0
+    parsing_count: int = 0
+    chunk_count: int = 0
+    table_count: int = 0
+    total_tokens: int = 0
+    config_version: str
+    active_release_code: str
+    active_generation: int = 1
+    revision: int = 1
+    ontology_enabled: bool = True
+    status: str = "normal"
+    updated_at: str
+
+
+class KbReleaseHistoryItemOut(BaseModel):
+    """知识库配置发布历史单条记录契约。"""
+
+    release_code: str
+    release_version: int
+    index_version: str
+    compiled_digest: str
+    summary: str
+    status: str
+    published_at: str
+
+
+class KbReleaseListOut(BaseModel):
+    """知识库发布版本历史列表响应契约。"""
+
+    tenant_id: str
+    kb_id: str
+    active_release_code: str
+    active_generation: int
+    revision: int
+    previous_release_code: str | None = None
+    items: list[KbReleaseHistoryItemOut] = Field(default_factory=list)
+
+
+class KbDirectoriesSaveIn(BaseModel):
+    """知识库目录树持久化保存请求契约。"""
+
+    directories: list[dict[str, Any]] = Field(default_factory=list, description="目录树节点列表")
+
+
+class CanonicalTagUpdateIn(BaseModel):
+    """标准标签编辑请求契约。"""
+
+    canonical_name: str | None = Field(default=None, min_length=1, max_length=128)
+    dimension: str | None = Field(default=None, min_length=1, max_length=32)
+    aliases: list[str] | None = Field(default=None, max_length=64)
+
+
+class TombstoneCreateIn(BaseModel):
+    """人工登记标准替代或局部修订拦截请求契约。"""
+
+    target_std_key: str = Field(..., min_length=1, max_length=128, description="被替代或废止的旧标准文号")
+    declared_by_doc_uid: str = Field(..., min_length=1, max_length=36, description="声明替代的新文档唯一标识")
+    rel_type: str = Field(default="SUPERSEDES", pattern="^(SUPERSEDES|AMENDS)$")
+    effective_date: date | None = Field(default=None)
+    abolish_matching_docs: bool = Field(default=True, description="是否同步将库内匹配旧标准文档标记为已废止")
+
+
+class QosPolicyUpdateIn(BaseModel):
+    """运行时 QoS 分时段限流策略更新请求契约。"""
+
+    day_bulk_quota: int | None = Field(default=None, ge=0, le=1024)
+    night_bulk_quota: int | None = Field(default=None, ge=0, le=1024)
+    pause_bulk: bool | None = Field(default=None)
+
+
+class ApiCredentialCreateIn(BaseModel):
+    """创建接入凭证请求契约。"""
+
+    name: str = Field(..., min_length=1, max_length=128)
+    scope: str = Field(default="retrieve_only", min_length=1, max_length=64)

@@ -633,6 +633,33 @@ class QoSGovernor:
         self.circuit_breaker = circuit_breaker
         self._redis = redis_client
         self.redis_prefix = redis_prefix
+        self._day_bulk_quota: int = max(1, semaphore.idle_quota)
+        self._night_bulk_quota: int = max(self._day_bulk_quota, semaphore.total_capacity)
+        self._pause_bulk: bool = False
+
+    def update_runtime_policy(
+        self,
+        *,
+        day_bulk_quota: int | None = None,
+        night_bulk_quota: int | None = None,
+        pause_bulk: bool | None = None,
+    ) -> dict[str, Any]:
+        """动态更新当前实例的后台批量限流配额与暂停策略。"""
+        if day_bulk_quota is not None:
+            self._day_bulk_quota = max(0, int(day_bulk_quota))
+        if night_bulk_quota is not None:
+            self._night_bulk_quota = max(0, int(night_bulk_quota))
+        if pause_bulk is not None:
+            self._pause_bulk = bool(pause_bulk)
+        return self.runtime_policy_snapshot()
+
+    def runtime_policy_snapshot(self) -> dict[str, Any]:
+        """返回当前生效的分时段批量配额与暂停状态快照。"""
+        return {
+            "day_bulk_quota": self._day_bulk_quota,
+            "night_bulk_quota": self._night_bulk_quota,
+            "pause_bulk": self._pause_bulk,
+        }
 
     @classmethod
     def from_settings(
@@ -698,7 +725,7 @@ class QoSGovernor:
         tier = priority if isinstance(priority, QoSPriority) else QoSPriority(str(priority).strip().lower())
         bulk_limit: int | None = None
         if tier == QoSPriority.P2_BULK:
-            bulk_limit = 0 if await self.aimd.is_in_cooldown_async() else self.aimd.current_window
+            bulk_limit = 0 if (self._pause_bulk or await self.aimd.is_in_cooldown_async()) else min(self.aimd.current_window, self._day_bulk_quota)
         return await self.semaphore.acquire(
             priority=tier,
             weight=weight,
@@ -736,6 +763,7 @@ class QoSGovernor:
             "semaphore": self.semaphore.snapshot(),
             "aimd": self.aimd.snapshot(),
             "circuits": self.circuit_breaker.snapshot(),
+            "runtime_policy": self.runtime_policy_snapshot(),
         }
 
     async def snapshot_metrics_async(self) -> dict[str, Any]:
@@ -743,10 +771,11 @@ class QoSGovernor:
         aimd_snapshot = self.aimd.snapshot()
         in_cooldown = await self.aimd.is_in_cooldown_async()
         aimd_snapshot["in_cooldown"] = in_cooldown
-        if in_cooldown:
+        if in_cooldown or self._pause_bulk:
             aimd_snapshot["effective_bulk_limit"] = 0
         return {
             "semaphore": await self.semaphore.snapshot_async(),
             "aimd": aimd_snapshot,
             "circuits": self.circuit_breaker.snapshot(),
+            "runtime_policy": self.runtime_policy_snapshot(),
         }

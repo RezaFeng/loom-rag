@@ -338,6 +338,21 @@ class DocumentImpactOut(BaseModel):
     summary: dict[str, int] = Field(default_factory=dict, description="各类受影响对象计数摘要")
 
 
+class OntologyExtractIn(BaseModel):
+    """从知识库生效文档自动抽取候选本体规则请求契约。"""
+
+    max_rules: int = Field(default=20, ge=1, le=100, description="单次最大抽取候选规则条数")
+
+
+class OntologyExtractOut(BaseModel):
+    """从知识库生效文档自动抽取候选本体规则响应契约。"""
+
+    scanned_chunks: int = 0
+    created_concepts: int = 0
+    created_assertions: int = 0
+    items: list[dict[str, Any]] = Field(default_factory=list)
+
+
 __all__ = [
     "ApplicabilityEvaluateIn",
     "ApplicabilityEvaluateOut",
@@ -361,5 +376,7 @@ __all__ = [
     "EntityListOut",
     "EntityOut",
     "ImpactedDocumentOut",
+    "OntologyExtractIn",
+    "OntologyExtractOut",
     "OntologyReviewStatusLiteral",
 ]

@@ -171,35 +171,43 @@ export function HomePage({
                 </tr>
               </thead>
               <tbody>
-                {recentDocs.map((doc) => {
-                  const kbName = kbs.find((k) => k.kbId === doc.kbId)?.name ?? doc.kbId;
-                  const engineLabel =
-                    doc.fileExt === 'ofd'
-                      ? '电子签章识别'
-                      : doc.fileExt === 'xlsx'
-                        ? '表格结构化解析'
-                        : doc.ingestStatus === 'PROCESSING'
-                          ? '版面与表格解析'
-                          : '混合文字与版面解析';
-                  return (
-                    <tr
-                      key={doc.docUid}
-                      className="h-11 border-b border-border-row last:border-b-0 [@media(hover:hover)_and_(pointer:fine)]:hover:bg-surface-hover transition-colors"
-                    >
-                      <td className="px-4 text-[13px] font-medium text-nw-ink truncate max-w-[260px]">{doc.title}</td>
-                      <td className="px-4 text-[12px] text-nw-body whitespace-nowrap">{kbName}</td>
-                      <td className="px-4 text-[12px] text-nw-muted whitespace-nowrap">{engineLabel}</td>
-                      <td className="px-4 whitespace-nowrap">
-                        <AppBadge tone={doc.ingestStatus === 'PROCESSING' ? 'warning' : 'success'}>
-                          {doc.ingestStatus === 'PROCESSING' ? '解析中' : '已完成'}
-                        </AppBadge>
-                      </td>
-                      <td className="px-4 text-[12px] text-nw-muted whitespace-nowrap tabular-nums">
-                        {formatRelativeTime(doc.updatedAt)}
-                      </td>
-                    </tr>
-                  );
-                })}
+                {recentDocs.length === 0 ? (
+                  <tr>
+                    <td colSpan={5} className="py-10 text-center text-[12px] text-nw-muted">
+                      暂无文档解析记录，请进入知识库上传文档。
+                    </td>
+                  </tr>
+                ) : (
+                  recentDocs.map((doc) => {
+                    const kbName = kbs.find((k) => k.kbId === doc.kbId)?.name ?? doc.kbId;
+                    const engineLabel =
+                      doc.fileExt === 'ofd'
+                        ? '电子签章识别'
+                        : doc.fileExt === 'xlsx'
+                          ? '表格结构化解析'
+                          : doc.ingestStatus === 'PROCESSING'
+                            ? '版面与表格解析'
+                            : '混合文字与版面解析';
+                    return (
+                      <tr
+                        key={doc.docUid}
+                        className="h-11 border-b border-border-row last:border-b-0 [@media(hover:hover)_and_(pointer:fine)]:hover:bg-surface-hover transition-colors"
+                      >
+                        <td className="px-4 text-[13px] font-medium text-nw-ink truncate max-w-[260px]">{doc.title}</td>
+                        <td className="px-4 text-[12px] text-nw-body whitespace-nowrap">{kbName}</td>
+                        <td className="px-4 text-[12px] text-nw-muted whitespace-nowrap">{engineLabel}</td>
+                        <td className="px-4 whitespace-nowrap">
+                          <AppBadge tone={doc.ingestStatus === 'PROCESSING' ? 'warning' : 'success'}>
+                            {doc.ingestStatus === 'PROCESSING' ? '解析中' : '已完成'}
+                          </AppBadge>
+                        </td>
+                        <td className="px-4 text-[12px] text-nw-muted whitespace-nowrap tabular-nums">
+                          {formatRelativeTime(doc.updatedAt)}
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
               </tbody>
             </table>
           </div>
