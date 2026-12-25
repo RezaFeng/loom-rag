@@ -28,7 +28,11 @@ from app.integrations.storage import RustFSClient
 from app.integrations.vision_spi import VisionProviderRegistry
 from app.models.base import shanghai_now
 from app.schemas.system import ComponentHealthOut
-from app.tasks.ingest_tasks import ensure_task_dispatchers_registered
+from app.tasks.ingest_tasks import (
+    ensure_task_dispatchers_registered,
+    resume_pending_local_ingest_runs,
+    shutdown_local_ingest_tasks,
+)
 
 
 def _log_startup_info(config: BaseConfig) -> None:
@@ -335,6 +339,12 @@ async def startup_event(app: FastAPI) -> None:
         )
 
         app.state.component_health = _build_component_health(config)
+
+        # 7. 单机无外部 Broker 模式下自动后台续跑滞留的 QUEUED/PROCESSING 文档
+        if not config.REDIS_ENABLED and not config.CELERY_BROKER_URL and config.ENV_NAME != "test" and not os.getenv("PYTEST_CURRENT_TEST"):
+            resumed = await resume_pending_local_ingest_runs(config)
+            if resumed:
+                logger.info(f">>> 单机模式已自动调度后台续跑 {len(resumed)} 个待解析文档任务: run_uids={resumed}")
     except Exception:
         logger.exception("应用启动失败，开始按逆序回收已初始化资源")
         await _run_cleanups_reverse(cleanups)
@@ -344,6 +354,7 @@ async def startup_event(app: FastAPI) -> None:
 async def shutdown_event(app: FastAPI) -> None:
     """按启动逆序执行应用关闭资源清理。"""
     logger.info(">>> shutdown")
+    await shutdown_local_ingest_tasks()
     await _run_cleanups_reverse(
         [
             lambda: _shutdown_executor(app),

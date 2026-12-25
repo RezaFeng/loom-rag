@@ -4,8 +4,10 @@
 # @File    : ingest_tasks.py
 """文档异步入库、陈旧心跳自愈与发件箱批量派发 Celery 任务入口。"""
 
+import asyncio
 import math
 import os
+import weakref
 from typing import Any
 
 from celery.app.task import Task as CeleryTask
@@ -13,7 +15,7 @@ from loguru import logger
 from sqlalchemy import select
 
 from app.core.config import BaseConfig, get_config
-from app.core.enums import IngestRunStatus
+from app.core.enums import DocumentIngestStatus, DocumentLifecycleStatus, IngestRunStatus
 from app.db import redis_client as db_redis
 from app.db import session as db_session
 from app.integrations.opensearch import OpenSearchGateway
@@ -29,6 +31,7 @@ from app.services.outbox_service import (
     claim_pending_outbox_batch,
     dispatch_single_outbox_event,
 )
+from app.services.release_service import ensure_default_binding
 from app.tasks.celery_app import (
     BEAT_TASK_DISPATCH_OUTBOX_BATCH,
     BEAT_TASK_RECONCILE_STALE_DOCUMENTS,
@@ -37,6 +40,180 @@ from app.tasks.celery_app import (
     celery_app,
     run_in_worker_loop,
 )
+from app.utils.uuid_tools import generate_uuid7
+
+_LOCAL_INGEST_TASKS: set[asyncio.Task[Any]] = set()
+_LOCAL_SEMAPHORES: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = weakref.WeakKeyDictionary()
+_LOCAL_INGEST_CONCURRENCY = 2
+
+
+def _get_local_ingest_semaphore(loop: asyncio.AbstractEventLoop) -> asyncio.Semaphore:
+    """获取当前事件循环绑定的单机后台入库并发信号量。"""
+    sem = _LOCAL_SEMAPHORES.get(loop)
+    if sem is None:
+        sem = asyncio.Semaphore(_LOCAL_INGEST_CONCURRENCY)
+        _LOCAL_SEMAPHORES[loop] = sem
+    return sem
+
+
+def schedule_local_ingest_job(
+    *,
+    tenant_id: str,
+    kb_id: str,
+    doc_uid: str,
+    run_uid: str,
+    is_bulk: bool = False,
+    settings: BaseConfig | None = None,
+) -> str:
+    """在单机无 Celery Broker 模式下于当前事件循环内调度有界异步入库任务。
+
+    Args:
+        tenant_id: 租户标识。
+        kb_id: 知识库标识。
+        doc_uid: 文档全局唯一标识。
+        run_uid: 入库执行唯一标识。
+        is_bulk: 是否按离线批量反压策略执行。
+        settings: 可选配置实例。
+
+    Returns:
+        本地异步任务标识字符串。
+    """
+    loop = asyncio.get_running_loop()
+    sem = _get_local_ingest_semaphore(loop)
+
+    async def _runner() -> None:
+        async with sem:
+            try:
+                res = await _execute_ingest_job(
+                    tenant_id,
+                    kb_id,
+                    doc_uid,
+                    run_uid,
+                    worker_id=f"local-async-{os.getpid()}",
+                    is_bulk=is_bulk,
+                    settings=settings,
+                )
+                logger.info(
+                    f"单机后台异步入库完成: tenant_id={tenant_id}, kb_id={kb_id}, doc_uid={doc_uid}, "
+                    f"run_uid={run_uid}, status={res.get('status')}, chunks={res.get('chunk_count')}",
+                )
+            except asyncio.CancelledError:
+                logger.info(f"单机后台异步入库任务被取消: doc_uid={doc_uid}, run_uid={run_uid}")
+                raise
+            except Exception:  # noqa: BLE001
+                logger.exception(f"单机后台异步入库任务执行失败: doc_uid={doc_uid}, run_uid={run_uid}")
+
+    task = loop.create_task(_runner(), name=f"local-ingest:{run_uid}")
+    _LOCAL_INGEST_TASKS.add(task)
+    task.add_done_callback(_LOCAL_INGEST_TASKS.discard)
+    return f"local-async:{run_uid}"
+
+
+async def resume_pending_local_ingest_runs(settings: BaseConfig | None = None) -> list[str]:
+    """在单机模式下扫描滞留的 QUEUED/PROCESSING 文档并自动后台续跑。
+
+    Args:
+        settings: 可选配置实例。
+
+    Returns:
+        已调度后台续跑的 ``run_uid`` 列表。
+    """
+    cfg = settings or get_config()
+    scheduled_runs: list[tuple[str, str, str, str]] = []
+    async with db_session.AsyncSessionLocal() as db:
+        pending_docs = list(
+            (
+                await db.execute(
+                    select(KbDocument)
+                    .where(
+                        KbDocument.lifecycle_status != DocumentLifecycleStatus.DELETED.value,
+                        KbDocument.ingest_status.in_(
+                            [
+                                DocumentIngestStatus.QUEUED.value,
+                                DocumentIngestStatus.PROCESSING.value,
+                            ],
+                        ),
+                    )
+                    .order_by(KbDocument.id.asc()),
+                )
+            )
+            .scalars()
+            .all(),
+        )
+        if not pending_docs:
+            return []
+
+        mutated = False
+        for doc in pending_docs:
+            if doc.ingest_status == DocumentIngestStatus.PROCESSING.value:
+                doc.ingest_status = DocumentIngestStatus.QUEUED.value
+                doc.heartbeat_time = None
+                mutated = True
+
+            latest_run = (
+                await db.execute(
+                    select(KbIngestRun)
+                    .where(
+                        KbIngestRun.tenant_id == doc.tenant_id,
+                        KbIngestRun.kb_id == doc.kb_id,
+                        KbIngestRun.doc_uid == doc.doc_uid,
+                    )
+                    .order_by(KbIngestRun.id.desc())
+                    .limit(1),
+                )
+            ).scalar_one_or_none()
+
+            if latest_run is None:
+                binding, _ = await ensure_default_binding(db, doc.tenant_id, doc.kb_id)
+                latest_run = KbIngestRun(
+                    run_uid=generate_uuid7(),
+                    tenant_id=doc.tenant_id,
+                    kb_id=doc.kb_id,
+                    doc_uid=doc.doc_uid,
+                    doc_version=max(1, int(doc.latest_version or 1)),
+                    generation=int(binding.active_generation),
+                    release_code=binding.active_release_code,
+                    build_uid=generate_uuid7(),
+                    run_epoch=int(doc.processing_epoch),
+                    run_status=IngestRunStatus.PENDING.value,
+                    current_stage="queued",
+                    checkpoint_json={"resumed_on_startup": True},
+                )
+                db.add(latest_run)
+                mutated = True
+            elif latest_run.run_status == IngestRunStatus.RUNNING.value:
+                latest_run.run_status = IngestRunStatus.PENDING.value
+                latest_run.current_stage = "queued"
+                mutated = True
+
+            scheduled_runs.append((doc.tenant_id, doc.kb_id, doc.doc_uid, latest_run.run_uid))
+
+        if mutated:
+            await db.commit()
+
+    resumed_uids: list[str] = []
+    for tenant_id, kb_id, doc_uid, run_uid in scheduled_runs:
+        schedule_local_ingest_job(
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            doc_uid=doc_uid,
+            run_uid=run_uid,
+            is_bulk=False,
+            settings=cfg,
+        )
+        resumed_uids.append(run_uid)
+    return resumed_uids
+
+
+async def shutdown_local_ingest_tasks() -> None:
+    """在应用关闭时取消并等待所有单机后台异步入库任务退出。"""
+    tasks = list(_LOCAL_INGEST_TASKS)
+    if not tasks:
+        return
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+    _LOCAL_INGEST_TASKS.clear()
 
 
 def _run_async(coro: Any) -> Any:
@@ -259,6 +436,23 @@ def dispatch_ingest_task(
     apply_async_fn = run_ingest_task.apply_async
     is_default_apply_async = getattr(apply_async_fn, "__func__", None) is CeleryTask.apply_async
     if not settings.REDIS_ENABLED and not settings.CELERY_BROKER_URL and not celery_app.conf.task_always_eager and is_default_apply_async:
+        if settings.ENV_NAME != "test" and not os.getenv("PYTEST_CURRENT_TEST"):
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                pass
+            else:
+                logger.info(
+                    f"单机模式未启用 Celery Broker，转入进程内后台异步入库队列执行: doc_uid={doc_uid}, run_uid={run_uid}",
+                )
+                return schedule_local_ingest_job(
+                    tenant_id=tenant_id,
+                    kb_id=kb_id,
+                    doc_uid=doc_uid,
+                    run_uid=run_uid,
+                    is_bulk=is_bulk,
+                    settings=settings,
+                )
         logger.warning(
             f"离线单机模式未启用 Celery Broker，任务保留在 QUEUED 状态等待执行: run_uid={run_uid}",
         )

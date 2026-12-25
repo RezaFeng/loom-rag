@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useState } from 'react';
 import {
   Activity,
   Download,
@@ -16,13 +16,26 @@ import { AppButton } from '@/components/ui/button';
 import { AppBadge } from '@/components/ui/badge';
 import { AppSelect, UnderlineTabs } from '@/components/ui/controls';
 import { HomePage } from '@/features/home/HomePage';
-import { KnowledgeBasePage } from '@/features/knowledge/KnowledgeBasePage';
-import { DocumentCompareView } from '@/features/knowledge/DocumentCompareView';
-import { RetrievalPage } from '@/features/retrieval/RetrievalPage';
-import { OntologyPage } from '@/features/ontology/OntologyPage';
-import { IntegrationsPage } from '@/features/integrations/IntegrationsPage';
-import { MonitorPage } from '@/features/monitor/MonitorPage';
 import { INITIAL_DIRECTORIES, INITIAL_DOCUMENTS, INITIAL_KBS, INITIAL_RELEASE_HISTORY } from '@/data/demo-data';
+
+const KnowledgeBasePage = lazy(() =>
+  import('@/features/knowledge/KnowledgeBasePage').then((m) => ({ default: m.KnowledgeBasePage })),
+);
+const DocumentCompareView = lazy(() =>
+  import('@/features/knowledge/DocumentCompareView').then((m) => ({ default: m.DocumentCompareView })),
+);
+const RetrievalPage = lazy(() =>
+  import('@/features/retrieval/RetrievalPage').then((m) => ({ default: m.RetrievalPage })),
+);
+const OntologyPage = lazy(() =>
+  import('@/features/ontology/OntologyPage').then((m) => ({ default: m.OntologyPage })),
+);
+const IntegrationsPage = lazy(() =>
+  import('@/features/integrations/IntegrationsPage').then((m) => ({ default: m.IntegrationsPage })),
+);
+const MonitorPage = lazy(() =>
+  import('@/features/monitor/MonitorPage').then((m) => ({ default: m.MonitorPage })),
+);
 import {
   downloadJsonFile,
   kbApi,
@@ -184,7 +197,13 @@ export function App() {
       kbApi.listKbReleases(targetKbId),
     ]);
     if (docsRes.status === 'fulfilled') {
-      setDocuments(docsRes.value.records.map(mapDocumentRecord));
+      const mappedDocs = docsRes.value.records.map(mapDocumentRecord);
+      setDocuments(mappedDocs);
+      setViewingDoc((prev) => {
+        if (!prev) return prev;
+        const fresh = mappedDocs.find((d) => d.docUid === prev.docUid);
+        return fresh ?? prev;
+      });
     } else {
       setDocuments([]);
     }
@@ -256,6 +275,21 @@ export function App() {
       active = false;
     };
   }, [isLiveMode, activeKbId]);
+
+  const hasPendingIngest =
+    isLiveMode &&
+    (documents.some((d) => d.ingestStatus === 'QUEUED' || d.ingestStatus === 'PROCESSING') ||
+      recentDocuments.some((d) => d.ingestStatus === 'QUEUED' || d.ingestStatus === 'PROCESSING') ||
+      (viewingDoc !== null && (viewingDoc.ingestStatus === 'QUEUED' || viewingDoc.ingestStatus === 'PROCESSING')));
+
+  useEffect(() => {
+    if (!hasPendingIngest || !activeKbId) return;
+    const timer = window.setInterval(() => {
+      void loadLiveKbData(activeKbId);
+      void loadLiveGlobalData(activeKbId);
+    }, 2500);
+    return () => window.clearInterval(timer);
+  }, [hasPendingIngest, activeKbId, loadLiveKbData, loadLiveGlobalData]);
 
   const activeKb = kbs.find((k) => k.kbId === activeKbId) ?? kbs[0];
 
@@ -749,94 +783,102 @@ export function App() {
         />
       )}
 
-      {activeNav === 'kb' && viewingDoc && (
-        <DocumentCompareView doc={viewingDoc} kbId={activeKbId} isLiveMode={isLiveMode} />
-      )}
+      <Suspense
+        fallback={
+          <div className="flex-1 flex items-center justify-center text-[13px] text-nw-muted">
+            正在加载模块...
+          </div>
+        }
+      >
+        {activeNav === 'kb' && viewingDoc && (
+          <DocumentCompareView key={viewingDoc.docUid} doc={viewingDoc} kbId={activeKbId} isLiveMode={isLiveMode} />
+        )}
 
-      {activeNav === 'kb' && !viewingDoc && (
-        <KnowledgeBasePage
-          key={`${activeKb.kbId}-${isLiveMode ? 'live' : 'demo'}`}
-          kb={activeKb}
-          isLiveMode={isLiveMode}
-          activeTab={kbTab}
-          directories={directories}
-          documents={documents}
-          releaseHistory={releaseHistory}
-          uploadOpen={uploadOpen}
-          onUploadOpenChange={setUploadOpen}
-          onViewDocument={(doc) => setViewingDoc(doc)}
-          onDocumentAdded={(doc) => {
-            setDocuments((prev) => [doc, ...prev]);
-            setRecentDocuments((prev) => [doc, ...prev]);
-            setKbs((prev) => prev.map((k) => (k.kbId === doc.kbId ? { ...k, docCount: k.docCount + 1 } : k)));
-            if (isLiveMode) {
-              void loadLiveKbData(activeKbId);
-              void loadLiveGlobalData(activeKbId);
-            }
-          }}
-          onUpdateDocumentTags={(docUid, tags) => void handleUpdateDocumentTags(docUid, tags)}
-          onSaveDirectory={handleSaveDirectory}
-          onCancelRun={(docUid, runUid) => void handleCancelRun(docUid, runUid)}
-          onReparseDocument={(docUid) => void handleReparseDocument(docUid)}
-          onDeleteDocument={(docUid) => void handleDeleteDocument(docUid)}
-          onPublishRelease={handlePublishRelease}
-          onRollbackRelease={(code) => void handleRollbackRelease(code)}
-        />
-      )}
+        {activeNav === 'kb' && !viewingDoc && (
+          <KnowledgeBasePage
+            key={`${activeKb.kbId}-${isLiveMode ? 'live' : 'demo'}`}
+            kb={activeKb}
+            isLiveMode={isLiveMode}
+            activeTab={kbTab}
+            directories={directories}
+            documents={documents}
+            releaseHistory={releaseHistory}
+            uploadOpen={uploadOpen}
+            onUploadOpenChange={setUploadOpen}
+            onViewDocument={(doc) => setViewingDoc(doc)}
+            onDocumentAdded={(doc) => {
+              setDocuments((prev) => [doc, ...prev]);
+              setRecentDocuments((prev) => [doc, ...prev]);
+              setKbs((prev) => prev.map((k) => (k.kbId === doc.kbId ? { ...k, docCount: k.docCount + 1 } : k)));
+              if (isLiveMode) {
+                void loadLiveKbData(activeKbId);
+                void loadLiveGlobalData(activeKbId);
+              }
+            }}
+            onUpdateDocumentTags={(docUid, tags) => void handleUpdateDocumentTags(docUid, tags)}
+            onSaveDirectory={handleSaveDirectory}
+            onCancelRun={(docUid, runUid) => void handleCancelRun(docUid, runUid)}
+            onReparseDocument={(docUid) => void handleReparseDocument(docUid)}
+            onDeleteDocument={(docUid) => void handleDeleteDocument(docUid)}
+            onPublishRelease={handlePublishRelease}
+            onRollbackRelease={(code) => void handleRollbackRelease(code)}
+          />
+        )}
 
-      {activeNav === 'retrieval' && (
-        <RetrievalPage
-          key={`${activeKbId}-${isLiveMode ? 'live' : 'demo'}`}
-          kbs={kbs}
-          activeKbId={activeKbId}
-          isLiveMode={isLiveMode}
-          documents={documents}
-          onChangeKb={setActiveKbId}
-          activeTab={retrievalTab}
-          compareOpen={compareOpen}
-          onCompareOpenChange={setCompareOpen}
-          onOpenDocumentPreview={(uid) => void openDocumentPreviewById(uid)}
-          onLatestResultChange={setLatestRetrieval}
-        />
-      )}
+        {activeNav === 'retrieval' && (
+          <RetrievalPage
+            key={`${activeKbId}-${isLiveMode ? 'live' : 'demo'}`}
+            kbs={kbs}
+            activeKbId={activeKbId}
+            isLiveMode={isLiveMode}
+            documents={documents}
+            onChangeKb={setActiveKbId}
+            activeTab={retrievalTab}
+            compareOpen={compareOpen}
+            onCompareOpenChange={setCompareOpen}
+            onOpenDocumentPreview={(uid) => void openDocumentPreviewById(uid)}
+            onLatestResultChange={setLatestRetrieval}
+          />
+        )}
 
-      {activeNav === 'ontology' && (
-        <OntologyPage
-          key={`${activeKbId}-${isLiveMode ? 'live' : 'demo'}`}
-          kbId={activeKbId}
-          isLiveMode={isLiveMode}
-          documents={documents}
-          activeTab={ontologyTab}
-          refreshTick={ontologyRefreshTick}
-          createRelationOpen={createRelationOpen}
-          onCreateRelationOpenChange={setCreateRelationOpen}
-          registerSupersedeOpen={registerSupersedeOpen}
-          onRegisterSupersedeOpenChange={setRegisterSupersedeOpen}
-        />
-      )}
+        {activeNav === 'ontology' && (
+          <OntologyPage
+            key={`${activeKbId}-${isLiveMode ? 'live' : 'demo'}`}
+            kbId={activeKbId}
+            isLiveMode={isLiveMode}
+            documents={documents}
+            activeTab={ontologyTab}
+            refreshTick={ontologyRefreshTick}
+            createRelationOpen={createRelationOpen}
+            onCreateRelationOpenChange={setCreateRelationOpen}
+            registerSupersedeOpen={registerSupersedeOpen}
+            onRegisterSupersedeOpenChange={setRegisterSupersedeOpen}
+          />
+        )}
 
-      {activeNav === 'integrations' && (
-        <IntegrationsPage
-          key={`${activeKbId}-${isLiveMode ? 'live' : 'demo'}`}
-          kbId={activeKbId}
-          isLiveMode={isLiveMode}
-          documents={documents}
-          activeTab={integrationsTab}
-          keysOpen={keysOpen}
-          onKeysOpenChange={setKeysOpen}
-        />
-      )}
+        {activeNav === 'integrations' && (
+          <IntegrationsPage
+            key={`${activeKbId}-${isLiveMode ? 'live' : 'demo'}`}
+            kbId={activeKbId}
+            isLiveMode={isLiveMode}
+            documents={documents}
+            activeTab={integrationsTab}
+            keysOpen={keysOpen}
+            onKeysOpenChange={setKeysOpen}
+          />
+        )}
 
-      {activeNav === 'monitor' && (
-        <MonitorPage
-          key={isLiveMode ? 'live' : 'demo'}
-          isLiveMode={isLiveMode}
-          activeTab={monitorTab}
-          degradeOpen={degradeOpen}
-          onDegradeOpenChange={setDegradeOpen}
-          probeTick={probeTick}
-        />
-      )}
+        {activeNav === 'monitor' && (
+          <MonitorPage
+            key={isLiveMode ? 'live' : 'demo'}
+            isLiveMode={isLiveMode}
+            activeTab={monitorTab}
+            degradeOpen={degradeOpen}
+            onDegradeOpenChange={setDegradeOpen}
+            probeTick={probeTick}
+          />
+        )}
+      </Suspense>
     </AppShell>
   );
 }

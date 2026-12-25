@@ -86,19 +86,6 @@ function mimeFromExt(ext: FileExtKind, browserMime?: string): string {
   return 'application/pdf';
 }
 
-function readFileAsBase64(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const result = typeof reader.result === 'string' ? reader.result : '';
-      const commaIdx = result.indexOf(',');
-      resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : result);
-    };
-    reader.onerror = () => reject(reader.error ?? new Error('Failed to read file'));
-    reader.readAsDataURL(file);
-  });
-}
-
 export interface KnowledgeBasePageProps {
   kb: KnowledgeBaseSummary;
   isLiveMode: boolean;
@@ -321,6 +308,17 @@ export function KnowledgeBasePage({
               </div>
             );
           }
+          if (doc.ingestStatus === 'QUEUED') {
+            return (
+              <div className="flex flex-col gap-1.5 w-[132px]">
+                <span className="text-[12px] font-medium text-semantic-warning-ink">后台排队解析中...</span>
+                <AppProgress value={20} ariaLabel={`${doc.title} 排队解析中`} />
+              </div>
+            );
+          }
+          if (doc.ingestStatus === 'FAILED' || doc.ingestStatus === 'POISONED') {
+            return <span className="text-[12px] text-semantic-danger-ink whitespace-nowrap">解析失败</span>;
+          }
           return (
             <span className="text-[12px] text-nw-body whitespace-nowrap tabular-nums">
               {doc.chunkCount} 切片 {doc.tableCount > 0 ? `${doc.tableCount} 表` : ''}
@@ -448,28 +446,15 @@ export function KnowledgeBasePage({
     pushToast(editingDir ? '目录配置已更新' : '已创建新目录', 'success');
   };
 
-  const handleFileSelected = async (files: File[] | FileList | null) => {
+  const handleFileSelected = (files: File[] | FileList | null) => {
     const fileList = files ? Array.from(files) : [];
     if (fileList.length === 0) return;
     const nextItems: UploadQueueItem[] = [];
-    const maxInlineBytes = 10 * 1024 * 1024;
+    const maxUploadBytes = 100 * 1024 * 1024;
     for (const file of fileList) {
       const ext = inferFileExt(file.name);
-      const isText = ext === 'md' || ext === 'txt';
-      if (!isText && file.size > maxInlineBytes) {
-        pushToast(`${file.name} 超过在线表单 10 MB 传输限制，请使用服务端批量导入接口`, 'warning');
-        continue;
-      }
-      let content: string | undefined;
-      let contentBase64: string | undefined;
-      try {
-        if (isText) {
-          content = await file.text();
-        } else {
-          contentBase64 = await readFileAsBase64(file);
-        }
-      } catch {
-        pushToast(`无法读取文件 ${file.name}`, 'danger');
+      if (file.size > maxUploadBytes) {
+        pushToast(`${file.name} 超过单文件 100 MB 上传上限`, 'warning');
         continue;
       }
       nextItems.push({
@@ -478,10 +463,9 @@ export function KnowledgeBasePage({
         sizeBytes: file.size,
         fileExt: ext,
         mimeType: mimeFromExt(ext, file.type),
-        content,
-        contentBase64,
+        rawFile: file,
         precheckStatus: 'ready',
-        precheckDetail: '已就绪，点击开始上传执行后端预检与入库',
+        precheckDetail: '已就绪，点击开始上传执行二进制直传与结构化解析',
         targetDirectoryId: uploadTargetDirId,
         tags: [...uploadExtraTags],
       });
@@ -497,28 +481,43 @@ export function KnowledgeBasePage({
     }
     const inheritedTags = flatDirs.find((d) => d.id === uploadTargetDirId)?.defaultTags ?? [];
     setSubmittingUpload(true);
-    let successCount = 0;
+    let completedCount = 0;
+    let queuedCount = 0;
+    const succeededIds = new Set<string>();
     for (const item of runnable) {
       const mergedTags = Array.from(new Set([...inheritedTags, ...item.tags]));
       const hasBinary = Boolean(item.contentBase64);
-      if (isLiveMode && !hasBinary && !item.content) {
+      if (isLiveMode && !item.rawFile && !hasBinary && !item.content) {
         pushToast(`${item.fileName} 缺少本地文件内容，请重新选择文件`, 'warning');
         continue;
       }
       try {
-        const result = await kbApi.submitDocument(
-          kb.kbId,
-          {
-            title: item.fileName,
-            content: hasBinary ? undefined : (item.content ?? `# ${item.fileName}\n企业知识库上传文档内容示例。`),
-            content_base64: hasBinary ? item.contentBase64 : undefined,
-            mime_type: item.mimeType,
-            vision_policy: visionPolicy,
-            caller_tags: mergedTags,
-            directory_id: uploadTargetDirId || undefined,
-          },
-          8000,
-        );
+        const result = item.rawFile
+          ? await kbApi.uploadDocumentFile(
+              kb.kbId,
+              item.rawFile,
+              {
+                title: item.fileName,
+                mimeType: item.mimeType,
+                visionPolicy,
+                callerTags: mergedTags,
+                directoryId: uploadTargetDirId || undefined,
+              },
+              25000,
+            )
+          : await kbApi.submitDocument(
+              kb.kbId,
+              {
+                title: item.fileName,
+                content: hasBinary ? undefined : (item.content ?? `# ${item.fileName}\n企业知识库上传文档内容示例。`),
+                content_base64: hasBinary ? item.contentBase64 : undefined,
+                mime_type: item.mimeType,
+                vision_policy: visionPolicy,
+                caller_tags: mergedTags,
+                directory_id: uploadTargetDirId || undefined,
+              },
+              25000,
+            );
         onDocumentAdded({
           docUid: result.doc_uid,
           kbId: kb.kbId,
@@ -537,18 +536,23 @@ export function KnowledgeBasePage({
           runUid: result.run_uid,
           mimeType: item.mimeType,
         });
-        successCount += 1;
+        succeededIds.add(item.id);
+        if (result.ingest_status === 'QUEUED' || result.ingest_status === 'PROCESSING') {
+          queuedCount += 1;
+        } else {
+          completedCount += 1;
+        }
       } catch (err) {
         if (isLiveMode && err instanceof ApiClientError) {
           pushToast(`${item.fileName} 入库失败：${err.message}`, 'danger');
           continue;
         }
         onDocumentAdded({
-          docUid: `doc-local-${Date.now()}-${successCount}`,
+          docUid: `doc-local-${Date.now()}-${completedCount + queuedCount}`,
           kbId: kb.kbId,
           directoryId: uploadTargetDirId,
           title: item.fileName,
-          stdCode: `ENT-NEW-${String(successCount + 1).padStart(3, '0')}`,
+          stdCode: `ENT-NEW-${String(completedCount + queuedCount + 1).padStart(3, '0')}`,
           fileExt: item.fileExt,
           pageCount: 12,
           version: 'v1',
@@ -560,12 +564,18 @@ export function KnowledgeBasePage({
           tags: item.tags,
           mimeType: item.mimeType,
         });
-        successCount += 1;
+        succeededIds.add(item.id);
+        completedCount += 1;
       }
     }
     setSubmittingUpload(false);
-    if (successCount > 0) {
-      pushToast(`已提交 ${successCount} 份文档进入解析流水线`, 'success');
+    if (succeededIds.size > 0) {
+      setUploadQueue((prev) => prev.filter((q) => !succeededIds.has(q.id)));
+      if (queuedCount > 0) {
+        pushToast(`已提交 ${succeededIds.size} 份文档，其中 ${queuedCount} 份长文档正在后台继续解析，完成后将自动刷新`, 'info');
+      } else {
+        pushToast(`已完成 ${completedCount} 份文档上传与结构化解析`, 'success');
+      }
       onUploadOpenChange(false);
     }
   };
@@ -1097,7 +1107,7 @@ export function KnowledgeBasePage({
           onChange={(e) => {
             const selected = e.currentTarget.files ? Array.from(e.currentTarget.files) : [];
             e.currentTarget.value = '';
-            void handleFileSelected(selected);
+            handleFileSelected(selected);
           }}
         />
 

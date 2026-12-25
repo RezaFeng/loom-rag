@@ -150,4 +150,36 @@ def test_console_dynamic_endpoints_roundtrip(isolated_db: Path) -> None:
             assert r_rev.status_code == 200
             assert r_rev.json()["data"]["revoked"] is True
 
+            # 9. 二进制 multipart/form-data 流式上传与单机 QUEUED 自动后台续跑验证
+            r_upload = await client.post(
+                "/v1/documents/upload?wait_timeout_ms=10000",
+                headers=headers,
+                files={"file": ("multipart-policy.md", "# 二进制直传规范\n测试流式表单上传并自动解析切块。".encode(), "text/markdown")},
+                data={"vision_policy": "strict", "caller_tags_json": '["直传验证"]'},
+            )
+            assert r_upload.status_code == 200, r_upload.text
+            upload_data = r_upload.json()["data"]
+            assert upload_data["ingest_status"] == "COMPLETED"
+            assert upload_data["chunk_count"] >= 1
+
+            # 10. 异步 202 排队文档通过 resume_pending_local_ingest_runs 在单机后台自动完成激活
+            from app.tasks.ingest_tasks import _LOCAL_INGEST_TASKS, resume_pending_local_ingest_runs
+
+            r_queued = await client.post(
+                "/v1/documents/upload?wait_timeout_ms=0",
+                headers=headers,
+                files={"file": ("async-resume-doc.md", "# 异步续跑文档\n验证单机后台任务自动完成入库。".encode(), "text/markdown")},
+            )
+            assert r_queued.status_code == 202, r_queued.text
+            queued_doc_uid = r_queued.json()["data"]["doc_uid"]
+            resumed_runs = await resume_pending_local_ingest_runs(settings=app.state.settings)
+            assert len(resumed_runs) >= 1
+            if _LOCAL_INGEST_TASKS:
+                await asyncio.gather(*list(_LOCAL_INGEST_TASKS), return_exceptions=True)
+
+            r_detail = await client.get(f"/v1/documents/{queued_doc_uid}", headers=headers)
+            assert r_detail.status_code == 200, r_detail.text
+            assert r_detail.json()["data"]["ingest_status"] == "COMPLETED"
+            assert r_detail.json()["data"]["active_version"] >= 1
+
     asyncio.run(_run())

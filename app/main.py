@@ -8,6 +8,7 @@ from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.openapi.docs import get_swagger_ui_html
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -85,6 +86,7 @@ def create_app(settings: BaseConfig | None = None) -> FastAPI:
     )
     application.state.settings = config
 
+    application.add_middleware(GZipMiddleware, minimum_size=1000)
     application.add_middleware(
         CORSMiddleware,
         allow_origins=config.ALLOW_ORIGINS,
@@ -101,6 +103,7 @@ def create_app(settings: BaseConfig | None = None) -> FastAPI:
             "/openapi.json",
             "/redoc",
             "/static*",
+            "/console/assets*",
         ],
         sensitive_headers=config.SENSITIVE_HEADERS,
         mask_sensitive_headers=config.MASK_SENSITIVE_HEADERS,

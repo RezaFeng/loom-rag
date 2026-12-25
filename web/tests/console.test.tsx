@@ -45,7 +45,7 @@ describe('企业知识库服务控制台', () => {
 
     const nav = screen.getByRole('navigation', { name: '一级菜单' });
     await user.click(within(nav).getByRole('button', { name: '知识库' }));
-    expect(screen.getByText('知识库目录')).toBeInTheDocument();
+    expect(await screen.findByText('知识库目录')).toBeInTheDocument();
     const docLink = screen.getByText('ISO/IEC 27001-2022 信息安全管理体系要求.pdf');
     expect(docLink).toBeInTheDocument();
 
@@ -245,7 +245,7 @@ describe('企业知识库服务控制台', () => {
   });
 
   it('在线空目录模式下点击上传文档与选择文件不触发递归点击或渲染死循环', async () => {
-    let uploadedPayload: Record<string, unknown> | null = null;
+    let uploadedFormData: FormData | null = null;
     const liveRecords: Array<Record<string, unknown>> = [
       {
         doc_uid: 'doc-live-001',
@@ -313,13 +313,15 @@ describe('企业知识库服务控制台', () => {
           },
         ]);
       }
-      if (url.includes('/v1/documents') && method === 'POST') {
-        uploadedPayload = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      if (url.includes('/v1/documents/upload') && method === 'POST') {
+        uploadedFormData = init?.body instanceof FormData ? init.body : null;
+        const uploadedTitle = String(uploadedFormData?.get('title') ?? '新上传制度.pdf');
+        const uploadedMime = String(uploadedFormData?.get('mime_type') ?? 'application/pdf');
         liveRecords.unshift({
           doc_uid: 'doc-uploaded-001',
           kb_id: 'kb-live-upload',
-          title: String(uploadedPayload.title ?? '新上传制度.pdf'),
-          mime_type: String(uploadedPayload.mime_type ?? 'application/pdf'),
+          title: uploadedTitle,
+          mime_type: uploadedMime,
           std_series_key: 'DOC-1',
           active_version: 1,
           latest_version: 1,
@@ -383,9 +385,9 @@ describe('企业知识库服务控制台', () => {
 
     await user.click(within(dialog).getByRole('button', { name: '开始上传与预检' }));
     await screen.findByText('新上传制度.pdf');
-    expect(uploadedPayload).not.toBeNull();
-    expect(typeof uploadedPayload!.content_base64).toBe('string');
-    expect((uploadedPayload!.content_base64 as string).length).toBeGreaterThan(0);
+    expect(uploadedFormData).not.toBeNull();
+    expect(uploadedFormData!.get('file')).toBeInstanceOf(File);
+    expect(uploadedFormData!.get('title')).toBe('新上传制度.pdf');
 
     await user.click(screen.getByRole('button', { name: '已就绪' }));
     expect(screen.getByText('已有规范.pdf')).toBeInTheDocument();

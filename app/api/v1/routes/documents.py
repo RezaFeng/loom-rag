@@ -4,14 +4,16 @@
 # @File    : documents.py
 """文档双态入库、详情、DOM 目录树、切块分页、执行状态与增量事件路由。"""
 
+import json
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Path, Query, Request
+from fastapi import APIRouter, Depends, File, Form, Path, Query, Request, UploadFile
 from fastapi.responses import JSONResponse, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import TenantScope, get_db_session, get_tenant_scope
 from app.core.config import BaseConfig, get_config
+from app.core.custom_exception import CustomException
 from app.core.enums import AuthMode
 from app.core.response import api_response
 from app.schemas.common import ApiResponseOut
@@ -86,6 +88,74 @@ async def create_document(
         vision_policy=payload.vision_policy,
         caller_tags=payload.caller_tags,
         directory_id=payload.directory_id,
+        wait_timeout_ms=wait_timeout_ms,
+        settings=settings,
+        storage_client=storage_client,
+        opensearch_gateway=opensearch_gateway,
+        model_gateway=model_gateway,
+        vision_registry=vision_registry,
+    )
+    http_status = int(result.pop("http_status", 200))
+    return api_response(http_code=http_status, code=http_status, data=result)
+
+
+@router.post(
+    "/documents/upload",
+    response_model=ApiResponseOut[DocumentSubmitOut],
+    summary="通过二进制表单流式上传文档并执行预检与蓝绿构建",
+)
+async def upload_document_multipart(
+    request: Request,
+    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    file: Annotated[UploadFile, File(description="上传的原始文档文件")],
+    title: Annotated[str | None, Form(description="可选自定义文档标题，默认取上传文件名")] = None,
+    mime_type: Annotated[str | None, Form(description="可选文档 MIME 类型，默认取表单文件类型")] = None,
+    vision_policy: Annotated[str, Form(description="混合扫描页策略（strict / allow_partial）")] = "strict",
+    caller_tags_json: Annotated[str, Form(description="JSON 数组格式的调用方标签列表")] = "[]",
+    directory_id: Annotated[str | None, Form(description="可选归属目录标识")] = None,
+    client_doc_id: Annotated[str | None, Form(description="可选上游业务系统幂等标识")] = None,
+    wait_timeout_ms: Annotated[
+        int,
+        Query(
+            ge=0,
+            le=60000,
+            description="同步等待超时毫秒数（0 表示直接异步受理返回 202）",
+        ),
+    ] = 25000,
+) -> JSONResponse:
+    """以 multipart/form-data 直接接收原始二进制文件，避免前端 Base64 膨胀与主线程序列化卡顿。"""
+    raw_bytes = await file.read()
+    await file.close()
+
+    try:
+        parsed_tags = json.loads(caller_tags_json) if caller_tags_json.strip() else []
+    except json.JSONDecodeError as exc:
+        raise CustomException(status_code=400, detail=f"caller_tags_json 不是合法的 JSON 数组: {exc}", custom_code=40010) from exc
+    if not isinstance(parsed_tags, list):
+        raise CustomException(status_code=400, detail="caller_tags_json 必须是 JSON 字符串数组", custom_code=40010)
+    caller_tags = [str(item).strip() for item in parsed_tags if str(item).strip()]
+
+    resolved_title = (title or file.filename or "untitled").strip() or "untitled"
+    resolved_mime = (mime_type or file.content_type or "application/octet-stream").strip() or "application/octet-stream"
+    effective_vision_policy = vision_policy if vision_policy in {"strict", "allow_partial"} else "strict"
+
+    settings: BaseConfig = getattr(request.app.state, "settings", None) or get_config()
+    storage_client = getattr(request.app.state, "rustfs_client", None)
+    opensearch_gateway = getattr(request.app.state, "opensearch_gateway", None)
+    model_gateway = getattr(request.app.state, "model_gateway", None)
+    vision_registry = getattr(request.app.state, "vision_registry", None)
+    result = await submit_document(
+        db,
+        tenant_id=scope.tenant_id,
+        kb_id=scope.kb_id,
+        title=resolved_title,
+        raw_bytes=raw_bytes,
+        mime_type=resolved_mime,
+        client_doc_id=client_doc_id or None,
+        vision_policy=effective_vision_policy,
+        caller_tags=caller_tags,
+        directory_id=directory_id or None,
         wait_timeout_ms=wait_timeout_ms,
         settings=settings,
         storage_client=storage_client,

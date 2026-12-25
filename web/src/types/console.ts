@@ -59,6 +59,7 @@ export interface UploadQueueItem {
   sizeBytes: number;
   fileExt: FileExtKind;
   mimeType: string;
+  rawFile?: File;
   content?: string;
   contentBase64?: string;
   precheckStatus: 'ready' | 'vision_required' | 'encrypted' | 'duplicate';

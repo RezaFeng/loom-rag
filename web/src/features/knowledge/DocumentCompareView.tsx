@@ -64,6 +64,9 @@ export function DocumentCompareView({ doc, kbId, isLiveMode }: DocumentCompareVi
   });
 
   const [chunks, setChunks] = useState<DocumentChunkView[]>(isLiveMode ? [] : INITIAL_DOC_CHUNKS);
+  const [totalChunks, setTotalChunks] = useState<number>(isLiveMode ? 0 : INITIAL_DOC_CHUNKS.length);
+  const [chunkPage, setChunkPage] = useState(1);
+  const [loadingMoreChunks, setLoadingMoreChunks] = useState(false);
   const [outline, setOutline] = useState<DomOutlineNode[]>(isLiveMode ? [] : INITIAL_DOM_OUTLINE);
   const [tables, setTables] = useState<StructuredTableMeta[]>(isLiveMode ? [] : INITIAL_STRUCTURED_TABLES);
   const [tableResult, setTableResult] = useState<StructuredTableQueryResult | null>(
@@ -88,6 +91,8 @@ export function DocumentCompareView({ doc, kbId, isLiveMode }: DocumentCompareVi
   const previewObjectUrl = previewState.key === activePreviewKey ? previewState.url : null;
   const previewFailed = previewState.key === activePreviewKey ? previewState.failed : false;
 
+  const isParsing = isLiveMode && (doc.ingestStatus === 'QUEUED' || doc.ingestStatus === 'PROCESSING');
+
   useEffect(() => {
     let active = true;
     Promise.allSettled([
@@ -100,9 +105,12 @@ export function DocumentCompareView({ doc, kbId, isLiveMode }: DocumentCompareVi
       if (chunkRes.status === 'fulfilled') {
         const mapped = mapChunkRecords(chunkRes.value.records);
         setChunks(mapped);
+        setTotalChunks(typeof chunkRes.value.total === 'number' ? chunkRes.value.total : mapped.length);
+        setChunkPage(1);
         if (mapped.length > 0) setSelectedChunkUid(mapped[0].chunkUid);
       } else if (!isLiveMode) {
         setChunks(INITIAL_DOC_CHUNKS);
+        setTotalChunks(INITIAL_DOC_CHUNKS.length);
         setSelectedChunkUid('chk-02');
       }
 
@@ -132,7 +140,7 @@ export function DocumentCompareView({ doc, kbId, isLiveMode }: DocumentCompareVi
     return () => {
       active = false;
     };
-  }, [doc.docUid, kbId, isLiveMode]);
+  }, [doc.docUid, doc.ingestStatus, doc.version, kbId, isLiveMode]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -141,6 +149,10 @@ export function DocumentCompareView({ doc, kbId, isLiveMode }: DocumentCompareVi
 
     fetchPagePreviewObjectUrl(kbId, doc.docUid, pageNo, controller.signal)
       .then((objectUrl) => {
+        if (controller.signal.aborted) {
+          URL.revokeObjectURL(objectUrl);
+          return;
+        }
         createdUrl = objectUrl;
         setPreviewState({ key: reqKey, url: objectUrl, failed: false });
       })
@@ -154,7 +166,27 @@ export function DocumentCompareView({ doc, kbId, isLiveMode }: DocumentCompareVi
       controller.abort();
       if (createdUrl) URL.revokeObjectURL(createdUrl);
     };
-  }, [kbId, doc.docUid, pageNo]);
+  }, [kbId, doc.docUid, doc.ingestStatus, doc.version, pageNo]);
+
+  const loadMoreChunks = async () => {
+    if (loadingMoreChunks || chunks.length >= totalChunks) return;
+    setLoadingMoreChunks(true);
+    try {
+      const nextPage = chunkPage + 1;
+      const res = await kbApi.getDocumentChunks(kbId, doc.docUid, nextPage, 100);
+      const mapped = mapChunkRecords(res.records);
+      setChunks((prev) => {
+        const seen = new Set(prev.map((c) => c.chunkUid));
+        return [...prev, ...mapped.filter((c) => !seen.has(c.chunkUid))];
+      });
+      setChunkPage(nextPage);
+      if (typeof res.total === 'number') setTotalChunks(res.total);
+    } catch {
+      pushToast('加载更多切片失败，请稍后重试', 'warning');
+    } finally {
+      setLoadingMoreChunks(false);
+    }
+  };
 
   const filteredChunks = chunks.filter((c) => {
     if (!search.trim()) return true;
@@ -267,13 +299,18 @@ export function DocumentCompareView({ doc, kbId, isLiveMode }: DocumentCompareVi
               <img
                 src={previewObjectUrl}
                 alt={`${doc.title} 第 ${pageNo} 页预览`}
+                decoding="async"
                 className="w-full h-auto block"
               />
             ) : (
               <div className="p-7 flex flex-col gap-5 min-h-[680px]">
                 <div className="border-b border-nw-line pb-3 flex flex-col gap-1">
-                  <span className="text-[11px] font-medium text-semantic-danger-ink">
-                    {isLiveMode ? '暂未获取原页图像预览' : '离线演示版面预览'}
+                  <span className={cn('text-[11px] font-medium', isParsing ? 'text-nw-type-accent' : 'text-semantic-danger-ink')}>
+                    {isParsing
+                      ? '文档正在后台解析与构建索引，完成后将自动加载原页预览...'
+                      : isLiveMode
+                        ? '暂未获取原页图像预览'
+                        : '离线演示版面预览'}
                   </span>
                   <h2 className="text-[17px] font-semibold text-nw-ink leading-snug">{doc.title}</h2>
                   <span className="text-[11px] text-nw-muted font-mono">
@@ -344,7 +381,7 @@ export function DocumentCompareView({ doc, kbId, isLiveMode }: DocumentCompareVi
             onValueChange={(v) => setRightTab(v as typeof rightTab)}
             className="border-b-0"
             items={[
-              { value: 'chunks', label: `解析切片 (${filteredChunks.length})` },
+              { value: 'chunks', label: `解析切片 (${search.trim() ? filteredChunks.length : Math.max(totalChunks, filteredChunks.length)})` },
               { value: 'outline', label: '文档大纲' },
               { value: 'tables', label: `结构化表格 (${tables.length})` },
               { value: 'diag', label: '解析诊断' },
@@ -358,7 +395,11 @@ export function DocumentCompareView({ doc, kbId, isLiveMode }: DocumentCompareVi
         {rightTab === 'chunks' && (
           <div role="tabpanel" className="flex-1 overflow-y-auto scrollbar-thin p-4">
             {filteredChunks.length === 0 ? (
-              <div className="py-16 text-center text-[13px] text-nw-muted">暂无匹配的解析切片。</div>
+              <div className="py-16 text-center text-[13px] text-nw-muted">
+                {isParsing
+                  ? '文档正在后台解析与切块中，完成后将自动刷新展示切片与表格...'
+                  : '暂无匹配的解析切片。'}
+              </div>
             ) : (
               <div className="flex flex-col gap-3">
                 {filteredChunks.map((chunk) => {
@@ -433,6 +474,13 @@ export function DocumentCompareView({ doc, kbId, isLiveMode }: DocumentCompareVi
                     </article>
                   );
                 })}
+                {!search.trim() && chunks.length < totalChunks && (
+                  <div className="pt-2 pb-4 flex justify-center">
+                    <AppButton variant="outline" size="sm" disabled={loadingMoreChunks} onClick={() => void loadMoreChunks()}>
+                      {loadingMoreChunks ? '加载中...' : `加载更多切片（已加载 ${chunks.length} / ${totalChunks}）`}
+                    </AppButton>
+                  </div>
+                )}
               </div>
             )}
           </div>

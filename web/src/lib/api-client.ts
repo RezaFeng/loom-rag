@@ -63,7 +63,7 @@ export function setSavedApiKey(token: string): void {
 
 export function buildHeaders(options: RequestOptions = {}): Headers {
   const headers = new Headers(options.headers);
-  if (options.body && !headers.has('Content-Type')) {
+  if (options.body && !(options.body instanceof FormData) && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
   if (options.kbId && !headers.has('X-KB-ID')) {
@@ -83,11 +83,15 @@ export async function apiFetch<T>(path: string, options: RequestOptions = {}): P
   const controller = new AbortController();
   const timeoutMs = options.timeoutMs ?? 8000;
   const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  const combinedSignal =
+    options.signal && typeof AbortSignal.any === 'function'
+      ? AbortSignal.any([options.signal, controller.signal])
+      : (options.signal ?? controller.signal);
   try {
     const response = await fetch(path, {
       ...options,
       headers: buildHeaders(options),
-      signal: options.signal ?? controller.signal,
+      signal: combinedSignal,
     });
     const text = await response.text();
     let parsed: any = null;
@@ -186,6 +190,47 @@ export const kbApi = {
       body: JSON.stringify(payload),
       timeoutMs: Math.max(waitTimeoutMs + 4000, 12000),
     }),
+
+  uploadDocumentFile: (
+    kbId: string,
+    file: File,
+    meta: {
+      title?: string;
+      mimeType?: string;
+      visionPolicy?: 'strict' | 'allow_partial';
+      callerTags?: string[];
+      directoryId?: string;
+      clientDocId?: string;
+    } = {},
+    waitTimeoutMs = 25000,
+  ) => {
+    const formData = new FormData();
+    formData.append('file', file, meta.title || file.name);
+    if (meta.title) formData.append('title', meta.title);
+    if (meta.mimeType) formData.append('mime_type', meta.mimeType);
+    if (meta.visionPolicy) formData.append('vision_policy', meta.visionPolicy);
+    formData.append('caller_tags_json', JSON.stringify(meta.callerTags ?? []));
+    if (meta.directoryId) formData.append('directory_id', meta.directoryId);
+    if (meta.clientDocId) formData.append('client_doc_id', meta.clientDocId);
+    return apiFetch<{
+      doc_uid: string;
+      run_uid: string;
+      build_uid: string;
+      release_code: string;
+      doc_version: number;
+      active_version: number;
+      lifecycle_status: string;
+      ingest_status: string;
+      chunk_count: number;
+      warnings: Array<Record<string, unknown>>;
+      idempotent_hit: boolean;
+    }>(`/v1/documents/upload?wait_timeout_ms=${waitTimeoutMs}`, {
+      method: 'POST',
+      kbId,
+      body: formData,
+      timeoutMs: Math.max(waitTimeoutMs + 10000, 35000),
+    });
+  },
 
   listDocuments: (
     kbId: string,
