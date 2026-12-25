@@ -5,7 +5,8 @@
 """文档双态入库、详情、DOM 目录树、切块分页、执行状态与增量事件路由。"""
 
 import json
-from typing import Annotated
+from typing import Annotated, Literal
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, File, Form, Path, Query, Request, UploadFile
 from fastapi.responses import JSONResponse, Response
@@ -37,6 +38,7 @@ from app.services.document_service import (
     get_document_detail,
     get_document_dom,
     get_document_page_preview,
+    get_document_raw_file,
     get_ingest_run,
     list_document_chunks,
     list_documents,
@@ -99,6 +101,53 @@ async def create_document(
     return api_response(http_code=http_status, code=http_status, data=result)
 
 
+UPLOAD_STREAM_CHUNK_BYTES = 1024 * 1024
+
+
+async def _read_upload_file_bounded(
+    upload_file: UploadFile,
+    *,
+    max_bytes: int,
+    chunk_size: int = UPLOAD_STREAM_CHUNK_BYTES,
+) -> bytes:
+    """按固定块流式读取上传文件，在超过上限字节时立即中止并拒绝请求，防止大文件打爆内存。
+
+    Args:
+        upload_file: FastAPI 上传文件对象。
+        max_bytes: 允许的最大原始文件字节数。
+        chunk_size: 单次分块读取字节数，默认 1 MiB。
+
+    Returns:
+        校验通过的原始字节内容。
+
+    Raises:
+        CustomException: 当文件为空（400）或超过 ``max_bytes`` 上限（413）时抛出。
+    """
+    buffer = bytearray()
+    try:
+        while True:
+            chunk = await upload_file.read(chunk_size)
+            if not chunk:
+                break
+            buffer.extend(chunk)
+            if len(buffer) > max_bytes:
+                raise CustomException(
+                    status_code=413,
+                    detail=f"上传文件超过单文件上限 {max_bytes} 字节（约 {max_bytes // (1024 * 1024)} MB）",
+                    custom_code=41301,
+                )
+    finally:
+        await upload_file.close()
+
+    if not buffer:
+        raise CustomException(
+            status_code=400,
+            detail="上传文件不能为空",
+            custom_code=40001,
+        )
+    return bytes(buffer)
+
+
 @router.post(
     "/documents/upload",
     response_model=ApiResponseOut[DocumentSubmitOut],
@@ -111,7 +160,10 @@ async def upload_document_multipart(
     file: Annotated[UploadFile, File(description="上传的原始文档文件")],
     title: Annotated[str | None, Form(description="可选自定义文档标题，默认取上传文件名")] = None,
     mime_type: Annotated[str | None, Form(description="可选文档 MIME 类型，默认取表单文件类型")] = None,
-    vision_policy: Annotated[str, Form(description="混合扫描页策略（strict / allow_partial）")] = "strict",
+    vision_policy: Annotated[
+        Literal["strict", "allow_partial"],
+        Form(description="混合扫描页策略（strict / allow_partial）"),
+    ] = "strict",
     caller_tags_json: Annotated[str, Form(description="JSON 数组格式的调用方标签列表")] = "[]",
     directory_id: Annotated[str | None, Form(description="可选归属目录标识")] = None,
     client_doc_id: Annotated[str | None, Form(description="可选上游业务系统幂等标识")] = None,
@@ -124,23 +176,32 @@ async def upload_document_multipart(
         ),
     ] = 25000,
 ) -> JSONResponse:
-    """以 multipart/form-data 直接接收原始二进制文件，避免前端 Base64 膨胀与主线程序列化卡顿。"""
-    raw_bytes = await file.read()
-    await file.close()
+    """以 multipart/form-data 有界分块接收原始二进制文件，避免前端 Base64 膨胀与大文件 OOM。"""
+    settings: BaseConfig = getattr(request.app.state, "settings", None) or get_config()
+    raw_bytes = await _read_upload_file_bounded(
+        file,
+        max_bytes=int(settings.KB_MAX_UPLOAD_BYTES),
+    )
 
     try:
         parsed_tags = json.loads(caller_tags_json) if caller_tags_json.strip() else []
     except json.JSONDecodeError as exc:
-        raise CustomException(status_code=400, detail=f"caller_tags_json 不是合法的 JSON 数组: {exc}", custom_code=40010) from exc
+        raise CustomException(
+            status_code=400,
+            detail=f"caller_tags_json 不是合法的 JSON 数组: {exc}",
+            custom_code=40010,
+        ) from exc
     if not isinstance(parsed_tags, list):
-        raise CustomException(status_code=400, detail="caller_tags_json 必须是 JSON 字符串数组", custom_code=40010)
+        raise CustomException(
+            status_code=400,
+            detail="caller_tags_json 必须是 JSON 字符串数组",
+            custom_code=40010,
+        )
     caller_tags = [str(item).strip() for item in parsed_tags if str(item).strip()]
 
     resolved_title = (title or file.filename or "untitled").strip() or "untitled"
     resolved_mime = (mime_type or file.content_type or "application/octet-stream").strip() or "application/octet-stream"
-    effective_vision_policy = vision_policy if vision_policy in {"strict", "allow_partial"} else "strict"
 
-    settings: BaseConfig = getattr(request.app.state, "settings", None) or get_config()
     storage_client = getattr(request.app.state, "rustfs_client", None)
     opensearch_gateway = getattr(request.app.state, "opensearch_gateway", None)
     model_gateway = getattr(request.app.state, "model_gateway", None)
@@ -153,7 +214,7 @@ async def upload_document_multipart(
         raw_bytes=raw_bytes,
         mime_type=resolved_mime,
         client_doc_id=client_doc_id or None,
-        vision_policy=effective_vision_policy,
+        vision_policy=vision_policy,
         caller_tags=caller_tags,
         directory_id=directory_id or None,
         wait_timeout_ms=wait_timeout_ms,
@@ -358,6 +419,38 @@ async def read_document_page_preview(
             "Cache-Control": "private, max-age=300",
             "ETag": f'"{preview["etag"]}"',
             "X-Preview-Renderer": preview["renderer"],
+        },
+    )
+
+
+@router.get(
+    "/documents/{doc_uid}/raw",
+    summary="下载或在线打开文档原始文件",
+)
+async def read_document_raw(
+    request: Request,
+    doc_uid: Annotated[str, Path(min_length=1, max_length=36, description="文档全局唯一标识")],
+    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> Response:
+    """按租户与知识库隔离范围返回上传时的原始二进制文档。"""
+    settings: BaseConfig = getattr(request.app.state, "settings", None) or get_config()
+    storage_client = getattr(request.app.state, "rustfs_client", None)
+    raw = await get_document_raw_file(
+        db,
+        tenant_id=scope.tenant_id,
+        kb_id=scope.kb_id,
+        doc_uid=doc_uid,
+        storage_client=storage_client,
+        settings=settings,
+    )
+    encoded_name = quote(str(raw["filename"]))
+    return Response(
+        content=raw["content"],
+        media_type=str(raw["media_type"]),
+        headers={
+            "Content-Disposition": f"inline; filename*=UTF-8''{encoded_name}",
+            "Cache-Control": "private, max-age=300",
         },
     )
 

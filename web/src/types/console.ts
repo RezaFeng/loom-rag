@@ -42,6 +42,12 @@ export interface DocumentRecord {
   lifecycleStatus: DocLifecycleState;
   ingestStatus: DocIngestState;
   ingestProgress?: number;
+  runStatus?: string;
+  currentStage?: string;
+  errorCode?: string;
+  errorDetail?: string;
+  warningsCount?: number;
+  retryable?: boolean;
   amendmentNote?: string;
   chunkCount: number;
   tableCount: number;
@@ -55,6 +61,7 @@ export interface DocumentRecord {
 
 export interface UploadQueueItem {
   id: string;
+  clientDocId?: string;
   fileName: string;
   sizeBytes: number;
   fileExt: FileExtKind;
@@ -64,6 +71,7 @@ export interface UploadQueueItem {
   contentBase64?: string;
   precheckStatus: 'ready' | 'vision_required' | 'encrypted' | 'duplicate';
   precheckDetail: string;
+  uploadError?: string;
   targetDirectoryId: string;
   tags: string[];
 }
@@ -99,6 +107,7 @@ export interface DocumentChunkView {
   chunkUid: string;
   chunkIndex: number;
   nodeId: string;
+  parentNodeId?: string;
   headingPath: string;
   chunkText: string;
   pageStart: number;
@@ -113,6 +122,37 @@ export interface DocumentChunkView {
     rows: string[][];
     sourcePages: string[];
   };
+}
+
+export interface RawDomBlock {
+  nodeId: string;
+  parentId?: string;
+  kind: string;
+  title: string;
+  text: string;
+  level: number;
+  layer: keyof ContentLayerFlags;
+  pageNo: number;
+  bbox?: [number, number, number, number];
+  tableRows?: string[][];
+}
+
+export interface OperatorTraceEntry {
+  nodeId: string;
+  op: string;
+  status: string;
+  durationMs: number;
+  detail: Record<string, unknown>;
+}
+
+export interface DocumentDiagnosticsInfo {
+  latestRunUid?: string;
+  pipelineName?: string;
+  compiledDigest?: string;
+  operatorTraces: OperatorTraceEntry[];
+  visionMetrics?: Record<string, unknown>;
+  repairMetrics?: Record<string, unknown>;
+  ontologyMetrics?: Record<string, unknown>;
 }
 
 export interface StructuredTableMeta {

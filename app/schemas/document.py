@@ -33,7 +33,10 @@ class DocumentCreateIn(BaseModel):
         default=None,
         min_length=1,
         max_length=14_000_000,
-        description="文档原始二进制内容的 Base64 编码（支持 DOCX/XLSX/PPTX/OFD/PDF 等文件，与 content 二选一）",
+        description=(
+            "内联二进制文件的 Base64 编码（仅限约 10 MB 以内小文件，与 content 二选一；"
+            "超过 10 MB 至 100 MB 的大文件请使用 POST /v1/documents/upload 二进制表单流式接口）"
+        ),
         examples=["IyDnrKwx56ugIOaAu+WImeOAgg=="],
     )
     mime_type: str = Field(
@@ -298,6 +301,37 @@ class DocumentDetailOut(BaseModel):
         max_length=512,
         description="归档包对象存储键",
         examples=["ab/cd/0194b1a0-0000-7000-8000-000000000001_v1.zip"],
+    )
+    latest_run_uid: str | None = Field(
+        default=None,
+        max_length=36,
+        description="最近一次入库执行唯一标识",
+    )
+    pipeline_name: str | None = Field(
+        default=None,
+        max_length=128,
+        description="实际执行的入库流水线名称",
+    )
+    compiled_digest: str | None = Field(
+        default=None,
+        max_length=128,
+        description="编译流水线摘要哈希",
+    )
+    operator_traces: list[dict[str, Any]] = Field(
+        default_factory=list,
+        description="按序执行的流水线算子耗时与输出摘要明细",
+    )
+    vision_metrics: dict[str, Any] = Field(
+        default_factory=dict,
+        description="视觉解析阶段统计指标",
+    )
+    repair_metrics: dict[str, Any] = Field(
+        default_factory=dict,
+        description="结构修复阶段统计指标",
+    )
+    ontology_metrics: dict[str, Any] = Field(
+        default_factory=dict,
+        description="本体挂载阶段统计指标",
     )
 
 
@@ -682,6 +716,29 @@ class IngestRunOut(BaseModel):
         description="失败错误详情",
         examples=[None],
     )
+    progress_pct: int = Field(
+        default=0,
+        ge=0,
+        le=100,
+        description="当前入库执行进度百分比（0–100）",
+        examples=[100],
+    )
+    warnings: list[dict[str, Any]] = Field(
+        default_factory=list,
+        description="预检与解析阶段产生的告警列表",
+        examples=[[]],
+    )
+    retryable: bool = Field(
+        default=False,
+        description="当前执行失败或取消后是否允许重试",
+        examples=[False],
+    )
+    ingest_status: str | None = Field(
+        default=None,
+        max_length=32,
+        description="关联文档当前入库状态",
+        examples=["COMPLETED"],
+    )
 
 
 class IngestRunCancelOut(BaseModel):
@@ -853,6 +910,13 @@ class DocumentListItemOut(BaseModel):
     tags: list[str] = Field(default_factory=list)
     directory_id: str = ""
     run_uid: str | None = None
+    run_status: str | None = None
+    current_stage: str | None = None
+    ingest_progress: int | None = None
+    error_code: str | None = None
+    error_detail: str | None = None
+    warnings_count: int = 0
+    retryable: bool = False
     amendment_note: str | None = None
     docpack_object_key: str | None = None
     updated_at: str

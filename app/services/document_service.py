@@ -13,7 +13,7 @@ import inspect
 import json
 from collections.abc import Awaitable, Callable, Collection
 from dataclasses import asdict
-from datetime import date
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
 
@@ -722,6 +722,157 @@ def build_page_preview_key(doc_uid: str, doc_version: int, page_no: int) -> str:
     return f"previews/{doc_uid}/v{doc_version}/page_{page_no}.png"
 
 
+def _compute_ingest_run_progress(
+    run_status: str,
+    current_stage: str,
+    checkpoint: dict[str, Any] | None = None,
+) -> int:
+    """根据入库执行状态、阶段与窗口检查点计算确定性进度百分比（0–100）。"""
+    if run_status in {IngestRunStatus.SUCCEEDED.value, IngestRunStatus.DEGRADED.value}:
+        return 100
+    if run_status in {IngestRunStatus.FAILED.value, IngestRunStatus.CANCELLED.value}:
+        return 0
+    if run_status == IngestRunStatus.PENDING.value or current_stage == "queued":
+        return 10
+    if current_stage == "loading_source":
+        return 25
+    if current_stage == "executing_pipeline":
+        cp = checkpoint if isinstance(checkpoint, dict) else {}
+        win_cps = cp.get("window_checkpoints")
+        if isinstance(win_cps, list) and win_cps:
+            return min(85, 35 + len(win_cps) * 10)
+        return 45
+    if current_stage == "persisting_bundle":
+        return 90
+    if current_stage == "completed":
+        return 100
+    return 50
+
+
+def _is_ingest_run_retryable(
+    run_status: str | None,
+    doc_ingest_status: str | None,
+    doc_lifecycle_status: str | None,
+) -> bool:
+    """判断当前文档/执行记录是否处于允许人工或系统重试的状态。"""
+    if doc_lifecycle_status == DocumentLifecycleStatus.DELETED.value:
+        return False
+    if doc_ingest_status == DocumentIngestStatus.POISONED.value:
+        return False
+    return (
+        run_status in {IngestRunStatus.FAILED.value, IngestRunStatus.CANCELLED.value}
+        or doc_ingest_status == DocumentIngestStatus.FAILED.value
+    )
+
+
+async def _is_storage_object_referenced(
+    db: AsyncSession,
+    *,
+    storage: RustFSClient,
+    bucket: str,
+    object_key: str,
+) -> bool:
+    """检查指定对象存储键是否仍被数据库中的有效文档、构建或表格记录引用。"""
+    if not object_key:
+        return False
+    if bucket == storage.bucket_raw:
+        doc_hit = (
+            await db.execute(
+                select(KbDocument.id)
+                .where(
+                    KbDocument.raw_object_key == object_key,
+                    KbDocument.lifecycle_status != DocumentLifecycleStatus.DELETED.value,
+                )
+                .limit(1),
+            )
+        ).scalar_one_or_none()
+        if doc_hit is not None:
+            return True
+        build_hit = (
+            await db.execute(
+                select(KbDocBuild.id)
+                .where(KbDocBuild.raw_object_key == object_key)
+                .limit(1),
+            )
+        ).scalar_one_or_none()
+        return build_hit is not None
+
+    if bucket == storage.bucket_docpack:
+        doc_hit = (
+            await db.execute(
+                select(KbDocument.id)
+                .where(
+                    KbDocument.docpack_object_key == object_key,
+                    KbDocument.lifecycle_status != DocumentLifecycleStatus.DELETED.value,
+                )
+                .limit(1),
+            )
+        ).scalar_one_or_none()
+        if doc_hit is not None:
+            return True
+        build_hit = (
+            await db.execute(
+                select(KbDocBuild.id)
+                .where(KbDocBuild.docpack_object_key == object_key)
+                .limit(1),
+            )
+        ).scalar_one_or_none()
+        return build_hit is not None
+
+    if bucket == storage.bucket_parquet:
+        table_hit = (
+            await db.execute(
+                select(KbTableMeta.id)
+                .where(KbTableMeta.parquet_object_key == object_key)
+                .limit(1),
+            )
+        ).scalar_one_or_none()
+        return table_hit is not None
+
+    return False
+
+
+async def _delete_storage_object_if_unreferenced(
+    db: AsyncSession,
+    *,
+    storage: RustFSClient,
+    bucket: str,
+    object_key: str | None,
+) -> bool:
+    """在确认数据库无任何引用后补偿删除对象存储文件，绝不掩盖调用方原始异常。"""
+    if not object_key:
+        return False
+    try:
+        if await _is_storage_object_referenced(
+            db,
+            storage=storage,
+            bucket=bucket,
+            object_key=object_key,
+        ):
+            return False
+        return bool(await storage.delete_object(bucket, object_key))
+    except Exception:  # noqa: BLE001
+        logger.warning(f"对象存储补偿删除失败（交由后续孤儿回收兜底）: bucket={bucket}, key={object_key}")
+        return False
+
+
+async def _cleanup_run_checkpoints(
+    storage: RustFSClient,
+    checkpoint_keys: Collection[str],
+) -> int:
+    """在入库执行终态提交或取消后清理临时窗口检查点对象。"""
+    cleaned = 0
+    for cp_key in checkpoint_keys:
+        if not cp_key:
+            continue
+        try:
+            if await storage.delete_object(storage.bucket_docpack, cp_key):
+                cleaned += 1
+        except Exception:  # noqa: BLE001
+            logger.debug(f"清理临时窗口检查点失败（交由后续孤儿回收兜底）: key={cp_key}")
+    return cleaned
+
+
 async def execute_claimed_ingest_run(
     session: AsyncSession,
     *,
@@ -794,6 +945,29 @@ async def execute_claimed_ingest_run(
     doc_version = 1
     build_uid = ""
     release_code = ""
+    written_docpack_key: str | None = None
+    written_parquet_keys: list[str] = []
+    saved_checkpoint_keys: set[str] = set()
+    committed_build = False
+
+    async def _compensate_uncommitted_artifacts() -> None:
+        """在构建事务未提交前发生中止、围栏失效或异常时补偿清理未落库的归档包与列存对象。"""
+        if committed_build:
+            return
+        if written_docpack_key:
+            await _delete_storage_object_if_unreferenced(
+                session,
+                storage=storage,
+                bucket=storage.bucket_docpack,
+                object_key=written_docpack_key,
+            )
+        for parquet_key in written_parquet_keys:
+            await _delete_storage_object_if_unreferenced(
+                session,
+                storage=storage,
+                bucket=storage.bucket_parquet,
+                object_key=parquet_key,
+            )
 
     try:
         doc = (
@@ -898,6 +1072,7 @@ async def execute_claimed_ingest_run(
                 cp_bytes,
                 content_type="application/json",
             )
+            saved_checkpoint_keys.add(cp_key)
             latest_saved_window_idx = window_idx
             current_cp = dict(ingest_run.checkpoint_json or {})
             current_cp["latest_window_checkpoint_idx"] = window_idx
@@ -1249,6 +1424,7 @@ async def execute_claimed_ingest_run(
             zip_bytes,
             content_type="application/zip",
         )
+        written_docpack_key = docpack_object_key
 
         # 持久化切块到 kb_doc_chunks（支持同一 build_uid 重试幂等覆盖）。
         await session.execute(
@@ -1274,6 +1450,11 @@ async def execute_claimed_ingest_run(
             storage=storage,
             min_rows=min_table_rows,
         )
+        written_parquet_keys = [
+            str(item["parquet_object_key"])
+            for item in persisted_tables
+            if isinstance(item, dict) and item.get("parquet_object_key")
+        ]
 
         target_lifecycle, superseded_by_uid = await _check_pending_tombstones(
             session,
@@ -1400,6 +1581,7 @@ async def execute_claimed_ingest_run(
         )
         if not fenced_ok:
             await session.rollback()
+            await _compensate_uncommitted_artifacts()
             logger.warning(
                 f"蓝绿切换围栏校验失败，回滚旧 Worker 提交: tenant_id={tenant_id}, kb_id={kb_id}, doc_uid={doc_uid}, epoch={epoch}",
             )
@@ -1485,8 +1667,14 @@ async def execute_claimed_ingest_run(
         )
 
         await session.commit()
+        committed_build = True
+        if saved_checkpoint_keys:
+            await _cleanup_run_checkpoints(storage, saved_checkpoint_keys)
     except RunCancelledError as exc:
         await session.rollback()
+        await _compensate_uncommitted_artifacts()
+        if saved_checkpoint_keys:
+            await _cleanup_run_checkpoints(storage, saved_checkpoint_keys)
         await session.execute(
             update(KbIngestRun)
             .where(
@@ -1537,6 +1725,7 @@ async def execute_claimed_ingest_run(
         }
     except asyncio.CancelledError:
         await session.rollback()
+        await _compensate_uncommitted_artifacts()
         await fenced_update_document(
             session,
             tenant_id=tenant_id,
@@ -1565,6 +1754,7 @@ async def execute_claimed_ingest_run(
         raise
     except Exception as exc:
         await session.rollback()
+        await _compensate_uncommitted_artifacts()
         error_code = str(getattr(exc, "custom_code", "INGEST_ERROR"))
         error_detail = str(exc)[:2000]
         await session.execute(
@@ -1787,8 +1977,10 @@ async def submit_document(
             "idempotent_hit": True,
         }
 
-    # 先持久化原件字节到 RustFS，再落库文档与执行记录，确保 Worker 纯按 ID 读取。
+    # 先持久化原件字节到 RustFS，再落库文档与执行记录，确保 Worker 纯按 ID 读取；
+    # 若数据库事务提交失败且原件由本次新写入且无任何其他引用，立即执行补偿删除避免产生孤儿对象。
     raw_object_key = RustFSClient.build_raw_key(doc_sha256)
+    raw_already_existed = await storage.exists(storage.bucket_raw, raw_object_key)
     await storage.put_object(
         storage.bucket_raw,
         raw_object_key,
@@ -1796,64 +1988,75 @@ async def submit_document(
         content_type=mime_type,
     )
 
-    if existing_doc is not None:
-        doc = existing_doc
-        next_version = int(doc.latest_version) + 1
-        doc.title = title
-        doc.mime_type = mime_type
-        doc.doc_sha256 = doc_sha256
-        doc.latest_version = next_version
-        doc.effective_date = effective_date
-        doc.ingest_status = DocumentIngestStatus.QUEUED.value
-        doc.heartbeat_time = None
-        doc.raw_object_key = raw_object_key
-    else:
-        doc_uid = generate_uuid7()
-        next_version = 1
-        doc = KbDocument(
-            doc_uid=doc_uid,
+    try:
+        if existing_doc is not None:
+            doc = existing_doc
+            next_version = int(doc.latest_version) + 1
+            doc.title = title
+            doc.mime_type = mime_type
+            doc.doc_sha256 = doc_sha256
+            doc.latest_version = next_version
+            doc.effective_date = effective_date
+            doc.ingest_status = DocumentIngestStatus.QUEUED.value
+            doc.heartbeat_time = None
+            doc.raw_object_key = raw_object_key
+        else:
+            doc_uid = generate_uuid7()
+            next_version = 1
+            doc = KbDocument(
+                doc_uid=doc_uid,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                client_doc_id=client_doc_id,
+                title=title,
+                mime_type=mime_type,
+                doc_sha256=doc_sha256,
+                latest_version=1,
+                active_version=0,
+                active_build_uid=None,
+                lifecycle_status=DocumentLifecycleStatus.INGESTING.value,
+                effective_date=effective_date,
+                ingest_status=DocumentIngestStatus.QUEUED.value,
+                processing_epoch=0,
+                crash_count=0,
+                raw_object_key=raw_object_key,
+            )
+            db.add(doc)
+
+        run_uid = generate_uuid7()
+        build_uid = generate_uuid7()
+        queued_run = KbIngestRun(
+            run_uid=run_uid,
             tenant_id=tenant_id,
             kb_id=kb_id,
-            client_doc_id=client_doc_id,
-            title=title,
-            mime_type=mime_type,
-            doc_sha256=doc_sha256,
-            latest_version=1,
-            active_version=0,
-            active_build_uid=None,
-            lifecycle_status=DocumentLifecycleStatus.INGESTING.value,
-            effective_date=effective_date,
-            ingest_status=DocumentIngestStatus.QUEUED.value,
-            processing_epoch=0,
-            crash_count=0,
-            raw_object_key=raw_object_key,
+            doc_uid=doc.doc_uid,
+            doc_version=next_version,
+            generation=int(binding.active_generation),
+            release_code=binding.active_release_code,
+            build_uid=build_uid,
+            run_epoch=int(doc.processing_epoch),
+            run_status=IngestRunStatus.PENDING.value,
+            current_stage="queued",
+            checkpoint_json={
+                "wait_timeout_ms": wait_timeout_ms,
+                "vision_policy": vision_policy,
+                "caller_tags": list(caller_tags or []),
+                "directory_id": directory_id or "",
+                "precheck_warnings": precheck_warnings,
+            },
         )
-        db.add(doc)
-
-    run_uid = generate_uuid7()
-    build_uid = generate_uuid7()
-    queued_run = KbIngestRun(
-        run_uid=run_uid,
-        tenant_id=tenant_id,
-        kb_id=kb_id,
-        doc_uid=doc.doc_uid,
-        doc_version=next_version,
-        generation=int(binding.active_generation),
-        release_code=binding.active_release_code,
-        build_uid=build_uid,
-        run_epoch=int(doc.processing_epoch),
-        run_status=IngestRunStatus.PENDING.value,
-        current_stage="queued",
-        checkpoint_json={
-            "wait_timeout_ms": wait_timeout_ms,
-            "vision_policy": vision_policy,
-            "caller_tags": list(caller_tags or []),
-            "directory_id": directory_id or "",
-            "precheck_warnings": precheck_warnings,
-        },
-    )
-    db.add(queued_run)
-    await db.commit()
+        db.add(queued_run)
+        await db.commit()
+    except Exception:
+        await db.rollback()
+        if not raw_already_existed:
+            await _delete_storage_object_if_unreferenced(
+                db,
+                storage=storage,
+                bucket=storage.bucket_raw,
+                object_key=raw_object_key,
+            )
+        raise
 
     if wait_timeout_ms == 0:
         _dispatch_ingest_async(
@@ -1989,6 +2192,20 @@ async def get_document_detail(
             detail=f"文档不存在: doc_uid={doc_uid}",
             custom_code=40401,
         )
+    latest_run = (
+        await db.execute(
+            select(KbIngestRun)
+            .where(
+                KbIngestRun.tenant_id == tenant_id,
+                KbIngestRun.kb_id == kb_id,
+                KbIngestRun.doc_uid == doc_uid,
+            )
+            .order_by(KbIngestRun.id.desc())
+            .limit(1),
+        )
+    ).scalar_one_or_none()
+    cp = dict(latest_run.checkpoint_json or {}) if latest_run is not None else {}
+
     return {
         "doc_uid": doc.doc_uid,
         "tenant_id": doc.tenant_id,
@@ -2009,6 +2226,61 @@ async def get_document_detail(
         "processing_epoch": int(doc.processing_epoch),
         "crash_count": int(doc.crash_count),
         "docpack_object_key": doc.docpack_object_key,
+        "latest_run_uid": latest_run.run_uid if latest_run is not None else None,
+        "pipeline_name": str(cp.get("pipeline_name")) if cp.get("pipeline_name") else None,
+        "compiled_digest": str(cp.get("compiled_digest")) if cp.get("compiled_digest") else None,
+        "operator_traces": list(cp.get("operator_traces") or []) if isinstance(cp.get("operator_traces"), list) else [],
+        "vision_metrics": dict(cp.get("vision_metrics") or {}) if isinstance(cp.get("vision_metrics"), dict) else {},
+        "repair_metrics": dict(cp.get("repair_metrics") or {}) if isinstance(cp.get("repair_metrics"), dict) else {},
+        "ontology_metrics": dict(cp.get("ontology_metrics") or {}) if isinstance(cp.get("ontology_metrics"), dict) else {},
+    }
+
+
+async def get_document_raw_file(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    doc_uid: str,
+    storage_client: RustFSClient | None = None,
+    settings: BaseConfig | None = None,
+) -> dict[str, Any]:
+    """按租户与知识库隔离范围读取文档原始上传文件字节流。"""
+    doc = (
+        await db.execute(
+            select(KbDocument).where(
+                KbDocument.tenant_id == tenant_id,
+                KbDocument.kb_id == kb_id,
+                KbDocument.doc_uid == doc_uid,
+            ),
+        )
+    ).scalar_one_or_none()
+    if doc is None:
+        raise CustomException(
+            status_code=404,
+            detail=f"文档不存在: doc_uid={doc_uid}",
+            custom_code=40401,
+        )
+    if not doc.raw_object_key:
+        raise CustomException(
+            status_code=404,
+            detail=f"文档原件不存在: doc_uid={doc_uid}",
+            custom_code=40404,
+        )
+    cfg = settings or get_config()
+    storage = _resolve_storage_client(storage_client, cfg)
+    try:
+        raw_bytes = await storage.get_object(storage.bucket_raw, doc.raw_object_key)
+    except FileNotFoundError as exc:
+        raise CustomException(
+            status_code=404,
+            detail=f"文档原件对象不存在: doc_uid={doc_uid}",
+            custom_code=40404,
+        ) from exc
+    return {
+        "content": raw_bytes,
+        "media_type": doc.mime_type or "application/octet-stream",
+        "filename": doc.title or f"{doc.doc_uid}.bin",
     }
 
 
@@ -2645,7 +2917,7 @@ async def get_ingest_run(
     kb_id: str,
     run_uid: str,
 ) -> dict[str, Any]:
-    """按租户与知识库隔离范围查询单次入库执行详情。"""
+    """按租户与知识库隔离范围查询单次入库执行详情（含阶段、进度、告警、失败原因与可重试状态）。"""
     run = (
         await db.execute(
             select(KbIngestRun).where(
@@ -2661,6 +2933,37 @@ async def get_ingest_run(
             detail=f"入库执行记录不存在: run_uid={run_uid}",
             custom_code=40403,
         )
+
+    doc = (
+        await db.execute(
+            select(KbDocument).where(
+                KbDocument.tenant_id == tenant_id,
+                KbDocument.kb_id == kb_id,
+                KbDocument.doc_uid == run.doc_uid,
+            ),
+        )
+    ).scalar_one_or_none()
+    tree = (
+        await db.execute(
+            select(KbDocTree).where(
+                KbDocTree.tenant_id == tenant_id,
+                KbDocTree.kb_id == kb_id,
+                KbDocTree.doc_uid == run.doc_uid,
+                KbDocTree.build_uid == run.build_uid,
+            ),
+        )
+    ).scalar_one_or_none()
+
+    checkpoint = dict(run.checkpoint_json or {}) if isinstance(run.checkpoint_json, dict) else {}
+    warnings: list[dict[str, Any]] = []
+    if tree is not None and isinstance(tree.warnings_json, list):
+        warnings = [dict(item) for item in tree.warnings_json if isinstance(item, dict)]
+    elif isinstance(checkpoint.get("precheck_warnings"), list):
+        warnings = [dict(item) for item in checkpoint["precheck_warnings"] if isinstance(item, dict)]
+
+    doc_ingest_status = doc.ingest_status if doc is not None else None
+    doc_lifecycle_status = doc.lifecycle_status if doc is not None else None
+
     return {
         "run_uid": run.run_uid,
         "tenant_id": run.tenant_id,
@@ -2676,6 +2979,10 @@ async def get_ingest_run(
         "checkpoint": run.checkpoint_json,
         "error_code": run.error_code,
         "error_detail": run.error_detail,
+        "progress_pct": _compute_ingest_run_progress(run.run_status, run.current_stage, checkpoint),
+        "warnings": warnings,
+        "retryable": _is_ingest_run_retryable(run.run_status, doc_ingest_status, doc_lifecycle_status),
+        "ingest_status": doc_ingest_status,
     }
 
 
@@ -2914,6 +3221,30 @@ async def list_documents(
         merged_tags = list(dict.fromkeys([*manifest_tags, *chunk_tags_by_build.get(doc.active_build_uid or "", [])]))
         directory_id = str(manifest.get("directory_id") or checkpoint.get("directory_id") or "")
         updated_ts = doc.update_time or doc.create_time or shanghai_now()
+        run_status = latest_run.run_status if latest_run is not None else None
+        current_stage = latest_run.current_stage if latest_run is not None else None
+        if latest_run is not None:
+            ingest_progress = _compute_ingest_run_progress(
+                latest_run.run_status,
+                latest_run.current_stage,
+                checkpoint,
+            )
+        elif doc.ingest_status in {
+            DocumentIngestStatus.COMPLETED.value,
+            DocumentIngestStatus.COMPLETED_WITH_DEGRADATION.value,
+        }:
+            ingest_progress = 100
+        elif doc.ingest_status == DocumentIngestStatus.QUEUED.value:
+            ingest_progress = 10
+        elif doc.ingest_status == DocumentIngestStatus.PROCESSING.value:
+            ingest_progress = 45
+        else:
+            ingest_progress = 0
+        warnings_list: list[Any] = []
+        if tree is not None and isinstance(tree.warnings_json, list):
+            warnings_list = tree.warnings_json
+        elif isinstance(checkpoint.get("precheck_warnings"), list):
+            warnings_list = checkpoint["precheck_warnings"]
         records.append(
             {
                 "doc_uid": doc.doc_uid,
@@ -2933,6 +3264,13 @@ async def list_documents(
                 "tags": merged_tags,
                 "directory_id": directory_id,
                 "run_uid": latest_run.run_uid if latest_run is not None else None,
+                "run_status": run_status,
+                "current_stage": current_stage,
+                "ingest_progress": ingest_progress,
+                "error_code": latest_run.error_code if latest_run is not None else None,
+                "error_detail": latest_run.error_detail if latest_run is not None else None,
+                "warnings_count": len(warnings_list),
+                "retryable": _is_ingest_run_retryable(run_status, doc.ingest_status, doc.lifecycle_status),
                 "amendment_note": amends_by_dst.get(doc.doc_uid),
                 "docpack_object_key": doc.docpack_object_key,
                 "updated_at": updated_ts.isoformat(),
@@ -3341,3 +3679,160 @@ async def delete_lineage_tombstone(
     await db.delete(row)
     await db.commit()
     return {"id": tombstone_id, "deleted": True}
+
+
+async def reconcile_orphan_objects(
+    db: AsyncSession,
+    *,
+    storage_client: RustFSClient | None = None,
+    settings: BaseConfig | None = None,
+    grace_period_seconds: int = 3600,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """扫描对象存储并回收超过安全宽限期且无数据库引用的孤儿原件、归档包、检查点与列存文件。
+
+    Args:
+        db: 异步数据库会话。
+        storage_client: 可选对象存储客户端实例。
+        settings: 可选应用配置实例。
+        grace_period_seconds: 孤儿对象删除前必须满足的最小滞留秒数（防止与在途上传竞态）。
+        dry_run: 为 True 时仅扫描统计候选孤儿，不执行物理删除。
+
+    Returns:
+        包含扫描总数、识别孤儿数、已删除数与分桶明细的字典。
+    """
+    if grace_period_seconds < 0:
+        raise ValueError("grace_period_seconds 不能为负数")
+
+    cfg = settings or get_config()
+    owns_storage = storage_client is None
+    storage = _resolve_storage_client(storage_client, cfg)
+    cutoff_utc = datetime.now(tz=UTC) - timedelta(seconds=grace_period_seconds)
+
+    try:
+        live_docs = (
+            await db.execute(
+                select(
+                    KbDocument.doc_uid,
+                    KbDocument.raw_object_key,
+                    KbDocument.docpack_object_key,
+                ).where(
+                    KbDocument.lifecycle_status != DocumentLifecycleStatus.DELETED.value,
+                ),
+            )
+        ).all()
+        live_doc_uids = {str(row.doc_uid) for row in live_docs if row.doc_uid}
+        referenced_raw_keys: set[str] = {str(row.raw_object_key) for row in live_docs if row.raw_object_key}
+        referenced_docpack_keys: set[str] = {str(row.docpack_object_key) for row in live_docs if row.docpack_object_key}
+
+        if live_doc_uids:
+            build_rows = (
+                await db.execute(
+                    select(
+                        KbDocBuild.raw_object_key,
+                        KbDocBuild.docpack_object_key,
+                    ).where(
+                        KbDocBuild.doc_uid.in_(list(live_doc_uids)),
+                    ),
+                )
+            ).all()
+            for b_row in build_rows:
+                if b_row.raw_object_key:
+                    referenced_raw_keys.add(str(b_row.raw_object_key))
+                if b_row.docpack_object_key:
+                    referenced_docpack_keys.add(str(b_row.docpack_object_key))
+
+        table_rows = (
+            await db.execute(
+                select(KbTableMeta.parquet_object_key),
+            )
+        ).scalars().all()
+        referenced_parquet_keys: set[str] = {str(key) for key in table_rows if key}
+
+        active_run_uids = {
+            str(run_uid)
+            for run_uid in (
+                await db.execute(
+                    select(KbIngestRun.run_uid).where(
+                        KbIngestRun.run_status.in_(
+                            [
+                                IngestRunStatus.PENDING.value,
+                                IngestRunStatus.RUNNING.value,
+                                IngestRunStatus.FAILED.value,
+                            ],
+                        ),
+                    ),
+                )
+            )
+            .scalars()
+            .all()
+            if run_uid
+        }
+        active_checkpoint_prefixes = tuple(f"checkpoints/{uid}/" for uid in active_run_uids)
+        live_preview_prefixes = tuple(f"previews/{uid}/" for uid in live_doc_uids)
+
+        bucket_specs: list[tuple[str, str, set[str]]] = [
+            ("raw", storage.bucket_raw, referenced_raw_keys),
+            ("docpack", storage.bucket_docpack, referenced_docpack_keys),
+            ("parquet", storage.bucket_parquet, referenced_parquet_keys),
+        ]
+
+        scanned_total = 0
+        orphan_total = 0
+        deleted_total = 0
+        skipped_grace_total = 0
+        bucket_reports: dict[str, dict[str, Any]] = {}
+
+        for label, bucket_name, referenced_keys in bucket_specs:
+            objects = await storage.list_objects(bucket_name)
+            scanned_total += len(objects)
+            orphan_keys: list[str] = []
+            deleted_keys: list[str] = []
+            skipped_grace = 0
+
+            for obj in objects:
+                key = str(obj.get("key") or "")
+                if not key or key in referenced_keys:
+                    continue
+                if label == "docpack":
+                    if key.startswith("checkpoints/") and active_checkpoint_prefixes and key.startswith(active_checkpoint_prefixes):
+                        continue
+                    if key.startswith("previews/") and live_preview_prefixes and key.startswith(live_preview_prefixes):
+                        continue
+
+                last_modified = obj.get("last_modified")
+                if isinstance(last_modified, datetime):
+                    mod_utc = last_modified.astimezone(UTC) if last_modified.tzinfo is not None else last_modified.replace(tzinfo=UTC)
+                    if mod_utc > cutoff_utc:
+                        skipped_grace += 1
+                        continue
+
+                orphan_keys.append(key)
+                if not dry_run and await storage.delete_object(bucket_name, key):
+                    deleted_keys.append(key)
+
+            orphan_total += len(orphan_keys)
+            deleted_total += len(deleted_keys)
+            skipped_grace_total += skipped_grace
+            bucket_reports[label] = {
+                "bucket": bucket_name,
+                "scanned": len(objects),
+                "orphans": len(orphan_keys),
+                "deleted": len(deleted_keys),
+                "skipped_within_grace": skipped_grace,
+                "orphan_keys": orphan_keys,
+                "deleted_keys": deleted_keys,
+            }
+
+        return {
+            "dry_run": dry_run,
+            "grace_period_seconds": grace_period_seconds,
+            "scanned_total": scanned_total,
+            "orphan_total": orphan_total,
+            "deleted_total": deleted_total,
+            "skipped_within_grace_total": skipped_grace_total,
+            "buckets": bucket_reports,
+        }
+    finally:
+        if owns_storage:
+            await storage.close()

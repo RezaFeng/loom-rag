@@ -1705,18 +1705,51 @@ def _inspect_pikepdf_page_stream(page: pikepdf.Page) -> tuple[str, str, bool, in
     return "\n".join(body_parts), "\n".join(invisible_parts), has_image_op, vector_path_count
 
 
+def _coalesce_pdfium_line_items(raw_items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """将 pypdfium2 字符级/词级矩形框按视觉行合并为完整文本行及外接 BBox。"""
+    if not raw_items:
+        return []
+    merged: list[dict[str, Any]] = []
+    for item in raw_items:
+        txt = str(item["text"])
+        bbox = list(item["bbox"])
+        if not merged:
+            merged.append({"text": txt, "bbox": bbox})
+            continue
+        prev = merged[-1]
+        pb = prev["bbox"]
+        prev_h = max(8, pb[3] - pb[1])
+        cur_h = max(8, bbox[3] - bbox[1])
+        prev_cy = (pb[1] + pb[3]) / 2.0
+        cur_cy = (bbox[1] + bbox[3]) / 2.0
+        same_line = abs(cur_cy - prev_cy) <= max(prev_h, cur_h) * 0.65
+        if same_line and bbox[0] >= pb[0] - 15:
+            gap = bbox[0] - pb[2]
+            sep = " " if gap > 14 else ""
+            prev["text"] = f"{prev['text']}{sep}{txt}"
+            prev["bbox"] = [
+                min(pb[0], bbox[0]),
+                min(pb[1], bbox[1]),
+                max(pb[2], bbox[2]),
+                max(pb[3], bbox[3]),
+            ]
+        else:
+            merged.append({"text": txt, "bbox": bbox})
+    return merged
+
+
 def _extract_pdfium_page_text_and_bboxes(
     pdfium_doc: pypdfium2.PdfDocument,
     page_idx: int,
 ) -> tuple[str, list[dict[str, Any]]]:
-    """从已打开的 ``pypdfium2.PdfDocument`` 单页提取文本与归一化 ``[0, 1000]`` BBox 列表。"""
+    """从已打开的 ``pypdfium2.PdfDocument`` 单页提取文本与归一化 ``[0, 1000]`` 行级 BBox 列表。"""
     page = pdfium_doc[page_idx]
     try:
         page_w, page_h = page.get_size()
         textpage = page.get_textpage()
         try:
             full_text = str(textpage.get_text_range() or "")
-            items: list[dict[str, Any]] = []
+            raw_items: list[dict[str, Any]] = []
             rect_count = int(textpage.count_rects())
             for r_idx in range(rect_count):
                 left, bottom, right, top = textpage.get_rect(r_idx)
@@ -1731,8 +1764,8 @@ def _extract_pdfium_page_text_and_bboxes(
                     bbox = [min(nx0, nx1), min(ny0, ny1), max(nx0, nx1), max(ny0, ny1)]
                 else:
                     bbox = [0, 0, 1000, 1000]
-                items.append({"text": rect_text, "bbox": bbox})
-            return full_text, items
+                raw_items.append({"text": rect_text, "bbox": bbox})
+            return full_text, _coalesce_pdfium_line_items(raw_items)
         finally:
             textpage.close()
     finally:
@@ -1838,17 +1871,29 @@ def _strip_invisible_lines_from_visible(visible_text: str, invisible_text: str) 
 
 
 def _should_prefer_pdfium_text(pdfium_text: str, pike_body: str) -> bool:
-    """判定单页文本应采用 PDFium 结果还是 pikepdf 解码结果（防 Type1 UTF-16BE BOM 被误解为 Latin-1）。"""
+    """判定单页文本应采用 PDFium 结果还是 pikepdf 解码结果（优先 PDFium 正确 CJK/ToUnicode 解码，防 CID 乱码）。"""
     if not pdfium_text.strip():
         return False
     if not pike_body.strip():
         return True
     if ("þÿ" in pdfium_text or "ÿþ" in pdfium_text) and ("þÿ" not in pike_body and "ÿþ" not in pike_body):
         return False
+    if "\x00" in pike_body and "\x00" not in pdfium_text:
+        return True
     pdfium_cjk = sum(1 for ch in pdfium_text if 0x4E00 <= ord(ch) <= 0x9FFF)
     pike_cjk = sum(1 for ch in pike_body if 0x4E00 <= ord(ch) <= 0x9FFF)
+    if pdfium_cjk > pike_cjk:
+        return True
     if pike_cjk > 0 and pdfium_cjk < pike_cjk:
         return False
+    pike_ctrl = sum(1 for ch in pike_body if ord(ch) < 32 and ch not in "\r\n\t")
+    pdfium_ctrl = sum(1 for ch in pdfium_text if ord(ch) < 32 and ch not in "\r\n\t")
+    if pike_ctrl > pdfium_ctrl:
+        return True
+    pike_vis = max(1, _count_visible_chars(pike_body))
+    pike_latin_ext = sum(1 for ch in pike_body if 0x0080 <= ord(ch) <= 0x024F)
+    if pdfium_cjk > 0 and (pike_latin_ext / pike_vis) > 0.25:
+        return True
     return _count_visible_chars(pdfium_text) >= _count_visible_chars(pike_body)
 
 
@@ -4126,7 +4171,6 @@ def decode_doc(raw_bytes: bytes) -> DecodedDocument:
 
     blocks = _parse_doc_blocks(extracted_text)
     full_text = "\n".join(block.text for block in blocks if block.text.strip())
-    visible_chars = _count_visible_chars(full_text)
 
     images: list[tuple[bytes, str]] = []
     for stream_name in ("Pictures", "Data"):
@@ -4143,22 +4187,60 @@ def decode_doc(raw_bytes: bytes) -> DecodedDocument:
     primary_img_bytes = images[0][0] if images else None
     primary_img_mime = images[0][1] if images else "image/png"
 
-    page = DecodedPage(
-        page_no=1,
-        blocks=blocks,
-        raw_text=full_text,
-        is_scan_page=visible_chars < 30 and media_count > 0,
-        visible_char_count=visible_chars,
-        image_bytes=primary_img_bytes,
-        image_mime_type=primary_img_mime,
-    )
+    page_buckets: list[list[DecodedBlock]] = [[]]
+    cur_chars = 0
+    for blk in blocks:
+        blk_chars = _count_visible_chars(blk.text)
+        is_major_heading = blk.kind == "heading" and blk.level <= 2
+        if page_buckets[-1] and ((cur_chars >= 350 and cur_chars + blk_chars > 1400) or (is_major_heading and cur_chars >= 850)):
+            page_buckets.append([])
+            cur_chars = 0
+        page_buckets[-1].append(blk)
+        cur_chars += blk_chars
+
+    doc_pages: list[DecodedPage] = []
+    for p_idx, bucket in enumerate(page_buckets, start=1):
+        p_text = "\n".join(b.text for b in bucket if b.text.strip())
+        p_vis = _count_visible_chars(p_text)
+        weights = [max(24, len(b.text)) for b in bucket]
+        total_w = max(1, sum(weights))
+        y_cursor = 45.0
+        span_h = 910.0
+        positioned: list[DecodedBlock] = []
+        for blk, w in zip(bucket, weights, strict=True):
+            y0 = max(45, min(945, round(y_cursor)))
+            y_cursor += (w / total_w) * span_h
+            y1 = max(y0 + 10, min(955, round(y_cursor)))
+            positioned.append(
+                DecodedBlock(
+                    kind=blk.kind,
+                    text=blk.text,
+                    level=blk.level,
+                    layer=blk.layer,
+                    table_rows=blk.table_rows,
+                    title=blk.title,
+                    bbox=blk.bbox if blk.bbox is not None else [48, y0, 952, y1],
+                ),
+            )
+        doc_pages.append(
+            DecodedPage(
+                page_no=p_idx,
+                blocks=positioned,
+                raw_text=p_text,
+                is_scan_page=(p_idx == 1 and p_vis < 30 and media_count > 0),
+                visible_char_count=p_vis,
+                image_bytes=primary_img_bytes if p_idx == 1 else None,
+                image_mime_type=primary_img_mime if p_idx == 1 else "image/png",
+            ),
+        )
+
     return DecodedDocument(
         doc_format=DocumentFormat.DOC,
-        pages=[page],
+        pages=doc_pages,
         full_text=full_text,
         media_count=media_count,
         is_encrypted=False,
-        page_count=1,
+        page_count=len(doc_pages),
     )
 
 

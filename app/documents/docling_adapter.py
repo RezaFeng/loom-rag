@@ -332,22 +332,38 @@ def adapt_docling_document_to_pages(
     furniture_by_page: dict[int, list[DecodedBlock]] = {}
     texts_by_page: dict[int, list[str]] = {}
 
+    has_native_pages = bool(page_sizes)
+    flow_page_no = default_page_no
+    flow_page_chars = 0
+    flow_page_budget = 1400
+
     for pno in sorted(page_sizes.keys()):
         blocks_by_page.setdefault(pno, [])
         furniture_by_page.setdefault(pno, [])
         texts_by_page.setdefault(pno, [])
 
+    def _resolve_target_page(
+        first_prov_obj: object | None,
+        *,
+        block_chars: int,
+        is_major_heading: bool = False,
+    ) -> int:
+        nonlocal flow_page_no, flow_page_chars
+        if has_native_pages or first_prov_obj is not None:
+            return int(getattr(first_prov_obj, "page_no", default_page_no) or default_page_no)
+        if blocks_by_page.get(flow_page_no) and (
+            (flow_page_chars >= 350 and flow_page_chars + block_chars > flow_page_budget)
+            or (is_major_heading and flow_page_chars >= 850)
+        ):
+            flow_page_no += 1
+            flow_page_chars = 0
+        flow_page_chars += block_chars
+        return flow_page_no
+
     for item, tree_level in docling_doc.iterate_items():
         prov_list = getattr(item, "prov", None) or []
         first_prov = prov_list[0] if prov_list else None
-        page_no = int(getattr(first_prov, "page_no", default_page_no) or default_page_no)
         raw_bbox = getattr(first_prov, "bbox", None)
-        p_w, p_h = page_sizes.get(page_no, (0.0, 0.0))
-        norm_bbox = normalize_docling_bbox(raw_bbox, p_w, p_h)
-
-        blocks_by_page.setdefault(page_no, [])
-        furniture_by_page.setdefault(page_no, [])
-        texts_by_page.setdefault(page_no, [])
 
         label = getattr(item, "label", None)
 
@@ -356,6 +372,12 @@ def adapt_docling_document_to_pages(
             if not table_rows:
                 continue
             table_text = "\n".join(" | ".join(row) for row in table_rows)
+            page_no = _resolve_target_page(first_prov, block_chars=max(120, _count_visible_chars(table_text)))
+            p_w, p_h = page_sizes.get(page_no, (0.0, 0.0))
+            norm_bbox = normalize_docling_bbox(raw_bbox, p_w, p_h)
+            blocks_by_page.setdefault(page_no, [])
+            furniture_by_page.setdefault(page_no, [])
+            texts_by_page.setdefault(page_no, [])
             blocks_by_page[page_no].append(
                 DecodedBlock(
                     kind="table",
@@ -373,6 +395,12 @@ def adapt_docling_document_to_pages(
             continue
 
         if label in (DocItemLabel.PAGE_HEADER, DocItemLabel.PAGE_FOOTER):
+            page_no = int(getattr(first_prov, "page_no", flow_page_no) or flow_page_no)
+            p_w, p_h = page_sizes.get(page_no, (0.0, 0.0))
+            norm_bbox = normalize_docling_bbox(raw_bbox, p_w, p_h)
+            blocks_by_page.setdefault(page_no, [])
+            furniture_by_page.setdefault(page_no, [])
+            texts_by_page.setdefault(page_no, [])
             furniture_by_page[page_no].append(
                 DecodedBlock(
                     kind="furniture",
@@ -382,6 +410,21 @@ def adapt_docling_document_to_pages(
                 ),
             )
             continue
+
+        text_chars = _count_visible_chars(raw_text)
+        is_heading_item = label == DocItemLabel.TITLE or isinstance(item, SectionHeaderItem) or label == DocItemLabel.SECTION_HEADER
+        raw_level = 1 if label == DocItemLabel.TITLE else int(getattr(item, "level", tree_level or 1) or 1)
+        heading_level = max(1, min(6, raw_level))
+        page_no = _resolve_target_page(
+            first_prov,
+            block_chars=text_chars,
+            is_major_heading=(is_heading_item and heading_level <= 2),
+        )
+        p_w, p_h = page_sizes.get(page_no, (0.0, 0.0))
+        norm_bbox = normalize_docling_bbox(raw_bbox, p_w, p_h)
+        blocks_by_page.setdefault(page_no, [])
+        furniture_by_page.setdefault(page_no, [])
+        texts_by_page.setdefault(page_no, [])
 
         if label == DocItemLabel.TITLE:
             blocks_by_page[page_no].append(
@@ -398,8 +441,6 @@ def adapt_docling_document_to_pages(
             continue
 
         if isinstance(item, SectionHeaderItem) or label == DocItemLabel.SECTION_HEADER:
-            raw_level = int(getattr(item, "level", tree_level or 1) or 1)
-            heading_level = max(1, min(6, raw_level))
             blocks_by_page[page_no].append(
                 DecodedBlock(
                     kind="heading",
@@ -464,10 +505,34 @@ def adapt_docling_document_to_pages(
     for page_no in sorted(blocks_by_page.keys()):
         page_text = "\n".join(texts_by_page.get(page_no, []))
         visible_chars = _count_visible_chars(page_text)
+        raw_page_blocks = blocks_by_page[page_no]
+        if not has_native_pages and raw_page_blocks:
+            weights = [max(24, len(b.text)) for b in raw_page_blocks]
+            total_w = max(1, sum(weights))
+            y_cursor = 45.0
+            span_h = 910.0
+            final_blocks: list[DecodedBlock] = []
+            for blk, w in zip(raw_page_blocks, weights, strict=True):
+                y0 = max(45, min(945, round(y_cursor)))
+                y_cursor += (w / total_w) * span_h
+                y1 = max(y0 + 10, min(955, round(y_cursor)))
+                final_blocks.append(
+                    DecodedBlock(
+                        kind=blk.kind,
+                        text=blk.text,
+                        level=blk.level,
+                        layer=blk.layer,
+                        table_rows=blk.table_rows,
+                        title=blk.title,
+                        bbox=blk.bbox if blk.bbox is not None else [48, y0, 952, y1],
+                    ),
+                )
+        else:
+            final_blocks = raw_page_blocks
         pages.append(
             DecodedPage(
                 page_no=page_no,
-                blocks=blocks_by_page[page_no],
+                blocks=final_blocks,
                 furniture_blocks=furniture_by_page.get(page_no, []),
                 raw_text=page_text,
                 is_scan_page=visible_chars == 0,

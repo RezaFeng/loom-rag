@@ -32,6 +32,45 @@ export class ApiClientError extends Error {
   }
 }
 
+export function formatApiError(err: unknown, fallback = '请求失败，请稍后重试'): string {
+  if (err instanceof ApiClientError) {
+    return err.message || `服务返回错误（${err.status}）`;
+  }
+  if (err instanceof Error) {
+    if (err.name === 'AbortError') {
+      return '请求超时（如文档较大，后台可能仍在处理，请稍后刷新文档列表确认）';
+    }
+    if (err instanceof TypeError) {
+      return '网络连接异常或后端服务不可达，请检查服务状态后重试';
+    }
+    if (err.message) {
+      return err.message;
+    }
+  }
+  return fallback;
+}
+
+export interface IngestRunApiResponse {
+  run_uid: string;
+  tenant_id: string;
+  kb_id: string;
+  doc_uid: string;
+  doc_version: number;
+  generation: number;
+  release_code: string;
+  build_uid: string;
+  run_epoch: number;
+  run_status: string;
+  current_stage: string;
+  checkpoint: Record<string, unknown> | null;
+  error_code: string | null;
+  error_detail: string | null;
+  progress_pct: number;
+  warnings: Array<Record<string, unknown>>;
+  retryable: boolean;
+  ingest_status: string | null;
+}
+
 export interface RequestOptions extends RequestInit {
   kbId?: string;
   allowHistorical?: boolean;
@@ -117,12 +156,18 @@ export async function apiFetch<T>(path: string, options: RequestOptions = {}): P
   }
 }
 
-export async function fetchPagePreviewObjectUrl(
+export interface PagePreviewResource {
+  url: string;
+  renderer: string;
+  mediaType: string;
+}
+
+export async function fetchPagePreviewResource(
   kbId: string,
   docUid: string,
   pageNo: number,
   signal?: AbortSignal,
-): Promise<string> {
+): Promise<PagePreviewResource> {
   const response = await fetch(
     `/v1/documents/${encodeURIComponent(docUid)}/pages/${pageNo}/preview`,
     {
@@ -131,10 +176,44 @@ export async function fetchPagePreviewObjectUrl(
     },
   );
   if (!response.ok) {
+    await response.body?.cancel();
     throw new ApiClientError('预览图加载失败', response.status);
   }
+  const renderer = response.headers.get('X-Preview-Renderer') || 'unknown';
+  const mediaType = response.headers.get('Content-Type') || 'image/png';
   const blob = await response.blob();
-  return URL.createObjectURL(blob);
+  return {
+    url: URL.createObjectURL(blob),
+    renderer,
+    mediaType,
+  };
+}
+
+export async function fetchPagePreviewObjectUrl(
+  kbId: string,
+  docUid: string,
+  pageNo: number,
+  signal?: AbortSignal,
+): Promise<string> {
+  const res = await fetchPagePreviewResource(kbId, docUid, pageNo, signal);
+  return res.url;
+}
+
+export async function downloadDocumentRawFile(kbId: string, docUid: string, filename: string): Promise<void> {
+  const response = await fetch(`/v1/documents/${encodeURIComponent(docUid)}/raw`, {
+    headers: buildHeaders({ kbId }),
+  });
+  if (!response.ok) {
+    await response.body?.cancel();
+    throw new ApiClientError('原件下载失败', response.status);
+  }
+  const blob = await response.blob();
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = filename;
+  anchor.click();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 export function downloadJsonFile(filename: string, payload: unknown): void {
@@ -314,6 +393,12 @@ export const kbApi = {
       size_bytes?: number | null;
     }>(`/v1/documents/${encodeURIComponent(docUid)}/docpack${query}`, { kbId });
   },
+
+  getRun: (kbId: string, runUid: string) =>
+    apiFetch<IngestRunApiResponse>(
+      `/v1/runs/${encodeURIComponent(runUid)}`,
+      { kbId, timeoutMs: 6000 },
+    ),
 
   cancelRun: (kbId: string, runUid: string) =>
     apiFetch<{ run_uid: string; run_status: string; cancelled: boolean }>(
@@ -663,6 +748,13 @@ export function mapDocumentRecord(raw: Record<string, unknown>): DocumentRecord 
     version: `v${ver}`,
     lifecycleStatus: String(raw.lifecycle_status ?? 'ACTIVE') as DocumentRecord['lifecycleStatus'],
     ingestStatus: String(raw.ingest_status ?? 'COMPLETED') as DocumentRecord['ingestStatus'],
+    ingestProgress: typeof raw.ingest_progress === 'number' ? raw.ingest_progress : undefined,
+    runStatus: raw.run_status ? String(raw.run_status) : undefined,
+    currentStage: raw.current_stage ? String(raw.current_stage) : undefined,
+    errorCode: raw.error_code ? String(raw.error_code) : undefined,
+    errorDetail: raw.error_detail ? String(raw.error_detail) : undefined,
+    warningsCount: typeof raw.warnings_count === 'number' ? raw.warnings_count : 0,
+    retryable: Boolean(raw.retryable),
     amendmentNote: raw.amendment_note ? String(raw.amendment_note) : undefined,
     chunkCount: Number(raw.chunk_count ?? 0),
     tableCount: Number(raw.table_count ?? 0),
@@ -729,6 +821,7 @@ export function mapChunkRecords(records: Array<Record<string, unknown>>): Docume
       chunkUid: String(item.chunk_uid ?? `chk-${idx}`),
       chunkIndex: Number(item.chunk_index ?? idx),
       nodeId: String(item.node_id ?? `n-${idx}`),
+      parentNodeId: item.parent_node_id ? String(item.parent_node_id) : undefined,
       headingPath: String(item.heading_path ?? '正文'),
       chunkText: String(item.chunk_text ?? ''),
       pageStart: Number(item.page_start ?? 1),

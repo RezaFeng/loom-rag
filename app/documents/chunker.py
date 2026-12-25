@@ -159,12 +159,14 @@ def chunk_unified_dom(
         node: DOMNode,
         heading_path: str,
         raw_text: str,
+        *,
+        override_bbox: list[int] | None = None,
     ) -> None:
         chunk_index = len(chunks)
         chunk_text = f"{heading_path}\n{raw_text}" if heading_path else raw_text
         prov_box: dict[str, Any] = {
             "page_no": node.page_no,
-            "bbox": list(node.bbox),
+            "bbox": list(override_bbox) if override_bbox is not None else list(node.bbox),
             "precision": node.precision.value,
         }
         chunks.append(
@@ -225,6 +227,21 @@ def chunk_unified_dom(
             if not pending_paras:
                 return
             anchor_node = pending_paras[0]
+            valid_boxes = [
+                list(item.bbox)
+                for item in pending_paras
+                if item.page_no == anchor_node.page_no
+                and len(item.bbox) == 4
+                and not (item.bbox[0] == 0 and item.bbox[1] == 0 and item.bbox[2] == 1000 and item.bbox[3] == 1000)
+            ]
+            union_bbox: list[int] | None = None
+            if valid_boxes:
+                union_bbox = [
+                    min(b[0] for b in valid_boxes),
+                    min(b[1] for b in valid_boxes),
+                    max(b[2] for b in valid_boxes),
+                    max(b[3] for b in valid_boxes),
+                ]
             merged_raw = "\n".join(item.text for item in pending_paras if item.text.strip())
             pending_paras.clear()
             pending_tokens = 0
@@ -232,7 +249,7 @@ def chunk_unified_dom(
                 return
             heading_path = " > ".join(heading_stack)
             for piece in _split_long_text(merged_raw, target_tokens):
-                _emit_chunk(anchor_node, heading_path, piece)
+                _emit_chunk(anchor_node, heading_path, piece, override_bbox=union_bbox)
 
         for node in nodes:
             if node.layer != ContentLayer.BODY:
@@ -266,7 +283,7 @@ def chunk_unified_dom(
             if not para_text:
                 continue
             para_tokens = _estimate_token_count(para_text)
-            if pending_paras and pending_tokens + para_tokens > target_tokens:
+            if pending_paras and (pending_paras[-1].page_no != node.page_no or pending_tokens + para_tokens > target_tokens):
                 _flush_pending_paras()
             pending_paras.append(node)
             pending_tokens += para_tokens

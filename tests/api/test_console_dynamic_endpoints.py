@@ -179,7 +179,38 @@ def test_console_dynamic_endpoints_roundtrip(isolated_db: Path) -> None:
 
             r_detail = await client.get(f"/v1/documents/{queued_doc_uid}", headers=headers)
             assert r_detail.status_code == 200, r_detail.text
-            assert r_detail.json()["data"]["ingest_status"] == "COMPLETED"
-            assert r_detail.json()["data"]["active_version"] >= 1
+            detail_payload = r_detail.json()["data"]
+            assert detail_payload["ingest_status"] == "COMPLETED"
+            assert detail_payload["active_version"] >= 1
+            assert detail_payload["pipeline_name"]
+            assert len(detail_payload["operator_traces"]) >= 3
+
+            r_raw = await client.get(f"/v1/documents/{queued_doc_uid}/raw", headers=headers)
+            assert r_raw.status_code == 200
+            assert "异步续跑文档".encode() in r_raw.content
 
     asyncio.run(_run())
+
+
+def test_pdfium_cid_mojibake_preference_and_line_coalescing() -> None:
+    """验证中文 CID PDF 优先采用 PDFium 清晰中文文本并按视觉行合并字符级 BBox。"""
+    from app.documents.decoders import _coalesce_pdfium_line_items, _should_prefer_pdfium_text
+
+    garbled_pike = "\x00ü\x04Ý\x08n\x10Ã\x0e£\x0eÀ" * 80
+    clean_pdfium = "南方电网安监〔2024〕21号附件2\n现场作业违章扣分通用条款（2024版）\n无票作业"
+    assert _should_prefer_pdfium_text(clean_pdfium, garbled_pike) is True
+
+    merged = _coalesce_pdfium_line_items(
+        [
+            {"text": "现", "bbox": [100, 200, 116, 224]},
+            {"text": "场", "bbox": [118, 200, 134, 224]},
+            {"text": "作", "bbox": [136, 201, 152, 224]},
+            {"text": "业", "bbox": [154, 200, 170, 224]},
+            {"text": "A01", "bbox": [260, 200, 290, 224]},
+            {"text": "下一行", "bbox": [100, 260, 160, 284]},
+        ],
+    )
+    assert len(merged) == 2
+    assert merged[0]["text"] == "现场作业 A01"
+    assert merged[0]["bbox"] == [100, 200, 290, 224]
+    assert merged[1]["text"] == "下一行"
