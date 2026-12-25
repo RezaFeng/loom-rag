@@ -1,10 +1,11 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   flexRender,
   getCoreRowModel,
   getPaginationRowModel,
   useReactTable,
   type ColumnDef,
+  type PaginationState,
 } from '@tanstack/react-table';
 import {
   ChevronDown,
@@ -85,6 +86,19 @@ function mimeFromExt(ext: FileExtKind, browserMime?: string): string {
   return 'application/pdf';
 }
 
+function readFileAsBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = typeof reader.result === 'string' ? reader.result : '';
+      const commaIdx = result.indexOf(',');
+      resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : result);
+    };
+    reader.onerror = () => reject(reader.error ?? new Error('Failed to read file'));
+    reader.readAsDataURL(file);
+  });
+}
+
 export interface KnowledgeBasePageProps {
   kb: KnowledgeBaseSummary;
   isLiveMode: boolean;
@@ -141,14 +155,34 @@ export function KnowledgeBasePage({
   const [tagDialogDoc, setTagDialogDoc] = useState<DocumentRecord | null>(null);
   const [editingDocTags, setEditingDocTags] = useState<string[]>([]);
 
-  const kbDirs = directories.filter((d) => d.kbId === kb.kbId);
-  const initialTargetDir = flattenDirectories(kbDirs)[0]?.id ?? '';
+  const kbDirs = useMemo(() => directories.filter((d) => d.kbId === kb.kbId), [directories, kb.kbId]);
+  const flatDirs = useMemo(() => flattenDirectories(kbDirs), [kbDirs]);
+  const initialTargetDir = flatDirs[0]?.id ?? '';
   const [uploadTargetDirId, setUploadTargetDirId] = useState<string>(initialTargetDir);
   const [uploadExtraTags, setUploadExtraTags] = useState<string[]>(['内部受控']);
   const [visionPolicy, setVisionPolicy] = useState<'strict' | 'allow_partial'>('strict');
   const [autoExtractTags, setAutoExtractTags] = useState(true);
   const [submittingUpload, setSubmittingUpload] = useState(false);
+  const [pagination, setPagination] = useState<PaginationState>({ pageIndex: 0, pageSize: 8 });
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const actionCallbacksRef = useRef({
+    onCancelRun,
+    onDeleteDocument,
+    onReparseDocument,
+    onViewDocument,
+  });
+  useEffect(() => {
+    actionCallbacksRef.current = {
+      onCancelRun,
+      onDeleteDocument,
+      onReparseDocument,
+      onViewDocument,
+    };
+  });
+
+  const resetToFirstPage = () => {
+    setPagination((prev) => (prev.pageIndex === 0 ? prev : { ...prev, pageIndex: 0 }));
+  };
 
   const [uploadQueue, setUploadQueue] = useState<UploadQueueItem[]>(
     isLiveMode
@@ -182,7 +216,6 @@ export function KnowledgeBasePage({
   const [configSummary, setConfigSummary] = useState('优化企业文档混合检索与表格直查规则');
   const [pipelineCheckResult, setPipelineCheckResult] = useState<string>('');
 
-  const flatDirs = useMemo(() => flattenDirectories(kbDirs), [kbDirs]);
   const kbDocs = useMemo(() => documents.filter((d) => d.kbId === kb.kbId), [documents, kb.kbId]);
 
   const dirDocCount = useMemo(() => {
@@ -233,7 +266,7 @@ export function KnowledgeBasePage({
               <div className="flex flex-col gap-0.5 min-w-0">
                 <button
                   type="button"
-                  onClick={() => onViewDocument(doc)}
+                  onClick={() => actionCallbacksRef.current.onViewDocument(doc)}
                   className="text-left text-[13px] font-medium text-nw-ink truncate [@media(hover:hover)_and_(pointer:fine)]:hover:text-nw-type-accent"
                   title={doc.title}
                 >
@@ -323,7 +356,7 @@ export function KnowledgeBasePage({
           const doc = row.original;
           return (
             <div className="flex items-center gap-3 whitespace-nowrap">
-              <AppButton variant="link" onClick={() => onViewDocument(doc)} className="text-[12px]">
+              <AppButton variant="link" onClick={() => actionCallbacksRef.current.onViewDocument(doc)} className="text-[12px]">
                 查看
               </AppButton>
               <AppButton
@@ -339,7 +372,7 @@ export function KnowledgeBasePage({
               {doc.ingestStatus === 'PROCESSING' && doc.runUid ? (
                 <AppButton
                   variant="link"
-                  onClick={() => onCancelRun(doc.docUid, doc.runUid!)}
+                  onClick={() => actionCallbacksRef.current.onCancelRun(doc.docUid, doc.runUid!)}
                   className="text-[12px] text-semantic-danger-ink"
                 >
                   中止
@@ -347,7 +380,7 @@ export function KnowledgeBasePage({
               ) : (
                 <AppButton
                   variant="link"
-                  onClick={() => onReparseDocument(doc.docUid)}
+                  onClick={() => actionCallbacksRef.current.onReparseDocument(doc.docUid)}
                   className="text-[12px] text-nw-type-muted"
                 >
                   重新解析
@@ -355,7 +388,7 @@ export function KnowledgeBasePage({
               )}
               <AppButton
                 variant="link"
-                onClick={() => onDeleteDocument(doc.docUid)}
+                onClick={() => actionCallbacksRef.current.onDeleteDocument(doc.docUid)}
                 className="text-[12px] text-semantic-danger-ink"
               >
                 删除
@@ -365,15 +398,23 @@ export function KnowledgeBasePage({
         },
       },
     ],
-    [onCancelRun, onDeleteDocument, onReparseDocument, onViewDocument],
+    [],
+  );
+
+  const maxPageIndex = Math.max(0, Math.ceil(filteredDocs.length / pagination.pageSize) - 1);
+  const effectivePagination = useMemo<PaginationState>(
+    () => (pagination.pageIndex > maxPageIndex ? { ...pagination, pageIndex: maxPageIndex } : pagination),
+    [pagination, maxPageIndex],
   );
 
   const table = useReactTable({
     data: filteredDocs,
     columns,
+    state: { pagination: effectivePagination },
+    onPaginationChange: setPagination,
+    autoResetPageIndex: false,
     getCoreRowModel: getCoreRowModel(),
     getPaginationRowModel: getPaginationRowModel(),
-    initialState: { pagination: { pageSize: 8 } },
   });
 
   const openCreateDir = () => {
@@ -407,11 +448,12 @@ export function KnowledgeBasePage({
     pushToast(editingDir ? '目录配置已更新' : '已创建新目录', 'success');
   };
 
-  const handleFileSelected = async (files: FileList | null) => {
-    if (!files || files.length === 0) return;
+  const handleFileSelected = async (files: File[] | FileList | null) => {
+    const fileList = files ? Array.from(files) : [];
+    if (fileList.length === 0) return;
     const nextItems: UploadQueueItem[] = [];
     const maxInlineBytes = 10 * 1024 * 1024;
-    for (const file of Array.from(files)) {
+    for (const file of fileList) {
       const ext = inferFileExt(file.name);
       const isText = ext === 'md' || ext === 'txt';
       if (!isText && file.size > maxInlineBytes) {
@@ -424,14 +466,7 @@ export function KnowledgeBasePage({
         if (isText) {
           content = await file.text();
         } else {
-          const buf = await file.arrayBuffer();
-          const bytes = new Uint8Array(buf);
-          let binary = '';
-          const step = 0x8000;
-          for (let i = 0; i < bytes.length; i += step) {
-            binary += String.fromCharCode(...bytes.subarray(i, i + step));
-          }
-          contentBase64 = btoa(binary);
+          contentBase64 = await readFileAsBase64(file);
         }
       } catch {
         pushToast(`无法读取文件 ${file.name}`, 'danger');
@@ -759,7 +794,10 @@ export function KnowledgeBasePage({
           <div className="flex-1 overflow-y-auto scrollbar-thin flex flex-col gap-0.5 pr-0.5">
             <button
               type="button"
-              onClick={() => setSelectedDirId('all')}
+              onClick={() => {
+                setSelectedDirId('all');
+                resetToFirstPage();
+              }}
               className={cn(
                 'h-[34px] px-2.5 rounded-[8px] flex items-center justify-between text-[13px] transition-colors',
                 selectedDirId === 'all' ? 'bg-nav-active-bg text-nw-type-accent font-medium' : 'text-nw-ink [@media(hover:hover)_and_(pointer:fine)]:hover:bg-surface-muted',
@@ -797,7 +835,10 @@ export function KnowledgeBasePage({
                       </button>
                       <button
                         type="button"
-                        onClick={() => setSelectedDirId(dir.id)}
+                        onClick={() => {
+                          setSelectedDirId(dir.id);
+                          resetToFirstPage();
+                        }}
                         className="flex-1 min-w-0 flex items-center gap-2 text-left text-[13px]"
                       >
                         {isExpanded ? <FolderOpen className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} /> : <Folder className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} />}
@@ -828,7 +869,10 @@ export function KnowledgeBasePage({
                             >
                               <button
                                 type="button"
-                                onClick={() => setSelectedDirId(ch.id)}
+                                onClick={() => {
+                                  setSelectedDirId(ch.id);
+                                  resetToFirstPage();
+                                }}
                                 className="flex-1 min-w-0 flex items-center gap-2 text-left text-[13px]"
                               >
                                 <Folder className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} />
@@ -865,7 +909,15 @@ export function KnowledgeBasePage({
 
       <div className="flex-1 min-w-0 overflow-y-auto scrollbar-thin px-6 py-4 flex flex-col gap-3.5">
         <div className="flex flex-wrap items-center gap-2.5">
-          <SearchInput value={docSearch} onChange={setDocSearch} placeholder="搜索文件名、标准文号..." className="w-[260px]" />
+          <SearchInput
+            value={docSearch}
+            onChange={(next) => {
+              setDocSearch(next);
+              resetToFirstPage();
+            }}
+            placeholder="搜索文件名、标准文号..."
+            className="w-[260px]"
+          />
           <div className="inline-flex items-center h-8 p-0.5 rounded-[8px] bg-surface-muted border border-nw-line">
             {(
               [
@@ -878,7 +930,10 @@ export function KnowledgeBasePage({
               <button
                 key={key}
                 type="button"
-                onClick={() => setStatusFilter(key)}
+                onClick={() => {
+                  setStatusFilter(key);
+                  resetToFirstPage();
+                }}
                 className={cn(
                   'h-7 px-3 rounded-[6px] text-[12px] font-medium transition-colors whitespace-nowrap',
                   statusFilter === key ? 'bg-canvas text-nw-ink shadow-[0_1px_2px_rgba(16,31,69,0.06)]' : 'text-nw-muted [@media(hover:hover)_and_(pointer:fine)]:hover:text-nw-ink',
@@ -888,7 +943,16 @@ export function KnowledgeBasePage({
               </button>
             ))}
           </div>
-          <AppSelect value={formatFilter} onValueChange={setFormatFilter} options={FORMAT_OPTIONS} compact ariaLabel="按格式筛选" />
+          <AppSelect
+            value={formatFilter}
+            onValueChange={(next) => {
+              setFormatFilter(next);
+              resetToFirstPage();
+            }}
+            options={FORMAT_OPTIONS}
+            compact
+            ariaLabel="按格式筛选"
+          />
         </div>
 
         <div
@@ -990,7 +1054,10 @@ export function KnowledgeBasePage({
           <AppSelect
             value={uploadTargetDirId}
             onValueChange={setUploadTargetDirId}
-            options={flatDirs.map((d) => ({ value: d.id, label: d.name }))}
+            options={[
+              { value: '', label: '根目录（未分组）' },
+              ...flatDirs.map((d) => ({ value: d.id, label: d.name })),
+            ]}
             ariaLabel="目标目录"
           />
         </div>
@@ -1013,21 +1080,26 @@ export function KnowledgeBasePage({
               fileInputRef.current?.click();
             }
           }}
-          className="border border-dashed border-border-control-hover bg-surface-subtle rounded-[10px] py-7 px-4 flex flex-col items-center gap-2 text-center [@media(hover:hover)_and_(pointer:fine)]:hover:bg-nw-soft/40 transition-colors"
+          className="border border-dashed border-border-control-hover bg-surface-subtle rounded-[10px] py-7 px-4 flex flex-col items-center gap-2 text-center [@media(hover:hover)_and_(pointer:fine)]:hover:bg-nw-soft/40 transition-colors cursor-pointer"
         >
           <span className="w-10 h-10 rounded-full bg-nw-soft text-nw-accent inline-flex items-center justify-center">
             <Upload className="w-4 h-4" strokeWidth={1.75} />
           </span>
           <span className="text-[13px] font-semibold text-nw-ink">点击选择文件加入解析队列</span>
           <span className="text-[12px] text-nw-muted">支持 PDF、OFD、DOCX、XLSX、Markdown、TXT，单文件上限 100 MB</span>
-          <input
-            ref={fileInputRef}
-            type="file"
-            multiple
-            className="hidden"
-            onChange={(e) => void handleFileSelected(e.target.files)}
-          />
         </div>
+        <input
+          ref={fileInputRef}
+          type="file"
+          multiple
+          className="hidden"
+          onClick={(e) => e.stopPropagation()}
+          onChange={(e) => {
+            const selected = e.currentTarget.files ? Array.from(e.currentTarget.files) : [];
+            e.currentTarget.value = '';
+            void handleFileSelected(selected);
+          }}
+        />
 
         <div className="flex flex-col gap-2">
           <span className="text-[12px] font-medium text-nw-muted">待入库队列</span>

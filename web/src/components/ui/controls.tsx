@@ -94,6 +94,7 @@ export function AppSelect({
 
   return (
     <Select.Root
+      modal={false}
       value={value}
       onValueChange={(val) => {
         if (typeof val === 'string') onValueChange(val);
@@ -114,7 +115,7 @@ export function AppSelect({
         </Select.Icon>
       </Select.Trigger>
       <Select.Portal>
-        <Select.Positioner sideOffset={4} className="z-30">
+        <Select.Positioner sideOffset={4} className="z-[70]">
           <Select.Popup
             style={{ transformOrigin: 'var(--transform-origin)' }}
             className="min-w-[var(--anchor-width)] max-h-[260px] overflow-y-auto scrollbar-thin bg-canvas border border-border-control rounded-[8px] shadow-[0_8px_24px_rgba(16,31,69,0.1)] p-1 transition-[opacity,transform] duration-150 data-[starting-style]:opacity-0 data-[starting-style]:scale-95"
@@ -228,7 +229,7 @@ export function AppTooltip({ content, children }: { content: string; children: R
     <Tooltip.Root>
       <Tooltip.Trigger render={<span className="inline-flex">{children}</span>} />
       <Tooltip.Portal>
-        <Tooltip.Positioner side="right" sideOffset={8} className="z-30">
+        <Tooltip.Positioner side="right" sideOffset={8} className="z-[70]">
           <Tooltip.Popup
             style={{ transformOrigin: 'var(--transform-origin)' }}
             className="bg-nw-nav text-white text-[12px] font-medium px-2.5 py-1 rounded-[6px] shadow-[0_6px_18px_rgba(16,31,69,0.2)] whitespace-nowrap"

@@ -1,3 +1,4 @@
+import { StrictMode } from 'react';
 import { describe, expect, it, vi } from 'vitest';
 import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
@@ -9,13 +10,15 @@ import { App } from '@/App';
 function renderConsole() {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
-    <QueryClientProvider client={qc}>
-      <Tooltip.Provider>
-        <AppToastProvider>
-          <App />
-        </AppToastProvider>
-      </Tooltip.Provider>
-    </QueryClientProvider>,
+    <StrictMode>
+      <QueryClientProvider client={qc}>
+        <Tooltip.Provider>
+          <AppToastProvider>
+            <App />
+          </AppToastProvider>
+        </Tooltip.Provider>
+      </QueryClientProvider>
+    </StrictMode>,
   );
 }
 
@@ -239,5 +242,152 @@ describe('企业知识库服务控制台', () => {
 
     await user.click(within(nav).getByRole('button', { name: '首页' }));
     expect(await screen.findByText('我的知识库')).toBeInTheDocument();
+  });
+
+  it('在线空目录模式下点击上传文档与选择文件不触发递归点击或渲染死循环', async () => {
+    let uploadedPayload: Record<string, unknown> | null = null;
+    const liveRecords: Array<Record<string, unknown>> = [
+      {
+        doc_uid: 'doc-live-001',
+        kb_id: 'kb-live-upload',
+        title: '已有规范.pdf',
+        mime_type: 'application/pdf',
+        std_series_key: 'LIVE-001',
+        active_version: 1,
+        latest_version: 1,
+        lifecycle_status: 'ACTIVE',
+        ingest_status: 'COMPLETED',
+        chunk_count: 4,
+        table_count: 0,
+        page_count: 2,
+        total_tokens: 400,
+        tags: [],
+        directory_id: '',
+        updated_at: '2026-12-25T10:00:00Z',
+      },
+    ];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method ?? 'GET').toUpperCase();
+      const jsonResp = (data: unknown) =>
+        new Response(JSON.stringify({ code: 200, message: 'ok', data }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      if (url.includes('/v1/health')) {
+        return jsonResp({ status: 'ok', app_name: 'loom-rag', env: 'dev', components: { database: { enabled: true, status: 'ok' } } });
+      }
+      if (url.includes('/v1/admin/kbs/') && url.includes('/directories')) {
+        return jsonResp([]);
+      }
+      if (url.includes('/v1/admin/kbs/') && url.includes('/releases')) {
+        return jsonResp({
+          tenant_id: 'default-tenant',
+          kb_id: 'kb-live-upload',
+          active_release_code: 'console-init@1',
+          active_generation: 1,
+          revision: 1,
+          previous_release_code: null,
+          items: [],
+        });
+      }
+      if (url.includes('/v1/admin/kbs')) {
+        return jsonResp([
+          {
+            kb_id: 'kb-live-upload',
+            name: '在线上传回归库',
+            template_name: '制度标准解析模板',
+            embedding_model: 'sparse_local_v1',
+            doc_count: liveRecords.length,
+            parsing_count: 0,
+            chunk_count: 4,
+            table_count: 0,
+            total_tokens: 400,
+            config_version: '配置 v1',
+            active_release_code: 'console-init@1',
+            active_generation: 1,
+            revision: 1,
+            ontology_enabled: true,
+            status: 'normal',
+            updated_at: '2026-12-25T10:00:00Z',
+          },
+        ]);
+      }
+      if (url.includes('/v1/documents') && method === 'POST') {
+        uploadedPayload = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        liveRecords.unshift({
+          doc_uid: 'doc-uploaded-001',
+          kb_id: 'kb-live-upload',
+          title: String(uploadedPayload.title ?? '新上传制度.pdf'),
+          mime_type: String(uploadedPayload.mime_type ?? 'application/pdf'),
+          std_series_key: 'DOC-1',
+          active_version: 1,
+          latest_version: 1,
+          lifecycle_status: 'ACTIVE',
+          ingest_status: 'COMPLETED',
+          chunk_count: 3,
+          table_count: 0,
+          page_count: 1,
+          total_tokens: 120,
+          tags: [],
+          directory_id: '',
+          updated_at: '2026-12-25T10:05:00Z',
+        });
+        return jsonResp({
+          doc_uid: 'doc-uploaded-001',
+          doc_version: 1,
+          run_uid: 'run-uploaded-001',
+          lifecycle_status: 'ACTIVE',
+          ingest_status: 'COMPLETED',
+          chunk_count: 3,
+        });
+      }
+      if (url.includes('/v1/documents')) {
+        return jsonResp({
+          records: liveRecords,
+          now_page: 1,
+          total: liveRecords.length,
+        });
+      }
+      if (url.includes('/v1/admin/monitor/overview')) {
+        return jsonResp({ engines: [], online_engine_count: 2, total_engine_count: 4, qos: {}, activity: [], abnormal_documents: [] });
+      }
+      return jsonResp({});
+    });
+
+    const user = userEvent.setup();
+    renderConsole();
+    expect((await screen.findAllByText('在线上传回归库')).length).toBeGreaterThanOrEqual(1);
+
+    const nav = screen.getByRole('navigation', { name: '一级菜单' });
+    await user.click(within(nav).getByRole('button', { name: '知识库' }));
+    expect(await screen.findByText('已有规范.pdf')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: '上传文档' }));
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByText('根目录（未分组）')).toBeInTheDocument();
+
+    const fileInput = dialog.querySelector('input[type="file"]') as HTMLInputElement | null;
+    expect(fileInput).not.toBeNull();
+    let inputClickCount = 0;
+    fileInput!.addEventListener('click', () => {
+      inputClickCount += 1;
+    });
+    await user.click(within(dialog).getByText('点击选择文件加入解析队列'));
+    expect(inputClickCount).toBe(1);
+
+    const pdfBytes = new Uint8Array([37, 80, 68, 70, 45, 49, 46, 52]);
+    const samplePdf = new File([pdfBytes], '新上传制度.pdf', { type: 'application/pdf' });
+    await user.upload(fileInput!, samplePdf);
+    expect(await within(dialog).findByText('新上传制度.pdf')).toBeInTheDocument();
+
+    await user.click(within(dialog).getByRole('button', { name: '开始上传与预检' }));
+    await screen.findByText('新上传制度.pdf');
+    expect(uploadedPayload).not.toBeNull();
+    expect(typeof uploadedPayload!.content_base64).toBe('string');
+    expect((uploadedPayload!.content_base64 as string).length).toBeGreaterThan(0);
+
+    await user.click(screen.getByRole('button', { name: '已就绪' }));
+    expect(screen.getByText('已有规范.pdf')).toBeInTheDocument();
   });
 });
