@@ -157,14 +157,27 @@ def test_parquet_decompression_bomb_rejected_before_and_during_read() -> None:
         "SELECT name FROM authorized_table; DROP TABLE authorized_table",
         "SELECT name FROM authorized_table UNION SELECT 'injected'",
         "SELECT secret_column FROM authorized_table",
+        "SELECT * FROM authorized_table",
+        "SELECT authorized_table.* FROM authorized_table",
     ],
 )
 def test_sqlglot_ast_validator_rejects_dangerous_and_unauthorized_sql(malicious_sql: str) -> None:
-    """验证 SQLGlot AST 安全门禁严格拒绝 DDL/DML/COPY/PRAGMA/外部 I/O 表函数、多语句及未授权列/表。"""
+    """验证 SQLGlot AST 安全门禁严格拒绝 DDL/DML/COPY/PRAGMA/外部 I/O 表函数、多语句、SELECT * 及未授权列/表。"""
     with pytest.raises(CustomException) as exc_info:
         validate_readonly_duckdb_sql(malicious_sql, allowed_columns={"name", "score"})
     assert exc_info.value.status_code == 400
     assert exc_info.value.custom_code in {40041, 40047}
+
+
+def test_sqlglot_ast_validator_rejects_select_star_but_allows_count_star() -> None:
+    """验证 validate_readonly_duckdb_sql 拒绝裸 SELECT * 但放行聚合函数内的 COUNT(*)。"""
+    with pytest.raises(CustomException) as star_exc:
+        validate_readonly_duckdb_sql("SELECT * FROM authorized_table", {"a"})
+    assert star_exc.value.status_code == 400
+    assert star_exc.value.custom_code == 40047
+
+    tree = validate_readonly_duckdb_sql('SELECT COUNT(*) AS "total" FROM "authorized_table"', {"a"})
+    assert tree is not None
 
 
 def test_sqlglot_ast_validator_accepts_valid_parameterized_select_and_order_alias() -> None:

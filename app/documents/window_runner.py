@@ -274,7 +274,7 @@ def _estimate_page_bytes(page: DecodedPage) -> int:
     """估算单页文本、结构化块及可选内嵌图像字节数。"""
     raw_text_bytes = len(page.raw_text.encode("utf-8"))
     body_block_bytes = _estimate_block_bytes(page.blocks)
-    extra_layer_bytes = _estimate_block_bytes(page.invisible_blocks) + _estimate_block_bytes(page.notes_blocks)
+    extra_layer_bytes = _estimate_block_bytes(page.invisible_blocks) + _estimate_block_bytes(page.notes_blocks) + _estimate_block_bytes(page.furniture_blocks)
     image_bytes = getattr(page, "image_bytes", None)
     img_len = len(image_bytes) if isinstance(image_bytes, (bytes, bytearray)) else 0
     return max(raw_text_bytes, body_block_bytes) + extra_layer_bytes + img_len
@@ -577,6 +577,26 @@ def _normalize_vision_table(raw_table: Any) -> tuple[list[list[str]], str]:
     return normalized_rows, title
 
 
+def _resolve_node_bbox(bbox: list[int] | None) -> list[int]:
+    """返回规范化 [0, 1000] 边界框拷贝；缺失或格式非法时回退至整页框 [0, 0, 1000, 1000]。"""
+    if bbox is not None and len(bbox) == 4:
+        return [int(v) for v in bbox]
+    return [0, 0, 1000, 1000]
+
+
+def _merge_bboxes(bboxes: Sequence[list[int] | None]) -> list[int] | None:
+    """计算多个可选 [0, 1000] 边界框的最小外接并集；若全部为空则返回 None。"""
+    valid = [box for box in bboxes if box is not None and len(box) == 4]
+    if not valid:
+        return None
+    return [
+        min(int(box[0]) for box in valid),
+        min(int(box[1]) for box in valid),
+        max(int(box[2]) for box in valid),
+        max(int(box[3]) for box in valid),
+    ]
+
+
 class _WindowedDOMAccumulator:
     """维护跨窗口共享状态的统一 DOM 增量构建器。"""
 
@@ -625,6 +645,7 @@ class _WindowedDOMAccumulator:
         page_no: int,
         *,
         precision: BBoxPrecision = BBoxPrecision.EXACT_ELEMENT,
+        bbox: list[int] | None = None,
     ) -> None:
         """向标题栈压入标题节点，并结束之前可能开放的跨页表格。"""
         self._clear_open_table()
@@ -641,6 +662,7 @@ class _WindowedDOMAccumulator:
             level=level,
             layer=ContentLayer.BODY,
             page_no=page_no,
+            bbox=_resolve_node_bbox(bbox),
             precision=precision,
         )
         self._attach_node(heading_node)
@@ -687,6 +709,7 @@ class _WindowedDOMAccumulator:
         explicit_title: str = "",
         is_continuation_hint: bool = False,
         precision: BBoxPrecision = BBoxPrecision.EXACT_ELEMENT,
+        bbox: list[int] | None = None,
     ) -> None:
         """挂载表格节点；命中跨页/跨窗续表条件时直接拼接至既有表格节点。"""
         if not raw_table_rows:
@@ -715,6 +738,7 @@ class _WindowedDOMAccumulator:
             level=(self.state.heading_stack[-1].level + 1) if self.state.heading_stack else 1,
             layer=ContentLayer.BODY,
             page_no=page_no,
+            bbox=_resolve_node_bbox(bbox),
             precision=precision,
             table_rows=copied_rows,
             kv_header=kv_header,
@@ -729,6 +753,7 @@ class _WindowedDOMAccumulator:
         page_no: int,
         *,
         precision: BBoxPrecision = BBoxPrecision.EXACT_ELEMENT,
+        bbox: list[int] | None = None,
     ) -> None:
         """挂载正文段落节点，并结束之前可能开放的跨页表格。"""
         cleaned = text.strip()
@@ -744,6 +769,7 @@ class _WindowedDOMAccumulator:
             level=(self.state.heading_stack[-1].level + 1) if self.state.heading_stack else 1,
             layer=ContentLayer.BODY,
             page_no=page_no,
+            bbox=_resolve_node_bbox(bbox),
             precision=precision,
         )
         self._attach_node(para_node)
@@ -755,6 +781,7 @@ class _WindowedDOMAccumulator:
         *,
         precision: BBoxPrecision = BBoxPrecision.EXACT_ELEMENT,
         has_following_tables: bool = False,
+        bbox: list[int] | None = None,
     ) -> str | None:
         """按行解析正文文本为标题、段落与表格，支持识别 ``续表`` 前置标题。
 
@@ -763,6 +790,7 @@ class _WindowedDOMAccumulator:
             page_no: 当前页码（1 基）。
             precision: 创建 DOM 节点的定位精度。
             has_following_tables: 当前页后续是否紧跟结构化视觉表格列表。
+            bbox: 可选归一化 [0, 1000] 边界框，用于回传至生成的 DOM 节点。
 
         Returns:
             若页面末尾存在尚未消费的 ``续表`` 提示行且 ``has_following_tables=True``，返回该提示文本。
@@ -778,7 +806,7 @@ class _WindowedDOMAccumulator:
             merged = "\n".join(paragraph_buffer).strip()
             paragraph_buffer.clear()
             if merged:
-                self._attach_paragraph(merged, page_no, precision=precision)
+                self._attach_paragraph(merged, page_no, precision=precision, bbox=bbox)
 
         def _next_nonempty_line(start_idx: int) -> str | None:
             probe = start_idx
@@ -816,6 +844,7 @@ class _WindowedDOMAccumulator:
                     explicit_title=caption,
                     is_continuation_hint=bool(caption),
                     precision=precision,
+                    bbox=bbox,
                 )
                 continue
 
@@ -832,7 +861,7 @@ class _WindowedDOMAccumulator:
                 _flush_paragraph()
                 pending_continuation_caption = None
                 level, heading_title = heading_info
-                self._push_heading(level, heading_title, page_no, precision=precision)
+                self._push_heading(level, heading_title, page_no, precision=precision, bbox=bbox)
                 idx += 1
                 continue
 
@@ -850,46 +879,107 @@ class _WindowedDOMAccumulator:
         *,
         precision: BBoxPrecision = BBoxPrecision.EXACT_ELEMENT,
     ) -> None:
-        """将结构化文档块（DOCX/XLSX/PPTX/OFD/HTML/CSV/传统 Office）挂载到 DOM。"""
+        """将结构化文档块（PDF/DOCX/XLSX/PPTX/OFD/HTML/Markdown/CSV/传统 Office）挂载到 DOM 并保留 BBox。"""
         pending_continuation_caption: str | None = None
+        pending_pipe_rows: list[list[str]] = []
+        pending_pipe_bboxes: list[list[int] | None] = []
         total = len(blocks)
+
+        def _is_pipe_table_block(candidate: DecodedBlock) -> bool:
+            if candidate.kind == "table":
+                return bool(candidate.table_rows)
+            if candidate.kind == "heading":
+                return False
+            lines = [line.strip() for line in candidate.text.splitlines() if line.strip()]
+            return bool(lines) and all(_is_markdown_table_line(line) for line in lines)
+
+        def _flush_pending_pipe_table() -> None:
+            nonlocal pending_continuation_caption
+            if not pending_pipe_rows:
+                return
+            rows_to_emit = list(pending_pipe_rows)
+            merged_bbox = _merge_bboxes(pending_pipe_bboxes)
+            pending_pipe_rows.clear()
+            pending_pipe_bboxes.clear()
+            caption = pending_continuation_caption or ""
+            pending_continuation_caption = None
+            self._attach_table(
+                rows_to_emit,
+                page_no,
+                explicit_title=caption,
+                is_continuation_hint=bool(caption),
+                precision=precision,
+                bbox=merged_bbox,
+            )
 
         for idx, block in enumerate(blocks):
             if block.kind == "heading":
+                _flush_pending_pipe_table()
                 heading_title = (block.title or block.text).strip()
                 if heading_title:
-                    next_is_table = idx + 1 < total and blocks[idx + 1].kind == "table"
+                    next_is_table = idx + 1 < total and _is_pipe_table_block(blocks[idx + 1])
                     if _is_continuation_caption(heading_title) and next_is_table:
                         pending_continuation_caption = heading_title
                         continue
                     pending_continuation_caption = None
-                    self._push_heading(block.level, heading_title, page_no, precision=precision)
+                    self._push_heading(block.level, heading_title, page_no, precision=precision, bbox=block.bbox)
             elif block.kind == "table" and block.table_rows:
+                combined_rows = [*pending_pipe_rows, *block.table_rows] if pending_pipe_rows else list(block.table_rows)
+                merged_bbox = _merge_bboxes([*pending_pipe_bboxes, block.bbox]) if pending_pipe_rows else block.bbox
+                pending_pipe_rows.clear()
+                pending_pipe_bboxes.clear()
                 explicit_title = block.title or pending_continuation_caption or ""
                 is_hint = bool(pending_continuation_caption) or _is_continuation_caption(explicit_title)
                 pending_continuation_caption = None
                 self._attach_table(
-                    block.table_rows,
+                    combined_rows,
                     page_no,
                     explicit_title=explicit_title,
                     is_continuation_hint=is_hint,
                     precision=precision,
+                    bbox=merged_bbox,
                 )
             else:
                 para_text = block.text.strip()
                 if not para_text:
                     continue
-                next_is_table = idx + 1 < total and blocks[idx + 1].kind == "table"
+                para_lines = [line.strip() for line in para_text.splitlines() if line.strip()]
+                if para_lines and all(_is_markdown_table_line(line) for line in para_lines):
+                    for row_line in para_lines:
+                        if not _TABLE_SEP_PATTERN.match(row_line):
+                            parsed_row = _parse_table_row(row_line)
+                            if any(cell for cell in parsed_row):
+                                pending_pipe_rows.append(parsed_row)
+                    pending_pipe_bboxes.append(block.bbox)
+                    continue
+
+                _flush_pending_pipe_table()
+                next_is_table = idx + 1 < total and _is_pipe_table_block(blocks[idx + 1])
                 if _is_continuation_caption(para_text) and next_is_table:
                     pending_continuation_caption = para_text
                     continue
                 pending_continuation_caption = None
+
                 if "\n" not in para_text:
                     heading_info = _detect_heading(para_text)
                     if heading_info is not None:
-                        self._push_heading(heading_info[0], heading_info[1], page_no, precision=precision)
+                        self._push_heading(heading_info[0], heading_info[1], page_no, precision=precision, bbox=block.bbox)
                         continue
-                self._attach_paragraph(para_text, page_no, precision=precision)
+                    self._attach_paragraph(para_text, page_no, precision=precision, bbox=block.bbox)
+                elif any(_detect_heading(line) is not None or _is_continuation_caption(line) or _is_markdown_table_line(line) for line in para_lines):
+                    trailing = self._parse_lines_into_dom(
+                        para_text,
+                        page_no,
+                        precision=precision,
+                        has_following_tables=next_is_table,
+                        bbox=block.bbox,
+                    )
+                    if trailing:
+                        pending_continuation_caption = trailing
+                else:
+                    self._attach_paragraph(para_text, page_no, precision=precision, bbox=block.bbox)
+
+        _flush_pending_pipe_table()
 
     def _apply_vision_resolution(
         self,
@@ -964,7 +1054,7 @@ class _WindowedDOMAccumulator:
         return True
 
     def _attach_isolated_layers(self, page: DecodedPage) -> None:
-        """隔离挂载非正文层（PDF 3/7 Tr 不可见层与 PPTX 演讲备注层）。"""
+        """隔离挂载非正文层（PDF 3/7 Tr 不可见层、PPTX 演讲备注层与页眉页脚 FURNITURE 层）。"""
         page_index = page.page_no
         for inv_block in page.invisible_blocks:
             if not inv_block.text.strip():
@@ -979,7 +1069,8 @@ class _WindowedDOMAccumulator:
                     level=1,
                     layer=ContentLayer.INVISIBLE,
                     page_no=page_index,
-                    precision=BBoxPrecision.PAGE_ANCHOR,
+                    bbox=_resolve_node_bbox(inv_block.bbox),
+                    precision=BBoxPrecision.EXACT_ELEMENT if inv_block.bbox is not None else BBoxPrecision.PAGE_ANCHOR,
                 ),
             )
 
@@ -996,7 +1087,26 @@ class _WindowedDOMAccumulator:
                     level=1,
                     layer=ContentLayer.NOTES,
                     page_no=page_index,
-                    precision=BBoxPrecision.PAGE_ANCHOR,
+                    bbox=_resolve_node_bbox(note_block.bbox),
+                    precision=BBoxPrecision.EXACT_ELEMENT if note_block.bbox is not None else BBoxPrecision.PAGE_ANCHOR,
+                ),
+            )
+
+        for furn_block in page.furniture_blocks:
+            if not furn_block.text.strip():
+                continue
+            self.root_nodes.append(
+                DOMNode(
+                    node_id=self._next_node_id(),
+                    parent_id=None,
+                    kind="furniture",
+                    title=furn_block.title or f"第{page_index}页页眉页脚",
+                    text=furn_block.text.strip(),
+                    level=1,
+                    layer=ContentLayer.FURNITURE,
+                    page_no=page_index,
+                    bbox=_resolve_node_bbox(furn_block.bbox),
+                    precision=BBoxPrecision.EXACT_ELEMENT if furn_block.bbox is not None else BBoxPrecision.PAGE_ANCHOR,
                 ),
             )
 
@@ -1116,11 +1226,7 @@ class _WindowedDOMAccumulator:
                 if page_text.strip():
                     self.body_text_parts.append(page_text)
 
-                if page.blocks and self.decoded.doc_format not in (
-                    DocumentFormat.MARKDOWN,
-                    DocumentFormat.TEXT,
-                    DocumentFormat.PDF,
-                ):
+                if page.blocks and self.decoded.doc_format != DocumentFormat.TEXT:
                     self._attach_structured_blocks(page.blocks, page_index, precision=page_precision)
                 else:
                     self._parse_lines_into_dom(page_text, page_index, precision=page_precision)

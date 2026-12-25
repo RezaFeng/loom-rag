@@ -46,8 +46,11 @@ class UnitPage:
     blocks: list[Any] = field(default_factory=list)
     invisible_blocks: list[Any] = field(default_factory=list)
     notes_blocks: list[Any] = field(default_factory=list)
+    furniture_blocks: list[Any] = field(default_factory=list)
     is_scan_page: bool = False
     has_red_seal: bool = False
+    skew_angle: float = 0.0
+    needs_deskew: bool = False
     visible_char_count: int = 0
     image_bytes: bytes | None = None
     image_mime_type: str = "image/png"

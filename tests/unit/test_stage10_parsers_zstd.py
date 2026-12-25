@@ -13,6 +13,7 @@ import json
 import os
 import struct
 import zipfile
+import zlib
 from typing import Any
 
 import docx
@@ -22,9 +23,10 @@ import pptx
 import pytest
 import xxhash
 import zstandard
-from docling_core.types.doc import DoclingDocument
+from docling_core.types.doc import BoundingBox, CoordOrigin, DocItemLabel, DoclingDocument, ProvenanceItem, Size
 from PIL import Image, ImageDraw
 
+from app.components.parsing import build_ingest_handlers
 from app.core.custom_exception import CustomException
 from app.core.enums import ContentLayer
 from app.documents.decoders import (
@@ -722,3 +724,206 @@ def test_mature_spreadsheets_office_ole2_html_markdown_and_xxe_safe_ofd() -> Non
         )
     with pytest.raises(ValueError, match=r"DOCTYPE|ENTITY"):
         decode_ofd(xxe_ofd_buf.getvalue())
+
+
+# ---------------------------------------------------------------------------
+# 7. Live Pipeline Regression Tests (P1-2, P1-3, P1-4)
+# ---------------------------------------------------------------------------
+
+
+def _build_png_bomb_header(width: int = 9000, height: int = 9000) -> bytes:
+    """构造仅几十字节的 >64M 像素 PNG 解压炸弹头部（9000x9000 = 81M 像素），零内存开销触发 Pillow 像素炸弹护栏。"""
+
+    def _chunk(chunk_type: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(chunk_type + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", zlib.compress(b"")) + _chunk(b"IEND", b"")
+
+
+def _make_source_ref(filename: str, raw_bytes: bytes, mime_type: str) -> SourceRef:
+    """构造用于入库算子端到端回归测试的 SourceRef。"""
+    return SourceRef(
+        filename=filename,
+        mime_type=mime_type,
+        sha256=hashlib.sha256(raw_bytes).hexdigest(),
+        size_bytes=len(raw_bytes),
+        raw_bytes=raw_bytes,
+        object_key=f"raw/test/{filename}",
+    )
+
+
+def _collect_all_dom_nodes(nodes: list[Any]) -> list[Any]:
+    """前序展平 UnifiedDOM 全部节点（含子节点）。"""
+    collected: list[Any] = []
+    for node in nodes:
+        collected.append(node)
+        if node.children:
+            collected.extend(_collect_all_dom_nodes(node.children))
+    return collected
+
+
+def test_live_image_decode_and_precheck_enforce_bomb_guard_and_l2_probes() -> None:
+    """验证 precheck_upload 与 image.decode@1.0.0 拦截 >64M 像素炸弹（413/41302）并写入真实红章与歪斜探针结果。"""
+    bomb_png = _build_png_bomb_header(9000, 9000)
+
+    # 1) precheck_upload 即使 has_vision=True 也必须在上传入口以 413/41302 拦截像素炸弹
+    with pytest.raises(CustomException) as precheck_bomb_exc:
+        precheck_upload(
+            bomb_png,
+            mime_type="image/png",
+            max_upload_bytes=10 * 1024 * 1024,
+            vision_providers=["paddleocr"],
+            filename="bomb.png",
+        )
+    assert precheck_bomb_exc.value.status_code == 413
+    assert precheck_bomb_exc.value.custom_code == 41302
+
+    handlers = build_ingest_handlers(
+        doc_title="image-probe-test",
+        tenant_id="tenant-s10",
+        kb_id="kb-s10",
+        doc_uid="doc-img-s10",
+        doc_version=1,
+        build_uid="build-img-s10",
+    )
+
+    # 2) image.decode@1.0.0 同样拦截 >64M 像素炸弹（413/41302）
+    with pytest.raises(CustomException) as decode_bomb_exc:
+        handlers["image.decode@1.0.0"](_make_source_ref("bomb.png", bomb_png, "image/png"), {}, {})
+    assert decode_bomb_exc.value.status_code == 413
+    assert decode_bomb_exc.value.custom_code == 41302
+
+    # 3) 红章 + 歪斜 PNG 经 image.decode@1.0.0 实时回填 has_red_seal=True、skew_angle/needs_deskew，并保持原字节 image_bytes
+    base_img = Image.new("RGB", (800, 1000), (255, 255, 255))
+    draw = ImageDraw.Draw(base_img)
+    for y in range(100, 900, 42):
+        draw.rectangle([90, y, 710, y + 10], fill=(25, 25, 25))
+    tilted_seal_img = base_img.rotate(4.2, resample=Image.Resampling.BILINEAR, fillcolor=(255, 255, 255))
+    seal_draw = ImageDraw.Draw(tilted_seal_img)
+    seal_draw.ellipse([520, 700, 660, 840], outline=(215, 25, 25), width=9)
+    seal_draw.rectangle([555, 755, 625, 785], fill=(210, 30, 30))
+    seal_buf = io.BytesIO()
+    tilted_seal_img.save(seal_buf, format="PNG")
+    seal_png = seal_buf.getvalue()
+
+    seal_stream = handlers["image.decode@1.0.0"](_make_source_ref("sealed.png", seal_png, "image/png"), {}, {})
+    assert len(seal_stream.pages) == 1
+    assert seal_stream.pages[0].has_red_seal is True
+    assert seal_stream.pages[0].needs_deskew is True
+    assert abs(seal_stream.pages[0].skew_angle) >= 0.8
+    assert seal_stream.pages[0].image_bytes == seal_png
+    assert seal_stream.metrics["red_seal_pages"] == [1]
+    assert seal_stream.metrics["needs_deskew"] is True
+    assert len(seal_stream.metrics["deskew_pages"]) == 1
+
+    # 4) 多页 TIFF 在 image.decode@1.0.0 中保留每页红章结果且严格维持 image_bytes=None（不破坏 VisionPageCache 缓存键）
+    tiff_buf = io.BytesIO()
+    base_img.copy().save(tiff_buf, format="TIFF", save_all=True, append_images=[tilted_seal_img.copy()])
+    tiff_bytes = tiff_buf.getvalue()
+    tiff_stream = handlers["image.decode@1.0.0"](_make_source_ref("scan.tiff", tiff_bytes, "image/tiff"), {}, {})
+    assert len(tiff_stream.pages) == 2
+    assert tiff_stream.pages[0].has_red_seal is False
+    assert tiff_stream.pages[1].has_red_seal is True
+    assert all(page.image_bytes is None for page in tiff_stream.pages)
+    assert tiff_stream.metrics["red_seal_pages"] == [2]
+
+
+def test_live_docx_and_docling_preserve_furniture_layer_and_normalized_bbox() -> None:
+    """验证真实 DOCX/Docling 页眉页脚以 ContentLayer.FURNITURE 落入 UnifiedDOM，且 PDF/Docling 非默认 BBox 端到端保留至 ChunkRecord。"""
+    handlers = build_ingest_handlers(
+        doc_title="stage10-live-e2e",
+        tenant_id="tenant-s10",
+        kb_id="kb-s10",
+        doc_uid="doc-s10-bbox",
+        doc_version=1,
+        build_uid="build-s10-bbox",
+    )
+
+    # 1) 真实 DOCX 经 office.decode -> dom.assemble -> chunk.hybrid：页眉页脚进入 ContentLayer.FURNITURE 且不污染正文切块
+    docx_bytes = _build_real_docx_bytes()
+    docx_src = _make_source_ref(
+        "spec.docx",
+        docx_bytes,
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    )
+    docx_stream = handlers["office.decode@1.0.0"](docx_src, {}, {})
+    assert any("ENTERPRISE HEADER FURNITURE" in blk.text for blk in docx_stream.pages[0].furniture_blocks)
+
+    docx_dom = asyncio.run(handlers["dom.assemble@1.0.0"](docx_stream, {}, {}))
+    all_docx_nodes = _collect_all_dom_nodes(docx_dom.root_nodes)
+    furn_nodes = [node for node in all_docx_nodes if node.layer == ContentLayer.FURNITURE]
+    assert any("ENTERPRISE HEADER FURNITURE" in node.text for node in furn_nodes)
+    assert any("CONFIDENTIAL FOOTER FURNITURE" in node.text for node in furn_nodes)
+
+    docx_chunks = asyncio.run(handlers["chunk.hybrid@1.0.0"](docx_dom, {}, {}))
+    assert docx_chunks
+    assert all("ENTERPRISE HEADER FURNITURE" not in chunk.chunk_text for chunk in docx_chunks)
+    assert all("CONFIDENTIAL FOOTER FURNITURE" not in chunk.chunk_text for chunk in docx_chunks)
+
+    # 2) 带真实坐标的 DoclingDocument（DOCX/页眉/正文）经 adapt_docling_document_to_unit_stream -> dom.assemble -> chunk.hybrid 保留 BBox 与 FURNITURE
+    docling_doc = DoclingDocument(name="layout.docx")
+    docling_doc.add_page(page_no=1, size=Size(width=595.0, height=842.0))
+    docling_doc.add_text(
+        label=DocItemLabel.PAGE_HEADER,
+        text="DOCLING RUNNING HEADER",
+        prov=ProvenanceItem(
+            page_no=1,
+            bbox=BoundingBox(l=60.0, t=20.0, r=420.0, b=48.0, coord_origin=CoordOrigin.TOPLEFT),
+            charspan=(0, 22),
+        ),
+    )
+    docling_doc.add_text(
+        label=DocItemLabel.TEXT,
+        text="Docling positioned paragraph body text.",
+        prov=ProvenanceItem(
+            page_no=1,
+            bbox=BoundingBox(l=72.0, t=120.0, r=500.0, b=180.0, coord_origin=CoordOrigin.TOPLEFT),
+            charspan=(0, 39),
+        ),
+    )
+    docling_stream = adapt_docling_document_to_unit_stream(docling_doc, source=docx_src, doc_format=DocumentFormat.DOCX)
+    assert len(docling_stream.pages[0].furniture_blocks) == 1
+    docling_dom = asyncio.run(handlers["dom.assemble@1.0.0"](docling_stream, {}, {}))
+    docling_nodes = _collect_all_dom_nodes(docling_dom.root_nodes)
+    docling_furn = [n for n in docling_nodes if n.layer == ContentLayer.FURNITURE]
+    assert len(docling_furn) == 1
+    assert docling_furn[0].bbox != [0, 0, 1000, 1000]
+    assert all(0 <= c <= 1000 for c in docling_furn[0].bbox)
+    docling_body = [n for n in docling_nodes if n.layer == ContentLayer.BODY and "Docling positioned paragraph" in n.text]
+    assert len(docling_body) == 1
+    assert docling_body[0].bbox != [0, 0, 1000, 1000]
+    docling_chunks = asyncio.run(handlers["chunk.hybrid@1.0.0"](docling_dom, {}, {}))
+    assert docling_chunks
+    assert docling_chunks[0].prov_boxes[0]["bbox"] == docling_body[0].bbox
+    assert docling_chunks[0].prov_boxes[0]["bbox"] != [0, 0, 1000, 1000]
+
+    # 3) 真实 PPTX（Docling 原生坐标）经 office.decode -> dom.assemble -> chunk.hybrid 保留非默认 [0, 1000] BBox
+    pptx_bytes = _build_real_pptx_bytes()
+    pptx_src = _make_source_ref(
+        "deck.pptx",
+        pptx_bytes,
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    )
+    pptx_stream = handlers["office.decode@1.0.0"](pptx_src, {}, {})
+    pptx_dom = asyncio.run(handlers["dom.assemble@1.0.0"](pptx_stream, {}, {}))
+    pptx_nodes = [n for n in _collect_all_dom_nodes(pptx_dom.root_nodes) if n.layer == ContentLayer.BODY]
+    assert any(n.bbox != [0, 0, 1000, 1000] and all(0 <= c <= 1000 for c in n.bbox) for n in pptx_nodes)
+    pptx_chunks = asyncio.run(handlers["chunk.hybrid@1.0.0"](pptx_dom, {}, {}))
+    assert pptx_chunks
+    assert any(box["bbox"] != [0, 0, 1000, 1000] and all(0 <= c <= 1000 for c in box["bbox"]) for chunk in pptx_chunks for box in chunk.prov_boxes)
+
+    # 4) 真实 PDF（pypdfium2 原生坐标）经 pdf.decode -> dom.assemble -> chunk.hybrid 保留非默认 [0, 1000] BBox
+    pdf_bytes = _build_real_pdf_bytes(["Live PyPDFium2 BBox Verification Paragraph"])
+    pdf_src = _make_source_ref("bbox_live.pdf", pdf_bytes, "application/pdf")
+    pdf_stream = handlers["pdf.decode@1.0.0"](pdf_src, {}, {})
+    pdf_dom = asyncio.run(handlers["dom.assemble@1.0.0"](pdf_stream, {}, {}))
+    pdf_body_nodes = [n for n in _collect_all_dom_nodes(pdf_dom.root_nodes) if n.layer == ContentLayer.BODY and "PyPDFium2" in n.text]
+    assert pdf_body_nodes
+    assert pdf_body_nodes[0].bbox != [0, 0, 1000, 1000]
+    assert all(0 <= c <= 1000 for c in pdf_body_nodes[0].bbox)
+    pdf_chunks = asyncio.run(handlers["chunk.hybrid@1.0.0"](pdf_dom, {}, {}))
+    assert pdf_chunks
+    assert pdf_chunks[0].prov_boxes[0]["bbox"] == pdf_body_nodes[0].bbox
+    assert pdf_chunks[0].prov_boxes[0]["bbox"] != [0, 0, 1000, 1000]

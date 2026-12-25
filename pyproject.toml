@@ -277,6 +277,7 @@ source_modules = [
     "app.core.response",
     "app.core.exception_handlers",
     "app.core.middleware",
+    "app.core.telemetry",
 ]
 forbidden_modules = [
     "app.api",

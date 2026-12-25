@@ -4,16 +4,19 @@
 # @File    : executor.py
 """基于 Haystack 2.x AsyncPipeline 与 OpenTelemetry 追踪的异步流水线并发执行器。"""
 
+import os
 from collections.abc import Callable
 from typing import Any
 
-from haystack.core.errors import PipelineRuntimeError
+# 在导入 Haystack 运行时前默认关闭外部 PostHog 遥测上报，确保离线内网环境零外网请求。
+os.environ.setdefault("HAYSTACK_TELEMETRY_ENABLED", "False")
 
 from app.core.telemetry import SpanKind, Status, StatusCode, start_span
 from app.pipelines.compiler import CompiledPipeline
 from app.pipelines.contracts import PipelineStageTrace
 from app.pipelines.haystack_runtime import (
     PIPELINE_INPUT_NODE_ID,
+    PipelineRuntimeError,
     build_haystack_async_pipeline,
     collect_topological_traces,
     unwrap_haystack_runtime_error,

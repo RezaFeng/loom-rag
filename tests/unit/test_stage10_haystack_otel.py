@@ -5,6 +5,9 @@
 """Stage 10 Slice 1 单元测试：Haystack 2.x 真实流水线运行时与 OpenTelemetry 进程内链路追踪。"""
 
 import asyncio
+import os
+import subprocess
+import sys
 import threading
 import time
 from collections.abc import Iterator
@@ -543,3 +546,62 @@ def test_adr_0001_haystack_v2_runtime_supersedes_native_dag_adr() -> None:
     assert "fail-closed" in content.lower()
     assert "compiled_digest" in content
     assert "import-linter" in content
+
+
+def test_fresh_subprocess_import_app_main_and_execute_pipeline_zero_posthog_calls() -> None:
+    """验证全新子进程在未预置环境变量下导入 app.main 并运行 execute_pipeline 时零次调用 posthog.capture。"""
+    script = """
+import asyncio
+import posthog
+
+capture_calls = []
+
+def _spy_capture(*args, **kwargs):
+    capture_calls.append((args, kwargs))
+
+posthog.capture = _spy_capture
+
+import app.main  # noqa: F401
+import haystack.telemetry._telemetry as hs_tel
+from app.components.builtin import ensure_builtin_operators_registered
+from app.pipelines.compiler import compile_pipeline
+from app.pipelines.executor import execute_pipeline
+
+assert hs_tel.telemetry is None, f"expected Haystack telemetry disabled, got {hs_tel.telemetry!r}"
+
+registry = ensure_builtin_operators_registered()
+compiled = compile_pipeline(
+    {
+        "kind": "retrieve",
+        "name": "offline-telemetry-guard",
+        "version": 1,
+        "input": "query/v1",
+        "nodes": [
+            {"id": "plan", "op": "query.analyze@1.0.0", "from": "input"},
+            {"id": "lexical", "op": "recall.bm25@1.0.0", "from": "plan"},
+        ],
+        "output": "lexical",
+    },
+    registry=registry,
+)
+handlers = {
+    "query.analyze@1.0.0": lambda q, params, ctx: f"plan:{q}",
+    "recall.bm25@1.0.0": lambda p, params, ctx: [f"hit:{p}"],
+}
+output, traces = asyncio.run(execute_pipeline(compiled, "offline-query", handlers))
+assert output == ["hit:plan:offline-query"]
+assert len(traces) == 2
+assert len(capture_calls) == 0, f"unexpected posthog.capture calls: {capture_calls!r}"
+"""
+    env = dict(os.environ)
+    env.pop("HAYSTACK_TELEMETRY_ENABLED", None)
+    completed = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", script],
+        cwd=str(REPO_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    assert completed.returncode == 0, f"subprocess failed:\nSTDOUT:\n{completed.stdout}\nSTDERR:\n{completed.stderr}"

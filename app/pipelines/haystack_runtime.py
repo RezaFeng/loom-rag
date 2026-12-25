@@ -16,8 +16,12 @@ from weakref import WeakKeyDictionary
 # 在导入 Haystack 前默认关闭外部遥测上报，确保离线内网环境零外网请求。
 os.environ.setdefault("HAYSTACK_TELEMETRY_ENABLED", "False")
 
+import haystack.telemetry._telemetry as _hs_tel
 from haystack import AsyncPipeline, Document, Pipeline, component
 from haystack.core.errors import PipelineRuntimeError
+
+if os.environ.get("HAYSTACK_TELEMETRY_ENABLED", "False").strip().lower() not in {"1", "true", "yes"}:
+    _hs_tel.telemetry = None
 
 from app.core.custom_exception import CustomException
 from app.core.telemetry import SpanKind, Status, StatusCode, start_span

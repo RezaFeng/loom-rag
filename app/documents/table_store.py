@@ -1240,6 +1240,12 @@ def validate_readonly_duckdb_sql(
                 detail=f"安全门禁已拦截禁止的 SQL 语句或表达式节点: {type(node).__name__}",
                 custom_code=40047,
             )
+        if isinstance(node, exp.Star) and not isinstance(node.parent, exp.Count):
+            raise CustomException(
+                status_code=400,
+                detail="安全门禁禁止使用通配符 SELECT *，请显式指定授权列名",
+                custom_code=40047,
+            )
         if isinstance(node, exp.Anonymous):
             fn_name = (node.name or node.sql_name() or "anonymous").lower()
             raise CustomException(

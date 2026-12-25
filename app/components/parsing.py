@@ -24,12 +24,12 @@ from app.documents.decoders import (
     DecodedDocument,
     DecodedPage,
     DocumentFormat,
-    count_tiff_pages,
     decode_csv,
     decode_doc,
     decode_document,
     decode_docx,
     decode_html,
+    decode_image,
     decode_ofd,
     decode_pdf,
     decode_ppt,
@@ -783,8 +783,11 @@ def _decoded_to_unit_stream(
             blocks=list(page.blocks),
             invisible_blocks=list(page.invisible_blocks),
             notes_blocks=list(page.notes_blocks),
+            furniture_blocks=list(page.furniture_blocks),
             is_scan_page=page.is_scan_page,
             has_red_seal=page.has_red_seal,
+            skew_angle=page.skew_angle,
+            needs_deskew=page.needs_deskew,
             visible_char_count=page.visible_char_count,
             image_bytes=page.image_bytes,
             image_mime_type=page.image_mime_type,
@@ -888,7 +891,8 @@ def _decode_image_to_stream(
         )
     _validate_image_magic(source.raw_bytes, doc_format)
 
-    page_count = count_tiff_pages(source.raw_bytes) if doc_format == DocumentFormat.TIFF else 1
+    decoded = decode_image(source.raw_bytes, doc_format, filename=source.filename)
+    page_count = len(decoded.pages)
     if max_pages is not None and page_count > max_pages:
         raise CustomException(
             status_code=413,
@@ -900,16 +904,21 @@ def _decode_image_to_stream(
     # 单帧图像直接携带原始字节；多页 TIFF 保持 image_bytes=None，视觉阶段透传原始字节并由 page_no 隔离缓存键。
     pages = [
         UnitPage(
-            page_no=idx,
+            page_no=decoded_page.page_no,
             raw_text="",
             blocks=[],
             is_scan_page=True,
+            has_red_seal=decoded_page.has_red_seal,
+            skew_angle=decoded_page.skew_angle,
+            needs_deskew=decoded_page.needs_deskew,
             visible_char_count=0,
             image_bytes=source.raw_bytes if page_count == 1 else None,
             image_mime_type=img_mime,
         )
-        for idx in range(1, page_count + 1)
+        for decoded_page in decoded.pages
     ]
+    red_seal_pages = [page.page_no for page in pages if page.has_red_seal]
+    deskew_pages = [{"page_no": page.page_no, "skew_angle": page.skew_angle} for page in pages if page.needs_deskew]
     return UnitStream(
         source=source,
         input_family="image",
@@ -922,12 +931,16 @@ def _decode_image_to_stream(
         probed=False,
         vision_resolved=False,
         window_plans=[],
-        warnings=[],
+        warnings=list(decoded.warnings),
         metrics={
             "input_bytes": len(source.raw_bytes),
             "page_count": page_count,
             "media_count": page_count,
             "doc_format": doc_format.value,
+            "red_seal_pages": red_seal_pages,
+            "deskew_pages": deskew_pages,
+            "page_skew_angles": {page.page_no: page.skew_angle for page in pages},
+            "needs_deskew": bool(deskew_pages),
         },
     )
 
@@ -1013,6 +1026,7 @@ def _apply_sheet_row_budget(
                         layer=block.layer,
                         table_rows=kept_rows,
                         title=block.title,
+                        bbox=list(block.bbox) if block.bbox is not None else None,
                     ),
                 )
                 page_text_parts.append(table_text)
@@ -1042,12 +1056,17 @@ def _apply_sheet_row_budget(
                     blocks=new_blocks,
                     invisible_blocks=list(page.invisible_blocks),
                     notes_blocks=list(page.notes_blocks),
+                    furniture_blocks=list(page.furniture_blocks),
                     raw_text=new_raw_text,
                     is_scan_page=page.is_scan_page,
                     has_red_seal=page.has_red_seal,
                     visible_char_count=len(_WHITESPACE_PATTERN.sub("", new_raw_text)),
                     image_bytes=page.image_bytes,
                     image_mime_type=page.image_mime_type,
+                    skew_angle=page.skew_angle,
+                    needs_deskew=page.needs_deskew,
+                    vector_path_count=page.vector_path_count,
+                    vector_oom_guard_triggered=page.vector_oom_guard_triggered,
                 ),
             )
         else:
@@ -1215,12 +1234,15 @@ def _unit_page_to_decoded_page(page: UnitPage) -> DecodedPage:
         blocks=[block for block in page.blocks if isinstance(block, DecodedBlock)],
         invisible_blocks=[block for block in page.invisible_blocks if isinstance(block, DecodedBlock)],
         notes_blocks=[block for block in page.notes_blocks if isinstance(block, DecodedBlock)],
+        furniture_blocks=[block for block in page.furniture_blocks if isinstance(block, DecodedBlock)],
         raw_text=page.raw_text,
         is_scan_page=page.is_scan_page,
         has_red_seal=page.has_red_seal,
         visible_char_count=page.visible_char_count,
         image_bytes=page.image_bytes,
         image_mime_type=page.image_mime_type,
+        skew_angle=page.skew_angle,
+        needs_deskew=page.needs_deskew,
     )
 
 

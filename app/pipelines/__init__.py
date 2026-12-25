@@ -4,6 +4,11 @@
 # @File    : __init__.py
 """流水线注册表、模板编译与执行编排包。"""
 
+import os
+
+# 在任何子模块导入 Haystack 前默认关闭外部 PostHog 遥测上报，保障离线零外网请求。
+os.environ.setdefault("HAYSTACK_TELEMETRY_ENABLED", "False")
+
 from app.pipelines.compiler import CompiledNode, CompiledPipeline, compile_pipeline
 from app.pipelines.contracts import (
     ChunkRecord,

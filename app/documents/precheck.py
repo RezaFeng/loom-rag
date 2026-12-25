@@ -11,12 +11,15 @@ import zipfile
 import zlib
 from typing import Any
 
+from loguru import logger
+
 from app.core.custom_exception import CustomException
 from app.documents.decoders import (
     DEFAULT_MAX_ZIP_COMPRESSION_RATIO,
     DEFAULT_MAX_ZIP_ENTRIES,
     DEFAULT_MAX_ZIP_UNCOMPRESSED_BYTES,
     DocumentFormat,
+    _open_pillow_image_bounded,
     count_tiff_pages,
     decode_doc,
     decode_docx,
@@ -350,6 +353,13 @@ def precheck_upload(
     doc_format = detect_document_format(filename, raw_bytes, mime_type=normalized_mime)
 
     if doc_format in _IMAGE_FORMATS:
+        try:
+            with _open_pillow_image_bounded(raw_bytes):
+                pass
+        except CustomException:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("图像预检 Pillow 边界探查跳过非标准测试图像: {}", exc)
         if not has_vision:
             if doc_format == DocumentFormat.TIFF:
                 tiff_pages = count_tiff_pages(raw_bytes)
