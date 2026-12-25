@@ -1,5 +1,4 @@
 import { type ReactNode } from 'react';
-import { motion } from 'motion/react';
 import {
   Activity,
   ChevronRight,
@@ -11,7 +10,6 @@ import {
   Plug,
   Search,
 } from 'lucide-react';
-import { transition, useShouldReduceMotion, useTempoTransition } from '@animate-ui/react/utils/motion';
 import { AppTooltip } from '@/components/ui/controls';
 import { AppBadge } from '@/components/ui/badge';
 import type { NavSection, RuntimeStatus } from '@/types/console';
@@ -56,22 +54,16 @@ export function AppShell({
   runtimeStatus,
   children,
 }: AppShellProps) {
-  const reduceMotion = useShouldReduceMotion();
-  const collapseTransition = useTempoTransition(transition.collapse);
-  const labelTransition = useTempoTransition(transition.collapseLabel);
-
   return (
     <div className="h-screen w-screen overflow-hidden flex bg-page-bg text-nw-ink">
       <a href="#main-content" className="visually-hidden">
         跳转到主内容区
       </a>
 
-      <motion.aside
+      <aside
         aria-label="主导航侧栏"
-        initial={false}
-        animate={{ width: sidebarExpanded ? 200 : 48 }}
-        transition={reduceMotion ? { duration: 0.01 } : collapseTransition}
-        className="h-full shrink-0 bg-rail-bg border-r border-nw-line flex flex-col justify-between py-3 z-20 overflow-x-clip"
+        style={{ width: sidebarExpanded ? 200 : 48 }}
+        className="h-full shrink-0 bg-rail-bg border-r border-nw-line flex flex-col justify-between py-3 z-20 overflow-x-clip transition-[width] duration-200 ease-out"
       >
         <div className={cn('flex flex-col gap-4', sidebarExpanded ? 'px-2.5' : 'items-center')}>
           <div className={cn('flex items-center gap-2.5 h-8', sidebarExpanded ? 'px-1.5' : 'justify-center')}>
@@ -87,14 +79,9 @@ export function AppShell({
               </svg>
             </button>
             {sidebarExpanded && (
-              <motion.span
-                initial={false}
-                animate={{ opacity: 1 }}
-                transition={labelTransition}
-                className="text-[14px] font-semibold text-nw-ink whitespace-nowrap truncate"
-              >
+              <span className="text-[14px] font-semibold text-nw-ink whitespace-nowrap truncate">
                 企业知识库
-              </motion.span>
+              </span>
             )}
           </div>
 
@@ -119,14 +106,9 @@ export function AppShell({
                 >
                   <Icon className="w-4 h-4 shrink-0" strokeWidth={1.75} />
                   {sidebarExpanded && (
-                    <motion.span
-                      initial={false}
-                      animate={{ opacity: 1 }}
-                      transition={labelTransition}
-                      className="truncate"
-                    >
+                    <span className="truncate">
                       {item.label}
-                    </motion.span>
+                    </span>
                   )}
                 </button>
               );
@@ -174,7 +156,7 @@ export function AppShell({
             {sidebarExpanded && <span className="text-[13px] font-medium text-nw-ink truncate">管理员</span>}
           </div>
         </div>
-      </motion.aside>
+      </aside>
 
       <div className="flex-1 min-w-0 h-full flex flex-col overflow-hidden">
         <header className="h-[52px] shrink-0 bg-canvas border-b border-nw-line px-5 flex items-center justify-between gap-4 z-20">

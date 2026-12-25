@@ -1,12 +1,10 @@
-import type { InputHTMLAttributes, ReactNode } from 'react';
-import { Select } from '@animate-ui/react/primitives/base-ui/select';
-import { Switch } from '@animate-ui/react/primitives/base-ui/switch';
-import { Checkbox } from '@animate-ui/react/primitives/base-ui/checkbox';
-import { Progress } from '@animate-ui/react/primitives/base-ui/progress';
-import { Tooltip } from '@animate-ui/react/primitives/base-ui/tooltip';
-import { Tabs } from '@animate-ui/react/primitives/base-ui/tabs';
-import { CopyButton, CopyButtonIcon } from '@animate-ui/react/primitives/buttons/copy';
-import { scale, spring, transition, useTempoTransition } from '@animate-ui/react/utils/motion';
+import { useEffect, useRef, useState, type InputHTMLAttributes, type ReactNode } from 'react';
+import { Select } from '@base-ui/react/select';
+import { Switch } from '@base-ui/react/switch';
+import { Checkbox } from '@base-ui/react/checkbox';
+import { Progress } from '@base-ui/react/progress';
+import { Tooltip } from '@base-ui/react/tooltip';
+import { Tabs } from '@base-ui/react/tabs';
 import { Check, ChevronsUpDown, Copy, Search, X } from 'lucide-react';
 import { cn } from '@/lib/utils';
 
@@ -92,7 +90,6 @@ export function AppSelect({
   className,
   ariaLabel,
 }: AppSelectProps) {
-  const menuTransition = useTempoTransition(transition.menu);
   const selectedLabel = options.find((opt) => opt.value === value)?.label ?? placeholder;
 
   return (
@@ -119,9 +116,8 @@ export function AppSelect({
       <Select.Portal>
         <Select.Positioner sideOffset={4} className="z-30">
           <Select.Popup
-            transition={menuTransition}
             style={{ transformOrigin: 'var(--transform-origin)' }}
-            className="min-w-[var(--anchor-width)] max-h-[260px] overflow-y-auto scrollbar-thin bg-canvas border border-border-control rounded-[8px] shadow-[0_8px_24px_rgba(16,31,69,0.1)] p-1"
+            className="min-w-[var(--anchor-width)] max-h-[260px] overflow-y-auto scrollbar-thin bg-canvas border border-border-control rounded-[8px] shadow-[0_8px_24px_rgba(16,31,69,0.1)] p-1 transition-[opacity,transform] duration-150 data-[starting-style]:opacity-0 data-[starting-style]:scale-95"
           >
             {options.map((opt) => (
               <Select.Item
@@ -150,7 +146,6 @@ export interface AppSwitchProps {
 }
 
 export function AppSwitch({ checked, onCheckedChange, disabled, ariaLabel }: AppSwitchProps) {
-  const thumbTransition = useTempoTransition(spring.thumb);
   return (
     <Switch.Root
       checked={checked}
@@ -158,15 +153,14 @@ export function AppSwitch({ checked, onCheckedChange, disabled, ariaLabel }: App
       disabled={disabled}
       aria-label={ariaLabel}
       className={cn(
-        'relative inline-flex h-[22px] w-[38px] shrink-0 items-center rounded-full p-[2px] transition-colors disabled:opacity-50',
+        'relative inline-flex h-[22px] w-[38px] shrink-0 items-center rounded-full p-[2px] transition-colors duration-150 disabled:opacity-50',
         checked ? 'bg-nw-accent' : 'bg-switch-off-bg',
       )}
     >
       <Switch.Thumb
-        transition={thumbTransition}
         className={cn(
-          'block h-[18px] w-[18px] rounded-full bg-canvas shadow-[0_1px_2px_rgba(16,31,69,0.18)]',
-          checked && 'ml-auto',
+          'block h-[18px] w-[18px] rounded-full bg-canvas shadow-[0_1px_2px_rgba(16,31,69,0.18)] transition-transform duration-150',
+          checked ? 'translate-x-4' : 'translate-x-0',
         )}
       />
     </Switch.Root>
@@ -212,7 +206,6 @@ export function AppProgress({
   ariaLabel?: string;
 }) {
   const clamped = Math.max(0, Math.min(100, value));
-  const progressTransition = useTempoTransition(spring.progress);
   return (
     <Progress.Root
       value={clamped}
@@ -222,9 +215,8 @@ export function AppProgress({
     >
       <Progress.Track className="h-1 w-full rounded-full bg-surface-readonly overflow-hidden">
         <Progress.Indicator
-          transition={progressTransition}
           style={{ width: `${clamped}%` }}
-          className={cn('h-full rounded-full bg-nw-accent', indicatorClassName)}
+          className={cn('h-full rounded-full bg-nw-accent transition-[width] duration-200 ease-out', indicatorClassName)}
         />
       </Progress.Track>
     </Progress.Root>
@@ -250,22 +242,38 @@ export function AppTooltip({ content, children }: { content: string; children: R
 }
 
 export function AppCopyButton({ content, label = '复制' }: { content: string; label?: string }) {
-  const swapTransition = useTempoTransition(transition.swap);
+  const [copied, setCopied] = useState(false);
+  const timerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+    };
+  }, []);
+
+  const handleCopy = () => {
+    if (typeof navigator !== 'undefined' && navigator.clipboard) {
+      void navigator.clipboard.writeText(content).catch(() => {});
+    }
+    setCopied(true);
+    if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+    timerRef.current = window.setTimeout(() => setCopied(false), 1500);
+  };
+
   return (
-    <CopyButton
-      content={content}
-      hoverScale={1}
-      tapScale={scale.press}
+    <button
+      type="button"
+      onClick={handleCopy}
       aria-label={label}
-      className="inline-flex items-center gap-1.5 h-7 px-2.5 rounded-[6px] border border-border-control bg-canvas text-[12px] text-nw-body font-medium [@media(hover:hover)_and_(pointer:fine)]:hover:bg-surface-subtle [@media(hover:hover)_and_(pointer:fine)]:hover:border-border-control-hover transition-colors"
+      className="inline-flex items-center gap-1.5 h-7 px-2.5 rounded-[6px] border border-border-control bg-canvas text-[12px] text-nw-body font-medium [@media(hover:hover)_and_(pointer:fine)]:hover:bg-surface-subtle [@media(hover:hover)_and_(pointer:fine)]:hover:border-border-control-hover active:scale-[0.98] transition-[color,background-color,border-color,transform] duration-100"
     >
-      <CopyButtonIcon
-        transition={swapTransition}
-        icon={<Copy className="w-3 h-3" strokeWidth={1.75} />}
-        copiedIcon={<Check className="w-3 h-3 text-semantic-success-ink" strokeWidth={2} />}
-      />
-      <span>{label}</span>
-    </CopyButton>
+      {copied ? (
+        <Check className="w-3 h-3 text-semantic-success-ink" strokeWidth={2} />
+      ) : (
+        <Copy className="w-3 h-3" strokeWidth={1.75} />
+      )}
+      <span>{copied ? '已复制' : label}</span>
+    </button>
   );
 }
 
@@ -285,7 +293,6 @@ export function UnderlineTabs({
   items: TabItemDef[];
   className?: string;
 }) {
-  const selectionTransition = useTempoTransition(spring.selection);
   return (
     <Tabs.Root
       value={value}
@@ -294,7 +301,6 @@ export function UnderlineTabs({
       }}
     >
       <Tabs.List
-        transition={selectionTransition}
         className={cn(
           'relative flex items-center gap-6 h-[42px] px-5 bg-canvas border-b border-nw-line',
           className,
@@ -304,14 +310,11 @@ export function UnderlineTabs({
           <Tabs.Tab
             key={item.value}
             value={item.value}
-            className="relative h-full inline-flex items-center text-[13px] font-medium text-nw-muted data-[active]:text-nw-accent data-[active]:font-semibold [@media(hover:hover)_and_(pointer:fine)]:hover:text-nw-ink whitespace-nowrap shrink-0 transition-colors"
+            className="relative h-full inline-flex items-center text-[13px] font-medium text-nw-muted data-[active]:text-nw-accent data-[active]:font-semibold data-[active]:after:content-[''] data-[active]:after:absolute data-[active]:after:inset-x-0 data-[active]:after:bottom-0 data-[active]:after:h-[2px] data-[active]:after:bg-nw-accent data-[active]:after:rounded-t-[2px] [@media(hover:hover)_and_(pointer:fine)]:hover:text-nw-ink whitespace-nowrap shrink-0 transition-colors"
           >
             {item.label}
           </Tabs.Tab>
         ))}
-        <Tabs.Indicator
-          className="absolute bottom-0 h-[2px] bg-nw-accent rounded-t-[2px]"
-        />
       </Tabs.List>
     </Tabs.Root>
   );

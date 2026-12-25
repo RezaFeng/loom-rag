@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Collapsible } from '@animate-ui/react/primitives/base-ui/collapsible';
+import { Collapsible } from '@base-ui/react/collapsible';
 import {
   ChevronDown,
   FileSearch,

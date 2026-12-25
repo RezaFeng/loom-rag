@@ -1,6 +1,5 @@
-import { useEffect, useRef, useState } from 'react';
-import { useVirtualizer } from '@tanstack/react-virtual';
-import { Collapsible } from '@animate-ui/react/primitives/base-ui/collapsible';
+import { useEffect, useState } from 'react';
+import { Collapsible } from '@base-ui/react/collapsible';
 import {
   ChevronLeft,
   ChevronRight,
@@ -80,10 +79,14 @@ export function DocumentCompareView({ doc, kbId, isLiveMode }: DocumentCompareVi
         ],
   );
   const [domWarnings, setDomWarnings] = useState<Array<Record<string, unknown>>>([]);
-  const [previewObjectUrl, setPreviewObjectUrl] = useState<string | null>(null);
-  const [previewFailed, setPreviewFailed] = useState(false);
-
-  const listParentRef = useRef<HTMLDivElement>(null);
+  const [previewState, setPreviewState] = useState<{ key: string; url: string | null; failed: boolean }>({
+    key: '',
+    url: null,
+    failed: false,
+  });
+  const activePreviewKey = `${kbId}:${doc.docUid}:${pageNo}`;
+  const previewObjectUrl = previewState.key === activePreviewKey ? previewState.url : null;
+  const previewFailed = previewState.key === activePreviewKey ? previewState.failed : false;
 
   useEffect(() => {
     let active = true;
@@ -134,18 +137,16 @@ export function DocumentCompareView({ doc, kbId, isLiveMode }: DocumentCompareVi
   useEffect(() => {
     const controller = new AbortController();
     let createdUrl: string | null = null;
-    setPreviewObjectUrl(null);
-    setPreviewFailed(false);
+    const reqKey = `${kbId}:${doc.docUid}:${pageNo}`;
 
     fetchPagePreviewObjectUrl(kbId, doc.docUid, pageNo, controller.signal)
       .then((objectUrl) => {
         createdUrl = objectUrl;
-        setPreviewObjectUrl(objectUrl);
+        setPreviewState({ key: reqKey, url: objectUrl, failed: false });
       })
       .catch(() => {
         if (!controller.signal.aborted) {
-          setPreviewObjectUrl(null);
-          setPreviewFailed(true);
+          setPreviewState({ key: reqKey, url: null, failed: true });
         }
       });
 
@@ -159,13 +160,6 @@ export function DocumentCompareView({ doc, kbId, isLiveMode }: DocumentCompareVi
     if (!search.trim()) return true;
     const q = search.trim().toLowerCase();
     return c.chunkText.toLowerCase().includes(q) || c.headingPath.toLowerCase().includes(q);
-  });
-
-  const rowVirtualizer = useVirtualizer({
-    count: filteredChunks.length,
-    getScrollElement: () => listParentRef.current,
-    estimateSize: () => 176,
-    overscan: 4,
   });
 
   const runTableQuery = async (tableUid: string) => {
@@ -362,88 +356,81 @@ export function DocumentCompareView({ doc, kbId, isLiveMode }: DocumentCompareVi
         </div>
 
         {rightTab === 'chunks' && (
-          <div ref={listParentRef} role="tabpanel" className="flex-1 overflow-y-auto scrollbar-thin p-4">
+          <div role="tabpanel" className="flex-1 overflow-y-auto scrollbar-thin p-4">
             {filteredChunks.length === 0 ? (
               <div className="py-16 text-center text-[13px] text-nw-muted">暂无匹配的解析切片。</div>
             ) : (
-              <div style={{ height: `${rowVirtualizer.getTotalSize()}px`, position: 'relative' }}>
-                {rowVirtualizer.getVirtualItems().map((vRow) => {
-                  const chunk = filteredChunks[vRow.index];
+              <div className="flex flex-col gap-3">
+                {filteredChunks.map((chunk) => {
                   const selected = chunk.chunkUid === selectedChunkUid;
                   return (
-                    <div
+                    <article
                       key={chunk.chunkUid}
-                      data-index={vRow.index}
-                      ref={rowVirtualizer.measureElement}
-                      style={{ position: 'absolute', top: 0, left: 0, width: '100%', transform: `translateY(${vRow.start}px)` }}
-                      className="pb-3"
-                    >
-                      <article
-                        role="button"
-                        tabIndex={0}
-                        aria-pressed={selected}
-                        onClick={() => {
+                      role="button"
+                      tabIndex={0}
+                      aria-pressed={selected}
+                      style={{ contentVisibility: 'auto', containIntrinsicSize: '0 168px' }}
+                      onClick={() => {
+                        setSelectedChunkUid(chunk.chunkUid);
+                        setPageNo(chunk.pageStart);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
                           setSelectedChunkUid(chunk.chunkUid);
                           setPageNo(chunk.pageStart);
-                        }}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter' || e.key === ' ') {
-                            e.preventDefault();
-                            setSelectedChunkUid(chunk.chunkUid);
-                            setPageNo(chunk.pageStart);
-                          }
-                        }}
-                        className={cn(
-                          'rounded-[10px] border p-4 cursor-pointer transition-colors flex flex-col gap-2',
-                          selected ? 'border-nw-accent bg-surface-hover ring-1 ring-nw-accent/20' : 'border-nw-line bg-canvas [@media(hover:hover)_and_(pointer:fine)]:hover:border-border-control-hover',
-                        )}
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <div className="flex items-center gap-2 min-w-0">
-                            <AppBadge tone={chunk.kind === 'seal_note' ? 'danger' : chunk.kind === 'table' ? 'info' : 'neutral'}>
-                              #{String(chunk.chunkIndex + 1).padStart(2, '0')}
-                            </AppBadge>
-                            <span className="text-[12px] font-semibold text-nw-ink truncate">{chunk.headingPath}</span>
-                          </div>
-                          <span className="text-[11px] text-nw-muted whitespace-nowrap tabular-nums">
-                            第 {chunk.pageStart} 页 {chunk.tokenCount} 字
-                          </span>
+                        }
+                      }}
+                      className={cn(
+                        'rounded-[10px] border p-4 cursor-pointer transition-colors flex flex-col gap-2',
+                        selected ? 'border-nw-accent bg-surface-hover ring-1 ring-nw-accent/20' : 'border-nw-line bg-canvas [@media(hover:hover)_and_(pointer:fine)]:hover:border-border-control-hover',
+                      )}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <AppBadge tone={chunk.kind === 'seal_note' ? 'danger' : chunk.kind === 'table' ? 'info' : 'neutral'}>
+                            #{String(chunk.chunkIndex + 1).padStart(2, '0')}
+                          </AppBadge>
+                          <span className="text-[12px] font-semibold text-nw-ink truncate">{chunk.headingPath}</span>
                         </div>
+                        <span className="text-[11px] text-nw-muted whitespace-nowrap tabular-nums">
+                          第 {chunk.pageStart} 页 {chunk.tokenCount} 字
+                        </span>
+                      </div>
 
-                        <p className="text-[12px] text-nw-body leading-[1.6]">{chunk.chunkText}</p>
+                      <p className="text-[12px] text-nw-body leading-[1.6]">{chunk.chunkText}</p>
 
-                        {chunk.tableSummary && (
-                          <div className="rounded-[8px] border border-nw-line overflow-hidden mt-1">
-                            <table className="w-full text-[11px] border-collapse">
-                              <thead>
-                                <tr className="bg-surface-subtle border-b border-nw-line text-left text-nw-muted">
-                                  {chunk.tableSummary.headers.map((h) => (
-                                    <th key={h} className="px-2.5 py-1.5 font-medium">{h}</th>
+                      {chunk.tableSummary && (
+                        <div className="rounded-[8px] border border-nw-line overflow-hidden mt-1">
+                          <table className="w-full text-[11px] border-collapse">
+                            <thead>
+                              <tr className="bg-surface-subtle border-b border-nw-line text-left text-nw-muted">
+                                {chunk.tableSummary.headers.map((h) => (
+                                  <th key={h} className="px-2.5 py-1.5 font-medium">{h}</th>
+                                ))}
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {chunk.tableSummary.rows.map((r, i) => (
+                                <tr key={i} className="border-b border-border-row last:border-b-0">
+                                  {r.map((cell, ci) => (
+                                    <td key={ci} className="px-2.5 py-1.5 text-nw-ink">{cell}</td>
                                   ))}
                                 </tr>
-                              </thead>
-                              <tbody>
-                                {chunk.tableSummary.rows.map((r, i) => (
-                                  <tr key={i} className="border-b border-border-row last:border-b-0">
-                                    {r.map((cell, ci) => (
-                                      <td key={ci} className="px-2.5 py-1.5 text-nw-ink">{cell}</td>
-                                    ))}
-                                  </tr>
-                                ))}
-                              </tbody>
-                            </table>
-                          </div>
-                        )}
-
-                        <div className="flex flex-wrap gap-1.5 pt-0.5">
-                          {chunk.tagFacets.map((tag) => (
-                            <AppBadge key={tag} tone="neutral" dense>
-                              {tag}
-                            </AppBadge>
-                          ))}
+                              ))}
+                            </tbody>
+                          </table>
                         </div>
-                      </article>
-                    </div>
+                      )}
+
+                      <div className="flex flex-wrap gap-1.5 pt-0.5">
+                        {chunk.tagFacets.map((tag) => (
+                          <AppBadge key={tag} tone="neutral" dense>
+                            {tag}
+                          </AppBadge>
+                        ))}
+                      </div>
+                    </article>
                   );
                 })}
               </div>

@@ -204,14 +204,15 @@ export function App() {
     let active = true;
     kbApi
       .checkHealth()
-      .then((res) => {
+      .then(async (res) => {
+        if (!active) return;
+        await loadLiveGlobalData();
         if (!active) return;
         setRuntimeStatus({
           mode: 'live',
           backendHealthy: res.status !== 'unavailable',
           lastCheckedAt: new Date().toISOString(),
         });
-        void loadLiveGlobalData();
       })
       .catch(() => {
         if (!active) return;

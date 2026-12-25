@@ -1,12 +1,10 @@
-import { Button as AnimatedButton, type ButtonProps as AnimatedButtonProps } from '@animate-ui/react/primitives/buttons/button';
-import { scale, spring, useTempoTransition } from '@animate-ui/react/utils/motion';
+import type { ButtonHTMLAttributes } from 'react';
 import { cn } from '@/lib/utils';
 
 export type ButtonVariant = 'primary' | 'outline' | 'ghost' | 'danger' | 'danger-solid' | 'link';
 export type ButtonSize = 'sm' | 'md' | 'icon';
 
-export interface AppButtonProps
-  extends Omit<AnimatedButtonProps, 'hoverScale' | 'tapScale' | 'asChild'> {
+export interface AppButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
   variant?: ButtonVariant;
   size?: ButtonSize;
   asChild?: false;
@@ -38,18 +36,16 @@ export function AppButton({
   variant = 'outline',
   size = 'sm',
   type = 'button',
+  asChild: _asChild,
   ...props
 }: AppButtonProps) {
-  const pressTransition = useTempoTransition(spring.press);
-
+  void _asChild;
   return (
-    <AnimatedButton
+    <button
       type={type}
-      hoverScale={1}
-      tapScale={variant === 'link' ? 1 : scale.press}
-      transition={pressTransition}
       className={cn(
-        'inline-flex items-center justify-center whitespace-nowrap shrink-0 select-none transition-[color,background-color,border-color]',
+        'inline-flex items-center justify-center whitespace-nowrap shrink-0 select-none transition-[color,background-color,border-color,transform] duration-100',
+        variant !== 'link' && 'active:scale-[0.98] disabled:active:scale-100',
         variant === 'link' ? 'rounded-[4px] text-[13px]' : sizeClasses[size],
         variantClasses[variant],
         className,

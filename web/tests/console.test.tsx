@@ -2,26 +2,20 @@ import { describe, expect, it, vi } from 'vitest';
 import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { AnimateUIProvider } from '@animate-ui/react/provider';
-import { ReducedMotionConfig } from '@animate-ui/react/utils/motion';
-import { Tooltip } from '@animate-ui/react/primitives/base-ui/tooltip';
+import { Tooltip } from '@base-ui/react/tooltip';
 import { AppToastProvider } from '@/components/ui/toast';
 import { App } from '@/App';
 
 function renderConsole() {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
-    <AnimateUIProvider tempo={0.75} checkAnimation="pop" reducedMotion="user">
-      <ReducedMotionConfig>
-        <QueryClientProvider client={qc}>
-          <Tooltip.Provider>
-            <AppToastProvider>
-              <App />
-            </AppToastProvider>
-          </Tooltip.Provider>
-        </QueryClientProvider>
-      </ReducedMotionConfig>
-    </AnimateUIProvider>,
+    <QueryClientProvider client={qc}>
+      <Tooltip.Provider>
+        <AppToastProvider>
+          <App />
+        </AppToastProvider>
+      </Tooltip.Provider>
+    </QueryClientProvider>,
   );
 }
 
@@ -224,5 +218,26 @@ describe('企业知识库服务控制台', () => {
     expect(await screen.findByText('真实在线入库规范.pdf')).toBeInTheDocument();
     expect(screen.queryByText('ISO/IEC 27001-2022 信息安全管理体系要求.pdf')).not.toBeInTheDocument();
     expect(screen.queryByText('离线演示模式')).not.toBeInTheDocument();
+  });
+
+  it('关闭弹窗与抽屉后彻底释放模态遮罩，不残留阻塞层且页面保持可交互', async () => {
+    vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('offline'));
+    const user = userEvent.setup();
+    renderConsole();
+
+    await user.click(screen.getByRole('button', { name: '新建知识库' }));
+    const dialog = await screen.findByRole('dialog');
+    await user.click(within(dialog).getByRole('button', { name: '取消' }));
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+
+    const nav = screen.getByRole('navigation', { name: '一级菜单' });
+    await user.click(within(nav).getByRole('button', { name: '系统监控' }));
+    await user.click(screen.getByRole('button', { name: '降级策略' }));
+    const sheet = await screen.findByRole('dialog');
+    await user.click(within(sheet).getByRole('button', { name: '关闭抽屉' }));
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+
+    await user.click(within(nav).getByRole('button', { name: '首页' }));
+    expect(await screen.findByText('我的知识库')).toBeInTheDocument();
   });
 });
