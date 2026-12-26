@@ -20,11 +20,10 @@ from app.core.custom_exception import CustomException
 from app.core.enums import ServiceStatus
 from app.core.exception_handlers import register_exception_handlers
 from app.core.lifespan import lifespan
-from app.core.middleware import RequestContextMiddleware
+from app.core.middleware import RequestBodyBudgetMiddleware, RequestContextMiddleware
 from app.core.response import api_response
 from app.schemas.common import ApiResponseOut
 from app.schemas.system import RootHealthOut
-from app.tasks.ingest_tasks import dispatch_ingest_task
 
 
 def _resolve_console_dist_dir(config: BaseConfig) -> Path:
@@ -110,8 +109,8 @@ def create_app(settings: BaseConfig | None = None) -> FastAPI:
         debug=debug,
     )
     application.state.settings = config
-    application.state.ingest_dispatcher = dispatch_ingest_task if config.REDIS_ENABLED or config.CELERY_BROKER_URL else None
 
+    application.add_middleware(RequestBodyBudgetMiddleware)
     application.add_middleware(GZipMiddleware, minimum_size=1000)
     application.add_middleware(
         CORSMiddleware,

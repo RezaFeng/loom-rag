@@ -10,6 +10,7 @@ import type {
   ReleaseHistoryRow,
   StructuredTableMeta,
   StructuredTableQueryResult,
+  UploadCapabilities,
 } from '@/types/console';
 
 export interface ApiEnvelope<T> {
@@ -48,6 +49,16 @@ export function formatApiError(err: unknown, fallback = '请求失败，请稍�
     }
   }
   return fallback;
+}
+
+export function isNetworkUncertainError(err: unknown): boolean {
+  if (err instanceof ApiClientError) {
+    return false;
+  }
+  if (err instanceof Error) {
+    return err.name === 'AbortError' || err.name === 'TypeError';
+  }
+  return false;
 }
 
 export interface IngestRunApiResponse {
@@ -309,6 +320,12 @@ export interface HealthApiResponse {
 export const kbApi = {
   checkHealth: () => apiFetch<HealthApiResponse>('/v1/health', { timeoutMs: 2500 }),
 
+  getUploadCapabilities: (kbId?: string) =>
+    apiFetch<UploadCapabilities>('/v1/documents/upload-capabilities', {
+      kbId,
+      timeoutMs: 4000,
+    }),
+
   submitDocument: (
     kbId: string,
     payload: {
@@ -317,11 +334,15 @@ export const kbApi = {
       content_base64?: string;
       mime_type: string;
       client_doc_id?: string;
+      mode?: 'auto' | 'create' | 'replace';
+      target_doc_uid?: string;
+      expected_version?: number;
       vision_policy?: 'strict' | 'allow_partial';
       caller_tags?: string[];
       directory_id?: string;
     },
-    waitTimeoutMs = 8000,
+    waitTimeoutMs = 0,
+    idempotencyKey?: string,
   ) =>
     apiFetch<{
       doc_uid: string;
@@ -338,8 +359,9 @@ export const kbApi = {
     }>(`/v1/documents?wait_timeout_ms=${waitTimeoutMs}`, {
       method: 'POST',
       kbId,
+      headers: idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : undefined,
       body: JSON.stringify(payload),
-      timeoutMs: Math.max(waitTimeoutMs + 4000, 12000),
+      timeoutMs: Math.max(waitTimeoutMs + 8000, 15000),
     }),
 
   uploadDocumentFile: (
@@ -352,8 +374,13 @@ export const kbApi = {
       callerTags?: string[];
       directoryId?: string;
       clientDocId?: string;
+      mode?: 'auto' | 'create' | 'replace';
+      targetDocUid?: string;
+      expectedVersion?: number;
+      idempotencyKey?: string;
+      minBandwidthBps?: number;
     } = {},
-    waitTimeoutMs = 25000,
+    waitTimeoutMs = 0,
   ) => {
     const formData = new FormData();
     formData.append('file', file, meta.title || file.name);
@@ -363,6 +390,11 @@ export const kbApi = {
     formData.append('caller_tags_json', JSON.stringify(meta.callerTags ?? []));
     if (meta.directoryId) formData.append('directory_id', meta.directoryId);
     if (meta.clientDocId) formData.append('client_doc_id', meta.clientDocId);
+    if (meta.mode) formData.append('mode', meta.mode);
+    if (meta.targetDocUid) formData.append('target_doc_uid', meta.targetDocUid);
+    if (meta.expectedVersion !== undefined) formData.append('expected_version', String(meta.expectedVersion));
+    const minBps = Math.max(16384, meta.minBandwidthBps ?? 131072);
+    const transferBudgetMs = Math.ceil((file.size / minBps) * 1000) + 15000;
     return apiFetch<{
       doc_uid: string;
       run_uid: string;
@@ -378,8 +410,9 @@ export const kbApi = {
     }>(`/v1/documents/upload?wait_timeout_ms=${waitTimeoutMs}`, {
       method: 'POST',
       kbId,
+      headers: meta.idempotencyKey ? { 'Idempotency-Key': meta.idempotencyKey } : undefined,
       body: formData,
-      timeoutMs: Math.max(waitTimeoutMs + 10000, 35000),
+      timeoutMs: Math.max(transferBudgetMs + waitTimeoutMs, 30000),
     });
   },
 
@@ -418,7 +451,7 @@ export const kbApi = {
       },
     ),
 
-  reparseDocument: (kbId: string, docUid: string, waitTimeoutMs = 12000) =>
+  reparseDocument: (kbId: string, docUid: string, waitTimeoutMs = 0, idempotencyKey?: string) =>
     apiFetch<{
       doc_uid: string;
       run_uid: string;
@@ -431,7 +464,8 @@ export const kbApi = {
     }>(`/v1/documents/${encodeURIComponent(docUid)}/reparse?wait_timeout_ms=${waitTimeoutMs}`, {
       method: 'POST',
       kbId,
-      timeoutMs: Math.max(waitTimeoutMs + 4000, 16000),
+      headers: idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : undefined,
+      timeoutMs: Math.max(waitTimeoutMs + 10000, 15000),
     }),
 
   getDocument: (kbId: string, docUid: string) =>

@@ -122,7 +122,7 @@ def test_pending_upgrade_keeps_active_file_and_reuses_run(isolated_db: Path) -> 
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test", headers={"X-KB-ID": "kb-active-raw"}) as client:
             data = {"client_doc_id": "doc-a"}
-            first = await client.post("/v1/documents/upload", files={"file": ("first.md", b"# Original", "text/markdown")}, data=data)
+            first = await client.post("/v1/documents/upload?wait_timeout_ms=10000", files={"file": ("first.md", b"# Original", "text/markdown")}, data=data)
             assert first.status_code == 200
             path = "/v1/documents/" + first.json()["data"]["doc_uid"]
             files = {"file": ("second.md", b"# Replacement", "text/markdown")}

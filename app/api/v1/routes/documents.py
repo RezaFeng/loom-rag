@@ -8,7 +8,7 @@ import json
 from typing import Annotated, Literal
 from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, File, Form, Path, Query, Request, UploadFile
+from fastapi import APIRouter, Depends, File, Form, Header, Path, Query, Request, UploadFile
 from fastapi.responses import JSONResponse, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -31,6 +31,7 @@ from app.schemas.document import (
     IngestRunCancelOut,
     IngestRunOut,
     OutboxEventListOut,
+    UploadCapabilitiesOut,
 )
 from app.services.document_service import (
     cancel_ingest_run,
@@ -48,33 +49,107 @@ from app.services.document_service import (
     submit_document,
     update_document_metadata,
 )
+from app.services.ingestion.upload_streaming import (
+    UPLOAD_STREAM_CHUNK_BYTES,
+    stream_reader_to_bounded_temp_file,
+)
 
 router = APIRouter(tags=["文档管理"])
+
+SUPPORTED_UPLOAD_FORMATS: tuple[str, ...] = (
+    "pdf",
+    "ofd",
+    "docx",
+    "doc",
+    "pptx",
+    "ppt",
+    "xlsx",
+    "xls",
+    "xlsb",
+    "csv",
+    "md",
+    "txt",
+    "html",
+    "png",
+    "jpg",
+    "jpeg",
+    "tiff",
+    "webp",
+    "gif",
+)
+
+
+def _build_submission_response(result: dict[str, object]) -> JSONResponse:
+    """构造带 Idempotency-Key 与 Location 响应头的统一受理响应。"""
+    http_status = int(str(result.pop("http_status", 202)))
+    submission_key = str(result.pop("submission_key", "") or "").strip()
+    run_uid = str(result.get("run_uid") or "").strip()
+    response = api_response(http_code=http_status, code=http_status, data=result)
+    if submission_key:
+        response.headers["Idempotency-Key"] = submission_key
+    if run_uid:
+        response.headers["Location"] = f"/v1/runs/{run_uid}"
+    return response
+
+
+@router.get(
+    "/documents/upload-capabilities",
+    response_model=ApiResponseOut[UploadCapabilitiesOut],
+    summary="查询服务端有效上传限额、视觉能力与等待策略",
+)
+async def read_upload_capabilities(
+    request: Request,
+    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+) -> JSONResponse:
+    """动态下发服务端生效的上传字节上限、表单开销、临时盘预算、视觉可用性与默认零等待策略。"""
+    del scope
+    settings: BaseConfig = getattr(request.app.state, "settings", None) or get_config()
+    vision_registry = getattr(request.app.state, "vision_registry", None)
+    vision_available = bool(settings.KB_VISION_PROVIDERS) or (vision_registry is not None and bool(vision_registry.is_available()))
+    max_upload = int(settings.KB_MAX_UPLOAD_BYTES)
+    overhead = int(settings.KB_MULTIPART_OVERHEAD_BYTES)
+    return api_response(
+        data={
+            "max_upload_bytes": max_upload,
+            "multipart_overhead_bytes": overhead,
+            "max_request_body_bytes": max_upload + overhead,
+            "max_inline_json_bytes": int(settings.KB_MAX_INLINE_JSON_BYTES),
+            "temp_disk_budget_bytes": int(settings.KB_TEMP_DISK_BUDGET_BYTES),
+            "default_wait_timeout_ms": int(settings.KB_DEFAULT_WAIT_TIMEOUT_MS),
+            "max_wait_timeout_ms": int(settings.KB_MAX_WAIT_TIMEOUT_MS),
+            "min_bandwidth_bps": int(settings.KB_UPLOAD_MIN_BANDWIDTH_BPS),
+            "vision_available": vision_available,
+            "supported_formats": list(SUPPORTED_UPLOAD_FORMATS),
+            "allow_replace": True,
+        },
+    )
 
 
 @router.post(
     "/documents",
     response_model=ApiResponseOut[DocumentSubmitOut],
-    summary="提交文档并执行预检与蓝绿构建",
+    summary="提交内联文档并执行预检与事务 Outbox 受理",
 )
 async def create_document(
     request: Request,
     payload: DocumentCreateIn,
     scope: Annotated[TenantScope, Depends(get_tenant_scope)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key", max_length=128)] = None,
     wait_timeout_ms: Annotated[
         int,
         Query(
             ge=0,
             le=60000,
-            description="同步等待超时毫秒数（0 表示直接异步受理返回 202）",
+            description="只读观察等待超时毫秒数（0 表示直接异步受理返回 202）",
         ),
     ] = 8000,
 ) -> JSONResponse:
-    """接收文档提交，执行同步预检、幂等短路、蓝绿版本切换并写入事务发件箱。"""
+    """接收内联文档提交，执行同步预检、幂等校验、显式新建/换版并写入事务发件箱。"""
     settings: BaseConfig = getattr(request.app.state, "settings", None) or get_config()
     storage_client = getattr(request.app.state, "rustfs_client", None)
     vision_registry = getattr(request.app.state, "vision_registry", None)
+    bounded_wait = min(int(wait_timeout_ms), int(settings.KB_MAX_WAIT_TIMEOUT_MS))
     result = await submit_document(
         db,
         tenant_id=scope.tenant_id,
@@ -84,71 +159,27 @@ async def create_document(
         content_base64=payload.content_base64,
         mime_type=payload.mime_type,
         client_doc_id=payload.client_doc_id,
+        mode=payload.mode,
+        target_doc_uid=payload.target_doc_uid,
+        expected_version=payload.expected_version,
+        submission_key=idempotency_key,
         effective_date=payload.effective_date,
         vision_policy=payload.vision_policy,
         caller_tags=payload.caller_tags,
         directory_id=payload.directory_id,
-        wait_timeout_ms=wait_timeout_ms,
-        dispatcher=request.app.state.ingest_dispatcher,
+        wait_timeout_ms=bounded_wait,
+        trace_id=getattr(request.state, "trace_id", None),
         settings=settings,
         storage_client=storage_client,
         vision_registry=vision_registry,
     )
-    http_status = int(result.pop("http_status", 200))
-    return api_response(http_code=http_status, code=http_status, data=result)
-
-
-UPLOAD_STREAM_CHUNK_BYTES = 1024 * 1024
-
-
-async def _read_upload_file_bounded(
-    upload_file: UploadFile,
-    *,
-    max_bytes: int,
-    chunk_size: int = UPLOAD_STREAM_CHUNK_BYTES,
-) -> bytes:
-    """按固定块流式读取上传文件，在超过上限字节时立即中止并拒绝请求，防止大文件打爆内存。
-
-    Args:
-        upload_file: FastAPI 上传文件对象。
-        max_bytes: 允许的最大原始文件字节数。
-        chunk_size: 单次分块读取字节数，默认 1 MiB。
-
-    Returns:
-        校验通过的原始字节内容。
-
-    Raises:
-        CustomException: 当文件为空（400）或超过 ``max_bytes`` 上限（413）时抛出。
-    """
-    buffer = bytearray()
-    try:
-        while True:
-            chunk = await upload_file.read(chunk_size)
-            if not chunk:
-                break
-            buffer.extend(chunk)
-            if len(buffer) > max_bytes:
-                raise CustomException(
-                    status_code=413,
-                    detail=f"上传文件超过单文件上限 {max_bytes} 字节（约 {max_bytes // (1024 * 1024)} MB）",
-                    custom_code=41301,
-                )
-    finally:
-        await upload_file.close()
-
-    if not buffer:
-        raise CustomException(
-            status_code=400,
-            detail="上传文件不能为空",
-            custom_code=40001,
-        )
-    return bytes(buffer)
+    return _build_submission_response(result)
 
 
 @router.post(
     "/documents/upload",
     response_model=ApiResponseOut[DocumentSubmitOut],
-    summary="通过二进制表单流式上传文档并执行预检与蓝绿构建",
+    summary="通过二进制表单流式上传文档并执行预检与事务 Outbox 受理",
 )
 async def upload_document_multipart(
     request: Request,
@@ -164,31 +195,36 @@ async def upload_document_multipart(
     caller_tags_json: Annotated[str, Form(description="JSON 数组格式的调用方标签列表")] = "[]",
     directory_id: Annotated[str | None, Form(description="可选归属目录标识")] = None,
     client_doc_id: Annotated[str | None, Form(description="可选上游业务系统幂等标识")] = None,
+    mode: Annotated[
+        Literal["auto", "create", "replace"],
+        Form(description="提交意图模式（auto / create / replace）"),
+    ] = "auto",
+    target_doc_uid: Annotated[str | None, Form(description="显式换版目标文档唯一标识")] = None,
+    expected_version: Annotated[int | None, Form(ge=1, description="显式换版期望当前最新版本号")] = None,
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key", max_length=128)] = None,
     wait_timeout_ms: Annotated[
         int,
         Query(
             ge=0,
             le=60000,
-            description="同步等待超时毫秒数（0 表示直接异步受理返回 202）",
+            description="只读观察等待超时毫秒数（默认 0 直接返回 202）",
         ),
-    ] = 25000,
+    ] = 0,
 ) -> JSONResponse:
-    """以 multipart/form-data 有界分块接收原始二进制文件，避免前端 Base64 膨胀与大文件 OOM。"""
+    """以 multipart/form-data 有界分块流式写入受限临时文件，增量计算 SHA-256 并通过 PR04 原子受理。"""
     settings: BaseConfig = getattr(request.app.state, "settings", None) or get_config()
-    raw_bytes = await _read_upload_file_bounded(
-        file,
-        max_bytes=int(settings.KB_MAX_UPLOAD_BYTES),
-    )
 
     try:
         parsed_tags = json.loads(caller_tags_json) if caller_tags_json.strip() else []
     except json.JSONDecodeError as exc:
+        await file.close()
         raise CustomException(
             status_code=400,
             detail=f"caller_tags_json 不是合法的 JSON 数组: {exc}",
             custom_code=40010,
         ) from exc
     if not isinstance(parsed_tags, list):
+        await file.close()
         raise CustomException(
             status_code=400,
             detail="caller_tags_json 必须是 JSON 字符串数组",
@@ -198,28 +234,46 @@ async def upload_document_multipart(
 
     resolved_title = (title or file.filename or "untitled").strip() or "untitled"
     resolved_mime = (mime_type or file.content_type or "application/octet-stream").strip() or "application/octet-stream"
-
     storage_client = getattr(request.app.state, "rustfs_client", None)
     vision_registry = getattr(request.app.state, "vision_registry", None)
-    result = await submit_document(
-        db,
-        tenant_id=scope.tenant_id,
-        kb_id=scope.kb_id,
-        title=resolved_title,
-        raw_bytes=raw_bytes,
-        mime_type=resolved_mime,
-        client_doc_id=client_doc_id or None,
-        vision_policy=vision_policy,
-        caller_tags=caller_tags,
-        directory_id=directory_id or None,
-        wait_timeout_ms=wait_timeout_ms,
-        dispatcher=request.app.state.ingest_dispatcher,
-        settings=settings,
-        storage_client=storage_client,
-        vision_registry=vision_registry,
-    )
-    http_status = int(result.pop("http_status", 200))
-    return api_response(http_code=http_status, code=http_status, data=result)
+    bounded_wait = min(int(wait_timeout_ms), int(settings.KB_MAX_WAIT_TIMEOUT_MS))
+
+    try:
+        async with stream_reader_to_bounded_temp_file(
+            file.read,
+            max_upload_bytes=int(settings.KB_MAX_UPLOAD_BYTES),
+            temp_dir=settings.KB_UPLOAD_TEMP_DIR,
+            temp_disk_budget_bytes=int(settings.KB_TEMP_DISK_BUDGET_BYTES),
+            chunk_size=UPLOAD_STREAM_CHUNK_BYTES,
+            stall_timeout_seconds=float(settings.KB_UPLOAD_STALL_TIMEOUT_SECONDS),
+        ) as streamed:
+            result = await submit_document(
+                db,
+                tenant_id=scope.tenant_id,
+                kb_id=scope.kb_id,
+                title=resolved_title,
+                raw_file_path=streamed.path,
+                raw_byte_size=streamed.byte_size,
+                raw_sha256=streamed.sha256,
+                mime_type=resolved_mime,
+                client_doc_id=client_doc_id or None,
+                mode=mode,
+                target_doc_uid=target_doc_uid or None,
+                expected_version=expected_version,
+                submission_key=idempotency_key,
+                vision_policy=vision_policy,
+                caller_tags=caller_tags,
+                directory_id=directory_id or None,
+                wait_timeout_ms=bounded_wait,
+                trace_id=getattr(request.state, "trace_id", None),
+                settings=settings,
+                storage_client=storage_client,
+                vision_registry=vision_registry,
+            )
+    finally:
+        await file.close()
+
+    return _build_submission_response(result)
 
 
 @router.get(
@@ -289,23 +343,25 @@ async def trigger_reparse_document(
     doc_uid: Annotated[str, Path(min_length=1, max_length=36, description="文档全局唯一标识")],
     scope: Annotated[TenantScope, Depends(get_tenant_scope)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
-    wait_timeout_ms: Annotated[int, Query(ge=0, le=60000)] = 12000,
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key", max_length=128)] = None,
+    wait_timeout_ms: Annotated[int, Query(ge=0, le=60000)] = 0,
 ) -> JSONResponse:
     """从对象存储读取文档原件并重新执行蓝绿解析构建。"""
     settings: BaseConfig = getattr(request.app.state, "settings", None) or get_config()
+    bounded_wait = min(int(wait_timeout_ms), int(settings.KB_MAX_WAIT_TIMEOUT_MS))
     result = await reparse_document(
         db,
         tenant_id=scope.tenant_id,
         kb_id=scope.kb_id,
         doc_uid=doc_uid,
-        wait_timeout_ms=wait_timeout_ms,
-        dispatcher=request.app.state.ingest_dispatcher,
+        submission_key=idempotency_key,
+        wait_timeout_ms=bounded_wait,
+        trace_id=getattr(request.state, "trace_id", None),
         settings=settings,
         storage_client=getattr(request.app.state, "rustfs_client", None),
         vision_registry=getattr(request.app.state, "vision_registry", None),
     )
-    http_status = int(result.pop("http_status", 200))
-    return api_response(http_code=http_status, code=http_status, data=result)
+    return _build_submission_response(result)
 
 
 @router.get(
@@ -525,6 +581,7 @@ async def read_ingest_run(
     summary="协作取消单次文档入库执行记录",
 )
 async def request_cancel_ingest_run(
+    request: Request,
     run_uid: Annotated[str, Path(min_length=1, max_length=36, description="入库执行唯一标识")],
     scope: Annotated[TenantScope, Depends(get_tenant_scope)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
@@ -535,6 +592,7 @@ async def request_cancel_ingest_run(
         tenant_id=scope.tenant_id,
         kb_id=scope.kb_id,
         run_uid=run_uid,
+        trace_id=getattr(request.state, "trace_id", None),
     )
     return api_response(data=cancel_data)
 

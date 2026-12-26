@@ -4,6 +4,8 @@
 # @File    : transitions.py
 """入库任务域核心状态转换命令、受控时钟租约围栏、失联回收与只读视图派生。"""
 
+import asyncio
+import contextlib
 from dataclasses import dataclass
 from datetime import date, timedelta
 from typing import Any, cast
@@ -63,6 +65,9 @@ _MANUAL_RETRYABLE_STATUSES: frozenset[str] = frozenset(
         IngestRunStatus.CANCELLED.value,
     },
 )
+
+
+_SQLITE_ACCEPT_LOCK = asyncio.Lock()
 
 
 async def _is_postgresql(db: AsyncSession) -> bool:
@@ -157,6 +162,9 @@ async def accept_submission(
     intent: str = "upload",
     client_doc_id: str | None = None,
     doc_uid: str | None = None,
+    expected_version: int | None = None,
+    forbid_existing: bool = False,
+    require_existing: bool = False,
     directory_uid: str | None = None,
     std_series_key: str | None = None,
     std_year: int | None = None,
@@ -164,6 +172,7 @@ async def accept_submission(
     caller_tags: list[str] | None = None,
     directory_snapshot: dict[str, Any] | None = None,
     source_meta: dict[str, Any] | None = None,
+    checkpoint_json: dict[str, Any] | None = None,
     actor: str = "system",
     trace_id: str | None = None,
     clock: Clock = default_clock,
@@ -184,6 +193,80 @@ async def accept_submission(
             trace_id=trace_id,
         )
 
+    bind = db.get_bind()
+    is_pg = bind.dialect.name == "postgresql"
+    sqlite_guard: Any = contextlib.nullcontext() if is_pg else _SQLITE_ACCEPT_LOCK
+    async with sqlite_guard:
+        return await _accept_submission_inner(
+            db,
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            cleaned_key=cleaned_key,
+            cleaned_digest=cleaned_digest,
+            title=title,
+            mime_type=mime_type,
+            raw_sha256=raw_sha256,
+            raw_object_key=raw_object_key,
+            release_code=release_code,
+            generation=generation,
+            plan_digest=plan_digest,
+            byte_size=byte_size,
+            intent=intent,
+            client_doc_id=client_doc_id,
+            doc_uid=doc_uid,
+            expected_version=expected_version,
+            forbid_existing=forbid_existing,
+            require_existing=require_existing,
+            directory_uid=directory_uid,
+            std_series_key=std_series_key,
+            std_year=std_year,
+            effective_date=effective_date,
+            caller_tags=caller_tags,
+            directory_snapshot=directory_snapshot,
+            source_meta=source_meta,
+            checkpoint_json=checkpoint_json,
+            actor=actor,
+            trace_id=trace_id,
+            clock=clock,
+            auto_commit=auto_commit,
+        )
+
+
+async def _accept_submission_inner(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    cleaned_key: str,
+    cleaned_digest: str,
+    title: str,
+    mime_type: str,
+    raw_sha256: str,
+    raw_object_key: str,
+    release_code: str,
+    generation: int,
+    plan_digest: str,
+    byte_size: int,
+    intent: str,
+    client_doc_id: str | None,
+    doc_uid: str | None,
+    expected_version: int | None,
+    forbid_existing: bool,
+    require_existing: bool,
+    directory_uid: str | None,
+    std_series_key: str | None,
+    std_year: int | None,
+    effective_date: date | None,
+    caller_tags: list[str] | None,
+    directory_snapshot: dict[str, Any] | None,
+    source_meta: dict[str, Any] | None,
+    checkpoint_json: dict[str, Any] | None,
+    actor: str,
+    trace_id: str | None,
+    clock: Clock,
+    auto_commit: bool,
+) -> TransitionResult[AcceptSubmissionResult]:
+    """执行 accept_submission 核心幂等检查与原子事务写入。"""
     existing_sub = (
         await db.execute(
             select(KbIngestSubmission).where(
@@ -193,6 +276,29 @@ async def accept_submission(
             ),
         )
     ).scalar_one_or_none()
+    if existing_sub is None:
+        cross_kb_sub = (
+            await db.execute(
+                select(KbIngestSubmission.kb_id)
+                .where(
+                    KbIngestSubmission.tenant_id == tenant_id,
+                    KbIngestSubmission.submission_key == cleaned_key,
+                )
+                .limit(1),
+            )
+        ).scalar_one_or_none()
+        if cross_kb_sub is not None and str(cross_kb_sub) != kb_id:
+            raise TransitionConflictError(
+                detail=f"提交幂等键跨知识库复用冲突: submission_key={cleaned_key}",
+                conflict_kind=TransitionConflictKind.STATE_CONFLICT,
+                status_code=409,
+                custom_code=40930,
+                error_code="SUBMISSION_SCOPE_CONFLICT",
+                stage="accept_submission",
+                retryable=False,
+                trace_id=trace_id,
+            )
+
     if existing_sub is not None:
         if existing_sub.request_digest != cleaned_digest:
             raise TransitionConflictError(
@@ -247,6 +353,9 @@ async def accept_submission(
                 byte_size=byte_size,
                 client_doc_id=client_doc_id,
                 doc_uid=doc_uid,
+                expected_version=expected_version,
+                forbid_existing=forbid_existing,
+                require_existing=require_existing,
                 directory_uid=directory_uid,
                 std_series_key=std_series_key,
                 std_year=std_year,
@@ -281,7 +390,7 @@ async def accept_submission(
                 warnings_json=None,
                 superseded_by_run_uid=None,
                 parent_run_uid=None,
-                checkpoint_json=None,
+                checkpoint_json=dict(checkpoint_json) if checkpoint_json is not None else None,
                 error_code=None,
                 error_detail=None,
                 revision=1,
@@ -319,7 +428,7 @@ async def accept_submission(
                 doc_uid=reg.doc_uid,
                 doc_version=reg.doc_version,
                 build_uid=None,
-                event_type=OutboxEventType.UPSERT_INDEX,
+                event_type=OutboxEventType.DISPATCH_INGEST,
                 dedup_key=f"dispatch:{tenant_id}:{kb_id}:{run_uid}:attempt:0",
                 payload_json={
                     "action": "dispatch_ingest_run",
@@ -1249,7 +1358,7 @@ async def enqueue_due_retry(
         doc_uid=run.doc_uid,
         doc_version=int(run.doc_version),
         build_uid=None,
-        event_type=OutboxEventType.UPSERT_INDEX,
+        event_type=OutboxEventType.DISPATCH_INGEST,
         dedup_key=dedup_key,
         payload_json={
             "action": "dispatch_ingest_run_retry",
@@ -1644,7 +1753,7 @@ async def create_manual_retry_run(
         doc_uid=parent_run.doc_uid,
         doc_version=int(parent_run.doc_version),
         build_uid=None,
-        event_type=OutboxEventType.UPSERT_INDEX,
+        event_type=OutboxEventType.DISPATCH_INGEST,
         dedup_key=f"dispatch:{tenant_id}:{kb_id}:{new_run_uid}:attempt:0",
         payload_json={
             "action": "dispatch_manual_retry_run",

@@ -52,7 +52,42 @@ import type {
   ReleaseHistoryRow,
   RetrievalResponseView,
   RuntimeStatus,
+  TrackedActiveRun,
 } from '@/types/console';
+
+const ACTIVE_RUNS_STORAGE_KEY = 'loom_rag_active_runs_v1';
+
+function loadTrackedActiveRuns(): TrackedActiveRun[] {
+  try {
+    const raw = window.localStorage.getItem(ACTIVE_RUNS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is TrackedActiveRun =>
+        Boolean(item) &&
+        typeof item === 'object' &&
+        typeof item.kbId === 'string' &&
+        typeof item.docUid === 'string' &&
+        typeof item.runUid === 'string' &&
+        typeof item.title === 'string',
+    );
+  } catch {
+    return [];
+  }
+}
+
+function saveTrackedActiveRuns(runs: TrackedActiveRun[]): void {
+  try {
+    if (runs.length === 0) {
+      window.localStorage.removeItem(ACTIVE_RUNS_STORAGE_KEY);
+    } else {
+      window.localStorage.setItem(ACTIVE_RUNS_STORAGE_KEY, JSON.stringify(runs.slice(0, 50)));
+    }
+  } catch {
+    // ignore storage errors in restricted contexts
+  }
+}
 
 const PAGE_TITLES: Record<NavSection, string> = {
   home: '首页 | 企业知识库服务控制台',
@@ -275,9 +310,30 @@ export function App() {
     };
   }, [isLiveMode, activeKbId]);
 
+  const [trackedActiveRuns, setTrackedActiveRuns] = useState<TrackedActiveRun[]>(() => loadTrackedActiveRuns());
+
+  const upsertTrackedRun = useCallback((entry: TrackedActiveRun) => {
+    setTrackedActiveRuns((prev) => {
+      const next = [entry, ...prev.filter((r) => r.runUid !== entry.runUid)];
+      saveTrackedActiveRuns(next);
+      return next;
+    });
+  }, []);
+
+  const removeTrackedRun = useCallback((runUid: string) => {
+    setTrackedActiveRuns((prev) => {
+      const next = prev.filter((r) => r.runUid !== runUid);
+      if (next.length !== prev.length) {
+        saveTrackedActiveRuns(next);
+      }
+      return next;
+    });
+  }, []);
+
   const hasPendingIngest =
     isLiveMode &&
-    (documents.some((d) => d.ingestStatus === 'QUEUED' || d.ingestStatus === 'PROCESSING') ||
+    (trackedActiveRuns.length > 0 ||
+      documents.some((d) => d.ingestStatus === 'QUEUED' || d.ingestStatus === 'PROCESSING') ||
       recentDocuments.some((d) => d.ingestStatus === 'QUEUED' || d.ingestStatus === 'PROCESSING') ||
       (viewingDoc !== null && (viewingDoc.ingestStatus === 'QUEUED' || viewingDoc.ingestStatus === 'PROCESSING')));
 
@@ -289,8 +345,32 @@ export function App() {
         map.set(d.docUid, d);
       }
     }
+    for (const tracked of trackedActiveRuns) {
+      if (!map.has(tracked.docUid)) {
+        map.set(tracked.docUid, {
+          docUid: tracked.docUid,
+          kbId: tracked.kbId,
+          directoryId: '',
+          title: tracked.title,
+          stdCode: '',
+          fileExt: 'pdf',
+          pageCount: 1,
+          version: 'v1',
+          lifecycleStatus: 'DRAFT',
+          ingestStatus: 'QUEUED',
+          ingestProgress: 10,
+          currentStage: 'queued',
+          chunkCount: 0,
+          tableCount: 0,
+          updatedAt: tracked.updatedAt,
+          tags: [],
+          runUid: tracked.runUid,
+          mimeType: 'application/octet-stream',
+        });
+      }
+    }
     pendingDocsRef.current = Array.from(map.values());
-  }, [documents, recentDocuments, viewingDoc]);
+  }, [documents, recentDocuments, viewingDoc, trackedActiveRuns]);
 
   const notifiedTerminalRunsRef = useRef<Set<string>>(new Set());
 
@@ -334,11 +414,13 @@ export function App() {
               ? 'COMPLETED'
               : run.run_status === 'DEGRADED'
                 ? 'COMPLETED_WITH_DEGRADATION'
-                : run.run_status === 'FAILED' || run.run_status === 'CANCELLED'
+                : run.run_status === 'FAILED' || run.run_status === 'CANCELLED' || run.run_status === 'SUPERSEDED'
                   ? 'FAILED'
-                  : run.run_status === 'RUNNING'
-                    ? 'PROCESSING'
-                    : 'QUEUED')) as DocumentRecord['ingestStatus'];
+                  : run.run_status === 'POISONED'
+                    ? 'POISONED'
+                    : run.run_status === 'RUNNING'
+                      ? 'PROCESSING'
+                      : 'QUEUED')) as DocumentRecord['ingestStatus'];
 
           updatesByDocUid.set(doc.docUid, {
             ingestStatus: nextIngestStatus,
@@ -355,10 +437,13 @@ export function App() {
             run.run_status === 'SUCCEEDED' ||
             run.run_status === 'DEGRADED' ||
             run.run_status === 'FAILED' ||
-            run.run_status === 'CANCELLED';
+            run.run_status === 'CANCELLED' ||
+            run.run_status === 'POISONED' ||
+            run.run_status === 'SUPERSEDED';
 
           if (isTerminal) {
             hasTerminalTransition = true;
+            removeTrackedRun(run.run_uid);
             if (!notifiedTerminalRunsRef.current.has(run.run_uid)) {
               notifiedTerminalRunsRef.current.add(run.run_uid);
               if (run.run_status === 'SUCCEEDED') {
@@ -401,6 +486,7 @@ export function App() {
       }
     };
 
+    void pollActiveRuns();
     const timer = window.setInterval(() => {
       void pollActiveRuns();
     }, 2500);
@@ -408,7 +494,7 @@ export function App() {
       active = false;
       window.clearInterval(timer);
     };
-  }, [hasPendingIngest, activeKbId, loadLiveKbData, loadLiveGlobalData, pushToast]);
+  }, [hasPendingIngest, activeKbId, loadLiveKbData, loadLiveGlobalData, pushToast, removeTrackedRun]);
 
   const activeKb = kbs.find((k) => k.kbId === activeKbId) ?? kbs[0];
 
@@ -510,16 +596,36 @@ export function App() {
         return;
       }
     }
-    setDocuments((prev) => prev.map((d) => (d.docUid === docUid ? { ...d, ingestStatus: 'FAILED' } : d)));
+    removeTrackedRun(runUid);
+    setDocuments((prev) => prev.map((d) => (d.docUid === docUid ? { ...d, ingestStatus: 'FAILED', runStatus: 'CANCELLED', currentStage: 'cancelled' } : d)));
     pushToast('已请求中止该文档解析任务', 'warning');
   };
 
   const handleReparseDocument = async (docUid: string) => {
     if (isLiveMode) {
       try {
-        pushToast('正在重新解析文档，请稍候...', 'info');
-        await kbApi.reparseDocument(activeKbId, docUid);
-        pushToast('文档重新解析完成并已切换生效版本', 'success');
+        const res = await kbApi.reparseDocument(activeKbId, docUid, 0);
+        const isPending = res.ingest_status === 'QUEUED' || res.ingest_status === 'PROCESSING';
+        if (isPending && res.run_uid) {
+          const targetDoc = documents.find((d) => d.docUid === docUid);
+          upsertTrackedRun({
+            kbId: activeKbId,
+            docUid: res.doc_uid,
+            runUid: res.run_uid,
+            title: targetDoc?.title || docUid,
+            updatedAt: new Date().toISOString(),
+          });
+          setDocuments((prev) =>
+            prev.map((d) =>
+              d.docUid === docUid
+                ? { ...d, ingestStatus: 'QUEUED', runStatus: 'QUEUED', currentStage: 'queued', ingestProgress: 10, runUid: res.run_uid }
+                : d,
+            ),
+          );
+          pushToast('已提交重新解析任务，后台队列处理中', 'info');
+        } else {
+          pushToast('文档重新解析完成并已切换生效版本', 'success');
+        }
         await loadLiveKbData(activeKbId);
         await loadLiveGlobalData(activeKbId);
       } catch (err) {
@@ -926,9 +1032,18 @@ export function App() {
             onUploadOpenChange={setUploadOpen}
             onViewDocument={(doc) => setViewingDoc(doc)}
             onDocumentAdded={(doc) => {
-              setDocuments((prev) => [doc, ...prev]);
-              setRecentDocuments((prev) => [doc, ...prev]);
+              setDocuments((prev) => [doc, ...prev.filter((d) => d.docUid !== doc.docUid)]);
+              setRecentDocuments((prev) => [doc, ...prev.filter((d) => d.docUid !== doc.docUid)]);
               setKbs((prev) => prev.map((k) => (k.kbId === doc.kbId ? { ...k, docCount: k.docCount + 1 } : k)));
+              if (isLiveMode && doc.runUid && (doc.ingestStatus === 'QUEUED' || doc.ingestStatus === 'PROCESSING')) {
+                upsertTrackedRun({
+                  kbId: doc.kbId || activeKbId,
+                  docUid: doc.docUid,
+                  runUid: doc.runUid,
+                  title: doc.title,
+                  updatedAt: doc.updatedAt,
+                });
+              }
               if (isLiveMode) {
                 void loadLiveKbData(activeKbId);
                 void loadLiveGlobalData(activeKbId);

@@ -290,16 +290,28 @@ def test_pr02_ac03_broker_mode_dispatches_to_celery_and_never_runs_api_inline(
     assert body["data"]["ingest_status"] == "QUEUED"
     assert body["data"]["run_uid"]
     assert inline_spy.await_count == 0
-    assert len(dispatched_calls) == 1
-    assert dispatched_calls[0]["queue"] == QUEUE_P1_FASTTRACK
-    assert dispatched_calls[0]["args"] == (
-        "tenant-ac03",
-        "kb-ac03",
-        body["data"]["doc_uid"],
-        body["data"]["run_uid"],
-    )
-    assert dispatched_calls[0]["headers"].get("trace_id") == "trace-ac03-001"
-    assert dispatched_calls[0]["headers"].get("request_id") == "req-ac03-001"
+    assert dispatched_calls == []
+
+    async def _load_dispatch_outbox() -> tuple[str, dict[str, Any]]:
+        from app.models.outbox import KbOutboxEvent
+
+        async with db_session.AsyncSessionLocal() as check_db:
+            ev = (
+                await check_db.execute(
+                    select(KbOutboxEvent).where(
+                        KbOutboxEvent.tenant_id == "tenant-ac03",
+                        KbOutboxEvent.kb_id == "kb-ac03",
+                        KbOutboxEvent.doc_uid == body["data"]["doc_uid"],
+                    ),
+                )
+            ).scalar_one()
+            return str(ev.event_type), dict(ev.payload_json or {})
+
+    ev_type, ev_payload = asyncio.run(_load_dispatch_outbox())
+    assert ev_type == "DISPATCH_INGEST"
+    assert ev_payload["run_uid"] == body["data"]["run_uid"]
+    assert ev_payload["doc_uid"] == body["data"]["doc_uid"]
+    assert ev_payload["trace_id"] == "trace-ac03-001"
 
 
 @pytest.mark.parametrize("wait_ms", [0, 100])
@@ -313,50 +325,49 @@ def test_unconfigured_broker_rejects_before_storage(
     del isolated_db
     app = create_app(BaseConfig(ENV="test", REDIS_ENABLED=False, CELERY_BROKER_URL=None))
     with TestClient(app) as client:
-        write = AsyncMock(side_effect=AssertionError("缺少执行通道时禁止写入"))
-        monkeypatch.setattr(app.state.rustfs_client, "put_object", write)
         response = client.post(
             f"/v1/documents?wait_timeout_ms={wait_ms}",
             headers={
                 "X-KB-ID": "review",
+                "Idempotency-Key": f"pr05-no-broker-{wait_ms}",
             },
             json={
                 "title": "doc.md",
                 "content": "# Test",
             },
         )
-        assert response.status_code == 503
-        assert response.json()["code"] == 50311
-        write.assert_not_awaited()
+        assert response.status_code == 202
+        body = response.json()["data"]
+        assert body["run_uid"]
+        assert body["build_uid"] is None
+        assert response.headers.get("location") == f"/v1/runs/{body['run_uid']}"
+        assert response.headers.get("idempotency-key") == f"pr05-no-broker-{wait_ms}"
 
-    async def _count_rows() -> tuple[int, int, int, int]:
-        """统计 kb_documents、kb_ingest_runs、kb_bindings 与 kb_releases 表中的记录总数。"""
-        from app.models.release import KbBinding, KbRelease
+    async def _count_rows() -> tuple[int, int, int]:
+        """统计 kb_documents、kb_ingest_runs 与 kb_outbox_events 表中的记录总数。"""
+        from app.models.outbox import KbOutboxEvent
 
         async with db_session.AsyncSessionLocal() as check_db:
             doc_cnt = int((await check_db.execute(select(func.count()).select_from(KbDocument))).scalar_one())
             run_cnt = int((await check_db.execute(select(func.count()).select_from(KbIngestRun))).scalar_one())
-            binding_cnt = int((await check_db.execute(select(func.count()).select_from(KbBinding))).scalar_one())
-            release_cnt = int((await check_db.execute(select(func.count()).select_from(KbRelease))).scalar_one())
-            return doc_cnt, run_cnt, binding_cnt, release_cnt
+            outbox_cnt = int((await check_db.execute(select(func.count()).select_from(KbOutboxEvent))).scalar_one())
+            return doc_cnt, run_cnt, outbox_cnt
 
-    doc_count, run_count, binding_count, release_count = asyncio.run(_count_rows())
-    assert doc_count == 0
-    assert run_count == 0
-    assert binding_count == 0
-    assert release_count == 0
-    raw_files = [p for p in isolated_rustfs_local_dir.rglob("*") if p.is_file()] if isolated_rustfs_local_dir.exists() else []
-    assert raw_files == []
+    doc_count, run_count, outbox_count = asyncio.run(_count_rows())
+    assert doc_count == 1
+    assert run_count == 1
+    assert outbox_count == 1
 
 
 def test_publish_failure_is_queryable_and_retryable(isolated_db: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """PR02-AC07 Broker 投递失败须在独立会话可查询为 FAILED(50311)，恢复后同 client_doc_id 重试可重新派发。"""
+    """PR05-AC09: Broker 不可达时受理不再同步依赖 Broker，仍持久提交 QUEUED 任务与单条 Outbox，同键重传幂等返回原 run。"""
     del isolated_db
     app = create_app(BaseConfig(ENV="test", REDIS_ENABLED=False, CELERY_BROKER_URL="redis://localhost:6379/0"))
-    publish = Mock(side_effect=[OperationalError("unavailable"), SimpleNamespace(id="retry")])
+    publish = Mock(side_effect=OperationalError("unavailable"))
     monkeypatch.setattr(ingest_tasks.run_ingest_task, "apply_async", publish)
     headers = {
         "X-KB-ID": "review",
+        "Idempotency-Key": "pr05-ac09-broker-down",
     }
     payload = {
         "title": "doc.md",
@@ -365,27 +376,18 @@ def test_publish_failure_is_queryable_and_retryable(isolated_db: Path, monkeypat
     }
     with TestClient(app) as client:
         response = client.post("/v1/documents?wait_timeout_ms=0", headers=headers, json=payload)
-        assert response.status_code == 503
-        assert response.json()["code"] == 50311
-        run_uid = publish.call_args.kwargs["args"][3]
-        run = client.get(f"/v1/runs/{run_uid}", headers=headers).json()["data"]
-        assert run["run_status"] == "FAILED"
-        assert run["error_code"] == "50311"
-
-        async def _verify_separate_session() -> tuple[str, str]:
-            """在独立数据库会话中校验失败记录已真实持久化。"""
-            async with db_session.AsyncSessionLocal() as separate_db:
-                row = (await separate_db.execute(select(KbIngestRun).where(KbIngestRun.run_uid == run_uid))).scalar_one()
-                return str(row.run_status), str(row.error_code)
-
-        persisted_status, persisted_code = asyncio.run(_verify_separate_session())
-        assert persisted_status == "FAILED"
-        assert persisted_code == "50311"
+        assert response.status_code == 202
+        run_uid = response.json()["data"]["run_uid"]
+        assert publish.call_count == 0
+        run = client.get(f"/v1/runs/{run_uid}", headers={"X-KB-ID": "review"}).json()["data"]
+        assert run["run_status"] == "QUEUED"
+        assert run["build_uid"] is None
 
         retry = client.post("/v1/documents?wait_timeout_ms=0", headers=headers, json=payload)
         assert retry.status_code == 202
-        assert retry.json()["data"]["run_uid"] != run_uid
-        assert publish.call_count == 2
+        assert retry.json()["data"]["run_uid"] == run_uid
+        assert retry.json()["data"]["idempotent_hit"] is True
+        assert publish.call_count == 0
 
 
 def test_pr02_ac04_sequential_dependency_failure_and_recovery_matrix(
@@ -1067,10 +1069,6 @@ def test_p1_03_short_wait_releases_db_pool_under_concurrency(tmp_path: Path) -> 
         )
         max_checked_out_during_dispatch = 0
 
-        async def _noop_dispatcher(**kwargs: Any) -> str:
-            """模拟仅入队不消费的异步派发器。"""
-            return f"queued-{kwargs['run_uid']}"
-
         async def _submit_one(idx: int) -> dict[str, Any]:
             """在独立请求级会话中提交一篇文档并等待 300ms 轮询超时。"""
             nonlocal max_checked_out_during_dispatch
@@ -1084,7 +1082,6 @@ def test_p1_03_short_wait_releases_db_pool_under_concurrency(tmp_path: Path) -> 
                     mime_type="text/markdown",
                     client_doc_id=f"p103-doc-{idx}",
                     wait_timeout_ms=300,
-                    dispatcher=_noop_dispatcher,
                     settings=cfg,
                 )
                 checked = bounded_engine.pool.checkedout()
@@ -1111,17 +1108,10 @@ def test_p1_04_slow_sync_broker_publish_does_not_block_event_loop(
     isolated_db: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """P1-04: 验证同步阻塞 0.25s 的 Broker 投递经线程池卸载后不阻塞同事件循环的 /v1/health/live 且遵守投递前 deadline。"""
+    """P1-04: 验证同步阻塞 0.25s 的 Broker 投递经线程池卸载后不阻塞同事件循环的 /v1/health/live。"""
     del isolated_db
     publish_timing: dict[str, float] = {}
-    post_publish_sleeps: list[float] = []
     real_asyncio_sleep = asyncio.sleep
-
-    async def _recording_sleep(delay: float, *args: Any, **kwargs: Any) -> Any:
-        """记录 Broker 派发完成后是否仍发生额外轮询休眠。"""
-        if "finished_at" in publish_timing:
-            post_publish_sleeps.append(float(delay))
-        return await real_asyncio_sleep(delay, *args, **kwargs)
 
     def _slow_sync_apply_async(*args: Any, **kwargs: Any) -> SimpleNamespace:
         """模拟同步阻塞 0.25s 的 Celery Broker 投递调用。"""
@@ -1132,7 +1122,6 @@ def test_p1_04_slow_sync_broker_publish_does_not_block_event_loop(
         return SimpleNamespace(id="slow-broker-task-p104")
 
     monkeypatch.setattr(ingest_tasks.run_ingest_task, "apply_async", _slow_sync_apply_async)
-    monkeypatch.setattr(document_service.asyncio, "sleep", _recording_sleep)
 
     app = create_app(
         BaseConfig(
@@ -1142,26 +1131,19 @@ def test_p1_04_slow_sync_broker_publish_does_not_block_event_loop(
         ),
     )
 
-    async def _run_concurrent_http() -> tuple[httpx.Response, float, httpx.Response, float]:
-        """在同一 asyncio 事件循环内并发触发慢派发 POST /v1/documents 与轻量 GET /v1/health/live。"""
+    async def _run_concurrent_http() -> tuple[str, httpx.Response, float]:
+        """在同一 asyncio 事件循环内并发触发慢派发 dispatch_ingest_task 与轻量 GET /v1/health/live。"""
         async with lifespan.lifespan(app):
             transport = httpx.ASGITransport(app=app)
             async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
 
-                async def _post_doc() -> tuple[httpx.Response, float]:
-                    resp = await client.post(
-                        "/v1/documents?wait_timeout_ms=100",
-                        headers={
-                            "X-KB-ID": "kb-p104",
-                        },
-                        json={
-                            "title": "slow-publish.md",
-                            "mime_type": "text/markdown",
-                            "content": "# Non-blocking dispatch verification",
-                            "client_doc_id": "p104-doc-001",
-                        },
+                async def _dispatch_job() -> str:
+                    return await ingest_tasks.dispatch_ingest_task(
+                        tenant_id="default-tenant",
+                        kb_id="kb-p104",
+                        doc_uid="doc-p104",
+                        run_uid="run-p104",
                     )
-                    return resp, time.perf_counter()
 
                 async def _probe_live() -> tuple[httpx.Response, float]:
                     while "started_at" not in publish_timing:
@@ -1170,16 +1152,13 @@ def test_p1_04_slow_sync_broker_publish_does_not_block_event_loop(
                     resp = await client.get("/v1/health/live")
                     return resp, time.perf_counter() - t0
 
-                (doc_resp, doc_finished_at), (live_resp, live_elapsed) = await asyncio.gather(_post_doc(), _probe_live())
-                post_publish_elapsed = doc_finished_at - publish_timing["finished_at"]
-                return doc_resp, post_publish_elapsed, live_resp, live_elapsed
+                task_id, (live_resp, live_elapsed) = await asyncio.gather(_dispatch_job(), _probe_live())
+                return task_id, live_resp, live_elapsed
 
-    doc_resp, post_publish_elapsed, live_resp, live_elapsed = asyncio.run(_run_concurrent_http())
+    task_id, live_resp, live_elapsed = asyncio.run(_run_concurrent_http())
+    assert task_id == "slow-broker-task-p104"
     assert live_resp.status_code == 200
     assert live_elapsed < 0.12, f"/v1/health/live 被慢同步派发阻塞: live_elapsed={live_elapsed:.3f}s"
-    assert doc_resp.status_code == 202
-    assert post_publish_sleeps == [], f"投递耗尽 wait_timeout_ms 预算后不应再追加轮询休眠: {post_publish_sleeps}"
-    assert post_publish_elapsed < 0.15, f"wait_timeout_ms 未沿用投递前 deadline: post_publish_elapsed={post_publish_elapsed:.3f}s"
 
 
 def test_pr02_ac02_p2_5_remote_worker_registered_tasks_mismatch_detection() -> None:

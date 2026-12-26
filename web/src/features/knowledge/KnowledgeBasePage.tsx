@@ -26,7 +26,7 @@ import { AppDialog, AppSheet } from '@/components/ui/overlays';
 import { AppInput, AppProgress, AppSelect, AppSwitch, SearchInput } from '@/components/ui/controls';
 import { TagPicker, type TagGroup } from '@/components/ui/tag-picker';
 import { formatBytes, formatRelativeTime, cn } from '@/lib/utils';
-import { formatApiError, kbApi } from '@/lib/api-client';
+import { formatApiError, isNetworkUncertainError, kbApi } from '@/lib/api-client';
 import { breakpoints, useMinWidth } from '@/hooks/useMediaQuery';
 import { useToast } from '@/components/ui/toast';
 import type {
@@ -35,8 +35,18 @@ import type {
   FileExtKind,
   KnowledgeBaseSummary,
   ReleaseHistoryRow,
+  UploadCapabilities,
   UploadQueueItem,
 } from '@/types/console';
+
+const DEFAULT_MAX_UPLOAD_BYTES = 104_857_600;
+
+function generateIdempotencyKey(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `console-${crypto.randomUUID()}`;
+  }
+  return `console-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
 
 const TAG_GROUPS: TagGroup[] = [
   { groupLabel: '安全等级', options: ['L1 常规', 'L2 受控', 'L3 核心'] },
@@ -167,8 +177,28 @@ export function KnowledgeBasePage({
   const [visionPolicy, setVisionPolicy] = useState<'strict' | 'allow_partial'>('strict');
   const [autoExtractTags, setAutoExtractTags] = useState(true);
   const [submittingUpload, setSubmittingUpload] = useState(false);
+  const [uploadCapabilities, setUploadCapabilities] = useState<UploadCapabilities | null>(null);
   const [pagination, setPagination] = useState<PaginationState>({ pageIndex: 0, pageSize: 8 });
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (!isLiveMode) return;
+    let active = true;
+    kbApi
+      .getUploadCapabilities(kb.kbId)
+      .then((caps) => {
+        if (active) setUploadCapabilities(caps);
+      })
+      .catch(() => {
+        // 能力探测失败时回退到默认上限，服务端仍执行最终权威校验
+      });
+    return () => {
+      active = false;
+    };
+  }, [isLiveMode, kb.kbId, uploadOpen]);
+
+  const effectiveMaxUploadBytes = uploadCapabilities?.max_upload_bytes ?? DEFAULT_MAX_UPLOAD_BYTES;
+  const effectiveWaitTimeoutMs = uploadCapabilities?.default_wait_timeout_ms ?? 0;
   const actionCallbacksRef = useRef({
     onCancelRun,
     onDeleteDocument,
@@ -496,15 +526,15 @@ export function KnowledgeBasePage({
     const fileList = files ? Array.from(files) : [];
     if (fileList.length === 0) return;
     const nextItems: UploadQueueItem[] = [];
-    const maxUploadBytes = 100 * 1024 * 1024;
     for (const file of fileList) {
       const ext = inferFileExt(file.name);
-      if (file.size > maxUploadBytes) {
-        pushToast(`${file.name} 超过单文件 100 MB 上传上限`, 'warning');
+      if (file.size > effectiveMaxUploadBytes) {
+        pushToast(`${file.name} 超过服务端单文件上传上限（${formatBytes(effectiveMaxUploadBytes)}）`, 'warning');
         continue;
       }
       nextItems.push({
         id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        idempotencyKey: generateIdempotencyKey(),
         clientDocId: buildStableClientDocId(kb.kbId, file),
         fileName: file.name,
         sizeBytes: file.size,
@@ -512,7 +542,9 @@ export function KnowledgeBasePage({
         mimeType: mimeFromExt(ext, file.type),
         rawFile: file,
         precheckStatus: 'ready',
-        precheckDetail: '已就绪，点击开始上传执行二进制直传与结构化解析',
+        precheckDetail: '已就绪，点击开始上传执行流式直传与异步受理',
+        uploadState: 'ready',
+        uploadProgressPct: 0,
         targetDirectoryId: uploadTargetDirId,
         tags: [...uploadExtraTags],
       });
@@ -532,10 +564,11 @@ export function KnowledgeBasePage({
     let queuedCount = 0;
     let idempotentCount = 0;
     const succeededIds = new Set<string>();
-    const failedErrors = new Map<string, string>();
+    const failedErrors = new Map<string, { message: string; uncertain: boolean; idempotencyKey: string }>();
 
     for (const item of runnable) {
       const mergedTags = Array.from(new Set([...inheritedTags, ...item.tags]));
+      const stableIdempotencyKey = item.idempotencyKey || generateIdempotencyKey();
       const stableClientDocId =
         item.clientDocId ||
         `console:${kb.kbId}:${item.fileName.replace(/\s+/g, '_').slice(0, 120)}:${item.sizeBytes}:${item.id}`.slice(0, 256);
@@ -566,10 +599,18 @@ export function KnowledgeBasePage({
       const hasBinary = Boolean(item.contentBase64);
       if (!item.rawFile && !hasBinary && !item.content) {
         const missingErr = '缺少本地文件内容，请重新选择文件';
-        failedErrors.set(item.id, missingErr);
+        failedErrors.set(item.id, { message: missingErr, uncertain: false, idempotencyKey: stableIdempotencyKey });
         pushToast(`${item.fileName} ${missingErr}`, 'warning');
         continue;
       }
+
+      setUploadQueue((prev) =>
+        prev.map((q) =>
+          q.id === item.id
+            ? { ...q, idempotencyKey: stableIdempotencyKey, uploadState: 'uploading', uploadProgressPct: 50, uploadError: undefined }
+            : q,
+        ),
+      );
 
       try {
         const result = item.rawFile
@@ -583,8 +624,13 @@ export function KnowledgeBasePage({
                 callerTags: mergedTags,
                 directoryId: uploadTargetDirId || undefined,
                 clientDocId: stableClientDocId,
+                mode: item.mode,
+                targetDocUid: item.targetDocUid,
+                expectedVersion: item.expectedVersion,
+                idempotencyKey: stableIdempotencyKey,
+                minBandwidthBps: uploadCapabilities?.min_bandwidth_bps,
               },
-              25000,
+              effectiveWaitTimeoutMs,
             )
           : await kbApi.submitDocument(
               kb.kbId,
@@ -594,11 +640,15 @@ export function KnowledgeBasePage({
                 content_base64: hasBinary ? item.contentBase64 : undefined,
                 mime_type: item.mimeType,
                 client_doc_id: stableClientDocId,
+                mode: item.mode,
+                target_doc_uid: item.targetDocUid,
+                expected_version: item.expectedVersion,
                 vision_policy: visionPolicy,
                 caller_tags: mergedTags,
                 directory_id: uploadTargetDirId || undefined,
               },
-              25000,
+              effectiveWaitTimeoutMs,
+              stableIdempotencyKey,
             );
         const isPending = result.ingest_status === 'QUEUED' || result.ingest_status === 'PROCESSING';
         onDocumentAdded({
@@ -631,9 +681,15 @@ export function KnowledgeBasePage({
           completedCount += 1;
         }
       } catch (err) {
-        const errMsg = formatApiError(err, '文档上传请求失败');
-        failedErrors.set(item.id, errMsg);
-        pushToast(`${item.fileName} 入库失败：${errMsg}`, 'danger');
+        const uncertain = isNetworkUncertainError(err);
+        const errMsg = uncertain
+          ? '结果未知，可按原提交键恢复查询/重试'
+          : formatApiError(err, '文档上传请求失败');
+        failedErrors.set(item.id, { message: errMsg, uncertain, idempotencyKey: stableIdempotencyKey });
+        pushToast(
+          uncertain ? `${item.fileName} 响应中断：${errMsg}` : `${item.fileName} 入库失败：${errMsg}`,
+          uncertain ? 'warning' : 'danger',
+        );
       }
     }
 
@@ -642,9 +698,15 @@ export function KnowledgeBasePage({
       prev
         .filter((q) => !succeededIds.has(q.id))
         .map((q) => {
-          const errMsg = failedErrors.get(q.id);
-          if (errMsg) {
-            return { ...q, uploadError: errMsg };
+          const failure = failedErrors.get(q.id);
+          if (failure) {
+            return {
+              ...q,
+              idempotencyKey: failure.idempotencyKey,
+              uploadState: failure.uncertain ? 'unknown_result' : 'error',
+              uploadProgressPct: 0,
+              uploadError: failure.message,
+            };
           }
           return q;
         }),
@@ -653,9 +715,9 @@ export function KnowledgeBasePage({
     if (succeededIds.size > 0) {
       const parts: string[] = [];
       if (completedCount > 0) parts.push(`${completedCount} 份已完成解析`);
-      if (queuedCount > 0) parts.push(`${queuedCount} 份已进入后台队列（完成后将自动刷新）`);
-      if (idempotentCount > 0) parts.push(`${idempotentCount} 份命中幂等复用既有文档`);
-      if (failedErrors.size > 0) parts.push(`${failedErrors.size} 份上传失败，请查看队列错误详情`);
+      if (queuedCount > 0) parts.push(`${queuedCount} 份已受理进入后台队列（完成后将自动刷新）`);
+      if (idempotentCount > 0) parts.push(`${idempotentCount} 份按提交键恢复既有任务`);
+      if (failedErrors.size > 0) parts.push(`${failedErrors.size} 份待处理，请查看队列状态`);
       pushToast(parts.join('，'), failedErrors.size > 0 ? 'warning' : queuedCount > 0 ? 'info' : 'success');
       if (failedErrors.size === 0) {
         onUploadOpenChange(false);
@@ -1375,7 +1437,9 @@ export function KnowledgeBasePage({
             <Upload className="w-4 h-4" strokeWidth={1.75} />
           </span>
           <span className="text-[13px] font-semibold text-nw-ink">点击选择文件加入解析队列</span>
-          <span className="text-[12px] text-nw-muted">支持 PDF、OFD、DOCX、XLSX、Markdown、TXT，单文件上限 100 MB</span>
+          <span className="text-[12px] text-nw-muted">
+            支持 PDF、OFD、DOCX、XLSX、Markdown、TXT，单文件上限 {formatBytes(effectiveMaxUploadBytes)}
+          </span>
         </div>
         <input
           ref={fileInputRef}
@@ -1397,35 +1461,58 @@ export function KnowledgeBasePage({
               key={item.id}
               className={cn(
                 'p-3 rounded-[10px] border bg-canvas flex flex-col gap-1.5',
-                item.uploadError ? 'border-semantic-danger-border' : 'border-nw-line',
+                item.uploadState === 'unknown_result'
+                  ? 'border-semantic-warning-border'
+                  : item.uploadError
+                    ? 'border-semantic-danger-border'
+                    : 'border-nw-line',
               )}
             >
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[13px] font-medium text-nw-ink truncate">{item.fileName}</span>
                 <AppBadge
                   tone={
-                    item.uploadError
-                      ? 'danger'
-                      : item.precheckStatus === 'ready'
-                        ? 'success'
-                        : item.precheckStatus === 'vision_required'
-                          ? 'warning'
-                          : 'danger'
+                    item.uploadState === 'unknown_result'
+                      ? 'warning'
+                      : item.uploadState === 'uploading'
+                        ? 'neutral'
+                        : item.uploadError
+                          ? 'danger'
+                          : item.precheckStatus === 'ready'
+                            ? 'success'
+                            : item.precheckStatus === 'vision_required'
+                              ? 'warning'
+                              : 'danger'
                   }
                 >
-                  {item.uploadError
-                    ? '上传失败'
-                    : item.precheckStatus === 'ready'
-                      ? '通过预检'
-                      : item.precheckStatus === 'vision_required'
-                        ? '需视觉解析'
-                        : item.precheckStatus === 'encrypted'
-                          ? '文件已加密'
-                          : '重复跳过'}
+                  {item.uploadState === 'unknown_result'
+                    ? '结果未知'
+                    : item.uploadState === 'uploading'
+                      ? '传输中'
+                      : item.uploadError
+                        ? '上传失败'
+                        : item.precheckStatus === 'ready'
+                          ? '通过预检'
+                          : item.precheckStatus === 'vision_required'
+                            ? '需视觉解析'
+                            : item.precheckStatus === 'encrypted'
+                              ? '文件已加密'
+                              : '重复跳过'}
                 </AppBadge>
               </div>
+              {item.uploadState === 'uploading' && (
+                <AppProgress value={item.uploadProgressPct ?? 50} ariaLabel={`${item.fileName} 传输进度`} />
+              )}
               <div className="flex items-center justify-between gap-2 text-[12px] text-nw-muted">
-                <span className={cn('truncate', item.uploadError && 'text-semantic-danger-ink')} title={item.uploadError || item.precheckDetail}>
+                <span
+                  className={cn(
+                    'truncate',
+                    item.uploadState === 'unknown_result'
+                      ? 'text-semantic-warning-ink'
+                      : item.uploadError && 'text-semantic-danger-ink',
+                  )}
+                  title={item.uploadError || item.precheckDetail}
+                >
                   {item.uploadError || item.precheckDetail}
                 </span>
                 <div className="flex items-center gap-2 shrink-0 tabular-nums">

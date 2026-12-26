@@ -59,8 +59,31 @@ export interface DocumentRecord {
   totalTokens?: number;
 }
 
+export interface UploadCapabilities {
+  max_upload_bytes: number;
+  multipart_overhead_bytes: number;
+  max_request_body_bytes: number;
+  max_inline_json_bytes: number;
+  temp_disk_budget_bytes: number;
+  default_wait_timeout_ms: number;
+  max_wait_timeout_ms: number;
+  min_bandwidth_bps: number;
+  vision_available: boolean;
+  supported_formats: string[];
+  allow_replace: boolean;
+}
+
+export interface TrackedActiveRun {
+  kbId: string;
+  docUid: string;
+  runUid: string;
+  title: string;
+  updatedAt: string;
+}
+
 export interface UploadQueueItem {
   id: string;
+  idempotencyKey?: string;
   clientDocId?: string;
   fileName: string;
   sizeBytes: number;
@@ -71,7 +94,12 @@ export interface UploadQueueItem {
   contentBase64?: string;
   precheckStatus: 'ready' | 'vision_required' | 'encrypted' | 'duplicate';
   precheckDetail: string;
+  uploadState?: 'ready' | 'uploading' | 'unknown_result' | 'accepted' | 'error';
+  uploadProgressPct?: number;
   uploadError?: string;
+  mode?: 'create' | 'replace';
+  targetDocUid?: string;
+  expectedVersion?: number;
   targetDirectoryId: string;
   tags: string[];
 }

@@ -352,30 +352,9 @@ def _build_flate_pdf_with_invisible_layer(*, visible_text: str, invisible_text: 
 def test_finding_1_and_2_async_ingest_rustfs_and_zip64_docpack(
     isolated_db: Path,
     isolated_rustfs_local_dir: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """验证 Finding #1（异步 202 + ID-only Worker 完整执行）与 Finding #2（RustFS 原件 + Indexed ZIP64 DocPack）。"""
+    """验证 Finding #1（异步 202 + ID-only Outbox 与 Worker 完整执行）与 Finding #2（RustFS 原件 + Indexed ZIP64 DocPack）。"""
     del isolated_db
-    dispatched_calls: list[dict[str, Any]] = []
-
-    async def _spy_dispatch_ingest_task(
-        *,
-        tenant_id: str,
-        kb_id: str,
-        doc_uid: str,
-        run_uid: str,
-        is_bulk: bool = False,
-    ) -> str:
-        dispatched_calls.append(
-            {
-                "tenant_id": tenant_id,
-                "kb_id": kb_id,
-                "doc_uid": doc_uid,
-                "run_uid": run_uid,
-                "is_bulk": is_bulk,
-            },
-        )
-        return f"spy-task-{run_uid}"
 
     content = (
         "# Async Corpus Ingestion Guide\n\n"
@@ -388,7 +367,6 @@ def test_finding_1_and_2_async_ingest_rustfs_and_zip64_docpack(
     expected_sha256 = hashlib.sha256(raw_bytes).hexdigest()
 
     app = create_ingest_app(BaseConfig(ENV="test", RUSTFS_LOCAL_DIR=str(isolated_rustfs_local_dir)))
-    monkeypatch.setattr(app.state, "ingest_dispatcher", _spy_dispatch_ingest_task)
     hdrs = _headers(tenant_id="tenant-async", kb_id="kb-async")
 
     with TestClient(app) as client:
@@ -413,16 +391,28 @@ def test_finding_1_and_2_async_ingest_rustfs_and_zip64_docpack(
         run_uid = submit_data["run_uid"]
         assert submit_data["ingest_status"] == DocumentIngestStatus.QUEUED.value
         assert submit_data["active_version"] == 0
+        assert submit_resp.headers.get("location") == f"/v1/runs/{run_uid}"
+        assert submit_resp.headers.get("idempotency-key")
 
-        # 验证仅传递 ID，严禁携带正文
-        assert len(dispatched_calls) == 1
-        assert dispatched_calls[0] == {
-            "tenant_id": "tenant-async",
-            "kb_id": "kb-async",
-            "doc_uid": doc_uid,
-            "run_uid": run_uid,
-            "is_bulk": False,
-        }
+        # 验证事务 Outbox 仅传递 ID，严禁携带正文
+        async def _load_outbox_payload() -> dict[str, Any]:
+            async with db_session.AsyncSessionLocal() as db:
+                ev = (
+                    await db.execute(
+                        select(KbOutboxEvent).where(
+                            KbOutboxEvent.tenant_id == "tenant-async",
+                            KbOutboxEvent.kb_id == "kb-async",
+                            KbOutboxEvent.doc_uid == doc_uid,
+                        ),
+                    )
+                ).scalar_one()
+                return dict(ev.payload_json or {})
+
+        outbox_payload = asyncio.run(_load_outbox_payload())
+        assert outbox_payload["action"] == "dispatch_ingest_run"
+        assert outbox_payload["run_uid"] == run_uid
+        assert outbox_payload["doc_uid"] == doc_uid
+        assert "ASYNC_RUSTFS_ZIP64_VERIFIED_991" not in json.dumps(outbox_payload, ensure_ascii=False)
 
         # Finding #2: 原件已落盘到隔离的 RUSTFS_LOCAL_DIR
         raw_disk_path = isolated_rustfs_local_dir / "kb-raw" / build_raw_key(expected_sha256)

@@ -74,6 +74,21 @@ class DocumentCreateIn(BaseModel):
         max_length=128,
         description="可选控制台归属目录标识",
     )
+    mode: Literal["auto", "create", "replace"] = Field(
+        default="auto",
+        description="提交意图模式（auto 自动兼容 / create 显式新增 / replace 显式换版）",
+    )
+    target_doc_uid: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=36,
+        description="显式换版目标文档全局唯一标识（mode=replace 时使用）",
+    )
+    expected_version: int | None = Field(
+        default=None,
+        ge=1,
+        description="显式换版期望当前最新版本号（不匹配返回 409/40914）",
+    )
 
     @model_validator(mode="after")
     def validate_content_source(self) -> "DocumentCreateIn":
@@ -100,6 +115,22 @@ class DocumentCreateIn(BaseModel):
         if self.content is not None:
             return self.content.encode("utf-8")
         raise ValueError("content 与 content_base64 至少需提供一项")
+
+
+class UploadCapabilitiesOut(BaseModel):
+    """服务端实时下发的上传能力、限额与观察等待配置契约。"""
+
+    max_upload_bytes: int = Field(..., ge=1, description="单文件 multipart 上传上限字节数（含上界）")
+    multipart_overhead_bytes: int = Field(..., ge=0, description="multipart 表单字段与边界额外预算字节数")
+    max_request_body_bytes: int = Field(..., ge=1, description="multipart 请求体总字节上限")
+    max_inline_json_bytes: int = Field(..., ge=1, description="POST /v1/documents 内联 JSON 载荷字节上限")
+    temp_disk_budget_bytes: int = Field(..., ge=1, description="服务端在途上传临时盘总预算字节数")
+    default_wait_timeout_ms: int = Field(..., ge=0, description="默认等待超时毫秒数（0 表示直接 202 异步受理）")
+    max_wait_timeout_ms: int = Field(..., ge=0, description="允许的最大只读观察等待毫秒数")
+    min_bandwidth_bps: int = Field(..., ge=1, description="传输超时计算所依据的最低支持带宽（字节/秒）")
+    vision_available: bool = Field(..., description="当前服务端是否已配置可用视觉解析能力")
+    supported_formats: list[str] = Field(default_factory=list, description="支持上传解析的文档格式扩展名列表")
+    allow_replace: bool = Field(default=True, description="是否允许通过 target_doc_uid / expected_version 显式换版")
 
 
 class DocumentSubmitOut(BaseModel):

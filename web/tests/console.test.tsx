@@ -463,14 +463,14 @@ describe('企业知识库服务控制台', () => {
     await user.upload(fileInput, sampleFile);
     await user.click(within(dialog).getByRole('button', { name: '开始上传与预检' }));
 
-    // 网络错误时：抽屉不关闭，队列保留失败项并展示“上传失败”与真实网络错误，绝不伪造 COMPLETED 文档
-    expect(await within(dialog).findByText('上传失败')).toBeInTheDocument();
-    expect(within(dialog).getByText(/网络连接异常或后端服务不可达/)).toBeInTheDocument();
+    // 网络错误或超时时：抽屉不关闭，队列保留原 Idempotency-Key 并展示“结果未知”提示，绝不伪造 COMPLETED 文档
+    expect(await within(dialog).findByText('结果未知')).toBeInTheDocument();
+    expect(within(dialog).getByText(/结果未知，可按原提交键恢复查询\/重试/)).toBeInTheDocument();
     expect(screen.queryByText(/24 切片/)).not.toBeInTheDocument();
 
-    // 第二次提交触发 AbortError 超时，同样不能伪造成功文档
+    // 第二次提交触发 AbortError 超时，同样保持结果未知且不能伪造成功文档
     await user.click(within(dialog).getByRole('button', { name: '开始上传与预检' }));
-    expect(await within(dialog).findByText(/请求超时/)).toBeInTheDocument();
+    expect(await within(dialog).findByText('结果未知')).toBeInTheDocument();
     expect(screen.queryByText(/24 切片/)).not.toBeInTheDocument();
   });
 

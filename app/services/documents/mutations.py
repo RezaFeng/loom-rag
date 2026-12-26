@@ -74,6 +74,9 @@ async def register_source_version(
     byte_size: int = 0,
     client_doc_id: str | None = None,
     doc_uid: str | None = None,
+    expected_version: int | None = None,
+    forbid_existing: bool = False,
+    require_existing: bool = False,
     directory_uid: str | None = None,
     std_series_key: str | None = None,
     std_year: int | None = None,
@@ -85,7 +88,7 @@ async def register_source_version(
     clock: Clock = default_clock,
     auto_commit: bool = False,
 ) -> SourceVersionRegistration:
-    """在 documents 域内登记不可变源版本并单调递增文档版本号（支持新建与换版）。"""
+    """在 documents 域内登记不可变源版本并单调递增文档版本号（支持新建、显式换版与期望版本 CAS）。"""
     now = normalize_clock_time(clock())
     now_ts = int(now.timestamp())
     is_pg = await _is_postgresql(db)
@@ -110,6 +113,30 @@ async def register_source_version(
             stmt = stmt.with_for_update()
         existing_doc = (await db.execute(stmt)).scalar_one_or_none()
 
+    if existing_doc is not None and forbid_existing:
+        raise TransitionConflictError(
+            detail=f"新增模式下业务文档标识已存在: client_doc_id={client_doc_id or existing_doc.client_doc_id}",
+            conflict_kind=TransitionConflictKind.STATE_CONFLICT,
+            status_code=409,
+            custom_code=40913,
+            error_code="CLIENT_DOC_ID_ALREADY_EXISTS",
+            stage="accept_submission",
+            retryable=False,
+            trace_id=trace_id,
+        )
+
+    if existing_doc is None and require_existing:
+        raise TransitionConflictError(
+            detail=f"待替换目标文档不存在: doc_uid={doc_uid or ''}, client_doc_id={client_doc_id or ''}",
+            conflict_kind=TransitionConflictKind.STATE_CONFLICT,
+            status_code=404,
+            custom_code=40401,
+            error_code="DOC_NOT_FOUND",
+            stage="accept_submission",
+            retryable=False,
+            trace_id=trace_id,
+        )
+
     if existing_doc is not None:
         if existing_doc.lifecycle_status == DocumentLifecycleStatus.DELETED.value:
             raise TransitionConflictError(
@@ -123,17 +150,38 @@ async def register_source_version(
                 trace_id=trace_id,
             )
 
-        next_version = int(existing_doc.latest_version) + 1
+        current_latest_version = int(existing_doc.latest_version)
+        if expected_version is not None and current_latest_version != int(expected_version):
+            raise TransitionConflictError(
+                detail=(f"文档换版期望版本冲突: doc_uid={existing_doc.doc_uid}, expected_version={expected_version}, actual_version={current_latest_version}"),
+                conflict_kind=TransitionConflictKind.STATE_CONFLICT,
+                status_code=409,
+                custom_code=40914,
+                error_code="DOC_VERSION_CONFLICT",
+                stage="accept_submission",
+                retryable=False,
+                trace_id=trace_id,
+                extra={
+                    "expected_version": int(expected_version),
+                    "actual_version": current_latest_version,
+                },
+            )
+
+        next_version = current_latest_version + 1
         next_revision = int(existing_doc.revision) + 1
+        cas_conditions = [
+            KbDocument.tenant_id == tenant_id,
+            KbDocument.kb_id == kb_id,
+            KbDocument.doc_uid == existing_doc.doc_uid,
+            KbDocument.revision == int(existing_doc.revision),
+            KbDocument.lifecycle_status != DocumentLifecycleStatus.DELETED.value,
+        ]
+        if expected_version is not None:
+            cas_conditions.append(KbDocument.latest_version == int(expected_version))
+
         cas_stmt = (
             update(KbDocument)
-            .where(
-                KbDocument.tenant_id == tenant_id,
-                KbDocument.kb_id == kb_id,
-                KbDocument.doc_uid == existing_doc.doc_uid,
-                KbDocument.revision == int(existing_doc.revision),
-                KbDocument.lifecycle_status != DocumentLifecycleStatus.DELETED.value,
-            )
+            .where(*cas_conditions)
             .values(
                 title=title,
                 mime_type=mime_type,

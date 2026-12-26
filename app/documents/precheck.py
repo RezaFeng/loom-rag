@@ -9,6 +9,7 @@ import struct
 import xml.etree.ElementTree as ET
 import zipfile
 import zlib
+from pathlib import Path
 from typing import Any
 
 from loguru import logger
@@ -443,6 +444,95 @@ def precheck_upload(
     return warnings
 
 
+def _file_has_scan_marker(file_path: Path, *, chunk_size: int = 262_144) -> bool:
+    """以固定窗口流式扫描文件中的显式扫描页标记，避免将大文本文件整份载入内存。"""
+    overlap = max(len(marker) for marker in _SCAN_PAGE_MARKERS)
+    tail = b""
+    with file_path.open("rb") as handle:
+        while True:
+            chunk = handle.read(chunk_size)
+            if not chunk:
+                return False
+            window = tail + chunk
+            if any(marker in window for marker in _SCAN_PAGE_MARKERS):
+                return True
+            tail = window[-overlap:] if len(window) >= overlap else window
+
+
+def precheck_upload_file(
+    file_path: Path,
+    *,
+    byte_size: int,
+    mime_type: str,
+    max_upload_bytes: int,
+    vision_providers: list[str],
+    vision_policy: str = "strict",
+    filename: str = "",
+    max_zip_uncompressed_bytes: int = DEFAULT_MAX_ZIP_UNCOMPRESSED_BYTES,
+    max_zip_compression_ratio: float = DEFAULT_MAX_ZIP_COMPRESSION_RATIO,
+    max_zip_entries: int = DEFAULT_MAX_ZIP_ENTRIES,
+) -> list[dict[str, Any]]:
+    """对已流式落盘的临时文件执行有界预检：纯文本/Markdown 零整份载入，二进制容器按需校验。"""
+    if byte_size <= 0:
+        raise CustomException(
+            status_code=400,
+            detail="上传文件不能为空",
+            custom_code=40030,
+        )
+
+    if byte_size > max_upload_bytes:
+        raise CustomException(
+            status_code=413,
+            detail=f"上传文件大小 {byte_size} 字节超出上限 {max_upload_bytes} 字节",
+            custom_code=41301,
+        )
+
+    with file_path.open("rb") as handle:
+        header_sample = handle.read(65_536)
+
+    if is_encrypted_ooxml_ole2(header_sample):
+        raise CustomException(
+            status_code=422,
+            detail="ERR_DOC_ENCRYPTED: 检测到密码加密的 OOXML OLE2 容器文档，请先解除密码保护",
+            custom_code=42202,
+        )
+
+    normalized_mime = mime_type.lower().strip()
+    has_vision = len(vision_providers) > 0
+    doc_format = detect_document_format(filename, header_sample, mime_type=normalized_mime)
+
+    if doc_format not in (_IMAGE_FORMATS | _OLE2_FORMATS | _ZIP_CONTAINER_FORMATS | {DocumentFormat.PDF}):
+        warnings: list[dict[str, Any]] = []
+        if _file_has_scan_marker(file_path) and not has_vision:
+            if vision_policy == "allow_partial":
+                warnings.append(
+                    {
+                        "code": "PARTIAL_VISION_SKIPPED",
+                        "message": "文档包含扫描页标记，已按 allow_partial 策略跳过扫描页",
+                    },
+                )
+            else:
+                raise CustomException(
+                    status_code=422,
+                    detail="ERR_PARTIAL_VISION_REQUIRED: 文档包含扫描页，请配置视觉服务或显式指定 allow_partial",
+                    custom_code=42205,
+                )
+        return warnings
+
+    raw_bytes = file_path.read_bytes()
+    return precheck_upload(
+        raw_bytes=raw_bytes,
+        mime_type=mime_type,
+        max_upload_bytes=max_upload_bytes,
+        vision_providers=vision_providers,
+        vision_policy=vision_policy,
+        filename=filename,
+        max_zip_uncompressed_bytes=max_zip_uncompressed_bytes,
+        max_zip_compression_ratio=max_zip_compression_ratio,
+        max_zip_entries=max_zip_entries,
+    )
+
+
 def _is_gb2312_level1_char(ch: str) -> bool:
     """判断单个汉字是否属于 GB2312 一级常用字（3,755 字）。"""
     try:
@@ -535,6 +625,7 @@ def spec_diff_veto(tag_a: str, tag_b: str) -> bool:
 
 __all__ = [
     "precheck_upload",
+    "precheck_upload_file",
     "probe_image_red_seal",
     "probe_image_skew_angle",
     "probe_text_garbled",

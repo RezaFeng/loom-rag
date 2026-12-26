@@ -30,6 +30,9 @@ RETIRED = {
     "binding_service",
     "release_service",
     "fencing_service",
+    "ingest_dispatcher",
+    "IngestTaskDispatcher",
+    "task_dispatch",
 }
 WORKER_ENTRIES = {"execute_claimed_ingest_run", "execute_ingest_job", "run_ingest_task"}
 
@@ -63,6 +66,8 @@ def cutover_errors(path: str, tree: ast.Module, stage: int = 0) -> list[str]:
             errors.append(f"{path}:{node.lineno} 禁止从已退役模块导入 {node.module}")
         if name in RETIRED or (path.startswith("app/api/") and name in WORKER_ENTRIES):
             errors.append(f"{path}:{node.lineno} 非法执行入口 {name}")
+        if (path in {"app/main.py", "app/services/document_service.py"} or path.startswith("app/api/")) and name == "dispatch_ingest_task":
+            errors.append(f"{path}:{node.lineno} PR05 受理与入口禁止直接同步调用 Broker 派发 {name}")
         if (
             path == "app/services/document_service.py"
             and isinstance(node, ast.AsyncFunctionDef)
@@ -70,6 +75,8 @@ def cutover_errors(path: str, tree: ast.Module, stage: int = 0) -> list[str]:
             and any(symbol(child) in WORKER_ENTRIES for child in ast.walk(node))
         ):
             errors.append(f"{path}:{node.lineno} 受理用例直接执行 Worker")
+        if path == "app/services/document_service.py" and isinstance(node, ast.Constant) and node.value in {50311, "50311"}:
+            errors.append(f"{path}:{node.lineno} PR05 受理用例禁止残留 PR02 同步 Broker 失败分支 50311")
         if (
             path.startswith("app/")
             and isinstance(node, ast.Constant)
@@ -194,6 +201,9 @@ def test_no_retired_paths() -> None:
         ("app/services/doc.py", "from app.services.fencing_service import claim_document_execution"),
         ("app/services/catalog/service.py", 'key = "console/t1/kb1/directories.json"'),
         ("app/services/access/service.py", 'key = "console/t1/credentials.json"'),
+        ("app/main.py", "from app.tasks.ingest_tasks import dispatch_ingest_task"),
+        ("app/main.py", "app.state.ingest_dispatcher = None"),
+        ("app/services/document_service.py", 'err = "50311"'),
     ],
 )
 def test_reintroduced_paths_are_detected(path: str, source: str) -> None:

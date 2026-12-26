@@ -272,6 +272,76 @@ class RustFSClient:
 
         return await self._run_sync(_put)
 
+    async def put_file(
+        self,
+        bucket: str,
+        key: str,
+        file_path: Path,
+        content_type: str = "application/octet-stream",
+        metadata: dict[str, str] | None = None,
+        *,
+        chunk_size: int = 1024 * 1024,
+    ) -> dict[str, Any]:
+        """从本地临时文件流式上传对象到指定桶与对象键，避免大文件整份载入内存。"""
+        source_path = Path(file_path)
+
+        if self.use_local_backend:
+            target_path = self.resolve_local_path(bucket, key)
+
+            def _put_file_local() -> dict[str, Any]:
+                """在同步线程中按固定块流式复制并原子替换本地持久化对象。"""
+                if not source_path.is_file():
+                    raise FileNotFoundError(f"待上传临时文件不存在: {source_path}")
+                target_path.parent.mkdir(parents=True, exist_ok=True)
+                fd, tmp_name = tempfile.mkstemp(prefix=".loom_tmp_", dir=str(target_path.parent))
+                tmp_path = Path(tmp_name)
+                hasher = hashlib.sha256()
+                total_bytes = 0
+                try:
+                    with source_path.open("rb") as src, os.fdopen(fd, "wb") as dst:
+                        while True:
+                            chunk = src.read(chunk_size)
+                            if not chunk:
+                                break
+                            dst.write(chunk)
+                            hasher.update(chunk)
+                            total_bytes += len(chunk)
+                        dst.flush()
+                        os.fsync(dst.fileno())
+                    os.replace(tmp_path, target_path)
+                except Exception:
+                    tmp_path.unlink(missing_ok=True)
+                    raise
+
+                return {
+                    "ETag": f'"{hasher.hexdigest()}"',
+                    "ContentLength": total_bytes,
+                    "ContentType": content_type,
+                    "Metadata": dict(metadata or {}),
+                    "LocalPath": str(target_path),
+                }
+
+            return await self._run_sync(_put_file_local)
+
+        def _put_file_s3() -> dict[str, Any]:
+            """在同步线程中通过 boto3 upload_fileobj 流式分片上传对象。"""
+            if not source_path.is_file():
+                raise FileNotFoundError(f"待上传临时文件不存在: {source_path}")
+            client = self._get_client()
+            extra_args: dict[str, Any] = {"ContentType": content_type}
+            if metadata:
+                extra_args["Metadata"] = dict(metadata)
+            total_bytes = source_path.stat().st_size
+            with source_path.open("rb") as handle:
+                client.upload_fileobj(handle, bucket, key, ExtraArgs=extra_args)
+            return {
+                "ContentLength": total_bytes,
+                "ContentType": content_type,
+                "Metadata": dict(metadata or {}),
+            }
+
+        return await self._run_sync(_put_file_s3)
+
     async def get_object(self, bucket: str, key: str) -> bytes:
         """异步读取指定桶与对象键的完整字节内容。"""
         return await self.get_object_range(bucket=bucket, key=key)

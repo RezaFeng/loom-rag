@@ -604,6 +604,7 @@ async def claim_pending_outbox_batch(
     stmt = (
         select(KbOutboxEvent)
         .where(
+            KbOutboxEvent.event_type != OutboxEventType.DISPATCH_INGEST.value,
             KbOutboxEvent.done_mask.bitwise_and(KbOutboxEvent.target_mask) != KbOutboxEvent.target_mask,
             KbOutboxEvent.retry_count < max_retries,
             or_(

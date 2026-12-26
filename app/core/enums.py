@@ -262,6 +262,7 @@ class BBoxPrecision(StrEnum):
 class OutboxEventType(StrEnum):
     """事务发件箱异步同步事件类型枚举。"""
 
+    DISPATCH_INGEST = "DISPATCH_INGEST"
     UPSERT_INDEX = "UPSERT_INDEX"
     DELETE_VERSION = "DELETE_VERSION"
     STATUS_SWITCH = "STATUS_SWITCH"

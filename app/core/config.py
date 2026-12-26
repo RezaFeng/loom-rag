@@ -6,6 +6,7 @@
 
 import json
 import os
+import tempfile
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -143,6 +144,15 @@ class BaseConfig(BaseSettings):
     KB_LLM_TAGGING_ENABLED: bool = False
     KB_ENABLE_CONSOLE: bool = True
     KB_MAX_UPLOAD_BYTES: int = 104857600
+    KB_MULTIPART_OVERHEAD_BYTES: int = 2097152
+    KB_MAX_INLINE_JSON_BYTES: int = 10485760
+    KB_UPLOAD_TEMP_DIR: str = str(Path(tempfile.gettempdir()) / "loom-rag")
+    KB_TEMP_DISK_BUDGET_BYTES: int = 536870912
+    KB_DEFAULT_WAIT_TIMEOUT_MS: int = 0
+    KB_MAX_WAIT_TIMEOUT_MS: int = 60000
+    KB_UPLOAD_MIN_BANDWIDTH_BPS: int = 131072
+    KB_UPLOAD_STALL_TIMEOUT_SECONDS: float = 30.0
+    KB_RAW_OBJECT_LEASE_GRACE_SECONDS: int = 120
     KB_VISION_PROVIDERS: list[str] = []
     KB_CONSOLE_DIST_DIR: str = "web/dist"
     KB_STRICT_INTEGRATION: bool = False

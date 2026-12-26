@@ -15,6 +15,8 @@ from fastapi import Request, Response
 from loguru import logger
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 
+from app.core.config import get_config
+from app.core.response import api_response
 from app.core.telemetry import (
     PRESIGNED_QUERY_MARKERS,
     SENSITIVE_EXACT_KEYS,
@@ -188,11 +190,116 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
             reset_trace_context(tokens)
 
 
+class _BodyBudgetExceededError(Exception):
+    """内部控制流异常：用于流式接收体超限时立即中止并输出 413 响应。"""
+
+    def __init__(self, *, limit_bytes: int, detail: str) -> None:
+        super().__init__(detail)
+        self.limit_bytes = limit_bytes
+        self.detail = detail
+
+
+class RequestBodyBudgetMiddleware:
+    """纯 ASGI 请求体预算中间件：在解析表单或 JSON 前强制拦截超大上传与内联载荷（支持无 Content-Length 流式分块）。"""
+
+    def __init__(self, app: Any) -> None:
+        """保存下游 ASGI 应用实例。"""
+        self.app = app
+
+    @staticmethod
+    def _resolve_budget(scope: dict[str, Any]) -> tuple[int, str] | None:
+        """按请求路径与当前动态配置计算请求体总字节预算。"""
+        if scope.get("method") != "POST":
+            return None
+        path = str(scope.get("path") or "").rstrip("/")
+        app_obj = scope.get("app")
+        app_state = getattr(app_obj, "state", None)
+        settings = getattr(app_state, "settings", None)
+        if settings is None:
+            settings = get_config()
+
+        if path == "/v1/documents/upload":
+            max_upload = max(1, int(getattr(settings, "KB_MAX_UPLOAD_BYTES", 104_857_600)))
+            overhead = max(0, int(getattr(settings, "KB_MULTIPART_OVERHEAD_BYTES", 2_097_152)))
+            limit = max_upload + overhead
+            return limit, f"上传请求体总大小超过上限 {limit} 字节（文件上限 {max_upload} + 表单开销 {overhead}）"
+        if path == "/v1/documents":
+            limit = max(1, int(getattr(settings, "KB_MAX_INLINE_JSON_BYTES", 10_485_760)))
+            return limit, f"内联 JSON 请求体超过上限 {limit} 字节，大文件请改用 POST /v1/documents/upload 流式上传"
+        return None
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        """执行 Content-Length 预检与流式分块增量计数，超限时立即返回 413/41301。"""
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        budget_info = self._resolve_budget(scope)
+        if budget_info is None:
+            await self.app(scope, receive, send)
+            return
+
+        limit_bytes, detail = budget_info
+        for raw_key, raw_val in scope.get("headers") or ():
+            if raw_key.lower() == b"content-length":
+                try:
+                    content_length = int(raw_val.decode("ascii").strip())
+                except (UnicodeDecodeError, ValueError):
+                    break
+                if content_length > limit_bytes:
+                    await self._send_413(scope, receive, send, detail=detail)
+                    return
+                break
+
+        received_bytes = 0
+        budget_exceeded = False
+        response_started = False
+
+        async def _bounded_receive() -> dict[str, Any]:
+            nonlocal received_bytes, budget_exceeded
+            message: dict[str, Any] = await receive()
+            if message.get("type") == "http.request":
+                body = message.get("body") or b""
+                received_bytes += len(body)
+                if received_bytes > limit_bytes:
+                    budget_exceeded = True
+                    raise _BodyBudgetExceededError(limit_bytes=limit_bytes, detail=detail)
+            return message
+
+        async def _tracking_send(message: dict[str, Any]) -> None:
+            nonlocal response_started
+            if budget_exceeded:
+                return
+            if message.get("type") == "http.response.start":
+                response_started = True
+            await send(message)
+
+        try:
+            await self.app(scope, _bounded_receive, _tracking_send)
+        except _BodyBudgetExceededError:
+            budget_exceeded = True
+
+        if budget_exceeded and not response_started:
+            await self._send_413(scope, receive, send, detail=detail)
+
+    @staticmethod
+    async def _send_413(scope: dict[str, Any], receive: Any, send: Any, *, detail: str) -> None:
+        """输出统一格式的 413/41301 JSON 错误响应。"""
+        response = api_response(
+            http_code=413,
+            code=41301,
+            message=detail,
+            data={"error_code": "PAYLOAD_TOO_LARGE", "limit_exceeded": True},
+        )
+        await response(scope, receive, send)
+
+
 __all__ = [
     "MAX_LOG_BODY_BYTES",
     "PRESIGNED_QUERY_MARKERS",
     "SENSITIVE_EXACT_KEYS",
     "SENSITIVE_KEYWORDS",
+    "RequestBodyBudgetMiddleware",
     "RequestContextMiddleware",
     "mask_mapping",
     "mask_presigned_url",
