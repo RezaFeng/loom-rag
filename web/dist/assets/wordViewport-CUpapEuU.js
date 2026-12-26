@@ -1,0 +1,1 @@
+function l(t){return Number.isFinite(t)&&t>0}function o(t,i,e){return Math.min(e,Math.max(i,t))}function u(t,i){var e,n;const r=(e=i.viewportWidth)!==null&&e!==void 0?e:t.clientWidth,h=(n=i.viewportHeight)!==null&&n!==void 0?n:t.clientHeight;return[r,h,t.clientWidth,t.clientHeight].every(l)?{width:r,height:h}:null}export{l as c,o as h,u as l};
