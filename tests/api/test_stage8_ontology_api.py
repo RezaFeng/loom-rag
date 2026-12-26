@@ -27,6 +27,7 @@ from app.models.ontology import KbConcept, KbOntologyRule
 from app.pipelines.contracts import ChunkRecord, QueryPlan, RecallHit
 from app.retrieval.index_backend import chunk_index_store
 from app.services import ontology_service
+from app.services.evidence.search import execute_retrieval
 from app.services.ontology_service import (
     create_concept,
     create_entity,
@@ -35,7 +36,6 @@ from app.services.ontology_service import (
     recall_chunks_by_concepts,
     review_assertion,
 )
-from app.services.retrieval_service import execute_retrieval
 from tests.ingest_support import create_ingest_app, submit_with_test_worker
 
 

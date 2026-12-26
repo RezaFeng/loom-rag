@@ -34,7 +34,7 @@ from app.models.base import shanghai_now
 from app.models.document import KbDocument
 from app.models.taxonomy import KbTableMeta
 from app.services.document_service import delete_document
-from app.services.table_service import list_structured_tables, query_structured_table
+from app.services.evidence.tables import list_structured_tables, query_structured_table
 from tests.ingest_support import create_ingest_app, submit_with_test_worker
 
 

@@ -35,7 +35,7 @@ from app.documents.table_store import (
     validate_readonly_duckdb_sql,
 )
 from app.integrations.storage import RustFSClient
-from app.services.table_service import list_structured_tables, query_structured_table
+from app.services.evidence.tables import list_structured_tables, query_structured_table
 from tests.ingest_support import submit_with_test_worker
 
 

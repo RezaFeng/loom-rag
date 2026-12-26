@@ -24,19 +24,19 @@
 
 | 退役对象 | 正式替代入口 | 生产、测试及外部调用方 | 唯一退出 PR | 删除验证 |
 | --- | --- | --- | --- | --- |
-| 按最新任务推断可见版本、扁平 document_service 和 table_service 直接写 | evidence 读取生效指针，各领域用例负责写入 | 控制台、REST、Dify、MCP、表格与引用测试 | PR08 | 两个文件的历史写权限清零，读模型只读 |
+| 按最新任务推断可见版本、扁平 `document_service.py` 与 `table_service.py` 直接写、`retrieval_service.py`、`execute_claimed_ingest_run`、`fenced_update_document` | `app/services/evidence/`（`visibility.py`、`reader.py`、`tables.py`、`search.py`）纯只读读取生效指针；`documents/mutations.py`、`publication/tables.py`、`publication/mutations.py`、`ingestion/worker_runner.py` 负责写入 | REST (`/v1/retrieve`, `/v1/documents/*`, `/v1/tables/*`, `/v1/dify/retrieval`)、MCP (`kb_search`/`kb_inspect_doc`/`kb_read`/`kb_query_table`)、Web 控制台、单元/API/集成测试 | PR08 | `LEGACY_PRE_REFACTOR_WRITE_ALLOWLIST` / `LEGACY_PRE_REFACTOR_OPAQUE_VALUES_ALLOWLIST` / `LEGACY_PRE_REFACTOR_PROTECTED_COLUMN_ALLOWLIST` 中 `document_service.py` 与 `table_service.py` 清零；`test_architecture_constraints.py` + `test_cutover.py` 51/51 PASS；`evidence/` 零写库 |
 
 ## 验收矩阵
 
-| 编号 | 输入或操作 | 预期结果与禁止的副作用 | 复核证据 |
-| --- | --- | --- | --- |
-| PR08-AC01 | 经网关上传 Markdown 和中文 PDF，刷新再检索与精读 | 两份任务可恢复观察，8.2 和 PDF 第 1、2 页目标短语与独立预期一致，可跳到对应原文 | 浏览器录像或步骤、请求及引用 |
-| PR08-AC02 | 同一主体用 REST、MCP 搜索及精读，回放 Dify，再访问原件、页图、DOM、切片、归档和表格入口 | 各入口共享可见集合和版本，引用解析到同一构建，精度与原件相符 | 按 doc_uid、版本和构建核对结果 |
-| PR08-AC03 | 对两类样本分别换版、注入失败、重试并成功 | v1 可读且界面揭示 v2 失败。恢复后仅新内容可见，旧游标报告版本变化 | 任务链、旧游标与新旧命中 |
-| PR08-AC04 | B 主体证实哨兵存在，A 主体改库、复用 B 的引用、游标及资源标识 | 发现、分面、诊断和内容零泄露，直接越权拒绝 | 双主体回放和返回条数 |
-| PR08-AC05 | 已拿到引用后撤权，再恢复权限并删除，复用旧链接发新请求 | 撤权立即拒绝，删除后搜索零命中、原件和 DOM 404、MCP 读取失败，缓存入口遵守相同校验 | 撤权及删除前后各入口结果 |
-| PR08-AC06 | 分别停 PG、停索引、查询无匹配词或返回降级成功 | 无法核验权限或版本时拒绝读取。依赖失败、真实空结果、降级有可区分反馈和 trace_id | 浏览器错误态与后端响应 |
-| PR08-AC07 | 最新任务失败后从每个协议读取旧生效版并撤权 | 先读到同一生效构建，撤权后所有入口拒绝 | 跨入口回放和越域写反例 |
+| 编号 | 输入或操作 | 预期结果与禁止的副作用 | 复核证据 | 状态 |
+| --- | --- | --- | --- | --- |
+| PR08-AC01 | 经网关上传 Markdown 和中文 PDF，刷新再检索与精读 | 两份任务可恢复观察，8.2 和 PDF 第 1、2 页目标短语与独立预期一致，可跳到对应原文 | `tests/integration/test_pr08_evidence_closed_loop.py::test_pr08_ac01_ac02_upload_publish_and_cross_protocol_provenance`（真实 PG16 + RustFS + OpenSearch） | PASS |
+| PR08-AC02 | 同一主体用 REST、MCP 搜索及精读，回放 Dify，再访问原件、页图、DOM、切片、归档和表格入口 | 各入口共享可见集合和版本，引用解析到同一构建，精度与原件相符 | `tests/integration/test_pr08_evidence_closed_loop.py::test_pr08_ac01_ac02_upload_publish_and_cross_protocol_provenance` | PASS |
+| PR08-AC03 | 对两类样本分别换版、注入失败、重试并成功 | v1 可读且界面揭示 v2 失败。恢复后仅新内容可见，旧游标报告版本变化 | `tests/integration/test_pr08_evidence_closed_loop.py::test_pr08_ac03_ac07_replace_v2_failure_recovery_cursor_and_revocation` + `web/tests/pr08-evidence-console.test.tsx` | PASS |
+| PR08-AC04 | B 主体证实哨兵存在，A 主体改库、复用 B 的引用、游标及资源标识 | 发现、分面、诊断和内容零泄露，直接越权拒绝 | `tests/integration/test_pr08_evidence_closed_loop.py::test_pr08_ac04_ac05_dual_principal_isolation_and_delete_all_endpoints` | PASS |
+| PR08-AC05 | 已拿到引用后撤权，再恢复权限并删除，复用旧链接发新请求 | 撤权立即拒绝，删除后搜索零命中、原件和 DOM 404、MCP 读取失败，缓存入口遵守相同校验 | `tests/integration/test_pr08_evidence_closed_loop.py::test_pr08_ac04_ac05_dual_principal_isolation_and_delete_all_endpoints` + `test_pr01_ac10` | PASS |
+| PR08-AC06 | 分别停 PG、停索引、查询无匹配词或返回降级成功 | 无法核验权限或版本时拒绝读取。依赖失败、真实空结果、降级有可区分反馈和 trace_id | `tests/integration/test_pr08_evidence_closed_loop.py::test_pr08_ac06_fail_closed_pg_opensearch_empty_and_degraded` + `web/tests/pr08-evidence-console.test.tsx` | PASS |
+| PR08-AC07 | 最新任务失败后从每个协议读取旧生效版并撤权 | 先读到同一生效构建，撤权后所有入口拒绝 | `tests/integration/test_pr08_evidence_closed_loop.py::test_pr08_ac03_ac07_replace_v2_failure_recovery_cursor_and_revocation` + `test_architecture_constraints.py` + `test_cutover.py` | PASS |
 
 ## 验证入口
 

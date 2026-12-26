@@ -138,7 +138,7 @@ async def create_api_credential(
 
     raw_secret = f"lk-rag-{secrets.token_hex(12)}"
     prefix = f"{raw_secret[:11]}...{raw_secret[-4:]}"
-    credential_uid = f"cred-{generate_uuid7()[:10]}"
+    credential_uid = f"cred-{secrets.token_hex(8)}"
 
     row = KbCredential(
         credential_uid=credential_uid,

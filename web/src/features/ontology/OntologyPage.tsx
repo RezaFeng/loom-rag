@@ -143,6 +143,7 @@ export function OntologyPage({
   const effectiveReplacingDocUid = replacingDocUid || documents[0]?.docUid || '';
 
   useEffect(() => {
+    if (!isLiveMode) return;
     let active = true;
     Promise.allSettled([
       kbApi.listConcepts(kbId),

@@ -14,7 +14,7 @@ from app.api.deps import TenantScope, get_db_session, get_tenant_scope
 from app.core.response import api_response
 from app.schemas.common import ApiResponseOut
 from app.schemas.retrieval import RetrieveIn, RetrieveOut
-from app.services.retrieval_service import execute_retrieval
+from app.services.evidence.search import execute_retrieval
 
 router = APIRouter(tags=["知识检索"])
 
@@ -43,6 +43,7 @@ async def retrieve_knowledge(
         top_k=payload.top_k,
         include_abolished=payload.include_abolished,
         allow_historical=scope.allow_historical,
+        authorized_kb_ids=scope.authorized_kb_ids,
         tag_filters=payload.tag_filters,
         query_facts=payload.query_facts,
         debug_trace=payload.debug_trace,

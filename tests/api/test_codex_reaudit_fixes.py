@@ -40,7 +40,7 @@ from app.integrations.vision_spi import (
 )
 from app.models.document import KbDocChunk, KbDocument, KbIngestRun
 from app.retrieval.index_backend import chunk_index_store
-from app.services.document_service import execute_claimed_ingest_run
+from app.services.ingestion.worker_runner import run_ingest_worker_job
 from app.tasks import ingest_tasks
 from tests.ingest_support import MemoryIndices, OpenSearchTestClient, create_ingest_app
 
@@ -1538,21 +1538,21 @@ def test_windowed_pass_runner_70_pages_stitching_heading_and_pixel_shrink(isolat
         queued_data = r_queued.json()["data"]
 
         async def _run_with_tight_pixel_budget() -> dict[str, Any] | None:
-            async with db_session.AsyncSessionLocal() as db:
-                return await execute_claimed_ingest_run(
-                    db,
-                    tenant_id="tenant-win",
-                    kb_id="kb-win",
-                    doc_uid=queued_data["doc_uid"],
-                    run_uid=queued_data["run_uid"],
-                    storage_client=app.state.rustfs_client,
-                    vision_registry=app.state.vision_registry,
-                    window_budget=tight_budget,
-                )
+            return await run_ingest_worker_job(
+                db_session.AsyncSessionLocal,
+                tenant_id="tenant-win",
+                kb_id="kb-win",
+                doc_uid=queued_data["doc_uid"],
+                run_uid=queued_data["run_uid"],
+                storage_client=app.state.rustfs_client,
+                vision_registry=app.state.vision_registry,
+                window_budget=tight_budget,
+                settings=app.state.settings,
+            )
 
         shrunk_exec = asyncio.run(_run_with_tight_pixel_budget())
         assert shrunk_exec is not None
-        assert shrunk_exec["ingest_status"] == DocumentIngestStatus.COMPLETED.value
+        assert shrunk_exec["status"] == "completed"
 
         shrunk_run = client.get(f"/v1/runs/{queued_data['run_uid']}", headers=hdrs).json()["data"]
         shrunk_cps = shrunk_run["checkpoint"]["window_checkpoints"]

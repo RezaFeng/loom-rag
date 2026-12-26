@@ -35,7 +35,7 @@ from app.main import create_app
 from app.models.document import KbDocChunk, KbDocTree, KbDocument
 from app.pipelines.contracts import DOMNode, UnifiedDOM
 from app.schemas.mcp import JSONRPC_INVALID_PARAMS, get_mcp_tool_descriptors
-from app.services.table_service import persist_structured_tables_for_build
+from app.services.publication.tables import persist_structured_tables_for_build
 from app.utils.uuid_tools import deterministic_uuid5, generate_uuid7
 
 

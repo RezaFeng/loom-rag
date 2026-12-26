@@ -36,18 +36,20 @@ from app.schemas.document import (
 from app.services.document_service import (
     cancel_ingest_run,
     delete_document,
+    get_ingest_run,
+    list_outbox_events,
+    reparse_document,
+    submit_document,
+)
+from app.services.documents.mutations import update_document_metadata
+from app.services.evidence.reader import (
     get_document_detail,
     get_document_dom,
     get_document_page_preview,
     get_document_raw_file,
-    get_ingest_run,
     list_document_chunks,
     list_documents,
-    list_outbox_events,
     read_document_docpack,
-    reparse_document,
-    submit_document,
-    update_document_metadata,
 )
 from app.services.ingestion.upload_streaming import (
     UPLOAD_STREAM_CHUNK_BYTES,
@@ -400,6 +402,7 @@ async def read_document_dom(
         tenant_id=scope.tenant_id,
         kb_id=scope.kb_id,
         doc_uid=doc_uid,
+        authorized_kb_ids=scope.authorized_kb_ids,
     )
     return api_response(data=dom_payload)
 
@@ -432,6 +435,7 @@ async def read_docpack_resource(
         kb_id=scope.kb_id,
         doc_uid=doc_uid,
         entry_name=entry,
+        authorized_kb_ids=scope.authorized_kb_ids,
         storage_client=storage_client,
         settings=settings,
     )
@@ -458,6 +462,7 @@ async def read_document_page_preview(
         kb_id=scope.kb_id,
         doc_uid=doc_uid,
         page_no=page_no,
+        authorized_kb_ids=scope.authorized_kb_ids,
         storage_client=storage_client,
         settings=settings,
     )
@@ -490,6 +495,7 @@ async def read_document_raw(
         tenant_id=scope.tenant_id,
         kb_id=scope.kb_id,
         doc_uid=doc_uid,
+        authorized_kb_ids=scope.authorized_kb_ids,
         storage_client=storage_client,
         settings=settings,
     )
@@ -524,6 +530,7 @@ async def read_document_chunks(
         doc_uid=doc_uid,
         page=page,
         size=size,
+        authorized_kb_ids=scope.authorized_kb_ids,
     )
     return api_response(data=page_data)
 

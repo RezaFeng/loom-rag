@@ -15,7 +15,8 @@ from app.core.enums import DocumentIngestStatus, IngestRunStatus
 from app.db import session as db_session
 from app.main import create_app
 from app.models.document import KbDocBuild, KbDocTree, KbDocument, KbIngestRun
-from app.services.document_service import execute_claimed_ingest_run, submit_document
+from app.services.document_service import submit_document
+from app.services.ingestion.worker_runner import run_ingest_worker_job
 
 
 async def _consume_queued_runs_once(
@@ -47,16 +48,15 @@ async def _consume_queued_runs_once(
             continue
         seen_run_uids.add(run_uid)
         consumed = True
-        async with db_session.AsyncSessionLocal() as worker:
-            await execute_claimed_ingest_run(
-                worker,
-                tenant_id=str(row.tenant_id),
-                kb_id=str(row.kb_id),
-                doc_uid=str(row.doc_uid),
-                run_uid=run_uid,
-                worker_id="fixture-worker",
-                **resources,
-            )
+        await run_ingest_worker_job(
+            db_session.AsyncSessionLocal,
+            tenant_id=str(row.tenant_id),
+            kb_id=str(row.kb_id),
+            doc_uid=str(row.doc_uid),
+            run_uid=run_uid,
+            worker_id="fixture-worker",
+            **resources,
+        )
     return consumed
 
 
@@ -139,19 +139,18 @@ async def submit_with_test_worker(db: AsyncSession, **submission: Any) -> dict[s
     doc_uid = str(receipt["doc_uid"])
     run_uid = str(receipt["run_uid"])
 
-    async with db_session.AsyncSessionLocal() as worker:
-        await execute_claimed_ingest_run(
-            worker,
-            tenant_id=tenant_id,
-            kb_id=kb_id,
-            doc_uid=doc_uid,
-            run_uid=run_uid,
-            worker_id="fixture-worker",
-            settings=submission.get("settings"),
-            storage_client=submission.get("storage_client"),
-            store=store,
-            opensearch_gateway=gateway,
-        )
+    await run_ingest_worker_job(
+        db_session.AsyncSessionLocal,
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        doc_uid=doc_uid,
+        run_uid=run_uid,
+        worker_id="fixture-worker",
+        settings=submission.get("settings"),
+        storage_client=submission.get("storage_client"),
+        store=store,
+        opensearch_gateway=gateway,
+    )
 
     async with db_session.AsyncSessionLocal() as read_db:
         doc = (
@@ -220,6 +219,11 @@ class MemoryIndices(dict[str, dict[str, dict[str, Any]]]):
     async def create(self, *, index: str, body: dict[str, Any]) -> None:
         """按名称创建空索引。"""
         self.setdefault(index, {})
+
+    async def refresh(self, *, index: str) -> dict[str, Any]:
+        """内存索引即时可见，返回标准 OpenSearch refresh 响应。"""
+        self.setdefault(index, {})
+        return {"_shards": {"total": 1, "successful": 1, "failed": 0}}
 
 
 class OpenSearchTestClient:

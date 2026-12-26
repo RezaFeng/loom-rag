@@ -909,6 +909,56 @@ async def stage_build_artifacts_in_tx(
     return build_res
 
 
+async def update_build_metadata_in_tx(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    build_uid: str,
+    tags: list[str] | None = None,
+    directory_id: str | None = None,
+    normalized_facets: list[str] | None = None,
+) -> list[KbDocChunk]:
+    """在 publication 域内原子更新指定构建清单的目录/标签元数据及关联切块的标签分面。"""
+    build = (
+        await db.execute(
+            select(KbDocBuild).where(
+                KbDocBuild.tenant_id == tenant_id,
+                KbDocBuild.kb_id == kb_id,
+                KbDocBuild.build_uid == build_uid,
+            ),
+        )
+    ).scalar_one_or_none()
+    if build is not None:
+        manifest = dict(build.manifest_json or {})
+        if tags is not None:
+            manifest["caller_tags"] = [t.strip() for t in tags if t.strip()]
+        if directory_id is not None:
+            manifest["directory_id"] = directory_id
+        build.manifest_json = manifest
+
+    updated_chunks: list[KbDocChunk] = []
+    if normalized_facets is not None:
+        updated_chunks = list(
+            (
+                await db.execute(
+                    select(KbDocChunk).where(
+                        KbDocChunk.tenant_id == tenant_id,
+                        KbDocChunk.kb_id == kb_id,
+                        KbDocChunk.build_uid == build_uid,
+                    ),
+                )
+            )
+            .scalars()
+            .all(),
+        )
+        for chunk in updated_chunks:
+            chunk.tags_json = list(normalized_facets)
+
+    await db.flush()
+    return updated_chunks
+
+
 __all__ = [
     "ClaimedDispatchEvent",
     "advance_outbox_target_delivery",
@@ -922,4 +972,5 @@ __all__ = [
     "reopen_dead_outbox_target_in_tx",
     "revoke_active_pointers_for_document",
     "stage_build_artifacts_in_tx",
+    "update_build_metadata_in_tx",
 ]

@@ -10,6 +10,7 @@ import { AppInput, AppProgress, AppSelect, AppSwitch } from '@/components/ui/con
 import { INITIAL_RETRIEVAL_DEMO } from '@/data/demo-data';
 import {
   downloadJsonFile,
+  extractErrorTraceId,
   formatApiError,
   formatChunkDisplayTags,
   formatChunkDisplayText,
@@ -170,6 +171,8 @@ export function RetrievalPage({
   ]);
   const [includeAbolished, setIncludeAbolished] = useState(false);
   const [running, setRunning] = useState(false);
+  const [searchError, setSearchError] = useState<{ message: string; traceId?: string } | null>(null);
+  const [hasSearched, setHasSearched] = useState(false);
   const [result, setResult] = useState<RetrievalResponseView>(isLiveMode ? EMPTY_LIVE_RESULT : INITIAL_RETRIEVAL_DEMO);
   const [selectedRef, setSelectedRef] = useState<string>(isLiveMode ? '' : 'c1');
   const [difySummary, setDifySummary] = useState<string>('');
@@ -191,6 +194,7 @@ export function RetrievalPage({
       const q = targetQuery.trim();
       if (!q) return;
       setRunning(true);
+      setSearchError(null);
       setDifySummary('');
       try {
         const res = await kbApi.retrieve(
@@ -207,15 +211,22 @@ export function RetrievalPage({
         );
         const nextResult = mapRetrieveApiResponse(res);
         setResult(nextResult);
+        setHasSearched(true);
         onLatestResultChange?.(nextResult);
         setSelectedRef(nextResult.hits[0]?.refKey ?? '');
         if (!silent) pushToast(`检索诊断完成，命中 ${nextResult.hits.length} 条结果`, 'success');
       } catch (err) {
         if (isLiveMode) {
-          if (!silent) pushToast(`检索失败：${formatApiError(err)}`, 'danger');
+          const traceId = extractErrorTraceId(err);
+          const msg = formatApiError(err, '检索服务不可用');
+          setSearchError({ message: msg, traceId });
+          setResult({ ...EMPTY_LIVE_RESULT, query: q });
+          setHasSearched(true);
+          if (!silent) pushToast(`检索失败：${msg}`, 'danger');
           return;
         }
         setResult({ ...INITIAL_RETRIEVAL_DEMO, query: q });
+        setHasSearched(true);
         if (!silent) pushToast('已使用离线演示数据完成召回诊断', 'info');
       } finally {
         setRunning(false);
@@ -388,6 +399,45 @@ export function RetrievalPage({
             </div>
           )}
         </div>
+
+        {searchError && (
+          <div
+            role="alert"
+            className="px-4 py-3 rounded-[10px] bg-semantic-danger-bg border border-semantic-danger-border text-semantic-danger-ink text-[12px] flex items-center justify-between gap-3 flex-wrap"
+          >
+            <div className="flex items-center gap-2 flex-wrap">
+              <AppBadge tone="danger">检索依赖异常</AppBadge>
+              <span>{searchError.message}</span>
+              {searchError.traceId && (
+                <span className="font-mono text-[11px] opacity-90">trace_id: {searchError.traceId}</span>
+              )}
+            </div>
+            <AppButton variant="outline" size="sm" onClick={() => void executeLiveSearch(query)}>
+              重试检索
+            </AppButton>
+          </div>
+        )}
+
+        {!searchError && Boolean(result.rawMeta?.degraded) && (
+          <div
+            role="status"
+            className="px-4 py-2.5 rounded-[10px] bg-semantic-warning-bg border border-semantic-warning-border text-semantic-warning-ink text-[12px] flex items-center gap-2 flex-wrap"
+          >
+            <AppBadge tone="warning">降级返回 (DEGRADED)</AppBadge>
+            <span>
+              部分检索增强能力不可用，已返回可用降级结果
+              {Array.isArray(result.rawMeta?.degradation_reasons) && result.rawMeta.degradation_reasons.length > 0
+                ? `：${result.rawMeta.degradation_reasons.map(String).join('；')}`
+                : ''}
+            </span>
+          </div>
+        )}
+
+        {!searchError && hasSearched && result.hits.length === 0 && (
+          <div className="px-4 py-3 rounded-[10px] bg-surface-subtle border border-nw-line text-[12px] text-nw-muted">
+            当前授权知识库中无匹配证据（真实空结果，未混入示例数据）。
+          </div>
+        )}
 
         <div className="flex items-center justify-between gap-3 flex-wrap">
           <span className="text-[13px] font-semibold text-nw-ink tabular-nums">

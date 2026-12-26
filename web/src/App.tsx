@@ -39,6 +39,8 @@ const MonitorPage = lazy(() =>
 import {
   ApiClientError,
   downloadJsonFile,
+  extractErrorTraceId,
+  formatApiError,
   kbApi,
   mapDocumentRecord,
   mapKbSummary,
@@ -57,6 +59,20 @@ import type {
 } from '@/types/console';
 
 const ACTIVE_RUNS_STORAGE_KEY = 'loom_rag_active_runs_v1';
+const DEMO_MODE_STORAGE_KEY = 'loom_rag_demo_mode';
+
+function isExplicitDemoMode(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('demo') === '1' || params.get('demo') === 'true') {
+      return true;
+    }
+    return window.localStorage.getItem(DEMO_MODE_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
 
 function loadTrackedActiveRuns(): TrackedActiveRun[] {
   try {
@@ -148,16 +164,18 @@ function removeDirectoryById(nodes: DirectoryNode[], id: string): [DirectoryNode
 
 export function App() {
   const { pushToast } = useToast();
+  const [explicitDemo] = useState<boolean>(() => isExplicitDemoMode());
   const [activeNav, setActiveNav] = useState<NavSection>(() => readNavFromPath());
   const [sidebarExpanded, setSidebarExpanded] = useState(false);
 
-  const [kbs, setKbs] = useState<KnowledgeBaseSummary[]>(INITIAL_KBS);
-  const [activeKbId, setActiveKbId] = useState<string>(INITIAL_KBS[0].kbId);
-  const [directories, setDirectories] = useState<DirectoryNode[]>(INITIAL_DIRECTORIES);
-  const [documents, setDocuments] = useState<DocumentRecord[]>(INITIAL_DOCUMENTS);
-  const [recentDocuments, setRecentDocuments] = useState<DocumentRecord[]>(INITIAL_DOCUMENTS);
-  const [releaseHistory, setReleaseHistory] = useState<ReleaseHistoryRow[]>(INITIAL_RELEASE_HISTORY);
-  const [onlineEngineText, setOnlineEngineText] = useState<string>('4/4 在线');
+  const [kbs, setKbs] = useState<KnowledgeBaseSummary[]>(() => (explicitDemo ? INITIAL_KBS : []));
+  const [activeKbId, setActiveKbId] = useState<string>(() => (explicitDemo ? INITIAL_KBS[0].kbId : 'default-kb'));
+  const [directories, setDirectories] = useState<DirectoryNode[]>(() => (explicitDemo ? INITIAL_DIRECTORIES : []));
+  const [documents, setDocuments] = useState<DocumentRecord[]>(() => (explicitDemo ? INITIAL_DOCUMENTS : []));
+  const [recentDocuments, setRecentDocuments] = useState<DocumentRecord[]>(() => (explicitDemo ? INITIAL_DOCUMENTS : []));
+  const [releaseHistory, setReleaseHistory] = useState<ReleaseHistoryRow[]>(() => (explicitDemo ? INITIAL_RELEASE_HISTORY : []));
+  const [onlineEngineText, setOnlineEngineText] = useState<string>(() => (explicitDemo ? '4/4 在线' : '检测中'));
+  const [liveError, setLiveError] = useState<{ message: string; traceId?: string } | null>(null);
   const [ontologyRefreshTick, setOntologyRefreshTick] = useState(0);
 
   const [kbTab, setKbTab] = useState<'docs' | 'config'>('docs');
@@ -176,11 +194,11 @@ export function App() {
   const [probeTick, setProbeTick] = useState(0);
   const [latestRetrieval, setLatestRetrieval] = useState<RetrievalResponseView | null>(null);
 
-  const [runtimeStatus, setRuntimeStatus] = useState<RuntimeStatus>({
-    mode: 'offline-demo',
+  const [runtimeStatus, setRuntimeStatus] = useState<RuntimeStatus>(() => ({
+    mode: explicitDemo ? 'offline-demo' : 'live',
     backendHealthy: false,
     lastCheckedAt: new Date().toISOString(),
-  });
+  }));
 
   const isLiveMode = runtimeStatus.mode === 'live';
 
@@ -204,6 +222,7 @@ export function App() {
       kbApi.getMonitorOverview(),
     ]);
     let resolvedKbId = preferredKbId;
+    let firstError: unknown = null;
     if (kbsRes.status === 'fulfilled') {
       const mappedKbs = kbsRes.value.map(mapKbSummary);
       setKbs(mappedKbs);
@@ -214,14 +233,28 @@ export function App() {
         }
         setActiveKbId(resolvedKbId!);
       }
+    } else {
+      firstError = kbsRes.reason;
+      setKbs([]);
     }
     if (recentRes.status === 'fulfilled') {
       setRecentDocuments(recentRes.value.records.map(mapDocumentRecord));
     } else {
+      firstError = firstError ?? recentRes.reason;
       setRecentDocuments([]);
     }
     if (monRes.status === 'fulfilled') {
       setOnlineEngineText(`${monRes.value.online_engine_count}/${monRes.value.total_engine_count} 在线`);
+    } else {
+      setOnlineEngineText('不可用');
+    }
+    if (firstError) {
+      setLiveError({
+        message: formatApiError(firstError, '加载知识库数据失败'),
+        traceId: extractErrorTraceId(firstError),
+      });
+    } else {
+      setLiveError(null);
     }
   }, []);
 
@@ -239,8 +272,13 @@ export function App() {
         const fresh = mappedDocs.find((d) => d.docUid === prev.docUid);
         return fresh ?? prev;
       });
+      setLiveError(null);
     } else {
       setDocuments([]);
+      setLiveError({
+        message: formatApiError(docsRes.reason, '加载文档列表失败'),
+        traceId: extractErrorTraceId(docsRes.reason),
+      });
     }
     if (dirsRes.status === 'fulfilled') {
       setDirectories(Array.isArray(dirsRes.value) ? dirsRes.value : []);
@@ -255,6 +293,9 @@ export function App() {
   }, []);
 
   useEffect(() => {
+    if (explicitDemo) {
+      return;
+    }
     let active = true;
     kbApi
       .checkHealth()
@@ -268,18 +309,23 @@ export function App() {
           lastCheckedAt: new Date().toISOString(),
         });
       })
-      .catch(() => {
+      .catch((err) => {
         if (!active) return;
         setRuntimeStatus({
-          mode: 'offline-demo',
+          mode: 'live',
           backendHealthy: false,
           lastCheckedAt: new Date().toISOString(),
+        });
+        setOnlineEngineText('依赖异常');
+        setLiveError({
+          message: formatApiError(err, '核心服务或元数据库不可用，请检查后端依赖后重试'),
+          traceId: extractErrorTraceId(err),
         });
       });
     return () => {
       active = false;
     };
-  }, [probeTick, loadLiveGlobalData]);
+  }, [explicitDemo, probeTick, loadLiveGlobalData]);
 
   useEffect(() => {
     if (!isLiveMode || !activeKbId) return;
@@ -997,6 +1043,28 @@ export function App() {
       tabsBar={tabsBar}
       runtimeStatus={runtimeStatus}
     >
+      {isLiveMode && liveError && (
+        <div
+          role="alert"
+          className="mx-4 mt-3 px-4 py-2.5 rounded-[10px] bg-semantic-danger-bg border border-semantic-danger-border text-semantic-danger-ink text-[12px] flex items-center justify-between gap-3 flex-wrap"
+        >
+          <div className="flex items-center gap-2 flex-wrap">
+            <AppBadge tone="danger">服务依赖异常</AppBadge>
+            <span>{liveError.message}</span>
+            {liveError.traceId && (
+              <span className="font-mono text-[11px] opacity-90">trace_id: {liveError.traceId}</span>
+            )}
+          </div>
+          <AppButton
+            variant="outline"
+            size="sm"
+            onClick={() => setProbeTick((t) => t + 1)}
+          >
+            重试连接
+          </AppButton>
+        </div>
+      )}
+
       {activeNav === 'home' && (
         <HomePage
           kbs={kbs}

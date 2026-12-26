@@ -30,7 +30,7 @@ from app.models.lineage import KbDocReference
 from app.models.taxonomy import KbTableMeta
 from app.pipelines.contracts import DOMNode, UnifiedDOM
 from app.services.mcp_service import McpInvalidParamsError, decode_and_verify_read_cursor, encode_read_cursor
-from app.services.table_service import persist_structured_tables_for_build
+from app.services.publication.tables import persist_structured_tables_for_build
 from app.utils.uuid_tools import deterministic_uuid5, generate_uuid7
 
 
@@ -1194,6 +1194,7 @@ def test_mcp_kb_query_table_delegation_and_end_to_end(isolated_db: Path, monkeyp
             query_spec: dict[str, Any],
             storage_client: Any = None,
             settings: Any = None,
+            authorized_kb_ids: Any = None,
         ) -> dict[str, Any]:
             captured.update(
                 {
@@ -1203,6 +1204,7 @@ def test_mcp_kb_query_table_delegation_and_end_to_end(isolated_db: Path, monkeyp
                     "table_uid": table_uid,
                     "query_spec": query_spec,
                     "settings_present": settings is not None,
+                    "authorized_kb_ids": authorized_kb_ids,
                 },
             )
             return {
@@ -1212,7 +1214,7 @@ def test_mcp_kb_query_table_delegation_and_end_to_end(isolated_db: Path, monkeyp
                 "summary_stats": {"row_count": 1},
             }
 
-        monkeypatch.setattr("app.services.table_service.query_structured_table", _fake_query_structured_table)
+        monkeypatch.setattr("app.services.mcp_service.query_structured_table", _fake_query_structured_table)
 
         mock_res = _rpc_call(
             client,

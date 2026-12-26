@@ -4,7 +4,7 @@ import { AppBadge } from '@/components/ui/badge';
 import { AppSheet } from '@/components/ui/overlays';
 import { AppInput, AppProgress, AppSwitch } from '@/components/ui/controls';
 import { INITIAL_EVENTS, INITIAL_QOS_COMPARTMENTS } from '@/data/demo-data';
-import { kbApi } from '@/lib/api-client';
+import { extractErrorTraceId, formatApiError, kbApi } from '@/lib/api-client';
 import { useToast } from '@/components/ui/toast';
 import type { QosCompartmentView, SystemEventRow } from '@/types/console';
 
@@ -16,35 +16,45 @@ export interface MonitorPageProps {
   probeTick: number;
 }
 
+const DEMO_ENGINES = [
+  { key: 'doc_parser', name: 'OCR 识别服务', status: 'online', badge: '在线', detail: '扫描 / 表格 / 签章', metric: '38 ms' },
+  { key: 'tabular_engine', name: '复杂版面解析', status: 'online', badge: '在线', detail: '公式 / 复杂版面', metric: '112 ms' },
+  { key: 'vision_engine', name: '视觉多模态模型', status: 'standby', badge: '待命可用', detail: '兜底视觉识别', metric: '260 ms' },
+  { key: 'model_gateway', name: '向量与重排服务', status: 'online', badge: '在线', detail: '向量化 / 精排', metric: 'P95 62 ms' },
+];
+
+const DEMO_INFRA: Array<{ name: string; state: 'online' | 'disabled' | 'down' }> = [
+  { name: '对象存储', state: 'online' },
+  { name: '数据库', state: 'online' },
+  { name: 'Redis', state: 'online' },
+  { name: '检索索引', state: 'online' },
+];
+
 export function MonitorPage({ isLiveMode, activeTab, degradeOpen, onDegradeOpenChange, probeTick }: MonitorPageProps) {
   const { pushToast } = useToast();
-  const [compartments, setCompartments] = useState<QosCompartmentView[]>(INITIAL_QOS_COMPARTMENTS);
-  const [events, setEvents] = useState<SystemEventRow[]>(isLiveMode ? [] : INITIAL_EVENTS);
-  const [engines, setEngines] = useState<Array<{ key: string; name: string; status: string; badge: string; detail: string; metric: string }>>([
-    { key: 'doc_parser', name: 'OCR 识别服务', status: 'online', badge: '在线', detail: '扫描 / 表格 / 签章', metric: '38 ms' },
-    { key: 'tabular_engine', name: '复杂版面解析', status: 'online', badge: '在线', detail: '公式 / 复杂版面', metric: '112 ms' },
-    { key: 'vision_engine', name: '视觉多模态模型', status: 'standby', badge: '待命可用', detail: '兜底视觉识别', metric: '260 ms' },
-    { key: 'model_gateway', name: '向量与重排服务', status: 'online', badge: '在线', detail: '向量化 / 精排', metric: 'P95 62 ms' },
-  ]);
+  const [compartments, setCompartments] = useState<QosCompartmentView[]>(() => (isLiveMode ? [] : INITIAL_QOS_COMPARTMENTS));
+  const [events, setEvents] = useState<SystemEventRow[]>(() => (isLiveMode ? [] : INITIAL_EVENTS));
+  const [engines, setEngines] = useState<Array<{ key: string; name: string; status: string; badge: string; detail: string; metric: string }>>(
+    () => (isLiveMode ? [] : DEMO_ENGINES),
+  );
   const [abnormalDocs, setAbnormalDocs] = useState<Array<Record<string, unknown>>>([]);
-  const [infraStatus, setInfraStatus] = useState<Array<{ name: string; state: 'online' | 'disabled' | 'down' }>>([
-    { name: '对象存储', state: 'online' },
-    { name: '数据库', state: 'online' },
-    { name: 'Redis', state: 'online' },
-    { name: '检索索引', state: 'online' },
-  ]);
-  const [p0Used, setP0Used] = useState(4);
+  const [infraStatus, setInfraStatus] = useState<Array<{ name: string; state: 'online' | 'disabled' | 'down' }>>(
+    () => (isLiveMode ? [] : DEMO_INFRA),
+  );
+  const [loadError, setLoadError] = useState<{ message: string; traceId?: string } | null>(null);
+  const [p0Used, setP0Used] = useState(0);
   const [p0Max, setP0Max] = useState(32);
-  const [p1Used, setP1Used] = useState(2);
+  const [p1Used, setP1Used] = useState(0);
   const [p1Max, setP1Max] = useState(24);
-  const [p2Used, setP2Used] = useState(8);
+  const [p2Used, setP2Used] = useState(0);
   const [p2Max, setP2Max] = useState(16);
-  const [rttInfo, setRttInfo] = useState({ baseLabel: '42 ms', ewmaLabel: '56 ms', thresholdLabel: '105 ms', cooldown: false });
+  const [rttInfo, setRttInfo] = useState({ baseLabel: '暂无采样', ewmaLabel: '暂无采样', thresholdLabel: '待建立基准', cooldown: false });
   const [dayQuota, setDayQuota] = useState('12');
   const [nightQuota, setNightQuota] = useState('64');
   const [pauseBulk, setPauseBulk] = useState(false);
 
   useEffect(() => {
+    if (!isLiveMode) return;
     let active = true;
     const toInfraState = (comp?: { enabled?: boolean; status?: string }): 'online' | 'disabled' | 'down' => {
       if (!comp || comp.enabled === false) return 'disabled';
@@ -52,6 +62,7 @@ export function MonitorPage({ isLiveMode, activeTab, degradeOpen, onDegradeOpenC
     };
     Promise.allSettled([kbApi.checkHealth(), kbApi.getQosMetrics(), kbApi.getMonitorOverview()]).then(([hRes, qRes, mRes]) => {
       if (!active) return;
+      let firstErr: unknown = null;
       if (hRes.status === 'fulfilled' && hRes.value.components) {
         const comps = hRes.value.components;
         setInfraStatus([
@@ -60,11 +71,12 @@ export function MonitorPage({ isLiveMode, activeTab, degradeOpen, onDegradeOpenC
           { name: '对象存储', state: toInfraState(comps.rustfs) },
           { name: '检索索引', state: toInfraState(comps.opensearch) },
         ]);
+      } else if (hRes.status === 'rejected') {
+        firstErr = hRes.reason;
+        setInfraStatus([]);
       }
       if (mRes.status === 'fulfilled' && mRes.value) {
-        if (Array.isArray(mRes.value.engines) && mRes.value.engines.length > 0) {
-          setEngines(mRes.value.engines);
-        }
+        setEngines(Array.isArray(mRes.value.engines) ? mRes.value.engines : []);
         const liveActivity = (mRes.value.activity ?? []).map((item, idx) => {
           const st = String(item.status ?? 'DONE');
           const isOk = st === 'SUCCEEDED' || st === 'DONE';
@@ -81,9 +93,19 @@ export function MonitorPage({ isLiveMode, activeTab, degradeOpen, onDegradeOpenC
         });
         setEvents(liveActivity);
         setAbnormalDocs(Array.isArray(mRes.value.abnormal_documents) ? mRes.value.abnormal_documents : []);
-      } else if (isLiveMode) {
+      } else {
+        firstErr = firstErr ?? (mRes.status === 'rejected' ? mRes.reason : null);
+        setEngines([]);
         setEvents([]);
         setAbnormalDocs([]);
+      }
+      if (firstErr) {
+        setLoadError({
+          message: formatApiError(firstErr, '监控数据加载失败'),
+          traceId: extractErrorTraceId(firstErr),
+        });
+      } else {
+        setLoadError(null);
       }
       if (qRes.status === 'fulfilled' && qRes.value) {
         const policy = (qRes.value.runtime_policy ?? {}) as Record<string, unknown>;
@@ -219,6 +241,16 @@ export function MonitorPage({ isLiveMode, activeTab, degradeOpen, onDegradeOpenC
 
   return (
     <div className="flex-1 overflow-y-auto scrollbar-thin px-3.5 py-4 sm:px-6 sm:py-5 flex flex-col gap-4">
+      {isLiveMode && loadError && (
+        <div
+          role="alert"
+          className="px-4 py-2.5 rounded-[10px] bg-semantic-danger-bg border border-semantic-danger-border text-semantic-danger-ink text-[12px] flex items-center gap-2 flex-wrap"
+        >
+          <AppBadge tone="danger">监控接口异常</AppBadge>
+          <span>{loadError.message}</span>
+          {loadError.traceId && <span className="font-mono text-[11px]">trace_id: {loadError.traceId}</span>}
+        </div>
+      )}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
         {engines.map((eng) => (
           <div key={eng.key} className="bg-canvas border border-nw-line rounded-[10px] px-[18px] py-4 flex flex-col gap-2">

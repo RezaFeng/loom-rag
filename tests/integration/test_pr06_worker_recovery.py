@@ -41,11 +41,12 @@ from app.models.access import KbAuditLog
 from app.models.document import KbActivePointer, KbDocBuild, KbDocChunk, KbDocument, KbIngestRun
 from app.models.outbox import KbOutboxEvent
 from app.retrieval.index_backend import HybridChunkIndexStore
-from app.services.document_service import (
+from app.services.evidence.reader import (
     get_document_detail,
     get_document_raw_file,
     list_document_chunks,
 )
+from app.services.evidence.search import execute_retrieval
 from app.services.ingestion.dispatcher import (
     INGEST_DISPATCH_SCHEMA_VERSION,
     QUEUE_P1_FASTTRACK,
@@ -75,7 +76,6 @@ from app.services.publication.mutations import (
     stage_build_artifacts_in_tx,
 )
 from app.services.releases.service import ensure_default_binding
-from app.services.retrieval_service import execute_retrieval
 from app.utils.uuid_tools import generate_uuid7
 
 pytestmark = pytest.mark.skipif(

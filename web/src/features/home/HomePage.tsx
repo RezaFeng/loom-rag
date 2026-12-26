@@ -164,8 +164,8 @@ export function HomePage({
                 <tr className="h-10 bg-surface-subtle border-b border-nw-line text-left">
                   <th scope="col" className="px-4 text-[12px] font-semibold text-nw-muted">文档名称</th>
                   <th scope="col" className="px-4 text-[12px] font-semibold text-nw-muted whitespace-nowrap">所属知识库</th>
-                  <th scope="col" className="px-4 text-[12px] font-semibold text-nw-muted whitespace-nowrap">解析引擎</th>
-                  <th scope="col" className="px-4 text-[12px] font-semibold text-nw-muted whitespace-nowrap">状态</th>
+                  <th scope="col" className="px-4 text-[12px] font-semibold text-nw-muted whitespace-nowrap">生效版本</th>
+                  <th scope="col" className="px-4 text-[12px] font-semibold text-nw-muted whitespace-nowrap">最新任务</th>
                   <th scope="col" className="px-4 text-[12px] font-semibold text-nw-muted whitespace-nowrap">更新时间</th>
                 </tr>
               </thead>
@@ -179,14 +179,29 @@ export function HomePage({
                 ) : (
                   recentDocs.map((doc) => {
                     const kbName = kbs.find((k) => k.kbId === doc.kbId)?.name ?? doc.kbId;
-                    const engineLabel =
-                      doc.fileExt === 'ofd'
-                        ? '电子签章识别'
-                        : doc.fileExt === 'xlsx'
-                          ? '表格结构化解析'
-                          : doc.ingestStatus === 'PROCESSING'
-                            ? '版面与表格解析'
-                            : '混合文字与版面解析';
+                    const activeVer = doc.activeVersion ?? (doc.lifecycleStatus === 'ACTIVE' ? 1 : 0);
+                    const isVisible = doc.visible ?? (activeVer > 0 && doc.lifecycleStatus === 'ACTIVE');
+                    const latestRunStatus = doc.latestRun?.runStatus ?? doc.runStatus ?? doc.ingestStatus;
+                    const latestRunVer = doc.latestRun?.docVersion ?? doc.latestVersion;
+                    const latestOutcome = doc.latestRun?.outcome;
+                    const runBadge: { tone: 'success' | 'warning' | 'danger' | 'info' | 'neutral'; label: string } =
+                      latestRunStatus === 'FAILED'
+                        ? { tone: 'danger', label: `${latestRunVer ? `v${latestRunVer} ` : ''}失败` }
+                        : latestRunStatus === 'POISONED'
+                          ? { tone: 'danger', label: `${latestRunVer ? `v${latestRunVer} ` : ''}已隔离` }
+                          : latestRunStatus === 'CANCELLED'
+                            ? { tone: 'warning', label: `${latestRunVer ? `v${latestRunVer} ` : ''}已中止` }
+                            : latestRunStatus === 'RETRY_WAIT'
+                              ? { tone: 'warning', label: `${latestRunVer ? `v${latestRunVer} ` : ''}待重试` }
+                              : latestRunStatus === 'QUEUED'
+                                ? { tone: 'warning', label: `${latestRunVer ? `v${latestRunVer} ` : ''}排队中` }
+                                : latestRunStatus === 'RUNNING' || latestRunStatus === 'PROCESSING'
+                                  ? { tone: 'info', label: `${latestRunVer ? `v${latestRunVer} ` : ''}解析中` }
+                                  : latestOutcome === 'DEGRADED' || doc.ingestStatus === 'COMPLETED_WITH_DEGRADATION'
+                                    ? { tone: 'warning', label: `${latestRunVer ? `v${latestRunVer} ` : ''}降级完成` }
+                                    : latestRunStatus === 'SUCCEEDED' || doc.ingestStatus === 'COMPLETED'
+                                      ? { tone: 'success', label: `${latestRunVer ? `v${latestRunVer} ` : ''}已完成` }
+                                      : { tone: 'neutral', label: latestRunStatus || '未知状态' };
                     return (
                       <tr
                         key={doc.docUid}
@@ -194,11 +209,29 @@ export function HomePage({
                       >
                         <td className="px-4 text-[13px] font-medium text-nw-ink truncate max-w-[260px]">{doc.title}</td>
                         <td className="px-4 text-[12px] text-nw-body whitespace-nowrap">{kbName}</td>
-                        <td className="px-4 text-[12px] text-nw-muted whitespace-nowrap">{engineLabel}</td>
                         <td className="px-4 whitespace-nowrap">
-                          <AppBadge tone={doc.ingestStatus === 'PROCESSING' ? 'warning' : 'success'}>
-                            {doc.ingestStatus === 'PROCESSING' ? '解析中' : '已完成'}
-                          </AppBadge>
+                          {isVisible && activeVer > 0 ? (
+                            <div className="flex items-center gap-1.5">
+                              <AppBadge tone="success">v{activeVer} 可读</AppBadge>
+                              {doc.activeBuildUid && (
+                                <span className="text-[11px] font-mono text-nw-muted" title={doc.activeBuildUid}>
+                                  {doc.activeBuildUid.slice(0, 8)}
+                                </span>
+                              )}
+                            </div>
+                          ) : (
+                            <AppBadge tone="neutral">未生效</AppBadge>
+                          )}
+                        </td>
+                        <td className="px-4 whitespace-nowrap">
+                          <div className="flex items-center gap-1.5">
+                            <AppBadge tone={runBadge.tone}>{runBadge.label}</AppBadge>
+                            {doc.latestRun?.errorCode && (
+                              <span className="text-[11px] font-mono text-semantic-danger-ink">
+                                {doc.latestRun.errorCode}
+                              </span>
+                            )}
+                          </div>
                         </td>
                         <td className="px-4 text-[12px] text-nw-muted whitespace-nowrap tabular-nums">
                           {formatRelativeTime(doc.updatedAt)}

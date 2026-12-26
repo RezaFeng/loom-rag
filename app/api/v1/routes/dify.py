@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.deps import get_db_session, get_tenant_scope
 from app.core.custom_exception import CustomException
 from app.schemas.retrieval import DifyRetrievalIn, DifyRetrievalOut
-from app.services.retrieval_service import execute_dify_retrieval
+from app.services.evidence.search import execute_dify_retrieval
 
 router = APIRouter(tags=["Dify 兼容协议"])
 
@@ -49,7 +49,7 @@ async def dify_retrieval(
         x_gateway_timestamp=x_gateway_timestamp,
         x_gateway_signature=x_gateway_signature,
     )
-    if payload.knowledge_id not in scope.authorized_kb_ids:
+    if "*" not in scope.authorized_kb_ids and payload.knowledge_id not in scope.authorized_kb_ids:
         raise CustomException(
             status_code=403,
             detail="当前请求未获目标知识库访问授权",
@@ -68,6 +68,7 @@ async def dify_retrieval(
         score_threshold=float(payload.retrieval_setting.score_threshold),
         metadata_condition=payload.metadata_condition,
         allow_historical=scope.allow_historical,
+        authorized_kb_ids=scope.authorized_kb_ids,
         opensearch_gateway=opensearch_gateway,
         model_gateway=model_gateway,
         settings=settings,

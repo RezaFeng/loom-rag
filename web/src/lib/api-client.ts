@@ -23,19 +23,36 @@ export class ApiClientError extends Error {
   readonly status: number;
   readonly code: number;
   readonly payload?: unknown;
+  readonly traceId?: string;
 
-  constructor(message: string, status: number, code = status, payload?: unknown) {
+  constructor(message: string, status: number, code = status, payload?: unknown, traceId?: string) {
     super(message);
     this.name = 'ApiClientError';
     this.status = status;
     this.code = code;
     this.payload = payload;
+    this.traceId = traceId;
   }
+}
+
+export function extractErrorTraceId(err: unknown): string | undefined {
+  if (err instanceof ApiClientError) {
+    if (err.traceId) return err.traceId;
+    if (err.payload && typeof err.payload === 'object') {
+      const p = err.payload as Record<string, unknown>;
+      const dataObj = p.data && typeof p.data === 'object' ? (p.data as Record<string, unknown>) : undefined;
+      const candidate = p.trace_id ?? dataObj?.trace_id ?? p.request_id;
+      if (typeof candidate === 'string' && candidate.trim()) return candidate.trim();
+    }
+  }
+  return undefined;
 }
 
 export function formatApiError(err: unknown, fallback = '请求失败，请稍后重试'): string {
   if (err instanceof ApiClientError) {
-    return err.message || `服务返回错误（${err.status}）`;
+    const base = err.message || `服务返回错误（${err.status}）`;
+    const trace = extractErrorTraceId(err);
+    return trace ? `${base} (trace_id: ${trace})` : base;
   }
   if (err instanceof Error) {
     if (err.name === 'AbortError') {
@@ -159,7 +176,18 @@ export async function apiFetch<T>(path: string, options: RequestOptions = {}): P
       const detail =
         (parsed && typeof parsed === 'object' && (parsed.message || parsed.detail)) ||
         `请求失败（状态码 ${response.status}）`;
-      throw new ApiClientError(String(detail), response.status, parsed?.code ?? response.status, parsed);
+      const dataObj =
+        parsed && typeof parsed === 'object' && parsed.data && typeof parsed.data === 'object'
+          ? (parsed.data as Record<string, unknown>)
+          : undefined;
+      const traceId =
+        response.headers.get('X-Trace-ID') ||
+        (parsed && typeof parsed === 'object' && typeof parsed.trace_id === 'string' ? parsed.trace_id : undefined) ||
+        (typeof dataObj?.trace_id === 'string' ? dataObj.trace_id : undefined) ||
+        (parsed && typeof parsed === 'object' && typeof parsed.request_id === 'string' ? parsed.request_id : undefined) ||
+        response.headers.get('X-Request-ID') ||
+        undefined;
+      throw new ApiClientError(String(detail), response.status, parsed?.code ?? response.status, parsed, traceId);
     }
     if (parsed && typeof parsed === 'object' && 'data' in parsed && 'code' in parsed) {
       return (parsed as ApiEnvelope<T>).data as T;
@@ -842,7 +870,31 @@ export function mapKbSummary(raw: Record<string, unknown>): KnowledgeBaseSummary
 export function mapDocumentRecord(raw: Record<string, unknown>): DocumentRecord {
   const title = String(raw.title ?? raw.doc_uid ?? '未命名文档');
   const mimeType = String(raw.mime_type ?? 'application/pdf');
-  const ver = Number(raw.active_version || raw.latest_version || 1);
+  const activeVersion = typeof raw.active_version === 'number' ? raw.active_version : Number(raw.active_version ?? 0);
+  const latestVersion = typeof raw.latest_version === 'number' ? raw.latest_version : Number(raw.latest_version ?? (activeVersion || 1));
+  const ver = activeVersion > 0 ? activeVersion : Math.max(1, latestVersion);
+  const activeBuildUid = raw.active_build_uid ? String(raw.active_build_uid) : null;
+  const rawLatestRun = raw.latest_run && typeof raw.latest_run === 'object' ? (raw.latest_run as Record<string, unknown>) : null;
+  const latestRun = rawLatestRun
+    ? {
+        runUid: String(rawLatestRun.run_uid ?? raw.run_uid ?? ''),
+        docVersion: Number(rawLatestRun.doc_version ?? latestVersion),
+        generation: typeof rawLatestRun.generation === 'number' ? rawLatestRun.generation : undefined,
+        buildUid: rawLatestRun.build_uid ? String(rawLatestRun.build_uid) : null,
+        runStatus: String(rawLatestRun.run_status ?? raw.run_status ?? ''),
+        currentStage: String(rawLatestRun.current_stage ?? raw.current_stage ?? ''),
+        outcome: rawLatestRun.outcome ? String(rawLatestRun.outcome) : null,
+        progressPct: typeof rawLatestRun.progress_pct === 'number' ? rawLatestRun.progress_pct : undefined,
+        errorCode: rawLatestRun.error_code ? String(rawLatestRun.error_code) : null,
+        errorDetail: rawLatestRun.error_detail ? String(rawLatestRun.error_detail) : null,
+        retryable: Boolean(rawLatestRun.retryable),
+        warningsCount: typeof rawLatestRun.warnings_count === 'number' ? rawLatestRun.warnings_count : 0,
+      }
+    : null;
+  const visible =
+    typeof raw.visible === 'boolean'
+      ? raw.visible
+      : activeVersion > 0 && String(raw.lifecycle_status ?? '') === 'ACTIVE';
   return {
     docUid: String(raw.doc_uid ?? ''),
     kbId: String(raw.kb_id ?? 'default-kb'),
@@ -851,22 +903,27 @@ export function mapDocumentRecord(raw: Record<string, unknown>): DocumentRecord 
     stdCode: String(raw.std_series_key || `DOC-v${ver}`),
     fileExt: inferFileExtFromTitleOrMime(title, mimeType),
     pageCount: Math.max(1, Number(raw.page_count ?? 1)),
-    version: `v${ver}`,
+    version: activeVersion > 0 ? `v${activeVersion}` : `v${latestVersion}`,
+    activeVersion,
+    activeBuildUid,
+    latestVersion,
+    visible,
+    latestRun,
     lifecycleStatus: String(raw.lifecycle_status ?? 'ACTIVE') as DocumentRecord['lifecycleStatus'],
     ingestStatus: String(raw.ingest_status ?? 'COMPLETED') as DocumentRecord['ingestStatus'],
-    ingestProgress: typeof raw.ingest_progress === 'number' ? raw.ingest_progress : undefined,
-    runStatus: raw.run_status ? String(raw.run_status) : undefined,
-    currentStage: raw.current_stage ? String(raw.current_stage) : undefined,
-    errorCode: raw.error_code ? String(raw.error_code) : undefined,
-    errorDetail: raw.error_detail ? String(raw.error_detail) : undefined,
-    warningsCount: typeof raw.warnings_count === 'number' ? raw.warnings_count : 0,
-    retryable: Boolean(raw.retryable),
+    ingestProgress: typeof raw.ingest_progress === 'number' ? raw.ingest_progress : latestRun?.progressPct,
+    runStatus: raw.run_status ? String(raw.run_status) : latestRun?.runStatus,
+    currentStage: raw.current_stage ? String(raw.current_stage) : latestRun?.currentStage,
+    errorCode: raw.error_code ? String(raw.error_code) : (latestRun?.errorCode ?? undefined),
+    errorDetail: raw.error_detail ? String(raw.error_detail) : (latestRun?.errorDetail ?? undefined),
+    warningsCount: typeof raw.warnings_count === 'number' ? raw.warnings_count : (latestRun?.warningsCount ?? 0),
+    retryable: Boolean(raw.retryable ?? latestRun?.retryable),
     amendmentNote: raw.amendment_note ? String(raw.amendment_note) : undefined,
     chunkCount: Number(raw.chunk_count ?? 0),
     tableCount: Number(raw.table_count ?? 0),
     updatedAt: String(raw.updated_at ?? new Date().toISOString()),
     tags: Array.isArray(raw.tags) ? raw.tags.map(String) : [],
-    runUid: raw.run_uid ? String(raw.run_uid) : undefined,
+    runUid: raw.run_uid ? String(raw.run_uid) : latestRun?.runUid,
     mimeType,
     docpackObjectKey: raw.docpack_object_key ? String(raw.docpack_object_key) : undefined,
     totalTokens: Number(raw.total_tokens ?? 0),

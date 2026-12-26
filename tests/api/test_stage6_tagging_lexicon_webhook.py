@@ -31,7 +31,8 @@ from app.documents.tagging import (
 from app.integrations.model_gateway import ModelGatewayClient
 from app.integrations.storage import RustFSClient
 from app.pipelines.contracts import DOMNode, UnifiedDOM
-from app.services.document_service import execute_claimed_ingest_run
+from app.services.evidence.search import execute_retrieval
+from app.services.ingestion.worker_runner import run_ingest_worker_job
 from app.services.lexicon_service import upsert_kb_synonym
 from app.services.publication.delivery import (
     OUTBOX_STATUS_FAILED,
@@ -44,7 +45,6 @@ from app.services.publication.delivery import (
     enqueue_outbox_event,
     validate_webhook_url,
 )
-from app.services.retrieval_service import execute_retrieval
 from app.utils.uuid_tools import deterministic_uuid5, generate_uuid7
 from tests.ingest_support import create_ingest_app, submit_with_test_worker
 
@@ -917,8 +917,8 @@ def test_kb_llm_tagging_enabled_live_ingest_path_and_gateway_lifecycle(
                 settings=cfg_enabled,
                 storage_client=storage,
             )
-            res = await execute_claimed_ingest_run(
-                session,
+            res = await run_ingest_worker_job(
+                db_session.AsyncSessionLocal,
                 tenant_id="tenant-llm-live",
                 kb_id="kb-llm-live",
                 doc_uid=queued["doc_uid"],
@@ -927,7 +927,7 @@ def test_kb_llm_tagging_enabled_live_ingest_path_and_gateway_lifecycle(
                 settings=cfg_enabled,
             )
             assert res is not None
-            assert res["active_version"] == 1
+            assert res["status"] == "completed"
             assert len(llm_requests) == 1
             assert created_clients
             assert created_clients[-1]._client is None

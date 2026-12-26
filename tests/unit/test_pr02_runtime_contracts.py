@@ -258,7 +258,7 @@ def test_pr02_ac03_broker_mode_dispatches_to_celery_and_never_runs_api_inline(
 
     inline_spy = AsyncMock(side_effect=AssertionError("Broker 模式下禁止执行 api-inline 入库"))
     monkeypatch.setattr(ingest_tasks.run_ingest_task, "apply_async", _fake_apply_async)
-    monkeypatch.setattr(document_service, "execute_claimed_ingest_run", inline_spy)
+    monkeypatch.setattr("app.services.ingestion.worker_runner.run_ingest_worker_job", inline_spy)
 
     app = create_app(
         BaseConfig(

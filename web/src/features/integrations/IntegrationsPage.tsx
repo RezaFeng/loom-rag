@@ -173,7 +173,9 @@ export function IntegrationsPage({
         auto_correct_columns: true,
       };
     }
-    const res = await callMcpTool(mcpScopeValue, selectedTool, args);
+    const res = await callMcpTool(mcpScopeValue, selectedTool, args, {
+      allowOfflineFallback: !isLiveMode,
+    });
     setResponse(res);
     setCalling(false);
   };

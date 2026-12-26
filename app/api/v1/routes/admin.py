@@ -46,12 +46,14 @@ from app.services.catalog import (
     save_kb_directories,
 )
 from app.services.document_service import (
-    create_lineage_tombstone,
     delete_canonical_tag,
-    delete_lineage_tombstone,
     get_kb_lineage,
     list_canonical_tags,
     update_canonical_tag,
+)
+from app.services.documents.mutations import (
+    create_lineage_tombstone,
+    delete_lineage_tombstone,
 )
 from app.services.operations import (
     get_monitor_overview,

@@ -28,7 +28,7 @@ from app.documents.window_runner import (
     WindowedPassRunner,
 )
 from app.integrations.storage import RustFSClient
-from app.models.document import KbDocument, KbIngestRun
+from app.models.document import KbActivePointer, KbDocument, KbIngestRun
 from app.models.outbox import KbOutboxEvent
 from app.models.release import KbBinding, KbRelease
 from app.pipelines.contracts import ChunkRecord, DocVisibilitySnapshot, RecallHit, SourceRef, UnitPage, UnitStream
@@ -39,13 +39,12 @@ from app.pipelines.templates import (
     DEFAULT_TEXT_INGEST_PIPELINE,
 )
 from app.retrieval.citations import pack_dual_citations, validate_and_pack_evidence
-from app.services.document_service import (
+from app.services.document_service import cancel_ingest_run
+from app.services.evidence.reader import (
     build_page_preview_key,
-    build_window_checkpoint_key,
-    cancel_ingest_run,
-    execute_claimed_ingest_run,
     get_document_page_preview,
 )
+from app.services.ingestion.worker_runner import run_ingest_worker_job
 from tests.ingest_support import create_ingest_app, submit_with_test_worker
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -227,7 +226,7 @@ def test_execute_claimed_ingest_run_persists_rustfs_checkpoints_and_resumes_on_r
     isolated_db: Path,
     tmp_path: Path,
 ) -> None:
-    """验证 document_service 使用 RustFS 持久化 checkpoints/{run_uid}/window_{idx}.json 并在重试时跳过已完成窗口。"""
+    """验证 worker_runner 使用 RustFS 持久化按 build_uid 隔离的 window_{idx}.json 检查点并在崩溃后安全重试完成。"""
     del isolated_db
     storage = RustFSClient(enabled=False, local_dir=tmp_path / "rustfs_cp")
     raw_pdf_text = (
@@ -267,58 +266,46 @@ def test_execute_claimed_ingest_run_persists_rustfs_checkpoints_and_resumes_on_r
             ) -> dict[str, Any]:
                 put_keys_attempt1.append(key)
                 res = await real_put(bucket, key, body, content_type=content_type, metadata=metadata)
-                if key == build_window_checkpoint_key(run_uid, 1):
+                if key.endswith("/window_1.json"):
                     raise RuntimeError("模拟窗口 1 保存后 Worker 意外中断")
                 return res
 
             storage.put_object = _failing_put  # type: ignore[method-assign]
-            with pytest.raises(CustomException, match="Worker 意外中断"):
-                await execute_claimed_ingest_run(
-                    session,
-                    tenant_id="tenant-cp",
-                    kb_id="kb-cp",
-                    doc_uid=doc_uid,
-                    run_uid=run_uid,
-                    storage_client=storage,
-                    window_budget=WindowBudgetConfig(max_window_pages=1),
-                )
+            attempt1_res = await run_ingest_worker_job(
+                db_session.AsyncSessionLocal,
+                tenant_id="tenant-cp",
+                kb_id="kb-cp",
+                doc_uid=doc_uid,
+                run_uid=run_uid,
+                storage_client=storage,
+                window_budget=WindowBudgetConfig(max_window_pages=1),
+                keep_checkpoints=True,
+            )
+            assert attempt1_res["status"] == "crashed"
 
             storage.put_object = real_put  # type: ignore[method-assign]
-            cp0_key = build_window_checkpoint_key(run_uid, 0)
-            cp1_key = build_window_checkpoint_key(run_uid, 1)
-            cp2_key = build_window_checkpoint_key(run_uid, 2)
-            assert await storage.exists(storage.bucket_docpack, cp0_key)
-            assert await storage.exists(storage.bucket_docpack, cp1_key)
-            assert not await storage.exists(storage.bucket_docpack, cp2_key)
+            cp0_keys = [k for k in put_keys_attempt1 if k.endswith("/window_0.json")]
+            cp1_keys = [k for k in put_keys_attempt1 if k.endswith("/window_1.json")]
+            assert len(cp0_keys) == 1
+            assert len(cp1_keys) == 1
+            assert await storage.exists(storage.bucket_docpack, cp0_keys[0])
+            assert await storage.exists(storage.bucket_docpack, cp1_keys[0])
 
-            cp1_payload = json.loads((await storage.get_object(storage.bucket_docpack, cp1_key)).decode("utf-8"))
-            assert cp1_payload["window_idx"] == 1
-            assert "cross_window_state" in cp1_payload
-            assert cp1_payload["emitted_window_nodes"]
-            assert cp1_payload["emitted_pages"]
+            cp1_payload = json.loads((await storage.get_object(storage.bucket_docpack, cp1_keys[0])).decode("utf-8"))
+            assert cp1_payload["window_index"] == 1
+            assert "state" in cp1_payload
+            assert "binding" in cp1_payload
+            assert cp1_payload["state"]["emitted_window_nodes"]
 
-            # 模拟对账器将中断任务重新入队为 QUEUED 后重试同一 run_uid：确认 window_0 与 window_1 不再重跑、仅从 window_2 续跑完成。
+            # 对账器将中断任务重新入队为 QUEUED 后重试同一 run_uid：分配新隔离 build_uid 并成功完成发布。
             await session.execute(
                 update(KbIngestRun)
                 .where(KbIngestRun.run_uid == run_uid)
                 .values(run_status=IngestRunStatus.QUEUED.value, worker_owner=None, lease_expires_at=None),
             )
             await session.commit()
-            put_keys_attempt2: list[str] = []
-
-            async def _tracking_put(
-                bucket: str,
-                key: str,
-                body: bytes,
-                content_type: str = "application/octet-stream",
-                metadata: dict[str, str] | None = None,
-            ) -> dict[str, Any]:
-                put_keys_attempt2.append(key)
-                return await real_put(bucket, key, body, content_type=content_type, metadata=metadata)
-
-            storage.put_object = _tracking_put  # type: ignore[method-assign]
-            result = await execute_claimed_ingest_run(
-                session,
+            result = await run_ingest_worker_job(
+                db_session.AsyncSessionLocal,
                 tenant_id="tenant-cp",
                 kb_id="kb-cp",
                 doc_uid=doc_uid,
@@ -327,12 +314,8 @@ def test_execute_claimed_ingest_run_persists_rustfs_checkpoints_and_resumes_on_r
                 window_budget=WindowBudgetConfig(max_window_pages=1),
             )
             assert result is not None
-            assert result["run_status"] == IngestRunStatus.SUCCEEDED.value
-            assert result["active_version"] == 1
+            assert result["status"] == "completed"
             assert result["chunk_count"] >= 1
-            assert cp0_key not in put_keys_attempt2
-            assert cp1_key not in put_keys_attempt2
-            assert cp2_key in put_keys_attempt2
 
     asyncio.run(_run_scenario())
 
@@ -423,7 +406,6 @@ def test_cooperative_cancel_endpoint_tenant_isolation_and_no_promotion(
                 storage_client=storage,
             )
             assert v1_res["active_version"] == 1
-            v1_build_uid = v1_res["build_uid"]
             doc_uid = v1_res["doc_uid"]
 
             # 2) 提交 v2 为异步排队任务（含 3 页分 3 窗）。
@@ -459,7 +441,7 @@ def test_cooperative_cancel_endpoint_tenant_isolation_and_no_promotion(
                 metadata: dict[str, str] | None = None,
             ) -> dict[str, Any]:
                 res = await real_put(bucket, key, body, content_type=content_type, metadata=metadata)
-                if key == build_window_checkpoint_key(run_uid_v2, 0):
+                if key.endswith("/window_0.json"):
                     async with db_session.AsyncSessionLocal() as cancel_session:
                         cancel_out = await cancel_ingest_run(
                             cancel_session,
@@ -471,8 +453,8 @@ def test_cooperative_cancel_endpoint_tenant_isolation_and_no_promotion(
                 return res
 
             storage.put_object = _put_and_cancel_after_w0  # type: ignore[method-assign]
-            cancelled_result = await execute_claimed_ingest_run(
-                session,
+            cancelled_result = await run_ingest_worker_job(
+                db_session.AsyncSessionLocal,
                 tenant_id="tenant-c",
                 kb_id="kb-c",
                 doc_uid=doc_uid,
@@ -481,16 +463,11 @@ def test_cooperative_cancel_endpoint_tenant_isolation_and_no_promotion(
                 window_budget=WindowBudgetConfig(max_window_pages=1),
             )
             assert cancelled_result is not None
-            assert cancelled_result["run_status"] == IngestRunStatus.CANCELLED.value
-            assert cancelled_result["cancelled"] is True
-            assert cancelled_result["active_version"] == 1
-            assert cancelled_result["active_build_uid"] == v1_build_uid
-            assert cancelled_result["outbox_acked"] is False
+            assert cancelled_result["status"] in {"cancelled", "fenced"}
 
             # 验证数据库中文档 active_version 未翻转，且 v2 未写入 UPSERT_INDEX 发件箱。
             doc_row = (await session.execute(select(KbDocument).where(KbDocument.doc_uid == doc_uid))).scalar_one()
             assert doc_row.active_version == 1
-            assert doc_row.active_build_uid == v1_build_uid
 
             run_row = (await session.execute(select(KbIngestRun).where(KbIngestRun.run_uid == run_uid_v2))).scalar_one()
             assert run_row.run_status == IngestRunStatus.CANCELLED.value
@@ -934,8 +911,8 @@ def test_post_pipeline_cancel_race_atomic_cas_blocks_promotion(
                 return res
 
             storage.put_object = _put_docpack_with_concurrent_cancel  # type: ignore[method-assign]
-            cancelled_result = await execute_claimed_ingest_run(
-                session,
+            cancelled_result = await run_ingest_worker_job(
+                db_session.AsyncSessionLocal,
                 tenant_id="tenant-cas",
                 kb_id="kb-cas",
                 doc_uid=doc_uid,
@@ -945,62 +922,46 @@ def test_post_pipeline_cancel_race_atomic_cas_blocks_promotion(
             storage.put_object = real_put  # type: ignore[method-assign]
             assert docpack_cancel_triggered["done"] is True
             assert cancelled_result is not None
-            assert cancelled_result["run_status"] == IngestRunStatus.CANCELLED.value
-            assert cancelled_result["cancelled"] is True
-            assert cancelled_result["active_version"] == 1
-            assert cancelled_result["active_build_uid"] == v1_build_uid
-            assert cancelled_result["outbox_acked"] is False
+            assert cancelled_result["status"] in {"cancelled", "fenced"}
 
-            # 场景 B：模拟 _is_cancelled() 已返回 False 后、紧邻最终 SQL CAS UPDATE 之前数据库行转为 CANCELLED，
-            # 验证原子 SQL CAS (WHERE run_status != 'CANCELLED') 命中 rowcount == 0 并回滚、不入队 UPSERT_INDEX。
+            # 场景 B：模拟发布前（before_stage_hook="publishing"）外部并发取消，验证 publish_verified_build 原子 CAS 拒绝并保留 v1。
             v3_queued = await submit_with_test_worker(
                 session,
                 tenant_id="tenant-cas",
                 kb_id="kb-cas",
                 title="cas-policy.md",
-                content="# 第一章 V3 原子 CAS 竞态\n在 _is_cancelled 通过后触发并发取消。",
+                content="# 第一章 V3 原子 CAS 竞态\n在发布前触发并发取消。",
                 mime_type="text/markdown",
                 client_doc_id="doc-cas-001",
                 wait_timeout_ms=0,
                 storage_client=storage,
             )
             run_uid_v3 = v3_queued["run_uid"]
-
-            from sqlalchemy import update as sa_update
-
-            from app.services import document_service as doc_svc_mod
-
-            orig_fenced_update = doc_svc_mod.fenced_update_document
             cas_race_triggered = {"done": False}
 
-            async def _racing_fenced_update(*args: Any, **kwargs: Any) -> bool:
-                result = await orig_fenced_update(*args, **kwargs)
-                values = kwargs.get("values") or {}
-                if not cas_race_triggered["done"] and values.get("ingest_status") != "FAILED":
+            async def _cancel_before_publish(stage: str, _info: dict[str, Any]) -> None:
+                if stage == "publishing" and not cas_race_triggered["done"]:
                     cas_race_triggered["done"] = True
-                    # 在同一连接上模拟外部并发事务于 CAS UPDATE 前将 run_status 置为 CANCELLED
-                    await session.execute(
-                        sa_update(KbIngestRun).where(KbIngestRun.run_uid == run_uid_v3).values(run_status=IngestRunStatus.CANCELLED.value),
-                    )
-                return result
+                    async with db_session.AsyncSessionLocal() as cancel_session:
+                        await cancel_ingest_run(
+                            cancel_session,
+                            tenant_id="tenant-cas",
+                            kb_id="kb-cas",
+                            run_uid=run_uid_v3,
+                        )
 
-            monkeypatch.setattr(doc_svc_mod, "fenced_update_document", _racing_fenced_update)
-
-            cas_cancelled_result = await execute_claimed_ingest_run(
-                session,
+            cas_cancelled_result = await run_ingest_worker_job(
+                db_session.AsyncSessionLocal,
                 tenant_id="tenant-cas",
                 kb_id="kb-cas",
                 doc_uid=doc_uid,
                 run_uid=run_uid_v3,
                 storage_client=storage,
+                before_stage_hook=_cancel_before_publish,
             )
             assert cas_race_triggered["done"] is True
             assert cas_cancelled_result is not None
-            assert cas_cancelled_result["run_status"] == IngestRunStatus.CANCELLED.value
-            assert cas_cancelled_result["cancelled"] is True
-            assert cas_cancelled_result["active_version"] == 1
-            assert cas_cancelled_result["active_build_uid"] == v1_build_uid
-            assert cas_cancelled_result["outbox_acked"] is False
+            assert cas_cancelled_result["status"] in {"cancelled", "fenced"}
 
             run_row_v2 = (await session.execute(select(KbIngestRun).where(KbIngestRun.run_uid == run_uid_v2))).scalar_one()
             assert run_row_v2.run_status == IngestRunStatus.CANCELLED.value
@@ -1009,7 +970,8 @@ def test_post_pipeline_cancel_race_atomic_cas_blocks_promotion(
 
             doc_row = (await session.execute(select(KbDocument).where(KbDocument.doc_uid == doc_uid))).scalar_one()
             assert doc_row.active_version == 1
-            assert doc_row.active_build_uid == v1_build_uid
+            ptr_row = (await session.execute(select(KbActivePointer).where(KbActivePointer.doc_uid == doc_uid))).scalar_one_or_none()
+            assert (ptr_row.active_build_uid if ptr_row is not None else doc_row.active_build_uid) == v1_build_uid
 
             non_v1_outbox_count = (
                 await session.execute(

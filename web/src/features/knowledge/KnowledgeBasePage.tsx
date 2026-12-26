@@ -330,17 +330,26 @@ export function KnowledgeBasePage({
       },
       {
         id: 'version',
-        header: '版本与时效',
+        header: '生效版本与构建',
         cell: ({ row }) => {
           const doc = row.original;
+          const activeVer = doc.activeVersion ?? (doc.lifecycleStatus === 'ACTIVE' ? 1 : 0);
+          const isVisible = doc.visible ?? (activeVer > 0 && doc.lifecycleStatus === 'ACTIVE');
           return (
             <div className="flex flex-col gap-1 items-start whitespace-nowrap">
               {doc.lifecycleStatus === 'ABOLISHED' ? (
-                <AppBadge tone="neutral">{doc.version} 已废止</AppBadge>
-              ) : doc.amendmentNote ? (
-                <AppBadge tone="warning">{doc.version} 有修订</AppBadge>
+                <AppBadge tone="neutral">v{activeVer || 1} 已废止 · 不可见</AppBadge>
+              ) : isVisible && activeVer > 0 ? (
+                <AppBadge tone={doc.amendmentNote ? 'warning' : 'success'}>
+                  v{activeVer} {doc.amendmentNote ? '有修订' : '现行'} · 可读
+                </AppBadge>
               ) : (
-                <AppBadge tone="success">{doc.version} 现行</AppBadge>
+                <AppBadge tone="neutral">未生效 · 不可见</AppBadge>
+              )}
+              {doc.activeBuildUid && (
+                <span className="text-[11px] font-mono text-nw-muted" title={`active_build_uid: ${doc.activeBuildUid}`}>
+                  构建 {doc.activeBuildUid.slice(0, 8)}
+                </span>
               )}
               {doc.amendmentNote && <span className="text-[11px] text-nw-muted">{doc.amendmentNote}</span>}
             </div>
@@ -352,8 +361,9 @@ export function KnowledgeBasePage({
         header: '解析结构',
         cell: ({ row }) => {
           const doc = row.original;
-          if (doc.ingestStatus === 'PROCESSING') {
-            const pct = typeof doc.ingestProgress === 'number' ? doc.ingestProgress : 45;
+          const latestRunStatus = doc.latestRun?.runStatus ?? doc.runStatus;
+          if (doc.ingestStatus === 'PROCESSING' || latestRunStatus === 'RUNNING') {
+            const pct = typeof doc.ingestProgress === 'number' ? doc.ingestProgress : (doc.latestRun?.progressPct ?? 45);
             const stageLabel = doc.currentStage ? (INGEST_STAGE_LABELS[doc.currentStage] ?? doc.currentStage) : '解析中';
             return (
               <div className="flex flex-col gap-1.5 w-[156px]">
@@ -364,18 +374,18 @@ export function KnowledgeBasePage({
               </div>
             );
           }
-          if (doc.ingestStatus === 'QUEUED') {
+          if (doc.ingestStatus === 'QUEUED' || latestRunStatus === 'QUEUED' || latestRunStatus === 'RETRY_WAIT') {
             const pct = typeof doc.ingestProgress === 'number' ? doc.ingestProgress : 10;
             return (
               <div className="flex flex-col gap-1.5 w-[156px]">
                 <span className="text-[12px] font-medium text-semantic-warning-ink tabular-nums">
-                  后台排队解析中 {pct}%
+                  {latestRunStatus === 'RETRY_WAIT' ? '退避重试等待中' : '后台排队解析中'} {pct}%
                 </span>
                 <AppProgress value={pct} ariaLabel={`${doc.title} 排队解析中`} />
               </div>
             );
           }
-          if (doc.runStatus === 'CANCELLED') {
+          if (latestRunStatus === 'CANCELLED') {
             return (
               <div className="flex flex-col gap-0.5 max-w-[220px]" title={doc.errorDetail || '任务已协作中止'}>
                 <span className="text-[12px] font-medium text-semantic-warning-ink whitespace-nowrap">已中止</span>
@@ -383,12 +393,13 @@ export function KnowledgeBasePage({
               </div>
             );
           }
-          if (doc.ingestStatus === 'FAILED' || doc.ingestStatus === 'POISONED') {
-            const reason = doc.errorDetail || doc.errorCode || (doc.ingestStatus === 'POISONED' ? '连续崩溃已熔断隔离' : '解析流水线异常');
+          if (doc.ingestStatus === 'FAILED' || doc.ingestStatus === 'POISONED' || latestRunStatus === 'FAILED' || latestRunStatus === 'POISONED') {
+            const reason = doc.latestRun?.errorDetail || doc.errorDetail || doc.latestRun?.errorCode || doc.errorCode || (latestRunStatus === 'POISONED' ? '连续崩溃已熔断隔离' : '解析流水线异常');
+            const targetVer = doc.latestRun?.docVersion ?? doc.latestVersion;
             return (
               <div className="flex flex-col gap-0.5 max-w-[220px]" title={reason}>
                 <span className="text-[12px] font-medium text-semantic-danger-ink whitespace-nowrap">
-                  {doc.ingestStatus === 'POISONED' ? '异常隔离（不可自动重试）' : '解析失败'}
+                  {latestRunStatus === 'POISONED' ? `v${targetVer ?? ''} 异常隔离` : `v${targetVer ?? ''} 解析失败`}
                 </span>
                 <span className="text-[11px] text-nw-muted truncate">{reason}</span>
               </div>
@@ -410,17 +421,23 @@ export function KnowledgeBasePage({
       },
       {
         id: 'status',
-        header: '状态',
+        header: '最新任务',
         cell: ({ row }) => {
           const doc = row.original;
+          const latestRunStatus = doc.latestRun?.runStatus ?? doc.runStatus ?? doc.ingestStatus;
+          const latestRunVer = doc.latestRun?.docVersion ?? doc.latestVersion;
+          const verPrefix = latestRunVer ? `v${latestRunVer} ` : '';
+          const isDegraded =
+            doc.latestRun?.outcome === 'DEGRADED' || doc.ingestStatus === 'COMPLETED_WITH_DEGRADATION';
           if (doc.lifecycleStatus === 'ABOLISHED') return <AppBadge tone="neutral">已归档</AppBadge>;
-          if (doc.runStatus === 'CANCELLED') return <AppBadge tone="warning">已中止</AppBadge>;
-          if (doc.ingestStatus === 'PROCESSING') return <AppBadge tone="info">解析中</AppBadge>;
-          if (doc.ingestStatus === 'QUEUED') return <AppBadge tone="warning">排队中</AppBadge>;
-          if (doc.ingestStatus === 'POISONED') return <AppBadge tone="danger">已隔离</AppBadge>;
-          if (doc.ingestStatus === 'FAILED') return <AppBadge tone="danger">解析失败</AppBadge>;
-          if (doc.ingestStatus === 'COMPLETED_WITH_DEGRADATION') return <AppBadge tone="warning">降级就绪</AppBadge>;
-          return <AppBadge tone="success">已就绪</AppBadge>;
+          if (latestRunStatus === 'CANCELLED') return <AppBadge tone="warning">{verPrefix}已中止</AppBadge>;
+          if (latestRunStatus === 'RUNNING' || doc.ingestStatus === 'PROCESSING') return <AppBadge tone="info">{verPrefix}解析中</AppBadge>;
+          if (latestRunStatus === 'RETRY_WAIT') return <AppBadge tone="warning">{verPrefix}待重试</AppBadge>;
+          if (latestRunStatus === 'QUEUED' || doc.ingestStatus === 'QUEUED') return <AppBadge tone="warning">{verPrefix}排队中</AppBadge>;
+          if (latestRunStatus === 'POISONED' || doc.ingestStatus === 'POISONED') return <AppBadge tone="danger">{verPrefix}已隔离</AppBadge>;
+          if (latestRunStatus === 'FAILED' || doc.ingestStatus === 'FAILED') return <AppBadge tone="danger">{verPrefix}失败</AppBadge>;
+          if (isDegraded) return <AppBadge tone="warning">{verPrefix}降级就绪</AppBadge>;
+          return <AppBadge tone="success">{verPrefix}已就绪</AppBadge>;
         },
       },
       {

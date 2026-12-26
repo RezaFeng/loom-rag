@@ -20,7 +20,7 @@ from app.components.builtin import ensure_builtin_operators_registered
 from app.components.parsing import build_ingest_handlers
 from app.core.config import BaseConfig
 from app.core.custom_exception import CustomException
-from app.core.enums import BBoxPrecision, DocumentIngestStatus, VisionProviderKind
+from app.core.enums import BBoxPrecision, VisionProviderKind
 from app.documents.window_runner import WindowBudgetConfig
 from app.integrations.storage import RustFSClient
 from app.integrations.vision_spi import (
@@ -42,7 +42,7 @@ from app.pipelines.templates import (
     resolve_pipeline_reference,
 )
 from app.services import document_service
-from app.services.document_service import execute_claimed_ingest_run
+from app.services.ingestion.worker_runner import run_ingest_worker_job
 from app.services.releases import (
     publish_kb_release,
     validate_single_pipeline,
@@ -328,8 +328,8 @@ def test_document_service_wires_heartbeat_and_prefer_layout_into_claimed_ingest(
                 storage_client=storage,
                 settings=cfg,
             )
-            return await execute_claimed_ingest_run(
-                db,
+            return await run_ingest_worker_job(
+                db_session.AsyncSessionLocal,
                 tenant_id="t-hb",
                 kb_id="kb-hb",
                 doc_uid=submit_res["doc_uid"],
@@ -342,7 +342,7 @@ def test_document_service_wires_heartbeat_and_prefer_layout_into_claimed_ingest(
 
     result = asyncio.run(_run_e2e())
     assert result is not None
-    assert result["ingest_status"] == DocumentIngestStatus.COMPLETED.value
+    assert result["status"] == "completed"
 
     # 4 页按 2 页/窗分为 2 窗：vision.resolve 续期 2 次 + dom.assemble 续期 2 次 + 落盘前校验续期 1 次 = 至少 5 次
     assert renew_calls >= 5

@@ -30,6 +30,21 @@ export interface DirectoryNode {
   children?: DirectoryNode[];
 }
 
+export interface LatestRunSummary {
+  runUid: string;
+  docVersion: number;
+  generation?: number;
+  buildUid?: string | null;
+  runStatus: string;
+  currentStage: string;
+  outcome?: string | null;
+  progressPct?: number;
+  errorCode?: string | null;
+  errorDetail?: string | null;
+  retryable?: boolean;
+  warningsCount?: number;
+}
+
 export interface DocumentRecord {
   docUid: string;
   kbId: string;
@@ -39,6 +54,11 @@ export interface DocumentRecord {
   fileExt: FileExtKind;
   pageCount: number;
   version: string;
+  activeVersion?: number;
+  activeBuildUid?: string | null;
+  latestVersion?: number;
+  visible?: boolean;
+  latestRun?: LatestRunSummary | null;
   lifecycleStatus: DocLifecycleState;
   ingestStatus: DocIngestState;
   ingestProgress?: number;

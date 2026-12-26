@@ -12,6 +12,7 @@ from sqlalchemy import or_, select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.custom_exception import CustomException
 from app.core.domain_contracts import STATE_MACHINES
 from app.core.enums import (
     DocReferenceStatus,
@@ -26,8 +27,11 @@ from app.core.transitions import (
     default_clock,
     normalize_clock_time,
 )
-from app.models.document import KbDocument, KbDocVersion
+from app.models.document import KbActivePointer, KbDocument, KbDocVersion
 from app.models.lineage import KbDocReference
+from app.retrieval.index_backend import chunk_index_store
+from app.services.publication.mutations import update_build_metadata_in_tx
+from app.services.vocabulary.tags import upsert_canonical_tags
 from app.utils.uuid_tools import generate_uuid7
 
 
@@ -631,11 +635,400 @@ async def record_supersession_and_cascade_amends_in_tx(
     return cascaded_doc_uids
 
 
+async def sync_document_relations_in_tx(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    doc_uid: str,
+    build_uid: str,
+    std_series_key: str | None,
+    std_year: int | None,
+    is_draft: bool,
+    relations: list[Any],
+    effective_date: date | None = None,
+    clock: Clock = default_clock,
+) -> None:
+    """在 documents 域内登记跨文档关系边、回填延迟目标并在非草案 SUPERSEDES 时废止旧版及级联修订单。"""
+    now = normalize_clock_time(clock())
+    now_ts = int(now.timestamp())
+
+    if std_series_key or std_year is not None:
+        doc_row = (
+            await db.execute(
+                select(KbDocument).where(
+                    KbDocument.tenant_id == tenant_id,
+                    KbDocument.kb_id == kb_id,
+                    KbDocument.doc_uid == doc_uid,
+                ),
+            )
+        ).scalar_one_or_none()
+        if doc_row is not None:
+            if std_series_key and not doc_row.std_series_key:
+                doc_row.std_series_key = std_series_key
+            if std_year is not None and doc_row.std_year is None:
+                doc_row.std_year = std_year
+
+    await db.execute(
+        update(KbDocReference)
+        .where(
+            KbDocReference.tenant_id == tenant_id,
+            KbDocReference.kb_id == kb_id,
+            KbDocReference.src_doc_uid == doc_uid,
+            KbDocReference.ref_status == DocReferenceStatus.ACTIVE.value,
+        )
+        .values(
+            ref_status=DocReferenceStatus.INACTIVE.value,
+            update_time=now,
+            update_timestamp=now_ts,
+        ),
+    )
+
+    if std_series_key:
+        await db.execute(
+            update(KbDocReference)
+            .where(
+                KbDocReference.tenant_id == tenant_id,
+                KbDocReference.kb_id == kb_id,
+                KbDocReference.dst_doc_uid.is_(None),
+                KbDocReference.dst_std_key == std_series_key,
+                KbDocReference.src_doc_uid != doc_uid,
+            )
+            .values(
+                dst_doc_uid=doc_uid,
+                update_time=now,
+                update_timestamp=now_ts,
+            ),
+        )
+
+    for rel in relations:
+        target_stmt = select(KbDocument).where(
+            KbDocument.tenant_id == tenant_id,
+            KbDocument.kb_id == kb_id,
+            KbDocument.std_series_key == rel.dst_std_key,
+            KbDocument.doc_uid != doc_uid,
+            KbDocument.lifecycle_status != DocumentLifecycleStatus.DELETED.value,
+        )
+        if rel.dst_year is not None:
+            target_stmt = target_stmt.where(KbDocument.std_year == rel.dst_year)
+        matched_targets = list((await db.execute(target_stmt)).scalars().all())
+        dst_doc_uid = matched_targets[0].doc_uid if matched_targets else None
+
+        db.add(
+            KbDocReference(
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                src_doc_uid=doc_uid,
+                src_build_uid=build_uid,
+                src_node_id=rel.src_node_id,
+                rel_type=rel.rel_type.value,
+                dst_doc_uid=dst_doc_uid,
+                dst_std_key=rel.dst_std_key,
+                dst_clause=rel.dst_clause,
+                ref_status=DocReferenceStatus.ACTIVE.value,
+                create_time=now,
+                update_time=now,
+                create_timestamp=now_ts,
+                update_timestamp=now_ts,
+                is_deleted=0,
+                status=1,
+            ),
+        )
+
+        if rel.rel_type == DocRelationType.SUPERSEDES and not is_draft:
+            target_max_year: int | None
+            if std_year is not None:
+                target_max_year = std_year
+            elif rel.dst_year is not None:
+                target_max_year = rel.dst_year + 1
+            else:
+                target_max_year = None
+
+            existing_tombstone = (
+                await db.execute(
+                    select(KbDocReference).where(
+                        KbDocReference.tenant_id == tenant_id,
+                        KbDocReference.kb_id == kb_id,
+                        KbDocReference.dst_std_key == rel.dst_std_key,
+                        KbDocReference.src_doc_uid == doc_uid,
+                        KbDocReference.rel_type == DocRelationType.SUPERSEDES.value,
+                        KbDocReference.ref_status == DocReferenceStatus.ACTIVE.value,
+                    ),
+                )
+            ).scalar_one_or_none()
+            if existing_tombstone is None:
+                db.add(
+                    KbDocReference(
+                        tenant_id=tenant_id,
+                        kb_id=kb_id,
+                        src_doc_uid=doc_uid,
+                        rel_type=DocRelationType.SUPERSEDES.value,
+                        dst_doc_uid=None,
+                        dst_std_key=rel.dst_std_key,
+                        target_max_year=target_max_year,
+                        effective_date=effective_date,
+                        ref_status=DocReferenceStatus.ACTIVE.value,
+                        create_time=now,
+                        update_time=now,
+                        create_timestamp=now_ts,
+                        update_timestamp=now_ts,
+                        is_deleted=0,
+                        status=1,
+                    ),
+                )
+            else:
+                if target_max_year is not None:
+                    existing_tombstone.target_max_year = target_max_year
+                if effective_date is not None:
+                    existing_tombstone.effective_date = effective_date
+
+            candidate_hosts = list(
+                (
+                    await db.execute(
+                        select(KbDocument).where(
+                            KbDocument.tenant_id == tenant_id,
+                            KbDocument.kb_id == kb_id,
+                            KbDocument.std_series_key == rel.dst_std_key,
+                            KbDocument.doc_uid != doc_uid,
+                            KbDocument.lifecycle_status == DocumentLifecycleStatus.ACTIVE.value,
+                        ),
+                    )
+                )
+                .scalars()
+                .all(),
+            )
+            for host in candidate_hosts:
+                should_abolish = (
+                    (rel.dst_year is not None and host.std_year == rel.dst_year)
+                    or (target_max_year is not None and host.std_year is not None and host.std_year < target_max_year)
+                    or (rel.dst_year is None and target_max_year is None)
+                )
+                if should_abolish:
+                    host.lifecycle_status = DocumentLifecycleStatus.ABOLISHED.value
+                    host.superseded_by_doc_uid = doc_uid
+                    await record_supersession_and_cascade_amends_in_tx(
+                        db,
+                        tenant_id=tenant_id,
+                        kb_id=kb_id,
+                        doc_uid=host.doc_uid,
+                        superseded_by_doc_uid=doc_uid,
+                        effective_date=effective_date,
+                        clock=clock,
+                    )
+
+    await db.flush()
+
+
+async def create_lineage_tombstone(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    target_std_key: str,
+    declared_by_doc_uid: str,
+    rel_type: str = "SUPERSEDES",
+    effective_date: date | None = None,
+    abolish_matching_docs: bool = True,
+    clock: Clock = default_clock,
+) -> dict[str, Any]:
+    """在 documents 域内登记标准替代或修订血缘拦截记录，并在需要时同步废止库内匹配旧版文档。"""
+    now = normalize_clock_time(clock())
+    now_ts = int(now.timestamp())
+    cleaned_key = target_std_key.strip()
+    tombstone = KbDocReference(
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        src_doc_uid=declared_by_doc_uid,
+        rel_type=rel_type,
+        dst_doc_uid=None,
+        dst_std_key=cleaned_key,
+        target_max_year=None,
+        effective_date=effective_date,
+        ref_status=DocReferenceStatus.ACTIVE.value,
+        create_time=now,
+        update_time=now,
+        create_timestamp=now_ts,
+        update_timestamp=now_ts,
+        is_deleted=0,
+        status=1,
+    )
+    db.add(tombstone)
+
+    abolished_uids: list[str] = []
+    if rel_type == DocRelationType.SUPERSEDES.value and abolish_matching_docs:
+        candidates = list(
+            (
+                await db.execute(
+                    select(KbDocument).where(
+                        KbDocument.tenant_id == tenant_id,
+                        KbDocument.kb_id == kb_id,
+                        KbDocument.doc_uid != declared_by_doc_uid,
+                        KbDocument.lifecycle_status != DocumentLifecycleStatus.DELETED.value,
+                    ),
+                )
+            )
+            .scalars()
+            .all(),
+        )
+        lowered = cleaned_key.lower()
+        for doc in candidates:
+            if (doc.std_series_key and doc.std_series_key.lower() == lowered) or lowered in doc.title.lower():
+                doc.lifecycle_status = DocumentLifecycleStatus.ABOLISHED.value
+                doc.superseded_by_doc_uid = declared_by_doc_uid
+                abolished_uids.append(doc.doc_uid)
+                db.add(
+                    KbDocReference(
+                        tenant_id=tenant_id,
+                        kb_id=kb_id,
+                        src_doc_uid=declared_by_doc_uid,
+                        rel_type=DocRelationType.SUPERSEDES.value,
+                        dst_doc_uid=doc.doc_uid,
+                        dst_std_key=cleaned_key,
+                        effective_date=effective_date,
+                        ref_status=DocReferenceStatus.ACTIVE.value,
+                        create_time=now,
+                        update_time=now,
+                        create_timestamp=now_ts,
+                        update_timestamp=now_ts,
+                        is_deleted=0,
+                        status=1,
+                    ),
+                )
+
+    await db.commit()
+    await db.refresh(tombstone)
+    return {
+        "id": int(tombstone.id),
+        "target_std_key": str(tombstone.dst_std_key or ""),
+        "declared_by_doc_uid": tombstone.src_doc_uid,
+        "rel_type": tombstone.rel_type,
+        "effective_date": tombstone.effective_date.isoformat() if tombstone.effective_date else None,
+        "abolished_doc_uids": abolished_uids,
+    }
+
+
+async def delete_lineage_tombstone(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    tombstone_id: int,
+) -> dict[str, Any]:
+    """在 documents 域内删除指定的替代或修订血缘拦截记录。"""
+    row = (
+        await db.execute(
+            select(KbDocReference).where(
+                KbDocReference.id == tombstone_id,
+                KbDocReference.tenant_id == tenant_id,
+                KbDocReference.kb_id == kb_id,
+            ),
+        )
+    ).scalar_one_or_none()
+    if row is None:
+        raise CustomException(status_code=404, detail=f"拦截记录不存在: id={tombstone_id}", custom_code=40417)
+    await db.delete(row)
+    await db.commit()
+    return {"id": tombstone_id, "deleted": True}
+
+
+def _normalize_caller_tag_facets(caller_tags: list[str]) -> set[str]:
+    """将调用方传入的标签列表规范化为 ``dimension:value`` 分面集合。"""
+    facets: set[str] = set()
+    for raw in caller_tags:
+        cleaned = str(raw).strip()
+        if not cleaned:
+            continue
+        if ":" in cleaned:
+            dim, val = cleaned.split(":", 1)
+            dim = dim.strip().lower()
+            val = val.strip()
+            if dim and val:
+                facets.add(f"{dim}:{val}")
+        else:
+            facets.add(f"tag:{cleaned}")
+    return facets
+
+
+async def update_document_metadata(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    doc_uid: str,
+    tags: list[str] | None = None,
+    directory_id: str | None = None,
+    store: Any = None,
+) -> dict[str, Any]:
+    """在 documents 域协调更新文档标签与目录，委托 publication 与 vocabulary 域落库并刷新内存索引。"""
+    doc = (
+        await db.execute(
+            select(KbDocument).where(
+                KbDocument.tenant_id == tenant_id,
+                KbDocument.kb_id == kb_id,
+                KbDocument.doc_uid == doc_uid,
+            ),
+        )
+    ).scalar_one_or_none()
+    if doc is None:
+        raise CustomException(status_code=404, detail=f"文档不存在: doc_uid={doc_uid}", custom_code=40401)
+
+    pointer = (
+        await db.execute(
+            select(KbActivePointer)
+            .where(
+                KbActivePointer.tenant_id == tenant_id,
+                KbActivePointer.kb_id == kb_id,
+                KbActivePointer.doc_uid == doc_uid,
+            )
+            .order_by(KbActivePointer.generation.desc(), KbActivePointer.id.desc())
+            .limit(1),
+        )
+    ).scalar_one_or_none()
+    effective_build_uid = (pointer.active_build_uid if pointer is not None and pointer.active_build_uid else None) or doc.active_build_uid
+
+    if directory_id is not None:
+        doc.directory_uid = directory_id
+
+    normalized_facets = sorted(_normalize_caller_tag_facets(tags)) if tags is not None else None
+    updated_chunks: list[Any] = []
+    if effective_build_uid:
+        updated_chunks = await update_build_metadata_in_tx(
+            db,
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            build_uid=effective_build_uid,
+            tags=tags,
+            directory_id=directory_id,
+            normalized_facets=normalized_facets,
+        )
+        if normalized_facets:
+            dim_map: dict[str, list[str]] = {}
+            for facet in normalized_facets:
+                dim, val = facet.split(":", 1)
+                dim_map.setdefault(dim, []).append(val)
+            await upsert_canonical_tags(db, tenant_id=tenant_id, kb_id=kb_id, tags=dim_map)
+
+    await db.commit()
+    active_store = store or chunk_index_store
+    if normalized_facets is not None and effective_build_uid and updated_chunks:
+        active_store.hydrate_build_from_rows(tenant_id, kb_id, doc_uid, effective_build_uid, updated_chunks)
+
+    return {
+        "doc_uid": doc.doc_uid,
+        "tags": [t.strip() for t in (tags or []) if t.strip()],
+        "directory_id": directory_id or "",
+    }
+
+
 __all__ = [
     "LineageEvaluation",
     "SourceVersionRegistration",
     "apply_lifecycle_transition",
+    "create_lineage_tombstone",
+    "delete_lineage_tombstone",
     "evaluate_supersession_and_lineage",
     "record_supersession_and_cascade_amends_in_tx",
     "register_source_version",
+    "sync_document_relations_in_tx",
+    "update_document_metadata",
 ]

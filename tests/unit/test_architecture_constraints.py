@@ -284,42 +284,25 @@ DML_CALL_NAMES: frozenset[str] = frozenset(
         "delete",
     },
 )
-# PR03–PR08 拆解完成前冻结的存量扁平文件写表上限清单：严禁新增未登记写表或扩大跨表范围。
+# PR03–PR11 拆解完成前冻结的存量扁平文件写表上限清单：严禁新增未登记写表或扩大跨表范围。
 LEGACY_PRE_REFACTOR_WRITE_ALLOWLIST: dict[str, frozenset[str]] = {
-    "app/services/document_service.py": frozenset(
-        {
-            "kb_doc_builds",
-            "kb_doc_chunks",
-            "kb_doc_references",
-            "kb_doc_trees",
-            "kb_documents",
-            "kb_ingest_runs",
-        },
-    ),
     "app/services/ontology_service.py": frozenset(
         {
             "kb_concepts",
             "kb_entities",
         },
     ),
-    "app/services/table_service.py": frozenset({"kb_tables_meta"}),
 }
-# 每项存量写表例外的计划退出节点（PR04–PR11），防止临时豁免永久滞留。
+# 每项存量写表例外的计划退出节点（PR11），防止临时豁免永久滞留。
 LEGACY_PRE_REFACTOR_EXIT_PR: dict[str, str] = {
-    "app/services/document_service.py": "PR08",
     "app/services/ontology_service.py": "PR11",
-    "app/services/table_service.py": "PR08",
 }
 # 存量外层编排服务仅允许保留事务提交（零直接写表），已随 PR03 拆解清零。
 LEGACY_PRE_REFACTOR_SESSION_COMMIT_ALLOWLIST: dict[str, str] = {}
 # 存量扁平文件中通过实例属性跨表修改的过渡上限（已随 PR07 拆解清零）。
 LEGACY_PRE_REFACTOR_ATTR_TABLE_ALLOWLIST: dict[str, frozenset[str]] = {}
-# 存量扁平文件中不透明 .values(**payload) 过渡上限（新增领域服务与其余文件一律零容忍）。
-LEGACY_PRE_REFACTOR_OPAQUE_VALUES_ALLOWLIST: frozenset[str] = frozenset(
-    {
-        "app/services/document_service.py",
-    },
-)
+# 存量扁平文件中不透明 .values(**payload) 过渡上限（已随 PR08 拆解清零）。
+LEGACY_PRE_REFACTOR_OPAQUE_VALUES_ALLOWLIST: frozenset[str] = frozenset(())
 SESSION_INFRA_ALLOWLIST: frozenset[str] = frozenset(
     {
         "app/db/session.py",
@@ -332,28 +315,6 @@ RAW_SQL_DML_PATTERN = re.compile(
 )
 # 存量扁平文件精确受控列修改上限：(table_name, column_name)，防止在已放行表上私自扩展写入受控状态列。
 LEGACY_PRE_REFACTOR_PROTECTED_COLUMN_ALLOWLIST: dict[str, frozenset[tuple[str, str]]] = {
-    "app/services/document_service.py": frozenset(
-        {
-            ("kb_doc_builds", "docpack_object_key"),
-            ("kb_doc_builds", "manifest_json"),
-            ("kb_doc_references", "ref_status"),
-            ("kb_documents", "active_build_uid"),
-            ("kb_documents", "active_version"),
-            ("kb_documents", "docpack_object_key"),
-            ("kb_documents", "effective_date"),
-            ("kb_documents", "heartbeat_time"),
-            ("kb_documents", "ingest_status"),
-            ("kb_documents", "latest_version"),
-            ("kb_documents", "lifecycle_status"),
-            ("kb_documents", "superseded_by_doc_uid"),
-            ("kb_ingest_runs", "checkpoint_json"),
-            ("kb_ingest_runs", "current_stage"),
-            ("kb_ingest_runs", "error_code"),
-            ("kb_ingest_runs", "error_detail"),
-            ("kb_ingest_runs", "run_epoch"),
-            ("kb_ingest_runs", "run_status"),
-        },
-    ),
     "app/services/ontology_service.py": frozenset(
         {
             ("kb_concepts", "review_status"),

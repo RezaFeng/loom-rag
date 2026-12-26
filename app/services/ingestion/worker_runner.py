@@ -14,7 +14,7 @@ import json
 import math
 import os
 from collections.abc import Awaitable, Callable
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 
 from loguru import logger
@@ -40,6 +40,7 @@ from app.documents.table_store import (
     extract_structured_tables,
     serialize_columnar_table,
 )
+from app.documents.tagging import tag_document_with_llm_skeleton
 from app.documents.window_runner import (
     RunCancelledError,
     VisionResolvedPage,
@@ -56,6 +57,7 @@ from app.pipelines.compiler import compile_pipeline
 from app.pipelines.contracts import ChunkRecord, SourceRef, UnifiedDOM
 from app.pipelines.executor import execute_pipeline
 from app.pipelines.templates import (
+    DEFAULT_IMAGE_INGEST_PIPELINE,
     DEFAULT_OFFICE_INGEST_PIPELINE,
     DEFAULT_PDF_INGEST_PIPELINE,
     DEFAULT_SPREADSHEET_INGEST_PIPELINE,
@@ -63,6 +65,7 @@ from app.pipelines.templates import (
     resolve_pipeline_reference,
 )
 from app.retrieval.index_backend import HybridChunkIndexStore, chunk_index_store
+from app.services.documents.mutations import sync_document_relations_in_tx
 from app.services.ingestion.transitions import (
     claim_run,
     fail_run_permanently,
@@ -70,6 +73,7 @@ from app.services.ingestion.transitions import (
     renew_lease_and_progress,
     report_transient_failure,
 )
+from app.services.ontology_service import link_chunks_to_ontology
 from app.services.publication.indexer import IndexLeaseFencedError, index_and_verify_build
 from app.services.publication.mutations import stage_build_artifacts_in_tx
 from app.services.publication.transitions import (
@@ -78,6 +82,7 @@ from app.services.publication.transitions import (
     verify_build_index,
 )
 from app.services.releases.service import ensure_default_binding
+from app.services.vocabulary.tags import upsert_canonical_tags
 from app.utils.uuid_tools import deterministic_uuid5
 
 MAX_WINDOW_PAGES_HARD_LIMIT = 32
@@ -91,10 +96,10 @@ BeforeStageHook = Callable[[str, dict[str, Any]], Awaitable[None] | None]
 _FORMAT_PIPELINE_MAP: dict[DocumentFormat, dict[str, Any]] = {
     DocumentFormat.PDF: DEFAULT_PDF_INGEST_PIPELINE,
     DocumentFormat.OFD: DEFAULT_PDF_INGEST_PIPELINE,
-    DocumentFormat.PNG: DEFAULT_PDF_INGEST_PIPELINE,
-    DocumentFormat.JPEG: DEFAULT_PDF_INGEST_PIPELINE,
-    DocumentFormat.TIFF: DEFAULT_PDF_INGEST_PIPELINE,
-    DocumentFormat.GIF: DEFAULT_PDF_INGEST_PIPELINE,
+    DocumentFormat.PNG: DEFAULT_IMAGE_INGEST_PIPELINE,
+    DocumentFormat.JPEG: DEFAULT_IMAGE_INGEST_PIPELINE,
+    DocumentFormat.TIFF: DEFAULT_IMAGE_INGEST_PIPELINE,
+    DocumentFormat.GIF: DEFAULT_IMAGE_INGEST_PIPELINE,
     DocumentFormat.DOCX: DEFAULT_OFFICE_INGEST_PIPELINE,
     DocumentFormat.DOC: DEFAULT_OFFICE_INGEST_PIPELINE,
     DocumentFormat.PPTX: DEFAULT_OFFICE_INGEST_PIPELINE,
@@ -300,7 +305,7 @@ def _resolve_ingest_pipeline_definition(
         if isinstance(route_def, (dict, str)):
             return resolve_pipeline_reference(route_def, expected_kind="ingest")
 
-    detected_format = detect_document_format(filename, raw_bytes, normalized_mime)
+    detected_format = detect_document_format(mime_type=normalized_mime, filename=filename, raw_bytes=raw_bytes)
     family_pipeline = _FORMAT_PIPELINE_MAP.get(detected_format)
     if family_pipeline is not None:
         return family_pipeline
@@ -650,12 +655,14 @@ async def run_ingest_worker_job(
                 doc_mime = str(doc_ver.mime_type)
                 doc_sha256 = str(doc_ver.raw_sha256)
                 raw_object_key = str(doc_ver.raw_object_key)
+                doc_effective_date = doc_ver.effective_date
                 version_caller_tags = [str(t) for t in (doc_ver.caller_tags_json or [])]
             else:
                 doc_title = str(doc.title)
                 doc_mime = str(doc.mime_type)
                 doc_sha256 = str(doc.doc_sha256)
                 raw_object_key = str(doc.raw_object_key)
+                doc_effective_date = doc.effective_date
                 version_caller_tags = []
 
             release_code = str(ingest_run.release_code)
@@ -792,6 +799,16 @@ async def run_ingest_worker_job(
             load_latest_window_checkpoint=_load_latest_window_checkpoint,
             is_cancelled=_is_cancelled_or_fenced,
         )
+
+        async def _ontology_link_port(target_chunks: list[ChunkRecord], _ctx: dict[str, Any]) -> dict[str, Any]:
+            async with session_factory() as ont_db:
+                return await link_chunks_to_ontology(
+                    ont_db,
+                    tenant_id=tenant_id,
+                    kb_id=kb_id,
+                    chunks=target_chunks,
+                )
+
         exec_context: dict[str, Any] = {
             "tenant_id": tenant_id,
             "kb_id": kb_id,
@@ -807,6 +824,7 @@ async def run_ingest_worker_job(
             "save_window_checkpoint": _save_window_checkpoint,
             "load_latest_window_checkpoint": _load_latest_window_checkpoint,
             "is_cancelled": _is_cancelled_or_fenced,
+            "ontology_link_port": _ontology_link_port,
         }
 
         bundle, traces = await execute_pipeline(
@@ -823,6 +841,44 @@ async def run_ingest_worker_job(
 
         dom: UnifiedDOM = bundle["dom"]
         chunks: list[ChunkRecord] = list(bundle["chunks"])
+
+        # 可选 LLM 骨架打标（仅在显式启用 KB_LLM_TAGGING_ENABLED 且配置网关时执行，并确保自建客户端关闭）
+        if bool(getattr(cfg, "KB_LLM_TAGGING_ENABLED", False)):
+            owns_tag_gateway = model_gateway is None and bool(getattr(cfg, "MODEL_GATEWAY_BASE_URL", ""))
+            tag_gateway = model_gateway or (ModelGatewayClient.from_settings(cfg) if owns_tag_gateway else None)
+            try:
+                if tag_gateway is not None:
+                    headings = [node.title for node in dom.root_nodes if node.title]
+                    sample_excerpt = "\n".join(c.raw_text for c in chunks[:3] if c.raw_text)[:1200]
+                    tag_res = await tag_document_with_llm_skeleton(
+                        title=dom.doc_title or doc_title,
+                        headings=headings,
+                        sample_excerpt=sample_excerpt,
+                        tenant_id=tenant_id,
+                        kb_id=kb_id,
+                        sections=dom.root_nodes,
+                        std_series_key=dom.std_series_key,
+                        model_gateway=tag_gateway,
+                        model_name=str(getattr(cfg, "MODEL_LLM_TAGGING_NAME", "llm-tagging-default") or "llm-tagging-default"),
+                    )
+                    for dim, vals in tag_res.document_tags.items():
+                        existing = dom.tags.setdefault(dim, [])
+                        for val in vals:
+                            if val not in existing:
+                                existing.append(val)
+                    doc_facets = [f"{dim}:{val}" for dim, vals in tag_res.document_tags.items() for val in vals]
+                    section_tags_by_id = {sec.node_id: sec.tags for sec in tag_res.sections}
+                    updated_chunks: list[ChunkRecord] = []
+                    for chunk in chunks:
+                        sec_tags = section_tags_by_id.get(chunk.parent_node_id or "") or section_tags_by_id.get(chunk.node_id) or {}
+                        sec_facets = [f"{dim}:{val}" for dim, vals in sec_tags.items() for val in vals]
+                        merged = list(dict.fromkeys([*chunk.tag_facets, *doc_facets, *sec_facets]))
+                        updated_chunks.append(replace(chunk, tag_facets=merged))
+                    chunks = updated_chunks
+            finally:
+                if owns_tag_gateway and tag_gateway is not None:
+                    await tag_gateway.close()
+
         all_warnings: list[dict[str, Any]] = [*precheck_warnings, *dom.warnings]
         operator_traces = [trace.to_dict() for trace in traces]
         schema_versions = {
@@ -871,6 +927,8 @@ async def run_ingest_worker_job(
             "mime_type": doc_mime,
             "raw_object_key": raw_object_key,
             "docpack_object_key": docpack_object_key,
+            "caller_tags": list(caller_tags),
+            "directory_id": str(saved_cp.get("directory_id") or ""),
             "chunk_count": len(chunks),
             "page_numbers": page_numbers,
             "total_tokens": dom.total_tokens,
@@ -955,8 +1013,30 @@ async def run_ingest_worker_job(
                 table_payloads=table_payloads,
                 enqueue_upsert_outbox=stage_only,
                 clock=clock,
-                auto_commit=True,
+                auto_commit=False,
             )
+            if stage_res.applied or stage_res.conflict_kind == TransitionConflictKind.REPLAY_IDEMPOTENT:
+                await sync_document_relations_in_tx(
+                    stage_db,
+                    tenant_id=tenant_id,
+                    kb_id=kb_id,
+                    doc_uid=doc_uid,
+                    build_uid=build_uid,
+                    std_series_key=dom.std_series_key,
+                    std_year=dom.std_year,
+                    is_draft=bool(dom.is_draft),
+                    relations=list(dom.relations or []),
+                    effective_date=doc_effective_date,
+                    clock=clock,
+                )
+                if dom.tags:
+                    await upsert_canonical_tags(
+                        stage_db,
+                        tenant_id=tenant_id,
+                        kb_id=kb_id,
+                        tags=dom.tags,
+                    )
+                await stage_db.commit()
         if not stage_res.applied and stage_res.conflict_kind != TransitionConflictKind.REPLAY_IDEMPOTENT:
             raise WorkerFencedError(f"stage_build_rejected:{stage_res.reason}")
         committed_stage = True
@@ -1082,6 +1162,10 @@ async def run_ingest_worker_job(
             "warning_count": len(all_warnings),
             "docpack_object_key": docpack_object_key,
             "operator_traces": operator_traces,
+            "window_checkpoints": list(window_checkpoints),
+            "vision_metrics": dict(exec_context.get("_vision_metrics") or {}),
+            "repair_metrics": dict(exec_context.get("_repair_metrics") or {}),
+            "ontology_metrics": dict(exec_context.get("_ontology_metrics") or {}),
         }
         if not await _renew_once(stage="publishing", progress_pct=95, cp_patch=final_cp_patch):
             raise WorkerFencedError(fenced_reason or "fenced_before_publish")

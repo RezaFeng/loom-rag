@@ -8,12 +8,10 @@ import base64
 import binascii
 import hashlib
 import hmac
-import importlib
 import json
 import re
 import time
 from collections.abc import Mapping
-from datetime import date
 from typing import Any
 
 from pydantic import ValidationError
@@ -59,7 +57,13 @@ from app.schemas.mcp import (
     get_mcp_tool_descriptors,
 )
 from app.services.catalog import list_knowledge_bases
-from app.services.retrieval_service import execute_retrieval
+from app.services.evidence.search import execute_retrieval
+from app.services.evidence.tables import query_structured_table
+from app.services.evidence.visibility import (
+    VisibleDocumentRef,
+    query_visible_documents_batch,
+    resolve_visible_document,
+)
 
 _SINGLE_TOKEN_PATTERN = re.compile(r"[\u4e00-\u9fff]|[A-Za-z0-9_./-]+|[^\s\w]")
 _PAGE_RANGE_STR_PATTERN = re.compile(r"^\s*(\d+)(?:\s*[-:,~]\s*(\d+))?\s*$")
@@ -385,23 +389,6 @@ def _resolve_target_kb_ids(
     return resolved
 
 
-def _is_document_accessible(
-    doc: KbDocument,
-    *,
-    include_abolished: bool,
-    today: date,
-) -> bool:
-    """判断文档是否具备生效构建并处于当前访问模式下允许读取的生命周期状态。"""
-    if doc.active_version <= 0 or not doc.active_build_uid:
-        return False
-    allowed_statuses = {DocumentLifecycleStatus.ACTIVE.value}
-    if include_abolished:
-        allowed_statuses.add(DocumentLifecycleStatus.ABOLISHED.value)
-    if doc.lifecycle_status not in allowed_statuses:
-        return False
-    return not (not include_abolished and doc.effective_date is not None and doc.effective_date > today)
-
-
 async def _load_accessible_document(
     db: AsyncSession,
     *,
@@ -410,32 +397,18 @@ async def _load_accessible_document(
     doc_uid: str,
     include_abolished: bool,
     allow_historical: bool,
-) -> KbDocument:
-    """按租户、知识库与生命周期门控加载单篇可访问的生效文档。"""
-    if include_abolished and not allow_historical:
-        raise CustomException(
-            status_code=403,
-            detail="查询历史废止文档需要历史模式授权",
-            custom_code=40302,
-        )
-
-    doc = (
-        await db.execute(
-            select(KbDocument).where(
-                KbDocument.tenant_id == tenant_id,
-                KbDocument.kb_id == kb_id,
-                KbDocument.doc_uid == doc_uid,
-            ),
-        )
-    ).scalar_one_or_none()
-    today = shanghai_now().date()
-    if doc is None or not _is_document_accessible(doc, include_abolished=include_abolished, today=today):
-        raise CustomException(
-            status_code=404,
-            detail=f"文档不存在或尚未生效: doc_uid={doc_uid}",
-            custom_code=40401,
-        )
-    return doc
+    authorized_kb_ids: frozenset[str] | None = None,
+) -> VisibleDocumentRef:
+    """经 evidence.visibility 共享三重门控加载单篇可访问的生效文档快照。"""
+    return await resolve_visible_document(
+        db,
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        doc_uid=doc_uid,
+        authorized_kb_ids=authorized_kb_ids,
+        include_abolished=include_abolished,
+        allow_historical=allow_historical,
+    )
 
 
 def _extract_table_columns(schema_json: dict[str, Any] | None) -> list[str]:
@@ -648,22 +621,16 @@ async def _load_active_amends_notices_for_doc(
 
     src_uids = sorted({ref.src_doc_uid for ref in amend_refs})
     today = shanghai_now().date()
-    amend_docs = list(
-        (
-            await db.execute(
-                select(KbDocument).where(
-                    KbDocument.tenant_id == tenant_id,
-                    KbDocument.kb_id == kb_id,
-                    KbDocument.doc_uid.in_(src_uids),
-                    KbDocument.lifecycle_status == DocumentLifecycleStatus.ACTIVE.value,
-                ),
-            )
-        )
-        .scalars()
-        .all(),
+    visible_amends = await query_visible_documents_batch(
+        db,
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        include_abolished=False,
+        allow_historical=False,
+        doc_uids=src_uids,
+        today=today,
     )
-    amend_doc_map = {item.doc_uid: item for item in amend_docs if _is_document_accessible(item, include_abolished=False, today=today)}
-    if not amend_doc_map:
+    if not visible_amends:
         return ([], 0)
 
     notices: list[dict[str, Any]] = []
@@ -672,9 +639,10 @@ async def _load_active_amends_notices_for_doc(
     budget = max(32, int(max_tokens_budget))
 
     for ref in amend_refs:
-        amend_doc = amend_doc_map.get(ref.src_doc_uid)
-        if amend_doc is None or not amend_doc.active_build_uid:
+        visible_amend = visible_amends.get(ref.src_doc_uid)
+        if visible_amend is None:
             continue
+        amend_doc = visible_amend.doc
 
         dedup_key = (amend_doc.doc_uid, ref.dst_clause)
         if dedup_key in seen_keys:
@@ -1099,15 +1067,18 @@ async def execute_mcp_inspect_doc(
         default_kb_id=default_kb_id,
         authorized_kb_ids=authorized_kb_ids,
     )
-    doc = await _load_accessible_document(
+    visible = await _load_accessible_document(
         db,
         tenant_id=tenant_id,
         kb_id=target_kb_id,
         doc_uid=args.doc_uid,
         include_abolished=args.include_abolished,
         allow_historical=allow_historical,
+        authorized_kb_ids=authorized_kb_ids,
     )
-    active_build_uid = str(doc.active_build_uid)
+    doc = visible.doc
+    active_build_uid = visible.active_build_uid
+    active_version = int(visible.active_version)
 
     tree = (
         await db.execute(
@@ -1204,7 +1175,7 @@ async def execute_mcp_inspect_doc(
         "kb_id": target_kb_id,
         "title": doc.title,
         "mime_type": doc.mime_type,
-        "active_version": int(doc.active_version),
+        "active_version": active_version,
         "active_build_uid": active_build_uid,
         "lifecycle_status": doc.lifecycle_status,
         "std_series_key": doc.std_series_key,
@@ -1327,15 +1298,18 @@ async def execute_mcp_read(
     if not resolved_doc_uid:
         raise McpInvalidParamsError("kb_read 缺少目标 doc_uid", error_code="MISSING_DOC_UID")
 
-    doc = await _load_accessible_document(
+    visible = await _load_accessible_document(
         db,
         tenant_id=tenant_id,
         kb_id=target_kb_id,
         doc_uid=resolved_doc_uid,
         include_abolished=args.include_abolished,
         allow_historical=allow_historical,
+        authorized_kb_ids=authorized_kb_ids,
     )
-    active_build_uid = str(doc.active_build_uid)
+    doc = visible.doc
+    active_build_uid = visible.active_build_uid
+    active_version = int(visible.active_version)
 
     if cursor_payload is not None and cursor_payload["build_uid"] != active_build_uid:
         raise McpInvalidParamsError("目标文档构建版本已切换，翻页游标已失效", error_code="CURSOR_BUILD_MISMATCH")
@@ -1571,7 +1545,7 @@ async def execute_mcp_read(
         "doc_uid": doc.doc_uid,
         "kb_id": target_kb_id,
         "title": doc.title,
-        "active_version": int(doc.active_version),
+        "active_version": active_version,
         "active_build_uid": active_build_uid,
         "lifecycle_status": doc.lifecycle_status,
         "parent_preamble": parent_preamble,
@@ -1623,18 +1597,8 @@ async def execute_mcp_query_table(
     if args.select is not None:
         query_spec["select"] = list(args.select)
 
-    try:
-        table_service = importlib.import_module("app.services.table_service")
-        query_fn = table_service.query_structured_table
-    except (ModuleNotFoundError, AttributeError) as exc:
-        raise CustomException(
-            status_code=503,
-            detail="结构化表格查询服务尚未就绪",
-            custom_code=50320,
-        ) from exc
-
     cfg = settings or get_config()
-    raw_result = await query_fn(
+    raw_result = await query_structured_table(
         db,
         tenant_id=tenant_id,
         kb_id=target_kb_id,
@@ -1642,6 +1606,7 @@ async def execute_mcp_query_table(
         query_spec=query_spec,
         storage_client=storage_client,
         settings=cfg,
+        authorized_kb_ids=authorized_kb_ids,
     )
     result = dict(raw_result) if isinstance(raw_result, dict) else {"rows": list(raw_result)}
     raw_rows = result.get("rows")

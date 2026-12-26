@@ -336,7 +336,15 @@ class DocumentDetailOut(BaseModel):
     latest_run_uid: str | None = Field(
         default=None,
         max_length=36,
-        description="最近一次入库执行唯一标识",
+        description="最近一次入库执行唯一标识（只读投影）",
+    )
+    visible: bool = Field(
+        default=False,
+        description="当前文档在生效代际下是否对读侧可见",
+    )
+    latest_run: dict[str, Any] | None = Field(
+        default=None,
+        description="最近一次入库任务结构化状态摘要（与生效版本解耦）",
     )
     pipeline_name: str | None = Field(
         default=None,
@@ -949,6 +957,8 @@ class DocumentListItemOut(BaseModel):
     std_series_key: str | None = None
     std_year: int | None = None
     active_version: int = 0
+    active_build_uid: str | None = None
+    visible: bool = False
     latest_version: int = 1
     lifecycle_status: str
     ingest_status: str
@@ -966,6 +976,7 @@ class DocumentListItemOut(BaseModel):
     error_detail: str | None = None
     warnings_count: int = 0
     retryable: bool = False
+    latest_run: dict[str, Any] | None = None
     amendment_note: str | None = None
     docpack_object_key: str | None = None
     updated_at: str

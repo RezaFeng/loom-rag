@@ -30,8 +30,9 @@ from app.integrations.storage import RustFSClient
 from app.main import create_app
 from app.models.document import KbDocument, KbDocVersion, KbIngestRun, KbIngestSubmission
 from app.models.outbox import KbOutboxEvent
-from app.services.document_service import execute_claimed_ingest_run, submit_document
+from app.services.document_service import submit_document
 from app.services.ingestion.upload_streaming import raw_write_lease_registry
+from app.services.ingestion.worker_runner import run_ingest_worker_job
 
 pytestmark = pytest.mark.skipif(
     os.getenv("KB_RUN_REAL_INTEGRATION") != "1",
@@ -557,18 +558,17 @@ def test_pr05_ac05_ac06_ac07_ac09_zero_wait_idempotency_cancel_and_broker_down(
             assert r_after_timeout.json()["data"]["run_status"] == IngestRunStatus.QUEUED.value
 
             # 模拟独立 Worker 认领执行完成
-            async with db_session.AsyncSessionLocal() as worker_db:
-                worker_res = await execute_claimed_ingest_run(
-                    worker_db,
-                    tenant_id="tenant-pr05",
-                    kb_id=kb_id,
-                    doc_uid=wait_doc_uid,
-                    run_uid=wait_run_uid,
-                    worker_id="pr05-integration-worker",
-                    settings=base_settings,
-                    storage_client=storage,
-                )
-                assert worker_res["run_status"] == IngestRunStatus.SUCCEEDED.value
+            worker_res = await run_ingest_worker_job(
+                db_session.AsyncSessionLocal,
+                tenant_id="tenant-pr05",
+                kb_id=kb_id,
+                doc_uid=wait_doc_uid,
+                run_uid=wait_run_uid,
+                worker_id="pr05-integration-worker",
+                settings=base_settings,
+                storage_client=storage,
+            )
+            assert worker_res["status"] == "completed"
 
             # 已成功任务禁止迟到取消 -> 409/40921
             r_late_cancel = await client.post(f"/v1/runs/{wait_run_uid}/cancel", headers=headers)
@@ -593,17 +593,16 @@ def test_pr05_ac05_ac06_ac07_ac09_zero_wait_idempotency_cancel_and_broker_down(
                             )
                         ).scalar_one_or_none()
                     if queued_row is not None:
-                        async with db_session.AsyncSessionLocal() as wdb:
-                            await execute_claimed_ingest_run(
-                                wdb,
-                                tenant_id="tenant-pr05",
-                                kb_id=kb_id,
-                                doc_uid=str(queued_row.doc_uid),
-                                run_uid=str(queued_row.run_uid),
-                                worker_id="pr05-short-wait-worker",
-                                settings=base_settings,
-                                storage_client=storage,
-                            )
+                        await run_ingest_worker_job(
+                            db_session.AsyncSessionLocal,
+                            tenant_id="tenant-pr05",
+                            kb_id=kb_id,
+                            doc_uid=str(queued_row.doc_uid),
+                            run_uid=str(queued_row.run_uid),
+                            worker_id="pr05-short-wait-worker",
+                            settings=base_settings,
+                            storage_client=storage,
+                        )
                         return
 
             worker_bg = asyncio.create_task(_drive_worker_short_wait())

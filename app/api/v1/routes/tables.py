@@ -15,7 +15,7 @@ from app.core.config import BaseConfig, get_config
 from app.core.response import api_response
 from app.schemas.common import ApiResponseOut
 from app.schemas.table import TableMetaOut, TableQueryIn, TableQueryOut
-from app.services.table_service import list_structured_tables, query_structured_table
+from app.services.evidence.tables import list_structured_tables, query_structured_table
 
 router = APIRouter(
     prefix="/tables",
@@ -42,6 +42,7 @@ async def get_structured_tables(
         kb_id=scope.kb_id,
         doc_uid=doc_uid,
         limit=limit,
+        authorized_kb_ids=scope.authorized_kb_ids,
     )
     return api_response(data=tables)
 
@@ -69,5 +70,6 @@ async def run_structured_table_query(
         query_spec=payload.model_dump(),
         storage_client=storage_client,
         settings=settings,
+        authorized_kb_ids=scope.authorized_kb_ids,
     )
     return api_response(data=result)

@@ -11,6 +11,7 @@ export interface McpCallResponse {
   metaCitations?: Record<string, unknown>;
   columnCorrections?: Record<string, string>;
   error?: string;
+  traceId?: string;
 }
 
 let rpcCounter = 1;
@@ -24,6 +25,7 @@ export async function callMcpTool(
   kbScope: string,
   name: McpToolName,
   args: Record<string, unknown>,
+  options: { allowOfflineFallback?: boolean } = {},
 ): Promise<McpCallResponse> {
   const start = performance.now();
   const isAllScope = kbScope === '*';
@@ -47,7 +49,15 @@ export async function callMcpTool(
       body: JSON.stringify(body),
     });
     const durationMs = Math.max(1, Math.round(performance.now() - start));
+    const traceId =
+      response.headers.get('X-Trace-ID') ?? response.headers.get('X-Request-ID') ?? undefined;
     const json = (await response.json()) as Record<string, unknown>;
+    const bodyTraceId =
+      typeof json.trace_id === 'string'
+        ? json.trace_id
+        : typeof json.request_id === 'string'
+          ? json.request_id
+          : traceId;
     if (!response.ok || json.error) {
       const errObj = json.error as { message?: string } | undefined;
       return {
@@ -56,7 +66,8 @@ export async function callMcpTool(
         tokenEstimate: 0,
         isLive: true,
         result: json,
-        error: errObj?.message ?? `MCP 调用返回异常（${response.status}）`,
+        error: errObj?.message ?? String(json.message ?? `MCP 调用返回异常（${response.status}）`),
+        traceId: bodyTraceId,
       };
     }
 
@@ -71,6 +82,7 @@ export async function callMcpTool(
         isLive: true,
         result: structured,
         error: String(structured.error ?? '工具执行返回错误'),
+        traceId: bodyTraceId,
       };
     }
 
@@ -89,10 +101,21 @@ export async function callMcpTool(
       result: structured,
       metaCitations: { citations: citationsRaw },
       columnCorrections,
+      traceId: bodyTraceId,
     };
-  } catch {
+  } catch (err) {
     const durationMs = Math.max(1, Math.round(performance.now() - start));
-    return buildOfflineMcpFallback(name, args, durationMs);
+    if (options.allowOfflineFallback) {
+      return buildOfflineMcpFallback(name, args, durationMs);
+    }
+    return {
+      status: 503,
+      durationMs,
+      tokenEstimate: 0,
+      isLive: true,
+      result: null,
+      error: err instanceof Error ? `MCP 服务端连接失败：${err.message}` : 'MCP 服务端不可达，请检查服务状态后重试',
+    };
   }
 }
 

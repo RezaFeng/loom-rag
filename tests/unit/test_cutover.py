@@ -35,6 +35,9 @@ RETIRED = {
     "task_dispatch",
     "outbox_service",
     "_finalize_upsert_index_promotion",
+    "table_service",
+    "retrieval_service",
+    "fenced_update_document",
 }
 WORKER_ENTRIES = {"execute_claimed_ingest_run", "execute_ingest_job", "run_ingest_task"}
 
@@ -68,6 +71,18 @@ def cutover_errors(path: str, tree: ast.Module, stage: int = 0) -> list[str]:
             errors.append(f"{path}:{node.lineno} 禁止从已退役模块导入 {node.module}")
         if name in RETIRED or (path.startswith("app/api/") and name in WORKER_ENTRIES):
             errors.append(f"{path}:{node.lineno} 非法执行入口 {name}")
+        if path == "app/services/document_service.py" and name == "execute_claimed_ingest_run":
+            errors.append(f"{path}:{node.lineno} PR08 已退役旧执行入口 {name}")
+        if path.startswith("app/services/evidence/") and isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id in {"insert", "update", "delete"}:
+                errors.append(f"{path}:{node.lineno} PR08 只读证据域禁止调用 DML {node.func.id}()")
+            if (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr in {"add", "add_all", "delete", "merge", "commit", "flush"}
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id in {"db", "session"}
+            ):
+                errors.append(f"{path}:{node.lineno} PR08 只读证据域禁止调用会话写入 {node.func.value.id}.{node.func.attr}()")
         if (path in {"app/main.py", "app/services/document_service.py"} or path.startswith("app/api/")) and name == "dispatch_ingest_task":
             errors.append(f"{path}:{node.lineno} PR05 受理与入口禁止直接同步调用 Broker 派发 {name}")
         if (
@@ -239,6 +254,11 @@ def test_no_retired_paths() -> None:
         ("app/services/publication/delivery.py", "async def _finalize_upsert_index_promotion(): pass"),
         ("app/services/publication/delivery.py", "from app.models.document import KbActivePointer"),
         ("app/services/publication/delivery.py", "doc.active_version = 2"),
+        ("app/services/document_service.py", "async def execute_claimed_ingest_run(): pass"),
+        ("app/services/evidence/reader.py", "await db.commit()"),
+        ("app/services/evidence/search.py", "await db.execute(update(KbDocument))"),
+        ("app/api/v1/routes/tables.py", "from app.services.table_service import list_structured_tables"),
+        ("app/api/v1/routes/retrieve.py", "from app.services.retrieval_service import execute_retrieval"),
     ],
 )
 def test_reintroduced_paths_are_detected(path: str, source: str) -> None:

@@ -25,7 +25,7 @@ from app.core.enums import (
     OntologyReviewStatus,
 )
 from app.models.base import shanghai_datetime, shanghai_now
-from app.models.document import KbDocChunk, KbDocument
+from app.models.document import KbActivePointer, KbDocChunk, KbDocument
 from app.models.lineage import KbDocReference
 from app.models.ontology import KbConcept, KbEntity, KbOntologyRule
 from app.ontology.applicability import ClauseApplicabilityRule, evaluate_clauses_with_isolation
@@ -1791,6 +1791,7 @@ async def recall_chunks_by_concepts(
     today = now_ts.date()
     candidate_doc_uids = sorted({row.doc_uid for row in visible_assertions if row.doc_uid})
     eligible_docs_by_uid: dict[str, KbDocument] = {}
+    effective_build_by_doc: dict[str, str] = {}
     docs_ordered: list[KbDocument] = []
 
     if candidate_doc_uids:
@@ -1799,7 +1800,6 @@ async def recall_chunks_by_concepts(
             KbDocument.kb_id == kb_id,
             KbDocument.doc_uid.in_(candidate_doc_uids),
             KbDocument.active_version > 0,
-            KbDocument.active_build_uid.is_not(None),
             KbDocument.lifecycle_status != DocumentLifecycleStatus.DELETED.value,
         )
         if allowed_build_set is None:
@@ -1808,15 +1808,33 @@ async def recall_chunks_by_concepts(
                 or_(KbDocument.effective_date.is_(None), KbDocument.effective_date <= today),
             )
         docs = list((await session.execute(doc_stmt.order_by(KbDocument.doc_uid.asc()))).scalars().all())
+        ptr_rows = (
+            await session.execute(
+                select(KbActivePointer.doc_uid, KbActivePointer.active_build_uid)
+                .where(
+                    KbActivePointer.tenant_id == tenant_id,
+                    KbActivePointer.kb_id == kb_id,
+                    KbActivePointer.doc_uid.in_(candidate_doc_uids),
+                )
+                .order_by(KbActivePointer.generation.desc(), KbActivePointer.id.desc()),
+            )
+        ).all()
+        pointer_map: dict[str, str] = {}
+        for p_uid, p_bld in ptr_rows:
+            if p_uid not in pointer_map and p_bld:
+                pointer_map[str(p_uid)] = str(p_bld)
+
         for doc in docs:
-            if not doc.active_build_uid:
+            resolved_build = pointer_map.get(doc.doc_uid) or doc.active_build_uid
+            if not resolved_build:
                 continue
             if allowed_build_set is not None:
-                if doc.active_build_uid not in allowed_build_set:
+                if resolved_build not in allowed_build_set:
                     continue
             elif not _is_doc_currently_visible(doc, today=today):
                 continue
             eligible_docs_by_uid[doc.doc_uid] = doc
+            effective_build_by_doc[doc.doc_uid] = resolved_build
             docs_ordered.append(doc)
 
     preferred_nodes_by_doc: dict[str, set[str]] = {}
@@ -1838,7 +1856,7 @@ async def recall_chunks_by_concepts(
         for doc in docs_ordered:
             if doc.doc_uid not in doc_priority:
                 continue
-            build_uid = doc.active_build_uid
+            build_uid = effective_build_by_doc.get(doc.doc_uid)
             if not build_uid:
                 continue
 
@@ -2158,14 +2176,30 @@ async def extract_candidate_assertions_from_kb(
                     KbDocument.tenant_id == tenant_id,
                     KbDocument.kb_id == kb_id,
                     KbDocument.lifecycle_status == DocumentLifecycleStatus.ACTIVE.value,
-                    KbDocument.active_build_uid.is_not(None),
                 ),
             )
         )
         .scalars()
         .all(),
     )
-    active_build_uids = [doc.active_build_uid for doc in docs if doc.active_build_uid]
+    doc_uids = [doc.doc_uid for doc in docs]
+    pointer_map: dict[str, str] = {}
+    if doc_uids:
+        for p_uid, p_bld in (
+            await session.execute(
+                select(KbActivePointer.doc_uid, KbActivePointer.active_build_uid)
+                .where(
+                    KbActivePointer.tenant_id == tenant_id,
+                    KbActivePointer.kb_id == kb_id,
+                    KbActivePointer.doc_uid.in_(doc_uids),
+                )
+                .order_by(KbActivePointer.generation.desc(), KbActivePointer.id.desc()),
+            )
+        ).all():
+            if p_uid not in pointer_map and p_bld:
+                pointer_map[str(p_uid)] = str(p_bld)
+
+    active_build_uids = [eff for doc in docs if (eff := (pointer_map.get(doc.doc_uid) or doc.active_build_uid))]
     if not active_build_uids:
         return {"scanned_chunks": 0, "created_concepts": 0, "created_assertions": 0, "items": []}
 

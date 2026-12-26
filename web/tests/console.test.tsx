@@ -7,7 +7,12 @@ import { Tooltip } from '@base-ui/react/tooltip';
 import { AppToastProvider } from '@/components/ui/toast';
 import { App } from '@/App';
 
-function renderConsole() {
+function renderConsole(demo = false) {
+  if (demo) {
+    window.localStorage.setItem('loom_rag_demo_mode', '1');
+  } else {
+    window.localStorage.removeItem('loom_rag_demo_mode');
+  }
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <StrictMode>
@@ -23,9 +28,9 @@ function renderConsole() {
 }
 
 describe('企业知识库服务控制台', () => {
-  it('默认渲染首页总览并展示通用企业知识库卡片与离线降级提示', async () => {
+  it('显式演示模式下渲染首页总览并展示通用企业知识库卡片与离线演示提示', async () => {
     vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('offline'));
-    renderConsole();
+    renderConsole(true);
 
     expect(screen.getByText('我的知识库')).toBeInTheDocument();
     expect(screen.getAllByText('企业制度与合规库').length).toBeGreaterThanOrEqual(1);
@@ -36,7 +41,7 @@ describe('企业知识库服务控制台', () => {
   it('侧边栏展开收起按钮位于底部并可切换导航标签及文档解析对照', async () => {
     vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('offline'));
     const user = userEvent.setup();
-    renderConsole();
+    renderConsole(true);
 
     const expandBtn = screen.getByRole('button', { name: '展开侧边栏' });
     await user.click(expandBtn);
@@ -57,7 +62,7 @@ describe('企业知识库服务控制台', () => {
   it('支持打开新建知识库弹窗并新增企业知识库', async () => {
     vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('offline'));
     const user = userEvent.setup();
-    renderConsole();
+    renderConsole(true);
 
     await user.click(screen.getByRole('button', { name: '新建知识库' }));
     const dialog = await screen.findByRole('dialog');
@@ -71,7 +76,7 @@ describe('企业知识库服务控制台', () => {
   it('知识库页支持打开上传文档抽屉与库配置视图', async () => {
     vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('offline'));
     const user = userEvent.setup();
-    renderConsole();
+    renderConsole(true);
 
     const nav = screen.getByRole('navigation', { name: '一级菜单' });
     await user.click(within(nav).getByRole('button', { name: '知识库' }));
@@ -88,7 +93,7 @@ describe('企业知识库服务控制台', () => {
   it('检索测试页支持召回诊断、方案对比抽屉与 MCP 工具离线调测', async () => {
     vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('offline'));
     const user = userEvent.setup();
-    renderConsole();
+    renderConsole(true);
 
     const nav = screen.getByRole('navigation', { name: '一级菜单' });
     await user.click(within(nav).getByRole('button', { name: '检索测试' }));
@@ -109,7 +114,7 @@ describe('企业知识库服务控制台', () => {
   it('本体知识与系统监控页完整呈现中文自然术语与降级策略抽屉', async () => {
     vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('offline'));
     const user = userEvent.setup();
-    renderConsole();
+    renderConsole(true);
 
     const nav = screen.getByRole('navigation', { name: '一级菜单' });
     await user.click(within(nav).getByRole('button', { name: '本体知识' }));

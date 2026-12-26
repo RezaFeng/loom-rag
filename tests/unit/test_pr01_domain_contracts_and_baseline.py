@@ -1447,12 +1447,18 @@ def test_pr01_ac10_dual_principal_isolation_retrieve_read_upgrade_and_delete(iso
             client.get(f"/v1/documents/{md_doc_uid}/raw", headers=alpha_headers).status_code == expected["deletion"]["expected_read_http_status_after_delete"]
         )
         assert (
+            client.get(f"/v1/documents/{md_doc_uid}/dom", headers=alpha_headers).status_code == expected["deletion"]["expected_read_http_status_after_delete"]
+        )
+        assert (
+            client.get(f"/v1/documents/{md_doc_uid}/docpack", headers=alpha_headers).status_code
+            == expected["deletion"]["expected_read_http_status_after_delete"]
+        )
+        assert (
             client.get(f"/v1/documents/{md_doc_uid}/pages/1/preview", headers=alpha_headers).status_code
             == expected["deletion"]["expected_read_http_status_after_delete"]
         )
         chunks_after_del = client.get(f"/v1/documents/{md_doc_uid}/chunks", headers=alpha_headers)
-        assert chunks_after_del.status_code == 200
-        assert chunks_after_del.json()["data"]["total"] == 0
+        assert chunks_after_del.status_code == expected["deletion"]["expected_read_http_status_after_delete"]
 
         mcp_read_after_del = _mcp_rpc(
             client,
