@@ -201,12 +201,18 @@ async def _authenticate_service_token(
 
     db_cred = await resolve_credential_by_token(db, raw_token=presented_token)
     if db_cred is not None:
-        raw_kbs = list(db_cred.authorized_kb_ids_json or [])
+        raw_kbs = [str(item).strip() for item in (db_cred.authorized_kb_ids_json or []) if str(item).strip()]
+        if not raw_kbs and db_cred.kb_id and db_cred.kb_id.strip():
+            raw_kbs = [db_cred.kb_id.strip()]
         if not raw_kbs:
-            raw_kbs = [db_cred.kb_id] if db_cred.kb_id else ["*"]
+            raise CustomException(
+                status_code=403,
+                detail="当前接入凭证未绑定任何授权知识库",
+                custom_code=40301,
+            )
         bound_cred = ServiceCredential(
             tenant_id=db_cred.tenant_id,
-            authorized_kb_ids=tuple(str(item).strip() for item in raw_kbs if str(item).strip()) or ("*",),
+            authorized_kb_ids=tuple(raw_kbs),
             kb_id=db_cred.kb_id,
             allow_historical=bool(db_cred.allow_historical),
         )

@@ -24,6 +24,11 @@ RETIRED = {
     "dispatch_registered_ingest_task",
     "ensure_task_dispatchers_registered",
     "register_ingest_task_dispatcher",
+    "KbPendingLineageTombstone",
+    "KbCanonicalTag",
+    "KbAssertion",
+    "binding_service",
+    "release_service",
 }
 WORKER_ENTRIES = {"execute_claimed_ingest_run", "execute_ingest_job", "run_ingest_task"}
 
@@ -53,6 +58,8 @@ def cutover_errors(path: str, tree: ast.Module, stage: int = 0) -> list[str]:
                 for child in ast.walk(node)
                 if isinstance(child, ast.Name) and child.id in retired.get(node.name, set())
             )
+        if isinstance(node, ast.ImportFrom) and node.module and any(part in RETIRED for part in node.module.split(".")):
+            errors.append(f"{path}:{node.lineno} 禁止从已退役模块导入 {node.module}")
         if name in RETIRED or (path.startswith("app/api/") and name in WORKER_ENTRIES):
             errors.append(f"{path}:{node.lineno} 非法执行入口 {name}")
         if (
@@ -66,7 +73,12 @@ def cutover_errors(path: str, tree: ast.Module, stage: int = 0) -> list[str]:
             path.startswith("app/")
             and isinstance(node, ast.Constant)
             and isinstance(node.value, str)
-            and (node.value in {"api-inline", "PYTEST_CURRENT_TEST"} or node.value.startswith("local-queued:"))
+            and (
+                node.value in {"api-inline", "PYTEST_CURRENT_TEST"}
+                or node.value.startswith("local-queued:")
+                or "directories.json" in node.value
+                or "credentials.json" in node.value
+            )
         ):
             errors.append(f"{path}:{node.lineno} 已退役的执行分支 {node.value}")
         if (
@@ -176,6 +188,10 @@ def test_no_retired_paths() -> None:
         ("tests/example.py", 'assert citation.get("doc_version", 2) == 2'),
         ("app/services/health_service.py", "import inspect\nsig = inspect.signature(model_gateway.ping)"),
         ("app/services/health_service.py", 'if hasattr(model_gateway, "ping"): pass'),
+        ("app/services/doc.py", "from app.models.ontology import KbAssertion"),
+        ("app/services/doc.py", "from app.services.binding_service import switch_binding_cas"),
+        ("app/services/catalog/service.py", 'key = "console/t1/kb1/directories.json"'),
+        ("app/services/access/service.py", 'key = "console/t1/credentials.json"'),
     ],
 )
 def test_reintroduced_paths_are_detected(path: str, source: str) -> None:

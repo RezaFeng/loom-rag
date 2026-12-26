@@ -851,6 +851,68 @@ def _migrate_stateful_data() -> None:
                 },
             )
 
+        # 同时从 kb_doc_builds 回填缺失的历史源版本（如 active_version=1 而 latest_version=2 场景）
+        build_versions = (
+            conn.execute(
+                sa.text(
+                    "SELECT DISTINCT doc_version, raw_object_key FROM kb_doc_builds WHERE tenant_id = :tenant_id AND kb_id = :kb_id AND doc_uid = :doc_uid",
+                ),
+                {
+                    "tenant_id": doc["tenant_id"],
+                    "kb_id": doc["kb_id"],
+                    "doc_uid": doc["doc_uid"],
+                },
+            )
+            .mappings()
+            .all()
+        )
+        for bv in build_versions:
+            bv_num = int(bv["doc_version"] or 1)
+            bv_exists = conn.execute(
+                sa.text(
+                    "SELECT id FROM kb_doc_versions WHERE tenant_id = :tenant_id AND kb_id = :kb_id AND doc_uid = :doc_uid AND doc_version = :doc_version",
+                ),
+                {
+                    "tenant_id": doc["tenant_id"],
+                    "kb_id": doc["kb_id"],
+                    "doc_uid": doc["doc_uid"],
+                    "doc_version": bv_num,
+                },
+            ).first()
+            if bv_exists is None:
+                conn.execute(
+                    sa.text(
+                        "INSERT INTO kb_doc_versions ("
+                        "tenant_id, kb_id, doc_uid, doc_version, raw_sha256, raw_object_key, byte_size, mime_type, "
+                        "title, effective_date, caller_tags_json, directory_snapshot_json, source_meta_json, "
+                        "create_time, update_time, create_timestamp, update_timestamp, is_deleted, status"
+                        ") VALUES ("
+                        ":tenant_id, :kb_id, :doc_uid, :doc_version, :raw_sha256, :raw_object_key, 0, :mime_type, "
+                        ":title, :effective_date, :caller_tags_json, NULL, :source_meta_json, "
+                        ":create_time, :update_time, :create_timestamp, :update_timestamp, :is_deleted, :status"
+                        ")",
+                    ),
+                    {
+                        "tenant_id": doc["tenant_id"],
+                        "kb_id": doc["kb_id"],
+                        "doc_uid": doc["doc_uid"],
+                        "doc_version": bv_num,
+                        "raw_sha256": doc["doc_sha256"],
+                        "raw_object_key": bv["raw_object_key"] or doc["raw_object_key"],
+                        "mime_type": doc["mime_type"],
+                        "title": doc["title"],
+                        "effective_date": doc["effective_date"],
+                        "caller_tags_json": _to_json_param(conn, []),
+                        "source_meta_json": _to_json_param(conn, {}),
+                        "create_time": doc["create_time"] or now_dt,
+                        "update_time": doc["update_time"] or now_dt,
+                        "create_timestamp": doc["create_timestamp"] or now_ts,
+                        "update_timestamp": doc["update_timestamp"] or now_ts,
+                        "is_deleted": doc["is_deleted"],
+                        "status": doc["status"],
+                    },
+                )
+
         if int(doc["active_version"] or 0) <= 0 or not doc["active_build_uid"] or doc["lifecycle_status"] == "DELETED":
             continue
 

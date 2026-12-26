@@ -381,6 +381,8 @@ async def create_credential(
         tenant_id=scope.tenant_id,
         name=payload.name,
         scope=payload.scope,
+        kb_id=scope.kb_id,
+        authorized_kb_ids=sorted(scope.authorized_kb_ids),
     )
     return api_response(http_code=201, code=201, data=created)
 

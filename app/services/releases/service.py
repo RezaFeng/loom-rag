@@ -10,6 +10,7 @@ from typing import Any, cast
 
 from sqlalchemy import func, select, update
 from sqlalchemy.engine import CursorResult
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.components.builtin import ensure_builtin_operators_registered
@@ -97,9 +98,18 @@ async def register_immutable_release(
         creator=creator,
     )
     db.add(release)
-    await db.flush()
-    if auto_commit:
-        await db.commit()
+    try:
+        await db.flush()
+        if auto_commit:
+            await db.commit()
+    except IntegrityError as exc:
+        if auto_commit:
+            await db.rollback()
+        raise CustomException(
+            status_code=409,
+            detail=f"发布版本已存在且不可覆写: tenant_id={tenant_id}, kb_id={kb_id}, release_code={release_code}",
+            custom_code=40910,
+        ) from exc
     await db.refresh(release)
     return release
 
@@ -285,6 +295,52 @@ async def ensure_default_binding(
             auto_commit=False,
         )
         await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        raced_binding = (
+            await db.execute(
+                select(KbBinding).where(
+                    KbBinding.tenant_id == tenant_id,
+                    KbBinding.kb_id == kb_id,
+                ),
+            )
+        ).scalar_one_or_none()
+        if raced_binding is not None:
+            raced_release = (
+                await db.execute(
+                    select(KbRelease).where(
+                        KbRelease.tenant_id == tenant_id,
+                        KbRelease.kb_id == kb_id,
+                        KbRelease.release_code == raced_binding.active_release_code,
+                    ),
+                )
+            ).scalar_one_or_none()
+            if raced_release is not None:
+                return (raced_binding, raced_release)
+        raise
+    except CustomException:
+        await db.rollback()
+        raced_binding = (
+            await db.execute(
+                select(KbBinding).where(
+                    KbBinding.tenant_id == tenant_id,
+                    KbBinding.kb_id == kb_id,
+                ),
+            )
+        ).scalar_one_or_none()
+        if raced_binding is not None:
+            raced_release = (
+                await db.execute(
+                    select(KbRelease).where(
+                        KbRelease.tenant_id == tenant_id,
+                        KbRelease.kb_id == kb_id,
+                        KbRelease.release_code == raced_binding.active_release_code,
+                    ),
+                )
+            ).scalar_one_or_none()
+            if raced_release is not None:
+                return (raced_binding, raced_release)
+        raise
     except Exception:
         await db.rollback()
         raise

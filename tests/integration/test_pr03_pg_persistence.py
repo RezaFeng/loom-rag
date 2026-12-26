@@ -9,12 +9,14 @@ from __future__ import annotations
 import asyncio
 import os
 import subprocess
+import sys
 import time
 from collections.abc import Generator
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import asyncpg
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select, text
@@ -30,6 +32,7 @@ from app.integrations.storage import RustFSClient
 from app.main import create_app
 from app.models.access import KbAuditLog
 from app.models.base import shanghai_now
+from app.models.catalog import KbDirectory
 from app.models.document import (
     KbActivePointer,
     KbDocBuild,
@@ -43,14 +46,19 @@ from app.models.release import KbBinding
 from app.services.access import create_api_credential, record_audit_log, revoke_api_credential
 from app.services.catalog import create_directory_node, create_knowledge_base, update_directory_cas
 from app.services.operations import get_or_create_qos_policy, update_qos_policy
-from app.services.releases import register_immutable_release, switch_binding_cas
+from app.services.releases import ensure_default_binding, register_immutable_release, switch_binding_cas
 from app.utils.uuid_tools import generate_uuid7
 
+pytestmark = pytest.mark.skipif(
+    os.getenv("KB_RUN_REAL_INTEGRATION") != "1",
+    reason="仅在显式开启 KB_RUN_REAL_INTEGRATION=1 的真实 PostgreSQL 16 集成环境运行",
+)
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
-PG_HOST = os.getenv("PR03_PG_HOST", "127.0.0.1")
-PG_PORT = int(os.getenv("PR03_PG_PORT", "25432"))
-PG_USER = os.getenv("PR03_PG_USER", "ragpro")
-PG_PASSWORD = os.getenv("PR03_PG_PASSWORD", "ragpro_dev_password")
+PG_HOST = os.getenv("PR03_PG_HOST") or os.getenv("POSTGRESQL_HOSTNAME") or "127.0.0.1"
+PG_PORT = int(os.getenv("PR03_PG_PORT") or os.getenv("POSTGRESQL_PORT") or "25432")
+PG_USER = os.getenv("PR03_PG_USER") or os.getenv("POSTGRESQL_USERNAME") or "ragpro"
+PG_PASSWORD = os.getenv("PR03_PG_PASSWORD") or os.getenv("POSTGRESQL_PASSWORD") or "ragpro_dev_password"
 PG_TEST_DB = os.getenv("PR03_PG_DB", "loom_rag_pr03_test")
 
 
@@ -76,59 +84,53 @@ def _pg_async_url(db_name: str) -> str:
     return f"postgresql+asyncpg://{PG_USER}:{PG_PASSWORD}@{PG_HOST}:{PG_PORT}/{db_name}"
 
 
-def _pg_sync_url(db_name: str) -> str:
-    """构造同步管理连接串（使用 psycopg2/psql 通过 docker compose 管理建库删库）。"""
-    return f"postgresql://{PG_USER}:{PG_PASSWORD}@{PG_HOST}:{PG_PORT}/{db_name}"
-
-
-def _psql_admin(sql: str) -> None:
-    """通过 ragpro_pr02 postgres 容器执行建库/删库 DDL。"""
-    cmd = [
-        "docker",
-        "compose",
-        "-p",
-        "ragpro_pr02",
-        "exec",
-        "-T",
-        "postgres",
-        "psql",
-        "-U",
-        PG_USER,
-        "-d",
-        "postgres",
-        "-v",
-        "ON_ERROR_STOP=1",
-        "-c",
-        sql,
-    ]
-    subprocess.run(  # noqa: S603
-        cmd,
-        cwd=REPO_ROOT,
-        check=True,
-        capture_output=True,
-        text=True,
+async def _exec_pg_admin_statements(statements: list[str]) -> None:
+    """通过 asyncpg 直连 postgres 管理库执行隔离测试库建库/删库 DDL。"""
+    conn = await asyncpg.connect(
+        host=PG_HOST,
+        port=PG_PORT,
+        user=PG_USER,
+        password=PG_PASSWORD,
+        database="postgres",
     )
+    try:
+        for sql in statements:
+            await conn.execute(sql)
+    finally:
+        await conn.close()
 
 
 def _recreate_pg_db(db_name: str) -> None:
     """安全终止残留连接并重建隔离测试库。"""
     terminate_sql = f"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{db_name}' AND pid <> pg_backend_pid();"  # noqa: S608
-    _psql_admin(terminate_sql)
-    _psql_admin(f"DROP DATABASE IF EXISTS {db_name};")
-    _psql_admin(f"CREATE DATABASE {db_name};")
+    asyncio.run(
+        _exec_pg_admin_statements(
+            [
+                terminate_sql,
+                f"DROP DATABASE IF EXISTS {db_name};",
+                f"CREATE DATABASE {db_name};",
+            ],
+        ),
+    )
 
 
 def _drop_pg_db(db_name: str) -> None:
     """清理测试完成后残留的隔离测试库。"""
     terminate_sql = f"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{db_name}' AND pid <> pg_backend_pid();"  # noqa: S608
-    _psql_admin(terminate_sql)
-    _psql_admin(f"DROP DATABASE IF EXISTS {db_name};")
+    asyncio.run(
+        _exec_pg_admin_statements(
+            [
+                terminate_sql,
+                f"DROP DATABASE IF EXISTS {db_name};",
+            ],
+        ),
+    )
 
 
 def _run_alembic(db_name: str, *args: str) -> subprocess.CompletedProcess[str]:
     """针对指定 PG16 数据库运行 Alembic 子命令。"""
     return subprocess.run(  # noqa: S603
-        [str(REPO_ROOT / ".venv" / "bin" / "alembic"), *args],
+        [sys.executable, "-m", "alembic", *args],
         cwd=REPO_ROOT,
         env=_pg_env(db_name),
         check=True,
@@ -1066,3 +1068,182 @@ def test_pr03_ac07_ac08_ac09_pg16_outbox_audit_qos_and_retired_tables_removed(pg
             await engine.dispose()
 
     asyncio.run(_run())
+
+
+def test_pr03_audit_concurrency_cross_kb_and_version_backfill(pg16_head_db: str) -> None:
+    """复核 PR03-DOM-001/002/004 与 PR03-SPEC-02：并发兄弟目录防环、QoS 原子 CAS、并发默认绑定、伪造跨库父目录拒绝。"""
+
+    async def _run() -> None:
+        engine = create_async_engine(_pg_async_url(pg16_head_db))
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+        try:
+            # 1. PR03-DOM-001: 双会话并发互设父目录 A.parent=B 与 B.parent=A -> 至少一方被拒绝且最终目录无环
+            async with factory() as db:
+                await create_knowledge_base(db, tenant_id="t-race", name="并发防环库", kb_id="kb-race")
+                await create_knowledge_base(db, tenant_id="t-race", name="隔离库B", kb_id="kb-other")
+                await create_directory_node(db, tenant_id="t-race", kb_id="kb-race", directory_uid="node-a", name="节点A")
+                await create_directory_node(db, tenant_id="t-race", kb_id="kb-race", directory_uid="node-b", name="节点B")
+                await create_directory_node(db, tenant_id="t-race", kb_id="kb-other", directory_uid="foreign-parent", name="外库目录")
+
+            async def _reparent(target_uid: str, new_parent: str) -> str:
+                async with factory() as db:
+                    updated = await update_directory_cas(
+                        db,
+                        tenant_id="t-race",
+                        kb_id="kb-race",
+                        directory_uid=target_uid,
+                        expected_revision=1,
+                        parent_directory_uid=new_parent,
+                        update_parent=True,
+                    )
+                    return f"{updated.directory_uid}->{updated.parent_directory_uid}"
+
+            reparent_results = await asyncio.gather(
+                _reparent("node-a", "node-b"),
+                _reparent("node-b", "node-a"),
+                return_exceptions=True,
+            )
+            reparent_ok = [r for r in reparent_results if isinstance(r, str)]
+            reparent_err = [r for r in reparent_results if isinstance(r, CustomException) and r.status_code in (400, 409)]
+            assert len(reparent_ok) == 1
+            assert len(reparent_err) == 1
+
+            async with factory() as verify_db:
+                rows = list(
+                    (
+                        await verify_db.execute(
+                            select(KbDirectory).where(KbDirectory.tenant_id == "t-race", KbDirectory.kb_id == "kb-race"),
+                        )
+                    )
+                    .scalars()
+                    .all(),
+                )
+                parent_map = {row.directory_uid: row.parent_directory_uid for row in rows}
+                assert not (parent_map["node-a"] == "node-b" and parent_map["node-b"] == "node-a")
+
+            # 2. PR03-SPEC-02 (AC02): 伪造跨库父目录引用必须被拒绝 (404/40413)
+            async with factory() as db:
+                with pytest.raises(CustomException) as cross_kb_exc:
+                    await create_directory_node(
+                        db,
+                        tenant_id="t-race",
+                        kb_id="kb-race",
+                        directory_uid="child-forged",
+                        parent_directory_uid="foreign-parent",
+                        name="伪造跨库子目录",
+                    )
+                assert cross_kb_exc.value.status_code == 404
+                assert cross_kb_exc.value.custom_code == 40413
+
+            # 3. PR03-DOM-002: 双会话并发 update_qos_policy(expected_revision=1) -> 1 成功 (revision=2)，1 冲突 (409/40914)
+            async with factory() as db:
+                await get_or_create_qos_policy(db, tenant_id="t-race")
+
+            async def _edit_qos(day_quota: int) -> int:
+                async with factory() as db:
+                    snap = await update_qos_policy(
+                        db,
+                        tenant_id="t-race",
+                        day_bulk_quota=day_quota,
+                        expected_revision=1,
+                    )
+                    return int(snap["policy_revision"])
+
+            qos_results = await asyncio.gather(_edit_qos(3), _edit_qos(5), return_exceptions=True)
+            qos_won = [r for r in qos_results if isinstance(r, int)]
+            qos_conflicts = [r for r in qos_results if isinstance(r, CustomException) and r.status_code == 409 and r.custom_code == 40914]
+            assert qos_won == [2]
+            assert len(qos_conflicts) == 1
+
+            # 4. PR03-DOM-004: 双会话并发首次调用 ensure_default_binding -> 无 500，均返回同一绑定与发布
+            async def _ensure_fresh() -> tuple[str, str]:
+                async with factory() as db:
+                    binding, release = await ensure_default_binding(db, "t-race", "kb-fresh-race")
+                    return (binding.active_release_code, release.release_code)
+
+            binding_results = await asyncio.gather(_ensure_fresh(), _ensure_fresh())
+            assert binding_results[0] == binding_results[1]
+        finally:
+            await engine.dispose()
+
+    asyncio.run(_run())
+
+
+def test_pr03_dom003_ac08_stateful_multi_version_backfill_and_reconciliation() -> None:
+    """PR03-DOM-003 / PR03-AC08：0004 文档存在 active_version=1 与 latest_version=2 时升级 0005 回填两版源记录且无重复导入。"""
+    _recreate_pg_db(PG_TEST_DB)
+    try:
+        _run_alembic(PG_TEST_DB, "upgrade", "0004")
+        doc_uid = generate_uuid7()
+        build_v1 = generate_uuid7()
+        now_dt = datetime.now(UTC)
+        now_ts = int(time.time())
+
+        async def _seed_and_verify() -> None:
+            engine = create_async_engine(_pg_async_url(PG_TEST_DB))
+            try:
+                async with engine.begin() as conn:
+                    await conn.execute(
+                        text(
+                            "INSERT INTO kb_documents (doc_uid, tenant_id, kb_id, client_doc_id, title, mime_type, "
+                            "doc_sha256, latest_version, active_version, active_build_uid, lifecycle_status, ingest_status, "
+                            "processing_epoch, crash_count, raw_object_key, docpack_object_key, "
+                            "create_time, update_time, create_timestamp, update_timestamp, is_deleted, status) "
+                            "VALUES (:doc_uid, 't-mv', 'kb-mv', 'mv-doc', '双版本文档', 'text/markdown', "
+                            "'cccc1111bbbb2222cccc3333dddd4444eeee5555ffff66667777888899990000', 2, 1, :build_v1, 'ACTIVE', 'FAILED', "
+                            "1, 0, 'cc/cc/raw-v2', 'cc/cc/pack-v1.zip', :now_dt, :now_dt, :now_ts, :now_ts, 0, 1)",
+                        ),
+                        {"doc_uid": doc_uid, "build_v1": build_v1, "now_dt": now_dt, "now_ts": now_ts},
+                    )
+                    await conn.execute(
+                        text(
+                            "INSERT INTO kb_doc_builds (tenant_id, kb_id, doc_uid, doc_version, generation, build_uid, "
+                            "raw_object_key, docpack_object_key, chunk_count, manifest_json, "
+                            "create_time, update_time, create_timestamp, update_timestamp, is_deleted, status) "
+                            "VALUES ('t-mv', 'kb-mv', :doc_uid, 1, 1, :build_v1, 'cc/cc/raw-v1', 'cc/cc/pack-v1.zip', 4, '{}'::jsonb, "
+                            ":now_dt, :now_dt, :now_ts, :now_ts, 0, 1)",
+                        ),
+                        {"doc_uid": doc_uid, "build_v1": build_v1, "now_dt": now_dt, "now_ts": now_ts},
+                    )
+            finally:
+                await engine.dispose()
+
+        asyncio.run(_seed_and_verify())
+        _run_alembic(PG_TEST_DB, "upgrade", "head")
+        # 重复执行 upgrade head 确认幂等无重复导入
+        _run_alembic(PG_TEST_DB, "upgrade", "head")
+
+        async def _check() -> None:
+            engine = create_async_engine(_pg_async_url(PG_TEST_DB))
+            try:
+                async with engine.connect() as conn:
+                    versions = sorted(
+                        (
+                            await conn.execute(
+                                text("SELECT doc_version FROM kb_doc_versions WHERE tenant_id = 't-mv' AND doc_uid = :doc_uid"),
+                                {"doc_uid": doc_uid},
+                            )
+                        )
+                        .scalars()
+                        .all(),
+                    )
+                    assert versions == [1, 2]
+                    ptr = (
+                        (
+                            await conn.execute(
+                                text("SELECT active_doc_version, expected_doc_version, active_build_uid FROM kb_active_pointers WHERE doc_uid = :doc_uid"),
+                                {"doc_uid": doc_uid},
+                            )
+                        )
+                        .mappings()
+                        .one()
+                    )
+                    assert int(ptr["active_doc_version"]) == 1
+                    assert int(ptr["expected_doc_version"]) == 2
+                    assert ptr["active_build_uid"] == build_v1
+            finally:
+                await engine.dispose()
+
+        asyncio.run(_check())
+    finally:
+        _drop_pg_db(PG_TEST_DB)

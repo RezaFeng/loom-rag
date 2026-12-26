@@ -5,9 +5,11 @@
 """运行治理跨实例 QoS 策略持久化与系统监控总览服务（operations 域独占写 kb_qos_policies）。"""
 
 from collections.abc import Collection
-from typing import Any
+from typing import Any, cast
 
-from sqlalchemy import or_, select
+from sqlalchemy import or_, select, update
+from sqlalchemy.engine import CursorResult
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import BaseConfig, get_config
@@ -38,7 +40,7 @@ async def get_or_create_qos_policy(
     policy_scope: str = "default",
     settings: BaseConfig | None = None,
 ) -> KbQosPolicy:
-    """读取或初始化租户持久化 QoS 策略记录。"""
+    """读取或并发安全地初始化租户持久化 QoS 策略记录。"""
     existing = (
         await db.execute(
             select(KbQosPolicy).where(
@@ -66,7 +68,18 @@ async def get_or_create_qos_policy(
         status=1,
     )
     db.add(policy)
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        return (
+            await db.execute(
+                select(KbQosPolicy).where(
+                    KbQosPolicy.tenant_id == tenant_id,
+                    KbQosPolicy.policy_scope == policy_scope,
+                ),
+            )
+        ).scalar_one()
     await db.refresh(policy)
     return policy
 
@@ -85,7 +98,7 @@ async def update_qos_policy(
     expected_revision: int | None = None,
     trace_id: str | None = None,
 ) -> dict[str, Any]:
-    """持久化 QoS 策略至数据库并同步更新运行中 QoS 治理器，返回最新指标快照。"""
+    """通过原子 SQL CAS 持久化 QoS 策略至数据库并同步更新运行中 QoS 治理器，返回最新指标快照。"""
     cfg = settings or get_config()
     policy_revision: int | None = None
     if db is not None:
@@ -95,27 +108,42 @@ async def update_qos_policy(
             policy_scope=policy_scope,
             settings=cfg,
         )
-        if expected_revision is not None and int(policy.revision) != expected_revision:
-            raise CustomException(
-                status_code=409,
-                detail=f"QoS 策略 CAS 更新冲突: expected_revision={expected_revision}, actual={policy.revision}",
-                custom_code=40914,
-            )
+        target_revision = int(policy.revision) if expected_revision is None else int(expected_revision)
         before_state = {
             "day_bulk_quota": int(policy.day_bulk_quota),
             "night_bulk_quota": int(policy.night_bulk_quota),
             "pause_bulk": bool(policy.pause_bulk),
             "revision": int(policy.revision),
         }
-        if day_bulk_quota is not None:
-            policy.day_bulk_quota = max(0, int(day_bulk_quota))
-        if night_bulk_quota is not None:
-            policy.night_bulk_quota = max(0, int(night_bulk_quota))
-        if pause_bulk is not None:
-            policy.pause_bulk = bool(pause_bulk)
-        policy.updated_by = updated_by
-        policy.revision = int(policy.revision) + 1
-        policy.touch()
+        next_day = int(policy.day_bulk_quota) if day_bulk_quota is None else max(0, int(day_bulk_quota))
+        next_night = int(policy.night_bulk_quota) if night_bulk_quota is None else max(0, int(night_bulk_quota))
+        next_pause = bool(policy.pause_bulk) if pause_bulk is None else bool(pause_bulk)
+
+        cas_stmt = (
+            update(KbQosPolicy)
+            .where(
+                KbQosPolicy.tenant_id == tenant_id,
+                KbQosPolicy.policy_scope == policy_scope,
+                KbQosPolicy.revision == target_revision,
+            )
+            .values(
+                day_bulk_quota=next_day,
+                night_bulk_quota=next_night,
+                pause_bulk=next_pause,
+                updated_by=updated_by,
+                revision=KbQosPolicy.revision + 1,
+            )
+            .execution_options(synchronize_session="fetch")
+        )
+        cas_result = cast(CursorResult[Any], await db.execute(cas_stmt))
+        if (cas_result.rowcount or 0) != 1:
+            await db.rollback()
+            raise CustomException(
+                status_code=409,
+                detail=f"QoS 策略 CAS 更新冲突: tenant_id={tenant_id}, scope={policy_scope}, expected_revision={target_revision}",
+                custom_code=40914,
+            )
+
         await record_audit_log(
             db,
             tenant_id=tenant_id,
@@ -127,18 +155,17 @@ async def update_qos_policy(
             resource_uid=f"{tenant_id}:{policy_scope}",
             before_state=before_state,
             after_state={
-                "day_bulk_quota": int(policy.day_bulk_quota),
-                "night_bulk_quota": int(policy.night_bulk_quota),
-                "pause_bulk": bool(policy.pause_bulk),
-                "revision": int(policy.revision),
+                "day_bulk_quota": next_day,
+                "night_bulk_quota": next_night,
+                "pause_bulk": next_pause,
+                "revision": target_revision + 1,
             },
             reason="更新 QoS 配额与批量限流策略",
             trace_id=trace_id,
             auto_commit=False,
         )
         await db.commit()
-        await db.refresh(policy)
-        policy_revision = int(policy.revision)
+        policy_revision = target_revision + 1
 
     active_governor = governor if governor is not None else QoSGovernor.from_settings(cfg)
     active_governor.update_runtime_policy(

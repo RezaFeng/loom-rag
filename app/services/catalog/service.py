@@ -51,6 +51,35 @@ def _validate_directory_acyclic(parent_map: Mapping[str, str | None]) -> None:
             cursor = parent_map.get(cursor)
 
 
+async def _lock_kb_directory_scope(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    kb_id: str,
+) -> None:
+    """在 PostgreSQL 事务内按稳定顺序对知识库目录作用域加行级锁，串行化树结构变更以防并发成环。"""
+    bind = db.get_bind()
+    if bind is None or bind.dialect.name != "postgresql":
+        return
+    await db.execute(
+        select(KbCatalog.id)
+        .where(
+            KbCatalog.tenant_id == tenant_id,
+            KbCatalog.kb_id == kb_id,
+        )
+        .with_for_update(),
+    )
+    await db.execute(
+        select(KbDirectory.id)
+        .where(
+            KbDirectory.tenant_id == tenant_id,
+            KbDirectory.kb_id == kb_id,
+        )
+        .order_by(KbDirectory.id.asc())
+        .with_for_update(),
+    )
+
+
 def _flatten_directory_tree(
     directories: list[dict[str, Any]],
     *,
@@ -487,6 +516,7 @@ async def create_directory_node(
         raise CustomException(status_code=400, detail="目录标识与名称不能为空", custom_code=40001)
     cleaned_parent = parent_directory_uid.strip() if isinstance(parent_directory_uid, str) and parent_directory_uid.strip() else None
 
+    await _lock_kb_directory_scope(db, tenant_id=tenant_id, kb_id=kb_id)
     existing_rows = list(
         (
             await db.execute(
@@ -566,6 +596,7 @@ async def update_directory_cas(
     trace_id: str | None = None,
 ) -> KbDirectory:
     """基于 expected_revision CAS 原子编辑目录节点，强制校验无环并拒绝并发冲突（409）。"""
+    await _lock_kb_directory_scope(db, tenant_id=tenant_id, kb_id=kb_id)
     existing_rows = list(
         (
             await db.execute(
@@ -695,6 +726,7 @@ async def save_kb_directories(
             raise CustomException(status_code=400, detail=f"目录 {uid} 引用了不存在的父目录: {parent_uid}", custom_code=40052)
 
     _validate_directory_acyclic(parent_map)
+    await _lock_kb_directory_scope(db, tenant_id=tenant_id, kb_id=kb_id)
 
     if expected_revision is not None:
         cas_stmt = (

@@ -133,8 +133,8 @@ async def create_api_credential(
         raise CustomException(status_code=400, detail="凭证名称不能为空", custom_code=40001)
 
     normalized_kbs = [item.strip() for item in (authorized_kb_ids or []) if isinstance(item, str) and item.strip()]
-    if not normalized_kbs:
-        normalized_kbs = [kb_id.strip()] if isinstance(kb_id, str) and kb_id.strip() else ["*"]
+    if not normalized_kbs and isinstance(kb_id, str) and kb_id.strip():
+        normalized_kbs = [kb_id.strip()]
 
     raw_secret = f"lk-rag-{secrets.token_hex(12)}"
     prefix = f"{raw_secret[:11]}...{raw_secret[-4:]}"
