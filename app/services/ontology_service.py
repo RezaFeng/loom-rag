@@ -11,10 +11,9 @@ import time
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, is_dataclass
 from datetime import date, datetime, timedelta
-from typing import Any, cast
+from typing import Any
 
-from sqlalchemy import or_, select, text, update
-from sqlalchemy.engine import CursorResult
+from sqlalchemy import or_, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -28,7 +27,7 @@ from app.core.enums import (
 from app.models.base import shanghai_datetime, shanghai_now
 from app.models.document import KbDocChunk, KbDocument
 from app.models.lineage import KbDocReference
-from app.models.ontology import KbAssertion, KbConcept, KbEntity
+from app.models.ontology import KbConcept, KbEntity, KbOntologyRule
 from app.ontology.applicability import ClauseApplicabilityRule, evaluate_clauses_with_isolation
 from app.ontology.bitemporal import compute_supersession_window, is_bitemporal_visible
 from app.ontology.hierarchy import (
@@ -41,6 +40,11 @@ from app.ontology.hierarchy import (
 from app.ontology.validator import validate_assertion_payload
 from app.pipelines.contracts import ChunkRecord, QueryPlan, RecallHit
 from app.retrieval.index_backend import HybridChunkIndexStore, chunk_record_from_orm
+from app.services.vocabulary import (
+    close_open_approved_rules,
+    create_ontology_rule,
+    transition_rule_review_status,
+)
 from app.utils.uuid_tools import generate_uuid7
 
 _META_SENTINEL_KEY = "__meta__"
@@ -202,15 +206,15 @@ def _serialize_entity(entity: KbEntity) -> dict[str, Any]:
     }
 
 
-def _serialize_assertion(row: KbAssertion) -> dict[str, Any]:
-    """将双时态断言 ORM 记录序列化为接口响应字典。"""
+def _serialize_assertion(row: KbOntologyRule) -> dict[str, Any]:
+    """将双时态本体规则 ORM 记录序列化为接口响应字典。"""
     all_of, meta = _decode_all_of_json(row.all_of_json)
     raw_any_of = meta.get("any_of")
     any_of = [dict(item) for item in raw_any_of if isinstance(item, dict)] if isinstance(raw_any_of, list) else []
     conclusion = str(meta["conclusion"]) if isinstance(meta.get("conclusion"), str) else None
     subject_entity_uid = str(meta["subject_entity_uid"]) if isinstance(meta.get("subject_entity_uid"), str) else None
     return {
-        "assertion_uid": row.assertion_uid,
+        "assertion_uid": row.rule_uid,
         "tenant_id": row.tenant_id,
         "kb_id": row.kb_id,
         "doc_uid": row.doc_uid,
@@ -235,13 +239,13 @@ def _serialize_assertion(row: KbAssertion) -> dict[str, Any]:
     }
 
 
-def _assertion_to_rule(row: KbAssertion) -> ClauseApplicabilityRule:
-    """将持久化断言转换为适用性引擎可执行的 ClauseApplicabilityRule 对象。"""
+def _assertion_to_rule(row: KbOntologyRule) -> ClauseApplicabilityRule:
+    """将持久化本体规则转换为适用性引擎可执行的 ClauseApplicabilityRule 对象。"""
     all_of, meta = _decode_all_of_json(row.all_of_json)
     raw_any_of = meta.get("any_of")
     any_of = [dict(item) for item in raw_any_of if isinstance(item, dict)] if isinstance(raw_any_of, list) else []
     conclusion = str(meta["conclusion"]) if isinstance(meta.get("conclusion"), str) else None
-    clause_id = row.subject_ref.strip() if row.subject_ref and row.subject_ref.strip() else row.assertion_uid
+    clause_id = row.subject_ref.strip() if row.subject_ref and row.subject_ref.strip() else row.rule_uid
     return ClauseApplicabilityRule(
         clause_id=clause_id,
         all_of=all_of,
@@ -857,19 +861,19 @@ async def _supersede_open_approved_assertions(
         predicate=predicate,
     )
 
-    stmt = select(KbAssertion.assertion_uid, KbAssertion.system_from).where(
-        KbAssertion.tenant_id == tenant_id,
-        KbAssertion.kb_id == kb_id,
-        KbAssertion.subject_ref == subject_ref,
-        KbAssertion.predicate == predicate,
-        KbAssertion.review_status == OntologyReviewStatus.APPROVED.value,
-        KbAssertion.system_to.is_(None),
-        or_(KbAssertion.is_deleted.is_(None), KbAssertion.is_deleted == 0),
+    stmt = select(KbOntologyRule.rule_uid, KbOntologyRule.system_from).where(
+        KbOntologyRule.tenant_id == tenant_id,
+        KbOntologyRule.kb_id == kb_id,
+        KbOntologyRule.subject_ref == subject_ref,
+        KbOntologyRule.predicate == predicate,
+        KbOntologyRule.review_status == OntologyReviewStatus.APPROVED.value,
+        KbOntologyRule.system_to.is_(None),
+        or_(KbOntologyRule.is_deleted.is_(None), KbOntologyRule.is_deleted == 0),
     )
     if exclude_assertion_uid:
-        stmt = stmt.where(KbAssertion.assertion_uid != exclude_assertion_uid)
+        stmt = stmt.where(KbOntologyRule.rule_uid != exclude_assertion_uid)
 
-    open_rows = list((await session.execute(stmt.order_by(KbAssertion.id.asc()))).all())
+    open_rows = list((await session.execute(stmt.order_by(KbOntologyRule.id.asc()))).all())
     if not open_rows:
         return ([], superseded_at)
 
@@ -893,28 +897,17 @@ async def _supersede_open_approved_assertions(
 
     now_audit = shanghai_now(naive=True)
     now_epoch_ts = int(time.time())
-    upd = (
-        update(KbAssertion)
-        .where(
-            KbAssertion.tenant_id == tenant_id,
-            KbAssertion.kb_id == kb_id,
-            KbAssertion.subject_ref == subject_ref,
-            KbAssertion.predicate == predicate,
-            KbAssertion.review_status == OntologyReviewStatus.APPROVED.value,
-            KbAssertion.system_to.is_(None),
-            or_(KbAssertion.is_deleted.is_(None), KbAssertion.is_deleted == 0),
-        )
-        .values(
-            review_status=OntologyReviewStatus.SUPERSEDED.value,
-            system_to=final_closed_to,
-            update_time=now_audit,
-            update_timestamp=now_epoch_ts,
-        )
-        .execution_options(synchronize_session="fetch")
+    await close_open_approved_rules(
+        session,
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        subject_ref=subject_ref,
+        predicate=predicate,
+        close_system_time=final_closed_to,
+        now_audit=now_audit,
+        now_epoch_ts=now_epoch_ts,
+        exclude_rule_uid=exclude_assertion_uid,
     )
-    if exclude_assertion_uid:
-        upd = upd.where(KbAssertion.assertion_uid != exclude_assertion_uid)
-    await session.execute(upd)
 
     return (superseded_uids, final_new_system_from)
 
@@ -1072,10 +1065,12 @@ async def create_assertion(
         subject_entity_uid=cleaned_entity_uid,
     )
 
-    assertion = KbAssertion(
-        assertion_uid=generate_uuid7(),
+    assertion = await create_ontology_rule(
+        session,
+        rule_uid=generate_uuid7(),
         tenant_id=tenant_id,
         kb_id=kb_id,
+        module_code="default",
         doc_uid=resolved_doc_uid,
         doc_version=resolved_doc_version,
         build_uid=resolved_build_uid,
@@ -1091,10 +1086,8 @@ async def create_assertion(
         valid_to=norm_valid_to,
         system_from=norm_system_from,
         system_to=None,
+        auto_commit=True,
     )
-    session.add(assertion)
-    await session.commit()
-    await session.refresh(assertion)
     return _serialize_assertion(assertion)
 
 
@@ -1114,21 +1107,21 @@ async def list_assertions(
     system_at: datetime | None = None,
 ) -> dict[str, Any]:
     """查询双时态断言列表，支持状态、主语实体、谓词、来源文档及双时态时间点回放过滤。"""
-    stmt = select(KbAssertion).where(
-        KbAssertion.tenant_id == tenant_id,
-        KbAssertion.kb_id == kb_id,
-        or_(KbAssertion.is_deleted.is_(None), KbAssertion.is_deleted == 0),
+    stmt = select(KbOntologyRule).where(
+        KbOntologyRule.tenant_id == tenant_id,
+        KbOntologyRule.kb_id == kb_id,
+        or_(KbOntologyRule.is_deleted.is_(None), KbOntologyRule.is_deleted == 0),
     )
 
     cleaned_status = status.strip().upper() if isinstance(status, str) and status.strip() else None
     if cleaned_status is not None:
-        stmt = stmt.where(KbAssertion.review_status == cleaned_status)
+        stmt = stmt.where(KbOntologyRule.review_status == cleaned_status)
 
     if predicate is not None and predicate.strip():
-        stmt = stmt.where(KbAssertion.predicate == predicate.strip())
+        stmt = stmt.where(KbOntologyRule.predicate == predicate.strip())
 
     if target_concept_uid is not None and target_concept_uid.strip():
-        stmt = stmt.where(KbAssertion.target_concept_uid == target_concept_uid.strip())
+        stmt = stmt.where(KbOntologyRule.target_concept_uid == target_concept_uid.strip())
 
     resolved_doc = (
         doc_uid.strip()
@@ -1136,9 +1129,9 @@ async def list_assertions(
         else (source_doc_uid.strip() if isinstance(source_doc_uid, str) and source_doc_uid.strip() else None)
     )
     if resolved_doc is not None:
-        stmt = stmt.where(KbAssertion.doc_uid == resolved_doc)
+        stmt = stmt.where(KbOntologyRule.doc_uid == resolved_doc)
 
-    rows = list((await session.execute(stmt.order_by(KbAssertion.id.asc()))).scalars().all())
+    rows = list((await session.execute(stmt.order_by(KbOntologyRule.id.asc()))).scalars().all())
 
     bitemporal_query = valid_at is not None or system_at is not None
     resolved_valid_at = _to_naive_shanghai(valid_at) or shanghai_now(naive=True)
@@ -1189,11 +1182,11 @@ async def review_assertion(
     """审核候选断言（CANDIDATE -> APPROVED / REJECTED），审批时原子闭合旧版实现仅追加双时态历史。"""
     row = (
         await session.execute(
-            select(KbAssertion).where(
-                KbAssertion.tenant_id == tenant_id,
-                KbAssertion.kb_id == kb_id,
-                KbAssertion.assertion_uid == assertion_uid,
-                or_(KbAssertion.is_deleted.is_(None), KbAssertion.is_deleted == 0),
+            select(KbOntologyRule).where(
+                KbOntologyRule.tenant_id == tenant_id,
+                KbOntologyRule.kb_id == kb_id,
+                KbOntologyRule.rule_uid == assertion_uid,
+                or_(KbOntologyRule.is_deleted.is_(None), KbOntologyRule.is_deleted == 0),
             ),
         )
     ).scalar_one_or_none()
@@ -1240,44 +1233,42 @@ async def review_assertion(
             kb_id=kb_id,
             subject_ref=row.subject_ref,
             predicate=row.predicate,
-            exclude_assertion_uid=row.assertion_uid,
+            exclude_assertion_uid=row.rule_uid,
             superseded_at=now_ts,
             explicit_timestamp=explicit_ts,
         )
-        cas_values: dict[str, Any] = {
-            "valid_from": next_valid_from,
-            "valid_to": next_valid_to,
-            "review_status": OntologyReviewStatus.APPROVED.value,
-            "system_from": effective_system_from,
-            "system_to": None,
-            "update_time": now_audit,
-            "update_timestamp": now_epoch_ts,
-        }
+        updated_count = await transition_rule_review_status(
+            session,
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            rule_uid=assertion_uid,
+            from_status=OntologyReviewStatus.CANDIDATE.value,
+            to_status=OntologyReviewStatus.APPROVED.value,
+            now_audit=now_audit,
+            now_epoch_ts=now_epoch_ts,
+            valid_from=next_valid_from,
+            valid_to=next_valid_to,
+            update_valid_window=True,
+            system_from=effective_system_from,
+            system_to=None,
+        )
     else:
         close_ts = now_ts
         if not explicit_ts and row.system_from is not None and close_ts < row.system_from:
             close_ts = row.system_from
-        cas_values = {
-            "review_status": OntologyReviewStatus.REJECTED.value,
-            "system_to": close_ts,
-            "update_time": now_audit,
-            "update_timestamp": now_epoch_ts,
-        }
-
-    cas_stmt = (
-        update(KbAssertion)
-        .where(
-            KbAssertion.tenant_id == tenant_id,
-            KbAssertion.kb_id == kb_id,
-            KbAssertion.assertion_uid == assertion_uid,
-            KbAssertion.review_status == OntologyReviewStatus.CANDIDATE.value,
-            or_(KbAssertion.is_deleted.is_(None), KbAssertion.is_deleted == 0),
+        updated_count = await transition_rule_review_status(
+            session,
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            rule_uid=assertion_uid,
+            from_status=OntologyReviewStatus.CANDIDATE.value,
+            to_status=OntologyReviewStatus.REJECTED.value,
+            now_audit=now_audit,
+            now_epoch_ts=now_epoch_ts,
+            system_to=close_ts,
         )
-        .values(**cas_values)
-        .execution_options(synchronize_session="fetch")
-    )
-    cas_result = cast(CursorResult[Any], await session.execute(cas_stmt))
-    if (cas_result.rowcount or 0) != 1:
+
+    if updated_count != 1:
         await session.rollback()
         raise CustomException(
             status_code=409,
@@ -1370,14 +1361,14 @@ async def evaluate_applicability(
         resolved_valid_at = _to_naive_shanghai(valid_at) or now_ts
         resolved_system_at = _to_naive_shanghai(system_at) or now_ts
 
-        stmt = select(KbAssertion).where(
-            KbAssertion.tenant_id == tenant_id,
-            KbAssertion.kb_id == kb_id,
-            or_(KbAssertion.is_deleted.is_(None), KbAssertion.is_deleted == 0),
+        stmt = select(KbOntologyRule).where(
+            KbOntologyRule.tenant_id == tenant_id,
+            KbOntologyRule.kb_id == kb_id,
+            or_(KbOntologyRule.is_deleted.is_(None), KbOntologyRule.is_deleted == 0),
         )
         if bitemporal_mode:
             stmt = stmt.where(
-                KbAssertion.review_status.in_(
+                KbOntologyRule.review_status.in_(
                     [
                         OntologyReviewStatus.APPROVED.value,
                         OntologyReviewStatus.SUPERSEDED.value,
@@ -1386,16 +1377,16 @@ async def evaluate_applicability(
             )
         else:
             stmt = stmt.where(
-                KbAssertion.review_status == OntologyReviewStatus.APPROVED.value,
-                KbAssertion.system_to.is_(None),
+                KbOntologyRule.review_status == OntologyReviewStatus.APPROVED.value,
+                KbOntologyRule.system_to.is_(None),
             )
 
         if cleaned_doc_uid is not None:
-            stmt = stmt.where(KbAssertion.doc_uid == cleaned_doc_uid)
+            stmt = stmt.where(KbOntologyRule.doc_uid == cleaned_doc_uid)
         if target_concept_uid is not None and target_concept_uid.strip():
-            stmt = stmt.where(KbAssertion.target_concept_uid == target_concept_uid.strip())
+            stmt = stmt.where(KbOntologyRule.target_concept_uid == target_concept_uid.strip())
 
-        assertion_rows = list((await session.execute(stmt.order_by(KbAssertion.id.asc()))).scalars().all())
+        assertion_rows = list((await session.execute(stmt.order_by(KbOntologyRule.id.asc()))).scalars().all())
         host_doc_uids = sorted({row.doc_uid for row in assertion_rows if row.doc_uid})
         host_docs_by_uid: dict[str, KbDocument] = {}
         if host_doc_uids:
@@ -1477,14 +1468,14 @@ async def analyze_document_ontology_impact(
     doc_assertions = list(
         (
             await session.execute(
-                select(KbAssertion)
+                select(KbOntologyRule)
                 .where(
-                    KbAssertion.tenant_id == tenant_id,
-                    KbAssertion.kb_id == kb_id,
-                    KbAssertion.doc_uid == doc_uid,
-                    or_(KbAssertion.is_deleted.is_(None), KbAssertion.is_deleted == 0),
+                    KbOntologyRule.tenant_id == tenant_id,
+                    KbOntologyRule.kb_id == kb_id,
+                    KbOntologyRule.doc_uid == doc_uid,
+                    or_(KbOntologyRule.is_deleted.is_(None), KbOntologyRule.is_deleted == 0),
                 )
-                .order_by(KbAssertion.id.asc()),
+                .order_by(KbOntologyRule.id.asc()),
             )
         )
         .scalars()
@@ -1545,18 +1536,20 @@ async def analyze_document_ontology_impact(
         other_assertion_rows = list(
             (
                 await session.execute(
-                    select(KbAssertion, KbDocument)
+                    select(KbOntologyRule, KbDocument)
                     .join(
                         KbDocument,
-                        (KbDocument.tenant_id == KbAssertion.tenant_id) & (KbDocument.kb_id == KbAssertion.kb_id) & (KbDocument.doc_uid == KbAssertion.doc_uid),
+                        (KbDocument.tenant_id == KbOntologyRule.tenant_id)
+                        & (KbDocument.kb_id == KbOntologyRule.kb_id)
+                        & (KbDocument.doc_uid == KbOntologyRule.doc_uid),
                     )
                     .where(
-                        KbAssertion.tenant_id == tenant_id,
-                        KbAssertion.kb_id == kb_id,
-                        KbAssertion.doc_uid != doc_uid,
-                        KbAssertion.doc_uid != "",
-                        KbAssertion.review_status != OntologyReviewStatus.REJECTED.value,
-                        or_(KbAssertion.is_deleted.is_(None), KbAssertion.is_deleted == 0),
+                        KbOntologyRule.tenant_id == tenant_id,
+                        KbOntologyRule.kb_id == kb_id,
+                        KbOntologyRule.doc_uid != doc_uid,
+                        KbOntologyRule.doc_uid != "",
+                        KbOntologyRule.review_status != OntologyReviewStatus.REJECTED.value,
+                        or_(KbOntologyRule.is_deleted.is_(None), KbOntologyRule.is_deleted == 0),
                         KbDocument.lifecycle_status != DocumentLifecycleStatus.DELETED.value,
                     ),
                 )
@@ -1764,17 +1757,17 @@ async def recall_chunks_by_concepts(
     assertion_rows = list(
         (
             await session.execute(
-                select(KbAssertion)
+                select(KbOntologyRule)
                 .where(
-                    KbAssertion.tenant_id == tenant_id,
-                    KbAssertion.kb_id == kb_id,
-                    KbAssertion.target_concept_uid.in_(concept_uids),
-                    KbAssertion.review_status == OntologyReviewStatus.APPROVED.value,
-                    KbAssertion.system_to.is_(None),
-                    KbAssertion.doc_uid != "",
-                    or_(KbAssertion.is_deleted.is_(None), KbAssertion.is_deleted == 0),
+                    KbOntologyRule.tenant_id == tenant_id,
+                    KbOntologyRule.kb_id == kb_id,
+                    KbOntologyRule.target_concept_uid.in_(concept_uids),
+                    KbOntologyRule.review_status == OntologyReviewStatus.APPROVED.value,
+                    KbOntologyRule.system_to.is_(None),
+                    KbOntologyRule.doc_uid != "",
+                    or_(KbOntologyRule.is_deleted.is_(None), KbOntologyRule.is_deleted == 0),
                 )
-                .order_by(KbAssertion.id.asc()),
+                .order_by(KbOntologyRule.id.asc()),
             )
         )
         .scalars()
@@ -2020,16 +2013,16 @@ async def load_applicability_rules_for_hits(
     assertion_rows = list(
         (
             await session.execute(
-                select(KbAssertion)
+                select(KbOntologyRule)
                 .where(
-                    KbAssertion.tenant_id == tenant_id,
-                    KbAssertion.kb_id == kb_id,
-                    KbAssertion.doc_uid.in_(sorted(visible_docs.keys())),
-                    KbAssertion.review_status == OntologyReviewStatus.APPROVED.value,
-                    KbAssertion.system_to.is_(None),
-                    or_(KbAssertion.is_deleted.is_(None), KbAssertion.is_deleted == 0),
+                    KbOntologyRule.tenant_id == tenant_id,
+                    KbOntologyRule.kb_id == kb_id,
+                    KbOntologyRule.doc_uid.in_(sorted(visible_docs.keys())),
+                    KbOntologyRule.review_status == OntologyReviewStatus.APPROVED.value,
+                    KbOntologyRule.system_to.is_(None),
+                    or_(KbOntologyRule.is_deleted.is_(None), KbOntologyRule.is_deleted == 0),
                 )
-                .order_by(KbAssertion.id.asc()),
+                .order_by(KbOntologyRule.id.asc()),
             )
         )
         .scalars()
@@ -2227,10 +2220,10 @@ async def extract_candidate_assertions_from_kb(
     existing_refs = set(
         (
             await session.execute(
-                select(KbAssertion.subject_ref).where(
-                    KbAssertion.tenant_id == tenant_id,
-                    KbAssertion.kb_id == kb_id,
-                    or_(KbAssertion.is_deleted.is_(None), KbAssertion.is_deleted == 0),
+                select(KbOntologyRule.subject_ref).where(
+                    KbOntologyRule.tenant_id == tenant_id,
+                    KbOntologyRule.kb_id == kb_id,
+                    or_(KbOntologyRule.is_deleted.is_(None), KbOntologyRule.is_deleted == 0),
                 ),
             )
         )
@@ -2265,10 +2258,12 @@ async def extract_candidate_assertions_from_kb(
 
         predicate = "EXCLUDES" if ("禁止" in raw_text or "不得" in raw_text) else "APPLIES_TO"
         summary_text = raw_text.replace("\n", " ").strip()[:180]
-        assertion = KbAssertion(
-            assertion_uid=generate_uuid7(),
+        assertion = await create_ontology_rule(
+            session,
+            rule_uid=generate_uuid7(),
             tenant_id=tenant_id,
             kb_id=kb_id,
+            module_code="default",
             doc_uid=chunk.doc_uid,
             doc_version=int(chunk.doc_version),
             build_uid=chunk.build_uid,
@@ -2287,8 +2282,8 @@ async def extract_candidate_assertions_from_kb(
             valid_to=None,
             system_from=now_naive,
             system_to=None,
+            auto_commit=False,
         )
-        session.add(assertion)
         existing_refs.add(subject_ref)
         created_items.append(_serialize_assertion(assertion))
 

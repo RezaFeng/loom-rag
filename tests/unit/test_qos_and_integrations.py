@@ -416,8 +416,8 @@ def test_rustfs_key_builders_and_off_loop_execution() -> None:
     """验证 RustFS 内容寻址对象键构造器以及通过有界同步线程池的非事件循环执行。"""
     sha = "AB12cd34ef567890"
     assert RustFSClient.build_raw_key(sha) == "ab/12/ab12cd34ef567890"
-    assert RustFSClient.build_docpack_key(sha, "doc-001", 2) == "ab/12/doc-001_v2.zip"
-    assert RustFSClient.build_parquet_key("tenant-1", "kb-2", "tbl-3") == "tenant-1/kb-2/tbl-3.parquet"
+    assert RustFSClient.build_docpack_key(sha, "doc-001", 2, "build-001") == "ab/12/doc-001_v2_build-001.zip"
+    assert RustFSClient.build_parquet_key("tenant-1", "kb-2", "build-001", "tbl-3") == "tenant-1/kb-2/build-001/tbl-3.parquet"
 
     seen_threads: list[tuple[int, str]] = []
 

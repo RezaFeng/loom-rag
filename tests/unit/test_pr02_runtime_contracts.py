@@ -40,7 +40,7 @@ from app.main import create_app
 from app.models.base import Base
 from app.models.document import KbDocument, KbIngestRun
 from app.services import document_service
-from app.services.release_service import ensure_default_binding
+from app.services.releases import ensure_default_binding
 from app.tasks import ingest_tasks
 from app.tasks.celery_app import (
     BEAT_TASK_DISPATCH_OUTBOX_BATCH,

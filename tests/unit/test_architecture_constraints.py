@@ -249,10 +249,9 @@ PROTECTED_ENTITY_COLUMN_OWNERS: dict[tuple[str, str], frozenset[str]] = {
     ("kb_outbox_events", "locked_until"): frozenset({"publication"}),
     ("kb_outbox_events", "retry_count"): frozenset({"publication"}),
     ("kb_concepts", "review_status"): frozenset({"vocabulary"}),
-    ("kb_assertions", "review_status"): frozenset({"vocabulary"}),
-    ("kb_assertions", "system_to"): frozenset({"vocabulary"}),
     ("kb_ontology_processes", "review_status"): frozenset({"vocabulary"}),
     ("kb_ontology_rules", "review_status"): frozenset({"vocabulary"}),
+    ("kb_ontology_rules", "system_to"): frozenset({"vocabulary"}),
     ("kb_doc_references", "ref_status"): frozenset({"documents"}),
 }
 PROTECTED_COLUMN_NAMES: frozenset[str] = frozenset(col for _, col in PROTECTED_ENTITY_COLUMN_OWNERS)
@@ -260,22 +259,7 @@ PROTECTED_COLUMN_OWNER_SETS: dict[str, set[frozenset[str]]] = defaultdict(set)
 for _entity_table, _entity_col in PROTECTED_ENTITY_COLUMN_OWNERS:
     PROTECTED_COLUMN_OWNER_SETS[_entity_col].add(PROTECTED_ENTITY_COLUMN_OWNERS[(_entity_table, _entity_col)])
 
-PLANNED_ORM_MODEL_TO_TABLE: dict[str, str] = {
-    "KbActivePointer": "kb_active_pointers",
-    "KbAuditLog": "kb_audit_logs",
-    "KbCatalog": "kb_catalogs",
-    "KbCredential": "kb_credentials",
-    "KbDirectory": "kb_directories",
-    "KbDocVersion": "kb_doc_versions",
-    "KbIngestSubmission": "kb_ingest_submissions",
-    "KbOntologyAudit": "kb_ontology_audits",
-    "KbOntologyGoldenCase": "kb_ontology_golden_cases",
-    "KbOntologyLink": "kb_ontology_links",
-    "KbOntologyModule": "kb_ontology_modules",
-    "KbOntologyProcess": "kb_ontology_processes",
-    "KbOntologyRule": "kb_ontology_rules",
-    "KbQosPolicy": "kb_qos_policies",
-}
+PLANNED_ORM_MODEL_TO_TABLE: dict[str, str] = {}
 ORM_MODEL_TO_TABLE: dict[str, str] = {
     **PLANNED_ORM_MODEL_TO_TABLE,
     **{model_name: str(getattr(app.models, model_name).__tablename__) for model_name in app.models.__all__},
@@ -302,29 +286,19 @@ DML_CALL_NAMES: frozenset[str] = frozenset(
 )
 # PR03–PR08 拆解完成前冻结的存量扁平文件写表上限清单：严禁新增未登记写表或扩大跨表范围。
 LEGACY_PRE_REFACTOR_WRITE_ALLOWLIST: dict[str, frozenset[str]] = {
-    "app/services/binding_service.py": frozenset(
-        {
-            "kb_bindings",
-            "kb_releases",
-        },
-    ),
     "app/services/document_service.py": frozenset(
         {
-            "kb_canonical_tags",
             "kb_doc_builds",
             "kb_doc_chunks",
             "kb_doc_references",
             "kb_doc_trees",
             "kb_documents",
             "kb_ingest_runs",
-            "kb_pending_lineage_tombstones",
         },
     ),
     "app/services/fencing_service.py": frozenset({"kb_documents"}),
-    "app/services/lexicon_service.py": frozenset({"kb_canonical_tags"}),
     "app/services/ontology_service.py": frozenset(
         {
-            "kb_assertions",
             "kb_concepts",
             "kb_entities",
         },
@@ -333,21 +307,17 @@ LEGACY_PRE_REFACTOR_WRITE_ALLOWLIST: dict[str, frozenset[str]] = {
     "app/services/table_service.py": frozenset({"kb_tables_meta"}),
     "app/tasks/ingest_tasks.py": frozenset({"kb_ingest_runs"}),
 }
-# 每项存量写表例外的计划退出节点（PR03–PR11），防止临时豁免永久滞留。
+# 每项存量写表例外的计划退出节点（PR04–PR11），防止临时豁免永久滞留。
 LEGACY_PRE_REFACTOR_EXIT_PR: dict[str, str] = {
-    "app/services/binding_service.py": "PR03",
     "app/services/document_service.py": "PR08",
     "app/services/fencing_service.py": "PR04",
-    "app/services/lexicon_service.py": "PR11",
     "app/services/ontology_service.py": "PR11",
     "app/services/outbox_service.py": "PR07",
     "app/services/table_service.py": "PR08",
     "app/tasks/ingest_tasks.py": "PR06",
 }
-# 存量外层编排服务仅允许保留事务提交（零直接写表），随 PR03 拆解同步退出。
-LEGACY_PRE_REFACTOR_SESSION_COMMIT_ALLOWLIST: dict[str, str] = {
-    "app/services/release_service.py": "PR03",
-}
+# 存量外层编排服务仅允许保留事务提交（零直接写表），已随 PR03 拆解清零。
+LEGACY_PRE_REFACTOR_SESSION_COMMIT_ALLOWLIST: dict[str, str] = {}
 # 存量扁平文件中通过实例属性跨表修改的过渡上限（随 PR06/PR07 拆解同步退出）。
 LEGACY_PRE_REFACTOR_ATTR_TABLE_ALLOWLIST: dict[str, frozenset[str]] = {
     "app/services/outbox_service.py": frozenset({"kb_documents"}),
@@ -357,7 +327,6 @@ LEGACY_PRE_REFACTOR_ATTR_TABLE_ALLOWLIST: dict[str, frozenset[str]] = {
 LEGACY_PRE_REFACTOR_OPAQUE_VALUES_ALLOWLIST: frozenset[str] = frozenset(
     {
         "app/services/document_service.py",
-        "app/services/ontology_service.py",
     },
 )
 SESSION_INFRA_ALLOWLIST: frozenset[str] = frozenset(
@@ -372,14 +341,6 @@ RAW_SQL_DML_PATTERN = re.compile(
 )
 # 存量扁平文件精确受控列修改上限：(table_name, column_name)，防止在已放行表上私自扩展写入受控状态列。
 LEGACY_PRE_REFACTOR_PROTECTED_COLUMN_ALLOWLIST: dict[str, frozenset[tuple[str, str]]] = {
-    "app/services/binding_service.py": frozenset(
-        {
-            ("kb_bindings", "active_generation"),
-            ("kb_bindings", "active_release_code"),
-            ("kb_bindings", "previous_release_code"),
-            ("kb_bindings", "revision"),
-        },
-    ),
     "app/services/document_service.py": frozenset(
         {
             ("kb_doc_builds", "docpack_object_key"),
@@ -412,8 +373,6 @@ LEGACY_PRE_REFACTOR_PROTECTED_COLUMN_ALLOWLIST: dict[str, frozenset[tuple[str, s
     ),
     "app/services/ontology_service.py": frozenset(
         {
-            ("kb_assertions", "review_status"),
-            ("kb_assertions", "system_to"),
             ("kb_concepts", "review_status"),
         },
     ),

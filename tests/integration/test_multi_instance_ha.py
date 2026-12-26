@@ -17,7 +17,6 @@ from app.db import session as db_session
 from app.models.base import shanghai_now
 from app.models.document import KbDocument
 from app.models.outbox import KbOutboxEvent
-from app.services.binding_service import register_immutable_release, switch_binding_cas
 from app.services.fencing_service import (
     claim_document_execution,
     reconcile_stale_documents,
@@ -29,6 +28,7 @@ from app.services.outbox_service import (
     claim_pending_outbox_batch,
     enqueue_outbox_event,
 )
+from app.services.releases import register_immutable_release, switch_binding_cas
 from app.utils.uuid_tools import deterministic_uuid5, generate_uuid7
 
 

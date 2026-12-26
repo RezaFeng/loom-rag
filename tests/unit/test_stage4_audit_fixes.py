@@ -43,8 +43,7 @@ from app.pipelines.templates import (
 )
 from app.services import document_service
 from app.services.document_service import execute_claimed_ingest_run
-from app.services.release_service import (
-    _validate_release_pipelines,
+from app.services.releases import (
     publish_kb_release,
     validate_single_pipeline,
 )
@@ -605,12 +604,23 @@ def test_resolve_pipeline_reference_and_native_pdf_yaml_parity() -> None:
     assert compiled_native_yaml.compiled_digest == compiled_native_tpl.compiled_digest
     assert compiled_native_ref.compiled_digest == compiled_native_tpl.compiled_digest
 
-    # 5. pipelines/default-release.yaml 含模板引用字符串，经 release_service 可直接完整编译校验
+    # 5. pipelines/default-release.yaml 含模板引用字符串，经 releases 域公开入口可直接完整编译校验
     default_release_yaml = yaml.safe_load((_PIPELINES_DIR / "default-release.yaml").read_text(encoding="utf-8"))
-    digests = _validate_release_pipelines(default_release_yaml)
-    assert digests["ingest:application/pdf"] == compiled_native_tpl.compiled_digest
-    assert digests["retrieve:default"] == compile_pipeline(DEFAULT_HYBRID_RETRIEVE_PIPELINE, registry=registry).compiled_digest
-    assert digests["retrieve:fast"] == compile_pipeline(DEFAULT_LEXICAL_RETRIEVE_PIPELINE, registry=registry).compiled_digest
+    assert validate_single_pipeline(default_release_yaml["ingest_routes"]["application/pdf"]).compiled_digest == compiled_native_tpl.compiled_digest
+    assert (
+        validate_single_pipeline(default_release_yaml["retrieve_profiles"]["default"]).compiled_digest
+        == compile_pipeline(
+            DEFAULT_HYBRID_RETRIEVE_PIPELINE,
+            registry=registry,
+        ).compiled_digest
+    )
+    assert (
+        validate_single_pipeline(default_release_yaml["retrieve_profiles"]["fast"]).compiled_digest
+        == compile_pipeline(
+            DEFAULT_LEXICAL_RETRIEVE_PIPELINE,
+            registry=registry,
+        ).compiled_digest
+    )
     assert validate_single_pipeline("pdf-multimodal@1").compiled_digest == compiled_native_tpl.compiled_digest
     assert validate_single_pipeline("enterprise-hybrid@1").kind == "retrieve"
 

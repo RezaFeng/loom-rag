@@ -20,7 +20,6 @@ from app.models.document import KbDocument
 from app.models.ontology import KbConcept
 from app.models.outbox import KbOutboxEvent
 from app.models.release import KbBinding, KbRelease
-from app.services.binding_service import register_immutable_release, switch_binding_cas
 from app.services.fencing_service import (
     claim_document_execution,
     reconcile_stale_documents,
@@ -33,6 +32,7 @@ from app.services.outbox_service import (
     has_outbox_target_bit,
     is_outbox_target_completed,
 )
+from app.services.releases import register_immutable_release, switch_binding_cas
 from app.utils.uuid_tools import deterministic_uuid5, generate_uuid7
 
 

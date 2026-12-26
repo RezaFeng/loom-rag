@@ -106,11 +106,11 @@ DOMAIN_SPECS: dict[DomainName, DomainBoundarySpec] = {
     DomainName.ACCESS: DomainBoundarySpec(
         domain=DomainName.ACCESS,
         title="接入与授权",
-        owned_current_tables=(),
-        planned_tables=(
+        owned_current_tables=(
             "kb_credentials",
             "kb_audit_logs",
         ),
+        planned_tables=(),
         exclusive_commands=(
             "create_credential",
             "revoke_credential",
@@ -125,11 +125,11 @@ DOMAIN_SPECS: dict[DomainName, DomainBoundarySpec] = {
     DomainName.CATALOG: DomainBoundarySpec(
         domain=DomainName.CATALOG,
         title="知识库目录",
-        owned_current_tables=(),
-        planned_tables=(
+        owned_current_tables=(
             "kb_catalogs",
             "kb_directories",
         ),
+        planned_tables=(),
         exclusive_commands=(
             "create_knowledge_base",
             "update_knowledge_base",
@@ -167,10 +167,10 @@ DOMAIN_SPECS: dict[DomainName, DomainBoundarySpec] = {
         title="文档与版本",
         owned_current_tables=(
             "kb_documents",
+            "kb_doc_versions",
             "kb_doc_references",
-            "kb_pending_lineage_tombstones",
         ),
-        planned_tables=("kb_doc_versions",),
+        planned_tables=(),
         exclusive_commands=(
             "register_source_version",
             "apply_lifecycle_transition",
@@ -187,8 +187,11 @@ DOMAIN_SPECS: dict[DomainName, DomainBoundarySpec] = {
     DomainName.INGESTION: DomainBoundarySpec(
         domain=DomainName.INGESTION,
         title="入库任务",
-        owned_current_tables=("kb_ingest_runs",),
-        planned_tables=("kb_ingest_submissions",),
+        owned_current_tables=(
+            "kb_ingest_runs",
+            "kb_ingest_submissions",
+        ),
+        planned_tables=(),
         exclusive_commands=(
             "accept_submission",
             "claim_run",
@@ -211,12 +214,13 @@ DOMAIN_SPECS: dict[DomainName, DomainBoundarySpec] = {
         title="构建与发布",
         owned_current_tables=(
             "kb_doc_builds",
+            "kb_active_pointers",
             "kb_doc_trees",
             "kb_doc_chunks",
             "kb_tables_meta",
             "kb_outbox_events",
         ),
-        planned_tables=("kb_active_pointers",),
+        planned_tables=(),
         exclusive_commands=(
             "stage_build_artifacts",
             "mark_build_indexing",
@@ -252,12 +256,8 @@ DOMAIN_SPECS: dict[DomainName, DomainBoundarySpec] = {
         domain=DomainName.VOCABULARY,
         title="语义与可执行本体",
         owned_current_tables=(
-            "kb_canonical_tags",
             "kb_concepts",
             "kb_entities",
-            "kb_assertions",
-        ),
-        planned_tables=(
             "kb_ontology_modules",
             "kb_ontology_links",
             "kb_ontology_processes",
@@ -265,6 +265,7 @@ DOMAIN_SPECS: dict[DomainName, DomainBoundarySpec] = {
             "kb_ontology_audits",
             "kb_ontology_golden_cases",
         ),
+        planned_tables=(),
         exclusive_commands=(
             "bootstrap_ontology_advisory_draft",
             "govern_ontology_rule_lifecycle",
@@ -281,8 +282,8 @@ DOMAIN_SPECS: dict[DomainName, DomainBoundarySpec] = {
     DomainName.OPERATIONS: DomainBoundarySpec(
         domain=DomainName.OPERATIONS,
         title="运行治理",
-        owned_current_tables=(),
-        planned_tables=("kb_qos_policies",),
+        owned_current_tables=("kb_qos_policies",),
+        planned_tables=(),
         exclusive_commands=(
             "update_qos_policy_version",
             "dispatch_audited_retry_command",

@@ -7,23 +7,25 @@
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import JSON, Index, Integer, SmallInteger, String, UniqueConstraint
+from sqlalchemy import JSON, Index, Integer, SmallInteger, String, Text, UniqueConstraint
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
+from app.core.enums import OutboxTargetStatus
 from app.models.base import CustomBaseModel, ShanghaiDateTime
 
 JSON_VARIANT = JSON().with_variant(JSONB(), "postgresql")
 
 
 class KbOutboxEvent(CustomBaseModel):
-    """跨存储一致性事务发件箱模型（驱动索引同步与 Webhook 通知）。"""
+    """跨存储一致性事务发件箱模型（驱动索引同步、任务派发与 Webhook 通知）。"""
 
     __table_name__ = "outbox_events"
     __table_args__ = (
         UniqueConstraint("dedup_key", name="uq_kb_outbox_events_dedup_key"),
         Index("idx_kb_outbox_pending", "done_mask", "target_mask", "id"),
         Index("idx_kb_outbox_scope_doc", "tenant_id", "kb_id", "doc_uid"),
+        Index("idx_kb_outbox_target_status_retry", "target_status", "next_retry_at", "id"),
         {
             "comment": "跨存储一致性事务发件箱表",
         },
@@ -39,5 +41,18 @@ class KbOutboxEvent(CustomBaseModel):
     payload_json: Mapped[dict[str, Any]] = mapped_column(JSON_VARIANT, nullable=False, default=dict, comment="事件负载 JSON")
     target_mask: Mapped[int] = mapped_column(Integer, nullable=False, default=1, comment="目标消费位图掩码（Bit0=OpenSearch，Bit1=Qdrant）")
     done_mask: Mapped[int] = mapped_column(Integer, nullable=False, default=0, comment="已完成目标位图掩码")
+    target_status: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        default=OutboxTargetStatus.PENDING.value,
+        comment="发件箱目标投递状态（PENDING/IN_FLIGHT/RETRY_WAIT/DELIVERED/DEAD）",
+    )
     locked_until: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), nullable=True, comment="消费租约锁定截止时间")
+    next_retry_at: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), nullable=True, comment="下次投递重试到期时间")
     retry_count: Mapped[int] = mapped_column(SmallInteger, nullable=False, default=0, comment="失败重试次数")
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True, comment="最近一次投递失败原因")
+
+
+__all__ = [
+    "KbOutboxEvent",
+]

@@ -303,14 +303,14 @@ def test_pr01_ac02_nine_business_domains_and_exclusive_table_ownership() -> None
 
     overlap = set(CURRENT_TABLE_OWNERSHIP.keys()) & set(PLANNED_TABLE_OWNERSHIP.keys())
     assert not overlap, f"现存表与规划表存在命名重叠: {sorted(overlap)}"
-    assert len(CURRENT_TABLE_OWNERSHIP) == 15
+    assert len(CURRENT_TABLE_OWNERSHIP) == 26
+    assert len(PLANNED_TABLE_OWNERSHIP) == 0
     assert len(ALL_TABLE_OWNERSHIP) == len(CURRENT_TABLE_OWNERSHIP) + len(PLANNED_TABLE_OWNERSHIP)
 
     assert resolve_table_owner("kb_documents") == DomainName.DOCUMENTS
     assert resolve_table_owner("kb_ingest_runs") == DomainName.INGESTION
     assert resolve_table_owner("kb_doc_builds") == DomainName.PUBLICATION
     assert resolve_table_owner("kb_bindings") == DomainName.RELEASES
-    assert resolve_table_owner("kb_assertions") == DomainName.VOCABULARY
     assert resolve_table_owner("kb_credentials") == DomainName.ACCESS
     assert resolve_table_owner("kb_directories") == DomainName.CATALOG
     assert resolve_table_owner("kb_qos_policies") == DomainName.OPERATIONS
@@ -320,13 +320,13 @@ def test_pr01_ac02_nine_business_domains_and_exclusive_table_ownership() -> None
     assert resolve_table_owner("kb_ontology_golden_cases") == DomainName.VOCABULARY
     assert resolve_table_owner("kb_nonexistent") is None
 
-    # 确认需于 PR03 清理合并的存量表均已登记在现存归属表及退场清单中
+    # 确认需于 PR03 清理合并的 3 张旧表均已登记在退场清单中且不再属于现存归属表
     assert set(RETIRED_IN_PR03_TABLES.keys()) == {
         "kb_pending_lineage_tombstones",
         "kb_canonical_tags",
         "kb_assertions",
     }
-    assert set(RETIRED_IN_PR03_TABLES.keys()).issubset(set(CURRENT_TABLE_OWNERSHIP.keys()))
+    assert not (set(RETIRED_IN_PR03_TABLES.keys()) & set(CURRENT_TABLE_OWNERSHIP.keys()))
     assert all(exit_pr == "PR03" for exit_pr in RETIRED_IN_PR03_TABLES.values())
 
 
@@ -717,10 +717,11 @@ def test_pr01_ac06_entity_identifiers_coexisting_builds_and_storage_isolation() 
     assert "build-gen1-e1" in parquet_e1
     assert "build-gen1-e2" in parquet_e2
 
-    # 显式确认规划表 kb_active_pointers 归属 publication，且现存 KbDocBuild 旧唯一约束已登记于审计差距（待 PR03 移除）
+    # 显式确认 kb_active_pointers 归属 publication，且 PR03 已移除旧构建唯一约束并新增 (run_uid, run_epoch) 唯一约束
     assert resolve_table_owner("kb_active_pointers") == DomainName.PUBLICATION
     existing_constraint_names = {c.name for c in KbDocBuild.__table__.constraints if c.name}
-    assert "uq_kb_doc_builds_scope_doc_ver_gen" in existing_constraint_names
+    assert "uq_kb_doc_builds_scope_doc_ver_gen" not in existing_constraint_names
+    assert "uq_kb_doc_builds_run_epoch" in existing_constraint_names
 
 
 def test_pr01_ac07_external_protocols_mcp_openapi_and_15_examples(isolated_db: Path) -> None:
@@ -1036,13 +1037,12 @@ def test_pr01_ac08_alembic_stateful_migration_0003_to_0004_and_downgrade(tmp_pat
         conn.commit()
 
     # 升级 0003 -> 0004：核心三表行数与字段精确保留，两张聊天表删除
-    alembic_command.upgrade(alembic_cfg, "head")
+    alembic_command.upgrade(alembic_cfg, "0004")
     with sqlite3.connect(db_file) as conn:
         assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == ("0004",)
         tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
         assert "kb_chat_sessions" not in tables
         assert "kb_chat_turns" not in tables
-        assert set(CURRENT_TABLE_OWNERSHIP.keys()).issubset(tables)
         assert conn.execute("SELECT release_code, compiled_digest FROM kb_releases WHERE tenant_id='tenant-mig'").fetchone() == (
             "default@1",
             "digest-001",
@@ -1076,10 +1076,10 @@ def test_pr01_ac08_alembic_stateful_migration_0003_to_0004_and_downgrade(tmp_pat
         ]
         assert rebuilt_chat_indexes == []
 
-    # 再次升级 0003 -> 0004
+    # 再次升级 0003 -> head (0005)
     alembic_command.upgrade(alembic_cfg, "head")
     with sqlite3.connect(db_file) as conn:
-        assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == ("0004",)
+        assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == ("0005",)
         assert conn.execute("SELECT COUNT(*) FROM kb_documents WHERE tenant_id='tenant-mig'").fetchone() == (1,)
 
 

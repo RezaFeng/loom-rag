@@ -23,7 +23,7 @@ from app.db import session as db_session
 from app.integrations.storage import RustFSClient
 from app.models.base import TZ, shanghai_now
 from app.models.document import KbDocument, KbIngestRun
-from app.models.ontology import KbAssertion, KbConcept
+from app.models.ontology import KbConcept, KbOntologyRule
 from app.pipelines.contracts import ChunkRecord, QueryPlan, RecallHit
 from app.retrieval.index_backend import chunk_index_store
 from app.services import ontology_service
@@ -1687,11 +1687,11 @@ def test_p1_atomic_cas_review_assertion_and_integrity_error_conflict(isolated_db
             # 在当前会话进入写事务前，由另一独立会话抢先将 race_cand_uid 置为 REJECTED，触发后续 CAS rowcount == 0。
             async with db_session.AsyncSessionLocal() as rival_db:
                 await rival_db.execute(
-                    update(KbAssertion)
+                    update(KbOntologyRule)
                     .where(
-                        KbAssertion.tenant_id == tenant_id,
-                        KbAssertion.kb_id == kb_id,
-                        KbAssertion.assertion_uid == race_cand_uid,
+                        KbOntologyRule.tenant_id == tenant_id,
+                        KbOntologyRule.kb_id == kb_id,
+                        KbOntologyRule.rule_uid == race_cand_uid,
                     )
                     .values(review_status=OntologyReviewStatus.REJECTED.value),
                 )
@@ -1717,10 +1717,10 @@ def test_p1_atomic_cas_review_assertion_and_integrity_error_conflict(isolated_db
         async with db_session.AsyncSessionLocal() as check_db:
             current_approved = (
                 await check_db.execute(
-                    select(KbAssertion).where(
-                        KbAssertion.tenant_id == tenant_id,
-                        KbAssertion.kb_id == kb_id,
-                        KbAssertion.assertion_uid == cand_uid,
+                    select(KbOntologyRule).where(
+                        KbOntologyRule.tenant_id == tenant_id,
+                        KbOntologyRule.kb_id == kb_id,
+                        KbOntologyRule.rule_uid == cand_uid,
                     ),
                 )
             ).scalar_one()

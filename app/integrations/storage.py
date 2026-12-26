@@ -35,25 +35,29 @@ def build_raw_key(sha256: str) -> str:
     return f"{digest[0:2]}/{digest[2:4]}/{digest}"
 
 
-def build_docpack_key(sha256: str, doc_uid: str, doc_version: int) -> str:
-    """构造单文档 Indexed ZIP64 归档包对象键（对应 kb-docpack 桶）。"""
+def build_docpack_key(sha256: str, doc_uid: str, doc_version: int, build_uid: str) -> str:
+    """构造单文档按 build_uid 隔离的 Indexed ZIP64 归档包对象键（对应 kb-docpack 桶）。"""
     digest = _normalize_sha256(sha256)
     normalized_uid = str(doc_uid).strip()
+    normalized_build = str(build_uid).strip()
     if not normalized_uid:
         raise ValueError("doc_uid 不能为空")
     if doc_version < 1:
         raise ValueError("doc_version 必须大于等于 1")
-    return f"{digest[0:2]}/{digest[2:4]}/{normalized_uid}_v{doc_version}.zip"
+    if not normalized_build:
+        raise ValueError("build_uid 不能为空")
+    return f"{digest[0:2]}/{digest[2:4]}/{normalized_uid}_v{doc_version}_{normalized_build}.zip"
 
 
-def build_parquet_key(tenant_id: str, kb_id: str, table_uid: str) -> str:
-    """构造结构化明细表 Parquet 对象键（对应 kb-parquet 桶）。"""
+def build_parquet_key(tenant_id: str, kb_id: str, build_uid: str, table_uid: str) -> str:
+    """构造按 build_uid 隔离的结构化明细表 Parquet 对象键（对应 kb-parquet 桶）。"""
     normalized_tenant = tenant_id.strip()
     normalized_kb = kb_id.strip()
+    normalized_build = str(build_uid).strip()
     normalized_table = str(table_uid).strip()
-    if not normalized_tenant or not normalized_kb or not normalized_table:
-        raise ValueError("tenant_id、kb_id 与 table_uid 均不能为空")
-    return f"{normalized_tenant}/{normalized_kb}/{normalized_table}.parquet"
+    if not normalized_tenant or not normalized_kb or not normalized_build or not normalized_table:
+        raise ValueError("tenant_id、kb_id、build_uid 与 table_uid 均不能为空")
+    return f"{normalized_tenant}/{normalized_kb}/{normalized_build}/{normalized_table}.parquet"
 
 
 def _is_not_found_s3_error(exc: Exception) -> bool:
@@ -139,14 +143,14 @@ class RustFSClient:
         return build_raw_key(sha256)
 
     @staticmethod
-    def build_docpack_key(sha256: str, doc_uid: str, doc_version: int) -> str:
-        """构造文档归档包对象键。"""
-        return build_docpack_key(sha256, doc_uid, doc_version)
+    def build_docpack_key(sha256: str, doc_uid: str, doc_version: int, build_uid: str) -> str:
+        """构造按 build_uid 隔离的文档归档包对象键。"""
+        return build_docpack_key(sha256, doc_uid, doc_version, build_uid)
 
     @staticmethod
-    def build_parquet_key(tenant_id: str, kb_id: str, table_uid: str) -> str:
-        """构造结构化明细表对象键。"""
-        return build_parquet_key(tenant_id, kb_id, table_uid)
+    def build_parquet_key(tenant_id: str, kb_id: str, build_uid: str, table_uid: str) -> str:
+        """构造按 build_uid 隔离的结构化明细表对象键。"""
+        return build_parquet_key(tenant_id, kb_id, build_uid, table_uid)
 
     def resolve_local_path(self, bucket: str, key: str) -> Path:
         """解析并严格校验本地磁盘对象路径，防止路径穿越逃逸根目录。

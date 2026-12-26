@@ -12,14 +12,19 @@ from collections import Counter
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import or_, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums import DocumentLifecycleStatus
 from app.documents.precheck import spec_diff_veto
 from app.models.base import shanghai_datetime
 from app.models.document import KbDocChunk, KbDocument
-from app.models.taxonomy import KbCanonicalTag
+from app.models.ontology import KbConcept
+from app.services.vocabulary import (
+    bulk_upsert_lexicon_concepts,
+    query_active_lexicon_concepts,
+    upsert_kb_synonym_concept,
+)
 
 LEXICON_TERM_DIMENSION = "lexicon_term"
 LEXICON_SYNONYM_DIMENSION = "lexicon_synonym"
@@ -262,81 +267,6 @@ def _extract_corpus_terms_and_synonyms(
     return ranked, normalized_synonyms
 
 
-def _merge_aliases_safely(canonical_name: str, existing: list[str] | None, incoming: list[str]) -> list[str]:
-    """合并同义别名列表，强制去重并执行 ``spec_diff_veto`` 规格否决。"""
-    merged: list[str] = []
-    seen: set[str] = {canonical_name}
-    for raw in [*(existing or []), *incoming]:
-        cleaned = str(raw).strip()
-        if not cleaned or cleaned in seen or len(cleaned) > 128:
-            continue
-        if spec_diff_veto(canonical_name, cleaned):
-            continue
-        seen.add(cleaned)
-        merged.append(cleaned)
-    return merged
-
-
-async def _upsert_lexicon_row(
-    db: AsyncSession,
-    *,
-    tenant_id: str,
-    kb_id: str,
-    dimension: str,
-    canonical_name: str,
-    doc_freq: int,
-    aliases: list[str] | None = None,
-    existing_by_key: dict[tuple[str, str], KbCanonicalTag],
-) -> tuple[bool, bool]:
-    """幂等写入或更新单条 ``KbCanonicalTag`` 词库/同义词记录。
-
-    Returns:
-        ``(created, updated)`` 布尔二元组。
-    """
-    cleaned_name = canonical_name.strip()
-    if not cleaned_name or len(cleaned_name) > 128:
-        return (False, False)
-
-    safe_aliases = _merge_aliases_safely(cleaned_name, None, aliases or [])
-    key = (dimension, cleaned_name)
-    existing = existing_by_key.get(key)
-    if existing is None:
-        row = KbCanonicalTag(
-            tenant_id=tenant_id,
-            kb_id=kb_id,
-            dimension=dimension,
-            canonical_name=cleaned_name,
-            aliases_json=safe_aliases,
-            doc_freq=max(1, int(doc_freq)),
-            is_deleted=0,
-            status=1,
-        )
-        db.add(row)
-        existing_by_key[key] = row
-        return (True, False)
-
-    merged_aliases = _merge_aliases_safely(cleaned_name, list(existing.aliases_json or []), safe_aliases)
-    target_freq = max(int(existing.doc_freq or 0), max(1, int(doc_freq)))
-    changed = False
-
-    if int(existing.doc_freq or 0) != target_freq:
-        existing.doc_freq = target_freq
-        changed = True
-    if list(existing.aliases_json or []) != merged_aliases:
-        existing.aliases_json = merged_aliases
-        changed = True
-    if existing.is_deleted not in (None, 0):
-        existing.is_deleted = 0
-        changed = True
-    if existing.status not in (None, 1):
-        existing.status = 1
-        changed = True
-
-    if changed:
-        existing.touch()
-    return (False, changed)
-
-
 async def upsert_kb_synonym(
     db: AsyncSession,
     *,
@@ -347,49 +277,18 @@ async def upsert_kb_synonym(
     dimension: str = LEXICON_SYNONYM_DIMENSION,
     doc_freq: int = 1,
     auto_commit: bool = True,
-) -> KbCanonicalTag:
-    """幂等写入或更新知识库同义词映射记录（基于 ``KbCanonicalTag`` 表，自动执行 ``spec_diff_veto``）。"""
-    cleaned_term = canonical_term.strip()
-    if not cleaned_term:
-        raise ValueError("canonical_term 不能为空")
-
-    existing = (
-        await db.execute(
-            select(KbCanonicalTag).where(
-                KbCanonicalTag.tenant_id == tenant_id,
-                KbCanonicalTag.kb_id == kb_id,
-                KbCanonicalTag.dimension == dimension,
-                KbCanonicalTag.canonical_name == cleaned_term,
-            ),
-        )
-    ).scalar_one_or_none()
-
-    if existing is None:
-        safe_aliases = _merge_aliases_safely(cleaned_term, None, aliases)
-        row = KbCanonicalTag(
-            tenant_id=tenant_id,
-            kb_id=kb_id,
-            dimension=dimension,
-            canonical_name=cleaned_term,
-            aliases_json=safe_aliases,
-            doc_freq=max(1, int(doc_freq)),
-            is_deleted=0,
-            status=1,
-        )
-        db.add(row)
-    else:
-        existing.aliases_json = _merge_aliases_safely(cleaned_term, list(existing.aliases_json or []), aliases)
-        existing.doc_freq = max(int(existing.doc_freq or 0), max(1, int(doc_freq)))
-        existing.is_deleted = 0
-        existing.status = 1
-        existing.touch()
-        row = existing
-
-    await db.flush()
-    if auto_commit:
-        await db.commit()
-        await db.refresh(row)
-    return row
+) -> KbConcept:
+    """幂等写入或更新知识库同义词映射记录（基于 ``KbConcept`` 表，自动执行 ``spec_diff_veto``）。"""
+    return await upsert_kb_synonym_concept(
+        db,
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        canonical_term=canonical_term,
+        aliases=aliases,
+        dimension=dimension,
+        doc_freq=doc_freq,
+        auto_commit=auto_commit,
+    )
 
 
 async def bootstrap_corpus_lexicon(
@@ -402,20 +301,7 @@ async def bootstrap_corpus_lexicon(
     min_term_len: int = 2,
     max_term_len: int = 8,
 ) -> dict[str, Any]:
-    """扫描租户知识库活跃切块语料，确定性、幂等提取高频领域词条与行内同义词并写入 ``KbCanonicalTag``。
-
-    Args:
-        db: 异步数据库会话。
-        tenant_id: 租户标识。
-        kb_id: 知识库标识。
-        min_freq: 候选词条最低频次阈值。
-        max_terms: 单次提取词条数上限。
-        min_term_len: 中文领域词条最小字长。
-        max_term_len: 中文领域词条最大字长。
-
-    Returns:
-        包含扫描文档数、切块数、新建/更新词条与同义词统计及样例词条的字典。
-    """
+    """扫描租户知识库活跃切块语料，确定性、幂等提取高频领域词条与行内同义词并写入 ``KbConcept``。"""
     active_docs = list(
         (
             await db.execute(
@@ -462,55 +348,15 @@ async def bootstrap_corpus_lexicon(
         max_term_len=max_term_len,
     )
 
-    existing_rows = list(
-        (
-            await db.execute(
-                select(KbCanonicalTag).where(
-                    KbCanonicalTag.tenant_id == tenant_id,
-                    KbCanonicalTag.kb_id == kb_id,
-                    KbCanonicalTag.dimension.in_([LEXICON_TERM_DIMENSION, LEXICON_SYNONYM_DIMENSION]),
-                ),
-            )
-        )
-        .scalars()
-        .all(),
+    created_terms, updated_terms, upserted_synonyms = await bulk_upsert_lexicon_concepts(
+        db,
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        term_dimension=LEXICON_TERM_DIMENSION,
+        synonym_dimension=LEXICON_SYNONYM_DIMENSION,
+        extracted_terms=extracted_terms,
+        extracted_synonyms=extracted_synonyms,
     )
-    existing_by_key: dict[tuple[str, str], KbCanonicalTag] = {(row.dimension, row.canonical_name): row for row in existing_rows}
-
-    created_terms = 0
-    updated_terms = 0
-    for term, freq in extracted_terms:
-        created, updated = await _upsert_lexicon_row(
-            db,
-            tenant_id=tenant_id,
-            kb_id=kb_id,
-            dimension=LEXICON_TERM_DIMENSION,
-            canonical_name=term,
-            doc_freq=freq,
-            aliases=None,
-            existing_by_key=existing_by_key,
-        )
-        if created:
-            created_terms += 1
-        elif updated:
-            updated_terms += 1
-
-    upserted_synonyms = 0
-    for canonical_term, aliases in extracted_synonyms.items():
-        created, updated = await _upsert_lexicon_row(
-            db,
-            tenant_id=tenant_id,
-            kb_id=kb_id,
-            dimension=LEXICON_SYNONYM_DIMENSION,
-            canonical_name=canonical_term,
-            doc_freq=max(1, len(aliases)),
-            aliases=aliases,
-            existing_by_key=existing_by_key,
-        )
-        if created or updated:
-            upserted_synonyms += 1
-
-    await db.commit()
 
     return {
         "tenant_id": tenant_id,
@@ -527,51 +373,18 @@ async def bootstrap_corpus_lexicon(
     }
 
 
-async def _query_active_lexicon_rows(
-    db: AsyncSession,
-    tenant_id: str,
-    kb_id: str,
-) -> list[KbCanonicalTag]:
-    """查询目标租户与知识库下全部未删除且启用状态的 ``KbCanonicalTag`` 记录。"""
-    return list(
-        (
-            await db.execute(
-                select(KbCanonicalTag)
-                .where(
-                    KbCanonicalTag.tenant_id == tenant_id,
-                    KbCanonicalTag.kb_id == kb_id,
-                    or_(KbCanonicalTag.is_deleted.is_(None), KbCanonicalTag.is_deleted == 0),
-                    or_(KbCanonicalTag.status.is_(None), KbCanonicalTag.status == 1),
-                )
-                .order_by(KbCanonicalTag.doc_freq.desc(), KbCanonicalTag.id.asc()),
-            )
-        )
-        .scalars()
-        .all(),
-    )
-
-
 async def build_ik_ext_dict(
     db: AsyncSession,
     tenant_id: str,
     kb_id: str,
 ) -> tuple[str, str, datetime]:
-    """构建 OpenSearch IK 远程扩展词典正文、强 ETag（SHA-256）及最后修改时间。
-
-    Args:
-        db: 异步数据库会话。
-        tenant_id: 租户标识。
-        kb_id: 知识库标识。
-
-    Returns:
-        三元组 ``(newline_delimited_terms, strong_etag_sha256, last_modified_utc)``。
-    """
-    rows = await _query_active_lexicon_rows(db, tenant_id, kb_id)
+    """构建 OpenSearch IK 远程扩展词典正文、强 ETag（SHA-256）及最后修改时间。"""
+    rows = await query_active_lexicon_concepts(db, tenant_id=tenant_id, kb_id=kb_id)
 
     terms: set[str] = set()
     latest_modified: datetime | None = None
     for row in rows:
-        canonical = str(row.canonical_name or "").replace("\r", " ").replace("\n", " ").strip()
+        canonical = str(row.canonical_label or "").replace("\r", " ").replace("\n", " ").strip()
         if canonical:
             terms.add(canonical)
         for alias in row.aliases_json or []:
@@ -610,19 +423,16 @@ async def load_kb_synonyms(
     tenant_id: str,
     kb_id: str,
 ) -> dict[str, list[str]]:
-    """从数据库 ``KbCanonicalTag`` 加载当前知识库全部有效同义词映射用于检索查询扩展。
-
-    同时支持 ``aliases_json`` 显式别名与 ``merged_into_id`` 归并目标双向展开，并执行 ``spec_diff_veto`` 守卫。
-    """
-    rows = await _query_active_lexicon_rows(db, tenant_id, kb_id)
+    """从数据库 ``KbConcept`` 加载当前知识库全部有效同义词映射用于检索查询扩展。"""
+    rows = await query_active_lexicon_concepts(db, tenant_id=tenant_id, kb_id=kb_id)
     if not rows:
         return {}
 
-    by_id: dict[int, KbCanonicalTag] = {int(row.id): row for row in rows if row.id is not None}
+    by_uid: dict[str, KbConcept] = {row.concept_uid: row for row in rows}
     synonyms: dict[str, list[str]] = {}
 
     for row in rows:
-        canonical = str(row.canonical_name or "").strip()
+        canonical = str(row.canonical_label or "").strip()
         if not canonical:
             continue
 
@@ -632,10 +442,10 @@ async def load_kb_synonyms(
             if cleaned and cleaned not in group_terms and not spec_diff_veto(canonical, cleaned):
                 group_terms.append(cleaned)
 
-        if row.merged_into_id is not None:
-            target_row = by_id.get(int(row.merged_into_id))
+        if row.merged_into_concept_uid is not None:
+            target_row = by_uid.get(row.merged_into_concept_uid)
             if target_row is not None:
-                target_name = str(target_row.canonical_name or "").strip()
+                target_name = str(target_row.canonical_label or "").strip()
                 if target_name and target_name not in group_terms and not spec_diff_veto(canonical, target_name):
                     group_terms.append(target_name)
 
@@ -656,7 +466,7 @@ async def list_kb_synonyms(
     kb_id: str,
 ) -> dict[str, Any]:
     """查询知识库有效同义词明细列表及检索展开映射表。"""
-    rows = await _query_active_lexicon_rows(db, tenant_id, kb_id)
+    rows = await query_active_lexicon_concepts(db, tenant_id=tenant_id, kb_id=kb_id)
     synonym_map = await load_kb_synonyms(db, tenant_id, kb_id)
 
     items: list[dict[str, Any]] = []
@@ -667,7 +477,7 @@ async def list_kb_synonyms(
         items.append(
             {
                 "id": int(row.id),
-                "term": row.canonical_name,
+                "term": row.canonical_label,
                 "aliases": aliases,
                 "dimension": row.dimension,
                 "doc_freq": int(row.doc_freq or 0),

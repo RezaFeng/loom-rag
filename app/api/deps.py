@@ -9,13 +9,16 @@ import hmac
 import time
 from collections.abc import Iterable
 from dataclasses import dataclass
+from typing import Annotated
 
-from fastapi import Header, Request
+from fastapi import Depends, Header, Request
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import BaseConfig, ServiceCredential, get_config
 from app.core.custom_exception import CustomException
 from app.core.enums import AuthMode
 from app.db.session import get_db_session
+from app.services.access import resolve_credential_by_token
 
 
 @dataclass(frozen=True)
@@ -127,11 +130,12 @@ def _build_scope_from_credential(
 ) -> TenantScope:
     """严格根据服务端绑定凭据构建 TenantScope，防止客户端请求头越权篡改租户、知识库集合与历史可见性。"""
     authorized_kb_ids = frozenset(credential.authorized_kb_ids)
+    has_wildcard = "*" in authorized_kb_ids
     if x_kb_id is not None and x_kb_id.strip():
         kb_id = x_kb_id.strip()
         if len(kb_id) > 64:
             raise CustomException(status_code=400, detail="租户标识或知识库标识长度超过 64 字符限制", custom_code=40002)
-        if kb_id not in authorized_kb_ids:
+        if not has_wildcard and kb_id not in authorized_kb_ids:
             raise CustomException(
                 status_code=403,
                 detail="当前请求未获目标知识库访问授权",
@@ -139,7 +143,7 @@ def _build_scope_from_credential(
             )
     elif credential.kb_id:
         kb_id = credential.kb_id
-    elif settings.KB_DEFAULT_KB_ID in authorized_kb_ids:
+    elif has_wildcard or settings.KB_DEFAULT_KB_ID in authorized_kb_ids:
         kb_id = settings.KB_DEFAULT_KB_ID
     else:
         kb_id = credential.authorized_kb_ids[0]
@@ -152,9 +156,10 @@ def _build_scope_from_credential(
     )
 
 
-def _authenticate_service_token(
+async def _authenticate_service_token(
     *,
     settings: BaseConfig,
+    db: AsyncSession,
     x_tenant_id: str | None,
     x_kb_id: str | None,
     x_authorized_kb_ids: str | None,
@@ -162,7 +167,7 @@ def _authenticate_service_token(
     authorization: str | None,
     x_service_token: str | None,
 ) -> TenantScope:
-    """在 service_token 模式下验证凭据并解析受控的 TenantScope。"""
+    """在 service_token 模式下验证静态配置或数据库持久化的未吊销凭据并解析受控的 TenantScope。"""
     presented_token = _extract_service_token(authorization, x_service_token)
     if presented_token is None:
         raise CustomException(status_code=401, detail="缺少有效的服务鉴权令牌", custom_code=40101)
@@ -192,6 +197,23 @@ def _authenticate_service_token(
             x_kb_id=x_kb_id,
             x_authorized_kb_ids=x_authorized_kb_ids,
             x_allow_historical=x_allow_historical,
+        )
+
+    db_cred = await resolve_credential_by_token(db, raw_token=presented_token)
+    if db_cred is not None:
+        raw_kbs = list(db_cred.authorized_kb_ids_json or [])
+        if not raw_kbs:
+            raw_kbs = [db_cred.kb_id] if db_cred.kb_id else ["*"]
+        bound_cred = ServiceCredential(
+            tenant_id=db_cred.tenant_id,
+            authorized_kb_ids=tuple(str(item).strip() for item in raw_kbs if str(item).strip()) or ("*",),
+            kb_id=db_cred.kb_id,
+            allow_historical=bool(db_cred.allow_historical),
+        )
+        return _build_scope_from_credential(
+            settings=settings,
+            credential=bound_cred,
+            x_kb_id=x_kb_id,
         )
 
     raise CustomException(status_code=401, detail="服务鉴权令牌无效", custom_code=40101)
@@ -239,8 +261,9 @@ def _verify_gateway_hmac(
         raise CustomException(status_code=401, detail="网关请求签名校验失败", custom_code=40101)
 
 
-def get_tenant_scope(
+async def get_tenant_scope(
     request: Request,
+    db: Annotated[AsyncSession, Depends(get_db_session)],
     x_tenant_id: str | None = Header(default=None, alias="X-Tenant-ID"),
     x_kb_id: str | None = Header(default=None, alias="X-KB-ID"),
     x_authorized_kb_ids: str | None = Header(default=None, alias="X-Authorized-KB-IDs"),
@@ -250,37 +273,13 @@ def get_tenant_scope(
     x_gateway_timestamp: str | None = Header(default=None, alias="X-Gateway-Timestamp"),
     x_gateway_signature: str | None = Header(default=None, alias="X-Gateway-Signature"),
 ) -> TenantScope:
-    """按当前 AUTH_MODE 鉴权并解析请求的多租户、目标知识库与授权知识库范围。
-
-    支持三种鉴权模式：
-    - dev_passthrough：仅限开发/测试环境，直接解析透传头。
-    - service_token：校验 Bearer / X-Service-Token；命中绑定服务凭据时严格使用凭据声明的
-      tenant_id、authorized_kb_ids 与 allow_historical，忽略客户端伪造头；命中网关共享令牌时信任透传头。
-    - gateway_hmac：校验 X-Gateway-Timestamp（±AUTH_CLOCK_SKEW_SECONDS 内）与 X-Gateway-Signature
-      （对 build_gateway_hmac_payload 规范载荷计算的 HMAC-SHA256 十六进制摘要）。
-
-    Args:
-        request: 当前 FastAPI 请求对象，用于读取应用级配置。
-        x_tenant_id: 请求头透传的租户标识。
-        x_kb_id: 请求头透传的目标知识库标识。
-        x_authorized_kb_ids: 可选的逗号分隔授权知识库标识集合，提供时与目标库求交集。
-        x_allow_historical: 是否授权访问历史版本内容。
-        authorization: 可选的 Authorization: Bearer <token> 请求头。
-        x_service_token: 可选的 X-Service-Token 请求头。
-        x_gateway_timestamp: gateway_hmac 模式下的 Unix 秒级时间戳请求头。
-        x_gateway_signature: gateway_hmac 模式下的 HMAC-SHA256 十六进制签名请求头。
-
-    Returns:
-        校验通过的不可变 TenantScope 实例。
-
-    Raises:
-        CustomException: 当鉴权失败（401）、标识非法（400）或目标知识库未获授权（403）时抛出。
-    """
+    """按当前 AUTH_MODE 鉴权并解析请求的多租户、目标知识库与授权知识库范围。"""
     settings: BaseConfig = getattr(request.app.state, "settings", None) or get_config()
 
     if settings.AUTH_MODE == AuthMode.SERVICE_TOKEN:
-        return _authenticate_service_token(
+        return await _authenticate_service_token(
             settings=settings,
+            db=db,
             x_tenant_id=x_tenant_id,
             x_kb_id=x_kb_id,
             x_authorized_kb_ids=x_authorized_kb_ids,

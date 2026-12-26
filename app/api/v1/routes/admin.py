@@ -34,6 +34,17 @@ from app.schemas.pipeline import (
     TagPoolOut,
     TombstoneCreateIn,
 )
+from app.services.access import (
+    create_api_credential,
+    list_api_credentials,
+    revoke_api_credential,
+)
+from app.services.catalog import (
+    create_knowledge_base,
+    get_kb_directories,
+    list_knowledge_bases,
+    save_kb_directories,
+)
 from app.services.document_service import (
     create_lineage_tombstone,
     delete_canonical_tag,
@@ -42,22 +53,17 @@ from app.services.document_service import (
     list_canonical_tags,
     update_canonical_tag,
 )
-from app.services.release_service import (
-    activate_kb_release,
-    create_api_credential,
-    create_knowledge_base,
-    get_kb_directories,
+from app.services.operations import (
     get_monitor_overview,
     get_qos_metrics_snapshot,
-    list_api_credentials,
+    update_qos_policy,
+)
+from app.services.releases import (
+    activate_kb_release,
     list_kb_releases,
-    list_knowledge_bases,
     list_registered_operators,
     preview_kb_release,
     publish_kb_release,
-    revoke_api_credential,
-    save_kb_directories,
-    update_qos_policy,
     validate_single_pipeline,
 )
 
@@ -254,20 +260,17 @@ async def activate_release(
     summary="读取知识库持久化的控制台目录树",
 )
 async def read_kb_directories(
-    request: Request,
     kb_id: Annotated[str, Path(min_length=1, max_length=64, description="目标知识库标识")],
     scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> JSONResponse:
-    """从对象存储读取指定知识库的目录树配置。"""
+    """从数据库读取指定知识库的受控目录树配置。"""
     if "*" not in scope.authorized_kb_ids and kb_id not in scope.authorized_kb_ids:
         raise CustomException(status_code=403, detail="当前请求未获目标知识库访问授权", custom_code=40301)
-    settings: BaseConfig = getattr(request.app.state, "settings", None) or get_config()
-    storage_client = getattr(request.app.state, "rustfs_client", None)
     dirs = await get_kb_directories(
+        db,
         tenant_id=scope.tenant_id,
         kb_id=kb_id,
-        storage_client=storage_client,
-        settings=settings,
     )
     return api_response(data=dirs)
 
@@ -278,22 +281,19 @@ async def read_kb_directories(
     summary="保存知识库控制台目录树",
 )
 async def write_kb_directories(
-    request: Request,
     payload: KbDirectoriesSaveIn,
     kb_id: Annotated[str, Path(min_length=1, max_length=64, description="目标知识库标识")],
     scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> JSONResponse:
-    """持久化指定知识库的目录树配置。"""
+    """将指定知识库的受控目录树持久化至数据库。"""
     if "*" not in scope.authorized_kb_ids and kb_id not in scope.authorized_kb_ids:
         raise CustomException(status_code=403, detail="当前请求未获目标知识库访问授权", custom_code=40301)
-    settings: BaseConfig = getattr(request.app.state, "settings", None) or get_config()
-    storage_client = getattr(request.app.state, "rustfs_client", None)
     dirs = await save_kb_directories(
+        db,
         tenant_id=scope.tenant_id,
         kb_id=kb_id,
         directories=payload.directories,
-        storage_client=storage_client,
-        settings=settings,
     )
     return api_response(data=dirs)
 
@@ -332,11 +332,13 @@ async def apply_qos_policy(
     request: Request,
     payload: QosPolicyUpdateIn,
     scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> JSONResponse:
-    """即时更新运行中 QoS 治理器的批量并发上限与暂停标志。"""
-    del scope
+    """持久化并即时更新运行中 QoS 治理器的批量并发上限与暂停标志。"""
     settings: BaseConfig = getattr(request.app.state, "settings", None) or get_config()
     metrics = await update_qos_policy(
+        db,
+        tenant_id=scope.tenant_id,
         governor=getattr(request.app.state, "qos_governor", None),
         settings=settings,
         day_bulk_quota=payload.day_bulk_quota,
@@ -352,16 +354,13 @@ async def apply_qos_policy(
     summary="查询租户持久化的开放接入凭证列表",
 )
 async def read_credentials(
-    request: Request,
     scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> JSONResponse:
     """列出当前租户已创建的开放接入凭证元数据。"""
-    settings: BaseConfig = getattr(request.app.state, "settings", None) or get_config()
-    storage_client = getattr(request.app.state, "rustfs_client", None)
     items = await list_api_credentials(
+        db,
         tenant_id=scope.tenant_id,
-        storage_client=storage_client,
-        settings=settings,
     )
     return api_response(data=items)
 
@@ -372,19 +371,16 @@ async def read_credentials(
     summary="生成并持久化新的开放接入凭证",
 )
 async def create_credential(
-    request: Request,
     payload: ApiCredentialCreateIn,
     scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> JSONResponse:
-    """生成新的开放接入凭证元数据并持久化。"""
-    settings: BaseConfig = getattr(request.app.state, "settings", None) or get_config()
-    storage_client = getattr(request.app.state, "rustfs_client", None)
+    """生成新的开放接入凭证元数据并持久化至数据库。"""
     created = await create_api_credential(
+        db,
         tenant_id=scope.tenant_id,
         name=payload.name,
         scope=payload.scope,
-        storage_client=storage_client,
-        settings=settings,
     )
     return api_response(http_code=201, code=201, data=created)
 
@@ -395,18 +391,15 @@ async def create_credential(
     summary="吊销指定的开放接入凭证",
 )
 async def remove_credential(
-    request: Request,
     cred_id: Annotated[str, Path(min_length=1, max_length=64, description="凭证唯一标识")],
     scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> JSONResponse:
-    """将指定凭证标记为已吊销并持久化。"""
-    settings: BaseConfig = getattr(request.app.state, "settings", None) or get_config()
-    storage_client = getattr(request.app.state, "rustfs_client", None)
+    """将指定凭证在数据库中标记为已吊销并立即阻断后续请求。"""
     revoked = await revoke_api_credential(
+        db,
         tenant_id=scope.tenant_id,
         cred_id=cred_id,
-        storage_client=storage_client,
-        settings=settings,
     )
     return api_response(data=revoked)
 

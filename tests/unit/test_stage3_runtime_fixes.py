@@ -59,7 +59,7 @@ from app.services.outbox_service import (
     dispatch_single_outbox_event,
     enqueue_outbox_event,
 )
-from app.services.release_service import ensure_default_binding, publish_kb_release
+from app.services.releases import ensure_default_binding, publish_kb_release
 from app.tasks import celery_app as celery_module
 from app.tasks import ingest_tasks
 from app.utils.uuid_tools import deterministic_uuid5, generate_uuid7

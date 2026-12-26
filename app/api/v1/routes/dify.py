@@ -37,8 +37,9 @@ async def dify_retrieval(
     x_gateway_signature: Annotated[str | None, Header(alias="X-Gateway-Signature")] = None,
 ) -> JSONResponse:
     """校验授权知识库集合并按 Dify 外部知识库协议格式返回 records 列表。"""
-    scope = get_tenant_scope(
+    scope = await get_tenant_scope(
         request=request,
+        db=db,
         x_tenant_id=x_tenant_id,
         x_kb_id=x_kb_id or payload.knowledge_id,
         x_authorized_kb_ids=x_authorized_kb_ids,

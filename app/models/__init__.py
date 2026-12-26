@@ -4,27 +4,59 @@
 # @File    : __init__.py
 """ORM 模型包入口，新增业务模型后必须在此显式导入并加入 __all__。"""
 
-from app.models.document import KbDocBuild, KbDocChunk, KbDocTree, KbDocument, KbIngestRun
-from app.models.lineage import KbDocReference, KbPendingLineageTombstone
-from app.models.ontology import KbAssertion, KbConcept, KbEntity
+from app.models.access import KbAuditLog, KbCredential
+from app.models.catalog import KbCatalog, KbDirectory
+from app.models.document import (
+    KbActivePointer,
+    KbDocBuild,
+    KbDocChunk,
+    KbDocTree,
+    KbDocument,
+    KbDocVersion,
+    KbIngestRun,
+    KbIngestSubmission,
+)
+from app.models.lineage import KbDocReference
+from app.models.ontology import (
+    KbConcept,
+    KbEntity,
+    KbOntologyAudit,
+    KbOntologyGoldenCase,
+    KbOntologyLink,
+    KbOntologyModule,
+    KbOntologyProcess,
+    KbOntologyRule,
+)
+from app.models.operations import KbQosPolicy
 from app.models.outbox import KbOutboxEvent
 from app.models.release import KbBinding, KbRelease
-from app.models.taxonomy import KbCanonicalTag, KbTableMeta
+from app.models.taxonomy import KbTableMeta
 
 __all__ = [
-    "KbAssertion",
+    "KbActivePointer",
+    "KbAuditLog",
     "KbBinding",
-    "KbCanonicalTag",
+    "KbCatalog",
     "KbConcept",
+    "KbCredential",
+    "KbDirectory",
     "KbDocBuild",
     "KbDocChunk",
     "KbDocReference",
     "KbDocTree",
+    "KbDocVersion",
     "KbDocument",
     "KbEntity",
     "KbIngestRun",
+    "KbIngestSubmission",
+    "KbOntologyAudit",
+    "KbOntologyGoldenCase",
+    "KbOntologyLink",
+    "KbOntologyModule",
+    "KbOntologyProcess",
+    "KbOntologyRule",
     "KbOutboxEvent",
-    "KbPendingLineageTombstone",
+    "KbQosPolicy",
     "KbRelease",
     "KbTableMeta",
 ]

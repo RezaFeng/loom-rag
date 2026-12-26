@@ -58,7 +58,7 @@ from app.schemas.mcp import (
     McpSearchArgs,
     get_mcp_tool_descriptors,
 )
-from app.services.release_service import list_knowledge_bases
+from app.services.catalog import list_knowledge_bases
 from app.services.retrieval_service import execute_retrieval
 
 _SINGLE_TOKEN_PATTERN = re.compile(r"[\u4e00-\u9fff]|[A-Za-z0-9_./-]+|[^\s\w]")

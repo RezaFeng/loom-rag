@@ -58,7 +58,7 @@ from app.services.ontology_service import (
     load_concept_nodes_and_seeds,
     recall_chunks_by_concepts,
 )
-from app.services.release_service import ensure_default_binding
+from app.services.releases import ensure_default_binding
 
 
 def _merge_synonym_maps(*sources: dict[str, list[str]] | None) -> dict[str, list[str]]:

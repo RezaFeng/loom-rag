@@ -40,7 +40,7 @@ from app.core.enums import (
 from app.db import session as db_session
 from app.documents.decoders import DocumentFormat, detect_document_format
 from app.documents.docpack import DocPackRangeReader, build_indexed_zip64_docpack
-from app.documents.precheck import precheck_upload, spec_diff_veto
+from app.documents.precheck import precheck_upload
 from app.documents.preview import (
     ExternalPngRenderer,
     extract_page_excerpt_from_tree,
@@ -65,10 +65,10 @@ from app.integrations.task_dispatch import IngestTaskDispatcher
 from app.integrations.vision_spi import VisionProviderRegistry
 from app.models.base import shanghai_now
 from app.models.document import KbDocBuild, KbDocChunk, KbDocTree, KbDocument, KbIngestRun
-from app.models.lineage import KbDocReference, KbPendingLineageTombstone
+from app.models.lineage import KbDocReference
 from app.models.outbox import KbOutboxEvent
 from app.models.release import KbBinding, KbRelease
-from app.models.taxonomy import KbCanonicalTag, KbTableMeta
+from app.models.taxonomy import KbTableMeta
 from app.pipelines.compiler import compile_pipeline
 from app.pipelines.contracts import ChunkRecord, DOMNode, SourceRef, UnifiedDOM
 from app.pipelines.executor import execute_pipeline
@@ -85,8 +85,14 @@ from app.schemas.pagination import page_size, query_result
 from app.services.fencing_service import claim_document_execution, renew_document_heartbeat
 from app.services.ontology_service import link_chunks_to_ontology
 from app.services.outbox_service import dispatch_single_outbox_event, enqueue_outbox_event
-from app.services.release_service import ensure_default_binding
+from app.services.releases import ensure_default_binding
 from app.services.table_service import delete_structured_tables_for_document, persist_structured_tables_for_build
+from app.services.vocabulary import (
+    delete_canonical_tag_row,
+    list_canonical_tag_rows,
+    update_canonical_tag_row,
+    upsert_canonical_tags,
+)
 from app.utils.uuid_tools import deterministic_uuid5, generate_uuid7
 
 _PIPELINES_DIR = Path(__file__).resolve().parents[2] / "pipelines"
@@ -207,18 +213,19 @@ async def _check_pending_tombstones(
     kb_id: str,
     dom: UnifiedDOM,
 ) -> tuple[str, str | None]:
-    """校验迟到旧版文档是否命中待决废止墓碑，防止乱序入库复活旧标准。"""
+    """校验迟到旧版文档是否命中文档替代血缘拦截记录，防止乱序入库复活旧标准。"""
     if not dom.std_series_key:
         return (DocumentLifecycleStatus.ACTIVE.value, None)
 
     tombstones = list(
         (
             await db.execute(
-                select(KbPendingLineageTombstone).where(
-                    KbPendingLineageTombstone.tenant_id == tenant_id,
-                    KbPendingLineageTombstone.kb_id == kb_id,
-                    KbPendingLineageTombstone.target_std_key == dom.std_series_key,
-                    KbPendingLineageTombstone.rel_type == LineageRelType.SUPERSEDES.value,
+                select(KbDocReference).where(
+                    KbDocReference.tenant_id == tenant_id,
+                    KbDocReference.kb_id == kb_id,
+                    KbDocReference.dst_std_key == dom.std_series_key,
+                    KbDocReference.rel_type == LineageRelType.SUPERSEDES.value,
+                    KbDocReference.ref_status == DocReferenceStatus.ACTIVE.value,
                 ),
             )
         )
@@ -227,7 +234,7 @@ async def _check_pending_tombstones(
     )
     for tombstone in tombstones:
         if tombstone.target_max_year is None or (dom.std_year is not None and dom.std_year < int(tombstone.target_max_year)):
-            return (DocumentLifecycleStatus.ABOLISHED.value, tombstone.declared_by_doc_uid)
+            return (DocumentLifecycleStatus.ABOLISHED.value, tombstone.src_doc_uid)
     return (DocumentLifecycleStatus.ACTIVE.value, None)
 
 
@@ -362,27 +369,35 @@ async def _process_relations_and_lineage(
 
             existing_tombstone = (
                 await db.execute(
-                    select(KbPendingLineageTombstone).where(
-                        KbPendingLineageTombstone.tenant_id == tenant_id,
-                        KbPendingLineageTombstone.kb_id == kb_id,
-                        KbPendingLineageTombstone.target_std_key == rel.dst_std_key,
-                        KbPendingLineageTombstone.declared_by_doc_uid == doc.doc_uid,
-                        KbPendingLineageTombstone.rel_type == LineageRelType.SUPERSEDES.value,
+                    select(KbDocReference).where(
+                        KbDocReference.tenant_id == tenant_id,
+                        KbDocReference.kb_id == kb_id,
+                        KbDocReference.dst_std_key == rel.dst_std_key,
+                        KbDocReference.src_doc_uid == doc.doc_uid,
+                        KbDocReference.rel_type == LineageRelType.SUPERSEDES.value,
+                        KbDocReference.ref_status == DocReferenceStatus.ACTIVE.value,
                     ),
                 )
             ).scalar_one_or_none()
             if existing_tombstone is None:
                 db.add(
-                    KbPendingLineageTombstone(
+                    KbDocReference(
                         tenant_id=tenant_id,
                         kb_id=kb_id,
-                        target_std_key=rel.dst_std_key,
-                        target_max_year=target_max_year,
-                        declared_by_doc_uid=doc.doc_uid,
+                        src_doc_uid=doc.doc_uid,
                         rel_type=LineageRelType.SUPERSEDES.value,
+                        dst_doc_uid=None,
+                        dst_std_key=rel.dst_std_key,
+                        target_max_year=target_max_year,
                         effective_date=effective_date,
+                        ref_status=DocReferenceStatus.ACTIVE.value,
                     ),
                 )
+            else:
+                if target_max_year is not None:
+                    existing_tombstone.target_max_year = target_max_year
+                if effective_date is not None:
+                    existing_tombstone.effective_date = effective_date
 
             candidate_hosts = list(
                 (
@@ -425,56 +440,13 @@ async def _upsert_canonical_tags(
     kb_id: str,
     tags: dict[str, list[str]],
 ) -> None:
-    """将提取标签写入动态标准标签池，别名归并前强制执行 spec_diff_veto。"""
-    for dimension, raw_names in tags.items():
-        if not raw_names:
-            continue
-        existing_rows = list(
-            (
-                await db.execute(
-                    select(KbCanonicalTag).where(
-                        KbCanonicalTag.tenant_id == tenant_id,
-                        KbCanonicalTag.kb_id == kb_id,
-                        KbCanonicalTag.dimension == dimension,
-                    ),
-                )
-            )
-            .scalars()
-            .all(),
-        )
-        by_canonical = {row.canonical_name: row for row in existing_rows}
-
-        for tag_name in raw_names:
-            cleaned = tag_name.strip()
-            if not cleaned:
-                continue
-            direct_hit = by_canonical.get(cleaned)
-            if direct_hit is not None:
-                direct_hit.doc_freq = int(direct_hit.doc_freq) + 1
-                continue
-
-            merged_target: KbCanonicalTag | None = None
-            for row in existing_rows:
-                aliases = list(row.aliases_json or [])
-                if cleaned in aliases and not spec_diff_veto(row.canonical_name, cleaned):
-                    merged_target = row
-                    break
-
-            if merged_target is not None:
-                merged_target.doc_freq = int(merged_target.doc_freq) + 1
-                continue
-
-            created = KbCanonicalTag(
-                tenant_id=tenant_id,
-                kb_id=kb_id,
-                dimension=dimension,
-                canonical_name=cleaned,
-                aliases_json=[],
-                doc_freq=1,
-            )
-            db.add(created)
-            existing_rows.append(created)
-            by_canonical[cleaned] = created
+    """将提取标签委托至 vocabulary 域写入受控概念表 kb_concepts。"""
+    await upsert_canonical_tags(
+        db,
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        tags=tags,
+    )
 
 
 def _resolve_raw_bytes(
@@ -1343,7 +1315,7 @@ async def execute_claimed_ingest_run(
             raise RunCancelledError("入库执行切换 persisting_bundle 阶段时检测到任务已取消")
         await session.commit()
 
-        docpack_object_key = RustFSClient.build_docpack_key(doc_sha256, doc.doc_uid, doc_version)
+        docpack_object_key = RustFSClient.build_docpack_key(doc_sha256, doc.doc_uid, doc_version, build_uid)
         tree_payload: dict[str, Any] = {
             "doc_title": dom.doc_title,
             "std_series_key": dom.std_series_key,
@@ -3073,30 +3045,20 @@ async def list_canonical_tags(
     tenant_id: str,
     kb_id: str,
 ) -> dict[str, Any]:
-    """查询当前知识库动态标准标签池与待决废止墓碑列表。"""
-    tag_rows = list(
-        (
-            await db.execute(
-                select(KbCanonicalTag)
-                .where(
-                    KbCanonicalTag.tenant_id == tenant_id,
-                    KbCanonicalTag.kb_id == kb_id,
-                )
-                .order_by(KbCanonicalTag.doc_freq.desc(), KbCanonicalTag.id.asc()),
-            )
-        )
-        .scalars()
-        .all(),
-    )
+    """查询当前知识库受控概念标签池与替代血缘拦截记录列表。"""
+    tags = await list_canonical_tag_rows(db, tenant_id=tenant_id, kb_id=kb_id)
     tombstone_rows = list(
         (
             await db.execute(
-                select(KbPendingLineageTombstone)
+                select(KbDocReference)
                 .where(
-                    KbPendingLineageTombstone.tenant_id == tenant_id,
-                    KbPendingLineageTombstone.kb_id == kb_id,
+                    KbDocReference.tenant_id == tenant_id,
+                    KbDocReference.kb_id == kb_id,
+                    KbDocReference.dst_std_key.is_not(None),
+                    KbDocReference.rel_type.in_([LineageRelType.SUPERSEDES.value, LineageRelType.AMENDS.value]),
+                    KbDocReference.ref_status == DocReferenceStatus.ACTIVE.value,
                 )
-                .order_by(KbPendingLineageTombstone.id.desc()),
+                .order_by(KbDocReference.id.desc()),
             )
         )
         .scalars()
@@ -3105,23 +3067,13 @@ async def list_canonical_tags(
     return {
         "tenant_id": tenant_id,
         "kb_id": kb_id,
-        "tags": [
-            {
-                "id": int(row.id),
-                "dimension": row.dimension,
-                "canonical_name": row.canonical_name,
-                "aliases": list(row.aliases_json or []),
-                "doc_freq": int(row.doc_freq),
-                "merged_into_id": int(row.merged_into_id) if row.merged_into_id is not None else None,
-            }
-            for row in tag_rows
-        ],
+        "tags": tags,
         "tombstones": [
             {
                 "id": int(row.id),
-                "target_std_key": row.target_std_key,
+                "target_std_key": str(row.dst_std_key or ""),
                 "target_max_year": int(row.target_max_year) if row.target_max_year is not None else None,
-                "declared_by_doc_uid": row.declared_by_doc_uid,
+                "declared_by_doc_uid": row.src_doc_uid,
                 "rel_type": row.rel_type,
                 "effective_date": row.effective_date.isoformat() if row.effective_date is not None else None,
             }
@@ -3454,35 +3406,15 @@ async def update_canonical_tag(
     aliases: list[str] | None = None,
 ) -> dict[str, Any]:
     """更新标准标签池中的标签名称、维度与同义词别名列表。"""
-    row = (
-        await db.execute(
-            select(KbCanonicalTag).where(
-                KbCanonicalTag.id == tag_id,
-                KbCanonicalTag.tenant_id == tenant_id,
-                KbCanonicalTag.kb_id == kb_id,
-            ),
-        )
-    ).scalar_one_or_none()
-    if row is None:
-        raise CustomException(status_code=404, detail=f"标准标签不存在: id={tag_id}", custom_code=40416)
-
-    if canonical_name is not None and canonical_name.strip():
-        row.canonical_name = canonical_name.strip()
-    if dimension is not None and dimension.strip():
-        row.dimension = dimension.strip()
-    if aliases is not None:
-        row.aliases_json = list(dict.fromkeys(a.strip() for a in aliases if a.strip()))
-
-    await db.commit()
-    await db.refresh(row)
-    return {
-        "id": int(row.id),
-        "dimension": row.dimension,
-        "canonical_name": row.canonical_name,
-        "aliases": list(row.aliases_json or []),
-        "doc_freq": int(row.doc_freq),
-        "merged_into_id": int(row.merged_into_id) if row.merged_into_id is not None else None,
-    }
+    return await update_canonical_tag_row(
+        db,
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        tag_id=tag_id,
+        canonical_name=canonical_name,
+        dimension=dimension,
+        aliases=aliases,
+    )
 
 
 async def delete_canonical_tag(
@@ -3493,20 +3425,12 @@ async def delete_canonical_tag(
     tag_id: int,
 ) -> dict[str, Any]:
     """删除标准标签池中的指定标签记录。"""
-    row = (
-        await db.execute(
-            select(KbCanonicalTag).where(
-                KbCanonicalTag.id == tag_id,
-                KbCanonicalTag.tenant_id == tenant_id,
-                KbCanonicalTag.kb_id == kb_id,
-            ),
-        )
-    ).scalar_one_or_none()
-    if row is None:
-        raise CustomException(status_code=404, detail=f"标准标签不存在: id={tag_id}", custom_code=40416)
-    await db.delete(row)
-    await db.commit()
-    return {"id": tag_id, "deleted": True}
+    return await delete_canonical_tag_row(
+        db,
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        tag_id=tag_id,
+    )
 
 
 async def get_kb_lineage(
@@ -3515,7 +3439,7 @@ async def get_kb_lineage(
     tenant_id: str,
     kb_id: str,
 ) -> dict[str, Any]:
-    """查询知识库真实文档版本血缘链、跨文档关系边与废止拦截墓碑。"""
+    """查询知识库真实文档版本血缘链、跨文档关系边与废止拦截记录。"""
     docs = list(
         (
             await db.execute(
@@ -3547,20 +3471,7 @@ async def get_kb_lineage(
         .scalars()
         .all(),
     )
-    tombstones = list(
-        (
-            await db.execute(
-                select(KbPendingLineageTombstone)
-                .where(
-                    KbPendingLineageTombstone.tenant_id == tenant_id,
-                    KbPendingLineageTombstone.kb_id == kb_id,
-                )
-                .order_by(KbPendingLineageTombstone.id.desc()),
-            )
-        )
-        .scalars()
-        .all(),
-    )
+    tombstones = [ref for ref in refs if ref.dst_std_key is not None and ref.rel_type in {LineageRelType.SUPERSEDES.value, LineageRelType.AMENDS.value}]
 
     series_groups: dict[str, list[dict[str, Any]]] = {}
     for doc in docs:
@@ -3598,10 +3509,10 @@ async def get_kb_lineage(
         "tombstones": [
             {
                 "id": int(tm.id),
-                "target_std_key": tm.target_std_key,
+                "target_std_key": str(tm.dst_std_key or ""),
                 "target_max_year": int(tm.target_max_year) if tm.target_max_year is not None else None,
-                "declared_by_doc_uid": tm.declared_by_doc_uid,
-                "declared_by_title": docs_by_uid[tm.declared_by_doc_uid].title if tm.declared_by_doc_uid in docs_by_uid else tm.declared_by_doc_uid,
+                "declared_by_doc_uid": tm.src_doc_uid,
+                "declared_by_title": docs_by_uid[tm.src_doc_uid].title if tm.src_doc_uid in docs_by_uid else tm.src_doc_uid,
                 "rel_type": tm.rel_type,
                 "effective_date": tm.effective_date.isoformat() if tm.effective_date is not None else None,
             }
@@ -3621,16 +3532,18 @@ async def create_lineage_tombstone(
     effective_date: date | None = None,
     abolish_matching_docs: bool = True,
 ) -> dict[str, Any]:
-    """人工登记标准替代或修订墓碑，并在需要时同步废止库内匹配旧版文档。"""
+    """人工登记标准替代或修订血缘拦截记录，并在需要时同步废止库内匹配旧版文档。"""
     cleaned_key = target_std_key.strip()
-    tombstone = KbPendingLineageTombstone(
+    tombstone = KbDocReference(
         tenant_id=tenant_id,
         kb_id=kb_id,
-        target_std_key=cleaned_key,
-        target_max_year=None,
-        declared_by_doc_uid=declared_by_doc_uid,
+        src_doc_uid=declared_by_doc_uid,
         rel_type=rel_type,
+        dst_doc_uid=None,
+        dst_std_key=cleaned_key,
+        target_max_year=None,
         effective_date=effective_date,
+        ref_status=DocReferenceStatus.ACTIVE.value,
     )
     db.add(tombstone)
 
@@ -3664,6 +3577,7 @@ async def create_lineage_tombstone(
                         rel_type=DocRelationType.SUPERSEDES.value,
                         dst_doc_uid=doc.doc_uid,
                         dst_std_key=cleaned_key,
+                        effective_date=effective_date,
                         ref_status=DocReferenceStatus.ACTIVE.value,
                     ),
                 )
@@ -3672,8 +3586,8 @@ async def create_lineage_tombstone(
     await db.refresh(tombstone)
     return {
         "id": int(tombstone.id),
-        "target_std_key": tombstone.target_std_key,
-        "declared_by_doc_uid": tombstone.declared_by_doc_uid,
+        "target_std_key": str(tombstone.dst_std_key or ""),
+        "declared_by_doc_uid": tombstone.src_doc_uid,
         "rel_type": tombstone.rel_type,
         "effective_date": tombstone.effective_date.isoformat() if tombstone.effective_date else None,
         "abolished_doc_uids": abolished_uids,
@@ -3687,13 +3601,13 @@ async def delete_lineage_tombstone(
     kb_id: str,
     tombstone_id: int,
 ) -> dict[str, Any]:
-    """删除指定的待决废止拦截墓碑记录。"""
+    """删除指定的替代或修订血缘拦截记录。"""
     row = (
         await db.execute(
-            select(KbPendingLineageTombstone).where(
-                KbPendingLineageTombstone.id == tombstone_id,
-                KbPendingLineageTombstone.tenant_id == tenant_id,
-                KbPendingLineageTombstone.kb_id == kb_id,
+            select(KbDocReference).where(
+                KbDocReference.id == tombstone_id,
+                KbDocReference.tenant_id == tenant_id,
+                KbDocReference.kb_id == kb_id,
             ),
         )
     ).scalar_one_or_none()
