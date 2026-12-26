@@ -285,11 +285,11 @@ def test_mcp_jsonrpc_protocol_lifecycle_and_error_codes(isolated_db: Path, endpo
         ping_body = _rpc_call(client, path=endpoint, headers=hdrs, method="ping", req_id=2)
         assert ping_body == {"jsonrpc": "2.0", "id": 2, "result": {}}
 
-        # 4. tools/list -> 精确返回 4 个工具与合法 JSON Schema
+        # 4. tools/list -> 精确返回 5 个工具与合法 JSON Schema
         tools_body = _rpc_call(client, path=endpoint, headers=hdrs, method="tools/list", req_id=3)
         tools = tools_body["result"]["tools"]
         tool_names = [tool["name"] for tool in tools]
-        assert tool_names == ["kb_search", "kb_inspect_doc", "kb_read", "kb_query_table"]
+        assert tool_names == ["kb_search", "kb_inspect_doc", "kb_read", "kb_query_table", "kb_list_kbs"]
         for tool in tools:
             assert isinstance(tool["description"], str)
             assert tool["description"]
@@ -1723,3 +1723,134 @@ def test_mcp_kb_query_table_order_by_string_shorthand(isolated_db: Path) -> None
         )["result"]
         assert asc_res["isError"] is False
         assert [row["amount"] for row in asc_res["structuredContent"]["rows"]] == [10, 20, 30]
+
+
+def test_mcp_url_kb_id_binding_and_kb_list_kbs(isolated_db: Path) -> None:
+    """验证 /mcp?kb_id=<target> 与 /mcp?kb_id=* 的目标库绑定、kb_list_kbs 发现及鉴权越界拦截。"""
+    del isolated_db
+    tenant_id = "tenant-mcp-bind"
+    _seed_document_fixture(
+        tenant_id=tenant_id,
+        kb_id="kb-alpha",
+        title="Alpha 制度规范",
+        total_tokens=200,
+        tree_nodes=[],
+        chunks_spec=[
+            {
+                "node_id": "a1",
+                "heading_path": ["Alpha 制度规范", "第1条"],
+                "content": "ALPHA_UNIQUE_RULE 核心权限每月复核一次。",
+                "page_no": 1,
+                "token_count": 40,
+            },
+        ],
+    )
+    _seed_document_fixture(
+        tenant_id=tenant_id,
+        kb_id="kb-beta",
+        title="Beta 运维手册",
+        total_tokens=200,
+        tree_nodes=[],
+        chunks_spec=[
+            {
+                "node_id": "b1",
+                "heading_path": ["Beta 运维手册", "第1条"],
+                "content": "BETA_UNIQUE_RULE 应急切换必须在 5 分钟内完成。",
+                "page_no": 1,
+                "token_count": 40,
+            },
+        ],
+    )
+
+    app = create_app(_make_settings())
+    tenant_hdrs = {
+        "X-Tenant-ID": tenant_id,
+        "Accept": "application/json, text/event-stream",
+    }
+
+    with TestClient(app) as client:
+        # 1. URL ?kb_id=kb-beta 锁定单库（不传 X-KB-ID Header）
+        list_beta = _rpc_call(
+            client,
+            path="/mcp?kb_id=kb-beta",
+            headers=tenant_hdrs,
+            method="tools/call",
+            params={"name": "kb_list_kbs", "arguments": {}},
+            req_id=201,
+        )["result"]
+        assert list_beta["isError"] is False
+        assert list_beta["structuredContent"]["default_kb_id"] == "kb-beta"
+        assert [k["kb_id"] for k in list_beta["structuredContent"]["knowledge_bases"]] == ["kb-beta"]
+
+        search_beta = _rpc_call(
+            client,
+            path="/mcp?kb_id=kb-beta",
+            headers=tenant_hdrs,
+            method="tools/call",
+            params={"name": "kb_search", "arguments": {"query": "BETA_UNIQUE_RULE"}},
+            req_id=202,
+        )["result"]
+        assert search_beta["isError"] is False
+        assert any(h["kb_id"] == "kb-beta" for h in search_beta["structuredContent"]["hits"])
+
+        # 2. URL ?kb_id=* 授权全部知识库，kb_list_kbs 返回两个库，kb_search 自动跨库检索
+        list_all = _rpc_call(
+            client,
+            path="/mcp?kb_id=*",
+            headers=tenant_hdrs,
+            method="tools/call",
+            params={"name": "kb_list_kbs", "arguments": {}},
+            req_id=203,
+        )["result"]
+        assert list_all["isError"] is False
+        assert list_all["structuredContent"]["scope_mode"] == "all_authorized"
+        all_kb_ids = {k["kb_id"] for k in list_all["structuredContent"]["knowledge_bases"]}
+        assert {"kb-alpha", "kb-beta"}.issubset(all_kb_ids)
+
+        search_all = _rpc_call(
+            client,
+            path="/mcp?kb_id=*",
+            headers=tenant_hdrs,
+            method="tools/call",
+            params={"name": "kb_search", "arguments": {"query": "ALPHA_UNIQUE_RULE"}},
+            req_id=204,
+        )["result"]
+        assert search_all["isError"] is False
+        assert any(h["kb_id"] == "kb-alpha" for h in search_all["structuredContent"]["hits"])
+
+    # 3. SERVICE_TOKEN 鉴权模式下，URL ?kb_id= 越界必须返回 403
+    creds = json.dumps(
+        {
+            "svc-bind-token": {
+                "tenant_id": tenant_id,
+                "authorized_kb_ids": ["kb-alpha"],
+                "allow_historical": False,
+            },
+        },
+    )
+    secured_app = create_app(
+        _make_settings(
+            AUTH_MODE=AuthMode.SERVICE_TOKEN,
+            AUTH_SERVICE_CREDENTIALS_JSON=creds,
+        ),
+    )
+    with TestClient(secured_app) as client:
+        forbidden = client.post(
+            "/mcp?kb_id=kb-beta",
+            headers={"Authorization": "Bearer svc-bind-token"},
+            json={"jsonrpc": "2.0", "id": 205, "method": "tools/list"},
+        )
+        assert forbidden.status_code == 403
+
+        allowed = client.post(
+            "/mcp?kb_id=kb-alpha",
+            headers={"Authorization": "Bearer svc-bind-token"},
+            json={
+                "jsonrpc": "2.0",
+                "id": 206,
+                "method": "tools/call",
+                "params": {"name": "kb_list_kbs", "arguments": {}},
+            },
+        )
+        assert allowed.status_code == 200
+        assert [k["kb_id"] for k in allowed.json()["result"]["structuredContent"]["knowledge_bases"]] == ["kb-alpha"]

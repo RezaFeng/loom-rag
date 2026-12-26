@@ -78,6 +78,18 @@ class McpToolCallParams(BaseModel):
     arguments: dict[str, Any] = Field(default_factory=dict, description="工具入参字典")
 
 
+class McpListKbsArgs(BaseModel):
+    """``kb_list_kbs`` 工具入参契约。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    keyword: str | None = Field(
+        default=None,
+        max_length=128,
+        description="可选知识库名称或标识过滤关键词",
+    )
+
+
 class McpSearchArgs(BaseModel):
     """``kb_search`` 工具入参契约（服务端强制硬卡 ``max_tokens <= 3500`` 与 ``top_k <= 10``）。"""
 
@@ -454,6 +466,26 @@ def get_mcp_tool_descriptors() -> list[dict[str, Any]]:
                 "additionalProperties": False,
             },
         },
+        {
+            "name": "kb_list_kbs",
+            "description": (
+                "List authorized knowledge bases available to this MCP connection, including kb_id, name, "
+                "document/chunk/table counts, active_release_code, and is_default. "
+                "Use this when multiple knowledge bases are exposed so you can select target kb_id / kb_ids "
+                "for kb_search, kb_inspect_doc, kb_read, or kb_query_table."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "keyword": {
+                        "type": "string",
+                        "maxLength": 128,
+                        "description": "Optional keyword to filter knowledge bases by kb_id or name.",
+                    },
+                },
+                "additionalProperties": False,
+            },
+        },
     ]
 
 
@@ -477,6 +509,7 @@ __all__ = [
     "JsonRpcErrorObject",
     "JsonRpcRequest",
     "McpInspectDocArgs",
+    "McpListKbsArgs",
     "McpQueryTableArgs",
     "McpReadArgs",
     "McpSearchArgs",

@@ -22,7 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import BaseConfig, get_config
 from app.core.custom_exception import CustomException
-from app.core.enums import ContentLayer, DocReferenceStatus, DocRelationType, DocumentLifecycleStatus
+from app.core.enums import AuthMode, ContentLayer, DocReferenceStatus, DocRelationType, DocumentLifecycleStatus
 from app.documents.table_store import normalize_order_by_spec
 from app.documents.tagging import estimate_token_count
 from app.integrations.mcp_server import (
@@ -54,12 +54,14 @@ from app.schemas.mcp import (
     MCP_SERVER_VERSION,
     JsonRpcRequest,
     McpInspectDocArgs,
+    McpListKbsArgs,
     McpQueryTableArgs,
     McpReadArgs,
     McpSearchArgs,
     McpToolCallParams,
     get_mcp_tool_descriptors,
 )
+from app.services.release_service import list_knowledge_bases
 from app.services.retrieval_service import execute_retrieval
 
 _SINGLE_TOKEN_PATTERN = re.compile(r"[\u4e00-\u9fff]|[A-Za-z0-9_./-]+|[^\s\w]")
@@ -275,7 +277,7 @@ def decode_and_verify_read_cursor(
     if expected_kb_id is not None:
         if cursor_kb_id != expected_kb_id:
             raise McpInvalidParamsError("翻页游标与当前租户或知识库隔离范围不匹配", error_code="CURSOR_SCOPE_MISMATCH")
-    elif authorized_kb_ids is not None and cursor_kb_id not in authorized_kb_ids:
+    elif authorized_kb_ids is not None and "*" not in authorized_kb_ids and cursor_kb_id not in authorized_kb_ids:
         raise McpInvalidParamsError("翻页游标与当前租户或知识库隔离范围不匹配", error_code="CURSOR_SCOPE_MISMATCH")
 
     if expected_doc_uid is not None and payload["doc_uid"] != expected_doc_uid:
@@ -287,6 +289,57 @@ def decode_and_verify_read_cursor(
     return payload
 
 
+def resolve_mcp_request_kb_scope(
+    *,
+    default_kb_id: str,
+    authorized_kb_ids: frozenset[str],
+    auth_mode: AuthMode,
+    has_explicit_authorized_header: bool,
+    query_kb_id: str | None = None,
+    query_kb_ids: str | None = None,
+) -> tuple[str, frozenset[str]]:
+    """解析 MCP URL 查询参数（?kb_id= / ?kb_ids=）并在严格鉴权边界内收窄或绑定目标知识库。"""
+    raw_items: list[str] = []
+    if query_kb_ids is not None and query_kb_ids.strip():
+        raw_items = [item.strip() for item in query_kb_ids.split(",") if item.strip()]
+    elif query_kb_id is not None and query_kb_id.strip():
+        raw_items = [query_kb_id.strip()]
+
+    if not raw_items:
+        return (default_kb_id, authorized_kb_ids)
+
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        if item != "*" and len(item) > 64:
+            raise CustomException(
+                status_code=400,
+                detail="租户标识或知识库标识长度超过 64 字符限制",
+                custom_code=40002,
+            )
+        if item not in seen:
+            seen.add(item)
+            deduped.append(item)
+
+    allow_dev_expand = auth_mode == AuthMode.DEV_PASSTHROUGH and not has_explicit_authorized_header
+
+    if "*" in deduped:
+        if allow_dev_expand:
+            return (default_kb_id, frozenset({"*"}))
+        return (default_kb_id, authorized_kb_ids)
+
+    if not allow_dev_expand:
+        for target in deduped:
+            if "*" not in authorized_kb_ids and target not in authorized_kb_ids:
+                raise CustomException(
+                    status_code=403,
+                    detail="当前请求未获目标知识库访问授权",
+                    custom_code=40301,
+                )
+
+    return (deduped[0], frozenset(deduped))
+
+
 def _resolve_target_kb_id(
     *,
     requested_kb_id: str | None,
@@ -295,7 +348,7 @@ def _resolve_target_kb_id(
 ) -> str:
     """校验并返回单个目标知识库标识，越权访问时抛出 403 业务异常。"""
     target = (requested_kb_id or default_kb_id).strip()
-    if not target or target not in authorized_kb_ids:
+    if not target or ("*" not in authorized_kb_ids and target not in authorized_kb_ids):
         raise CustomException(
             status_code=403,
             detail="当前请求未获目标知识库访问授权",
@@ -320,7 +373,7 @@ def _resolve_target_kb_ids(
         cleaned = str(raw_kb).strip()
         if not cleaned:
             continue
-        if cleaned not in authorized_kb_ids:
+        if "*" not in authorized_kb_ids and cleaned not in authorized_kb_ids:
             raise CustomException(
                 status_code=403,
                 detail=f"当前请求未获目标知识库访问授权: kb_id={cleaned}",
@@ -793,11 +846,20 @@ async def execute_mcp_search(
     settings: BaseConfig | None = None,
 ) -> dict[str, Any]:
     """执行 MCP ``kb_search`` 工具：委托 ``execute_retrieval`` 并强制硬卡 ``<= 3500`` Token 预算。"""
-    target_kb_ids = _resolve_target_kb_ids(
-        requested_kb_ids=args.kb_ids,
-        default_kb_id=default_kb_id,
-        authorized_kb_ids=authorized_kb_ids,
-    )
+    if not args.kb_ids and "*" in authorized_kb_ids:
+        discovered_kbs = await list_knowledge_bases(
+            db,
+            tenant_id=tenant_id,
+            authorized_kb_ids=authorized_kb_ids,
+        )
+        discovered_ids = [str(item["kb_id"]) for item in discovered_kbs if item.get("kb_id")]
+        target_kb_ids = discovered_ids or [default_kb_id]
+    else:
+        target_kb_ids = _resolve_target_kb_ids(
+            requested_kb_ids=args.kb_ids,
+            default_kb_id=default_kb_id,
+            authorized_kb_ids=authorized_kb_ids,
+        )
     effective_top_k = min(max(1, int(args.top_k)), KB_SEARCH_MAX_TOP_K)
     effective_max_tokens = min(max(1, int(args.max_tokens)), KB_SEARCH_MAX_TOKENS_CAP)
 
@@ -1660,6 +1722,19 @@ def _render_tool_text(tool_name: str, payload: dict[str, Any]) -> str:
             sections.append(body)
         return "\n\n".join(sections) if sections else "当前范围无可读取正文。"
 
+    if tool_name == "kb_list_kbs":
+        items = payload.get("knowledge_bases") or []
+        if not items:
+            return "当前连接下暂无已授权知识库。"
+        lines = [f"共 {len(items)} 个已授权知识库（默认库：{payload.get('default_kb_id')}）："]
+        for item in items:
+            mark = " [默认]" if item.get("is_default") else ""
+            lines.append(
+                f"- {item.get('kb_id')}（{item.get('name')}）{mark}：{item.get('doc_count', 0)} 文档 / "
+                f"{item.get('chunk_count', 0)} 切片 / {item.get('table_count', 0)} 表格",
+            )
+        return "\n".join(lines)
+
     return json.dumps(payload, ensure_ascii=False)
 
 
@@ -1693,6 +1768,50 @@ def build_jsonrpc_error(
     }
 
 
+async def execute_mcp_list_kbs(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    default_kb_id: str,
+    authorized_kb_ids: frozenset[str],
+    args: McpListKbsArgs,
+) -> dict[str, Any]:
+    """执行 MCP ``kb_list_kbs`` 工具：列出当前连接授权范围内的知识库列表与摘要统计。"""
+    rows = await list_knowledge_bases(
+        db,
+        tenant_id=tenant_id,
+        authorized_kb_ids=authorized_kb_ids,
+    )
+    kw = (args.keyword or "").strip().lower()
+    items: list[dict[str, Any]] = []
+    for row in rows:
+        kid = str(row.get("kb_id") or "")
+        name = str(row.get("name") or kid)
+        template_name = str(row.get("template_name") or "")
+        if kw and kw not in kid.lower() and kw not in name.lower() and kw not in template_name.lower():
+            continue
+        items.append(
+            {
+                "kb_id": kid,
+                "name": name,
+                "template_name": template_name,
+                "doc_count": int(row.get("doc_count") or 0),
+                "chunk_count": int(row.get("chunk_count") or 0),
+                "table_count": int(row.get("table_count") or 0),
+                "active_release_code": str(row.get("active_release_code") or ""),
+                "status": str(row.get("status") or "normal"),
+                "is_default": kid == default_kb_id,
+            },
+        )
+    scope_mode = "all_authorized" if ("*" in authorized_kb_ids or len(authorized_kb_ids) > 1) else "single_kb"
+    return {
+        "default_kb_id": default_kb_id,
+        "scope_mode": scope_mode,
+        "total": len(items),
+        "knowledge_bases": items,
+    }
+
+
 async def execute_mcp_tool_call(
     db: AsyncSession,
     *,
@@ -1707,7 +1826,16 @@ async def execute_mcp_tool_call(
     model_gateway: ModelGatewayClient | None = None,
     settings: BaseConfig | None = None,
 ) -> dict[str, Any]:
-    """按工具名称校验入参并分发执行四大防爆 MCP 核心工具。"""
+    """按工具名称校验入参并分发执行防爆 MCP 核心工具。"""
+    if tool_name == "kb_list_kbs":
+        parsed_list = McpListKbsArgs.model_validate(arguments)
+        return await execute_mcp_list_kbs(
+            db,
+            tenant_id=tenant_id,
+            default_kb_id=kb_id,
+            authorized_kb_ids=authorized_kb_ids,
+            args=parsed_list,
+        )
     if tool_name == "kb_search":
         parsed_search = McpSearchArgs.model_validate(arguments)
         return await execute_mcp_search(
@@ -2025,9 +2153,11 @@ __all__ = [
     "dispatch_mcp_jsonrpc",
     "encode_read_cursor",
     "execute_mcp_inspect_doc",
+    "execute_mcp_list_kbs",
     "execute_mcp_query_table",
     "execute_mcp_read",
     "execute_mcp_search",
     "execute_mcp_tool_call",
     "handle_mcp_http_request",
+    "resolve_mcp_request_kb_scope",
 ]
