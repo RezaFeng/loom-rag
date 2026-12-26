@@ -108,6 +108,7 @@ class RustFSClient:
             raw_path = BASE_DIR / raw_path
         self.local_root = raw_path.resolve()
         self._client = client
+        self._probe_client: Any | None = None
         self._sync_runner = sync_runner
 
     @classmethod
@@ -513,9 +514,36 @@ class RustFSClient:
                 logger.warning(f"本地对象存储目录不可用: {exc}")
                 return False
 
+        def _get_probe_client() -> Any:
+            """延迟初始化低超时、零重试的健康探测专用 boto3 S3 客户端。"""
+            if self._client is not None:
+                return self._client
+            if self._probe_client is None:
+                import boto3
+                from botocore.config import Config
+
+                probe_config = Config(
+                    max_pool_connections=4,
+                    connect_timeout=min(self.connect_timeout, 1.5),
+                    read_timeout=min(self.read_timeout, 1.5),
+                    retries={
+                        "max_attempts": 1,
+                        "mode": "standard",
+                    },
+                )
+                self._probe_client = boto3.client(
+                    "s3",
+                    endpoint_url=self.endpoint_url,
+                    aws_access_key_id=self.access_key or None,
+                    aws_secret_access_key=self.secret_key or None,
+                    region_name=self.region,
+                    config=probe_config,
+                )
+            return self._probe_client
+
         def _ping() -> bool:
-            """在同步线程中执行 S3 list_buckets 连通性探测。"""
-            client = self._get_client()
+            """在同步线程中执行低超时 S3 list_buckets 连通性探测。"""
+            client = _get_probe_client()
             client.list_buckets()
             return True
 
@@ -527,10 +555,14 @@ class RustFSClient:
 
     async def close(self) -> None:
         """关闭底层 boto3 客户端并释放连接池。"""
-        if self._client is None:
-            return
-        client = self._client
-        self._client = None
-        close_method = getattr(client, "close", None)
-        if callable(close_method):
-            await self._run_sync(close_method)
+        clients_to_close = []
+        if self._client is not None:
+            clients_to_close.append(self._client)
+            self._client = None
+        if self._probe_client is not None:
+            clients_to_close.append(self._probe_client)
+            self._probe_client = None
+        for client in clients_to_close:
+            close_method = getattr(client, "close", None)
+            if callable(close_method):
+                await self._run_sync(close_method)

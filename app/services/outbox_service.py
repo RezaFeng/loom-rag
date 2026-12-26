@@ -1038,16 +1038,24 @@ async def dispatch_single_outbox_event(
 
     try:
         if event.event_type == OutboxEventType.UPSERT_INDEX.value:
+            ev_tenant_id = str(event.tenant_id)
+            ev_kb_id = str(event.kb_id)
+            ev_doc_uid = str(event.doc_uid)
+            ev_build_uid = event.build_uid
+            ev_type = str(event.event_type)
             stmt = select(KbDocChunk).where(
-                KbDocChunk.tenant_id == event.tenant_id,
-                KbDocChunk.kb_id == event.kb_id,
-                KbDocChunk.doc_uid == event.doc_uid,
+                KbDocChunk.tenant_id == ev_tenant_id,
+                KbDocChunk.kb_id == ev_kb_id,
+                KbDocChunk.doc_uid == ev_doc_uid,
             )
-            if event.build_uid is not None:
-                stmt = stmt.where(KbDocChunk.build_uid == event.build_uid)
+            if ev_build_uid is not None:
+                stmt = stmt.where(KbDocChunk.build_uid == ev_build_uid)
             stmt = stmt.order_by(KbDocChunk.chunk_index.asc())
             chunk_rows = list((await session.execute(stmt)).scalars().all())
             all_chunks = [chunk_record_from_orm(row) for row in chunk_rows]
+            # 结束只读查询事务，禁止在外部模型/OpenSearch/RustFS 网络 I/O 期间持有 idle in transaction 连接。
+            if session.in_transaction():
+                await session.commit()
 
             raw_retryable_ids = payload.get("retryable_chunk_ids")
             if isinstance(raw_retryable_ids, list) and raw_retryable_ids:
@@ -1112,8 +1120,8 @@ async def dispatch_single_outbox_event(
                 try:
                     await ensure_chunk_index(
                         gateway,
-                        tenant_id=event.tenant_id,
-                        kb_id=event.kb_id,
+                        tenant_id=ev_tenant_id,
+                        kb_id=ev_kb_id,
                         dimension=resolved_dim,
                     )
                     raw_bulk = await gateway.bulk_write(bulk_body)
@@ -1129,7 +1137,7 @@ async def dispatch_single_outbox_event(
                     is_dead = retry_count >= max_retries
                     return {
                         "event_id": event_id,
-                        "event_type": event.event_type,
+                        "event_type": ev_type,
                         "acked": False,
                         "dead_lettered": is_dead,
                         "status": OUTBOX_STATUS_FAILED if is_dead else OUTBOX_STATUS_RETRYING,
@@ -1162,7 +1170,7 @@ async def dispatch_single_outbox_event(
                     is_dead = only_permanent or retry_count >= max_retries
                     return {
                         "event_id": event_id,
-                        "event_type": event.event_type,
+                        "event_type": ev_type,
                         "acked": False,
                         "dead_lettered": is_dead,
                         "status": OUTBOX_STATUS_FAILED if is_dead else OUTBOX_STATUS_RETRYING,
@@ -1186,7 +1194,7 @@ async def dispatch_single_outbox_event(
                 )
                 return {
                     "event_id": event_id,
-                    "event_type": event.event_type,
+                    "event_type": ev_type,
                     "acked": False,
                     "dead_lettered": True,
                     "status": OUTBOX_STATUS_FAILED,
@@ -1196,20 +1204,23 @@ async def dispatch_single_outbox_event(
                 }
 
             # 仅在外部检索引擎全部写入成功后切换内存索引并提升文档生效版本。
-            if all_chunks and event.build_uid is not None and explicit_embedding_model and active_model_gateway is not None:
+            if all_chunks and ev_build_uid is not None and explicit_embedding_model and active_model_gateway is not None:
                 storage = RustFSClient.from_settings(cfg)
-                all_chunks = await persist_build_dense_vectors(
-                    all_chunks,
-                    build_uid=event.build_uid,
-                    model_gateway=active_model_gateway,
-                    storage=storage,
-                    embedding_model=explicit_embedding_model,
-                    dimensions=embedding_dim,
-                    precomputed_vectors=computed_dense_vectors,
-                )
-            store.delete_document_builds(event.tenant_id, event.kb_id, event.doc_uid)
-            if all_chunks and event.build_uid is not None:
-                store.upsert_build(event.tenant_id, event.kb_id, event.doc_uid, event.build_uid, all_chunks)
+                try:
+                    all_chunks = await persist_build_dense_vectors(
+                        all_chunks,
+                        build_uid=ev_build_uid,
+                        model_gateway=active_model_gateway,
+                        storage=storage,
+                        embedding_model=explicit_embedding_model,
+                        dimensions=embedding_dim,
+                        precomputed_vectors=computed_dense_vectors,
+                    )
+                finally:
+                    await storage.close()
+            store.delete_document_builds(ev_tenant_id, ev_kb_id, ev_doc_uid)
+            if all_chunks and ev_build_uid is not None:
+                store.upsert_build(ev_tenant_id, ev_kb_id, ev_doc_uid, ev_build_uid, all_chunks)
 
             done_mask = await ack_outbox_target(
                 session,
@@ -1218,26 +1229,34 @@ async def dispatch_single_outbox_event(
             )
             return {
                 "event_id": event_id,
-                "event_type": event.event_type,
+                "event_type": ev_type,
                 "acked": True,
                 "done_mask": done_mask,
                 "chunk_count": len(all_chunks),
             }
 
         if event.event_type == OutboxEventType.DELETE_VERSION.value:
+            ev_tenant_id = str(event.tenant_id)
+            ev_kb_id = str(event.kb_id)
+            ev_doc_uid = str(event.doc_uid)
+            ev_build_uid = event.build_uid
+            ev_type = str(event.event_type)
             raw_retryable_del_ids = payload.get("retryable_chunk_ids")
             if gateway is not None:
                 if isinstance(raw_retryable_del_ids, list) and raw_retryable_del_ids:
                     chunk_uids = [str(uid) for uid in raw_retryable_del_ids]
                 else:
                     del_stmt = select(KbDocChunk.chunk_uid).where(
-                        KbDocChunk.tenant_id == event.tenant_id,
-                        KbDocChunk.kb_id == event.kb_id,
-                        KbDocChunk.doc_uid == event.doc_uid,
+                        KbDocChunk.tenant_id == ev_tenant_id,
+                        KbDocChunk.kb_id == ev_kb_id,
+                        KbDocChunk.doc_uid == ev_doc_uid,
                     )
-                    if event.build_uid is not None:
-                        del_stmt = del_stmt.where(KbDocChunk.build_uid == event.build_uid)
+                    if ev_build_uid is not None:
+                        del_stmt = del_stmt.where(KbDocChunk.build_uid == ev_build_uid)
                     chunk_uids = [str(uid) for uid in (await session.execute(del_stmt)).scalars().all()]
+                # 结束只读查询事务，避免 OpenSearch 删除期间持有 idle in transaction 连接。
+                if session.in_transaction():
+                    await session.commit()
 
                 if chunk_uids:
                     delete_body: list[dict[str, Any]] = [
@@ -1263,7 +1282,7 @@ async def dispatch_single_outbox_event(
                         is_dead = retry_count >= max_retries
                         return {
                             "event_id": event_id,
-                            "event_type": event.event_type,
+                            "event_type": ev_type,
                             "acked": False,
                             "dead_lettered": is_dead,
                             "status": OUTBOX_STATUS_FAILED if is_dead else OUTBOX_STATUS_RETRYING,
@@ -1300,7 +1319,7 @@ async def dispatch_single_outbox_event(
                         is_dead = only_permanent or retry_count >= max_retries
                         return {
                             "event_id": event_id,
-                            "event_type": event.event_type,
+                            "event_type": ev_type,
                             "acked": False,
                             "dead_lettered": is_dead,
                             "status": OUTBOX_STATUS_FAILED if is_dead else OUTBOX_STATUS_RETRYING,
@@ -1314,18 +1333,18 @@ async def dispatch_single_outbox_event(
                 active_build = (
                     await session.execute(
                         select(KbDocument.active_build_uid).where(
-                            KbDocument.tenant_id == event.tenant_id,
-                            KbDocument.kb_id == event.kb_id,
-                            KbDocument.doc_uid == event.doc_uid,
+                            KbDocument.tenant_id == ev_tenant_id,
+                            KbDocument.kb_id == ev_kb_id,
+                            KbDocument.doc_uid == ev_doc_uid,
                         ),
                     )
                 ).scalar_one_or_none()
-                if active_build and active_build != event.build_uid:
+                if active_build and active_build != ev_build_uid:
                     keep_build_uid = str(active_build)
             store.delete_document_builds(
-                event.tenant_id,
-                event.kb_id,
-                event.doc_uid,
+                ev_tenant_id,
+                ev_kb_id,
+                ev_doc_uid,
                 keep_build_uid=str(keep_build_uid) if keep_build_uid else None,
             )
 
@@ -1336,7 +1355,7 @@ async def dispatch_single_outbox_event(
             )
             return {
                 "event_id": event_id,
-                "event_type": event.event_type,
+                "event_type": ev_type,
                 "acked": True,
                 "done_mask": done_mask,
             }

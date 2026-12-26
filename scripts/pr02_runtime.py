@@ -469,7 +469,8 @@ def _poll_ingest_run(
                 if run_status in RUN_SUCCESS_STATUSES:
                     return data
                 if run_status in RUN_FAILURE_STATUSES:
-                    raise RuntimeError(f"入库执行失败: run_uid={run_uid}, run_status={run_status}, error={data.get('error_message')}")
+                    err_detail = data.get("error_detail") or data.get("error_code") or data.get("error_message")
+                    raise RuntimeError(f"入库执行失败: run_uid={run_uid}, run_status={run_status}, error={err_detail}")
         time.sleep(0.5)
     raise TimeoutError(f"等待入库执行超时 ({timeout_seconds}s): run_uid={run_uid}, last={last_payload}")
 
@@ -1064,7 +1065,6 @@ def _discover_chromium_binary(explicit_bin: str = "") -> str:
         candidates.append(Path(env_bin))
 
     cache_roots = [
-        Path("/home/reza/.cache/ms-playwright"),
         Path.home() / ".cache" / "ms-playwright",
     ]
     seen_roots: set[Path] = set()

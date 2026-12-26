@@ -13,6 +13,7 @@ from typing import Any
 from celery.app.task import Task as CeleryTask
 from kombu.exceptions import OperationalError
 from loguru import logger
+from redis.exceptions import RedisError
 from sqlalchemy import select
 
 from app.core.config import BaseConfig, get_config
@@ -166,6 +167,7 @@ async def execute_ingest_job(
                 "retry_after_seconds": retry_after,
             }
 
+    owns_storage = storage_client is None
     storage = storage_client if storage_client is not None else RustFSClient.from_settings(cfg)
     try:
         async with db_session.AsyncSessionLocal() as db:
@@ -210,6 +212,9 @@ async def execute_ingest_job(
             run_uid=run_uid,
         )
         raise
+    finally:
+        if owns_storage:
+            await storage.close()
 
 
 @celery_app.task(
@@ -425,7 +430,7 @@ async def dispatch_ingest_task(
             headers=trace_headers,
             retry=False,
         )
-    except OperationalError as exc:
+    except (OperationalError, RedisError, OSError, TimeoutError) as exc:
         raise ConnectionError("Celery Broker 投递失败") from exc
     return str(result.id)
 
@@ -435,15 +440,18 @@ async def reconcile_stale_documents_async(
     poison_threshold: int = 4,
 ) -> dict[str, Any]:
     """异步执行陈旧心跳文档巡检、毒丸隔离并对全部重入队文档重新派发入库任务。"""
+    dispatched_tasks: list[dict[str, str]] = []
+    failed_dispatches: list[dict[str, str]] = []
+    skipped_missing_run_uids: list[str] = []
+    pending_dispatches: list[tuple[ReconciledDocumentRef, str]] = []
+
     async with db_session.AsyncSessionLocal() as db:
         reconciled = await reconcile_stale_documents(
             db,
             stale_timeout_seconds=stale_timeout_seconds,
             poison_threshold=poison_threshold,
+            commit=False,
         )
-        dispatched_tasks: list[dict[str, str]] = []
-        skipped_missing_run_uids: list[str] = []
-        pending_dispatches: list[tuple[ReconciledDocumentRef, str]] = []
 
         for ref in reconciled.requeued_documents:
             latest_run = (
@@ -465,28 +473,44 @@ async def reconcile_stale_documents_async(
                 skipped_missing_run_uids.append(ref.doc_uid)
                 continue
 
-            if latest_run.run_status == IngestRunStatus.RUNNING.value:
+            # 在同一 PG 事务与咨询锁内校验旧运行代际，避免误覆写新认领的 RUNNING 任务。
+            if latest_run.run_status == IngestRunStatus.RUNNING.value and int(latest_run.run_epoch or 0) <= ref.processing_epoch:
                 latest_run.run_status = IngestRunStatus.PENDING.value
                 latest_run.current_stage = "queued"
             if latest_run.run_status == IngestRunStatus.PENDING.value:
                 pending_dispatches.append((ref, latest_run.run_uid))
 
-        # 消费者必须能够在独立会话中看到已重置的状态。
+        # 消费者必须能够在独立会话中看到已重置的状态；同时释放事务级咨询锁后再做 Broker 网络派发。
         await db.commit()
-        for ref, run_uid in pending_dispatches:
+
+    for ref, run_uid in pending_dispatches:
+        try:
             task_id = await dispatch_ingest_task(tenant_id=ref.tenant_id, kb_id=ref.kb_id, doc_uid=ref.doc_uid, run_uid=run_uid, is_bulk=True)
             dispatched_tasks.append({"doc_uid": ref.doc_uid, "run_uid": run_uid, "task_id": task_id})
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                f"自愈重入队任务派发失败，留待下一轮巡检重试: tenant_id={ref.tenant_id}, kb_id={ref.kb_id}, "
+                f"doc_uid={ref.doc_uid}, run_uid={run_uid}, err={exc}",
+            )
+            failed_dispatches.append(
+                {
+                    "doc_uid": ref.doc_uid,
+                    "run_uid": run_uid,
+                    "error": str(exc),
+                },
+            )
 
-        return {
-            "reconciled_count": len(reconciled),
-            "doc_uids": list(reconciled),
-            "requeued_count": len(reconciled.requeued_documents),
-            "requeued_doc_uids": list(reconciled.requeued_doc_uids),
-            "poisoned_count": len(reconciled.poisoned_documents),
-            "poisoned_doc_uids": list(reconciled.poisoned_doc_uids),
-            "dispatched_tasks": dispatched_tasks,
-            "skipped_missing_run_uids": skipped_missing_run_uids,
-        }
+    return {
+        "reconciled_count": len(reconciled),
+        "doc_uids": list(reconciled),
+        "requeued_count": len(reconciled.requeued_documents),
+        "requeued_doc_uids": list(reconciled.requeued_doc_uids),
+        "poisoned_count": len(reconciled.poisoned_documents),
+        "poisoned_doc_uids": list(reconciled.poisoned_doc_uids),
+        "dispatched_tasks": dispatched_tasks,
+        "failed_dispatches": failed_dispatches,
+        "skipped_missing_run_uids": skipped_missing_run_uids,
+    }
 
 
 @celery_app.task(

@@ -1202,6 +1202,7 @@ async def execute_retrieval(
             hierarchy_ref_walk_callback=_hierarchy_ref_walk_callback,
             local_hydration_callback=_local_hydration_callback,
             active_policies=active_policies,
+            strict_integration=bool(getattr(cfg, "KB_STRICT_INTEGRATION", False)),
         )
 
         exec_context: dict[str, Any] = {

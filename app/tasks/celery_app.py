@@ -154,6 +154,12 @@ def create_celery_app() -> Celery:
             for task_name, queue_name in EXPECTED_TASK_ROUTES.items()
         },
         broker_connection_retry_on_startup=True,
+        broker_connection_timeout=3.0,
+        broker_transport_options={
+            "socket_connect_timeout": 3.0,
+            "socket_timeout": 5.0,
+            "retry_on_timeout": False,
+        },
         task_serializer="json",
         result_serializer="json",
         accept_content=["json"],

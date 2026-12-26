@@ -691,6 +691,7 @@ def build_retrieve_handlers(
     hierarchy_ref_walk_callback: HierarchyRefWalkCallback | None = None,
     local_hydration_callback: LocalHydrationCallback | None = None,
     active_policies: Collection[str] | None = None,
+    strict_integration: bool | None = None,
 ) -> dict[str, Callable[..., Any]]:
     """构造在线检索流水线全部 16 个内置算子的可执行处理函数映射表。
 
@@ -707,6 +708,7 @@ def build_retrieve_handlers(
         hierarchy_ref_walk_callback: 父级前导块与 1-2 跳 ``CITES`` 引用图扩展异步回调。
         local_hydration_callback: OpenSearch 降级本地检索前触发的本地索引回填异步回调。
         active_policies: 当前知识库发布版本启用的策略集合；为空时读取上下文或采用企业默认策略。
+        strict_integration: 是否启用严格集成模式；为 True 时禁止静默回退本地索引，缺失或故障均返回 503/50310。
 
     Returns:
         16 个 ``op_id`` 到处理函数 ``(node_input, params, context) -> Any`` 的映射字典。
@@ -812,6 +814,12 @@ def build_retrieve_handlers(
         context["_query_plan"] = node_input
         return node_input
 
+    def _is_strict_integration() -> bool:
+        """解析是否启用严格集成模式，优先采用注入配置而非进程全局配置。"""
+        if strict_integration is not None:
+            return bool(strict_integration)
+        return bool(get_config().KB_STRICT_INTEGRATION)
+
     async def _handle_recall_bm25(
         node_input: QueryPlan,
         params: dict[str, Any],
@@ -819,14 +827,21 @@ def build_retrieve_handlers(
     ) -> list[RecallHit]:
         """执行 BM25 词法召回，并在 OpenSearch 不可用且允许回退时降级至本地索引。"""
         limit = int(params.get("limit", 60))
-        strict_integration = bool(get_config().KB_STRICT_INTEGRATION)
-        fallback_to_local = False if strict_integration else bool(params.get("fallback_to_local", True))
+        is_strict = _is_strict_integration()
+        fallback_to_local = False if is_strict else bool(params.get("fallback_to_local", True))
         tenant_id = str(context["tenant_id"])
         kb_id = str(context["kb_id"])
         tag_filters = context.get("tag_filters")
         allowed_build_uids = _normalize_allowed_build_uids(context, node_input)
 
-        if opensearch_gateway is not None:
+        if opensearch_gateway is None:
+            if is_strict:
+                raise CustomException(
+                    status_code=503,
+                    detail="严格集成模式下 OpenSearch 检索后端未配置，禁止静默回退本地索引",
+                    custom_code=50310,
+                )
+        else:
             try:
                 hits = await search_opensearch_bm25(
                     opensearch_gateway,
@@ -840,7 +855,7 @@ def build_retrieve_handlers(
                 context.setdefault("_retrieval_backend", "opensearch")
                 return hits
             except Exception as exc:
-                if strict_integration:
+                if is_strict:
                     raise CustomException(
                         status_code=503,
                         detail=f"OpenSearch 检索后端不可用: {type(exc).__name__}",
@@ -870,15 +885,22 @@ def build_retrieve_handlers(
     ) -> list[RecallHit]:
         """执行稠密/稀疏语义召回，并在 OpenSearch 不可用且允许回退时降级至本地索引。"""
         limit = int(params.get("limit", 60))
-        strict_integration = bool(get_config().KB_STRICT_INTEGRATION)
-        fallback_to_local = False if strict_integration else bool(params.get("fallback_to_local", True))
+        is_strict = _is_strict_integration()
+        fallback_to_local = False if is_strict else bool(params.get("fallback_to_local", True))
         tenant_id = str(context["tenant_id"])
         kb_id = str(context["kb_id"])
         tag_filters = context.get("tag_filters")
         allowed_build_uids = _normalize_allowed_build_uids(context, node_input)
         query_vector = _resolve_dense_vector(context, node_input)
 
-        if opensearch_gateway is not None:
+        if opensearch_gateway is None:
+            if is_strict:
+                raise CustomException(
+                    status_code=503,
+                    detail="严格集成模式下 OpenSearch 检索后端未配置，禁止静默回退本地索引",
+                    custom_code=50310,
+                )
+        else:
             try:
                 hits = await search_opensearch_dense(
                     opensearch_gateway,
@@ -893,7 +915,7 @@ def build_retrieve_handlers(
                 context.setdefault("_retrieval_backend", "opensearch")
                 return hits
             except Exception as exc:
-                if strict_integration:
+                if is_strict:
                     raise CustomException(
                         status_code=503,
                         detail=f"OpenSearch 检索后端不可用: {type(exc).__name__}",
@@ -924,8 +946,8 @@ def build_retrieve_handlers(
     ) -> list[RecallHit]:
         """执行 OpenSearch 一体化混合召回，未配置或故障时按 fallback_to_local 决定回退策略。"""
         limit = int(params.get("limit", 60))
-        strict_integration = bool(get_config().KB_STRICT_INTEGRATION)
-        fallback_to_local = False if strict_integration else bool(params.get("fallback_to_local", True))
+        is_strict = _is_strict_integration()
+        fallback_to_local = False if is_strict else bool(params.get("fallback_to_local", True))
         tenant_id = str(context["tenant_id"])
         kb_id = str(context["kb_id"])
         tag_filters = context.get("tag_filters")
@@ -947,7 +969,7 @@ def build_retrieve_handlers(
                 context.setdefault("_retrieval_backend", "opensearch")
                 return hits
             except Exception as exc:
-                if strict_integration:
+                if is_strict:
                     raise CustomException(
                         status_code=503,
                         detail=f"OpenSearch 检索后端不可用: {type(exc).__name__}",
@@ -968,6 +990,12 @@ def build_retrieve_handlers(
                     allowed_build_uids=allowed_build_uids,
                 )
 
+        if is_strict:
+            raise CustomException(
+                status_code=503,
+                detail="严格集成模式下 OpenSearch 检索后端未配置，禁止静默回退本地索引",
+                custom_code=50310,
+            )
         if not fallback_to_local:
             raise CustomException(
                 status_code=503,
@@ -993,14 +1021,21 @@ def build_retrieve_handlers(
     ) -> list[RecallHit]:
         """执行精确文号与条款号锚点召回，并在 OpenSearch 不可用且允许回退时降级至本地索引。"""
         limit = int(params.get("limit", 20))
-        strict_integration = bool(get_config().KB_STRICT_INTEGRATION)
-        fallback_to_local = False if strict_integration else bool(params.get("fallback_to_local", True))
+        is_strict = _is_strict_integration()
+        fallback_to_local = False if is_strict else bool(params.get("fallback_to_local", True))
         tenant_id = str(context["tenant_id"])
         kb_id = str(context["kb_id"])
         tag_filters = context.get("tag_filters")
         allowed_build_uids = _normalize_allowed_build_uids(context, node_input)
 
-        if opensearch_gateway is not None:
+        if opensearch_gateway is None:
+            if is_strict:
+                raise CustomException(
+                    status_code=503,
+                    detail="严格集成模式下 OpenSearch 检索后端未配置，禁止静默回退本地索引",
+                    custom_code=50310,
+                )
+        else:
             try:
                 hits = await search_opensearch_anchor(
                     opensearch_gateway,
@@ -1014,7 +1049,7 @@ def build_retrieve_handlers(
                 context.setdefault("_retrieval_backend", "opensearch")
                 return hits
             except Exception as exc:
-                if strict_integration:
+                if is_strict:
                     raise CustomException(
                         status_code=503,
                         detail=f"OpenSearch 检索后端不可用: {type(exc).__name__}",

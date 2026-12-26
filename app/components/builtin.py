@@ -105,6 +105,7 @@ def build_retrieve_handlers(
     hierarchy_ref_walk_callback: HierarchyRefWalkCallback | None = None,
     local_hydration_callback: LocalHydrationCallback | None = None,
     active_policies: Collection[str] | None = None,
+    strict_integration: bool | None = None,
 ) -> dict[str, Callable[..., Any]]:
     """构造全部内置在线检索算子（核心检索算子 + 本体检索与适用性算子）的处理函数映射表。"""
     handlers = _build_core_retrieve_handlers(
@@ -117,6 +118,7 @@ def build_retrieve_handlers(
         hierarchy_ref_walk_callback=hierarchy_ref_walk_callback,
         local_hydration_callback=local_hydration_callback,
         active_policies=active_policies,
+        strict_integration=strict_integration,
     )
     handlers.update(build_ontology_retrieve_handlers())
     return handlers

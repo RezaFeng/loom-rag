@@ -260,6 +260,7 @@ async def reconcile_stale_documents(
     queued_stale_timeout_seconds: int | None = None,
     poison_threshold: int = 4,
     advisory_lock_id: int = 942001,
+    commit: bool = True,
 ) -> ReconcileResult:
     """扫描心跳超时与滞留队列文档并执行原子 SQL CAS 自愈与毒文档隔离。
 
@@ -276,6 +277,7 @@ async def reconcile_stale_documents(
         queued_stale_timeout_seconds: 判定 QUEUED 无心跳滞留的秒数阈值；为空时默认沿用 stale_timeout_seconds。
         poison_threshold: 触发 POISONED 终态的连续崩溃阈值。
         advisory_lock_id: PostgreSQL 事务级咨询锁 ID，用于多实例互斥巡检。
+        commit: 是否在函数内提交事务；为 False 时仅 flush，由外层调用方在同一事务与咨询锁内统一提交。
 
     Returns:
         兼容 list[str] 的 ReconcileResult，包含本次完成自愈或隔离的 doc_uid 列表，
@@ -397,7 +399,10 @@ async def reconcile_stale_documents(
         else:
             requeued_documents.append(ref)
 
-    await db.commit()
+    if commit:
+        await db.commit()
+    else:
+        await db.flush()
     return ReconcileResult(
         reconciled_uids,
         requeued_documents=requeued_documents,

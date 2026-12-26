@@ -182,9 +182,9 @@ jobs:
           KB_RUN_REAL_INTEGRATION: "1"
         run: uv run pytest tests/integration/test_pr02_real_infrastructure.py -q
 
-      - name: Verify live dependency stop/start health degradation and recovery (Redis & OpenSearch)
+      - name: Verify live dependency stop/start health degradation and recovery (PG, Redis, RustFS, OpenSearch)
         run: |
-          for dep in redis opensearch; do
+          for dep in postgres redis rustfs opensearch; do
             echo "=== Fault injection: stop ${dep} ==="
             docker compose -p ragpro_ci stop "${dep}"
             sleep 2
@@ -204,19 +204,23 @@ jobs:
             test "${recovered}" = "1"
           done
 
-      - name: Verify Beat-isolated stop-Workers non-takeover and recovery
+      - name: Verify Beat-isolated stop-Workers non-takeover, second API instance, and recovery
         run: |
           docker compose -p ragpro_ci stop beat worker-p1 worker-p2 worker-maintenance
           uv run python scripts/pr02_runtime.py probe-queues --trace-id "ci-ac03-${GITHUB_RUN_ID:-local}" --enqueue-only
           before_depth=$(uv run python scripts/pr02_runtime.py queue-depth | tee /tmp/ci-depth-before.json)
           docker compose -p ragpro_ci restart api
-          for i in $(seq 1 20); do
-            if curl -fsS http://127.0.0.1:28080/v1/health/ready > /dev/null 2>&1; then
-              break
-            fi
-            sleep 1
+          docker compose -p ragpro_ci run -d --no-deps --name ragpro_ci-api-2 -p 28081:8080 api
+          for port in 28080 28081; do
+            for i in $(seq 1 20); do
+              if curl -fsS "http://127.0.0.1:${port}/v1/health/ready" > /dev/null 2>&1; then
+                break
+              fi
+              sleep 1
+            done
           done
           after_depth=$(uv run python scripts/pr02_runtime.py queue-depth | tee /tmp/ci-depth-after.json)
+          docker rm -f ragpro_ci-api-2 || true
           test "${before_depth}" = "${after_depth}"
           docker compose -p ragpro_ci start worker-p1 worker-p2 worker-maintenance beat
           for i in $(seq 1 30); do
