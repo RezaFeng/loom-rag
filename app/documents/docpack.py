@@ -11,7 +11,6 @@ import io
 import json
 import struct
 import zlib
-from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
 
@@ -141,33 +140,6 @@ def zstd_decompress_bounded(
         raise ValueError(f"Zstd 解压失败: {exc}") from exc
 
     return bytes(output)
-
-
-@dataclass(frozen=True)
-class CompressionCodec:
-    """可插拔的归档条目压缩编解码器（内置注册原生 Zstd method 93）。"""
-
-    method_id: int
-    name: str
-    compress: Callable[[bytes], bytes]
-    decompress: Callable[[bytes], bytes]
-
-
-DEFAULT_ZSTD_CODEC = CompressionCodec(
-    method_id=ZIP_METHOD_ZSTD,
-    name="zstd",
-    compress=zstd_compress,
-    decompress=zstd_decompress_bounded,
-)
-
-_CUSTOM_CODECS: dict[int, CompressionCodec] = {
-    ZIP_METHOD_ZSTD: DEFAULT_ZSTD_CODEC,
-}
-
-
-def get_docpack_codec(method_id: int) -> CompressionCodec | None:
-    """按 ZIP 压缩方式编号查询已注册的自定义编解码器。"""
-    return _CUSTOM_CODECS.get(method_id)
 
 
 @dataclass(frozen=True)
@@ -328,24 +300,18 @@ def _select_compression(
         return ZIP_METHOD_STORE, "store", raw_bytes
 
     if preferred_compression == ZIP_METHOD_ZSTD:
-        zstd_codec = get_docpack_codec(ZIP_METHOD_ZSTD)
-        if zstd_codec is not None:
-            zstd_data = zstd_codec.compress(raw_bytes)
-            if len(zstd_data) < len(raw_bytes):
-                return zstd_codec.method_id, zstd_codec.name, zstd_data
-            return ZIP_METHOD_STORE, "store", raw_bytes
-    elif preferred_compression not in (ZIP_METHOD_DEFLATE, ZIP_METHOD_STORE):
-        custom_codec = get_docpack_codec(preferred_compression)
-        if custom_codec is not None:
-            compressed = custom_codec.compress(raw_bytes)
-            if len(compressed) < len(raw_bytes):
-                return custom_codec.method_id, custom_codec.name, compressed
-            return ZIP_METHOD_STORE, "store", raw_bytes
+        zstd_data = zstd_compress(raw_bytes)
+        if len(zstd_data) < len(raw_bytes):
+            return ZIP_METHOD_ZSTD, "zstd", zstd_data
+        return ZIP_METHOD_STORE, "store", raw_bytes
 
-    deflated = _raw_deflate_compress(raw_bytes)
-    if len(deflated) < len(raw_bytes):
-        return ZIP_METHOD_DEFLATE, "deflate", deflated
-    return ZIP_METHOD_STORE, "store", raw_bytes
+    if preferred_compression == ZIP_METHOD_DEFLATE:
+        deflated = _raw_deflate_compress(raw_bytes)
+        if len(deflated) < len(raw_bytes):
+            return ZIP_METHOD_DEFLATE, "deflate", deflated
+        return ZIP_METHOD_STORE, "store", raw_bytes
+
+    raise ValueError(f"不支持的 DocPack 压缩方式: {preferred_compression}")
 
 
 def _decompress_entry_payload(
@@ -368,15 +334,8 @@ def _decompress_entry_payload(
         if len(out) + len(tail) > max_uncompressed_bytes:
             raise ValueError(f"Deflate 解压体积超出上限 {max_uncompressed_bytes} 字节")
         return out + tail
-
-    codec = get_docpack_codec(method)
-    if codec is not None:
-        if codec is DEFAULT_ZSTD_CODEC:
-            return zstd_decompress_bounded(compressed_bytes, max_uncompressed_bytes=max_uncompressed_bytes)
-        decompressed = codec.decompress(compressed_bytes)
-        if len(decompressed) > max_uncompressed_bytes:
-            raise ValueError(f"DocPack 自定义编解码器 {codec.name} 解压体积超出上限 {max_uncompressed_bytes} 字节")
-        return decompressed
+    if method == ZIP_METHOD_ZSTD:
+        return zstd_decompress_bounded(compressed_bytes, max_uncompressed_bytes=max_uncompressed_bytes)
 
     raise ValueError(f"不支持的 DocPack 压缩方式: {method}")
 
@@ -868,20 +827,17 @@ class DocPackRangeReader:
 
 __all__ = [
     "DEFAULT_MAX_ZSTD_UNCOMPRESSED_BYTES",
-    "DEFAULT_ZSTD_CODEC",
     "DOCPACK_EOCD_COMMENT_PREFIX",
     "DOCPACK_INDEX_ENTRY_NAME",
     "DOCPACK_SCHEMA_VERSION",
     "ZIP_METHOD_DEFLATE",
     "ZIP_METHOD_STORE",
     "ZIP_METHOD_ZSTD",
-    "CompressionCodec",
     "DocPackEntryMeta",
     "DocPackIndex",
     "DocPackRangeReader",
     "RangeReadableStorage",
     "build_indexed_zip64_docpack",
-    "get_docpack_codec",
     "zstd_compress",
     "zstd_decompress_bounded",
 ]

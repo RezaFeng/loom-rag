@@ -44,7 +44,7 @@ from app.profiles.policies import (
     POLICY_CURRENT_VERSION,
     POLICY_SOURCE_REQUIRED,
 )
-from app.retrieval.citations import validate_and_pack_evidence
+from app.retrieval.citations import index_citations_by_ref_id, validate_and_pack_evidence
 from app.retrieval.index_backend import (
     HybridChunkIndexStore,
     build_dense_vector_sidecar_key,
@@ -1375,13 +1375,6 @@ async def execute_retrieval(
             await active_model_gateway.close()
 
 
-def _index_citations(raw_citations: Any) -> dict[str, dict[str, Any]]:
-    """将列表形式的 _meta.citations 索引为按 ref_id 映射的字典。"""
-    if not isinstance(raw_citations, list):
-        return {}
-    return {str(item["ref_id"]): item for item in raw_citations if isinstance(item, dict) and item.get("ref_id")}
-
-
 def _normalize_dify_scores(raw_scores: list[float]) -> list[float]:
     """将检索原始分值单调归一化至 [0.0, 1.0] 区间，满足 Dify 阈值过滤契约。"""
     if not raw_scores:
@@ -1588,7 +1581,7 @@ async def execute_dify_retrieval(
     if not evidences:
         return []
 
-    citation_index = _index_citations(result.get("_meta", {}).get("citations"))
+    citation_index = index_citations_by_ref_id(result.get("_meta", {}).get("citations"), copy_items=False)
     normalized_scores = _normalize_dify_scores([float(item.get("score", 0.0)) for item in evidences])
     threshold = float(score_threshold)
 

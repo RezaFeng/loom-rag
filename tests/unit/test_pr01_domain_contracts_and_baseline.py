@@ -187,6 +187,34 @@ def _index_citations_by_ref_id(citations: list[dict[str, Any]]) -> dict[str, dic
     return {str(item["ref_id"]): item for item in citations if isinstance(item, dict) and item.get("ref_id")}
 
 
+def _assert_upgraded_evidence_citations(
+    evidences: list[dict[str, Any]],
+    citations_by_ref: dict[str, dict[str, Any]],
+    *,
+    expected_phrase: str,
+    expected_doc_uid: str,
+    expected_version: int,
+    expected_build_uid: str,
+) -> None:
+    """严格校验升级后命中目标短语的每条证据都携带完整且精确的 doc_uid、doc_version 与 build_uid。"""
+    changed_hits = [hit for hit in evidences if expected_phrase in str(hit.get("content", ""))]
+    assert changed_hits, f"未在检索证据中命中预期升级短语: {expected_phrase!r}"
+    for hit in changed_hits:
+        ref_id = str(hit["ref_id"])
+        assert ref_id in citations_by_ref, f"证据 {ref_id} 缺少对应引用条目"
+        citation = citations_by_ref[ref_id]
+        assert citation["doc_uid"] == expected_doc_uid
+        assert citation["doc_version"] == expected_version
+        assert citation["build_uid"] == expected_build_uid
+
+
+def _assert_mcp_tool_registration_contract(registered_names: set[str]) -> None:
+    """校验已注册 MCP 工具集与权威契约 MCP_REGISTERED_TOOLS / MCP_TARGET_TOOLS 严格一致且不含禁用工具。"""
+    assert registered_names == MCP_REGISTERED_TOOLS, f"MCP 工具注册集合偏离权威契约: actual={sorted(registered_names)}, expected={sorted(MCP_REGISTERED_TOOLS)}"
+    assert registered_names.issubset(MCP_TARGET_TOOLS), f"存在未声明在 MCP_TARGET_TOOLS 中的越界工具: {sorted(registered_names - MCP_TARGET_TOOLS)}"
+    assert registered_names.isdisjoint(MCP_FORBIDDEN_TOOLS), f"注册了已废止的禁用 MCP 工具: {sorted(registered_names & MCP_FORBIDDEN_TOOLS)}"
+
+
 def _inspect_pdf_page_bounds_and_phrase_ink(
     pdf_bytes: bytes,
     *,
@@ -704,10 +732,9 @@ def test_pr01_ac07_external_protocols_mcp_openapi_and_15_examples(isolated_db: P
     assert len(MCP_DOCUMENT_TOOLS) == 4
     assert MCP_DISCOVERY_TOOLS == ("kb_list_kbs",)
     assert MCP_PLANNED_VERIFICATION_TOOLS == ("kb_verify_process",)
-    assert registered_names == MCP_REGISTERED_TOOLS
+    _assert_mcp_tool_registration_contract(registered_names)
     assert MCP_TARGET_TOOLS == MCP_REGISTERED_TOOLS | {"kb_verify_process"}
     assert MCP_TARGET_TOOLS.isdisjoint(MCP_FORBIDDEN_TOOLS)
-    assert registered_names.isdisjoint(MCP_FORBIDDEN_TOOLS)
 
     app = create_app(_make_baseline_settings())
     schema = app.openapi()
@@ -1393,7 +1420,14 @@ def test_pr01_ac10_dual_principal_isolation_retrieve_read_upgrade_and_delete(iso
         assert expected["markdown_sample"]["v2_expected_additional_phrase"] in v2_texts
         assert expected["markdown_sample"]["v1_expected_phrase"] not in v2_texts
         v2_cites = _index_citations_by_ref_id(v2_ret_data["_meta"]["citations"])
-        assert any(c["doc_uid"] == md_doc_uid and c.get("doc_version", 2) == 2 for c in v2_cites.values())
+        _assert_upgraded_evidence_citations(
+            v2_ret_data["evidences"],
+            v2_cites,
+            expected_phrase=expected["markdown_sample"]["v2_expected_phrase"],
+            expected_doc_uid=md_doc_uid,
+            expected_version=expected["markdown_sample"]["v2_expected_version"],
+            expected_build_uid=md_v2_data["build_uid"],
+        )
 
         # 7. 删除 A 样本后全入口检索命中清零且读取拒绝
         del_resp = client.delete(f"/v1/documents/{md_doc_uid}", headers=alpha_headers)
@@ -1428,3 +1462,86 @@ def test_pr01_ac10_dual_principal_isolation_retrieve_read_upgrade_and_delete(iso
             req_id=17,
         )
         assert mcp_read_after_del.get("error") is not None or mcp_read_after_del.get("result", {}).get("isError") is True
+
+
+def test_pr01_ac11_missing_citation_fields_and_unregistered_mcp_tool_rejected() -> None:
+    """PR01-AC11：验证缺失 doc_version/build_uid 的引用与未声明 MCP 越界工具均会被契约门禁显式拒绝。"""
+    sample_evidences = [
+        {
+            "ref_id": "c1",
+            "content": "[ref:c1] 每六个月执行一次全面风险评估",
+        },
+    ]
+    valid_citations = {
+        "c1": {
+            "ref_id": "c1",
+            "doc_uid": "doc-iso-27001",
+            "doc_version": 2,
+            "build_uid": "build-v2-001",
+        },
+    }
+    _assert_upgraded_evidence_citations(
+        sample_evidences,
+        valid_citations,
+        expected_phrase="每六个月执行一次全面风险评估",
+        expected_doc_uid="doc-iso-27001",
+        expected_version=2,
+        expected_build_uid="build-v2-001",
+    )
+
+    missing_version_citations = {
+        "c1": {
+            "ref_id": "c1",
+            "doc_uid": "doc-iso-27001",
+            "build_uid": "build-v2-001",
+        },
+    }
+    with pytest.raises(KeyError):
+        _assert_upgraded_evidence_citations(
+            sample_evidences,
+            missing_version_citations,
+            expected_phrase="每六个月执行一次全面风险评估",
+            expected_doc_uid="doc-iso-27001",
+            expected_version=2,
+            expected_build_uid="build-v2-001",
+        )
+
+    missing_build_citations = {
+        "c1": {
+            "ref_id": "c1",
+            "doc_uid": "doc-iso-27001",
+            "doc_version": 2,
+        },
+    }
+    with pytest.raises(KeyError):
+        _assert_upgraded_evidence_citations(
+            sample_evidences,
+            missing_build_citations,
+            expected_phrase="每六个月执行一次全面风险评估",
+            expected_doc_uid="doc-iso-27001",
+            expected_version=2,
+            expected_build_uid="build-v2-001",
+        )
+
+    wrong_version_citations = {
+        "c1": {
+            "ref_id": "c1",
+            "doc_uid": "doc-iso-27001",
+            "doc_version": 1,
+            "build_uid": "build-v2-001",
+        },
+    }
+    with pytest.raises(AssertionError):
+        _assert_upgraded_evidence_citations(
+            sample_evidences,
+            wrong_version_citations,
+            expected_phrase="每六个月执行一次全面风险评估",
+            expected_doc_uid="doc-iso-27001",
+            expected_version=2,
+            expected_build_uid="build-v2-001",
+        )
+
+    registered_names = {str(item["name"]) for item in get_mcp_tool_descriptors()}
+    _assert_mcp_tool_registration_contract(registered_names)
+    with pytest.raises(AssertionError):
+        _assert_mcp_tool_registration_contract(registered_names | {"kb_unregistered_rogue_tool"})

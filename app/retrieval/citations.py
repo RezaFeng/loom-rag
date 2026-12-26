@@ -409,7 +409,27 @@ def validate_and_pack_evidence(
     )
 
 
+def index_citations_by_ref_id(
+    raw_citations: Any,
+    *,
+    copy_items: bool = False,
+) -> dict[str, dict[str, Any]]:
+    """将 ``_meta.citations`` 列表标准化为按 ``ref_id`` 索引的映射字典。
+
+    Args:
+        raw_citations: 原始引用条目列表（非列表值或缺少有效 ``ref_id`` 的项将被忽略）。
+        copy_items: 为 ``True`` 时浅拷贝每条引用字典，避免调用方修改污染原始列表。
+
+    Returns:
+        以 ``ref_id`` 字符串为键、对应引用字典为值的映射表。
+    """
+    if not isinstance(raw_citations, list):
+        return {}
+    return {str(item["ref_id"]): (dict(item) if copy_items else item) for item in raw_citations if isinstance(item, dict) and item.get("ref_id")}
+
+
 __all__ = [
+    "index_citations_by_ref_id",
     "pack_dual_citations",
     "validate_and_pack_evidence",
 ]

@@ -39,6 +39,7 @@ from app.models.base import shanghai_now
 from app.models.document import KbDocChunk, KbDocTree, KbDocument
 from app.models.lineage import KbDocReference
 from app.models.taxonomy import KbTableMeta
+from app.retrieval.citations import index_citations_by_ref_id
 from app.schemas.mcp import (
     JSONRPC_INVALID_PARAMS,
     JSONRPC_METHOD_NOT_FOUND,
@@ -820,13 +821,6 @@ async def _load_outgoing_references_for_slice(
     return refs_out
 
 
-def _index_citations_by_ref_id(raw_citations: Any) -> dict[str, dict[str, Any]]:
-    """将 ``_meta.citations`` 列表标准化为按 ``ref_id`` 索引的字典。"""
-    if not isinstance(raw_citations, list):
-        return {}
-    return {str(item["ref_id"]): dict(item) for item in raw_citations if isinstance(item, dict) and item.get("ref_id")}
-
-
 async def execute_mcp_search(
     db: AsyncSession,
     *,
@@ -901,7 +895,7 @@ async def execute_mcp_search(
         meta = retrieval_result.get("_meta") or {}
         if bool(meta.get("degraded", False)):
             any_degraded = True
-        citation_map = _index_citations_by_ref_id(meta.get("citations"))
+        citation_map = index_citations_by_ref_id(meta.get("citations"), copy_items=True)
 
         for facet_key, count in (retrieval_result.get("facets") or {}).items():
             merged_facets[str(facet_key)] = merged_facets.get(str(facet_key), 0) + int(count)

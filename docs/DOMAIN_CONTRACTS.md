@@ -14,9 +14,9 @@
 
 | 现存位置 | 当前实现行为 | 与目标架构的差距 | 目标拆分归属与计划 PR |
 | --- | --- | --- | --- |
-| [release_service.py](../app/services/release_service.py)（1,256 行） | 混杂不可变方案编译、知识库列表/创建、目录树读写、接入凭证生成/吊销、QoS 配额策略与监控总览；目录树与凭证以 JSON 写入 RustFS `kb-docpack` 桶的 `console/...` 路径，凭证吊销未接入 [deps.py](../app/api/deps.py) | 可变业务数据落对象存储而非 PostgreSQL；目录无 `revision` 并发冲突检测；凭证吊销不阻断实际请求；QoS 策略修改仅作用于单进程内存 | `releases` 仅保留方案与绑定；知识库与目录迁至 `catalog`；凭证迁至 `access` 并接入统一鉴权；配额与监控迁至 `operations`（PR 03 / PR 12） |
+| [release_service.py](../app/services/release_service.py)（1,256 行） | 混杂不可变方案编译、知识库列表/创建、目录树读写、接入凭证生成/吊销、QoS 配额策略与监控总览；目录树与凭证以 JSON 写入 RustFS `kb-docpack` 桶的 `console/...` 路径，凭证吊销未接入 [deps.py](../app/api/deps.py) | 可变业务数据落对象存储而非 PostgreSQL；目录无 `revision` 并发冲突检测；凭证吊销不阻断实际请求；QoS 策略修改仅作用于单进程内存 | `releases` 仅保留方案与绑定；知识库与目录迁至 `catalog`；凭证迁至 `access` 并接入统一鉴权；配额与监控迁至 `operations`（PR03 退出旧存储写入，PR12 退出进程内策略） |
 | [document_service.py](../app/services/document_service.py)（3,867 行） | 混杂预检、原件写盘、入库受理、API 进程内同步执行（`wait_timeout_ms > 0` 时以 `worker_id="api-inline"` 调用 `execute_claimed_ingest_run`）、构建落盘、文档生命周期、替代血缘级联、标签写入、DOM/切块/原件/页预览读取与孤儿对象清理 | API 请求内直接执行重解析与切块写入，超时回滚并重置状态；未将受理、Worker 认领、构建发布、文档生命周期与证据读取拆解为单一职责用例 | 拆分为 `ingestion`（受理/任务）、`publication`（构建/发布）、`documents`（源版本/生命周期/替代血缘）、`evidence`（受控读取）、`vocabulary`（语义与可执行本体）（PR 04–PR 08） |
-| [ingest_tasks.py](../app/tasks/ingest_tasks.py)、[fencing_service.py](../app/services/fencing_service.py)、[outbox_service.py](../app/services/outbox_service.py) | 围栏代数 `processing_epoch`、心跳 `heartbeat_time`、崩溃计数 `crash_count` 耦合在 `kb_documents` 主表；`ack_outbox_target` 在发件箱确认时隐式提升 `active_version` / `active_build_uid`；无 Redis 时在 API 进程内派生 `asyncio.Task` 本地执行 | 无法区分多代际回填与常规升版的独立尝试租约；发件箱承担了本属 `publication` 事务的蓝绿发布指针切换职责；单机内联后台协程与独立 Worker 语义混杂 | 认领/续租/重排/取消/隔离归 `ingestion`；索引核验与原子发布归 `publication`；发件箱仅负责投递状态推进（PR 02 / PR 04 / PR 06 / PR 07） |
+| [ingest_tasks.py](../app/tasks/ingest_tasks.py)、[fencing_service.py](../app/services/fencing_service.py)、[outbox_service.py](../app/services/outbox_service.py) | 围栏代数 `processing_epoch`、心跳 `heartbeat_time`、崩溃计数 `crash_count` 耦合在 `kb_documents` 主表；`ack_outbox_target` 在发件箱确认时隐式提升 `active_version` / `active_build_uid`；无 Redis 时在 API 进程内派生 `asyncio.Task` 本地执行 | 无法区分多代际回填与常规升版的独立尝试租约；发件箱承担了本属 `publication` 事务的蓝绿发布指针切换职责；单机内联后台协程与独立 Worker 语义混杂 | 认领/续租/重排/取消/隔离归 `ingestion`；索引核验与原子发布归 `publication`；发件箱仅负责投递状态推进（PR02 退出本地执行，PR04 退出旧围栏，PR06 退出任务直写，PR07 退出 ACK 发布） |
 | [retrieval_service.py](../app/services/retrieval_service.py)、[mcp_service.py](../app/services/mcp_service.py)、[table_service.py](../app/services/table_service.py)、[document_service.py](../app/services/document_service.py) | 三处各自实现 `_is_doc_visible`、`_is_document_accessible` 与 SQL 内联可见性过滤条件；实测发现 [get_document_raw_file](../app/services/document_service.py#L2288)、[get_document_page_preview](../app/services/document_service.py#L2716)、[list_document_chunks](../app/services/document_service.py#L2541)、`/v1/retrieve` 与 MCP `kb_read` 已阻断 `DELETED` 文档，但 [get_document_dom](../app/services/document_service.py#L2338) 与 [read_document_docpack](../app/services/document_service.py#L2376) 漏检 `lifecycle_status == DELETED` | 跨 REST、MCP、Dify、原件、预览、DOM 与 DocPack 存在可见性判定漂移；未按代际生效构建指针统一核验 | 全部收敛到 `evidence` 共享受控读取用例并补齐 `/dom` 与 `/docpack` 的删除态 `404` 拦截，各协议适配层仅做入参解析与出参裁剪（PR 08） |
 
 ### 1.2 数据库迁移与已部署 Revision 审计
@@ -37,12 +37,12 @@
 | 盘点类别 | 已核实（实盘验证） | 仓库可见（源码与契约明确） | 仓库外待核实范围与升级前提 |
 | --- | --- | --- | --- |
 | 数据库 revision 与存量数据 | 本地 `loom_rag.db` 处于 `0004 (head)`；15 张核心 `kb_*` 表完好（1 篇生效文档、287 切块、5 表格、86 标签、0 孤儿任务），与 `.loom_storage/` 一致 | 迁移链 `0001 -> 0002 -> 0003 -> 0004`；`0004` 删除 `kb_chat_turns` 与 `kb_chat_sessions`，`downgrade()` 仅重建空表 | 生产/测试环境实际 PostgreSQL 16 revision 与是否停留在 `0002/0003`；若仍需保留历史对话，升级 `0004` 前须先导出 `kb_chat_*` 并演练快照恢复 |
-| 外部调用方与协议消费方 | 内置控制台 `web/`（6 项导航路由，已移除问答）、本地 REST/MCP/Dify 单测回放 | 四类公开入口：REST（`/v1/*`）、Dify（`/v1/dify/retrieval`）、MCP（`/mcp` 与 `/v1/mcp` 五工具）、控制台（`/console/`） | 上游 Loom / 第三方网关及脚本是否强依赖 `DocumentSubmitOut.build_uid` 非空或旧 `wait_timeout_ms` 同步等待，须在 PR 04/05 切换前逐方核对 |
+| 外部调用方与协议消费方 | 内置控制台 `web/`（6 项导航路由，已移除问答）、本地 REST/MCP/Dify 单测回放 | 四类公开入口：REST（`/v1/*`）、Dify（`/v1/dify/retrieval`）、MCP（`/mcp` 与 `/v1/mcp` 五工具）、控制台（`/console/`） | 上游 Loom / 第三方网关及脚本是否强依赖 `DocumentSubmitOut.build_uid` 非空或旧 `wait_timeout_ms` 同步等待，分别在 PR04 与 PR02 切换前逐方核对 |
 
 ### 1.3 存储路径、状态模型与外部协议差距
 
-1. **构建路径未完全隔离**：[storage.py](../app/integrations/storage.py) 中 `build_docpack_key` 仍生成 `{sha[0:2]}/{sha[2:4]}/{doc_uid}_v{doc_version}.zip`（缺少 `build_uid`），`build_parquet_key` 亦未包含 `build_uid`（仅 `table_store.py` 的 `build_table_columnar_key` 已含 `build_uid`），将于 PR 03/PR 06 统一补齐 `{build_uid}` 隔离。
-2. **状态机耦合**：当前 `kb_documents.lifecycle_status` 默认值为 `INGESTING`（执行态混入业务生命周期）；`kb_ingest_runs.run_status` 使用 `PENDING` / `DEGRADED`（质量结果混入运行态），缺少 `QUEUED`、`RETRY_WAIT`、`SUPERSEDED`、`POISONED`；`kb_doc_builds` 缺少显式 `build_status`；`kb_outbox_events` 仅靠位图与 `payload_json["status"]` 表达失败态。PR 01 已在 [enums.py](../app/core/enums.py) 与 [domain_contracts.py](../app/core/domain_contracts.py) 锁定规范状态枚举与转换矩阵（保持向后兼容旧成员直至 PR 03/PR 04 迁移落地）。
+1. **构建路径未完全隔离**：[storage.py](../app/integrations/storage.py) 中 `build_docpack_key` 仍生成 `{sha[0:2]}/{sha[2:4]}/{doc_uid}_v{doc_version}.zip`（缺少 `build_uid`），`build_parquet_key` 亦未包含 `build_uid`（仅 `table_store.py` 的 `build_table_columnar_key` 已含 `build_uid`），PR03 固定新键约束与存量映射，PR06 完成对象迁移和旧键退出。
+2. **状态机耦合**：当前 `kb_documents.lifecycle_status` 默认值为 `INGESTING`（执行态混入业务生命周期）；`kb_ingest_runs.run_status` 使用 `PENDING` / `DEGRADED`（质量结果混入运行态），缺少 `QUEUED`、`RETRY_WAIT`、`SUPERSEDED`、`POISONED`；`kb_doc_builds` 缺少显式 `build_status`；`kb_outbox_events` 仅靠位图与 `payload_json["status"]` 表达失败态。PR 01 已在 [enums.py](../app/core/enums.py) 与 [domain_contracts.py](../app/core/domain_contracts.py) 锁定规范状态枚举与转换矩阵（PR03 准备数据迁移，PR04 切换命令、默认值和调用方并删除旧成员）。
 3. **内置问答下线与控制台导航归属映射**：
    - 前端控制台（[AppShell.tsx](../web/src/components/layout/AppShell.tsx#L20-L27)、[App.tsx](../web/src/App.tsx#L57-L67)）已彻底移除内置对话页面（原 `02.02`）与聊天表（`kb_chat_sessions`/`kb_chat_turns` 已于迁移 `0004` 移除，对话与智能体编排由上游 Loom 负责），保留总览首页及五大业务模块：
 
@@ -105,17 +105,17 @@
   `SourceRef` → `UnitStream`（`unit_stream/v1`）→ `UnifiedDOM`（五层 `ContentLayer` + 三级 `BBoxPrecision`）→ `ChunkRecord` → `IndexBundle`（`index_bundle/v1`）；在线检索链路传递 `QueryPlan` → `RecallHit` → `EvidenceSet`（`evidence_set/v1`，`_meta.citations` 与正文 `[ref:cN]` 物理隔离）。
 - **对象存储路径规范（全面按构建隔离）**：
   - 原件桶 `kb-raw`：`{sha256[0:2]}/{sha256[2:4]}/{sha256}`（内容寻址去重，回收须经引用计数与宽限期复核）。
-  - 归档包桶 `kb-docpack`：`{sha256[0:2]}/{sha256[2:4]}/{doc_uid}_v{doc_version}_{build_uid}.zip`（Indexed ZIP64，支持尾部 HTTP Range 随机读取；现存 `storage.py` 缺 `{build_uid}` 段将在 PR 03/PR 06 切换并兼容旧路径只读回退）。
+  - 归档包桶 `kb-docpack`：`{sha256[0:2]}/{sha256[2:4]}/{doc_uid}_v{doc_version}_{build_uid}.zip`（Indexed ZIP64，支持尾部 HTTP Range 随机读取；PR06 按 PR03 登记的映射校验、迁移旧对象并移除旧键读取。无法核实的对象隔离待复核）。
   - 结构化表格桶 `kb-parquet`：`{tenant_id}/{kb_id}/{build_uid}/{table_uid}.parquet`（与 `table_store.py` 已对齐，PR 03 同步收口 `storage.py`）。
 
 ### 3.3 对外协议基线、差异对照与调用方迁移策略
 
 | 协议入口 | 端点 / 工具 | 核心契约与防爆约束 | 新旧差异与调用方迁移说明 |
 | --- | --- | --- | --- |
-| **REST 入库与任务** | `POST /v1/documents`、`POST /v1/documents/upload`、`GET /v1/runs/{run_uid}`、`POST /v1/runs/{run_uid}/cancel` | 同步预检 `< 15ms` 拦截加密/坏包/无视觉纯扫描（`422`）及超 `100 MiB`（`413`）；`wait_timeout_ms=0`（控制台默认）直接返回 `202` + `run_uid`；短等待仅观察已提交 run，超时返回 `202` | 统一字段名为 `doc_uid` / `run_uid` / `release_code`；目标架构受理态 `build_uid` 可为 `null`（认领后填充），过渡期兼容现存非空字段；文档详情同时返回 `lifecycle_status`、`active_version`、`active_build_uid`、`latest_run` 与派生兼容字段 `ingest_status` |
+| **REST 入库与任务** | `POST /v1/documents`、`POST /v1/documents/upload`、`GET /v1/runs/{run_uid}`、`POST /v1/runs/{run_uid}/cancel` | 同步预检 `< 15ms` 拦截加密/坏包/无视觉纯扫描（`422`）及超 `100 MiB`（`413`）；`wait_timeout_ms=0`（控制台默认）直接返回 `202` + `run_uid`；短等待仅观察已提交 run，超时返回 `202` | 统一字段名为 `doc_uid` / `run_uid` / `release_code`；目标架构受理态 `build_uid` 可为 `null`（认领后填充），PR04 退出预分配；文档详情同时返回 `lifecycle_status`、`active_version`、`active_build_uid`、`latest_run` 与对外派生字段 `ingest_status` |
 | **REST 检索与事件** | `POST /v1/retrieve`、`GET /v1/documents/{doc_uid}/(dom\|chunks\|raw\|docpack\|pages/{page_no}/preview)`、`GET /v1/events?after_seq=...` | 强制租户与授权库交集门控；`debug_trace` 仅管理/诊断模式返回；事件游标单调递增 | 读模型显式区分“最近任务状态”与“当前生效版本”；旧版文档失败后 `active_version` 保持旧版可读 |
 | **Dify 外部知识库** | `POST /v1/dify/retrieval` | 将 `knowledge_id` 映射到服务端授权范围并求交，越权返回 `403`（`40301`），响应严格保持 `{ "records": [...] }` | 协议外部结构保持 100% 兼容，内部召回与可见性门控在 PR 08 收口到 `evidence` |
-| **MCP Streamable HTTP** | `POST /mcp` 与 `POST /v1/mcp`（JSON-RPC 2.0，无状态） | **现行 5 工具**（4 个正交防爆文档工具：`kb_search`、`kb_inspect_doc`、`kb_read`、`kb_query_table` + 1 个授权库发现工具 `kb_list_kbs`）**+ PR 11 目标第 6 工具 `kb_verify_process`**（面向 Loom 的纯代码确定性流程与规则校验工具，配对 REST `POST /v1/ontology/verify`，返回 `VERIFIED`/`BLOCKED`/`NEEDS_INPUT`/`REQUIRES_APPROVAL` + `explain` + `audit_id`）；**永久禁止 `kb_list_docs`** | 现行注册锁定 5 工具并通过自动化单测校验；PR 11 扩展至 6 工具封顶，并由 `kb_search` 自动下发 `certified_terms` 与 `matched_processes` 契约卡；兼容入参别名 `doc_id -> doc_uid`、`table_id -> table_uid` |
+| **MCP Streamable HTTP** | `POST /mcp` 与 `POST /v1/mcp`（JSON-RPC 2.0，无状态） | **现行 5 工具**（4 个正交防爆文档工具：`kb_search`、`kb_inspect_doc`、`kb_read`、`kb_query_table` + 1 个授权库发现工具 `kb_list_kbs`）**+ PR 11 目标第 6 工具 `kb_verify_process`**（面向 Loom 的纯代码确定性流程与规则校验工具，配对 REST `POST /v1/ontology/verify`，返回 `VERIFIED`/`BLOCKED`/`NEEDS_INPUT`/`REQUIRES_APPROVAL` + `explain` + `audit_id`）；**永久禁止 `kb_list_docs`** | 现行注册锁定 5 工具并通过自动化单测校验；PR 11 扩展至 6 工具封顶，并由 `kb_search` 自动下发 `certified_terms` 与 `matched_processes` 契约卡；PR12 将已发布入参 `doc_id -> doc_uid`、`table_id -> table_uid` 的规范化限定在 MCP 协议层，领域内旧名退出 |
 | **内置控制台** | `/console/`（单工作空间、100% 离线） | 保留总览入口（首页）与五大核心业务模块：**知识库管理**、**检索测试（召回诊断与方案对比）**、**词库与标签（含可执行本体与审计纠偏）**、**开放接入（MCP 工具调测与 REST/Dify 配置）**、**系统监控** | 内置智能问答（`02.02` 及 `kb_chat_*` 表）已下线迁至上游 Loom；控制台实时模式直接反映后端真实状态与失败原因，示例数据仅用于显式离线演示模式 |
 
 完整 16 场景请求与响应 JSON 样例（含 202 异步受理、200 短等待完成、同键幂等重放、409/40930 幂等冲突、413/41301 超限、422/42201 无视觉纯扫描、200 任务轮询、200 旧生效+新失败文档详情、200 取消、409/40921 已终态取消冲突、REST 检索引用对齐、MCP `kb_search`/`kb_read`、Dify `records`、403/40301 越权、404/40401 删除读拒及 PR 11 目标场景 `kb_search` 下发流程契约卡 + `kb_verify_process` 确定性校验）固化于 [protocol_examples.json](../tests/fixtures/pr01_baseline/protocol_examples.json) 并受自动化 Pydantic 契约测试守护。
@@ -124,10 +124,12 @@
 
 | 变更项 | 现有调用方代码位置 | 当前契约形态 | 目标契约形态与兼容过渡策略 | 计划切换 PR |
 | --- | --- | --- | --- | --- |
-| 上传短等待与 202 受理 | [KnowledgeBasePage.tsx](../web/src/features/knowledge/KnowledgeBasePage.tsx#L587)（传 `waitTimeoutMs=25000`） | 同步等待内联执行 25s | 控制台上传默认改为 `waitTimeoutMs=0` 走 `202 Accepted` + `run_uid` 轮询；HTTP `wait_timeout_ms > 0` 改为纯只读观察已提交任务，超时返回 `202` | PR 05 / PR 06 |
-| `DocumentSubmitOut.build_uid` 可空化 | [document.py](../app/schemas/document.py#L122)（`build_uid: str`）、[api-client.ts](../web/src/lib/api-client.ts#L366)（`build_uid: string`） | 非空字符串（受理阶段预先分配） | 目标契约允许受理态 `QUEUED` 返回 `build_uid: null`（Worker 认领后填充）；PR 04 同步升级服务端 Schema 为 `str \| None` 与前端类型为 `string \| null`，外部集成方按 `run_uid` 而非 `build_uid` 追踪任务 | PR 04 / PR 05 |
-| 文档详情同时暴露生效版本与最新任务 | [document.py](../app/schemas/document.py#L305)（仅暴露 `latest_run_uid` 与派生 `ingest_status`） | 单一 `ingest_status` 与 `latest_run_uid` | PR 08 保留 `ingest_status` 与 `latest_run_uid` 向后兼容，同时新增结构化 `latest_run`（`run_uid`、`doc_version`、`run_status`、`current_stage`、`error_code`），确保 v1 生效而 v2 失败时前端无需额外请求即可区分展示 | PR 08 |
-| 提交幂等键 `Idempotency-Key` | REST `POST /v1/documents` 与 `/v1/documents/upload` 调用方 | 未强制登记提交幂等键 | PR 04/05 新增可选 `Idempotency-Key` 请求头；控制台上传抽屉自动为每次用户点击生成稳定幂等键并在网络断连重试时复用；未传时退回原行为并在响应头提示推荐传键 | PR 04 / PR 05 |
+| HTTP 短等待 | JSON、multipart、重解析 | 进程内执行或本地排队 | 投递后只观察已提交任务，超时返回 `202`。无通道时新提交返回 `50311` | PR 02 |
+| 控制台上传 | [KnowledgeBasePage.tsx](../web/src/features/knowledge/KnowledgeBasePage.tsx) | `waitTimeoutMs=25000` | 默认改为 `waitTimeoutMs=0`，收到 `202 Accepted` 后按 `run_uid` 查询 | PR 05 |
+| 派发失败 | 受理用例、Worker、巡检 | PR02 提交后直接投递，投递异常仅终结仍待认领的 run | 改为事务 Outbox，移除受理时依赖 Broker 的分支。PR06 验证对账补投 | PR 05 |
+| `DocumentSubmitOut.build_uid` 可空化 | [document.py](../app/schemas/document.py#L122)（`build_uid: str`）、[api-client.ts](../web/src/lib/api-client.ts#L366)（`build_uid: string`） | 非空字符串（受理阶段预先分配） | 目标契约允许受理态 `QUEUED` 返回 `build_uid: null`（Worker 认领后填充）；PR 04 同步升级服务端 Schema 为 `str \| None` 与前端类型为 `string \| null`，外部集成方按 `run_uid` 追踪任务 | PR 04 |
+| 文档详情同时暴露生效版本与最新任务 | [document.py](../app/schemas/document.py#L305)（仅暴露 `latest_run_uid` 与派生 `ingest_status`） | 单一 `ingest_status` 与 `latest_run_uid` | PR08 将 `ingest_status` 与 `latest_run_uid` 限定为公开只读投影，内部读取结构化 `latest_run`（`run_uid`、`doc_version`、`run_status`、`current_stage`、`error_code`），确保 v1 生效而 v2 失败时前端无需额外请求即可区分展示 | PR 08 |
+| 提交幂等键 `Idempotency-Key` | REST `POST /v1/documents` 与 `/v1/documents/upload` 调用方 | 未强制登记提交幂等键 | PR05 新增可选 `Idempotency-Key` 请求头；控制台上传抽屉自动为每次用户点击生成稳定幂等键并在网络断连重试时复用；缺省由服务端生成本次提交键，走同一受理逻辑并在响应头返回键 | PR 05 |
 
 ---
 
