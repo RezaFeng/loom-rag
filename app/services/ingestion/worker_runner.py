@@ -46,7 +46,7 @@ from app.documents.window_runner import (
     WindowBudgetConfig,
 )
 from app.integrations.model_gateway import ModelGatewayClient
-from app.integrations.opensearch import OpenSearchGateway
+from app.integrations.opensearch import DEFAULT_DENSE_VECTOR_DIM, OpenSearchGateway
 from app.integrations.qos import QoSGovernor
 from app.integrations.storage import RustFSClient
 from app.integrations.vision_spi import VisionProviderRegistry
@@ -70,6 +70,7 @@ from app.services.ingestion.transitions import (
     renew_lease_and_progress,
     report_transient_failure,
 )
+from app.services.publication.indexer import IndexLeaseFencedError, index_and_verify_build
 from app.services.publication.mutations import stage_build_artifacts_in_tx
 from app.services.publication.transitions import (
     IndexVerificationProof,
@@ -986,36 +987,89 @@ async def run_ingest_worker_job(
                 "checkpoint_metrics": checkpoint_store.metrics(),
             }
 
-        # 7. 事务外写入索引并通过 PR04 publication 原子核验与发布命令切换生效指针。
-        index_store.upsert_build(
-            tenant_id=tenant_id,
-            kb_id=kb_id,
-            doc_uid=doc_uid,
-            build_uid=build_uid,
-            chunks=chunks,
+        # 7. 事务外写入真实 OpenSearch、逐项校验与刷新可见性核验（PR07-AC01/AC02，闭环 PR06-DOM-002）。
+        effective_opensearch: OpenSearchGateway | None = opensearch_gateway
+        owns_opensearch = False
+        if effective_opensearch is None and getattr(cfg, "OPENSEARCH_ENABLED", False):
+            effective_opensearch = OpenSearchGateway.from_settings(cfg)
+            owns_opensearch = True
+
+        embedding_model = str(getattr(cfg, "MODEL_EMBEDDING_NAME", "") or "").strip()
+        embedding_dim = max(
+            1,
+            int(getattr(cfg, "MODEL_EMBEDDING_DIMENSIONS", DEFAULT_DENSE_VECTOR_DIM) or DEFAULT_DENSE_VECTOR_DIM),
         )
-        if opensearch_gateway is not None and chunks:
-            index_name = f"kb_chunks_{tenant_id}_{kb_id}_g{generation}".lower()
-            bulk_lines: list[dict[str, Any]] = []
-            for c in chunks:
-                bulk_lines.append({"index": {"_index": index_name, "_id": c.chunk_uid}})
-                bulk_lines.append(
-                    {
-                        "chunk_uid": c.chunk_uid,
-                        "tenant_id": c.tenant_id,
-                        "kb_id": c.kb_id,
-                        "doc_uid": c.doc_uid,
-                        "doc_version": c.doc_version,
-                        "build_uid": c.build_uid,
-                        "chunk_index": c.chunk_index,
-                        "content_text": c.chunk_text,
-                        "raw_text": c.raw_text,
-                        "page_no": c.page_start,
-                        "heading_path": c.heading_path,
-                        "tag_facets": list(c.tag_facets),
-                    },
+
+        async def _renew_during_index(stage_name: str, pct: int) -> bool:
+            return await _renew_once(stage=stage_name, progress_pct=pct)
+
+        try:
+            if effective_opensearch is not None:
+                try:
+                    batch_res = await index_and_verify_build(
+                        effective_opensearch,
+                        tenant_id=tenant_id,
+                        kb_id=kb_id,
+                        doc_uid=doc_uid,
+                        doc_version=doc_version,
+                        generation=generation,
+                        build_uid=build_uid,
+                        chunks=chunks,
+                        model_gateway=model_gateway or owned_gateway,
+                        embedding_model=embedding_model,
+                        embedding_dim=embedding_dim,
+                        manifest_digest=doc_sha256,
+                        lease_renew_callback=_renew_during_index,
+                    )
+                except IndexLeaseFencedError as exc:
+                    raise WorkerFencedError(fenced_reason or str(exc)) from exc
+                except Exception as exc:
+                    raise TransientIngestError(
+                        error_code="OPENSEARCH_UNAVAILABLE",
+                        detail=f"OpenSearch 索引写入或核验失败: {exc}",
+                    ) from exc
+
+                if not batch_res.verified or batch_res.proof is None:
+                    if batch_res.permanent_failures:
+                        raise PermanentIngestError(
+                            error_code=batch_res.error_code or "OPENSEARCH_BULK_PERMANENT_FAILURE",
+                            detail=batch_res.error_detail or "OpenSearch Bulk 永久失败，阻止 VERIFIED",
+                        )
+                    raise TransientIngestError(
+                        error_code=batch_res.error_code or "OPENSEARCH_INDEX_UNVERIFIED",
+                        detail=batch_res.error_detail or "OpenSearch 索引写入或刷新核验未通过，阻止 VERIFIED",
+                    )
+                proof = batch_res.proof
+                index_store.upsert_build(
+                    tenant_id=tenant_id,
+                    kb_id=kb_id,
+                    doc_uid=doc_uid,
+                    build_uid=build_uid,
+                    chunks=chunks,
                 )
-            await opensearch_gateway.bulk_write(bulk_lines, refresh="wait_for")
+            else:
+                index_store.upsert_build(
+                    tenant_id=tenant_id,
+                    kb_id=kb_id,
+                    doc_uid=doc_uid,
+                    build_uid=build_uid,
+                    chunks=chunks,
+                )
+                local_chunks = [item for item in index_store.list_doc_chunks(tenant_id, kb_id, doc_uid) if item.build_uid == build_uid]
+                local_verified = len(chunks) > 0 and len(local_chunks) == len(chunks)
+                proof = IndexVerificationProof(
+                    build_uid=build_uid,
+                    generation=generation,
+                    chunk_count=len(local_chunks),
+                    expected_chunk_count=len(chunks),
+                    targets_verified=local_verified,
+                    refresh_visible=local_verified,
+                    verified_targets=("local_hybrid_store",) if local_verified else (),
+                    manifest_digest=doc_sha256,
+                )
+        finally:
+            if owns_opensearch and effective_opensearch is not None:
+                await effective_opensearch.close()
 
         await _invoke_hook(before_stage_hook, "publishing", hook_ctx)
         final_cp_patch: dict[str, Any] = {
@@ -1036,14 +1090,6 @@ async def run_ingest_worker_job(
         final_outcome = IngestOutcome.DEGRADED if has_degradation else IngestOutcome.NORMAL
         final_ingest_status = DocumentIngestStatus.COMPLETED_WITH_DEGRADATION.value if has_degradation else DocumentIngestStatus.COMPLETED.value
 
-        proof = IndexVerificationProof(
-            build_uid=build_uid,
-            generation=generation,
-            chunk_count=len(chunks),
-            expected_chunk_count=len(chunks),
-            targets_verified=True,
-            refresh_visible=True,
-        )
         async with session_factory() as pub_db:
             verify_res = await verify_build_index(
                 pub_db,

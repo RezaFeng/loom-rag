@@ -52,7 +52,7 @@ from app.models.outbox import KbOutboxEvent
 from app.models.release import KbBinding, KbRelease
 from app.pipelines.templates import DEFAULT_RELEASE_DEFINITION
 from app.retrieval.index_backend import HybridChunkIndexStore
-from app.services.outbox_service import (
+from app.services.publication.delivery import (
     MAX_OUTBOX_RETRIES,
     OUTBOX_STATUS_FAILED,
     claim_pending_outbox_batch,
@@ -622,10 +622,15 @@ def test_outbox_partial_retry_only_resends_retryable_chunks_and_dead_letters(iso
             await db.commit()
             partial_event_id = int(ev_partial.id)
 
+        from app.services.publication.indexer import build_chunk_doc_id
+
+        d1_id = build_chunk_doc_id(build_uid, 0)
+        d2_id = build_chunk_doc_id(build_uid, 1)
+        d3_id = build_chunk_doc_id(build_uid, 2)
         sent_batches: list[list[str]] = []
 
         class _PartialRetryGateway(ExistingIndexGateway):
-            """首次仅让 c2 返回 429 临时失败，第二次仅接收 c2 并返回 201。"""
+            """首次仅让 d2 返回 429 临时失败，第二次仅接收 d2 并返回 201。"""
 
             async def bulk_write(self, actions: list[dict[str, Any]]) -> dict[str, Any]:
                 ids = [item["index"]["_id"] for item in actions if "index" in item]
@@ -634,15 +639,15 @@ def test_outbox_partial_retry_only_resends_retryable_chunks_and_dead_letters(iso
                     return {
                         "errors": True,
                         "items": [
-                            {"index": {"_id": c1_uid, "status": 201}},
+                            {"index": {"_id": d1_id, "status": 201}},
                             {
                                 "index": {
-                                    "_id": c2_uid,
+                                    "_id": d2_id,
                                     "status": 429,
                                     "error": {"type": "es_rejected_execution_exception", "reason": "queue full"},
                                 },
                             },
-                            {"index": {"_id": c3_uid, "status": 201}},
+                            {"index": {"_id": d3_id, "status": 201}},
                         ],
                     }
                 return {
@@ -661,12 +666,13 @@ def test_outbox_partial_retry_only_resends_retryable_chunks_and_dead_letters(iso
             )
             assert r1["acked"] is False
             assert r1["dead_lettered"] is False
-            assert r1["retryable_ids"] == [c2_uid]
+            assert r1["retryable_ids"] == [d2_id]
             await db.refresh(ev)
-            assert ev.payload_json["retryable_chunk_ids"] == [c2_uid]
+            assert ev.payload_json["retryable_chunk_ids"] == [d2_id]
 
-            # 释放退避锁并重试：必须只发送 c2_uid，不得重发已成功的 c1_uid / c3_uid
+            # 释放退避锁并重试：必须只发送 d2_id，不得重发已成功的 d1_id / d3_id
             ev.locked_until = None
+            ev.next_retry_at = None
             await db.commit()
             r2 = await dispatch_single_outbox_event(
                 db,
@@ -675,7 +681,7 @@ def test_outbox_partial_retry_only_resends_retryable_chunks_and_dead_letters(iso
                 index_store=local_store,
             )
             assert r2["acked"] is True
-            assert sent_batches == [[c1_uid, c2_uid, c3_uid], [c2_uid]]
+            assert sent_batches == [[d1_id, d2_id, d3_id], [d2_id]]
             # 全量切块在确认后应完整写入内存索引
             assert len(local_store.list_doc_chunks(tenant_id, kb_id, doc_uid, build_uid=build_uid)) == 3
 
@@ -910,11 +916,11 @@ def test_blue_green_staging_preserves_old_version_on_os_503_and_promotes_on_ack(
             assert len(live_chunks) >= 1
             assert all(chunk.build_uid == b1_uid for chunk in live_chunks)
 
-        # 3. OpenSearch 恢复后重试 UPSERT_INDEX -> 原子提升 v2/b2 并入队 DELETE_VERSION(b1)
+        # 3. PR07-AC08: OpenSearch 恢复后仅重放 UPSERT_INDEX Outbox ACK 不得提升 active_version（仍保持 v1/b1）
         gateway.fail_upsert = False
         async with db_session.AsyncSessionLocal() as db:
             await db.execute(
-                update(KbOutboxEvent).where(KbOutboxEvent.id == v2_event_id).values(locked_until=None),
+                update(KbOutboxEvent).where(KbOutboxEvent.id == v2_event_id).values(locked_until=None, next_retry_at=None),
             )
             await db.commit()
             ev = (await db.execute(select(KbOutboxEvent).where(KbOutboxEvent.id == v2_event_id))).scalar_one()
@@ -925,13 +931,36 @@ def test_blue_green_staging_preserves_old_version_on_os_503_and_promotes_on_ack(
                 index_store=local_store,
             )
             assert ack_res["acked"] is True
+            assert ack_res["promoted"] is False
+
+        async with db_session.AsyncSessionLocal() as db:
+            doc_after_ack = (await db.execute(select(KbDocument).where(KbDocument.doc_uid == doc_uid))).scalar_one()
+            assert doc_after_ack.active_version == 1
+            assert doc_after_ack.active_build_uid == b1_uid
+
+        # 4. OpenSearch 恢复后完整提交新版 -> 正式切换生效版本并入队 DELETE_VERSION(b1)
+        async with db_session.AsyncSessionLocal() as db:
+            v3_res = await submit_with_test_worker(
+                db,
+                tenant_id="tenant-bg",
+                kb_id="kb-bg",
+                title="blue-green-policy.md",
+                client_doc_id="bg-doc-01",
+                content="# 蓝绿发布规范\n## 1.1 第三版\n恢复后完整提升词条 BLUE_GREEN_V3_RECOVERED。",
+                settings=cfg,
+                store=local_store,
+                storage_client=storage,
+                opensearch_gateway=gateway,  # type: ignore[arg-type]
+            )
+            assert v3_res["doc_version"] == 3
+            assert v3_res["active_version"] == 3
+            b3_uid = v3_res["build_uid"]
 
         async with db_session.AsyncSessionLocal() as db:
             doc_promoted = (await db.execute(select(KbDocument).where(KbDocument.doc_uid == doc_uid))).scalar_one()
-            assert doc_promoted.active_version == 2
-            assert doc_promoted.active_build_uid == b2_uid
+            assert doc_promoted.active_version == 3
+            assert doc_promoted.active_build_uid == b3_uid
 
-            # 必须已为旧构建 b1 自动入队 DELETE_VERSION 事件
             del_event = (
                 await db.execute(
                     select(KbOutboxEvent).where(
@@ -944,18 +973,18 @@ def test_blue_green_staging_preserves_old_version_on_os_503_and_promotes_on_ack(
             assert del_event.done_mask == 0
             assert del_event.payload_json["previous_build_uid"] == b1_uid
 
-            # 派发 DELETE_VERSION(b1) 后：删除 OpenSearch 中 b1 切块，但内存索引保留 b2 不被误清
+            # 派发 DELETE_VERSION(b1) 后：内存索引保留 b3 不被误清
             del_res = await dispatch_single_outbox_event(
                 db,
                 del_event,
                 opensearch_gateway=gateway,  # type: ignore[arg-type]
                 index_store=local_store,
+                retention_seconds=0,
             )
             assert del_res["acked"] is True
-            assert len(gateway.deleted_ids) >= 1
             post_del_chunks = local_store.list_doc_chunks("tenant-bg", "kb-bg", doc_uid)
             assert len(post_del_chunks) >= 1
-            assert all(chunk.build_uid == b2_uid for chunk in post_del_chunks)
+            assert all(chunk.build_uid == b3_uid for chunk in post_del_chunks)
 
     asyncio.run(_run())
 

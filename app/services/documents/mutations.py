@@ -179,6 +179,16 @@ async def register_source_version(
         if expected_version is not None:
             cas_conditions.append(KbDocument.latest_version == int(expected_version))
 
+        preserve_active_effective_date = (
+            int(existing_doc.active_version) > 0
+            and existing_doc.lifecycle_status == DocumentLifecycleStatus.ACTIVE.value
+            and effective_date is not None
+            and effective_date > now.date()
+        )
+        next_doc_effective_date = (
+            existing_doc.effective_date if preserve_active_effective_date else (effective_date if effective_date is not None else existing_doc.effective_date)
+        )
+
         cas_stmt = (
             update(KbDocument)
             .where(*cas_conditions)
@@ -190,7 +200,7 @@ async def register_source_version(
                 std_year=std_year if std_year is not None else existing_doc.std_year,
                 doc_sha256=raw_sha256,
                 raw_object_key=raw_object_key,
-                effective_date=effective_date if effective_date is not None else existing_doc.effective_date,
+                effective_date=next_doc_effective_date,
                 latest_version=next_version,
                 revision=next_revision,
                 update_time=now,
@@ -318,6 +328,7 @@ async def apply_lifecycle_transition(
     expected_revision: int | None = None,
     active_version: int | None = None,
     superseded_by_doc_uid: str | None = None,
+    effective_date: date | None = None,
     trace_id: str | None = None,
     clock: Clock = default_clock,
     auto_commit: bool = False,
@@ -371,6 +382,7 @@ async def apply_lifecycle_transition(
         current_status == target_value
         and (active_version is None or int(doc.active_version) == int(active_version))
         and (superseded_by_doc_uid is None or doc.superseded_by_doc_uid == superseded_by_doc_uid)
+        and (effective_date is None or doc.effective_date == effective_date)
     )
     if is_idempotent_same:
         return TransitionResult(
@@ -396,6 +408,7 @@ async def apply_lifecycle_transition(
 
     next_active_version = int(doc.active_version) if active_version is None else int(active_version)
     next_superseded_by = doc.superseded_by_doc_uid if superseded_by_doc_uid is None else superseded_by_doc_uid
+    next_effective_date = doc.effective_date if effective_date is None else effective_date
     cas_stmt = (
         update(KbDocument)
         .where(
@@ -409,6 +422,7 @@ async def apply_lifecycle_transition(
             lifecycle_status=target_value,
             active_version=next_active_version,
             superseded_by_doc_uid=next_superseded_by,
+            effective_date=next_effective_date,
             revision=current_revision + 1,
             update_time=now,
             update_timestamp=now_ts,

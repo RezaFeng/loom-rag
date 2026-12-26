@@ -39,7 +39,7 @@ from app.services.ingestion.dispatcher import (
     reconcile_ingest_runs,
 )
 from app.services.ingestion.worker_runner import run_ingest_worker_job
-from app.services.outbox_service import (
+from app.services.publication.delivery import (
     claim_pending_outbox_batch,
     dispatch_single_outbox_event,
 )

@@ -33,6 +33,8 @@ RETIRED = {
     "ingest_dispatcher",
     "IngestTaskDispatcher",
     "task_dispatch",
+    "outbox_service",
+    "_finalize_upsert_index_promotion",
 }
 WORKER_ENTRIES = {"execute_claimed_ingest_run", "execute_ingest_job", "run_ingest_task"}
 
@@ -127,6 +129,8 @@ def cutover_errors(path: str, tree: ast.Module, stage: int = 0) -> list[str]:
             and "build_uid" not in {arg.arg for arg in node.args.args}
         ):
             errors.append(f"{path}:{node.lineno} PR06 存储键构造器 {node.name} 必须强制包含 build_uid 隔离参数")
+        if path == "app/services/publication/delivery.py" and name in {"KbActivePointer", "KbDocument", "active_version", "active_build_uid"}:
+            errors.append(f"{path}:{node.lineno} PR07 发件箱投递器严禁触碰生效指针或文档版本提升 ({name})")
         if isinstance(node, ast.Assert):
             for call in ast.walk(node.test):
                 if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and call.func.attr == "get" and len(call.args) == 2:
@@ -231,6 +235,10 @@ def test_no_retired_paths() -> None:
         ("app/tasks/ingest_tasks.py", "import sqlalchemy"),
         ("app/tasks/pg_dispatcher.py", "def run(poison_threshold: int = 4): pass"),
         ("app/integrations/storage.py", "def build_docpack_key(sha256, doc_uid, doc_version): pass"),
+        ("app/tasks/ingest_tasks.py", "from app.services.outbox_service import dispatch_single_outbox_event"),
+        ("app/services/publication/delivery.py", "async def _finalize_upsert_index_promotion(): pass"),
+        ("app/services/publication/delivery.py", "from app.models.document import KbActivePointer"),
+        ("app/services/publication/delivery.py", "doc.active_version = 2"),
     ],
 )
 def test_reintroduced_paths_are_detected(path: str, source: str) -> None:

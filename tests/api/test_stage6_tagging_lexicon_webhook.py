@@ -33,7 +33,7 @@ from app.integrations.storage import RustFSClient
 from app.pipelines.contracts import DOMNode, UnifiedDOM
 from app.services.document_service import execute_claimed_ingest_run
 from app.services.lexicon_service import upsert_kb_synonym
-from app.services.outbox_service import (
+from app.services.publication.delivery import (
     OUTBOX_STATUS_FAILED,
     OUTBOX_STATUS_RETRYING,
     WEBHOOK_SIGNATURE_HEADER,
@@ -1080,7 +1080,7 @@ def test_webhook_dns_fail_closed_pinned_ip_hmac_config_and_events_redaction(
                     captured_requests.append(request)
                     return httpx.Response(200, json={"ok": True})
 
-            from app.services import outbox_service as outbox_mod
+            from app.services.publication import delivery as outbox_mod
 
             monkeypatch.setattr(outbox_mod.httpx, "AsyncClient", _InspectingAsyncClient)
 

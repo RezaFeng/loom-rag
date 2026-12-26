@@ -587,6 +587,8 @@ def test_finding_3_outbox_bulk_failure_retry_and_db_index_hydration(
                 event.done_mask = 0
                 event.retry_count = 0
                 event.locked_until = None
+                event.next_retry_at = None
+                event.target_status = "PENDING"
                 await session.commit()
                 return int(event.id)
 
@@ -597,13 +599,13 @@ def test_finding_3_outbox_bulk_failure_retry_and_db_index_hydration(
                     int(event.done_mask),
                     int(event.target_mask),
                     int(event.retry_count),
-                    event.locked_until,
+                    event.next_retry_at,
                 )
 
         async def _release_outbox_backoff(event_id: int) -> None:
             async with db_session.AsyncSessionLocal() as session:
                 await session.execute(
-                    update(KbOutboxEvent).where(KbOutboxEvent.id == event_id).values(locked_until=None),
+                    update(KbOutboxEvent).where(KbOutboxEvent.id == event_id).values(locked_until=None, next_retry_at=None),
                 )
                 await session.commit()
 
@@ -621,13 +623,13 @@ def test_finding_3_outbox_bulk_failure_retry_and_db_index_hydration(
             "acked": 0,
             "failed": 1,
         }
-        done_mask, target_mask, retry_count, locked_until = asyncio.run(_load_outbox(event_id))
+        done_mask, target_mask, retry_count, next_retry_at = asyncio.run(_load_outbox(event_id))
         assert done_mask == 0
         assert target_mask >= 1
         assert retry_count == 1
-        assert locked_until is not None
+        assert next_retry_at is not None
 
-        # 退避到期后第二次干净重试：必须 ack done_mask 并释放租约锁
+        # 退避到期后第二次干净重试：必须 ack done_mask 并释放重试退避时间
         asyncio.run(_release_outbox_backoff(event_id))
         second_dispatch = asyncio.run(
             ingest_tasks.dispatch_outbox_batch_async(
@@ -639,10 +641,10 @@ def test_finding_3_outbox_bulk_failure_retry_and_db_index_hydration(
             "acked": 1,
             "failed": 0,
         }
-        done_mask_after, target_mask_after, retry_count_after, locked_until_after = asyncio.run(_load_outbox(event_id))
+        done_mask_after, target_mask_after, retry_count_after, next_retry_at_after = asyncio.run(_load_outbox(event_id))
         assert done_mask_after == target_mask_after
         assert retry_count_after == 1
-        assert locked_until_after is None
+        assert next_retry_at_after is None
 
         # 模拟进程重启或无状态多副本冷启动：清空内存倒排索引后，POST /v1/retrieve 自动从 kb_doc_chunks 水合命中
         chunk_index_store.reset()

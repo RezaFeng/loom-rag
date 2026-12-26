@@ -26,7 +26,7 @@ from app.services.ingestion.transitions import (
     reclaim_expired_attempt,
     renew_lease_and_progress,
 )
-from app.services.outbox_service import (
+from app.services.publication.delivery import (
     ack_outbox_target,
     claim_pending_outbox_batch,
     enqueue_outbox_event,

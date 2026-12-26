@@ -5,6 +5,7 @@
 """构建与发布域核心状态转换命令（verify_build_index 与 publish_verified_build）。"""
 
 from dataclasses import dataclass
+from datetime import date
 from typing import Any, cast
 
 from sqlalchemy import select, update
@@ -26,7 +27,7 @@ from app.core.transitions import (
     default_clock,
     normalize_clock_time,
 )
-from app.models.document import KbActivePointer, KbDocBuild, KbDocument, KbIngestRun
+from app.models.document import KbActivePointer, KbDocBuild, KbDocument, KbDocVersion, KbIngestRun
 from app.models.release import KbBinding
 from app.services.access.service import record_audit_log
 from app.services.documents.mutations import (
@@ -422,19 +423,21 @@ async def publish_verified_build(
         build_stmt = build_stmt.with_for_update()
     build = (await db.execute(build_stmt)).scalar_one_or_none()
 
-    # 幂等重放检测：该任务与构建均已发布成功
+    # 幂等重放检测：该任务与构建均已发布成功，或已暂存为未来生效候选构建
     if (
         run.run_status == IngestRunStatus.SUCCEEDED.value
         and run.build_uid == build_uid
         and build is not None
-        and build.build_status == BuildStatus.PUBLISHED.value
-        and pointer is not None
-        and pointer.active_build_uid == build_uid
+        and (
+            (build.build_status == BuildStatus.PUBLISHED.value and pointer is not None and pointer.active_build_uid == build_uid)
+            or (build.build_status == BuildStatus.VERIFIED.value and bool((build.manifest_json or {}).get("pending_effective")))
+        )
     ):
+        is_pending_replay = build.build_status == BuildStatus.VERIFIED.value and bool((build.manifest_json or {}).get("pending_effective"))
         return TransitionResult(
             applied=False,
             conflict_kind=TransitionConflictKind.REPLAY_IDEMPOTENT,
-            reason="already_published",
+            reason="already_staged_pending_effective" if is_pending_replay else "already_published",
             trace_id=trace_id,
             data=PublishBuildResult(
                 doc_uid=target_doc_uid,
@@ -443,9 +446,9 @@ async def publish_verified_build(
                 build_uid=build_uid,
                 retired_build_uid=None,
                 run_uid=run_uid,
-                lifecycle_status=str(doc.lifecycle_status),
+                lifecycle_status=DocumentLifecycleStatus.PENDING_EFFECTIVE.value if is_pending_replay else str(doc.lifecycle_status),
                 outcome=str(run.outcome or IngestOutcome.NORMAL.value),
-                pointer_revision=int(pointer.revision),
+                pointer_revision=int(pointer.revision) if pointer is not None else 0,
             ),
         )
 
@@ -597,6 +600,138 @@ async def publish_verified_build(
             stage="publishing",
             retryable=False,
             trace_id=trace_id,
+        )
+
+    # 核查目标源版本的生效日期（PR07-AC05：未来生效替换版本不得提前切换指针，旧版继续服务）
+    version_effective_date = (
+        await db.execute(
+            select(KbDocVersion.effective_date).where(
+                KbDocVersion.tenant_id == tenant_id,
+                KbDocVersion.kb_id == kb_id,
+                KbDocVersion.doc_uid == target_doc_uid,
+                KbDocVersion.doc_version == observed_run_ver,
+            ),
+        )
+    ).scalar_one_or_none()
+    candidate_effective_date = version_effective_date if version_effective_date is not None else lineage.effective_date
+    if candidate_effective_date is not None and candidate_effective_date > now.date():
+        staged_manifest = dict(build.manifest_json or {})
+        staged_manifest["pending_effective"] = True
+        staged_manifest["effective_date"] = candidate_effective_date.isoformat()
+        staged_manifest["candidate_run_uid"] = run_uid
+        staged_manifest["candidate_release_code"] = run.release_code
+        staged_manifest["staged_pending_at"] = now.isoformat()
+        await db.execute(
+            update(KbDocBuild)
+            .where(
+                KbDocBuild.tenant_id == tenant_id,
+                KbDocBuild.kb_id == kb_id,
+                KbDocBuild.build_uid == build_uid,
+                KbDocBuild.build_status == BuildStatus.VERIFIED.value,
+            )
+            .values(
+                docpack_object_key=docpack_object_key if docpack_object_key is not None else build.docpack_object_key,
+                manifest_json=staged_manifest,
+                update_time=now,
+                update_timestamp=now_ts,
+            )
+            .execution_options(synchronize_session="fetch"),
+        )
+        if pointer is None and str(doc.lifecycle_status) == DocumentLifecycleStatus.DRAFT.value:
+            doc_transition = await apply_lifecycle_transition(
+                db,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                doc_uid=target_doc_uid,
+                target_status=DocumentLifecycleStatus.PENDING_EFFECTIVE,
+                expected_revision=int(doc.revision),
+                active_version=0,
+                effective_date=candidate_effective_date,
+                trace_id=trace_id,
+                clock=clock,
+                auto_commit=False,
+            )
+            if not doc_transition.applied and doc_transition.conflict_kind != TransitionConflictKind.REPLAY_IDEMPOTENT:
+                if auto_commit:
+                    await db.rollback()
+                return TransitionResult(
+                    applied=False,
+                    conflict_kind=doc_transition.conflict_kind or TransitionConflictKind.STATE_CONFLICT,
+                    reason=doc_transition.reason,
+                    error_code=doc_transition.error_code,
+                    stage="publishing",
+                    retryable=doc_transition.retryable,
+                    trace_id=trace_id,
+                )
+
+        run_completed = await complete_run_in_tx(
+            db,
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            run_uid=run_uid,
+            worker_owner=worker_owner,
+            expected_epoch=expected_epoch,
+            build_uid=build_uid,
+            outcome=outcome,
+            warnings=warnings,
+            clock=clock,
+            auto_commit=False,
+        )
+        if not run_completed:
+            if auto_commit:
+                await db.rollback()
+            return TransitionResult(
+                applied=False,
+                conflict_kind=TransitionConflictKind.STALE_EPOCH_FENCED,
+                reason="run_complete_cas_zero_rows",
+                error_code="STALE_EPOCH_FENCED",
+                stage="publishing",
+                retryable=False,
+                trace_id=trace_id,
+            )
+
+        await record_audit_log(
+            db,
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            domain="publication",
+            command="stage_pending_effective_build",
+            actor=actor,
+            resource_type="build",
+            resource_uid=build_uid,
+            before_state={
+                "active_build_uid": str(pointer.active_build_uid) if pointer is not None else None,
+                "doc_lifecycle_status": str(doc.lifecycle_status),
+                "doc_active_version": int(doc.active_version),
+            },
+            after_state={
+                "pending_build_uid": build_uid,
+                "pending_doc_version": observed_run_ver,
+                "effective_date": candidate_effective_date.isoformat(),
+                "generation": observed_run_gen,
+                "run_uid": run_uid,
+            },
+            reason="暂存未来生效候选构建，到期前维持原生效指针服务",
+            trace_id=trace_id,
+            auto_commit=False,
+        )
+        if auto_commit:
+            await db.commit()
+        return TransitionResult(
+            applied=True,
+            reason="build_staged_pending_effective",
+            trace_id=trace_id,
+            data=PublishBuildResult(
+                doc_uid=target_doc_uid,
+                doc_version=observed_run_ver,
+                generation=observed_run_gen,
+                build_uid=build_uid,
+                retired_build_uid=None,
+                run_uid=run_uid,
+                lifecycle_status=DocumentLifecycleStatus.PENDING_EFFECTIVE.value,
+                outcome=outcome.value,
+                pointer_revision=int(pointer.revision) if pointer is not None else 0,
+            ),
         )
 
     # 开始原子发布写入：切换指针 -> 退场旧构建 -> 标记新构建 PUBLISHED -> 推进文档生命周期 -> 终结任务 -> 登记发件箱与审计
@@ -850,8 +985,416 @@ async def publish_verified_build(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class PendingActivationItem:
+    """单个到期未来生效候选构建的核验与激活明细。"""
+
+    tenant_id: str
+    kb_id: str
+    doc_uid: str
+    doc_version: int
+    generation: int
+    build_uid: str
+    activated: bool
+    reason: str
+    retired_build_uid: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PendingActivationSummary:
+    """未来生效候选构建到期批量激活执行摘要。"""
+
+    evaluated: int
+    activated: tuple[PendingActivationItem, ...]
+    rejected: tuple[PendingActivationItem, ...]
+    not_due_yet: int
+
+
+def _parse_manifest_effective_date(manifest: dict[str, Any]) -> date | None:
+    """从候选构建 manifest_json 中解析生效日期。"""
+    raw = manifest.get("effective_date")
+    if isinstance(raw, date):
+        return raw
+    if isinstance(raw, str) and raw.strip():
+        try:
+            return date.fromisoformat(raw.strip()[:10])
+        except ValueError:
+            return None
+    return None
+
+
+async def activate_due_pending_effective_documents(
+    db: AsyncSession,
+    *,
+    tenant_id: str | None = None,
+    kb_id: str | None = None,
+    actor: str = "scheduler",
+    trace_id: str | None = None,
+    clock: Clock = default_clock,
+    auto_commit: bool = True,
+) -> PendingActivationSummary:
+    """扫描已到期的未来生效候选构建，按全局锁序复核绑定、代际、删除与替代废止血缘后原子切换指针（PR07-AC05）。"""
+    now = normalize_clock_time(clock())
+    now_ts = int(now.timestamp())
+    today = now.date()
+    is_pg = await _is_postgresql(db)
+
+    candidate_stmt = select(KbDocBuild).where(
+        KbDocBuild.build_status == BuildStatus.VERIFIED.value,
+    )
+    if tenant_id is not None:
+        candidate_stmt = candidate_stmt.where(KbDocBuild.tenant_id == tenant_id)
+    if kb_id is not None:
+        candidate_stmt = candidate_stmt.where(KbDocBuild.kb_id == kb_id)
+    candidate_stmt = candidate_stmt.order_by(
+        KbDocBuild.doc_uid.asc(),
+        KbDocBuild.doc_version.asc(),
+        KbDocBuild.create_timestamp.asc(),
+    )
+    all_verified_builds = list((await db.execute(candidate_stmt)).scalars().all())
+
+    due_candidates: list[tuple[str, str, str, str, date]] = []
+    not_due_yet = 0
+    for item in all_verified_builds:
+        manifest = dict(item.manifest_json or {})
+        if not manifest.get("pending_effective"):
+            continue
+        eff_date = _parse_manifest_effective_date(manifest)
+        if eff_date is None:
+            continue
+        if eff_date > today:
+            not_due_yet += 1
+            continue
+        due_candidates.append(
+            (
+                str(item.tenant_id),
+                str(item.kb_id),
+                str(item.doc_uid),
+                str(item.build_uid),
+                eff_date,
+            ),
+        )
+
+    activated_items: list[PendingActivationItem] = []
+    rejected_items: list[PendingActivationItem] = []
+
+    for c_tenant, c_kb, c_doc_uid, c_build_uid, c_eff_date in due_candidates:
+        # 按全局锁序 KbBinding -> KbDocument -> KbActivePointer -> KbDocBuild 加锁并重新核验。
+        binding_stmt = select(KbBinding).where(
+            KbBinding.tenant_id == c_tenant,
+            KbBinding.kb_id == c_kb,
+        )
+        if is_pg:
+            binding_stmt = binding_stmt.with_for_update()
+        binding = (await db.execute(binding_stmt)).scalar_one_or_none()
+
+        doc_stmt = select(KbDocument).where(
+            KbDocument.tenant_id == c_tenant,
+            KbDocument.kb_id == c_kb,
+            KbDocument.doc_uid == c_doc_uid,
+        )
+        if is_pg:
+            doc_stmt = doc_stmt.with_for_update()
+        doc = (await db.execute(doc_stmt)).scalar_one_or_none()
+
+        build_stmt = select(KbDocBuild).where(
+            KbDocBuild.tenant_id == c_tenant,
+            KbDocBuild.kb_id == c_kb,
+            KbDocBuild.build_uid == c_build_uid,
+        )
+        if is_pg:
+            build_stmt = build_stmt.with_for_update()
+        build = (await db.execute(build_stmt)).scalar_one_or_none()
+        if build is None or str(build.build_status) != BuildStatus.VERIFIED.value:
+            continue
+
+        c_doc_version = int(build.doc_version)
+        c_generation = int(build.generation)
+        c_release_code = str(build.release_code)
+
+        pointer_stmt = select(KbActivePointer).where(
+            KbActivePointer.tenant_id == c_tenant,
+            KbActivePointer.kb_id == c_kb,
+            KbActivePointer.doc_uid == c_doc_uid,
+            KbActivePointer.generation == c_generation,
+        )
+        if is_pg:
+            pointer_stmt = pointer_stmt.with_for_update()
+        pointer = (await db.execute(pointer_stmt)).scalar_one_or_none()
+
+        rejection_reason: str | None = None
+        if doc is None:
+            rejection_reason = "document_not_found"
+        elif binding is not None and int(binding.active_generation) != c_generation:
+            rejection_reason = f"binding_generation_changed:build={c_generation},binding={int(binding.active_generation)}"
+        elif binding is not None and str(binding.active_release_code) != c_release_code:
+            rejection_reason = f"binding_release_changed:build={c_release_code},binding={binding.active_release_code}"
+        else:
+            lineage = await evaluate_supersession_and_lineage(
+                db,
+                tenant_id=c_tenant,
+                kb_id=c_kb,
+                doc_uid=c_doc_uid,
+                clock=clock,
+            )
+            if lineage is None or lineage.is_deleted or lineage.is_abolished_or_superseded:
+                rejection_reason = "document_deleted_or_superseded"
+            elif c_doc_version < int(doc.active_version):
+                rejection_reason = f"stale_candidate_version:build={c_doc_version},active={int(doc.active_version)}"
+
+        if rejection_reason is not None:
+            await discard_unreleased_build(
+                db,
+                tenant_id=c_tenant,
+                kb_id=c_kb,
+                build_uid=c_build_uid,
+                clock=clock,
+                auto_commit=False,
+            )
+            await record_audit_log(
+                db,
+                tenant_id=c_tenant,
+                kb_id=c_kb,
+                domain="publication",
+                command="activate_pending_effective_rejected",
+                actor=actor,
+                resource_type="build",
+                resource_uid=c_build_uid,
+                before_state={
+                    "build_status": BuildStatus.VERIFIED.value,
+                    "doc_uid": c_doc_uid,
+                    "doc_version": c_doc_version,
+                },
+                after_state={
+                    "build_status": BuildStatus.DISCARDED.value,
+                    "rejection_reason": rejection_reason,
+                },
+                reason=f"未来生效候选构建到期复核失效，已丢弃且保留当前指针: {rejection_reason}",
+                trace_id=trace_id,
+                auto_commit=False,
+            )
+            rejected_items.append(
+                PendingActivationItem(
+                    tenant_id=c_tenant,
+                    kb_id=c_kb,
+                    doc_uid=c_doc_uid,
+                    doc_version=c_doc_version,
+                    generation=c_generation,
+                    build_uid=c_build_uid,
+                    activated=False,
+                    reason=rejection_reason,
+                ),
+            )
+            continue
+
+        if doc is None:
+            continue
+        retired_build_uid: str | None = None
+        if pointer is not None:
+            if pointer.active_build_uid and pointer.active_build_uid != c_build_uid:
+                retired_build_uid = str(pointer.active_build_uid)
+                await db.execute(
+                    update(KbDocBuild)
+                    .where(
+                        KbDocBuild.tenant_id == c_tenant,
+                        KbDocBuild.kb_id == c_kb,
+                        KbDocBuild.build_uid == retired_build_uid,
+                        KbDocBuild.build_status == BuildStatus.PUBLISHED.value,
+                    )
+                    .values(
+                        build_status=BuildStatus.RETIRED.value,
+                        update_time=now,
+                        update_timestamp=now_ts,
+                    )
+                    .execution_options(synchronize_session="fetch"),
+                )
+            next_ptr_rev = int(pointer.revision) + 1
+            ptr_res = cast(
+                CursorResult[Any],
+                await db.execute(
+                    update(KbActivePointer)
+                    .where(
+                        KbActivePointer.id == pointer.id,
+                        KbActivePointer.revision == int(pointer.revision),
+                    )
+                    .values(
+                        active_build_uid=c_build_uid,
+                        active_doc_version=c_doc_version,
+                        expected_doc_version=c_doc_version,
+                        release_code=c_release_code,
+                        published_at=now,
+                        revision=next_ptr_rev,
+                        update_time=now,
+                        update_timestamp=now_ts,
+                    )
+                    .execution_options(synchronize_session="fetch"),
+                ),
+            )
+            if (ptr_res.rowcount or 0) != 1:
+                rejected_items.append(
+                    PendingActivationItem(
+                        tenant_id=c_tenant,
+                        kb_id=c_kb,
+                        doc_uid=c_doc_uid,
+                        doc_version=c_doc_version,
+                        generation=c_generation,
+                        build_uid=c_build_uid,
+                        activated=False,
+                        reason="pointer_cas_conflict",
+                    ),
+                )
+                continue
+        else:
+            db.add(
+                KbActivePointer(
+                    tenant_id=c_tenant,
+                    kb_id=c_kb,
+                    doc_uid=c_doc_uid,
+                    generation=c_generation,
+                    active_build_uid=c_build_uid,
+                    active_doc_version=c_doc_version,
+                    expected_doc_version=c_doc_version,
+                    release_code=c_release_code,
+                    published_at=now,
+                    revision=1,
+                    create_time=now,
+                    update_time=now,
+                    create_timestamp=now_ts,
+                    update_timestamp=now_ts,
+                    is_deleted=0,
+                    status=1,
+                ),
+            )
+
+        updated_manifest = dict(build.manifest_json or {})
+        updated_manifest["pending_effective"] = False
+        updated_manifest["activated_at"] = now.isoformat()
+        await db.execute(
+            update(KbDocBuild)
+            .where(
+                KbDocBuild.tenant_id == c_tenant,
+                KbDocBuild.kb_id == c_kb,
+                KbDocBuild.build_uid == c_build_uid,
+                KbDocBuild.build_status == BuildStatus.VERIFIED.value,
+            )
+            .values(
+                build_status=BuildStatus.PUBLISHED.value,
+                manifest_json=updated_manifest,
+                update_time=now,
+                update_timestamp=now_ts,
+            )
+            .execution_options(synchronize_session="fetch"),
+        )
+
+        doc_res = await apply_lifecycle_transition(
+            db,
+            tenant_id=c_tenant,
+            kb_id=c_kb,
+            doc_uid=c_doc_uid,
+            target_status=DocumentLifecycleStatus.ACTIVE,
+            expected_revision=int(doc.revision),
+            active_version=c_doc_version,
+            effective_date=c_eff_date,
+            trace_id=trace_id,
+            clock=clock,
+            auto_commit=False,
+        )
+        if not doc_res.applied and doc_res.conflict_kind != TransitionConflictKind.REPLAY_IDEMPOTENT:
+            if auto_commit:
+                await db.rollback()
+            rejected_items.append(
+                PendingActivationItem(
+                    tenant_id=c_tenant,
+                    kb_id=c_kb,
+                    doc_uid=c_doc_uid,
+                    doc_version=c_doc_version,
+                    generation=c_generation,
+                    build_uid=c_build_uid,
+                    activated=False,
+                    reason=f"lifecycle_transition_failed:{doc_res.reason}",
+                ),
+            )
+            continue
+
+        if retired_build_uid is not None:
+            await enqueue_outbox_event_in_tx(
+                db,
+                tenant_id=c_tenant,
+                kb_id=c_kb,
+                doc_uid=c_doc_uid,
+                doc_version=c_doc_version,
+                build_uid=retired_build_uid,
+                event_type=OutboxEventType.DELETE_VERSION,
+                dedup_key=f"retire:{c_tenant}:{c_kb}:{retired_build_uid}",
+                payload_json={
+                    "action": "cleanup_retired_build",
+                    "doc_uid": c_doc_uid,
+                    "retired_build_uid": retired_build_uid,
+                    "active_build_uid": c_build_uid,
+                    "generation": c_generation,
+                    "trace_id": trace_id,
+                },
+                clock=clock,
+                auto_commit=False,
+            )
+
+        await record_audit_log(
+            db,
+            tenant_id=c_tenant,
+            kb_id=c_kb,
+            domain="publication",
+            command="activate_pending_effective_document",
+            actor=actor,
+            resource_type="build",
+            resource_uid=c_build_uid,
+            before_state={
+                "retired_build_uid": retired_build_uid,
+                "doc_lifecycle_status": str(doc.lifecycle_status),
+                "doc_active_version": int(doc.active_version),
+            },
+            after_state={
+                "active_build_uid": c_build_uid,
+                "doc_lifecycle_status": DocumentLifecycleStatus.ACTIVE.value,
+                "doc_active_version": c_doc_version,
+                "effective_date": c_eff_date.isoformat(),
+                "generation": c_generation,
+            },
+            reason="未来生效候选构建到期复核通过，原子切换生效指针",
+            trace_id=trace_id,
+            auto_commit=False,
+        )
+
+        activated_items.append(
+            PendingActivationItem(
+                tenant_id=c_tenant,
+                kb_id=c_kb,
+                doc_uid=c_doc_uid,
+                doc_version=c_doc_version,
+                generation=c_generation,
+                build_uid=c_build_uid,
+                activated=True,
+                reason="activated",
+                retired_build_uid=retired_build_uid,
+            ),
+        )
+
+    await db.flush()
+    if auto_commit:
+        await db.commit()
+
+    return PendingActivationSummary(
+        evaluated=len(due_candidates),
+        activated=tuple(activated_items),
+        rejected=tuple(rejected_items),
+        not_due_yet=not_due_yet,
+    )
+
+
 __all__ = [
+    "PendingActivationItem",
+    "PendingActivationSummary",
     "PublishBuildResult",
+    "activate_due_pending_effective_documents",
     "advance_outbox_target_delivery",
     "allocate_staging_build",
     "discard_unreleased_build",

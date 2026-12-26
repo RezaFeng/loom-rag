@@ -99,6 +99,7 @@ def build_chunk_index_mapping(
                 "kb_id": {"type": "keyword"},
                 "doc_uid": {"type": "keyword"},
                 "doc_version": {"type": "integer"},
+                "generation": {"type": "integer"},
                 "build_uid": {"type": "keyword"},
                 "chunk_index": {"type": "integer"},
                 "node_id": {"type": "keyword"},
@@ -346,6 +347,65 @@ class OpenSearchGateway:
         except Exception as exc:
             if "resource_already_exists_exception" in str(exc).lower():
                 return False
+            raise
+
+    async def refresh_index(self, *, index: str) -> dict[str, Any]:
+        """显式触发目标索引刷新以保证新写入切块在后续核验查询中立即可见。"""
+        client = self._get_client()
+        response = await client.indices.refresh(index=index)
+        return dict(response) if isinstance(response, dict) else {}
+
+    async def delete_index(self, *, index: str) -> bool:
+        """幂等删除目标 OpenSearch 索引，不存在时返回 False。"""
+        client = self._get_client()
+        indices_api = client.indices
+        exists = await indices_api.exists(index=index)
+        if not exists:
+            return False
+        try:
+            await indices_api.delete(index=index)
+            return True
+        except Exception as exc:
+            if "index_not_found_exception" in str(exc).lower() or "404" in str(exc):
+                return False
+            raise
+
+    async def delete_by_query(
+        self,
+        *,
+        index: str,
+        body: dict[str, Any],
+        refresh: bool = True,
+    ) -> dict[str, Any]:
+        """按查询条件清理目标索引中的过期构建切块（索引不存在时静默返回 0 删除）。"""
+        client = self._get_client()
+        try:
+            response = await client.delete_by_query(
+                index=index,
+                body=body,
+                refresh=refresh,
+                conflicts="proceed",
+            )
+            return dict(response) if isinstance(response, dict) else {}
+        except Exception as exc:
+            if "index_not_found_exception" in str(exc).lower() or "404" in str(exc):
+                return {"deleted": 0, "not_found": True}
+            raise
+
+    async def count_documents(
+        self,
+        *,
+        index: str,
+        body: dict[str, Any] | None = None,
+    ) -> int:
+        """统计目标索引中匹配查询条件的文档总数（索引不存在时返回 0）。"""
+        client = self._get_client()
+        try:
+            response = await client.count(index=index, body=body)
+            return int(response.get("count", 0)) if isinstance(response, dict) else 0
+        except Exception as exc:
+            if "index_not_found_exception" in str(exc).lower() or "404" in str(exc):
+                return 0
             raise
 
     async def detect_server_major_version(self) -> int:

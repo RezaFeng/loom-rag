@@ -302,22 +302,18 @@ LEGACY_PRE_REFACTOR_WRITE_ALLOWLIST: dict[str, frozenset[str]] = {
             "kb_entities",
         },
     ),
-    "app/services/outbox_service.py": frozenset({"kb_outbox_events"}),
     "app/services/table_service.py": frozenset({"kb_tables_meta"}),
 }
 # 每项存量写表例外的计划退出节点（PR04–PR11），防止临时豁免永久滞留。
 LEGACY_PRE_REFACTOR_EXIT_PR: dict[str, str] = {
     "app/services/document_service.py": "PR08",
     "app/services/ontology_service.py": "PR11",
-    "app/services/outbox_service.py": "PR07",
     "app/services/table_service.py": "PR08",
 }
 # 存量外层编排服务仅允许保留事务提交（零直接写表），已随 PR03 拆解清零。
 LEGACY_PRE_REFACTOR_SESSION_COMMIT_ALLOWLIST: dict[str, str] = {}
-# 存量扁平文件中通过实例属性跨表修改的过渡上限（随 PR06/PR07 拆解同步退出）。
-LEGACY_PRE_REFACTOR_ATTR_TABLE_ALLOWLIST: dict[str, frozenset[str]] = {
-    "app/services/outbox_service.py": frozenset({"kb_documents"}),
-}
+# 存量扁平文件中通过实例属性跨表修改的过渡上限（已随 PR07 拆解清零）。
+LEGACY_PRE_REFACTOR_ATTR_TABLE_ALLOWLIST: dict[str, frozenset[str]] = {}
 # 存量扁平文件中不透明 .values(**payload) 过渡上限（新增领域服务与其余文件一律零容忍）。
 LEGACY_PRE_REFACTOR_OPAQUE_VALUES_ALLOWLIST: frozenset[str] = frozenset(
     {
@@ -361,18 +357,6 @@ LEGACY_PRE_REFACTOR_PROTECTED_COLUMN_ALLOWLIST: dict[str, frozenset[tuple[str, s
     "app/services/ontology_service.py": frozenset(
         {
             ("kb_concepts", "review_status"),
-        },
-    ),
-    "app/services/outbox_service.py": frozenset(
-        {
-            ("kb_documents", "active_build_uid"),
-            ("kb_documents", "active_version"),
-            ("kb_documents", "docpack_object_key"),
-            ("kb_documents", "lifecycle_status"),
-            ("kb_documents", "superseded_by_doc_uid"),
-            ("kb_outbox_events", "done_mask"),
-            ("kb_outbox_events", "locked_until"),
-            ("kb_outbox_events", "retry_count"),
         },
     ),
 }
@@ -1963,12 +1947,18 @@ def test_orm_write_locations_and_legacy_coupling_ceiling() -> None:
         hits = check_orm_write_ownership("app/services/documents/lifecycle.py", "app.services.documents.lifecycle", src)
         assert any("active_build_uid" in item for item in hits), f"未拦截 .values() ({label}) 修改受控列: {hits}"
 
-    # 自测 9：存量文件 outbox_service.py 在已允许的 kb_documents 跨表属性上私自新增 crash_count 写入必须被拦截。
-    outbox_drift_src = (
+    # 自测 9：存量文件 document_service.py 在已允许的 kb_documents 上私自新增 crash_count 写入必须被拦截，
+    # 且 publication/delivery.py 试图写入 kb_documents.active_version 必须被拦截。
+    doc_drift_src = (
         "from sqlalchemy import update\nfrom app.models.document import KbDocument\ndef bad():\n    return update(KbDocument).values(crash_count=9)\n"
     )
-    outbox_hits = check_orm_write_ownership("app/services/outbox_service.py", "app.services.outbox_service", outbox_drift_src)
-    assert any("crash_count" in item for item in outbox_hits), f"未拦截存量文件扩展受控列写入: {outbox_hits}"
+    doc_drift_hits = check_orm_write_ownership("app/services/document_service.py", "app.services.document_service", doc_drift_src)
+    assert any("crash_count" in item for item in doc_drift_hits), f"未拦截存量文件扩展受控列写入: {doc_drift_hits}"
+    delivery_promote_src = (
+        "from sqlalchemy import update\nfrom app.models.document import KbDocument\ndef bad():\n    return update(KbDocument).values(active_version=2)\n"
+    )
+    delivery_hits = check_orm_write_ownership("app/services/publication/delivery.py", "app.services.publication.delivery", delivery_promote_src)
+    assert any("kb_documents" in item for item in delivery_hits), f"未拦截 publication/delivery.py 越权写入 kb_documents: {delivery_hits}"
 
     # 自测 10：catalog 域禁止修改 KbBinding.revision 或无类型歧义 .revision，但允许修改 KbCatalog.revision。
     catalog_binding_hits = check_orm_write_ownership(

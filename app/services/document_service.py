@@ -101,7 +101,7 @@ from app.services.ingestion.transitions import (
 )
 from app.services.ingestion.upload_streaming import raw_write_lease_registry
 from app.services.ontology_service import link_chunks_to_ontology
-from app.services.outbox_service import dispatch_single_outbox_event, enqueue_outbox_event
+from app.services.publication.delivery import dispatch_single_outbox_event, enqueue_outbox_event
 from app.services.releases import ensure_default_binding
 from app.services.table_service import delete_structured_tables_for_document, persist_structured_tables_for_build
 from app.services.vocabulary import (
@@ -1799,6 +1799,64 @@ async def execute_claimed_ingest_run(
         settings=cfg,
     )
     promoted = bool(dispatch_result.get("acked"))
+    if promoted:
+        doc_row = (
+            await session.execute(
+                select(KbDocument).where(
+                    KbDocument.tenant_id == tenant_id,
+                    KbDocument.kb_id == kb_id,
+                    KbDocument.doc_uid == doc_uid,
+                ),
+            )
+        ).scalar_one_or_none()
+        if doc_row is not None and doc_row.lifecycle_status != DocumentLifecycleStatus.DELETED.value and doc_version >= int(doc_row.active_version or 0):
+            promote_values: dict[str, Any] = {
+                "active_version": doc_version,
+                "active_build_uid": build_uid,
+                "docpack_object_key": docpack_object_key,
+            }
+            if doc_row.lifecycle_status == DocumentLifecycleStatus.DRAFT.value or target_lifecycle == DocumentLifecycleStatus.ABOLISHED.value:
+                promote_values["lifecycle_status"] = target_lifecycle
+            if superseded_by_uid is not None:
+                promote_values["superseded_by_doc_uid"] = superseded_by_uid
+            await session.execute(
+                update(KbDocument)
+                .where(
+                    KbDocument.tenant_id == tenant_id,
+                    KbDocument.kb_id == kb_id,
+                    KbDocument.doc_uid == doc_uid,
+                )
+                .values(**promote_values),
+            )
+            if previous_build_uid and previous_build_uid != build_uid:
+                await enqueue_outbox_event(
+                    session,
+                    tenant_id=tenant_id,
+                    kb_id=kb_id,
+                    doc_uid=doc_uid,
+                    doc_version=max(1, previous_active_version),
+                    build_uid=previous_build_uid,
+                    dedup_key=deterministic_uuid5(
+                        "outbox",
+                        tenant_id,
+                        kb_id,
+                        doc_uid,
+                        max(1, previous_active_version),
+                        previous_build_uid,
+                        OutboxEventType.DELETE_VERSION.value,
+                    ),
+                    event_type=OutboxEventType.DELETE_VERSION,
+                    payload={
+                        "doc_uid": doc_uid,
+                        "previous_build_uid": previous_build_uid,
+                        "superseded_by_build_uid": build_uid,
+                        "keep_build_uid": build_uid,
+                        "reason": "blue_green_superseded",
+                    },
+                    auto_commit=False,
+                )
+            await session.commit()
+            index_store.delete_document_builds(tenant_id, kb_id, doc_uid, keep_build_uid=build_uid)
 
     return {
         "http_status": 200,

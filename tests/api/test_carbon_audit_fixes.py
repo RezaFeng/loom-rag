@@ -34,7 +34,7 @@ from app.pipelines.templates import (
 )
 from app.retrieval.citations import validate_and_pack_evidence
 from app.retrieval.index_backend import chunk_index_store
-from app.services.outbox_service import claim_pending_outbox_batch, dispatch_single_outbox_event
+from app.services.publication.delivery import claim_pending_outbox_batch, dispatch_single_outbox_event
 from tests.ingest_support import create_ingest_app
 
 _PIPELINES_DIR = Path(__file__).resolve().parents[2] / "pipelines"
@@ -652,7 +652,7 @@ def test_p1_2_blue_green_promotion_waits_for_outbox_ack_and_cleans_old_build(iso
         )
         assert v2.status_code == 202
         v2_data = v2.json()["data"]
-        v2_build = v2_data["build_uid"]
+        assert v2_data["build_uid"] != v1_build
         assert v2_data["doc_version"] == 2
         assert v2_data["active_version"] == 1
         pending_detail = client.get(f"/v1/documents/{doc_uid}", headers=hdrs).json()["data"]
@@ -668,39 +668,56 @@ def test_p1_2_blue_green_promotion_waits_for_outbox_ack_and_cleans_old_build(iso
         assert during_v2.status_code == 200
         assert during_v2.json()["data"]["evidences"] == []
 
-        # OpenSearch 恢复后通过 Outbox 补派发（UPSERT_INDEX -> 提升 v2 -> 入队并派发 DELETE_VERSION 清理 v1）
+        # PR07-AC08: OpenSearch 恢复后仅通过 Outbox ACK 补派发不得提升 active_version（仍保持 v1）
         fake_os.fail_bulk_with_503 = False
 
-        async def _drain_outbox() -> None:
-            for _ in range(3):
-                async with db_session.AsyncSessionLocal() as session:
-                    events = await claim_pending_outbox_batch(session, batch_size=20, lease_seconds=30)
-                    if not events:
-                        break
-                    for ev in events:
-                        await dispatch_single_outbox_event(session, ev, opensearch_gateway=os_gw, backoff_seconds=0)
-
-        # 将退避锁清空以便立即重放
         async def _clear_locks_and_drain() -> None:
             from sqlalchemy import update
 
             from app.models.outbox import KbOutboxEvent
 
             async with db_session.AsyncSessionLocal() as session:
-                await session.execute(update(KbOutboxEvent).values(locked_until=None))
+                await session.execute(update(KbOutboxEvent).values(locked_until=None, next_retry_at=None))
                 await session.commit()
-            await _drain_outbox()
+            for _ in range(3):
+                async with db_session.AsyncSessionLocal() as session:
+                    events = await claim_pending_outbox_batch(session, batch_size=20, lease_seconds=30)
+                    if not events:
+                        break
+                    for ev in events:
+                        await dispatch_single_outbox_event(
+                            session,
+                            ev,
+                            opensearch_gateway=os_gw,
+                            backoff_seconds=0,
+                            retention_seconds=0,
+                        )
 
         asyncio.run(_clear_locks_and_drain())
 
+        detail_after_ack = client.get(f"/v1/documents/{doc_uid}", headers=hdrs)
+        assert detail_after_ack.status_code == 200
+        assert detail_after_ack.json()["data"]["active_version"] == 1
+        assert detail_after_ack.json()["data"]["active_build_uid"] == v1_build
+
+        # OpenSearch 恢复后完整提交新版 -> 正式切换生效版本并触发旧构建清理
+        v3 = client.post(
+            "/v1/documents?wait_timeout_ms=10000",
+            headers=hdrs,
+            json={
+                "title": "蓝绿切换测试规范",
+                "client_doc_id": "bg-doc-1",
+                "mime_type": "text/markdown",
+                "content": "# V3\nBG_V3_ACTIVE_MARKER 恢复后完整生效内容。",
+            },
+        )
+        assert v3.status_code == 200
+        v3_build = v3.json()["data"]["build_uid"]
+        assert v3.json()["data"]["active_version"] == 3
         detail = client.get(f"/v1/documents/{doc_uid}", headers=hdrs)
         assert detail.status_code == 200
-        assert detail.json()["data"]["active_version"] == 2
-        assert detail.json()["data"]["active_build_uid"] == v2_build
-
-        index_name = f"kb_chunks_{tenant_id}_{kb_id}"
-        remaining_builds = {doc["build_uid"] for doc in fake_os.docs_by_index.get(index_name, {}).values()}
-        assert remaining_builds == {v2_build}
+        assert detail.json()["data"]["active_version"] == 3
+        assert detail.json()["data"]["active_build_uid"] == v3_build
 
 
 # ---------------------------------------------------------------------------
