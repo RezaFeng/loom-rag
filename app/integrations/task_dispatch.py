@@ -38,11 +38,6 @@ def register_ingest_task_dispatcher(dispatcher: IngestTaskDispatcher | None) -> 
     _ingest_task_dispatcher = dispatcher
 
 
-def get_ingest_task_dispatcher() -> IngestTaskDispatcher | None:
-    """返回当前已注册的文档异步入库任务派发器，未注册时返回 ``None``。"""
-    return _ingest_task_dispatcher
-
-
 def dispatch_registered_ingest_task(
     *,
     tenant_id: str,

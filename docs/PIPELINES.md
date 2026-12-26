@@ -1,6 +1,6 @@
 # 企业知识库组件设计提案 · 算子、流水线与仓库分层
 
-本设计补充[总体规范](ARCHITECTURE.md)。采用 Python 3.12 和 Haystack 2.x，配置示例为产品协议草案，由受控模板转换为 Haystack 组件和连接。[组件选型](reference/09-component-reuse.md)
+本设计补充[总体规范](ARCHITECTURE.md)，并与[领域边界与契约基线](DOMAIN_CONTRACTS.md)保持标识、状态机与协议一致。采用 Python 3.12 和 Haystack 2.x，配置示例为产品协议草案，由受控模板转换为 Haystack 组件和连接。[组件选型](reference/09-component-reuse.md)
 
 电力规程库可选用[领域本体与检索增强方案](ONTOLOGY.md)，按条款记录适用条件、例外和证据。方案包含算子接入、控制台演示和试点评测设计。
 
@@ -204,18 +204,19 @@ policies: [current-version@1, source-required@1]
 
 | 数据归属 | 键与主要字段 | 用途 |
 | --- | --- | --- |
-| 新增 kb_releases | tenant_id、kb_id、release_id 唯一，定义快照、编译摘要、依赖锁、创建人 | 发布后只读，支持审计与复现 |
-| 新增 kb_bindings | tenant_id、kb_id 主键，active_release、active_generation、revision | CAS 切换，记录方案与索引代际 |
-| 新增 kb_ingest_runs | run_id 主键，范围、doc_id、doc_version、generation、release_id、epoch、状态、checkpoint_ref、错误 | 每次构建的进度和恢复记录 |
-| 新增 kb_doc_builds | 范围、doc_id、doc_version、generation 唯一，选定 build_id、原件与产物清单 | 同一内容可在两代索引并存，保留旧引用 |
-| 扩展原表与映射 | 树、关系来源、表目录、检索块和对象键携带构建标识。Outbox 增加目标掩码、构建与去重键 | 精确清理，支持同一文档版本重切块 |
+| 新增 kb_releases | tenant_id、kb_id、release_code 唯一，定义快照、编译摘要、依赖锁、创建人 | 发布后只读，支持审计与复现 |
+| 新增 kb_bindings | tenant_id、kb_id 主键，active_release_code、active_generation、revision | CAS 切换，记录方案与索引代际 |
+| 新增 kb_ingest_runs | run_uid 主键，范围、doc_uid、doc_version、generation、release_code、epoch、状态、checkpoint_ref、错误 | 每次构建的进度和恢复记录 |
+| 新增 kb_doc_builds | `build_uid` 主键/唯一，`(run_uid, epoch)` 唯一；`(tenant_id, kb_id, doc_uid, doc_version, generation)` 建非唯一复合索引（允许同一源版本与代际存在多次构建尝试及 `STAGING`/`DISCARDED`/`RETIRED`/`PUBLISHED` 历史），记录原件与产物清单 | 同一源版本在重试或跨代际回填时互不覆盖，保留旧引用与审计轨迹 |
+| 新增 kb_active_pointers | `(tenant_id, kb_id, doc_uid, generation)` 唯一，指向当前已发布 `active_build_uid`、`doc_version` 与发布版本戳 | 原子切换各代际当前唯一生效构建指针，读侧与检索门控的权威真值源 |
+| 扩展原表与映射 | 树、关系来源、表目录、检索块和对象键（DocPack 与 Parquet 均按 build_uid 隔离）携带构建标识。Outbox 增加目标掩码、构建与去重键 | 精确清理，支持同一文档版本重切块 |
 
-文档版本表示源内容修订，release 表示配置版本，generation 表示一套兼容索引，build_id 表示一次隔离写入。一个文档可以只换算法而沿用源版本。沿用 kb_documents 作为当前版本和生命周期的权威记录，常规写入使用其 processing_epoch。后台重建用独立 run 的 epoch，切换前核对源版本。原七表中树的主键需加入构建标识，关系按来源构建过滤。全局废止决策和墓碑独立于构建保留。
+文档版本表示源内容修订，release_code 表示配置版本，generation 表示一套兼容索引，build_uid 表示一次隔离写入。一个文档可以只换算法而沿用源版本。九大业务域的表所有权与六类状态机详细约束见[领域边界与契约基线](DOMAIN_CONTRACTS.md)。原七表中树的主键需加入构建标识，关系按来源构建过滤。全局废止决策和墓碑独立于构建保留。
 
 ### 6.3 单文档写入与恢复
 
-1. 原件写入隔离对象路径。PG 事务登记文档、目标版本、固定方案、任务及 Outbox。用范围、上游文档 ID、源摘要、目标代际及入库计划摘要判断幂等，避免同文件重建被短路。Redis 唤醒失败由 PG 定期补投。
-2. Worker 通过 CAS 认领并续租。每次新认领分配独立 build_id，重试同一批次使用基于 build_id 和块序号的确定性 ID。丢失租约的旧进程只能写自己的暂存空间。采用构建标识可避免同版本重切后遗留尾块。
+1. 原件写入隔离对象路径。PG 事务登记文档、目标版本、固定方案、提交幂等键、任务及 Outbox。用范围、上游文档 ID、源摘要、目标代际及入库计划摘要判断幂等，避免同文件重建被短路。Redis 唤醒失败由 PG 定期补投。
+2. Worker 通过 CAS 认领并续租。每次新认领分配独立 build_uid，重试同一批次使用基于 build_uid 和块序号的确定性 ID。丢失租约的旧进程只能写自己的暂存空间。采用构建标识可避免同版本重切后遗留尾块。
 3. 逐条检查 Bulk 结果，仅重试临时失败项。对照清单核对块数、维度、对象和检索可见性，批量刷新后再激活。索引内记录可供搜索的状态，暂存块由 PG 构建门控排除。
 4. 同一 PG 事务核对最新版本、epoch、目标代际、删除状态和墓碑，选定构建，更新 active_version 与关系，写清理和通知事件。失败则旧版继续服务。删除或废止先在 PG 生效，索引异步回收。每次返回前对最终证据再做批量复核。
 5. Outbox 按事件和目标幂等消费，完成条件为所有实际目标位均已确认，单 OpenSearch 部署只要求该目标。定期清理无引用暂存物，保留在途请求、回滚窗口和有效引用所需对象。旧引用失效时明确提示版本变化。
@@ -236,10 +237,10 @@ policies: [current-version@1, source-required@1]
 
 | 入口 | 行为 |
 | --- | --- |
-| POST /v1/documents | 沿用 wait_timeout_ms、200/202 和预检 422。受理时返回 doc_id、run_id、release_id |
-| GET /v1/runs/{id} | 建议新增。返回阶段、进度、告警、失败原因与可重试状态 |
+| POST /v1/documents 与 POST /v1/documents/upload | 沿用 wait_timeout_ms、200/202 和预检 422/413。受理时返回 doc_uid、run_uid、release_code（未认领前 build_uid 可为空） |
+| GET /v1/runs/{run_uid} 与 POST /v1/runs/{run_uid}/cancel | 返回阶段、进度、告警、失败原因与可重试状态；协作取消按精确 run_uid 生效 |
 | POST /v1/retrieve | 可选 profile 指向授权库已发布的检索方案。响应包含证据、出处、降级原因、trace_id |
-| Dify /v1/dify/retrieval 与 MCP 四工具 | 适配原协议，外部知识库 ID 由服务端映射到授权范围，协议专用字段在适配层转换 |
+| Dify /v1/dify/retrieval 与 MCP 五工具（4 文档工具 + `kb_list_kbs`） | 适配原协议，外部知识库 ID 由服务端映射到授权范围，协议专用字段在适配层转换；MCP 提供 `kb_search`、`kb_inspect_doc`、`kb_read`、`kb_query_table` 与授权库发现工具 `kb_list_kbs` |
 | GET /v1/admin/operators | 建议新增。按类型返回端口、参数约束、可用版本和依赖健康状态 |
 | POST /v1/admin/releases/validate、/preview | 建议新增。校验返回编译诊断和重建范围。预览隔离写入，支持样例解析及检索对照 |
 | POST /v1/admin/kbs/{id}/releases | 建议新增。携带期望 revision 和目标方案，返回发布结果或回填任务 ID。回滚复用同一流程 |

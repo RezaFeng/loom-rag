@@ -156,12 +156,12 @@ flowchart TD
 - **热数据（OpenSearch 3.x 压缩 `_source`）**：开启 `index.codec: "zstd_no_dict"`（压缩比 ~4×，解压比 zlib 快 3–4 倍）与 **`index.knn.derived_source.enabled: true`**（自动剥离占 80% 体积的向量浮点 JSON）。50TB 提纯文本单副本 `_source` 仅 **450–600GB**（每数据节点 ~100GB NVMe）。直接内联 `chunk_text (<=4KB)`、`heading_path`、`prov_boxes`，**保证常规混合检索 + Top-50 Rerank + Unified Highlighter 原生高亮 0 次 RustFS 访问**！
 - **冷重资产（RustFS v1.1.0）**：
   - `kb-raw/{sha256[0:2]}/{sha256[2:4]}/{sha256}`：原始文件去重存储；
-  - `kb-docpack/{sha256[0:2]}/{sha256[2:4]}/{doc_id}_v{ver}.zip`：**单文档 Indexed ZIP64 归档包**（条目级独立 Zstd/Store 压缩，严禁单流 `.tar.zst`），打包存放完整 `Unified DOM`、超大表格完整 HTML、裁剪图与高清页图，支持尾部目录 HTTP Range 精确随机跳读，将亿级小对象压降至千万级防 `xl.meta` inode 爆炸；
-  - `kb-parquet/{tenant_id}/{kb_id}/{table_id}.parquet`：规整结构化明细表。
+  - `kb-docpack/{sha256[0:2]}/{sha256[2:4]}/{doc_uid}_v{doc_version}_{build_uid}.zip`：**按构建隔离的单文档 Indexed ZIP64 归档包**（条目级独立 Zstd/Store 压缩，严禁单流 `.tar.zst`），打包存放完整 `Unified DOM`、超大表格完整 HTML、裁剪图与高清页图，支持尾部目录 HTTP Range 精确随机跳读，将亿级小对象压降至千万级防 `xl.meta` inode 爆炸（注：现存旧路径 `{doc_uid}_v{ver}.zip` 将在重构 PR03/PR06 统一迁至含 `{build_uid}` 隔离键，详见[领域边界与契约基线](DOMAIN_CONTRACTS.md)）；
+  - `kb-parquet/{tenant_id}/{kb_id}/{build_uid}/{table_uid}.parquet`：按构建隔离的规整结构化明细表。
 
 ### 6.2 核心 PostgreSQL 16 DDL（全面兼容信创 `openGauss`）
 
-> *openGauss 兼容纪律*：所有 `UUIDv7 / UUIDv5` 由 Python 应用层生成（不依赖 PG 专有函数）；认证使用 `SCRAM-SHA-256`；热更新状态表设 `fillfactor = 80` 激活 HOT Update 防 MVCC 膨胀。
+> *openGauss 兼容纪律与重构口径说明*：所有 `UUIDv7 / UUIDv5` 由 Python 应用层生成（不依赖 PG 专有函数）；认证使用 `SCRAM-SHA-256`；热更新状态表设 `fillfactor = 80` 激活 HOT Update 防 MVCC 膨胀。下方 7 张表为初版概念示例 DDL；生产 ORM 模型与重构目标统一采用 `doc_uid` / `run_uid` / `build_uid` / `release_code` 标识命名，并将文档生命周期（以 `DRAFT` 替代 `INGESTING`）、入库任务、构建、方案绑定、发件箱目标与本体审核拆分为六类独立状态机，完整数据所有权与转换矩阵见[领域边界与契约基线](DOMAIN_CONTRACTS.md)与 [Pipeline 第 6 节](PIPELINES.md)。
 
 ```sql
 -- 1. 文档热状态表（窄表，高频心跳与版本栅栏，防大 JSONB 拖慢 MVCC）
@@ -363,7 +363,7 @@ CREATE INDEX idx_outbox_pending ON kb_outbox_events (seq_id) WHERE done_mask < 3
 ```
 
 ### 6.4 跨库一致性与新旧版本生命周期闭环
-1. **幂等标识**。按 build_id 与块序号生成确定性 ID。本章 DDL 和映射为基础示例，正式迁移纳入 [Pipeline 第 6 节](PIPELINES.md) 的构建、发布、绑定与目标掩码。
+1. **幂等标识**。按 `build_uid` 与块序号生成确定性 `chunk_uid`。本章 DDL 和映射为基础示例，正式表所有权、六类状态机及构建/发布/绑定/目标掩码契约以[领域边界与契约基线](DOMAIN_CONTRACTS.md)与 [Pipeline 第 6 节](PIPELINES.md) 为准。
 2. **蓝绿热切换 + 乱序防复活**：新版解析写入 `doc_version = v2` 至检索引擎后，在 PG 同事务切 `active_version = v2` 并落 Outbox 清理 `v1`；当新标准声明替代旧标准时，同时把旧标准写入 `kb_pending_lineage_tombstones`（保留 `.1/.2` 分册号、豁免“征求意见稿”），后续乱序补传的历史旧版入库前先查墓碑表，命中直接标为 `ABOLISHED`；宿主规程被替代时事务内**级联废止附属 `AMENDS` 修改单（`SUPERSEDED_CASCADE`）**。
 3. **读侧门控**。PG 批量核验授权范围、有效期、版本和生效构建。返回前复核新增引用与修订单。
 
@@ -424,25 +424,27 @@ app.services.retrieval.recall 统一下推授权租户、库与状态，历史�
 
 ---
 
-## 第 10 章：外部智能体接入协议（REST OpenAPI & 4 大原生 MCP 工具契约）
+## 第 10 章：外部智能体接入协议（REST OpenAPI & 原生 MCP 工具契约）
 
 ### 10.1 双态入库与 Dify 兼容检索 REST API
-- **文档入库 `POST /v1/documents?wait_timeout_ms=8000`**：
-  - 前置 `< 15ms` 同步预检（加密/坏包/无视觉纯扫描直接同步返回 `422`）；
-  - 小文件走 `P1_FASTTRACK` 队列，若 8s 内完结直返 `200 OK`（满足聊天拖文件秒问，支持会话临时附件 `ttl_hours`），超时平滑退化返回 `202 Accepted` + `doc_id`；
-  - 批量同步基于 `(tenant_id, kb_id, client_doc_id) + sha256` 三级幂等短路，通过 `kb_outbox_events` 同时提供 **2s 微批防风暴 Webhook** 与 **`GET /v1/events?after_seq=...` 增量拉取游标**（完美穿透国网单向防火墙隔离区）。
+- **文档入库 `POST /v1/documents?wait_timeout_ms=8000` 与 `POST /v1/documents/upload`**：
+  - 前置 `< 15ms` 同步预检（加密/坏包/无视觉纯扫描直接同步返回 `422`，超限返回 `413`）；
+  - 受理固定原件引用、方案、代际与提交幂等键，返回 `doc_uid`、`run_uid`、`release_code`（未认领前 `build_uid` 可为空）；客户端统一通过 `GET /v1/runs/{run_uid}` 查询进度、通过 `POST /v1/runs/{run_uid}/cancel` 主动取消；
+  - 控制台默认 `wait_timeout_ms=0` 直返 `202 Accepted` + `run_uid`；可选短等待仅观察已提交运行结果，超时平滑返回 `202 Accepted`；
+  - 批量同步基于 `(tenant_id, kb_id, client_doc_id) + sha256` 及提交幂等键防重，通过 `kb_outbox_events` 同时提供 **2s 微批防风暴 Webhook** 与 **`GET /v1/events?after_seq=...` 增量拉取游标**（完美穿透国网单向防火墙隔离区）。
 - **编排态直连检索**：提供标准 `/v1/retrieve` 及开箱即用的 **Dify 外部知识库协议 `/v1/dify/retrieval`**。
 
-### 10.2 无状态 MCP (`Streamable HTTP`) 4 大正交防呆原生工具
+### 10.2 无状态 MCP (`Streamable HTTP`) 原生工具契约（4 文档工具 + 1 授权库发现工具）
 
-砍除易引发百万库翻页死循环的 `kb_list_docs`，将引用追溯内化至 `kb_read`，收敛为 **4 个高正交、强防爆核心工具**（全链路由服务端硬卡 Token 天花板 + 双层 Citation 物理隔离）：
+砍除易引发百万库翻页死循环的 `kb_list_docs`，将引用追溯内化至 `kb_read`，收敛为 **4 个高正交、强防爆核心文档/证据工具 + 1 个有界授权知识库发现工具 `kb_list_kbs`**（全链路由服务端硬卡 Token 天花板 + 双层 Citation 物理隔离，详见[领域边界与契约基线](DOMAIN_CONTRACTS.md)）：
 
 | 工具名 | 核心职责 | 关键入参 | 服务端防爆与智能设计 |
 | :--- | :--- | :--- | :--- |
 | **`kb_search`** | 主力混合检索 + 分面透视 | `query`, `kb_ids[]`, `filters` (标签/年份/文号), `top_k` (≤10), `include_abolished` | 硬上限 `<= 3.5k tokens`；自动附带命中文档的**标签分面统计 `facets`**；自动置顶挂接 `AMENDS` 修订补丁警示；文本内仅嵌 `[ref:c1]`，BBox 走 `_meta.citations`。 |
-| **`kb_inspect_doc`** | 查看文档目录树与表格清单 | `doc_id`, `part` (分片页码) | **短文档（`total_tokens <= 2000`）单次直接内联返回全文**（省掉多余 Tool Call）；长文档返回折叠目录树 + 内含结构化表清单（`table_id` + 列名）。 |
-| **`kb_read`** | 按条款/节点/页码精读与引用追踪 | `doc_id`, `node_id` 或 `page_range`, `cursor` | 硬上限 `<= 6k tokens`（段落/表行安全截断）；自动附带父章前提导言、**强制置顶关联 `AMENDS` 修订通知**、返回文内 `refs_out` 跳转句柄与无状态 HMAC `next_cursor`（含下一节标题剧透与 `STOP_IF_SUFFICIENT` 止损提示）。 |
-| **`kb_query_table`** | 结构化大表精确筛选与聚合计算 | `table_id`, `filters[]`, `group_by[]`, `aggregations[]`, `order_by`, `limit` (≤50) | Parquet+DuckDB 只读沙箱执行；模糊列名自动纠偏；超 50 行硬截断并**自动附带全量命中行的数值统计摘要 `summary_stats`（count/min/max/avg/sum）**。 |
+| **`kb_inspect_doc`** | 查看文档目录树与表格清单 | `doc_uid`（兼容 `doc_id`）, `part` (分片页码) | **短文档（`total_tokens <= 2000`）单次直接内联返回全文**（省掉多余 Tool Call）；长文档返回折叠目录树 + 内含结构化表清单（`table_uid` + 列名）。 |
+| **`kb_read`** | 按条款/节点/页码精读与引用追踪 | `doc_uid`（兼容 `doc_id`）, `node_id` 或 `page_range`, `cursor` | 硬上限 `<= 6k tokens`（段落/表行安全截断）；自动附带父章前提导言、**强制置顶关联 `AMENDS` 修订通知**、返回文内 `refs_out` 跳转句柄与无状态 HMAC `next_cursor`（含下一节标题剧透、版本变更检测与 `STOP_IF_SUFFICIENT` 止损提示）。 |
+| **`kb_query_table`** | 结构化大表精确筛选与聚合计算 | `table_uid`（兼容 `table_id`）, `filters[]`, `group_by[]`, `aggregations[]`, `order_by`, `limit` (≤50) | Parquet+DuckDB 只读沙箱执行；模糊列名自动纠偏；超 50 行硬截断并**自动附带全量命中行的数值统计摘要 `summary_stats`（count/min/max/avg/sum）**。 |
+| **`kb_list_kbs`** | 发现当前连接已授权的知识库摘要 | `keyword`（可选名称/标识过滤） | 仅返回当前鉴权主体有权限访问的知识库清单（`kb_id`、名称、文档/切块/表格统计、当前发布编码与默认库标识），用于多库路由，**绝不枚举文档列表**。 |
 
 ### 10.3 白盒诊断与测试控制台专用 REST 接口（仅 `KB_ENABLE_CONSOLE=true` 或内网管理鉴权放行）
 - **`POST /v1/retrieve` 扩展参数 `debug_trace: true`**：在响应中附带 `trace.stages[]`，逐算子返回 `stage_name`、`duration_ms`、词法/同义词扩展词、各路原始分与 DBSF 归一化分、QuDAR 动态权重 $(w_{\text{bm25}}, w_{\text{dense}})$、标签 Soft Boost 乘数、`RefWalk` 与 `AMENDS` 补召回列表、Rerank 前后名次位移及 Cholesky DPP 剔除明细。
@@ -476,7 +478,7 @@ app.services.retrieval.recall 统一下推授权租户、库与状态，历史�
   - **高可读性排版与渐进式披露**：全站正文、表格主列、按钮、输入框与下划线 Tabs 统一采用 `14px` 基准字号（控件高 `36px`）、`#FFFFFF` 主画布 + `#F5F7FB` 侧栏 + `#2264E5` 电网蓝主色；主界面只保留自然中文业务信息，底层 10 算子耗时、分数拆解、页级探针轨迹与原始 JSON 均收纳于右侧滑出抽屉 `AppDrawer` 按需展开。
 
 - **高频调试工作台动效纪律（Motion Gate）**：
-  - 应用根部统一包裹 `AnimateUIProvider`（`@animate-ui/react/provider`，设置 **`tempo={0.85}`** 获得干脆利落的工程工作台响应节奏）与 `ReducedMotionConfig`（完整响应系统 `prefers-reduced-motion` 无障碍设置）；
+  - 应用根部统一包裹 `AnimateUIProvider`（`@animate-ui/react/provider`，对齐 [DESIGN.md](../DESIGN.md) 云桌面性能预算设置 **`tempo={0.75}`**）与 `ReducedMotionConfig`（完整响应系统 `prefers-reduced-motion` 无障碍设置）；
   - 高频操作（Tab 切换、DOM 树折叠展开、菜单高亮、快捷键面板）仅使用短促物理弹簧 `spring.press` / `transition.menu` / `spring.highlight`，**禁止无意义的入场等待与 hover 缩放抖动**；所有动效参数从 `@animate-ui/react/utils/motion` Token 读取并通过 `useTempoTransition()` 继承全局节拍。
 
 ### 11.3 五大核心测试与白盒调优工作台设计
@@ -496,9 +498,9 @@ app.services.retrieval.recall 统一下推授权租户、库与状态，历史�
    - 支持切换 `/v1/retrieve`（开启 `debug_trace: true`）与 `/v1/dify/retrieval` 协议，配置 `top_k`、`include_abolished` 与显式 `tag_facets` 过滤；
    - 左侧输出带 `[ref:c1]` 锚点的最终结果与 `facets` 分面分布（悬浮/点击 `[ref:c1]` 由 Base UI `PreviewCard` / `Sheet` 丝滑弹出原页截图并高亮对应 `BBox`，并醒目展示置顶注入的 **`AMENDS` 局部修订警示卡**）；
    - 右侧以 `@animate-ui/react/primitives/base-ui/accordion` 展开 **10 算子耗时与中间态瀑布流**：对比 BM25/Dense 原始分 → DBSF 归一化分 → QuDAR Margin 动态权重 → 标签 Soft Boost → `RefWalk` 引用补召回 → Rerank 名次位移 → Cholesky DPP 剔除项。
-4. **原生 MCP 4 工具交互游乐场（MCP Tool Playground）**：
-   - **单工具调测模式**：内置 MCP `Streamable HTTP` 客户端，提供表单化调用 `kb_search`、`kb_inspect_doc`、`kb_read`（一键沿 HMAC `next_cursor` 翻页）、`kb_query_table`（可视化拼装 JSON 过滤聚合 DSL，校验模糊列名纠偏与 `summary_stats`），双栏对比“送给 LLM 的精简正文 Token 数”与“旁路 `_meta.citations` 坐标 JSON（基于 Animate UI `CodeBlock` + `CopyButton`）”；
-   - **端到端 ReAct 联调模式**：可选直连内网 `Qwen 3.5+` 挂载 4 个 MCP 工具跑真实多跳问答，实时可视化展示模型每一轮 Tool Call 轨迹与最终带高亮溯源的答案。
+4. **原生 MCP 工具交互调测台（MCP Tool Playground）**：
+   - **单工具协议调测模式**：内置无状态 MCP `Streamable HTTP` 客户端，提供表单化调用 `kb_list_kbs`、`kb_search`、`kb_inspect_doc`、`kb_read`（一键沿 HMAC `next_cursor` 翻页并校验版本失效提示）与 `kb_query_table`（可视化拼装 JSON 过滤聚合 DSL，校验模糊列名纠偏与 `summary_stats`），双栏对比“送给上游智能体的精简正文 Token 数”与“旁路 `_meta.citations` 坐标 JSON（基于 Animate UI `CodeBlock` + `CopyButton`）”。
+   - **产品边界说明**：多轮对话、智能体 ReAct 编排与最终答案生成由上游智能体平台（如 Loom / Dify）承担，本控制台不内置聊天问答模块。
 5. **自生长标签池、语料自举词库与新旧版本血缘台（Tagging, Lexicon & Lineage）**：
    - 按 5 大元维度浏览/手动归并 `kb_canonical_tags` 标准标签池，审计 `Spec-Diff Veto` 拦截日志；
    - 一键触发并预览语料自举生成的 IK 分词词表与租户同义词表；
@@ -512,7 +514,7 @@ web/
 ├── package.json                # react 19, @base-ui/react ^1.8, @animate-ui/react ^2.0, motion ^14
 ├── vite.config.ts              # 静态构建至 dist/ + 本地 /v1 与 /mcp 代理
 └── src/
-    ├── main.tsx                # AnimateUIProvider (tempo=0.85) + ReducedMotionConfig + QueryClient
+    ├── main.tsx                # AnimateUIProvider (tempo=0.75) + ReducedMotionConfig + QueryClient
     ├── components/
     │   ├── ui/                 # 由 @animate-ui/cli 动画化后的 Base UI 基础组件
     │   └── animate-ui/         # 按需引入的 registry 扩展（icons, buttons, code-block）
@@ -520,7 +522,7 @@ web/
     │   ├── dashboard/          # 多租户沙箱 + 视觉引擎健康态 + QoS 水位监控
     │   ├── ingest-xray/        # 上传测试 + 原页 5层/BBox 叠加画布 + DOM/Table/Chunk 透视
     │   ├── retrieval-lab/      # 10 算子白盒瀑布流 + PreviewCard 溯源高亮
-    │   ├── mcp-playground/     # 4 工具手动调测 + Qwen 3.5+ ReAct 端到端联调
+    │   ├── mcp-playground/     # 5 工具无状态协议调测（4 文档工具 + kb_list_kbs 授权库发现）
     │   └── taxonomy-lineage/   # 动态标签池 + 语料自举词库 + 版本墓碑血缘管理
     └── lib/
         ├── api-client.ts       # 强类型 REST / SSE 客户端（统一透传 X-Tenant-ID / X-KB-ID）

@@ -2,22 +2,17 @@
 # @Time    : 2026-12-24 18:35:00
 # @Author  : yangyuexiong
 # @File    : mcp.py
-"""无状态 MCP（Streamable HTTP）JSON-RPC 2.0 协议与四大正交防爆工具契约。"""
+"""无状态 MCP（Streamable HTTP）JSON-RPC 2.0 协议与五项正交防爆工具契约。"""
 
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-JSONRPC_VERSION = "2.0"
-MCP_PROTOCOL_VERSION = "2025-03-26"
 MCP_SERVER_NAME = "loom-rag-mcp"
 MCP_SERVER_VERSION = "1.0.0"
 
-JSONRPC_PARSE_ERROR = -32700
-JSONRPC_INVALID_REQUEST = -32600
 JSONRPC_METHOD_NOT_FOUND = -32601
 JSONRPC_INVALID_PARAMS = -32602
-JSONRPC_INTERNAL_ERROR = -32603
 
 KB_SEARCH_MAX_TOKENS_CAP = 3500
 KB_SEARCH_DEFAULT_TOP_K = 8
@@ -59,14 +54,6 @@ class JsonRpcRequest(BaseModel):
         if isinstance(value, bool):
             raise ValueError("JSON-RPC id 不能为布尔类型")
         return value
-
-
-class JsonRpcErrorObject(BaseModel):
-    """JSON-RPC 2.0 标准错误对象。"""
-
-    code: int = Field(..., description="JSON-RPC 2.0 标准错误码")
-    message: str = Field(..., description="可读错误摘要")
-    data: Any = Field(default=None, description="可选结构化错误详情")
 
 
 class McpToolCallParams(BaseModel):
@@ -490,12 +477,8 @@ def get_mcp_tool_descriptors() -> list[dict[str, Any]]:
 
 
 __all__ = [
-    "JSONRPC_INTERNAL_ERROR",
     "JSONRPC_INVALID_PARAMS",
-    "JSONRPC_INVALID_REQUEST",
     "JSONRPC_METHOD_NOT_FOUND",
-    "JSONRPC_PARSE_ERROR",
-    "JSONRPC_VERSION",
     "KB_INSPECT_FAST_PATH_MAX_TOKENS",
     "KB_QUERY_TABLE_MAX_LIMIT",
     "KB_READ_DEFAULT_MAX_TOKENS",
@@ -503,10 +486,8 @@ __all__ = [
     "KB_SEARCH_DEFAULT_TOP_K",
     "KB_SEARCH_MAX_TOKENS_CAP",
     "KB_SEARCH_MAX_TOP_K",
-    "MCP_PROTOCOL_VERSION",
     "MCP_SERVER_NAME",
     "MCP_SERVER_VERSION",
-    "JsonRpcErrorObject",
     "JsonRpcRequest",
     "McpInspectDocArgs",
     "McpListKbsArgs",

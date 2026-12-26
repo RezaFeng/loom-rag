@@ -2,7 +2,7 @@
 # @Time    : 2026-12-24 18:40:00
 # @Author  : yangyuexiong
 # @File    : mcp_service.py
-"""无状态 MCP（Streamable HTTP）JSON-RPC 2.0 调度与四大防爆核心工具实现。"""
+"""无状态 MCP（Streamable HTTP）工具调度与五项防爆核心工具实现。"""
 
 import base64
 import binascii
@@ -42,23 +42,19 @@ from app.models.taxonomy import KbTableMeta
 from app.schemas.mcp import (
     JSONRPC_INVALID_PARAMS,
     JSONRPC_METHOD_NOT_FOUND,
-    JSONRPC_VERSION,
     KB_INSPECT_FAST_PATH_MAX_TOKENS,
     KB_QUERY_TABLE_MAX_LIMIT,
     KB_READ_DEFAULT_MAX_TOKENS,
     KB_READ_MAX_TOKENS_CAP,
     KB_SEARCH_MAX_TOKENS_CAP,
     KB_SEARCH_MAX_TOP_K,
-    MCP_PROTOCOL_VERSION,
     MCP_SERVER_NAME,
     MCP_SERVER_VERSION,
-    JsonRpcRequest,
     McpInspectDocArgs,
     McpListKbsArgs,
     McpQueryTableArgs,
     McpReadArgs,
     McpSearchArgs,
-    McpToolCallParams,
     get_mcp_tool_descriptors,
 )
 from app.services.release_service import list_knowledge_bases
@@ -825,12 +821,10 @@ async def _load_outgoing_references_for_slice(
 
 
 def _index_citations_by_ref_id(raw_citations: Any) -> dict[str, dict[str, Any]]:
-    """将 ``_meta.citations`` 列表或字典标准化为按 ``ref_id`` 索引的字典。"""
-    if isinstance(raw_citations, dict):
-        return {str(key): dict(val) for key, val in raw_citations.items() if isinstance(val, dict)}
-    if isinstance(raw_citations, list):
-        return {str(item["ref_id"]): dict(item) for item in raw_citations if isinstance(item, dict) and item.get("ref_id")}
-    return {}
+    """将 ``_meta.citations`` 列表标准化为按 ``ref_id`` 索引的字典。"""
+    if not isinstance(raw_citations, list):
+        return {}
+    return {str(item["ref_id"]): dict(item) for item in raw_citations if isinstance(item, dict) and item.get("ref_id")}
 
 
 async def execute_mcp_search(
@@ -1738,36 +1732,6 @@ def _render_tool_text(tool_name: str, payload: dict[str, Any]) -> str:
     return json.dumps(payload, ensure_ascii=False)
 
 
-def build_jsonrpc_result(req_id: str | int | None, result: dict[str, Any]) -> dict[str, Any]:
-    """构建标准 JSON-RPC 2.0 成功响应信封。"""
-    return {
-        "jsonrpc": JSONRPC_VERSION,
-        "id": req_id,
-        "result": result,
-    }
-
-
-def build_jsonrpc_error(
-    req_id: str | int | None,
-    *,
-    code: int,
-    message: str,
-    data: Any = None,
-) -> dict[str, Any]:
-    """构建标准 JSON-RPC 2.0 错误响应信封。"""
-    error_obj: dict[str, Any] = {
-        "code": int(code),
-        "message": message,
-    }
-    if data is not None:
-        error_obj["data"] = data
-    return {
-        "jsonrpc": JSONRPC_VERSION,
-        "id": req_id,
-        "error": error_obj,
-    }
-
-
 async def execute_mcp_list_kbs(
     db: AsyncSession,
     *,
@@ -1965,192 +1929,11 @@ async def handle_mcp_http_request(
     )
 
 
-async def dispatch_mcp_jsonrpc(
-    db: AsyncSession,
-    *,
-    rpc_request: JsonRpcRequest,
-    tenant_id: str,
-    kb_id: str,
-    authorized_kb_ids: frozenset[str],
-    allow_historical: bool,
-    storage_client: RustFSClient | None = None,
-    opensearch_gateway: OpenSearchGateway | None = None,
-    model_gateway: ModelGatewayClient | None = None,
-    settings: BaseConfig | None = None,
-) -> tuple[int, dict[str, Any] | None]:
-    """执行无状态 MCP JSON-RPC 2.0 方法分发，返回 ``(http_status, body_or_none)``。"""
-    method = rpc_request.method
-    req_id = rpc_request.id
-    params = rpc_request.params
-
-    if method in {"notifications/initialized", "notifications/cancelled"}:
-        if req_id is None:
-            return (202, None)
-        return (200, build_jsonrpc_result(req_id, {}))
-
-    if method == "initialize":
-        return (
-            200,
-            build_jsonrpc_result(
-                req_id,
-                {
-                    "protocolVersion": MCP_PROTOCOL_VERSION,
-                    "capabilities": {
-                        "tools": {
-                            "listChanged": False,
-                        },
-                    },
-                    "serverInfo": {
-                        "name": MCP_SERVER_NAME,
-                        "version": MCP_SERVER_VERSION,
-                    },
-                },
-            ),
-        )
-
-    if method == "ping":
-        return (200, build_jsonrpc_result(req_id, {}))
-
-    if method == "tools/list":
-        return (
-            200,
-            build_jsonrpc_result(
-                req_id,
-                {
-                    "tools": get_mcp_tool_descriptors(),
-                },
-            ),
-        )
-
-    if method == "tools/call":
-        if not isinstance(params, dict):
-            return (
-                200,
-                build_jsonrpc_error(
-                    req_id,
-                    code=JSONRPC_INVALID_PARAMS,
-                    message="tools/call 缺少有效的 params 对象",
-                ),
-            )
-        try:
-            call_params = McpToolCallParams.model_validate(params)
-        except ValidationError as exc:
-            return (
-                200,
-                build_jsonrpc_error(
-                    req_id,
-                    code=JSONRPC_INVALID_PARAMS,
-                    message="tools/call 参数校验失败",
-                    data=exc.errors(),
-                ),
-            )
-
-        tool_name = call_params.name
-        tool_args = call_params.arguments
-
-        try:
-            structured = await execute_mcp_tool_call(
-                db,
-                tool_name=tool_name,
-                arguments=tool_args,
-                tenant_id=tenant_id,
-                kb_id=kb_id,
-                authorized_kb_ids=authorized_kb_ids,
-                allow_historical=allow_historical,
-                storage_client=storage_client,
-                opensearch_gateway=opensearch_gateway,
-                model_gateway=model_gateway,
-                settings=settings,
-            )
-        except McpMethodNotFoundError as exc:
-            return (
-                200,
-                build_jsonrpc_error(
-                    req_id,
-                    code=JSONRPC_METHOD_NOT_FOUND,
-                    message=exc.message,
-                ),
-            )
-        except ValidationError as exc:
-            return (
-                200,
-                build_jsonrpc_error(
-                    req_id,
-                    code=JSONRPC_INVALID_PARAMS,
-                    message=f"工具 {tool_name} 入参校验失败",
-                    data=exc.errors(),
-                ),
-            )
-        except McpInvalidParamsError as exc:
-            return (
-                200,
-                build_jsonrpc_error(
-                    req_id,
-                    code=JSONRPC_INVALID_PARAMS,
-                    message=exc.message,
-                    data={
-                        "error_code": exc.error_code,
-                        **({"detail": exc.data} if exc.data is not None else {}),
-                    },
-                ),
-            )
-        except CustomException as exc:
-            return (
-                200,
-                build_jsonrpc_result(
-                    req_id,
-                    {
-                        "content": [
-                            {
-                                "type": "text",
-                                "text": str(exc.detail),
-                            },
-                        ],
-                        "structuredContent": {
-                            "error": str(exc.detail),
-                            "status_code": int(exc.status_code),
-                            "custom_code": int(exc.custom_code),
-                        },
-                        "isError": True,
-                    },
-                ),
-            )
-
-        return (
-            200,
-            build_jsonrpc_result(
-                req_id,
-                {
-                    "content": [
-                        {
-                            "type": "text",
-                            "text": _render_tool_text(tool_name, structured),
-                        },
-                    ],
-                    "structuredContent": structured,
-                    "isError": False,
-                },
-            ),
-        )
-
-    return (
-        200,
-        build_jsonrpc_error(
-            req_id,
-            code=JSONRPC_METHOD_NOT_FOUND,
-            message=f"不支持的 JSON-RPC 方法: {method}",
-        ),
-    )
-
-
 __all__ = [
     "McpHttpResponse",
     "McpInvalidParamsError",
     "McpMethodNotFoundError",
-    "build_jsonrpc_error",
-    "build_jsonrpc_result",
     "decode_and_verify_read_cursor",
-    "dispatch_mcp_jsonrpc",
     "encode_read_cursor",
     "execute_mcp_inspect_doc",
     "execute_mcp_list_kbs",

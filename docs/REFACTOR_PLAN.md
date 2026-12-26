@@ -10,7 +10,7 @@
 
 内部代码、数据模型和控制台契约可以重建。外部 REST、Dify、MCP 的变更通过协议样例和版本说明交付。有需要保留的数据时走经过验证的迁移或导入路径。第一个验收环境使用独立空库和隔离的对象桶及索引。
 
-设计依据见 [产品范围](../PRODUCT.md)、[工程约束](../BACKEND_GUIDELINES.md)、[总体架构](ARCHITECTURE.md)、[流水线与实施顺序](PIPELINES.md)、[运行时决策](ADR-0001-haystack-v2-runtime.md) 和 [本体决策](ONTOLOGY.md)。
+设计依据见 [产品范围](../PRODUCT.md)、[工程约束](../BACKEND_GUIDELINES.md)、[领域边界与契约基线](DOMAIN_CONTRACTS.md)、[总体架构](ARCHITECTURE.md)、[流水线与实施顺序](PIPELINES.md)、[运行时决策](ADR-0001-haystack-v2-runtime.md) 和 [本体决策](ONTOLOGY.md)。
 
 ## 2. 先确定的架构决策
 
@@ -119,6 +119,8 @@
 
 ## 5. 按依赖交付的开发计划
 
+从 [PR01–PR13 规格索引](specs/README.md) 进入对应交付单元。下表维护范围和依赖，规格定义逐项验收条件和验证入口。提交时按 [证据表](specs/TEMPLATE.md) 记录实际结果。
+
 PR 编号代表可验收的交付单元。跨迁移、后端与界面的单元可以再按独立可合并的变化拆小。每个单元附上实际执行记录和重放方法。首次端到端演示包含 PR 01 至 08。PR 09 至 13 负责覆盖剩余一期范围和交付条件。
 
 阶段 A 用固定数据运行真实 PG 事务，阶段 B 逐个接入外部系统。每完成一个 PR，演示范围向前延伸一步。PR 04 演示同一事务竞争只有一个认领成功，PR 05 演示浏览器刷新仍能找到已受理任务，PR 06 展示真实 PDF 的构建清单，PR 07 展示可查的索引和失败换版，PR 08 展示同一条款从命中到原文的完整路径。
@@ -157,12 +159,12 @@ PR 编号代表可验收的交付单元。跨迁移、后端与界面的单元�
 
 ### 首个迭代可直接领取的任务
 
-- [ ] 列出当前数据库 revision 和现有外部调用方。工作区仍含 0002、0003 建聊天表以及 0004 删表的迁移。若都未对外发布且环境可重建，整理成无聊天表的迁移基线。已使用这些 revision 的环境另行核验数据归属、PG 布尔默认值、升级及恢复路径。保留已有数据直到迁移核验通过。
-- [ ] 修订三处设计差异。DocPack 按构建隔离，受理响应按 run_uid 追踪，MCP 契约明确四个文档工具和工作区新增的 kb_list_kbs 库发现工具。协议列表、实际注册和示例做一致性检查。
-- [ ] 建立演示库 A、无访问权限的库 B，以及包含已知条款、文档版本和页码的 Markdown 与 PDF 样本。保存一套查询、精读、更新、删除及预期结果。
+- [ ] 列出当前数据库 revision 和现有外部调用方。工作区仍含 0002、0003 建聊天表以及 0004 删表的迁移。若都未对外发布且环境可重建，整理成无聊天表的迁移基线。已使用这些 revision 的环境另行核验数据归属、PG 布尔默认值、升级及恢复路径。保留已有数据直到迁移核验通过。（PR 01 已在 [DOMAIN_CONTRACTS.md](DOMAIN_CONTRACTS.md) §1.2 与 §3.3 完成本地 revision、存量 SQLite 数据核查与调用方迁移矩阵盘点，隔离 PostgreSQL 16 布尔默认值与升降级核验待 PR 02/03 完成。）
+- [x] 修订三处设计差异。DocPack 按构建隔离，受理响应按 run_uid 追踪，MCP 契约明确四个文档工具和工作区新增的 kb_list_kbs 库发现工具。协议列表、实际注册和示例做一致性检查。（已在 [DOMAIN_CONTRACTS.md](DOMAIN_CONTRACTS.md)、[ARCHITECTURE.md](ARCHITECTURE.md)、[PIPELINES.md](PIPELINES.md)、[DESIGN.md](../DESIGN.md) 与自动化测试中对齐校验。）
+- [x] 建立演示库 A、无访问权限的库 B，以及包含已知条款、文档版本和页码的 Markdown 与 PDF 样本。保存一套查询、精读、更新、删除及预期结果。（见 [tests/fixtures/pr01_baseline/](../tests/fixtures/pr01_baseline/samples.py) 与 [protocol_examples.json](../tests/fixtures/pr01_baseline/protocol_examples.json)。）
 - [ ] 给环境提供启动、停止、迁移、导入固定样本和执行单条端到端验收的命令。将配置分成必需依赖、可选模型和测试替身，生产配置缺项时显示对应能力不可用。
 - [ ] 建立持续集成任务，覆盖 Ruff、类型检查、依赖方向、迁移、PG 并发、真实 Worker、协议回放、前端构建与浏览器测试。真实集成进程和普通单元测试使用显式配置。
-- [ ] 定义状态转换表和响应样例，先验收相同请求重放、两个 Worker 争抢、v1 已发布而 v2 失败、删除与发布竞争四条路径。
+- [ ] 定义状态转换表和响应样例，先验收相同请求重放、两个 Worker 争抢、v1 已发布而 v2 失败、删除与发布竞争四条路径。（状态转换表与 15 场景协议样例已在 PR 01 固化于 [domain_contracts.py](../app/core/domain_contracts.py) 与 [protocol_examples.json](../tests/fixtures/pr01_baseline/protocol_examples.json)，四条真实 PostgreSQL 并发事务路径待 PR 04 验收。）
 
 ## 6. 发布验收与回退
 

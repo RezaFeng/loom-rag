@@ -272,6 +272,7 @@ source_modules = [
     "app.models",
     "app.utils",
     "app.core.config",
+    "app.core.domain_contracts",
     "app.core.enums",
     "app.core.custom_exception",
     "app.core.executor",

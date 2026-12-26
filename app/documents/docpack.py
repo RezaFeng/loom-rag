@@ -165,18 +165,6 @@ _CUSTOM_CODECS: dict[int, CompressionCodec] = {
 }
 
 
-def register_docpack_codec(codec: CompressionCodec) -> None:
-    """注册自定义归档压缩编解码器（如可选的 Zstd 93 编解码器）。"""
-    if codec.method_id in (ZIP_METHOD_STORE, ZIP_METHOD_DEFLATE):
-        raise ValueError(f"不允许覆盖内置 ZIP 压缩方式: {codec.method_id}")
-    _CUSTOM_CODECS[codec.method_id] = codec
-
-
-def unregister_docpack_codec(method_id: int) -> None:
-    """注销已注册的自定义归档压缩编解码器。"""
-    _CUSTOM_CODECS.pop(method_id, None)
-
-
 def get_docpack_codec(method_id: int) -> CompressionCodec | None:
     """按 ZIP 压缩方式编号查询已注册的自定义编解码器。"""
     return _CUSTOM_CODECS.get(method_id)
@@ -520,7 +508,6 @@ def build_indexed_zip64_docpack(
     chunks_payload: list[dict[str, Any]],
     extra_entries: dict[str, bytes] | None = None,
     preferred_compression: int = ZIP_METHOD_ZSTD,
-    prefer_zstd: bool | None = None,
 ) -> bytes:
     """构建显式标准 ZIP64 结构的 Indexed DocPack 归档字节流。
 
@@ -535,17 +522,10 @@ def build_indexed_zip64_docpack(
         chunks_payload: 序列化后的文档切块列表。
         extra_entries: 可选附加条目字典（如 ``tables/{node_id}.html`` 或图片资产）。
         preferred_compression: 可压缩条目的首选 ZIP 压缩方式，默认 ``ZIP_METHOD_ZSTD`` (93)。
-        prefer_zstd: 向后兼容开关；显式传入 ``True``/``False`` 时覆盖 ``preferred_compression``。
 
     Returns:
         可通过 ``DocPackRangeReader`` 按 Range 随机访问的标准 ZIP64 字节流。
     """
-    effective_compression = preferred_compression
-    if prefer_zstd is True:
-        effective_compression = ZIP_METHOD_ZSTD
-    elif prefer_zstd is False:
-        effective_compression = ZIP_METHOD_DEFLATE
-
     dom_bytes = json.dumps(dom_payload, ensure_ascii=False, indent=2).encode("utf-8")
     chunks_bytes = json.dumps(chunks_payload, ensure_ascii=False, indent=2).encode("utf-8")
 
@@ -601,7 +581,7 @@ def build_indexed_zip64_docpack(
         method, codec_name, compressed_bytes = _select_compression(
             entry_name,
             raw_bytes,
-            preferred_compression=effective_compression,
+            preferred_compression=preferred_compression,
         )
         crc_val = zlib.crc32(raw_bytes) & _ZIP_UINT32_MAX
         sha_val = hashlib.sha256(raw_bytes).hexdigest()
@@ -902,8 +882,6 @@ __all__ = [
     "RangeReadableStorage",
     "build_indexed_zip64_docpack",
     "get_docpack_codec",
-    "register_docpack_codec",
-    "unregister_docpack_codec",
     "zstd_compress",
     "zstd_decompress_bounded",
 ]

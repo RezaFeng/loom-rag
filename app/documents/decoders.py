@@ -1067,12 +1067,6 @@ def _parse_pdf_literal_bytes(data: bytes, start: int) -> tuple[bytes, int]:
     return bytes(out), pos
 
 
-def _parse_pdf_literal_string(data: bytes, start: int) -> tuple[str, int]:
-    """从 ``(`` 位置解析 PDF 字面量字符串并解码为文本。"""
-    raw_bytes, next_pos = _parse_pdf_literal_bytes(data, start)
-    return _decode_pdf_bytes_to_str(raw_bytes), next_pos
-
-
 def _parse_pdf_hex_bytes(data: bytes, start: int) -> tuple[bytes, int]:
     """从 ``<`` 位置解析 PDF 十六进制字符串的原始字节。"""
     end = data.find(b">", start + 1)
@@ -1086,12 +1080,6 @@ def _parse_pdf_hex_bytes(data: bytes, start: int) -> tuple[bytes, int]:
     except ValueError:
         return b"", end + 1
     return decoded_bytes, end + 1
-
-
-def _parse_pdf_hex_string(data: bytes, start: int) -> tuple[str, int]:
-    """从 ``<`` 位置解析 PDF 十六进制字符串并解码为文本。"""
-    raw_bytes, next_pos = _parse_pdf_hex_bytes(data, start)
-    return _decode_pdf_bytes_to_str(raw_bytes), next_pos
 
 
 def _skip_pdf_dict(data: bytes, start: int) -> int:

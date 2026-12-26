@@ -592,29 +592,6 @@ def _split_units_with_overlap(
     return results
 
 
-def _split_long_text(
-    text: str,
-    target_tokens: int,
-    *,
-    overlap_tokens: int = 0,
-) -> list[str]:
-    """按句末边界与可选滑窗重叠切分超长纯文本（保留向后兼容辅助函数）。"""
-    dummy_node = DOMNode(
-        node_id="n0",
-        parent_id=None,
-        kind="paragraph",
-        title="",
-        text=text,
-    )
-    pieces = _split_units_with_overlap(
-        [(dummy_node, text)],
-        body_budget=target_tokens,
-        overlap_tokens=overlap_tokens,
-        min_chunk_tokens=0,
-    )
-    return [piece_text for piece_text, _ in pieces]
-
-
 def _flatten_tag_facets(tags: dict[str, list[str]]) -> list[str]:
     """将五维标签字典展平为 ``dimension:value`` 规范分面标签列表。"""
     facets: list[str] = []

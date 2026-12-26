@@ -116,17 +116,6 @@ def register_span_exporter(exporter: SpanExporter) -> SimpleSpanProcessor | None
     return None
 
 
-def set_span_attributes(span: Span, attributes: Mapping[str, Any] | None) -> None:
-    """向指定 Span 批量写入经过类型安全规范化的属性。
-
-    Args:
-        span: 目标 OpenTelemetry Span。
-        attributes: 待写入的属性键值对映射。
-    """
-    for key, value in _normalize_attributes(attributes).items():
-        span.set_attribute(key, value)
-
-
 def get_current_span() -> Span:
     """返回当前上下文中活跃的 OpenTelemetry Span。"""
     return trace.get_current_span()
@@ -186,6 +175,5 @@ __all__ = [
     "get_tracer",
     "init_telemetry",
     "register_span_exporter",
-    "set_span_attributes",
     "start_span",
 ]
