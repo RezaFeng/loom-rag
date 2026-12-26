@@ -6,6 +6,7 @@ Python 3.12 + FastAPI + SQLAlchemy 2.0 + Alembic + Haystack 算子化流水线�
 
 - [后端编码规范](BACKEND_GUIDELINES.md) — 顶层 `app/` 三层架构、PEP 604/585 类型注解、统一响应/异常、Alembic 迁移及 Ruff 排版规范
 - [总体架构规范](docs/ARCHITECTURE.md) — 服务边界、解析引擎、视觉兜底、存储 DDL、十步检索与离线交付
+- [开发指引](AGENTS.md) · [重构计划与验收顺序](docs/REFACTOR_PLAN.md)
 - [算子与流水线设计](docs/PIPELINES.md) — Haystack 算子边界、DAG 编译校验、知识库发布绑定与分阶段实施路线
 - [领域本体决策](docs/ONTOLOGY.md) — 受控概念、适用条件匹配、例外判定与试点验收
 - [控制台产品定义](PRODUCT.md) · [界面设计规范](DESIGN.md) · [研究资料索引](docs/reference/README.md)
@@ -56,7 +57,13 @@ ENV=development uv run alembic upgrade head
 uv run local_run.py
 ```
 
-提交前全量自检：
+### 控制台与离线资源
+
+在构建机的 web 目录执行 `pnpm install --frozen-lockfile` 和 `pnpm build`。前端构建会准备文件预览器资源。离线交付时复制完整的 web/dist，包含 file-viewer 目录。
+
+需要精确还原 Office 字体时，在构建前使用本地授权字体库执行 `node scripts/build-office-fonts.mjs <字体库目录>`。生成脚本需要 cn-font-split、uvx、fonttools 和 brotli，字体名称和目录见 [生成脚本](web/scripts/build-office-fonts.mjs)。生成的 office-fonts 目录由部署环境提供，按授权范围随离线包分发。
+
+### 提交前全量自检
 
 ```bash
 uv run ruff check .
