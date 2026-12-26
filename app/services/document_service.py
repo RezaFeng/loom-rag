@@ -67,7 +67,7 @@ from app.models.base import shanghai_now
 from app.models.document import KbDocBuild, KbDocChunk, KbDocTree, KbDocument, KbIngestRun
 from app.models.lineage import KbDocReference, KbPendingLineageTombstone
 from app.models.outbox import KbOutboxEvent
-from app.models.release import KbRelease
+from app.models.release import KbBinding, KbRelease
 from app.models.taxonomy import KbCanonicalTag, KbTableMeta
 from app.pipelines.compiler import compile_pipeline
 from app.pipelines.contracts import ChunkRecord, DOMNode, SourceRef, UnifiedDOM
@@ -1884,7 +1884,14 @@ async def submit_document(
         filename=title,
     )
     doc_sha256 = hashlib.sha256(resolved_raw_bytes).hexdigest()
-    binding, _release = await ensure_default_binding(db, tenant_id, kb_id)
+    binding = (
+        await db.execute(
+            select(KbBinding).where(
+                KbBinding.tenant_id == tenant_id,
+                KbBinding.kb_id == kb_id,
+            ),
+        )
+    ).scalar_one_or_none()
 
     existing_doc: KbDocument | None = None
     if existing_doc_uid:
@@ -1910,7 +1917,8 @@ async def submit_document(
 
     latest_run = None
     if (
-        not force_reparse
+        binding is not None
+        and not force_reparse
         and existing_doc is not None
         and existing_doc.doc_sha256 == doc_sha256
         and existing_doc.lifecycle_status != DocumentLifecycleStatus.DELETED.value
@@ -1983,6 +1991,9 @@ async def submit_document(
 
     if dispatcher is None:
         raise CustomException(status_code=503, custom_code=50311, detail="入库执行通道未配置，请启用 Celery Broker 和独立 Worker")
+
+    if binding is None:
+        binding, _release = await ensure_default_binding(db, tenant_id, kb_id)
 
     # 先持久化原件字节到 RustFS，再落库文档与执行记录，确保 Worker 纯按 ID 读取；
     # 若数据库事务提交失败且原件由本次新写入且无任何其他引用，立即执行补偿删除避免产生孤儿对象。
@@ -3392,6 +3403,8 @@ async def reparse_document(
     ).scalar_one_or_none()
     if doc is None:
         raise CustomException(status_code=404, detail=f"文档不存在: doc_uid={doc_uid}", custom_code=40401)
+    if dispatcher is None:
+        raise CustomException(status_code=503, custom_code=50311, detail="入库执行通道未配置，请启用 Celery Broker 和独立 Worker")
 
     cfg = settings or get_config()
     storage = _resolve_storage_client(storage_client, cfg)

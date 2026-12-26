@@ -622,6 +622,7 @@ COMMAND_TRANSITION_SPECS: tuple[CommandTransitionSpec, ...] = (
         title="Worker 认领任务",
         owner_domain=DomainName.INGESTION,
         participating_domains=(
+            DomainName.ACCESS,
             DomainName.INGESTION,
             DomainName.PUBLICATION,
         ),
@@ -677,6 +678,7 @@ COMMAND_TRANSITION_SPECS: tuple[CommandTransitionSpec, ...] = (
         title="确定失败终结任务",
         owner_domain=DomainName.INGESTION,
         participating_domains=(
+            DomainName.ACCESS,
             DomainName.INGESTION,
             DomainName.PUBLICATION,
         ),
@@ -714,6 +716,7 @@ COMMAND_TRANSITION_SPECS: tuple[CommandTransitionSpec, ...] = (
         title="在途 Worker 上报临时故障进入退避重试",
         owner_domain=DomainName.INGESTION,
         participating_domains=(
+            DomainName.ACCESS,
             DomainName.INGESTION,
             DomainName.PUBLICATION,
         ),
@@ -749,6 +752,7 @@ COMMAND_TRANSITION_SPECS: tuple[CommandTransitionSpec, ...] = (
         title="对账器回收已过期租约（并按阈值触发毒文档隔离）",
         owner_domain=DomainName.INGESTION,
         participating_domains=(
+            DomainName.ACCESS,
             DomainName.INGESTION,
             DomainName.PUBLICATION,
         ),
@@ -785,6 +789,7 @@ COMMAND_TRANSITION_SPECS: tuple[CommandTransitionSpec, ...] = (
         title="退避到期任务重新入队并补投派发事件",
         owner_domain=DomainName.INGESTION,
         participating_domains=(
+            DomainName.ACCESS,
             DomainName.INGESTION,
             DomainName.PUBLICATION,
         ),
@@ -845,6 +850,7 @@ COMMAND_TRANSITION_SPECS: tuple[CommandTransitionSpec, ...] = (
         title="原子发布切换生效构建",
         owner_domain=DomainName.PUBLICATION,
         participating_domains=(
+            DomainName.ACCESS,
             DomainName.PUBLICATION,
             DomainName.DOCUMENTS,
             DomainName.INGESTION,
@@ -891,6 +897,7 @@ COMMAND_TRANSITION_SPECS: tuple[CommandTransitionSpec, ...] = (
         title="取消或被新目标取代",
         owner_domain=DomainName.INGESTION,
         participating_domains=(
+            DomainName.ACCESS,
             DomainName.INGESTION,
             DomainName.PUBLICATION,
         ),
@@ -1452,6 +1459,9 @@ def validate_domain_contract_registry(
                 errors.append(f"高危命令 {cmd.command} 必须设置 requires_audit=True")
             if DomainName.ACCESS not in cmd.participating_domains:
                 errors.append(f"高危命令 {cmd.command} 的 participating_domains 必须包含 access")
+
+        if "append_audit_log" in cmd.atomic_writes and DomainName.ACCESS not in cmd.participating_domains:
+            errors.append(f"命令 {cmd.command} 在 atomic_writes 中声明了 append_audit_log，但 participating_domains 未包含 access")
 
         for machine_key in cmd.target_machines:
             target_machine = machines.get(machine_key)

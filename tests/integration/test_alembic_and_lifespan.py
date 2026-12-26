@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 from app.core import lifespan
 from app.core.config import BaseConfig
 from app.core.executor import get_sync_executor
+from app.integrations.model_gateway import ModelGatewayProbeResult, ModelGatewayProbeState
 from app.main import create_app
 
 
@@ -52,6 +53,20 @@ def test_full_lifespan_startup_and_reverse_shutdown(isolated_db: Path, monkeypat
 
     class _FakeModelGateway:
         """模拟模型网关异步客户端。"""
+
+        async def probe_health(
+            self,
+            *,
+            timeout_seconds: float = 1.5,
+            required_models: tuple[str, ...] = (),
+        ) -> ModelGatewayProbeResult:
+            """返回健康的模型网关探测结果。"""
+            del timeout_seconds, required_models
+            return ModelGatewayProbeResult(
+                state=ModelGatewayProbeState.AVAILABLE,
+                is_healthy=True,
+                detail="连接正常",
+            )
 
         async def close(self) -> None:
             """记录关闭顺序。"""

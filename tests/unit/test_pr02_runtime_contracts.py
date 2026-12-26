@@ -82,6 +82,30 @@ class _ToggleablePingClient:
             raise ConnectionError(f"{self.name} connection refused")
         return False
 
+    async def probe_health(
+        self,
+        *,
+        timeout_seconds: float = 1.5,
+        required_models: tuple[str, ...] = (),
+    ) -> Any:
+        """按当前健康开关返回模型网关结构化健康探测结果。"""
+        del timeout_seconds, required_models
+        from app.integrations.model_gateway import ModelGatewayProbeResult
+
+        if self.healthy:
+            return ModelGatewayProbeResult(
+                state=ModelGatewayProbeState.AVAILABLE,
+                is_healthy=True,
+                detail="连接正常",
+            )
+        if self.raise_on_fail:
+            raise ConnectionError(f"{self.name} connection refused")
+        return ModelGatewayProbeResult(
+            state=ModelGatewayProbeState.UNAVAILABLE,
+            is_healthy=False,
+            detail="模型网关不可达",
+        )
+
     async def close(self) -> None:
         """空关闭回调，满足生命周期回收契约。"""
         return None
@@ -305,16 +329,22 @@ def test_unconfigured_broker_rejects_before_storage(
         assert response.json()["code"] == 50311
         write.assert_not_awaited()
 
-    async def _count_rows() -> tuple[int, int]:
-        """统计 kb_documents 与 kb_ingest_runs 表中的记录总数。"""
+    async def _count_rows() -> tuple[int, int, int, int]:
+        """统计 kb_documents、kb_ingest_runs、kb_bindings 与 kb_releases 表中的记录总数。"""
+        from app.models.release import KbBinding, KbRelease
+
         async with db_session.AsyncSessionLocal() as check_db:
             doc_cnt = int((await check_db.execute(select(func.count()).select_from(KbDocument))).scalar_one())
             run_cnt = int((await check_db.execute(select(func.count()).select_from(KbIngestRun))).scalar_one())
-            return doc_cnt, run_cnt
+            binding_cnt = int((await check_db.execute(select(func.count()).select_from(KbBinding))).scalar_one())
+            release_cnt = int((await check_db.execute(select(func.count()).select_from(KbRelease))).scalar_one())
+            return doc_cnt, run_cnt, binding_cnt, release_cnt
 
-    doc_count, run_count = asyncio.run(_count_rows())
+    doc_count, run_count, binding_count, release_count = asyncio.run(_count_rows())
     assert doc_count == 0
     assert run_count == 0
+    assert binding_count == 0
+    assert release_count == 0
     raw_files = [p for p in isolated_rustfs_local_dir.rglob("*") if p.is_file()] if isolated_rustfs_local_dir.exists() else []
     assert raw_files == []
 

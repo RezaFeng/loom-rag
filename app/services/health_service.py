@@ -7,15 +7,29 @@
 import asyncio
 import os
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, Protocol
 
 from sqlalchemy import text
 
 from app.core.config import BaseConfig
 from app.core.enums import ServiceStatus, SystemCapability
 from app.db import session as db_session
-from app.integrations.model_gateway import ModelGatewayClient
+from app.integrations.model_gateway import ModelGatewayProbeResult
 from app.schemas.system import ComponentHealthOut, HealthStatusOut, LivenessStatusOut
+
+
+class ModelGatewayHealthProbe(Protocol):
+    """模型网关主动健康探测协议。"""
+
+    async def probe_health(
+        self,
+        *,
+        timeout_seconds: float = 1.5,
+        required_models: Sequence[str] = (),
+    ) -> ModelGatewayProbeResult:
+        """执行模型网关与必需模型可用性探测。"""
+        ...
+
 
 EXECUTOR_CAPABILITIES: tuple[SystemCapability, ...] = (
     SystemCapability.DOCUMENT_PARSE,
@@ -149,7 +163,7 @@ async def _probe_ping_component(
 
 async def _probe_model_gateway(
     settings: BaseConfig,
-    model_gateway: Any,
+    model_gateway: ModelGatewayHealthProbe | None,
     timeout_seconds: float,
 ) -> ComponentHealthOut:
     """探测可选模型网关连通性与已配置模型加载状态，异常时标记为降级而非不可就绪。"""
@@ -190,43 +204,14 @@ async def _probe_model_gateway(
         if model and model.strip()
     )
 
-    if isinstance(model_gateway, ModelGatewayClient):
-        try:
-            probe_result = await asyncio.wait_for(
-                model_gateway.probe_health(
-                    timeout_seconds=timeout_seconds,
-                    required_models=configured_models,
-                ),
-                timeout=timeout_seconds + 0.5,
-            )
-        except Exception as exc:  # noqa: BLE001
-            return ComponentHealthOut(
-                status=ServiceStatus.DEGRADED,
-                enabled=True,
-                required=False,
-                detail=f"模型网关探测失败: {type(exc).__name__}",
-                impacted_capabilities=list(MODEL_GATEWAY_CAPABILITIES),
-            )
-
-        if not probe_result.is_healthy:
-            return ComponentHealthOut(
-                status=ServiceStatus.DEGRADED,
-                enabled=True,
-                required=False,
-                detail=probe_result.detail,
-                impacted_capabilities=list(MODEL_GATEWAY_CAPABILITIES),
-            )
-
-        return ComponentHealthOut(
-            status=ServiceStatus.OK,
-            enabled=True,
-            required=False,
-            detail=probe_result.detail,
-            impacted_capabilities=[],
-        )
-
     try:
-        ok = bool(await asyncio.wait_for(model_gateway.ping(timeout_seconds=timeout_seconds), timeout=timeout_seconds + 0.5))
+        probe_result = await asyncio.wait_for(
+            model_gateway.probe_health(
+                timeout_seconds=timeout_seconds,
+                required_models=configured_models,
+            ),
+            timeout=timeout_seconds + 0.5,
+        )
     except Exception as exc:  # noqa: BLE001
         return ComponentHealthOut(
             status=ServiceStatus.DEGRADED,
@@ -236,12 +221,12 @@ async def _probe_model_gateway(
             impacted_capabilities=list(MODEL_GATEWAY_CAPABILITIES),
         )
 
-    if not ok:
+    if not probe_result.is_healthy:
         return ComponentHealthOut(
             status=ServiceStatus.DEGRADED,
             enabled=True,
             required=False,
-            detail="模型网关不可达",
+            detail=probe_result.detail,
             impacted_capabilities=list(MODEL_GATEWAY_CAPABILITIES),
         )
 
@@ -249,7 +234,7 @@ async def _probe_model_gateway(
         status=ServiceStatus.OK,
         enabled=True,
         required=False,
-        detail="连接正常",
+        detail=probe_result.detail,
         impacted_capabilities=[],
     )
 
