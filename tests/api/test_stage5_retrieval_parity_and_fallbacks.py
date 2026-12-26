@@ -17,9 +17,9 @@ from app.core.config import BaseConfig
 from app.core.enums import BBoxPrecision
 from app.integrations.model_gateway import ModelGatewayClient
 from app.integrations.opensearch import OpenSearchGateway
-from app.main import create_app
 from app.pipelines.templates import DEFAULT_RELEASE_DEFINITION
 from app.retrieval.index_backend import chunk_index_store
+from tests.ingest_support import MemoryIndices, OpenSearchTestClient, create_ingest_app
 
 
 def _headers(
@@ -41,11 +41,11 @@ def _headers(
     return hdrs
 
 
-class _ParityAsyncOpenSearchClient:
+class _ParityAsyncOpenSearchClient(OpenSearchTestClient):
     """支持 OpenSearch 3.x DSL 全子句（含 terms/boost/phrase/knn）及分支故障注入的内存模拟客户端。"""
 
     def __init__(self) -> None:
-        self.indices: dict[str, dict[str, dict[str, Any]]] = {}
+        self.indices = MemoryIndices()
         self.bulk_calls = 0
         self.search_calls = 0
         self.recorded_queries: list[tuple[str, dict[str, Any]]] = []
@@ -423,7 +423,7 @@ def test_opensearch_and_offline_retrieval_parity_across_intents_and_profiles(iso
     kb_id = "kb-parity"
     hdrs = _headers(tenant_id, kb_id, authorized_kb_ids=kb_id)
 
-    app = create_app(BaseConfig(ENV="test", KB_OFFLINE_STRICT=True))
+    app = create_ingest_app(BaseConfig(ENV="test", KB_OFFLINE_STRICT=True))
     fake_os = _ParityAsyncOpenSearchClient()
 
     with TestClient(app) as client:
@@ -539,7 +539,7 @@ def test_slow_reranker_timeout_and_opensearch_branch_unavailable_fallbacks(isola
     kb_id = "kb-fallback"
     hdrs = _headers(tenant_id, kb_id, authorized_kb_ids=kb_id)
 
-    app = create_app(BaseConfig(ENV="test", KB_OFFLINE_STRICT=True))
+    app = create_ingest_app(BaseConfig(ENV="test", KB_OFFLINE_STRICT=True))
     fake_os = _ParityAsyncOpenSearchClient()
 
     class _SlowRerankerTransport(httpx.AsyncBaseTransport):
@@ -661,7 +661,7 @@ def test_current_version_superseded_cascade_historical_and_custom_safety_net(iso
     kb_id = "kb-hist"
     hdrs = _headers(tenant_id, kb_id, authorized_kb_ids=kb_id)
 
-    app = create_app(BaseConfig(ENV="test", KB_OFFLINE_STRICT=True))
+    app = create_ingest_app(BaseConfig(ENV="test", KB_OFFLINE_STRICT=True))
     fake_os = _ParityAsyncOpenSearchClient()
 
     with TestClient(app) as client:
@@ -793,7 +793,7 @@ def test_dify_retrieval_parity_with_retrieve_across_opensearch_and_offline(isola
     kb_id = "kb-dify-parity"
     hdrs = _headers(tenant_id, kb_id, authorized_kb_ids=kb_id)
 
-    app = create_app(BaseConfig(ENV="test", KB_OFFLINE_STRICT=True))
+    app = create_ingest_app(BaseConfig(ENV="test", KB_OFFLINE_STRICT=True))
     fake_os = _ParityAsyncOpenSearchClient()
 
     expected_metadata_keys = {

@@ -28,7 +28,6 @@ from app.documents.window_runner import (
     WindowedPassRunner,
 )
 from app.integrations.storage import RustFSClient
-from app.main import create_app
 from app.models.document import KbDocument, KbIngestRun
 from app.models.outbox import KbOutboxEvent
 from app.models.release import KbBinding, KbRelease
@@ -46,8 +45,8 @@ from app.services.document_service import (
     cancel_ingest_run,
     execute_claimed_ingest_run,
     get_document_page_preview,
-    submit_document,
 )
+from tests.ingest_support import create_ingest_app, submit_with_test_worker
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 _TINY_VALID_PNG = PNG_MAGIC + b"\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde"
@@ -242,7 +241,7 @@ def test_execute_claimed_ingest_run_persists_rustfs_checkpoints_and_resumes_on_r
 
     async def _run_scenario() -> None:
         async with db_session.AsyncSessionLocal() as session:
-            queued = await submit_document(
+            queued = await submit_with_test_worker(
                 session,
                 tenant_id="tenant-cp",
                 kb_id="kb-cp",
@@ -406,7 +405,7 @@ def test_cooperative_cancel_endpoint_tenant_isolation_and_no_promotion(
     async def _scenario() -> None:
         async with db_session.AsyncSessionLocal() as session:
             # 1) 先完整发布 v1，确保 active_version == 1。
-            v1_res = await submit_document(
+            v1_res = await submit_with_test_worker(
                 session,
                 tenant_id="tenant-c",
                 kb_id="kb-c",
@@ -430,7 +429,7 @@ def test_cooperative_cancel_endpoint_tenant_isolation_and_no_promotion(
                 "---PAGE---\n"
                 "BT (Section 1.2 Version Two Page Three: No index outbox event emitted for cancelled ingest run) Tj ET"
             )
-            v2_queued = await submit_document(
+            v2_queued = await submit_with_test_worker(
                 session,
                 tenant_id="tenant-c",
                 kb_id="kb-c",
@@ -508,7 +507,7 @@ def test_cooperative_cancel_endpoint_tenant_isolation_and_no_promotion(
     # HTTP 路由层验证：跨租户 404、PENDING 取消 200、幂等重复取消、终态 SUCCEEDED 拒绝 409。
     headers_a = {"X-Tenant-Id": "tenant-http-a", "X-Kb-Id": "kb-http-a"}
     headers_b = {"X-Tenant-Id": "tenant-http-b", "X-Kb-Id": "kb-http-a"}
-    test_app = create_app(BaseConfig(ENV="test", RUSTFS_LOCAL_DIR=str(isolated_rustfs_local_dir)))
+    test_app = create_ingest_app(BaseConfig(ENV="test", RUSTFS_LOCAL_DIR=str(isolated_rustfs_local_dir)))
 
     with TestClient(test_app) as client:
         queued_resp = client.post(
@@ -597,7 +596,7 @@ def test_page_preview_renderer_svg_png_and_endpoint_isolation(
     # 3) HTTP 路由 GET /v1/documents/{doc_uid}/pages/{page_no}/preview
     headers_a = {"X-Tenant-Id": "tenant-prev-a", "X-Kb-Id": "kb-prev"}
     headers_b = {"X-Tenant-Id": "tenant-prev-b", "X-Kb-Id": "kb-prev"}
-    test_app = create_app(BaseConfig(ENV="test", RUSTFS_LOCAL_DIR=str(isolated_rustfs_local_dir)))
+    test_app = create_ingest_app(BaseConfig(ENV="test", RUSTFS_LOCAL_DIR=str(isolated_rustfs_local_dir)))
 
     with TestClient(test_app) as client:
         submit_resp = client.post(
@@ -671,7 +670,7 @@ def test_citations_include_preview_url_unit_and_retrieve_api(
 
     # 端到端检索 API 校验
     headers = {"X-Tenant-Id": "tenant-cit", "X-Kb-Id": "kb-cit"}
-    test_app = create_app(BaseConfig(ENV="test", RUSTFS_LOCAL_DIR=str(isolated_rustfs_local_dir)))
+    test_app = create_ingest_app(BaseConfig(ENV="test", RUSTFS_LOCAL_DIR=str(isolated_rustfs_local_dir)))
     with TestClient(test_app) as client:
         sub = client.post(
             "/v1/documents",
@@ -732,7 +731,7 @@ def test_release_dry_run_preview_zero_mutation_and_diff(
             bind_cnt = (await session.execute(select(func.count()).select_from(KbBinding))).scalar_one()
             return int(rel_cnt), int(bind_cnt)
 
-    test_app = create_app(BaseConfig(ENV="test", RUSTFS_LOCAL_DIR=str(isolated_rustfs_local_dir)))
+    test_app = create_ingest_app(BaseConfig(ENV="test", RUSTFS_LOCAL_DIR=str(isolated_rustfs_local_dir)))
     with TestClient(test_app) as client:
         # 1) 尚无生效绑定时预演：零落库
         preview_1 = client.post(
@@ -875,7 +874,7 @@ def test_post_pipeline_cancel_race_atomic_cas_blocks_promotion(
 
     async def _scenario() -> None:
         async with db_session.AsyncSessionLocal() as session:
-            v1_res = await submit_document(
+            v1_res = await submit_with_test_worker(
                 session,
                 tenant_id="tenant-cas",
                 kb_id="kb-cas",
@@ -890,7 +889,7 @@ def test_post_pipeline_cancel_race_atomic_cas_blocks_promotion(
             v1_build_uid = v1_res["build_uid"]
             doc_uid = v1_res["doc_uid"]
 
-            v2_queued = await submit_document(
+            v2_queued = await submit_with_test_worker(
                 session,
                 tenant_id="tenant-cas",
                 kb_id="kb-cas",
@@ -948,7 +947,7 @@ def test_post_pipeline_cancel_race_atomic_cas_blocks_promotion(
 
             # 场景 B：模拟 _is_cancelled() 已返回 False 后、紧邻最终 SQL CAS UPDATE 之前数据库行转为 CANCELLED，
             # 验证原子 SQL CAS (WHERE run_status != 'CANCELLED') 命中 rowcount == 0 并回滚、不入队 UPSERT_INDEX。
-            v3_queued = await submit_document(
+            v3_queued = await submit_with_test_worker(
                 session,
                 tenant_id="tenant-cas",
                 kb_id="kb-cas",
@@ -1116,7 +1115,7 @@ def test_page_preview_uses_active_build_raw_key_xml10_sanitization_and_publish_p
         v1_bytes = b"%PDF-1.4\nBT (Chapter 1 V1 Active Raw Content) Tj ET"
         v2_bytes = b"%PDF-1.4\nBT (Chapter 1 V2 Pending Raw Content) Tj ET"
         async with db_session.AsyncSessionLocal() as session:
-            v1_res = await submit_document(
+            v1_res = await submit_with_test_worker(
                 session,
                 tenant_id="tenant-raw",
                 kb_id="kb-raw",
@@ -1131,7 +1130,7 @@ def test_page_preview_uses_active_build_raw_key_xml10_sanitization_and_publish_p
             assert v1_res["active_version"] == 1
 
             # 提交 v2 异步排队（更新了 doc.raw_object_key 为 v2，但 active_build_uid 仍指向 v1）
-            v2_queued = await submit_document(
+            v2_queued = await submit_with_test_worker(
                 session,
                 tenant_id="tenant-raw",
                 kb_id="kb-raw",
@@ -1167,7 +1166,7 @@ def test_page_preview_uses_active_build_raw_key_xml10_sanitization_and_publish_p
 
     # 3) publish_kb_release 与 preview_kb_release 一致执行策略白名单校验
     headers = {"X-Tenant-Id": "tenant-pub-pol", "X-Kb-Id": "kb-pub-pol"}
-    test_app = create_app(BaseConfig(ENV="test", RUSTFS_LOCAL_DIR=str(isolated_rustfs_local_dir)))
+    test_app = create_ingest_app(BaseConfig(ENV="test", RUSTFS_LOCAL_DIR=str(isolated_rustfs_local_dir)))
     with TestClient(test_app) as client:
         bad_publish_resp = client.post(
             "/v1/admin/kbs/kb-pub-pol/releases",

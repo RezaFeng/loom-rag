@@ -45,7 +45,6 @@ from app.integrations.vision_spi import (
     build_vision_cache_key,
     compute_image_sha256,
 )
-from app.main import create_app
 from app.models.document import KbDocument
 from app.models.outbox import KbOutboxEvent
 from app.pipelines.compiler import compile_pipeline
@@ -53,6 +52,7 @@ from app.pipelines.contracts import SourceRef
 from app.retrieval.index_backend import chunk_index_store
 from app.services.fencing_service import claim_document_execution
 from app.tasks import ingest_tasks
+from tests.ingest_support import ExistingIndexGateway, create_ingest_app
 
 
 def _headers(
@@ -358,7 +358,7 @@ def test_finding_1_and_2_async_ingest_rustfs_and_zip64_docpack(
     del isolated_db
     dispatched_calls: list[dict[str, Any]] = []
 
-    def _spy_dispatch_ingest_task(
+    async def _spy_dispatch_ingest_task(
         *,
         tenant_id: str,
         kb_id: str,
@@ -377,8 +377,6 @@ def test_finding_1_and_2_async_ingest_rustfs_and_zip64_docpack(
         )
         return f"spy-task-{run_uid}"
 
-    monkeypatch.setattr(ingest_tasks, "dispatch_ingest_task", _spy_dispatch_ingest_task)
-
     content = (
         "# Async Corpus Ingestion Guide\n\n"
         "## 1.1 Queue Handshake\n"
@@ -389,7 +387,8 @@ def test_finding_1_and_2_async_ingest_rustfs_and_zip64_docpack(
     raw_bytes = content.encode("utf-8")
     expected_sha256 = hashlib.sha256(raw_bytes).hexdigest()
 
-    app = create_app(BaseConfig(ENV="test", RUSTFS_LOCAL_DIR=str(isolated_rustfs_local_dir)))
+    app = create_ingest_app(BaseConfig(ENV="test", RUSTFS_LOCAL_DIR=str(isolated_rustfs_local_dir)))
+    monkeypatch.setattr(app.state, "ingest_dispatcher", _spy_dispatch_ingest_task)
     hdrs = _headers(tenant_id="tenant-async", kb_id="kb-async")
 
     with TestClient(app) as client:
@@ -437,7 +436,7 @@ def test_finding_1_and_2_async_ingest_rustfs_and_zip64_docpack(
 
         # 触发真实异步 Worker 按 ID 加载原件并运行编译 DAG
         worker_result = asyncio.run(
-            ingest_tasks._execute_ingest_job(
+            ingest_tasks.execute_ingest_job(
                 "tenant-async",
                 "kb-async",
                 doc_uid,
@@ -509,10 +508,10 @@ def test_finding_3_outbox_bulk_failure_retry_and_db_index_hydration(
 ) -> None:
     """验证 Finding #3（OpenSearch 429/503 不确认 -> 重试成功确认 + 内存清空后从 kb_doc_chunks 自动水合检索）。"""
     del isolated_db
-    app = create_app(BaseConfig(ENV="test", RUSTFS_LOCAL_DIR=str(isolated_rustfs_local_dir)))
+    app = create_ingest_app(BaseConfig(ENV="test", RUSTFS_LOCAL_DIR=str(isolated_rustfs_local_dir)))
     hdrs = _headers(tenant_id="tenant-outbox", kb_id="kb-outbox")
 
-    class _FlakyOpenSearchGateway:
+    class _FlakyOpenSearchGateway(ExistingIndexGateway):
         """先返回 429/503 批量错误，后续返回全部成功的模拟 OpenSearch 网关。"""
 
         def __init__(self) -> None:
@@ -580,7 +579,7 @@ def test_finding_3_outbox_bulk_failure_retry_and_db_index_hydration(
         assert submit_resp.status_code == 200
         doc_uid = submit_resp.json()["data"]["doc_uid"]
 
-        # 将发件箱事件重置为未确认状态，模拟待派发事件经由 _dispatch_outbox_batch_job 派发
+        # 将发件箱事件重置为未确认状态，模拟待派发事件经由 dispatch_outbox_batch_async 派发
         async def _reset_outbox_for_dispatch() -> int:
             async with db_session.AsyncSessionLocal() as session:
                 event = (
@@ -623,7 +622,7 @@ def test_finding_3_outbox_bulk_failure_retry_and_db_index_hydration(
 
         # 首次派发命中 429/503：必须调用 fail_outbox_attempt 且严禁 ack done_mask
         first_dispatch = asyncio.run(
-            ingest_tasks._dispatch_outbox_batch_job(
+            ingest_tasks.dispatch_outbox_batch_async(
                 opensearch_gateway=flaky_gateway,  # type: ignore[arg-type]
             ),
         )
@@ -641,7 +640,7 @@ def test_finding_3_outbox_bulk_failure_retry_and_db_index_hydration(
         # 退避到期后第二次干净重试：必须 ack done_mask 并释放租约锁
         asyncio.run(_release_outbox_backoff(event_id))
         second_dispatch = asyncio.run(
-            ingest_tasks._dispatch_outbox_batch_job(
+            ingest_tasks.dispatch_outbox_batch_async(
                 opensearch_gateway=flaky_gateway,  # type: ignore[arg-type]
             ),
         )
@@ -681,9 +680,8 @@ def test_finding_4_cas_claim_exclusion_prevents_stealing_live_processing_worker(
 ) -> None:
     """验证 Finding #4（CAS 执行权认领互斥，PR #3 下存活 PROCESSING 节点不可被并发窃取）。"""
     del isolated_db
-    monkeypatch.setattr(ingest_tasks, "dispatch_ingest_task", lambda **kwargs: f"noop-{kwargs['run_uid']}")
 
-    app = create_app(BaseConfig(ENV="test", RUSTFS_LOCAL_DIR=str(isolated_rustfs_local_dir)))
+    app = create_ingest_app(BaseConfig(ENV="test", RUSTFS_LOCAL_DIR=str(isolated_rustfs_local_dir)))
     hdrs = _headers(tenant_id="tenant-cas", kb_id="kb-cas")
 
     with TestClient(app) as client:
@@ -734,9 +732,9 @@ def test_finding_4_cas_claim_exclusion_prevents_stealing_live_processing_worker(
         assert persisted_epoch == 1
         assert persisted_status == DocumentIngestStatus.PROCESSING.value
 
-        # 并发 Worker B 通过 _execute_ingest_job 尝试窃取同一存活 PROCESSING 文档必须被安全跳过
+        # 并发 Worker B 通过 execute_ingest_job 尝试窃取同一存活 PROCESSING 文档必须被安全跳过
         skipped = asyncio.run(
-            ingest_tasks._execute_ingest_job(
+            ingest_tasks.execute_ingest_job(
                 "tenant-cas",
                 "kb-cas",
                 doc_uid,
@@ -852,7 +850,7 @@ def test_finding_5_multimodal_binary_decoders_precheck_and_vision_spi(
     assert any("INVISIBLE_3TR_SHADOW_LAYER_999" in n.text for n in invisible_nodes)
 
     # 8. 通过 HTTP API 端到端验证多格式上传与 DOCX 壳套图 42201 拦截
-    app = create_app(BaseConfig(ENV="test", RUSTFS_LOCAL_DIR=str(isolated_rustfs_local_dir)))
+    app = create_ingest_app(BaseConfig(ENV="test", RUSTFS_LOCAL_DIR=str(isolated_rustfs_local_dir)))
     hdrs = _headers(tenant_id="tenant-mm", kb_id="kb-mm")
     with TestClient(app) as client:
         for fname, mime, payload_bytes in [
@@ -1064,7 +1062,7 @@ def test_finding_6_dag_compiler_reachability_dead_end_and_fallback_edges(
     assert set(compiled.nodes.keys()) == {"plan", "bm25", "dense", "ranked", "evidence"}
 
     # 同步通过 HTTP 管理校验接口端到端验证
-    app = create_app(BaseConfig(ENV="test", RUSTFS_LOCAL_DIR=str(isolated_rustfs_local_dir)))
+    app = create_ingest_app(BaseConfig(ENV="test", RUSTFS_LOCAL_DIR=str(isolated_rustfs_local_dir)))
     with TestClient(app) as client:
         r_unreach = client.post("/v1/admin/releases/validate", json={"definition": unreachable_def})
         assert r_unreach.status_code == 400
@@ -1097,7 +1095,7 @@ def test_finding_7_auth_enforcement_service_token_and_gateway_hmac_on_v1_routes(
             },
         },
     )
-    token_app = create_app(
+    token_app = create_ingest_app(
         BaseConfig(
             ENV="test",
             AUTH_MODE=AuthMode.SERVICE_TOKEN,
@@ -1178,7 +1176,7 @@ def test_finding_7_auth_enforcement_service_token_and_gateway_hmac_on_v1_routes(
 
     # 2. gateway_hmac 模式：验证签名校验、篡改拦截与合法请求放行
     hmac_secret = "super-secret-gateway-hmac-key-2026"
-    hmac_app = create_app(
+    hmac_app = create_ingest_app(
         BaseConfig(
             ENV="test",
             AUTH_MODE=AuthMode.GATEWAY_HMAC,

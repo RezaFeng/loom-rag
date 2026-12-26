@@ -23,9 +23,8 @@ import app.db.session as db_session
 from app.core.config import BaseConfig
 from app.core.enums import AuthMode, BBoxPrecision, QoSPriority
 from app.integrations.model_gateway import ModelGatewayClient
-from app.integrations.opensearch import DENSE_VECTOR_FIELD, OpenSearchGateway
+from app.integrations.opensearch import DENSE_VECTOR_FIELD, OpenSearchGateway, build_chunk_index_mapping
 from app.integrations.qos import QoSGovernor
-from app.main import create_app
 from app.pipelines.compiler import compile_pipeline
 from app.pipelines.contracts import ChunkRecord, RecallHit
 from app.pipelines.templates import (
@@ -36,6 +35,7 @@ from app.pipelines.templates import (
 from app.retrieval.citations import validate_and_pack_evidence
 from app.retrieval.index_backend import chunk_index_store
 from app.services.outbox_service import claim_pending_outbox_batch, dispatch_single_outbox_event
+from tests.ingest_support import create_ingest_app
 
 _PIPELINES_DIR = Path(__file__).resolve().parents[2] / "pipelines"
 
@@ -83,6 +83,9 @@ class _FullFeatureFakeOpenSearchClient:
         self.docs_by_index: dict[str, dict[str, dict[str, Any]]] = {}
         self.recorded_queries: list[tuple[str, dict[str, Any]]] = []
         self.fail_bulk_with_503: bool = False
+
+    async def info(self) -> dict[str, Any]:
+        return {"version": {"number": "2.18.0"}}
 
     async def ping(self) -> bool:
         """模拟集群连通性探测。"""
@@ -313,7 +316,7 @@ def test_p0_1_admin_routes_auth_and_cross_kb_release_isolation(isolated_db: Path
             },
         },
     )
-    app = create_app(
+    app = create_ingest_app(
         BaseConfig(
             ENV="test",
             KB_OFFLINE_STRICT=True,
@@ -368,7 +371,7 @@ def test_p0_2_zip_bomb_and_zip_slip_ooxml_rejected_safely(isolated_db: Path) -> 
     tenant_id = "tenant-zipbomb"
     kb_id = "kb-zipbomb"
     hdrs = _headers(tenant_id, kb_id, authorized_kb_ids=kb_id)
-    app = create_app(BaseConfig(ENV="test", KB_OFFLINE_STRICT=True))
+    app = create_ingest_app(BaseConfig(ENV="test", KB_OFFLINE_STRICT=True))
 
     # 1. 构造 40MB 全零 XML 压缩包（高压缩比 > 100x，压缩后仅数 KB）
     bomb_buf = io.BytesIO()
@@ -435,7 +438,7 @@ def test_p1_1_amends_safety_net_order_dst_clause_and_host_protection(isolated_db
         if "multihop" in flat_order:
             assert flat_order.index("multihop") < flat_order.index("amended")
 
-    app = create_app(BaseConfig(ENV="test", KB_OFFLINE_STRICT=True))
+    app = create_ingest_app(BaseConfig(ENV="test", KB_OFFLINE_STRICT=True))
     with TestClient(app) as client:
         # 2. 构造 CITES 目标文档 + 指向该 CITES 目标的 AMENDS 修订单 + 入口引用文档
         cites_target = client.post(
@@ -611,7 +614,7 @@ def test_p1_2_blue_green_promotion_waits_for_outbox_ack_and_cleans_old_build(iso
     kb_id = "kb-p1-2"
     hdrs = _headers(tenant_id, kb_id, authorized_kb_ids=kb_id)
 
-    app = create_app(BaseConfig(ENV="test", KB_OFFLINE_STRICT=True))
+    app = create_ingest_app(BaseConfig(ENV="test", KB_OFFLINE_STRICT=True))
     fake_os = _FullFeatureFakeOpenSearchClient()
 
     with TestClient(app) as client:
@@ -638,7 +641,7 @@ def test_p1_2_blue_green_promotion_waits_for_outbox_ack_and_cleans_old_build(iso
         # 注入 OpenSearch 503 临时故障后提交 v2
         fake_os.fail_bulk_with_503 = True
         v2 = client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=100",
             headers=hdrs,
             json={
                 "title": "蓝绿切换测试规范",
@@ -647,7 +650,7 @@ def test_p1_2_blue_green_promotion_waits_for_outbox_ack_and_cleans_old_build(iso
                 "content": "# V2\nBG_V2_PENDING_MARKER 新版内容。",
             },
         )
-        assert v2.status_code == 200
+        assert v2.status_code == 202
         v2_data = v2.json()["data"]
         v2_build = v2_data["build_uid"]
         assert v2_data["doc_version"] == 2
@@ -718,7 +721,7 @@ def test_p1_11_default_release_yaml_validate_publish_ingest_and_retrieve(isolate
     assert release_yaml_dict["retrieve_profiles"]["fast"] == "lexical-fast@1"
     assert release_yaml_dict["retrieve_profiles"]["opensearch"] == "opensearch-hybrid@1"
 
-    app = create_app(BaseConfig(ENV="test", KB_OFFLINE_STRICT=True))
+    app = create_ingest_app(BaseConfig(ENV="test", KB_OFFLINE_STRICT=True))
     with TestClient(app) as client:
         for ref_str, expected_kind in (("pdf-multimodal@1", "ingest"), ("enterprise-hybrid@1", "retrieve")):
             val_resp = client.post("/v1/admin/releases/validate", headers=hdrs, json={"definition": ref_str})
@@ -776,7 +779,7 @@ def test_p1_12_tag_filters_and_semantics_parity_opensearch_and_local(isolated_db
     kb_id = "kb-p1-12"
     hdrs = _headers(tenant_id, kb_id, authorized_kb_ids=kb_id)
 
-    app = create_app(BaseConfig(ENV="test", KB_OFFLINE_STRICT=True))
+    app = create_ingest_app(BaseConfig(ENV="test", KB_OFFLINE_STRICT=True))
     fake_os = _FullFeatureFakeOpenSearchClient()
 
     with TestClient(app) as client:
@@ -857,14 +860,14 @@ def test_p1_13_opensearch_dense_vec_mapping_outbox_and_online_embedding(isolated
     kb_id = "kb-p1-13"
     hdrs = _headers(tenant_id, kb_id, authorized_kb_ids=kb_id)
 
-    app = create_app(BaseConfig(ENV="test", KB_OFFLINE_STRICT=True))
+    app = create_ingest_app(BaseConfig(ENV="test", KB_OFFLINE_STRICT=True))
     fake_os = _FullFeatureFakeOpenSearchClient()
     index_name = f"kb_chunks_{tenant_id}_{kb_id}"
 
     with TestClient(app) as client:
         app.state.opensearch_gateway = OpenSearchGateway(client=fake_os)
 
-        # 1. 离线无 model_gateway 时：Outbox 自动创建索引（zstd_no_dict + derived_source + dense_vec）并写入确定性本地稠密向量
+        # 1. 离线无 model_gateway 时：Outbox 自动按 2.x 默认能力协商创建索引（knn + dense_vec innerproduct）并写入确定性本地稠密向量
         offline_doc = client.post(
             "/v1/documents",
             headers=hdrs,
@@ -877,9 +880,19 @@ def test_p1_13_opensearch_dense_vec_mapping_outbox_and_online_embedding(isolated
         assert offline_doc.status_code == 200
         assert index_name in fake_os.indices.created_indices
         created_body = fake_os.indices.created_indices[index_name]
-        assert created_body["settings"]["index"]["codec"] == "zstd_no_dict"
-        assert created_body["settings"]["index"]["knn.derived_source.enabled"] is True
+        assert created_body["settings"]["index"]["knn"] is True
+        assert "codec" not in created_body["settings"]["index"]
+        assert "knn.derived_source.enabled" not in created_body["settings"]["index"]
         assert created_body["mappings"]["properties"][DENSE_VECTOR_FIELD]["type"] == "knn_vector"
+        assert created_body["mappings"]["properties"][DENSE_VECTOR_FIELD]["method"]["space_type"] == "innerproduct"
+
+        # 显式验证 OpenSearch 3.x 映射分支仍输出 zstd_no_dict + derived_source + cosinesimil
+        v3_mapping = build_chunk_index_mapping(server_major_version=3)
+        assert v3_mapping["settings"]["index"]["codec"] == "zstd_no_dict"
+        assert v3_mapping["settings"]["index"]["knn.derived_source.enabled"] is True
+        assert v3_mapping["mappings"]["properties"][DENSE_VECTOR_FIELD]["space_type"] == "cosinesimil"
+        assert v3_mapping["mappings"]["properties"][DENSE_VECTOR_FIELD]["mode"] == "on_disk"
+        assert v3_mapping["mappings"]["properties"][DENSE_VECTOR_FIELD]["compression_level"] == "32x"
 
         indexed_docs = list(fake_os.docs_by_index[index_name].values())
         assert len(indexed_docs) >= 1
@@ -989,7 +1002,7 @@ def test_p2_5_dify_metadata_condition_and_score_normalization(isolated_db: Path)
     kb_id = "kb-p2-5"
     hdrs = _headers(tenant_id, kb_id, authorized_kb_ids=kb_id)
 
-    app = create_app(BaseConfig(ENV="test", KB_OFFLINE_STRICT=True))
+    app = create_ingest_app(BaseConfig(ENV="test", KB_OFFLINE_STRICT=True))
     with TestClient(app) as client:
         d1 = client.post(
             "/v1/documents",
@@ -1170,7 +1183,7 @@ def test_p2_10_strict_first_chunk_max_tokens_and_debug_trace_metrics(isolated_db
     tenant_id = "tenant-p2-10"
     kb_id = "kb-p2-10"
     hdrs = _headers(tenant_id, kb_id, authorized_kb_ids=kb_id)
-    app = create_app(BaseConfig(ENV="test", KB_OFFLINE_STRICT=True))
+    app = create_ingest_app(BaseConfig(ENV="test", KB_OFFLINE_STRICT=True))
 
     with TestClient(app) as client:
         # 发布自定义 release 使 stat_multihop force=True 以便稳定产出 multihop_terms

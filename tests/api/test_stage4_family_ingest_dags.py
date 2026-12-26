@@ -17,7 +17,7 @@ from fastapi.testclient import TestClient
 from app.core.config import BaseConfig
 from app.core.enums import BBoxPrecision, ContentLayer, DocumentIngestStatus, IngestRunStatus
 from app.integrations.vision_spi import PaddleOCRProvider
-from app.main import create_app
+from tests.ingest_support import create_ingest_app
 
 _MINIMAL_PNG_HEADER = (
     b"\x89PNG\r\n\x1a\n"
@@ -433,7 +433,7 @@ def _walk_tree_nodes(nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
 def test_e2e_pdf_ofd_family_dag_furniture_demotion_vision_and_retrieve(isolated_db: Path) -> None:
     """验证 pdf_ofd 族：3 页含重复页眉 + 1 扫描页二进制 PDF 与 OFD 完整走通 pdf-multimodal DAG 并双路召回。"""
     del isolated_db
-    app = create_app(BaseConfig(ENV="test", KB_OFFLINE_STRICT=True))
+    app = create_ingest_app(BaseConfig(ENV="test", KB_OFFLINE_STRICT=True))
     ocr_calls: list[dict[str, Any]] = []
 
     def _mock_paddle(payload: dict[str, Any]) -> dict[str, Any]:
@@ -569,7 +569,7 @@ def test_e2e_pdf_ofd_family_dag_furniture_demotion_vision_and_retrieve(isolated_
 def test_e2e_image_family_octet_stream_auto_routing_png_and_multipage_tiff(isolated_db: Path) -> None:
     """验证 image 族：PNG 与 2 页 TIFF 以 application/octet-stream 上传后自动路由至 image-vision DAG 并全页召回。"""
     del isolated_db
-    app = create_app(BaseConfig(ENV="test", KB_OFFLINE_STRICT=True))
+    app = create_ingest_app(BaseConfig(ENV="test", KB_OFFLINE_STRICT=True))
     vision_requests: list[dict[str, Any]] = []
 
     def _mock_paddle(payload: dict[str, Any]) -> dict[str, Any]:
@@ -661,7 +661,7 @@ def test_e2e_image_family_octet_stream_auto_routing_png_and_multipage_tiff(isola
 def test_e2e_office_doc_family_docx_shell_scan_and_ppt_notes(isolated_db: Path) -> None:
     """验证 office_doc 族：壳套图 DOCX 触发视觉解析与传统 PPT 隔离演讲备注层 NOTES。"""
     del isolated_db
-    app = create_app(BaseConfig(ENV="test", KB_OFFLINE_STRICT=True))
+    app = create_ingest_app(BaseConfig(ENV="test", KB_OFFLINE_STRICT=True))
     ocr_calls: list[dict[str, Any]] = []
 
     def _mock_paddle(payload: dict[str, Any]) -> dict[str, Any]:
@@ -763,7 +763,7 @@ def test_e2e_office_doc_family_docx_shell_scan_and_ppt_notes(isolated_db: Path) 
 def test_e2e_spreadsheet_family_xlsx_xlsb_and_csv_dags(isolated_db: Path) -> None:
     """验证 spreadsheet 族：.xlsx、.xlsb 与 .csv 全部路由至 spreadsheet-table DAG 并可检索命中。"""
     del isolated_db
-    app = create_app(BaseConfig(ENV="test", KB_OFFLINE_STRICT=True))
+    app = create_ingest_app(BaseConfig(ENV="test", KB_OFFLINE_STRICT=True))
     expected_ops = [
         "sheet.decode@1.0.0",
         "page.probe@1.0.0",
@@ -836,7 +836,7 @@ def test_e2e_spreadsheet_family_xlsx_xlsb_and_csv_dags(isolated_db: Path) -> Non
 def test_e2e_markup_text_family_markdown_and_html_dags(isolated_db: Path) -> None:
     """验证 markup_text 族：.md 与 .html 均路由至 structured-text DAG，生成 DOM 并召回命中。"""
     del isolated_db
-    app = create_app(BaseConfig(ENV="test", KB_OFFLINE_STRICT=True))
+    app = create_ingest_app(BaseConfig(ENV="test", KB_OFFLINE_STRICT=True))
     expected_ops = [
         "text.decode@1.0.0",
         "page.probe@1.0.0",

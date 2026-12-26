@@ -978,7 +978,8 @@ def test_mcp_kb_read_preamble_refs_amends_budget_and_hmac_cursor(isolated_db: Pa
         assert first_cursor is not None
 
         # 3. 篡改游标（签名或载荷任意改动）-> 拒绝 -32602
-        tampered_sig = first_cursor[:-1] + ("A" if first_cursor[-1] != "A" else "B")
+        # 修改完整的编码位，避免只改动末尾填充位而产生相同的测试输入。
+        tampered_sig = first_cursor[:-2] + ("A" if first_cursor[-2] != "A" else "B") + first_cursor[-1]
         tampered_resp = _rpc_call(
             client_one,
             path="/mcp",

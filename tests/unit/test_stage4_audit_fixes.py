@@ -42,12 +42,13 @@ from app.pipelines.templates import (
     resolve_pipeline_reference,
 )
 from app.services import document_service
-from app.services.document_service import execute_claimed_ingest_run, submit_document
+from app.services.document_service import execute_claimed_ingest_run
 from app.services.release_service import (
     _validate_release_pipelines,
     publish_kb_release,
     validate_single_pipeline,
 )
+from tests.ingest_support import submit_with_test_worker
 from tests.unit.test_architecture_constraints import (
     API_ROOT,
     REPO_ROOT,
@@ -317,7 +318,7 @@ def test_document_service_wires_heartbeat_and_prefer_layout_into_claimed_ingest(
                     },
                 },
             )
-            submit_res = await submit_document(
+            submit_res = await submit_with_test_worker(
                 db,
                 tenant_id="t-hb",
                 kb_id="kb-hb",

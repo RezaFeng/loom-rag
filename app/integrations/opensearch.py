@@ -35,27 +35,62 @@ def build_chunk_index_mapping(
     dimension: int = DEFAULT_DENSE_VECTOR_DIM,
     number_of_shards: int = 1,
     number_of_replicas: int = 0,
+    server_major_version: int = 2,
 ) -> dict[str, Any]:
-    """构造 OpenSearch 3.x 切块索引设置与 Strict 映射（zstd_no_dict + derived_source + dense_vec）。
+    """按 OpenSearch 主版本构造切块索引设置与 dense_vec kNN 映射（兼容 2.x 与 3.x）。
 
     Args:
         dimension: ``dense_vec`` kNN 向量维度，默认 1024。
         number_of_shards: 主分片数量。
         number_of_replicas: 副本分片数量。
+        server_major_version: OpenSearch 集群主版本号，默认 2（兼容 2.18.0）。
 
     Returns:
         可直接传入 ``indices.create(body=...)`` 的 OpenSearch 索引配置字典。
     """
     resolved_dim = max(1, int(dimension))
+    index_settings: dict[str, Any] = {
+        "number_of_shards": max(1, int(number_of_shards)),
+        "number_of_replicas": max(0, int(number_of_replicas)),
+        "knn": True,
+    }
+    if server_major_version >= 3:
+        index_settings["codec"] = "zstd_no_dict"
+        index_settings["knn.derived_source.enabled"] = True
+        dense_vec_mapping: dict[str, Any] = {
+            "type": "knn_vector",
+            "dimension": resolved_dim,
+            "data_type": "float",
+            "mode": "on_disk",
+            "compression_level": "32x",
+            "space_type": "cosinesimil",
+            "method": {
+                "name": "hnsw",
+                "engine": "faiss",
+                "parameters": {
+                    "ef_construction": 128,
+                    "m": 16,
+                },
+            },
+        }
+    else:
+        dense_vec_mapping = {
+            "type": "knn_vector",
+            "dimension": resolved_dim,
+            "method": {
+                "name": "hnsw",
+                "space_type": "innerproduct",
+                "engine": "faiss",
+                "parameters": {
+                    "ef_construction": 128,
+                    "m": 16,
+                },
+            },
+        }
+
     return {
         "settings": {
-            "index": {
-                "number_of_shards": max(1, int(number_of_shards)),
-                "number_of_replicas": max(0, int(number_of_replicas)),
-                "codec": "zstd_no_dict",
-                "knn": True,
-                "knn.derived_source.enabled": True,
-            },
+            "index": index_settings,
         },
         "mappings": {
             "properties": {
@@ -78,22 +113,7 @@ def build_chunk_index_mapping(
                 "tag_facets": {"type": "keyword"},
                 "prov_boxes": {"type": "object", "enabled": False},
                 "token_count": {"type": "integer"},
-                DENSE_VECTOR_FIELD: {
-                    "type": "knn_vector",
-                    "dimension": resolved_dim,
-                    "data_type": "float",
-                    "mode": "on_disk",
-                    "compression_level": "32x",
-                    "space_type": "cosinesimil",
-                    "method": {
-                        "name": "hnsw",
-                        "engine": "faiss",
-                        "parameters": {
-                            "ef_construction": 128,
-                            "m": 16,
-                        },
-                    },
-                },
+                DENSE_VECTOR_FIELD: dense_vec_mapping,
             },
         },
     }
@@ -242,6 +262,7 @@ class OpenSearchGateway:
         self.verify_certs = bool(verify_certs)
         self.timeout_seconds = float(timeout_seconds)
         self._client = client
+        self._server_major_version: int | None = None
 
     @classmethod
     def from_settings(cls, settings: Any) -> "OpenSearchGateway":
@@ -305,19 +326,17 @@ class OpenSearchGateway:
         index: str,
         body: dict[str, Any],
     ) -> bool:
-        """幂等创建目标 OpenSearch 索引（已存在或底层桩客户端无 indices 接口时安全跳过）。
+        """幂等创建目标 OpenSearch 索引。
 
         Args:
             index: 目标索引名称。
             body: 包含 ``settings`` 与 ``mappings`` 的索引定义字典。
 
         Returns:
-            若本次实际触发了索引创建返回 ``True``，已存在或跳过时返回 ``False``。
+            若本次实际触发了索引创建返回 ``True``，已存在时返回 ``False``。
         """
         client = self._get_client()
-        indices_api = getattr(client, "indices", None)
-        if indices_api is None or not hasattr(indices_api, "exists") or not hasattr(indices_api, "create"):
-            return False
+        indices_api = client.indices
         exists = await indices_api.exists(index=index)
         if exists:
             return False
@@ -328,6 +347,19 @@ class OpenSearchGateway:
             if "resource_already_exists_exception" in str(exc).lower():
                 return False
             raise
+
+    async def detect_server_major_version(self) -> int:
+        """探测并缓存 OpenSearch 集群主版本号。"""
+        if self._server_major_version is not None:
+            return self._server_major_version
+
+        client = self._get_client()
+        payload = await client.info()
+        major = int(payload["version"]["number"].split(".", 1)[0])
+        if major not in {2, 3}:
+            raise ValueError(f"不支持的 OpenSearch 主版本 {major}")
+        self._server_major_version = major
+        return major
 
     async def ping(self) -> bool:
         """探测 OpenSearch 集群连通性。"""
@@ -367,15 +399,14 @@ async def ensure_chunk_index(
         number_of_replicas: 副本分片数。
 
     Returns:
-        本次新建索引返回 ``True``，已存在或网关未提供索引管理接口返回 ``False``。
+        本次新建索引返回 ``True``，已存在返回 ``False``。
     """
-    ensure_fn = getattr(gateway, "ensure_index", None)
-    if not callable(ensure_fn):
-        return False
+    server_major_version = await gateway.detect_server_major_version()
     index_name = build_chunk_index_name(tenant_id, kb_id)
     mapping_body = build_chunk_index_mapping(
         dimension=dimension,
         number_of_shards=number_of_shards,
         number_of_replicas=number_of_replicas,
+        server_major_version=server_major_version,
     )
-    return bool(await ensure_fn(index=index_name, body=mapping_body))
+    return await gateway.ensure_index(index=index_name, body=mapping_body)

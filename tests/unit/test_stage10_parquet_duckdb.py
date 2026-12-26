@@ -35,8 +35,8 @@ from app.documents.table_store import (
     validate_readonly_duckdb_sql,
 )
 from app.integrations.storage import RustFSClient
-from app.services.document_service import submit_document
 from app.services.table_service import list_structured_tables, query_structured_table
+from tests.ingest_support import submit_with_test_worker
 
 
 def _make_settings() -> BaseConfig:
@@ -276,7 +276,7 @@ def test_e2e_large_table_ingest_parquet_rustfs_and_duckdb_query(isolated_db: Pat
         storage = RustFSClient.from_settings(settings)
         try:
             async with db_session.AsyncSessionLocal() as db:
-                submit_res = await submit_document(
+                submit_res = await submit_with_test_worker(
                     db,
                     tenant_id=tenant_id,
                     kb_id=kb_id,

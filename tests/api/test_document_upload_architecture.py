@@ -18,11 +18,13 @@ from app.core import config as config_module
 from app.core.enums import DocumentIngestStatus, IngestRunStatus
 from app.db import session as db_session
 from app.integrations.storage import RustFSClient
-from app.main import app
 from app.models.document import KbDocument, KbIngestRun
-from app.services.document_service import reconcile_orphan_objects, submit_document
+from app.services.document_service import reconcile_orphan_objects
 from app.tasks import celery_app as celery_module
 from app.tasks import ingest_tasks
+from tests.ingest_support import create_ingest_app, submit_with_test_worker
+
+app = create_ingest_app()
 
 
 def test_multipart_upload_bounded_size_empty_and_vision_policy(
@@ -242,7 +244,7 @@ def test_submit_document_storage_compensation_on_db_commit_failure(isolated_db: 
 
                 db.commit = _failing_commit  # type: ignore[method-assign]
                 with pytest.raises(RuntimeError, match="simulated db commit failure"):
-                    await submit_document(
+                    await submit_with_test_worker(
                         db,
                         tenant_id="default-tenant",
                         kb_id="kb-comp",
@@ -263,7 +265,7 @@ def test_submit_document_storage_compensation_on_db_commit_failure(isolated_db: 
             shared_raw_key = RustFSClient.build_raw_key(shared_sha)
 
             async with db_session.AsyncSessionLocal() as db:
-                first_res = await submit_document(
+                first_res = await submit_with_test_worker(
                     db,
                     tenant_id="default-tenant",
                     kb_id="kb-comp",
@@ -284,7 +286,7 @@ def test_submit_document_storage_compensation_on_db_commit_failure(isolated_db: 
 
                 db.commit = _failing_commit_2  # type: ignore[method-assign]
                 with pytest.raises(RuntimeError, match="simulated second db commit failure"):
-                    await submit_document(
+                    await submit_with_test_worker(
                         db,
                         tenant_id="default-tenant",
                         kb_id="kb-comp",
@@ -317,7 +319,7 @@ def test_reconcile_orphan_objects_respects_references_and_grace_period(isolated_
         storage = RustFSClient.from_settings(cfg)
         try:
             async with db_session.AsyncSessionLocal() as db:
-                res = await submit_document(
+                res = await submit_with_test_worker(
                     db,
                     tenant_id="default-tenant",
                     kb_id="kb-gc",

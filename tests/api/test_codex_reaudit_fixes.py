@@ -38,11 +38,11 @@ from app.integrations.vision_spi import (
     QwenVlmFallbackProvider,
     VisionProviderError,
 )
-from app.main import create_app
 from app.models.document import KbDocChunk, KbDocument, KbIngestRun
 from app.retrieval.index_backend import chunk_index_store
 from app.services.document_service import execute_claimed_ingest_run
 from app.tasks import ingest_tasks
+from tests.ingest_support import MemoryIndices, OpenSearchTestClient, create_ingest_app
 
 _MINIMAL_PNG_HEADER = (
     b"\x89PNG\r\n\x1a\n"
@@ -548,11 +548,11 @@ class _SpyRustFSClient:
         await self._inner.close()
 
 
-class _FakeAsyncOpenSearchClient:
+class _FakeAsyncOpenSearchClient(OpenSearchTestClient):
     """状态化内存 AsyncOpenSearch 模拟客户端，完整支持 bulk 与 OpenSearch 3.x search DSL。"""
 
     def __init__(self) -> None:
-        self.indices: dict[str, dict[str, dict[str, Any]]] = {}
+        self.indices = MemoryIndices()
         self.bulk_calls = 0
         self.search_calls = 0
         self.recorded_queries: list[tuple[str, dict[str, Any]]] = []
@@ -746,7 +746,7 @@ class _FakeAsyncOpenSearchClient:
 def test_live_vision_e2e_png_scanned_pdf_docx_shell_and_async_worker(isolated_db: Path) -> None:
     """验证 PNG、纯扫描 PDF、壳套图 DOCX 与异步 Worker 路径真实触发 VisionProvider 并入库召回。"""
     del isolated_db
-    app = create_app(BaseConfig(ENV="test", KB_OFFLINE_STRICT=True))
+    app = create_ingest_app(BaseConfig(ENV="test", KB_OFFLINE_STRICT=True))
     paddle_calls: list[dict[str, Any]] = []
 
     def _mock_paddle_transport(payload: dict[str, Any]) -> dict[str, Any]:
@@ -854,7 +854,7 @@ def test_live_vision_e2e_png_scanned_pdf_docx_shell_and_async_worker(isolated_db
         assert ret_docx.status_code == 200
         assert any(ev["doc_uid"] == docx_data["doc_uid"] for ev in ret_docx.json()["data"]["evidences"])
 
-        # (d) 异步模式 wait_timeout_ms=0 -> 202 -> _execute_ingest_job(..., vision_registry=...)
+        # (d) 异步模式 wait_timeout_ms=0 -> 202 -> execute_ingest_job(..., vision_registry=...)
         async_png = _make_png(b"async-worker-case")
         resp_async = client.post(
             "/v1/documents?wait_timeout_ms=0",
@@ -871,7 +871,7 @@ def test_live_vision_e2e_png_scanned_pdf_docx_shell_and_async_worker(isolated_db
         assert len(paddle_calls) == 3
 
         job_result = asyncio.run(
-            ingest_tasks._execute_ingest_job(
+            ingest_tasks.execute_ingest_job(
                 "tenant-vis-e2e",
                 "kb-vis-e2e",
                 async_data["doc_uid"],
@@ -896,7 +896,7 @@ def test_live_vision_e2e_png_scanned_pdf_docx_shell_and_async_worker(isolated_db
 def test_live_vision_qwen_ngram_loop_degradation_and_page_anchor_precision(isolated_db: Path) -> None:
     """验证 PaddleOCR 失败回退至 Qwen VLM 且触发 N-gram 重复熔断后，入库降级并锁定 PrecPageAnchor。"""
     del isolated_db
-    app = create_app(BaseConfig(ENV="test", KB_OFFLINE_STRICT=True))
+    app = create_ingest_app(BaseConfig(ENV="test", KB_OFFLINE_STRICT=True))
     paddle_attempts = 0
     qwen_attempts = 0
 
@@ -987,7 +987,7 @@ def test_live_vision_qwen_ngram_loop_degradation_and_page_anchor_precision(isola
 def test_indexed_zip64_docpack_and_range_random_access_api(isolated_db: Path) -> None:
     """验证显式 Indexed ZIP64 归档结构、逐条目自适应压缩及 HTTP Range 随机读取（零 get_object）。"""
     del isolated_db
-    app = create_app(BaseConfig(ENV="test", KB_OFFLINE_STRICT=True))
+    app = create_ingest_app(BaseConfig(ENV="test", KB_OFFLINE_STRICT=True))
 
     # 构造足够丰富的多章节+表格正文，使 ZIP 归档体积明显大于 4096B 尾部探针窗口
     sections = ["# 第1章 企业归档规范总则\n\n本章节定义企业文档归档与随机读取协议规范。"]
@@ -1103,7 +1103,7 @@ def test_indexed_zip64_docpack_and_range_random_access_api(isolated_db: Path) ->
 def test_opensearch_online_retrieval_amends_pg_gate_and_dify(isolated_db: Path) -> None:
     """验证清空本地 RAM 索引后，在线检索与 Dify 接口均真实走 OpenSearchGateway 读路径并执行 PG 门控与 AMENDS 置顶。"""
     del isolated_db
-    app = create_app(BaseConfig(ENV="test", KB_OFFLINE_STRICT=True))
+    app = create_ingest_app(BaseConfig(ENV="test", KB_OFFLINE_STRICT=True))
     fake_os = _FakeAsyncOpenSearchClient()
 
     with TestClient(app) as client:
@@ -1249,7 +1249,7 @@ def test_opensearch_online_retrieval_amends_pg_gate_and_dify(isolated_db: Path) 
 def test_legacy_office_and_xlsb_api_ingest_retrieve_and_precheck_guards(isolated_db: Path) -> None:
     """验证 .doc/.xls/.ppt/.xlsb 经由 POST /v1/documents 完整入库、DOM 解析、检索召回及加密/壳套图拦截。"""
     del isolated_db
-    app = create_app(BaseConfig(ENV="test", KB_OFFLINE_STRICT=True))
+    app = create_ingest_app(BaseConfig(ENV="test", KB_OFFLINE_STRICT=True))
 
     doc_bytes = _build_legacy_doc_bytes(
         "第1章 传统文档治理规范\r本规范明确历史二进制 Word 文档必须通过纯标准库解析并保留业务正文内容。\r"
@@ -1400,7 +1400,7 @@ def test_legacy_office_and_xlsb_api_ingest_retrieve_and_precheck_guards(isolated
 def test_windowed_pass_runner_70_pages_stitching_heading_and_pixel_shrink(isolated_db: Path) -> None:
     """验证 70 页文档按 32 页切分为 3 窗持久化检查点、跨窗续表无重复表头拼接、65 页继承第一章路径及像素预算收缩。"""
     del isolated_db
-    app = create_app(BaseConfig(ENV="test", KB_OFFLINE_STRICT=True))
+    app = create_ingest_app(BaseConfig(ENV="test", KB_OFFLINE_STRICT=True))
 
     pages: list[str] = []
     for page_no in range(1, 71):
@@ -1613,15 +1613,15 @@ def test_celery_worker_default_vision_registry_uses_model_gateway_and_multipage_
 
     orig_from_settings = ModelGatewayClient.from_settings
 
-    def _patched_from_settings(cls: type[ModelGatewayClient], settings: Any) -> ModelGatewayClient:
-        client_obj = orig_from_settings(settings)
+    def _patched_from_settings(cls: type[ModelGatewayClient], settings: Any, qos_governor: Any = None) -> ModelGatewayClient:
+        client_obj = orig_from_settings(settings, qos_governor=qos_governor)
         client_obj._transport = httpx.MockTransport(_mock_http_handler)
         created_clients.append(client_obj)
         return client_obj
 
     monkeypatch.setattr(ModelGatewayClient, "from_settings", classmethod(_patched_from_settings))
 
-    app = create_app(worker_cfg)
+    app = create_ingest_app(worker_cfg)
     with TestClient(app) as client:
         hdrs = _headers("tenant-celery-vis", "kb-celery-vis")
 
@@ -1639,7 +1639,7 @@ def test_celery_worker_default_vision_registry_uses_model_gateway_and_multipage_
         png_queued = png_resp.json()["data"]
 
         png_job = asyncio.run(
-            ingest_tasks._execute_ingest_job(
+            ingest_tasks.execute_ingest_job(
                 "tenant-celery-vis",
                 "kb-celery-vis",
                 png_queued["doc_uid"],
@@ -1680,7 +1680,7 @@ def test_celery_worker_default_vision_registry_uses_model_gateway_and_multipage_
 
         before_tiff_calls = len(gateway_requests)
         tiff_job = asyncio.run(
-            ingest_tasks._execute_ingest_job(
+            ingest_tasks.execute_ingest_job(
                 "tenant-celery-vis",
                 "kb-celery-vis",
                 tiff_queued["doc_uid"],

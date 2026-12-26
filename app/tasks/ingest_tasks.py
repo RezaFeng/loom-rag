@@ -2,224 +2,70 @@
 # @Time    : 2026-12-24 17:25:00
 # @Author  : yangyuexiong
 # @File    : ingest_tasks.py
-"""文档异步入库、陈旧心跳自愈与发件箱批量派发 Celery 任务入口。"""
+"""文档异步入库、队列探针、陈旧心跳自愈与发件箱批量派发 Celery 任务入口。"""
 
-import asyncio
+import json
 import math
 import os
-import weakref
+from collections.abc import Mapping
 from typing import Any
 
 from celery.app.task import Task as CeleryTask
+from kombu.exceptions import OperationalError
 from loguru import logger
 from sqlalchemy import select
 
 from app.core.config import BaseConfig, get_config
-from app.core.enums import DocumentIngestStatus, DocumentLifecycleStatus, IngestRunStatus
+from app.core.enums import IngestRunStatus
+from app.core.executor import run_in_sync_executor
+from app.core.telemetry import (
+    bind_trace_context,
+    get_bound_request_id,
+    get_bound_trace_id,
+    mask_mapping,
+    reset_trace_context,
+    start_span,
+)
 from app.db import redis_client as db_redis
 from app.db import session as db_session
 from app.integrations.opensearch import OpenSearchGateway
 from app.integrations.qos import QoSGovernor
 from app.integrations.storage import RustFSClient
-from app.integrations.task_dispatch import register_ingest_task_dispatcher
 from app.integrations.vision_spi import VisionProviderRegistry
 from app.models.document import KbDocument, KbIngestRun
 from app.retrieval.index_backend import HybridChunkIndexStore
 from app.services.document_service import execute_claimed_ingest_run, reconcile_orphan_objects
-from app.services.fencing_service import reconcile_stale_documents, record_worker_crash
+from app.services.fencing_service import ReconciledDocumentRef, reconcile_stale_documents, record_worker_crash
 from app.services.outbox_service import (
     claim_pending_outbox_batch,
     dispatch_single_outbox_event,
 )
-from app.services.release_service import ensure_default_binding
 from app.tasks.celery_app import (
     BEAT_TASK_DISPATCH_OUTBOX_BATCH,
     BEAT_TASK_RECONCILE_ORPHAN_OBJECTS,
     BEAT_TASK_RECONCILE_STALE_DOCUMENTS,
+    QUEUE_MAINTENANCE,
     QUEUE_P1_FASTTRACK,
     QUEUE_P2_BULK,
+    TASK_INGEST_DOCUMENT,
+    TASK_QUEUE_PROBE,
     celery_app,
     run_in_worker_loop,
 )
-from app.utils.uuid_tools import generate_uuid7
-
-_LOCAL_INGEST_TASKS: set[asyncio.Task[Any]] = set()
-_LOCAL_SEMAPHORES: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = weakref.WeakKeyDictionary()
-_LOCAL_INGEST_CONCURRENCY = 2
-
-
-def _get_local_ingest_semaphore(loop: asyncio.AbstractEventLoop) -> asyncio.Semaphore:
-    """获取当前事件循环绑定的单机后台入库并发信号量。"""
-    sem = _LOCAL_SEMAPHORES.get(loop)
-    if sem is None:
-        sem = asyncio.Semaphore(_LOCAL_INGEST_CONCURRENCY)
-        _LOCAL_SEMAPHORES[loop] = sem
-    return sem
-
-
-def schedule_local_ingest_job(
-    *,
-    tenant_id: str,
-    kb_id: str,
-    doc_uid: str,
-    run_uid: str,
-    is_bulk: bool = False,
-    settings: BaseConfig | None = None,
-) -> str:
-    """在单机无 Celery Broker 模式下于当前事件循环内调度有界异步入库任务。
-
-    Args:
-        tenant_id: 租户标识。
-        kb_id: 知识库标识。
-        doc_uid: 文档全局唯一标识。
-        run_uid: 入库执行唯一标识。
-        is_bulk: 是否按离线批量反压策略执行。
-        settings: 可选配置实例。
-
-    Returns:
-        本地异步任务标识字符串。
-    """
-    loop = asyncio.get_running_loop()
-    sem = _get_local_ingest_semaphore(loop)
-
-    async def _runner() -> None:
-        async with sem:
-            try:
-                res = await _execute_ingest_job(
-                    tenant_id,
-                    kb_id,
-                    doc_uid,
-                    run_uid,
-                    worker_id=f"local-async-{os.getpid()}",
-                    is_bulk=is_bulk,
-                    settings=settings,
-                )
-                logger.info(
-                    f"单机后台异步入库完成: tenant_id={tenant_id}, kb_id={kb_id}, doc_uid={doc_uid}, "
-                    f"run_uid={run_uid}, status={res.get('status')}, chunks={res.get('chunk_count')}",
-                )
-            except asyncio.CancelledError:
-                logger.info(f"单机后台异步入库任务被取消: doc_uid={doc_uid}, run_uid={run_uid}")
-                raise
-            except Exception:  # noqa: BLE001
-                logger.exception(f"单机后台异步入库任务执行失败: doc_uid={doc_uid}, run_uid={run_uid}")
-
-    task = loop.create_task(_runner(), name=f"local-ingest:{run_uid}")
-    _LOCAL_INGEST_TASKS.add(task)
-    task.add_done_callback(_LOCAL_INGEST_TASKS.discard)
-    return f"local-async:{run_uid}"
-
-
-async def resume_pending_local_ingest_runs(settings: BaseConfig | None = None) -> list[str]:
-    """在单机模式下扫描滞留的 QUEUED/PROCESSING 文档并自动后台续跑。
-
-    Args:
-        settings: 可选配置实例。
-
-    Returns:
-        已调度后台续跑的 ``run_uid`` 列表。
-    """
-    cfg = settings or get_config()
-    scheduled_runs: list[tuple[str, str, str, str]] = []
-    async with db_session.AsyncSessionLocal() as db:
-        pending_docs = list(
-            (
-                await db.execute(
-                    select(KbDocument)
-                    .where(
-                        KbDocument.lifecycle_status != DocumentLifecycleStatus.DELETED.value,
-                        KbDocument.ingest_status.in_(
-                            [
-                                DocumentIngestStatus.QUEUED.value,
-                                DocumentIngestStatus.PROCESSING.value,
-                            ],
-                        ),
-                    )
-                    .order_by(KbDocument.id.asc()),
-                )
-            )
-            .scalars()
-            .all(),
-        )
-        if not pending_docs:
-            return []
-
-        mutated = False
-        for doc in pending_docs:
-            if doc.ingest_status == DocumentIngestStatus.PROCESSING.value:
-                doc.ingest_status = DocumentIngestStatus.QUEUED.value
-                doc.heartbeat_time = None
-                mutated = True
-
-            latest_run = (
-                await db.execute(
-                    select(KbIngestRun)
-                    .where(
-                        KbIngestRun.tenant_id == doc.tenant_id,
-                        KbIngestRun.kb_id == doc.kb_id,
-                        KbIngestRun.doc_uid == doc.doc_uid,
-                    )
-                    .order_by(KbIngestRun.id.desc())
-                    .limit(1),
-                )
-            ).scalar_one_or_none()
-
-            if latest_run is None:
-                binding, _ = await ensure_default_binding(db, doc.tenant_id, doc.kb_id)
-                latest_run = KbIngestRun(
-                    run_uid=generate_uuid7(),
-                    tenant_id=doc.tenant_id,
-                    kb_id=doc.kb_id,
-                    doc_uid=doc.doc_uid,
-                    doc_version=max(1, int(doc.latest_version or 1)),
-                    generation=int(binding.active_generation),
-                    release_code=binding.active_release_code,
-                    build_uid=generate_uuid7(),
-                    run_epoch=int(doc.processing_epoch),
-                    run_status=IngestRunStatus.PENDING.value,
-                    current_stage="queued",
-                    checkpoint_json={"resumed_on_startup": True},
-                )
-                db.add(latest_run)
-                mutated = True
-            elif latest_run.run_status == IngestRunStatus.RUNNING.value:
-                latest_run.run_status = IngestRunStatus.PENDING.value
-                latest_run.current_stage = "queued"
-                mutated = True
-
-            scheduled_runs.append((doc.tenant_id, doc.kb_id, doc.doc_uid, latest_run.run_uid))
-
-        if mutated:
-            await db.commit()
-
-    resumed_uids: list[str] = []
-    for tenant_id, kb_id, doc_uid, run_uid in scheduled_runs:
-        schedule_local_ingest_job(
-            tenant_id=tenant_id,
-            kb_id=kb_id,
-            doc_uid=doc_uid,
-            run_uid=run_uid,
-            is_bulk=False,
-            settings=cfg,
-        )
-        resumed_uids.append(run_uid)
-    return resumed_uids
-
-
-async def shutdown_local_ingest_tasks() -> None:
-    """在应用关闭时取消并等待所有单机后台异步入库任务退出。"""
-    tasks = list(_LOCAL_INGEST_TASKS)
-    if not tasks:
-        return
-    for task in tasks:
-        task.cancel()
-    await asyncio.gather(*tasks, return_exceptions=True)
-    _LOCAL_INGEST_TASKS.clear()
 
 
 def _run_async(coro: Any) -> Any:
     """在 Celery Worker 持久化事件循环中执行异步协程并返回结果。"""
     return run_in_worker_loop(coro)
+
+
+def _extract_task_trace_headers(task: CeleryTask) -> tuple[str, str]:
+    """从 Celery 任务请求头或当前上下文提取跨进程透传的 ``trace_id`` 与 ``request_id``。"""
+    raw_headers = getattr(task.request, "headers", None)
+    headers = raw_headers if isinstance(raw_headers, Mapping) else {}
+    trace_id = str(headers.get("trace_id") or get_bound_trace_id() or "").strip()
+    request_id = str(headers.get("request_id") or get_bound_request_id() or "").strip()
+    return trace_id, request_id
 
 
 def _resolve_worker_qos_governor(
@@ -283,7 +129,7 @@ async def _record_unhandled_ingest_crash(
         logger.exception(f"登记异步入库任务崩溃计数失败: doc_uid={doc_uid}, run_uid={run_uid}")
 
 
-async def _execute_ingest_job(
+async def execute_ingest_job(
     tenant_id: str,
     kb_id: str,
     doc_uid: str,
@@ -368,8 +214,7 @@ async def _execute_ingest_job(
 
 @celery_app.task(
     bind=True,
-    name="loom_rag.ingest.run_document",
-    queue=QUEUE_P1_FASTTRACK,
+    name=TASK_INGEST_DOCUMENT,
 )
 def run_ingest_task(
     self: CeleryTask,
@@ -395,15 +240,43 @@ def run_ingest_task(
     delivery_info = getattr(self.request, "delivery_info", None) or {}
     queue_name = str(delivery_info.get("routing_key") or delivery_info.get("queue") or "")
     effective_is_bulk = bool(is_bulk or queue_name == QUEUE_P2_BULK)
-    result = _run_async(
-        _execute_ingest_job(
-            tenant_id,
-            kb_id,
-            doc_uid,
-            run_uid,
-            is_bulk=effective_is_bulk,
-        ),
-    )
+    trace_id, request_id = _extract_task_trace_headers(self)
+    tokens = bind_trace_context(trace_id=trace_id, request_id=request_id)
+    try:
+        with (
+            logger.contextualize(trace_id=trace_id, request_id=request_id),
+            start_span(
+                "celery.ingest.run_document",
+                tracer_name="app.tasks.ingest_tasks",
+                attributes={
+                    "loom.tenant_id": tenant_id,
+                    "loom.kb_id": kb_id,
+                    "loom.doc_uid": doc_uid,
+                    "loom.run_uid": run_uid,
+                    "loom.queue": queue_name or (QUEUE_P2_BULK if effective_is_bulk else QUEUE_P1_FASTTRACK),
+                    "loom.trace_id": trace_id,
+                    "loom.request_id": request_id,
+                    "loom.worker_pid": os.getpid(),
+                },
+            ),
+        ):
+            logger.info(
+                f"Worker 接收异步入库任务: tenant_id={tenant_id}, kb_id={kb_id}, doc_uid={doc_uid}, "
+                f"run_uid={run_uid}, queue={queue_name or QUEUE_P1_FASTTRACK}, pid={os.getpid()}, "
+                f"trace_id={trace_id}, request_id={request_id}",
+            )
+            result = _run_async(
+                execute_ingest_job(
+                    tenant_id,
+                    kb_id,
+                    doc_uid,
+                    run_uid,
+                    is_bulk=effective_is_bulk,
+                ),
+            )
+    finally:
+        reset_trace_context(tokens)
+
     if result.get("status") == "deferred_cooldown":
         has_active_request = bool(getattr(self.request, "id", None))
         if has_active_request and not celery_app.conf.task_always_eager:
@@ -412,7 +285,112 @@ def run_ingest_task(
     return result
 
 
-def dispatch_ingest_task(
+@celery_app.task(
+    bind=True,
+    name=TASK_QUEUE_PROBE,
+)
+def queue_probe_task(
+    self: CeleryTask,
+    probe_id: str,
+    target_queue: str = QUEUE_MAINTENANCE,
+    payload_preview: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """执行跨进程队列连通性探针，校验队列路由、追踪标识透传与日志脱敏。
+
+    Args:
+        self: Celery 绑定任务实例。
+        probe_id: 本次探针唯一标识。
+        target_queue: 派发时指定的目标队列名。
+        payload_preview: 可选用于验证脱敏规则的样例载荷字典。
+
+    Returns:
+        包含探针标识、实际消费队列、Worker PID、主机名、追踪标识与脱敏载荷的结果字典。
+    """
+    delivery_info = getattr(self.request, "delivery_info", None) or {}
+    resolved_queue = str(delivery_info.get("routing_key") or delivery_info.get("queue") or target_queue or QUEUE_MAINTENANCE)
+    trace_id, request_id = _extract_task_trace_headers(self)
+    worker_pid = os.getpid()
+    worker_hostname = str(getattr(self.request, "hostname", "") or "")
+    redacted = mask_mapping(payload_preview, get_config().sensitive_header_set) if payload_preview is not None else {}
+
+    tokens = bind_trace_context(trace_id=trace_id, request_id=request_id)
+    try:
+        with (
+            logger.contextualize(trace_id=trace_id, request_id=request_id),
+            start_span(
+                "celery.runtime.queue_probe",
+                tracer_name="app.tasks.ingest_tasks",
+                attributes={
+                    "loom.probe_id": probe_id,
+                    "loom.queue": resolved_queue,
+                    "loom.trace_id": trace_id,
+                    "loom.request_id": request_id,
+                    "loom.worker_pid": worker_pid,
+                },
+            ),
+        ):
+            logger.info(
+                f"队列探针执行完成: probe_id={probe_id}, queue={resolved_queue}, worker_pid={worker_pid}, "
+                f"worker_hostname={worker_hostname}, trace_id={trace_id}, request_id={request_id}, "
+                f"preview={json.dumps(redacted, ensure_ascii=False)}",
+            )
+    finally:
+        reset_trace_context(tokens)
+
+    return {
+        "probe_id": probe_id,
+        "queue": resolved_queue,
+        "worker_pid": worker_pid,
+        "worker_hostname": worker_hostname,
+        "trace_id": trace_id,
+        "request_id": request_id,
+        "redacted_preview": redacted,
+    }
+
+
+def dispatch_queue_probe(
+    *,
+    probe_id: str,
+    target_queue: str,
+    trace_id: str | None = None,
+    request_id: str | None = None,
+    payload_preview: dict[str, Any] | None = None,
+) -> str:
+    """向指定 Celery 队列投递跨进程连通性与脱敏追踪探针任务。
+
+    Args:
+        probe_id: 本次探针唯一标识。
+        target_queue: 目标队列名（如 ``p1_fasttrack`` / ``p2_bulk`` / ``maintenance``）。
+        trace_id: 可选显式链路追踪标识，缺省继承当前 ContextVar 绑定值。
+        request_id: 可选显式请求标识，缺省继承当前 ContextVar 绑定值。
+        payload_preview: 可选用于验证脱敏输出的样例载荷字典。
+
+    Returns:
+        Celery 异步任务标识字符串。
+    """
+    normalized_queue = target_queue.strip()
+    if not normalized_queue:
+        raise ValueError("target_queue 不能为空")
+
+    resolved_trace_id = (trace_id if trace_id is not None else get_bound_trace_id()) or ""
+    resolved_request_id = (request_id if request_id is not None else get_bound_request_id()) or ""
+    async_result = queue_probe_task.apply_async(
+        kwargs={
+            "probe_id": probe_id,
+            "target_queue": normalized_queue,
+            "payload_preview": payload_preview,
+        },
+        queue=normalized_queue,
+        headers={
+            "trace_id": resolved_trace_id,
+            "request_id": resolved_request_id,
+        },
+        retry=False,
+    )
+    return str(async_result.id)
+
+
+async def dispatch_ingest_task(
     *,
     tenant_id: str,
     kb_id: str,
@@ -433,79 +411,26 @@ def dispatch_ingest_task(
         Celery 异步任务标识字符串。
     """
     target_queue = QUEUE_P2_BULK if is_bulk else QUEUE_P1_FASTTRACK
-    settings = get_config()
-    apply_async_fn = run_ingest_task.apply_async
-    is_default_apply_async = getattr(apply_async_fn, "__func__", None) is CeleryTask.apply_async
-    if not settings.REDIS_ENABLED and not settings.CELERY_BROKER_URL and not celery_app.conf.task_always_eager and is_default_apply_async:
-        if settings.ENV_NAME != "test" and not os.getenv("PYTEST_CURRENT_TEST"):
-            try:
-                asyncio.get_running_loop()
-            except RuntimeError:
-                pass
-            else:
-                logger.info(
-                    f"单机模式未启用 Celery Broker，转入进程内后台异步入库队列执行: doc_uid={doc_uid}, run_uid={run_uid}",
-                )
-                return schedule_local_ingest_job(
-                    tenant_id=tenant_id,
-                    kb_id=kb_id,
-                    doc_uid=doc_uid,
-                    run_uid=run_uid,
-                    is_bulk=is_bulk,
-                    settings=settings,
-                )
-        logger.warning(
-            f"离线单机模式未启用 Celery Broker，任务保留在 QUEUED 状态等待执行: run_uid={run_uid}",
-        )
-        return f"local-queued:{run_uid}"
-
-    call_kwargs: dict[str, Any] = {"is_bulk": True} if is_bulk else {}
+    # 在线程切换前取出请求上下文，消息中只携带标识。
+    trace_headers = {
+        "trace_id": get_bound_trace_id() or "",
+        "request_id": get_bound_request_id() or "",
+    }
     try:
-        async_result = apply_async_fn(
-            args=(
-                tenant_id,
-                kb_id,
-                doc_uid,
-                run_uid,
-            ),
-            kwargs=call_kwargs,
+        result = await run_in_sync_executor(
+            run_ingest_task.apply_async,
+            args=(tenant_id, kb_id, doc_uid, run_uid),
+            kwargs={"is_bulk": True} if is_bulk else {},
             queue=target_queue,
+            headers=trace_headers,
             retry=False,
         )
-        return str(async_result.id)
-    except Exception as exc:
-        if not settings.REDIS_ENABLED and not settings.CELERY_BROKER_URL:
-            logger.warning(
-                f"离线单机模式未连接 Celery Broker，任务保留在 QUEUED 状态等待执行: run_uid={run_uid}, err={exc}",
-            )
-            return f"local-queued:{run_uid}"
-        raise
+    except OperationalError as exc:
+        raise ConnectionError("Celery Broker 投递失败") from exc
+    return str(result.id)
 
 
-def _forward_dispatch_ingest_task(
-    *,
-    tenant_id: str,
-    kb_id: str,
-    doc_uid: str,
-    run_uid: str,
-    is_bulk: bool = False,
-) -> str:
-    """在调用时动态转发至 ``dispatch_ingest_task``，兼容运行时替换与单测桩拦截。"""
-    return dispatch_ingest_task(
-        tenant_id=tenant_id,
-        kb_id=kb_id,
-        doc_uid=doc_uid,
-        run_uid=run_uid,
-        is_bulk=is_bulk,
-    )
-
-
-def ensure_task_dispatchers_registered() -> None:
-    """幂等注册文档异步入库任务派发器到基础设施注册表。"""
-    register_ingest_task_dispatcher(_forward_dispatch_ingest_task)
-
-
-async def _reconcile_stale_job(
+async def reconcile_stale_documents_async(
     stale_timeout_seconds: int = 60,
     poison_threshold: int = 4,
 ) -> dict[str, Any]:
@@ -518,7 +443,7 @@ async def _reconcile_stale_job(
         )
         dispatched_tasks: list[dict[str, str]] = []
         skipped_missing_run_uids: list[str] = []
-        runs_reset = False
+        pending_dispatches: list[tuple[ReconciledDocumentRef, str]] = []
 
         for ref in reconciled.requeued_documents:
             latest_run = (
@@ -543,25 +468,14 @@ async def _reconcile_stale_job(
             if latest_run.run_status == IngestRunStatus.RUNNING.value:
                 latest_run.run_status = IngestRunStatus.PENDING.value
                 latest_run.current_stage = "queued"
-                runs_reset = True
+            if latest_run.run_status == IngestRunStatus.PENDING.value:
+                pending_dispatches.append((ref, latest_run.run_uid))
 
-            task_id = dispatch_ingest_task(
-                tenant_id=ref.tenant_id,
-                kb_id=ref.kb_id,
-                doc_uid=ref.doc_uid,
-                run_uid=latest_run.run_uid,
-                is_bulk=True,
-            )
-            dispatched_tasks.append(
-                {
-                    "doc_uid": ref.doc_uid,
-                    "run_uid": latest_run.run_uid,
-                    "task_id": task_id,
-                },
-            )
-
-        if runs_reset:
-            await db.commit()
+        # 消费者必须能够在独立会话中看到已重置的状态。
+        await db.commit()
+        for ref, run_uid in pending_dispatches:
+            task_id = await dispatch_ingest_task(tenant_id=ref.tenant_id, kb_id=ref.kb_id, doc_uid=ref.doc_uid, run_uid=run_uid, is_bulk=True)
+            dispatched_tasks.append({"doc_uid": ref.doc_uid, "run_uid": run_uid, "task_id": task_id})
 
         return {
             "reconciled_count": len(reconciled),
@@ -577,7 +491,6 @@ async def _reconcile_stale_job(
 
 @celery_app.task(
     name=BEAT_TASK_RECONCILE_STALE_DOCUMENTS,
-    queue=QUEUE_P2_BULK,
 )
 def reconcile_stale_documents_task(
     stale_timeout_seconds: int = 60,
@@ -592,10 +505,10 @@ def reconcile_stale_documents_task(
     Returns:
         本次巡检自愈数量、重派发任务清单及文档标识列表字典。
     """
-    return _run_async(_reconcile_stale_job(stale_timeout_seconds, poison_threshold))
+    return _run_async(reconcile_stale_documents_async(stale_timeout_seconds, poison_threshold))
 
 
-async def _dispatch_outbox_batch_job(
+async def dispatch_outbox_batch_async(
     batch_size: int = 50,
     lease_seconds: int = 30,
     *,
@@ -633,7 +546,6 @@ async def _dispatch_outbox_batch_job(
 
 @celery_app.task(
     name=BEAT_TASK_DISPATCH_OUTBOX_BATCH,
-    queue=QUEUE_P2_BULK,
 )
 def dispatch_outbox_batch_task(
     batch_size: int = 50,
@@ -648,7 +560,7 @@ def dispatch_outbox_batch_task(
     Returns:
         包含认领数、确认数与失败数的执行摘要字典。
     """
-    return _run_async(_dispatch_outbox_batch_job(batch_size, lease_seconds))
+    return _run_async(dispatch_outbox_batch_async(batch_size, lease_seconds))
 
 
 async def _reconcile_orphan_objects_job(
@@ -673,7 +585,6 @@ async def _reconcile_orphan_objects_job(
 
 @celery_app.task(
     name=BEAT_TASK_RECONCILE_ORPHAN_OBJECTS,
-    queue=QUEUE_P2_BULK,
 )
 def reconcile_orphan_objects_task(
     grace_period_seconds: int = 3600,
@@ -689,6 +600,3 @@ def reconcile_orphan_objects_task(
         各存储桶扫描数、孤儿数与已回收键列表摘要。
     """
     return _run_async(_reconcile_orphan_objects_job(grace_period_seconds, dry_run))
-
-
-ensure_task_dispatchers_registered()

@@ -10,6 +10,7 @@ import threading
 from collections.abc import AsyncIterator, Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
+from types import SimpleNamespace
 from typing import Any
 
 from fastapi import FastAPI
@@ -28,11 +29,7 @@ from app.integrations.storage import RustFSClient
 from app.integrations.vision_spi import VisionProviderRegistry
 from app.models.base import shanghai_now
 from app.schemas.system import ComponentHealthOut
-from app.tasks.ingest_tasks import (
-    ensure_task_dispatchers_registered,
-    resume_pending_local_ingest_runs,
-    shutdown_local_ingest_tasks,
-)
+from app.services.health_service import MODEL_GATEWAY_CAPABILITIES, VISION_CAPABILITIES
 
 
 def _log_startup_info(config: BaseConfig) -> None:
@@ -143,12 +140,7 @@ def _init_model_gateway(
     qos_governor: QoSGovernor | None = None,
 ) -> ModelGatewayClient:
     """初始化共享模型网关 HTTP 客户端并接入全局 QoS 治理器。"""
-    try:
-        client = ModelGatewayClient.from_settings(config, qos_governor=qos_governor)
-    except TypeError:
-        client = ModelGatewayClient.from_settings(config)
-        if qos_governor is not None and hasattr(client, "qos_governor"):
-            client.qos_governor = qos_governor
+    client = ModelGatewayClient.from_settings(config, qos_governor=qos_governor)
     logger.info(">>> 模型网关客户端初始化完成")
     return client
 
@@ -192,46 +184,58 @@ def _init_vision_registry(
 
 
 def _build_component_health(config: BaseConfig) -> dict[str, ComponentHealthOut]:
-    """根据已成功启动的资源状态组装组件健康摘要。"""
+    """根据已成功启动的资源状态组装初始组件健康摘要。"""
+    model_configured = bool(config.MODEL_GATEWAY_BASE_URL.strip())
+    vision_configured = bool(config.KB_VISION_PROVIDERS)
     return {
         "executor": ComponentHealthOut(
             status=ServiceStatus.OK,
             enabled=True,
+            required=True,
             detail=f"max_workers={config.EXECUTOR_SYNC_MAX_WORKERS}",
         ),
         "database": ComponentHealthOut(
             status=ServiceStatus.OK,
             enabled=True,
+            required=True,
             detail=f"backend={config.DB_BACKEND}",
         ),
         "redis": ComponentHealthOut(
             status=ServiceStatus.OK,
             enabled=config.REDIS_ENABLED,
+            required=config.REDIS_ENABLED,
             detail="连接正常" if config.REDIS_ENABLED else "未启用",
         ),
         "opensearch": ComponentHealthOut(
             status=ServiceStatus.OK,
             enabled=config.OPENSEARCH_ENABLED,
+            required=config.OPENSEARCH_ENABLED,
             detail="连接正常" if config.OPENSEARCH_ENABLED else "未启用",
         ),
         "rustfs": ComponentHealthOut(
             status=ServiceStatus.OK,
             enabled=config.RUSTFS_ENABLED,
+            required=config.RUSTFS_ENABLED,
             detail="连接正常" if config.RUSTFS_ENABLED else f"local:{config.RUSTFS_LOCAL_DIR}",
         ),
         "model_gateway": ComponentHealthOut(
-            status=ServiceStatus.OK,
-            enabled=bool(config.MODEL_GATEWAY_BASE_URL),
-            detail="连接池就绪" if config.MODEL_GATEWAY_BASE_URL else "未配置网关地址",
+            status=ServiceStatus.DEGRADED if (config.KB_STRICT_INTEGRATION and not model_configured) else ServiceStatus.OK,
+            enabled=model_configured,
+            required=False,
+            detail="连接池就绪" if model_configured else "未配置网关地址",
+            impacted_capabilities=list(MODEL_GATEWAY_CAPABILITIES) if (config.KB_STRICT_INTEGRATION and not model_configured) else [],
         ),
         "vision": ComponentHealthOut(
-            status=ServiceStatus.OK,
-            enabled=bool(config.KB_VISION_PROVIDERS),
-            detail=",".join(config.KB_VISION_PROVIDERS) if config.KB_VISION_PROVIDERS else "NO_VISION",
+            status=ServiceStatus.DEGRADED if (config.KB_STRICT_INTEGRATION and not vision_configured) else ServiceStatus.OK,
+            enabled=vision_configured,
+            required=False,
+            detail=",".join(config.KB_VISION_PROVIDERS) if vision_configured else "NO_VISION",
+            impacted_capabilities=list(VISION_CAPABILITIES) if (config.KB_STRICT_INTEGRATION and not vision_configured) else [],
         ),
         "qos_governor": ComponentHealthOut(
             status=ServiceStatus.OK,
             enabled=True,
+            required=False,
             detail="redis" if config.REDIS_ENABLED else "memory",
         ),
     }
@@ -281,11 +285,51 @@ def validate_startup_security(config: BaseConfig) -> None:
             raise RuntimeError(f"AUTH_SERVICE_CREDENTIALS_JSON 配置无效: {exc}") from exc
 
 
+def _validate_kombu_redis_transport(config: BaseConfig) -> None:
+    """校验 Kombu Redis 传输层与已安装 redis-py 驱动版本兼容，避免派发时才暴露 VersionMismatch。"""
+    try:
+        from kombu import Connection
+        from kombu.transport.redis import Channel, Transport
+
+        conn = Connection(config.celery_broker_url)
+        transport = Transport(client=conn)
+        driver_version = transport.driver_version()
+        if not driver_version:
+            raise RuntimeError("Kombu Redis 传输层未返回有效驱动版本")
+        Channel.__dict__["_get_client"](SimpleNamespace(global_keyprefix=""))
+    except Exception as exc:
+        raise RuntimeError(f"Celery/Kombu Redis 传输驱动不兼容或不可用: {exc}") from exc
+
+
+def validate_strict_integration_config(config: BaseConfig) -> None:
+    """在严格集成模式下校验核心外部依赖配置完整性与 Kombu/Redis 驱动兼容性，禁止静默回退到本地替身。"""
+    if not config.KB_STRICT_INTEGRATION:
+        return
+
+    missing: list[str] = []
+    backend = (config.DB_BACKEND or "").strip().lower()
+    if backend not in {"postgresql", "postgres", "opengauss"}:
+        missing.append(f"DB_BACKEND={config.DB_BACKEND!r} (需为 postgresql/postgres/opengauss)")
+    if not config.REDIS_ENABLED:
+        missing.append("REDIS_ENABLED=False (需为 True)")
+    if not config.RUSTFS_ENABLED:
+        missing.append("RUSTFS_ENABLED=False (需为 True)")
+    if not config.OPENSEARCH_ENABLED:
+        missing.append("OPENSEARCH_ENABLED=False (需为 True)")
+
+    if missing:
+        detail = "; ".join(missing)
+        raise RuntimeError(f"KB_STRICT_INTEGRATION=True 时禁止静默回退，缺少必需外部集成依赖配置: {detail}")
+
+    _validate_kombu_redis_transport(config)
+
+
 async def startup_event(app: FastAPI) -> None:
     """执行应用启动校验与外部资源初始化，失败时按逆序回收已初始化资源。"""
     config: BaseConfig = getattr(app.state, "settings", None) or get_config()
     _log_startup_info(config)
     validate_startup_security(config)
+    validate_strict_integration_config(config)
 
     app.state.project_config = config.model_dump()
     app.state.sync_executor = None
@@ -299,9 +343,8 @@ async def startup_event(app: FastAPI) -> None:
 
     cleanups: list[Callable[[], Awaitable[None]]] = []
     try:
-        # 0. 幂等注册内置版本化流水线算子与异步任务派发器
+        # 0. 幂等注册内置版本化流水线算子
         ensure_builtin_operators_registered()
-        ensure_task_dispatchers_registered()
 
         # 1. 有界同步线程池
         cleanups.append(lambda: _shutdown_executor(app))
@@ -339,12 +382,6 @@ async def startup_event(app: FastAPI) -> None:
         )
 
         app.state.component_health = _build_component_health(config)
-
-        # 7. 单机无外部 Broker 模式下自动后台续跑滞留的 QUEUED/PROCESSING 文档
-        if not config.REDIS_ENABLED and not config.CELERY_BROKER_URL and config.ENV_NAME != "test" and not os.getenv("PYTEST_CURRENT_TEST"):
-            resumed = await resume_pending_local_ingest_runs(config)
-            if resumed:
-                logger.info(f">>> 单机模式已自动调度后台续跑 {len(resumed)} 个待解析文档任务: run_uids={resumed}")
     except Exception:
         logger.exception("应用启动失败，开始按逆序回收已初始化资源")
         await _run_cleanups_reverse(cleanups)
@@ -354,7 +391,6 @@ async def startup_event(app: FastAPI) -> None:
 async def shutdown_event(app: FastAPI) -> None:
     """按启动逆序执行应用关闭资源清理。"""
     logger.info(">>> shutdown")
-    await shutdown_local_ingest_tasks()
     await _run_cleanups_reverse(
         [
             lambda: _shutdown_executor(app),

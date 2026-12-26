@@ -70,7 +70,7 @@ def test_full_lifespan_startup_and_reverse_shutdown(isolated_db: Path, monkeypat
     monkeypatch.setattr(lifespan, "close_db", _fake_close_db)
     monkeypatch.setattr(lifespan.OpenSearchGateway, "from_settings", classmethod(lambda cls, cfg: _FakeOpenSearch()))
     monkeypatch.setattr(lifespan.RustFSClient, "from_settings", classmethod(lambda cls, cfg, sync_runner=None: _FakeRustFS()))
-    monkeypatch.setattr(lifespan.ModelGatewayClient, "from_settings", classmethod(lambda cls, cfg: _FakeModelGateway()))
+    monkeypatch.setattr(lifespan.ModelGatewayClient, "from_settings", classmethod(lambda cls, cfg, qos_governor=None: _FakeModelGateway()))
 
     app = create_app(
         BaseConfig(

@@ -1,0 +1,257 @@
+name: ${COMPOSE_PROJECT_NAME:-ragpro_pr02}
+
+x-app-common: &app-common
+  image: ${RAGPRO_APP_IMAGE:-loom-rag:pr02-local}
+  build:
+    context: .
+    dockerfile: Dockerfile
+    args:
+      UV_OFFLINE: ${UV_OFFLINE:-0}
+      UV_DEFAULT_INDEX: ${UV_DEFAULT_INDEX:-}
+      GIT_COMMIT_SHA: ${GIT_COMMIT_SHA:-unknown}
+      APP_VERSION: ${APP_VERSION:-0.1.0}
+  pull_policy: never
+  environment: &app-env
+    ENV: ${ENV:-development}
+    SECRET_KEY: ${SECRET_KEY:-ragpro-pr02-local-dev-secret-key-change-in-prod-0123456789}
+    AUTH_MODE: ${AUTH_MODE:-dev_passthrough}
+    AUTH_GATEWAY_TOKEN: ${AUTH_GATEWAY_TOKEN:-}
+    AUTH_SERVICE_CREDENTIALS_JSON: ${AUTH_SERVICE_CREDENTIALS_JSON:-}
+    AUTH_GATEWAY_HMAC_SECRET: ${AUTH_GATEWAY_HMAC_SECRET:-}
+    KB_STRICT_INTEGRATION: "true"
+    KB_OFFLINE_STRICT: "true"
+    HF_HUB_OFFLINE: "1"
+    TRANSFORMERS_OFFLINE: "1"
+    KB_ENABLE_CONSOLE: ${KB_ENABLE_CONSOLE:-true}
+    KB_CONSOLE_DIST_DIR: "web/dist"
+    DB_BACKEND: "postgresql"
+    POSTGRESQL_HOSTNAME: "postgres"
+    POSTGRESQL_PORT: "5432"
+    POSTGRESQL_USERNAME: ${POSTGRESQL_USERNAME:-ragpro}
+    POSTGRESQL_PASSWORD: ${POSTGRESQL_PASSWORD:-ragpro_dev_password}
+    POSTGRESQL_DATABASE: ${POSTGRESQL_DATABASE:-loom_rag}
+    REDIS_ENABLED: "true"
+    REDIS_HOST: "redis"
+    REDIS_PORT: "6379"
+    REDIS_DB: ${REDIS_DB:-0}
+    REDIS_PWD: ${REDIS_PWD:-}
+    CELERY_BROKER_URL: ${CELERY_BROKER_URL:-redis://redis:6379/0}
+    CELERY_RESULT_BACKEND: ${CELERY_RESULT_BACKEND:-redis://redis:6379/0}
+    CELERY_TASK_QUEUE: ${CELERY_TASK_QUEUE:-maintenance}
+    RUSTFS_ENABLED: "true"
+    RUSTFS_ENDPOINT_URL: "http://rustfs:9000"
+    RUSTFS_ACCESS_KEY: ${RUSTFS_ACCESS_KEY:-ragpro_access_key}
+    RUSTFS_SECRET_KEY: ${RUSTFS_SECRET_KEY:-ragpro_secret_key_change_me}
+    RUSTFS_REGION: ${RUSTFS_REGION:-cn-north-1}
+    RUSTFS_BUCKET_RAW: ${RUSTFS_BUCKET_RAW:-kb-raw}
+    RUSTFS_BUCKET_DOCPACK: ${RUSTFS_BUCKET_DOCPACK:-kb-docpack}
+    RUSTFS_BUCKET_PARQUET: ${RUSTFS_BUCKET_PARQUET:-kb-parquet}
+    OPENSEARCH_ENABLED: "true"
+    OPENSEARCH_HOSTS: '["http://opensearch:9200"]'
+    OPENSEARCH_USERNAME: ${OPENSEARCH_USERNAME:-}
+    OPENSEARCH_PASSWORD: ${OPENSEARCH_PASSWORD:-}
+    OPENSEARCH_VERIFY_CERTS: "false"
+    MODEL_GATEWAY_BASE_URL: ${MODEL_GATEWAY_BASE_URL:-}
+    MODEL_GATEWAY_API_KEY: ${MODEL_GATEWAY_API_KEY:-}
+    MODEL_LLM_NAME: ${MODEL_LLM_NAME:-}
+    MODEL_EMBEDDING_NAME: ${MODEL_EMBEDDING_NAME:-}
+    MODEL_RERANKER_NAME: ${MODEL_RERANKER_NAME:-}
+    MODEL_VISION_VLM_NAME: ${MODEL_VISION_VLM_NAME:-}
+    MODEL_PADDLEOCR_NAME: ${MODEL_PADDLEOCR_NAME:-}
+    MODEL_MINERU_NAME: ${MODEL_MINERU_NAME:-}
+    KB_VISION_PROVIDERS: ${KB_VISION_PROVIDERS:-[]}
+
+services:
+  postgres:
+    image: ${RAGPRO_PG_IMAGE:-pgvector/pgvector:pg16@sha256:7b822b0aac60967beb1ea5e576b8602c94c300a157d187f385ae3e0da199b90a}
+    pull_policy: if_not_present
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRESQL_USERNAME:-ragpro}
+      POSTGRES_PASSWORD: ${POSTGRESQL_PASSWORD:-ragpro_dev_password}
+      POSTGRES_DB: ${POSTGRESQL_DATABASE:-loom_rag}
+    ports:
+      - "${RAGPRO_PG_PORT:-25432}:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRESQL_USERNAME:-ragpro} -d ${POSTGRESQL_DATABASE:-loom_rag}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+
+  redis:
+    image: ${RAGPRO_REDIS_IMAGE:-redis:7.4-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe}
+    pull_policy: if_not_present
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "${RAGPRO_REDIS_PORT:-26379}:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 5s
+
+  rustfs:
+    image: ${RAGPRO_RUSTFS_IMAGE:-rustfs/rustfs@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c}
+    pull_policy: if_not_present
+    restart: unless-stopped
+    command: ["rustfs"]
+    environment:
+      RUSTFS_ADDRESS: "0.0.0.0:9000"
+      RUSTFS_CONSOLE_ENABLE: "true"
+      RUSTFS_CONSOLE_ADDRESS: "0.0.0.0:9001"
+      RUSTFS_VOLUMES: "/data"
+      RUSTFS_ACCESS_KEY: ${RUSTFS_ACCESS_KEY:-ragpro_access_key}
+      RUSTFS_SECRET_KEY: ${RUSTFS_SECRET_KEY:-ragpro_secret_key_change_me}
+    ports:
+      - "${RAGPRO_RUSTFS_PORT:-29000}:9000"
+      - "${RAGPRO_RUSTFS_CONSOLE_PORT:-29001}:9001"
+    volumes:
+      - rustfs_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl --fail http://127.0.0.1:9000/health/ready || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+
+  opensearch:
+    image: ${RAGPRO_OPENSEARCH_IMAGE:-opensearchproject/opensearch:2.18.0@sha256:7f6fa1efee8f39e94ca30a0a31f95d866c8a99f25a86e6cf6691142d1eab4f9e}
+    pull_policy: if_not_present
+    restart: unless-stopped
+    environment:
+      discovery.type: "single-node"
+      DISABLE_SECURITY_PLUGIN: "true"
+      DISABLE_INSTALL_DEMO_CONFIG: "true"
+      OPENSEARCH_JAVA_OPTS: ${OPENSEARCH_JAVA_OPTS:--Xms512m -Xmx512m}
+      bootstrap.memory_lock: "false"
+    ports:
+      - "${RAGPRO_OPENSEARCH_PORT:-29200}:9200"
+    volumes:
+      - opensearch_data:/usr/share/opensearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9200/_cluster/health | grep -Eq '\"status\":\"(green|yellow)\"'"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 15s
+
+  init:
+    <<: *app-common
+    restart: "no"
+    command: ["python", "scripts/pr02_runtime.py", "bootstrap"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rustfs:
+        condition: service_healthy
+      opensearch:
+        condition: service_healthy
+
+  api:
+    <<: *app-common
+    restart: unless-stopped
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8080"]
+    ports:
+      - "${RAGPRO_API_PORT:-28080}:8080"
+    depends_on:
+      init:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rustfs:
+        condition: service_healthy
+      opensearch:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/v1/health/live', timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+
+  worker-p1:
+    <<: *app-common
+    restart: unless-stopped
+    command: ["celery", "-A", "app.tasks.celery_app:celery_app", "worker", "-Q", "p1_fasttrack", "-c", "2", "-l", "info", "-n", "worker-p1@%h"]
+    depends_on:
+      init:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rustfs:
+        condition: service_healthy
+      opensearch:
+        condition: service_healthy
+
+  worker-p2:
+    <<: *app-common
+    restart: unless-stopped
+    command: ["celery", "-A", "app.tasks.celery_app:celery_app", "worker", "-Q", "p2_bulk", "-c", "2", "-l", "info", "-n", "worker-p2@%h"]
+    depends_on:
+      init:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rustfs:
+        condition: service_healthy
+      opensearch:
+        condition: service_healthy
+
+  worker-maintenance:
+    <<: *app-common
+    restart: unless-stopped
+    command: ["celery", "-A", "app.tasks.celery_app:celery_app", "worker", "-Q", "maintenance", "-c", "1", "-l", "info", "-n", "worker-maint@%h"]
+    depends_on:
+      init:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rustfs:
+        condition: service_healthy
+      opensearch:
+        condition: service_healthy
+
+  beat:
+    <<: *app-common
+    restart: unless-stopped
+    command: ["celery", "-A", "app.tasks.celery_app:celery_app", "beat", "-l", "info"]
+    depends_on:
+      init:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+
+  pg-dispatcher:
+    <<: *app-common
+    restart: unless-stopped
+    command: ["python", "-m", "app.tasks.pg_dispatcher"]
+    depends_on:
+      init:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+volumes:
+  pg_data:
+  redis_data:
+  rustfs_data:
+  opensearch_data:

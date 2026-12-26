@@ -11,33 +11,53 @@ from app.core.config import BaseConfig, get_config
 from app.core.enums import ServiceStatus
 from app.core.response import api_response
 from app.schemas.common import ApiResponseOut
-from app.schemas.system import ComponentHealthOut, HealthStatusOut
+from app.schemas.system import HealthStatusOut, LivenessStatusOut
+from app.services.health_service import evaluate_liveness, evaluate_runtime_health
 
 router = APIRouter(tags=["系统健康"])
 
 
-@router.get("/health", response_model=ApiResponseOut[HealthStatusOut], summary="检查 API 进程存活状态")
-async def health_check(request: Request) -> JSONResponse:
-    """返回当前 API 进程的健康状态、运行环境及基础设施组件状态。"""
+async def _evaluate_from_request(request: Request) -> HealthStatusOut:
+    """从应用状态提取依赖引用并执行一次实时健康探测，同时刷新健康缓存。"""
     settings: BaseConfig = getattr(request.app.state, "settings", None) or get_config()
-    raw_components = getattr(request.app.state, "component_health", None) or {}
-    components: dict[str, ComponentHealthOut] = {}
-    for name, item in raw_components.items():
-        if isinstance(item, ComponentHealthOut):
-            components[str(name)] = item
-        elif isinstance(item, dict):
-            components[str(name)] = ComponentHealthOut.model_validate(item)
-
-    overall_status = ServiceStatus.OK
-    if any(comp.enabled and comp.status == ServiceStatus.UNAVAILABLE for comp in components.values()):
-        overall_status = ServiceStatus.UNAVAILABLE
-    elif any(comp.enabled and comp.status == ServiceStatus.DEGRADED for comp in components.values()):
-        overall_status = ServiceStatus.DEGRADED
-
-    payload = HealthStatusOut(
-        status=overall_status,
-        app_name=settings.APP_NAME,
-        env=settings.ENV_NAME,
-        components=components,
+    payload = await evaluate_runtime_health(
+        settings=settings,
+        sync_executor=getattr(request.app.state, "sync_executor", None),
+        redis_client=getattr(request.app.state, "redis_client", None),
+        opensearch_gateway=getattr(request.app.state, "opensearch_gateway", None),
+        rustfs_client=getattr(request.app.state, "rustfs_client", None),
+        model_gateway=getattr(request.app.state, "model_gateway", None),
     )
+    request.app.state.component_health = payload.components
+    return payload
+
+
+@router.get("/health", response_model=ApiResponseOut[HealthStatusOut], summary="检查 API 运行态与基础设施组件健康状态")
+async def health_check(request: Request) -> JSONResponse:
+    """返回当前 API 进程的整体运行状态、就绪标志、受损能力与组件探测结果。"""
+    payload = await _evaluate_from_request(request)
     return api_response(data=payload.model_dump())
+
+
+@router.get("/health/live", response_model=ApiResponseOut[LivenessStatusOut], summary="检查 API 进程存活探针")
+async def health_liveness(request: Request) -> JSONResponse:
+    """仅检测 API 进程自身是否存活，不访问外部依赖。"""
+    settings: BaseConfig = getattr(request.app.state, "settings", None) or get_config()
+    liveness = evaluate_liveness(settings)
+    return api_response(data=liveness.model_dump())
+
+
+@router.get("/health/ready", response_model=ApiResponseOut[HealthStatusOut], summary="检查 API 核心依赖就绪探针")
+async def health_readiness(request: Request) -> JSONResponse:
+    """主动探测全部核心外部依赖，任一必需依赖不可用时返回 HTTP 503 与受损能力清单。"""
+    payload = await _evaluate_from_request(request)
+    if payload.ready:
+        return api_response(data=payload.model_dump())
+
+    failed_names = [name for name, comp in payload.components.items() if comp.required and comp.status == ServiceStatus.UNAVAILABLE]
+    return api_response(
+        http_code=503,
+        code=50310,
+        message=f"核心依赖未就绪: {', '.join(failed_names)}",
+        data=payload.model_dump(),
+    )

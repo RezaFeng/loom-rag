@@ -133,7 +133,7 @@ class BaseConfig(BaseSettings):
 
     CELERY_BROKER_URL: str | None = None
     CELERY_RESULT_BACKEND: str | None = None
-    CELERY_TASK_QUEUE: str = "loom_rag_task_queue"
+    CELERY_TASK_QUEUE: str = "maintenance"
 
     SENSITIVE_HEADERS: str = "authorization,cookie,set-cookie,x-api-key"
 
@@ -145,6 +145,7 @@ class BaseConfig(BaseSettings):
     KB_MAX_UPLOAD_BYTES: int = 104857600
     KB_VISION_PROVIDERS: list[str] = []
     KB_CONSOLE_DIST_DIR: str = "web/dist"
+    KB_STRICT_INTEGRATION: bool = False
 
     OPENSEARCH_HOSTS: list[str] = ["http://127.0.0.1:9200"]
     OPENSEARCH_USERNAME: str = ""

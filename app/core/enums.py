@@ -32,6 +32,29 @@ class ServiceStatus(StrEnum):
     UNAVAILABLE = "unavailable"
 
 
+class SystemCapability(StrEnum):
+    """系统运行态健康探测与故障降级能力标识枚举。"""
+
+    DOCUMENT_PARSE = "document_parse"
+    OBJECT_STORAGE_IO = "object_storage_io"
+    DOCUMENT_METADATA = "document_metadata"
+    INGEST_STATE = "ingest_state"
+    RELEASE_MANAGEMENT = "release_management"
+    EVIDENCE_CITATION = "evidence_citation"
+    TASK_DISPATCH = "task_dispatch"
+    QOS_DISTRIBUTED_LEASE = "qos_distributed_lease"
+    HYBRID_RETRIEVAL = "hybrid_retrieval"
+    INDEX_PUBLISH = "index_publish"
+    RAW_OBJECT_STORAGE = "raw_object_storage"
+    DOCPACK_ARCHIVE = "docpack_archive"
+    PARQUET_TABLE_STORAGE = "parquet_table_storage"
+    SEMANTIC_EMBEDDING = "semantic_embedding"
+    RERANK = "rerank"
+    LLM_TAGGING = "llm_tagging"
+    SCANNED_PDF_OCR = "scanned_pdf_ocr"
+    IMAGE_VISION_PARSE = "image_vision_parse"
+
+
 class QoSPriority(StrEnum):
     """模型调用与资源调度三级优先级枚举。"""
 
@@ -313,6 +336,7 @@ __all__ = [
     "QoSPriority",
     "ReleaseStatus",
     "ServiceStatus",
+    "SystemCapability",
     "TagDimension",
     "TransitionConflictKind",
     "TransitionPermission",

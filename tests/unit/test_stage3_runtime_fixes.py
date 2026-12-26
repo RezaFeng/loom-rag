@@ -46,14 +46,12 @@ from app.integrations.vision_spi import (
     escape_markdown_table_cell,
     render_vision_table_markdown,
 )
-from app.main import create_app
 from app.models.base import shanghai_now
 from app.models.document import KbDocChunk, KbDocument, KbIngestRun
 from app.models.outbox import KbOutboxEvent
 from app.models.release import KbBinding, KbRelease
 from app.pipelines.templates import DEFAULT_RELEASE_DEFINITION
 from app.retrieval.index_backend import HybridChunkIndexStore
-from app.services.document_service import submit_document
 from app.services.outbox_service import (
     MAX_OUTBOX_RETRIES,
     OUTBOX_STATUS_FAILED,
@@ -65,6 +63,7 @@ from app.services.release_service import ensure_default_binding, publish_kb_rele
 from app.tasks import celery_app as celery_module
 from app.tasks import ingest_tasks
 from app.utils.uuid_tools import deterministic_uuid5, generate_uuid7
+from tests.ingest_support import ExistingIndexGateway, create_ingest_app, submit_with_test_worker
 
 
 def _build_test_governor(*, failure_threshold: int = 2) -> QoSGovernor:
@@ -186,7 +185,7 @@ def test_vision_registry_qos_acquire_success_failure_release_and_lifespan_wiring
     asyncio.run(_run())
 
     # 验证 lifespan 启动时将同一 app.state.qos_governor 注入 ModelGatewayClient 与 VisionProviderRegistry
-    app = create_app(
+    app = create_ingest_app(
         BaseConfig(
             ENV="test",
             RUSTFS_LOCAL_DIR=str(isolated_rustfs_local_dir),
@@ -338,7 +337,7 @@ def test_ingest_tasks_worker_loop_beat_names_reconcile_redispatch_crash_and_p2_c
     assert ingest_tasks._run_async(_sample_coro()) == "loop-ok"
     assert worker_loop_calls == ["called"]
 
-    # 3. _reconcile_stale_job 必须重派发每个 requeued_documents，并跳过已转入 POISONED 的文档
+    # 3. reconcile_stale_documents_async 必须重派发每个 requeued_documents，并跳过已转入 POISONED 的文档
     async def _verify_reconcile_and_crash_and_cooldown() -> None:
         now = shanghai_now(naive=True)
         stale_ts = now - timedelta(seconds=180)
@@ -414,12 +413,15 @@ def test_ingest_tasks_worker_loop_beat_names_reconcile_redispatch_crash_and_p2_c
 
         dispatched_calls: list[dict[str, Any]] = []
 
-        def _spy_dispatch(**kwargs: Any) -> str:
+        async def _spy_dispatch(**kwargs: Any) -> str:
+            async with db_session.AsyncSessionLocal() as consumer:
+                status = await consumer.scalar(select(KbIngestRun.run_status).where(KbIngestRun.run_uid == kwargs["run_uid"]))
+                assert status == IngestRunStatus.PENDING.value
             dispatched_calls.append(dict(kwargs))
             return f"task-{kwargs['run_uid']}"
 
         monkeypatch.setattr(ingest_tasks, "dispatch_ingest_task", _spy_dispatch)
-        reconcile_summary = await ingest_tasks._reconcile_stale_job(
+        reconcile_summary = await ingest_tasks.reconcile_stale_documents_async(
             stale_timeout_seconds=60,
             poison_threshold=4,
         )
@@ -440,7 +442,7 @@ def test_ingest_tasks_worker_loop_beat_names_reconcile_redispatch_crash_and_p2_c
         # 4. p2_bulk 在 QoSGovernor 冷却期必须干净延后而不认领执行
         cooled_governor = _build_test_governor()
         cooled_governor.aimd.record_throttle(status_code=429)
-        deferred = await ingest_tasks._execute_ingest_job(
+        deferred = await ingest_tasks.execute_ingest_job(
             "tenant-t3",
             "kb-t3",
             doc_requeue_uid,
@@ -493,7 +495,7 @@ def test_ingest_tasks_worker_loop_beat_names_reconcile_redispatch_crash_and_p2_c
 
         monkeypatch.setattr(ingest_tasks, "execute_claimed_ingest_run", _boom_execute)
         with pytest.raises(RuntimeError, match="simulated worker segfault"):
-            await ingest_tasks._execute_ingest_job(
+            await ingest_tasks.execute_ingest_job(
                 "tenant-t3",
                 "kb-t3",
                 crash_doc_uid,
@@ -560,7 +562,7 @@ def test_outbox_partial_retry_only_resends_retryable_chunks_and_dead_letters(iso
 
         sent_batches: list[list[str]] = []
 
-        class _PartialRetryGateway:
+        class _PartialRetryGateway(ExistingIndexGateway):
             """首次仅让 c2 返回 429 临时失败，第二次仅接收 c2 并返回 201。"""
 
             async def bulk_write(self, actions: list[dict[str, Any]]) -> dict[str, Any]:
@@ -630,7 +632,7 @@ def test_outbox_partial_retry_only_resends_retryable_chunks_and_dead_letters(iso
             )
             perm_event_id = int(ev_perm.id)
 
-        class _PermanentFailureGateway:
+        class _PermanentFailureGateway(ExistingIndexGateway):
             """返回 400 mapper_parsing_exception 永久错误。"""
 
             async def bulk_write(self, actions: list[dict[str, Any]]) -> dict[str, Any]:
@@ -684,7 +686,7 @@ def test_outbox_partial_retry_only_resends_retryable_chunks_and_dead_letters(iso
             )
             max_event_id = int(ev_max.id)
 
-        class _Always503Gateway:
+        class _Always503Gateway(ExistingIndexGateway):
             """持续返回 503 临时故障。"""
 
             async def bulk_write(self, actions: list[dict[str, Any]]) -> dict[str, Any]:
@@ -741,7 +743,7 @@ def test_blue_green_staging_preserves_old_version_on_os_503_and_promotes_on_ack(
     """验证蓝绿发布在 OpenSearch 503 时保留旧版零黑窗，确认后提升新版并为旧构建入队 DELETE_VERSION。"""
     del isolated_db
 
-    class _ToggleOpenSearchGateway:
+    class _ToggleOpenSearchGateway(ExistingIndexGateway):
         """可切换成功与 503 故障的模拟 OpenSearch 网关。"""
 
         def __init__(self) -> None:
@@ -785,7 +787,7 @@ def test_blue_green_staging_preserves_old_version_on_os_503_and_promotes_on_ack(
 
         # 1. 提交 v1：OpenSearch 正常 -> 立即提升为 active_version=1
         async with db_session.AsyncSessionLocal() as db:
-            v1_res = await submit_document(
+            v1_res = await submit_with_test_worker(
                 db,
                 tenant_id="tenant-bg",
                 kb_id="kb-bg",
@@ -804,7 +806,7 @@ def test_blue_green_staging_preserves_old_version_on_os_503_and_promotes_on_ack(
         # 2. 提交 v2：模拟 OpenSearch 503 -> PG 与内存索引必须维持 v1/b1 不变（零黑窗）
         gateway.fail_upsert = True
         async with db_session.AsyncSessionLocal() as db:
-            v2_res = await submit_document(
+            v2_res = await submit_with_test_worker(
                 db,
                 tenant_id="tenant-bg",
                 kb_id="kb-bg",

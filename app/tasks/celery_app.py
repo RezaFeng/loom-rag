@@ -2,12 +2,12 @@
 # @Time    : 2026-12-24 16:39:00
 # @Author  : yangyuexiong
 # @File    : celery_app.py
-"""Celery 异步任务应用实例、优先级队列声明与 Worker 子进程连接生命周期钩子。"""
+"""Celery 异步任务应用实例、优先级队列声明、拓扑校验与 Worker 子进程连接生命周期钩子。"""
 
 import asyncio
 import os
 import threading
-from collections.abc import Coroutine
+from collections.abc import Coroutine, Mapping, Sequence
 from typing import Any
 
 from celery import Celery
@@ -19,9 +19,59 @@ from app.core.config import get_config
 
 QUEUE_P1_FASTTRACK = "p1_fasttrack"
 QUEUE_P2_BULK = "p2_bulk"
+QUEUE_MAINTENANCE = "maintenance"
+EXPECTED_TASK_QUEUES: tuple[str, ...] = (
+    QUEUE_P1_FASTTRACK,
+    QUEUE_P2_BULK,
+    QUEUE_MAINTENANCE,
+)
+
+TASK_INGEST_DOCUMENT = "loom_rag.ingest.run_document"
+TASK_QUEUE_PROBE = "loom_rag.runtime.queue_probe"
 BEAT_TASK_RECONCILE_STALE_DOCUMENTS = "loom_rag.reconcile_stale_documents"
 BEAT_TASK_DISPATCH_OUTBOX_BATCH = "loom_rag.dispatch_outbox_batch"
 BEAT_TASK_RECONCILE_ORPHAN_OBJECTS = "loom_rag.reconcile_orphan_objects"
+
+EXPECTED_REGISTERED_TASKS: frozenset[str] = frozenset(
+    {
+        TASK_INGEST_DOCUMENT,
+        TASK_QUEUE_PROBE,
+        BEAT_TASK_RECONCILE_STALE_DOCUMENTS,
+        BEAT_TASK_DISPATCH_OUTBOX_BATCH,
+        BEAT_TASK_RECONCILE_ORPHAN_OBJECTS,
+    },
+)
+
+EXPECTED_TASK_ROUTES: dict[str, str] = {
+    TASK_INGEST_DOCUMENT: QUEUE_P1_FASTTRACK,
+    TASK_QUEUE_PROBE: QUEUE_MAINTENANCE,
+    BEAT_TASK_RECONCILE_STALE_DOCUMENTS: QUEUE_MAINTENANCE,
+    BEAT_TASK_DISPATCH_OUTBOX_BATCH: QUEUE_MAINTENANCE,
+    BEAT_TASK_RECONCILE_ORPHAN_OBJECTS: QUEUE_MAINTENANCE,
+}
+
+EXPECTED_QUEUE_REQUIRED_TASKS: dict[str, frozenset[str]] = {
+    QUEUE_P1_FASTTRACK: frozenset(
+        {
+            TASK_INGEST_DOCUMENT,
+            TASK_QUEUE_PROBE,
+        },
+    ),
+    QUEUE_P2_BULK: frozenset(
+        {
+            TASK_INGEST_DOCUMENT,
+            TASK_QUEUE_PROBE,
+        },
+    ),
+    QUEUE_MAINTENANCE: frozenset(
+        {
+            BEAT_TASK_RECONCILE_STALE_DOCUMENTS,
+            BEAT_TASK_DISPATCH_OUTBOX_BATCH,
+            BEAT_TASK_RECONCILE_ORPHAN_OBJECTS,
+            TASK_QUEUE_PROBE,
+        },
+    ),
+}
 
 _WORKER_LOOP_LOCK = threading.Lock()
 _WORKER_LOOP: asyncio.AbstractEventLoop | None = None
@@ -70,12 +120,11 @@ def close_worker_loop() -> None:
         asyncio.set_event_loop(None)
 
 
-def build_task_queues(default_queue: str) -> tuple[Queue, ...]:
-    """构建去重后的 Celery 优先级队列声明元组。"""
+def build_task_queues(default_queue: str = QUEUE_MAINTENANCE) -> tuple[Queue, ...]:
+    """构建去重后的 Celery 三级优先级队列声明元组（始终包含 p1/p2/maintenance）。"""
     queue_names: list[str] = []
     for name in (
-        QUEUE_P1_FASTTRACK,
-        QUEUE_P2_BULK,
+        *EXPECTED_TASK_QUEUES,
         default_queue,
     ):
         normalized = name.strip()
@@ -85,9 +134,10 @@ def build_task_queues(default_queue: str) -> tuple[Queue, ...]:
 
 
 def create_celery_app() -> Celery:
-    """按应用配置创建并返回支持三级 QoS 队列、Beat 巡检调度与 JSON ID-only 序列化的 Celery 实例。"""
+    """按应用配置创建并返回支持三级显式队列、显式任务路由、Beat 巡检调度与 JSON ID-only 序列化的 Celery 实例。"""
     settings = get_config()
-    default_queue = getattr(settings, "CELERY_TASK_QUEUE", "loom_rag_task_queue")
+    raw_default_queue = str(getattr(settings, "CELERY_TASK_QUEUE", QUEUE_MAINTENANCE) or "").strip()
+    default_queue = raw_default_queue or QUEUE_MAINTENANCE
     instance = Celery(
         getattr(settings, "APP_NAME", "loom-rag"),
         broker=settings.celery_broker_url,
@@ -97,6 +147,13 @@ def create_celery_app() -> Celery:
         imports=("app.tasks.ingest_tasks",),
         task_default_queue=default_queue,
         task_queues=build_task_queues(default_queue),
+        task_routes={
+            task_name: {
+                "queue": queue_name,
+            }
+            for task_name, queue_name in EXPECTED_TASK_ROUTES.items()
+        },
+        broker_connection_retry_on_startup=True,
         task_serializer="json",
         result_serializer="json",
         accept_content=["json"],
@@ -110,26 +167,132 @@ def create_celery_app() -> Celery:
                 "task": BEAT_TASK_RECONCILE_STALE_DOCUMENTS,
                 "schedule": 15.0,
                 "options": {
-                    "queue": default_queue,
+                    "queue": QUEUE_MAINTENANCE,
                 },
             },
             "dispatch-outbox-batch-5s": {
                 "task": BEAT_TASK_DISPATCH_OUTBOX_BATCH,
                 "schedule": 5.0,
                 "options": {
-                    "queue": default_queue,
+                    "queue": QUEUE_MAINTENANCE,
                 },
             },
             "reconcile-orphan-objects-3600s": {
                 "task": BEAT_TASK_RECONCILE_ORPHAN_OBJECTS,
                 "schedule": 3600.0,
                 "options": {
-                    "queue": QUEUE_P2_BULK,
+                    "queue": QUEUE_MAINTENANCE,
                 },
             },
         },
     )
     return instance
+
+
+def _normalize_task_routes(raw_routes: Any) -> dict[str, Mapping[str, Any]]:
+    """将 Celery task_routes 配置标准化为任务名到路由字典的映射。"""
+    merged: dict[str, Mapping[str, Any]] = {}
+    if isinstance(raw_routes, Mapping):
+        for key, value in raw_routes.items():
+            if isinstance(value, Mapping):
+                merged[str(key)] = value
+        return merged
+    if isinstance(raw_routes, (list, tuple)):
+        for item in raw_routes:
+            if isinstance(item, Mapping):
+                for key, value in item.items():
+                    if isinstance(value, Mapping):
+                        merged[str(key)] = value
+    return merged
+
+
+def validate_celery_topology(
+    app_instance: Celery | None = None,
+    *,
+    active_queues_by_worker: Mapping[str, Sequence[str]] | None = None,
+    registered_tasks_by_worker: Mapping[str, Sequence[str]] | None = None,
+) -> list[str]:
+    """校验 Celery 任务注册、显式路由、Beat 调度及在线 Worker 队列与远端任务覆盖一致性。
+
+    Args:
+        app_instance: 待校验的 Celery 实例；缺省使用模块全局 ``celery_app``。
+        active_queues_by_worker: 可选的在线 Worker 到其消费队列名列表的映射；传入时额外校验所有声明队列均有活跃消费者。
+        registered_tasks_by_worker: 可选的在线 Worker 到其远端已注册任务名列表的映射；
+            与 ``active_queues_by_worker`` 同时传入时校验每个 Worker 均注册了其所消费队列所需的全部任务。
+
+    Returns:
+        拓扑错配或缺失项错误说明列表；为空列表表示全部拓扑约束通过。
+    """
+    target_app = app_instance or celery_app
+    errors: list[str] = []
+
+    declared_queues: set[str] = set()
+    for queue_item in target_app.conf.task_queues or ():
+        queue_name = queue_item.name if hasattr(queue_item, "name") else str(queue_item)
+        normalized = str(queue_name).strip()
+        if normalized:
+            declared_queues.add(normalized)
+
+    errors.extend(f"Celery 拓扑缺少必需队列声明: {expected_queue}" for expected_queue in EXPECTED_TASK_QUEUES if expected_queue not in declared_queues)
+
+    registered_tasks = set(target_app.tasks.keys())
+    errors.extend(f"Celery 未注册预期任务: {task_name}" for task_name in sorted(EXPECTED_REGISTERED_TASKS) if task_name not in registered_tasks)
+
+    routes = _normalize_task_routes(target_app.conf.task_routes)
+    for task_name, expected_queue in sorted(EXPECTED_TASK_ROUTES.items()):
+        route_cfg = routes.get(task_name)
+        actual_queue = str(route_cfg.get("queue") or "").strip() if route_cfg is not None else ""
+        if not actual_queue:
+            errors.append(f"Celery task_routes 缺少显式路由: {task_name} (预期队列={expected_queue})")
+            continue
+        if actual_queue != expected_queue:
+            errors.append(f"Celery task_routes 队列错配: {task_name} 实际={actual_queue}, 预期={expected_queue}")
+        if actual_queue not in declared_queues:
+            errors.append(f"Celery task_routes 目标队列未在 task_queues 中声明: {task_name} -> {actual_queue}")
+
+    beat_schedule = target_app.conf.beat_schedule or {}
+    default_queue = str(target_app.conf.task_default_queue or "").strip()
+    for schedule_name, entry in sorted(beat_schedule.items()):
+        if not isinstance(entry, Mapping):
+            errors.append(f"Beat 调度项配置格式无效: {schedule_name}")
+            continue
+        task_name = str(entry.get("task") or "").strip()
+        if not task_name or task_name not in registered_tasks:
+            errors.append(f"Beat 调度 {schedule_name} 指向未注册任务: {task_name or '<empty>'}")
+        options = entry.get("options")
+        beat_queue = str(options.get("queue") or "").strip() if isinstance(options, Mapping) else ""
+        resolved_beat_queue = beat_queue or default_queue
+        if resolved_beat_queue not in declared_queues:
+            errors.append(f"Beat 调度 {schedule_name} 目标队列未声明: {resolved_beat_queue or '<empty>'}")
+
+    if active_queues_by_worker is not None:
+        consumed_queues: set[str] = set()
+        for worker_queues in active_queues_by_worker.values():
+            for queue_name in worker_queues:
+                normalized = str(queue_name).strip()
+                if normalized:
+                    consumed_queues.add(normalized)
+        errors.extend(f"队列 {expected_queue} 缺少在线 Worker 消费者" for expected_queue in EXPECTED_TASK_QUEUES if expected_queue not in consumed_queues)
+
+        if registered_tasks_by_worker is not None:
+            for worker_name, worker_queues in sorted(active_queues_by_worker.items()):
+                raw_tasks = registered_tasks_by_worker.get(worker_name)
+                worker_tasks = {str(task_name).strip() for task_name in (raw_tasks or ()) if str(task_name).strip()}
+                if not worker_tasks:
+                    errors.append(f"在线 Worker {worker_name} 缺少已注册任务清单")
+                    continue
+                normalized_queues = sorted({str(queue_name).strip() for queue_name in worker_queues if str(queue_name).strip()})
+                for queue_name in normalized_queues:
+                    required_tasks = EXPECTED_QUEUE_REQUIRED_TASKS.get(queue_name)
+                    if not required_tasks:
+                        continue
+                    missing_tasks = sorted(required_tasks - worker_tasks)
+                    if missing_tasks:
+                        errors.append(
+                            f"在线 Worker {worker_name} 消费队列 {queue_name} 但缺少必需注册任务: {', '.join(missing_tasks)}",
+                        )
+
+    return errors
 
 
 @worker_process_init.connect
@@ -181,9 +344,17 @@ celery_app = create_celery_app()
 
 __all__ = [
     "BEAT_TASK_DISPATCH_OUTBOX_BATCH",
+    "BEAT_TASK_RECONCILE_ORPHAN_OBJECTS",
     "BEAT_TASK_RECONCILE_STALE_DOCUMENTS",
+    "EXPECTED_QUEUE_REQUIRED_TASKS",
+    "EXPECTED_REGISTERED_TASKS",
+    "EXPECTED_TASK_QUEUES",
+    "EXPECTED_TASK_ROUTES",
+    "QUEUE_MAINTENANCE",
     "QUEUE_P1_FASTTRACK",
     "QUEUE_P2_BULK",
+    "TASK_INGEST_DOCUMENT",
+    "TASK_QUEUE_PROBE",
     "build_task_queues",
     "celery_app",
     "close_worker_loop",
@@ -192,4 +363,5 @@ __all__ = [
     "on_worker_process_init",
     "on_worker_process_shutdown",
     "run_in_worker_loop",
+    "validate_celery_topology",
 ]

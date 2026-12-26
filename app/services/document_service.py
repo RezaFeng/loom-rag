@@ -37,6 +37,7 @@ from app.core.enums import (
     OutboxEventType,
     TagDimension,
 )
+from app.db import session as db_session
 from app.documents.decoders import DocumentFormat, detect_document_format
 from app.documents.docpack import DocPackRangeReader, build_indexed_zip64_docpack
 from app.documents.precheck import precheck_upload, spec_diff_veto
@@ -60,7 +61,7 @@ from app.documents.window_runner import (
 from app.integrations.model_gateway import ModelGatewayClient
 from app.integrations.opensearch import OpenSearchGateway
 from app.integrations.storage import RustFSClient
-from app.integrations.task_dispatch import dispatch_registered_ingest_task
+from app.integrations.task_dispatch import IngestTaskDispatcher
 from app.integrations.vision_spi import VisionProviderRegistry
 from app.models.base import shanghai_now
 from app.models.document import KbDocBuild, KbDocChunk, KbDocTree, KbDocument, KbIngestRun
@@ -543,24 +544,6 @@ def _resolve_storage_client(
 async def _storage_get_bytes(storage: RustFSClient, bucket: str, key: str) -> bytes:
     """从对象存储读取完整原始字节。"""
     return await storage.get_object(bucket, key)
-
-
-def _dispatch_ingest_async(
-    *,
-    tenant_id: str,
-    kb_id: str,
-    doc_uid: str,
-    run_uid: str,
-    is_bulk: bool = False,
-) -> str:
-    """按仅传 ID 契约通过基础设施派发器注册表投递异步入库任务。"""
-    return dispatch_registered_ingest_task(
-        tenant_id=tenant_id,
-        kb_id=kb_id,
-        doc_uid=doc_uid,
-        run_uid=run_uid,
-        is_bulk=is_bulk,
-    )
 
 
 def _render_table_html(node: DOMNode) -> bytes:
@@ -1828,6 +1811,7 @@ async def execute_claimed_ingest_run(
 async def submit_document(
     db: AsyncSession,
     *,
+    dispatcher: IngestTaskDispatcher | None,
     tenant_id: str,
     kb_id: str,
     title: str,
@@ -1844,16 +1828,14 @@ async def submit_document(
     existing_doc_uid: str | None = None,
     wait_timeout_ms: int = 8000,
     settings: BaseConfig | None = None,
-    store: HybridChunkIndexStore | None = None,
     storage_client: RustFSClient | None = None,
-    opensearch_gateway: OpenSearchGateway | None = None,
-    model_gateway: ModelGatewayClient | None = None,
     vision_registry: VisionProviderRegistry | None = None,
 ) -> dict[str, Any]:
     """执行文档同步预检、原件持久化、幂等短路及双态（200 同步 / 202 异步）入库编排。
 
     Args:
         db: 异步数据库会话。
+        dispatcher: 只接收标识的异步派发入口。
         tenant_id: 租户标识。
         kb_id: 知识库标识。
         title: 文档标题。
@@ -1870,10 +1852,7 @@ async def submit_document(
         existing_doc_uid: 可选既有文档唯一标识（重解析时用于直接原地升版）。
         wait_timeout_ms: 同步等待超时毫秒数（0 表示直接异步受理返回 202）。
         settings: 可选配置实例。
-        store: 可选混合切块索引存储实例。
         storage_client: 可选对象存储客户端实例。
-        opensearch_gateway: 可选 OpenSearch 异步网关实例。
-        model_gateway: 可选模型网关客户端实例。
         vision_registry: 可选视觉解析提供方注册中心实例。
 
     Returns:
@@ -1884,7 +1863,6 @@ async def submit_document(
     """
     cfg = settings or get_config()
     storage = _resolve_storage_client(storage_client, cfg)
-    index_store = store or chunk_index_store
     resolved_raw_bytes = _resolve_raw_bytes(
         content=content,
         content_base64=content_base64,
@@ -2003,6 +1981,9 @@ async def submit_document(
             "idempotent_hit": True,
         }
 
+    if dispatcher is None:
+        raise CustomException(status_code=503, custom_code=50311, detail="入库执行通道未配置，请启用 Celery Broker 和独立 Worker")
+
     # 先持久化原件字节到 RustFS，再落库文档与执行记录，确保 Worker 纯按 ID 读取；
     # 若数据库事务提交失败且原件由本次新写入且无任何其他引用，立即执行补偿删除避免产生孤儿对象。
     raw_object_key = RustFSClient.build_raw_key(doc_sha256)
@@ -2084,120 +2065,126 @@ async def submit_document(
             )
         raise
 
-    # 回滚会使 ORM 属性过期，超时移交时只使用受理阶段的标量快照。
     submitted_uid = doc.doc_uid
-    submitted_release = binding.active_release_code
-    submitted_version = int(doc.active_version)
-    submitted_lifecycle = doc.lifecycle_status
-    if wait_timeout_ms == 0:
-        _dispatch_ingest_async(
-            tenant_id=tenant_id,
-            kb_id=kb_id,
-            doc_uid=submitted_uid,
-            run_uid=run_uid,
-        )
-        return {
-            "http_status": 202,
-            "doc_uid": submitted_uid,
-            "run_uid": run_uid,
-            "build_uid": build_uid,
-            "release_code": submitted_release,
-            "doc_version": next_version,
-            "active_version": int(doc.active_version),
-            "lifecycle_status": doc.lifecycle_status,
-            "ingest_status": doc.ingest_status,
-            "chunk_count": 0,
-            "warnings": precheck_warnings,
-            "idempotent_hit": False,
-        }
-
-    try:
-        executed = await asyncio.wait_for(
-            execute_claimed_ingest_run(
-                db,
-                tenant_id=tenant_id,
-                kb_id=kb_id,
-                doc_uid=submitted_uid,
-                run_uid=run_uid,
-                worker_id="api-inline",
-                storage_client=storage,
-                opensearch_gateway=opensearch_gateway,
-                model_gateway=model_gateway,
-                vision_registry=vision_registry,
-                settings=cfg,
-                store=index_store,
-            ),
-            timeout=wait_timeout_ms / 1000.0,
-        )
-    except TimeoutError:
-        await db.rollback()
-        refreshed_doc = (
-            await db.execute(
-                select(KbDocument).where(
-                    KbDocument.tenant_id == tenant_id,
-                    KbDocument.kb_id == kb_id,
-                    KbDocument.doc_uid == submitted_uid,
-                ),
-            )
-        ).scalar_one_or_none()
-        if refreshed_doc is not None and refreshed_doc.ingest_status == DocumentIngestStatus.PROCESSING.value:
-            refreshed_doc.ingest_status = DocumentIngestStatus.QUEUED.value
-            refreshed_doc.heartbeat_time = None
-            refreshed_run = (
-                await db.execute(
-                    select(KbIngestRun).where(
-                        KbIngestRun.tenant_id == tenant_id,
-                        KbIngestRun.kb_id == kb_id,
-                        KbIngestRun.run_uid == run_uid,
-                    ),
-                )
-            ).scalar_one_or_none()
-            if refreshed_run is not None and refreshed_run.run_status == IngestRunStatus.RUNNING.value:
-                refreshed_run.run_status = IngestRunStatus.PENDING.value
-                refreshed_run.current_stage = "queued"
-            await db.commit()
-        _dispatch_ingest_async(
-            tenant_id=tenant_id,
-            kb_id=kb_id,
-            doc_uid=submitted_uid,
-            run_uid=run_uid,
-        )
-        return {
-            "http_status": 202,
-            "doc_uid": submitted_uid,
-            "run_uid": run_uid,
-            "build_uid": build_uid,
-            "release_code": submitted_release,
-            "doc_version": next_version,
-            "active_version": int(refreshed_doc.active_version) if refreshed_doc is not None else submitted_version,
-            "lifecycle_status": refreshed_doc.lifecycle_status if refreshed_doc is not None else submitted_lifecycle,
-            "ingest_status": DocumentIngestStatus.QUEUED.value,
-            "chunk_count": 0,
-            "warnings": precheck_warnings,
-            "idempotent_hit": False,
-        }
-
-    if executed is None:
-        raise CustomException(
-            status_code=409,
-            detail=f"文档当前无法认领入库执行权: doc_uid={doc.doc_uid}",
-            custom_code=40920,
-        )
-
-    return {
-        "http_status": 200,
-        "doc_uid": executed["doc_uid"],
-        "run_uid": executed["run_uid"],
-        "build_uid": executed["build_uid"],
-        "release_code": executed["release_code"],
-        "doc_version": executed["doc_version"],
-        "active_version": executed["active_version"],
-        "lifecycle_status": executed["lifecycle_status"],
-        "ingest_status": executed["ingest_status"],
-        "chunk_count": executed["chunk_count"],
-        "warnings": executed["warnings"],
+    receipt: dict[str, Any] = {
+        "http_status": 202,
+        "doc_uid": submitted_uid,
+        "run_uid": run_uid,
+        "build_uid": build_uid,
+        "release_code": binding.active_release_code,
+        "doc_version": next_version,
+        "active_version": int(doc.active_version),
+        "lifecycle_status": doc.lifecycle_status,
+        "ingest_status": DocumentIngestStatus.QUEUED.value,
+        "chunk_count": 0,
+        "warnings": precheck_warnings,
         "idempotent_hit": False,
     }
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + wait_timeout_ms / 1000
+    try:
+        await dispatcher(tenant_id=tenant_id, kb_id=kb_id, doc_uid=submitted_uid, run_uid=run_uid)
+    except ConnectionError as exc:
+        # 仅终结仍待认领的任务。若消息已被消费，继续观察实际结果。
+        failed = await db.scalar(
+            update(KbIngestRun)
+            .where(KbIngestRun.run_uid == run_uid, KbIngestRun.run_status == IngestRunStatus.PENDING.value)
+            .values(run_status=IngestRunStatus.FAILED.value, error_code="50311", error_detail="任务派发失败")
+            .returning(KbIngestRun.run_uid),
+        )
+        if failed:
+            await db.execute(
+                update(KbDocument)
+                .where(
+                    KbDocument.doc_uid == submitted_uid,
+                    KbDocument.latest_version == next_version,
+                    KbDocument.ingest_status == DocumentIngestStatus.QUEUED.value,
+                )
+                .values(ingest_status=DocumentIngestStatus.FAILED.value),
+            )
+        await db.commit()
+        if failed:
+            raise CustomException(status_code=503, custom_code=50311, detail=f"任务派发失败，run_uid={run_uid}") from exc
+    if wait_timeout_ms == 0:
+        return receipt
+
+    # 释放请求级会话持有的池化连接，轮询阶段仅按独立短会话读取标量快照并在线外等待。
+    await db.close()
+
+    query = (
+        select(
+            KbDocument.active_version,
+            KbDocument.active_build_uid,
+            KbDocument.lifecycle_status,
+            KbDocument.ingest_status,
+            KbIngestRun.run_status,
+            KbIngestRun.error_code,
+            KbIngestRun.error_detail,
+            KbDocBuild.chunk_count,
+            KbDocTree.warnings_json,
+        )
+        .select_from(KbIngestRun)
+        .join(KbDocument, KbDocument.doc_uid == KbIngestRun.doc_uid)
+        .outerjoin(KbDocBuild, KbDocBuild.build_uid == KbIngestRun.build_uid)
+        .outerjoin(KbDocTree, KbDocTree.build_uid == KbIngestRun.build_uid)
+        .where(
+            KbIngestRun.run_uid == run_uid,
+            KbIngestRun.tenant_id == tenant_id,
+            KbIngestRun.kb_id == kb_id,
+            KbDocument.tenant_id == tenant_id,
+            KbDocument.kb_id == kb_id,
+        )
+    )
+    delay = 0.05
+    while True:
+        async with db_session.AsyncSessionLocal() as poll_db:
+            snapshot = (await poll_db.execute(query)).one_or_none()
+        if snapshot is None:
+            raise CustomException(
+                status_code=404,
+                detail=f"入库任务不存在: run_uid={run_uid}",
+                custom_code=40401,
+            )
+        active_version = int(snapshot.active_version)
+        active_build_uid = snapshot.active_build_uid
+        lifecycle_status = snapshot.lifecycle_status
+        ingest_status = snapshot.ingest_status
+        run_status = snapshot.run_status
+        error_code = snapshot.error_code
+        error_detail = snapshot.error_detail
+        chunk_count = int(snapshot.chunk_count or 0)
+        warnings_json = list(snapshot.warnings_json) if snapshot.warnings_json else precheck_warnings
+
+        receipt.update(
+            active_version=active_version,
+            lifecycle_status=lifecycle_status,
+            ingest_status=ingest_status,
+        )
+        if run_status == IngestRunStatus.FAILED.value:
+            raw_code = str(error_code or "")
+            code = int(raw_code) if raw_code.isdigit() else 50020
+            raise CustomException(
+                status_code=code // 100 if 400 <= code // 100 <= 599 else 500,
+                detail=error_detail or f"文档异步入库执行失败: run_uid={run_uid}",
+                custom_code=code,
+            )
+        if run_status == IngestRunStatus.CANCELLED.value:
+            return {
+                **receipt,
+                "http_status": 200,
+            }
+        if run_status in {IngestRunStatus.SUCCEEDED.value, IngestRunStatus.DEGRADED.value} and active_build_uid == build_uid:
+            return {
+                **receipt,
+                "http_status": 200,
+                "chunk_count": chunk_count,
+                "warnings": warnings_json,
+            }
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            return receipt
+        await asyncio.sleep(min(delay, remaining))
+        delay = min(0.5, delay * 2)
 
 
 async def get_document_detail(
@@ -3384,14 +3371,13 @@ async def update_document_metadata(
 async def reparse_document(
     db: AsyncSession,
     *,
+    dispatcher: IngestTaskDispatcher | None,
     tenant_id: str,
     kb_id: str,
     doc_uid: str,
     wait_timeout_ms: int = 12000,
     settings: BaseConfig | None = None,
     storage_client: RustFSClient | None = None,
-    opensearch_gateway: OpenSearchGateway | None = None,
-    model_gateway: ModelGatewayClient | None = None,
     vision_registry: VisionProviderRegistry | None = None,
 ) -> dict[str, Any]:
     """从对象存储读取原件并强制触发新一版蓝绿解析构建。"""
@@ -3434,13 +3420,12 @@ async def reparse_document(
         effective_date=doc.effective_date,
         caller_tags=caller_tags,
         directory_id=directory_id,
+        dispatcher=dispatcher,
         force_reparse=True,
         existing_doc_uid=doc.doc_uid,
         wait_timeout_ms=wait_timeout_ms,
         settings=cfg,
         storage_client=storage,
-        opensearch_gateway=opensearch_gateway,
-        model_gateway=model_gateway,
         vision_registry=vision_registry,
     )
 

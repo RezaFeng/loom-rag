@@ -11,8 +11,8 @@ from typing import Any
 from fastapi.testclient import TestClient
 
 from app.core.config import BaseConfig
-from app.main import create_app
 from app.pipelines.templates import DEFAULT_HYBRID_RETRIEVE_PIPELINE, DEFAULT_RELEASE_DEFINITION
+from tests.ingest_support import create_ingest_app
 
 
 def _headers(
@@ -37,7 +37,7 @@ def _headers(
 def test_document_closed_loop_blue_green_and_delete(isolated_db: Path) -> None:
     """验证文档 v1 入库、DOM/切块/事件/追踪检索、v2 蓝绿覆盖无旧尾块及删除清零闭环。"""
     del isolated_db
-    app = create_app(BaseConfig(ENV="test"))
+    app = create_ingest_app(BaseConfig(ENV="test"))
     hdrs = _headers()
 
     with TestClient(app) as client:
@@ -157,7 +157,7 @@ def test_document_closed_loop_blue_green_and_delete(isolated_db: Path) -> None:
 def test_tombstone_draft_exemption_and_amends_policy_cascade(isolated_db: Path) -> None:
     """验证乱序入库墓碑防复活、草案豁免、策略驱动 AMENDS 置顶开关及新版替代级联失效。"""
     del isolated_db
-    app = create_app(BaseConfig(ENV="test"))
+    app = create_ingest_app(BaseConfig(ENV="test"))
     hdrs = _headers(kb_id="kb-lineage")
 
     with TestClient(app) as client:
@@ -317,7 +317,7 @@ def test_tombstone_draft_exemption_and_amends_policy_cascade(isolated_db: Path) 
 def test_precheck_mixed_pdf_isolation_dify_and_admin_endpoints(isolated_db: Path) -> None:
     """验证上传预检（纯图/混合 PDF）、多租户授权隔离、Dify 协议与全部 /v1/admin 接口。"""
     del isolated_db
-    app = create_app(BaseConfig(ENV="test"))
+    app = create_ingest_app(BaseConfig(ENV="test"))
     hdrs = _headers(kb_id="kb-ops")
 
     with TestClient(app) as client:

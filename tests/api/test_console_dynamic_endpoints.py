@@ -6,7 +6,10 @@ from pathlib import Path
 
 import httpx
 
-from app.main import app
+from app.tasks.ingest_tasks import execute_ingest_job
+from tests.ingest_support import create_ingest_app
+
+app = create_ingest_app()
 
 
 def test_console_dynamic_endpoints_roundtrip(isolated_db: Path) -> None:
@@ -150,7 +153,7 @@ def test_console_dynamic_endpoints_roundtrip(isolated_db: Path) -> None:
             assert r_rev.status_code == 200
             assert r_rev.json()["data"]["revoked"] is True
 
-            # 9. 二进制 multipart/form-data 流式上传与单机 QUEUED 自动后台续跑验证
+            # 9. 二进制 multipart/form-data 流式上传与独立消费者回放
             r_upload = await client.post(
                 "/v1/documents/upload?wait_timeout_ms=10000",
                 headers=headers,
@@ -162,20 +165,24 @@ def test_console_dynamic_endpoints_roundtrip(isolated_db: Path) -> None:
             assert upload_data["ingest_status"] == "COMPLETED"
             assert upload_data["chunk_count"] >= 1
 
-            # 10. 异步 202 排队文档通过 resume_pending_local_ingest_runs 在单机后台自动完成激活
-            from app.tasks.ingest_tasks import _LOCAL_INGEST_TASKS, resume_pending_local_ingest_runs
+            # 10. 异步 202 排队文档由显式 Worker 任务入口执行并完成激活（API 不再后台接管）
 
             r_queued = await client.post(
                 "/v1/documents/upload?wait_timeout_ms=0",
                 headers=headers,
-                files={"file": ("async-resume-doc.md", "# 异步续跑文档\n验证单机后台任务自动完成入库。".encode(), "text/markdown")},
+                files={"file": ("async-resume-doc.md", "# 异步续跑文档\n验证显式 Worker 执行入库任务并完成激活。".encode(), "text/markdown")},
             )
             assert r_queued.status_code == 202, r_queued.text
             queued_doc_uid = r_queued.json()["data"]["doc_uid"]
-            resumed_runs = await resume_pending_local_ingest_runs(settings=app.state.settings)
-            assert len(resumed_runs) >= 1
-            if _LOCAL_INGEST_TASKS:
-                await asyncio.gather(*list(_LOCAL_INGEST_TASKS), return_exceptions=True)
+            queued_run_uid = r_queued.json()["data"]["run_uid"]
+            worker_res = await execute_ingest_job(
+                "default-tenant",
+                kb_id,
+                queued_doc_uid,
+                queued_run_uid,
+                settings=app.state.settings,
+            )
+            assert worker_res["status"] == "completed"
 
             r_detail = await client.get(f"/v1/documents/{queued_doc_uid}", headers=headers)
             assert r_detail.status_code == 200, r_detail.text

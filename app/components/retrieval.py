@@ -10,6 +10,7 @@ from typing import Any
 
 from loguru import logger
 
+from app.core.config import get_config
 from app.core.custom_exception import CustomException
 from app.integrations.model_gateway import ModelGatewayClient
 from app.integrations.opensearch import OpenSearchGateway
@@ -818,7 +819,8 @@ def build_retrieve_handlers(
     ) -> list[RecallHit]:
         """执行 BM25 词法召回，并在 OpenSearch 不可用且允许回退时降级至本地索引。"""
         limit = int(params.get("limit", 60))
-        fallback_to_local = bool(params.get("fallback_to_local", True))
+        strict_integration = bool(get_config().KB_STRICT_INTEGRATION)
+        fallback_to_local = False if strict_integration else bool(params.get("fallback_to_local", True))
         tenant_id = str(context["tenant_id"])
         kb_id = str(context["kb_id"])
         tag_filters = context.get("tag_filters")
@@ -838,6 +840,12 @@ def build_retrieve_handlers(
                 context.setdefault("_retrieval_backend", "opensearch")
                 return hits
             except Exception as exc:
+                if strict_integration:
+                    raise CustomException(
+                        status_code=503,
+                        detail=f"OpenSearch 检索后端不可用: {type(exc).__name__}",
+                        custom_code=50310,
+                    ) from exc
                 if not fallback_to_local:
                     raise
                 logger.warning(f"recall.bm25 OpenSearch 失败，回退本地混合索引: {type(exc).__name__}: {exc}")
@@ -862,7 +870,8 @@ def build_retrieve_handlers(
     ) -> list[RecallHit]:
         """执行稠密/稀疏语义召回，并在 OpenSearch 不可用且允许回退时降级至本地索引。"""
         limit = int(params.get("limit", 60))
-        fallback_to_local = bool(params.get("fallback_to_local", True))
+        strict_integration = bool(get_config().KB_STRICT_INTEGRATION)
+        fallback_to_local = False if strict_integration else bool(params.get("fallback_to_local", True))
         tenant_id = str(context["tenant_id"])
         kb_id = str(context["kb_id"])
         tag_filters = context.get("tag_filters")
@@ -884,6 +893,12 @@ def build_retrieve_handlers(
                 context.setdefault("_retrieval_backend", "opensearch")
                 return hits
             except Exception as exc:
+                if strict_integration:
+                    raise CustomException(
+                        status_code=503,
+                        detail=f"OpenSearch 检索后端不可用: {type(exc).__name__}",
+                        custom_code=50310,
+                    ) from exc
                 if not fallback_to_local:
                     raise
                 logger.warning(f"recall.dense OpenSearch 失败，回退本地混合索引: {type(exc).__name__}: {exc}")
@@ -909,7 +924,8 @@ def build_retrieve_handlers(
     ) -> list[RecallHit]:
         """执行 OpenSearch 一体化混合召回，未配置或故障时按 fallback_to_local 决定回退策略。"""
         limit = int(params.get("limit", 60))
-        fallback_to_local = bool(params.get("fallback_to_local", True))
+        strict_integration = bool(get_config().KB_STRICT_INTEGRATION)
+        fallback_to_local = False if strict_integration else bool(params.get("fallback_to_local", True))
         tenant_id = str(context["tenant_id"])
         kb_id = str(context["kb_id"])
         tag_filters = context.get("tag_filters")
@@ -931,6 +947,12 @@ def build_retrieve_handlers(
                 context.setdefault("_retrieval_backend", "opensearch")
                 return hits
             except Exception as exc:
+                if strict_integration:
+                    raise CustomException(
+                        status_code=503,
+                        detail=f"OpenSearch 检索后端不可用: {type(exc).__name__}",
+                        custom_code=50310,
+                    ) from exc
                 if not fallback_to_local:
                     raise
                 logger.warning(f"recall.opensearch 失败，回退本地混合索引: {type(exc).__name__}: {exc}")
@@ -971,7 +993,8 @@ def build_retrieve_handlers(
     ) -> list[RecallHit]:
         """执行精确文号与条款号锚点召回，并在 OpenSearch 不可用且允许回退时降级至本地索引。"""
         limit = int(params.get("limit", 20))
-        fallback_to_local = bool(params.get("fallback_to_local", True))
+        strict_integration = bool(get_config().KB_STRICT_INTEGRATION)
+        fallback_to_local = False if strict_integration else bool(params.get("fallback_to_local", True))
         tenant_id = str(context["tenant_id"])
         kb_id = str(context["kb_id"])
         tag_filters = context.get("tag_filters")
@@ -991,6 +1014,12 @@ def build_retrieve_handlers(
                 context.setdefault("_retrieval_backend", "opensearch")
                 return hits
             except Exception as exc:
+                if strict_integration:
+                    raise CustomException(
+                        status_code=503,
+                        detail=f"OpenSearch 检索后端不可用: {type(exc).__name__}",
+                        custom_code=50310,
+                    ) from exc
                 if not fallback_to_local:
                     raise
                 logger.warning(f"recall.anchor OpenSearch 失败，回退本地混合索引: {type(exc).__name__}: {exc}")

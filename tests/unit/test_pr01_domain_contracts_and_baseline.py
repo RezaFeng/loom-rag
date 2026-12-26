@@ -71,7 +71,6 @@ from app.core.enums import (
     TransitionConflictKind,
     TransitionPermission,
 )
-from app.main import create_app
 from app.models.base import CustomBaseModel
 from app.models.document import KbDocBuild
 from app.schemas.document import DocumentSubmitOut, IngestRunCancelOut, IngestRunOut
@@ -106,6 +105,7 @@ from tests.fixtures.pr01_baseline import (
     load_expected_evidence,
     load_protocol_examples,
 )
+from tests.ingest_support import create_ingest_app
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -736,7 +736,7 @@ def test_pr01_ac07_external_protocols_mcp_openapi_and_15_examples(isolated_db: P
     assert MCP_TARGET_TOOLS == MCP_REGISTERED_TOOLS | {"kb_verify_process"}
     assert MCP_TARGET_TOOLS.isdisjoint(MCP_FORBIDDEN_TOOLS)
 
-    app = create_app(_make_baseline_settings())
+    app = create_ingest_app(_make_baseline_settings())
     schema = app.openapi()
     openapi_paths: dict[str, dict[str, Any]] = schema.get("paths", {})
     paths = set(openapi_paths.keys())
@@ -872,7 +872,7 @@ def test_pr01_ac07_external_protocols_mcp_openapi_and_15_examples(isolated_db: P
         MODEL_GATEWAY_BASE_URL="",
         KB_VISION_PROVIDERS=[],
     )
-    replay_app = create_app(dev_settings)
+    replay_app = create_ingest_app(dev_settings)
     with TestClient(replay_app) as client:
         # 1. 原样回放场景 14：DEV_PASSTHROUGH 下 X-Authorized-KB-IDs: kb-alpha 请求 X-Kb-Id: kb-bravo 必须返回 403 / 40301
         s14 = scenarios["14_unauthorized_kb_forbidden_403"]
@@ -1168,7 +1168,7 @@ def test_pr01_ac09_markdown_diff_pdf_visible_bounds_per_char_render_and_diagnost
         broken_doc.close()
 
     # 6. 纯扫描 PDF 在无视觉提供方（strict 策略）时经正常 HTTP 入口返回 422 / 42201
-    app = create_app(_make_baseline_settings())
+    app = create_ingest_app(_make_baseline_settings())
     alpha_headers = _scope_headers(bearer_credential="tok-alpha", kb_id=BASELINE_AUTHORIZED_KB_ID)
     scanned_bytes = build_scanned_chinese_pdf_bytes()
     with TestClient(app) as client:
@@ -1197,7 +1197,7 @@ def test_pr01_ac10_dual_principal_isolation_retrieve_read_upgrade_and_delete(iso
     bravo_sentinel = expected["bravo_sample"]["exclusive_sentinel"]
     overlap_query = expected["bravo_sample"]["overlap_query"]
 
-    app = create_app(_make_baseline_settings())
+    app = create_ingest_app(_make_baseline_settings())
     bravo_headers = _scope_headers(bearer_credential="tok-bravo", kb_id=BASELINE_UNAUTHORIZED_KB_ID)
     alpha_headers = _scope_headers(bearer_credential="tok-alpha", kb_id=BASELINE_AUTHORIZED_KB_ID)
     dual_bravo_headers = _scope_headers(bearer_credential="tok-dual", kb_id=BASELINE_UNAUTHORIZED_KB_ID)

@@ -9,6 +9,7 @@ Python 3.12 + FastAPI + SQLAlchemy 2.0 + Alembic + Haystack 算子化流水线�
 - [总体架构规范](docs/ARCHITECTURE.md) — 服务边界、解析引擎、视觉兜底、存储 DDL、十步检索与离线交付
 - [开发指引](AGENTS.md) · [重构计划与验收顺序](docs/REFACTOR_PLAN.md)
 - [算子与流水线设计](docs/PIPELINES.md) — Haystack 算子边界、DAG 编译校验、知识库发布绑定与分阶段实施路线
+- [可重复多进程运行清单](docs/RUNTIME_MANIFEST.md) — 锁定摘要镜像、真实依赖 Compose 拓扑、`verify-lockfile`/`offline-bundle`/`verify-console-browser` 与故障恢复矩阵
 - [领域本体决策](docs/ONTOLOGY.md) — 受控概念、适用条件匹配、例外判定与试点验收
 - [控制台产品定义](PRODUCT.md) · [界面设计规范](DESIGN.md) · [研究资料索引](docs/reference/README.md)
 
@@ -58,6 +59,8 @@ uv sync --locked
 ENV=development uv run alembic upgrade head
 uv run local_run.py
 ```
+
+本地上传与重解析需按[多进程运行清单](docs/RUNTIME_MANIFEST.md)启动 Broker 和独立 Worker。PR02 阶段，未配置执行通道的新提交返回 HTTP 503（50311），已投递任务短等待超时返回 202，可按 `run_uid` 查询。
 
 ### 控制台与离线资源
 

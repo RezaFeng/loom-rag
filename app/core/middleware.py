@@ -9,42 +9,27 @@ import json
 import time
 import uuid
 from typing import Any
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl
 
 from fastapi import Request, Response
 from loguru import logger
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 
-from app.core.telemetry import SpanKind, Status, StatusCode, start_span
+from app.core.telemetry import (
+    PRESIGNED_QUERY_MARKERS,
+    SENSITIVE_EXACT_KEYS,
+    SENSITIVE_KEYWORDS,
+    SpanKind,
+    Status,
+    StatusCode,
+    bind_trace_context,
+    mask_mapping,
+    mask_presigned_url,
+    reset_trace_context,
+    start_span,
+)
 
 MAX_LOG_BODY_BYTES = 4096
-
-SENSITIVE_KEYWORDS = (
-    "password",
-    "passwd",
-    "secret",
-    "token",
-    "api_key",
-    "apikey",
-    "access_key",
-    "secret_key",
-    "credential",
-    "authorization",
-    "cookie",
-    "signature",
-    "x-amz-signature",
-    "x-amz-credential",
-    "x-amz-security-token",
-    "presigned_url",
-    "presigned",
-)
-
-SENSITIVE_EXACT_KEYS = frozenset(
-    {
-        "query",
-        "content",
-    },
-)
 
 SKIPPED_BODY_CONTENT_TYPE_PREFIXES = (
     "multipart/",
@@ -60,21 +45,6 @@ SKIPPED_BODY_CONTENT_TYPE_PREFIXES = (
     "application/msword",
 )
 
-PRESIGNED_QUERY_MARKERS = (
-    "x-amz-signature",
-    "x-amz-credential",
-    "x-amz-security-token",
-    "signature",
-)
-
-
-def _is_sensitive_key(key: str, extra_headers: set[str]) -> bool:
-    """判断键名是否属于需要脱敏的敏感或用户内容字段。"""
-    lowered = key.strip().lower()
-    if lowered in extra_headers or lowered in SENSITIVE_EXACT_KEYS:
-        return True
-    return any(keyword in lowered for keyword in SENSITIVE_KEYWORDS)
-
 
 def _is_skipped_body_content_type(content_type: str) -> bool:
     """判断请求 Content-Type 是否属于应跳过记录的二进制或表单上传类型。"""
@@ -82,51 +52,6 @@ def _is_skipped_body_content_type(content_type: str) -> bool:
     if not media_type:
         return False
     return media_type.startswith(SKIPPED_BODY_CONTENT_TYPE_PREFIXES)
-
-
-def mask_presigned_url(value: str) -> str:
-    """对包含对象存储预签名参数的 URL 字符串进行脱敏处理。"""
-    lowered = value.lower()
-    if "?" not in value or not any(marker in lowered for marker in PRESIGNED_QUERY_MARKERS):
-        return value
-
-    parsed = urlsplit(value)
-    if not parsed.query:
-        return value
-
-    masked_pairs: list[tuple[str, str]] = []
-    for query_key, query_val in parse_qsl(parsed.query, keep_blank_values=True):
-        if _is_sensitive_key(query_key, set()):
-            masked_pairs.append((query_key, "***"))
-        else:
-            masked_pairs.append((query_key, query_val))
-
-    return urlunsplit(
-        (
-            parsed.scheme,
-            parsed.netloc,
-            parsed.path,
-            urlencode(masked_pairs),
-            parsed.fragment,
-        ),
-    )
-
-
-def mask_mapping(payload: Any, sensitive_keys: set[str]) -> Any:
-    """递归脱敏字典、列表及预签名 URL 字符串中的敏感信息。"""
-    if isinstance(payload, dict):
-        masked: dict[str, Any] = {}
-        for key, value in payload.items():
-            if _is_sensitive_key(str(key), sensitive_keys):
-                masked[str(key)] = "***"
-            else:
-                masked[str(key)] = mask_mapping(value, sensitive_keys)
-        return masked
-    if isinstance(payload, list):
-        return [mask_mapping(item, sensitive_keys) for item in payload]
-    if isinstance(payload, str):
-        return mask_presigned_url(payload)
-    return payload
 
 
 class RequestContextMiddleware(BaseHTTPMiddleware):
@@ -210,50 +135,65 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
         bound_logger = logger.bind(request_id=request_id, trace_id=trace_id)
         path = request.url.path
         span_name = f"HTTP {request.method} {path}"
-        with start_span(
-            span_name,
-            tracer_name="app.core.middleware",
-            kind=SpanKind.SERVER,
-            attributes={
-                "http.method": request.method,
-                "http.route": path,
-                "loom.trace_id": trace_id,
-                "loom.request_id": request_id,
-            },
-        ) as span:
-            if not self._is_excluded(path):
-                log_payload: dict[str, Any] = {
-                    "method": request.method,
-                    "path": path,
-                }
-                if request.url.query:
-                    query_dict = dict(parse_qsl(request.url.query, keep_blank_values=True))
-                    log_payload["query"] = mask_mapping(query_dict, self.sensitive_headers) if self.mask_sensitive_headers else query_dict
-                if self.log_headers:
-                    raw_headers = dict(request.headers.items())
-                    log_payload["headers"] = mask_mapping(raw_headers, self.sensitive_headers) if self.mask_sensitive_headers else raw_headers
-                if self.log_body and request.method in ("POST", "PUT", "PATCH"):
-                    await self._attach_bounded_body_log(request, log_payload)
-                bound_logger.info(f"HTTP 请求开始: {json.dumps(log_payload, ensure_ascii=False)}")
+        tokens = bind_trace_context(trace_id=trace_id, request_id=request_id)
+        try:
+            with start_span(
+                span_name,
+                tracer_name="app.core.middleware",
+                kind=SpanKind.SERVER,
+                attributes={
+                    "http.method": request.method,
+                    "http.route": path,
+                    "loom.trace_id": trace_id,
+                    "loom.request_id": request_id,
+                },
+            ) as span:
+                if not self._is_excluded(path):
+                    log_payload: dict[str, Any] = {
+                        "method": request.method,
+                        "path": path,
+                    }
+                    if request.url.query:
+                        query_dict = dict(parse_qsl(request.url.query, keep_blank_values=True))
+                        log_payload["query"] = mask_mapping(query_dict, self.sensitive_headers) if self.mask_sensitive_headers else query_dict
+                    if self.log_headers:
+                        raw_headers = dict(request.headers.items())
+                        log_payload["headers"] = mask_mapping(raw_headers, self.sensitive_headers) if self.mask_sensitive_headers else raw_headers
+                    if self.log_body and request.method in ("POST", "PUT", "PATCH"):
+                        await self._attach_bounded_body_log(request, log_payload)
+                    bound_logger.info(f"HTTP 请求开始: {json.dumps(log_payload, ensure_ascii=False)}")
 
-            response = await call_next(request)
-            matched_route = request.scope.get("route")
-            matched_route_path = getattr(matched_route, "path", None)
-            if isinstance(matched_route_path, str) and matched_route_path:
-                span.set_attribute("http.route", matched_route_path)
-                span.update_name(f"HTTP {request.method} {matched_route_path}")
-            span.set_attribute("http.status_code", response.status_code)
-            if response.status_code >= 500:
-                span.set_status(Status(StatusCode.ERROR, f"HTTP {response.status_code}"))
-            else:
-                span.set_status(Status(StatusCode.OK))
+                response = await call_next(request)
+                matched_route = request.scope.get("route")
+                matched_route_path = getattr(matched_route, "path", None)
+                if isinstance(matched_route_path, str) and matched_route_path:
+                    span.set_attribute("http.route", matched_route_path)
+                    span.update_name(f"HTTP {request.method} {matched_route_path}")
+                span.set_attribute("http.status_code", response.status_code)
+                if response.status_code >= 500:
+                    span.set_status(Status(StatusCode.ERROR, f"HTTP {response.status_code}"))
+                else:
+                    span.set_status(Status(StatusCode.OK))
 
-            elapsed_ms = round((time.perf_counter() - start_time) * 1000, 2)
-            response.headers["X-Request-ID"] = request_id
-            response.headers["X-Trace-ID"] = trace_id
+                elapsed_ms = round((time.perf_counter() - start_time) * 1000, 2)
+                response.headers["X-Request-ID"] = request_id
+                response.headers["X-Trace-ID"] = trace_id
 
-            if not self._is_excluded(path):
-                bound_logger.info(
-                    f"HTTP 请求完成: method={request.method} path={path} status={response.status_code} elapsed_ms={elapsed_ms}",
-                )
-            return response
+                if not self._is_excluded(path):
+                    bound_logger.info(
+                        f"HTTP 请求完成: method={request.method} path={path} status={response.status_code} elapsed_ms={elapsed_ms}",
+                    )
+                return response
+        finally:
+            reset_trace_context(tokens)
+
+
+__all__ = [
+    "MAX_LOG_BODY_BYTES",
+    "PRESIGNED_QUERY_MARKERS",
+    "SENSITIVE_EXACT_KEYS",
+    "SENSITIVE_KEYWORDS",
+    "RequestContextMiddleware",
+    "mask_mapping",
+    "mask_presigned_url",
+]

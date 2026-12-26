@@ -30,9 +30,8 @@ from app.documents.tagging import (
 )
 from app.integrations.model_gateway import ModelGatewayClient
 from app.integrations.storage import RustFSClient
-from app.main import create_app
 from app.pipelines.contracts import DOMNode, UnifiedDOM
-from app.services.document_service import execute_claimed_ingest_run, submit_document
+from app.services.document_service import execute_claimed_ingest_run
 from app.services.lexicon_service import upsert_kb_synonym
 from app.services.outbox_service import (
     OUTBOX_STATUS_FAILED,
@@ -47,6 +46,7 @@ from app.services.outbox_service import (
 )
 from app.services.retrieval_service import execute_retrieval
 from app.utils.uuid_tools import deterministic_uuid5, generate_uuid7
+from tests.ingest_support import create_ingest_app, submit_with_test_worker
 
 
 def _headers(tenant_id: str, kb_id: str) -> dict[str, str]:
@@ -265,7 +265,7 @@ def test_lexicon_bootstrap_ik_etag_304_and_db_synonym_retrieval_expansion(isolat
     """验证词库冷启动、IK ETag/304 协商及数据库同义词在 POST /v1/retrieve 中的端到端查询扩展。"""
     del isolated_db
     settings = _make_settings()
-    app = create_app(settings=settings)
+    app = create_ingest_app(settings=settings)
     tenant_id = "tenant-lex-1"
     kb_id = "kb-lex-1"
     hdrs = _headers(tenant_id, kb_id)
@@ -397,7 +397,7 @@ def test_outbox_webhook_notify_real_http_hmac_ssrf_and_retry_vs_dead_letter(
     del isolated_db
     settings = _make_settings()
     prod_settings = _make_settings(env=Environment.PRODUCTION.value)
-    app = create_app(settings=settings)
+    app = create_ingest_app(settings=settings)
 
     # 先直接验证 validate_webhook_url 对各类 SSRF/混淆 IPv4/非法协议的拦截能力
     for blocked in (
@@ -791,7 +791,7 @@ def test_skeleton_tag_cache_tenant_isolation_and_h1_section_scoped_ingest_chunks
     assert "法务合规" not in dom_tag_res.document_tags["org_domain"]
 
     # 3) 端到端入库：两章不同主题的 H1 切块各自仅携带所属 H1 章节标签，前言块回退文档级标签
-    app = create_app(BaseConfig(ENV="test", RUSTFS_LOCAL_DIR=str(isolated_rustfs_local_dir)))
+    app = create_ingest_app(BaseConfig(ENV="test", RUSTFS_LOCAL_DIR=str(isolated_rustfs_local_dir)))
     hdrs = _headers("tenant-h1-scope", "kb-h1-scope")
     md_doc = (
         "本文档为企业平台通用操作手册导言。\n\n"
@@ -885,8 +885,8 @@ def test_kb_llm_tagging_enabled_live_ingest_path_and_gateway_lifecycle(
 
     orig_from_settings = ModelGatewayClient.from_settings
 
-    def _patched_from_settings(cls: type[ModelGatewayClient], settings: Any) -> ModelGatewayClient:
-        client_obj = orig_from_settings(settings)
+    def _patched_from_settings(cls: type[ModelGatewayClient], settings: Any, qos_governor: Any = None) -> ModelGatewayClient:
+        client_obj = orig_from_settings(settings, qos_governor=qos_governor)
         client_obj._transport = httpx.MockTransport(_llm_handler)
         created_clients.append(client_obj)
         return client_obj
@@ -906,7 +906,7 @@ def test_kb_llm_tagging_enabled_live_ingest_path_and_gateway_lifecycle(
     async def _run_ingest() -> None:
         # 1) Celery / 无显式 model_gateway 路径：按 cfg 自建网关调用 LLM 并在 finally 关闭
         async with db_session.AsyncSessionLocal() as session:
-            queued = await submit_document(
+            queued = await submit_with_test_worker(
                 session,
                 tenant_id="tenant-llm-live",
                 kb_id="kb-llm-live",
@@ -956,7 +956,7 @@ def test_kb_llm_tagging_enabled_live_ingest_path_and_gateway_lifecycle(
         )
         before_calls = len(llm_requests)
         async with db_session.AsyncSessionLocal() as session:
-            res_off = await submit_document(
+            res_off = await submit_with_test_worker(
                 session,
                 tenant_id="tenant-llm-off",
                 kb_id="kb-llm-off",
@@ -988,7 +988,7 @@ def test_webhook_dns_fail_closed_pinned_ip_hmac_config_and_events_redaction(
         WEBHOOK_HMAC_SECRET="cfg-global-hmac-secret-2026",
         RUSTFS_LOCAL_DIR=str(isolated_rustfs_local_dir),
     )
-    app = create_app(settings=cfg)
+    app = create_ingest_app(settings=cfg)
 
     with TestClient(app) as client:
 

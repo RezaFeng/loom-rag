@@ -7,7 +7,9 @@
 import asyncio
 import json
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
+from dataclasses import dataclass
+from enum import StrEnum
 from typing import Any
 
 import httpx
@@ -40,6 +42,26 @@ class ModelGatewayHTTPError(ModelGatewayError):
         """保存 HTTP 状态码与脱敏后的错误描述。"""
         super().__init__(message)
         self.status_code = status_code
+
+
+class ModelGatewayProbeState(StrEnum):
+    """模型网关主动健康探测状态枚举。"""
+
+    UNCONFIGURED = "unconfigured"
+    AVAILABLE = "available"
+    UNAUTHORIZED = "unauthorized"
+    UNAVAILABLE = "unavailable"
+    DEGRADED = "degraded"
+
+
+@dataclass(frozen=True)
+class ModelGatewayProbeResult:
+    """模型网关主动健康探测结构化结论。"""
+
+    state: ModelGatewayProbeState
+    is_healthy: bool
+    detail: str
+    missing_models: tuple[str, ...] = ()
 
 
 class ModelGatewayClient:
@@ -411,6 +433,132 @@ class ModelGatewayClient:
         if use_cache and self._transport is None:
             _MODELS_CACHE[cache_key] = (now, items)
         return [dict(item) for item in items]
+
+    async def probe_health(
+        self,
+        timeout_seconds: float = 1.5,
+        required_models: Sequence[str] = (),
+    ) -> ModelGatewayProbeResult:
+        """执行有界健康探测，分级区分未配置、鉴权失败、模型缺失降级、不可达与可用状态。"""
+        if not self.base_url.strip():
+            return ModelGatewayProbeResult(
+                state=ModelGatewayProbeState.UNCONFIGURED,
+                is_healthy=False,
+                detail="未配置网关地址",
+            )
+
+        normalized_required = tuple(dict.fromkeys(model.strip() for model in required_models if isinstance(model, str) and model.strip()))
+        client = self._get_client()
+        total_budget = max(0.05, float(timeout_seconds))
+        deadline = time.monotonic() + total_budget
+
+        health_ok = False
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return ModelGatewayProbeResult(
+                state=ModelGatewayProbeState.UNAVAILABLE,
+                is_healthy=False,
+                detail="模型网关探测超时",
+            )
+        try:
+            health_resp = await client.get("/health", timeout=self._build_timeout(remaining))
+        except httpx.TimeoutException:
+            return ModelGatewayProbeResult(
+                state=ModelGatewayProbeState.UNAVAILABLE,
+                is_healthy=False,
+                detail="模型网关探测超时",
+            )
+        except (httpx.ConnectError, httpx.HTTPError, OSError, RuntimeError) as exc:
+            return ModelGatewayProbeResult(
+                state=ModelGatewayProbeState.UNAVAILABLE,
+                is_healthy=False,
+                detail=f"模型网关不可达: {type(exc).__name__}",
+            )
+
+        if health_resp.status_code in {401, 403}:
+            return ModelGatewayProbeResult(
+                state=ModelGatewayProbeState.UNAUTHORIZED,
+                is_healthy=False,
+                detail=f"模型网关鉴权失败 (HTTP {health_resp.status_code})",
+            )
+        if 200 <= health_resp.status_code < 300:
+            health_ok = True
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return ModelGatewayProbeResult(
+                state=ModelGatewayProbeState.UNAVAILABLE,
+                is_healthy=False,
+                detail="模型网关探测超时",
+            )
+        try:
+            models_resp = await client.get("/v1/models", timeout=self._build_timeout(remaining))
+        except httpx.TimeoutException:
+            return ModelGatewayProbeResult(
+                state=ModelGatewayProbeState.UNAVAILABLE,
+                is_healthy=False,
+                detail="模型网关探测超时",
+            )
+        except (httpx.ConnectError, httpx.HTTPError, OSError, RuntimeError) as exc:
+            return ModelGatewayProbeResult(
+                state=ModelGatewayProbeState.UNAVAILABLE,
+                is_healthy=False,
+                detail=f"模型网关不可达: {type(exc).__name__}",
+            )
+
+        if models_resp.status_code in {401, 403}:
+            return ModelGatewayProbeResult(
+                state=ModelGatewayProbeState.UNAUTHORIZED,
+                is_healthy=False,
+                detail=f"模型网关鉴权失败 (HTTP {models_resp.status_code})",
+            )
+
+        if models_resp.status_code == 200:
+            available_ids: set[str] = set()
+            try:
+                payload = models_resp.json()
+            except ValueError:
+                payload = None
+            raw_items: Any = payload.get("data") if isinstance(payload, dict) else payload
+            if isinstance(raw_items, list):
+                for item in raw_items:
+                    if isinstance(item, dict):
+                        model_id = str(item.get("id") or "").strip()
+                        if model_id:
+                            available_ids.add(model_id)
+
+            if normalized_required:
+                missing = tuple(model for model in normalized_required if model not in available_ids)
+                if missing:
+                    return ModelGatewayProbeResult(
+                        state=ModelGatewayProbeState.DEGRADED,
+                        is_healthy=False,
+                        detail=f"已配置模型未加载: {', '.join(missing)}",
+                        missing_models=missing,
+                    )
+            return ModelGatewayProbeResult(
+                state=ModelGatewayProbeState.AVAILABLE,
+                is_healthy=True,
+                detail="连接正常",
+            )
+
+        if health_ok and not normalized_required and models_resp.status_code == 404:
+            return ModelGatewayProbeResult(
+                state=ModelGatewayProbeState.AVAILABLE,
+                is_healthy=True,
+                detail="健康端点正常",
+            )
+
+        return ModelGatewayProbeResult(
+            state=ModelGatewayProbeState.UNAVAILABLE,
+            is_healthy=False,
+            detail=f"模型网关不可用 (HTTP {models_resp.status_code})",
+        )
+
+    async def ping(self, timeout_seconds: float = 1.5) -> bool:
+        """执行有界连通性探活，委托给 probe_health 并返回是否健康。"""
+        result = await self.probe_health(timeout_seconds=timeout_seconds)
+        return result.is_healthy
 
     async def close(self) -> None:
         """关闭共享 httpx.AsyncClient 连接池。"""

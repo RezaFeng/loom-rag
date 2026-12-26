@@ -1,0 +1,273 @@
+# -*- coding: utf-8 -*-
+"""退役入口与写权限回归。只解析 Git 基线中的字面量，不导入旧代码。"""
+
+import ast
+import os
+import re
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from app.core.domain_contracts import RETIRED_IN_PR03_TABLES
+
+ROOT = Path(__file__).resolve().parents[2]
+ARCH_TEST = "tests/unit/test_architecture_constraints.py"
+RETIRED = {
+    "_dispatch_outbox_batch_job",
+    "_reconcile_stale_job",
+    "_forward_dispatch_ingest_task",
+    "_execute_ingest_job",
+    "schedule_local_ingest_job",
+    "shutdown_local_ingest_tasks",
+    "resume_pending_local_ingest_runs",
+    "dispatch_registered_ingest_task",
+    "ensure_task_dispatchers_registered",
+    "register_ingest_task_dispatcher",
+}
+WORKER_ENTRIES = {"execute_claimed_ingest_run", "execute_ingest_job", "run_ingest_task"}
+
+
+def symbol(node: ast.AST) -> str | None:
+    """识别定义、导入和限定访问的符号。"""
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.alias)):
+        return node.name.rsplit(".", 1)[-1]
+    if isinstance(node, ast.Attribute):
+        return node.attr
+    if isinstance(node, ast.Name):
+        return node.id
+    return None
+
+
+def cutover_errors(path: str, tree: ast.Module, stage: int = 0) -> list[str]:
+    """返回带定位的旧路径和断言违规。"""
+    errors = []
+    for node in ast.walk(tree):
+        name = symbol(node)
+        if isinstance(node, ast.alias) and node.asname in RETIRED:
+            errors.append(f"{path}:{node.lineno} 禁止导入为旧名 {node.asname}")
+        if stage >= 4 and path == "app/core/enums.py" and isinstance(node, ast.ClassDef):
+            retired = {"DocumentLifecycleStatus": {"INGESTING"}, "IngestRunStatus": {"PENDING", "DEGRADED"}}
+            errors.extend(
+                f"{path}:{child.lineno} PR04 退役状态 {node.name}.{child.id}"
+                for child in ast.walk(node)
+                if isinstance(child, ast.Name) and child.id in retired.get(node.name, set())
+            )
+        if name in RETIRED or (path.startswith("app/api/") and name in WORKER_ENTRIES):
+            errors.append(f"{path}:{node.lineno} 非法执行入口 {name}")
+        if (
+            path == "app/services/document_service.py"
+            and isinstance(node, ast.AsyncFunctionDef)
+            and name in {"submit_document", "reparse_document"}
+            and any(symbol(child) in WORKER_ENTRIES for child in ast.walk(node))
+        ):
+            errors.append(f"{path}:{node.lineno} 受理用例直接执行 Worker")
+        if (
+            path.startswith("app/")
+            and isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and (node.value in {"api-inline", "PYTEST_CURRENT_TEST"} or node.value.startswith("local-queued:"))
+        ):
+            errors.append(f"{path}:{node.lineno} 已退役的执行分支 {node.value}")
+        if (
+            path == "app/services/health_service.py"
+            and isinstance(node, ast.Call)
+            and ((isinstance(node.func, ast.Attribute) and node.func.attr == "signature") or (isinstance(node.func, ast.Name) and node.func.id == "signature"))
+        ):
+            errors.append(f"{path}:{node.lineno} 禁止反射探测兼容垫片 inspect.signature")
+        if (
+            path == "app/services/health_service.py"
+            and isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "hasattr"
+            and len(node.args) >= 2
+            and isinstance(node.args[1], ast.Constant)
+            and node.args[1].value == "ping"
+        ):
+            errors.append(f"{path}:{node.lineno} 禁止反射探测兼容垫片 hasattr(..., 'ping')")
+        if isinstance(node, ast.Assert):
+            for call in ast.walk(node.test):
+                if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and call.func.attr == "get" and len(call.args) == 2:
+                    field = call.args[0]
+                    if isinstance(field, ast.Constant) and field.value in {"doc_version", "build_uid", "run_uid"}:
+                        errors.append(f"{path}:{call.lineno} 必填标识 {field.value} 不能使用断言默认值")
+    return errors
+
+
+def cutover_stage() -> int:
+    """从交付分支取得当前阶段。"""
+    match = re.match(r"refactor/(\d{2})-", os.getenv("CUTOVER_BRANCH", ""))
+    return int(match[1]) if match else 0
+
+
+def private_forwarders(tree: ast.Module) -> dict[str, int]:
+    """只检查模块顶层私有转发，排除框架注册和具有业务逻辑的函数。"""
+    found = {}
+    for node in tree.body:
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) or node.decorator_list or not node.name.startswith("_"):
+            continue
+        body = node.body[1:] if ast.get_docstring(node) is not None else node.body
+        if len(body) != 1 or not isinstance(body[0], (ast.Return, ast.Expr)):
+            continue
+        value = body[0].value
+        if isinstance(value, ast.Await):
+            value = value.value
+        if isinstance(value, ast.Call):
+            found[node.name] = node.lineno
+    return found
+
+
+def find_test_only_forwarders(sources: dict[str, ast.Module]) -> list[str]:
+    """只被测试调用的生产转发函数应由测试迁移到正式入口。"""
+    callers: set[str] = set()
+    test_callers: set[str] = set()
+    candidates = []
+    for path, tree in sources.items():
+        if path.startswith("app/"):
+            candidates.extend((name, path, line) for name, line in private_forwarders(tree).items())
+        refs = test_callers if path.startswith("tests/") else callers
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Name, ast.Attribute)) and isinstance(node.ctx, ast.Load):
+                refs.add(node.id if isinstance(node, ast.Name) else node.attr)
+            elif isinstance(node, ast.alias):
+                refs.add(node.name)
+    only_tests = test_callers - callers
+    return [f"{path}:{line} 仅测试引用的私有转发函数 {name}" for name, path, line in candidates if name in only_tests]
+
+
+def test_forwarder_detection_respects_real_callers() -> None:
+    """未知旧名也能发现，真实调用方与装饰器注册不误报。"""
+    sources = {
+        "app/jobs.py": ast.parse("async def _old_job(uid): return await dispatch(uid)"),
+        "tests/test_jobs.py": ast.parse("from app.jobs import _old_job as job"),
+    }
+    assert find_test_only_forwarders(sources) == ["app/jobs.py:1 仅测试引用的私有转发函数 _old_job"]
+    sources["app/other.py"] = ast.parse("jobs._old_job(uid)")
+    assert not find_test_only_forwarders(sources)
+    assert not private_forwarders(ast.parse("@celery.task\ndef _job(): return run()"))
+
+
+def test_no_retired_paths() -> None:
+    """扫描生产入口、脚本与测试调用方。"""
+    errors = []
+    stage = cutover_stage()
+    sources = {}
+    for folder in ("app", "tests", "scripts"):
+        for path in (ROOT / folder).rglob("*.py"):
+            label = path.relative_to(ROOT).as_posix()
+            sources[label] = ast.parse(path.read_text(encoding="utf-8"), filename=label)
+            errors.extend(cutover_errors(label, sources[label], stage))
+    errors.extend(find_test_only_forwarders(sources))
+    assert not errors, "\n".join(errors)
+
+
+@pytest.mark.parametrize(
+    ("path", "source"),
+    [
+        ("app/tasks/jobs.py", "async def _dispatch_outbox_batch_job(): pass"),
+        ("tests/example.py", "from app.tasks.ingest_tasks import _reconcile_stale_job as run"),
+        ("tests/example.py", "jobs._execute_ingest_job()"),
+        ("app/tasks/jobs.py", "from worker import execute_ingest_job as _execute_ingest_job"),
+        ("app/services/document_service.py", "async def submit_document(): await svc.execute_claimed_ingest_run()"),
+        ("app/api/upload.py", "from app.tasks.ingest_tasks import execute_ingest_job as worker"),
+        ("app/services/doc.py", 'worker = "api-inline"'),
+        ("app/tasks/jobs.py", 'task_id = f"local-queued:{run_uid}"'),
+        ("app/tasks/jobs.py", 'os.getenv("PYTEST_CURRENT_TEST")'),
+        ("tests/example.py", 'assert citation.get("doc_version", 2) == 2'),
+        ("app/services/health_service.py", "import inspect\nsig = inspect.signature(model_gateway.ping)"),
+        ("app/services/health_service.py", 'if hasattr(model_gateway, "ping"): pass'),
+    ],
+)
+def test_reintroduced_paths_are_detected(path: str, source: str) -> None:
+    """确认每类已知反例可被拦截。"""
+    assert cutover_errors(path, ast.parse(source))
+
+
+def legacy_entries(source: str) -> set[tuple[str, str, object]]:
+    """按清单、文件、权限拆开，保留受控列和退出编号。"""
+    entries: set[tuple[str, str, object]] = set()
+    for node in ast.parse(source).body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1:
+            target = node.targets[0]
+        elif isinstance(node, ast.AnnAssign):
+            target = node.target
+        else:
+            continue
+        if not isinstance(target, ast.Name):
+            continue
+        name = target.id
+        if not name.startswith("LEGACY_PRE_REFACTOR_") and name != "SESSION_INFRA_ALLOWLIST":
+            continue
+        value = node.value
+        assert value is not None
+        for call in ast.walk(value):
+            if isinstance(call, ast.Call):
+                assert isinstance(call.func, ast.Name)
+                assert call.func.id == "frozenset"
+                assert len(call.args) == 1
+        if isinstance(value, ast.Call):
+            entries.update((name, path, None) for path in ast.literal_eval(value.args[0]))
+            continue
+        assert isinstance(value, ast.Dict)
+        for key, permissions in zip(value.keys, value.values, strict=True):
+            path = ast.literal_eval(key)
+            items = ast.literal_eval(permissions.args[0]) if isinstance(permissions, ast.Call) else [ast.literal_eval(permissions)]
+            entries.update((name, path, item) for item in items)
+    return entries
+
+
+def git(*args: str) -> str:
+    """仅执行固定 Git 子命令，基线作为单个参数传入。"""
+    return subprocess.check_output(["git", *args], cwd=ROOT, text=True).strip()  # noqa: S603, S607
+
+
+def test_legacy_permissions_only_shrink() -> None:
+    """比较目标分支写入权限并核对退出批次。"""
+    current = legacy_entries((ROOT / ARCH_TEST).read_text(encoding="utf-8"))
+    base = os.getenv("CUTOVER_BASE")
+    if base:
+        previous = legacy_entries(git("show", f"{base}:{ARCH_TEST}"))
+        if not previous and current:
+            history = git("log", "--reverse", "--format=%H", "-SLEGACY_PRE_REFACTOR_WRITE_ALLOWLIST", f"{base}..HEAD", "--", ARCH_TEST)
+            assert history, "找不到首次登记的写入权限基线"
+            previous = legacy_entries(git("show", f"{history.splitlines()[0]}:{ARCH_TEST}"))
+        assert current <= previous, f"历史权限新增或退出时间被修改: {current - previous}"
+
+    check_deadlines(current, cutover_stage())
+
+
+def check_deadlines(entries: set[tuple[str, str, object]], stage: int) -> None:
+    """表级退出优先于更晚的文件级退出，附属权限随文件一起清理。"""
+    exits = {path: item for name, path, item in entries if name.endswith(("EXIT_PR", "SESSION_COMMIT_ALLOWLIST"))}
+    for name, path, item in entries:
+        if name == "SESSION_INFRA_ALLOWLIST":
+            continue
+        deadline = exits.get(path)
+        assert isinstance(deadline, str), f"{path} 缺少退出编号"
+        assert re.fullmatch(r"PR\d{2}", deadline), f"{path} 缺少退出编号"
+        assert int(deadline[2:]) > stage, f"{path} 写入例外应在 {deadline} 退出"
+        table = item[0] if isinstance(item, tuple) else item
+        if isinstance(table, str) and table in RETIRED_IN_PR03_TABLES:
+            assert stage < 3, f"{path} 的 {table} 例外应在 PR03 退出"
+
+
+def test_table_and_state_deadlines() -> None:
+    """文件尚未到期时，也要拦截已退役表与状态。"""
+    entries = {("LEGACY_PRE_REFACTOR_EXIT_PR", "svc", "PR11"), ("LEGACY_PRE_REFACTOR_PROTECTED_COLUMN_ALLOWLIST", "svc", ("kb_assertions", "review_status"))}
+    check_deadlines(entries, 2)
+    with pytest.raises(AssertionError, match="PR03"):
+        check_deadlines(entries, 3)
+    with pytest.raises(AssertionError, match="PR11"):
+        check_deadlines({("LEGACY_PRE_REFACTOR_EXIT_PR", "svc", "PR11")}, 11)
+    source = 'class IngestRunStatus:\n    PENDING = "PENDING"'
+    assert not cutover_errors("app/core/enums.py", ast.parse(source), 3)
+    assert cutover_errors("app/core/enums.py", ast.parse(source), 4)
+
+
+def test_legacy_diff_detects_added_column_and_postponed_exit() -> None:
+    """新增列与延期均产生可检测的差异。"""
+    baseline = 'LEGACY_PRE_REFACTOR_WRITE_ALLOWLIST: dict = {"svc": frozenset({("doc", "status")})}'
+    changed = baseline.replace('"status")', '"status"), ("doc", "version")')
+    assert legacy_entries(changed) - legacy_entries(baseline) == {("LEGACY_PRE_REFACTOR_WRITE_ALLOWLIST", "svc", ("doc", "version"))}
+    deadline = 'LEGACY_PRE_REFACTOR_EXIT_PR: dict = {"svc": "PR04"}'
+    assert legacy_entries(deadline.replace("PR04", "PR05")) - legacy_entries(deadline)

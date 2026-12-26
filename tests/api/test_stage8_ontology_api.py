@@ -21,14 +21,12 @@ from app.core.custom_exception import CustomException
 from app.core.enums import DocumentLifecycleStatus, Environment, OntologyReviewStatus
 from app.db import session as db_session
 from app.integrations.storage import RustFSClient
-from app.main import create_app
 from app.models.base import TZ, shanghai_now
 from app.models.document import KbDocument, KbIngestRun
 from app.models.ontology import KbAssertion, KbConcept
 from app.pipelines.contracts import ChunkRecord, QueryPlan, RecallHit
 from app.retrieval.index_backend import chunk_index_store
 from app.services import ontology_service
-from app.services.document_service import submit_document
 from app.services.ontology_service import (
     create_concept,
     create_entity,
@@ -38,6 +36,7 @@ from app.services.ontology_service import (
     review_assertion,
 )
 from app.services.retrieval_service import execute_retrieval
+from tests.ingest_support import create_ingest_app, submit_with_test_worker
 
 
 def _headers(tenant_id: str, kb_id: str) -> dict[str, str]:
@@ -66,7 +65,7 @@ def _shanghai_iso(year: int, month: int, day: int, hour: int = 0, minute: int = 
 def test_concept_hierarchy_crud_closure_and_cycle_rejection(isolated_db: Path) -> None:
     """验证受控概念创建、层级闭包扩展、自环拦截（400/40051）与多跳环路拦截（400/40051）。"""
     _ = isolated_db
-    app = create_app(settings=_make_settings())
+    app = create_ingest_app(settings=_make_settings())
     headers = _headers("tenant-ont-1", "kb-ont-1")
 
     with TestClient(app) as client:
@@ -184,7 +183,7 @@ def test_concept_hierarchy_crud_closure_and_cycle_rejection(isolated_db: Path) -
 def test_entity_alias_crud_and_descendant_filtering(isolated_db: Path) -> None:
     """验证实体及别称创建、唯一性冲突校验、后代概念展开过滤与别称关键词检索。"""
     _ = isolated_db
-    app = create_app(settings=_make_settings())
+    app = create_ingest_app(settings=_make_settings())
     headers = _headers("tenant-ont-2", "kb-ont-2")
 
     with TestClient(app) as client:
@@ -258,7 +257,7 @@ def test_entity_alias_crud_and_descendant_filtering(isolated_db: Path) -> None:
 def test_assertion_review_bitemporal_supersession_and_point_in_time_replay(isolated_db: Path) -> None:
     """验证断言载荷校验、CANDIDATE->APPROVED/REJECTED 审核、双时态原子替代闭合与历史时间点回放。"""
     _ = isolated_db
-    app = create_app(settings=_make_settings())
+    app = create_ingest_app(settings=_make_settings())
     headers = _headers("tenant-ont-3", "kb-ont-3")
 
     with TestClient(app) as client:
@@ -440,7 +439,7 @@ def test_assertion_review_bitemporal_supersession_and_point_in_time_replay(isola
 def test_applicability_evaluate_open_world_exclusion_isolation_and_stored_rules(isolated_db: Path) -> None:
     """验证开放世界 pending_confirmation、显式例外 excluded、多条款隔离防交叉污染与知识库持久化断言评估。"""
     _ = isolated_db
-    app = create_app(settings=_make_settings())
+    app = create_ingest_app(settings=_make_settings())
     headers = _headers("tenant-ont-4", "kb-ont-4")
 
     with TestClient(app) as client:
@@ -580,7 +579,7 @@ def test_document_impact_analysis_and_tenant_kb_isolation(isolated_db: Path) -> 
 
     async def _seed_docs() -> tuple[str, str]:
         async with db_session.AsyncSessionLocal() as db:
-            doc_primary = await submit_document(
+            doc_primary = await submit_with_test_worker(
                 db,
                 tenant_id=tenant_a,
                 kb_id=kb_a,
@@ -591,7 +590,7 @@ def test_document_impact_analysis_and_tenant_kb_isolation(isolated_db: Path) -> 
                 settings=settings,
                 storage_client=storage,
             )
-            doc_downstream = await submit_document(
+            doc_downstream = await submit_with_test_worker(
                 db,
                 tenant_id=tenant_a,
                 kb_id=kb_a,
@@ -606,7 +605,7 @@ def test_document_impact_analysis_and_tenant_kb_isolation(isolated_db: Path) -> 
 
     doc_primary_uid, doc_downstream_uid = asyncio.run(_seed_docs())
 
-    app = create_app(settings=settings)
+    app = create_ingest_app(settings=settings)
     headers_a = _headers(tenant_a, kb_a)
     headers_b = _headers(tenant_b, kb_b)
 
@@ -735,7 +734,7 @@ def test_live_ontology_assisted_retrieval_and_ingest_link_port(isolated_db: Path
 
     async def _seed_and_verify() -> dict[str, Any]:
         async with db_session.AsyncSessionLocal() as db:
-            doc_res = await submit_document(
+            doc_res = await submit_with_test_worker(
                 db,
                 tenant_id=tenant_id,
                 kb_id=kb_id,
@@ -754,7 +753,7 @@ def test_live_ontology_assisted_retrieval_and_ingest_link_port(isolated_db: Path
     doc_res = asyncio.run(_seed_and_verify())
     doc_uid = str(doc_res["doc_uid"])
 
-    app = create_app(settings=settings)
+    app = create_ingest_app(settings=settings)
     headers = _headers(tenant_id, kb_id)
 
     with TestClient(app) as client:
@@ -947,7 +946,7 @@ def test_live_ontology_assisted_retrieval_and_ingest_link_port(isolated_db: Path
 
     async def _verify_live_ingest_pipeline() -> None:
         async with db_session.AsyncSessionLocal() as db:
-            ingested = await submit_document(
+            ingested = await submit_with_test_worker(
                 db,
                 tenant_id=tenant_id,
                 kb_id=kb_id,
@@ -1036,7 +1035,7 @@ def test_p1_lifecycle_and_active_version_gating_across_applicability_and_ports(i
 
     async def _seed_docs() -> dict[str, dict[str, Any]]:
         async with db_session.AsyncSessionLocal() as db:
-            d_del = await submit_document(
+            d_del = await submit_with_test_worker(
                 db,
                 tenant_id=tenant_id,
                 kb_id=kb_id,
@@ -1047,7 +1046,7 @@ def test_p1_lifecycle_and_active_version_gating_across_applicability_and_ports(i
                 settings=settings,
                 storage_client=storage,
             )
-            d_abo = await submit_document(
+            d_abo = await submit_with_test_worker(
                 db,
                 tenant_id=tenant_id,
                 kb_id=kb_id,
@@ -1058,7 +1057,7 @@ def test_p1_lifecycle_and_active_version_gating_across_applicability_and_ports(i
                 settings=settings,
                 storage_client=storage,
             )
-            d_fut = await submit_document(
+            d_fut = await submit_with_test_worker(
                 db,
                 tenant_id=tenant_id,
                 kb_id=kb_id,
@@ -1069,7 +1068,7 @@ def test_p1_lifecycle_and_active_version_gating_across_applicability_and_ports(i
                 settings=settings,
                 storage_client=storage,
             )
-            d_upg_v1 = await submit_document(
+            d_upg_v1 = await submit_with_test_worker(
                 db,
                 tenant_id=tenant_id,
                 kb_id=kb_id,
@@ -1088,7 +1087,7 @@ def test_p1_lifecycle_and_active_version_gating_across_applicability_and_ports(i
             }
 
     seeded = asyncio.run(_seed_docs())
-    app = create_app(settings=settings)
+    app = create_ingest_app(settings=settings)
     headers = _headers(tenant_id, kb_id)
 
     with TestClient(app) as client:
@@ -1157,7 +1156,7 @@ def test_p1_lifecycle_and_active_version_gating_across_applicability_and_ports(i
             )
             await db.commit()
 
-            upgraded_v2 = await submit_document(
+            upgraded_v2 = await submit_with_test_worker(
                 db,
                 tenant_id=tenant_id,
                 kb_id=kb_id,
@@ -1378,7 +1377,7 @@ def test_p1_impact_excludes_rejected_stale_and_deleted_assertions(isolated_db: P
 
     async def _seed_docs() -> dict[str, str]:
         async with db_session.AsyncSessionLocal() as db:
-            d_main = await submit_document(
+            d_main = await submit_with_test_worker(
                 db,
                 tenant_id=tenant_id,
                 kb_id=kb_id,
@@ -1389,7 +1388,7 @@ def test_p1_impact_excludes_rejected_stale_and_deleted_assertions(isolated_db: P
                 settings=settings,
                 storage_client=storage,
             )
-            d_false_peer = await submit_document(
+            d_false_peer = await submit_with_test_worker(
                 db,
                 tenant_id=tenant_id,
                 kb_id=kb_id,
@@ -1400,7 +1399,7 @@ def test_p1_impact_excludes_rejected_stale_and_deleted_assertions(isolated_db: P
                 settings=settings,
                 storage_client=storage,
             )
-            d_rejected_peer = await submit_document(
+            d_rejected_peer = await submit_with_test_worker(
                 db,
                 tenant_id=tenant_id,
                 kb_id=kb_id,
@@ -1411,7 +1410,7 @@ def test_p1_impact_excludes_rejected_stale_and_deleted_assertions(isolated_db: P
                 settings=settings,
                 storage_client=storage,
             )
-            d_stale_peer = await submit_document(
+            d_stale_peer = await submit_with_test_worker(
                 db,
                 tenant_id=tenant_id,
                 kb_id=kb_id,
@@ -1422,7 +1421,7 @@ def test_p1_impact_excludes_rejected_stale_and_deleted_assertions(isolated_db: P
                 settings=settings,
                 storage_client=storage,
             )
-            d_deleted_peer = await submit_document(
+            d_deleted_peer = await submit_with_test_worker(
                 db,
                 tenant_id=tenant_id,
                 kb_id=kb_id,
@@ -1442,7 +1441,7 @@ def test_p1_impact_excludes_rejected_stale_and_deleted_assertions(isolated_db: P
             }
 
     docs = asyncio.run(_seed_docs())
-    app = create_app(settings=settings)
+    app = create_ingest_app(settings=settings)
     headers = _headers(tenant_id, kb_id)
 
     with TestClient(app) as client:
@@ -1574,7 +1573,7 @@ def test_p1_impact_excludes_rejected_stale_and_deleted_assertions(isolated_db: P
 
     async def _upgrade_and_delete_peers() -> None:
         async with db_session.AsyncSessionLocal() as db:
-            await submit_document(
+            await submit_with_test_worker(
                 db,
                 tenant_id=tenant_id,
                 kb_id=kb_id,
@@ -1619,7 +1618,7 @@ def test_p1_atomic_cas_review_assertion_and_integrity_error_conflict(isolated_db
     _ = isolated_db
     tenant_id = "tenant-ont-p1-cas"
     kb_id = "kb-ont-p1-cas"
-    app = create_app(settings=_make_settings())
+    app = create_ingest_app(settings=_make_settings())
     headers = _headers(tenant_id, kb_id)
 
     with TestClient(app) as client:

@@ -30,12 +30,12 @@ from app.documents.table_store import (
     serialize_columnar_table,
 )
 from app.integrations.storage import RustFSClient
-from app.main import create_app
 from app.models.base import shanghai_now
 from app.models.document import KbDocument
 from app.models.taxonomy import KbTableMeta
-from app.services.document_service import delete_document, submit_document
+from app.services.document_service import delete_document
 from app.services.table_service import list_structured_tables, query_structured_table
+from tests.ingest_support import create_ingest_app, submit_with_test_worker
 
 
 def _headers(tenant_id: str, kb_id: str) -> dict[str, str]:
@@ -58,7 +58,7 @@ def _make_settings() -> BaseConfig:
 
 def _create_app_with_tables() -> FastAPI:
     """创建 FastAPI 测试应用，若 router.py 尚未挂载 tables 路由则在测试实例中按 /v1 挂载。"""
-    app = create_app(settings=_make_settings())
+    app = create_ingest_app(settings=_make_settings())
     mounted_paths = {getattr(route, "path", "") for route in app.routes}
     if "/v1/tables" not in mounted_paths:
         app.include_router(tables_router, prefix="/v1")
@@ -171,7 +171,7 @@ def test_dual_track_threshold_markdown_and_csv_ingest_persistence(isolated_db: P
 
         async with db_session.AsyncSessionLocal() as db:
             # 1. 19 行小表（<20）：不写入 KbTableMeta，仅走常规文本切块轨。
-            small_res = await submit_document(
+            small_res = await submit_with_test_worker(
                 db,
                 tenant_id=tenant_id,
                 kb_id=kb_id,
@@ -187,7 +187,7 @@ def test_dual_track_threshold_markdown_and_csv_ingest_persistence(isolated_db: P
             assert small_tables == []
 
             # 2. 60 行 Markdown 大表（>=20）：写入 KbTableMeta + RustFS 列存对象。
-            large_res = await submit_document(
+            large_res = await submit_with_test_worker(
                 db,
                 tenant_id=tenant_id,
                 kb_id=kb_id,
@@ -219,7 +219,7 @@ def test_dual_track_threshold_markdown_and_csv_ingest_persistence(isolated_db: P
             assert md_meta["table_schema"]["unit_map"]["temperature"] == "℃"
 
             # 3. 25 行 CSV 大表（>=20）：同样自动入双轨并可查询。
-            csv_res = await submit_document(
+            csv_res = await submit_with_test_worker(
                 db,
                 tenant_id=tenant_id,
                 kb_id=kb_id,

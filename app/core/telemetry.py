@@ -4,10 +4,13 @@
 # @File    : telemetry.py
 """进程内离线 OpenTelemetry 链路追踪初始化与 Span 工具封装。"""
 
+import re
 import threading
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
+from contextvars import ContextVar, Token
 from typing import Any
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from opentelemetry import trace
 from opentelemetry.sdk.resources import Resource
@@ -18,6 +21,148 @@ from opentelemetry.util.types import AttributeValue
 
 DEFAULT_SERVICE_NAME = "loom-rag"
 _INIT_LOCK = threading.Lock()
+_BOUND_TRACE_ID: ContextVar[str | None] = ContextVar("loom_trace_id", default=None)
+_BOUND_REQUEST_ID: ContextVar[str | None] = ContextVar("loom_request_id", default=None)
+_KEY_SEPARATOR_PATTERN = re.compile(r"[\s\-]+")
+
+SENSITIVE_KEYWORDS = (
+    "password",
+    "passwd",
+    "secret",
+    "token",
+    "x_api_key",
+    "api_key",
+    "apikey",
+    "access_key",
+    "secret_key",
+    "credential",
+    "authorization",
+    "cookie",
+    "signature",
+    "x_amz_signature",
+    "x_amz_credential",
+    "x_amz_security_token",
+    "presigned_url",
+    "presigned",
+)
+
+SENSITIVE_EXACT_KEYS = frozenset(
+    {
+        "query",
+        "content",
+        "content_base64",
+        "raw_text",
+        "file_bytes",
+        "prompt",
+        "messages",
+    },
+)
+
+PRESIGNED_QUERY_MARKERS = (
+    "x-amz-signature",
+    "x-amz-credential",
+    "x-amz-security-token",
+    "signature",
+)
+
+
+def _normalize_key_name(key: str) -> str:
+    """将键名归一化为小写下划线形式，消除连字符与空白差异。"""
+    return _KEY_SEPARATOR_PATTERN.sub("_", key.strip().lower())
+
+
+def is_sensitive_key(key: str, extra_headers: set[str] | None = None) -> bool:
+    """判断键名是否属于需要脱敏的敏感或用户内容字段。"""
+    normalized = _normalize_key_name(key)
+    if normalized in SENSITIVE_EXACT_KEYS:
+        return True
+    if extra_headers:
+        normalized_extras = {_normalize_key_name(item) for item in extra_headers if item and item.strip()}
+        if normalized in normalized_extras:
+            return True
+    return any(keyword in normalized for keyword in SENSITIVE_KEYWORDS)
+
+
+def mask_presigned_url(value: str) -> str:
+    """对包含对象存储预签名参数的 URL 字符串进行脱敏处理。"""
+    lowered = value.lower()
+    if "?" not in value or not any(marker in lowered for marker in PRESIGNED_QUERY_MARKERS):
+        return value
+
+    parsed = urlsplit(value)
+    if not parsed.query:
+        return value
+
+    masked_pairs: list[tuple[str, str]] = []
+    for query_key, query_val in parse_qsl(parsed.query, keep_blank_values=True):
+        if is_sensitive_key(query_key):
+            masked_pairs.append((query_key, "***"))
+        else:
+            masked_pairs.append((query_key, query_val))
+
+    return urlunsplit(
+        (
+            parsed.scheme,
+            parsed.netloc,
+            parsed.path,
+            urlencode(masked_pairs),
+            parsed.fragment,
+        ),
+    )
+
+
+def mask_mapping(payload: Any, sensitive_keys: set[str] | None = None) -> Any:
+    """递归脱敏字典、列表及预签名 URL 字符串中的敏感信息。"""
+    extra_keys = {_normalize_key_name(item) for item in sensitive_keys if item and item.strip()} if sensitive_keys else set()
+    if isinstance(payload, dict):
+        masked: dict[str, Any] = {}
+        for key, value in payload.items():
+            if is_sensitive_key(str(key), extra_keys):
+                masked[str(key)] = "***"
+            else:
+                masked[str(key)] = mask_mapping(value, extra_keys)
+        return masked
+    if isinstance(payload, list):
+        return [mask_mapping(item, extra_keys) for item in payload]
+    if isinstance(payload, str):
+        return mask_presigned_url(payload)
+    return payload
+
+
+def bind_trace_context(
+    *,
+    trace_id: str | None,
+    request_id: str | None,
+) -> tuple[Token[str | None], Token[str | None]]:
+    """将当前请求或任务的链路追踪标识绑定到 ContextVar 上下文。
+
+    Args:
+        trace_id: 链路追踪标识，空字符串规范化为 ``None``。
+        request_id: 请求标识，空字符串规范化为 ``None``。
+
+    Returns:
+        用于 ``reset_trace_context`` 恢复上下文的二元组 Token。
+    """
+    normalized_trace_id = trace_id.strip() if isinstance(trace_id, str) and trace_id.strip() else None
+    normalized_request_id = request_id.strip() if isinstance(request_id, str) and request_id.strip() else None
+    return (_BOUND_TRACE_ID.set(normalized_trace_id), _BOUND_REQUEST_ID.set(normalized_request_id))
+
+
+def reset_trace_context(tokens: tuple[Token[str | None], Token[str | None]]) -> None:
+    """使用绑定阶段返回的 Token 恢复 ContextVar 链路追踪上下文。"""
+    trace_token, request_token = tokens
+    _BOUND_TRACE_ID.reset(trace_token)
+    _BOUND_REQUEST_ID.reset(request_token)
+
+
+def get_bound_trace_id() -> str | None:
+    """返回当前上下文绑定的链路追踪标识。"""
+    return _BOUND_TRACE_ID.get()
+
+
+def get_bound_request_id() -> str | None:
+    """返回当前上下文绑定的请求标识。"""
+    return _BOUND_REQUEST_ID.get()
 
 
 def _coerce_attribute_value(value: Any) -> AttributeValue:
@@ -164,16 +309,26 @@ def start_span(
 
 __all__ = [
     "DEFAULT_SERVICE_NAME",
+    "PRESIGNED_QUERY_MARKERS",
+    "SENSITIVE_EXACT_KEYS",
+    "SENSITIVE_KEYWORDS",
     "Span",
     "SpanKind",
     "Status",
     "StatusCode",
     "Tracer",
     "add_span_processor",
+    "bind_trace_context",
+    "get_bound_request_id",
+    "get_bound_trace_id",
     "get_current_span",
     "get_current_trace_id",
     "get_tracer",
     "init_telemetry",
+    "is_sensitive_key",
+    "mask_mapping",
+    "mask_presigned_url",
     "register_span_exporter",
+    "reset_trace_context",
     "start_span",
 ]

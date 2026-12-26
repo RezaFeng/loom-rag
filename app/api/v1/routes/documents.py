@@ -74,8 +74,6 @@ async def create_document(
     """接收文档提交，执行同步预检、幂等短路、蓝绿版本切换并写入事务发件箱。"""
     settings: BaseConfig = getattr(request.app.state, "settings", None) or get_config()
     storage_client = getattr(request.app.state, "rustfs_client", None)
-    opensearch_gateway = getattr(request.app.state, "opensearch_gateway", None)
-    model_gateway = getattr(request.app.state, "model_gateway", None)
     vision_registry = getattr(request.app.state, "vision_registry", None)
     result = await submit_document(
         db,
@@ -91,10 +89,9 @@ async def create_document(
         caller_tags=payload.caller_tags,
         directory_id=payload.directory_id,
         wait_timeout_ms=wait_timeout_ms,
+        dispatcher=request.app.state.ingest_dispatcher,
         settings=settings,
         storage_client=storage_client,
-        opensearch_gateway=opensearch_gateway,
-        model_gateway=model_gateway,
         vision_registry=vision_registry,
     )
     http_status = int(result.pop("http_status", 200))
@@ -203,8 +200,6 @@ async def upload_document_multipart(
     resolved_mime = (mime_type or file.content_type or "application/octet-stream").strip() or "application/octet-stream"
 
     storage_client = getattr(request.app.state, "rustfs_client", None)
-    opensearch_gateway = getattr(request.app.state, "opensearch_gateway", None)
-    model_gateway = getattr(request.app.state, "model_gateway", None)
     vision_registry = getattr(request.app.state, "vision_registry", None)
     result = await submit_document(
         db,
@@ -218,10 +213,9 @@ async def upload_document_multipart(
         caller_tags=caller_tags,
         directory_id=directory_id or None,
         wait_timeout_ms=wait_timeout_ms,
+        dispatcher=request.app.state.ingest_dispatcher,
         settings=settings,
         storage_client=storage_client,
-        opensearch_gateway=opensearch_gateway,
-        model_gateway=model_gateway,
         vision_registry=vision_registry,
     )
     http_status = int(result.pop("http_status", 200))
@@ -305,10 +299,9 @@ async def trigger_reparse_document(
         kb_id=scope.kb_id,
         doc_uid=doc_uid,
         wait_timeout_ms=wait_timeout_ms,
+        dispatcher=request.app.state.ingest_dispatcher,
         settings=settings,
         storage_client=getattr(request.app.state, "rustfs_client", None),
-        opensearch_gateway=getattr(request.app.state, "opensearch_gateway", None),
-        model_gateway=getattr(request.app.state, "model_gateway", None),
         vision_registry=getattr(request.app.state, "vision_registry", None),
     )
     http_status = int(result.pop("http_status", 200))

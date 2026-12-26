@@ -1,0 +1,242 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - "refactor/**"
+      - "feat/**"
+      - "fix/**"
+  pull_request:
+    branches:
+      - main
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit-and-contracts:
+    name: Unit, Static Checks, Migrations & Web Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.11.16"
+          enable-cache: true
+
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+
+      - name: Sync Python dependencies
+        run: uv sync --frozen
+
+      - name: Backend static quality gates
+        run: |
+          uv run ruff format --check .
+          uv run ruff check .
+          uv run lint-imports
+          uv run deptry .
+          uv run mypy app
+
+      - name: Verify SQLite Alembic migrations
+        env:
+          ENV: test
+          SQLITE_DATABASE: /tmp/ci_unit_loom_rag.db
+        run: |
+          rm -f /tmp/ci_unit_loom_rag.db
+          uv run alembic upgrade head
+          uv run alembic check
+
+      - name: Run unit, API, cutover, and contract tests
+        env:
+          ENV: test
+          CUTOVER_BASE: origin/main
+          CUTOVER_BRANCH: ${{ github.head_ref || github.ref_name }}
+        run: uv run pytest -q
+
+      - name: Set up Node.js and pnpm
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Enable Corepack pnpm
+        run: corepack enable
+
+      - name: Frontend typecheck, lint, test, and build
+        working-directory: web
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm typecheck
+          pnpm lint
+          pnpm test
+          pnpm build
+
+  real-integration:
+    name: Real Infrastructure Compose Integration (PG16 + Redis7 + RustFS + OpenSearch)
+    runs-on: ubuntu-latest
+    env:
+      COMPOSE_PROJECT_NAME: ragpro_ci
+      RAGPRO_APP_IMAGE: loom-rag:pr02-local
+      RAGPRO_API_BASE: http://127.0.0.1:28080
+      ENV: development
+      SECRET_KEY: ragpro-ci-real-integration-secret-key-0123456789abcdef
+      AUTH_MODE: dev_passthrough
+      KB_STRICT_INTEGRATION: "true"
+      KB_OFFLINE_STRICT: "true"
+      HF_HUB_OFFLINE: "1"
+      TRANSFORMERS_OFFLINE: "1"
+      DB_BACKEND: postgresql
+      POSTGRESQL_HOSTNAME: 127.0.0.1
+      POSTGRESQL_PORT: "25432"
+      POSTGRESQL_USERNAME: ragpro
+      POSTGRESQL_PASSWORD: ragpro_dev_password
+      POSTGRESQL_DATABASE: loom_rag
+      REDIS_ENABLED: "true"
+      REDIS_HOST: 127.0.0.1
+      REDIS_PORT: "26379"
+      REDIS_DB: "0"
+      CELERY_BROKER_URL: redis://127.0.0.1:26379/0
+      CELERY_RESULT_BACKEND: redis://127.0.0.1:26379/0
+      CELERY_TASK_QUEUE: maintenance
+      RUSTFS_ENABLED: "true"
+      RUSTFS_ENDPOINT_URL: http://127.0.0.1:29000
+      RUSTFS_ACCESS_KEY: ragpro_access_key
+      RUSTFS_SECRET_KEY: ragpro_secret_key_change_me
+      RUSTFS_REGION: cn-north-1
+      OPENSEARCH_ENABLED: "true"
+      OPENSEARCH_HOSTS: '["http://127.0.0.1:29200"]'
+      OPENSEARCH_VERIFY_CERTS: "false"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.11.16"
+          enable-cache: true
+
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+
+      - name: Sync Python dependencies
+        run: uv sync --frozen
+
+      - name: Build application image from current commit with lockfile verification
+        run: |
+          docker build \
+            --build-arg GIT_COMMIT_SHA="${{ github.sha }}" \
+            --build-arg APP_VERSION="0.1.0" \
+            -t "${RAGPRO_APP_IMAGE}" .
+
+      - name: Verify strict integration fail-fast when any required dependency is missing
+        run: |
+          if KB_STRICT_INTEGRATION=true OPENSEARCH_ENABLED=false uv run python scripts/pr02_runtime.py preflight; then
+            echo "ERROR: preflight unexpectedly succeeded with OPENSEARCH_ENABLED=false"
+            exit 1
+          fi
+          if KB_STRICT_INTEGRATION=true DB_BACKEND=sqlite uv run python scripts/pr02_runtime.py preflight; then
+            echo "ERROR: preflight unexpectedly succeeded with DB_BACKEND=sqlite"
+            exit 1
+          fi
+          if KB_STRICT_INTEGRATION=true REDIS_ENABLED=false uv run python scripts/pr02_runtime.py preflight; then
+            echo "ERROR: preflight unexpectedly succeeded with REDIS_ENABLED=false"
+            exit 1
+          fi
+          if KB_STRICT_INTEGRATION=true RUSTFS_ENABLED=false uv run python scripts/pr02_runtime.py preflight; then
+            echo "ERROR: preflight unexpectedly succeeded with RUSTFS_ENABLED=false"
+            exit 1
+          fi
+
+      - name: Start full 11-service isolated Docker Compose stack
+        run: |
+          docker compose -p ragpro_ci up -d --no-build
+          for i in $(seq 1 45); do
+            if curl -fsS http://127.0.0.1:28080/v1/health/ready > /dev/null 2>&1; then
+              echo "API ready"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "API failed to become ready"
+          docker compose -p ragpro_ci ps
+          docker compose -p ragpro_ci logs --tail=80
+          exit 1
+
+      - name: Probe all 3 Celery queues, seed PR01 samples, and verify console in headless browser
+        run: |
+          uv run python scripts/pr02_runtime.py probe-queues --trace-id "ci-${GITHUB_RUN_ID:-local}" --wait-workers-seconds 45 | tee /tmp/ci-probe-queues.json
+          uv run python scripts/pr02_runtime.py seed-samples --api-base http://127.0.0.1:28080 --trace-id "ci-seed-${GITHUB_RUN_ID:-local}" | tee /tmp/ci-seed-samples.json
+          uv run python scripts/pr02_runtime.py verify-console-browser --url http://127.0.0.1:28080/console/ | tee /tmp/ci-console-browser.json
+
+      - name: Run real infrastructure pytest suite
+        env:
+          KB_RUN_REAL_INTEGRATION: "1"
+        run: uv run pytest tests/integration/test_pr02_real_infrastructure.py -q
+
+      - name: Verify live dependency stop/start health degradation and recovery (Redis & OpenSearch)
+        run: |
+          for dep in redis opensearch; do
+            echo "=== Fault injection: stop ${dep} ==="
+            docker compose -p ragpro_ci stop "${dep}"
+            sleep 2
+            live_code=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:28080/v1/health/live)
+            ready_code=$(curl -s -o /tmp/ci-ready-${dep}.json -w "%{http_code}" http://127.0.0.1:28080/v1/health/ready)
+            test "${live_code}" = "200"
+            test "${ready_code}" = "503"
+            docker compose -p ragpro_ci start "${dep}"
+            recovered=0
+            for i in $(seq 1 30); do
+              if curl -fsS http://127.0.0.1:28080/v1/health/ready > /dev/null 2>&1; then
+                recovered=1
+                break
+              fi
+              sleep 2
+            done
+            test "${recovered}" = "1"
+          done
+
+      - name: Verify Beat-isolated stop-Workers non-takeover and recovery
+        run: |
+          docker compose -p ragpro_ci stop beat worker-p1 worker-p2 worker-maintenance
+          uv run python scripts/pr02_runtime.py probe-queues --trace-id "ci-ac03-${GITHUB_RUN_ID:-local}" --enqueue-only
+          before_depth=$(uv run python scripts/pr02_runtime.py queue-depth | tee /tmp/ci-depth-before.json)
+          docker compose -p ragpro_ci restart api
+          for i in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:28080/v1/health/ready > /dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          after_depth=$(uv run python scripts/pr02_runtime.py queue-depth | tee /tmp/ci-depth-after.json)
+          test "${before_depth}" = "${after_depth}"
+          docker compose -p ragpro_ci start worker-p1 worker-p2 worker-maintenance beat
+          for i in $(seq 1 30); do
+            total=$(uv run python scripts/pr02_runtime.py queue-depth | python3 -c "import json,sys; print(json.load(sys.stdin)['total'])")
+            if [ "${total}" = "0" ]; then
+              echo "Queues drained to 0"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "Queues failed to drain"
+          exit 1
+
+      - name: Export image digests and tear down isolated Compose stack
+        if: always()
+        run: |
+          uv run python scripts/pr02_runtime.py offline-bundle --mode inspect --app-image "${RAGPRO_APP_IMAGE}" > /tmp/ci-image-digests.json || true
+          cat /tmp/ci-image-digests.json || true
+          if [ "${{ job.status }}" != "success" ]; then
+            docker compose -p ragpro_ci ps || true
+            docker compose -p ragpro_ci logs --tail=120 || true
+          fi
+          docker compose -p ragpro_ci down -v
