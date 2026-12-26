@@ -1,0 +1,1093 @@
+# -*- coding: utf-8 -*-
+# @Time    : 2026-12-26 21:35:00
+# @Author  : yangyuexiong
+# @File    : test_pr06_worker_recovery.py
+"""PR06 真实 PostgreSQL 16 + Redis 7 + RustFS 独立执行、派发对账与故障恢复集成验收测试（PR06-AC01..AC08）。"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import os
+import subprocess
+import sys
+from collections.abc import Generator
+from datetime import timedelta
+from pathlib import Path
+from typing import Any
+
+import asyncpg
+import pytest
+import redis.asyncio as aioredis
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.pool import NullPool
+
+from app.core.config import BaseConfig
+from app.core.enums import (
+    BuildStatus,
+    IngestRunStatus,
+    OutboxEventType,
+    OutboxTargetStatus,
+    TransitionConflictKind,
+)
+from app.core.transitions import default_clock, normalize_clock_time
+from app.documents.docpack import DocPackRangeReader
+from app.documents.window_runner import WindowBudgetConfig
+from app.integrations.qos import QoSGovernor
+from app.integrations.storage import RustFSClient, build_raw_key
+from app.models.access import KbAuditLog
+from app.models.document import KbActivePointer, KbDocBuild, KbDocChunk, KbDocument, KbIngestRun
+from app.models.outbox import KbOutboxEvent
+from app.services.ingestion.dispatcher import (
+    INGEST_DISPATCH_SCHEMA_VERSION,
+    QUEUE_P1_FASTTRACK,
+    QUEUE_P2_BULK,
+    IngestDispatchMessage,
+    dispatch_pending_ingest_outbox,
+    reconcile_ingest_runs,
+)
+from app.services.ingestion.transitions import (
+    accept_submission,
+    cancel_or_supersede_run,
+    claim_run,
+    create_manual_retry_run,
+    enqueue_due_retry,
+    reclaim_expired_attempt,
+    renew_lease_and_progress,
+)
+from app.services.ingestion.worker_runner import (
+    BuildCheckpointStore,
+    CheckpointBinding,
+    TransientIngestError,
+    build_isolated_checkpoint_key,
+    run_ingest_worker_job,
+)
+from app.services.publication.mutations import stage_build_artifacts_in_tx
+from app.services.releases.service import ensure_default_binding
+from app.utils.uuid_tools import generate_uuid7
+
+pytestmark = pytest.mark.skipif(
+    os.getenv("KB_RUN_REAL_INTEGRATION") != "1",
+    reason="仅在显式开启 KB_RUN_REAL_INTEGRATION=1 的真实 PG16 + Redis7 + RustFS 集成环境运行",
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+PG_HOST = os.getenv("PR06_PG_HOST") or os.getenv("POSTGRESQL_HOSTNAME") or "127.0.0.1"
+PG_PORT = int(os.getenv("PR06_PG_PORT") or os.getenv("POSTGRESQL_PORT") or "25432")
+PG_USER = os.getenv("PR06_PG_USER") or os.getenv("POSTGRESQL_USERNAME") or "ragpro"
+PG_PASSWORD = os.getenv("PR06_PG_PASSWORD") or os.getenv("POSTGRESQL_PASSWORD") or "ragpro_dev_password"
+PG_TEST_DB = os.getenv("PR06_PG_DB", "loom_rag_pr06_test")
+
+REDIS_HOST = os.getenv("REDIS_HOST") or "127.0.0.1"
+REDIS_PORT = int(os.getenv("REDIS_PORT") or "26379")
+
+RUSTFS_ENDPOINT = os.getenv("RUSTFS_ENDPOINT_URL") or "http://127.0.0.1:29000"
+RUSTFS_ACCESS_KEY = os.getenv("RUSTFS_ACCESS_KEY") or "ragpro_access_key"
+RUSTFS_SECRET_KEY = os.getenv("RUSTFS_SECRET_KEY") or "ragpro_secret_key_change_me"
+RUSTFS_REGION = os.getenv("RUSTFS_REGION") or "cn-north-1"
+
+
+def _pg_env(db_name: str) -> dict[str, str]:
+    env = os.environ.copy()
+    env.update(
+        {
+            "ENV": "test",
+            "DB_BACKEND": "postgresql",
+            "POSTGRESQL_HOSTNAME": PG_HOST,
+            "POSTGRESQL_PORT": str(PG_PORT),
+            "POSTGRESQL_USERNAME": PG_USER,
+            "POSTGRESQL_PASSWORD": PG_PASSWORD,
+            "POSTGRESQL_DATABASE": db_name,
+        },
+    )
+    return env
+
+
+def _run_alembic(args: list[str], *, db_name: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(  # noqa: S603
+        [sys.executable, "-m", "alembic", *args],
+        cwd=str(REPO_ROOT),
+        env=_pg_env(db_name),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+async def _recreate_database(db_name: str) -> None:
+    conn = await asyncpg.connect(
+        host=PG_HOST,
+        port=PG_PORT,
+        user=PG_USER,
+        password=PG_PASSWORD,
+        database="postgres",
+    )
+    try:
+        await conn.execute(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()",
+            db_name,
+        )
+        await conn.execute(f'DROP DATABASE IF EXISTS "{db_name}"')
+        await conn.execute(f'CREATE DATABASE "{db_name}"')
+    finally:
+        await conn.close()
+
+
+async def _ensure_rustfs_buckets(client: RustFSClient) -> None:
+    def _create_if_missing() -> None:
+        s3 = client._get_client()
+        for bucket in (client.bucket_raw, client.bucket_docpack, client.bucket_parquet):
+            try:
+                s3.head_bucket(Bucket=bucket)
+            except Exception:  # noqa: BLE001
+                s3.create_bucket(Bucket=bucket)
+
+    await client._run_sync(_create_if_missing)
+    assert await client.ping()
+
+
+async def _check_redis_ping() -> None:
+    client = aioredis.Redis(host=REDIS_HOST, port=REDIS_PORT, db=0)
+    try:
+        assert await client.ping() is True
+    finally:
+        await client.aclose()
+
+
+def _make_pg_session_factory(db_name: str) -> tuple[Any, async_sessionmaker[Any]]:
+    dsn = f"postgresql+asyncpg://{PG_USER}:{PG_PASSWORD}@{PG_HOST}:{PG_PORT}/{db_name}"
+    engine = create_async_engine(dsn, poolclass=NullPool, echo=False)
+    factory = async_sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+    return engine, factory
+
+
+@pytest.fixture(scope="module")
+def pr06_infra() -> Generator[tuple[BaseConfig, RustFSClient], None, None]:
+    """初始化隔离的真实 PG16 测试库（Alembic 升级至 head）、Redis 7 探活与真实 RustFS 客户端。"""
+    asyncio.run(_recreate_database(PG_TEST_DB))
+    upgrade = _run_alembic(["upgrade", "head"], db_name=PG_TEST_DB)
+    assert upgrade.returncode == 0, f"Alembic upgrade head 失败:\n{upgrade.stdout}\n{upgrade.stderr}"
+
+    asyncio.run(_check_redis_ping())
+
+    cfg = BaseConfig(
+        ENV="test",
+        DB_BACKEND="postgresql",
+        POSTGRESQL_HOSTNAME=PG_HOST,
+        POSTGRESQL_PORT=PG_PORT,
+        POSTGRESQL_USERNAME=PG_USER,
+        POSTGRESQL_PASSWORD=PG_PASSWORD,
+        POSTGRESQL_DATABASE=PG_TEST_DB,
+        REDIS_ENABLED=True,
+        REDIS_HOST=REDIS_HOST,
+        REDIS_PORT=REDIS_PORT,
+        RUSTFS_ENABLED=True,
+        RUSTFS_ENDPOINT_URL=RUSTFS_ENDPOINT,
+        RUSTFS_ACCESS_KEY=RUSTFS_ACCESS_KEY,
+        RUSTFS_SECRET_KEY=RUSTFS_SECRET_KEY,
+        RUSTFS_REGION=RUSTFS_REGION,
+    )
+    storage = RustFSClient.from_settings(cfg)
+    asyncio.run(_ensure_rustfs_buckets(storage))
+    yield cfg, storage
+    asyncio.run(storage.close())
+
+
+async def _seed_raw_and_accept(
+    session_factory: async_sessionmaker[Any],
+    storage: RustFSClient,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    client_doc_id: str,
+    title: str,
+    mime_type: str,
+    raw_bytes: bytes,
+    clock: Any = default_clock,
+) -> tuple[str, str, str]:
+    """将原件写入真实 RustFS 并通过 PR04 accept_submission 受理入库任务。"""
+    sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    raw_key = build_raw_key(sha256)
+    await storage.put_object(storage.bucket_raw, raw_key, raw_bytes, content_type=mime_type)
+
+    async with session_factory() as db:
+        binding, release = await ensure_default_binding(db, tenant_id, kb_id)
+        sub_key = f"sub-{generate_uuid7()}"
+        res = await accept_submission(
+            db,
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            client_doc_id=client_doc_id,
+            title=title,
+            mime_type=mime_type,
+            raw_sha256=sha256,
+            raw_object_key=raw_key,
+            byte_size=len(raw_bytes),
+            submission_key=sub_key,
+            request_digest=hashlib.sha256(f"{client_doc_id}:{sha256}".encode()).hexdigest(),
+            release_code=release.release_code,
+            generation=int(binding.active_generation),
+            actor="pr06-test",
+            clock=clock,
+            auto_commit=True,
+        )
+        assert res.applied is True
+        assert res.data is not None
+        return res.data.doc_uid, res.data.run_uid, sha256
+
+
+def test_pr06_ac01_dispatcher_crash_broker_outage_and_lost_message_reconcile(
+    pr06_infra: tuple[BaseConfig, RustFSClient],
+) -> None:
+    """PR06-AC01: 验证提交后派发进程退出、Broker 中断恢复与已确认消息丢失后的 PG 对账补投。"""
+    _, storage = pr06_infra
+    engine, session_factory = _make_pg_session_factory(PG_TEST_DB)
+
+    async def _run() -> None:
+        t0 = normalize_clock_time(default_clock())
+        raw_bytes = b"# PR06 AC01\n\nDispatcher crash and broker outage recovery test.\n"
+        doc_uid, run_uid, _ = await _seed_raw_and_accept(
+            session_factory,
+            storage,
+            tenant_id="tenant-pr06-ac01",
+            kb_id="kb-ac01",
+            client_doc_id="doc-ac01-1",
+            title="ac01.md",
+            mime_type="text/markdown",
+            raw_bytes=raw_bytes,
+            clock=lambda: t0,
+        )
+
+        # 1. 模拟 Broker 中断：dispatch_pending_ingest_outbox 在事务外失败，事件转入 RETRY_WAIT
+        async def _broken_broker(_msg: IngestDispatchMessage) -> str:
+            raise ConnectionError("simulated Redis broker outage")
+
+        outage_res = await dispatch_pending_ingest_outbox(
+            session_factory,
+            dispatch_fn=_broken_broker,
+            lease_seconds=10,
+            retry_delay_seconds=5,
+            clock=lambda: t0,
+        )
+        assert outage_res["claimed"] == 1
+        assert outage_res["dispatched"] == 0
+        assert outage_res["failed"] == 1
+
+        async with session_factory() as db:
+            ev = (
+                await db.execute(
+                    select(KbOutboxEvent).where(
+                        KbOutboxEvent.tenant_id == "tenant-pr06-ac01",
+                        KbOutboxEvent.doc_uid == doc_uid,
+                        KbOutboxEvent.event_type == OutboxEventType.DISPATCH_INGEST.value,
+                    ),
+                )
+            ).scalar_one()
+            assert ev.target_status == OutboxTargetStatus.RETRY_WAIT.value
+            assert ev.retry_count == 1
+            assert ev.last_error
+            assert "broker outage" in ev.last_error
+
+        # 2. 模拟 Broker 恢复后（t0 + 6s），新派发进程成功投递并标记 DELIVERED
+        delivered_messages: list[IngestDispatchMessage] = []
+
+        async def _healthy_broker(msg: IngestDispatchMessage) -> str:
+            delivered_messages.append(msg)
+            return f"celery-task-{msg.run_uid}"
+
+        t_recover = t0 + timedelta(seconds=6)
+        recover_res = await dispatch_pending_ingest_outbox(
+            session_factory,
+            dispatch_fn=_healthy_broker,
+            lease_seconds=10,
+            clock=lambda: t_recover,
+        )
+        assert recover_res["claimed"] == 1
+        assert recover_res["dispatched"] == 1
+        assert len(delivered_messages) == 1
+        assert delivered_messages[0].run_uid == run_uid
+        assert delivered_messages[0].queue == QUEUE_P1_FASTTRACK
+
+        # 3. 模拟已确认消息在 Broker 中丢失（run 仍为 QUEUED 且滞留超过 stale_queued_seconds）-> 对账器补投
+        redispatched: list[IngestDispatchMessage] = []
+
+        async def _reconcile_dispatch(msg: IngestDispatchMessage) -> str:
+            redispatched.append(msg)
+            return f"reconcile-task-{msg.run_uid}"
+
+        t_stale = t0 + timedelta(seconds=120)
+        rec_res = await reconcile_ingest_runs(
+            session_factory,
+            dispatch_fn=_reconcile_dispatch,
+            stale_queued_seconds=60,
+            clock=lambda: t_stale,
+        )
+        assert doc_uid in rec_res["requeued_doc_uids"]
+        assert any(m.run_uid == run_uid and m.queue == QUEUE_P2_BULK for m in redispatched)
+
+    try:
+        asyncio.run(_run())
+    finally:
+        asyncio.run(engine.dispose())
+
+
+def test_pr06_ac02_duplicate_delivery_concurrent_workers_and_id_only_payload(
+    pr06_infra: tuple[BaseConfig, RustFSClient],
+) -> None:
+    """PR06-AC02: 验证 ID-only 消息契约拒绝正文/多余字段，且双并发 Worker 重复投递仅唯一合法认领。"""
+    cfg, storage = pr06_infra
+    engine, session_factory = _make_pg_session_factory(PG_TEST_DB)
+
+    # 1. ID-only 消息契约校验：仅允许 8 个受控字段，拒绝原件字节或文本字段
+    valid_msg = IngestDispatchMessage(
+        schema_version=INGEST_DISPATCH_SCHEMA_VERSION,
+        run_uid="run-1",
+        tenant_id="t1",
+        kb_id="kb1",
+        doc_uid="doc-1",
+        doc_version=1,
+        generation=1,
+        queue=QUEUE_P1_FASTTRACK,
+    )
+    payload = valid_msg.to_payload()
+    assert set(payload.keys()) == {
+        "schema_version",
+        "run_uid",
+        "tenant_id",
+        "kb_id",
+        "doc_uid",
+        "doc_version",
+        "generation",
+        "queue",
+    }
+    assert IngestDispatchMessage.from_payload(payload) == valid_msg
+    with pytest.raises(ValueError, match="禁止的扩展字段"):
+        IngestDispatchMessage.from_payload({**payload, "raw_bytes": b"secret"})
+    with pytest.raises(ValueError, match="禁止的扩展字段"):
+        IngestDispatchMessage.from_payload({**payload, "text": "forbidden body text"})
+
+    async def _run() -> None:
+        raw_bytes = b"# PR06 AC02\n\nConcurrent worker claim exclusion test.\n"
+        doc_uid, run_uid, _ = await _seed_raw_and_accept(
+            session_factory,
+            storage,
+            tenant_id="tenant-pr06-ac02",
+            kb_id="kb-ac02",
+            client_doc_id="doc-ac02-1",
+            title="ac02.md",
+            mime_type="text/markdown",
+            raw_bytes=raw_bytes,
+        )
+
+        # 2. 双并发 Worker 同时消费同一消息 -> 仅 1 个合法认领完成，重复消息安全退出为 skipped
+        res_a, res_b = await asyncio.gather(
+            run_ingest_worker_job(
+                session_factory,
+                tenant_id="tenant-pr06-ac02",
+                kb_id="kb-ac02",
+                doc_uid=doc_uid,
+                run_uid=run_uid,
+                worker_id="worker-ac02-a",
+                storage_client=storage,
+                settings=cfg,
+                stage_only=True,
+            ),
+            run_ingest_worker_job(
+                session_factory,
+                tenant_id="tenant-pr06-ac02",
+                kb_id="kb-ac02",
+                doc_uid=doc_uid,
+                run_uid=run_uid,
+                worker_id="worker-ac02-b",
+                storage_client=storage,
+                settings=cfg,
+                stage_only=True,
+            ),
+        )
+        statuses = sorted([res_a["status"], res_b["status"]])
+        assert statuses == ["skipped", "staged"]
+
+    try:
+        asyncio.run(_run())
+    finally:
+        asyncio.run(engine.dispose())
+
+
+def test_pr06_ac03_long_task_heartbeats_and_stages_manifest_after_wait_timeout(
+    pr06_infra: tuple[BaseConfig, RustFSClient],
+) -> None:
+    """PR06-AC03: 验证长任务超出观察等待窗口后继续后台心跳续租并生成可核验构建清单。"""
+    cfg, storage = pr06_infra
+    engine, session_factory = _make_pg_session_factory(PG_TEST_DB)
+
+    async def _run() -> None:
+        raw_bytes = b"# PR06 AC03\n\nLong running task with periodic heartbeats.\n"
+        doc_uid, run_uid, _ = await _seed_raw_and_accept(
+            session_factory,
+            storage,
+            tenant_id="tenant-pr06-ac03",
+            kb_id="kb-ac03",
+            client_doc_id="doc-ac03-1",
+            title="ac03.md",
+            mime_type="text/markdown",
+            raw_bytes=raw_bytes,
+        )
+
+        async def _slow_stage_hook(stage: str, _ctx: dict[str, Any]) -> None:
+            if stage == "parsing":
+                await asyncio.sleep(0.55)
+
+        worker_task = asyncio.create_task(
+            run_ingest_worker_job(
+                session_factory,
+                tenant_id="tenant-pr06-ac03",
+                kb_id="kb-ac03",
+                doc_uid=doc_uid,
+                run_uid=run_uid,
+                worker_id="worker-ac03",
+                heartbeat_interval_seconds=0.15,
+                storage_client=storage,
+                settings=cfg,
+                stage_only=True,
+                before_stage_hook=_slow_stage_hook,
+            ),
+        )
+
+        # 模拟客户端短等待超时（100ms < 550ms），观察方返回 202 + 原 run_uid，不中断 Worker
+        done, pending = await asyncio.wait({worker_task}, timeout=0.1)
+        assert not done
+        assert worker_task in pending
+
+        # Worker 继续心跳并最终生成构建清单
+        result = await worker_task
+        assert result["status"] == "staged"
+        assert result["run_uid"] == run_uid
+        assert result["heartbeat_count"] >= 3
+        assert result["manifest"]["build_uid"] == result["build_uid"]
+        assert result["docpack_object_key"]
+        assert result["build_uid"] in result["docpack_object_key"]
+
+        async with session_factory() as db:
+            build = (
+                await db.execute(
+                    select(KbDocBuild).where(KbDocBuild.build_uid == result["build_uid"]),
+                )
+            ).scalar_one()
+            assert build.build_status == BuildStatus.INDEXING.value
+            assert build.manifest_json["run_uid"] == run_uid
+            assert build.chunk_count == result["chunk_count"]
+
+    try:
+        asyncio.run(_run())
+    finally:
+        asyncio.run(engine.dispose())
+
+
+def test_pr06_ac04_worker_kill_reclaim_epoch_fencing_and_active_isolation(
+    pr06_infra: tuple[BaseConfig, RustFSClient],
+) -> None:
+    """PR06-AC04: 验证有效期内无误抢、到期回收递增 epoch 换 build_uid、旧持有者续租与落盘被拒绝。"""
+    _, storage = pr06_infra
+    engine, session_factory = _make_pg_session_factory(PG_TEST_DB)
+
+    async def _run() -> None:
+        t0 = normalize_clock_time(default_clock())
+        raw_bytes = b"# PR06 AC04\n\nEpoch fencing and stale worker rejection.\n"
+        doc_uid, run_uid, _ = await _seed_raw_and_accept(
+            session_factory,
+            storage,
+            tenant_id="tenant-pr06-ac04",
+            kb_id="kb-ac04",
+            client_doc_id="doc-ac04-1",
+            title="ac04.md",
+            mime_type="text/markdown",
+            raw_bytes=raw_bytes,
+            clock=lambda: t0,
+        )
+
+        # Worker 1 认领（epoch=1, build_uid_1, lease=30s）后模拟失联
+        async with session_factory() as db:
+            c1 = await claim_run(
+                db,
+                tenant_id="tenant-pr06-ac04",
+                kb_id="kb-ac04",
+                run_uid=run_uid,
+                worker_owner="worker-dead-1",
+                lease_ttl_seconds=30,
+                clock=lambda: t0,
+            )
+            assert c1.applied
+            assert c1.data is not None
+            build_uid_1 = c1.data.build_uid
+            assert c1.data.run_epoch == 1
+
+        # 租约有效期内（t0 + 15s）对账：绝不误抢
+        async def _noop_dispatch(msg: IngestDispatchMessage) -> str:
+            return f"task-{msg.run_uid}"
+
+        early_rec = await reconcile_ingest_runs(
+            session_factory,
+            dispatch_fn=_noop_dispatch,
+            clock=lambda: t0 + timedelta(seconds=15),
+        )
+        assert run_uid not in early_rec["reclaimed_run_uids"]
+
+        # 租约过期后（t0 + 35s）对账：回收 epoch=1、废弃 build_uid_1 并重新入队
+        t_expired = t0 + timedelta(seconds=35)
+        late_rec = await reconcile_ingest_runs(
+            session_factory,
+            dispatch_fn=_noop_dispatch,
+            retry_delay_seconds=0,
+            clock=lambda: t_expired,
+        )
+        assert run_uid in late_rec["reclaimed_run_uids"]
+
+        # Worker 2 重新认领：epoch=2 且分配全新 build_uid_2
+        async with session_factory() as db:
+            c2 = await claim_run(
+                db,
+                tenant_id="tenant-pr06-ac04",
+                kb_id="kb-ac04",
+                run_uid=run_uid,
+                worker_owner="worker-alive-2",
+                lease_ttl_seconds=60,
+                clock=lambda: t_expired + timedelta(seconds=1),
+            )
+            assert c2.applied
+            assert c2.data is not None
+            build_uid_2 = c2.data.build_uid
+            assert c2.data.run_epoch == 2
+            assert build_uid_2 != build_uid_1
+
+            # 旧 Worker 1 复活后尝试续租（epoch=1）被围栏拒绝
+            stale_renew = await renew_lease_and_progress(
+                db,
+                tenant_id="tenant-pr06-ac04",
+                kb_id="kb-ac04",
+                run_uid=run_uid,
+                worker_owner="worker-dead-1",
+                expected_epoch=1,
+                clock=lambda: t_expired + timedelta(seconds=2),
+            )
+            assert stale_renew.applied is False
+            assert stale_renew.conflict_kind == TransitionConflictKind.STALE_EPOCH_FENCED
+
+            # 旧 Worker 1 尝试落盘已废弃的 build_uid_1 被拒绝
+            stale_stage = await stage_build_artifacts_in_tx(
+                db,
+                tenant_id="tenant-pr06-ac04",
+                kb_id="kb-ac04",
+                doc_uid=doc_uid,
+                doc_version=1,
+                generation=1,
+                build_uid=build_uid_1,
+                run_uid=run_uid,
+                run_epoch=1,
+                docpack_object_key=f"aa/bb/{doc_uid}_v1_{build_uid_1}.zip",
+                manifest_json={"stale": True},
+                tree_json={},
+                total_tokens=0,
+                warnings_json=[],
+                chunk_payloads=[],
+                auto_commit=True,
+            )
+            assert stale_stage.applied is False
+            assert stale_stage.conflict_kind == TransitionConflictKind.STATE_CONFLICT
+
+            b1 = (await db.execute(select(KbDocBuild).where(KbDocBuild.build_uid == build_uid_1))).scalar_one()
+            assert b1.build_status == BuildStatus.DISCARDED.value
+
+    try:
+        asyncio.run(_run())
+    finally:
+        asyncio.run(engine.dispose())
+
+
+def test_pr06_ac05_transient_backoff_single_crash_count_poisoned_alert_and_manual_retry(
+    pr06_infra: tuple[BaseConfig, RustFSClient],
+) -> None:
+    """PR06-AC05: 验证主动临时故障退避不计崩溃、重复扫描单次计数、第 4 次崩溃 POISONED+告警与人工重试关联新 run。"""
+    cfg, storage = pr06_infra
+    engine, session_factory = _make_pg_session_factory(PG_TEST_DB)
+
+    async def _run() -> None:
+        t0 = normalize_clock_time(default_clock())
+        raw_bytes = b"# PR06 AC05\n\nTransient failure and poison pill audit.\n"
+        doc_uid, run_uid, _ = await _seed_raw_and_accept(
+            session_factory,
+            storage,
+            tenant_id="tenant-pr06-ac05",
+            kb_id="kb-ac05",
+            client_doc_id="doc-ac05-1",
+            title="ac05.md",
+            mime_type="text/markdown",
+            raw_bytes=raw_bytes,
+            clock=lambda: t0,
+        )
+
+        # 1. 主动上报临时故障 -> 转 RETRY_WAIT 且 crash_count 保持为 0
+        async def _transient_hook(stage: str, _ctx: dict[str, Any]) -> None:
+            if stage == "parsing":
+                raise TransientIngestError("MODEL_GATEWAY_429", "upstream rate limited", retry_delay_seconds=10)
+
+        t_res = await run_ingest_worker_job(
+            session_factory,
+            tenant_id="tenant-pr06-ac05",
+            kb_id="kb-ac05",
+            doc_uid=doc_uid,
+            run_uid=run_uid,
+            worker_id="worker-ac05-transient",
+            storage_client=storage,
+            settings=cfg,
+            before_stage_hook=_transient_hook,
+            clock=lambda: t0,
+        )
+        assert t_res["status"] == "retry_wait"
+
+        async with session_factory() as db:
+            run_after_transient = (await db.execute(select(KbIngestRun).where(KbIngestRun.run_uid == run_uid))).scalar_one()
+            assert run_after_transient.run_status == IngestRunStatus.RETRY_WAIT.value
+            assert run_after_transient.crash_count == 0
+
+            # 退避到期后重新入队
+            enq = await enqueue_due_retry(
+                db,
+                tenant_id="tenant-pr06-ac05",
+                kb_id="kb-ac05",
+                run_uid=run_uid,
+                clock=lambda: t0 + timedelta(seconds=15),
+            )
+            assert enq.applied is True
+
+        # 2. 连续 4 次失联崩溃（每次重复扫描仅计一次），第 4 次转 POISONED 并写告警审计
+        cur_t = t0 + timedelta(seconds=20)
+        for crash_no in range(1, 5):
+            async with session_factory() as db:
+                c = await claim_run(
+                    db,
+                    tenant_id="tenant-pr06-ac05",
+                    kb_id="kb-ac05",
+                    run_uid=run_uid,
+                    worker_owner=f"worker-crash-{crash_no}",
+                    lease_ttl_seconds=20,
+                    clock=lambda t=cur_t: t,
+                )
+                assert c.applied
+                assert c.data is not None
+                cur_t = cur_t + timedelta(seconds=25)
+
+                # 首次回收计数 +1
+                r1 = await reclaim_expired_attempt(
+                    db,
+                    tenant_id="tenant-pr06-ac05",
+                    kb_id="kb-ac05",
+                    run_uid=run_uid,
+                    expected_epoch=c.data.run_epoch,
+                    expected_build_uid=c.data.build_uid,
+                    retry_delay_seconds=5,
+                    clock=lambda t=cur_t: t,
+                )
+                assert r1.applied
+                assert r1.data is not None
+                assert r1.data.crash_count == crash_no
+
+                # 重复扫描同一过期尝试必须幂等拒绝，不得重复递增 crash_count
+                r2 = await reclaim_expired_attempt(
+                    db,
+                    tenant_id="tenant-pr06-ac05",
+                    kb_id="kb-ac05",
+                    run_uid=run_uid,
+                    expected_epoch=c.data.run_epoch,
+                    expected_build_uid=c.data.build_uid,
+                    retry_delay_seconds=5,
+                    clock=lambda t=cur_t: t,
+                )
+                assert r2.applied is False
+
+                if crash_no < 4:
+                    assert r1.data.next_status == IngestRunStatus.RETRY_WAIT.value
+                    cur_t = cur_t + timedelta(seconds=10)
+                    enq_retry = await enqueue_due_retry(
+                        db,
+                        tenant_id="tenant-pr06-ac05",
+                        kb_id="kb-ac05",
+                        run_uid=run_uid,
+                        clock=lambda t=cur_t: t,
+                    )
+                    assert enq_retry.applied is True
+                else:
+                    assert r1.data.next_status == IngestRunStatus.POISONED.value
+
+        # 验证 POISONED 告警审计记录存在
+        async with session_factory() as db:
+            audits = list(
+                (
+                    await db.execute(
+                        select(KbAuditLog).where(
+                            KbAuditLog.tenant_id == "tenant-pr06-ac05",
+                            KbAuditLog.resource_uid == run_uid,
+                            KbAuditLog.command == "reclaim_expired_attempt",
+                        ),
+                    )
+                )
+                .scalars()
+                .all(),
+            )
+            poison_audits = [a for a in audits if isinstance(a.after_state_json, dict) and a.after_state_json.get("alert") is True]
+            assert len(poison_audits) == 1
+            assert poison_audits[0].after_state_json["alert_code"] == "INGEST_RUN_POISONED"
+
+            # 3. 人工重试创建关联的新 run_uid（parent_run_uid 指向原 POISONED 任务）
+            manual_res = await create_manual_retry_run(
+                db,
+                tenant_id="tenant-pr06-ac05",
+                kb_id="kb-ac05",
+                parent_run_uid=run_uid,
+                actor="ops-admin",
+                reason="修复上游问题后人工重试",
+                clock=lambda: cur_t + timedelta(seconds=5),
+            )
+            assert manual_res.applied
+            assert manual_res.data is not None
+            assert manual_res.data.run_uid != run_uid
+            assert manual_res.data.parent_run_uid == run_uid
+            assert manual_res.data.run_status == IngestRunStatus.QUEUED.value
+
+    try:
+        asyncio.run(_run())
+    finally:
+        asyncio.run(engine.dispose())
+
+
+def test_pr06_ac06_markdown_and_native_chinese_pdf_checkpoints_and_reclaim_isolation(
+    pr06_infra: tuple[BaseConfig, RustFSClient],
+) -> None:
+    """PR06-AC06: 验证 Markdown 与原生中文 PDF 的出处/页码/块数、检查点破坏重算与重领 build_uid 隔离。"""
+    cfg, storage = pr06_infra
+    engine, session_factory = _make_pg_session_factory(PG_TEST_DB)
+
+    pdf_path = REPO_ROOT / "tests" / "fixtures" / "pr01_baseline" / "native_chinese.pdf"
+    assert pdf_path.is_file()
+    pdf_bytes = pdf_path.read_bytes()
+    md_bytes = (
+        "# ISO/IEC 27001-2022 信息安全管理体系要求\n\n## 8.2 信息安全风险评估\n\n组织应每十二个月执行一次全面风险评估，并引用 GB/T 35273-2020 第5.4条。\n"
+    ).encode()
+
+    async def _run() -> None:
+        # 1. 真实 Markdown + 原生中文 PDF 经 worker_runner 完整执行并落盘到真实 RustFS + PG16
+        md_doc_uid, md_run_uid, _ = await _seed_raw_and_accept(
+            session_factory,
+            storage,
+            tenant_id="tenant-pr06-ac06",
+            kb_id="kb-ac06",
+            client_doc_id="std-iso-27001-pr06",
+            title="ISO-27001.md",
+            mime_type="text/markdown",
+            raw_bytes=md_bytes,
+        )
+        pdf_doc_uid, pdf_run_uid, pdf_sha = await _seed_raw_and_accept(
+            session_factory,
+            storage,
+            tenant_id="tenant-pr06-ac06",
+            kb_id="kb-ac06",
+            client_doc_id="std-gbt-35273-pr06",
+            title="native_chinese.pdf",
+            mime_type="application/pdf",
+            raw_bytes=pdf_bytes,
+        )
+
+        md_res = await run_ingest_worker_job(
+            session_factory,
+            tenant_id="tenant-pr06-ac06",
+            kb_id="kb-ac06",
+            doc_uid=md_doc_uid,
+            run_uid=md_run_uid,
+            worker_id="worker-ac06-md",
+            storage_client=storage,
+            settings=cfg,
+            stage_only=False,
+        )
+        assert md_res["status"] == "completed"
+        assert md_res["chunk_count"] >= 1
+        assert md_res["build_uid"] in md_res["docpack_object_key"]
+
+        pdf_res = await run_ingest_worker_job(
+            session_factory,
+            tenant_id="tenant-pr06-ac06",
+            kb_id="kb-ac06",
+            doc_uid=pdf_doc_uid,
+            run_uid=pdf_run_uid,
+            worker_id="worker-ac06-pdf",
+            storage_client=storage,
+            settings=cfg,
+            window_budget=WindowBudgetConfig(max_window_pages=1),
+            stage_only=False,
+        )
+        assert pdf_res["status"] == "completed"
+        assert pdf_res["chunk_count"] >= 2
+        assert 1 in pdf_res["page_numbers"]
+        assert 2 in pdf_res["page_numbers"]
+
+        # 核验真实 RustFS 中的 Indexed ZIP64 DocPack（含 Zstd Codec 93 压缩）内容与出处
+        manifest_bytes = await DocPackRangeReader.read_entry(
+            storage,
+            storage.bucket_docpack,
+            pdf_res["docpack_object_key"],
+            "manifest.json",
+        )
+        chunks_bytes = await DocPackRangeReader.read_entry(
+            storage,
+            storage.bucket_docpack,
+            pdf_res["docpack_object_key"],
+            "chunks.json",
+        )
+        manifest = json.loads(manifest_bytes.decode("utf-8"))
+        chunks_json = json.loads(chunks_bytes.decode("utf-8"))
+        assert manifest["build_uid"] == pdf_res["build_uid"]
+        assert manifest["chunk_count"] == len(chunks_json)
+        assert any("个人信息" in str(c.get("raw_text", "")) for c in chunks_json)
+        assert all(isinstance(c.get("prov_boxes"), list) for c in chunks_json)
+
+        # 2. 检查点完整性校验：有效复用 vs 破坏一处检查点触发最早受影响窗口重算 vs 新 build_uid 隔离
+        build_a = generate_uuid7()
+        build_b = generate_uuid7()
+        binding_a = CheckpointBinding(
+            raw_sha256=pdf_sha,
+            release_code="default@1",
+            generation=1,
+            schema_version="unit_stream/v1",
+            build_uid=build_a,
+        )
+        store_a = BuildCheckpointStore(storage=storage, binding=binding_a, is_fenced=lambda: False)
+        await store_a.save_window_checkpoint(0, {"window_idx": 0, "emitted_pages": [1]})
+        await store_a.save_window_checkpoint(1, {"window_idx": 1, "emitted_pages": [1, 2]})
+
+        # 同一 build 重试：两个有效检查点均复用
+        reused = await store_a.load_latest_valid_checkpoint()
+        assert reused == {"window_idx": 1, "emitted_pages": [1, 2]}
+        assert store_a.reused_window_indices == [0, 1]
+        assert store_a.corrupted_window_indices == []
+
+        # 破坏 window_1 检查点内容 -> 仅复用 window_0 并标记从 window_1 重算
+        corrupt_key = build_isolated_checkpoint_key(build_a, 1)
+        await storage.put_object(storage.bucket_docpack, corrupt_key, b'{"corrupted": true}', content_type="application/json")
+        recomputed = await store_a.load_latest_valid_checkpoint()
+        assert recomputed == {"window_idx": 0, "emitted_pages": [1]}
+        assert store_a.reused_window_indices == [0]
+        assert store_a.corrupted_window_indices == [1]
+        assert store_a.recomputed_from_window == 1
+
+        # 重新认领获得新 build_b -> 与旧 build_a 检查点完全隔离
+        binding_b = CheckpointBinding(
+            raw_sha256=pdf_sha,
+            release_code="default@1",
+            generation=1,
+            schema_version="unit_stream/v1",
+            build_uid=build_b,
+        )
+        store_b = BuildCheckpointStore(storage=storage, binding=binding_b, is_fenced=lambda: False)
+        assert await store_b.load_latest_valid_checkpoint() is None
+
+    try:
+        asyncio.run(_run())
+    finally:
+        asyncio.run(engine.dispose())
+
+
+def test_pr06_ac07_cancel_mid_execution_bounded_window_and_bulk_qos(
+    pr06_infra: tuple[BaseConfig, RustFSClient],
+) -> None:
+    """PR06-AC07: 验证解析中途取消立即停止有效写入、窗口硬上限 <=32 页与批量限流保护。"""
+    cfg, storage = pr06_infra
+    engine, session_factory = _make_pg_session_factory(PG_TEST_DB)
+
+    async def _run() -> None:
+        raw_bytes = b"# PR06 AC07\n\nCancel mid execution and bounded windowing.\n"
+        doc_uid, run_uid, _ = await _seed_raw_and_accept(
+            session_factory,
+            storage,
+            tenant_id="tenant-pr06-ac07",
+            kb_id="kb-ac07",
+            client_doc_id="doc-ac07-1",
+            title="ac07.md",
+            mime_type="text/markdown",
+            raw_bytes=raw_bytes,
+        )
+
+        # 1. 在解析阶段触发协作取消 -> 停止有效写入，无 PUBLISHED 构建与生效指针
+        async def _cancel_midway(stage: str, _ctx: dict[str, Any]) -> None:
+            if stage == "parsing":
+                async with session_factory() as db:
+                    c_res = await cancel_or_supersede_run(
+                        db,
+                        tenant_id="tenant-pr06-ac07",
+                        kb_id="kb-ac07",
+                        run_uid=run_uid,
+                        target_status=IngestRunStatus.CANCELLED,
+                        actor="user-cancel",
+                        reason="中途取消测试",
+                    )
+                    assert c_res.applied is True
+
+        res = await run_ingest_worker_job(
+            session_factory,
+            tenant_id="tenant-pr06-ac07",
+            kb_id="kb-ac07",
+            doc_uid=doc_uid,
+            run_uid=run_uid,
+            worker_id="worker-ac07",
+            storage_client=storage,
+            settings=cfg,
+            window_budget=WindowBudgetConfig(max_window_pages=64),
+            before_stage_hook=_cancel_midway,
+        )
+        assert res["status"] in {"cancelled", "fenced"}
+
+        async with session_factory() as db:
+            ptr = (
+                await db.execute(
+                    select(KbActivePointer).where(
+                        KbActivePointer.tenant_id == "tenant-pr06-ac07",
+                        KbActivePointer.doc_uid == doc_uid,
+                    ),
+                )
+            ).scalar_one_or_none()
+            assert ptr is None
+            chunks = list(
+                (
+                    await db.execute(
+                        select(KbDocChunk).where(
+                            KbDocChunk.tenant_id == "tenant-pr06-ac07",
+                            KbDocChunk.doc_uid == doc_uid,
+                        ),
+                    )
+                )
+                .scalars()
+                .all(),
+            )
+            assert chunks == []
+
+        # 2. 批量 QoS 反压冷却期延后执行 p2_bulk，保护 P0/P1
+        doc_uid_2, run_uid_2, _ = await _seed_raw_and_accept(
+            session_factory,
+            storage,
+            tenant_id="tenant-pr06-ac07",
+            kb_id="kb-ac07",
+            client_doc_id="doc-ac07-bulk",
+            title="ac07-bulk.md",
+            mime_type="text/markdown",
+            raw_bytes=raw_bytes,
+        )
+        gov = QoSGovernor.from_settings(cfg, redis_client=None)
+        gov.aimd.record_throttle(status_code=429)
+        deferred = await run_ingest_worker_job(
+            session_factory,
+            tenant_id="tenant-pr06-ac07",
+            kb_id="kb-ac07",
+            doc_uid=doc_uid_2,
+            run_uid=run_uid_2,
+            qos_governor=gov,
+            is_bulk=True,
+            storage_client=storage,
+            settings=cfg,
+        )
+        assert deferred["status"] == "deferred_cooldown"
+
+        # 3. 校验超限窗口请求（64 页）被强制收紧至 <=32 页
+        ok_res = await run_ingest_worker_job(
+            session_factory,
+            tenant_id="tenant-pr06-ac07",
+            kb_id="kb-ac07",
+            doc_uid=doc_uid_2,
+            run_uid=run_uid_2,
+            storage_client=storage,
+            settings=cfg,
+            window_budget=WindowBudgetConfig(max_window_pages=64),
+            stage_only=True,
+        )
+        assert ok_res["status"] == "staged"
+        assert ok_res["manifest"]["max_window_pages"] == 32
+
+    try:
+        asyncio.run(_run())
+    finally:
+        asyncio.run(engine.dispose())
+
+
+def test_pr06_ac08_zero_legacy_non_build_uid_key_access_and_stale_write_isolation(
+    pr06_infra: tuple[BaseConfig, RustFSClient],
+) -> None:
+    """PR06-AC08: 验证归档/列存零访问无 build_uid 旧键，且过期尝试无法污染新构建对象。"""
+    cfg, storage = pr06_infra
+    engine, session_factory = _make_pg_session_factory(PG_TEST_DB)
+
+    async def _run() -> None:
+        raw_bytes = b"# PR06 AC08\n\nZero legacy key access verification.\n"
+        doc_uid, run_uid, _ = await _seed_raw_and_accept(
+            session_factory,
+            storage,
+            tenant_id="tenant-pr06-ac08",
+            kb_id="kb-ac08",
+            client_doc_id="doc-ac08-1",
+            title="ac08.md",
+            mime_type="text/markdown",
+            raw_bytes=raw_bytes,
+        )
+
+        accessed_docpack_or_parquet_keys: list[tuple[str, str, str]] = []
+        orig_put = storage.put_object
+        orig_get = storage.get_object
+
+        async def _spy_put(bucket: str, key: str, body: bytes, **kwargs: Any) -> dict[str, Any]:
+            if bucket in {storage.bucket_docpack, storage.bucket_parquet}:
+                accessed_docpack_or_parquet_keys.append(("put", bucket, key))
+            return await orig_put(bucket, key, body, **kwargs)
+
+        async def _spy_get(bucket: str, key: str, **kwargs: Any) -> bytes:
+            if bucket in {storage.bucket_docpack, storage.bucket_parquet}:
+                accessed_docpack_or_parquet_keys.append(("get", bucket, key))
+            return await orig_get(bucket, key, **kwargs)
+
+        storage.put_object = _spy_put  # type: ignore[method-assign]
+        storage.get_object = _spy_get  # type: ignore[method-assign]
+        try:
+            res = await run_ingest_worker_job(
+                session_factory,
+                tenant_id="tenant-pr06-ac08",
+                kb_id="kb-ac08",
+                doc_uid=doc_uid,
+                run_uid=run_uid,
+                worker_id="worker-ac08",
+                storage_client=storage,
+                settings=cfg,
+                stage_only=False,
+            )
+        finally:
+            storage.put_object = orig_put  # type: ignore[method-assign]
+            storage.get_object = orig_get  # type: ignore[method-assign]
+
+        assert res["status"] == "completed"
+        build_uid = res["build_uid"]
+        assert accessed_docpack_or_parquet_keys, "必须产生至少一次构建隔离的对象写入"
+        for op, bucket, key in accessed_docpack_or_parquet_keys:
+            assert build_uid in key, f"检测到无 build_uid 的旧存储键访问: op={op}, bucket={bucket}, key={key}"
+
+        async with session_factory() as db:
+            doc = (await db.execute(select(KbDocument).where(KbDocument.doc_uid == doc_uid))).scalar_one()
+            assert doc.active_version == 1
+            ptr = (
+                await db.execute(
+                    select(KbActivePointer).where(
+                        KbActivePointer.tenant_id == "tenant-pr06-ac08",
+                        KbActivePointer.doc_uid == doc_uid,
+                    ),
+                )
+            ).scalar_one()
+            assert ptr.active_build_uid == build_uid
+
+    try:
+        asyncio.run(_run())
+    finally:
+        asyncio.run(engine.dispose())

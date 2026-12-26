@@ -463,7 +463,6 @@ def test_ingest_tasks_worker_loop_beat_names_reconcile_redispatch_crash_and_p2_c
         monkeypatch.setattr(ingest_tasks, "dispatch_ingest_task", _spy_dispatch)
         reconcile_summary = await ingest_tasks.reconcile_stale_documents_async(
             stale_timeout_seconds=60,
-            poison_threshold=4,
         )
         assert reconcile_summary["requeued_doc_uids"] == [doc_requeue_uid]
         assert reconcile_summary["poisoned_doc_uids"] == [doc_poison_uid]
@@ -549,17 +548,21 @@ def test_ingest_tasks_worker_loop_beat_names_reconcile_redispatch_crash_and_p2_c
             )
             await db.commit()
 
-        async def _boom_execute(*args: Any, **kwargs: Any) -> Any:
+        from app.services.ingestion import worker_runner
+
+        async def _boom_hook(*args: Any, **kwargs: Any) -> Any:
             del args, kwargs
             raise RuntimeError("simulated worker segfault")
 
-        monkeypatch.setattr(ingest_tasks, "execute_claimed_ingest_run", _boom_execute)
         with pytest.raises(RuntimeError, match="simulated worker segfault"):
-            await ingest_tasks.execute_ingest_job(
-                "tenant-t3",
-                "kb-t3",
-                crash_doc_uid,
-                crash_run_uid,
+            await worker_runner.run_ingest_worker_job(
+                db_session.AsyncSessionLocal,
+                tenant_id="tenant-t3",
+                kb_id="kb-t3",
+                doc_uid=crash_doc_uid,
+                run_uid=crash_run_uid,
+                worker_id="worker-crash",
+                before_stage_hook=_boom_hook,
             )
 
         async with db_session.AsyncSessionLocal() as db:

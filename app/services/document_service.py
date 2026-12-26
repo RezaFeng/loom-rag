@@ -66,6 +66,7 @@ from app.integrations.storage import RustFSClient
 from app.integrations.vision_spi import VisionProviderRegistry
 from app.models.base import shanghai_now
 from app.models.document import (
+    KbActivePointer,
     KbDocBuild,
     KbDocChunk,
     KbDocTree,
@@ -95,6 +96,7 @@ from app.services.ingestion.transitions import (
     accept_submission,
     cancel_or_supersede_run,
     claim_run,
+    derive_document_ingest_status,
     renew_lease_and_progress,
 )
 from app.services.ingestion.upload_streaming import raw_write_lease_registry
@@ -2504,6 +2506,37 @@ async def get_document_detail(
         )
     ).scalar_one_or_none()
     cp = dict(latest_run.checkpoint_json or {}) if latest_run is not None else {}
+    resolved_active_build_uid = doc.active_build_uid
+    resolved_docpack_key = doc.docpack_object_key
+    if resolved_active_build_uid is None or resolved_docpack_key is None:
+        pointer = (
+            await db.execute(
+                select(KbActivePointer)
+                .where(
+                    KbActivePointer.tenant_id == tenant_id,
+                    KbActivePointer.kb_id == kb_id,
+                    KbActivePointer.doc_uid == doc_uid,
+                )
+                .order_by(KbActivePointer.generation.desc(), KbActivePointer.id.desc())
+                .limit(1),
+            )
+        ).scalar_one_or_none()
+        if pointer is not None:
+            resolved_active_build_uid = resolved_active_build_uid or pointer.active_build_uid
+            if resolved_docpack_key is None and pointer.active_build_uid:
+                build_row = (
+                    await db.execute(
+                        select(KbDocBuild.docpack_object_key).where(
+                            KbDocBuild.tenant_id == tenant_id,
+                            KbDocBuild.kb_id == kb_id,
+                            KbDocBuild.build_uid == pointer.active_build_uid,
+                        ),
+                    )
+                ).scalar_one_or_none()
+                resolved_docpack_key = build_row
+    resolved_ingest_status = (
+        derive_document_ingest_status(latest_run, active_version=int(doc.active_version or 0)) if latest_run is not None else doc.ingest_status
+    )
 
     return {
         "doc_uid": doc.doc_uid,
@@ -2517,14 +2550,14 @@ async def get_document_detail(
         "doc_sha256": doc.doc_sha256,
         "latest_version": int(doc.latest_version),
         "active_version": int(doc.active_version),
-        "active_build_uid": doc.active_build_uid,
+        "active_build_uid": resolved_active_build_uid,
         "lifecycle_status": doc.lifecycle_status,
         "effective_date": doc.effective_date.isoformat() if doc.effective_date is not None else None,
         "superseded_by_doc_uid": doc.superseded_by_doc_uid,
-        "ingest_status": doc.ingest_status,
+        "ingest_status": resolved_ingest_status,
         "processing_epoch": int(doc.processing_epoch),
         "crash_count": int(doc.crash_count),
-        "docpack_object_key": doc.docpack_object_key,
+        "docpack_object_key": resolved_docpack_key,
         "latest_run_uid": latest_run.run_uid if latest_run is not None else None,
         "pipeline_name": str(cp.get("pipeline_name")) if cp.get("pipeline_name") else None,
         "compiled_digest": str(cp.get("compiled_digest")) if cp.get("compiled_digest") else None,
@@ -2561,6 +2594,30 @@ async def get_document_raw_file(
             ),
         )
     ).one_or_none()
+    if active is None:
+        active = (
+            await db.execute(
+                select(KbDocument, KbDocBuild)
+                .join(
+                    KbActivePointer,
+                    (KbActivePointer.tenant_id == KbDocument.tenant_id)
+                    & (KbActivePointer.kb_id == KbDocument.kb_id)
+                    & (KbActivePointer.doc_uid == KbDocument.doc_uid),
+                )
+                .join(KbDocBuild, KbDocBuild.build_uid == KbActivePointer.active_build_uid)
+                .where(
+                    KbDocument.tenant_id == tenant_id,
+                    KbDocument.kb_id == kb_id,
+                    KbDocument.doc_uid == doc_uid,
+                    KbDocument.lifecycle_status == DocumentLifecycleStatus.ACTIVE.value,
+                    KbDocBuild.tenant_id == tenant_id,
+                    KbDocBuild.kb_id == kb_id,
+                    KbDocBuild.doc_uid == doc_uid,
+                )
+                .order_by(KbActivePointer.generation.desc(), KbActivePointer.id.desc())
+                .limit(1),
+            )
+        ).one_or_none()
     if active is None:
         raise CustomException(
             status_code=404,
@@ -2803,10 +2860,27 @@ async def list_document_chunks(
         )
 
     index_store = store or chunk_index_store
-    if doc.lifecycle_status == DocumentLifecycleStatus.DELETED.value or not doc.active_build_uid:
+    effective_build_uid = doc.active_build_uid
+    if effective_build_uid is None and doc.lifecycle_status != DocumentLifecycleStatus.DELETED.value:
+        pointer = (
+            await db.execute(
+                select(KbActivePointer)
+                .where(
+                    KbActivePointer.tenant_id == tenant_id,
+                    KbActivePointer.kb_id == kb_id,
+                    KbActivePointer.doc_uid == doc_uid,
+                )
+                .order_by(KbActivePointer.generation.desc(), KbActivePointer.id.desc())
+                .limit(1),
+            )
+        ).scalar_one_or_none()
+        if pointer is not None:
+            effective_build_uid = pointer.active_build_uid
+
+    if doc.lifecycle_status == DocumentLifecycleStatus.DELETED.value or not effective_build_uid:
         return query_result(records=[], now_page=page, total=0)
 
-    if not index_store.has_build(tenant_id, kb_id, doc_uid, doc.active_build_uid):
+    if not index_store.has_build(tenant_id, kb_id, doc_uid, effective_build_uid):
         chunk_rows = list(
             (
                 await db.execute(
@@ -2815,7 +2889,7 @@ async def list_document_chunks(
                         KbDocChunk.tenant_id == tenant_id,
                         KbDocChunk.kb_id == kb_id,
                         KbDocChunk.doc_uid == doc_uid,
-                        KbDocChunk.build_uid == doc.active_build_uid,
+                        KbDocChunk.build_uid == effective_build_uid,
                     )
                     .order_by(KbDocChunk.chunk_index.asc()),
                 )
@@ -2828,7 +2902,7 @@ async def list_document_chunks(
                 tenant_id,
                 kb_id,
                 doc_uid,
-                doc.active_build_uid,
+                effective_build_uid,
                 chunk_rows,
             )
 
@@ -2836,7 +2910,7 @@ async def list_document_chunks(
         tenant_id,
         kb_id,
         doc_uid,
-        build_uid=doc.active_build_uid,
+        build_uid=effective_build_uid,
     )
     offset, limit = page_size(page, size)
     sliced = [_serialize_chunk(chunk) for chunk in all_chunks[offset : offset + limit]]

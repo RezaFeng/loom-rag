@@ -304,7 +304,6 @@ LEGACY_PRE_REFACTOR_WRITE_ALLOWLIST: dict[str, frozenset[str]] = {
     ),
     "app/services/outbox_service.py": frozenset({"kb_outbox_events"}),
     "app/services/table_service.py": frozenset({"kb_tables_meta"}),
-    "app/tasks/ingest_tasks.py": frozenset({"kb_ingest_runs"}),
 }
 # 每项存量写表例外的计划退出节点（PR04–PR11），防止临时豁免永久滞留。
 LEGACY_PRE_REFACTOR_EXIT_PR: dict[str, str] = {
@@ -312,14 +311,12 @@ LEGACY_PRE_REFACTOR_EXIT_PR: dict[str, str] = {
     "app/services/ontology_service.py": "PR11",
     "app/services/outbox_service.py": "PR07",
     "app/services/table_service.py": "PR08",
-    "app/tasks/ingest_tasks.py": "PR06",
 }
 # 存量外层编排服务仅允许保留事务提交（零直接写表），已随 PR03 拆解清零。
 LEGACY_PRE_REFACTOR_SESSION_COMMIT_ALLOWLIST: dict[str, str] = {}
 # 存量扁平文件中通过实例属性跨表修改的过渡上限（随 PR06/PR07 拆解同步退出）。
 LEGACY_PRE_REFACTOR_ATTR_TABLE_ALLOWLIST: dict[str, frozenset[str]] = {
     "app/services/outbox_service.py": frozenset({"kb_documents"}),
-    "app/tasks/ingest_tasks.py": frozenset({"kb_documents"}),
 }
 # 存量扁平文件中不透明 .values(**payload) 过渡上限（新增领域服务与其余文件一律零容忍）。
 LEGACY_PRE_REFACTOR_OPAQUE_VALUES_ALLOWLIST: frozenset[str] = frozenset(
@@ -376,14 +373,6 @@ LEGACY_PRE_REFACTOR_PROTECTED_COLUMN_ALLOWLIST: dict[str, frozenset[tuple[str, s
             ("kb_outbox_events", "done_mask"),
             ("kb_outbox_events", "locked_until"),
             ("kb_outbox_events", "retry_count"),
-        },
-    ),
-    "app/tasks/ingest_tasks.py": frozenset(
-        {
-            ("kb_documents", "heartbeat_time"),
-            ("kb_documents", "ingest_status"),
-            ("kb_ingest_runs", "current_stage"),
-            ("kb_ingest_runs", "run_status"),
         },
     ),
 }

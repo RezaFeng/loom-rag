@@ -21,7 +21,7 @@ from app.integrations.model_gateway import ModelGatewayClient
 from app.integrations.opensearch import OpenSearchGateway
 from app.integrations.storage import RustFSClient
 from app.models.base import shanghai_now
-from app.models.document import KbDocChunk, KbDocument
+from app.models.document import KbActivePointer, KbDocChunk, KbDocument
 from app.models.lineage import KbDocReference
 from app.ontology.applicability import ClauseApplicabilityRule
 from app.pipelines.compiler import compile_pipeline
@@ -96,14 +96,40 @@ def _matches_tag_filters(chunk_facets: list[str], tag_filters: list[str]) -> boo
     return True
 
 
+async def _load_active_build_pointer_map(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    doc_uids: set[str] | None = None,
+) -> dict[str, str]:
+    """从权威 kb_active_pointers 表读取文档最新代际的生效 build_uid 映射（纯只读）。"""
+    stmt = select(KbActivePointer.doc_uid, KbActivePointer.active_build_uid).where(
+        KbActivePointer.tenant_id == tenant_id,
+        KbActivePointer.kb_id == kb_id,
+    )
+    if doc_uids is not None:
+        if not doc_uids:
+            return {}
+        stmt = stmt.where(KbActivePointer.doc_uid.in_(doc_uids))
+    stmt = stmt.order_by(KbActivePointer.generation.desc(), KbActivePointer.id.desc())
+    pointer_map: dict[str, str] = {}
+    for row_doc_uid, row_build_uid in (await db.execute(stmt)).all():
+        if row_doc_uid not in pointer_map and row_build_uid:
+            pointer_map[str(row_doc_uid)] = str(row_build_uid)
+    return pointer_map
+
+
 def _is_doc_visible(
     doc: KbDocument,
     *,
     include_abolished: bool,
     today: date,
+    resolved_build_uid: str | None = None,
 ) -> bool:
     """校验文档在当前检索模式下是否满足生效构建、生命周期状态与生效日期约束。"""
-    if doc.active_version <= 0 or doc.active_build_uid is None:
+    effective_build = resolved_build_uid if resolved_build_uid is not None else doc.active_build_uid
+    if doc.active_version <= 0 or effective_build is None:
         return False
 
     allowed_statuses = {DocumentLifecycleStatus.ACTIVE.value}
@@ -115,12 +141,16 @@ def _is_doc_visible(
     return not (not include_abolished and doc.effective_date is not None and doc.effective_date > today)
 
 
-def _doc_to_visibility_snapshot(doc: KbDocument) -> DocVisibilitySnapshot:
+def _doc_to_visibility_snapshot(
+    doc: KbDocument,
+    *,
+    resolved_build_uid: str | None = None,
+) -> DocVisibilitySnapshot:
     """将 ORM 文档记录转换为只读可见性快照。"""
     return DocVisibilitySnapshot(
         doc_uid=doc.doc_uid,
         active_version=int(doc.active_version),
-        active_build_uid=doc.active_build_uid,
+        active_build_uid=resolved_build_uid if resolved_build_uid is not None else doc.active_build_uid,
         lifecycle_status=doc.lifecycle_status,
         std_series_key=doc.std_series_key,
         std_year=doc.std_year,
@@ -150,7 +180,6 @@ async def _query_visible_documents(
                     KbDocument.tenant_id == tenant_id,
                     KbDocument.kb_id == kb_id,
                     KbDocument.active_version > 0,
-                    KbDocument.active_build_uid.is_not(None),
                     KbDocument.lifecycle_status.in_(allowed_statuses),
                 )
                 .order_by(KbDocument.doc_uid.asc()),
@@ -159,7 +188,22 @@ async def _query_visible_documents(
         .scalars()
         .all(),
     )
-    return [doc for doc in rows if _is_doc_visible(doc, include_abolished=include_abolished, today=today)]
+    pointer_map = await _load_active_build_pointer_map(
+        db,
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        doc_uids={doc.doc_uid for doc in rows if doc.active_build_uid is None},
+    )
+    return [
+        doc
+        for doc in rows
+        if _is_doc_visible(
+            doc,
+            include_abolished=include_abolished,
+            today=today,
+            resolved_build_uid=doc.active_build_uid or pointer_map.get(doc.doc_uid),
+        )
+    ]
 
 
 async def _load_build_dense_vectors(
@@ -207,11 +251,17 @@ async def _ensure_active_builds_hydrated(
         )
     )
 
+    pointer_map = await _load_active_build_pointer_map(
+        db,
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        doc_uids={doc.doc_uid for doc in docs if doc.active_build_uid is None},
+    )
     missing_pairs: list[tuple[str, str]] = []
     missing_dense_pairs: list[tuple[str, str]] = []
     clean_embed_model = embedding_model.strip()
     for doc in docs:
-        build_uid = doc.active_build_uid
+        build_uid = doc.active_build_uid or pointer_map.get(doc.doc_uid)
         if build_uid is None:
             continue
         if not index_store.has_build(tenant_id, kb_id, doc.doc_uid, build_uid):
@@ -294,6 +344,12 @@ async def _apply_pg_visibility_gate(
         .all(),
     )
     doc_map = {doc.doc_uid: doc for doc in docs}
+    pointer_map = await _load_active_build_pointer_map(
+        db,
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        doc_uids={doc.doc_uid for doc in docs if doc.active_build_uid is None},
+    )
 
     verified_hits: list[RecallHit] = []
     verified_snapshots: dict[str, DocVisibilitySnapshot] = {}
@@ -301,14 +357,20 @@ async def _apply_pg_visibility_gate(
         doc = doc_map.get(hit.chunk.doc_uid)
         if doc is None:
             continue
-        if doc.active_version != hit.chunk.doc_version or doc.active_build_uid != hit.chunk.build_uid:
+        effective_build_uid = doc.active_build_uid or pointer_map.get(doc.doc_uid)
+        if doc.active_version != hit.chunk.doc_version or effective_build_uid != hit.chunk.build_uid:
             continue
-        if not _is_doc_visible(doc, include_abolished=include_abolished, today=resolved_today):
+        if not _is_doc_visible(
+            doc,
+            include_abolished=include_abolished,
+            today=resolved_today,
+            resolved_build_uid=effective_build_uid,
+        ):
             continue
         if not _matches_tag_filters(hit.chunk.tag_facets, tag_filters):
             continue
         verified_hits.append(hit)
-        verified_snapshots[doc.doc_uid] = _doc_to_visibility_snapshot(doc)
+        verified_snapshots[doc.doc_uid] = _doc_to_visibility_snapshot(doc, resolved_build_uid=effective_build_uid)
 
     return (verified_hits, verified_snapshots)
 
@@ -989,8 +1051,16 @@ async def execute_retrieval(
             include_abolished=include_abolished,
             today=today,
         )
+        visible_pointer_map = await _load_active_build_pointer_map(
+            db,
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            doc_uids={doc.doc_uid for doc in visible_docs if doc.active_build_uid is None},
+        )
         allowed_build_uids: tuple[str, ...] = tuple(
-            sorted({doc.active_build_uid for doc in visible_docs if doc.active_build_uid}),
+            sorted(
+                {eff_build for doc in visible_docs if (eff_build := (doc.active_build_uid or visible_pointer_map.get(doc.doc_uid)))},
+            ),
         )
 
         explicit_embedding_model = str(getattr(cfg, "MODEL_EMBEDDING_NAME", "") or "").strip()

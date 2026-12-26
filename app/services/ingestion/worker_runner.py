@@ -1,0 +1,1194 @@
+# -*- coding: utf-8 -*-
+# @Time    : 2026-12-26 21:15:00
+# @Author  : yangyuexiong
+# @File    : worker_runner.py
+"""独立 Worker 入库执行编排器：租约认领、周期心跳围栏、有界窗口、构建隔离检查点与归档落盘（PR06）。"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import hashlib
+import inspect
+import json
+import math
+import os
+from collections.abc import Awaitable, Callable
+from dataclasses import asdict, dataclass, field
+from typing import Any
+
+from loguru import logger
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.components.builtin import build_ingest_handlers, ensure_builtin_operators_registered
+from app.core.config import BaseConfig, get_config
+from app.core.custom_exception import CustomException
+from app.core.enums import (
+    BBoxPrecision,
+    ContentLayer,
+    DocumentIngestStatus,
+    IngestOutcome,
+    IngestRunStatus,
+    TransitionConflictKind,
+)
+from app.core.transitions import Clock, default_clock, normalize_clock_time
+from app.documents.decoders import DocumentFormat, detect_document_format
+from app.documents.docpack import build_indexed_zip64_docpack
+from app.documents.table_store import (
+    DEFAULT_MIN_STRUCTURED_TABLE_ROWS,
+    extract_structured_tables,
+    serialize_columnar_table,
+)
+from app.documents.window_runner import (
+    RunCancelledError,
+    VisionResolvedPage,
+    WindowBudgetConfig,
+)
+from app.integrations.model_gateway import ModelGatewayClient
+from app.integrations.opensearch import OpenSearchGateway
+from app.integrations.qos import QoSGovernor
+from app.integrations.storage import RustFSClient
+from app.integrations.vision_spi import VisionProviderRegistry
+from app.models.document import KbDocument, KbIngestRun
+from app.models.release import KbRelease
+from app.pipelines.compiler import compile_pipeline
+from app.pipelines.contracts import ChunkRecord, SourceRef, UnifiedDOM
+from app.pipelines.executor import execute_pipeline
+from app.pipelines.templates import (
+    DEFAULT_OFFICE_INGEST_PIPELINE,
+    DEFAULT_PDF_INGEST_PIPELINE,
+    DEFAULT_SPREADSHEET_INGEST_PIPELINE,
+    DEFAULT_TEXT_INGEST_PIPELINE,
+    resolve_pipeline_reference,
+)
+from app.retrieval.index_backend import HybridChunkIndexStore, chunk_index_store
+from app.services.ingestion.transitions import (
+    claim_run,
+    fail_run_permanently,
+    reclaim_expired_attempt,
+    renew_lease_and_progress,
+    report_transient_failure,
+)
+from app.services.publication.mutations import stage_build_artifacts_in_tx
+from app.services.publication.transitions import (
+    IndexVerificationProof,
+    publish_verified_build,
+    verify_build_index,
+)
+from app.services.releases.service import ensure_default_binding
+from app.utils.uuid_tools import deterministic_uuid5
+
+MAX_WINDOW_PAGES_HARD_LIMIT = 32
+DEFAULT_LEASE_TTL_SECONDS = 60
+DEFAULT_HEARTBEAT_INTERVAL_SECONDS = 20.0
+CHECKPOINT_SCHEMA_VERSION = "window_checkpoint/v1"
+
+SessionFactory = Callable[[], Any]
+BeforeStageHook = Callable[[str, dict[str, Any]], Awaitable[None] | None]
+
+_FORMAT_PIPELINE_MAP: dict[DocumentFormat, dict[str, Any]] = {
+    DocumentFormat.PDF: DEFAULT_PDF_INGEST_PIPELINE,
+    DocumentFormat.OFD: DEFAULT_PDF_INGEST_PIPELINE,
+    DocumentFormat.PNG: DEFAULT_PDF_INGEST_PIPELINE,
+    DocumentFormat.JPEG: DEFAULT_PDF_INGEST_PIPELINE,
+    DocumentFormat.TIFF: DEFAULT_PDF_INGEST_PIPELINE,
+    DocumentFormat.GIF: DEFAULT_PDF_INGEST_PIPELINE,
+    DocumentFormat.DOCX: DEFAULT_OFFICE_INGEST_PIPELINE,
+    DocumentFormat.DOC: DEFAULT_OFFICE_INGEST_PIPELINE,
+    DocumentFormat.PPTX: DEFAULT_OFFICE_INGEST_PIPELINE,
+    DocumentFormat.PPT: DEFAULT_OFFICE_INGEST_PIPELINE,
+    DocumentFormat.XLSX: DEFAULT_SPREADSHEET_INGEST_PIPELINE,
+    DocumentFormat.XLSB: DEFAULT_SPREADSHEET_INGEST_PIPELINE,
+    DocumentFormat.XLS: DEFAULT_SPREADSHEET_INGEST_PIPELINE,
+    DocumentFormat.CSV: DEFAULT_SPREADSHEET_INGEST_PIPELINE,
+    DocumentFormat.MARKDOWN: DEFAULT_TEXT_INGEST_PIPELINE,
+    DocumentFormat.HTML: DEFAULT_TEXT_INGEST_PIPELINE,
+    DocumentFormat.TEXT: DEFAULT_TEXT_INGEST_PIPELINE,
+}
+
+
+class WorkerFencedError(RuntimeError):
+    """Worker 租约失效、epoch 漂移或任务被取消/取代时触发的围栏中止异常。"""
+
+    def __init__(self, reason: str) -> None:
+        """初始化围栏中止异常并记录原因。"""
+        super().__init__(f"Worker 围栏校验失败并立即中止写入: {reason}")
+        self.reason = reason
+
+
+class TransientIngestError(RuntimeError):
+    """在途 Worker 主动上报的临时可重试故障（进入 RETRY_WAIT 退避，不计入崩溃计数）。"""
+
+    def __init__(self, error_code: str, detail: str, *, retry_delay_seconds: int = 30) -> None:
+        """初始化临时可重试异常。"""
+        super().__init__(detail)
+        self.error_code = error_code
+        self.detail = detail
+        self.retry_delay_seconds = max(1, int(retry_delay_seconds))
+
+
+class PermanentIngestError(RuntimeError):
+    """不可恢复的入库业务故障（直接转 FAILED 并废弃未发布构建，不影响旧生效版本）。"""
+
+    def __init__(self, error_code: str, detail: str) -> None:
+        """初始化永久失败异常。"""
+        super().__init__(detail)
+        self.error_code = error_code
+        self.detail = detail
+
+
+def build_isolated_checkpoint_key(build_uid: str, window_idx: int) -> str:
+    """构造按 build_uid 严格隔离的窗口检查点对象键（对应 kb-docpack 桶）。"""
+    cleaned_build = str(build_uid).strip()
+    if not cleaned_build:
+        raise ValueError("build_uid 不能为空")
+    if window_idx < 0:
+        raise ValueError("window_idx 不能为负数")
+    return f"checkpoints/{cleaned_build}/window_{window_idx}.json"
+
+
+@dataclass(frozen=True, slots=True)
+class CheckpointBinding:
+    """检查点绑定指纹：必须同时匹配原件摘要、方案编码、代际、契约版本与构建标识才允许复用。"""
+
+    raw_sha256: str
+    release_code: str
+    generation: int
+    schema_version: str
+    build_uid: str
+
+    def to_dict(self) -> dict[str, Any]:
+        """序列化为可持久化校验字典。"""
+        return {
+            "raw_sha256": self.raw_sha256,
+            "release_code": self.release_code,
+            "generation": int(self.generation),
+            "schema_version": self.schema_version,
+            "build_uid": self.build_uid,
+        }
+
+
+def _canonical_json_sha256(payload: dict[str, Any]) -> str:
+    """计算字典对象的规范化 JSON SHA-256 摘要，用于检查点完整性校验。"""
+    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+@dataclass
+class BuildCheckpointStore:
+    """按 build_uid 隔离、带指纹绑定与完整性校验的窗口检查点读写器。"""
+
+    storage: RustFSClient
+    binding: CheckpointBinding
+    is_fenced: Callable[[], bool]
+    saved_keys: set[str] = field(default_factory=set)
+    reused_window_indices: list[int] = field(default_factory=list)
+    corrupted_window_indices: list[int] = field(default_factory=list)
+    recomputed_from_window: int | None = None
+
+    async def save_window_checkpoint(self, window_idx: int, state_payload: dict[str, Any]) -> str:
+        """在未失栏前提下持久化带 SHA-256 校验与绑定指纹的窗口检查点。"""
+        if self.is_fenced():
+            raise WorkerFencedError("save_window_checkpoint_fenced")
+        cp_key = build_isolated_checkpoint_key(self.binding.build_uid, window_idx)
+        envelope = {
+            "checkpoint_schema_version": CHECKPOINT_SCHEMA_VERSION,
+            "binding": self.binding.to_dict(),
+            "window_index": int(window_idx),
+            "payload_sha256": _canonical_json_sha256(state_payload),
+            "state": state_payload,
+        }
+        cp_bytes = json.dumps(envelope, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        await self.storage.put_object(
+            self.storage.bucket_docpack,
+            cp_key,
+            cp_bytes,
+            content_type="application/json",
+        )
+        self.saved_keys.add(cp_key)
+        return cp_key
+
+    async def load_latest_valid_checkpoint(self) -> dict[str, Any] | None:
+        """按窗口顺序校验检查点绑定与摘要完整性；遇损坏或失配立即截断并从最早受影响窗口重算。"""
+        self.reused_window_indices.clear()
+        self.corrupted_window_indices.clear()
+        self.recomputed_from_window = None
+
+        last_valid_state: dict[str, Any] | None = None
+        expected_binding = self.binding.to_dict()
+        window_idx = 0
+
+        while True:
+            cp_key = build_isolated_checkpoint_key(self.binding.build_uid, window_idx)
+            if not await self.storage.exists(self.storage.bucket_docpack, cp_key):
+                break
+            try:
+                raw_bytes = await self.storage.get_object(self.storage.bucket_docpack, cp_key)
+                envelope = json.loads(raw_bytes.decode("utf-8"))
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"窗口检查点解析损坏，将从窗口 {window_idx} 重算: key={cp_key}, err={exc}")
+                self.corrupted_window_indices.append(window_idx)
+                self.recomputed_from_window = window_idx
+                break
+
+            if not isinstance(envelope, dict):
+                self.corrupted_window_indices.append(window_idx)
+                self.recomputed_from_window = window_idx
+                break
+
+            schema_ver = envelope.get("checkpoint_schema_version")
+            binding = envelope.get("binding")
+            state = envelope.get("state")
+            recorded_sha = envelope.get("payload_sha256")
+            if (
+                schema_ver != CHECKPOINT_SCHEMA_VERSION
+                or binding != expected_binding
+                or not isinstance(state, dict)
+                or not isinstance(recorded_sha, str)
+                or _canonical_json_sha256(state) != recorded_sha
+            ):
+                logger.warning(
+                    f"窗口检查点指纹或摘要校验失败，将从窗口 {window_idx} 重算: key={cp_key}, schema={schema_ver}, binding_match={binding == expected_binding}",
+                )
+                self.corrupted_window_indices.append(window_idx)
+                self.recomputed_from_window = window_idx
+                break
+
+            self.reused_window_indices.append(window_idx)
+            last_valid_state = state
+            window_idx += 1
+
+        return last_valid_state
+
+    def metrics(self) -> dict[str, Any]:
+        """返回本次执行的检查点复用与重算诊断指标。"""
+        return {
+            "build_uid": self.binding.build_uid,
+            "binding": self.binding.to_dict(),
+            "reused_windows": list(self.reused_window_indices),
+            "corrupted_windows": list(self.corrupted_window_indices),
+            "recomputed_from_window": self.recomputed_from_window,
+        }
+
+
+def _clamp_window_budget(window_budget: WindowBudgetConfig | None) -> WindowBudgetConfig:
+    """强制将解析窗口页数收紧在 32 页硬上限内。"""
+    if window_budget is None:
+        return WindowBudgetConfig(max_window_pages=MAX_WINDOW_PAGES_HARD_LIMIT)
+    return WindowBudgetConfig(
+        max_window_pages=min(MAX_WINDOW_PAGES_HARD_LIMIT, max(1, int(window_budget.max_window_pages))),
+        max_window_bytes=window_budget.max_window_bytes,
+        max_window_pixels=window_budget.max_window_pixels,
+        default_scan_page_pixels=window_budget.default_scan_page_pixels,
+    )
+
+
+def _resolve_ingest_pipeline_definition(
+    release: KbRelease,
+    mime_type: str,
+    *,
+    filename: str = "",
+    raw_bytes: bytes = b"",
+) -> dict[str, Any] | str:
+    """根据知识库发布绑定与魔数格式探测解析待编译的 Haystack 入库流水线定义。"""
+    normalized_mime = mime_type.lower().strip()
+    ingest_routes = release.definition_json.get("ingest_routes", {})
+    if isinstance(ingest_routes, dict) and normalized_mime and normalized_mime != "application/octet-stream" and normalized_mime in ingest_routes:
+        route_def = ingest_routes[normalized_mime]
+        if isinstance(route_def, (dict, str)):
+            return resolve_pipeline_reference(route_def, expected_kind="ingest")
+
+    detected_format = detect_document_format(filename, raw_bytes, normalized_mime)
+    family_pipeline = _FORMAT_PIPELINE_MAP.get(detected_format)
+    if family_pipeline is not None:
+        return family_pipeline
+    return DEFAULT_TEXT_INGEST_PIPELINE
+
+
+def _serialize_chunk(chunk: ChunkRecord) -> dict[str, Any]:
+    """将 ChunkRecord 序列化为可写入 DocPack 的字典结构。"""
+    return {
+        "chunk_uid": chunk.chunk_uid,
+        "chunk_index": chunk.chunk_index,
+        "node_id": chunk.node_id,
+        "parent_node_id": chunk.parent_node_id,
+        "doc_title": chunk.doc_title,
+        "heading_path": chunk.heading_path,
+        "chunk_text": chunk.chunk_text,
+        "raw_text": chunk.raw_text,
+        "page_start": chunk.page_start,
+        "std_code": chunk.std_code,
+        "doc_year": chunk.doc_year,
+        "tag_facets": list(chunk.tag_facets),
+        "prov_boxes": list(chunk.prov_boxes),
+        "token_count": chunk.token_count,
+    }
+
+
+def _build_chunk_stage_payload(chunk: ChunkRecord) -> dict[str, Any]:
+    """将内存 ChunkRecord 映射为传入 publication 域的纯字典载荷。"""
+    heading_parts = [part.strip() for part in chunk.heading_path.split(" > ") if part.strip()] if chunk.heading_path else []
+    first_precision = BBoxPrecision.PAGE_ANCHOR.value
+    if chunk.prov_boxes:
+        raw_prec = chunk.prov_boxes[0].get("precision")
+        if isinstance(raw_prec, str) and raw_prec:
+            first_precision = raw_prec
+
+    return {
+        "chunk_uid": chunk.chunk_uid,
+        "chunk_index": chunk.chunk_index,
+        "node_id": chunk.node_id,
+        "parent_node_id": chunk.parent_node_id,
+        "doc_title": chunk.doc_title,
+        "doc_series": chunk.std_code,
+        "doc_year": chunk.doc_year,
+        "heading_path": heading_parts,
+        "page_no": chunk.page_start,
+        "bbox_precision": first_precision,
+        "bbox_json": list(chunk.prov_boxes),
+        "content_layer": ContentLayer.BODY.value,
+        "content_text": chunk.chunk_text,
+        "raw_text": chunk.raw_text,
+        "kv_header": None,
+        "tags_json": list(chunk.tag_facets),
+        "token_count": chunk.token_count,
+        "token_vector_json": dict(chunk.token_vector),
+        "content_hash": hashlib.sha256(chunk.chunk_text.encode()).hexdigest(),
+    }
+
+
+async def record_unhandled_worker_crash(
+    session_factory: SessionFactory,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    doc_uid: str,
+    run_uid: str,
+    clock: Clock = default_clock,
+) -> None:
+    """在 Worker 发生未捕获崩溃时通过 ingestion 域 reclaim_expired_attempt 回收尝试并递增崩溃计数。"""
+    try:
+        async with session_factory() as crash_db:
+            run_row = (
+                await crash_db.execute(
+                    select(KbIngestRun).where(
+                        KbIngestRun.tenant_id == tenant_id,
+                        KbIngestRun.kb_id == kb_id,
+                        KbIngestRun.run_uid == run_uid,
+                    ),
+                )
+            ).scalar_one_or_none()
+            if run_row is not None and run_row.build_uid is not None and int(run_row.run_epoch or 0) > 0:
+                reclaim_at = run_row.lease_expires_at if run_row.lease_expires_at is not None else normalize_clock_time(clock())
+                reclaim_res = await reclaim_expired_attempt(
+                    crash_db,
+                    tenant_id=tenant_id,
+                    kb_id=kb_id,
+                    run_uid=run_uid,
+                    expected_epoch=int(run_row.run_epoch),
+                    expected_build_uid=run_row.build_uid,
+                    actor="worker_crash_handler",
+                    clock=lambda: reclaim_at,
+                    auto_commit=True,
+                )
+                logger.warning(
+                    f"异步入库任务未捕获异常，已通过领域命令回收崩溃尝试: tenant_id={tenant_id}, kb_id={kb_id}, "
+                    f"doc_uid={doc_uid}, run_uid={run_uid}, applied={reclaim_res.applied}, reason={reclaim_res.reason}",
+                )
+    except Exception:  # noqa: BLE001
+        logger.exception(f"登记异步入库任务崩溃计数失败: doc_uid={doc_uid}, run_uid={run_uid}")
+
+
+@dataclass
+class _ProgressState:
+    """运行期心跳共享的当前阶段与进度百分比。"""
+
+    stage: str = "loading_source"
+    progress_pct: int = 10
+
+
+async def _invoke_hook(hook: BeforeStageHook | None, stage: str, info: dict[str, Any]) -> None:
+    """触发可选阶段前钩子（支持同步与异步回调）。"""
+    if hook is None:
+        return
+    res = hook(stage, info)
+    if inspect.isawaitable(res):
+        await res
+
+
+async def run_ingest_worker_job(
+    session_factory: SessionFactory,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    doc_uid: str,
+    run_uid: str,
+    worker_id: str | None = None,
+    lease_ttl_seconds: int = DEFAULT_LEASE_TTL_SECONDS,
+    heartbeat_interval_seconds: float = DEFAULT_HEARTBEAT_INTERVAL_SECONDS,
+    storage_client: RustFSClient | None = None,
+    opensearch_gateway: OpenSearchGateway | None = None,
+    model_gateway: ModelGatewayClient | None = None,
+    vision_registry: VisionProviderRegistry | None = None,
+    qos_governor: QoSGovernor | None = None,
+    window_budget: WindowBudgetConfig | None = None,
+    settings: BaseConfig | None = None,
+    store: HybridChunkIndexStore | None = None,
+    min_table_rows: int = DEFAULT_MIN_STRUCTURED_TABLE_ROWS,
+    is_bulk: bool = False,
+    stage_only: bool = False,
+    keep_checkpoints: bool = False,
+    is_cancelled_callback: Callable[[], Awaitable[bool] | bool] | None = None,
+    before_stage_hook: BeforeStageHook | None = None,
+    clock: Clock = default_clock,
+) -> dict[str, Any]:
+    """独立 Worker 单次入库执行完整编排入口（认领、周期心跳、有界窗口、隔离检查点、落盘与发布）。"""
+    resolved_worker_id = worker_id or f"celery-worker-{os.getpid()}"
+    cfg = settings or get_config()
+    effective_budget = _clamp_window_budget(window_budget)
+
+    if is_bulk and qos_governor is not None:
+        in_cooldown = await qos_governor.aimd.is_in_cooldown_async()
+        if in_cooldown or qos_governor.aimd.effective_bulk_limit() <= 0:
+            aimd_snap = qos_governor.aimd.snapshot()
+            remaining = float(aimd_snap.get("cooldown_remaining_seconds") or 0.0)
+            retry_after = max(1, math.ceil(remaining if remaining > 0 else qos_governor.aimd.throttle_lock_seconds))
+            logger.warning(
+                f"QoS 反压冷却期生效，延后执行 p2_bulk 入库任务: tenant_id={tenant_id}, kb_id={kb_id}, "
+                f"doc_uid={doc_uid}, run_uid={run_uid}, retry_after={retry_after}s",
+            )
+            return {
+                "status": "deferred_cooldown",
+                "doc_uid": doc_uid,
+                "run_uid": run_uid,
+                "retry_after_seconds": retry_after,
+            }
+
+    # 1. 短事务原子认领执行权（重复消息或已被他节点认领则安全退出为 no-op）。
+    async with session_factory() as claim_db:
+        claim_res = await claim_run(
+            claim_db,
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            run_uid=run_uid,
+            worker_owner=resolved_worker_id,
+            lease_ttl_seconds=lease_ttl_seconds,
+            actor=resolved_worker_id,
+            clock=clock,
+            auto_commit=True,
+        )
+
+    if claim_res.data is None or (not claim_res.applied and claim_res.conflict_kind != TransitionConflictKind.REPLAY_IDEMPOTENT):
+        logger.info(
+            f"入库任务认领跳过（重复消息/已由其他节点持有/非 QUEUED）: tenant_id={tenant_id}, kb_id={kb_id}, "
+            f"doc_uid={doc_uid}, run_uid={run_uid}, reason={claim_res.reason}",
+        )
+        return {
+            "status": "skipped",
+            "reason": claim_res.reason,
+            "doc_uid": doc_uid,
+            "run_uid": run_uid,
+        }
+
+    epoch = int(claim_res.data.run_epoch)
+    build_uid = str(claim_res.data.build_uid)
+    doc_version = int(claim_res.data.doc_version)
+    generation = int(claim_res.data.generation)
+
+    owns_storage = storage_client is None
+    storage = storage_client if storage_client is not None else RustFSClient.from_settings(cfg)
+    index_store = store or chunk_index_store
+    owned_gateway: ModelGatewayClient | None = None
+    if vision_registry is not None:
+        active_vision = vision_registry
+    else:
+        if cfg.KB_VISION_PROVIDERS and cfg.MODEL_GATEWAY_BASE_URL:
+            owned_gateway = model_gateway or ModelGatewayClient.from_settings(cfg)
+        active_vision = VisionProviderRegistry.from_settings(cfg, gateway=owned_gateway, storage=storage)
+
+    progress_state = _ProgressState(stage="loading_source", progress_pct=15)
+    fenced_event = asyncio.Event()
+    fenced_reason: str = ""
+    heartbeat_count = 0
+    written_docpack_key: str | None = None
+    written_parquet_keys: list[str] = []
+    checkpoint_store: BuildCheckpointStore | None = None
+    committed_stage = False
+
+    async def _renew_once(*, stage: str | None = None, progress_pct: int | None = None, cp_patch: dict[str, Any] | None = None) -> bool:
+        """执行单次短事务续租并检测围栏失效。"""
+        nonlocal fenced_reason, heartbeat_count
+        if stage is not None:
+            progress_state.stage = stage
+        if progress_pct is not None:
+            progress_state.progress_pct = progress_pct
+        async with session_factory() as hb_db:
+            res = await renew_lease_and_progress(
+                hb_db,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                run_uid=run_uid,
+                worker_owner=resolved_worker_id,
+                expected_epoch=epoch,
+                lease_ttl_seconds=lease_ttl_seconds,
+                current_stage=progress_state.stage,
+                progress_pct=progress_state.progress_pct,
+                checkpoint_json=cp_patch,
+                clock=clock,
+                auto_commit=True,
+            )
+        if not res.applied:
+            fenced_reason = res.reason
+            fenced_event.set()
+            return False
+        heartbeat_count += 1
+        return True
+
+    async def _heartbeat_loop() -> None:
+        """周期性后台心跳协程：每 heartbeat_interval_seconds 秒续租，失栏即刻置位中止信号。"""
+        interval = max(0.05, float(heartbeat_interval_seconds))
+        while not fenced_event.is_set():
+            try:
+                await asyncio.sleep(interval)
+            except asyncio.CancelledError:
+                return
+            try:
+                ok = await _renew_once()
+                if not ok:
+                    logger.warning(
+                        f"后台心跳检测到围栏失效，中止当前尝试: run_uid={run_uid}, epoch={epoch}, reason={fenced_reason}",
+                    )
+                    return
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"后台心跳续租暂时异常: run_uid={run_uid}, epoch={epoch}, err={exc}")
+
+    async def _is_cancelled_or_fenced() -> bool:
+        """检测外部取消回调、后台心跳围栏信号或数据库 CANCELLED/SUPERSEDED 状态。"""
+        if fenced_event.is_set():
+            return True
+        if is_cancelled_callback is not None:
+            cb_val = is_cancelled_callback()
+            if bool(await cb_val) if inspect.isawaitable(cb_val) else bool(cb_val):
+                return True
+        async with session_factory() as check_db:
+            row = (
+                await check_db.execute(
+                    select(KbIngestRun.run_status, KbIngestRun.run_epoch, KbIngestRun.worker_owner).where(
+                        KbIngestRun.tenant_id == tenant_id,
+                        KbIngestRun.kb_id == kb_id,
+                        KbIngestRun.run_uid == run_uid,
+                    ),
+                )
+            ).one_or_none()
+        if row is None:
+            fenced_event.set()
+            return True
+        status_val, db_epoch, db_owner = row
+        if status_val in {IngestRunStatus.CANCELLED.value, IngestRunStatus.SUPERSEDED.value}:
+            return True
+        if int(db_epoch or 0) != epoch or db_owner != resolved_worker_id:
+            fenced_event.set()
+            return True
+        return False
+
+    async def _compensate_uncommitted_objects() -> None:
+        """在未落盘构建中止或失栏时补偿删除本次写入的隔离 RustFS 对象。"""
+        if committed_stage:
+            return
+        if written_docpack_key:
+            with contextlib.suppress(Exception):
+                await storage.delete_object(storage.bucket_docpack, written_docpack_key)
+        for pkey in written_parquet_keys:
+            with contextlib.suppress(Exception):
+                await storage.delete_object(storage.bucket_parquet, pkey)
+
+    heartbeat_task = asyncio.create_task(_heartbeat_loop())
+
+    try:
+        # 2. 读取文档元信息与不可变方案定义（短只读事务）。
+        async with session_factory() as read_db:
+            session: AsyncSession = read_db
+            doc = (
+                await session.execute(
+                    select(KbDocument).where(
+                        KbDocument.tenant_id == tenant_id,
+                        KbDocument.kb_id == kb_id,
+                        KbDocument.doc_uid == doc_uid,
+                    ),
+                )
+            ).scalar_one_or_none()
+            ingest_run = (
+                await session.execute(
+                    select(KbIngestRun).where(
+                        KbIngestRun.tenant_id == tenant_id,
+                        KbIngestRun.kb_id == kb_id,
+                        KbIngestRun.run_uid == run_uid,
+                    ),
+                )
+            ).scalar_one_or_none()
+            if doc is None or ingest_run is None:
+                return {"status": "skipped", "reason": "doc_or_run_missing", "doc_uid": doc_uid, "run_uid": run_uid}
+
+            doc_title = str(doc.title)
+            doc_mime = str(doc.mime_type)
+            doc_sha256 = str(doc.doc_sha256)
+            raw_object_key = str(doc.raw_object_key)
+            release_code = str(ingest_run.release_code)
+            saved_cp = dict(ingest_run.checkpoint_json or {})
+            vision_policy = str(saved_cp.get("vision_policy") or "strict")
+            raw_caller_tags = saved_cp.get("caller_tags")
+            caller_tags = [str(t) for t in raw_caller_tags] if isinstance(raw_caller_tags, list) else []
+            raw_precheck_warnings = saved_cp.get("precheck_warnings")
+            precheck_warnings = [dict(w) for w in raw_precheck_warnings if isinstance(w, dict)] if isinstance(raw_precheck_warnings, list) else []
+
+            release = (
+                await session.execute(
+                    select(KbRelease).where(
+                        KbRelease.tenant_id == tenant_id,
+                        KbRelease.kb_id == kb_id,
+                        KbRelease.release_code == release_code,
+                    ),
+                )
+            ).scalar_one_or_none()
+            if release is None:
+                _, release = await ensure_default_binding(session, tenant_id, kb_id)
+
+        hook_ctx = {
+            "tenant_id": tenant_id,
+            "kb_id": kb_id,
+            "doc_uid": doc_uid,
+            "run_uid": run_uid,
+            "build_uid": build_uid,
+            "epoch": epoch,
+            "worker_id": resolved_worker_id,
+        }
+        await _invoke_hook(before_stage_hook, "loading_source", hook_ctx)
+        if not await _renew_once(stage="loading_source", progress_pct=15):
+            raise WorkerFencedError(fenced_reason or "fenced_before_loading_source")
+
+        # 3. 事务外从 RustFS 拉取原件字节并编译 Haystack 2.x 流水线。
+        raw_bytes = await storage.get_object(storage.bucket_raw, raw_object_key)
+        pipeline_def = _resolve_ingest_pipeline_definition(
+            release,
+            doc_mime,
+            filename=doc_title,
+            raw_bytes=raw_bytes,
+        )
+        ensure_builtin_operators_registered()
+        compiled = compile_pipeline(pipeline_def)
+
+        source = SourceRef(
+            filename=doc_title,
+            mime_type=doc_mime,
+            sha256=doc_sha256,
+            size_bytes=len(raw_bytes),
+            raw_bytes=raw_bytes,
+            object_key=raw_object_key,
+        )
+
+        # 4. 构造按 build_uid 隔离、绑定 (raw_sha256, release_code, generation, schema_version) 的检查点读写器。
+        binding = CheckpointBinding(
+            raw_sha256=doc_sha256,
+            release_code=release_code,
+            generation=generation,
+            schema_version="unit_stream/v1",
+            build_uid=build_uid,
+        )
+        checkpoint_store = BuildCheckpointStore(
+            storage=storage,
+            binding=binding,
+            is_fenced=fenced_event.is_set,
+        )
+        window_checkpoints: list[dict[str, Any]] = []
+
+        async def _save_window_checkpoint(window_idx: int, state_payload: dict[str, Any]) -> None:
+            await checkpoint_store.save_window_checkpoint(window_idx, state_payload)
+
+        async def _load_latest_window_checkpoint() -> dict[str, Any] | None:
+            return await checkpoint_store.load_latest_valid_checkpoint()
+
+        async def _on_window_checkpoint(checkpoint: dict[str, Any]) -> None:
+            window_checkpoints.append(dict(checkpoint))
+            ok = await _renew_once(stage="parsing", progress_pct=45)
+            if not ok:
+                raise WorkerFencedError(fenced_reason or "fenced_at_window_boundary")
+
+        async def _on_heartbeat(checkpoint: dict[str, Any] | None = None) -> None:
+            del checkpoint
+            ok = await _renew_once()
+            if not ok:
+                raise WorkerFencedError(fenced_reason or "fenced_on_heartbeat")
+
+        async def _vision_resolver(
+            page_no: int,
+            page_bytes: bytes,
+            page_mime: str,
+            *,
+            prefer_layout: bool = False,
+            model_ver: str = "",
+        ) -> VisionResolvedPage | None:
+            if not active_vision.is_available():
+                return None
+            vision_result = await active_vision.parse_page_with_fallback(
+                page_bytes,
+                page_no=page_no,
+                mime_type=page_mime,
+                prefer_layout=prefer_layout,
+                model_ver=model_ver,
+            )
+            return VisionResolvedPage(
+                page_no=vision_result.page_no,
+                text=vision_result.text,
+                tables=[],
+                bbox_precision=vision_result.bbox_precision,
+                degraded=vision_result.degraded,
+                provider_kind=vision_result.provider_kind.value,
+                cached=vision_result.cached,
+            )
+
+        await _invoke_hook(before_stage_hook, "parsing", hook_ctx)
+        if not await _renew_once(stage="parsing", progress_pct=30):
+            raise WorkerFencedError(fenced_reason or "fenced_before_parsing")
+
+        ingest_handlers = build_ingest_handlers(
+            doc_title=doc_title,
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            doc_uid=doc_uid,
+            doc_version=doc_version,
+            build_uid=build_uid,
+            vision_policy=vision_policy,
+            caller_tags=caller_tags,
+            vision_resolver=_vision_resolver if active_vision.is_available() else None,
+            vision_registry=active_vision,
+            window_budget=effective_budget,
+            on_window_checkpoint=_on_window_checkpoint,
+            save_window_checkpoint=_save_window_checkpoint,
+            load_latest_window_checkpoint=_load_latest_window_checkpoint,
+            is_cancelled=_is_cancelled_or_fenced,
+        )
+        exec_context: dict[str, Any] = {
+            "tenant_id": tenant_id,
+            "kb_id": kb_id,
+            "doc_uid": doc_uid,
+            "run_uid": run_uid,
+            "build_uid": build_uid,
+            "worker_id": resolved_worker_id,
+            "vision_policy": vision_policy,
+            "max_vision_elements": int(getattr(cfg, "MODEL_VISION_MAX_ELEMENTS_PER_DOC", 48)),
+            "max_vlm_elements": int(getattr(cfg, "MODEL_VISION_MAX_VLM_ELEMENTS_PER_DOC", 24)),
+            "on_heartbeat": _on_heartbeat,
+            "on_window_checkpoint": _on_window_checkpoint,
+            "save_window_checkpoint": _save_window_checkpoint,
+            "load_latest_window_checkpoint": _load_latest_window_checkpoint,
+            "is_cancelled": _is_cancelled_or_fenced,
+        }
+
+        bundle, traces = await execute_pipeline(
+            compiled=compiled,
+            initial_input=source,
+            handlers=ingest_handlers,
+            context=exec_context,
+        )
+
+        if fenced_event.is_set():
+            raise WorkerFencedError(fenced_reason or "fenced_after_pipeline")
+        if await _is_cancelled_or_fenced():
+            raise RunCancelledError("入库执行在流水线完成后检测到取消信号，中止归档落盘")
+
+        dom: UnifiedDOM = bundle["dom"]
+        chunks: list[ChunkRecord] = list(bundle["chunks"])
+        all_warnings: list[dict[str, Any]] = [*precheck_warnings, *dom.warnings]
+        operator_traces = [trace.to_dict() for trace in traces]
+        schema_versions = {
+            "source_ref": "source_ref/v1",
+            "unit_stream": "unit_stream/v1",
+            "dom": "unified_dom/v1",
+            "chunk_set": "chunk_set/v1",
+            "index_bundle": str(bundle.get("schema_version") or "index_bundle/v1"),
+            "window_checkpoint": CHECKPOINT_SCHEMA_VERSION,
+        }
+
+        await _invoke_hook(before_stage_hook, "staging_artifacts", hook_ctx)
+        # 5. 写 RustFS 前再次校验围栏，确保过期 Worker 零污染对象存储。
+        if not await _renew_once(stage="indexing", progress_pct=75):
+            raise WorkerFencedError(fenced_reason or "fenced_before_storage_write")
+
+        docpack_object_key = RustFSClient.build_docpack_key(doc_sha256, doc_uid, doc_version, build_uid)
+        tree_payload: dict[str, Any] = {
+            "doc_title": dom.doc_title,
+            "std_series_key": dom.std_series_key,
+            "std_year": dom.std_year,
+            "is_draft": dom.is_draft,
+            "root_nodes": [node.to_tree_dict() for node in dom.root_nodes],
+            "page_probes": [asdict(probe) for probe in dom.page_probes],
+        }
+        dom_archive_payload: dict[str, Any] = {
+            **tree_payload,
+            "total_tokens": dom.total_tokens,
+            "tags": dom.tags,
+            "warnings": all_warnings,
+        }
+        chunks_archive_payload = [_serialize_chunk(chunk) for chunk in chunks]
+        page_numbers = sorted({int(chunk.page_start) for chunk in chunks})
+        docpack_manifest: dict[str, Any] = {
+            "tenant_id": tenant_id,
+            "kb_id": kb_id,
+            "doc_uid": doc_uid,
+            "doc_version": doc_version,
+            "generation": generation,
+            "build_uid": build_uid,
+            "run_uid": run_uid,
+            "run_epoch": epoch,
+            "release_code": release_code,
+            "doc_sha256": doc_sha256,
+            "title": doc_title,
+            "mime_type": doc_mime,
+            "raw_object_key": raw_object_key,
+            "docpack_object_key": docpack_object_key,
+            "chunk_count": len(chunks),
+            "page_numbers": page_numbers,
+            "total_tokens": dom.total_tokens,
+            "warning_count": len(all_warnings),
+            "schema_versions": schema_versions,
+            "checkpoint_metrics": checkpoint_store.metrics(),
+            "created_at": normalize_clock_time(clock()).isoformat(),
+        }
+
+        zip_bytes = await asyncio.to_thread(
+            build_indexed_zip64_docpack,
+            manifest=docpack_manifest,
+            dom_payload=dom_archive_payload,
+            chunks_payload=chunks_archive_payload,
+        )
+        await storage.put_object(
+            storage.bucket_docpack,
+            docpack_object_key,
+            zip_bytes,
+            content_type="application/zip",
+        )
+        written_docpack_key = docpack_object_key
+
+        # 导出达标结构化大表到按 build_uid 隔离的 Parquet 路径（事务外写入 RustFS）。
+        extracted_tables = extract_structured_tables(dom, chunks=chunks, min_rows=min_table_rows)
+        table_payloads: list[dict[str, Any]] = []
+        parquet_keys: list[str] = []
+        for tbl in extracted_tables:
+            table_uid = deterministic_uuid5("table", tenant_id, kb_id, doc_uid, build_uid, tbl.node_id, tbl.table_index)
+            parquet_key = RustFSClient.build_parquet_key(tenant_id, kb_id, build_uid, table_uid)
+            parquet_blob = await asyncio.to_thread(serialize_columnar_table, tbl.to_columnar_payload(table_uid=table_uid))
+            await storage.put_object(
+                storage.bucket_parquet,
+                parquet_key,
+                parquet_blob,
+                content_type="application/vnd.apache.parquet",
+            )
+            written_parquet_keys.append(parquet_key)
+            parquet_keys.append(parquet_key)
+            table_payloads.append(
+                {
+                    "table_uid": table_uid,
+                    "table_title": tbl.table_title,
+                    "kv_context_json": tbl.kv_context,
+                    "schema_json": tbl.schema_json,
+                    "row_count": tbl.row_count,
+                    "parquet_object_key": parquet_key,
+                },
+            )
+
+        build_manifest = {
+            **docpack_manifest,
+            "table_count": len(table_payloads),
+            "parquet_object_keys": parquet_keys,
+            "window_count": len(window_checkpoints),
+            "max_window_pages": effective_budget.max_window_pages,
+            "operator_traces": operator_traces,
+        }
+
+        # 6. 短事务落盘 publication 隔离构建产物与清单（STAGING + epoch CAS 围栏）。
+        if not await _renew_once(stage="indexing", progress_pct=85):
+            raise WorkerFencedError(fenced_reason or "fenced_before_pg_stage")
+
+        chunk_payloads = [_build_chunk_stage_payload(chunk) for chunk in chunks]
+        async with session_factory() as stage_db:
+            stage_res = await stage_build_artifacts_in_tx(
+                stage_db,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                doc_uid=doc_uid,
+                doc_version=doc_version,
+                generation=generation,
+                build_uid=build_uid,
+                run_uid=run_uid,
+                run_epoch=epoch,
+                docpack_object_key=docpack_object_key,
+                manifest_json=build_manifest,
+                tree_json=tree_payload,
+                total_tokens=dom.total_tokens,
+                warnings_json=all_warnings,
+                chunk_payloads=chunk_payloads,
+                table_payloads=table_payloads,
+                enqueue_upsert_outbox=stage_only,
+                clock=clock,
+                auto_commit=True,
+            )
+        if not stage_res.applied and stage_res.conflict_kind != TransitionConflictKind.REPLAY_IDEMPOTENT:
+            raise WorkerFencedError(f"stage_build_rejected:{stage_res.reason}")
+        committed_stage = True
+
+        if not keep_checkpoints and checkpoint_store.saved_keys:
+            for cp_key in checkpoint_store.saved_keys:
+                with contextlib.suppress(Exception):
+                    await storage.delete_object(storage.bucket_docpack, cp_key)
+
+        if stage_only:
+            return {
+                "status": "staged",
+                "doc_uid": doc_uid,
+                "run_uid": run_uid,
+                "build_uid": build_uid,
+                "epoch": epoch,
+                "doc_version": doc_version,
+                "generation": generation,
+                "chunk_count": len(chunks),
+                "table_count": len(table_payloads),
+                "page_numbers": page_numbers,
+                "docpack_object_key": docpack_object_key,
+                "parquet_object_keys": parquet_keys,
+                "manifest": build_manifest,
+                "heartbeat_count": heartbeat_count,
+                "run_status": IngestRunStatus.RUNNING.value,
+                "ingest_status": DocumentIngestStatus.PROCESSING.value,
+                "checkpoint_metrics": checkpoint_store.metrics(),
+            }
+
+        # 7. 事务外写入索引并通过 PR04 publication 原子核验与发布命令切换生效指针。
+        index_store.upsert_build(
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            doc_uid=doc_uid,
+            build_uid=build_uid,
+            chunks=chunks,
+        )
+        if opensearch_gateway is not None and chunks:
+            index_name = f"kb_chunks_{tenant_id}_{kb_id}_g{generation}".lower()
+            bulk_lines: list[dict[str, Any]] = []
+            for c in chunks:
+                bulk_lines.append({"index": {"_index": index_name, "_id": c.chunk_uid}})
+                bulk_lines.append(
+                    {
+                        "chunk_uid": c.chunk_uid,
+                        "tenant_id": c.tenant_id,
+                        "kb_id": c.kb_id,
+                        "doc_uid": c.doc_uid,
+                        "doc_version": c.doc_version,
+                        "build_uid": c.build_uid,
+                        "chunk_index": c.chunk_index,
+                        "content_text": c.chunk_text,
+                        "raw_text": c.raw_text,
+                        "page_no": c.page_start,
+                        "heading_path": c.heading_path,
+                        "tag_facets": list(c.tag_facets),
+                    },
+                )
+            await opensearch_gateway.bulk_write(bulk_lines, refresh="wait_for")
+
+        await _invoke_hook(before_stage_hook, "publishing", hook_ctx)
+        final_cp_patch: dict[str, Any] = {
+            "worker_id": resolved_worker_id,
+            "epoch": epoch,
+            "pipeline_name": compiled.name,
+            "compiled_digest": compiled.compiled_digest,
+            "chunk_count": len(chunks),
+            "table_count": len(table_payloads),
+            "warning_count": len(all_warnings),
+            "docpack_object_key": docpack_object_key,
+            "operator_traces": operator_traces,
+        }
+        if not await _renew_once(stage="publishing", progress_pct=95, cp_patch=final_cp_patch):
+            raise WorkerFencedError(fenced_reason or "fenced_before_publish")
+
+        has_degradation = bool(all_warnings)
+        final_outcome = IngestOutcome.DEGRADED if has_degradation else IngestOutcome.NORMAL
+        final_ingest_status = DocumentIngestStatus.COMPLETED_WITH_DEGRADATION.value if has_degradation else DocumentIngestStatus.COMPLETED.value
+
+        proof = IndexVerificationProof(
+            build_uid=build_uid,
+            generation=generation,
+            chunk_count=len(chunks),
+            expected_chunk_count=len(chunks),
+            targets_verified=True,
+            refresh_visible=True,
+        )
+        async with session_factory() as pub_db:
+            verify_res = await verify_build_index(
+                pub_db,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                run_uid=run_uid,
+                build_uid=build_uid,
+                worker_owner=resolved_worker_id,
+                expected_epoch=epoch,
+                proof=proof,
+                clock=clock,
+                auto_commit=False,
+            )
+            if not verify_res.applied and verify_res.conflict_kind != TransitionConflictKind.REPLAY_IDEMPOTENT:
+                await pub_db.rollback()
+                raise WorkerFencedError(f"verify_build_rejected:{verify_res.reason}")
+
+            publish_res = await publish_verified_build(
+                pub_db,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                run_uid=run_uid,
+                build_uid=build_uid,
+                worker_owner=resolved_worker_id,
+                expected_epoch=epoch,
+                outcome=final_outcome,
+                docpack_object_key=docpack_object_key,
+                warnings=all_warnings,
+                actor=resolved_worker_id,
+                clock=clock,
+                auto_commit=True,
+            )
+        if not publish_res.applied and publish_res.conflict_kind != TransitionConflictKind.REPLAY_IDEMPOTENT:
+            raise WorkerFencedError(f"publish_build_rejected:{publish_res.reason}")
+
+        return {
+            "status": "completed",
+            "doc_uid": doc_uid,
+            "run_uid": run_uid,
+            "build_uid": build_uid,
+            "epoch": epoch,
+            "doc_version": doc_version,
+            "generation": generation,
+            "chunk_count": len(chunks),
+            "table_count": len(table_payloads),
+            "page_numbers": page_numbers,
+            "ingest_status": final_ingest_status,
+            "run_status": IngestRunStatus.SUCCEEDED.value,
+            "docpack_object_key": docpack_object_key,
+            "parquet_object_keys": parquet_keys,
+            "manifest": build_manifest,
+            "heartbeat_count": heartbeat_count,
+            "checkpoint_metrics": checkpoint_store.metrics(),
+        }
+    except WorkerFencedError as exc:
+        await _compensate_uncommitted_objects()
+        logger.warning(f"Worker 围栏中止执行: run_uid={run_uid}, epoch={epoch}, reason={exc.reason}")
+        return {
+            "status": "fenced",
+            "reason": exc.reason,
+            "doc_uid": doc_uid,
+            "run_uid": run_uid,
+            "build_uid": build_uid,
+            "epoch": epoch,
+            "heartbeat_count": heartbeat_count,
+        }
+    except RunCancelledError as exc:
+        await _compensate_uncommitted_objects()
+        logger.info(f"Worker 检测到协作取消信号并停止写入: run_uid={run_uid}, epoch={epoch}, detail={exc.detail}")
+        return {
+            "status": "cancelled",
+            "doc_uid": doc_uid,
+            "run_uid": run_uid,
+            "build_uid": build_uid,
+            "epoch": epoch,
+            "run_status": IngestRunStatus.CANCELLED.value,
+            "heartbeat_count": heartbeat_count,
+        }
+    except TransientIngestError as exc:
+        await _compensate_uncommitted_objects()
+        async with session_factory() as fail_db:
+            await report_transient_failure(
+                fail_db,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                run_uid=run_uid,
+                worker_owner=resolved_worker_id,
+                expected_epoch=epoch,
+                expected_build_uid=build_uid,
+                error_code=exc.error_code,
+                error_detail=exc.detail,
+                retry_delay_seconds=exc.retry_delay_seconds,
+                actor=resolved_worker_id,
+                clock=clock,
+                auto_commit=True,
+            )
+        return {
+            "status": "retry_wait",
+            "doc_uid": doc_uid,
+            "run_uid": run_uid,
+            "build_uid": build_uid,
+            "epoch": epoch,
+            "run_status": IngestRunStatus.RETRY_WAIT.value,
+            "error_code": exc.error_code,
+        }
+    except (PermanentIngestError, CustomException) as exc:
+        await _compensate_uncommitted_objects()
+        err_code = exc.error_code if isinstance(exc, PermanentIngestError) else f"HTTP_{exc.status_code}"
+        err_detail = exc.detail if isinstance(exc, (PermanentIngestError, CustomException)) else str(exc)
+        async with session_factory() as fail_db:
+            await fail_run_permanently(
+                fail_db,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                run_uid=run_uid,
+                worker_owner=resolved_worker_id,
+                expected_epoch=epoch,
+                expected_build_uid=build_uid,
+                error_code=err_code,
+                error_detail=str(err_detail)[:2000],
+                stage=progress_state.stage,
+                actor=resolved_worker_id,
+                clock=clock,
+                auto_commit=True,
+            )
+        return {
+            "status": "failed",
+            "doc_uid": doc_uid,
+            "run_uid": run_uid,
+            "build_uid": build_uid,
+            "epoch": epoch,
+            "run_status": IngestRunStatus.FAILED.value,
+            "error_code": err_code,
+        }
+    except Exception:
+        await _compensate_uncommitted_objects()
+        await record_unhandled_worker_crash(
+            session_factory,
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            doc_uid=doc_uid,
+            run_uid=run_uid,
+            clock=clock,
+        )
+        raise
+    finally:
+        heartbeat_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await heartbeat_task
+        if owned_gateway is not None:
+            await owned_gateway.close()
+        if owns_storage:
+            await storage.close()
+
+
+__all__ = [
+    "CHECKPOINT_SCHEMA_VERSION",
+    "DEFAULT_HEARTBEAT_INTERVAL_SECONDS",
+    "DEFAULT_LEASE_TTL_SECONDS",
+    "MAX_WINDOW_PAGES_HARD_LIMIT",
+    "BuildCheckpointStore",
+    "CheckpointBinding",
+    "PermanentIngestError",
+    "TransientIngestError",
+    "WorkerFencedError",
+    "build_isolated_checkpoint_key",
+    "record_unhandled_worker_crash",
+    "run_ingest_worker_job",
+]

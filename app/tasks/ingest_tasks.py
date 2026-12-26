@@ -2,23 +2,19 @@
 # @Time    : 2026-12-24 17:25:00
 # @Author  : yangyuexiong
 # @File    : ingest_tasks.py
-"""文档异步入库、队列探针、陈旧心跳自愈与发件箱批量派发 Celery 任务入口。"""
+"""薄 Celery 任务入口：严格 ID-only 协议反序列化与领域用例委派（严禁直接写 ORM 或操作事务）。"""
 
 import json
-import math
 import os
 from collections.abc import Mapping
-from datetime import timedelta
 from typing import Any
 
 from celery.app.task import Task as CeleryTask
 from kombu.exceptions import OperationalError
 from loguru import logger
 from redis.exceptions import RedisError
-from sqlalchemy import select
 
 from app.core.config import BaseConfig, get_config
-from app.core.enums import IngestRunStatus
 from app.core.executor import run_in_sync_executor
 from app.core.telemetry import (
     bind_trace_context,
@@ -34,14 +30,15 @@ from app.integrations.opensearch import OpenSearchGateway
 from app.integrations.qos import QoSGovernor
 from app.integrations.storage import RustFSClient
 from app.integrations.vision_spi import VisionProviderRegistry
-from app.models.base import shanghai_now
-from app.models.document import KbIngestRun
 from app.retrieval.index_backend import HybridChunkIndexStore
-from app.services.document_service import execute_claimed_ingest_run, reconcile_orphan_objects
-from app.services.ingestion.transitions import (
-    enqueue_due_retry,
-    reclaim_expired_attempt,
+from app.services.document_service import reconcile_orphan_objects
+from app.services.ingestion.dispatcher import (
+    INGEST_DISPATCH_SCHEMA_VERSION,
+    IngestDispatchMessage,
+    dispatch_pending_ingest_outbox,
+    reconcile_ingest_runs,
 )
+from app.services.ingestion.worker_runner import run_ingest_worker_job
 from app.services.outbox_service import (
     claim_pending_outbox_batch,
     dispatch_single_outbox_event,
@@ -85,45 +82,6 @@ def _resolve_worker_qos_governor(
     return QoSGovernor.from_settings(cfg, redis_client=redis_pool)
 
 
-async def _record_unhandled_ingest_crash(
-    *,
-    tenant_id: str,
-    kb_id: str,
-    doc_uid: str,
-    run_uid: str,
-) -> None:
-    """在入库任务发生未捕获崩溃时通过 ingestion 域 reclaim_expired_attempt 回收尝试并递增崩溃计数。"""
-    try:
-        async with db_session.AsyncSessionLocal() as crash_db:
-            run_row = (
-                await crash_db.execute(
-                    select(KbIngestRun).where(
-                        KbIngestRun.tenant_id == tenant_id,
-                        KbIngestRun.kb_id == kb_id,
-                        KbIngestRun.run_uid == run_uid,
-                    ),
-                )
-            ).scalar_one_or_none()
-            if run_row is not None and run_row.build_uid is not None and int(run_row.run_epoch or 0) > 0:
-                reclaim_at = run_row.lease_expires_at if run_row.lease_expires_at is not None else shanghai_now(naive=True)
-                reclaim_res = await reclaim_expired_attempt(
-                    crash_db,
-                    tenant_id=tenant_id,
-                    kb_id=kb_id,
-                    run_uid=run_uid,
-                    expected_epoch=int(run_row.run_epoch),
-                    expected_build_uid=run_row.build_uid,
-                    actor="worker_crash_handler",
-                    clock=lambda: reclaim_at,
-                )
-                logger.warning(
-                    f"异步入库任务未捕获异常，已通过领域命令回收崩溃尝试: tenant_id={tenant_id}, kb_id={kb_id}, "
-                    f"doc_uid={doc_uid}, run_uid={run_uid}, applied={reclaim_res.applied}, reason={reclaim_res.reason}",
-                )
-    except Exception:  # noqa: BLE001
-        logger.exception(f"登记异步入库任务崩溃计数失败: doc_uid={doc_uid}, run_uid={run_uid}")
-
-
 async def execute_ingest_job(
     tenant_id: str,
     kb_id: str,
@@ -136,79 +94,56 @@ async def execute_ingest_job(
     vision_registry: VisionProviderRegistry | None = None,
     qos_governor: QoSGovernor | None = None,
     is_bulk: bool = False,
+    stage_only: bool = False,
     settings: BaseConfig | None = None,
     store: HybridChunkIndexStore | None = None,
 ) -> dict[str, Any]:
-    """按仅传 ID 契约完整执行已认领的文档入库流水线与发件箱派发。"""
-    resolved_worker_id = worker_id or f"celery-worker-{os.getpid()}"
+    """按 ID-only 契约委派至应用层 worker_runner 执行文档入库流水线。"""
     cfg = settings or get_config()
+    governor = _resolve_worker_qos_governor(cfg, qos_governor=qos_governor) if is_bulk else qos_governor
+    return await run_ingest_worker_job(
+        db_session.AsyncSessionLocal,
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        doc_uid=doc_uid,
+        run_uid=run_uid,
+        worker_id=worker_id,
+        storage_client=storage_client,
+        opensearch_gateway=opensearch_gateway,
+        vision_registry=vision_registry,
+        qos_governor=governor,
+        is_bulk=is_bulk,
+        stage_only=stage_only,
+        settings=cfg,
+        store=store,
+    )
 
-    if is_bulk:
-        governor = _resolve_worker_qos_governor(cfg, qos_governor=qos_governor)
-        in_cooldown = await governor.aimd.is_in_cooldown_async()
-        if in_cooldown or governor.aimd.effective_bulk_limit() <= 0:
-            aimd_snap = governor.aimd.snapshot()
-            remaining = float(aimd_snap.get("cooldown_remaining_seconds") or 0.0)
-            retry_after = max(1, math.ceil(remaining if remaining > 0 else governor.aimd.throttle_lock_seconds))
-            logger.warning(
-                f"QoS 反压冷却期生效，延后执行 p2_bulk 入库任务: tenant_id={tenant_id}, kb_id={kb_id}, "
-                f"doc_uid={doc_uid}, run_uid={run_uid}, retry_after={retry_after}s",
-            )
-            return {
-                "status": "deferred_cooldown",
-                "doc_uid": doc_uid,
-                "run_uid": run_uid,
-                "retry_after_seconds": retry_after,
-            }
 
-    owns_storage = storage_client is None
-    storage = storage_client if storage_client is not None else RustFSClient.from_settings(cfg)
-    try:
-        async with db_session.AsyncSessionLocal() as db:
-            result = await execute_claimed_ingest_run(
-                db,
-                tenant_id=tenant_id,
-                kb_id=kb_id,
-                doc_uid=doc_uid,
-                run_uid=run_uid,
-                worker_id=resolved_worker_id,
-                storage_client=storage,
-                opensearch_gateway=opensearch_gateway,
-                vision_registry=vision_registry,
-                settings=cfg,
-                store=store,
-            )
-            if result is None:
-                logger.warning(
-                    f"异步入库任务无法认领执行权（已有存活节点持有或已熔断）: tenant_id={tenant_id}, kb_id={kb_id}, doc_uid={doc_uid}",
-                )
-                return {
-                    "status": "skipped",
-                    "doc_uid": doc_uid,
-                    "run_uid": run_uid,
-                }
-
-            return {
-                "status": "completed",
-                "doc_uid": doc_uid,
-                "run_uid": run_uid,
-                "build_uid": result["build_uid"],
-                "chunk_count": result["chunk_count"],
-                "ingest_status": result["ingest_status"],
-                "run_status": result["run_status"],
-                "docpack_object_key": result.get("docpack_object_key"),
-            }
-    except Exception:
-        await _record_unhandled_ingest_crash(
-            tenant_id=tenant_id,
-            kb_id=kb_id,
-            doc_uid=doc_uid,
-            run_uid=run_uid,
-        )
-        raise
-    finally:
-        if owns_storage:
-            await storage.close()
+def _deserialize_ingest_message(
+    payload: Mapping[str, Any] | None,
+    tenant_id: str | None,
+    kb_id: str | None,
+    doc_uid: str | None,
+    run_uid: str | None,
+    doc_version: int,
+    generation: int,
+    queue_name: str,
+    is_bulk: bool,
+) -> IngestDispatchMessage:
+    """将 Celery 入参反序列化并严格校验为 ID-only IngestDispatchMessage。"""
+    if payload is not None:
+        return IngestDispatchMessage.from_payload(payload)
+    resolved_queue = QUEUE_P2_BULK if (is_bulk or queue_name == QUEUE_P2_BULK) else QUEUE_P1_FASTTRACK
+    return IngestDispatchMessage(
+        schema_version=INGEST_DISPATCH_SCHEMA_VERSION,
+        run_uid=str(run_uid or ""),
+        tenant_id=str(tenant_id or ""),
+        kb_id=str(kb_id or ""),
+        doc_uid=str(doc_uid or ""),
+        doc_version=int(doc_version),
+        generation=int(generation),
+        queue=resolved_queue,
+    )
 
 
 @celery_app.task(
@@ -217,28 +152,31 @@ async def execute_ingest_job(
 )
 def run_ingest_task(
     self: CeleryTask,
-    tenant_id: str,
-    kb_id: str,
-    doc_uid: str,
-    run_uid: str,
+    tenant_id: str | None = None,
+    kb_id: str | None = None,
+    doc_uid: str | None = None,
+    run_uid: str | None = None,
+    *,
+    payload: Mapping[str, Any] | None = None,
+    doc_version: int = 1,
+    generation: int = 1,
     is_bulk: bool = False,
 ) -> dict[str, Any]:
-    """执行文档异步入库任务（严格遵循 ID-only 契约，不经消息队列传输正文）。
-
-    Args:
-        self: Celery 绑定任务实例。
-        tenant_id: 租户标识。
-        kb_id: 知识库标识。
-        doc_uid: 文档全局唯一标识。
-        run_uid: 入库执行唯一标识。
-        is_bulk: 是否按 ``p2_bulk`` 离线批量反压策略执行。
-
-    Returns:
-        包含任务执行状态与围栏代数的结果字典。
-    """
+    """执行文档异步入库任务（仅反序列化受控 ID-only 消息并委派给 worker_runner）。"""
     delivery_info = getattr(self.request, "delivery_info", None) or {}
     queue_name = str(delivery_info.get("routing_key") or delivery_info.get("queue") or "")
-    effective_is_bulk = bool(is_bulk or queue_name == QUEUE_P2_BULK)
+    message = _deserialize_ingest_message(
+        payload=payload,
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        doc_uid=doc_uid,
+        run_uid=run_uid,
+        doc_version=doc_version,
+        generation=generation,
+        queue_name=queue_name,
+        is_bulk=is_bulk,
+    )
+    effective_is_bulk = bool(is_bulk or message.queue == QUEUE_P2_BULK or queue_name == QUEUE_P2_BULK)
     trace_id, request_id = _extract_task_trace_headers(self)
     tokens = bind_trace_context(trace_id=trace_id, request_id=request_id)
     try:
@@ -248,11 +186,13 @@ def run_ingest_task(
                 "celery.ingest.run_document",
                 tracer_name="app.tasks.ingest_tasks",
                 attributes={
-                    "loom.tenant_id": tenant_id,
-                    "loom.kb_id": kb_id,
-                    "loom.doc_uid": doc_uid,
-                    "loom.run_uid": run_uid,
-                    "loom.queue": queue_name or (QUEUE_P2_BULK if effective_is_bulk else QUEUE_P1_FASTTRACK),
+                    "loom.tenant_id": message.tenant_id,
+                    "loom.kb_id": message.kb_id,
+                    "loom.doc_uid": message.doc_uid,
+                    "loom.run_uid": message.run_uid,
+                    "loom.doc_version": message.doc_version,
+                    "loom.generation": message.generation,
+                    "loom.queue": message.queue,
                     "loom.trace_id": trace_id,
                     "loom.request_id": request_id,
                     "loom.worker_pid": os.getpid(),
@@ -260,16 +200,16 @@ def run_ingest_task(
             ),
         ):
             logger.info(
-                f"Worker 接收异步入库任务: tenant_id={tenant_id}, kb_id={kb_id}, doc_uid={doc_uid}, "
-                f"run_uid={run_uid}, queue={queue_name or QUEUE_P1_FASTTRACK}, pid={os.getpid()}, "
-                f"trace_id={trace_id}, request_id={request_id}",
+                f"Worker 接收异步入库任务: tenant_id={message.tenant_id}, kb_id={message.kb_id}, "
+                f"doc_uid={message.doc_uid}, run_uid={message.run_uid}, version={message.doc_version}, "
+                f"gen={message.generation}, queue={message.queue}, pid={os.getpid()}",
             )
             result = _run_async(
                 execute_ingest_job(
-                    tenant_id,
-                    kb_id,
-                    doc_uid,
-                    run_uid,
+                    message.tenant_id,
+                    message.kb_id,
+                    message.doc_uid,
+                    message.run_uid,
                     is_bulk=effective_is_bulk,
                 ),
             )
@@ -294,17 +234,7 @@ def queue_probe_task(
     target_queue: str = QUEUE_MAINTENANCE,
     payload_preview: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """执行跨进程队列连通性探针，校验队列路由、追踪标识透传与日志脱敏。
-
-    Args:
-        self: Celery 绑定任务实例。
-        probe_id: 本次探针唯一标识。
-        target_queue: 派发时指定的目标队列名。
-        payload_preview: 可选用于验证脱敏规则的样例载荷字典。
-
-    Returns:
-        包含探针标识、实际消费队列、Worker PID、主机名、追踪标识与脱敏载荷的结果字典。
-    """
+    """执行跨进程队列连通性探针，校验队列路由、追踪标识透传与日志脱敏。"""
     delivery_info = getattr(self.request, "delivery_info", None) or {}
     resolved_queue = str(delivery_info.get("routing_key") or delivery_info.get("queue") or target_queue or QUEUE_MAINTENANCE)
     trace_id, request_id = _extract_task_trace_headers(self)
@@ -355,18 +285,7 @@ def dispatch_queue_probe(
     request_id: str | None = None,
     payload_preview: dict[str, Any] | None = None,
 ) -> str:
-    """向指定 Celery 队列投递跨进程连通性与脱敏追踪探针任务。
-
-    Args:
-        probe_id: 本次探针唯一标识。
-        target_queue: 目标队列名（如 ``p1_fasttrack`` / ``p2_bulk`` / ``maintenance``）。
-        trace_id: 可选显式链路追踪标识，缺省继承当前 ContextVar 绑定值。
-        request_id: 可选显式请求标识，缺省继承当前 ContextVar 绑定值。
-        payload_preview: 可选用于验证脱敏输出的样例载荷字典。
-
-    Returns:
-        Celery 异步任务标识字符串。
-    """
+    """向指定 Celery 队列投递跨进程连通性与脱敏追踪探针任务。"""
     normalized_queue = target_queue.strip()
     if not normalized_queue:
         raise ValueError("target_queue 不能为空")
@@ -389,28 +308,8 @@ def dispatch_queue_probe(
     return str(async_result.id)
 
 
-async def dispatch_ingest_task(
-    *,
-    tenant_id: str,
-    kb_id: str,
-    doc_uid: str,
-    run_uid: str,
-    is_bulk: bool = False,
-) -> str:
-    """按文档优先级将 ID-only 入库任务投递到 P1 快车道或 P2 离线批量队列。
-
-    Args:
-        tenant_id: 租户标识。
-        kb_id: 知识库标识。
-        doc_uid: 文档全局唯一标识。
-        run_uid: 入库执行唯一标识。
-        is_bulk: 是否路由至 P2 离线批量队列。
-
-    Returns:
-        Celery 异步任务标识字符串。
-    """
-    target_queue = QUEUE_P2_BULK if is_bulk else QUEUE_P1_FASTTRACK
-    # 在线程切换前取出请求上下文，消息中只携带标识。
+async def dispatch_ingest_message(message: IngestDispatchMessage) -> str:
+    """将已校验的 ID-only IngestDispatchMessage 投递到对应优先级 Celery 队列。"""
     trace_headers = {
         "trace_id": get_bound_trace_id() or "",
         "request_id": get_bound_request_id() or "",
@@ -418,9 +317,8 @@ async def dispatch_ingest_task(
     try:
         result = await run_in_sync_executor(
             run_ingest_task.apply_async,
-            args=(tenant_id, kb_id, doc_uid, run_uid),
-            kwargs={"is_bulk": True} if is_bulk else {},
-            queue=target_queue,
+            kwargs={"payload": message.to_payload()},
+            queue=message.queue,
             headers=trace_headers,
             retry=False,
         )
@@ -429,136 +327,64 @@ async def dispatch_ingest_task(
     return str(result.id)
 
 
+async def dispatch_ingest_task(
+    *,
+    tenant_id: str,
+    kb_id: str,
+    doc_uid: str,
+    run_uid: str,
+    doc_version: int = 1,
+    generation: int = 1,
+    is_bulk: bool = False,
+) -> str:
+    """按文档优先级构造严格 ID-only 派发消息并投递至 P1 快车道或 P2 离线批量队列。"""
+    message = IngestDispatchMessage(
+        schema_version=INGEST_DISPATCH_SCHEMA_VERSION,
+        run_uid=run_uid,
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        doc_uid=doc_uid,
+        doc_version=doc_version,
+        generation=generation,
+        queue=QUEUE_P2_BULK if is_bulk else QUEUE_P1_FASTTRACK,
+    )
+    return await dispatch_ingest_message(message)
+
+
+async def dispatch_ingest_outbox_async(
+    batch_size: int = 50,
+    lease_seconds: int = 15,
+) -> dict[str, Any]:
+    """委派至 ingestion.dispatcher 认领 DISPATCH_INGEST 发件箱并在事务外投递 ID-only 消息。"""
+    return await dispatch_pending_ingest_outbox(
+        db_session.AsyncSessionLocal,
+        dispatch_fn=dispatch_ingest_message,
+        batch_size=batch_size,
+        lease_seconds=lease_seconds,
+    )
+
+
 async def reconcile_stale_documents_async(
     stale_timeout_seconds: int = 60,
-    poison_threshold: int = 4,
 ) -> dict[str, Any]:
-    """异步巡检过期租约与到期重试任务，通过 ingestion 域命令完成回收、隔离与补投派发。"""
-    del poison_threshold
-    dispatched_tasks: list[dict[str, str]] = []
-    failed_dispatches: list[dict[str, str]] = []
-    reconciled_doc_uids: list[str] = []
-    requeued_doc_uids: list[str] = []
-    poisoned_doc_uids: list[str] = []
-    pending_dispatches: list[tuple[str, str, str, str]] = []
+    """委派至 ingestion.dispatcher 执行统一对账循环（过期租约回收、到期重试与滞留 QUEUED 补投）。"""
 
-    now = shanghai_now(naive=True)
-    queued_cutoff = now - timedelta(seconds=max(0, stale_timeout_seconds))
-
-    async with db_session.AsyncSessionLocal() as db:
-        # 1. 回收所有已过期租约的 RUNNING 任务（自动按阈值 4 隔离为 POISONED 或转入 RETRY_WAIT）。
-        expired_runs = list(
-            (
-                await db.execute(
-                    select(KbIngestRun).where(
-                        KbIngestRun.run_status == IngestRunStatus.RUNNING.value,
-                        KbIngestRun.lease_expires_at.is_not(None),
-                        KbIngestRun.lease_expires_at <= now,
-                    ),
-                )
-            )
-            .scalars()
-            .all(),
+    async def _dispatch_via_task(msg: IngestDispatchMessage) -> str:
+        return await dispatch_ingest_task(
+            tenant_id=msg.tenant_id,
+            kb_id=msg.kb_id,
+            doc_uid=msg.doc_uid,
+            run_uid=msg.run_uid,
+            doc_version=msg.doc_version,
+            generation=msg.generation,
+            is_bulk=(msg.queue == QUEUE_P2_BULK),
         )
-        for run in expired_runs:
-            if not run.build_uid:
-                continue
-            reclaim_res = await reclaim_expired_attempt(
-                db,
-                tenant_id=run.tenant_id,
-                kb_id=run.kb_id,
-                run_uid=run.run_uid,
-                expected_epoch=int(run.run_epoch),
-                expected_build_uid=run.build_uid,
-                retry_delay_seconds=0,
-                actor="reconciler",
-                clock=lambda: now,
-                auto_commit=True,
-            )
-            if reclaim_res.applied and reclaim_res.data is not None:
-                reconciled_doc_uids.append(run.doc_uid)
-                if reclaim_res.data.next_status == IngestRunStatus.POISONED.value:
-                    poisoned_doc_uids.append(run.doc_uid)
 
-        # 2. 将退避到期的 RETRY_WAIT 任务通过 enqueue_due_retry 重新入队为 QUEUED 并补投派发。
-        due_retry_runs = list(
-            (
-                await db.execute(
-                    select(KbIngestRun).where(
-                        KbIngestRun.run_status == IngestRunStatus.RETRY_WAIT.value,
-                        KbIngestRun.next_retry_at.is_not(None),
-                        KbIngestRun.next_retry_at <= now,
-                    ),
-                )
-            )
-            .scalars()
-            .all(),
-        )
-        for run in due_retry_runs:
-            enqueue_res = await enqueue_due_retry(
-                db,
-                tenant_id=run.tenant_id,
-                kb_id=run.kb_id,
-                run_uid=run.run_uid,
-                actor="reconciler",
-                clock=lambda: now,
-                auto_commit=True,
-            )
-            if enqueue_res.applied:
-                if run.doc_uid not in reconciled_doc_uids:
-                    reconciled_doc_uids.append(run.doc_uid)
-                requeued_doc_uids.append(run.doc_uid)
-                pending_dispatches.append((run.tenant_id, run.kb_id, run.doc_uid, run.run_uid))
-
-        # 3. 补投滞留超时的 QUEUED 任务（覆盖 Broker 丢消息场景）。
-        stale_queued_runs = list(
-            (
-                await db.execute(
-                    select(KbIngestRun).where(
-                        KbIngestRun.run_status == IngestRunStatus.QUEUED.value,
-                        KbIngestRun.update_time <= queued_cutoff,
-                    ),
-                )
-            )
-            .scalars()
-            .all(),
-        )
-        seen_run_uids = {item[3] for item in pending_dispatches}
-        for run in stale_queued_runs:
-            if run.run_uid not in seen_run_uids:
-                pending_dispatches.append((run.tenant_id, run.kb_id, run.doc_uid, run.run_uid))
-                if run.doc_uid not in requeued_doc_uids:
-                    requeued_doc_uids.append(run.doc_uid)
-                if run.doc_uid not in reconciled_doc_uids:
-                    reconciled_doc_uids.append(run.doc_uid)
-
-    for tenant_id, kb_id, doc_uid, run_uid in pending_dispatches:
-        try:
-            task_id = await dispatch_ingest_task(tenant_id=tenant_id, kb_id=kb_id, doc_uid=doc_uid, run_uid=run_uid, is_bulk=True)
-            dispatched_tasks.append({"doc_uid": doc_uid, "run_uid": run_uid, "task_id": task_id})
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(
-                f"自愈重入队任务派发失败，留待下一轮巡检重试: tenant_id={tenant_id}, kb_id={kb_id}, doc_uid={doc_uid}, run_uid={run_uid}, err={exc}",
-            )
-            failed_dispatches.append(
-                {
-                    "doc_uid": doc_uid,
-                    "run_uid": run_uid,
-                    "error": str(exc),
-                },
-            )
-
-    return {
-        "reconciled_count": len(reconciled_doc_uids),
-        "doc_uids": reconciled_doc_uids,
-        "requeued_count": len(requeued_doc_uids),
-        "requeued_doc_uids": requeued_doc_uids,
-        "poisoned_count": len(poisoned_doc_uids),
-        "poisoned_doc_uids": poisoned_doc_uids,
-        "dispatched_tasks": dispatched_tasks,
-        "failed_dispatches": failed_dispatches,
-        "skipped_missing_run_uids": [],
-    }
+    return await reconcile_ingest_runs(
+        db_session.AsyncSessionLocal,
+        dispatch_fn=_dispatch_via_task,
+        stale_queued_seconds=stale_timeout_seconds,
+    )
 
 
 @celery_app.task(
@@ -566,18 +392,9 @@ async def reconcile_stale_documents_async(
 )
 def reconcile_stale_documents_task(
     stale_timeout_seconds: int = 60,
-    poison_threshold: int = 4,
 ) -> dict[str, Any]:
-    """定时巡检心跳超时僵死文档并执行自愈重派发或毒丸隔离。
-
-    Args:
-        stale_timeout_seconds: 心跳超时秒数阈值。
-        poison_threshold: 连续崩溃触发毒文档隔离的阈值。
-
-    Returns:
-        本次巡检自愈数量、重派发任务清单及文档标识列表字典。
-    """
-    return _run_async(reconcile_stale_documents_async(stale_timeout_seconds, poison_threshold))
+    """定时巡检过期租约与滞留任务并执行自愈重派发或毒丸隔离。"""
+    return _run_async(reconcile_stale_documents_async(stale_timeout_seconds))
 
 
 async def dispatch_outbox_batch_async(
@@ -588,7 +405,7 @@ async def dispatch_outbox_batch_async(
     index_store: HybridChunkIndexStore | None = None,
     settings: BaseConfig | None = None,
 ) -> dict[str, Any]:
-    """异步批量认领并真实派发事务发件箱事件，仅在全部目标成功时确认。"""
+    """异步批量认领并派发非 DISPATCH_INGEST 事务发件箱事件（索引同步/清理/通知）。"""
     async with db_session.AsyncSessionLocal() as db:
         events = await claim_pending_outbox_batch(
             db,
@@ -623,15 +440,7 @@ def dispatch_outbox_batch_task(
     batch_size: int = 50,
     lease_seconds: int = 30,
 ) -> dict[str, Any]:
-    """批量认领并派发事务发件箱事件的 Celery 周期任务。
-
-    Args:
-        batch_size: 单批次最大处理条数。
-        lease_seconds: 事件租约锁定时长（秒）。
-
-    Returns:
-        包含认领数、确认数与失败数的执行摘要字典。
-    """
+    """批量认领并派发非入库派发类事务发件箱事件的 Celery 周期维护任务（不重复 pg-dispatcher）。"""
     return _run_async(dispatch_outbox_batch_async(batch_size, lease_seconds))
 
 
@@ -662,13 +471,5 @@ def reconcile_orphan_objects_task(
     grace_period_seconds: int = 3600,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """周期巡检并回收对象存储中未被引用的孤儿原件、归档包与列存文件。
-
-    Args:
-        grace_period_seconds: 孤儿对象删除前的安全宽限秒数，避免与在途上传竞态。
-        dry_run: 为 True 时仅扫描统计不执行物理删除。
-
-    Returns:
-        各存储桶扫描数、孤儿数与已回收键列表摘要。
-    """
+    """周期巡检并回收对象存储中未被引用的孤儿原件、归档包与列存文件。"""
     return _run_async(_reconcile_orphan_objects_job(grace_period_seconds, dry_run))

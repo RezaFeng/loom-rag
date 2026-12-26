@@ -105,6 +105,22 @@ def cutover_errors(path: str, tree: ast.Module, stage: int = 0) -> list[str]:
             and node.args[1].value == "ping"
         ):
             errors.append(f"{path}:{node.lineno} 禁止反射探测兼容垫片 hasattr(..., 'ping')")
+        if (
+            path == "app/tasks/ingest_tasks.py"
+            and isinstance(node, ast.ImportFrom)
+            and node.module
+            and (node.module.startswith("app.models") or node.module == "sqlalchemy" or node.module.startswith("sqlalchemy."))
+        ):
+            errors.append(f"{path}:{node.lineno} PR06 薄任务入口禁止直接导入 ORM 模型或 SQLAlchemy ({node.module})")
+        if path in {"app/tasks/ingest_tasks.py", "app/tasks/pg_dispatcher.py"} and isinstance(node, ast.arg) and node.arg == "poison_threshold":
+            errors.append(f"{path}:{node.lineno} PR06 禁止残留未使用参数 poison_threshold")
+        if (
+            path == "app/integrations/storage.py"
+            and isinstance(node, ast.FunctionDef)
+            and node.name in {"build_docpack_key", "build_parquet_key"}
+            and "build_uid" not in {arg.arg for arg in node.args.args}
+        ):
+            errors.append(f"{path}:{node.lineno} PR06 存储键构造器 {node.name} 必须强制包含 build_uid 隔离参数")
         if isinstance(node, ast.Assert):
             for call in ast.walk(node.test):
                 if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and call.func.attr == "get" and len(call.args) == 2:
@@ -204,6 +220,10 @@ def test_no_retired_paths() -> None:
         ("app/main.py", "from app.tasks.ingest_tasks import dispatch_ingest_task"),
         ("app/main.py", "app.state.ingest_dispatcher = None"),
         ("app/services/document_service.py", 'err = "50311"'),
+        ("app/tasks/ingest_tasks.py", "from app.models.document import KbIngestRun"),
+        ("app/tasks/ingest_tasks.py", "from sqlalchemy import update"),
+        ("app/tasks/pg_dispatcher.py", "def run(poison_threshold: int = 4): pass"),
+        ("app/integrations/storage.py", "def build_docpack_key(sha256, doc_uid, doc_version): pass"),
     ],
 )
 def test_reintroduced_paths_are_detected(path: str, source: str) -> None:

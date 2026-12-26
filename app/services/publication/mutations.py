@@ -4,10 +4,11 @@
 # @File    : mutations.py
 """构建与发布域原子单域写原语（publication 域独占写 kb_doc_builds、kb_active_pointers 与 kb_outbox_events）。"""
 
-from datetime import datetime
+from dataclasses import dataclass
+from datetime import datetime, timedelta
 from typing import Any, cast
 
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, or_, select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -25,9 +26,15 @@ from app.core.transitions import (
     default_clock,
     normalize_clock_time,
 )
-from app.models.document import KbActivePointer, KbDocBuild
+from app.models.document import (
+    KbActivePointer,
+    KbDocBuild,
+    KbDocChunk,
+    KbDocTree,
+)
 from app.models.outbox import KbOutboxEvent
-from app.utils.uuid_tools import generate_uuid7
+from app.models.taxonomy import KbTableMeta
+from app.utils.uuid_tools import deterministic_uuid5, generate_uuid7
 
 
 async def _is_postgresql(db: AsyncSession) -> bool:
@@ -565,12 +572,354 @@ async def reopen_dead_outbox_target_in_tx(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class ClaimedDispatchEvent:
+    """已认领短租约的 DISPATCH_INGEST 发件箱轻量 DTO（严禁跨事务传递 ORM 对象）。"""
+
+    event_id: int
+    tenant_id: str
+    kb_id: str
+    doc_uid: str
+    doc_version: int
+    dedup_key: str
+    payload_json: dict[str, Any]
+    retry_count: int
+
+
+async def claim_pending_dispatch_ingest_outbox_batch(
+    db: AsyncSession,
+    *,
+    batch_size: int = 50,
+    lease_seconds: int = 15,
+    max_retries: int = 5,
+    clock: Clock = default_clock,
+) -> list[ClaimedDispatchEvent]:
+    """按短租约批量认领待投递或租约过期的 DISPATCH_INGEST 发件箱事件并返回轻量 DTO。"""
+    if batch_size < 1:
+        raise ValueError("batch_size 必须大于等于 1")
+    if lease_seconds < 1:
+        raise ValueError("lease_seconds 必须大于等于 1")
+    if max_retries < 1:
+        raise ValueError("max_retries 必须大于等于 1")
+
+    now = normalize_clock_time(clock())
+    now_ts = int(now.timestamp())
+    lease_deadline = now + timedelta(seconds=lease_seconds)
+
+    stmt = (
+        select(KbOutboxEvent)
+        .where(
+            KbOutboxEvent.event_type == OutboxEventType.DISPATCH_INGEST.value,
+            KbOutboxEvent.done_mask.bitwise_and(KbOutboxEvent.target_mask) != KbOutboxEvent.target_mask,
+            KbOutboxEvent.target_status.in_(
+                (
+                    OutboxTargetStatus.PENDING.value,
+                    OutboxTargetStatus.RETRY_WAIT.value,
+                    OutboxTargetStatus.IN_FLIGHT.value,
+                ),
+            ),
+            KbOutboxEvent.retry_count < max_retries,
+            or_(
+                KbOutboxEvent.locked_until.is_(None),
+                KbOutboxEvent.locked_until <= now,
+            ),
+            or_(
+                KbOutboxEvent.next_retry_at.is_(None),
+                KbOutboxEvent.next_retry_at <= now,
+            ),
+        )
+        .order_by(KbOutboxEvent.id.asc())
+        .limit(batch_size)
+    )
+    if await _is_postgresql(db):
+        stmt = stmt.with_for_update(skip_locked=True)
+
+    rows = list((await db.execute(stmt)).scalars().all())
+    claimed: list[ClaimedDispatchEvent] = []
+    for row in rows:
+        row.target_status = OutboxTargetStatus.IN_FLIGHT.value
+        row.locked_until = lease_deadline
+        row.update_time = now
+        row.update_timestamp = now_ts
+        claimed.append(
+            ClaimedDispatchEvent(
+                event_id=int(row.id),
+                tenant_id=str(row.tenant_id),
+                kb_id=str(row.kb_id),
+                doc_uid=str(row.doc_uid),
+                doc_version=int(row.doc_version),
+                dedup_key=str(row.dedup_key),
+                payload_json=dict(row.payload_json or {}),
+                retry_count=int(row.retry_count or 0),
+            ),
+        )
+
+    await db.commit()
+    return claimed
+
+
+async def mark_dispatch_ingest_outbox_delivered(
+    db: AsyncSession,
+    *,
+    event_id: int,
+    trace_id: str | None = None,
+    clock: Clock = default_clock,
+    auto_commit: bool = True,
+) -> TransitionResult[KbOutboxEvent]:
+    """将已成功投递到 Celery Broker 的 DISPATCH_INGEST 发件箱事件标记为 DELIVERED。"""
+    return await advance_outbox_target_delivery(
+        db,
+        event_id=event_id,
+        target_status=OutboxTargetStatus.DELIVERED,
+        trace_id=trace_id,
+        clock=clock,
+        auto_commit=auto_commit,
+    )
+
+
+async def mark_dispatch_ingest_outbox_failed(
+    db: AsyncSession,
+    *,
+    event_id: int,
+    error_message: str,
+    retry_delay_seconds: int = 5,
+    max_retries: int = 5,
+    trace_id: str | None = None,
+    clock: Clock = default_clock,
+    auto_commit: bool = True,
+) -> TransitionResult[KbOutboxEvent]:
+    """将投递 Broker 失败的 DISPATCH_INGEST 发件箱事件转入 RETRY_WAIT 或超过上限转 DEAD。"""
+    now = normalize_clock_time(clock())
+    existing = (await db.execute(select(KbOutboxEvent).where(KbOutboxEvent.id == event_id))).scalar_one_or_none()
+    if existing is None:
+        return TransitionResult(
+            applied=False,
+            conflict_kind=TransitionConflictKind.STATE_CONFLICT,
+            reason="outbox_event_not_found",
+            error_code="OUTBOX_NOT_FOUND",
+            stage="dispatch_ingest_outbox",
+            retryable=False,
+            trace_id=trace_id,
+        )
+
+    next_retry_count = int(existing.retry_count or 0) + 1
+    if next_retry_count >= max(1, int(max_retries)):
+        return await advance_outbox_target_delivery(
+            db,
+            event_id=event_id,
+            target_status=OutboxTargetStatus.DEAD,
+            last_error=error_message[:1000],
+            trace_id=trace_id,
+            clock=clock,
+            auto_commit=auto_commit,
+        )
+
+    return await advance_outbox_target_delivery(
+        db,
+        event_id=event_id,
+        target_status=OutboxTargetStatus.RETRY_WAIT,
+        next_retry_at=now + timedelta(seconds=max(1, int(retry_delay_seconds))),
+        last_error=error_message[:1000],
+        trace_id=trace_id,
+        clock=clock,
+        auto_commit=auto_commit,
+    )
+
+
+async def stage_build_artifacts_in_tx(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    doc_uid: str,
+    doc_version: int,
+    generation: int,
+    build_uid: str,
+    run_uid: str,
+    run_epoch: int,
+    docpack_object_key: str,
+    manifest_json: dict[str, Any],
+    tree_json: dict[str, Any],
+    total_tokens: int,
+    warnings_json: list[dict[str, Any]],
+    chunk_payloads: list[dict[str, Any]],
+    table_payloads: list[dict[str, Any]] | None = None,
+    enqueue_upsert_outbox: bool = True,
+    outbox_payload: dict[str, Any] | None = None,
+    trace_id: str | None = None,
+    clock: Clock = default_clock,
+    auto_commit: bool = False,
+) -> TransitionResult[KbDocBuild]:
+    """在 publication 域原子落盘隔离构建的切块、结构树、表元数据与 INDEXING 清单（带 STAGING+epoch CAS 围栏）。"""
+    now = normalize_clock_time(clock())
+    now_ts = int(now.timestamp())
+
+    build_res = await mark_build_indexing(
+        db,
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        build_uid=build_uid,
+        run_uid=run_uid,
+        run_epoch=run_epoch,
+        chunk_count=len(chunk_payloads),
+        manifest_json=manifest_json,
+        docpack_object_key=docpack_object_key,
+        trace_id=trace_id,
+        clock=clock,
+        auto_commit=False,
+    )
+    if not build_res.applied and build_res.conflict_kind != TransitionConflictKind.REPLAY_IDEMPOTENT:
+        return build_res
+
+    await db.execute(
+        delete(KbDocChunk).where(
+            KbDocChunk.tenant_id == tenant_id,
+            KbDocChunk.kb_id == kb_id,
+            KbDocChunk.doc_uid == doc_uid,
+            KbDocChunk.build_uid == build_uid,
+        ),
+    )
+    for item in chunk_payloads:
+        db.add(
+            KbDocChunk(
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                doc_uid=doc_uid,
+                doc_version=doc_version,
+                build_uid=build_uid,
+                chunk_uid=str(item["chunk_uid"]),
+                chunk_index=int(item["chunk_index"]),
+                node_id=str(item["node_id"]),
+                parent_node_id=item.get("parent_node_id"),
+                doc_title=str(item["doc_title"]),
+                doc_series=item.get("doc_series"),
+                doc_year=item.get("doc_year"),
+                heading_path=list(item.get("heading_path") or []),
+                page_no=int(item.get("page_no") or 1),
+                bbox_precision=str(item["bbox_precision"]),
+                bbox_json=list(item.get("bbox_json") or []),
+                content_layer=str(item["content_layer"]),
+                content_text=str(item["content_text"]),
+                raw_text=str(item["raw_text"]),
+                kv_header=item.get("kv_header"),
+                tags_json=list(item.get("tags_json") or []),
+                token_count=int(item.get("token_count") or 0),
+                token_vector_json=dict(item.get("token_vector_json") or {}),
+                content_hash=str(item["content_hash"]),
+            ),
+        )
+
+    existing_tree = (
+        await db.execute(
+            select(KbDocTree).where(
+                KbDocTree.doc_uid == doc_uid,
+                KbDocTree.doc_version == doc_version,
+                KbDocTree.build_uid == build_uid,
+            ),
+        )
+    ).scalar_one_or_none()
+    if existing_tree is not None:
+        existing_tree.tree_json = dict(tree_json)
+        existing_tree.total_tokens = int(total_tokens)
+        existing_tree.warnings_json = list(warnings_json)
+        existing_tree.update_time = now
+        existing_tree.update_timestamp = now_ts
+    else:
+        db.add(
+            KbDocTree(
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                doc_uid=doc_uid,
+                doc_version=doc_version,
+                build_uid=build_uid,
+                tree_json=dict(tree_json),
+                total_tokens=int(total_tokens),
+                warnings_json=list(warnings_json),
+                create_time=now,
+                update_time=now,
+                create_timestamp=now_ts,
+                update_timestamp=now_ts,
+                is_deleted=0,
+                status=1,
+            ),
+        )
+
+    if table_payloads:
+        await db.execute(
+            delete(KbTableMeta).where(
+                KbTableMeta.tenant_id == tenant_id,
+                KbTableMeta.kb_id == kb_id,
+                KbTableMeta.doc_uid == doc_uid,
+                KbTableMeta.build_uid == build_uid,
+            ),
+        )
+        for tbl in table_payloads:
+            db.add(
+                KbTableMeta(
+                    table_uid=str(tbl["table_uid"]),
+                    tenant_id=tenant_id,
+                    kb_id=kb_id,
+                    doc_uid=doc_uid,
+                    doc_version=doc_version,
+                    build_uid=build_uid,
+                    table_title=str(tbl["table_title"]),
+                    kv_context_json=dict(tbl.get("kv_context_json") or {}),
+                    schema_json=dict(tbl.get("schema_json") or {}),
+                    row_count=int(tbl.get("row_count") or 0),
+                    parquet_object_key=str(tbl["parquet_object_key"]),
+                ),
+            )
+
+    if enqueue_upsert_outbox:
+        dedup_key = deterministic_uuid5(
+            "outbox",
+            tenant_id,
+            kb_id,
+            doc_uid,
+            doc_version,
+            build_uid,
+            OutboxEventType.UPSERT_INDEX.value,
+        )
+        payload = dict(outbox_payload or {})
+        payload.setdefault("doc_uid", doc_uid)
+        payload.setdefault("doc_version", doc_version)
+        payload.setdefault("generation", generation)
+        payload.setdefault("build_uid", build_uid)
+        payload.setdefault("target_version", doc_version)
+        payload.setdefault("target_build_uid", build_uid)
+        payload.setdefault("chunk_count", len(chunk_payloads))
+        payload.setdefault("docpack_object_key", docpack_object_key)
+        await enqueue_outbox_event_in_tx(
+            db,
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            doc_uid=doc_uid,
+            doc_version=doc_version,
+            build_uid=build_uid,
+            event_type=OutboxEventType.UPSERT_INDEX,
+            dedup_key=dedup_key,
+            payload_json=payload,
+            clock=clock,
+            auto_commit=False,
+        )
+
+    await db.flush()
+    if auto_commit:
+        await db.commit()
+    return build_res
+
+
 __all__ = [
+    "ClaimedDispatchEvent",
     "advance_outbox_target_delivery",
     "allocate_staging_build",
+    "claim_pending_dispatch_ingest_outbox_batch",
     "discard_unreleased_build",
     "enqueue_outbox_event_in_tx",
     "mark_build_indexing",
+    "mark_dispatch_ingest_outbox_delivered",
+    "mark_dispatch_ingest_outbox_failed",
     "reopen_dead_outbox_target_in_tx",
     "revoke_active_pointers_for_document",
+    "stage_build_artifacts_in_tx",
 ]

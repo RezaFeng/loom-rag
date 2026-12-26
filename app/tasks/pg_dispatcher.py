@@ -2,7 +2,7 @@
 # @Time    : 2026-12-26 21:30:00
 # @Author  : yangyuexiong
 # @File    : pg_dispatcher.py
-"""独立 PostgreSQL 发件箱派发与陈旧任务对账常驻进程入口。"""
+"""独立 PostgreSQL 入库发件箱派发（DISPATCH_INGEST）与统一对账常驻进程入口（DOMAIN-006）。"""
 
 import argparse
 import asyncio
@@ -19,6 +19,7 @@ from app.core.config import get_config
 from app.db.redis_client import close_redis_connection_pool, create_redis_connection_pool
 from app.db.session import close_db, init_db
 from app.tasks.ingest_tasks import (
+    dispatch_ingest_outbox_async,
     dispatch_outbox_batch_async,
     reconcile_stale_documents_async,
 )
@@ -26,47 +27,41 @@ from app.tasks.ingest_tasks import (
 
 async def run_dispatcher_cycle(
     *,
+    run_ingest_dispatch: bool = True,
     run_outbox: bool = True,
     run_reconcile: bool = True,
     batch_size: int = 50,
-    lease_seconds: int = 30,
+    lease_seconds: int = 15,
     stale_timeout_seconds: int = 60,
-    poison_threshold: int = 4,
 ) -> dict[str, Any]:
-    """执行单轮 PostgreSQL 发件箱批量派发与陈旧心跳文档对账周期。
-
-    Args:
-        run_outbox: 是否执行发件箱事件认领与派发。
-        run_reconcile: 是否执行陈旧心跳文档巡检与自愈重派发。
-        batch_size: 单批次认领的发件箱事件上限。
-        lease_seconds: 发件箱事件租约锁定时长（秒）。
-        stale_timeout_seconds: 判定僵死任务的心跳超时秒数阈值。
-        poison_threshold: 连续崩溃触发毒文档隔离的阈值。
-
-    Returns:
-        包含当前进程 PID、发件箱派发摘要与对账巡检摘要的字典。
-    """
+    """执行单轮 PostgreSQL 入库派发（DISPATCH_INGEST）、其余发件箱与统一对账周期。"""
+    ingest_dispatch_summary: dict[str, Any] | None = None
     outbox_summary: dict[str, Any] | None = None
     reconcile_summary: dict[str, Any] | None = None
 
+    if run_ingest_dispatch:
+        ingest_dispatch_summary = await dispatch_ingest_outbox_async(
+            batch_size=batch_size,
+            lease_seconds=lease_seconds,
+        )
     if run_outbox:
         outbox_summary = await dispatch_outbox_batch_async(
             batch_size=batch_size,
-            lease_seconds=lease_seconds,
+            lease_seconds=max(lease_seconds, 30),
         )
     if run_reconcile:
         reconcile_summary = await reconcile_stale_documents_async(
             stale_timeout_seconds=stale_timeout_seconds,
-            poison_threshold=poison_threshold,
         )
 
     summary: dict[str, Any] = {
         "pid": os.getpid(),
+        "ingest_dispatch": ingest_dispatch_summary,
         "outbox": outbox_summary,
         "reconcile": reconcile_summary,
     }
     logger.info(
-        f"PG 派发与对账周期完成: pid={summary['pid']}, outbox={outbox_summary}, reconcile={reconcile_summary}",
+        f"PG 派发与对账周期完成: pid={summary['pid']}, ingest_dispatch={ingest_dispatch_summary}, outbox={outbox_summary}, reconcile={reconcile_summary}",
     )
     return summary
 
@@ -79,7 +74,6 @@ async def _run_dispatcher_process(
     batch_size: int,
     lease_seconds: int,
     stale_timeout_seconds: int,
-    poison_threshold: int,
 ) -> int:
     """初始化独立进程数据库连接并在单次或常驻循环模式下运行派发与对账任务。"""
     settings = get_config()
@@ -112,12 +106,12 @@ async def _run_dispatcher_process(
     try:
         if once:
             summary = await run_dispatcher_cycle(
+                run_ingest_dispatch=True,
                 run_outbox=True,
                 run_reconcile=True,
                 batch_size=batch_size,
                 lease_seconds=lease_seconds,
                 stale_timeout_seconds=stale_timeout_seconds,
-                poison_threshold=poison_threshold,
             )
             sys.stdout.write(json.dumps(summary, ensure_ascii=False) + "\n")
             sys.stdout.flush()
@@ -136,12 +130,12 @@ async def _run_dispatcher_process(
             if due_outbox or due_reconcile:
                 try:
                     await run_dispatcher_cycle(
+                        run_ingest_dispatch=due_outbox,
                         run_outbox=due_outbox,
                         run_reconcile=due_reconcile,
                         batch_size=batch_size,
                         lease_seconds=lease_seconds,
                         stale_timeout_seconds=stale_timeout_seconds,
-                        poison_threshold=poison_threshold,
                     )
                 except Exception:  # noqa: BLE001
                     logger.exception(f"PG 派发与对账周期执行异常，将在下个周期重试: pid={os.getpid()}")
@@ -175,7 +169,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     """构建 PG 独立派发与对账进程命令行参数解析器。"""
     parser = argparse.ArgumentParser(
         prog="python -m app.tasks.pg_dispatcher",
-        description="独立 PostgreSQL 发件箱派发与陈旧任务对账常驻进程",
+        description="独立 PostgreSQL 入库派发与统一对账常驻进程",
     )
     parser.add_argument(
         "--once",
@@ -185,14 +179,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--outbox-interval",
         type=float,
-        default=5.0,
-        help="发件箱批量派发轮询间隔（秒，默认 5.0）",
+        default=2.0,
+        help="DISPATCH_INGEST 与发件箱批量派发轮询间隔（秒，默认 2.0）",
     )
     parser.add_argument(
         "--reconcile-interval",
         type=float,
         default=15.0,
-        help="陈旧心跳文档巡检间隔（秒，默认 15.0）",
+        help="过期租约与滞留任务对账巡检间隔（秒，默认 15.0）",
     )
     parser.add_argument(
         "--batch-size",
@@ -203,20 +197,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--lease-seconds",
         type=int,
-        default=30,
-        help="发件箱事件租约锁定时长（秒，默认 30）",
+        default=15,
+        help="发件箱事件短租约锁定时长（秒，默认 15）",
     )
     parser.add_argument(
         "--stale-timeout-seconds",
         type=int,
         default=60,
-        help="心跳超时秒数阈值（默认 60）",
-    )
-    parser.add_argument(
-        "--poison-threshold",
-        type=int,
-        default=4,
-        help="连续崩溃触发毒文档隔离阈值（默认 4）",
+        help="滞留 QUEUED 任务补投超时秒数阈值（默认 60）",
     )
     return parser
 
@@ -233,7 +221,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             batch_size=max(1, int(args.batch_size)),
             lease_seconds=max(1, int(args.lease_seconds)),
             stale_timeout_seconds=max(1, int(args.stale_timeout_seconds)),
-            poison_threshold=max(1, int(args.poison_threshold)),
         ),
     )
 

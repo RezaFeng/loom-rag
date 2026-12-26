@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 from typing import Any, cast
 
+from loguru import logger
 from sqlalchemy import select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError
@@ -763,6 +764,7 @@ async def renew_lease_and_progress(
     expected_epoch: int,
     lease_ttl_seconds: int = 60,
     current_stage: str | None = None,
+    progress_pct: int | None = None,
     checkpoint_json: dict[str, Any] | None = None,
     trace_id: str | None = None,
     clock: Clock = default_clock,
@@ -775,6 +777,22 @@ async def renew_lease_and_progress(
     now = normalize_clock_time(clock())
     now_ts = int(now.timestamp())
     next_expiry = now + timedelta(seconds=lease_ttl_seconds)
+
+    merged_checkpoint: dict[str, Any] | None = dict(checkpoint_json) if checkpoint_json is not None else None
+    if progress_pct is not None:
+        clamped_pct = max(0, min(100, int(progress_pct)))
+        if merged_checkpoint is None:
+            existing_cp = (
+                await db.execute(
+                    select(KbIngestRun.checkpoint_json).where(
+                        KbIngestRun.tenant_id == tenant_id,
+                        KbIngestRun.kb_id == kb_id,
+                        KbIngestRun.run_uid == run_uid,
+                    ),
+                )
+            ).scalar_one_or_none()
+            merged_checkpoint = dict(existing_cp) if isinstance(existing_cp, dict) else {}
+        merged_checkpoint["progress_pct"] = clamped_pct
 
     cas_stmt = (
         update(KbIngestRun)
@@ -792,7 +810,7 @@ async def renew_lease_and_progress(
             heartbeat_time=now,
             lease_expires_at=next_expiry,
             current_stage=current_stage if current_stage is not None else KbIngestRun.current_stage,
-            checkpoint_json=dict(checkpoint_json) if checkpoint_json is not None else KbIngestRun.checkpoint_json,
+            checkpoint_json=merged_checkpoint if merged_checkpoint is not None else KbIngestRun.checkpoint_json,
             update_time=now,
             update_timestamp=now_ts,
         )
@@ -1198,6 +1216,25 @@ async def reclaim_expired_attempt(
         auto_commit=False,
     )
 
+    after_audit: dict[str, Any] = {
+        "run_status": decision.next_run_status,
+        "crash_count": decision.next_crash_count,
+        "discarded_build_uid": expected_build_uid,
+        "next_retry_at": next_retry_at.isoformat() if next_retry_at is not None else None,
+    }
+    if is_poisoned:
+        after_audit.update(
+            {
+                "alert": True,
+                "alert_code": "INGEST_RUN_POISONED",
+                "alert_severity": "critical",
+            },
+        )
+        logger.error(
+            f"[ALERT][INGEST_RUN_POISONED] 连续 {decision.next_crash_count} 次失联崩溃触发毒丸隔离: "
+            f"tenant_id={tenant_id}, kb_id={kb_id}, run_uid={run_uid}, discarded_build_uid={expected_build_uid}",
+        )
+
     await record_audit_log(
         db,
         tenant_id=tenant_id,
@@ -1213,13 +1250,8 @@ async def reclaim_expired_attempt(
             "build_uid": expected_build_uid,
             "crash_count": observed_crash_count,
         },
-        after_state={
-            "run_status": decision.next_run_status,
-            "crash_count": decision.next_crash_count,
-            "discarded_build_uid": expected_build_uid,
-            "next_retry_at": next_retry_at.isoformat() if next_retry_at is not None else None,
-        },
-        reason="对账器回收失联过期租约",
+        after_state=after_audit,
+        reason="连续 4 次失联崩溃触发 POISONED 隔离并告警" if is_poisoned else "对账器回收失联过期租约",
         trace_id=trace_id,
         auto_commit=False,
     )
