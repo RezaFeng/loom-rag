@@ -771,7 +771,7 @@ def test_live_vision_e2e_png_scanned_pdf_docx_shell_and_async_worker(isolated_db
         # (a) 真实 PNG 图像经 POST /v1/documents -> compiled ingest DAG -> VisionProvider -> UnifiedDOM -> Retrieve
         png_bytes = _make_png(b"png-case")
         resp_png = client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=10000",
             headers=hdrs,
             json={
                 "title": "scan_spec_page.png",
@@ -805,7 +805,7 @@ def test_live_vision_e2e_png_scanned_pdf_docx_shell_and_async_worker(isolated_db
         # (b) 真实二进制纯扫描 PDF（0 可见文本 + /Subtype /Image）
         scanned_pdf = _build_scanned_pdf_bytes(page_count=1, marker=b"scanned-pdf-case")
         resp_pdf = client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=10000",
             headers=hdrs,
             json={
                 "title": "scanned_policy.pdf",
@@ -833,7 +833,7 @@ def test_live_vision_e2e_png_scanned_pdf_docx_shell_and_async_worker(isolated_db
         # (c) < 30 字符 DOCX 壳套图（word/media/scan.png）
         docx_shell = _build_docx_shell_scan_bytes(_make_png(b"docx-shell-case"))
         resp_docx = client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=10000",
             headers=hdrs,
             json={
                 "title": "shell_scan.docx",
@@ -922,7 +922,7 @@ def test_live_vision_qwen_ngram_loop_degradation_and_page_anchor_precision(isola
         hdrs = _headers("tenant-vis-qwen", "kb-vis-qwen")
 
         resp = client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=10000",
             headers=hdrs,
             json={
                 "title": "qwen_loop_scan.png",
@@ -1012,7 +1012,7 @@ def test_indexed_zip64_docpack_and_range_random_access_api(isolated_db: Path) ->
     with TestClient(app) as client:
         hdrs = _headers("tenant-docpack", "kb-docpack")
         resp = client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=10000",
             headers=hdrs,
             json={
                 "title": "enterprise_docpack_spec.md",
@@ -1113,7 +1113,7 @@ def test_opensearch_online_retrieval_amends_pg_gate_and_dify(isolated_db: Path) 
 
         # 1. 入库基础标准文档
         base_resp = client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=10000",
             headers=hdrs,
             json={
                 "title": "ISO/IEC 27001-2022 信息安全管理体系要求",
@@ -1127,7 +1127,7 @@ def test_opensearch_online_retrieval_amends_pg_gate_and_dify(isolated_db: Path) 
 
         # 2. 入库 AMENDS 局部修订单
         amend_resp = client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=10000",
             headers=hdrs,
             json={
                 "title": "ISO/IEC 27001-2022 局部修订单",
@@ -1141,7 +1141,7 @@ def test_opensearch_online_retrieval_amends_pg_gate_and_dify(isolated_db: Path) 
 
         # 3. 入库并逻辑删除第三篇文档，同时在 fake_os 中人为注入其残留脏块以检验 PG 强一致可见性门控
         ghost_resp = client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=10000",
             headers=hdrs,
             json={
                 "title": "ISO/IEC 27001-2022 废弃草稿",
@@ -1273,7 +1273,7 @@ def test_legacy_office_and_xlsb_api_ingest_retrieve_and_precheck_guards(isolated
 
         # 1. .doc 入库 + DOM + Retrieve
         r_doc = client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=10000",
             headers=hdrs,
             json={
                 "title": "legacy_policy.doc",
@@ -1291,7 +1291,7 @@ def test_legacy_office_and_xlsb_api_ingest_retrieve_and_precheck_guards(isolated
 
         # 2. .xls 入库 + DOM 合并单元格验证 + Retrieve
         r_xls = client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=10000",
             headers=hdrs,
             json={
                 "title": "perf_baseline.xls",
@@ -1313,7 +1313,7 @@ def test_legacy_office_and_xlsb_api_ingest_retrieve_and_precheck_guards(isolated
 
         # 3. .ppt 入库 + DOM NOTES 层隔离验证 + Retrieve
         r_ppt = client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=10000",
             headers=hdrs,
             json={
                 "title": "dr_review.ppt",
@@ -1335,7 +1335,7 @@ def test_legacy_office_and_xlsb_api_ingest_retrieve_and_precheck_guards(isolated
 
         # 4. .xlsb 入库 + DOM 合并单元格验证 + Retrieve
         r_xlsb = client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=10000",
             headers=hdrs,
             json={
                 "title": "quota_matrix.xlsb",
@@ -1362,7 +1362,7 @@ def test_legacy_office_and_xlsb_api_ingest_retrieve_and_precheck_guards(isolated
             ("secret.ppt", "application/vnd.ms-powerpoint", _build_legacy_ppt_bytes(["x"], [], encrypted=True)),
         ]:
             enc_resp = client.post(
-                "/v1/documents",
+                "/v1/documents?wait_timeout_ms=10000",
                 headers=hdrs,
                 json={
                     "title": fname,
@@ -1381,7 +1381,7 @@ def test_legacy_office_and_xlsb_api_ingest_retrieve_and_precheck_guards(isolated
             ("shell.ppt", "application/vnd.ms-powerpoint", shell_ppt),
         ]:
             sh_resp = client.post(
-                "/v1/documents",
+                "/v1/documents?wait_timeout_ms=10000",
                 headers=hdrs,
                 json={
                     "title": fname,
@@ -1433,7 +1433,7 @@ def test_windowed_pass_runner_70_pages_stitching_heading_and_pixel_shrink(isolat
     with TestClient(app) as client:
         hdrs = _headers("tenant-win", "kb-win")
         resp = client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=10000",
             headers=hdrs,
             json={
                 "title": "system_master_70p.md",

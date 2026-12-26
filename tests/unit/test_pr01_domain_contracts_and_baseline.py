@@ -893,7 +893,7 @@ def test_pr01_ac07_external_protocols_mcp_openapi_and_15_examples(isolated_db: P
             "X-Authorized-KB-IDs": BASELINE_AUTHORIZED_KB_ID,
         }
         seed_resp = client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=10000",
             headers=seed_headers,
             json={
                 "title": BASELINE_MD_TITLE,
@@ -1173,7 +1173,7 @@ def test_pr01_ac09_markdown_diff_pdf_visible_bounds_per_char_render_and_diagnost
     scanned_bytes = build_scanned_chinese_pdf_bytes()
     with TestClient(app) as client:
         scan_resp = client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=10000",
             headers=alpha_headers,
             json={
                 "title": "纯扫描 PDF 样本",
@@ -1205,7 +1205,7 @@ def test_pr01_ac10_dual_principal_isolation_retrieve_read_upgrade_and_delete(iso
     with TestClient(app) as client:
         # 0. 先以 B 授权主体写入隔离样本并立即检出哨兵句，证明目标内容在 kb-bravo 真实存在且可检索
         bravo_seed_resp = client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=10000",
             headers=bravo_headers,
             json={
                 "title": BASELINE_BRAVO_TITLE,
@@ -1227,7 +1227,7 @@ def test_pr01_ac10_dual_principal_isolation_retrieve_read_upgrade_and_delete(iso
 
         # 1. 以 A 授权主体上传固定 Markdown v1 与修复排版后的原生中文 PDF 至 kb-alpha
         md_v1_resp = client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=10000",
             headers=alpha_headers,
             json={
                 "title": BASELINE_MD_TITLE,
@@ -1245,7 +1245,7 @@ def test_pr01_ac10_dual_principal_isolation_retrieve_read_upgrade_and_delete(iso
         assert md_v1_data["active_version"] == 1
 
         pdf_resp = client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=10000",
             headers=alpha_headers,
             json={
                 "title": BASELINE_PDF_TITLE,
@@ -1388,7 +1388,7 @@ def test_pr01_ac10_dual_principal_isolation_retrieve_read_upgrade_and_delete(iso
 
         # 6. 同 client_doc_id 换版 Markdown v2，验证引用与最新原文一致且旧条款不混入
         md_v2_resp = client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=10000",
             headers=alpha_headers,
             json={
                 "title": BASELINE_MD_TITLE,

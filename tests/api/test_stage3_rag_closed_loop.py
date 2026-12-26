@@ -43,7 +43,7 @@ def test_document_closed_loop_blue_green_and_delete(isolated_db: Path) -> None:
     with TestClient(app) as client:
         # 1. 提交 v1 文档
         v1_resp = client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=10000",
             headers=hdrs,
             json={
                 "title": "企业数据备份与恢复规范",
@@ -104,7 +104,7 @@ def test_document_closed_loop_blue_green_and_delete(isolated_db: Path) -> None:
 
         # 4. 同 client_doc_id 重传 v2 执行蓝绿切换，验证旧尾块彻底清零
         v2_resp = client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=10000",
             headers=hdrs,
             json={
                 "title": "企业数据备份与恢复规范",
@@ -163,7 +163,7 @@ def test_tombstone_draft_exemption_and_amends_policy_cascade(isolated_db: Path) 
     with TestClient(app) as client:
         # 1. 乱序入库：先上传 2025 版（声明代替 2018 版），再上传迟到的 2018 版
         resp_2025 = client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=10000",
             headers=hdrs,
             json={
                 "title": "ISO/IEC 27001-2025 信息安全管理体系要求",
@@ -176,7 +176,7 @@ def test_tombstone_draft_exemption_and_amends_policy_cascade(isolated_db: Path) 
         assert resp_2025.json()["data"]["lifecycle_status"] == "ACTIVE"
 
         resp_2018 = client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=10000",
             headers=hdrs,
             json={
                 "title": "ISO/IEC 27001-2018 信息安全管理体系要求",
@@ -225,7 +225,7 @@ def test_tombstone_draft_exemption_and_amends_policy_cascade(isolated_db: Path) 
 
         # 2. 草案豁免：上传 2026 征求意见稿声称拟代替 2025 版，2025 版必须保持 ACTIVE
         draft_resp = client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=10000",
             headers=hdrs,
             json={
                 "title": "ISO/IEC 27001-2026（征求意见稿）",
@@ -240,7 +240,7 @@ def test_tombstone_draft_exemption_and_amends_policy_cascade(isolated_db: Path) 
 
         # 3. 上传针对 2025 版的局部修订单（AMENDS），验证默认策略强制置顶 index 0
         amend_resp = client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=10000",
             headers=hdrs,
             json={
                 "title": "CORP-SEC-099-2025 局部修订通知",
@@ -301,7 +301,7 @@ def test_tombstone_draft_exemption_and_amends_policy_cascade(isolated_db: Path) 
 
         # 5. 上传正式 2027 版代替 2025 版，验证 2025 废止且其 AMENDS 修订单级联 SUPERSEDED_CASCADE
         resp_2027 = client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=10000",
             headers=hdrs,
             json={
                 "title": "ISO/IEC 27001-2027 信息安全管理体系要求",
@@ -323,7 +323,7 @@ def test_precheck_mixed_pdf_isolation_dify_and_admin_endpoints(isolated_db: Path
     with TestClient(app) as client:
         # 1. 纯图片无视觉提供方 -> 422 ERR_NO_VISION_PROVIDER
         img_resp = client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=10000",
             headers=hdrs,
             json={
                 "title": "扫描示意图.png",
@@ -337,7 +337,7 @@ def test_precheck_mixed_pdf_isolation_dify_and_admin_endpoints(isolated_db: Path
         # 2. 混合 PDF（数字页 + 扫描页）：strict 模式 422，allow_partial 模式 200 且含 NodeVisionSkip 告警
         mixed_pdf = "%PDF-1.4\nBT (Digital Operations Manual Section 1) Tj ET\n---PAGE---\n---SCAN_PAGE---"
         strict_resp = client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=10000",
             headers=hdrs,
             json={
                 "title": "混合运维手册.pdf",
@@ -350,7 +350,7 @@ def test_precheck_mixed_pdf_isolation_dify_and_admin_endpoints(isolated_db: Path
         assert strict_resp.json()["code"] == 42205
 
         partial_resp = client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=10000",
             headers=hdrs,
             json={
                 "title": "混合运维手册.pdf",

@@ -346,6 +346,46 @@ class RustFSClient:
         """异步读取指定桶与对象键的完整字节内容。"""
         return await self.get_object_range(bucket=bucket, key=key)
 
+    async def get_object_to_file(
+        self,
+        bucket: str,
+        key: str,
+        dest_path: Path,
+        *,
+        chunk_size: int = 1024 * 1024,
+    ) -> int:
+        """流式下载指定对象到本地目标文件，避免大文件整份载入内存。"""
+        target_dest = Path(dest_path)
+
+        if self.use_local_backend:
+            source_path = self.resolve_local_path(bucket, key)
+
+            def _copy_local() -> int:
+                if not source_path.is_file():
+                    raise FileNotFoundError(f"对象不存在: {bucket}/{key}")
+                target_dest.parent.mkdir(parents=True, exist_ok=True)
+                total_bytes = 0
+                with source_path.open("rb") as src, target_dest.open("wb") as dst:
+                    while True:
+                        chunk = src.read(chunk_size)
+                        if not chunk:
+                            break
+                        dst.write(chunk)
+                        total_bytes += len(chunk)
+                    dst.flush()
+                return total_bytes
+
+            return int(await self._run_sync(_copy_local))
+
+        def _download_s3() -> int:
+            client = self._get_client()
+            target_dest.parent.mkdir(parents=True, exist_ok=True)
+            with target_dest.open("wb") as dst:
+                client.download_fileobj(bucket, key, dst)
+            return int(target_dest.stat().st_size)
+
+        return int(await self._run_sync(_download_s3))
+
     async def get_object_range(
         self,
         bucket: str,

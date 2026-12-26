@@ -388,7 +388,7 @@ def test_p0_2_zip_bomb_and_zip_slip_ooxml_rejected_safely(isolated_db: Path) -> 
     docx_mime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
     with TestClient(app) as client:
         bomb_resp = client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=10000",
             headers=hdrs,
             json={
                 "title": "恶意压缩包测试",
@@ -400,7 +400,7 @@ def test_p0_2_zip_bomb_and_zip_slip_ooxml_rejected_safely(isolated_db: Path) -> 
         assert bomb_resp.json()["code"] == 41302
 
         slip_resp = client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=10000",
             headers=hdrs,
             json={
                 "title": "路径穿越压缩包测试",
@@ -442,7 +442,7 @@ def test_p1_1_amends_safety_net_order_dst_clause_and_host_protection(isolated_db
     with TestClient(app) as client:
         # 2. 构造 CITES 目标文档 + 指向该 CITES 目标的 AMENDS 修订单 + 入口引用文档
         cites_target = client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=10000",
             headers=hdrs,
             json={
                 "title": "CORP-REF-900-2025 引用目标规范",
@@ -454,7 +454,7 @@ def test_p1_1_amends_safety_net_order_dst_clause_and_host_protection(isolated_db
         cites_target_uid = cites_target.json()["data"]["doc_uid"]
 
         cites_amend = client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=10000",
             headers=hdrs,
             json={
                 "title": "CORP-AMEND-900-2025 目标修订单",
@@ -466,7 +466,7 @@ def test_p1_1_amends_safety_net_order_dst_clause_and_host_protection(isolated_db
         cites_amend_uid = cites_amend.json()["data"]["doc_uid"]
 
         entry_doc = client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=10000",
             headers=hdrs,
             json={
                 "title": "CORP-PROC-100-2025 入口业务流程规范",
@@ -495,7 +495,7 @@ def test_p1_1_amends_safety_net_order_dst_clause_and_host_protection(isolated_db
 
         # 3. 构造多条款宿主文档 + 多切块修订单（块 0 为前言，块 1 精准对应第 4.2 条）+ 若干干扰文档
         host_doc = client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=10000",
             headers=hdrs,
             json={
                 "title": "ISO/IEC 27001-2025 信息安全管理体系要求",
@@ -514,7 +514,7 @@ def test_p1_1_amends_safety_net_order_dst_clause_and_host_protection(isolated_db
 
         long_preamble = " ".join(f"前言背景说明词{i}" for i in range(420))
         multi_chunk_amend = client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=10000",
             headers=hdrs,
             json={
                 "title": "CORP-PATCH-42-2025 局部修订通知",
@@ -532,7 +532,7 @@ def test_p1_1_amends_safety_net_order_dst_clause_and_host_protection(isolated_db
 
         for idx in range(3):
             distractor = client.post(
-                "/v1/documents",
+                "/v1/documents?wait_timeout_ms=10000",
                 headers=hdrs,
                 json={
                     "title": f"辅助运维说明手册-{idx}",
@@ -622,7 +622,7 @@ def test_p1_2_blue_green_promotion_waits_for_outbox_ack_and_cleans_old_build(iso
         app.state.opensearch_gateway = os_gw
 
         v1 = client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=10000",
             headers=hdrs,
             json={
                 "title": "蓝绿切换测试规范",
@@ -742,7 +742,7 @@ def test_p1_11_default_release_yaml_validate_publish_ingest_and_retrieve(isolate
         assert pub_resp.json()["data"]["active_release_code"] == "yaml-default-release@1"
 
         ing_resp = client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=10000",
             headers=hdrs,
             json={
                 "title": "YAML 发布验证文档",
@@ -786,7 +786,7 @@ def test_p1_12_tag_filters_and_semantics_parity_opensearch_and_local(isolated_db
         app.state.opensearch_gateway = OpenSearchGateway(client=fake_os)
 
         doc_a = client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=10000",
             headers=hdrs,
             json={
                 "title": "标签文档A",
@@ -796,7 +796,7 @@ def test_p1_12_tag_filters_and_semantics_parity_opensearch_and_local(isolated_db
             },
         ).json()["data"]["doc_uid"]
         doc_b = client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=10000",
             headers=hdrs,
             json={
                 "title": "标签文档B",
@@ -806,7 +806,7 @@ def test_p1_12_tag_filters_and_semantics_parity_opensearch_and_local(isolated_db
             },
         ).json()["data"]["doc_uid"]
         _doc_c = client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=10000",
             headers=hdrs,
             json={
                 "title": "标签文档C",
@@ -869,7 +869,7 @@ def test_p1_13_opensearch_dense_vec_mapping_outbox_and_online_embedding(isolated
 
         # 1. 离线无 model_gateway 时：Outbox 自动按 2.x 默认能力协商创建索引（knn + dense_vec innerproduct）并写入确定性本地稠密向量
         offline_doc = client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=10000",
             headers=hdrs,
             json={
                 "title": "离线向量回退文档",
@@ -942,7 +942,7 @@ def test_p1_13_opensearch_dense_vec_mapping_outbox_and_online_embedding(isolated
         )
 
         vec_doc = client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=10000",
             headers=hdrs,
             json={
                 "title": "纯语义向量命中文档",
@@ -1005,7 +1005,7 @@ def test_p2_5_dify_metadata_condition_and_score_normalization(isolated_db: Path)
     app = create_ingest_app(BaseConfig(ENV="test", KB_OFFLINE_STRICT=True))
     with TestClient(app) as client:
         d1 = client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=10000",
             headers=hdrs,
             json={
                 "title": "ISO/IEC 27001-2025 安全基线规范",
@@ -1015,7 +1015,7 @@ def test_p2_5_dify_metadata_condition_and_score_normalization(isolated_db: Path)
             },
         ).json()["data"]["doc_uid"]
         d2 = client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=10000",
             headers=hdrs,
             json={
                 "title": "ISO/IEC 27002-2025 运维操作指南",
@@ -1025,7 +1025,7 @@ def test_p2_5_dify_metadata_condition_and_score_normalization(isolated_db: Path)
             },
         ).json()["data"]["doc_uid"]
         d3 = client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=10000",
             headers=hdrs,
             json={
                 "title": "CORP-NET-100-2025 网络隔离手册",
@@ -1202,7 +1202,7 @@ def test_p2_10_strict_first_chunk_max_tokens_and_debug_trace_metrics(isolated_db
         assert pub.status_code == 200, pub.text
 
         client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=10000",
             headers=hdrs,
             json={
                 "title": "分布式故障诊断手册",
@@ -1211,7 +1211,7 @@ def test_p2_10_strict_first_chunk_max_tokens_and_debug_trace_metrics(isolated_db
             },
         )
         client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=10000",
             headers=hdrs,
             json={
                 "title": "租约恢复实施细则",

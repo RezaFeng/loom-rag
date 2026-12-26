@@ -553,7 +553,7 @@ def test_finding_3_outbox_bulk_failure_retry_and_db_index_hydration(
 
     with TestClient(app) as client:
         submit_resp = client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=10000",
             headers=hdrs,
             json={
                 "title": "hydration-handbook.md",
@@ -860,7 +860,7 @@ def test_finding_5_multimodal_binary_decoders_precheck_and_vision_spi(
             ("binary.pdf", "application/pdf", pdf_bytes),
         ]:
             resp = client.post(
-                "/v1/documents",
+                "/v1/documents?wait_timeout_ms=10000",
                 headers=hdrs,
                 json={
                     "title": fname,
@@ -885,7 +885,7 @@ def test_finding_5_multimodal_binary_decoders_precheck_and_vision_spi(
         # DOCX 壳套图（<30 字符 + word/media/）无视觉服务 -> 422 / 42201
         shell_scan_bytes = _build_docx_shell_scan_bytes()
         shell_resp = client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=10000",
             headers=hdrs,
             json={
                 "title": "scanned-shell.docx",
@@ -1108,7 +1108,7 @@ def test_finding_7_auth_enforcement_service_token_and_gateway_hmac_on_v1_routes(
         assert no_tok.json()["code"] == 40101
 
         bad_tok = client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=10000",
             headers={"Authorization": "Bearer wrong-token"},
             json={"title": "blocked.md", "mime_type": "text/markdown", "content": "blocked"},
         )
@@ -1117,7 +1117,7 @@ def test_finding_7_auth_enforcement_service_token_and_gateway_hmac_on_v1_routes(
 
         # 合法服务令牌可写入并忽略伪造 X-Tenant-ID
         doc_resp = client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=10000",
             headers={
                 "Authorization": "Bearer svc-token-alpha",
                 "X-Tenant-ID": "forged-tenant",
@@ -1212,7 +1212,7 @@ def test_finding_7_auth_enforcement_service_token_and_gateway_hmac_on_v1_routes(
 
         # 合法 HMAC 签名写入与检索 -> 200
         hmac_doc_resp = client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=10000",
             headers=hmac_headers,
             json={
                 "title": "hmac-secured.md",

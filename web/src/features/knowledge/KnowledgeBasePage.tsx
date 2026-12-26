@@ -375,6 +375,14 @@ export function KnowledgeBasePage({
               </div>
             );
           }
+          if (doc.runStatus === 'CANCELLED') {
+            return (
+              <div className="flex flex-col gap-0.5 max-w-[220px]" title={doc.errorDetail || '任务已协作中止'}>
+                <span className="text-[12px] font-medium text-semantic-warning-ink whitespace-nowrap">已中止</span>
+                <span className="text-[11px] text-nw-muted truncate">{doc.errorDetail || '用户已取消本次解析任务'}</span>
+              </div>
+            );
+          }
           if (doc.ingestStatus === 'FAILED' || doc.ingestStatus === 'POISONED') {
             const reason = doc.errorDetail || doc.errorCode || (doc.ingestStatus === 'POISONED' ? '连续崩溃已熔断隔离' : '解析流水线异常');
             return (
@@ -406,6 +414,7 @@ export function KnowledgeBasePage({
         cell: ({ row }) => {
           const doc = row.original;
           if (doc.lifecycleStatus === 'ABOLISHED') return <AppBadge tone="neutral">已归档</AppBadge>;
+          if (doc.runStatus === 'CANCELLED') return <AppBadge tone="warning">已中止</AppBadge>;
           if (doc.ingestStatus === 'PROCESSING') return <AppBadge tone="info">解析中</AppBadge>;
           if (doc.ingestStatus === 'QUEUED') return <AppBadge tone="warning">排队中</AppBadge>;
           if (doc.ingestStatus === 'POISONED') return <AppBadge tone="danger">已隔离</AppBadge>;

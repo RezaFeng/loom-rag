@@ -110,15 +110,7 @@ def create_app(settings: BaseConfig | None = None) -> FastAPI:
     )
     application.state.settings = config
 
-    application.add_middleware(RequestBodyBudgetMiddleware)
     application.add_middleware(GZipMiddleware, minimum_size=1000)
-    application.add_middleware(
-        CORSMiddleware,
-        allow_origins=config.ALLOW_ORIGINS,
-        allow_credentials=config.ALLOW_CREDENTIALS,
-        allow_methods=config.ALLOW_METHODS,
-        allow_headers=config.ALLOW_HEADERS,
-    )
     application.add_middleware(
         RequestContextMiddleware,
         log_headers=debug,
@@ -134,6 +126,14 @@ def create_app(settings: BaseConfig | None = None) -> FastAPI:
         ],
         sensitive_headers=config.SENSITIVE_HEADERS,
         mask_sensitive_headers=config.MASK_SENSITIVE_HEADERS,
+    )
+    application.add_middleware(RequestBodyBudgetMiddleware)
+    application.add_middleware(
+        CORSMiddleware,
+        allow_origins=config.ALLOW_ORIGINS,
+        allow_credentials=config.ALLOW_CREDENTIALS,
+        allow_methods=config.ALLOW_METHODS,
+        allow_headers=config.ALLOW_HEADERS,
     )
 
     register_exception_handlers(application, debug)

@@ -744,7 +744,7 @@ async def _is_storage_object_referenced(
     if not object_key:
         return False
     if bucket == storage.bucket_raw:
-        if raw_write_lease_registry.has_other_active_lease(object_key, exclude_token_id=exclude_lease_token_id):
+        if await raw_write_lease_registry.has_other_active_lease_distributed(object_key, exclude_token_id=exclude_lease_token_id):
             return True
         doc_hit = (
             await db.execute(
@@ -815,13 +815,16 @@ async def _delete_storage_object_if_unreferenced(
     if not object_key:
         return False
     try:
-        if await _is_storage_object_referenced(
+        referenced = await _is_storage_object_referenced(
             db,
             storage=storage,
             bucket=bucket,
             object_key=object_key,
             exclude_lease_token_id=exclude_lease_token_id,
-        ):
+        )
+        if db.in_transaction():
+            await db.rollback()
+        if referenced:
             return False
         return bool(await storage.delete_object(bucket, object_key))
     except Exception:  # noqa: BLE001
@@ -2270,7 +2273,7 @@ async def submit_document(
         await db.rollback()
 
     raw_object_key = RustFSClient.build_raw_key(doc_sha256)
-    lease_token = raw_write_lease_registry.acquire(
+    lease_token = await raw_write_lease_registry.acquire_distributed(
         raw_object_key,
         ttl_seconds=float(cfg.KB_RAW_OBJECT_LEASE_GRACE_SECONDS),
     )
@@ -2344,7 +2347,7 @@ async def submit_document(
                 )
             raise
     finally:
-        raw_write_lease_registry.release(lease_token)
+        await raw_write_lease_registry.release_distributed(lease_token)
 
     accept_data = accept_res.data
     if accept_data is None:
@@ -2438,7 +2441,7 @@ async def submit_document(
             lifecycle_status=lifecycle_status,
             ingest_status=ingest_status,
         )
-        if run_status == IngestRunStatus.FAILED.value:
+        if run_status in {IngestRunStatus.FAILED.value, IngestRunStatus.POISONED.value}:
             raw_code = str(error_code or "")
             code = int(raw_code) if raw_code.isdigit() else 50020
             raise CustomException(
@@ -2446,7 +2449,7 @@ async def submit_document(
                 detail=error_detail or f"文档异步入库执行失败: run_uid={run_uid}",
                 custom_code=code,
             )
-        if run_status == IngestRunStatus.CANCELLED.value:
+        if run_status in {IngestRunStatus.CANCELLED.value, IngestRunStatus.SUPERSEDED.value}:
             return {
                 **receipt,
                 "http_status": 200,
@@ -3601,9 +3604,13 @@ async def reparse_document(
     if doc is None:
         raise CustomException(status_code=404, detail=f"文档不存在: doc_uid={doc_uid}", custom_code=40401)
 
-    cfg = settings or get_config()
-    storage = _resolve_storage_client(storage_client, cfg)
-    raw_bytes = await _storage_get_bytes(storage, storage.bucket_raw, doc.raw_object_key)
+    doc_uid_val = str(doc.doc_uid)
+    doc_title = str(doc.title)
+    doc_mime = str(doc.mime_type)
+    doc_client_id = doc.client_doc_id
+    doc_effective_date = doc.effective_date
+    doc_raw_key = str(doc.raw_object_key)
+    doc_sha256_val = str(doc.doc_sha256)
 
     caller_tags: list[str] = []
     directory_id: str | None = None
@@ -3617,28 +3624,51 @@ async def reparse_document(
             if isinstance(raw_dir, str) and raw_dir:
                 directory_id = raw_dir
 
-    return await submit_document(
-        db,
-        tenant_id=tenant_id,
-        kb_id=kb_id,
-        title=doc.title,
-        raw_bytes=raw_bytes,
-        mime_type=doc.mime_type,
-        client_doc_id=doc.client_doc_id,
-        mode="replace",
-        target_doc_uid=doc.doc_uid,
-        submission_key=submission_key,
-        effective_date=doc.effective_date,
-        caller_tags=caller_tags,
-        directory_id=directory_id,
-        force_reparse=True,
-        wait_timeout_ms=wait_timeout_ms,
-        actor=actor,
-        trace_id=trace_id,
-        settings=cfg,
-        storage_client=storage,
-        vision_registry=vision_registry,
-    )
+    # 在执行远端 RustFS 下载前彻底结束前置只读事务，严禁跨存储 I/O 持有数据库连接/事务锁
+    if db.in_transaction():
+        await db.rollback()
+
+    cfg = settings or get_config()
+    storage = _resolve_storage_client(storage_client, cfg)
+    temp_dir = Path(cfg.KB_UPLOAD_TEMP_DIR)
+    await asyncio.to_thread(temp_dir.mkdir, parents=True, exist_ok=True)
+    tmp_path = temp_dir / f"reparse_{generate_uuid7()}.tmp"
+    try:
+        try:
+            byte_size = await storage.get_object_to_file(storage.bucket_raw, doc_raw_key, tmp_path)
+        except FileNotFoundError as exc:
+            raise CustomException(
+                status_code=404,
+                detail=f"文档原件对象不存在: key={doc_raw_key}",
+                custom_code=40404,
+            ) from exc
+
+        return await submit_document(
+            db,
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            title=doc_title,
+            raw_file_path=tmp_path,
+            raw_byte_size=byte_size,
+            raw_sha256=doc_sha256_val,
+            mime_type=doc_mime,
+            client_doc_id=doc_client_id,
+            mode="replace",
+            target_doc_uid=doc_uid_val,
+            submission_key=submission_key,
+            effective_date=doc_effective_date,
+            caller_tags=caller_tags,
+            directory_id=directory_id,
+            force_reparse=True,
+            wait_timeout_ms=wait_timeout_ms,
+            actor=actor,
+            trace_id=trace_id,
+            settings=cfg,
+            storage_client=storage,
+            vision_registry=vision_registry,
+        )
+    finally:
+        await asyncio.to_thread(tmp_path.unlink, missing_ok=True)
 
 
 async def update_canonical_tag(

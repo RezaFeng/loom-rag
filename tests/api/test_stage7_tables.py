@@ -263,7 +263,7 @@ def test_query_dsl_filters_group_by_aggregations_order_limit_summary_and_fuzzy_c
 
     with TestClient(app) as client:
         submit_resp = client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=10000",
             headers=_headers(tenant_id, kb_id),
             json={
                 "title": "ops_metrics.md",
@@ -440,7 +440,7 @@ def test_tenant_isolation_active_build_visibility_and_delete_cleanup(isolated_db
     with TestClient(app) as client:
         # 1. 租户 A 上传 v1（22 行）
         v1_resp = client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=10000",
             headers=_headers(tenant_a, kb_1),
             json={
                 "title": "service_ledger.md",
@@ -464,7 +464,7 @@ def test_tenant_isolation_active_build_visibility_and_delete_cleanup(isolated_db
 
         # 3. 蓝绿升级至 v2（28 行）：旧 build 的 v1_table_uid 必须自动隐藏，仅 v2_table_uid 可见
         v2_resp = client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=10000",
             headers=_headers(tenant_a, kb_1),
             json={
                 "title": "service_ledger.md",
@@ -668,7 +668,7 @@ def test_future_effective_date_structured_tables_hidden_everywhere(isolated_db: 
 
     with TestClient(app) as client:
         submit_resp = client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=10000",
             headers=_headers(tenant_id, kb_id),
             json={
                 "title": "future_metrics.md",
@@ -743,7 +743,7 @@ def test_delete_document_route_cleans_parquet_and_closes_fallback_storage(
 
     with TestClient(app) as client:
         submit_resp = client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=10000",
             headers=_headers(tenant_id, kb_id),
             json={
                 "title": "cleanup_metrics.md",

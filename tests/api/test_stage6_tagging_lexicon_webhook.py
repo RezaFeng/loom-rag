@@ -282,7 +282,7 @@ def test_lexicon_bootstrap_ik_etag_304_and_db_synonym_retrieval_expansion(isolat
     with TestClient(app) as client:
         # 1) 入库测试文档
         upload_resp = client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=10000",
             headers=hdrs,
             json={
                 "filename": "zero_trust_policy.md",
@@ -802,7 +802,7 @@ def test_skeleton_tag_cache_tenant_isolation_and_h1_section_scoped_ingest_chunks
     )
     with TestClient(app) as client:
         sub = client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=10000",
             headers=hdrs,
             json={
                 "title": "企业平台操作手册",

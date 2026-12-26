@@ -382,15 +382,22 @@ def test_pr05_ac03_precheck_rejections_zero_runs(
             assert r_img.status_code == 422, r_img.text
             assert r_img.json()["code"] == 42201
 
-            # 3. 加密 PDF 特征 -> 422/42202
-            encrypted_pdf_stub = b"%PDF-1.7\n1 0 obj << /Encrypt 2 0 R >> endobj\n%%EOF"
+            # 3. 真实密码加密 PDF（pikepdf 生成）-> 精确断言 422/42202
+            import io
+
+            import pikepdf
+
+            enc_buf = io.BytesIO()
+            with pikepdf.Pdf.new() as pdf:
+                pdf.add_blank_page(page_size=(595, 842))
+                pdf.save(enc_buf, encryption=pikepdf.Encryption(owner="owner-secret", user="user-secret", R=4))
             r_enc = await client.post(
                 "/v1/documents/upload",
                 headers=headers,
-                files={"file": ("locked.pdf", encrypted_pdf_stub, "application/pdf")},
+                files={"file": ("locked.pdf", enc_buf.getvalue(), "application/pdf")},
             )
             assert r_enc.status_code == 422, r_enc.text
-            assert r_enc.json()["code"] in {42201, 42202}
+            assert r_enc.json()["code"] == 42202
 
             runs_cnt, outbox_cnt = await _count_runs_and_outbox("tenant-pr05", kb_id)
             assert runs_cnt == 0
@@ -568,7 +575,78 @@ def test_pr05_ac05_ac06_ac07_ac09_zero_wait_idempotency_cancel_and_broker_down(
             assert r_late_cancel.status_code == 409, r_late_cancel.text
             assert r_late_cancel.json()["code"] == 40921
 
+            # 6. AC07 (PR05-SPEC-03): 短等待期间 Worker 在超时前完成 -> 返回 HTTP 200 COMPLETED
+            async def _drive_worker_short_wait() -> None:
+                for _ in range(50):
+                    await asyncio.sleep(0.05)
+                    async with db_session.AsyncSessionLocal() as probe_db:
+                        queued_row = (
+                            await probe_db.execute(
+                                select(KbIngestRun)
+                                .where(
+                                    KbIngestRun.tenant_id == "tenant-pr05",
+                                    KbIngestRun.kb_id == kb_id,
+                                    KbIngestRun.run_status == IngestRunStatus.QUEUED.value,
+                                )
+                                .order_by(KbIngestRun.id.desc())
+                                .limit(1),
+                            )
+                        ).scalar_one_or_none()
+                    if queued_row is not None:
+                        async with db_session.AsyncSessionLocal() as wdb:
+                            await execute_claimed_ingest_run(
+                                wdb,
+                                tenant_id="tenant-pr05",
+                                kb_id=kb_id,
+                                doc_uid=str(queued_row.doc_uid),
+                                run_uid=str(queued_row.run_uid),
+                                worker_id="pr05-short-wait-worker",
+                                settings=base_settings,
+                                storage_client=storage,
+                            )
+                        return
+
+            worker_bg = asyncio.create_task(_drive_worker_short_wait())
+            try:
+                r_sync_ok = await client.post(
+                    "/v1/documents/upload?wait_timeout_ms=5000",
+                    headers={**headers, "Idempotency-Key": "pr05-ac07-short-wait-200"},
+                    files={"file": ("short-wait-200.md", b"# Short Wait 200\nCompleted before timeout.", "text/markdown")},
+                )
+            finally:
+                await worker_bg
+            assert r_sync_ok.status_code == 200, r_sync_ok.text
+            assert r_sync_ok.json()["data"]["ingest_status"] == "COMPLETED"
+            assert r_sync_ok.json()["data"]["build_uid"] is not None
+
+            # 7. AC07 (PR05-SPEC-03): 上传流中途取消/断开时彻底清理临时文件并归零临时盘预算
+            from app.services.ingestion.upload_streaming import (
+                stream_reader_to_bounded_temp_file,
+                temp_disk_budget_tracker,
+            )
+
+            chunks_emitted = 0
+
+            async def _aborting_reader(_size: int) -> bytes:
+                nonlocal chunks_emitted
+                chunks_emitted += 1
+                if chunks_emitted == 1:
+                    return b"X" * 2048
+                raise asyncio.CancelledError("client disconnected mid-upload")
+
+            budget_before = temp_disk_budget_tracker.used_bytes
+            with pytest.raises(asyncio.CancelledError):
+                async with stream_reader_to_bounded_temp_file(
+                    _aborting_reader,
+                    max_upload_bytes=1024 * 1024,
+                    temp_dir=base_settings.KB_UPLOAD_TEMP_DIR,
+                    temp_disk_budget_bytes=1024 * 1024,
+                ):
+                    pass
+            assert temp_disk_budget_tracker.used_bytes == budget_before
+
     asyncio.run(_run())
+    assert list(Path(base_settings.KB_UPLOAD_TEMP_DIR).glob("upload_*.tmp")) == []
 
 
 def test_pr05_ac08_raw_object_rollback_with_concurrent_write_lease_protection(

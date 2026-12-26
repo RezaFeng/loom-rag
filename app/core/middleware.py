@@ -91,9 +91,8 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
             return
 
         content_length_raw = request.headers.get("content-length")
-        transfer_encoding = request.headers.get("transfer-encoding", "").lower()
-        if content_length_raw is None and "chunked" in transfer_encoding:
-            log_payload["body_skipped"] = "chunked_stream"
+        if content_length_raw is None:
+            log_payload["body_skipped"] = "missing_content_length"
             return
 
         if content_length_raw is not None:

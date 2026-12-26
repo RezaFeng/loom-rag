@@ -37,6 +37,7 @@ const MonitorPage = lazy(() =>
   import('@/features/monitor/MonitorPage').then((m) => ({ default: m.MonitorPage })),
 );
 import {
+  ApiClientError,
   downloadJsonFile,
   kbApi,
   mapDocumentRecord,
@@ -406,14 +407,24 @@ export function App() {
           }
         >();
 
-        for (const res of runResults) {
-          if (res.status !== 'fulfilled') continue;
+        for (let idx = 0; idx < runResults.length; idx += 1) {
+          const res = runResults[idx];
+          if (res.status !== 'fulfilled') {
+            if (res.reason instanceof ApiClientError && (res.reason.status === 404 || res.reason.status === 403)) {
+              const staleRunUid = runTargets[idx]?.runUid;
+              if (staleRunUid) {
+                removeTrackedRun(staleRunUid);
+              }
+            }
+            continue;
+          }
           const { doc, run } = res.value;
+          const isDegradedOutcome = run.run_status === 'SUCCEEDED' && (run.outcome === 'PARTIAL' || run.outcome === 'DEGRADED');
           const nextIngestStatus = (run.ingest_status ||
-            (run.run_status === 'SUCCEEDED'
-              ? 'COMPLETED'
-              : run.run_status === 'DEGRADED'
-                ? 'COMPLETED_WITH_DEGRADATION'
+            (isDegradedOutcome
+              ? 'COMPLETED_WITH_DEGRADATION'
+              : run.run_status === 'SUCCEEDED'
+                ? 'COMPLETED'
                 : run.run_status === 'FAILED' || run.run_status === 'CANCELLED' || run.run_status === 'SUPERSEDED'
                   ? 'FAILED'
                   : run.run_status === 'POISONED'
@@ -435,7 +446,6 @@ export function App() {
 
           const isTerminal =
             run.run_status === 'SUCCEEDED' ||
-            run.run_status === 'DEGRADED' ||
             run.run_status === 'FAILED' ||
             run.run_status === 'CANCELLED' ||
             run.run_status === 'POISONED' ||
@@ -446,13 +456,13 @@ export function App() {
             removeTrackedRun(run.run_uid);
             if (!notifiedTerminalRunsRef.current.has(run.run_uid)) {
               notifiedTerminalRunsRef.current.add(run.run_uid);
-              if (run.run_status === 'SUCCEEDED') {
-                pushToast(`「${doc.title}」后台解析与索引构建已完成`, 'success');
-              } else if (run.run_status === 'DEGRADED') {
+              if (isDegradedOutcome) {
                 pushToast(
                   `「${doc.title}」已完成解析（含 ${Array.isArray(run.warnings) ? run.warnings.length : 0} 项降级告警）`,
                   'warning',
                 );
+              } else if (run.run_status === 'SUCCEEDED') {
+                pushToast(`「${doc.title}」后台解析与索引构建已完成`, 'success');
               } else if (run.run_status === 'CANCELLED') {
                 pushToast(`「${doc.title}」入库解析任务已中止`, 'warning');
               } else {

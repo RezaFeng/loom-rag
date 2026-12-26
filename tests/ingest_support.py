@@ -77,7 +77,7 @@ def _should_drive_test_worker(scope: dict[str, Any]) -> bool:
             return int(params["wait_timeout_ms"][0]) > 0
         except (ValueError, IndexError):
             return False
-    return is_json_submit
+    return False
 
 
 class _TestWorkerObservationMiddleware:

@@ -539,7 +539,7 @@ def test_cooperative_cancel_endpoint_tenant_isolation_and_no_promotion(
         assert idempotent_resp.json()["data"]["already_terminal"] is True
 
         done_resp = client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=10000",
             headers=headers_a,
             json={"title": "done.md", "content": "# 标题\n已完成构建的文档正文", "mime_type": "text/markdown"},
         )
@@ -606,7 +606,7 @@ def test_page_preview_renderer_svg_png_and_endpoint_isolation(
 
     with TestClient(test_app) as client:
         submit_resp = client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=10000",
             headers=headers_a,
             json={
                 "title": "ISO/IEC 27001-2022 信息安全要求",
@@ -679,7 +679,7 @@ def test_citations_include_preview_url_unit_and_retrieve_api(
     test_app = create_ingest_app(BaseConfig(ENV="test", RUSTFS_LOCAL_DIR=str(isolated_rustfs_local_dir)))
     with TestClient(test_app) as client:
         sub = client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=10000",
             headers=headers,
             json={
                 "title": "审计规范",

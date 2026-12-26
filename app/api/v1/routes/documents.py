@@ -141,9 +141,9 @@ async def create_document(
         Query(
             ge=0,
             le=60000,
-            description="只读观察等待超时毫秒数（0 表示直接异步受理返回 202）",
+            description="只读观察等待超时毫秒数（默认 0 表示直接异步受理返回 202）",
         ),
-    ] = 8000,
+    ] = 0,
 ) -> JSONResponse:
     """接收内联文档提交，执行同步预检、幂等校验、显式新建/换版并写入事务发件箱。"""
     settings: BaseConfig = getattr(request.app.state, "settings", None) or get_config()

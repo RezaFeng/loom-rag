@@ -471,7 +471,7 @@ def test_e2e_pdf_ofd_family_dag_furniture_demotion_vision_and_retrieve(isolated_
             scan_pages=1,
         )
         resp_pdf = client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=10000",
             headers=hdrs,
             json={
                 "title": "cloud_arch_whitepaper.pdf",
@@ -538,7 +538,7 @@ def test_e2e_pdf_ofd_family_dag_furniture_demotion_vision_and_retrieve(isolated_
         # 2. OFD 文档走通 pdf-multimodal DAG 并成功召回
         ofd_bytes = _build_ofd_bytes()
         resp_ofd = client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=10000",
             headers=hdrs,
             json={
                 "title": "electronic_archive.ofd",
@@ -590,7 +590,7 @@ def test_e2e_image_family_octet_stream_auto_routing_png_and_multipage_tiff(isola
         # 1. PNG 以 application/octet-stream 上传 -> 魔数自动路由 image-vision
         png_bytes = _make_png(b"stage4-octet-png")
         resp_png = client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=10000",
             headers=hdrs,
             json={
                 "title": "uploaded_blob_without_ext",
@@ -624,7 +624,7 @@ def test_e2e_image_family_octet_stream_auto_routing_png_and_multipage_tiff(isola
         # 2. 2 页 TIFF 以 application/octet-stream 上传 -> 自动路由 image-vision 且两页独立解析无缓存碰撞
         tiff_bytes = _build_multipage_tiff_bytes(page_count=2)
         resp_tiff = client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=10000",
             headers=hdrs,
             json={
                 "title": "multipage_scan_blob",
@@ -680,7 +680,7 @@ def test_e2e_office_doc_family_docx_shell_scan_and_ppt_notes(isolated_db: Path) 
         # 1. 壳套图 .docx -> office-document DAG -> vision.resolve
         docx_bytes = _build_docx_shell_scan_bytes(_make_png(b"stage4-docx-shell"))
         resp_docx = client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=10000",
             headers=hdrs,
             json={
                 "title": "scanned_contract.docx",
@@ -721,7 +721,7 @@ def test_e2e_office_doc_family_docx_shell_scan_and_ppt_notes(isolated_db: Path) 
             notes_lines=["内部汇报提示：PPT-SPEAKER-NOTE-ONLY-9090 仅供讲师口播参考。"],
         )
         resp_ppt = client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=10000",
             headers=hdrs,
             json={
                 "title": "observability_roadmap.ppt",
@@ -799,7 +799,7 @@ def test_e2e_spreadsheet_family_xlsx_xlsb_and_csv_dags(isolated_db: Path) -> Non
 
         for filename, raw_bytes, mime_type, query in cases:
             resp = client.post(
-                "/v1/documents",
+                "/v1/documents?wait_timeout_ms=10000",
                 headers=hdrs,
                 json={
                     "title": filename,
@@ -852,7 +852,7 @@ def test_e2e_markup_text_family_markdown_and_html_dags(isolated_db: Path) -> Non
         # 1. Markdown
         md_content = "# 第1章 数据治理规范\n## 1.1 敏感字段脱敏\n生产日志落盘前必须对身份证号与访问令牌执行不可逆掩码处理 MD-MASK-2026。\n"
         resp_md = client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=10000",
             headers=hdrs,
             json={
                 "title": "data_governance.md",
@@ -886,7 +886,7 @@ def test_e2e_markup_text_family_markdown_and_html_dags(isolated_db: Path) -> Non
             "</body></html>"
         )
         resp_html = client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=10000",
             headers=hdrs,
             json={
                 "title": "dr_runbook.html",

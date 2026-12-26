@@ -160,6 +160,36 @@ describe('PR05 控制台流式上传、动态能力、幂等重连与刷新恢�
         ]);
       }
       if (url.includes('/v1/documents')) {
+        if (uploadAttempt >= 2) {
+          return jsonResponse({
+            records: [
+              {
+                doc_uid: 'doc-pr05-001',
+                kb_id: 'kb-pr05',
+                title: 'pr05-sample.md',
+                mime_type: 'text/markdown',
+                std_series_key: 'DOC-v1',
+                active_version: 0,
+                latest_version: 1,
+                lifecycle_status: 'DRAFT',
+                ingest_status: cancelCalls.length > 0 ? 'FAILED' : 'QUEUED',
+                run_uid: 'run-pr05-001',
+                run_status: cancelCalls.length > 0 ? 'CANCELLED' : 'QUEUED',
+                current_stage: cancelCalls.length > 0 ? 'cancelled' : 'queued',
+                ingest_progress: cancelCalls.length > 0 ? 0 : 10,
+                chunk_count: 0,
+                table_count: 0,
+                page_count: 1,
+                total_tokens: 0,
+                tags: [],
+                directory_id: '',
+                updated_at: '2026-12-26T10:00:00Z',
+              },
+            ],
+            now_page: 1,
+            total: 1,
+          });
+        }
         return jsonResponse({ records: [], now_page: 1, total: 0 });
       }
       return jsonResponse({});
@@ -199,12 +229,21 @@ describe('PR05 控制台流式上传、动态能力、幂等重连与刷新恢�
     expect(uploadCalls[1].idempotencyKey).toBe(uploadCalls[0].idempotencyKey);
     expect(uploadCalls[1].url).toContain('wait_timeout_ms=0');
 
-    // 5. 活跃 run_uid 已持久化到 localStorage 以支撑刷新恢复
+    // 5. 活跃 run_uid 已持久化到 localStorage 以支撑刷新恢复，并可在列表点击取消任务
     await waitFor(() => {
       const saved = window.localStorage.getItem('loom_rag_active_runs_v1');
       expect(saved).toContain('run-pr05-001');
     });
-    expect(cancelCalls).toHaveLength(0);
+
+    const cancelBtn = await screen.findByRole('button', { name: /取消解析|中止/ });
+    await user.click(cancelBtn);
+    await waitFor(() => {
+      expect(cancelCalls).toHaveLength(1);
+    });
+    expect(await screen.findAllByText('已中止')).not.toHaveLength(0);
+    await waitFor(() => {
+      expect(window.localStorage.getItem('loom_rag_active_runs_v1')).toBeNull();
+    });
   });
 
   it('页面刷新后从 localStorage 恢复活跃 run_uid 并立即查询服务端真实进度', async () => {

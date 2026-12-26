@@ -12,7 +12,11 @@ import zlib
 from pathlib import Path
 from typing import Any
 
+import olefile
+import pikepdf
+import pypdfium2 as pdfium
 from loguru import logger
+from PIL import Image
 
 from app.core.custom_exception import CustomException
 from app.documents.decoders import (
@@ -459,6 +463,242 @@ def _file_has_scan_marker(file_path: Path, *, chunk_size: int = 262_144) -> bool
             tail = window[-overlap:] if len(window) >= overlap else window
 
 
+def _precheck_pdf_file_bounded(
+    file_path: Path,
+    *,
+    has_vision: bool,
+    vision_policy: str,
+) -> list[dict[str, Any]]:
+    """基于文件路径直接采样预检 PDF（加密/纯扫描/混合扫描页），避免将 100 MiB PDF 整份读入内存。"""
+    warnings: list[dict[str, Any]] = []
+    try:
+        with pikepdf.open(file_path) as pdf:
+            if pdf.is_encrypted:
+                raise CustomException(
+                    status_code=422,
+                    detail="ERR_ENCRYPTED_DOCUMENT: 检测到加密 PDF 文档，请先解除密码保护",
+                    custom_code=42202,
+                )
+            total_pages = len(pdf.pages)
+    except CustomException:
+        raise
+    except pikepdf.PasswordError as exc:
+        raise CustomException(
+            status_code=422,
+            detail="ERR_ENCRYPTED_DOCUMENT: 检测到加密 PDF 文档，请先解除密码保护",
+            custom_code=42202,
+        ) from exc
+    except Exception:  # noqa: BLE001
+        with file_path.open("rb") as handle:
+            head = handle.read(65_536)
+        if b"/Encrypt" in head:
+            raise CustomException(
+                status_code=422,
+                detail="ERR_ENCRYPTED_DOCUMENT: 检测到加密 PDF 文档，请先解除密码保护",
+                custom_code=42202,
+            ) from None
+        if not has_vision:
+            raise CustomException(
+                status_code=422,
+                detail="ERR_NO_VISION_PROVIDER: 检测到纯扫描或无法提取文字层的 PDF 且未配置可用视觉解析服务",
+                custom_code=42201,
+            ) from None
+        return warnings
+
+    if total_pages <= 0:
+        if not has_vision:
+            raise CustomException(
+                status_code=422,
+                detail="ERR_NO_VISION_PROVIDER: 检测到空页或纯扫描 PDF 且未配置可用视觉解析服务",
+                custom_code=42201,
+            )
+        return warnings
+
+    if total_pages <= _PDF_PRECHECK_MAX_SAMPLES:
+        sampled_indices = list(range(total_pages))
+    else:
+        step = max(1, total_pages // _PDF_PRECHECK_MAX_SAMPLES)
+        sampled_indices = list(range(0, total_pages, step))[:_PDF_PRECHECK_MAX_SAMPLES]
+
+    digital_pages = 0
+    scan_pages = 0
+    pdf_doc = pdfium.PdfDocument(str(file_path))
+    try:
+        for idx in sampled_indices:
+            page = pdf_doc[idx]
+            textpage = page.get_textpage()
+            try:
+                text = textpage.get_text_range() or ""
+            finally:
+                textpage.close()
+                page.close()
+            if len(re.sub(r"\s+", "", text)) >= 10:
+                digital_pages += 1
+            else:
+                scan_pages += 1
+    finally:
+        pdf_doc.close()
+
+    if digital_pages == 0 and not has_vision:
+        raise CustomException(
+            status_code=422,
+            detail="ERR_NO_VISION_PROVIDER: 检测到纯扫描 PDF 且未配置可用视觉解析服务",
+            custom_code=42201,
+        )
+    if digital_pages > 0 and scan_pages > 0 and not has_vision:
+        if vision_policy == "allow_partial":
+            warnings.append(
+                {
+                    "code": "PARTIAL_VISION_SKIPPED",
+                    "message": "文档包含扫描页，已按 allow_partial 策略跳过扫描页并放行数字页",
+                    "total_pages": total_pages,
+                    "sampled_pages": len(sampled_indices),
+                    "scan_pages": scan_pages,
+                },
+            )
+        else:
+            raise CustomException(
+                status_code=422,
+                detail="ERR_PARTIAL_VISION_REQUIRED: 混合 PDF 包含扫描页，请配置视觉服务或显式指定 allow_partial",
+                custom_code=42205,
+            )
+    return warnings
+
+
+def _precheck_zip_file_bounded(
+    file_path: Path,
+    *,
+    doc_format: DocumentFormat,
+    has_vision: bool,
+    max_uncompressed_bytes: int,
+    max_compression_ratio: float,
+    max_entries: int,
+) -> None:
+    """基于文件路径流式校验 ZIP/Office/OFD 容器边界、Zip Slip、加密条目与壳套图扫描件，零整包载入内存。"""
+    total_uncompressed = 0
+    media_count = 0
+    visible_chars = 0
+    try:
+        with zipfile.ZipFile(file_path, "r") as zf:
+            infos = zf.infolist()
+            if len(infos) > max_entries:
+                raise CustomException(
+                    status_code=422,
+                    detail=f"ERR_ZIP_BOMB: 压缩包条目数 {len(infos)} 超过上限 {max_entries}",
+                    custom_code=42204,
+                )
+            for info in infos:
+                name = info.filename.replace("\\", "/")
+                if name.startswith("/") or ".." in name.split("/"):
+                    raise CustomException(
+                        status_code=422,
+                        detail=f"ERR_ZIP_SLIP: 检测到非法路径穿越条目 {info.filename}",
+                        custom_code=42204,
+                    )
+                if info.flag_bits & 0x1:
+                    raise CustomException(
+                        status_code=422,
+                        detail="ERR_ENCRYPTED_DOCUMENT: 检测到加密压缩包条目，请先解除密码保护",
+                        custom_code=42202,
+                    )
+                if info.compress_size > 0 and (info.file_size / info.compress_size) > max_compression_ratio:
+                    raise CustomException(
+                        status_code=422,
+                        detail="ERR_ZIP_BOMB: 检测到异常压缩比，疑似 ZIP 炸弹",
+                        custom_code=42204,
+                    )
+                total_uncompressed += info.file_size
+                if total_uncompressed > max_uncompressed_bytes:
+                    raise CustomException(
+                        status_code=422,
+                        detail=f"ERR_ZIP_BOMB: 压缩包解压后总大小超过上限 {max_uncompressed_bytes} 字节",
+                        custom_code=42204,
+                    )
+                lower_name = name.lower()
+                if any(seg in lower_name for seg in ("/media/", "/res/")) and lower_name.endswith((".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp")):
+                    media_count += 1
+                elif doc_format in _SHELL_SCAN_FORMATS and lower_name.endswith(".xml") and visible_chars < _SHELL_SCAN_MIN_CHARS:
+                    with zf.open(info, "r") as member:
+                        xml_sample = member.read(262_144)
+                    try:
+                        root = ET.fromstring(xml_sample)  # noqa: S314
+                        text_content = "".join(root.itertext())
+                        visible_chars += len(re.sub(r"\s+", "", text_content))
+                    except ET.ParseError:
+                        pass
+    except CustomException:
+        raise
+    except (zipfile.BadZipFile, zlib.error, OSError) as exc:
+        raise CustomException(
+            status_code=422,
+            detail="ERR_BAD_ZIP: 压缩包或 Office/OFD 文件损坏，无法解压",
+            custom_code=42204,
+        ) from exc
+
+    if doc_format in _SHELL_SCAN_FORMATS and visible_chars < _SHELL_SCAN_MIN_CHARS and media_count > 0 and not has_vision:
+        raise CustomException(
+            status_code=422,
+            detail=(
+                f"ERR_NO_VISION_PROVIDER: 检测到 {doc_format.value.upper()} 壳套图扫描文档"
+                f"（可见正文 {visible_chars} 字、内嵌图片 {media_count} 张），且未配置可用视觉解析服务"
+            ),
+            custom_code=42201,
+        )
+
+
+def _precheck_image_file_bounded(
+    file_path: Path,
+    *,
+    doc_format: DocumentFormat,
+    has_vision: bool,
+) -> None:
+    """基于文件路径直接检查图像边界与视觉依赖，避免整图读入内存。"""
+    tiff_pages = 1
+    try:
+        with Image.open(file_path) as img:
+            tiff_pages = int(getattr(img, "n_frames", 1) or 1)
+    except Image.DecompressionBombError as exc:
+        raise CustomException(
+            status_code=422,
+            detail="ERR_IMAGE_BOMB: 图像像素总量超出安全上限",
+            custom_code=42204,
+        ) from exc
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("图像文件预检 Pillow 边界探查跳过非标准测试图像: {}", exc)
+
+    if not has_vision:
+        if doc_format == DocumentFormat.TIFF:
+            detail = f"ERR_NO_VISION_PROVIDER: 未配置可用视觉解析服务，无法解析 {tiff_pages} 页 TIFF 图像文档"
+        else:
+            detail = "ERR_NO_VISION_PROVIDER: 未配置可用视觉解析服务，无法解析纯图片文档"
+        raise CustomException(
+            status_code=422,
+            detail=detail,
+            custom_code=42201,
+        )
+
+
+def _precheck_ole2_file_bounded(file_path: Path, *, doc_format: DocumentFormat) -> None:
+    """基于文件路径直接检查 OLE2 复合文档完整性与加密标志，避免大文件整份载入内存。"""
+    try:
+        with olefile.OleFileIO(str(file_path)) as ole:
+            streams = {"/".join(entry).lower() for entry in ole.listdir()}
+            if "encryptioninfo" in streams or "encryptedpackage" in streams:
+                raise CustomException(
+                    status_code=422,
+                    detail=f"ERR_ENCRYPTED_DOCUMENT: 检测到加密 {doc_format.value.upper()} 文档，请先解除密码保护",
+                    custom_code=42202,
+                )
+    except CustomException:
+        raise
+    except Exception as exc:
+        raise CustomException(
+            status_code=422,
+            detail=f"ERR_BAD_OLE2: {doc_format.value.upper()} OLE2 复合文档结构损坏或流解析失败",
+            custom_code=42204,
+        ) from exc
+
+
 def precheck_upload_file(
     file_path: Path,
     *,
@@ -472,7 +712,7 @@ def precheck_upload_file(
     max_zip_compression_ratio: float = DEFAULT_MAX_ZIP_COMPRESSION_RATIO,
     max_zip_entries: int = DEFAULT_MAX_ZIP_ENTRIES,
 ) -> list[dict[str, Any]]:
-    """对已流式落盘的临时文件执行有界预检：纯文本/Markdown 零整份载入，二进制容器按需校验。"""
+    """对已流式落盘的临时文件执行 O(1) 内存有界预检（覆盖纯文本、PDF、ZIP/Office/OFD、OLE2 与图像）。"""
     if byte_size <= 0:
         raise CustomException(
             status_code=400,
@@ -501,36 +741,44 @@ def precheck_upload_file(
     has_vision = len(vision_providers) > 0
     doc_format = detect_document_format(filename, header_sample, mime_type=normalized_mime)
 
-    if doc_format not in (_IMAGE_FORMATS | _OLE2_FORMATS | _ZIP_CONTAINER_FORMATS | {DocumentFormat.PDF}):
-        warnings: list[dict[str, Any]] = []
-        if _file_has_scan_marker(file_path) and not has_vision:
-            if vision_policy == "allow_partial":
-                warnings.append(
-                    {
-                        "code": "PARTIAL_VISION_SKIPPED",
-                        "message": "文档包含扫描页标记，已按 allow_partial 策略跳过扫描页",
-                    },
-                )
-            else:
-                raise CustomException(
-                    status_code=422,
-                    detail="ERR_PARTIAL_VISION_REQUIRED: 文档包含扫描页，请配置视觉服务或显式指定 allow_partial",
-                    custom_code=42205,
-                )
-        return warnings
+    if doc_format in _IMAGE_FORMATS:
+        _precheck_image_file_bounded(file_path, doc_format=doc_format, has_vision=has_vision)
+        return []
 
-    raw_bytes = file_path.read_bytes()
-    return precheck_upload(
-        raw_bytes=raw_bytes,
-        mime_type=mime_type,
-        max_upload_bytes=max_upload_bytes,
-        vision_providers=vision_providers,
-        vision_policy=vision_policy,
-        filename=filename,
-        max_zip_uncompressed_bytes=max_zip_uncompressed_bytes,
-        max_zip_compression_ratio=max_zip_compression_ratio,
-        max_zip_entries=max_zip_entries,
-    )
+    if doc_format == DocumentFormat.PDF:
+        return _precheck_pdf_file_bounded(file_path, has_vision=has_vision, vision_policy=vision_policy)
+
+    if doc_format in _ZIP_CONTAINER_FORMATS:
+        _precheck_zip_file_bounded(
+            file_path,
+            doc_format=doc_format,
+            has_vision=has_vision,
+            max_uncompressed_bytes=max_zip_uncompressed_bytes,
+            max_compression_ratio=max_zip_compression_ratio,
+            max_entries=max_zip_entries,
+        )
+        return []
+
+    if doc_format in _OLE2_FORMATS:
+        _precheck_ole2_file_bounded(file_path, doc_format=doc_format)
+        return []
+
+    warnings: list[dict[str, Any]] = []
+    if _file_has_scan_marker(file_path) and not has_vision:
+        if vision_policy == "allow_partial":
+            warnings.append(
+                {
+                    "code": "PARTIAL_VISION_SKIPPED",
+                    "message": "文档包含扫描页标记，已按 allow_partial 策略跳过扫描页",
+                },
+            )
+        else:
+            raise CustomException(
+                status_code=422,
+                detail="ERR_PARTIAL_VISION_REQUIRED: 文档包含扫描页，请配置视觉服务或显式指定 allow_partial",
+                custom_code=42205,
+            )
+    return warnings
 
 
 def _is_gb2312_level1_char(ch: str) -> bool:

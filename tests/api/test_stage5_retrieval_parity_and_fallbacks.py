@@ -261,7 +261,7 @@ def _ingest_parity_corpus(
 
     # 1. 蓝绿更新文档 v1 -> v2（含表格参数表）
     v1_resp = client.post(
-        "/v1/documents",
+        "/v1/documents?wait_timeout_ms=10000",
         headers=hdrs,
         json={
             "title": "云平台服务可用性参数规范",
@@ -275,7 +275,7 @@ def _ingest_parity_corpus(
     bg_v1_build = v1_resp.json()["data"]["build_uid"]
 
     v2_resp = client.post(
-        "/v1/documents",
+        "/v1/documents?wait_timeout_ms=10000",
         headers=hdrs,
         json={
             "title": "云平台服务可用性参数规范",
@@ -321,7 +321,7 @@ def _ingest_parity_corpus(
 
     # 2. CITES 引用目标文档（CORP-HSM-800，词面与 ISO/IEC 27001 问句无重叠，仅能经由 CITES 图扩展召回）
     cites_resp = client.post(
-        "/v1/documents",
+        "/v1/documents?wait_timeout_ms=10000",
         headers=hdrs,
         json={
             "title": "CORP-HSM-800-2024 硬件模块验签实施细则",
@@ -337,7 +337,7 @@ def _ingest_parity_corpus(
 
     # 3. 现行 2025 标准文档（代替 2018 版，并引用 CORP-HSM-800-2024）
     active_2025_resp = client.post(
-        "/v1/documents",
+        "/v1/documents?wait_timeout_ms=10000",
         headers=hdrs,
         json={
             "title": "ISO/IEC 27001-2025 信息安全管理体系要求",
@@ -358,7 +358,7 @@ def _ingest_parity_corpus(
 
     # 4. 迟到入库的 2018 版（被墓碑拦截为 ABOLISHED）
     abol_2018_resp = client.post(
-        "/v1/documents",
+        "/v1/documents?wait_timeout_ms=10000",
         headers=hdrs,
         json={
             "title": "ISO/IEC 27001-2018 信息安全管理体系要求",
@@ -373,7 +373,7 @@ def _ingest_parity_corpus(
 
     # 5. 针对 2025 版的局部修订单（AMENDS）
     amend_resp = client.post(
-        "/v1/documents",
+        "/v1/documents?wait_timeout_ms=10000",
         headers=hdrs,
         json={
             "title": "CORP-PATCH-001-2025 局部修订通知",
@@ -387,7 +387,7 @@ def _ingest_parity_corpus(
 
     # 6. 其他租户同 KB 名称的隔离干扰文档
     other_resp = client.post(
-        "/v1/documents",
+        "/v1/documents?wait_timeout_ms=10000",
         headers=_headers("tenant-other-isolated", kb_id, authorized_kb_ids=kb_id),
         json={
             "title": "ISO/IEC 27001-2025 跨租户隔离测试文档",
@@ -553,7 +553,7 @@ def test_slow_reranker_timeout_and_opensearch_branch_unavailable_fallbacks(isola
     with TestClient(app) as client:
         app.state.opensearch_gateway = OpenSearchGateway(client=fake_os)
         doc_resp = client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=10000",
             headers=hdrs,
             json={
                 "title": "企业分布式缓存运维规范",
@@ -669,7 +669,7 @@ def test_current_version_superseded_cascade_historical_and_custom_safety_net(iso
 
         # 1. 入库 2025 版与针对 2025 版的 AMENDS 修订单
         r25 = client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=10000",
             headers=hdrs,
             json={
                 "title": "ISO/IEC 27017-2025 云服务安全控制",
@@ -681,7 +681,7 @@ def test_current_version_superseded_cascade_historical_and_custom_safety_net(iso
         uid_2025 = r25.json()["data"]["doc_uid"]
 
         r_amend = client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=10000",
             headers=hdrs,
             json={
                 "title": "CORP-CLOUD-001-2025 修订通知",
@@ -694,7 +694,7 @@ def test_current_version_superseded_cascade_historical_and_custom_safety_net(iso
 
         # 2. 入库 2027 正式版代替 2025 版 -> 2025 变 ABOLISHED，修订单级联 SUPERSEDED_CASCADE
         r27 = client.post(
-            "/v1/documents",
+            "/v1/documents?wait_timeout_ms=10000",
             headers=hdrs,
             json={
                 "title": "ISO/IEC 27017-2027 云服务安全控制",
