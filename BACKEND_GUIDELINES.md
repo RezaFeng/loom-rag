@@ -321,31 +321,13 @@ def b() -> int:
     )
 ```
 
-### 11.5 `pyproject.toml` 推荐扩展配置
+### 11.5 `pyproject.toml` 自动化质量门禁配置
 
-脚手架默认启用了基础 Ruff 规则；如需进一步自动执行导入排序、现代类型语法及异步反模式检查，可在 `pyproject.toml` 中按需扩展：
+项目在 `pyproject.toml` 中统一启用了 **Ruff（代码风格、FastAPI/异步/安全/时区/文档规则）+ `import-linter`（三层单向架构与框架隔离契约）+ `deptry`（依赖卫生检查）+ `mypy`（含 `pydantic.mypy` 插件）**：
 
-```toml
-[tool.ruff]
-line-length = 160
-target-version = "py312"
-
-[tool.ruff.lint]
-select = [
-    "E",     # pycodestyle errors
-    "W",     # pycodestyle warnings
-    "F",     # pyflakes
-    "I",     # isort (导入排序)
-    "UP",    # pyupgrade (自动升级为 PEP 604/585 现代语法)
-    "B",     # flake8-bugbear (常见潜在 Bug 检查)
-    "ASYNC", # flake8-async (异步阻塞反模式检查)
-]
-
-[tool.ruff.format]
-quote-style = "double"
-indent-style = "space"
-skip-magic-trailing-comma = false  # 尊重尾逗号，保持多行展开
-```
+- **Ruff 核心规则集**：`E, W, F, I, UP, B, ASYNC, FAST, ANN, TID, SLF, BLE, S, T10, T20, DTZ, D, PT, C4, PIE, SIM, PERF, RUF`。
+- **FastAPI 与中文兼容策略**：通过 `flake8-bugbear.extend-immutable-calls` 放行 FastAPI 依赖注入函数（替代全局忽略 `B008`）；忽略 `UP009`（保留 UTF-8 文件头）、`D400/D415`（兼容中文句号）、`RUF001-003`（兼容中文全角标点）、`ANN401`（允许基础设施层使用 `Any`）及 `SIM300`（兼容 `BaseConfig` 大写属性）。
+- **架构与依赖守卫**：`import-linter` 强约束 `app.api → app.services → app.components → app.pipelines → app.db → app.models` 单向依赖并禁止非 API 层导入 `fastapi`；`deptry` 校验生产依赖声明完整性。
 
 ---
 
@@ -354,4 +336,4 @@ skip-magic-trailing-comma = false  # 尊重尾逗号，保持多行展开
 - **目录镜像**：`tests/` 目录结构尽量与 `app/` 保持对应（如 `tests/services/test_user.py`），测试文件统一以 `test_` 开头。
 - **异步测试**：统一使用 `pytest`，异步测试可通过 `asyncio.run()` 或按需引入 `pytest-asyncio` 执行，测试函数必须编写中文文档字符串说明测试场景。
 - **外部依赖隔离**：单元测试中涉及第三方 API、Redis、消息队列等外部依赖时，必须使用 `unittest.mock` 或 `monkeypatch` 进行隔离，保证测试可离线、快速、幂等执行。
-- **提交前自检**：提交代码前本地需通过 `uv run ruff check .`、`uv run alembic check` 及 `uv run pytest`。
+- **提交前自检**：提交代码前本地需通过 `uv run ruff check .`、`uv run ruff format --check .`、`uv run lint-imports`、`uv run deptry .`、`uv run mypy app`、`ENV=test uv run alembic check` 及 `ENV=test uv run pytest -q`。

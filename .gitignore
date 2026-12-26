@@ -12,6 +12,14 @@ __pycache__/
 /*.db-shm
 .env.development.local
 .impeccable/
-dist/
-build/
+.loom_storage/
+/dist/
+/build/
 *.egg-info/
+web/node_modules/
+web/.vite/
+web/coverage/
+web/public/file-viewer/
+web/public/office-fonts/
+web/dist/file-viewer/
+web/dist/office-fonts/

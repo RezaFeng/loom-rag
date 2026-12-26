@@ -1,0 +1,1 @@
+import{a as t,b as a}from"./optionalCapabilities-CyxmBfzc.js";const r=async()=>t(),l=async()=>{const e=a();if(!e)throw new Error("Git bundle support is opt-in. Run `npx file-viewer-cli add text-tools --write`, then `npx file-viewer-cli install --yes`.");return(await e()).Inflate};export{l as a,r as l};

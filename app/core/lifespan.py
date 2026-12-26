@@ -1,0 +1,377 @@
+# -*- coding: utf-8 -*-
+# @Time    : 2026-12-24 16:45:00
+# @Author  : yangyuexiong
+# @File    : lifespan.py
+"""应用启动与关闭生命周期管理。"""
+
+import os
+import platform
+import threading
+from collections.abc import AsyncIterator, Awaitable, Callable
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
+from typing import Any
+
+from fastapi import FastAPI
+from loguru import logger
+
+from app.components.builtin import ensure_builtin_operators_registered
+from app.core.config import BaseConfig, get_config, normalize_env
+from app.core.enums import AuthMode, Environment, ServiceStatus
+from app.core.executor import init_sync_executor, run_in_sync_executor, shutdown_sync_executor
+from app.db.redis_client import close_redis_connection_pool, create_redis_connection_pool
+from app.db.session import close_db, init_db
+from app.integrations.model_gateway import ModelGatewayClient
+from app.integrations.opensearch import OpenSearchGateway
+from app.integrations.qos import QoSGovernor
+from app.integrations.storage import RustFSClient
+from app.integrations.vision_spi import VisionProviderRegistry
+from app.models.base import shanghai_now
+from app.schemas.system import ComponentHealthOut
+from app.tasks.ingest_tasks import (
+    ensure_task_dispatchers_registered,
+    resume_pending_local_ingest_runs,
+    shutdown_local_ingest_tasks,
+)
+
+
+def _log_startup_info(config: BaseConfig) -> None:
+    """记录应用启动时的环境、进程与线程信息。"""
+    fast_api_env = os.getenv("FAST_API_ENV") or os.getenv("ENV") or config.ENV
+    logger.info(">>> startup")
+    logger.info(f"时间: {shanghai_now()}")
+    logger.info(f"操作系统: {platform.system()}")
+    logger.info(f"当前环境: {fast_api_env} (config: {config.ENV_NAME})")
+    logger.info(f"进程 PID: {os.getpid()} / 父进程 PPID: {os.getppid()} / 线程 ID: {threading.get_ident()}")
+
+
+def _init_executor(config: BaseConfig) -> ThreadPoolExecutor:
+    """初始化全局有界同步线程池。"""
+    executor = init_sync_executor(config.EXECUTOR_SYNC_MAX_WORKERS)
+    logger.info(f">>> 同步线程池初始化完成: max_workers={config.EXECUTOR_SYNC_MAX_WORKERS}")
+    return executor
+
+
+async def _shutdown_executor(app: FastAPI) -> None:
+    """关闭全局有界同步线程池并清理应用状态引用。"""
+    try:
+        shutdown_sync_executor(wait=True)
+    except Exception:  # noqa: BLE001
+        logger.exception(">>> 同步线程池关闭失败")
+    finally:
+        app.state.sync_executor = None
+
+
+async def _init_db() -> None:
+    """初始化数据库连接池并核对映射结构。"""
+    await init_db()
+
+
+async def _shutdown_db() -> None:
+    """关闭数据库连接池并记录异常。"""
+    try:
+        await close_db()
+    except Exception:  # noqa: BLE001
+        logger.exception(">>> 数据库连接池关闭失败")
+
+
+async def _init_redis() -> Any:
+    """初始化 Redis 连接池并校验连通性。"""
+    pool = await create_redis_connection_pool()
+    await pool.ping()
+    logger.info(">>> Redis 连接池初始化完成")
+    return pool
+
+
+async def _shutdown_redis(app: FastAPI | None = None) -> None:
+    """关闭 Redis 连接池并记录异常。"""
+    try:
+        await close_redis_connection_pool()
+    except Exception:  # noqa: BLE001
+        logger.exception(">>> Redis 连接池关闭失败")
+    finally:
+        if app is not None:
+            app.state.redis_client = None
+
+
+async def _init_opensearch(config: BaseConfig) -> OpenSearchGateway:
+    """初始化 OpenSearch 异步网关并探测集群连通性。"""
+    gateway = OpenSearchGateway.from_settings(config)
+    if not await gateway.ping():
+        await gateway.close()
+        raise RuntimeError("OpenSearch 集群连通性探测失败")
+    logger.info(">>> OpenSearch 客户端初始化完成")
+    return gateway
+
+
+async def _shutdown_opensearch(app: FastAPI) -> None:
+    """关闭 OpenSearch 客户端连接池。"""
+    gateway: OpenSearchGateway | None = getattr(app.state, "opensearch_gateway", None)
+    app.state.opensearch_gateway = None
+    if gateway is None:
+        return
+    try:
+        await gateway.close()
+    except Exception:  # noqa: BLE001
+        logger.exception(">>> OpenSearch 客户端关闭失败")
+
+
+async def _init_rustfs(config: BaseConfig) -> RustFSClient:
+    """初始化 RustFS 对象存储客户端并探测服务连通性。"""
+    client = RustFSClient.from_settings(config, sync_runner=run_in_sync_executor)
+    if not await client.ping():
+        await client.close()
+        raise RuntimeError("RustFS 对象存储连通性探测失败")
+    logger.info(">>> RustFS 客户端初始化完成")
+    return client
+
+
+async def _shutdown_rustfs(app: FastAPI) -> None:
+    """关闭 RustFS 客户端连接池。"""
+    client: RustFSClient | None = getattr(app.state, "rustfs_client", None)
+    app.state.rustfs_client = None
+    if client is None:
+        return
+    try:
+        await client.close()
+    except Exception:  # noqa: BLE001
+        logger.exception(">>> RustFS 客户端关闭失败")
+
+
+def _init_model_gateway(
+    config: BaseConfig,
+    qos_governor: QoSGovernor | None = None,
+) -> ModelGatewayClient:
+    """初始化共享模型网关 HTTP 客户端并接入全局 QoS 治理器。"""
+    try:
+        client = ModelGatewayClient.from_settings(config, qos_governor=qos_governor)
+    except TypeError:
+        client = ModelGatewayClient.from_settings(config)
+        if qos_governor is not None and hasattr(client, "qos_governor"):
+            client.qos_governor = qos_governor
+    logger.info(">>> 模型网关客户端初始化完成")
+    return client
+
+
+async def _shutdown_model_gateway(app: FastAPI) -> None:
+    """关闭共享模型网关 HTTP 连接池并清理 QoS 与视觉注册中心引用。"""
+    client: ModelGatewayClient | None = getattr(app.state, "model_gateway", None)
+    app.state.model_gateway = None
+    app.state.qos_governor = None
+    app.state.vision_registry = None
+    if client is None:
+        return
+    try:
+        await client.close()
+    except Exception:  # noqa: BLE001
+        logger.exception(">>> 模型网关客户端关闭失败")
+
+
+def _init_qos_governor(config: BaseConfig, redis_client: Any | None) -> QoSGovernor:
+    """初始化全局 QoS 反压与熔断治理器。"""
+    governor = QoSGovernor.from_settings(config, redis_client=redis_client)
+    logger.info(">>> QoS 治理器初始化完成")
+    return governor
+
+
+def _init_vision_registry(
+    config: BaseConfig,
+    model_gateway: ModelGatewayClient | None,
+    rustfs_client: RustFSClient | None,
+    qos_governor: QoSGovernor | None = None,
+) -> VisionProviderRegistry:
+    """初始化可插拔视觉解析提供方注册中心、QoS 治理器与页面缓存。"""
+    registry = VisionProviderRegistry.from_settings(
+        config,
+        gateway=model_gateway,
+        storage=rustfs_client,
+        qos_governor=qos_governor,
+    )
+    logger.info(f">>> 视觉提供方注册中心初始化完成: state={registry.state.value}")
+    return registry
+
+
+def _build_component_health(config: BaseConfig) -> dict[str, ComponentHealthOut]:
+    """根据已成功启动的资源状态组装组件健康摘要。"""
+    return {
+        "executor": ComponentHealthOut(
+            status=ServiceStatus.OK,
+            enabled=True,
+            detail=f"max_workers={config.EXECUTOR_SYNC_MAX_WORKERS}",
+        ),
+        "database": ComponentHealthOut(
+            status=ServiceStatus.OK,
+            enabled=True,
+            detail=f"backend={config.DB_BACKEND}",
+        ),
+        "redis": ComponentHealthOut(
+            status=ServiceStatus.OK,
+            enabled=config.REDIS_ENABLED,
+            detail="连接正常" if config.REDIS_ENABLED else "未启用",
+        ),
+        "opensearch": ComponentHealthOut(
+            status=ServiceStatus.OK,
+            enabled=config.OPENSEARCH_ENABLED,
+            detail="连接正常" if config.OPENSEARCH_ENABLED else "未启用",
+        ),
+        "rustfs": ComponentHealthOut(
+            status=ServiceStatus.OK,
+            enabled=config.RUSTFS_ENABLED,
+            detail="连接正常" if config.RUSTFS_ENABLED else f"local:{config.RUSTFS_LOCAL_DIR}",
+        ),
+        "model_gateway": ComponentHealthOut(
+            status=ServiceStatus.OK,
+            enabled=bool(config.MODEL_GATEWAY_BASE_URL),
+            detail="连接池就绪" if config.MODEL_GATEWAY_BASE_URL else "未配置网关地址",
+        ),
+        "vision": ComponentHealthOut(
+            status=ServiceStatus.OK,
+            enabled=bool(config.KB_VISION_PROVIDERS),
+            detail=",".join(config.KB_VISION_PROVIDERS) if config.KB_VISION_PROVIDERS else "NO_VISION",
+        ),
+        "qos_governor": ComponentHealthOut(
+            status=ServiceStatus.OK,
+            enabled=True,
+            detail="redis" if config.REDIS_ENABLED else "memory",
+        ),
+    }
+
+
+async def _run_cleanups_reverse(cleanups: list[Callable[[], Awaitable[None]]]) -> None:
+    """按初始化逆序执行全部资源回收回调。"""
+    for cleanup in reversed(cleanups):
+        try:
+            await cleanup()
+        except Exception:  # noqa: BLE001
+            logger.exception(">>> 生命周期资源逆序回收异常")
+
+
+def validate_startup_security(config: BaseConfig) -> None:
+    """在连接外部资源前校验受保护环境密钥与多租户鉴权模式配置。"""
+    protected_envs = {
+        Environment.STAGING.value,
+        Environment.PRODUCTION.value,
+    }
+    runtime_env = normalize_env(os.getenv("FAST_API_ENV") or os.getenv("ENV") or config.ENV_NAME)
+    is_protected_env = config.ENV_NAME in protected_envs or runtime_env in protected_envs
+
+    if is_protected_env and len(config.SECRET_KEY.strip()) < 32:
+        raise RuntimeError("生产和预发布环境必须配置至少 32 字符的 SECRET_KEY")
+
+    if is_protected_env and config.AUTH_MODE == AuthMode.DEV_PASSTHROUGH:
+        raise RuntimeError("生产和预发布环境禁止使用 AUTH_MODE=dev_passthrough，请配置 service_token 或 gateway_hmac")
+
+    if config.AUTH_CLOCK_SKEW_SECONDS < 0:
+        raise RuntimeError("AUTH_CLOCK_SKEW_SECONDS 不能为负数")
+
+    if config.AUTH_MODE == AuthMode.SERVICE_TOKEN:
+        try:
+            credentials = config.parse_service_credentials()
+        except ValueError as exc:
+            raise RuntimeError(f"AUTH_SERVICE_CREDENTIALS_JSON 配置无效: {exc}") from exc
+        if not config.AUTH_GATEWAY_TOKEN.strip() and not credentials:
+            raise RuntimeError("AUTH_MODE=service_token 时必须配置 AUTH_GATEWAY_TOKEN 或 AUTH_SERVICE_CREDENTIALS_JSON")
+    elif config.AUTH_MODE == AuthMode.GATEWAY_HMAC:
+        if not config.AUTH_GATEWAY_HMAC_SECRET.strip():
+            raise RuntimeError("AUTH_MODE=gateway_hmac 时必须配置 AUTH_GATEWAY_HMAC_SECRET")
+    elif config.AUTH_SERVICE_CREDENTIALS_JSON.strip():
+        try:
+            config.parse_service_credentials()
+        except ValueError as exc:
+            raise RuntimeError(f"AUTH_SERVICE_CREDENTIALS_JSON 配置无效: {exc}") from exc
+
+
+async def startup_event(app: FastAPI) -> None:
+    """执行应用启动校验与外部资源初始化，失败时按逆序回收已初始化资源。"""
+    config: BaseConfig = getattr(app.state, "settings", None) or get_config()
+    _log_startup_info(config)
+    validate_startup_security(config)
+
+    app.state.project_config = config.model_dump()
+    app.state.sync_executor = None
+    app.state.redis_client = None
+    app.state.opensearch_gateway = None
+    app.state.rustfs_client = None
+    app.state.model_gateway = None
+    app.state.qos_governor = None
+    app.state.vision_registry = None
+    app.state.component_health = {}
+
+    cleanups: list[Callable[[], Awaitable[None]]] = []
+    try:
+        # 0. 幂等注册内置版本化流水线算子与异步任务派发器
+        ensure_builtin_operators_registered()
+        ensure_task_dispatchers_registered()
+
+        # 1. 有界同步线程池
+        cleanups.append(lambda: _shutdown_executor(app))
+        app.state.sync_executor = _init_executor(config)
+
+        # 2. 异步数据库连接池
+        cleanups.append(_shutdown_db)
+        await _init_db()
+
+        # 3. 可选 Redis 连接池
+        redis_client: Any | None = None
+        if config.REDIS_ENABLED:
+            cleanups.append(lambda: _shutdown_redis(app))
+            redis_client = await _init_redis()
+            app.state.redis_client = redis_client
+
+        # 4. 可选 OpenSearch 客户端
+        if config.OPENSEARCH_ENABLED:
+            cleanups.append(lambda: _shutdown_opensearch(app))
+            app.state.opensearch_gateway = await _init_opensearch(config)
+
+        # 5. RustFS 对象存储客户端（远端 S3 或本地持久化目录后端）
+        cleanups.append(lambda: _shutdown_rustfs(app))
+        app.state.rustfs_client = await _init_rustfs(config)
+
+        # 6. QoS 治理器、共享模型网关与视觉注册中心
+        cleanups.append(lambda: _shutdown_model_gateway(app))
+        app.state.qos_governor = _init_qos_governor(config, redis_client)
+        app.state.model_gateway = _init_model_gateway(config, app.state.qos_governor)
+        app.state.vision_registry = _init_vision_registry(
+            config,
+            app.state.model_gateway,
+            app.state.rustfs_client,
+            app.state.qos_governor,
+        )
+
+        app.state.component_health = _build_component_health(config)
+
+        # 7. 单机无外部 Broker 模式下自动后台续跑滞留的 QUEUED/PROCESSING 文档
+        if not config.REDIS_ENABLED and not config.CELERY_BROKER_URL and config.ENV_NAME != "test" and not os.getenv("PYTEST_CURRENT_TEST"):
+            resumed = await resume_pending_local_ingest_runs(config)
+            if resumed:
+                logger.info(f">>> 单机模式已自动调度后台续跑 {len(resumed)} 个待解析文档任务: run_uids={resumed}")
+    except Exception:
+        logger.exception("应用启动失败，开始按逆序回收已初始化资源")
+        await _run_cleanups_reverse(cleanups)
+        raise
+
+
+async def shutdown_event(app: FastAPI) -> None:
+    """按启动逆序执行应用关闭资源清理。"""
+    logger.info(">>> shutdown")
+    await shutdown_local_ingest_tasks()
+    await _run_cleanups_reverse(
+        [
+            lambda: _shutdown_executor(app),
+            _shutdown_db,
+            lambda: _shutdown_redis(app),
+            lambda: _shutdown_opensearch(app),
+            lambda: _shutdown_rustfs(app),
+            lambda: _shutdown_model_gateway(app),
+        ],
+    )
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    """FastAPI 应用生命周期上下文管理器。"""
+    await startup_event(app)
+    try:
+        yield
+    finally:
+        await shutdown_event(app)

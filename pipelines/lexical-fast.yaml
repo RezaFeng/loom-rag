@@ -1,0 +1,42 @@
+kind: retrieve
+name: lexical-fast
+version: 1
+input: query/v1
+nodes:
+  - id: plan
+    op: query.analyze@1.0.0
+    from: input
+  - id: routed
+    op: query.route@1.0.0
+    from: plan
+  - id: lexical
+    op: recall.bm25@1.0.0
+    from: routed
+    with:
+      limit: 60
+  - id: anchor
+    op: recall.anchor@1.0.0
+    from: routed
+    with:
+      limit: 20
+    on_unavailable: skip
+  - id: fused
+    op: fusion.rrf@1.0.0
+    from:
+      - lexical
+      - anchor
+    with:
+      k: 60
+  - id: visible
+    op: gate.pg_visibility@1.0.0
+    from: fused
+  - id: amended
+    op: policy.amends_co_recall@1.0.0
+    from: visible
+  - id: evidence
+    op: evidence.pack@1.0.0
+    from: amended
+    with:
+      top_k: 8
+      max_tokens: 3500
+output: evidence
