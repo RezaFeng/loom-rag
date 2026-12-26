@@ -66,6 +66,24 @@ class UnitPage:
 
 
 @dataclass
+class MediaAsset:
+    """文档内嵌图片/图表/公式的去重资产记录（按 SHA-256 哈希去重，供元素级视觉与 DocPack 落盘共用）。"""
+
+    asset_id: str
+    sha256: str
+    mime_type: str
+    image_bytes: bytes
+    filename: str = ""
+    width: int = 0
+    height: int = 0
+    in_furniture_layer: bool = False
+    occurrence_count: int = 1
+    native_chart_rows: list[list[str]] | None = None
+    math_latex: str = ""
+    is_vector_metafile: bool = False
+
+
+@dataclass
 class UnitStream:
     """解码、探针与视觉解析阶段之间传递的统一页流契约。"""
 
@@ -82,6 +100,8 @@ class UnitStream:
     window_plans: list[dict[str, Any]] = field(default_factory=list)
     warnings: list[dict[str, Any]] = field(default_factory=list)
     metrics: dict[str, Any] = field(default_factory=dict)
+    assets: dict[str, MediaAsset] = field(default_factory=dict)
+    outline: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -100,11 +120,14 @@ class DOMNode:
     precision: BBoxPrecision = BBoxPrecision.EXACT_ELEMENT
     table_rows: list[list[str]] | None = None
     kv_header: dict[str, str] | None = None
+    asset_ref: str | None = None
+    meta: dict[str, Any] = field(default_factory=dict)
+    table_span_meta: dict[str, Any] | None = None
     children: list[DOMNode] = field(default_factory=list)
 
     def to_tree_dict(self) -> dict[str, Any]:
         """将当前节点及子树序列化为可落盘的字典结构。"""
-        return {
+        payload: dict[str, Any] = {
             "node_id": self.node_id,
             "parent_id": self.parent_id,
             "kind": self.kind,
@@ -119,6 +142,13 @@ class DOMNode:
             "kv_header": dict(self.kv_header) if self.kv_header is not None else None,
             "children": [child.to_tree_dict() for child in self.children],
         }
+        if self.asset_ref:
+            payload["asset_ref"] = self.asset_ref
+        if self.meta:
+            payload["meta"] = dict(self.meta)
+        if self.table_span_meta is not None:
+            payload["table_span_meta"] = dict(self.table_span_meta)
+        return payload
 
 
 @dataclass(frozen=True)
@@ -145,6 +175,7 @@ class UnifiedDOM:
     tags: dict[str, list[str]] = field(default_factory=dict)
     page_probes: list[PageProbeReport] = field(default_factory=list)
     warnings: list[dict[str, Any]] = field(default_factory=list)
+    outline: list[dict[str, Any]] = field(default_factory=list)
     total_tokens: int = 0
 
 
@@ -172,6 +203,7 @@ class ChunkRecord:
     prov_boxes: list[dict[str, Any]]
     token_count: int
     token_vector: dict[str, float] = field(default_factory=dict)
+    dense_vector: tuple[float, ...] | list[float] | None = None
     concept_uids: list[str] = field(default_factory=list)
     entity_uids: list[str] = field(default_factory=list)
     assertions: list[dict[str, Any]] = field(default_factory=list)

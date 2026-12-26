@@ -27,6 +27,7 @@ from sqlglot import exp
 
 from app.core.custom_exception import CustomException
 from app.core.enums import ContentLayer
+from app.documents.table_span import compile_logical_table
 from app.pipelines.contracts import ChunkRecord, DOMNode, UnifiedDOM
 
 DEFAULT_MIN_STRUCTURED_TABLE_ROWS = 20
@@ -435,23 +436,28 @@ def build_structured_table_from_rows(
     table_title: str | None = None,
     kv_context: dict[str, Any] | None = None,
     min_rows: int = DEFAULT_MIN_STRUCTURED_TABLE_ROWS,
+    explicit_header_rows: int | None = None,
+    vmerge_coords: Collection[tuple[int, int]] | None = None,
 ) -> ExtractedStructuredTable | None:
-    """将二维字符串行矩阵清洗为带列类型、单位元数据与原始文本列的列式结构表。
+    """将二维字符串行矩阵（含 ``^`` 纵向合并续行前向填充与复合表头展平）清洗为列式结构表。
 
     若有效数据行数低于 ``min_rows`` 或无有效表头，则返回 ``None``（走文本检索轨）。
     """
-    cleaned_rows: list[list[str]] = [
-        [str(cell) for cell in row] for row in rows if row and any(str(cell).strip() for cell in row) and not _is_separator_row(row)
-    ]
-    if len(cleaned_rows) < 2:
+    compiled = compile_logical_table(
+        rows,
+        max_header_rows=3,
+        explicit_header_rows=explicit_header_rows,
+        vmerge_coords=vmerge_coords,
+    )
+    if compiled is None or not compiled.logical_rows:
         return None
 
-    header_row = cleaned_rows[0]
-    data_rows = cleaned_rows[1:]
+    header_row = compiled.header_row
+    data_rows = compiled.logical_rows
     if len(data_rows) < min_rows:
         return None
 
-    max_width = max(len(header_row), *(len(row) for row in data_rows))
+    max_width = compiled.num_cols
     if max_width < 1:
         return None
 
@@ -594,6 +600,13 @@ def extract_structured_tables(
                 if node.layer in {ContentLayer.INVISIBLE, ContentLayer.NOTES}:
                     continue
                 if node.kind == "table" and node.table_rows:
+                    span_meta = getattr(node, "table_span_meta", None)
+                    raw_header_rows = span_meta.get("header_rows") if isinstance(span_meta, Mapping) else None
+                    explicit_hdr = int(raw_header_rows) if isinstance(raw_header_rows, int) and raw_header_rows >= 1 else None
+                    raw_vmerge = span_meta.get("vmerge_coords") if isinstance(span_meta, Mapping) else None
+                    vmerge_set: set[tuple[int, int]] | None = None
+                    if isinstance(raw_vmerge, Sequence):
+                        vmerge_set = {(int(pair[0]), int(pair[1])) for pair in raw_vmerge if isinstance(pair, Sequence) and len(pair) == 2}
                     built = build_structured_table_from_rows(
                         node.table_rows,
                         table_index=table_counter,
@@ -602,6 +615,8 @@ def extract_structured_tables(
                         table_title=node.title or None,
                         kv_context=dict(node.kv_header) if node.kv_header else None,
                         min_rows=threshold,
+                        explicit_header_rows=explicit_hdr,
+                        vmerge_coords=vmerge_set,
                     )
                     if built is not None:
                         extracted.append(built)

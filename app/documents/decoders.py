@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextlib
 import csv
+import hashlib
 import io
 import re
 import struct
@@ -39,8 +40,10 @@ from app.documents.docling_adapter import (
     DecodedPage,
     DocumentFormat,
     adapt_docling_document_to_pages,
+    adapt_docling_document_to_pages_and_assets,
     convert_bytes_with_docling,
 )
+from app.pipelines.contracts import MediaAsset
 
 DEFAULT_MAX_IMAGE_PIXELS = 64_000_000
 Image.MAX_IMAGE_PIXELS = DEFAULT_MAX_IMAGE_PIXELS
@@ -181,6 +184,7 @@ class DecodedDocument:
     page_count: int = 0
     warnings: list[dict[str, Any]] = field(default_factory=list)
     outline: list[dict[str, Any]] = field(default_factory=list)
+    assets: dict[str, MediaAsset] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -2383,10 +2387,36 @@ def _extract_docx_furniture_with_python_docx(raw_bytes: bytes) -> list[DecodedBl
     return furniture
 
 
+def _extract_docx_header_footer_media_targets(archive: BoundedZipReader, names: list[str]) -> set[str]:
+    """扫描 ``word/_rels/header*.rels`` 与 ``footer*.rels``，识别属于页眉页脚装饰层的图片目标路径。"""
+    furn_targets: set[str] = set()
+    for name in names:
+        norm = name.replace("\\", "/").lower()
+        if not norm.startswith("word/_rels/") or not norm.endswith(".rels"):
+            continue
+        base = norm.rsplit("/", 1)[-1]
+        if not base.startswith(("header", "footer")):
+            continue
+        try:
+            rels_root = _parse_xml_safe(archive.read(name))
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("解析 DOCX 页眉/页脚关系文件失败，忽略: name={}, err={}", name, exc)
+            continue
+        for rel in rels_root:
+            target = str(rel.attrib.get("Target") or "").replace("\\", "/").lstrip("/")
+            if not target:
+                continue
+            resolved = target if target.startswith("word/") else f"word/{target.removeprefix('../')}"
+            furn_targets.add(resolved.lower())
+    return furn_targets
+
+
 def decode_docx(raw_bytes: bytes) -> DecodedDocument:
-    """使用 ``BoundedZipReader`` + ``Docling`` / ``python-docx`` 解析 DOCX（含页眉页脚 FURNITURE 与合并表格）。"""
+    """使用 ``BoundedZipReader`` + ``Docling`` / ``python-docx`` 解析 DOCX（含页眉页脚 FURNITURE、去重图资产与合并表格）。"""
+    media_blobs: dict[str, tuple[bytes, str, bool]] = {}
     with BoundedZipReader(raw_bytes) as archive:
         names = archive.namelist()
+        furniture_media_paths = _extract_docx_header_footer_media_targets(archive, names)
         media_entries = sorted(
             (name for name in names if name.replace("\\", "/").lower().startswith("word/media/") and not name.endswith("/")),
             key=_natural_sort_key,
@@ -2394,9 +2424,14 @@ def decode_docx(raw_bytes: bytes) -> DecodedDocument:
         media_count = len(media_entries)
         primary_image_bytes: bytes | None = None
         primary_image_mime = "image/png"
-        if media_entries:
-            primary_image_bytes = archive.read(media_entries[0])
-            primary_image_mime = _guess_image_mime(media_entries[0], primary_image_bytes)
+        for entry_idx, entry_name in enumerate(media_entries):
+            raw_img = archive.read(entry_name)
+            mime = _guess_image_mime(entry_name, raw_img)
+            norm_path = entry_name.replace("\\", "/").lower()
+            media_blobs[norm_path] = (raw_img, mime, norm_path in furniture_media_paths)
+            if entry_idx == 0:
+                primary_image_bytes = raw_img
+                primary_image_mime = mime
 
         doc_entry = next((name for name in names if name.replace("\\", "/").lower() == "word/document.xml"), None)
         if doc_entry is None:
@@ -2412,12 +2447,18 @@ def decode_docx(raw_bytes: bytes) -> DecodedDocument:
         root = _parse_xml_safe(doc_xml_bytes)
 
     furniture_blocks = _extract_docx_furniture_with_python_docx(raw_bytes)
+    furniture_digests = {hashlib.sha256(img_b).hexdigest() for img_b, _mime, is_furn in media_blobs.values() if is_furn and img_b}
 
     # 优先使用离线 Docling（当 DOCX 具备完整 OOXML 包结构时）
     try:
         docling_doc = convert_bytes_with_docling(raw_bytes, "document.docx", DocumentFormat.DOCX)
-        adapted_pages = adapt_docling_document_to_pages(docling_doc)
+        adapted_pages, doc_assets = adapt_docling_document_to_pages_and_assets(docling_doc)
+        for asset in doc_assets.values():
+            if asset.sha256 in furniture_digests:
+                asset.in_furniture_layer = True
         if adapted_pages and any(page.blocks or page.furniture_blocks for page in adapted_pages):
+            total_doc_visible_chars = sum(page.visible_char_count for page in adapted_pages)
+            is_shell_scan_docx = total_doc_visible_chars < 30 and media_count > 0
             merged_pages: list[DecodedPage] = []
             all_texts: list[str] = []
             for idx, page in enumerate(adapted_pages):
@@ -2435,7 +2476,7 @@ def decode_docx(raw_bytes: bytes) -> DecodedDocument:
                         notes_blocks=page.notes_blocks,
                         furniture_blocks=page_furniture,
                         raw_text=page.raw_text,
-                        is_scan_page=visible_chars < 30 and media_count > 0,
+                        is_scan_page=(is_shell_scan_docx and idx == 0),
                         visible_char_count=visible_chars,
                         image_bytes=primary_image_bytes if idx == 0 else None,
                         image_mime_type=primary_image_mime if idx == 0 else "image/png",
@@ -2448,6 +2489,7 @@ def decode_docx(raw_bytes: bytes) -> DecodedDocument:
                 full_text=full_text,
                 media_count=media_count,
                 page_count=len(merged_pages),
+                assets=doc_assets,
             )
     except Exception as exc:  # noqa: BLE001
         logger.debug("Docling DOCX 解析回退至 lxml XML 解析: {}", exc)
@@ -4186,17 +4228,51 @@ def decode_doc(raw_bytes: bytes) -> DecodedDocument:
     media_count = len(images)
     primary_img_bytes = images[0][0] if images else None
     primary_img_mime = images[0][1] if images else "image/png"
+    doc_assets: dict[str, MediaAsset] = {}
+    for img_bytes, img_mime in images:
+        if not img_bytes:
+            continue
+        digest = hashlib.sha256(img_bytes).hexdigest()
+        asset_id = f"img_{digest[:16]}"
+        if asset_id in doc_assets:
+            doc_assets[asset_id].occurrence_count += 1
+        else:
+            ext = "jpg" if "jpeg" in img_mime else ("png" if "png" in img_mime else "bin")
+            doc_assets[asset_id] = MediaAsset(
+                asset_id=asset_id,
+                sha256=digest,
+                mime_type=img_mime,
+                image_bytes=img_bytes,
+                filename=f"{asset_id}.{ext}",
+            )
 
     page_buckets: list[list[DecodedBlock]] = [[]]
     cur_chars = 0
+    last_ended_colon = False
     for blk in blocks:
         blk_chars = _count_visible_chars(blk.text)
         is_major_heading = blk.kind == "heading" and blk.level <= 2
-        if page_buckets[-1] and ((cur_chars >= 350 and cur_chars + blk_chars > 1400) or (is_major_heading and cur_chars >= 850)):
+        effective_budget = 1850 if last_ended_colon else 1400
+        if page_buckets[-1] and (
+            (cur_chars >= 350 and cur_chars + blk_chars > effective_budget) or (is_major_heading and cur_chars >= 850 and not last_ended_colon)
+        ):
             page_buckets.append([])
             cur_chars = 0
         page_buckets[-1].append(blk)
         cur_chars += blk_chars
+        last_ended_colon = blk.text.rstrip().endswith(("：", ":"))
+
+    if doc_assets and page_buckets:
+        for asset_id in doc_assets:
+            page_buckets[-1].append(
+                DecodedBlock(
+                    kind="figure",
+                    title="",
+                    text=f"[附图: {asset_id}]",
+                    asset_id=asset_id,
+                    layer=ContentLayer.BODY,
+                ),
+            )
 
     doc_pages: list[DecodedPage] = []
     for p_idx, bucket in enumerate(page_buckets, start=1):
@@ -4241,6 +4317,7 @@ def decode_doc(raw_bytes: bytes) -> DecodedDocument:
         media_count=media_count,
         is_encrypted=False,
         page_count=len(doc_pages),
+        assets=doc_assets,
     )
 
 

@@ -40,7 +40,15 @@ from app.documents.decoders import (
     decode_xlsx,
     detect_document_format,
 )
+from app.documents.figure_triage import (
+    FigureCandidate,
+    FigureTier,
+    build_figure_prompt,
+    plan_document_figure_budget,
+    prepare_vlm_image_bytes,
+)
 from app.documents.precheck import probe_text_garbled
+from app.documents.structure_analyzer import repair_dom_structure
 from app.documents.window_runner import (
     CancelCheckCallback,
     PageVisionResolver,
@@ -811,10 +819,13 @@ def _decoded_to_unit_stream(
         vision_resolved=False,
         window_plans=[],
         warnings=warnings,
+        assets=dict(decoded.assets),
+        outline=list(decoded.outline),
         metrics={
             "input_bytes": len(source.raw_bytes),
             "page_count": len(unit_pages),
             "media_count": decoded.media_count,
+            "unique_asset_count": len(decoded.assets),
             "doc_format": decoded.doc_format.value,
         },
     )
@@ -1264,6 +1275,8 @@ def _unit_stream_to_decoded_document(stream: UnitStream) -> DecodedDocument:
         is_encrypted=stream.is_encrypted,
         page_count=len(decoded_pages),
         warnings=list(stream.warnings),
+        outline=list(stream.outline),
+        assets=dict(stream.assets),
     )
 
 
@@ -1280,8 +1293,34 @@ def _sniff_image_mime(image_bytes: bytes) -> str:
     return "image/png"
 
 
+def _rasterize_pdf_page_png(raw_pdf_bytes: bytes, page_no: int, *, dpi: int = 150) -> bytes | None:
+    """使用 ``pypdfium2`` 按需将指定 PDF 单页光栅化为 PNG 字节流，避免把整本 PDF 传给视觉模型。"""
+    if not raw_pdf_bytes or page_no < 1:
+        return None
+    try:
+        import pypdfium2
+
+        pdf = pypdfium2.PdfDocument(raw_pdf_bytes)
+        try:
+            if page_no > len(pdf):
+                return None
+            page = pdf[page_no - 1]
+            try:
+                bitmap = page.render(scale=dpi / 72.0)
+                pil_img = bitmap.to_pil()
+                buf = io.BytesIO()
+                pil_img.save(buf, format="PNG")
+                return buf.getvalue()
+            finally:
+                page.close()
+        finally:
+            pdf.close()
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def _build_unit_page_vision_payload(page: UnitPage, stream: UnitStream) -> tuple[bytes, str]:
-    """构造传入视觉解析提供方的单页原始字节流与 MIME 类型（不篡改字节，由 page_no 隔离缓存键）。"""
+    """构造传入视觉解析提供方的单页图像字节流与 MIME 类型（PDF 缺失页图时惰性光栅化为 PNG）。"""
     if isinstance(page.image_bytes, bytes) and len(page.image_bytes) > 0:
         page_mime = page.image_mime_type.strip() if page.image_mime_type.strip() else _sniff_image_mime(page.image_bytes)
         return page.image_bytes, page_mime
@@ -1290,6 +1329,13 @@ def _build_unit_page_vision_payload(page: UnitPage, stream: UnitStream) -> tuple
         doc_format = DocumentFormat(stream.doc_format)
     except ValueError:
         doc_format = DocumentFormat.TEXT
+
+    if doc_format == DocumentFormat.PDF and stream.source.raw_bytes:
+        rendered_png = _rasterize_pdf_page_png(stream.source.raw_bytes, page.page_no, dpi=150)
+        if rendered_png:
+            page.image_bytes = rendered_png
+            page.image_mime_type = "image/png"
+            return rendered_png, "image/png"
 
     page_mime = _IMAGE_MIME_BY_FORMAT.get(doc_format) or stream.source.mime_type or "image/png"
     return stream.source.raw_bytes, page_mime
@@ -1373,6 +1419,8 @@ def _probe_unit_stream(
     scan_pages = 0
     garbled_pages = 0
 
+    total_doc_visible_chars = sum(len(_WHITESPACE_PATTERN.sub("", page.raw_text)) for page in stream.pages)
+
     for page in stream.pages:
         visible_chars = len(_WHITESPACE_PATTERN.sub("", page.raw_text))
         page.visible_char_count = visible_chars
@@ -1380,8 +1428,15 @@ def _probe_unit_stream(
         cjk_count = sum(1 for ch in page.raw_text if 0x4E00 <= ord(ch) <= 0x9FFF)
         is_garbled = bad_ratio >= bad_char_threshold or (cjk_count >= 6 and cjk_cov < min_cjk_coverage)
 
+        # 数字 Office 文档中的纯附图页（已拆出独立 figure 块）由 Level B 元素级视觉逐图解析，避免把整份 DOCX ZIP 当页面图送入视觉网关。
+        has_extracted_figures = any(isinstance(blk, DecodedBlock) and blk.kind == "figure" and blk.asset_id for blk in page.blocks)
+        is_digital_office_figure_page = (
+            stream.input_family == "office_doc" and total_doc_visible_chars >= shell_scan_min_chars and (has_extracted_figures or page.image_bytes is None)
+        )
+
         if (
             not page.is_scan_page
+            and not is_digital_office_figure_page
             and stream.input_family in ("office_doc", "pdf_ofd")
             and visible_chars < shell_scan_min_chars
             and (stream.media_count > 0 or page.image_bytes is not None)
@@ -2153,6 +2208,218 @@ def build_ingest_handlers(
                         },
                     )
 
+        await check_run_cancelled(effective_is_cancelled, stage="vision.resolve.elements")
+
+        # Level B：元素级多模态图表/示意图算力漏斗（CPU 装饰过滤 -> XML 零成本直提 -> OCR/VLM 分级路由与预算控制）
+        element_candidates: list[FigureCandidate] = []
+        figure_refs: list[tuple[UnitPage, int, DecodedBlock, str, str]] = []
+        active_heading = doc_title
+        for page in stream.pages:
+            for blk_idx, blk in enumerate(page.blocks):
+                if not isinstance(blk, DecodedBlock):
+                    continue
+                if blk.kind == "heading" and (blk.title or blk.text).strip():
+                    active_heading = (blk.title or blk.text).strip()
+                    continue
+                if blk.kind != "figure" or not blk.asset_id:
+                    continue
+                asset = stream.assets.get(blk.asset_id)
+                if asset is None:
+                    continue
+                prev_text = ""
+                for back_i in range(blk_idx - 1, max(-1, blk_idx - 3), -1):
+                    prev_blk = page.blocks[back_i]
+                    if isinstance(prev_blk, DecodedBlock) and prev_blk.kind in ("paragraph", "caption") and prev_blk.text.strip():
+                        prev_text = prev_blk.text.strip()[:240]
+                        break
+                next_caption = blk.caption.strip()
+                if not next_caption and blk_idx + 1 < len(page.blocks):
+                    nxt = page.blocks[blk_idx + 1]
+                    if isinstance(nxt, DecodedBlock) and nxt.kind in ("caption", "paragraph"):
+                        nxt_txt = nxt.text.strip()
+                        if re.match(r"^(?:图|表|附图|示意图|Figure|Fig\.?)\s*[\dA-Za-z一二三四五六七八九十.-]+", nxt_txt, re.IGNORECASE):
+                            next_caption = nxt_txt[:160]
+                figure_refs.append((page, blk_idx, blk, next_caption, prev_text))
+                element_candidates.append(
+                    FigureCandidate(
+                        asset_id=asset.asset_id,
+                        sha256=asset.sha256,
+                        mime_type=asset.mime_type,
+                        image_bytes=asset.image_bytes,
+                        page_no=page.page_no,
+                        caption=next_caption,
+                        surrounding_text=prev_text,
+                        heading_path=active_heading,
+                        in_furniture_layer=asset.in_furniture_layer,
+                        occurrence_count=asset.occurrence_count,
+                        native_chart_rows=asset.native_chart_rows,
+                        math_latex=asset.math_latex,
+                    ),
+                )
+
+        element_candidates_total = len(element_candidates)
+        element_resolved_total = 0
+        element_cache_hits = 0
+        element_provider_calls = 0
+        element_filtered_decorative = 0
+        element_zero_cost_xml = 0
+        element_degraded_placeholders = 0
+        element_tier_breakdown: dict[str, int] = {}
+
+        if element_candidates:
+            max_vis_elems = int(context.get("max_vision_elements", params.get("max_vision_elements", 48)))
+            max_vlm_elems = int(context.get("max_vlm_elements", params.get("max_vlm_elements", 24)))
+            is_bulk_mode = bool(context.get("is_bulk", False))
+            decisions_by_asset, triage_stats = plan_document_figure_budget(
+                element_candidates,
+                max_vision_elements=max_vis_elems,
+                max_vlm_elements=max_vlm_elems,
+                is_bulk=is_bulk_mode,
+            )
+            element_filtered_decorative = int(triage_stats.get("skipped_decorative_total", 0))
+            element_zero_cost_xml = int(triage_stats.get("zero_cost_xml_total", 0))
+            element_tier_breakdown = dict(triage_stats.get("tier_counts") or {})
+
+            ctx_registry = context.get("vision_registry")
+            elem_registry: VisionProviderRegistry | None = (
+                vision_registry if vision_registry is not None else (ctx_registry if isinstance(ctx_registry, VisionProviderRegistry) else None)
+            )
+            has_elem_vision = elem_registry is not None and elem_registry.is_available()
+
+            resolved_text_by_asset: dict[str, str] = {}
+            resolved_rows_by_asset: dict[str, list[list[str]] | None] = {}
+            failed_assets: set[str] = set()
+
+            # 按唯一 asset_id 并发执行（同文档重复图片仅推理一次）
+            unique_tasks: list[tuple[str, FigureCandidate, Any]] = []
+            seen_asset_ids: set[str] = set()
+            for cand in element_candidates:
+                if cand.asset_id in seen_asset_ids:
+                    continue
+                seen_asset_ids.add(cand.asset_id)
+                decision = decisions_by_asset.get(cand.asset_id)
+                if decision is None:
+                    continue
+                if decision.tier == FigureTier.SKIP_DECORATIVE:
+                    continue
+                if decision.tier == FigureTier.ZERO_COST_XML:
+                    if cand.native_chart_rows:
+                        md_rows = "\n".join(" | ".join(r) for r in cand.native_chart_rows)
+                        prefix = f"图表《{cand.caption}》\n" if cand.caption else ""
+                        resolved_text_by_asset[cand.asset_id] = f"{prefix}{md_rows}"
+                        resolved_rows_by_asset[cand.asset_id] = cand.native_chart_rows
+                    elif cand.math_latex:
+                        resolved_text_by_asset[cand.asset_id] = f"公式: {cand.math_latex}"
+                    element_resolved_total += 1
+                    continue
+                if decision.preferred_provider in (None, "none"):
+                    # 预算降级或纯题注保留
+                    placeholder_label = cand.caption or f"内嵌图示 {cand.asset_id}"
+                    resolved_text_by_asset[cand.asset_id] = f"[附图: {placeholder_label}]"
+                    element_degraded_placeholders += 1
+                    continue
+                unique_tasks.append((cand.asset_id, cand, decision))
+
+            if unique_tasks and has_elem_vision and elem_registry is not None:
+                elem_sem = asyncio.Semaphore(4)
+
+                async def _resolve_one_element(
+                    asset_id: str,
+                    cand: FigureCandidate,
+                    decision: Any,
+                ) -> None:
+                    nonlocal element_resolved_total, element_cache_hits, element_provider_calls, element_degraded_placeholders
+                    async with elem_sem:
+                        await check_run_cancelled(effective_is_cancelled, stage="vision.resolve.element")
+                        img_bytes = cand.image_bytes
+                        img_mime = cand.mime_type
+                        if decision.tier in (FigureTier.VLM_DIAGRAM, FigureTier.PHOTO_CAPTION):
+                            img_bytes, img_mime = await asyncio.to_thread(prepare_vlm_image_bytes, img_bytes)
+                        prompt = build_figure_prompt(
+                            decision.tier,
+                            caption=cand.caption,
+                            heading_path=cand.heading_path,
+                            surrounding_text=cand.surrounding_text,
+                        )
+                        try:
+                            res = await elem_registry.parse_element_with_fallback(
+                                img_bytes,
+                                page_no=cand.page_no,
+                                mime_type=img_mime,
+                                tenant_id=tenant_id,
+                                kb_id=kb_id,
+                                tier=decision.tier.value,
+                                preferred_provider=decision.preferred_provider,
+                                prompt=prompt,
+                                max_tokens=decision.max_tokens,
+                                model_ver=model_ver,
+                            )
+                            element_provider_calls += 1
+                            if res.cached:
+                                element_cache_hits += 1
+                            rendered = res.to_markdown().strip()
+                            if rendered:
+                                cap_prefix = f"【图注】{cand.caption}\n" if cand.caption and cand.caption not in rendered else ""
+                                resolved_text_by_asset[asset_id] = f"{cap_prefix}{rendered}"
+                                element_resolved_total += 1
+                            else:
+                                placeholder_label = cand.caption or f"内嵌图示 {asset_id}"
+                                resolved_text_by_asset[asset_id] = f"[附图占位: {placeholder_label}（视觉返回为空）]"
+                                element_degraded_placeholders += 1
+                        except Exception:  # noqa: BLE001
+                            failed_assets.add(asset_id)
+                            placeholder_label = cand.caption or f"内嵌图示 {asset_id}"
+                            resolved_text_by_asset[asset_id] = f"[附图占位: {placeholder_label}（视觉解析降级）]"
+                            element_degraded_placeholders += 1
+
+                await asyncio.gather(*(_resolve_one_element(aid, c, d) for aid, c, d in unique_tasks))
+            elif unique_tasks:
+                # 非对称离线策略：数字文档无视觉模型时默认保留原位图注占位，绝不 422 拒收整本数字文档
+                for aid, cand, _decision in unique_tasks:
+                    placeholder_label = cand.caption or f"内嵌图示 {aid}"
+                    resolved_text_by_asset[aid] = f"[附图占位: {placeholder_label}（未配置视觉模型）]"
+                    element_degraded_placeholders += 1
+
+            # 回写解析结果到页面块并剔除被过滤的装饰图标
+            for page in stream.pages:
+                updated_blocks: list[Any] = []
+                for blk in page.blocks:
+                    if not isinstance(blk, DecodedBlock) or blk.kind != "figure" or not blk.asset_id:
+                        updated_blocks.append(blk)
+                        continue
+                    decision = decisions_by_asset.get(blk.asset_id)
+                    if decision is not None and decision.tier == FigureTier.SKIP_DECORATIVE:
+                        continue
+                    resolved_txt = resolved_text_by_asset.get(blk.asset_id, blk.text)
+                    resolved_tbl = resolved_rows_by_asset.get(blk.asset_id, blk.table_rows)
+                    updated_blocks.append(
+                        DecodedBlock(
+                            kind="figure",
+                            title=blk.title or blk.caption,
+                            text=resolved_txt,
+                            level=blk.level,
+                            layer=blk.layer,
+                            table_rows=resolved_tbl,
+                            bbox=blk.bbox,
+                            asset_id=blk.asset_id,
+                            caption=blk.caption,
+                            style_name=blk.style_name,
+                            heading_source=blk.heading_source,
+                            is_toc=blk.is_toc,
+                            list_marker=blk.list_marker,
+                        ),
+                    )
+                page.blocks = updated_blocks
+
+            if element_degraded_placeholders > 0 and not has_elem_vision:
+                stream.warnings.append(
+                    {
+                        "code": "FIGURE_VISION_PLACEHOLDER",
+                        "degraded_figures": element_degraded_placeholders,
+                        "message": f"文档包含 {element_degraded_placeholders} 张待识别内嵌图表，当前未配置视觉模型，已原位保留题注与资产占位",
+                    },
+                )
+
         await check_run_cancelled(effective_is_cancelled, stage="vision.resolve.end")
         vision_metrics: dict[str, Any] = {
             "vision_pages_total": vision_pages_total,
@@ -2164,6 +2431,19 @@ def build_ingest_handlers(
             "resumed_skipped_windows": resumed_skipped_windows,
             "window_count": window_count,
         }
+        if element_candidates_total > 0:
+            vision_metrics.update(
+                {
+                    "element_candidates_total": element_candidates_total,
+                    "element_resolved_total": element_resolved_total,
+                    "element_cache_hits": element_cache_hits,
+                    "element_provider_calls": element_provider_calls,
+                    "element_filtered_decorative": element_filtered_decorative,
+                    "element_zero_cost_xml": element_zero_cost_xml,
+                    "element_degraded_placeholders": element_degraded_placeholders,
+                    "element_tier_breakdown": element_tier_breakdown,
+                },
+            )
         if resumed_page_end > 0:
             vision_metrics["resumed_skipped_pages"] = resumed_skipped_pages
             vision_metrics["resumed_page_end"] = resumed_page_end
@@ -2245,6 +2525,10 @@ def build_ingest_handlers(
             dom.tags = {}
 
         _merge_caller_tags(dom, caller_tags)
+        if stream.outline and not dom.outline:
+            dom.outline = list(stream.outline)
+        if stream.assets:
+            context["_stream_assets"] = dict(stream.assets)
 
         if isinstance(stream.metrics.get("vision"), dict) and "_vision_metrics" not in context:
             context["_vision_metrics"] = dict(stream.metrics["vision"])
@@ -2262,6 +2546,15 @@ def build_ingest_handlers(
                 custom_code=50023,
             )
 
+        structure_stats = repair_dom_structure(
+            node_input,
+            demote_toc_blocks=bool(params.get("demote_toc_blocks", True)),
+            veto_pseudo_headings=bool(params.get("veto_pseudo_headings", True)),
+            merge_broken_headings=bool(params.get("merge_broken_headings", True)),
+            calibrate_outline_from_toc=bool(params.get("calibrate_outline_from_toc", True)),
+            demote_leaf_clause_headings=bool(params.get("demote_leaf_clause_headings", True)),
+        )
+
         furniture_demoted = 0
         if bool(params.get("demote_running_furniture", True)):
             furniture_demoted = _demote_running_furniture(
@@ -2277,9 +2570,9 @@ def build_ingest_handlers(
         if bool(params.get("stitch_cross_page_tables", True)):
             stitched_tables = _stitch_cross_page_tables(node_input)
 
-        normalized_headings = 0
+        normalized_headings = int(structure_stats.get("normalized_headings", 0))
         if bool(params.get("normalize_heading_levels", True)):
-            normalized_headings = _normalize_heading_levels(node_input)
+            normalized_headings += _normalize_heading_levels(node_input)
 
         _recompute_body_total_tokens(node_input)
 
@@ -2288,6 +2581,11 @@ def build_ingest_handlers(
             "stitched_tables": stitched_tables,
             "kv_split_tables": kv_split_tables,
             "normalized_headings": normalized_headings,
+            "toc_demoted": int(structure_stats.get("toc_demoted", 0)),
+            "pseudo_headings_demoted": int(structure_stats.get("pseudo_headings_demoted", 0)),
+            "leaf_clauses_demoted": int(structure_stats.get("leaf_clauses_demoted", 0)),
+            "broken_headings_merged": int(structure_stats.get("broken_headings_merged", 0)),
+            "toc_calibrated_headings": int(structure_stats.get("toc_calibrated_headings", 0)),
         }
         context["_repair_metrics"] = repair_metrics
         return node_input

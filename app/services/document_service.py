@@ -759,10 +759,7 @@ def _is_ingest_run_retryable(
         return False
     if doc_ingest_status == DocumentIngestStatus.POISONED.value:
         return False
-    return (
-        run_status in {IngestRunStatus.FAILED.value, IngestRunStatus.CANCELLED.value}
-        or doc_ingest_status == DocumentIngestStatus.FAILED.value
-    )
+    return run_status in {IngestRunStatus.FAILED.value, IngestRunStatus.CANCELLED.value} or doc_ingest_status == DocumentIngestStatus.FAILED.value
 
 
 async def _is_storage_object_referenced(
@@ -790,9 +787,7 @@ async def _is_storage_object_referenced(
             return True
         build_hit = (
             await db.execute(
-                select(KbDocBuild.id)
-                .where(KbDocBuild.raw_object_key == object_key)
-                .limit(1),
+                select(KbDocBuild.id).where(KbDocBuild.raw_object_key == object_key).limit(1),
             )
         ).scalar_one_or_none()
         return build_hit is not None
@@ -812,9 +807,7 @@ async def _is_storage_object_referenced(
             return True
         build_hit = (
             await db.execute(
-                select(KbDocBuild.id)
-                .where(KbDocBuild.docpack_object_key == object_key)
-                .limit(1),
+                select(KbDocBuild.id).where(KbDocBuild.docpack_object_key == object_key).limit(1),
             )
         ).scalar_one_or_none()
         return build_hit is not None
@@ -822,9 +815,7 @@ async def _is_storage_object_referenced(
     if bucket == storage.bucket_parquet:
         table_hit = (
             await db.execute(
-                select(KbTableMeta.id)
-                .where(KbTableMeta.parquet_object_key == object_key)
-                .limit(1),
+                select(KbTableMeta.id).where(KbTableMeta.parquet_object_key == object_key).limit(1),
             )
         ).scalar_one_or_none()
         return table_hit is not None
@@ -1223,6 +1214,8 @@ async def execute_claimed_ingest_run(
             "build_uid": build_uid,
             "worker_id": worker_id,
             "vision_policy": vision_policy,
+            "max_vision_elements": int(getattr(cfg, "MODEL_VISION_MAX_ELEMENTS_PER_DOC", 48)),
+            "max_vlm_elements": int(getattr(cfg, "MODEL_VISION_MAX_VLM_ELEMENTS_PER_DOC", 24)),
             "on_heartbeat": _on_heartbeat,
             "on_window_checkpoint": _on_window_checkpoint,
             "save_window_checkpoint": _save_window_checkpoint,
@@ -1267,6 +1260,7 @@ async def execute_claimed_ingest_run(
             sections=tagging_sections,
             std_series_key=dom.std_series_key,
             model_gateway=tagging_gateway,
+            model_name=cfg.MODEL_LLM_NAME or "llm-tagging-default",
         )
         for dim_name, dim_values in five_dim_result.document_tags.items():
             existing_dim_values = list(dom.tags.get(dim_name, []))
@@ -1411,12 +1405,23 @@ async def execute_claimed_ingest_run(
             "created_at": shanghai_now().isoformat(),
         }
         table_entries = _collect_table_html_entries(dom)
+        extra_docpack_entries: dict[str, bytes] = dict(table_entries or {})
+
+        stream_assets = exec_context.get("_stream_assets")
+        if isinstance(stream_assets, dict):
+            for asset_id, asset in stream_assets.items():
+                img_bytes = getattr(asset, "image_bytes", b"")
+                if not img_bytes:
+                    continue
+                filename = str(getattr(asset, "filename", "") or f"{asset_id}.png")
+                extra_docpack_entries[f"assets/{filename}"] = img_bytes
+
         zip_bytes = await asyncio.to_thread(
             build_indexed_zip64_docpack,
             manifest=docpack_manifest,
             dom_payload=dom_archive_payload,
             chunks_payload=chunks_archive_payload,
-            extra_entries=table_entries or None,
+            extra_entries=extra_docpack_entries or None,
         )
         await storage.put_object(
             storage.bucket_docpack,
@@ -1450,11 +1455,7 @@ async def execute_claimed_ingest_run(
             storage=storage,
             min_rows=min_table_rows,
         )
-        written_parquet_keys = [
-            str(item["parquet_object_key"])
-            for item in persisted_tables
-            if isinstance(item, dict) and item.get("parquet_object_key")
-        ]
+        written_parquet_keys = [str(item["parquet_object_key"]) for item in persisted_tables if isinstance(item, dict) and item.get("parquet_object_key")]
 
         target_lifecycle, superseded_by_uid = await _check_pending_tombstones(
             session,
@@ -1491,6 +1492,8 @@ async def execute_claimed_ingest_run(
             )
         ).scalar_one_or_none()
         build_manifest = {
+            "title": doc.title,
+            "mime_type": doc.mime_type,
             "doc_sha256": doc_sha256,
             "release_code": release_code,
             "chunk_count": len(chunks),
@@ -1927,13 +1930,12 @@ async def submit_document(
             )
         ).scalar_one_or_none()
 
+    latest_run = None
     if (
         not force_reparse
         and existing_doc is not None
         and existing_doc.doc_sha256 == doc_sha256
         and existing_doc.lifecycle_status != DocumentLifecycleStatus.DELETED.value
-        and existing_doc.active_version > 0
-        and existing_doc.active_build_uid
     ):
         latest_run = (
             await db.execute(
@@ -1942,11 +1944,35 @@ async def submit_document(
                     KbIngestRun.tenant_id == tenant_id,
                     KbIngestRun.kb_id == kb_id,
                     KbIngestRun.doc_uid == existing_doc.doc_uid,
+                    KbIngestRun.doc_version == existing_doc.latest_version,
+                    KbIngestRun.generation == binding.active_generation,
+                    KbIngestRun.release_code == binding.active_release_code,
                 )
                 .order_by(KbIngestRun.id.desc())
                 .limit(1),
             )
         ).scalar_one_or_none()
+    if existing_doc is not None and latest_run is not None and latest_run.run_status in (IngestRunStatus.PENDING.value, IngestRunStatus.RUNNING.value):
+        return {
+            "http_status": 202,
+            "doc_uid": existing_doc.doc_uid,
+            "run_uid": latest_run.run_uid,
+            "build_uid": latest_run.build_uid,
+            "release_code": latest_run.release_code,
+            "doc_version": latest_run.doc_version,
+            "active_version": existing_doc.active_version,
+            "lifecycle_status": existing_doc.lifecycle_status,
+            "ingest_status": existing_doc.ingest_status,
+            "chunk_count": 0,
+            "warnings": precheck_warnings,
+            "idempotent_hit": True,
+        }
+    if (
+        existing_doc is not None
+        and latest_run is not None
+        and existing_doc.active_version == latest_run.doc_version
+        and existing_doc.active_build_uid == latest_run.build_uid
+    ):
         latest_build = (
             await db.execute(
                 select(KbDocBuild).where(
@@ -1965,9 +1991,9 @@ async def submit_document(
         return {
             "http_status": 200,
             "doc_uid": existing_doc.doc_uid,
-            "run_uid": latest_run.run_uid if latest_run is not None else generate_uuid7(),
+            "run_uid": latest_run.run_uid,
             "build_uid": existing_doc.active_build_uid,
-            "release_code": latest_run.release_code if latest_run is not None else binding.active_release_code,
+            "release_code": latest_run.release_code,
             "doc_version": int(existing_doc.latest_version),
             "active_version": int(existing_doc.active_version),
             "lifecycle_status": existing_doc.lifecycle_status,
@@ -2058,19 +2084,24 @@ async def submit_document(
             )
         raise
 
+    # 回滚会使 ORM 属性过期，超时移交时只使用受理阶段的标量快照。
+    submitted_uid = doc.doc_uid
+    submitted_release = binding.active_release_code
+    submitted_version = int(doc.active_version)
+    submitted_lifecycle = doc.lifecycle_status
     if wait_timeout_ms == 0:
         _dispatch_ingest_async(
             tenant_id=tenant_id,
             kb_id=kb_id,
-            doc_uid=doc.doc_uid,
+            doc_uid=submitted_uid,
             run_uid=run_uid,
         )
         return {
             "http_status": 202,
-            "doc_uid": doc.doc_uid,
+            "doc_uid": submitted_uid,
             "run_uid": run_uid,
             "build_uid": build_uid,
-            "release_code": binding.active_release_code,
+            "release_code": submitted_release,
             "doc_version": next_version,
             "active_version": int(doc.active_version),
             "lifecycle_status": doc.lifecycle_status,
@@ -2086,7 +2117,7 @@ async def submit_document(
                 db,
                 tenant_id=tenant_id,
                 kb_id=kb_id,
-                doc_uid=doc.doc_uid,
+                doc_uid=submitted_uid,
                 run_uid=run_uid,
                 worker_id="api-inline",
                 storage_client=storage,
@@ -2105,7 +2136,7 @@ async def submit_document(
                 select(KbDocument).where(
                     KbDocument.tenant_id == tenant_id,
                     KbDocument.kb_id == kb_id,
-                    KbDocument.doc_uid == doc.doc_uid,
+                    KbDocument.doc_uid == submitted_uid,
                 ),
             )
         ).scalar_one_or_none()
@@ -2128,18 +2159,18 @@ async def submit_document(
         _dispatch_ingest_async(
             tenant_id=tenant_id,
             kb_id=kb_id,
-            doc_uid=doc.doc_uid,
+            doc_uid=submitted_uid,
             run_uid=run_uid,
         )
         return {
             "http_status": 202,
-            "doc_uid": doc.doc_uid,
+            "doc_uid": submitted_uid,
             "run_uid": run_uid,
             "build_uid": build_uid,
-            "release_code": binding.active_release_code,
+            "release_code": submitted_release,
             "doc_version": next_version,
-            "active_version": int(refreshed_doc.active_version) if refreshed_doc is not None else int(doc.active_version),
-            "lifecycle_status": refreshed_doc.lifecycle_status if refreshed_doc is not None else doc.lifecycle_status,
+            "active_version": int(refreshed_doc.active_version) if refreshed_doc is not None else submitted_version,
+            "lifecycle_status": refreshed_doc.lifecycle_status if refreshed_doc is not None else submitted_lifecycle,
             "ingest_status": DocumentIngestStatus.QUEUED.value,
             "chunk_count": 0,
             "warnings": precheck_warnings,
@@ -2246,31 +2277,34 @@ async def get_document_raw_file(
     settings: BaseConfig | None = None,
 ) -> dict[str, Any]:
     """按租户与知识库隔离范围读取文档原始上传文件字节流。"""
-    doc = (
+    active = (
         await db.execute(
-            select(KbDocument).where(
+            select(KbDocument, KbDocBuild)
+            .join(KbDocBuild, KbDocBuild.build_uid == KbDocument.active_build_uid)
+            .where(
                 KbDocument.tenant_id == tenant_id,
                 KbDocument.kb_id == kb_id,
                 KbDocument.doc_uid == doc_uid,
+                KbDocument.lifecycle_status == DocumentLifecycleStatus.ACTIVE.value,
+                KbDocBuild.tenant_id == tenant_id,
+                KbDocBuild.kb_id == kb_id,
+                KbDocBuild.doc_uid == doc_uid,
+                KbDocBuild.doc_version == KbDocument.active_version,
             ),
         )
-    ).scalar_one_or_none()
-    if doc is None:
-        raise CustomException(
-            status_code=404,
-            detail=f"文档不存在: doc_uid={doc_uid}",
-            custom_code=40401,
-        )
-    if not doc.raw_object_key:
+    ).one_or_none()
+    if active is None:
         raise CustomException(
             status_code=404,
             detail=f"文档原件不存在: doc_uid={doc_uid}",
             custom_code=40404,
         )
+    doc, build = active
+    manifest = build.manifest_json or {}
     cfg = settings or get_config()
     storage = _resolve_storage_client(storage_client, cfg)
     try:
-        raw_bytes = await storage.get_object(storage.bucket_raw, doc.raw_object_key)
+        raw_bytes = await storage.get_object(storage.bucket_raw, build.raw_object_key)
     except FileNotFoundError as exc:
         raise CustomException(
             status_code=404,
@@ -2279,8 +2313,8 @@ async def get_document_raw_file(
         ) from exc
     return {
         "content": raw_bytes,
-        "media_type": doc.mime_type or "application/octet-stream",
-        "filename": doc.title or f"{doc.doc_uid}.bin",
+        "media_type": manifest.get("mime_type") or doc.mime_type or "application/octet-stream",
+        "filename": manifest.get("title") or doc.title or f"{doc.doc_uid}.bin",
     }
 
 
@@ -3130,11 +3164,7 @@ async def list_documents(
     all_docs = list((await db.execute(stmt.order_by(KbDocument.id.desc()))).scalars().all())
     if q and q.strip():
         keyword = q.strip().lower()
-        all_docs = [
-            doc
-            for doc in all_docs
-            if keyword in doc.title.lower() or (doc.std_series_key and keyword in doc.std_series_key.lower())
-        ]
+        all_docs = [doc for doc in all_docs if keyword in doc.title.lower() or (doc.std_series_key and keyword in doc.std_series_key.lower())]
 
     total = len(all_docs)
     offset = (max(1, page) - 1) * max(1, size)
@@ -3176,26 +3206,32 @@ async def list_documents(
 
     latest_run_by_doc: dict[str, KbIngestRun] = {}
     for run in (
-        await db.execute(
-            select(KbIngestRun)
-            .where(KbIngestRun.tenant_id == tenant_id, KbIngestRun.doc_uid.in_(doc_uids))
-            .order_by(KbIngestRun.id.desc()),
+        (
+            await db.execute(
+                select(KbIngestRun).where(KbIngestRun.tenant_id == tenant_id, KbIngestRun.doc_uid.in_(doc_uids)).order_by(KbIngestRun.id.desc()),
+            )
         )
-    ).scalars().all():
+        .scalars()
+        .all()
+    ):
         if run.doc_uid not in latest_run_by_doc:
             latest_run_by_doc[run.doc_uid] = run
 
     amends_by_dst: dict[str, str] = {}
     for ref in (
-        await db.execute(
-            select(KbDocReference).where(
-                KbDocReference.tenant_id == tenant_id,
-                KbDocReference.dst_doc_uid.in_(doc_uids),
-                KbDocReference.rel_type == DocRelationType.AMENDS.value,
-                KbDocReference.ref_status == DocReferenceStatus.ACTIVE.value,
-            ),
+        (
+            await db.execute(
+                select(KbDocReference).where(
+                    KbDocReference.tenant_id == tenant_id,
+                    KbDocReference.dst_doc_uid.in_(doc_uids),
+                    KbDocReference.rel_type == DocRelationType.AMENDS.value,
+                    KbDocReference.ref_status == DocReferenceStatus.ACTIVE.value,
+                ),
+            )
         )
-    ).scalars().all():
+        .scalars()
+        .all()
+    ):
         if ref.dst_doc_uid and ref.dst_doc_uid not in amends_by_dst:
             amends_by_dst[ref.dst_doc_uid] = f"含局部修订（{ref.dst_clause or '关联修订单'}）"
 
@@ -3213,11 +3249,7 @@ async def list_documents(
             if isinstance(probes, list) and len(probes) > page_count:
                 page_count = len(probes)
 
-        manifest_tags = [
-            str(t).split(":", 1)[-1].strip()
-            for t in (manifest.get("caller_tags") or checkpoint.get("caller_tags") or [])
-            if str(t).strip()
-        ]
+        manifest_tags = [str(t).split(":", 1)[-1].strip() for t in (manifest.get("caller_tags") or checkpoint.get("caller_tags") or []) if str(t).strip()]
         merged_tags = list(dict.fromkeys([*manifest_tags, *chunk_tags_by_build.get(doc.active_build_uid or "", [])]))
         directory_id = str(manifest.get("directory_id") or checkpoint.get("directory_id") or "")
         updated_ts = doc.update_time or doc.create_time or shanghai_now()
@@ -3305,9 +3337,7 @@ async def update_document_metadata(
     normalized_facets = sorted(_normalize_caller_tag_facets(tags)) if tags is not None else None
     updated_chunks: list[KbDocChunk] = []
     if doc.active_build_uid:
-        build = (
-            await db.execute(select(KbDocBuild).where(KbDocBuild.build_uid == doc.active_build_uid))
-        ).scalar_one_or_none()
+        build = (await db.execute(select(KbDocBuild).where(KbDocBuild.build_uid == doc.active_build_uid))).scalar_one_or_none()
         if build is not None:
             manifest = dict(build.manifest_json or {})
             if tags is not None:
@@ -3384,9 +3414,7 @@ async def reparse_document(
     caller_tags: list[str] = []
     directory_id: str | None = None
     if doc.active_build_uid:
-        build = (
-            await db.execute(select(KbDocBuild).where(KbDocBuild.build_uid == doc.active_build_uid))
-        ).scalar_one_or_none()
+        build = (await db.execute(select(KbDocBuild).where(KbDocBuild.build_uid == doc.active_build_uid))).scalar_one_or_none()
         if build is not None and isinstance(build.manifest_json, dict):
             raw_tags = build.manifest_json.get("caller_tags")
             if isinstance(raw_tags, list):
@@ -3555,10 +3583,7 @@ async def get_kb_lineage(
     return {
         "tenant_id": tenant_id,
         "kb_id": kb_id,
-        "version_groups": [
-            {"series_key": sk, "documents": items}
-            for sk, items in series_groups.items()
-        ],
+        "version_groups": [{"series_key": sk, "documents": items} for sk, items in series_groups.items()],
         "relations": [
             {
                 "id": int(ref.id),
@@ -3743,10 +3768,14 @@ async def reconcile_orphan_objects(
                     referenced_docpack_keys.add(str(b_row.docpack_object_key))
 
         table_rows = (
-            await db.execute(
-                select(KbTableMeta.parquet_object_key),
+            (
+                await db.execute(
+                    select(KbTableMeta.parquet_object_key),
+                )
             )
-        ).scalars().all()
+            .scalars()
+            .all()
+        )
         referenced_parquet_keys: set[str] = {str(key) for key in table_rows if key}
 
         active_run_uids = {

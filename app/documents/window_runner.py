@@ -16,6 +16,7 @@ from app.core.custom_exception import CustomException
 from app.core.enums import BBoxPrecision, ContentLayer, TagDimension
 from app.documents.decoders import DecodedBlock, DecodedDocument, DecodedPage, DocumentFormat
 from app.documents.precheck import probe_text_garbled
+from app.documents.structure_analyzer import detect_heading_multisignal
 from app.pipelines.contracts import DOMNode, PageProbeReport, SourceRef, UnifiedDOM
 from app.profiles.policies import extract_doc_series_metadata, extract_document_relations
 
@@ -167,6 +168,9 @@ def _deserialize_dom_node(payload: dict[str, Any]) -> DOMNode:
     children = [_deserialize_dom_node(child) for child in raw_children if isinstance(child, dict)] if isinstance(raw_children, list) else []
 
     raw_parent = payload.get("parent_id")
+    raw_asset_ref = payload.get("asset_ref")
+    raw_meta = payload.get("meta")
+    raw_table_span_meta = payload.get("table_span_meta")
     return DOMNode(
         node_id=str(payload.get("node_id") or ""),
         parent_id=str(raw_parent) if raw_parent is not None else None,
@@ -180,6 +184,9 @@ def _deserialize_dom_node(payload: dict[str, Any]) -> DOMNode:
         precision=precision,
         table_rows=table_rows,
         kv_header=kv_header,
+        asset_ref=str(raw_asset_ref) if raw_asset_ref else None,
+        meta=dict(raw_meta) if isinstance(raw_meta, dict) else {},
+        table_span_meta=dict(raw_table_span_meta) if isinstance(raw_table_span_meta, dict) else None,
         children=children,
     )
 
@@ -398,24 +405,12 @@ def coalesce_page_ranges(page_nos: Sequence[int]) -> list[tuple[int, int]]:
 
 
 def _detect_heading(line: str) -> tuple[int, str] | None:
-    """识别 Markdown 标题及中英文规范条款标题，返回 ``(level, title)``。"""
-    md_match = _MD_HEADING_PATTERN.match(line)
-    if md_match is not None:
-        return len(md_match.group("hashes")), md_match.group("title").strip()
-
-    if len(line) <= 80:
-        if _CN_PART_CHAPTER_PATTERN.match(line):
-            return 1, line
-        if _CN_SECTION_PATTERN.match(line):
-            return 2, line
-        if _CN_CLAUSE_PATTERN.match(line):
-            return 3, line
-        if _NUM_CLAUSE_L3_PATTERN.match(line):
-            return 3, line
-        if _NUM_CLAUSE_L2_PATTERN.match(line):
-            return 2, line
-
-    return None
+    """基于多信号标题分类器与伪标题否决规则识别 Markdown 及中英文规范章节标题。"""
+    detected = detect_heading_multisignal(line)
+    if detected is None:
+        return None
+    level, title, _source = detected
+    return level, title
 
 
 def _is_continuation_caption(line: str) -> bool:
@@ -484,17 +479,20 @@ def _extract_rule_tags(
     full_text: str,
     std_series_key: str | None,
 ) -> dict[str, list[str]]:
-    """基于零预置行业词表的通用规则提取五维文档标签。"""
+    """基于零预置行业词表的通用规则提取文档级标签（避免把正文海量物理尺寸数字广播成全书标签）。"""
     tags: dict[str, list[str]] = {}
+    header_scope = f"{doc_title}\n{full_text[:800]}"
 
     doc_types: list[str] = []
-    if any(kw in full_text for kw in ("修订单", "局部修订", "补遗")):
+    if any(kw in header_scope for kw in ("修订单", "局部修订", "补遗")):
         doc_types.append("修订单")
-    elif any(kw in full_text for kw in ("检测报告", "测试报告", "审计报告")):
+    elif any(kw in header_scope for kw in ("施工方案", "技术方案", "专项方案", "实施方案")):
+        doc_types.append("技术方案")
+    elif any(kw in header_scope for kw in ("检测报告", "测试报告", "审计报告")):
         doc_types.append("检测报告")
-    elif any(kw in doc_title or kw in full_text[:300] for kw in ("操作手册", "作业指导书", "SOP")):
+    elif any(kw in header_scope for kw in ("操作手册", "作业指导书", "SOP")):
         doc_types.append("操作手册")
-    elif any(kw in doc_title or kw in full_text[:300] for kw in ("管理规范", "管理制度", "政策")):
+    elif any(kw in header_scope for kw in ("管理规范", "管理制度", "政策")):
         doc_types.append("管理制度")
     elif std_series_key is not None:
         doc_types.append("技术标准")
@@ -502,17 +500,9 @@ def _extract_rule_tags(
         doc_types.append("技术文档")
     tags[TagDimension.DOC_TYPE.value] = doc_types
 
-    spec_params: list[str] = []
-    for match in _SPEC_TAG_PATTERN.finditer(full_text):
-        normalized = re.sub(r"\s+", "", match.group(0))
-        if normalized not in spec_params:
-            spec_params.append(normalized)
-    if spec_params:
-        tags[TagDimension.SPEC_PARAM.value] = spec_params
-
     org_domains: list[str] = []
     for kw in ("信息安全", "数据合规", "质量管理", "运维管理", "财务内控", "研发工程"):
-        if kw in full_text and kw not in org_domains:
+        if kw in header_scope and kw not in org_domains:
             org_domains.append(kw)
     if org_domains:
         tags[TagDimension.ORG_DOMAIN.value] = org_domains
@@ -646,6 +636,8 @@ class _WindowedDOMAccumulator:
         *,
         precision: BBoxPrecision = BBoxPrecision.EXACT_ELEMENT,
         bbox: list[int] | None = None,
+        heading_source: str = "",
+        style_name: str = "",
     ) -> None:
         """向标题栈压入标题节点，并结束之前可能开放的跨页表格。"""
         self._clear_open_table()
@@ -653,6 +645,11 @@ class _WindowedDOMAccumulator:
             self.inferred_title = heading_title
         while self.state.heading_stack and self.state.heading_stack[-1].level >= level:
             self.state.heading_stack.pop()
+        node_meta: dict[str, Any] = {}
+        if heading_source:
+            node_meta["heading_source"] = heading_source
+        if style_name:
+            node_meta["style_name"] = style_name
         heading_node = DOMNode(
             node_id=self._next_node_id(),
             parent_id=None,
@@ -664,9 +661,45 @@ class _WindowedDOMAccumulator:
             page_no=page_no,
             bbox=_resolve_node_bbox(bbox),
             precision=precision,
+            meta=node_meta,
         )
         self._attach_node(heading_node)
         self.state.heading_stack.append(heading_node)
+
+    def _attach_figure(
+        self,
+        *,
+        text: str,
+        page_no: int,
+        asset_id: str = "",
+        caption: str = "",
+        table_rows: list[list[str]] | None = None,
+        precision: BBoxPrecision = BBoxPrecision.REGION_BAND,
+        bbox: list[int] | None = None,
+    ) -> None:
+        """原位挂载文档内嵌图表/示意图节点到当前章节并保留资产引用与题注元数据。"""
+        self._clear_open_table()
+        meta: dict[str, Any] = {}
+        if caption:
+            meta["caption"] = caption
+        if asset_id:
+            meta["asset_id"] = asset_id
+        fig_node = DOMNode(
+            node_id=self._next_node_id(),
+            parent_id=None,
+            kind="figure",
+            title=caption,
+            text=text,
+            level=(self.state.heading_stack[-1].level + 1) if self.state.heading_stack else 1,
+            layer=ContentLayer.BODY,
+            page_no=page_no,
+            bbox=_resolve_node_bbox(bbox),
+            precision=precision,
+            table_rows=table_rows,
+            asset_ref=asset_id or None,
+            meta=meta,
+        )
+        self._attach_node(fig_node)
 
     def _try_stitch_continuation_table(
         self,
@@ -913,6 +946,41 @@ class _WindowedDOMAccumulator:
             )
 
         for idx, block in enumerate(blocks):
+            if block.is_toc or block.layer == ContentLayer.FURNITURE:
+                _flush_pending_pipe_table()
+                toc_text = (block.text or block.title).strip()
+                if toc_text:
+                    self.root_nodes.append(
+                        DOMNode(
+                            node_id=self._next_node_id(),
+                            parent_id=None,
+                            kind="toc" if block.is_toc else "furniture",
+                            title="",
+                            text=toc_text,
+                            level=0,
+                            layer=ContentLayer.FURNITURE,
+                            page_no=page_no,
+                            bbox=_resolve_node_bbox(block.bbox),
+                            precision=precision,
+                        ),
+                    )
+                continue
+
+            if block.kind == "figure":
+                _flush_pending_pipe_table()
+                fig_text = (block.text or block.caption or block.title).strip()
+                if fig_text or block.asset_id or block.table_rows:
+                    self._attach_figure(
+                        text=fig_text,
+                        page_no=page_no,
+                        asset_id=block.asset_id,
+                        caption=block.caption or block.title,
+                        table_rows=block.table_rows,
+                        precision=precision,
+                        bbox=block.bbox,
+                    )
+                continue
+
             if block.kind == "heading":
                 _flush_pending_pipe_table()
                 heading_title = (block.title or block.text).strip()
@@ -922,7 +990,15 @@ class _WindowedDOMAccumulator:
                         pending_continuation_caption = heading_title
                         continue
                     pending_continuation_caption = None
-                    self._push_heading(block.level, heading_title, page_no, precision=precision, bbox=block.bbox)
+                    self._push_heading(
+                        block.level,
+                        heading_title,
+                        page_no,
+                        precision=precision,
+                        bbox=block.bbox,
+                        heading_source=block.heading_source,
+                        style_name=block.style_name,
+                    )
             elif block.kind == "table" and block.table_rows:
                 combined_rows = [*pending_pipe_rows, *block.table_rows] if pending_pipe_rows else list(block.table_rows)
                 merged_bbox = _merge_bboxes([*pending_pipe_bboxes, block.bbox]) if pending_pipe_rows else block.bbox
@@ -961,10 +1037,18 @@ class _WindowedDOMAccumulator:
                 pending_continuation_caption = None
 
                 if "\n" not in para_text:
-                    heading_info = _detect_heading(para_text)
-                    if heading_info is not None:
-                        self._push_heading(heading_info[0], heading_info[1], page_no, precision=precision, bbox=block.bbox)
-                        continue
+                    if block.heading_source != "list_item":
+                        heading_info = _detect_heading(para_text)
+                        if heading_info is not None:
+                            self._push_heading(
+                                heading_info[0],
+                                heading_info[1],
+                                page_no,
+                                precision=precision,
+                                bbox=block.bbox,
+                                heading_source="regex",
+                            )
+                            continue
                     self._attach_paragraph(para_text, page_no, precision=precision, bbox=block.bbox)
                 elif any(_detect_heading(line) is not None or _is_continuation_caption(line) or _is_markdown_table_line(line) for line in para_lines):
                     trailing = self._parse_lines_into_dom(

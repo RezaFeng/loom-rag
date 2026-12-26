@@ -5,11 +5,16 @@
 """内存多租户混合检索引擎（BM25 + 稀疏向量余弦 + 精确锚点池）。"""
 
 import hashlib
+import json
 import math
 import re
+import struct
 import threading
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from typing import Any
+
+import numpy as np
 
 from app.pipelines.contracts import ChunkRecord, QueryPlan, RecallHit
 
@@ -100,6 +105,99 @@ def _cosine_similarity(vec_a: dict[str, float], vec_b: dict[str, float]) -> floa
         if other is not None:
             score += weight * other
     return score
+
+
+def _sanitize_model_slug(model_name: str) -> str:
+    """将模型标识规范化为安全的对象存储路径片段。"""
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", (model_name or "default").strip()).strip("._-")
+    return cleaned or "default"
+
+
+def build_dense_vector_sidecar_key(build_uid: str, model_name: str) -> str:
+    """构造单次文档构建对应的 float32 稠密向量旁路对象键。"""
+    return f"embeddings/{_sanitize_model_slug(model_name)}/{build_uid}.f32.bin"
+
+
+def pack_dense_vectors_payload(
+    chunk_uids: Sequence[str],
+    vectors: Sequence[Sequence[float]],
+    *,
+    model_name: str,
+) -> bytes:
+    """将切块稠密向量矩阵按 L2 归一化 float32 紧凑二进制格式打包，供对象存储持久化。
+
+    格式：``[4B big-endian header_len][UTF-8 JSON header][little-endian float32 matrix]``。
+    """
+    if len(chunk_uids) != len(vectors):
+        raise ValueError(f"chunk_uids({len(chunk_uids)}) 与 vectors({len(vectors)}) 长度不一致")
+    if not chunk_uids:
+        header = json.dumps({"version": 1, "model": model_name, "dim": 0, "chunk_uids": []}, ensure_ascii=False).encode("utf-8")
+        return struct.pack(">I", len(header)) + header
+
+    matrix = np.asarray(vectors, dtype="<f4")
+    if matrix.ndim != 2 or matrix.shape[0] != len(chunk_uids) or matrix.shape[1] <= 0:
+        raise ValueError("稠密向量矩阵维度非法")
+
+    norms = np.linalg.norm(matrix, axis=1, keepdims=True)
+    safe_norms = np.where(norms > 1e-12, norms, 1.0)
+    normalized = (matrix / safe_norms).astype("<f4", copy=False)
+
+    header_bytes = json.dumps(
+        {
+            "version": 1,
+            "model": model_name,
+            "dim": int(normalized.shape[1]),
+            "chunk_uids": [str(uid) for uid in chunk_uids],
+        },
+        ensure_ascii=False,
+    ).encode("utf-8")
+    return struct.pack(">I", len(header_bytes)) + header_bytes + normalized.tobytes()
+
+
+def unpack_dense_vectors_payload(payload: bytes) -> tuple[str, dict[str, tuple[float, ...]]]:
+    """解包紧凑二进制 float32 稠密向量旁路数据为 ``(model_name, {chunk_uid: vec})``。"""
+    if len(payload) < 4:
+        return ("", {})
+    (header_len,) = struct.unpack(">I", payload[:4])
+    if header_len <= 0 or 4 + header_len > len(payload):
+        return ("", {})
+    try:
+        header = json.loads(payload[4 : 4 + header_len].decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return ("", {})
+    if not isinstance(header, dict):
+        return ("", {})
+    chunk_uids = header.get("chunk_uids")
+    dim = int(header.get("dim") or 0)
+    model_name = str(header.get("model") or "")
+    if not isinstance(chunk_uids, list) or not chunk_uids or dim <= 0:
+        return (model_name, {})
+
+    body = payload[4 + header_len :]
+    expected_bytes = len(chunk_uids) * dim * 4
+    if len(body) != expected_bytes:
+        return (model_name, {})
+
+    matrix = np.frombuffer(body, dtype="<f4").reshape((len(chunk_uids), dim))
+    mapping: dict[str, tuple[float, ...]] = {str(uid): tuple(float(v) for v in matrix[idx].tolist()) for idx, uid in enumerate(chunk_uids)}
+    return (model_name, mapping)
+
+
+def _extract_dense_query_array(
+    query_vector: Sequence[float] | None,
+    query_plan: QueryPlan,
+) -> np.ndarray | None:
+    """优先从显式参数或查询计划提取归一化 float32 稠密查询向量。"""
+    raw: Any = query_vector if query_vector is not None else query_plan.query_vector
+    if not isinstance(raw, (list, tuple)) or not raw:
+        return None
+    if not all(isinstance(val, int | float) and not isinstance(val, bool) for val in raw):
+        return None
+    arr = np.asarray(raw, dtype=np.float32)
+    norm = float(np.linalg.norm(arr))
+    if norm <= 1e-12:
+        return None
+    return arr / norm
 
 
 def _matches_tag_filters(chunk: ChunkRecord, tag_filters: list[str] | None) -> bool:
@@ -259,8 +357,9 @@ class HybridChunkIndexStore:
         doc_uid: str,
         build_uid: str,
         rows: Sequence[Any],
+        dense_vectors: Mapping[str, Sequence[float]] | None = None,
     ) -> int:
-        """从数据库 ``KbDocChunk`` ORM 行列表回填文档生效构建到内存索引。
+        """从数据库 ``KbDocChunk`` ORM 行列表回填文档生效构建到内存索引，并可选挂载稠密向量。
 
         Args:
             tenant_id: 租户 ID。
@@ -268,11 +367,21 @@ class HybridChunkIndexStore:
             doc_uid: 文档唯一标识。
             build_uid: 目标生效构建唯一标识。
             rows: 数据库查询返回的 ``KbDocChunk`` ORM 对象序列。
+            dense_vectors: 可选的 ``{chunk_uid: dense_vector}`` 稠密向量映射。
 
         Returns:
             成功回填的切块数量。
         """
         chunks = sorted((chunk_record_from_orm(row) for row in rows), key=lambda item: item.chunk_index)
+        if dense_vectors:
+            enriched: list[ChunkRecord] = []
+            for chunk in chunks:
+                vec = dense_vectors.get(chunk.chunk_uid)
+                if vec:
+                    enriched.append(replace(chunk, dense_vector=tuple(float(v) for v in vec)))
+                else:
+                    enriched.append(chunk)
+            chunks = enriched
         bucket_key = (tenant_id, kb_id)
         with self._lock:
             bucket = self._buckets.setdefault(bucket_key, {})
@@ -282,6 +391,49 @@ class HybridChunkIndexStore:
             for chunk in chunks:
                 bucket[chunk.chunk_uid] = chunk
             return len(chunks)
+
+    def has_dense_vectors(
+        self,
+        tenant_id: str,
+        kb_id: str,
+        doc_uid: str,
+        build_uid: str,
+    ) -> bool:
+        """判断指定文档构建在内存索引中是否已挂载稠密浮点向量。"""
+        bucket_key = (tenant_id, kb_id)
+        with self._lock:
+            bucket = self._buckets.get(bucket_key)
+            if not bucket:
+                return False
+            return any(
+                rec.doc_uid == doc_uid and rec.build_uid == build_uid and rec.dense_vector is not None and len(rec.dense_vector) > 0 for rec in bucket.values()
+            )
+
+    def attach_dense_vectors(
+        self,
+        tenant_id: str,
+        kb_id: str,
+        doc_uid: str,
+        build_uid: str,
+        dense_vectors: Mapping[str, Sequence[float]],
+    ) -> int:
+        """向内存中已加载的文档构建增量挂载稠密向量。"""
+        if not dense_vectors:
+            return 0
+        bucket_key = (tenant_id, kb_id)
+        updated = 0
+        with self._lock:
+            bucket = self._buckets.get(bucket_key)
+            if not bucket:
+                return 0
+            for uid, rec in list(bucket.items()):
+                if rec.doc_uid != doc_uid or rec.build_uid != build_uid:
+                    continue
+                vec = dense_vectors.get(uid)
+                if vec:
+                    bucket[uid] = replace(rec, dense_vector=tuple(float(v) for v in vec))
+                    updated += 1
+        return updated
 
     def delete_document_builds(
         self,
@@ -495,8 +647,9 @@ class HybridChunkIndexStore:
         limit: int = 60,
         tag_filters: list[str] | None = None,
         allowed_build_uids: set[str] | Sequence[str] | None = None,
+        query_vector: Sequence[float] | None = None,
     ) -> list[RecallHit]:
-        """基于归一化稀疏向量执行离线余弦相似度语义召回。
+        """执行语义向量召回：存在真实稠密浮点向量时采用 L2 归一化余弦矩阵检索，否则平滑回退稀疏词频余弦。
 
         Args:
             tenant_id: 租户 ID。
@@ -505,6 +658,7 @@ class HybridChunkIndexStore:
             limit: 返回候选上限。
             tag_filters: 可选标签过滤条件。
             allowed_build_uids: 可选允许检索的生效构建标识集合；传入空集合时直接返回空列表。
+            query_vector: 可选在线稠密查询向量（如 ``bge-m3`` 输出）。
 
         Returns:
             按余弦相似度降序排列的语义命中列表。
@@ -524,6 +678,32 @@ class HybridChunkIndexStore:
             ]
         if not candidates:
             return []
+
+        dense_q = _extract_dense_query_array(query_vector, query_plan)
+        if dense_q is not None:
+            q_dim = int(dense_q.shape[0])
+            dense_chunks = [c for c in candidates if c.dense_vector is not None and len(c.dense_vector) == q_dim]
+            if dense_chunks:
+                matrix = np.asarray([c.dense_vector for c in dense_chunks], dtype=np.float32)
+                norms = np.linalg.norm(matrix, axis=1)
+                safe_norms = np.where(norms > 1e-12, norms, 1.0)
+                sims = (matrix @ dense_q) / safe_norms
+                scored_dense: list[tuple[float, ChunkRecord]] = [
+                    (float(sim), chunk) for sim, chunk in zip(sims.tolist(), dense_chunks, strict=True) if float(sim) > 0.0
+                ]
+                scored_dense.sort(key=lambda item: (-item[0], item[1].chunk_uid))
+                return [
+                    RecallHit(
+                        chunk=chunk,
+                        score=round(score, 6),
+                        channel="dense",
+                        rank=idx,
+                        channel_scores={
+                            "dense": round(score, 6),
+                        },
+                    )
+                    for idx, (score, chunk) in enumerate(scored_dense[:limit], start=1)
+                ]
 
         if isinstance(query_plan.query_vector, dict) and query_plan.query_vector:
             query_vec = {str(k): float(v) for k, v in query_plan.query_vector.items()}
@@ -647,9 +827,12 @@ chunk_index_store = HybridChunkIndexStore()
 
 __all__ = [
     "HybridChunkIndexStore",
+    "build_dense_vector_sidecar_key",
     "chunk_index_store",
     "chunk_record_from_orm",
     "compute_local_dense_vector",
     "compute_sparse_vector",
+    "pack_dense_vectors_payload",
     "tokenize_text",
+    "unpack_dense_vectors_payload",
 ]

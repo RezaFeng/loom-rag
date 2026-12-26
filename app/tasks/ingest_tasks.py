@@ -25,7 +25,7 @@ from app.integrations.task_dispatch import register_ingest_task_dispatcher
 from app.integrations.vision_spi import VisionProviderRegistry
 from app.models.document import KbDocument, KbIngestRun
 from app.retrieval.index_backend import HybridChunkIndexStore
-from app.services.document_service import execute_claimed_ingest_run
+from app.services.document_service import execute_claimed_ingest_run, reconcile_orphan_objects
 from app.services.fencing_service import reconcile_stale_documents, record_worker_crash
 from app.services.outbox_service import (
     claim_pending_outbox_batch,
@@ -34,6 +34,7 @@ from app.services.outbox_service import (
 from app.services.release_service import ensure_default_binding
 from app.tasks.celery_app import (
     BEAT_TASK_DISPATCH_OUTBOX_BATCH,
+    BEAT_TASK_RECONCILE_ORPHAN_OBJECTS,
     BEAT_TASK_RECONCILE_STALE_DOCUMENTS,
     QUEUE_P1_FASTTRACK,
     QUEUE_P2_BULK,
@@ -648,6 +649,46 @@ def dispatch_outbox_batch_task(
         包含认领数、确认数与失败数的执行摘要字典。
     """
     return _run_async(_dispatch_outbox_batch_job(batch_size, lease_seconds))
+
+
+async def _reconcile_orphan_objects_job(
+    grace_period_seconds: int = 3600,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """异步扫描并回收超过宽限期且无数据库引用的对象存储孤儿文件。"""
+    cfg = get_config()
+    storage = RustFSClient.from_settings(cfg)
+    try:
+        async with db_session.AsyncSessionLocal() as db:
+            return await reconcile_orphan_objects(
+                db,
+                storage_client=storage,
+                settings=cfg,
+                grace_period_seconds=grace_period_seconds,
+                dry_run=dry_run,
+            )
+    finally:
+        await storage.close()
+
+
+@celery_app.task(
+    name=BEAT_TASK_RECONCILE_ORPHAN_OBJECTS,
+    queue=QUEUE_P2_BULK,
+)
+def reconcile_orphan_objects_task(
+    grace_period_seconds: int = 3600,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """周期巡检并回收对象存储中未被引用的孤儿原件、归档包与列存文件。
+
+    Args:
+        grace_period_seconds: 孤儿对象删除前的安全宽限秒数，避免与在途上传竞态。
+        dry_run: 为 True 时仅扫描统计不执行物理删除。
+
+    Returns:
+        各存储桶扫描数、孤儿数与已回收键列表摘要。
+    """
+    return _run_async(_reconcile_orphan_objects_job(grace_period_seconds, dry_run))
 
 
 ensure_task_dispatchers_registered()

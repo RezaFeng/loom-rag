@@ -708,11 +708,7 @@ async def list_knowledge_bases(
             .all(),
         )
         doc_count = len(docs)
-        parsing_count = sum(
-            1
-            for doc in docs
-            if doc.ingest_status in (DocumentIngestStatus.PROCESSING.value, DocumentIngestStatus.QUEUED.value)
-        )
+        parsing_count = sum(1 for doc in docs if doc.ingest_status in (DocumentIngestStatus.PROCESSING.value, DocumentIngestStatus.QUEUED.value))
         active_build_uids = [doc.active_build_uid for doc in docs if doc.active_build_uid]
         chunk_count = 0
         total_tokens = 0
@@ -780,6 +776,9 @@ async def list_knowledge_bases(
         embedding_raw = index_contract.get("embedding")
         embedding_cfg: dict[str, Any] = embedding_raw if isinstance(embedding_raw, dict) else {}
         default_emb = str(embedding_cfg.get("model") or "sparse_local_v1")
+        configured_emb = str(getattr(get_config(), "MODEL_EMBEDDING_NAME", "") or "").strip()
+        if default_emb == "sparse_local_v1" and configured_emb:
+            default_emb = configured_emb
 
         latest_ts = binding.update_time or binding.create_time or shanghai_now()
         for doc in docs:

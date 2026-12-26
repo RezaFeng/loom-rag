@@ -19,6 +19,7 @@ from app.core.custom_exception import CustomException
 from app.core.enums import DocReferenceStatus, DocRelationType, DocumentLifecycleStatus, QoSPriority
 from app.integrations.model_gateway import ModelGatewayClient
 from app.integrations.opensearch import OpenSearchGateway
+from app.integrations.storage import RustFSClient
 from app.models.base import shanghai_now
 from app.models.document import KbDocChunk, KbDocument
 from app.models.lineage import KbDocReference
@@ -44,7 +45,13 @@ from app.profiles.policies import (
     POLICY_SOURCE_REQUIRED,
 )
 from app.retrieval.citations import validate_and_pack_evidence
-from app.retrieval.index_backend import HybridChunkIndexStore, chunk_index_store, chunk_record_from_orm
+from app.retrieval.index_backend import (
+    HybridChunkIndexStore,
+    build_dense_vector_sidecar_key,
+    chunk_index_store,
+    chunk_record_from_orm,
+    unpack_dense_vectors_payload,
+)
 from app.services.lexicon_service import load_kb_synonyms
 from app.services.ontology_service import (
     load_applicability_rules_for_hits,
@@ -155,6 +162,25 @@ async def _query_visible_documents(
     return [doc for doc in rows if _is_doc_visible(doc, include_abolished=include_abolished, today=today)]
 
 
+async def _load_build_dense_vectors(
+    storage: RustFSClient | None,
+    *,
+    build_uid: str,
+    embedding_model: str,
+) -> dict[str, tuple[float, ...]] | None:
+    """从对象存储旁路加载指定构建的 float32 稠密向量映射；缺失时返回 ``None``。"""
+    clean_model = embedding_model.strip()
+    if storage is None or not build_uid or not clean_model:
+        return None
+    sidecar_key = build_dense_vector_sidecar_key(build_uid, clean_model)
+    try:
+        raw = await storage.get_object(storage.bucket_docpack, sidecar_key)
+    except Exception:  # noqa: BLE001
+        return None
+    _, mapping = unpack_dense_vectors_payload(raw)
+    return mapping or None
+
+
 async def _ensure_active_builds_hydrated(
     db: AsyncSession,
     *,
@@ -164,8 +190,10 @@ async def _ensure_active_builds_hydrated(
     index_store: HybridChunkIndexStore,
     visible_docs: list[KbDocument] | None = None,
     today: date | None = None,
+    storage: RustFSClient | None = None,
+    embedding_model: str = "",
 ) -> int:
-    """检查当前知识库全部可见生效文档，对内存索引缺失的构建自动从 kb_doc_chunks 回填。"""
+    """检查当前知识库全部可见生效文档，对内存索引缺失的构建自动从 kb_doc_chunks 回填并加载稠密向量旁路。"""
     resolved_today = today or shanghai_now().date()
     docs = (
         visible_docs
@@ -180,12 +208,21 @@ async def _ensure_active_builds_hydrated(
     )
 
     missing_pairs: list[tuple[str, str]] = []
+    missing_dense_pairs: list[tuple[str, str]] = []
+    clean_embed_model = embedding_model.strip()
     for doc in docs:
         build_uid = doc.active_build_uid
         if build_uid is None:
             continue
         if not index_store.has_build(tenant_id, kb_id, doc.doc_uid, build_uid):
             missing_pairs.append((doc.doc_uid, build_uid))
+        elif storage is not None and clean_embed_model and not index_store.has_dense_vectors(tenant_id, kb_id, doc.doc_uid, build_uid):
+            missing_dense_pairs.append((doc.doc_uid, build_uid))
+
+    for doc_uid, build_uid in missing_dense_pairs:
+        dense_map = await _load_build_dense_vectors(storage, build_uid=build_uid, embedding_model=clean_embed_model)
+        if dense_map:
+            index_store.attach_dense_vectors(tenant_id, kb_id, doc_uid, build_uid, dense_map)
 
     if not missing_pairs:
         return 0
@@ -215,12 +252,14 @@ async def _ensure_active_builds_hydrated(
     for doc_uid, build_uid in missing_pairs:
         rows = grouped.get((doc_uid, build_uid), [])
         if rows:
+            dense_map = await _load_build_dense_vectors(storage, build_uid=build_uid, embedding_model=clean_embed_model)
             hydrated_count += index_store.hydrate_build_from_rows(
                 tenant_id,
                 kb_id,
                 doc_uid,
                 build_uid,
                 rows,
+                dense_vectors=dense_map,
             )
     return hydrated_count
 
@@ -816,19 +855,20 @@ async def _resolve_online_query_dense_vector(
     opensearch_gateway: OpenSearchGateway | None,
     model_gateway: ModelGatewayClient | None,
     embedding_model: str,
+    allow_local_dense: bool = False,
 ) -> tuple[list[float] | None, str | None]:
-    """在在线 OpenSearch 检索且配置模型网关时以 P0_ONLINE 优先级生成查询稠密向量。
+    """在启用 OpenSearch 或本地稠密向量索引且配置模型网关时以 P0_ONLINE 优先级生成查询稠密向量。
 
     当向量接口超时、熔断或异常时记录降级原因并返回 ``None``，使检索自动平滑降级为词法/离线召回。
     """
-    if opensearch_gateway is None or model_gateway is None or not model_gateway.base_url.strip():
+    if (opensearch_gateway is None and not allow_local_dense) or model_gateway is None or not model_gateway.base_url.strip():
         return (None, None)
 
     cleaned_query = query.strip()
     if not cleaned_query:
         return (None, None)
 
-    online_timeout = min(max(0.05, float(model_gateway.read_timeout_seconds)), 0.8)
+    online_timeout = min(max(0.05, float(model_gateway.read_timeout_seconds)), 1.5)
     try:
         response = await model_gateway.embeddings(
             payload={
@@ -953,6 +993,9 @@ async def execute_retrieval(
             sorted({doc.active_build_uid for doc in visible_docs if doc.active_build_uid}),
         )
 
+        explicit_embedding_model = str(getattr(cfg, "MODEL_EMBEDDING_NAME", "") or "").strip()
+        storage_client: RustFSClient | None = RustFSClient.from_settings(cfg) if explicit_embedding_model else None
+
         if gateway is None:
             await _ensure_active_builds_hydrated(
                 db,
@@ -962,6 +1005,8 @@ async def execute_retrieval(
                 index_store=index_store,
                 visible_docs=visible_docs,
                 today=today,
+                storage=storage_client,
+                embedding_model=explicit_embedding_model,
             )
 
         binding, release = await ensure_default_binding(db, tenant_id, kb_id)
@@ -1069,6 +1114,8 @@ async def execute_retrieval(
                     index_store=index_store,
                     visible_docs=visible_docs,
                     today=today,
+                    storage=storage_client,
+                    embedding_model=explicit_embedding_model,
                 )
                 hydrated_locally = True
                 return count
@@ -1120,7 +1167,7 @@ async def execute_retrieval(
             )
 
         reranker_model = str(getattr(cfg, "MODEL_RERANKER_NAME", "") or "")
-        embedding_model = str(getattr(cfg, "MODEL_EMBEDDING_NAME", "") or "").strip() or "embedding-default"
+        embedding_model = explicit_embedding_model or "embedding-default"
         db_synonyms = await load_kb_synonyms(db, tenant_id, kb_id)
         release_synonyms = release.definition_json.get("synonyms") if isinstance(release.definition_json, dict) else None
         config_synonyms = getattr(cfg, "KB_STATIC_SYNONYMS", None)
@@ -1130,11 +1177,19 @@ async def execute_retrieval(
             db_synonyms,
             synonyms,
         )
+        has_local_dense = (
+            gateway is None
+            and bool(explicit_embedding_model)
+            and any(
+                doc.active_build_uid is not None and index_store.has_dense_vectors(tenant_id, kb_id, doc.doc_uid, doc.active_build_uid) for doc in visible_docs
+            )
+        )
         query_dense_vector, embedding_degradation = await _resolve_online_query_dense_vector(
             query=query,
             opensearch_gateway=gateway,
             model_gateway=active_model_gateway,
             embedding_model=embedding_model,
+            allow_local_dense=has_local_dense,
         )
 
         handlers = build_retrieve_handlers(

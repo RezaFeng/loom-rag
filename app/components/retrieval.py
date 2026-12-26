@@ -731,6 +731,7 @@ def build_retrieve_handlers(
         limit: int,
         tag_filters: list[str] | None,
         allowed_build_uids: tuple[str, ...] | None,
+        query_vector: list[float] | None = None,
     ) -> list[RecallHit]:
         """在本地混合索引中模拟 OpenSearch 一体化混合召回（词法 + 语义 + 精确锚点）。"""
         bm25_hits = active_store.search_bm25(
@@ -748,6 +749,7 @@ def build_retrieve_handlers(
             limit=limit,
             tag_filters=tag_filters,
             allowed_build_uids=allowed_build_uids,
+            query_vector=query_vector,
         )
         anchor_hits = active_store.search_anchor(
             tenant_id=tenant_id,
@@ -897,6 +899,7 @@ def build_retrieve_handlers(
             limit=limit,
             tag_filters=tag_filters,
             allowed_build_uids=allowed_build_uids,
+            query_vector=query_vector,
         )
 
     async def _handle_recall_opensearch(

@@ -52,6 +52,30 @@ def _mount_console_spa(application: FastAPI, config: BaseConfig) -> None:
             name="console-assets",
         )
 
+    viewer_assets_dir = console_dir / "file-viewer"
+    if not viewer_assets_dir.is_dir():
+        fallback_viewer_dir = (BASE_DIR / "web" / "public" / "file-viewer").resolve()
+        if fallback_viewer_dir.is_dir():
+            viewer_assets_dir = fallback_viewer_dir
+    if viewer_assets_dir.is_dir():
+        application.mount(
+            "/console/file-viewer",
+            StaticFiles(directory=str(viewer_assets_dir)),
+            name="console-file-viewer",
+        )
+
+    office_fonts_dir = console_dir / "office-fonts"
+    if not office_fonts_dir.is_dir():
+        fallback_fonts_dir = (BASE_DIR / "web" / "public" / "office-fonts").resolve()
+        if fallback_fonts_dir.is_dir():
+            office_fonts_dir = fallback_fonts_dir
+    if office_fonts_dir.is_dir():
+        application.mount(
+            "/console/office-fonts",
+            StaticFiles(directory=str(office_fonts_dir)),
+            name="console-office-fonts",
+        )
+
     @application.get("/console", summary="访问内置调试控制台首页", include_in_schema=False)
     async def console_root() -> FileResponse:
         """返回内置调试控制台 SPA 入口页。"""
@@ -104,6 +128,8 @@ def create_app(settings: BaseConfig | None = None) -> FastAPI:
             "/redoc",
             "/static*",
             "/console/assets*",
+            "/console/file-viewer*",
+            "/console/office-fonts*",
         ],
         sensitive_headers=config.SENSITIVE_HEADERS,
         mask_sensitive_headers=config.MASK_SENSITIVE_HEADERS,

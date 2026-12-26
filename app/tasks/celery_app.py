@@ -21,6 +21,7 @@ QUEUE_P1_FASTTRACK = "p1_fasttrack"
 QUEUE_P2_BULK = "p2_bulk"
 BEAT_TASK_RECONCILE_STALE_DOCUMENTS = "loom_rag.reconcile_stale_documents"
 BEAT_TASK_DISPATCH_OUTBOX_BATCH = "loom_rag.dispatch_outbox_batch"
+BEAT_TASK_RECONCILE_ORPHAN_OBJECTS = "loom_rag.reconcile_orphan_objects"
 
 _WORKER_LOOP_LOCK = threading.Lock()
 _WORKER_LOOP: asyncio.AbstractEventLoop | None = None
@@ -93,6 +94,7 @@ def create_celery_app() -> Celery:
         backend=settings.celery_result_backend,
     )
     instance.conf.update(
+        imports=("app.tasks.ingest_tasks",),
         task_default_queue=default_queue,
         task_queues=build_task_queues(default_queue),
         task_serializer="json",
@@ -116,6 +118,13 @@ def create_celery_app() -> Celery:
                 "schedule": 5.0,
                 "options": {
                     "queue": default_queue,
+                },
+            },
+            "reconcile-orphan-objects-3600s": {
+                "task": BEAT_TASK_RECONCILE_ORPHAN_OBJECTS,
+                "schedule": 3600.0,
+                "options": {
+                    "queue": QUEUE_P2_BULK,
                 },
             },
         },

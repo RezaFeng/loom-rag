@@ -166,6 +166,14 @@ class BaseConfig(BaseSettings):
 
     MODEL_GATEWAY_BASE_URL: str = ""
     MODEL_GATEWAY_API_KEY: str = ""
+    MODEL_LLM_NAME: str = ""
+    MODEL_CHAT_CANDIDATES: list[str] = []
+    MODEL_VISION_VLM_NAME: str = ""
+    MODEL_PADDLEOCR_NAME: str = ""
+    MODEL_MINERU_NAME: str = ""
+    MODEL_VISION_PROTOCOL: str = "custom"
+    MODEL_VISION_MAX_ELEMENTS_PER_DOC: int = 48
+    MODEL_VISION_MAX_VLM_ELEMENTS_PER_DOC: int = 24
     MODEL_EMBEDDING_NAME: str = ""
     MODEL_EMBEDDING_DIMENSIONS: int = 1024
     MODEL_RERANKER_NAME: str = ""

@@ -18,6 +18,7 @@ from loguru import logger
 from app.core.enums import CircuitCompartment, CircuitState, QoSPriority
 
 WEIGHT_VLM_PAGE = 3
+WEIGHT_VLM_ELEMENT = 2
 WEIGHT_TEXT_UNIT = 1
 THROTTLE_STATUS_CODES = frozenset(
     {

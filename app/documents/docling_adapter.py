@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import os
 import re
@@ -13,6 +14,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from functools import lru_cache
 from pathlib import Path
+from typing import Any
 
 # 严禁 Docling/HuggingFace 在离线环境发起外网下载请求，必须在导入 docling 前设置
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
@@ -28,7 +30,11 @@ from docling_core.types.doc import (
     CoordOrigin,
     DocItemLabel,
     DoclingDocument,
+    InlineGroup,
+    ListItem,
+    PictureItem,
     ProvenanceItem,
+    RichTableCell,
     SectionHeaderItem,
     Size,
     TableItem,
@@ -36,7 +42,7 @@ from docling_core.types.doc import (
 )
 
 from app.core.enums import ContentLayer
-from app.pipelines.contracts import SourceRef, UnitPage, UnitStream
+from app.pipelines.contracts import MediaAsset, SourceRef, UnitPage, UnitStream
 
 _SUPPORTED_DOCLING_FORMATS: dict[str, tuple[InputFormat, str]] = {
     "docx": (InputFormat.DOCX, ".docx"),
@@ -74,7 +80,7 @@ class DocumentFormat(StrEnum):
 
 @dataclass(frozen=True)
 class DecodedBlock:
-    """解码生成的单条结构化内容块（含可选归一化 [0, 1000] 边界框）。"""
+    """解码生成的单条结构化内容块（含可选归一化 [0, 1000] 边界框、图资产引用与标题来源元数据）。"""
 
     kind: str
     text: str = ""
@@ -83,6 +89,12 @@ class DecodedBlock:
     table_rows: list[list[str]] | None = None
     title: str = ""
     bbox: list[int] | None = None
+    asset_id: str = ""
+    caption: str = ""
+    style_name: str = ""
+    heading_source: str = ""
+    is_toc: bool = False
+    list_marker: str = ""
 
 
 @dataclass(frozen=True)
@@ -277,8 +289,77 @@ def convert_bytes_with_docling(
     return result.document
 
 
-def _extract_docling_table_rows(table_item: TableItem) -> list[list[str]]:
-    """从 Docling ``TableItem`` 提取二维表格行并保留跨行（``^``）与跨列合并语义。"""
+def _collect_subtree_refs(
+    docling_doc: DoclingDocument,
+    node: Any,
+    excluded: set[str],
+    *,
+    include_self: bool = False,
+) -> None:
+    """递归收集节点子树内全部 ``self_ref``，用于阻止 ``RichTableCell`` / ``InlineGroup`` / 题注重复吐出。"""
+    if node is None:
+        return
+    self_ref = getattr(node, "self_ref", None)
+    if include_self and isinstance(self_ref, str) and self_ref:
+        if self_ref in excluded:
+            return
+        excluded.add(self_ref)
+    for child_ref in getattr(node, "children", None) or []:
+        cref = getattr(child_ref, "cref", None)
+        if isinstance(cref, str) and cref:
+            if cref in excluded:
+                continue
+            excluded.add(cref)
+        resolve_fn = getattr(child_ref, "resolve", None)
+        if callable(resolve_fn):
+            try:
+                child_node = resolve_fn(docling_doc)
+            except Exception:  # noqa: BLE001
+                child_node = None
+            if child_node is not None:
+                _collect_subtree_refs(docling_doc, child_node, excluded, include_self=True)
+
+
+def _collect_node_text_in_order(
+    docling_doc: DoclingDocument,
+    node: Any,
+    *,
+    join_sep: str = "",
+) -> str:
+    """按阅读顺序收集节点（如 ``InlineGroup`` 或 ``RichTableCell`` 目标组）内的全部子文本。"""
+    parts: list[str] = []
+
+    def _visit(curr: Any) -> None:
+        if curr is None:
+            return
+        marker = str(getattr(curr, "marker", "") or "").strip() if isinstance(curr, ListItem) else ""
+        own_text = str(getattr(curr, "text", "") or "")
+        if marker and own_text and not own_text.lstrip().startswith(marker):
+            parts.append(f"{marker} {own_text}")
+        elif own_text:
+            parts.append(own_text)
+        elif marker:
+            parts.append(f"{marker} ")
+        for child_ref in getattr(curr, "children", None) or []:
+            resolve_fn = getattr(child_ref, "resolve", None)
+            if callable(resolve_fn):
+                try:
+                    child_node = resolve_fn(docling_doc)
+                except Exception:  # noqa: BLE001
+                    child_node = None
+                if child_node is not None:
+                    _visit(child_node)
+
+    _visit(node)
+    joined = join_sep.join(parts)
+    return re.sub(r"[ \t\r\n]+", " ", joined).strip()
+
+
+def _extract_docling_table_rows(
+    table_item: TableItem,
+    docling_doc: DoclingDocument | None = None,
+) -> list[list[str]]:
+    """从 Docling ``TableItem`` 提取二维表格行，保留跨行（``^``）语义并解析 ``RichTableCell`` 富文本。"""
     data = getattr(table_item, "data", None)
     if data is None:
         return []
@@ -295,6 +376,14 @@ def _extract_docling_table_rows(table_item: TableItem) -> list[list[str]]:
             c_start = max(0, int(getattr(cell, "start_col_offset_idx", 0)))
             c_end = min(num_cols, int(getattr(cell, "end_col_offset_idx", c_start + 1)))
             cell_text = " ".join(str(getattr(cell, "text", "") or "").split())
+            if isinstance(cell, RichTableCell) and docling_doc is not None and getattr(cell, "ref", None) is not None:
+                try:
+                    resolved_node = cell.ref.resolve(docling_doc)
+                    rich_text = _collect_node_text_in_order(docling_doc, resolved_node, join_sep=" ")
+                    if len(rich_text) > len(cell_text):
+                        cell_text = rich_text
+                except Exception:  # noqa: BLE001
+                    cell_text = cell_text
             for r in range(r_start, r_end):
                 for c in range(c_start, c_end):
                     if r > r_start:
@@ -312,15 +401,116 @@ def _extract_docling_table_rows(table_item: TableItem) -> list[list[str]]:
     return rows
 
 
-def adapt_docling_document_to_pages(
+def _extract_native_chart_rows(picture_item: PictureItem) -> list[list[str]] | None:
+    """从 Docling ``PictureItem.meta.tabular_chart`` 零成本提取 Word 原生图表数据行。"""
+    meta = getattr(picture_item, "meta", None)
+    if meta is None:
+        return None
+    tabular_chart = getattr(meta, "tabular_chart", None)
+    if tabular_chart is None:
+        return None
+    chart_data = getattr(tabular_chart, "chart_data", None) or tabular_chart
+    table_cells = getattr(chart_data, "table_cells", None) or []
+    num_rows = int(getattr(chart_data, "num_rows", 0) or 0)
+    num_cols = int(getattr(chart_data, "num_cols", 0) or 0)
+    if num_rows > 0 and num_cols > 0 and table_cells:
+        grid = [["" for _ in range(num_cols)] for _ in range(num_rows)]
+        for cell in table_cells:
+            rs = max(0, int(getattr(cell, "start_row_offset_idx", 0)))
+            cs = max(0, int(getattr(cell, "start_col_offset_idx", 0)))
+            if rs < num_rows and cs < num_cols:
+                grid[rs][cs] = " ".join(str(getattr(cell, "text", "") or "").split())
+        rows = [row for row in grid if any(v.strip() for v in row)]
+        return rows or None
+    return None
+
+
+def _extract_picture_asset(
+    docling_doc: DoclingDocument,
+    picture_item: PictureItem,
+    assets: dict[str, MediaAsset],
+) -> tuple[str, str, list[list[str]] | None]:
+    """从 ``PictureItem`` 提取去重 ``MediaAsset``、题注与原生图表行，返回 ``(asset_id, caption, chart_rows)``。"""
+    caption = ""
+    try:
+        caption = str(picture_item.caption_text(docling_doc) or "").strip()
+    except Exception:  # noqa: BLE001
+        caption = ""
+    chart_rows = _extract_native_chart_rows(picture_item)
+
+    img_bytes = b""
+    mime_type = "image/png"
+    width = 0
+    height = 0
+    try:
+        pil_img = picture_item.get_image(docling_doc)
+        if pil_img is not None:
+            width, height = pil_img.size
+            buf = io.BytesIO()
+            if pil_img.mode == "RGB" and width * height > 250_000:
+                mime_type = "image/jpeg"
+                pil_img.save(buf, format="JPEG", quality=88)
+            else:
+                if pil_img.mode not in ("RGB", "RGBA", "L"):
+                    pil_img = pil_img.convert("RGB")
+                pil_img.save(buf, format="PNG")
+                mime_type = "image/png"
+            img_bytes = buf.getvalue()
+    except Exception:  # noqa: BLE001
+        img_bytes = b""
+
+    if not img_bytes and chart_rows:
+        seed = "\n".join("|".join(r) for r in chart_rows).encode("utf-8")
+        digest = hashlib.sha256(seed).hexdigest()
+        asset_id = f"chart_{digest[:16]}"
+        if asset_id in assets:
+            assets[asset_id].occurrence_count += 1
+        else:
+            assets[asset_id] = MediaAsset(
+                asset_id=asset_id,
+                sha256=digest,
+                mime_type="application/vnd.ooxml.chart",
+                image_bytes=b"",
+                native_chart_rows=chart_rows,
+            )
+        return asset_id, caption, chart_rows
+
+    if not img_bytes:
+        return "", caption, chart_rows
+
+    digest = hashlib.sha256(img_bytes).hexdigest()
+    asset_id = f"img_{digest[:16]}"
+    if asset_id in assets:
+        assets[asset_id].occurrence_count += 1
+        if chart_rows and assets[asset_id].native_chart_rows is None:
+            assets[asset_id].native_chart_rows = chart_rows
+    else:
+        ext = "jpg" if mime_type == "image/jpeg" else "png"
+        assets[asset_id] = MediaAsset(
+            asset_id=asset_id,
+            sha256=digest,
+            mime_type=mime_type,
+            image_bytes=img_bytes,
+            filename=f"{asset_id}.{ext}",
+            width=width,
+            height=height,
+            native_chart_rows=chart_rows,
+        )
+    return asset_id, caption, chart_rows
+
+
+def adapt_docling_document_to_pages_and_assets(
     docling_doc: DoclingDocument,
     *,
     default_page_no: int = 1,
-) -> list[DecodedPage]:
-    """将 ``DoclingDocument`` 转换为带有归一化 ``[0, 1000]`` BBox 与图层隔离的 ``DecodedPage`` 列表。
+) -> tuple[list[DecodedPage], dict[str, MediaAsset]]:
+    """将 ``DoclingDocument`` 转换为带有 ``[0, 1000]`` BBox、原位图文资产与图层隔离的 ``(pages, assets)``。
 
-    保留标题（Heading）、正文段落（Paragraph）、合并单元格表格（Table）、题注/脚注（Caption/Footnote）
-    以及归入 ``ContentLayer.FURNITURE`` 的页眉页脚块。
+    关键修复：
+    1. 预扫描 ``TableItem`` 与 ``RichTableCell.ref`` 子树 ``self_ref``，杜绝表内单元格被二次吐出为散落段落；
+    2. 合并 ``InlineGroup`` 内的多 Run 碎片文本并保留 ``ListItem.marker``，消除标题/段落中间被劈断问题；
+    3. 原位捕获 ``PictureItem`` / ``CHART`` / ``FORMULA``，按 SHA-256 去重登记到 ``assets`` 并绑定题注；
+    4. 无原生页码时按图文高度加权分页并加入冒号引导句防断页守卫。
     """
     page_sizes: dict[int, tuple[float, float]] = {}
     for pno, page_item in getattr(docling_doc, "pages", {}).items():
@@ -328,6 +518,34 @@ def adapt_docling_document_to_pages(
         if size is not None:
             page_sizes[int(pno)] = (float(size.width), float(size.height))
 
+    # 1. 预扫描所有表格子树与 RichTableCell 目标引用，防止 iterate_items 二次吐出表内文本
+    excluded_refs: set[str] = set()
+    for tbl in getattr(docling_doc, "tables", None) or []:
+        _collect_subtree_refs(docling_doc, tbl, excluded_refs, include_self=False)
+        data = getattr(tbl, "data", None)
+        for cell in getattr(data, "table_cells", None) or []:
+            cell_ref = getattr(cell, "ref", None)
+            if cell_ref is not None:
+                cref = getattr(cell_ref, "cref", None)
+                if isinstance(cref, str) and cref:
+                    excluded_refs.add(cref)
+                resolve_fn = getattr(cell_ref, "resolve", None)
+                if callable(resolve_fn):
+                    try:
+                        resolved_cell_node = resolve_fn(docling_doc)
+                    except Exception:  # noqa: BLE001
+                        resolved_cell_node = None
+                    if resolved_cell_node is not None:
+                        _collect_subtree_refs(docling_doc, resolved_cell_node, excluded_refs, include_self=True)
+
+    # 同时收集图片已绑定题注的 cref，避免题注既挂在 figure 又重复输出为普通段落
+    for pic in getattr(docling_doc, "pictures", None) or []:
+        for cap_ref in getattr(pic, "captions", None) or []:
+            cref = getattr(cap_ref, "cref", None)
+            if isinstance(cref, str) and cref:
+                excluded_refs.add(cref)
+
+    assets: dict[str, MediaAsset] = {}
     blocks_by_page: dict[int, list[DecodedBlock]] = {}
     furniture_by_page: dict[int, list[DecodedBlock]] = {}
     texts_by_page: dict[int, list[str]] = {}
@@ -336,6 +554,7 @@ def adapt_docling_document_to_pages(
     flow_page_no = default_page_no
     flow_page_chars = 0
     flow_page_budget = 1400
+    last_block_ended_with_colon = False
 
     for pno in sorted(page_sizes.keys()):
         blocks_by_page.setdefault(pno, [])
@@ -351,24 +570,88 @@ def adapt_docling_document_to_pages(
         nonlocal flow_page_no, flow_page_chars
         if has_native_pages or first_prov_obj is not None:
             return int(getattr(first_prov_obj, "page_no", default_page_no) or default_page_no)
+        # 冒号引导句后延迟换页（放宽至 1850 字符），避免把前提条件与紧跟列表人为切成两页
+        effective_budget = flow_page_budget + 450 if last_block_ended_with_colon else flow_page_budget
         if blocks_by_page.get(flow_page_no) and (
-            (flow_page_chars >= 350 and flow_page_chars + block_chars > flow_page_budget)
-            or (is_major_heading and flow_page_chars >= 850)
+            (flow_page_chars >= 350 and flow_page_chars + block_chars > effective_budget)
+            or (is_major_heading and flow_page_chars >= 850 and not last_block_ended_with_colon)
         ):
             flow_page_no += 1
             flow_page_chars = 0
         flow_page_chars += block_chars
         return flow_page_no
 
-    for item, tree_level in docling_doc.iterate_items():
+    for item, tree_level in docling_doc.iterate_items(with_groups=True):
+        self_ref = getattr(item, "self_ref", None)
+        if isinstance(self_ref, str) and self_ref in excluded_refs:
+            continue
+
         prov_list = getattr(item, "prov", None) or []
         first_prov = prov_list[0] if prov_list else None
         raw_bbox = getattr(first_prov, "bbox", None)
-
         label = getattr(item, "label", None)
 
+        # 2. 合并 InlineGroup 多 Run 碎片（修复标题/段落被字体切换劈断）
+        if isinstance(item, InlineGroup):
+            merged_inline = _collect_node_text_in_order(docling_doc, item, join_sep="")
+            _collect_subtree_refs(docling_doc, item, excluded_refs, include_self=True)
+            if not merged_inline:
+                continue
+            text_chars = _count_visible_chars(merged_inline)
+            page_no = _resolve_target_page(first_prov, block_chars=text_chars)
+            p_w, p_h = page_sizes.get(page_no, (0.0, 0.0))
+            norm_bbox = normalize_docling_bbox(raw_bbox, p_w, p_h)
+            blocks_by_page.setdefault(page_no, [])
+            furniture_by_page.setdefault(page_no, [])
+            texts_by_page.setdefault(page_no, [])
+            blocks_by_page[page_no].append(
+                DecodedBlock(
+                    kind="paragraph",
+                    text=merged_inline,
+                    layer=ContentLayer.BODY,
+                    bbox=norm_bbox,
+                ),
+            )
+            texts_by_page[page_no].append(merged_inline)
+            last_block_ended_with_colon = merged_inline.rstrip().endswith(("：", ":"))
+            continue
+
+        # 3. 保留 ListItem 编号前缀并合并其子 InlineGroup
+        if isinstance(item, ListItem) or label == DocItemLabel.LIST_ITEM:
+            marker = str(getattr(item, "marker", "") or "").strip()
+            own_text = str(getattr(item, "text", "") or "").strip()
+            if not own_text and getattr(item, "children", None):
+                own_text = _collect_node_text_in_order(docling_doc, item, join_sep="")
+                _collect_subtree_refs(docling_doc, item, excluded_refs, include_self=False)
+            combined_list_text = own_text
+            if marker and own_text and not own_text.startswith(marker):
+                combined_list_text = f"{marker} {own_text}"
+            if not combined_list_text:
+                continue
+            text_chars = _count_visible_chars(combined_list_text)
+            page_no = _resolve_target_page(first_prov, block_chars=text_chars)
+            p_w, p_h = page_sizes.get(page_no, (0.0, 0.0))
+            norm_bbox = normalize_docling_bbox(raw_bbox, p_w, p_h)
+            blocks_by_page.setdefault(page_no, [])
+            furniture_by_page.setdefault(page_no, [])
+            texts_by_page.setdefault(page_no, [])
+            blocks_by_page[page_no].append(
+                DecodedBlock(
+                    kind="paragraph",
+                    text=combined_list_text,
+                    layer=ContentLayer.BODY,
+                    bbox=norm_bbox,
+                    heading_source="list_item",
+                    list_marker=marker,
+                ),
+            )
+            texts_by_page[page_no].append(combined_list_text)
+            last_block_ended_with_colon = combined_list_text.rstrip().endswith(("：", ":"))
+            continue
+
+        # 4. 表格提取（含 RichTableCell 富文本还原）
         if isinstance(item, TableItem) or label == DocItemLabel.TABLE:
-            table_rows = _extract_docling_table_rows(item) if isinstance(item, TableItem) else []
+            table_rows = _extract_docling_table_rows(item, docling_doc) if isinstance(item, TableItem) else []
             if not table_rows:
                 continue
             table_text = "\n".join(" | ".join(row) for row in table_rows)
@@ -388,8 +671,47 @@ def adapt_docling_document_to_pages(
                 ),
             )
             texts_by_page[page_no].append(table_text)
+            last_block_ended_with_colon = False
             continue
 
+        # 5. 原位捕获内嵌图片与 Word 原生图表
+        if isinstance(item, PictureItem) or label in (DocItemLabel.PICTURE, DocItemLabel.CHART):
+            if isinstance(item, PictureItem):
+                asset_id, caption, chart_rows = _extract_picture_asset(docling_doc, item, assets)
+            else:
+                asset_id, caption, chart_rows = "", "", None
+            if not asset_id and not caption and not chart_rows:
+                continue
+            asset_obj = assets.get(asset_id) if asset_id else None
+            # 图文高度加权分页预算：按图片高宽比计入页面视觉占位
+            fig_budget = 360
+            if asset_obj is not None and asset_obj.width > 0 and asset_obj.height > 0:
+                fig_budget = max(220, min(750, round((asset_obj.height / asset_obj.width) * 520)))
+            page_no = _resolve_target_page(first_prov, block_chars=fig_budget)
+            p_w, p_h = page_sizes.get(page_no, (0.0, 0.0))
+            norm_bbox = normalize_docling_bbox(raw_bbox, p_w, p_h)
+            blocks_by_page.setdefault(page_no, [])
+            furniture_by_page.setdefault(page_no, [])
+            texts_by_page.setdefault(page_no, [])
+            figure_text = caption or (f"[图表: {asset_id}]" if asset_id else "")
+            blocks_by_page[page_no].append(
+                DecodedBlock(
+                    kind="figure",
+                    title=caption,
+                    text=figure_text,
+                    caption=caption,
+                    asset_id=asset_id,
+                    table_rows=chart_rows,
+                    layer=ContentLayer.BODY,
+                    bbox=norm_bbox,
+                ),
+            )
+            if caption:
+                texts_by_page[page_no].append(caption)
+            last_block_ended_with_colon = False
+            continue
+
+        # 跳过纯容器 Group（非 InlineGroup 且无文本）
         raw_text = str(getattr(item, "text", "") or "").strip()
         if not raw_text:
             continue
@@ -435,9 +757,11 @@ def adapt_docling_document_to_pages(
                     level=1,
                     layer=ContentLayer.BODY,
                     bbox=norm_bbox,
+                    heading_source="title",
                 ),
             )
             texts_by_page[page_no].append(raw_text)
+            last_block_ended_with_colon = False
             continue
 
         if isinstance(item, SectionHeaderItem) or label == DocItemLabel.SECTION_HEADER:
@@ -449,9 +773,11 @@ def adapt_docling_document_to_pages(
                     level=heading_level,
                     layer=ContentLayer.BODY,
                     bbox=norm_bbox,
+                    heading_source="outline_lvl",
                 ),
             )
             texts_by_page[page_no].append(raw_text)
+            last_block_ended_with_colon = False
             continue
 
         if label == DocItemLabel.CAPTION:
@@ -464,6 +790,7 @@ def adapt_docling_document_to_pages(
                 ),
             )
             texts_by_page[page_no].append(raw_text)
+            last_block_ended_with_colon = False
             continue
 
         if label == DocItemLabel.FOOTNOTE:
@@ -476,6 +803,7 @@ def adapt_docling_document_to_pages(
                 ),
             )
             texts_by_page[page_no].append(raw_text)
+            last_block_ended_with_colon = False
             continue
 
         if isinstance(item, TextItem) or raw_text:
@@ -488,18 +816,22 @@ def adapt_docling_document_to_pages(
                 ),
             )
             texts_by_page[page_no].append(raw_text)
+            last_block_ended_with_colon = raw_text.rstrip().endswith(("：", ":"))
 
     if not blocks_by_page:
-        return [
-            DecodedPage(
-                page_no=default_page_no,
-                blocks=[],
-                furniture_blocks=[],
-                raw_text="",
-                is_scan_page=False,
-                visible_char_count=0,
-            ),
-        ]
+        return (
+            [
+                DecodedPage(
+                    page_no=default_page_no,
+                    blocks=[],
+                    furniture_blocks=[],
+                    raw_text="",
+                    is_scan_page=False,
+                    visible_char_count=0,
+                ),
+            ],
+            assets,
+        )
 
     pages: list[DecodedPage] = []
     for page_no in sorted(blocks_by_page.keys()):
@@ -507,7 +839,7 @@ def adapt_docling_document_to_pages(
         visible_chars = _count_visible_chars(page_text)
         raw_page_blocks = blocks_by_page[page_no]
         if not has_native_pages and raw_page_blocks:
-            weights = [max(24, len(b.text)) for b in raw_page_blocks]
+            weights = [max(24, len(b.text) if b.kind != "figure" else 260) for b in raw_page_blocks]
             total_w = max(1, sum(weights))
             y_cursor = 45.0
             span_h = 910.0
@@ -525,6 +857,12 @@ def adapt_docling_document_to_pages(
                         table_rows=blk.table_rows,
                         title=blk.title,
                         bbox=blk.bbox if blk.bbox is not None else [48, y0, 952, y1],
+                        asset_id=blk.asset_id,
+                        caption=blk.caption,
+                        style_name=blk.style_name,
+                        heading_source=blk.heading_source,
+                        is_toc=blk.is_toc,
+                        list_marker=blk.list_marker,
                     ),
                 )
         else:
@@ -539,6 +877,19 @@ def adapt_docling_document_to_pages(
                 visible_char_count=visible_chars,
             ),
         )
+    return pages, assets
+
+
+def adapt_docling_document_to_pages(
+    docling_doc: DoclingDocument,
+    *,
+    default_page_no: int = 1,
+) -> list[DecodedPage]:
+    """将 ``DoclingDocument`` 转换为带有归一化 ``[0, 1000]`` BBox 与图层隔离的 ``DecodedPage`` 列表。"""
+    pages, _assets = adapt_docling_document_to_pages_and_assets(
+        docling_doc,
+        default_page_no=default_page_no,
+    )
     return pages
 
 
@@ -549,8 +900,8 @@ def adapt_docling_document_to_unit_stream(
     doc_format: DocumentFormat | str,
     input_family: str = "office",
 ) -> UnitStream:
-    """将 ``DoclingDocument`` 直接适配为流水线 ``UnitStream`` 契约对象。"""
-    decoded_pages = adapt_docling_document_to_pages(docling_doc)
+    """将 ``DoclingDocument`` 直接适配为流水线 ``UnitStream`` 契约对象（含去重图资产表）。"""
+    decoded_pages, assets = adapt_docling_document_to_pages_and_assets(docling_doc)
     fmt_str = doc_format.value if isinstance(doc_format, DocumentFormat) else str(doc_format)
     unit_pages = [
         UnitPage(
@@ -575,9 +926,12 @@ def adapt_docling_document_to_unit_stream(
         input_family=input_family,
         doc_format=fmt_str,
         pages=unit_pages,
+        assets=assets,
+        media_count=len(assets),
         metrics={
             "adapter": "docling",
             "page_count": len(unit_pages),
+            "unique_asset_count": len(assets),
             "furniture_blocks": sum(len(page.furniture_blocks) for page in decoded_pages),
         },
     )
@@ -588,6 +942,7 @@ __all__ = [
     "DecodedPage",
     "DocumentFormat",
     "adapt_docling_document_to_pages",
+    "adapt_docling_document_to_pages_and_assets",
     "adapt_docling_document_to_unit_stream",
     "build_offline_docling_converter",
     "convert_bytes_with_docling",

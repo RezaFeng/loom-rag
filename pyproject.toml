@@ -21,6 +21,7 @@ dependencies = [
     "lxml>=5.3,<6",
     "markdown-it-py>=3.0,<5",
     "mcp>=1.6,<2",
+    "numpy>=2,<3",
     "olefile>=0.47,<1",
     "openpyxl>=3.1,<4",
     "opensearch-py>=2.8,<4",

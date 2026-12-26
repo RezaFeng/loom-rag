@@ -11,6 +11,7 @@ import ipaddress
 import json
 import re
 import socket
+from dataclasses import replace
 from datetime import timedelta
 from typing import Any
 from urllib.parse import urlparse, urlunparse
@@ -32,14 +33,17 @@ from app.integrations.opensearch import (
     classify_bulk_items,
     ensure_chunk_index,
 )
+from app.integrations.storage import RustFSClient
 from app.models.base import shanghai_now
 from app.models.document import KbDocChunk, KbDocument
 from app.models.outbox import KbOutboxEvent
 from app.retrieval.index_backend import (
     HybridChunkIndexStore,
+    build_dense_vector_sidecar_key,
     chunk_index_store,
     chunk_record_from_orm,
     compute_local_dense_vector,
+    pack_dense_vectors_payload,
 )
 from app.utils.uuid_tools import deterministic_uuid5
 
@@ -875,34 +879,98 @@ def _parse_embeddings_response(response: dict[str, Any], expected_count: int) ->
     return None
 
 
+_EMBEDDING_BATCH_SIZE = 32
+_EMBEDDING_MAX_TEXT_CHARS = 4000
+
+
 async def _resolve_chunk_dense_vectors(
     chunks: list[Any],
     *,
     model_gateway: ModelGatewayClient | None,
     embedding_model: str,
     dimensions: int,
+    allow_local_fallback: bool = True,
 ) -> list[list[float]]:
-    """为待索引切块生成稠密向量：配置模型网关时调用 ``/v1/embeddings``，离线或异常时回退确定性本地投影。"""
-    texts = [f"{chunk.doc_title} {chunk.heading_path} {chunk.chunk_text}".strip() for chunk in chunks]
+    """为待索引切块生成稠密向量：配置模型网关时按批调用 ``/v1/embeddings``，离线或异常时回退确定性本地投影。"""
+    texts = [f"{chunk.doc_title} {chunk.heading_path} {chunk.chunk_text}".strip()[:_EMBEDDING_MAX_TEXT_CHARS] for chunk in chunks]
     if not texts:
         return []
 
     if model_gateway is not None and model_gateway.base_url.strip():
         try:
-            response = await model_gateway.embeddings(
-                payload={
-                    "model": embedding_model,
-                    "input": texts,
-                },
-                priority=QoSPriority.P2_BULK,
-            )
-            parsed = _parse_embeddings_response(response, len(texts))
-            if parsed is not None:
-                return parsed
-        except Exception as exc:  # noqa: BLE001
+            all_vectors: list[list[float]] = []
+            for start in range(0, len(texts), _EMBEDDING_BATCH_SIZE):
+                batch_texts = texts[start : start + _EMBEDDING_BATCH_SIZE]
+                response = await model_gateway.embeddings(
+                    payload={
+                        "model": embedding_model,
+                        "input": batch_texts,
+                    },
+                    priority=QoSPriority.P2_BULK,
+                )
+                parsed = _parse_embeddings_response(response, len(batch_texts))
+                if parsed is None:
+                    raise ValueError("embeddings 响应格式非法或数量不匹配")
+                all_vectors.extend(parsed)
+            return all_vectors
+        except Exception as exc:
+            if not allow_local_fallback:
+                raise
             logger.warning(f"Outbox 批量向量化调用失败，回退确定性本地稠密投影: {type(exc).__name__}: {exc}")
 
+    if not allow_local_fallback:
+        return []
     return [compute_local_dense_vector(text, dimensions=dimensions) for text in texts]
+
+
+async def persist_build_dense_vectors(
+    chunks: list[Any],
+    *,
+    build_uid: str,
+    model_gateway: ModelGatewayClient | None,
+    storage: RustFSClient,
+    embedding_model: str,
+    dimensions: int = DEFAULT_DENSE_VECTOR_DIM,
+    precomputed_vectors: list[list[float]] | None = None,
+) -> list[Any]:
+    """为单次文档构建生成（或复用）真实模型稠密向量、写入对象存储旁路并挂载到切块记录。"""
+    clean_model = embedding_model.strip()
+    if not chunks or not build_uid or not clean_model:
+        return chunks
+
+    vectors: list[list[float]] = []
+    if precomputed_vectors is not None and len(precomputed_vectors) == len(chunks):
+        vectors = precomputed_vectors
+    elif model_gateway is not None and model_gateway.base_url.strip():
+        try:
+            vectors = await _resolve_chunk_dense_vectors(
+                chunks,
+                model_gateway=model_gateway,
+                embedding_model=clean_model,
+                dimensions=dimensions,
+                allow_local_fallback=False,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"本地稠密向量旁路生成失败（将保持稀疏向量降级）: build={build_uid}, err={type(exc).__name__}: {exc}")
+            return chunks
+    else:
+        return chunks
+
+    if len(vectors) != len(chunks):
+        return chunks
+
+    try:
+        sidecar_key = build_dense_vector_sidecar_key(build_uid, clean_model)
+        packed = pack_dense_vectors_payload(
+            [str(chunk.chunk_uid) for chunk in chunks],
+            vectors,
+            model_name=clean_model,
+        )
+        await storage.put_object(storage.bucket_docpack, sidecar_key, packed, content_type="application/octet-stream")
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"稠密向量旁路落盘失败（内存索引仍继续挂载）: build={build_uid}, err={type(exc).__name__}: {exc}")
+
+    return [replace(chunk, dense_vector=tuple(float(v) for v in vec)) for chunk, vec in zip(chunks, vectors, strict=True)]
 
 
 async def dispatch_single_outbox_event(
@@ -989,19 +1057,23 @@ async def dispatch_single_outbox_event(
                 chunks_to_send = all_chunks
 
             accumulated_permanent = _merge_unique_ids(payload.get("permanent_failure_ids"), [])
+            explicit_embedding_model = str(getattr(cfg, "MODEL_EMBEDDING_NAME", "") or "").strip()
+            embedding_dim = max(
+                1,
+                int(getattr(cfg, "MODEL_EMBEDDING_DIMENSIONS", DEFAULT_DENSE_VECTOR_DIM) or DEFAULT_DENSE_VECTOR_DIM),
+            )
+            computed_dense_vectors: list[list[float]] | None = None
 
             if gateway is not None and chunks_to_send:
-                embedding_model = str(getattr(cfg, "MODEL_EMBEDDING_NAME", "") or "").strip() or "embedding-default"
-                embedding_dim = max(
-                    1,
-                    int(getattr(cfg, "MODEL_EMBEDDING_DIMENSIONS", DEFAULT_DENSE_VECTOR_DIM) or DEFAULT_DENSE_VECTOR_DIM),
-                )
+                embedding_model = explicit_embedding_model or "embedding-default"
                 dense_vectors = await _resolve_chunk_dense_vectors(
                     chunks_to_send,
                     model_gateway=active_model_gateway,
                     embedding_model=embedding_model,
                     dimensions=embedding_dim,
                 )
+                if len(chunks_to_send) == len(all_chunks) and active_model_gateway is not None and active_model_gateway.base_url.strip():
+                    computed_dense_vectors = dense_vectors
                 resolved_dim = len(dense_vectors[0]) if dense_vectors else embedding_dim
                 bulk_body: list[dict[str, Any]] = []
                 for chunk, dense_vec in zip(chunks_to_send, dense_vectors, strict=True):
@@ -1124,6 +1196,17 @@ async def dispatch_single_outbox_event(
                 }
 
             # 仅在外部检索引擎全部写入成功后切换内存索引并提升文档生效版本。
+            if all_chunks and event.build_uid is not None and explicit_embedding_model and active_model_gateway is not None:
+                storage = RustFSClient.from_settings(cfg)
+                all_chunks = await persist_build_dense_vectors(
+                    all_chunks,
+                    build_uid=event.build_uid,
+                    model_gateway=active_model_gateway,
+                    storage=storage,
+                    embedding_model=explicit_embedding_model,
+                    dimensions=embedding_dim,
+                    precomputed_vectors=computed_dense_vectors,
+                )
             store.delete_document_builds(event.tenant_id, event.kb_id, event.doc_uid)
             if all_chunks and event.build_uid is not None:
                 store.upsert_build(event.tenant_id, event.kb_id, event.doc_uid, event.build_uid, all_chunks)

@@ -936,7 +936,7 @@ def test_finding_5_multimodal_binary_decoders_precheck_and_vision_spi(
         assert first_res.provider_kind == VisionProviderKind.PADDLEOCR
         assert paddle_calls == 1
 
-        cache_key = build_vision_cache_key(VisionProviderKind.PADDLEOCR, compute_image_sha256(sample_img))
+        cache_key = build_vision_cache_key(VisionProviderKind.PADDLEOCR, compute_image_sha256(sample_img), model_ver=paddle.model_ver)
         assert (isolated_rustfs_local_dir / storage.bucket_raw / cache_key).is_file()
 
         second_res = await registry.parse_page_with_fallback(sample_img, page_no=1, use_cache=True)

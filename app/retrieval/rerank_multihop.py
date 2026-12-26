@@ -14,6 +14,8 @@ from app.pipelines.contracts import QueryPlan, RecallHit
 from app.retrieval.index_backend import compute_sparse_vector, tokenize_text
 
 _DEFAULT_RERANKER_MODEL = "cross-encoder-default"
+_MAX_REMOTE_RERANK_CANDIDATES = 32
+_MAX_REMOTE_RERANK_DOC_CHARS = 1200
 _ASCII_PHRASE_PATTERN = re.compile(r"[A-Za-z][A-Za-z0-9_./-]{2,}")
 _CJK_SPAN_PATTERN = re.compile(r"[\u4e00-\u9fff]{2,}")
 
@@ -442,25 +444,35 @@ async def rerank_cross_encoder(
 
     if use_remote and model_gateway is not None and query_plan is not None:
         effective_model = reranker_model.strip() or _DEFAULT_RERANKER_MODEL
+        remote_batch_size = min(len(candidates), max(limit, 1), _MAX_REMOTE_RERANK_CANDIDATES)
+        remote_candidates = candidates[:remote_batch_size]
+        tail_candidates = candidates[remote_batch_size:]
         payload: dict[str, Any] = {
             "model": effective_model,
             "query": query_plan.raw_query,
-            "documents": [f"{hit.chunk.doc_title} {hit.chunk.heading_path} {hit.chunk.chunk_text}".strip() for hit in candidates],
-            "top_n": min(limit, len(candidates)),
+            "documents": [
+                f"{hit.chunk.doc_title} {hit.chunk.heading_path} {hit.chunk.chunk_text}".strip()[:_MAX_REMOTE_RERANK_DOC_CHARS] for hit in remote_candidates
+            ],
+            "top_n": min(limit, len(remote_candidates)),
         }
         response = await model_gateway.post_json(
             "/v1/rerank",
             payload=payload,
             timeout_seconds=model_gateway.rerank_timeout_seconds,
         )
-        remote_scores = _parse_remote_rerank_scores(response, len(candidates))
+        remote_scores = _parse_remote_rerank_scores(response, len(remote_candidates))
 
         reranked: list[RecallHit] = []
-        for idx, hit in enumerate(candidates):
+        for idx, hit in enumerate(remote_candidates):
             updated = _clone_hit(hit)
             new_score = round(remote_scores[idx], 6) if idx in remote_scores else round(hit.score, 6)
             updated.score = new_score
             updated.channel_scores["cross_encoder"] = new_score
+            reranked.append(updated)
+        min_remote_score = min((item.score for item in reranked), default=0.0)
+        for idx, hit in enumerate(tail_candidates, start=1):
+            updated = _clone_hit(hit)
+            updated.score = round(min_remote_score - 1e-4 * idx, 6)
             reranked.append(updated)
     else:
         reranked = []

@@ -14,7 +14,7 @@ from typing import Any
 
 from loguru import logger
 
-from app.core.config import get_config
+from app.core.config import BASE_DIR, get_config
 from app.core.executor import run_in_sync_executor
 
 SyncRunner = Callable[..., Awaitable[Any]]
@@ -103,7 +103,10 @@ class RustFSClient:
         self.read_timeout = float(read_timeout)
         self.enabled = bool(enabled)
         resolved_dir = local_dir if local_dir is not None else getattr(get_config(), "RUSTFS_LOCAL_DIR", DEFAULT_LOCAL_DIR)
-        self.local_root = Path(resolved_dir).expanduser().resolve()
+        raw_path = Path(resolved_dir).expanduser()
+        if not raw_path.is_absolute():
+            raw_path = BASE_DIR / raw_path
+        self.local_root = raw_path.resolve()
         self._client = client
         self._sync_runner = sync_runner
 
@@ -403,6 +406,97 @@ class RustFSClient:
             return True
 
         return bool(await self._run_sync(_delete))
+
+    async def list_objects(
+        self,
+        bucket: str,
+        prefix: str = "",
+    ) -> list[dict[str, Any]]:
+        """异步列举指定存储桶及前缀下的全部持久化对象元数据（不含写入中临时文件）。
+
+        Args:
+            bucket: 目标存储桶名称。
+            prefix: 可选对象键前缀过滤条件。
+
+        Returns:
+            包含 ``key``、``size_bytes`` 与 UTC ``last_modified`` 的对象元数据列表。
+        """
+        bucket_clean = bucket.strip()
+        if not bucket_clean or "/" in bucket_clean or "\\" in bucket_clean or "\x00" in bucket_clean or bucket_clean in {".", ".."}:
+            raise ValueError(f"非法的存储桶名称: {bucket!r}")
+        normalized_prefix = prefix.replace("\\", "/").lstrip("/")
+
+        if self.use_local_backend:
+            bucket_root = (self.local_root / bucket_clean).resolve()
+            if not bucket_root.is_relative_to(self.local_root) or bucket_root == self.local_root:
+                raise ValueError(f"存储桶路径越界: {bucket!r}")
+
+            def _list_local() -> list[dict[str, Any]]:
+                """在同步线程中遍历本地存储桶并收集非临时文件元数据。"""
+                if not bucket_root.is_dir():
+                    return []
+                items: list[dict[str, Any]] = []
+                for path in bucket_root.rglob("*"):
+                    if not path.is_file() or path.name.startswith(".loom_tmp_"):
+                        continue
+                    rel_key = path.relative_to(bucket_root).as_posix()
+                    if normalized_prefix and not rel_key.startswith(normalized_prefix):
+                        continue
+                    stat = path.stat()
+                    items.append(
+                        {
+                            "key": rel_key,
+                            "size_bytes": int(stat.st_size),
+                            "last_modified": datetime.fromtimestamp(stat.st_mtime, tz=UTC),
+                        },
+                    )
+                return items
+
+            return list(await self._run_sync(_list_local))
+
+        def _list_s3() -> list[dict[str, Any]]:
+            """在同步线程中分页执行 S3 list_objects_v2 列举对象。"""
+            client = self._get_client()
+            items: list[dict[str, Any]] = []
+            continuation_token: str | None = None
+            while True:
+                params: dict[str, Any] = {
+                    "Bucket": bucket_clean,
+                }
+                if normalized_prefix:
+                    params["Prefix"] = normalized_prefix
+                if continuation_token:
+                    params["ContinuationToken"] = continuation_token
+                try:
+                    response = client.list_objects_v2(**params)
+                except Exception as exc:
+                    if _is_not_found_s3_error(exc):
+                        return []
+                    raise
+                for entry in response.get("Contents") or []:
+                    key = str(entry.get("Key") or "")
+                    if not key:
+                        continue
+                    last_mod = entry.get("LastModified")
+                    if isinstance(last_mod, datetime):
+                        last_mod_utc = last_mod.astimezone(UTC) if last_mod.tzinfo is not None else last_mod.replace(tzinfo=UTC)
+                    else:
+                        last_mod_utc = datetime.now(tz=UTC)
+                    items.append(
+                        {
+                            "key": key,
+                            "size_bytes": int(entry.get("Size") or 0),
+                            "last_modified": last_mod_utc,
+                        },
+                    )
+                if not response.get("IsTruncated"):
+                    break
+                continuation_token = response.get("NextContinuationToken")
+                if not continuation_token:
+                    break
+            return items
+
+        return list(await self._run_sync(_list_s3))
 
     async def ping(self) -> bool:
         """探测 RustFS 服务或本地持久化目录连通性。"""

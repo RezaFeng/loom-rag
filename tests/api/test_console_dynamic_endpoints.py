@@ -197,7 +197,7 @@ def test_pdfium_cid_mojibake_preference_and_line_coalescing() -> None:
     from app.documents.decoders import _coalesce_pdfium_line_items, _should_prefer_pdfium_text
 
     garbled_pike = "\x00ü\x04Ý\x08n\x10Ã\x0e£\x0eÀ" * 80
-    clean_pdfium = "南方电网安监〔2024〕21号附件2\n现场作业违章扣分通用条款（2024版）\n无票作业"
+    clean_pdfium = "集团安监〔2024〕21号附件2\n现场作业违章扣分通用条款（2024版）\n无票作业"
     assert _should_prefer_pdfium_text(clean_pdfium, garbled_pike) is True
 
     merged = _coalesce_pdfium_line_items(
