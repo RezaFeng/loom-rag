@@ -20,7 +20,7 @@ from typing import Any
 import asyncpg
 import pytest
 import redis.asyncio as aioredis
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 
@@ -40,6 +40,12 @@ from app.integrations.storage import RustFSClient, build_raw_key
 from app.models.access import KbAuditLog
 from app.models.document import KbActivePointer, KbDocBuild, KbDocChunk, KbDocument, KbIngestRun
 from app.models.outbox import KbOutboxEvent
+from app.retrieval.index_backend import HybridChunkIndexStore
+from app.services.document_service import (
+    get_document_detail,
+    get_document_raw_file,
+    list_document_chunks,
+)
 from app.services.ingestion.dispatcher import (
     INGEST_DISPATCH_SCHEMA_VERSION,
     QUEUE_P1_FASTTRACK,
@@ -64,8 +70,12 @@ from app.services.ingestion.worker_runner import (
     build_isolated_checkpoint_key,
     run_ingest_worker_job,
 )
-from app.services.publication.mutations import stage_build_artifacts_in_tx
+from app.services.publication.mutations import (
+    claim_pending_dispatch_ingest_outbox_batch,
+    stage_build_artifacts_in_tx,
+)
 from app.services.releases.service import ensure_default_binding
+from app.services.retrieval_service import execute_retrieval
 from app.utils.uuid_tools import generate_uuid7
 
 pytestmark = pytest.mark.skipif(
@@ -326,6 +336,54 @@ def test_pr06_ac01_dispatcher_crash_broker_outage_and_lost_message_reconcile(
         )
         assert doc_uid in rec_res["requeued_doc_uids"]
         assert any(m.run_uid == run_uid and m.queue == QUEUE_P2_BULK for m in redispatched)
+
+        # 4. PR06-SPEC-02: 模拟派发进程在认领 DISPATCH_INGEST 进入 IN_FLIGHT 后立即崩溃退出
+        # 租约未过期前不可重复认领；租约到期后新派发进程自动重新认领并成功投递。
+        _, run_uid_crash, _ = await _seed_raw_and_accept(
+            session_factory,
+            storage,
+            tenant_id="tenant-pr06-ac01",
+            kb_id="kb-ac01",
+            client_doc_id="doc-ac01-inflight-crash",
+            title="ac01-crash.md",
+            mime_type="text/markdown",
+            raw_bytes=b"# PR06 AC01 In-Flight Crash\n\nMid-lease dispatcher crash test.\n",
+            clock=lambda: t_stale,
+        )
+        async with session_factory() as db:
+            claimed_inflight = await claim_pending_dispatch_ingest_outbox_batch(
+                db,
+                batch_size=10,
+                lease_seconds=15,
+                clock=lambda: t_stale,
+            )
+            assert any(ev.payload_json.get("run_uid") == run_uid_crash for ev in claimed_inflight)
+
+        inflight_recovered: list[IngestDispatchMessage] = []
+
+        async def _capture_recovered(msg: IngestDispatchMessage) -> str:
+            inflight_recovered.append(msg)
+            return f"recovered-{msg.run_uid}"
+
+        # 租约未到期（t_stale + 5s）：不得窃取在途 IN_FLIGHT 事件
+        before_expiry = await dispatch_pending_ingest_outbox(
+            session_factory,
+            dispatch_fn=_capture_recovered,
+            lease_seconds=15,
+            clock=lambda: t_stale + timedelta(seconds=5),
+        )
+        assert before_expiry["claimed"] == 0
+        assert inflight_recovered == []
+
+        # 租约到期后（t_stale + 20s）：新派发进程重新认领并投递成功
+        after_expiry = await dispatch_pending_ingest_outbox(
+            session_factory,
+            dispatch_fn=_capture_recovered,
+            lease_seconds=15,
+            clock=lambda: t_stale + timedelta(seconds=20),
+        )
+        assert after_expiry["dispatched"] == 1
+        assert [m.run_uid for m in inflight_recovered] == [run_uid_crash]
 
     try:
         asyncio.run(_run())
@@ -1086,6 +1144,127 @@ def test_pr06_ac08_zero_legacy_non_build_uid_key_access_and_stale_write_isolatio
                 )
             ).scalar_one()
             assert ptr.active_build_uid == build_uid
+
+    try:
+        asyncio.run(_run())
+    finally:
+        asyncio.run(engine.dispose())
+
+
+def test_pr06_spec01_active_pointer_precedence_over_stale_legacy_doc_build_uid(
+    pr06_infra: tuple[BaseConfig, RustFSClient],
+) -> None:
+    """PR06-SPEC-01 回归：当旧字段 KbDocument.active_build_uid 仍指向 v1 而权威 KbActivePointer 已切换至 v2 时，读侧必须统一命中 v2。"""
+    cfg, storage = pr06_infra
+    engine, session_factory = _make_pg_session_factory(PG_TEST_DB)
+
+    async def _run() -> None:
+        local_store = HybridChunkIndexStore()
+        v1_bytes = b"# Upgrade Policy v1\n\nLegacy marker V1_STALE_POINTER_CHECK.\n"
+        v2_bytes = b"# Upgrade Policy v2\n\nAuthoritative marker V2_ACTIVE_POINTER_WINS.\n"
+
+        # 1. 发布 v1 并故意将旧字段 KbDocument.active_build_uid 写入 build_v1
+        doc_uid, run_v1, _ = await _seed_raw_and_accept(
+            session_factory,
+            storage,
+            tenant_id="tenant-pr06-spec01",
+            kb_id="kb-spec01",
+            client_doc_id="doc-spec01-upgrade",
+            title="policy-v1.md",
+            mime_type="text/markdown",
+            raw_bytes=v1_bytes,
+        )
+        res_v1 = await run_ingest_worker_job(
+            session_factory,
+            tenant_id="tenant-pr06-spec01",
+            kb_id="kb-spec01",
+            doc_uid=doc_uid,
+            run_uid=run_v1,
+            worker_id="worker-spec01-v1",
+            storage_client=storage,
+            settings=cfg,
+            store=local_store,
+            stage_only=False,
+        )
+        assert res_v1["status"] == "completed"
+        build_v1 = res_v1["build_uid"]
+
+        async with session_factory() as db:
+            await db.execute(
+                update(KbDocument).where(KbDocument.doc_uid == doc_uid).values(active_build_uid=build_v1, docpack_object_key=res_v1["docpack_object_key"]),
+            )
+            await db.commit()
+
+        # 2. 换版提交 v2 并经 worker_runner 发布（KbActivePointer 切至 build_v2，而旧列 KbDocument.active_build_uid 仍保留 build_v1）
+        doc_uid_2, run_v2, _ = await _seed_raw_and_accept(
+            session_factory,
+            storage,
+            tenant_id="tenant-pr06-spec01",
+            kb_id="kb-spec01",
+            client_doc_id="doc-spec01-upgrade",
+            title="policy-v2.md",
+            mime_type="text/markdown",
+            raw_bytes=v2_bytes,
+        )
+        assert doc_uid_2 == doc_uid
+        res_v2 = await run_ingest_worker_job(
+            session_factory,
+            tenant_id="tenant-pr06-spec01",
+            kb_id="kb-spec01",
+            doc_uid=doc_uid,
+            run_uid=run_v2,
+            worker_id="worker-spec01-v2",
+            storage_client=storage,
+            settings=cfg,
+            store=local_store,
+            stage_only=False,
+        )
+        assert res_v2["status"] == "completed"
+        build_v2 = res_v2["build_uid"]
+        assert build_v2 != build_v1
+
+        async with session_factory() as db:
+            doc_row = (await db.execute(select(KbDocument).where(KbDocument.doc_uid == doc_uid))).scalar_one()
+            assert doc_row.active_version == 2
+            assert doc_row.active_build_uid == build_v1  # 旧列故意滞留在 v1
+
+            # 3. 校验 detail / raw / chunks / retrieve 全部优先命中权威 KbActivePointer (build_v2)
+            detail = await get_document_detail(db, tenant_id="tenant-pr06-spec01", kb_id="kb-spec01", doc_uid=doc_uid)
+            assert detail["active_build_uid"] == build_v2
+            assert detail["docpack_object_key"] == res_v2["docpack_object_key"]
+
+            raw_res = await get_document_raw_file(
+                db,
+                tenant_id="tenant-pr06-spec01",
+                kb_id="kb-spec01",
+                doc_uid=doc_uid,
+                storage_client=storage,
+                settings=cfg,
+            )
+            assert raw_res["content"] == v2_bytes
+
+            chunks_res = await list_document_chunks(
+                db,
+                tenant_id="tenant-pr06-spec01",
+                kb_id="kb-spec01",
+                doc_uid=doc_uid,
+                store=local_store,
+            )
+            assert chunks_res["total"] >= 1
+            assert any("V2_ACTIVE_POINTER_WINS" in r["chunk_text"] for r in chunks_res["records"])
+            assert all("V1_STALE_POINTER_CHECK" not in r["chunk_text"] for r in chunks_res["records"])
+
+            ret_res = await execute_retrieval(
+                db,
+                tenant_id="tenant-pr06-spec01",
+                kb_id="kb-spec01",
+                query="V2_ACTIVE_POINTER_WINS",
+                top_k=5,
+                store=local_store,
+                settings=cfg,
+            )
+            assert len(ret_res["evidences"]) >= 1
+            assert any("V2_ACTIVE_POINTER_WINS" in ev["raw_text"] for ev in ret_res["evidences"])
 
     try:
         asyncio.run(_run())

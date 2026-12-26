@@ -76,17 +76,16 @@ def test_run_in_worker_loop_reuses_loop_and_resets_on_shutdown(monkeypatch: pyte
 
 
 def test_celery_beat_schedule_contains_reconciler_and_outbox_entries() -> None:
-    """验证 Celery Beat 调度表声明了 15s 滞留文档巡检与 5s Outbox 派发任务。"""
+    """验证 DOMAIN-006：Celery Beat 仅调度周期维护任务，不重复 pg-dispatcher 的派发与对账循环。"""
     app = celery_module.create_celery_app()
     beat_schedule = app.conf.beat_schedule
     assert isinstance(beat_schedule, dict)
 
     entries_by_task = {entry["task"]: entry for entry in beat_schedule.values()}
-    assert "loom_rag.reconcile_stale_documents" in entries_by_task
-    assert entries_by_task["loom_rag.reconcile_stale_documents"]["schedule"] == pytest.approx(15.0)
-
-    assert "loom_rag.dispatch_outbox_batch" in entries_by_task
-    assert entries_by_task["loom_rag.dispatch_outbox_batch"]["schedule"] == pytest.approx(5.0)
+    assert "loom_rag.reconcile_orphan_objects" in entries_by_task
+    assert entries_by_task["loom_rag.reconcile_orphan_objects"]["schedule"] == pytest.approx(3600.0)
+    assert "loom_rag.reconcile_stale_documents" not in entries_by_task
+    assert "loom_rag.dispatch_outbox_batch" not in entries_by_task
 
 
 def test_model_gateway_invokes_qos_governor_lifecycle_on_success_and_failure() -> None:

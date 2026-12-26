@@ -313,10 +313,11 @@ def test_ingest_tasks_worker_loop_beat_names_reconcile_redispatch_crash_and_p2_c
     """验证 run_in_worker_loop、beat_schedule 任务名一致、自愈重派发、崩溃计数记录与 p2_bulk 冷却退避。"""
     del isolated_db
 
-    # 1. Celery 注册任务名必须与 celery_app.conf.beat_schedule 完全匹配
+    # 1. DOMAIN-006：Beat 仅调度周期维护任务，不重复 pg-dispatcher；任务名仍与注册表完全一致
     beat_tasks = {entry["task"] for entry in celery_module.celery_app.conf.beat_schedule.values()}
-    assert celery_module.BEAT_TASK_RECONCILE_STALE_DOCUMENTS in beat_tasks
-    assert celery_module.BEAT_TASK_DISPATCH_OUTBOX_BATCH in beat_tasks
+    assert celery_module.BEAT_TASK_RECONCILE_ORPHAN_OBJECTS in beat_tasks
+    assert celery_module.BEAT_TASK_RECONCILE_STALE_DOCUMENTS not in beat_tasks
+    assert celery_module.BEAT_TASK_DISPATCH_OUTBOX_BATCH not in beat_tasks
     assert ingest_tasks.reconcile_stale_documents_task.name == celery_module.BEAT_TASK_RECONCILE_STALE_DOCUMENTS
     assert ingest_tasks.dispatch_outbox_batch_task.name == celery_module.BEAT_TASK_DISPATCH_OUTBOX_BATCH
     assert celery_module.BEAT_TASK_RECONCILE_STALE_DOCUMENTS in celery_module.celery_app.tasks
@@ -453,30 +454,28 @@ def test_ingest_tasks_worker_loop_beat_names_reconcile_redispatch_crash_and_p2_c
 
         dispatched_calls: list[dict[str, Any]] = []
 
-        async def _spy_dispatch(**kwargs: Any) -> str:
+        async def _spy_dispatch_msg(msg: Any) -> str:
             async with db_session.AsyncSessionLocal() as consumer:
-                status = await consumer.scalar(select(KbIngestRun.run_status).where(KbIngestRun.run_uid == kwargs["run_uid"]))
+                status = await consumer.scalar(select(KbIngestRun.run_status).where(KbIngestRun.run_uid == msg.run_uid))
                 assert status == IngestRunStatus.QUEUED.value
-            dispatched_calls.append(dict(kwargs))
-            return f"task-{kwargs['run_uid']}"
+            dispatched_calls.append(msg.to_payload())
+            return f"task-{msg.run_uid}"
 
-        monkeypatch.setattr(ingest_tasks, "dispatch_ingest_task", _spy_dispatch)
+        monkeypatch.setattr(ingest_tasks, "dispatch_ingest_message", _spy_dispatch_msg)
         reconcile_summary = await ingest_tasks.reconcile_stale_documents_async(
             stale_timeout_seconds=60,
         )
         assert reconcile_summary["requeued_doc_uids"] == [doc_requeue_uid]
         assert reconcile_summary["poisoned_doc_uids"] == [doc_poison_uid]
+        # PR06-DOM-004: enqueue_due_retry 已写入 DISPATCH_INGEST 发件箱，对账器不重复直投；由 dispatch_ingest_outbox_async 单次投递
+        assert reconcile_summary["dispatched_tasks"] == []
+
+        dispatch_summary = await ingest_tasks.dispatch_ingest_outbox_async()
+        assert dispatch_summary["dispatched"] == 1
         assert len(dispatched_calls) == 1
         assert dispatched_calls[0]["doc_uid"] == doc_requeue_uid
         assert dispatched_calls[0]["run_uid"] == run_requeue_uid
-        assert dispatched_calls[0]["is_bulk"] is True
-        assert reconcile_summary["dispatched_tasks"] == [
-            {
-                "doc_uid": doc_requeue_uid,
-                "run_uid": run_requeue_uid,
-                "task_id": f"task-{run_requeue_uid}",
-            },
-        ]
+        assert dispatched_calls[0]["queue"] == celery_module.QUEUE_P2_BULK
 
         # 4. p2_bulk 在 QoSGovernor 冷却期必须干净延后而不认领执行
         cooled_governor = _build_test_governor()

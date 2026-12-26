@@ -39,6 +39,10 @@ async def run_dispatcher_cycle(
     outbox_summary: dict[str, Any] | None = None
     reconcile_summary: dict[str, Any] | None = None
 
+    if run_reconcile:
+        reconcile_summary = await reconcile_stale_documents_async(
+            stale_timeout_seconds=stale_timeout_seconds,
+        )
     if run_ingest_dispatch:
         ingest_dispatch_summary = await dispatch_ingest_outbox_async(
             batch_size=batch_size,
@@ -48,10 +52,6 @@ async def run_dispatcher_cycle(
         outbox_summary = await dispatch_outbox_batch_async(
             batch_size=batch_size,
             lease_seconds=max(lease_seconds, 30),
-        )
-    if run_reconcile:
-        reconcile_summary = await reconcile_stale_documents_async(
-            stale_timeout_seconds=stale_timeout_seconds,
         )
 
     summary: dict[str, Any] = {

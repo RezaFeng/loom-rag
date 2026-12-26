@@ -15,9 +15,15 @@ from loguru import logger
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.enums import IngestRunStatus
+from app.core.enums import (
+    DocumentLifecycleStatus,
+    IngestRunStatus,
+    OutboxEventType,
+    OutboxTargetStatus,
+)
 from app.core.transitions import Clock, default_clock, normalize_clock_time
-from app.models.document import KbIngestRun
+from app.models.document import KbDocument, KbIngestRun
+from app.models.outbox import KbOutboxEvent
 from app.services.ingestion.transitions import (
     enqueue_due_retry,
     reclaim_expired_attempt,
@@ -282,7 +288,7 @@ async def reconcile_ingest_runs(
                 if reclaim_res.data.next_status == IngestRunStatus.POISONED.value:
                     poisoned_doc_uids.append(run.doc_uid)
 
-        # 2. 将退避到期的 RETRY_WAIT 任务通过 PR04 enqueue_due_retry 重新入队为 QUEUED。
+        # 2. 将退避到期的 RETRY_WAIT 任务通过 PR04 enqueue_due_retry 重新入队为 QUEUED（同事务写 DISPATCH_INGEST 发件箱，由派发器单次投递）。
         due_retry_runs = list(
             (
                 await session.execute(
@@ -296,6 +302,7 @@ async def reconcile_ingest_runs(
             .scalars()
             .all(),
         )
+        enqueued_retry_run_uids: set[str] = set()
         for run in due_retry_runs:
             enqueue_res = await enqueue_due_retry(
                 session,
@@ -307,39 +314,66 @@ async def reconcile_ingest_runs(
                 auto_commit=True,
             )
             if enqueue_res.applied:
+                enqueued_retry_run_uids.add(run.run_uid)
                 if run.doc_uid not in reconciled_doc_uids:
                     reconciled_doc_uids.append(run.doc_uid)
                 if run.doc_uid not in requeued_doc_uids:
                     requeued_doc_uids.append(run.doc_uid)
-                if run.run_uid not in seen_run_uids:
-                    seen_run_uids.add(run.run_uid)
-                    pending_messages.append(
-                        IngestDispatchMessage(
-                            run_uid=run.run_uid,
-                            tenant_id=run.tenant_id,
-                            kb_id=run.kb_id,
-                            doc_uid=run.doc_uid,
-                            doc_version=int(run.doc_version),
-                            generation=int(run.generation),
-                            queue=QUEUE_P2_BULK,
-                        ),
-                    )
 
         # 3. 补投滞留超时的 QUEUED 任务（覆盖派发后 Broker 重启或已确认消息丢失场景）。
+        # 排除已删除/废止文档以及已有在途（PENDING/IN_FLIGHT/RETRY_WAIT）DISPATCH_INGEST 发件箱事件的任务。
         stale_queued_runs = list(
             (
                 await session.execute(
-                    select(KbIngestRun).where(
+                    select(KbIngestRun)
+                    .join(
+                        KbDocument,
+                        (KbDocument.tenant_id == KbIngestRun.tenant_id) & (KbDocument.kb_id == KbIngestRun.kb_id) & (KbDocument.doc_uid == KbIngestRun.doc_uid),
+                    )
+                    .where(
                         KbIngestRun.run_status == IngestRunStatus.QUEUED.value,
                         KbIngestRun.update_time <= queued_cutoff,
+                        KbDocument.lifecycle_status.notin_(
+                            (
+                                DocumentLifecycleStatus.DELETED.value,
+                                DocumentLifecycleStatus.ABOLISHED.value,
+                                DocumentLifecycleStatus.SUPERSEDED_CASCADE.value,
+                            ),
+                        ),
                     ),
                 )
             )
             .scalars()
             .all(),
         )
+        active_dispatch_run_uids: set[str] = set()
+        if stale_queued_runs:
+            active_outbox_rows = list(
+                (
+                    await session.execute(
+                        select(KbOutboxEvent.payload_json).where(
+                            KbOutboxEvent.event_type == OutboxEventType.DISPATCH_INGEST.value,
+                            KbOutboxEvent.target_status.in_(
+                                (
+                                    OutboxTargetStatus.PENDING.value,
+                                    OutboxTargetStatus.IN_FLIGHT.value,
+                                    OutboxTargetStatus.RETRY_WAIT.value,
+                                ),
+                            ),
+                        ),
+                    )
+                )
+                .scalars()
+                .all(),
+            )
+            for payload_obj in active_outbox_rows:
+                if isinstance(payload_obj, Mapping):
+                    rid = str(payload_obj.get("run_uid") or "").strip()
+                    if rid:
+                        active_dispatch_run_uids.add(rid)
+
         for run in stale_queued_runs:
-            if run.run_uid in seen_run_uids:
+            if run.run_uid in seen_run_uids or run.run_uid in enqueued_retry_run_uids or run.run_uid in active_dispatch_run_uids:
                 continue
             seen_run_uids.add(run.run_uid)
             pending_messages.append(

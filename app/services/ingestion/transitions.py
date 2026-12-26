@@ -1277,6 +1277,176 @@ async def reclaim_expired_attempt(
     )
 
 
+async def record_worker_crash_attempt(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    run_uid: str,
+    expected_epoch: int,
+    expected_build_uid: str,
+    error_detail: str = "Worker 进程发生未捕获异常崩溃",
+    retry_delay_seconds: int = 30,
+    actor: str = "worker_crash_handler",
+    trace_id: str | None = None,
+    clock: Clock = default_clock,
+    auto_commit: bool = True,
+) -> TransitionResult[ReclaimAttemptResult]:
+    """在途 Worker 发生未捕获异常崩溃时，按真实时钟递增 crash_count、废弃未发布构建并在第 4 次转 POISONED。"""
+    if retry_delay_seconds < 0:
+        raise ValueError("retry_delay_seconds 不能为负数")
+
+    now = normalize_clock_time(clock())
+    now_ts = int(now.timestamp())
+    is_pg = await _is_postgresql(db)
+
+    run_stmt = select(KbIngestRun).where(
+        KbIngestRun.tenant_id == tenant_id,
+        KbIngestRun.kb_id == kb_id,
+        KbIngestRun.run_uid == run_uid,
+    )
+    if is_pg:
+        run_stmt = run_stmt.with_for_update()
+    run = (await db.execute(run_stmt)).scalar_one_or_none()
+    if run is None:
+        return TransitionResult(
+            applied=False,
+            conflict_kind=TransitionConflictKind.STATE_CONFLICT,
+            reason="run_not_found",
+            error_code="RUN_NOT_FOUND",
+            stage="record_worker_crash_attempt",
+            retryable=False,
+            trace_id=trace_id,
+        )
+
+    if str(run.run_status) != IngestRunStatus.RUNNING.value or int(run.run_epoch or 0) != expected_epoch or run.build_uid != expected_build_uid:
+        return TransitionResult(
+            applied=False,
+            conflict_kind=TransitionConflictKind.STALE_EPOCH_FENCED,
+            reason="stale_epoch_or_not_running",
+            error_code="STALE_EPOCH_FENCED",
+            stage="record_worker_crash_attempt",
+            retryable=False,
+            trace_id=trace_id,
+        )
+
+    observed_crash_count = int(run.crash_count or 0)
+    next_crash_count = observed_crash_count + 1
+    is_poisoned = next_crash_count >= 4
+    next_run_status = IngestRunStatus.POISONED.value if is_poisoned else IngestRunStatus.RETRY_WAIT.value
+    next_retry_at = None if is_poisoned else now + timedelta(seconds=retry_delay_seconds)
+    crash_error_code = "POISONED_CRASH_THRESHOLD" if is_poisoned else "WORKER_UNHANDLED_CRASH"
+
+    cas_stmt = (
+        update(KbIngestRun)
+        .where(
+            KbIngestRun.tenant_id == tenant_id,
+            KbIngestRun.kb_id == kb_id,
+            KbIngestRun.run_uid == run_uid,
+            KbIngestRun.run_status == IngestRunStatus.RUNNING.value,
+            KbIngestRun.run_epoch == expected_epoch,
+            KbIngestRun.build_uid == expected_build_uid,
+            KbIngestRun.crash_count == observed_crash_count,
+        )
+        .values(
+            run_status=next_run_status,
+            crash_count=next_crash_count,
+            worker_owner=None,
+            heartbeat_time=None,
+            lease_expires_at=None,
+            next_retry_at=next_retry_at,
+            error_code=crash_error_code,
+            error_detail=str(error_detail)[:2000],
+            revision=KbIngestRun.revision + 1,
+            update_time=now,
+            update_timestamp=now_ts,
+        )
+        .execution_options(synchronize_session="fetch")
+    )
+    cas_result = cast(CursorResult[Any], await db.execute(cas_stmt))
+    if (cas_result.rowcount or 0) != 1:
+        if auto_commit:
+            await db.rollback()
+        return TransitionResult(
+            applied=False,
+            conflict_kind=TransitionConflictKind.STALE_EPOCH_FENCED,
+            reason="crash_cas_zero_rows",
+            error_code="CRASH_CAS_CONFLICT",
+            stage="record_worker_crash_attempt",
+            retryable=False,
+            trace_id=trace_id,
+        )
+
+    await discard_unreleased_build(
+        db,
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        build_uid=expected_build_uid,
+        clock=clock,
+        auto_commit=False,
+    )
+
+    after_audit: dict[str, Any] = {
+        "run_status": next_run_status,
+        "crash_count": next_crash_count,
+        "discarded_build_uid": expected_build_uid,
+        "next_retry_at": next_retry_at.isoformat() if next_retry_at is not None else None,
+    }
+    if is_poisoned:
+        after_audit.update(
+            {
+                "alert": True,
+                "alert_code": "INGEST_RUN_POISONED",
+                "alert_severity": "critical",
+            },
+        )
+        logger.error(
+            f"[ALERT][INGEST_RUN_POISONED] 连续 {next_crash_count} 次崩溃触发毒丸隔离: "
+            f"tenant_id={tenant_id}, kb_id={kb_id}, run_uid={run_uid}, discarded_build_uid={expected_build_uid}",
+        )
+
+    await record_audit_log(
+        db,
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        domain="ingestion",
+        command="record_worker_crash_attempt",
+        actor=actor,
+        resource_type="ingest_run",
+        resource_uid=run_uid,
+        before_state={
+            "run_status": IngestRunStatus.RUNNING.value,
+            "run_epoch": expected_epoch,
+            "build_uid": expected_build_uid,
+            "crash_count": observed_crash_count,
+        },
+        after_state=after_audit,
+        reason="连续 4 次崩溃触发 POISONED 隔离并告警" if is_poisoned else "Worker 未捕获异常崩溃并进入退避重试",
+        trace_id=trace_id,
+        auto_commit=False,
+    )
+
+    if auto_commit:
+        await db.commit()
+
+    return TransitionResult(
+        applied=True,
+        reason="worker_crash_recorded",
+        error_code=crash_error_code,
+        stage="record_worker_crash_attempt",
+        retryable=not is_poisoned,
+        trace_id=trace_id,
+        data=ReclaimAttemptResult(
+            run_uid=run_uid,
+            previous_status=IngestRunStatus.RUNNING.value,
+            next_status=next_run_status,
+            crash_count=next_crash_count,
+            discarded_build_uid=expected_build_uid,
+            next_retry_at=next_retry_at.isoformat() if next_retry_at is not None else None,
+        ),
+    )
+
+
 async def enqueue_due_retry(
     db: AsyncSession,
     *,

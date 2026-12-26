@@ -2506,34 +2506,32 @@ async def get_document_detail(
         )
     ).scalar_one_or_none()
     cp = dict(latest_run.checkpoint_json or {}) if latest_run is not None else {}
-    resolved_active_build_uid = doc.active_build_uid
-    resolved_docpack_key = doc.docpack_object_key
-    if resolved_active_build_uid is None or resolved_docpack_key is None:
-        pointer = (
+    pointer = (
+        await db.execute(
+            select(KbActivePointer)
+            .where(
+                KbActivePointer.tenant_id == tenant_id,
+                KbActivePointer.kb_id == kb_id,
+                KbActivePointer.doc_uid == doc_uid,
+            )
+            .order_by(KbActivePointer.generation.desc(), KbActivePointer.id.desc())
+            .limit(1),
+        )
+    ).scalar_one_or_none()
+    resolved_active_build_uid = (pointer.active_build_uid if pointer is not None and pointer.active_build_uid else None) or doc.active_build_uid
+    resolved_docpack_key: str | None = None
+    if resolved_active_build_uid:
+        resolved_docpack_key = (
             await db.execute(
-                select(KbActivePointer)
-                .where(
-                    KbActivePointer.tenant_id == tenant_id,
-                    KbActivePointer.kb_id == kb_id,
-                    KbActivePointer.doc_uid == doc_uid,
-                )
-                .order_by(KbActivePointer.generation.desc(), KbActivePointer.id.desc())
-                .limit(1),
+                select(KbDocBuild.docpack_object_key).where(
+                    KbDocBuild.tenant_id == tenant_id,
+                    KbDocBuild.kb_id == kb_id,
+                    KbDocBuild.build_uid == resolved_active_build_uid,
+                ),
             )
         ).scalar_one_or_none()
-        if pointer is not None:
-            resolved_active_build_uid = resolved_active_build_uid or pointer.active_build_uid
-            if resolved_docpack_key is None and pointer.active_build_uid:
-                build_row = (
-                    await db.execute(
-                        select(KbDocBuild.docpack_object_key).where(
-                            KbDocBuild.tenant_id == tenant_id,
-                            KbDocBuild.kb_id == kb_id,
-                            KbDocBuild.build_uid == pointer.active_build_uid,
-                        ),
-                    )
-                ).scalar_one_or_none()
-                resolved_docpack_key = build_row
+    if resolved_docpack_key is None:
+        resolved_docpack_key = doc.docpack_object_key
     resolved_ingest_status = (
         derive_document_ingest_status(latest_run, active_version=int(doc.active_version or 0)) if latest_run is not None else doc.ingest_status
     )
@@ -2581,7 +2579,13 @@ async def get_document_raw_file(
     active = (
         await db.execute(
             select(KbDocument, KbDocBuild)
-            .join(KbDocBuild, KbDocBuild.build_uid == KbDocument.active_build_uid)
+            .join(
+                KbActivePointer,
+                (KbActivePointer.tenant_id == KbDocument.tenant_id)
+                & (KbActivePointer.kb_id == KbDocument.kb_id)
+                & (KbActivePointer.doc_uid == KbDocument.doc_uid),
+            )
+            .join(KbDocBuild, KbDocBuild.build_uid == KbActivePointer.active_build_uid)
             .where(
                 KbDocument.tenant_id == tenant_id,
                 KbDocument.kb_id == kb_id,
@@ -2590,21 +2594,16 @@ async def get_document_raw_file(
                 KbDocBuild.tenant_id == tenant_id,
                 KbDocBuild.kb_id == kb_id,
                 KbDocBuild.doc_uid == doc_uid,
-                KbDocBuild.doc_version == KbDocument.active_version,
-            ),
+            )
+            .order_by(KbActivePointer.generation.desc(), KbActivePointer.id.desc())
+            .limit(1),
         )
     ).one_or_none()
     if active is None:
         active = (
             await db.execute(
                 select(KbDocument, KbDocBuild)
-                .join(
-                    KbActivePointer,
-                    (KbActivePointer.tenant_id == KbDocument.tenant_id)
-                    & (KbActivePointer.kb_id == KbDocument.kb_id)
-                    & (KbActivePointer.doc_uid == KbDocument.doc_uid),
-                )
-                .join(KbDocBuild, KbDocBuild.build_uid == KbActivePointer.active_build_uid)
+                .join(KbDocBuild, KbDocBuild.build_uid == KbDocument.active_build_uid)
                 .where(
                     KbDocument.tenant_id == tenant_id,
                     KbDocument.kb_id == kb_id,
@@ -2613,9 +2612,8 @@ async def get_document_raw_file(
                     KbDocBuild.tenant_id == tenant_id,
                     KbDocBuild.kb_id == kb_id,
                     KbDocBuild.doc_uid == doc_uid,
-                )
-                .order_by(KbActivePointer.generation.desc(), KbActivePointer.id.desc())
-                .limit(1),
+                    KbDocBuild.doc_version == KbDocument.active_version,
+                ),
             )
         ).one_or_none()
     if active is None:
@@ -2860,8 +2858,8 @@ async def list_document_chunks(
         )
 
     index_store = store or chunk_index_store
-    effective_build_uid = doc.active_build_uid
-    if effective_build_uid is None and doc.lifecycle_status != DocumentLifecycleStatus.DELETED.value:
+    effective_build_uid: str | None = None
+    if doc.lifecycle_status != DocumentLifecycleStatus.DELETED.value:
         pointer = (
             await db.execute(
                 select(KbActivePointer)
@@ -2874,8 +2872,7 @@ async def list_document_chunks(
                 .limit(1),
             )
         ).scalar_one_or_none()
-        if pointer is not None:
-            effective_build_uid = pointer.active_build_uid
+        effective_build_uid = (pointer.active_build_uid if pointer is not None and pointer.active_build_uid else None) or doc.active_build_uid
 
     if doc.lifecycle_status == DocumentLifecycleStatus.DELETED.value or not effective_build_uid:
         return query_result(records=[], now_page=page, total=0)

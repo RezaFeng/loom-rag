@@ -169,20 +169,7 @@ def create_celery_app() -> Celery:
         timezone="Asia/Shanghai",
         enable_utc=False,
         beat_schedule={
-            "reconcile-stale-documents-15s": {
-                "task": BEAT_TASK_RECONCILE_STALE_DOCUMENTS,
-                "schedule": 15.0,
-                "options": {
-                    "queue": QUEUE_MAINTENANCE,
-                },
-            },
-            "dispatch-outbox-batch-5s": {
-                "task": BEAT_TASK_DISPATCH_OUTBOX_BATCH,
-                "schedule": 5.0,
-                "options": {
-                    "queue": QUEUE_MAINTENANCE,
-                },
-            },
+            # DOMAIN-006: pg-dispatcher 独占 DISPATCH_INGEST、发件箱与对账轮询；Beat 仅负责周期维护任务。
             "reconcile-orphan-objects-3600s": {
                 "task": BEAT_TASK_RECONCILE_ORPHAN_OBJECTS,
                 "schedule": 3600.0,

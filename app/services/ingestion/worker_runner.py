@@ -50,7 +50,7 @@ from app.integrations.opensearch import OpenSearchGateway
 from app.integrations.qos import QoSGovernor
 from app.integrations.storage import RustFSClient
 from app.integrations.vision_spi import VisionProviderRegistry
-from app.models.document import KbDocument, KbIngestRun
+from app.models.document import KbDocument, KbDocVersion, KbIngestRun
 from app.models.release import KbRelease
 from app.pipelines.compiler import compile_pipeline
 from app.pipelines.contracts import ChunkRecord, SourceRef, UnifiedDOM
@@ -66,7 +66,7 @@ from app.retrieval.index_backend import HybridChunkIndexStore, chunk_index_store
 from app.services.ingestion.transitions import (
     claim_run,
     fail_run_permanently,
-    reclaim_expired_attempt,
+    record_worker_crash_attempt,
     renew_lease_and_progress,
     report_transient_failure,
 )
@@ -365,9 +365,10 @@ async def record_unhandled_worker_crash(
     kb_id: str,
     doc_uid: str,
     run_uid: str,
+    error_detail: str = "Worker 进程发生未捕获异常崩溃",
     clock: Clock = default_clock,
 ) -> None:
-    """在 Worker 发生未捕获崩溃时通过 ingestion 域 reclaim_expired_attempt 回收尝试并递增崩溃计数。"""
+    """在 Worker 发生未捕获崩溃时通过 ingestion 域 record_worker_crash_attempt 按真实时钟记录崩溃尝试。"""
     try:
         async with session_factory() as crash_db:
             run_row = (
@@ -380,21 +381,21 @@ async def record_unhandled_worker_crash(
                 )
             ).scalar_one_or_none()
             if run_row is not None and run_row.build_uid is not None and int(run_row.run_epoch or 0) > 0:
-                reclaim_at = run_row.lease_expires_at if run_row.lease_expires_at is not None else normalize_clock_time(clock())
-                reclaim_res = await reclaim_expired_attempt(
+                crash_res = await record_worker_crash_attempt(
                     crash_db,
                     tenant_id=tenant_id,
                     kb_id=kb_id,
                     run_uid=run_uid,
                     expected_epoch=int(run_row.run_epoch),
                     expected_build_uid=run_row.build_uid,
+                    error_detail=error_detail,
                     actor="worker_crash_handler",
-                    clock=lambda: reclaim_at,
+                    clock=clock,
                     auto_commit=True,
                 )
                 logger.warning(
-                    f"异步入库任务未捕获异常，已通过领域命令回收崩溃尝试: tenant_id={tenant_id}, kb_id={kb_id}, "
-                    f"doc_uid={doc_uid}, run_uid={run_uid}, applied={reclaim_res.applied}, reason={reclaim_res.reason}",
+                    f"异步入库任务未捕获异常，已按真实时钟通过领域命令登记崩溃尝试: tenant_id={tenant_id}, kb_id={kb_id}, "
+                    f"doc_uid={doc_uid}, run_uid={run_uid}, applied={crash_res.applied}, reason={crash_res.reason}",
                 )
     except Exception:  # noqa: BLE001
         logger.exception(f"登记异步入库任务崩溃计数失败: doc_uid={doc_uid}, run_uid={run_uid}")
@@ -629,18 +630,38 @@ async def run_ingest_worker_job(
                     ),
                 )
             ).scalar_one_or_none()
+            doc_ver = (
+                await session.execute(
+                    select(KbDocVersion).where(
+                        KbDocVersion.tenant_id == tenant_id,
+                        KbDocVersion.kb_id == kb_id,
+                        KbDocVersion.doc_uid == doc_uid,
+                        KbDocVersion.doc_version == doc_version,
+                    ),
+                )
+            ).scalar_one_or_none()
             if doc is None or ingest_run is None:
                 return {"status": "skipped", "reason": "doc_or_run_missing", "doc_uid": doc_uid, "run_uid": run_uid}
 
-            doc_title = str(doc.title)
-            doc_mime = str(doc.mime_type)
-            doc_sha256 = str(doc.doc_sha256)
-            raw_object_key = str(doc.raw_object_key)
+            # 优先读取不可变 KbDocVersion 快照，防止并发换版修改可变 KbDocument 污染当前运行版本出处与检查点指纹。
+            if doc_ver is not None:
+                doc_title = str(doc_ver.title)
+                doc_mime = str(doc_ver.mime_type)
+                doc_sha256 = str(doc_ver.raw_sha256)
+                raw_object_key = str(doc_ver.raw_object_key)
+                version_caller_tags = [str(t) for t in (doc_ver.caller_tags_json or [])]
+            else:
+                doc_title = str(doc.title)
+                doc_mime = str(doc.mime_type)
+                doc_sha256 = str(doc.doc_sha256)
+                raw_object_key = str(doc.raw_object_key)
+                version_caller_tags = []
+
             release_code = str(ingest_run.release_code)
             saved_cp = dict(ingest_run.checkpoint_json or {})
             vision_policy = str(saved_cp.get("vision_policy") or "strict")
             raw_caller_tags = saved_cp.get("caller_tags")
-            caller_tags = [str(t) for t in raw_caller_tags] if isinstance(raw_caller_tags, list) else []
+            caller_tags = [str(t) for t in raw_caller_tags] if isinstance(raw_caller_tags, list) else version_caller_tags
             raw_precheck_warnings = saved_cp.get("precheck_warnings")
             precheck_warnings = [dict(w) for w in raw_precheck_warnings if isinstance(w, dict)] if isinstance(raw_precheck_warnings, list) else []
 

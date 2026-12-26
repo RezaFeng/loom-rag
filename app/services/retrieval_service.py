@@ -192,7 +192,7 @@ async def _query_visible_documents(
         db,
         tenant_id=tenant_id,
         kb_id=kb_id,
-        doc_uids={doc.doc_uid for doc in rows if doc.active_build_uid is None},
+        doc_uids={doc.doc_uid for doc in rows},
     )
     return [
         doc
@@ -201,7 +201,7 @@ async def _query_visible_documents(
             doc,
             include_abolished=include_abolished,
             today=today,
-            resolved_build_uid=doc.active_build_uid or pointer_map.get(doc.doc_uid),
+            resolved_build_uid=pointer_map.get(doc.doc_uid) or doc.active_build_uid,
         )
     ]
 
@@ -255,13 +255,13 @@ async def _ensure_active_builds_hydrated(
         db,
         tenant_id=tenant_id,
         kb_id=kb_id,
-        doc_uids={doc.doc_uid for doc in docs if doc.active_build_uid is None},
+        doc_uids={doc.doc_uid for doc in docs},
     )
     missing_pairs: list[tuple[str, str]] = []
     missing_dense_pairs: list[tuple[str, str]] = []
     clean_embed_model = embedding_model.strip()
     for doc in docs:
-        build_uid = doc.active_build_uid or pointer_map.get(doc.doc_uid)
+        build_uid = pointer_map.get(doc.doc_uid) or doc.active_build_uid
         if build_uid is None:
             continue
         if not index_store.has_build(tenant_id, kb_id, doc.doc_uid, build_uid):
@@ -348,7 +348,7 @@ async def _apply_pg_visibility_gate(
         db,
         tenant_id=tenant_id,
         kb_id=kb_id,
-        doc_uids={doc.doc_uid for doc in docs if doc.active_build_uid is None},
+        doc_uids={doc.doc_uid for doc in docs},
     )
 
     verified_hits: list[RecallHit] = []
@@ -357,7 +357,7 @@ async def _apply_pg_visibility_gate(
         doc = doc_map.get(hit.chunk.doc_uid)
         if doc is None:
             continue
-        effective_build_uid = doc.active_build_uid or pointer_map.get(doc.doc_uid)
+        effective_build_uid = pointer_map.get(doc.doc_uid) or doc.active_build_uid
         if doc.active_version != hit.chunk.doc_version or effective_build_uid != hit.chunk.build_uid:
             continue
         if not _is_doc_visible(
@@ -1055,11 +1055,11 @@ async def execute_retrieval(
             db,
             tenant_id=tenant_id,
             kb_id=kb_id,
-            doc_uids={doc.doc_uid for doc in visible_docs if doc.active_build_uid is None},
+            doc_uids={doc.doc_uid for doc in visible_docs},
         )
         allowed_build_uids: tuple[str, ...] = tuple(
             sorted(
-                {eff_build for doc in visible_docs if (eff_build := (doc.active_build_uid or visible_pointer_map.get(doc.doc_uid)))},
+                {eff_build for doc in visible_docs if (eff_build := (visible_pointer_map.get(doc.doc_uid) or doc.active_build_uid))},
             ),
         )
 

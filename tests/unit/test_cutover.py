@@ -112,6 +112,12 @@ def cutover_errors(path: str, tree: ast.Module, stage: int = 0) -> list[str]:
             and (node.module.startswith("app.models") or node.module == "sqlalchemy" or node.module.startswith("sqlalchemy."))
         ):
             errors.append(f"{path}:{node.lineno} PR06 薄任务入口禁止直接导入 ORM 模型或 SQLAlchemy ({node.module})")
+        if path == "app/tasks/ingest_tasks.py" and isinstance(node, ast.Import):
+            errors.extend(
+                f"{path}:{node.lineno} PR06 薄任务入口禁止直接导入 ORM 模型或 SQLAlchemy ({alias.name})"
+                for alias in node.names
+                if alias.name.startswith("app.models") or alias.name == "sqlalchemy" or alias.name.startswith("sqlalchemy.")
+            )
         if path in {"app/tasks/ingest_tasks.py", "app/tasks/pg_dispatcher.py"} and isinstance(node, ast.arg) and node.arg == "poison_threshold":
             errors.append(f"{path}:{node.lineno} PR06 禁止残留未使用参数 poison_threshold")
         if (
@@ -222,6 +228,7 @@ def test_no_retired_paths() -> None:
         ("app/services/document_service.py", 'err = "50311"'),
         ("app/tasks/ingest_tasks.py", "from app.models.document import KbIngestRun"),
         ("app/tasks/ingest_tasks.py", "from sqlalchemy import update"),
+        ("app/tasks/ingest_tasks.py", "import sqlalchemy"),
         ("app/tasks/pg_dispatcher.py", "def run(poison_threshold: int = 4): pass"),
         ("app/integrations/storage.py", "def build_docpack_key(sha256, doc_uid, doc_version): pass"),
     ],
