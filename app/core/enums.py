@@ -199,7 +199,7 @@ class DocReferenceStatus(StrEnum):
 
 
 class LineageRelType(StrEnum):
-    """待决废止与修订墓碑血缘关系类型枚举。"""
+    """文档版本替代与局部修订血缘关系类型枚举。"""
 
     SUPERSEDES = "SUPERSEDES"
     AMENDS = "AMENDS"
@@ -269,12 +269,23 @@ class ConceptRelationType(StrEnum):
 
 
 class OntologyReviewStatus(StrEnum):
-    """本体概念与适用性断言审核状态枚举。"""
+    """领域本体生效档位与审核演化状态枚举（含存量过渡值 CANDIDATE/APPROVED）。"""
 
+    ADVISORY = "ADVISORY"
+    ENFORCED = "ENFORCED"
     CANDIDATE = "CANDIDATE"
     APPROVED = "APPROVED"
     REJECTED = "REJECTED"
     SUPERSEDED = "SUPERSEDED"
+
+
+class OntologyVerifyVerdict(StrEnum):
+    """确定性业务流程与本体规则校验裁决结果枚举。"""
+
+    VERIFIED = "VERIFIED"
+    BLOCKED = "BLOCKED"
+    NEEDS_INPUT = "NEEDS_INPUT"
+    REQUIRES_APPROVAL = "REQUIRES_APPROVAL"
 
 
 __all__ = [
@@ -296,6 +307,7 @@ __all__ = [
     "IngestStage",
     "LineageRelType",
     "OntologyReviewStatus",
+    "OntologyVerifyVerdict",
     "OutboxEventType",
     "OutboxTargetStatus",
     "QoSPriority",

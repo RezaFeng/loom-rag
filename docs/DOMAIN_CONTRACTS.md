@@ -15,7 +15,7 @@
 | 现存位置 | 当前实现行为 | 与目标架构的差距 | 目标拆分归属与计划 PR |
 | --- | --- | --- | --- |
 | [release_service.py](../app/services/release_service.py)（1,256 行） | 混杂不可变方案编译、知识库列表/创建、目录树读写、接入凭证生成/吊销、QoS 配额策略与监控总览；目录树与凭证以 JSON 写入 RustFS `kb-docpack` 桶的 `console/...` 路径，凭证吊销未接入 [deps.py](../app/api/deps.py) | 可变业务数据落对象存储而非 PostgreSQL；目录无 `revision` 并发冲突检测；凭证吊销不阻断实际请求；QoS 策略修改仅作用于单进程内存 | `releases` 仅保留方案与绑定；知识库与目录迁至 `catalog`；凭证迁至 `access` 并接入统一鉴权；配额与监控迁至 `operations`（PR 03 / PR 12） |
-| [document_service.py](../app/services/document_service.py)（3,867 行） | 混杂预检、原件写盘、入库受理、API 进程内同步执行（`wait_timeout_ms > 0` 时以 `worker_id="api-inline"` 调用 `execute_claimed_ingest_run`）、构建落盘、文档生命周期、墓碑级联、标签写入、DOM/切块/原件/页预览读取与孤儿对象清理 | API 请求内直接执行重解析与切块写入，超时回滚并重置状态；未将受理、Worker 认领、构建发布、文档生命周期与证据读取拆解为单一职责用例 | 拆分为 `ingestion`（受理/任务）、`publication`（构建/发布）、`documents`（源版本/生命周期/墓碑）、`evidence`（受控读取）、`vocabulary`（标签池）（PR 04–PR 08） |
+| [document_service.py](../app/services/document_service.py)（3,867 行） | 混杂预检、原件写盘、入库受理、API 进程内同步执行（`wait_timeout_ms > 0` 时以 `worker_id="api-inline"` 调用 `execute_claimed_ingest_run`）、构建落盘、文档生命周期、替代血缘级联、标签写入、DOM/切块/原件/页预览读取与孤儿对象清理 | API 请求内直接执行重解析与切块写入，超时回滚并重置状态；未将受理、Worker 认领、构建发布、文档生命周期与证据读取拆解为单一职责用例 | 拆分为 `ingestion`（受理/任务）、`publication`（构建/发布）、`documents`（源版本/生命周期/替代血缘）、`evidence`（受控读取）、`vocabulary`（语义与可执行本体）（PR 04–PR 08） |
 | [ingest_tasks.py](../app/tasks/ingest_tasks.py)、[fencing_service.py](../app/services/fencing_service.py)、[outbox_service.py](../app/services/outbox_service.py) | 围栏代数 `processing_epoch`、心跳 `heartbeat_time`、崩溃计数 `crash_count` 耦合在 `kb_documents` 主表；`ack_outbox_target` 在发件箱确认时隐式提升 `active_version` / `active_build_uid`；无 Redis 时在 API 进程内派生 `asyncio.Task` 本地执行 | 无法区分多代际回填与常规升版的独立尝试租约；发件箱承担了本属 `publication` 事务的蓝绿发布指针切换职责；单机内联后台协程与独立 Worker 语义混杂 | 认领/续租/重排/取消/隔离归 `ingestion`；索引核验与原子发布归 `publication`；发件箱仅负责投递状态推进（PR 02 / PR 04 / PR 06 / PR 07） |
 | [retrieval_service.py](../app/services/retrieval_service.py)、[mcp_service.py](../app/services/mcp_service.py)、[table_service.py](../app/services/table_service.py)、[document_service.py](../app/services/document_service.py) | 三处各自实现 `_is_doc_visible`、`_is_document_accessible` 与 SQL 内联可见性过滤条件；实测发现 [get_document_raw_file](../app/services/document_service.py#L2288)、[get_document_page_preview](../app/services/document_service.py#L2716)、[list_document_chunks](../app/services/document_service.py#L2541)、`/v1/retrieve` 与 MCP `kb_read` 已阻断 `DELETED` 文档，但 [get_document_dom](../app/services/document_service.py#L2338) 与 [read_document_docpack](../app/services/document_service.py#L2376) 漏检 `lifecycle_status == DELETED` | 跨 REST、MCP、Dify、原件、预览、DOM 与 DocPack 存在可见性判定漂移；未按代际生效构建指针统一核验 | 全部收敛到 `evidence` 共享受控读取用例并补齐 `/dom` 与 `/docpack` 的删除态 `404` 拦截，各协议适配层仅做入参解析与出参裁剪（PR 08） |
 
@@ -28,9 +28,9 @@
   4. `0004_drop_chat_tables.py`：随内置智能问答迁出至上游 Loom，正式删除 `kb_chat_turns` 与 `kb_chat_sessions`。
 - **存量环境核查与保留决策**：
   - 本地开发库 `loom_rag.db` 经只读核实：已处于 `0004 (head)`（共 16 张表：`alembic_version` + 15 张核心 `kb_*` 表，0 张聊天表），库内保留 1 份生效文档（`v1`、`287` 条切块、`5` 张结构化表、`86` 个标准标签、`6` 条引用、`1` 条 `SUCCEEDED` 入库记录、`1` 条 Outbox、`1` 条发布与绑定记录），且 `.loom_storage/kb-raw/` 与 `.loom_storage/kb-docpack/` 中的原件与归档包与数据库记录一致（`0` 条孤儿任务）。
-  - **重要迁移属性与回滚边界说明**：`0004_drop_chat_tables.py` 对 `kb_chat_turns` 与 `kb_chat_sessions` 为**破坏性删除迁移**——其 `upgrade()` 永久清空并删除两张聊天表，`downgrade()` 仅能重建两张空表且**未重建 `0002` 创建的 6 个二级索引**（`idx_kb_chat_sessions_scope`、`idx_kb_chat_sessions_updated`、`idx_kb_chat_turns_session_idx`、`idx_kb_chat_turns_scope`、`idx_kb_chat_turns_trace`、`idx_kb_chat_turns_created`）。因此，在 `0004 -> 0003` 回滚后**不支持继续链式 `downgrade` 至 `0001`**（`0002.downgrade()` 会尝试删除上述索引而失败）；如需回退到 `0003` 以前版本，必须使用数据库备份快照恢复或手工补建索引。同时，全部 15 张核心 `kb_*` 知识库表与数据在 `0003 -> 0004 -> 0003 -> 0004` 升降级过程中保持完整无损。对于仍停留在 `0002` 或 `0003` 且需要归档历史对话的环境，升级至 `0004` 前必须先行导出 `kb_chat_sessions` 与 `kb_chat_turns`。
+  - **重要迁移属性与回滚边界说明**：`0004_drop_chat_tables.py` 对 `kb_chat_turns` 与 `kb_chat_sessions` 为**破坏性删除迁移**——其 `upgrade()` 永久清空并删除两张聊天表，`downgrade()` 仅能重建两张空表且**未重建 `0002` 创建的 6 个二级索引**（`idx_kb_chat_sessions_session_uid`、`idx_kb_chat_sessions_tenant_archived_updated`、`idx_kb_chat_turns_turn_uid`、`idx_kb_chat_turns_session_uid`、`idx_kb_chat_turns_session_turn_index`、`idx_kb_chat_turns_tenant_session`）。因此，在 `0004 -> 0003` 回滚后**不支持继续链式 `downgrade` 至 `0001`**（`0002.downgrade()` 会尝试删除上述索引而失败）；如需回退到 `0003` 以前版本，必须使用数据库备份快照恢复或手工补建索引。同时，全部 15 张核心 `kb_*` 知识库表与数据在 `0003 -> 0004 -> 0003 -> 0004` 升降级过程中保持完整无损。对于仍停留在 `0002` 或 `0003` 且需要归档历史对话的环境，升级至 `0004` 前必须先行导出 `kb_chat_sessions` 与 `kb_chat_turns`。
   - 依据 [AGENTS.md](../AGENTS.md)“保护存量数据和已发布迁移历史”，**锁定保留 `0001 -> 0002 -> 0003 -> 0004` 已有迁移历史不篡改**。
-  - 后续 PR 03 通过增量迁移 `0005+` 新增 `kb_credentials`、`kb_audit_logs`、`kb_catalogs`、`kb_directories`、`kb_doc_versions`、`kb_ingest_submissions`、`kb_active_pointers`、`kb_qos_policies`，并在隔离 **PostgreSQL 16** 中实测验证空库升级、已有 revision 升级、布尔列默认值（`server_default` 兼容性）、`alembic check` 与回退/恢复路径（本机未安装 PostgreSQL，PR 01 阶段仅在 SQLite 完成状态化升降级与 `alembic check` 验证）。
+  - 后续 PR 03 通过增量迁移 `0005+` 新增 `kb_credentials`、`kb_audit_logs`、`kb_catalogs`、`kb_directories`、`kb_doc_versions`、`kb_ingest_submissions`、`kb_active_pointers`、`kb_qos_policies` 以及模块化可执行本体表（`kb_ontology_modules`、`kb_ontology_links`、`kb_ontology_processes`、`kb_ontology_rules`、`kb_ontology_audits`、`kb_ontology_golden_cases`），同时干净退场 3 张旧表（`kb_pending_lineage_tombstones` 并入 `kb_doc_references` 文档替代与修订血缘、`kb_canonical_tags` 收归 `kb_concepts`、`kb_assertions` 升级替换为 `kb_ontology_processes` 与 `kb_ontology_rules`），并在隔离 **PostgreSQL 16** 中实测验证空库升级、已有 revision 升级、布尔列默认值（`server_default` 兼容性）、`alembic check` 与回退/恢复路径（本机未安装 PostgreSQL，PR 01 阶段仅在 SQLite 完成状态化升降级与 `alembic check` 验证）。
 
 - **部署环境、外部调用方与迁移恢复分级盘点（已核实 / 仓库可见 / 仓库外待核实）**：
 
@@ -68,11 +68,11 @@
 | **`access`** 接入与授权 | 无（现存于 RustFS JSON） | `kb_credentials`、`kb_audit_logs` | 凭证签发与吊销、上游主体映射、授权库交集求值、管理与状态转换审计落库 | 解析调用主体、校验目标库集合与历史模式权限、追加审计记录 |
 | **`catalog`** 知识库目录 | 无（现存于 RustFS JSON） | `kb_catalogs`、`kb_directories` | 知识库元数据管理、目录树 `revision` CAS 编辑（防环）、目录默认标签与文档归属 | 查询授权知识库清单、目录树与受理时刻目录快照 |
 | **`releases`** 方案与绑定 | `kb_releases`、`kb_bindings` | 无 | 静态编译登记不可变 `KbRelease`、弃用旧方案、按 `revision` CAS 切换绑定与 `active_generation` | 获取当前生效绑定与执行计划、隔离预览变更影响与重建范围 |
-| **`documents`** 文档与版本 | `kb_documents`、`kb_doc_references`、`kb_pending_lineage_tombstones` | `kb_doc_versions` | 分配 `doc_uid` 与不可变 `doc_version`、维护 `client_doc_id` 唯一性、控制文档业务生命周期、登记/解除墓碑与 `AMENDS` 级联废止 | 登记源版本、核验生命周期与墓碑、执行删除或废止、解析可见文档权威记录 |
+| **`documents`** 文档与版本 | `kb_documents`、`kb_doc_references`、`kb_pending_lineage_tombstones`（PR 03 并入 `kb_doc_references` 后退场） | `kb_doc_versions` | 分配 `doc_uid` 与不可变 `doc_version`、维护 `client_doc_id` 唯一性、控制文档业务生命周期、登记/撤销文档替代与 `AMENDS` 局部修订血缘及级联废止 | 登记源版本、核验生命周期与替代废止血缘、执行删除或废止、解析可见文档权威记录 |
 | **`ingestion`** 入库任务 | `kb_ingest_runs` | `kb_ingest_submissions` | 提交幂等键校验、创建/认领/续租/更新阶段与检查点、临时故障转 `RETRY_WAIT`、连续 4 次崩溃转 `POISONED`、失败/取消/新目标取代 | 受理提交、Worker 认领与续租、任务进度查询、过期租约对账恢复 |
 | **`publication`** 构建与发布 | `kb_doc_builds`、`kb_doc_trees`、`kb_doc_chunks`、`kb_tables_meta`、`kb_outbox_events` | `kb_active_pointers` | 登记构建清单与按 `build_uid` 隔离的派生产物、逐项核验目标索引可见性、同事务原子发布切换生效指针与退役旧构建、回收废弃资产、推进发件箱投递状态 | 准备与核验构建、原子发布、按 `(scope, doc_uid, generation)` 解析生效构建、孤儿产物清理 |
 | **`evidence`** 检索与证据 | **无（纯只读查询与编排域）** | **无** | **严禁写入业务状态表**；仅消费已发布的只读索引与 PG 权威快照 | 统一受控混合召回、PG 门控与修订置顶、文档目录/精读/原件/页图/DocPack 读取、Parquet+DuckDB 只读表查询 |
-| **`vocabulary`** 词库与语义 | `kb_canonical_tags`、`kb_concepts`、`kb_entities`、`kb_assertions` | 无 | 标准标签池与 `Spec-Diff Veto` 归并、语料自举词典与同义词、本体概念/实体维护、双时态断言审核状态转换 | 返回生效词典与同义词快照、标签池、已审核生效本体规则与适用性评估 |
+| **`vocabulary`** 语义与可执行本体 | `kb_canonical_tags`（PR 03 收归 `kb_concepts`）、`kb_concepts`、`kb_entities`、`kb_assertions`（PR 03 升级替换） | `kb_ontology_modules`、`kb_ontology_links`、`kb_ontology_processes`、`kb_ontology_rules`、`kb_ontology_audits`、`kb_ontology_golden_cases` | 按业务模块分片的轻量可执行本体（术语/实体锚定、受控关系连接键、支持会签与子流程的 `Process`、安全 AST `Rule`）、过 `QualityGate` 默认 `ADVISORY` 自动上线、审计异议自动拟补丁与 Golden 回归门禁后升 `ENFORCED`、源文档换版差异继承与降级复核 | 按授权库交集加载局部本体子图、向 `kb_search` 下发已认证术语与流程契约卡、校验 `kb_query_table` 口径与连接键、纯代码执行 `kb_verify_process` 确定性流程校验 |
 | **`operations`** 运行治理 | 无（现存于进程内存） | `kb_qos_policies` | 持久化跨进程生效的 QoS 配额/分时段限流/暂停批量策略版本；通过调用 `ingestion`/`publication` 公开命令触发受审计重试或死信重放 | 输出生效 QoS 策略、视觉/模型引擎健康态、队列与发件箱积压视图 |
 
 > **评审核心问题自检**：
@@ -115,10 +115,10 @@
 | **REST 入库与任务** | `POST /v1/documents`、`POST /v1/documents/upload`、`GET /v1/runs/{run_uid}`、`POST /v1/runs/{run_uid}/cancel` | 同步预检 `< 15ms` 拦截加密/坏包/无视觉纯扫描（`422`）及超 `100 MiB`（`413`）；`wait_timeout_ms=0`（控制台默认）直接返回 `202` + `run_uid`；短等待仅观察已提交 run，超时返回 `202` | 统一字段名为 `doc_uid` / `run_uid` / `release_code`；目标架构受理态 `build_uid` 可为 `null`（认领后填充），过渡期兼容现存非空字段；文档详情同时返回 `lifecycle_status`、`active_version`、`active_build_uid`、`latest_run` 与派生兼容字段 `ingest_status` |
 | **REST 检索与事件** | `POST /v1/retrieve`、`GET /v1/documents/{doc_uid}/(dom\|chunks\|raw\|docpack\|pages/{page_no}/preview)`、`GET /v1/events?after_seq=...` | 强制租户与授权库交集门控；`debug_trace` 仅管理/诊断模式返回；事件游标单调递增 | 读模型显式区分“最近任务状态”与“当前生效版本”；旧版文档失败后 `active_version` 保持旧版可读 |
 | **Dify 外部知识库** | `POST /v1/dify/retrieval` | 将 `knowledge_id` 映射到服务端授权范围并求交，越权返回 `403`（`40301`），响应严格保持 `{ "records": [...] }` | 协议外部结构保持 100% 兼容，内部召回与可见性门控在 PR 08 收口到 `evidence` |
-| **MCP Streamable HTTP** | `POST /mcp` 与 `POST /v1/mcp`（JSON-RPC 2.0，无状态） | **4 个正交防爆文档工具**：`kb_search`（`top_k <= 10`、`<= 3500 tokens`、含 `facets` 与 `AMENDS` 置顶）、`kb_inspect_doc`（`<= 2000 tokens` 内联全文快路径）、`kb_read`（`<= 6000 tokens`、HMAC 无状态 `next_cursor` 与版本变更检测）、`kb_query_table`（`limit <= 50` + 全量 `summary_stats`）；**+ 1 个授权库发现工具**：`kb_list_kbs`（仅返回当前连接已授权知识库摘要，非翻页文档列表）；**永久禁止 `kb_list_docs`** | 修订旧文档仅写 4 工具的差异，将 `kb_list_kbs` 纳入权威协议基线并通过自动化单测锁定工具清单；兼容入参别名 `doc_id -> doc_uid`、`table_id -> table_uid` |
-| **内置控制台** | `/console/`（单工作空间、100% 离线） | 保留总览入口（首页）与五大核心业务模块：**知识库管理**、**检索测试（召回诊断与方案对比）**、**词库与标签（含领域本体）**、**开放接入（MCP 5 工具调测与 REST/Dify 配置）**、**系统监控** | 内置智能问答（`02.02` 及 `kb_chat_*` 表）已下线迁至上游 Loom；控制台实时模式直接反映后端真实状态与失败原因，示例数据仅用于显式离线演示模式 |
+| **MCP Streamable HTTP** | `POST /mcp` 与 `POST /v1/mcp`（JSON-RPC 2.0，无状态） | **现行 5 工具**（4 个正交防爆文档工具：`kb_search`、`kb_inspect_doc`、`kb_read`、`kb_query_table` + 1 个授权库发现工具 `kb_list_kbs`）**+ PR 11 目标第 6 工具 `kb_verify_process`**（面向 Loom 的纯代码确定性流程与规则校验工具，配对 REST `POST /v1/ontology/verify`，返回 `VERIFIED`/`BLOCKED`/`NEEDS_INPUT`/`REQUIRES_APPROVAL` + `explain` + `audit_id`）；**永久禁止 `kb_list_docs`** | 现行注册锁定 5 工具并通过自动化单测校验；PR 11 扩展至 6 工具封顶，并由 `kb_search` 自动下发 `certified_terms` 与 `matched_processes` 契约卡；兼容入参别名 `doc_id -> doc_uid`、`table_id -> table_uid` |
+| **内置控制台** | `/console/`（单工作空间、100% 离线） | 保留总览入口（首页）与五大核心业务模块：**知识库管理**、**检索测试（召回诊断与方案对比）**、**词库与标签（含可执行本体与审计纠偏）**、**开放接入（MCP 工具调测与 REST/Dify 配置）**、**系统监控** | 内置智能问答（`02.02` 及 `kb_chat_*` 表）已下线迁至上游 Loom；控制台实时模式直接反映后端真实状态与失败原因，示例数据仅用于显式离线演示模式 |
 
-完整 15 场景请求与响应 JSON 样例（含 202 异步受理、200 短等待完成、同键幂等重放、409/40930 幂等冲突、413/41301 超限、422/42201 无视觉纯扫描、200 任务轮询、200 旧生效+新失败文档详情、200 取消、409/40921 已终态取消冲突、REST 检索引用对齐、MCP `kb_search`/`kb_read`、Dify `records`、403/40301 越权与 404/40401 删除读拒）固化于 [protocol_examples.json](../tests/fixtures/pr01_baseline/protocol_examples.json) 并受自动化 Pydantic 契约测试守护。
+完整 16 场景请求与响应 JSON 样例（含 202 异步受理、200 短等待完成、同键幂等重放、409/40930 幂等冲突、413/41301 超限、422/42201 无视觉纯扫描、200 任务轮询、200 旧生效+新失败文档详情、200 取消、409/40921 已终态取消冲突、REST 检索引用对齐、MCP `kb_search`/`kb_read`、Dify `records`、403/40301 越权、404/40401 删除读拒及 PR 11 目标场景 `kb_search` 下发流程契约卡 + `kb_verify_process` 确定性校验）固化于 [protocol_examples.json](../tests/fixtures/pr01_baseline/protocol_examples.json) 并受自动化 Pydantic 契约测试守护。
 
 #### 调用方契约变更与过渡期迁移矩阵
 
@@ -144,7 +144,7 @@ stateDiagram-v2
     [*] --> DRAFT
     DRAFT --> PENDING_EFFECTIVE: "首次发布(未来生效)"
     DRAFT --> ACTIVE: "首次发布(立即生效)"
-    DRAFT --> ABOLISHED: "命中待决墓碑(防复活)"
+    DRAFT --> ABOLISHED: "命中已生效替代废止血缘(防旧版复活)"
     DRAFT --> DELETED: "删除"
     PENDING_EFFECTIVE --> ACTIVE: "到期激活复核通过"
     PENDING_EFFECTIVE --> ABOLISHED: "生效前被新标准替代"
@@ -209,9 +209,12 @@ stateDiagram-v2
 - `PENDING -> IN_FLIGHT -> DELIVERED`（终态）；失败转 `RETRY_WAIT -> IN_FLIGHT`；永久错误或超限转 `DEAD`。
 - **三级转换权限模型（`TransitionPermission`）**：状态机评估严格区分 `ALLOWED`（常规转换）、`REQUIRES_AUDITED_COMMAND`（受审计特殊重开）与 `FORBIDDEN`（禁止）。默认 `is_valid_state_transition("outbox_target", "DEAD", "PENDING")` 返回 `False`；仅在显式经由受审计运维命令 `replay_dead_outbox_target`（`requires_audit=True`、携带管理员授权与审计理由）时以 `allow_audited=True` 放行 `DEAD -> PENDING`。
 
-#### 6. 本体候选审核状态机（`ontology_review`，归属 `vocabulary`）
+#### 6. 可执行本体生效档位与演化状态机（`ontology_review`，归属 `vocabulary`）
 
-- `CANDIDATE -> APPROVED | REJECTED`；`APPROVED -> SUPERSEDED`（变更双时态区间并追加新版本）。仅 `APPROVED` 且命中双时态窗口的记录进入检索计划。
+- 初始态 `ADVISORY`（自动抽取通过 `QualityGate` 后默认上线跑影子审计，产出 `advisory_warnings` 与 `audit_id` 但绝不硬阻断）；
+- `ADVISORY -> ENFORCED`（经管理员认证、受控 YAML 导入或审计补丁 100% 跑通历史 Golden 回归用例后升为强制硬拦截态）；
+- `ENFORCED -> ADVISORY`（源文档换版导致绑定条款或表列发生实质变更时自动降级待复核，未改动条款自动继承 `ENFORCED`）；
+- `ADVISORY | ENFORCED -> REJECTED | SUPERSEDED`（`REJECTED` 记负例指纹抑制重复误抽，`SUPERSEDED` 为被新版本替代或源文档删除/废止连带停用；二者均为终态不可回退）。详见 [ONTOLOGY.md](ONTOLOGY.md)。
 
 ### 4.2 十二条核心命令转换矩阵与故障恢复
 
@@ -227,9 +230,9 @@ stateDiagram-v2
 | `reclaim_expired_attempt` | `ingestion`（`publication`） | 严格四条件 AND：`RUNNING`、`epoch` 匹配、`build_uid` 匹配且**已核实租约过期**（`lease_verified_expired`） | 废弃过期未发布构建（`STAGING`/`INDEXING`/`VERIFIED`）、递增崩溃计数一次并清除租约、前 3 次转 `RETRY_WAIT`、第 4 次从 `RUNNING` 直接转 `POISONED`、审计 | 仅在全部 4 条件成立的唯一组合（1/16）回收一次；其余 15/16 组合一律拒绝并保持状态/计数/当前构建不变；重复回收幂等无副作用；废弃后迟到发布被拒且原生效指针保留 |
 | `enqueue_due_retry` | `ingestion`（`publication`） | `RETRY_WAIT`、退避时间已到期、目标文档未删/未取代 | CAS 从 `RETRY_WAIT` 转 `QUEUED`、经 `publication` 补写派发 Outbox、审计 | 重复扫描幂等无副作用；新目标已取代或文档已删除时停止重入队 |
 | `verify_build_index` | `publication`（`ingestion`） | `owner` 匹配、构建仍属当前有效 `epoch` 且**租约未过期**、各目标索引逐项成功且刷新可查、清单块数与维度一致 | 构建由 `STAGING -> INDEXING -> VERIFIED` CAS 推进 | 部分失败保留待重试块清单；核验等待期间显式续租，超时或失联由 `reclaim_expired_attempt` 废弃未发布构建 |
-| `publish_verified_build` | `publication`（`documents`、`ingestion`、`releases`） | 锁绑定/指针/run，二次校验版本、代际、`epoch`、期望构建、租约、未取消、未删与墓碑 | 切代际生效构建指针为 `PUBLISHED`、旧构建 `RETIRED`、更新生命周期与关系边、run 转 `SUCCEEDED` + `outcome`、写清理与 Webhook Outbox、审计 | 失败则事务回滚、旧版继续服务；重复事件幂等返回原结果；过期/已取消/已删文档的事件被拒绝且废弃构建 |
+| `publish_verified_build` | `publication`（`documents`、`ingestion`、`releases`） | 锁绑定/指针/run，二次校验版本、代际、`epoch`、期望构建、租约、未取消、未删与替代废止血缘 | 切代际生效构建指针为 `PUBLISHED`、旧构建 `RETIRED`、更新生命周期与关系边、run 转 `SUCCEEDED` + `outcome`、写清理与 Webhook Outbox、审计 | 失败则事务回滚、旧版继续服务；重复事件幂等返回原结果；过期/已取消/已删文档的事件被拒绝且废弃构建 |
 | `cancel_or_supersede_run` | `ingestion`（`publication`） | run 处于非终态且精确匹配 `run_uid` | run 转 `CANCELLED` 或 `SUPERSEDED`、失效租约并丢弃未发布构建、审计 | 与发布并发时仅单方事务胜出；已提交 `SUCCEEDED` 不可被迟到取消改写（返回 `409/40921`） |
-| `delete_or_abolish_document` | `documents`（`access`、`publication`） | 管理权限与期望文档 revision 匹配（`requires_audit=True`） | PG 内立即置 `DELETED`/`ABOLISHED` 或落墓碑、级联 `AMENDS` 为 `SUPERSEDED_CASCADE`、写异步清理 Outbox、审计 | PG 提交即刻撤销读可见性（新检索与精读零命中）；索引与对象按保留窗口异步回收 |
+| `delete_or_abolish_document` | `documents`（`access`、`publication`、`vocabulary`） | 管理权限与期望文档 revision 匹配（`requires_audit=True`） | PG 内立即置 `DELETED`/`ABOLISHED` 并登记替代血缘、级联 `AMENDS` 为 `SUPERSEDED_CASCADE`、同事务停用依赖失效文档的本体规则、写异步清理 Outbox、审计 | PG 提交即刻撤销读可见性（新检索与精读零命中）；索引与对象按保留窗口异步回收 |
 | `replay_dead_outbox_target` | `operations`（`access`、`publication`） | 管理员授权、目标处于 `DEAD`、提供审计理由与重放幂等键（`requires_audit=True`） | CAS 将 `outbox_target` 从 `DEAD` 重开为 `PENDING`、重置退避窗口并记入审计日志 | 唯一合法触发 `DEAD -> PENDING` 的受审计命令；重复重放按幂等键短路 |
 
 ---
@@ -281,5 +284,5 @@ flowchart TD
 | **样本 1（Markdown，库 A）** | `client_doc_id = "std-iso-27001"`，标题《ISO/IEC 27001-2022 信息安全管理体系要求》；`v1` 条款 `8.2` 约定“每十二个月执行一次全面风险评估”并显式引用 `GB/T 35273-2020 第5.4条`；`v2` 换版修订为“每六个月执行一次全面风险评估，并在重大架构变更后三十日内完成复核” |
 | **样本 2（原生中文 PDF，库 A）** | `client_doc_id = "std-gbt-35273"`，标题《GB/T 35273-2020 个人信息安全规范》（固化静态文件 [native_chinese.pdf](../tests/fixtures/pr01_baseline/native_chinese.pdf)，含完整 `Type0 / UniGB-UCS2-H / CIDFontType0 / ToUnicode` CMap，经 `pikepdf` 与 `pypdfium2` 独立验证精确提取中文、全部字符坐标严格落在 A4 可见页框 `[0, 0, 595, 842]` 内且目标短语逐字渲染非空白像素）；第 1 页含 `第1章 范围 / 1.1`；第 2 页含 `第5章 个人信息收集 / 5.4 征得授权同意的例外`；另配右侧排版越界反例样本、损坏 `/ToUnicode` 诊断样本与纯扫描 PDF 样本（无视觉服务返回 `422 / 42201`） |
 | **样本 3（隔离 Markdown，库 B）** | `client_doc_id = "std-bravo-internal"`，标题《ISO/IEC 27001-2022 专项合规评估内部细则》（[sample_bravo_internal.md](../tests/fixtures/pr01_baseline/sample_bravo_internal.md)），含与库 A 重叠关键词“信息安全风险评估”及专属哨兵句，用于真实验证双库检索与 MCP 发现隔离 |
-| **协议样例集** | [protocol_examples.json](../tests/fixtures/pr01_baseline/protocol_examples.json) 覆盖全部 15 个 REST / MCP / Dify / 取消 / 幂等冲突 / 越权 / 删除场景的完整请求与响应样例 |
+| **协议样例集** | [protocol_examples.json](../tests/fixtures/pr01_baseline/protocol_examples.json) 覆盖全部 16 个 REST / MCP / Dify / 取消 / 幂等冲突 / 越权 / 删除及 PR 11 可执行本体校验场景的完整请求与响应样例 |
 | **必验回归闭环** | ① 向 `kb-alpha` 上传 Markdown v1 与 `native_chinese.pdf`、向 `kb-bravo` 上传隔离样本；② 验证仅授权 `kb-alpha` 时 `kb_list_kbs` 不返回 `kb-bravo`、REST `/v1/retrieve` 与 MCP `kb_search` 零命中 `kb-bravo` 哨兵句，且按 `ref_id` 精确对齐 `evidences` 与 `_meta.citations`（Markdown `8.2` + PDF 第 1/2 页）；③ 扩展授权至 `kb-alpha,kb-bravo` 后可检索库 B，而越权访问返回 `403/40301`；④ 纯扫描 PDF 在无视觉配置时返回 `422/42201`；⑤ Markdown v2 换版后命中新条款且不混入 v1；⑥ 删除后 `lifecycle_status = DELETED`，检索命中清零、`/raw` 与 `/pages/1/preview` 返回 `404`、`/chunks` 返回 `total = 0`、MCP `kb_read` 返回错误（`/dom` 与 `/docpack` 漏检项已登记于 §1.1，随 PR 08 收口 `evidence` 统一拦截） |

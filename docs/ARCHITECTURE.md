@@ -142,11 +142,11 @@ flowchart TD
 - **动态复用防碎片**：按 `(tenant_id, kb_id)` 隔离标准标签池；每次打标前拉取池内 **Top-15 高频锚点 + Top-25 向量近邻已有标签**注入 Prompt 强制优先复用，并顺带抽取文内显式简称（`inline_aliases`，如“以下简称‘主变’”）。
 - **后台异步同义归并 + 硬核护栏 `Spec-Diff Veto`**：后台合并高余弦相似度候选标签前，前置确定性规格/反义词否决器——**凡数字、单位（`110kV` vs `220kV`）、`#1/#2` 编号、相别或正反修饰词（高/低、内/外、主/备）不一致，100% 硬件否决合并**；合法同义归并后，查询侧 `TERMS` 扩展 0ms 生效，夜间静默刷 Payload。
 
-### 5.3 语料自举（Corpus Bootstrapping）与 IK 热更新排雷
-- **词表从客户语料中自动长出**：定期从已入库 DOM 的四个高纯度源（文内 `以下简称 / 术语和定义章` 零 LLM 98%+ 准度同义词提取、H1–H4 标题与表头、标准标签池、正文 `DF+PMI+左右邻字熵`）自动挖掘候选专业词典与同义词（亦支持租户 API 导入既有标准词表）。
-- **两道关键排雷**：
-  1. **防多租户串味**：分词词典通过 FastAPI HTTP `ETag` 端点供 OpenSearch `analysis-ik` `remote_ext_dict` 每 60s 零重启热拉（安全合集，限长封顶）；**同义词严禁放进 OpenSearch 全局 Analyzer**，100% 收归 Haystack 检索编排层按 `(tenant_id, kb_id)` 内存隔离做带衰减权重的 Query-Time 扩展。
-  2. **防热更新分词后老文档搜不到**：记录自举词的 `promoted_at` 与历史碎词切分 `legacy_subtokens`，查询侧自动生成 `dis_max(整词^2.0 OR 历史碎词邻近短语^1.6)` 双轨兜底，夜间仅对命中碎词的极少数存量文档局部刷盘，免 50TB 全量 Reindex。
+### 5.3 受控术语查询期对齐与轻量可执行本体构建（替代 IK 分词器热更）
+- **废除高噪声无监督造词与底层分词器热更**：不再使用 `DF+PMI+左右邻字熵` 自动挖词并通过 `remote_ext_dict` 动态改写 OpenSearch `analysis-ik` 分词器（避免多租户串味及索引/查询分词漂移带来的 `legacy_subtokens` 补丁债务）。
+- **受控术语与可执行本体双轨协同**（详见 [ONTOLOGY.md](ONTOLOGY.md)）：
+  1. 专业名词与同义缩写统一收归按 `(tenant_id, kb_id)` 隔离（支持显式只读继承同租户公共基础库）的 `kb_concepts` 术语与实体锚定表，仅在**查询期（Query-Time）**做带授权门控的同义词扩展、释义注入及 `kb_query_table` 字段口径校验；
+  2. 主入库链路先完成解析并秒级发布 `ACTIVE`，随后由后台 **P2 低优异步队列**基于章节与表格结构特征按需抽取术语、对象关系、流程节点与候选规则，过 `OntologyQualityGate` 后以 `ADVISORY` 影子审计态自动上线，并通过运行期审计纠偏与 Golden 回归门禁渐进演化为 `ENFORCED`。
 
 ---
 
@@ -364,7 +364,7 @@ CREATE INDEX idx_outbox_pending ON kb_outbox_events (seq_id) WHERE done_mask < 3
 
 ### 6.4 跨库一致性与新旧版本生命周期闭环
 1. **幂等标识**。按 `build_uid` 与块序号生成确定性 `chunk_uid`。本章 DDL 和映射为基础示例，正式表所有权、六类状态机及构建/发布/绑定/目标掩码契约以[领域边界与契约基线](DOMAIN_CONTRACTS.md)与 [Pipeline 第 6 节](PIPELINES.md) 为准。
-2. **蓝绿热切换 + 乱序防复活**：新版解析写入 `doc_version = v2` 至检索引擎后，在 PG 同事务切 `active_version = v2` 并落 Outbox 清理 `v1`；当新标准声明替代旧标准时，同时把旧标准写入 `kb_pending_lineage_tombstones`（保留 `.1/.2` 分册号、豁免“征求意见稿”），后续乱序补传的历史旧版入库前先查墓碑表，命中直接标为 `ABOLISHED`；宿主规程被替代时事务内**级联废止附属 `AMENDS` 修改单（`SUPERSEDED_CASCADE`）**。
+2. **蓝绿热切换 + 乱序替代防复活**：新版解析写入 `doc_version = v2` 至检索引擎后，在 PG 同事务切 `active_version = v2` 并落 Outbox 清理 `v1`；当新标准声明替代旧标准时，在统一文档血缘表 `kb_doc_references` 登记 `SUPERSEDES` 关系（支持目标旧文档未入库时按 `dst_std_key` 延迟匹配、保留 `.1/.2` 分册号并豁免“征求意见稿”；PR 03 增量迁移将存量 `kb_pending_lineage_tombstones` 合并入 `kb_doc_references` 后移除），后续乱序补传的历史旧版入库前先查替代血缘，命中直接标为 `ABOLISHED`；宿主规程被替代时事务内**级联废止附属 `AMENDS` 修改单（`SUPERSEDED_CASCADE`）**并同步停用关联的旧本体规则。
 3. **读侧门控**。PG 批量核验授权范围、有效期、版本和生效构建。返回前复核新增引用与修订单。
 
 ---
@@ -434,17 +434,18 @@ app.services.retrieval.recall 统一下推授权租户、库与状态，历史�
   - 批量同步基于 `(tenant_id, kb_id, client_doc_id) + sha256` 及提交幂等键防重，通过 `kb_outbox_events` 同时提供 **2s 微批防风暴 Webhook** 与 **`GET /v1/events?after_seq=...` 增量拉取游标**（完美穿透国网单向防火墙隔离区）。
 - **编排态直连检索**：提供标准 `/v1/retrieve` 及开箱即用的 **Dify 外部知识库协议 `/v1/dify/retrieval`**。
 
-### 10.2 无状态 MCP (`Streamable HTTP`) 原生工具契约（4 文档工具 + 1 授权库发现工具）
+### 10.2 无状态 MCP (`Streamable HTTP`) 原生工具契约（现行 5 工具 + PR 11 目标第 6 校验工具）
 
-砍除易引发百万库翻页死循环的 `kb_list_docs`，将引用追溯内化至 `kb_read`，收敛为 **4 个高正交、强防爆核心文档/证据工具 + 1 个有界授权知识库发现工具 `kb_list_kbs`**（全链路由服务端硬卡 Token 天花板 + 双层 Citation 物理隔离，详见[领域边界与契约基线](DOMAIN_CONTRACTS.md)）：
+砍除易引发百万库翻页死循环的 `kb_list_docs`，将引用追溯内化至 `kb_read`，收敛为 **4 个高正交、强防爆核心文档/证据工具 + 1 个有界授权知识库发现工具 `kb_list_kbs` + 1 个面向 Loom 的纯代码确定性流程校验工具 `kb_verify_process`（PR 11 落地，全集封顶 6 工具）**（全链路由服务端硬卡 Token 天花板 + 双层 Citation 物理隔离，详见[领域边界与契约基线](DOMAIN_CONTRACTS.md)与[可执行本体规范](ONTOLOGY.md)）：
 
 | 工具名 | 核心职责 | 关键入参 | 服务端防爆与智能设计 |
 | :--- | :--- | :--- | :--- |
-| **`kb_search`** | 主力混合检索 + 分面透视 | `query`, `kb_ids[]`, `filters` (标签/年份/文号), `top_k` (≤10), `include_abolished` | 硬上限 `<= 3.5k tokens`；自动附带命中文档的**标签分面统计 `facets`**；自动置顶挂接 `AMENDS` 修订补丁警示；文本内仅嵌 `[ref:c1]`，BBox 走 `_meta.citations`。 |
+| **`kb_search`** | 主力混合检索 + 分面透视 + 本体语义下发 | `query`, `kb_ids[]`, `filters` (标签/年份/文号), `top_k` (≤10), `include_abolished` | 硬上限 `<= 3.5k tokens`；自动附带命中文档的**标签分面统计 `facets`**、置顶挂接 `AMENDS` 修订补丁警示，并在 PR 11 自动附带命中的 `certified_terms` 官方释义与 `matched_processes` 流程契约卡；文本内仅嵌 `[ref:c1]`，BBox 走 `_meta.citations`。 |
 | **`kb_inspect_doc`** | 查看文档目录树与表格清单 | `doc_uid`（兼容 `doc_id`）, `part` (分片页码) | **短文档（`total_tokens <= 2000`）单次直接内联返回全文**（省掉多余 Tool Call）；长文档返回折叠目录树 + 内含结构化表清单（`table_uid` + 列名）。 |
 | **`kb_read`** | 按条款/节点/页码精读与引用追踪 | `doc_uid`（兼容 `doc_id`）, `node_id` 或 `page_range`, `cursor` | 硬上限 `<= 6k tokens`（段落/表行安全截断）；自动附带父章前提导言、**强制置顶关联 `AMENDS` 修订通知**、返回文内 `refs_out` 跳转句柄与无状态 HMAC `next_cursor`（含下一节标题剧透、版本变更检测与 `STOP_IF_SUFFICIENT` 止损提示）。 |
-| **`kb_query_table`** | 结构化大表精确筛选与聚合计算 | `table_uid`（兼容 `table_id`）, `filters[]`, `group_by[]`, `aggregations[]`, `order_by`, `limit` (≤50) | Parquet+DuckDB 只读沙箱执行；模糊列名自动纠偏；超 50 行硬截断并**自动附带全量命中行的数值统计摘要 `summary_stats`（count/min/max/avg/sum）**。 |
+| **`kb_query_table`** | 结构化大表精确筛选与聚合计算 | `table_uid`（兼容 `table_id`）, `filters[]`, `group_by[]`, `aggregations[]`, `order_by`, `limit` (≤50) | Parquet+DuckDB 只读沙箱执行；模糊列名自动纠偏并在 PR 11 受本体口径/单位/连接键强校验；超 50 行硬截断并**自动附带全量命中行的数值统计摘要 `summary_stats`（count/min/max/avg/sum）**。 |
 | **`kb_list_kbs`** | 发现当前连接已授权的知识库摘要 | `keyword`（可选名称/标识过滤） | 仅返回当前鉴权主体有权限访问的知识库清单（`kb_id`、名称、文档/切块/表格统计、当前发布编码与默认库标识），用于多库路由，**绝不枚举文档列表**。 |
+| **`kb_verify_process`**（PR 11 目标） | 确定性业务流程与合规规则校验 | `process_code`, `current_stage`, `proposed_action`, `actor_role`, `facts`, `kb_ids[]` | 纯 Python 确定性代码求值（零 LLM、毫秒级）；校验多前置会签条件、跨文档子流程挂接与“细则覆盖总则”规则，返回 `VERIFIED`/`BLOCKED`/`NEEDS_INPUT`/`REQUIRES_APPROVAL` + `explain` + 原文引用 + `audit_id`（`ADVISORY` 规则仅告警不硬拦）。 |
 
 ### 10.3 白盒诊断与测试控制台专用 REST 接口（仅 `KB_ENABLE_CONSOLE=true` 或内网管理鉴权放行）
 - **`POST /v1/retrieve` 扩展参数 `debug_trace: true`**：在响应中附带 `trace.stages[]`，逐算子返回 `stage_name`、`duration_ms`、词法/同义词扩展词、各路原始分与 DBSF 归一化分、QuDAR 动态权重 $(w_{\text{bm25}}, w_{\text{dense}})$、标签 Soft Boost 乘数、`RefWalk` 与 `AMENDS` 补召回列表、Rerank 前后名次位移及 Cholesky DPP 剔除明细。

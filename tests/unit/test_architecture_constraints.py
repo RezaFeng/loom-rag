@@ -251,6 +251,8 @@ PROTECTED_ENTITY_COLUMN_OWNERS: dict[tuple[str, str], frozenset[str]] = {
     ("kb_concepts", "review_status"): frozenset({"vocabulary"}),
     ("kb_assertions", "review_status"): frozenset({"vocabulary"}),
     ("kb_assertions", "system_to"): frozenset({"vocabulary"}),
+    ("kb_ontology_processes", "review_status"): frozenset({"vocabulary"}),
+    ("kb_ontology_rules", "review_status"): frozenset({"vocabulary"}),
     ("kb_doc_references", "ref_status"): frozenset({"documents"}),
 }
 PROTECTED_COLUMN_NAMES: frozenset[str] = frozenset(col for _, col in PROTECTED_ENTITY_COLUMN_OWNERS)
@@ -266,6 +268,12 @@ PLANNED_ORM_MODEL_TO_TABLE: dict[str, str] = {
     "KbDirectory": "kb_directories",
     "KbDocVersion": "kb_doc_versions",
     "KbIngestSubmission": "kb_ingest_submissions",
+    "KbOntologyAudit": "kb_ontology_audits",
+    "KbOntologyGoldenCase": "kb_ontology_golden_cases",
+    "KbOntologyLink": "kb_ontology_links",
+    "KbOntologyModule": "kb_ontology_modules",
+    "KbOntologyProcess": "kb_ontology_processes",
+    "KbOntologyRule": "kb_ontology_rules",
     "KbQosPolicy": "kb_qos_policies",
 }
 ORM_MODEL_TO_TABLE: dict[str, str] = {

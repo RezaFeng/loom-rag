@@ -20,6 +20,7 @@ from app.core.enums import (
     IngestOutcome,
     IngestRunStatus,
     OntologyReviewStatus,
+    OntologyVerifyVerdict,
     OutboxTargetStatus,
     ReleaseStatus,
     TransitionConflictKind,
@@ -173,13 +174,13 @@ DOMAIN_SPECS: dict[DomainName, DomainBoundarySpec] = {
         exclusive_commands=(
             "register_source_version",
             "apply_lifecycle_transition",
-            "register_or_remove_tombstone",
+            "register_or_revoke_lineage_relation",
             "replace_doc_references",
             "delete_or_abolish_document",
         ),
         public_capabilities=(
             "get_document_authority",
-            "evaluate_tombstone_and_lineage",
+            "evaluate_supersession_and_lineage",
             "resolve_visible_versions",
         ),
     ),
@@ -249,24 +250,32 @@ DOMAIN_SPECS: dict[DomainName, DomainBoundarySpec] = {
     ),
     DomainName.VOCABULARY: DomainBoundarySpec(
         domain=DomainName.VOCABULARY,
-        title="词库与语义",
+        title="语义与可执行本体",
         owned_current_tables=(
             "kb_canonical_tags",
             "kb_concepts",
             "kb_entities",
             "kb_assertions",
         ),
-        planned_tables=(),
+        planned_tables=(
+            "kb_ontology_modules",
+            "kb_ontology_links",
+            "kb_ontology_processes",
+            "kb_ontology_rules",
+            "kb_ontology_audits",
+            "kb_ontology_golden_cases",
+        ),
         exclusive_commands=(
-            "upsert_or_merge_canonical_tag",
-            "bootstrap_corpus_lexicon",
-            "upsert_concept_or_entity",
-            "review_ontology_assertion",
+            "bootstrap_ontology_advisory_draft",
+            "govern_ontology_rule_lifecycle",
+            "record_ontology_verification_audit",
+            "submit_ontology_audit_dispute",
         ),
         public_capabilities=(
-            "load_active_lexicon_snapshot",
-            "load_canonical_tag_pool",
-            "load_approved_ontology_rules",
+            "resolve_scoped_ontology_subgraph",
+            "verify_process_and_rules_deterministically",
+            "load_certified_terms_and_matched_processes",
+            "validate_table_query_ontology_contract",
         ),
     ),
     DomainName.OPERATIONS: DomainBoundarySpec(
@@ -293,6 +302,13 @@ PLANNED_TABLE_OWNERSHIP: dict[str, DomainName] = {table_name: spec.domain for sp
 ALL_TABLE_OWNERSHIP: dict[str, DomainName] = {
     **CURRENT_TABLE_OWNERSHIP,
     **PLANNED_TABLE_OWNERSHIP,
+}
+
+# 存量表在 PR03（0005+ 增量迁移）中的退场登记：保留 0001..0004 迁移历史，并在 PR03 干净切换。
+RETIRED_IN_PR03_TABLES: dict[str, str] = {
+    "kb_pending_lineage_tombstones": "PR03",
+    "kb_canonical_tags": "PR03",
+    "kb_assertions": "PR03",
 }
 
 
@@ -328,7 +344,15 @@ CANONICAL_INGEST_RUN_STATES: frozenset[str] = frozenset(
 CANONICAL_BUILD_STATES: frozenset[str] = frozenset(state.value for state in BuildStatus)
 CANONICAL_RELEASE_STATES: frozenset[str] = frozenset(state.value for state in ReleaseStatus)
 CANONICAL_OUTBOX_TARGET_STATES: frozenset[str] = frozenset(state.value for state in OutboxTargetStatus)
-CANONICAL_ONTOLOGY_REVIEW_STATES: frozenset[str] = frozenset(state.value for state in OntologyReviewStatus)
+CANONICAL_ONTOLOGY_REVIEW_STATES: frozenset[str] = frozenset(
+    {
+        OntologyReviewStatus.ADVISORY.value,
+        OntologyReviewStatus.ENFORCED.value,
+        OntologyReviewStatus.REJECTED.value,
+        OntologyReviewStatus.SUPERSEDED.value,
+    },
+)
+CANONICAL_ONTOLOGY_VERIFY_VERDICTS: frozenset[str] = frozenset(verdict.value for verdict in OntologyVerifyVerdict)
 
 STATE_MACHINES: dict[str, StateMachineSpec] = {
     "document_lifecycle": StateMachineSpec(
@@ -497,10 +521,10 @@ STATE_MACHINES: dict[str, StateMachineSpec] = {
     ),
     "ontology_review": StateMachineSpec(
         key="ontology_review",
-        title="本体候选审核状态机",
+        title="可执行本体生效档位与演化状态机",
         owner_domain=DomainName.VOCABULARY,
         states=CANONICAL_ONTOLOGY_REVIEW_STATES,
-        initial_states=frozenset({OntologyReviewStatus.CANDIDATE.value}),
+        initial_states=frozenset({OntologyReviewStatus.ADVISORY.value}),
         terminal_states=frozenset(
             {
                 OntologyReviewStatus.REJECTED.value,
@@ -508,13 +532,20 @@ STATE_MACHINES: dict[str, StateMachineSpec] = {
             },
         ),
         transitions={
-            OntologyReviewStatus.CANDIDATE.value: frozenset(
+            OntologyReviewStatus.ADVISORY.value: frozenset(
                 {
-                    OntologyReviewStatus.APPROVED.value,
+                    OntologyReviewStatus.ENFORCED.value,
                     OntologyReviewStatus.REJECTED.value,
+                    OntologyReviewStatus.SUPERSEDED.value,
                 },
             ),
-            OntologyReviewStatus.APPROVED.value: frozenset({OntologyReviewStatus.SUPERSEDED.value}),
+            OntologyReviewStatus.ENFORCED.value: frozenset(
+                {
+                    OntologyReviewStatus.ADVISORY.value,
+                    OntologyReviewStatus.REJECTED.value,
+                    OntologyReviewStatus.SUPERSEDED.value,
+                },
+            ),
             OntologyReviewStatus.REJECTED.value: frozenset(),
             OntologyReviewStatus.SUPERSEDED.value: frozenset(),
         },
@@ -839,7 +870,7 @@ COMMAND_TRANSITION_SPECS: tuple[CommandTransitionSpec, ...] = (
             "lock_binding_pointer_and_run_in_single_tx",
             "verify_version_generation_epoch_expected_build_and_lease",
             "verify_not_cancelled_and_not_deleted",
-            "evaluate_effective_date_and_tombstones",
+            "evaluate_effective_date_and_supersession_lineage",
         ),
         atomic_writes=(
             "switch_generation_active_build_pointer_to_published",
@@ -900,6 +931,7 @@ COMMAND_TRANSITION_SPECS: tuple[CommandTransitionSpec, ...] = (
             DomainName.ACCESS,
             DomainName.DOCUMENTS,
             DomainName.PUBLICATION,
+            DomainName.VOCABULARY,
         ),
         target_machines=(
             "document_lifecycle",
@@ -921,8 +953,9 @@ COMMAND_TRANSITION_SPECS: tuple[CommandTransitionSpec, ...] = (
             "expected_document_revision_matches",
         ),
         atomic_writes=(
-            "transition_document_to_deleted_or_abolished_or_register_tombstone",
+            "transition_document_to_deleted_or_abolished_and_record_supersession",
             "cascade_active_amends_to_superseded_cascade",
+            "deactivate_dependent_ontology_rules_in_tx",
             "revoke_read_visibility_immediately_in_pg",
             "enqueue_async_index_and_artifact_cleanup_outbox",
             "append_audit_log",
@@ -1043,8 +1076,8 @@ AUXILIARY_STATE_COMMAND_SPECS: tuple[CommandTransitionSpec, ...] = (
         ),
     ),
     CommandTransitionSpec(
-        command="review_ontology_assertion",
-        title="本体候选断言建档与双时态审核转换",
+        command="govern_ontology_rule_lifecycle",
+        title="可执行本体生效档位流转、换版降级与审计纠偏发布",
         owner_domain=DomainName.VOCABULARY,
         participating_domains=(
             DomainName.ACCESS,
@@ -1052,17 +1085,21 @@ AUXILIARY_STATE_COMMAND_SPECS: tuple[CommandTransitionSpec, ...] = (
         ),
         target_machines=("ontology_review",),
         state_transitions=(
-            ("ontology_review", "*", OntologyReviewStatus.CANDIDATE.value),
-            ("ontology_review", OntologyReviewStatus.CANDIDATE.value, OntologyReviewStatus.APPROVED.value),
-            ("ontology_review", OntologyReviewStatus.CANDIDATE.value, OntologyReviewStatus.REJECTED.value),
-            ("ontology_review", OntologyReviewStatus.APPROVED.value, OntologyReviewStatus.SUPERSEDED.value),
+            ("ontology_review", "*", OntologyReviewStatus.ADVISORY.value),
+            ("ontology_review", OntologyReviewStatus.ADVISORY.value, OntologyReviewStatus.ENFORCED.value),
+            ("ontology_review", OntologyReviewStatus.ADVISORY.value, OntologyReviewStatus.REJECTED.value),
+            ("ontology_review", OntologyReviewStatus.ADVISORY.value, OntologyReviewStatus.SUPERSEDED.value),
+            ("ontology_review", OntologyReviewStatus.ENFORCED.value, OntologyReviewStatus.ADVISORY.value),
+            ("ontology_review", OntologyReviewStatus.ENFORCED.value, OntologyReviewStatus.REJECTED.value),
+            ("ontology_review", OntologyReviewStatus.ENFORCED.value, OntologyReviewStatus.SUPERSEDED.value),
         ),
         guards=(
-            "reviewer_authorized",
-            "assertion_evidence_and_bitemporal_window_valid",
+            "ontology_quality_gate_and_source_provenance_verified",
+            "golden_regression_suite_passed_and_admin_certified_for_enforced",
         ),
         atomic_writes=(
-            "cas_ontology_assertion_review_status_and_system_to",
+            "cas_ontology_enforcement_status_and_release_snapshot",
+            "record_negative_fingerprint_or_golden_regression_case",
             "append_audit_log",
         ),
         conflict_kinds=(
@@ -1156,7 +1193,7 @@ MANDATORY_COMMAND_GUARDS: dict[str, frozenset[str]] = {
             "lock_binding_pointer_and_run_in_single_tx",
             "verify_version_generation_epoch_expected_build_and_lease",
             "verify_not_cancelled_and_not_deleted",
-            "evaluate_effective_date_and_tombstones",
+            "evaluate_effective_date_and_supersession_lineage",
         },
     ),
     "cancel_or_supersede_run": frozenset(
@@ -1197,10 +1234,10 @@ MANDATORY_COMMAND_GUARDS: dict[str, frozenset[str]] = {
             "outbox_delivery_lease_valid_or_retry_due",
         },
     ),
-    "review_ontology_assertion": frozenset(
+    "govern_ontology_rule_lifecycle": frozenset(
         {
-            "reviewer_authorized",
-            "assertion_evidence_and_bitemporal_window_valid",
+            "ontology_quality_gate_and_source_provenance_verified",
+            "golden_regression_suite_passed_and_admin_certified_for_enforced",
         },
     ),
 }
@@ -1218,7 +1255,7 @@ MANDATORY_AUDITED_COMMANDS: frozenset[str] = frozenset(
         "delete_or_abolish_document",
         "replay_dead_outbox_target",
         "deprecate_release",
-        "review_ontology_assertion",
+        "govern_ontology_rule_lifecycle",
     },
 )
 
@@ -1530,10 +1567,19 @@ MCP_DOCUMENT_TOOLS: tuple[str, ...] = (
 
 MCP_DISCOVERY_TOOLS: tuple[str, ...] = ("kb_list_kbs",)
 
+MCP_PLANNED_VERIFICATION_TOOLS: tuple[str, ...] = ("kb_verify_process",)
+
 MCP_REGISTERED_TOOLS: frozenset[str] = frozenset(
     {
         *MCP_DOCUMENT_TOOLS,
         *MCP_DISCOVERY_TOOLS,
+    },
+)
+
+MCP_TARGET_TOOLS: frozenset[str] = frozenset(
+    {
+        *MCP_REGISTERED_TOOLS,
+        *MCP_PLANNED_VERIFICATION_TOOLS,
     },
 )
 
@@ -1627,6 +1673,7 @@ __all__ = [
     "CANONICAL_DOMAIN_NAMES",
     "CANONICAL_INGEST_RUN_STATES",
     "CANONICAL_ONTOLOGY_REVIEW_STATES",
+    "CANONICAL_ONTOLOGY_VERIFY_VERDICTS",
     "CANONICAL_OUTBOX_TARGET_STATES",
     "CANONICAL_RELEASE_STATES",
     "COMMAND_TRANSITION_SPECS",
@@ -1640,9 +1687,12 @@ __all__ = [
     "MCP_DISCOVERY_TOOLS",
     "MCP_DOCUMENT_TOOLS",
     "MCP_FORBIDDEN_TOOLS",
+    "MCP_PLANNED_VERIFICATION_TOOLS",
     "MCP_REGISTERED_TOOLS",
+    "MCP_TARGET_TOOLS",
     "PLANNED_TABLE_OWNERSHIP",
     "POISON_CRASH_THRESHOLD",
+    "RETIRED_IN_PR03_TABLES",
     "STATE_MACHINES",
     "UNRELEASED_BUILD_STATES",
     "CommandTransitionSpec",

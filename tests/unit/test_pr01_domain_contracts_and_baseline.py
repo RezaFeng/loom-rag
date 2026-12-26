@@ -29,6 +29,7 @@ from app.core.domain_contracts import (
     ALL_TABLE_OWNERSHIP,
     AUXILIARY_STATE_COMMAND_SPECS,
     CANONICAL_DOMAINS,
+    CANONICAL_ONTOLOGY_VERIFY_VERDICTS,
     COMMAND_TRANSITION_SPECS,
     CONSOLE_BUSINESS_MODULES,
     CONSOLE_NAV_ROUTE_DOMAIN_MAP,
@@ -39,9 +40,12 @@ from app.core.domain_contracts import (
     MCP_DISCOVERY_TOOLS,
     MCP_DOCUMENT_TOOLS,
     MCP_FORBIDDEN_TOOLS,
+    MCP_PLANNED_VERIFICATION_TOOLS,
     MCP_REGISTERED_TOOLS,
+    MCP_TARGET_TOOLS,
     PLANNED_TABLE_OWNERSHIP,
     POISON_CRASH_THRESHOLD,
+    RETIRED_IN_PR03_TABLES,
     STATE_MACHINES,
     derive_legacy_document_ingest_status,
     evaluate_due_retry_enqueue_contract,
@@ -282,7 +286,20 @@ def test_pr01_ac02_nine_business_domains_and_exclusive_table_ownership() -> None
     assert resolve_table_owner("kb_credentials") == DomainName.ACCESS
     assert resolve_table_owner("kb_directories") == DomainName.CATALOG
     assert resolve_table_owner("kb_qos_policies") == DomainName.OPERATIONS
+    assert resolve_table_owner("kb_ontology_processes") == DomainName.VOCABULARY
+    assert resolve_table_owner("kb_ontology_rules") == DomainName.VOCABULARY
+    assert resolve_table_owner("kb_ontology_audits") == DomainName.VOCABULARY
+    assert resolve_table_owner("kb_ontology_golden_cases") == DomainName.VOCABULARY
     assert resolve_table_owner("kb_nonexistent") is None
+
+    # 确认需于 PR03 清理合并的存量表均已登记在现存归属表及退场清单中
+    assert set(RETIRED_IN_PR03_TABLES.keys()) == {
+        "kb_pending_lineage_tombstones",
+        "kb_canonical_tags",
+        "kb_assertions",
+    }
+    assert set(RETIRED_IN_PR03_TABLES.keys()).issubset(set(CURRENT_TABLE_OWNERSHIP.keys()))
+    assert all(exit_pr == "PR03" for exit_pr in RETIRED_IN_PR03_TABLES.values())
 
 
 def test_pr01_ac03_six_state_machines_bidirectional_edge_coverage_and_commands() -> None:
@@ -343,9 +360,12 @@ def test_pr01_ac03_six_state_machines_bidirectional_edge_coverage_and_commands()
     assert is_valid_state_transition("outbox_target", OutboxTargetStatus.DEAD.value, OutboxTargetStatus.PENDING.value, allow_audited=True)
     assert not is_valid_state_transition("outbox_target", OutboxTargetStatus.DELIVERED.value, OutboxTargetStatus.PENDING.value, allow_audited=True)
 
-    assert is_valid_state_transition("ontology_review", OntologyReviewStatus.CANDIDATE.value, OntologyReviewStatus.APPROVED.value)
-    assert is_valid_state_transition("ontology_review", OntologyReviewStatus.APPROVED.value, OntologyReviewStatus.SUPERSEDED.value)
-    assert not is_valid_state_transition("ontology_review", OntologyReviewStatus.REJECTED.value, OntologyReviewStatus.APPROVED.value)
+    assert is_valid_state_transition("ontology_review", OntologyReviewStatus.ADVISORY.value, OntologyReviewStatus.ENFORCED.value)
+    assert is_valid_state_transition("ontology_review", OntologyReviewStatus.ENFORCED.value, OntologyReviewStatus.ADVISORY.value)
+    assert is_valid_state_transition("ontology_review", OntologyReviewStatus.ENFORCED.value, OntologyReviewStatus.SUPERSEDED.value)
+    assert is_valid_state_transition("ontology_review", OntologyReviewStatus.ADVISORY.value, OntologyReviewStatus.REJECTED.value)
+    assert not is_valid_state_transition("ontology_review", OntologyReviewStatus.REJECTED.value, OntologyReviewStatus.ENFORCED.value)
+    assert not is_valid_state_transition("ontology_review", OntologyReviewStatus.SUPERSEDED.value, OntologyReviewStatus.ADVISORY.value)
 
     # 双向反例 1：向 ingest_run 注入无主幽灵边 RETRY_WAIT -> POISONED，校验器必须检出“缺少获授权命令覆盖”
     ingest_sm = STATE_MACHINES["ingest_run"]
@@ -683,7 +703,10 @@ def test_pr01_ac07_external_protocols_mcp_openapi_and_15_examples(isolated_db: P
 
     assert len(MCP_DOCUMENT_TOOLS) == 4
     assert MCP_DISCOVERY_TOOLS == ("kb_list_kbs",)
+    assert MCP_PLANNED_VERIFICATION_TOOLS == ("kb_verify_process",)
     assert registered_names == MCP_REGISTERED_TOOLS
+    assert MCP_TARGET_TOOLS == MCP_REGISTERED_TOOLS | {"kb_verify_process"}
+    assert MCP_TARGET_TOOLS.isdisjoint(MCP_FORBIDDEN_TOOLS)
     assert registered_names.isdisjoint(MCP_FORBIDDEN_TOOLS)
 
     app = create_app(_make_baseline_settings())
@@ -723,11 +746,11 @@ def test_pr01_ac07_external_protocols_mcp_openapi_and_15_examples(isolated_db: P
 
     examples = load_protocol_examples()
     scenarios = examples["scenarios"]
-    assert len(scenarios) == 15
+    assert len(scenarios) == 16
     for name, item in scenarios.items():
-        assert item["phase"] in {"current_and_target", "target_pr04", "target_pr08"}, f"{name} 缺少有效切换阶段标记"
+        assert item["phase"] in {"current_and_target", "target_pr04", "target_pr08", "target_pr11"}, f"{name} 缺少有效切换阶段标记"
         if item["phase"] != "current_and_target":
-            assert item.get("cutover_pr") in {"PR04", "PR08"}, f"{name} 非现行场景必须声明明确 cutover_pr"
+            assert item.get("cutover_pr") in {"PR04", "PR08", "PR11"}, f"{name} 非现行场景必须声明明确 cutover_pr"
 
         if "request" in item:
             req = item["request"]
@@ -779,6 +802,23 @@ def test_pr01_ac07_external_protocols_mcp_openapi_and_15_examples(isolated_db: P
     assert s15["cutover_pr"] == "PR08"
     assert s15["current_response"]["http_status"] == 404
     assert s15["current_response"]["body"]["code"] == 40404
+
+    s16 = scenarios["16_mcp_ontology_process_grounding_and_verify_200"]
+    assert s16["phase"] == "target_pr11"
+    assert s16["cutover_pr"] == "PR11"
+    s16_search_rpc = JsonRpcRequest.model_validate(s16["kb_search_grounding"]["request"])
+    McpSearchArgs.model_validate(McpToolCallParams.model_validate(s16_search_rpc.params).arguments)
+    s16_search_sc = s16["kb_search_grounding"]["response"]["result"]["structuredContent"]
+    assert s16_search_sc["certified_terms"]
+    assert s16_search_sc["matched_processes"][0]["process_code"] == "arch_change_risk_review"
+    s16_verify_rpc = JsonRpcRequest.model_validate(s16["kb_verify_process"]["request"])
+    s16_verify_call = McpToolCallParams.model_validate(s16_verify_rpc.params)
+    assert s16_verify_call.name == "kb_verify_process"
+    assert s16_verify_call.arguments["process_code"] == s16_search_sc["matched_processes"][0]["process_code"]
+    s16_verify_sc = s16["kb_verify_process"]["response"]["result"]["structuredContent"]
+    assert s16_verify_sc["verdict"] in CANONICAL_ONTOLOGY_VERIFY_VERDICTS
+    assert s16_verify_sc["enforcement_mode"] in {OntologyReviewStatus.ADVISORY.value, OntologyReviewStatus.ENFORCED.value}
+    assert s16_verify_sc["audit_id"]
 
     expected_errors = {
         "04_upload_idempotency_conflict_409": (409, 40930),

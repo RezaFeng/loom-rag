@@ -14,7 +14,7 @@
 | --- | --- | --- | --- |
 | 企业制度库 | Office、PDF、网页转章节与段落 | 关键词与向量并行，RRF 融合，按需精排 | 当前有效版本、原文定位 |
 | 设备台账 | 工作表、CSV、跨页表转表目录与行摘要 | 先定位表，确定性过滤聚合，返回行列出处 | 限定字段与单位，保留原值 |
-| 电力规程 | 增加标准号、条款、替代关系抽取 | 精确条款保送、混合融合、引用扩展 | 墓碑防复活、强制联带修订单 |
+| 电力规程 | 增加标准号、条款、替代关系抽取 | 精确条款保送、混合融合、引用扩展 | 替代废止血缘防复活、强制联带修订单 |
 
 ~~~mermaid
 flowchart TB
@@ -211,14 +211,14 @@ policies: [current-version@1, source-required@1]
 | 新增 kb_active_pointers | `(tenant_id, kb_id, doc_uid, generation)` 唯一，指向当前已发布 `active_build_uid`、`doc_version` 与发布版本戳 | 原子切换各代际当前唯一生效构建指针，读侧与检索门控的权威真值源 |
 | 扩展原表与映射 | 树、关系来源、表目录、检索块和对象键（DocPack 与 Parquet 均按 build_uid 隔离）携带构建标识。Outbox 增加目标掩码、构建与去重键 | 精确清理，支持同一文档版本重切块 |
 
-文档版本表示源内容修订，release_code 表示配置版本，generation 表示一套兼容索引，build_uid 表示一次隔离写入。一个文档可以只换算法而沿用源版本。九大业务域的表所有权与六类状态机详细约束见[领域边界与契约基线](DOMAIN_CONTRACTS.md)。原七表中树的主键需加入构建标识，关系按来源构建过滤。全局废止决策和墓碑独立于构建保留。
+文档版本表示源内容修订，release_code 表示配置版本，generation 表示一套兼容索引，build_uid 表示一次隔离写入。一个文档可以只换算法而沿用源版本。九大业务域的表所有权与六类状态机详细约束见[领域边界与契约基线](DOMAIN_CONTRACTS.md)。原七表中树的主键需加入构建标识，关系按来源构建过滤。全局替代废止血缘独立于构建保存在 `kb_doc_references` 中（PR 03 合并并退场旧墓碑表）。
 
 ### 6.3 单文档写入与恢复
 
 1. 原件写入隔离对象路径。PG 事务登记文档、目标版本、固定方案、提交幂等键、任务及 Outbox。用范围、上游文档 ID、源摘要、目标代际及入库计划摘要判断幂等，避免同文件重建被短路。Redis 唤醒失败由 PG 定期补投。
 2. Worker 通过 CAS 认领并续租。每次新认领分配独立 build_uid，重试同一批次使用基于 build_uid 和块序号的确定性 ID。丢失租约的旧进程只能写自己的暂存空间。采用构建标识可避免同版本重切后遗留尾块。
 3. 逐条检查 Bulk 结果，仅重试临时失败项。对照清单核对块数、维度、对象和检索可见性，批量刷新后再激活。索引内记录可供搜索的状态，暂存块由 PG 构建门控排除。
-4. 同一 PG 事务核对最新版本、epoch、目标代际、删除状态和墓碑，选定构建，更新 active_version 与关系，写清理和通知事件。失败则旧版继续服务。删除或废止先在 PG 生效，索引异步回收。每次返回前对最终证据再做批量复核。
+4. 同一 PG 事务核对最新版本、epoch、目标代际、删除状态与替代废止血缘，选定构建，更新 active_version 与关系，写清理和通知事件。失败则旧版继续服务。删除或废止先在 PG 生效，索引异步回收。每次返回前对最终证据再做批量复核。
 5. Outbox 按事件和目标幂等消费，完成条件为所有实际目标位均已确认，单 OpenSearch 部署只要求该目标。定期清理无引用暂存物，保留在途请求、回滚窗口和有效引用所需对象。旧引用失效时明确提示版本变化。
 
 ### 6.4 变更影响与回滚
@@ -240,7 +240,7 @@ policies: [current-version@1, source-required@1]
 | POST /v1/documents 与 POST /v1/documents/upload | 沿用 wait_timeout_ms、200/202 和预检 422/413。受理时返回 doc_uid、run_uid、release_code（未认领前 build_uid 可为空） |
 | GET /v1/runs/{run_uid} 与 POST /v1/runs/{run_uid}/cancel | 返回阶段、进度、告警、失败原因与可重试状态；协作取消按精确 run_uid 生效 |
 | POST /v1/retrieve | 可选 profile 指向授权库已发布的检索方案。响应包含证据、出处、降级原因、trace_id |
-| Dify /v1/dify/retrieval 与 MCP 五工具（4 文档工具 + `kb_list_kbs`） | 适配原协议，外部知识库 ID 由服务端映射到授权范围，协议专用字段在适配层转换；MCP 提供 `kb_search`、`kb_inspect_doc`、`kb_read`、`kb_query_table` 与授权库发现工具 `kb_list_kbs` |
+| Dify /v1/dify/retrieval 与 MCP 工具契约（现行 5 工具 + PR 11 第 6 工具 `kb_verify_process`） | 适配原协议，外部知识库 ID 由服务端映射到授权范围，协议专用字段在适配层转换；MCP 现行提供 `kb_search`、`kb_inspect_doc`、`kb_read`、`kb_query_table` 与 `kb_list_kbs`，PR 11 新增确定性流程校验工具 `kb_verify_process` |
 | GET /v1/admin/operators | 建议新增。按类型返回端口、参数约束、可用版本和依赖健康状态 |
 | POST /v1/admin/releases/validate、/preview | 建议新增。校验返回编译诊断和重建范围。预览隔离写入，支持样例解析及检索对照 |
 | POST /v1/admin/kbs/{id}/releases | 建议新增。携带期望 revision 和目标方案，返回发布结果或回填任务 ID。回滚复用同一流程 |

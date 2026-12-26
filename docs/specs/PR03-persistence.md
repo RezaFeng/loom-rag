@@ -17,7 +17,7 @@
 
 ## 实现决策与架构约束
 
-- 按领域登记 kb_ 表、索引、注释和 Alembic 元数据。作用域校验、关联完整性和孤儿对账由用例执行。目录、凭证、配额迁入 PG 时切换所有者的写入口。
+- 按领域登记 kb_ 表、索引、注释和 Alembic 元数据。作用域校验、关联完整性和孤儿对账由用例执行。目录、凭证、配额迁入 PG 时切换所有者的写入口；增量迁移 `0005+` 同步合并退场 `kb_pending_lineage_tombstones`（并入 `kb_doc_references` 文档替代血缘）、`kb_canonical_tags`、`kb_assertions`，新增模块化可执行本体表（`kb_ontology_modules`、`kb_ontology_links`、`kb_ontology_processes`、`kb_ontology_rules`、`kb_ontology_audits`、`kb_ontology_golden_cases`）。
 - 源版本、提交键、在途目标、构建、指针和事件分别建约束。归档及表对象按构建隔离，旧路径只读兼容，来源无法核实的记录单列。
 
 ## 验收矩阵

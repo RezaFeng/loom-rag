@@ -606,6 +606,148 @@
           "data": null
         }
       }
+    },
+    "16_mcp_ontology_process_grounding_and_verify_200": {
+      "phase": "target_pr11",
+      "cutover_pr": "PR11",
+      "description": "PR11 可执行本体链路：kb_search 命中条款时自动向 Loom 下发已认证术语与流程契约卡，Loom 按卡填参后调用第 6 工具 kb_verify_process 获取纯代码确定性裁决与审计标识",
+      "kb_search_grounding": {
+        "request": {
+          "jsonrpc": "2.0",
+          "id": "req-mcp-ont-search-1",
+          "method": "tools/call",
+          "params": {
+            "name": "kb_search",
+            "arguments": {
+              "query": "重大架构变更后的风险复核流程与审批要求",
+              "kb_ids": [
+                "kb-alpha"
+              ],
+              "top_k": 5,
+              "max_tokens": 3500
+            }
+          }
+        },
+        "response": {
+          "jsonrpc": "2.0",
+          "id": "req-mcp-ont-search-1",
+          "result": {
+            "isError": false,
+            "content": [
+              {
+                "type": "text",
+                "text": "[ref:c1] 8.2 信息安全风险评估：重大架构变更后三十日内须完成全面风险复核并报安全委员会审批。"
+              }
+            ],
+            "structuredContent": {
+              "certified_terms": [
+                {
+                  "concept_code": "major_arch_change",
+                  "pref_label": "重大架构变更",
+                  "aliases": [
+                    "核心系统大改",
+                    "架构升级"
+                  ],
+                  "definition": "涉及网络边界、核心存储或鉴权拓扑调整的系统变更。",
+                  "status": "ENFORCED"
+                }
+              ],
+              "matched_processes": [
+                {
+                  "process_code": "arch_change_risk_review",
+                  "title": "重大架构变更风险复核流程",
+                  "stages": [
+                    "change_submitted",
+                    "risk_assessed",
+                    "committee_approved",
+                    "released"
+                  ],
+                  "actions": [
+                    "submit_risk_assessment",
+                    "approve_release"
+                  ],
+                  "required_slots": [
+                    "change_level",
+                    "days_since_change",
+                    "security_review_passed",
+                    "audit_review_passed"
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      },
+      "kb_verify_process": {
+        "request": {
+          "jsonrpc": "2.0",
+          "id": "req-mcp-verify-1",
+          "method": "tools/call",
+          "params": {
+            "name": "kb_verify_process",
+            "arguments": {
+              "kb_ids": [
+                "kb-alpha"
+              ],
+              "process_code": "arch_change_risk_review",
+              "current_stage": "risk_assessed",
+              "proposed_action": "approve_release",
+              "actor_role": "release_manager",
+              "facts": {
+                "change_level": "major",
+                "days_since_change": 18,
+                "security_review_passed": true,
+                "audit_review_passed": true
+              }
+            }
+          }
+        },
+        "response": {
+          "jsonrpc": "2.0",
+          "id": "req-mcp-verify-1",
+          "result": {
+            "isError": false,
+            "content": [
+              {
+                "type": "text",
+                "text": "确定性流程校验裁决：REQUIRES_APPROVAL（需 security_committee 审批后方可进入 released 阶段，依据 [ref:c1]）。"
+              }
+            ],
+            "structuredContent": {
+              "verdict": "REQUIRES_APPROVAL",
+              "enforcement_mode": "ENFORCED",
+              "process_code": "arch_change_risk_review",
+              "next_stage": "committee_approved",
+              "required_approval_roles": [
+                "security_committee"
+              ],
+              "missing_slots": [],
+              "advisory_warnings": [],
+              "explain": [
+                {
+                  "rule_id": "rule-arch-review-30d",
+                  "precedence": "kb_specific",
+                  "result": "PASSED",
+                  "expression": "days_since_change <= 30 and security_review_passed and audit_review_passed",
+                  "evidence_refs": [
+                    "c1"
+                  ]
+                }
+              ],
+              "citations": [
+                {
+                  "ref_id": "c1",
+                  "doc_uid": "0194b1a0-0000-7000-8000-000000000101",
+                  "doc_version": 2,
+                  "heading_path": "ISO/IEC 27001-2022 > 第8章 运行 > 8.2 信息安全风险评估",
+                  "page_start": 1
+                }
+              ],
+              "audit_id": "0194b1a0-0000-7000-8000-000000000901"
+            }
+          }
+        }
+      }
     }
   }
 }
