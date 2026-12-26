@@ -103,7 +103,7 @@ export function AppSelect({
       <Select.Trigger
         aria-label={ariaLabel}
         className={cn(
-          'inline-flex items-center justify-between gap-2 bg-canvas text-nw-ink text-[13px] rounded-[8px] border border-border-control px-2.5 transition-[border-color,background-color] whitespace-nowrap shrink-0',
+          'inline-flex max-w-full items-center justify-between gap-2 bg-canvas text-nw-ink text-[13px] rounded-[8px] border border-border-control px-2.5 transition-[border-color,background-color] whitespace-nowrap shrink-0',
           '[@media(hover:hover)_and_(pointer:fine)]:hover:border-border-control-hover [@media(hover:hover)_and_(pointer:fine)]:hover:bg-surface-subtle',
           compact ? 'h-8' : 'h-9 w-full px-3',
           className,
@@ -303,7 +303,7 @@ export function UnderlineTabs({
     >
       <Tabs.List
         className={cn(
-          'relative flex items-center gap-6 h-[42px] px-5 bg-canvas border-b border-nw-line',
+          'relative flex items-center gap-4 sm:gap-6 h-[42px] px-3.5 sm:px-5 bg-canvas border-b border-nw-line overflow-x-auto no-scrollbar',
           className,
         )}
       >

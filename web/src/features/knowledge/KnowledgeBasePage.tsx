@@ -26,7 +26,8 @@ import { AppDialog, AppSheet } from '@/components/ui/overlays';
 import { AppInput, AppProgress, AppSelect, AppSwitch, SearchInput } from '@/components/ui/controls';
 import { TagPicker, type TagGroup } from '@/components/ui/tag-picker';
 import { formatBytes, formatRelativeTime, cn } from '@/lib/utils';
-import { kbApi, ApiClientError } from '@/lib/api-client';
+import { formatApiError, kbApi } from '@/lib/api-client';
+import { breakpoints, useMinWidth } from '@/hooks/useMediaQuery';
 import { useToast } from '@/components/ui/toast';
 import type {
   DirectoryNode,
@@ -56,6 +57,20 @@ const VISION_POLICY_OPTIONS = [
   { value: 'strict', label: '严格拦截（推荐避免漏识扫描页）' },
   { value: 'allow_partial', label: '跳过扫描页并仅解析文字页' },
 ];
+
+const INGEST_STAGE_LABELS: Record<string, string> = {
+  queued: '排队等待解析',
+  loading_source: '读取原件中',
+  executing_pipeline: '版面解析与切块',
+  persisting_bundle: '写入归档与索引',
+  completed: '已完成',
+  cancelled: '已中止',
+};
+
+function buildStableClientDocId(kbId: string, file: File): string {
+  const safeName = file.name.replace(/\s+/g, '_').slice(0, 120);
+  return `console:${kbId}:${safeName}:${file.size}:${file.lastModified}`.slice(0, 256);
+}
 
 function inferFileExt(name: string): FileExtKind {
   const lower = name.toLowerCase();
@@ -126,7 +141,9 @@ export function KnowledgeBasePage({
   onRollbackRelease,
 }: KnowledgeBasePageProps) {
   const { pushToast } = useToast();
+  const isTabletUp = useMinWidth(breakpoints.tablet);
   const [selectedDirId, setSelectedDirId] = useState<string>('all');
+  const [mobileDirSheetOpen, setMobileDirSheetOpen] = useState(false);
   const [dirSearch, setDirSearch] = useState('');
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({ 'dir-security': true, 'dir-data-gov': true });
   const [docSearch, setDocSearch] = useState('');
@@ -228,7 +245,13 @@ export function KnowledgeBasePage({
         const childIds = selectedNode?.children?.map((c) => c.id) ?? [];
         if (doc.directoryId !== selectedDirId && !childIds.includes(doc.directoryId)) return false;
       }
-      if (statusFilter === 'ready' && (doc.ingestStatus !== 'COMPLETED' || doc.lifecycleStatus === 'ABOLISHED')) return false;
+      if (
+        statusFilter === 'ready' &&
+        ((doc.ingestStatus !== 'COMPLETED' && doc.ingestStatus !== 'COMPLETED_WITH_DEGRADATION') ||
+          doc.lifecycleStatus === 'ABOLISHED')
+      ) {
+        return false;
+      }
       if (statusFilter === 'parsing' && doc.ingestStatus !== 'PROCESSING' && doc.ingestStatus !== 'QUEUED') return false;
       if (statusFilter === 'abolished' && doc.lifecycleStatus !== 'ABOLISHED') return false;
       if (formatFilter !== 'all' && doc.fileExt !== formatFilter) return false;
@@ -300,29 +323,50 @@ export function KnowledgeBasePage({
         cell: ({ row }) => {
           const doc = row.original;
           if (doc.ingestStatus === 'PROCESSING') {
-            const pct = doc.ingestProgress ?? 68;
+            const pct = typeof doc.ingestProgress === 'number' ? doc.ingestProgress : 45;
+            const stageLabel = doc.currentStage ? (INGEST_STAGE_LABELS[doc.currentStage] ?? doc.currentStage) : '解析中';
             return (
-              <div className="flex flex-col gap-1.5 w-[132px]">
-                <span className="text-[12px] font-medium text-nw-type-accent tabular-nums">解析进度 {pct}%</span>
+              <div className="flex flex-col gap-1.5 w-[156px]">
+                <span className="text-[12px] font-medium text-nw-type-accent tabular-nums truncate" title={stageLabel}>
+                  {stageLabel} {pct}%
+                </span>
                 <AppProgress value={pct} ariaLabel={`${doc.title} 解析进度`} />
               </div>
             );
           }
           if (doc.ingestStatus === 'QUEUED') {
+            const pct = typeof doc.ingestProgress === 'number' ? doc.ingestProgress : 10;
             return (
-              <div className="flex flex-col gap-1.5 w-[132px]">
-                <span className="text-[12px] font-medium text-semantic-warning-ink">后台排队解析中...</span>
-                <AppProgress value={20} ariaLabel={`${doc.title} 排队解析中`} />
+              <div className="flex flex-col gap-1.5 w-[156px]">
+                <span className="text-[12px] font-medium text-semantic-warning-ink tabular-nums">
+                  后台排队解析中 {pct}%
+                </span>
+                <AppProgress value={pct} ariaLabel={`${doc.title} 排队解析中`} />
               </div>
             );
           }
           if (doc.ingestStatus === 'FAILED' || doc.ingestStatus === 'POISONED') {
-            return <span className="text-[12px] text-semantic-danger-ink whitespace-nowrap">解析失败</span>;
+            const reason = doc.errorDetail || doc.errorCode || (doc.ingestStatus === 'POISONED' ? '连续崩溃已熔断隔离' : '解析流水线异常');
+            return (
+              <div className="flex flex-col gap-0.5 max-w-[220px]" title={reason}>
+                <span className="text-[12px] font-medium text-semantic-danger-ink whitespace-nowrap">
+                  {doc.ingestStatus === 'POISONED' ? '异常隔离（不可自动重试）' : '解析失败'}
+                </span>
+                <span className="text-[11px] text-nw-muted truncate">{reason}</span>
+              </div>
+            );
           }
           return (
-            <span className="text-[12px] text-nw-body whitespace-nowrap tabular-nums">
-              {doc.chunkCount} 切片 {doc.tableCount > 0 ? `${doc.tableCount} 表` : ''}
-            </span>
+            <div className="flex flex-col gap-0.5">
+              <span className="text-[12px] text-nw-body whitespace-nowrap tabular-nums">
+                {doc.chunkCount} 切片 {doc.tableCount > 0 ? `${doc.tableCount} 表` : ''}
+              </span>
+              {(doc.warningsCount ?? 0) > 0 && (
+                <span className="text-[11px] text-semantic-warning-ink whitespace-nowrap tabular-nums">
+                  含 {doc.warningsCount} 项解析告警
+                </span>
+              )}
+            </div>
           );
         },
       },
@@ -334,7 +378,9 @@ export function KnowledgeBasePage({
           if (doc.lifecycleStatus === 'ABOLISHED') return <AppBadge tone="neutral">已归档</AppBadge>;
           if (doc.ingestStatus === 'PROCESSING') return <AppBadge tone="info">解析中</AppBadge>;
           if (doc.ingestStatus === 'QUEUED') return <AppBadge tone="warning">排队中</AppBadge>;
-          if (doc.ingestStatus === 'FAILED' || doc.ingestStatus === 'POISONED') return <AppBadge tone="danger">异常文档</AppBadge>;
+          if (doc.ingestStatus === 'POISONED') return <AppBadge tone="danger">已隔离</AppBadge>;
+          if (doc.ingestStatus === 'FAILED') return <AppBadge tone="danger">解析失败</AppBadge>;
+          if (doc.ingestStatus === 'COMPLETED_WITH_DEGRADATION') return <AppBadge tone="warning">降级就绪</AppBadge>;
           return <AppBadge tone="success">已就绪</AppBadge>;
         },
       },
@@ -367,7 +413,7 @@ export function KnowledgeBasePage({
               >
                 标签
               </AppButton>
-              {doc.ingestStatus === 'PROCESSING' && doc.runUid ? (
+              {(doc.ingestStatus === 'PROCESSING' || doc.ingestStatus === 'QUEUED') && doc.runUid ? (
                 <AppButton
                   variant="link"
                   onClick={() => actionCallbacksRef.current.onCancelRun(doc.docUid, doc.runUid!)}
@@ -381,7 +427,7 @@ export function KnowledgeBasePage({
                   onClick={() => actionCallbacksRef.current.onReparseDocument(doc.docUid)}
                   className="text-[12px] text-nw-type-muted"
                 >
-                  重新解析
+                  {doc.ingestStatus === 'FAILED' && doc.retryable !== false ? '重试解析' : '重新解析'}
                 </AppButton>
               )}
               <AppButton
@@ -459,6 +505,7 @@ export function KnowledgeBasePage({
       }
       nextItems.push({
         id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        clientDocId: buildStableClientDocId(kb.kbId, file),
         fileName: file.name,
         sizeBytes: file.size,
         fileExt: ext,
@@ -483,70 +530,17 @@ export function KnowledgeBasePage({
     setSubmittingUpload(true);
     let completedCount = 0;
     let queuedCount = 0;
+    let idempotentCount = 0;
     const succeededIds = new Set<string>();
+    const failedErrors = new Map<string, string>();
+
     for (const item of runnable) {
       const mergedTags = Array.from(new Set([...inheritedTags, ...item.tags]));
-      const hasBinary = Boolean(item.contentBase64);
-      if (isLiveMode && !item.rawFile && !hasBinary && !item.content) {
-        pushToast(`${item.fileName} 缺少本地文件内容，请重新选择文件`, 'warning');
-        continue;
-      }
-      try {
-        const result = item.rawFile
-          ? await kbApi.uploadDocumentFile(
-              kb.kbId,
-              item.rawFile,
-              {
-                title: item.fileName,
-                mimeType: item.mimeType,
-                visionPolicy,
-                callerTags: mergedTags,
-                directoryId: uploadTargetDirId || undefined,
-              },
-              25000,
-            )
-          : await kbApi.submitDocument(
-              kb.kbId,
-              {
-                title: item.fileName,
-                content: hasBinary ? undefined : (item.content ?? `# ${item.fileName}\n企业知识库上传文档内容示例。`),
-                content_base64: hasBinary ? item.contentBase64 : undefined,
-                mime_type: item.mimeType,
-                vision_policy: visionPolicy,
-                caller_tags: mergedTags,
-                directory_id: uploadTargetDirId || undefined,
-              },
-              25000,
-            );
-        onDocumentAdded({
-          docUid: result.doc_uid,
-          kbId: kb.kbId,
-          directoryId: uploadTargetDirId,
-          title: item.fileName,
-          stdCode: `DOC-${result.doc_version}`,
-          fileExt: item.fileExt,
-          pageCount: 1,
-          version: `v${result.doc_version}`,
-          lifecycleStatus: result.lifecycle_status as DocumentRecord['lifecycleStatus'],
-          ingestStatus: result.ingest_status as DocumentRecord['ingestStatus'],
-          chunkCount: result.chunk_count,
-          tableCount: 0,
-          updatedAt: new Date().toISOString(),
-          tags: item.tags,
-          runUid: result.run_uid,
-          mimeType: item.mimeType,
-        });
-        succeededIds.add(item.id);
-        if (result.ingest_status === 'QUEUED' || result.ingest_status === 'PROCESSING') {
-          queuedCount += 1;
-        } else {
-          completedCount += 1;
-        }
-      } catch (err) {
-        if (isLiveMode && err instanceof ApiClientError) {
-          pushToast(`${item.fileName} 入库失败：${err.message}`, 'danger');
-          continue;
-        }
+      const stableClientDocId =
+        item.clientDocId ||
+        `console:${kb.kbId}:${item.fileName.replace(/\s+/g, '_').slice(0, 120)}:${item.sizeBytes}:${item.id}`.slice(0, 256);
+
+      if (!isLiveMode) {
         onDocumentAdded({
           docUid: `doc-local-${Date.now()}-${completedCount + queuedCount}`,
           kbId: kb.kbId,
@@ -566,27 +560,122 @@ export function KnowledgeBasePage({
         });
         succeededIds.add(item.id);
         completedCount += 1;
+        continue;
+      }
+
+      const hasBinary = Boolean(item.contentBase64);
+      if (!item.rawFile && !hasBinary && !item.content) {
+        const missingErr = '缺少本地文件内容，请重新选择文件';
+        failedErrors.set(item.id, missingErr);
+        pushToast(`${item.fileName} ${missingErr}`, 'warning');
+        continue;
+      }
+
+      try {
+        const result = item.rawFile
+          ? await kbApi.uploadDocumentFile(
+              kb.kbId,
+              item.rawFile,
+              {
+                title: item.fileName,
+                mimeType: item.mimeType,
+                visionPolicy,
+                callerTags: mergedTags,
+                directoryId: uploadTargetDirId || undefined,
+                clientDocId: stableClientDocId,
+              },
+              25000,
+            )
+          : await kbApi.submitDocument(
+              kb.kbId,
+              {
+                title: item.fileName,
+                content: hasBinary ? undefined : item.content,
+                content_base64: hasBinary ? item.contentBase64 : undefined,
+                mime_type: item.mimeType,
+                client_doc_id: stableClientDocId,
+                vision_policy: visionPolicy,
+                caller_tags: mergedTags,
+                directory_id: uploadTargetDirId || undefined,
+              },
+              25000,
+            );
+        const isPending = result.ingest_status === 'QUEUED' || result.ingest_status === 'PROCESSING';
+        onDocumentAdded({
+          docUid: result.doc_uid,
+          kbId: kb.kbId,
+          directoryId: uploadTargetDirId,
+          title: item.fileName,
+          stdCode: `DOC-v${result.doc_version}`,
+          fileExt: item.fileExt,
+          pageCount: 1,
+          version: `v${result.doc_version}`,
+          lifecycleStatus: result.lifecycle_status as DocumentRecord['lifecycleStatus'],
+          ingestStatus: result.ingest_status as DocumentRecord['ingestStatus'],
+          ingestProgress: isPending ? (result.ingest_status === 'QUEUED' ? 10 : 45) : 100,
+          currentStage: isPending ? (result.ingest_status === 'QUEUED' ? 'queued' : 'executing_pipeline') : 'completed',
+          warningsCount: Array.isArray(result.warnings) ? result.warnings.length : 0,
+          chunkCount: result.chunk_count,
+          tableCount: 0,
+          updatedAt: new Date().toISOString(),
+          tags: item.tags,
+          runUid: result.run_uid,
+          mimeType: item.mimeType,
+        });
+        succeededIds.add(item.id);
+        if (result.idempotent_hit) {
+          idempotentCount += 1;
+        } else if (isPending) {
+          queuedCount += 1;
+        } else {
+          completedCount += 1;
+        }
+      } catch (err) {
+        const errMsg = formatApiError(err, '文档上传请求失败');
+        failedErrors.set(item.id, errMsg);
+        pushToast(`${item.fileName} 入库失败：${errMsg}`, 'danger');
       }
     }
+
     setSubmittingUpload(false);
+    setUploadQueue((prev) =>
+      prev
+        .filter((q) => !succeededIds.has(q.id))
+        .map((q) => {
+          const errMsg = failedErrors.get(q.id);
+          if (errMsg) {
+            return { ...q, uploadError: errMsg };
+          }
+          return q;
+        }),
+    );
+
     if (succeededIds.size > 0) {
-      setUploadQueue((prev) => prev.filter((q) => !succeededIds.has(q.id)));
-      if (queuedCount > 0) {
-        pushToast(`已提交 ${succeededIds.size} 份文档，其中 ${queuedCount} 份长文档正在后台继续解析，完成后将自动刷新`, 'info');
-      } else {
-        pushToast(`已完成 ${completedCount} 份文档上传与结构化解析`, 'success');
+      const parts: string[] = [];
+      if (completedCount > 0) parts.push(`${completedCount} 份已完成解析`);
+      if (queuedCount > 0) parts.push(`${queuedCount} 份已进入后台队列（完成后将自动刷新）`);
+      if (idempotentCount > 0) parts.push(`${idempotentCount} 份命中幂等复用既有文档`);
+      if (failedErrors.size > 0) parts.push(`${failedErrors.size} 份上传失败，请查看队列错误详情`);
+      pushToast(parts.join('，'), failedErrors.size > 0 ? 'warning' : queuedCount > 0 ? 'info' : 'success');
+      if (failedErrors.size === 0) {
+        onUploadOpenChange(false);
       }
-      onUploadOpenChange(false);
     }
   };
 
   if (activeTab === 'config') {
     const handleValidatePipeline = async () => {
+      if (!isLiveMode) {
+        setPipelineCheckResult('离线演示模式：默认文档解析模板校验通过（7 个算子节点）');
+        return;
+      }
       try {
         const res = await kbApi.validatePipeline('pdf-multimodal@1');
         setPipelineCheckResult(`校验通过，流水线 ${res.name} 共 ${res.node_count} 个算子节点`);
-      } catch {
-        setPipelineCheckResult('离线演示模式：默认文档解析模板校验通过（7 个算子节点）');
+      } catch (err) {
+        const errMsg = formatApiError(err, '流水线校验请求失败');
+        setPipelineCheckResult(`校验失败：${errMsg}`);
+        pushToast(`流水线校验失败：${errMsg}`, 'danger');
       }
     };
 
@@ -645,8 +734,8 @@ export function KnowledgeBasePage({
     };
 
     return (
-      <div className="flex-1 overflow-y-auto scrollbar-thin px-6 py-5 flex flex-col gap-4">
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
+      <div className="flex-1 overflow-y-auto scrollbar-thin px-3.5 py-4 sm:px-6 sm:py-5 flex flex-col gap-4">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-3.5">
           {[
             { label: '当前配置版本', value: kb.configVersion.replace('配置 ', ''), tone: 'text-nw-accent' },
             { label: '索引版本', value: kb.indexVersion, tone: 'text-nw-ink' },
@@ -670,31 +759,33 @@ export function KnowledgeBasePage({
                 静态校验流水线
               </AppButton>
             </div>
-            <table className="w-full border-collapse">
-              <thead>
-                <tr className="h-10 bg-surface-subtle border-b border-nw-line text-left">
-                  <th scope="col" className="px-4 text-[12px] font-semibold text-nw-muted">文件格式</th>
-                  <th scope="col" className="px-4 text-[12px] font-semibold text-nw-muted">解析方式</th>
-                  <th scope="col" className="px-4 text-[12px] font-semibold text-nw-muted">规则说明</th>
-                </tr>
-              </thead>
-              <tbody>
-                {[
-                  { fmt: 'PDF 文档', mode: '深度版面识别', tone: 'info' as const, desc: '自动分级探针，精准还原标题与表格' },
-                  { fmt: 'OFD 签章', mode: 'OFD 专用解析', tone: 'info' as const, desc: '提取版面与电子签章元数据' },
-                  { fmt: 'Excel 与 CSV', mode: '表格结构化解析', tone: 'success' as const, desc: '保留多级表头与单位，支持精确聚合查询' },
-                  { fmt: 'Word 与 Markdown', mode: '原生无损解析', tone: 'info' as const, desc: '保持章节大纲结构与条款引用关系' },
-                ].map((r) => (
-                  <tr key={r.fmt} className="h-12 border-b border-border-row last:border-b-0">
-                    <td className="px-4 text-[13px] font-medium text-nw-ink whitespace-nowrap">{r.fmt}</td>
-                    <td className="px-4 whitespace-nowrap">
-                      <AppBadge tone={r.tone}>{r.mode}</AppBadge>
-                    </td>
-                    <td className="px-4 text-[12px] text-nw-body">{r.desc}</td>
+            <div className="overflow-x-auto">
+              <table className="w-full min-w-[520px] border-collapse">
+                <thead>
+                  <tr className="h-10 bg-surface-subtle border-b border-nw-line text-left">
+                    <th scope="col" className="px-4 text-[12px] font-semibold text-nw-muted">文件格式</th>
+                    <th scope="col" className="px-4 text-[12px] font-semibold text-nw-muted">解析方式</th>
+                    <th scope="col" className="px-4 text-[12px] font-semibold text-nw-muted">规则说明</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody>
+                  {[
+                    { fmt: 'PDF 文档', mode: '深度版面识别', tone: 'info' as const, desc: '自动分级探针，精准还原标题与表格' },
+                    { fmt: 'OFD 签章', mode: 'OFD 专用解析', tone: 'info' as const, desc: '提取版面与电子签章元数据' },
+                    { fmt: 'Excel 与 CSV', mode: '表格结构化解析', tone: 'success' as const, desc: '保留多级表头与单位，支持精确聚合查询' },
+                    { fmt: 'Word 与 Markdown', mode: '原生无损解析', tone: 'info' as const, desc: '保持章节大纲结构与条款引用关系' },
+                  ].map((r) => (
+                    <tr key={r.fmt} className="h-12 border-b border-border-row last:border-b-0">
+                      <td className="px-4 text-[13px] font-medium text-nw-ink whitespace-nowrap">{r.fmt}</td>
+                      <td className="px-4 whitespace-nowrap">
+                        <AppBadge tone={r.tone}>{r.mode}</AppBadge>
+                      </td>
+                      <td className="px-4 text-[12px] text-nw-body">{r.desc}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
             {pipelineCheckResult && (
               <div className="px-4 py-2.5 bg-semantic-success-bg border-t border-semantic-success-border text-[12px] text-semantic-success-ink">
                 {pipelineCheckResult}
@@ -733,10 +824,11 @@ export function KnowledgeBasePage({
         </div>
 
         <section className="bg-canvas border border-nw-line rounded-[12px] overflow-hidden">
-          <div className="px-5 py-3.5 border-b border-nw-line">
+          <div className="px-4 sm:px-5 py-3.5 border-b border-nw-line">
             <h2 className="text-[14px] font-semibold text-nw-ink">配置变更与回滚记录</h2>
           </div>
-          <table className="w-full border-collapse">
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[620px] border-collapse">
             <thead>
               <tr className="h-10 bg-surface-subtle border-b border-nw-line text-left">
                 <th scope="col" className="px-4 text-[12px] font-semibold text-nw-muted">配置版本</th>
@@ -783,142 +875,192 @@ export function KnowledgeBasePage({
               ))}
             </tbody>
           </table>
+          </div>
         </section>
       </div>
     );
   }
 
-  return (
-    <div className="flex-1 min-h-0 flex overflow-hidden">
-      <aside className="w-[272px] shrink-0 bg-canvas border-r border-nw-line flex flex-col justify-between px-3 py-3.5 overflow-hidden">
-        <div className="flex flex-col gap-3 min-h-0 flex-1">
-          <div className="flex items-center justify-between px-1">
-            <span className="text-[13px] font-semibold text-nw-ink">知识库目录</span>
-            <AppButton variant="link" onClick={openCreateDir} className="text-[12px] gap-1">
-              <FolderPlus className="w-3.5 h-3.5" strokeWidth={1.75} />
-              创建
-            </AppButton>
-          </div>
-          <SearchInput value={dirSearch} onChange={setDirSearch} placeholder="筛选目录..." />
+  const selectedDirLabel =
+    selectedDirId === 'all'
+      ? '全部文档'
+      : flatDirs.find((d) => d.id === selectedDirId)?.name ?? '全部文档';
 
-          <div className="flex-1 overflow-y-auto scrollbar-thin flex flex-col gap-0.5 pr-0.5">
-            <button
-              type="button"
-              onClick={() => {
-                setSelectedDirId('all');
-                resetToFirstPage();
-              }}
-              className={cn(
-                'h-[34px] px-2.5 rounded-[8px] flex items-center justify-between text-[13px] transition-colors',
-                selectedDirId === 'all' ? 'bg-nav-active-bg text-nw-type-accent font-medium' : 'text-nw-ink [@media(hover:hover)_and_(pointer:fine)]:hover:bg-surface-muted',
-              )}
-            >
-              <span className="flex items-center gap-2 truncate">
-                <Folder className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} />
-                全部文档
-              </span>
-              <span className="text-[12px] text-nw-muted tabular-nums">{kbDocs.length}</span>
-            </button>
+  const renderDirectoryTreeContent = (closeOnSelect: boolean) => (
+    <>
+      <div className="flex flex-col gap-3 min-h-0 flex-1">
+        <div className="flex items-center justify-between px-1">
+          <span className="text-[13px] font-semibold text-nw-ink">知识库目录</span>
+          <AppButton
+            variant="link"
+            onClick={() => {
+              if (closeOnSelect) setMobileDirSheetOpen(false);
+              openCreateDir();
+            }}
+            className="text-[12px] gap-1"
+          >
+            <FolderPlus className="w-3.5 h-3.5" strokeWidth={1.75} />
+            创建
+          </AppButton>
+        </div>
+        <SearchInput value={dirSearch} onChange={setDirSearch} placeholder="筛选目录..." />
 
-            {kbDirs
-              .filter((d) => !dirSearch.trim() || d.name.includes(dirSearch.trim()) || d.children?.some((c) => c.name.includes(dirSearch.trim())))
-              .map((dir) => {
-                const isExpanded = expandedIds[dir.id] ?? true;
-                const active = selectedDirId === dir.id;
-                return (
-                  <div key={dir.id} className="flex flex-col gap-0.5">
-                    <div
-                      className={cn(
-                        'group h-[34px] px-1.5 rounded-[8px] flex items-center gap-1 transition-colors',
-                        active ? 'bg-nav-active-bg text-nw-type-accent font-medium' : 'text-nw-ink [@media(hover:hover)_and_(pointer:fine)]:hover:bg-surface-muted',
-                      )}
+        <div className="flex-1 overflow-y-auto scrollbar-thin flex flex-col gap-0.5 pr-0.5">
+          <button
+            type="button"
+            onClick={() => {
+              setSelectedDirId('all');
+              resetToFirstPage();
+              if (closeOnSelect) setMobileDirSheetOpen(false);
+            }}
+            className={cn(
+              'h-[34px] px-2.5 rounded-[8px] flex items-center justify-between text-[13px] transition-colors',
+              selectedDirId === 'all' ? 'bg-nav-active-bg text-nw-type-accent font-medium' : 'text-nw-ink [@media(hover:hover)_and_(pointer:fine)]:hover:bg-surface-muted',
+            )}
+          >
+            <span className="flex items-center gap-2 truncate">
+              <Folder className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} />
+              全部文档
+            </span>
+            <span className="text-[12px] text-nw-muted tabular-nums">{kbDocs.length}</span>
+          </button>
+
+          {kbDirs
+            .filter((d) => !dirSearch.trim() || d.name.includes(dirSearch.trim()) || d.children?.some((c) => c.name.includes(dirSearch.trim())))
+            .map((dir) => {
+              const isExpanded = expandedIds[dir.id] ?? true;
+              const active = selectedDirId === dir.id;
+              return (
+                <div key={dir.id} className="flex flex-col gap-0.5">
+                  <div
+                    className={cn(
+                      'group h-[34px] px-1.5 rounded-[8px] flex items-center gap-1 transition-colors',
+                      active ? 'bg-nav-active-bg text-nw-type-accent font-medium' : 'text-nw-ink [@media(hover:hover)_and_(pointer:fine)]:hover:bg-surface-muted',
+                    )}
+                  >
+                    <button
+                      type="button"
+                      aria-label={isExpanded ? `收起 ${dir.name}` : `展开 ${dir.name}`}
+                      onClick={() => setExpandedIds((prev) => ({ ...prev, [dir.id]: !isExpanded }))}
+                      className="w-5 h-5 inline-flex items-center justify-center text-nw-muted shrink-0"
                     >
-                      <button
-                        type="button"
-                        aria-label={isExpanded ? `收起 ${dir.name}` : `展开 ${dir.name}`}
-                        onClick={() => setExpandedIds((prev) => ({ ...prev, [dir.id]: !isExpanded }))}
-                        className="w-5 h-5 inline-flex items-center justify-center text-nw-muted shrink-0"
-                      >
-                        {dir.children?.length ? (
-                          isExpanded ? <ChevronDown className="w-3 h-3" strokeWidth={1.75} /> : <ChevronRight className="w-3 h-3" strokeWidth={1.75} />
-                        ) : null}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setSelectedDirId(dir.id);
-                          resetToFirstPage();
-                        }}
-                        className="flex-1 min-w-0 flex items-center gap-2 text-left text-[13px]"
-                      >
-                        {isExpanded ? <FolderOpen className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} /> : <Folder className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} />}
-                        <span className="truncate">{dir.name}</span>
-                      </button>
-                      <span className="text-[12px] text-nw-muted tabular-nums pr-1">{dirDocCount[dir.id] ?? 0}</span>
-                      <button
-                        type="button"
-                        aria-label={`编辑目录 ${dir.name}`}
-                        onClick={() => openEditDir(dir)}
-                        className="opacity-0 group-hover:opacity-100 focus:opacity-100 w-5 h-5 rounded-[4px] inline-flex items-center justify-center text-nw-muted [@media(hover:hover)_and_(pointer:fine)]:hover:text-nw-ink"
-                      >
-                        <Pencil className="w-3 h-3" strokeWidth={1.75} />
-                      </button>
-                    </div>
+                      {dir.children?.length ? (
+                        isExpanded ? <ChevronDown className="w-3 h-3" strokeWidth={1.75} /> : <ChevronRight className="w-3 h-3" strokeWidth={1.75} />
+                      ) : null}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedDirId(dir.id);
+                        resetToFirstPage();
+                        if (closeOnSelect) setMobileDirSheetOpen(false);
+                      }}
+                      className="flex-1 min-w-0 flex items-center gap-2 text-left text-[13px]"
+                    >
+                      {isExpanded ? <FolderOpen className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} /> : <Folder className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} />}
+                      <span className="truncate">{dir.name}</span>
+                    </button>
+                    <span className="text-[12px] text-nw-muted tabular-nums pr-1">{dirDocCount[dir.id] ?? 0}</span>
+                    <button
+                      type="button"
+                      aria-label={`编辑目录 ${dir.name}`}
+                      onClick={() => {
+                        if (closeOnSelect) setMobileDirSheetOpen(false);
+                        openEditDir(dir);
+                      }}
+                      className="opacity-100 md:opacity-0 [@media(hover:none)]:opacity-100 group-hover:opacity-100 focus:opacity-100 w-5 h-5 rounded-[4px] inline-flex items-center justify-center text-nw-muted [@media(hover:hover)_and_(pointer:fine)]:hover:text-nw-ink"
+                    >
+                      <Pencil className="w-3 h-3" strokeWidth={1.75} />
+                    </button>
+                  </div>
 
-                    {isExpanded && dir.children && (
-                      <div className="flex flex-col gap-0.5 pl-4">
-                        {dir.children.map((ch) => {
-                          const chActive = selectedDirId === ch.id;
-                          return (
-                            <div
-                              key={ch.id}
+                  {isExpanded && dir.children && (
+                    <div className="flex flex-col gap-0.5 pl-4">
+                      {dir.children.map((ch) => {
+                        const chActive = selectedDirId === ch.id;
+                        return (
+                          <div
+                            key={ch.id}
+                            className={cn(
+                              'group h-[34px] px-2 rounded-[8px] flex items-center gap-1.5 transition-colors',
+                              chActive ? 'bg-nav-active-bg text-nw-type-accent font-medium' : 'text-nw-body [@media(hover:hover)_and_(pointer:fine)]:hover:bg-surface-muted',
+                            )}
+                          >
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSelectedDirId(ch.id);
+                                resetToFirstPage();
+                                if (closeOnSelect) setMobileDirSheetOpen(false);
+                              }}
+                              className="flex-1 min-w-0 flex items-center gap-2 text-left text-[13px]"
+                            >
+                              <Folder className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} />
+                              <span className="truncate">{ch.name}</span>
+                            </button>
+                            <span className="text-[12px] text-nw-muted tabular-nums">{dirDocCount[ch.id] ?? 0}</span>
+                            <button
+                              type="button"
+                              aria-label={`编辑目录 ${ch.name}`}
+                              onClick={() => {
+                                if (closeOnSelect) setMobileDirSheetOpen(false);
+                                openEditDir(ch);
+                              }}
                               className={cn(
-                                'group h-[34px] px-2 rounded-[8px] flex items-center gap-1.5 transition-colors',
-                                chActive ? 'bg-nav-active-bg text-nw-type-accent font-medium' : 'text-nw-body [@media(hover:hover)_and_(pointer:fine)]:hover:bg-surface-muted',
+                                'w-5 h-5 rounded-[4px] inline-flex items-center justify-center text-nw-muted [@media(hover:hover)_and_(pointer:fine)]:hover:text-nw-type-accent',
+                                chActive ? 'opacity-100' : 'opacity-100 md:opacity-0 [@media(hover:none)]:opacity-100 group-hover:opacity-100 focus:opacity-100',
                               )}
                             >
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setSelectedDirId(ch.id);
-                                  resetToFirstPage();
-                                }}
-                                className="flex-1 min-w-0 flex items-center gap-2 text-left text-[13px]"
-                              >
-                                <Folder className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} />
-                                <span className="truncate">{ch.name}</span>
-                              </button>
-                              <span className="text-[12px] text-nw-muted tabular-nums">{dirDocCount[ch.id] ?? 0}</span>
-                              <button
-                                type="button"
-                                aria-label={`编辑目录 ${ch.name}`}
-                                onClick={() => openEditDir(ch)}
-                                className={cn(
-                                  'w-5 h-5 rounded-[4px] inline-flex items-center justify-center text-nw-muted [@media(hover:hover)_and_(pointer:fine)]:hover:text-nw-type-accent',
-                                  chActive ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 focus:opacity-100',
-                                )}
-                              >
-                                <Pencil className="w-3 h-3" strokeWidth={1.75} />
-                              </button>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-          </div>
+                              <Pencil className="w-3 h-3" strokeWidth={1.75} />
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
         </div>
+      </div>
 
-        <div className="pt-3 border-t border-nw-line flex items-center justify-between text-[12px] text-nw-muted px-1">
-          <span>{kb.storageLabel}</span>
-          <HardDrive className="w-3.5 h-3.5 text-nw-placeholder" strokeWidth={1.75} />
-        </div>
+      <div className="pt-3 border-t border-nw-line flex items-center justify-between text-[12px] text-nw-muted px-1">
+        <span>{kb.storageLabel}</span>
+        <HardDrive className="w-3.5 h-3.5 text-nw-placeholder" strokeWidth={1.75} />
+      </div>
+    </>
+  );
+
+  return (
+    <div className="flex-1 min-h-0 flex overflow-hidden">
+      <aside className="hidden lg:flex w-[264px] shrink-0 bg-canvas border-r border-nw-line flex-col justify-between px-3 py-3.5 overflow-hidden">
+        {renderDirectoryTreeContent(false)}
       </aside>
 
-      <div className="flex-1 min-w-0 overflow-y-auto scrollbar-thin px-6 py-4 flex flex-col gap-3.5">
-        <div className="flex flex-wrap items-center gap-2.5">
+      <AppSheet
+        open={mobileDirSheetOpen}
+        onOpenChange={setMobileDirSheetOpen}
+        title="知识库目录"
+        side="left"
+        width="xs"
+        noBodyPadding
+      >
+        <div className="flex flex-1 flex-col justify-between bg-canvas px-3 py-3.5 overflow-hidden">
+          {renderDirectoryTreeContent(true)}
+        </div>
+      </AppSheet>
+
+      <div className="flex-1 min-w-0 overflow-y-auto scrollbar-thin px-3.5 py-3.5 sm:px-6 sm:py-4 flex flex-col gap-3.5">
+        <div className="flex flex-wrap items-center gap-2 sm:gap-2.5">
+          <button
+            type="button"
+            onClick={() => setMobileDirSheetOpen(true)}
+            aria-label="打开知识库目录筛选"
+            className="lg:hidden inline-flex h-8 max-w-[160px] items-center gap-1.5 rounded-[8px] border border-border-control bg-canvas px-2.5 text-[12px] font-medium text-nw-ink"
+          >
+            <Folder className="w-3.5 h-3.5 text-nw-accent shrink-0" strokeWidth={1.75} />
+            <span className="truncate">{selectedDirLabel}</span>
+          </button>
           <SearchInput
             value={docSearch}
             onChange={(next) => {
@@ -926,9 +1068,9 @@ export function KnowledgeBasePage({
               resetToFirstPage();
             }}
             placeholder="搜索文件名、标准文号..."
-            className="w-[260px]"
+            className="w-full sm:w-[260px]"
           />
-          <div className="inline-flex items-center h-8 p-0.5 rounded-[8px] bg-surface-muted border border-nw-line">
+          <div className="inline-flex items-center h-8 p-0.5 rounded-[8px] bg-surface-muted border border-nw-line overflow-x-auto no-scrollbar max-w-full">
             {(
               [
                 ['all', '全部'],
@@ -945,7 +1087,7 @@ export function KnowledgeBasePage({
                   resetToFirstPage();
                 }}
                 className={cn(
-                  'h-7 px-3 rounded-[6px] text-[12px] font-medium transition-colors whitespace-nowrap',
+                  'h-7 px-3 rounded-[6px] text-[12px] font-medium transition-colors whitespace-nowrap shrink-0',
                   statusFilter === key ? 'bg-canvas text-nw-ink shadow-[0_1px_2px_rgba(16,31,69,0.06)]' : 'text-nw-muted [@media(hover:hover)_and_(pointer:fine)]:hover:text-nw-ink',
                 )}
               >
@@ -965,12 +1107,148 @@ export function KnowledgeBasePage({
           />
         </div>
 
-        <div
-          tabIndex={0}
-          role="region"
-          aria-label="知识库文档列表"
-          className="bg-canvas border border-nw-line rounded-[12px] overflow-x-auto"
-        >
+        {/* 移动端文档卡片列表 / 桌面平板语义数据表（按断点单渲染避免双份 DOM） */}
+        {!isTabletUp ? (
+          <div className="flex flex-col gap-2.5">
+            {table.getRowModel().rows.length === 0 ? (
+              <div className="bg-canvas border border-nw-line rounded-[12px] py-12 px-4 text-center text-[13px] text-nw-muted">
+                当前筛选条件下暂无文档，点击右上角上传文档添加内容。
+              </div>
+            ) : (
+              table.getRowModel().rows.map((row) => {
+                const doc = row.original;
+                const isParsing = doc.ingestStatus === 'PROCESSING' || doc.ingestStatus === 'QUEUED';
+                const isFailed = doc.ingestStatus === 'FAILED' || doc.ingestStatus === 'POISONED';
+                const progressValue = doc.ingestProgress ?? (doc.ingestStatus === 'QUEUED' ? 12 : 55);
+                return (
+                  <article
+                    key={doc.docUid}
+                    className="bg-canvas border border-nw-line rounded-[12px] p-3.5 flex flex-col gap-2.5"
+                  >
+                    <div className="flex items-start gap-2.5">
+                      <FileTypeIcon ext={doc.fileExt} />
+                      <div className="min-w-0 flex-1">
+                        <button
+                          type="button"
+                          onClick={() => onViewDocument(doc)}
+                          className="text-left text-[13.5px] font-semibold text-nw-ink leading-snug break-words"
+                        >
+                          {doc.title}
+                        </button>
+                        <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11.5px] text-nw-muted">
+                          <span className="font-mono">{doc.stdCode}</span>
+                          <span>·</span>
+                          <span>{doc.version}</span>
+                          <span>·</span>
+                          <span className="tabular-nums">{doc.pageCount} 页 / {doc.chunkCount} 切片</span>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <AppBadge
+                        tone={
+                          isFailed
+                            ? 'danger'
+                            : isParsing
+                              ? 'warning'
+                              : doc.lifecycleStatus === 'ABOLISHED'
+                                ? 'neutral'
+                                : 'success'
+                        }
+                        dense
+                      >
+                        {isFailed
+                          ? doc.ingestStatus === 'POISONED'
+                            ? '异常隔离'
+                            : '解析失败'
+                          : isParsing
+                            ? INGEST_STAGE_LABELS[doc.currentStage ?? ''] ?? '解析中'
+                            : doc.lifecycleStatus === 'ABOLISHED'
+                              ? '已废止'
+                              : '现行有效'}
+                      </AppBadge>
+                      {doc.tableCount > 0 && (
+                        <AppBadge tone="neutral" dense>{doc.tableCount} 表格</AppBadge>
+                      )}
+                      <span className="text-[11px] text-nw-muted ml-auto tabular-nums">
+                        {formatRelativeTime(doc.updatedAt)}
+                      </span>
+                    </div>
+
+                    {isParsing && (
+                      <AppProgress value={progressValue} ariaLabel={`${doc.title} 解析进度`} />
+                    )}
+
+                    {isFailed && (
+                      <p className="text-[12px] text-semantic-danger-ink break-words">
+                        {doc.errorDetail || doc.errorCode || (doc.ingestStatus === 'POISONED' ? '连续崩溃已熔断隔离' : '解析流水线异常')}
+                      </p>
+                    )}
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-border-row">
+                      <div className="flex items-center gap-2">
+                        <AppButton variant="primary" size="sm" onClick={() => onViewDocument(doc)}>
+                          查看解析
+                        </AppButton>
+                        <AppButton
+                          variant="outline"
+                          size="sm"
+                          onClick={() => {
+                            setTagDialogDoc(doc);
+                            setEditingDocTags(doc.tags);
+                          }}
+                        >
+                          标签
+                        </AppButton>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        {isParsing && doc.runUid ? (
+                          <AppButton
+                            variant="link"
+                            className="text-[12px] text-semantic-danger-ink"
+                            onClick={() => onCancelRun(doc.docUid, doc.runUid!)}
+                          >
+                            取消解析
+                          </AppButton>
+                        ) : isFailed && doc.retryable !== false ? (
+                          <AppButton
+                            variant="link"
+                            className="text-[12px]"
+                            onClick={() => onReparseDocument(doc.docUid)}
+                          >
+                            重试解析
+                          </AppButton>
+                        ) : (
+                          <AppButton
+                            variant="link"
+                            className="text-[12px]"
+                            onClick={() => onReparseDocument(doc.docUid)}
+                          >
+                            重新解析
+                          </AppButton>
+                        )}
+                        <AppButton
+                          variant="link"
+                          className="text-[12px] text-semantic-danger-ink"
+                          onClick={() => onDeleteDocument(doc.docUid)}
+                        >
+                          删除
+                        </AppButton>
+                      </div>
+                    </div>
+                  </article>
+                );
+              })
+            )}
+          </div>
+        ) : (
+          <div
+            tabIndex={0}
+            role="region"
+            aria-label="知识库文档列表"
+            className="bg-canvas border border-nw-line rounded-[12px] overflow-x-auto"
+          >
           <table className="w-full border-collapse">
             <thead>
               {table.getHeaderGroups().map((hg) => (
@@ -1006,9 +1284,10 @@ export function KnowledgeBasePage({
               )}
             </tbody>
           </table>
-        </div>
+          </div>
+        )}
 
-        <div className="flex items-center justify-between text-[12px] text-nw-muted pt-1">
+        <div className="flex flex-wrap items-center justify-between gap-2 text-[12px] text-nw-muted pt-1">
           <span className="tabular-nums">共 {filteredDocs.length} 份</span>
           <div className="flex items-center gap-1.5">
             <AppButton
@@ -1114,29 +1393,41 @@ export function KnowledgeBasePage({
         <div className="flex flex-col gap-2">
           <span className="text-[12px] font-medium text-nw-muted">待入库队列</span>
           {uploadQueue.map((item) => (
-            <div key={item.id} className="p-3 rounded-[10px] border border-nw-line bg-canvas flex flex-col gap-1.5">
+            <div
+              key={item.id}
+              className={cn(
+                'p-3 rounded-[10px] border bg-canvas flex flex-col gap-1.5',
+                item.uploadError ? 'border-semantic-danger-border' : 'border-nw-line',
+              )}
+            >
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[13px] font-medium text-nw-ink truncate">{item.fileName}</span>
                 <AppBadge
                   tone={
-                    item.precheckStatus === 'ready'
-                      ? 'success'
-                      : item.precheckStatus === 'vision_required'
-                        ? 'warning'
-                        : 'danger'
+                    item.uploadError
+                      ? 'danger'
+                      : item.precheckStatus === 'ready'
+                        ? 'success'
+                        : item.precheckStatus === 'vision_required'
+                          ? 'warning'
+                          : 'danger'
                   }
                 >
-                  {item.precheckStatus === 'ready'
-                    ? '通过预检'
-                    : item.precheckStatus === 'vision_required'
-                      ? '需视觉解析'
-                      : item.precheckStatus === 'encrypted'
-                        ? '文件已加密'
-                        : '重复跳过'}
+                  {item.uploadError
+                    ? '上传失败'
+                    : item.precheckStatus === 'ready'
+                      ? '通过预检'
+                      : item.precheckStatus === 'vision_required'
+                        ? '需视觉解析'
+                        : item.precheckStatus === 'encrypted'
+                          ? '文件已加密'
+                          : '重复跳过'}
                 </AppBadge>
               </div>
               <div className="flex items-center justify-between gap-2 text-[12px] text-nw-muted">
-                <span className="truncate">{item.precheckDetail}</span>
+                <span className={cn('truncate', item.uploadError && 'text-semantic-danger-ink')} title={item.uploadError || item.precheckDetail}>
+                  {item.uploadError || item.precheckDetail}
+                </span>
                 <div className="flex items-center gap-2 shrink-0 tabular-nums">
                   <span>{formatBytes(item.sizeBytes)}</span>
                   <AppButton

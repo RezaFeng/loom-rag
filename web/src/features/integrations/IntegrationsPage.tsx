@@ -9,9 +9,10 @@ import { formatEventTypeLabel, getSavedApiKey, kbApi, mapCredentialRow, mapTable
 import { callMcpTool, type McpCallResponse, type McpToolName } from '@/lib/mcp-client';
 import { useToast } from '@/components/ui/toast';
 import { cn } from '@/lib/utils';
-import type { ApiCredentialRow, DocumentRecord, StructuredTableMeta, SystemEventRow } from '@/types/console';
+import type { ApiCredentialRow, DocumentRecord, KnowledgeBaseSummary, StructuredTableMeta, SystemEventRow } from '@/types/console';
 
 const TOOL_CARDS: Array<{ name: McpToolName; desc: string }> = [
+  { name: 'kb_list_kbs', desc: '列出授权知识库' },
   { name: 'kb_search', desc: '多路混合检索' },
   { name: 'kb_inspect_doc', desc: '查看文档目录树' },
   { name: 'kb_read', desc: '精读条款正文' },
@@ -20,6 +21,8 @@ const TOOL_CARDS: Array<{ name: McpToolName; desc: string }> = [
 
 export interface IntegrationsPageProps {
   kbId: string;
+  kbs?: KnowledgeBaseSummary[];
+  onChangeKb?: (kbId: string) => void;
   isLiveMode: boolean;
   documents?: DocumentRecord[];
   activeTab: 'mcp' | 'rest' | 'events';
@@ -27,9 +30,20 @@ export interface IntegrationsPageProps {
   onKeysOpenChange: (open: boolean) => void;
 }
 
-export function IntegrationsPage({ kbId, isLiveMode, documents = [], activeTab, keysOpen, onKeysOpenChange }: IntegrationsPageProps) {
+export function IntegrationsPage({
+  kbId,
+  kbs = [],
+  onChangeKb,
+  isLiveMode,
+  documents = [],
+  activeTab,
+  keysOpen,
+  onKeysOpenChange,
+}: IntegrationsPageProps) {
   const { pushToast } = useToast();
-  const [selectedTool, setSelectedTool] = useState<McpToolName>('kb_query_table');
+  const [mcpScopeMode, setMcpScopeMode] = useState<'single' | 'all'>('single');
+  const [selectedTool, setSelectedTool] = useState<McpToolName>('kb_search');
+  const [kbKeywordInput, setKbKeywordInput] = useState('');
   const [tables, setTables] = useState<StructuredTableMeta[]>(isLiveMode ? [] : INITIAL_STRUCTURED_TABLES);
   const [selectedTableUid, setSelectedTableUid] = useState(isLiveMode ? '' : INITIAL_STRUCTURED_TABLES[0].tableUid);
   const [searchQuery, setSearchQuery] = useState(isLiveMode ? '' : 'L3 核心系统权限复核周期');
@@ -47,6 +61,12 @@ export function IntegrationsPage({ kbId, isLiveMode, documents = [], activeTab, 
   const [localTokenInput, setLocalTokenInput] = useState(getSavedApiKey());
 
   const originBase = typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:8080';
+  const mcpScopeValue = mcpScopeMode === 'all' ? '*' : kbId;
+  const boundMcpUrl =
+    mcpScopeMode === 'all'
+      ? `${originBase}/mcp?kb_id=*`
+      : `${originBase}/mcp?kb_id=${encodeURIComponent(kbId)}`;
+  const activeKbName = kbs.find((item) => item.kbId === kbId)?.name ?? kbId;
 
   const loadEvents = useCallback(() => {
     kbApi
@@ -131,7 +151,9 @@ export function IntegrationsPage({ kbId, isLiveMode, documents = [], activeTab, 
   const handleInvoke = async () => {
     setCalling(true);
     let args: Record<string, unknown> = {};
-    if (selectedTool === 'kb_search') {
+    if (selectedTool === 'kb_list_kbs') {
+      args = kbKeywordInput.trim() ? { keyword: kbKeywordInput.trim() } : {};
+    } else if (selectedTool === 'kb_search') {
       args = { query: effectiveSearchQuery, top_k: 5 };
     } else if (selectedTool === 'kb_inspect_doc') {
       args = { doc_uid: effectiveDocUid };
@@ -151,7 +173,7 @@ export function IntegrationsPage({ kbId, isLiveMode, documents = [], activeTab, 
         auto_correct_columns: true,
       };
     }
-    const res = await callMcpTool(kbId, selectedTool, args);
+    const res = await callMcpTool(mcpScopeValue, selectedTool, args);
     setResponse(res);
     setCalling(false);
   };
@@ -213,9 +235,10 @@ export function IntegrationsPage({ kbId, isLiveMode, documents = [], activeTab, 
       2,
     );
     return (
-      <div className="flex-1 overflow-y-auto scrollbar-thin px-6 py-5 flex flex-col gap-4 max-w-[960px]">
+      <div className="flex-1 overflow-y-auto scrollbar-thin px-3.5 py-4 sm:px-6 sm:py-5 flex flex-col gap-4 max-w-[960px]">
         {[
-          { label: 'MCP 服务地址', tag: 'Streamable HTTP', url: `${originBase}/mcp` },
+          { label: 'MCP 服务地址（当前目标知识库）', tag: 'Streamable HTTP', url: boundMcpUrl },
+          { label: 'MCP 服务地址（授权全部知识库）', tag: 'Streamable HTTP', url: `${originBase}/mcp?kb_id=*` },
           { label: 'Dify 外部知识库接口', tag: 'REST JSON', url: `${originBase}/v1/dify/retrieval` },
           { label: '标准混合检索接口', tag: 'REST JSON', url: `${originBase}/v1/retrieve` },
         ].map((ep) => (
@@ -246,9 +269,9 @@ export function IntegrationsPage({ kbId, isLiveMode, documents = [], activeTab, 
 
   if (activeTab === 'events') {
     return (
-      <div className="flex-1 overflow-y-auto scrollbar-thin px-6 py-5 flex flex-col gap-4">
+      <div className="flex-1 overflow-y-auto scrollbar-thin px-3.5 py-4 sm:px-6 sm:py-5 flex flex-col gap-4">
         <div className="bg-canvas border border-nw-line rounded-[12px] overflow-x-auto">
-          <div className="px-5 py-3.5 border-b border-nw-line flex items-center justify-between">
+          <div className="px-4 sm:px-5 py-3.5 border-b border-nw-line flex flex-wrap items-center justify-between gap-2">
             <h2 className="text-[14px] font-semibold text-nw-ink">增量事件流游标</h2>
             <div className="flex items-center gap-2">
               <AppBadge tone="info">支持单向网络拉取同步</AppBadge>
@@ -258,7 +281,7 @@ export function IntegrationsPage({ kbId, isLiveMode, documents = [], activeTab, 
               </AppButton>
             </div>
           </div>
-          <table className="w-full border-collapse">
+          <table className="w-full min-w-[540px] border-collapse">
             <thead>
               <tr className="h-10 bg-surface-subtle border-b border-nw-line text-left">
                 <th scope="col" className="px-4 text-[12px] font-semibold text-nw-muted">序号</th>
@@ -296,11 +319,70 @@ export function IntegrationsPage({ kbId, isLiveMode, documents = [], activeTab, 
   const metaJson = JSON.stringify(response?.metaCitations ?? { citations: {} }, null, 2);
 
   return (
-    <div className="flex-1 min-h-0 flex overflow-hidden p-5 gap-4 bg-page-bg">
-      <section className="w-[380px] shrink-0 bg-canvas border border-nw-line rounded-[12px] p-4 flex flex-col gap-4 overflow-y-auto scrollbar-thin">
+    <div className="flex-1 min-h-0 flex flex-col overflow-y-auto lg:overflow-hidden p-3.5 sm:p-5 gap-4 bg-page-bg">
+      <section className="shrink-0 bg-canvas border border-nw-line rounded-[12px] p-4 flex flex-col gap-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <h2 className="text-[14px] font-semibold text-nw-ink">Loom MCP 接入与目标知识库绑定</h2>
+            <AppBadge tone="info">Streamable HTTP</AppBadge>
+            <AppBadge tone={mcpScopeMode === 'all' ? 'violet' : 'success'}>
+              {mcpScopeMode === 'all' ? '全部授权知识库' : `锁定：${activeKbName}`}
+            </AppBadge>
+          </div>
+          <span className="text-[12px] text-nw-muted">
+            将下方地址直接粘贴至 Loom MCP 连接器，即可由 Loom 调用知识库工具
+          </span>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2.5">
+          <div className="inline-flex items-center rounded-[8px] border border-nw-line bg-surface-subtle p-0.5">
+            <button
+              type="button"
+              onClick={() => setMcpScopeMode('single')}
+              className={cn(
+                'px-3 py-1.5 rounded-[6px] text-[12px] font-medium transition-colors',
+                mcpScopeMode === 'single' ? 'bg-canvas text-nw-ink shadow-xs' : 'text-nw-muted hover:text-nw-ink',
+              )}
+            >
+              锁定单个目标知识库
+            </button>
+            <button
+              type="button"
+              onClick={() => setMcpScopeMode('all')}
+              className={cn(
+                'px-3 py-1.5 rounded-[6px] text-[12px] font-medium transition-colors',
+                mcpScopeMode === 'all' ? 'bg-canvas text-nw-ink shadow-xs' : 'text-nw-muted hover:text-nw-ink',
+              )}
+            >
+              授权全部知识库（Loom 自动选库）
+            </button>
+          </div>
+
+          {mcpScopeMode === 'single' && kbs.length > 0 && onChangeKb && (
+            <div className="flex items-center gap-2">
+              <span className="text-[12px] text-nw-body">目标知识库</span>
+              <AppSelect
+                compact
+                value={kbId}
+                onValueChange={onChangeKb}
+                options={kbs.map((item) => ({ value: item.kbId, label: `${item.name} (${item.kbId})` }))}
+                ariaLabel="MCP 目标知识库"
+              />
+            </div>
+          )}
+        </div>
+
+        <div className="flex flex-wrap sm:flex-nowrap items-center justify-between gap-2.5 bg-surface-subtle border border-nw-line rounded-[8px] px-3 py-2">
+          <code className="font-mono text-[12px] text-nw-ink truncate">{boundMcpUrl}</code>
+          <AppCopyButton content={boundMcpUrl} label="复制 MCP 地址" />
+        </div>
+      </section>
+
+      <div className="flex-1 min-h-0 flex flex-col lg:flex-row gap-4 lg:overflow-hidden">
+      <section className="w-full lg:w-[380px] shrink-0 bg-canvas border border-nw-line rounded-[12px] p-4 flex flex-col gap-4 lg:overflow-y-auto scrollbar-thin">
         <div className="flex flex-col gap-2">
           <span className="text-[13px] font-semibold text-nw-ink">MCP 工具</span>
-          <div className="grid grid-cols-2 gap-2.5">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
             {TOOL_CARDS.map((card) => {
               const active = selectedTool === card.name;
               return (
@@ -323,6 +405,18 @@ export function IntegrationsPage({ kbId, isLiveMode, documents = [], activeTab, 
 
         <div className="flex flex-col gap-3 pt-2 border-t border-nw-line">
           <span className="text-[12px] font-semibold text-nw-muted">工具入参配置</span>
+          {selectedTool === 'kb_list_kbs' && (
+            <div className="flex flex-col gap-1.5">
+              <label htmlFor="mcp-kb-keyword" className="text-[12px] text-nw-body">知识库名称或 ID 过滤（可选）</label>
+              <AppInput
+                id="mcp-kb-keyword"
+                value={kbKeywordInput}
+                onChange={(e) => setKbKeywordInput(e.target.value)}
+                placeholder="留空返回当前授权范围内的全部知识库"
+              />
+            </div>
+          )}
+
           {selectedTool === 'kb_search' && (
             <div className="flex flex-col gap-1.5">
               <label htmlFor="mcp-query" className="text-[12px] text-nw-body">检索问句</label>
@@ -412,6 +506,7 @@ export function IntegrationsPage({ kbId, isLiveMode, documents = [], activeTab, 
           </pre>
         </div>
       </section>
+      </div>
 
       {/* 04.02 API 密钥管理抽屉 */}
       <AppSheet
@@ -472,7 +567,8 @@ export function IntegrationsPage({ kbId, isLiveMode, documents = [], activeTab, 
         <div className="flex flex-col gap-2 pt-2 border-t border-nw-line">
           <span className="text-[12px] font-semibold text-nw-ink">接入端点</span>
           {[
-            ['MCP 服务', `${originBase}/mcp`],
+            ['MCP 服务（当前目标库）', boundMcpUrl],
+            ['MCP 服务（全部授权库）', `${originBase}/mcp?kb_id=*`],
             ['Dify 外部知识库', `${originBase}/v1/dify/retrieval`],
             ['标准混合检索', `${originBase}/v1/retrieve`],
           ].map(([label, url]) => (

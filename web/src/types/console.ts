@@ -221,15 +221,6 @@ export interface RetrievalResponseView {
   rawMeta: Record<string, unknown>;
 }
 
-export interface QaMessage {
-  id: string;
-  role: 'user' | 'assistant';
-  content: string;
-  steps?: { label: string; detail: string; durationMs: number }[];
-  amendmentAlert?: string;
-  citations?: { refNum: number; docUid: string; docTitle: string; stdCode: string; pageNo: number; excerpt: string; status: string; effectiveDate: string; tags: string[]; kvItems: [string, string][] }[];
-}
-
 export interface OntologyConceptNode {
   conceptUid: string;
   conceptCode: string;

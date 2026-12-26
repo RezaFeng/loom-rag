@@ -388,8 +388,245 @@ describe('企业知识库服务控制台', () => {
     expect(uploadedFormData).not.toBeNull();
     expect(uploadedFormData!.get('file')).toBeInstanceOf(File);
     expect(uploadedFormData!.get('title')).toBe('新上传制度.pdf');
+    expect(String(uploadedFormData!.get('client_doc_id') ?? '')).toContain('console:kb-live-upload:');
 
     await user.click(screen.getByRole('button', { name: '已就绪' }));
     expect(screen.getByText('已有规范.pdf')).toBeInTheDocument();
   });
+
+  it('在线模式下网络异常或超时绝不伪造成功文档，且失败项留在队列中展示真实错误原因', async () => {
+    const jsonResp = (data: unknown, status = 200) =>
+      new Response(JSON.stringify({ code: status, message: 'success', data }), {
+        status,
+        headers: { 'Content-Type': 'application/json' },
+      });
+
+    let uploadAttempt = 0;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.includes('/v1/health')) {
+        return jsonResp({ status: 'ok', app_name: 'loom-rag', env: 'test', components: {} });
+      }
+      if (url.includes('/v1/admin/kbs') && url.includes('/directories')) return jsonResp([]);
+      if (url.includes('/v1/admin/kbs') && url.includes('/releases')) {
+        return jsonResp({ active_release_code: 'default@1', items: [] });
+      }
+      if (url.includes('/v1/admin/kbs')) {
+        return jsonResp([
+          {
+            kb_id: 'kb-net-fail',
+            name: '网络异常回归库',
+            template_name: '制度标准解析模板',
+            embedding_model: 'sparse_local_v1',
+            doc_count: 0,
+            chunk_count: 0,
+            table_count: 0,
+            total_tokens: 0,
+            active_generation: 1,
+            config_version: '配置 v1',
+            ontology_enabled: true,
+            status: 'normal',
+            updated_at: '2026-12-25T10:00:00Z',
+          },
+        ]);
+      }
+      if (url.includes('/v1/documents/upload') && method === 'POST') {
+        uploadAttempt += 1;
+        if (uploadAttempt === 1) {
+          throw new TypeError('Failed to fetch');
+        }
+        const abortErr = new Error('The operation was aborted');
+        abortErr.name = 'AbortError';
+        throw abortErr;
+      }
+      if (url.includes('/v1/documents')) {
+        return jsonResp({ records: [], now_page: 1, total: 0 });
+      }
+      if (url.includes('/v1/admin/monitor/overview')) {
+        return jsonResp({ engines: [], online_engine_count: 2, total_engine_count: 4, qos: {}, activity: [], abnormal_documents: [] });
+      }
+      return jsonResp({});
+    });
+
+    const user = userEvent.setup();
+    renderConsole();
+    expect((await screen.findAllByText('网络异常回归库')).length).toBeGreaterThanOrEqual(1);
+
+    const nav = screen.getByRole('navigation', { name: '一级菜单' });
+    await user.click(within(nav).getByRole('button', { name: '知识库' }));
+    await user.click(screen.getByRole('button', { name: '上传文档' }));
+    const dialog = await screen.findByRole('dialog');
+    const fileInput = dialog.querySelector('input[type="file"]') as HTMLInputElement;
+
+    const sampleFile = new File([new Uint8Array([37, 80, 68, 70])], '网络故障测试.pdf', { type: 'application/pdf' });
+    await user.upload(fileInput, sampleFile);
+    await user.click(within(dialog).getByRole('button', { name: '开始上传与预检' }));
+
+    // 网络错误时：抽屉不关闭，队列保留失败项并展示“上传失败”与真实网络错误，绝不伪造 COMPLETED 文档
+    expect(await within(dialog).findByText('上传失败')).toBeInTheDocument();
+    expect(within(dialog).getByText(/网络连接异常或后端服务不可达/)).toBeInTheDocument();
+    expect(screen.queryByText(/24 切片/)).not.toBeInTheDocument();
+
+    // 第二次提交触发 AbortError 超时，同样不能伪造成功文档
+    await user.click(within(dialog).getByRole('button', { name: '开始上传与预检' }));
+    expect(await within(dialog).findByText(/请求超时/)).toBeInTheDocument();
+    expect(screen.queryByText(/24 切片/)).not.toBeInTheDocument();
+  });
+
+  it('在线模式 202 异步入库通过轮询 GET /v1/runs/{id} 刷新最终失败原因与重试入口', async () => {
+    const jsonResp = (data: unknown, status = 200) =>
+      new Response(JSON.stringify({ code: status, message: 'success', data }), {
+        status,
+        headers: { 'Content-Type': 'application/json' },
+      });
+
+    let runPollCount = 0;
+    const liveRecords: Array<Record<string, unknown>> = [];
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.includes('/v1/health')) {
+        return jsonResp({ status: 'ok', app_name: 'loom-rag', env: 'test', components: {} });
+      }
+      if (url.includes('/v1/admin/kbs') && url.includes('/directories')) return jsonResp([]);
+      if (url.includes('/v1/admin/kbs') && url.includes('/releases')) {
+        return jsonResp({ active_release_code: 'default@1', items: [] });
+      }
+      if (url.includes('/v1/admin/kbs')) {
+        return jsonResp([
+          {
+            kb_id: 'kb-run-poll',
+            name: '异步轮询回归库',
+            template_name: '制度标准解析模板',
+            embedding_model: 'sparse_local_v1',
+            doc_count: liveRecords.length,
+            chunk_count: 0,
+            table_count: 0,
+            total_tokens: 0,
+            active_generation: 1,
+            config_version: '配置 v1',
+            ontology_enabled: true,
+            status: 'normal',
+            updated_at: '2026-12-25T10:00:00Z',
+          },
+        ]);
+      }
+      if (url.includes('/v1/documents/upload') && method === 'POST') {
+        liveRecords.splice(0, liveRecords.length, {
+          doc_uid: 'doc-async-001',
+          kb_id: 'kb-run-poll',
+          title: '长文档扫描件.pdf',
+          mime_type: 'application/pdf',
+          std_series_key: 'DOC-v1',
+          active_version: 0,
+          latest_version: 1,
+          lifecycle_status: 'INGESTING',
+          ingest_status: 'QUEUED',
+          run_uid: 'run-async-001',
+          run_status: 'PENDING',
+          current_stage: 'queued',
+          ingest_progress: 10,
+          chunk_count: 0,
+          table_count: 0,
+          page_count: 1,
+          total_tokens: 0,
+          tags: [],
+          directory_id: '',
+          updated_at: '2026-12-25T10:05:00Z',
+        });
+        return jsonResp(
+          {
+            doc_uid: 'doc-async-001',
+            run_uid: 'run-async-001',
+            build_uid: 'build-async-001',
+            release_code: 'default@1',
+            doc_version: 1,
+            active_version: 0,
+            lifecycle_status: 'INGESTING',
+            ingest_status: 'QUEUED',
+            chunk_count: 0,
+            warnings: [],
+            idempotent_hit: false,
+          },
+          202,
+        );
+      }
+      if (url.includes('/v1/runs/run-async-001')) {
+        runPollCount += 1;
+        liveRecords.splice(0, liveRecords.length, {
+          doc_uid: 'doc-async-001',
+          kb_id: 'kb-run-poll',
+          title: '长文档扫描件.pdf',
+          mime_type: 'application/pdf',
+          std_series_key: 'DOC-v1',
+          active_version: 0,
+          latest_version: 1,
+          lifecycle_status: 'INGESTING',
+          ingest_status: 'FAILED',
+          run_uid: 'run-async-001',
+          run_status: 'FAILED',
+          current_stage: 'executing_pipeline',
+          ingest_progress: 0,
+          error_code: 'ERR_NO_VISION_PROVIDER',
+          error_detail: '未配置视觉模型，无法解析纯扫描页',
+          retryable: true,
+          chunk_count: 0,
+          table_count: 0,
+          page_count: 1,
+          total_tokens: 0,
+          tags: [],
+          directory_id: '',
+          updated_at: '2026-12-25T10:06:00Z',
+        });
+        return jsonResp({
+          run_uid: 'run-async-001',
+          tenant_id: 'default-tenant',
+          kb_id: 'kb-run-poll',
+          doc_uid: 'doc-async-001',
+          doc_version: 1,
+          generation: 1,
+          release_code: 'default@1',
+          build_uid: 'build-async-001',
+          run_epoch: 1,
+          run_status: 'FAILED',
+          current_stage: 'executing_pipeline',
+          checkpoint: null,
+          error_code: 'ERR_NO_VISION_PROVIDER',
+          error_detail: '未配置视觉模型，无法解析纯扫描页',
+          progress_pct: 0,
+          warnings: [],
+          retryable: true,
+          ingest_status: 'FAILED',
+        });
+      }
+      if (url.includes('/v1/documents')) {
+        return jsonResp({ records: liveRecords, now_page: 1, total: liveRecords.length });
+      }
+      if (url.includes('/v1/admin/monitor/overview')) {
+        return jsonResp({ engines: [], online_engine_count: 2, total_engine_count: 4, qos: {}, activity: [], abnormal_documents: [] });
+      }
+      return jsonResp({});
+    });
+
+    const user = userEvent.setup();
+    renderConsole();
+    expect((await screen.findAllByText('异步轮询回归库')).length).toBeGreaterThanOrEqual(1);
+
+    const nav = screen.getByRole('navigation', { name: '一级菜单' });
+    await user.click(within(nav).getByRole('button', { name: '知识库' }));
+    await user.click(screen.getByRole('button', { name: '上传文档' }));
+    const dialog = await screen.findByRole('dialog');
+    const fileInput = dialog.querySelector('input[type="file"]') as HTMLInputElement;
+
+    const samplePdf = new File([new Uint8Array([37, 80, 68, 70])], '长文档扫描件.pdf', { type: 'application/pdf' });
+    await user.upload(fileInput, samplePdf);
+    await user.click(within(dialog).getByRole('button', { name: '开始上传与预检' }));
+
+    // 轮询 GET /v1/runs/run-async-001 后自动更新出真实失败原因与“重试解析”操作按钮
+    expect(await screen.findByText('未配置视觉模型，无法解析纯扫描页', {}, { timeout: 6000 })).toBeInTheDocument();
+    expect(runPollCount).toBeGreaterThanOrEqual(1);
+    expect(screen.getByRole('button', { name: '重试解析' })).toBeInTheDocument();
+  }, 15000);
 });

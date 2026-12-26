@@ -157,7 +157,7 @@ export function MonitorPage({ isLiveMode, activeTab, degradeOpen, onDegradeOpenC
 
   if (activeTab === 'queues') {
     return (
-      <div className="flex-1 overflow-y-auto scrollbar-thin px-6 py-5 flex flex-col gap-4">
+      <div className="flex-1 overflow-y-auto scrollbar-thin px-3.5 py-4 sm:px-6 sm:py-5 flex flex-col gap-4">
         <div className="bg-canvas border border-nw-line rounded-[12px] p-5 flex flex-col gap-4">
           <h2 className="text-[14px] font-semibold text-nw-ink">任务并发配额与分时段限流</h2>
           {[
@@ -182,13 +182,13 @@ export function MonitorPage({ isLiveMode, activeTab, degradeOpen, onDegradeOpenC
 
   if (activeTab === 'components') {
     return (
-      <div className="flex-1 overflow-y-auto scrollbar-thin px-6 py-5 flex flex-col gap-4">
+      <div className="flex-1 overflow-y-auto scrollbar-thin px-3.5 py-4 sm:px-6 sm:py-5 flex flex-col gap-4">
         <div className="bg-canvas border border-nw-line rounded-[12px] overflow-hidden">
-          <div className="px-5 py-3.5 border-b border-nw-line flex items-center justify-between">
+          <div className="px-4 sm:px-5 py-3.5 border-b border-nw-line flex items-center justify-between">
             <h2 className="text-[14px] font-semibold text-nw-ink">基础组件与异常文档隔离</h2>
             <AppBadge tone="success">运行正常</AppBadge>
           </div>
-          <div className="p-5 grid grid-cols-2 lg:grid-cols-4 gap-3.5">
+          <div className="p-4 sm:p-5 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
             {infraStatus.map((item) => (
               <div key={item.name} className="p-4 rounded-[10px] border border-nw-line bg-surface-subtle flex items-center justify-between">
                 <span className="text-[13px] font-semibold text-nw-ink">{item.name}</span>
@@ -218,7 +218,7 @@ export function MonitorPage({ isLiveMode, activeTab, degradeOpen, onDegradeOpenC
   }
 
   return (
-    <div className="flex-1 overflow-y-auto scrollbar-thin px-6 py-5 flex flex-col gap-4">
+    <div className="flex-1 overflow-y-auto scrollbar-thin px-3.5 py-4 sm:px-6 sm:py-5 flex flex-col gap-4">
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
         {engines.map((eng) => (
           <div key={eng.key} className="bg-canvas border border-nw-line rounded-[10px] px-[18px] py-4 flex flex-col gap-2">
@@ -287,7 +287,7 @@ export function MonitorPage({ isLiveMode, activeTab, degradeOpen, onDegradeOpenC
             </AppBadge>
           </div>
           <div className="overflow-x-auto">
-            <table className="w-full border-collapse">
+            <table className="w-full min-w-[520px] border-collapse">
               <thead>
                 <tr className="h-10 bg-surface-subtle border-b border-nw-line text-left">
                   <th scope="col" className="px-4 text-[12px] font-semibold text-nw-muted">时间</th>
@@ -369,7 +369,7 @@ export function MonitorPage({ isLiveMode, activeTab, degradeOpen, onDegradeOpenC
 
         <div className="flex flex-col gap-3 pt-2 border-t border-nw-line">
           <span className="text-[12px] font-semibold text-nw-muted">分时段批量并发上限</span>
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div className="flex flex-col gap-1.5">
               <label htmlFor="day-quota" className="text-[12px] text-nw-body">日间上限 (08:00-20:00)</label>
               <AppInput id="day-quota" compact value={dayQuota} onChange={(e) => setDayQuota(e.target.value)} />

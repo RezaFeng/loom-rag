@@ -11,7 +11,7 @@ import { AppBadge } from '@/components/ui/badge';
 import { AppDialog, AppSheet } from '@/components/ui/overlays';
 import { AppInput, AppSelect, AppSwitch, SearchInput } from '@/components/ui/controls';
 import { DIMENSION_META, INITIAL_CONCEPTS, INITIAL_EDGES, INITIAL_RULES, INITIAL_TAGS, INITIAL_TOMBSTONES } from '@/data/demo-data';
-import { ApiClientError, kbApi } from '@/lib/api-client';
+import { formatApiError, kbApi } from '@/lib/api-client';
 import { useToast } from '@/components/ui/toast';
 import { cn } from '@/lib/utils';
 import type {
@@ -271,11 +271,11 @@ export function OntologyPage({
   const selectedConcept = concepts.find((c) => c.conceptUid === selectedConceptUid) ?? concepts[0];
 
   const handleReviewRule = async (assertionUid: string, action: 'APPROVE' | 'REJECT') => {
-    try {
-      await kbApi.reviewAssertion(kbId, assertionUid, action);
-    } catch (err) {
-      if (isLiveMode && err instanceof ApiClientError) {
-        pushToast(`规则审核失败：${err.message}`, 'danger');
+    if (isLiveMode) {
+      try {
+        await kbApi.reviewAssertion(kbId, assertionUid, action);
+      } catch (err) {
+        pushToast(`规则审核失败：${formatApiError(err)}`, 'danger');
         return;
       }
     }
@@ -295,6 +295,10 @@ export function OntologyPage({
       const [k, v] = part.split('=').map((s) => s.trim());
       if (k && v) facts[k] = v;
     }
+    if (!isLiveMode) {
+      setEvalResultText('离线演示评估：命中 1 条现行适用规则（每月执行权限复核），例外排除 0 条');
+      return;
+    }
     try {
       const res = await kbApi.evaluateApplicability(
         kbId,
@@ -305,15 +309,30 @@ export function OntologyPage({
       const statusText = OVERALL_STATUS_LABELS[String(res.overall_status ?? '')] ?? String(res.overall_status ?? '已核验');
       setEvalResultText(`评估完成：${statusText}，共核验 ${count} 条规则`);
     } catch (err) {
-      if (isLiveMode && err instanceof ApiClientError) {
-        pushToast(`适用性评估失败：${err.message}`, 'danger');
-        return;
-      }
-      setEvalResultText('离线演示评估：命中 1 条现行适用规则（每月执行权限复核），例外排除 0 条');
+      pushToast(`适用性评估失败：${formatApiError(err)}`, 'danger');
     }
   };
 
   const handleCreateRelation = async () => {
+    if (!isLiveMode) {
+      const newItem: OntologyRuleItem = {
+        assertionUid: `rule-new-${Date.now()}`,
+        conceptUid: relTarget,
+        conceptLabel: concepts.find((c) => c.conceptUid === relTarget)?.label ?? '核心业务系统',
+        subjectRef: relSubject,
+        predicateLabel: PREDICATE_LABELS[relType] ?? '适用于',
+        allOfText: relConditions.map((c) => `${c.key}=${c.val}`),
+        exceptIfText: relExceptions.map((c) => `${c.key}=${c.val}`),
+        exceptionNote: relExceptions.length > 0 ? '存在例外' : '—',
+        sourceRef: relSource,
+        reviewStatus: 'CANDIDATE',
+        validFrom: relEffective,
+      };
+      setRules((prev) => [newItem, ...prev]);
+      onCreateRelationOpenChange(false);
+      pushToast('已加入离线演示审核队列', 'info');
+      return;
+    }
     try {
       const created = await kbApi.createAssertion(kbId, {
         subject_ref: relSubject,
@@ -341,26 +360,7 @@ export function OntologyPage({
       onCreateRelationOpenChange(false);
       pushToast('已提交审核队列，核对通过后正式生效', 'success');
     } catch (err) {
-      if (isLiveMode && err instanceof ApiClientError) {
-        pushToast(`提交本体关系失败：${err.message}`, 'danger');
-        return;
-      }
-      const newItem: OntologyRuleItem = {
-        assertionUid: `rule-new-${Date.now()}`,
-        conceptUid: relTarget,
-        conceptLabel: concepts.find((c) => c.conceptUid === relTarget)?.label ?? '核心业务系统',
-        subjectRef: relSubject,
-        predicateLabel: PREDICATE_LABELS[relType] ?? '适用于',
-        allOfText: relConditions.map((c) => `${c.key}=${c.val}`),
-        exceptIfText: relExceptions.map((c) => `${c.key}=${c.val}`),
-        exceptionNote: relExceptions.length > 0 ? '存在例外' : '—',
-        sourceRef: relSource,
-        reviewStatus: 'CANDIDATE',
-        validFrom: relEffective,
-      };
-      setRules((prev) => [newItem, ...prev]);
-      onCreateRelationOpenChange(false);
-      pushToast('已加入离线演示审核队列', 'info');
+      pushToast(`提交本体关系失败：${formatApiError(err)}`, 'danger');
     }
   };
 
@@ -558,8 +558,8 @@ export function OntologyPage({
   if (activeTab === 'rules') {
     const visibleRules = rules.filter((r) => selectedRuleConcept === 'all' || r.conceptUid === selectedRuleConcept);
     return (
-      <div className="flex-1 min-h-0 flex overflow-hidden">
-        <aside className="w-[248px] shrink-0 bg-canvas border-r border-nw-line p-3.5 flex flex-col gap-2.5 overflow-y-auto scrollbar-thin">
+      <div className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden">
+        <aside className="hidden lg:flex w-[248px] shrink-0 bg-canvas border-r border-nw-line p-3.5 flex-col gap-2.5 overflow-y-auto scrollbar-thin">
           <span className="text-[13px] font-semibold text-nw-ink px-1">概念与分类</span>
           <button
             type="button"
@@ -586,7 +586,38 @@ export function OntologyPage({
           ))}
         </aside>
 
-        <div className="flex-1 min-w-0 overflow-y-auto scrollbar-thin px-6 py-4 flex flex-col gap-4">
+        {/* 移动端横向概念筛选条 */}
+        <div className="lg:hidden shrink-0 flex items-center gap-1.5 overflow-x-auto no-scrollbar border-b border-nw-line bg-canvas px-3.5 py-2.5">
+          <button
+            type="button"
+            onClick={() => setSelectedRuleConcept('all')}
+            className={cn(
+              'h-7 px-2.5 rounded-full text-[12px] whitespace-nowrap shrink-0 border transition-colors',
+              selectedRuleConcept === 'all'
+                ? 'border-border-accent-soft bg-nw-soft text-nw-type-accent font-medium'
+                : 'border-nw-line bg-surface-subtle text-nw-body',
+            )}
+          >
+            全部规则（{rules.length}）
+          </button>
+          {concepts.map((c) => (
+            <button
+              key={c.conceptUid}
+              type="button"
+              onClick={() => setSelectedRuleConcept(c.conceptUid)}
+              className={cn(
+                'h-7 px-2.5 rounded-full text-[12px] whitespace-nowrap shrink-0 border transition-colors',
+                selectedRuleConcept === c.conceptUid
+                  ? 'border-border-accent-soft bg-nw-soft text-nw-type-accent font-medium'
+                  : 'border-nw-line bg-surface-subtle text-nw-body',
+              )}
+            >
+              {c.label}
+            </button>
+          ))}
+        </div>
+
+        <div className="flex-1 min-w-0 overflow-y-auto scrollbar-thin px-3.5 py-3.5 sm:px-6 sm:py-4 flex flex-col gap-4">
           <div className="p-3.5 rounded-[10px] border border-nw-line bg-canvas flex flex-wrap items-center gap-2.5">
             <span className="text-[12px] font-semibold text-nw-ink shrink-0">适用性即时评估</span>
             <AppInput
@@ -594,7 +625,7 @@ export function OntologyPage({
               value={evalInput}
               onChange={(e) => setEvalInput(e.target.value)}
               placeholder="输入事实条件，例如：系统等级=L3, 部署模式=生产环境"
-              className="flex-1 min-w-[240px]"
+              className="flex-1 min-w-[180px]"
             />
             <AppButton variant="outline" size="sm" onClick={() => void handleEvaluateRules()}>
               执行评估
@@ -603,7 +634,7 @@ export function OntologyPage({
           </div>
 
           <div className="bg-canvas border border-nw-line rounded-[12px] overflow-x-auto">
-            <table className="w-full border-collapse">
+            <table className="w-full min-w-[640px] border-collapse">
               <thead>
                 <tr className="h-10 bg-surface-subtle border-b border-nw-line text-left">
                   <th scope="col" className="px-4 text-[12px] font-semibold text-nw-muted">来源条款与关系</th>
@@ -684,8 +715,8 @@ export function OntologyPage({
     });
 
     return (
-      <div className="flex-1 min-h-0 flex flex-col overflow-hidden px-6 py-4 gap-4">
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5 shrink-0">
+      <div className="flex-1 min-h-0 flex flex-col overflow-hidden px-3.5 py-3.5 sm:px-6 sm:py-4 gap-3.5 sm:gap-4">
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-3.5 shrink-0">
           {(() => {
             const candidateCount = isLiveMode ? tags.filter((t) => t.docFreq <= 1).length : 12;
             const aliasSeen = new Set<string>();
@@ -710,8 +741,39 @@ export function OntologyPage({
           ))}
         </div>
 
-        <div className="flex-1 min-h-0 flex gap-4 overflow-hidden">
-          <aside className="w-[220px] shrink-0 bg-canvas border border-nw-line rounded-[12px] p-3 flex flex-col gap-1 overflow-y-auto">
+        <div className="flex-1 min-h-0 flex flex-col lg:flex-row gap-3 sm:gap-4 overflow-hidden">
+          {/* 移动端横向维度筛选条 */}
+          <div className="lg:hidden shrink-0 flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+            <button
+              type="button"
+              onClick={() => setActiveDim('all')}
+              className={cn(
+                'h-7 px-2.5 rounded-full text-[12px] whitespace-nowrap shrink-0 border transition-colors',
+                activeDim === 'all'
+                  ? 'border-border-accent-soft bg-nw-soft text-nw-type-accent font-medium'
+                  : 'border-nw-line bg-canvas text-nw-body',
+              )}
+            >
+              全部 ({tags.length})
+            </button>
+            {(Object.keys(DIMENSION_META) as Array<CanonicalTagRecord['dimension']>).map((dim) => (
+              <button
+                key={dim}
+                type="button"
+                onClick={() => setActiveDim(dim)}
+                className={cn(
+                  'h-7 px-2.5 rounded-full text-[12px] whitespace-nowrap shrink-0 border transition-colors',
+                  activeDim === dim
+                    ? 'border-border-accent-soft bg-nw-soft text-nw-type-accent font-medium'
+                    : 'border-nw-line bg-canvas text-nw-body',
+                )}
+              >
+                {DIMENSION_META[dim].label} ({tags.filter((t) => t.dimension === dim).length})
+              </button>
+            ))}
+          </div>
+
+          <aside className="hidden lg:flex w-[220px] shrink-0 bg-canvas border border-nw-line rounded-[12px] p-3 flex-col gap-1 overflow-y-auto">
             <span className="text-[12px] font-semibold text-nw-muted px-2 pb-1">按分类维度筛选</span>
             <button
               type="button"
@@ -742,8 +804,8 @@ export function OntologyPage({
 
           <div className="flex-1 min-w-0 flex flex-col gap-3 overflow-hidden">
             <div className="flex flex-wrap items-center justify-between gap-2.5 shrink-0">
-              <SearchInput value={tagSearch} onChange={setTagSearch} placeholder="搜索标准标签或别名..." className="w-[260px]" />
-              <div className="flex items-center gap-2">
+              <SearchInput value={tagSearch} onChange={setTagSearch} placeholder="搜索标准标签或别名..." className="w-full sm:w-[260px]" />
+              <div className="flex flex-wrap items-center gap-2">
                 <AppButton variant="outline" size="sm" onClick={() => void handleExportDict()}>
                   <Download className="w-3.5 h-3.5" strokeWidth={1.75} />
                   专业词典导出
@@ -756,7 +818,7 @@ export function OntologyPage({
             </div>
 
             <div className="flex-1 overflow-auto bg-canvas border border-nw-line rounded-[12px]">
-              <table className="w-full border-collapse">
+              <table className="w-full min-w-[600px] border-collapse">
                 <thead>
                   <tr className="h-10 bg-surface-subtle border-b border-nw-line text-left sticky top-0">
                     <th scope="col" className="px-4 text-[12px] font-semibold text-nw-muted">标签名称</th>
@@ -888,7 +950,7 @@ export function OntologyPage({
 
   if (activeTab === 'versions') {
     return (
-      <div className="flex-1 overflow-y-auto scrollbar-thin px-6 py-5 flex flex-col gap-5">
+      <div className="flex-1 overflow-y-auto scrollbar-thin px-3.5 py-4 sm:px-6 sm:py-5 flex flex-col gap-5">
         <section className="bg-canvas border border-nw-line rounded-[12px] p-5 flex flex-col gap-4">
           <div className="flex items-center justify-between gap-3">
             <h2 className="text-[14px] font-semibold text-nw-ink">
@@ -963,7 +1025,7 @@ export function OntologyPage({
         <section className="flex flex-col gap-2.5">
           <h2 className="text-[14px] font-semibold text-nw-ink">已废止标准拦截名单</h2>
           <div className="bg-canvas border border-nw-line rounded-[12px] overflow-x-auto">
-            <table className="w-full border-collapse">
+            <table className="w-full min-w-[600px] border-collapse">
               <thead>
                 <tr className="h-10 bg-surface-subtle border-b border-nw-line text-left">
                   <th scope="col" className="px-4 text-[12px] font-semibold text-nw-muted">被禁止的旧标准文号</th>
@@ -1041,7 +1103,7 @@ export function OntologyPage({
               ariaLabel="替代新标准"
             />
           </div>
-          <div className="grid grid-cols-2 gap-3.5">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
             <div className="flex flex-col gap-1.5">
               <span className="text-[12px] font-medium text-nw-body">关系类型</span>
               <AppSelect
@@ -1083,12 +1145,12 @@ export function OntologyPage({
   const visibleEdges = edges.filter((e) => graphFilter === 'all' || e.kind === graphFilter);
 
   return (
-    <div className="flex-1 min-h-0 flex overflow-hidden">
-      <div className="flex-1 min-w-0 bg-page-bg p-5 flex flex-col gap-3 overflow-hidden">
+    <div className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-y-auto lg:overflow-hidden">
+      <div className="flex-1 min-w-0 bg-page-bg p-3.5 sm:p-5 flex flex-col gap-3 lg:overflow-hidden">
         <div className="flex flex-wrap items-center justify-between gap-2.5 shrink-0">
-          <div className="flex items-center gap-2">
-            <SearchInput value={graphSearch} onChange={setGraphSearch} placeholder="定位概念或条款..." className="w-[220px]" />
-            <div className="inline-flex items-center h-8 p-0.5 rounded-[8px] bg-surface-muted border border-nw-line">
+          <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+            <SearchInput value={graphSearch} onChange={setGraphSearch} placeholder="定位概念或条款..." className="w-full sm:w-[220px]" />
+            <div className="inline-flex items-center h-8 p-0.5 rounded-[8px] bg-surface-muted border border-nw-line overflow-x-auto no-scrollbar max-w-full">
               {(
                 [
                   ['all', '全部'],
@@ -1128,7 +1190,7 @@ export function OntologyPage({
           </div>
         </div>
 
-        <div className="flex-1 rounded-[12px] border border-nw-line bg-canvas overflow-auto scrollbar-thin relative p-6">
+        <div className="flex-1 min-h-[320px] sm:min-h-[400px] rounded-[12px] border border-nw-line bg-canvas overflow-auto scrollbar-thin relative p-4 sm:p-6">
           <div
             style={{ transform: `scale(${graphZoom / 100})`, transformOrigin: 'top left' }}
             className="relative w-[760px] h-[440px]"
@@ -1193,7 +1255,7 @@ export function OntologyPage({
       </div>
 
       {selectedConcept && (
-        <aside className="w-[312px] shrink-0 bg-canvas border-l border-nw-line p-5 flex flex-col gap-4 overflow-y-auto scrollbar-thin">
+        <aside className="w-full lg:w-[312px] shrink-0 bg-canvas border-t lg:border-t-0 lg:border-l border-nw-line p-4 sm:p-5 flex flex-col gap-4 lg:overflow-y-auto scrollbar-thin">
           <div className="flex items-start justify-between gap-2">
             <div className="min-w-0">
               <h2 className="text-[16px] font-semibold text-nw-ink truncate">{selectedConcept.label}</h2>
@@ -1258,7 +1320,7 @@ export function OntologyPage({
           <label htmlFor="rel-subject" className="text-[12px] font-medium text-nw-body">主体节点</label>
           <AppInput id="rel-subject" value={relSubject} onChange={(e) => setRelSubject(e.target.value)} />
         </div>
-        <div className="grid grid-cols-2 gap-3">
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <div className="flex flex-col gap-1.5">
             <span className="text-[12px] font-medium text-nw-body">关系类型</span>
             <AppSelect

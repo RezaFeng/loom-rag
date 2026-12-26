@@ -1,6 +1,6 @@
 import { buildHeaders } from '@/lib/api-client';
 
-export type McpToolName = 'kb_search' | 'kb_inspect_doc' | 'kb_read' | 'kb_query_table';
+export type McpToolName = 'kb_list_kbs' | 'kb_search' | 'kb_inspect_doc' | 'kb_read' | 'kb_query_table';
 
 export interface McpCallResponse {
   status: number;
@@ -21,13 +21,17 @@ function estimateTokens(value: unknown): number {
 }
 
 export async function callMcpTool(
-  kbId: string,
+  kbScope: string,
   name: McpToolName,
   args: Record<string, unknown>,
 ): Promise<McpCallResponse> {
   const start = performance.now();
-  const headers = buildHeaders({ kbId });
+  const isAllScope = kbScope === '*';
+  const headers = buildHeaders(isAllScope ? {} : { kbId: kbScope });
   headers.set('Content-Type', 'application/json');
+  const endpoint = isAllScope
+    ? '/mcp?kb_id=*'
+    : `/mcp?kb_id=${encodeURIComponent(kbScope)}`;
 
   const body = {
     jsonrpc: '2.0',
@@ -37,7 +41,7 @@ export async function callMcpTool(
   };
 
   try {
-    const response = await fetch('/mcp', {
+    const response = await fetch(endpoint, {
       method: 'POST',
       headers,
       body: JSON.stringify(body),
@@ -97,6 +101,48 @@ export function buildOfflineMcpFallback(
   args: Record<string, unknown>,
   durationMs: number,
 ): McpCallResponse {
+  if (name === 'kb_list_kbs') {
+    const keyword = String(args.keyword ?? '').trim().toLowerCase();
+    const allKbs = [
+      {
+        kb_id: 'default-kb',
+        name: '企业制度与合规库',
+        doc_count: 64,
+        chunk_count: 1018,
+        table_count: 32,
+        active_release_code: 'enterprise-standard@3',
+        is_default: true,
+      },
+      {
+        kb_id: 'product-arch-kb',
+        name: '产品技术文档库',
+        doc_count: 31,
+        chunk_count: 420,
+        table_count: 14,
+        active_release_code: 'enterprise-standard@2',
+        is_default: false,
+      },
+    ];
+    const items = keyword
+      ? allKbs.filter((k) => k.kb_id.toLowerCase().includes(keyword) || k.name.toLowerCase().includes(keyword))
+      : allKbs;
+    const payload = {
+      default_kb_id: 'default-kb',
+      scope_mode: 'all_authorized',
+      total: items.length,
+      knowledge_bases: items,
+      citations: {},
+    };
+    return {
+      status: 200,
+      durationMs: Math.max(14, durationMs),
+      tokenEstimate: estimateTokens(payload),
+      isLive: false,
+      result: payload,
+      metaCitations: { citations: {} },
+    };
+  }
+
   if (name === 'kb_query_table') {
     const payload = {
       table_uid: String(args.table_uid ?? 'tbl-access-matrix-2025'),

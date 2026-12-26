@@ -199,15 +199,84 @@ export async function fetchPagePreviewObjectUrl(
   return res.url;
 }
 
-export async function downloadDocumentRawFile(kbId: string, docUid: string, filename: string): Promise<void> {
+export async function fetchDocumentRawBlob(
+  kbId: string,
+  docUid: string,
+  signal?: AbortSignal,
+): Promise<{ blob: Blob; contentType: string }> {
   const response = await fetch(`/v1/documents/${encodeURIComponent(docUid)}/raw`, {
     headers: buildHeaders({ kbId }),
+    signal,
   });
   if (!response.ok) {
     await response.body?.cancel();
-    throw new ApiClientError('原件下载失败', response.status);
+    throw new ApiClientError('原件加载失败', response.status);
   }
   const blob = await response.blob();
+  return {
+    blob,
+    contentType: response.headers.get('content-type') ?? blob.type ?? '',
+  };
+}
+
+async function readBlobHeaderBytes(blob: Blob, maxBytes = 8): Promise<Uint8Array> {
+  const head = blob.slice(0, maxBytes);
+  if (typeof head.arrayBuffer === 'function') {
+    return new Uint8Array(await head.arrayBuffer());
+  }
+  return new Promise<Uint8Array>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      resolve(reader.result instanceof ArrayBuffer ? new Uint8Array(reader.result) : new Uint8Array());
+    };
+    reader.onerror = () => reject(reader.error ?? new Error('读取文件头失败'));
+    reader.readAsArrayBuffer(head);
+  });
+}
+
+export async function normalizeRawDocumentFile(
+  blob: Blob,
+  filename: string,
+  fallbackMime = '',
+): Promise<File> {
+  const bytes = await readBlobHeaderBytes(blob, 8);
+  const isZipOoxml =
+    bytes.length >= 4 &&
+    bytes[0] === 0x50 &&
+    bytes[1] === 0x4b &&
+    bytes[2] === 0x03 &&
+    bytes[3] === 0x04;
+  const isPdf =
+    bytes.length >= 5 &&
+    bytes[0] === 0x25 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x44 &&
+    bytes[3] === 0x46 &&
+    bytes[4] === 0x2d;
+
+  let resolvedName = filename || 'document';
+  let resolvedMime = fallbackMime || blob.type || 'application/octet-stream';
+
+  if (isZipOoxml) {
+    if (/\.doc$/i.test(resolvedName)) {
+      resolvedName = resolvedName.replace(/\.doc$/i, '.docx');
+      resolvedMime = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+    } else if (/\.xls$/i.test(resolvedName)) {
+      resolvedName = resolvedName.replace(/\.xls$/i, '.xlsx');
+      resolvedMime = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+    } else if (/\.ppt$/i.test(resolvedName)) {
+      resolvedName = resolvedName.replace(/\.ppt$/i, '.pptx');
+      resolvedMime = 'application/vnd.openxmlformats-officedocument.presentationml.presentation';
+    }
+  } else if (isPdf) {
+    resolvedMime = 'application/pdf';
+  }
+
+  return new File([blob], resolvedName, { type: resolvedMime });
+}
+
+export async function downloadDocumentRawFile(kbId: string, docUid: string, filename: string): Promise<void> {
+  const { blob } = await fetchDocumentRawBlob(kbId, docUid);
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement('a');
   anchor.href = url;
@@ -834,23 +903,303 @@ export function mapChunkRecords(records: Array<Record<string, unknown>>): Docume
   });
 }
 
-export function mapDomOutlineNodes(rawNodes: Array<Record<string, unknown>>): DomOutlineNode[] {
-  return rawNodes.map((node, idx) => {
-    const pageNo = Number(node.page_no ?? 1);
-    const text = String(node.text ?? '');
-    const rawChildren = Array.isArray(node.children) ? (node.children as Array<Record<string, unknown>>) : [];
-    const mappedChildren = rawChildren.length > 0 ? mapDomOutlineNodes(rawChildren) : undefined;
-    const approxTokens = Number(node.token_count ?? 0) || Math.max(1, Math.round(text.length / 2));
+const OUTLINE_TOC_HEADER_RE = /^(?:(?:图\s*表|插\s*图|附\s*表)\s*)?(?:目\s*[录次]|contents|table\s+of\s+contents)$/i;
+const OUTLINE_TOC_LINE_RE = /(?:\.{3,}|…{2,}|·{3,})\s*(?:第?\s*\d{1,4}\s*页?|[IVXLCDMivxlcdm]{1,6})\s*$/;
+const OUTLINE_SENTENCE_END_RE = /[。；！？…;!?：:]\s*$/;
+const OUTLINE_KV_COLON_RE = /^[\u4e00-\u9fffA-Za-z0-9（）()/－_\s-]{2,14}[：:]\s*\S/;
+const OUTLINE_STRUCTURAL_COLON_RE = /^(?:第\s*[一二三四五六七八九十百千\d]+\s*[篇编章节条]|附\s*[录件表图]\s*[A-Za-z\d一二三四五六七八九十]*)/;
+const OUTLINE_MATH_FRAG_RE = /^\d+(?:\.\d+)?\s*[×xX*+=<>≤≥]$/;
+const OUTLINE_BARE_MULTI_DOT_RE = /^[1-9]\d?(?:\.\d{1,3}){2,7}$/;
+const OUTLINE_MULTI_DOT_HEADING_RE = /^(?<num>[1-9]\d?(?:\.\d{1,3}){2,7})\s+(?<rest>\S.*)$/;
+const OUTLINE_NORM_CLAUSE_RE = /^[1-9]\d?(?:\.\d+)+\s*(?:本文件|本规程|本标准|本规范|本办法|本制度|本细则|本方案|凡在|凡属|所有|严禁|禁止|不得)/;
+const OUTLINE_PART_RE = /^第\s*[一二三四五六七八九十百千\d]+\s*(?:部分|[篇编])/;
+const OUTLINE_CHAPTER_RE = /^第\s*(?<num>[一二三四五六七八九十百千\d]+)\s*章/;
+const OUTLINE_APPENDIX_RE = /^(?:附\s*[录件]\s*[A-Za-z\d一二三四五六七八九十]+|前\s*言|引\s*言|编\s*制\s*说\s*明|参\s*考\s*文\s*献|索\s*引|致\s*谢)/;
+const OUTLINE_SECTION_RE = /^第\s*[一二三四五六七八九十百千\d]+\s*节/;
+const OUTLINE_CN_ENUM1_RE = /^[一二三四五六七八九十百]+、/;
+const OUTLINE_CN_ENUM2_RE = /^[（(][一二三四五六七八九十百]+[)）]/;
+const OUTLINE_CLAUSE_RE = /^第\s*[\d.一二三四五六七八九十百千]+\s*条/;
+const OUTLINE_DOTTED_RE = /^(?<num>[1-9]\d?(?:\.\d{1,3}){0,7})(?:\s+|(?=[A-Za-z\u4e00-\u9fff《（(“]))(?<rest>\S.*)$/;
+const OUTLINE_UNIT_AFTER_NUM_RE = /^(?:kV|V|kA|A|MW|kW|W|Hz|mm|cm|m|km|㎡|kg|g|t|MPa|kPa|kN|TB|GB|MB|KB|ms|%|℃|年|月|日|时|分|秒|人|台|套|处|项|个|条|页|张|次|级|号|层|跨|米|吨)\b/i;
+const OUTLINE_SUB_ENUM_RE = /^(?:[（(]\d{1,3}[)）]|\d{1,3}[）)]|[①-⑳])/;
+const OUTLINE_CN_DIGIT_MAP: Record<string, number> = {
+  一: 1,
+  二: 2,
+  三: 3,
+  四: 4,
+  五: 5,
+  六: 6,
+  七: 7,
+  八: 8,
+  九: 9,
+  十: 10,
+};
+
+function parseChineseOrArabicChapterNum(raw: string): string | null {
+  const s = raw.trim();
+  if (/^\d+$/.test(s)) return String(Number(s));
+  if (s in OUTLINE_CN_DIGIT_MAP) return String(OUTLINE_CN_DIGIT_MAP[s]);
+  if (s.startsWith('十') && s.length === 2 && s[1] in OUTLINE_CN_DIGIT_MAP) {
+    return String(10 + OUTLINE_CN_DIGIT_MAP[s[1]]);
+  }
+  return null;
+}
+
+function isPseudoOutlineTitle(title: string): boolean {
+  const s = title.replace(/\s+/g, ' ').trim();
+  if (!s) return true;
+  if (OUTLINE_TOC_HEADER_RE.test(s) || OUTLINE_TOC_LINE_RE.test(s)) return true;
+  if (OUTLINE_SENTENCE_END_RE.test(s)) return true;
+  if (OUTLINE_MATH_FRAG_RE.test(s)) return true;
+  if (OUTLINE_KV_COLON_RE.test(s) && !OUTLINE_STRUCTURAL_COLON_RE.test(s)) return true;
+  if (OUTLINE_NORM_CLAUSE_RE.test(s)) return true;
+  const cjkLen = (s.match(/[\u4e00-\u9fff]/g) ?? []).length;
+  const commaCount = (s.match(/[，,]/g) ?? []).length;
+  if (cjkLen > 40 || s.length > 90) return true;
+  if (commaCount >= 2 || (commaCount >= 1 && cjkLen > 20)) return true;
+  return false;
+}
+
+interface FlatRawDomNode {
+  nodeId: string;
+  kind: string;
+  title: string;
+  text: string;
+  level: number;
+  pageNo: number;
+  pageRange?: string;
+  tokenCount: number;
+  keyItems?: string[];
+}
+
+function flattenBodyDomNodes(rawNodes: Array<Record<string, unknown>>, out: FlatRawDomNode[] = []): FlatRawDomNode[] {
+  for (let i = 0; i < rawNodes.length; i += 1) {
+    const node = rawNodes[i];
+    const layer = String(node.layer ?? 'BODY').toUpperCase();
+    const kind = String(node.kind ?? 'paragraph').toLowerCase();
+    if (layer === 'BODY' && kind !== 'toc' && kind !== 'table' && kind !== 'figure' && kind !== 'image' && kind !== 'furniture') {
+      const pageNo = Math.max(1, Number(node.page_no ?? 1));
+      const text = String(node.text ?? '');
+      const title = String(node.title ?? '').replace(/\s+/g, ' ').trim();
+      const approxTokens = Number(node.token_count ?? 0) || Math.max(1, Math.round((text.length || title.length) / 2));
+      out.push({
+        nodeId: String(node.node_id ?? node.nodeId ?? `node-${out.length}`),
+        kind,
+        title,
+        text: text.trim(),
+        level: Math.max(1, Number(node.level ?? 1)),
+        pageNo,
+        pageRange: node.pageRange ? String(node.pageRange) : undefined,
+        tokenCount: approxTokens,
+        keyItems: Array.isArray(node.key_items) ? node.key_items.map(String) : undefined,
+      });
+    }
+    const children = Array.isArray(node.children) ? (node.children as Array<Record<string, unknown>>) : [];
+    if (children.length > 0) {
+      flattenBodyDomNodes(children, out);
+    }
+  }
+  return out;
+}
+
+interface HeadingSignature {
+  rank: number;
+  chapterNum?: string | null;
+  dottedSegments?: string[];
+  rawLevel: number;
+  isUnnumbered: boolean;
+}
+
+function classifyHeadingSignature(title: string, rawLevel: number, hasChapterAncestor: boolean): HeadingSignature {
+  const s = title.replace(/\s+/g, ' ').trim();
+  if (OUTLINE_PART_RE.test(s)) return { rank: 10, rawLevel, isUnnumbered: false };
+  const chapMatch = OUTLINE_CHAPTER_RE.exec(s);
+  if (chapMatch) {
     return {
-      nodeId: String(node.node_id ?? node.nodeId ?? `node-${idx}`),
-      title: String(node.title || node.kind || `节点 ${idx + 1}`),
-      level: Number(node.level ?? 1),
-      pageRange: String(node.pageRange ?? `第 ${pageNo} 页`),
-      tokenCount: approxTokens,
-      keyItems: Array.isArray(node.key_items) ? node.key_items.map(String) : undefined,
-      children: mappedChildren,
+      rank: 20,
+      chapterNum: parseChineseOrArabicChapterNum(chapMatch.groups?.num ?? ''),
+      rawLevel,
+      isUnnumbered: false,
     };
-  });
+  }
+  if (OUTLINE_APPENDIX_RE.test(s)) return { rank: 20, rawLevel, isUnnumbered: false };
+  if (OUTLINE_SECTION_RE.test(s)) return { rank: 30, rawLevel, isUnnumbered: false };
+  if (OUTLINE_CN_ENUM1_RE.test(s)) return { rank: 40, rawLevel, isUnnumbered: false };
+  if (OUTLINE_CN_ENUM2_RE.test(s)) return { rank: 50, rawLevel, isUnnumbered: false };
+  if (OUTLINE_CLAUSE_RE.test(s)) return { rank: 75, rawLevel, isUnnumbered: false };
+
+  const dottedMatch = OUTLINE_DOTTED_RE.exec(s);
+  if (dottedMatch?.groups?.num) {
+    const rest = dottedMatch.groups.rest ?? '';
+    const segments = dottedMatch.groups.num.split('.');
+    if (segments.length > 1 || !OUTLINE_UNIT_AFTER_NUM_RE.test(rest)) {
+      const rank = segments.length === 1 ? (hasChapterAncestor ? 60 : 20) : 50 + segments.length * 10;
+      return { rank, dottedSegments: segments, rawLevel, isUnnumbered: false };
+    }
+  }
+
+  if (OUTLINE_SUB_ENUM_RE.test(s)) return { rank: 145, rawLevel, isUnnumbered: false };
+  return { rank: 20 + Math.max(0, Math.min(8, rawLevel) - 1) * 15, rawLevel, isUnnumbered: true };
+}
+
+function isDottedPrefix(parentSegs: string[], childSegs: string[]): boolean {
+  if (parentSegs.length >= childSegs.length) return false;
+  for (let i = 0; i < parentSegs.length; i += 1) {
+    if (parentSegs[i] !== childSegs[i]) return false;
+  }
+  return true;
+}
+
+/**
+ * 将后端 DOMNode.to_tree_dict 树提炼为干净的多级目录大纲（支持 1~8+ 层标题嵌套）：
+ * - 彻底过滤无标题正文 paragraph / table / figure / toc 节点与伪标题
+ * - 兼容修复断行单字尾段（如 `1.1 工程基本情` + `况`）与独立多级编号行（如 `1.2.1.1` + 标题行）
+ * - 基于编号前缀与结构层级栈准确还原 3~8 层父子嵌套关系
+ */
+export function mapDomOutlineNodes(rawNodes: Array<Record<string, unknown>>): DomOutlineNode[] {
+  const flat = flattenBodyDomNodes(rawNodes);
+  if (flat.length === 0) return [];
+
+  // 1. 提取合法标题流，同时修复被拆断的单字尾段与独立多级数字编号（如 1.2.1.1 + 标题行）
+  const headings: FlatRawDomNode[] = [];
+  for (let i = 0; i < flat.length; i += 1) {
+    const curr = flat[i];
+    const next = i + 1 < flat.length ? flat[i + 1] : null;
+
+    // 1a) 已有标题（含 heading 节点与显式带 title 的节点）
+    if (curr.title.length > 0) {
+      let resolvedTitle = curr.title;
+      // 修复单汉字尾段断行（如 "1.1 工程基本情" + 紧随段落 "况"）
+      if (
+        next &&
+        !next.title &&
+        next.kind === 'paragraph' &&
+        next.pageNo === curr.pageNo &&
+        /^[\u4e00-\u9fff]$/.test(next.text) &&
+        !['无', '略', '空', '是', '否'].includes(next.text)
+      ) {
+        resolvedTitle = `${resolvedTitle}${next.text}`;
+        i += 1;
+      }
+      if (!isPseudoOutlineTitle(resolvedTitle)) {
+        headings.push({ ...curr, title: resolvedTitle });
+      }
+      continue;
+    }
+
+    // 1b) 独立多级编号段落（>= 2 个点，如 "1.2.1.1"）+ 紧随短标题段落
+    if (
+      curr.kind === 'paragraph' &&
+      OUTLINE_BARE_MULTI_DOT_RE.test(curr.text) &&
+      next &&
+      !next.title &&
+      next.kind === 'paragraph' &&
+      next.pageNo === curr.pageNo &&
+      !next.text.includes('\n') &&
+      next.text.length >= 1 &&
+      next.text.length <= 36 &&
+      !OUTLINE_BARE_MULTI_DOT_RE.test(next.text)
+    ) {
+      const mergedTitle = `${curr.text} ${next.text}`.replace(/\s+/g, ' ').trim();
+      if (!isPseudoOutlineTitle(mergedTitle)) {
+        headings.push({
+          ...curr,
+          kind: 'heading',
+          title: mergedTitle,
+          level: Math.min(8, curr.text.split('.').length),
+        });
+        i += 1;
+        continue;
+      }
+    }
+
+    // 1c) 单行多级编号段落（如 "1.2.1.1 集中线荷载大于 20kN/m 的梁"）
+    if (
+      curr.kind === 'paragraph' &&
+      !curr.text.includes('\n') &&
+      curr.text.length <= 42 &&
+      OUTLINE_MULTI_DOT_HEADING_RE.test(curr.text)
+    ) {
+      const clean = curr.text.replace(/\s+/g, ' ').trim();
+      if (!isPseudoOutlineTitle(clean)) {
+        const dots = (OUTLINE_MULTI_DOT_HEADING_RE.exec(clean)?.groups?.num.split('.').length ?? 3);
+        headings.push({
+          ...curr,
+          kind: 'heading',
+          title: clean,
+          level: Math.min(8, dots),
+        });
+      }
+    }
+  }
+
+  if (headings.length === 0) return [];
+
+  // 2. 基于编号前缀与结构层级栈构建 1~8+ 层嵌套树
+  const roots: DomOutlineNode[] = [];
+  const stack: Array<{ node: DomOutlineNode; sig: HeadingSignature }> = [];
+
+  for (const h of headings) {
+    const hasChapterAncestor = stack.some((item) => item.sig.chapterNum !== undefined);
+    const sig = classifyHeadingSignature(h.title, h.level, hasChapterAncestor);
+
+    let parentEntry: { node: DomOutlineNode; sig: HeadingSignature } | null = null;
+
+    if (sig.dottedSegments && sig.dottedSegments.length >= 2) {
+      // 优先匹配最近的数字前缀祖先（例如 1.2.1.1 -> 1.2.1，1.2.1 -> 1.2，1.2 -> 1）
+      for (let sIdx = stack.length - 1; sIdx >= 0; sIdx -= 1) {
+        const candidate = stack[sIdx];
+        if (candidate.sig.dottedSegments && isDottedPrefix(candidate.sig.dottedSegments, sig.dottedSegments)) {
+          stack.length = sIdx + 1;
+          parentEntry = candidate;
+          break;
+        }
+        if (
+          sig.dottedSegments.length === 2 &&
+          candidate.sig.chapterNum &&
+          candidate.sig.chapterNum === sig.dottedSegments[0]
+        ) {
+          stack.length = sIdx + 1;
+          parentEntry = candidate;
+          break;
+        }
+      }
+    }
+
+    if (!parentEntry) {
+      while (stack.length > 0) {
+        const top = stack[stack.length - 1];
+        if (sig.isUnnumbered && !top.sig.isUnnumbered) {
+          if (sig.rawLevel > top.node.level) break;
+        } else if (top.sig.rank < sig.rank) {
+          break;
+        }
+        stack.pop();
+      }
+      parentEntry = stack.length > 0 ? stack[stack.length - 1] : null;
+    }
+
+    const depth = stack.length + 1;
+    const outlineNode: DomOutlineNode = {
+      nodeId: h.nodeId,
+      title: h.title,
+      level: depth,
+      pageRange: h.pageRange ?? `第 ${h.pageNo} 页`,
+      tokenCount: h.tokenCount,
+      keyItems: h.keyItems,
+    };
+
+    if (parentEntry) {
+      if (!parentEntry.node.children) parentEntry.node.children = [];
+      parentEntry.node.children.push(outlineNode);
+    } else {
+      roots.push(outlineNode);
+    }
+
+    stack.push({ node: outlineNode, sig });
+  }
+
+  return roots;
 }
 
 export function mapTableMeta(rows: Array<Record<string, unknown>>): StructuredTableMeta[] {
@@ -965,6 +1314,157 @@ export function formatTraceDetail(detail: unknown): string {
 export function formatFacetLabel(rawKey: string): string {
   const parts = rawKey.split(':');
   return parts.length > 1 ? parts.slice(1).join(':') : rawKey;
+}
+
+const DOC_FILENAME_EXT_RE =
+  /\.(?:pdf|ofd|docx?|xlsx?|xlsm|csv|tsv|pptx?|md|markdown|txt|html?|rtf|wps|odt|ods|odp)$/i;
+
+function normalizeTitleForCompare(raw: string): string {
+  return raw
+    .replace(DOC_FILENAME_EXT_RE, '')
+    .replace(/\s+/g, '')
+    .trim()
+    .toLowerCase();
+}
+
+function isDocTitleSegment(segment: string, docTitle?: string): boolean {
+  const trimmed = segment.trim();
+  if (!trimmed) return false;
+  if (DOC_FILENAME_EXT_RE.test(trimmed)) return true;
+  if (!docTitle) return false;
+  const normDoc = normalizeTitleForCompare(docTitle);
+  if (!normDoc) return false;
+  const normSeg = normalizeTitleForCompare(trimmed);
+  if (normSeg === normDoc) return true;
+  if (trimmed.endsWith('…')) {
+    const prefix = normalizeTitleForCompare(trimmed.slice(0, -1));
+    if (prefix.length >= 4 && normDoc.startsWith(prefix)) return true;
+  }
+  return false;
+}
+
+/**
+ * 剥离 `headingPath` 首位重复的文档文件名，仅保留章节相对路径（前言/封面无章节时返回空串）。
+ */
+export function formatRelativeHeadingPath(headingPath: string, docTitle?: string): string {
+  const parts = headingPath
+    .split(/\s*>\s*/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (parts.length === 0) return '';
+  if (isDocTitleSegment(parts[0], docTitle)) {
+    parts.shift();
+  }
+  while (parts.length > 0 && parts[0] === '…') {
+    parts.shift();
+  }
+  return parts.join(' > ');
+}
+
+/**
+ * 剥离后端 chunker 注入在 `chunkText` 首行的文档名或面包屑前缀，避免卡片正文与头部重复展示文件名。
+ */
+export function formatChunkDisplayText(
+  chunkText: string,
+  headingPath?: string,
+  docTitle?: string,
+): string {
+  const body = chunkText.replace(/\r\n?/g, '\n').trim();
+  if (!body) return '';
+
+  const trimmedHeading = (headingPath ?? '').trim();
+  if (trimmedHeading && body.startsWith(trimmedHeading)) {
+    const rest = body.slice(trimmedHeading.length).replace(/^\n+/, '').trim();
+    if (rest.length > 0) return rest;
+  }
+
+  const lines = body.split('\n');
+  if (lines.length > 1) {
+    const firstLine = lines[0].trim();
+    const rest = lines.slice(1).join('\n').trim();
+    if (rest.length > 0 && (firstLine.includes(' > ') || isDocTitleSegment(firstLine, docTitle))) {
+      return rest;
+    }
+  }
+
+  return body;
+}
+
+const RAW_NUMERIC_SPEC_RE =
+  /^\d+(?:\.\d+)?\s*(?:mm|cm|m|km|mg|g|kg|t|ms|s|Hz|kHz|MHz|GHz|KB|MB|GB|TB|kN|MPa|kPa|%)(?:\/[a-zA-Z0-9²³]+)?$/i;
+
+const GENERIC_FILLER_FACET_VALUES = new Set([
+  '通用业务',
+  '通用受众',
+  '通用阶段',
+  '通用知识',
+  '内部受控',
+]);
+
+const DISPLAY_DIMENSION_ORDER: Record<string, number> = {
+  doc_type: 1,
+  org_domain: 2,
+  topic_domain: 3,
+  lifecycle_phase: 4,
+  audience: 5,
+};
+
+/**
+ * 判断分面标签是否为应从 UI 隐藏的机器噪声（如全书正则抓取的海量 mm/cm 尺寸数值或通用兜底占位词）。
+ */
+export function isNoisyAutoFacet(rawFacet: string): boolean {
+  const trimmed = rawFacet.trim();
+  if (!trimmed) return true;
+  const colonIdx = trimmed.indexOf(':');
+  const dim = colonIdx > 0 ? trimmed.slice(0, colonIdx).trim().toLowerCase() : '';
+  const val = (colonIdx > 0 ? trimmed.slice(colonIdx + 1) : trimmed).trim();
+  if (!val) return true;
+  if (GENERIC_FILLER_FACET_VALUES.has(val)) return true;
+  if (dim === 'spec_param' && RAW_NUMERIC_SPEC_RE.test(val)) return true;
+  if (!dim && RAW_NUMERIC_SPEC_RE.test(val)) return true;
+  return false;
+}
+
+/**
+ * 将后端原始 `dimension:value` 标签收敛为简洁自然的中文展示标签：
+ * - 过滤海量物理尺寸数值噪声与通用兜底占位词
+ * - 每个标准语义维度最多保留 1 个主标签，剥离英文内部前缀并去重限流
+ */
+export function formatChunkDisplayTags(rawFacets: string[], maxTags = 4): string[] {
+  if (!Array.isArray(rawFacets) || rawFacets.length === 0 || maxTags <= 0) return [];
+
+  const pickedByDim = new Map<string, string>();
+  const customLabels: string[] = [];
+
+  for (const raw of rawFacets) {
+    if (isNoisyAutoFacet(raw)) continue;
+    const trimmed = raw.trim();
+    const colonIdx = trimmed.indexOf(':');
+    const dim = colonIdx > 0 ? trimmed.slice(0, colonIdx).trim().toLowerCase() : '';
+    const label = formatFacetLabel(trimmed).trim();
+    if (!label) continue;
+
+    if (dim && dim in DISPLAY_DIMENSION_ORDER) {
+      if (!pickedByDim.has(dim)) {
+        pickedByDim.set(dim, label);
+      }
+    } else if (!customLabels.includes(label)) {
+      customLabels.push(label);
+    }
+  }
+
+  const orderedDimLabels = Array.from(pickedByDim.entries())
+    .sort(([a], [b]) => (DISPLAY_DIMENSION_ORDER[a] ?? 99) - (DISPLAY_DIMENSION_ORDER[b] ?? 99))
+    .map(([, label]) => label);
+
+  const deduped: string[] = [];
+  for (const label of [...orderedDimLabels, ...customLabels]) {
+    if (!deduped.includes(label)) {
+      deduped.push(label);
+    }
+    if (deduped.length >= maxTags) break;
+  }
+  return deduped;
 }
 
 const INTENT_LABEL_MAP: Record<string, string> = {

@@ -7,12 +7,22 @@ export default defineConfig({
   base: '/console/',
   plugins: [react(), tailwindcss()],
   resolve: {
-    alias: {
-      '@': path.resolve(__dirname, './src'),
-    },
+    alias: [
+      {
+        find: '@file-viewer/renderer-iwork',
+        replacement: path.resolve(__dirname, './src/lib/empty-iwork-renderer.ts'),
+      },
+      {
+        find: '@',
+        replacement: path.resolve(__dirname, './src'),
+      },
+    ],
   },
   server: {
     port: 5173,
+    watch: {
+      ignored: ['**/dist/**', '**/public/file-viewer/**', '**/public/office-fonts/**'],
+    },
     proxy: {
       '/v1': {
         target: 'http://127.0.0.1:8080',

@@ -1,9 +1,10 @@
-import { type ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
 import {
   Activity,
   ChevronRight,
   FolderTree,
   House,
+  Menu,
   Network,
   PanelLeftClose,
   PanelLeftOpen,
@@ -12,6 +13,7 @@ import {
 } from 'lucide-react';
 import { AppTooltip } from '@/components/ui/controls';
 import { AppBadge } from '@/components/ui/badge';
+import { AppSheet } from '@/components/ui/overlays';
 import type { NavSection, RuntimeStatus } from '@/types/console';
 import { cn } from '@/lib/utils';
 
@@ -54,16 +56,24 @@ export function AppShell({
   runtimeStatus,
   children,
 }: AppShellProps) {
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
+
+  const handleMobileNavSelect = (section: NavSection) => {
+    onSelectNav(section);
+    setMobileNavOpen(false);
+  };
+
   return (
-    <div className="h-screen w-screen overflow-hidden flex bg-page-bg text-nw-ink">
+    <div className="h-dvh w-full overflow-hidden flex bg-page-bg text-nw-ink">
       <a href="#main-content" className="visually-hidden">
         跳转到主内容区
       </a>
 
+      {/* 桌面/平板常驻可折叠左侧主导航 */}
       <aside
         aria-label="主导航侧栏"
         style={{ width: sidebarExpanded ? 200 : 48 }}
-        className="h-full shrink-0 bg-rail-bg border-r border-nw-line flex flex-col justify-between py-3 z-20 overflow-x-clip transition-[width] duration-200 ease-out"
+        className="hidden md:flex h-full shrink-0 bg-rail-bg border-r border-nw-line flex-col justify-between py-3 z-20 overflow-x-clip transition-[width] duration-200 ease-out"
       >
         <div className={cn('flex flex-col gap-4', sidebarExpanded ? 'px-2.5' : 'items-center')}>
           <div className={cn('flex items-center gap-2.5 h-8', sidebarExpanded ? 'px-1.5' : 'justify-center')}>
@@ -158,22 +168,95 @@ export function AppShell({
         </div>
       </aside>
 
+      {/* 移动端滑出主导航抽屉 */}
+      <AppSheet
+        open={mobileNavOpen}
+        onOpenChange={setMobileNavOpen}
+        title="企业知识库"
+        side="left"
+        width="xs"
+        noBodyPadding
+      >
+        <div className="flex flex-1 flex-col justify-between bg-rail-bg p-3">
+          <nav aria-label="移动端一级菜单" className="flex flex-col gap-1">
+            {NAV_ITEMS.map((item) => {
+              const Icon = item.icon;
+              const active = activeNav === item.key;
+              return (
+                <button
+                  key={item.key}
+                  type="button"
+                  aria-current={active ? 'page' : undefined}
+                  onClick={() => handleMobileNavSelect(item.key)}
+                  className={cn(
+                    'flex w-full h-11 items-center gap-3 rounded-[10px] px-3 text-[14px] transition-[color,background-color]',
+                    active
+                      ? 'bg-nav-active-bg text-nw-accent font-semibold'
+                      : 'text-nw-type-muted font-medium active:bg-surface-muted',
+                  )}
+                >
+                  <Icon className="w-4 h-4 shrink-0" strokeWidth={1.75} />
+                  <span className="truncate">{item.label}</span>
+                </button>
+              );
+            })}
+          </nav>
+
+          <div className="flex items-center gap-2.5 pt-3 pb-[max(0.25rem,env(safe-area-inset-bottom))] border-t border-nw-line/80 px-2">
+            <span
+              aria-hidden="true"
+              className="w-8 h-8 rounded-full bg-nw-soft text-nw-type-accent text-[12px] font-semibold inline-flex items-center justify-center shrink-0"
+            >
+              管
+            </span>
+            <div className="min-w-0 flex flex-col">
+              <span className="text-[13px] font-medium text-nw-ink truncate">管理员</span>
+              <span className="text-[11px] text-nw-muted">
+                {runtimeStatus.mode === 'live' ? '在线服务已连接' : '离线演示模式'}
+              </span>
+            </div>
+          </div>
+        </div>
+      </AppSheet>
+
       <div className="flex-1 min-w-0 h-full flex flex-col overflow-hidden">
-        <header className="h-[52px] shrink-0 bg-canvas border-b border-nw-line px-5 flex items-center justify-between gap-4 z-20">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <nav aria-label="面包屑导航" className="flex items-center gap-1.5 min-w-0">
+        <header className="min-h-[52px] shrink-0 bg-canvas border-b border-nw-line px-3 sm:px-5 pt-[env(safe-area-inset-top)] py-1.5 flex items-center justify-between gap-2 sm:gap-4 z-20">
+          <div className="flex items-center gap-2 sm:gap-2.5 min-w-0 flex-1">
+            <button
+              type="button"
+              onClick={() => setMobileNavOpen(true)}
+              aria-label="打开主导航菜单"
+              className="md:hidden inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-[8px] text-nw-type-muted active:bg-surface-muted transition-colors"
+            >
+              <Menu className="w-5 h-5" strokeWidth={1.8} />
+            </button>
+            <nav aria-label="面包屑导航" className="flex items-center gap-1 sm:gap-1.5 min-w-0 overflow-hidden">
               {breadcrumbs.map((crumb, idx) => {
                 const isLast = idx === breadcrumbs.length - 1;
+                const hideOnMobile = breadcrumbs.length > 2 && idx === 0;
                 return (
-                  <span key={`${crumb.label}-${idx}`} className="flex items-center gap-1.5 min-w-0">
+                  <span
+                    key={`${crumb.label}-${idx}`}
+                    className={cn(
+                      'flex items-center gap-1 sm:gap-1.5 min-w-0',
+                      hideOnMobile && 'hidden sm:flex',
+                    )}
+                  >
                     {idx > 0 && (
-                      <ChevronRight className="w-3.5 h-3.5 text-nw-placeholder shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                      <ChevronRight
+                        className={cn(
+                          'w-3.5 h-3.5 text-nw-placeholder shrink-0',
+                          breadcrumbs.length > 2 && idx === 1 && 'hidden sm:inline-block',
+                        )}
+                        strokeWidth={1.75}
+                        aria-hidden="true"
+                      />
                     )}
                     {crumb.onClick && !isLast ? (
                       <button
                         type="button"
                         onClick={crumb.onClick}
-                        className="text-[13px] font-medium text-nw-muted [@media(hover:hover)_and_(pointer:fine)]:hover:text-nw-ink whitespace-nowrap truncate"
+                        className="text-[13px] font-medium text-nw-muted [@media(hover:hover)_and_(pointer:fine)]:hover:text-nw-ink whitespace-nowrap truncate max-w-[110px] sm:max-w-none"
                       >
                         {crumb.label}
                       </button>
@@ -191,13 +274,19 @@ export function AppShell({
                 );
               })}
             </nav>
-            {headerBadge}
+            <span className="hidden sm:inline-flex items-center gap-1.5 shrink-0">
+              {headerBadge}
+            </span>
             {runtimeStatus.mode === 'offline-demo' && (
-              <AppBadge tone="warning">离线演示模式</AppBadge>
+              <AppBadge tone="warning" className="hidden sm:inline-flex shrink-0">离线演示模式</AppBadge>
             )}
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">{headerActions}</div>
+          {headerActions && (
+            <div className="flex items-center gap-1.5 sm:gap-2 shrink-0 max-w-[58%] sm:max-w-none overflow-x-auto no-scrollbar">
+              {headerActions}
+            </div>
+          )}
         </header>
 
         {tabsBar}

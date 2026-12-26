@@ -1,33 +1,47 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { Collapsible } from '@base-ui/react/collapsible';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronDown,
   ChevronLeft,
   ChevronRight,
   Cpu,
   Download,
+  Eye,
   FileText,
-  Image as ImageIcon,
+  Maximize2,
+  Minimize2,
   Minus,
   Plus,
+  RefreshCw,
+  Search,
   Table2,
 } from 'lucide-react';
 import { AppButton } from '@/components/ui/button';
 import { AppBadge } from '@/components/ui/badge';
 import { SearchInput, UnderlineTabs } from '@/components/ui/controls';
 import { INITIAL_DOC_CHUNKS, INITIAL_DOM_OUTLINE, INITIAL_STRUCTURED_TABLES, INITIAL_TABLE_QUERY_RESULT } from '@/data/demo-data';
+import { breakpoints, useMinWidth } from '@/hooks/useMediaQuery';
 import {
   ApiClientError,
   downloadDocumentRawFile,
-  fetchPagePreviewResource,
+  fetchDocumentRawBlob,
+  formatChunkDisplayTags,
+  formatChunkDisplayText,
+  formatRelativeHeadingPath,
   kbApi,
   mapChunkRecords,
   mapDomOutlineNodes,
   mapTableMeta,
   mapTableQueryResult,
+  normalizeRawDocumentFile,
 } from '@/lib/api-client';
 import { useToast } from '@/components/ui/toast';
 import { cn } from '@/lib/utils';
+import { buildChunkDomTarget, buildOutlineDomTarget } from './file-viewer-dom-anchor';
+import type {
+  FileViewerJumpRequest,
+  FileViewerMeta,
+  FileViewerPaneControls,
+} from './FileViewerPane';
 import type {
   ContentLayerFlags,
   DocumentChunkView,
@@ -39,6 +53,8 @@ import type {
   StructuredTableMeta,
   StructuredTableQueryResult,
 } from '@/types/console';
+
+const FileViewerPane = lazy(() => import('./FileViewerPane'));
 
 export interface DocumentCompareViewProps {
   doc: DocumentRecord;
@@ -83,7 +99,7 @@ function flattenDomBlocks(rawNodes: Array<Record<string, unknown>>, out: RawDomB
     const kind = String(node.kind ?? 'paragraph');
     const title = String(node.title ?? '');
     const text = String(node.text ?? '');
-    const level = Math.max(1, Math.min(6, Number(node.level ?? 1)));
+    const level = Math.max(1, Math.min(8, Number(node.level ?? 1)));
     const layer = normalizeLayer(node.layer);
     const pageNo = Math.max(1, Number(node.page_no ?? 1));
     const bbox =
@@ -135,15 +151,103 @@ function summarizeOperatorDetail(op: string, detail: Record<string, unknown>): s
   return parts.join(' · ') || '执行完成';
 }
 
-function isFullPageDegenerateBox(bbox: [number, number, number, number]): boolean {
-  return bbox[2] - bbox[0] >= 940 && bbox[3] - bbox[1] >= 940;
+function parseOutlinePageNo(pageRange: string | undefined, fallback = 1): number {
+  const matched = String(pageRange ?? '').match(/\d+/);
+  return matched ? Math.max(1, Number(matched[0])) : fallback;
+}
+
+interface OutlineTreeNodeProps {
+  node: DomOutlineNode;
+  depth: number;
+  activeNodeId: string;
+  onJump: (nodeId: string, targetPage: number, title: string) => void;
+}
+
+function OutlineTreeNode({ node, depth, activeNodeId, onJump }: OutlineTreeNodeProps) {
+  const children = node.children ?? [];
+  const hasChildren = children.length > 0;
+  const [open, setOpen] = useState(depth <= 4);
+  const isActive = activeNodeId === node.nodeId;
+  const targetPage = parseOutlinePageNo(node.pageRange, 1);
+
+  return (
+    <div className="flex flex-col">
+      <div
+        className={cn(
+          'group flex items-center gap-1 rounded-[6px] min-h-[30px] pr-2 transition-colors',
+          depth === 1 ? 'py-1' : 'py-0.5',
+          isActive
+            ? 'bg-nw-soft text-nw-type-accent'
+            : '[@media(hover:hover)_and_(pointer:fine)]:hover:bg-surface-subtle',
+        )}
+      >
+        {hasChildren ? (
+          <button
+            type="button"
+            aria-label={open ? '收起子章节' : '展开子章节'}
+            aria-expanded={open}
+            onClick={(e) => {
+              e.stopPropagation();
+              setOpen((prev) => !prev);
+            }}
+            className="w-5 h-5 shrink-0 inline-flex items-center justify-center rounded-[4px] text-nw-muted [@media(hover:hover)_and_(pointer:fine)]:hover:bg-surface-muted [@media(hover:hover)_and_(pointer:fine)]:hover:text-nw-ink"
+          >
+            {open ? (
+              <ChevronDown className="w-3.5 h-3.5" strokeWidth={1.75} />
+            ) : (
+              <ChevronRight className="w-3.5 h-3.5" strokeWidth={1.75} />
+            )}
+          </button>
+        ) : (
+          <span className="w-5 h-5 shrink-0 inline-flex items-center justify-center">
+            <span
+              className={cn(
+                'rounded-full',
+                depth <= 2 ? 'w-1.5 h-1.5 bg-nw-muted/50' : 'w-1 h-1 bg-nw-muted/40',
+                isActive && 'bg-nw-accent',
+              )}
+            />
+          </span>
+        )}
+        <button
+          type="button"
+          title={node.title}
+          onClick={() => onJump(node.nodeId, targetPage, node.title)}
+          className={cn(
+            'flex-1 min-w-0 text-left truncate py-0.5',
+            depth === 1
+              ? 'text-[13px] font-semibold text-nw-ink'
+              : depth === 2
+                ? 'text-[12.5px] font-medium text-nw-ink'
+                : 'text-[12px] text-nw-body',
+            isActive && 'text-nw-type-accent font-semibold',
+          )}
+        >
+          {node.title}
+        </button>
+      </div>
+      {hasChildren && open && (
+        <div className="ml-2.5 pl-2.5 border-l border-nw-line/80 flex flex-col gap-0.5 mt-0.5">
+          {children.map((child) => (
+            <OutlineTreeNode
+              key={child.nodeId}
+              node={child}
+              depth={depth + 1}
+              activeNodeId={activeNodeId}
+              onJump={onJump}
+            />
+          ))}
+        </div>
+      )}
+    </div>
+  );
 }
 
 export function DocumentCompareView({ doc, kbId, isLiveMode }: DocumentCompareViewProps) {
   const { pushToast } = useToast();
-  const isNativeRasterDoc = doc.fileExt === 'pdf' || doc.fileExt === 'ofd';
-  const [viewMode, setViewMode] = useState<'raster' | 'structured'>(isNativeRasterDoc ? 'raster' : 'structured');
-  const [userPickedMode, setUserPickedMode] = useState(false);
+  const isLaptopUp = useMinWidth(breakpoints.laptop);
+  const [mobilePane, setMobilePane] = useState<'preview' | 'analysis'>('preview');
+  const [viewMode, setViewMode] = useState<'viewer' | 'structured'>('viewer');
 
   const [rightTab, setRightTab] = useState<'chunks' | 'outline' | 'tables' | 'diag'>('chunks');
   const [pageNo, setPageNo] = useState(isLiveMode ? 1 : Math.min(3, Math.max(1, doc.pageCount)));
@@ -153,6 +257,8 @@ export function DocumentCompareView({ doc, kbId, isLiveMode }: DocumentCompareVi
   const [selectedChunkUid, setSelectedChunkUid] = useState<string>('');
   const [activeNodeId, setActiveNodeId] = useState<string>('');
   const [jumpTick, setJumpTick] = useState(0);
+  const [jumpRequest, setJumpRequest] = useState<FileViewerJumpRequest | null>(null);
+  const [rawReloadTick, setRawReloadTick] = useState(0);
   const [layers, setLayers] = useState<ContentLayerFlags>({
     BODY: true,
     FURNITURE: false,
@@ -191,27 +297,48 @@ export function DocumentCompareView({ doc, kbId, isLiveMode }: DocumentCompareVi
           { nodeId: 'chunks', op: 'chunk.hybrid@1.0.0', status: 'ok', durationMs: 14.5, detail: { count: 4, total_tokens: 1820 } },
         ],
   });
-  const [previewState, setPreviewState] = useState<{
+  const [rawFileState, setRawFileState] = useState<{
     key: string;
-    url: string | null;
-    renderer: string;
-    failed: boolean;
+    file: File | null;
+    loading: boolean;
+    error: string | null;
   }>({
     key: '',
-    url: null,
-    renderer: '',
-    failed: false,
+    file: null,
+    loading: false,
+    error: null,
+  });
+  const [viewerMeta, setViewerMeta] = useState<FileViewerMeta>({
+    ready: false,
+    loading: false,
+    page: undefined,
+    zoomPercent: 100,
+    canZoomIn: true,
+    canZoomOut: true,
+    canResetZoom: false,
+    searchTotal: 0,
+    searchIndex: -1,
+    fullscreen: false,
+    error: null,
   });
 
-  const leftScrollRef = useRef<HTMLDivElement>(null);
-  const pageCardRef = useRef<HTMLDivElement>(null);
-
-  const activePreviewKey = `${kbId}:${doc.docUid}:${pageNo}`;
-  const previewObjectUrl = previewState.key === activePreviewKey ? previewState.url : null;
-  const previewRenderer = previewState.key === activePreviewKey ? previewState.renderer : '';
-  const previewFailed = previewState.key === activePreviewKey ? previewState.failed : false;
+  const viewerControlRef = useRef<FileViewerPaneControls>(null);
 
   const isParsing = isLiveMode && (doc.ingestStatus === 'QUEUED' || doc.ingestStatus === 'PROCESSING');
+  const rawFileKey = `${kbId}:${doc.docUid}:${doc.version}:${rawReloadTick}`;
+  const activeRawFile = rawFileState.key === rawFileKey ? rawFileState.file : null;
+  const rawFileLoading =
+    isLiveMode &&
+    !isParsing &&
+    (rawFileState.key !== rawFileKey || rawFileState.loading);
+  const rawFileError = rawFileState.key === rawFileKey ? rawFileState.error : null;
+
+  const handleViewerMetaChange = useCallback((meta: FileViewerMeta) => {
+    setViewerMeta(meta);
+    if (typeof meta.page === 'number' && meta.page >= 1) {
+      setPageNo(meta.page);
+    }
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -290,61 +417,53 @@ export function DocumentCompareView({ doc, kbId, isLiveMode }: DocumentCompareVi
   }, [doc.docUid, doc.ingestStatus, doc.version, kbId, isLiveMode]);
 
   useEffect(() => {
+    if (!isLiveMode || isParsing) return;
     const controller = new AbortController();
-    let createdUrl: string | null = null;
-    const reqKey = `${kbId}:${doc.docUid}:${pageNo}`;
+    const reqKey = rawFileKey;
 
-    fetchPagePreviewResource(kbId, doc.docUid, pageNo, controller.signal)
-      .then((res) => {
-        if (controller.signal.aborted) {
-          URL.revokeObjectURL(res.url);
-          return;
-        }
-        createdUrl = res.url;
-        setPreviewState({ key: reqKey, url: res.url, renderer: res.renderer, failed: false });
-        if (!userPickedMode && res.renderer === 'svg_fallback') {
-          setViewMode('structured');
-        }
+    fetchDocumentRawBlob(kbId, doc.docUid, controller.signal)
+      .then(async ({ blob, contentType }) => {
+        const normalized = await normalizeRawDocumentFile(blob, doc.title, contentType);
+        if (controller.signal.aborted) return;
+        setRawFileState({
+          key: reqKey,
+          file: normalized,
+          loading: false,
+          error: null,
+        });
       })
-      .catch(() => {
-        if (!controller.signal.aborted) {
-          setPreviewState({ key: reqKey, url: null, renderer: '', failed: true });
-        }
+      .catch((err) => {
+        if (controller.signal.aborted) return;
+        setRawFileState({
+          key: reqKey,
+          file: null,
+          loading: false,
+          error: err instanceof Error ? err.message : '原件加载失败',
+        });
       });
 
     return () => {
       controller.abort();
-      if (createdUrl) URL.revokeObjectURL(createdUrl);
     };
-  }, [kbId, doc.docUid, doc.ingestStatus, doc.version, pageNo, userPickedMode]);
+  }, [kbId, doc.docUid, doc.title, doc.version, isLiveMode, isParsing, rawFileKey]);
 
   const selectedChunk = useMemo(
     () => chunks.find((c) => c.chunkUid === selectedChunkUid) ?? null,
     [chunks, selectedChunkUid],
   );
 
-  // Scroll left pane to active DOM node (structured view) or active BBox (raster view) on chunk/outline click
+  // Scroll left pane to active DOM node when in structured inspection mode
   useEffect(() => {
-    if (jumpTick === 0) return;
+    if (jumpTick === 0 || viewMode !== 'structured') return;
     const rafId = window.requestAnimationFrame(() => {
-      if (viewMode === 'structured') {
-        const candidateIds = [activeNodeId, selectedChunk?.nodeId, selectedChunk?.parentNodeId].filter(Boolean) as string[];
-        let targetEl: HTMLElement | null = null;
-        for (const nid of candidateIds) {
-          targetEl = document.getElementById(`dom-node-${nid}`);
-          if (targetEl) break;
-        }
-        if (targetEl && typeof targetEl.scrollIntoView === 'function') {
-          targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
-        }
-      } else if (selectedChunk && leftScrollRef.current && pageCardRef.current) {
-        const box = selectedChunk.provBoxes.find((b) => b.pageNo === pageNo && !isFullPageDegenerateBox(b.bbox));
-        if (box) {
-          const cardH = pageCardRef.current.offsetHeight || 720;
-          const containerH = leftScrollRef.current.clientHeight || 600;
-          const targetTop = (box.bbox[1] / 1000) * cardH - containerH * 0.25;
-          leftScrollRef.current.scrollTo({ top: Math.max(0, targetTop), behavior: 'smooth' });
-        }
+      const candidateIds = [activeNodeId, selectedChunk?.nodeId, selectedChunk?.parentNodeId].filter(Boolean) as string[];
+      let targetEl: HTMLElement | null = null;
+      for (const nid of candidateIds) {
+        targetEl = document.getElementById(`dom-node-${nid}`);
+        if (targetEl) break;
+      }
+      if (targetEl && typeof targetEl.scrollIntoView === 'function') {
+        targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
       }
     });
     return () => window.cancelAnimationFrame(rafId);
@@ -406,45 +525,58 @@ export function DocumentCompareView({ doc, kbId, isLiveMode }: DocumentCompareVi
     ...chunks.map((c) => c.pageStart),
   );
 
-  // Filter out full-page [0,0,1000,1000] degenerate boxes so alpha never stacks into a solid blue wall
-  const activeBoxes = useMemo(() => {
-    const out: Array<{ bbox: [number, number, number, number]; pageNo: number; layer: keyof ContentLayerFlags; precision: string; chunkUid: string }> = [];
-    for (const c of chunks) {
-      for (const box of c.provBoxes) {
-        if (box.pageNo === pageNo && layers[box.layer] && !isFullPageDegenerateBox(box.bbox)) {
-          out.push({
-            bbox: box.bbox,
-            pageNo: box.pageNo,
-            layer: box.layer,
-            precision: box.precision,
-            chunkUid: c.chunkUid,
-          });
-        }
-      }
-    }
-    return out;
-  }, [chunks, pageNo, layers]);
-
   const currentPageDomBlocks = useMemo(() => {
-    const onPage = domBlocks.filter((b) => b.pageNo === pageNo && layers[b.layer]);
-    return onPage;
+    return domBlocks.filter((b) => b.pageNo === pageNo && layers[b.layer]);
   }, [domBlocks, pageNo, layers]);
 
-  const handleJumpToChunk = (chunk: DocumentChunkView) => {
-    setSelectedChunkUid(chunk.chunkUid);
-    setActiveNodeId(chunk.nodeId);
-    setPageNo(Math.max(1, chunk.pageStart));
-    setJumpTick((t) => t + 1);
+  const isLiveFileViewer = viewMode === 'viewer' && isLiveMode && activeRawFile !== null;
+
+  const handleStepPage = (delta: number) => {
+    const next = Math.max(1, Math.min(totalPages, pageNo + delta));
+    setPageNo(next);
+    if (isLiveFileViewer) {
+      viewerControlRef.current?.goToPage(next);
+    }
   };
 
-  const handleJumpToDomNode = (nodeId: string, targetPage: number) => {
+  const handleJumpToChunk = (chunk: DocumentChunkView) => {
+    const targetPage = Math.max(1, chunk.pageStart);
+    const pageNumbers = Array.from(
+      new Set([targetPage, ...chunk.provBoxes.map((b) => Math.max(1, b.pageNo))]),
+    );
+    setSelectedChunkUid(chunk.chunkUid);
+    setActiveNodeId(chunk.nodeId);
+    setPageNo(targetPage);
+    setJumpTick((t) => t + 1);
+    setJumpRequest((prev) => ({
+      tick: (prev?.tick ?? 0) + 1,
+      pageNo: targetPage,
+      pageNumbers,
+      target: buildChunkDomTarget(chunk),
+    }));
+    if (!isLaptopUp) {
+      setMobilePane('preview');
+    }
+  };
+
+  const handleJumpToDomNode = (nodeId: string, targetPage: number, nodeTitle?: string) => {
+    const safePage = Math.max(1, targetPage);
     setActiveNodeId(nodeId);
-    setPageNo(Math.max(1, targetPage));
+    setPageNo(safePage);
     const matchedChunk = chunks.find((c) => c.nodeId === nodeId || c.parentNodeId === nodeId);
     if (matchedChunk) {
       setSelectedChunkUid(matchedChunk.chunkUid);
     }
     setJumpTick((t) => t + 1);
+    setJumpRequest((prev) => ({
+      tick: (prev?.tick ?? 0) + 1,
+      pageNo: safePage,
+      pageNumbers: [safePage],
+      target: buildOutlineDomTarget(nodeTitle, matchedChunk),
+    }));
+    if (!isLaptopUp) {
+      setMobilePane('preview');
+    }
   };
 
   const handleDownloadRaw = async () => {
@@ -461,16 +593,55 @@ export function DocumentCompareView({ doc, kbId, isLiveMode }: DocumentCompareVi
   );
 
   return (
-    <div className="flex-1 min-h-0 flex overflow-hidden">
-      <section className="flex-1 min-w-0 bg-page-bg border-r border-nw-line flex flex-col overflow-hidden">
-        <div className="h-[46px] shrink-0 bg-canvas border-b border-nw-line px-4 flex items-center justify-between gap-2 overflow-x-auto">
+    <div className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden">
+      {/* 移动端/竖屏平板顶部视图切换条（保持双栏均挂载，避免 FileViewer 重载） */}
+      <div className="lg:hidden shrink-0 bg-canvas border-b border-nw-line px-3 py-2 flex items-center gap-2">
+        <div
+          role="tablist"
+          aria-label="文档对照视图切换"
+          className="grid grid-cols-2 flex-1 h-8 p-0.5 rounded-[8px] bg-surface-muted border border-nw-line"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mobilePane === 'preview'}
+            onClick={() => setMobilePane('preview')}
+            className={cn(
+              'h-full rounded-[6px] text-[12px] font-medium transition-colors',
+              mobilePane === 'preview' ? 'bg-canvas text-nw-ink shadow-[0_1px_2px_rgba(16,31,69,0.06)]' : 'text-nw-muted',
+            )}
+          >
+            电子原件
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mobilePane === 'analysis'}
+            onClick={() => setMobilePane('analysis')}
+            className={cn(
+              'h-full rounded-[6px] text-[12px] font-medium transition-colors',
+              mobilePane === 'analysis' ? 'bg-canvas text-nw-ink shadow-[0_1px_2px_rgba(16,31,69,0.06)]' : 'text-nw-muted',
+            )}
+          >
+            解析结果 ({Math.max(totalChunks, filteredChunks.length)})
+          </button>
+        </div>
+      </div>
+
+      <section
+        className={cn(
+          'flex-1 min-w-0 min-h-0 bg-page-bg lg:border-r border-nw-line flex flex-col overflow-hidden',
+          !isLaptopUp && mobilePane !== 'preview' && 'hidden',
+        )}
+      >
+        <div className="h-[46px] shrink-0 bg-canvas border-b border-nw-line px-3 sm:px-4 flex items-center justify-between gap-2 overflow-x-auto no-scrollbar">
           <div className="flex items-center gap-2 shrink-0">
             <span className="text-[13px] font-semibold text-nw-ink whitespace-nowrap">电子原件页</span>
             <div className="inline-flex items-center border border-border-control rounded-[8px] h-7 px-1 gap-1 bg-surface-subtle">
               <button
                 type="button"
                 aria-label="上一页"
-                onClick={() => setPageNo((p) => Math.max(1, p - 1))}
+                onClick={() => handleStepPage(-1)}
                 className="w-5 h-5 inline-flex items-center justify-center rounded-[4px] [@media(hover:hover)_and_(pointer:fine)]:hover:bg-canvas"
               >
                 <ChevronLeft className="w-3.5 h-3.5" strokeWidth={1.75} />
@@ -481,7 +652,7 @@ export function DocumentCompareView({ doc, kbId, isLiveMode }: DocumentCompareVi
               <button
                 type="button"
                 aria-label="下一页"
-                onClick={() => setPageNo((p) => Math.min(totalPages, p + 1))}
+                onClick={() => handleStepPage(1)}
                 className="w-5 h-5 inline-flex items-center justify-center rounded-[4px] [@media(hover:hover)_and_(pointer:fine)]:hover:bg-canvas"
               >
                 <ChevronRight className="w-3.5 h-3.5" strokeWidth={1.75} />
@@ -491,17 +662,35 @@ export function DocumentCompareView({ doc, kbId, isLiveMode }: DocumentCompareVi
               <button
                 type="button"
                 aria-label="缩小页面"
-                onClick={() => setZoom((z) => Math.max(70, z - 10))}
-                className="w-5 h-5 inline-flex items-center justify-center rounded-[4px]"
+                disabled={isLiveFileViewer && !viewerMeta.canZoomOut}
+                onClick={() => {
+                  if (isLiveFileViewer) viewerControlRef.current?.zoomOut();
+                  else setZoom((z) => Math.max(70, z - 10));
+                }}
+                className="w-5 h-5 inline-flex items-center justify-center rounded-[4px] disabled:opacity-40"
               >
                 <Minus className="w-3 h-3" strokeWidth={1.75} />
               </button>
-              <span className="text-[12px] tabular-nums w-10 text-center">{zoom}%</span>
+              <button
+                type="button"
+                title="恢复 100%"
+                onClick={() => {
+                  if (isLiveFileViewer) viewerControlRef.current?.resetZoom();
+                  else setZoom(100);
+                }}
+                className="text-[12px] tabular-nums w-10 text-center rounded-[4px] [@media(hover:hover)_and_(pointer:fine)]:hover:bg-canvas"
+              >
+                {isLiveFileViewer ? viewerMeta.zoomPercent : zoom}%
+              </button>
               <button
                 type="button"
                 aria-label="放大页面"
-                onClick={() => setZoom((z) => Math.min(150, z + 10))}
-                className="w-5 h-5 inline-flex items-center justify-center rounded-[4px]"
+                disabled={isLiveFileViewer && !viewerMeta.canZoomIn}
+                onClick={() => {
+                  if (isLiveFileViewer) viewerControlRef.current?.zoomIn();
+                  else setZoom((z) => Math.min(150, z + 10));
+                }}
+                className="w-5 h-5 inline-flex items-center justify-center rounded-[4px] disabled:opacity-40"
               >
                 <Plus className="w-3 h-3" strokeWidth={1.75} />
               </button>
@@ -509,33 +698,52 @@ export function DocumentCompareView({ doc, kbId, isLiveMode }: DocumentCompareVi
             <div className="inline-flex items-center h-7 p-0.5 rounded-[8px] bg-surface-muted border border-nw-line">
               <button
                 type="button"
-                onClick={() => {
-                  setUserPickedMode(true);
-                  setViewMode('raster');
-                }}
+                onClick={() => setViewMode('viewer')}
                 className={cn(
                   'h-6 px-2 rounded-[6px] text-[11px] font-medium inline-flex items-center gap-1 whitespace-nowrap transition-colors',
-                  viewMode === 'raster' ? 'bg-canvas text-nw-ink shadow-[0_1px_2px_rgba(16,31,69,0.06)]' : 'text-nw-muted',
+                  viewMode === 'viewer' ? 'bg-canvas text-nw-ink shadow-[0_1px_2px_rgba(16,31,69,0.06)]' : 'text-nw-muted',
                 )}
               >
-                <ImageIcon className="w-3 h-3" strokeWidth={1.75} />
-                版面原页
+                <Eye className="w-3 h-3" strokeWidth={1.75} />
+                原件视图
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  setUserPickedMode(true);
-                  setViewMode('structured');
-                }}
+                onClick={() => setViewMode('structured')}
                 className={cn(
                   'h-6 px-2 rounded-[6px] text-[11px] font-medium inline-flex items-center gap-1 whitespace-nowrap transition-colors',
                   viewMode === 'structured' ? 'bg-canvas text-nw-ink shadow-[0_1px_2px_rgba(16,31,69,0.06)]' : 'text-nw-muted',
                 )}
               >
                 <FileText className="w-3 h-3" strokeWidth={1.75} />
-                结构化原文
+                解析结构
               </button>
             </div>
+            {isLiveFileViewer && viewerMeta.ready && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => viewerControlRef.current?.toggleSearch()}
+                  className="h-7 px-2 rounded-[8px] border border-border-control bg-canvas text-[11px] font-medium text-nw-body inline-flex items-center gap-1 whitespace-nowrap [@media(hover:hover)_and_(pointer:fine)]:hover:bg-surface-subtle"
+                >
+                  <Search className="w-3 h-3" strokeWidth={1.75} />
+                  搜索原文
+                </button>
+                <button
+                  type="button"
+                  aria-label={viewerMeta.fullscreen ? '退出全屏' : '全屏'}
+                  title={viewerMeta.fullscreen ? '退出全屏' : '全屏'}
+                  onClick={() => viewerControlRef.current?.toggleFullscreen()}
+                  className="w-7 h-7 rounded-[8px] border border-border-control bg-canvas text-nw-body inline-flex items-center justify-center [@media(hover:hover)_and_(pointer:fine)]:hover:bg-surface-subtle"
+                >
+                  {viewerMeta.fullscreen ? (
+                    <Minimize2 className="w-3.5 h-3.5" strokeWidth={1.75} />
+                  ) : (
+                    <Maximize2 className="w-3.5 h-3.5" strokeWidth={1.75} />
+                  )}
+                </button>
+              </>
+            )}
             {isLiveMode && (
               <button
                 type="button"
@@ -563,226 +771,236 @@ export function DocumentCompareView({ doc, kbId, isLiveMode }: DocumentCompareVi
                 )}
               </button>
             )}
-            {LAYER_LABELS.map((item) => {
-              const on = layers[item.key];
-              return (
-                <button
-                  key={item.key}
-                  type="button"
-                  aria-pressed={on}
-                  onClick={() => setLayers((prev) => ({ ...prev, [item.key]: !prev[item.key] }))}
-                  className={cn(
-                    'h-6 px-2 rounded-[6px] text-[11px] font-medium border transition-colors whitespace-nowrap',
-                    on
-                      ? 'bg-nw-soft border-border-accent-soft text-nw-type-accent'
-                      : 'bg-canvas border-border-control text-nw-muted',
-                  )}
-                >
-                  {item.label}
-                </button>
-              );
-            })}
+            {(viewMode === 'structured' || !isLiveMode) &&
+              LAYER_LABELS.map((item) => {
+                const on = layers[item.key];
+                return (
+                  <button
+                    key={item.key}
+                    type="button"
+                    aria-pressed={on}
+                    onClick={() => setLayers((prev) => ({ ...prev, [item.key]: !prev[item.key] }))}
+                    className={cn(
+                      'h-6 px-2 rounded-[6px] text-[11px] font-medium border transition-colors whitespace-nowrap',
+                      on
+                        ? 'bg-nw-soft border-border-accent-soft text-nw-type-accent'
+                        : 'bg-canvas border-border-control text-nw-muted',
+                    )}
+                  >
+                    {item.label}
+                  </button>
+                );
+              })}
           </div>
         </div>
 
-        <div ref={leftScrollRef} className="flex-1 overflow-auto scrollbar-thin p-6 flex items-start justify-center">
-          <div
-            ref={pageCardRef}
-            style={{ width: `${Math.round((viewMode === 'structured' ? 660 : 580) * (zoom / 100))}px` }}
-            className="relative bg-canvas border border-border-control rounded-[8px] shadow-[0_6px_24px_rgba(16,31,69,0.06)] overflow-hidden shrink-0"
-          >
-            {viewMode === 'structured' ? (
-              <div className="p-8 flex flex-col gap-3 min-h-[760px]">
-                <div className="border-b border-nw-line pb-3 flex items-center justify-between gap-2">
-                  <div className="min-w-0">
-                    <h2 className="text-[16px] font-semibold text-nw-ink leading-snug truncate">{doc.title}</h2>
-                    <span className="text-[11px] text-nw-muted font-mono">
-                      第 {pageNo} / {totalPages} 页 · {doc.stdCode}
-                      {previewRenderer === 'svg_fallback' ? ' · 流式文档分页阅读视图' : ''}
-                    </span>
-                  </div>
-                  <AppBadge tone="info" dense>
-                    {currentPageDomBlocks.length} 区块
-                  </AppBadge>
-                </div>
-
-                {isParsing ? (
-                  <div className="py-20 text-center text-[13px] text-nw-type-accent">
-                    文档正在后台解析与构建索引，完成后将自动加载原页正文、表格与切片...
-                  </div>
-                ) : currentPageDomBlocks.length === 0 ? (
-                  <div className="py-16 text-center text-[13px] text-nw-muted">
-                    第 {pageNo} 页在当前图层筛选下暂无结构化正文，可切换顶部图层或「版面原页」查看。
-                  </div>
-                ) : (
-                  <div className="flex flex-col gap-2.5">
-                    {currentPageDomBlocks.map((blk) => {
-                      const isHighlighted =
-                        blk.nodeId === activeNodeId ||
-                        (selectedChunk !== null && (blk.nodeId === selectedChunk.nodeId || blk.nodeId === selectedChunk.parentNodeId));
-                      const handleClickBlock = () => {
-                        setActiveNodeId(blk.nodeId);
-                        const match = chunks.find((c) => c.nodeId === blk.nodeId || c.parentNodeId === blk.nodeId);
-                        if (match) {
-                          setSelectedChunkUid(match.chunkUid);
-                          setRightTab('chunks');
-                        }
-                      };
-                      return (
-                        <div
-                          key={blk.nodeId}
-                          id={`dom-node-${blk.nodeId}`}
-                          onClick={handleClickBlock}
-                          className={cn(
-                            'rounded-[6px] px-3 py-2 transition-colors cursor-pointer border-l-2',
-                            isHighlighted
-                              ? 'border-l-4 border-nw-accent bg-nw-soft/70 ring-1 ring-nw-accent/30'
-                              : 'border-transparent [@media(hover:hover)_and_(pointer:fine)]:hover:bg-surface-subtle',
-                          )}
-                        >
-                          {blk.layer === 'FURNITURE' && (
-                            <span className="text-[10px] font-medium text-nw-muted uppercase tracking-wide block mb-0.5">
-                              页眉 / 页脚
-                            </span>
-                          )}
-                          {blk.kind === 'heading' ? (
-                            <div
-                              className={cn(
-                                'font-semibold text-nw-ink leading-snug',
-                                blk.level <= 1 ? 'text-[16px]' : blk.level === 2 ? 'text-[14px]' : 'text-[13px]',
-                              )}
-                            >
-                              {blk.title || blk.text}
-                            </div>
-                          ) : blk.kind === 'table' && blk.tableRows && blk.tableRows.length > 0 ? (
-                            <div className="overflow-x-auto border border-nw-line rounded-[6px] my-1">
-                              <table className="w-full text-[11px] border-collapse">
-                                <thead>
-                                  <tr className="bg-surface-subtle border-b border-nw-line text-left">
-                                    {blk.tableRows[0].map((cell, ci) => (
-                                      <th key={ci} className="px-2.5 py-1.5 font-semibold text-nw-ink border-r border-nw-line last:border-r-0">
-                                        {cell}
-                                      </th>
-                                    ))}
-                                  </tr>
-                                </thead>
-                                <tbody>
-                                  {blk.tableRows.slice(1).map((row, ri) => (
-                                    <tr key={ri} className="border-b border-border-row last:border-b-0">
-                                      {row.map((cell, ci) => (
-                                        <td key={ci} className="px-2.5 py-1.5 text-nw-body border-r border-nw-line last:border-r-0 align-top">
-                                          {cell}
-                                        </td>
-                                      ))}
-                                    </tr>
-                                  ))}
-                                </tbody>
-                              </table>
-                            </div>
-                          ) : (
-                            <p className="text-[13px] text-nw-body leading-[1.7] whitespace-pre-wrap break-words">
-                              {blk.text || blk.title}
-                            </p>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
+        {viewMode === 'viewer' && isLiveMode ? (
+          <div className="flex-1 min-h-0 flex flex-col overflow-hidden bg-page-bg">
+            {isParsing ? (
+              <div className="flex-1 flex flex-col items-center justify-center gap-2 p-8 text-center">
+                <span className="text-[13px] font-medium text-nw-type-accent">
+                  文档正在后台解析与构建索引，完成后将自动加载电子原件与切片...
+                </span>
+                <span className="text-[11px] text-nw-muted">{doc.title}</span>
               </div>
-            ) : previewObjectUrl && !previewFailed ? (
-              <>
-                <img
-                  src={previewObjectUrl}
-                  alt={`${doc.title} 第 ${pageNo} 页预览`}
-                  decoding="async"
-                  className="w-full h-auto block"
+            ) : rawFileLoading ? (
+              <div className="flex-1 flex flex-col items-center justify-center gap-2 p-8 text-center">
+                <span className="text-[13px] font-medium text-nw-ink">正在加载原始文档文件...</span>
+                <span className="text-[11px] text-nw-muted">{doc.title}</span>
+              </div>
+            ) : activeRawFile ? (
+              <Suspense
+                fallback={
+                  <div className="flex-1 flex items-center justify-center text-[13px] text-nw-muted">
+                    正在初始化 File Viewer 渲染引擎...
+                  </div>
+                }
+              >
+                <FileViewerPane
+                  key={rawFileKey}
+                  file={activeRawFile}
+                  jumpRequest={jumpRequest}
+                  onMetaChange={handleViewerMetaChange}
+                  onRetry={() => setRawReloadTick((n) => n + 1)}
+                  controlRef={viewerControlRef}
                 />
-                {activeBoxes.length > 0 && (
-                  <svg viewBox="0 0 1000 1000" preserveAspectRatio="none" className="absolute inset-0 w-full h-full pointer-events-none">
-                    {activeBoxes.map((b, i) => {
-                      const isSel = b.chunkUid === selectedChunkUid;
-                      return (
-                        <rect
-                          key={`${b.chunkUid}-${i}`}
-                          x={b.bbox[0]}
-                          y={b.bbox[1]}
-                          width={Math.max(4, b.bbox[2] - b.bbox[0])}
-                          height={Math.max(4, b.bbox[3] - b.bbox[1])}
-                          fill={isSel ? 'rgba(34, 100, 229, 0.16)' : 'transparent'}
-                          stroke={
-                            b.layer === 'NOTES'
-                              ? '#C62828'
-                              : b.layer === 'FURNITURE'
-                                ? '#65758C'
-                                : isSel
-                                  ? '#2264E5'
-                                  : 'rgba(34, 100, 229, 0.28)'
-                          }
-                          strokeWidth={isSel ? 3.5 : 1.25}
-                          strokeDasharray={isSel ? undefined : '8 5'}
-                          rx="4"
-                        />
-                      );
-                    })}
-                  </svg>
-                )}
-              </>
+              </Suspense>
             ) : (
-              <div className="p-7 flex flex-col gap-5 min-h-[680px]">
-                <div className="border-b border-nw-line pb-3 flex flex-col gap-1">
-                  <span className={cn('text-[11px] font-medium', isParsing ? 'text-nw-type-accent' : 'text-semantic-danger-ink')}>
-                    {isParsing
-                      ? '文档正在后台解析与构建索引，完成后将自动加载原页预览...'
-                      : isLiveMode
-                        ? '暂未获取原页图像预览（可切换至「结构化原文」查看完整内容）'
-                        : '离线演示版面预览'}
-                  </span>
-                  <h2 className="text-[17px] font-semibold text-nw-ink leading-snug">{doc.title}</h2>
-                  <span className="text-[11px] text-nw-muted font-mono">
-                    文号 {doc.stdCode} 第 {pageNo} 页 共 {totalPages} 页
-                  </span>
+              <div className="flex-1 flex flex-col items-center justify-center gap-3 p-8 text-center">
+                <span className="text-[13px] font-medium text-semantic-danger-ink">
+                  {rawFileError || '暂未获取到电子原件文件'}
+                </span>
+                <div className="flex items-center gap-2">
+                  <AppButton variant="outline" size="sm" onClick={() => setRawReloadTick((n) => n + 1)}>
+                    <RefreshCw className="w-3.5 h-3.5 mr-1" />
+                    重新拉取原件
+                  </AppButton>
+                  <AppButton variant="outline" size="sm" onClick={() => setViewMode('structured')}>
+                    切换至解析结构
+                  </AppButton>
                 </div>
-
-                {layers.BODY && (
-                  <div className="p-4 rounded-[8px] bg-nw-soft/45 border border-border-accent-soft flex flex-col gap-2">
-                    <span className="text-[11px] font-semibold text-nw-type-accent">#01 文档正文摘要</span>
-                    <p className="text-[12px] text-nw-ink leading-[1.6]">
-                      {chunks.find((c) => c.pageStart === pageNo)?.chunkText ??
-                        chunks[0]?.chunkText ??
-                        '当前页暂无可展示的解析文本切片。'}
-                    </p>
-                  </div>
-                )}
-
-                {layers.NOTES && !isLiveMode && (
-                  <div className="p-4 rounded-[8px] bg-semantic-danger-bg/60 border border-semantic-danger-border flex items-center justify-between gap-4">
-                    <div className="flex flex-col gap-1 text-[11px] text-nw-body">
-                      <span className="font-semibold text-semantic-danger-ink">#02 执行说明与签章识别</span>
-                      <span>1. 文档自生效日期起执行，原旧版规范同步归档。</span>
-                      <span>2. 签章识别已完成版面核验。</span>
-                    </div>
-                    <div className="w-16 h-16 rounded-full border-2 border-semantic-danger-ink/70 text-semantic-danger-ink text-[10px] font-semibold flex items-center justify-center text-center leading-tight shrink-0">
-                      受控文件
-                      <br />
-                      专用章
-                    </div>
-                  </div>
-                )}
-
-                {layers.BACKGROUND && (
-                  <div className="p-3 rounded-[8px] bg-semantic-warning-bg border border-semantic-warning-border text-[11px] text-semantic-warning-ink">
-                    背景水印图层已自动剥离，不进入检索文本索引。
-                  </div>
-                )}
               </div>
             )}
           </div>
-        </div>
+        ) : (
+          <div className="flex-1 overflow-auto scrollbar-thin p-3.5 sm:p-6 flex items-start justify-center">
+            <div
+              style={{ width: `min(100%, ${Math.round(660 * (zoom / 100))}px)` }}
+              className="relative bg-canvas border border-border-control rounded-[8px] shadow-[0_6px_24px_rgba(16,31,69,0.06)] overflow-hidden shrink-0"
+            >
+              {viewMode === 'structured' ? (
+                <div className="p-4 sm:p-8 flex flex-col gap-3 min-h-[520px] sm:min-h-[760px]">
+                  <div className="border-b border-nw-line pb-3 flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <h2 className="text-[16px] font-semibold text-nw-ink leading-snug truncate">{doc.title}</h2>
+                      <span className="text-[11px] text-nw-muted font-mono">
+                        第 {pageNo} / {totalPages} 页 · {doc.stdCode} · 后端解析 DOM 结构检查视图
+                      </span>
+                    </div>
+                    <AppBadge tone="info" dense>
+                      {currentPageDomBlocks.length} 区块
+                    </AppBadge>
+                  </div>
+
+                  {isParsing ? (
+                    <div className="py-20 text-center text-[13px] text-nw-type-accent">
+                      文档正在后台解析与构建索引，完成后将自动加载原页正文、表格与切片...
+                    </div>
+                  ) : currentPageDomBlocks.length === 0 ? (
+                    <div className="py-16 text-center text-[13px] text-nw-muted">
+                      第 {pageNo} 页在当前图层筛选下暂无结构化正文，可切换顶部图层或「原件视图」查看。
+                    </div>
+                  ) : (
+                    <div className="flex flex-col gap-2.5">
+                      {currentPageDomBlocks.map((blk) => {
+                        const isHighlighted =
+                          blk.nodeId === activeNodeId ||
+                          (selectedChunk !== null && (blk.nodeId === selectedChunk.nodeId || blk.nodeId === selectedChunk.parentNodeId));
+                        const handleClickBlock = () => {
+                          setActiveNodeId(blk.nodeId);
+                          const match = chunks.find((c) => c.nodeId === blk.nodeId || c.parentNodeId === blk.nodeId);
+                          if (match) {
+                            setSelectedChunkUid(match.chunkUid);
+                            setRightTab('chunks');
+                          }
+                        };
+                        return (
+                          <div
+                            key={blk.nodeId}
+                            id={`dom-node-${blk.nodeId}`}
+                            onClick={handleClickBlock}
+                            className={cn(
+                              'rounded-[6px] px-3 py-2 transition-colors cursor-pointer border-l-2',
+                              isHighlighted
+                                ? 'border-l-4 border-nw-accent bg-nw-soft/70 ring-1 ring-nw-accent/30'
+                                : 'border-transparent [@media(hover:hover)_and_(pointer:fine)]:hover:bg-surface-subtle',
+                            )}
+                          >
+                            {blk.layer === 'FURNITURE' && (
+                              <span className="text-[10px] font-medium text-nw-muted uppercase tracking-wide block mb-0.5">
+                                页眉 / 页脚
+                              </span>
+                            )}
+                            {blk.kind === 'heading' ? (
+                              <div
+                                className={cn(
+                                  'font-semibold text-nw-ink leading-snug',
+                                  blk.level <= 1 ? 'text-[16px]' : blk.level === 2 ? 'text-[14px]' : 'text-[13px]',
+                                )}
+                              >
+                                {blk.title || blk.text}
+                              </div>
+                            ) : blk.kind === 'table' && blk.tableRows && blk.tableRows.length > 0 ? (
+                              <div className="overflow-x-auto border border-nw-line rounded-[6px] my-1">
+                                <table className="w-full text-[11px] border-collapse">
+                                  <thead>
+                                    <tr className="bg-surface-subtle border-b border-nw-line text-left">
+                                      {blk.tableRows[0].map((cell, ci) => (
+                                        <th key={ci} className="px-2.5 py-1.5 font-semibold text-nw-ink border-r border-nw-line last:border-r-0">
+                                          {cell}
+                                        </th>
+                                      ))}
+                                    </tr>
+                                  </thead>
+                                  <tbody>
+                                    {blk.tableRows.slice(1).map((row, ri) => (
+                                      <tr key={ri} className="border-b border-border-row last:border-b-0">
+                                        {row.map((cell, ci) => (
+                                          <td key={ci} className="px-2.5 py-1.5 text-nw-body border-r border-nw-line last:border-r-0 align-top">
+                                            {cell}
+                                          </td>
+                                        ))}
+                                      </tr>
+                                    ))}
+                                  </tbody>
+                                </table>
+                              </div>
+                            ) : (
+                              <p className="text-[13px] text-nw-body leading-[1.7] whitespace-pre-wrap break-words">
+                                {blk.text || blk.title}
+                              </p>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="p-7 flex flex-col gap-5 min-h-[680px]">
+                  <div className="border-b border-nw-line pb-3 flex flex-col gap-1">
+                    <span className="text-[11px] font-medium text-nw-muted">离线演示版面预览</span>
+                    <h2 className="text-[17px] font-semibold text-nw-ink leading-snug">{doc.title}</h2>
+                    <span className="text-[11px] text-nw-muted font-mono">
+                      文号 {doc.stdCode} 第 {pageNo} 页 共 {totalPages} 页
+                    </span>
+                  </div>
+
+                  {layers.BODY && (
+                    <div className="p-4 rounded-[8px] bg-nw-soft/45 border border-border-accent-soft flex flex-col gap-2">
+                      <span className="text-[11px] font-semibold text-nw-type-accent">#01 文档正文摘要</span>
+                      <p className="text-[12px] text-nw-ink leading-[1.6]">
+                        {chunks.find((c) => c.pageStart === pageNo)?.chunkText ??
+                          chunks[0]?.chunkText ??
+                          '当前页暂无可展示的解析文本切片。'}
+                      </p>
+                    </div>
+                  )}
+
+                  {layers.NOTES && (
+                    <div className="p-4 rounded-[8px] bg-semantic-danger-bg/60 border border-semantic-danger-border flex items-center justify-between gap-4">
+                      <div className="flex flex-col gap-1 text-[11px] text-nw-body">
+                        <span className="font-semibold text-semantic-danger-ink">#02 执行说明与签章识别</span>
+                        <span>1. 文档自生效日期起执行，原旧版规范同步归档。</span>
+                        <span>2. 签章识别已完成版面核验。</span>
+                      </div>
+                      <div className="w-16 h-16 rounded-full border-2 border-semantic-danger-ink/70 text-semantic-danger-ink text-[10px] font-semibold flex items-center justify-center text-center leading-tight shrink-0">
+                        受控文件
+                        <br />
+                        专用章
+                      </div>
+                    </div>
+                  )}
+
+                  {layers.BACKGROUND && (
+                    <div className="p-3 rounded-[8px] bg-semantic-warning-bg border border-semantic-warning-border text-[11px] text-semantic-warning-ink">
+                      背景水印图层已自动剥离，不进入检索文本索引。
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
       </section>
 
-      <section className="w-[min(560px,48vw)] shrink-0 bg-canvas flex flex-col overflow-hidden">
-        <div className="flex items-center justify-between border-b border-nw-line pr-4">
+      <section
+        className={cn(
+          'w-full lg:w-[min(560px,46vw)] flex-1 lg:flex-none min-h-0 shrink-0 bg-canvas flex flex-col overflow-hidden',
+          !isLaptopUp && mobilePane !== 'analysis' && 'hidden',
+        )}
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-nw-line pr-3 sm:pr-4">
           <UnderlineTabs
             value={rightTab}
             onValueChange={(v) => setRightTab(v as typeof rightTab)}
@@ -795,7 +1013,7 @@ export function DocumentCompareView({ doc, kbId, isLiveMode }: DocumentCompareVi
             ]}
           />
           {rightTab === 'chunks' && (
-            <SearchInput value={search} onChange={setSearch} placeholder="检索切片内容..." className="w-[150px]" />
+            <SearchInput value={search} onChange={setSearch} placeholder="检索切片内容..." className="w-full sm:w-[150px] px-3 sm:px-0 pb-2 sm:pb-0" />
           )}
         </div>
 
@@ -811,6 +1029,8 @@ export function DocumentCompareView({ doc, kbId, isLiveMode }: DocumentCompareVi
               <div className="flex flex-col gap-3">
                 {filteredChunks.map((chunk) => {
                   const selected = chunk.chunkUid === selectedChunkUid;
+                  const sectionTitle = formatRelativeHeadingPath(chunk.headingPath, doc.title);
+                  const displayBody = formatChunkDisplayText(chunk.chunkText, chunk.headingPath, doc.title);
                   return (
                     <article
                       key={chunk.chunkUid}
@@ -835,14 +1055,16 @@ export function DocumentCompareView({ doc, kbId, isLiveMode }: DocumentCompareVi
                           <AppBadge tone={chunk.kind === 'seal_note' ? 'danger' : chunk.kind === 'table' ? 'info' : 'neutral'}>
                             #{String(chunk.chunkIndex + 1).padStart(2, '0')}
                           </AppBadge>
-                          <span className="text-[12px] font-semibold text-nw-ink truncate">{chunk.headingPath}</span>
+                          {sectionTitle && (
+                            <span className="text-[12px] font-semibold text-nw-ink truncate">{sectionTitle}</span>
+                          )}
                         </div>
                         <span className="text-[11px] text-nw-muted whitespace-nowrap tabular-nums">
                           第 {chunk.pageStart} 页 {chunk.tokenCount} 字
                         </span>
                       </div>
 
-                      <p className="text-[12px] text-nw-body leading-[1.6] whitespace-pre-wrap break-words">{chunk.chunkText}</p>
+                      <p className="text-[12px] text-nw-body leading-[1.6] whitespace-pre-wrap break-words">{displayBody}</p>
 
                       {chunk.tableSummary && (
                         <div className="rounded-[8px] border border-nw-line overflow-hidden mt-1">
@@ -867,13 +1089,19 @@ export function DocumentCompareView({ doc, kbId, isLiveMode }: DocumentCompareVi
                         </div>
                       )}
 
-                      <div className="flex flex-wrap gap-1.5 pt-0.5">
-                        {chunk.tagFacets.map((tag) => (
-                          <AppBadge key={tag} tone="neutral" dense>
-                            {tag}
-                          </AppBadge>
-                        ))}
-                      </div>
+                      {(() => {
+                        const displayTags = formatChunkDisplayTags(chunk.tagFacets, 4);
+                        if (displayTags.length === 0) return null;
+                        return (
+                          <div className="flex flex-wrap gap-1.5 pt-0.5">
+                            {displayTags.map((tag) => (
+                              <AppBadge key={tag} tone="neutral" dense>
+                                {tag}
+                              </AppBadge>
+                            ))}
+                          </div>
+                        );
+                      })()}
                     </article>
                   );
                 })}
@@ -890,51 +1118,19 @@ export function DocumentCompareView({ doc, kbId, isLiveMode }: DocumentCompareVi
         )}
 
         {rightTab === 'outline' && (
-          <div role="tabpanel" className="flex-1 overflow-y-auto scrollbar-thin p-4 flex flex-col gap-2">
+          <div role="tabpanel" className="flex-1 overflow-y-auto scrollbar-thin p-4 flex flex-col gap-1">
             {outline.length === 0 ? (
               <div className="py-16 text-center text-[13px] text-nw-muted">当前文档暂无解析目录树。</div>
             ) : (
-              outline.map((node) => {
-                const nodePageMatch = String(node.pageRange ?? '').match(/\d+/);
-                const nodePage = nodePageMatch ? Math.max(1, Number(nodePageMatch[0])) : 1;
-                return (
-                  <Collapsible.Root key={node.nodeId} defaultOpen>
-                    <div className="border border-nw-line rounded-[10px] overflow-hidden bg-canvas">
-                      <Collapsible.Trigger
-                        onClick={() => handleJumpToDomNode(node.nodeId, nodePage)}
-                        className="w-full px-3.5 py-2.5 flex items-center justify-between gap-2 text-left bg-surface-subtle [@media(hover:hover)_and_(pointer:fine)]:hover:bg-surface-muted transition-colors"
-                      >
-                        <span className="flex items-center gap-2 text-[13px] font-semibold text-nw-ink truncate">
-                          <ChevronDown className="w-3.5 h-3.5 text-nw-muted shrink-0" strokeWidth={1.75} />
-                          <span className="truncate">{node.title}</span>
-                        </span>
-                        <span className="text-[11px] text-nw-muted tabular-nums whitespace-nowrap">{node.pageRange}</span>
-                      </Collapsible.Trigger>
-                      {(node.children?.length ?? 0) > 0 && (
-                        <Collapsible.Panel>
-                          <div className="p-2 flex flex-col gap-1">
-                            {(node.children ?? []).map((ch) => {
-                              const matched = String(ch.pageRange ?? '').match(/\d+/);
-                              const chPage = matched ? Math.max(1, Number(matched[0])) : nodePage;
-                              return (
-                                <button
-                                  key={ch.nodeId}
-                                  type="button"
-                                  onClick={() => handleJumpToDomNode(ch.nodeId, chPage)}
-                                  className="h-8 px-3 rounded-[6px] flex items-center justify-between text-[12px] text-nw-body [@media(hover:hover)_and_(pointer:fine)]:hover:bg-nw-soft [@media(hover:hover)_and_(pointer:fine)]:hover:text-nw-type-accent"
-                                >
-                                  <span className="truncate">{ch.title}</span>
-                                  <span className="text-nw-muted tabular-nums">{ch.pageRange} · {ch.tokenCount} 字</span>
-                                </button>
-                              );
-                            })}
-                          </div>
-                        </Collapsible.Panel>
-                      )}
-                    </div>
-                  </Collapsible.Root>
-                );
-              })
+              outline.map((node) => (
+                <OutlineTreeNode
+                  key={node.nodeId}
+                  node={node}
+                  depth={1}
+                  activeNodeId={activeNodeId}
+                  onJump={handleJumpToDomNode}
+                />
+              ))
             )}
           </div>
         )}

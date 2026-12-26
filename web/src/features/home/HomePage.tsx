@@ -4,7 +4,6 @@ import {
   ChevronRight,
   Database,
   FileText,
-  MessageSquareText,
   Plug,
   Plus,
   Search,
@@ -80,7 +79,7 @@ export function HomePage({
   ];
 
   return (
-    <div className="flex-1 overflow-y-auto scrollbar-thin px-6 py-5 flex flex-col gap-5">
+    <div className="flex-1 overflow-y-auto scrollbar-thin px-3.5 py-4 sm:px-6 sm:py-5 flex flex-col gap-4 sm:gap-5">
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
         {kpis.map((item) => {
           const Icon = item.icon;
@@ -134,7 +133,7 @@ export function HomePage({
                 {kb.ontologyEnabled && <AppBadge tone="violet">已开启本体规则</AppBadge>}
               </div>
 
-              <div className="flex items-center justify-between gap-3 pt-1">
+              <div className="flex flex-wrap items-center justify-between gap-2.5 sm:gap-3 pt-1">
                 <div className="flex flex-col min-w-0">
                   <span className="text-[12px] text-nw-body truncate">{kb.templateName}</span>
                   <span className="text-[12px] text-nw-muted tabular-nums">{formatRelativeTime(kb.updatedAt)} 更新</span>
@@ -160,7 +159,7 @@ export function HomePage({
             <span className="text-[12px] text-nw-muted">实时更新解析状态</span>
           </div>
           <div className="overflow-x-auto">
-            <table className="w-full border-collapse">
+            <table className="w-full min-w-[540px] border-collapse">
               <thead>
                 <tr className="h-10 bg-surface-subtle border-b border-nw-line text-left">
                   <th scope="col" className="px-4 text-[12px] font-semibold text-nw-muted">文档名称</th>
@@ -224,15 +223,8 @@ export function HomePage({
               onClick: () => onNavigate('retrieval', 'diagnostics'),
             },
             {
-              title: '智能问答',
-              desc: '基于现行文档开展问答并核对引用',
-              icon: MessageSquareText,
-              tone: 'bg-semantic-success-bg text-semantic-success-ink',
-              onClick: () => onNavigate('retrieval', 'qa'),
-            },
-            {
               title: 'MCP 工具调测',
-              desc: '调试智能体工具与开放接口',
+              desc: '选择目标知识库并复制 MCP 地址供 Loom 调用',
               icon: Plug,
               tone: 'bg-semantic-violet-bg text-semantic-violet-ink',
               onClick: () => onNavigate('integrations', 'mcp'),

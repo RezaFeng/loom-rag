@@ -1,4 +1,4 @@
-import { Suspense, lazy, useCallback, useEffect, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
   Download,
@@ -126,7 +126,6 @@ export function App() {
 
   const [kbTab, setKbTab] = useState<'docs' | 'config'>('docs');
   const [viewingDoc, setViewingDoc] = useState<DocumentRecord | null>(null);
-  const [retrievalTab, setRetrievalTab] = useState<'diagnostics' | 'qa'>('diagnostics');
   const [ontologyTab, setOntologyTab] = useState<'graph' | 'rules' | 'lexicon' | 'versions'>('graph');
   const [integrationsTab, setIntegrationsTab] = useState<'mcp' | 'rest' | 'events'>('mcp');
   const [monitorTab, setMonitorTab] = useState<'engines' | 'queues' | 'components'>('engines');
@@ -282,14 +281,134 @@ export function App() {
       recentDocuments.some((d) => d.ingestStatus === 'QUEUED' || d.ingestStatus === 'PROCESSING') ||
       (viewingDoc !== null && (viewingDoc.ingestStatus === 'QUEUED' || viewingDoc.ingestStatus === 'PROCESSING')));
 
+  const pendingDocsRef = useRef<DocumentRecord[]>([]);
+  useEffect(() => {
+    const map = new Map<string, DocumentRecord>();
+    for (const d of [...documents, ...recentDocuments, ...(viewingDoc ? [viewingDoc] : [])]) {
+      if (d.ingestStatus === 'QUEUED' || d.ingestStatus === 'PROCESSING') {
+        map.set(d.docUid, d);
+      }
+    }
+    pendingDocsRef.current = Array.from(map.values());
+  }, [documents, recentDocuments, viewingDoc]);
+
+  const notifiedTerminalRunsRef = useRef<Set<string>>(new Set());
+
   useEffect(() => {
     if (!hasPendingIngest || !activeKbId) return;
+    let active = true;
+
+    const pollActiveRuns = async () => {
+      const pendingList = pendingDocsRef.current;
+      const runTargets = pendingList.filter((d) => Boolean(d.runUid));
+      let hasTerminalTransition = false;
+
+      if (runTargets.length > 0) {
+        const runResults = await Promise.allSettled(
+          runTargets.map(async (doc) => ({
+            doc,
+            run: await kbApi.getRun(doc.kbId || activeKbId, doc.runUid!),
+          })),
+        );
+        if (!active) return;
+
+        const updatesByDocUid = new Map<
+          string,
+          {
+            ingestStatus?: DocumentRecord['ingestStatus'];
+            ingestProgress: number;
+            runStatus: string;
+            currentStage: string;
+            errorCode?: string;
+            errorDetail?: string;
+            warningsCount: number;
+            retryable: boolean;
+          }
+        >();
+
+        for (const res of runResults) {
+          if (res.status !== 'fulfilled') continue;
+          const { doc, run } = res.value;
+          const nextIngestStatus = (run.ingest_status ||
+            (run.run_status === 'SUCCEEDED'
+              ? 'COMPLETED'
+              : run.run_status === 'DEGRADED'
+                ? 'COMPLETED_WITH_DEGRADATION'
+                : run.run_status === 'FAILED' || run.run_status === 'CANCELLED'
+                  ? 'FAILED'
+                  : run.run_status === 'RUNNING'
+                    ? 'PROCESSING'
+                    : 'QUEUED')) as DocumentRecord['ingestStatus'];
+
+          updatesByDocUid.set(doc.docUid, {
+            ingestStatus: nextIngestStatus,
+            ingestProgress: run.progress_pct,
+            runStatus: run.run_status,
+            currentStage: run.current_stage,
+            errorCode: run.error_code ?? undefined,
+            errorDetail: run.error_detail ?? undefined,
+            warningsCount: Array.isArray(run.warnings) ? run.warnings.length : 0,
+            retryable: Boolean(run.retryable),
+          });
+
+          const isTerminal =
+            run.run_status === 'SUCCEEDED' ||
+            run.run_status === 'DEGRADED' ||
+            run.run_status === 'FAILED' ||
+            run.run_status === 'CANCELLED';
+
+          if (isTerminal) {
+            hasTerminalTransition = true;
+            if (!notifiedTerminalRunsRef.current.has(run.run_uid)) {
+              notifiedTerminalRunsRef.current.add(run.run_uid);
+              if (run.run_status === 'SUCCEEDED') {
+                pushToast(`「${doc.title}」后台解析与索引构建已完成`, 'success');
+              } else if (run.run_status === 'DEGRADED') {
+                pushToast(
+                  `「${doc.title}」已完成解析（含 ${Array.isArray(run.warnings) ? run.warnings.length : 0} 项降级告警）`,
+                  'warning',
+                );
+              } else if (run.run_status === 'CANCELLED') {
+                pushToast(`「${doc.title}」入库解析任务已中止`, 'warning');
+              } else {
+                pushToast(
+                  `「${doc.title}」解析失败：${run.error_detail || run.error_code || '流水线执行异常'}`,
+                  'danger',
+                );
+              }
+            }
+          }
+        }
+
+        if (updatesByDocUid.size > 0) {
+          const applyPatch = (list: DocumentRecord[]) =>
+            list.map((d) => {
+              const patch = updatesByDocUid.get(d.docUid);
+              return patch ? { ...d, ...patch } : d;
+            });
+          setDocuments(applyPatch);
+          setRecentDocuments(applyPatch);
+          setViewingDoc((prev) => {
+            if (!prev) return prev;
+            const patch = updatesByDocUid.get(prev.docUid);
+            return patch ? { ...prev, ...patch } : prev;
+          });
+        }
+      }
+
+      if (hasTerminalTransition || runTargets.length < pendingList.length) {
+        await Promise.allSettled([loadLiveKbData(activeKbId), loadLiveGlobalData(activeKbId)]);
+      }
+    };
+
     const timer = window.setInterval(() => {
-      void loadLiveKbData(activeKbId);
-      void loadLiveGlobalData(activeKbId);
+      void pollActiveRuns();
     }, 2500);
-    return () => window.clearInterval(timer);
-  }, [hasPendingIngest, activeKbId, loadLiveKbData, loadLiveGlobalData]);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [hasPendingIngest, activeKbId, loadLiveKbData, loadLiveGlobalData, pushToast]);
 
   const activeKb = kbs.find((k) => k.kbId === activeKbId) ?? kbs[0];
 
@@ -558,11 +677,22 @@ export function App() {
       { label: activeKb.name, onClick: () => setViewingDoc(null) },
       { label: viewingDoc.title },
     ];
-    headerBadge = (
-      <AppBadge tone={viewingDoc.lifecycleStatus === 'ABOLISHED' ? 'neutral' : 'success'}>
-        {viewingDoc.lifecycleStatus === 'ABOLISHED' ? '已废止' : '解析完成'}
-      </AppBadge>
-    );
+    headerBadge =
+      viewingDoc.lifecycleStatus === 'ABOLISHED' ? (
+        <AppBadge tone="neutral">已废止</AppBadge>
+      ) : viewingDoc.ingestStatus === 'QUEUED' ? (
+        <AppBadge tone="warning">排队中</AppBadge>
+      ) : viewingDoc.ingestStatus === 'PROCESSING' ? (
+        <AppBadge tone="info">解析中 {viewingDoc.ingestProgress ?? 45}%</AppBadge>
+      ) : viewingDoc.ingestStatus === 'POISONED' ? (
+        <AppBadge tone="danger">已隔离</AppBadge>
+      ) : viewingDoc.ingestStatus === 'FAILED' ? (
+        <AppBadge tone="danger">解析失败</AppBadge>
+      ) : viewingDoc.ingestStatus === 'COMPLETED_WITH_DEGRADATION' ? (
+        <AppBadge tone="warning">降级就绪</AppBadge>
+      ) : (
+        <AppBadge tone="success">解析完成</AppBadge>
+      );
     headerActions = (
       <>
         <AppButton
@@ -629,7 +759,7 @@ export function App() {
       />
     );
   } else if (activeNav === 'retrieval') {
-    breadcrumbs = [{ label: '检索测试' }, { label: retrievalTab === 'diagnostics' ? '召回诊断' : '智能问答' }];
+    breadcrumbs = [{ label: '检索测试' }, { label: '召回诊断' }];
     headerActions = (
       <>
         <AppButton variant="outline" size="sm" onClick={() => setCompareOpen(true)}>
@@ -642,7 +772,7 @@ export function App() {
           onClick={() => {
             downloadJsonFile(
               'retrieval-diagnostics.json',
-              latestRetrieval ?? { kbId: activeKbId, tab: retrievalTab, exportedAt: new Date().toISOString() },
+              latestRetrieval ?? { kbId: activeKbId, exportedAt: new Date().toISOString() },
             );
             pushToast('已导出当前检索诊断摘要 JSON', 'success');
           }}
@@ -651,16 +781,6 @@ export function App() {
           导出结果
         </AppButton>
       </>
-    );
-    tabsBar = (
-      <UnderlineTabs
-        value={retrievalTab}
-        onValueChange={(v) => setRetrievalTab(v as 'diagnostics' | 'qa')}
-        items={[
-          { value: 'diagnostics', label: '召回诊断' },
-          { value: 'qa', label: '智能问答' },
-        ]}
-      />
     );
   } else if (activeNav === 'ontology') {
     const labelMap = { graph: '本体图谱', rules: '规则审核', lexicon: '词库与标签', versions: '标准版本' };
@@ -777,7 +897,6 @@ export function App() {
           }}
           onNavigate={(section, subTab) => {
             handleSelectNav(section);
-            if (section === 'retrieval' && (subTab === 'diagnostics' || subTab === 'qa')) setRetrievalTab(subTab);
             if (section === 'integrations' && subTab === 'mcp') setIntegrationsTab('mcp');
           }}
         />
@@ -833,7 +952,6 @@ export function App() {
             isLiveMode={isLiveMode}
             documents={documents}
             onChangeKb={setActiveKbId}
-            activeTab={retrievalTab}
             compareOpen={compareOpen}
             onCompareOpenChange={setCompareOpen}
             onOpenDocumentPreview={(uid) => void openDocumentPreviewById(uid)}
@@ -860,6 +978,8 @@ export function App() {
           <IntegrationsPage
             key={`${activeKbId}-${isLiveMode ? 'live' : 'demo'}`}
             kbId={activeKbId}
+            kbs={kbs}
+            onChangeKb={setActiveKbId}
             isLiveMode={isLiveMode}
             documents={documents}
             activeTab={integrationsTab}

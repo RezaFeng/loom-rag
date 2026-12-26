@@ -9,7 +9,6 @@ import type {
   OntologyConceptNode,
   OntologyRelationEdge,
   OntologyRuleItem,
-  QaMessage,
   QosCompartmentView,
   ReleaseHistoryRow,
   RetrievalResponseView,
@@ -538,62 +537,6 @@ export const INITIAL_RETRIEVAL_DEMO: RetrievalResponseView = {
     { step: 9, title: '结果去重与证据打包', detail: '保留 3 条高分多样证据并附原文页码坐标', durationMs: 1.8, ratio: 16 },
   ],
 };
-
-export const INITIAL_QA_MESSAGES: QaMessage[] = [
-  {
-    id: 'qa-u1',
-    role: 'user',
-    content: '请核对 L3 核心业务系统的权限复核周期，并说明第 6.2 条最新局部修订要求。',
-  },
-  {
-    id: 'qa-a1',
-    role: 'assistant',
-    steps: [
-      { label: '检索现行制度', detail: '召回 5 份候选，拦截 1 份历史旧版', durationMs: 142 },
-      { label: '核对权限周期矩阵', detail: '定位跨页合并表 第 3-4 页', durationMs: 28 },
-      { label: '自动联动修订补丁', detail: '命中第 6.2 条局部修改单（2025 第 1 号）', durationMs: 18 },
-    ],
-    content:
-      '一、核心系统权限复核周期\n根据现行有效的《ENT-SEC-2025-018 企业数据访问控制与审批规范》（v3）第 2.2 条及矩阵表：\n- L3 核心管理权限：每月复核 1 次，离职或转岗后 2 小时内自动收回 [1]\n- L2 业务编辑权限：每季度复核 1 次，变更后 4 小时内收回 [1]\n- 应急临时权限：单次授权上限 4 小时，到期自动失效 [1]\n\n二、第 6.2 条最新修订要求\n依据同步置顶的《2025 第 1 号局部修改单》，跨部门敏感数据批量导出与临时提权均须履行双人联签审批并开启会话全程审计录屏 [2]。',
-    amendmentAlert: '已联动 2025 第 1 号局部修改单：自 2025-09-01 起，跨部门批量导出或临时提权须双人联签审批，原口头备案流程已废止。',
-    citations: [
-      {
-        refNum: 1,
-        docUid: 'doc-access-policy-2025',
-        docTitle: 'ENT-SEC-2025-018 企业数据访问控制与审批规范.pdf',
-        stdCode: 'ENT-SEC-2025-018',
-        pageNo: 3,
-        excerpt: 'L3 核心管理账号每月复核 1 次，由信息安全委员会审批，离职或转岗后 2 小时内自动收回。',
-        status: '现行有效',
-        effectiveDate: '2025-05-01（含 2025 修订）',
-        tags: ['L3', '权限复核', '受控生效'],
-        kvItems: [
-          ['权限级别', 'L3 核心管理'],
-          ['复核周期', '每月 1 次'],
-          ['回收时限', '2 小时内'],
-          ['审批层级', '信息安全委员会'],
-        ],
-      },
-      {
-        refNum: 2,
-        docUid: 'doc-amend-2025-01',
-        docTitle: '数据访问规范第 6.2 条局部修改单（2025 第 1 号）.ofd',
-        stdCode: 'ENT-AMD-2025-001',
-        pageNo: 1,
-        excerpt: '凡涉及跨部门敏感数据批量导出或临时提权操作，均须采用双人联签审批并开启会话全程审计录屏。',
-        status: '现行有效',
-        effectiveDate: '2025-09-01',
-        tags: ['局部修订', '强制联动'],
-        kvItems: [
-          ['修订条款', '第 6.2 条'],
-          ['审批方式', '双人联签'],
-          ['留痕要求', '会话全程审计'],
-          ['被替代项', '原口头备案流程'],
-        ],
-      },
-    ],
-  },
-];
 
 export const INITIAL_CONCEPTS: OntologyConceptNode[] = [
   {
