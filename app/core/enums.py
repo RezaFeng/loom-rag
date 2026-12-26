@@ -66,6 +66,39 @@ class VisionProviderKind(StrEnum):
     QWEN_VLM = "qwen_vlm"
 
 
+# --- 业务域标识与状态机通用枚举 ---
+
+
+class DomainName(StrEnum):
+    """模块化单体九大规范业务域标识枚举。"""
+
+    ACCESS = "access"
+    CATALOG = "catalog"
+    RELEASES = "releases"
+    DOCUMENTS = "documents"
+    INGESTION = "ingestion"
+    PUBLICATION = "publication"
+    EVIDENCE = "evidence"
+    VOCABULARY = "vocabulary"
+    OPERATIONS = "operations"
+
+
+class TransitionConflictKind(StrEnum):
+    """状态机 CAS 条件更新零行命中时的冲突分类枚举。"""
+
+    REPLAY_IDEMPOTENT = "REPLAY_IDEMPOTENT"
+    STALE_EPOCH_FENCED = "STALE_EPOCH_FENCED"
+    STATE_CONFLICT = "STATE_CONFLICT"
+
+
+class TransitionPermission(StrEnum):
+    """状态机单条状态转换的授权级别枚举。"""
+
+    ALLOWED = "allowed"
+    REQUIRES_AUDITED_COMMAND = "requires_audited_command"
+    FORBIDDEN = "forbidden"
+
+
 # --- 发布与绑定领域枚举 ---
 
 
@@ -83,6 +116,7 @@ class ReleaseStatus(StrEnum):
 class DocumentLifecycleStatus(StrEnum):
     """文档业务生命周期状态枚举。"""
 
+    DRAFT = "DRAFT"
     INGESTING = "INGESTING"
     ACTIVE = "ACTIVE"
     PENDING_EFFECTIVE = "PENDING_EFFECTIVE"
@@ -92,7 +126,7 @@ class DocumentLifecycleStatus(StrEnum):
 
 
 class DocumentIngestStatus(StrEnum):
-    """文档入库执行状态枚举。"""
+    """文档入库执行状态枚举（读模型向后兼容视图）。"""
 
     QUEUED = "QUEUED"
     PROCESSING = "PROCESSING"
@@ -105,12 +139,45 @@ class DocumentIngestStatus(StrEnum):
 class IngestRunStatus(StrEnum):
     """单次入库构建任务运行状态枚举。"""
 
+    QUEUED = "QUEUED"
     PENDING = "PENDING"
     RUNNING = "RUNNING"
+    RETRY_WAIT = "RETRY_WAIT"
     SUCCEEDED = "SUCCEEDED"
     DEGRADED = "DEGRADED"
     FAILED = "FAILED"
     CANCELLED = "CANCELLED"
+    SUPERSEDED = "SUPERSEDED"
+    POISONED = "POISONED"
+
+
+class IngestStage(StrEnum):
+    """入库流水线实际执行阶段枚举（与任务状态分离表达）。"""
+
+    LOADING_SOURCE = "loading_source"
+    PARSING = "parsing"
+    CHUNKING = "chunking"
+    EMBEDDING = "embedding"
+    INDEXING = "indexing"
+    PUBLISHING = "publishing"
+
+
+class IngestOutcome(StrEnum):
+    """入库任务完成质量结果枚举（区分正常完成与有损降级）。"""
+
+    NORMAL = "NORMAL"
+    DEGRADED = "DEGRADED"
+
+
+class BuildStatus(StrEnum):
+    """文档单次隔离构建状态枚举。"""
+
+    STAGING = "STAGING"
+    INDEXING = "INDEXING"
+    VERIFIED = "VERIFIED"
+    PUBLISHED = "PUBLISHED"
+    RETIRED = "RETIRED"
+    DISCARDED = "DISCARDED"
 
 
 # --- 跨文档引用与版本血缘领域枚举 ---
@@ -132,7 +199,7 @@ class DocReferenceStatus(StrEnum):
 
 
 class LineageRelType(StrEnum):
-    """待决废止与修订墓碑血缘关系类型枚举。"""
+    """文档版本替代与局部修订血缘关系类型枚举。"""
 
     SUPERSEDES = "SUPERSEDES"
     AMENDS = "AMENDS"
@@ -181,6 +248,16 @@ class OutboxEventType(StrEnum):
     WEBHOOK_NOTIFY = "WEBHOOK_NOTIFY"
 
 
+class OutboxTargetStatus(StrEnum):
+    """事务发件箱单目标投递状态枚举。"""
+
+    PENDING = "PENDING"
+    IN_FLIGHT = "IN_FLIGHT"
+    RETRY_WAIT = "RETRY_WAIT"
+    DELIVERED = "DELIVERED"
+    DEAD = "DEAD"
+
+
 # --- 领域本体审核领域枚举 ---
 
 
@@ -192,17 +269,29 @@ class ConceptRelationType(StrEnum):
 
 
 class OntologyReviewStatus(StrEnum):
-    """本体概念与适用性断言审核状态枚举。"""
+    """领域本体生效档位与审核演化状态枚举（含存量过渡值 CANDIDATE/APPROVED）。"""
 
+    ADVISORY = "ADVISORY"
+    ENFORCED = "ENFORCED"
     CANDIDATE = "CANDIDATE"
     APPROVED = "APPROVED"
     REJECTED = "REJECTED"
     SUPERSEDED = "SUPERSEDED"
 
 
+class OntologyVerifyVerdict(StrEnum):
+    """确定性业务流程与本体规则校验裁决结果枚举。"""
+
+    VERIFIED = "VERIFIED"
+    BLOCKED = "BLOCKED"
+    NEEDS_INPUT = "NEEDS_INPUT"
+    REQUIRES_APPROVAL = "REQUIRES_APPROVAL"
+
+
 __all__ = [
     "AuthMode",
     "BBoxPrecision",
+    "BuildStatus",
     "CircuitCompartment",
     "CircuitState",
     "ConceptRelationType",
@@ -211,14 +300,21 @@ __all__ = [
     "DocRelationType",
     "DocumentIngestStatus",
     "DocumentLifecycleStatus",
+    "DomainName",
     "Environment",
+    "IngestOutcome",
     "IngestRunStatus",
+    "IngestStage",
     "LineageRelType",
     "OntologyReviewStatus",
+    "OntologyVerifyVerdict",
     "OutboxEventType",
+    "OutboxTargetStatus",
     "QoSPriority",
     "ReleaseStatus",
     "ServiceStatus",
     "TagDimension",
+    "TransitionConflictKind",
+    "TransitionPermission",
     "VisionProviderKind",
 ]

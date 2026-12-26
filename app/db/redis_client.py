@@ -2,7 +2,7 @@
 # @Time    : 2026-12-24 16:06:00
 # @Author  : yangyuexiong
 # @File    : redis_client.py
-"""异步 Redis 连接池管理与常用键值封装。"""
+"""异步 Redis 连接池生命周期管理。"""
 
 from loguru import logger
 from redis.asyncio import Redis
@@ -43,21 +43,3 @@ async def get_redis_pool() -> Redis:
     if redis_pool is None:
         raise RuntimeError("Redis 连接池未初始化，请配置 REDIS_ENABLED=true 并启动服务")
     return redis_pool
-
-
-async def set_key_value(key: str, value: str, ex: int | None = None) -> None:
-    """通过共享 Redis 客户端写入键值及可选过期时间。"""
-    pool = await get_redis_pool()
-    await pool.set(key, value, ex=ex)
-
-
-async def get_value(key: str) -> str | None:
-    """通过共享 Redis 客户端读取指定键的值。"""
-    pool = await get_redis_pool()
-    return await pool.get(key)
-
-
-async def delete_value(key: str) -> int:
-    """通过共享 Redis 客户端删除指定键。"""
-    pool = await get_redis_pool()
-    return int(await pool.delete(key))

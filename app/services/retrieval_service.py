@@ -1376,12 +1376,10 @@ async def execute_retrieval(
 
 
 def _index_citations(raw_citations: Any) -> dict[str, dict[str, Any]]:
-    """将列表或字典形式的 _meta.citations 统一索引为按 ref_id 映射的字典。"""
-    if isinstance(raw_citations, dict):
-        return {str(key): val for key, val in raw_citations.items() if isinstance(val, dict)}
-    if isinstance(raw_citations, list):
-        return {str(item["ref_id"]): item for item in raw_citations if isinstance(item, dict) and item.get("ref_id")}
-    return {}
+    """将列表形式的 _meta.citations 索引为按 ref_id 映射的字典。"""
+    if not isinstance(raw_citations, list):
+        return {}
+    return {str(item["ref_id"]): item for item in raw_citations if isinstance(item, dict) and item.get("ref_id")}
 
 
 def _normalize_dify_scores(raw_scores: list[float]) -> list[float]:

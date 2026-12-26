@@ -6,15 +6,6 @@
 
 from typing import Any
 
-from pydantic import BaseModel, Field
-
-
-class CommonPage(BaseModel):
-    """通用分页查询参数契约。"""
-
-    page: int = Field(default=1, ge=1, description="当前页码（从 1 开始）", examples=[1])
-    size: int = Field(default=20, ge=1, le=200, description="每页记录数上限", examples=[20])
-
 
 def page_size(page: int, size: int) -> tuple[int, int]:
     """根据页码与每页条数计算数据库偏移量与限制数。"""

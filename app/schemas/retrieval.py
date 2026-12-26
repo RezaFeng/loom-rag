@@ -110,7 +110,7 @@ class RetrieveOut(BaseModel):
         description="双层 Citation 隔离元数据（含 citations 坐标与版本溯源）",
         examples=[
             {
-                "citations": {},
+                "citations": [],
             },
         ],
     )

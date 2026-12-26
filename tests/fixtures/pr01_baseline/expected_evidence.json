@@ -1,0 +1,47 @@
+{
+  "scope": {
+    "tenant_id": "tenant-baseline",
+    "authorized_kb_id": "kb-alpha",
+    "unauthorized_kb_id": "kb-bravo"
+  },
+  "markdown_sample": {
+    "client_doc_id": "std-iso-27001",
+    "title": "ISO/IEC 27001-2022 信息安全管理体系要求",
+    "mime_type": "text/markdown",
+    "v1_query": "信息安全风险评估执行周期和风险处置计划要求",
+    "v1_expected_version": 1,
+    "v1_expected_heading_fragment": "8.2",
+    "v1_expected_phrase": "每十二个月执行一次全面风险评估",
+    "v2_expected_version": 2,
+    "v2_expected_phrase": "每六个月执行一次全面风险评估",
+    "v2_expected_additional_phrase": "重大架构变更后三十日内完成复核"
+  },
+  "bravo_sample": {
+    "client_doc_id": "std-bravo-internal",
+    "title": "ISO/IEC 27001-2022 专项合规评估内部细则",
+    "mime_type": "text/markdown",
+    "overlap_query": "信息安全风险评估 二级受控库专属条款",
+    "exclusive_sentinel": "二级受控库专属条款：外部默认连接禁止召回本段内容"
+  },
+  "pdf_sample": {
+    "client_doc_id": "std-gbt-35273",
+    "title": "GB/T 35273-2020 个人信息安全规范",
+    "mime_type": "application/pdf",
+    "expected_version": 1,
+    "page_1_query": "个人信息安全规范适用范围与基本原则",
+    "page_1_expected_page": 1,
+    "page_1_expected_phrase": "开展收集、保存、使用、共享、转让、公开披露个人信息活动的基本原则与安全要求",
+    "page_2_query": "征得授权同意的例外 维护公共安全",
+    "page_2_expected_page": 2,
+    "page_2_expected_phrase": "无需征得个人授权同意"
+  },
+  "access_control": {
+    "unauthorized_http_status": 403,
+    "unauthorized_custom_code": 40301
+  },
+  "deletion": {
+    "expected_lifecycle_status": "DELETED",
+    "expected_retrieve_hits_after_delete": 0,
+    "expected_read_http_status_after_delete": 404
+  }
+}

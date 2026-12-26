@@ -420,13 +420,6 @@ def _normalize_headers(raw_header: Sequence[str], target_width: int) -> list[tup
     return result
 
 
-def _is_separator_row(row: Sequence[str]) -> bool:
-    """判断一行单元格是否全部由 Markdown 表格分隔符（如 ``---``、``:---:``）组成。"""
-    if not row:
-        return False
-    return all(bool(re.fullmatch(r":?-{2,}:?", str(cell).strip())) for cell in row if str(cell).strip()) and any(str(cell).strip() for cell in row)
-
-
 def build_structured_table_from_rows(
     rows: Sequence[Sequence[str]],
     *,

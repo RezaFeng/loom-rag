@@ -5,6 +5,7 @@ Python 3.12 + FastAPI + SQLAlchemy 2.0 + Alembic + Haystack 算子化流水线�
 ## 工程规范与架构文档
 
 - [后端编码规范](BACKEND_GUIDELINES.md) — 顶层 `app/` 三层架构、PEP 604/585 类型注解、统一响应/异常、Alembic 迁移及 Ruff 排版规范
+- [领域边界与契约基线](docs/DOMAIN_CONTRACTS.md) — 九大业务域边界、数据所有权、六类状态机转换矩阵、对外协议基线与固定回归样本
 - [总体架构规范](docs/ARCHITECTURE.md) — 服务边界、解析引擎、视觉兜底、存储 DDL、十步检索与离线交付
 - [开发指引](AGENTS.md) · [重构计划与验收顺序](docs/REFACTOR_PLAN.md)
 - [算子与流水线设计](docs/PIPELINES.md) — Haystack 算子边界、DAG 编译校验、知识库发布绑定与分阶段实施路线
@@ -44,10 +45,11 @@ tests/
 
 ## 分阶段开发路线
 
-1. **Stage 1（PR #1）**：符合 `BACKEND_GUIDELINES.md` 与 `PIPELINES.md` §8 的 FastAPI 三层脚手架、配置/枚举/脱敏日志中间件、有界同步线程池、OpenSearch/RustFS/模型网关/QoS 治理客户端、Celery 优先级队列与子进程生命周期钩子、`/console/` 作用域 SPA 托管与 Alembic 基础配置。
-2. **Stage 2（PR #2）**：核心领域 ORM 模型（11 张 `kb_*` 表，覆盖发布绑定、文档版本栅栏、入库运行、DOM 树、引用/待决废止墓碑、标准标签池、表格目录与事务发件箱）及首版 Alembic 迁移。
-3. **Stage 3（PR #3）**：算子注册表、DAG 编译器与异步执行器、统一 DOM 与树感知 `HybridChunker`、受控召回/PG 门控/乱序防复活/`AMENDS` 强联带闭环接口与 Dify 适配。
-4. **后续阶段**：多模态 OCR/VLM 适配器、OpenSearch/Qdrant 索引同步、领域本体试点与内置 React 调试控制台。
+1. **预重构基线（Stage 1–10，已合入 `main`）**：完成 FastAPI 分层脚手架、15 张核心 `kb_*` ORM 模型、Alembic `0001..0004`（已下线内置对话表）、Haystack 2.x 算子编译与执行引擎、多格式解析、混合检索、结构化表格沙箱、无状态 MCP（4 文档工具 + `kb_list_kbs`）与离线 React 控制台。
+2. **模块化重构与真实依赖闭环（PR 01–PR 13，见 [docs/REFACTOR_PLAN.md](docs/REFACTOR_PLAN.md)）**：
+   - **PR 01（当前）**：确定九大业务域边界、数据所有权、六类状态机、对外协议差异与自动化架构检查基线（见 [docs/DOMAIN_CONTRACTS.md](docs/DOMAIN_CONTRACTS.md)）。
+   - **PR 02–PR 08**：依次交付可重复多进程环境、PG 权威数据表拆解、六类状态机与并发转换矩阵、流式上传与任务查询、独立 Worker 与恢复、真实 OpenSearch 索引与原子发布、统一 `evidence` 读取与控制台闭环。
+   - **PR 09–PR 13**：交付方案演进与双代际回填、全格式复杂文档与表格、知识治理与防复活、开放接入运维与离线压测演练。
 
 ## 本地开发与验证（Stage 1 起可用）
 

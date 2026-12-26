@@ -1,0 +1,753 @@
+{
+  "contract_version": "pr01-baseline-v1",
+  "scenarios": {
+    "01_upload_accepted_202": {
+      "phase": "target_pr04",
+      "cutover_pr": "PR04",
+      "description": "异步提交受理成功或短等待超时返回 HTTP 202，未认领前 build_uid 可为 null",
+      "request": {
+        "method": "POST",
+        "path": "/v1/documents/upload?wait_timeout_ms=3000",
+        "headers": {
+          "X-Tenant-Id": "tenant-baseline",
+          "X-Kb-Id": "kb-alpha",
+          "Idempotency-Key": "sub-iso27001-v1-20261226"
+        },
+        "form_fields": {
+          "title": "ISO/IEC 27001-2022 信息安全管理体系要求",
+          "client_doc_id": "std-iso-27001",
+          "mime_type": "text/markdown",
+          "vision_policy": "strict"
+        }
+      },
+      "response": {
+        "http_status": 202,
+        "body": {
+          "code": 202,
+          "message": "accepted",
+          "data": {
+            "doc_uid": "0194b1a0-0000-7000-8000-000000000101",
+            "run_uid": "0194b1a0-0000-7000-8000-000000000102",
+            "build_uid": null,
+            "release_code": "default-enterprise@1",
+            "doc_version": 1,
+            "active_version": 0,
+            "lifecycle_status": "DRAFT",
+            "run_status": "QUEUED",
+            "current_stage": "accepted",
+            "idempotent_hit": false
+          }
+        }
+      }
+    },
+    "02_upload_short_wait_completed_200": {
+      "phase": "current_and_target",
+      "description": "短等待窗口内完成入库与发布切换，返回 HTTP 200 及已生效版本信息",
+      "request": {
+        "method": "POST",
+        "path": "/v1/documents/upload?wait_timeout_ms=5000",
+        "headers": {
+          "X-Tenant-Id": "tenant-baseline",
+          "X-Kb-Id": "kb-alpha",
+          "Idempotency-Key": "sub-iso27001-v1-sync"
+        }
+      },
+      "response": {
+        "http_status": 200,
+        "body": {
+          "code": 200,
+          "message": "ok",
+          "data": {
+            "doc_uid": "0194b1a0-0000-7000-8000-000000000101",
+            "run_uid": "0194b1a0-0000-7000-8000-000000000102",
+            "build_uid": "0194b1a0-0000-7000-8000-000000000103",
+            "release_code": "default-enterprise@1",
+            "doc_version": 1,
+            "active_version": 1,
+            "lifecycle_status": "ACTIVE",
+            "ingest_status": "COMPLETED",
+            "chunk_count": 4,
+            "warnings": [],
+            "idempotent_hit": false
+          }
+        }
+      }
+    },
+    "03_upload_idempotent_replay_202": {
+      "phase": "target_pr04",
+      "cutover_pr": "PR04",
+      "description": "同 Idempotency-Key 与相同内容摘要重放提交，复用原始 doc_uid 与 run_uid",
+      "request": {
+        "method": "POST",
+        "path": "/v1/documents/upload",
+        "headers": {
+          "X-Tenant-Id": "tenant-baseline",
+          "X-Kb-Id": "kb-alpha",
+          "Idempotency-Key": "sub-iso27001-v1-20261226"
+        }
+      },
+      "response": {
+        "http_status": 202,
+        "body": {
+          "code": 202,
+          "message": "accepted",
+          "data": {
+            "doc_uid": "0194b1a0-0000-7000-8000-000000000101",
+            "run_uid": "0194b1a0-0000-7000-8000-000000000102",
+            "build_uid": null,
+            "release_code": "default-enterprise@1",
+            "doc_version": 1,
+            "active_version": 0,
+            "lifecycle_status": "DRAFT",
+            "run_status": "QUEUED",
+            "current_stage": "accepted",
+            "idempotent_hit": true
+          }
+        }
+      }
+    },
+    "04_upload_idempotency_conflict_409": {
+      "phase": "target_pr04",
+      "cutover_pr": "PR04",
+      "description": "复用同一 Idempotency-Key 但载荷摘要或目标范围不同，拒绝并返回 HTTP 409 / 40930",
+      "request": {
+        "method": "POST",
+        "path": "/v1/documents/upload",
+        "headers": {
+          "X-Tenant-Id": "tenant-baseline",
+          "X-Kb-Id": "kb-alpha",
+          "Idempotency-Key": "sub-iso27001-v1-20261226"
+        }
+      },
+      "response": {
+        "http_status": 409,
+        "body": {
+          "code": 40930,
+          "message": "Idempotency-Key 已被不同载荷占用，请更换幂等键后重试",
+          "data": null
+        }
+      }
+    },
+    "05_upload_payload_too_large_413": {
+      "phase": "current_and_target",
+      "description": "上传原件字节数超过服务端下发上限（边界 +1 字节），返回 HTTP 413 / 41301",
+      "request": {
+        "method": "POST",
+        "path": "/v1/documents/upload",
+        "headers": {
+          "X-Tenant-Id": "tenant-baseline",
+          "X-Kb-Id": "kb-alpha"
+        }
+      },
+      "response": {
+        "http_status": 413,
+        "body": {
+          "code": 41301,
+          "message": "上传文件大小超出服务端允许上限",
+          "data": null
+        }
+      }
+    },
+    "06_upload_scanned_pdf_no_vision_422": {
+      "phase": "current_and_target",
+      "description": "纯扫描 PDF 在未配置可用视觉服务（strict 策略）时在预检阶段拒收，返回 HTTP 422 / 42201",
+      "request": {
+        "method": "POST",
+        "path": "/v1/documents/upload",
+        "headers": {
+          "X-Tenant-Id": "tenant-baseline",
+          "X-Kb-Id": "kb-alpha"
+        },
+        "form_fields": {
+          "title": "扫描样本",
+          "mime_type": "application/pdf",
+          "vision_policy": "strict"
+        }
+      },
+      "response": {
+        "http_status": 422,
+        "body": {
+          "code": 42201,
+          "message": "ERR_NO_VISION_PROVIDER: 检测到纯扫描 PDF 且未配置可用视觉解析服务",
+          "data": null
+        }
+      }
+    },
+    "07_get_ingest_run_running_200": {
+      "phase": "current_and_target",
+      "description": "按 run_uid 轮询在途入库任务阶段、围栏代数与检查点进度",
+      "request": {
+        "method": "GET",
+        "path": "/v1/runs/0194b1a0-0000-7000-8000-000000000102",
+        "headers": {
+          "X-Tenant-Id": "tenant-baseline",
+          "X-Kb-Id": "kb-alpha"
+        }
+      },
+      "response": {
+        "http_status": 200,
+        "body": {
+          "code": 200,
+          "message": "ok",
+          "data": {
+            "run_uid": "0194b1a0-0000-7000-8000-000000000102",
+            "tenant_id": "tenant-baseline",
+            "kb_id": "kb-alpha",
+            "doc_uid": "0194b1a0-0000-7000-8000-000000000101",
+            "doc_version": 1,
+            "generation": 1,
+            "release_code": "default-enterprise@1",
+            "build_uid": "0194b1a0-0000-7000-8000-000000000103",
+            "run_epoch": 1,
+            "run_status": "RUNNING",
+            "current_stage": "indexing",
+            "checkpoint": {
+              "chunk_count": 4
+            },
+            "error_code": null,
+            "error_detail": null,
+            "progress_pct": 75,
+            "warnings": [],
+            "retryable": false,
+            "ingest_status": "PROCESSING"
+          }
+        }
+      }
+    },
+    "08_get_doc_v1_active_v2_failed_200": {
+      "phase": "target_pr08",
+      "cutover_pr": "PR08",
+      "description": "换版失败时旧生效版本 v1 保持对外可读，文档详情同时暴露生效版本与最新失败任务",
+      "request": {
+        "method": "GET",
+        "path": "/v1/documents/0194b1a0-0000-7000-8000-000000000101",
+        "headers": {
+          "X-Tenant-Id": "tenant-baseline",
+          "X-Kb-Id": "kb-alpha"
+        }
+      },
+      "response": {
+        "http_status": 200,
+        "body": {
+          "code": 200,
+          "message": "ok",
+          "data": {
+            "doc_uid": "0194b1a0-0000-7000-8000-000000000101",
+            "tenant_id": "tenant-baseline",
+            "kb_id": "kb-alpha",
+            "client_doc_id": "std-iso-27001",
+            "title": "ISO/IEC 27001-2022 信息安全管理体系要求",
+            "mime_type": "text/markdown",
+            "doc_sha256": "a3f5c8e9102b4d67890abcdef1234567890abcdef1234567890abcdef1234567",
+            "latest_version": 2,
+            "active_version": 1,
+            "active_build_uid": "0194b1a0-0000-7000-8000-000000000103",
+            "lifecycle_status": "ACTIVE",
+            "ingest_status": "FAILED",
+            "processing_epoch": 2,
+            "crash_count": 0,
+            "latest_run_uid": "0194b1a0-0000-7000-8000-000000000202",
+            "latest_run": {
+              "run_uid": "0194b1a0-0000-7000-8000-000000000202",
+              "doc_version": 2,
+              "run_status": "FAILED",
+              "current_stage": "parsing",
+              "error_code": "ERR_PARSE_FAILED"
+            }
+          }
+        }
+      }
+    },
+    "09_cancel_ingest_run_200": {
+      "phase": "current_and_target",
+      "description": "显式协作取消在途入库任务，返回 HTTP 200 与 CANCELLED 终态",
+      "request": {
+        "method": "POST",
+        "path": "/v1/runs/0194b1a0-0000-7000-8000-000000000102/cancel",
+        "headers": {
+          "X-Tenant-Id": "tenant-baseline",
+          "X-Kb-Id": "kb-alpha"
+        }
+      },
+      "response": {
+        "http_status": 200,
+        "body": {
+          "code": 200,
+          "message": "ok",
+          "data": {
+            "run_uid": "0194b1a0-0000-7000-8000-000000000102",
+            "tenant_id": "tenant-baseline",
+            "kb_id": "kb-alpha",
+            "doc_uid": "0194b1a0-0000-7000-8000-000000000101",
+            "run_status": "CANCELLED",
+            "current_stage": "cancelled",
+            "cancelled": true,
+            "already_terminal": false
+          }
+        }
+      }
+    },
+    "10_cancel_succeeded_run_conflict_409": {
+      "phase": "current_and_target",
+      "description": "对已 SUCCEEDED 终态任务发起取消，返回 HTTP 409 / 40921 状态冲突",
+      "request": {
+        "method": "POST",
+        "path": "/v1/runs/0194b1a0-0000-7000-8000-000000000102/cancel",
+        "headers": {
+          "X-Tenant-Id": "tenant-baseline",
+          "X-Kb-Id": "kb-alpha"
+        }
+      },
+      "response": {
+        "http_status": 409,
+        "body": {
+          "code": 40921,
+          "message": "入库执行已处于终态 SUCCEEDED，无法取消",
+          "data": null
+        }
+      }
+    },
+    "11_rest_retrieve_with_citations_200": {
+      "phase": "current_and_target",
+      "description": "REST 混合检索返回证据与按 ref_id 精确对齐的 _meta.citations 版本及出处元数据",
+      "request": {
+        "method": "POST",
+        "path": "/v1/retrieve",
+        "headers": {
+          "X-Tenant-Id": "tenant-baseline",
+          "X-Kb-Id": "kb-alpha"
+        },
+        "body": {
+          "query": "信息安全风险评估执行周期和风险处置计划要求",
+          "profile": "default",
+          "top_k": 5,
+          "include_abolished": false
+        }
+      },
+      "response": {
+        "http_status": 200,
+        "body": {
+          "code": 200,
+          "message": "ok",
+          "data": {
+            "query": "信息安全风险评估执行周期和风险处置计划要求",
+            "profile": "default",
+            "release_code": "default-enterprise@1",
+            "intent": "StandardHybrid",
+            "evidences": [
+              {
+                "ref_id": "c1",
+                "chunk_uid": "9a7b3c4d-0000-5000-8000-000000000101",
+                "doc_uid": "0194b1a0-0000-7000-8000-000000000101",
+                "doc_title": "ISO/IEC 27001-2022 信息安全管理体系要求",
+                "heading_path": "ISO/IEC 27001-2022 > 第8章 运行 > 8.2 信息安全风险评估",
+                "page_start": 1,
+                "content": "[ref:c1] 组织应每十二个月执行一次全面风险评估，并记录风险处置计划。"
+              }
+            ],
+            "facets": {
+              "doc_type:管理规范": 1
+            },
+            "_meta": {
+              "citations": [
+                {
+                  "ref_id": "c1",
+                  "doc_uid": "0194b1a0-0000-7000-8000-000000000101",
+                  "doc_version": 1,
+                  "build_uid": "0194b1a0-0000-7000-8000-000000000103",
+                  "doc_title": "ISO/IEC 27001-2022 信息安全管理体系要求",
+                  "heading_path": "ISO/IEC 27001-2022 > 第8章 运行 > 8.2 信息安全风险评估",
+                  "page_start": 1
+                }
+              ]
+            },
+            "trace": null
+          }
+        }
+      }
+    },
+    "12_mcp_kb_search_and_kb_read_200": {
+      "phase": "current_and_target",
+      "description": "无状态 MCP Streamable HTTP JSON-RPC 2.0 调用 kb_search 与 kb_read（带 HMAC 游标契约）",
+      "kb_search": {
+        "request": {
+          "jsonrpc": "2.0",
+          "id": "req-mcp-search-1",
+          "method": "tools/call",
+          "params": {
+            "name": "kb_search",
+            "arguments": {
+              "query": "信息安全风险评估执行周期",
+              "kb_ids": [
+                "kb-alpha"
+              ],
+              "top_k": 5,
+              "max_tokens": 3500
+            }
+          }
+        },
+        "response": {
+          "jsonrpc": "2.0",
+          "id": "req-mcp-search-1",
+          "result": {
+            "isError": false,
+            "content": [
+              {
+                "type": "text",
+                "text": "[ref:c1] ISO/IEC 27001-2022 信息安全管理体系要求: 每十二个月执行一次全面风险评估。"
+              }
+            ],
+            "structuredContent": {
+              "query": "信息安全风险评估执行周期",
+              "kb_ids": [
+                "kb-alpha"
+              ],
+              "hits": [
+                {
+                  "ref_id": "c1",
+                  "anchor": "[ref:c1]",
+                  "kb_id": "kb-alpha",
+                  "doc_uid": "0194b1a0-0000-7000-8000-000000000101",
+                  "doc_title": "ISO/IEC 27001-2022 信息安全管理体系要求",
+                  "heading_path": "ISO/IEC 27001-2022 > 第8章 运行 > 8.2 信息安全风险评估",
+                  "content": "[ref:c1] 组织应每十二个月执行一次全面风险评估，并记录风险处置计划。",
+                  "score": 0.92,
+                  "rank": 1,
+                  "is_amendment": false,
+                  "amendment_of_doc_uid": null,
+                  "tag_facets": [
+                    "doc_type:管理规范"
+                  ],
+                  "token_count": 32
+                }
+              ],
+              "amends_notices": [],
+              "facets": {
+                "doc_type:管理规范": 1
+              },
+              "citations": [
+                {
+                  "ref_id": "c1",
+                  "anchor": "[ref:c1]",
+                  "kb_id": "kb-alpha",
+                  "doc_uid": "0194b1a0-0000-7000-8000-000000000101",
+                  "doc_version": 1,
+                  "build_uid": "0194b1a0-0000-7000-8000-000000000103",
+                  "doc_title": "ISO/IEC 27001-2022 信息安全管理体系要求",
+                  "page_start": 1,
+                  "is_amendment": false,
+                  "amendment_of_doc_uid": null
+                }
+              ],
+              "total_tokens": 32,
+              "max_tokens": 3500,
+              "truncated": false,
+              "degraded": false
+            }
+          }
+        }
+      },
+      "kb_read": {
+        "request": {
+          "jsonrpc": "2.0",
+          "id": "req-mcp-read-1",
+          "method": "tools/call",
+          "params": {
+            "name": "kb_read",
+            "arguments": {
+              "doc_uid": "0194b1a0-0000-7000-8000-000000000101",
+              "kb_id": "kb-alpha",
+              "page_range": [
+                1,
+                1
+              ],
+              "max_tokens": 4000
+            }
+          }
+        },
+        "response": {
+          "jsonrpc": "2.0",
+          "id": "req-mcp-read-1",
+          "result": {
+            "isError": false,
+            "content": [
+              {
+                "type": "text",
+                "text": "8.2 信息安全风险评估：组织应每十二个月执行一次全面风险评估。"
+              }
+            ],
+            "structuredContent": {
+              "doc_uid": "0194b1a0-0000-7000-8000-000000000101",
+              "kb_id": "kb-alpha",
+              "title": "ISO/IEC 27001-2022 信息安全管理体系要求",
+              "active_version": 1,
+              "active_build_uid": "0194b1a0-0000-7000-8000-000000000103",
+              "lifecycle_status": "ACTIVE",
+              "parent_preamble": "",
+              "amends_notices": [],
+              "items": [
+                {
+                  "node_id": "sec-8-2",
+                  "heading_path": [
+                    "第8章 运行",
+                    "8.2 信息安全风险评估"
+                  ],
+                  "page_no": 1,
+                  "content": "8.2 信息安全风险评估：组织应每十二个月执行一次全面风险评估。"
+                }
+              ],
+              "content": "8.2 信息安全风险评估：组织应每十二个月执行一次全面风险评估。",
+              "refs_out": [],
+              "offset": 0,
+              "char_offset": 0,
+              "next_offset": 1,
+              "next_char_offset": 0,
+              "total_items": 1,
+              "has_more": false,
+              "next_cursor": null,
+              "next_section_title": null,
+              "stop_hint": "END_OF_DOCUMENT",
+              "total_tokens": 30,
+              "max_tokens": 4000,
+              "truncated": false
+            }
+          }
+        }
+      }
+    },
+    "13_dify_retrieval_200": {
+      "phase": "current_and_target",
+      "description": "Dify 外部知识库标准检索协议返回 records 数组与溯源 metadata",
+      "request": {
+        "method": "POST",
+        "path": "/v1/dify/retrieval",
+        "headers": {
+          "Authorization": "Bearer kb-demo-token",
+          "X-Tenant-Id": "tenant-baseline",
+          "X-Authorized-KB-IDs": "kb-alpha"
+        },
+        "body": {
+          "knowledge_id": "kb-alpha",
+          "query": "信息安全风险评估执行周期",
+          "retrieval_setting": {
+            "top_k": 5,
+            "score_threshold": 0.0
+          }
+        }
+      },
+      "response": {
+        "http_status": 200,
+        "body": {
+          "records": [
+            {
+              "content": "[ref:c1] 组织应每十二个月执行一次全面风险评估，并记录风险处置计划。",
+              "score": 0.92,
+              "title": "ISO/IEC 27001-2022 信息安全管理体系要求",
+              "metadata": {
+                "kb_id": "kb-alpha",
+                "doc_uid": "0194b1a0-0000-7000-8000-000000000101",
+                "doc_version": 1,
+                "page_start": 1
+              }
+            }
+          ]
+        }
+      }
+    },
+    "14_unauthorized_kb_forbidden_403": {
+      "phase": "current_and_target",
+      "description": "调用方仅获 kb-alpha 授权但越权请求 kb-bravo，服务端统一拒绝并返回 HTTP 403 / 40301",
+      "request": {
+        "method": "POST",
+        "path": "/v1/retrieve",
+        "headers": {
+          "X-Tenant-Id": "tenant-baseline",
+          "X-Kb-Id": "kb-bravo",
+          "X-Authorized-KB-IDs": "kb-alpha"
+        },
+        "body": {
+          "query": "信息安全风险评估"
+        }
+      },
+      "response": {
+        "http_status": 403,
+        "body": {
+          "code": 40301,
+          "message": "当前请求未获目标知识库访问授权",
+          "data": null
+        }
+      }
+    },
+    "15_deleted_doc_read_not_found_404": {
+      "phase": "target_pr08",
+      "cutover_pr": "PR08",
+      "description": "文档删除后原件、预览、DOM、DocPack 与 MCP 精读在 PR08 收口至 evidence 后统一返回 HTTP 404 / 40401；当前基线 /raw 返回 404 / 40404、/pages/1/preview 返回 404 / 40401，/dom 与 /docpack 尚待 PR08 补齐删除态拦截",
+      "request": {
+        "method": "GET",
+        "path": "/v1/documents/0194b1a0-0000-7000-8000-000000000101/raw",
+        "headers": {
+          "X-Tenant-Id": "tenant-baseline",
+          "X-Kb-Id": "kb-alpha"
+        }
+      },
+      "current_response": {
+        "http_status": 404,
+        "body": {
+          "code": 40404,
+          "message": "文档原件不存在或已删除",
+          "data": null
+        }
+      },
+      "response": {
+        "http_status": 404,
+        "body": {
+          "code": 40401,
+          "message": "文档不存在或已删除",
+          "data": null
+        }
+      }
+    },
+    "16_mcp_ontology_process_grounding_and_verify_200": {
+      "phase": "target_pr11",
+      "cutover_pr": "PR11",
+      "description": "PR11 可执行本体链路：kb_search 命中条款时自动向 Loom 下发已认证术语与流程契约卡，Loom 按卡填参后调用第 6 工具 kb_verify_process 获取纯代码确定性裁决与审计标识",
+      "kb_search_grounding": {
+        "request": {
+          "jsonrpc": "2.0",
+          "id": "req-mcp-ont-search-1",
+          "method": "tools/call",
+          "params": {
+            "name": "kb_search",
+            "arguments": {
+              "query": "重大架构变更后的风险复核流程与审批要求",
+              "kb_ids": [
+                "kb-alpha"
+              ],
+              "top_k": 5,
+              "max_tokens": 3500
+            }
+          }
+        },
+        "response": {
+          "jsonrpc": "2.0",
+          "id": "req-mcp-ont-search-1",
+          "result": {
+            "isError": false,
+            "content": [
+              {
+                "type": "text",
+                "text": "[ref:c1] 8.2 信息安全风险评估：重大架构变更后三十日内须完成全面风险复核并报安全委员会审批。"
+              }
+            ],
+            "structuredContent": {
+              "certified_terms": [
+                {
+                  "concept_code": "major_arch_change",
+                  "pref_label": "重大架构变更",
+                  "aliases": [
+                    "核心系统大改",
+                    "架构升级"
+                  ],
+                  "definition": "涉及网络边界、核心存储或鉴权拓扑调整的系统变更。",
+                  "status": "ENFORCED"
+                }
+              ],
+              "matched_processes": [
+                {
+                  "process_code": "arch_change_risk_review",
+                  "title": "重大架构变更风险复核流程",
+                  "stages": [
+                    "change_submitted",
+                    "risk_assessed",
+                    "committee_approved",
+                    "released"
+                  ],
+                  "actions": [
+                    "submit_risk_assessment",
+                    "approve_release"
+                  ],
+                  "required_slots": [
+                    "change_level",
+                    "days_since_change",
+                    "security_review_passed",
+                    "audit_review_passed"
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      },
+      "kb_verify_process": {
+        "request": {
+          "jsonrpc": "2.0",
+          "id": "req-mcp-verify-1",
+          "method": "tools/call",
+          "params": {
+            "name": "kb_verify_process",
+            "arguments": {
+              "kb_ids": [
+                "kb-alpha"
+              ],
+              "process_code": "arch_change_risk_review",
+              "current_stage": "risk_assessed",
+              "proposed_action": "approve_release",
+              "actor_role": "release_manager",
+              "facts": {
+                "change_level": "major",
+                "days_since_change": 18,
+                "security_review_passed": true,
+                "audit_review_passed": true
+              }
+            }
+          }
+        },
+        "response": {
+          "jsonrpc": "2.0",
+          "id": "req-mcp-verify-1",
+          "result": {
+            "isError": false,
+            "content": [
+              {
+                "type": "text",
+                "text": "确定性流程校验裁决：REQUIRES_APPROVAL（需 security_committee 审批后方可进入 released 阶段，依据 [ref:c1]）。"
+              }
+            ],
+            "structuredContent": {
+              "verdict": "REQUIRES_APPROVAL",
+              "enforcement_mode": "ENFORCED",
+              "process_code": "arch_change_risk_review",
+              "next_stage": "committee_approved",
+              "required_approval_roles": [
+                "security_committee"
+              ],
+              "missing_slots": [],
+              "advisory_warnings": [],
+              "explain": [
+                {
+                  "rule_id": "rule-arch-review-30d",
+                  "precedence": "kb_specific",
+                  "result": "PASSED",
+                  "expression": "days_since_change <= 30 and security_review_passed and audit_review_passed",
+                  "evidence_refs": [
+                    "c1"
+                  ]
+                }
+              ],
+              "citations": [
+                {
+                  "ref_id": "c1",
+                  "doc_uid": "0194b1a0-0000-7000-8000-000000000101",
+                  "doc_version": 2,
+                  "heading_path": "ISO/IEC 27001-2022 > 第8章 运行 > 8.2 信息安全风险评估",
+                  "page_start": 1
+                }
+              ],
+              "audit_id": "0194b1a0-0000-7000-8000-000000000901"
+            }
+          }
+        }
+      }
+    }
+  }
+}
