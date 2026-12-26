@@ -992,18 +992,51 @@ async def dispatch_single_outbox_event(
             ev_type = str(event.event_type)
 
             if ev_build_uid:
-                report = await cleanup_build_artifacts(
-                    session,
-                    tenant_id=ev_tenant_id,
-                    kb_id=ev_kb_id,
-                    doc_uid=ev_doc_uid,
-                    build_uid=ev_build_uid,
-                    storage=storage_client,
-                    opensearch_gateway=gateway,
-                    index_store=store,
-                    retention_seconds=retention_seconds,
-                    clock=clock,
-                )
+                owns_cleanup_storage = False
+                cleanup_storage: RustFSClient | None = storage_client
+                if cleanup_storage is None and getattr(cfg, "RUSTFS_ENABLED", False):
+                    cleanup_storage = RustFSClient.from_settings(cfg)
+                    owns_cleanup_storage = True
+                try:
+                    report = await cleanup_build_artifacts(
+                        session,
+                        tenant_id=ev_tenant_id,
+                        kb_id=ev_kb_id,
+                        doc_uid=ev_doc_uid,
+                        build_uid=ev_build_uid,
+                        storage=cleanup_storage,
+                        opensearch_gateway=gateway,
+                        index_store=store,
+                        retention_seconds=retention_seconds,
+                        clock=clock,
+                    )
+                finally:
+                    if owns_cleanup_storage and cleanup_storage is not None:
+                        await cleanup_storage.close()
+
+                if not report.cleaned and report.skipped_reason == "within_retention_period" and report.retry_after_seconds is not None:
+                    now = normalize_clock_time(clock())
+                    now_ts = int(now.timestamp())
+                    deferred_until = now + timedelta(seconds=max(1, int(report.retry_after_seconds)))
+                    ev_row = (await session.execute(select(KbOutboxEvent).where(KbOutboxEvent.id == event_id))).scalar_one()
+                    ev_row.target_status = OutboxTargetStatus.RETRY_WAIT.value
+                    ev_row.next_retry_at = deferred_until
+                    ev_row.locked_until = None
+                    ev_row.update_time = now
+                    ev_row.update_timestamp = now_ts
+                    await session.commit()
+                    return {
+                        "event_id": event_id,
+                        "event_type": ev_type,
+                        "acked": False,
+                        "dead_lettered": False,
+                        "deferred": True,
+                        "status": OUTBOX_STATUS_RETRYING,
+                        "retry_count": int(ev_row.retry_count),
+                        "retry_after_seconds": int(report.retry_after_seconds),
+                        "skipped_reason": report.skipped_reason,
+                    }
+
                 if not report.cleaned and report.retryable:
                     retry_count = await fail_outbox_attempt(
                         session,

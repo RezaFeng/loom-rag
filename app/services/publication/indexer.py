@@ -294,52 +294,72 @@ async def verify_build_visibility_in_opensearch(
             reason="empty_expected_chunks",
         )
 
-    query_size = max(expected_count + 16, _VERIFY_SCROLL_PAGE_SIZE)
-    search_body: dict[str, Any] = {
-        "size": query_size,
-        "track_total_hits": True,
-        "_source": [
-            "chunk_uid",
-            "chunk_index",
-            "chunk_text",
-            "doc_uid",
-            "doc_version",
-            "generation",
-            "build_uid",
-            "page_start",
-        ],
-        "query": {
-            "bool": {
-                "filter": [
-                    {"term": {"tenant_id": tenant_id}},
-                    {"term": {"kb_id": kb_id}},
-                    {"term": {"doc_uid": doc_uid}},
-                    {"term": {"doc_version": int(doc_version)}},
-                    {"term": {"build_uid": build_uid}},
-                    {"term": {"generation": int(generation)}},
-                ],
-            },
-        },
-        "sort": [{"chunk_index": {"order": "asc"}}],
-    }
-    response = await opensearch_gateway.search_documents(index=target_index, body=search_body)
-    hits_block = response.get("hits") if isinstance(response, dict) else {}
-    raw_hits = hits_block.get("hits") if isinstance(hits_block, dict) else []
-    hits = [item for item in raw_hits if isinstance(item, dict)] if isinstance(raw_hits, list) else []
-    total_meta = hits_block.get("total") if isinstance(hits_block, dict) else None
-    if isinstance(total_meta, dict):
-        total_hits = int(total_meta.get("value", len(hits)))
-    elif isinstance(total_meta, int):
-        total_hits = total_meta
-    else:
-        total_hits = len(hits)
-
+    base_filter: list[dict[str, Any]] = [
+        {"term": {"tenant_id": tenant_id}},
+        {"term": {"kb_id": kb_id}},
+        {"term": {"doc_uid": doc_uid}},
+        {"term": {"doc_version": int(doc_version)}},
+        {"term": {"build_uid": build_uid}},
+        {"term": {"generation": int(generation)}},
+    ]
     found_by_id: dict[str, dict[str, Any]] = {}
-    for hit in hits:
-        doc_id = str(hit.get("_id") or "").strip()
-        source = hit.get("_source")
-        if doc_id and isinstance(source, dict):
-            found_by_id[doc_id] = source
+    search_after: list[Any] | None = None
+    total_hits = 0
+    page_size = _VERIFY_SCROLL_PAGE_SIZE
+
+    while True:
+        search_body: dict[str, Any] = {
+            "size": page_size,
+            "track_total_hits": True,
+            "_source": [
+                "chunk_uid",
+                "chunk_index",
+                "chunk_text",
+                "doc_uid",
+                "doc_version",
+                "generation",
+                "build_uid",
+                "page_start",
+            ],
+            "query": {
+                "bool": {
+                    "filter": base_filter,
+                },
+            },
+            "sort": [
+                {"chunk_index": {"order": "asc"}},
+                {"chunk_uid": {"order": "asc"}},
+            ],
+        }
+        if search_after is not None:
+            search_body["search_after"] = search_after
+
+        response = await opensearch_gateway.search_documents(index=target_index, body=search_body)
+        hits_block = response.get("hits") if isinstance(response, dict) else {}
+        raw_hits = hits_block.get("hits") if isinstance(hits_block, dict) else []
+        hits = [item for item in raw_hits if isinstance(item, dict)] if isinstance(raw_hits, list) else []
+        if search_after is None:
+            total_meta = hits_block.get("total") if isinstance(hits_block, dict) else None
+            if isinstance(total_meta, dict):
+                total_hits = int(total_meta.get("value", len(hits)))
+            elif isinstance(total_meta, int):
+                total_hits = total_meta
+            else:
+                total_hits = len(hits)
+
+        if not hits:
+            break
+
+        for hit in hits:
+            doc_id = str(hit.get("_id") or "").strip()
+            source = hit.get("_source")
+            if doc_id and isinstance(source, dict):
+                found_by_id[doc_id] = source
+
+        last_sort = hits[-1].get("sort")
+        if len(hits) < page_size or not isinstance(last_sort, list) or not last_sort:
+            break
+        search_after = last_sort
 
     missing_ids: list[str] = []
     mismatched_ids: list[str] = []

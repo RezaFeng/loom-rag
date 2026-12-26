@@ -17,7 +17,6 @@ from typing import Any
 
 import asyncpg
 import pytest
-from botocore.exceptions import ClientError
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
@@ -1021,20 +1020,28 @@ def test_pr07_ac04_mid_tx_rollback_and_concurrent_cancel_delete_races(pr07_pg_db
                 )
                 assert ver_a.applied is True
 
-            # 模拟 PG 提交前中断回滚
-            async with session_factory() as db:
-                pub_uncommitted = await publish_verified_build(
-                    db,
-                    tenant_id=tenant_id,
-                    kb_id=kb_id,
-                    run_uid=sub_a["run_uid"],
-                    build_uid=staged_a["build_uid"],
-                    worker_owner="worker-ac04-a",
-                    expected_epoch=staged_a["epoch"],
-                    auto_commit=False,
-                )
-                assert pub_uncommitted.applied is True
-                await db.rollback()
+            # 模拟 PG 提交前注入异常中断并回滚（原子回滚，零指针切换、零审计残留）
+            async def _publish_and_abort() -> None:
+                async with session_factory() as db:
+                    try:
+                        pub_uncommitted = await publish_verified_build(
+                            db,
+                            tenant_id=tenant_id,
+                            kb_id=kb_id,
+                            run_uid=sub_a["run_uid"],
+                            build_uid=staged_a["build_uid"],
+                            worker_owner="worker-ac04-a",
+                            expected_epoch=staged_a["epoch"],
+                            auto_commit=False,
+                        )
+                        assert pub_uncommitted.applied is True
+                        raise RuntimeError("injected_mid_tx_failure")
+                    except RuntimeError:
+                        await db.rollback()
+                        raise
+
+            with pytest.raises(RuntimeError, match="injected_mid_tx_failure"):
+                await _publish_and_abort()
 
             async with session_factory() as db:
                 ptr_none = (
@@ -1076,7 +1083,7 @@ def test_pr07_ac04_mid_tx_rollback_and_concurrent_cancel_delete_races(pr07_pg_db
                 assert late_pub_after_cancel.applied is False
                 assert late_pub_after_cancel.error_code == "RUN_CANCELLED_OR_SUPERSEDED"
 
-            # C. 与删除竞争：先发布 v1，在途 v2 已 VERIFIED 时删除文档 -> 全代际指针撤销，迟到发布无法复活
+            # C. 真实双连接并发删除 vs 发布竞争（asyncio.Barrier(2)）+ 迟到事件不可复活
             sub_c1 = await _upload_and_accept(
                 session_factory,
                 storage,
@@ -1154,21 +1161,44 @@ def test_pr07_ac04_mid_tx_rollback_and_concurrent_cancel_delete_races(pr07_pg_db
                     proof=idx_c2.proof,
                     auto_commit=True,
                 )
-                del_res = await delete_or_abolish_document(
-                    db,
-                    tenant_id=tenant_id,
-                    kb_id=kb_id,
-                    doc_uid=sub_c1["doc_uid"],
-                    target_status=DocumentLifecycleStatus.DELETED,
-                    actor="admin",
-                    is_admin=True,
-                    reason="test delete race",
-                    auto_commit=True,
-                )
-                assert del_res.applied is True
 
-                # 迟到发布尝试复活已删除文档 -> 必须被拒绝且丢弃构建，零指针复活
-                resurrect_res = await publish_verified_build(
+            barrier = asyncio.Barrier(2)
+
+            async def _concurrent_delete() -> Any:
+                async with session_factory() as del_db:
+                    await barrier.wait()
+                    return await delete_or_abolish_document(
+                        del_db,
+                        tenant_id=tenant_id,
+                        kb_id=kb_id,
+                        doc_uid=sub_c1["doc_uid"],
+                        target_status=DocumentLifecycleStatus.DELETED,
+                        actor="admin",
+                        is_admin=True,
+                        reason="concurrent delete race",
+                        auto_commit=True,
+                    )
+
+            async def _concurrent_publish() -> Any:
+                async with session_factory() as pub_db:
+                    await barrier.wait()
+                    return await publish_verified_build(
+                        pub_db,
+                        tenant_id=tenant_id,
+                        kb_id=kb_id,
+                        run_uid=sub_c2["run_uid"],
+                        build_uid=staged_c2["build_uid"],
+                        worker_owner="worker-ac04-c2",
+                        expected_epoch=staged_c2["epoch"],
+                        auto_commit=True,
+                    )
+
+            del_res, race_pub_res = await asyncio.gather(_concurrent_delete(), _concurrent_publish())
+            assert del_res.applied is True
+
+            # 无论并发锁竞争谁先提交，删除生效后最终状态必须为 DELETED、零有效指针，且后续迟到事件绝对无法复活
+            async with session_factory() as db:
+                late_resurrect = await publish_verified_build(
                     db,
                     tenant_id=tenant_id,
                     kb_id=kb_id,
@@ -1178,8 +1208,7 @@ def test_pr07_ac04_mid_tx_rollback_and_concurrent_cancel_delete_races(pr07_pg_db
                     expected_epoch=staged_c2["epoch"],
                     auto_commit=True,
                 )
-                assert resurrect_res.applied is False
-                assert resurrect_res.error_code == "DOC_DELETED_OR_SUPERSEDED"
+                assert late_resurrect.applied is False
 
                 ptrs = list(
                     (
@@ -1198,7 +1227,9 @@ def test_pr07_ac04_mid_tx_rollback_and_concurrent_cancel_delete_races(pr07_pg_db
                 doc_final = (await db.execute(select(KbDocument).where(KbDocument.doc_uid == sub_c1["doc_uid"]))).scalar_one()
                 assert doc_final.lifecycle_status == DocumentLifecycleStatus.DELETED.value
                 b_c2 = (await db.execute(select(KbDocBuild).where(KbDocBuild.build_uid == staged_c2["build_uid"]))).scalar_one()
-                assert b_c2.build_status == BuildStatus.DISCARDED.value
+                assert b_c2.build_status in {BuildStatus.DISCARDED.value, BuildStatus.RETIRED.value}
+                if not race_pub_res.applied:
+                    assert race_pub_res.error_code == "DOC_DELETED_OR_SUPERSEDED"
         finally:
             await os_gw.delete_index(index=index_name)
             await os_gw.close()
@@ -1679,7 +1710,7 @@ def test_pr07_ac07_reference_safe_cleanup_with_rustfs_failure_retry(pr07_pg_db: 
                 ).scalar_one()
                 del_ev_id = int(del_ev.id)
 
-                # 1. 保留期内（t0 + 60s < 3600s）-> 拒绝提前回收
+                # 1. 保留期内（t0 + 60s < 3600s）-> 延后 next_retry_at 且不递增 retry_count、绝不死信（PR07-DOM-001）
                 r_early = await dispatch_single_outbox_event(
                     db,
                     del_ev,
@@ -1690,7 +1721,15 @@ def test_pr07_ac07_reference_safe_cleanup_with_rustfs_failure_retry(pr07_pg_db: 
                     clock=lambda: t0 + timedelta(seconds=60),
                 )
                 assert r_early["acked"] is False
+                assert r_early["dead_lettered"] is False
+                assert r_early["deferred"] is True
+                assert r_early["retry_count"] == 0
+                assert r_early["retry_after_seconds"] >= 3500
                 assert r_early["skipped_reason"] == "within_retention_period"
+                await db.refresh(del_ev)
+                assert del_ev.retry_count == 0
+                assert del_ev.target_status == OutboxTargetStatus.RETRY_WAIT.value
+                assert del_ev.next_retry_at is not None
                 assert await storage.head_object(storage.bucket_docpack, b1_docpack)
 
                 # 2. 过保留期后首次执行注入 RustFS delete_object 故障 -> 不确认事件，进入 RETRYING
@@ -1733,7 +1772,7 @@ def test_pr07_ac07_reference_safe_cleanup_with_rustfs_failure_retry(pr07_pg_db: 
                 assert r_ok["preserved_raw_object_key"] == shared_raw_key
 
             # 验证：b1 DocPack 已删、b1 OpenSearch 块归零；共享原件与在用 b2 完整保留
-            with pytest.raises(ClientError):
+            with pytest.raises(FileNotFoundError):
                 await storage.head_object(storage.bucket_docpack, b1_docpack)
             assert await storage.head_object(storage.bucket_raw, shared_raw_key)
             assert await storage.head_object(storage.bucket_docpack, b2_docpack)
