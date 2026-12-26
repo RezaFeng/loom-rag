@@ -140,7 +140,6 @@ class DocumentLifecycleStatus(StrEnum):
     """文档业务生命周期状态枚举。"""
 
     DRAFT = "DRAFT"
-    INGESTING = "INGESTING"
     ACTIVE = "ACTIVE"
     PENDING_EFFECTIVE = "PENDING_EFFECTIVE"
     ABOLISHED = "ABOLISHED"
@@ -163,11 +162,9 @@ class IngestRunStatus(StrEnum):
     """单次入库构建任务运行状态枚举。"""
 
     QUEUED = "QUEUED"
-    PENDING = "PENDING"
     RUNNING = "RUNNING"
     RETRY_WAIT = "RETRY_WAIT"
     SUCCEEDED = "SUCCEEDED"
-    DEGRADED = "DEGRADED"
     FAILED = "FAILED"
     CANCELLED = "CANCELLED"
     SUPERSEDED = "SUPERSEDED"

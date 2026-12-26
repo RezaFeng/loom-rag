@@ -58,16 +58,19 @@ export interface IngestRunApiResponse {
   doc_version: number;
   generation: number;
   release_code: string;
-  build_uid: string;
+  build_uid: string | null;
   run_epoch: number;
   run_status: string;
   current_stage: string;
+  stage?: string | null;
+  outcome?: string | null;
   checkpoint: Record<string, unknown> | null;
   error_code: string | null;
   error_detail: string | null;
   progress_pct: number;
   warnings: Array<Record<string, unknown>>;
   retryable: boolean;
+  trace_id?: string | null;
   ingest_status: string | null;
 }
 
@@ -323,7 +326,7 @@ export const kbApi = {
     apiFetch<{
       doc_uid: string;
       run_uid: string;
-      build_uid: string;
+      build_uid: string | null;
       release_code: string;
       doc_version: number;
       active_version: number;
@@ -363,7 +366,7 @@ export const kbApi = {
     return apiFetch<{
       doc_uid: string;
       run_uid: string;
-      build_uid: string;
+      build_uid: string | null;
       release_code: string;
       doc_version: number;
       active_version: number;
@@ -419,7 +422,7 @@ export const kbApi = {
     apiFetch<{
       doc_uid: string;
       run_uid: string;
-      build_uid: string;
+      build_uid: string | null;
       doc_version: number;
       active_version: number;
       lifecycle_status: string;

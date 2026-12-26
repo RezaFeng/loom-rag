@@ -32,10 +32,12 @@ from app.core.enums import (
     DocRelationType,
     DocumentIngestStatus,
     DocumentLifecycleStatus,
+    IngestOutcome,
     IngestRunStatus,
     LineageRelType,
     OutboxEventType,
     TagDimension,
+    TransitionConflictKind,
 )
 from app.db import session as db_session
 from app.documents.decoders import DocumentFormat, detect_document_format
@@ -82,7 +84,7 @@ from app.pipelines.templates import (
 )
 from app.retrieval.index_backend import HybridChunkIndexStore, chunk_index_store
 from app.schemas.pagination import page_size, query_result
-from app.services.fencing_service import claim_document_execution, renew_document_heartbeat
+from app.services.ingestion.transitions import claim_run, renew_lease_and_progress
 from app.services.ontology_service import link_chunks_to_ontology
 from app.services.outbox_service import dispatch_single_outbox_event, enqueue_outbox_event
 from app.services.releases import ensure_default_binding
@@ -683,11 +685,11 @@ def _compute_ingest_run_progress(
     checkpoint: dict[str, Any] | None = None,
 ) -> int:
     """根据入库执行状态、阶段与窗口检查点计算确定性进度百分比（0–100）。"""
-    if run_status in {IngestRunStatus.SUCCEEDED.value, IngestRunStatus.DEGRADED.value}:
+    if run_status == IngestRunStatus.SUCCEEDED.value:
         return 100
     if run_status in {IngestRunStatus.FAILED.value, IngestRunStatus.CANCELLED.value}:
         return 0
-    if run_status == IngestRunStatus.PENDING.value or current_stage == "queued":
+    if run_status == IngestRunStatus.QUEUED.value or current_stage == "queued":
         return 10
     if current_stage == "loading_source":
         return 25
@@ -863,14 +865,16 @@ async def execute_claimed_ingest_run(
     storage = _resolve_storage_client(storage_client, cfg)
     index_store = store or chunk_index_store
 
-    epoch = await claim_document_execution(
+    claim_res = await claim_run(
         session,
         tenant_id=tenant_id,
         kb_id=kb_id,
-        doc_uid=doc_uid,
+        run_uid=run_uid,
+        worker_owner=worker_id,
     )
-    if epoch is None:
+    if claim_res.data is None or (not claim_res.applied and claim_res.conflict_kind != TransitionConflictKind.REPLAY_IDEMPOTENT):
         return None
+    epoch = claim_res.data.run_epoch
 
     owned_gateway: ModelGatewayClient | None = None
     if vision_registry is not None:
@@ -886,7 +890,7 @@ async def execute_claimed_ingest_run(
 
     previous_active_version = 0
     previous_build_uid: str | None = None
-    previous_lifecycle_status = DocumentLifecycleStatus.INGESTING.value
+    previous_lifecycle_status = DocumentLifecycleStatus.DRAFT.value
     previous_docpack_key: str | None = None
     doc_version = 1
     build_uid = ""
@@ -1098,21 +1102,23 @@ async def execute_claimed_ingest_run(
             )
 
         async def _on_heartbeat(checkpoint: dict[str, Any] | None = None) -> None:
+            next_cp: dict[str, Any] | None = None
             if checkpoint is not None:
                 current_cp = dict(ingest_run.checkpoint_json or {})
                 current_cp["pipeline_name"] = compiled.name
                 current_cp["compiled_digest"] = compiled.compiled_digest
                 if checkpoint.get("page_end") is not None:
                     current_cp["vision_last_window_page"] = checkpoint.get("page_end")
-                ingest_run.checkpoint_json = current_cp
-            await renew_document_heartbeat(
+                next_cp = current_cp
+            await renew_lease_and_progress(
                 session,
                 tenant_id=tenant_id,
                 kb_id=kb_id,
-                doc_uid=doc.doc_uid,
+                run_uid=run_uid,
+                worker_owner=worker_id,
                 expected_epoch=epoch,
+                checkpoint_json=next_cp,
             )
-            await session.commit()
 
         async def _on_window_checkpoint(checkpoint: dict[str, Any]) -> None:
             cp_copy = dict(checkpoint)
@@ -1122,15 +1128,15 @@ async def execute_claimed_ingest_run(
             current_cp["compiled_digest"] = compiled.compiled_digest
             current_cp["window_checkpoints"] = list(window_checkpoints)
             current_cp["last_window_page"] = cp_copy.get("page_end")
-            ingest_run.checkpoint_json = current_cp
-            await renew_document_heartbeat(
+            await renew_lease_and_progress(
                 session,
                 tenant_id=tenant_id,
                 kb_id=kb_id,
-                doc_uid=doc.doc_uid,
+                run_uid=run_uid,
+                worker_owner=worker_id,
                 expected_epoch=epoch,
+                checkpoint_json=current_cp,
             )
-            await session.commit()
 
         async def _ontology_link_port(
             chunks: list[ChunkRecord],
@@ -1280,13 +1286,15 @@ async def execute_claimed_ingest_run(
         operator_traces = [trace.to_dict() for trace in traces]
         all_warnings: list[dict[str, Any]] = [*precheck_warnings, *dom.warnings]
 
-        still_owner = await renew_document_heartbeat(
+        renew_res = await renew_lease_and_progress(
             session,
             tenant_id=tenant_id,
             kb_id=kb_id,
-            doc_uid=doc.doc_uid,
+            run_uid=run_uid,
+            worker_owner=worker_id,
             expected_epoch=epoch,
         )
+        still_owner = renew_res.applied
         if not still_owner:
             logger.warning(
                 f"入库执行围栏已易主，放弃落盘: tenant_id={tenant_id}, kb_id={kb_id}, doc_uid={doc_uid}, epoch={epoch}",
@@ -1443,6 +1451,7 @@ async def execute_claimed_ingest_run(
                     KbDocBuild.doc_uid == doc.doc_uid,
                     KbDocBuild.doc_version == doc_version,
                     KbDocBuild.generation == generation,
+                    KbDocBuild.build_uid == build_uid,
                 ),
             )
         ).scalar_one_or_none()
@@ -1509,7 +1518,8 @@ async def execute_claimed_ingest_run(
         has_vision_degraded = any(item.get("code") == "VISION_DEGRADED" for item in all_warnings)
         has_degradation = has_vision_degraded or bool(all_warnings)
         final_ingest_status = DocumentIngestStatus.COMPLETED_WITH_DEGRADATION.value if has_degradation else DocumentIngestStatus.COMPLETED.value
-        final_run_status = IngestRunStatus.DEGRADED.value if has_degradation else IngestRunStatus.SUCCEEDED.value
+        final_run_status = IngestRunStatus.SUCCEEDED.value
+        final_outcome = IngestOutcome.DEGRADED.value if has_degradation else IngestOutcome.NORMAL.value
 
         # 暂存蓝绿目标版本到 Outbox 载荷：在 UPSERT_INDEX 确认前保留既有 active_version/active_build_uid 避免检索黑窗。
         previous_active_version = int(doc.active_version or 0)
@@ -1534,7 +1544,7 @@ async def execute_claimed_ingest_run(
             tenant_id=tenant_id,
             kb_id=kb_id,
             doc_uid=doc.doc_uid,
-            expected_epoch=epoch,
+            expected_epoch=int(doc.processing_epoch or 0),
             values=doc_update_values,
         )
         if not fenced_ok:
@@ -1576,6 +1586,7 @@ async def execute_claimed_ingest_run(
                 )
                 .values(
                     run_status=final_run_status,
+                    outcome=final_outcome,
                     current_stage="completed",
                     error_code=None,
                     error_detail=None,
@@ -1704,7 +1715,7 @@ async def execute_claimed_ingest_run(
                 KbIngestRun.run_status == IngestRunStatus.RUNNING.value,
             )
             .values(
-                run_status=IngestRunStatus.PENDING.value,
+                run_status=IngestRunStatus.QUEUED.value,
                 current_stage="queued",
             ),
         )
@@ -1910,7 +1921,7 @@ async def submit_document(
                 .limit(1),
             )
         ).scalar_one_or_none()
-    if existing_doc is not None and latest_run is not None and latest_run.run_status in (IngestRunStatus.PENDING.value, IngestRunStatus.RUNNING.value):
+    if existing_doc is not None and latest_run is not None and latest_run.run_status in (IngestRunStatus.QUEUED.value, IngestRunStatus.RUNNING.value):
         return {
             "http_status": 202,
             "doc_uid": existing_doc.doc_uid,
@@ -2004,7 +2015,7 @@ async def submit_document(
                 latest_version=1,
                 active_version=0,
                 active_build_uid=None,
-                lifecycle_status=DocumentLifecycleStatus.INGESTING.value,
+                lifecycle_status=DocumentLifecycleStatus.DRAFT.value,
                 effective_date=effective_date,
                 ingest_status=DocumentIngestStatus.QUEUED.value,
                 processing_epoch=0,
@@ -2014,7 +2025,6 @@ async def submit_document(
             db.add(doc)
 
         run_uid = generate_uuid7()
-        build_uid = generate_uuid7()
         queued_run = KbIngestRun(
             run_uid=run_uid,
             tenant_id=tenant_id,
@@ -2023,9 +2033,9 @@ async def submit_document(
             doc_version=next_version,
             generation=int(binding.active_generation),
             release_code=binding.active_release_code,
-            build_uid=build_uid,
+            build_uid=None,
             run_epoch=int(doc.processing_epoch),
-            run_status=IngestRunStatus.PENDING.value,
+            run_status=IngestRunStatus.QUEUED.value,
             current_stage="queued",
             checkpoint_json={
                 "wait_timeout_ms": wait_timeout_ms,
@@ -2053,7 +2063,7 @@ async def submit_document(
         "http_status": 202,
         "doc_uid": submitted_uid,
         "run_uid": run_uid,
-        "build_uid": build_uid,
+        "build_uid": None,
         "release_code": binding.active_release_code,
         "doc_version": next_version,
         "active_version": int(doc.active_version),
@@ -2071,7 +2081,7 @@ async def submit_document(
         # 仅终结仍待认领的任务。若消息已被消费，继续观察实际结果。
         failed = await db.scalar(
             update(KbIngestRun)
-            .where(KbIngestRun.run_uid == run_uid, KbIngestRun.run_status == IngestRunStatus.PENDING.value)
+            .where(KbIngestRun.run_uid == run_uid, KbIngestRun.run_status == IngestRunStatus.QUEUED.value)
             .values(run_status=IngestRunStatus.FAILED.value, error_code="50311", error_detail="任务派发失败")
             .returning(KbIngestRun.run_uid),
         )
@@ -2100,6 +2110,7 @@ async def submit_document(
             KbDocument.active_build_uid,
             KbDocument.lifecycle_status,
             KbDocument.ingest_status,
+            KbIngestRun.build_uid,
             KbIngestRun.run_status,
             KbIngestRun.error_code,
             KbIngestRun.error_detail,
@@ -2132,6 +2143,7 @@ async def submit_document(
         active_build_uid = snapshot.active_build_uid
         lifecycle_status = snapshot.lifecycle_status
         ingest_status = snapshot.ingest_status
+        run_build_uid = snapshot.build_uid
         run_status = snapshot.run_status
         error_code = snapshot.error_code
         error_detail = snapshot.error_detail
@@ -2139,6 +2151,7 @@ async def submit_document(
         warnings_json = list(snapshot.warnings_json) if snapshot.warnings_json else precheck_warnings
 
         receipt.update(
+            build_uid=run_build_uid,
             active_version=active_version,
             lifecycle_status=lifecycle_status,
             ingest_status=ingest_status,
@@ -2156,7 +2169,7 @@ async def submit_document(
                 **receipt,
                 "http_status": 200,
             }
-        if run_status in {IngestRunStatus.SUCCEEDED.value, IngestRunStatus.DEGRADED.value} and active_build_uid == build_uid:
+        if run_status == IngestRunStatus.SUCCEEDED.value and run_build_uid is not None and active_build_uid == run_build_uid:
             return {
                 **receipt,
                 "http_status": 200,
@@ -2867,8 +2880,8 @@ async def cancel_ingest_run(
 
     terminal_non_cancel = {
         IngestRunStatus.SUCCEEDED.value,
-        IngestRunStatus.DEGRADED.value,
         IngestRunStatus.FAILED.value,
+        IngestRunStatus.POISONED.value,
     }
     if run.run_status in terminal_non_cancel:
         raise CustomException(
@@ -2886,7 +2899,7 @@ async def cancel_ingest_run(
     cp["cancelled_at"] = shanghai_now().isoformat()
     run.checkpoint_json = cp
 
-    if previous_status == IngestRunStatus.PENDING.value:
+    if previous_status == IngestRunStatus.QUEUED.value:
         doc = (
             await db.execute(
                 select(KbDocument).where(
@@ -2948,15 +2961,19 @@ async def get_ingest_run(
         )
     ).scalar_one_or_none()
     tree = (
-        await db.execute(
-            select(KbDocTree).where(
-                KbDocTree.tenant_id == tenant_id,
-                KbDocTree.kb_id == kb_id,
-                KbDocTree.doc_uid == run.doc_uid,
-                KbDocTree.build_uid == run.build_uid,
-            ),
-        )
-    ).scalar_one_or_none()
+        (
+            await db.execute(
+                select(KbDocTree).where(
+                    KbDocTree.tenant_id == tenant_id,
+                    KbDocTree.kb_id == kb_id,
+                    KbDocTree.doc_uid == run.doc_uid,
+                    KbDocTree.build_uid == run.build_uid,
+                ),
+            )
+        ).scalar_one_or_none()
+        if run.build_uid
+        else None
+    )
 
     checkpoint = dict(run.checkpoint_json or {}) if isinstance(run.checkpoint_json, dict) else {}
     warnings: list[dict[str, Any]] = []
@@ -2979,7 +2996,9 @@ async def get_ingest_run(
         "build_uid": run.build_uid,
         "run_epoch": int(run.run_epoch),
         "run_status": run.run_status,
+        "outcome": run.outcome,
         "current_stage": run.current_stage,
+        "stage": run.current_stage,
         "checkpoint": run.checkpoint_json,
         "error_code": run.error_code,
         "error_detail": run.error_detail,
@@ -3697,8 +3716,9 @@ async def reconcile_orphan_objects(
                     select(KbIngestRun.run_uid).where(
                         KbIngestRun.run_status.in_(
                             [
-                                IngestRunStatus.PENDING.value,
+                                IngestRunStatus.QUEUED.value,
                                 IngestRunStatus.RUNNING.value,
+                                IngestRunStatus.RETRY_WAIT.value,
                                 IngestRunStatus.FAILED.value,
                             ],
                         ),

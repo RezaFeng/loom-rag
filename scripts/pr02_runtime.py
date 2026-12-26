@@ -94,7 +94,6 @@ KEY_RUNTIME_PACKAGES: tuple[str, ...] = (
 RUN_SUCCESS_STATUSES = frozenset(
     {
         IngestRunStatus.SUCCEEDED.value,
-        IngestRunStatus.DEGRADED.value,
     },
 )
 RUN_FAILURE_STATUSES = frozenset(

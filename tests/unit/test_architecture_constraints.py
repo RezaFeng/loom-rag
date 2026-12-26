@@ -296,7 +296,6 @@ LEGACY_PRE_REFACTOR_WRITE_ALLOWLIST: dict[str, frozenset[str]] = {
             "kb_ingest_runs",
         },
     ),
-    "app/services/fencing_service.py": frozenset({"kb_documents"}),
     "app/services/ontology_service.py": frozenset(
         {
             "kb_concepts",
@@ -310,7 +309,6 @@ LEGACY_PRE_REFACTOR_WRITE_ALLOWLIST: dict[str, frozenset[str]] = {
 # 每项存量写表例外的计划退出节点（PR04–PR11），防止临时豁免永久滞留。
 LEGACY_PRE_REFACTOR_EXIT_PR: dict[str, str] = {
     "app/services/document_service.py": "PR08",
-    "app/services/fencing_service.py": "PR04",
     "app/services/ontology_service.py": "PR11",
     "app/services/outbox_service.py": "PR07",
     "app/services/table_service.py": "PR08",
@@ -361,14 +359,6 @@ LEGACY_PRE_REFACTOR_PROTECTED_COLUMN_ALLOWLIST: dict[str, frozenset[tuple[str, s
             ("kb_ingest_runs", "error_detail"),
             ("kb_ingest_runs", "run_epoch"),
             ("kb_ingest_runs", "run_status"),
-        },
-    ),
-    "app/services/fencing_service.py": frozenset(
-        {
-            ("kb_documents", "crash_count"),
-            ("kb_documents", "heartbeat_time"),
-            ("kb_documents", "ingest_status"),
-            ("kb_documents", "processing_epoch"),
         },
     ),
     "app/services/ontology_service.py": frozenset(
@@ -1984,15 +1974,12 @@ def test_orm_write_locations_and_legacy_coupling_ceiling() -> None:
         hits = check_orm_write_ownership("app/services/documents/lifecycle.py", "app.services.documents.lifecycle", src)
         assert any("active_build_uid" in item for item in hits), f"未拦截 .values() ({label}) 修改受控列: {hits}"
 
-    # 自测 9：存量文件 fencing_service.py 在已允许的 kb_documents 表上私自新增 lifecycle_status 写入必须被拦截。
-    fencing_drift_src = (
-        "from sqlalchemy import update\n"
-        "from app.models.document import KbDocument\n"
-        "def bad():\n"
-        "    return update(KbDocument).values(lifecycle_status='DELETED')\n"
+    # 自测 9：存量文件 outbox_service.py 在已允许的 kb_documents 跨表属性上私自新增 crash_count 写入必须被拦截。
+    outbox_drift_src = (
+        "from sqlalchemy import update\nfrom app.models.document import KbDocument\ndef bad():\n    return update(KbDocument).values(crash_count=9)\n"
     )
-    fencing_hits = check_orm_write_ownership("app/services/fencing_service.py", "app.services.fencing_service", fencing_drift_src)
-    assert any("lifecycle_status" in item for item in fencing_hits), f"未拦截存量文件扩展受控列写入: {fencing_hits}"
+    outbox_hits = check_orm_write_ownership("app/services/outbox_service.py", "app.services.outbox_service", outbox_drift_src)
+    assert any("crash_count" in item for item in outbox_hits), f"未拦截存量文件扩展受控列写入: {outbox_hits}"
 
     # 自测 10：catalog 域禁止修改 KbBinding.revision 或无类型歧义 .revision，但允许修改 KbCatalog.revision。
     catalog_binding_hits = check_orm_write_ownership(

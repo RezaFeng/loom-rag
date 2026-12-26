@@ -47,7 +47,7 @@ from app.integrations.vision_spi import (
     render_vision_table_markdown,
 )
 from app.models.base import shanghai_now
-from app.models.document import KbDocChunk, KbDocument, KbIngestRun
+from app.models.document import KbDocBuild, KbDocChunk, KbDocument, KbIngestRun
 from app.models.outbox import KbOutboxEvent
 from app.models.release import KbBinding, KbRelease
 from app.pipelines.templates import DEFAULT_RELEASE_DEFINITION
@@ -337,14 +337,16 @@ def test_ingest_tasks_worker_loop_beat_names_reconcile_redispatch_crash_and_p2_c
     assert ingest_tasks._run_async(_sample_coro()) == "loop-ok"
     assert worker_loop_calls == ["called"]
 
-    # 3. reconcile_stale_documents_async 必须重派发每个 requeued_documents，并跳过已转入 POISONED 的文档
+    # 3. reconcile_stale_documents_async 必须重派发到期重入队任务，并跳过已转入 POISONED 的文档
     async def _verify_reconcile_and_crash_and_cooldown() -> None:
         now = shanghai_now(naive=True)
         stale_ts = now - timedelta(seconds=180)
         doc_requeue_uid = generate_uuid7()
         run_requeue_uid = generate_uuid7()
+        build_requeue_uid = generate_uuid7()
         doc_poison_uid = generate_uuid7()
         run_poison_uid = generate_uuid7()
+        build_poison_uid = generate_uuid7()
 
         async with db_session.AsyncSessionLocal() as db:
             db.add(
@@ -364,6 +366,21 @@ def test_ingest_tasks_worker_loop_beat_names_reconcile_redispatch_crash_and_p2_c
                 ),
             )
             db.add(
+                KbDocBuild(
+                    tenant_id="tenant-t3",
+                    kb_id="kb-t3",
+                    doc_uid=doc_requeue_uid,
+                    doc_version=1,
+                    generation=1,
+                    build_uid=build_requeue_uid,
+                    run_uid=run_requeue_uid,
+                    run_epoch=2,
+                    release_code="default@1",
+                    build_status="STAGING",
+                    raw_object_key="raw/a.md",
+                ),
+            )
+            db.add(
                 KbIngestRun(
                     run_uid=run_requeue_uid,
                     tenant_id="tenant-t3",
@@ -372,10 +389,14 @@ def test_ingest_tasks_worker_loop_beat_names_reconcile_redispatch_crash_and_p2_c
                     doc_version=1,
                     generation=1,
                     release_code="default@1",
-                    build_uid=generate_uuid7(),
+                    build_uid=build_requeue_uid,
                     run_epoch=2,
                     run_status=IngestRunStatus.RUNNING.value,
                     current_stage="executing_pipeline",
+                    worker_owner="worker-dead-1",
+                    heartbeat_time=stale_ts,
+                    lease_expires_at=stale_ts,
+                    crash_count=1,
                 ),
             )
             db.add(
@@ -395,6 +416,21 @@ def test_ingest_tasks_worker_loop_beat_names_reconcile_redispatch_crash_and_p2_c
                 ),
             )
             db.add(
+                KbDocBuild(
+                    tenant_id="tenant-t3",
+                    kb_id="kb-t3",
+                    doc_uid=doc_poison_uid,
+                    doc_version=1,
+                    generation=1,
+                    build_uid=build_poison_uid,
+                    run_uid=run_poison_uid,
+                    run_epoch=4,
+                    release_code="default@1",
+                    build_status="STAGING",
+                    raw_object_key="raw/b.md",
+                ),
+            )
+            db.add(
                 KbIngestRun(
                     run_uid=run_poison_uid,
                     tenant_id="tenant-t3",
@@ -403,10 +439,14 @@ def test_ingest_tasks_worker_loop_beat_names_reconcile_redispatch_crash_and_p2_c
                     doc_version=1,
                     generation=1,
                     release_code="default@1",
-                    build_uid=generate_uuid7(),
+                    build_uid=build_poison_uid,
                     run_epoch=4,
                     run_status=IngestRunStatus.RUNNING.value,
                     current_stage="executing_pipeline",
+                    worker_owner="worker-dead-2",
+                    heartbeat_time=stale_ts,
+                    lease_expires_at=stale_ts,
+                    crash_count=3,
                 ),
             )
             await db.commit()
@@ -416,7 +456,7 @@ def test_ingest_tasks_worker_loop_beat_names_reconcile_redispatch_crash_and_p2_c
         async def _spy_dispatch(**kwargs: Any) -> str:
             async with db_session.AsyncSessionLocal() as consumer:
                 status = await consumer.scalar(select(KbIngestRun.run_status).where(KbIngestRun.run_uid == kwargs["run_uid"]))
-                assert status == IngestRunStatus.PENDING.value
+                assert status == IngestRunStatus.QUEUED.value
             dispatched_calls.append(dict(kwargs))
             return f"task-{kwargs['run_uid']}"
 
@@ -453,9 +493,10 @@ def test_ingest_tasks_worker_loop_beat_names_reconcile_redispatch_crash_and_p2_c
         assert deferred["status"] == "deferred_cooldown"
         assert deferred["retry_after_seconds"] >= 1
 
-        # 5. 未捕获异常崩溃必须调用 record_worker_crash 递增 crash_count
+        # 5. 未捕获异常崩溃必须通过 reclaim_expired_attempt 递增 crash_count 并转入 RETRY_WAIT
         crash_doc_uid = generate_uuid7()
         crash_run_uid = generate_uuid7()
+        crash_build_uid = generate_uuid7()
         async with db_session.AsyncSessionLocal() as db:
             db.add(
                 KbDocument(
@@ -473,6 +514,21 @@ def test_ingest_tasks_worker_loop_beat_names_reconcile_redispatch_crash_and_p2_c
                 ),
             )
             db.add(
+                KbDocBuild(
+                    tenant_id="tenant-t3",
+                    kb_id="kb-t3",
+                    doc_uid=crash_doc_uid,
+                    doc_version=1,
+                    generation=1,
+                    build_uid=crash_build_uid,
+                    run_uid=crash_run_uid,
+                    run_epoch=5,
+                    release_code="default@1",
+                    build_status="STAGING",
+                    raw_object_key="raw/d.md",
+                ),
+            )
+            db.add(
                 KbIngestRun(
                     run_uid=crash_run_uid,
                     tenant_id="tenant-t3",
@@ -481,10 +537,14 @@ def test_ingest_tasks_worker_loop_beat_names_reconcile_redispatch_crash_and_p2_c
                     doc_version=1,
                     generation=1,
                     release_code="default@1",
-                    build_uid=generate_uuid7(),
+                    build_uid=crash_build_uid,
                     run_epoch=5,
                     run_status=IngestRunStatus.RUNNING.value,
                     current_stage="executing_pipeline",
+                    worker_owner="worker-crash",
+                    heartbeat_time=now,
+                    lease_expires_at=now + timedelta(seconds=60),
+                    crash_count=1,
                 ),
             )
             await db.commit()
@@ -503,9 +563,9 @@ def test_ingest_tasks_worker_loop_beat_names_reconcile_redispatch_crash_and_p2_c
             )
 
         async with db_session.AsyncSessionLocal() as db:
-            after_crash = (await db.execute(select(KbDocument).where(KbDocument.doc_uid == crash_doc_uid))).scalar_one()
+            after_crash = (await db.execute(select(KbIngestRun).where(KbIngestRun.run_uid == crash_run_uid))).scalar_one()
             assert after_crash.crash_count == 2
-            assert after_crash.ingest_status == DocumentIngestStatus.QUEUED.value
+            assert after_crash.run_status == IngestRunStatus.RETRY_WAIT.value
 
     asyncio.run(_verify_reconcile_and_crash_and_cooldown())
 

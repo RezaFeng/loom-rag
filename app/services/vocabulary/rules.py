@@ -150,3 +150,45 @@ async def transition_rule_review_status(
         ).execution_options(synchronize_session="fetch")
     result = cast(CursorResult[Any], await db.execute(stmt))
     return int(result.rowcount or 0)
+
+
+async def deactivate_rules_for_document(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    doc_uid: str,
+    now_audit: datetime,
+    now_epoch_ts: int,
+    auto_commit: bool = False,
+) -> int:
+    """在文档删除或废止事务内按双时态闭合该文档衍生的全部有效本体规则。"""
+    active_statuses = (
+        OntologyReviewStatus.ADVISORY.value,
+        OntologyReviewStatus.ENFORCED.value,
+        OntologyReviewStatus.CANDIDATE.value,
+        OntologyReviewStatus.APPROVED.value,
+    )
+    stmt = (
+        update(KbOntologyRule)
+        .where(
+            KbOntologyRule.tenant_id == tenant_id,
+            KbOntologyRule.kb_id == kb_id,
+            KbOntologyRule.doc_uid == doc_uid,
+            KbOntologyRule.review_status.in_(active_statuses),
+            KbOntologyRule.system_to.is_(None),
+            or_(KbOntologyRule.is_deleted.is_(None), KbOntologyRule.is_deleted == 0),
+        )
+        .values(
+            review_status=OntologyReviewStatus.SUPERSEDED.value,
+            system_to=now_audit,
+            update_time=now_audit,
+            update_timestamp=now_epoch_ts,
+        )
+        .execution_options(synchronize_session="fetch")
+    )
+    result = cast(CursorResult[Any], await db.execute(stmt))
+    await db.flush()
+    if auto_commit:
+        await db.commit()
+    return int(result.rowcount or 0)

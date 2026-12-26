@@ -161,7 +161,8 @@ def test_run_status_and_document_list_progress_warnings_error_retryable(isolated
             r_run_pending = await client.get(f"/v1/runs/{run_uid}", headers=headers)
             assert r_run_pending.status_code == 200, r_run_pending.text
             run_pending = r_run_pending.json()["data"]
-            assert run_pending["run_status"] == IngestRunStatus.PENDING.value
+            assert run_pending["run_status"] == IngestRunStatus.QUEUED.value
+            assert run_pending["build_uid"] is None
             assert run_pending["progress_pct"] == 10
             assert run_pending["retryable"] is False
             assert run_pending["ingest_status"] == DocumentIngestStatus.QUEUED.value
@@ -171,7 +172,7 @@ def test_run_status_and_document_list_progress_warnings_error_retryable(isolated
             assert r_docs_pending.status_code == 200
             doc_row_pending = r_docs_pending.json()["data"]["records"][0]
             assert doc_row_pending["run_uid"] == run_uid
-            assert doc_row_pending["run_status"] == IngestRunStatus.PENDING.value
+            assert doc_row_pending["run_status"] == IngestRunStatus.QUEUED.value
             assert doc_row_pending["current_stage"] == "queued"
             assert doc_row_pending["ingest_progress"] == 10
             assert doc_row_pending["retryable"] is False

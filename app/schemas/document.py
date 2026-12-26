@@ -119,11 +119,11 @@ class DocumentSubmitOut(BaseModel):
         description="本次入库执行唯一标识（UUIDv7）",
         examples=["0194b1a0-0000-7000-8000-000000000002"],
     )
-    build_uid: str = Field(
-        ...,
+    build_uid: str | None = Field(
+        default=None,
         min_length=1,
         max_length=36,
-        description="本次隔离写入构建唯一标识（UUIDv7）",
+        description="本次隔离写入构建唯一标识（认领前为空，认领后由 Worker 分配）",
         examples=["0194b1a0-0000-7000-8000-000000000003"],
     )
     release_code: str = Field(
@@ -668,11 +668,11 @@ class IngestRunOut(BaseModel):
         description="执行绑定的发布编码",
         examples=["default-enterprise@1"],
     )
-    build_uid: str = Field(
-        ...,
+    build_uid: str | None = Field(
+        default=None,
         min_length=1,
         max_length=36,
-        description="隔离写入构建唯一标识",
+        description="隔离写入构建唯一标识（认领前为空，认领后由 Worker 分配）",
         examples=["0194b1a0-0000-7000-8000-000000000003"],
     )
     run_epoch: int = Field(
@@ -688,12 +688,24 @@ class IngestRunOut(BaseModel):
         description="执行运行状态",
         examples=["SUCCEEDED"],
     )
+    outcome: str | None = Field(
+        default=None,
+        max_length=32,
+        description="任务完成质量结果（NORMAL/DEGRADED）",
+        examples=["NORMAL"],
+    )
     current_stage: str = Field(
         ...,
         min_length=1,
         max_length=64,
         description="当前执行阶段名称",
         examples=["completed"],
+    )
+    stage: str | None = Field(
+        default=None,
+        max_length=64,
+        description="当前或失败阶段标识",
+        examples=["parsing"],
     )
     checkpoint: dict[str, Any] | None = Field(
         default=None,
@@ -732,6 +744,12 @@ class IngestRunOut(BaseModel):
         default=False,
         description="当前执行失败或取消后是否允许重试",
         examples=[False],
+    )
+    trace_id: str | None = Field(
+        default=None,
+        max_length=128,
+        description="关联请求或任务链路追踪标识",
+        examples=[None],
     )
     ingest_status: str | None = Field(
         default=None,

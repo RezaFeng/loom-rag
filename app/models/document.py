@@ -59,7 +59,7 @@ class KbDocument(CustomBaseModel):
     lifecycle_status: Mapped[str] = mapped_column(
         String(32),
         nullable=False,
-        default=DocumentLifecycleStatus.INGESTING.value,
+        default=DocumentLifecycleStatus.DRAFT.value,
         comment="文档业务生命周期状态",
     )
     effective_date: Mapped[date | None] = mapped_column(Date, nullable=True, comment="文档生效日期")
@@ -153,8 +153,8 @@ class KbIngestRun(CustomBaseModel):
             "generation",
             "plan_digest",
             unique=True,
-            postgresql_where=sa.text("run_status IN ('QUEUED', 'PENDING', 'RUNNING', 'RETRY_WAIT')"),
-            sqlite_where=sa.text("run_status IN ('QUEUED', 'PENDING', 'RUNNING', 'RETRY_WAIT')"),
+            postgresql_where=sa.text("run_status IN ('QUEUED', 'RUNNING', 'RETRY_WAIT')"),
+            sqlite_where=sa.text("run_status IN ('QUEUED', 'RUNNING', 'RETRY_WAIT')"),
         ),
         {
             "comment": "文档入库执行记录与断点恢复表",
@@ -174,7 +174,7 @@ class KbIngestRun(CustomBaseModel):
     run_status: Mapped[str] = mapped_column(
         String(32),
         nullable=False,
-        default=IngestRunStatus.PENDING.value,
+        default=IngestRunStatus.QUEUED.value,
         comment="执行运行状态",
     )
     current_stage: Mapped[str] = mapped_column(String(64), nullable=False, default="init", comment="当前执行阶段名称")

@@ -45,12 +45,12 @@ from app.integrations.vision_spi import (
     build_vision_cache_key,
     compute_image_sha256,
 )
-from app.models.document import KbDocument
+from app.models.document import KbIngestRun
 from app.models.outbox import KbOutboxEvent
 from app.pipelines.compiler import compile_pipeline
 from app.pipelines.contracts import SourceRef
 from app.retrieval.index_backend import chunk_index_store
-from app.services.fencing_service import claim_document_execution
+from app.services.ingestion.transitions import claim_run
 from app.tasks import ingest_tasks
 from tests.ingest_support import ExistingIndexGateway, create_ingest_app
 
@@ -429,10 +429,10 @@ def test_finding_1_and_2_async_ingest_rustfs_and_zip64_docpack(
         assert raw_disk_path.is_file()
         assert raw_disk_path.read_bytes() == raw_bytes
 
-        # 执行前 Run 为 PENDING
+        # 执行前 Run 为 QUEUED
         run_before = client.get(f"/v1/runs/{run_uid}", headers=hdrs)
         assert run_before.status_code == 200
-        assert run_before.json()["data"]["run_status"] == IngestRunStatus.PENDING.value
+        assert run_before.json()["data"]["run_status"] == IngestRunStatus.QUEUED.value
 
         # 触发真实异步 Worker 按 ID 加载原件并运行编译 DAG
         worker_result = asyncio.run(
@@ -701,36 +701,43 @@ def test_finding_4_cas_claim_exclusion_prevents_stealing_live_processing_worker(
 
         async def _verify_cas_exclusion() -> tuple[int | None, int | None, int, str]:
             async with db_session.AsyncSessionLocal() as session_a:
-                epoch_a = await claim_document_execution(
+                res_a = await claim_run(
                     session_a,
                     tenant_id="tenant-cas",
                     kb_id="kb-cas",
-                    doc_uid=doc_uid,
+                    run_uid=run_uid,
+                    worker_owner="worker-a",
                 )
             async with db_session.AsyncSessionLocal() as session_b:
-                epoch_b = await claim_document_execution(
+                res_b = await claim_run(
                     session_b,
                     tenant_id="tenant-cas",
                     kb_id="kb-cas",
-                    doc_uid=doc_uid,
+                    run_uid=run_uid,
+                    worker_owner="worker-b",
                 )
             async with db_session.AsyncSessionLocal() as verify_session:
-                doc = (
+                run_row = (
                     await verify_session.execute(
-                        select(KbDocument).where(
-                            KbDocument.tenant_id == "tenant-cas",
-                            KbDocument.kb_id == "kb-cas",
-                            KbDocument.doc_uid == doc_uid,
+                        select(KbIngestRun).where(
+                            KbIngestRun.tenant_id == "tenant-cas",
+                            KbIngestRun.kb_id == "kb-cas",
+                            KbIngestRun.run_uid == run_uid,
                         ),
                     )
                 ).scalar_one()
-                return (epoch_a, epoch_b, int(doc.processing_epoch), str(doc.ingest_status))
+                return (
+                    res_a.data.run_epoch if res_a.applied and res_a.data is not None else None,
+                    res_b.data.run_epoch if res_b.applied and res_b.data is not None else None,
+                    int(run_row.run_epoch),
+                    str(run_row.run_status),
+                )
 
         epoch_a, epoch_b, persisted_epoch, persisted_status = asyncio.run(_verify_cas_exclusion())
         assert epoch_a == 1
         assert epoch_b is None
         assert persisted_epoch == 1
-        assert persisted_status == DocumentIngestStatus.PROCESSING.value
+        assert persisted_status == IngestRunStatus.RUNNING.value
 
         # 并发 Worker B 通过 execute_ingest_job 尝试窃取同一存活 PROCESSING 文档必须被安全跳过
         skipped = asyncio.run(

@@ -261,14 +261,14 @@ def test_document_service_wires_heartbeat_and_prefer_layout_into_claimed_ingest(
     )
 
     renew_calls = 0
-    original_renew = document_service.renew_document_heartbeat
+    original_renew = document_service.renew_lease_and_progress
 
-    async def _counting_renew(*args: Any, **kwargs: Any) -> bool:
+    async def _counting_renew(*args: Any, **kwargs: Any) -> Any:
         nonlocal renew_calls
         renew_calls += 1
         return await original_renew(*args, **kwargs)
 
-    monkeypatch.setattr(document_service, "renew_document_heartbeat", _counting_renew)
+    monkeypatch.setattr(document_service, "renew_lease_and_progress", _counting_renew)
 
     # 发布一条在 vision.resolve@1.0.0 上开启 prefer_layout=True 的入库流水线
     layout_pdf_pipeline = {

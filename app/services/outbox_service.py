@@ -668,7 +668,7 @@ async def _finalize_upsert_index_promotion(
                 if (
                     isinstance(staged_lifecycle, str)
                     and staged_lifecycle
-                    and (doc.lifecycle_status == DocumentLifecycleStatus.INGESTING.value or staged_lifecycle == DocumentLifecycleStatus.ABOLISHED.value)
+                    and (doc.lifecycle_status == DocumentLifecycleStatus.DRAFT.value or staged_lifecycle == DocumentLifecycleStatus.ABOLISHED.value)
                 ):
                     doc.lifecycle_status = staged_lifecycle
                 staged_superseded_by = payload.get("superseded_by_doc_uid")

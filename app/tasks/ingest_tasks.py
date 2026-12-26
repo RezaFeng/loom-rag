@@ -8,6 +8,7 @@ import json
 import math
 import os
 from collections.abc import Mapping
+from datetime import timedelta
 from typing import Any
 
 from celery.app.task import Task as CeleryTask
@@ -33,10 +34,14 @@ from app.integrations.opensearch import OpenSearchGateway
 from app.integrations.qos import QoSGovernor
 from app.integrations.storage import RustFSClient
 from app.integrations.vision_spi import VisionProviderRegistry
-from app.models.document import KbDocument, KbIngestRun
+from app.models.base import shanghai_now
+from app.models.document import KbIngestRun
 from app.retrieval.index_backend import HybridChunkIndexStore
 from app.services.document_service import execute_claimed_ingest_run, reconcile_orphan_objects
-from app.services.fencing_service import ReconciledDocumentRef, reconcile_stale_documents, record_worker_crash
+from app.services.ingestion.transitions import (
+    enqueue_due_retry,
+    reclaim_expired_attempt,
+)
 from app.services.outbox_service import (
     claim_pending_outbox_batch,
     dispatch_single_outbox_event,
@@ -87,44 +92,33 @@ async def _record_unhandled_ingest_crash(
     doc_uid: str,
     run_uid: str,
 ) -> None:
-    """在入库任务发生未捕获崩溃时按围栏代数递增崩溃计数并按阈值触发毒文档隔离。"""
+    """在入库任务发生未捕获崩溃时通过 ingestion 域 reclaim_expired_attempt 回收尝试并递增崩溃计数。"""
     try:
         async with db_session.AsyncSessionLocal() as crash_db:
-            run_epoch = (
+            run_row = (
                 await crash_db.execute(
-                    select(KbIngestRun.run_epoch).where(
+                    select(KbIngestRun).where(
                         KbIngestRun.tenant_id == tenant_id,
                         KbIngestRun.kb_id == kb_id,
                         KbIngestRun.run_uid == run_uid,
                     ),
                 )
             ).scalar_one_or_none()
-            expected_epoch: int | None
-            if run_epoch is not None and int(run_epoch) > 0:
-                expected_epoch = int(run_epoch)
-            else:
-                doc_epoch = (
-                    await crash_db.execute(
-                        select(KbDocument.processing_epoch).where(
-                            KbDocument.tenant_id == tenant_id,
-                            KbDocument.kb_id == kb_id,
-                            KbDocument.doc_uid == doc_uid,
-                        ),
-                    )
-                ).scalar_one_or_none()
-                expected_epoch = int(doc_epoch) if doc_epoch is not None else None
-
-            if expected_epoch is not None:
-                next_status = await record_worker_crash(
+            if run_row is not None and run_row.build_uid is not None and int(run_row.run_epoch or 0) > 0:
+                reclaim_at = run_row.lease_expires_at if run_row.lease_expires_at is not None else shanghai_now(naive=True)
+                reclaim_res = await reclaim_expired_attempt(
                     crash_db,
                     tenant_id=tenant_id,
                     kb_id=kb_id,
-                    doc_uid=doc_uid,
-                    expected_epoch=expected_epoch,
+                    run_uid=run_uid,
+                    expected_epoch=int(run_row.run_epoch),
+                    expected_build_uid=run_row.build_uid,
+                    actor="worker_crash_handler",
+                    clock=lambda: reclaim_at,
                 )
                 logger.warning(
-                    f"异步入库任务未捕获异常，已登记崩溃计数: tenant_id={tenant_id}, kb_id={kb_id}, "
-                    f"doc_uid={doc_uid}, epoch={expected_epoch}, next_status={next_status}",
+                    f"异步入库任务未捕获异常，已通过领域命令回收崩溃尝试: tenant_id={tenant_id}, kb_id={kb_id}, "
+                    f"doc_uid={doc_uid}, run_uid={run_uid}, applied={reclaim_res.applied}, reason={reclaim_res.reason}",
                 )
     except Exception:  # noqa: BLE001
         logger.exception(f"登记异步入库任务崩溃计数失败: doc_uid={doc_uid}, run_uid={run_uid}")
@@ -439,77 +433,131 @@ async def reconcile_stale_documents_async(
     stale_timeout_seconds: int = 60,
     poison_threshold: int = 4,
 ) -> dict[str, Any]:
-    """异步执行陈旧心跳文档巡检、毒丸隔离并对全部重入队文档重新派发入库任务。"""
+    """异步巡检过期租约与到期重试任务，通过 ingestion 域命令完成回收、隔离与补投派发。"""
+    del poison_threshold
     dispatched_tasks: list[dict[str, str]] = []
     failed_dispatches: list[dict[str, str]] = []
-    skipped_missing_run_uids: list[str] = []
-    pending_dispatches: list[tuple[ReconciledDocumentRef, str]] = []
+    reconciled_doc_uids: list[str] = []
+    requeued_doc_uids: list[str] = []
+    poisoned_doc_uids: list[str] = []
+    pending_dispatches: list[tuple[str, str, str, str]] = []
+
+    now = shanghai_now(naive=True)
+    queued_cutoff = now - timedelta(seconds=max(0, stale_timeout_seconds))
 
     async with db_session.AsyncSessionLocal() as db:
-        reconciled = await reconcile_stale_documents(
-            db,
-            stale_timeout_seconds=stale_timeout_seconds,
-            poison_threshold=poison_threshold,
-            commit=False,
-        )
-
-        for ref in reconciled.requeued_documents:
-            latest_run = (
+        # 1. 回收所有已过期租约的 RUNNING 任务（自动按阈值 4 隔离为 POISONED 或转入 RETRY_WAIT）。
+        expired_runs = list(
+            (
                 await db.execute(
-                    select(KbIngestRun)
-                    .where(
-                        KbIngestRun.tenant_id == ref.tenant_id,
-                        KbIngestRun.kb_id == ref.kb_id,
-                        KbIngestRun.doc_uid == ref.doc_uid,
-                    )
-                    .order_by(KbIngestRun.id.desc())
-                    .limit(1),
+                    select(KbIngestRun).where(
+                        KbIngestRun.run_status == IngestRunStatus.RUNNING.value,
+                        KbIngestRun.lease_expires_at.is_not(None),
+                        KbIngestRun.lease_expires_at <= now,
+                    ),
                 )
-            ).scalar_one_or_none()
-            if latest_run is None:
-                logger.warning(
-                    f"自愈重入队文档缺少 KbIngestRun 记录，跳过重派发: tenant_id={ref.tenant_id}, kb_id={ref.kb_id}, doc_uid={ref.doc_uid}",
-                )
-                skipped_missing_run_uids.append(ref.doc_uid)
+            )
+            .scalars()
+            .all(),
+        )
+        for run in expired_runs:
+            if not run.build_uid:
                 continue
+            reclaim_res = await reclaim_expired_attempt(
+                db,
+                tenant_id=run.tenant_id,
+                kb_id=run.kb_id,
+                run_uid=run.run_uid,
+                expected_epoch=int(run.run_epoch),
+                expected_build_uid=run.build_uid,
+                retry_delay_seconds=0,
+                actor="reconciler",
+                clock=lambda: now,
+                auto_commit=True,
+            )
+            if reclaim_res.applied and reclaim_res.data is not None:
+                reconciled_doc_uids.append(run.doc_uid)
+                if reclaim_res.data.next_status == IngestRunStatus.POISONED.value:
+                    poisoned_doc_uids.append(run.doc_uid)
 
-            # 在同一 PG 事务与咨询锁内校验旧运行代际，避免误覆写新认领的 RUNNING 任务。
-            if latest_run.run_status == IngestRunStatus.RUNNING.value and int(latest_run.run_epoch or 0) <= ref.processing_epoch:
-                latest_run.run_status = IngestRunStatus.PENDING.value
-                latest_run.current_stage = "queued"
-            if latest_run.run_status == IngestRunStatus.PENDING.value:
-                pending_dispatches.append((ref, latest_run.run_uid))
+        # 2. 将退避到期的 RETRY_WAIT 任务通过 enqueue_due_retry 重新入队为 QUEUED 并补投派发。
+        due_retry_runs = list(
+            (
+                await db.execute(
+                    select(KbIngestRun).where(
+                        KbIngestRun.run_status == IngestRunStatus.RETRY_WAIT.value,
+                        KbIngestRun.next_retry_at.is_not(None),
+                        KbIngestRun.next_retry_at <= now,
+                    ),
+                )
+            )
+            .scalars()
+            .all(),
+        )
+        for run in due_retry_runs:
+            enqueue_res = await enqueue_due_retry(
+                db,
+                tenant_id=run.tenant_id,
+                kb_id=run.kb_id,
+                run_uid=run.run_uid,
+                actor="reconciler",
+                clock=lambda: now,
+                auto_commit=True,
+            )
+            if enqueue_res.applied:
+                if run.doc_uid not in reconciled_doc_uids:
+                    reconciled_doc_uids.append(run.doc_uid)
+                requeued_doc_uids.append(run.doc_uid)
+                pending_dispatches.append((run.tenant_id, run.kb_id, run.doc_uid, run.run_uid))
 
-        # 消费者必须能够在独立会话中看到已重置的状态；同时释放事务级咨询锁后再做 Broker 网络派发。
-        await db.commit()
+        # 3. 补投滞留超时的 QUEUED 任务（覆盖 Broker 丢消息场景）。
+        stale_queued_runs = list(
+            (
+                await db.execute(
+                    select(KbIngestRun).where(
+                        KbIngestRun.run_status == IngestRunStatus.QUEUED.value,
+                        KbIngestRun.update_time <= queued_cutoff,
+                    ),
+                )
+            )
+            .scalars()
+            .all(),
+        )
+        seen_run_uids = {item[3] for item in pending_dispatches}
+        for run in stale_queued_runs:
+            if run.run_uid not in seen_run_uids:
+                pending_dispatches.append((run.tenant_id, run.kb_id, run.doc_uid, run.run_uid))
+                if run.doc_uid not in requeued_doc_uids:
+                    requeued_doc_uids.append(run.doc_uid)
+                if run.doc_uid not in reconciled_doc_uids:
+                    reconciled_doc_uids.append(run.doc_uid)
 
-    for ref, run_uid in pending_dispatches:
+    for tenant_id, kb_id, doc_uid, run_uid in pending_dispatches:
         try:
-            task_id = await dispatch_ingest_task(tenant_id=ref.tenant_id, kb_id=ref.kb_id, doc_uid=ref.doc_uid, run_uid=run_uid, is_bulk=True)
-            dispatched_tasks.append({"doc_uid": ref.doc_uid, "run_uid": run_uid, "task_id": task_id})
+            task_id = await dispatch_ingest_task(tenant_id=tenant_id, kb_id=kb_id, doc_uid=doc_uid, run_uid=run_uid, is_bulk=True)
+            dispatched_tasks.append({"doc_uid": doc_uid, "run_uid": run_uid, "task_id": task_id})
         except Exception as exc:  # noqa: BLE001
             logger.warning(
-                f"自愈重入队任务派发失败，留待下一轮巡检重试: tenant_id={ref.tenant_id}, kb_id={ref.kb_id}, "
-                f"doc_uid={ref.doc_uid}, run_uid={run_uid}, err={exc}",
+                f"自愈重入队任务派发失败，留待下一轮巡检重试: tenant_id={tenant_id}, kb_id={kb_id}, doc_uid={doc_uid}, run_uid={run_uid}, err={exc}",
             )
             failed_dispatches.append(
                 {
-                    "doc_uid": ref.doc_uid,
+                    "doc_uid": doc_uid,
                     "run_uid": run_uid,
                     "error": str(exc),
                 },
             )
 
     return {
-        "reconciled_count": len(reconciled),
-        "doc_uids": list(reconciled),
-        "requeued_count": len(reconciled.requeued_documents),
-        "requeued_doc_uids": list(reconciled.requeued_doc_uids),
-        "poisoned_count": len(reconciled.poisoned_documents),
-        "poisoned_doc_uids": list(reconciled.poisoned_doc_uids),
+        "reconciled_count": len(reconciled_doc_uids),
+        "doc_uids": reconciled_doc_uids,
+        "requeued_count": len(requeued_doc_uids),
+        "requeued_doc_uids": requeued_doc_uids,
+        "poisoned_count": len(poisoned_doc_uids),
+        "poisoned_doc_uids": poisoned_doc_uids,
         "dispatched_tasks": dispatched_tasks,
         "failed_dispatches": failed_dispatches,
-        "skipped_missing_run_uids": skipped_missing_run_uids,
+        "skipped_missing_run_uids": [],
     }
 
 

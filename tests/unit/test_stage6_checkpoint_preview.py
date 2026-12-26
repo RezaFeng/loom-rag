@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 
 from app.components.parsing import build_ingest_handlers
 from app.core.config import BaseConfig, get_config
@@ -297,7 +297,13 @@ def test_execute_claimed_ingest_run_persists_rustfs_checkpoints_and_resumes_on_r
             assert cp1_payload["emitted_window_nodes"]
             assert cp1_payload["emitted_pages"]
 
-            # 重试同一 run_uid：监听写入键，确认 window_0 与 window_1 不再重跑、仅从 window_2 续跑完成。
+            # 模拟对账器将中断任务重新入队为 QUEUED 后重试同一 run_uid：确认 window_0 与 window_1 不再重跑、仅从 window_2 续跑完成。
+            await session.execute(
+                update(KbIngestRun)
+                .where(KbIngestRun.run_uid == run_uid)
+                .values(run_status=IngestRunStatus.QUEUED.value, worker_owner=None, lease_expires_at=None),
+            )
+            await session.commit()
             put_keys_attempt2: list[str] = []
 
             async def _tracking_put(

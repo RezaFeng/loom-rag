@@ -29,6 +29,7 @@ RETIRED = {
     "KbAssertion",
     "binding_service",
     "release_service",
+    "fencing_service",
 }
 WORKER_ENTRIES = {"execute_claimed_ingest_run", "execute_ingest_job", "run_ingest_task"}
 
@@ -190,6 +191,7 @@ def test_no_retired_paths() -> None:
         ("app/services/health_service.py", 'if hasattr(model_gateway, "ping"): pass'),
         ("app/services/doc.py", "from app.models.ontology import KbAssertion"),
         ("app/services/doc.py", "from app.services.binding_service import switch_binding_cas"),
+        ("app/services/doc.py", "from app.services.fencing_service import claim_document_execution"),
         ("app/services/catalog/service.py", 'key = "console/t1/kb1/directories.json"'),
         ("app/services/access/service.py", 'key = "console/t1/credentials.json"'),
     ],

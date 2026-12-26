@@ -1,0 +1,576 @@
+# -*- coding: utf-8 -*-
+# @Time    : 2026-12-26 19:22:00
+# @Author  : yangyuexiong
+# @File    : mutations.py
+"""构建与发布域原子单域写原语（publication 域独占写 kb_doc_builds、kb_active_pointers 与 kb_outbox_events）。"""
+
+from datetime import datetime
+from typing import Any, cast
+
+from sqlalchemy import delete, select, update
+from sqlalchemy.engine import CursorResult
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.domain_contracts import STATE_MACHINES, UNRELEASED_BUILD_STATES
+from app.core.enums import (
+    BuildStatus,
+    OutboxEventType,
+    OutboxTargetStatus,
+    TransitionConflictKind,
+)
+from app.core.transitions import (
+    Clock,
+    TransitionResult,
+    default_clock,
+    normalize_clock_time,
+)
+from app.models.document import KbActivePointer, KbDocBuild
+from app.models.outbox import KbOutboxEvent
+from app.utils.uuid_tools import generate_uuid7
+
+
+async def _is_postgresql(db: AsyncSession) -> bool:
+    """判断当前会话底层方言是否为 PostgreSQL。"""
+    connection = await db.connection()
+    return connection.dialect.name == "postgresql"
+
+
+async def allocate_staging_build(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    doc_uid: str,
+    doc_version: int,
+    generation: int,
+    run_uid: str,
+    run_epoch: int,
+    release_code: str,
+    raw_object_key: str,
+    build_uid: str | None = None,
+    clock: Clock = default_clock,
+    auto_commit: bool = False,
+) -> KbDocBuild:
+    """在 Worker 认领任务时分配全新的 STAGING 隔离构建记录。"""
+    now = normalize_clock_time(clock())
+    now_ts = int(now.timestamp())
+    build = KbDocBuild(
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        doc_uid=doc_uid,
+        doc_version=doc_version,
+        generation=generation,
+        build_uid=build_uid or generate_uuid7(),
+        run_uid=run_uid,
+        run_epoch=run_epoch,
+        release_code=release_code,
+        build_status=BuildStatus.STAGING.value,
+        raw_object_key=raw_object_key,
+        docpack_object_key=None,
+        chunk_count=0,
+        manifest_json={},
+        create_time=now,
+        update_time=now,
+        create_timestamp=now_ts,
+        update_timestamp=now_ts,
+        is_deleted=0,
+        status=1,
+    )
+    db.add(build)
+    await db.flush()
+    if auto_commit:
+        await db.commit()
+    return build
+
+
+async def mark_build_indexing(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    build_uid: str,
+    run_uid: str,
+    run_epoch: int,
+    chunk_count: int = 0,
+    manifest_json: dict[str, Any] | None = None,
+    docpack_object_key: str | None = None,
+    trace_id: str | None = None,
+    clock: Clock = default_clock,
+    auto_commit: bool = False,
+) -> TransitionResult[KbDocBuild]:
+    """将 STAGING 状态的隔离构建通过 CAS 推进为 INDEXING 状态。"""
+    now = normalize_clock_time(clock())
+    now_ts = int(now.timestamp())
+    cas_stmt = (
+        update(KbDocBuild)
+        .where(
+            KbDocBuild.tenant_id == tenant_id,
+            KbDocBuild.kb_id == kb_id,
+            KbDocBuild.build_uid == build_uid,
+            KbDocBuild.run_uid == run_uid,
+            KbDocBuild.run_epoch == run_epoch,
+            KbDocBuild.build_status == BuildStatus.STAGING.value,
+        )
+        .values(
+            build_status=BuildStatus.INDEXING.value,
+            chunk_count=chunk_count,
+            manifest_json=dict(manifest_json or {}),
+            docpack_object_key=docpack_object_key,
+            update_time=now,
+            update_timestamp=now_ts,
+        )
+        .execution_options(synchronize_session="fetch")
+    )
+    result = cast(CursorResult[Any], await db.execute(cas_stmt))
+    if (result.rowcount or 0) != 1:
+        existing = (
+            await db.execute(
+                select(KbDocBuild).where(
+                    KbDocBuild.tenant_id == tenant_id,
+                    KbDocBuild.kb_id == kb_id,
+                    KbDocBuild.build_uid == build_uid,
+                ),
+            )
+        ).scalar_one_or_none()
+        if (
+            existing is not None
+            and existing.build_status == BuildStatus.INDEXING.value
+            and existing.run_uid == run_uid
+            and int(existing.run_epoch) == run_epoch
+        ):
+            return TransitionResult(
+                applied=False,
+                conflict_kind=TransitionConflictKind.REPLAY_IDEMPOTENT,
+                reason="already_indexing",
+                trace_id=trace_id,
+                data=existing,
+            )
+        return TransitionResult(
+            applied=False,
+            conflict_kind=TransitionConflictKind.STATE_CONFLICT,
+            reason="build_not_staging",
+            error_code="BUILD_NOT_STAGING",
+            stage="indexing",
+            retryable=False,
+            trace_id=trace_id,
+            data=existing,
+        )
+
+    await db.flush()
+    if auto_commit:
+        await db.commit()
+    updated = (
+        await db.execute(
+            select(KbDocBuild).where(
+                KbDocBuild.tenant_id == tenant_id,
+                KbDocBuild.kb_id == kb_id,
+                KbDocBuild.build_uid == build_uid,
+            ),
+        )
+    ).scalar_one()
+    return TransitionResult(
+        applied=True,
+        reason="build_indexing",
+        trace_id=trace_id,
+        data=updated,
+    )
+
+
+async def discard_unreleased_build(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    build_uid: str,
+    clock: Clock = default_clock,
+    auto_commit: bool = False,
+) -> bool:
+    """将尚未发布的隔离构建（STAGING/INDEXING/VERIFIED）置为 DISCARDED；绝不影响 PUBLISHED 或 RETIRED 构建。"""
+    now = normalize_clock_time(clock())
+    now_ts = int(now.timestamp())
+    cas_stmt = (
+        update(KbDocBuild)
+        .where(
+            KbDocBuild.tenant_id == tenant_id,
+            KbDocBuild.kb_id == kb_id,
+            KbDocBuild.build_uid == build_uid,
+            KbDocBuild.build_status.in_(tuple(UNRELEASED_BUILD_STATES)),
+        )
+        .values(
+            build_status=BuildStatus.DISCARDED.value,
+            update_time=now,
+            update_timestamp=now_ts,
+        )
+        .execution_options(synchronize_session="fetch")
+    )
+    result = cast(CursorResult[Any], await db.execute(cas_stmt))
+    await db.flush()
+    if auto_commit:
+        await db.commit()
+    return (result.rowcount or 0) == 1
+
+
+async def enqueue_outbox_event_in_tx(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    doc_uid: str,
+    doc_version: int,
+    event_type: OutboxEventType | str,
+    dedup_key: str,
+    payload_json: dict[str, Any],
+    build_uid: str | None = None,
+    target_mask: int = 1,
+    clock: Clock = default_clock,
+    auto_commit: bool = False,
+) -> tuple[KbOutboxEvent, bool]:
+    """在当前业务事务内按 dedup_key 幂等登记发件箱事件，返回 (事件记录, 是否新建)。"""
+    existing = (
+        await db.execute(
+            select(KbOutboxEvent).where(KbOutboxEvent.dedup_key == dedup_key),
+        )
+    ).scalar_one_or_none()
+    if existing is not None:
+        return existing, False
+
+    now = normalize_clock_time(clock())
+    now_ts = int(now.timestamp())
+    event_type_value = event_type.value if isinstance(event_type, OutboxEventType) else str(event_type)
+    event = KbOutboxEvent(
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        doc_uid=doc_uid,
+        doc_version=doc_version,
+        build_uid=build_uid,
+        dedup_key=dedup_key,
+        event_type=event_type_value,
+        payload_json=dict(payload_json),
+        target_mask=target_mask,
+        done_mask=0,
+        target_status=OutboxTargetStatus.PENDING.value,
+        locked_until=None,
+        next_retry_at=None,
+        retry_count=0,
+        last_error=None,
+        create_time=now,
+        update_time=now,
+        create_timestamp=now_ts,
+        update_timestamp=now_ts,
+        is_deleted=0,
+        status=1,
+    )
+    try:
+        async with db.begin_nested():
+            db.add(event)
+            await db.flush()
+    except IntegrityError:
+        existing_after = (
+            await db.execute(
+                select(KbOutboxEvent).where(KbOutboxEvent.dedup_key == dedup_key),
+            )
+        ).scalar_one()
+        return existing_after, False
+
+    if auto_commit:
+        await db.commit()
+    return event, True
+
+
+async def revoke_active_pointers_for_document(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    doc_uid: str,
+    clock: Clock = default_clock,
+    auto_commit: bool = False,
+) -> list[str]:
+    """撤销指定文档在全部代际上的生效指针，并将对应 PUBLISHED 构建退场为 RETIRED。"""
+    now = normalize_clock_time(clock())
+    now_ts = int(now.timestamp())
+    is_pg = await _is_postgresql(db)
+
+    pointer_stmt = select(KbActivePointer).where(
+        KbActivePointer.tenant_id == tenant_id,
+        KbActivePointer.kb_id == kb_id,
+        KbActivePointer.doc_uid == doc_uid,
+    )
+    if is_pg:
+        pointer_stmt = pointer_stmt.with_for_update()
+    pointers = list((await db.execute(pointer_stmt)).scalars().all())
+    revoked_builds = [str(ptr.active_build_uid) for ptr in pointers if ptr.active_build_uid]
+
+    if revoked_builds:
+        await db.execute(
+            update(KbDocBuild)
+            .where(
+                KbDocBuild.tenant_id == tenant_id,
+                KbDocBuild.kb_id == kb_id,
+                KbDocBuild.build_uid.in_(revoked_builds),
+                KbDocBuild.build_status == BuildStatus.PUBLISHED.value,
+            )
+            .values(
+                build_status=BuildStatus.RETIRED.value,
+                update_time=now,
+                update_timestamp=now_ts,
+            )
+            .execution_options(synchronize_session="fetch"),
+        )
+
+    await db.execute(
+        delete(KbActivePointer).where(
+            KbActivePointer.tenant_id == tenant_id,
+            KbActivePointer.kb_id == kb_id,
+            KbActivePointer.doc_uid == doc_uid,
+        ),
+    )
+    await db.flush()
+    if auto_commit:
+        await db.commit()
+    return revoked_builds
+
+
+async def advance_outbox_target_delivery(
+    db: AsyncSession,
+    *,
+    event_id: int,
+    target_status: OutboxTargetStatus,
+    done_mask: int | None = None,
+    next_retry_at: datetime | None = None,
+    last_error: str | None = None,
+    trace_id: str | None = None,
+    clock: Clock = default_clock,
+    auto_commit: bool = True,
+) -> TransitionResult[KbOutboxEvent]:
+    """按 outbox_target 状态机推进单目标投递状态（仅写发件箱表，严禁触碰生效指针）。"""
+    now = normalize_clock_time(clock())
+    now_ts = int(now.timestamp())
+    is_pg = await _is_postgresql(db)
+
+    stmt = select(KbOutboxEvent).where(KbOutboxEvent.id == event_id)
+    if is_pg:
+        stmt = stmt.with_for_update()
+    event = (await db.execute(stmt)).scalar_one_or_none()
+    if event is None:
+        return TransitionResult(
+            applied=False,
+            conflict_kind=TransitionConflictKind.STATE_CONFLICT,
+            reason="outbox_event_not_found",
+            error_code="OUTBOX_NOT_FOUND",
+            stage="outbox_delivery",
+            retryable=False,
+            trace_id=trace_id,
+        )
+
+    current_status = str(event.target_status)
+    target_value = target_status.value
+    if current_status == target_value:
+        return TransitionResult(
+            applied=False,
+            conflict_kind=TransitionConflictKind.REPLAY_IDEMPOTENT,
+            reason="already_in_target_status",
+            trace_id=trace_id,
+            data=event,
+        )
+
+    machine = STATE_MACHINES["outbox_target"]
+    if not machine.is_valid_transition(current_status, target_value, allow_audited=False):
+        return TransitionResult(
+            applied=False,
+            conflict_kind=TransitionConflictKind.STATE_CONFLICT,
+            reason=f"forbidden_outbox_transition:{current_status}->{target_value}",
+            error_code="OUTBOX_TRANSITION_FORBIDDEN",
+            stage="outbox_delivery",
+            retryable=False,
+            trace_id=trace_id,
+            data=event,
+        )
+
+    next_done_mask = int(event.done_mask) if done_mask is None else int(done_mask)
+    if target_status == OutboxTargetStatus.DELIVERED and done_mask is None:
+        next_done_mask = int(event.target_mask)
+    next_retry_count = int(event.retry_count) + (1 if target_status in {OutboxTargetStatus.RETRY_WAIT, OutboxTargetStatus.DEAD} else 0)
+    cas_stmt = (
+        update(KbOutboxEvent)
+        .where(
+            KbOutboxEvent.id == event_id,
+            KbOutboxEvent.target_status == current_status,
+        )
+        .values(
+            target_status=target_value,
+            done_mask=next_done_mask,
+            retry_count=next_retry_count,
+            next_retry_at=normalize_clock_time(next_retry_at) if next_retry_at is not None else None,
+            locked_until=None,
+            last_error=last_error if last_error is not None else event.last_error,
+            update_time=now,
+            update_timestamp=now_ts,
+        )
+        .execution_options(synchronize_session="fetch")
+    )
+    res = cast(CursorResult[Any], await db.execute(cas_stmt))
+    if (res.rowcount or 0) != 1:
+        return TransitionResult(
+            applied=False,
+            conflict_kind=TransitionConflictKind.STATE_CONFLICT,
+            reason="outbox_cas_zero_rows",
+            error_code="OUTBOX_CAS_CONFLICT",
+            stage="outbox_delivery",
+            retryable=True,
+            trace_id=trace_id,
+        )
+
+    await db.flush()
+    if auto_commit:
+        await db.commit()
+    updated = (await db.execute(select(KbOutboxEvent).where(KbOutboxEvent.id == event_id))).scalar_one()
+    return TransitionResult(
+        applied=True,
+        reason="outbox_advanced",
+        trace_id=trace_id,
+        data=updated,
+    )
+
+
+async def reopen_dead_outbox_target_in_tx(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    event_id: int | None = None,
+    dedup_key: str | None = None,
+    actor: str,
+    reason: str,
+    idempotency_key: str,
+    trace_id: str | None = None,
+    clock: Clock = default_clock,
+    auto_commit: bool = False,
+) -> TransitionResult[KbOutboxEvent]:
+    """在 publication 域内执行受审计的 DEAD -> PENDING 发件箱重开 CAS（由 operations 命令编排）。"""
+    now = normalize_clock_time(clock())
+    now_ts = int(now.timestamp())
+    is_pg = await _is_postgresql(db)
+
+    stmt = select(KbOutboxEvent).where(KbOutboxEvent.tenant_id == tenant_id)
+    if event_id is not None:
+        stmt = stmt.where(KbOutboxEvent.id == event_id)
+    elif dedup_key is not None:
+        stmt = stmt.where(KbOutboxEvent.dedup_key == dedup_key)
+    else:
+        return TransitionResult(
+            applied=False,
+            conflict_kind=TransitionConflictKind.STATE_CONFLICT,
+            reason="missing_outbox_selector",
+            error_code="OUTBOX_SELECTOR_REQUIRED",
+            stage="replay_dead_outbox_target",
+            retryable=False,
+            trace_id=trace_id,
+        )
+
+    if is_pg:
+        stmt = stmt.with_for_update()
+    event = (await db.execute(stmt)).scalar_one_or_none()
+    if event is None:
+        return TransitionResult(
+            applied=False,
+            conflict_kind=TransitionConflictKind.STATE_CONFLICT,
+            reason="outbox_event_not_found",
+            error_code="OUTBOX_NOT_FOUND",
+            stage="replay_dead_outbox_target",
+            retryable=False,
+            trace_id=trace_id,
+        )
+
+    payload = dict(event.payload_json or {})
+    if payload.get("last_replay_idempotency_key") == idempotency_key:
+        return TransitionResult(
+            applied=False,
+            conflict_kind=TransitionConflictKind.REPLAY_IDEMPOTENT,
+            reason="replay_idempotent_hit",
+            trace_id=trace_id,
+            data=event,
+        )
+
+    current_status = str(event.target_status)
+    if current_status == OutboxTargetStatus.DELIVERED.value:
+        return TransitionResult(
+            applied=False,
+            conflict_kind=TransitionConflictKind.STATE_CONFLICT,
+            reason="delivered_cannot_reopen",
+            error_code="OUTBOX_DELIVERED_TERMINAL",
+            stage="replay_dead_outbox_target",
+            retryable=False,
+            trace_id=trace_id,
+            data=event,
+        )
+
+    machine = STATE_MACHINES["outbox_target"]
+    if not machine.is_valid_transition(current_status, OutboxTargetStatus.PENDING.value, allow_audited=True):
+        return TransitionResult(
+            applied=False,
+            conflict_kind=TransitionConflictKind.STATE_CONFLICT,
+            reason=f"target_not_dead:{current_status}",
+            error_code="OUTBOX_NOT_DEAD",
+            stage="replay_dead_outbox_target",
+            retryable=False,
+            trace_id=trace_id,
+            data=event,
+        )
+
+    payload["last_replay_idempotency_key"] = idempotency_key
+    payload["last_replay_actor"] = actor
+    payload["last_replay_reason"] = reason
+    payload["last_replay_at"] = now.isoformat()
+
+    cas_stmt = (
+        update(KbOutboxEvent)
+        .where(
+            KbOutboxEvent.id == event.id,
+            KbOutboxEvent.tenant_id == tenant_id,
+            KbOutboxEvent.target_status == OutboxTargetStatus.DEAD.value,
+        )
+        .values(
+            target_status=OutboxTargetStatus.PENDING.value,
+            retry_count=0,
+            next_retry_at=None,
+            locked_until=None,
+            payload_json=payload,
+            update_time=now,
+            update_timestamp=now_ts,
+        )
+        .execution_options(synchronize_session="fetch")
+    )
+    res = cast(CursorResult[Any], await db.execute(cas_stmt))
+    if (res.rowcount or 0) != 1:
+        return TransitionResult(
+            applied=False,
+            conflict_kind=TransitionConflictKind.STATE_CONFLICT,
+            reason="outbox_reopen_cas_zero_rows",
+            error_code="OUTBOX_REOPEN_CAS_CONFLICT",
+            stage="replay_dead_outbox_target",
+            retryable=True,
+            trace_id=trace_id,
+        )
+
+    await db.flush()
+    if auto_commit:
+        await db.commit()
+    updated = (await db.execute(select(KbOutboxEvent).where(KbOutboxEvent.id == event.id))).scalar_one()
+    return TransitionResult(
+        applied=True,
+        reason="dead_outbox_reopened",
+        trace_id=trace_id,
+        data=updated,
+    )
+
+
+__all__ = [
+    "advance_outbox_target_delivery",
+    "allocate_staging_build",
+    "discard_unreleased_build",
+    "enqueue_outbox_event_in_tx",
+    "mark_build_indexing",
+    "reopen_dead_outbox_target_in_tx",
+    "revoke_active_pointers_for_document",
+]

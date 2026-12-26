@@ -940,7 +940,8 @@ def test_live_vision_qwen_ngram_loop_degradation_and_page_anchor_precision(isola
         assert detail["ingest_status"] == DocumentIngestStatus.COMPLETED_WITH_DEGRADATION.value
 
         run_info = client.get(f"/v1/runs/{submit_data['run_uid']}", headers=hdrs).json()["data"]
-        assert run_info["run_status"] == IngestRunStatus.DEGRADED.value
+        assert run_info["run_status"] == IngestRunStatus.SUCCEEDED.value
+        assert run_info["outcome"] == "DEGRADED"
 
         dom_data = client.get(f"/v1/documents/{submit_data['doc_uid']}/dom", headers=hdrs).json()["data"]
         assert any(w.get("code") == "VISION_DEGRADED" for w in dom_data["warnings"])

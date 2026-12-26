@@ -2,7 +2,7 @@ export type NavSection = 'home' | 'kb' | 'retrieval' | 'ontology' | 'integration
 
 export type FileExtKind = 'pdf' | 'ofd' | 'xlsx' | 'docx' | 'md' | 'txt';
 
-export type DocLifecycleState = 'ACTIVE' | 'PENDING_EFFECTIVE' | 'ABOLISHED' | 'SUPERSEDED_CASCADE' | 'DELETED' | 'INGESTING';
+export type DocLifecycleState = 'DRAFT' | 'ACTIVE' | 'PENDING_EFFECTIVE' | 'ABOLISHED' | 'SUPERSEDED_CASCADE' | 'DELETED';
 export type DocIngestState = 'QUEUED' | 'PROCESSING' | 'COMPLETED' | 'COMPLETED_WITH_DEGRADATION' | 'FAILED' | 'POISONED';
 
 export interface KnowledgeBaseSummary {

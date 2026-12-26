@@ -1,0 +1,579 @@
+# -*- coding: utf-8 -*-
+# @Time    : 2026-12-26 19:18:00
+# @Author  : yangyuexiong
+# @File    : mutations.py
+"""文档与版本域原子单域写原语（documents 域独占写 kb_documents、kb_doc_versions 与 kb_doc_references）。"""
+
+from dataclasses import dataclass
+from datetime import date
+from typing import Any, cast
+
+from sqlalchemy import or_, select, update
+from sqlalchemy.engine import CursorResult
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.domain_contracts import STATE_MACHINES
+from app.core.enums import (
+    DocReferenceStatus,
+    DocRelationType,
+    DocumentLifecycleStatus,
+    TransitionConflictKind,
+)
+from app.core.transitions import (
+    Clock,
+    TransitionConflictError,
+    TransitionResult,
+    default_clock,
+    normalize_clock_time,
+)
+from app.models.document import KbDocument, KbDocVersion
+from app.models.lineage import KbDocReference
+from app.utils.uuid_tools import generate_uuid7
+
+
+async def _is_postgresql(db: AsyncSession) -> bool:
+    """判断当前会话底层方言是否为 PostgreSQL。"""
+    connection = await db.connection()
+    return connection.dialect.name == "postgresql"
+
+
+@dataclass(frozen=True, slots=True)
+class SourceVersionRegistration:
+    """文档源版本登记结果快照。"""
+
+    doc_uid: str
+    doc_version: int
+    lifecycle_status: str
+    active_version: int
+    revision: int
+    is_new_document: bool
+
+
+@dataclass(frozen=True, slots=True)
+class LineageEvaluation:
+    """文档发布前的替代废止血缘与生效日期评估结果。"""
+
+    doc_uid: str
+    current_lifecycle_status: str
+    is_deleted: bool
+    is_abolished_or_superseded: bool
+    superseded_by_doc_uid: str | None
+    target_publish_lifecycle: str
+    effective_date: date | None
+
+
+async def register_source_version(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    title: str,
+    mime_type: str,
+    raw_sha256: str,
+    raw_object_key: str,
+    byte_size: int = 0,
+    client_doc_id: str | None = None,
+    doc_uid: str | None = None,
+    directory_uid: str | None = None,
+    std_series_key: str | None = None,
+    std_year: int | None = None,
+    effective_date: date | None = None,
+    caller_tags: list[str] | None = None,
+    directory_snapshot: dict[str, Any] | None = None,
+    source_meta: dict[str, Any] | None = None,
+    trace_id: str | None = None,
+    clock: Clock = default_clock,
+    auto_commit: bool = False,
+) -> SourceVersionRegistration:
+    """在 documents 域内登记不可变源版本并单调递增文档版本号（支持新建与换版）。"""
+    now = normalize_clock_time(clock())
+    now_ts = int(now.timestamp())
+    is_pg = await _is_postgresql(db)
+
+    existing_doc: KbDocument | None = None
+    if doc_uid is not None:
+        stmt = select(KbDocument).where(
+            KbDocument.tenant_id == tenant_id,
+            KbDocument.kb_id == kb_id,
+            KbDocument.doc_uid == doc_uid,
+        )
+        if is_pg:
+            stmt = stmt.with_for_update()
+        existing_doc = (await db.execute(stmt)).scalar_one_or_none()
+    elif client_doc_id is not None:
+        stmt = select(KbDocument).where(
+            KbDocument.tenant_id == tenant_id,
+            KbDocument.kb_id == kb_id,
+            KbDocument.client_doc_id == client_doc_id,
+        )
+        if is_pg:
+            stmt = stmt.with_for_update()
+        existing_doc = (await db.execute(stmt)).scalar_one_or_none()
+
+    if existing_doc is not None:
+        if existing_doc.lifecycle_status == DocumentLifecycleStatus.DELETED.value:
+            raise TransitionConflictError(
+                detail=f"已删除文档禁止登记新源版本: doc_uid={existing_doc.doc_uid}",
+                conflict_kind=TransitionConflictKind.STATE_CONFLICT,
+                status_code=409,
+                custom_code=40911,
+                error_code="DOC_DELETED_IMMUTABLE",
+                stage="accept_submission",
+                retryable=False,
+                trace_id=trace_id,
+            )
+
+        next_version = int(existing_doc.latest_version) + 1
+        next_revision = int(existing_doc.revision) + 1
+        cas_stmt = (
+            update(KbDocument)
+            .where(
+                KbDocument.tenant_id == tenant_id,
+                KbDocument.kb_id == kb_id,
+                KbDocument.doc_uid == existing_doc.doc_uid,
+                KbDocument.revision == int(existing_doc.revision),
+                KbDocument.lifecycle_status != DocumentLifecycleStatus.DELETED.value,
+            )
+            .values(
+                title=title,
+                mime_type=mime_type,
+                directory_uid=directory_uid if directory_uid is not None else existing_doc.directory_uid,
+                std_series_key=std_series_key if std_series_key is not None else existing_doc.std_series_key,
+                std_year=std_year if std_year is not None else existing_doc.std_year,
+                doc_sha256=raw_sha256,
+                raw_object_key=raw_object_key,
+                effective_date=effective_date if effective_date is not None else existing_doc.effective_date,
+                latest_version=next_version,
+                revision=next_revision,
+                update_time=now,
+                update_timestamp=now_ts,
+            )
+            .execution_options(synchronize_session="fetch")
+        )
+        cas_result = cast(CursorResult[Any], await db.execute(cas_stmt))
+        if (cas_result.rowcount or 0) != 1:
+            raise TransitionConflictError(
+                detail=f"文档源版本登记发生并发修订冲突: doc_uid={existing_doc.doc_uid}",
+                conflict_kind=TransitionConflictKind.STATE_CONFLICT,
+                status_code=409,
+                custom_code=40912,
+                error_code="DOC_REVISION_CONFLICT",
+                stage="accept_submission",
+                retryable=True,
+                trace_id=trace_id,
+            )
+
+        version_row = KbDocVersion(
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            doc_uid=existing_doc.doc_uid,
+            doc_version=next_version,
+            raw_sha256=raw_sha256,
+            raw_object_key=raw_object_key,
+            byte_size=byte_size,
+            mime_type=mime_type,
+            title=title,
+            effective_date=effective_date,
+            caller_tags_json=list(caller_tags or []),
+            directory_snapshot_json=directory_snapshot,
+            source_meta_json=dict(source_meta or {}),
+            create_time=now,
+            update_time=now,
+            create_timestamp=now_ts,
+            update_timestamp=now_ts,
+            is_deleted=0,
+            status=1,
+        )
+        db.add(version_row)
+        await db.flush()
+        if auto_commit:
+            await db.commit()
+        return SourceVersionRegistration(
+            doc_uid=existing_doc.doc_uid,
+            doc_version=next_version,
+            lifecycle_status=existing_doc.lifecycle_status,
+            active_version=int(existing_doc.active_version),
+            revision=next_revision,
+            is_new_document=False,
+        )
+
+    target_doc_uid = doc_uid or generate_uuid7()
+    new_doc = KbDocument(
+        doc_uid=target_doc_uid,
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        client_doc_id=client_doc_id,
+        directory_uid=directory_uid,
+        title=title,
+        mime_type=mime_type,
+        std_series_key=std_series_key,
+        std_year=std_year,
+        doc_sha256=raw_sha256,
+        latest_version=1,
+        active_version=0,
+        active_build_uid=None,
+        lifecycle_status=DocumentLifecycleStatus.DRAFT.value,
+        effective_date=effective_date,
+        superseded_by_doc_uid=None,
+        raw_object_key=raw_object_key,
+        revision=1,
+        create_time=now,
+        update_time=now,
+        create_timestamp=now_ts,
+        update_timestamp=now_ts,
+        is_deleted=0,
+        status=1,
+    )
+    version_row = KbDocVersion(
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        doc_uid=target_doc_uid,
+        doc_version=1,
+        raw_sha256=raw_sha256,
+        raw_object_key=raw_object_key,
+        byte_size=byte_size,
+        mime_type=mime_type,
+        title=title,
+        effective_date=effective_date,
+        caller_tags_json=list(caller_tags or []),
+        directory_snapshot_json=directory_snapshot,
+        source_meta_json=dict(source_meta or {}),
+        create_time=now,
+        update_time=now,
+        create_timestamp=now_ts,
+        update_timestamp=now_ts,
+        is_deleted=0,
+        status=1,
+    )
+    db.add(new_doc)
+    db.add(version_row)
+    await db.flush()
+    if auto_commit:
+        await db.commit()
+    return SourceVersionRegistration(
+        doc_uid=target_doc_uid,
+        doc_version=1,
+        lifecycle_status=DocumentLifecycleStatus.DRAFT.value,
+        active_version=0,
+        revision=1,
+        is_new_document=True,
+    )
+
+
+async def apply_lifecycle_transition(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    doc_uid: str,
+    target_status: DocumentLifecycleStatus,
+    expected_revision: int | None = None,
+    active_version: int | None = None,
+    superseded_by_doc_uid: str | None = None,
+    trace_id: str | None = None,
+    clock: Clock = default_clock,
+    auto_commit: bool = False,
+) -> TransitionResult[KbDocument]:
+    """按文档生命周期状态机与修订号 CAS 原子推进文档生命周期与生效版本号。"""
+    now = normalize_clock_time(clock())
+    now_ts = int(now.timestamp())
+    is_pg = await _is_postgresql(db)
+
+    stmt = select(KbDocument).where(
+        KbDocument.tenant_id == tenant_id,
+        KbDocument.kb_id == kb_id,
+        KbDocument.doc_uid == doc_uid,
+    )
+    if is_pg:
+        stmt = stmt.with_for_update()
+    doc = (await db.execute(stmt)).scalar_one_or_none()
+    if doc is None:
+        return TransitionResult(
+            applied=False,
+            conflict_kind=TransitionConflictKind.STATE_CONFLICT,
+            reason="document_not_found",
+            error_code="DOC_NOT_FOUND",
+            stage="document_lifecycle",
+            retryable=False,
+            trace_id=trace_id,
+        )
+
+    current_status = str(doc.lifecycle_status)
+    current_revision = int(doc.revision)
+    if expected_revision is not None and current_revision != int(expected_revision):
+        return TransitionResult(
+            applied=False,
+            conflict_kind=TransitionConflictKind.STATE_CONFLICT,
+            reason="revision_mismatch",
+            error_code="DOC_REVISION_CONFLICT",
+            stage="document_lifecycle",
+            retryable=True,
+            trace_id=trace_id,
+            data=doc,
+        )
+
+    target_value = target_status.value
+    is_active_version_upgrade = (
+        current_status == DocumentLifecycleStatus.ACTIVE.value
+        and target_value == DocumentLifecycleStatus.ACTIVE.value
+        and active_version is not None
+        and int(active_version) > int(doc.active_version)
+    )
+    is_idempotent_same = (
+        current_status == target_value
+        and (active_version is None or int(doc.active_version) == int(active_version))
+        and (superseded_by_doc_uid is None or doc.superseded_by_doc_uid == superseded_by_doc_uid)
+    )
+    if is_idempotent_same:
+        return TransitionResult(
+            applied=False,
+            conflict_kind=TransitionConflictKind.REPLAY_IDEMPOTENT,
+            reason="already_in_target_lifecycle",
+            trace_id=trace_id,
+            data=doc,
+        )
+
+    machine = STATE_MACHINES["document_lifecycle"]
+    if not is_active_version_upgrade and not machine.is_valid_transition(current_status, target_value):
+        return TransitionResult(
+            applied=False,
+            conflict_kind=TransitionConflictKind.STATE_CONFLICT,
+            reason=f"forbidden_lifecycle_transition:{current_status}->{target_value}",
+            error_code="DOC_LIFECYCLE_FORBIDDEN",
+            stage="document_lifecycle",
+            retryable=False,
+            trace_id=trace_id,
+            data=doc,
+        )
+
+    next_active_version = int(doc.active_version) if active_version is None else int(active_version)
+    next_superseded_by = doc.superseded_by_doc_uid if superseded_by_doc_uid is None else superseded_by_doc_uid
+    cas_stmt = (
+        update(KbDocument)
+        .where(
+            KbDocument.tenant_id == tenant_id,
+            KbDocument.kb_id == kb_id,
+            KbDocument.doc_uid == doc_uid,
+            KbDocument.lifecycle_status == current_status,
+            KbDocument.revision == current_revision,
+        )
+        .values(
+            lifecycle_status=target_value,
+            active_version=next_active_version,
+            superseded_by_doc_uid=next_superseded_by,
+            revision=current_revision + 1,
+            update_time=now,
+            update_timestamp=now_ts,
+        )
+        .execution_options(synchronize_session="fetch")
+    )
+    cas_result = cast(CursorResult[Any], await db.execute(cas_stmt))
+    if (cas_result.rowcount or 0) != 1:
+        return TransitionResult(
+            applied=False,
+            conflict_kind=TransitionConflictKind.STATE_CONFLICT,
+            reason="cas_zero_rows",
+            error_code="DOC_LIFECYCLE_CAS_CONFLICT",
+            stage="document_lifecycle",
+            retryable=True,
+            trace_id=trace_id,
+        )
+
+    await db.flush()
+    if auto_commit:
+        await db.commit()
+    refreshed = (
+        await db.execute(
+            select(KbDocument).where(
+                KbDocument.tenant_id == tenant_id,
+                KbDocument.kb_id == kb_id,
+                KbDocument.doc_uid == doc_uid,
+            ),
+        )
+    ).scalar_one()
+    return TransitionResult(
+        applied=True,
+        reason="transitioned",
+        trace_id=trace_id,
+        data=refreshed,
+    )
+
+
+async def evaluate_supersession_and_lineage(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    doc_uid: str,
+    clock: Clock = default_clock,
+) -> LineageEvaluation | None:
+    """在发布前只读评估文档删除状态、替代废止血缘与生效日期，计算目标生命周期。"""
+    now = normalize_clock_time(clock())
+    doc = (
+        await db.execute(
+            select(KbDocument).where(
+                KbDocument.tenant_id == tenant_id,
+                KbDocument.kb_id == kb_id,
+                KbDocument.doc_uid == doc_uid,
+            ),
+        )
+    ).scalar_one_or_none()
+    if doc is None:
+        return None
+
+    current_status = str(doc.lifecycle_status)
+    is_deleted = current_status == DocumentLifecycleStatus.DELETED.value
+
+    superseding_ref = (
+        await db.execute(
+            select(KbDocReference)
+            .where(
+                KbDocReference.tenant_id == tenant_id,
+                KbDocReference.kb_id == kb_id,
+                KbDocReference.dst_doc_uid == doc_uid,
+                KbDocReference.rel_type == DocRelationType.SUPERSEDES.value,
+                KbDocReference.ref_status == DocReferenceStatus.ACTIVE.value,
+                or_(KbDocReference.is_deleted.is_(None), KbDocReference.is_deleted == 0),
+            )
+            .limit(1),
+        )
+    ).scalar_one_or_none()
+
+    superseded_by = doc.superseded_by_doc_uid or (superseding_ref.src_doc_uid if superseding_ref is not None else None)
+    is_abolished_or_superseded = (
+        current_status in {DocumentLifecycleStatus.ABOLISHED.value, DocumentLifecycleStatus.SUPERSEDED_CASCADE.value} or superseded_by is not None
+    )
+
+    if is_deleted:
+        target_lifecycle = DocumentLifecycleStatus.DELETED.value
+    elif is_abolished_or_superseded:
+        target_lifecycle = DocumentLifecycleStatus.ABOLISHED.value
+    elif doc.effective_date is not None and doc.effective_date > now.date():
+        target_lifecycle = DocumentLifecycleStatus.PENDING_EFFECTIVE.value
+    else:
+        target_lifecycle = DocumentLifecycleStatus.ACTIVE.value
+
+    return LineageEvaluation(
+        doc_uid=doc.doc_uid,
+        current_lifecycle_status=current_status,
+        is_deleted=is_deleted,
+        is_abolished_or_superseded=is_abolished_or_superseded,
+        superseded_by_doc_uid=superseded_by,
+        target_publish_lifecycle=target_lifecycle,
+        effective_date=doc.effective_date,
+    )
+
+
+async def record_supersession_and_cascade_amends_in_tx(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    doc_uid: str,
+    superseded_by_doc_uid: str | None = None,
+    effective_date: date | None = None,
+    clock: Clock = default_clock,
+) -> list[str]:
+    """在 documents 域内写入 SUPERSEDES 血缘边并将依赖该文档的 ACTIVE 修订单级联置为 SUPERSEDED_CASCADE。"""
+    now = normalize_clock_time(clock())
+    now_ts = int(now.timestamp())
+
+    if superseded_by_doc_uid:
+        existing_edge = (
+            await db.execute(
+                select(KbDocReference).where(
+                    KbDocReference.tenant_id == tenant_id,
+                    KbDocReference.kb_id == kb_id,
+                    KbDocReference.src_doc_uid == superseded_by_doc_uid,
+                    KbDocReference.dst_doc_uid == doc_uid,
+                    KbDocReference.rel_type == DocRelationType.SUPERSEDES.value,
+                    KbDocReference.ref_status == DocReferenceStatus.ACTIVE.value,
+                ),
+            )
+        ).scalar_one_or_none()
+        if existing_edge is None:
+            db.add(
+                KbDocReference(
+                    tenant_id=tenant_id,
+                    kb_id=kb_id,
+                    src_doc_uid=superseded_by_doc_uid,
+                    dst_doc_uid=doc_uid,
+                    rel_type=DocRelationType.SUPERSEDES.value,
+                    effective_date=effective_date or now.date(),
+                    ref_status=DocReferenceStatus.ACTIVE.value,
+                    create_time=now,
+                    update_time=now,
+                    create_timestamp=now_ts,
+                    update_timestamp=now_ts,
+                    is_deleted=0,
+                    status=1,
+                ),
+            )
+
+    amending_refs = list(
+        (
+            await db.execute(
+                select(KbDocReference).where(
+                    KbDocReference.tenant_id == tenant_id,
+                    KbDocReference.kb_id == kb_id,
+                    KbDocReference.dst_doc_uid == doc_uid,
+                    KbDocReference.rel_type == DocRelationType.AMENDS.value,
+                    KbDocReference.ref_status == DocReferenceStatus.ACTIVE.value,
+                    or_(KbDocReference.is_deleted.is_(None), KbDocReference.is_deleted == 0),
+                ),
+            )
+        )
+        .scalars()
+        .all(),
+    )
+
+    cascaded_doc_uids: list[str] = []
+    for ref in amending_refs:
+        cas_ref = (
+            update(KbDocReference)
+            .where(
+                KbDocReference.id == ref.id,
+                KbDocReference.ref_status == DocReferenceStatus.ACTIVE.value,
+            )
+            .values(
+                ref_status=DocReferenceStatus.INACTIVE.value,
+                update_time=now,
+                update_timestamp=now_ts,
+            )
+            .execution_options(synchronize_session="fetch")
+        )
+        await db.execute(cas_ref)
+
+        cascade_doc = (
+            update(KbDocument)
+            .where(
+                KbDocument.tenant_id == tenant_id,
+                KbDocument.kb_id == kb_id,
+                KbDocument.doc_uid == ref.src_doc_uid,
+                KbDocument.lifecycle_status == DocumentLifecycleStatus.ACTIVE.value,
+            )
+            .values(
+                lifecycle_status=DocumentLifecycleStatus.SUPERSEDED_CASCADE.value,
+                superseded_by_doc_uid=superseded_by_doc_uid or doc_uid,
+                revision=KbDocument.revision + 1,
+                update_time=now,
+                update_timestamp=now_ts,
+            )
+            .execution_options(synchronize_session="fetch")
+        )
+        cascade_res = cast(CursorResult[Any], await db.execute(cascade_doc))
+        if (cascade_res.rowcount or 0) == 1:
+            cascaded_doc_uids.append(str(ref.src_doc_uid))
+
+    await db.flush()
+    return cascaded_doc_uids
+
+
+__all__ = [
+    "LineageEvaluation",
+    "SourceVersionRegistration",
+    "apply_lifecycle_transition",
+    "evaluate_supersession_and_lineage",
+    "record_supersession_and_cascade_amends_in_tx",
+    "register_source_version",
+]
