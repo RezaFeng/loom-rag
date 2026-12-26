@@ -14,13 +14,12 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.domain_contracts import (
+    derive_legacy_document_ingest_status,
     evaluate_due_retry_enqueue_contract,
     evaluate_reclaim_attempt_contract,
 )
 from app.core.enums import (
-    DocumentIngestStatus,
     DocumentLifecycleStatus,
-    IngestOutcome,
     IngestRunStatus,
     OutboxEventType,
     TransitionConflictKind,
@@ -121,22 +120,13 @@ class EnqueueRetryResult:
     outbox_created: bool
 
 
-def derive_document_ingest_status(run: KbIngestRun | None) -> str:
-    """由最新任务运行态与独立质量结果派生兼容读模型 ingest_status（严禁反写状态）。"""
-    if run is None:
-        return DocumentIngestStatus.QUEUED.value
-    status = str(run.run_status)
-    if status == IngestRunStatus.QUEUED.value or status == IngestRunStatus.RETRY_WAIT.value:
-        return DocumentIngestStatus.QUEUED.value
-    if status == IngestRunStatus.RUNNING.value:
-        return DocumentIngestStatus.PROCESSING.value
-    if status == IngestRunStatus.SUCCEEDED.value:
-        if run.outcome == IngestOutcome.DEGRADED.value:
-            return DocumentIngestStatus.COMPLETED_WITH_DEGRADATION.value
-        return DocumentIngestStatus.COMPLETED.value
-    if status == IngestRunStatus.POISONED.value:
-        return DocumentIngestStatus.POISONED.value
-    return DocumentIngestStatus.FAILED.value
+def derive_document_ingest_status(run: KbIngestRun | None, *, active_version: int = 0) -> str:
+    """由最新任务运行态、独立质量结果与生效版本号委托契约派生兼容读模型 ingest_status（严禁反写状态）。"""
+    return derive_legacy_document_ingest_status(
+        latest_run_status=str(run.run_status) if run is not None else None,
+        latest_run_outcome=str(run.outcome) if run is not None and run.outcome is not None else None,
+        active_version=active_version,
+    ).value
 
 
 def _is_run_retryable(run: KbIngestRun) -> bool:
@@ -245,126 +235,127 @@ async def accept_submission(
     run_uid = generate_uuid7()
 
     try:
-        reg = await register_source_version(
-            db,
-            tenant_id=tenant_id,
-            kb_id=kb_id,
-            title=title,
-            mime_type=mime_type,
-            raw_sha256=raw_sha256,
-            raw_object_key=raw_object_key,
-            byte_size=byte_size,
-            client_doc_id=client_doc_id,
-            doc_uid=doc_uid,
-            directory_uid=directory_uid,
-            std_series_key=std_series_key,
-            std_year=std_year,
-            effective_date=effective_date,
-            caller_tags=caller_tags,
-            directory_snapshot=directory_snapshot,
-            source_meta=source_meta,
-            trace_id=trace_id,
-            clock=clock,
-            auto_commit=False,
-        )
+        async with db.begin_nested():
+            reg = await register_source_version(
+                db,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                title=title,
+                mime_type=mime_type,
+                raw_sha256=raw_sha256,
+                raw_object_key=raw_object_key,
+                byte_size=byte_size,
+                client_doc_id=client_doc_id,
+                doc_uid=doc_uid,
+                directory_uid=directory_uid,
+                std_series_key=std_series_key,
+                std_year=std_year,
+                effective_date=effective_date,
+                caller_tags=caller_tags,
+                directory_snapshot=directory_snapshot,
+                source_meta=source_meta,
+                trace_id=trace_id,
+                clock=clock,
+                auto_commit=False,
+            )
 
-        run = KbIngestRun(
-            run_uid=run_uid,
-            tenant_id=tenant_id,
-            kb_id=kb_id,
-            doc_uid=reg.doc_uid,
-            doc_version=reg.doc_version,
-            generation=generation,
-            release_code=release_code,
-            build_uid=None,
-            plan_digest=plan_digest,
-            run_epoch=0,
-            run_status=IngestRunStatus.QUEUED.value,
-            current_stage="queued",
-            worker_owner=None,
-            heartbeat_time=None,
-            lease_expires_at=None,
-            next_retry_at=None,
-            crash_count=0,
-            outcome=None,
-            warnings_json=None,
-            superseded_by_run_uid=None,
-            parent_run_uid=None,
-            checkpoint_json=None,
-            error_code=None,
-            error_detail=None,
-            revision=1,
-            create_time=now,
-            update_time=now,
-            create_timestamp=now_ts,
-            update_timestamp=now_ts,
-            is_deleted=0,
-            status=1,
-        )
-        submission = KbIngestSubmission(
-            tenant_id=tenant_id,
-            kb_id=kb_id,
-            submission_key=cleaned_key,
-            request_digest=cleaned_digest,
-            intent=intent,
-            doc_uid=reg.doc_uid,
-            doc_version=reg.doc_version,
-            run_uid=run_uid,
-            create_time=now,
-            update_time=now,
-            create_timestamp=now_ts,
-            update_timestamp=now_ts,
-            is_deleted=0,
-            status=1,
-        )
-        db.add(run)
-        db.add(submission)
-        await db.flush()
+            run = KbIngestRun(
+                run_uid=run_uid,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                doc_uid=reg.doc_uid,
+                doc_version=reg.doc_version,
+                generation=generation,
+                release_code=release_code,
+                build_uid=None,
+                plan_digest=plan_digest,
+                run_epoch=0,
+                run_status=IngestRunStatus.QUEUED.value,
+                current_stage="queued",
+                worker_owner=None,
+                heartbeat_time=None,
+                lease_expires_at=None,
+                next_retry_at=None,
+                crash_count=0,
+                outcome=None,
+                warnings_json=None,
+                superseded_by_run_uid=None,
+                parent_run_uid=None,
+                checkpoint_json=None,
+                error_code=None,
+                error_detail=None,
+                revision=1,
+                create_time=now,
+                update_time=now,
+                create_timestamp=now_ts,
+                update_timestamp=now_ts,
+                is_deleted=0,
+                status=1,
+            )
+            submission = KbIngestSubmission(
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                submission_key=cleaned_key,
+                request_digest=cleaned_digest,
+                intent=intent,
+                doc_uid=reg.doc_uid,
+                doc_version=reg.doc_version,
+                run_uid=run_uid,
+                create_time=now,
+                update_time=now,
+                create_timestamp=now_ts,
+                update_timestamp=now_ts,
+                is_deleted=0,
+                status=1,
+            )
+            db.add(run)
+            db.add(submission)
+            await db.flush()
 
-        await enqueue_outbox_event_in_tx(
-            db,
-            tenant_id=tenant_id,
-            kb_id=kb_id,
-            doc_uid=reg.doc_uid,
-            doc_version=reg.doc_version,
-            build_uid=None,
-            event_type=OutboxEventType.UPSERT_INDEX,
-            dedup_key=f"dispatch:{tenant_id}:{kb_id}:{run_uid}:attempt:0",
-            payload_json={
-                "action": "dispatch_ingest_run",
-                "run_uid": run_uid,
-                "doc_uid": reg.doc_uid,
-                "doc_version": reg.doc_version,
-                "generation": generation,
-                "release_code": release_code,
-                "trace_id": trace_id,
-            },
-            clock=clock,
-            auto_commit=False,
-        )
+            await enqueue_outbox_event_in_tx(
+                db,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                doc_uid=reg.doc_uid,
+                doc_version=reg.doc_version,
+                build_uid=None,
+                event_type=OutboxEventType.UPSERT_INDEX,
+                dedup_key=f"dispatch:{tenant_id}:{kb_id}:{run_uid}:attempt:0",
+                payload_json={
+                    "action": "dispatch_ingest_run",
+                    "run_uid": run_uid,
+                    "doc_uid": reg.doc_uid,
+                    "doc_version": reg.doc_version,
+                    "generation": generation,
+                    "release_code": release_code,
+                    "trace_id": trace_id,
+                },
+                clock=clock,
+                auto_commit=False,
+            )
 
-        await record_audit_log(
-            db,
-            tenant_id=tenant_id,
-            kb_id=kb_id,
-            domain="ingestion",
-            command="accept_submission",
-            actor=actor,
-            resource_type="ingest_run",
-            resource_uid=run_uid,
-            idempotency_key=cleaned_key,
-            before_state=None,
-            after_state={
-                "doc_uid": reg.doc_uid,
-                "doc_version": reg.doc_version,
-                "run_uid": run_uid,
-                "run_status": IngestRunStatus.QUEUED.value,
-                "build_uid": None,
-            },
-            reason="受理文档入库提交",
-            trace_id=trace_id,
-            auto_commit=False,
-        )
+            await record_audit_log(
+                db,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                domain="ingestion",
+                command="accept_submission",
+                actor=actor,
+                resource_type="ingest_run",
+                resource_uid=run_uid,
+                idempotency_key=cleaned_key,
+                before_state=None,
+                after_state={
+                    "doc_uid": reg.doc_uid,
+                    "doc_version": reg.doc_version,
+                    "run_uid": run_uid,
+                    "run_status": IngestRunStatus.QUEUED.value,
+                    "build_uid": None,
+                },
+                reason="受理文档入库提交",
+                trace_id=trace_id,
+                auto_commit=False,
+            )
 
         if auto_commit:
             await db.commit()
@@ -676,17 +667,6 @@ async def renew_lease_and_progress(
     now_ts = int(now.timestamp())
     next_expiry = now + timedelta(seconds=lease_ttl_seconds)
 
-    values: dict[str, Any] = {
-        "heartbeat_time": now,
-        "lease_expires_at": next_expiry,
-        "update_time": now,
-        "update_timestamp": now_ts,
-    }
-    if current_stage is not None:
-        values["current_stage"] = current_stage
-    if checkpoint_json is not None:
-        values["checkpoint_json"] = dict(checkpoint_json)
-
     cas_stmt = (
         update(KbIngestRun)
         .where(
@@ -709,7 +689,6 @@ async def renew_lease_and_progress(
         )
         .execution_options(synchronize_session="fetch")
     )
-    del values
     cas_result = cast(CursorResult[Any], await db.execute(cas_stmt))
     if (cas_result.rowcount or 0) != 1:
         return TransitionResult(
@@ -1816,7 +1795,7 @@ async def get_run_and_document_view(
             "parent_run_uid": latest_run.parent_run_uid,
             "superseded_by_run_uid": latest_run.superseded_by_run_uid,
             "crash_count": int(latest_run.crash_count),
-            "ingest_status": derive_document_ingest_status(latest_run),
+            "ingest_status": derive_document_ingest_status(latest_run, active_version=active_version),
         }
 
     return {
@@ -1829,7 +1808,7 @@ async def get_run_and_document_view(
         "active_version": active_version,
         "active_build_uid": active_build_uid,
         "visible": visible,
-        "ingest_status": derive_document_ingest_status(latest_run),
+        "ingest_status": derive_document_ingest_status(latest_run, active_version=active_version),
         "latest_run": latest_run_view,
     }
 

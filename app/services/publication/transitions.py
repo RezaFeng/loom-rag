@@ -496,12 +496,32 @@ async def publish_verified_build(
             trace_id=trace_id,
         )
 
+    async def _discard_if_owned_unreleased() -> None:
+        """若当前构建属于本尝试且仍处于未发布态，则标记为 DISCARDED 并提交（避免滞留 VERIFIED）。"""
+        if (
+            build is not None
+            and build.build_status in {BuildStatus.STAGING.value, BuildStatus.INDEXING.value, BuildStatus.VERIFIED.value}
+            and build.run_uid == run_uid
+            and int(build.run_epoch) == expected_epoch
+        ):
+            await discard_unreleased_build(
+                db,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                build_uid=build_uid,
+                clock=clock,
+                auto_commit=False,
+            )
+            if auto_commit:
+                await db.commit()
+        elif auto_commit:
+            await db.rollback()
+
     # 复核目标代际与绑定一致性
     observed_run_gen = int(run.generation)
     if binding is not None and int(binding.active_generation) != observed_run_gen:
         observed_binding_gen = int(binding.active_generation)
-        if auto_commit:
-            await db.rollback()
+        await _discard_if_owned_unreleased()
         return TransitionResult(
             applied=False,
             conflict_kind=TransitionConflictKind.STATE_CONFLICT,
@@ -521,8 +541,7 @@ async def publish_verified_build(
         clock=clock,
     )
     if lineage is None or lineage.is_deleted or lineage.is_abolished_or_superseded:
-        if auto_commit:
-            await db.rollback()
+        await _discard_if_owned_unreleased()
         return TransitionResult(
             applied=False,
             conflict_kind=TransitionConflictKind.STATE_CONFLICT,
@@ -536,8 +555,7 @@ async def publish_verified_build(
     observed_run_ver = int(run.doc_version)
     observed_doc_active_ver = int(doc.active_version)
     if observed_run_ver < observed_doc_active_ver:
-        if auto_commit:
-            await db.rollback()
+        await _discard_if_owned_unreleased()
         return TransitionResult(
             applied=False,
             conflict_kind=TransitionConflictKind.STATE_CONFLICT,

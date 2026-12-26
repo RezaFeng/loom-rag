@@ -387,9 +387,16 @@ def test_pr04_ac01_command_matrix_forbidden_edges_and_mid_tx_rollback(
                         KbOutboxEvent.doc_uid != doc_uid,
                     ),
                 )
+                audit_cnt = await verify_db.scalar(
+                    select(func.count(KbAuditLog.id)).where(
+                        KbAuditLog.tenant_id == "t-ac01",
+                        KbAuditLog.idempotency_key == "sub-ac01-rollback",
+                    ),
+                )
                 assert sub_cnt == 0
                 assert doc_cnt == 0
                 assert outbox_cnt == 0
+                assert audit_cnt == 0
                 # 原 v1 构建保持 PUBLISHED
                 b_status = await verify_db.scalar(select(KbDocBuild.build_status).where(KbDocBuild.build_uid == build_uid))
                 assert b_status == BuildStatus.PUBLISHED.value
@@ -468,6 +475,36 @@ def test_pr04_ac02_concurrent_accept_submission_idempotency_and_digest_conflict(
             async with session_factory() as verify_db:
                 assert await verify_db.scalar(select(func.count(KbDocument.id)).where(KbDocument.tenant_id == "t-ac02")) == 1
                 assert await verify_db.scalar(select(func.count(KbIngestRun.id)).where(KbIngestRun.tenant_id == "t-ac02")) == 1
+
+            # 验证 auto_commit=False 在外层事务内命中并发保存点冲突时不破坏会话，安全返回 REPLAY_IDEMPOTENT
+            barrier_nested = asyncio.Barrier(2)
+
+            async def _worker_nested(idx: int) -> Any:
+                async with session_factory() as db:
+                    await barrier_nested.wait()
+                    res = await accept_submission(
+                        db,
+                        tenant_id="t-ac02",
+                        kb_id="kb-ac02",
+                        submission_key="key-nested-002",
+                        request_digest="digest-nested-ccc",
+                        title="保存点幂等文档.md",
+                        mime_type="text/markdown",
+                        raw_sha256="3" * 64,
+                        raw_object_key="raw/nested.md",
+                        release_code="rel@1",
+                        actor=f"nested-{idx}",
+                        clock=lambda: BASE_CLOCK_TIME + timedelta(seconds=10),
+                        auto_commit=False,
+                    )
+                    await db.commit()
+                    return res
+
+            n1, n2 = await asyncio.gather(_worker_nested(1), _worker_nested(2))
+            assert [n1.applied, n2.applied].count(True) == 1
+            assert n1.data is not None
+            assert n2.data is not None
+            assert n1.data.run_uid == n2.data.run_uid
         finally:
             await engine.dispose()
 
@@ -1482,6 +1519,108 @@ def test_pr04_ac08_delete_and_abolish_vs_late_publish_and_cascade_amends(pg16_he
 
                 hist_run = (await verify_db.execute(select(KbIngestRun).where(KbIngestRun.run_uid == v1_run_a))).scalar_one()
                 assert hist_run.run_status == IngestRunStatus.SUCCEEDED.value
+
+                # PR04-DOM-001：迟到发布被拒后，未发布 VERIFIED 构建必须已标记为 DISCARDED（不滞留 VERIFIED）
+                late_build_row = (await verify_db.execute(select(KbDocBuild).where(KbDocBuild.build_uid == v2_build_a))).scalar_one()
+                assert late_build_row.build_status == BuildStatus.DISCARDED.value
+
+            # PR04-SPEC-01：真实双会话 Barrier(2) 并发 DELETED vs publish_verified_build 竞争（零死锁、不复活指针）
+            doc_del, _, _ = await _publish_full_pipeline(
+                session_factory,
+                tenant_id="t-ac08",
+                kb_id="kb-ac08",
+                submission_key="sub-ac08-del-v1",
+                title="并发删除竞争文档.md",
+                client_doc_id="doc-del-race",
+            )
+            async with session_factory() as db:
+                acc_del_v2 = await accept_submission(
+                    db,
+                    tenant_id="t-ac08",
+                    kb_id="kb-ac08",
+                    submission_key="sub-ac08-del-v2",
+                    request_digest="dig-ac08-del-v2",
+                    title="并发删除竞争文档-v2.md",
+                    mime_type="text/markdown",
+                    raw_sha256="c" * 64,
+                    raw_object_key="raw/del_v2.md",
+                    release_code="rel@1",
+                    doc_uid=doc_del,
+                    clock=lambda: BASE_CLOCK_TIME + timedelta(seconds=40),
+                )
+                assert acc_del_v2.data is not None
+                del_v2_run = acc_del_v2.data.run_uid
+                clm_del_v2 = await claim_run(
+                    db,
+                    tenant_id="t-ac08",
+                    kb_id="kb-ac08",
+                    run_uid=del_v2_run,
+                    worker_owner="w-del-v2",
+                    lease_ttl_seconds=120,
+                    clock=lambda: BASE_CLOCK_TIME + timedelta(seconds=41),
+                )
+                assert clm_del_v2.data is not None
+                del_v2_build = clm_del_v2.data.build_uid
+                ver_del_v2 = await verify_build_index(
+                    db,
+                    tenant_id="t-ac08",
+                    kb_id="kb-ac08",
+                    run_uid=del_v2_run,
+                    build_uid=del_v2_build,
+                    worker_owner="w-del-v2",
+                    expected_epoch=1,
+                    proof=IndexVerificationProof(build_uid=del_v2_build, generation=1, chunk_count=4, expected_chunk_count=4),
+                    clock=lambda: BASE_CLOCK_TIME + timedelta(seconds=42),
+                )
+                assert ver_del_v2.applied is True
+
+            del_barrier = asyncio.Barrier(2)
+
+            async def _race_delete() -> Any:
+                async with session_factory() as db_d:
+                    await del_barrier.wait()
+                    return await delete_or_abolish_document(
+                        db_d,
+                        tenant_id="t-ac08",
+                        kb_id="kb-ac08",
+                        doc_uid=doc_del,
+                        target_status=DocumentLifecycleStatus.DELETED,
+                        actor="admin-del",
+                        is_admin=True,
+                        reason="并发删除测试",
+                        trace_id="trace-del-race",
+                        clock=lambda: BASE_CLOCK_TIME + timedelta(seconds=45),
+                    )
+
+            async def _race_publish() -> Any:
+                async with session_factory() as db_p:
+                    await del_barrier.wait()
+                    return await publish_verified_build(
+                        db_p,
+                        tenant_id="t-ac08",
+                        kb_id="kb-ac08",
+                        run_uid=del_v2_run,
+                        build_uid=del_v2_build,
+                        worker_owner="w-del-v2",
+                        expected_epoch=1,
+                        clock=lambda: BASE_CLOCK_TIME + timedelta(seconds=45),
+                    )
+
+            del_res, pub_res = await asyncio.gather(_race_delete(), _race_publish())
+            assert del_res.applied is True
+
+            async with session_factory() as verify_db:
+                del_view = await get_run_and_document_view(verify_db, tenant_id="t-ac08", kb_id="kb-ac08", doc_uid=doc_del, generation=1)
+                assert del_view is not None
+                assert del_view["lifecycle_status"] == DocumentLifecycleStatus.DELETED.value
+                assert del_view["visible"] is False
+                assert del_view["active_build_uid"] is None
+                assert await verify_db.scalar(select(func.count(KbActivePointer.id)).where(KbActivePointer.doc_uid == doc_del)) == 0
+                del_build_row = (await verify_db.execute(select(KbDocBuild).where(KbDocBuild.build_uid == del_v2_build))).scalar_one()
+                if not pub_res.applied:
+                    assert del_build_row.build_status == BuildStatus.DISCARDED.value
+                else:
+                    assert del_build_row.build_status == BuildStatus.RETIRED.value
         finally:
             await engine.dispose()
 
