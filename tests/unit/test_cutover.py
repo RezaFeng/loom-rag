@@ -101,13 +101,13 @@ def cutover_errors(path: str, tree: ast.Module, stage: int = 0) -> list[str]:
             and isinstance(node, ast.Constant)
             and isinstance(node.value, str)
             and (
-                node.value in {"api-inline", "PYTEST_CURRENT_TEST"}
+                node.value in {"api-inline", "PYTEST_CURRENT_TEST", "KB_REHEARSAL_BYPASS", "BYPASS_FENCING", "SKIP_AUTH_FOR_REHEARSAL"}
                 or node.value.startswith("local-queued:")
                 or "directories.json" in node.value
                 or "credentials.json" in node.value
             )
         ):
-            errors.append(f"{path}:{node.lineno} 已退役的执行分支 {node.value}")
+            errors.append(f"{path}:{node.lineno} 已退役的执行分支或演练旁路 {node.value}")
         if (
             path == "app/services/health_service.py"
             and isinstance(node, ast.Call)
@@ -344,6 +344,8 @@ def test_no_retired_paths() -> None:
         ("app/schemas/mcp.py", 'TOOLS = [{"name": "kb_list_docs"}]'),
         ("app/services/mcp_service.py", 'if tool_name == "kb_list_docs": pass'),
         ("app/services/operations/service.py", "async def update_qos_policy(db=None, *, day_bulk_quota=1): pass"),
+        ("app/services/ingestion/transitions.py", 'if os.getenv("KB_REHEARSAL_BYPASS"): pass'),
+        ("app/services/publication/transitions.py", 'mode = "BYPASS_FENCING"'),
     ],
 )
 def test_reintroduced_paths_are_detected(path: str, source: str) -> None:

@@ -577,7 +577,7 @@ def test_compiler_default_param_merging_digest_determinism_and_all_yaml_files() 
     explicit_defaults = compile_pipeline(
         _single_text_pipeline(
             with_params={
-                "max_input_bytes": 52_428_800,
+                "max_input_bytes": 104_857_600,
                 "encoding_fallback": "gb18030",
             },
             timeout_ms=15_000,
@@ -590,7 +590,7 @@ def test_compiler_default_param_merging_digest_determinism_and_all_yaml_files() 
     )
     assert implicit_defaults.compiled_digest == explicit_defaults.compiled_digest
     assert implicit_defaults.nodes["decoded"].params == {
-        "max_input_bytes": 52_428_800,
+        "max_input_bytes": 104_857_600,
         "encoding_fallback": "gb18030",
     }
     assert implicit_defaults.nodes["decoded"].timeout_ms == 15_000
