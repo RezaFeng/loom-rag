@@ -1,0 +1,894 @@
+# -*- coding: utf-8 -*-
+# @Time    : 2026-12-27 01:45:00
+# @Author  : yangyuexiong
+# @File    : test_pr10_format_matrix.py
+"""PR10 复杂文档格式矩阵、视觉降级与预算、跨页续表/13行合并、双轨 Parquet/DuckDB 与安全预算单元测试（PR10-AC01..AC09）。"""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import zipfile
+from pathlib import Path
+from typing import Any
+
+import docx
+import duckdb
+import openpyxl
+import pikepdf
+import pptx
+import pytest
+from PIL import Image
+
+from app.components.builtin import ensure_builtin_operators_registered
+from app.components.parsing import build_ingest_handlers
+from app.core.custom_exception import CustomException
+from app.core.enums import BBoxPrecision, ContentLayer, VisionProviderKind
+from app.documents.chunker import chunk_unified_dom
+from app.documents.decoders import (
+    DecodedBlock,
+    DecodedDocument,
+    DecodedPage,
+    DocumentFormat,
+    decode_csv,
+    decode_document,
+    decode_html,
+    decode_ofd,
+    decode_text_or_markdown,
+    validate_zip_archive_bounded,
+)
+from app.documents.precheck import precheck_upload, precheck_upload_file
+from app.documents.table_span import compile_logical_table, partition_table_rows_safecut
+from app.documents.table_store import (
+    MAX_IN_FILTER_VALUES,
+    MAX_QUERY_AGGREGATIONS,
+    MAX_QUERY_FILTERS,
+    MAX_QUERY_GROUP_BY,
+    PARQUET_MAGIC,
+    build_structured_table_from_rows,
+    create_locked_duckdb_sandbox,
+    deserialize_parquet_arrow_table,
+    execute_arrow_table_query,
+    execute_table_query,
+    extract_structured_tables,
+    serialize_columnar_table,
+    validate_readonly_duckdb_sql,
+)
+from app.documents.window_runner import VisionResolvedPage, WindowBudgetConfig, WindowedPassRunner
+from app.integrations.vision_spi import (
+    MinerUProvider,
+    PaddleOCRProvider,
+    QwenVlmFallbackProvider,
+    VisionProviderError,
+    VisionProviderRegistry,
+    VisionRoutingState,
+)
+from app.pipelines.compiler import compile_pipeline
+from app.pipelines.contracts import SourceRef
+from app.pipelines.executor import execute_pipeline
+from app.pipelines.templates import DEFAULT_PDF_INGEST_PIPELINE
+
+# ---------------------------------------------------------------------------
+# 真实多格式样本构造器（零伪造内容）
+# ---------------------------------------------------------------------------
+
+
+def _make_png_bytes(width: int = 32, height: int = 24, color: tuple[int, int, int] = (240, 240, 240)) -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", (width, height), color).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _make_jpeg_bytes(width: int = 32, height: int = 24) -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", (width, height), (200, 210, 220)).save(buf, format="JPEG")
+    return buf.getvalue()
+
+
+def _make_tiff_bytes(page_count: int = 3) -> bytes:
+    frames = [Image.new("RGB", (32, 24), (20 * idx, 100, 180)) for idx in range(1, page_count + 1)]
+    buf = io.BytesIO()
+    if len(frames) == 1:
+        frames[0].save(buf, format="TIFF")
+    else:
+        frames[0].save(buf, format="TIFF", save_all=True, append_images=frames[1:])
+    return buf.getvalue()
+
+
+def _make_pdf_bytes(page_texts: list[str | None], *, encrypt_password: str | None = None) -> bytes:
+    """用 pikepdf 生成真实多页 PDF（None 表示纯扫描空白页，字符串表示数字文本页）。"""
+    pdf = pikepdf.new()
+    for text in page_texts:
+        page = pdf.add_blank_page(page_size=(595, 842))
+        if text is not None:
+            font = pikepdf.Dictionary(Type=pikepdf.Name("/Font"), Subtype=pikepdf.Name("/Type1"), BaseFont=pikepdf.Name("/Helvetica"))
+            page.Resources = pikepdf.Dictionary(Font=pikepdf.Dictionary(F1=pdf.make_indirect(font)))
+            safe = text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+            stream = f"BT /F1 12 Tf 72 720 Td ({safe}) Tj ET".encode("latin-1", errors="ignore")
+            page.Contents = pdf.make_stream(stream)
+    buf = io.BytesIO()
+    if encrypt_password:
+        pdf.save(buf, encryption=pikepdf.Encryption(owner=encrypt_password, user=encrypt_password, R=4))
+    else:
+        pdf.save(buf)
+    return buf.getvalue()
+
+
+def _make_docx_bytes() -> bytes:
+    document = docx.Document()
+    document.add_heading("1 核心设备运维总则", level=1)
+    document.add_paragraph("本规程适用于 220kV 核心装置运行维护与故障处置。")
+    tbl = document.add_table(rows=3, cols=3)
+    headers = ["设备编号", "额定电压", "状态"]
+    rows = [["TX-001", "220kV", "运行"], ["TX-002", "110kV", "备用"]]
+    for c_idx, h in enumerate(headers):
+        tbl.rows[0].cells[c_idx].text = h
+    for r_idx, row in enumerate(rows, start=1):
+        for c_idx, val in enumerate(row):
+            tbl.rows[r_idx].cells[c_idx].text = val
+    buf = io.BytesIO()
+    document.save(buf)
+    return buf.getvalue()
+
+
+def _make_xlsx_bytes() -> bytes:
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    assert ws is not None
+    ws.title = "设备台账"
+    ws.append(["设备编号", "额定容量", "损耗"])
+    ws.append(["TX-101", "180MVA", "12.5kW"])
+    ws.append(["TX-102", "240MVA", "15.2kW"])
+    ws2 = wb.create_sheet("试验记录")
+    ws2.append(["项目", "测试值"])
+    ws2.append(["绝缘电阻", "5000MΩ"])
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def _make_pptx_bytes() -> bytes:
+    prs = pptx.Presentation()
+    slide_layout = prs.slide_layouts[1]
+    slide1 = prs.slides.add_slide(slide_layout)
+    slide1.shapes.title.text = "季度安全通报"
+    slide1.placeholders[1].text = "第一页核心结论：生产系统零故障。"
+    slide1.notes_slide.notes_text_frame.text = "演讲者备注：强调操作票核验。"
+    slide2 = prs.slides.add_slide(slide_layout)
+    slide2.shapes.title.text = "整改计划"
+    slide2.placeholders[1].text = "第二页整改项：完善参数定值复核。"
+    buf = io.BytesIO()
+    prs.save(buf)
+    return buf.getvalue()
+
+
+def _make_ofd_with_signature_bytes() -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(
+            "OFD.xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<ofd:OFD xmlns:ofd="http://www.ofdspec.org/2016" Version="1.1">'
+            "<ofd:DocBody><ofd:DocRoot>Doc_0/Document.xml</ofd:DocRoot>"
+            "<ofd:Signatures>Doc_0/Signs/Signatures.xml</ofd:Signatures>"
+            "</ofd:DocBody></ofd:OFD>",
+        )
+        zf.writestr(
+            "Doc_0/Document.xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<ofd:Document xmlns:ofd="http://www.ofdspec.org/2016">'
+            '<ofd:Pages><ofd:Page ID="1" BaseLoc="Pages/Page_0/Content.xml"/>'
+            '<ofd:Page ID="2" BaseLoc="Pages/Page_1/Content.xml"/></ofd:Pages>'
+            "</ofd:Document>",
+        )
+        zf.writestr(
+            "Doc_0/Pages/Page_0/Content.xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<ofd:Page xmlns:ofd="http://www.ofdspec.org/2016">'
+            "<ofd:Content><ofd:Layer><ofd:TextObject>"
+            "<ofd:TextCode>红头文件：关于加强安全生产管理的通知</ofd:TextCode>"
+            "</ofd:TextObject></ofd:Layer></ofd:Content></ofd:Page>",
+        )
+        zf.writestr(
+            "Doc_0/Pages/Page_1/Content.xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<ofd:Page xmlns:ofd="http://www.ofdspec.org/2016">'
+            "<ofd:Content><ofd:Layer><ofd:TextObject>"
+            "<ofd:TextCode>第二页正文：严格执行两票三制。</ofd:TextCode>"
+            "</ofd:TextObject></ofd:Layer></ofd:Content></ofd:Page>",
+        )
+        zf.writestr(
+            "Doc_0/Signs/Signatures.xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<ofd:Signatures xmlns:ofd="http://www.ofdspec.org/2016">'
+            '<ofd:Signature ID="s001" Type="Seal" BaseLoc="Sign_0/Signature.xml"/>'
+            "</ofd:Signatures>",
+        )
+        zf.writestr(
+            "Doc_0/Signs/Sign_0/Signature.xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<ofd:Signature xmlns:ofd="http://www.ofdspec.org/2016">'
+            "<ofd:SignedInfo>"
+            '<ofd:Provider ProviderName="NationalGridCA" Version="2.3.1" Company="StateGrid"/>'
+            "<ofd:SignatureMethod>1.2.156.10197.1.501</ofd:SignatureMethod>"
+            "<ofd:SignatureDateTime>2026-12-27T01:00:00Z</ofd:SignatureDateTime>"
+            "<ofd:Seal><ofd:BaseLoc>Seal.esl</ofd:BaseLoc></ofd:Seal>"
+            '<ofd:StampAnnot ID="st1" PageRef="1" Boundary="120 200 42 42"/>'
+            "</ofd:SignedInfo>"
+            "<ofd:SignedValue>Doc_0/Signs/Sign_0/SignedValue.dat</ofd:SignedValue>"
+            "</ofd:Signature>",
+        )
+    return buf.getvalue()
+
+
+# ---------------------------------------------------------------------------
+# PR10-AC01: 扫描/混合 PDF + PNG/JPEG/单多页 TIFF + 视觉组合 + 精度防伪造
+# ---------------------------------------------------------------------------
+
+
+def test_pr10_ac01_vision_spi_combinations_and_no_fake_cell_bboxes() -> None:
+    """PR10-AC01: 验证双接/单接/VLM 兜底组合、数字页直提零视觉调用及低精度绝不伪造单元格坐标。"""
+
+    async def _run() -> None:
+        calls: list[tuple[str, int]] = []
+
+        def _paddle_transport(payload: dict[str, Any]) -> dict[str, Any]:
+            page_no = int(payload.get("page_no", 1))
+            calls.append(("paddleocr", page_no))
+            return {
+                "text": f"PaddleOCR 第{page_no}页正文",
+                "bbox_precision": "EXACT_ELEMENT",
+                "confidence": 0.96,
+            }
+
+        def _mineru_transport(payload: dict[str, Any]) -> dict[str, Any]:
+            page_no = int(payload.get("page_no", 1))
+            calls.append(("mineru", page_no))
+            return {
+                "text": f"MinerU 第{page_no}页版面正文",
+                "bbox_precision": "REGION_BAND",
+                "confidence": 0.94,
+            }
+
+        def _vlm_transport(payload: dict[str, Any]) -> dict[str, Any]:
+            page_no = int(payload.get("page_no", 1))
+            calls.append(("qwen_vlm", page_no))
+            # 刻意模拟上游 VLM 越权宣称 EXACT_ELEMENT 并携带伪造 cell_bboxes，验证防幻觉铁笼强制降级剥离
+            return {
+                "text": f"QwenVLM 第{page_no}页兜底识别",
+                "bbox_precision": "EXACT_ELEMENT",
+                "confidence": 0.88,
+                "tables": [
+                    {
+                        "title": "扫描表",
+                        "headers": ["列A", "列B"],
+                        "rows": [["甲", "100"]],
+                        "cell_bboxes": [[10, 10, 50, 50]],
+                    },
+                ],
+            }
+
+        # 1. 双接（PaddleOCR + MinerU）+ 混合 PDF：第 1 页数字直提（0 视觉调用），第 2 页扫描走 PaddleOCR
+        mixed_pdf = _make_pdf_bytes(["Digital page 1 native content for direct extraction.", None])
+        dual_registry = VisionProviderRegistry(
+            providers=[
+                PaddleOCRProvider(transport=_paddle_transport),
+                MinerUProvider(transport=_mineru_transport),
+            ],
+        )
+        assert dual_registry.state == VisionRoutingState.SINGLE_OCR  # 无 VLM 时的双 OCR 注册
+        ensure_builtin_operators_registered()
+        compiled = compile_pipeline(DEFAULT_PDF_INGEST_PIPELINE)
+        handlers = build_ingest_handlers(
+            doc_title="mixed.pdf",
+            tenant_id="t1",
+            kb_id="kb1",
+            doc_uid="doc-ac01-mixed",
+            doc_version=1,
+            build_uid="b1",
+            vision_registry=dual_registry,
+        )
+        source = SourceRef(
+            filename="mixed.pdf",
+            mime_type="application/pdf",
+            sha256="a" * 64,
+            size_bytes=len(mixed_pdf),
+            raw_bytes=mixed_pdf,
+            object_key="raw/mixed.pdf",
+        )
+        bundle, _ = await execute_pipeline(compiled=compiled, initial_input=source, handlers=handlers, context={})
+        dom = bundle["dom"]
+        assert calls == [("paddleocr", 2)], f"数字页第 1 页不得触发视觉调用，实际调用={calls}"
+        probes_by_page = {p.page_no: p for p in dom.page_probes}
+        assert probes_by_page[1].vision_provider == "native"
+        assert probes_by_page[2].vision_provider == "paddleocr"
+        assert probes_by_page[2].bbox_precision == BBoxPrecision.EXACT_ELEMENT.value
+
+        # 2. VLM 兜底 + 多页 TIFF（3 页）+ PNG + JPEG：保留页序/提供方/精度，且绝不伪造单元格坐标
+        calls.clear()
+        vlm_registry = VisionProviderRegistry(providers=[QwenVlmFallbackProvider(transport=_vlm_transport)])
+        for fname, raw_img, mime, expected_pages in (
+            ("single.png", _make_png_bytes(), "image/png", 1),
+            ("photo.jpg", _make_jpeg_bytes(), "image/jpeg", 1),
+            ("one.tif", _make_tiff_bytes(1), "image/tiff", 1),
+            ("multi.tif", _make_tiff_bytes(3), "image/tiff", 3),
+        ):
+            decoded = decode_document(fname, raw_img, mime_type=mime)
+            assert decoded.page_count == expected_pages
+            assert [p.page_no for p in decoded.pages] == list(range(1, expected_pages + 1))
+
+        # 对 3 页 TIFF 执行 VLM 兜底解析，校验防幻觉铁笼
+        tiff_3p = _make_tiff_bytes(3)
+        for pno in (1, 2, 3):
+            res = await vlm_registry.parse_page_with_fallback(tiff_3p, page_no=pno, mime_type="image/tiff", use_cache=False)
+            assert res.provider_kind == VisionProviderKind.QWEN_VLM
+            assert res.bbox_precision == BBoxPrecision.PAGE_ANCHOR
+            for tbl in res.tables:
+                assert "cell_bboxes" not in tbl
+
+        # 3. 单接 MinerU（复杂版面）返回 REGION_BAND
+        calls.clear()
+        mineru_only = VisionProviderRegistry(providers=[MinerUProvider(transport=_mineru_transport)])
+        m_res = await mineru_only.parse_page_with_fallback(_make_png_bytes(), page_no=1, mime_type="image/png", use_cache=False)
+        assert m_res.provider_kind == VisionProviderKind.MINERU
+        assert m_res.bbox_precision == BBoxPrecision.REGION_BAND
+
+    asyncio.run(_run())
+
+
+# ---------------------------------------------------------------------------
+# PR10-AC02: Office 现代/传统格式工具版本出处与 OFD 签章追溯
+# ---------------------------------------------------------------------------
+
+
+def test_pr10_ac02_office_formats_ofd_signatures_and_honest_failure() -> None:
+    """PR10-AC02: 验证 DOCX/XLSX/PPTX/OFD 真实解码、工具版本出处、签章元数据及损坏旧格式诚实报错。"""
+    d_docx = decode_document("spec.docx", _make_docx_bytes())
+    assert d_docx.doc_format == DocumentFormat.DOCX
+    assert "220kV 核心装置" in d_docx.full_text
+    assert d_docx.decoder_tool
+    assert d_docx.decoder_version
+
+    d_xlsx = decode_document("ledger.xlsx", _make_xlsx_bytes())
+    assert d_xlsx.doc_format == DocumentFormat.XLSX
+    assert d_xlsx.page_count == 2
+    assert "设备台账" in d_xlsx.pages[0].raw_text
+    assert "试验记录" in d_xlsx.pages[1].raw_text
+    assert d_xlsx.decoder_tool
+    assert d_xlsx.decoder_version
+
+    d_pptx = decode_document("brief.pptx", _make_pptx_bytes())
+    assert d_pptx.doc_format == DocumentFormat.PPTX
+    assert d_pptx.page_count == 2
+    assert "季度安全通报" in d_pptx.pages[0].raw_text
+    assert any("演讲者备注" in b.text for b in d_pptx.pages[0].notes_blocks)
+    assert "整改计划" in d_pptx.pages[1].raw_text
+
+    d_ofd = decode_ofd(_make_ofd_with_signature_bytes())
+    assert d_ofd.doc_format == DocumentFormat.OFD
+    assert d_ofd.page_count == 2
+    assert d_ofd.has_signatures is True
+    assert len(d_ofd.signature_metadata) == 1
+    sig = d_ofd.signature_metadata[0]
+    assert sig["signature_id"] == "s001"
+    assert sig["provider_name"] == "NationalGridCA"
+    assert sig["provider_version"] == "2.3.1"
+    assert sig["seal_page_ref"] == "1"
+    assert sig["seal_boundary"] == "120 200 42 42"
+
+    # 损坏的传统 .doc / .xls / .ppt 必须显式报错（绝不编造内容）
+    corrupt_ole2 = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\x00" * 128
+    for legacy_name in ("broken.doc", "broken.xls", "broken.ppt"):
+        with pytest.raises((ValueError, CustomException)):
+            decode_document(legacy_name, corrupt_ole2)
+
+
+# ---------------------------------------------------------------------------
+# PR10-AC03: HTML / CSV / TXT / Markdown 编码与普通字符 ^ 原样保留
+# ---------------------------------------------------------------------------
+
+
+def test_pr10_ac03_html_csv_txt_md_encoding_and_literal_caret_preserved() -> None:
+    """PR10-AC03: 验证 UTF-8/GB18030 解码、标题与列对应，以及普通字符 ^（含独立单元格 ^）原样保留。"""
+    # 1. HTML（GB18030 编码 + 独立单元格 ^ + 真实 rowspan）
+    html_src = (
+        "<html><body><h1>运算符号说明</h1>"
+        "<table><tr><th>类别</th><th>符号</th><th>含义</th></tr>"
+        "<tr><td rowspan='2'>位运算</td><td>^</td><td>按位异或 XOR (2^10=1024)</td></tr>"
+        "<tr><td>&amp;</td><td>按位与 AND</td></tr>"
+        "</table></body></html>"
+    )
+    d_html = decode_html(html_src.encode("gb18030"))
+    assert "运算符号说明" in d_html.full_text
+    source_html = SourceRef("ops.html", "text/html", "b" * 64, len(html_src), html_src.encode("gb18030"), "raw/ops.html")
+    dom_html, _ = WindowedPassRunner().run_sync(d_html, source=source_html, doc_title="ops.html")
+    chunks_html = chunk_unified_dom(dom_html, tenant_id="t1", kb_id="kb1", doc_uid="d-html", doc_version=1, build_uid="b1")
+    combined_html = "\n".join(c.raw_text for c in chunks_html)
+    assert "| 位运算 | ^ | 按位异或 XOR (2^10=1024) |" in combined_html
+    assert "| 位运算 | & | 按位与 AND |" in combined_html
+
+    # 2. CSV（GB18030 编码 + 独立单元格 ^）
+    csv_src = "运算符,符号,示例\n异或,^,a^b\n乘方,^,2^8\n"
+    d_csv = decode_csv(csv_src.encode("gb18030"))
+    source_csv = SourceRef("ops.csv", "text/csv", "c" * 64, len(csv_src), csv_src.encode("gb18030"), "raw/ops.csv")
+    dom_csv, _ = WindowedPassRunner().run_sync(d_csv, source=source_csv, doc_title="ops.csv")
+    chunks_csv = chunk_unified_dom(dom_csv, tenant_id="t1", kb_id="kb1", doc_uid="d-csv", doc_version=1, build_uid="b1")
+    combined_csv = "\n".join(c.raw_text for c in chunks_csv)
+    assert "| 异或 | ^ | a^b |" in combined_csv
+    assert "| 乘方 | ^ | 2^8 |" in combined_csv
+
+    # 3. Markdown（独立单元格 ^ 与行内 ^）
+    md_src = "# 正则与位运算\n\n锚点符号 `^` 表示行首。\n\n| 名称 | 字符 | 说明 |\n| --- | --- | --- |\n| 异或 | ^ | 按位异或 |\n| 脱字号 | ^ | 匹配行首 |\n"
+    d_md = decode_text_or_markdown(md_src.encode("utf-8"), DocumentFormat.MARKDOWN)
+    source_md = SourceRef("ops.md", "text/markdown", "d" * 64, len(md_src), md_src.encode("utf-8"), "raw/ops.md")
+    dom_md, _ = WindowedPassRunner().run_sync(d_md, source=source_md, doc_title="ops.md")
+    chunks_md = chunk_unified_dom(dom_md, tenant_id="t1", kb_id="kb1", doc_uid="d-md", doc_version=1, build_uid="b1")
+    combined_md = "\n".join(c.raw_text for c in chunks_md)
+    assert "| 异或 | ^ | 按位异或 |" in combined_md
+    assert "| 脱字号 | ^ | 匹配行首 |" in combined_md
+
+    # 4. TXT（GB18030 + ^）
+    txt_src = "纯文本测试：表达式 x^2 + y^2 = r^2，独立符号 ^ 保持原样。"
+    d_txt = decode_text_or_markdown(txt_src.encode("gb18030"), DocumentFormat.TEXT)
+    assert "x^2 + y^2 = r^2" in d_txt.full_text
+    assert "独立符号 ^ 保持原样" in d_txt.full_text
+
+
+# ---------------------------------------------------------------------------
+# PR10-AC04: 无视觉 422、零预算零调用、窗口中断严格拦截 vs allow_partial 降级
+# ---------------------------------------------------------------------------
+
+
+def test_pr10_ac04_vision_budget_zero_and_mid_window_outage_strict_vs_partial() -> None:
+    """PR10-AC04: 验证纯扫描 422、视觉预算=0 保证零调用、中断严格阻断与 allow_partial 显式缺页告警。"""
+    # 1. 纯扫描 PDF 无视觉 -> 同步预检 422/42201
+    pure_scan_pdf = _make_pdf_bytes([None, None])
+    with pytest.raises(CustomException) as exc_pure:
+        precheck_upload(pure_scan_pdf, "application/pdf", 10 * 1024 * 1024, vision_providers=[], filename="scan.pdf")
+    assert exc_pure.value.status_code == 422
+    assert exc_pure.value.custom_code == 42201
+
+    async def _run() -> None:
+        mixed_pdf = _make_pdf_bytes(
+            [
+                "Digital page 1 valid regulatory content.",
+                None,  # 第 2 页扫描页
+                "Digital page 3 valid appendix content.",
+                None,  # 第 4 页扫描页
+            ],
+        )
+        source = SourceRef("mixed4.pdf", "application/pdf", "e" * 64, len(mixed_pdf), mixed_pdf, "raw/mixed4.pdf")
+        ensure_builtin_operators_registered()
+        compiled = compile_pipeline(DEFAULT_PDF_INGEST_PIPELINE)
+
+        # 2. 视觉预算 = 0 -> 保证 0 次视觉提供方调用！
+        invoke_count = 0
+
+        async def _counting_resolver(page_no: int, _b: bytes, _m: str) -> VisionResolvedPage:
+            nonlocal invoke_count
+            invoke_count += 1
+            return VisionResolvedPage(page_no=page_no, text=f"OCR {page_no}")
+
+        # 2a. 严格模式（allow_partial=False）阻断发布
+        strict_handlers = build_ingest_handlers(
+            doc_title="mixed4.pdf",
+            tenant_id="t1",
+            kb_id="kb1",
+            doc_uid="d-budget0-strict",
+            doc_version=1,
+            build_uid="b1",
+            vision_policy="strict",
+            vision_resolver=_counting_resolver,
+        )
+        with pytest.raises(CustomException) as exc_strict_zero:
+            await execute_pipeline(
+                compiled=compiled,
+                initial_input=source,
+                handlers=strict_handlers,
+                context={"vision_policy": "strict", "max_vision_pages": 0},
+            )
+        assert exc_strict_zero.value.status_code == 422
+        assert exc_strict_zero.value.custom_code == 42205
+        assert invoke_count == 0, "视觉预算为 0 时必须保证 0 次提供方调用"
+
+        # 2b. allow_partial=True 放行数字页并标出缺页告警，且仍保证 0 次调用
+        partial_handlers = build_ingest_handlers(
+            doc_title="mixed4.pdf",
+            tenant_id="t1",
+            kb_id="kb1",
+            doc_uid="d-budget0-partial",
+            doc_version=1,
+            build_uid="b2",
+            vision_policy="allow_partial",
+            vision_resolver=_counting_resolver,
+        )
+        bundle_p, _ = await execute_pipeline(
+            compiled=compiled,
+            initial_input=source,
+            handlers=partial_handlers,
+            context={"vision_policy": "allow_partial", "max_vision_pages": 0},
+        )
+        assert invoke_count == 0
+        dom_p = bundle_p["dom"]
+        assert any(w.get("code") == "PARTIAL_VISION_SKIPPED" and w.get("reason") == "vision_budget_exhausted" for w in dom_p.warnings)
+        assert any(w.get("code") == "VISION_SKIP_PAGE" and w.get("page_no") == 2 for w in dom_p.warnings)
+        assert any(w.get("code") == "VISION_SKIP_PAGE" and w.get("page_no") == 4 for w in dom_p.warnings)
+
+        # 3. 窗口中途视觉服务中断（第 2 页成功，第 4 页抛 VisionProviderError）
+        async def _flaky_resolver(page_no: int, _b: bytes, _m: str) -> VisionResolvedPage:
+            if page_no == 4:
+                raise VisionProviderError("vision backend 503 outage mid-window")
+            return VisionResolvedPage(
+                page_no=page_no,
+                text=f"第{page_no}页视觉成功识别内容",
+                bbox_precision=BBoxPrecision.EXACT_ELEMENT,
+                provider_kind="paddleocr",
+            )
+
+        # 3a. 严格模式阻断缺页发布
+        outage_strict_handlers = build_ingest_handlers(
+            doc_title="mixed4.pdf",
+            tenant_id="t1",
+            kb_id="kb1",
+            doc_uid="d-outage-strict",
+            doc_version=1,
+            build_uid="b3",
+            vision_policy="strict",
+            vision_resolver=_flaky_resolver,
+        )
+        with pytest.raises(CustomException) as exc_outage:
+            await execute_pipeline(
+                compiled=compiled,
+                initial_input=source,
+                handlers=outage_strict_handlers,
+                context={"vision_policy": "strict"},
+            )
+        assert exc_outage.value.status_code == 502
+        assert exc_outage.value.custom_code == 50201
+
+        # 3b. allow_partial 放行第 1/2/3 页并明确标出第 4 页中断缺页
+        outage_partial_handlers = build_ingest_handlers(
+            doc_title="mixed4.pdf",
+            tenant_id="t1",
+            kb_id="kb1",
+            doc_uid="d-outage-partial",
+            doc_version=1,
+            build_uid="b4",
+            vision_policy="allow_partial",
+            vision_resolver=_flaky_resolver,
+        )
+        bundle_op, _ = await execute_pipeline(
+            compiled=compiled,
+            initial_input=source,
+            handlers=outage_partial_handlers,
+            context={"vision_policy": "allow_partial"},
+        )
+        dom_op = bundle_op["dom"]
+        assert any(w.get("code") == "VISION_OUTAGE_PAGE_SKIPPED" and w.get("page_no") == 4 for w in dom_op.warnings)
+        assert any(w.get("code") == "VISION_SKIP_PAGE" and w.get("page_no") == 4 for w in dom_op.warnings)
+        joined_chunks = "\n".join(c.raw_text for c in bundle_op["chunks"])
+        assert "第2页视觉成功识别内容" in joined_chunks
+        assert "Digital page 3 valid appendix content." in joined_chunks
+
+    asyncio.run(_run())
+
+
+# ---------------------------------------------------------------------------
+# PR10-AC05: 第 32->33 页跨窗口续表 + 13 行 rowspan 合并组无重行漏行
+# ---------------------------------------------------------------------------
+
+
+def test_pr10_ac05_cross_window_32_33_continuation_and_13_row_rowspan_safecut() -> None:
+    """PR10-AC05: 验证 32->33 页跨窗续表与 13 行 rowspan 合并组保留表头、合并范围、顺序与原页坐标，零重行漏行。"""
+    pages: list[DecodedPage] = []
+    for pno in range(1, 32):
+        txt = f"第 {pno} 页正文：系统运行规范第 {pno} 条。"
+        pages.append(
+            DecodedPage(
+                page_no=pno,
+                blocks=[DecodedBlock(kind="paragraph", text=txt, layer=ContentLayer.BODY)],
+                raw_text=txt,
+                visible_char_count=len(txt),
+            ),
+        )
+
+    # 第 32 页（窗口 0 末页）：表头 + 13 行 rowspan 合并组的前 7 行（row 1..7）
+    p32_rows = [["保护分组", "定值项", "整定值"]]
+    p32_vmerge: list[list[int]] = []
+    for idx in range(1, 8):
+        if idx == 1:
+            p32_rows.append(["差动保护组A", f"定值项-{idx:02d}", f"{idx * 10}ms"])
+        else:
+            p32_rows.append(["^", f"定值项-{idx:02d}", f"{idx * 10}ms"])
+            p32_vmerge.append([idx, 0])
+
+    pages.append(
+        DecodedPage(
+            page_no=32,
+            blocks=[
+                DecodedBlock(kind="heading", title="附表A 继保定值跨页明细", text="附表A 继保定值跨页明细", level=2),
+                DecodedBlock(
+                    kind="table",
+                    title="附表A 继保定值跨页明细",
+                    text="\n".join(" | ".join(r) for r in p32_rows),
+                    table_rows=p32_rows,
+                    table_span_meta={"vmerge_coords": p32_vmerge, "explicit_vmerge_only": True},
+                ),
+            ],
+            raw_text="附表A 继保定值跨页明细",
+            visible_char_count=30,
+        ),
+    )
+
+    # 第 33 页（窗口 1 首页）：重复表头 + 13 行 rowspan 合并组的后 6 行（row 8..13）+ 独立分组第 14 行
+    p33_rows = [["保护分组", "定值项", "整定值"]]
+    p33_vmerge: list[list[int]] = []
+    for offset, idx in enumerate(range(8, 14), start=1):
+        p33_rows.append(["^", f"定值项-{idx:02d}", f"{idx * 10}ms"])
+        p33_vmerge.append([offset, 0])
+    p33_rows.append(["后备保护组B", "定值项-14", "140ms"])
+
+    pages.append(
+        DecodedPage(
+            page_no=33,
+            blocks=[
+                DecodedBlock(
+                    kind="table",
+                    title="续表 附表A 继保定值跨页明细",
+                    text="\n".join(" | ".join(r) for r in p33_rows),
+                    table_rows=p33_rows,
+                    table_span_meta={"vmerge_coords": p33_vmerge, "explicit_vmerge_only": True},
+                ),
+            ],
+            raw_text="续表 附表A 继保定值跨页明细",
+            visible_char_count=30,
+        ),
+    )
+
+    decoded = DecodedDocument(doc_format=DocumentFormat.PDF, pages=pages, full_text="", page_count=len(pages))
+    source = SourceRef("cross33.pdf", "application/pdf", "f" * 64, 1024, b"%PDF-1.4", "raw/cross33.pdf")
+    runner = WindowedPassRunner(budget=WindowBudgetConfig(max_window_pages=32))
+    dom, checkpoints = runner.run_sync(decoded, source=source, doc_title="cross33.pdf")
+
+    assert len(checkpoints) == 2
+    assert checkpoints[0]["page_end"] == 32
+    assert checkpoints[1]["page_start"] == 33
+
+    # 查找缝合后的唯一表格节点
+    tables: list[Any] = []
+
+    def _collect_tables(nodes: list[Any]) -> None:
+        for n in nodes:
+            if n.kind == "table":
+                tables.append(n)
+            _collect_tables(n.children)
+
+    _collect_tables(dom.root_nodes)
+    assert len(tables) == 1, "第 32、33 页续表应缝合为唯一表格节点"
+    tbl_node = tables[0]
+    # 1 行表头 + 14 行数据（零重行、零漏行）
+    assert len(tbl_node.table_rows) == 15
+    assert tbl_node.table_rows[0] == ["保护分组", "定值项", "整定值"]
+    assert tbl_node.table_span_meta is not None
+    assert tbl_node.table_span_meta["page_nos"] == [32, 33]
+    assert len(tbl_node.table_span_meta["row_pages"]) == 15
+    assert tbl_node.table_span_meta["row_pages"][1]["page_no"] == 32
+    assert tbl_node.table_span_meta["row_pages"][8]["page_no"] == 33
+
+    # 编译逻辑网格并验证 13 行 rowspan 合并组完整性与 safeCut 切块无丢行
+    vmerge_set = {(int(r), int(c)) for r, c in tbl_node.table_span_meta["vmerge_coords"]}
+    grid = compile_logical_table(tbl_node.table_rows, vmerge_coords=vmerge_set)
+    assert grid is not None
+    assert len(grid.logical_rows) == 14
+    assert len(grid.rowspan_groups) == 2
+    assert (grid.rowspan_groups[0].start_row, grid.rowspan_groups[0].end_row) == (0, 13)
+    assert all(grid.logical_rows[i][0] == "差动保护组A" for i in range(13))
+    assert grid.logical_rows[13][0] == "后备保护组B"
+
+    batches = partition_table_rows_safecut(grid, max_rows_per_chunk=12)
+    flattened_items = [row[1] for batch in batches for row in batch]
+    assert flattened_items == [f"定值项-{i:02d}" for i in range(1, 15)]
+
+    # 验证切块 prov_boxes 保留跨页出处 [32, 33]
+    chunks = chunk_unified_dom(dom, tenant_id="t1", kb_id="kb1", doc_uid="d-cross33", doc_version=1, build_uid="b1", max_table_rows_per_chunk=12)
+    tbl_chunks = [c for c in chunks if "定值项-" in c.raw_text]
+    assert len(tbl_chunks) == 3
+    all_prov_pages = {box["page_no"] for c in tbl_chunks for box in c.prov_boxes}
+    assert {32, 33} <= all_prov_pages
+
+
+# ---------------------------------------------------------------------------
+# PR10-AC06 & PR10-AC07: 双轨 19/20/异构表分流 + 单位列 + DuckDB 只读与预算门禁
+# ---------------------------------------------------------------------------
+
+
+def test_pr10_ac06_and_ac07_dual_track_tables_and_duckdb_sandbox_budgets() -> None:
+    """PR10-AC06/AC07: 19 行规则表与异构表留检索轨，20 行规则表导 Parquet 含单位，DuckDB 锁定只读与预算校验。"""
+    # 1. 19 行规则表 -> 不导出 Parquet（返回 None）
+    rows_19 = [["设备", "电压", "延迟"]] + [[f"D-{i:02d}", f"{110 + i}kV", f"{10.5 + i}ms"] for i in range(19)]
+    assert build_structured_table_from_rows(rows_19) is None
+
+    # 2. 22 行异构表（含跨 3 列分组条带 + 行宽参差）-> 不导出 Parquet（返回 None）
+    rows_hetero = [["设备", "电压", "延迟", "备注"]]
+    for i in range(22):
+        if i in {0, 11}:
+            rows_hetero.append(["第一分段参数", "第一分段参数", "第一分段参数", "第一分段参数"])
+        else:
+            rows_hetero.append([f"H-{i:02d}", f"{220}kV", f"{5.0 + i}ms", "正常"])
+    assert build_structured_table_from_rows(rows_hetero) is None
+
+    rows_ragged = [["设备", "电压", "延迟"]] + [[f"R-{i:02d}", "220kV"] if i == 5 else [f"R-{i:02d}", "220kV", f"{i}ms"] for i in range(20)]
+    assert build_structured_table_from_rows(rows_ragged) is None
+
+    # 3. 20 行规则表 -> 导出 Parquet，保留数值可算列与原列/量纲
+    rows_20 = [["设备", "电压", "延迟", "费用"]] + [[f"DEV-{i:02d}", f"{110 + (i % 3) * 110}kV", f"{12.5 + i}ms", f"￥{1000 + i * 50}.00"] for i in range(20)]
+    extracted = build_structured_table_from_rows(rows_20, table_title="规则台账20行")
+    assert extracted is not None
+    assert extracted.row_count == 20
+    assert extracted.schema_json["unit_map"]["电压"] == "kV"
+    assert extracted.schema_json["unit_map"]["延迟"] == "ms"
+    assert extracted.schema_json["unit_map"]["费用"] == "￥"
+
+    payload = extracted.to_columnar_payload(table_uid="tbl-20")
+    blob = serialize_columnar_table(payload)
+    assert blob[:4] == PARQUET_MAGIC
+
+    arrow_tbl, meta = deserialize_parquet_arrow_table(blob)
+    res = execute_arrow_table_query(
+        arrow_tbl,
+        meta,
+        {
+            "filters": [{"column": "电压", "op": "gte", "value": "220kV"}],
+            "order_by": "-延迟",
+            "limit": 5,
+        },
+    )
+    assert res["returned_rows"] == 5
+    assert res["column_units"]["电压"] == "kV"
+    assert res["column_units"]["延迟"] == "ms"
+    assert res["raw_rows"][0]["电压"].endswith("kV")
+    assert res["summary_stats"]["columns"]["延迟"]["unit"] == "ms"
+
+    # 4. PR10-AC07: DuckDB 只读外部访问被锁定禁止 + SQLGlot 拦截 + 超预算 DSL 明确报错
+    conn = create_locked_duckdb_sandbox(arrow_tbl)
+    try:
+        with pytest.raises(duckdb.Error):
+            conn.execute("SELECT * FROM read_csv_auto('/etc/passwd')")
+        with pytest.raises(duckdb.Error):
+            conn.execute("SET enable_external_access = true")
+    finally:
+        conn.close()
+
+    with pytest.raises(CustomException) as exc_bad_col:
+        execute_arrow_table_query(arrow_tbl, meta, {"select": ["non_existent_secret_col"]})
+    assert exc_bad_col.value.status_code == 400
+    assert exc_bad_col.value.custom_code == 40041
+
+    with pytest.raises(CustomException) as exc_too_many_filters:
+        execute_arrow_table_query(
+            arrow_tbl,
+            meta,
+            {"filters": [{"column": "设备", "op": "ne", "value": f"x{i}"} for i in range(MAX_QUERY_FILTERS + 1)]},
+        )
+    assert exc_too_many_filters.value.status_code == 400
+    assert exc_too_many_filters.value.custom_code == 40049
+
+    with pytest.raises(CustomException) as exc_in_budget:
+        execute_arrow_table_query(
+            arrow_tbl,
+            meta,
+            {"filters": [{"column": "设备", "op": "in", "value": [f"DEV-{i}" for i in range(MAX_IN_FILTER_VALUES + 1)]}]},
+        )
+    assert exc_in_budget.value.status_code == 400
+    assert exc_in_budget.value.custom_code == 40049
+
+    with pytest.raises(CustomException) as exc_group_budget:
+        execute_arrow_table_query(arrow_tbl, meta, {"group_by": ["设备"] * (MAX_QUERY_GROUP_BY + 1)})
+    assert exc_group_budget.value.status_code == 400
+    assert exc_group_budget.value.custom_code == 40049
+
+    with pytest.raises(CustomException) as exc_agg_budget:
+        execute_arrow_table_query(
+            arrow_tbl,
+            meta,
+            {"aggregations": [{"column": "延迟", "func": "avg"} for _ in range(MAX_QUERY_AGGREGATIONS + 1)]},
+        )
+    assert exc_agg_budget.value.status_code == 400
+    assert exc_agg_budget.value.custom_code == 40049
+
+    with pytest.raises(CustomException) as exc_scan_budget:
+        execute_arrow_table_query(arrow_tbl, meta, {"limit": 5}, max_scan_rows=10)
+    assert exc_scan_budget.value.status_code == 413
+    assert exc_scan_budget.value.custom_code == 41303
+
+    with pytest.raises(CustomException):
+        validate_readonly_duckdb_sql("SELECT * FROM read_parquet('https://evil.invalid/a.parquet')", allowed_columns={"设备"})
+
+
+# ---------------------------------------------------------------------------
+# PR10-AC08: 压缩炸弹、Zip-Slip/盘符/空字节、加密文档、像素炸弹拦截
+# ---------------------------------------------------------------------------
+
+
+def test_pr10_ac08_security_and_resource_budgets(tmp_path: Path) -> None:
+    """PR10-AC08: 验证 ZIP 解压炸弹、路径穿越/盘符/空字节、加密 PDF 与超大像素炸弹全路径拦截。"""
+    # 1. ZIP 解压炸弹（高压缩比）
+    bomb_buf = io.BytesIO()
+    with zipfile.ZipFile(bomb_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("word/document.xml", b"0" * (2 * 1024 * 1024))
+    bomb_bytes = bomb_buf.getvalue()
+    with pytest.raises(CustomException) as exc_bomb:
+        validate_zip_archive_bounded(bomb_bytes, max_uncompressed_bytes=512 * 1024, max_compression_ratio=50.0, check_zip_slip=True)
+    assert exc_bomb.value.status_code == 413
+
+    # 2. Zip-Slip 路径穿越 + Windows 盘符 + 绝对路径（内存与落盘双入口均拦截）
+    for evil_name in ("../../etc/passwd", "C:\\Windows\\system.ini", "/etc/shadow"):
+        slip_buf = io.BytesIO()
+        with zipfile.ZipFile(slip_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr(evil_name, b"evil")
+        slip_bytes = slip_buf.getvalue()
+        with pytest.raises(CustomException) as exc_slip:
+            precheck_upload(slip_bytes, "application/zip", 10 * 1024 * 1024, vision_providers=[], filename="evil.zip")
+        assert exc_slip.value.status_code == 422
+
+        slip_file = tmp_path / f"slip_{abs(hash(evil_name))}.zip"
+        slip_file.write_bytes(slip_bytes)
+        with pytest.raises(CustomException) as exc_slip_file:
+            precheck_upload_file(
+                slip_file,
+                byte_size=len(slip_bytes),
+                mime_type="application/zip",
+                max_upload_bytes=10 * 1024 * 1024,
+                vision_providers=[],
+                filename="evil.zip",
+            )
+        assert exc_slip_file.value.status_code == 422
+
+    # 3. 加密 PDF 拦截
+    encrypted_pdf = _make_pdf_bytes(["Secret"], encrypt_password="secret-password")
+    with pytest.raises(CustomException) as exc_enc:
+        precheck_upload(encrypted_pdf, "application/pdf", 10 * 1024 * 1024, vision_providers=["paddleocr"], filename="enc.pdf")
+    assert exc_enc.value.status_code == 422
+    assert exc_enc.value.custom_code == 42202
+
+    # 4. 超大像素炸弹 PNG（9000x9000 = 81M > 64M 上限）在内存与文件预检均拦截 413/41302
+    pixel_bomb_buf = io.BytesIO()
+    Image.new("1", (9000, 9000), 0).save(pixel_bomb_buf, format="PNG")
+    pixel_bomb_bytes = pixel_bomb_buf.getvalue()
+    with pytest.raises(CustomException) as exc_px:
+        precheck_upload(pixel_bomb_bytes, "image/png", 50 * 1024 * 1024, vision_providers=["paddleocr"], filename="bomb.png")
+    assert exc_px.value.status_code == 413
+    assert exc_px.value.custom_code == 41302
+
+    px_file = tmp_path / "pixel_bomb.png"
+    px_file.write_bytes(pixel_bomb_bytes)
+    with pytest.raises(CustomException) as exc_px_file:
+        precheck_upload_file(
+            px_file,
+            byte_size=len(pixel_bomb_bytes),
+            mime_type="image/png",
+            max_upload_bytes=50 * 1024 * 1024,
+            vision_providers=["paddleocr"],
+            filename="bomb.png",
+        )
+    assert exc_px_file.value.status_code == 413
+    assert exc_px_file.value.custom_code == 41302
+
+
+# ---------------------------------------------------------------------------
+# 保留 extract_structured_tables + execute_table_query 回归覆盖
+# ---------------------------------------------------------------------------
+
+
+def test_extract_structured_tables_preserves_literal_caret_in_parquet() -> None:
+    """验证 CSV/Markdown 达标 20 行表中含独立字符 ^ 时写入 Parquet 与 DuckDB 查询均原样保留 ^。"""
+    csv_lines = ["编号,符号,延迟"] + [f"ROW-{i:02d},^,{10 + i}ms" for i in range(20)]
+    decoded = decode_csv("\n".join(csv_lines).encode("utf-8"))
+    source = SourceRef("caret20.csv", "text/csv", "1" * 64, 512, "\n".join(csv_lines).encode("utf-8"), "raw/caret20.csv")
+    dom, _ = WindowedPassRunner().run_sync(decoded, source=source, doc_title="caret20.csv")
+    tables = extract_structured_tables(dom, min_rows=20)
+    assert len(tables) == 1
+    payload = tables[0].to_columnar_payload(table_uid="tbl-caret-20")
+    res = execute_table_query(payload, {"filters": [{"column": "符号", "op": "eq", "value": "^"}], "limit": 5})
+    assert res["total_matched_rows"] == 20
+    assert all(row["符号"] == "^" for row in res["rows"])

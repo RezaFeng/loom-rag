@@ -178,6 +178,28 @@ def cutover_errors(path: str, tree: ast.Module, stage: int = 0) -> list[str]:
                     break
             if updates_kb_binding and not has_revision_where:
                 errors.append(f"{path}:{node.lineno} PR09 禁止无 revision CAS 条件直接更新 KbBinding.active_generation / active_release_code")
+        if path.startswith("app/api/") and name == "KbTableMeta":
+            errors.append(f"{path}:{node.lineno} PR10 API 路由严禁绕过 evidence.tables 直接查询 KbTableMeta")
+        if (
+            path == "app/services/evidence/tables.py"
+            and isinstance(node, ast.AsyncFunctionDef)
+            and node.name in {"list_structured_tables", "query_structured_table"}
+            and "active_build_uid" not in {symbol(child) for child in ast.walk(node)}
+        ):
+            errors.append(f"{path}:{node.lineno} PR10 表查询入口 {node.name} 必须强制执行 active_build_uid 作用域校验")
+        if path == "app/documents/table_store.py" and isinstance(node, ast.FunctionDef) and node.name == "create_locked_duckdb_sandbox":
+            literals = {c.value for c in ast.walk(node) if isinstance(c, ast.Constant) and isinstance(c.value, str)}
+            if not any("enable_external_access" in lit and "false" in lit.lower() for lit in literals):
+                errors.append(f"{path}:{node.lineno} PR10 DuckDB 沙箱必须显式禁用 enable_external_access = false")
+            if not any("lock_configuration" in lit and "true" in lit.lower() for lit in literals):
+                errors.append(f"{path}:{node.lineno} PR10 DuckDB 沙箱必须显式锁定 lock_configuration = true")
+        if (
+            path == "app/services/document_service.py"
+            and isinstance(node, ast.AsyncFunctionDef)
+            and node.name == "submit_document"
+            and not ({"precheck_upload", "precheck_upload_file"} & {symbol(child) for child in ast.walk(node)})
+        ):
+            errors.append(f"{path}:{node.lineno} PR10 文档受理入口 submit_document 严禁绕过格式预检")
         if isinstance(node, ast.Assert):
             for call in ast.walk(node.test):
                 if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and call.func.attr == "get" and len(call.args) == 2:

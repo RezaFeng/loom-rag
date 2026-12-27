@@ -207,6 +207,7 @@ def _index_dom_nodes(nodes: Sequence[DOMNode]) -> dict[str, DOMNode]:
 
 def _deserialize_page_probe(payload: dict[str, Any]) -> PageProbeReport:
     """将检查点中的单页探针字典反序列化为 ``PageProbeReport``。"""
+    raw_provider = payload.get("vision_provider")
     return PageProbeReport(
         page_no=int(payload.get("page_no") or 1),
         visible_chars=int(payload.get("visible_chars") or 0),
@@ -215,6 +216,8 @@ def _deserialize_page_probe(payload: dict[str, Any]) -> PageProbeReport:
         is_garbled=bool(payload.get("is_garbled", False)),
         needs_vision=bool(payload.get("needs_vision", False)),
         has_red_seal=bool(payload.get("has_red_seal", False)),
+        vision_provider=str(raw_provider) if raw_provider is not None else None,
+        bbox_precision=str(payload.get("bbox_precision") or ""),
     )
 
 
@@ -708,8 +711,9 @@ class _WindowedDOMAccumulator:
         *,
         explicit_title: str = "",
         is_continuation_hint: bool = False,
+        incoming_span_meta: dict[str, Any] | None = None,
     ) -> bool:
-        """当当前表格为上一页/上一窗口开放表格的续表时直接拼接数据行并剥离重复表头。"""
+        """当当前表格为上一页/上一窗口开放表格的续表时直接拼接数据行、剥离重复表头并保留合并范围与原页行坐标。"""
         open_table = self.state.open_table
         if open_table is None or not open_table.table_rows:
             return False
@@ -723,14 +727,51 @@ class _WindowedDOMAccumulator:
 
         explicit_continuation = is_continuation_hint or _is_continuation_caption(explicit_title)
         first_row_repeats_header = len(detail_rows[0]) == len(prev_header) and _rows_equal(detail_rows[0], prev_header)
+        incoming_vmerge: list[tuple[int, int]] = []
+        if isinstance(incoming_span_meta, dict) and isinstance(incoming_span_meta.get("vmerge_coords"), list):
+            incoming_vmerge = [
+                (int(pair[0]), int(pair[1])) for pair in incoming_span_meta["vmerge_coords"] if isinstance(pair, (list, tuple)) and len(pair) == 2
+            ]
+        first_row_continues_vmerge = len(detail_rows[0]) == len(prev_header) and (
+            (bool(detail_rows[0]) and detail_rows[0][0].strip() == "^") or any(r_idx == 0 for r_idx, _c_idx in incoming_vmerge)
+        )
 
-        if not explicit_continuation and not first_row_repeats_header:
+        if not explicit_continuation and not first_row_repeats_header and not first_row_continues_vmerge:
             return False
 
-        rows_to_append = detail_rows[1:] if first_row_repeats_header else detail_rows
+        existing_row_count = len(open_table.table_rows)
+        start_idx = 1 if first_row_repeats_header else 0
+        rows_to_append = detail_rows[start_idx:]
         if rows_to_append:
             open_table.table_rows.extend([list(row) for row in rows_to_append])
             open_table.text = "\n".join(" | ".join(row) for row in open_table.table_rows)
+
+            span_meta = dict(open_table.table_span_meta) if isinstance(open_table.table_span_meta, dict) else {}
+            existing_pages = [int(p) for p in span_meta.get("page_nos", [open_table.page_no]) if isinstance(p, int)]
+            if page_no not in existing_pages:
+                existing_pages.append(page_no)
+            span_meta["page_nos"] = sorted(set(existing_pages))
+
+            row_pages = list(span_meta.get("row_pages") or [])
+            if not row_pages:
+                row_pages = [{"page_no": open_table.page_no, "local_row": idx} for idx in range(existing_row_count)]
+            for local_offset in range(len(rows_to_append)):
+                row_pages.append({"page_no": page_no, "local_row": start_idx + local_offset})
+            span_meta["row_pages"] = row_pages
+
+            if incoming_vmerge:
+                merged_vmerge = [
+                    [int(pair[0]), int(pair[1])] for pair in (span_meta.get("vmerge_coords") or []) if isinstance(pair, (list, tuple)) and len(pair) == 2
+                ]
+                for r_idx, c_idx in incoming_vmerge:
+                    if r_idx < start_idx:
+                        continue
+                    shifted_row = existing_row_count + (r_idx - start_idx)
+                    merged_vmerge.append([shifted_row, c_idx])
+                span_meta["vmerge_coords"] = merged_vmerge
+
+            open_table.table_span_meta = span_meta
+
         self.state.open_table_last_page = page_no
         return True
 
@@ -743,6 +784,8 @@ class _WindowedDOMAccumulator:
         is_continuation_hint: bool = False,
         precision: BBoxPrecision = BBoxPrecision.EXACT_ELEMENT,
         bbox: list[int] | None = None,
+        table_span_meta: dict[str, Any] | None = None,
+        vision_provider: str | None = None,
     ) -> None:
         """挂载表格节点；命中跨页/跨窗续表条件时直接拼接至既有表格节点。"""
         if not raw_table_rows:
@@ -756,12 +799,23 @@ class _WindowedDOMAccumulator:
             page_no,
             explicit_title=explicit_title,
             is_continuation_hint=is_continuation_hint,
+            incoming_span_meta=table_span_meta,
         ):
             return
 
         copied_rows = [list(row) for row in detail_rows]
         table_text = "\n".join(" | ".join(row) for row in copied_rows)
         fallback_title = self.state.heading_stack[-1].title if self.state.heading_stack else "表格"
+        resolved_bbox = [0, 0, 1000, 1000] if precision == BBoxPrecision.PAGE_ANCHOR else _resolve_node_bbox(bbox)
+        merged_span_meta: dict[str, Any] = dict(table_span_meta) if isinstance(table_span_meta, dict) else {}
+        merged_span_meta.setdefault("page_nos", [page_no])
+        merged_span_meta.setdefault(
+            "row_pages",
+            [{"page_no": page_no, "local_row": idx} for idx in range(len(copied_rows))],
+        )
+        node_meta: dict[str, Any] = {}
+        if vision_provider:
+            node_meta["vision_provider"] = vision_provider
         table_node = DOMNode(
             node_id=self._next_node_id(),
             parent_id=None,
@@ -771,10 +825,12 @@ class _WindowedDOMAccumulator:
             level=(self.state.heading_stack[-1].level + 1) if self.state.heading_stack else 1,
             layer=ContentLayer.BODY,
             page_no=page_no,
-            bbox=_resolve_node_bbox(bbox),
+            bbox=resolved_bbox,
             precision=precision,
             table_rows=copied_rows,
             kv_header=kv_header,
+            meta=node_meta,
+            table_span_meta=merged_span_meta,
         )
         self._attach_node(table_node)
         self.state.open_table = table_node
@@ -1014,6 +1070,7 @@ class _WindowedDOMAccumulator:
                     is_continuation_hint=is_hint,
                     precision=precision,
                     bbox=merged_bbox,
+                    table_span_meta=getattr(block, "table_span_meta", None),
                 )
             else:
                 para_text = block.text.strip()
@@ -1112,6 +1169,8 @@ class _WindowedDOMAccumulator:
                 is_garbled=is_garbled,
                 needs_vision=is_garbled,
                 has_red_seal=page.has_red_seal,
+                vision_provider=resolved.provider_kind or None,
+                bbox_precision=resolved.bbox_precision.value,
             ),
         )
         self.body_text_parts.append(combined_text)
@@ -1133,6 +1192,7 @@ class _WindowedDOMAccumulator:
                 explicit_title=caption,
                 is_continuation_hint=bool(caption and _is_continuation_caption(caption)),
                 precision=resolved.bbox_precision,
+                vision_provider=resolved.provider_kind or None,
             )
 
         return True
@@ -1200,6 +1260,7 @@ class _WindowedDOMAccumulator:
         *,
         vision_texts: dict[int, str] | None = None,
         vision_precisions: dict[int, BBoxPrecision] | None = None,
+        vision_providers: dict[int, str] | None = None,
         resolved_vision: VisionResolvedPage | None = None,
     ) -> None:
         """处理单个解码页面并增量更新 DOM 节点树、探针报告与跨页状态。"""
@@ -1209,6 +1270,7 @@ class _WindowedDOMAccumulator:
 
         ocr_text = vision_texts.get(page_index, "").strip() if vision_texts else ""
         page_precision = (vision_precisions or {}).get(page_index, BBoxPrecision.EXACT_ELEMENT)
+        page_provider = (vision_providers or {}).get(page_index) or None
 
         if page.is_scan_page:
             if ocr_text:
@@ -1223,6 +1285,8 @@ class _WindowedDOMAccumulator:
                         is_garbled=is_garbled,
                         needs_vision=is_garbled,
                         has_red_seal=page.has_red_seal,
+                        vision_provider=page_provider,
+                        bbox_precision=page_precision.value,
                     ),
                 )
                 self.body_text_parts.append(ocr_text)
@@ -1239,6 +1303,8 @@ class _WindowedDOMAccumulator:
                         is_garbled=False,
                         needs_vision=True,
                         has_red_seal=page.has_red_seal,
+                        vision_provider=None,
+                        bbox_precision=BBoxPrecision.PAGE_ANCHOR.value,
                     ),
                 )
                 if self.allow_partial_vision:
@@ -1277,6 +1343,8 @@ class _WindowedDOMAccumulator:
                         is_garbled=ocr_garbled,
                         needs_vision=ocr_garbled,
                         has_red_seal=page.has_red_seal,
+                        vision_provider=page_provider,
+                        bbox_precision=page_precision.value,
                     ),
                 )
                 self.body_text_parts.append(ocr_text)
@@ -1294,6 +1362,8 @@ class _WindowedDOMAccumulator:
                         is_garbled=is_garbled,
                         needs_vision=is_garbled,
                         has_red_seal=page.has_red_seal,
+                        vision_provider="native",
+                        bbox_precision=page_precision.value,
                     ),
                 )
                 if is_garbled:
@@ -1475,30 +1545,14 @@ class WindowedPassRunner:
         allow_partial_vision: bool = False,
         vision_texts: dict[int, str] | None = None,
         vision_precisions: dict[int, BBoxPrecision] | None = None,
+        vision_providers: dict[int, str] | None = None,
         vision_resolver: PageVisionResolver | None = None,
         on_window_checkpoint: WindowCheckpointSink | None = None,
         save_window_checkpoint: WindowCheckpointSaver | None = None,
         load_latest_window_checkpoint: WindowCheckpointLoader | None = None,
         is_cancelled: CancelCheckCallback | None = None,
     ) -> tuple[UnifiedDOM, list[dict[str, Any]]]:
-        """按动态窗口异步执行文档解析、连续扫描页视觉回调、断点续跑与协作取消检查。
-
-        Args:
-            decoded: 多格式解码器输出的页面集合。
-            source: 只读源文件引用。
-            doc_title: 可选显式文档标题。
-            allow_partial_vision: 无可用视觉解析时是否插入 ``NodeVisionSkip`` 占位符。
-            vision_texts: 可选预置页码到视觉文本的映射（优先于回调）。
-            vision_precisions: 可选预置页码到边界框精度的映射。
-            vision_resolver: 可选异步单页视觉解析回调。
-            on_window_checkpoint: 可选异步窗口摘要检查点回调（用于心跳与轻量进度上报）。
-            save_window_checkpoint: 可选可续跑窗口快照持久化回调 ``(window_idx, state_payload)``。
-            load_latest_window_checkpoint: 可选最新窗口快照加载回调，用于重试时跳过已完成窗口。
-            is_cancelled: 可选协作取消探测回调，在每个窗口边界检查并中止执行。
-
-        Returns:
-            二元组 ``(unified_dom, window_checkpoints)``。
-        """
+        """按动态窗口异步执行文档解析、连续扫描页视觉回调、断点续跑与协作取消检查。"""
         await check_run_cancelled(is_cancelled, stage="window_runner.start")
         plans = plan_page_windows(decoded.pages, self.budget)
         pages_by_no: dict[int, DecodedPage] = {page.page_no: page for page in decoded.pages}
@@ -1553,6 +1607,7 @@ class WindowedPassRunner:
                     page,
                     vision_texts=vision_texts,
                     vision_precisions=vision_precisions,
+                    vision_providers=vision_providers,
                     resolved_vision=resolved_by_page.get(page.page_no),
                 )
 
@@ -1585,20 +1640,9 @@ class WindowedPassRunner:
         allow_partial_vision: bool = False,
         vision_texts: dict[int, str] | None = None,
         vision_precisions: dict[int, BBoxPrecision] | None = None,
+        vision_providers: dict[int, str] | None = None,
     ) -> tuple[UnifiedDOM, list[dict[str, Any]]]:
-        """以纯同步方式执行窗口化解析与跨窗归并，不依赖事件循环。
-
-        Args:
-            decoded: 多格式解码器输出的页面集合。
-            source: 只读源文件引用。
-            doc_title: 可选显式文档标题。
-            allow_partial_vision: 无可用视觉解析时是否插入 ``NodeVisionSkip`` 占位符。
-            vision_texts: 可选预置页码到视觉文本的映射。
-            vision_precisions: 可选预置页码到边界框精度的映射。
-
-        Returns:
-            二元组 ``(unified_dom, window_checkpoints)``。
-        """
+        """以纯同步方式执行窗口化解析与跨窗归并，不依赖事件循环。"""
         plans = plan_page_windows(decoded.pages, self.budget)
         pages_by_no: dict[int, DecodedPage] = {page.page_no: page for page in decoded.pages}
         accumulator = _WindowedDOMAccumulator(
@@ -1620,6 +1664,7 @@ class WindowedPassRunner:
                     page,
                     vision_texts=vision_texts,
                     vision_precisions=vision_precisions,
+                    vision_providers=vision_providers,
                 )
 
             checkpoint = accumulator.build_window_checkpoint(

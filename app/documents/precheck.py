@@ -20,10 +20,12 @@ from PIL import Image
 
 from app.core.custom_exception import CustomException
 from app.documents.decoders import (
+    DEFAULT_MAX_IMAGE_PIXELS,
     DEFAULT_MAX_ZIP_COMPRESSION_RATIO,
     DEFAULT_MAX_ZIP_ENTRIES,
     DEFAULT_MAX_ZIP_UNCOMPRESSED_BYTES,
     DocumentFormat,
+    _check_zip_member_path_safe,
     _open_pillow_image_bounded,
     count_tiff_pages,
     decode_doc,
@@ -588,13 +590,8 @@ def _precheck_zip_file_bounded(
                     custom_code=42204,
                 )
             for info in infos:
+                _check_zip_member_path_safe(info.filename)
                 name = info.filename.replace("\\", "/")
-                if name.startswith("/") or ".." in name.split("/"):
-                    raise CustomException(
-                        status_code=422,
-                        detail=f"ERR_ZIP_SLIP: 检测到非法路径穿越条目 {info.filename}",
-                        custom_code=42204,
-                    )
                 if info.flag_bits & 0x1:
                     raise CustomException(
                         status_code=422,
@@ -651,20 +648,34 @@ def _precheck_image_file_bounded(
     *,
     doc_format: DocumentFormat,
     has_vision: bool,
+    max_pixels: int = DEFAULT_MAX_IMAGE_PIXELS,
 ) -> None:
-    """基于文件路径直接检查图像边界与视觉依赖，避免整图读入内存。"""
+    """基于文件路径直接检查图像像素炸弹边界与视觉依赖，避免整图读入内存。"""
     tiff_pages = 1
+    prev_limit = Image.MAX_IMAGE_PIXELS
+    Image.MAX_IMAGE_PIXELS = max_pixels
     try:
         with Image.open(file_path) as img:
+            width, height = img.size
+            if width * height > max_pixels:
+                raise CustomException(
+                    status_code=413,
+                    detail=f"ERR_DOC_TOO_LARGE: 图像像素数 {width * height} 超出上限 {max_pixels}",
+                    custom_code=41302,
+                )
             tiff_pages = int(getattr(img, "n_frames", 1) or 1)
+    except CustomException:
+        raise
     except Image.DecompressionBombError as exc:
         raise CustomException(
-            status_code=422,
-            detail="ERR_IMAGE_BOMB: 图像像素总量超出安全上限",
-            custom_code=42204,
+            status_code=413,
+            detail=f"ERR_DOC_TOO_LARGE: 检测到图像解压炸弹（超过 {max_pixels} 像素上限）",
+            custom_code=41302,
         ) from exc
     except Exception as exc:  # noqa: BLE001
         logger.debug("图像文件预检 Pillow 边界探查跳过非标准测试图像: {}", exc)
+    finally:
+        Image.MAX_IMAGE_PIXELS = prev_limit
 
     if not has_vision:
         if doc_format == DocumentFormat.TIFF:

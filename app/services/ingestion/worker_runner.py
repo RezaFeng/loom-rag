@@ -862,6 +862,7 @@ async def run_ingest_worker_job(
             "build_uid": build_uid,
             "worker_id": resolved_worker_id,
             "vision_policy": vision_policy,
+            "max_vision_pages": int(getattr(cfg, "MODEL_VISION_MAX_PAGES_PER_DOC", 500)),
             "max_vision_elements": int(getattr(cfg, "MODEL_VISION_MAX_ELEMENTS_PER_DOC", 48)),
             "max_vlm_elements": int(getattr(cfg, "MODEL_VISION_MAX_VLM_ELEMENTS_PER_DOC", 24)),
             "on_heartbeat": _on_heartbeat,
@@ -1046,6 +1047,8 @@ async def run_ingest_worker_job(
             "window_count": len(window_checkpoints),
             "max_window_pages": effective_budget.max_window_pages,
             "operator_traces": operator_traces,
+            "decoder": dict(exec_context.get("_decoder_provenance") or {}),
+            "signatures": list(exec_context.get("_signature_metadata") or []),
         }
 
         # 6. 短事务落盘 publication 隔离构建产物与清单（STAGING + epoch CAS 围栏）。
@@ -1275,6 +1278,8 @@ async def run_ingest_worker_job(
 
         return {
             "status": "completed",
+            "outcome": final_outcome.value,
+            "warnings": all_warnings,
             "doc_uid": doc_uid,
             "run_uid": run_uid,
             "build_uid": build_uid,

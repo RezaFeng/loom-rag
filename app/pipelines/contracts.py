@@ -35,6 +35,8 @@ class PageProbeReport:
     is_garbled: bool
     needs_vision: bool
     has_red_seal: bool
+    vision_provider: str | None = None
+    bbox_precision: str = ""
 
 
 @dataclass

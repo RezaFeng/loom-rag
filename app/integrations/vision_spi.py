@@ -529,6 +529,8 @@ class _BaseVisionProvider:
             response.get("bbox_precision"),
             self.default_bbox_precision,
         )
+        if bbox_precision == BBoxPrecision.PAGE_ANCHOR and tables:
+            tables = [{k: v for k, v in tbl.items() if k not in {"cell_bboxes", "cell_boxes", "bboxes"}} for tbl in tables]
         confidence = _coerce_confidence(
             response.get("confidence"),
             default=0.9 if text.strip() else 0.0,
@@ -659,6 +661,15 @@ class QwenVlmFallbackProvider(_BaseVisionProvider):
             prompt=prompt,
             max_tokens=max_tokens,
         )
+        # 防幻觉铁笼：多模态大模型兜底绝不允许伪造单元格级 EXACT_ELEMENT 坐标
+        if raw_result.bbox_precision == BBoxPrecision.EXACT_ELEMENT:
+            sanitized_tables = [{k: v for k, v in tbl.items() if k not in {"cell_bboxes", "cell_boxes", "bboxes"}} for tbl in raw_result.tables]
+            raw_result = raw_result.model_copy(
+                update={
+                    "bbox_precision": BBoxPrecision.PAGE_ANCHOR,
+                    "tables": sanitized_tables,
+                },
+            )
         trimmed_text, loop_detected = detect_and_trim_ngram_loop(
             raw_result.text,
             n=self.ngram_size,

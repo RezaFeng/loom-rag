@@ -9,12 +9,13 @@ from __future__ import annotations
 import contextlib
 import csv
 import hashlib
+import importlib.metadata
 import io
 import re
 import struct
 import zipfile
 import zlib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from types import TracebackType
 from typing import Any
 
@@ -185,6 +186,9 @@ class DecodedDocument:
     warnings: list[dict[str, Any]] = field(default_factory=list)
     outline: list[dict[str, Any]] = field(default_factory=list)
     assets: dict[str, MediaAsset] = field(default_factory=dict)
+    decoder_tool: str = ""
+    decoder_version: str = ""
+    signature_metadata: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -527,7 +531,13 @@ def is_encrypted_ooxml_ole2(raw_bytes: bytes) -> bool:
 
 
 def _check_zip_member_path_safe(member_name: str) -> None:
-    """校验 ZIP 成员路径不包含绝对路径、盘符前缀或父目录穿越。"""
+    """校验 ZIP 成员路径不包含绝对路径、盘符前缀、空字节或父目录穿越。"""
+    if "\x00" in member_name:
+        raise CustomException(
+            status_code=422,
+            detail=f"ERR_ZIP_SLIP: 检测到包含非法空字节的压缩包条目 {member_name!r}",
+            custom_code=42203,
+        )
     normalized = member_name.replace("\\", "/")
     parts = normalized.split("/")
     has_drive_prefix = bool(parts and ":" in parts[0])
@@ -3276,8 +3286,85 @@ def _resolve_ofd_page_entries(archive: BoundedZipReader, lower_map: dict[str, st
     return page_entries, has_signatures
 
 
+def _extract_ofd_signature_metadata(
+    archive: BoundedZipReader,
+    lower_map: dict[str, str],
+) -> list[dict[str, Any]]:
+    """从 OFD ``Signatures.xml`` 与各 ``Signature.xml`` 提取可追溯电子签章与印章元数据。"""
+    records: list[dict[str, Any]] = []
+    sig_index_entries = sorted(
+        (name for key, name in lower_map.items() if key.endswith("signatures.xml")),
+        key=_natural_sort_key,
+    )
+    for sig_index_name in sig_index_entries:
+        try:
+            sig_index_root = _parse_xml_safe(archive.read(sig_index_name))
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("跳过无法解析的 OFD 签章索引条目 {}: {}", sig_index_name, exc)
+            continue
+        index_dir = sig_index_name.replace("\\", "/").rsplit("/", 1)[0] if "/" in sig_index_name.replace("\\", "/") else ""
+        for elem in sig_index_root.iter():
+            if _local_tag(elem.tag) != "Signature":
+                continue
+            sig_id = str(elem.attrib.get("ID") or "").strip()
+            sig_type = str(elem.attrib.get("Type") or "Seal").strip()
+            base_loc = str(elem.attrib.get("BaseLoc") or "").strip().replace("\\", "/").lstrip("/")
+            record: dict[str, Any] = {
+                "signature_id": sig_id or f"sig_{len(records) + 1}",
+                "type": sig_type,
+                "base_loc": base_loc,
+                "source_entry": sig_index_name,
+            }
+            if base_loc:
+                candidate = f"{index_dir}/{base_loc}" if index_dir and not base_loc.lower().startswith(f"{index_dir.lower()}/") else base_loc
+                sig_detail_entry = lower_map.get(candidate.lower()) or lower_map.get(base_loc.lower())
+                if sig_detail_entry is not None:
+                    record["detail_entry"] = sig_detail_entry
+                    try:
+                        detail_root = _parse_xml_safe(archive.read(sig_detail_entry))
+                        for sub in detail_root.iter():
+                            sub_tag = _local_tag(sub.tag)
+                            if sub_tag == "Provider":
+                                if sub.attrib.get("ProviderName"):
+                                    record["provider_name"] = str(sub.attrib["ProviderName"]).strip()
+                                if sub.attrib.get("Version"):
+                                    record["provider_version"] = str(sub.attrib["Version"]).strip()
+                                if sub.attrib.get("Company"):
+                                    record["provider_company"] = str(sub.attrib["Company"]).strip()
+                            elif sub_tag == "SignatureMethod" and sub.text and sub.text.strip():
+                                record["sign_method"] = sub.text.strip()
+                            elif sub_tag == "SignatureDateTime" and sub.text and sub.text.strip():
+                                record["sign_datetime"] = sub.text.strip()
+                            elif sub_tag == "StampAnnot":
+                                if sub.attrib.get("PageRef"):
+                                    record["seal_page_ref"] = str(sub.attrib["PageRef"]).strip()
+                                if sub.attrib.get("Boundary"):
+                                    record["seal_boundary"] = str(sub.attrib["Boundary"]).strip()
+                            elif sub_tag == "SignedValue" and sub.text and sub.text.strip():
+                                record["signed_value_loc"] = sub.text.strip()
+                    except Exception as exc:  # noqa: BLE001
+                        logger.debug("跳过无法解析的 OFD 签章明细条目 {}: {}", sig_detail_entry, exc)
+            records.append(record)
+
+    if not records:
+        esl_entries = sorted(
+            (name for key, name in lower_map.items() if key.endswith(".esl")),
+            key=_natural_sort_key,
+        )
+        for idx, esl_name in enumerate(esl_entries, start=1):
+            records.append(
+                {
+                    "signature_id": f"esl_{idx}",
+                    "type": "Seal",
+                    "base_loc": esl_name,
+                    "source_entry": esl_name,
+                },
+            )
+    return records
+
+
 def decode_ofd(raw_bytes: bytes) -> DecodedDocument:
-    """解析 OFD 国家标准版式文档，提取 ``TextCode`` 文本、签章标记与图像资源计数。"""
+    """解析 OFD 国家标准版式文档，提取 ``TextCode`` 文本、可追溯签章元数据与图像资源计数。"""
     with BoundedZipReader(raw_bytes) as archive:
         names = archive.namelist()
         lower_map = {name.replace("\\", "/").lstrip("/").lower(): name for name in names}
@@ -3287,6 +3374,7 @@ def decode_ofd(raw_bytes: bytes) -> DecodedDocument:
         )
         media_count = len(image_entries)
         page_entries, has_signatures = _resolve_ofd_page_entries(archive, lower_map)
+        signature_metadata = _extract_ofd_signature_metadata(archive, lower_map) if has_signatures else []
         image_cache: dict[str, bytes] = {}
 
         pages: list[DecodedPage] = []
@@ -3342,6 +3430,9 @@ def decode_ofd(raw_bytes: bytes) -> DecodedDocument:
         media_count=media_count,
         has_signatures=has_signatures,
         page_count=len(pages),
+        decoder_tool="ofd_xml",
+        decoder_version="builtin",
+        signature_metadata=signature_metadata,
     )
 
 
@@ -3361,10 +3452,11 @@ def _safe_span_int(raw_val: str | None) -> int:
     return max(parsed, 1)
 
 
-def _parse_bs4_table(table_tag: Tag) -> list[list[str]]:
-    """使用 ``BeautifulSoup`` 展开 HTML 表格的 ``rowspan`` / ``colspan`` 合并单元格。"""
+def _parse_bs4_table_with_spans(table_tag: Tag) -> tuple[list[list[str]], list[tuple[int, int]]]:
+    """使用 ``BeautifulSoup`` 展开 HTML 表格的 ``rowspan`` / ``colspan`` 合并单元格，并返回精确纵向合并坐标。"""
     rows: list[list[str]] = []
     pending_spans: dict[tuple[int, int], str] = {}
+    vmerge_coords: list[tuple[int, int]] = []
     row_idx = 0
 
     for tr in table_tag.find_all("tr"):
@@ -3376,6 +3468,7 @@ def _parse_bs4_table(table_tag: Tag) -> list[list[str]]:
         for cell in tr.find_all(["td", "th"], recursive=False):
             while (row_idx, col_idx) in pending_spans:
                 current_row.append(pending_spans.pop((row_idx, col_idx)))
+                vmerge_coords.append((row_idx, col_idx))
                 col_idx += 1
             colspan = _safe_span_int(str(cell.get("colspan") or ""))
             rowspan = _safe_span_int(str(cell.get("rowspan") or ""))
@@ -3388,11 +3481,18 @@ def _parse_bs4_table(table_tag: Tag) -> list[list[str]]:
 
         while (row_idx, col_idx) in pending_spans:
             current_row.append(pending_spans.pop((row_idx, col_idx)))
+            vmerge_coords.append((row_idx, col_idx))
             col_idx += 1
         if any(val.strip() for val in current_row):
             rows.append(current_row)
             row_idx += 1
 
+    return rows, vmerge_coords
+
+
+def _parse_bs4_table(table_tag: Tag) -> list[list[str]]:
+    """使用 ``BeautifulSoup`` 展开 HTML 表格的 ``rowspan`` / ``colspan`` 合并单元格。"""
+    rows, _vmerge_coords = _parse_bs4_table_with_spans(table_tag)
     return rows
 
 
@@ -3424,7 +3524,7 @@ def _extract_html_blocks_bs4(html_text: str) -> list[DecodedBlock]:
                         ),
                     )
             elif tag_name == "table":
-                table_rows = _parse_bs4_table(child)
+                table_rows, vmerge_coords = _parse_bs4_table_with_spans(child)
                 if table_rows:
                     table_text = "\n".join(" | ".join(row) for row in table_rows)
                     blocks.append(
@@ -3433,6 +3533,10 @@ def _extract_html_blocks_bs4(html_text: str) -> list[DecodedBlock]:
                             text=table_text,
                             table_rows=table_rows,
                             layer=ContentLayer.BODY,
+                            table_span_meta={
+                                "vmerge_coords": [[r, c] for r, c in vmerge_coords],
+                                "explicit_vmerge_only": True,
+                            },
                         ),
                     )
             elif tag_name in ("p", "li", "blockquote", "pre"):
@@ -3515,7 +3619,7 @@ def decode_html(raw_bytes: bytes) -> DecodedDocument:
 
 
 def decode_csv(raw_bytes: bytes) -> DecodedDocument:
-    """按 UTF-8 / GB18030 解码 CSV 为结构化表格块。"""
+    """按 UTF-8 / GB18030 解码 CSV 为结构化表格块（保留普通字符 ``^`` 原样）。"""
     text = decode_text_bytes(raw_bytes)
     reader = csv.reader(io.StringIO(text))
     rows: list[list[str]] = []
@@ -3534,6 +3638,7 @@ def decode_csv(raw_bytes: bytes) -> DecodedDocument:
                 text=full_text,
                 table_rows=rows,
                 layer=ContentLayer.BODY,
+                table_span_meta={"vmerge_coords": [], "explicit_vmerge_only": True},
             ),
         )
 
@@ -3597,12 +3702,18 @@ def _parse_markdown_blocks(md_text: str) -> list[DecodedBlock]:
                 idx += 1
             if table_rows:
                 table_text = "\n".join(" | ".join(row) for row in table_rows)
+                md_vmerge = [
+                    [r_idx, 0]
+                    for r_idx in range(2, len(table_rows))
+                    if table_rows[r_idx] and table_rows[r_idx][0].strip() == "^" and table_rows[r_idx - 1] and table_rows[r_idx - 1][0].strip()
+                ]
                 blocks.append(
                     DecodedBlock(
                         kind="table",
                         text=table_text,
                         table_rows=table_rows,
                         layer=ContentLayer.BODY,
+                        table_span_meta={"vmerge_coords": md_vmerge, "explicit_vmerge_only": True},
                     ),
                 )
             idx += 1
@@ -5444,6 +5555,45 @@ def decode_image(
     )
 
 
+def _pkg_version(dist_name: str, fallback: str = "builtin") -> str:
+    """安全查询已安装 Python 分发包版本，未安装时返回回退标识。"""
+    try:
+        return importlib.metadata.version(dist_name)
+    except importlib.metadata.PackageNotFoundError:
+        return fallback
+
+
+def resolve_decoder_provenance(doc_format: DocumentFormat) -> tuple[str, str]:
+    """返回各文档格式对应真实解码工具名称与版本号（绝不伪造）。"""
+    if doc_format == DocumentFormat.PDF:
+        return ("pypdfium2+pikepdf", f"pypdfium2={_pkg_version('pypdfium2')},pikepdf={_pkg_version('pikepdf')}")
+    if doc_format == DocumentFormat.DOCX:
+        return ("python-docx+ooxml", _pkg_version("python-docx"))
+    if doc_format == DocumentFormat.XLSX:
+        return ("openpyxl+calamine", f"openpyxl={_pkg_version('openpyxl')},calamine={_pkg_version('python-calamine')}")
+    if doc_format == DocumentFormat.PPTX:
+        return ("python-pptx+ooxml", _pkg_version("python-pptx"))
+    if doc_format == DocumentFormat.XLSB:
+        return ("pyxlsb+calamine", f"pyxlsb={_pkg_version('pyxlsb')},calamine={_pkg_version('python-calamine')}")
+    if doc_format == DocumentFormat.DOC:
+        return ("olefile+ms_doc_clx", _pkg_version("olefile"))
+    if doc_format == DocumentFormat.XLS:
+        return ("xlrd+calamine+olefile", f"xlrd={_pkg_version('xlrd')},calamine={_pkg_version('python-calamine')}")
+    if doc_format == DocumentFormat.PPT:
+        return ("olefile+ppt_binary", _pkg_version("olefile"))
+    if doc_format == DocumentFormat.OFD:
+        return ("ofd_xml", "builtin")
+    if doc_format == DocumentFormat.HTML:
+        return ("beautifulsoup4+lxml", f"bs4={_pkg_version('beautifulsoup4')},lxml={_pkg_version('lxml')}")
+    if doc_format == DocumentFormat.CSV:
+        return ("csv", "stdlib")
+    if doc_format == DocumentFormat.MARKDOWN:
+        return ("markdown-it-py", _pkg_version("markdown-it-py"))
+    if doc_format in (DocumentFormat.PNG, DocumentFormat.JPEG, DocumentFormat.TIFF, DocumentFormat.GIF, DocumentFormat.WEBP):
+        return ("pillow", _pkg_version("pillow"))
+    return ("text", "stdlib")
+
+
 def decode_document(
     filename: str,
     raw_bytes: bytes,
@@ -5457,7 +5607,7 @@ def decode_document(
         mime_type: 可选 MIME 类型。
 
     Returns:
-        结构化的 ``DecodedDocument`` 结果。
+        结构化的 ``DecodedDocument`` 结果（附带真实解码工具版本出处）。
     """
     if is_encrypted_ooxml_ole2(raw_bytes):
         raise CustomException(
@@ -5468,31 +5618,40 @@ def decode_document(
     doc_format = detect_document_format(filename, raw_bytes, mime_type=mime_type)
 
     if doc_format == DocumentFormat.PDF:
-        return decode_pdf(raw_bytes)
-    if doc_format == DocumentFormat.DOC:
-        return decode_doc(raw_bytes)
-    if doc_format == DocumentFormat.XLS:
-        return decode_xls(raw_bytes)
-    if doc_format == DocumentFormat.PPT:
-        return decode_ppt(raw_bytes)
-    if doc_format == DocumentFormat.XLSB:
-        return decode_xlsb(raw_bytes)
-    if doc_format == DocumentFormat.DOCX:
-        return decode_docx(raw_bytes)
-    if doc_format == DocumentFormat.XLSX:
-        return decode_xlsx(raw_bytes)
-    if doc_format == DocumentFormat.PPTX:
-        return decode_pptx(raw_bytes)
-    if doc_format == DocumentFormat.OFD:
-        return decode_ofd(raw_bytes)
-    if doc_format == DocumentFormat.HTML:
-        return decode_html(raw_bytes)
-    if doc_format == DocumentFormat.CSV:
-        return decode_csv(raw_bytes)
-    if doc_format in (DocumentFormat.PNG, DocumentFormat.JPEG, DocumentFormat.TIFF, DocumentFormat.GIF, DocumentFormat.WEBP):
-        return decode_image(raw_bytes, doc_format, filename=filename)
+        decoded = decode_pdf(raw_bytes)
+    elif doc_format == DocumentFormat.DOC:
+        decoded = decode_doc(raw_bytes)
+    elif doc_format == DocumentFormat.XLS:
+        decoded = decode_xls(raw_bytes)
+    elif doc_format == DocumentFormat.PPT:
+        decoded = decode_ppt(raw_bytes)
+    elif doc_format == DocumentFormat.XLSB:
+        decoded = decode_xlsb(raw_bytes)
+    elif doc_format == DocumentFormat.DOCX:
+        decoded = decode_docx(raw_bytes)
+    elif doc_format == DocumentFormat.XLSX:
+        decoded = decode_xlsx(raw_bytes)
+    elif doc_format == DocumentFormat.PPTX:
+        decoded = decode_pptx(raw_bytes)
+    elif doc_format == DocumentFormat.OFD:
+        decoded = decode_ofd(raw_bytes)
+    elif doc_format == DocumentFormat.HTML:
+        decoded = decode_html(raw_bytes)
+    elif doc_format == DocumentFormat.CSV:
+        decoded = decode_csv(raw_bytes)
+    elif doc_format in (DocumentFormat.PNG, DocumentFormat.JPEG, DocumentFormat.TIFF, DocumentFormat.GIF, DocumentFormat.WEBP):
+        decoded = decode_image(raw_bytes, doc_format, filename=filename)
+    else:
+        decoded = decode_text_or_markdown(raw_bytes, doc_format)
 
-    return decode_text_or_markdown(raw_bytes, doc_format)
+    if not decoded.decoder_tool or not decoded.decoder_version:
+        tool_name, tool_ver = resolve_decoder_provenance(decoded.doc_format)
+        decoded = replace(
+            decoded,
+            decoder_tool=decoded.decoder_tool or tool_name,
+            decoder_version=decoded.decoder_version or tool_ver,
+        )
+    return decoded
 
 
 __all__ = [
@@ -5535,6 +5694,7 @@ __all__ = [
     "probe_image_skew_angle",
     "render_pdf_page_jpeg_aligned",
     "render_pdf_page_png",
+    "resolve_decoder_provenance",
     "sample_pdf_pages",
     "slice_sub_pdf",
     "validate_zip_archive_bounded",

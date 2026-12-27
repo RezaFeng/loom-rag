@@ -95,6 +95,7 @@ class DecodedBlock:
     heading_source: str = ""
     is_toc: bool = False
     list_marker: str = ""
+    table_span_meta: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)

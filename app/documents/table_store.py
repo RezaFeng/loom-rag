@@ -6,11 +6,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import difflib
 import io
 import json
 import math
 import re
+import threading
 import zlib
 from collections import Counter
 from collections.abc import Collection, Mapping, Sequence
@@ -27,12 +29,18 @@ from sqlglot import exp
 
 from app.core.custom_exception import CustomException
 from app.core.enums import ContentLayer
-from app.documents.table_span import compile_logical_table
+from app.documents.table_span import compile_logical_table, is_markdown_separator_row
 from app.pipelines.contracts import ChunkRecord, DOMNode, UnifiedDOM
 
 DEFAULT_MIN_STRUCTURED_TABLE_ROWS = 20
 MAX_QUERY_LIMIT = 50
 DEFAULT_QUERY_LIMIT = 20
+MAX_QUERY_FILTERS = 32
+MAX_QUERY_GROUP_BY = 8
+MAX_QUERY_AGGREGATIONS = 16
+MAX_IN_FILTER_VALUES = 200
+DEFAULT_MAX_SCAN_ROWS = 1_000_000
+DEFAULT_QUERY_TIMEOUT_MS = 5_000
 FUZZY_COLUMN_CUTOFF = 0.75
 COLUMNAR_FORMAT_VERSION = "apache_parquet_zstd/v2"
 LEGACY_COLUMNAR_FORMAT_VERSION = "columnar_json_zlib/v1"
@@ -420,6 +428,50 @@ def _normalize_headers(raw_header: Sequence[str], target_width: int) -> list[tup
     return result
 
 
+def _is_heterogeneous_table(
+    raw_rows: Sequence[Sequence[str]],
+    *,
+    header_row_count: int,
+    num_cols: int,
+    merged_col_indices: Sequence[int],
+) -> bool:
+    """判定表格是否为异构或非规整合并表（行宽参差、横跨整行分组条带或多列非规整纵向合并）。
+
+    异构表应保留在检索/HTML 表达中，不导出至列式 Parquet。
+    """
+    effective_rows = [
+        [str(cell).strip() for cell in row]
+        for row in raw_rows
+        if row and any(str(cell).strip() for cell in row) and not is_markdown_separator_row([str(c) for c in row])
+    ]
+    if len(effective_rows) <= header_row_count:
+        return False
+
+    data_rows = effective_rows[header_row_count:]
+    header_width = len(effective_rows[0])
+
+    # 1. 行宽参差（如正文中穿插 2 列分组小节行或不同列数子表）
+    if any(len(row) != header_width for row in data_rows):
+        return True
+
+    # 2. 数据行内存在横跨整行或 >=3 连续列的合并条带（colspan 展开后的重复非空文本）
+    if num_cols >= 3:
+        for row in data_rows:
+            run_val = ""
+            run_len = 0
+            for cell in row:
+                if cell and cell == run_val:
+                    run_len += 1
+                    if run_len >= 3:
+                        return True
+                else:
+                    run_val = cell
+                    run_len = 1 if cell else 0
+
+    # 3. 超过半数列存在纵向合并（非规整表单矩阵，而非至多 1-2 个分组键列的规整台账）
+    return num_cols >= 3 and len(merged_col_indices) >= max(2, (num_cols // 2) + 1)
+
+
 def build_structured_table_from_rows(
     rows: Sequence[Sequence[str]],
     *,
@@ -431,16 +483,18 @@ def build_structured_table_from_rows(
     min_rows: int = DEFAULT_MIN_STRUCTURED_TABLE_ROWS,
     explicit_header_rows: int | None = None,
     vmerge_coords: Collection[tuple[int, int]] | None = None,
+    allow_caret_sentinel: bool | None = None,
 ) -> ExtractedStructuredTable | None:
     """将二维字符串行矩阵（含 ``^`` 纵向合并续行前向填充与复合表头展平）清洗为列式结构表。
 
-    若有效数据行数低于 ``min_rows`` 或无有效表头，则返回 ``None``（走文本检索轨）。
+    若有效数据行数低于 ``min_rows``、无有效表头或属于异构/非规整合并表，则返回 ``None``（保留检索/HTML 轨）。
     """
     compiled = compile_logical_table(
         rows,
         max_header_rows=3,
         explicit_header_rows=explicit_header_rows,
         vmerge_coords=vmerge_coords,
+        allow_caret_sentinel=allow_caret_sentinel,
     )
     if compiled is None or not compiled.logical_rows:
         return None
@@ -452,6 +506,14 @@ def build_structured_table_from_rows(
 
     max_width = compiled.num_cols
     if max_width < 1:
+        return None
+
+    if _is_heterogeneous_table(
+        rows,
+        header_row_count=compiled.header_row_count,
+        num_cols=max_width,
+        merged_col_indices=compiled.merged_col_indices,
+    ):
         return None
 
     normalized_headers = _normalize_headers(header_row, max_width)
@@ -600,6 +662,8 @@ def extract_structured_tables(
                     vmerge_set: set[tuple[int, int]] | None = None
                     if isinstance(raw_vmerge, Sequence):
                         vmerge_set = {(int(pair[0]), int(pair[1])) for pair in raw_vmerge if isinstance(pair, Sequence) and len(pair) == 2}
+                    explicit_only = bool(span_meta.get("explicit_vmerge_only")) if isinstance(span_meta, Mapping) else False
+                    allow_caret = False if (explicit_only or vmerge_set is not None) else None
                     built = build_structured_table_from_rows(
                         node.table_rows,
                         table_index=table_counter,
@@ -610,6 +674,7 @@ def extract_structured_tables(
                         min_rows=threshold,
                         explicit_header_rows=explicit_hdr,
                         vmerge_coords=vmerge_set,
+                        allow_caret_sentinel=allow_caret,
                     )
                     if built is not None:
                         extracted.append(built)
@@ -1502,13 +1567,23 @@ def execute_arrow_table_query(
     arrow_table: pa.Table,
     table_meta: Mapping[str, Any],
     query_spec: Mapping[str, Any],
+    *,
+    max_scan_rows: int = DEFAULT_MAX_SCAN_ROWS,
+    timeout_ms: int = DEFAULT_QUERY_TIMEOUT_MS,
 ) -> dict[str, Any]:
     """在锁定只读 DuckDB 沙箱中对 PyArrow 表执行 SQLGlot 校验后的参数化只读查询 DSL。
 
     支持 ``select``、``filters``（``eq/ne/gt/gte/lt/lte/in/contains``）、``group_by``、
     ``aggregations``（``count/sum/avg/min/max``）、``order_by``、``limit <= 50`` 硬截断、
-    白名单列名校验与 ``difflib`` 模糊纠偏，以及截断前全量命中集的 ``summary_stats`` 统计。
+    白名单列名校验与 ``difflib`` 模糊纠偏，以及截断前全量命中集的 ``summary_stats`` 统计与资源预算拦截。
     """
+    if arrow_table.num_rows > max(1, int(max_scan_rows)):
+        raise CustomException(
+            status_code=413,
+            detail=f"ERR_TABLE_QUERY_BUDGET_EXCEEDED: 表格行数 {arrow_table.num_rows} 超出单次查询扫描预算 {max_scan_rows}",
+            custom_code=41303,
+        )
+
     raw_schema = table_meta.get("schema")
     schema_obj: Mapping[str, Any] = raw_schema if isinstance(raw_schema, Mapping) else {}
     raw_cols_candidate = schema_obj.get("columns")
@@ -1562,10 +1637,16 @@ def execute_arrow_table_query(
     else:
         effective_limit = min(raw_limit, MAX_QUERY_LIMIT)
 
-    # 1. 解析并白名单校验 filters
+    # 1. 解析并白名单校验 filters（含数量与 IN 列表预算限制）
     raw_filters = query_spec.get("filters") or []
     if not isinstance(raw_filters, Sequence) or isinstance(raw_filters, (str, bytes)):
         raise CustomException(status_code=400, detail="filters 必须为过滤条件列表", custom_code=40042)
+    if len(raw_filters) > MAX_QUERY_FILTERS:
+        raise CustomException(
+            status_code=400,
+            detail=f"ERR_TABLE_QUERY_BUDGET_EXCEEDED: filters 条件数 {len(raw_filters)} 超出上限 {MAX_QUERY_FILTERS}",
+            custom_code=40049,
+        )
 
     resolved_filters: list[tuple[str, str, Any]] = []
     for item in raw_filters:
@@ -1581,6 +1662,13 @@ def execute_arrow_table_query(
                 detail=f"不支持的过滤操作符 '{raw_op}'，仅允许: {', '.join(sorted(SUPPORTED_FILTER_OPS))}",
                 custom_code=40042,
             )
+        val = item.get("value")
+        if raw_op == "in" and isinstance(val, (list, tuple, set)) and len(val) > MAX_IN_FILTER_VALUES:
+            raise CustomException(
+                status_code=400,
+                detail=f"ERR_TABLE_QUERY_BUDGET_EXCEEDED: in 过滤值数量 {len(val)} 超出上限 {MAX_IN_FILTER_VALUES}",
+                custom_code=40049,
+            )
         col_name = _resolve_column_name(
             raw_col,
             valid_columns=valid_columns,
@@ -1588,12 +1676,18 @@ def execute_arrow_table_query(
             auto_correct=auto_correct,
             corrections=corrections,
         )
-        resolved_filters.append((col_name, raw_op, item.get("value")))
+        resolved_filters.append((col_name, raw_op, val))
 
-    # 2. 解析并校验 group_by 与 aggregations
+    # 2. 解析并校验 group_by 与 aggregations（含维度与聚合数量预算限制）
     raw_group_by = query_spec.get("group_by") or []
     if not isinstance(raw_group_by, Sequence) or isinstance(raw_group_by, (str, bytes)):
         raise CustomException(status_code=400, detail="group_by 必须为列名列表", custom_code=40043)
+    if len(raw_group_by) > MAX_QUERY_GROUP_BY:
+        raise CustomException(
+            status_code=400,
+            detail=f"ERR_TABLE_QUERY_BUDGET_EXCEEDED: group_by 列数 {len(raw_group_by)} 超出上限 {MAX_QUERY_GROUP_BY}",
+            custom_code=40049,
+        )
     resolved_group_by: list[str] = list(
         dict.fromkeys(
             _resolve_column_name(
@@ -1610,6 +1704,12 @@ def execute_arrow_table_query(
     raw_aggregations = query_spec.get("aggregations") or []
     if not isinstance(raw_aggregations, Sequence) or isinstance(raw_aggregations, (str, bytes)):
         raise CustomException(status_code=400, detail="aggregations 必须为聚合规则列表", custom_code=40043)
+    if len(raw_aggregations) > MAX_QUERY_AGGREGATIONS:
+        raise CustomException(
+            status_code=400,
+            detail=f"ERR_TABLE_QUERY_BUDGET_EXCEEDED: aggregations 数量 {len(raw_aggregations)} 超出上限 {MAX_QUERY_AGGREGATIONS}",
+            custom_code=40049,
+        )
 
     resolved_aggs: list[tuple[str, str, str]] = []
     for agg in raw_aggregations:
@@ -1789,18 +1889,40 @@ def execute_arrow_table_query(
     validate_readonly_duckdb_sql(summary_sql, allowed_columns=sql_allowed_columns)
     validate_readonly_duckdb_sql(main_sql, allowed_columns=sql_allowed_columns)
 
-    # 8. 在锁定只读内存 DuckDB 沙箱中执行参数化查询与全量统计
+    # 8. 在锁定只读内存 DuckDB 沙箱中执行参数化查询与全量统计（带超时中断保护）
     conn = create_locked_duckdb_sandbox(arrow_table)
+    timed_out = threading.Event()
+    timer: threading.Timer | None = None
+    effective_timeout_ms = max(1, int(timeout_ms)) if timeout_ms is not None else DEFAULT_QUERY_TIMEOUT_MS
+    if effective_timeout_ms > 0:
+
+        def _interrupt_conn() -> None:
+            timed_out.set()
+            with contextlib.suppress(Exception):
+                conn.interrupt()
+
+        timer = threading.Timer(effective_timeout_ms / 1000.0, _interrupt_conn)
+        timer.daemon = True
+        timer.start()
+
     try:
         summary_row = conn.execute(summary_sql, where_params).fetchone()
         fetched_rows = conn.execute(main_sql, where_params).fetchall()
     except duckdb.Error as exc:
+        if timed_out.is_set() or isinstance(exc, duckdb.InterruptException):
+            raise CustomException(
+                status_code=408,
+                detail=f"ERR_TABLE_QUERY_TIMEOUT: DuckDB 只读沙箱查询超过时间预算 ({effective_timeout_ms}ms)",
+                custom_code=40848,
+            ) from exc
         raise CustomException(
             status_code=400,
             detail=f"DuckDB 只读沙箱查询执行失败: {exc}",
             custom_code=40048,
         ) from exc
     finally:
+        if timer is not None:
+            timer.cancel()
         conn.close()
 
     total_filtered_rows = int(summary_row[0]) if summary_row is not None and summary_row[0] is not None else 0

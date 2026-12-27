@@ -39,6 +39,7 @@ from app.documents.decoders import (
     decode_xlsb,
     decode_xlsx,
     detect_document_format,
+    resolve_decoder_provenance,
 )
 from app.documents.figure_triage import (
     FigureCandidate,
@@ -52,6 +53,7 @@ from app.documents.structure_analyzer import repair_dom_structure
 from app.documents.window_runner import (
     CancelCheckCallback,
     PageVisionResolver,
+    RunCancelledError,
     VisionResolvedPage,
     WindowBudgetConfig,
     WindowCheckpointLoader,
@@ -62,7 +64,7 @@ from app.documents.window_runner import (
     coalesce_page_ranges,
     plan_page_windows,
 )
-from app.integrations.vision_spi import VisionProviderRegistry
+from app.integrations.vision_spi import VisionProviderError, VisionProviderRegistry
 from app.pipelines.contracts import (
     ChunkRecord,
     DOMNode,
@@ -430,6 +432,7 @@ PARSING_OPERATOR_SPECS: tuple[OperatorSpec, ...] = (
             "max_window_pixels",
             "mixed_missing",
             "prefer_layout",
+            "max_vision_pages",
         ),
         param_schema={
             "window_pages": {
@@ -457,6 +460,11 @@ PARSING_OPERATOR_SPECS: tuple[OperatorSpec, ...] = (
             },
             "prefer_layout": {
                 "type": "bool",
+            },
+            "max_vision_pages": {
+                "type": "int",
+                "min": 0,
+                "max": 10_000,
             },
         },
         failure_semantics="degrade_or_fail",
@@ -488,6 +496,7 @@ PARSING_OPERATOR_SPECS: tuple[OperatorSpec, ...] = (
             "max_window_pixels",
             "mixed_missing",
             "prefer_layout",
+            "max_vision_pages",
         ),
         param_schema={
             "window_pages": {
@@ -515,6 +524,11 @@ PARSING_OPERATOR_SPECS: tuple[OperatorSpec, ...] = (
             },
             "prefer_layout": {
                 "type": "bool",
+            },
+            "max_vision_pages": {
+                "type": "int",
+                "min": 0,
+                "max": 10_000,
             },
         },
         failure_semantics="degrade_or_fail",
@@ -806,6 +820,28 @@ def _decoded_to_unit_stream(
     if extra_warnings:
         warnings.extend(extra_warnings)
 
+    tool_name = decoded.decoder_tool
+    tool_ver = decoded.decoder_version
+    if not tool_name or not tool_ver:
+        resolved_tool, resolved_ver = resolve_decoder_provenance(decoded.doc_format)
+        tool_name = tool_name or resolved_tool
+        tool_ver = tool_ver or resolved_ver
+
+    stream_metrics: dict[str, Any] = {
+        "input_bytes": len(source.raw_bytes),
+        "page_count": len(unit_pages),
+        "media_count": decoded.media_count,
+        "unique_asset_count": len(decoded.assets),
+        "doc_format": decoded.doc_format.value,
+        "decoder": {
+            "tool": tool_name,
+            "version": tool_ver,
+            "format": decoded.doc_format.value,
+        },
+    }
+    if decoded.signature_metadata:
+        stream_metrics["signatures"] = list(decoded.signature_metadata)
+
     return UnitStream(
         source=source,
         input_family=input_family,
@@ -821,13 +857,7 @@ def _decoded_to_unit_stream(
         warnings=warnings,
         assets=dict(decoded.assets),
         outline=list(decoded.outline),
-        metrics={
-            "input_bytes": len(source.raw_bytes),
-            "page_count": len(unit_pages),
-            "media_count": decoded.media_count,
-            "unique_asset_count": len(decoded.assets),
-            "doc_format": decoded.doc_format.value,
-        },
+        metrics=stream_metrics,
     )
 
 
@@ -930,6 +960,7 @@ def _decode_image_to_stream(
     ]
     red_seal_pages = [page.page_no for page in pages if page.has_red_seal]
     deskew_pages = [{"page_no": page.page_no, "skew_angle": page.skew_angle} for page in pages if page.needs_deskew]
+    tool_name, tool_ver = resolve_decoder_provenance(doc_format)
     return UnitStream(
         source=source,
         input_family="image",
@@ -948,6 +979,11 @@ def _decode_image_to_stream(
             "page_count": page_count,
             "media_count": page_count,
             "doc_format": doc_format.value,
+            "decoder": {
+                "tool": decoded.decoder_tool or tool_name,
+                "version": decoded.decoder_version or tool_ver,
+                "format": doc_format.value,
+            },
             "red_seal_pages": red_seal_pages,
             "deskew_pages": deskew_pages,
             "page_skew_angles": {page.page_no: page.skew_angle for page in pages},
@@ -2087,9 +2123,37 @@ def build_ingest_handlers(
         resumed_skipped_pages = 0
         window_count = len(plans)
 
+        raw_page_budget = context.get("max_vision_pages", params.get("max_vision_pages"))
+        max_vision_pages: int | None = int(raw_page_budget) if raw_page_budget is not None else None
+
         if vision_pages_total > 0:
             is_pure_scan = len(stream.pages) > 0 and vision_pages_total == len(stream.pages)
-            if active_resolver is None:
+            if max_vision_pages is not None and max_vision_pages <= 0:
+                if is_pure_scan and not allow_partial:
+                    raise CustomException(
+                        status_code=422,
+                        detail="ERR_VISION_BUDGET_EXHAUSTED: 视觉页预算为 0，无法解析纯扫描文档",
+                        custom_code=42201,
+                    )
+                if allow_partial:
+                    for page in vision_needed_pages:
+                        page.vision_skipped = True
+                        skipped_pages += 1
+                    stream.warnings.append(
+                        {
+                            "code": "PARTIAL_VISION_SKIPPED",
+                            "reason": "vision_budget_exhausted",
+                            "skipped_pages": [page.page_no for page in vision_needed_pages],
+                            "message": f"视觉页预算为 0（零调用），已按 allow_partial 策略跳过 {skipped_pages} 个扫描或乱码页",
+                        },
+                    )
+                else:
+                    raise CustomException(
+                        status_code=422,
+                        detail="ERR_PARTIAL_VISION_REQUIRED: 视觉页预算为 0，严格模式阻止缺页发布",
+                        custom_code=42205,
+                    )
+            elif active_resolver is None:
                 if is_pure_scan:
                     raise CustomException(
                         status_code=422,
@@ -2103,6 +2167,7 @@ def build_ingest_handlers(
                     stream.warnings.append(
                         {
                             "code": "PARTIAL_VISION_SKIPPED",
+                            "reason": "no_vision_provider",
                             "skipped_pages": [page.page_no for page in vision_needed_pages],
                             "message": f"文档包含 {skipped_pages} 个扫描或乱码页，未配置视觉服务已按降级策略跳过",
                         },
@@ -2115,6 +2180,8 @@ def build_ingest_handlers(
                     )
             else:
                 skipped_page_nos: list[int] = []
+                outage_page_nos: list[int] = []
+                budget_exhausted_pages: list[int] = []
                 resolver_kwargs = _build_vision_resolver_kwargs(
                     active_resolver,
                     prefer_layout=prefer_layout,
@@ -2137,8 +2204,44 @@ def build_ingest_handlers(
                     for range_start, range_end in coalesced_ranges:
                         for page_no in range(range_start, range_end + 1):
                             page = pages_by_no[page_no]
+                            if max_vision_pages is not None and provider_calls >= max_vision_pages:
+                                if allow_partial:
+                                    page.vision_skipped = True
+                                    skipped_pages += 1
+                                    budget_exhausted_pages.append(page_no)
+                                    continue
+                                raise CustomException(
+                                    status_code=422,
+                                    detail=f"ERR_PARTIAL_VISION_REQUIRED: 第 {page_no} 页触发视觉页预算上限 ({max_vision_pages})，严格模式阻止缺页发布",
+                                    custom_code=42205,
+                                )
+
                             page_bytes, page_mime = _build_unit_page_vision_payload(page, stream)
-                            resolved = await active_resolver(page_no, page_bytes, page_mime, **resolver_kwargs)
+                            try:
+                                resolved = await active_resolver(page_no, page_bytes, page_mime, **resolver_kwargs)
+                            except RunCancelledError:
+                                raise
+                            except (CustomException, VisionProviderError, TimeoutError, ConnectionError, OSError, RuntimeError) as exc:
+                                provider_calls += 1
+                                if allow_partial:
+                                    page.vision_skipped = True
+                                    skipped_pages += 1
+                                    outage_page_nos.append(page_no)
+                                    stream.warnings.append(
+                                        {
+                                            "code": "VISION_OUTAGE_PAGE_SKIPPED",
+                                            "page_no": page_no,
+                                            "reason": str(exc)[:300],
+                                            "message": f"第 {page_no} 页视觉服务中断，已按 allow_partial 策略跳过并标出缺页",
+                                        },
+                                    )
+                                    continue
+                                raise CustomException(
+                                    status_code=502,
+                                    detail=f"ERR_VISION_OUTAGE_STRICT: 第 {page_no} 页视觉服务中断，严格模式阻止缺页发布: {exc}",
+                                    custom_code=50201,
+                                ) from exc
+
                             provider_calls += 1
                             if resolved is not None:
                                 page.vision_text = resolved.text
@@ -2203,8 +2306,27 @@ def build_ingest_handlers(
                     stream.warnings.append(
                         {
                             "code": "PARTIAL_VISION_SKIPPED",
+                            "reason": "empty_vision_result",
                             "skipped_pages": skipped_page_nos,
                             "message": f"第 {skipped_page_nos} 页视觉解析为空，已按降级策略跳过",
+                        },
+                    )
+                if budget_exhausted_pages:
+                    stream.warnings.append(
+                        {
+                            "code": "PARTIAL_VISION_SKIPPED",
+                            "reason": "vision_budget_exhausted",
+                            "skipped_pages": budget_exhausted_pages,
+                            "message": f"第 {budget_exhausted_pages} 页超出视觉页预算，已按 allow_partial 策略跳过",
+                        },
+                    )
+                if outage_page_nos:
+                    stream.warnings.append(
+                        {
+                            "code": "PARTIAL_VISION_SKIPPED",
+                            "reason": "vision_service_outage",
+                            "skipped_pages": outage_page_nos,
+                            "message": f"第 {outage_page_nos} 页视觉服务中断，已按 allow_partial 策略跳过",
                         },
                     )
 
@@ -2480,6 +2602,7 @@ def build_ingest_handlers(
         if stream.vision_resolved:
             vision_texts: dict[int, str] = {}
             vision_precisions: dict[int, BBoxPrecision] = {}
+            vision_providers: dict[int, str] = {}
             for page in stream.pages:
                 parts: list[str] = []
                 if page.vision_text and page.vision_text.strip():
@@ -2491,6 +2614,8 @@ def build_ingest_handlers(
                 if parts:
                     vision_texts[page.page_no] = "\n\n".join(parts)
                     vision_precisions[page.page_no] = page.vision_precision or BBoxPrecision.PAGE_ANCHOR
+                    if page.vision_provider:
+                        vision_providers[page.page_no] = page.vision_provider
 
             # 上游 vision.resolve 已完成视觉解析，传入 vision_resolver=None 杜绝重复调用外部提供方，同时保留窗口检查点与断点续跑。
             dom, _checkpoints = await runner.run(
@@ -2500,6 +2625,7 @@ def build_ingest_handlers(
                 allow_partial_vision=allow_partial,
                 vision_texts=vision_texts,
                 vision_precisions=vision_precisions,
+                vision_providers=vision_providers,
                 vision_resolver=None,
                 on_window_checkpoint=effective_checkpoint_sink,
                 save_window_checkpoint=effective_saver,
@@ -2532,6 +2658,10 @@ def build_ingest_handlers(
 
         if isinstance(stream.metrics.get("vision"), dict) and "_vision_metrics" not in context:
             context["_vision_metrics"] = dict(stream.metrics["vision"])
+        if isinstance(stream.metrics.get("decoder"), dict):
+            context["_decoder_provenance"] = dict(stream.metrics["decoder"])
+        if isinstance(stream.metrics.get("signatures"), list):
+            context["_signature_metadata"] = list(stream.metrics["signatures"])
         return dom
 
     def _handle_structure_repair(

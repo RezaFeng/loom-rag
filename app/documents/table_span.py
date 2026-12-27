@@ -77,6 +77,7 @@ def _detect_header_row_count(
     max_header_rows: int,
     explicit_header_rows: int | None,
     vmerge_coords: Collection[tuple[int, int]] | None,
+    allow_caret_sentinel: bool = True,
 ) -> int:
     """识别复合多级表头行数（兼顾横向合并父表头与纵向 ``^`` 合并表头列，绝不误吞数据行）。"""
     total_rows = len(rows)
@@ -99,7 +100,7 @@ def _detect_header_row_count(
 
         for col_idx in range(width):
             cell_val = candidate[col_idx].strip()
-            is_vmerge = (coord_set is not None and (header_count, col_idx) in coord_set) or cell_val == CARET_ROWSPAN_SENTINEL
+            is_vmerge = (coord_set is not None and (header_count, col_idx) in coord_set) or (allow_caret_sentinel and cell_val == CARET_ROWSPAN_SENTINEL)
             if col_idx in accumulated_hspan_cols:
                 if cell_val and not is_vmerge:
                     if _PURE_NUMERIC_LIKE_PATTERN.match(cell_val):
@@ -124,15 +125,16 @@ def _flatten_header_rows(
     num_cols: int,
     *,
     vmerge_coords: Collection[tuple[int, int]] | None,
+    allow_caret_sentinel: bool = True,
 ) -> list[str]:
-    """将单行或多行复合表头展平为单行规范列名（如 ``允许偏差(mm)/立杆``），彻底剔除 ``^`` 占位符。"""
+    """将单行或多行复合表头展平为单行规范列名（如 ``允许偏差(mm)/立杆``），彻底剔除合并占位符。"""
     coord_set = set(vmerge_coords) if vmerge_coords is not None else None
     flattened: list[str] = []
     for col_idx in range(num_cols):
         segments: list[str] = []
         for row_idx, row in enumerate(header_rows):
             raw_val = sanitize_table_cell(row[col_idx]) if col_idx < len(row) else ""
-            is_vmerge = (coord_set is not None and (row_idx, col_idx) in coord_set) or raw_val == CARET_ROWSPAN_SENTINEL
+            is_vmerge = (coord_set is not None and (row_idx, col_idx) in coord_set) or (allow_caret_sentinel and raw_val == CARET_ROWSPAN_SENTINEL)
             if not raw_val or is_vmerge:
                 continue
             if not segments or segments[-1] != raw_val:
@@ -147,17 +149,12 @@ def compile_logical_table(
     max_header_rows: int = 3,
     explicit_header_rows: int | None = None,
     vmerge_coords: Collection[tuple[int, int]] | None = None,
+    allow_caret_sentinel: bool | None = None,
 ) -> LogicalTableGrid | None:
     """将含 ``^`` 续行标记或显式 ``vmerge_coords`` 的二维表编译为逻辑前向填充网格与 ``safeCut`` 行组。
 
-    Args:
-        raw_rows: 解码器或 DOM 节点原始二维字符串表（可包含 ``^`` 纵向合并标记及 Markdown 分隔行）。
-        max_header_rows: 自动探测复合多级表头的最大行数上限，默认 3。
-        explicit_header_rows: 可选显式指定的表头行数。
-        vmerge_coords: 可选由底层解码器记录的 ``(row_idx, col_idx)`` 纵向续行坐标集合。
-
-    Returns:
-        完成前向填充与 ``safeCut`` 级联分组的 ``LogicalTableGrid``；无有效表内容时返回 ``None``。
+    当显式提供 ``vmerge_coords``（即使为空集合）且未覆盖 ``allow_caret_sentinel`` 时，
+    仅将 ``vmerge_coords`` 内的单元格视作纵向合并续行，原样保留普通字符 ``^``。
     """
     filtered_rows: list[list[str]] = []
     orig_to_filtered_row: dict[int, int] = {}
@@ -182,17 +179,20 @@ def compile_logical_table(
     remapped_coords: set[tuple[int, int]] | None = None
     if vmerge_coords is not None:
         remapped_coords = {(orig_to_filtered_row[r_idx], c_idx) for r_idx, c_idx in vmerge_coords if r_idx in orig_to_filtered_row and 0 <= c_idx < num_cols}
+    use_caret_sentinel = (remapped_coords is None) if allow_caret_sentinel is None else bool(allow_caret_sentinel)
 
     header_row_count = _detect_header_row_count(
         padded_rows,
         max_header_rows=max_header_rows,
         explicit_header_rows=explicit_header_rows,
         vmerge_coords=remapped_coords,
+        allow_caret_sentinel=use_caret_sentinel,
     )
     header_row = _flatten_header_rows(
         padded_rows[:header_row_count],
         num_cols,
         vmerge_coords=remapped_coords,
+        allow_caret_sentinel=use_caret_sentinel,
     )
     raw_data_rows = [list(row) for row in padded_rows[header_row_count:]]
     data_count = len(raw_data_rows)
@@ -213,7 +213,7 @@ def compile_logical_table(
         full_row_idx = data_row_idx + header_row_count
         if remapped_coords is not None and (full_row_idx, col_idx) in remapped_coords:
             return True
-        return raw_data_rows[data_row_idx][col_idx].strip() == CARET_ROWSPAN_SENTINEL
+        return use_caret_sentinel and raw_data_rows[data_row_idx][col_idx].strip() == CARET_ROWSPAN_SENTINEL
 
     logical_rows: list[list[str]] = []
     last_anchor_by_col = [""] * num_cols
@@ -342,8 +342,9 @@ def format_table_str_lines(
     rows: Sequence[Sequence[str]],
     *,
     row_offset: int = 1,
+    allow_caret_sentinel: bool = True,
 ) -> str:
-    """将前向填充后的表格数据行线性化为无管道符的 ``列名=值`` STR 行记录文本（零 ``^`` 泄露）。"""
+    """将前向填充后的表格数据行线性化为无管道符的 ``列名=值`` STR 行记录文本。"""
     if not rows:
         return ""
 
@@ -353,7 +354,7 @@ def format_table_str_lines(
         pairs: list[str] = []
         for col_idx, cell in enumerate(row):
             val = sanitize_table_cell(cell, escape_pipes=True)
-            if not val or val == CARET_ROWSPAN_SENTINEL:
+            if not val or (allow_caret_sentinel and val == CARET_ROWSPAN_SENTINEL):
                 continue
             col_name = clean_headers[col_idx] if col_idx < len(clean_headers) else f"列{col_idx + 1}"
             pairs.append(f"{col_name}={val}")
@@ -369,15 +370,16 @@ def format_table_markdown(
     kv_header: Mapping[str, str] | None = None,
     include_str_lines: bool = False,
     row_offset: int = 1,
+    allow_caret_sentinel: bool = True,
 ) -> str:
-    """渲染克隆表头与 KV 上下文的 Markdown 表格片段，确保无 ``^`` 泄露且单元格内管道符安全转义。"""
+    """渲染克隆表头与 KV 上下文的 Markdown 表格片段，确保单元格内管道符安全转义并按需保留普通字符 ``^``。"""
     width = max(
         len(header_row),
         *(len(row) for row in rows),
         1,
     )
     padded_header = [sanitize_table_cell(header_row[idx], escape_pipes=True) if idx < len(header_row) else "" for idx in range(width)]
-    cleaned_header = ["" if val == CARET_ROWSPAN_SENTINEL else val for val in padded_header]
+    cleaned_header = ["" if (allow_caret_sentinel and val == CARET_ROWSPAN_SENTINEL) else val for val in padded_header]
 
     lines: list[str] = []
     if kv_header:
@@ -398,7 +400,7 @@ def format_table_markdown(
         rendered_cells: list[str] = []
         for col_idx in range(width):
             raw_cell = sanitize_table_cell(row[col_idx], escape_pipes=True) if col_idx < len(row) else ""
-            if raw_cell == CARET_ROWSPAN_SENTINEL:
+            if allow_caret_sentinel and raw_cell == CARET_ROWSPAN_SENTINEL:
                 cell_val = last_vals[col_idx]
             else:
                 cell_val = raw_cell
@@ -409,7 +411,12 @@ def format_table_markdown(
 
     markdown_block = "\n".join(lines)
     if include_str_lines and sanitized_rows:
-        str_block = format_table_str_lines(cleaned_header, sanitized_rows, row_offset=row_offset)
+        str_block = format_table_str_lines(
+            cleaned_header,
+            sanitized_rows,
+            row_offset=row_offset,
+            allow_caret_sentinel=allow_caret_sentinel,
+        )
         if str_block:
             return f"{markdown_block}\n\n{str_block}"
     return markdown_block

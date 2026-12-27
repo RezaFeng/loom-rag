@@ -789,12 +789,15 @@ def chunk_unified_dom(
         vmerge_set: set[tuple[int, int]] | None = None
         if isinstance(raw_vmerge, Sequence):
             vmerge_set = {(int(pair[0]), int(pair[1])) for pair in raw_vmerge if isinstance(pair, Sequence) and len(pair) == 2}
+        explicit_only = bool(span_meta.get("explicit_vmerge_only")) if isinstance(span_meta, Mapping) else False
+        allow_caret = not (explicit_only or vmerge_set is not None)
 
         compiled = compile_logical_table(
             raw_rows,
             max_header_rows=3,
             explicit_header_rows=explicit_hdr,
             vmerge_coords=vmerge_set,
+            allow_caret_sentinel=allow_caret,
         )
         if compiled is None:
             return
@@ -805,6 +808,7 @@ def chunk_unified_dom(
                 [],
                 kv_header=node.kv_header,
                 include_str_lines=False,
+                allow_caret_sentinel=allow_caret,
             )
             drafts.append(
                 _ChunkDraft(
@@ -818,8 +822,16 @@ def chunk_unified_dom(
             )
             return
 
+        raw_row_pages = span_meta.get("row_pages") if isinstance(span_meta, Mapping) else None
+        data_row_pages: list[int] = (
+            [int(rp["page_no"]) for rp in raw_row_pages[compiled.header_row_count :] if isinstance(rp, Mapping) and isinstance(rp.get("page_no"), int)]
+            if isinstance(raw_row_pages, Sequence) and len(raw_row_pages) > compiled.header_row_count
+            else []
+        )
+
         batches = partition_table_rows_safecut(compiled, max_rows_per_chunk=max_table_rows_per_chunk)
         row_cursor = 1
+        data_offset = 0
         for batch_rows in batches:
             formatted = format_table_markdown(
                 compiled.header_row,
@@ -827,12 +839,50 @@ def chunk_unified_dom(
                 kv_header=node.kv_header,
                 include_str_lines=table_str_augment,
                 row_offset=row_cursor,
+                allow_caret_sentinel=allow_caret,
             )
-            row_cursor += len(batch_rows)
+            batch_len = len(batch_rows)
+            batch_page_slice = data_row_pages[data_offset : data_offset + batch_len] if data_row_pages else []
+            distinct_pages = sorted(set(batch_page_slice))
+            if len(distinct_pages) > 1:
+                batch_nodes = [
+                    DOMNode(
+                        node_id=node.node_id,
+                        parent_id=node.parent_id,
+                        kind=node.kind,
+                        title=node.title,
+                        text=node.text,
+                        level=node.level,
+                        layer=node.layer,
+                        page_no=pno,
+                        bbox=list(node.bbox),
+                        precision=node.precision,
+                    )
+                    for pno in distinct_pages
+                ]
+            elif len(distinct_pages) == 1 and distinct_pages[0] != node.page_no:
+                batch_nodes = [
+                    DOMNode(
+                        node_id=node.node_id,
+                        parent_id=node.parent_id,
+                        kind=node.kind,
+                        title=node.title,
+                        text=node.text,
+                        level=node.level,
+                        layer=node.layer,
+                        page_no=distinct_pages[0],
+                        bbox=list(node.bbox),
+                        precision=node.precision,
+                    ),
+                ]
+            else:
+                batch_nodes = [node]
+            row_cursor += batch_len
+            data_offset += batch_len
             drafts.append(
                 _ChunkDraft(
                     kind="table",
-                    nodes=[node],
+                    nodes=batch_nodes,
                     heading_stack=list(heading_stack),
                     raw_text=formatted,
                     section_heading=section_heading,

@@ -183,6 +183,7 @@ class BaseConfig(BaseSettings):
     MODEL_PADDLEOCR_NAME: str = ""
     MODEL_MINERU_NAME: str = ""
     MODEL_VISION_PROTOCOL: str = "custom"
+    MODEL_VISION_MAX_PAGES_PER_DOC: int = 500
     MODEL_VISION_MAX_ELEMENTS_PER_DOC: int = 48
     MODEL_VISION_MAX_VLM_ELEMENTS_PER_DOC: int = 24
     MODEL_EMBEDDING_NAME: str = ""
