@@ -864,6 +864,18 @@ class OutboxEventOut(BaseModel):
         description="全局单调递增事件序号",
         examples=[1],
     )
+    kb_id: str | None = Field(
+        default=None,
+        max_length=64,
+        description="事件所属知识库标识",
+        examples=["default-kb"],
+    )
+    dedup_key: str | None = Field(
+        default=None,
+        max_length=128,
+        description="稳定幂等去重键（重投保持不变）",
+        examples=["upsert:0194b1a0:v1:build1"],
+    )
     doc_uid: str = Field(
         ...,
         min_length=1,

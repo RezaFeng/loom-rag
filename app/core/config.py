@@ -4,6 +4,7 @@
 # @File    : config.py
 """应用配置定义与多环境加载。"""
 
+import hashlib
 import json
 import os
 import tempfile
@@ -76,12 +77,14 @@ def resolve_env_files(env_name: str) -> list[Path]:
 
 @dataclass(frozen=True)
 class ServiceCredential:
-    """服务令牌绑定的不可变租户与知识库授权凭据。"""
+    """服务令牌绑定的不可变租户、主体身份、角色与知识库授权凭据。"""
 
     tenant_id: str
     authorized_kb_ids: tuple[str, ...]
     allow_historical: bool = False
     kb_id: str | None = None
+    principal_id: str | None = None
+    role: str = "admin"
 
 
 class BaseConfig(BaseSettings):
@@ -355,11 +358,26 @@ class BaseConfig(BaseSettings):
                 if kb_id not in seen_kbs:
                     raise ValueError("服务凭据 kb_id 必须包含在 authorized_kb_ids 中")
 
+            raw_principal_id = entry.get("principal_id")
+            if raw_principal_id is not None:
+                if not isinstance(raw_principal_id, str) or not raw_principal_id.strip() or len(raw_principal_id.strip()) > 64:
+                    raise ValueError("服务凭据 principal_id 必须为 1~64 字符的非空字符串")
+                principal_id = raw_principal_id.strip()
+            else:
+                principal_id = f"svc-{hashlib.sha256(token_key.strip().encode('utf-8')).hexdigest()[:12]}"
+
+            raw_role = entry.get("role", entry.get("scope", "admin"))
+            if not isinstance(raw_role, str) or not raw_role.strip() or len(raw_role.strip()) > 32:
+                raise ValueError("服务凭据 role/scope 必须为 1~32 字符的非空字符串")
+            role = raw_role.strip().lower()
+
             credentials[token_key.strip()] = ServiceCredential(
                 tenant_id=tenant_id,
                 authorized_kb_ids=tuple(deduped_kbs),
                 allow_historical=raw_allow_historical,
                 kb_id=kb_id,
+                principal_id=principal_id,
+                role=role,
             )
 
         return credentials

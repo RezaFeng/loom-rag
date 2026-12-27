@@ -1838,6 +1838,7 @@ async def create_manual_retry_run(
     parent_run_uid: str,
     actor: str = "operator",
     reason: str | None = None,
+    idempotency_key: str | None = None,
     trace_id: str | None = None,
     clock: Clock = default_clock,
     auto_commit: bool = True,
@@ -1863,6 +1864,36 @@ async def create_manual_retry_run(
             retryable=False,
             trace_id=trace_id,
         )
+
+    cleaned_key = idempotency_key.strip() if isinstance(idempotency_key, str) and idempotency_key.strip() else None
+    if cleaned_key is not None:
+        existing_children = list(
+            (
+                await db.execute(
+                    select(KbIngestRun)
+                    .where(
+                        KbIngestRun.tenant_id == tenant_id,
+                        KbIngestRun.kb_id == kb_id,
+                        KbIngestRun.parent_run_uid == parent_run.run_uid,
+                    )
+                    .order_by(KbIngestRun.id.desc()),
+                )
+            )
+            .scalars()
+            .all(),
+        )
+        for child in existing_children:
+            cp = child.checkpoint_json if isinstance(child.checkpoint_json, dict) else {}
+            if cp.get("retry_idempotency_key") == cleaned_key:
+                return TransitionResult(
+                    applied=False,
+                    conflict_kind=TransitionConflictKind.REPLAY_IDEMPOTENT,
+                    reason="manual_retry_idempotent_hit",
+                    stage="create_manual_retry_run",
+                    retryable=False,
+                    trace_id=trace_id,
+                    data=child,
+                )
 
     if str(parent_run.run_status) not in _MANUAL_RETRYABLE_STATUSES:
         raise TransitionConflictError(
@@ -1898,6 +1929,16 @@ async def create_manual_retry_run(
     now = normalize_clock_time(clock())
     now_ts = int(now.timestamp())
     new_run_uid = generate_uuid7()
+    retry_checkpoint: dict[str, Any] | None = None
+    if cleaned_key is not None or reason:
+        retry_checkpoint = {
+            "retry_of_run_uid": parent_run.run_uid,
+            "operator": actor,
+            "reason": reason or "人工发起关联重试任务",
+        }
+        if cleaned_key is not None:
+            retry_checkpoint["retry_idempotency_key"] = cleaned_key
+
     new_run = KbIngestRun(
         run_uid=new_run_uid,
         tenant_id=tenant_id,
@@ -1920,7 +1961,7 @@ async def create_manual_retry_run(
         warnings_json=None,
         superseded_by_run_uid=None,
         parent_run_uid=parent_run.run_uid,
-        checkpoint_json=None,
+        checkpoint_json=retry_checkpoint,
         error_code=None,
         error_detail=None,
         revision=1,
@@ -1980,6 +2021,7 @@ async def create_manual_retry_run(
         actor=actor,
         resource_type="ingest_run",
         resource_uid=new_run_uid,
+        idempotency_key=cleaned_key,
         before_state={
             "parent_run_uid": parent_run.run_uid,
             "parent_run_status": str(parent_run.run_status),

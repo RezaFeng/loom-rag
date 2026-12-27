@@ -753,6 +753,7 @@ class QosPolicyUpdateIn(BaseModel):
     day_bulk_quota: int | None = Field(default=None, ge=0, le=1024)
     night_bulk_quota: int | None = Field(default=None, ge=0, le=1024)
     pause_bulk: bool | None = Field(default=None)
+    expected_revision: int | None = Field(default=None, ge=1)
 
 
 class ApiCredentialCreateIn(BaseModel):
@@ -760,6 +761,22 @@ class ApiCredentialCreateIn(BaseModel):
 
     name: str = Field(..., min_length=1, max_length=128)
     scope: str = Field(default="retrieve_only", min_length=1, max_length=64)
+    authorized_kb_ids: list[str] | None = Field(default=None, max_length=128)
+    allow_historical: bool = Field(default=False)
+
+
+class RunRetryIn(BaseModel):
+    """受审计重试失败入库任务请求契约。"""
+
+    reason: str = Field(..., min_length=1, max_length=512, description="人工重试的审计理由")
+    idempotency_key: str | None = Field(default=None, min_length=1, max_length=128, description="可选幂等键（支持与 Idempotency-Key 头互备）")
+
+
+class OutboxReplayIn(BaseModel):
+    """受审计重放死信发件箱事件请求契约。"""
+
+    reason: str = Field(..., min_length=1, max_length=512, description="死信重放的审计理由")
+    idempotency_key: str | None = Field(default=None, min_length=1, max_length=128, description="可选幂等键（支持与 Idempotency-Key 头互备）")
 
 
 class ReleaseBackfillIn(BaseModel):

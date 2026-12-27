@@ -176,6 +176,7 @@ def encode_read_cursor(
     offset: int,
     limit: int,
     char_offset: int = 0,
+    principal_id: str | None = None,
     node_id: str | None = None,
     page_range: tuple[int, int] | None = None,
     ttl_seconds: int = _DEFAULT_CURSOR_TTL_SECONDS,
@@ -184,8 +185,8 @@ def encode_read_cursor(
 ) -> str:
     """生成 HMAC-SHA256 签名的无状态 ``kb_read`` 分页游标。
 
-    载荷绑定 ``(tenant_id, kb_id, doc_uid, build_uid, offset, char_offset, limit)`` 与过期时间，
-    确保无服务端会话状态且杜绝篡改、重放过期及跨租户越权使用。
+    载荷绑定 ``(principal_id, tenant_id, kb_id, doc_uid, build_uid, offset, char_offset, limit)`` 与过期时间，
+    确保无服务端会话状态且杜绝篡改、重放过期、跨主体复用及跨租户越权使用。
     """
     issued_at = int(time.time()) if now_ts is None else int(now_ts)
     payload: dict[str, Any] = {
@@ -200,6 +201,8 @@ def encode_read_cursor(
         "iat": issued_at,
         "exp": issued_at + max(1, int(ttl_seconds)),
     }
+    if principal_id is not None and principal_id.strip():
+        payload["principal_id"] = principal_id.strip()
     if node_id is not None:
         payload["node_id"] = node_id
     if page_range is not None:
@@ -219,12 +222,13 @@ def decode_and_verify_read_cursor(
     expected_tenant_id: str,
     expected_kb_id: str | None = None,
     authorized_kb_ids: frozenset[str] | None = None,
+    expected_principal_id: str | None = None,
     expected_doc_uid: str | None = None,
     expected_build_uid: str | None = None,
     now_ts: int | None = None,
     settings: BaseConfig | None = None,
 ) -> dict[str, Any]:
-    """验签并校验无状态 ``kb_read`` 分页游标的完整性、有效期及租户/文档/构建绑定。"""
+    """验签并校验无状态 ``kb_read`` 分页游标的完整性、有效期及主体/租户/文档/构建绑定。"""
     cleaned = cursor.strip()
     parts = cleaned.split(".")
     if len(parts) != 2 or not parts[0] or not parts[1]:
@@ -275,6 +279,15 @@ def decode_and_verify_read_cursor(
     current_ts = int(time.time()) if now_ts is None else int(now_ts)
     if current_ts > raw_exp:
         raise McpInvalidParamsError("翻页游标已过期，请重新发起读取", error_code="CURSOR_EXPIRED")
+
+    if expected_principal_id is not None and expected_principal_id.strip():
+        cursor_principal = payload.get("principal_id")
+        if cursor_principal is not None and str(cursor_principal).strip() != expected_principal_id.strip():
+            raise CustomException(
+                status_code=403,
+                detail="翻页游标与当前调用主体不匹配，禁止跨主体复用 (CURSOR_PRINCIPAL_MISMATCH)",
+                custom_code=40301,
+            )
 
     if payload["tenant_id"] != expected_tenant_id:
         raise McpInvalidParamsError("翻页游标与当前租户或知识库隔离范围不匹配", error_code="CURSOR_SCOPE_MISMATCH")
@@ -1273,6 +1286,7 @@ async def execute_mcp_read(
     authorized_kb_ids: frozenset[str],
     allow_historical: bool,
     args: McpReadArgs,
+    principal_id: str | None = None,
     settings: BaseConfig | None = None,
 ) -> dict[str, Any]:
     """执行 MCP ``kb_read`` 工具：严格 ``<= 6000`` Token 预算精读、父章导言、AMENDS 置顶、出边引用与无状态 HMAC 游标翻页。"""
@@ -1289,6 +1303,7 @@ async def execute_mcp_read(
                 args.cursor,
                 expected_tenant_id=tenant_id,
                 expected_kb_id=target_kb_id,
+                expected_principal_id=principal_id,
                 expected_doc_uid=args.doc_uid,
                 settings=cfg,
             )
@@ -1298,6 +1313,7 @@ async def execute_mcp_read(
                 expected_tenant_id=tenant_id,
                 expected_kb_id=None,
                 authorized_kb_ids=authorized_kb_ids,
+                expected_principal_id=principal_id,
                 expected_doc_uid=args.doc_uid,
                 settings=cfg,
             )
@@ -1549,6 +1565,7 @@ async def execute_mcp_read(
             offset=next_offset,
             char_offset=next_char_offset,
             limit=effective_max_tokens,
+            principal_id=principal_id,
             node_id=str(effective_node_id) if effective_node_id else None,
             page_range=parsed_page_range,
             settings=cfg,
@@ -1806,6 +1823,7 @@ async def execute_mcp_tool_call(
     kb_id: str,
     authorized_kb_ids: frozenset[str],
     allow_historical: bool,
+    principal_id: str | None = None,
     storage_client: RustFSClient | None = None,
     opensearch_gateway: OpenSearchGateway | None = None,
     model_gateway: ModelGatewayClient | None = None,
@@ -1853,6 +1871,7 @@ async def execute_mcp_tool_call(
             authorized_kb_ids=authorized_kb_ids,
             allow_historical=allow_historical,
             args=parsed_read,
+            principal_id=principal_id,
             settings=settings,
         )
     if tool_name == "kb_query_table":
@@ -1887,6 +1906,7 @@ async def handle_mcp_http_request(
     kb_id: str,
     authorized_kb_ids: frozenset[str],
     allow_historical: bool,
+    principal_id: str | None = None,
     storage_client: RustFSClient | None = None,
     opensearch_gateway: OpenSearchGateway | None = None,
     model_gateway: ModelGatewayClient | None = None,
@@ -1904,6 +1924,7 @@ async def handle_mcp_http_request(
                 kb_id=kb_id,
                 authorized_kb_ids=authorized_kb_ids,
                 allow_historical=allow_historical,
+                principal_id=principal_id,
                 storage_client=storage_client,
                 opensearch_gateway=opensearch_gateway,
                 model_gateway=model_gateway,

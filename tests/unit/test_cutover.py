@@ -202,6 +202,22 @@ def cutover_errors(path: str, tree: ast.Module, stage: int = 0) -> list[str]:
             and not ({"precheck_upload", "precheck_upload_file"} & {symbol(child) for child in ast.walk(node)})
         ):
             errors.append(f"{path}:{node.lineno} PR10 文档受理入口 submit_document 严禁绕过格式预检")
+        if path.startswith(("app/services/evidence/", "app/services/documents/", "app/services/vocabulary/")):
+            if isinstance(node, ast.arg) and node.arg in {"doc_id", "table_id"}:
+                errors.append(f"{path}:{node.lineno} PR12 领域服务禁止接收旧协议别名参数 {node.arg}")
+            if isinstance(node, ast.Constant) and node.value in {"doc_id", "table_id"}:
+                errors.append(f"{path}:{node.lineno} PR12 领域服务禁止解析旧协议别名键 {node.value!r}")
+        if path in {"app/schemas/mcp.py", "app/services/mcp_service.py", "app/api/v1/routes/mcp.py"} and (
+            name == "kb_list_docs" or (isinstance(node, ast.Constant) and node.value == "kb_list_docs")
+        ):
+            errors.append(f"{path}:{node.lineno} PR12 MCP 协议严禁重新引入已封禁工具 kb_list_docs")
+        if path == "app/services/operations/service.py" and isinstance(node, ast.AsyncFunctionDef) and node.name == "update_qos_policy":
+            pos_args = node.args.args
+            defaults = node.args.defaults
+            if not pos_args or pos_args[0].arg != "db":
+                errors.append(f"{path}:{node.lineno} PR12 update_qos_policy 必须以数据库会话 db 为首参")
+            elif len(defaults) >= len(pos_args):
+                errors.append(f"{path}:{node.lineno} PR12 update_qos_policy 禁止保留 db=None 单进程策略写入分支")
         if isinstance(node, ast.Assert):
             for call in ast.walk(node.test):
                 if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and call.func.attr == "get" and len(call.args) == 2:
@@ -323,6 +339,11 @@ def test_no_retired_paths() -> None:
         ("app/services/document_service.py", "async def submit_document(db, raw_bytes): return await db.commit()"),
         ("app/api/v1/routes/lexicon.py", "from app.services.lexicon_service import load_kb_synonyms"),
         ("app/api/v1/routes/ontology.py", "from app.services.ontology_service import create_concept"),
+        ("app/services/evidence/reader.py", "async def get_document_detail(db, doc_uid=None, doc_id=None): pass"),
+        ("app/services/evidence/tables.py", 'table_uid = query_spec.get("table_id")'),
+        ("app/schemas/mcp.py", 'TOOLS = [{"name": "kb_list_docs"}]'),
+        ("app/services/mcp_service.py", 'if tool_name == "kb_list_docs": pass'),
+        ("app/services/operations/service.py", "async def update_qos_policy(db=None, *, day_bulk_quota=1): pass"),
     ],
 )
 def test_reintroduced_paths_are_detected(path: str, source: str) -> None:

@@ -6,11 +6,11 @@
 
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, Path, Query, Request
+from fastapi import APIRouter, Depends, Header, Path, Query, Request
 from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import TenantScope, get_db_session, get_tenant_scope
+from app.api.deps import TenantScope, get_db_session, get_tenant_scope, require_admin_scope
 from app.core.config import BaseConfig, get_config
 from app.core.custom_exception import CustomException
 from app.core.enums import AuthMode
@@ -24,6 +24,7 @@ from app.schemas.pipeline import (
     KnowledgeBaseCreateIn,
     KnowledgeBaseSummaryOut,
     OperatorSpecOut,
+    OutboxReplayIn,
     PipelineValidateIn,
     PipelineValidateOut,
     QosPolicyUpdateIn,
@@ -31,6 +32,7 @@ from app.schemas.pipeline import (
     ReleasePreviewOut,
     ReleasePublishIn,
     ReleasePublishOut,
+    RunRetryIn,
     TagPoolOut,
     TombstoneCreateIn,
 )
@@ -58,6 +60,8 @@ from app.services.documents.mutations import (
 from app.services.operations import (
     get_monitor_overview,
     get_qos_metrics_snapshot,
+    replay_outbox_event_by_operator,
+    retry_ingest_run_by_operator,
     update_qos_policy,
 )
 from app.services.releases import (
@@ -333,10 +337,10 @@ async def read_monitor_overview(
 async def apply_qos_policy(
     request: Request,
     payload: QosPolicyUpdateIn,
-    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    scope: Annotated[TenantScope, Depends(require_admin_scope)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> JSONResponse:
-    """持久化并即时更新运行中 QoS 治理器的批量并发上限与暂停标志。"""
+    """持久化并即时更新运行中 QoS 治理器的批量并发上限与暂停标志（需管理员或运维角色）。"""
     settings: BaseConfig = getattr(request.app.state, "settings", None) or get_config()
     metrics = await update_qos_policy(
         db,
@@ -346,6 +350,9 @@ async def apply_qos_policy(
         day_bulk_quota=payload.day_bulk_quota,
         night_bulk_quota=payload.night_bulk_quota,
         pause_bulk=payload.pause_bulk,
+        updated_by=scope.principal_id,
+        expected_revision=payload.expected_revision,
+        trace_id=getattr(request.state, "trace_id", None),
     )
     return api_response(data=metrics)
 
@@ -356,10 +363,10 @@ async def apply_qos_policy(
     summary="查询租户持久化的开放接入凭证列表",
 )
 async def read_credentials(
-    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    scope: Annotated[TenantScope, Depends(require_admin_scope)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> JSONResponse:
-    """列出当前租户已创建的开放接入凭证元数据。"""
+    """列出当前租户已创建的开放接入凭证元数据（需管理员或运维角色）。"""
     items = await list_api_credentials(
         db,
         tenant_id=scope.tenant_id,
@@ -373,18 +380,38 @@ async def read_credentials(
     summary="生成并持久化新的开放接入凭证",
 )
 async def create_credential(
+    request: Request,
     payload: ApiCredentialCreateIn,
-    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    scope: Annotated[TenantScope, Depends(require_admin_scope)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> JSONResponse:
-    """生成新的开放接入凭证元数据并持久化至数据库。"""
+    """生成新的开放接入凭证元数据并持久化至数据库（需管理员或运维角色）。"""
+    if payload.authorized_kb_ids:
+        requested_kbs = [item.strip() for item in payload.authorized_kb_ids if item.strip()]
+        if "*" not in scope.authorized_kb_ids:
+            for item in requested_kbs:
+                if item not in scope.authorized_kb_ids:
+                    raise CustomException(
+                        status_code=403,
+                        detail=f"当前管理员未获目标知识库授权: kb_id={item}",
+                        custom_code=40301,
+                    )
+        target_kbs = requested_kbs
+        target_kb_id = requested_kbs[0] if requested_kbs else scope.kb_id
+    else:
+        target_kbs = sorted(scope.authorized_kb_ids)
+        target_kb_id = scope.kb_id
+
     created = await create_api_credential(
         db,
         tenant_id=scope.tenant_id,
         name=payload.name,
         scope=payload.scope,
-        kb_id=scope.kb_id,
-        authorized_kb_ids=sorted(scope.authorized_kb_ids),
+        kb_id=target_kb_id,
+        authorized_kb_ids=target_kbs,
+        allow_historical=payload.allow_historical,
+        creator=scope.principal_id,
+        trace_id=getattr(request.state, "trace_id", None),
     )
     return api_response(http_code=201, code=201, data=created)
 
@@ -395,17 +422,78 @@ async def create_credential(
     summary="吊销指定的开放接入凭证",
 )
 async def remove_credential(
+    request: Request,
     cred_id: Annotated[str, Path(min_length=1, max_length=64, description="凭证唯一标识")],
-    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    scope: Annotated[TenantScope, Depends(require_admin_scope)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> JSONResponse:
-    """将指定凭证在数据库中标记为已吊销并立即阻断后续请求。"""
+    """将指定凭证在数据库中标记为已吊销并立即阻断后续请求（需管理员或运维角色）。"""
     revoked = await revoke_api_credential(
         db,
         tenant_id=scope.tenant_id,
         cred_id=cred_id,
+        actor=scope.principal_id,
+        trace_id=getattr(request.state, "trace_id", None),
     )
     return api_response(data=revoked)
+
+
+@router.post(
+    "/runs/{run_uid}/retry",
+    response_model=ApiResponseOut[dict[str, Any]],
+    summary="受审计重试失败/隔离/取消入库任务（创建关联新 run_uid）",
+)
+async def retry_ingest_run(
+    request: Request,
+    run_uid: Annotated[str, Path(min_length=1, max_length=36, description="待重试的原入库任务唯一标识")],
+    payload: RunRetryIn,
+    scope: Annotated[TenantScope, Depends(require_admin_scope)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key", max_length=128)] = None,
+) -> JSONResponse:
+    """按管理员/运维权限幂等重试终态失败任务，不覆盖原终态并写入操作审计日志。"""
+    effective_key = (payload.idempotency_key or idempotency_key or f"retry:{run_uid}").strip()
+    result = await retry_ingest_run_by_operator(
+        db,
+        tenant_id=scope.tenant_id,
+        authorized_kb_ids=scope.authorized_kb_ids,
+        run_uid=run_uid,
+        actor=scope.principal_id,
+        is_admin=scope.is_admin,
+        reason=payload.reason,
+        idempotency_key=effective_key,
+        trace_id=getattr(request.state, "trace_id", None),
+    )
+    return api_response(data=result)
+
+
+@router.post(
+    "/outbox/{event_id}/replay",
+    response_model=ApiResponseOut[dict[str, Any]],
+    summary="受审计重放死信发件箱事件（DEAD -> PENDING）",
+)
+async def replay_outbox_event(
+    request: Request,
+    event_id: Annotated[int, Path(ge=1, description="待重放的死信发件箱事件 ID")],
+    payload: OutboxReplayIn,
+    scope: Annotated[TenantScope, Depends(require_admin_scope)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key", max_length=128)] = None,
+) -> JSONResponse:
+    """按管理员/运维权限幂等重放 DEAD 态发件箱目标并记录完整审计链。"""
+    effective_key = (payload.idempotency_key or idempotency_key or f"replay:{event_id}").strip()
+    result = await replay_outbox_event_by_operator(
+        db,
+        tenant_id=scope.tenant_id,
+        authorized_kb_ids=scope.authorized_kb_ids,
+        event_id=event_id,
+        actor=scope.principal_id,
+        is_admin=scope.is_admin,
+        reason=payload.reason,
+        idempotency_key=effective_key,
+        trace_id=getattr(request.state, "trace_id", None),
+    )
+    return api_response(data=result)
 
 
 @router.get(
@@ -416,11 +504,13 @@ async def remove_credential(
 async def read_qos_metrics(
     request: Request,
     scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> JSONResponse:
-    """输出当前实例或集群级 QoS 信号量、Min-RTT AIMD 与熔断隔离舱实时快照。"""
-    del scope
+    """从数据库同步最新策略版本并输出当前实例或集群级 QoS 信号量、Min-RTT AIMD 与熔断隔离舱实时快照。"""
     settings: BaseConfig = getattr(request.app.state, "settings", None) or get_config()
     metrics = await get_qos_metrics_snapshot(
+        db,
+        tenant_id=scope.tenant_id,
         governor=getattr(request.app.state, "qos_governor", None),
         settings=settings,
     )

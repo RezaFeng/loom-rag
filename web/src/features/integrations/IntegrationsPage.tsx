@@ -17,6 +17,7 @@ const TOOL_CARDS: Array<{ name: McpToolName; desc: string }> = [
   { name: 'kb_inspect_doc', desc: '查看文档目录树' },
   { name: 'kb_read', desc: '精读条款正文' },
   { name: 'kb_query_table', desc: '结构化表格查询' },
+  { name: 'kb_verify_process', desc: '确定性流程校验' },
 ];
 
 export interface IntegrationsPageProps {
@@ -51,6 +52,11 @@ export function IntegrationsPage({
   const [nodeIdInput, setNodeIdInput] = useState(isLiveMode ? '' : 'n-2-2');
   const [filtersJson, setFiltersJson] = useState(isLiveMode ? '[]' : '[{"column":"权限级别","op":"contains","value":"L3"}]');
   const [limitInput, setLimitInput] = useState('20');
+  const [processCodeInput, setProcessCodeInput] = useState(isLiveMode ? '' : 'proc_data_export_approval');
+  const [proposedActionInput, setProposedActionInput] = useState(isLiveMode ? 'approve' : 'export_batch');
+  const [currentStageInput, setCurrentStageInput] = useState(isLiveMode ? '' : 'department_review');
+  const [actorRoleInput, setActorRoleInput] = useState('');
+  const [factsJsonInput, setFactsJsonInput] = useState(isLiveMode ? '{}' : '{"export_rows":1200,"cross_department":true}');
 
   const [calling, setCalling] = useState(false);
   const [response, setResponse] = useState<McpCallResponse | null>(null);
@@ -159,6 +165,23 @@ export function IntegrationsPage({
       args = { doc_uid: effectiveDocUid };
     } else if (selectedTool === 'kb_read') {
       args = { doc_uid: effectiveDocUid, node_id: nodeIdInput || undefined };
+    } else if (selectedTool === 'kb_verify_process') {
+      let parsedFacts: Record<string, unknown> = {};
+      try {
+        const candidate = JSON.parse(factsJsonInput);
+        if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
+          parsedFacts = candidate as Record<string, unknown>;
+        }
+      } catch {
+        pushToast('事实上下文 JSON 格式不正确，已按空对象执行', 'warning');
+      }
+      args = {
+        process_code: processCodeInput.trim(),
+        proposed_action: proposedActionInput.trim(),
+        ...(currentStageInput.trim() ? { current_stage: currentStageInput.trim() } : {}),
+        ...(actorRoleInput.trim() ? { actor_role: actorRoleInput.trim() } : {}),
+        facts: parsedFacts,
+      };
     } else {
       let parsedFilters: unknown[] = [];
       try {
@@ -458,6 +481,59 @@ export function IntegrationsPage({
               <div className="flex flex-col gap-1.5">
                 <label htmlFor="mcp-limit" className="text-[12px] text-nw-body">返回条数上限（最高 50）</label>
                 <AppInput id="mcp-limit" value={limitInput} onChange={(e) => setLimitInput(e.target.value)} />
+              </div>
+            </>
+          )}
+
+          {selectedTool === 'kb_verify_process' && (
+            <>
+              <div className="flex flex-col gap-1.5">
+                <label htmlFor="mcp-process-code" className="text-[12px] text-nw-body">流程编码（process_code）</label>
+                <AppInput
+                  id="mcp-process-code"
+                  value={processCodeInput}
+                  onChange={(e) => setProcessCodeInput(e.target.value)}
+                  placeholder="例如 proc_data_export_approval"
+                  className="font-mono text-[12px]"
+                />
+              </div>
+              <div className="flex flex-col gap-1.5">
+                <label htmlFor="mcp-proposed-action" className="text-[12px] text-nw-body">拟执行动作（proposed_action）</label>
+                <AppInput
+                  id="mcp-proposed-action"
+                  value={proposedActionInput}
+                  onChange={(e) => setProposedActionInput(e.target.value)}
+                  placeholder="例如 export_batch / approve"
+                  className="font-mono text-[12px]"
+                />
+              </div>
+              <div className="flex flex-col gap-1.5">
+                <label htmlFor="mcp-current-stage" className="text-[12px] text-nw-body">当前阶段（可选）</label>
+                <AppInput
+                  id="mcp-current-stage"
+                  value={currentStageInput}
+                  onChange={(e) => setCurrentStageInput(e.target.value)}
+                  placeholder="例如 department_review"
+                  className="font-mono text-[12px]"
+                />
+              </div>
+              <div className="flex flex-col gap-1.5">
+                <label htmlFor="mcp-actor-role" className="text-[12px] text-nw-body">执行角色（可选）</label>
+                <AppInput
+                  id="mcp-actor-role"
+                  value={actorRoleInput}
+                  onChange={(e) => setActorRoleInput(e.target.value)}
+                  placeholder="例如 部门主管"
+                />
+              </div>
+              <div className="flex flex-col gap-1.5">
+                <label htmlFor="mcp-facts-json" className="text-[12px] text-nw-body">事实上下文 JSON（facts）</label>
+                <AppInput
+                  id="mcp-facts-json"
+                  value={factsJsonInput}
+                  onChange={(e) => setFactsJsonInput(e.target.value)}
+                  className="font-mono text-[12px]"
+                />
               </div>
             </>
           )}

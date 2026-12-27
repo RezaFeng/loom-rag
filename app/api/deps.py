@@ -20,15 +20,24 @@ from app.core.enums import AuthMode
 from app.db.session import get_db_session
 from app.services.access import resolve_credential_by_token
 
+_ADMIN_ROLES: frozenset[str] = frozenset({"admin", "operator"})
+
 
 @dataclass(frozen=True)
 class TenantScope:
-    """外部智能体平台透传或服务端凭据绑定的多租户、授权知识库集合与历史检索范围。"""
+    """外部智能体平台透传或服务端凭据绑定的多租户、授权知识库集合、主体身份与角色范围。"""
 
     tenant_id: str
     kb_id: str
     authorized_kb_ids: frozenset[str]
     allow_historical: bool = False
+    principal_id: str = "dev-console"
+    role: str = "admin"
+
+    @property
+    def is_admin(self) -> bool:
+        """判断当前调用主体是否具备管理员或运维操作角色。"""
+        return self.role.strip().lower() in _ADMIN_ROLES
 
 
 def build_gateway_hmac_payload(
@@ -91,6 +100,8 @@ def _parse_forwarded_tenant_scope(
     x_kb_id: str | None,
     x_authorized_kb_ids: str | None,
     x_allow_historical: bool,
+    principal_id: str | None = None,
+    role: str | None = None,
 ) -> TenantScope:
     """解析并校验可信网关或开发环境透传的租户、目标知识库与授权知识库交集。"""
     tenant_id = (x_tenant_id or settings.KB_DEFAULT_TENANT_ID).strip()
@@ -114,11 +125,15 @@ def _parse_forwarded_tenant_scope(
     else:
         effective_kb_ids = frozenset({kb_id})
 
+    cleaned_principal = (principal_id or "dev-console").strip() or "dev-console"
+    cleaned_role = (role or "admin").strip().lower() or "admin"
     return TenantScope(
         tenant_id=tenant_id,
         kb_id=kb_id,
         authorized_kb_ids=effective_kb_ids,
         allow_historical=x_allow_historical,
+        principal_id=cleaned_principal,
+        role=cleaned_role,
     )
 
 
@@ -128,7 +143,7 @@ def _build_scope_from_credential(
     credential: ServiceCredential,
     x_kb_id: str | None,
 ) -> TenantScope:
-    """严格根据服务端绑定凭据构建 TenantScope，防止客户端请求头越权篡改租户、知识库集合与历史可见性。"""
+    """严格根据服务端绑定凭据构建 TenantScope，防止客户端请求头越权篡改租户、知识库集合、主体身份与角色。"""
     authorized_kb_ids = frozenset(credential.authorized_kb_ids)
     has_wildcard = "*" in authorized_kb_ids
     if x_kb_id is not None and x_kb_id.strip():
@@ -153,6 +168,8 @@ def _build_scope_from_credential(
         kb_id=kb_id,
         authorized_kb_ids=authorized_kb_ids,
         allow_historical=credential.allow_historical,
+        principal_id=(credential.principal_id or f"svc:{credential.tenant_id}").strip(),
+        role=(credential.role or "retrieve_only").strip().lower(),
     )
 
 
@@ -166,6 +183,8 @@ async def _authenticate_service_token(
     x_allow_historical: bool,
     authorization: str | None,
     x_service_token: str | None,
+    x_principal_id: str | None = None,
+    x_principal_role: str | None = None,
 ) -> TenantScope:
     """在 service_token 模式下验证静态配置或数据库持久化的未吊销凭据并解析受控的 TenantScope。"""
     presented_token = _extract_service_token(authorization, x_service_token)
@@ -197,6 +216,8 @@ async def _authenticate_service_token(
             x_kb_id=x_kb_id,
             x_authorized_kb_ids=x_authorized_kb_ids,
             x_allow_historical=x_allow_historical,
+            principal_id=x_principal_id or f"gateway:{(x_tenant_id or settings.KB_DEFAULT_TENANT_ID).strip()}",
+            role=x_principal_role or "admin",
         )
 
     db_cred = await resolve_credential_by_token(db, raw_token=presented_token)
@@ -215,6 +236,8 @@ async def _authenticate_service_token(
             authorized_kb_ids=tuple(raw_kbs),
             kb_id=db_cred.kb_id,
             allow_historical=bool(db_cred.allow_historical),
+            principal_id=db_cred.credential_uid,
+            role=(db_cred.scope or "retrieve_only").strip().lower(),
         )
         return _build_scope_from_credential(
             settings=settings,
@@ -278,8 +301,10 @@ async def get_tenant_scope(
     x_service_token: str | None = Header(default=None, alias="X-Service-Token"),
     x_gateway_timestamp: str | None = Header(default=None, alias="X-Gateway-Timestamp"),
     x_gateway_signature: str | None = Header(default=None, alias="X-Gateway-Signature"),
+    x_principal_id: Annotated[str | None, Header(alias="X-Principal-ID")] = None,
+    x_principal_role: Annotated[str | None, Header(alias="X-Principal-Role")] = None,
 ) -> TenantScope:
-    """按当前 AUTH_MODE 鉴权并解析请求的多租户、目标知识库与授权知识库范围。"""
+    """按当前 AUTH_MODE 鉴权并解析请求的多租户、目标知识库、主体身份与角色范围。"""
     settings: BaseConfig = getattr(request.app.state, "settings", None) or get_config()
 
     if settings.AUTH_MODE == AuthMode.SERVICE_TOKEN:
@@ -292,6 +317,8 @@ async def get_tenant_scope(
             x_allow_historical=x_allow_historical,
             authorization=authorization,
             x_service_token=x_service_token,
+            x_principal_id=x_principal_id,
+            x_principal_role=x_principal_role,
         )
 
     if settings.AUTH_MODE == AuthMode.GATEWAY_HMAC:
@@ -304,6 +331,15 @@ async def get_tenant_scope(
             x_gateway_timestamp=x_gateway_timestamp,
             x_gateway_signature=x_gateway_signature,
         )
+        return _parse_forwarded_tenant_scope(
+            settings=settings,
+            x_tenant_id=x_tenant_id,
+            x_kb_id=x_kb_id,
+            x_authorized_kb_ids=x_authorized_kb_ids,
+            x_allow_historical=x_allow_historical,
+            principal_id=x_principal_id or f"gateway-hmac:{(x_tenant_id or settings.KB_DEFAULT_TENANT_ID).strip()}",
+            role=x_principal_role or "admin",
+        )
 
     return _parse_forwarded_tenant_scope(
         settings=settings,
@@ -311,7 +347,22 @@ async def get_tenant_scope(
         x_kb_id=x_kb_id,
         x_authorized_kb_ids=x_authorized_kb_ids,
         x_allow_historical=x_allow_historical,
+        principal_id=x_principal_id or "dev-console",
+        role=x_principal_role or "admin",
     )
+
+
+async def require_admin_scope(
+    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+) -> TenantScope:
+    """校验当前调用主体具备管理员或运维角色（admin / operator），普通检索凭证拒绝 403。"""
+    if not scope.is_admin:
+        raise CustomException(
+            status_code=403,
+            detail="当前凭证或角色无权执行运维管理操作，需要管理员或运维角色（admin/operator）",
+            custom_code=40302,
+        )
+    return scope
 
 
 __all__ = [
@@ -320,4 +371,5 @@ __all__ = [
     "compute_gateway_hmac_signature",
     "get_db_session",
     "get_tenant_scope",
+    "require_admin_scope",
 ]

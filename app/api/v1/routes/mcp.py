@@ -50,6 +50,7 @@ async def mcp_streamable_http_endpoint(
         kb_id=effective_kb_id,
         authorized_kb_ids=effective_authorized_kb_ids,
         allow_historical=scope.allow_historical,
+        principal_id=scope.principal_id,
         storage_client=storage_client,
         opensearch_gateway=opensearch_gateway,
         model_gateway=model_gateway,

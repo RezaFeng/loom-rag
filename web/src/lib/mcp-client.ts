@@ -1,6 +1,12 @@
 import { buildHeaders } from '@/lib/api-client';
 
-export type McpToolName = 'kb_list_kbs' | 'kb_search' | 'kb_inspect_doc' | 'kb_read' | 'kb_query_table';
+export type McpToolName =
+  | 'kb_list_kbs'
+  | 'kb_search'
+  | 'kb_inspect_doc'
+  | 'kb_read'
+  | 'kb_query_table'
+  | 'kb_verify_process';
 
 export interface McpCallResponse {
   status: number;
@@ -246,6 +252,38 @@ export function buildOfflineMcpFallback(
       status: 200,
       durationMs: Math.max(22, durationMs),
       tokenEstimate: 318,
+      isLive: false,
+      result: payload,
+      metaCitations: { citations: payload.citations },
+    };
+  }
+
+  if (name === 'kb_verify_process') {
+    const payload = {
+      process_code: String(args.process_code ?? 'proc_data_export_approval'),
+      proposed_action: String(args.proposed_action ?? 'export_batch'),
+      current_stage: String(args.current_stage ?? 'department_review'),
+      verdict: 'REQUIRES_APPROVAL',
+      next_stage: 'security_committee_review',
+      required_approval_roles: ['信息安全委员会'],
+      missing_slots: [],
+      advisory_warnings: [],
+      explain: '命中《ENT-SEC-2025-018》第 6.2 条局部修改单：跨部门批量导出须双人联签审批。',
+      audit_id: 'aud-demo-verify-001',
+      citations: {
+        c1: {
+          ref: 'c1',
+          doc_id: 'doc-amend-2025-01',
+          page_no: 1,
+          lifecycle_status: 'ACTIVE',
+          precision: 'PrecExactElement',
+        },
+      },
+    };
+    return {
+      status: 200,
+      durationMs: Math.max(16, durationMs),
+      tokenEstimate: estimateTokens(payload),
       isLive: false,
       result: payload,
       metaCitations: { citations: payload.citations },

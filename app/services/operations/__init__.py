@@ -8,12 +8,22 @@ from app.services.operations.service import (
     get_monitor_overview,
     get_or_create_qos_policy,
     get_qos_metrics_snapshot,
+    sync_qos_policy_from_db,
     update_qos_policy,
+)
+from app.services.operations.transitions import (
+    replay_dead_outbox_target,
+    replay_outbox_event_by_operator,
+    retry_ingest_run_by_operator,
 )
 
 __all__ = [
     "get_monitor_overview",
     "get_or_create_qos_policy",
     "get_qos_metrics_snapshot",
+    "replay_dead_outbox_target",
+    "replay_outbox_event_by_operator",
+    "retry_ingest_run_by_operator",
+    "sync_qos_policy_from_db",
     "update_qos_policy",
 ]

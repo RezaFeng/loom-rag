@@ -11,7 +11,7 @@ import { AppBadge } from '@/components/ui/badge';
 import { AppDialog, AppSheet } from '@/components/ui/overlays';
 import { AppInput, AppSelect, AppSwitch, SearchInput } from '@/components/ui/controls';
 import { DIMENSION_META, INITIAL_CONCEPTS, INITIAL_EDGES, INITIAL_RULES, INITIAL_TAGS, INITIAL_TOMBSTONES } from '@/data/demo-data';
-import { formatApiError, kbApi } from '@/lib/api-client';
+import { extractErrorTraceId, formatApiError, kbApi } from '@/lib/api-client';
 import { useToast } from '@/components/ui/toast';
 import { cn } from '@/lib/utils';
 import type {
@@ -116,6 +116,7 @@ export function OntologyPage({
   const [ontologyProcesses, setOntologyProcesses] = useState<Array<Record<string, unknown>>>([]);
   const [executableRules, setExecutableRules] = useState<Array<Record<string, unknown>>>([]);
   const [ontologyAudits, setOntologyAudits] = useState<Array<Record<string, unknown>>>([]);
+  const [loadError, setLoadError] = useState<{ message: string; traceId?: string } | null>(null);
   const [verifyProcessCode, setVerifyProcessCode] = useState('');
   const [verifyAction, setVerifyAction] = useState('approve_release');
   const [verifyStage, setVerifyStage] = useState('');
@@ -289,6 +290,16 @@ export function OntologyPage({
       } else if (isLiveMode) {
         setLineageGroups([]);
         setLineageRelations([]);
+      }
+      const settled = [cRes, aRes, tRes, lRes, mRes, pRes, rRes, auRes];
+      const firstRejected = settled.find((res): res is PromiseRejectedResult => res.status === 'rejected');
+      if (firstRejected) {
+        setLoadError({
+          message: formatApiError(firstRejected.reason, '本体与词库数据加载失败'),
+          traceId: extractErrorTraceId(firstRejected.reason),
+        });
+      } else {
+        setLoadError(null);
       }
     });
     return () => {
@@ -591,6 +602,18 @@ export function OntologyPage({
     pushToast('已更新拦截状态', 'info');
   };
 
+  const renderLoadErrorBanner = () =>
+    isLiveMode && loadError ? (
+      <div
+        role="alert"
+        className="px-4 py-2.5 rounded-[10px] bg-semantic-danger-bg border border-semantic-danger-border text-semantic-danger-ink text-[12px] flex items-center gap-2 flex-wrap"
+      >
+        <AppBadge tone="danger">本体与词库接口异常</AppBadge>
+        <span>{loadError.message}</span>
+        {loadError.traceId && <span className="font-mono text-[11px]">trace_id: {loadError.traceId}</span>}
+      </div>
+    ) : null;
+
   if (activeTab === 'rules') {
     const visibleRules = rules.filter((r) => selectedRuleConcept === 'all' || r.conceptUid === selectedRuleConcept);
     return (
@@ -634,7 +657,7 @@ export function OntologyPage({
                 : 'border-nw-line bg-surface-subtle text-nw-body',
             )}
           >
-            全部规则（{rules.length}）
+            全部（{rules.length}）
           </button>
           {concepts.map((c) => (
             <button
@@ -654,6 +677,7 @@ export function OntologyPage({
         </div>
 
         <div className="flex-1 min-w-0 overflow-y-auto scrollbar-thin px-3.5 py-3.5 sm:px-6 sm:py-4 flex flex-col gap-4">
+          {renderLoadErrorBanner()}
           <div className="p-3.5 rounded-[10px] border border-nw-line bg-canvas flex flex-wrap items-center gap-2.5">
             <span className="text-[12px] font-semibold text-nw-ink shrink-0">适用性即时评估</span>
             <AppInput
@@ -867,6 +891,7 @@ export function OntologyPage({
 
     return (
       <div className="flex-1 min-h-0 flex flex-col overflow-hidden px-3.5 py-3.5 sm:px-6 sm:py-4 gap-3.5 sm:gap-4">
+        {renderLoadErrorBanner()}
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-3.5 shrink-0">
           {(() => {
             const candidateCount = isLiveMode ? tags.filter((t) => t.docFreq <= 1).length : 12;
@@ -1102,6 +1127,7 @@ export function OntologyPage({
   if (activeTab === 'versions') {
     return (
       <div className="flex-1 overflow-y-auto scrollbar-thin px-3.5 py-4 sm:px-6 sm:py-5 flex flex-col gap-5">
+        {renderLoadErrorBanner()}
         <section className="bg-canvas border border-nw-line rounded-[12px] p-5 flex flex-col gap-4">
           <div className="flex items-center justify-between gap-3">
             <h2 className="text-[14px] font-semibold text-nw-ink">
@@ -1298,6 +1324,7 @@ export function OntologyPage({
   return (
     <div className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-y-auto lg:overflow-hidden">
       <div className="flex-1 min-w-0 bg-page-bg p-3.5 sm:p-5 flex flex-col gap-3 lg:overflow-hidden">
+        {renderLoadErrorBanner()}
         <div className="flex flex-wrap items-center justify-between gap-2.5 shrink-0">
           <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
             <SearchInput value={graphSearch} onChange={setGraphSearch} placeholder="定位概念或条款..." className="w-full sm:w-[220px]" />

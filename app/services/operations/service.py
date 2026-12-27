@@ -23,14 +23,58 @@ from app.models.outbox import KbOutboxEvent
 from app.services.access import record_audit_log
 
 
-async def get_qos_metrics_snapshot(
+async def sync_qos_policy_from_db(
+    db: AsyncSession,
     *,
+    tenant_id: str,
+    policy_scope: str = "default",
+    governor: QoSGovernor | None = None,
+    settings: BaseConfig | None = None,
+) -> tuple[QoSGovernor, KbQosPolicy]:
+    """从数据库加载持久化 QoS 策略并同步到当前进程 QoS 治理器，确保多实例执行同一策略版本。"""
+    cfg = settings or get_config()
+    policy = await get_or_create_qos_policy(
+        db,
+        tenant_id=tenant_id,
+        policy_scope=policy_scope,
+        settings=cfg,
+    )
+    active_governor = governor if governor is not None else QoSGovernor.from_settings(cfg)
+    active_governor.update_runtime_policy(
+        day_bulk_quota=int(policy.day_bulk_quota),
+        night_bulk_quota=int(policy.night_bulk_quota),
+        pause_bulk=bool(policy.pause_bulk),
+    )
+    return active_governor, policy
+
+
+async def get_qos_metrics_snapshot(
+    db: AsyncSession | None = None,
+    *,
+    tenant_id: str = "default-tenant",
+    policy_scope: str = "default",
     governor: QoSGovernor | None = None,
     settings: BaseConfig | None = None,
 ) -> dict[str, Any]:
-    """查询当前实例或集群级 QoS 信号量、Min-RTT AIMD 与五舱熔断实时快照。"""
-    active_governor = governor if governor is not None else QoSGovernor.from_settings(settings or get_config())
-    return await active_governor.snapshot_metrics_async()
+    """查询当前实例或集群级 QoS 信号量、Min-RTT AIMD 与五舱熔断实时快照（传入 db 时先从 PG 同步策略版本）。"""
+    cfg = settings or get_config()
+    policy_revision: int | None = None
+    if db is not None:
+        active_governor, policy = await sync_qos_policy_from_db(
+            db,
+            tenant_id=tenant_id,
+            policy_scope=policy_scope,
+            governor=governor,
+            settings=cfg,
+        )
+        policy_revision = int(policy.revision)
+    else:
+        active_governor = governor if governor is not None else QoSGovernor.from_settings(cfg)
+    snapshot = await active_governor.snapshot_metrics_async()
+    if policy_revision is not None:
+        snapshot["policy_revision"] = policy_revision
+        snapshot["policy_scope"] = policy_scope
+    return snapshot
 
 
 async def get_or_create_qos_policy(
@@ -85,7 +129,7 @@ async def get_or_create_qos_policy(
 
 
 async def update_qos_policy(
-    db: AsyncSession | None = None,
+    db: AsyncSession,
     *,
     tenant_id: str = "default-tenant",
     policy_scope: str = "default",
@@ -100,82 +144,80 @@ async def update_qos_policy(
 ) -> dict[str, Any]:
     """通过原子 SQL CAS 持久化 QoS 策略至数据库并同步更新运行中 QoS 治理器，返回最新指标快照。"""
     cfg = settings or get_config()
-    policy_revision: int | None = None
-    if db is not None:
-        policy = await get_or_create_qos_policy(
-            db,
-            tenant_id=tenant_id,
-            policy_scope=policy_scope,
-            settings=cfg,
-        )
-        target_revision = int(policy.revision) if expected_revision is None else int(expected_revision)
-        before_state = {
-            "day_bulk_quota": int(policy.day_bulk_quota),
-            "night_bulk_quota": int(policy.night_bulk_quota),
-            "pause_bulk": bool(policy.pause_bulk),
-            "revision": int(policy.revision),
-        }
-        next_day = int(policy.day_bulk_quota) if day_bulk_quota is None else max(0, int(day_bulk_quota))
-        next_night = int(policy.night_bulk_quota) if night_bulk_quota is None else max(0, int(night_bulk_quota))
-        next_pause = bool(policy.pause_bulk) if pause_bulk is None else bool(pause_bulk)
+    policy = await get_or_create_qos_policy(
+        db,
+        tenant_id=tenant_id,
+        policy_scope=policy_scope,
+        settings=cfg,
+    )
+    target_revision = int(policy.revision) if expected_revision is None else int(expected_revision)
+    before_state = {
+        "day_bulk_quota": int(policy.day_bulk_quota),
+        "night_bulk_quota": int(policy.night_bulk_quota),
+        "pause_bulk": bool(policy.pause_bulk),
+        "revision": int(policy.revision),
+    }
+    next_day = int(policy.day_bulk_quota) if day_bulk_quota is None else max(0, int(day_bulk_quota))
+    next_night = int(policy.night_bulk_quota) if night_bulk_quota is None else max(0, int(night_bulk_quota))
+    next_pause = bool(policy.pause_bulk) if pause_bulk is None else bool(pause_bulk)
 
-        cas_stmt = (
-            update(KbQosPolicy)
-            .where(
-                KbQosPolicy.tenant_id == tenant_id,
-                KbQosPolicy.policy_scope == policy_scope,
-                KbQosPolicy.revision == target_revision,
-            )
-            .values(
-                day_bulk_quota=next_day,
-                night_bulk_quota=next_night,
-                pause_bulk=next_pause,
-                updated_by=updated_by,
-                revision=KbQosPolicy.revision + 1,
-            )
-            .execution_options(synchronize_session="fetch")
+    cas_stmt = (
+        update(KbQosPolicy)
+        .where(
+            KbQosPolicy.tenant_id == tenant_id,
+            KbQosPolicy.policy_scope == policy_scope,
+            KbQosPolicy.revision == target_revision,
         )
-        cas_result = cast(CursorResult[Any], await db.execute(cas_stmt))
-        if (cas_result.rowcount or 0) != 1:
-            await db.rollback()
-            raise CustomException(
-                status_code=409,
-                detail=f"QoS 策略 CAS 更新冲突: tenant_id={tenant_id}, scope={policy_scope}, expected_revision={target_revision}",
-                custom_code=40914,
-            )
+        .values(
+            day_bulk_quota=next_day,
+            night_bulk_quota=next_night,
+            pause_bulk=next_pause,
+            updated_by=updated_by,
+            revision=KbQosPolicy.revision + 1,
+        )
+        .execution_options(synchronize_session="fetch")
+    )
+    cas_result = cast(CursorResult[Any], await db.execute(cas_stmt))
+    if (cas_result.rowcount or 0) != 1:
+        await db.rollback()
+        raise CustomException(
+            status_code=409,
+            detail=f"QoS 策略 CAS 更新冲突: tenant_id={tenant_id}, scope={policy_scope}, expected_revision={target_revision}",
+            custom_code=40914,
+        )
 
-        await record_audit_log(
-            db,
-            tenant_id=tenant_id,
-            kb_id=None,
-            domain="operations",
-            command="update_qos_policy_version",
-            actor=updated_by,
-            resource_type="qos_policy",
-            resource_uid=f"{tenant_id}:{policy_scope}",
-            before_state=before_state,
-            after_state={
-                "day_bulk_quota": next_day,
-                "night_bulk_quota": next_night,
-                "pause_bulk": next_pause,
-                "revision": target_revision + 1,
-            },
-            reason="更新 QoS 配额与批量限流策略",
-            trace_id=trace_id,
-            auto_commit=False,
-        )
-        await db.commit()
-        policy_revision = target_revision + 1
+    await record_audit_log(
+        db,
+        tenant_id=tenant_id,
+        kb_id=None,
+        domain="operations",
+        command="update_qos_policy_version",
+        actor=updated_by,
+        resource_type="qos_policy",
+        resource_uid=f"{tenant_id}:{policy_scope}",
+        before_state=before_state,
+        after_state={
+            "day_bulk_quota": next_day,
+            "night_bulk_quota": next_night,
+            "pause_bulk": next_pause,
+            "revision": target_revision + 1,
+        },
+        reason="更新 QoS 配额与批量限流策略",
+        trace_id=trace_id,
+        auto_commit=False,
+    )
+    await db.commit()
+    policy_revision = target_revision + 1
 
     active_governor = governor if governor is not None else QoSGovernor.from_settings(cfg)
     active_governor.update_runtime_policy(
-        day_bulk_quota=day_bulk_quota,
-        night_bulk_quota=night_bulk_quota,
-        pause_bulk=pause_bulk,
+        day_bulk_quota=next_day,
+        night_bulk_quota=next_night,
+        pause_bulk=next_pause,
     )
     snapshot = await active_governor.snapshot_metrics_async()
-    if policy_revision is not None:
-        snapshot["policy_revision"] = policy_revision
+    snapshot["policy_revision"] = policy_revision
+    snapshot["policy_scope"] = policy_scope
     return snapshot
 
 
@@ -191,7 +233,12 @@ async def get_monitor_overview(
 ) -> dict[str, Any]:
     """汇总实时引擎状态、最近入库执行、增量发件箱事件及异常隔离文档。"""
     cfg = settings or get_config()
-    qos_snapshot = await get_qos_metrics_snapshot(governor=governor, settings=cfg)
+    qos_snapshot = await get_qos_metrics_snapshot(
+        db,
+        tenant_id=tenant_id,
+        governor=governor,
+        settings=cfg,
+    )
     vision_available = bool(vision_registry is not None and getattr(vision_registry, "is_available", lambda: False)())
     gateway_configured = bool(getattr(cfg, "MODEL_GATEWAY_BASE_URL", None))
     if model_gateway is not None and getattr(model_gateway, "base_url", None):

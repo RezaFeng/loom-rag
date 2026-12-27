@@ -614,12 +614,14 @@ async def pull_outbox_events(
     db: Annotated[AsyncSession, Depends(get_db_session)],
     after_seq: Annotated[int, Query(ge=0, description="上次已消费事件序号游标")] = 0,
     limit: Annotated[int, Query(ge=1, le=200, description="单次拉取最大事件条数")] = 50,
+    all_authorized: Annotated[bool, Query(description="是否拉取当前凭证授权范围内的全部知识库事件")] = False,
 ) -> JSONResponse:
-    """按严格递增序号游标拉取当前知识库的增量变更事件。"""
+    """按严格递增序号游标拉取当前知识库或全部已授权知识库的增量变更事件。"""
     events_data = await list_outbox_events(
         db,
         tenant_id=scope.tenant_id,
-        kb_id=scope.kb_id,
+        kb_id=None if all_authorized else scope.kb_id,
+        authorized_kb_ids=scope.authorized_kb_ids,
         after_seq=after_seq,
         limit=limit,
     )

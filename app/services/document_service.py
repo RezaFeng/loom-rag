@@ -1187,32 +1187,41 @@ async def list_outbox_events(
     db: AsyncSession,
     *,
     tenant_id: str,
-    kb_id: str,
+    kb_id: str | None = None,
+    authorized_kb_ids: frozenset[str] | set[str] | None = None,
     after_seq: int = 0,
     limit: int = 50,
 ) -> dict[str, Any]:
-    """按自增序号游标增量拉取知识库发件箱事件（支持单向隔离网拉取模式）。"""
-    rows = list(
-        (
-            await db.execute(
-                select(KbOutboxEvent)
-                .where(
-                    KbOutboxEvent.tenant_id == tenant_id,
-                    KbOutboxEvent.kb_id == kb_id,
-                    KbOutboxEvent.id > after_seq,
-                )
-                .order_by(KbOutboxEvent.id.asc())
-                .limit(limit + 1),
+    """按自增序号游标增量拉取授权知识库范围内的发件箱事件（支持单向隔离网拉取模式与稳定去重键）。"""
+    stmt = select(KbOutboxEvent).where(
+        KbOutboxEvent.tenant_id == tenant_id,
+        KbOutboxEvent.id > after_seq,
+    )
+    if kb_id is not None and kb_id.strip():
+        cleaned_kb = kb_id.strip()
+        if authorized_kb_ids is not None and "*" not in authorized_kb_ids and cleaned_kb not in authorized_kb_ids:
+            raise CustomException(
+                status_code=403,
+                detail="当前请求未获目标知识库事件访问授权",
+                custom_code=40301,
             )
-        )
-        .scalars()
-        .all(),
+        stmt = stmt.where(KbOutboxEvent.kb_id == cleaned_kb)
+    elif authorized_kb_ids is not None and "*" not in authorized_kb_ids:
+        allowed_kbs = sorted({item.strip() for item in authorized_kb_ids if item.strip()})
+        if not allowed_kbs:
+            return {"events": [], "next_seq": after_seq, "has_more": False}
+        stmt = stmt.where(KbOutboxEvent.kb_id.in_(allowed_kbs))
+
+    rows = list(
+        (await db.execute(stmt.order_by(KbOutboxEvent.id.asc()).limit(limit + 1))).scalars().all(),
     )
     has_more = len(rows) > limit
     page_rows = rows[:limit]
     events = [
         {
             "seq": int(row.id),
+            "kb_id": row.kb_id,
+            "dedup_key": row.dedup_key,
             "doc_uid": row.doc_uid,
             "doc_version": int(row.doc_version),
             "build_uid": row.build_uid,
