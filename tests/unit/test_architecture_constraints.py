@@ -284,19 +284,10 @@ DML_CALL_NAMES: frozenset[str] = frozenset(
         "delete",
     },
 )
-# PR03–PR11 拆解完成前冻结的存量扁平文件写表上限清单：严禁新增未登记写表或扩大跨表范围。
-LEGACY_PRE_REFACTOR_WRITE_ALLOWLIST: dict[str, frozenset[str]] = {
-    "app/services/ontology_service.py": frozenset(
-        {
-            "kb_concepts",
-            "kb_entities",
-        },
-    ),
-}
-# 每项存量写表例外的计划退出节点（PR11），防止临时豁免永久滞留。
-LEGACY_PRE_REFACTOR_EXIT_PR: dict[str, str] = {
-    "app/services/ontology_service.py": "PR11",
-}
+# PR11 完成所有扁平文件拆解，全部存量写表例外已彻底清零。
+LEGACY_PRE_REFACTOR_WRITE_ALLOWLIST: dict[str, frozenset[str]] = {}
+# 每项存量写表例外的计划退出节点已随 PR11 清零。
+LEGACY_PRE_REFACTOR_EXIT_PR: dict[str, str] = {}
 # 存量外层编排服务仅允许保留事务提交（零直接写表），已随 PR03 拆解清零。
 LEGACY_PRE_REFACTOR_SESSION_COMMIT_ALLOWLIST: dict[str, str] = {}
 # 存量扁平文件中通过实例属性跨表修改的过渡上限（已随 PR07 拆解清零）。
@@ -313,14 +304,8 @@ RAW_SQL_DML_PATTERN = re.compile(
     r"\b(INSERT\s+INTO|UPDATE\s+(?:ONLY\s+)?[\w.\"`\[\]]+(?:\s+(?:AS\s+)?\w+)?\s+SET|DELETE\s+FROM|TRUNCATE\s+|MERGE\s+INTO|REPLACE\s+INTO)\b",
     re.IGNORECASE,
 )
-# 存量扁平文件精确受控列修改上限：(table_name, column_name)，防止在已放行表上私自扩展写入受控状态列。
-LEGACY_PRE_REFACTOR_PROTECTED_COLUMN_ALLOWLIST: dict[str, frozenset[tuple[str, str]]] = {
-    "app/services/ontology_service.py": frozenset(
-        {
-            ("kb_concepts", "review_status"),
-        },
-    ),
-}
+# 存量扁平文件精确受控列修改上限已随 PR11 彻底清零。
+LEGACY_PRE_REFACTOR_PROTECTED_COLUMN_ALLOWLIST: dict[str, frozenset[tuple[str, str]]] = {}
 CHINESE_CHAR_PATTERN = re.compile(r"[\u4e00-\u9fff]")
 LAZY_IMPORT_MARKER = "# 延迟导入："
 UTF8_HEADER_LINE = "# -*- coding: utf-8 -*-"

@@ -43,6 +43,7 @@ from app.services.publication.delivery import (
     claim_pending_outbox_batch,
     dispatch_single_outbox_event,
 )
+from app.services.vocabulary.governance import bootstrap_document_ontology_advisory
 from app.tasks.celery_app import (
     BEAT_TASK_DISPATCH_OUTBOX_BATCH,
     BEAT_TASK_RECONCILE_ORPHAN_OBJECTS,
@@ -473,3 +474,40 @@ def reconcile_orphan_objects_task(
 ) -> dict[str, Any]:
     """周期巡检并回收对象存储中未被引用的孤儿原件、归档包与列存文件。"""
     return _run_async(_reconcile_orphan_objects_job(grace_period_seconds, dry_run))
+
+
+TASK_BOOTSTRAP_ONTOLOGY = "loom_rag.ontology.bootstrap_advisory"
+
+
+async def _bootstrap_document_ontology_job(
+    tenant_id: str,
+    kb_id: str,
+    doc_uid: str,
+    doc_version: int | None = None,
+    build_uid: str | None = None,
+) -> dict[str, Any]:
+    """在独立异步会话中执行 P2 文档本体冷启动（结构预筛 + QualityGate + ADVISORY 落库）。"""
+    async with db_session.AsyncSessionLocal() as db:
+        return await bootstrap_document_ontology_advisory(
+            db,
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            doc_uid=doc_uid,
+            doc_version=doc_version,
+            build_uid=build_uid,
+        )
+
+
+@celery_app.task(
+    name=TASK_BOOTSTRAP_ONTOLOGY,
+    queue=QUEUE_P2_BULK,
+)
+def run_ontology_bootstrap_task(
+    tenant_id: str,
+    kb_id: str,
+    doc_uid: str,
+    doc_version: int | None = None,
+    build_uid: str | None = None,
+) -> dict[str, Any]:
+    """P2 低优先级队列异步本体冷启动薄任务入口（与主入库 ACTIVE 发布解耦）。"""
+    return _run_async(_bootstrap_document_ontology_job(tenant_id, kb_id, doc_uid, doc_version, build_uid))

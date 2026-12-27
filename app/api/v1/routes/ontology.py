@@ -22,6 +22,9 @@ from app.schemas.ontology import (
     AssertionOut,
     AssertionReviewIn,
     AssertionReviewOut,
+    AuditDisputeIn,
+    AuditPatchPreviewIn,
+    AuditPatchPublishIn,
     ConceptCreateIn,
     ConceptExpandModeLiteral,
     ConceptListOut,
@@ -31,21 +34,45 @@ from app.schemas.ontology import (
     EntityCreateIn,
     EntityListOut,
     EntityOut,
+    ExecutableRuleCreateIn,
+    GoldenCaseCreateIn,
+    OntologyBootstrapIn,
     OntologyExtractIn,
     OntologyExtractOut,
+    OntologyLinkUpsertIn,
+    OntologyModuleUpsertIn,
+    OntologyProcessUpsertIn,
+    OntologyVerifyIn,
 )
-from app.services.ontology_service import (
+from app.services.vocabulary import (
     analyze_document_ontology_impact,
+    bootstrap_document_ontology_advisory,
     create_assertion,
     create_concept,
     create_entity,
+    create_executable_rule,
+    create_golden_case,
+    dispute_ontology_audit,
     evaluate_applicability,
     extract_candidate_assertions_from_kb,
     list_assertions,
     list_concepts,
     list_entities,
+    list_executable_rules,
+    list_golden_cases,
+    list_ontology_audits,
+    list_ontology_links,
+    list_ontology_modules,
+    list_ontology_processes,
+    propose_and_test_ontology_patch,
+    publish_ontology_patch,
     review_assertion,
+    rollback_ontology_snapshot,
     update_concept,
+    upsert_ontology_link,
+    upsert_ontology_module,
+    upsert_ontology_process,
+    verify_process,
 )
 
 router = APIRouter(
@@ -351,3 +378,353 @@ async def extract_ontology_rules(
         max_rules=payload.max_rules,
     )
     return api_response(data=result)
+
+
+@router.post("/modules", summary="创建或更新可执行本体业务模块及只读继承配置")
+async def post_ontology_module(
+    payload: OntologyModuleUpsertIn,
+    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> JSONResponse:
+    """在当前知识库作用域内登记或更新本体业务模块及公共基础库只读继承清单。"""
+    result = await upsert_ontology_module(
+        db,
+        tenant_id=scope.tenant_id,
+        kb_id=scope.kb_id,
+        module_code=payload.module_code,
+        name=payload.name,
+        description=payload.description,
+        inherited_kb_ids=payload.inherited_kb_ids,
+        review_status=payload.review_status,
+    )
+    return api_response(http_code=201, code=201, data=result)
+
+
+@router.get("/modules", summary="查询当前知识库可执行本体业务模块列表")
+async def get_ontology_modules(
+    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> JSONResponse:
+    """列出当前知识库下全部可执行本体业务模块。"""
+    result = await list_ontology_modules(db, tenant_id=scope.tenant_id, kb_id=scope.kb_id)
+    return api_response(data=result)
+
+
+@router.post("/links", summary="登记强类型业务关联边与合法跨表连接键")
+async def post_ontology_link(
+    payload: OntologyLinkUpsertIn,
+    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> JSONResponse:
+    """登记强类型业务关联边及允许的跨表连接键（用于 kb_query_table 口径与连接校验）。"""
+    result = await upsert_ontology_link(
+        db,
+        tenant_id=scope.tenant_id,
+        kb_id=scope.kb_id,
+        module_code=payload.module_code,
+        source_type=payload.source_type,
+        relation=payload.relation,
+        target_type=payload.target_type,
+        cardinality=payload.cardinality,
+        join_keys=payload.join_keys,
+        source_doc_uid=payload.source_doc_uid,
+        review_status=payload.review_status,
+    )
+    return api_response(http_code=201, code=201, data=result)
+
+
+@router.get("/links", summary="查询授权可见本体强类型关联边")
+async def get_ontology_links(
+    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> JSONResponse:
+    """按授权库交集列出本体强类型关联边与连接键。"""
+    result = await list_ontology_links(
+        db,
+        tenant_id=scope.tenant_id,
+        kb_id=scope.kb_id,
+        authorized_kb_ids=scope.authorized_kb_ids,
+    )
+    return api_response(data=result)
+
+
+@router.post("/processes", summary="创建或更新可执行业务流程定义")
+async def post_ontology_process(
+    payload: OntologyProcessUpsertIn,
+    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> JSONResponse:
+    """创建或更新支持多部门并行会签与跨文档子流程挂接的可执行业务流程。"""
+    result = await upsert_ontology_process(
+        db,
+        tenant_id=scope.tenant_id,
+        kb_id=scope.kb_id,
+        module_code=payload.module_code,
+        process_code=payload.process_code,
+        name=payload.name,
+        stages=payload.stages,
+        transitions=payload.transitions,
+        actor_roles=payload.actor_roles,
+        required_slots=payload.required_slots,
+        sub_process_refs=payload.sub_process_refs,
+        source_doc_uid=payload.source_doc_uid,
+        source_doc_version=payload.source_doc_version,
+        source_clause_fingerprint=payload.source_clause_fingerprint,
+        evidence_refs=payload.evidence_refs,
+        review_status=payload.review_status,
+        admin_confirmed=payload.admin_confirmed,
+    )
+    return api_response(http_code=201, code=201, data=result)
+
+
+@router.get("/processes", summary="查询授权可见的可执行业务流程列表")
+async def get_ontology_processes(
+    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    review_status: Annotated[str | None, Query(max_length=32)] = None,
+) -> JSONResponse:
+    """按授权库交集列出当前可见的可执行业务流程定义。"""
+    result = await list_ontology_processes(
+        db,
+        tenant_id=scope.tenant_id,
+        kb_id=scope.kb_id,
+        authorized_kb_ids=scope.authorized_kb_ids,
+        review_status=review_status,
+    )
+    return api_response(data=result)
+
+
+@router.post("/rules", summary="创建可执行 AST 本体规则")
+async def post_executable_rule(
+    payload: ExecutableRuleCreateIn,
+    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> JSONResponse:
+    """校验安全 AST 白名单并创建可执行本体规则（未审核禁止直接 ENFORCED 生效）。"""
+    result = await create_executable_rule(
+        db,
+        tenant_id=scope.tenant_id,
+        kb_id=scope.kb_id,
+        module_code=payload.module_code,
+        process_code=payload.process_code,
+        rule_code=payload.rule_code,
+        doc_uid=payload.doc_uid,
+        doc_version=payload.doc_version,
+        build_uid=payload.build_uid,
+        node_id=payload.node_id,
+        subject_ref=payload.subject_ref,
+        predicate=payload.predicate,
+        target_concept_uid=payload.target_concept_uid,
+        expression=payload.expression,
+        action_scope=payload.action_scope,
+        stage_scope=payload.stage_scope,
+        required_approval_roles=payload.required_approval_roles,
+        all_of=payload.all_of,
+        except_if=payload.except_if,
+        evidence_refs=payload.evidence_refs,
+        precedence=payload.precedence,
+        overrides_rule_uid=payload.overrides_rule_uid,
+        verdict_on_violation=payload.verdict_on_violation,
+        source_clause_fingerprint=payload.source_clause_fingerprint,
+        source_clause_text=payload.source_clause_text,
+        review_status=payload.review_status,
+        admin_confirmed=payload.admin_confirmed,
+    )
+    return api_response(http_code=201, code=201, data=result)
+
+
+@router.get("/rules", summary="查询授权可见的可执行本体规则列表")
+async def get_executable_rules(
+    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    process_code: Annotated[str | None, Query(max_length=128)] = None,
+    doc_uid: Annotated[str | None, Query(max_length=36)] = None,
+    review_status: Annotated[str | None, Query(max_length=32)] = None,
+) -> JSONResponse:
+    """列出当前知识库及授权只读继承基础库下的可执行本体规则。"""
+    result = await list_executable_rules(
+        db,
+        tenant_id=scope.tenant_id,
+        kb_id=scope.kb_id,
+        authorized_kb_ids=scope.authorized_kb_ids,
+        process_code=process_code,
+        doc_uid=doc_uid,
+        review_status=review_status,
+    )
+    return api_response(data=result)
+
+
+@router.post("/verify", summary="执行纯代码确定性业务流程与本体规则校验（零 LLM）")
+async def post_ontology_verify(
+    payload: OntologyVerifyIn,
+    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> JSONResponse:
+    """毫秒级纯 Python AST 确定性流程与规则校验，返回裁决码、explain 轨迹、引用与 audit_id。"""
+    result = await verify_process(
+        db,
+        tenant_id=scope.tenant_id,
+        kb_id=scope.kb_id,
+        process_code=payload.process_code,
+        current_stage=payload.current_stage,
+        proposed_action=payload.proposed_action,
+        actor_role=payload.actor_role,
+        facts=payload.facts,
+        kb_ids=payload.kb_ids,
+        authorized_kb_ids=scope.authorized_kb_ids,
+    )
+    return api_response(data=result)
+
+
+@router.post("/bootstrap", summary="触发文档 P2 ADVISORY 本体冷启动与质量门禁校验")
+async def post_ontology_bootstrap(
+    payload: OntologyBootstrapIn,
+    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> JSONResponse:
+    """对已发布文档执行结构预筛与 OntologyQualityGate，自动生成 ADVISORY 初版本体。"""
+    result = await bootstrap_document_ontology_advisory(
+        db,
+        tenant_id=scope.tenant_id,
+        kb_id=scope.kb_id,
+        doc_uid=payload.doc_uid,
+        doc_version=payload.doc_version,
+        build_uid=payload.build_uid,
+    )
+    return api_response(data=result)
+
+
+@router.get("/audits", summary="查询确定性校验审计轨迹列表")
+async def get_ontology_audits(
+    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    dispute_status: Annotated[str | None, Query(max_length=32)] = None,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+) -> JSONResponse:
+    """列出当前知识库下的确定性校验审计轨迹与待纠偏异议单。"""
+    result = await list_ontology_audits(
+        db,
+        tenant_id=scope.tenant_id,
+        kb_id=scope.kb_id,
+        dispute_status=dispute_status,
+        limit=limit,
+    )
+    return api_response(data=result)
+
+
+@router.post("/audits/{audit_id}/dispute", summary="基于 audit_id 上报审计异议单（严禁直接改写线上本体）")
+async def post_ontology_audit_dispute(
+    audit_id: Annotated[str, Path(min_length=1, max_length=36)],
+    payload: AuditDisputeIn,
+    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> JSONResponse:
+    """记录审计异议单进入控制台待纠偏队列，绝不直接修改线上本体规则。"""
+    result = await dispute_ontology_audit(
+        db,
+        tenant_id=scope.tenant_id,
+        kb_id=scope.kb_id,
+        audit_uid=audit_id,
+        reason=payload.reason,
+        expected_verdict=payload.expected_verdict,
+        suggested_patch=payload.suggested_patch,
+    )
+    return api_response(data=result)
+
+
+@router.post("/audits/{audit_id}/patch/preview", summary="在沙箱中预览补丁并重跑全部 Golden 回归用例")
+async def post_ontology_patch_preview(
+    audit_id: Annotated[str, Path(min_length=1, max_length=36)],
+    payload: AuditPatchPreviewIn,
+    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> JSONResponse:
+    """纯代码沙箱试跑补丁与历史 Golden 回归用例，返回回归报告。"""
+    result = await propose_and_test_ontology_patch(
+        db,
+        tenant_id=scope.tenant_id,
+        kb_id=scope.kb_id,
+        audit_uid=audit_id,
+        patch_ops=payload.patch_ops,
+        expected_verdict=payload.expected_verdict,
+        expected_missing_slots=payload.expected_missing_slots,
+    )
+    return api_response(data=result)
+
+
+@router.post("/audits/{audit_id}/patch/publish", summary="Golden 回归 100% 全绿后原子发布 ENFORCED 补丁")
+async def post_ontology_patch_publish(
+    audit_id: Annotated[str, Path(min_length=1, max_length=36)],
+    payload: AuditPatchPublishIn,
+    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> JSONResponse:
+    """校验 100% 历史 Golden 回归通过并由管理员确认后，原子发布 ENFORCED 补丁并生成快照。"""
+    result = await publish_ontology_patch(
+        db,
+        tenant_id=scope.tenant_id,
+        kb_id=scope.kb_id,
+        audit_uid=audit_id,
+        patch_ops=payload.patch_ops,
+        expected_verdict=payload.expected_verdict,
+        expected_missing_slots=payload.expected_missing_slots,
+        admin_confirmed=payload.admin_confirmed,
+        actor_id=payload.actor_id,
+    )
+    return api_response(data=result)
+
+
+@router.post("/snapshots/{snapshot_id}/rollback", summary="一键回滚本体快照并同步恢复 Golden 回归基线")
+async def post_ontology_snapshot_rollback(
+    snapshot_id: Annotated[str, Path(min_length=1, max_length=36)],
+    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> JSONResponse:
+    """原子回滚至发布前本体快照与对应 Golden 回归基线。"""
+    result = await rollback_ontology_snapshot(
+        db,
+        tenant_id=scope.tenant_id,
+        kb_id=scope.kb_id,
+        snapshot_id=snapshot_id,
+    )
+    return api_response(data=result)
+
+
+@router.get("/golden-cases", summary="查询知识库 Golden 回归测试用例列表")
+async def get_ontology_golden_cases(
+    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    process_code: Annotated[str | None, Query(max_length=128)] = None,
+) -> JSONResponse:
+    """列出当前知识库下启用的全部 Golden 回归测试用例。"""
+    result = await list_golden_cases(
+        db,
+        tenant_id=scope.tenant_id,
+        kb_id=scope.kb_id,
+        process_code=process_code,
+    )
+    return api_response(data=result)
+
+
+@router.post("/golden-cases", summary="登记 Golden 回归测试用例")
+async def post_ontology_golden_case(
+    payload: GoldenCaseCreateIn,
+    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> JSONResponse:
+    """登记新的永久 Golden 回归测试用例用于后续补丁发布防退化门禁。"""
+    result = await create_golden_case(
+        db,
+        tenant_id=scope.tenant_id,
+        kb_id=scope.kb_id,
+        module_code=payload.module_code,
+        process_code=payload.process_code,
+        proposed_action=payload.proposed_action,
+        current_stage=payload.current_stage,
+        actor_role=payload.actor_role,
+        input_facts=payload.input_facts,
+        expected_verdict=payload.expected_verdict,
+        expected_missing_slots=payload.expected_missing_slots,
+        expected_rule_uids=payload.expected_rule_uids,
+    )
+    return api_response(http_code=201, code=201, data=result)

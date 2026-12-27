@@ -30,6 +30,7 @@ from app.services.evidence.visibility import (
     raise_pg_unavailable,
     resolve_visible_document,
 )
+from app.services.vocabulary.governance import validate_table_query_against_ontology
 
 
 def _resolve_storage_client(
@@ -184,6 +185,20 @@ async def query_structured_table(
     active_build_uid = str(visible.active_build_uid)
     table_title = table.table_title
     parquet_object_key = str(table.parquet_object_key)
+    schema_dict = dict(table.schema_json or {})
+    raw_column_names = schema_dict.get("column_names")
+    table_columns = [str(col) for col in raw_column_names] if isinstance(raw_column_names, list) else []
+
+    if query_spec.get("join") is not None or query_spec.get("expected_units") is not None:
+        await validate_table_query_against_ontology(
+            session,
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            authorized_kb_ids=authorized_kb_ids,
+            table_columns=table_columns,
+            query_spec=query_spec,
+        )
+
     if session.in_transaction():
         await session.rollback()
 

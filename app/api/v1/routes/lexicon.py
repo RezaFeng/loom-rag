@@ -15,7 +15,7 @@ from app.api.deps import TenantScope, get_db_session, get_tenant_scope
 from app.core.response import api_response
 from app.schemas.common import ApiResponseOut
 from app.schemas.lexicon import LexiconBootstrapIn, LexiconBootstrapOut, SynonymListOut
-from app.services.lexicon_service import bootstrap_corpus_lexicon, build_ik_ext_dict, list_kb_synonyms
+from app.services.vocabulary.lexicon import bootstrap_corpus_lexicon, build_ik_ext_dict, list_kb_synonyms
 
 router = APIRouter(
     prefix="/lexicon",

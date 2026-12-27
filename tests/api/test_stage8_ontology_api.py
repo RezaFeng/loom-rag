@@ -26,9 +26,9 @@ from app.models.document import KbDocument, KbIngestRun
 from app.models.ontology import KbConcept, KbOntologyRule
 from app.pipelines.contracts import ChunkRecord, QueryPlan, RecallHit
 from app.retrieval.index_backend import chunk_index_store
-from app.services import ontology_service
 from app.services.evidence.search import execute_retrieval
-from app.services.ontology_service import (
+from app.services.vocabulary import concepts as vocabulary_concepts
+from app.services.vocabulary.concepts import (
     create_concept,
     create_entity,
     link_chunks_to_ontology,
@@ -1681,7 +1681,7 @@ def test_p1_atomic_cas_review_assertion_and_integrity_error_conflict(isolated_db
         ).json()["data"]["assertion_uid"]
 
     async def _simulate_cas_race_and_integrity_errors() -> None:
-        orig_supersede = ontology_service._supersede_open_approved_assertions
+        orig_supersede = vocabulary_concepts._supersede_open_approved_assertions
 
         async def _racing_supersede(*args: Any, **kwargs: Any) -> tuple[list[str], datetime]:
             # 在当前会话进入写事务前，由另一独立会话抢先将 race_cand_uid 置为 REJECTED，触发后续 CAS rowcount == 0。
@@ -1700,7 +1700,7 @@ def test_p1_atomic_cas_review_assertion_and_integrity_error_conflict(isolated_db
 
         async with db_session.AsyncSessionLocal() as db:
             with (
-                patch.object(ontology_service, "_supersede_open_approved_assertions", side_effect=_racing_supersede),
+                patch.object(vocabulary_concepts, "_supersede_open_approved_assertions", side_effect=_racing_supersede),
                 pytest.raises(CustomException) as exc_info,
             ):
                 await review_assertion(

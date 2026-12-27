@@ -202,7 +202,7 @@ def test_create_loom_mcp_server_returns_official_sdk_server_with_four_tools() ->
     list_handler = server.request_handlers[ListToolsRequest]
     list_result = asyncio.run(list_handler(ListToolsRequest(method="tools/list")))
     tools = list_result.root.tools
-    assert len(tools) == 5
+    assert len(tools) == 6
     assert all(isinstance(tool, Tool) for tool in tools)
     assert [tool.name for tool in tools] == [
         "kb_search",
@@ -210,6 +210,7 @@ def test_create_loom_mcp_server_returns_official_sdk_server_with_four_tools() ->
         "kb_read",
         "kb_query_table",
         "kb_list_kbs",
+        "kb_verify_process",
     ]
 
     # 直接通过无状态 StreamableHTTPServerTransport 桥接调用 tools/call 并校验官方 CallToolResult 序列化
@@ -379,11 +380,11 @@ def test_mcp_endpoints_route_all_protocol_methods_and_four_tools_via_streamable_
         assert ping_resp.status_code == 200
         assert ping_resp.json() == {"jsonrpc": "2.0", "id": 2, "result": {}}
 
-        # 4. tools/list -> 5 tools
+        # 4. tools/list -> 6 tools
         list_resp = client.post(endpoint, headers=hdrs, json={"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
         assert list_resp.status_code == 200
         tool_names = [t["name"] for t in list_resp.json()["result"]["tools"]]
-        assert tool_names == ["kb_search", "kb_inspect_doc", "kb_read", "kb_query_table", "kb_list_kbs"]
+        assert tool_names == ["kb_search", "kb_inspect_doc", "kb_read", "kb_query_table", "kb_list_kbs", "kb_verify_process"]
 
         # 5. tools/call: kb_search
         search_resp = client.post(
@@ -485,6 +486,7 @@ def test_official_mcp_python_client_session_over_streamable_http(isolated_db: Pa
                 "kb_read",
                 "kb_query_table",
                 "kb_list_kbs",
+                "kb_verify_process",
             ]
 
             inspect_result = await session.call_tool("kb_inspect_doc", {"doc_uid": doc_uid})

@@ -652,6 +652,102 @@ export const kbApi = {
       }),
     }),
 
+  listOntologyModules: (kbId: string) =>
+    apiFetch<{ total: number; items: Array<Record<string, unknown>> }>('/v1/ontology/modules', { kbId }),
+
+  upsertOntologyModule: (kbId: string, payload: Record<string, unknown>) =>
+    apiFetch<Record<string, unknown>>('/v1/ontology/modules', {
+      method: 'POST',
+      kbId,
+      body: JSON.stringify(payload),
+    }),
+
+  listOntologyProcesses: (kbId: string) =>
+    apiFetch<{ total: number; items: Array<Record<string, unknown>> }>('/v1/ontology/processes', { kbId }),
+
+  upsertOntologyProcess: (kbId: string, payload: Record<string, unknown>) =>
+    apiFetch<Record<string, unknown>>('/v1/ontology/processes', {
+      method: 'POST',
+      kbId,
+      body: JSON.stringify(payload),
+    }),
+
+  listExecutableRules: (kbId: string, processCode?: string) => {
+    const qs = processCode ? `?process_code=${encodeURIComponent(processCode)}` : '';
+    return apiFetch<{ total: number; items: Array<Record<string, unknown>> }>(`/v1/ontology/rules${qs}`, { kbId });
+  },
+
+  verifyOntologyProcess: (
+    kbId: string,
+    payload: {
+      process_code: string;
+      proposed_action: string;
+      current_stage?: string;
+      actor_role?: string;
+      facts: Record<string, unknown>;
+      kb_ids?: string[];
+    },
+  ) =>
+    apiFetch<Record<string, unknown>>('/v1/ontology/verify', {
+      method: 'POST',
+      kbId,
+      body: JSON.stringify(payload),
+    }),
+
+  bootstrapDocumentOntology: (kbId: string, docUid: string) =>
+    apiFetch<Record<string, unknown>>('/v1/ontology/bootstrap', {
+      method: 'POST',
+      kbId,
+      body: JSON.stringify({ doc_uid: docUid }),
+    }),
+
+  listOntologyAudits: (kbId: string, disputeStatus?: string) => {
+    const qs = disputeStatus ? `?dispute_status=${encodeURIComponent(disputeStatus)}` : '';
+    return apiFetch<{ total: number; items: Array<Record<string, unknown>> }>(`/v1/ontology/audits${qs}`, { kbId });
+  },
+
+  disputeOntologyAudit: (
+    kbId: string,
+    auditId: string,
+    payload: { reason: string; expected_verdict?: string; suggested_patch?: Array<Record<string, unknown>> },
+  ) =>
+    apiFetch<Record<string, unknown>>(`/v1/ontology/audits/${encodeURIComponent(auditId)}/dispute`, {
+      method: 'POST',
+      kbId,
+      body: JSON.stringify(payload),
+    }),
+
+  previewOntologyPatch: (
+    kbId: string,
+    auditId: string,
+    payload: { patch_ops: Array<Record<string, unknown>>; expected_verdict?: string },
+  ) =>
+    apiFetch<Record<string, unknown>>(`/v1/ontology/audits/${encodeURIComponent(auditId)}/patch/preview`, {
+      method: 'POST',
+      kbId,
+      body: JSON.stringify(payload),
+    }),
+
+  publishOntologyPatch: (
+    kbId: string,
+    auditId: string,
+    payload: { patch_ops: Array<Record<string, unknown>>; expected_verdict?: string; admin_confirmed?: boolean },
+  ) =>
+    apiFetch<Record<string, unknown>>(`/v1/ontology/audits/${encodeURIComponent(auditId)}/patch/publish`, {
+      method: 'POST',
+      kbId,
+      body: JSON.stringify(payload),
+    }),
+
+  rollbackOntologySnapshot: (kbId: string, snapshotId: string) =>
+    apiFetch<Record<string, unknown>>(`/v1/ontology/snapshots/${encodeURIComponent(snapshotId)}/rollback`, {
+      method: 'POST',
+      kbId,
+    }),
+
+  listGoldenCases: (kbId: string) =>
+    apiFetch<{ total: number; items: Array<Record<string, unknown>> }>('/v1/ontology/golden-cases', { kbId }),
+
   getTagPool: (kbId: string) =>
     apiFetch<{
       tenant_id: string;

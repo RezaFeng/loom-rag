@@ -289,7 +289,7 @@ def test_mcp_jsonrpc_protocol_lifecycle_and_error_codes(isolated_db: Path, endpo
         tools_body = _rpc_call(client, path=endpoint, headers=hdrs, method="tools/list", req_id=3)
         tools = tools_body["result"]["tools"]
         tool_names = [tool["name"] for tool in tools]
-        assert tool_names == ["kb_search", "kb_inspect_doc", "kb_read", "kb_query_table", "kb_list_kbs"]
+        assert tool_names == ["kb_search", "kb_inspect_doc", "kb_read", "kb_query_table", "kb_list_kbs", "kb_verify_process"]
         for tool in tools:
             assert isinstance(tool["description"], str)
             assert tool["description"]

@@ -112,6 +112,15 @@ export function OntologyPage({
   const [selectedRuleConcept, setSelectedRuleConcept] = useState<string>(isLiveMode ? 'all' : 'con-core-system');
   const [evalInput, setEvalInput] = useState('系统等级=L3, 部署模式=生产环境, 账号类型=管理账号');
   const [evalResultText, setEvalResultText] = useState('');
+  const [ontologyModules, setOntologyModules] = useState<Array<Record<string, unknown>>>([]);
+  const [ontologyProcesses, setOntologyProcesses] = useState<Array<Record<string, unknown>>>([]);
+  const [executableRules, setExecutableRules] = useState<Array<Record<string, unknown>>>([]);
+  const [ontologyAudits, setOntologyAudits] = useState<Array<Record<string, unknown>>>([]);
+  const [verifyProcessCode, setVerifyProcessCode] = useState('');
+  const [verifyAction, setVerifyAction] = useState('approve_release');
+  const [verifyStage, setVerifyStage] = useState('');
+  const [verifyFactsJson, setVerifyFactsJson] = useState('{}');
+  const [verifyResult, setVerifyResult] = useState<Record<string, unknown> | null>(null);
 
   const [relSubject, setRelSubject] = useState('《访问规范》第 6 条');
   const [relType, setRelType] = useState('APPLIES_TO');
@@ -150,8 +159,26 @@ export function OntologyPage({
       kbApi.listAssertions(kbId),
       kbApi.getTagPool(kbId),
       kbApi.getLineage(kbId),
-    ]).then(([cRes, aRes, tRes, lRes]) => {
+      kbApi.listOntologyModules(kbId),
+      kbApi.listOntologyProcesses(kbId),
+      kbApi.listExecutableRules(kbId),
+      kbApi.listOntologyAudits(kbId),
+    ]).then(([cRes, aRes, tRes, lRes, mRes, pRes, rRes, auRes]) => {
       if (!active) return;
+      if (mRes.status === 'fulfilled') setOntologyModules(mRes.value.items);
+      else setOntologyModules([]);
+      if (pRes.status === 'fulfilled') {
+        setOntologyProcesses(pRes.value.items);
+        if (pRes.value.items.length > 0 && !verifyProcessCode) {
+          setVerifyProcessCode(String(pRes.value.items[0].process_code ?? ''));
+        }
+      } else {
+        setOntologyProcesses([]);
+      }
+      if (rRes.status === 'fulfilled') setExecutableRules(rRes.value.items);
+      else setExecutableRules([]);
+      if (auRes.status === 'fulfilled') setOntologyAudits(auRes.value.items);
+      else setOntologyAudits([]);
       if (cRes.status === 'fulfilled') {
         const mapped = cRes.value.items.map((item, idx) => ({
           conceptUid: String(item.concept_uid),
@@ -708,6 +735,121 @@ export function OntologyPage({
               </tbody>
             </table>
           </div>
+
+          {isLiveMode && (
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 shrink-0">
+              <div className="bg-canvas border border-nw-line rounded-[12px] p-3.5 flex flex-col gap-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[13px] font-semibold text-nw-ink">可执行本体流程校验（零 LLM 确定性求值）</span>
+                  <span className="text-[11px] text-nw-muted">
+                    模块 {ontologyModules.length} · 流程 {ontologyProcesses.length} · AST 规则 {executableRules.length}
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  <AppInput
+                    value={verifyProcessCode}
+                    onChange={(e) => setVerifyProcessCode(e.target.value)}
+                    placeholder="process_code"
+                  />
+                  <AppInput
+                    value={verifyStage}
+                    onChange={(e) => setVerifyStage(e.target.value)}
+                    placeholder="current_stage（可选）"
+                  />
+                  <AppInput
+                    value={verifyAction}
+                    onChange={(e) => setVerifyAction(e.target.value)}
+                    placeholder="proposed_action"
+                  />
+                </div>
+                <div className="flex items-center gap-2">
+                  <AppInput
+                    value={verifyFactsJson}
+                    onChange={(e) => setVerifyFactsJson(e.target.value)}
+                    placeholder='事实 JSON，例如 {"days_since_change": 18}'
+                    className="flex-1"
+                  />
+                  <AppButton
+                    size="sm"
+                    onClick={() => {
+                      void (async () => {
+                        if (!verifyProcessCode.trim() || !verifyAction.trim()) {
+                          pushToast('请填写 process_code 与 proposed_action', 'warning');
+                          return;
+                        }
+                        try {
+                          const parsedFacts = JSON.parse(verifyFactsJson || '{}') as Record<string, unknown>;
+                          const res = await kbApi.verifyOntologyProcess(kbId, {
+                            process_code: verifyProcessCode.trim(),
+                            proposed_action: verifyAction.trim(),
+                            current_stage: verifyStage.trim() || undefined,
+                            facts: parsedFacts,
+                          });
+                          setVerifyResult(res);
+                          setLocalRefreshTick((t) => t + 1);
+                          pushToast(`确定性裁决：${String(res.verdict ?? 'VERIFIED')}`, 'success');
+                        } catch (err) {
+                          pushToast(`流程校验失败：${formatApiError(err)}`, 'danger');
+                        }
+                      })();
+                    }}
+                  >
+                    运行校验
+                  </AppButton>
+                </div>
+                {verifyResult && (
+                  <div className="text-[12px] bg-surface-subtle border border-nw-line rounded-[8px] px-3 py-2 text-nw-body">
+                    裁决：<strong>{String(verifyResult.verdict ?? '')}</strong>（档位 {String(verifyResult.enforcement_mode ?? '')} · audit_id=
+                    {String(verifyResult.audit_id ?? '')}）
+                  </div>
+                )}
+              </div>
+
+              <div className="bg-canvas border border-nw-line rounded-[12px] p-3.5 flex flex-col gap-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-[13px] font-semibold text-nw-ink">审计轨迹与异议纠偏队列</span>
+                  <span className="text-[11px] text-nw-muted">{ontologyAudits.length} 条记录</span>
+                </div>
+                <div className="max-h-[140px] overflow-y-auto flex flex-col gap-1.5">
+                  {ontologyAudits.length === 0 ? (
+                    <span className="text-[12px] text-nw-muted">暂无确定性流程校验审计记录。</span>
+                  ) : (
+                    ontologyAudits.slice(0, 6).map((au) => {
+                      const auditId = String(au.audit_id ?? au.audit_uid ?? '');
+                      const disputeStatus = String(au.dispute_status ?? 'NONE');
+                      return (
+                        <div key={auditId} className="flex items-center justify-between gap-2 text-[12px] border border-nw-line rounded-[8px] px-2.5 py-1.5">
+                          <div className="min-w-0 truncate">
+                            <span className="font-medium text-nw-ink">{String(au.process_code ?? '')}</span>
+                            <span className="text-nw-muted"> · {String(au.verdict ?? '')} · {disputeStatus}</span>
+                          </div>
+                          {disputeStatus === 'NONE' && (
+                            <AppButton
+                              variant="outline"
+                              size="sm"
+                              onClick={() => {
+                                void (async () => {
+                                  try {
+                                    await kbApi.disputeOntologyAudit(kbId, auditId, { reason: '控制台人工复核上报异议' });
+                                    setLocalRefreshTick((t) => t + 1);
+                                    pushToast('已登记审计异议单（未直接改写线上本体）', 'success');
+                                  } catch (err) {
+                                    pushToast(`上报异议失败：${formatApiError(err)}`, 'danger');
+                                  }
+                                })();
+                              }}
+                            >
+                              上报异议
+                            </AppButton>
+                          )}
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
         </div>
       </div>
     );

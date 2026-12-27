@@ -33,7 +33,6 @@ from app.integrations.storage import RustFSClient
 from app.pipelines.contracts import DOMNode, UnifiedDOM
 from app.services.evidence.search import execute_retrieval
 from app.services.ingestion.worker_runner import run_ingest_worker_job
-from app.services.lexicon_service import upsert_kb_synonym
 from app.services.publication.delivery import (
     OUTBOX_STATUS_FAILED,
     OUTBOX_STATUS_RETRYING,
@@ -45,6 +44,7 @@ from app.services.publication.delivery import (
     enqueue_outbox_event,
     validate_webhook_url,
 )
+from app.services.vocabulary.lexicon import upsert_kb_synonym
 from app.utils.uuid_tools import deterministic_uuid5, generate_uuid7
 from tests.ingest_support import create_ingest_app, submit_with_test_worker
 

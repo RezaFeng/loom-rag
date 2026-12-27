@@ -1584,13 +1584,13 @@ MCP_REGISTERED_TOOLS: frozenset[str] = frozenset(
     {
         *MCP_DOCUMENT_TOOLS,
         *MCP_DISCOVERY_TOOLS,
+        *MCP_PLANNED_VERIFICATION_TOOLS,
     },
 )
 
 MCP_TARGET_TOOLS: frozenset[str] = frozenset(
     {
         *MCP_REGISTERED_TOOLS,
-        *MCP_PLANNED_VERIFICATION_TOOLS,
     },
 )
 

@@ -61,12 +61,12 @@ from app.services.evidence.visibility import (
     query_visible_documents_batch,
     raise_pg_unavailable,
 )
-from app.services.lexicon_service import load_kb_synonyms
-from app.services.ontology_service import (
+from app.services.vocabulary.concepts import (
     load_applicability_rules_for_hits,
     load_concept_nodes_and_seeds,
     recall_chunks_by_concepts,
 )
+from app.services.vocabulary.lexicon import load_kb_synonyms
 
 
 def _merge_synonym_maps(*sources: dict[str, list[str]] | None) -> dict[str, list[str]]:

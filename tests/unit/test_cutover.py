@@ -38,6 +38,8 @@ RETIRED = {
     "table_service",
     "retrieval_service",
     "fenced_update_document",
+    "lexicon_service",
+    "ontology_service",
 }
 WORKER_ENTRIES = {"execute_claimed_ingest_run", "execute_ingest_job", "run_ingest_task"}
 
@@ -319,6 +321,8 @@ def test_no_retired_paths() -> None:
         ("app/services/evidence/tables.py", "async def query_structured_table(session, table_uid): return await session.get(KbTableMeta, table_uid)"),
         ("app/documents/table_store.py", "def create_locked_duckdb_sandbox(arrow_table): return duckdb.connect(':memory:')"),
         ("app/services/document_service.py", "async def submit_document(db, raw_bytes): return await db.commit()"),
+        ("app/api/v1/routes/lexicon.py", "from app.services.lexicon_service import load_kb_synonyms"),
+        ("app/api/v1/routes/ontology.py", "from app.services.ontology_service import create_concept"),
     ],
 )
 def test_reintroduced_paths_are_detected(path: str, source: str) -> None:
@@ -376,7 +380,10 @@ def test_legacy_permissions_only_shrink() -> None:
             previous = legacy_entries(git("show", f"{history.splitlines()[0]}:{ARCH_TEST}"))
         assert current <= previous, f"历史权限新增或退出时间被修改: {current - previous}"
 
-    check_deadlines(current, cutover_stage())
+    stage = cutover_stage()
+    check_deadlines(current, stage)
+    non_infra = {entry for entry in current if entry[0] != "SESSION_INFRA_ALLOWLIST"}
+    assert non_infra == set(), f"PR11 完成后全部 LEGACY_PRE_REFACTOR_* 例外必须清零，当前残留: {sorted(non_infra)}"
 
 
 def check_deadlines(entries: set[tuple[str, str, object]], stage: int) -> None:

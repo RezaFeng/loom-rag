@@ -353,6 +353,156 @@ class OntologyExtractOut(BaseModel):
     items: list[dict[str, Any]] = Field(default_factory=list)
 
 
+class OntologyModuleUpsertIn(BaseModel):
+    """创建或更新可执行本体业务模块请求契约。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    module_code: str = Field(..., min_length=1, max_length=128, description="模块编码")
+    name: str = Field(..., min_length=1, max_length=256, description="模块展示名称")
+    description: str | None = Field(default=None, max_length=1000, description="模块说明")
+    inherited_kb_ids: list[str] = Field(default_factory=list, max_length=16, description="显式只读继承的基础知识库标识列表")
+    review_status: Literal["ADVISORY", "ENFORCED"] = Field(default="ADVISORY", description="模块生效档位")
+
+
+class OntologyLinkUpsertIn(BaseModel):
+    """创建或更新本体强类型关联边与合法表连接键请求契约。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    module_code: str = Field(default="default", min_length=1, max_length=128)
+    source_type: str = Field(..., min_length=1, max_length=128)
+    relation: str = Field(..., min_length=1, max_length=64)
+    target_type: str = Field(..., min_length=1, max_length=128)
+    cardinality: str = Field(default="many_to_one", min_length=1, max_length=32)
+    join_keys: list[str] = Field(default_factory=list, max_length=16)
+    source_doc_uid: str | None = Field(default=None, max_length=36)
+    review_status: Literal["ADVISORY", "ENFORCED"] = Field(default="ADVISORY")
+
+
+class OntologyProcessUpsertIn(BaseModel):
+    """创建或更新可执行业务流程定义请求契约。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    module_code: str = Field(default="default", min_length=1, max_length=128)
+    process_code: str = Field(..., min_length=1, max_length=128)
+    name: str = Field(..., min_length=1, max_length=256)
+    stages: list[dict[str, Any]] = Field(default_factory=list)
+    transitions: list[dict[str, Any]] = Field(default_factory=list)
+    actor_roles: list[str] = Field(default_factory=list)
+    required_slots: list[str] = Field(default_factory=list)
+    sub_process_refs: list[str] = Field(default_factory=list)
+    source_doc_uid: str | None = Field(default=None, max_length=36)
+    source_doc_version: int | None = Field(default=None, ge=1)
+    source_clause_fingerprint: str | None = Field(default=None, max_length=64)
+    evidence_refs: list[str] = Field(default_factory=list)
+    review_status: Literal["CANDIDATE", "ADVISORY", "ENFORCED"] = Field(default="ADVISORY")
+    admin_confirmed: bool = Field(default=False)
+
+
+class ExecutableRuleCreateIn(BaseModel):
+    """创建可执行 AST 本体规则请求契约。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    module_code: str = Field(default="default", min_length=1, max_length=128)
+    process_code: str | None = Field(default=None, max_length=128)
+    rule_code: str | None = Field(default=None, max_length=128)
+    doc_uid: str = Field(..., min_length=1, max_length=36)
+    doc_version: int = Field(default=1, ge=1)
+    build_uid: str = Field(default="manual", min_length=1, max_length=36)
+    node_id: str | None = Field(default=None, max_length=64)
+    subject_ref: str = Field(..., min_length=1, max_length=256)
+    predicate: str = Field(default="REQUIRES", min_length=1, max_length=64)
+    target_concept_uid: str = Field(..., min_length=1, max_length=36)
+    expression: str | None = Field(default=None, max_length=2000)
+    action_scope: str | None = Field(default=None, max_length=128)
+    stage_scope: str | None = Field(default=None, max_length=128)
+    required_approval_roles: list[str] = Field(default_factory=list)
+    all_of: list[dict[str, Any]] = Field(default_factory=list)
+    except_if: list[dict[str, Any]] = Field(default_factory=list)
+    evidence_refs: list[str] = Field(default_factory=list)
+    precedence: int = Field(default=0)
+    overrides_rule_uid: str | None = Field(default=None, max_length=36)
+    verdict_on_violation: Literal["BLOCKED", "REQUIRES_APPROVAL"] = Field(default="BLOCKED")
+    source_clause_fingerprint: str | None = Field(default=None, max_length=64)
+    source_clause_text: str | None = Field(default=None, max_length=4000)
+    review_status: Literal["CANDIDATE", "ADVISORY", "ENFORCED"] = Field(default="ADVISORY")
+    admin_confirmed: bool = Field(default=False)
+
+
+class OntologyVerifyIn(BaseModel):
+    """确定性业务流程与本体规则校验请求契约（与 MCP kb_verify_process 对齐）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    kb_ids: list[str] | None = Field(default=None, max_length=16)
+    process_code: str = Field(..., min_length=1, max_length=128)
+    current_stage: str | None = Field(default=None, max_length=128)
+    proposed_action: str = Field(..., min_length=1, max_length=128)
+    actor_role: str | None = Field(default=None, max_length=128)
+    facts: dict[str, Any] = Field(default_factory=dict)
+
+
+class OntologyBootstrapIn(BaseModel):
+    """触发文档 P2 ADVISORY 本体冷启动请求契约。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    doc_uid: str = Field(..., min_length=1, max_length=36)
+    doc_version: int | None = Field(default=None, ge=1)
+    build_uid: str | None = Field(default=None, max_length=36)
+
+
+class AuditDisputeIn(BaseModel):
+    """上报确定性校验审计异议单请求契约（严禁直接改写线上本体）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    reason: str = Field(..., min_length=1, max_length=2000)
+    expected_verdict: Literal["VERIFIED", "BLOCKED", "NEEDS_INPUT", "REQUIRES_APPROVAL"] | None = Field(default=None)
+    suggested_patch: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class AuditPatchPreviewIn(BaseModel):
+    """审计补丁沙箱预览与 Golden 回归检验请求契约。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    patch_ops: list[dict[str, Any]] = Field(default_factory=list)
+    expected_verdict: Literal["VERIFIED", "BLOCKED", "NEEDS_INPUT", "REQUIRES_APPROVAL"] | None = Field(default=None)
+    expected_missing_slots: list[str] = Field(default_factory=list)
+
+
+class AuditPatchPublishIn(BaseModel):
+    """审计补丁 100% Golden 回归全绿后原子发布请求契约。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    patch_ops: list[dict[str, Any]] = Field(default_factory=list)
+    expected_verdict: Literal["VERIFIED", "BLOCKED", "NEEDS_INPUT", "REQUIRES_APPROVAL"] | None = Field(default=None)
+    expected_missing_slots: list[str] = Field(default_factory=list)
+    admin_confirmed: bool = Field(default=True)
+    actor_id: str = Field(default="admin", min_length=1, max_length=128)
+
+
+class GoldenCaseCreateIn(BaseModel):
+    """手动登记 Golden 回归测试用例请求契约。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    module_code: str = Field(default="default", min_length=1, max_length=128)
+    process_code: str = Field(..., min_length=1, max_length=128)
+    proposed_action: str = Field(default="approve", min_length=1, max_length=128)
+    current_stage: str | None = Field(default=None, max_length=128)
+    actor_role: str | None = Field(default=None, max_length=128)
+    input_facts: dict[str, Any] = Field(default_factory=dict)
+    expected_verdict: Literal["VERIFIED", "BLOCKED", "NEEDS_INPUT", "REQUIRES_APPROVAL"] = Field(...)
+    expected_missing_slots: list[str] = Field(default_factory=list)
+    expected_rule_uids: list[str] = Field(default_factory=list)
+
+
 __all__ = [
     "ApplicabilityEvaluateIn",
     "ApplicabilityEvaluateOut",
@@ -364,6 +514,9 @@ __all__ = [
     "AssertionReviewActionLiteral",
     "AssertionReviewIn",
     "AssertionReviewOut",
+    "AuditDisputeIn",
+    "AuditPatchPreviewIn",
+    "AuditPatchPublishIn",
     "ConceptCreateIn",
     "ConceptExpandModeLiteral",
     "ConceptInitialStatusLiteral",
@@ -375,8 +528,15 @@ __all__ = [
     "EntityCreateIn",
     "EntityListOut",
     "EntityOut",
+    "ExecutableRuleCreateIn",
+    "GoldenCaseCreateIn",
     "ImpactedDocumentOut",
+    "OntologyBootstrapIn",
     "OntologyExtractIn",
     "OntologyExtractOut",
+    "OntologyLinkUpsertIn",
+    "OntologyModuleUpsertIn",
+    "OntologyProcessUpsertIn",
     "OntologyReviewStatusLiteral",
+    "OntologyVerifyIn",
 ]

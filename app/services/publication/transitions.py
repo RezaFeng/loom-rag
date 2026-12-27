@@ -43,6 +43,7 @@ from app.services.publication.mutations import (
     mark_build_indexing,
     revoke_active_pointers_for_document,
 )
+from app.services.vocabulary.rules import reconcile_rules_on_document_version_publish
 
 
 async def _is_postgresql(db: AsyncSession) -> bool:
@@ -911,6 +912,18 @@ async def publish_verified_build(
             },
             clock=clock,
             auto_commit=False,
+        )
+
+    if int(run.doc_version) > 1:
+        await reconcile_rules_on_document_version_publish(
+            db,
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            doc_uid=target_doc_uid,
+            new_doc_version=int(run.doc_version),
+            new_build_uid=build_uid,
+            now_audit=now,
+            now_epoch_ts=now_ts,
         )
 
     await enqueue_outbox_event_in_tx(

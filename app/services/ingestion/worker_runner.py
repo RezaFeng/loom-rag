@@ -73,7 +73,6 @@ from app.services.ingestion.transitions import (
     renew_lease_and_progress,
     report_transient_failure,
 )
-from app.services.ontology_service import link_chunks_to_ontology
 from app.services.publication.indexer import IndexLeaseFencedError, index_and_verify_build
 from app.services.publication.mutations import stage_build_artifacts_in_tx
 from app.services.publication.transitions import (
@@ -82,6 +81,7 @@ from app.services.publication.transitions import (
     verify_build_index,
 )
 from app.services.releases.service import ensure_default_binding
+from app.services.vocabulary.concepts import link_chunks_to_ontology
 from app.services.vocabulary.tags import upsert_canonical_tags
 from app.utils.uuid_tools import deterministic_uuid5
 

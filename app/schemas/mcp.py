@@ -164,6 +164,8 @@ class McpQueryTableArgs(BaseModel):
     order_by: list[dict[str, Any] | str] | dict[str, Any] | str | None = Field(default=None, description="排序规则定义")
     select: list[str] | None = Field(default=None, max_length=64, description="可选返回列名投影列表")
     auto_correct_columns: bool = Field(default=True, description="是否启用模糊列名自动纠偏")
+    join: dict[str, Any] | None = Field(default=None, description="可选跨表连接声明（由本体关联边校验合法连接键）")
+    expected_units: dict[str, str] | None = Field(default=None, description="可选列计量单位口径校验声明")
     limit: int = Field(default=KB_QUERY_TABLE_MAX_LIMIT, ge=1, description="最大返回行数（服务端硬上限 50）")
 
     @model_validator(mode="before")
@@ -179,8 +181,21 @@ class McpQueryTableArgs(BaseModel):
         return data
 
 
+class McpVerifyProcessArgs(BaseModel):
+    """``kb_verify_process`` 第 6 项确定性流程与本体规则校验工具入参契约。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    kb_ids: list[str] | None = Field(default=None, max_length=16, description="可选目标知识库标识列表（须在授权集合内）")
+    process_code: str = Field(..., min_length=1, max_length=128, description="业务流程编码（来自 kb_search 契约卡）")
+    current_stage: str | None = Field(default=None, max_length=128, description="当前流程阶段")
+    proposed_action: str = Field(..., min_length=1, max_length=128, description="拟执行动作标识")
+    actor_role: str | None = Field(default=None, max_length=128, description="执行人角色")
+    facts: dict[str, Any] = Field(default_factory=dict, description="业务事实槽位字典")
+
+
 def get_mcp_tool_descriptors() -> list[dict[str, Any]]:
-    """返回四大正交防爆 MCP 工具的完整 JSON Schema 描述符列表。"""
+    """返回六项正交防爆 MCP 工具的完整 JSON Schema 描述符列表（严禁 kb_list_docs）。"""
     return [
         {
             "name": "kb_search",
@@ -438,6 +453,14 @@ def get_mcp_tool_descriptors() -> list[dict[str, Any]]:
                         "default": True,
                         "description": "Enable fuzzy column name auto-correction.",
                     },
+                    "join": {
+                        "type": "object",
+                        "description": "Optional cross-table join specification validated against active ontology links.",
+                    },
+                    "expected_units": {
+                        "type": "object",
+                        "description": "Optional column unit assertions validated against active ontology concepts.",
+                    },
                     "limit": {
                         "type": "integer",
                         "minimum": 1,
@@ -473,6 +496,53 @@ def get_mcp_tool_descriptors() -> list[dict[str, Any]]:
                 "additionalProperties": False,
             },
         },
+        {
+            "name": "kb_verify_process",
+            "description": (
+                "Deterministic pure-Python executable ontology process and rule verification (zero LLM calls). "
+                "Evaluates current_stage, proposed_action, actor_role, and facts against ENFORCED/ADVISORY rules "
+                "and returns VERIFIED/BLOCKED/NEEDS_INPUT/REQUIRES_APPROVAL with explain trace, citations, and audit_id."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "kb_ids": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "maxItems": 16,
+                        "description": "Optional authorized knowledge base IDs to verify against.",
+                    },
+                    "process_code": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128,
+                        "description": "Process code discovered from kb_search matched_processes contract card.",
+                    },
+                    "current_stage": {
+                        "type": "string",
+                        "maxLength": 128,
+                        "description": "Current workflow stage.",
+                    },
+                    "proposed_action": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128,
+                        "description": "Proposed business action to verify.",
+                    },
+                    "actor_role": {
+                        "type": "string",
+                        "maxLength": 128,
+                        "description": "Role of the acting user or agent.",
+                    },
+                    "facts": {
+                        "type": "object",
+                        "description": "Structured business facts dictionary for deterministic AST evaluation.",
+                    },
+                },
+                "required": ["process_code", "proposed_action"],
+                "additionalProperties": False,
+            },
+        },
     ]
 
 
@@ -495,5 +565,6 @@ __all__ = [
     "McpReadArgs",
     "McpSearchArgs",
     "McpToolCallParams",
+    "McpVerifyProcessArgs",
     "get_mcp_tool_descriptors",
 ]

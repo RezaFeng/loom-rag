@@ -54,6 +54,7 @@ from app.schemas.mcp import (
     McpQueryTableArgs,
     McpReadArgs,
     McpSearchArgs,
+    McpVerifyProcessArgs,
     get_mcp_tool_descriptors,
 )
 from app.services.catalog import list_knowledge_bases
@@ -63,6 +64,10 @@ from app.services.evidence.visibility import (
     VisibleDocumentRef,
     query_visible_documents_batch,
     resolve_visible_document,
+)
+from app.services.vocabulary.governance import (
+    load_certified_terms_and_matched_processes,
+    verify_process,
 )
 
 _SINGLE_TOKEN_PATTERN = re.compile(r"[\u4e00-\u9fff]|[A-Za-z0-9_./-]+|[^\s\w]")
@@ -1038,6 +1043,18 @@ async def execute_mcp_search(
             truncated = True
             break
 
+    hit_doc_uids = [str(h.get("doc_uid") or "") for h in compact_hits if h.get("doc_uid")]
+    hit_texts = [str(h.get("content") or "") for h in compact_hits if h.get("content")]
+    certified_terms, matched_processes = await load_certified_terms_and_matched_processes(
+        db,
+        tenant_id=tenant_id,
+        kb_ids=target_kb_ids,
+        authorized_kb_ids=authorized_kb_ids,
+        query=args.query,
+        hit_doc_uids=hit_doc_uids,
+        hit_texts=hit_texts,
+    )
+
     return {
         "query": args.query,
         "kb_ids": target_kb_ids,
@@ -1045,6 +1062,8 @@ async def execute_mcp_search(
         "amends_notices": amends_notices,
         "facets": merged_facets,
         "citations": aligned_citations,
+        "certified_terms": certified_terms,
+        "matched_processes": matched_processes,
         "total_tokens": used_tokens,
         "max_tokens": effective_max_tokens,
         "truncated": truncated,
@@ -1596,6 +1615,10 @@ async def execute_mcp_query_table(
         query_spec["order_by"] = normalize_order_by_spec(args.order_by)
     if args.select is not None:
         query_spec["select"] = list(args.select)
+    if args.join is not None:
+        query_spec["join"] = dict(args.join)
+    if args.expected_units is not None:
+        query_spec["expected_units"] = dict(args.expected_units)
 
     cfg = settings or get_config()
     raw_result = await query_structured_table(
@@ -1688,6 +1711,22 @@ def _render_tool_text(tool_name: str, payload: dict[str, Any]) -> str:
             )
         return "\n".join(lines)
 
+    if tool_name == "kb_verify_process":
+        verdict = str(payload.get("verdict") or "VERIFIED")
+        proc = str(payload.get("process_code") or "")
+        next_stage = payload.get("next_stage")
+        approvals = payload.get("required_approval_roles") or []
+        missing = payload.get("missing_slots") or []
+        detail_parts = [f"确定性流程校验裁决：{verdict}（流程：{proc}"]
+        if approvals:
+            detail_parts.append(f"，需 {', '.join(str(r) for r in approvals)} 审批")
+        if next_stage:
+            detail_parts.append(f"，目标阶段 {next_stage}")
+        if missing:
+            detail_parts.append(f"，缺失槽位 {', '.join(str(s) for s in missing)}")
+        detail_parts.append(f"，audit_id={payload.get('audit_id')}）。")
+        return "".join(detail_parts)
+
     return json.dumps(payload, ensure_ascii=False)
 
 
@@ -1733,6 +1772,29 @@ async def execute_mcp_list_kbs(
         "total": len(items),
         "knowledge_bases": items,
     }
+
+
+async def execute_mcp_verify_process(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    default_kb_id: str,
+    authorized_kb_ids: frozenset[str],
+    args: McpVerifyProcessArgs,
+) -> dict[str, Any]:
+    """执行 MCP 第 6 工具 ``kb_verify_process``：纯 Python 确定性流程与本体规则校验。"""
+    return await verify_process(
+        db,
+        tenant_id=tenant_id,
+        kb_id=default_kb_id,
+        process_code=args.process_code,
+        current_stage=args.current_stage,
+        proposed_action=args.proposed_action,
+        actor_role=args.actor_role,
+        facts=args.facts,
+        kb_ids=args.kb_ids,
+        authorized_kb_ids=authorized_kb_ids,
+    )
 
 
 async def execute_mcp_tool_call(
@@ -1803,6 +1865,15 @@ async def execute_mcp_tool_call(
             args=parsed_table,
             storage_client=storage_client,
             settings=settings,
+        )
+    if tool_name == "kb_verify_process":
+        parsed_verify = McpVerifyProcessArgs.model_validate(arguments)
+        return await execute_mcp_verify_process(
+            db,
+            tenant_id=tenant_id,
+            default_kb_id=kb_id,
+            authorized_kb_ids=authorized_kb_ids,
+            args=parsed_verify,
         )
     raise McpMethodNotFoundError(f"未知 MCP 工具: {tool_name}")
 

@@ -1,0 +1,334 @@
+# -*- coding: utf-8 -*-
+# @Time    : 2026-12-27 02:20:00
+# @Author  : yangyuexiong
+# @File    : ast_evaluator.py
+"""纯 Python AST 白名单受限表达式三值求值器（零 eval、零 LLM、开放世界 UNKNOWN 语义）。"""
+
+from __future__ import annotations
+
+import ast
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any
+
+# 允许的 AST 节点白名单：严格禁止 Call / Attribute / Lambda / Comprehension / Import 等危险节点。
+_ALLOWED_AST_NODES: tuple[type[ast.AST], ...] = (
+    ast.Expression,
+    ast.BoolOp,
+    ast.And,
+    ast.Or,
+    ast.UnaryOp,
+    ast.Not,
+    ast.UAdd,
+    ast.USub,
+    ast.BinOp,
+    ast.Add,
+    ast.Sub,
+    ast.Mult,
+    ast.Div,
+    ast.Mod,
+    ast.Compare,
+    ast.Eq,
+    ast.NotEq,
+    ast.Lt,
+    ast.LtE,
+    ast.Gt,
+    ast.GtE,
+    ast.In,
+    ast.NotIn,
+    ast.Constant,
+    ast.Name,
+    ast.Load,
+    ast.List,
+    ast.Tuple,
+    ast.Set,
+    ast.Subscript,
+)
+
+# 计量单位归一化换算表：(规范量纲, 换算倍率)
+_UNIT_FACTORS: dict[str, tuple[str, float]] = {
+    "v": ("voltage", 1.0),
+    "kv": ("voltage", 1000.0),
+    "mv": ("voltage", 1_000_000.0),
+    "w": ("power", 1.0),
+    "kw": ("power", 1000.0),
+    "mw": ("power", 1_000_000.0),
+    "元": ("currency", 1.0),
+    "千元": ("currency", 1_000.0),
+    "万元": ("currency", 10_000.0),
+    "亿元": ("currency", 100_000_000.0),
+    "cny": ("currency", 1.0),
+    "小时": ("duration_hour", 1.0),
+    "h": ("duration_hour", 1.0),
+    "天": ("duration_hour", 24.0),
+    "日": ("duration_hour", 24.0),
+    "d": ("duration_hour", 24.0),
+    "月": ("duration_hour", 720.0),
+}
+
+_QUANTITY_PATTERN = re.compile(r"^\s*([+-]?\d+(?:\.\d+)?)\s*([A-Za-z\u4e00-\u9fff]+)\s*$")
+
+
+class _UnknownSentinel:
+    """开放世界三值逻辑中的未知哨兵值。"""
+
+    def __repr__(self) -> str:
+        return "UNKNOWN"
+
+
+UNKNOWN = _UnknownSentinel()
+
+
+@dataclass(frozen=True, slots=True)
+class AstEvalResult:
+    """AST 表达式三值求值结果快照。"""
+
+    value: bool | None
+    missing_slots: tuple[str, ...]
+    expression: str
+    error: str | None = None
+
+    @property
+    def is_true(self) -> bool:
+        """结果是否确定为真。"""
+        return self.value is True
+
+    @property
+    def is_false(self) -> bool:
+        """结果是否确定为假。"""
+        return self.value is False
+
+    @property
+    def is_unknown(self) -> bool:
+        """结果是否因缺失槽位而处于未知态。"""
+        return self.value is None
+
+
+def normalize_unit_value(value: Any) -> tuple[str | None, Any]:
+    """将带单位数值（字符串如 ``'10万元'`` 或 ``{'value': 10, 'unit': '万元'}``）归一化至基础量纲。"""
+    if isinstance(value, Mapping) and "value" in value and "unit" in value:
+        raw_num = value.get("value")
+        raw_unit = str(value.get("unit") or "").strip().lower()
+        if isinstance(raw_num, (int, float)) and not isinstance(raw_num, bool) and raw_unit in _UNIT_FACTORS:
+            dim, factor = _UNIT_FACTORS[raw_unit]
+            return (dim, float(raw_num) * factor)
+    if isinstance(value, str):
+        match = _QUANTITY_PATTERN.match(value)
+        if match is not None:
+            num_str, unit_str = match.group(1), match.group(2).lower()
+            if unit_str in _UNIT_FACTORS:
+                dim, factor = _UNIT_FACTORS[unit_str]
+                return (dim, float(num_str) * factor)
+    return (None, value)
+
+
+def validate_ast_expression(expression: str) -> tuple[bool, str | None]:
+    """静态校验表达式是否严格落在安全 AST 白名单内，拒绝任意函数调用与属性访问。"""
+    cleaned = expression.strip()
+    if not cleaned:
+        return (False, "表达式不能为空")
+    if len(cleaned) > 2000:
+        return (False, "表达式长度超过 2000 字符上限")
+    try:
+        tree = ast.parse(cleaned, mode="eval")
+    except SyntaxError as exc:
+        return (False, f"表达式语法错误: {exc.msg}")
+
+    for node in ast.walk(tree):
+        if not isinstance(node, _ALLOWED_AST_NODES):
+            return (False, f"表达式包含白名单之外的非法语法节点: {type(node).__name__}")
+        if isinstance(node, ast.Name) and node.id.startswith("__"):
+            return (False, f"表达式禁止引用双下划线保留标识符: {node.id}")
+    return (True, None)
+
+
+def extract_expression_slots(expression: str) -> list[str]:
+    """按源码从左到右顺序提取安全 AST 表达式中引用的全部事实变量槽位名（保序去重）。"""
+    ok, _ = validate_ast_expression(expression)
+    if not ok:
+        return []
+    tree = ast.parse(expression.strip(), mode="eval")
+    slots: list[str] = []
+    seen: set[str] = set()
+
+    def _visit(node: ast.AST) -> None:
+        if isinstance(node, ast.Name) and node.id not in seen:
+            seen.add(node.id)
+            slots.append(node.id)
+        for child in ast.iter_child_nodes(node):
+            _visit(child)
+
+    _visit(tree)
+    return slots
+
+
+def _compare_pair(op: ast.cmpop, left: Any, right: Any) -> Any:
+    """在支持单位归一的前提下执行单步比较运算。"""
+    if left is UNKNOWN or right is UNKNOWN:
+        return UNKNOWN
+
+    left_dim, left_norm = normalize_unit_value(left)
+    right_dim, right_norm = normalize_unit_value(right)
+    if left_dim is not None and right_dim is not None and left_dim == right_dim:
+        lhs, rhs = left_norm, right_norm
+    else:
+        lhs, rhs = left, right
+
+    if isinstance(op, ast.Eq):
+        return lhs == rhs
+    if isinstance(op, ast.NotEq):
+        return lhs != rhs
+    if isinstance(op, ast.In):
+        if isinstance(rhs, (list, tuple, set, frozenset, str)):
+            return lhs in rhs
+        return False
+    if isinstance(op, ast.NotIn):
+        if isinstance(rhs, (list, tuple, set, frozenset, str)):
+            return lhs not in rhs
+        return True
+    try:
+        if isinstance(op, ast.Lt):
+            return bool(lhs < rhs)
+        if isinstance(op, ast.LtE):
+            return bool(lhs <= rhs)
+        if isinstance(op, ast.Gt):
+            return bool(lhs > rhs)
+        if isinstance(op, ast.GtE):
+            return bool(lhs >= rhs)
+    except TypeError:
+        return False
+    return False
+
+
+def _eval_node(node: ast.AST, facts: Mapping[str, Any], missing: list[str]) -> Any:
+    """递归执行白名单 AST 节点求值并收集缺失槽位。"""
+    if isinstance(node, ast.Expression):
+        return _eval_node(node.body, facts, missing)
+
+    if isinstance(node, ast.Constant):
+        return node.value
+
+    if isinstance(node, ast.Name):
+        if node.id not in facts or facts[node.id] is None:
+            if node.id not in missing:
+                missing.append(node.id)
+            return UNKNOWN
+        return facts[node.id]
+
+    if isinstance(node, ast.List):
+        items = [_eval_node(el, facts, missing) for el in node.elts]
+        return UNKNOWN if any(item is UNKNOWN for item in items) else items
+
+    if isinstance(node, ast.Tuple):
+        items = [_eval_node(el, facts, missing) for el in node.elts]
+        return UNKNOWN if any(item is UNKNOWN for item in items) else tuple(items)
+
+    if isinstance(node, ast.Set):
+        items = [_eval_node(el, facts, missing) for el in node.elts]
+        return UNKNOWN if any(item is UNKNOWN for item in items) else set(items)
+
+    if isinstance(node, ast.Subscript):
+        container = _eval_node(node.value, facts, missing)
+        key = _eval_node(node.slice, facts, missing)
+        if container is UNKNOWN or key is UNKNOWN:
+            return UNKNOWN
+        try:
+            return container[key]
+        except (KeyError, IndexError, TypeError):
+            return UNKNOWN
+
+    if isinstance(node, ast.UnaryOp):
+        operand = _eval_node(node.operand, facts, missing)
+        if operand is UNKNOWN:
+            return UNKNOWN
+        if isinstance(node.op, ast.Not):
+            return not bool(operand)
+        if isinstance(node.op, ast.UAdd):
+            return +operand
+        if isinstance(node.op, ast.USub):
+            return -operand
+        return UNKNOWN
+
+    if isinstance(node, ast.BinOp):
+        left = _eval_node(node.left, facts, missing)
+        right = _eval_node(node.right, facts, missing)
+        if left is UNKNOWN or right is UNKNOWN:
+            return UNKNOWN
+        try:
+            if isinstance(node.op, ast.Add):
+                return left + right
+            if isinstance(node.op, ast.Sub):
+                return left - right
+            if isinstance(node.op, ast.Mult):
+                return left * right
+            if isinstance(node.op, ast.Div):
+                return UNKNOWN if right == 0 else left / right
+            if isinstance(node.op, ast.Mod):
+                return UNKNOWN if right == 0 else left % right
+        except TypeError:
+            return UNKNOWN
+        return UNKNOWN
+
+    if isinstance(node, ast.BoolOp):
+        if isinstance(node.op, ast.And):
+            saw_unknown = False
+            for val_node in node.values:
+                res = _eval_node(val_node, facts, missing)
+                if res is UNKNOWN:
+                    saw_unknown = True
+                elif not bool(res):
+                    return False
+            return UNKNOWN if saw_unknown else True
+        if isinstance(node.op, ast.Or):
+            saw_unknown = False
+            for val_node in node.values:
+                res = _eval_node(val_node, facts, missing)
+                if res is UNKNOWN:
+                    saw_unknown = True
+                elif bool(res):
+                    return True
+            return UNKNOWN if saw_unknown else False
+
+    if isinstance(node, ast.Compare):
+        left = _eval_node(node.left, facts, missing)
+        saw_unknown = False
+        for op, comparator in zip(node.ops, node.comparators, strict=True):
+            right = _eval_node(comparator, facts, missing)
+            cmp_res = _compare_pair(op, left, right)
+            if cmp_res is UNKNOWN:
+                saw_unknown = True
+            elif not bool(cmp_res):
+                return False
+            left = right
+        return UNKNOWN if saw_unknown else True
+
+    return UNKNOWN
+
+
+def evaluate_ast_expression(
+    expression: str,
+    facts: Mapping[str, Any],
+) -> AstEvalResult:
+    """在零 eval 沙箱中执行安全 AST 三值求值，返回 True / False / None(UNKNOWN) 及缺失槽位。"""
+    cleaned = expression.strip()
+    ok, err = validate_ast_expression(cleaned)
+    if not ok:
+        return AstEvalResult(value=None, missing_slots=(), expression=cleaned, error=err)
+
+    tree = ast.parse(cleaned, mode="eval")
+    missing: list[str] = []
+    raw_value = _eval_node(tree, facts, missing)
+    if raw_value is UNKNOWN:
+        return AstEvalResult(value=None, missing_slots=tuple(missing), expression=cleaned)
+    return AstEvalResult(value=bool(raw_value), missing_slots=tuple(missing), expression=cleaned)
+
+
+__all__ = [
+    "UNKNOWN",
+    "AstEvalResult",
+    "evaluate_ast_expression",
+    "extract_expression_slots",
+    "normalize_unit_value",
+    "validate_ast_expression",
+]

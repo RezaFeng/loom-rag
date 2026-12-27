@@ -439,6 +439,8 @@
                   "amendment_of_doc_uid": null
                 }
               ],
+              "certified_terms": [],
+              "matched_processes": [],
               "total_tokens": 32,
               "max_tokens": 3500,
               "truncated": false,

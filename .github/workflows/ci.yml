@@ -180,7 +180,7 @@ jobs:
       - name: Run real infrastructure pytest suite
         env:
           KB_RUN_REAL_INTEGRATION: "1"
-        run: uv run pytest tests/integration/test_pr02_real_infrastructure.py tests/integration/test_pr03_pg_persistence.py tests/integration/test_pr04_pg_state_transitions.py tests/integration/test_pr05_upload_acceptance.py tests/integration/test_pr06_worker_recovery.py tests/integration/test_pr07_publication.py tests/integration/test_pr08_evidence_closed_loop.py tests/integration/test_pr09_retrieval_releases.py tests/integration/test_pr10_formats_and_tables.py -q
+        run: uv run pytest tests/integration/test_pr02_real_infrastructure.py tests/integration/test_pr03_pg_persistence.py tests/integration/test_pr04_pg_state_transitions.py tests/integration/test_pr05_upload_acceptance.py tests/integration/test_pr06_worker_recovery.py tests/integration/test_pr07_publication.py tests/integration/test_pr08_evidence_closed_loop.py tests/integration/test_pr09_retrieval_releases.py tests/integration/test_pr10_formats_and_tables.py tests/integration/test_pr11_governance_ontology.py -q
 
       - name: Verify live dependency stop/start health degradation and recovery (PG, Redis, RustFS, OpenSearch)
         run: |
