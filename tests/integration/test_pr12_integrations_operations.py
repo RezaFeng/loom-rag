@@ -983,12 +983,22 @@ def test_pr12_integrations_qos_operations_real_infrastructure() -> None:
                 assert len(bravo_events) >= 1
                 assert all(ev["kb_id"] == kb_bravo for ev in bravo_events)
 
+                # PR12-DOM-002: retrieve_only 凭证亦严禁调用其他变更型 /v1/admin/* 端点
+                non_admin_create_kb = await client.post(
+                    "/v1/admin/kbs",
+                    headers=alpha_a_headers,
+                    json={"name": "越权新建知识库", "kb_id": "kb-unauth-create"},
+                )
+                assert non_admin_create_kb.status_code == 403
+                assert non_admin_create_kb.json()["code"] == 40302
+
         finally:
             await engine.dispose()
             for idx_name in created_indices:
                 with contextlib.suppress(Exception):
                     await os_gateway.delete_index(idx_name)
             await os_gateway.close()
+            await rustfs.close()
             await _drop_pg_database(db_name)
 
     asyncio.run(_run())

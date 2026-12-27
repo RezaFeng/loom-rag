@@ -158,7 +158,7 @@ async def preview_release(
 async def publish_release(
     payload: ReleasePublishIn,
     kb_id: Annotated[str, Path(min_length=1, max_length=64, description="目标知识库标识")],
-    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    scope: Annotated[TenantScope, Depends(require_admin_scope)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> JSONResponse:
     """静态校验发布定义中的全部入库与检索图，登记不可变快照并原子切换知识库绑定。"""
@@ -209,7 +209,7 @@ async def read_knowledge_bases(
 )
 async def create_kb_workspace(
     payload: KnowledgeBaseCreateIn,
-    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    scope: Annotated[TenantScope, Depends(require_admin_scope)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> JSONResponse:
     """持久化新的知识库初始不可变发布版本与绑定。"""
@@ -250,7 +250,7 @@ async def read_kb_releases(
 async def activate_release(
     kb_id: Annotated[str, Path(min_length=1, max_length=64, description="目标知识库标识")],
     release_code: Annotated[str, Path(min_length=1, max_length=128, description="目标发布版本编码")],
-    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    scope: Annotated[TenantScope, Depends(require_admin_scope)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> JSONResponse:
     """通过 CAS 原子切换知识库当前生效的不可变发布版本。"""
@@ -289,7 +289,7 @@ async def read_kb_directories(
 async def write_kb_directories(
     payload: KbDirectoriesSaveIn,
     kb_id: Annotated[str, Path(min_length=1, max_length=64, description="目标知识库标识")],
-    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    scope: Annotated[TenantScope, Depends(require_admin_scope)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> JSONResponse:
     """将指定知识库的受控目录树持久化至数据库。"""
@@ -543,7 +543,7 @@ async def read_tags_pool(
 async def edit_canonical_tag(
     tag_id: Annotated[int, Path(ge=1, description="标准标签主键 ID")],
     payload: CanonicalTagUpdateIn,
-    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    scope: Annotated[TenantScope, Depends(require_admin_scope)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> JSONResponse:
     """持久化修改标准标签池记录。"""
@@ -566,7 +566,7 @@ async def edit_canonical_tag(
 )
 async def remove_canonical_tag(
     tag_id: Annotated[int, Path(ge=1, description="标准标签主键 ID")],
-    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    scope: Annotated[TenantScope, Depends(require_admin_scope)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> JSONResponse:
     """删除当前知识库中的指定标准标签记录。"""
@@ -600,7 +600,7 @@ async def read_lineage(
 )
 async def register_tombstone(
     payload: TombstoneCreateIn,
-    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    scope: Annotated[TenantScope, Depends(require_admin_scope)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> JSONResponse:
     """持久化待决废止墓碑并在需要时同步废止库内匹配的旧版文档。"""
@@ -624,7 +624,7 @@ async def register_tombstone(
 )
 async def remove_tombstone(
     tombstone_id: Annotated[int, Path(ge=1, description="拦截墓碑主键 ID")],
-    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    scope: Annotated[TenantScope, Depends(require_admin_scope)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> JSONResponse:
     """删除当前知识库中的指定待决废止拦截记录。"""

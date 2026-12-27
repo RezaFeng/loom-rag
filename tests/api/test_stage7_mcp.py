@@ -1034,6 +1034,7 @@ def test_mcp_kb_read_preamble_refs_amends_budget_and_hmac_cursor(isolated_db: Pa
             build_uid="stale-build-uid-9999",
             offset=1,
             limit=360,
+            principal_id="dev-console",
             settings=settings,
         )
         stale_resp = _rpc_call(

@@ -280,15 +280,6 @@ def decode_and_verify_read_cursor(
     if current_ts > raw_exp:
         raise McpInvalidParamsError("翻页游标已过期，请重新发起读取", error_code="CURSOR_EXPIRED")
 
-    if expected_principal_id is not None and expected_principal_id.strip():
-        cursor_principal = payload.get("principal_id")
-        if cursor_principal is not None and str(cursor_principal).strip() != expected_principal_id.strip():
-            raise CustomException(
-                status_code=403,
-                detail="翻页游标与当前调用主体不匹配，禁止跨主体复用 (CURSOR_PRINCIPAL_MISMATCH)",
-                custom_code=40301,
-            )
-
     if payload["tenant_id"] != expected_tenant_id:
         raise McpInvalidParamsError("翻页游标与当前租户或知识库隔离范围不匹配", error_code="CURSOR_SCOPE_MISMATCH")
 
@@ -298,6 +289,15 @@ def decode_and_verify_read_cursor(
             raise McpInvalidParamsError("翻页游标与当前租户或知识库隔离范围不匹配", error_code="CURSOR_SCOPE_MISMATCH")
     elif authorized_kb_ids is not None and "*" not in authorized_kb_ids and cursor_kb_id not in authorized_kb_ids:
         raise McpInvalidParamsError("翻页游标与当前租户或知识库隔离范围不匹配", error_code="CURSOR_SCOPE_MISMATCH")
+
+    if expected_principal_id is not None and expected_principal_id.strip():
+        cursor_principal = payload.get("principal_id")
+        if not isinstance(cursor_principal, str) or not cursor_principal.strip() or cursor_principal.strip() != expected_principal_id.strip():
+            raise CustomException(
+                status_code=403,
+                detail="翻页游标与当前调用主体不匹配，禁止跨主体复用 (CURSOR_PRINCIPAL_MISMATCH)",
+                custom_code=40301,
+            )
 
     if expected_doc_uid is not None and payload["doc_uid"] != expected_doc_uid:
         raise McpInvalidParamsError("翻页游标与目标文档标识不匹配", error_code="CURSOR_DOC_MISMATCH")
