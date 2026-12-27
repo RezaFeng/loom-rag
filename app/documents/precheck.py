@@ -6,6 +6,7 @@
 
 import re
 import struct
+import threading
 import xml.etree.ElementTree as ET
 import zipfile
 import zlib
@@ -643,6 +644,9 @@ def _precheck_zip_file_bounded(
         )
 
 
+_PILLOW_PIXEL_LIMIT_LOCK = threading.Lock()
+
+
 def _precheck_image_file_bounded(
     file_path: Path,
     *,
@@ -652,30 +656,31 @@ def _precheck_image_file_bounded(
 ) -> None:
     """基于文件路径直接检查图像像素炸弹边界与视觉依赖，避免整图读入内存。"""
     tiff_pages = 1
-    prev_limit = Image.MAX_IMAGE_PIXELS
-    Image.MAX_IMAGE_PIXELS = max_pixels
-    try:
-        with Image.open(file_path) as img:
-            width, height = img.size
-            if width * height > max_pixels:
-                raise CustomException(
-                    status_code=413,
-                    detail=f"ERR_DOC_TOO_LARGE: 图像像素数 {width * height} 超出上限 {max_pixels}",
-                    custom_code=41302,
-                )
-            tiff_pages = int(getattr(img, "n_frames", 1) or 1)
-    except CustomException:
-        raise
-    except Image.DecompressionBombError as exc:
-        raise CustomException(
-            status_code=413,
-            detail=f"ERR_DOC_TOO_LARGE: 检测到图像解压炸弹（超过 {max_pixels} 像素上限）",
-            custom_code=41302,
-        ) from exc
-    except Exception as exc:  # noqa: BLE001
-        logger.debug("图像文件预检 Pillow 边界探查跳过非标准测试图像: {}", exc)
-    finally:
-        Image.MAX_IMAGE_PIXELS = prev_limit
+    with _PILLOW_PIXEL_LIMIT_LOCK:
+        prev_limit = Image.MAX_IMAGE_PIXELS
+        Image.MAX_IMAGE_PIXELS = max_pixels
+        try:
+            with Image.open(file_path) as img:
+                width, height = img.size
+                if width * height > max_pixels:
+                    raise CustomException(
+                        status_code=413,
+                        detail=f"ERR_DOC_TOO_LARGE: 图像像素数 {width * height} 超出上限 {max_pixels}",
+                        custom_code=41302,
+                    )
+                tiff_pages = int(getattr(img, "n_frames", 1) or 1)
+        except CustomException:
+            raise
+        except Image.DecompressionBombError as exc:
+            raise CustomException(
+                status_code=413,
+                detail=f"ERR_DOC_TOO_LARGE: 检测到图像解压炸弹（超过 {max_pixels} 像素上限）",
+                custom_code=41302,
+            ) from exc
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("图像文件预检 Pillow 边界探查跳过非标准测试图像: {}", exc)
+        finally:
+            Image.MAX_IMAGE_PIXELS = prev_limit
 
     if not has_vision:
         if doc_format == DocumentFormat.TIFF:

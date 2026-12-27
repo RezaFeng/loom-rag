@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import io
 import os
 import subprocess
@@ -33,7 +34,7 @@ from app.core.config import BaseConfig
 from app.core.custom_exception import CustomException
 from app.core.enums import AuthMode, IngestOutcome, IngestRunStatus
 from app.documents.table_store import MAX_QUERY_FILTERS, PARQUET_MAGIC
-from app.integrations.opensearch import OpenSearchGateway
+from app.integrations.opensearch import OpenSearchGateway, build_chunk_index_name
 from app.integrations.storage import RustFSClient
 from app.integrations.vision_spi import (
     PaddleOCRProvider,
@@ -95,6 +96,18 @@ async def _recreate_pg_database(db_name: str) -> None:
         )
         await conn.execute(f'DROP DATABASE IF EXISTS "{db_name}"')
         await conn.execute(f'CREATE DATABASE "{db_name}"')
+    finally:
+        await conn.close()
+
+
+async def _drop_pg_database(db_name: str) -> None:
+    conn = await asyncpg.connect(host=PG_HOST, port=PG_PORT, user=PG_USER, password=PG_PASSWORD, database="postgres")
+    try:
+        await conn.execute(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()",
+            db_name,
+        )
+        await conn.execute(f'DROP DATABASE IF EXISTS "{db_name}"')
     finally:
         await conn.close()
 
@@ -680,8 +693,12 @@ def test_pr10_real_infrastructure_formats_vision_and_dual_track_tables() -> None
                 assert r_scan.json().get("code") == 42201
 
         finally:
+            with contextlib.suppress(Exception):
+                await os_gw.delete_index(index=build_chunk_index_name(tenant_id, kb_id))
             await storage.close()
             await os_gw.close()
             await engine.dispose()
+            with contextlib.suppress(Exception):
+                await _drop_pg_database(PG_TEST_DB)
 
     asyncio.run(_run())

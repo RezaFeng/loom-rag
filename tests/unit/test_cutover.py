@@ -315,6 +315,10 @@ def test_no_retired_paths() -> None:
         ("app/api/v1/routes/retrieve.py", "from app.services.retrieval_service import execute_retrieval"),
         ("app/services/releases/service.py", "update(KbBinding).where(KbBinding.kb_id == kb_id).values(active_generation=2)"),
         ("app/services/releases/evolution.py", "update(KbBinding).values(active_release_code='rel-2', active_generation=2)"),
+        ("app/api/v1/routes/tables.py", "from app.models.taxonomy import KbTableMeta"),
+        ("app/services/evidence/tables.py", "async def query_structured_table(session, table_uid): return await session.get(KbTableMeta, table_uid)"),
+        ("app/documents/table_store.py", "def create_locked_duckdb_sandbox(arrow_table): return duckdb.connect(':memory:')"),
+        ("app/services/document_service.py", "async def submit_document(db, raw_bytes): return await db.commit()"),
     ],
 )
 def test_reintroduced_paths_are_detected(path: str, source: str) -> None:

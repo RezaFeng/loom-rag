@@ -35,6 +35,7 @@ from app.documents.decoders import (
     decode_html,
     decode_ofd,
     decode_text_or_markdown,
+    resolve_decoder_provenance,
     validate_zip_archive_bounded,
 )
 from app.documents.precheck import precheck_upload, precheck_upload_file
@@ -375,6 +376,28 @@ def test_pr10_ac02_office_formats_ofd_signatures_and_honest_failure() -> None:
     assert sig["provider_version"] == "2.3.1"
     assert sig["seal_page_ref"] == "1"
     assert sig["seal_boundary"] == "120 200 42 42"
+
+    # .xlsb 工具版本出处与损坏容器诚实报错
+    xlsb_tool, xlsb_ver = resolve_decoder_provenance(DocumentFormat.XLSB)
+    assert xlsb_tool == "pyxlsb+calamine"
+    assert xlsb_ver
+    empty_xlsb_buf = io.BytesIO()
+    with zipfile.ZipFile(empty_xlsb_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("xl/workbook.bin", b"\x00\x01\x02")
+    d_xlsb = decode_document("sample.xlsb", empty_xlsb_buf.getvalue())
+    assert d_xlsb.doc_format == DocumentFormat.XLSB
+    assert d_xlsb.decoder_tool == "pyxlsb+calamine"
+    assert d_xlsb.decoder_version
+    with pytest.raises(CustomException) as exc_bad_xlsb:
+        precheck_upload(
+            b"PK\x03\x04corrupt-xlsb-payload",
+            "application/vnd.ms-excel.sheet.binary.macroenabled.12",
+            10 * 1024 * 1024,
+            vision_providers=[],
+            filename="broken.xlsb",
+        )
+    assert exc_bad_xlsb.value.status_code == 422
+    assert exc_bad_xlsb.value.custom_code == 42204
 
     # 损坏的传统 .doc / .xls / .ppt 必须显式报错（绝不编造内容）
     corrupt_ole2 = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\x00" * 128
