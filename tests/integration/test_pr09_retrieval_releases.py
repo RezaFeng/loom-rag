@@ -130,6 +130,24 @@ async def _recreate_database(db_name: str) -> None:
         await conn.close()
 
 
+async def _drop_database(db_name: str) -> None:
+    conn = await asyncpg.connect(
+        host=PG_HOST,
+        port=PG_PORT,
+        user=PG_USER,
+        password=PG_PASSWORD,
+        database="postgres",
+    )
+    try:
+        await conn.execute(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()",
+            db_name,
+        )
+        await conn.execute(f'DROP DATABASE IF EXISTS "{db_name}"')
+    finally:
+        await conn.close()
+
+
 def _make_settings(*, db_name: str, model_gateway_url: str = "") -> BaseConfig:
     return BaseConfig(
         ENV="test",
@@ -160,6 +178,7 @@ async def _pr09_env(
     db_name: str,
     *,
     model_gateway_url: str = "",
+    cleanup_indices: tuple[str, ...] = (),
 ) -> AsyncGenerator[tuple[async_sessionmaker[AsyncSession], RustFSClient, OpenSearchGateway, BaseConfig, Any], None]:
     await _recreate_database(db_name)
     up = _run_alembic(["upgrade", "head"], db_name=db_name)
@@ -184,9 +203,14 @@ async def _pr09_env(
     try:
         yield session_factory, storage, os_gw, settings, app
     finally:
+        for idx_name in cleanup_indices:
+            with contextlib.suppress(Exception):
+                await os_gw.delete_index(index=idx_name)
         await os_gw.close()
         await storage.close()
         await engine.dispose()
+        with contextlib.suppress(Exception):
+            await _drop_database(db_name)
 
 
 async def _upload_and_publish_markdown(
@@ -411,7 +435,8 @@ async def _run_pr09_ac03() -> None:
     kb_id = f"kb-pr09-ac03-{generate_uuid7()[:8]}"
     other_kb_id = f"kb-pr09-other-{generate_uuid7()[:8]}"
 
-    async with _pr09_env(db_name) as (session_factory, storage, os_gw, settings, app):
+    index_name = build_chunk_index_name(tenant_id, kb_id)
+    async with _pr09_env(db_name, cleanup_indices=(index_name,)) as (session_factory, storage, os_gw, settings, app):
         async with session_factory() as db:
             await create_knowledge_base(db, tenant_id=tenant_id, name="PR09 AC03 KB", kb_id=kb_id)
 
@@ -464,6 +489,7 @@ async def _run_pr09_ac03() -> None:
                 settings=settings,
             )
             assert lex_res["evidences"], "lexical-fast must hit active doc"
+            assert lex_res["_meta"]["retrieval_backend"] == "opensearch"
             assert all(ev["doc_uid"] == active_doc["doc_uid"] for ev in lex_res["evidences"])
             assert lex_res["_meta"]["stage_latencies_ms"]
 
@@ -480,6 +506,7 @@ async def _run_pr09_ac03() -> None:
                 settings=settings,
             )
             assert hyb_res["evidences"], "enterprise-hybrid must hit active doc"
+            assert hyb_res["_meta"]["retrieval_backend"] == "opensearch"
             assert all(ev["doc_uid"] == active_doc["doc_uid"] for ev in hyb_res["evidences"])
             assert hyb_res["trace"]["fusion_metrics"]
 
@@ -505,6 +532,7 @@ async def _run_pr09_ac03() -> None:
                     settings=settings,
                 )
             assert sem_deg_res["evidences"], "must fall back to lexical BM25 when embedding is unavailable"
+            assert sem_deg_res["_meta"]["retrieval_backend"] == "opensearch"
             assert all(ev["doc_uid"] == active_doc["doc_uid"] for ev in sem_deg_res["evidences"])
             assert sem_deg_res["_meta"]["degraded"] is True
             assert any("embedding" in r or "semantic" in r for r in sem_deg_res["_meta"]["degradation_reasons"])
@@ -534,6 +562,7 @@ async def _run_pr09_ac03() -> None:
                     settings=settings_with_reranker,
                 )
             assert rerank_deg_res["evidences"], "must preserve fusion order when reranker times out"
+            assert rerank_deg_res["_meta"]["retrieval_backend"] == "opensearch"
             assert all(ev["doc_uid"] == active_doc["doc_uid"] for ev in rerank_deg_res["evidences"])
             assert rerank_deg_res["_meta"]["degraded"] is True
             assert any("rerank" in r.lower() or "timeout" in r.lower() for r in rerank_deg_res["_meta"]["degradation_reasons"])
@@ -552,8 +581,6 @@ async def _run_pr09_ac03() -> None:
                 )
             assert exc_info.value.status_code == 403
 
-        await os_gw.delete_index(index=build_chunk_index_name(tenant_id, kb_id))
-
 
 def test_pr09_ac03_dual_templates_fusion_and_degradation() -> None:
     """PR09-AC03: 双模板(lexical-fast / enterprise-hybrid RRF & DBSF)回放、语义不可用词法回退、精排超时回退融合顺序与权限隔离。"""
@@ -567,7 +594,7 @@ async def _run_pr09_ac04_ac05_ac06_ac08() -> None:
     kb_id = f"kb-pr09-gen-{generate_uuid7()[:8]}"
     index_name = build_chunk_index_name(tenant_id, kb_id)
 
-    async with _pr09_env(db_name) as (session_factory, storage, os_gw, settings, app):
+    async with _pr09_env(db_name, cleanup_indices=(index_name,)) as (session_factory, storage, os_gw, settings, app):
         async with session_factory() as db:
             await create_knowledge_base(db, tenant_id=tenant_id, name="PR09 Gen KB", kb_id=kb_id)
 
@@ -961,6 +988,7 @@ async def _run_pr09_ac04_ac05_ac06_ac08() -> None:
                 settings=settings,
             )
             assert res_e["_meta"]["active_generation"] == 1
+            assert res_e["_meta"]["retrieval_backend"] == "opensearch"
             assert any(ev["doc_uid"] == doc_e["doc_uid"] for ev in res_e["evidences"])
 
             res_c = await execute_retrieval(
@@ -974,9 +1002,19 @@ async def _run_pr09_ac04_ac05_ac06_ac08() -> None:
                 opensearch_gateway=os_gw,
                 settings=settings,
             )
+            assert res_c["_meta"]["retrieval_backend"] == "opensearch"
             assert all(ev["doc_uid"] != doc_c["doc_uid"] for ev in res_c["evidences"])
 
-        await os_gw.delete_index(index=index_name)
+            # PR09-DOM-002: Post-rollback backfill MUST allocate monotonic generation 3 (never colliding with gen 2)
+            bf_post_rb = await start_generation_backfill(
+                db,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                target_release_code="rel-gen2@2",
+                expected_revision=int(rb["revision"]),
+                actor="admin",
+            )
+            assert bf_post_rb["backfill_generation"] == 3
 
 
 def test_pr09_ac04_ac05_ac06_ac08_dual_generation_lifecycle_and_pr07_dom_004() -> None:
@@ -991,7 +1029,7 @@ async def _run_pr09_ac07() -> None:
     kb_id = f"kb-pr09-eval-{generate_uuid7()[:8]}"
     index_name = build_chunk_index_name(tenant_id, kb_id)
 
-    async with _pr09_env(db_name) as (session_factory, storage, os_gw, settings, app):
+    async with _pr09_env(db_name, cleanup_indices=(index_name,)) as (session_factory, storage, os_gw, settings, app):
         async with session_factory() as db:
             await create_knowledge_base(db, tenant_id=tenant_id, name="PR09 Eval KB", kb_id=kb_id)
 
@@ -1053,8 +1091,7 @@ async def _run_pr09_ac07() -> None:
             assert cfg_report["p95_latency_ms"] >= 0.0
             assert cfg_report["p99_latency_ms"] >= cfg_report["p95_latency_ms"]
             assert len(cfg_report["per_query_diagnostics"]) == len(FROZEN_EVAL_QUERIES)
-
-        await os_gw.delete_index(index=index_name)
+            assert all(q["retrieval_backend"] == "opensearch" for q in cfg_report["per_query_diagnostics"])
 
 
 def test_pr09_ac07_reproducible_retrieval_evaluation_harness() -> None:

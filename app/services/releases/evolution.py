@@ -531,7 +531,7 @@ async def start_generation_backfill(
         )
 
     active_generation = int(binding.active_generation)
-    backfill_generation = active_generation + 1
+    backfill_generation = max(active_generation, int(binding.previous_generation or 0), int(binding.backfill_generation or 0)) + 1
 
     active_docs = list(
         (
@@ -794,6 +794,10 @@ async def catch_up_generation_watermark(
         .all()
     }
 
+    # 释放初始只读事务，避免在外部 OpenSearch ensure_chunk_index I/O 期间持有 idle in transaction。
+    if db.in_transaction():
+        await db.commit()
+
     index_name = build_chunk_index_name(tenant_id, kb_id)
     await ensure_chunk_index(
         opensearch_gateway,
@@ -859,7 +863,11 @@ async def catch_up_generation_watermark(
                     ),
                 )
             ).scalar_one_or_none()
-            if existing_build is None or existing_build.build_status != BuildStatus.PUBLISHED.value:
+            expected_chunk_count = int(existing_build.chunk_count or 0) if existing_build is not None else -1
+            existing_build_published = existing_build is not None and existing_build.build_status == BuildStatus.PUBLISHED.value
+            if db.in_transaction():
+                await db.commit()
+            if not existing_build_published:
                 need_sync = True
             else:
                 os_count = await opensearch_gateway.count_documents(
@@ -877,7 +885,7 @@ async def catch_up_generation_watermark(
                         },
                     },
                 )
-                if os_count != int(existing_build.chunk_count or 0):
+                if os_count != expected_chunk_count:
                     need_sync = True
 
         if not need_sync:
@@ -898,6 +906,8 @@ async def catch_up_generation_watermark(
                 .limit(1),
             )
         ).scalar_one_or_none()
+        if db.in_transaction():
+            await db.commit()
         if source_build is None:
             continue
 
@@ -911,7 +921,7 @@ async def catch_up_generation_watermark(
             source_build=source_build,
             target_build_uid=new_build_uid,
         )
-        # 释放只读事务，避免在外部 OpenSearch/Embedding I/O 期间占用连接。
+        # 释放可能由 PG 切块表回退开启的只读事务，避免在外部 OpenSearch/Embedding I/O 期间占用连接。
         if db.in_transaction():
             await db.commit()
 
@@ -1009,6 +1019,9 @@ async def catch_up_generation_watermark(
             if build_uid
         },
     )
+    if db.in_transaction():
+        await db.commit()
+
     prune_bool: dict[str, Any] = {
         "filter": [
             {"term": {"tenant_id": tenant_id}},
@@ -1023,16 +1036,6 @@ async def catch_up_generation_watermark(
         body={"query": {"bool": prune_bool}},
         refresh=True,
     )
-
-    # 重调度仍指向旧代际的 QUEUED/RETRY_WAIT 任务至目标代际。
-    rescheduled_runs = await reschedule_stale_generation_runs_in_tx(
-        db,
-        tenant_id=tenant_id,
-        kb_id=kb_id,
-        target_generation=int(target_generation),
-        target_release_code=resolved_release_code,
-    )
-
     await opensearch_gateway.refresh_index(index=index_name)
     indexed_chunk_count = await opensearch_gateway.count_documents(
         index=index_name,
@@ -1047,6 +1050,15 @@ async def catch_up_generation_watermark(
                 },
             },
         },
+    )
+
+    # 所有外部 OpenSearch I/O 完成后，在同一短 PG 事务内重调度旧代际任务、更新水位并写审计日志。
+    rescheduled_runs = await reschedule_stale_generation_runs_in_tx(
+        db,
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        target_generation=int(target_generation),
+        target_release_code=resolved_release_code,
     )
 
     if binding is not None:
@@ -1220,6 +1232,9 @@ async def check_generation_readiness(
     )
     if pending_runs:
         reasons.append(f"pending_target_generation_runs:{len(pending_runs)}")
+
+    if db.in_transaction():
+        await db.commit()
 
     actual_indexed_chunks: int | None = None
     if opensearch_gateway is not None:
@@ -1508,6 +1523,8 @@ async def rollback_binding_generation(
                 previous_generation=KbBinding.active_generation,
                 active_release_code=target_release_code,
                 active_generation=int(target_generation),
+                backfill_generation=None,
+                target_release_code=None,
                 revision=KbBinding.revision + 1,
             )
             .execution_options(synchronize_session="fetch")

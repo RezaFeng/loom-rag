@@ -357,6 +357,7 @@ async def run_retrieval_evaluation(
                     "latency_ms": elapsed_ms,
                     "degraded": degraded,
                     "degradation_reasons": degradation_reasons,
+                    "retrieval_backend": str(meta.get("retrieval_backend") or ""),
                     "top_doc_keys": ranked_keys[:5],
                     "stage_latencies_ms": dict(meta.get("stage_latencies_ms") or {}),
                 },

@@ -111,7 +111,7 @@ async def switch_release_generation(
     settings: BaseConfig = getattr(request.app.state, "settings", None) or get_config()
     result = await switch_binding_generation(
         db,
-        opensearch_gateway=None,
+        opensearch_gateway=getattr(request.app.state, "opensearch_gateway", None),
         tenant_id=scope.tenant_id,
         kb_id=target_kb_id,
         target_release_code=payload.target_release_code,
@@ -141,7 +141,7 @@ async def rollback_release_generation(
     settings: BaseConfig = getattr(request.app.state, "settings", None) or get_config()
     result = await rollback_binding_generation(
         db,
-        opensearch_gateway=None,
+        opensearch_gateway=getattr(request.app.state, "opensearch_gateway", None),
         tenant_id=scope.tenant_id,
         kb_id=target_kb_id,
         target_release_code=payload.target_release_code,
