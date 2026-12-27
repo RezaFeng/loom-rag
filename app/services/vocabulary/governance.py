@@ -21,6 +21,7 @@ from app.core.enums import (
     OntologyReviewStatus,
     OntologyVerifyVerdict,
 )
+from app.documents.precheck import spec_diff_veto
 from app.models.access import KbAuditLog
 from app.models.base import shanghai_now
 from app.models.document import KbActivePointer, KbDocChunk, KbDocument
@@ -1934,7 +1935,22 @@ async def publish_ontology_patch(
             custom_code=40940,
         )
 
-    # 1. 捕获发布前完整快照（含规则、流程与 Golden 回归基线），支持一键回退
+    # 0. PG 环境下加行锁串行化同知识库补丁发布，防止快照捕获与模块修订号并发竞争（PR11-DOM-003）
+    conn = await db.connection()
+    is_pg = conn.dialect.name == "postgresql"
+    mod_lock_stmt = (
+        select(KbOntologyModule)
+        .where(
+            KbOntologyModule.tenant_id == tenant_id,
+            KbOntologyModule.kb_id == kb_id,
+        )
+        .order_by(KbOntologyModule.id.asc())
+    )
+    if is_pg:
+        mod_lock_stmt = mod_lock_stmt.with_for_update()
+    locked_modules = list((await db.execute(mod_lock_stmt)).scalars().all())
+
+    # 1. 捕获发布前完整快照（含规则、流程、受控概念与 Golden 回归基线），支持一键回退（PR11-DOM-002）
     prev_rules = list(
         (
             await db.execute(
@@ -1954,6 +1970,18 @@ async def publish_ontology_patch(
                 select(KbOntologyProcess).where(
                     KbOntologyProcess.tenant_id == tenant_id,
                     KbOntologyProcess.kb_id == kb_id,
+                ),
+            )
+        )
+        .scalars()
+        .all(),
+    )
+    prev_concepts = list(
+        (
+            await db.execute(
+                select(KbConcept).where(
+                    KbConcept.tenant_id == tenant_id,
+                    KbConcept.kb_id == kb_id,
                 ),
             )
         )
@@ -1997,6 +2025,14 @@ async def publish_ontology_patch(
             }
             for p in prev_procs
         ],
+        "concepts": [
+            {
+                "concept_uid": c.concept_uid,
+                "aliases_json": list(c.aliases_json or []),
+                "review_status": c.review_status,
+            }
+            for c in prev_concepts
+        ],
         "golden_case_uids": [g.case_uid for g in prev_golden if g.enabled],
     }
 
@@ -2016,6 +2052,7 @@ async def publish_ontology_patch(
     # 2. 原子应用补丁操作
     rules_by_uid = {r.rule_uid: r for r in prev_rules}
     procs_by_code = {p.process_code: p for p in prev_procs}
+    concepts_by_label = {c.canonical_label: c for c in prev_concepts}
     enforced_rule_uids: list[str] = []
     blacklisted_fingerprints: list[str] = []
 
@@ -2061,19 +2098,12 @@ async def publish_ontology_patch(
                 rule.touch()
         elif op_type == "merge_synonym":
             canonical = str(op.get("canonical_label") or "").strip()
-            aliases = [str(a).strip() for a in (op.get("aliases") or []) if str(a).strip()]
+            raw_aliases = [str(a).strip() for a in (op.get("aliases") or []) if str(a).strip()]
+            safe_aliases = [a for a in raw_aliases if a != canonical and not spec_diff_veto(canonical, a)]
             if canonical:
-                existing_c = (
-                    await db.execute(
-                        select(KbConcept).where(
-                            KbConcept.tenant_id == tenant_id,
-                            KbConcept.kb_id == kb_id,
-                            KbConcept.canonical_label == canonical,
-                        ),
-                    )
-                ).scalar_one_or_none()
+                existing_c: KbConcept | None = concepts_by_label.get(canonical)
                 if existing_c is not None:
-                    existing_c.aliases_json = list(dict.fromkeys([*(existing_c.aliases_json or []), *aliases]))
+                    existing_c.aliases_json = list(dict.fromkeys([*(existing_c.aliases_json or []), *safe_aliases]))
                     existing_c.review_status = OntologyReviewStatus.ENFORCED.value
                     existing_c.touch()
         elif op_type == "update_process_transition":
@@ -2104,17 +2134,7 @@ async def publish_ontology_patch(
         new_case_uid = str(created_case["case_uid"])
 
     # 4. 递增模块修订号并关闭异议单
-    mod_row: KbOntologyModule | None = (
-        await db.execute(
-            select(KbOntologyModule)
-            .where(
-                KbOntologyModule.tenant_id == tenant_id,
-                KbOntologyModule.kb_id == kb_id,
-            )
-            .order_by(KbOntologyModule.id.asc())
-            .limit(1),
-        )
-    ).scalar_one_or_none()
+    mod_row: KbOntologyModule | None = locked_modules[0] if locked_modules else None
     next_rev = 1
     if mod_row is not None:
         mod_row.revision = int(mod_row.revision or 1) + 1
@@ -2145,7 +2165,19 @@ async def rollback_ontology_snapshot(
     snapshot_id: str,
     actor_id: str = "admin",
 ) -> dict[str, Any]:
-    """一键回滚至指定本体版本快照并同步恢复对应 Golden 回归基线。"""
+    """一键回滚至指定本体版本快照并同步恢复受控概念与 Golden 回归基线。"""
+    conn = await db.connection()
+    if conn.dialect.name == "postgresql":
+        await db.execute(
+            select(KbOntologyModule)
+            .where(
+                KbOntologyModule.tenant_id == tenant_id,
+                KbOntologyModule.kb_id == kb_id,
+            )
+            .order_by(KbOntologyModule.id.asc())
+            .with_for_update(),
+        )
+
     snap_log = (
         await db.execute(
             select(KbAuditLog).where(
@@ -2198,6 +2230,23 @@ async def rollback_ontology_snapshot(
             proc_row.touch()
             restored_procs += 1
 
+    restored_concepts = 0
+    for c_snap in detail.get("concepts") or []:
+        concept_row: KbConcept | None = (
+            await db.execute(
+                select(KbConcept).where(
+                    KbConcept.tenant_id == tenant_id,
+                    KbConcept.kb_id == kb_id,
+                    KbConcept.concept_uid == c_snap["concept_uid"],
+                ),
+            )
+        ).scalar_one_or_none()
+        if concept_row is not None:
+            concept_row.aliases_json = list(c_snap.get("aliases_json") or [])
+            concept_row.review_status = c_snap["review_status"]
+            concept_row.touch()
+            restored_concepts += 1
+
     # 恢复 Golden 回归基线（仅保留快照时刻启用的 Golden 用例）
     baseline_golden_uids = set(detail.get("golden_case_uids") or [])
     all_golden = list(
@@ -2237,6 +2286,7 @@ async def rollback_ontology_snapshot(
             "snapshot_id": snapshot_id,
             "restored_rules": restored_rules,
             "restored_processes": restored_procs,
+            "restored_concepts": restored_concepts,
             "disabled_golden_cases": disabled_golden,
         },
         auto_commit=False,
@@ -2247,6 +2297,7 @@ async def rollback_ontology_snapshot(
         "snapshot_id": snapshot_id,
         "restored_rules": restored_rules,
         "restored_processes": restored_procs,
+        "restored_concepts": restored_concepts,
         "restored_golden_cases": restored_golden,
         "disabled_golden_cases": disabled_golden,
     }

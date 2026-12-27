@@ -440,10 +440,17 @@ def evaluate_process_verification(
         status, rule_missing, expr_display = _eval_single_rule(rule, facts)
         evaluated_items.append((rule, status, rule_missing, expr_display))
 
+    def _rule_slots(r: ExecutableRuleSpec) -> set[str]:
+        slots = set(extract_expression_slots(r.expression or ""))
+        for cond in r.all_of:
+            field_name = str(cond.get("field") or cond.get("slot") or "").strip()
+            if field_name:
+                slots.add(field_name)
+        return slots
+
     # 检测同级矛盾（相同 precedence 且一方 PASSED 一方 VIOLATED，均属 ENFORCED）与跨级细则覆盖总则
     enforced_evals = [(r, st, ms, ex) for r, st, ms, ex in evaluated_items if r.review_status in _ENFORCED_STATUSES]
-    max_enforced_prec = max((int(r.precedence) for r, _, _, _ in enforced_evals), default=0)
-    higher_prec_passed = any(int(r.precedence) == max_enforced_prec and st == "PASSED" for r, st, _, _ in enforced_evals)
+    passed_enforced_rules = [(r, _rule_slots(r)) for r, st, _, _ in enforced_evals if st == "PASSED"]
 
     # 按 precedence 分组检测同级冲突（同一动作下同级规则同时出现 PASSED 与 VIOLATED）
     by_prec: dict[int, list[tuple[ExecutableRuleSpec, str]]] = {}
@@ -457,9 +464,9 @@ def evaluate_process_verification(
         if passed_rules and violated_rules:
             # 若存在共享变量槽位才视为同主题矛盾
             for pr in passed_rules:
-                pr_slots = set(extract_expression_slots(pr.expression or ""))
+                pr_slots = _rule_slots(pr)
                 for vr in violated_rules:
-                    vr_slots = set(extract_expression_slots(vr.expression or ""))
+                    vr_slots = _rule_slots(vr)
                     if not pr_slots or not vr_slots or (pr_slots & vr_slots):
                         conflicts.append(
                             {
@@ -491,20 +498,27 @@ def evaluate_process_verification(
         if is_enforced:
             any_enforced_active = True
 
-        # 专项细则（高 precedence 且 PASSED）覆盖低优先级总则（低 precedence 且 VIOLATED）
-        if is_enforced and status == "VIOLATED" and int(rule.precedence) < max_enforced_prec and higher_prec_passed:
-            explain.append(
-                {
-                    "rule_id": rule.rule_code or rule.rule_uid,
-                    "rule_uid": rule.rule_uid,
-                    "precedence": "inherited_base" if rule.is_inherited else "kb_specific",
-                    "precedence_level": int(rule.precedence),
-                    "result": "OVERRIDDEN_BY_HIGHER_PRECEDENCE",
-                    "expression": expr_display,
-                    "evidence_refs": list(rule.evidence_refs),
-                },
+        # 专项细则（更高 precedence 且 PASSED，且共享槽位/同主题/显式 overrides_rule_uid）覆盖低优先级总则
+        if is_enforced and status == "VIOLATED":
+            cur_slots = _rule_slots(rule)
+            is_overridden_by_higher = any(
+                int(pr.precedence) > int(rule.precedence)
+                and (pr.overrides_rule_uid == rule.rule_uid or (bool(pr.subject_ref) and pr.subject_ref == rule.subject_ref) or bool(pr_slots & cur_slots))
+                for pr, pr_slots in passed_enforced_rules
             )
-            continue
+            if is_overridden_by_higher:
+                explain.append(
+                    {
+                        "rule_id": rule.rule_code or rule.rule_uid,
+                        "rule_uid": rule.rule_uid,
+                        "precedence": "inherited_base" if rule.is_inherited else "kb_specific",
+                        "precedence_level": int(rule.precedence),
+                        "result": "OVERRIDDEN_BY_HIGHER_PRECEDENCE",
+                        "expression": expr_display,
+                        "evidence_refs": list(rule.evidence_refs),
+                    },
+                )
+                continue
 
         matched_rule_uids.append(rule.rule_uid)
         ref_ids = _collect_citation(

@@ -342,3 +342,52 @@ def test_process_engine_verdicts_advisory_countersign_subprocess_and_conflicts()
     assert res_conflict.conflicts[0]["conflict_kind"] == "SAME_LEVEL_CONTRADICTION"
     conflict_docs = {item["doc_uid"] for item in res_conflict.conflicts[0]["rules"]}
     assert conflict_docs == {"doc-a", "doc-b"}
+
+    # 6. PR11-DOM-001 回归反例：高优先级 PASSED 规则涉及无关槽位（safety_check）时，严禁静默压制低优先级违规规则（amount）
+    unrelated_high = ExecutableRuleSpec(
+        rule_uid="r-safety-high",
+        rule_code="dept-safety-check",
+        kb_id="kb-dept",
+        process_code="arch_change_risk_review",
+        doc_uid="doc-dept",
+        doc_version=1,
+        node_id="d2",
+        subject_ref="部门安全核验",
+        review_status=OntologyReviewStatus.ENFORCED.value,
+        precedence=100,
+        expression="safety_check == True",
+        evidence_refs=("c_safety",),
+    )
+    budget_low = ExecutableRuleSpec(
+        rule_uid="r-budget-low",
+        rule_code="group-budget-limit",
+        kb_id="kb-group",
+        process_code="arch_change_risk_review",
+        doc_uid="doc-group",
+        doc_version=1,
+        node_id="g2",
+        subject_ref="集团预算红线",
+        review_status=OntologyReviewStatus.ENFORCED.value,
+        precedence=10,
+        expression="amount <= 50000",
+        evidence_refs=("c_budget",),
+        is_inherited=True,
+    )
+    res_unrelated = evaluate_process_verification(
+        process=main_proc,
+        rules=[unrelated_high, budget_low],
+        current_stage="risk_assessed",
+        proposed_action="approve_release",
+        actor_role="release_manager",
+        facts={
+            "days_since_change": 10,
+            "security_review_passed": True,
+            "audit_review_passed": True,
+            "vendor_scan_passed": True,
+            "safety_check": True,
+            "amount": 999999,
+        },
+        sub_processes={"vendor_security_check": sub_proc},
+    )
+    assert res_unrelated.verdict == OntologyVerifyVerdict.BLOCKED.value
+    assert not any(e.get("result") == "OVERRIDDEN_BY_HIGHER_PRECEDENCE" for e in res_unrelated.explain)

@@ -121,7 +121,7 @@ def _run_alembic_upgrade(db_name: str) -> None:
 
 def _make_settings(db_name: str) -> BaseConfig:
     return BaseConfig(
-        ENV_NAME="test",
+        ENV="test",
         DB_BACKEND="postgresql",
         POSTGRESQL_HOSTNAME=PG_HOST,
         POSTGRESQL_PORT=PG_PORT,
@@ -138,13 +138,8 @@ def _make_settings(db_name: str) -> BaseConfig:
         OPENSEARCH_HOSTS=[OPENSEARCH_HOST],
         OPENSEARCH_VERIFY_CERTS=False,
         REDIS_ENABLED=False,
-        MODEL_GATEWAY_ENABLED=False,
-        EMBEDDING_MODEL="",
-        RERANK_MODEL="",
-        CHAT_MODEL="",
-        VISION_OCR_ENABLED=False,
-        VISION_MINERU_ENABLED=False,
-        VISION_VLM_ENABLED=False,
+        MODEL_GATEWAY_BASE_URL="",
+        KB_VISION_PROVIDERS=[],
     )
 
 
@@ -265,7 +260,7 @@ def test_pr11_governance_executable_ontology_end_to_end_real_infra() -> None:
                     yield session
 
             app.dependency_overrides[get_db_session] = _override_db
-            app.state.storage_client = storage
+            app.state.rustfs_client = storage
             app.state.opensearch_gateway = os_gw
 
             transport = httpx.ASGITransport(app=app)
