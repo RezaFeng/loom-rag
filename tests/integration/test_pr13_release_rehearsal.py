@@ -43,7 +43,7 @@ from app.core.enums import (
     IngestRunStatus,
     QoSPriority,
 )
-from app.core.transitions import default_clock, normalize_clock_time
+from app.core.transitions import IndexVerificationProof, default_clock, normalize_clock_time
 from app.integrations.opensearch import BulkClassification, BulkItemFailure, OpenSearchGateway, build_chunk_index_name
 from app.integrations.qos import QoSGovernor
 from app.integrations.storage import RustFSClient
@@ -64,7 +64,7 @@ from app.services.ingestion.transitions import (
 )
 from app.services.ingestion.worker_runner import run_ingest_worker_job
 from app.services.publication.rebuild import rebuild_index_from_published_manifests
-from app.services.publication.transitions import publish_verified_build
+from app.services.publication.transitions import publish_verified_build, verify_build_index
 from app.services.releases import (
     catch_up_generation_watermark,
     ensure_default_binding,
@@ -96,7 +96,7 @@ PG_HOST = os.getenv("PR13_PG_HOST") or os.getenv("POSTGRESQL_HOSTNAME") or "127.
 PG_PORT = int(os.getenv("PR13_PG_PORT") or os.getenv("POSTGRESQL_PORT") or "25432")
 PG_USER = os.getenv("PR13_PG_USER") or os.getenv("POSTGRESQL_USERNAME") or "ragpro"
 PG_PASSWORD = os.getenv("PR13_PG_PASSWORD") or os.getenv("POSTGRESQL_PASSWORD") or "ragpro_dev_password"
-PG_CONTAINER = os.getenv("PR13_PG_CONTAINER", "ragpro_pr02-postgres-1")
+PG_CONTAINER = os.getenv("PR13_PG_CONTAINER") or f"{os.getenv('COMPOSE_PROJECT_NAME', 'ragpro_pr02')}-postgres-1"
 
 RUSTFS_ENDPOINT = os.getenv("RUSTFS_ENDPOINT_URL") or "http://127.0.0.1:29000"
 RUSTFS_ACCESS_KEY = os.getenv("RUSTFS_ACCESS_KEY") or "ragpro_access_key"
@@ -1039,7 +1039,7 @@ def test_pr13_ac04_ac05_ac06_fault_injection_and_resilience_matrix() -> None:
                 assert up_race.status_code == 202
                 race_run_uid = str(up_race.json()["data"]["run_uid"])
 
-                # 推进至 READY_TO_PUBLISH（通过 claim + worker 准备或直接竞争 cancel vs publish）
+                # 推进至 VERIFIED 再用 Barrier(2) 并发竞争 cancel vs publish（PR13-SPEC-02）
                 race_claim_epoch = 0
                 race_build_uid = ""
                 async with session_factory() as db:
@@ -1055,8 +1055,29 @@ def test_pr13_ac04_ac05_ac06_fault_injection_and_resilience_matrix() -> None:
                     assert rc.data is not None
                     race_claim_epoch = rc.data.run_epoch
                     race_build_uid = rc.data.build_uid
+                    verify_res = await verify_build_index(
+                        db,
+                        tenant_id=tenant_id,
+                        kb_id=kb_id,
+                        run_uid=race_run_uid,
+                        build_uid=race_build_uid,
+                        worker_owner="worker-race",
+                        expected_epoch=race_claim_epoch,
+                        proof=IndexVerificationProof(
+                            build_uid=race_build_uid,
+                            generation=1,
+                            chunk_count=1,
+                            expected_chunk_count=1,
+                            targets_verified=True,
+                            refresh_visible=True,
+                        ),
+                    )
+                    assert verify_res.applied
+
+                race_barrier = asyncio.Barrier(2)
 
                 async def _do_cancel() -> bool:
+                    await race_barrier.wait()
                     async with session_factory() as db:
                         try:
                             res = await cancel_or_supersede_run(
@@ -1072,6 +1093,7 @@ def test_pr13_ac04_ac05_ac06_fault_injection_and_resilience_matrix() -> None:
                             return False
 
                 async def _do_publish() -> bool:
+                    await race_barrier.wait()
                     async with session_factory() as db:
                         try:
                             res = await publish_verified_build(
