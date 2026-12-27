@@ -24,6 +24,7 @@ from app.integrations.storage import RustFSClient
 from app.models.base import shanghai_now
 from app.models.document import KbActivePointer, KbDocChunk, KbDocument
 from app.models.lineage import KbDocReference
+from app.models.release import KbBinding, KbRelease
 from app.ontology.applicability import ClauseApplicabilityRule
 from app.pipelines.compiler import compile_pipeline
 from app.pipelines.contracts import (
@@ -37,6 +38,8 @@ from app.pipelines.contracts import (
 from app.pipelines.executor import execute_pipeline
 from app.pipelines.templates import (
     DEFAULT_HYBRID_RETRIEVE_PIPELINE,
+    DEFAULT_RELEASE_CODE,
+    DEFAULT_RELEASE_DEFINITION,
     RETRIEVE_PIPELINE_TEMPLATES,
     resolve_pipeline_reference,
 )
@@ -64,7 +67,6 @@ from app.services.ontology_service import (
     load_concept_nodes_and_seeds,
     recall_chunks_by_concepts,
 )
-from app.services.releases import ensure_default_binding
 
 
 def _merge_synonym_maps(*sources: dict[str, list[str]] | None) -> dict[str, list[str]]:
@@ -442,7 +444,22 @@ async def _collect_amends_pins(
         .scalars()
         .all(),
     )
-    amend_doc_map = {doc.doc_uid: doc for doc in amend_docs if _is_doc_visible(doc, include_abolished=False, today=resolved_today)}
+    amend_pointer_map = await _load_active_build_pointer_map(
+        db,
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        doc_uids={doc.doc_uid for doc in amend_docs},
+    )
+    amend_doc_map = {
+        doc.doc_uid: doc
+        for doc in amend_docs
+        if _is_doc_visible(
+            doc,
+            include_abolished=False,
+            today=resolved_today,
+            resolved_build_uid=amend_pointer_map.get(doc.doc_uid) or doc.active_build_uid,
+        )
+    }
     if not amend_doc_map:
         return []
 
@@ -458,7 +475,8 @@ async def _collect_amends_pins(
 
     for ref in amend_refs:
         amend_doc = amend_doc_map.get(ref.src_doc_uid)
-        if amend_doc is None or not amend_doc.active_build_uid:
+        amend_build_uid = (amend_pointer_map.get(amend_doc.doc_uid) or amend_doc.active_build_uid) if amend_doc is not None else None
+        if amend_doc is None or not amend_build_uid:
             continue
 
         target_doc_uid = ref.dst_doc_uid or (std_key_to_doc_uid.get(ref.dst_std_key) if ref.dst_std_key else None)
@@ -475,14 +493,14 @@ async def _collect_amends_pins(
                     break
 
         if chosen_chunk is None:
-            cache_key = (amend_doc.doc_uid, amend_doc.active_build_uid)
+            cache_key = (amend_doc.doc_uid, amend_build_uid)
             if cache_key not in doc_chunks_cache:
                 doc_chunks_cache[cache_key] = await _load_doc_chunks_with_db_fallback(
                     db,
                     tenant_id=tenant_id,
                     kb_id=kb_id,
                     doc_uid=amend_doc.doc_uid,
-                    build_uid=amend_doc.active_build_uid,
+                    build_uid=amend_build_uid,
                     index_store=index_store,
                 )
             doc_chunks = doc_chunks_cache[cache_key]
@@ -512,7 +530,7 @@ async def _collect_amends_pins(
                     top_host = max(host_hits, key=lambda item: (item.score, -item.rank))
                     top_host.protected = True
 
-        visibility_map[amend_doc.doc_uid] = _doc_to_visibility_snapshot(amend_doc)
+        visibility_map[amend_doc.doc_uid] = _doc_to_visibility_snapshot(amend_doc, resolved_build_uid=amend_build_uid)
         pin_score = round(base_score + 0.05, 6)
         pinned_hits.append(
             RecallHit(
@@ -704,7 +722,6 @@ async def _collect_cites_closure_hits(
                         KbDocument.kb_id == kb_id,
                         KbDocument.lifecycle_status == DocumentLifecycleStatus.ACTIVE.value,
                         KbDocument.active_version > 0,
-                        KbDocument.active_build_uid.is_not(None),
                         or_(*target_conditions),
                     )
                     .order_by(KbDocument.doc_uid.asc()),
@@ -712,6 +729,12 @@ async def _collect_cites_closure_hits(
             )
             .scalars()
             .all(),
+        )
+        target_pointer_map = await _load_active_build_pointer_map(
+            db,
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            doc_uids={doc.doc_uid for doc in target_docs},
         )
 
         next_frontier: set[str] = set()
@@ -721,19 +744,20 @@ async def _collect_cites_closure_hits(
                 break
             if doc.doc_uid in visited_doc_uids:
                 continue
-            if not _is_doc_visible(doc, include_abolished=False, today=today) or not doc.active_build_uid:
+            eff_build = target_pointer_map.get(doc.doc_uid) or doc.active_build_uid
+            if not eff_build or not _is_doc_visible(doc, include_abolished=False, today=today, resolved_build_uid=eff_build):
                 continue
 
             visited_doc_uids.add(doc.doc_uid)
             next_frontier.add(doc.doc_uid)
-            visibility_map[doc.doc_uid] = _doc_to_visibility_snapshot(doc)
+            visibility_map[doc.doc_uid] = _doc_to_visibility_snapshot(doc, resolved_build_uid=eff_build)
 
             chunks = await _load_doc_chunks_with_db_fallback(
                 db,
                 tenant_id=tenant_id,
                 kb_id=kb_id,
                 doc_uid=doc.doc_uid,
-                build_uid=doc.active_build_uid,
+                build_uid=eff_build,
                 index_store=index_store,
             )
             if not chunks:
@@ -992,6 +1016,7 @@ async def execute_retrieval(
     if active_model_gateway is None and cfg.MODEL_GATEWAY_BASE_URL:
         active_model_gateway = ModelGatewayClient.from_settings(cfg)
         owns_model_gateway = True
+    storage_client: RustFSClient | None = None
 
     try:
         today = shanghai_now().date()
@@ -1015,7 +1040,7 @@ async def execute_retrieval(
         )
 
         explicit_embedding_model = str(getattr(cfg, "MODEL_EMBEDDING_NAME", "") or "").strip()
-        storage_client: RustFSClient | None = RustFSClient.from_settings(cfg) if explicit_embedding_model else None
+        storage_client = RustFSClient.from_settings(cfg) if explicit_embedding_model else None
 
         if gateway is None:
             await _ensure_active_builds_hydrated(
@@ -1030,9 +1055,30 @@ async def execute_retrieval(
                 embedding_model=explicit_embedding_model,
             )
 
-        binding, release = await ensure_default_binding(db, tenant_id, kb_id)
+        # 纯只读加载知识库绑定与发布定义；未初始化时回退内存默认定义，绝不写入数据库。
+        binding_row = (
+            await db.execute(
+                select(KbBinding).where(
+                    KbBinding.tenant_id == tenant_id,
+                    KbBinding.kb_id == kb_id,
+                ),
+            )
+        ).scalar_one_or_none()
+        release_code = binding_row.active_release_code if binding_row is not None else DEFAULT_RELEASE_CODE
+        release_row = (
+            await db.execute(
+                select(KbRelease).where(
+                    KbRelease.tenant_id == tenant_id,
+                    KbRelease.kb_id == kb_id,
+                    KbRelease.release_code == release_code,
+                ),
+            )
+        ).scalar_one_or_none()
+        release_definition: dict[str, Any] = (
+            dict(release_row.definition_json) if release_row is not None and isinstance(release_row.definition_json, dict) else dict(DEFAULT_RELEASE_DEFINITION)
+        )
 
-        retrieve_profiles = release.definition_json.get("retrieve_profiles", {})
+        retrieve_profiles = release_definition.get("retrieve_profiles", {})
         if isinstance(retrieve_profiles, dict) and profile in retrieve_profiles:
             resolved_profile = profile
             profile_definition = retrieve_profiles[profile]
@@ -1046,7 +1092,7 @@ async def execute_retrieval(
             resolved_profile = "default"
             profile_definition = DEFAULT_HYBRID_RETRIEVE_PIPELINE
 
-        raw_policies = release.definition_json.get("policies")
+        raw_policies = release_definition.get("policies")
         if isinstance(raw_policies, list):
             active_policies = tuple(str(item) for item in raw_policies if isinstance(item, str))
         else:
@@ -1190,7 +1236,7 @@ async def execute_retrieval(
         reranker_model = str(getattr(cfg, "MODEL_RERANKER_NAME", "") or "")
         embedding_model = explicit_embedding_model or "embedding-default"
         db_synonyms = await load_kb_synonyms(db, tenant_id, kb_id)
-        release_synonyms = release.definition_json.get("synonyms") if isinstance(release.definition_json, dict) else None
+        release_synonyms = release_definition.get("synonyms") if isinstance(release_definition, dict) else None
         config_synonyms = getattr(cfg, "KB_STATIC_SYNONYMS", None)
         merged_synonyms = _merge_synonym_maps(
             config_synonyms if isinstance(config_synonyms, dict) else None,
@@ -1202,7 +1248,9 @@ async def execute_retrieval(
             gateway is None
             and bool(explicit_embedding_model)
             and any(
-                doc.active_build_uid is not None and index_store.has_dense_vectors(tenant_id, kb_id, doc.doc_uid, doc.active_build_uid) for doc in visible_docs
+                (eff := (visible_pointer_map.get(doc.doc_uid) or doc.active_build_uid)) is not None
+                and index_store.has_dense_vectors(tenant_id, kb_id, doc.doc_uid, eff)
+                for doc in visible_docs
             )
         )
         query_dense_vector, embedding_degradation = await _resolve_online_query_dense_vector(
@@ -1389,7 +1437,7 @@ async def execute_retrieval(
         response: dict[str, Any] = {
             "query": query,
             "profile": resolved_profile,
-            "release_code": binding.active_release_code,
+            "release_code": release_code,
             "intent": intent,
             "evidences": packed_evidences,
             "facets": dict(evidence_set.facets),
@@ -1413,6 +1461,8 @@ async def execute_retrieval(
             await gateway.close()
         if owns_model_gateway and active_model_gateway is not None:
             await active_model_gateway.close()
+        if storage_client is not None:
+            await storage_client.close()
 
 
 def _normalize_dify_scores(raw_scores: list[float]) -> list[float]:

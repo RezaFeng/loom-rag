@@ -707,16 +707,33 @@ async def submit_document(
             "warnings": precheck_warnings,
             "idempotent_hit": True,
         }
+    effective_active_build_uid: str | None = None
+    if existing_doc is not None and latest_run is not None:
+        ptr_build_uid = (
+            await db.execute(
+                select(KbActivePointer.active_build_uid)
+                .where(
+                    KbActivePointer.tenant_id == tenant_id,
+                    KbActivePointer.kb_id == kb_id,
+                    KbActivePointer.doc_uid == existing_doc.doc_uid,
+                    KbActivePointer.generation == latest_run.generation,
+                )
+                .limit(1),
+            )
+        ).scalar_one_or_none()
+        effective_active_build_uid = str(ptr_build_uid) if ptr_build_uid else existing_doc.active_build_uid
+
     if (
         existing_doc is not None
         and latest_run is not None
         and existing_doc.active_version == latest_run.doc_version
-        and existing_doc.active_build_uid == latest_run.build_uid
+        and effective_active_build_uid is not None
+        and effective_active_build_uid == latest_run.build_uid
     ):
         latest_build = (
             await db.execute(
                 select(KbDocBuild).where(
-                    KbDocBuild.build_uid == existing_doc.active_build_uid,
+                    KbDocBuild.build_uid == effective_active_build_uid,
                 ),
             )
         ).scalar_one_or_none()
@@ -724,7 +741,7 @@ async def submit_document(
             await db.execute(
                 select(KbDocTree).where(
                     KbDocTree.doc_uid == existing_doc.doc_uid,
-                    KbDocTree.build_uid == existing_doc.active_build_uid,
+                    KbDocTree.build_uid == effective_active_build_uid,
                 ),
             )
         ).scalar_one_or_none()
@@ -733,12 +750,14 @@ async def submit_document(
             "submission_key": effective_submission_key,
             "doc_uid": existing_doc.doc_uid,
             "run_uid": latest_run.run_uid,
-            "build_uid": existing_doc.active_build_uid,
+            "build_uid": effective_active_build_uid,
             "release_code": latest_run.release_code,
             "doc_version": int(existing_doc.latest_version),
             "active_version": int(existing_doc.active_version),
             "lifecycle_status": existing_doc.lifecycle_status,
-            "ingest_status": existing_doc.ingest_status,
+            "ingest_status": (
+                DocumentIngestStatus.COMPLETED_WITH_DEGRADATION.value if latest_run.outcome == "DEGRADED" else DocumentIngestStatus.COMPLETED.value
+            ),
             "chunk_count": int(latest_build.chunk_count) if latest_build is not None else 0,
             "warnings": list(latest_tree.warnings_json or []) if latest_tree is not None else [],
             "idempotent_hit": True,

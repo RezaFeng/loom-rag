@@ -191,7 +191,13 @@ async def submit_with_test_worker(db: AsyncSession, **submission: Any) -> dict[s
         "build_uid": run.build_uid,
         "active_version": int(doc.active_version),
         "lifecycle_status": doc.lifecycle_status,
-        "ingest_status": doc.ingest_status if doc.ingest_status else DocumentIngestStatus.COMPLETED.value,
+        "ingest_status": (
+            DocumentIngestStatus.COMPLETED_WITH_DEGRADATION.value
+            if run.run_status == IngestRunStatus.SUCCEEDED.value and run.outcome == "DEGRADED"
+            else DocumentIngestStatus.COMPLETED.value
+            if run.run_status == IngestRunStatus.SUCCEEDED.value
+            else doc.ingest_status
+        ),
         "chunk_count": int(build.chunk_count or 0) if build is not None else 0,
         "warnings": list(tree.warnings_json or []) if tree is not None else list(receipt.get("warnings") or []),
     }

@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import subprocess
@@ -26,7 +27,8 @@ from sqlalchemy.pool import NullPool
 from app.api.deps import get_db_session
 from app.core.config import BaseConfig
 from app.core.enums import AuthMode
-from app.integrations.opensearch import OpenSearchGateway
+from app.integrations.model_gateway import ModelGatewayClient
+from app.integrations.opensearch import OpenSearchGateway, build_chunk_index_name
 from app.integrations.storage import RustFSClient
 from app.main import create_app
 from app.services.access import create_api_credential, revoke_api_credential
@@ -35,6 +37,7 @@ from app.services.ingestion.worker_runner import PermanentIngestError, run_inges
 from app.utils.uuid_tools import generate_uuid7
 from tests.fixtures.pr01_baseline.samples import (
     FIXTURE_DIR,
+    _build_cid_chinese_pdf_bytes,
     load_baseline_bravo_markdown,
     load_baseline_markdown_v1,
     load_baseline_markdown_v2,
@@ -428,6 +431,8 @@ def test_pr08_ac01_ac02_upload_publish_and_cross_protocol_provenance(pr08_pg_db:
                 assert md_dify[0]["metadata"]["doc_version"] == 1
                 assert md_dify[0]["metadata"]["build_uid"] == md_build
         finally:
+            with contextlib.suppress(Exception):
+                await os_gw.delete_index(index=build_chunk_index_name(prefix, tenant_id, kb_alpha))
             await os_gw.close()
             await storage.close()
             await engine.dispose()
@@ -609,6 +614,102 @@ def test_pr08_ac03_ac07_replace_v2_failure_recovery_cursor_and_revocation(pr08_p
                 assert stale_cursor_resp.get("error") is not None or stale_cursor_resp.get("result", {}).get("isError") is True
                 assert "CURSOR_BUILD_MISMATCH" in json.dumps(stale_cursor_resp, ensure_ascii=False)
 
+                # 4b. PR08-AC03: 对原生中文 PDF 同样执行 v1 -> v2 换版失败 -> v1 持续可读 -> v2 恢复发布闭环
+                pdf_v1_bytes = NATIVE_PDF_PATH.read_bytes()
+                r_pdf_v1 = await client.post(
+                    "/v1/documents/upload?wait_timeout_ms=0",
+                    headers={**hdrs, "Idempotency-Key": f"pr08-pdf-v1-{generate_uuid7()}"},
+                    files={"file": ("gbt35273_v1.pdf", pdf_v1_bytes, "application/pdf")},
+                    data={"client_doc_id": "std-pdf-v2-test"},
+                )
+                assert r_pdf_v1.status_code == 202
+                pdf_v1_sub = r_pdf_v1.json()["data"]
+                pdf_doc_uid = pdf_v1_sub["doc_uid"]
+                pdf_v1_job = await run_ingest_worker_job(
+                    sf,
+                    tenant_id=tenant_id,
+                    kb_id=kb_alpha,
+                    doc_uid=pdf_doc_uid,
+                    run_uid=pdf_v1_sub["run_uid"],
+                    storage_client=storage,
+                    opensearch_gateway=os_gw,
+                    settings=settings,
+                )
+                assert pdf_v1_job["status"] == "completed"
+                pdf_v1_build = pdf_v1_job["build_uid"]
+
+                pdf_v2_bytes = _build_cid_chinese_pdf_bytes(
+                    pages=(
+                        (
+                            "GB/T 35273-2026 个人信息安全规范（第二版）",
+                            "第1章 范围",
+                            "1.1 本标准新增跨境传输安全评估与自动化决策透明性要求。",
+                        ),
+                        (
+                            "第5章 个人信息收集",
+                            "5.4 第二版新增条款：生物识别信息必须独立明示同意并加密隔离存储。",
+                        ),
+                    ),
+                )
+                r_pdf_v2 = await client.post(
+                    "/v1/documents/upload?wait_timeout_ms=0",
+                    headers={**hdrs, "Idempotency-Key": f"pr08-pdf-v2-fail-{generate_uuid7()}"},
+                    files={"file": ("gbt35273_v2.pdf", pdf_v2_bytes, "application/pdf")},
+                    data={"mode": "replace", "target_doc_uid": pdf_doc_uid, "expected_version": "1"},
+                )
+                assert r_pdf_v2.status_code == 202
+                pdf_v2_sub = r_pdf_v2.json()["data"]
+                pdf_fail_res = await run_ingest_worker_job(
+                    sf,
+                    tenant_id=tenant_id,
+                    kb_id=kb_alpha,
+                    doc_uid=pdf_doc_uid,
+                    run_uid=pdf_v2_sub["run_uid"],
+                    storage_client=storage,
+                    opensearch_gateway=os_gw,
+                    settings=settings,
+                    before_stage_hook=_fail_on_parsing,
+                )
+                assert pdf_fail_res["status"] == "failed"
+
+                pdf_detail_during_fail = (await client.get(f"/v1/documents/{pdf_doc_uid}", headers=hdrs)).json()["data"]
+                assert pdf_detail_during_fail["active_version"] == 1
+                assert pdf_detail_during_fail["active_build_uid"] == pdf_v1_build
+                assert pdf_detail_during_fail["latest_run"]["doc_version"] == 2
+                assert pdf_detail_during_fail["latest_run"]["run_status"] == "FAILED"
+
+                r_pdf_recover = await client.post(
+                    f"/v1/documents/{pdf_doc_uid}/reparse?wait_timeout_ms=0",
+                    headers={**hdrs, "Idempotency-Key": f"pr08-pdf-v2-recover-{generate_uuid7()}"},
+                )
+                assert r_pdf_recover.status_code == 202
+                pdf_v2_job = await run_ingest_worker_job(
+                    sf,
+                    tenant_id=tenant_id,
+                    kb_id=kb_alpha,
+                    doc_uid=pdf_doc_uid,
+                    run_uid=r_pdf_recover.json()["data"]["run_uid"],
+                    storage_client=storage,
+                    opensearch_gateway=os_gw,
+                    settings=settings,
+                )
+                assert pdf_v2_job["status"] == "completed"
+                pdf_v2_build = pdf_v2_job["build_uid"]
+                assert pdf_v2_build != pdf_v1_build
+
+                ret_pdf_v2 = (
+                    await client.post(
+                        "/v1/retrieve",
+                        headers=hdrs,
+                        json={"query": "生物识别信息 加密隔离存储", "top_k": 5},
+                    )
+                ).json()["data"]
+                assert any("生物识别信息必须独立明示同意" in ev["content"] for ev in ret_pdf_v2["evidences"])
+                pdf_v2_cits = [c for c in ret_pdf_v2["_meta"]["citations"] if c["doc_uid"] == pdf_doc_uid]
+                assert pdf_v2_cits
+                assert all(c["build_uid"] == pdf_v2_build for c in pdf_v2_cits)
+                assert any(c["page_start"] == 2 for c in pdf_v2_cits)
+
                 # 5. AC07: 吊销凭证后所有协议立即拒绝（401）
                 async with sf() as db:
                     await revoke_api_credential(db, tenant_id=tenant_id, cred_id=cred["id"])
@@ -628,6 +729,8 @@ def test_pr08_ac03_ac07_replace_v2_failure_recovery_cursor_and_revocation(pr08_p
                     )
                 ).status_code == 401
         finally:
+            with contextlib.suppress(Exception):
+                await os_gw.delete_index(index=build_chunk_index_name(prefix, tenant_id, kb_alpha))
             await os_gw.close()
             await storage.close()
             await engine.dispose()
@@ -787,6 +890,9 @@ def test_pr08_ac04_ac05_dual_principal_isolation_and_delete_all_endpoints(pr08_p
                 ).json()
                 assert mcp_after_del.get("error") is not None or mcp_after_del.get("result", {}).get("isError") is True
         finally:
+            for kb_cleanup in (kb_alpha, kb_bravo):
+                with contextlib.suppress(Exception):
+                    await os_gw.delete_index(index=build_chunk_index_name(prefix, tenant_id, kb_cleanup))
             await os_gw.close()
             await storage.close()
             await engine.dispose()
@@ -848,6 +954,25 @@ def test_pr08_ac06_fail_closed_pg_opensearch_empty_and_degraded(pr08_pg_db: str)
                 assert empty_data["evidences"] == []
                 assert empty_data["_meta"]["degraded"] is False
 
+                # 1b. PR08-AC06: 重排网关不可达时返回可区分的 DEGRADED 降级结果（200，degraded=True，含 degradation_reasons）
+                dead_rerank_gw = ModelGatewayClient(base_url="http://127.0.0.1:29998")
+                prev_model_gw = getattr(app.state, "model_gateway", None)
+                app.state.model_gateway = dead_rerank_gw
+                try:
+                    degraded_resp = await client.post(
+                        "/v1/retrieve",
+                        headers=hdrs,
+                        json={"query": EXPECTED_EVIDENCE["markdown_sample"]["v1_query"], "top_k": 5},
+                    )
+                    assert degraded_resp.status_code == 200, degraded_resp.text
+                    degraded_data = degraded_resp.json()["data"]
+                    assert degraded_data["evidences"]
+                    assert degraded_data["_meta"]["degraded"] is True
+                    assert degraded_data["_meta"]["degradation_reasons"]
+                finally:
+                    await dead_rerank_gw.close()
+                    app.state.model_gateway = prev_model_gw
+
                 # 2. 不可达 OpenSearch（strict_integration=True）-> fail-closed 503/50310 + trace_id
                 dead_os_gw = OpenSearchGateway.from_settings(
                     _make_settings(db_name=pr08_pg_db, index_prefix=prefix, opensearch_hosts="http://127.0.0.1:29999"),
@@ -905,6 +1030,8 @@ def test_pr08_ac06_fail_closed_pg_opensearch_empty_and_degraded(pr08_pg_db: str)
                 async with sf() as check_db:
                     assert (await check_db.execute(text("SELECT 1"))).scalar_one() == 1
         finally:
+            with contextlib.suppress(Exception):
+                await os_gw.delete_index(index=build_chunk_index_name(prefix, tenant_id, kb_alpha))
             await os_gw.close()
             await storage.close()
             await engine.dispose()

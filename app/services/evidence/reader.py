@@ -68,8 +68,10 @@ def _resolve_storage_client(
     return RustFSClient.from_settings(settings)
 
 
-def build_page_preview_key(doc_uid: str, doc_version: int, page_no: int) -> str:
-    """构造页级预览 PNG 缓存对象键。"""
+def build_page_preview_key(doc_uid: str, doc_version: int, page_no: int, *, build_uid: str | None = None) -> str:
+    """构造按构建隔离的页级预览 PNG 缓存对象键。"""
+    if build_uid:
+        return f"previews/{doc_uid}/{build_uid}/v{doc_version}/page_{page_no}.png"
     return f"previews/{doc_uid}/v{doc_version}/page_{page_no}.png"
 
 
@@ -90,7 +92,7 @@ def _compute_ingest_run_progress(
         raw = checkpoint.get("progress_pct")
         return max(0, min(99, int(raw))) if isinstance(raw, int) else 0
     if run_status == IngestRunStatus.QUEUED.value:
-        return 5
+        return 10
     if run_status == IngestRunStatus.RETRY_WAIT.value:
         return 15
     raw_pct = checkpoint.get("progress_pct")
@@ -182,6 +184,8 @@ def _serialize_chunk(chunk: ChunkRecord) -> dict[str, Any]:
         "std_code": chunk.std_code,
         "doc_year": chunk.doc_year,
         "tag_facets": list(chunk.tag_facets),
+        "concept_uids": list(chunk.concept_uids),
+        "entity_uids": list(chunk.entity_uids),
         "token_count": int(chunk.token_count),
         "prov_boxes": [dict(box) for box in chunk.prov_boxes],
     }
@@ -366,6 +370,10 @@ async def get_document_raw_file(
         )
 
     manifest = dict(build.manifest_json or {}) if build is not None else {}
+    doc_title = str(visible.doc.title)
+    doc_mime_type = str(visible.doc.mime_type or "application/octet-stream")
+    if db.in_transaction():
+        await db.rollback()
     cfg = settings or get_config()
     owns_storage = storage_client is None
     storage = _resolve_storage_client(storage_client, cfg)
@@ -388,8 +396,8 @@ async def get_document_raw_file(
         "build_uid": visible.active_build_uid,
         "active_build_uid": visible.active_build_uid,
         "content": raw_bytes,
-        "media_type": manifest.get("mime_type") or visible.doc.mime_type or "application/octet-stream",
-        "filename": manifest.get("title") or visible.doc.title or f"{visible.doc_uid}.bin",
+        "media_type": manifest.get("mime_type") or doc_mime_type,
+        "filename": manifest.get("title") or doc_title or f"{visible.doc_uid}.bin",
     }
 
 
@@ -475,6 +483,8 @@ async def read_document_docpack(
             custom_code=40404,
         )
 
+    if db.in_transaction():
+        await db.rollback()
     cfg = settings or get_config()
     owns_storage = storage_client is None
     storage = _resolve_storage_client(storage_client, cfg)
@@ -667,11 +677,64 @@ async def get_document_page_preview(
         include_abolished=include_abolished,
         allow_historical=allow_historical,
     )
-    doc = visible.doc
+    doc_title = str(visible.doc.title)
+    doc_mime_type = str(visible.doc.mime_type or "application/octet-stream")
+    active_version = int(visible.active_version)
+    active_build_uid = str(visible.active_build_uid)
+    docpack_object_key = visible.docpack_object_key
+    raw_object_key = visible.raw_object_key
+
+    # 先完成 PG 目录树/切块摘要只读查询并立即释放只读事务，避免在 RustFS I/O 期间保持 idle in transaction。
+    excerpt = ""
+    total_pages: int | None = None
+    try:
+        tree = (
+            await db.execute(
+                select(KbDocTree).where(
+                    KbDocTree.tenant_id == tenant_id,
+                    KbDocTree.kb_id == kb_id,
+                    KbDocTree.doc_uid == doc_uid,
+                    KbDocTree.build_uid == active_build_uid,
+                ),
+            )
+        ).scalar_one_or_none()
+        if tree is not None and isinstance(tree.tree_json, dict):
+            excerpt, total_pages = extract_page_excerpt_from_tree(tree.tree_json, page_no)
+
+        if not excerpt:
+            page_chunks = list(
+                (
+                    await db.execute(
+                        select(KbDocChunk)
+                        .where(
+                            KbDocChunk.tenant_id == tenant_id,
+                            KbDocChunk.kb_id == kb_id,
+                            KbDocChunk.doc_uid == doc_uid,
+                            KbDocChunk.build_uid == active_build_uid,
+                            KbDocChunk.page_no == page_no,
+                        )
+                        .order_by(KbDocChunk.chunk_index.asc()),
+                    )
+                )
+                .scalars()
+                .all(),
+            )
+            if page_chunks:
+                excerpt = "\n".join(str(row.raw_text or row.content_text) for row in page_chunks if (row.raw_text or row.content_text))[:1600]
+    except (SQLAlchemyError, OSError) as exc:
+        raise_pg_unavailable(exc, stage="get_document_page_preview")
+    if db.in_transaction():
+        await db.rollback()
+
     cfg = settings or get_config()
     owns_storage = storage_client is None
     storage = _resolve_storage_client(storage_client, cfg)
-    preview_cache_key = build_page_preview_key(visible.doc_uid, int(visible.active_version), page_no)
+    preview_cache_key = build_page_preview_key(
+        visible.doc_uid,
+        active_version,
+        page_no,
+        build_uid=active_build_uid,
+    )
 
     cached_png: bytes | None = None
     cached_source = "rustfs_cache"
@@ -684,19 +747,19 @@ async def get_document_page_preview(
             except FileNotFoundError:
                 cached_png = None
 
-        if cached_png is None and visible.docpack_object_key:
+        if cached_png is None and docpack_object_key:
             try:
                 docpack_index = await DocPackRangeReader.read_index(
                     storage,
                     storage.bucket_docpack,
-                    visible.docpack_object_key,
+                    docpack_object_key,
                 )
                 for candidate_entry in (f"pages/page_{page_no}.png", f"previews/page_{page_no}.png"):
                     if docpack_index.get(candidate_entry) is not None:
                         entry_bytes = await DocPackRangeReader.read_entry(
                             storage,
                             storage.bucket_docpack,
-                            visible.docpack_object_key,
+                            docpack_object_key,
                             candidate_entry,
                             index=docpack_index,
                         )
@@ -707,64 +770,23 @@ async def get_document_page_preview(
             except (FileNotFoundError, KeyError, ValueError):
                 cached_png = None
 
-        excerpt = ""
-        total_pages: int | None = None
         raw_bytes: bytes | None = None
-
-        if cached_png is None:
+        if cached_png is None and raw_object_key and (doc_mime_type.lower().strip() in {"application/pdf", "image/png"} or external_renderer is not None):
             try:
-                tree = (
-                    await db.execute(
-                        select(KbDocTree).where(
-                            KbDocTree.tenant_id == tenant_id,
-                            KbDocTree.kb_id == kb_id,
-                            KbDocTree.doc_uid == doc_uid,
-                            KbDocTree.build_uid == visible.active_build_uid,
-                        ),
-                    )
-                ).scalar_one_or_none()
-                if tree is not None and isinstance(tree.tree_json, dict):
-                    excerpt, total_pages = extract_page_excerpt_from_tree(tree.tree_json, page_no)
-
-                if not excerpt:
-                    page_chunks = list(
-                        (
-                            await db.execute(
-                                select(KbDocChunk)
-                                .where(
-                                    KbDocChunk.tenant_id == tenant_id,
-                                    KbDocChunk.kb_id == kb_id,
-                                    KbDocChunk.doc_uid == doc_uid,
-                                    KbDocChunk.build_uid == visible.active_build_uid,
-                                    KbDocChunk.page_no == page_no,
-                                )
-                                .order_by(KbDocChunk.chunk_index.asc()),
-                            )
-                        )
-                        .scalars()
-                        .all(),
-                    )
-                    if page_chunks:
-                        excerpt = "\n".join(str(row.raw_text or row.content_text) for row in page_chunks if (row.raw_text or row.content_text))[:1600]
-            except (SQLAlchemyError, OSError) as exc:
-                raise_pg_unavailable(exc, stage="get_document_page_preview")
-
-            if visible.raw_object_key and (doc.mime_type.lower().strip() in {"application/pdf", "image/png"} or external_renderer is not None):
-                try:
-                    raw_bytes = await storage.get_object(storage.bucket_raw, visible.raw_object_key)
-                except FileNotFoundError:
-                    raw_bytes = None
+                raw_bytes = await storage.get_object(storage.bucket_raw, raw_object_key)
+            except FileNotFoundError:
+                raw_bytes = None
 
         rendered = await asyncio.to_thread(
             render_page_preview,
-            doc_title=doc.title,
+            doc_title=doc_title,
             page_no=page_no,
             excerpt=excerpt,
             total_pages=total_pages,
             cached_png=cached_png,
             cached_source=cached_source,
             raw_bytes=raw_bytes,
-            mime_type=doc.mime_type,
+            mime_type=doc_mime_type,
             enable_cli_renderer=enable_cli_renderer,
             external_renderer=external_renderer,
         )

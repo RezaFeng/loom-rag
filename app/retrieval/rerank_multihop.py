@@ -455,11 +455,14 @@ async def rerank_cross_encoder(
             ],
             "top_n": min(limit, len(remote_candidates)),
         }
-        response = await model_gateway.post_json(
-            "/v1/rerank",
-            payload=payload,
-            timeout_seconds=model_gateway.rerank_timeout_seconds,
-        )
+        try:
+            response = await model_gateway.post_json(
+                "/v1/rerank",
+                payload=payload,
+                timeout_seconds=model_gateway.rerank_timeout_seconds,
+            )
+        except Exception as exc:
+            raise RuntimeError(f"rerank_gateway_failed:{type(exc).__name__}") from exc
         remote_scores = _parse_remote_rerank_scores(response, len(remote_candidates))
 
         reranked: list[RecallHit] = []

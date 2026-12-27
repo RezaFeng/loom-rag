@@ -369,7 +369,11 @@ export function OntologyPage({
     try {
       const res = await kbApi.bootstrapLexicon(kbId);
       pushToast(`文档自动发现完成：新增 ${res.created_terms} 条词条`, 'success');
-    } catch {
+    } catch (err) {
+      if (isLiveMode) {
+        pushToast(`词库自动发现失败：${formatApiError(err)}`, 'danger');
+        return;
+      }
       pushToast('离线演示模式：已完成语料词频与别名扫描（新增 12 条候选）', 'info');
     }
   };
@@ -378,8 +382,12 @@ export function OntologyPage({
     let text = '核心业务系统\n访问控制\n合规审计\n局部修改单\n';
     try {
       text = await kbApi.exportIkDict(kbId);
-    } catch {
-      // offline fallback dictionary
+    } catch (err) {
+      if (isLiveMode) {
+        pushToast(`导出分词词典失败：${formatApiError(err)}`, 'danger');
+        return;
+      }
+      // offline demo fallback dictionary
     }
     const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
     const url = URL.createObjectURL(blob);

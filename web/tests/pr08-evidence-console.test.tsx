@@ -153,6 +153,25 @@ describe('PR08 实时控制台双态展示与 Fail-Closed 错误处理', () => {
     expect(screen.getByText('v2 失败')).toBeInTheDocument();
   });
 
+  it('实时模式下 503 故障且知识库列表为空时切换至知识库页面不崩溃，展示可重试占位态', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(
+      async () =>
+        new Response(
+          JSON.stringify({ code: 50310, message: '服务暂不可用', trace_id: 'trace-kb-empty-503' }),
+          { status: 503, headers: { 'Content-Type': 'application/json', 'X-Trace-ID': 'trace-kb-empty-503' } },
+        ),
+    );
+    const user = userEvent.setup();
+    renderLiveConsole();
+
+    await screen.findByRole('alert');
+    const nav = screen.getByRole('navigation', { name: '一级菜单' });
+    await user.click(within(nav).getByRole('button', { name: '知识库' }));
+
+    expect(await screen.findByText('知识库列表加载失败')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '重新加载' })).toBeInTheDocument();
+  });
+
   it('callMcpTool 在实时模式网络故障时返回真实 503 错误而非伪造离线演示数据', async () => {
     vi.spyOn(globalThis, 'fetch').mockRejectedValue(new TypeError('Failed to fetch'));
 

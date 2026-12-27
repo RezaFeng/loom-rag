@@ -571,6 +571,9 @@ def test_finding_3_outbox_bulk_failure_retry_and_db_index_hydration(
 
         # 将发件箱事件重置为未确认状态，模拟待派发事件经由 dispatch_outbox_batch_async 派发
         async def _reset_outbox_for_dispatch() -> int:
+            from app.core.enums import OutboxEventType
+            from app.services.publication.delivery import enqueue_outbox_event
+
             async with db_session.AsyncSessionLocal() as session:
                 event = (
                     await session.execute(
@@ -579,11 +582,46 @@ def test_finding_3_outbox_bulk_failure_retry_and_db_index_hydration(
                             KbOutboxEvent.tenant_id == "tenant-outbox",
                             KbOutboxEvent.kb_id == "kb-outbox",
                             KbOutboxEvent.doc_uid == doc_uid,
+                            KbOutboxEvent.event_type == OutboxEventType.UPSERT_INDEX.value,
                         )
                         .order_by(KbOutboxEvent.id.desc())
                         .limit(1),
                     )
-                ).scalar_one()
+                ).scalar_one_or_none()
+                if event is None:
+                    from app.models.document import KbActivePointer
+
+                    active_build_uid = (
+                        await session.execute(
+                            select(KbActivePointer.active_build_uid).where(
+                                KbActivePointer.tenant_id == "tenant-outbox",
+                                KbActivePointer.kb_id == "kb-outbox",
+                                KbActivePointer.doc_uid == doc_uid,
+                            ),
+                        )
+                    ).scalar_one()
+                    event = await enqueue_outbox_event(
+                        session,
+                        tenant_id="tenant-outbox",
+                        kb_id="kb-outbox",
+                        doc_uid=doc_uid,
+                        doc_version=1,
+                        build_uid=str(active_build_uid),
+                        dedup_key=f"test-upsert:{doc_uid}:{active_build_uid}",
+                        event_type=OutboxEventType.UPSERT_INDEX,
+                        payload={"doc_uid": doc_uid, "build_uid": str(active_build_uid)},
+                        target_mask=1,
+                        auto_commit=False,
+                    )
+                await session.execute(
+                    update(KbOutboxEvent)
+                    .where(
+                        KbOutboxEvent.tenant_id == "tenant-outbox",
+                        KbOutboxEvent.kb_id == "kb-outbox",
+                        KbOutboxEvent.event_type != OutboxEventType.UPSERT_INDEX.value,
+                    )
+                    .values(done_mask=KbOutboxEvent.target_mask, target_status="DELIVERED"),
+                )
                 event.done_mask = 0
                 event.retry_count = 0
                 event.locked_until = None

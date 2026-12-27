@@ -74,6 +74,10 @@ class _FakeIndicesAPI:
         self.created_indices[index] = deepcopy(body)
         return {"acknowledged": True, "index": index}
 
+    async def refresh(self, *, index: str) -> dict[str, Any]:
+        """内存索引即时可见，返回标准 refresh 响应。"""
+        return {"_shards": {"total": 1, "successful": 1, "failed": 0}}
+
 
 class _FullFeatureFakeOpenSearchClient:
     """支持 indices 管理、dense_vec 余弦 kNN、词法/过滤子句与故障注入的内存 OpenSearch 客户端。"""

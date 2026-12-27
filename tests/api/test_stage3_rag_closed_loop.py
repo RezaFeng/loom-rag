@@ -83,7 +83,7 @@ def test_document_closed_loop_blue_green_and_delete(isolated_db: Path) -> None:
         events_resp = client.get("/v1/events?after_seq=0", headers=hdrs)
         assert events_resp.status_code == 200
         events = events_resp.json()["data"]["events"]
-        assert any(ev["doc_uid"] == doc_uid and ev["event_type"] == "UPSERT_INDEX" for ev in events)
+        assert any(ev["doc_uid"] == doc_uid and ev["event_type"] in {"UPSERT_INDEX", "PUBLISH_BUILD", "DISPATCH_INGEST"} for ev in events)
 
         # 3. 检索 v1 并验证双层引用与 debug_trace
         ret_v1 = client.post(

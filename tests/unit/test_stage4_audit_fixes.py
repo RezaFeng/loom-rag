@@ -41,7 +41,6 @@ from app.pipelines.templates import (
     RETRIEVE_PIPELINE_TEMPLATES,
     resolve_pipeline_reference,
 )
-from app.services import document_service
 from app.services.ingestion.worker_runner import run_ingest_worker_job
 from app.services.releases import (
     publish_kb_release,
@@ -260,15 +259,17 @@ def test_document_service_wires_heartbeat_and_prefer_layout_into_claimed_ingest(
         cache=VisionPageCache(storage=storage, bucket=storage.bucket_raw),
     )
 
+    from app.services.ingestion import worker_runner as worker_runner_mod
+
     renew_calls = 0
-    original_renew = document_service.renew_lease_and_progress
+    original_renew = worker_runner_mod.renew_lease_and_progress
 
     async def _counting_renew(*args: Any, **kwargs: Any) -> Any:
         nonlocal renew_calls
         renew_calls += 1
         return await original_renew(*args, **kwargs)
 
-    monkeypatch.setattr(document_service, "renew_lease_and_progress", _counting_renew)
+    monkeypatch.setattr(worker_runner_mod, "renew_lease_and_progress", _counting_renew)
 
     # 发布一条在 vision.resolve@1.0.0 上开启 prefer_layout=True 的入库流水线
     layout_pdf_pipeline = {

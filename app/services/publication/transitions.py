@@ -176,7 +176,7 @@ async def verify_build_index(
             data=build,
         )
 
-    if proof.expected_chunk_count <= 0 or proof.chunk_count != proof.expected_chunk_count:
+    if proof.expected_chunk_count < 0 or proof.chunk_count != proof.expected_chunk_count:
         return TransitionResult(
             applied=False,
             conflict_kind=TransitionConflictKind.STATE_CONFLICT,

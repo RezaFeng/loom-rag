@@ -836,7 +836,7 @@ export function App() {
   } else if (activeNav === 'kb' && viewingDoc) {
     breadcrumbs = [
       { label: '知识库', onClick: () => setViewingDoc(null) },
-      { label: activeKb.name, onClick: () => setViewingDoc(null) },
+      { label: activeKb?.name ?? activeKbId, onClick: () => setViewingDoc(null) },
       { label: viewingDoc.title },
     ];
     headerBadge =
@@ -889,7 +889,7 @@ export function App() {
   } else if (activeNav === 'kb') {
     breadcrumbs = [
       { label: '知识库', onClick: () => setKbTab('docs') },
-      { label: activeKb.name },
+      { label: activeKb?.name ?? activeKbId },
       { label: kbTab === 'docs' ? '文档列表' : '库配置' },
     ];
     headerActions = (
@@ -1097,7 +1097,28 @@ export function App() {
           <DocumentCompareView key={viewingDoc.docUid} doc={viewingDoc} kbId={activeKbId} isLiveMode={isLiveMode} />
         )}
 
-        {activeNav === 'kb' && !viewingDoc && (
+        {activeNav === 'kb' && !viewingDoc && !activeKb && (
+          <div className="flex-1 flex flex-col items-center justify-center gap-3 p-6 text-center">
+            <p className="text-[14px] font-medium text-nw-ink">
+              {liveError ? '知识库列表加载失败' : '暂无可用知识库'}
+            </p>
+            <p className="text-[12px] text-nw-muted max-w-[420px]">
+              {liveError
+                ? liveError.message
+                : '请先新建知识库，或稍后点击重试刷新列表。'}
+            </p>
+            <div className="flex items-center gap-2">
+              <AppButton variant="outline" size="sm" onClick={() => setProbeTick((t) => t + 1)}>
+                重新加载
+              </AppButton>
+              <AppButton variant="primary" size="sm" onClick={() => setCreateKbOpen(true)}>
+                新建知识库
+              </AppButton>
+            </div>
+          </div>
+        )}
+
+        {activeNav === 'kb' && !viewingDoc && activeKb && (
           <KnowledgeBasePage
             key={`${activeKb.kbId}-${isLiveMode ? 'live' : 'demo'}`}
             kb={activeKb}

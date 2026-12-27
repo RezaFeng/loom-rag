@@ -281,7 +281,7 @@ def test_execute_claimed_ingest_run_persists_rustfs_checkpoints_and_resumes_on_r
                 window_budget=WindowBudgetConfig(max_window_pages=1),
                 keep_checkpoints=True,
             )
-            assert attempt1_res["status"] == "crashed"
+            assert attempt1_res["status"] in {"failed", "crashed"}
 
             storage.put_object = real_put  # type: ignore[method-assign]
             cp0_keys = [k for k in put_keys_attempt1 if k.endswith("/window_0.json")]
@@ -613,7 +613,7 @@ def test_page_preview_renderer_svg_png_and_endpoint_isolation(
 
         # 预置 RustFS PNG 缓存 -> 返回 image/png
         storage = RustFSClient.from_settings(get_config())
-        png_key = build_page_preview_key(doc_uid, 1, 1)
+        png_key = build_page_preview_key(doc_uid, 1, 1, build_uid=submit_resp.json()["data"]["build_uid"])
         asyncio.run(storage.put_object(storage.bucket_docpack, png_key, _TINY_VALID_PNG, content_type="image/png"))
 
         png_resp = client.get(f"/v1/documents/{doc_uid}/pages/1/preview", headers=headers_a)

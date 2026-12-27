@@ -46,16 +46,8 @@ async def persist_structured_tables_for_build(
         min_rows=min_rows,
     )
 
-    await session.execute(
-        delete(KbTableMeta).where(
-            KbTableMeta.tenant_id == tenant_id,
-            KbTableMeta.kb_id == kb_id,
-            KbTableMeta.doc_uid == doc_uid,
-            KbTableMeta.build_uid == build_uid,
-        ),
-    )
-
-    persisted_summaries: list[dict[str, Any]] = []
+    # 先在事务外序列化并上传全部列存对象至 RustFS，避免持有 PG 写锁执行远端 I/O。
+    prepared_rows: list[tuple[KbTableMeta, dict[str, Any]]] = []
     for table in extracted_tables:
         table_uid = deterministic_uuid5(
             "table",
@@ -87,29 +79,43 @@ async def persist_structured_tables_for_build(
                 "table_uid": table_uid,
             },
         )
-        session.add(
-            KbTableMeta(
-                table_uid=table_uid,
-                tenant_id=tenant_id,
-                kb_id=kb_id,
-                doc_uid=doc_uid,
-                doc_version=doc_version,
-                build_uid=build_uid,
-                table_title=table.table_title,
-                kv_context_json=table.kv_context,
-                schema_json=table.schema_json,
-                row_count=table.row_count,
-                parquet_object_key=object_key,
+        prepared_rows.append(
+            (
+                KbTableMeta(
+                    table_uid=table_uid,
+                    tenant_id=tenant_id,
+                    kb_id=kb_id,
+                    doc_uid=doc_uid,
+                    doc_version=doc_version,
+                    build_uid=build_uid,
+                    table_title=table.table_title,
+                    kv_context_json=table.kv_context,
+                    schema_json=table.schema_json,
+                    row_count=table.row_count,
+                    parquet_object_key=object_key,
+                ),
+                {
+                    "table_uid": table_uid,
+                    "table_title": table.table_title,
+                    "row_count": table.row_count,
+                    "parquet_object_key": object_key,
+                },
             ),
         )
-        persisted_summaries.append(
-            {
-                "table_uid": table_uid,
-                "table_title": table.table_title,
-                "row_count": table.row_count,
-                "parquet_object_key": object_key,
-            },
-        )
+
+    await session.execute(
+        delete(KbTableMeta).where(
+            KbTableMeta.tenant_id == tenant_id,
+            KbTableMeta.kb_id == kb_id,
+            KbTableMeta.doc_uid == doc_uid,
+            KbTableMeta.build_uid == build_uid,
+        ),
+    )
+
+    persisted_summaries: list[dict[str, Any]] = []
+    for row_obj, summary in prepared_rows:
+        session.add(row_obj)
+        persisted_summaries.append(summary)
 
     return persisted_summaries
 

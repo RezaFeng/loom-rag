@@ -177,12 +177,22 @@ async def query_structured_table(
             custom_code=40440,
         )
 
+    table_uid_str = str(table.table_uid)
+    table_doc_uid = str(table.doc_uid)
+    doc_title = str(visible.doc.title)
+    doc_version = int(visible.active_version)
+    active_build_uid = str(visible.active_build_uid)
+    table_title = table.table_title
+    parquet_object_key = str(table.parquet_object_key)
+    if session.in_transaction():
+        await session.rollback()
+
     cfg = settings or get_config()
     owns_storage = storage_client is None
     storage = _resolve_storage_client(storage_client, cfg)
     try:
         try:
-            blob = await storage.get_object(storage.bucket_parquet, table.parquet_object_key)
+            blob = await storage.get_object(storage.bucket_parquet, parquet_object_key)
         except FileNotFoundError as exc:
             raise CustomException(
                 status_code=404,
@@ -201,13 +211,13 @@ async def query_structured_table(
         query_result = await asyncio.to_thread(execute_table_query, columnar_payload, query_spec)
 
     return {
-        "table_uid": table.table_uid,
-        "doc_uid": table.doc_uid,
-        "doc_title": visible.doc.title,
-        "doc_version": int(visible.active_version),
-        "build_uid": visible.active_build_uid,
-        "active_build_uid": visible.active_build_uid,
-        "table_title": table.table_title,
+        "table_uid": table_uid_str,
+        "doc_uid": table_doc_uid,
+        "doc_title": doc_title,
+        "doc_version": doc_version,
+        "build_uid": active_build_uid,
+        "active_build_uid": active_build_uid,
+        "table_title": table_title,
         **query_result,
     }
 

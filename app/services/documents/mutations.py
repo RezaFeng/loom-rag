@@ -668,6 +668,29 @@ async def sync_document_relations_in_tx(
                 doc_row.std_series_key = std_series_key
             if std_year is not None and doc_row.std_year is None:
                 doc_row.std_year = std_year
+            if std_series_key and not is_draft and doc_row.lifecycle_status == DocumentLifecycleStatus.ACTIVE.value:
+                incoming_tombstones = list(
+                    (
+                        await db.execute(
+                            select(KbDocReference).where(
+                                KbDocReference.tenant_id == tenant_id,
+                                KbDocReference.kb_id == kb_id,
+                                KbDocReference.rel_type == DocRelationType.SUPERSEDES.value,
+                                KbDocReference.dst_std_key == std_series_key,
+                                KbDocReference.src_doc_uid != doc_uid,
+                                KbDocReference.ref_status == DocReferenceStatus.ACTIVE.value,
+                            ),
+                        )
+                    )
+                    .scalars()
+                    .all(),
+                )
+                for tomb in incoming_tombstones:
+                    hit_tomb = tomb.target_max_year is None or (std_year is not None and int(std_year) < int(tomb.target_max_year))
+                    if hit_tomb:
+                        doc_row.lifecycle_status = DocumentLifecycleStatus.ABOLISHED.value
+                        doc_row.superseded_by_doc_uid = tomb.src_doc_uid
+                        break
 
     await db.execute(
         update(KbDocReference)

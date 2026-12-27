@@ -18,7 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.enums import DocumentLifecycleStatus
 from app.documents.precheck import spec_diff_veto
 from app.models.base import shanghai_datetime
-from app.models.document import KbDocChunk, KbDocument
+from app.models.document import KbActivePointer, KbDocChunk, KbDocument
 from app.models.ontology import KbConcept
 from app.services.vocabulary import (
     bulk_upsert_lexicon_concepts,
@@ -310,12 +310,28 @@ async def bootstrap_corpus_lexicon(
                     KbDocument.kb_id == kb_id,
                     KbDocument.lifecycle_status == DocumentLifecycleStatus.ACTIVE.value,
                     KbDocument.active_version > 0,
-                    KbDocument.active_build_uid.is_not(None),
                 ),
             )
         ).all(),
     )
-    active_build_pairs = {(str(doc_uid), str(build_uid)) for doc_uid, build_uid in active_docs if build_uid is not None}
+    active_doc_uids = [str(doc_uid) for doc_uid, _ in active_docs]
+    pointer_map: dict[str, str] = {}
+    if active_doc_uids:
+        for p_uid, p_bld in (
+            await db.execute(
+                select(KbActivePointer.doc_uid, KbActivePointer.active_build_uid)
+                .where(
+                    KbActivePointer.tenant_id == tenant_id,
+                    KbActivePointer.kb_id == kb_id,
+                    KbActivePointer.doc_uid.in_(active_doc_uids),
+                )
+                .order_by(KbActivePointer.generation.desc(), KbActivePointer.id.desc()),
+            )
+        ).all():
+            if p_uid not in pointer_map and p_bld:
+                pointer_map[str(p_uid)] = str(p_bld)
+
+    active_build_pairs = {(str(doc_uid), str(eff_bld)) for doc_uid, legacy_bld in active_docs if (eff_bld := (pointer_map.get(str(doc_uid)) or legacy_bld))}
     active_build_uids = sorted({build_uid for _, build_uid in active_build_pairs})
 
     chunk_texts: list[tuple[str, str]] = []

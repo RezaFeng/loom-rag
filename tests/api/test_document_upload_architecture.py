@@ -18,7 +18,7 @@ from app.core import config as config_module
 from app.core.enums import DocumentIngestStatus, IngestRunStatus
 from app.db import session as db_session
 from app.integrations.storage import RustFSClient
-from app.models.document import KbDocument, KbIngestRun
+from app.models.document import KbDocBuild, KbDocument, KbIngestRun
 from app.services.document_service import reconcile_orphan_objects
 from app.tasks import celery_app as celery_module
 from app.tasks import ingest_tasks
@@ -334,7 +334,9 @@ def test_reconcile_orphan_objects_respects_references_and_grace_period(isolated_
                 doc_uid = res["doc_uid"]
                 doc_row = (await db.execute(select(KbDocument).where(KbDocument.doc_uid == doc_uid))).scalar_one()
                 live_raw_key = doc_row.raw_object_key
-                live_docpack_key = doc_row.docpack_object_key
+                live_docpack_key = (
+                    await db.execute(select(KbDocBuild.docpack_object_key).where(KbDocBuild.build_uid == res["build_uid"]))
+                ).scalar_one_or_none() or doc_row.docpack_object_key
                 assert live_docpack_key
 
             # 写入 3 类已过宽限期的孤儿对象 + 1 个宽限期内的新鲜对象

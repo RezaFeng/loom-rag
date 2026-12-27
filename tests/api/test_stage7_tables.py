@@ -6,7 +6,7 @@
 
 import asyncio
 import zlib
-from datetime import timedelta
+from datetime import UTC, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -705,9 +705,20 @@ def test_future_effective_date_structured_tables_hidden_everywhere(isolated_db: 
         q_future = client.post(f"/v1/tables/{table_uid}/query", headers=_headers(tenant_id, kb_id), json={})
         assert q_future.status_code == 404
 
-        # 将 effective_date 调整为今天后，列表与查询均恢复可见。
+        # 将 effective_date 调整为今天并触发正式到期激活命令后，列表与查询均恢复可见。
         async def _activate_today() -> None:
+            from datetime import datetime, time
+
+            from app.services.publication.transitions import activate_due_pending_effective_documents
+
             async with db_session.AsyncSessionLocal() as db:
+                await activate_due_pending_effective_documents(
+                    db,
+                    tenant_id=tenant_id,
+                    kb_id=kb_id,
+                    clock=lambda: datetime.combine(future_date, time(12, 0), tzinfo=UTC),
+                    auto_commit=True,
+                )
                 doc = (
                     await db.execute(
                         select(KbDocument).where(

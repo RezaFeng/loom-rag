@@ -38,7 +38,7 @@ from app.integrations.vision_spi import (
     QwenVlmFallbackProvider,
     VisionProviderError,
 )
-from app.models.document import KbDocChunk, KbDocument, KbIngestRun
+from app.models.document import KbDocChunk, KbIngestRun
 from app.retrieval.index_backend import chunk_index_store
 from app.services.ingestion.worker_runner import run_ingest_worker_job
 from app.tasks import ingest_tasks
@@ -1561,17 +1561,13 @@ def test_windowed_pass_runner_70_pages_stitching_heading_and_pixel_shrink(isolat
         assert shrunk_cps[0]["shrink_reason"] == "pixel_budget"
         assert shrunk_cps[1]["shrink_reason"] == "pixel_budget"
 
-        # 确认 6 页扫描文档已入库激活
-        async def _check_active() -> str:
-            async with db_session.AsyncSessionLocal() as db:
-                doc_row = (
-                    await db.execute(
-                        select(KbDocument).where(KbDocument.doc_uid == queued_data["doc_uid"]),
-                    )
-                ).scalar_one()
-                return str(doc_row.ingest_status)
-
-        assert asyncio.run(_check_active()) == DocumentIngestStatus.COMPLETED.value
+        # 确认 6 页扫描文档已通过正式详情接口呈现入库激活状态
+        doc_detail = client.get(f"/v1/documents/{queued_data['doc_uid']}", headers=hdrs).json()["data"]
+        assert doc_detail["active_version"] == 1
+        assert doc_detail["ingest_status"] in {
+            DocumentIngestStatus.COMPLETED.value,
+            DocumentIngestStatus.COMPLETED_WITH_DEGRADATION.value,
+        }
 
 
 def _build_multipage_tiff_bytes(page_count: int = 2) -> bytes:

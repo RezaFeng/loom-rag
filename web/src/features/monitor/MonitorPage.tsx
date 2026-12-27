@@ -177,9 +177,30 @@ export function MonitorPage({ isLiveMode, activeTab, degradeOpen, onDegradeOpenC
 
   const halfOpenCount = compartments.filter((c) => c.state !== 'closed').length;
 
+  const renderLoadErrorBanner = () =>
+    isLiveMode && loadError ? (
+      <div
+        role="alert"
+        className="px-4 py-2.5 rounded-[10px] bg-semantic-danger-bg border border-semantic-danger-border text-semantic-danger-ink text-[12px] flex items-center gap-2 flex-wrap"
+      >
+        <AppBadge tone="danger">监控接口异常</AppBadge>
+        <span>{loadError.message}</span>
+        {loadError.traceId && <span className="font-mono text-[11px]">trace_id: {loadError.traceId}</span>}
+      </div>
+    ) : null;
+
+  const hasDownInfra = infraStatus.some((item) => item.state === 'down');
+  const componentsBadge: { tone: 'success' | 'warning' | 'danger'; label: string } =
+    loadError || hasDownInfra
+      ? { tone: 'danger', label: '依赖异常' }
+      : abnormalDocs.length > 0
+        ? { tone: 'warning', label: `存在 ${abnormalDocs.length} 篇异常文档` }
+        : { tone: 'success', label: '运行正常' };
+
   if (activeTab === 'queues') {
     return (
       <div className="flex-1 overflow-y-auto scrollbar-thin px-3.5 py-4 sm:px-6 sm:py-5 flex flex-col gap-4">
+        {renderLoadErrorBanner()}
         <div className="bg-canvas border border-nw-line rounded-[12px] p-5 flex flex-col gap-4">
           <h2 className="text-[14px] font-semibold text-nw-ink">任务并发配额与分时段限流</h2>
           {[
@@ -205,10 +226,11 @@ export function MonitorPage({ isLiveMode, activeTab, degradeOpen, onDegradeOpenC
   if (activeTab === 'components') {
     return (
       <div className="flex-1 overflow-y-auto scrollbar-thin px-3.5 py-4 sm:px-6 sm:py-5 flex flex-col gap-4">
+        {renderLoadErrorBanner()}
         <div className="bg-canvas border border-nw-line rounded-[12px] overflow-hidden">
           <div className="px-4 sm:px-5 py-3.5 border-b border-nw-line flex items-center justify-between">
             <h2 className="text-[14px] font-semibold text-nw-ink">基础组件与异常文档隔离</h2>
-            <AppBadge tone="success">运行正常</AppBadge>
+            <AppBadge tone={componentsBadge.tone}>{componentsBadge.label}</AppBadge>
           </div>
           <div className="p-4 sm:p-5 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
             {infraStatus.map((item) => (

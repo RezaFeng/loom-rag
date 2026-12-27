@@ -21,7 +21,7 @@ import { SearchInput, UnderlineTabs } from '@/components/ui/controls';
 import { INITIAL_DOC_CHUNKS, INITIAL_DOM_OUTLINE, INITIAL_STRUCTURED_TABLES, INITIAL_TABLE_QUERY_RESULT } from '@/data/demo-data';
 import { breakpoints, useMinWidth } from '@/hooks/useMediaQuery';
 import {
-  ApiClientError,
+  formatApiError,
   downloadDocumentRawFile,
   fetchDocumentRawBlob,
   formatChunkDisplayTags,
@@ -500,8 +500,8 @@ export function DocumentCompareView({ doc, kbId, isLiveMode }: DocumentCompareVi
       const raw = await kbApi.queryTable(kbId, tableUid, { limit: 20, auto_correct_columns: true });
       setTableResult(mapTableQueryResult(raw));
     } catch (err) {
-      if (isLiveMode && err instanceof ApiClientError) {
-        pushToast(`表格查询失败：${err.message}`, 'danger');
+      if (isLiveMode) {
+        pushToast(`表格查询失败：${formatApiError(err)}`, 'danger');
         return;
       }
       setTableResult(INITIAL_TABLE_QUERY_RESULT);

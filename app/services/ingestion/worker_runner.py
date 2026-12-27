@@ -312,6 +312,34 @@ def _resolve_ingest_pipeline_definition(
     return DEFAULT_TEXT_INGEST_PIPELINE
 
 
+def _collect_table_html_entries(dom: UnifiedDOM) -> dict[str, bytes]:
+    """遍历 UnifiedDOM 收集 Markdown/结构化表格并渲染为 DocPack 的 ``tables/*.html`` 条目。"""
+    entries: dict[str, bytes] = {}
+    counter = 0
+
+    def _walk(nodes: list[Any]) -> None:
+        nonlocal counter
+        for node in nodes:
+            if getattr(node, "kind", None) == "table" and getattr(node, "text", None):
+                counter += 1
+                rows_html: list[str] = []
+                for line in str(node.text).splitlines():
+                    stripped = line.strip()
+                    if not stripped or set(stripped.replace("|", "").replace("-", "").replace(":", "").strip()) == set():
+                        continue
+                    cells = [c.strip() for c in stripped.strip("|").split("|")]
+                    tag = "th" if not rows_html else "td"
+                    rows_html.append("<tr>" + "".join(f"<{tag}>{cell}</{tag}>" for cell in cells) + "</tr>")
+                html_doc = f"<table>\n{''.join(rows_html)}\n</table>\n"
+                entries[f"tables/table_{counter}.html"] = html_doc.encode("utf-8")
+            children = getattr(node, "children", None)
+            if isinstance(children, list) and children:
+                _walk(children)
+
+    _walk(list(dom.root_nodes))
+    return entries
+
+
 def _serialize_chunk(chunk: ChunkRecord) -> dict[str, Any]:
     """将 ChunkRecord 序列化为可写入 DocPack 的字典结构。"""
     return {
@@ -327,6 +355,9 @@ def _serialize_chunk(chunk: ChunkRecord) -> dict[str, Any]:
         "std_code": chunk.std_code,
         "doc_year": chunk.doc_year,
         "tag_facets": list(chunk.tag_facets),
+        "concept_uids": list(chunk.concept_uids),
+        "entity_uids": list(chunk.entity_uids),
+        "assertions": [],
         "prov_boxes": list(chunk.prov_boxes),
         "token_count": chunk.token_count,
     }
@@ -768,10 +799,24 @@ async def run_ingest_worker_job(
                 prefer_layout=prefer_layout,
                 model_ver=model_ver,
             )
+            normalized_tables: list[list[list[str]]] = []
+            for raw_tbl in vision_result.tables:
+                if isinstance(raw_tbl, dict):
+                    grid: list[list[str]] = []
+                    headers = raw_tbl.get("headers")
+                    if isinstance(headers, list) and headers:
+                        grid.append([str(c) for c in headers])
+                    rows = raw_tbl.get("rows")
+                    if isinstance(rows, list):
+                        grid.extend([str(c) for c in r] for r in rows if isinstance(r, list))
+                    if grid:
+                        normalized_tables.append(grid)
+                elif isinstance(raw_tbl, list) and raw_tbl:
+                    normalized_tables.append([[str(c) for c in r] for r in raw_tbl if isinstance(r, list)])
             return VisionResolvedPage(
                 page_no=vision_result.page_no,
                 text=vision_result.text,
-                tables=[],
+                tables=normalized_tables,
                 bbox_precision=vision_result.bbox_precision,
                 degraded=vision_result.degraded,
                 provider_kind=vision_result.provider_kind.value,
@@ -842,42 +887,55 @@ async def run_ingest_worker_job(
         dom: UnifiedDOM = bundle["dom"]
         chunks: list[ChunkRecord] = list(bundle["chunks"])
 
-        # 可选 LLM 骨架打标（仅在显式启用 KB_LLM_TAGGING_ENABLED 且配置网关时执行，并确保自建客户端关闭）
-        if bool(getattr(cfg, "KB_LLM_TAGGING_ENABLED", False)):
-            owns_tag_gateway = model_gateway is None and bool(getattr(cfg, "MODEL_GATEWAY_BASE_URL", ""))
-            tag_gateway = model_gateway or (ModelGatewayClient.from_settings(cfg) if owns_tag_gateway else None)
-            try:
-                if tag_gateway is not None:
-                    headings = [node.title for node in dom.root_nodes if node.title]
-                    sample_excerpt = "\n".join(c.raw_text for c in chunks[:3] if c.raw_text)[:1200]
-                    tag_res = await tag_document_with_llm_skeleton(
-                        title=dom.doc_title or doc_title,
-                        headings=headings,
-                        sample_excerpt=sample_excerpt,
-                        tenant_id=tenant_id,
-                        kb_id=kb_id,
-                        sections=dom.root_nodes,
-                        std_series_key=dom.std_series_key,
-                        model_gateway=tag_gateway,
-                        model_name=str(getattr(cfg, "MODEL_LLM_TAGGING_NAME", "llm-tagging-default") or "llm-tagging-default"),
-                    )
-                    for dim, vals in tag_res.document_tags.items():
-                        existing = dom.tags.setdefault(dim, [])
-                        for val in vals:
-                            if val not in existing:
-                                existing.append(val)
-                    doc_facets = [f"{dim}:{val}" for dim, vals in tag_res.document_tags.items() for val in vals]
-                    section_tags_by_id = {sec.node_id: sec.tags for sec in tag_res.sections}
-                    updated_chunks: list[ChunkRecord] = []
-                    for chunk in chunks:
-                        sec_tags = section_tags_by_id.get(chunk.parent_node_id or "") or section_tags_by_id.get(chunk.node_id) or {}
-                        sec_facets = [f"{dim}:{val}" for dim, vals in sec_tags.items() for val in vals]
-                        merged = list(dict.fromkeys([*chunk.tag_facets, *doc_facets, *sec_facets]))
-                        updated_chunks.append(replace(chunk, tag_facets=merged))
-                    chunks = updated_chunks
-            finally:
-                if owns_tag_gateway and tag_gateway is not None:
-                    await tag_gateway.close()
+        # 确定性五维 H1 章节级规则打标（仅当 KB_LLM_TAGGING_ENABLED=True 且配置网关时才调用外部 LLM，并确保自建客户端关闭）
+        llm_tagging_enabled = bool(getattr(cfg, "KB_LLM_TAGGING_ENABLED", False))
+        owns_tag_gateway = llm_tagging_enabled and model_gateway is None and bool(getattr(cfg, "MODEL_GATEWAY_BASE_URL", ""))
+        tag_gateway = (model_gateway or (ModelGatewayClient.from_settings(cfg) if owns_tag_gateway else None)) if llm_tagging_enabled else None
+        try:
+            headings = [node.title for node in dom.root_nodes if node.title]
+            sample_excerpt = "\n".join(c.raw_text for c in chunks[:3] if c.raw_text)[:1200]
+            tag_res = await tag_document_with_llm_skeleton(
+                title=dom.doc_title or doc_title,
+                headings=headings,
+                sample_excerpt=sample_excerpt,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                sections=dom.root_nodes,
+                std_series_key=dom.std_series_key,
+                model_gateway=tag_gateway,
+                model_name=str(getattr(cfg, "MODEL_LLM_TAGGING_NAME", "llm-tagging-default") or "llm-tagging-default"),
+            )
+            for dim, vals in tag_res.document_tags.items():
+                existing = dom.tags.setdefault(dim, [])
+                for val in vals:
+                    if val not in existing:
+                        existing.append(val)
+            doc_facets = [f"{dim}:{val}" for dim, vals in tag_res.document_tags.items() for val in vals]
+            section_tags_by_id = {sec.node_id: sec.tags for sec in tag_res.sections}
+            node_to_section_id: dict[str, str] = {}
+
+            def _map_section_descendants(node_obj: Any, root_sec_id: str) -> None:
+                nid = getattr(node_obj, "node_id", None)
+                if nid:
+                    node_to_section_id[str(nid)] = root_sec_id
+                for child in getattr(node_obj, "children", None) or []:
+                    _map_section_descendants(child, root_sec_id)
+
+            for root_node in dom.root_nodes:
+                if getattr(root_node, "kind", None) == "heading" and root_node.node_id in section_tags_by_id:
+                    _map_section_descendants(root_node, root_node.node_id)
+
+            updated_chunks: list[ChunkRecord] = []
+            for chunk in chunks:
+                sec_id = node_to_section_id.get(chunk.node_id) or node_to_section_id.get(chunk.parent_node_id or "") or ""
+                sec_tags = section_tags_by_id.get(sec_id) or {}
+                sec_facets = [f"{dim}:{val}" for dim, vals in sec_tags.items() for val in vals]
+                merged = list(dict.fromkeys([*caller_tags, *sec_facets])) if sec_facets else list(dict.fromkeys([*chunk.tag_facets, *doc_facets]))
+                updated_chunks.append(replace(chunk, tag_facets=merged))
+            chunks = updated_chunks
+        finally:
+            if owns_tag_gateway and tag_gateway is not None:
+                await tag_gateway.close()
 
         all_warnings: list[dict[str, Any]] = [*precheck_warnings, *dom.warnings]
         operator_traces = [trace.to_dict() for trace in traces]
@@ -938,11 +996,13 @@ async def run_ingest_worker_job(
             "created_at": normalize_clock_time(clock()).isoformat(),
         }
 
+        table_html_entries = _collect_table_html_entries(dom)
         zip_bytes = await asyncio.to_thread(
             build_indexed_zip64_docpack,
             manifest=docpack_manifest,
             dom_payload=dom_archive_payload,
             chunks_payload=chunks_archive_payload,
+            extra_entries=table_html_entries or None,
         )
         await storage.put_object(
             storage.bucket_docpack,
@@ -1016,19 +1076,6 @@ async def run_ingest_worker_job(
                 auto_commit=False,
             )
             if stage_res.applied or stage_res.conflict_kind == TransitionConflictKind.REPLAY_IDEMPOTENT:
-                await sync_document_relations_in_tx(
-                    stage_db,
-                    tenant_id=tenant_id,
-                    kb_id=kb_id,
-                    doc_uid=doc_uid,
-                    build_uid=build_uid,
-                    std_series_key=dom.std_series_key,
-                    std_year=dom.std_year,
-                    is_draft=bool(dom.is_draft),
-                    relations=list(dom.relations or []),
-                    effective_date=doc_effective_date,
-                    clock=clock,
-                )
                 if dom.tags:
                     await upsert_canonical_tags(
                         stage_db,
@@ -1136,7 +1183,7 @@ async def run_ingest_worker_job(
                     chunks=chunks,
                 )
                 local_chunks = [item for item in index_store.list_doc_chunks(tenant_id, kb_id, doc_uid) if item.build_uid == build_uid]
-                local_verified = len(chunks) > 0 and len(local_chunks) == len(chunks)
+                local_verified = len(local_chunks) == len(chunks)
                 proof = IndexVerificationProof(
                     build_uid=build_uid,
                     generation=generation,
@@ -1204,8 +1251,25 @@ async def run_ingest_worker_job(
                 warnings=all_warnings,
                 actor=resolved_worker_id,
                 clock=clock,
-                auto_commit=True,
+                auto_commit=False,
             )
+            if publish_res.applied or publish_res.conflict_kind == TransitionConflictKind.REPLAY_IDEMPOTENT:
+                await sync_document_relations_in_tx(
+                    pub_db,
+                    tenant_id=tenant_id,
+                    kb_id=kb_id,
+                    doc_uid=doc_uid,
+                    build_uid=build_uid,
+                    std_series_key=dom.std_series_key,
+                    std_year=dom.std_year,
+                    is_draft=bool(dom.is_draft),
+                    relations=list(dom.relations or []),
+                    effective_date=doc_effective_date,
+                    clock=clock,
+                )
+                await pub_db.commit()
+            else:
+                await pub_db.rollback()
         if not publish_res.applied and publish_res.conflict_kind != TransitionConflictKind.REPLAY_IDEMPOTENT:
             raise WorkerFencedError(f"publish_build_rejected:{publish_res.reason}")
 
@@ -1280,6 +1344,25 @@ async def run_ingest_worker_job(
             "error_code": exc.error_code,
         }
     except (PermanentIngestError, CustomException) as exc:
+        if isinstance(exc.__cause__, RunCancelledError) or isinstance(exc.__context__, RunCancelledError) or await _is_cancelled_or_fenced():
+            await _compensate_uncommitted_objects()
+            detail_msg = (
+                exc.__cause__.detail
+                if isinstance(exc.__cause__, RunCancelledError)
+                else exc.__context__.detail
+                if isinstance(exc.__context__, RunCancelledError)
+                else str(exc)
+            )
+            logger.info(f"Worker 检测到协作取消信号并停止写入: run_uid={run_uid}, epoch={epoch}, detail={detail_msg}")
+            return {
+                "status": "cancelled",
+                "doc_uid": doc_uid,
+                "run_uid": run_uid,
+                "build_uid": build_uid,
+                "epoch": epoch,
+                "run_status": IngestRunStatus.CANCELLED.value,
+                "heartbeat_count": heartbeat_count,
+            }
         await _compensate_uncommitted_objects()
         err_code = exc.error_code if isinstance(exc, PermanentIngestError) else f"HTTP_{exc.status_code}"
         err_detail = exc.detail if isinstance(exc, (PermanentIngestError, CustomException)) else str(exc)
