@@ -4,6 +4,7 @@
 # @File    : opensearch_recall.py
 """OpenSearch 3.x 在线多路召回（BM25、向量/语义兜底、精确锚点、统一混合召回）与零冷存储 _source 水化。"""
 
+import math
 from collections.abc import Sequence
 from typing import Any
 
@@ -16,6 +17,16 @@ from app.integrations.opensearch import (
 )
 from app.pipelines.contracts import ChunkRecord, QueryPlan, RecallHit
 from app.retrieval.index_backend import compute_sparse_vector
+
+
+def _l2_normalize_vector(vector: Sequence[float]) -> list[float]:
+    """对在线查询向量做 L2 单位归一化，保证 FAISS innerproduct 得分与余弦相似度一致。"""
+    values = [float(val) for val in vector]
+    norm = math.sqrt(sum(v * v for v in values))
+    if norm <= 1e-12:
+        return values
+    return [v / norm for v in values]
+
 
 _MULTI_MATCH_FIELDS: list[str] = [
     "doc_title^3.0",
@@ -437,6 +448,12 @@ async def search_opensearch_dense(
         generation=generation,
     )
     if effective_vector:
+        knn_clause: dict[str, Any] = {
+            "vector": _l2_normalize_vector(effective_vector),
+            "k": limit,
+        }
+        if filters:
+            knn_clause["filter"] = {"bool": {"filter": filters}}
         body: dict[str, Any] = {
             "size": limit,
             "query": {
@@ -445,10 +462,7 @@ async def search_opensearch_dense(
                     "must": [
                         {
                             "knn": {
-                                DENSE_VECTOR_FIELD: {
-                                    "vector": list(effective_vector),
-                                    "k": limit,
-                                },
+                                DENSE_VECTOR_FIELD: knn_clause,
                             },
                         },
                     ],
@@ -820,15 +834,25 @@ async def search_opensearch_hybrid(
             },
         )
 
+    base_filters = _build_base_filters(
+        tenant_id,
+        kb_id,
+        tag_filters,
+        allowed_build_uids=allowed_set,
+        generation=generation,
+    )
     if effective_vector:
+        stat_knn_clause: dict[str, Any] = {
+            "vector": _l2_normalize_vector(effective_vector),
+            "k": limit,
+            "boost": 2.0,
+        }
+        if base_filters:
+            stat_knn_clause["filter"] = {"bool": {"filter": base_filters}}
         should_clauses.append(
             {
                 "knn": {
-                    DENSE_VECTOR_FIELD: {
-                        "vector": list(effective_vector),
-                        "k": limit,
-                        "boost": 2.0,
-                    },
+                    DENSE_VECTOR_FIELD: stat_knn_clause,
                 },
             },
         )
@@ -840,13 +864,7 @@ async def search_opensearch_hybrid(
         "size": limit,
         "query": {
             "bool": {
-                "filter": _build_base_filters(
-                    tenant_id,
-                    kb_id,
-                    tag_filters,
-                    allowed_build_uids=allowed_set,
-                    generation=generation,
-                ),
+                "filter": base_filters,
                 "should": should_clauses,
                 "minimum_should_match": 1,
             },

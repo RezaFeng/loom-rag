@@ -104,6 +104,11 @@ def _matches_tag_filters(chunk_facets: list[str], tag_filters: list[str]) -> boo
     return True
 
 
+_IN_CLAUSE_BATCH_SIZE = 5000
+_MAX_OPENSEARCH_BUILD_FILTER = 2000
+_MAX_FALLBACK_DOC_CHUNKS = 2000
+
+
 async def _load_active_build_pointer_map(
     db: AsyncSession,
     *,
@@ -112,23 +117,115 @@ async def _load_active_build_pointer_map(
     doc_uids: set[str] | None = None,
     active_generation: int | None = None,
 ) -> dict[str, str]:
-    """从权威 kb_active_pointers 表读取文档指定生效代际的 build_uid 映射（纯只读）。"""
+    """从权威 kb_active_pointers 表读取文档指定生效代际的 build_uid 映射（纯只读，分批防超参）。"""
+    pointer_map: dict[str, str] = {}
+    if doc_uids is not None:
+        ordered_uids = sorted(doc_uids)
+        if not ordered_uids:
+            return {}
+        for start in range(0, len(ordered_uids), _IN_CLAUSE_BATCH_SIZE):
+            batch_uids = ordered_uids[start : start + _IN_CLAUSE_BATCH_SIZE]
+            stmt = select(KbActivePointer.doc_uid, KbActivePointer.active_build_uid).where(
+                KbActivePointer.tenant_id == tenant_id,
+                KbActivePointer.kb_id == kb_id,
+                KbActivePointer.doc_uid.in_(batch_uids),
+            )
+            if active_generation is not None:
+                stmt = stmt.where(KbActivePointer.generation == int(active_generation))
+            stmt = stmt.order_by(KbActivePointer.generation.desc(), KbActivePointer.id.desc())
+            for row_doc_uid, row_build_uid in (await db.execute(stmt)).all():
+                if row_doc_uid not in pointer_map and row_build_uid:
+                    pointer_map[str(row_doc_uid)] = str(row_build_uid)
+        return pointer_map
+
     stmt = select(KbActivePointer.doc_uid, KbActivePointer.active_build_uid).where(
         KbActivePointer.tenant_id == tenant_id,
         KbActivePointer.kb_id == kb_id,
     )
     if active_generation is not None:
         stmt = stmt.where(KbActivePointer.generation == int(active_generation))
-    if doc_uids is not None:
-        if not doc_uids:
-            return {}
-        stmt = stmt.where(KbActivePointer.doc_uid.in_(doc_uids))
     stmt = stmt.order_by(KbActivePointer.generation.desc(), KbActivePointer.id.desc())
-    pointer_map: dict[str, str] = {}
     for row_doc_uid, row_build_uid in (await db.execute(stmt)).all():
         if row_doc_uid not in pointer_map and row_build_uid:
             pointer_map[str(row_doc_uid)] = str(row_build_uid)
     return pointer_map
+
+
+async def _load_bounded_allowed_build_uids(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    active_generation: int,
+    include_abolished: bool,
+    today: date,
+    max_builds: int = _MAX_OPENSEARCH_BUILD_FILTER,
+) -> tuple[str, ...] | None:
+    """在 OpenSearch 在线路径下有界拉取生效 build_uid 白名单；超大规模知识库返回 None 交由代际过滤与 PG 门控兜底。"""
+    allowed_statuses = [DocumentLifecycleStatus.ACTIVE.value]
+    if include_abolished:
+        allowed_statuses.extend(
+            [
+                DocumentLifecycleStatus.ABOLISHED.value,
+                DocumentLifecycleStatus.SUPERSEDED_CASCADE.value,
+            ],
+        )
+
+    doc_stmt = (
+        select(
+            KbDocument.doc_uid,
+            KbDocument.active_version,
+            KbDocument.active_build_uid,
+        )
+        .where(
+            KbDocument.tenant_id == tenant_id,
+            KbDocument.kb_id == kb_id,
+            KbDocument.lifecycle_status.in_(allowed_statuses),
+        )
+        .limit(max_builds + 1)
+    )
+    if not include_abolished:
+        doc_stmt = doc_stmt.where(
+            or_(KbDocument.effective_date.is_(None), KbDocument.effective_date <= today),
+        )
+
+    doc_rows = (await db.execute(doc_stmt)).all()
+    if len(doc_rows) > max_builds:
+        return None
+    if not doc_rows:
+        return ()
+
+    doc_uid_set = {str(row.doc_uid) for row in doc_rows}
+    ptr_rows = (
+        await db.execute(
+            select(
+                KbActivePointer.doc_uid,
+                KbActivePointer.generation,
+                KbActivePointer.active_build_uid,
+                KbActivePointer.active_doc_version,
+            ).where(
+                KbActivePointer.tenant_id == tenant_id,
+                KbActivePointer.kb_id == kb_id,
+                KbActivePointer.doc_uid.in_(sorted(doc_uid_set)),
+            ),
+        )
+    ).all()
+    docs_with_any_ptr: set[str] = set()
+    ptr_for_gen: dict[str, str] = {}
+    for ptr in ptr_rows:
+        p_uid = str(ptr.doc_uid)
+        docs_with_any_ptr.add(p_uid)
+        if int(ptr.generation) == active_generation and ptr.active_build_uid and int(ptr.active_doc_version or 0) > 0:
+            ptr_for_gen[p_uid] = str(ptr.active_build_uid)
+
+    allowed: set[str] = set()
+    for row in doc_rows:
+        d_uid = str(row.doc_uid)
+        if d_uid in ptr_for_gen:
+            allowed.add(ptr_for_gen[d_uid])
+        elif d_uid not in docs_with_any_ptr and active_generation == 1 and row.active_build_uid and int(row.active_version or 0) > 0:
+            allowed.add(str(row.active_build_uid))
+    return tuple(sorted(allowed))
 
 
 def _is_doc_visible(
@@ -265,21 +362,25 @@ async def _ensure_active_builds_hydrated(
         return 0
 
     missing_build_uids = [build_uid for _, build_uid in missing_pairs]
-    chunk_rows = list(
-        (
-            await db.execute(
-                select(KbDocChunk)
-                .where(
-                    KbDocChunk.tenant_id == tenant_id,
-                    KbDocChunk.kb_id == kb_id,
-                    KbDocChunk.build_uid.in_(missing_build_uids),
+    chunk_rows: list[KbDocChunk] = []
+    for start in range(0, len(missing_build_uids), _IN_CLAUSE_BATCH_SIZE):
+        batch_builds = missing_build_uids[start : start + _IN_CLAUSE_BATCH_SIZE]
+        batch_rows = (
+            (
+                await db.execute(
+                    select(KbDocChunk)
+                    .where(
+                        KbDocChunk.tenant_id == tenant_id,
+                        KbDocChunk.kb_id == kb_id,
+                        KbDocChunk.build_uid.in_(batch_builds),
+                    )
+                    .order_by(KbDocChunk.doc_uid.asc(), KbDocChunk.chunk_index.asc()),
                 )
-                .order_by(KbDocChunk.doc_uid.asc(), KbDocChunk.chunk_index.asc()),
             )
+            .scalars()
+            .all()
         )
-        .scalars()
-        .all(),
-    )
+        chunk_rows.extend(batch_rows)
 
     grouped: dict[tuple[str, str], list[KbDocChunk]] = {}
     for row in chunk_rows:
@@ -360,8 +461,9 @@ async def _load_doc_chunks_with_db_fallback(
     doc_uid: str,
     build_uid: str,
     index_store: HybridChunkIndexStore,
+    max_chunks: int = _MAX_FALLBACK_DOC_CHUNKS,
 ) -> list[ChunkRecord]:
-    """优先从内存索引读取文档生效切块，缺失时从 kb_doc_chunks 按构建主键回补读取。"""
+    """优先从内存索引读取文档生效切块，缺失时从 kb_doc_chunks 按构建主键有界回补读取。"""
     doc_chunks = index_store.list_doc_chunks(
         tenant_id,
         kb_id,
@@ -369,24 +471,21 @@ async def _load_doc_chunks_with_db_fallback(
         build_uid=build_uid,
     )
     if doc_chunks:
-        return doc_chunks
+        return doc_chunks[:max_chunks] if max_chunks > 0 else doc_chunks
 
-    chunk_rows = list(
-        (
-            await db.execute(
-                select(KbDocChunk)
-                .where(
-                    KbDocChunk.tenant_id == tenant_id,
-                    KbDocChunk.kb_id == kb_id,
-                    KbDocChunk.doc_uid == doc_uid,
-                    KbDocChunk.build_uid == build_uid,
-                )
-                .order_by(KbDocChunk.chunk_index.asc()),
-            )
+    stmt = (
+        select(KbDocChunk)
+        .where(
+            KbDocChunk.tenant_id == tenant_id,
+            KbDocChunk.kb_id == kb_id,
+            KbDocChunk.doc_uid == doc_uid,
+            KbDocChunk.build_uid == build_uid,
         )
-        .scalars()
-        .all(),
+        .order_by(KbDocChunk.chunk_index.asc())
     )
+    if max_chunks > 0:
+        stmt = stmt.limit(max_chunks)
+    chunk_rows = list((await db.execute(stmt)).scalars().all())
     return [chunk_record_from_orm(row) for row in chunk_rows]
 
 
@@ -1035,34 +1134,43 @@ async def execute_retrieval(
         active_generation = int(binding_row.active_generation) if binding_row is not None and int(binding_row.active_generation) >= 1 else 1
         release_code = binding_row.active_release_code if binding_row is not None else DEFAULT_RELEASE_CODE
 
-        visible_docs = await _query_visible_documents(
-            db,
-            tenant_id=tenant_id,
-            kb_id=kb_id,
-            include_abolished=include_abolished,
-            today=today,
-        )
-        visible_pointer_map = await _load_active_build_pointer_map(
-            db,
-            tenant_id=tenant_id,
-            kb_id=kb_id,
-            doc_uids={doc.doc_uid for doc in visible_docs},
-            active_generation=active_generation,
-        )
-        allowed_build_uids: tuple[str, ...] = tuple(
-            sorted(
-                {
-                    eff_build
-                    for doc in visible_docs
-                    if (eff_build := (visible_pointer_map.get(doc.doc_uid) or (doc.active_build_uid if active_generation == 1 else None)))
-                },
-            ),
-        )
-
         explicit_embedding_model = str(getattr(cfg, "MODEL_EMBEDDING_NAME", "") or "").strip()
         storage_client = RustFSClient.from_settings(cfg) if explicit_embedding_model else None
 
-        if gateway is None:
+        allowed_build_uids: tuple[str, ...] | None
+        if gateway is not None:
+            allowed_build_uids = await _load_bounded_allowed_build_uids(
+                db,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                active_generation=active_generation,
+                include_abolished=include_abolished,
+                today=today,
+            )
+        else:
+            visible_docs = await _query_visible_documents(
+                db,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                include_abolished=include_abolished,
+                today=today,
+            )
+            visible_pointer_map = await _load_active_build_pointer_map(
+                db,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                doc_uids={doc.doc_uid for doc in visible_docs},
+                active_generation=active_generation,
+            )
+            allowed_build_uids = tuple(
+                sorted(
+                    {
+                        eff_build
+                        for doc in visible_docs
+                        if (eff_build := (visible_pointer_map.get(doc.doc_uid) or (doc.active_build_uid if active_generation == 1 else None)))
+                    },
+                ),
+            )
             await _ensure_active_builds_hydrated(
                 db,
                 tenant_id=tenant_id,
@@ -1126,15 +1234,19 @@ async def execute_retrieval(
             hits: list[RecallHit],
         ) -> tuple[list[RecallHit], dict[str, DocVisibilitySnapshot]]:
             async with db_lock:
-                verified_hits, verified_snapshots = await _apply_pg_visibility_gate(
-                    db,
-                    tenant_id=tenant_id,
-                    kb_id=kb_id,
-                    hits=hits,
-                    include_abolished=include_abolished,
-                    tag_filters=normalized_tag_filters,
-                    today=today,
-                )
+                try:
+                    verified_hits, verified_snapshots = await _apply_pg_visibility_gate(
+                        db,
+                        tenant_id=tenant_id,
+                        kb_id=kb_id,
+                        hits=hits,
+                        include_abolished=include_abolished,
+                        tag_filters=normalized_tag_filters,
+                        today=today,
+                    )
+                finally:
+                    if db.in_transaction():
+                        await db.rollback()
             known_visibility_map.update(verified_snapshots)
             return (verified_hits, verified_snapshots)
 
@@ -1143,15 +1255,19 @@ async def execute_retrieval(
             visibility_map: dict[str, DocVisibilitySnapshot],
         ) -> list[RecallHit]:
             async with db_lock:
-                pinned_hits = await _collect_amends_pins(
-                    db,
-                    tenant_id=tenant_id,
-                    kb_id=kb_id,
-                    verified_hits=verified_hits,
-                    visibility_map=visibility_map,
-                    index_store=index_store,
-                    today=today,
-                )
+                try:
+                    pinned_hits = await _collect_amends_pins(
+                        db,
+                        tenant_id=tenant_id,
+                        kb_id=kb_id,
+                        verified_hits=verified_hits,
+                        visibility_map=visibility_map,
+                        index_store=index_store,
+                        today=today,
+                    )
+                finally:
+                    if db.in_transaction():
+                        await db.rollback()
             known_visibility_map.update(visibility_map)
             return pinned_hits
 
@@ -1163,18 +1279,22 @@ async def execute_retrieval(
             expand_parent: bool,
         ) -> list[RecallHit]:
             async with db_lock:
-                extra_hits = await _collect_hierarchy_and_ref_walk(
-                    db,
-                    tenant_id=tenant_id,
-                    kb_id=kb_id,
-                    hits=hits,
-                    visibility_map=visibility_map,
-                    index_store=index_store,
-                    max_hops=max_hops,
-                    max_extra=max_extra,
-                    expand_parent=expand_parent,
-                    today=today,
-                )
+                try:
+                    extra_hits = await _collect_hierarchy_and_ref_walk(
+                        db,
+                        tenant_id=tenant_id,
+                        kb_id=kb_id,
+                        hits=hits,
+                        visibility_map=visibility_map,
+                        index_store=index_store,
+                        max_hops=max_hops,
+                        max_extra=max_extra,
+                        expand_parent=expand_parent,
+                        today=today,
+                    )
+                finally:
+                    if db.in_transaction():
+                        await db.rollback()
             known_visibility_map.update(visibility_map)
             return extra_hits
 
@@ -1183,17 +1303,21 @@ async def execute_retrieval(
             async with db_lock:
                 if hydrated_locally:
                     return 0
-                count = await _ensure_active_builds_hydrated(
-                    db,
-                    tenant_id=tenant_id,
-                    kb_id=kb_id,
-                    include_abolished=include_abolished,
-                    index_store=index_store,
-                    visible_docs=visible_docs,
-                    today=today,
-                    storage=storage_client,
-                    embedding_model=explicit_embedding_model,
-                )
+                try:
+                    count = await _ensure_active_builds_hydrated(
+                        db,
+                        tenant_id=tenant_id,
+                        kb_id=kb_id,
+                        include_abolished=include_abolished,
+                        index_store=index_store,
+                        visible_docs=None,
+                        today=today,
+                        storage=storage_client,
+                        embedding_model=explicit_embedding_model,
+                    )
+                finally:
+                    if db.in_transaction():
+                        await db.rollback()
                 hydrated_locally = True
                 return count
 
@@ -1203,16 +1327,20 @@ async def execute_retrieval(
             context: dict[str, Any],
         ) -> list[RecallHit]:
             async with db_lock:
-                return await recall_chunks_by_concepts(
-                    db,
-                    tenant_id=tenant_id,
-                    kb_id=kb_id,
-                    query_plan=query_plan,
-                    expanded_concept_uids=expanded_concept_uids,
-                    index_store=index_store,
-                    allowed_build_uids=allowed_build_uids,
-                    limit=max(int(context.get("top_k", top_k)) * 4, 20),
-                )
+                try:
+                    return await recall_chunks_by_concepts(
+                        db,
+                        tenant_id=tenant_id,
+                        kb_id=kb_id,
+                        query_plan=query_plan,
+                        expanded_concept_uids=expanded_concept_uids,
+                        index_store=index_store,
+                        allowed_build_uids=allowed_build_uids,
+                        limit=max(int(context.get("top_k", top_k)) * 4, 20),
+                    )
+                finally:
+                    if db.in_transaction():
+                        await db.rollback()
 
         applicability_annotated_hits: list[RecallHit] = []
 
@@ -1224,13 +1352,17 @@ async def execute_retrieval(
             applicability_annotated_hits.clear()
             applicability_annotated_hits.extend(hits)
             async with db_lock:
-                return await load_applicability_rules_for_hits(
-                    db,
-                    tenant_id=tenant_id,
-                    kb_id=kb_id,
-                    hits=hits,
-                    include_abolished=include_abolished,
-                )
+                try:
+                    return await load_applicability_rules_for_hits(
+                        db,
+                        tenant_id=tenant_id,
+                        kb_id=kb_id,
+                        hits=hits,
+                        include_abolished=include_abolished,
+                    )
+                finally:
+                    if db.in_transaction():
+                        await db.rollback()
 
         uses_ontology_ops = any(node.op.startswith(("recall.concept@", "evidence.applicability@", "ontology.")) for node in compiled.nodes.values())
         concept_nodes: list[Any] = []
@@ -1263,6 +1395,9 @@ async def execute_retrieval(
                 for doc in visible_docs
             )
         )
+        # 在执行远端向量网关与 OpenSearch 检索前释放前置只读事务，避免连接池长时间 idle in transaction
+        if db.in_transaction():
+            await db.rollback()
         query_dense_vector, embedding_degradation = await _resolve_online_query_dense_vector(
             query=query,
             opensearch_gateway=gateway,

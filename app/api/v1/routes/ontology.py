@@ -11,7 +11,14 @@ from fastapi import APIRouter, Depends, Path, Query
 from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import TenantScope, get_db_session, get_tenant_scope
+from app.api.deps import (
+    TenantScope,
+    get_db_session,
+    get_tenant_scope,
+    require_admin_scope,
+    require_write_scope,
+)
+from app.core.custom_exception import CustomException
 from app.core.response import api_response
 from app.schemas.common import ApiResponseOut
 from app.schemas.ontology import (
@@ -89,7 +96,7 @@ router = APIRouter(
 )
 async def create_ontology_concept(
     payload: ConceptCreateIn,
-    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    scope: Annotated[TenantScope, Depends(require_write_scope)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> JSONResponse:
     """在当前租户与知识库内创建受控本体概念并校验父概念归属与 DAG 无环性。"""
@@ -116,7 +123,7 @@ async def create_ontology_concept(
 async def update_ontology_concept(
     concept_uid: Annotated[str, Path(min_length=1, max_length=36, description="待更新受控概念唯一标识")],
     payload: ConceptUpdateIn,
-    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    scope: Annotated[TenantScope, Depends(require_write_scope)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> JSONResponse:
     """更新受控本体概念并在调整父概念时强制执行无环校验。"""
@@ -168,7 +175,7 @@ async def get_ontology_concepts(
 )
 async def create_ontology_entity(
     payload: EntityCreateIn,
-    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    scope: Annotated[TenantScope, Depends(require_write_scope)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> JSONResponse:
     """在当前租户与知识库内创建资产实体并持久化规范化别称列表。"""
@@ -222,7 +229,7 @@ async def get_ontology_entities(
 )
 async def create_ontology_assertion(
     payload: AssertionCreateIn,
-    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    scope: Annotated[TenantScope, Depends(require_write_scope)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> JSONResponse:
     """校验实体、概念、来源文档与属性约束后创建双时态条件适用性断言。"""
@@ -297,7 +304,7 @@ async def get_ontology_assertions(
 async def review_ontology_assertion(
     assertion_uid: Annotated[str, Path(min_length=1, max_length=36, description="待审核断言唯一标识")],
     payload: AssertionReviewIn,
-    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    scope: Annotated[TenantScope, Depends(require_admin_scope)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> JSONResponse:
     """将 CANDIDATE 断言流转为 APPROVED 或 REJECTED，批准时原子闭合旧版 APPROVED 断言。"""
@@ -367,7 +374,7 @@ async def get_document_ontology_impact(
 )
 async def extract_ontology_rules(
     payload: OntologyExtractIn,
-    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    scope: Annotated[TenantScope, Depends(require_write_scope)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> JSONResponse:
     """扫描当前知识库生效文档切块中的规范性条款并批量入队待审核本体断言。"""
@@ -383,7 +390,7 @@ async def extract_ontology_rules(
 @router.post("/modules", summary="创建或更新可执行本体业务模块及只读继承配置")
 async def post_ontology_module(
     payload: OntologyModuleUpsertIn,
-    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    scope: Annotated[TenantScope, Depends(require_write_scope)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> JSONResponse:
     """在当前知识库作用域内登记或更新本体业务模块及公共基础库只读继承清单。"""
@@ -413,7 +420,7 @@ async def get_ontology_modules(
 @router.post("/links", summary="登记强类型业务关联边与合法跨表连接键")
 async def post_ontology_link(
     payload: OntologyLinkUpsertIn,
-    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    scope: Annotated[TenantScope, Depends(require_write_scope)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> JSONResponse:
     """登记强类型业务关联边及允许的跨表连接键（用于 kb_query_table 口径与连接校验）。"""
@@ -451,10 +458,16 @@ async def get_ontology_links(
 @router.post("/processes", summary="创建或更新可执行业务流程定义")
 async def post_ontology_process(
     payload: OntologyProcessUpsertIn,
-    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    scope: Annotated[TenantScope, Depends(require_write_scope)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> JSONResponse:
-    """创建或更新支持多部门并行会签与跨文档子流程挂接的可执行业务流程。"""
+    """创建或更新支持多部门并行会签与跨文档子流程挂接的可执行业务流程（仅管理员/运维可确认发布 ENFORCED）。"""
+    if (payload.admin_confirmed or payload.review_status == "ENFORCED") and not scope.is_admin:
+        raise CustomException(
+            status_code=403,
+            detail="仅管理员或运维角色（admin/operator）可确认或发布 ENFORCED 可执行流程",
+            custom_code=40302,
+        )
     result = await upsert_ontology_process(
         db,
         tenant_id=scope.tenant_id,
@@ -472,7 +485,7 @@ async def post_ontology_process(
         source_clause_fingerprint=payload.source_clause_fingerprint,
         evidence_refs=payload.evidence_refs,
         review_status=payload.review_status,
-        admin_confirmed=payload.admin_confirmed,
+        admin_confirmed=bool(payload.admin_confirmed and scope.is_admin),
     )
     return api_response(http_code=201, code=201, data=result)
 
@@ -497,10 +510,16 @@ async def get_ontology_processes(
 @router.post("/rules", summary="创建可执行 AST 本体规则")
 async def post_executable_rule(
     payload: ExecutableRuleCreateIn,
-    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    scope: Annotated[TenantScope, Depends(require_write_scope)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> JSONResponse:
-    """校验安全 AST 白名单并创建可执行本体规则（未审核禁止直接 ENFORCED 生效）。"""
+    """校验安全 AST 白名单并创建可执行本体规则（未审核或非管理员禁止直接 ENFORCED 生效）。"""
+    if (payload.admin_confirmed or payload.review_status == "ENFORCED") and not scope.is_admin:
+        raise CustomException(
+            status_code=403,
+            detail="仅管理员或运维角色（admin/operator）可确认或发布 ENFORCED 可执行规则",
+            custom_code=40302,
+        )
     result = await create_executable_rule(
         db,
         tenant_id=scope.tenant_id,
@@ -528,7 +547,7 @@ async def post_executable_rule(
         source_clause_fingerprint=payload.source_clause_fingerprint,
         source_clause_text=payload.source_clause_text,
         review_status=payload.review_status,
-        admin_confirmed=payload.admin_confirmed,
+        admin_confirmed=bool(payload.admin_confirmed and scope.is_admin),
     )
     return api_response(http_code=201, code=201, data=result)
 
@@ -579,7 +598,7 @@ async def post_ontology_verify(
 @router.post("/bootstrap", summary="触发文档 P2 ADVISORY 本体冷启动与质量门禁校验")
 async def post_ontology_bootstrap(
     payload: OntologyBootstrapIn,
-    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    scope: Annotated[TenantScope, Depends(require_write_scope)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> JSONResponse:
     """对已发布文档执行结构预筛与 OntologyQualityGate，自动生成 ADVISORY 初版本体。"""
@@ -616,7 +635,7 @@ async def get_ontology_audits(
 async def post_ontology_audit_dispute(
     audit_id: Annotated[str, Path(min_length=1, max_length=36)],
     payload: AuditDisputeIn,
-    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    scope: Annotated[TenantScope, Depends(require_write_scope)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> JSONResponse:
     """记录审计异议单进入控制台待纠偏队列，绝不直接修改线上本体规则。"""
@@ -636,7 +655,7 @@ async def post_ontology_audit_dispute(
 async def post_ontology_patch_preview(
     audit_id: Annotated[str, Path(min_length=1, max_length=36)],
     payload: AuditPatchPreviewIn,
-    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    scope: Annotated[TenantScope, Depends(require_admin_scope)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> JSONResponse:
     """纯代码沙箱试跑补丁与历史 Golden 回归用例，返回回归报告。"""
@@ -656,10 +675,10 @@ async def post_ontology_patch_preview(
 async def post_ontology_patch_publish(
     audit_id: Annotated[str, Path(min_length=1, max_length=36)],
     payload: AuditPatchPublishIn,
-    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    scope: Annotated[TenantScope, Depends(require_admin_scope)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> JSONResponse:
-    """校验 100% 历史 Golden 回归通过并由管理员确认后，原子发布 ENFORCED 补丁并生成快照。"""
+    """校验 100% 历史 Golden 回归通过并由管理员确认后，原子发布 ENFORCED 补丁并生成快照（以服务端鉴权主体为准）。"""
     result = await publish_ontology_patch(
         db,
         tenant_id=scope.tenant_id,
@@ -668,8 +687,8 @@ async def post_ontology_patch_publish(
         patch_ops=payload.patch_ops,
         expected_verdict=payload.expected_verdict,
         expected_missing_slots=payload.expected_missing_slots,
-        admin_confirmed=payload.admin_confirmed,
-        actor_id=payload.actor_id,
+        admin_confirmed=bool(payload.admin_confirmed and scope.is_admin),
+        actor_id=scope.principal_id,
     )
     return api_response(data=result)
 
@@ -677,10 +696,10 @@ async def post_ontology_patch_publish(
 @router.post("/snapshots/{snapshot_id}/rollback", summary="一键回滚本体快照并同步恢复 Golden 回归基线")
 async def post_ontology_snapshot_rollback(
     snapshot_id: Annotated[str, Path(min_length=1, max_length=36)],
-    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    scope: Annotated[TenantScope, Depends(require_admin_scope)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> JSONResponse:
-    """原子回滚至发布前本体快照与对应 Golden 回归基线。"""
+    """原子回滚至发布前本体快照与对应 Golden 回归基线（需管理员或运维角色）。"""
     result = await rollback_ontology_snapshot(
         db,
         tenant_id=scope.tenant_id,
@@ -709,7 +728,7 @@ async def get_ontology_golden_cases(
 @router.post("/golden-cases", summary="登记 Golden 回归测试用例")
 async def post_ontology_golden_case(
     payload: GoldenCaseCreateIn,
-    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    scope: Annotated[TenantScope, Depends(require_write_scope)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> JSONResponse:
     """登记新的永久 Golden 回归测试用例用于后续补丁发布防退化门禁。"""

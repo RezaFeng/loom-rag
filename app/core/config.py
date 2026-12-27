@@ -105,7 +105,7 @@ class BaseConfig(BaseSettings):
     APP_NAME: str = "loom-rag"
     ENV: str = Environment.DEVELOPMENT.value
     SECRET_KEY: str = ""
-    DEBUG: bool = True
+    DEBUG: bool = False
     RUN_HOST: str = "127.0.0.1"
     RUN_PORT: int = 8080
 

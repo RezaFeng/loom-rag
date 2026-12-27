@@ -1225,35 +1225,60 @@ def test_finding_7_auth_enforcement_service_token_and_gateway_hmac_on_v1_routes(
 
     with TestClient(hmac_app) as client:
         now_ts = int(time.time())
-        valid_sig = compute_gateway_hmac_signature(
+        doc_sig = compute_gateway_hmac_signature(
             secret=hmac_secret,
             timestamp=now_ts,
             tenant_id="tenant-hmac",
             kb_id="kb-hmac",
             authorized_kb_ids=["kb-hmac"],
             allow_historical=False,
+            principal_id="gw-writer",
+            role="read_write",
+            method="POST",
+            path="/v1/documents",
         )
-        hmac_headers = {
+        ret_sig = compute_gateway_hmac_signature(
+            secret=hmac_secret,
+            timestamp=now_ts,
+            tenant_id="tenant-hmac",
+            kb_id="kb-hmac",
+            authorized_kb_ids=["kb-hmac"],
+            allow_historical=False,
+            principal_id="gw-writer",
+            role="read_write",
+            method="POST",
+            path="/v1/retrieve",
+        )
+        base_hmac_headers = {
             "X-Tenant-ID": "tenant-hmac",
             "X-KB-ID": "kb-hmac",
             "X-Authorized-KB-IDs": "kb-hmac",
+            "X-Principal-ID": "gw-writer",
+            "X-Principal-Role": "read_write",
             "X-Gateway-Timestamp": str(now_ts),
-            "X-Gateway-Signature": valid_sig,
         }
+        doc_hmac_headers = {**base_hmac_headers, "X-Gateway-Signature": doc_sig}
+        ret_hmac_headers = {**base_hmac_headers, "X-Gateway-Signature": ret_sig}
 
-        # 伪造签名 -> 401
+        # 伪造签名或跨路径重放签名 -> 401
         bad_sig_resp = client.post(
             "/v1/retrieve",
-            headers={**hmac_headers, "X-Gateway-Signature": "0" * 64},
+            headers={**ret_hmac_headers, "X-Gateway-Signature": "0" * 64},
             json={"query": "HMAC_VERIFIED_TOKEN_404"},
         )
         assert bad_sig_resp.status_code == 401
         assert bad_sig_resp.json()["code"] == 40101
+        replay_resp = client.post(
+            "/v1/documents",
+            headers=ret_hmac_headers,
+            json={"title": "replay.md", "mime_type": "text/markdown", "content": "replay"},
+        )
+        assert replay_resp.status_code == 401
 
         # 合法 HMAC 签名写入与检索 -> 200
         hmac_doc_resp = client.post(
             "/v1/documents?wait_timeout_ms=10000",
-            headers=hmac_headers,
+            headers=doc_hmac_headers,
             json={
                 "title": "hmac-secured.md",
                 "mime_type": "text/markdown",
@@ -1265,7 +1290,7 @@ def test_finding_7_auth_enforcement_service_token_and_gateway_hmac_on_v1_routes(
 
         hmac_ret_resp = client.post(
             "/v1/retrieve",
-            headers=hmac_headers,
+            headers=ret_hmac_headers,
             json={"query": "HMAC_VERIFIED_TOKEN_404"},
         )
         assert hmac_ret_resp.status_code == 200

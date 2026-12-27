@@ -560,8 +560,12 @@ def evaluate_process_verification(
             continue
 
         if status == "UNKNOWN":
-            for slot in rule_missing:
-                _add_missing(slot)
+            if rule_missing:
+                for slot in rule_missing:
+                    _add_missing(slot)
+            else:
+                # fail-closed: ENFORCED 规则在不缺槽位的情况下返回 UNKNOWN（如除零、类型异常等求值错误）必须阻断，禁止静默放行 VERIFIED
+                hard_blocked = True
         elif status == "VIOLATED":
             if rule.verdict_on_violation == OntologyVerifyVerdict.REQUIRES_APPROVAL.value:
                 needs_approval = True

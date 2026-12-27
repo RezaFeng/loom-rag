@@ -35,11 +35,7 @@ from app.core.enums import (
 from app.core.transitions import Clock, default_clock, normalize_clock_time
 from app.documents.decoders import DocumentFormat, detect_document_format
 from app.documents.docpack import build_indexed_zip64_docpack
-from app.documents.table_store import (
-    DEFAULT_MIN_STRUCTURED_TABLE_ROWS,
-    extract_structured_tables,
-    serialize_columnar_table,
-)
+from app.documents.table_store import DEFAULT_MIN_STRUCTURED_TABLE_ROWS
 from app.documents.tagging import tag_document_with_llm_skeleton
 from app.documents.window_runner import (
     RunCancelledError,
@@ -75,6 +71,7 @@ from app.services.ingestion.transitions import (
 )
 from app.services.publication.indexer import IndexLeaseFencedError, index_and_verify_build
 from app.services.publication.mutations import stage_build_artifacts_in_tx
+from app.services.publication.tables import extract_and_upload_structured_tables
 from app.services.publication.transitions import (
     IndexVerificationProof,
     publish_verified_build,
@@ -83,7 +80,6 @@ from app.services.publication.transitions import (
 from app.services.releases.service import ensure_default_binding
 from app.services.vocabulary.concepts import link_chunks_to_ontology
 from app.services.vocabulary.tags import upsert_canonical_tags
-from app.utils.uuid_tools import deterministic_uuid5
 
 MAX_WINDOW_PAGES_HARD_LIMIT = 32
 DEFAULT_LEASE_TTL_SECONDS = 60
@@ -183,18 +179,19 @@ def _canonical_json_sha256(payload: dict[str, Any]) -> str:
 
 @dataclass
 class BuildCheckpointStore:
-    """按 build_uid 隔离、带指纹绑定与完整性校验的窗口检查点读写器。"""
+    """按 build_uid 隔离、带指纹绑定、完整性校验与滑动窗口剪枝的窗口检查点读写器。"""
 
     storage: RustFSClient
     binding: CheckpointBinding
     is_fenced: Callable[[], bool]
+    max_retained_snapshots: int = 2
     saved_keys: set[str] = field(default_factory=set)
     reused_window_indices: list[int] = field(default_factory=list)
     corrupted_window_indices: list[int] = field(default_factory=list)
     recomputed_from_window: int | None = None
 
     async def save_window_checkpoint(self, window_idx: int, state_payload: dict[str, Any]) -> str:
-        """在未失栏前提下持久化带 SHA-256 校验与绑定指纹的窗口检查点。"""
+        """在未失栏前提下持久化带 SHA-256 校验与绑定指纹的窗口检查点，并裁剪超出保留窗口数的旧快照。"""
         if self.is_fenced():
             raise WorkerFencedError("save_window_checkpoint_fenced")
         cp_key = build_isolated_checkpoint_key(self.binding.build_uid, window_idx)
@@ -213,22 +210,51 @@ class BuildCheckpointStore:
             content_type="application/json",
         )
         self.saved_keys.add(cp_key)
+        retain = max(2, int(self.max_retained_snapshots))
+        prune_idx = int(window_idx) - retain
+        if prune_idx >= 0:
+            obsolete_key = build_isolated_checkpoint_key(self.binding.build_uid, prune_idx)
+            with contextlib.suppress(Exception):
+                await self.storage.delete_object(self.storage.bucket_docpack, obsolete_key)
+            self.saved_keys.discard(obsolete_key)
         return cp_key
 
+    async def _discover_window_indices(self) -> list[int]:
+        """枚举当前 build_uid 目录下已落盘的窗口索引（按升序排列）。"""
+        prefix = f"checkpoints/{self.binding.build_uid.strip()}/"
+        indices: list[int] = []
+        try:
+            listed = await self.storage.list_objects(self.storage.bucket_docpack, prefix=prefix)
+        except Exception:  # noqa: BLE001
+            listed = []
+        for item in listed:
+            key = str(item.get("key") or "")
+            if not key.startswith(prefix) or not key.endswith(".json"):
+                continue
+            stem = key[len(prefix) : -len(".json")]
+            if stem.startswith("window_") and stem[len("window_") :].isdigit():
+                indices.append(int(stem[len("window_") :]))
+        if indices:
+            return sorted(set(indices))
+
+        fallback_idx = 0
+        while await self.storage.exists(self.storage.bucket_docpack, build_isolated_checkpoint_key(self.binding.build_uid, fallback_idx)):
+            indices.append(fallback_idx)
+            fallback_idx += 1
+        return indices
+
     async def load_latest_valid_checkpoint(self) -> dict[str, Any] | None:
-        """按窗口顺序校验检查点绑定与摘要完整性；遇损坏或失配立即截断并从最早受影响窗口重算。"""
+        """按现存窗口顺序校验检查点绑定与摘要完整性；遇损坏或失配立即截断并从最早受影响窗口重算。"""
         self.reused_window_indices.clear()
         self.corrupted_window_indices.clear()
         self.recomputed_from_window = None
 
         last_valid_state: dict[str, Any] | None = None
         expected_binding = self.binding.to_dict()
-        window_idx = 0
+        window_indices = await self._discover_window_indices()
 
-        while True:
+        for window_idx in window_indices:
             cp_key = build_isolated_checkpoint_key(self.binding.build_uid, window_idx)
-            if not await self.storage.exists(self.storage.bucket_docpack, cp_key):
-                break
             try:
                 raw_bytes = await self.storage.get_object(self.storage.bucket_docpack, cp_key)
                 envelope = json.loads(raw_bytes.decode("utf-8"))
@@ -263,9 +289,15 @@ class BuildCheckpointStore:
 
             self.reused_window_indices.append(window_idx)
             last_valid_state = state
-            window_idx += 1
 
         return last_valid_state
+
+    async def cleanup_all(self) -> None:
+        """构建成功发布后主动清理本次构建遗留的临时窗口检查点对象。"""
+        for cp_key in list(self.saved_keys):
+            with contextlib.suppress(Exception):
+                await self.storage.delete_object(self.storage.bucket_docpack, cp_key)
+        self.saved_keys.clear()
 
     def metrics(self) -> dict[str, Any]:
         """返回本次执行的检查点复用与重算诊断指标。"""
@@ -538,12 +570,18 @@ async def run_ingest_worker_job(
     storage = storage_client if storage_client is not None else RustFSClient.from_settings(cfg)
     index_store = store or chunk_index_store
     owned_gateway: ModelGatewayClient | None = None
+    if model_gateway is None and cfg.MODEL_GATEWAY_BASE_URL:
+        owned_gateway = ModelGatewayClient.from_settings(cfg, qos_governor=qos_governor)
+    effective_gateway = model_gateway or owned_gateway
     if vision_registry is not None:
         active_vision = vision_registry
     else:
-        if cfg.KB_VISION_PROVIDERS and cfg.MODEL_GATEWAY_BASE_URL:
-            owned_gateway = model_gateway or ModelGatewayClient.from_settings(cfg)
-        active_vision = VisionProviderRegistry.from_settings(cfg, gateway=owned_gateway, storage=storage)
+        active_vision = VisionProviderRegistry.from_settings(
+            cfg,
+            gateway=effective_gateway,
+            storage=storage,
+            qos_governor=qos_governor,
+        )
 
     progress_state = _ProgressState(stage="loading_source", progress_pct=15)
     fenced_event = asyncio.Event()
@@ -1013,32 +1051,18 @@ async def run_ingest_worker_job(
         )
         written_docpack_key = docpack_object_key
 
-        # 导出达标结构化大表到按 build_uid 隔离的 Parquet 路径（事务外写入 RustFS）。
-        extracted_tables = extract_structured_tables(dom, chunks=chunks, min_rows=min_table_rows)
-        table_payloads: list[dict[str, Any]] = []
-        parquet_keys: list[str] = []
-        for tbl in extracted_tables:
-            table_uid = deterministic_uuid5("table", tenant_id, kb_id, doc_uid, build_uid, tbl.node_id, tbl.table_index)
-            parquet_key = RustFSClient.build_parquet_key(tenant_id, kb_id, build_uid, table_uid)
-            parquet_blob = await asyncio.to_thread(serialize_columnar_table, tbl.to_columnar_payload(table_uid=table_uid))
-            await storage.put_object(
-                storage.bucket_parquet,
-                parquet_key,
-                parquet_blob,
-                content_type="application/vnd.apache.parquet",
-            )
-            written_parquet_keys.append(parquet_key)
-            parquet_keys.append(parquet_key)
-            table_payloads.append(
-                {
-                    "table_uid": table_uid,
-                    "table_title": tbl.table_title,
-                    "kv_context_json": tbl.kv_context,
-                    "schema_json": tbl.schema_json,
-                    "row_count": tbl.row_count,
-                    "parquet_object_key": parquet_key,
-                },
-            )
+        # 导出达标结构化大表到按 build_uid 隔离的 Parquet 路径（复用 publication.tables 单一入口，事务外写入 RustFS）。
+        table_payloads, parquet_keys = await extract_and_upload_structured_tables(
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            doc_uid=doc_uid,
+            build_uid=build_uid,
+            dom=dom,
+            chunks=chunks,
+            storage=storage,
+            min_rows=min_table_rows,
+        )
+        written_parquet_keys.extend(parquet_keys)
 
         build_manifest = {
             **docpack_manifest,
@@ -1170,13 +1194,14 @@ async def run_ingest_worker_job(
                         detail=batch_res.error_detail or "OpenSearch 索引写入或刷新核验未通过，阻止 VERIFIED",
                     )
                 proof = batch_res.proof
-                index_store.upsert_build(
-                    tenant_id=tenant_id,
-                    kb_id=kb_id,
-                    doc_uid=doc_uid,
-                    build_uid=build_uid,
-                    chunks=chunks,
-                )
+                if store is not None:
+                    index_store.upsert_build(
+                        tenant_id=tenant_id,
+                        kb_id=kb_id,
+                        doc_uid=doc_uid,
+                        build_uid=build_uid,
+                        chunks=chunks,
+                    )
             else:
                 index_store.upsert_build(
                     tenant_id=tenant_id,

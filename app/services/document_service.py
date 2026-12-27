@@ -20,6 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import BaseConfig, get_config
 from app.core.custom_exception import CustomException
 from app.core.enums import (
+    BuildStatus,
     DocReferenceStatus,
     DocumentIngestStatus,
     DocumentLifecycleStatus,
@@ -49,6 +50,7 @@ from app.services.documents.transitions import delete_or_abolish_document
 from app.services.ingestion.transitions import (
     accept_submission,
     cancel_or_supersede_run,
+    derive_document_ingest_status,
 )
 from app.services.ingestion.upload_streaming import raw_write_lease_registry
 from app.services.publication.delivery import dispatch_single_outbox_event
@@ -371,9 +373,37 @@ async def _build_replay_receipt(
     run_status = str(run.run_status) if run is not None else IngestRunStatus.QUEUED.value
     run_build_uid = run.build_uid if run is not None else None
     release_code = run.release_code if run is not None else ""
-    active_version = int(doc.active_version) if doc is not None else 0
+    binding_row = (
+        await db.execute(
+            select(KbBinding).where(
+                KbBinding.tenant_id == tenant_id,
+                KbBinding.kb_id == kb_id,
+            ),
+        )
+    ).scalar_one_or_none()
+    active_gen = int(binding_row.active_generation) if binding_row is not None else 1
+    active_ptr = (
+        await db.execute(
+            select(KbActivePointer).where(
+                KbActivePointer.tenant_id == tenant_id,
+                KbActivePointer.kb_id == kb_id,
+                KbActivePointer.doc_uid == doc_uid,
+                KbActivePointer.generation == active_gen,
+            ),
+        )
+    ).scalar_one_or_none()
+    if active_ptr is not None and active_ptr.active_build_uid:
+        active_version = int(active_ptr.active_doc_version or 0)
+    elif doc is not None and active_gen == 1:
+        active_version = int(doc.active_version or 0)
+    else:
+        active_version = 0
     lifecycle_status = doc.lifecycle_status if doc is not None else DocumentLifecycleStatus.DRAFT.value
-    ingest_status = doc.ingest_status if doc is not None else DocumentIngestStatus.QUEUED.value
+    ingest_status = (
+        derive_document_ingest_status(run, active_version=active_version)
+        if run is not None
+        else (doc.ingest_status if doc is not None else DocumentIngestStatus.QUEUED.value)
+    )
     chunk_count = 0
     warnings = list(precheck_warnings)
     http_status = 202
@@ -993,6 +1023,8 @@ async def delete_document(
     tenant_id: str,
     kb_id: str,
     doc_uid: str,
+    actor: str = "system:delete_document",
+    is_admin: bool = False,
     store: HybridChunkIndexStore | None = None,
     settings: BaseConfig | None = None,
     opensearch_gateway: OpenSearchGateway | None = None,
@@ -1005,8 +1037,8 @@ async def delete_document(
         kb_id=kb_id,
         doc_uid=doc_uid,
         target_status=DocumentLifecycleStatus.DELETED,
-        actor="api:delete_document",
-        is_admin=True,
+        actor=actor,
+        is_admin=is_admin,
         reason="api_document_delete",
         auto_commit=True,
     )
@@ -1156,7 +1188,22 @@ async def get_ingest_run(
     elif isinstance(checkpoint.get("precheck_warnings"), list):
         warnings = [dict(item) for item in checkpoint["precheck_warnings"] if isinstance(item, dict)]
 
-    doc_ingest_status = doc.ingest_status if doc is not None else None
+    active_ptr = (
+        await db.execute(
+            select(KbActivePointer).where(
+                KbActivePointer.tenant_id == tenant_id,
+                KbActivePointer.kb_id == kb_id,
+                KbActivePointer.doc_uid == run.doc_uid,
+                KbActivePointer.generation == int(run.generation),
+            ),
+        )
+    ).scalar_one_or_none()
+    resolved_active_version = (
+        int(active_ptr.active_doc_version or 0)
+        if active_ptr is not None and active_ptr.active_build_uid
+        else (int(doc.active_version or 0) if doc is not None and int(run.generation) == 1 else 0)
+    )
+    doc_ingest_status = derive_document_ingest_status(run, active_version=resolved_active_version)
     doc_lifecycle_status = doc.lifecycle_status if doc is not None else None
 
     return {
@@ -1321,8 +1368,32 @@ async def reparse_document(
 
     caller_tags: list[str] = []
     directory_id: str | None = None
-    if doc.active_build_uid:
-        build = (await db.execute(select(KbDocBuild).where(KbDocBuild.build_uid == doc.active_build_uid))).scalar_one_or_none()
+    binding_row = (
+        await db.execute(
+            select(KbBinding).where(
+                KbBinding.tenant_id == tenant_id,
+                KbBinding.kb_id == kb_id,
+            ),
+        )
+    ).scalar_one_or_none()
+    active_gen = int(binding_row.active_generation) if binding_row is not None else 1
+    active_ptr = (
+        await db.execute(
+            select(KbActivePointer).where(
+                KbActivePointer.tenant_id == tenant_id,
+                KbActivePointer.kb_id == kb_id,
+                KbActivePointer.doc_uid == doc_uid_val,
+                KbActivePointer.generation == active_gen,
+            ),
+        )
+    ).scalar_one_or_none()
+    resolved_build_uid = (
+        str(active_ptr.active_build_uid)
+        if active_ptr is not None and active_ptr.active_build_uid
+        else (str(doc.active_build_uid) if active_gen == 1 and doc.active_build_uid else None)
+    )
+    if resolved_build_uid:
+        build = (await db.execute(select(KbDocBuild).where(KbDocBuild.build_uid == resolved_build_uid))).scalar_one_or_none()
         if build is not None and isinstance(build.manifest_json, dict):
             raw_tags = build.manifest_json.get("caller_tags")
             if isinstance(raw_tags, list):
@@ -1455,17 +1526,52 @@ async def get_kb_lineage(
         .all(),
     )
     tombstones = [ref for ref in refs if ref.dst_std_key is not None and ref.rel_type in {LineageRelType.SUPERSEDES.value, LineageRelType.AMENDS.value}]
+    binding_row = (
+        await db.execute(
+            select(KbBinding).where(
+                KbBinding.tenant_id == tenant_id,
+                KbBinding.kb_id == kb_id,
+            ),
+        )
+    ).scalar_one_or_none()
+    active_gen = int(binding_row.active_generation) if binding_row is not None else 1
+    doc_uid_list = [doc.doc_uid for doc in docs]
+    ptr_version_by_doc: dict[str, int] = {}
+    docs_with_any_ptr: set[str] = set()
+    if doc_uid_list:
+        for ptr in (
+            (
+                await db.execute(
+                    select(KbActivePointer).where(
+                        KbActivePointer.tenant_id == tenant_id,
+                        KbActivePointer.kb_id == kb_id,
+                        KbActivePointer.doc_uid.in_(doc_uid_list),
+                    ),
+                )
+            )
+            .scalars()
+            .all()
+        ):
+            docs_with_any_ptr.add(str(ptr.doc_uid))
+            if int(ptr.generation) == active_gen and ptr.active_build_uid:
+                ptr_version_by_doc[str(ptr.doc_uid)] = int(ptr.active_doc_version or 0)
 
     series_groups: dict[str, list[dict[str, Any]]] = {}
     for doc in docs:
+        if doc.doc_uid in ptr_version_by_doc:
+            resolved_active_ver = ptr_version_by_doc[doc.doc_uid]
+        elif doc.doc_uid not in docs_with_any_ptr and active_gen == 1:
+            resolved_active_ver = int(doc.active_version or 0)
+        else:
+            resolved_active_ver = 0
         key = doc.std_series_key or doc.title
         series_groups.setdefault(key, []).append(
             {
                 "doc_uid": doc.doc_uid,
                 "title": doc.title,
-                "std_code": doc.std_series_key or f"DOC-v{int(doc.active_version or doc.latest_version)}",
+                "std_code": doc.std_series_key or f"DOC-v{int(resolved_active_ver or doc.latest_version)}",
                 "std_year": int(doc.std_year) if doc.std_year is not None else None,
-                "active_version": int(doc.active_version),
+                "active_version": resolved_active_ver,
                 "lifecycle_status": doc.lifecycle_status,
                 "superseded_by_doc_uid": doc.superseded_by_doc_uid,
                 "effective_date": doc.effective_date.isoformat() if doc.effective_date else None,
@@ -1549,21 +1655,24 @@ async def reconcile_orphan_objects(
         referenced_docpack_keys: set[str] = {str(row.docpack_object_key) for row in live_docs if row.docpack_object_key}
 
         if live_doc_uids:
-            build_rows = (
-                await db.execute(
-                    select(
-                        KbDocBuild.raw_object_key,
-                        KbDocBuild.docpack_object_key,
-                    ).where(
-                        KbDocBuild.doc_uid.in_(list(live_doc_uids)),
-                    ),
-                )
-            ).all()
-            for b_row in build_rows:
-                if b_row.raw_object_key:
-                    referenced_raw_keys.add(str(b_row.raw_object_key))
-                if b_row.docpack_object_key:
-                    referenced_docpack_keys.add(str(b_row.docpack_object_key))
+            ordered_live_uids = sorted(live_doc_uids)
+            for start in range(0, len(ordered_live_uids), 5000):
+                uid_batch = ordered_live_uids[start : start + 5000]
+                build_rows = (
+                    await db.execute(
+                        select(
+                            KbDocBuild.raw_object_key,
+                            KbDocBuild.docpack_object_key,
+                        ).where(
+                            KbDocBuild.doc_uid.in_(uid_batch),
+                        ),
+                    )
+                ).all()
+                for b_row in build_rows:
+                    if b_row.raw_object_key:
+                        referenced_raw_keys.add(str(b_row.raw_object_key))
+                    if b_row.docpack_object_key:
+                        referenced_docpack_keys.add(str(b_row.docpack_object_key))
 
         table_rows = (
             (
@@ -1576,17 +1685,30 @@ async def reconcile_orphan_objects(
         )
         referenced_parquet_keys: set[str] = {str(key) for key in table_rows if key}
 
-        active_run_uids = {
-            str(run_uid)
-            for run_uid in (
+        active_run_rows = (
+            await db.execute(
+                select(KbIngestRun.run_uid, KbIngestRun.build_uid).where(
+                    KbIngestRun.run_status.in_(
+                        [
+                            IngestRunStatus.QUEUED.value,
+                            IngestRunStatus.RUNNING.value,
+                            IngestRunStatus.RETRY_WAIT.value,
+                            IngestRunStatus.FAILED.value,
+                        ],
+                    ),
+                ),
+            )
+        ).all()
+        active_build_uids = {
+            str(b_uid)
+            for b_uid in (
                 await db.execute(
-                    select(KbIngestRun.run_uid).where(
-                        KbIngestRun.run_status.in_(
+                    select(KbDocBuild.build_uid).where(
+                        KbDocBuild.build_status.in_(
                             [
-                                IngestRunStatus.QUEUED.value,
-                                IngestRunStatus.RUNNING.value,
-                                IngestRunStatus.RETRY_WAIT.value,
-                                IngestRunStatus.FAILED.value,
+                                BuildStatus.STAGING.value,
+                                BuildStatus.INDEXING.value,
+                                BuildStatus.VERIFIED.value,
                             ],
                         ),
                     ),
@@ -1594,9 +1716,15 @@ async def reconcile_orphan_objects(
             )
             .scalars()
             .all()
-            if run_uid
+            if b_uid
         }
-        active_checkpoint_prefixes = tuple(f"checkpoints/{uid}/" for uid in active_run_uids)
+        protected_checkpoint_ids: set[str] = set(active_build_uids)
+        for row_run_uid, row_build_uid in active_run_rows:
+            if row_run_uid:
+                protected_checkpoint_ids.add(str(row_run_uid))
+            if row_build_uid:
+                protected_checkpoint_ids.add(str(row_build_uid))
+        active_checkpoint_prefixes = tuple(f"checkpoints/{uid}/" for uid in sorted(protected_checkpoint_ids))
         live_preview_prefixes = tuple(f"previews/{uid}/" for uid in live_doc_uids)
 
         bucket_specs: list[tuple[str, str, set[str]]] = [

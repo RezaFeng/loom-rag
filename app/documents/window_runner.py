@@ -611,6 +611,11 @@ class _WindowedDOMAccumulator:
         self.warnings: list[dict[str, Any]] = list(decoded.warnings)
         self.body_text_parts: list[str] = []
         self.inferred_title: str | None = doc_title
+        self._window_emitted_nodes: list[dict[str, Any]] = []
+
+    def begin_window(self) -> None:
+        """重置当前窗口的增量节点记录，避免检查点导出阶段重复全树扫描。"""
+        self._window_emitted_nodes = []
 
     def _next_node_id(self) -> str:
         """分配单调递增的节点唯一标识。"""
@@ -626,6 +631,16 @@ class _WindowedDOMAccumulator:
         else:
             node.parent_id = None
             self.root_nodes.append(node)
+        self._window_emitted_nodes.append(
+            {
+                "node_id": node.node_id,
+                "parent_id": node.parent_id,
+                "kind": node.kind,
+                "title": node.title,
+                "page_no": node.page_no,
+                "layer": str(node.layer),
+            },
+        )
 
     def _clear_open_table(self) -> None:
         """关闭当前跨页开放表格上下文。"""
@@ -1417,26 +1432,21 @@ class _WindowedDOMAccumulator:
     ) -> dict[str, Any]:
         """导出完整可续跑的窗口检查点快照（含跨窗状态、节点树与本窗增量节点/页）。"""
         window_page_set = set(plan.page_nos)
-        emitted_window_nodes: list[dict[str, Any]] = []
-
-        def _collect_window_nodes(nodes: Sequence[DOMNode]) -> None:
-            for node in nodes:
-                numeric_id = int(node.node_id[1:]) if node.node_id.startswith("n") and node.node_id[1:].isdigit() else 0
-                if numeric_id > nodes_before or node.page_no in window_page_set:
-                    emitted_window_nodes.append(
-                        {
-                            "node_id": node.node_id,
-                            "parent_id": node.parent_id,
-                            "kind": node.kind,
-                            "title": node.title,
-                            "page_no": node.page_no,
-                            "layer": str(node.layer),
-                        },
-                    )
-                if node.children:
-                    _collect_window_nodes(node.children)
-
-        _collect_window_nodes(self.root_nodes)
+        emitted_window_nodes = list(self._window_emitted_nodes)
+        if not emitted_window_nodes and self.state.node_counter > nodes_before:
+            # 兜底覆盖未经过 _attach_node 直接挂载到 root_nodes 的隔离层节点
+            emitted_window_nodes.extend(
+                {
+                    "node_id": node.node_id,
+                    "parent_id": node.parent_id,
+                    "kind": node.kind,
+                    "title": node.title,
+                    "page_no": node.page_no,
+                    "layer": str(node.layer),
+                }
+                for node in self.root_nodes
+                if node.page_no in window_page_set
+            )
         emitted_pages = [asdict(probe) for probe in self.page_probes if probe.page_no in window_page_set]
 
         return {
@@ -1584,6 +1594,7 @@ class WindowedPassRunner:
             )
 
             nodes_before = accumulator.state.node_counter
+            accumulator.begin_window()
             window_pages = [pages_by_no[page_no] for page_no in plan.page_nos]
             vision_page_nos = _find_window_vision_pages(window_pages)
             coalesced_ranges = coalesce_page_ranges(vision_page_nos)
@@ -1655,6 +1666,7 @@ class WindowedPassRunner:
 
         for plan in plans:
             nodes_before = accumulator.state.node_counter
+            accumulator.begin_window()
             window_pages = [pages_by_no[page_no] for page_no in plan.page_nos]
             vision_page_nos = _find_window_vision_pages(window_pages)
             coalesced_ranges = coalesce_page_ranges(vision_page_nos)

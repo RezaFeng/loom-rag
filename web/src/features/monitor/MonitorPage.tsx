@@ -30,6 +30,42 @@ const DEMO_INFRA: Array<{ name: string; state: 'online' | 'disabled' | 'down' }>
   { name: '检索索引', state: 'online' },
 ];
 
+const COMPARTMENT_METADATA: Record<
+  string,
+  { label: string; subtitle: string; thresholdText: string; fallbackText: string }
+> = {
+  vision: {
+    label: 'OCR 与版面识别',
+    subtitle: '常规扫描件与电子签章页',
+    thresholdText: '连续失败 5 次触发',
+    fallbackText: '恢复时长 30 秒，切换备选视觉解析引擎',
+  },
+  llm_tagging: {
+    label: '智能标签抽取',
+    subtitle: '文档入库后自动识别维度标签',
+    thresholdText: '连续失败 5 次触发',
+    fallbackText: '恢复时长 30 秒，跳过实时打标并后台补齐',
+  },
+  embedding: {
+    label: '语义向量服务',
+    subtitle: '文本切块与查询语义向量化',
+    thresholdText: '连续失败 5 次触发',
+    fallbackText: '恢复时长 30 秒，自动降级为关键词检索',
+  },
+  reranker: {
+    label: '相关性重排服务',
+    subtitle: '对前 50 条候选执行精排',
+    thresholdText: '超时 450 ms 触发',
+    fallbackText: '恢复时长 30 秒，回退融合得分排序',
+  },
+  opensearch: {
+    label: '检索索引集群',
+    subtitle: '词法与向量混合检索存储',
+    thresholdText: '连续失败 5 次触发',
+    fallbackText: '恢复时长 30 秒，切换只读降级提示',
+  },
+};
+
 export function MonitorPage({ isLiveMode, activeTab, degradeOpen, onDegradeOpenChange, probeTick }: MonitorPageProps) {
   const { pushToast } = useToast();
   const [compartments, setCompartments] = useState<QosCompartmentView[]>(() => (isLiveMode ? [] : INITIAL_QOS_COMPARTMENTS));
@@ -42,6 +78,8 @@ export function MonitorPage({ isLiveMode, activeTab, degradeOpen, onDegradeOpenC
     () => (isLiveMode ? [] : DEMO_INFRA),
   );
   const [loadError, setLoadError] = useState<{ message: string; traceId?: string } | null>(null);
+  const [localRefreshTick, setLocalRefreshTick] = useState(0);
+  const [actingKey, setActingKey] = useState<string | null>(null);
   const [p0Used, setP0Used] = useState(0);
   const [p0Max, setP0Max] = useState(32);
   const [p1Used, setP1Used] = useState(0);
@@ -80,15 +118,32 @@ export function MonitorPage({ isLiveMode, activeTab, degradeOpen, onDegradeOpenC
         const liveActivity = (mRes.value.activity ?? []).map((item, idx) => {
           const st = String(item.status ?? 'DONE');
           const isOk = st === 'SUCCEEDED' || st === 'DONE';
-          const isErr = st === 'FAILED' || st === 'CANCELLED';
+          const isErr = st === 'FAILED' || st === 'CANCELLED' || st === 'POISONED' || st === 'DEAD';
+          const rawKind: SystemEventRow['kind'] =
+            item.kind === 'run' ? 'run' : item.kind === 'outbox' ? 'outbox' : undefined;
+          const runUid = typeof item.run_uid === 'string' && item.run_uid.trim() ? item.run_uid.trim() : undefined;
+          const eventId = typeof item.event_id === 'number' && Number.isFinite(item.event_id) ? item.event_id : undefined;
+          const statusLabel = isOk
+            ? '已完成'
+            : st === 'DEAD'
+              ? '死信'
+              : st === 'POISONED'
+                ? '已隔离'
+                : isErr
+                  ? '失败'
+                  : st;
           return {
             seq: Number(item.seq ?? idx + 1),
             time: String(item.time ?? ''),
             queueLabel: String(item.queue_label ?? '系统事件'),
             title: String(item.title ?? ''),
-            statusLabel: isOk ? '已完成' : isErr ? '失败' : st,
+            statusLabel,
             tone: (isOk ? 'success' : isErr ? 'danger' : 'info') as SystemEventRow['tone'],
             durationLabel: '实时',
+            kind: rawKind,
+            runUid,
+            eventId,
+            rawStatus: st,
           };
         });
         setEvents(liveActivity);
@@ -138,23 +193,78 @@ export function MonitorPage({ isLiveMode, activeTab, degradeOpen, onDegradeOpenC
             cooldown: Boolean(aimd.in_cooldown),
           });
         }
-        const circuits = (qRes.value.circuits ?? {}) as Record<string, { state?: string; failure_count?: number }>;
+        const circuits = (qRes.value.circuits ?? {}) as Record<
+          string,
+          { state?: string; failure_count?: number; consecutive_failures?: number; failure_threshold?: number; cooldown_seconds?: number }
+        >;
         if (Object.keys(circuits).length > 0) {
-          setCompartments((prev) =>
-            prev.map((c) => {
-              const live = circuits[c.key];
-              if (!live) return c;
-              const st = live.state === 'open' ? 'open' : live.state === 'half_open' ? 'half_open' : 'closed';
-              return { ...c, state: st, failures: Number(live.failure_count ?? 0) };
+          const orderedKeys = [
+            ...Object.keys(COMPARTMENT_METADATA).filter((k) => k in circuits),
+            ...Object.keys(circuits).filter((k) => !(k in COMPARTMENT_METADATA)),
+          ];
+          setCompartments(
+            orderedKeys.map((key) => {
+              const live = circuits[key] ?? {};
+              const meta = COMPARTMENT_METADATA[key] ?? {
+                label: key,
+                subtitle: '运行时熔断隔离舱',
+                thresholdText: `连续失败 ${Number(live.failure_threshold ?? 5)} 次触发`,
+                fallbackText: `恢复时长 ${Number(live.cooldown_seconds ?? 30)} 秒`,
+              };
+              const st: QosCompartmentView['state'] =
+                live.state === 'open' ? 'open' : live.state === 'half_open' ? 'half_open' : 'closed';
+              return {
+                key,
+                label: meta.label,
+                subtitle: meta.subtitle,
+                thresholdText:
+                  typeof live.failure_threshold === 'number'
+                    ? `连续失败 ${live.failure_threshold} 次触发`
+                    : meta.thresholdText,
+                fallbackText: meta.fallbackText,
+                state: st,
+                latencyMs: 0,
+                failures: Number(live.consecutive_failures ?? live.failure_count ?? 0),
+              };
             }),
           );
+        } else {
+          setCompartments([]);
         }
       }
     });
     return () => {
       active = false;
     };
-  }, [probeTick, isLiveMode]);
+  }, [probeTick, localRefreshTick, isLiveMode]);
+
+  const handleRetryRun = async (runUid: string) => {
+    const key = `run:${runUid}`;
+    setActingKey(key);
+    try {
+      await kbApi.retryIngestRun(runUid);
+      pushToast(`已提交失败任务重试（原任务 ${runUid.slice(0, 8)}）`, 'success');
+      setLocalRefreshTick((t) => t + 1);
+    } catch (err) {
+      pushToast(`任务重试失败：${formatApiError(err, '权限不足或状态不允许重试')}`, 'danger');
+    } finally {
+      setActingKey(null);
+    }
+  };
+
+  const handleReplayOutbox = async (eventId: number) => {
+    const key = `outbox:${eventId}`;
+    setActingKey(key);
+    try {
+      await kbApi.replayOutboxEvent(eventId);
+      pushToast(`已重放死信发件箱事件 #${eventId}`, 'success');
+      setLocalRefreshTick((t) => t + 1);
+    } catch (err) {
+      pushToast(`事件重放失败：${formatApiError(err, '权限不足或事件非 DEAD 状态')}`, 'danger');
+    } finally {
+      setActingKey(null);
+    }
+  };
 
   const handleApplyQosPolicy = async () => {
     if (isLiveMode) {
@@ -246,14 +356,29 @@ export function MonitorPage({ isLiveMode, activeTab, degradeOpen, onDegradeOpenC
             <div className="px-5 pb-5 text-[12px] text-nw-muted">当前无连续解析失败被隔离的异常文档。</div>
           ) : (
             <div className="px-5 pb-5 flex flex-col gap-2">
-              {abnormalDocs.map((doc) => (
-                <div key={String(doc.doc_uid)} className="p-3 rounded-[8px] border border-semantic-danger-border bg-semantic-danger-bg/40 flex items-center justify-between text-[12px]">
-                  <span className="font-medium text-nw-ink truncate">{String(doc.title ?? doc.doc_uid)}</span>
-                  <AppBadge tone="danger">
-                    {String(doc.ingest_status ?? 'FAILED')} · 失败 {Number(doc.crash_count ?? 0)} 次
-                  </AppBadge>
-                </div>
-              ))}
+              {abnormalDocs.map((doc) => {
+                const runUid = typeof doc.run_uid === 'string' && doc.run_uid.trim() ? doc.run_uid.trim() : null;
+                return (
+                  <div key={String(doc.doc_uid)} className="p-3 rounded-[8px] border border-semantic-danger-border bg-semantic-danger-bg/40 flex items-center justify-between gap-2 text-[12px]">
+                    <span className="font-medium text-nw-ink truncate">{String(doc.title ?? doc.doc_uid)}</span>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <AppBadge tone="danger">
+                        {String(doc.ingest_status ?? 'FAILED')} · 失败 {Number(doc.crash_count ?? 0)} 次
+                      </AppBadge>
+                      {isLiveMode && runUid && (
+                        <AppButton
+                          variant="outline"
+                          size="sm"
+                          disabled={actingKey === `run:${runUid}`}
+                          onClick={() => void handleRetryRun(runUid)}
+                        >
+                          {actingKey === `run:${runUid}` ? '重试中...' : '重试任务'}
+                        </AppButton>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
             </div>
           )}
         </div>
@@ -364,7 +489,32 @@ export function MonitorPage({ isLiveMode, activeTab, degradeOpen, onDegradeOpenC
                       <td className="px-4 whitespace-nowrap"><AppBadge tone="neutral">{ev.queueLabel}</AppBadge></td>
                       <td className="px-4 text-[12px] text-nw-ink truncate max-w-[320px]">{ev.title}</td>
                       <td className="px-4 whitespace-nowrap">
-                        <AppBadge tone={ev.tone === 'success' ? 'success' : ev.tone === 'danger' ? 'danger' : 'info'}>{ev.statusLabel}</AppBadge>
+                        <div className="flex items-center gap-2">
+                          <AppBadge tone={ev.tone === 'success' ? 'success' : ev.tone === 'danger' ? 'danger' : 'info'}>{ev.statusLabel}</AppBadge>
+                          {isLiveMode &&
+                            ev.kind === 'run' &&
+                            ev.runUid &&
+                            (ev.rawStatus === 'FAILED' || ev.rawStatus === 'POISONED' || ev.rawStatus === 'CANCELLED') && (
+                              <AppButton
+                                variant="link"
+                                className="text-[12px]"
+                                disabled={actingKey === `run:${ev.runUid}`}
+                                onClick={() => void handleRetryRun(ev.runUid!)}
+                              >
+                                {actingKey === `run:${ev.runUid}` ? '重试中...' : '重试任务'}
+                              </AppButton>
+                            )}
+                          {isLiveMode && ev.kind === 'outbox' && ev.eventId !== undefined && ev.rawStatus === 'DEAD' && (
+                            <AppButton
+                              variant="link"
+                              className="text-[12px]"
+                              disabled={actingKey === `outbox:${ev.eventId}`}
+                              onClick={() => void handleReplayOutbox(ev.eventId!)}
+                            >
+                              {actingKey === `outbox:${ev.eventId}` ? '重放中...' : '重放死信'}
+                            </AppButton>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   ))

@@ -4,6 +4,7 @@
 # @File    : mutations.py
 """构建与发布域原子单域写原语（publication 域独占写 kb_doc_builds、kb_active_pointers 与 kb_outbox_events）。"""
 
+import hashlib
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, cast
@@ -1132,6 +1133,174 @@ async def delete_active_pointer_for_generation_in_tx(
     return old_build_uid
 
 
+async def persist_backfill_artifacts_in_tx(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    doc_uid: str,
+    doc_version: int,
+    source_build_uid: str,
+    target_build_uid: str,
+    chunks: list[Any],
+    clock: Clock = default_clock,
+) -> dict[str, int]:
+    """在双代际回填短事务内为目标构建落盘 KbDocChunk、克隆 KbDocTree 与 KbTableMeta，保障切换后精读/表格零断链。"""
+    now = normalize_clock_time(clock())
+    now_ts = int(now.timestamp())
+
+    # 1. 幂等写入目标构建切块
+    await db.execute(
+        delete(KbDocChunk).where(
+            KbDocChunk.tenant_id == tenant_id,
+            KbDocChunk.kb_id == kb_id,
+            KbDocChunk.doc_uid == doc_uid,
+            KbDocChunk.build_uid == target_build_uid,
+        ),
+    )
+    for rec in chunks:
+        heading_list = [seg.strip() for seg in str(getattr(rec, "heading_path", "") or "").split(">") if seg.strip()]
+        prov_boxes = list(getattr(rec, "prov_boxes", None) or [])
+        precision = "bbox" if any(isinstance(b, dict) and b.get("bbox") for b in prov_boxes) else "page"
+        content_text = str(getattr(rec, "chunk_text", "") or "")
+        raw_text = str(getattr(rec, "raw_text", "") or content_text)
+        content_hash = hashlib.sha256(content_text.encode("utf-8")).hexdigest()
+        db.add(
+            KbDocChunk(
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                doc_uid=doc_uid,
+                doc_version=int(doc_version),
+                build_uid=target_build_uid,
+                chunk_uid=str(rec.chunk_uid),
+                chunk_index=int(rec.chunk_index),
+                node_id=str(getattr(rec, "node_id", "") or f"n-{int(rec.chunk_index)}"),
+                parent_node_id=getattr(rec, "parent_node_id", None),
+                doc_title=str(getattr(rec, "doc_title", "") or ""),
+                doc_series=getattr(rec, "std_code", None),
+                doc_year=getattr(rec, "doc_year", None),
+                heading_path=heading_list,
+                page_no=int(getattr(rec, "page_start", 1) or 1),
+                bbox_precision=precision,
+                bbox_json=prov_boxes,
+                content_layer="body",
+                content_text=content_text,
+                raw_text=raw_text,
+                kv_header=None,
+                tags_json=list(getattr(rec, "tag_facets", None) or []),
+                token_count=int(getattr(rec, "token_count", 0) or 0),
+                token_vector_json=dict(getattr(rec, "token_vector", None) or {}),
+                content_hash=content_hash,
+            ),
+        )
+
+    # 2. 克隆来源构建的 KbDocTree 至目标构建
+    tree_copied = 0
+    src_tree = (
+        await db.execute(
+            select(KbDocTree).where(
+                KbDocTree.tenant_id == tenant_id,
+                KbDocTree.kb_id == kb_id,
+                KbDocTree.doc_uid == doc_uid,
+                KbDocTree.build_uid == source_build_uid,
+            ),
+        )
+    ).scalar_one_or_none()
+    if src_tree is not None:
+        await db.execute(
+            delete(KbDocTree).where(
+                KbDocTree.doc_uid == doc_uid,
+                KbDocTree.doc_version == int(doc_version),
+                KbDocTree.build_uid == target_build_uid,
+            ),
+        )
+        db.add(
+            KbDocTree(
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                doc_uid=doc_uid,
+                doc_version=int(doc_version),
+                build_uid=target_build_uid,
+                tree_json=dict(src_tree.tree_json or {}),
+                total_tokens=int(src_tree.total_tokens or 0),
+                warnings_json=list(src_tree.warnings_json or []),
+                create_time=now,
+                update_time=now,
+                create_timestamp=now_ts,
+                update_timestamp=now_ts,
+                is_deleted=0,
+                status=1,
+            ),
+        )
+        tree_copied = 1
+
+    # 3. 克隆来源构建的 KbTableMeta（复用不可变 parquet_object_key，生成目标构建独立 table_uid）
+    src_tables = list(
+        (
+            await db.execute(
+                select(KbTableMeta)
+                .where(
+                    KbTableMeta.tenant_id == tenant_id,
+                    KbTableMeta.kb_id == kb_id,
+                    KbTableMeta.doc_uid == doc_uid,
+                    KbTableMeta.build_uid == source_build_uid,
+                )
+                .order_by(KbTableMeta.id.asc()),
+            )
+        )
+        .scalars()
+        .all(),
+    )
+    tables_copied = 0
+    if src_tables:
+        await db.execute(
+            delete(KbTableMeta).where(
+                KbTableMeta.tenant_id == tenant_id,
+                KbTableMeta.kb_id == kb_id,
+                KbTableMeta.doc_uid == doc_uid,
+                KbTableMeta.build_uid == target_build_uid,
+            ),
+        )
+        for src_tbl in src_tables:
+            new_table_uid = deterministic_uuid5(
+                "table_backfill",
+                tenant_id,
+                kb_id,
+                doc_uid,
+                target_build_uid,
+                str(src_tbl.table_uid),
+            )
+            db.add(
+                KbTableMeta(
+                    table_uid=new_table_uid,
+                    tenant_id=tenant_id,
+                    kb_id=kb_id,
+                    doc_uid=doc_uid,
+                    doc_version=int(doc_version),
+                    build_uid=target_build_uid,
+                    table_title=str(src_tbl.table_title),
+                    kv_context_json=dict(src_tbl.kv_context_json or {}),
+                    schema_json=dict(src_tbl.schema_json or {}),
+                    row_count=int(src_tbl.row_count or 0),
+                    parquet_object_key=str(src_tbl.parquet_object_key),
+                    create_time=now,
+                    update_time=now,
+                    create_timestamp=now_ts,
+                    update_timestamp=now_ts,
+                    is_deleted=0,
+                    status=1,
+                ),
+            )
+            tables_copied += 1
+
+    await db.flush()
+    return {
+        "chunks_persisted": len(chunks),
+        "tree_copied": tree_copied,
+        "tables_copied": tables_copied,
+    }
+
+
 __all__ = [
     "ClaimedDispatchEvent",
     "advance_outbox_target_delivery",
@@ -1143,6 +1312,7 @@ __all__ = [
     "mark_build_indexing",
     "mark_dispatch_ingest_outbox_delivered",
     "mark_dispatch_ingest_outbox_failed",
+    "persist_backfill_artifacts_in_tx",
     "register_backfill_published_build_in_tx",
     "reopen_dead_outbox_target_in_tx",
     "revoke_active_pointers_for_document",

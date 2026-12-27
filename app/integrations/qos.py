@@ -87,7 +87,11 @@ end
 
 local member = priority .. '|' .. tostring(weight) .. '|' .. lease_id
 redis.call('ZADD', key, now_ts + ttl_seconds, member)
-redis.call('EXPIRE', key, math.max(1, math.ceil(ttl_seconds * 2)))
+local target_ttl = math.max(1, math.ceil(ttl_seconds * 2))
+local cur_ttl = tonumber(redis.call('TTL', key)) or -1
+if cur_ttl < target_ttl then
+    redis.call('EXPIRE', key, target_ttl)
+end
 return 1
 """
 

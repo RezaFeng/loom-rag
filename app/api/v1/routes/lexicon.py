@@ -11,7 +11,7 @@ from fastapi import APIRouter, Body, Depends, Header
 from fastapi.responses import JSONResponse, PlainTextResponse, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import TenantScope, get_db_session, get_tenant_scope
+from app.api.deps import TenantScope, get_db_session, get_tenant_scope, require_admin_scope
 from app.core.response import api_response
 from app.schemas.common import ApiResponseOut
 from app.schemas.lexicon import LexiconBootstrapIn, LexiconBootstrapOut, SynonymListOut
@@ -77,7 +77,7 @@ async def get_ik_ext_dict(
     summary="触发语料词库冷启动扫描与幂等入库",
 )
 async def trigger_lexicon_bootstrap(
-    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    scope: Annotated[TenantScope, Depends(require_admin_scope)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
     payload: Annotated[LexiconBootstrapIn | None, Body()] = None,
 ) -> JSONResponse:

@@ -599,7 +599,15 @@ async def _deliver_webhook_notify_event(
     """执行 WEBHOOK_NOTIFY 真实 HTTP POST 投递、HMAC 签名、SSRF 防护与 4xx/5xx 分类重试。"""
     event_id = int(event.id)
     target_mask = int(event.target_mask)
+    event_type = str(event.event_type)
+    dedup_key = str(event.dedup_key)
+    doc_uid = str(event.doc_uid)
     raw_url = str(payload.get("webhook_url") or payload.get("url") or payload.get("target_url") or "").strip()
+    body_bytes = _build_webhook_payload_bytes(event, payload)
+
+    # 在执行远端 DNS 解析与最长 30s 的 Webhook HTTP POST 前先释放只读事务，避免连接池被长事务锁死
+    if session.in_transaction():
+        await session.rollback()
 
     pinned_ip: str | None = None
     try:
@@ -627,7 +635,7 @@ async def _deliver_webhook_notify_event(
         )
         return {
             "event_id": event_id,
-            "event_type": event.event_type,
+            "event_type": event_type,
             "acked": False,
             "dead_lettered": True,
             "status": OUTBOX_STATUS_FAILED,
@@ -641,11 +649,10 @@ async def _deliver_webhook_notify_event(
         effective_timeout = float(raw_timeout)
     bounded_timeout = min(max(0.2, float(effective_timeout)), MAX_WEBHOOK_TIMEOUT_SECONDS)
 
-    body_bytes = _build_webhook_payload_bytes(event, payload)
     headers: dict[str, str] = {
         "Content-Type": "application/json; charset=utf-8",
-        "X-Loom-Event": event.event_type,
-        "X-Loom-Delivery": event.dedup_key,
+        "X-Loom-Event": event_type,
+        "X-Loom-Delivery": dedup_key,
     }
     resolved_secret = (
         webhook_secret.strip()
@@ -698,7 +705,7 @@ async def _deliver_webhook_notify_event(
         is_dead = retry_count >= max_retries
         return {
             "event_id": event_id,
-            "event_type": event.event_type,
+            "event_type": event_type,
             "acked": False,
             "dead_lettered": is_dead,
             "status": OUTBOX_STATUS_FAILED if is_dead else OUTBOX_STATUS_RETRYING,
@@ -712,7 +719,7 @@ async def _deliver_webhook_notify_event(
     status_code = int(response.status_code)
     if 200 <= status_code < 300:
         logger.info(
-            f"Outbox WEBHOOK_NOTIFY 投递成功: event_id={event_id}, status={status_code}, doc_uid={event.doc_uid}",
+            f"Outbox WEBHOOK_NOTIFY 投递成功: event_id={event_id}, status={status_code}, doc_uid={doc_uid}",
         )
         done_mask = await ack_outbox_target(
             session,
@@ -722,7 +729,7 @@ async def _deliver_webhook_notify_event(
         )
         return {
             "event_id": event_id,
-            "event_type": event.event_type,
+            "event_type": event_type,
             "acked": True,
             "done_mask": done_mask,
             "http_status": status_code,
@@ -750,7 +757,7 @@ async def _deliver_webhook_notify_event(
     is_dead = is_permanent or retry_count >= max_retries
     return {
         "event_id": event_id,
-        "event_type": event.event_type,
+        "event_type": event_type,
         "acked": False,
         "dead_lettered": is_dead,
         "status": OUTBOX_STATUS_FAILED if is_dead else OUTBOX_STATUS_RETRYING,

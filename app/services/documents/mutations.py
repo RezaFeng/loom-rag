@@ -31,6 +31,7 @@ from app.models.document import KbActivePointer, KbDocument, KbDocVersion
 from app.models.lineage import KbDocReference
 from app.retrieval.index_backend import chunk_index_store
 from app.services.publication.mutations import update_build_metadata_in_tx
+from app.services.vocabulary.rules import deactivate_rules_for_document
 from app.services.vocabulary.tags import upsert_canonical_tags
 from app.utils.uuid_tools import generate_uuid7
 
@@ -631,6 +632,18 @@ async def record_supersession_and_cascade_amends_in_tx(
         if (cascade_res.rowcount or 0) == 1:
             cascaded_doc_uids.append(str(ref.src_doc_uid))
 
+    # 废止主文档及全部级联失活 AMENDS 修订单的衍生本体规则与流程（防幽灵规则继续拦截）
+    for deactivated_uid in [doc_uid, *cascaded_doc_uids]:
+        await deactivate_rules_for_document(
+            db,
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            doc_uid=deactivated_uid,
+            now_audit=now,
+            now_epoch_ts=now_ts,
+            auto_commit=False,
+        )
+
     await db.flush()
     return cascaded_doc_uids
 
@@ -688,8 +701,31 @@ async def sync_document_relations_in_tx(
                 for tomb in incoming_tombstones:
                     hit_tomb = tomb.target_max_year is None or (std_year is not None and int(std_year) < int(tomb.target_max_year))
                     if hit_tomb:
-                        doc_row.lifecycle_status = DocumentLifecycleStatus.ABOLISHED.value
-                        doc_row.superseded_by_doc_uid = tomb.src_doc_uid
+                        await db.execute(
+                            update(KbDocument)
+                            .where(
+                                KbDocument.tenant_id == tenant_id,
+                                KbDocument.kb_id == kb_id,
+                                KbDocument.doc_uid == doc_uid,
+                            )
+                            .values(
+                                lifecycle_status=DocumentLifecycleStatus.ABOLISHED.value,
+                                superseded_by_doc_uid=tomb.src_doc_uid,
+                                revision=KbDocument.revision + 1,
+                                update_time=now,
+                                update_timestamp=now_ts,
+                            )
+                            .execution_options(synchronize_session="fetch"),
+                        )
+                        await deactivate_rules_for_document(
+                            db,
+                            tenant_id=tenant_id,
+                            kb_id=kb_id,
+                            doc_uid=doc_uid,
+                            now_audit=now,
+                            now_epoch_ts=now_ts,
+                            auto_commit=False,
+                        )
                         break
 
     await db.execute(
@@ -827,8 +863,22 @@ async def sync_document_relations_in_tx(
                     or (rel.dst_year is None and target_max_year is None)
                 )
                 if should_abolish:
-                    host.lifecycle_status = DocumentLifecycleStatus.ABOLISHED.value
-                    host.superseded_by_doc_uid = doc_uid
+                    await db.execute(
+                        update(KbDocument)
+                        .where(
+                            KbDocument.tenant_id == tenant_id,
+                            KbDocument.kb_id == kb_id,
+                            KbDocument.doc_uid == host.doc_uid,
+                        )
+                        .values(
+                            lifecycle_status=DocumentLifecycleStatus.ABOLISHED.value,
+                            superseded_by_doc_uid=doc_uid,
+                            revision=KbDocument.revision + 1,
+                            update_time=now,
+                            update_timestamp=now_ts,
+                        )
+                        .execution_options(synchronize_session="fetch"),
+                    )
                     await record_supersession_and_cascade_amends_in_tx(
                         db,
                         tenant_id=tenant_id,
@@ -896,26 +946,31 @@ async def create_lineage_tombstone(
         lowered = cleaned_key.lower()
         for doc in candidates:
             if (doc.std_series_key and doc.std_series_key.lower() == lowered) or lowered in doc.title.lower():
-                doc.lifecycle_status = DocumentLifecycleStatus.ABOLISHED.value
-                doc.superseded_by_doc_uid = declared_by_doc_uid
-                abolished_uids.append(doc.doc_uid)
-                db.add(
-                    KbDocReference(
-                        tenant_id=tenant_id,
-                        kb_id=kb_id,
-                        src_doc_uid=declared_by_doc_uid,
-                        rel_type=DocRelationType.SUPERSEDES.value,
-                        dst_doc_uid=doc.doc_uid,
-                        dst_std_key=cleaned_key,
-                        effective_date=effective_date,
-                        ref_status=DocReferenceStatus.ACTIVE.value,
-                        create_time=now,
+                await db.execute(
+                    update(KbDocument)
+                    .where(
+                        KbDocument.tenant_id == tenant_id,
+                        KbDocument.kb_id == kb_id,
+                        KbDocument.doc_uid == doc.doc_uid,
+                    )
+                    .values(
+                        lifecycle_status=DocumentLifecycleStatus.ABOLISHED.value,
+                        superseded_by_doc_uid=declared_by_doc_uid,
+                        revision=KbDocument.revision + 1,
                         update_time=now,
-                        create_timestamp=now_ts,
                         update_timestamp=now_ts,
-                        is_deleted=0,
-                        status=1,
-                    ),
+                    )
+                    .execution_options(synchronize_session="fetch"),
+                )
+                abolished_uids.append(doc.doc_uid)
+                await record_supersession_and_cascade_amends_in_tx(
+                    db,
+                    tenant_id=tenant_id,
+                    kb_id=kb_id,
+                    doc_uid=doc.doc_uid,
+                    superseded_by_doc_uid=declared_by_doc_uid,
+                    effective_date=effective_date,
+                    clock=clock,
                 )
 
     await db.commit()

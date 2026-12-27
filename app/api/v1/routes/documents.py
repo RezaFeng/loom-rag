@@ -5,6 +5,7 @@
 """文档双态入库、详情、DOM 目录树、切块分页、执行状态与增量事件路由。"""
 
 import json
+from datetime import date
 from typing import Annotated, Literal
 from urllib.parse import quote
 
@@ -12,7 +13,13 @@ from fastapi import APIRouter, Depends, File, Form, Header, Path, Query, Request
 from fastapi.responses import JSONResponse, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import TenantScope, get_db_session, get_tenant_scope
+from app.api.deps import (
+    TenantScope,
+    get_db_session,
+    get_tenant_scope,
+    require_admin_scope,
+    require_write_scope,
+)
 from app.core.config import BaseConfig, get_config
 from app.core.custom_exception import CustomException
 from app.core.enums import AuthMode
@@ -81,6 +88,18 @@ SUPPORTED_UPLOAD_FORMATS: tuple[str, ...] = (
 )
 
 
+_SAFE_INLINE_RAW_MIME_TYPES: frozenset[str] = frozenset(
+    {
+        "application/pdf",
+        "text/plain",
+        "image/png",
+        "image/jpeg",
+        "image/webp",
+        "image/gif",
+    },
+)
+
+
 def _build_submission_response(result: dict[str, object]) -> JSONResponse:
     """构造带 Idempotency-Key 与 Location 响应头的统一受理响应。"""
     http_status = int(str(result.pop("http_status", 202)))
@@ -135,7 +154,7 @@ async def read_upload_capabilities(
 async def create_document(
     request: Request,
     payload: DocumentCreateIn,
-    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    scope: Annotated[TenantScope, Depends(require_write_scope)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
     idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key", max_length=128)] = None,
     wait_timeout_ms: Annotated[
@@ -185,11 +204,12 @@ async def create_document(
 )
 async def upload_document_multipart(
     request: Request,
-    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    scope: Annotated[TenantScope, Depends(require_write_scope)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
     file: Annotated[UploadFile, File(description="上传的原始文档文件")],
     title: Annotated[str | None, Form(description="可选自定义文档标题，默认取上传文件名")] = None,
     mime_type: Annotated[str | None, Form(description="可选文档 MIME 类型，默认取表单文件类型")] = None,
+    effective_date: Annotated[date | None, Form(description="可选文档生效日期（YYYY-MM-DD）")] = None,
     vision_policy: Annotated[
         Literal["strict", "allow_partial"],
         Form(description="混合扫描页策略（strict / allow_partial）"),
@@ -263,6 +283,7 @@ async def upload_document_multipart(
                 target_doc_uid=target_doc_uid or None,
                 expected_version=expected_version,
                 submission_key=idempotency_key,
+                effective_date=effective_date,
                 vision_policy=vision_policy,
                 caller_tags=caller_tags,
                 directory_id=directory_id or None,
@@ -320,7 +341,7 @@ async def read_documents_list(
 async def patch_document_metadata(
     doc_uid: Annotated[str, Path(min_length=1, max_length=36, description="文档全局唯一标识")],
     payload: DocumentMetadataUpdateIn,
-    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    scope: Annotated[TenantScope, Depends(require_write_scope)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> JSONResponse:
     """持久化更新文档标签与归属目录并同步刷新检索切块分面。"""
@@ -343,7 +364,7 @@ async def patch_document_metadata(
 async def trigger_reparse_document(
     request: Request,
     doc_uid: Annotated[str, Path(min_length=1, max_length=36, description="文档全局唯一标识")],
-    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    scope: Annotated[TenantScope, Depends(require_write_scope)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
     idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key", max_length=128)] = None,
     wait_timeout_ms: Annotated[int, Query(ge=0, le=60000)] = 0,
@@ -473,6 +494,8 @@ async def read_document_page_preview(
             "Cache-Control": "private, max-age=300",
             "ETag": f'"{preview["etag"]}"',
             "X-Preview-Renderer": preview["renderer"],
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "sandbox; default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'",
         },
     )
 
@@ -487,7 +510,7 @@ async def read_document_raw(
     scope: Annotated[TenantScope, Depends(get_tenant_scope)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> Response:
-    """按租户与知识库隔离范围返回上传时的原始二进制文档。"""
+    """按租户与知识库隔离范围返回上传时的原始二进制文档（对 HTML/SVG 等主动脚本类型强制下载并加沙箱头防同源 XSS）。"""
     settings: BaseConfig = getattr(request.app.state, "settings", None) or get_config()
     storage_client = getattr(request.app.state, "rustfs_client", None)
     raw = await get_document_raw_file(
@@ -500,11 +523,16 @@ async def read_document_raw(
         settings=settings,
     )
     encoded_name = quote(str(raw["filename"]))
+    raw_media_type = str(raw["media_type"])
+    normalized_media = raw_media_type.split(";", 1)[0].strip().lower()
+    disposition = "inline" if normalized_media in _SAFE_INLINE_RAW_MIME_TYPES else "attachment"
     return Response(
         content=raw["content"],
-        media_type=str(raw["media_type"]),
+        media_type=raw_media_type,
         headers={
-            "Content-Disposition": f"inline; filename*=UTF-8''{encoded_name}",
+            "Content-Disposition": f"{disposition}; filename*=UTF-8''{encoded_name}",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "sandbox; default-src 'none'",
             "Cache-Control": "private, max-age=300",
         },
     )
@@ -543,10 +571,10 @@ async def read_document_chunks(
 async def remove_document(
     request: Request,
     doc_uid: Annotated[str, Path(min_length=1, max_length=36, description="文档全局唯一标识")],
-    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    scope: Annotated[TenantScope, Depends(require_admin_scope)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> JSONResponse:
-    """将文档标记为已删除、清除索引切块并写入 DELETE_VERSION 事务发件箱。"""
+    """将文档标记为已删除、清除索引切块并写入 DELETE_VERSION 事务发件箱（需管理员或运维角色）。"""
     settings: BaseConfig = getattr(request.app.state, "settings", None) or get_config()
     storage_client = getattr(request.app.state, "rustfs_client", None)
     opensearch_gateway = getattr(request.app.state, "opensearch_gateway", None)
@@ -555,6 +583,8 @@ async def remove_document(
         tenant_id=scope.tenant_id,
         kb_id=scope.kb_id,
         doc_uid=doc_uid,
+        actor=scope.principal_id,
+        is_admin=scope.is_admin,
         settings=settings,
         opensearch_gateway=opensearch_gateway,
         storage_client=storage_client,
@@ -590,7 +620,7 @@ async def read_ingest_run(
 async def request_cancel_ingest_run(
     request: Request,
     run_uid: Annotated[str, Path(min_length=1, max_length=36, description="入库执行唯一标识")],
-    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    scope: Annotated[TenantScope, Depends(require_write_scope)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> JSONResponse:
     """按租户与知识库隔离范围将待执行或运行中的入库任务标记为 CANCELLED，触发窗口边界安全中止。"""
@@ -599,6 +629,7 @@ async def request_cancel_ingest_run(
         tenant_id=scope.tenant_id,
         kb_id=scope.kb_id,
         run_uid=run_uid,
+        actor=scope.principal_id,
         trace_id=getattr(request.state, "trace_id", None),
     )
     return api_response(data=cancel_data)

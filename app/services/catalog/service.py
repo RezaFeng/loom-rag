@@ -17,16 +17,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_config
 from app.core.custom_exception import CustomException
-from app.core.enums import DocumentIngestStatus, DocumentLifecycleStatus
+from app.core.enums import DocumentIngestStatus, DocumentLifecycleStatus, IngestRunStatus
 from app.models.base import shanghai_now
 from app.models.catalog import KbCatalog, KbDirectory
-from app.models.document import KbDocBuild, KbDocTree, KbDocument
+from app.models.document import KbActivePointer, KbDocBuild, KbDocTree, KbDocument, KbIngestRun
 from app.models.ontology import KbConcept, KbOntologyRule
 from app.models.release import KbBinding, KbRelease
 from app.models.taxonomy import KbTableMeta
-from app.pipelines.templates import DEFAULT_RELEASE_DEFINITION
+from app.pipelines.templates import DEFAULT_RELEASE_CODE, DEFAULT_RELEASE_DEFINITION
 from app.services.access import record_audit_log
-from app.services.releases import ensure_default_binding, register_immutable_release, switch_binding_cas
+from app.services.releases import register_immutable_release, switch_binding_cas
 
 
 def _compute_definition_digest(payload: dict[str, Any]) -> str:
@@ -195,7 +195,6 @@ async def list_knowledge_bases(
 
     all_kb_ids = set(catalog_by_kb.keys()) | binding_kbs | release_kbs | doc_kbs | concept_kbs
     if not all_kb_ids:
-        await ensure_default_binding(db, tenant_id, "default-kb")
         all_kb_ids = {"default-kb"}
 
     if "*" not in authorized_kb_ids:
@@ -204,7 +203,31 @@ async def list_knowledge_bases(
 
     results: list[dict[str, Any]] = []
     for kb_id in sorted(all_kb_ids):
-        binding, release = await ensure_default_binding(db, tenant_id, kb_id)
+        # 严格只读查询绑定与发布快照，禁止在 GET 列表路径隐式 INSERT/COMMIT
+        binding = (
+            await db.execute(
+                select(KbBinding).where(
+                    KbBinding.tenant_id == tenant_id,
+                    KbBinding.kb_id == kb_id,
+                ),
+            )
+        ).scalar_one_or_none()
+        release: KbRelease | None = None
+        if binding is not None:
+            release = (
+                await db.execute(
+                    select(KbRelease).where(
+                        KbRelease.tenant_id == tenant_id,
+                        KbRelease.kb_id == kb_id,
+                        KbRelease.release_code == binding.active_release_code,
+                    ),
+                )
+            ).scalar_one_or_none()
+        active_generation = int(binding.active_generation) if binding is not None else 1
+        active_release_code = str(binding.active_release_code) if binding is not None else DEFAULT_RELEASE_CODE
+        binding_revision = int(binding.revision) if binding is not None else 1
+        release_version = int(release.release_version) if release is not None else 1
+
         docs = list(
             (
                 await db.execute(
@@ -219,8 +242,68 @@ async def list_knowledge_bases(
             .all(),
         )
         doc_count = len(docs)
-        parsing_count = sum(1 for doc in docs if doc.ingest_status in (DocumentIngestStatus.PROCESSING.value, DocumentIngestStatus.QUEUED.value))
-        active_build_uids = [doc.active_build_uid for doc in docs if doc.active_build_uid]
+        doc_uids = [doc.doc_uid for doc in docs]
+
+        # 从权威 KbActivePointer 派生当前生效代际的 active_build_uids（无指针的旧夹具按 gen-1 兜底）
+        active_build_uids: list[str] = []
+        parsing_count = 0
+        if doc_uids:
+            pointer_rows = list(
+                (
+                    await db.execute(
+                        select(KbActivePointer).where(
+                            KbActivePointer.tenant_id == tenant_id,
+                            KbActivePointer.kb_id == kb_id,
+                            KbActivePointer.doc_uid.in_(doc_uids),
+                        ),
+                    )
+                )
+                .scalars()
+                .all(),
+            )
+            pointers_by_doc: dict[str, dict[int, str]] = {}
+            for ptr in pointer_rows:
+                pointers_by_doc.setdefault(str(ptr.doc_uid), {})[int(ptr.generation)] = str(ptr.active_build_uid)
+            for doc in docs:
+                doc_ptrs = pointers_by_doc.get(doc.doc_uid)
+                if doc_ptrs:
+                    resolved_buid = doc_ptrs.get(active_generation)
+                    if resolved_buid:
+                        active_build_uids.append(resolved_buid)
+                elif active_generation == 1 and doc.active_build_uid:
+                    active_build_uids.append(str(doc.active_build_uid))
+
+            # 从权威 KbIngestRun 派生最新入库解析中计数（无 run 记录的遗留文档回退旧列）
+            run_rows = list(
+                (
+                    await db.execute(
+                        select(KbIngestRun)
+                        .where(
+                            KbIngestRun.tenant_id == tenant_id,
+                            KbIngestRun.kb_id == kb_id,
+                            KbIngestRun.doc_uid.in_(doc_uids),
+                        )
+                        .order_by(KbIngestRun.id.desc()),
+                    )
+                )
+                .scalars()
+                .all(),
+            )
+            latest_run_by_doc: dict[str, KbIngestRun] = {}
+            for run in run_rows:
+                latest_run_by_doc.setdefault(str(run.doc_uid), run)
+            active_run_statuses = {
+                IngestRunStatus.QUEUED.value,
+                IngestRunStatus.RUNNING.value,
+                IngestRunStatus.RETRY_WAIT.value,
+            }
+            for doc in docs:
+                latest_run = latest_run_by_doc.get(doc.doc_uid)
+                if latest_run is not None:
+                    if str(latest_run.run_status) in active_run_statuses:
+                        parsing_count += 1
+                elif doc.ingest_status in (DocumentIngestStatus.PROCESSING.value, DocumentIngestStatus.QUEUED.value):
+                    parsing_count += 1
         chunk_count = 0
         total_tokens = 0
         table_count = 0
@@ -281,9 +364,9 @@ async def list_knowledge_bases(
             or 0,
         )
 
-        dep_lock = dict(release.dependency_lock_json or {})
+        dep_lock = dict(release.dependency_lock_json or {}) if release is not None else {}
         console_meta = dict(dep_lock.get("console_meta") or {})
-        index_contract = dict(release.index_contract_json or {})
+        index_contract = dict(release.index_contract_json or {}) if release is not None else dict(DEFAULT_RELEASE_DEFINITION.get("index_contract", {}))
         embedding_raw = index_contract.get("embedding")
         embedding_cfg: dict[str, Any] = embedding_raw if isinstance(embedding_raw, dict) else {}
         default_emb = str(embedding_cfg.get("model") or "sparse_local_v1")
@@ -292,13 +375,19 @@ async def list_knowledge_bases(
             default_emb = configured_emb
 
         catalog = catalog_by_kb.get(kb_id)
-        latest_ts = binding.update_time or binding.create_time or shanghai_now()
-        if catalog is not None and catalog.update_time and (latest_ts is None or catalog.update_time > latest_ts):
+        latest_ts = (binding.update_time or binding.create_time) if binding is not None else None
+        if (
+            catalog is not None
+            and catalog.update_time is not None
+            and (latest_ts is None or catalog.update_time.replace(tzinfo=None) > latest_ts.replace(tzinfo=None))
+        ):
             latest_ts = catalog.update_time
         for doc in docs:
             candidate_ts = doc.update_time or doc.create_time
-            if candidate_ts is not None and (latest_ts is None or candidate_ts > latest_ts):
+            if candidate_ts is not None and (latest_ts is None or candidate_ts.replace(tzinfo=None) > latest_ts.replace(tzinfo=None)):
                 latest_ts = candidate_ts
+        if latest_ts is None:
+            latest_ts = shanghai_now()
 
         resolved_name = catalog.name if catalog is not None else str(console_meta.get("name") or kb_id)
         resolved_template = catalog.template_name if catalog is not None else str(console_meta.get("template_name") or "制度标准解析模板")
@@ -317,10 +406,10 @@ async def list_knowledge_bases(
                 "chunk_count": chunk_count,
                 "table_count": table_count,
                 "total_tokens": total_tokens,
-                "config_version": f"配置 v{int(release.release_version)}",
-                "active_release_code": binding.active_release_code,
-                "active_generation": int(binding.active_generation),
-                "revision": int(binding.revision),
+                "config_version": f"配置 v{release_version}",
+                "active_release_code": active_release_code,
+                "active_generation": active_generation,
+                "revision": binding_revision,
                 "ontology_enabled": ontology_enabled,
                 "status": "parsing" if parsing_count > 0 else "normal",
                 "updated_at": latest_ts.isoformat() if latest_ts is not None else shanghai_now().isoformat(),

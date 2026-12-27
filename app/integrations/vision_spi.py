@@ -474,7 +474,7 @@ class _BaseVisionProvider:
             payload["max_tokens"] = max(1, int(max_tokens))
         return payload
 
-    async def _invoke(self, payload: dict[str, Any]) -> dict[str, Any]:
+    async def _invoke(self, payload: dict[str, Any], *, bypass_qos: bool = False) -> dict[str, Any]:
         """优先调用可注入本地传输函数，否则经 ModelGatewayClient 发送异步 HTTP 请求。"""
         if self._transport is not None:
             raw_resp = self._transport(payload)
@@ -496,6 +496,7 @@ class _BaseVisionProvider:
             payload=payload,
             timeout_seconds=self.timeout_seconds,
             compartment=CircuitCompartment.VISION,
+            bypass_qos=bypass_qos,
         )
 
     async def parse_page(
@@ -507,6 +508,7 @@ class _BaseVisionProvider:
         prefer_layout: bool = False,
         prompt: str | None = None,
         max_tokens: int | None = None,
+        bypass_qos: bool = False,
     ) -> VisionPageResult:
         """解析单页或单元素图像并返回结构化结果。"""
         if page_no < 1:
@@ -522,7 +524,7 @@ class _BaseVisionProvider:
             prompt=prompt,
             max_tokens=max_tokens,
         )
-        response = await self._invoke(payload)
+        response = await self._invoke(payload, bypass_qos=bypass_qos)
         text = _extract_response_text(response)
         tables = _coerce_tables(response.get("tables"))
         bbox_precision = _coerce_bbox_precision(
@@ -651,6 +653,7 @@ class QwenVlmFallbackProvider(_BaseVisionProvider):
         prefer_layout: bool = False,
         prompt: str | None = None,
         max_tokens: int | None = None,
+        bypass_qos: bool = False,
     ) -> VisionPageResult:
         """执行 VLM 页面/元素解析并应用 N-gram 重复循环熔断与精度降级保护。"""
         raw_result = await super().parse_page(
@@ -660,6 +663,7 @@ class QwenVlmFallbackProvider(_BaseVisionProvider):
             prefer_layout=prefer_layout,
             prompt=prompt,
             max_tokens=max_tokens,
+            bypass_qos=bypass_qos,
         )
         # 防幻觉铁笼：多模态大模型兜底绝不允许伪造单元格级 EXACT_ELEMENT 坐标
         if raw_result.bbox_precision == BBoxPrecision.EXACT_ELEMENT:
@@ -1077,6 +1081,8 @@ class VisionProviderRegistry:
                 parse_kwargs["prompt"] = prompt
             if max_tokens is not None and ("max_tokens" in sig.parameters or has_var_kw):
                 parse_kwargs["max_tokens"] = max_tokens
+            if governor is not None and ("bypass_qos" in sig.parameters or has_var_kw):
+                parse_kwargs["bypass_qos"] = True
         except (TypeError, ValueError):
             pass
 

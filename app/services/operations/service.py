@@ -14,13 +14,39 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import BaseConfig, get_config
 from app.core.custom_exception import CustomException
-from app.core.enums import DocumentIngestStatus, DocumentLifecycleStatus
+from app.core.enums import DocumentIngestStatus, DocumentLifecycleStatus, IngestRunStatus
 from app.integrations.qos import QoSGovernor
 from app.models.base import shanghai_now
 from app.models.document import KbDocument, KbIngestRun
 from app.models.operations import KbQosPolicy
 from app.models.outbox import KbOutboxEvent
 from app.services.access import record_audit_log
+
+
+async def apply_persisted_qos_policy_readonly(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    governor: QoSGovernor,
+    policy_scope: str = "default",
+) -> bool:
+    """纯只读查询持久化 QoS 策略并同步到治理器，避免 Worker 路径产生额外建行写放大。"""
+    policy = (
+        await db.execute(
+            select(KbQosPolicy).where(
+                KbQosPolicy.tenant_id == tenant_id,
+                KbQosPolicy.policy_scope == policy_scope,
+            ),
+        )
+    ).scalar_one_or_none()
+    if policy is None:
+        return False
+    governor.update_runtime_policy(
+        day_bulk_quota=int(policy.day_bulk_quota),
+        night_bulk_quota=int(policy.night_bulk_quota),
+        pause_bulk=bool(policy.pause_bulk),
+    )
+    return True
 
 
 async def sync_qos_policy_from_db(
@@ -282,7 +308,16 @@ async def get_monitor_overview(
 
     runs_stmt = select(KbIngestRun).where(KbIngestRun.tenant_id == tenant_id)
     events_stmt = select(KbOutboxEvent).where(KbOutboxEvent.tenant_id == tenant_id)
-    abnormal_stmt = select(KbDocument).where(
+    abnormal_runs_stmt = select(KbIngestRun).where(
+        KbIngestRun.tenant_id == tenant_id,
+        or_(
+            KbIngestRun.run_status.in_(
+                [IngestRunStatus.FAILED.value, IngestRunStatus.POISONED.value],
+            ),
+            KbIngestRun.crash_count > 0,
+        ),
+    )
+    legacy_abnormal_stmt = select(KbDocument).where(
         KbDocument.tenant_id == tenant_id,
         KbDocument.lifecycle_status != DocumentLifecycleStatus.DELETED.value,
         or_(
@@ -296,11 +331,88 @@ async def get_monitor_overview(
         allowed_list = list(authorized_kb_ids)
         runs_stmt = runs_stmt.where(KbIngestRun.kb_id.in_(allowed_list))
         events_stmt = events_stmt.where(KbOutboxEvent.kb_id.in_(allowed_list))
-        abnormal_stmt = abnormal_stmt.where(KbDocument.kb_id.in_(allowed_list))
+        abnormal_runs_stmt = abnormal_runs_stmt.where(KbIngestRun.kb_id.in_(allowed_list))
+        legacy_abnormal_stmt = legacy_abnormal_stmt.where(KbDocument.kb_id.in_(allowed_list))
 
     recent_runs = list((await db.execute(runs_stmt.order_by(KbIngestRun.id.desc()).limit(20))).scalars().all())
     recent_events = list((await db.execute(events_stmt.order_by(KbOutboxEvent.id.desc()).limit(20))).scalars().all())
-    abnormal_docs = list((await db.execute(abnormal_stmt.order_by(KbDocument.id.desc()).limit(20))).scalars().all())
+    abnormal_run_rows = list((await db.execute(abnormal_runs_stmt.order_by(KbIngestRun.id.desc()).limit(100))).scalars().all())
+    legacy_abnormal_docs = list((await db.execute(legacy_abnormal_stmt.order_by(KbDocument.id.desc()).limit(20))).scalars().all())
+
+    # 权威派生异常文档：仅当文档最新一次 KbIngestRun 处于 FAILED/POISONED 或 crash_count > 0 时标记异常
+    candidate_doc_uids = {str(run.doc_uid) for run in abnormal_run_rows} | {str(doc.doc_uid) for doc in legacy_abnormal_docs}
+    abnormal_items: list[dict[str, Any]] = []
+    if candidate_doc_uids:
+        live_docs = list(
+            (
+                await db.execute(
+                    select(KbDocument).where(
+                        KbDocument.tenant_id == tenant_id,
+                        KbDocument.doc_uid.in_(list(candidate_doc_uids)),
+                        KbDocument.lifecycle_status != DocumentLifecycleStatus.DELETED.value,
+                    ),
+                )
+            )
+            .scalars()
+            .all(),
+        )
+        live_docs_by_uid = {str(doc.doc_uid): doc for doc in live_docs}
+        latest_run_by_doc: dict[str, KbIngestRun] = {}
+        if live_docs_by_uid:
+            all_candidate_runs = list(
+                (
+                    await db.execute(
+                        select(KbIngestRun)
+                        .where(
+                            KbIngestRun.tenant_id == tenant_id,
+                            KbIngestRun.doc_uid.in_(list(live_docs_by_uid.keys())),
+                        )
+                        .order_by(KbIngestRun.id.desc()),
+                    )
+                )
+                .scalars()
+                .all(),
+            )
+            for run in all_candidate_runs:
+                latest_run_by_doc.setdefault(str(run.doc_uid), run)
+
+        abnormal_run_statuses = {IngestRunStatus.FAILED.value, IngestRunStatus.POISONED.value}
+        for doc in live_docs:
+            latest_run = latest_run_by_doc.get(str(doc.doc_uid))
+            if latest_run is not None:
+                run_status = str(latest_run.run_status)
+                crash_count = int(latest_run.crash_count or 0)
+                if run_status not in abnormal_run_statuses and crash_count <= 0:
+                    continue
+                updated_ts = latest_run.update_time or latest_run.create_time or doc.update_time or doc.create_time or shanghai_now()
+                abnormal_items.append(
+                    {
+                        "doc_uid": doc.doc_uid,
+                        "kb_id": doc.kb_id,
+                        "title": doc.title,
+                        "ingest_status": run_status,
+                        "crash_count": crash_count,
+                        "run_uid": latest_run.run_uid,
+                        "error_detail": latest_run.error_detail,
+                        "updated_at": updated_ts.isoformat(),
+                    },
+                )
+            elif doc.ingest_status in (DocumentIngestStatus.FAILED.value, DocumentIngestStatus.POISONED.value) or int(doc.crash_count or 0) > 0:
+                updated_ts = doc.update_time or doc.create_time or shanghai_now()
+                abnormal_items.append(
+                    {
+                        "doc_uid": doc.doc_uid,
+                        "kb_id": doc.kb_id,
+                        "title": doc.title,
+                        "ingest_status": doc.ingest_status,
+                        "crash_count": int(doc.crash_count or 0),
+                        "run_uid": None,
+                        "error_detail": None,
+                        "updated_at": updated_ts.isoformat(),
+                    },
+                )
+        abnormal_items.sort(key=lambda item: item["updated_at"], reverse=True)
+        abnormal_items = abnormal_items[:20]
 
     doc_uids = {run.doc_uid for run in recent_runs} | {ev.doc_uid for ev in recent_events}
     doc_titles: dict[str, str] = {}
@@ -321,6 +433,8 @@ async def get_monitor_overview(
         activity.append(
             {
                 "id": f"run-{run.run_uid}",
+                "kind": "run",
+                "run_uid": run.run_uid,
                 "seq": int(run.id),
                 "time": ts.strftime("%m-%d %H:%M:%S"),
                 "kb_id": run.kb_id,
@@ -333,15 +447,26 @@ async def get_monitor_overview(
     for ev in recent_events:
         ts = ev.update_time or ev.create_time or shanghai_now()
         done = int(ev.done_mask) >= int(ev.target_mask)
+        raw_target_status = str(getattr(ev, "target_status", "") or "").upper()
+        if raw_target_status == "DEAD":
+            ev_status = "DEAD"
+        elif done or raw_target_status == "DELIVERED":
+            ev_status = "DONE"
+        elif raw_target_status == "RETRY_WAIT":
+            ev_status = "RETRY_WAIT"
+        else:
+            ev_status = "PENDING"
         activity.append(
             {
                 "id": f"ev-{ev.id}",
+                "kind": "outbox",
+                "event_id": int(ev.id),
                 "seq": int(ev.id),
                 "time": ts.strftime("%m-%d %H:%M:%S"),
                 "kb_id": ev.kb_id,
                 "queue_label": ev.event_type,
                 "title": f"{doc_titles.get(ev.doc_uid, ev.doc_uid)}（事件 #{int(ev.id)}）",
-                "status": "DONE" if done else "PENDING",
+                "status": ev_status,
                 "error_detail": ev.last_error,
             },
         )
@@ -353,15 +478,5 @@ async def get_monitor_overview(
         "total_engine_count": len(engines),
         "qos": qos_snapshot,
         "activity": activity[:25],
-        "abnormal_documents": [
-            {
-                "doc_uid": doc.doc_uid,
-                "kb_id": doc.kb_id,
-                "title": doc.title,
-                "ingest_status": doc.ingest_status,
-                "crash_count": int(doc.crash_count),
-                "updated_at": (doc.update_time or doc.create_time or shanghai_now()).isoformat(),
-            }
-            for doc in abnormal_docs
-        ],
+        "abnormal_documents": abnormal_items,
     }

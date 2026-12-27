@@ -46,7 +46,7 @@ async def retrieve_knowledge(
         authorized_kb_ids=scope.authorized_kb_ids,
         tag_filters=payload.tag_filters,
         query_facts=payload.query_facts,
-        debug_trace=payload.debug_trace,
+        debug_trace=bool(payload.debug_trace and scope.is_admin),
         opensearch_gateway=opensearch_gateway,
         model_gateway=model_gateway,
         settings=settings,

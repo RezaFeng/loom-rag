@@ -180,7 +180,7 @@ def test_tenant_scope_authorized_kb_intersection(isolated_db: Path) -> None:
         assert ok_resp.json() == {
             "tenant_id": "tenant-a",
             "kb_id": "kb-security",
-            "authorized_kb_ids": ["kb-security"],
+            "authorized_kb_ids": ["kb-finance", "kb-hr", "kb-security"],
             "allow_historical": True,
         }
 
@@ -322,7 +322,7 @@ def test_tenant_scope_service_token_mode(isolated_db: Path) -> None:
         assert gateway_resp.json() == {
             "tenant_id": "tenant-from-gw",
             "kb_id": "kb-finance",
-            "authorized_kb_ids": ["kb-finance"],
+            "authorized_kb_ids": ["kb-finance", "kb-hr"],
             "allow_historical": True,
         }
 
@@ -361,26 +361,36 @@ def test_tenant_scope_gateway_hmac_mode(isolated_db: Path) -> None:
             "kb-security",
         ],
         allow_historical=True,
+        principal_id="gw-user-1",
+        role="operator",
+        method="GET",
+        path="/v1/test-hmac-scope",
     )
     base_headers = {
         "X-Tenant-Id": "tenant-hmac",
         "X-KB-ID": "kb-security",
         "X-Authorized-Kb-Ids": "kb-security, kb-general",
         "X-Allow-Historical": "true",
+        "X-Principal-ID": "gw-user-1",
+        "X-Principal-Role": "operator",
         "X-Gateway-Timestamp": str(now_ts),
         "X-Gateway-Signature": valid_sig,
     }
 
     with TestClient(app) as client:
-        # 1. 合法签名返回 200 与预期 TenantScope
+        # 1. 合法签名返回 200 与完整多 KB 授权集合
         ok_resp = client.get("/v1/test-hmac-scope", headers=base_headers)
         assert ok_resp.status_code == 200
         assert ok_resp.json() == {
             "tenant_id": "tenant-hmac",
             "kb_id": "kb-security",
-            "authorized_kb_ids": ["kb-security"],
+            "authorized_kb_ids": ["kb-general", "kb-security"],
             "allow_historical": True,
         }
+
+        # 1b. 篡改 X-Principal-Role 或 X-Principal-ID 返回 401
+        assert client.get("/v1/test-hmac-scope", headers={**base_headers, "X-Principal-Role": "admin"}).status_code == 401
+        assert client.get("/v1/test-hmac-scope", headers={**base_headers, "X-Principal-ID": "evil"}).status_code == 401
 
         # 2. 篡改 X-Tenant-Id 返回 401
         tampered_tenant = {

@@ -662,6 +662,38 @@ async def list_executable_rules(
 # ---------------------------------------------------------------------------
 
 
+async def _resolve_non_active_source_doc_uids(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    visible_kbs: Sequence[str],
+    candidate_doc_uids: set[str],
+) -> set[str]:
+    """查询来源文档集合中在库内存在但已非生效（已删/已废止/级联失活/未到生效日）的文档标识。"""
+    cleaned_uids = sorted({uid.strip() for uid in candidate_doc_uids if uid and uid.strip()})
+    if not cleaned_uids or not visible_kbs:
+        return set()
+    today = shanghai_now().date()
+    doc_rows = list(
+        (
+            await db.execute(
+                select(KbDocument).where(
+                    KbDocument.tenant_id == tenant_id,
+                    KbDocument.kb_id.in_(list(visible_kbs)),
+                    KbDocument.doc_uid.in_(cleaned_uids),
+                ),
+            )
+        )
+        .scalars()
+        .all(),
+    )
+    blocked: set[str] = set()
+    for doc in doc_rows:
+        if doc.lifecycle_status != DocumentLifecycleStatus.ACTIVE.value or (doc.effective_date is not None and doc.effective_date > today):
+            blocked.add(str(doc.doc_uid))
+    return blocked
+
+
 async def load_certified_terms_and_matched_processes(
     db: AsyncSession,
     *,
@@ -694,7 +726,7 @@ async def load_certified_terms_and_matched_processes(
     haystack = " ".join([query or "", *(t or "" for t in hit_texts)]).lower()
     hit_doc_set = {str(d).strip() for d in hit_doc_uids if str(d).strip()}
 
-    # 1. 加载已认证/已上线术语
+    # 1. 加载已认证/已上线术语，并过滤已废止/已删除/未生效来源文档的幽灵术语
     concept_rows = list(
         (
             await db.execute(
@@ -709,9 +741,34 @@ async def load_certified_terms_and_matched_processes(
         .scalars()
         .all(),
     )
+    # 2. 加载匹配的流程契约卡
+    proc_rows = list(
+        (
+            await db.execute(
+                select(KbOntologyProcess).where(
+                    KbOntologyProcess.tenant_id == tenant_id,
+                    KbOntologyProcess.kb_id.in_(visible_kbs),
+                    KbOntologyProcess.review_status.in_(_ACTIVE_ONTOLOGY_STATUSES),
+                    or_(KbOntologyProcess.is_deleted.is_(None), KbOntologyProcess.is_deleted == 0),
+                ),
+            )
+        )
+        .scalars()
+        .all(),
+    )
+    source_doc_candidates = {str(c.source_doc_uid) for c in concept_rows if c.source_doc_uid} | {str(p.source_doc_uid) for p in proc_rows if p.source_doc_uid}
+    blocked_source_docs = await _resolve_non_active_source_doc_uids(
+        db,
+        tenant_id=tenant_id,
+        visible_kbs=visible_kbs,
+        candidate_doc_uids=source_doc_candidates,
+    )
+
     certified_terms: list[dict[str, Any]] = []
     seen_codes: set[str] = set()
     for c in concept_rows:
+        if c.source_doc_uid and str(c.source_doc_uid) in blocked_source_docs:
+            continue
         if c.concept_code in seen_codes:
             continue
         terms_to_check = [c.canonical_label, c.concept_code, *(str(a) for a in (c.aliases_json or []))]
@@ -731,24 +788,11 @@ async def load_certified_terms_and_matched_processes(
             },
         )
 
-    # 2. 加载匹配的流程契约卡
-    proc_rows = list(
-        (
-            await db.execute(
-                select(KbOntologyProcess).where(
-                    KbOntologyProcess.tenant_id == tenant_id,
-                    KbOntologyProcess.kb_id.in_(visible_kbs),
-                    KbOntologyProcess.review_status.in_(_ACTIVE_ONTOLOGY_STATUSES),
-                    or_(KbOntologyProcess.is_deleted.is_(None), KbOntologyProcess.is_deleted == 0),
-                ),
-            )
-        )
-        .scalars()
-        .all(),
-    )
     matched_processes: list[dict[str, Any]] = []
     seen_procs: set[str] = set()
     for p in proc_rows:
+        if p.source_doc_uid and str(p.source_doc_uid) in blocked_source_docs:
+            continue
         if p.process_code in seen_procs:
             continue
         stage_names = [str(s.get("code") or s.get("name") or s) if isinstance(s, dict) else str(s) for s in (p.stages_json or [])]
@@ -852,6 +896,7 @@ async def _load_process_and_rules_for_eval(
                 select(KbOntologyProcess).where(
                     KbOntologyProcess.tenant_id == tenant_id,
                     KbOntologyProcess.kb_id.in_(visible_kbs),
+                    KbOntologyProcess.review_status.in_(_ACTIVE_ONTOLOGY_STATUSES),
                     or_(KbOntologyProcess.is_deleted.is_(None), KbOntologyProcess.is_deleted == 0),
                 ),
             )
@@ -859,6 +904,15 @@ async def _load_process_and_rules_for_eval(
         .scalars()
         .all(),
     )
+    proc_source_docs = {str(row.source_doc_uid) for row in proc_rows if row.source_doc_uid}
+    blocked_proc_docs = await _resolve_non_active_source_doc_uids(
+        db,
+        tenant_id=tenant_id,
+        visible_kbs=visible_kbs,
+        candidate_doc_uids=proc_source_docs,
+    )
+    proc_rows = [row for row in proc_rows if not (row.source_doc_uid and str(row.source_doc_uid) in blocked_proc_docs)]
+
     # 主库优先覆盖继承库同名流程
     proc_by_code: dict[str, KbOntologyProcess] = {}
     for row in proc_rows:
@@ -894,6 +948,7 @@ async def _load_process_and_rules_for_eval(
                     KbOntologyRule.tenant_id == tenant_id,
                     KbOntologyRule.kb_id.in_(visible_kbs),
                     KbOntologyRule.process_code.in_(all_proc_codes),
+                    KbOntologyRule.review_status.in_(_ACTIVE_ONTOLOGY_STATUSES),
                     KbOntologyRule.system_to.is_(None),
                     or_(KbOntologyRule.is_deleted.is_(None), KbOntologyRule.is_deleted == 0),
                 ),
@@ -902,7 +957,14 @@ async def _load_process_and_rules_for_eval(
         .scalars()
         .all(),
     )
-    rule_specs = [_orm_rule_to_spec(r, is_inherited=(r.kb_id != primary_kb)) for r in rule_rows]
+    rule_source_docs = {str(r.doc_uid) for r in rule_rows if r.doc_uid}
+    blocked_rule_docs = await _resolve_non_active_source_doc_uids(
+        db,
+        tenant_id=tenant_id,
+        visible_kbs=visible_kbs,
+        candidate_doc_uids=rule_source_docs,
+    )
+    rule_specs = [_orm_rule_to_spec(r, is_inherited=(r.kb_id != primary_kb)) for r in rule_rows if not (r.doc_uid and str(r.doc_uid) in blocked_rule_docs)]
     return (target_spec, sub_specs, rule_specs)
 
 

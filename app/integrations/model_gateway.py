@@ -160,6 +160,7 @@ class ModelGatewayClient:
         priority: QoSPriority | str = QoSPriority.P0_ONLINE,
         compartment: CircuitCompartment | str | None = None,
         weight: int = WEIGHT_TEXT_UNIT,
+        bypass_qos: bool = False,
     ) -> dict[str, Any]:
         """向内网模型网关发送 JSON POST 请求并解析 JSON 响应。
 
@@ -171,6 +172,7 @@ class ModelGatewayClient:
             priority: 可选 QoS 调度优先级（默认 P0_ONLINE）。
             compartment: 可选熔断隔离舱，未指定时按路径自动推断。
             weight: 可选加权租约权重（默认文本权重 1）。
+            bypass_qos: 若调用方已在外层持有 QoS 租约则置 True 以避免重复扣减。
 
         Returns:
             解析后的 JSON 字典响应。
@@ -180,7 +182,7 @@ class ModelGatewayClient:
             ModelGatewayTimeoutError: 请求超过设定超时预算时抛出。
             ModelGatewayHTTPError: 模型服务返回非 2xx HTTP 状态码时抛出。
         """
-        governor = self.qos_governor
+        governor = None if bypass_qos else self.qos_governor
         resolved_compartment: CircuitCompartment | str = compartment if compartment is not None else self._infer_compartment(path)
         lease_token: LeaseToken | None = None
 

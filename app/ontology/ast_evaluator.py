@@ -68,6 +68,19 @@ _UNIT_FACTORS: dict[str, tuple[str, float]] = {
 }
 
 _QUANTITY_PATTERN = re.compile(r"^\s*([+-]?\d+(?:\.\d+)?)\s*([A-Za-z\u4e00-\u9fff]+)\s*$")
+_MAX_AST_NODES: int = 128
+_MAX_AST_DEPTH: int = 24
+_MAX_COLLECTION_LEN: int = 1024
+_MAX_STRING_LEN: int = 4096
+
+
+class _AstEvalRuntimeError(Exception):
+    """安全 AST 求值运行期异常（如除零、非法运算或资源超限），区别于开放世界缺槽位。"""
+
+
+def _is_number(value: Any) -> bool:
+    """判断值是否为非布尔数值（int / float）。"""
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
 class _UnknownSentinel:
@@ -124,7 +137,7 @@ def normalize_unit_value(value: Any) -> tuple[str | None, Any]:
 
 
 def validate_ast_expression(expression: str) -> tuple[bool, str | None]:
-    """静态校验表达式是否严格落在安全 AST 白名单内，拒绝任意函数调用与属性访问。"""
+    """静态校验表达式是否严格落在安全 AST 白名单与复杂度边界内，拒绝函数调用、属性访问及深层嵌套 DoS。"""
     cleaned = expression.strip()
     if not cleaned:
         return (False, "表达式不能为空")
@@ -134,12 +147,27 @@ def validate_ast_expression(expression: str) -> tuple[bool, str | None]:
         tree = ast.parse(cleaned, mode="eval")
     except SyntaxError as exc:
         return (False, f"表达式语法错误: {exc.msg}")
+    except (RecursionError, MemoryError):
+        return (False, "表达式嵌套层级过深或复杂度超限")
 
-    for node in ast.walk(tree):
+    stack: list[tuple[ast.AST, int]] = [(tree, 0)]
+    node_count = 0
+    while stack:
+        node, depth = stack.pop()
+        node_count += 1
+        if node_count > _MAX_AST_NODES:
+            return (False, f"表达式 AST 节点数超过 {_MAX_AST_NODES} 上限")
+        if depth > _MAX_AST_DEPTH:
+            return (False, f"表达式嵌套深度超过 {_MAX_AST_DEPTH} 上限")
         if not isinstance(node, _ALLOWED_AST_NODES):
             return (False, f"表达式包含白名单之外的非法语法节点: {type(node).__name__}")
         if isinstance(node, ast.Name) and node.id.startswith("__"):
             return (False, f"表达式禁止引用双下划线保留标识符: {node.id}")
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and len(node.value) > _MAX_STRING_LEN:
+            return (False, f"表达式字符串常量长度超过 {_MAX_STRING_LEN} 上限")
+        if isinstance(node, (ast.List, ast.Tuple, ast.Set)) and len(node.elts) > _MAX_COLLECTION_LEN:
+            return (False, f"表达式字面量容器元素数超过 {_MAX_COLLECTION_LEN} 上限")
+        stack.extend((child, depth + 1) for child in ast.iter_child_nodes(node))
     return (True, None)
 
 
@@ -151,15 +179,14 @@ def extract_expression_slots(expression: str) -> list[str]:
     tree = ast.parse(expression.strip(), mode="eval")
     slots: list[str] = []
     seen: set[str] = set()
-
-    def _visit(node: ast.AST) -> None:
+    stack: list[ast.AST] = [tree]
+    while stack:
+        node = stack.pop()
         if isinstance(node, ast.Name) and node.id not in seen:
             seen.add(node.id)
             slots.append(node.id)
-        for child in ast.iter_child_nodes(node):
-            _visit(child)
-
-    _visit(tree)
+        children = list(ast.iter_child_nodes(node))
+        stack.extend(reversed(children))
     return slots
 
 
@@ -233,10 +260,18 @@ def _eval_node(node: ast.AST, facts: Mapping[str, Any], missing: list[str]) -> A
         key = _eval_node(node.slice, facts, missing)
         if container is UNKNOWN or key is UNKNOWN:
             return UNKNOWN
+        if isinstance(container, Mapping):
+            if key not in container or container[key] is None:
+                if isinstance(node.value, ast.Name):
+                    slot_ref = f"{node.value.id}.{key}"
+                    if slot_ref not in missing:
+                        missing.append(slot_ref)
+                return UNKNOWN
+            return container[key]
         try:
             return container[key]
-        except (KeyError, IndexError, TypeError):
-            return UNKNOWN
+        except (KeyError, IndexError, TypeError) as exc:
+            raise _AstEvalRuntimeError(f"下标访问失败: {exc}") from exc
 
     if isinstance(node, ast.UnaryOp):
         operand = _eval_node(node.operand, facts, missing)
@@ -244,6 +279,8 @@ def _eval_node(node: ast.AST, facts: Mapping[str, Any], missing: list[str]) -> A
             return UNKNOWN
         if isinstance(node.op, ast.Not):
             return not bool(operand)
+        if not _is_number(operand):
+            raise _AstEvalRuntimeError(f"一元算术运算不支持非数值类型: {type(operand).__name__}")
         if isinstance(node.op, ast.UAdd):
             return +operand
         if isinstance(node.op, ast.USub):
@@ -255,19 +292,38 @@ def _eval_node(node: ast.AST, facts: Mapping[str, Any], missing: list[str]) -> A
         right = _eval_node(node.right, facts, missing)
         if left is UNKNOWN or right is UNKNOWN:
             return UNKNOWN
-        try:
-            if isinstance(node.op, ast.Add):
+        if isinstance(node.op, ast.Mult):
+            if not (_is_number(left) and _is_number(right)):
+                raise _AstEvalRuntimeError("乘法运算仅允许数值操作数，禁止字符串或容器重复放大")
+            return left * right
+        if isinstance(node.op, ast.Add):
+            if _is_number(left) and _is_number(right):
                 return left + right
-            if isinstance(node.op, ast.Sub):
-                return left - right
-            if isinstance(node.op, ast.Mult):
-                return left * right
-            if isinstance(node.op, ast.Div):
-                return UNKNOWN if right == 0 else left / right
-            if isinstance(node.op, ast.Mod):
-                return UNKNOWN if right == 0 else left % right
-        except TypeError:
-            return UNKNOWN
+            if isinstance(left, str) and isinstance(right, str):
+                if len(left) + len(right) > _MAX_STRING_LEN:
+                    raise _AstEvalRuntimeError(f"字符串拼接结果超过 {_MAX_STRING_LEN} 字符上限")
+                return left + right
+            if isinstance(left, list) and isinstance(right, list):
+                if len(left) + len(right) > _MAX_COLLECTION_LEN:
+                    raise _AstEvalRuntimeError(f"列表拼接结果超过 {_MAX_COLLECTION_LEN} 元素上限")
+                return left + right
+            if isinstance(left, tuple) and isinstance(right, tuple):
+                if len(left) + len(right) > _MAX_COLLECTION_LEN:
+                    raise _AstEvalRuntimeError(f"元组拼接结果超过 {_MAX_COLLECTION_LEN} 元素上限")
+                return left + right
+            raise _AstEvalRuntimeError("加法运算操作数类型不兼容")
+        if not (_is_number(left) and _is_number(right)):
+            raise _AstEvalRuntimeError("算术运算仅允许数值操作数")
+        if isinstance(node.op, ast.Sub):
+            return left - right
+        if isinstance(node.op, ast.Div):
+            if right == 0:
+                raise _AstEvalRuntimeError("表达式除法除数为零")
+            return left / right
+        if isinstance(node.op, ast.Mod):
+            if right == 0:
+                raise _AstEvalRuntimeError("表达式取模除数为零")
+            return left % right
         return UNKNOWN
 
     if isinstance(node, ast.BoolOp):
@@ -318,7 +374,12 @@ def evaluate_ast_expression(
 
     tree = ast.parse(cleaned, mode="eval")
     missing: list[str] = []
-    raw_value = _eval_node(tree, facts, missing)
+    try:
+        raw_value = _eval_node(tree, facts, missing)
+    except _AstEvalRuntimeError as exc:
+        return AstEvalResult(value=None, missing_slots=tuple(missing), expression=cleaned, error=str(exc))
+    except RecursionError:
+        return AstEvalResult(value=None, missing_slots=tuple(missing), expression=cleaned, error="表达式求值递归深度超限")
     if raw_value is UNKNOWN:
         return AstEvalResult(value=None, missing_slots=tuple(missing), expression=cleaned)
     return AstEvalResult(value=bool(raw_value), missing_slots=tuple(missing), expression=cleaned)

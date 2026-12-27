@@ -845,8 +845,6 @@ async def list_documents(
             stmt = stmt.where(KbDocument.lifecycle_status != DocumentLifecycleStatus.DELETED.value)
         if lifecycle_status and lifecycle_status.strip():
             stmt = stmt.where(KbDocument.lifecycle_status == lifecycle_status.strip().upper())
-        if ingest_status and ingest_status.strip():
-            stmt = stmt.where(KbDocument.ingest_status == ingest_status.strip().upper())
 
         all_docs = list((await db.execute(stmt.order_by(KbDocument.id.desc()))).scalars().all())
     except (SQLAlchemyError, OSError) as exc:
@@ -855,6 +853,64 @@ async def list_documents(
     if q and q.strip():
         keyword = q.strip().lower()
         all_docs = [doc for doc in all_docs if keyword in doc.title.lower() or (doc.std_series_key and keyword in doc.std_series_key.lower())]
+
+    ingest_status_filter = ingest_status.strip().upper() if ingest_status and ingest_status.strip() else None
+    if ingest_status_filter and all_docs:
+        try:
+            all_doc_uids = [doc.doc_uid for doc in all_docs]
+            all_kb_ids = sorted({doc.kb_id for doc in all_docs})
+            filter_gen_by_kb: dict[str, int] = {}
+            for target_kb in all_kb_ids:
+                filter_gen_by_kb[target_kb] = await resolve_active_generation(db, tenant_id=tenant_id, kb_id=target_kb)
+            filter_ptrs = list(
+                (
+                    await db.execute(
+                        select(KbActivePointer).where(
+                            KbActivePointer.tenant_id == tenant_id,
+                            KbActivePointer.doc_uid.in_(all_doc_uids),
+                        ),
+                    )
+                )
+                .scalars()
+                .all(),
+            )
+            filter_ptr_by_doc: dict[str, KbActivePointer] = {}
+            filter_docs_with_ptr: set[str] = set()
+            for ptr_row in filter_ptrs:
+                filter_docs_with_ptr.add(ptr_row.doc_uid)
+                if int(ptr_row.generation) == filter_gen_by_kb.get(ptr_row.kb_id, 1):
+                    filter_ptr_by_doc[ptr_row.doc_uid] = ptr_row
+            filter_latest_run_by_doc: dict[str, KbIngestRun] = {}
+            for run in (
+                (
+                    await db.execute(
+                        select(KbIngestRun).where(KbIngestRun.tenant_id == tenant_id, KbIngestRun.doc_uid.in_(all_doc_uids)).order_by(KbIngestRun.id.desc()),
+                    )
+                )
+                .scalars()
+                .all()
+            ):
+                if run.doc_uid not in filter_latest_run_by_doc:
+                    filter_latest_run_by_doc[run.doc_uid] = run
+        except (SQLAlchemyError, OSError) as exc:
+            raise_pg_unavailable(exc, stage="list_documents")
+
+        filtered_docs: list[KbDocument] = []
+        for doc in all_docs:
+            ptr_match = filter_ptr_by_doc.get(doc.doc_uid)
+            if doc.lifecycle_status == DocumentLifecycleStatus.DELETED.value:
+                derived_active_ver = 0
+            elif ptr_match is not None and ptr_match.active_build_uid:
+                derived_active_ver = int(ptr_match.active_doc_version or doc.active_version or 0)
+            elif doc.doc_uid not in filter_docs_with_ptr and filter_gen_by_kb.get(doc.kb_id, 1) == 1 and doc.active_build_uid:
+                derived_active_ver = int(doc.active_version or 0)
+            else:
+                derived_active_ver = 0
+            latest_run = filter_latest_run_by_doc.get(doc.doc_uid)
+            derived_status = derive_document_ingest_status(latest_run, active_version=derived_active_ver) if latest_run is not None else str(doc.ingest_status)
+            if derived_status.upper() == ingest_status_filter:
+                filtered_docs.append(doc)
+        all_docs = filtered_docs
 
     total = len(all_docs)
     offset = (max(1, page) - 1) * max(1, size)

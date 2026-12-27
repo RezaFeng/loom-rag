@@ -10,7 +10,7 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import TenantScope, get_db_session, get_tenant_scope
+from app.api.deps import TenantScope, get_db_session, get_tenant_scope, require_admin_scope
 from app.core.config import BaseConfig, get_config
 from app.core.custom_exception import CustomException
 from app.core.response import api_response
@@ -76,10 +76,10 @@ async def preview_release_evolution(
 )
 async def start_release_backfill(
     payload: ReleaseBackfillIn,
-    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    scope: Annotated[TenantScope, Depends(require_admin_scope)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> JSONResponse:
-    """基于 expected_revision CAS 设置 backfill_generation 与 target_release_code 并记录源快照。"""
+    """基于 expected_revision CAS 设置 backfill_generation 与 target_release_code 并记录源快照（需管理员或运维角色）。"""
     target_kb_id = payload.kb_id or scope.kb_id
     _assert_kb_authorized(scope, target_kb_id)
     result = await start_generation_backfill(
@@ -88,7 +88,7 @@ async def start_release_backfill(
         kb_id=target_kb_id,
         target_release_code=payload.target_release_code,
         expected_revision=payload.expected_revision,
-        actor=f"tenant:{scope.tenant_id}",
+        actor=scope.principal_id,
         trace_id=get_bound_trace_id(),
     )
     return api_response(data=result)
@@ -102,10 +102,10 @@ async def start_release_backfill(
 async def switch_release_generation(
     payload: ReleaseSwitchIn,
     request: Request,
-    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    scope: Annotated[TenantScope, Depends(require_admin_scope)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> JSONResponse:
-    """核验目标代际切块与增量水位后，通过 expected_revision CAS 一次性切换方案与代际。"""
+    """核验目标代际切块与增量水位后，通过 expected_revision CAS 一次性切换方案与代际（需管理员或运维角色）。"""
     target_kb_id = payload.kb_id or scope.kb_id
     _assert_kb_authorized(scope, target_kb_id)
     settings: BaseConfig = getattr(request.app.state, "settings", None) or get_config()
@@ -117,7 +117,7 @@ async def switch_release_generation(
         target_release_code=payload.target_release_code,
         target_generation=payload.target_generation,
         expected_revision=payload.expected_revision,
-        actor=f"tenant:{scope.tenant_id}",
+        actor=scope.principal_id,
         trace_id=get_bound_trace_id(),
         settings=settings,
     )
@@ -132,10 +132,10 @@ async def switch_release_generation(
 async def rollback_release_generation(
     payload: ReleaseRollbackIn,
     request: Request,
-    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    scope: Annotated[TenantScope, Depends(require_admin_scope)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> JSONResponse:
-    """拒绝未追平增量的过早回切；追平后通过 expected_revision CAS 安全恢复兼容方案与代际。"""
+    """拒绝未追平增量的过早回切；追平后通过 expected_revision CAS 安全恢复兼容方案与代际（需管理员或运维角色）。"""
     target_kb_id = payload.kb_id or scope.kb_id
     _assert_kb_authorized(scope, target_kb_id)
     settings: BaseConfig = getattr(request.app.state, "settings", None) or get_config()
@@ -147,7 +147,7 @@ async def rollback_release_generation(
         target_release_code=payload.target_release_code,
         target_generation=payload.target_generation,
         expected_revision=payload.expected_revision,
-        actor=f"tenant:{scope.tenant_id}",
+        actor=scope.principal_id,
         trace_id=get_bound_trace_id(),
         settings=settings,
     )

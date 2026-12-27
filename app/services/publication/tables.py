@@ -26,28 +26,25 @@ from app.pipelines.contracts import ChunkRecord, UnifiedDOM
 from app.utils.uuid_tools import deterministic_uuid5
 
 
-async def persist_structured_tables_for_build(
-    session: AsyncSession,
+async def extract_and_upload_structured_tables(
     *,
     tenant_id: str,
     kb_id: str,
     doc_uid: str,
-    doc_version: int,
     build_uid: str,
     dom: UnifiedDOM,
     chunks: Sequence[ChunkRecord] | None = None,
     storage: RustFSClient,
     min_rows: int = DEFAULT_MIN_STRUCTURED_TABLE_ROWS,
-) -> list[dict[str, Any]]:
-    """在文档入库构建阶段抽取达标大表、上传列存压缩对象并登记 KbTableMeta 目录行。"""
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """在事务外抽取达标结构化大表并上传列存 Parquet 对象至 RustFS，返回元数据载荷与已写入对象键清单。"""
     extracted_tables = extract_structured_tables(
         dom,
         chunks=chunks,
         min_rows=min_rows,
     )
-
-    # 先在事务外序列化并上传全部列存对象至 RustFS，避免持有 PG 写锁执行远端 I/O。
-    prepared_rows: list[tuple[KbTableMeta, dict[str, Any]]] = []
+    table_payloads: list[dict[str, Any]] = []
+    parquet_keys: list[str] = []
     for table in extracted_tables:
         table_uid = deterministic_uuid5(
             "table",
@@ -79,29 +76,44 @@ async def persist_structured_tables_for_build(
                 "table_uid": table_uid,
             },
         )
-        prepared_rows.append(
-            (
-                KbTableMeta(
-                    table_uid=table_uid,
-                    tenant_id=tenant_id,
-                    kb_id=kb_id,
-                    doc_uid=doc_uid,
-                    doc_version=doc_version,
-                    build_uid=build_uid,
-                    table_title=table.table_title,
-                    kv_context_json=table.kv_context,
-                    schema_json=table.schema_json,
-                    row_count=table.row_count,
-                    parquet_object_key=object_key,
-                ),
-                {
-                    "table_uid": table_uid,
-                    "table_title": table.table_title,
-                    "row_count": table.row_count,
-                    "parquet_object_key": object_key,
-                },
-            ),
+        parquet_keys.append(object_key)
+        table_payloads.append(
+            {
+                "table_uid": table_uid,
+                "table_title": table.table_title,
+                "kv_context_json": table.kv_context,
+                "schema_json": table.schema_json,
+                "row_count": table.row_count,
+                "parquet_object_key": object_key,
+            },
         )
+    return table_payloads, parquet_keys
+
+
+async def persist_structured_tables_for_build(
+    session: AsyncSession,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    doc_uid: str,
+    doc_version: int,
+    build_uid: str,
+    dom: UnifiedDOM,
+    chunks: Sequence[ChunkRecord] | None = None,
+    storage: RustFSClient,
+    min_rows: int = DEFAULT_MIN_STRUCTURED_TABLE_ROWS,
+) -> list[dict[str, Any]]:
+    """在文档入库构建阶段抽取达标大表、上传列存压缩对象并登记 KbTableMeta 目录行。"""
+    table_payloads, _ = await extract_and_upload_structured_tables(
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        doc_uid=doc_uid,
+        build_uid=build_uid,
+        dom=dom,
+        chunks=chunks,
+        storage=storage,
+        min_rows=min_rows,
+    )
 
     await session.execute(
         delete(KbTableMeta).where(
@@ -113,9 +125,30 @@ async def persist_structured_tables_for_build(
     )
 
     persisted_summaries: list[dict[str, Any]] = []
-    for row_obj, summary in prepared_rows:
-        session.add(row_obj)
-        persisted_summaries.append(summary)
+    for tbl in table_payloads:
+        session.add(
+            KbTableMeta(
+                table_uid=str(tbl["table_uid"]),
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                doc_uid=doc_uid,
+                doc_version=doc_version,
+                build_uid=build_uid,
+                table_title=str(tbl["table_title"]),
+                kv_context_json=dict(tbl["kv_context_json"]) if isinstance(tbl.get("kv_context_json"), dict) else None,
+                schema_json=dict(tbl["schema_json"]) if isinstance(tbl.get("schema_json"), dict) else {},
+                row_count=int(tbl["row_count"]),
+                parquet_object_key=str(tbl["parquet_object_key"]),
+            ),
+        )
+        persisted_summaries.append(
+            {
+                "table_uid": tbl["table_uid"],
+                "table_title": tbl["table_title"],
+                "row_count": tbl["row_count"],
+                "parquet_object_key": tbl["parquet_object_key"],
+            },
+        )
 
     return persisted_summaries
 
@@ -169,5 +202,6 @@ async def delete_structured_tables_for_document(
 
 __all__ = [
     "delete_structured_tables_for_document",
+    "extract_and_upload_structured_tables",
     "persist_structured_tables_for_build",
 ]

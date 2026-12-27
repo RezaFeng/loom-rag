@@ -28,6 +28,7 @@ from app.documents.decoders import (
     DocumentFormat,
     _check_zip_member_path_safe,
     _open_pillow_image_bounded,
+    _parse_xml_safe,
     count_tiff_pages,
     decode_doc,
     decode_docx,
@@ -577,7 +578,8 @@ def _precheck_zip_file_bounded(
     max_compression_ratio: float,
     max_entries: int,
 ) -> None:
-    """基于文件路径流式校验 ZIP/Office/OFD 容器边界、Zip Slip、加密条目与壳套图扫描件，零整包载入内存。"""
+    """基于文件路径流式校验 ZIP/Office/OFD 容器真实解压字节数、Zip Slip、XXE、加密条目与壳套图扫描件，零整包载入内存。"""
+    total_declared = 0
     total_uncompressed = 0
     media_count = 0
     visible_chars = 0
@@ -605,28 +607,65 @@ def _precheck_zip_file_bounded(
                         detail="ERR_ZIP_BOMB: 检测到异常压缩比，疑似 ZIP 炸弹",
                         custom_code=42204,
                     )
-                total_uncompressed += info.file_size
-                if total_uncompressed > max_uncompressed_bytes:
+                total_declared += max(0, int(info.file_size))
+                if total_declared > max_uncompressed_bytes:
                     raise CustomException(
                         status_code=422,
                         detail=f"ERR_ZIP_BOMB: 压缩包解压后总大小超过上限 {max_uncompressed_bytes} 字节",
                         custom_code=42204,
                     )
+
                 lower_name = name.lower()
-                if any(seg in lower_name for seg in ("/media/", "/res/")) and lower_name.endswith((".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp")):
+                is_media = any(seg in lower_name for seg in ("/media/", "/res/")) and lower_name.endswith(
+                    (".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp"),
+                )
+                if is_media:
                     media_count += 1
-                elif doc_format in _SHELL_SCAN_FORMATS and lower_name.endswith(".xml") and visible_chars < _SHELL_SCAN_MIN_CHARS:
-                    with zf.open(info, "r") as member:
-                        xml_sample = member.read(262_144)
+
+                if info.is_dir():
+                    continue
+
+                collect_xml = doc_format in _SHELL_SCAN_FORMATS and lower_name.endswith(".xml") and visible_chars < _SHELL_SCAN_MIN_CHARS
+                xml_buf = bytearray()
+                entry_actual_bytes = 0
+                with zf.open(info, "r") as member:
+                    while True:
+                        chunk = member.read(65_536)
+                        if not chunk:
+                            break
+                        entry_actual_bytes += len(chunk)
+                        total_uncompressed += len(chunk)
+                        if total_uncompressed > max_uncompressed_bytes:
+                            raise CustomException(
+                                status_code=422,
+                                detail=f"ERR_ZIP_BOMB: 压缩包真实解压总大小超过上限 {max_uncompressed_bytes} 字节",
+                                custom_code=42204,
+                            )
+                        if info.compress_size > 0 and (entry_actual_bytes / info.compress_size) > max_compression_ratio:
+                            raise CustomException(
+                                status_code=422,
+                                detail="ERR_ZIP_BOMB: 压缩包真实解压压缩比异常，疑似伪造头部的 ZIP 炸弹",
+                                custom_code=42204,
+                            )
+                        if collect_xml and len(xml_buf) < 262_144:
+                            remain = 262_144 - len(xml_buf)
+                            xml_buf.extend(chunk[:remain])
+
+                if collect_xml and xml_buf:
                     try:
-                        root = ET.fromstring(xml_sample)  # noqa: S314
+                        root = _parse_xml_safe(bytes(xml_buf))
                         text_content = "".join(root.itertext())
                         visible_chars += len(re.sub(r"\s+", "", text_content))
-                    except ET.ParseError:
-                        pass
+                    except ValueError as exc:
+                        if "DOCTYPE" in str(exc) or "ENTITY" in str(exc):
+                            raise CustomException(
+                                status_code=422,
+                                detail="ERR_UNSAFE_XML: 压缩包 XML 包含禁止的 DOCTYPE 或实体声明",
+                                custom_code=42204,
+                            ) from exc
     except CustomException:
         raise
-    except (zipfile.BadZipFile, zlib.error, OSError) as exc:
+    except (zipfile.BadZipFile, zlib.error, RuntimeError, OSError) as exc:
         raise CustomException(
             status_code=422,
             detail="ERR_BAD_ZIP: 压缩包或 Office/OFD 文件损坏，无法解压",
@@ -694,17 +733,50 @@ def _precheck_image_file_bounded(
         )
 
 
-def _precheck_ole2_file_bounded(file_path: Path, *, doc_format: DocumentFormat) -> None:
-    """基于文件路径直接检查 OLE2 复合文档完整性与加密标志，避免大文件整份载入内存。"""
+def _precheck_ole2_file_bounded(
+    file_path: Path,
+    *,
+    doc_format: DocumentFormat,
+    has_vision: bool = False,
+) -> None:
+    """基于文件路径检查 OLE2 复合文档完整性、OOXML/传统 Office 加密标志与壳套图扫描件。"""
     try:
         with olefile.OleFileIO(str(file_path)) as ole:
-            streams = {"/".join(entry).lower() for entry in ole.listdir()}
+            entries = ole.listdir()
+            streams = {"/".join(entry).lower() for entry in entries}
             if "encryptioninfo" in streams or "encryptedpackage" in streams:
                 raise CustomException(
                     status_code=422,
                     detail=f"ERR_ENCRYPTED_DOCUMENT: 检测到加密 {doc_format.value.upper()} 文档，请先解除密码保护",
                     custom_code=42202,
                 )
+            # 传统 Word (.doc): 检查 FibBase 偏移 10 字节处的 fEncrypted 标志位 (0x0100)
+            for entry in entries:
+                lower_path = "/".join(entry).lower()
+                if lower_path == "worddocument":
+                    with ole.openstream(entry) as stream:
+                        fib_head = stream.read(32)
+                    if len(fib_head) >= 12 and (struct.unpack_from("<H", fib_head, 10)[0] & 0x0100):
+                        raise CustomException(
+                            status_code=422,
+                            detail=f"ERR_ENCRYPTED_DOCUMENT: 检测到加密 {doc_format.value.upper()} 文档，请先解除密码保护",
+                            custom_code=42202,
+                        )
+                elif lower_path in ("workbook", "book"):
+                    with ole.openstream(entry) as stream:
+                        biff_head = stream.read(65_536)
+                    offset = 0
+                    while offset + 4 <= len(biff_head):
+                        rec_id, rec_len = struct.unpack_from("<HH", biff_head, offset)
+                        if rec_id == 0x002F:
+                            raise CustomException(
+                                status_code=422,
+                                detail=f"ERR_ENCRYPTED_DOCUMENT: 检测到加密 {doc_format.value.upper()} 文档，请先解除密码保护",
+                                custom_code=42202,
+                            )
+                        offset += 4 + rec_len
+                        if rec_id == 0x000A:
+                            break
     except CustomException:
         raise
     except Exception as exc:
@@ -713,6 +785,9 @@ def _precheck_ole2_file_bounded(file_path: Path, *, doc_format: DocumentFormat) 
             detail=f"ERR_BAD_OLE2: {doc_format.value.upper()} OLE2 复合文档结构损坏或流解析失败",
             custom_code=42204,
         ) from exc
+
+    if file_path.stat().st_size <= 16 * 1024 * 1024:
+        _check_ole2_document(file_path.read_bytes(), doc_format, has_vision)
 
 
 def precheck_upload_file(
@@ -776,7 +851,7 @@ def precheck_upload_file(
         return []
 
     if doc_format in _OLE2_FORMATS:
-        _precheck_ole2_file_bounded(file_path, doc_format=doc_format)
+        _precheck_ole2_file_bounded(file_path, doc_format=doc_format, has_vision=has_vision)
         return []
 
     warnings: list[dict[str, Any]] = []

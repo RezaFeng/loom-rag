@@ -262,6 +262,9 @@ def validate_startup_security(config: BaseConfig) -> None:
     if is_protected_env and len(config.SECRET_KEY.strip()) < 32:
         raise RuntimeError("生产和预发布环境必须配置至少 32 字符的 SECRET_KEY")
 
+    if is_protected_env and config.DEBUG:
+        raise RuntimeError("生产和预发布环境禁止开启 DEBUG=True")
+
     if is_protected_env and config.AUTH_MODE == AuthMode.DEV_PASSTHROUGH:
         raise RuntimeError("生产和预发布环境禁止使用 AUTH_MODE=dev_passthrough，请配置 service_token 或 gateway_hmac")
 
@@ -283,6 +286,9 @@ def validate_startup_security(config: BaseConfig) -> None:
             config.parse_service_credentials()
         except ValueError as exc:
             raise RuntimeError(f"AUTH_SERVICE_CREDENTIALS_JSON 配置无效: {exc}") from exc
+
+    if is_protected_env and len(config.MCP_CURSOR_SECRET.strip()) < 32:
+        raise RuntimeError("生产和预发布环境必须配置至少 32 字符的 MCP_CURSOR_SECRET")
 
 
 def _validate_kombu_redis_transport(config: BaseConfig) -> None:

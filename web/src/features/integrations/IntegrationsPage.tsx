@@ -65,6 +65,7 @@ export function IntegrationsPage({
   const [credentials, setCredentials] = useState<ApiCredentialRow[]>(isLiveMode ? [] : INITIAL_CREDENTIALS);
   const [newKeyName, setNewKeyName] = useState('');
   const [localTokenInput, setLocalTokenInput] = useState(getSavedApiKey());
+  const [revealedSecret, setRevealedSecret] = useState<{ name: string; secret: string } | null>(null);
 
   const originBase = typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:8080';
   const mcpScopeValue = mcpScopeMode === 'all' ? '*' : kbId;
@@ -210,7 +211,13 @@ export function IntegrationsPage({
         const created = await kbApi.createCredential({ name: label, scope: 'retrieve_only' });
         setCredentials((prev) => [mapCredentialRow(created), ...prev]);
         setNewKeyName('');
-        pushToast('已创建并持久化开放接入凭证', 'success');
+        const secretOnce = typeof created.secret_once === 'string' ? created.secret_once.trim() : '';
+        if (secretOnce) {
+          setRevealedSecret({ name: label, secret: secretOnce });
+          pushToast('凭证已创建，请立即复制保存一次性明文密钥', 'warning');
+        } else {
+          pushToast('已创建并持久化开放接入凭证', 'success');
+        }
       } catch (err) {
         pushToast(`创建凭证失败：${err instanceof Error ? err.message : '请求异常'}`, 'danger');
       }
@@ -218,6 +225,7 @@ export function IntegrationsPage({
     }
     const rand = Math.random().toString(16).slice(2, 6);
     const tail = Math.random().toString(16).slice(2, 6);
+    const demoSecret = `rk_demo_${rand}${tail}${Date.now().toString(16)}`;
     setCredentials((prev) => [
       {
         id: `cred-${Date.now()}`,
@@ -230,8 +238,9 @@ export function IntegrationsPage({
       },
       ...prev,
     ]);
+    setRevealedSecret({ name: label, secret: demoSecret });
     setNewKeyName('');
-    pushToast('已生成本地测试凭证', 'success');
+    pushToast('已生成本地测试凭证，请及时复制保存', 'success');
   };
 
   const handleRevokeCredential = async (credId: string) => {
@@ -589,13 +598,23 @@ export function IntegrationsPage({
       {/* 04.02 API 密钥管理抽屉 */}
       <AppSheet
         open={keysOpen}
-        onOpenChange={onKeysOpenChange}
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen) setRevealedSecret(null);
+          onKeysOpenChange(nextOpen);
+        }}
         title="API 密钥与接入凭证"
         description="用于外部智能体平台、Dify 与 MCP 客户端鉴权"
         width="sm"
         footer={
           <div className="w-full flex justify-end">
-            <AppButton variant="outline" size="sm" onClick={() => onKeysOpenChange(false)}>
+            <AppButton
+              variant="outline"
+              size="sm"
+              onClick={() => {
+                setRevealedSecret(null);
+                onKeysOpenChange(false);
+              }}
+            >
               关闭
             </AppButton>
           </div>
@@ -614,6 +633,46 @@ export function IntegrationsPage({
             生成新凭证
           </AppButton>
         </div>
+
+        {revealedSecret && (
+          <div
+            role="status"
+            data-testid="credential-secret-once-banner"
+            className="p-3 rounded-[10px] border border-semantic-warning-border bg-semantic-warning-bg flex flex-col gap-2"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[12px] font-semibold text-semantic-warning-ink">
+                一次性明文密钥（{revealedSecret.name}）
+              </span>
+              <AppBadge tone="warning">仅展示一次</AppBadge>
+            </div>
+            <p className="text-[11px] text-semantic-warning-ink/90">
+              服务端仅保存不可逆哈希，关闭此提示后将无法再次查看完整密钥，请立即复制并妥善保管。
+            </p>
+            <div className="flex items-center gap-2 bg-canvas border border-nw-line rounded-[8px] px-2.5 py-2">
+              <code className="flex-1 min-w-0 font-mono text-[11px] text-nw-ink break-all select-all">
+                {revealedSecret.secret}
+              </code>
+              <AppCopyButton content={revealedSecret.secret} label="复制密钥" />
+            </div>
+            <div className="flex items-center justify-end gap-2">
+              <AppButton
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  setLocalTokenInput(revealedSecret.secret);
+                  setSavedApiKey(revealedSecret.secret);
+                  pushToast('已将新生成密钥设为当前浏览器请求凭证', 'success');
+                }}
+              >
+                设为当前控制台凭证
+              </AppButton>
+              <AppButton variant="ghost" size="sm" onClick={() => setRevealedSecret(null)}>
+                我已保存，隐藏明文
+              </AppButton>
+            </div>
+          </div>
+        )}
 
         <div className="border border-nw-line rounded-[10px] overflow-hidden">
           {credentials.length === 0 ? (

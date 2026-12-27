@@ -5,7 +5,7 @@
 """算子目录、流水线编译校验、发布版本切换与标签池接口契约。"""
 
 from datetime import date
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -760,7 +760,7 @@ class ApiCredentialCreateIn(BaseModel):
     """创建接入凭证请求契约。"""
 
     name: str = Field(..., min_length=1, max_length=128)
-    scope: str = Field(default="retrieve_only", min_length=1, max_length=64)
+    scope: Literal["retrieve_only", "read_write", "operator", "admin"] = Field(default="retrieve_only")
     authorized_kb_ids: list[str] | None = Field(default=None, max_length=128)
     allow_historical: bool = Field(default=False)
 

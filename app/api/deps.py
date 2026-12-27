@@ -21,6 +21,7 @@ from app.db.session import get_db_session
 from app.services.access import resolve_credential_by_token
 
 _ADMIN_ROLES: frozenset[str] = frozenset({"admin", "operator"})
+_WRITE_ROLES: frozenset[str] = frozenset({"admin", "operator", "read_write"})
 
 
 @dataclass(frozen=True)
@@ -39,6 +40,11 @@ class TenantScope:
         """判断当前调用主体是否具备管理员或运维操作角色。"""
         return self.role.strip().lower() in _ADMIN_ROLES
 
+    @property
+    def can_write(self) -> bool:
+        """判断当前调用主体是否具备写入与文档/本体变更权限（禁止 retrieve_only 越权写入）。"""
+        return self.role.strip().lower() in _WRITE_ROLES
+
 
 def build_gateway_hmac_payload(
     *,
@@ -47,18 +53,29 @@ def build_gateway_hmac_payload(
     kb_id: str,
     authorized_kb_ids: Iterable[str] | None,
     allow_historical: bool,
+    principal_id: str = "",
+    role: str = "",
+    method: str = "",
+    path: str = "",
 ) -> str:
     r"""构造 gateway_hmac 模式的规范签名载荷。
 
-    规范格式为 5 行换行分隔文本：
-        "{timestamp}\n{tenant_id}\n{kb_id}\n{sorted_authorized_kb_ids_csv}\n{allow_historical_lower}"
-    其中第 4 段在未显式提供 X-Authorized-KB-IDs 时规范化为目标 kb_id，在显式提供空集合时为空串，
-    以确保“未传头”与“空授权集合”具有不同签名，避免请求头剥离提权。
+    规范格式为 9 行换行分隔文本：
+        "{timestamp}\n{tenant_id}\n{kb_id}\n{sorted_authorized_kb_ids_csv}\n{allow_historical_lower}\n{principal_id}\n{role}\n{method}\n{path}"
+    其中第 4 段在未显式提供 X-Authorized-KB-IDs 时规范化为目标 kb_id，在显式提供空集合时为空串；
+    第 6~9 段绑定主体标识、角色及 HTTP 方法与路径，防请求头剥离提权与跨接口重放。
     """
     cleaned_tenant = tenant_id.strip()
     cleaned_kb = kb_id.strip()
     normalized_kbs = ([cleaned_kb] if cleaned_kb else []) if authorized_kb_ids is None else sorted({item.strip() for item in authorized_kb_ids if item.strip()})
-    return f"{timestamp}\n{cleaned_tenant}\n{cleaned_kb}\n{','.join(normalized_kbs)}\n{str(allow_historical).lower()}"
+    cleaned_principal = principal_id.strip()
+    cleaned_role = role.strip().lower()
+    cleaned_method = method.strip().upper()
+    cleaned_path = path.strip()
+    return (
+        f"{timestamp}\n{cleaned_tenant}\n{cleaned_kb}\n{','.join(normalized_kbs)}\n"
+        f"{str(allow_historical).lower()}\n{cleaned_principal}\n{cleaned_role}\n{cleaned_method}\n{cleaned_path}"
+    )
 
 
 def compute_gateway_hmac_signature(
@@ -69,6 +86,10 @@ def compute_gateway_hmac_signature(
     kb_id: str,
     authorized_kb_ids: Iterable[str] | None,
     allow_historical: bool,
+    principal_id: str = "",
+    role: str = "",
+    method: str = "",
+    path: str = "",
 ) -> str:
     """基于 HMAC-SHA256 计算 gateway_hmac 请求头十六进制签名。"""
     payload = build_gateway_hmac_payload(
@@ -77,6 +98,10 @@ def compute_gateway_hmac_signature(
         kb_id=kb_id,
         authorized_kb_ids=authorized_kb_ids,
         allow_historical=allow_historical,
+        principal_id=principal_id,
+        role=role,
+        method=method,
+        path=path,
     )
     return hmac.new(secret.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()
 
@@ -115,13 +140,13 @@ def _parse_forwarded_tenant_scope(
         parsed_authorized = {item.strip() for item in x_authorized_kb_ids.split(",") if item.strip()}
         if any(len(item) > 64 for item in parsed_authorized):
             raise CustomException(status_code=400, detail="授权知识库标识长度超过 64 字符限制", custom_code=40002)
-        effective_kb_ids = frozenset({kb_id} & parsed_authorized)
-        if not effective_kb_ids:
+        if "*" not in parsed_authorized and kb_id not in parsed_authorized:
             raise CustomException(
                 status_code=403,
                 detail="当前请求未获目标知识库访问授权",
                 custom_code=40301,
             )
+        effective_kb_ids = frozenset(parsed_authorized)
     else:
         effective_kb_ids = frozenset({kb_id})
 
@@ -257,8 +282,12 @@ def _verify_gateway_hmac(
     x_allow_historical: bool,
     x_gateway_timestamp: str | None,
     x_gateway_signature: str | None,
+    x_principal_id: str | None = None,
+    x_principal_role: str | None = None,
+    method: str = "",
+    path: str = "",
 ) -> None:
-    """在 gateway_hmac 模式下校验时间戳偏差窗口与 HMAC-SHA256 请求头签名。"""
+    """在 gateway_hmac 模式下校验时间戳偏差窗口与 HMAC-SHA256 请求头签名（含主体角色与请求方法路径）。"""
     secret = settings.AUTH_GATEWAY_HMAC_SECRET.strip()
     if not secret:
         raise CustomException(status_code=401, detail="网关 HMAC 鉴权未配置密钥", custom_code=40101)
@@ -285,6 +314,10 @@ def _verify_gateway_hmac(
         kb_id=kb_id,
         authorized_kb_ids=parsed_authorized,
         allow_historical=x_allow_historical,
+        principal_id=(x_principal_id or "").strip(),
+        role=(x_principal_role or "").strip().lower(),
+        method=method,
+        path=path,
     )
     if not hmac.compare_digest(x_gateway_signature.strip().lower(), expected_signature):
         raise CustomException(status_code=401, detail="网关请求签名校验失败", custom_code=40101)
@@ -330,6 +363,10 @@ async def get_tenant_scope(
             x_allow_historical=x_allow_historical,
             x_gateway_timestamp=x_gateway_timestamp,
             x_gateway_signature=x_gateway_signature,
+            x_principal_id=x_principal_id,
+            x_principal_role=x_principal_role,
+            method=request.method,
+            path=request.url.path,
         )
         return _parse_forwarded_tenant_scope(
             settings=settings,
@@ -338,7 +375,7 @@ async def get_tenant_scope(
             x_authorized_kb_ids=x_authorized_kb_ids,
             x_allow_historical=x_allow_historical,
             principal_id=x_principal_id or f"gateway-hmac:{(x_tenant_id or settings.KB_DEFAULT_TENANT_ID).strip()}",
-            role=x_principal_role or "admin",
+            role=x_principal_role or "retrieve_only",
         )
 
     return _parse_forwarded_tenant_scope(
@@ -350,6 +387,19 @@ async def get_tenant_scope(
         principal_id=x_principal_id or "dev-console",
         role=x_principal_role or "admin",
     )
+
+
+async def require_write_scope(
+    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+) -> TenantScope:
+    """校验当前调用主体具备写入权限（read_write / operator / admin），普通只读检索凭证拒绝 403。"""
+    if not scope.can_write:
+        raise CustomException(
+            status_code=403,
+            detail="当前凭证或角色仅限检索，无权执行写入或变更操作（需要 read_write/operator/admin）",
+            custom_code=40302,
+        )
+    return scope
 
 
 async def require_admin_scope(
@@ -372,4 +422,5 @@ __all__ = [
     "get_db_session",
     "get_tenant_scope",
     "require_admin_scope",
+    "require_write_scope",
 ]

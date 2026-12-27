@@ -15,8 +15,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.components.builtin import ensure_builtin_operators_registered
 from app.core.custom_exception import CustomException
-from app.core.enums import ReleaseStatus
+from app.core.enums import DocumentLifecycleStatus, ReleaseStatus
 from app.models.base import shanghai_now
+from app.models.document import KbActivePointer, KbDocument
 from app.models.release import KbBinding, KbRelease
 from app.pipelines.compiler import CompiledPipeline, compile_pipeline
 from app.pipelines.registry import global_operator_registry
@@ -26,6 +27,7 @@ from app.profiles.policies import (
     POLICY_CURRENT_VERSION,
     POLICY_SOURCE_REQUIRED,
 )
+from app.services.releases.evolution import classify_recompute_impact, compute_dependency_digests
 
 _KNOWN_RELEASE_POLICIES: frozenset[str] = frozenset(
     {
@@ -642,6 +644,92 @@ async def preview_kb_release(
     }
 
 
+async def _assert_inplace_switch_compatible(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    existing_binding: KbBinding | None,
+    prev_release: KbRelease | None,
+    target_definition: dict[str, Any],
+    compiled_target_ingest: dict[str, CompiledPipeline],
+    compiled_target_retrieve: dict[str, CompiledPipeline],
+) -> None:
+    """校验原地切换发布方案是否触发 decode/chunk/index_input/embedding 破坏性变更；有活跃文档时强制走双代际演进。"""
+    if existing_binding is None or prev_release is None:
+        return
+    prev_def = dict(prev_release.definition_json or {})
+    if not prev_def:
+        return
+    active_gen = int(existing_binding.active_generation or 1)
+    has_active_pointer = (
+        await db.execute(
+            select(KbActivePointer.id)
+            .where(
+                KbActivePointer.tenant_id == tenant_id,
+                KbActivePointer.kb_id == kb_id,
+                KbActivePointer.generation == active_gen,
+            )
+            .limit(1),
+        )
+    ).scalar_one_or_none()
+    has_active_doc = (
+        has_active_pointer is not None
+        or (
+            await db.execute(
+                select(KbDocument.id)
+                .where(
+                    KbDocument.tenant_id == tenant_id,
+                    KbDocument.kb_id == kb_id,
+                    KbDocument.active_version > 0,
+                    KbDocument.lifecycle_status != DocumentLifecycleStatus.DELETED.value,
+                )
+                .limit(1),
+            )
+        ).scalar_one_or_none()
+        is not None
+    )
+    if not has_active_doc:
+        return
+
+    compiled_prev_ingest, compiled_prev_retrieve, _ = _compile_release_pipelines(prev_def)
+    active_digests, active_route_decode = compute_dependency_digests(prev_def, compiled_prev_ingest, compiled_prev_retrieve)
+    candidate_digests, candidate_route_decode = compute_dependency_digests(
+        target_definition,
+        compiled_target_ingest,
+        compiled_target_retrieve,
+    )
+    impact = classify_recompute_impact(
+        active_digests=active_digests,
+        candidate_digests=candidate_digests,
+        active_route_decode=active_route_decode,
+        candidate_route_decode=candidate_route_decode,
+        active_generation=active_gen,
+    )
+    prev_contract = dict(prev_release.index_contract_json or prev_def.get("index_contract") or {})
+    target_contract = dict(target_definition.get("index_contract") or {})
+    # 仅在两份定义都显式声明 index_contract 且发生不兼容变化时判定索引契约漂移
+    index_contract_changed = bool(prev_contract and target_contract and prev_contract != target_contract)
+    overlapping_chunk_changed = False
+    for route_name in sorted(set(compiled_prev_ingest.keys()) & set(compiled_target_ingest.keys())):
+        prev_chunks = [(n.op, n.params) for n in compiled_prev_ingest[route_name].nodes.values() if n.op.startswith("chunk.")]
+        next_chunks = [(n.op, n.params) for n in compiled_target_ingest[route_name].nodes.values() if n.op.startswith("chunk.")]
+        if prev_chunks != next_chunks:
+            overlapping_chunk_changed = True
+            break
+
+    if impact["requires_new_generation"] and ("embedding" in impact["changed_layers"] or index_contract_changed or overlapping_chunk_changed):
+        changed = ",".join(impact["changed_layers"])
+        raise CustomException(
+            status_code=409,
+            detail=(
+                f"当前知识库存在已发布活跃文档，变更 {changed} 层需触发 {impact['recompute_scope']}，"
+                "禁止原地覆盖当前代际；请通过双代际回填与水位切换演进（PR09）完成发布"
+            ),
+            custom_code=40921,
+        )
+
+
 async def publish_kb_release(
     db: AsyncSession,
     *,
@@ -654,7 +742,7 @@ async def publish_kb_release(
     summary: str | None = None,
 ) -> dict[str, Any]:
     """校验全部入库与检索流水线后，登记不可变发布版本并执行 CAS 绑定切换。"""
-    _, compiled_retrieve, compiled_digests = _compile_release_pipelines(definition)
+    compiled_ingest, compiled_retrieve, compiled_digests = _compile_release_pipelines(definition)
     _check_release_policies(definition, compiled_retrieve)
     digest_payload = {
         "compiled_digests": compiled_digests,
@@ -685,6 +773,7 @@ async def publish_kb_release(
         resolved_expected_revision = int(existing_binding.revision)
 
     preserved_console_meta: dict[str, Any] = {}
+    prev_release: KbRelease | None = None
     if existing_binding is not None:
         prev_release = (
             await db.execute(
@@ -699,6 +788,17 @@ async def publish_kb_release(
             prev_meta = prev_release.dependency_lock_json.get("console_meta")
             if isinstance(prev_meta, dict):
                 preserved_console_meta = dict(prev_meta)
+
+    await _assert_inplace_switch_compatible(
+        db,
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        existing_binding=existing_binding,
+        prev_release=prev_release,
+        target_definition=definition,
+        compiled_target_ingest=compiled_ingest,
+        compiled_target_retrieve=compiled_retrieve,
+    )
 
     dep_lock: dict[str, Any] = {
         "operator_pack": "builtin@1.0.0",
@@ -757,8 +857,15 @@ async def list_kb_releases(
     tenant_id: str,
     kb_id: str,
 ) -> dict[str, Any]:
-    """查询知识库当前生效绑定及全部历史不可变发布版本列表。"""
-    binding, _ = await ensure_default_binding(db, tenant_id, kb_id)
+    """只读查询知识库当前生效绑定及全部历史不可变发布版本列表（不在 GET 路径隐式写库）。"""
+    binding = (
+        await db.execute(
+            select(KbBinding).where(
+                KbBinding.tenant_id == tenant_id,
+                KbBinding.kb_id == kb_id,
+            ),
+        )
+    ).scalar_one_or_none()
     rows = list(
         (
             await db.execute(
@@ -773,17 +880,22 @@ async def list_kb_releases(
         .scalars()
         .all(),
     )
+    active_release_code = str(binding.active_release_code) if binding is not None else DEFAULT_RELEASE_CODE
+    active_generation = int(binding.active_generation) if binding is not None else 1
+    binding_revision = int(binding.revision) if binding is not None else 1
+    previous_release_code = binding.previous_release_code if binding is not None else None
+
     items: list[dict[str, Any]] = []
     for row in rows:
         dep_lock = dict(row.dependency_lock_json or {})
         summary = str(dep_lock.get("summary") or "默认多模态解析与混合检索配置")
         published_ts = row.create_time or row.update_time or shanghai_now()
-        status = "active" if row.release_code == binding.active_release_code else "rollbackable"
+        status = "active" if row.release_code == active_release_code else "rollbackable"
         items.append(
             {
                 "release_code": row.release_code,
                 "release_version": int(row.release_version),
-                "index_version": f"第 {int(binding.active_generation)} 版",
+                "index_version": f"第 {active_generation} 版",
                 "compiled_digest": row.compiled_digest,
                 "summary": summary,
                 "status": status,
@@ -793,10 +905,10 @@ async def list_kb_releases(
     return {
         "tenant_id": tenant_id,
         "kb_id": kb_id,
-        "active_release_code": binding.active_release_code,
-        "active_generation": int(binding.active_generation),
-        "revision": int(binding.revision),
-        "previous_release_code": binding.previous_release_code,
+        "active_release_code": active_release_code,
+        "active_generation": active_generation,
+        "revision": binding_revision,
+        "previous_release_code": previous_release_code,
         "items": items,
     }
 
@@ -826,7 +938,21 @@ async def activate_kb_release(
             custom_code=40411,
         )
 
-    existing_binding, _ = await ensure_default_binding(db, tenant_id, kb_id)
+    existing_binding, prev_release = await ensure_default_binding(db, tenant_id, kb_id)
+    if target_release.release_code != existing_binding.active_release_code:
+        target_def = dict(target_release.definition_json or {})
+        compiled_target_ingest, compiled_target_retrieve, _ = _compile_release_pipelines(target_def)
+        await _assert_inplace_switch_compatible(
+            db,
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            existing_binding=existing_binding,
+            prev_release=prev_release,
+            target_definition=target_def,
+            compiled_target_ingest=compiled_target_ingest,
+            compiled_target_retrieve=compiled_target_retrieve,
+        )
+
     resolved_revision = int(existing_binding.revision) if expected_revision is None else expected_revision
     binding = await switch_binding_cas(
         db,

@@ -473,6 +473,29 @@ def _alter_existing_tables() -> None:
         )
         batch_op.add_column(sa.Column("next_retry_at", sa.DateTime(timezone=True), nullable=True, comment="下次投递重试到期时间"))
         batch_op.add_column(sa.Column("last_error", sa.Text(), nullable=True, comment="最近一次投递失败原因"))
+    # 回填存量 Outbox 事件的目标投递状态，防止历史已完成或已死信事件被误置为 PENDING 触发重复投递风暴。
+    conn = op.get_bind()
+    conn.execute(
+        sa.text(
+            "UPDATE kb_outbox_events SET target_status = 'DELIVERED' WHERE target_mask > 0 AND (done_mask & target_mask) = target_mask",
+        ),
+    )
+    conn.execute(
+        sa.text(
+            "UPDATE kb_outbox_events "
+            "SET target_status = 'DEAD' "
+            "WHERE target_status = 'PENDING' AND ("
+            "  retry_count >= 5 "
+            '  OR (payload_json IS NOT NULL AND CAST(payload_json AS TEXT) LIKE \'%"status": "FAILED"%\')'
+            '  OR (payload_json IS NOT NULL AND CAST(payload_json AS TEXT) LIKE \'%"status":"FAILED"%\')'
+            ")",
+        ),
+    )
+    conn.execute(
+        sa.text(
+            "UPDATE kb_outbox_events SET target_status = 'RETRY_WAIT' WHERE target_status = 'PENDING' AND retry_count > 0",
+        ),
+    )
     with op.batch_alter_table("kb_outbox_events") as batch_op:
         batch_op.alter_column("target_status", server_default=None)
     op.create_index("idx_kb_outbox_target_status_retry", "kb_outbox_events", ["target_status", "next_retry_at", "id"], unique=False)
@@ -1076,6 +1099,19 @@ def downgrade() -> None:
         batch_op.drop_column("last_error")
         batch_op.drop_column("next_retry_at")
         batch_op.drop_column("target_status")
+
+    conn = op.get_bind()
+    # 回滚前先清理多构建历史重复行并补齐 NULL build_uid，确保约束恢复不因脏数据崩溃。
+    conn.execute(
+        sa.text(
+            "DELETE FROM kb_doc_builds WHERE id NOT IN (  SELECT MAX(id) FROM kb_doc_builds   GROUP BY tenant_id, kb_id, doc_uid, doc_version, generation)",
+        ),
+    )
+    conn.execute(
+        sa.text(
+            "UPDATE kb_ingest_runs SET build_uid = 'legacy-' || SUBSTR(run_uid, 1, 29) WHERE build_uid IS NULL",
+        ),
+    )
 
     op.drop_index("idx_kb_doc_builds_scope_doc_ver_gen", table_name="kb_doc_builds")
     with op.batch_alter_table("kb_doc_builds") as batch_op:

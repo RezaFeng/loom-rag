@@ -369,6 +369,10 @@ export interface SystemEventRow {
   statusLabel: string;
   tone: 'success' | 'info' | 'warning' | 'danger';
   durationLabel: string;
+  kind?: 'run' | 'outbox';
+  runUid?: string;
+  eventId?: number;
+  rawStatus?: string;
 }
 
 export interface RuntimeStatus {

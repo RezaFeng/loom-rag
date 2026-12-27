@@ -7,6 +7,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import math
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
@@ -38,6 +40,63 @@ from app.utils.uuid_tools import deterministic_uuid5
 _EMBEDDING_BATCH_SIZE = 32
 _EMBEDDING_MAX_TEXT_CHARS = 4000
 _VERIFY_SCROLL_PAGE_SIZE = 500
+_BULK_MAX_DOCS_PER_BATCH = 200
+_BULK_MAX_BYTES_PER_BATCH = 4 * 1024 * 1024
+
+
+def _l2_normalize_vector(vector: Sequence[float]) -> list[float]:
+    """对稠密向量做 L2 单位归一化，使 OpenSearch 2.x innerproduct 与余弦相似度严格等价。"""
+    values = [float(val) for val in vector]
+    norm = math.sqrt(sum(v * v for v in values))
+    if norm <= 1e-12:
+        return values
+    return [v / norm for v in values]
+
+
+def _estimate_bulk_item_bytes(index_name: str, doc_id: str, doc_body: dict[str, Any]) -> int:
+    """估算单条 OpenSearch _bulk NDJSON 项的序列化字节长度（用于 4MiB 分批上限控制）。"""
+    action_bytes = len(json.dumps({"index": {"_index": index_name, "_id": doc_id}}, separators=(",", ":")).encode("utf-8"))
+    body_bytes = len(json.dumps(doc_body, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    return action_bytes + body_bytes + 2
+
+
+def _partition_bulk_doc_ids(
+    doc_ids: Sequence[str],
+    doc_entries_by_id: dict[str, dict[str, Any]],
+    *,
+    index_name: str,
+    max_docs: int = _BULK_MAX_DOCS_PER_BATCH,
+    max_bytes: int = _BULK_MAX_BYTES_PER_BATCH,
+) -> list[tuple[str, ...]]:
+    """按文档条数与估算字节预算双上限将待写入列表切分为有界 Bulk 子批。"""
+    batches: list[tuple[str, ...]] = []
+    current: list[str] = []
+    current_bytes = 0
+    for doc_id in doc_ids:
+        item_bytes = _estimate_bulk_item_bytes(index_name, doc_id, doc_entries_by_id[doc_id])
+        if current and (len(current) >= max_docs or (current_bytes + item_bytes) > max_bytes):
+            batches.append(tuple(current))
+            current = []
+            current_bytes = 0
+        current.append(doc_id)
+        current_bytes += item_bytes
+    if current:
+        batches.append(tuple(current))
+    return batches
+
+
+def _is_payload_too_large_error(exc: Exception) -> bool:
+    """判定底层 OpenSearch Bulk 异常是否属于 HTTP 413 Request Entity Too Large。"""
+    status_code = getattr(exc, "status_code", None)
+    if status_code == 413:
+        return True
+    response = getattr(exc, "response", None)
+    if response is not None and getattr(response, "status_code", None) == 413:
+        return True
+    err_name = type(exc).__name__.lower()
+    err_msg = str(exc).lower()
+    return "413" in err_msg or "requestentitytoolarge" in err_name or "too large" in err_msg
+
 
 LeaseRenewCallback = Callable[[str, int], Awaitable[bool]]
 
@@ -263,7 +322,7 @@ def build_chunk_index_document(
         "tag_facets": list(chunk.tag_facets),
         "prov_boxes": list(chunk.prov_boxes),
         "token_count": int(chunk.token_count),
-        DENSE_VECTOR_FIELD: [float(val) for val in dense_vector],
+        DENSE_VECTOR_FIELD: _l2_normalize_vector(dense_vector),
     }
 
 
@@ -514,36 +573,62 @@ async def index_and_verify_build(
         attempts += 1
         await _renew("indexing", min(92, 86 + attempts * 2))
 
-        batch_ids = tuple(pending_ids)
-        sent_batches.append(batch_ids)
-        bulk_body: list[dict[str, Any]] = []
-        for doc_id in batch_ids:
-            bulk_body.append({"index": {"_index": index_name, "_id": doc_id}})
-            bulk_body.append(doc_entries_by_id[doc_id])
+        sub_batches: list[tuple[str, ...]] = _partition_bulk_doc_ids(
+            pending_ids,
+            doc_entries_by_id,
+            index_name=index_name,
+        )
+        attempt_retryable: list[BulkItemFailure] = []
+        sub_idx = 0
+        while sub_idx < len(sub_batches):
+            batch_ids = sub_batches[sub_idx]
+            if sub_idx > 0:
+                await _renew("indexing", min(92, 86 + attempts * 2))
+            bulk_body: list[dict[str, Any]] = []
+            for doc_id in batch_ids:
+                bulk_body.append({"index": {"_index": index_name, "_id": doc_id}})
+                bulk_body.append(doc_entries_by_id[doc_id])
 
-        raw_bulk = await opensearch_gateway.bulk_write(bulk_body, refresh=False)
-        classification = _coerce_bulk_classification(raw_bulk)
+            try:
+                raw_bulk = await opensearch_gateway.bulk_write(bulk_body, refresh=False)
+            except Exception as exc:
+                if _is_payload_too_large_error(exc) and len(batch_ids) > 1:
+                    mid = len(batch_ids) // 2
+                    logger.warning(
+                        f"OpenSearch Bulk 触发 413 体积超限，自动二分拆批重试: batch_size={len(batch_ids)} -> ({mid}, {len(batch_ids) - mid})",
+                    )
+                    sub_batches[sub_idx : sub_idx + 1] = [batch_ids[:mid], batch_ids[mid:]]
+                    continue
+                raise
 
-        for ok_id in classification.succeeded_ids:
-            if ok_id not in succeeded_ids:
-                succeeded_ids.append(ok_id)
-        accumulated_permanent.extend(classification.permanent_failures)
-        remaining_retryable = list(classification.retryable_failures)
+            sent_batches.append(batch_ids)
+            classification = _coerce_bulk_classification(raw_bulk)
 
-        # 若 Bulk 响应未覆盖全部发送项（例如截断响应），把缺失项视为可重试失败以阻止虚假 VERIFIED。
-        accounted_ids = set(classification.succeeded_ids) | set(classification.retryable_ids) | set(classification.permanent_ids)
-        for sent_id in batch_ids:
-            if sent_id not in accounted_ids:
-                remaining_retryable.append(
-                    BulkItemFailure(
-                        item_id=sent_id,
-                        action="index",
-                        status=503,
-                        error_type="missing_bulk_item_response",
-                        reason="bulk response omitted item result",
-                    ),
+            for ok_id in classification.succeeded_ids:
+                if ok_id not in succeeded_ids:
+                    succeeded_ids.append(ok_id)
+            accumulated_permanent.extend(classification.permanent_failures)
+            attempt_retryable.extend(classification.retryable_failures)
+
+            # 若 Bulk 响应未覆盖全部发送项（例如截断响应），把缺失项视为可重试失败以阻止虚假 VERIFIED。
+            accounted_ids = set(classification.succeeded_ids) | set(classification.retryable_ids) | set(classification.permanent_ids)
+            attempt_retryable.extend(
+                BulkItemFailure(
+                    item_id=sent_id,
+                    action="index",
+                    status=503,
+                    error_type="missing_bulk_item_response",
+                    reason="bulk response omitted item result",
                 )
+                for sent_id in batch_ids
+                if sent_id not in accounted_ids
+            )
 
+            if accumulated_permanent:
+                break
+            sub_idx += 1
+
+        remaining_retryable = attempt_retryable
         if accumulated_permanent:
             break
         if not remaining_retryable:

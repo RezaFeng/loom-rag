@@ -930,6 +930,18 @@ export const kbApi = {
     apiFetch<Record<string, unknown>>(`/v1/admin/credentials/${encodeURIComponent(credId)}`, {
       method: 'DELETE',
     }),
+
+  retryIngestRun: (runUid: string, reason = '控制台运维触发失败任务重试') =>
+    apiFetch<Record<string, unknown>>(`/v1/admin/runs/${encodeURIComponent(runUid)}/retry`, {
+      method: 'POST',
+      body: JSON.stringify({ reason }),
+    }),
+
+  replayOutboxEvent: (eventId: number, reason = '控制台运维重放死信发件箱事件') =>
+    apiFetch<Record<string, unknown>>(`/v1/admin/outbox/${encodeURIComponent(String(eventId))}/replay`, {
+      method: 'POST',
+      body: JSON.stringify({ reason }),
+    }),
 };
 
 export function inferFileExtFromTitleOrMime(title: string, mimeType: string): FileExtKind {

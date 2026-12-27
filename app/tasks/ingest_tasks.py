@@ -39,11 +39,12 @@ from app.services.ingestion.dispatcher import (
     reconcile_ingest_runs,
 )
 from app.services.ingestion.worker_runner import run_ingest_worker_job
+from app.services.operations.service import apply_persisted_qos_policy_readonly
 from app.services.publication.delivery import (
     claim_pending_outbox_batch,
     dispatch_single_outbox_event,
 )
-from app.services.vocabulary.governance import bootstrap_document_ontology_advisory
+from app.services.publication.transitions import activate_due_pending_effective_documents
 from app.tasks.celery_app import (
     BEAT_TASK_DISPATCH_OUTBOX_BATCH,
     BEAT_TASK_RECONCILE_ORPHAN_OBJECTS,
@@ -101,7 +102,17 @@ async def execute_ingest_job(
 ) -> dict[str, Any]:
     """按 ID-only 契约委派至应用层 worker_runner 执行文档入库流水线。"""
     cfg = settings or get_config()
-    governor = _resolve_worker_qos_governor(cfg, qos_governor=qos_governor) if is_bulk else qos_governor
+    governor = _resolve_worker_qos_governor(cfg, qos_governor=qos_governor)
+    if qos_governor is None:
+        try:
+            async with db_session.AsyncSessionLocal() as qos_db:
+                await apply_persisted_qos_policy_readonly(
+                    qos_db,
+                    tenant_id=tenant_id,
+                    governor=governor,
+                )
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"Worker 同步持久化 QoS 策略跳过（将沿用默认水位）: tenant_id={tenant_id}, err={exc}")
     return await run_ingest_worker_job(
         db_session.AsyncSessionLocal,
         tenant_id=tenant_id,
@@ -381,11 +392,15 @@ async def reconcile_stale_documents_async(
             is_bulk=(msg.queue == QUEUE_P2_BULK),
         )
 
-    return await reconcile_ingest_runs(
+    reconcile_summary = await reconcile_ingest_runs(
         db_session.AsyncSessionLocal,
         dispatch_fn=_dispatch_via_task,
         stale_queued_seconds=stale_timeout_seconds,
     )
+    async with db_session.AsyncSessionLocal() as db:
+        activation_summary = await activate_due_pending_effective_documents(db)
+    reconcile_summary["activated_pending_effective"] = len(activation_summary.activated)
+    return reconcile_summary
 
 
 @celery_app.task(
@@ -474,40 +489,3 @@ def reconcile_orphan_objects_task(
 ) -> dict[str, Any]:
     """周期巡检并回收对象存储中未被引用的孤儿原件、归档包与列存文件。"""
     return _run_async(_reconcile_orphan_objects_job(grace_period_seconds, dry_run))
-
-
-TASK_BOOTSTRAP_ONTOLOGY = "loom_rag.ontology.bootstrap_advisory"
-
-
-async def _bootstrap_document_ontology_job(
-    tenant_id: str,
-    kb_id: str,
-    doc_uid: str,
-    doc_version: int | None = None,
-    build_uid: str | None = None,
-) -> dict[str, Any]:
-    """在独立异步会话中执行 P2 文档本体冷启动（结构预筛 + QualityGate + ADVISORY 落库）。"""
-    async with db_session.AsyncSessionLocal() as db:
-        return await bootstrap_document_ontology_advisory(
-            db,
-            tenant_id=tenant_id,
-            kb_id=kb_id,
-            doc_uid=doc_uid,
-            doc_version=doc_version,
-            build_uid=build_uid,
-        )
-
-
-@celery_app.task(
-    name=TASK_BOOTSTRAP_ONTOLOGY,
-    queue=QUEUE_P2_BULK,
-)
-def run_ontology_bootstrap_task(
-    tenant_id: str,
-    kb_id: str,
-    doc_uid: str,
-    doc_version: int | None = None,
-    build_uid: str | None = None,
-) -> dict[str, Any]:
-    """P2 低优先级队列异步本体冷启动薄任务入口（与主入库 ACTIVE 发布解耦）。"""
-    return _run_async(_bootstrap_document_ontology_job(tenant_id, kb_id, doc_uid, doc_version, build_uid))

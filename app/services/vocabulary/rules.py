@@ -92,7 +92,12 @@ async def close_open_approved_rules(
             KbOntologyRule.kb_id == kb_id,
             KbOntologyRule.subject_ref == subject_ref,
             KbOntologyRule.predicate == predicate,
-            KbOntologyRule.review_status == OntologyReviewStatus.APPROVED.value,
+            KbOntologyRule.review_status.in_(
+                (
+                    OntologyReviewStatus.APPROVED.value,
+                    OntologyReviewStatus.ENFORCED.value,
+                ),
+            ),
             KbOntologyRule.system_to.is_(None),
             or_(KbOntologyRule.is_deleted.is_(None), KbOntologyRule.is_deleted == 0),
         )
@@ -241,7 +246,12 @@ async def reconcile_rules_on_document_version_publish(
                     KbOntologyRule.kb_id == kb_id,
                     KbOntologyRule.doc_uid == doc_uid,
                     KbOntologyRule.doc_version < int(new_doc_version),
-                    KbOntologyRule.review_status == OntologyReviewStatus.ENFORCED.value,
+                    KbOntologyRule.review_status.in_(
+                        (
+                            OntologyReviewStatus.ENFORCED.value,
+                            OntologyReviewStatus.APPROVED.value,
+                        ),
+                    ),
                     KbOntologyRule.system_to.is_(None),
                     or_(KbOntologyRule.is_deleted.is_(None), KbOntologyRule.is_deleted == 0),
                 ),
@@ -289,6 +299,9 @@ async def reconcile_rules_on_document_version_publish(
 
     for rule in existing_rules:
         old_fp = str(rule.source_clause_fingerprint or "").strip()
+        # 传统 APPROVED 适用性断言未登记条款指纹时绑定原版本，不盲目跨版本自动继承
+        if rule.review_status == OntologyReviewStatus.APPROVED.value and not old_fp:
+            continue
         matched_new_fp: str | None = None
         if rule.node_id and str(rule.node_id) in fp_by_key:
             matched_new_fp = fp_by_key[str(rule.node_id)]

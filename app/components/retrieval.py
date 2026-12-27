@@ -1335,8 +1335,24 @@ def build_retrieve_handlers(
 
         raw_gen = context.get("active_generation")
         active_generation = int(raw_gen) if isinstance(raw_gen, int) and not isinstance(raw_gen, bool) else None
+        is_strict = _is_strict_integration()
         raw_hop_hits: list[RecallHit]
-        if opensearch_gateway is not None:
+        if opensearch_gateway is None:
+            if is_strict:
+                raise CustomException(
+                    status_code=503,
+                    detail="严格集成模式下 OpenSearch 检索后端未配置，禁止 stat_multihop 静默回退本地索引",
+                    custom_code=50310,
+                )
+            raw_hop_hits = active_store.search_bm25(
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                query_plan=hop_plan,
+                limit=limit,
+                tag_filters=tag_filters,
+                allowed_build_uids=allowed_build_uids,
+            )
+        else:
             try:
                 raw_hop_hits = await search_opensearch_bm25(
                     opensearch_gateway,
@@ -1348,7 +1364,13 @@ def build_retrieve_handlers(
                     allowed_build_uids=allowed_build_uids,
                     generation=active_generation,
                 )
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
+                if is_strict:
+                    raise CustomException(
+                        status_code=503,
+                        detail=f"OpenSearch stat_multihop 检索后端不可用: {type(exc).__name__}",
+                        custom_code=50310,
+                    ) from exc
                 logger.warning(f"recall.stat_multihop OpenSearch 失败，回退本地 BM25: {type(exc).__name__}: {exc}")
                 await _ensure_local_hydrated(context)
                 _record_degradation(context, f"recall.stat_multihop_fallback_local:{type(exc).__name__}")
@@ -1360,15 +1382,6 @@ def build_retrieve_handlers(
                     tag_filters=tag_filters,
                     allowed_build_uids=allowed_build_uids,
                 )
-        else:
-            raw_hop_hits = active_store.search_bm25(
-                tenant_id=tenant_id,
-                kb_id=kb_id,
-                query_plan=hop_plan,
-                limit=limit,
-                tag_filters=tag_filters,
-                allowed_build_uids=allowed_build_uids,
-            )
 
         existing_keys = {_hit_dedup_key(hit) for hit in hits}
         existing_uids = {hit.chunk.chunk_uid for hit in hits}

@@ -264,4 +264,166 @@ describe('PR12 开放接入 6 工具调测、本体错误横幅与五大控制�
       expect(screen.queryByRole('alert')).not.toBeInTheDocument();
     });
   });
+
+  it('P1-UX-07: 创建 API 凭证后必须一次性展示 secret_once 明文并支持隐藏清除', async () => {
+    const user = userEvent.setup();
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('/v1/admin/credentials') && init?.method === 'POST') {
+        return new Response(
+          JSON.stringify({
+            code: 200,
+            data: {
+              cred_id: 'cred-live-01',
+              name: 'Dify 生产接入',
+              prefix: 'rk_live_ab...99',
+              scope: 'retrieve_only',
+              secret_once: 'rk_live_secret_once_9876543210abcdef',
+              created_at: '2026-12-27T10:00:00+08:00',
+              revoked: false,
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({ code: 200, data: [] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    });
+
+    renderWithProviders(
+      <IntegrationsPage
+        kbId="kb-alpha"
+        isLiveMode={true}
+        activeTab="mcp"
+        keysOpen={true}
+        onKeysOpenChange={() => undefined}
+      />,
+    );
+
+    const nameInput = screen.getByPlaceholderText('输入凭证用途名称...');
+    await user.type(nameInput, 'Dify 生产接入');
+    await user.click(screen.getByRole('button', { name: '生成新凭证' }));
+
+    const secretBanner = await screen.findByTestId('credential-secret-once-banner');
+    expect(within(secretBanner).getByText('rk_live_secret_once_9876543210abcdef')).toBeInTheDocument();
+
+    await user.click(within(secretBanner).getByRole('button', { name: '我已保存，隐藏明文' }));
+    expect(screen.queryByTestId('credential-secret-once-banner')).not.toBeInTheDocument();
+  });
+
+  it('P1-UX-08: 监控页实时模式完整渲染五舱熔断状态并支持失败任务重试与死信事件重放', async () => {
+    const user = userEvent.setup();
+    const calledOps: string[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('/v1/admin/runs/run-failed-01/retry') && init?.method === 'POST') {
+        calledOps.push('retry:run-failed-01');
+        return new Response(JSON.stringify({ code: 200, data: { run_uid: 'run-retry-02' } }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('/v1/admin/outbox/88/replay') && init?.method === 'POST') {
+        calledOps.push('replay:88');
+        return new Response(JSON.stringify({ code: 200, data: { event_id: 88, target_status: 'PENDING' } }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('/v1/health/ready')) {
+        return new Response(
+          JSON.stringify({
+            code: 200,
+            data: {
+              components: {
+                database: { enabled: true, status: 'ok' },
+                redis: { enabled: true, status: 'ok' },
+                rustfs: { enabled: true, status: 'ok' },
+                opensearch: { enabled: true, status: 'ok' },
+              },
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/v1/admin/qos/metrics')) {
+        return new Response(
+          JSON.stringify({
+            code: 200,
+            data: {
+              runtime_policy: { day_bulk_quota: 4, night_bulk_quota: 16, pause_bulk: false },
+              semaphore: { total_capacity: 16, reserved_p0: 4, reserved_p1: 4, idle_quota: 8, p0_used: 1, p1_used: 0, p2_used: 2 },
+              circuits: {
+                vision: { state: 'closed', consecutive_failures: 0, failure_threshold: 5 },
+                llm_tagging: { state: 'half_open', consecutive_failures: 2, failure_threshold: 5 },
+                embedding: { state: 'open', consecutive_failures: 5, failure_threshold: 5 },
+                reranker: { state: 'closed', consecutive_failures: 0, failure_threshold: 5 },
+                opensearch: { state: 'closed', consecutive_failures: 0, failure_threshold: 5 },
+              },
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          code: 200,
+          data: {
+            engines: [{ key: 'doc_parser', name: '文档与版面解析引擎', status: 'online', badge: '在线', detail: 'Docling', metric: '就绪' }],
+            activity: [
+              {
+                id: 'run-run-failed-01',
+                kind: 'run',
+                run_uid: 'run-failed-01',
+                seq: 10,
+                time: '12-27 10:00:00',
+                queue_label: '文档解析',
+                title: '异常PDF（v1 · parsing）',
+                status: 'FAILED',
+              },
+              {
+                id: 'ev-88',
+                kind: 'outbox',
+                event_id: 88,
+                seq: 88,
+                time: '12-27 09:59:00',
+                queue_label: 'WEBHOOK_NOTIFY',
+                title: '死信通知事件（事件 #88）',
+                status: 'DEAD',
+              },
+            ],
+            abnormal_documents: [],
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    });
+
+    const { rerender } = renderWithProviders(
+      <MonitorPage isLiveMode={true} activeTab="engines" degradeOpen={true} onDegradeOpenChange={() => undefined} probeTick={0} />,
+    );
+
+    expect(await screen.findByText('语义向量服务')).toBeInTheDocument();
+    expect(screen.getByText('智能标签抽取')).toBeInTheDocument();
+    expect(screen.getByText('已降级')).toBeInTheDocument();
+    expect(screen.getByText('试探恢复中')).toBeInTheDocument();
+
+    rerender(
+      <StrictMode>
+        <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+          <Tooltip.Provider>
+            <AppToastProvider>
+              <MonitorPage isLiveMode={true} activeTab="engines" degradeOpen={false} onDegradeOpenChange={() => undefined} probeTick={0} />
+            </AppToastProvider>
+          </Tooltip.Provider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    await user.click(await screen.findByRole('button', { name: '重试任务' }));
+    await user.click(await screen.findByRole('button', { name: '重放死信' }));
+    expect(calledOps).toEqual(['retry:run-failed-01', 'replay:88']);
+  });
 });

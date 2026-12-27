@@ -13,7 +13,9 @@ x-app-common: &app-common
   pull_policy: never
   environment: &app-env
     ENV: ${ENV:-development}
+    DEBUG: ${DEBUG:-false}
     SECRET_KEY: ${SECRET_KEY:-ragpro-pr02-local-dev-secret-key-change-in-prod-0123456789}
+    MCP_CURSOR_SECRET: ${MCP_CURSOR_SECRET:-ragpro-pr02-local-dev-mcp-cursor-secret-change-in-prod-0123456789}
     AUTH_MODE: ${AUTH_MODE:-dev_passthrough}
     AUTH_GATEWAY_TOKEN: ${AUTH_GATEWAY_TOKEN:-}
     AUTH_SERVICE_CREDENTIALS_JSON: ${AUTH_SERVICE_CREDENTIALS_JSON:-}

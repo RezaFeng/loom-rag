@@ -197,6 +197,15 @@ async def resolve_active_generation(
     return int(gen) if gen is not None and int(gen) >= 1 else 1
 
 
+_IN_CLAUSE_BATCH_SIZE = 5000
+
+
+def _iter_id_batches(values: Sequence[str], batch_size: int = _IN_CLAUSE_BATCH_SIZE) -> Iterable[Sequence[str]]:
+    """将标识符序列按有界窗口切分，规避 asyncpg 单条 SQL 超过 32767 参数崩溃。"""
+    for start in range(0, len(values), batch_size):
+        yield values[start : start + batch_size]
+
+
 async def query_visible_documents_batch(
     db: AsyncSession,
     *,
@@ -235,31 +244,58 @@ async def query_visible_documents_batch(
             return {}
 
     try:
-        doc_stmt = select(KbDocument).where(
-            KbDocument.tenant_id == tenant_id,
-            KbDocument.kb_id == kb_id,
-            KbDocument.lifecycle_status != DocumentLifecycleStatus.DELETED.value,
-        )
+        docs: list[KbDocument] = []
         if doc_uid_list is not None:
-            doc_stmt = doc_stmt.where(KbDocument.doc_uid.in_(doc_uid_list))
-        docs = list((await db.execute(doc_stmt)).scalars().all())
+            for uid_batch in _iter_id_batches(doc_uid_list):
+                batch_rows = (
+                    (
+                        await db.execute(
+                            select(KbDocument).where(
+                                KbDocument.tenant_id == tenant_id,
+                                KbDocument.kb_id == kb_id,
+                                KbDocument.lifecycle_status != DocumentLifecycleStatus.DELETED.value,
+                                KbDocument.doc_uid.in_(uid_batch),
+                            ),
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                docs.extend(batch_rows)
+        else:
+            docs = list(
+                (
+                    await db.execute(
+                        select(KbDocument).where(
+                            KbDocument.tenant_id == tenant_id,
+                            KbDocument.kb_id == kb_id,
+                            KbDocument.lifecycle_status != DocumentLifecycleStatus.DELETED.value,
+                        ),
+                    )
+                )
+                .scalars()
+                .all(),
+            )
         if not docs:
             return {}
 
         candidate_uids = [doc.doc_uid for doc in docs]
-        ptr_rows = list(
-            (
-                await db.execute(
-                    select(KbActivePointer).where(
-                        KbActivePointer.tenant_id == tenant_id,
-                        KbActivePointer.kb_id == kb_id,
-                        KbActivePointer.doc_uid.in_(candidate_uids),
-                    ),
+        ptr_rows: list[KbActivePointer] = []
+        for uid_batch in _iter_id_batches(candidate_uids):
+            batch_ptrs = (
+                (
+                    await db.execute(
+                        select(KbActivePointer).where(
+                            KbActivePointer.tenant_id == tenant_id,
+                            KbActivePointer.kb_id == kb_id,
+                            KbActivePointer.doc_uid.in_(uid_batch),
+                        ),
+                    )
                 )
+                .scalars()
+                .all()
             )
-            .scalars()
-            .all(),
-        )
+            ptr_rows.extend(batch_ptrs)
         pointers_for_gen: dict[str, KbActivePointer] = {}
         docs_with_any_pointer: set[str] = set()
         for ptr_row in ptr_rows:
@@ -281,19 +317,22 @@ async def query_visible_documents_batch(
             return {}
 
         build_uids = sorted({build_uid for _, _, build_uid in resolved_builds.values()})
-        build_rows = list(
-            (
-                await db.execute(
-                    select(KbDocBuild).where(
-                        KbDocBuild.tenant_id == tenant_id,
-                        KbDocBuild.kb_id == kb_id,
-                        KbDocBuild.build_uid.in_(build_uids),
-                    ),
+        build_rows: list[KbDocBuild] = []
+        for build_batch in _iter_id_batches(build_uids):
+            batch_builds = (
+                (
+                    await db.execute(
+                        select(KbDocBuild).where(
+                            KbDocBuild.tenant_id == tenant_id,
+                            KbDocBuild.kb_id == kb_id,
+                            KbDocBuild.build_uid.in_(build_batch),
+                        ),
+                    )
                 )
+                .scalars()
+                .all()
             )
-            .scalars()
-            .all(),
-        )
+            build_rows.extend(batch_builds)
         build_by_uid = {row.build_uid: row for row in build_rows}
     except (SQLAlchemyError, OSError) as exc:
         raise_pg_unavailable(exc, stage="query_visible_documents_batch", trace_id=trace_id)

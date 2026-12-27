@@ -10,6 +10,7 @@ import hashlib
 import hmac
 import json
 import re
+import secrets
 import time
 from collections.abc import Mapping
 from typing import Any
@@ -135,11 +136,14 @@ def _truncate_to_token_budget(text: str, max_tokens: int) -> tuple[str, int]:
     return (trimmed, min(_estimate_tokens(trimmed), token_count))
 
 
+_EPHEMERAL_DEV_CURSOR_SECRET: bytes = secrets.token_bytes(32)
+
+
 def _resolve_cursor_hmac_secret(settings: BaseConfig | None = None) -> bytes:
     """解析用于签署与校验无状态 MCP 分页游标的 HMAC-SHA256 服务端密钥。
 
     仅读取专用配置项 ``MCP_CURSOR_SECRET``，不复用 Bearer 网关令牌；
-    在预发布与生产环境中未配置时快速失败（fail-closed），仅在开发与测试环境允许确定性本地回退密钥。
+    在预发布与生产环境中未配置时快速失败（fail-closed），开发与测试环境未配置时使用进程内随机临时密钥而非静态可预测种子。
     """
     cfg = settings or get_config()
     raw = cfg.MCP_CURSOR_SECRET.strip()
@@ -147,8 +151,7 @@ def _resolve_cursor_hmac_secret(settings: BaseConfig | None = None) -> bytes:
         return raw.encode("utf-8")
     if cfg.IS_PROD or cfg.IS_STAGING or not (cfg.IS_DEV or cfg.IS_TEST):
         raise RuntimeError("生产和预发布环境必须配置 MCP_CURSOR_SECRET 以签署无状态 MCP 分页游标")
-    fallback_seed = f"{cfg.APP_NAME}:{cfg.ENV_NAME}:mcp-stateless-cursor-hmac"
-    return hashlib.sha256(fallback_seed.encode("utf-8")).digest()
+    return _EPHEMERAL_DEV_CURSOR_SECRET
 
 
 def _b64url_encode(raw: bytes) -> str:

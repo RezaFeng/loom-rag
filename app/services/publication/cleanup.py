@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import timedelta
+from typing import Any
 
 from loguru import logger
 from sqlalchemy import select
@@ -254,25 +255,30 @@ async def cleanup_build_artifacts(
         if uid
     }
 
+    build_generation = int(build.generation) if build is not None and build.generation is not None else None
+
     # 释放只读事务后再执行 OpenSearch 与 RustFS 外部 I/O
     if db.in_transaction():
-        await db.commit()
+        await db.rollback()
 
-    # 4. 清理 OpenSearch 中该退役/丢弃构建的陈旧切块
+    # 4. 清理 OpenSearch 中该退役/丢弃构建的陈旧切块（严格按 build_uid 与所属代际过滤）
     deleted_os_chunks = 0
     if opensearch_gateway is not None:
         index_name = build_chunk_index_name(tenant_id, kb_id)
+        os_filters: list[dict[str, Any]] = [
+            {"term": {"tenant_id": tenant_id}},
+            {"term": {"kb_id": kb_id}},
+            {"term": {"build_uid": clean_build_uid}},
+        ]
+        if build_generation is not None:
+            os_filters.append({"term": {"generation": build_generation}})
         try:
             del_resp = await opensearch_gateway.delete_by_query(
                 index=index_name,
                 body={
                     "query": {
                         "bool": {
-                            "filter": [
-                                {"term": {"tenant_id": tenant_id}},
-                                {"term": {"kb_id": kb_id}},
-                                {"term": {"build_uid": clean_build_uid}},
-                            ],
+                            "filter": os_filters,
                         },
                     },
                 },

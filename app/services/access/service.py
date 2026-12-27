@@ -20,8 +20,10 @@ from app.utils.uuid_tools import generate_uuid7
 _SCOPE_LABELS: dict[str, str] = {
     "retrieve_only": "仅限检索",
     "read_write": "读写管理",
+    "operator": "运维操作",
     "admin": "全量管理",
 }
+_VALID_CREDENTIAL_SCOPES: frozenset[str] = frozenset(_SCOPE_LABELS.keys())
 
 
 def hash_credential_token(raw_token: str) -> str:
@@ -131,6 +133,13 @@ async def create_api_credential(
     cleaned_name = name.strip()
     if not cleaned_name:
         raise CustomException(status_code=400, detail="凭证名称不能为空", custom_code=40001)
+    normalized_scope = scope.strip().lower() or "retrieve_only"
+    if normalized_scope not in _VALID_CREDENTIAL_SCOPES:
+        raise CustomException(
+            status_code=400,
+            detail=f"不支持的凭证权限范围: {scope}（允许值: {', '.join(sorted(_VALID_CREDENTIAL_SCOPES))}）",
+            custom_code=40001,
+        )
 
     normalized_kbs = [item.strip() for item in (authorized_kb_ids or []) if isinstance(item, str) and item.strip()]
     if not normalized_kbs and isinstance(kb_id, str) and kb_id.strip():
@@ -146,7 +155,7 @@ async def create_api_credential(
         name=cleaned_name,
         token_prefix=prefix,
         token_sha256=hash_credential_token(raw_secret),
-        scope=scope.strip() or "retrieve_only",
+        scope=normalized_scope,
         kb_id=kb_id.strip() if isinstance(kb_id, str) and kb_id.strip() else None,
         authorized_kb_ids_json=normalized_kbs,
         allow_historical=bool(allow_historical),

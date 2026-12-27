@@ -555,6 +555,8 @@ def test_tenant_isolation_active_build_visibility_and_delete_cleanup(isolated_db
                     tenant_id=tenant_a,
                     kb_id=kb_1,
                     doc_uid=doc_uid,
+                    actor="test-admin",
+                    is_admin=True,
                     settings=settings,
                     storage_client=storage,
                 )

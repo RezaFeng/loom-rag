@@ -132,11 +132,38 @@ def test_auth_startup_guard_rejects_dev_passthrough_and_missing_secrets(
     with pytest.raises(RuntimeError, match="AUTH_SERVICE_CREDENTIALS_JSON"), TestClient(bad_json_app):
         pass
 
-    # 配置强密钥与合法鉴权凭据时应通过启动安全守卫
+    # 受保护环境缺少 MCP_CURSOR_SECRET 或开启 DEBUG=True 必须拒绝启动
+    cursor_secret = "mcp-cursor-secret-0123456789abcdef0123456789"
+    with pytest.raises(RuntimeError, match="MCP_CURSOR_SECRET"):
+        lifespan.validate_startup_security(
+            config.BaseConfig(
+                ENV=environment,
+                SECRET_KEY=strong_secret,
+                DEBUG=False,
+                MCP_CURSOR_SECRET="",
+                AUTH_MODE=AuthMode.SERVICE_TOKEN,
+                AUTH_GATEWAY_TOKEN="valid-gw-token",
+            ),
+        )
+    with pytest.raises(RuntimeError, match="DEBUG"):
+        lifespan.validate_startup_security(
+            config.BaseConfig(
+                ENV=environment,
+                SECRET_KEY=strong_secret,
+                DEBUG=True,
+                MCP_CURSOR_SECRET=cursor_secret,
+                AUTH_MODE=AuthMode.SERVICE_TOKEN,
+                AUTH_GATEWAY_TOKEN="valid-gw-token",
+            ),
+        )
+
+    # 配置强密钥、MCP 游标密钥、关闭 DEBUG 与合法鉴权凭据时应通过启动安全守卫
     lifespan.validate_startup_security(
         config.BaseConfig(
             ENV=environment,
             SECRET_KEY=strong_secret,
+            DEBUG=False,
+            MCP_CURSOR_SECRET=cursor_secret,
             AUTH_MODE=AuthMode.SERVICE_TOKEN,
             AUTH_GATEWAY_TOKEN="valid-gw-token",
         ),
@@ -145,6 +172,8 @@ def test_auth_startup_guard_rejects_dev_passthrough_and_missing_secrets(
         config.BaseConfig(
             ENV=environment,
             SECRET_KEY=strong_secret,
+            DEBUG=False,
+            MCP_CURSOR_SECRET=cursor_secret,
             AUTH_MODE=AuthMode.GATEWAY_HMAC,
             AUTH_GATEWAY_HMAC_SECRET="valid-hmac-secret",
         ),

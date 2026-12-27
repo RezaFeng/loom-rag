@@ -866,7 +866,12 @@ async def _supersede_open_approved_assertions(
         KbOntologyRule.kb_id == kb_id,
         KbOntologyRule.subject_ref == subject_ref,
         KbOntologyRule.predicate == predicate,
-        KbOntologyRule.review_status == OntologyReviewStatus.APPROVED.value,
+        KbOntologyRule.review_status.in_(
+            (
+                OntologyReviewStatus.APPROVED.value,
+                OntologyReviewStatus.ENFORCED.value,
+            ),
+        ),
         KbOntologyRule.system_to.is_(None),
         or_(KbOntologyRule.is_deleted.is_(None), KbOntologyRule.is_deleted == 0),
     )
@@ -1209,12 +1214,16 @@ async def review_assertion(
             custom_code=40052,
         )
 
-    if row.review_status != OntologyReviewStatus.CANDIDATE.value:
+    if row.review_status not in {
+        OntologyReviewStatus.CANDIDATE.value,
+        OntologyReviewStatus.ADVISORY.value,
+    }:
         raise CustomException(
             status_code=409,
             detail=f"断言当前处于 {row.review_status} 状态，无法重复审核",
             custom_code=40952,
         )
+    source_status = str(row.review_status)
 
     explicit_ts = reviewed_at is not None
     now_ts = _to_naive_shanghai(reviewed_at) or shanghai_now(naive=True)
@@ -1242,7 +1251,7 @@ async def review_assertion(
             tenant_id=tenant_id,
             kb_id=kb_id,
             rule_uid=assertion_uid,
-            from_status=OntologyReviewStatus.CANDIDATE.value,
+            from_status=source_status,
             to_status=OntologyReviewStatus.APPROVED.value,
             now_audit=now_audit,
             now_epoch_ts=now_epoch_ts,
@@ -1261,7 +1270,7 @@ async def review_assertion(
             tenant_id=tenant_id,
             kb_id=kb_id,
             rule_uid=assertion_uid,
-            from_status=OntologyReviewStatus.CANDIDATE.value,
+            from_status=source_status,
             to_status=OntologyReviewStatus.REJECTED.value,
             now_audit=now_audit,
             now_epoch_ts=now_epoch_ts,
@@ -1371,13 +1380,19 @@ async def evaluate_applicability(
                 KbOntologyRule.review_status.in_(
                     [
                         OntologyReviewStatus.APPROVED.value,
+                        OntologyReviewStatus.ENFORCED.value,
                         OntologyReviewStatus.SUPERSEDED.value,
                     ],
                 ),
             )
         else:
             stmt = stmt.where(
-                KbOntologyRule.review_status == OntologyReviewStatus.APPROVED.value,
+                KbOntologyRule.review_status.in_(
+                    [
+                        OntologyReviewStatus.APPROVED.value,
+                        OntologyReviewStatus.ENFORCED.value,
+                    ],
+                ),
                 KbOntologyRule.system_to.is_(None),
             )
 
@@ -1762,7 +1777,12 @@ async def recall_chunks_by_concepts(
                     KbOntologyRule.tenant_id == tenant_id,
                     KbOntologyRule.kb_id == kb_id,
                     KbOntologyRule.target_concept_uid.in_(concept_uids),
-                    KbOntologyRule.review_status == OntologyReviewStatus.APPROVED.value,
+                    KbOntologyRule.review_status.in_(
+                        (
+                            OntologyReviewStatus.APPROVED.value,
+                            OntologyReviewStatus.ENFORCED.value,
+                        ),
+                    ),
                     KbOntologyRule.system_to.is_(None),
                     KbOntologyRule.doc_uid != "",
                     or_(KbOntologyRule.is_deleted.is_(None), KbOntologyRule.is_deleted == 0),
@@ -2036,7 +2056,12 @@ async def load_applicability_rules_for_hits(
                     KbOntologyRule.tenant_id == tenant_id,
                     KbOntologyRule.kb_id == kb_id,
                     KbOntologyRule.doc_uid.in_(sorted(visible_docs.keys())),
-                    KbOntologyRule.review_status == OntologyReviewStatus.APPROVED.value,
+                    KbOntologyRule.review_status.in_(
+                        (
+                            OntologyReviewStatus.APPROVED.value,
+                            OntologyReviewStatus.ENFORCED.value,
+                        ),
+                    ),
                     KbOntologyRule.system_to.is_(None),
                     or_(KbOntologyRule.is_deleted.is_(None), KbOntologyRule.is_deleted == 0),
                 )

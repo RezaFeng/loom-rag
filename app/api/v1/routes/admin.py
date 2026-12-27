@@ -175,7 +175,7 @@ async def publish_release(
         release_code=payload.release_code,
         definition=payload.definition,
         expected_revision=payload.expected_revision,
-        creator=payload.creator,
+        creator=scope.principal_id,
         summary=payload.summary,
     )
     return api_response(data=result)
@@ -385,7 +385,13 @@ async def create_credential(
     scope: Annotated[TenantScope, Depends(require_admin_scope)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> JSONResponse:
-    """生成新的开放接入凭证元数据并持久化至数据库（需管理员或运维角色）。"""
+    """生成新的开放接入凭证元数据并持久化至数据库（需管理员或运维角色，禁止 operator 签发 admin 级凭证）。"""
+    if payload.scope == "admin" and scope.role.strip().lower() != "admin":
+        raise CustomException(
+            status_code=403,
+            detail="仅 admin 角色可签发 admin 级开放接入凭证，operator 禁止提权签发",
+            custom_code=40302,
+        )
     if payload.authorized_kb_ids:
         requested_kbs = [item.strip() for item in payload.authorized_kb_ids if item.strip()]
         if "*" not in scope.authorized_kb_ids:

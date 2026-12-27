@@ -210,8 +210,11 @@ def test_run_status_and_document_list_progress_warnings_error_retryable(isolated
             assert "交叉引用表" in str(doc_row_failed["error_detail"])
             assert doc_row_failed["retryable"] is True
 
-            # 3. 毒文档隔离状态 retryable 必须为 False
+            # 3. 毒文档隔离状态 retryable 必须为 False（同时更新权威 KbIngestRun.run_status=POISONED）
             async with db_session.AsyncSessionLocal() as db:
+                await db.execute(
+                    update(KbIngestRun).where(KbIngestRun.run_uid == run_uid).values(run_status=IngestRunStatus.POISONED.value),
+                )
                 await db.execute(
                     update(KbDocument).where(KbDocument.doc_uid == doc_uid).values(ingest_status=DocumentIngestStatus.POISONED.value),
                 )

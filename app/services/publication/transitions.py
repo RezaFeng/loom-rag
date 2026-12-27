@@ -84,16 +84,16 @@ async def verify_build_index(
     """校验在途持有者租约与索引核验证明，通过 CAS 将构建从 STAGING/INDEXING 推进为 VERIFIED。"""
     now = normalize_clock_time(clock())
     now_ts = int(now.timestamp())
+    is_pg = await _is_postgresql(db)
 
-    run = (
-        await db.execute(
-            select(KbIngestRun).where(
-                KbIngestRun.tenant_id == tenant_id,
-                KbIngestRun.kb_id == kb_id,
-                KbIngestRun.run_uid == run_uid,
-            ),
-        )
-    ).scalar_one_or_none()
+    run_stmt = select(KbIngestRun).where(
+        KbIngestRun.tenant_id == tenant_id,
+        KbIngestRun.kb_id == kb_id,
+        KbIngestRun.run_uid == run_uid,
+    )
+    if is_pg:
+        run_stmt = run_stmt.with_for_update()
+    run = (await db.execute(run_stmt)).scalar_one_or_none()
     if run is None:
         return TransitionResult(
             applied=False,
@@ -350,13 +350,13 @@ async def publish_verified_build(
     target_doc_uid = str(run_peek.doc_uid)
     target_generation = int(run_peek.generation)
 
-    # 1. 锁 KbBinding
+    # 1. 对 KbBinding 加共享锁（FOR SHARE）：允许多文档并发发布，同时与 switch_generation 排他更新互斥
     binding_stmt = select(KbBinding).where(
         KbBinding.tenant_id == tenant_id,
         KbBinding.kb_id == kb_id,
     )
     if is_pg:
-        binding_stmt = binding_stmt.with_for_update()
+        binding_stmt = binding_stmt.with_for_update(read=True)
     binding = (await db.execute(binding_stmt)).scalar_one_or_none()
 
     # 2. 锁 KbDocument
