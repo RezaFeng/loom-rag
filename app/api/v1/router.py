@@ -13,6 +13,7 @@ from app.api.v1.routes.health import router as health_router
 from app.api.v1.routes.lexicon import router as lexicon_router
 from app.api.v1.routes.mcp import router as mcp_router
 from app.api.v1.routes.ontology import router as ontology_router
+from app.api.v1.routes.releases import router as releases_router
 from app.api.v1.routes.retrieve import router as retrieve_router
 from app.api.v1.routes.tables import router as tables_router
 
@@ -25,6 +26,7 @@ api_v1_router.include_router(lexicon_router)
 api_v1_router.include_router(tables_router)
 api_v1_router.include_router(mcp_router)
 api_v1_router.include_router(ontology_router)
+api_v1_router.include_router(releases_router)
 api_v1_router.include_router(admin_router)
 
 __all__ = [

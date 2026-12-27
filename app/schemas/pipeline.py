@@ -760,3 +760,29 @@ class ApiCredentialCreateIn(BaseModel):
 
     name: str = Field(..., min_length=1, max_length=128)
     scope: str = Field(default="retrieve_only", min_length=1, max_length=64)
+
+
+class ReleaseBackfillIn(BaseModel):
+    """启动知识库双代际后台回填请求契约。"""
+
+    kb_id: str | None = Field(default=None, min_length=1, max_length=64, description="目标知识库标识（默认取请求头 X-KB-ID）")
+    target_release_code: str = Field(..., min_length=1, max_length=128, description="待回填的目标不可变发布编码")
+    expected_revision: int = Field(..., ge=1, description="CAS 乐观锁期望绑定修订号")
+
+
+class ReleaseSwitchIn(BaseModel):
+    """知识库代际与方案原子 CAS 切换请求契约。"""
+
+    kb_id: str | None = Field(default=None, min_length=1, max_length=64, description="目标知识库标识（默认取请求头 X-KB-ID）")
+    target_release_code: str = Field(..., min_length=1, max_length=128, description="目标不可变发布编码")
+    target_generation: int = Field(..., ge=1, description="目标索引代际号")
+    expected_revision: int = Field(..., ge=1, description="CAS 乐观锁期望绑定修订号")
+
+
+class ReleaseRollbackIn(BaseModel):
+    """知识库代际与方案安全回滚请求契约。"""
+
+    kb_id: str | None = Field(default=None, min_length=1, max_length=64, description="目标知识库标识（默认取请求头 X-KB-ID）")
+    target_release_code: str = Field(..., min_length=1, max_length=128, description="回滚目标不可变发布编码")
+    target_generation: int = Field(..., ge=1, description="回滚目标索引代际号")
+    expected_revision: int = Field(..., ge=1, description="CAS 乐观锁期望绑定修订号")

@@ -40,8 +40,9 @@ def _build_base_filters(
     kb_id: str,
     tag_filters: list[str] | None = None,
     allowed_build_uids: set[str] | Sequence[str] | None = None,
+    generation: int | None = None,
 ) -> list[dict[str, Any]]:
-    """构造租户、知识库、生效构建白名单及可选标签分面的 OpenSearch bool.filter 条件列表。"""
+    """构造租户、知识库、生效代际、生效构建白名单及可选标签分面的 OpenSearch bool.filter 条件列表。"""
     filters: list[dict[str, Any]] = [
         {
             "term": {
@@ -54,6 +55,14 @@ def _build_base_filters(
             },
         },
     ]
+    if generation is not None:
+        filters.append(
+            {
+                "term": {
+                    "generation": int(generation),
+                },
+            },
+        )
     if allowed_build_uids is not None:
         sorted_uids = sorted({str(uid).strip() for uid in allowed_build_uids if str(uid).strip()})
         filters.append(
@@ -298,6 +307,7 @@ async def search_opensearch_bm25(
     limit: int = 60,
     tag_filters: list[str] | None = None,
     allowed_build_uids: set[str] | Sequence[str] | None = None,
+    generation: int | None = None,
 ) -> list[RecallHit]:
     """通过 OpenSearch 3.x DSL 执行多字段加权 BM25 词法召回。
 
@@ -309,6 +319,7 @@ async def search_opensearch_bm25(
         limit: 召回候选上限。
         tag_filters: 可选显式标签过滤条件列表。
         allowed_build_uids: 可选允许检索的生效构建标识集合；传入空集合时直接返回空列表。
+        generation: 可选生效索引代际号过滤条件。
 
     Returns:
         按相关性降序排列的 BM25 命中列表。
@@ -332,6 +343,7 @@ async def search_opensearch_bm25(
                     kb_id,
                     tag_filters,
                     allowed_build_uids=allowed_set,
+                    generation=generation,
                 ),
                 "should": should_clauses,
                 "minimum_should_match": 1,
@@ -385,6 +397,7 @@ async def search_opensearch_dense(
     tag_filters: list[str] | None = None,
     allowed_build_uids: set[str] | Sequence[str] | None = None,
     query_vector: list[float] | None = None,
+    generation: int | None = None,
 ) -> list[RecallHit]:
     """通过 OpenSearch 3.x DSL 执行稠密 k-NN 或离线语义回退召回。
 
@@ -397,6 +410,7 @@ async def search_opensearch_dense(
         tag_filters: 可选显式标签过滤条件列表。
         allowed_build_uids: 可选允许检索的生效构建标识集合；传入空集合时直接返回空列表。
         query_vector: 可选稠密向量；为空时尝试读取查询计划向量或使用语义扩展 multi_match 兜底。
+        generation: 可选生效索引代际号过滤条件。
 
     Returns:
         按语义相关性降序排列的 dense 通道命中列表。
@@ -420,6 +434,7 @@ async def search_opensearch_dense(
         kb_id,
         tag_filters,
         allowed_build_uids=allowed_set,
+        generation=generation,
     )
     if effective_vector:
         body: dict[str, Any] = {
@@ -515,6 +530,7 @@ async def search_opensearch_anchor(
     limit: int = 20,
     tag_filters: list[str] | None = None,
     allowed_build_uids: set[str] | Sequence[str] | None = None,
+    generation: int | None = None,
 ) -> list[RecallHit]:
     """通过 OpenSearch 3.x DSL 执行精确文号与条款号锚点召回。
 
@@ -526,6 +542,7 @@ async def search_opensearch_anchor(
         limit: 召回候选上限。
         tag_filters: 可选显式标签过滤条件列表。
         allowed_build_uids: 可选允许检索的生效构建标识集合；传入空集合时直接返回空列表。
+        generation: 可选生效索引代际号过滤条件。
 
     Returns:
         携带 ``protected`` 保送标记的锚点命中列表。
@@ -622,6 +639,7 @@ async def search_opensearch_anchor(
             kb_id,
             tag_filters,
             allowed_build_uids=allowed_set,
+            generation=generation,
         ),
         "must": must_clauses,
     }
@@ -700,6 +718,7 @@ async def search_opensearch_hybrid(
     tag_filters: list[str] | None = None,
     allowed_build_uids: set[str] | Sequence[str] | None = None,
     query_vector: list[float] | None = None,
+    generation: int | None = None,
 ) -> list[RecallHit]:
     """通过单次 OpenSearch 3.x 统一混合查询融合词法 BM25、同义词/碎词、精确锚点与向量提权。
 
@@ -712,6 +731,7 @@ async def search_opensearch_hybrid(
         tag_filters: 可选显式标签过滤条件列表。
         allowed_build_uids: 可选允许检索的生效构建标识集合；传入空集合时直接返回空列表。
         query_vector: 可选稠密向量；为空时自动叠加稀疏向量余弦相似度提权。
+        generation: 可选生效索引代际号过滤条件。
 
     Returns:
         按保送优先与综合得分降序排列的统一混合召回命中列表。
@@ -825,6 +845,7 @@ async def search_opensearch_hybrid(
                     kb_id,
                     tag_filters,
                     allowed_build_uids=allowed_set,
+                    generation=generation,
                 ),
                 "should": should_clauses,
                 "minimum_should_match": 1,

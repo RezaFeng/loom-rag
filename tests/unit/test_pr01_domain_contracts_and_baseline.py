@@ -1076,10 +1076,10 @@ def test_pr01_ac08_alembic_stateful_migration_0003_to_0004_and_downgrade(tmp_pat
         ]
         assert rebuilt_chat_indexes == []
 
-    # 再次升级 0003 -> head (0006)
+    # 再次升级 0003 -> head (0007)
     alembic_command.upgrade(alembic_cfg, "head")
     with sqlite3.connect(db_file) as conn:
-        assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == ("0006",)
+        assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == ("0007",)
         assert conn.execute("SELECT COUNT(*) FROM kb_documents WHERE tenant_id='tenant-mig'").fetchone() == (1,)
 
 

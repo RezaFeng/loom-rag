@@ -83,3 +83,23 @@ class KbBinding(CustomBaseModel):
         nullable=True,
         comment="上一生效发布编码（用于快速回滚）",
     )
+    previous_generation: Mapped[int | None] = mapped_column(
+        Integer,
+        nullable=True,
+        comment="上一生效索引代际号（用于安全回滚）",
+    )
+    backfill_generation: Mapped[int | None] = mapped_column(
+        Integer,
+        nullable=True,
+        comment="正在后台回填的目标索引代际号",
+    )
+    target_release_code: Mapped[str | None] = mapped_column(
+        String(128),
+        nullable=True,
+        comment="正在回填的目标发布编码",
+    )
+    backfill_watermark_json: Mapped[dict[str, Any] | None] = mapped_column(
+        JSON_VARIANT,
+        nullable=True,
+        comment="代际回填源快照与增量水位记录",
+    )

@@ -146,6 +146,38 @@ def cutover_errors(path: str, tree: ast.Module, stage: int = 0) -> list[str]:
             errors.append(f"{path}:{node.lineno} PR06 存储键构造器 {node.name} 必须强制包含 build_uid 隔离参数")
         if path == "app/services/publication/delivery.py" and name in {"KbActivePointer", "KbDocument", "active_version", "active_build_uid"}:
             errors.append(f"{path}:{node.lineno} PR07 发件箱投递器严禁触碰生效指针或文档版本提升 ({name})")
+        if (
+            path.startswith("app/")
+            and isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "values"
+            and any(kw.arg in {"active_generation", "active_release_code"} for kw in node.keywords)
+        ):
+            chain_nodes: list[ast.AST] = []
+            cursor: ast.AST = node.func.value
+            updates_kb_binding = False
+            has_revision_where = False
+            while isinstance(cursor, ast.Call):
+                chain_nodes.append(cursor)
+                if (
+                    isinstance(cursor.func, ast.Name)
+                    and cursor.func.id == "update"
+                    and cursor.args
+                    and isinstance(cursor.args[0], ast.Name)
+                    and cursor.args[0].id == "KbBinding"
+                ):
+                    updates_kb_binding = True
+                    break
+                if isinstance(cursor.func, ast.Attribute):
+                    if cursor.func.attr == "where":
+                        for sub in ast.walk(cursor):
+                            if isinstance(sub, ast.Attribute) and sub.attr == "revision" and isinstance(sub.value, ast.Name) and sub.value.id == "KbBinding":
+                                has_revision_where = True
+                    cursor = cursor.func.value
+                else:
+                    break
+            if updates_kb_binding and not has_revision_where:
+                errors.append(f"{path}:{node.lineno} PR09 禁止无 revision CAS 条件直接更新 KbBinding.active_generation / active_release_code")
         if isinstance(node, ast.Assert):
             for call in ast.walk(node.test):
                 if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and call.func.attr == "get" and len(call.args) == 2:
@@ -259,6 +291,8 @@ def test_no_retired_paths() -> None:
         ("app/services/evidence/search.py", "await db.execute(update(KbDocument))"),
         ("app/api/v1/routes/tables.py", "from app.services.table_service import list_structured_tables"),
         ("app/api/v1/routes/retrieve.py", "from app.services.retrieval_service import execute_retrieval"),
+        ("app/services/releases/service.py", "update(KbBinding).where(KbBinding.kb_id == kb_id).values(active_generation=2)"),
+        ("app/services/releases/evolution.py", "update(KbBinding).values(active_release_code='rel-2', active_generation=2)"),
     ],
 )
 def test_reintroduced_paths_are_detected(path: str, source: str) -> None:

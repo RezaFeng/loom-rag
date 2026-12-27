@@ -959,18 +959,194 @@ async def update_build_metadata_in_tx(
     return updated_chunks
 
 
+async def register_backfill_published_build_in_tx(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    doc_uid: str,
+    doc_version: int,
+    generation: int,
+    release_code: str,
+    raw_object_key: str,
+    docpack_object_key: str | None,
+    chunk_count: int,
+    manifest_json: dict[str, Any] | None = None,
+    build_uid: str | None = None,
+    clock: Clock = default_clock,
+) -> KbDocBuild:
+    """在 publication 域内登记跨代际回填已核验的 PUBLISHED 构建记录（run_uid 置空避免占旧运行记录）。"""
+    now = normalize_clock_time(clock())
+    now_ts = int(now.timestamp())
+    build = KbDocBuild(
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        doc_uid=doc_uid,
+        doc_version=int(doc_version),
+        generation=int(generation),
+        build_uid=build_uid or generate_uuid7(),
+        run_uid=None,
+        run_epoch=1,
+        release_code=release_code,
+        build_status=BuildStatus.PUBLISHED.value,
+        raw_object_key=raw_object_key,
+        docpack_object_key=docpack_object_key,
+        chunk_count=int(chunk_count),
+        manifest_json=dict(manifest_json or {}),
+        create_time=now,
+        update_time=now,
+        create_timestamp=now_ts,
+        update_timestamp=now_ts,
+        is_deleted=0,
+        status=1,
+    )
+    db.add(build)
+    await db.flush()
+    return build
+
+
+async def upsert_active_pointer_for_generation_in_tx(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    doc_uid: str,
+    generation: int,
+    active_build_uid: str,
+    active_doc_version: int,
+    release_code: str,
+    clock: Clock = default_clock,
+) -> tuple[KbActivePointer, str | None]:
+    """在 publication 域内原子写入或更新指定代际的文档生效指针，返回 (指针, 被替换的旧 build_uid)。"""
+    now = normalize_clock_time(clock())
+    now_ts = int(now.timestamp())
+    existing = (
+        await db.execute(
+            select(KbActivePointer).where(
+                KbActivePointer.tenant_id == tenant_id,
+                KbActivePointer.kb_id == kb_id,
+                KbActivePointer.doc_uid == doc_uid,
+                KbActivePointer.generation == int(generation),
+            ),
+        )
+    ).scalar_one_or_none()
+    if existing is None:
+        pointer = KbActivePointer(
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            doc_uid=doc_uid,
+            generation=int(generation),
+            active_build_uid=active_build_uid,
+            active_doc_version=int(active_doc_version),
+            expected_doc_version=int(active_doc_version),
+            release_code=release_code,
+            published_at=now,
+            revision=1,
+            create_time=now,
+            update_time=now,
+            create_timestamp=now_ts,
+            update_timestamp=now_ts,
+            is_deleted=0,
+            status=1,
+        )
+        db.add(pointer)
+        await db.flush()
+        return pointer, None
+
+    previous_build_uid = str(existing.active_build_uid) if existing.active_build_uid != active_build_uid else None
+    existing.active_build_uid = active_build_uid
+    existing.active_doc_version = int(active_doc_version)
+    existing.expected_doc_version = int(active_doc_version)
+    existing.release_code = release_code
+    existing.published_at = now
+    existing.revision = int(existing.revision) + 1
+    existing.update_time = now
+    existing.update_timestamp = now_ts
+    if previous_build_uid is not None:
+        await db.execute(
+            update(KbDocBuild)
+            .where(
+                KbDocBuild.tenant_id == tenant_id,
+                KbDocBuild.kb_id == kb_id,
+                KbDocBuild.build_uid == previous_build_uid,
+                KbDocBuild.build_status == BuildStatus.PUBLISHED.value,
+            )
+            .values(
+                build_status=BuildStatus.RETIRED.value,
+                update_time=now,
+                update_timestamp=now_ts,
+            ),
+        )
+    await db.flush()
+    return existing, previous_build_uid
+
+
+async def delete_active_pointer_for_generation_in_tx(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    doc_uid: str,
+    generation: int,
+    clock: Clock = default_clock,
+) -> str | None:
+    """在 publication 域内删除指定代际的已删除/废止文档生效指针，返回被回收的旧 build_uid。"""
+    now = normalize_clock_time(clock())
+    now_ts = int(now.timestamp())
+    existing = (
+        await db.execute(
+            select(KbActivePointer).where(
+                KbActivePointer.tenant_id == tenant_id,
+                KbActivePointer.kb_id == kb_id,
+                KbActivePointer.doc_uid == doc_uid,
+                KbActivePointer.generation == int(generation),
+            ),
+        )
+    ).scalar_one_or_none()
+    if existing is None:
+        return None
+    old_build_uid = str(existing.active_build_uid)
+    await db.execute(
+        delete(KbActivePointer).where(
+            KbActivePointer.tenant_id == tenant_id,
+            KbActivePointer.kb_id == kb_id,
+            KbActivePointer.doc_uid == doc_uid,
+            KbActivePointer.generation == int(generation),
+        ),
+    )
+    await db.execute(
+        update(KbDocBuild)
+        .where(
+            KbDocBuild.tenant_id == tenant_id,
+            KbDocBuild.kb_id == kb_id,
+            KbDocBuild.build_uid == old_build_uid,
+            KbDocBuild.build_status == BuildStatus.PUBLISHED.value,
+        )
+        .values(
+            build_status=BuildStatus.RETIRED.value,
+            update_time=now,
+            update_timestamp=now_ts,
+        ),
+    )
+    await db.flush()
+    return old_build_uid
+
+
 __all__ = [
     "ClaimedDispatchEvent",
     "advance_outbox_target_delivery",
     "allocate_staging_build",
     "claim_pending_dispatch_ingest_outbox_batch",
+    "delete_active_pointer_for_generation_in_tx",
     "discard_unreleased_build",
     "enqueue_outbox_event_in_tx",
     "mark_build_indexing",
     "mark_dispatch_ingest_outbox_delivered",
     "mark_dispatch_ingest_outbox_failed",
+    "register_backfill_published_build_in_tx",
     "reopen_dead_outbox_target_in_tx",
     "revoke_active_pointers_for_document",
     "stage_build_artifacts_in_tx",
     "update_build_metadata_in_tx",
+    "upsert_active_pointer_for_generation_in_tx",
 ]

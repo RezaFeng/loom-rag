@@ -153,6 +153,7 @@ RETRIEVAL_OPERATOR_SPECS: tuple[OperatorSpec, ...] = (
         allowed_params=(
             "limit",
             "model",
+            "dimensions",
             "fallback_to_local",
         ),
         param_schema={
@@ -163,6 +164,11 @@ RETRIEVAL_OPERATOR_SPECS: tuple[OperatorSpec, ...] = (
             },
             "model": {
                 "type": "str",
+            },
+            "dimensions": {
+                "type": "int",
+                "min": 1,
+                "max": 8192,
             },
             "fallback_to_local": {
                 "type": "bool",
@@ -833,6 +839,8 @@ def build_retrieve_handlers(
         kb_id = str(context["kb_id"])
         tag_filters = context.get("tag_filters")
         allowed_build_uids = _normalize_allowed_build_uids(context, node_input)
+        raw_gen = context.get("active_generation")
+        active_generation = int(raw_gen) if isinstance(raw_gen, int) and not isinstance(raw_gen, bool) else None
 
         if opensearch_gateway is None:
             if is_strict:
@@ -851,6 +859,7 @@ def build_retrieve_handlers(
                     limit=limit,
                     tag_filters=tag_filters,
                     allowed_build_uids=allowed_build_uids,
+                    generation=active_generation,
                 )
                 context.setdefault("_retrieval_backend", "opensearch")
                 return hits
@@ -883,7 +892,7 @@ def build_retrieve_handlers(
         params: dict[str, Any],
         context: dict[str, Any],
     ) -> list[RecallHit]:
-        """执行稠密/稀疏语义召回，并在 OpenSearch 不可用且允许回退时降级至本地索引。"""
+        """执行稠密/稀疏语义召回，并在语义/向量服务不可用时回退词法通道并记录显式降级原因。"""
         limit = int(params.get("limit", 60))
         is_strict = _is_strict_integration()
         fallback_to_local = False if is_strict else bool(params.get("fallback_to_local", True))
@@ -892,6 +901,12 @@ def build_retrieve_handlers(
         tag_filters = context.get("tag_filters")
         allowed_build_uids = _normalize_allowed_build_uids(context, node_input)
         query_vector = _resolve_dense_vector(context, node_input)
+        raw_gen = context.get("active_generation")
+        active_generation = int(raw_gen) if isinstance(raw_gen, int) and not isinstance(raw_gen, bool) else None
+
+        if context.get("_embedding_unavailable") and query_vector is None:
+            _record_degradation(context, "recall.dense_skipped:semantic_service_unavailable")
+            return []
 
         if opensearch_gateway is None:
             if is_strict:
@@ -911,6 +926,7 @@ def build_retrieve_handlers(
                     tag_filters=tag_filters,
                     allowed_build_uids=allowed_build_uids,
                     query_vector=query_vector,
+                    generation=active_generation,
                 )
                 context.setdefault("_retrieval_backend", "opensearch")
                 return hits
@@ -953,6 +969,8 @@ def build_retrieve_handlers(
         tag_filters = context.get("tag_filters")
         allowed_build_uids = _normalize_allowed_build_uids(context, node_input)
         query_vector = _resolve_dense_vector(context, node_input)
+        raw_gen = context.get("active_generation")
+        active_generation = int(raw_gen) if isinstance(raw_gen, int) and not isinstance(raw_gen, bool) else None
 
         if opensearch_gateway is not None:
             try:
@@ -965,6 +983,7 @@ def build_retrieve_handlers(
                     tag_filters=tag_filters,
                     allowed_build_uids=allowed_build_uids,
                     query_vector=query_vector,
+                    generation=active_generation,
                 )
                 context.setdefault("_retrieval_backend", "opensearch")
                 return hits
@@ -1027,6 +1046,8 @@ def build_retrieve_handlers(
         kb_id = str(context["kb_id"])
         tag_filters = context.get("tag_filters")
         allowed_build_uids = _normalize_allowed_build_uids(context, node_input)
+        raw_gen = context.get("active_generation")
+        active_generation = int(raw_gen) if isinstance(raw_gen, int) and not isinstance(raw_gen, bool) else None
 
         if opensearch_gateway is None:
             if is_strict:
@@ -1045,6 +1066,7 @@ def build_retrieve_handlers(
                     limit=limit,
                     tag_filters=tag_filters,
                     allowed_build_uids=allowed_build_uids,
+                    generation=active_generation,
                 )
                 context.setdefault("_retrieval_backend", "opensearch")
                 return hits
@@ -1311,6 +1333,8 @@ def build_retrieve_handlers(
             allowed_build_uids=allowed_build_uids,
         )
 
+        raw_gen = context.get("active_generation")
+        active_generation = int(raw_gen) if isinstance(raw_gen, int) and not isinstance(raw_gen, bool) else None
         raw_hop_hits: list[RecallHit]
         if opensearch_gateway is not None:
             try:
@@ -1322,6 +1346,7 @@ def build_retrieve_handlers(
                     limit=limit,
                     tag_filters=tag_filters,
                     allowed_build_uids=allowed_build_uids,
+                    generation=active_generation,
                 )
             except Exception as exc:  # noqa: BLE001
                 logger.warning(f"recall.stat_multihop OpenSearch 失败，回退本地 BM25: {type(exc).__name__}: {exc}")

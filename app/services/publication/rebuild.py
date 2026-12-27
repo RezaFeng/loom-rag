@@ -42,6 +42,7 @@ class _PublishedBuildSnapshot:
     docpack_object_key: str
     expected_chunk_count: int
     doc_title: str
+    source_build_uid: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,7 +111,10 @@ async def _load_chunks_from_docpack(
     if not isinstance(manifest, dict):
         raise ValueError(f"DocPack manifest.json 格式非法: build_uid={snapshot.build_uid}")
     manifest_build_uid = str(manifest.get("build_uid") or "")
-    if manifest_build_uid and manifest_build_uid != snapshot.build_uid:
+    allowed_build_uids = {snapshot.build_uid}
+    if snapshot.source_build_uid:
+        allowed_build_uids.add(snapshot.source_build_uid)
+    if manifest_build_uid and manifest_build_uid not in allowed_build_uids:
         raise ValueError(f"DocPack manifest build_uid 不匹配: expected={snapshot.build_uid}, actual={manifest_build_uid}")
 
     chunks_bytes = await DocPackRangeReader.read_entry(storage, storage.bucket_docpack, snapshot.docpack_object_key, "chunks.json")
@@ -136,6 +140,7 @@ async def rebuild_index_from_published_manifests(
     embedding_model: str = "",
     embedding_dim: int = DEFAULT_DENSE_VECTOR_DIM,
     recreate_index: bool = True,
+    preserve_other_generations: bool = True,
 ) -> RebuildIndexSummary:
     """清空并重建目标代际索引，仅从 PG PUBLISHED 生效指针对应的 RustFS 构建清单恢复数据。"""
     stmt = (
@@ -170,6 +175,9 @@ async def rebuild_index_from_published_manifests(
         if not docpack_key:
             skipped_doc_uids.append(str(doc.doc_uid))
             continue
+        manifest_meta = dict(build.manifest_json or {})
+        raw_source_build = manifest_meta.get("backfilled_from_build_uid")
+        source_build_uid = str(raw_source_build).strip() if isinstance(raw_source_build, str) and raw_source_build.strip() else None
         snapshots.append(
             _PublishedBuildSnapshot(
                 tenant_id=tenant_id,
@@ -181,6 +189,7 @@ async def rebuild_index_from_published_manifests(
                 docpack_object_key=docpack_key,
                 expected_chunk_count=int(build.chunk_count or 0),
                 doc_title=str(doc.title or ""),
+                source_build_uid=source_build_uid,
             ),
         )
 
@@ -190,7 +199,7 @@ async def rebuild_index_from_published_manifests(
 
     index_name = build_chunk_index_name(tenant_id, kb_id)
     recreated = False
-    if recreate_index:
+    if recreate_index and not preserve_other_generations:
         await opensearch_gateway.delete_index(index=index_name)
         recreated = await ensure_chunk_index(
             opensearch_gateway,
@@ -199,12 +208,29 @@ async def rebuild_index_from_published_manifests(
             dimension=embedding_dim,
         )
     else:
-        await ensure_chunk_index(
+        recreated = await ensure_chunk_index(
             opensearch_gateway,
             tenant_id=tenant_id,
             kb_id=kb_id,
             dimension=embedding_dim,
         )
+        if not recreated:
+            # 严格按 generation 维度清理目标代际旧块，绝不误删其他在服代际（关闭 PR07-DOM-004）。
+            await opensearch_gateway.delete_by_query(
+                index=index_name,
+                body={
+                    "query": {
+                        "bool": {
+                            "filter": [
+                                {"term": {"tenant_id": tenant_id}},
+                                {"term": {"kb_id": kb_id}},
+                                {"term": {"generation": int(generation)}},
+                            ],
+                        },
+                    },
+                },
+                refresh=True,
+            )
 
     verified_builds: list[str] = []
     total_chunks = 0

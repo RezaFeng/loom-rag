@@ -110,12 +110,15 @@ async def _load_active_build_pointer_map(
     tenant_id: str,
     kb_id: str,
     doc_uids: set[str] | None = None,
+    active_generation: int | None = None,
 ) -> dict[str, str]:
-    """从权威 kb_active_pointers 表读取文档最新代际的生效 build_uid 映射（纯只读）。"""
+    """从权威 kb_active_pointers 表读取文档指定生效代际的 build_uid 映射（纯只读）。"""
     stmt = select(KbActivePointer.doc_uid, KbActivePointer.active_build_uid).where(
         KbActivePointer.tenant_id == tenant_id,
         KbActivePointer.kb_id == kb_id,
     )
+    if active_generation is not None:
+        stmt = stmt.where(KbActivePointer.generation == int(active_generation))
     if doc_uids is not None:
         if not doc_uids:
             return {}
@@ -1020,6 +1023,18 @@ async def execute_retrieval(
 
     try:
         today = shanghai_now().date()
+        # 纯只读加载知识库绑定与发布定义；未初始化时回退内存默认定义，绝不写入数据库。
+        binding_row = (
+            await db.execute(
+                select(KbBinding).where(
+                    KbBinding.tenant_id == tenant_id,
+                    KbBinding.kb_id == kb_id,
+                ),
+            )
+        ).scalar_one_or_none()
+        active_generation = int(binding_row.active_generation) if binding_row is not None and int(binding_row.active_generation) >= 1 else 1
+        release_code = binding_row.active_release_code if binding_row is not None else DEFAULT_RELEASE_CODE
+
         visible_docs = await _query_visible_documents(
             db,
             tenant_id=tenant_id,
@@ -1032,10 +1047,15 @@ async def execute_retrieval(
             tenant_id=tenant_id,
             kb_id=kb_id,
             doc_uids={doc.doc_uid for doc in visible_docs},
+            active_generation=active_generation,
         )
         allowed_build_uids: tuple[str, ...] = tuple(
             sorted(
-                {eff_build for doc in visible_docs if (eff_build := (visible_pointer_map.get(doc.doc_uid) or doc.active_build_uid))},
+                {
+                    eff_build
+                    for doc in visible_docs
+                    if (eff_build := (visible_pointer_map.get(doc.doc_uid) or (doc.active_build_uid if active_generation == 1 else None)))
+                },
             ),
         )
 
@@ -1055,16 +1075,6 @@ async def execute_retrieval(
                 embedding_model=explicit_embedding_model,
             )
 
-        # 纯只读加载知识库绑定与发布定义；未初始化时回退内存默认定义，绝不写入数据库。
-        binding_row = (
-            await db.execute(
-                select(KbBinding).where(
-                    KbBinding.tenant_id == tenant_id,
-                    KbBinding.kb_id == kb_id,
-                ),
-            )
-        ).scalar_one_or_none()
-        release_code = binding_row.active_release_code if binding_row is not None else DEFAULT_RELEASE_CODE
         release_row = (
             await db.execute(
                 select(KbRelease).where(
@@ -1277,6 +1287,7 @@ async def execute_retrieval(
         exec_context: dict[str, Any] = {
             "tenant_id": tenant_id,
             "kb_id": kb_id,
+            "active_generation": active_generation,
             "top_k": top_k,
             "dpp_top_k": max(top_k * 2, 16),
             "mmr_top_k": max(top_k * 2, 16),
@@ -1296,6 +1307,7 @@ async def execute_retrieval(
         if query_dense_vector is not None:
             exec_context["query_vector"] = query_dense_vector
         if embedding_degradation is not None:
+            exec_context["_embedding_unavailable"] = True
             exec_context["_degradation_reasons"] = [embedding_degradation]
         raw_output, traces = await execute_pipeline(
             compiled=compiled,
@@ -1402,11 +1414,14 @@ async def execute_retrieval(
                 cit["page_end"] = cit["page_start"]
             normalized_citations.append(cit)
         citation_by_ref = {str(cit.get("ref_id")): cit for cit in normalized_citations if cit.get("ref_id")}
+        stage_latencies_ms = {stage.node_id: float(stage.duration_ms) for stage in traces}
         meta_payload: dict[str, Any] = {
             "citations": normalized_citations,
             "retrieval_backend": retrieval_backend,
+            "active_generation": active_generation,
             "degraded": degraded,
             "degradation_reasons": degradation_reasons,
+            "stage_latencies_ms": stage_latencies_ms,
             "validation": dict(evidence_set.validation_summary),
         }
         raw_applicability_summary = exec_context.get("_applicability_summary")

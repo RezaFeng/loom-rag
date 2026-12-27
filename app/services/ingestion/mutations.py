@@ -6,13 +6,14 @@
 
 from typing import Any, cast
 
-from sqlalchemy import update
+from sqlalchemy import select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums import IngestOutcome, IngestRunStatus
 from app.core.transitions import Clock, default_clock, normalize_clock_time
 from app.models.document import KbIngestRun
+from app.utils.uuid_tools import generate_uuid7
 
 
 async def complete_run_in_tx(
@@ -66,6 +67,124 @@ async def complete_run_in_tx(
     return (result.rowcount or 0) == 1
 
 
+async def reschedule_stale_generation_runs_in_tx(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    target_generation: int,
+    target_release_code: str,
+    clock: Clock = default_clock,
+) -> list[tuple[str, str]]:
+    """将指向旧代际的 QUEUED/RETRY_WAIT 入库任务标记为 SUPERSEDED 并按目标代际重建待执行任务。"""
+    now = normalize_clock_time(clock())
+    now_ts = int(now.timestamp())
+    stale_runs = list(
+        (
+            await db.execute(
+                select(KbIngestRun)
+                .where(
+                    KbIngestRun.tenant_id == tenant_id,
+                    KbIngestRun.kb_id == kb_id,
+                    KbIngestRun.generation != int(target_generation),
+                    KbIngestRun.run_status.in_(
+                        (
+                            IngestRunStatus.QUEUED.value,
+                            IngestRunStatus.RETRY_WAIT.value,
+                        ),
+                    ),
+                )
+                .order_by(KbIngestRun.id.asc()),
+            )
+        )
+        .scalars()
+        .all(),
+    )
+
+    rescheduled: list[tuple[str, str]] = []
+    for stale in stale_runs:
+        new_run_uid = generate_uuid7()
+        cas_res = cast(
+            CursorResult[Any],
+            await db.execute(
+                update(KbIngestRun)
+                .where(
+                    KbIngestRun.tenant_id == tenant_id,
+                    KbIngestRun.kb_id == kb_id,
+                    KbIngestRun.run_uid == stale.run_uid,
+                    KbIngestRun.revision == stale.revision,
+                    KbIngestRun.run_status.in_(
+                        (
+                            IngestRunStatus.QUEUED.value,
+                            IngestRunStatus.RETRY_WAIT.value,
+                        ),
+                    ),
+                )
+                .values(
+                    run_status=IngestRunStatus.SUPERSEDED.value,
+                    superseded_by_run_uid=new_run_uid,
+                    revision=KbIngestRun.revision + 1,
+                    update_time=now,
+                    update_timestamp=now_ts,
+                ),
+            ),
+        )
+        if (cas_res.rowcount or 0) != 1:
+            continue
+
+        existing_target = (
+            await db.execute(
+                select(KbIngestRun).where(
+                    KbIngestRun.tenant_id == tenant_id,
+                    KbIngestRun.kb_id == kb_id,
+                    KbIngestRun.doc_uid == stale.doc_uid,
+                    KbIngestRun.doc_version == stale.doc_version,
+                    KbIngestRun.generation == int(target_generation),
+                    KbIngestRun.plan_digest == stale.plan_digest,
+                    KbIngestRun.run_status.in_(
+                        (
+                            IngestRunStatus.QUEUED.value,
+                            IngestRunStatus.RUNNING.value,
+                            IngestRunStatus.RETRY_WAIT.value,
+                        ),
+                    ),
+                ),
+            )
+        ).scalar_one_or_none()
+        if existing_target is not None:
+            rescheduled.append((stale.run_uid, existing_target.run_uid))
+            continue
+
+        replacement = KbIngestRun(
+            run_uid=new_run_uid,
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            doc_uid=stale.doc_uid,
+            doc_version=int(stale.doc_version),
+            generation=int(target_generation),
+            release_code=target_release_code,
+            build_uid=None,
+            plan_digest=stale.plan_digest,
+            run_epoch=0,
+            run_status=IngestRunStatus.QUEUED.value,
+            current_stage="queued",
+            parent_run_uid=stale.run_uid,
+            revision=1,
+            create_time=now,
+            update_time=now,
+            create_timestamp=now_ts,
+            update_timestamp=now_ts,
+            is_deleted=0,
+            status=1,
+        )
+        db.add(replacement)
+        rescheduled.append((stale.run_uid, new_run_uid))
+
+    await db.flush()
+    return rescheduled
+
+
 __all__ = [
     "complete_run_in_tx",
+    "reschedule_stale_generation_runs_in_tx",
 ]
