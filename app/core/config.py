@@ -182,10 +182,19 @@ class BaseConfig(BaseSettings):
     MODEL_GATEWAY_API_KEY: str = ""
     MODEL_LLM_NAME: str = ""
     MODEL_CHAT_CANDIDATES: list[str] = []
-    MODEL_VISION_VLM_NAME: str = ""
-    MODEL_PADDLEOCR_NAME: str = ""
-    MODEL_MINERU_NAME: str = ""
-    MODEL_VISION_PROTOCOL: str = "custom"
+    VISION_PADDLEOCR_BASE_URL: str = ""
+    VISION_PADDLEOCR_API_KEY: str = ""
+    VISION_PADDLEOCR_MODEL: str = ""
+    VISION_PADDLEOCR_TIMEOUT_SECONDS: float = 120.0
+    VISION_PADDLEOCR_MAX_BATCH_PAGES: int = 8
+    VISION_MINERU_BASE_URL: str = ""
+    VISION_MINERU_API_KEY: str = ""
+    VISION_MINERU_MODEL: str = ""
+    VISION_MINERU_TIMEOUT_SECONDS: float = 120.0
+    VISION_QWEN_VLM_BASE_URL: str = ""
+    VISION_QWEN_VLM_API_KEY: str = ""
+    VISION_QWEN_VLM_MODEL: str = ""
+    VISION_QWEN_VLM_TIMEOUT_SECONDS: float = 60.0
     MODEL_VISION_MAX_PAGES_PER_DOC: int = 500
     MODEL_VISION_MAX_ELEMENTS_PER_DOC: int = 48
     MODEL_VISION_MAX_VLM_ELEMENTS_PER_DOC: int = 24
@@ -220,6 +229,21 @@ class BaseConfig(BaseSettings):
     def ENV_NAME(self) -> str:
         """返回当前环境的规范名称。"""
         return normalize_env(self.ENV)
+
+    def configured_vision_providers(self) -> list[str]:
+        """根据独立视觉算子配置与 KB_VISION_PROVIDERS 汇总当前启用的视觉提供方名称列表。"""
+        names: list[str] = []
+        if self.VISION_PADDLEOCR_BASE_URL.strip():
+            names.append("paddleocr")
+        if self.VISION_MINERU_BASE_URL.strip():
+            names.append("mineru")
+        if self.VISION_QWEN_VLM_BASE_URL.strip():
+            names.append("qwen_vlm")
+        for item in self.KB_VISION_PROVIDERS:
+            name = str(item).strip().lower()
+            if name and name not in names:
+                names.append(name)
+        return names
 
     @property
     def IS_DEV(self) -> bool:

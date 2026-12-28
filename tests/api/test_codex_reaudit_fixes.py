@@ -6,7 +6,6 @@
 
 import asyncio
 import base64
-import hashlib
 import io
 import json
 import re
@@ -41,7 +40,12 @@ from app.integrations.vision_spi import (
 from app.models.document import KbIngestRun
 from app.services.ingestion.worker_runner import run_ingest_worker_job
 from app.tasks import ingest_tasks
-from tests.fakes import deterministic_unit_vector
+from tests.fakes import (
+    decode_paddle_payload_page_count,
+    deterministic_unit_vector,
+    paddle_block,
+    paddle_layout_response,
+)
 from tests.ingest_support import MemoryIndices, OpenSearchTestClient, create_ingest_app
 
 _MINIMAL_PNG_HEADER = (
@@ -771,17 +775,25 @@ def test_live_vision_e2e_png_scanned_pdf_docx_shell_and_async_worker(isolated_db
     def _mock_paddle_transport(payload: dict[str, Any]) -> dict[str, Any]:
         paddle_calls.append(payload)
         call_no = len(paddle_calls)
-        return {
-            "text": (f"# 第一章 视觉识别安全规范（批次{call_no}）\n第{call_no}.1条 密钥隔离要求\n核心凭证密钥必须在硬件安全模块中隔离保存并定期审计。"),
-            "tables": [
-                {
-                    "headers": ["模块名称", "安全等级", "审计周期"],
-                    "rows": [[f"HSM-Node-{call_no}", "FIPS-Level3", "90天"]],
-                },
+        page_count = decode_paddle_payload_page_count(payload)
+        return paddle_layout_response(
+            [
+                [
+                    paddle_block("doc_title", f"第一章 视觉识别安全规范（批次{call_no}）", [40, 40, 900, 120]),
+                    paddle_block("paragraph_title", f"第{call_no}.1条 密钥隔离要求", [40, 140, 900, 200]),
+                    paddle_block("text", "核心凭证密钥必须在硬件安全模块中隔离保存并定期审计。", [40, 220, 900, 320]),
+                    paddle_block(
+                        "table",
+                        (
+                            "<table><tr><th>模块名称</th><th>安全等级</th><th>审计周期</th></tr>"
+                            f"<tr><td>HSM-Node-{call_no}</td><td>FIPS-Level3</td><td>90天</td></tr></table>"
+                        ),
+                        [40, 340, 900, 520],
+                    ),
+                ]
+                for _ in range(page_count)
             ],
-            "bbox_precision": BBoxPrecision.EXACT_ELEMENT.value,
-            "confidence": 0.96,
-        }
+        )
 
     with TestClient(app) as client:
         app.state.vision_registry.register(PaddleOCRProvider(transport=_mock_paddle_transport))
@@ -935,9 +947,16 @@ def test_live_vision_qwen_ngram_loop_degradation_and_page_anchor_precision(isola
         assert payload["temperature"] == 0.0
         assert payload["repetition_penalty"] == 1.02
         return {
-            "text": ("# 第一章 审计留存兜底规范\n第2.1条 安全操作日志的冷热分层留存周期不得少于一百八十天。\n" + "系统合规审查记录重复输出循环告警片段 " * 8),
-            "bbox_precision": BBoxPrecision.EXACT_ELEMENT.value,
-            "confidence": 0.88,
+            "choices": [
+                {
+                    "message": {
+                        "content": (
+                            "# 第一章 审计留存兜底规范\n第2.1条 安全操作日志的冷热分层留存周期不得少于一百八十天。\n"
+                            + "系统合规审查记录重复输出循环告警片段 " * 8
+                        ),
+                    },
+                },
+            ],
         }
 
     with TestClient(app) as client:
@@ -1535,18 +1554,36 @@ def test_windowed_pass_runner_70_pages_stitching_heading_and_pixel_shrink(isolat
             "高可用流量调度与熔断限流治理",
             "离线内网发布核验与回滚演练规范",
         ]
-        app.state.vision_registry.register(
-            PaddleOCRProvider(
-                transport=lambda payload: {
-                    "text": (
-                        f"第{payload['page_no']}页 {page_topics[(int(payload['page_no']) - 1) % len(page_topics)]}："
-                        f"详细规定该阶段在线服务与离线构建的质量门禁要求（PIXEL-BUDGET-P{payload['page_no']}）。"
-                    ),
-                    "bbox_precision": BBoxPrecision.EXACT_ELEMENT.value,
-                    "confidence": 0.95,
-                },
-            ),
-        )
+        batch_page_cursor = 0
+
+        def _paddle_transport(payload: dict[str, Any]) -> dict[str, Any]:
+            nonlocal batch_page_cursor
+            assert payload["fileType"] == 0
+            assert payload["visualize"] is False
+            assert payload["restructurePages"] is False
+            assert b"#page=" not in base64.b64decode(payload["file"])
+            page_count = decode_paddle_payload_page_count(payload)
+            pages_blocks: list[list[dict[str, Any]]] = []
+            for _ in range(page_count):
+                batch_page_cursor += 1
+                pno = batch_page_cursor
+                pages_blocks.append(
+                    [
+                        paddle_block(
+                            "paragraph_title",
+                            f"第{pno}页 {page_topics[(pno - 1) % len(page_topics)]}",
+                            [40, 40, 900, 120],
+                        ),
+                        paddle_block(
+                            "text",
+                            f"详细规定该阶段在线服务与离线构建的质量门禁要求（PIXEL-BUDGET-P{pno}）。",
+                            [40, 140, 900, 260],
+                        ),
+                    ],
+                )
+            return paddle_layout_response(pages_blocks)
+
+        app.state.vision_registry.register(PaddleOCRProvider(transport=_paddle_transport))
         scan_pdf_6p = _build_scanned_pdf_bytes(page_count=6, marker=b"pixel-shrink-pdf")
         r_queued = client.post(
             "/v1/documents?wait_timeout_ms=0",
@@ -1636,15 +1673,26 @@ def test_celery_worker_default_vision_registry_uses_model_gateway_and_multipage_
                 status_code=200,
                 json={"results": [{"index": idx, "relevance_score": max(0.05, 0.9 - idx * 0.05)} for idx in range(len(docs))]},
             )
+        assert request.url.path == "/layout-parsing"
+        assert body["visualize"] is False
+        assert body["restructurePages"] is False
         gateway_requests.append((str(request.url), body))
-        page_no = int(body["page_no"])
+        call_no = len(gateway_requests)
+        page_no = 1 if call_no <= 2 else 2
         return httpx.Response(
             status_code=200,
-            json={
-                "text": (f"# 第{page_no}页 网关视觉识别条款\n第{page_no}.1条 异步 Worker 经由模型网关识别结果 WORKER-GW-P{page_no}。"),
-                "bbox_precision": BBoxPrecision.EXACT_ELEMENT.value,
-                "confidence": 0.94,
-            },
+            json=paddle_layout_response(
+                [
+                    [
+                        paddle_block("doc_title", f"第{page_no}页 网关视觉识别条款", [40, 40, 900, 120]),
+                        paddle_block(
+                            "text",
+                            f"第{page_no}.1条 异步 Worker 经由模型网关识别结果 WORKER-GW-P{page_no}。",
+                            [40, 140, 900, 280],
+                        ),
+                    ],
+                ],
+            ),
         )
 
     orig_from_settings = ModelGatewayClient.from_settings
@@ -1689,7 +1737,9 @@ def test_celery_worker_default_vision_registry_uses_model_gateway_and_multipage_
         assert png_job["status"] == "completed"
         assert png_job["ingest_status"] == DocumentIngestStatus.COMPLETED.value
         assert len(gateway_requests) == 1
-        assert gateway_requests[0][0] == "http://vision-gateway.internal/v1/vision/paddleocr"
+        assert gateway_requests[0][0] == "http://vision-gateway.internal/layout-parsing"
+        assert gateway_requests[0][1]["fileType"] == 1
+        assert base64.b64decode(gateway_requests[0][1]["file"]).startswith(b"\x89PNG\r\n\x1a\n")
         # 验证 execute_claimed_ingest_run 在 finally 中关闭了自建 ModelGatewayClient
         assert created_clients[-1]._client is None
 
@@ -1733,10 +1783,15 @@ def test_celery_worker_default_vision_registry_uses_model_gateway_and_multipage_
 
         tiff_reqs = gateway_requests[before_tiff_calls:]
         assert len(tiff_reqs) == 2
-        assert [req[1]["page_no"] for req in tiff_reqs] == [1, 2]
-        expected_tiff_sha256 = hashlib.sha256(tiff_bytes).hexdigest()
-        assert tiff_reqs[0][1]["image_sha256"] == expected_tiff_sha256
-        assert tiff_reqs[1][1]["image_sha256"] == expected_tiff_sha256
+        assert [req[0] for req in tiff_reqs] == [
+            "http://vision-gateway.internal/layout-parsing",
+            "http://vision-gateway.internal/layout-parsing",
+        ]
+        # 2 页 TIFF 两页原始字节相同，但按 page_no 隔离的缓存键不得碰撞，必须独立发起两次请求
+        expected_tiff_b64 = base64.b64encode(tiff_bytes).decode("ascii")
+        assert tiff_reqs[0][1]["file"] == expected_tiff_b64
+        assert tiff_reqs[1][1]["file"] == expected_tiff_b64
+        assert tiff_reqs[0][1]["fileType"] == 1
         assert created_clients[-1]._client is None
 
         tiff_chunks = client.get(f"/v1/documents/{tiff_queued['doc_uid']}/chunks", headers=hdrs).json()["data"]["records"]

@@ -570,15 +570,24 @@ def test_pr10_real_infrastructure_formats_vision_and_dual_track_tables() -> None
                 # ------------------------------------------------------------------
                 # 3. PR10-AC01 / AC02 / AC03: 多格式真实入库（DOCX/XLSX/PPTX/OFD/TIFF/HTML/CSV）与精读验证
                 # ------------------------------------------------------------------
+                vlm_calls = 0
+
+                def _vlm_transport(_payload: dict[str, Any]) -> dict[str, Any]:
+                    nonlocal vlm_calls
+                    vlm_calls += 1
+                    return {
+                        "choices": [
+                            {
+                                "message": {
+                                    "content": f"VLM TIFF 第{vlm_calls}页正文",
+                                },
+                            },
+                        ],
+                    }
+
                 vlm_vision = VisionProviderRegistry(
                     providers=[
-                        QwenVlmFallbackProvider(
-                            transport=lambda p: {
-                                "text": f"VLM TIFF 第{p.get('page_no', 1)}页正文",
-                                "bbox_precision": "EXACT_ELEMENT",
-                                "confidence": 0.9,
-                            },
-                        ),
+                        QwenVlmFallbackProvider(transport=_vlm_transport),
                     ],
                 )
                 format_samples = [

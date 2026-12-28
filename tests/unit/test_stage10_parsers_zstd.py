@@ -818,7 +818,7 @@ def test_live_image_decode_and_precheck_enforce_bomb_guard_and_l2_probes() -> No
     assert seal_stream.metrics["needs_deskew"] is True
     assert len(seal_stream.metrics["deskew_pages"]) == 1
 
-    # 4) 多页 TIFF 在 image.decode@1.0.0 中保留每页红章结果且严格维持 image_bytes=None（不破坏 VisionPageCache 缓存键）
+    # 4) 多页 TIFF 在 image.decode@1.0.0 中保留每页红章结果，并为每帧产出独立 PNG 字节以隔离 VisionPageCache 缓存键
     tiff_buf = io.BytesIO()
     base_img.copy().save(tiff_buf, format="TIFF", save_all=True, append_images=[tilted_seal_img.copy()])
     tiff_bytes = tiff_buf.getvalue()
@@ -826,7 +826,10 @@ def test_live_image_decode_and_precheck_enforce_bomb_guard_and_l2_probes() -> No
     assert len(tiff_stream.pages) == 2
     assert tiff_stream.pages[0].has_red_seal is False
     assert tiff_stream.pages[1].has_red_seal is True
-    assert all(page.image_bytes is None for page in tiff_stream.pages)
+    frame_bytes = [page.image_bytes for page in tiff_stream.pages]
+    assert all(raw is not None and raw.startswith(b"\x89PNG\r\n\x1a\n") for raw in frame_bytes)
+    assert all(page.image_mime_type == "image/png" for page in tiff_stream.pages)
+    assert frame_bytes[0] != frame_bytes[1]
     assert tiff_stream.metrics["red_seal_pages"] == [2]
 
 

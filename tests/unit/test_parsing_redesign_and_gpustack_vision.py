@@ -11,7 +11,7 @@ from typing import Any
 from PIL import Image
 
 from app.core.config import BaseConfig
-from app.core.enums import ContentLayer, VisionProviderKind
+from app.core.enums import BBoxPrecision, ContentLayer, VisionProviderKind
 from app.documents.chunker import chunk_unified_dom
 from app.documents.figure_triage import (
     FigureCandidate,
@@ -33,6 +33,7 @@ from app.integrations.vision_spi import (
     VisionProviderRegistry,
 )
 from app.pipelines.contracts import DOMNode, UnifiedDOM
+from tests.fakes import paddle_block, paddle_layout_response
 
 
 def _make_png(width: int, height: int, *, colorful: bool = False) -> bytes:
@@ -307,11 +308,21 @@ def test_figure_triage_compute_funnel_and_gpustack_openai_vision_protocol() -> N
     prompt = build_figure_prompt(FigureTier.VLM_DIAGRAM, caption="图4-2 盘扣架立杆剖面大样图")
     assert "图4-2" in prompt
 
-    # 验证 GPUStack OpenAI 多模态 /v1/chat/completions 协议构造与路由
-    captured: list[dict[str, Any]] = []
+    # 验证三视觉算子独立解耦配置（PaddleOCR /layout-parsing + Qwen-VL OpenAI /v1/chat/completions）
+    captured_paddle: list[dict[str, Any]] = []
+    captured_qwen: list[dict[str, Any]] = []
 
-    def _mock_transport(payload: dict[str, Any]) -> dict[str, Any]:
-        captured.append(payload)
+    def _mock_paddle_transport(payload: dict[str, Any]) -> dict[str, Any]:
+        captured_paddle.append(payload)
+        assert payload["fileType"] == 1
+        assert payload["visualize"] is False
+        assert payload["restructurePages"] is False
+        return paddle_layout_response(
+            [[paddle_block("text", "PaddleOCR /layout-parsing 识别结果：立杆步距 1.5m", [50, 60, 950, 180])]],
+        )
+
+    def _mock_qwen_transport(payload: dict[str, Any]) -> dict[str, Any]:
+        captured_qwen.append(payload)
         return {
             "choices": [
                 {
@@ -323,23 +334,23 @@ def test_figure_triage_compute_funnel_and_gpustack_openai_vision_protocol() -> N
         }
 
     cfg = BaseConfig(
-        KB_VISION_PROVIDERS=["paddleocr", "qwen_vlm"],
-        MODEL_VISION_PROTOCOL="openai_chat",
-        MODEL_PADDLEOCR_NAME="paddleocr-vl-1.8",
-        MODEL_VISION_VLM_NAME="qwen4-35b-a3b-fp8",
+        VISION_PADDLEOCR_BASE_URL="http://paddleocr.internal",
+        VISION_PADDLEOCR_MODEL="paddleocr-vl-1.8",
+        VISION_QWEN_VLM_BASE_URL="http://qwen-vlm.internal",
+        VISION_QWEN_VLM_MODEL="qwen4-35b-a3b-fp8",
     )
     registry = VisionProviderRegistry.from_settings(cfg)
     paddle = registry.get(VisionProviderKind.PADDLEOCR)
     qwen = registry.get(VisionProviderKind.QWEN_VLM)
     assert isinstance(paddle, PaddleOCRProvider)
     assert isinstance(qwen, QwenVlmFallbackProvider)
-    assert paddle.use_openai_chat is True
+    assert paddle.base_url == "http://paddleocr.internal"
     assert paddle.model_name == "paddleocr-vl-1.8"
-    assert qwen.use_openai_chat is True
+    assert qwen.base_url == "http://qwen-vlm.internal"
     assert qwen.model_name == "qwen4-35b-a3b-fp8"
 
-    paddle._transport = _mock_transport
-    qwen._transport = _mock_transport
+    paddle._transport = _mock_paddle_transport
+    qwen._transport = _mock_qwen_transport
 
     res_vlm = asyncio.run(
         registry.parse_element_with_fallback(
@@ -353,9 +364,11 @@ def test_figure_triage_compute_funnel_and_gpustack_openai_vision_protocol() -> N
         ),
     )
     assert res_vlm.provider_kind == VisionProviderKind.QWEN_VLM
-    assert "qwen4-35b-a3b-fp8" in res_vlm.text
-    assert captured[-1]["model"] == "qwen4-35b-a3b-fp8"
-    assert captured[-1]["messages"][0]["content"][0]["type"] == "image_url"
+    assert "qwen4-35b-a3b-fp8" in res_vlm.plain_text()
+    assert captured_qwen[-1]["model"] == "qwen4-35b-a3b-fp8"
+    assert captured_qwen[-1]["temperature"] == 0.0
+    assert captured_qwen[-1]["repetition_penalty"] == 1.02
+    assert captured_qwen[-1]["messages"][0]["content"][0]["type"] == "image_url"
 
     res_ocr = asyncio.run(
         registry.parse_element_with_fallback(
@@ -369,5 +382,8 @@ def test_figure_triage_compute_funnel_and_gpustack_openai_vision_protocol() -> N
         ),
     )
     assert res_ocr.provider_kind == VisionProviderKind.PADDLEOCR
-    assert "paddleocr-vl-1.8" in res_ocr.text
-    assert captured[-1]["model"] == "paddleocr-vl-1.8"
+    assert res_ocr.bbox_precision == BBoxPrecision.EXACT_ELEMENT
+    assert res_ocr.blocks[0].bbox == [50, 60, 950, 180]
+    assert "PaddleOCR /layout-parsing" in res_ocr.plain_text()
+    assert captured_paddle[-1]["fileType"] == 1
+    assert captured_paddle[-1]["visualize"] is False

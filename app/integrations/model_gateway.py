@@ -119,8 +119,12 @@ class ModelGatewayClient:
             return CircuitCompartment.RERANKER
         if "embed" in lowered:
             return CircuitCompartment.EMBEDDING
-        if "vision" in lowered or "ocr" in lowered or "vlm" in lowered:
-            return CircuitCompartment.VISION
+        if "paddleocr" in lowered or "layout-parsing" in lowered:
+            return CircuitCompartment.VISION_PADDLEOCR
+        if "mineru" in lowered:
+            return CircuitCompartment.VISION_MINERU
+        if "qwen" in lowered or "vlm" in lowered:
+            return CircuitCompartment.VISION_QWEN_VLM
         return CircuitCompartment.LLM_TAGGING
 
     def _build_timeout(self, timeout_seconds: float | None = None) -> httpx.Timeout:

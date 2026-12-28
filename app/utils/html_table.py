@@ -1,0 +1,320 @@
+# -*- coding: utf-8 -*-
+# @Time    : 2026-12-28 15:10:00
+# @Author  : yangyuexiong
+# @File    : html_table.py
+"""统一 HTML 表格二维网格解析/无损渲染器与红章淡化掩码辅助工具（PR15/PR16 共享）。"""
+
+from __future__ import annotations
+
+import html
+import io
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+from lxml import html as lxml_html
+from PIL import Image
+
+
+def _parse_positive_span(raw_val: Any) -> int:
+    """将 HTML rowspan/colspan 属性规范化为正整数（非法或超出安全上限时收口）。"""
+    if raw_val is None:
+        return 1
+    try:
+        parsed = int(str(raw_val).strip())
+    except ValueError:
+        return 1
+    return max(1, min(parsed, 128))
+
+
+def _escape_md_cell(text: str) -> str:
+    """对 Markdown 单元格文本执行换行折叠与管道符转义。"""
+    collapsed = text.replace("\r\n", " ").replace("\r", " ").replace("\n", " ").strip()
+    return collapsed.replace("|", r"\|")
+
+
+@dataclass(frozen=True, slots=True)
+class TableCellSpec:
+    """单个逻辑表格单元格及其跨行/跨列拓扑。"""
+
+    row: int
+    col: int
+    row_span: int = 1
+    col_span: int = 1
+    text: str = ""
+    is_header: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class TableGrid:
+    """无损二维合并单元格表格结构，支持向下导出展开矩阵、span_meta、HTML 与 Markdown。"""
+
+    num_rows: int
+    num_cols: int
+    cells: tuple[TableCellSpec, ...]
+    title: str = ""
+
+    def to_expanded_rows(self) -> list[list[str]]:
+        """将合并单元格展开为等宽二维字符串矩阵（供检索切块、Parquet 与 DuckDB 消费）。"""
+        if self.num_rows <= 0 or self.num_cols <= 0:
+            return []
+        matrix: list[list[str]] = [["" for _ in range(self.num_cols)] for _ in range(self.num_rows)]
+        for cell in self.cells:
+            for r in range(cell.row, min(self.num_rows, cell.row + cell.row_span)):
+                for c in range(cell.col, min(self.num_cols, cell.col + cell.col_span)):
+                    if not matrix[r][c]:
+                        matrix[r][c] = cell.text
+        return matrix
+
+    def to_span_meta(self) -> dict[str, Any]:
+        """导出可持久化于 DOMNode.table_span_meta 的无损单元格拓扑字典。"""
+        return {
+            "num_rows": self.num_rows,
+            "num_cols": self.num_cols,
+            "cells": [
+                {
+                    "row": cell.row,
+                    "col": cell.col,
+                    "row_span": cell.row_span,
+                    "col_span": cell.col_span,
+                    "text": cell.text,
+                    "is_header": cell.is_header,
+                }
+                for cell in self.cells
+            ],
+        }
+
+    def to_html(self) -> str:
+        """渲染包含精确 rowspan/colspan 与 html.escape 防 XSS 转义的完整 HTML 表格。"""
+        if self.num_rows <= 0 or self.num_cols <= 0:
+            return "<table></table>\n"
+        cells_by_row: dict[int, list[TableCellSpec]] = {}
+        for cell in sorted(self.cells, key=lambda item: (item.row, item.col)):
+            cells_by_row.setdefault(cell.row, []).append(cell)
+
+        row_fragments: list[str] = []
+        for r in range(self.num_rows):
+            row_cells = cells_by_row.get(r, [])
+            if not row_cells:
+                continue
+            cell_html_parts: list[str] = []
+            for cell in row_cells:
+                tag = "th" if (cell.is_header or r == 0) else "td"
+                attrs: list[str] = []
+                if cell.row_span > 1:
+                    attrs.append(f'rowspan="{cell.row_span}"')
+                if cell.col_span > 1:
+                    attrs.append(f'colspan="{cell.col_span}"')
+                attr_str = (" " + " ".join(attrs)) if attrs else ""
+                escaped_text = html.escape(cell.text, quote=True)
+                cell_html_parts.append(f"<{tag}{attr_str}>{escaped_text}</{tag}>")
+            row_fragments.append("<tr>" + "".join(cell_html_parts) + "</tr>")
+
+        caption_html = f"<caption>{html.escape(self.title, quote=True)}</caption>\n" if self.title.strip() else ""
+        return f"<table>\n{caption_html}" + "\n".join(row_fragments) + "\n</table>\n"
+
+    def to_markdown(self) -> str:
+        """将表格渲染为管道符安全转义的 Markdown 表格。"""
+        rows = self.to_expanded_rows()
+        if not rows:
+            return ""
+        col_count = max(len(r) for r in rows)
+        if col_count <= 0:
+            return ""
+        lines: list[str] = []
+        if self.title.strip():
+            lines.append(f"### {self.title.strip()}")
+        padded = [[_escape_md_cell(c) for c in row] + [""] * (col_count - len(row)) for row in rows]
+        lines.append("| " + " | ".join(padded[0]) + " |")
+        lines.append("| " + " | ".join("---" for _ in range(col_count)) + " |")
+        lines.extend("| " + " | ".join(row) + " |" for row in padded[1:])
+        return "\n".join(lines)
+
+
+def parse_html_table_to_grid(html_fragment: str, *, title: str = "") -> TableGrid | None:
+    """使用 lxml 解析 HTML ``<table>`` 片段为保留 ``rowspan``/``colspan`` 的 ``TableGrid``。"""
+    cleaned = (html_fragment or "").strip()
+    if not cleaned or "<table" not in cleaned.lower():
+        return None
+    try:
+        root = lxml_html.fragment_fromstring(cleaned, create_parent="div")
+    except Exception:  # noqa: BLE001
+        return None
+
+    tables = root.xpath(".//table")
+    if not tables:
+        return None
+    table_el = tables[0]
+
+    extracted_title = title.strip()
+    if not extracted_title:
+        captions = table_el.xpath("./caption")
+        if captions:
+            extracted_title = " ".join("".join(captions[0].itertext()).split()).strip()
+
+    tr_elements = table_el.xpath("./thead/tr | ./tbody/tr | ./tfoot/tr | ./tr")
+    if not tr_elements:
+        return None
+
+    occupied: dict[tuple[int, int], bool] = {}
+    cells: list[TableCellSpec] = []
+    max_cols = 0
+    max_rows = 0
+
+    for row_idx, tr in enumerate(tr_elements):
+        cell_elements = tr.xpath("./th | ./td")
+        if not cell_elements:
+            continue
+        col_idx = 0
+        for cell_el in cell_elements:
+            while occupied.get((row_idx, col_idx), False):
+                col_idx += 1
+            row_span = _parse_positive_span(cell_el.get("rowspan"))
+            col_span = _parse_positive_span(cell_el.get("colspan"))
+            raw_text = " ".join("".join(cell_el.itertext()).split()).strip()
+            tag_name = str(cell_el.tag).lower()
+            is_header = tag_name == "th" or (tr.getparent() is not None and str(tr.getparent().tag).lower() == "thead")
+            cells.append(
+                TableCellSpec(
+                    row=row_idx,
+                    col=col_idx,
+                    row_span=row_span,
+                    col_span=col_span,
+                    text=raw_text,
+                    is_header=is_header,
+                ),
+            )
+            for dr in range(row_span):
+                for dc in range(col_span):
+                    occupied[(row_idx + dr, col_idx + dc)] = True
+            max_cols = max(max_cols, col_idx + col_span)
+            max_rows = max(max_rows, row_idx + row_span)
+            col_idx += col_span
+
+    if not cells or max_rows <= 0 or max_cols <= 0:
+        return None
+    return TableGrid(
+        num_rows=max_rows,
+        num_cols=max_cols,
+        cells=tuple(cells),
+        title=extracted_title,
+    )
+
+
+def table_grid_from_rows_and_meta(
+    rows: Sequence[Sequence[str]] | None,
+    span_meta: Mapping[str, Any] | None = None,
+    *,
+    title: str = "",
+) -> TableGrid | None:
+    """从 DOMNode.table_rows 与可选 table_span_meta 还原无损 TableGrid，彻底替代 Markdown 反拆。"""
+    if isinstance(span_meta, Mapping):
+        raw_cells = span_meta.get("cells")
+        if isinstance(raw_cells, list) and raw_cells:
+            specs: list[TableCellSpec] = []
+            max_r = int(span_meta.get("num_rows") or 0)
+            max_c = int(span_meta.get("num_cols") or 0)
+            for item in raw_cells:
+                if not isinstance(item, Mapping):
+                    continue
+                r = max(0, int(item.get("row", 0)))
+                c = max(0, int(item.get("col", 0)))
+                rs = max(1, int(item.get("row_span", item.get("rowspan", 1))))
+                cs = max(1, int(item.get("col_span", item.get("colspan", 1))))
+                specs.append(
+                    TableCellSpec(
+                        row=r,
+                        col=c,
+                        row_span=rs,
+                        col_span=cs,
+                        text=str(item.get("text", "")),
+                        is_header=bool(item.get("is_header", r == 0)),
+                    ),
+                )
+                max_r = max(max_r, r + rs)
+                max_c = max(max_c, c + cs)
+            if specs and max_r > 0 and max_c > 0:
+                return TableGrid(num_rows=max_r, num_cols=max_c, cells=tuple(specs), title=title)
+
+    if not rows:
+        return None
+    normalized_rows = [[str(cell) for cell in row] for row in rows if isinstance(row, Sequence) and not isinstance(row, (str, bytes))]
+    if not normalized_rows:
+        return None
+    num_cols = max((len(r) for r in normalized_rows), default=0)
+    if num_cols <= 0:
+        return None
+    specs = []
+    for r_idx, row in enumerate(normalized_rows):
+        padded = row + [""] * (num_cols - len(row))
+        for c_idx, val in enumerate(padded):
+            specs.append(
+                TableCellSpec(
+                    row=r_idx,
+                    col=c_idx,
+                    row_span=1,
+                    col_span=1,
+                    text=val,
+                    is_header=(r_idx == 0),
+                ),
+            )
+    return TableGrid(
+        num_rows=len(normalized_rows),
+        num_cols=num_cols,
+        cells=tuple(specs),
+        title=title,
+    )
+
+
+def fade_red_seal_for_ocr(image_bytes: bytes) -> bytes:
+    """轻量白底浅红印泥淡化掩码（纯 Pillow RGB 通道分离，零 OpenCV/NumPy 依赖）。
+
+    在红章压盖黑字/表线的纯 OCR 场景下，将强红色像素（高 R、低 G/B）替换为接近纸底的浅灰白，
+    同时完整保留黑色印刷文字与表格线框。
+    """
+    if not image_bytes:
+        return image_bytes
+    try:
+        with Image.open(io.BytesIO(image_bytes)) as img:
+            rgb = img.convert("RGB")
+            r_band, g_band, b_band = rgb.split()
+            r_data = bytearray(r_band.tobytes())
+            g_data = bytearray(g_band.tobytes())
+            b_data = bytearray(b_band.tobytes())
+            changed = False
+            for idx in range(len(r_data)):
+                rv = r_data[idx]
+                gv = g_data[idx]
+                bv = b_data[idx]
+                # 判定高饱和红印泥像素：红色显著高于绿蓝通道，且非深黑印刷文字
+                if rv >= 140 and (rv - gv) >= 55 and (rv - bv) >= 55 and max(gv, bv) < 175:
+                    # 用接近背景的亮通道回填，淡化红章同时避免破坏邻近笔画
+                    lifted = min(255, int(rv * 0.92 + 20))
+                    r_data[idx] = lifted
+                    g_data[idx] = lifted
+                    b_data[idx] = lifted
+                    changed = True
+            if not changed:
+                return image_bytes
+            merged = Image.merge(
+                "RGB",
+                (
+                    Image.frombytes("L", rgb.size, bytes(r_data)),
+                    Image.frombytes("L", rgb.size, bytes(g_data)),
+                    Image.frombytes("L", rgb.size, bytes(b_data)),
+                ),
+            )
+            out = io.BytesIO()
+            merged.save(out, format="PNG")
+            return out.getvalue()
+    except Exception:  # noqa: BLE001
+        return image_bytes
+
+
+__all__ = [
+    "TableCellSpec",
+    "TableGrid",
+    "fade_red_seal_for_ocr",
+    "parse_html_table_to_grid",
+    "table_grid_from_rows_and_meta",
+]

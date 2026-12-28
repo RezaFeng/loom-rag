@@ -769,7 +769,7 @@ async def get_document_page_preview(
             external_renderer=external_renderer,
         )
 
-        if rendered.media_type == "image/png" and rendered.renderer in {"pdftoppm", "pdfium", "external_renderer"}:
+        if rendered.media_type == "image/png" and rendered.renderer in {"pdftoppm", "pdfium", "pypdfium2", "external_renderer"}:
             try:
                 await storage.put_object(
                     storage.bucket_docpack,

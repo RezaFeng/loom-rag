@@ -136,12 +136,14 @@ def test_five_compartment_circuit_breaker_isolation_and_half_open_recovery() -> 
         clock=lambda: now[0],
     )
 
-    assert breaker.record_failure(CircuitCompartment.VISION) == CircuitState.CLOSED
-    assert breaker.record_failure(CircuitCompartment.VISION) == CircuitState.OPEN
-    assert breaker.allow_request(CircuitCompartment.VISION) is False
+    assert breaker.record_failure(CircuitCompartment.VISION_PADDLEOCR) == CircuitState.CLOSED
+    assert breaker.record_failure(CircuitCompartment.VISION_PADDLEOCR) == CircuitState.OPEN
+    assert breaker.allow_request(CircuitCompartment.VISION_PADDLEOCR) is False
 
-    # 其余四个隔离舱不受 VISION 熔断影响
+    # 其余隔离舱不受 VISION_PADDLEOCR 熔断影响（含其他视觉算子专属舱）
     for healthy in (
+        CircuitCompartment.VISION_MINERU,
+        CircuitCompartment.VISION_QWEN_VLM,
         CircuitCompartment.LLM_TAGGING,
         CircuitCompartment.EMBEDDING,
         CircuitCompartment.RERANKER,
@@ -152,17 +154,17 @@ def test_five_compartment_circuit_breaker_isolation_and_half_open_recovery() -> 
 
     # 冷却到期进入 HALF_OPEN，仅放行单个探测请求，成功后恢复 CLOSED
     now[0] += 11.0
-    assert breaker.get_state(CircuitCompartment.VISION) == CircuitState.HALF_OPEN
-    assert breaker.allow_request(CircuitCompartment.VISION) is True
-    assert breaker.allow_request(CircuitCompartment.VISION) is False
-    assert breaker.record_success(CircuitCompartment.VISION) == CircuitState.CLOSED
+    assert breaker.get_state(CircuitCompartment.VISION_PADDLEOCR) == CircuitState.HALF_OPEN
+    assert breaker.allow_request(CircuitCompartment.VISION_PADDLEOCR) is True
+    assert breaker.allow_request(CircuitCompartment.VISION_PADDLEOCR) is False
+    assert breaker.record_success(CircuitCompartment.VISION_PADDLEOCR) == CircuitState.CLOSED
 
     # 再次熔断并验证半开探测失败后重新回到 OPEN
-    breaker.record_failure(CircuitCompartment.VISION)
-    breaker.record_failure(CircuitCompartment.VISION)
+    breaker.record_failure(CircuitCompartment.VISION_PADDLEOCR)
+    breaker.record_failure(CircuitCompartment.VISION_PADDLEOCR)
     now[0] += 11.0
-    assert breaker.allow_request(CircuitCompartment.VISION) is True
-    assert breaker.record_failure(CircuitCompartment.VISION) == CircuitState.OPEN
+    assert breaker.allow_request(CircuitCompartment.VISION_PADDLEOCR) is True
+    assert breaker.record_failure(CircuitCompartment.VISION_PADDLEOCR) == CircuitState.OPEN
 
 
 def test_qos_governor_snapshot_json_serializable() -> None:
@@ -329,7 +331,7 @@ def test_qos_governor_snapshot_metrics_async_reads_cluster_redis_leases() -> Non
 
     async def _verify() -> None:
         """验证两个实例分别申请租约后，异步指标快照反映全集群实时水位并驱逐过期租约。"""
-        tok_a = await gov_a.acquire(CircuitCompartment.VISION, QoSPriority.P0_ONLINE, weight=WEIGHT_VLM_PAGE, ttl_seconds=10.0)
+        tok_a = await gov_a.acquire(CircuitCompartment.VISION_PADDLEOCR, QoSPriority.P0_ONLINE, weight=WEIGHT_VLM_PAGE, ttl_seconds=10.0)
         tok_b = await gov_b.acquire(CircuitCompartment.EMBEDDING, QoSPriority.P1_FASTTRACK, weight=2, ttl_seconds=30.0)
         assert tok_a is not None
         assert tok_b is not None

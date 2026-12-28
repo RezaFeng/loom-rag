@@ -7,6 +7,7 @@
 import asyncio
 import base64
 import hashlib
+import io
 import threading
 import time
 from pathlib import Path
@@ -14,13 +15,13 @@ from typing import Any
 
 import pytest
 import yaml
+from PIL import Image
 
 import app.db.session as db_session
 from app.components.builtin import ensure_builtin_operators_registered
 from app.components.parsing import build_ingest_handlers
 from app.core.config import BaseConfig
 from app.core.custom_exception import CustomException
-from app.core.enums import BBoxPrecision, VisionProviderKind
 from app.documents.window_runner import WindowBudgetConfig
 from app.integrations.storage import RustFSClient
 from app.integrations.vision_spi import (
@@ -46,7 +47,16 @@ from app.services.releases import (
     publish_kb_release,
     validate_single_pipeline,
 )
-from tests.fakes import DeterministicEmbeddingGateway, InMemoryOpenSearchGateway
+from tests.fakes import (
+    DeterministicEmbeddingGateway,
+    FakeMineruClient,
+    InMemoryOpenSearchGateway,
+    build_scanned_pdf_bytes,
+    decode_paddle_payload_page_count,
+    paddle_block,
+    paddle_layout_response,
+    scanned_page_no_from_image,
+)
 from tests.ingest_support import submit_with_test_worker
 from tests.unit.test_architecture_constraints import (
     API_ROOT,
@@ -74,36 +84,46 @@ def _make_source(filename: str, raw_bytes: bytes, mime_type: str = "application/
 
 
 def _build_scanned_pdf(page_count: int = 4) -> bytes:
-    """构造仅含扫描页占位标记的模拟多页 PDF 字节流。"""
-    return b"\n---PAGE---\n".join(b"---SCAN_PAGE---" for _ in range(page_count))
+    """构造零可见文本的多页真实扫描 PDF，每页内嵌唯一纯色图像以便按页校验。"""
+    return build_scanned_pdf_bytes(page_count=page_count)
 
 
 def test_vision_resolve_renews_heartbeat_passes_unmodified_bytes_and_wires_prefer_layout(
     tmp_path: Path,
 ) -> None:
-    """验证 vision.resolve@1.0.0 按窗口触发心跳续期、透传未篡改原始字节及 page_no/model_ver/prefer_layout。"""
+    """验证 vision.resolve@1.0.0 按窗口触发心跳续期、透传未篡改页面字节及 page_no/model_ver/prefer_layout 路由。"""
     raw_pdf_bytes = _build_scanned_pdf(page_count=5)
-    raw_sha256 = hashlib.sha256(raw_pdf_bytes).hexdigest()
     source = _make_source("multi_scan.pdf", raw_pdf_bytes, "application/pdf")
 
-    provider_payloads: list[dict[str, Any]] = []
+    paddle_payloads: list[dict[str, Any]] = []
 
     def _paddle_transport(payload: dict[str, Any]) -> dict[str, Any]:
-        provider_payloads.append({"provider": "paddleocr", **payload})
-        return {
-            "text": f"paddle-p{payload['page_no']}",
-            "bbox_precision": BBoxPrecision.EXACT_ELEMENT.value,
-            "confidence": 0.95,
-        }
+        paddle_payloads.append(dict(payload))
+        decoded_bytes = base64.b64decode(payload["file"])
+        if int(payload.get("fileType", 0)) == 0:
+            page_count = decode_paddle_payload_page_count(payload)
+            return paddle_layout_response(
+                [[paddle_block("text", f"paddle-batch-{idx + 1}", [20, 20, 400, 80])] for idx in range(page_count)],
+            )
+        with Image.open(io.BytesIO(decoded_bytes)) as img:
+            pno = scanned_page_no_from_image(img)
+        return paddle_layout_response([[paddle_block("text", f"paddle-p{pno}", [20, 20, 400, 80])]])
 
-    def _mineru_transport(payload: dict[str, Any]) -> dict[str, Any]:
-        provider_payloads.append({"provider": "mineru", **payload})
-        return {
-            "text": f"mineru-p{payload['page_no']}-layout={payload['prefer_layout']}",
-            "bbox_precision": BBoxPrecision.REGION_BAND.value,
-            "confidence": 0.96,
-        }
+    mineru_pages: list[int] = []
 
+    def _mineru_blocks(_call_idx: int, img: Image.Image) -> list[dict[str, Any]]:
+        pno = scanned_page_no_from_image(img)
+        mineru_pages.append(pno)
+        return [
+            {
+                "type": "text",
+                "bbox": [0.1, 0.1, 0.9, 0.2],
+                "angle": 0,
+                "content": f"mineru-p{pno}-layout=True",
+            },
+        ]
+
+    mineru_client = FakeMineruClient(_mineru_blocks)
     storage = RustFSClient(
         enabled=False,
         local_dir=tmp_path / "rustfs",
@@ -111,7 +131,7 @@ def test_vision_resolve_renews_heartbeat_passes_unmodified_bytes_and_wires_prefe
     registry = VisionProviderRegistry(
         providers=[
             PaddleOCRProvider(transport=_paddle_transport, model_ver="paddle-v2"),
-            MinerUProvider(transport=_mineru_transport, model_ver="mineru-v3"),
+            MinerUProvider(mineru_client=mineru_client, model_ver="mineru-v3"),
         ],
         cache=VisionPageCache(storage=storage, bucket=storage.bucket_raw),
     )
@@ -160,17 +180,12 @@ def test_vision_resolve_renews_heartbeat_passes_unmodified_bytes_and_wires_prefe
     assert [(ev["page_start"], ev["page_end"]) for ev in heartbeat_events] == [(1, 2), (3, 4), (5, 5)]
     assert all(ev["stage"] == "vision.resolve" for ev in heartbeat_events)
 
-    # 2. prefer_layout=True 必须路由至 MinerU 并透传 prefer_layout=True 与未篡改字节流（严禁拼接 #page=N）
-    assert len(provider_payloads) == 5
-    for idx, payload in enumerate(provider_payloads, start=1):
-        assert payload["provider"] == VisionProviderKind.MINERU.value
-        assert payload["page_no"] == idx
-        assert payload["prefer_layout"] is True
-        decoded_bytes = base64.b64decode(payload["image_base64"])
-        assert decoded_bytes == raw_pdf_bytes
-        assert b"#page=" not in decoded_bytes
-        assert payload["image_sha256"] == raw_sha256
-
+    # 2. prefer_layout=True 必须路由至 MinerU，逐页光栅化独立页面图像并按真实块级结果回写
+    assert paddle_payloads == []
+    assert mineru_pages == [1, 2, 3, 4, 5]
+    assert len(mineru_client.calls) == 5
+    assert len({size for _, size in mineru_client.calls}) == 1
+    assert mineru_client.calls[0][1][0] >= 1000
     assert [page.vision_text for page in resolved.pages] == [f"mineru-p{i}-layout=True" for i in range(1, 6)]
 
     # 3. 同文档二次运行命中按 (provider_kind, model_ver, sha256, page_no) 隔离的缓存，不重复调用提供方且每页文本互不串页
@@ -196,12 +211,12 @@ def test_vision_resolve_renews_heartbeat_passes_unmodified_bytes_and_wires_prefe
             ctx_repeat,
         ),
     )
-    assert len(provider_payloads) == 5
+    assert len(mineru_client.calls) == 5
     assert ctx_repeat["_vision_metrics"]["cache_hits"] == 5
     assert [page.vision_text for page in resolved_repeat.pages] == [f"mineru-p{i}-layout=True" for i in range(1, 6)]
     assert len(heartbeat_events) == 6
 
-    # 4. prefer_layout=False 必须回落至默认 PaddleOCR 路由
+    # 4. prefer_layout=False 必须回落至默认 PaddleOCR 批解析路由，且请求体严格遵循 /layout-parsing 单轨契约
     stream_default = UnitStream(
         source=source,
         input_family="pdf_ofd",
@@ -220,10 +235,16 @@ def test_vision_resolve_renews_heartbeat_passes_unmodified_bytes_and_wires_prefe
             {},
         ),
     )
-    assert len(provider_payloads) == 6
-    assert provider_payloads[-1]["provider"] == VisionProviderKind.PADDLEOCR.value
-    assert provider_payloads[-1]["prefer_layout"] is False
-    assert resolved_default.pages[0].vision_text == "paddle-p1"
+    assert len(paddle_payloads) == 1
+    paddle_payload = paddle_payloads[-1]
+    assert paddle_payload["fileType"] == 0
+    assert paddle_payload["visualize"] is False
+    assert paddle_payload["restructurePages"] is False
+    decoded_default = base64.b64decode(paddle_payload["file"])
+    assert decoded_default.startswith(b"%PDF-")
+    assert b"#page=" not in decoded_default
+    assert decode_paddle_payload_page_count(paddle_payload) == 1
+    assert resolved_default.pages[0].vision_text == "paddle-batch-1"
 
 
 def test_document_service_wires_heartbeat_and_prefer_layout_into_claimed_ingest(
@@ -237,25 +258,35 @@ def test_document_service_wires_heartbeat_and_prefer_layout_into_claimed_ingest(
         enabled=False,
         local_dir=tmp_path / "doc_svc_rustfs",
     )
-    received_payloads: list[dict[str, Any]] = []
+    paddle_calls: list[dict[str, Any]] = []
+    mineru_pages: list[int] = []
 
-    def _mineru_transport(payload: dict[str, Any]) -> dict[str, Any]:
-        received_payloads.append(dict(payload))
-        return {
-            "text": f"# 第{payload['page_no']}页\n版面识别正文 LAYOUT-OK-P{payload['page_no']}",
-            "bbox_precision": BBoxPrecision.REGION_BAND.value,
-            "confidence": 0.97,
-        }
+    def _mineru_blocks(_call_idx: int, img: Image.Image) -> list[dict[str, Any]]:
+        pno = scanned_page_no_from_image(img)
+        mineru_pages.append(pno)
+        return [
+            {
+                "type": "title",
+                "bbox": [0.05, 0.05, 0.9, 0.12],
+                "angle": 0,
+                "content": f"第{pno}页",
+            },
+            {
+                "type": "text",
+                "bbox": [0.05, 0.15, 0.9, 0.35],
+                "angle": 0,
+                "content": f"版面识别正文 LAYOUT-OK-P{pno}",
+            },
+        ]
+
+    def _paddle_transport(payload: dict[str, Any]) -> dict[str, Any]:
+        paddle_calls.append(dict(payload))
+        return paddle_layout_response([[paddle_block("text", "unexpected-paddle")]])
 
     vision_registry = VisionProviderRegistry(
         providers=[
-            PaddleOCRProvider(
-                transport=lambda payload: {
-                    "text": f"paddle-p{payload['page_no']}",
-                    "confidence": 0.9,
-                },
-            ),
-            MinerUProvider(transport=_mineru_transport),
+            PaddleOCRProvider(transport=_paddle_transport),
+            MinerUProvider(mineru_client=FakeMineruClient(_mineru_blocks)),
         ],
         cache=VisionPageCache(storage=storage, bucket=storage.bucket_raw),
     )
@@ -350,12 +381,8 @@ def test_document_service_wires_heartbeat_and_prefer_layout_into_claimed_ingest(
 
     # 4 页按 2 页/窗分为 2 窗：vision.resolve 续期 2 次 + dom.assemble 续期 2 次 + 落盘前校验续期 1 次 = 至少 5 次
     assert renew_calls >= 5
-    assert len(received_payloads) == 4
-    for idx, payload in enumerate(received_payloads, start=1):
-        assert payload["provider"] == VisionProviderKind.MINERU.value
-        assert payload["prefer_layout"] is True
-        assert payload["page_no"] == idx
-        assert base64.b64decode(payload["image_base64"]) == raw_pdf
+    assert paddle_calls == []
+    assert mineru_pages == [1, 2, 3, 4]
 
 
 def test_executor_sync_handler_offloads_to_thread_enforces_timeout_and_max_concurrency() -> None:

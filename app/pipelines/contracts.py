@@ -59,6 +59,7 @@ class UnitPage:
     probe: PageProbeReport | None = None
     vision_text: str | None = None
     vision_tables: list[list[list[str]]] = field(default_factory=list)
+    vision_blocks: list[dict[str, Any]] = field(default_factory=list)
     vision_precision: BBoxPrecision | None = None
     vision_provider: str | None = None
     vision_confidence: float | None = None
@@ -119,10 +120,16 @@ class DOMNode:
     layer: ContentLayer = ContentLayer.BODY
     page_no: int = 1
     bbox: list[int] = field(default_factory=lambda: [0, 0, 1000, 1000])
+    body_bbox: list[int] | None = None
+    group_bbox: list[int] | None = None
+    polygon: list[list[int]] | None = None
     precision: BBoxPrecision = BBoxPrecision.EXACT_ELEMENT
     table_rows: list[list[str]] | None = None
     kv_header: dict[str, str] | None = None
     asset_ref: str | None = None
+    style_name: str = ""
+    font_size_pt: float | None = None
+    is_bold: bool = False
     meta: dict[str, Any] = field(default_factory=dict)
     table_span_meta: dict[str, Any] | None = None
     children: list[DOMNode] = field(default_factory=list)
@@ -138,14 +145,26 @@ class DOMNode:
             "level": self.level,
             "layer": str(self.layer),
             "page_no": self.page_no,
-            "bbox": list(self.bbox),
+            "bbox": list(self.body_bbox if self.body_bbox is not None else self.bbox),
             "precision": str(self.precision),
             "table_rows": self.table_rows,
             "kv_header": dict(self.kv_header) if self.kv_header is not None else None,
             "children": [child.to_tree_dict() for child in self.children],
         }
+        if self.body_bbox is not None:
+            payload["body_bbox"] = list(self.body_bbox)
+        if self.group_bbox is not None:
+            payload["group_bbox"] = list(self.group_bbox)
+        if self.polygon is not None:
+            payload["polygon"] = [list(pt) for pt in self.polygon]
         if self.asset_ref:
             payload["asset_ref"] = self.asset_ref
+        if self.style_name:
+            payload["style_name"] = self.style_name
+        if self.font_size_pt is not None:
+            payload["font_size_pt"] = float(self.font_size_pt)
+        if self.is_bold:
+            payload["is_bold"] = True
         if self.meta:
             payload["meta"] = dict(self.meta)
         if self.table_span_meta is not None:

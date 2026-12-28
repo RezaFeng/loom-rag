@@ -620,7 +620,7 @@ def test_compiler_default_param_merging_digest_determinism_and_all_yaml_files() 
         parsed = yaml.safe_load(raw_text)
         if parsed.get("kind") == "release":
             assert parsed["name"] == "default-enterprise"
-            assert len(parsed["ingest_routes"]) == 17
+            assert len(parsed["ingest_routes"]) == 18
             for route_target in parsed["ingest_routes"].values():
                 base_name = str(route_target).split("@", 1)[0]
                 assert base_name in INGEST_PIPELINE_TEMPLATES
@@ -636,8 +636,8 @@ def test_compiler_default_param_merging_digest_determinism_and_all_yaml_files() 
     assert set(expected_template_parity.keys()).issubset(compiled_yaml_names)
     assert "native-pdf.yaml" in compiled_yaml_names
 
-    # 确认 DEFAULT_RELEASE_DEFINITION 全部 17 条入库路由与检索配置均可编译
-    assert len(DEFAULT_RELEASE_DEFINITION["ingest_routes"]) == 17
+    # 确认 DEFAULT_RELEASE_DEFINITION 全部 18 条入库路由与检索配置均可编译
+    assert len(DEFAULT_RELEASE_DEFINITION["ingest_routes"]) == 18
     for route_def in DEFAULT_RELEASE_DEFINITION["ingest_routes"].values():
         assert compile_pipeline(route_def, registry=registry).kind == "ingest"
 

@@ -40,6 +40,7 @@ from app.documents.decoders import (
     decode_xlsx,
     detect_document_format,
     resolve_decoder_provenance,
+    slice_sub_pdf,
 )
 from app.documents.figure_triage import (
     FigureCandidate,
@@ -64,7 +65,12 @@ from app.documents.window_runner import (
     coalesce_page_ranges,
     plan_page_windows,
 )
-from app.integrations.vision_spi import VisionProviderError, VisionProviderRegistry
+from app.integrations.vision_spi import (
+    PaddleOCRProvider,
+    VisionPageResult,
+    VisionProviderError,
+    VisionProviderRegistry,
+)
 from app.pipelines.contracts import (
     ChunkRecord,
     DOMNode,
@@ -100,6 +106,7 @@ _IMAGE_FORMATS: frozenset[DocumentFormat] = frozenset(
         DocumentFormat.JPEG,
         DocumentFormat.TIFF,
         DocumentFormat.GIF,
+        DocumentFormat.WEBP,
     },
 )
 _SINGLE_PAGE_IMAGE_FORMATS: frozenset[DocumentFormat] = frozenset(
@@ -107,6 +114,7 @@ _SINGLE_PAGE_IMAGE_FORMATS: frozenset[DocumentFormat] = frozenset(
         DocumentFormat.PNG,
         DocumentFormat.JPEG,
         DocumentFormat.GIF,
+        DocumentFormat.WEBP,
     },
 )
 _IMAGE_MIME_BY_FORMAT: dict[DocumentFormat, str] = {
@@ -114,6 +122,7 @@ _IMAGE_MIME_BY_FORMAT: dict[DocumentFormat, str] = {
     DocumentFormat.JPEG: "image/jpeg",
     DocumentFormat.TIFF: "image/tiff",
     DocumentFormat.GIF: "image/gif",
+    DocumentFormat.WEBP: "image/webp",
 }
 _OFFICE_FORMATS: frozenset[DocumentFormat] = frozenset(
     {
@@ -760,6 +769,8 @@ def _validate_image_magic(raw_bytes: bytes, doc_format: DocumentFormat) -> None:
         valid = raw_bytes.startswith((b"II*\x00", b"MM\x00*", b"II+\x00", b"MM\x00+")) and len(raw_bytes) >= 8
     elif doc_format == DocumentFormat.GIF:
         valid = raw_bytes.startswith((b"GIF87a", b"GIF89a")) and len(raw_bytes) >= 10
+    elif doc_format == DocumentFormat.WEBP:
+        valid = len(raw_bytes) >= 12 and raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WEBP"
 
     if not valid:
         raise CustomException(
@@ -942,7 +953,7 @@ def _decode_image_to_stream(
         )
 
     img_mime = _IMAGE_MIME_BY_FORMAT[doc_format]
-    # 单帧图像直接携带原始字节；多页 TIFF 保持 image_bytes=None，视觉阶段透传原始字节并由 page_no 隔离缓存键。
+    # 单帧图像直接携带原始字节；多页 TIFF 转为逐帧 PNG 字节，避免视觉阶段丢失分页边界与缓存隔离。
     pages = [
         UnitPage(
             page_no=decoded_page.page_no,
@@ -953,8 +964,8 @@ def _decode_image_to_stream(
             skew_angle=decoded_page.skew_angle,
             needs_deskew=decoded_page.needs_deskew,
             visible_char_count=0,
-            image_bytes=source.raw_bytes if page_count == 1 else None,
-            image_mime_type=img_mime,
+            image_bytes=source.raw_bytes if page_count == 1 else (decoded_page.image_bytes or None),
+            image_mime_type=img_mime if page_count == 1 else (decoded_page.image_mime_type or img_mime),
         )
         for decoded_page in decoded.pages
     ]
@@ -1326,6 +1337,8 @@ def _sniff_image_mime(image_bytes: bytes) -> str:
         return "image/tiff"
     if image_bytes.startswith((b"GIF87a", b"GIF89a")):
         return "image/gif"
+    if len(image_bytes) >= 12 and image_bytes[:4] == b"RIFF" and image_bytes[8:12] == b"WEBP":
+        return "image/webp"
     return "image/png"
 
 
@@ -1377,25 +1390,18 @@ def _build_unit_page_vision_payload(page: UnitPage, stream: UnitStream) -> tuple
     return stream.source.raw_bytes, page_mime
 
 
-def _normalize_vision_result_tables(raw_tables: Sequence[Any]) -> list[list[list[str]]]:
-    """将视觉提供方返回的表格字典或二维行列表规范化为标准二维字符串矩阵列表。"""
-    normalized: list[list[list[str]]] = []
-    for item in raw_tables:
-        if isinstance(item, dict):
-            rows_acc: list[list[str]] = []
-            headers = item.get("headers")
-            if isinstance(headers, list) and headers:
-                rows_acc.append([str(cell) for cell in headers])
-            raw_rows = item.get("rows")
-            if isinstance(raw_rows, list):
-                rows_acc.extend([str(cell) for cell in row] for row in raw_rows if isinstance(row, list))
-            if rows_acc:
-                normalized.append(rows_acc)
-        elif isinstance(item, list):
-            rows_acc = [[str(cell) for cell in row] for row in item if isinstance(row, list)]
-            if rows_acc:
-                normalized.append(rows_acc)
-    return normalized
+def _vision_page_result_to_resolved(vision_result: VisionPageResult) -> VisionResolvedPage:
+    """将结构化 2D ``VisionPageResult`` 转换为窗口运行器消费的 ``VisionResolvedPage``。"""
+    return VisionResolvedPage(
+        page_no=vision_result.page_no,
+        text=vision_result.plain_text(),
+        tables=[blk.table_rows for blk in vision_result.table_blocks() if blk.table_rows],
+        blocks=[blk.model_dump() for blk in vision_result.blocks],
+        bbox_precision=vision_result.bbox_precision,
+        degraded=vision_result.degraded,
+        provider_kind=vision_result.provider_kind.value,
+        cached=vision_result.cached,
+    )
 
 
 def _build_vision_resolver_kwargs(
@@ -2077,14 +2083,14 @@ def build_ingest_handlers(
         heartbeat_cb = context.get("on_heartbeat") or context.get("on_window_checkpoint") or on_window_checkpoint
 
         active_resolver: Callable[..., Awaitable[VisionResolvedPage | None]] | None = None
+        effective_registry: VisionProviderRegistry | None = None
         if vision_resolver is not None:
             active_resolver = cast(Callable[..., Awaitable[VisionResolvedPage | None]], vision_resolver)
         else:
             ctx_registry = context.get("vision_registry")
-            effective_registry: VisionProviderRegistry | None = (
-                vision_registry if vision_registry is not None else (ctx_registry if isinstance(ctx_registry, VisionProviderRegistry) else None)
-            )
-            if effective_registry is not None and effective_registry.is_available():
+            active_registry = vision_registry if vision_registry is not None else (ctx_registry if isinstance(ctx_registry, VisionProviderRegistry) else None)
+            effective_registry = active_registry
+            if active_registry is not None and active_registry.is_available():
 
                 async def _registry_resolver(
                     target_page_no: int,
@@ -2093,23 +2099,17 @@ def build_ingest_handlers(
                     *,
                     prefer_layout: bool = False,
                     model_ver: str = "",
+                    fade_red_seal: bool = False,
                 ) -> VisionResolvedPage | None:
-                    vision_result = await effective_registry.parse_page_with_fallback(
+                    vision_result = await active_registry.parse_page_with_fallback(
                         target_page_bytes,
                         page_no=target_page_no,
                         mime_type=target_page_mime,
                         prefer_layout=prefer_layout,
                         model_ver=model_ver,
+                        fade_red_seal=fade_red_seal,
                     )
-                    return VisionResolvedPage(
-                        page_no=vision_result.page_no,
-                        text=vision_result.text,
-                        tables=_normalize_vision_result_tables(vision_result.tables),
-                        bbox_precision=vision_result.bbox_precision,
-                        degraded=vision_result.degraded,
-                        provider_kind=vision_result.provider_kind.value,
-                        cached=vision_result.cached,
-                    )
+                    return _vision_page_result_to_resolved(vision_result)
 
                 active_resolver = _registry_resolver
 
@@ -2201,8 +2201,69 @@ def build_ingest_handlers(
                     if resumed_page_end > 0:
                         resumed_skipped_pages += sum(1 for page_no in plan.page_nos if page_no in vision_needed_set and page_no <= resumed_page_end)
                     coalesced_ranges = coalesce_page_ranges(window_vision_nos)
+                    can_use_pdf_batch = (
+                        vision_resolver is None
+                        and effective_registry is not None
+                        and stream.doc_format == DocumentFormat.PDF.value
+                        and bool(stream.source.raw_bytes)
+                        and b"%PDF-" in stream.source.raw_bytes[:1024]
+                        and not prefer_layout
+                        and any(isinstance(effective_registry.get(k), PaddleOCRProvider) for k in effective_registry.list_kinds())
+                    )
                     for range_start, range_end in coalesced_ranges:
-                        for page_no in range(range_start, range_end + 1):
+                        range_pages = list(range(range_start, range_end + 1))
+                        batch_resolved: dict[int, VisionResolvedPage] = {}
+
+                        if can_use_pdf_batch and effective_registry is not None:
+                            # 仅在预算内执行子 PDF 微批切片（<= 8 页/批）
+                            if max_vision_pages is not None:
+                                remaining_budget = max(0, max_vision_pages - provider_calls)
+                                batch_target_pages = range_pages[:remaining_budget]
+                            else:
+                                batch_target_pages = list(range_pages)
+                            if batch_target_pages:
+                                try:
+                                    red_seal_set = {pno for pno in batch_target_pages if pages_by_no[pno].has_red_seal}
+                                    raw_batch = await effective_registry.parse_pdf_batch_with_fallback(
+                                        stream.source.raw_bytes,
+                                        page_nos=batch_target_pages,
+                                        slice_fn=slice_sub_pdf,
+                                        render_page_fn=lambda raw_b, pno: _rasterize_pdf_page_png(raw_b, pno, dpi=150),
+                                        prefer_layout=prefer_layout,
+                                        model_ver=model_ver,
+                                        red_seal_pages=red_seal_set or None,
+                                    )
+                                    for pno, vres in raw_batch.items():
+                                        batch_resolved[pno] = _vision_page_result_to_resolved(vres)
+                                except RunCancelledError:
+                                    raise
+                                except (CustomException, VisionProviderError, TimeoutError, ConnectionError, OSError, RuntimeError) as exc:
+                                    if allow_partial:
+                                        for pno in batch_target_pages:
+                                            pages_by_no[pno].vision_skipped = True
+                                            skipped_pages += 1
+                                            provider_calls += 1
+                                            outage_page_nos.append(pno)
+                                            stream.warnings.append(
+                                                {
+                                                    "code": "VISION_OUTAGE_PAGE_SKIPPED",
+                                                    "page_no": pno,
+                                                    "reason": str(exc)[:300],
+                                                    "message": f"第 {pno} 页视觉服务中断，已按 allow_partial 策略跳过并标出缺页",
+                                                },
+                                            )
+                                        range_pages = range_pages[len(batch_target_pages) :]
+                                    else:
+                                        raise CustomException(
+                                            status_code=502,
+                                            detail=(
+                                                f"ERR_VISION_OUTAGE_STRICT: 第 {batch_target_pages[0]}..{batch_target_pages[-1]} 页视觉批解析中断，"
+                                                f"严格模式阻止缺页发布: {exc}"
+                                            ),
+                                            custom_code=50201,
+                                        ) from exc
+
+                        for page_no in range_pages:
                             page = pages_by_no[page_no]
                             if max_vision_pages is not None and provider_calls >= max_vision_pages:
                                 if allow_partial:
@@ -2216,36 +2277,40 @@ def build_ingest_handlers(
                                     custom_code=42205,
                                 )
 
-                            page_bytes, page_mime = _build_unit_page_vision_payload(page, stream)
-                            try:
-                                resolved = await active_resolver(page_no, page_bytes, page_mime, **resolver_kwargs)
-                            except RunCancelledError:
-                                raise
-                            except (CustomException, VisionProviderError, TimeoutError, ConnectionError, OSError, RuntimeError) as exc:
-                                provider_calls += 1
-                                if allow_partial:
-                                    page.vision_skipped = True
-                                    skipped_pages += 1
-                                    outage_page_nos.append(page_no)
-                                    stream.warnings.append(
-                                        {
-                                            "code": "VISION_OUTAGE_PAGE_SKIPPED",
-                                            "page_no": page_no,
-                                            "reason": str(exc)[:300],
-                                            "message": f"第 {page_no} 页视觉服务中断，已按 allow_partial 策略跳过并标出缺页",
-                                        },
-                                    )
-                                    continue
-                                raise CustomException(
-                                    status_code=502,
-                                    detail=f"ERR_VISION_OUTAGE_STRICT: 第 {page_no} 页视觉服务中断，严格模式阻止缺页发布: {exc}",
-                                    custom_code=50201,
-                                ) from exc
+                            if page_no in batch_resolved:
+                                resolved: VisionResolvedPage | None = batch_resolved[page_no]
+                            else:
+                                page_bytes, page_mime = _build_unit_page_vision_payload(page, stream)
+                                try:
+                                    resolved = await active_resolver(page_no, page_bytes, page_mime, **resolver_kwargs)
+                                except RunCancelledError:
+                                    raise
+                                except (CustomException, VisionProviderError, TimeoutError, ConnectionError, OSError, RuntimeError) as exc:
+                                    provider_calls += 1
+                                    if allow_partial:
+                                        page.vision_skipped = True
+                                        skipped_pages += 1
+                                        outage_page_nos.append(page_no)
+                                        stream.warnings.append(
+                                            {
+                                                "code": "VISION_OUTAGE_PAGE_SKIPPED",
+                                                "page_no": page_no,
+                                                "reason": str(exc)[:300],
+                                                "message": f"第 {page_no} 页视觉服务中断，已按 allow_partial 策略跳过并标出缺页",
+                                            },
+                                        )
+                                        continue
+                                    raise CustomException(
+                                        status_code=502,
+                                        detail=f"ERR_VISION_OUTAGE_STRICT: 第 {page_no} 页视觉服务中断，严格模式阻止缺页发布: {exc}",
+                                        custom_code=50201,
+                                    ) from exc
 
                             provider_calls += 1
                             if resolved is not None:
                                 page.vision_text = resolved.text
                                 page.vision_tables = list(resolved.tables)
+                                page.vision_blocks = list(resolved.blocks)
                                 page.vision_precision = resolved.bbox_precision
                                 page.vision_provider = resolved.provider_kind
                                 page.vision_confidence = getattr(resolved, "confidence", None)
@@ -2603,7 +2668,20 @@ def build_ingest_handlers(
             vision_texts: dict[int, str] = {}
             vision_precisions: dict[int, BBoxPrecision] = {}
             vision_providers: dict[int, str] = {}
+            vision_resolved_pages: dict[int, VisionResolvedPage] = {}
             for page in stream.pages:
+                if page.vision_blocks:
+                    vision_resolved_pages[page.page_no] = VisionResolvedPage(
+                        page_no=page.page_no,
+                        text=page.vision_text or "",
+                        tables=list(page.vision_tables),
+                        blocks=list(page.vision_blocks),
+                        bbox_precision=page.vision_precision or BBoxPrecision.EXACT_ELEMENT,
+                        degraded=page.vision_degraded,
+                        provider_kind=page.vision_provider or "",
+                        cached=page.vision_cached,
+                    )
+                    continue
                 parts: list[str] = []
                 if page.vision_text and page.vision_text.strip():
                     parts.append(page.vision_text.strip())
@@ -2617,7 +2695,7 @@ def build_ingest_handlers(
                     if page.vision_provider:
                         vision_providers[page.page_no] = page.vision_provider
 
-            # 上游 vision.resolve 已完成视觉解析，传入 vision_resolver=None 杜绝重复调用外部提供方，同时保留窗口检查点与断点续跑。
+            # 上游 vision.resolve 已完成视觉解析，传入 vision_resolver=None 杜绝重复调用外部提供方，同时保留结构化 2D 视觉块与窗口检查点。
             dom, _checkpoints = await runner.run(
                 decoded,
                 source=stream.source,
@@ -2626,6 +2704,7 @@ def build_ingest_handlers(
                 vision_texts=vision_texts,
                 vision_precisions=vision_precisions,
                 vision_providers=vision_providers,
+                vision_resolved_pages=vision_resolved_pages or None,
                 vision_resolver=None,
                 on_window_checkpoint=effective_checkpoint_sink,
                 save_window_checkpoint=effective_saver,

@@ -68,6 +68,12 @@ from app.pipelines.compiler import compile_pipeline
 from app.pipelines.contracts import SourceRef
 from app.pipelines.executor import execute_pipeline
 from app.pipelines.templates import DEFAULT_PDF_INGEST_PIPELINE
+from tests.fakes import (
+    FakeMineruClient,
+    decode_paddle_payload_page_count,
+    paddle_block,
+    paddle_layout_response,
+)
 
 # ---------------------------------------------------------------------------
 # 真实多格式样本构造器（零伪造内容）
@@ -234,47 +240,46 @@ def test_pr10_ac01_vision_spi_combinations_and_no_fake_cell_bboxes() -> None:
         calls: list[tuple[str, int]] = []
 
         def _paddle_transport(payload: dict[str, Any]) -> dict[str, Any]:
-            page_no = int(payload.get("page_no", 1))
-            calls.append(("paddleocr", page_no))
-            return {
-                "text": f"PaddleOCR 第{page_no}页正文",
-                "bbox_precision": "EXACT_ELEMENT",
-                "confidence": 0.96,
-            }
+            assert payload["visualize"] is False
+            assert payload["restructurePages"] is False
+            page_count = decode_paddle_payload_page_count(payload)
+            # 混合 PDF 中仅第 2 页为扫描页，子 PDF 微批应恰好切出 1 页
+            assert page_count == 1
+            calls.append(("paddleocr", 2))
+            return paddle_layout_response(
+                [[paddle_block("text", "PaddleOCR 第2页正文", [40, 60, 960, 220])]],
+            )
 
-        def _mineru_transport(payload: dict[str, Any]) -> dict[str, Any]:
-            page_no = int(payload.get("page_no", 1))
-            calls.append(("mineru", page_no))
-            return {
-                "text": f"MinerU 第{page_no}页版面正文",
-                "bbox_precision": "REGION_BAND",
-                "confidence": 0.94,
-            }
+        def _mineru_blocks(call_idx: int, _img: Image.Image) -> list[dict[str, Any]]:
+            calls.append(("mineru", call_idx))
+            return [
+                {
+                    "type": "text",
+                    "bbox": [0.1, 0.1, 0.9, 0.2],
+                    "angle": 0,
+                    "content": f"MinerU 第{call_idx}页版面正文",
+                },
+            ]
 
         def _vlm_transport(payload: dict[str, Any]) -> dict[str, Any]:
-            page_no = int(payload.get("page_no", 1))
-            calls.append(("qwen_vlm", page_no))
-            # 刻意模拟上游 VLM 越权宣称 EXACT_ELEMENT 并携带伪造 cell_bboxes，验证防幻觉铁笼强制降级剥离
+            calls.append(("qwen_vlm", 1))
+            # 单图元素级 VLM 仅返回文本，绝不产出伪造表格或单元格坐标
             return {
-                "text": f"QwenVLM 第{page_no}页兜底识别",
-                "bbox_precision": "EXACT_ELEMENT",
-                "confidence": 0.88,
-                "tables": [
+                "choices": [
                     {
-                        "title": "扫描表",
-                        "headers": ["列A", "列B"],
-                        "rows": [["甲", "100"]],
-                        "cell_bboxes": [[10, 10, 50, 50]],
+                        "message": {
+                            "content": "QwenVLM 第1页兜底识别",
+                        },
                     },
                 ],
             }
 
-        # 1. 双接（PaddleOCR + MinerU）+ 混合 PDF：第 1 页数字直提（0 视觉调用），第 2 页扫描走 PaddleOCR
+        # 1. 双接（PaddleOCR + MinerU）+ 混合 PDF：第 1 页数字直提（0 视觉调用），第 2 页扫描走 PaddleOCR /layout-parsing
         mixed_pdf = _make_pdf_bytes(["Digital page 1 native content for direct extraction.", None])
         dual_registry = VisionProviderRegistry(
             providers=[
                 PaddleOCRProvider(transport=_paddle_transport),
-                MinerUProvider(transport=_mineru_transport),
+                MinerUProvider(mineru_client=FakeMineruClient(_mineru_blocks)),
             ],
         )
         assert dual_registry.state == VisionRoutingState.SINGLE_OCR  # 无 VLM 时的双 OCR 注册
@@ -318,21 +323,23 @@ def test_pr10_ac01_vision_spi_combinations_and_no_fake_cell_bboxes() -> None:
             assert decoded.page_count == expected_pages
             assert [p.page_no for p in decoded.pages] == list(range(1, expected_pages + 1))
 
-        # 对 3 页 TIFF 执行 VLM 兜底解析，校验防幻觉铁笼
+        # 对 3 页 TIFF 执行 VLM 兜底解析，校验防幻觉铁笼（PAGE_ANCHOR、无伪造单元格坐标）
         tiff_3p = _make_tiff_bytes(3)
         for pno in (1, 2, 3):
             res = await vlm_registry.parse_page_with_fallback(tiff_3p, page_no=pno, mime_type="image/tiff", use_cache=False)
             assert res.provider_kind == VisionProviderKind.QWEN_VLM
             assert res.bbox_precision == BBoxPrecision.PAGE_ANCHOR
-            for tbl in res.tables:
-                assert "cell_bboxes" not in tbl
+            assert res.table_blocks() == []
+            assert all(blk.bbox is None for blk in res.blocks)
 
-        # 3. 单接 MinerU（复杂版面）返回 REGION_BAND
+        # 3. 单接 MinerU 返回真实块级归一化 bbox 与 EXACT_ELEMENT 精度
         calls.clear()
-        mineru_only = VisionProviderRegistry(providers=[MinerUProvider(transport=_mineru_transport)])
+        mineru_only = VisionProviderRegistry(providers=[MinerUProvider(mineru_client=FakeMineruClient(_mineru_blocks))])
         m_res = await mineru_only.parse_page_with_fallback(_make_png_bytes(), page_no=1, mime_type="image/png", use_cache=False)
         assert m_res.provider_kind == VisionProviderKind.MINERU
-        assert m_res.bbox_precision == BBoxPrecision.REGION_BAND
+        assert m_res.bbox_precision == BBoxPrecision.EXACT_ELEMENT
+        assert m_res.blocks[0].bbox == [100, 100, 900, 200]
+        assert "MinerU 第1页版面正文" in m_res.plain_text()
 
     asyncio.run(_run())
 

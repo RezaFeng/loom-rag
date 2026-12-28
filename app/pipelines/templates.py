@@ -787,6 +787,7 @@ DEFAULT_RELEASE_DEFINITION: dict[str, Any] = {
         "image/jpeg": DEFAULT_IMAGE_INGEST_PIPELINE,
         "image/tiff": DEFAULT_IMAGE_INGEST_PIPELINE,
         "image/gif": DEFAULT_IMAGE_INGEST_PIPELINE,
+        "image/webp": DEFAULT_IMAGE_INGEST_PIPELINE,
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document": DEFAULT_OFFICE_INGEST_PIPELINE,
         "application/msword": DEFAULT_OFFICE_INGEST_PIPELINE,
         "application/vnd.openxmlformats-officedocument.presentationml.presentation": DEFAULT_OFFICE_INGEST_PIPELINE,

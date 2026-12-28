@@ -1,22 +1,29 @@
 # -*- coding: utf-8 -*-
-# @Time    : 2026-12-24 18:10:00
+# @Time    : 2026-12-28 15:20:00
 # @Author  : yangyuexiong
 # @File    : vision_spi.py
-"""可插拔内网视觉解析提供方 SPI、四态路由器、Qwen 重复循环熔断器与 SHA-256 页面缓存。"""
+"""算子化内网视觉解析提供方 SPI、双引擎标准协议接入（PaddleOCR /layout-parsing & MinerU mineru-vl-utils）、分舱 QoS 与 SHA-256 页面缓存。"""
+
+from __future__ import annotations
 
 import asyncio
 import base64
 import hashlib
 import inspect
+import io
 import json
 import random
 import re
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from enum import StrEnum
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, runtime_checkable
 
+import httpx
 from loguru import logger
+from mineru_vl_utils import MinerUClient
+from mineru_vl_utils.post_process.otsl2html import convert_otsl_to_html
+from PIL import Image
 from pydantic import BaseModel, Field, ValidationError
 
 from app.core.custom_exception import CustomException
@@ -24,10 +31,18 @@ from app.core.enums import BBoxPrecision, CircuitCompartment, CircuitState, QoSP
 from app.integrations.model_gateway import ModelGatewayClient, ModelGatewayError
 from app.integrations.qos import WEIGHT_TEXT_UNIT, WEIGHT_VLM_ELEMENT, WEIGHT_VLM_PAGE, LeaseToken, QoSGovernor
 from app.integrations.storage import RustFSClient
+from app.utils.html_table import (
+    fade_red_seal_for_ocr,
+    parse_html_table_to_grid,
+    table_grid_from_rows_and_meta,
+)
 
 VisionTransport = Callable[[dict[str, Any]], dict[str, Any] | Awaitable[dict[str, Any]]]
+PdfSliceFn = Callable[[bytes, int, int], bytes]
+PdfRenderPageFn = Callable[[bytes, int], bytes | None]
 
 _MODEL_VER_SANITIZE_PATTERN = re.compile(r"[^a-zA-Z0-9._-]+")
+_OTSL_TOKENS = ("<fcel>", "<lcel>", "<ucel>", "<xcel>", "<ecel>", "<nl>")
 
 DEFAULT_QWEN_TEMPERATURE = 0.0
 DEFAULT_QWEN_REPETITION_PENALTY = 1.02
@@ -35,6 +50,19 @@ DEFAULT_QWEN_MAX_TOKENS = 2048
 DEFAULT_NGRAM_SIZE = 6
 DEFAULT_NGRAM_MAX_REPEATS = 3
 DEFAULT_LOW_CONFIDENCE_THRESHOLD = 0.6
+MAX_PADDLEOCR_BATCH_PAGES = 8
+
+VisionBlockKind = Literal[
+    "heading",
+    "paragraph",
+    "table",
+    "formula",
+    "seal",
+    "chart",
+    "figure",
+    "caption",
+    "furniture",
+]
 
 
 class VisionRoutingState(StrEnum):
@@ -54,61 +82,92 @@ class VisionProviderUnavailableError(VisionProviderError):
     """视觉解析提供方未配置传输通道或服务不可用异常。"""
 
 
-class VisionPageResult(BaseModel):
-    """单页视觉解析输出契约。"""
+class VisionBlock(BaseModel):
+    """与 PR16 单一 2D DOMNode 对齐的结构化视觉块契约（携带精确块级 bbox、polygon 与无损表格拓扑）。"""
 
-    page_no: int = Field(
-        ge=1,
-        description="页码（从 1 开始）",
-        examples=[1],
-    )
-    text: str = Field(
-        default="",
-        description="识别得到的页面正文文本",
-        examples=["示例文档第一页正文"],
-    )
-    tables: list[dict[str, Any]] = Field(
-        default_factory=list,
-        description="识别得到的结构化表格列表",
-        examples=[[]],
-    )
+    kind: VisionBlockKind = Field(default="paragraph", description="结构化视觉块类型")
+    text: str = Field(default="", description="块正文、公式 LaTeX 或表格 Markdown 视图")
+    html: str = Field(default="", description="原始或归一化 HTML 表格片段")
+    table_rows: list[list[str]] = Field(default_factory=list, description="展开后的二维表格行矩阵")
+    table_span_meta: dict[str, Any] | None = Field(default=None, description="保留 rowspan/colspan 的无损表格拓扑")
+    bbox: list[int] | None = Field(default=None, description="归一化 [0, 1000] 块主体边界框 [x0, y0, x1, y1]")
+    group_bbox: list[int] | None = Field(default=None, description="归一化 [0, 1000] 块与题注联合边界框")
+    polygon: list[list[int]] | None = Field(default=None, description="归一化 [0, 1000] 多边形顶点坐标（支持倾斜块/红章）")
+    angle: int | None = Field(default=None, description="块旋转角度（0/90/180/270）")
+    level: int = Field(default=0, ge=0, le=6, description="标题层级（仅 heading 有效）")
+    title: str = Field(default="", description="可选块标题或表格题注")
+    confidence: float = Field(default=0.9, ge=0.0, le=1.0, description="单块识别置信度")
+    failed: bool = Field(default=False, description="单块隔离失败标记（isolate_block_errors）")
+
+
+class VisionPageResult(BaseModel):
+    """单页结构化 2D 视觉解析输出契约（以 blocks 为唯一内容真源，废除扁平整页 text 字段）。"""
+
+    page_no: int = Field(ge=1, description="页码（从 1 开始）", examples=[1])
+    blocks: list[VisionBlock] = Field(default_factory=list, description="按阅读顺序排列的结构化 2D 视觉块列表")
     bbox_precision: BBoxPrecision = Field(
-        default=BBoxPrecision.PAGE_ANCHOR,
+        default=BBoxPrecision.EXACT_ELEMENT,
         description="边界框定位精度等级",
-        examples=[BBoxPrecision.PAGE_ANCHOR],
+        examples=[BBoxPrecision.EXACT_ELEMENT],
     )
-    confidence: float = Field(
-        default=0.0,
-        ge=0.0,
-        le=1.0,
-        description="页面视觉解析置信度（0~1）",
-        examples=[0.95],
-    )
-    degraded: bool = Field(
-        default=False,
-        description="是否处于视觉降级或重复循环截断状态",
-        examples=[False],
-    )
-    provider_kind: VisionProviderKind = Field(
-        description="产出结果的视觉解析提供方类型",
-        examples=[VisionProviderKind.PADDLEOCR],
-    )
-    cached: bool = Field(
-        default=False,
-        description="是否命中 SHA-256 页面缓存",
-        examples=[False],
-    )
+    confidence: float = Field(default=0.0, ge=0.0, le=1.0, description="页面视觉解析综合置信度（0~1）")
+    degraded: bool = Field(default=False, description="是否处于视觉降级、单块失败隔离或重复循环截断状态")
+    provider_kind: VisionProviderKind = Field(description="产出结果的视觉解析提供方类型")
+    cached: bool = Field(default=False, description="是否命中 SHA-256 页面缓存")
+
+    def plain_text(self) -> str:
+        """从结构化块派生的正文纯文本视图（排除页眉页脚与空失败块）。"""
+        parts: list[str] = []
+        for blk in self.blocks:
+            if blk.failed or blk.kind == "furniture":
+                continue
+            if blk.kind == "table":
+                continue
+            cleaned = blk.text.strip()
+            if cleaned:
+                parts.append(cleaned)
+        return "\n".join(parts)
+
+    def table_blocks(self) -> list[VisionBlock]:
+        """返回本页所有有效表格块。"""
+        return [blk for blk in self.blocks if not blk.failed and (blk.kind == "table" or bool(blk.table_rows))]
+
+    def has_content(self) -> bool:
+        """判定本页是否产出任何有效正文、表格、公式、印章或图表内容。"""
+        for blk in self.blocks:
+            if blk.failed or blk.kind == "furniture":
+                continue
+            if blk.text.strip() or blk.table_rows or blk.html.strip():
+                return True
+        return False
 
     def to_markdown(self) -> str:
-        """将页面正文与结构化表格渲染为完整 Markdown，保留表格标题并转义单元格管道符。"""
+        """按阅读顺序将 2D 视觉块渲染为完整 Markdown，保留标题层级、公式与无损表格。"""
         parts: list[str] = []
-        cleaned_text = self.text.strip()
-        if cleaned_text:
-            parts.append(cleaned_text)
-        for table in self.tables:
-            rendered = render_vision_table_markdown(table)
-            if rendered:
-                parts.append(rendered)
+        for blk in self.blocks:
+            if blk.failed or blk.kind == "furniture":
+                continue
+            if blk.kind == "heading":
+                lvl = max(1, min(6, blk.level or 2))
+                heading_text = (blk.title or blk.text).strip()
+                if heading_text:
+                    parts.append(f"{'#' * lvl} {heading_text}")
+            elif blk.kind == "table" or blk.table_rows:
+                grid = table_grid_from_rows_and_meta(blk.table_rows, blk.table_span_meta, title=blk.title)
+                if grid is not None:
+                    rendered = grid.to_markdown()
+                    if rendered:
+                        parts.append(rendered)
+                elif blk.text.strip():
+                    parts.append(blk.text.strip())
+            elif blk.kind == "formula":
+                cleaned = blk.text.strip()
+                if cleaned:
+                    parts.append(cleaned if cleaned.startswith("$") else f"$$\n{cleaned}\n$$")
+            else:
+                cleaned = blk.text.strip()
+                if cleaned:
+                    parts.append(cleaned)
         return "\n\n".join(parts)
 
 
@@ -120,43 +179,34 @@ def escape_markdown_table_cell(value: Any) -> str:
 
 
 def render_vision_table_markdown(table: dict[str, Any]) -> str:
-    """将视觉解析产出的表格字典渲染为 Markdown，保留 ``title`` 并转义单元格中的 ``|``。
-
-    Args:
-        table: 包含可选 ``title``、``headers`` 及 ``rows`` 字段的视觉表格字典。
-
-    Returns:
-        渲染后的 Markdown 字符串；若无标题且无有效行则返回空字符串。
-    """
+    """将视觉解析产出的表格字典渲染为 Markdown，保留 ``title`` 并转义单元格中的 ``|``。"""
     if not isinstance(table, dict):
         return ""
-
-    raw_title = table.get("title")
-    title = str(raw_title).strip() if isinstance(raw_title, str) else ""
+    raw_html = table.get("html")
+    raw_title = str(table.get("title") or "").strip()
+    if isinstance(raw_html, str) and "<table" in raw_html.lower():
+        grid = parse_html_table_to_grid(raw_html, title=raw_title)
+        if grid is not None:
+            return grid.to_markdown()
 
     all_rows: list[list[str]] = []
     raw_headers = table.get("headers")
     if isinstance(raw_headers, list) and raw_headers:
-        all_rows.append([escape_markdown_table_cell(cell) for cell in raw_headers])
-
+        all_rows.append([str(cell) for cell in raw_headers])
     raw_rows = table.get("rows")
     if isinstance(raw_rows, list):
-        all_rows.extend([escape_markdown_table_cell(cell) for cell in row] for row in raw_rows if isinstance(row, (list, tuple)))
+        all_rows.extend([str(cell) for cell in row] for row in raw_rows if isinstance(row, (list, tuple)))
+    grid = table_grid_from_rows_and_meta(all_rows, table.get("table_span_meta"), title=raw_title)
+    return grid.to_markdown() if grid is not None else ""
 
-    lines: list[str] = []
-    if title:
-        lines.append(f"### {title}")
 
-    if all_rows:
-        col_count = max(len(row) for row in all_rows)
-        if col_count > 0:
-            padded_rows = [row + [""] * (col_count - len(row)) for row in all_rows]
-            header_row = padded_rows[0]
-            lines.append("| " + " | ".join(header_row) + " |")
-            lines.append("| " + " | ".join("---" for _ in range(col_count)) + " |")
-            lines.extend("| " + " | ".join(data_row) + " |" for data_row in padded_rows[1:])
-
-    return "\n".join(lines)
+def provider_compartment(kind: VisionProviderKind) -> CircuitCompartment:
+    """将视觉提供方类型映射至其专属独立熔断隔离舱（单方故障互不拖垮）。"""
+    if kind == VisionProviderKind.PADDLEOCR:
+        return CircuitCompartment.VISION_PADDLEOCR
+    if kind == VisionProviderKind.MINERU:
+        return CircuitCompartment.VISION_MINERU
+    return CircuitCompartment.VISION_QWEN_VLM
 
 
 @runtime_checkable
@@ -172,7 +222,7 @@ class VisionProvider(Protocol):
         page_no: int,
         mime_type: str = "image/png",
     ) -> VisionPageResult:
-        """解析单页图像字节流并返回结构化页面结果。"""
+        """解析单页图像字节流并返回结构化 2D 页面结果。"""
         ...
 
 
@@ -235,23 +285,7 @@ def detect_and_trim_ngram_loop(
     n: int = DEFAULT_NGRAM_SIZE,
     max_repeats: int = DEFAULT_NGRAM_MAX_REPEATS,
 ) -> tuple[str, bool]:
-    """检测并截断 VLM 失控的 N-gram 重复生成循环。
-
-    同时支持按空白分词的英文短语与连续汉字字符窗口：当任一有效 N-gram 连续重复
-    达到 ``max_repeats`` 次，或在局部紧邻窗口内出现次数超过 ``max_repeats`` 次时，
-    在第二次重复起始处截断文本并返回 ``(trimmed_text, True)``。
-
-    Args:
-        text: 待检测的 VLM 输出文本。
-        n: N-gram 窗口大小，默认为 6。
-        max_repeats: 允许的最大重复次数阈值，默认为 3。
-
-    Returns:
-        二元组 ``(processed_text, loop_detected)``。
-
-    Raises:
-        ValueError: 当 ``n < 1`` 或 ``max_repeats < 1`` 时抛出。
-    """
+    """检测并截断 VLM 失控的 N-gram 重复生成循环。"""
     if n < 1:
         raise ValueError("n 必须大于等于 1")
     if max_repeats < 1:
@@ -259,7 +293,6 @@ def detect_and_trim_ngram_loop(
     if not text:
         return ("", False)
 
-    # 1. 英文/空白分词级 N-gram 重复检测
     token_spans: list[tuple[str, int]] = []
     idx = 0
     text_len = len(text)
@@ -283,7 +316,6 @@ def detect_and_trim_ngram_loop(
             occ = token_occurrences.setdefault(token_gram, [])
             occ.append(pos)
 
-            # 判定连续重复或紧邻窗口内超限重复
             if len(occ) >= max_repeats:
                 recent = occ[-max_repeats:]
                 is_exact_consecutive = all(
@@ -300,7 +332,6 @@ def detect_and_trim_ngram_loop(
                     cut_char = token_spans[recent_window[1]][1]
                     return (text[:cut_char].rstrip(), True)
 
-    # 2. 字符级 N-gram 重复检测（覆盖无空格中文与连续重复片段）
     if len(text) < n * 2:
         return (text, False)
 
@@ -311,7 +342,6 @@ def detect_and_trim_ngram_loop(
         if not _has_meaningful_chars(char_gram):
             continue
         occ = char_occurrences.setdefault(char_gram, [])
-        # 跳过重叠匹配，仅记录非重叠的新起始位置
         if occ and pos - occ[-1] < n:
             continue
         occ.append(pos)
@@ -333,171 +363,477 @@ def detect_and_trim_ngram_loop(
     return (text, False)
 
 
-def _coerce_bbox_precision(raw_value: Any, default: BBoxPrecision) -> BBoxPrecision:
-    """将外部响应中的精度字段规范化为 BBoxPrecision 枚举值。"""
-    if isinstance(raw_value, BBoxPrecision):
-        return raw_value
-    if isinstance(raw_value, str):
-        cleaned = raw_value.strip()
-        for member in BBoxPrecision:
-            if cleaned in {member.value, member.name}:
-                return member
-    return default
+def _clamp_1000(val: float) -> int:
+    """将坐标值约束并四舍五入至 [0, 1000] 整数区间。"""
+    return max(0, min(1000, round(val)))
 
 
-def _coerce_confidence(raw_value: Any, default: float = 0.0) -> float:
-    """将响应中的置信度值约束至 [0.0, 1.0] 合法区间。"""
+def _normalize_pixel_bbox(raw_bbox: Any, page_w: float, page_h: float) -> list[int] | None:
+    """按页面真实宽高 ``(page_w, page_h)`` 将像素边界框归一化至 ``[0, 1000]``。"""
+    if not isinstance(raw_bbox, (list, tuple)) or len(raw_bbox) != 4:
+        return None
+    if page_w <= 0 or page_h <= 0:
+        return None
     try:
-        numeric = float(raw_value)
+        x0, y0, x1, y1 = (float(v) for v in raw_bbox)
     except (TypeError, ValueError):
-        return default
-    return max(0.0, min(1.0, numeric))
+        return None
+    nx0 = _clamp_1000((x0 / page_w) * 1000.0)
+    ny0 = _clamp_1000((y0 / page_h) * 1000.0)
+    nx1 = _clamp_1000((x1 / page_w) * 1000.0)
+    ny1 = _clamp_1000((y1 / page_h) * 1000.0)
+    return [min(nx0, nx1), min(ny0, ny1), max(nx0, nx1), max(ny0, ny1)]
 
 
-def _coerce_tables(raw_tables: Any) -> list[dict[str, Any]]:
-    """将响应中的表格列表安全规范化为字典列表。"""
-    if not isinstance(raw_tables, list):
-        return []
-    return [dict(item) for item in raw_tables if isinstance(item, dict)]
+def _normalize_unit_bbox(raw_bbox: Any) -> list[int] | None:
+    """将 MinerU 归一化浮点坐标 ``[0.0, 1.0]`` 映射至 ``[0, 1000]`` 整数坐标。"""
+    if not isinstance(raw_bbox, (list, tuple)) or len(raw_bbox) != 4:
+        return None
+    try:
+        x0, y0, x1, y1 = (float(v) for v in raw_bbox)
+    except (TypeError, ValueError):
+        return None
+    # 若上游返回 0..1 归一化浮点，放大 1000 倍；若已处于 0..1000 区间则直接规整
+    scale = 1000.0 if max(abs(x0), abs(y0), abs(x1), abs(y1)) <= 1.001 else 1.0
+    nx0 = _clamp_1000(x0 * scale)
+    ny0 = _clamp_1000(y0 * scale)
+    nx1 = _clamp_1000(x1 * scale)
+    ny1 = _clamp_1000(y1 * scale)
+    return [min(nx0, nx1), min(ny0, ny1), max(nx0, nx1), max(ny0, ny1)]
 
 
-def _extract_response_text(response: dict[str, Any]) -> str:
-    """从标准响应或 OpenAI 兼容 choices 结构中提取页面文本。"""
-    direct_text = response.get("text")
-    if isinstance(direct_text, str):
-        return direct_text
-    markdown_text = response.get("markdown")
-    if isinstance(markdown_text, str):
-        return markdown_text
-    choices = response.get("choices")
-    if isinstance(choices, list) and choices:
-        first_choice = choices[0]
-        if isinstance(first_choice, dict):
-            message = first_choice.get("message")
-            if isinstance(message, dict) and isinstance(message.get("content"), str):
-                return message["content"]
-            choice_text = first_choice.get("text")
-            if isinstance(choice_text, str):
-                return choice_text
-    return ""
+def _normalize_pixel_polygon(raw_poly: Any, page_w: float, page_h: float) -> list[list[int]] | None:
+    """按页面真实宽高 ``(page_w, page_h)`` 将像素多边形顶点归一化至 ``[0, 1000]``。"""
+    if not isinstance(raw_poly, (list, tuple)) or len(raw_poly) < 3 or page_w <= 0 or page_h <= 0:
+        return None
+    pts: list[list[int]] = []
+    for item in raw_poly:
+        if not isinstance(item, (list, tuple)) or len(item) != 2:
+            continue
+        try:
+            px, py = float(item[0]), float(item[1])
+        except (TypeError, ValueError):
+            continue
+        pts.append([_clamp_1000((px / page_w) * 1000.0), _clamp_1000((py / page_h) * 1000.0)])
+    return pts if len(pts) >= 3 else None
 
 
-class _BaseVisionProvider:
-    """封装通用传输调度与响应解析逻辑的视觉提供方基类（兼容自定义视觉网关与 OpenAI Chat Completions 协议）。"""
+def _union_bboxes(*boxes: list[int] | None) -> list[int] | None:
+    """计算多个有效 [0, 1000] 边界框的最小外接矩形。"""
+    valid = [b for b in boxes if isinstance(b, list) and len(b) == 4]
+    if not valid:
+        return None
+    return [
+        min(b[0] for b in valid),
+        min(b[1] for b in valid),
+        max(b[2] for b in valid),
+        max(b[3] for b in valid),
+    ]
 
-    kind: VisionProviderKind
-    default_bbox_precision: BBoxPrecision = BBoxPrecision.PAGE_ANCHOR
-    default_endpoint_path: str = "/v1/vision/parse"
-    default_model_name: str = ""
-    default_chat_prompt: str = "请精准识别图片中的全部文字与表格内容，按原始顺序输出，禁止编造。"
+
+def _link_captions_to_group_bboxes(blocks: list[VisionBlock]) -> list[VisionBlock]:
+    """将相邻题注块（caption）的边界框联合写入对应表格/图表块的 ``group_bbox`` 与 ``title``。"""
+    if len(blocks) < 2:
+        return blocks
+    updated = list(blocks)
+    for idx, blk in enumerate(updated):
+        if blk.kind != "caption" or not blk.text.strip():
+            continue
+        caption_text = blk.text.strip()
+        target_idx: int | None = None
+        if idx + 1 < len(updated) and updated[idx + 1].kind in {"table", "figure", "chart"}:
+            target_idx = idx + 1
+        elif idx - 1 >= 0 and updated[idx - 1].kind in {"table", "figure", "chart"} and not updated[idx - 1].title:
+            target_idx = idx - 1
+        if target_idx is not None:
+            target = updated[target_idx]
+            merged_box = _union_bboxes(target.group_bbox or target.bbox, blk.bbox)
+            updated[target_idx] = target.model_copy(
+                update={
+                    "title": target.title or caption_text,
+                    "group_bbox": merged_box,
+                },
+            )
+    return updated
+
+
+def _map_paddle_label(raw_label: str) -> tuple[VisionBlockKind, int]:
+    """将 PaddleOCR PP-DocLayoutV4 ``block_label`` 映射为统一 2D 块类型与标题层级。"""
+    label = raw_label.strip().lower()
+    if label == "doc_title":
+        return ("heading", 1)
+    if label in {"paragraph_title", "title", "section_title", "sub_title"}:
+        return ("heading", 2)
+    if label == "table":
+        return ("table", 0)
+    if label in {"display_formula", "inline_formula", "formula", "equation"}:
+        return ("formula", 0)
+    if label == "seal":
+        return ("seal", 0)
+    if label == "chart":
+        return ("chart", 0)
+    if label in {"table_title", "figure_title", "chart_title", "caption"}:
+        return ("caption", 0)
+    if label in {"header", "footer", "header_image", "footer_image", "page_number", "footnote", "aside_text"}:
+        return ("furniture", 0)
+    if label in {"image", "figure"}:
+        return ("figure", 0)
+    return ("paragraph", 0)
+
+
+def _parse_paddle_layout_page(
+    page_result: dict[str, Any],
+    *,
+    page_no: int,
+    page_info: dict[str, Any] | None = None,
+) -> VisionPageResult:
+    """将 PaddleOCR ``POST /layout-parsing`` 单页结果转换为带精确坐标与合并单元格的 ``VisionPageResult``。"""
+    pruned = page_result.get("prunedResult")
+    pruned_dict = pruned if isinstance(pruned, dict) else {}
+
+    # 严格优先使用 dataInfo.pages[i].{width, height}，仅在缺省时回退 prunedResult 尺寸
+    raw_w = (page_info or {}).get("width") if isinstance(page_info, dict) else None
+    raw_h = (page_info or {}).get("height") if isinstance(page_info, dict) else None
+    if raw_w is None:
+        raw_w = pruned_dict.get("width")
+    if raw_h is None:
+        raw_h = pruned_dict.get("height")
+    try:
+        page_w = float(raw_w) if raw_w is not None else 0.0
+        page_h = float(raw_h) if raw_h is not None else 0.0
+    except (TypeError, ValueError):
+        page_w, page_h = 0.0, 0.0
+
+    raw_list = pruned_dict.get("parsing_res_list")
+    if not isinstance(raw_list, list):
+        raw_list = page_result.get("parsing_res_list")
+    items = [item for item in raw_list if isinstance(item, dict)] if isinstance(raw_list, list) else []
+    items.sort(key=lambda it: int(it.get("block_order", 10**9)) if it.get("block_order") is not None else 10**9)
+
+    blocks: list[VisionBlock] = []
+    for item in items:
+        label = str(item.get("block_label") or "text")
+        kind, level = _map_paddle_label(label)
+        content = str(item.get("block_content") or "").strip()
+        bbox = _normalize_pixel_bbox(item.get("block_bbox"), page_w, page_h)
+        polygon = _normalize_pixel_polygon(item.get("block_polygon_points"), page_w, page_h)
+        if bbox is None and polygon is not None:
+            bbox = [
+                min(p[0] for p in polygon),
+                min(p[1] for p in polygon),
+                max(p[0] for p in polygon),
+                max(p[1] for p in polygon),
+            ]
+
+        if kind == "table" or (kind == "chart" and "<table" in content.lower()):
+            grid = parse_html_table_to_grid(content)
+            if grid is not None:
+                blocks.append(
+                    VisionBlock(
+                        kind=kind,
+                        text=grid.to_markdown(),
+                        html=grid.to_html(),
+                        table_rows=grid.to_expanded_rows(),
+                        table_span_meta=grid.to_span_meta(),
+                        bbox=bbox,
+                        polygon=polygon,
+                        title=grid.title,
+                        confidence=0.95,
+                    ),
+                )
+                continue
+
+        if not content and kind not in {"figure", "chart"}:
+            continue
+        blocks.append(
+            VisionBlock(
+                kind=kind,
+                text=content,
+                title=content if kind == "heading" else "",
+                level=level,
+                bbox=bbox,
+                polygon=polygon,
+                confidence=0.94,
+            ),
+        )
+
+    # 兜底：若服务端仅返回 markdown.text 而无 parsing_res_list（极简响应），仍按单块保留
+    if not blocks:
+        md_obj = page_result.get("markdown")
+        md_text = str(md_obj.get("text") or "").strip() if isinstance(md_obj, dict) else ""
+        if md_text:
+            blocks.append(VisionBlock(kind="paragraph", text=md_text, bbox=None, confidence=0.8))
+
+    blocks = _link_captions_to_group_bboxes(blocks)
+    has_element_boxes = any(b.bbox is not None for b in blocks if not b.failed)
+    precision = BBoxPrecision.EXACT_ELEMENT if has_element_boxes else BBoxPrecision.PAGE_ANCHOR
+    confidence = 0.94 if blocks else 0.0
+    return VisionPageResult(
+        page_no=page_no,
+        blocks=blocks,
+        bbox_precision=precision,
+        confidence=confidence,
+        degraded=False,
+        provider_kind=VisionProviderKind.PADDLEOCR,
+        cached=False,
+    )
+
+
+def _map_mineru_block_type(raw_type: str) -> tuple[VisionBlockKind, int]:
+    """将 MinerU ``ContentBlock.type`` 映射为统一 2D 块类型与标题层级。"""
+    t = raw_type.strip().lower()
+    if t in {"title", "section_title", "doc_title"}:
+        return ("heading", 2)
+    if t == "table":
+        return ("table", 0)
+    if t in {"equation", "interline_equation", "inline_equation"}:
+        return ("formula", 0)
+    if t in {"table_caption", "image_caption", "chart_caption", "table_footnote", "image_footnote"}:
+        return ("caption", 0)
+    if t in {"header", "footer", "page_number", "page_footnote", "aside_text"}:
+        return ("furniture", 0)
+    if t == "chart":
+        return ("chart", 0)
+    if t == "image":
+        return ("figure", 0)
+    if t == "seal":
+        return ("seal", 0)
+    return ("paragraph", 0)
+
+
+def _convert_mineru_blocks_to_page_result(
+    raw_blocks: Sequence[Any],
+    *,
+    page_no: int,
+) -> VisionPageResult:
+    """将 ``mineru-vl-utils`` 两阶段提取的 ``ContentBlock`` 列表转换为统一 2D ``VisionPageResult``。"""
+    blocks: list[VisionBlock] = []
+    any_block_failed = False
+
+    for raw_blk in raw_blocks:
+        if isinstance(raw_blk, dict):
+            btype = str(raw_blk.get("type") or "text")
+            raw_bbox = raw_blk.get("bbox")
+            raw_angle = raw_blk.get("angle")
+            raw_content = raw_blk.get("content")
+            block_error = raw_blk.get("error")
+        else:
+            btype = str(getattr(raw_blk, "type", "text") or "text")
+            raw_bbox = getattr(raw_blk, "bbox", None)
+            raw_angle = getattr(raw_blk, "angle", None)
+            raw_content = getattr(raw_blk, "content", None)
+            block_error = getattr(raw_blk, "error", None)
+
+        kind, level = _map_mineru_block_type(btype)
+        bbox = _normalize_unit_bbox(raw_bbox)
+        angle = int(raw_angle) if isinstance(raw_angle, (int, float)) else None
+
+        if block_error is not None or (raw_content is None and kind not in {"figure", "chart"}):
+            any_block_failed = True
+            blocks.append(
+                VisionBlock(
+                    kind=kind,
+                    text="",
+                    bbox=bbox,
+                    angle=angle,
+                    level=level,
+                    confidence=0.0,
+                    failed=True,
+                ),
+            )
+            continue
+
+        content = str(raw_content or "").strip()
+        if kind == "table":
+            html_str = content
+            if any(tok in content for tok in _OTSL_TOKENS):
+                try:
+                    html_str = convert_otsl_to_html(content)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(f"MinerU OTSL 转 HTML 失败，保留原始文本: page_no={page_no}, err={exc}")
+            grid = parse_html_table_to_grid(html_str)
+            if grid is not None:
+                blocks.append(
+                    VisionBlock(
+                        kind="table",
+                        text=grid.to_markdown(),
+                        html=grid.to_html(),
+                        table_rows=grid.to_expanded_rows(),
+                        table_span_meta=grid.to_span_meta(),
+                        bbox=bbox,
+                        angle=angle,
+                        title=grid.title,
+                        confidence=0.95,
+                    ),
+                )
+                continue
+
+        if not content and kind not in {"figure", "chart"}:
+            continue
+        blocks.append(
+            VisionBlock(
+                kind=kind,
+                text=content,
+                title=content if kind == "heading" else "",
+                level=level,
+                bbox=bbox,
+                angle=angle,
+                confidence=0.94,
+            ),
+        )
+
+    blocks = _link_captions_to_group_bboxes(blocks)
+    valid_blocks = [b for b in blocks if not b.failed]
+    has_element_boxes = any(b.bbox is not None for b in valid_blocks)
+    precision = BBoxPrecision.EXACT_ELEMENT if has_element_boxes else BBoxPrecision.PAGE_ANCHOR
+    confidence = 0.94 if valid_blocks else 0.0
+    return VisionPageResult(
+        page_no=page_no,
+        blocks=blocks,
+        bbox_precision=precision,
+        confidence=confidence,
+        degraded=any_block_failed,
+        provider_kind=VisionProviderKind.MINERU,
+        cached=False,
+    )
+
+
+class PaddleOCRProvider:
+    """PaddleOCR-VL 单轨官方产线算子（唯一协议：``POST /layout-parsing`` + ``<=8`` 页微批切片）。"""
+
+    kind = VisionProviderKind.PADDLEOCR
+    compartment = CircuitCompartment.VISION_PADDLEOCR
+    endpoint_path = "/layout-parsing"
+    default_model_name = "paddleocr-vl-1.8"
 
     def __init__(
         self,
         *,
-        gateway: ModelGatewayClient | None = None,
-        endpoint_path: str | None = None,
-        timeout_seconds: float | None = None,
-        transport: VisionTransport | None = None,
-        model_ver: str = "",
+        base_url: str = "",
+        api_key: str = "",
         model_name: str = "",
-        use_openai_chat: bool = False,
-        temperature: float = DEFAULT_QWEN_TEMPERATURE,
-        repetition_penalty: float | None = None,
-        max_tokens: int = DEFAULT_QWEN_MAX_TOKENS,
+        model_ver: str = "",
+        timeout_seconds: float = 120.0,
+        max_batch_pages: int = MAX_PADDLEOCR_BATCH_PAGES,
+        gateway: ModelGatewayClient | None = None,
+        transport: VisionTransport | None = None,
     ) -> None:
-        """初始化视觉提供方的模型网关、接口路径、协议形态、超时预算、模型版本与可注入传输适配器。"""
-        self.gateway = gateway
-        self.endpoint_path = endpoint_path or ("/v1/chat/completions" if use_openai_chat else self.default_endpoint_path)
-        self.timeout_seconds = timeout_seconds
-        self._transport = transport
+        """初始化 PaddleOCR `/layout-parsing` 独立算子端点与微批页数上限（严格 <= 8 页）。"""
+        self.base_url = base_url.strip().rstrip("/")
+        self.api_key = api_key.strip()
         self.model_name = str(model_name or self.default_model_name).strip()
-        self.model_ver = str(model_ver or self.model_name or "").strip()
-        self.use_openai_chat = bool(use_openai_chat or self.endpoint_path.rstrip("/").endswith("/chat/completions"))
-        self.temperature = float(temperature)
-        self.repetition_penalty = float(repetition_penalty) if repetition_penalty is not None else None
-        self.max_tokens = max(1, int(max_tokens))
+        self.model_ver = str(model_ver or self.model_name).strip()
+        self.timeout_seconds = max(1.0, float(timeout_seconds))
+        self.max_batch_pages = max(1, min(int(max_batch_pages), MAX_PADDLEOCR_BATCH_PAGES))
+        self._transport = transport
+        if gateway is not None:
+            self.gateway: ModelGatewayClient | None = gateway
+            self._owns_gateway = False
+        elif self.base_url:
+            self.gateway = ModelGatewayClient(
+                base_url=self.base_url,
+                api_key=self.api_key,
+                read_timeout_seconds=self.timeout_seconds,
+            )
+            self._owns_gateway = True
+        else:
+            self.gateway = None
+            self._owns_gateway = False
 
-    def _build_payload(
-        self,
-        image_bytes: bytes,
-        *,
-        page_no: int,
-        mime_type: str,
-        prefer_layout: bool = False,
-        prompt: str | None = None,
-        max_tokens: int | None = None,
-    ) -> dict[str, Any]:
-        """构造发送至视觉后端的 JSON 请求载荷（支持自定义协议与 GPUStack/OpenAI 多模态协议）。"""
-        b64_data = base64.b64encode(image_bytes).decode("ascii")
-        if self.use_openai_chat:
-            effective_prompt = (prompt or self.default_chat_prompt).strip()
-            effective_mime = mime_type if mime_type and mime_type.startswith("image/") else "image/png"
-            chat_payload: dict[str, Any] = {
-                "model": self.model_name or self.default_model_name or self.kind.value,
-                "temperature": self.temperature,
-                "max_tokens": max(1, int(max_tokens if max_tokens is not None else self.max_tokens)),
-                "messages": [
-                    {
-                        "role": "user",
-                        "content": [
-                            {
-                                "type": "image_url",
-                                "image_url": {
-                                    "url": f"data:{effective_mime};base64,{b64_data}",
-                                },
-                            },
-                            {
-                                "type": "text",
-                                "text": effective_prompt,
-                            },
-                        ],
-                    },
-                ],
-            }
-            if self.repetition_penalty is not None:
-                chat_payload["repetition_penalty"] = self.repetition_penalty
-            return chat_payload
+    async def aclose(self) -> None:
+        """释放算子自建的异步 HTTP 客户端。"""
+        if self._owns_gateway and self.gateway is not None:
+            await self.gateway.close()
 
-        payload: dict[str, Any] = {
-            "provider": self.kind.value,
-            "page_no": page_no,
-            "mime_type": mime_type,
-            "image_base64": b64_data,
-            "image_sha256": compute_image_sha256(image_bytes),
-            "prefer_layout": bool(prefer_layout),
-        }
-        if self.model_ver:
-            payload["model_ver"] = self.model_ver
-        if prompt:
-            payload["prompt"] = prompt
-        if max_tokens is not None:
-            payload["max_tokens"] = max(1, int(max_tokens))
-        return payload
-
-    async def _invoke(self, payload: dict[str, Any], *, bypass_qos: bool = False) -> dict[str, Any]:
-        """优先调用可注入本地传输函数，否则经 ModelGatewayClient 发送异步 HTTP 请求。"""
+    async def _post_layout_parsing(self, payload: dict[str, Any], *, bypass_qos: bool = False) -> dict[str, Any]:
+        """向唯一端点 ``POST /layout-parsing`` 发送请求并返回响应字典。"""
         if self._transport is not None:
             raw_resp = self._transport(payload)
-            if inspect.isawaitable(raw_resp):
-                resolved = await raw_resp
-            else:
-                resolved = raw_resp
+            resolved = await raw_resp if inspect.isawaitable(raw_resp) else raw_resp
             if not isinstance(resolved, dict):
-                raise VisionProviderError(f"视觉提供方 {self.kind.value} 返回响应必须为字典对象")
+                raise VisionProviderError("PaddleOCR /layout-parsing 返回响应必须为字典对象")
             return resolved
 
         if self.gateway is None or not self.gateway.base_url:
-            raise VisionProviderUnavailableError(
-                f"视觉提供方 {self.kind.value} 未配置可用模型网关地址或本地传输适配器",
-            )
+            raise VisionProviderUnavailableError("PaddleOCR 算子未配置 VISION_PADDLEOCR_BASE_URL 或传输适配器")
 
         return await self.gateway.post_json(
             path=self.endpoint_path,
             payload=payload,
             timeout_seconds=self.timeout_seconds,
-            compartment=CircuitCompartment.VISION,
+            compartment=self.compartment,
             bypass_qos=bypass_qos,
         )
+
+    @staticmethod
+    def _unwrap_layout_response(response: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """解包 PaddleOCR ``/layout-parsing`` 标准外层信封并提取 ``layoutParsingResults`` 与 ``dataInfo.pages``。"""
+        inner = response.get("result")
+        body = inner if isinstance(inner, dict) else response
+        raw_results = body.get("layoutParsingResults")
+        if not isinstance(raw_results, list):
+            raise VisionProviderError("PaddleOCR /layout-parsing 响应缺少 layoutParsingResults 列表")
+        layout_results = [item for item in raw_results if isinstance(item, dict)]
+
+        data_info = body.get("dataInfo")
+        raw_pages = data_info.get("pages") if isinstance(data_info, dict) else None
+        page_infos = [item for item in raw_pages if isinstance(item, dict)] if isinstance(raw_pages, list) else []
+        return layout_results, page_infos
+
+    async def parse_pdf_batch(
+        self,
+        pdf_bytes: bytes,
+        *,
+        page_nos: Sequence[int],
+        slice_fn: PdfSliceFn,
+        bypass_qos: bool = False,
+    ) -> list[VisionPageResult]:
+        """按 ``<= 8`` 页微批切片调用 ``POST /layout-parsing``，严格校验返回页数防静默截断。"""
+        ordered_pages = sorted({int(p) for p in page_nos if int(p) >= 1})
+        if not ordered_pages:
+            return []
+        if not pdf_bytes:
+            raise ValueError("pdf_bytes 不能为空")
+
+        # 先将可能非连续的页码集合按连续段拆分，再对每段按 <= max_batch_pages 微批切片
+        contiguous_runs: list[list[int]] = []
+        current_run: list[int] = [ordered_pages[0]]
+        for pno in ordered_pages[1:]:
+            if pno == current_run[-1] + 1:
+                current_run.append(pno)
+            else:
+                contiguous_runs.append(current_run)
+                current_run = [pno]
+        contiguous_runs.append(current_run)
+
+        all_results: list[VisionPageResult] = []
+        for run in contiguous_runs:
+            for offset in range(0, len(run), self.max_batch_pages):
+                batch_pages = run[offset : offset + self.max_batch_pages]
+                sub_pdf = slice_fn(pdf_bytes, batch_pages[0], batch_pages[-1])
+                payload: dict[str, Any] = {
+                    "file": base64.b64encode(sub_pdf).decode("ascii"),
+                    "fileType": 0,
+                    "visualize": False,
+                    "restructurePages": False,
+                }
+                response = await self._post_layout_parsing(payload, bypass_qos=bypass_qos)
+                layout_results, page_infos = self._unwrap_layout_response(response)
+                if len(layout_results) != len(batch_pages):
+                    raise VisionProviderError(
+                        f"PaddleOCR /layout-parsing 返回页数不完整（拒绝静默丢页）: "
+                        f"expected={len(batch_pages)}, actual={len(layout_results)}, pages={batch_pages[0]}..{batch_pages[-1]}",
+                    )
+                for idx, page_no in enumerate(batch_pages):
+                    pinfo = page_infos[idx] if idx < len(page_infos) else None
+                    all_results.append(
+                        _parse_paddle_layout_page(
+                            layout_results[idx],
+                            page_no=page_no,
+                            page_info=pinfo,
+                        ),
+                    )
+        return all_results
 
     async def parse_page(
         self,
@@ -508,74 +844,140 @@ class _BaseVisionProvider:
         prefer_layout: bool = False,
         prompt: str | None = None,
         max_tokens: int | None = None,
+        fade_red_seal: bool = False,
         bypass_qos: bool = False,
     ) -> VisionPageResult:
-        """解析单页或单元素图像并返回结构化结果。"""
+        """单图调用 ``POST /layout-parsing``（``fileType=1``, ``visualize=false``），支持按需红章淡化。"""
+        del mime_type, prefer_layout, prompt, max_tokens
         if page_no < 1:
             raise ValueError("page_no 必须大于等于 1")
         if not image_bytes:
             raise ValueError("image_bytes 不能为空")
 
-        payload = self._build_payload(
-            image_bytes,
-            page_no=page_no,
-            mime_type=mime_type,
-            prefer_layout=prefer_layout,
-            prompt=prompt,
-            max_tokens=max_tokens,
-        )
-        response = await self._invoke(payload, bypass_qos=bypass_qos)
-        text = _extract_response_text(response)
-        tables = _coerce_tables(response.get("tables"))
-        bbox_precision = _coerce_bbox_precision(
-            response.get("bbox_precision"),
-            self.default_bbox_precision,
-        )
-        if bbox_precision == BBoxPrecision.PAGE_ANCHOR and tables:
-            tables = [{k: v for k, v in tbl.items() if k not in {"cell_bboxes", "cell_boxes", "bboxes"}} for tbl in tables]
-        confidence = _coerce_confidence(
-            response.get("confidence"),
-            default=0.9 if text.strip() else 0.0,
-        )
-        degraded = bool(response.get("degraded", False))
-        return VisionPageResult(
-            page_no=page_no,
-            text=text,
-            tables=tables,
-            bbox_precision=bbox_precision,
-            confidence=confidence,
-            degraded=degraded,
-            provider_kind=self.kind,
-            cached=False,
-        )
+        effective_bytes = fade_red_seal_for_ocr(image_bytes) if fade_red_seal else image_bytes
+        payload: dict[str, Any] = {
+            "file": base64.b64encode(effective_bytes).decode("ascii"),
+            "fileType": 1,
+            "visualize": False,
+            "restructurePages": False,
+        }
+        response = await self._post_layout_parsing(payload, bypass_qos=bypass_qos)
+        layout_results, page_infos = self._unwrap_layout_response(response)
+        if len(layout_results) != 1:
+            raise VisionProviderError(f"PaddleOCR /layout-parsing 单图返回页数异常: expected=1, actual={len(layout_results)}")
+        pinfo = page_infos[0] if page_infos else None
+        return _parse_paddle_layout_page(layout_results[0], page_no=page_no, page_info=pinfo)
 
 
-class PaddleOCRProvider(_BaseVisionProvider):
-    """PaddleOCR 内网高速版面与文字识别提供方（支持 PaddleOCR-VL OpenAI 多模态接口）。"""
-
-    kind = VisionProviderKind.PADDLEOCR
-    default_bbox_precision = BBoxPrecision.EXACT_ELEMENT
-    default_endpoint_path = "/v1/vision/paddleocr"
-    default_model_name = "paddleocr-vl-1.8"
-    default_chat_prompt = "OCR:"
-
-
-class MinerUProvider(_BaseVisionProvider):
-    """MinerU 内网复杂版面、公式与跨页表格解析提供方。"""
+class MinerUProvider:
+    """MinerU 官方 ``mineru-vl-utils`` 两阶段算子（单轨 OpenAI ``/v1``，无分支兼容 NPU 2.5 与 GPU 4.x）。"""
 
     kind = VisionProviderKind.MINERU
-    default_bbox_precision = BBoxPrecision.REGION_BAND
-    default_endpoint_path = "/v1/vision/mineru"
+    compartment = CircuitCompartment.VISION_MINERU
     default_model_name = "mineru2.5-pro-2605-1.2b"
-    default_chat_prompt = "请按版面顺序完整解析图中的公式、表格与正文，以 Markdown 输出。"
+
+    def __init__(
+        self,
+        *,
+        base_url: str = "",
+        api_key: str = "",
+        model_name: str = "",
+        model_ver: str = "",
+        timeout_seconds: float = 120.0,
+        mineru_client: Any | None = None,
+    ) -> None:
+        """初始化 MinerU ``mineru-vl-utils`` HTTP 算子（默认启用 ``isolate_block_errors=True``）。"""
+        self.base_url = base_url.strip().rstrip("/")
+        self.api_key = api_key.strip()
+        self.model_name = str(model_name or self.default_model_name).strip()
+        self.model_ver = str(model_ver or self.model_name).strip()
+        self.timeout_seconds = max(1.0, float(timeout_seconds))
+        self._client = mineru_client
+        self._owns_client = mineru_client is None
+
+    def _get_client(self) -> Any:
+        """懒初始化 ``MinerUClient(backend='http-client')``，统一对接昇腾 NPU 与 GPU OpenAI ``/v1`` 服务。"""
+        if self._client is not None:
+            return self._client
+        if not self.base_url:
+            raise VisionProviderUnavailableError("MinerU 算子未配置 VISION_MINERU_BASE_URL")
+        headers: dict[str, str] | None = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else None
+        client = MinerUClient(
+            backend="http-client",
+            model_name=self.model_name,
+            server_url=self.base_url,
+            server_headers=headers,
+            http_timeout=int(self.timeout_seconds),
+            use_tqdm=False,
+            skip_model_name_checking=True,
+            isolate_block_errors=True,
+        )
+        self._client = client
+        return client
+
+    async def aclose(self) -> None:
+        """关闭自建的 ``MinerUClient`` 底层连接池。"""
+        if self._owns_client and self._client is not None:
+            aclose_fn = getattr(self._client, "aclose", None)
+            if callable(aclose_fn):
+                res = aclose_fn()
+                if inspect.isawaitable(res):
+                    await res
+
+    @staticmethod
+    def _decode_pil_image(image_bytes: bytes) -> Image.Image:
+        """将原始图像字节解码为 RGB PIL.Image 供 ``mineru-vl-utils`` 两阶段裁块。"""
+        with Image.open(io.BytesIO(image_bytes)) as img:
+            return img.convert("RGB")
+
+    async def parse_page(
+        self,
+        image_bytes: bytes,
+        *,
+        page_no: int = 1,
+        mime_type: str = "image/png",
+        prefer_layout: bool = True,
+        prompt: str | None = None,
+        max_tokens: int | None = None,
+        bypass_qos: bool = False,
+    ) -> VisionPageResult:
+        """通过 ``MinerUClient.aio_two_step_extract`` 执行两阶段高清裁块并发提取。"""
+        del mime_type, prefer_layout, prompt, max_tokens, bypass_qos
+        if page_no < 1:
+            raise ValueError("page_no 必须大于等于 1")
+        if not image_bytes:
+            raise ValueError("image_bytes 不能为空")
+
+        client = self._get_client()
+        pil_image = await asyncio.to_thread(self._decode_pil_image, image_bytes)
+        raw_blocks = await client.aio_two_step_extract(pil_image)
+        return _convert_mineru_blocks_to_page_result(raw_blocks, page_no=page_no)
+
+    async def parse_pages_batch(
+        self,
+        page_images: Sequence[tuple[int, bytes]],
+    ) -> list[VisionPageResult]:
+        """批量并发调用 ``MinerUClient.aio_batch_two_step_extract`` 解析多页图像。"""
+        if not page_images:
+            return []
+        client = self._get_client()
+        pil_images = [await asyncio.to_thread(self._decode_pil_image, img_bytes) for _, img_bytes in page_images]
+        batch_fn = getattr(client, "aio_batch_two_step_extract", None)
+        if callable(batch_fn):
+            batch_results = await batch_fn(pil_images)
+        else:
+            batch_results = [await client.aio_two_step_extract(img) for img in pil_images]
+        if len(batch_results) != len(page_images):
+            raise VisionProviderError(f"MinerU 批量提取返回页数不匹配: expected={len(page_images)}, actual={len(batch_results)}")
+        return [_convert_mineru_blocks_to_page_result(raw_blocks, page_no=page_no) for (page_no, _), raw_blocks in zip(page_images, batch_results, strict=True)]
 
 
-class QwenVlmFallbackProvider(_BaseVisionProvider):
-    """Qwen 视觉大模型提供方，内置确定性采样参数与 N-gram 重复循环熔断器。"""
+class QwenVlmFallbackProvider:
+    """Qwen-VL 独立元素级多模态算子（唯一协议：OpenAI ``/v1/chat/completions``，内置防幻觉铁笼与 N-gram 熔断）。"""
 
     kind = VisionProviderKind.QWEN_VLM
-    default_bbox_precision = BBoxPrecision.PAGE_ANCHOR
-    default_endpoint_path = "/v1/vision/qwen-vlm"
+    compartment = CircuitCompartment.VISION_QWEN_VLM
+    endpoint_path = "/v1/chat/completions"
     default_model_name = "qwen-vl"
     default_chat_prompt = (
         "你是企业工程文档多模态解析专家。请严格依据图片内容输出简洁准确的中文解析，"
@@ -585,64 +987,92 @@ class QwenVlmFallbackProvider(_BaseVisionProvider):
     def __init__(
         self,
         *,
-        gateway: ModelGatewayClient | None = None,
-        endpoint_path: str | None = None,
-        timeout_seconds: float | None = None,
-        transport: VisionTransport | None = None,
+        base_url: str = "",
+        api_key: str = "",
+        model_name: str = "",
         model_ver: str = "",
-        model_name: str = "qwen-vl",
-        use_openai_chat: bool = False,
+        timeout_seconds: float = 60.0,
+        gateway: ModelGatewayClient | None = None,
+        transport: VisionTransport | None = None,
         temperature: float = DEFAULT_QWEN_TEMPERATURE,
         repetition_penalty: float = DEFAULT_QWEN_REPETITION_PENALTY,
         max_tokens: int = DEFAULT_QWEN_MAX_TOKENS,
         ngram_size: int = DEFAULT_NGRAM_SIZE,
         max_ngram_repeats: int = DEFAULT_NGRAM_MAX_REPEATS,
     ) -> None:
-        """初始化 Qwen VLM 提供方，默认锁定 temperature=0.0 与 repetition_penalty=1.02。"""
-        super().__init__(
-            gateway=gateway,
-            endpoint_path=endpoint_path,
-            timeout_seconds=timeout_seconds,
-            transport=transport,
-            model_ver=model_ver,
-            model_name=model_name,
-            use_openai_chat=use_openai_chat,
-            temperature=temperature,
-            repetition_penalty=repetition_penalty,
-            max_tokens=max_tokens,
-        )
+        """初始化 Qwen-VL 单图元素级算子，锁定 ``temperature=0.0`` 与 ``repetition_penalty=1.02``。"""
+        self.base_url = base_url.strip().rstrip("/")
+        self.api_key = api_key.strip()
+        self.model_name = str(model_name or self.default_model_name).strip()
+        self.model_ver = str(model_ver or self.model_name).strip()
+        self.timeout_seconds = max(1.0, float(timeout_seconds))
+        self._transport = transport
+        self.temperature = float(temperature)
+        self.repetition_penalty = float(repetition_penalty)
+        self.max_tokens = max(1, int(max_tokens))
         self.ngram_size = max(1, int(ngram_size))
         self.max_ngram_repeats = max(1, int(max_ngram_repeats))
+        if gateway is not None:
+            self.gateway: ModelGatewayClient | None = gateway
+            self._owns_gateway = False
+        elif self.base_url:
+            self.gateway = ModelGatewayClient(
+                base_url=self.base_url,
+                api_key=self.api_key,
+                read_timeout_seconds=self.timeout_seconds,
+            )
+            self._owns_gateway = True
+        else:
+            self.gateway = None
+            self._owns_gateway = False
+
+    async def aclose(self) -> None:
+        """释放算子自建的异步 HTTP 客户端。"""
+        if self._owns_gateway and self.gateway is not None:
+            await self.gateway.close()
 
     def _build_payload(
         self,
         image_bytes: bytes,
         *,
-        page_no: int,
         mime_type: str,
-        prefer_layout: bool = False,
         prompt: str | None = None,
         max_tokens: int | None = None,
     ) -> dict[str, Any]:
-        """构造包含防重复循环采样参数的 VLM 请求载荷。"""
-        base_payload = super()._build_payload(
-            image_bytes,
-            page_no=page_no,
-            mime_type=mime_type,
-            prefer_layout=prefer_layout,
-            prompt=prompt,
-            max_tokens=max_tokens,
-        )
-        if not self.use_openai_chat:
-            base_payload.update(
+        """构造唯一 OpenAI ``/v1/chat/completions`` 多模态单图请求载荷。"""
+        b64_data = base64.b64encode(image_bytes).decode("ascii")
+        effective_mime = mime_type if mime_type and mime_type.startswith("image/") else "image/png"
+        effective_prompt = (prompt or self.default_chat_prompt).strip()
+        return {
+            "model": self.model_name,
+            "temperature": self.temperature,
+            "repetition_penalty": self.repetition_penalty,
+            "max_tokens": max(1, int(max_tokens if max_tokens is not None else self.max_tokens)),
+            "messages": [
                 {
-                    "model": self.model_name,
-                    "temperature": self.temperature,
-                    "repetition_penalty": self.repetition_penalty,
-                    "max_tokens": max(1, int(max_tokens if max_tokens is not None else self.max_tokens)),
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": f"data:{effective_mime};base64,{b64_data}"},
+                        },
+                        {"type": "text", "text": effective_prompt},
+                    ],
                 },
-            )
-        return base_payload
+            ],
+        }
+
+    @staticmethod
+    def _extract_chat_content(response: dict[str, Any]) -> str:
+        """从 OpenAI Chat Completions 响应中提取文本内容。"""
+        choices = response.get("choices")
+        if isinstance(choices, list) and choices:
+            first = choices[0]
+            if isinstance(first, dict):
+                message = first.get("message")
+                if isinstance(message, dict) and isinstance(message.get("content"), str):
+                    return message["content"]
+        raise VisionProviderError("Qwen-VL /v1/chat/completions 响应缺少 choices[0].message.content")
 
     async def parse_page(
         self,
@@ -655,52 +1085,67 @@ class QwenVlmFallbackProvider(_BaseVisionProvider):
         max_tokens: int | None = None,
         bypass_qos: bool = False,
     ) -> VisionPageResult:
-        """执行 VLM 页面/元素解析并应用 N-gram 重复循环熔断与精度降级保护。"""
-        raw_result = await super().parse_page(
-            image_bytes,
-            page_no=page_no,
-            mime_type=mime_type,
-            prefer_layout=prefer_layout,
-            prompt=prompt,
-            max_tokens=max_tokens,
-            bypass_qos=bypass_qos,
-        )
-        # 防幻觉铁笼：多模态大模型兜底绝不允许伪造单元格级 EXACT_ELEMENT 坐标
-        if raw_result.bbox_precision == BBoxPrecision.EXACT_ELEMENT:
-            sanitized_tables = [{k: v for k, v in tbl.items() if k not in {"cell_bboxes", "cell_boxes", "bboxes"}} for tbl in raw_result.tables]
-            raw_result = raw_result.model_copy(
-                update={
-                    "bbox_precision": BBoxPrecision.PAGE_ANCHOR,
-                    "tables": sanitized_tables,
-                },
+        """调用 Qwen-VL 解析单块图表/手写体，强制 ``PAGE_ANCHOR`` 防幻觉铁笼并执行 N-gram 熔断。"""
+        del prefer_layout
+        if page_no < 1:
+            raise ValueError("page_no 必须大于等于 1")
+        if not image_bytes:
+            raise ValueError("image_bytes 不能为空")
+
+        payload = self._build_payload(image_bytes, mime_type=mime_type, prompt=prompt, max_tokens=max_tokens)
+        if self._transport is not None:
+            raw_resp = self._transport(payload)
+            response = await raw_resp if inspect.isawaitable(raw_resp) else raw_resp
+            if not isinstance(response, dict):
+                raise VisionProviderError("Qwen-VL 返回响应必须为字典对象")
+        else:
+            if self.gateway is None or not self.gateway.base_url:
+                raise VisionProviderUnavailableError("Qwen-VL 算子未配置 VISION_QWEN_VLM_BASE_URL 或传输适配器")
+            response = await self.gateway.post_json(
+                path=self.endpoint_path,
+                payload=payload,
+                timeout_seconds=self.timeout_seconds,
+                compartment=self.compartment,
+                bypass_qos=bypass_qos,
             )
+
+        raw_text = self._extract_chat_content(response)
         trimmed_text, loop_detected = detect_and_trim_ngram_loop(
-            raw_result.text,
+            raw_text,
             n=self.ngram_size,
             max_repeats=self.max_ngram_repeats,
         )
         if loop_detected:
             logger.warning(
-                f"Qwen VLM 触发 N-gram 重复循环熔断: page_no={page_no}, raw_len={len(raw_result.text)}, trimmed_len={len(trimmed_text)}",
+                f"Qwen VLM 触发 N-gram 重复循环熔断: page_no={page_no}, raw_len={len(raw_text)}, trimmed_len={len(trimmed_text)}",
             )
-            return raw_result.model_copy(
-                update={
-                    "text": trimmed_text,
-                    "degraded": True,
-                    "bbox_precision": BBoxPrecision.PAGE_ANCHOR,
-                },
+
+        blocks: list[VisionBlock] = []
+        if trimmed_text.strip():
+            blocks.append(
+                VisionBlock(
+                    kind="paragraph",
+                    text=trimmed_text.strip(),
+                    bbox=None,
+                    confidence=0.85 if not loop_detected else 0.5,
+                ),
             )
-        return raw_result
+
+        return VisionPageResult(
+            page_no=page_no,
+            blocks=blocks,
+            bbox_precision=BBoxPrecision.PAGE_ANCHOR,
+            confidence=0.85 if blocks else 0.0,
+            degraded=bool(response.get("degraded", False)) or loop_detected,
+            provider_kind=VisionProviderKind.QWEN_VLM,
+            cached=False,
+        )
 
 
 class VisionPageCache:
-    """基于 RustFS 的单页视觉解析 ``(provider_kind, model_ver, sha256, page_no)`` 持久化缓存。"""
+    """基于 RustFS 的单页与元素级视觉解析 SHA-256 持久化缓存。"""
 
-    def __init__(
-        self,
-        storage: RustFSClient,
-        bucket: str | None = None,
-    ) -> None:
+    def __init__(self, storage: RustFSClient, bucket: str | None = None) -> None:
         """初始化视觉页面缓存的底层对象存储客户端与目标桶。"""
         self.storage = storage
         self.bucket = bucket or getattr(storage, "bucket_raw", "kb-raw")
@@ -713,14 +1158,9 @@ class VisionPageCache:
         page_no: int = 1,
         model_ver: str = "",
     ) -> VisionPageResult | None:
-        """按 ``(provider_kind, model_ver, sha256, page_no)`` 查询缓存，命中时返回 ``cached=True`` 的页面结果。"""
+        """按 ``(provider_kind, model_ver, sha256, page_no)`` 查询页面级视觉缓存。"""
         digest = compute_image_sha256(image_bytes)
-        cache_key = build_vision_cache_key(
-            provider_kind,
-            digest,
-            page_no=page_no,
-            model_ver=model_ver,
-        )
+        cache_key = build_vision_cache_key(provider_kind, digest, page_no=page_no, model_ver=model_ver)
         try:
             raw_bytes = await self.storage.get_object(self.bucket, cache_key)
         except FileNotFoundError:
@@ -732,15 +1172,10 @@ class VisionPageCache:
         try:
             parsed = VisionPageResult.model_validate_json(raw_bytes.decode("utf-8"))
         except (UnicodeDecodeError, ValidationError, ValueError) as exc:
-            logger.warning(f"视觉页面缓存反序列化失败（忽略损坏条目）: key={cache_key}, error={exc}")
+            logger.warning(f"视觉页面缓存反序列化失败（忽略旧版或损坏条目）: key={cache_key}, error={exc}")
             return None
 
-        return parsed.model_copy(
-            update={
-                "page_no": page_no,
-                "cached": True,
-            },
-        )
+        return parsed.model_copy(update={"page_no": page_no, "cached": True})
 
     async def put(
         self,
@@ -751,21 +1186,11 @@ class VisionPageCache:
         page_no: int | None = None,
         model_ver: str = "",
     ) -> str:
-        """将视觉单页解析结果写入 ``vision_cache/{provider_kind}/{model_ver}/{sha256}_p{page_no}.json``。"""
+        """将结构化 2D 视觉页面结果写入对象存储缓存。"""
         digest = compute_image_sha256(image_bytes)
         resolved_page_no = result.page_no if page_no is None else int(page_no)
-        cache_key = build_vision_cache_key(
-            provider_kind,
-            digest,
-            page_no=resolved_page_no,
-            model_ver=model_ver,
-        )
-        payload = result.model_copy(
-            update={
-                "page_no": resolved_page_no,
-                "cached": False,
-            },
-        ).model_dump_json()
+        cache_key = build_vision_cache_key(provider_kind, digest, page_no=resolved_page_no, model_ver=model_ver)
+        payload = result.model_copy(update={"page_no": resolved_page_no, "cached": False}).model_dump_json()
         await self.storage.put_object(
             bucket=self.bucket,
             key=cache_key,
@@ -785,12 +1210,7 @@ class VisionPageCache:
     ) -> VisionPageResult | None:
         """按跨页共享的 ``(provider_kind, model_ver, tier, sha256)`` 查询元素级视觉缓存。"""
         digest = compute_image_sha256(image_bytes)
-        cache_key = build_vision_element_cache_key(
-            provider_kind,
-            digest,
-            tier=tier,
-            model_ver=model_ver,
-        )
+        cache_key = build_vision_element_cache_key(provider_kind, digest, tier=tier, model_ver=model_ver)
         try:
             raw_bytes = await self.storage.get_object(self.bucket, cache_key)
         except FileNotFoundError:
@@ -802,15 +1222,10 @@ class VisionPageCache:
         try:
             parsed = VisionPageResult.model_validate_json(raw_bytes.decode("utf-8"))
         except (UnicodeDecodeError, ValidationError, ValueError) as exc:
-            logger.warning(f"元素级视觉缓存反序列化失败（忽略损坏条目）: key={cache_key}, error={exc}")
+            logger.warning(f"元素级视觉缓存反序列化失败（忽略旧版或损坏条目）: key={cache_key}, error={exc}")
             return None
 
-        return parsed.model_copy(
-            update={
-                "page_no": max(1, int(page_no)),
-                "cached": True,
-            },
-        )
+        return parsed.model_copy(update={"page_no": max(1, int(page_no)), "cached": True})
 
     async def put_element(
         self,
@@ -823,18 +1238,8 @@ class VisionPageCache:
     ) -> str:
         """将元素级视觉解析结果写入跨页共享缓存。"""
         digest = compute_image_sha256(image_bytes)
-        cache_key = build_vision_element_cache_key(
-            provider_kind,
-            digest,
-            tier=tier,
-            model_ver=model_ver,
-        )
-        payload = result.model_copy(
-            update={
-                "page_no": 1,
-                "cached": False,
-            },
-        ).model_dump_json()
+        cache_key = build_vision_element_cache_key(provider_kind, digest, tier=tier, model_ver=model_ver)
+        payload = result.model_copy(update={"page_no": 1, "cached": False}).model_dump_json()
         await self.storage.put_object(
             bucket=self.bucket,
             key=cache_key,
@@ -847,6 +1252,7 @@ class VisionPageCache:
 _RECOVERABLE_PROVIDER_ERRORS = (
     VisionProviderError,
     ModelGatewayError,
+    httpx.HTTPError,
     TimeoutError,
     OSError,
     RuntimeError,
@@ -855,7 +1261,7 @@ _RECOVERABLE_PROVIDER_ERRORS = (
 
 
 class VisionProviderRegistry:
-    """视觉解析提供方注册中心，支持四态路由、QoS 治理、优先级降级与页面缓存。"""
+    """算子化视觉提供方注册中心：支持三方正交独立配置、按算子分舱熔断、PDF 微批切片与页面缓存。"""
 
     def __init__(
         self,
@@ -868,7 +1274,7 @@ class VisionProviderRegistry:
         qos_governor: QoSGovernor | None = None,
         default_qos_priority: QoSPriority = QoSPriority.P1_FASTTRACK,
     ) -> None:
-        """初始化视觉提供方注册表、可选 QoS 治理器与可选页面缓存。"""
+        """初始化视觉提供方注册表、分舱 QoS 治理器与可选页面缓存。"""
         self._providers: dict[VisionProviderKind, VisionProvider] = {}
         if cache is not None:
             self.cache: VisionPageCache | None = cache
@@ -891,53 +1297,112 @@ class VisionProviderRegistry:
         gateway: ModelGatewayClient | None = None,
         storage: RustFSClient | None = None,
         qos_governor: QoSGovernor | None = None,
-    ) -> "VisionProviderRegistry":
-        """根据配置中的 ``KB_VISION_PROVIDERS`` 与 ``MODEL_*`` 组装视觉提供方注册中心。"""
-        raw_names = getattr(settings, "KB_VISION_PROVIDERS", []) or []
-        protocol = str(getattr(settings, "MODEL_VISION_PROTOCOL", "custom") or "custom").strip().lower()
-        use_openai_chat = protocol in {"openai", "openai_chat", "gpustack"}
-        paddle_model = str(getattr(settings, "MODEL_PADDLEOCR_NAME", "") or "").strip()
-        mineru_model = str(getattr(settings, "MODEL_MINERU_NAME", "") or "").strip()
-        vlm_model = str(
-            getattr(settings, "MODEL_VISION_VLM_NAME", "") or getattr(settings, "MODEL_LLM_NAME", "") or "",
-        ).strip()
+    ) -> VisionProviderRegistry:
+        """按独立算子配置（``VISION_PADDLEOCR_*`` / ``VISION_MINERU_*`` / ``VISION_QWEN_VLM_*``）注册视觉提供方，缺失配置不注册。"""
+        explicit_names = {str(item).strip().lower() for item in (getattr(settings, "KB_VISION_PROVIDERS", []) or []) if str(item).strip()}
+        shared_url = str(getattr(settings, "MODEL_GATEWAY_BASE_URL", "") or "").strip()
+        shared_key = str(getattr(settings, "MODEL_GATEWAY_API_KEY", "") or "").strip()
 
         providers: list[VisionProvider] = []
-        for raw_name in raw_names:
-            normalized = str(raw_name).strip().lower()
-            if normalized == VisionProviderKind.PADDLEOCR.value:
-                providers.append(
-                    PaddleOCRProvider(
-                        gateway=gateway,
-                        model_name=paddle_model or PaddleOCRProvider.default_model_name,
-                        model_ver=paddle_model,
-                        use_openai_chat=use_openai_chat,
-                    ),
-                )
-            elif normalized == VisionProviderKind.MINERU.value:
-                providers.append(
-                    MinerUProvider(
-                        gateway=gateway,
-                        model_name=mineru_model or MinerUProvider.default_model_name,
-                        model_ver=mineru_model,
-                        use_openai_chat=use_openai_chat,
-                    ),
-                )
-            elif normalized == VisionProviderKind.QWEN_VLM.value:
-                providers.append(
-                    QwenVlmFallbackProvider(
-                        gateway=gateway,
-                        model_name=vlm_model or QwenVlmFallbackProvider.default_model_name,
-                        model_ver=vlm_model,
-                        use_openai_chat=use_openai_chat,
-                    ),
-                )
+
+        # 1. PaddleOCR (/layout-parsing)
+        paddle_url = str(getattr(settings, "VISION_PADDLEOCR_BASE_URL", "") or "").strip()
+        paddle_key = str(getattr(settings, "VISION_PADDLEOCR_API_KEY", "") or "").strip()
+        paddle_model = str(getattr(settings, "VISION_PADDLEOCR_MODEL", "") or "").strip()
+        paddle_timeout = float(getattr(settings, "VISION_PADDLEOCR_TIMEOUT_SECONDS", 120.0) or 120.0)
+        paddle_batch = int(getattr(settings, "VISION_PADDLEOCR_MAX_BATCH_PAGES", MAX_PADDLEOCR_BATCH_PAGES) or MAX_PADDLEOCR_BATCH_PAGES)
+        if paddle_url:
+            providers.append(
+                PaddleOCRProvider(
+                    base_url=paddle_url,
+                    api_key=paddle_key,
+                    model_name=paddle_model or PaddleOCRProvider.default_model_name,
+                    model_ver=paddle_model,
+                    timeout_seconds=paddle_timeout,
+                    max_batch_pages=paddle_batch,
+                ),
+            )
+        elif VisionProviderKind.PADDLEOCR.value in explicit_names and (shared_url or gateway is not None):
+            providers.append(
+                PaddleOCRProvider(
+                    base_url=shared_url,
+                    api_key=paddle_key or shared_key,
+                    model_name=paddle_model or PaddleOCRProvider.default_model_name,
+                    model_ver=paddle_model,
+                    timeout_seconds=paddle_timeout,
+                    max_batch_pages=paddle_batch,
+                    gateway=gateway,
+                ),
+            )
+
+        # 2. MinerU (mineru-vl-utils OpenAI /v1)
+        mineru_url = str(getattr(settings, "VISION_MINERU_BASE_URL", "") or "").strip()
+        mineru_key = str(getattr(settings, "VISION_MINERU_API_KEY", "") or "").strip()
+        mineru_model = str(getattr(settings, "VISION_MINERU_MODEL", "") or "").strip()
+        mineru_timeout = float(getattr(settings, "VISION_MINERU_TIMEOUT_SECONDS", 120.0) or 120.0)
+        if mineru_url:
+            providers.append(
+                MinerUProvider(
+                    base_url=mineru_url,
+                    api_key=mineru_key,
+                    model_name=mineru_model or MinerUProvider.default_model_name,
+                    model_ver=mineru_model,
+                    timeout_seconds=mineru_timeout,
+                ),
+            )
+        elif VisionProviderKind.MINERU.value in explicit_names and shared_url:
+            providers.append(
+                MinerUProvider(
+                    base_url=shared_url,
+                    api_key=mineru_key or shared_key,
+                    model_name=mineru_model or MinerUProvider.default_model_name,
+                    model_ver=mineru_model,
+                    timeout_seconds=mineru_timeout,
+                ),
+            )
+
+        # 3. Qwen-VL (OpenAI /v1/chat/completions single-element fallback)
+        vlm_url = str(getattr(settings, "VISION_QWEN_VLM_BASE_URL", "") or "").strip()
+        vlm_key = str(getattr(settings, "VISION_QWEN_VLM_API_KEY", "") or "").strip()
+        vlm_model = str(getattr(settings, "VISION_QWEN_VLM_MODEL", "") or "").strip()
+        vlm_timeout = float(getattr(settings, "VISION_QWEN_VLM_TIMEOUT_SECONDS", 60.0) or 60.0)
+        if vlm_url:
+            providers.append(
+                QwenVlmFallbackProvider(
+                    base_url=vlm_url,
+                    api_key=vlm_key,
+                    model_name=vlm_model or QwenVlmFallbackProvider.default_model_name,
+                    model_ver=vlm_model,
+                    timeout_seconds=vlm_timeout,
+                ),
+            )
+        elif VisionProviderKind.QWEN_VLM.value in explicit_names and (shared_url or gateway is not None):
+            providers.append(
+                QwenVlmFallbackProvider(
+                    base_url=shared_url,
+                    api_key=vlm_key or shared_key,
+                    model_name=vlm_model or QwenVlmFallbackProvider.default_model_name,
+                    model_ver=vlm_model,
+                    timeout_seconds=vlm_timeout,
+                    gateway=gateway,
+                ),
+            )
+
         return cls(
             providers=providers,
             storage=storage,
             cache_bucket=getattr(settings, "RUSTFS_BUCKET_RAW", None),
             qos_governor=qos_governor,
         )
+
+    async def aclose(self) -> None:
+        """释放各视觉算子自建的异步 HTTP 客户端。"""
+        for provider in self._providers.values():
+            aclose_fn = getattr(provider, "aclose", None)
+            if callable(aclose_fn):
+                res = aclose_fn()
+                if inspect.isawaitable(res):
+                    await res
 
     def register(self, provider: VisionProvider) -> None:
         """注册或替换指定类型的视觉解析提供方。"""
@@ -975,20 +1440,23 @@ class VisionProviderRegistry:
         return self.state != VisionRoutingState.NO_VISION
 
     def _resolve_chain(self, *, prefer_layout: bool) -> list[VisionProvider]:
-        """按路由优先级生成当前可用的提供方执行链。"""
+        """按整页路由优先级生成当前可用的提供方执行链（Qwen-VL 仅做无版面引擎时的末级兜底）。"""
         order = (
-            (
-                VisionProviderKind.MINERU,
-                VisionProviderKind.PADDLEOCR,
-                VisionProviderKind.QWEN_VLM,
-            )
+            (VisionProviderKind.MINERU, VisionProviderKind.PADDLEOCR, VisionProviderKind.QWEN_VLM)
             if prefer_layout
-            else (
-                VisionProviderKind.PADDLEOCR,
-                VisionProviderKind.MINERU,
-                VisionProviderKind.QWEN_VLM,
-            )
+            else (VisionProviderKind.PADDLEOCR, VisionProviderKind.MINERU, VisionProviderKind.QWEN_VLM)
         )
+        return [self._providers[kind] for kind in order if kind in self._providers]
+
+    def _resolve_element_chain(self, preferred_provider: str | None) -> list[VisionProvider]:
+        """按元素级算力分级偏好构造视觉提供方执行链（高难图表/手写体默认优先 Qwen-VL）。"""
+        pref = str(preferred_provider or "").strip().lower()
+        if pref == VisionProviderKind.QWEN_VLM.value:
+            order = (VisionProviderKind.QWEN_VLM, VisionProviderKind.MINERU, VisionProviderKind.PADDLEOCR)
+        elif pref == VisionProviderKind.MINERU.value:
+            order = (VisionProviderKind.MINERU, VisionProviderKind.QWEN_VLM, VisionProviderKind.PADDLEOCR)
+        else:
+            order = (VisionProviderKind.PADDLEOCR, VisionProviderKind.QWEN_VLM, VisionProviderKind.MINERU)
         return [self._providers[kind] for kind in order if kind in self._providers]
 
     @staticmethod
@@ -1000,7 +1468,7 @@ class VisionProviderRegistry:
 
     @staticmethod
     def _provider_qos_weight(provider: VisionProvider) -> int:
-        """按视觉提供方类型计算 QoS 算力权重（VLM 占 3，OCR 占 1）。"""
+        """按视觉提供方类型计算 QoS 算力权重（VLM 占 3，OCR/版面引擎占 1）。"""
         if provider.kind == VisionProviderKind.QWEN_VLM:
             return WEIGHT_VLM_PAGE
         return WEIGHT_TEXT_UNIT
@@ -1013,19 +1481,20 @@ class VisionProviderRegistry:
         weight: int,
         max_wait_seconds: float = 0.0,
     ) -> tuple[LeaseToken | None, int]:
-        """获取视觉 QoS 租约：熔断器 OPEN 时立即拒绝，仅信号量瞬时满载时按退避等待。"""
+        """按视觉提供方专属隔离舱获取 QoS 租约：单方熔断器 OPEN 时仅拒绝该提供方，不影响其他提供方。"""
         governor = self.qos_governor
         if governor is None:
             return (None, 0)
 
+        compartment = provider_compartment(provider.kind)
         started = time.perf_counter()
         deadline = started + max(0.0, float(max_wait_seconds))
         attempt = 0
         while True:
-            if governor.circuit_breaker.get_state(CircuitCompartment.VISION) == CircuitState.OPEN:
+            if governor.circuit_breaker.get_state(compartment) == CircuitState.OPEN:
                 return (None, int((time.perf_counter() - started) * 1000))
             lease_token = await governor.acquire(
-                compartment=CircuitCompartment.VISION,
+                compartment=compartment,
                 priority=priority,
                 weight=weight,
             )
@@ -1049,15 +1518,17 @@ class VisionProviderRegistry:
         priority: QoSPriority,
         prompt: str | None = None,
         max_tokens: int | None = None,
+        fade_red_seal: bool = False,
         weight_override: int | None = None,
         max_lease_wait_seconds: float = 0.0,
     ) -> VisionPageResult:
-        """在可选 QoS 租约与熔断保护下调用单个视觉解析提供方。"""
+        """在提供方专属分舱熔断与 QoS 租约保护下调用单个视觉解析提供方。"""
         governor = self.qos_governor
+        compartment = provider_compartment(provider.kind)
         lease_token: LeaseToken | None = None
         effective_weight = weight_override if weight_override is not None else self._provider_qos_weight(provider)
         if governor is not None:
-            lease_token, _wait_ms = await self._acquire_qos_lease_with_backoff(
+            lease_token, _ = await self._acquire_qos_lease_with_backoff(
                 provider=provider,
                 priority=priority,
                 weight=effective_weight,
@@ -1065,13 +1536,10 @@ class VisionProviderRegistry:
             )
             if lease_token is None:
                 raise VisionProviderUnavailableError(
-                    f"视觉提供方 {provider.kind.value} 被 QoS 治理拒绝或熔断: priority={priority.value}",
+                    f"视觉提供方 {provider.kind.value} 被分舱 QoS 治理拒绝或熔断: compartment={compartment.value}, priority={priority.value}",
                 )
 
-        parse_kwargs: dict[str, Any] = {
-            "page_no": page_no,
-            "mime_type": mime_type,
-        }
+        parse_kwargs: dict[str, Any] = {"page_no": page_no, "mime_type": mime_type}
         try:
             sig = inspect.signature(provider.parse_page)
             has_var_kw = any(param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values())
@@ -1081,6 +1549,8 @@ class VisionProviderRegistry:
                 parse_kwargs["prompt"] = prompt
             if max_tokens is not None and ("max_tokens" in sig.parameters or has_var_kw):
                 parse_kwargs["max_tokens"] = max_tokens
+            if fade_red_seal and ("fade_red_seal" in sig.parameters or has_var_kw):
+                parse_kwargs["fade_red_seal"] = True
             if governor is not None and ("bypass_qos" in sig.parameters or has_var_kw):
                 parse_kwargs["bypass_qos"] = True
         except (TypeError, ValueError):
@@ -1090,46 +1560,126 @@ class VisionProviderRegistry:
         try:
             result = await provider.parse_page(image_bytes, **parse_kwargs)
             if governor is not None:
-                governor.record_success(
-                    CircuitCompartment.VISION,
-                    rtt_seconds=max(0.0, time.perf_counter() - started),
-                )
+                governor.record_success(compartment, rtt_seconds=max(0.0, time.perf_counter() - started))
             return result
         except Exception as exc:
             if governor is not None:
                 raw_status = getattr(exc, "status_code", None)
                 status_code = int(raw_status) if isinstance(raw_status, int) else None
-                await governor.record_failure_async(
-                    CircuitCompartment.VISION,
-                    status_code=status_code,
-                )
+                await governor.record_failure_async(compartment, status_code=status_code)
             raise
         finally:
             if governor is not None and lease_token is not None:
                 await governor.release(lease_token)
 
-    def _resolve_element_chain(self, preferred_provider: str | None) -> list[VisionProvider]:
-        """按元素级算力分级偏好构造视觉提供方执行链。"""
-        pref = str(preferred_provider or "").strip().lower()
-        if pref == VisionProviderKind.QWEN_VLM.value:
-            order = (
-                VisionProviderKind.QWEN_VLM,
-                VisionProviderKind.MINERU,
-                VisionProviderKind.PADDLEOCR,
+    async def parse_pdf_batch_with_fallback(
+        self,
+        pdf_bytes: bytes,
+        *,
+        page_nos: Sequence[int],
+        slice_fn: PdfSliceFn,
+        render_page_fn: PdfRenderPageFn,
+        prefer_layout: bool = False,
+        use_cache: bool = True,
+        model_ver: str = "",
+        priority: QoSPriority | str | None = None,
+        red_seal_pages: set[int] | None = None,
+    ) -> dict[int, VisionPageResult]:
+        """对连续 PDF 视觉页区间优先使用 PaddleOCR ``<=8`` 页子 PDF 微批或 MinerU 批提取，失败逐页回退链。"""
+        if not self.is_available():
+            raise CustomException(
+                status_code=422,
+                detail="ERR_NO_VISION_PROVIDER: 未注册任何可用视觉解析提供方",
+                custom_code=42201,
             )
-        elif pref == VisionProviderKind.MINERU.value:
-            order = (
-                VisionProviderKind.MINERU,
-                VisionProviderKind.QWEN_VLM,
-                VisionProviderKind.PADDLEOCR,
+
+        ordered_pages = sorted({int(p) for p in page_nos if int(p) >= 1})
+        if not ordered_pages:
+            return {}
+
+        effective_priority = (
+            self.default_qos_priority if priority is None else (priority if isinstance(priority, QoSPriority) else QoSPriority(str(priority).strip().lower()))
+        )
+        chain = self._resolve_chain(prefer_layout=prefer_layout)
+        primary = chain[0]
+        results_by_page: dict[int, VisionPageResult] = {}
+
+        # 当主算子是 PaddleOCRProvider 且支持 parse_pdf_batch，直接走 <=8 页子 PDF 批接口
+        if isinstance(primary, PaddleOCRProvider):
+            governor = self.qos_governor
+            compartment = provider_compartment(primary.kind)
+            can_call_primary = governor is None or governor.circuit_breaker.get_state(compartment) != CircuitState.OPEN
+            if can_call_primary:
+                cache_ver = self._provider_cache_model_ver(primary, model_ver)
+                pending_pages: list[int] = []
+                if use_cache and self.cache is not None:
+                    for pno in ordered_pages:
+                        cached = await self.cache.get(primary.kind, pdf_bytes, page_no=pno, model_ver=cache_ver)
+                        if cached is not None:
+                            results_by_page[pno] = cached
+                        else:
+                            pending_pages.append(pno)
+                else:
+                    pending_pages = list(ordered_pages)
+
+                if pending_pages:
+                    lease_token: LeaseToken | None = None
+                    if governor is not None:
+                        lease_token, _ = await self._acquire_qos_lease_with_backoff(
+                            provider=primary,
+                            priority=effective_priority,
+                            weight=WEIGHT_TEXT_UNIT,
+                        )
+                    if governor is None or lease_token is not None:
+                        started = time.perf_counter()
+                        try:
+                            batch_results = await primary.parse_pdf_batch(
+                                pdf_bytes,
+                                page_nos=pending_pages,
+                                slice_fn=slice_fn,
+                                bypass_qos=governor is not None,
+                            )
+                            if governor is not None:
+                                governor.record_success(compartment, rtt_seconds=max(0.0, time.perf_counter() - started))
+                            for res in batch_results:
+                                results_by_page[res.page_no] = res
+                                if use_cache and self.cache is not None:
+                                    await self.cache.put(primary.kind, pdf_bytes, res, page_no=res.page_no, model_ver=cache_ver)
+                        except _RECOVERABLE_PROVIDER_ERRORS as exc:
+                            if governor is not None:
+                                raw_status = getattr(exc, "status_code", None)
+                                await governor.record_failure_async(
+                                    compartment,
+                                    status_code=int(raw_status) if isinstance(raw_status, int) else None,
+                                )
+                            # 若无备用算子，直接上抛错误触发重试（杜绝静默吞掉页数不匹配等错误）
+                            if len(chain) == 1:
+                                raise CustomException(
+                                    status_code=502,
+                                    detail=f"PaddleOCR /layout-parsing 批量解析失败: {exc}",
+                                    custom_code=50201,
+                                ) from exc
+                            logger.warning(f"PaddleOCR 批解析失败，降级逐页回退链: pages={pending_pages}, err={exc}")
+                        finally:
+                            if governor is not None and lease_token is not None:
+                                await governor.release(lease_token)
+
+        # 对尚未产出的页码逐页光栅化并走标准降级链
+        missing_pages = [pno for pno in ordered_pages if pno not in results_by_page]
+        for pno in missing_pages:
+            img_bytes = render_page_fn(pdf_bytes, pno) or pdf_bytes
+            mime = "image/png" if img_bytes.startswith(b"\x89PNG") else "application/pdf"
+            results_by_page[pno] = await self.parse_page_with_fallback(
+                img_bytes,
+                page_no=pno,
+                mime_type=mime,
+                prefer_layout=prefer_layout,
+                use_cache=use_cache,
+                model_ver=model_ver,
+                priority=effective_priority,
+                fade_red_seal=bool(red_seal_pages and pno in red_seal_pages),
             )
-        else:
-            order = (
-                VisionProviderKind.PADDLEOCR,
-                VisionProviderKind.QWEN_VLM,
-                VisionProviderKind.MINERU,
-            )
-        return [self._providers[kind] for kind in order if kind in self._providers]
+        return results_by_page
 
     async def parse_element_with_fallback(
         self,
@@ -1148,7 +1698,7 @@ class VisionProviderRegistry:
         priority: QoSPriority | str | None = None,
         max_lease_wait_seconds: float = 6.0,
     ) -> VisionPageResult:
-        """按元素级算力路由与跨页 SHA-256 缓存解析内嵌图片/图表/公式，支持 QoS 权重与降级回退。"""
+        """按元素级算力路由与跨页 SHA-256 缓存解析裁切后的内嵌图表/手写体/公式。"""
         if not self.is_available():
             raise CustomException(
                 status_code=422,
@@ -1199,20 +1749,16 @@ class VisionProviderRegistry:
             except _RECOVERABLE_PROVIDER_ERRORS as exc:
                 had_failure = True
                 last_error = exc
-                logger.warning(
-                    f"元素级视觉提供方调用失败，尝试降级链下一节点: provider={provider.kind.value}, tier={tier}, error={exc}",
-                )
+                logger.warning(f"元素级视觉提供方调用失败，尝试降级链下一节点: provider={provider.kind.value}, tier={tier}, error={exc}")
                 continue
 
-            needs_fallback = has_next and not result.text.strip() and not result.tables
-            if needs_fallback:
+            if has_next and not result.has_content():
                 if best_result is None or result.confidence > best_result.confidence:
                     best_result = result
                     best_model_ver = cache_model_ver
                 continue
 
-            degraded_patch = {"degraded": True}
-            final_result = result.model_copy(update=degraded_patch) if had_failure and not result.degraded else result
+            final_result = result.model_copy(update={"degraded": True}) if had_failure and not result.degraded else result
             if use_cache and self.cache is not None:
                 await self.cache.put_element(
                     provider.kind,
@@ -1251,8 +1797,9 @@ class VisionProviderRegistry:
         use_cache: bool = True,
         model_ver: str = "",
         priority: QoSPriority | str | None = None,
+        fade_red_seal: bool = False,
     ) -> VisionPageResult:
-        """按四态路由与页面缓存识别单页图像（``parse_page_with_fallback`` 的便捷语义入口）。"""
+        """按四态路由与页面缓存识别单页图像（``parse_page_with_fallback`` 的语义入口）。"""
         return await self.parse_page_with_fallback(
             image_bytes,
             page_no=page_no,
@@ -1261,6 +1808,7 @@ class VisionProviderRegistry:
             use_cache=use_cache,
             model_ver=model_ver,
             priority=priority,
+            fade_red_seal=fade_red_seal,
         )
 
     async def parse_page_with_fallback(
@@ -1273,24 +1821,9 @@ class VisionProviderRegistry:
         use_cache: bool = True,
         model_ver: str = "",
         priority: QoSPriority | str | None = None,
+        fade_red_seal: bool = False,
     ) -> VisionPageResult:
-        """按四态路由链依次解析单页图像，支持 QoS 治理、缓存命中与低置信度/异常降级回退。
-
-        Args:
-            image_bytes: 单页图像原始字节流。
-            page_no: 页码（从 1 开始）。
-            mime_type: 图像 MIME 类型，默认 ``image/png``。
-            prefer_layout: 是否优先路由至复杂版面解析器（MinerU）并透传至请求载荷。
-            use_cache: 是否启用 ``(provider_kind, model_ver, sha256, page_no)`` 页面缓存读写。
-            model_ver: 可选显式模型版本标识，用于区分不同版本缓存条目。
-            priority: 可选 QoS 调度优先级（默认 ``self.default_qos_priority``）。
-
-        Returns:
-            最终采纳的 ``VisionPageResult``。
-
-        Raises:
-            CustomException: 当未配置视觉提供方（42201）或所有提供方均失败（50201）时抛出。
-        """
+        """按四态路由链与独立分舱 QoS 依次解析单页图像，支持缓存命中与低置信度/异常降级回退。"""
         if not self.is_available():
             raise CustomException(
                 status_code=422,
@@ -1329,6 +1862,7 @@ class VisionProviderRegistry:
                     mime_type=mime_type,
                     prefer_layout=prefer_layout,
                     priority=effective_priority,
+                    fade_red_seal=fade_red_seal and provider.kind == VisionProviderKind.PADDLEOCR,
                 )
             except _RECOVERABLE_PROVIDER_ERRORS as exc:
                 had_failure = True
@@ -1336,7 +1870,7 @@ class VisionProviderRegistry:
                 logger.warning(f"视觉提供方调用失败，准备尝试降级链下一节点: provider={provider.kind.value}, page_no={page_no}, error={exc}")
                 continue
 
-            needs_fallback = has_next and (not result.text.strip() or result.confidence < self.low_confidence_threshold)
+            needs_fallback = has_next and (not result.has_content() or result.confidence < self.low_confidence_threshold)
             if needs_fallback:
                 if best_result is None or result.confidence > best_result.confidence:
                     best_result = result
@@ -1346,10 +1880,7 @@ class VisionProviderRegistry:
                 )
                 continue
 
-            degraded_patch = {
-                "degraded": True,
-            }
-            final_result = result.model_copy(update=degraded_patch) if had_failure and not result.degraded else result
+            final_result = result.model_copy(update={"degraded": True}) if had_failure and not result.degraded else result
             if use_cache and self.cache is not None:
                 await self.cache.put(
                     provider.kind,
@@ -1361,10 +1892,7 @@ class VisionProviderRegistry:
             return final_result
 
         if best_result is not None:
-            degraded_patch = {
-                "degraded": True,
-            }
-            final_best = best_result.model_copy(update=degraded_patch) if had_failure and not best_result.degraded else best_result
+            final_best = best_result.model_copy(update={"degraded": True}) if had_failure and not best_result.degraded else best_result
             if use_cache and self.cache is not None:
                 await self.cache.put(
                     final_best.provider_kind,
@@ -1389,9 +1917,14 @@ __all__ = [
     "DEFAULT_QWEN_MAX_TOKENS",
     "DEFAULT_QWEN_REPETITION_PENALTY",
     "DEFAULT_QWEN_TEMPERATURE",
+    "MAX_PADDLEOCR_BATCH_PAGES",
     "MinerUProvider",
     "PaddleOCRProvider",
+    "PdfRenderPageFn",
+    "PdfSliceFn",
     "QwenVlmFallbackProvider",
+    "VisionBlock",
+    "VisionBlockKind",
     "VisionPageCache",
     "VisionPageResult",
     "VisionProvider",
@@ -1405,5 +1938,6 @@ __all__ = [
     "compute_image_sha256",
     "detect_and_trim_ngram_loop",
     "escape_markdown_table_cell",
+    "provider_compartment",
     "render_vision_table_markdown",
 ]

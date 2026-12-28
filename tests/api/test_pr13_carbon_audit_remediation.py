@@ -56,6 +56,7 @@ from app.services.releases.service import (
     publish_kb_release,
     register_immutable_release,
 )
+from tests.fakes import paddle_block, paddle_layout_response
 
 
 def _make_gateway_headers(
@@ -606,7 +607,7 @@ def test_p0_qos_01_lua_ttl_guard_and_no_double_vision_deduction() -> None:
     ) -> dict[str, Any]:
         del path, payload, timeout_seconds, headers, priority, compartment, weight
         assert bypass_qos is True
-        return {"text": "OCR 识别结果", "confidence": 0.95}
+        return paddle_layout_response([[paddle_block("text", "OCR 识别结果", [20, 20, 600, 100])]])
 
     gateway.post_json = _fake_post_json  # type: ignore[method-assign]
     provider = PaddleOCRProvider(gateway=gateway)
@@ -619,7 +620,7 @@ def test_p0_qos_01_lua_ttl_guard_and_no_double_vision_deduction() -> None:
             priority=QoSPriority.P1_FASTTRACK,
         ),
     )
-    assert res.text == "OCR 识别结果"
+    assert res.plain_text() == "OCR 识别结果"
     assert len(acquire_calls) == 1
 
 

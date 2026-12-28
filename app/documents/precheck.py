@@ -27,8 +27,10 @@ from app.documents.decoders import (
     DEFAULT_MAX_ZIP_UNCOMPRESSED_BYTES,
     DocumentFormat,
     _check_zip_member_path_safe,
+    _inspect_pikepdf_page_stream,
     _open_pillow_image_bounded,
     _parse_xml_safe,
+    _strip_invisible_lines_from_visible,
     count_tiff_pages,
     decode_doc,
     decode_docx,
@@ -527,7 +529,12 @@ def _precheck_pdf_file_bounded(
     digital_pages = 0
     scan_pages = 0
     pdf_doc = pdfium.PdfDocument(str(file_path))
+    pike_doc: pikepdf.Pdf | None = None
     try:
+        try:
+            pike_doc = pikepdf.open(str(file_path))
+        except Exception:  # noqa: BLE001
+            pike_doc = None
         for idx in sampled_indices:
             page = pdf_doc[idx]
             textpage = page.get_textpage()
@@ -536,11 +543,20 @@ def _precheck_pdf_file_bounded(
             finally:
                 textpage.close()
                 page.close()
+            if pike_doc is not None and idx < len(pike_doc.pages):
+                try:
+                    _pike_body, pike_invisible, _has_img, _vec_cnt = _inspect_pikepdf_page_stream(pike_doc.pages[idx])
+                    if pike_invisible.strip():
+                        text = _strip_invisible_lines_from_visible(text, pike_invisible)
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug(f"PDF 预检剥离页面 {idx + 1} 不可见 OCR 文本失败，按 PDFium 原文本继续: {exc}")
             if len(re.sub(r"\s+", "", text)) >= 10:
                 digital_pages += 1
             else:
                 scan_pages += 1
     finally:
+        if pike_doc is not None:
+            pike_doc.close()
         pdf_doc.close()
 
     if digital_pages == 0 and not has_vision:

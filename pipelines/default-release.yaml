@@ -8,6 +8,7 @@ ingest_routes:
   image/jpeg: image-vision@1
   image/tiff: image-vision@1
   image/gif: image-vision@1
+  image/webp: image-vision@1
   application/vnd.openxmlformats-officedocument.wordprocessingml.document: office-document@1
   application/msword: office-document@1
   application/vnd.openxmlformats-officedocument.presentationml.presentation: office-document@1

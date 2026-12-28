@@ -40,6 +40,7 @@ _SINGLE_PAGE_IMAGE_FORMATS: frozenset[DocumentFormat] = frozenset(
         DocumentFormat.PNG,
         DocumentFormat.JPEG,
         DocumentFormat.GIF,
+        DocumentFormat.WEBP,
     },
 )
 _IMAGE_MIME_BY_FORMAT: dict[DocumentFormat, str] = {
@@ -47,6 +48,7 @@ _IMAGE_MIME_BY_FORMAT: dict[DocumentFormat, str] = {
     DocumentFormat.JPEG: "image/jpeg",
     DocumentFormat.TIFF: "image/tiff",
     DocumentFormat.GIF: "image/gif",
+    DocumentFormat.WEBP: "image/webp",
 }
 
 
@@ -86,11 +88,12 @@ class PageWindowPlan:
 
 @dataclass
 class VisionResolvedPage:
-    """异步视觉解析回调返回的单页结构化内容与定位精度。"""
+    """异步视觉解析回调返回的单页结构化 2D 内容与定位精度。"""
 
     page_no: int
-    text: str
+    text: str = ""
     tables: list[list[list[str]]] = field(default_factory=list)
+    blocks: list[dict[str, Any]] = field(default_factory=list)
     bbox_precision: BBoxPrecision = BBoxPrecision.PAGE_ANCHOR
     degraded: bool = False
     provider_kind: str = ""
@@ -171,6 +174,19 @@ def _deserialize_dom_node(payload: dict[str, Any]) -> DOMNode:
     raw_asset_ref = payload.get("asset_ref")
     raw_meta = payload.get("meta")
     raw_table_span_meta = payload.get("table_span_meta")
+    raw_body_bbox = payload.get("body_bbox")
+    body_bbox = [int(v) for v in raw_body_bbox] if isinstance(raw_body_bbox, list) and len(raw_body_bbox) == 4 else None
+    raw_group_bbox = payload.get("group_bbox")
+    group_bbox = [int(v) for v in raw_group_bbox] if isinstance(raw_group_bbox, list) and len(raw_group_bbox) == 4 else None
+    raw_polygon = payload.get("polygon")
+    polygon = (
+        [[int(pt[0]), int(pt[1])] for pt in raw_polygon if isinstance(pt, list) and len(pt) == 2]
+        if isinstance(raw_polygon, list) and len(raw_polygon) >= 3
+        else None
+    )
+    raw_font_size = payload.get("font_size_pt")
+    font_size_pt = float(raw_font_size) if isinstance(raw_font_size, (int, float)) else None
+
     return DOMNode(
         node_id=str(payload.get("node_id") or ""),
         parent_id=str(raw_parent) if raw_parent is not None else None,
@@ -181,10 +197,16 @@ def _deserialize_dom_node(payload: dict[str, Any]) -> DOMNode:
         layer=layer,
         page_no=int(payload.get("page_no") or 1),
         bbox=bbox,
+        body_bbox=body_bbox,
+        group_bbox=group_bbox,
+        polygon=polygon,
         precision=precision,
         table_rows=table_rows,
         kv_header=kv_header,
         asset_ref=str(raw_asset_ref) if raw_asset_ref else None,
+        style_name=str(payload.get("style_name") or ""),
+        font_size_pt=font_size_pt,
+        is_bold=bool(payload.get("is_bold", False)),
         meta=dict(raw_meta) if isinstance(raw_meta, dict) else {},
         table_span_meta=dict(raw_table_span_meta) if isinstance(raw_table_span_meta, dict) else None,
         children=children,
@@ -444,35 +466,73 @@ def _rows_equal(row_a: Sequence[str], row_b: Sequence[str]) -> bool:
     return all(cell_a.strip() == cell_b.strip() for cell_a, cell_b in zip(row_a, row_b, strict=True))
 
 
+def _extract_kv_pair_from_row(
+    row: list[str],
+    *,
+    row_index: int,
+    span_cells_by_row: dict[int, list[dict[str, Any]]] | None = None,
+) -> tuple[str, str] | None:
+    """从原始 2 列行或 ``colspan`` 已展开行中提取单个 ``(key, value)`` 对。"""
+    if len(row) == 2 and row[0].strip():
+        return row[0].strip().rstrip(":："), row[1].strip()
+
+    if span_cells_by_row is not None:
+        row_cells = span_cells_by_row.get(row_index)
+        if row_cells and len(row_cells) == 2:
+            c0 = str(row_cells[0].get("text") or "").strip().rstrip(":：")
+            c1 = str(row_cells[1].get("text") or "").strip()
+            has_span = int(row_cells[0].get("colspan", 1)) > 1 or int(row_cells[1].get("colspan", 1)) > 1
+            if c0 and has_span:
+                return c0, c1
+
+    # 无 span 元数据时，兼容已被 colspan 展开为 [Key, Val, Val, ...] 或 [Key, Val, "", ""] 的复合表头行
+    if len(row) >= 3 and row[0].strip():
+        key = row[0].strip().rstrip(":：")
+        tail = [cell.strip() for cell in row[1:]]
+        non_empty_tail = [cell for cell in tail if cell]
+        if len(non_empty_tail) == 1:
+            return key, non_empty_tail[0]
+        if len(non_empty_tail) >= 2 and len(set(non_empty_tail)) == 1:
+            return key, non_empty_tail[0]
+        if not non_empty_tail:
+            return key, ""
+    return None
+
+
 def _split_kv_header_and_detail(
     rows: list[list[str]],
+    table_span_meta: dict[str, Any] | None = None,
 ) -> tuple[dict[str, str] | None, list[list[str]]]:
-    """检测结构化表单的 KV 表头与多列明细表变点并解耦。
+    """检测结构化表单的 KV 表头与多列明细表变点并解耦（支持 ``colspan`` 展开后的复合表）。
 
-    当表格顶部为连续的 2 列 ``Key | Value`` 行，其后紧跟至少 2 行
-    ``>= 3`` 列明细行时，将顶部 KV 行抽取为 ``kv_header`` 字典并挂载到明细表节点。
-
-    Args:
-        rows: 原始解析出的二维表格行。
-
-    Returns:
-        二元组 ``(kv_header, detail_rows)``。
+    当表格顶部为连续的 2 列 ``Key | Value`` 行（或 ``colspan`` 已展开为等宽的单值/空填充行），
+    且其后紧跟至少 2 行 ``>= 3`` 列明细行（首行含至少 3 个互异有效列头）时，
+    将顶部 KV 行抽取为 ``kv_header`` 字典并挂载到明细表节点。
     """
+    span_cells_by_row: dict[int, list[dict[str, Any]]] | None = None
+    if isinstance(table_span_meta, dict) and isinstance(table_span_meta.get("cells"), list):
+        grouped: dict[int, list[dict[str, Any]]] = {}
+        for cell in table_span_meta["cells"]:
+            if isinstance(cell, dict) and "row" in cell:
+                grouped.setdefault(int(cell["row"]), []).append(cell)
+        span_cells_by_row = {row_idx: sorted(cells, key=lambda c: int(c.get("col", 0))) for row_idx, cells in grouped.items()}
+
+    kv_pairs: list[tuple[str, str]] = []
     kv_end = 0
-    for row in rows:
-        if len(row) == 2 and row[0].strip():
+    for idx, row in enumerate(rows):
+        pair = _extract_kv_pair_from_row(row, row_index=idx, span_cells_by_row=span_cells_by_row)
+        if pair is not None:
+            kv_pairs.append(pair)
             kv_end += 1
         else:
             break
 
     remaining = rows[kv_end:]
     if kv_end >= 1 and len(remaining) >= 2 and all(len(row) >= 3 for row in remaining):
-        kv_header: dict[str, str] = {}
-        for key, value in rows[:kv_end]:
-            clean_key = key.strip().rstrip(":：")
-            if clean_key:
-                kv_header[clean_key] = value.strip()
-        return kv_header, remaining
+        header_distinct = {c.strip() for c in remaining[0] if c.strip()}
+        if len(header_distinct) >= 3:
+            kv_header: dict[str, str] = {clean_key: value for clean_key, value in kv_pairs if clean_key}
+            return kv_header, remaining
 
     return None, rows
 
@@ -528,6 +588,8 @@ def _sniff_image_mime(image_bytes: bytes) -> str:
         return "image/tiff"
     if image_bytes.startswith((b"GIF87a", b"GIF89a")):
         return "image/gif"
+    if len(image_bytes) >= 12 and image_bytes[:4] == b"RIFF" and image_bytes[8:12] == b"WEBP":
+        return "image/webp"
     return "image/png"
 
 
@@ -654,6 +716,7 @@ class _WindowedDOMAccumulator:
         *,
         precision: BBoxPrecision = BBoxPrecision.EXACT_ELEMENT,
         bbox: list[int] | None = None,
+        polygon: list[list[int]] | None = None,
         heading_source: str = "",
         style_name: str = "",
     ) -> None:
@@ -668,6 +731,7 @@ class _WindowedDOMAccumulator:
             node_meta["heading_source"] = heading_source
         if style_name:
             node_meta["style_name"] = style_name
+        resolved_bbox = [0, 0, 1000, 1000] if precision == BBoxPrecision.PAGE_ANCHOR else _resolve_node_bbox(bbox)
         heading_node = DOMNode(
             node_id=self._next_node_id(),
             parent_id=None,
@@ -677,8 +741,11 @@ class _WindowedDOMAccumulator:
             level=level,
             layer=ContentLayer.BODY,
             page_no=page_no,
-            bbox=_resolve_node_bbox(bbox),
+            bbox=resolved_bbox,
+            body_bbox=list(bbox) if bbox is not None and len(bbox) == 4 else None,
+            polygon=polygon,
             precision=precision,
+            style_name=style_name,
             meta=node_meta,
         )
         self._attach_node(heading_node)
@@ -799,13 +866,15 @@ class _WindowedDOMAccumulator:
         is_continuation_hint: bool = False,
         precision: BBoxPrecision = BBoxPrecision.EXACT_ELEMENT,
         bbox: list[int] | None = None,
+        group_bbox: list[int] | None = None,
+        polygon: list[list[int]] | None = None,
         table_span_meta: dict[str, Any] | None = None,
         vision_provider: str | None = None,
     ) -> None:
         """挂载表格节点；命中跨页/跨窗续表条件时直接拼接至既有表格节点。"""
         if not raw_table_rows:
             return
-        kv_header, detail_rows = _split_kv_header_and_detail(raw_table_rows)
+        kv_header, detail_rows = _split_kv_header_and_detail(raw_table_rows, table_span_meta=table_span_meta)
         if not detail_rows:
             return
 
@@ -821,7 +890,8 @@ class _WindowedDOMAccumulator:
         copied_rows = [list(row) for row in detail_rows]
         table_text = "\n".join(" | ".join(row) for row in copied_rows)
         fallback_title = self.state.heading_stack[-1].title if self.state.heading_stack else "表格"
-        resolved_bbox = [0, 0, 1000, 1000] if precision == BBoxPrecision.PAGE_ANCHOR else _resolve_node_bbox(bbox)
+        effective_box = group_bbox if (group_bbox is not None and len(group_bbox) == 4) else bbox
+        resolved_bbox = [0, 0, 1000, 1000] if precision == BBoxPrecision.PAGE_ANCHOR else _resolve_node_bbox(effective_box)
         merged_span_meta: dict[str, Any] = dict(table_span_meta) if isinstance(table_span_meta, dict) else {}
         merged_span_meta.setdefault("page_nos", [page_no])
         merged_span_meta.setdefault(
@@ -841,6 +911,9 @@ class _WindowedDOMAccumulator:
             layer=ContentLayer.BODY,
             page_no=page_no,
             bbox=resolved_bbox,
+            body_bbox=list(bbox) if bbox is not None and len(bbox) == 4 else None,
+            group_bbox=list(group_bbox) if group_bbox is not None and len(group_bbox) == 4 else None,
+            polygon=polygon,
             precision=precision,
             table_rows=copied_rows,
             kv_header=kv_header,
@@ -858,23 +931,33 @@ class _WindowedDOMAccumulator:
         *,
         precision: BBoxPrecision = BBoxPrecision.EXACT_ELEMENT,
         bbox: list[int] | None = None,
+        group_bbox: list[int] | None = None,
+        polygon: list[list[int]] | None = None,
+        kind: str = "paragraph",
+        title: str = "",
+        meta: dict[str, Any] | None = None,
     ) -> None:
-        """挂载正文段落节点，并结束之前可能开放的跨页表格。"""
+        """挂载正文段落/公式/印章节点，并结束之前可能开放的跨页表格。"""
         cleaned = text.strip()
         if not cleaned:
             return
         self._clear_open_table()
+        resolved_bbox = [0, 0, 1000, 1000] if precision == BBoxPrecision.PAGE_ANCHOR else _resolve_node_bbox(group_bbox or bbox)
         para_node = DOMNode(
             node_id=self._next_node_id(),
             parent_id=None,
-            kind="paragraph",
-            title="",
+            kind=kind,
+            title=title,
             text=cleaned,
             level=(self.state.heading_stack[-1].level + 1) if self.state.heading_stack else 1,
             layer=ContentLayer.BODY,
             page_no=page_no,
-            bbox=_resolve_node_bbox(bbox),
+            bbox=resolved_bbox,
+            body_bbox=list(bbox) if bbox is not None and len(bbox) == 4 else None,
+            group_bbox=list(group_bbox) if group_bbox is not None and len(group_bbox) == 4 else None,
+            polygon=polygon,
             precision=precision,
+            meta=dict(meta) if meta else {},
         )
         self._attach_node(para_node)
 
@@ -1142,11 +1225,7 @@ class _WindowedDOMAccumulator:
         page: DecodedPage,
         resolved: VisionResolvedPage,
     ) -> bool:
-        """应用单页视觉解析回调结果、记录降级告警并挂载精确精度节点。
-
-        Returns:
-            当本次视觉解析产出了有效正文或表格时返回 ``True``，否则返回 ``False``。
-        """
+        """应用单页结构化 2D 视觉解析结果、记录降级告警并挂载精确块级坐标节点。"""
         page_index = page.page_no
         if resolved.degraded:
             self.warnings.append(
@@ -1161,6 +1240,196 @@ class _WindowedDOMAccumulator:
                 },
             )
 
+        # 优先消费原生 2D VisionBlock 列表，保留精确块级 bbox / group_bbox / polygon / table_span_meta
+        if resolved.blocks:
+            body_fragments: list[str] = []
+            for blk in resolved.blocks:
+                if not isinstance(blk, dict) or blk.get("failed"):
+                    continue
+                bkind = str(blk.get("kind") or "paragraph")
+                if bkind == "furniture":
+                    continue
+                brows = blk.get("table_rows")
+                btext = str(blk.get("text") or "").strip()
+                if isinstance(brows, list) and brows:
+                    body_fragments.append("\n".join(" | ".join(str(c) for c in row) for row in brows if isinstance(row, list)))
+                elif btext:
+                    body_fragments.append(btext)
+
+            combined_text = "\n".join(part for part in body_fragments if part)
+            if not combined_text and not any(isinstance(b, dict) and b.get("kind") in {"figure", "chart"} for b in resolved.blocks):
+                return False
+
+            is_garbled, bad_ratio, cjk_cov = probe_text_garbled(combined_text)
+            visible_chars = len(re.sub(r"\s+", "", combined_text))
+            self.page_probes.append(
+                PageProbeReport(
+                    page_no=page_index,
+                    visible_chars=visible_chars,
+                    bad_char_ratio=bad_ratio,
+                    cjk_coverage=cjk_cov,
+                    is_garbled=is_garbled,
+                    needs_vision=is_garbled,
+                    has_red_seal=page.has_red_seal or any(isinstance(b, dict) and b.get("kind") == "seal" for b in resolved.blocks),
+                    vision_provider=resolved.provider_kind or None,
+                    bbox_precision=resolved.bbox_precision.value,
+                ),
+            )
+            if combined_text:
+                self.body_text_parts.append(combined_text)
+
+            pending_caption: str = ""
+            for blk in resolved.blocks:
+                if not isinstance(blk, dict):
+                    continue
+                if blk.get("failed"):
+                    self.warnings.append(
+                        {
+                            "code": "VISION_BLOCK_FAILED",
+                            "page_no": page_index,
+                            "kind": str(blk.get("kind") or "paragraph"),
+                            "provider": resolved.provider_kind,
+                            "message": f"第 {page_index} 页单视觉块解析失败，已隔离保留其余块",
+                        },
+                    )
+                    continue
+
+                bkind = str(blk.get("kind") or "paragraph")
+                btext = str(blk.get("text") or "").strip()
+                btitle = str(blk.get("title") or "").strip()
+                raw_bbox = blk.get("bbox")
+                bbox = [int(v) for v in raw_bbox] if isinstance(raw_bbox, list) and len(raw_bbox) == 4 else None
+                raw_gbox = blk.get("group_bbox")
+                group_bbox = [int(v) for v in raw_gbox] if isinstance(raw_gbox, list) and len(raw_gbox) == 4 else None
+                raw_poly = blk.get("polygon")
+                polygon = (
+                    [[int(pt[0]), int(pt[1])] for pt in raw_poly if isinstance(pt, list) and len(pt) == 2]
+                    if isinstance(raw_poly, list) and len(raw_poly) >= 3
+                    else None
+                )
+                block_precision = (
+                    BBoxPrecision.PAGE_ANCHOR
+                    if resolved.bbox_precision == BBoxPrecision.PAGE_ANCHOR
+                    else (BBoxPrecision.EXACT_ELEMENT if bbox is not None else BBoxPrecision.PAGE_ANCHOR)
+                )
+
+                if bkind == "furniture":
+                    if btext:
+                        self.root_nodes.append(
+                            DOMNode(
+                                node_id=self._next_node_id(),
+                                parent_id=None,
+                                kind="furniture",
+                                title=f"第{page_index}页页眉页脚",
+                                text=btext,
+                                level=1,
+                                layer=ContentLayer.FURNITURE,
+                                page_no=page_index,
+                                bbox=_resolve_node_bbox(bbox),
+                                body_bbox=bbox,
+                                polygon=polygon,
+                                precision=block_precision,
+                            ),
+                        )
+                    continue
+
+                if bkind == "heading":
+                    heading_title = (btitle or btext).lstrip("#").strip()
+                    if heading_title:
+                        lvl = max(1, min(6, int(blk.get("level") or 2)))
+                        self._push_heading(
+                            lvl,
+                            heading_title,
+                            page_index,
+                            precision=block_precision,
+                            bbox=bbox,
+                            polygon=polygon,
+                            heading_source=f"vision:{resolved.provider_kind or 'layout'}",
+                        )
+                        pending_caption = ""
+                    continue
+
+                if bkind == "caption":
+                    if btext:
+                        pending_caption = btext
+                    continue
+
+                if bkind == "table" or (isinstance(blk.get("table_rows"), list) and blk.get("table_rows")):
+                    raw_rows = blk.get("table_rows")
+                    rows = [[str(c).strip() for c in r] for r in raw_rows if isinstance(r, list)] if isinstance(raw_rows, list) else []
+                    caption = btitle or pending_caption
+                    pending_caption = ""
+                    if rows:
+                        span_meta = blk.get("table_span_meta")
+                        self._attach_table(
+                            rows,
+                            page_index,
+                            explicit_title=caption,
+                            is_continuation_hint=bool(caption and _is_continuation_caption(caption)),
+                            precision=block_precision,
+                            bbox=bbox,
+                            group_bbox=group_bbox,
+                            polygon=polygon,
+                            table_span_meta=span_meta if isinstance(span_meta, dict) else None,
+                            vision_provider=resolved.provider_kind or None,
+                        )
+                    elif btext:
+                        self._attach_paragraph(
+                            btext,
+                            page_index,
+                            precision=block_precision,
+                            bbox=bbox,
+                            group_bbox=group_bbox,
+                            polygon=polygon,
+                            kind="table",
+                            title=caption,
+                        )
+                    continue
+
+                if bkind in {"formula", "seal", "chart", "figure"}:
+                    node_meta: dict[str, Any] = {}
+                    if resolved.provider_kind:
+                        node_meta["vision_provider"] = resolved.provider_kind
+                    if blk.get("angle") is not None:
+                        node_meta["angle"] = int(blk["angle"])
+                    caption = btitle or pending_caption
+                    pending_caption = ""
+                    if btext or caption:
+                        self._attach_paragraph(
+                            btext or caption,
+                            page_index,
+                            precision=block_precision,
+                            bbox=bbox,
+                            group_bbox=group_bbox,
+                            polygon=polygon,
+                            kind=bkind,
+                            title=caption,
+                            meta=node_meta,
+                        )
+                    continue
+
+                if btext:
+                    if pending_caption:
+                        self._attach_paragraph(pending_caption, page_index, precision=block_precision, bbox=bbox)
+                        pending_caption = ""
+                    # 若仅 Qwen-VL 返回了整页 Markdown（含多行标题/表格），允许行解析保留结构
+                    if resolved.bbox_precision == BBoxPrecision.PAGE_ANCHOR and ("\n" in btext or btext.startswith("#")):
+                        self._parse_lines_into_dom(btext, page_index, precision=block_precision, bbox=bbox)
+                    else:
+                        self._attach_paragraph(
+                            btext,
+                            page_index,
+                            precision=block_precision,
+                            bbox=bbox,
+                            group_bbox=group_bbox,
+                            polygon=polygon,
+                        )
+
+            if pending_caption:
+                self._attach_paragraph(pending_caption, page_index, precision=resolved.bbox_precision)
+            return True
+
+        # 回退路径：供测试桩或外部简化回调直接提供 text / tables
         cleaned_text = resolved.text.strip()
         normalized_tables: list[tuple[list[list[str]], str]] = []
         for raw_tbl in resolved.tables:
@@ -1288,7 +1557,9 @@ class _WindowedDOMAccumulator:
         page_provider = (vision_providers or {}).get(page_index) or None
 
         if page.is_scan_page:
-            if ocr_text:
+            if resolved_vision is not None and resolved_vision.blocks and self._apply_vision_resolution(page, resolved_vision):
+                pass
+            elif ocr_text:
                 is_garbled, bad_ratio, cjk_cov = probe_text_garbled(ocr_text)
                 visible_chars = len(re.sub(r"\s+", "", ocr_text))
                 self.page_probes.append(
@@ -1347,7 +1618,9 @@ class _WindowedDOMAccumulator:
         else:
             page_text = page.raw_text
             is_garbled, bad_ratio, cjk_cov = probe_text_garbled(page_text)
-            if is_garbled and ocr_text:
+            if is_garbled and resolved_vision is not None and resolved_vision.blocks and self._apply_vision_resolution(page, resolved_vision):
+                pass
+            elif is_garbled and ocr_text:
                 ocr_garbled, ocr_bad_ratio, ocr_cjk_cov = probe_text_garbled(ocr_text)
                 self.page_probes.append(
                     PageProbeReport(
@@ -1556,6 +1829,7 @@ class WindowedPassRunner:
         vision_texts: dict[int, str] | None = None,
         vision_precisions: dict[int, BBoxPrecision] | None = None,
         vision_providers: dict[int, str] | None = None,
+        vision_resolved_pages: dict[int, VisionResolvedPage] | None = None,
         vision_resolver: PageVisionResolver | None = None,
         on_window_checkpoint: WindowCheckpointSink | None = None,
         save_window_checkpoint: WindowCheckpointSaver | None = None,
@@ -1599,11 +1873,11 @@ class WindowedPassRunner:
             vision_page_nos = _find_window_vision_pages(window_pages)
             coalesced_ranges = coalesce_page_ranges(vision_page_nos)
 
-            resolved_by_page: dict[int, VisionResolvedPage] = {}
+            resolved_by_page: dict[int, VisionResolvedPage] = dict(vision_resolved_pages) if vision_resolved_pages else {}
             if vision_resolver is not None and coalesced_ranges:
                 for range_start, range_end in coalesced_ranges:
                     for page_no in range(range_start, range_end + 1):
-                        if vision_texts and vision_texts.get(page_no, "").strip():
+                        if page_no in resolved_by_page or (vision_texts and vision_texts.get(page_no, "").strip()):
                             continue
                         page_obj = pages_by_no.get(page_no)
                         if page_obj is None:

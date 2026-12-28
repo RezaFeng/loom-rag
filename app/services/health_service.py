@@ -276,10 +276,22 @@ def _evaluate_vision(
     settings: BaseConfig,
     model_gateway_health: ComponentHealthOut,
 ) -> ComponentHealthOut:
-    """根据视觉提供方配置与模型网关状态评估可选视觉解析能力。"""
-    if settings.KB_VISION_PROVIDERS:
-        providers = ",".join(settings.KB_VISION_PROVIDERS)
-        if model_gateway_health.status == ServiceStatus.DEGRADED:
+    """根据独立视觉算子配置（VISION_*_BASE_URL 或 KB_VISION_PROVIDERS）评估可选视觉解析能力。"""
+    dedicated_providers = [
+        name
+        for name, url in (
+            ("paddleocr", settings.VISION_PADDLEOCR_BASE_URL),
+            ("mineru", settings.VISION_MINERU_BASE_URL),
+            ("qwen_vlm", settings.VISION_QWEN_VLM_BASE_URL),
+        )
+        if url.strip()
+    ]
+    all_providers = settings.configured_vision_providers()
+
+    if all_providers:
+        providers = ",".join(all_providers)
+        # 仅当所有视觉算子均依赖共享模型网关且网关不可达时标记降级；独立算子端点不受通用模型网关拖累
+        if not dedicated_providers and model_gateway_health.status == ServiceStatus.DEGRADED:
             return ComponentHealthOut(
                 status=ServiceStatus.DEGRADED,
                 enabled=True,

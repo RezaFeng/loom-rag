@@ -64,9 +64,11 @@ class QoSPriority(StrEnum):
 
 
 class CircuitCompartment(StrEnum):
-    """模型与外部依赖熔断隔离舱枚举。"""
+    """模型与外部依赖熔断隔离舱枚举（各视觉算子独立分舱，单方熔断互不影响）。"""
 
-    VISION = "vision"
+    VISION_PADDLEOCR = "vision_paddleocr"
+    VISION_MINERU = "vision_mineru"
+    VISION_QWEN_VLM = "vision_qwen_vlm"
     LLM_TAGGING = "llm_tagging"
     EMBEDDING = "embedding"
     RERANKER = "reranker"

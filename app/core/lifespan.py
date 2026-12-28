@@ -186,7 +186,8 @@ def _init_vision_registry(
 def _build_component_health(config: BaseConfig) -> dict[str, ComponentHealthOut]:
     """根据已成功启动的资源状态组装初始组件健康摘要。"""
     model_configured = bool(config.MODEL_GATEWAY_BASE_URL.strip())
-    vision_configured = bool(config.KB_VISION_PROVIDERS)
+    vision_providers = config.configured_vision_providers()
+    vision_configured = bool(vision_providers)
     return {
         "executor": ComponentHealthOut(
             status=ServiceStatus.OK,
@@ -229,7 +230,7 @@ def _build_component_health(config: BaseConfig) -> dict[str, ComponentHealthOut]
             status=ServiceStatus.DEGRADED if (config.KB_STRICT_INTEGRATION and not vision_configured) else ServiceStatus.OK,
             enabled=vision_configured,
             required=False,
-            detail=",".join(config.KB_VISION_PROVIDERS) if vision_configured else "NO_VISION",
+            detail=",".join(vision_providers) if vision_configured else "NO_VISION",
             impacted_capabilities=list(VISION_CAPABILITIES) if (config.KB_STRICT_INTEGRATION and not vision_configured) else [],
         ),
         "qos_governor": ComponentHealthOut(

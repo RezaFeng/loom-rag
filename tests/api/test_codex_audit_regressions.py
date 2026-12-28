@@ -17,6 +17,7 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
+from PIL import Image
 from sqlalchemy import select, update
 
 from app.api.deps import compute_gateway_hmac_signature
@@ -51,6 +52,7 @@ from app.pipelines.compiler import compile_pipeline
 from app.pipelines.contracts import SourceRef
 from app.services.ingestion.transitions import claim_run
 from app.tasks import ingest_tasks
+from tests.fakes import FakeMineruClient, paddle_block, paddle_layout_response
 from tests.ingest_support import ExistingIndexGateway, create_ingest_app
 
 
@@ -945,6 +947,9 @@ def test_finding_5_multimodal_binary_decoders_precheck_and_vision_spi(
     async def _verify_vision_spi() -> None:
         storage = RustFSClient(enabled=False, local_dir=isolated_rustfs_local_dir)
         sample_img = b"\x89PNG\r\n\x1a\nVISION_TEST_IMAGE_BYTES_2026"
+        png_buf = io.BytesIO()
+        Image.new("RGB", (64, 48), (245, 245, 245)).save(png_buf, format="PNG")
+        valid_png = png_buf.getvalue()
 
         # State 1: NO_VISION -> 42201
         registry = VisionProviderRegistry(storage=storage)
@@ -954,18 +959,19 @@ def test_finding_5_multimodal_binary_decoders_precheck_and_vision_spi(
         assert no_vision_exc.value.status_code == 422
         assert no_vision_exc.value.custom_code == 42201
 
-        # State 2: SINGLE_OCR (PaddleOCR) + SHA-256 缓存写入与命中
+        # State 2: SINGLE_OCR (PaddleOCR /layout-parsing) + SHA-256 缓存写入与命中
         paddle_calls = 0
 
         def _paddle_transport(payload: dict[str, Any]) -> dict[str, Any]:
             nonlocal paddle_calls
             paddle_calls += 1
-            assert payload["provider"] == VisionProviderKind.PADDLEOCR.value
-            return {
-                "text": "PaddleOCR extracted clean table row",
-                "confidence": 0.94,
-                "bbox_precision": BBoxPrecision.EXACT_ELEMENT.value,
-            }
+            assert payload["fileType"] == 1
+            assert payload["visualize"] is False
+            assert payload["restructurePages"] is False
+            assert base64.b64decode(payload["file"]) == sample_img
+            return paddle_layout_response(
+                [[paddle_block("text", "PaddleOCR extracted clean table row", [20, 20, 800, 120])]],
+            )
 
         paddle = PaddleOCRProvider(transport=_paddle_transport)
         registry.register(paddle)
@@ -981,7 +987,7 @@ def test_finding_5_multimodal_binary_decoders_precheck_and_vision_spi(
 
         second_res = await registry.parse_page_with_fallback(sample_img, page_no=1, use_cache=True)
         assert second_res.cached is True
-        assert second_res.text == first_res.text
+        assert second_res.plain_text() == first_res.plain_text()
         assert paddle_calls == 1
 
         # State 3: OCR_PLUS_VLM + QwenVlmFallbackProvider N-gram 循环熔断（degraded=True, PrecPageAnchor）
@@ -991,11 +997,7 @@ def test_finding_5_multimodal_binary_decoders_precheck_and_vision_spi(
 
         def _qwen_transport(payload: dict[str, Any]) -> dict[str, Any]:
             qwen_payloads.append(payload)
-            return {
-                "text": runaway_text,
-                "confidence": 0.88,
-                "bbox_precision": BBoxPrecision.EXACT_ELEMENT.value,
-            }
+            return {"choices": [{"message": {"content": runaway_text}}]}
 
         qwen = QwenVlmFallbackProvider(transport=_qwen_transport)
         registry.register(qwen)
@@ -1004,30 +1006,37 @@ def test_finding_5_multimodal_binary_decoders_precheck_and_vision_spi(
         qwen_res = await qwen.parse_page(sample_img, page_no=2)
         assert qwen_payloads[0]["temperature"] == 0.0
         assert qwen_payloads[0]["repetition_penalty"] == 1.02
+        assert qwen_payloads[0]["messages"][0]["content"][0]["type"] == "image_url"
         assert qwen_res.degraded is True
         assert qwen_res.bbox_precision == BBoxPrecision.PAGE_ANCHOR
         assert qwen_res.bbox_precision.value == "PrecPageAnchor"
-        assert len(qwen_res.text) < len(runaway_text)
+        assert len(qwen_res.plain_text()) < len(runaway_text)
 
-        # State 4: FULL_TRIAD (PaddleOCR + MinerU + Qwen)
-        mineru = MinerUProvider(
-            transport=lambda _payload: {
-                "text": "MinerU complex layout parsed output",
-                "confidence": 0.96,
-                "bbox_precision": BBoxPrecision.REGION_BAND.value,
-            },
+        # State 4: FULL_TRIAD (PaddleOCR + MinerU mineru-vl-utils + Qwen)
+        mineru_client = FakeMineruClient(
+            lambda _call_idx, _img: [
+                {
+                    "type": "text",
+                    "bbox": [0.1, 0.2, 0.9, 0.4],
+                    "angle": 0,
+                    "content": "MinerU complex layout parsed output",
+                },
+            ],
         )
+        mineru = MinerUProvider(mineru_client=mineru_client)
         registry.register(mineru)
         assert registry.state == VisionRoutingState.FULL_TRIAD
 
         triad_res = await registry.parse_page_with_fallback(
-            b"\x89PNG\r\n\x1a\nLAYOUT_PAGE_BYTES",
+            valid_png,
             page_no=3,
             prefer_layout=True,
             use_cache=False,
         )
         assert triad_res.provider_kind == VisionProviderKind.MINERU
-        assert triad_res.text == "MinerU complex layout parsed output"
+        assert triad_res.plain_text() == "MinerU complex layout parsed output"
+        assert triad_res.blocks[0].bbox == [100, 200, 900, 400]
+        assert len(mineru_client.calls) == 1
 
     asyncio.run(_verify_vision_spi())
 

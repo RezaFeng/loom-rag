@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import html as html_lib
 import inspect
 import json
 import math
@@ -37,7 +38,6 @@ from app.documents.table_store import DEFAULT_MIN_STRUCTURED_TABLE_ROWS
 from app.documents.tagging import tag_document_with_llm_skeleton
 from app.documents.window_runner import (
     RunCancelledError,
-    VisionResolvedPage,
     WindowBudgetConfig,
 )
 from app.integrations.model_gateway import ModelGatewayClient
@@ -77,6 +77,7 @@ from app.services.publication.transitions import (
 from app.services.releases.service import ensure_default_binding
 from app.services.vocabulary.concepts import link_chunks_to_ontology
 from app.services.vocabulary.tags import upsert_canonical_tags
+from app.utils.html_table import table_grid_from_rows_and_meta
 
 MAX_WINDOW_PAGES_HARD_LIMIT = 32
 DEFAULT_LEASE_TTL_SECONDS = 60
@@ -93,6 +94,7 @@ _FORMAT_PIPELINE_MAP: dict[DocumentFormat, dict[str, Any]] = {
     DocumentFormat.JPEG: DEFAULT_IMAGE_INGEST_PIPELINE,
     DocumentFormat.TIFF: DEFAULT_IMAGE_INGEST_PIPELINE,
     DocumentFormat.GIF: DEFAULT_IMAGE_INGEST_PIPELINE,
+    DocumentFormat.WEBP: DEFAULT_IMAGE_INGEST_PIPELINE,
     DocumentFormat.DOCX: DEFAULT_OFFICE_INGEST_PIPELINE,
     DocumentFormat.DOC: DEFAULT_OFFICE_INGEST_PIPELINE,
     DocumentFormat.PPTX: DEFAULT_OFFICE_INGEST_PIPELINE,
@@ -342,25 +344,34 @@ def _resolve_ingest_pipeline_definition(
 
 
 def _collect_table_html_entries(dom: UnifiedDOM) -> dict[str, bytes]:
-    """遍历 UnifiedDOM 收集 Markdown/结构化表格并渲染为 DocPack 的 ``tables/*.html`` 条目。"""
+    """遍历 UnifiedDOM 收集结构化表格并通过 ``TableGrid.to_html()`` 无损渲染 ``tables/*.html``（保留 rowspan/colspan 与 HTML 转义）。"""
     entries: dict[str, bytes] = {}
     counter = 0
 
     def _walk(nodes: list[Any]) -> None:
         nonlocal counter
         for node in nodes:
-            if getattr(node, "kind", None) == "table" and getattr(node, "text", None):
-                counter += 1
-                rows_html: list[str] = []
-                for line in str(node.text).splitlines():
-                    stripped = line.strip()
-                    if not stripped or set(stripped.replace("|", "").replace("-", "").replace(":", "").strip()) == set():
-                        continue
-                    cells = [c.strip() for c in stripped.strip("|").split("|")]
-                    tag = "th" if not rows_html else "td"
-                    rows_html.append("<tr>" + "".join(f"<{tag}>{cell}</{tag}>" for cell in cells) + "</tr>")
-                html_doc = f"<table>\n{''.join(rows_html)}\n</table>\n"
-                entries[f"tables/table_{counter}.html"] = html_doc.encode("utf-8")
+            if getattr(node, "kind", None) == "table":
+                table_rows = getattr(node, "table_rows", None)
+                span_meta = getattr(node, "table_span_meta", None)
+                title = str(getattr(node, "title", "") or "").strip()
+                grid = table_grid_from_rows_and_meta(table_rows, span_meta, title=title) if table_rows else None
+                if grid is not None:
+                    counter += 1
+                    html_doc = grid.to_html() + "\n"
+                    entries[f"tables/table_{counter}.html"] = html_doc.encode("utf-8")
+                elif getattr(node, "text", None):
+                    counter += 1
+                    rows_html: list[str] = []
+                    for line in str(node.text).splitlines():
+                        stripped = line.strip()
+                        if not stripped or set(stripped.replace("|", "").replace("-", "").replace(":", "").strip()) == set():
+                            continue
+                        cells = [html_lib.escape(c.strip()) for c in stripped.strip("|").split("|")]
+                        tag = "th" if not rows_html else "td"
+                        rows_html.append("<tr>" + "".join(f"<{tag}>{cell}</{tag}>" for cell in cells) + "</tr>")
+                    html_doc = f"<table>\n{''.join(rows_html)}\n</table>\n"
+                    entries[f"tables/table_{counter}.html"] = html_doc.encode("utf-8")
             children = getattr(node, "children", None)
             if isinstance(children, list) and children:
                 _walk(children)
@@ -816,47 +827,6 @@ async def run_ingest_worker_job(
             if not ok:
                 raise WorkerFencedError(fenced_reason or "fenced_on_heartbeat")
 
-        async def _vision_resolver(
-            page_no: int,
-            page_bytes: bytes,
-            page_mime: str,
-            *,
-            prefer_layout: bool = False,
-            model_ver: str = "",
-        ) -> VisionResolvedPage | None:
-            if not active_vision.is_available():
-                return None
-            vision_result = await active_vision.parse_page_with_fallback(
-                page_bytes,
-                page_no=page_no,
-                mime_type=page_mime,
-                prefer_layout=prefer_layout,
-                model_ver=model_ver,
-            )
-            normalized_tables: list[list[list[str]]] = []
-            for raw_tbl in vision_result.tables:
-                if isinstance(raw_tbl, dict):
-                    grid: list[list[str]] = []
-                    headers = raw_tbl.get("headers")
-                    if isinstance(headers, list) and headers:
-                        grid.append([str(c) for c in headers])
-                    rows = raw_tbl.get("rows")
-                    if isinstance(rows, list):
-                        grid.extend([str(c) for c in r] for r in rows if isinstance(r, list))
-                    if grid:
-                        normalized_tables.append(grid)
-                elif isinstance(raw_tbl, list) and raw_tbl:
-                    normalized_tables.append([[str(c) for c in r] for r in raw_tbl if isinstance(r, list)])
-            return VisionResolvedPage(
-                page_no=vision_result.page_no,
-                text=vision_result.text,
-                tables=normalized_tables,
-                bbox_precision=vision_result.bbox_precision,
-                degraded=vision_result.degraded,
-                provider_kind=vision_result.provider_kind.value,
-                cached=vision_result.cached,
-            )
-
         await _invoke_hook(before_stage_hook, "parsing", hook_ctx)
         if not await _renew_once(stage="parsing", progress_pct=30):
             raise WorkerFencedError(fenced_reason or "fenced_before_parsing")
@@ -870,7 +840,7 @@ async def run_ingest_worker_job(
             build_uid=build_uid,
             vision_policy=vision_policy,
             caller_tags=caller_tags,
-            vision_resolver=_vision_resolver if active_vision.is_available() else None,
+            vision_resolver=None,
             vision_registry=active_vision,
             window_budget=effective_budget,
             on_window_checkpoint=_on_window_checkpoint,

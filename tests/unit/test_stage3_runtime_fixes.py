@@ -5,6 +5,8 @@
 """Stage 3 运行时、QoS、Outbox 局部重试死信、蓝绿零黑窗与发布事务原子性专项单元测试。"""
 
 import asyncio
+import base64
+import io
 from copy import deepcopy
 from datetime import timedelta
 from pathlib import Path
@@ -12,12 +14,12 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
+from PIL import Image
 from sqlalchemy import select, update
 
 from app.core.config import BaseConfig
 from app.core.custom_exception import CustomException
 from app.core.enums import (
-    BBoxPrecision,
     CircuitCompartment,
     CircuitState,
     DocumentIngestStatus,
@@ -39,6 +41,7 @@ from app.integrations.vision_spi import (
     MinerUProvider,
     PaddleOCRProvider,
     QwenVlmFallbackProvider,
+    VisionBlock,
     VisionPageResult,
     VisionProviderRegistry,
     build_vision_cache_key,
@@ -63,6 +66,7 @@ from app.services.releases import ensure_default_binding, publish_kb_release
 from app.tasks import celery_app as celery_module
 from app.tasks import ingest_tasks
 from app.utils.uuid_tools import deterministic_uuid5, generate_uuid7
+from tests.fakes import FakeMineruClient, paddle_block, paddle_layout_response
 from tests.ingest_support import ExistingIndexGateway, create_ingest_app, submit_with_test_worker
 
 
@@ -87,13 +91,11 @@ def test_vision_registry_qos_acquire_success_failure_release_and_lifespan_wiring
         observed_active_leases: list[int] = []
 
         def _ok_transport(_payload: dict[str, Any]) -> dict[str, Any]:
-            # 调用进行中应持有 VISION 租约，退出后必须释放
+            # 调用进行中应持有 PADDLEOCR 分舱租约，退出后必须释放
             observed_active_leases.append(governor.semaphore.snapshot()["active_leases"])
-            return {
-                "text": "Clean vision parsed content",
-                "confidence": 0.95,
-                "bbox_precision": BBoxPrecision.EXACT_ELEMENT.value,
-            }
+            return paddle_layout_response(
+                [[paddle_block("text", "Clean vision parsed content", [20, 20, 500, 100])]],
+            )
 
         registry = VisionProviderRegistry(
             providers=[PaddleOCRProvider(transport=_ok_transport)],
@@ -106,11 +108,11 @@ def test_vision_registry_qos_acquire_success_failure_release_and_lifespan_wiring
             priority=QoSPriority.P1_FASTTRACK,
             use_cache=False,
         )
-        assert res.text == "Clean vision parsed content"
+        assert res.plain_text() == "Clean vision parsed content"
         assert observed_active_leases == [1]
         assert governor.semaphore.snapshot()["active_leases"] == 0
         assert governor.aimd.base_rtt is not None
-        assert governor.circuit_breaker.get_state(CircuitCompartment.VISION) == CircuitState.CLOSED
+        assert governor.circuit_breaker.get_state(CircuitCompartment.VISION_PADDLEOCR) == CircuitState.CLOSED
 
         # 1. 首次 P2_BULK 命中 429：记录失败、触发离线冷却，且不泄漏租约
         throttle_calls = 0
@@ -158,7 +160,7 @@ def test_vision_registry_qos_acquire_success_failure_release_and_lifespan_wiring
         assert p1_fail_exc.value.custom_code == 50201
         assert throttle_calls == 2
         assert governor.semaphore.snapshot()["active_leases"] == 0
-        assert governor.circuit_breaker.get_state(CircuitCompartment.VISION) == CircuitState.OPEN
+        assert governor.circuit_breaker.get_state(CircuitCompartment.VISION_PADDLEOCR) == CircuitState.OPEN
 
         # 熔断打开后即使提供方恢复正常，QoS 也应直接拒绝（不再调用底层传输）
         called_while_open = 0
@@ -166,7 +168,7 @@ def test_vision_registry_qos_acquire_success_failure_release_and_lifespan_wiring
         def _never_called(_payload: dict[str, Any]) -> dict[str, Any]:
             nonlocal called_while_open
             called_while_open += 1
-            return {"text": "should not run", "confidence": 0.99}
+            return paddle_layout_response([[paddle_block("text", "should not run")]])
 
         blocked_registry = VisionProviderRegistry(
             providers=[PaddleOCRProvider(transport=_never_called)],
@@ -208,7 +210,9 @@ def test_vision_cache_key_isolation_prefer_layout_and_markdown_table_rendering(
 
     async def _run() -> None:
         storage = RustFSClient(enabled=False, local_dir=isolated_rustfs_local_dir)
-        same_raw_bytes = b"\x89PNG\r\n\x1a\nMULTIPAGE_SHARED_RAW_BYTES"
+        png_buf = io.BytesIO()
+        Image.new("RGB", (64, 48), (245, 245, 245)).save(png_buf, format="PNG")
+        same_raw_bytes = png_buf.getvalue()
         digest = compute_image_sha256(same_raw_bytes)
 
         # 缓存键包含 provider_kind / model_ver / sha256 / page_no，且彼此严格隔离
@@ -225,25 +229,30 @@ def test_vision_cache_key_isolation_prefer_layout_and_markdown_table_rendering(
 
         def _paddle_transport(payload: dict[str, Any]) -> dict[str, Any]:
             calls.append(payload)
-            return {
-                "text": f"paddle-p{payload['page_no']}-ver={payload.get('model_ver', '')}",
-                "confidence": 0.92,
-                "bbox_precision": BBoxPrecision.EXACT_ELEMENT.value,
-            }
+            call_idx = len(calls)
+            return paddle_layout_response(
+                [[paddle_block("text", f"paddle-call{call_idx}", [30, 30, 600, 150])]],
+            )
 
-        def _mineru_transport(payload: dict[str, Any]) -> dict[str, Any]:
-            calls.append(payload)
-            return {
-                "text": f"mineru-layout={payload['prefer_layout']}-p{payload['page_no']}",
-                "confidence": 0.96,
-                "bbox_precision": BBoxPrecision.REGION_BAND.value,
-            }
+        mineru_client = FakeMineruClient(
+            lambda call_idx, _img: [
+                {
+                    "type": "text",
+                    "bbox": [0.1, 0.1, 0.9, 0.2],
+                    "angle": 0,
+                    "content": f"mineru-layout=True-call{call_idx}",
+                },
+            ],
+        )
+
+        def _vlm_transport(_payload: dict[str, Any]) -> dict[str, Any]:
+            return {"choices": [{"message": {"content": "fallback"}}]}
 
         registry = VisionProviderRegistry(
             providers=[
                 PaddleOCRProvider(transport=_paddle_transport, model_ver="ocr-v1"),
-                MinerUProvider(transport=_mineru_transport, model_ver="mineru-v2"),
-                QwenVlmFallbackProvider(transport=lambda _p: {"text": "fallback", "confidence": 0.8}),
+                MinerUProvider(mineru_client=mineru_client, model_ver="mineru-v2"),
+                QwenVlmFallbackProvider(transport=_vlm_transport),
             ],
             storage=storage,
         )
@@ -253,21 +262,23 @@ def test_vision_cache_key_isolation_prefer_layout_and_markdown_table_rendering(
         r_p2 = await registry.recognize_page(same_raw_bytes, page_no=2, use_cache=True)
         assert r_p1.cached is False
         assert r_p2.cached is False
-        assert r_p1.text != r_p2.text
-        assert calls[0]["image_sha256"] == digest
-        assert calls[1]["image_sha256"] == digest
+        assert r_p1.plain_text() != r_p2.plain_text()
+        assert base64.b64decode(calls[0]["file"]) == same_raw_bytes
+        assert base64.b64decode(calls[1]["file"]) == same_raw_bytes
+        assert calls[0]["fileType"] == 1
+        assert calls[0]["visualize"] is False
 
         # 再次读取 page_no=1 命中缓存，且指定不同 model_ver 时必须未命中并重新解析
         r_p1_hit = await registry.recognize_page(same_raw_bytes, page_no=1, use_cache=True)
         assert r_p1_hit.cached is True
-        assert r_p1_hit.text == r_p1.text
+        assert r_p1_hit.plain_text() == r_p1.plain_text()
         assert len(calls) == 2
 
         r_p1_new_ver = await registry.recognize_page(same_raw_bytes, page_no=1, model_ver="ocr-v2", use_cache=True)
         assert r_p1_new_ver.cached is False
         assert len(calls) == 3
 
-        # prefer_layout=True 路由至 MinerU 并透传 prefer_layout=True 至请求载荷
+        # prefer_layout=True 路由至 MinerU（mineru-vl-utils）并返回真实块级 bbox
         layout_res = await registry.recognize_page(
             same_raw_bytes,
             page_no=1,
@@ -275,8 +286,9 @@ def test_vision_cache_key_isolation_prefer_layout_and_markdown_table_rendering(
             use_cache=False,
         )
         assert layout_res.provider_kind == VisionProviderKind.MINERU
-        assert layout_res.text == "mineru-layout=True-p1"
-        assert calls[-1]["prefer_layout"] is True
+        assert "mineru-layout=True" in layout_res.plain_text()
+        assert layout_res.blocks[0].bbox == [100, 100, 900, 200]
+        assert len(mineru_client.calls) == 1
 
     asyncio.run(_run())
 
@@ -297,8 +309,20 @@ def test_vision_cache_key_isolation_prefer_layout_and_markdown_table_rendering(
 
     page_res = VisionPageResult(
         page_no=1,
-        text="性能指标摘要",
-        tables=[table_dict],
+        blocks=[
+            VisionBlock(kind="paragraph", text="性能指标摘要", bbox=[20, 20, 800, 80]),
+            VisionBlock(
+                kind="table",
+                title="表 3-1 参数对照表",
+                table_rows=[
+                    ["指标名称", "取值范围 | 单位"],
+                    ["吞吐量", "100 | 200 req/s"],
+                    ["延迟", "P99 <= 50ms"],
+                ],
+                text=render_vision_table_markdown(table_dict),
+                bbox=[20, 100, 900, 400],
+            ),
+        ],
         provider_kind=VisionProviderKind.MINERU,
     )
     rendered_md = page_res.to_markdown()

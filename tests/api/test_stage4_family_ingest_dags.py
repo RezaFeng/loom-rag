@@ -15,8 +15,9 @@ from typing import Any
 from fastapi.testclient import TestClient
 
 from app.core.config import BaseConfig
-from app.core.enums import BBoxPrecision, ContentLayer, DocumentIngestStatus, IngestRunStatus
+from app.core.enums import ContentLayer, DocumentIngestStatus, IngestRunStatus
 from app.integrations.vision_spi import PaddleOCRProvider
+from tests.fakes import decode_paddle_payload_page_count, paddle_block, paddle_layout_response
 from tests.ingest_support import create_ingest_app
 
 _MINIMAL_PNG_HEADER = (
@@ -438,12 +439,20 @@ def test_e2e_pdf_ofd_family_dag_furniture_demotion_vision_and_retrieve(isolated_
 
     def _mock_paddle(payload: dict[str, Any]) -> dict[str, Any]:
         ocr_calls.append(payload)
-        return {
-            "text": "# 第4章 扫描附录审查\n现场扫描件确认零信任隔离网关通过年度渗透测试，编号 OCR-PDF-SCAN-9921。",
-            "tables": [],
-            "bbox_precision": BBoxPrecision.EXACT_ELEMENT.value,
-            "confidence": 0.97,
-        }
+        page_count = decode_paddle_payload_page_count(payload)
+        return paddle_layout_response(
+            [
+                [
+                    paddle_block("doc_title", "第4章 扫描附录审查", [40, 40, 900, 120]),
+                    paddle_block(
+                        "text",
+                        "现场扫描件确认零信任隔离网关通过年度渗透测试，编号 OCR-PDF-SCAN-9921。",
+                        [40, 140, 900, 260],
+                    ),
+                ]
+                for _ in range(page_count)
+            ],
+        )
 
     with TestClient(app) as client:
         app.state.vision_registry.register(PaddleOCRProvider(transport=_mock_paddle))
@@ -574,14 +583,21 @@ def test_e2e_image_family_octet_stream_auto_routing_png_and_multipage_tiff(isola
 
     def _mock_paddle(payload: dict[str, Any]) -> dict[str, Any]:
         vision_requests.append(payload)
-        page_no = int(payload["page_no"])
         call_idx = len(vision_requests)
-        return {
-            "text": f"# 图像扫描第{page_no}页\n位图视觉识别条款 IMG-OCR-CALL{call_idx}-P{page_no}：数据中心须配置双路独立冷源与自动告警。",
-            "tables": [],
-            "bbox_precision": BBoxPrecision.EXACT_ELEMENT.value,
-            "confidence": 0.95,
-        }
+        # 第 1 次为独立 PNG（page 1）；第 2/3 次为 2 页 TIFF 的第 1/2 页（同字节不同 page_no 不得命中同一缓存）
+        page_no = 1 if call_idx <= 2 else 2
+        return paddle_layout_response(
+            [
+                [
+                    paddle_block("doc_title", f"图像扫描第{page_no}页", [40, 40, 900, 120]),
+                    paddle_block(
+                        "text",
+                        f"位图视觉识别条款 IMG-OCR-CALL{call_idx}-P{page_no}：数据中心须配置双路独立冷源与自动告警。",
+                        [40, 140, 900, 280],
+                    ),
+                ],
+            ],
+        )
 
     with TestClient(app) as client:
         app.state.vision_registry.register(PaddleOCRProvider(transport=_mock_paddle))
@@ -666,12 +682,18 @@ def test_e2e_office_doc_family_docx_shell_scan_and_ppt_notes(isolated_db: Path) 
 
     def _mock_paddle(payload: dict[str, Any]) -> dict[str, Any]:
         ocr_calls.append(payload)
-        return {
-            "text": "# 壳套图合同正文\n所有外部供应商接口必须启用 HMAC 签名校验 DOCX-SHELL-OCR-5566。",
-            "tables": [],
-            "bbox_precision": BBoxPrecision.EXACT_ELEMENT.value,
-            "confidence": 0.94,
-        }
+        return paddle_layout_response(
+            [
+                [
+                    paddle_block("doc_title", "壳套图合同正文", [40, 40, 900, 120]),
+                    paddle_block(
+                        "text",
+                        "所有外部供应商接口必须启用 HMAC 签名校验 DOCX-SHELL-OCR-5566。",
+                        [40, 140, 900, 280],
+                    ),
+                ],
+            ],
+        )
 
     with TestClient(app) as client:
         app.state.vision_registry.register(PaddleOCRProvider(transport=_mock_paddle))
