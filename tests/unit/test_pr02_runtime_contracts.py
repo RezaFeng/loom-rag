@@ -1132,17 +1132,21 @@ def test_p1_04_slow_sync_broker_publish_does_not_block_event_loop(
     )
 
     async def _run_concurrent_http() -> tuple[str, httpx.Response, float]:
-        """在同一 asyncio 事件循环内并发触发慢派发 dispatch_ingest_task 与轻量 GET /v1/health/live。"""
+        """在同一 asyncio 事件循环内并发触发慢派发 dispatch_ingest_message 与轻量 GET /v1/health/live。"""
         async with lifespan.lifespan(app):
             transport = httpx.ASGITransport(app=app)
             async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
 
                 async def _dispatch_job() -> str:
-                    return await ingest_tasks.dispatch_ingest_task(
-                        tenant_id="default-tenant",
-                        kb_id="kb-p104",
-                        doc_uid="doc-p104",
-                        run_uid="run-p104",
+                    return await ingest_tasks.dispatch_ingest_message(
+                        ingest_tasks.IngestDispatchMessage(
+                            tenant_id="default-tenant",
+                            kb_id="kb-p104",
+                            doc_uid="doc-p104",
+                            run_uid="run-p104",
+                            doc_version=1,
+                            generation=1,
+                        ),
                     )
 
                 async def _probe_live() -> tuple[httpx.Response, float]:

@@ -13,7 +13,7 @@ import os
 import subprocess
 import sys
 from collections.abc import Generator
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -330,11 +330,13 @@ def test_pr06_ac01_dispatcher_crash_broker_outage_and_lost_message_reconcile(
         t_stale = t0 + timedelta(seconds=120)
         rec_res = await reconcile_ingest_runs(
             session_factory,
-            dispatch_fn=_reconcile_dispatch,
             stale_queued_seconds=60,
             clock=lambda: t_stale,
         )
         assert doc_uid in rec_res["requeued_doc_uids"]
+        assert redispatched == []
+        dispatch = await dispatch_pending_ingest_outbox(session_factory, dispatch_fn=_reconcile_dispatch, clock=lambda: t_stale)
+        assert dispatch["dispatched"] == 1
         assert any(m.run_uid == run_uid and m.queue == QUEUE_P2_BULK for m in redispatched)
 
         # 4. PR06-SPEC-02: 模拟派发进程在认领 DISPATCH_INGEST 进入 IN_FLIGHT 后立即崩溃退出
@@ -582,12 +584,8 @@ def test_pr06_ac04_worker_kill_reclaim_epoch_fencing_and_active_isolation(
             assert c1.data.run_epoch == 1
 
         # 租约有效期内（t0 + 15s）对账：绝不误抢
-        async def _noop_dispatch(msg: IngestDispatchMessage) -> str:
-            return f"task-{msg.run_uid}"
-
         early_rec = await reconcile_ingest_runs(
             session_factory,
-            dispatch_fn=_noop_dispatch,
             clock=lambda: t0 + timedelta(seconds=15),
         )
         assert run_uid not in early_rec["reclaimed_run_uids"]
@@ -596,7 +594,6 @@ def test_pr06_ac04_worker_kill_reclaim_epoch_fencing_and_active_isolation(
         t_expired = t0 + timedelta(seconds=35)
         late_rec = await reconcile_ingest_runs(
             session_factory,
-            dispatch_fn=_noop_dispatch,
             retry_delay_seconds=0,
             clock=lambda: t_expired,
         )
@@ -1283,3 +1280,49 @@ def test_pr06_spec01_active_pointer_precedence_over_stale_legacy_doc_build_uid(
         asyncio.run(_run())
     finally:
         asyncio.run(engine.dispose())
+
+
+def test_pr17_ac02_expired_dispatch_claim_cannot_settle(pr06_infra: tuple[BaseConfig, RustFSClient]) -> None:
+    """在真实 PG 的独立会话验证两种迟到回执均更新零行。"""
+    from app.services.publication.mutations import settle_ingest_dispatch_claim
+
+    settings, _ = pr06_infra
+
+    async def check() -> None:
+        engine, factory = _make_pg_session_factory(settings.POSTGRESQL_DATABASE)
+        now = datetime.now(UTC)
+        try:
+            async with factory.begin() as db:
+                event = KbOutboxEvent(
+                    tenant_id="tenant-pr17",
+                    kb_id="kb-pr17",
+                    doc_uid="pr17-ac02",
+                    dedup_key="pr17-ac02",
+                    event_type=OutboxEventType.DISPATCH_INGEST.value,
+                    payload_json={"run_uid": "pr17-ac02"},
+                )
+                db.add(event)
+                await db.flush()
+                event_id = event.id
+            async with factory() as a, factory() as b:
+                clock_a = lambda: now  # noqa: E731
+                clock_b = lambda: now + timedelta(seconds=2)  # noqa: E731
+                claims_a = await claim_pending_dispatch_ingest_outbox_batch(a, batch_size=100, lease_seconds=1, clock=clock_a)
+                claim_a = next(claim for claim in claims_a if claim.event_id == event_id)
+                claims_b = await claim_pending_dispatch_ingest_outbox_batch(b, batch_size=100, lease_seconds=30, clock=clock_b)
+                claim_b = next(claim for claim in claims_b if claim.event_id == event_id)
+                assert claim_a.dispatch_token != claim_b.dispatch_token
+                assert not await settle_ingest_dispatch_claim(a, event=claim_a, clock=clock_b)
+                assert not await settle_ingest_dispatch_claim(a, event=claim_a, error_message="late failure", clock=clock_b)
+                row = await b.get(KbOutboxEvent, event_id)
+                assert row is not None
+                assert row.dispatch_token == claim_b.dispatch_token
+                assert row.locked_until is not None
+                assert row.retry_count == 0
+                assert row.next_retry_at is None
+                assert await settle_ingest_dispatch_claim(b, event=claim_b, clock=clock_b)
+                assert not await settle_ingest_dispatch_claim(b, event=claim_b, clock=clock_b)
+        finally:
+            await engine.dispose()
+
+    asyncio.run(check())

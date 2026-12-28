@@ -28,10 +28,9 @@ from app.core.enums import IngestRunStatus
 from app.db import session as db_session
 from app.integrations.storage import RustFSClient
 from app.main import create_app
-from app.models.document import KbDocument, KbDocVersion, KbIngestRun, KbIngestSubmission
+from app.models.document import KbDocument, KbIngestRun
 from app.models.outbox import KbOutboxEvent
 from app.services.document_service import submit_document
-from app.services.ingestion.upload_streaming import raw_write_lease_registry
 from app.services.ingestion.worker_runner import run_ingest_worker_job
 
 pytestmark = pytest.mark.skipif(
@@ -650,108 +649,47 @@ def test_pr05_ac05_ac06_ac07_ac09_zero_wait_idempotency_cancel_and_broker_down(
 
 def test_pr05_ac08_raw_object_rollback_with_concurrent_write_lease_protection(
     pr05_pg_and_rustfs: tuple[BaseConfig, RustFSClient, Path],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """PR05-AC08: PG 提交失败时仅回收无引用且无其他写租约的原件；并发同原件请求持有写租约时绝不误删。"""
-    base_settings, storage, _ = pr05_pg_and_rustfs
-    kb_id = "kb-pr05-ac08"
+    """受理失败依旧保留原件，恢复后跨租户引用阻止清理。"""
+    from datetime import timedelta
 
-    async def _run() -> None:
-        # 场景 A: 单独请求 PG commit 失败 -> 无引用原件必须从真实 RustFS 回收，且 PG 无残留记录
-        solo_bytes = f"# PR05 AC08 Solo Rollback {time.time_ns()}".encode()
-        solo_sha = hashlib.sha256(solo_bytes).hexdigest()
-        solo_key = RustFSClient.build_raw_key(solo_sha)
+    from app.services import document_service
+    from app.services.documents import raw_objects
 
+    settings, storage, _ = pr05_pg_and_rustfs
+    body = f"# Shared raw {time.time_ns()}".encode()
+    key = RustFSClient.build_raw_key(hashlib.sha256(body).hexdigest())
+
+    async def fail_accept(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("simulated acceptance failure")
+
+    async def submit(tenant_id: str) -> dict[str, Any]:
         async with db_session.AsyncSessionLocal() as db:
-
-            async def _fail_commit() -> None:
-                raise RuntimeError("simulated PG commit failure (solo)")
-
-            db.commit = _fail_commit  # type: ignore[method-assign]
-            with pytest.raises(RuntimeError, match="simulated PG commit failure"):
-                await submit_document(
-                    db,
-                    tenant_id="tenant-pr05",
-                    kb_id=kb_id,
-                    title="solo-fail.md",
-                    raw_bytes=solo_bytes,
-                    mime_type="text/markdown",
-                    wait_timeout_ms=0,
-                    settings=base_settings,
-                    storage_client=storage,
-                )
-
-        assert not await storage.exists(storage.bucket_raw, solo_key)
-        runs_solo, _ = await _count_runs_and_outbox("tenant-pr05", kb_id)
-        assert runs_solo == 0
-
-        # 场景 B: 并发请求 B 持有相同原件键的写租约，此时请求 A PG commit 失败 -> 绝不能删除该共享原件！
-        shared_bytes = f"# PR05 AC08 Concurrent Shared Raw {time.time_ns()}".encode()
-        shared_sha = hashlib.sha256(shared_bytes).hexdigest()
-        shared_key = RustFSClient.build_raw_key(shared_sha)
-
-        peer_lease = raw_write_lease_registry.acquire(shared_key, ttl_seconds=60.0)
-        try:
-            async with db_session.AsyncSessionLocal() as db:
-
-                async def _fail_commit_shared() -> None:
-                    raise RuntimeError("simulated PG commit failure (shared)")
-
-                db.commit = _fail_commit_shared  # type: ignore[method-assign]
-                with pytest.raises(RuntimeError, match="simulated PG commit failure"):
-                    await submit_document(
-                        db,
-                        tenant_id="tenant-pr05",
-                        kb_id=kb_id,
-                        title="shared-fail.md",
-                        raw_bytes=shared_bytes,
-                        mime_type="text/markdown",
-                        wait_timeout_ms=0,
-                        settings=base_settings,
-                        storage_client=storage,
-                    )
-
-            # 请求 A 回滚后，因为请求 B 仍持有宽限期写租约，RustFS 共享原件必须完好保留！
-            assert await storage.exists(storage.bucket_raw, shared_key)
-        finally:
-            raw_write_lease_registry.release(peer_lease)
-
-        # 请求 B 随后成功提交，PG 中产生 1 条源版本与 1 条任务，且原件仍在 RustFS
-        async with db_session.AsyncSessionLocal() as db:
-            res_b = await submit_document(
+            return await submit_document(
                 db,
-                tenant_id="tenant-pr05",
-                kb_id=kb_id,
-                title="shared-winner.md",
-                raw_bytes=shared_bytes,
+                tenant_id=tenant_id,
+                kb_id="kb-pr05-ac08",
+                title="raw.md",
+                raw_bytes=body,
                 mime_type="text/markdown",
-                submission_key="pr05-ac08-winner",
                 wait_timeout_ms=0,
-                settings=base_settings,
+                settings=settings,
                 storage_client=storage,
             )
-            assert res_b["http_status"] == 202
 
-        assert await storage.exists(storage.bucket_raw, shared_key)
+    async def check() -> None:
+        later = raw_objects.default_clock()
+        monkeypatch.setattr(raw_objects, "default_clock", lambda: later)
+        with monkeypatch.context() as fault:
+            fault.setattr(document_service, "accept_submission", fail_accept)
+            with pytest.raises(RuntimeError, match="simulated acceptance failure"):
+                await submit("tenant-pr05-failed")
+        assert await storage.get_object(storage.bucket_raw, key) == body
+        later += timedelta(seconds=settings.KB_RAW_OBJECT_LEASE_GRACE_SECONDS + 1)
+        assert (await submit("tenant-pr05-winner"))["http_status"] == 202
         async with db_session.AsyncSessionLocal() as db:
-            ver_cnt = int(
-                (
-                    await db.execute(
-                        select(func.count()).select_from(KbDocVersion).where(KbDocVersion.raw_object_key == shared_key),
-                    )
-                ).scalar_one(),
-            )
-            sub_cnt = int(
-                (
-                    await db.execute(
-                        select(func.count())
-                        .select_from(KbIngestSubmission)
-                        .where(
-                            KbIngestSubmission.submission_key == "pr05-ac08-winner",
-                        ),
-                    )
-                ).scalar_one(),
-            )
-            assert ver_cnt == 1
-            assert sub_cnt == 1
+            assert await raw_objects.reclaim_raw_object(db, storage, key, observed_key=key) is None
+        assert await storage.get_object(storage.bucket_raw, key) == body
 
-    asyncio.run(_run())
+    asyncio.run(check())

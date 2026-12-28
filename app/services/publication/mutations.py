@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, cast
 
-from sqlalchemy import delete, or_, select, update
+from sqlalchemy import case, delete, func, or_, select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -256,6 +256,7 @@ async def enqueue_outbox_event_in_tx(
         target_mask=target_mask,
         done_mask=0,
         target_status=OutboxTargetStatus.PENDING.value,
+        dispatch_run_uid=payload_json.get("run_uid") if event_type_value == OutboxEventType.DISPATCH_INGEST.value else None,
         locked_until=None,
         next_retry_at=None,
         retry_count=0,
@@ -355,7 +356,7 @@ async def advance_outbox_target_delivery(
     now_ts = int(now.timestamp())
     is_pg = await _is_postgresql(db)
 
-    stmt = select(KbOutboxEvent).where(KbOutboxEvent.id == event_id)
+    stmt = select(KbOutboxEvent).where(KbOutboxEvent.id == event_id, KbOutboxEvent.event_type != OutboxEventType.DISPATCH_INGEST.value)
     if is_pg:
         stmt = stmt.with_for_update()
     event = (await db.execute(stmt)).scalar_one_or_none()
@@ -431,7 +432,9 @@ async def advance_outbox_target_delivery(
     await db.flush()
     if auto_commit:
         await db.commit()
-    updated = (await db.execute(select(KbOutboxEvent).where(KbOutboxEvent.id == event_id))).scalar_one()
+    updated = (
+        await db.execute(select(KbOutboxEvent).where(KbOutboxEvent.id == event_id, KbOutboxEvent.event_type != OutboxEventType.DISPATCH_INGEST.value))
+    ).scalar_one()
     return TransitionResult(
         applied=True,
         reason="outbox_advanced",
@@ -576,6 +579,7 @@ class ClaimedDispatchEvent:
     """已认领短租约的 DISPATCH_INGEST 发件箱轻量 DTO（严禁跨事务传递 ORM 对象）。"""
 
     event_id: int
+    dispatch_token: str
     tenant_id: str
     kb_id: str
     doc_uid: str
@@ -627,7 +631,7 @@ async def claim_pending_dispatch_ingest_outbox_batch(
                 KbOutboxEvent.next_retry_at <= now,
             ),
         )
-        .order_by(KbOutboxEvent.id.asc())
+        .order_by(case((KbOutboxEvent.payload_json["action"].as_string() == "redrive_ingest_run", 1), else_=0), KbOutboxEvent.id)
         .limit(batch_size)
     )
     if await _is_postgresql(db):
@@ -638,11 +642,14 @@ async def claim_pending_dispatch_ingest_outbox_batch(
     for row in rows:
         row.target_status = OutboxTargetStatus.IN_FLIGHT.value
         row.locked_until = lease_deadline
+        token = generate_uuid7()
+        row.dispatch_token = token
         row.update_time = now
         row.update_timestamp = now_ts
         claimed.append(
             ClaimedDispatchEvent(
                 event_id=int(row.id),
+                dispatch_token=token,
                 tenant_id=str(row.tenant_id),
                 kb_id=str(row.kb_id),
                 doc_uid=str(row.doc_uid),
@@ -657,72 +664,52 @@ async def claim_pending_dispatch_ingest_outbox_batch(
     return claimed
 
 
-async def mark_dispatch_ingest_outbox_delivered(
+async def settle_ingest_dispatch_claim(
     db: AsyncSession,
     *,
-    event_id: int,
-    trace_id: str | None = None,
-    clock: Clock = default_clock,
-    auto_commit: bool = True,
-) -> TransitionResult[KbOutboxEvent]:
-    """将已成功投递到 Celery Broker 的 DISPATCH_INGEST 发件箱事件标记为 DELIVERED。"""
-    return await advance_outbox_target_delivery(
-        db,
-        event_id=event_id,
-        target_status=OutboxTargetStatus.DELIVERED,
-        trace_id=trace_id,
-        clock=clock,
-        auto_commit=auto_commit,
-    )
-
-
-async def mark_dispatch_ingest_outbox_failed(
-    db: AsyncSession,
-    *,
-    event_id: int,
-    error_message: str,
+    event: ClaimedDispatchEvent,
+    error_message: str | None = None,
     retry_delay_seconds: int = 5,
     max_retries: int = 5,
-    trace_id: str | None = None,
     clock: Clock = default_clock,
-    auto_commit: bool = True,
-) -> TransitionResult[KbOutboxEvent]:
-    """将投递 Broker 失败的 DISPATCH_INGEST 发件箱事件转入 RETRY_WAIT 或超过上限转 DEAD。"""
+) -> bool:
+    """仅当前、未过期的派发凭证能提交成功或失败回执。"""
     now = normalize_clock_time(clock())
-    existing = (await db.execute(select(KbOutboxEvent).where(KbOutboxEvent.id == event_id))).scalar_one_or_none()
-    if existing is None:
-        return TransitionResult(
-            applied=False,
-            conflict_kind=TransitionConflictKind.STATE_CONFLICT,
-            reason="outbox_event_not_found",
-            error_code="OUTBOX_NOT_FOUND",
-            stage="dispatch_ingest_outbox",
-            retryable=False,
-            trace_id=trace_id,
-        )
+    valid_at = func.clock_timestamp() if clock is default_clock and await _is_postgresql(db) else now
+    failures = event.retry_count + int(error_message is not None)
+    if error_message is None:
+        target = OutboxTargetStatus.DELIVERED
+    elif failures >= max_retries:
+        target = OutboxTargetStatus.DEAD
+    else:
+        target = OutboxTargetStatus.RETRY_WAIT
 
-    next_retry_count = int(existing.retry_count or 0) + 1
-    if next_retry_count >= max(1, int(max_retries)):
-        return await advance_outbox_target_delivery(
-            db,
-            event_id=event_id,
-            target_status=OutboxTargetStatus.DEAD,
-            last_error=error_message[:1000],
-            trace_id=trace_id,
-            clock=clock,
-            auto_commit=auto_commit,
-        )
-
-    return await advance_outbox_target_delivery(
-        db,
-        event_id=event_id,
-        target_status=OutboxTargetStatus.RETRY_WAIT,
-        next_retry_at=now + timedelta(seconds=max(1, int(retry_delay_seconds))),
-        last_error=error_message[:1000],
-        trace_id=trace_id,
-        clock=clock,
-        auto_commit=auto_commit,
+    result = cast(
+        CursorResult[Any],
+        await db.execute(
+            update(KbOutboxEvent)
+            .where(
+                KbOutboxEvent.id == event.event_id,
+                KbOutboxEvent.event_type == OutboxEventType.DISPATCH_INGEST.value,
+                KbOutboxEvent.target_status == OutboxTargetStatus.IN_FLIGHT.value,
+                KbOutboxEvent.dispatch_token == event.dispatch_token,
+                KbOutboxEvent.locked_until > valid_at,
+            )
+            .values(
+                target_status=target.value,
+                done_mask=KbOutboxEvent.target_mask if target is OutboxTargetStatus.DELIVERED else KbOutboxEvent.done_mask,
+                retry_count=failures,
+                next_retry_at=now + timedelta(seconds=max(1, retry_delay_seconds)) if target is OutboxTargetStatus.RETRY_WAIT else None,
+                locked_until=None,
+                last_error=error_message[:1000] if error_message is not None else KbOutboxEvent.last_error,
+                update_time=now,
+                update_timestamp=int(now.timestamp()),
+            )
+            .execution_options(synchronize_session=False),
+        ),
     )
+    await db.commit()
+    return result.rowcount == 1
 
 
 async def stage_build_artifacts_in_tx(
@@ -1245,12 +1232,11 @@ __all__ = [
     "discard_unreleased_build",
     "enqueue_outbox_event_in_tx",
     "mark_build_indexing",
-    "mark_dispatch_ingest_outbox_delivered",
-    "mark_dispatch_ingest_outbox_failed",
     "persist_backfill_artifacts_in_tx",
     "register_backfill_published_build_in_tx",
     "reopen_dead_outbox_target_in_tx",
     "revoke_active_pointers_for_document",
+    "settle_ingest_dispatch_claim",
     "stage_build_artifacts_in_tx",
     "update_build_metadata_in_tx",
     "upsert_active_pointer_for_generation_in_tx",

@@ -42,6 +42,7 @@ async def run_dispatcher_cycle(
     if run_reconcile:
         reconcile_summary = await reconcile_stale_documents_async(
             stale_timeout_seconds=stale_timeout_seconds,
+            batch_size=batch_size,
         )
     if run_ingest_dispatch:
         ingest_dispatch_summary = await dispatch_ingest_outbox_async(

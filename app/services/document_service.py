@@ -37,7 +37,6 @@ from app.models.document import (
     KbDocBuild,
     KbDocTree,
     KbDocument,
-    KbDocVersion,
     KbIngestRun,
     KbIngestSubmission,
 )
@@ -45,13 +44,20 @@ from app.models.lineage import KbDocReference
 from app.models.outbox import KbOutboxEvent
 from app.models.release import KbBinding
 from app.models.taxonomy import KbTableMeta
+from app.services.documents.raw_objects import (
+    abandon_raw_write,
+    commit_raw_reference_in_tx,
+    due_raw_reclaims,
+    raw_reclaim_available,
+    reclaim_raw_object,
+    register_raw_write,
+)
 from app.services.documents.transitions import delete_or_abolish_document
 from app.services.ingestion.transitions import (
     accept_submission,
     cancel_or_supersede_run,
     derive_document_ingest_status,
 )
-from app.services.ingestion.upload_streaming import raw_write_lease_registry
 from app.services.publication.delivery import dispatch_single_outbox_event
 from app.services.publication.tables import delete_structured_tables_for_document
 from app.services.releases import ensure_default_binding
@@ -198,106 +204,6 @@ def _is_ingest_run_retryable(
     if doc_ingest_status == DocumentIngestStatus.POISONED.value:
         return False
     return run_status in {IngestRunStatus.FAILED.value, IngestRunStatus.CANCELLED.value} or doc_ingest_status == DocumentIngestStatus.FAILED.value
-
-
-async def _is_storage_object_referenced(
-    db: AsyncSession,
-    *,
-    storage: RustFSClient,
-    bucket: str,
-    object_key: str,
-    exclude_lease_token_id: str | None = None,
-) -> bool:
-    """检查指定对象存储键是否仍被数据库中的有效文档、源版本、构建、表格记录或在途写租约引用。"""
-    if not object_key:
-        return False
-    if bucket == storage.bucket_raw:
-        if await raw_write_lease_registry.has_other_active_lease_distributed(object_key, exclude_token_id=exclude_lease_token_id):
-            return True
-        doc_hit = (
-            await db.execute(
-                select(KbDocument.id)
-                .where(
-                    KbDocument.raw_object_key == object_key,
-                    KbDocument.lifecycle_status != DocumentLifecycleStatus.DELETED.value,
-                )
-                .limit(1),
-            )
-        ).scalar_one_or_none()
-        if doc_hit is not None:
-            return True
-        version_hit = (
-            await db.execute(
-                select(KbDocVersion.id).where(KbDocVersion.raw_object_key == object_key).limit(1),
-            )
-        ).scalar_one_or_none()
-        if version_hit is not None:
-            return True
-        build_hit = (
-            await db.execute(
-                select(KbDocBuild.id).where(KbDocBuild.raw_object_key == object_key).limit(1),
-            )
-        ).scalar_one_or_none()
-        return build_hit is not None
-
-    if bucket == storage.bucket_docpack:
-        doc_hit = (
-            await db.execute(
-                select(KbDocument.id)
-                .where(
-                    KbDocument.docpack_object_key == object_key,
-                    KbDocument.lifecycle_status != DocumentLifecycleStatus.DELETED.value,
-                )
-                .limit(1),
-            )
-        ).scalar_one_or_none()
-        if doc_hit is not None:
-            return True
-        build_hit = (
-            await db.execute(
-                select(KbDocBuild.id).where(KbDocBuild.docpack_object_key == object_key).limit(1),
-            )
-        ).scalar_one_or_none()
-        return build_hit is not None
-
-    if bucket == storage.bucket_parquet:
-        table_hit = (
-            await db.execute(
-                select(KbTableMeta.id).where(KbTableMeta.parquet_object_key == object_key).limit(1),
-            )
-        ).scalar_one_or_none()
-        return table_hit is not None
-
-    return False
-
-
-async def _delete_storage_object_if_unreferenced(
-    db: AsyncSession,
-    *,
-    storage: RustFSClient,
-    bucket: str,
-    object_key: str | None,
-    exclude_lease_token_id: str | None = None,
-) -> bool:
-    """在确认数据库与在途写租约均无任何引用后补偿删除对象存储文件，绝不掩盖调用方原始异常。"""
-    if not object_key:
-        return False
-    try:
-        referenced = await _is_storage_object_referenced(
-            db,
-            storage=storage,
-            bucket=bucket,
-            object_key=object_key,
-            exclude_lease_token_id=exclude_lease_token_id,
-        )
-        if db.in_transaction():
-            await db.rollback()
-        if referenced:
-            return False
-        return bool(await storage.delete_object(bucket, object_key))
-    except Exception:  # noqa: BLE001
-        logger.warning(f"对象存储补偿删除失败（交由后续孤儿回收兜底）: bucket={bucket}, key={object_key}")
-        return False
 
 
 def _build_submission_request_digest(
@@ -800,36 +706,26 @@ async def submit_document(
     if db.in_transaction():
         await db.rollback()
 
-    raw_object_key = RustFSClient.build_raw_key(doc_sha256)
-    lease_token = await raw_write_lease_registry.acquire_distributed(
-        raw_object_key,
-        ttl_seconds=float(cfg.KB_RAW_OBJECT_LEASE_GRACE_SECONDS),
-    )
+    write = await register_raw_write(db, RustFSClient.build_raw_key(doc_sha256), lease_seconds=cfg.KB_RAW_OBJECT_LEASE_GRACE_SECONDS)
+    raw_object_key = write.object_key
     try:
-        raw_already_existed = await storage.exists(storage.bucket_raw, raw_object_key)
-        if raw_file_path is not None:
-            await storage.put_file(
-                storage.bucket_raw,
-                raw_object_key,
-                raw_file_path,
-                content_type=mime_type,
-            )
-        else:
-            if resolved_raw_bytes is None:
-                raise RuntimeError("resolved_raw_bytes 不能为空")
-            await storage.put_object(
-                storage.bucket_raw,
-                raw_object_key,
-                resolved_raw_bytes,
-                content_type=mime_type,
-            )
+        if not await storage.exists(storage.bucket_raw, raw_object_key):
+            if raw_file_path is not None:
+                await storage.put_file(storage.bucket_raw, raw_object_key, raw_file_path, content_type=mime_type)
+            else:
+                if resolved_raw_bytes is None:
+                    raise RuntimeError("resolved_raw_bytes 不能为空")
+                await storage.put_object(storage.bucket_raw, raw_object_key, resolved_raw_bytes, content_type=mime_type)
 
-        try:
-            if binding_release_code is None or binding_generation is None:
-                ensured_binding, _release = await ensure_default_binding(db, tenant_id, kb_id)
-                binding_release_code = str(ensured_binding.active_release_code)
-                binding_generation = int(ensured_binding.active_generation)
+        if binding_release_code is None or binding_generation is None:
+            ensured_binding, _release = await ensure_default_binding(db, tenant_id, kb_id)
+            binding_release_code = str(ensured_binding.active_release_code)
+            binding_generation = int(ensured_binding.active_generation)
 
+        if db.in_transaction():
+            await db.rollback()
+        async with db.begin():
+            await commit_raw_reference_in_tx(db, write)
             accept_res = await accept_submission(
                 db,
                 tenant_id=tenant_id,
@@ -861,21 +757,15 @@ async def submit_document(
                 },
                 actor=actor,
                 trace_id=trace_id,
-                auto_commit=True,
+                auto_commit=False,
             )
-        except Exception:
-            await db.rollback()
-            if not raw_already_existed:
-                await _delete_storage_object_if_unreferenced(
-                    db,
-                    storage=storage,
-                    bucket=storage.bucket_raw,
-                    object_key=raw_object_key,
-                    exclude_lease_token_id=lease_token.token_id,
-                )
-            raise
-    finally:
-        await raw_write_lease_registry.release_distributed(lease_token)
+    except BaseException:
+        await db.rollback()
+        try:
+            await abandon_raw_write(db, write, grace_seconds=cfg.KB_RAW_OBJECT_LEASE_GRACE_SECONDS)
+        except Exception:  # noqa: BLE001
+            logger.exception("原件回收意图登记失败，等待已登记写入到期: key={}", raw_object_key)
+        raise
 
     accept_data = accept_res.data
     if accept_data is None:
@@ -1637,7 +1527,6 @@ async def reconcile_orphan_objects(
             await db.execute(
                 select(
                     KbDocument.doc_uid,
-                    KbDocument.raw_object_key,
                     KbDocument.docpack_object_key,
                 ).where(
                     KbDocument.lifecycle_status != DocumentLifecycleStatus.DELETED.value,
@@ -1645,7 +1534,6 @@ async def reconcile_orphan_objects(
             )
         ).all()
         live_doc_uids = {str(row.doc_uid) for row in live_docs if row.doc_uid}
-        referenced_raw_keys: set[str] = {str(row.raw_object_key) for row in live_docs if row.raw_object_key}
         referenced_docpack_keys: set[str] = {str(row.docpack_object_key) for row in live_docs if row.docpack_object_key}
 
         if live_doc_uids:
@@ -1655,7 +1543,6 @@ async def reconcile_orphan_objects(
                 build_rows = (
                     await db.execute(
                         select(
-                            KbDocBuild.raw_object_key,
                             KbDocBuild.docpack_object_key,
                         ).where(
                             KbDocBuild.doc_uid.in_(uid_batch),
@@ -1663,8 +1550,6 @@ async def reconcile_orphan_objects(
                     )
                 ).all()
                 for b_row in build_rows:
-                    if b_row.raw_object_key:
-                        referenced_raw_keys.add(str(b_row.raw_object_key))
                     if b_row.docpack_object_key:
                         referenced_docpack_keys.add(str(b_row.docpack_object_key))
 
@@ -1722,7 +1607,7 @@ async def reconcile_orphan_objects(
         live_preview_prefixes = tuple(f"previews/{uid}/" for uid in live_doc_uids)
 
         bucket_specs: list[tuple[str, str, set[str]]] = [
-            ("raw", storage.bucket_raw, referenced_raw_keys),
+            ("raw", storage.bucket_raw, set()),
             ("docpack", storage.bucket_docpack, referenced_docpack_keys),
             ("parquet", storage.bucket_parquet, referenced_parquet_keys),
         ]
@@ -1733,12 +1618,24 @@ async def reconcile_orphan_objects(
         skipped_grace_total = 0
         bucket_reports: dict[str, dict[str, Any]] = {}
 
+        await db.rollback()
+        raw_available = dry_run or await raw_reclaim_available(redis_enabled=cfg.REDIS_ENABLED)
         for label, bucket_name, referenced_keys in bucket_specs:
             objects = await storage.list_objects(bucket_name)
             scanned_total += len(objects)
             orphan_keys: list[str] = []
             deleted_keys: list[str] = []
             skipped_grace = 0
+            handled_raw_keys: set[str] = set()
+            if label == "raw" and raw_available and not dry_run:
+                for content_key in await due_raw_reclaims(db):
+                    result = await reclaim_raw_object(db, storage, content_key, cutoff=cutoff_utc)
+                    if result is not None:
+                        key, deleted = result
+                        handled_raw_keys.add(key)
+                        orphan_keys.append(key)
+                        if deleted:
+                            deleted_keys.append(key)
 
             for obj in objects:
                 key = str(obj.get("key") or "")
@@ -1757,6 +1654,17 @@ async def reconcile_orphan_objects(
                         skipped_grace += 1
                         continue
 
+                if label == "raw":
+                    if not raw_available or key in handled_raw_keys or not isinstance(last_modified, datetime):
+                        continue
+                    content_key = "/".join(key.split("/")[:3])
+                    result = await reclaim_raw_object(db, storage, content_key, observed_key=key, cutoff=cutoff_utc, dry_run=dry_run)
+                    if result is not None:
+                        claimed_key, deleted = result
+                        orphan_keys.append(claimed_key)
+                        if deleted:
+                            deleted_keys.append(claimed_key)
+                    continue
                 orphan_keys.append(key)
                 if not dry_run and await storage.delete_object(bucket_name, key):
                     deleted_keys.append(key)

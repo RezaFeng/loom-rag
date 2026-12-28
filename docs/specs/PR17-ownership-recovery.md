@@ -61,3 +61,16 @@
 状态异常先停删除与补投，重新核验 PG 引用和当前凭证，按已登记代次恢复。PR18 承接吞吐和弹性。
 
 各项初始状态 UNVERIFIED。按[证据表](TEMPLATE.md)记录环境、提交、命令、逐项结果与复验缺口，执行[退役检查](README.md#删除与切换验收)。
+
+## 切换与复核记录
+
+实现基于 PR16 fdbba42。部署库的 revision 0009 已只读核对，历史迁移原样恢复。升级前停止旧 API、孤儿回收任务及派发器，等待在途存储请求结束，记录未终态事件与租约截止时间，并备份 PostgreSQL 和原件桶。运行 Alembic upgrade head 后统一启动新版组件。保留已投递历史。旧在途事件由新版派发器在原期限结束后重领。原件扫描按全库的文档、源版本和构建引用核对。删除结果不明时保留认领。回退前需停机核对在途操作，并保留新版产生的原件键和事件。
+
+| 验收 | 已执行证据 | 状态 | 剩余复核 |
+| --- | --- | --- | --- |
+| PR17-AC01 | 隔离 PG16、RustFS。PR05 AC04、AC08 两项通过，覆盖受理失败与跨租户引用保护。日志 /tmp/pr17-raw.log | UNVERIFIED | 双网关屏障、API 退出、Redis 超时、删除回执丢失及授权下载 |
+| PR17-AC02 | 隔离 PG16。双会话验证 A 的成功与失败回执更新零行，B 的令牌、租约和计数准确，B 仅提交一次。日志 /tmp/pr17-dispatch.log | PASS | 无 |
+| PR17-AC03 | 隔离 PG16、Redis 7、RustFS。PR06 AC01、AC04 通过，Broker 响应由测试注入。日志 /tmp/pr17-dispatch.log | UNVERIFIED | 101 个任务、两个派发进程、真实丢失投递、独立 Worker 发布次数及执行计划 |
+| PR17-AC04 | 相对 fdbba42 的退役与架构守卫 72 项通过。日志 /tmp/pr17-cutover.log | UNVERIFIED | 逐项回放、部署端核对与独立审计 |
+
+定向测试入口为 tests/integration/test_pr05_upload_acceptance.py、tests/integration/test_pr06_worker_recovery.py、tests/unit/test_cutover.py 和 tests/unit/test_architecture_constraints.py。使用隔离 Compose 项目 ragpro_pr17，集成测试开启 KB_RUN_REAL_INTEGRATION=1。

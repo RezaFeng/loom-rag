@@ -28,6 +28,7 @@ from app.models.ontology import (
 )
 from app.models.operations import KbQosPolicy
 from app.models.outbox import KbOutboxEvent
+from app.models.raw_object import KbRawObject
 from app.models.release import KbBinding, KbRelease
 from app.models.taxonomy import KbTableMeta
 
@@ -55,6 +56,7 @@ __all__ = [
     "KbOntologyRule",
     "KbOutboxEvent",
     "KbQosPolicy",
+    "KbRawObject",
     "KbRelease",
     "KbTableMeta",
 ]

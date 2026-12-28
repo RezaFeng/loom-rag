@@ -48,7 +48,6 @@ from app.services.publication.transitions import activate_due_pending_effective_
 from app.tasks.celery_app import (
     BEAT_TASK_DISPATCH_OUTBOX_BATCH,
     BEAT_TASK_RECONCILE_ORPHAN_OBJECTS,
-    BEAT_TASK_RECONCILE_STALE_DOCUMENTS,
     QUEUE_MAINTENANCE,
     QUEUE_P1_FASTTRACK,
     QUEUE_P2_BULK,
@@ -339,30 +338,6 @@ async def dispatch_ingest_message(message: IngestDispatchMessage) -> str:
     return str(result.id)
 
 
-async def dispatch_ingest_task(
-    *,
-    tenant_id: str,
-    kb_id: str,
-    doc_uid: str,
-    run_uid: str,
-    doc_version: int = 1,
-    generation: int = 1,
-    is_bulk: bool = False,
-) -> str:
-    """按文档优先级构造严格 ID-only 派发消息并投递至 P1 快车道或 P2 离线批量队列。"""
-    message = IngestDispatchMessage(
-        schema_version=INGEST_DISPATCH_SCHEMA_VERSION,
-        run_uid=run_uid,
-        tenant_id=tenant_id,
-        kb_id=kb_id,
-        doc_uid=doc_uid,
-        doc_version=doc_version,
-        generation=generation,
-        queue=QUEUE_P2_BULK if is_bulk else QUEUE_P1_FASTTRACK,
-    )
-    return await dispatch_ingest_message(message)
-
-
 async def dispatch_ingest_outbox_async(
     batch_size: int = 50,
     lease_seconds: int = 15,
@@ -378,39 +353,18 @@ async def dispatch_ingest_outbox_async(
 
 async def reconcile_stale_documents_async(
     stale_timeout_seconds: int = 60,
+    batch_size: int = 50,
 ) -> dict[str, Any]:
     """委派至 ingestion.dispatcher 执行统一对账循环（过期租约回收、到期重试与滞留 QUEUED 补投）。"""
-
-    async def _dispatch_via_task(msg: IngestDispatchMessage) -> str:
-        return await dispatch_ingest_task(
-            tenant_id=msg.tenant_id,
-            kb_id=msg.kb_id,
-            doc_uid=msg.doc_uid,
-            run_uid=msg.run_uid,
-            doc_version=msg.doc_version,
-            generation=msg.generation,
-            is_bulk=(msg.queue == QUEUE_P2_BULK),
-        )
-
     reconcile_summary = await reconcile_ingest_runs(
         db_session.AsyncSessionLocal,
-        dispatch_fn=_dispatch_via_task,
+        batch_size=batch_size,
         stale_queued_seconds=stale_timeout_seconds,
     )
     async with db_session.AsyncSessionLocal() as db:
         activation_summary = await activate_due_pending_effective_documents(db)
     reconcile_summary["activated_pending_effective"] = len(activation_summary.activated)
     return reconcile_summary
-
-
-@celery_app.task(
-    name=BEAT_TASK_RECONCILE_STALE_DOCUMENTS,
-)
-def reconcile_stale_documents_task(
-    stale_timeout_seconds: int = 60,
-) -> dict[str, Any]:
-    """定时巡检过期租约与滞留任务并执行自愈重派发或毒丸隔离。"""
-    return _run_async(reconcile_stale_documents_async(stale_timeout_seconds))
 
 
 async def dispatch_outbox_batch_async(

@@ -23,6 +23,7 @@ class KbOutboxEvent(CustomBaseModel):
     __table_name__ = "outbox_events"
     __table_args__ = (
         UniqueConstraint("dedup_key", name="uq_kb_outbox_events_dedup_key"),
+        Index("idx_kb_outbox_dispatch_run", "dispatch_run_uid", "id"),
         Index("idx_kb_outbox_pending", "done_mask", "target_mask", "id"),
         Index("idx_kb_outbox_scope_doc", "tenant_id", "kb_id", "doc_uid"),
         Index("idx_kb_outbox_target_status_retry", "target_status", "next_retry_at", "id"),
@@ -47,6 +48,8 @@ class KbOutboxEvent(CustomBaseModel):
         default=OutboxTargetStatus.PENDING.value,
         comment="发件箱目标投递状态（PENDING/IN_FLIGHT/RETRY_WAIT/DELIVERED/DEAD）",
     )
+    dispatch_run_uid: Mapped[str | None] = mapped_column(String(36), nullable=True, comment="待派发入库任务标识")
+    dispatch_token: Mapped[str | None] = mapped_column(String(36), nullable=True, comment="单次派发认领凭证")
     locked_until: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), nullable=True, comment="消费租约锁定截止时间")
     next_retry_at: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), nullable=True, comment="下次投递重试到期时间")
     retry_count: Mapped[int] = mapped_column(SmallInteger, nullable=False, default=0, comment="失败重试次数")

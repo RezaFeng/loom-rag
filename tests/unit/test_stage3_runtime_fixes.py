@@ -341,11 +341,8 @@ def test_ingest_tasks_worker_loop_beat_names_reconcile_redispatch_crash_and_p2_c
     # 1. DOMAIN-006：Beat 仅调度周期维护任务，不重复 pg-dispatcher；任务名仍与注册表完全一致
     beat_tasks = {entry["task"] for entry in celery_module.celery_app.conf.beat_schedule.values()}
     assert celery_module.BEAT_TASK_RECONCILE_ORPHAN_OBJECTS in beat_tasks
-    assert celery_module.BEAT_TASK_RECONCILE_STALE_DOCUMENTS not in beat_tasks
     assert celery_module.BEAT_TASK_DISPATCH_OUTBOX_BATCH not in beat_tasks
-    assert ingest_tasks.reconcile_stale_documents_task.name == celery_module.BEAT_TASK_RECONCILE_STALE_DOCUMENTS
     assert ingest_tasks.dispatch_outbox_batch_task.name == celery_module.BEAT_TASK_DISPATCH_OUTBOX_BATCH
-    assert celery_module.BEAT_TASK_RECONCILE_STALE_DOCUMENTS in celery_module.celery_app.tasks
     assert celery_module.BEAT_TASK_DISPATCH_OUTBOX_BATCH in celery_module.celery_app.tasks
 
     # 2. _run_async 必须经由 run_in_worker_loop 执行，而非每次 asyncio.run
@@ -493,7 +490,7 @@ def test_ingest_tasks_worker_loop_beat_names_reconcile_redispatch_crash_and_p2_c
         assert reconcile_summary["requeued_doc_uids"] == [doc_requeue_uid]
         assert reconcile_summary["poisoned_doc_uids"] == [doc_poison_uid]
         # PR06-DOM-004: enqueue_due_retry 已写入 DISPATCH_INGEST 发件箱，对账器不重复直投；由 dispatch_ingest_outbox_async 单次投递
-        assert reconcile_summary["dispatched_tasks"] == []
+        assert dispatched_calls == []
 
         dispatch_summary = await ingest_tasks.dispatch_ingest_outbox_async()
         assert dispatch_summary["dispatched"] == 1

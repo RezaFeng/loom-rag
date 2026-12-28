@@ -168,11 +168,14 @@ DOMAIN_SPECS: dict[DomainName, DomainBoundarySpec] = {
         owned_current_tables=(
             "kb_documents",
             "kb_doc_versions",
+            "kb_raw_objects",
             "kb_doc_references",
         ),
         planned_tables=(),
         exclusive_commands=(
             "register_source_version",
+            "register_raw_write",
+            "reclaim_raw_object",
             "apply_lifecycle_transition",
             "register_or_revoke_lineage_relation",
             "replace_doc_references",

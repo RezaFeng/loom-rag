@@ -30,6 +30,7 @@ class KbDocument(CustomBaseModel):
     __table_args__ = (
         UniqueConstraint("doc_uid", name="uq_kb_documents_doc_uid"),
         UniqueConstraint("tenant_id", "kb_id", "client_doc_id", name="uq_kb_documents_scope_client_doc_id"),
+        Index("idx_kb_documents_raw_key", "raw_object_key"),
         Index("idx_kb_documents_reconcile", "ingest_status", "heartbeat_time"),
         Index("idx_kb_documents_series", "tenant_id", "kb_id", "std_series_key", "std_year"),
         Index("idx_kb_documents_scope_lifecycle", "tenant_id", "kb_id", "lifecycle_status"),
@@ -82,6 +83,7 @@ class KbDocVersion(CustomBaseModel):
     __table_name__ = "doc_versions"
     __table_args__ = (
         UniqueConstraint("tenant_id", "kb_id", "doc_uid", "doc_version", name="uq_kb_doc_versions_scope_doc_ver"),
+        Index("idx_kb_doc_versions_raw_key", "raw_object_key"),
         Index("idx_kb_doc_versions_scope_sha", "tenant_id", "kb_id", "raw_sha256"),
         {
             "comment": "文档不可变源版本与受理元数据快照表",
@@ -142,6 +144,9 @@ class KbIngestRun(CustomBaseModel):
         UniqueConstraint("run_uid", name="uq_kb_ingest_runs_run_uid"),
         Index("idx_kb_ingest_runs_scope_doc_ver", "tenant_id", "kb_id", "doc_uid", "doc_version"),
         Index("idx_kb_ingest_runs_status", "run_status"),
+        Index("idx_kb_ingest_runs_recover_lease", "run_status", "lease_expires_at", "id"),
+        Index("idx_kb_ingest_runs_recover_retry", "run_status", "next_retry_at", "id"),
+        Index("idx_kb_ingest_runs_recover_queued", "run_status", "update_time", "id"),
         Index(
             "uq_kb_ingest_runs_active_target",
             "tenant_id",
@@ -181,6 +186,8 @@ class KbIngestRun(CustomBaseModel):
     lease_expires_at: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), nullable=True, comment="任务租约截止时间")
     next_retry_at: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), nullable=True, comment="退避重试到期时间")
     crash_count: Mapped[int] = mapped_column(SmallInteger, nullable=False, default=0, comment="任务连续失联崩溃计数")
+    redrive_generation: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0, server_default="0", comment="滞留任务补投代次")
+    next_redrive_at: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), nullable=True, comment="下次允许补投时间")
     outcome: Mapped[str | None] = mapped_column(String(32), nullable=True, comment="任务完成质量结果（NORMAL/DEGRADED）")
     warnings_json: Mapped[list[dict[str, Any]] | None] = mapped_column(JSON_VARIANT, nullable=True, comment="任务执行告警列表")
     superseded_by_run_uid: Mapped[str | None] = mapped_column(String(36), nullable=True, comment="取代本任务的新任务唯一标识")
@@ -196,6 +203,7 @@ class KbDocBuild(CustomBaseModel):
 
     __table_name__ = "doc_builds"
     __table_args__ = (
+        Index("idx_kb_doc_builds_raw_key", "raw_object_key"),
         UniqueConstraint("build_uid", name="uq_kb_doc_builds_build_uid"),
         UniqueConstraint("run_uid", "run_epoch", name="uq_kb_doc_builds_run_epoch"),
         Index("idx_kb_doc_builds_scope_doc_ver_gen", "tenant_id", "kb_id", "doc_uid", "doc_version", "generation"),
