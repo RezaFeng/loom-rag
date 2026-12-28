@@ -172,7 +172,8 @@ def test_pr03_ac01_pg16_empty_and_stateful_migrations_and_alembic_check() -> Non
                         .scalars()
                         .all(),
                     )
-                    assert len(tables) == 26
+                    assert len(tables) == 25
+                    assert "kb_doc_chunks" not in tables
                     assert "kb_pending_lineage_tombstones" not in tables
                     assert "kb_canonical_tags" not in tables
                     assert "kb_assertions" not in tables

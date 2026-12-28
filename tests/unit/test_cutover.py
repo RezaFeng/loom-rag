@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from app.core.domain_contracts import RETIRED_IN_PR03_TABLES
+from app.core.domain_contracts import RETIRED_IN_PR03_TABLES, RETIRED_IN_PR14_TABLES
 
 ROOT = Path(__file__).resolve().parents[2]
 ARCH_TEST = "tests/unit/test_architecture_constraints.py"
@@ -27,6 +27,7 @@ RETIRED = {
     "KbPendingLineageTombstone",
     "KbCanonicalTag",
     "KbAssertion",
+    "KbDocChunk",
     "binding_service",
     "release_service",
     "fencing_service",
@@ -40,6 +41,18 @@ RETIRED = {
     "fenced_update_document",
     "lexicon_service",
     "ontology_service",
+    "HybridChunkIndexStore",
+    "chunk_index_store",
+    "index_backend",
+    "compute_local_dense_vector",
+    "compute_sparse_vector",
+    "chunk_record_from_orm",
+    "build_dense_vector_sidecar_key",
+    "pack_dense_vectors_payload",
+    "unpack_dense_vectors_payload",
+    "persist_build_dense_vectors",
+    "_load_bounded_allowed_build_uids",
+    "LocalHydrationCallback",
 }
 WORKER_ENTRIES = {"execute_claimed_ingest_run", "execute_ingest_job", "run_ingest_task"}
 
@@ -105,9 +118,27 @@ def cutover_errors(path: str, tree: ast.Module, stage: int = 0) -> list[str]:
                 or node.value.startswith("local-queued:")
                 or "directories.json" in node.value
                 or "credentials.json" in node.value
+                or ".f32.bin" in node.value
             )
         ):
             errors.append(f"{path}:{node.lineno} 已退役的执行分支或演练旁路 {node.value}")
+        if (
+            path.startswith("app/")
+            and path != "app/core/domain_contracts.py"
+            and isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and node.value == "kb_doc_chunks"
+        ):
+            errors.append(f"{path}:{node.lineno} PR14 已退役 PostgreSQL 表名 kb_doc_chunks")
+        if path.startswith("app/"):
+            retired_param: str | None = None
+            retired_names = {"allowed_build_uids", "allow_local_fallback", "fallback_to_local"}
+            if name in retired_names:
+                retired_param = name
+            elif isinstance(node, (ast.arg, ast.keyword)) and node.arg in retired_names:
+                retired_param = node.arg
+            if retired_param is not None:
+                errors.append(f"{path}:{node.lineno} PR14 已退役双轨/全库预拉取参数 {retired_param}")
         if (
             path == "app/services/health_service.py"
             and isinstance(node, ast.Call)
@@ -342,6 +373,12 @@ def test_no_retired_paths() -> None:
         ("app/services/evidence/reader.py", "async def get_document_detail(db, doc_uid=None, doc_id=None): pass"),
         ("app/services/evidence/tables.py", 'table_uid = query_spec.get("table_id")'),
         ("app/schemas/mcp.py", 'TOOLS = [{"name": "kb_list_docs"}]'),
+        ("app/services/evidence/search.py", "from app.models.document import KbDocChunk"),
+        ("app/services/evidence/search.py", "from app.retrieval.index_backend import HybridChunkIndexStore"),
+        ("app/services/publication/indexer.py", "def resolve_chunk_dense_vectors(chunks, allow_local_fallback=True): pass"),
+        ("app/services/evidence/search.py", "async def search(allowed_build_uids=None): pass"),
+        ("app/services/publication/cleanup.py", 'sidecar = f"embeddings/{build_uid}.f32.bin"'),
+        ("app/services/evidence/reader.py", 'table = "kb_doc_chunks"'),
         ("app/services/mcp_service.py", 'if tool_name == "kb_list_docs": pass'),
         ("app/services/operations/service.py", "async def update_qos_policy(db=None, *, day_bulk_quota=1): pass"),
         ("app/services/ingestion/transitions.py", 'if os.getenv("KB_REHEARSAL_BYPASS"): pass'),
@@ -422,6 +459,8 @@ def check_deadlines(entries: set[tuple[str, str, object]], stage: int) -> None:
         table = item[0] if isinstance(item, tuple) else item
         if isinstance(table, str) and table in RETIRED_IN_PR03_TABLES:
             assert stage < 3, f"{path} 的 {table} 例外应在 PR03 退出"
+        if isinstance(table, str) and table in RETIRED_IN_PR14_TABLES:
+            assert stage < 14, f"{path} 的 {table} 例外应在 PR14 退出"
 
 
 def test_table_and_state_deadlines() -> None:

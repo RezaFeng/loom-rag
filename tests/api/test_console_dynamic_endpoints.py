@@ -181,6 +181,9 @@ def test_console_dynamic_endpoints_roundtrip(isolated_db: Path) -> None:
                 queued_doc_uid,
                 queued_run_uid,
                 settings=app.state.settings,
+                storage_client=getattr(app.state, "rustfs_client", None),
+                opensearch_gateway=app.state.opensearch_gateway,
+                model_gateway=app.state.model_gateway,
             )
             assert worker_res["status"] == "completed"
 

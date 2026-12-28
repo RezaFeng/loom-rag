@@ -8,6 +8,7 @@ import math
 from typing import Any
 
 from app.pipelines.contracts import ChunkRecord, RecallHit
+from app.retrieval.text_tokens import compute_lexical_tf
 
 _SOFT_BOOST_FACTOR = 1.2
 _MIN_MARGIN_FLOOR = 0.05
@@ -282,7 +283,7 @@ def rerank_cholesky_dpp(
     n = len(candidates)
     clamped_alpha = min(1.0, max(0.1, relevance_weight))
     qualities = [max(hit.score, 1e-6) ** clamped_alpha for hit in candidates]
-    vectors = [hit.chunk.token_vector for hit in candidates]
+    vectors = [compute_lexical_tf(hit.chunk.chunk_text) for hit in candidates]
 
     # 贪心 Cholesky 因子维护（Chen et al., Fast Greedy MAP Inference for DPP）
     cholesky_rows: list[list[float]] = [[] for _ in range(n)]

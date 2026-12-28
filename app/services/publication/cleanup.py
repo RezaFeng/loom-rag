@@ -20,8 +20,6 @@ from app.integrations.opensearch import OpenSearchGateway, build_chunk_index_nam
 from app.integrations.storage import RustFSClient
 from app.models.document import KbActivePointer, KbDocBuild, KbDocVersion, KbIngestRun
 from app.models.taxonomy import KbTableMeta
-from app.pipelines.contracts import ChunkRecord
-from app.retrieval.index_backend import HybridChunkIndexStore
 
 DEFAULT_BUILD_RETENTION_SECONDS = 3600
 _CLEANABLE_BUILD_STATUSES: frozenset[str] = frozenset(
@@ -63,7 +61,6 @@ async def cleanup_build_artifacts(
     build_uid: str,
     storage: RustFSClient | None = None,
     opensearch_gateway: OpenSearchGateway | None = None,
-    index_store: HybridChunkIndexStore | None = None,
     retention_seconds: int = DEFAULT_BUILD_RETENTION_SECONDS,
     clock: Clock = default_clock,
 ) -> BuildCleanupReport:
@@ -238,23 +235,6 @@ async def cleanup_build_artifacts(
                 )
             ).scalar_one_or_none()
 
-    # 读取同文档当前仍生效的构建集合，确保内存索引清理不误伤生效构建
-    active_doc_builds = {
-        str(uid)
-        for uid in (
-            await db.execute(
-                select(KbActivePointer.active_build_uid).where(
-                    KbActivePointer.tenant_id == tenant_id,
-                    KbActivePointer.kb_id == kb_id,
-                    KbActivePointer.doc_uid == doc_uid,
-                ),
-            )
-        )
-        .scalars()
-        .all()
-        if uid
-    }
-
     build_generation = int(build.generation) if build is not None and build.generation is not None else None
 
     # 释放只读事务后再执行 OpenSearch 与 RustFS 外部 I/O
@@ -296,27 +276,6 @@ async def cleanup_build_artifacts(
                 preserved_shared_objects=tuple(preserved_shared),
                 last_error=str(exc),
             )
-
-    if index_store is not None and clean_build_uid not in active_doc_builds:
-        if len(active_doc_builds) <= 1:
-            index_store.delete_document_builds(
-                tenant_id,
-                kb_id,
-                doc_uid,
-                keep_build_uid=next(iter(active_doc_builds), None),
-            )
-        else:
-            preserved_chunks = [
-                item
-                for item in index_store.list_doc_chunks(tenant_id, kb_id, doc_uid)
-                if item.build_uid in active_doc_builds and item.build_uid != clean_build_uid
-            ]
-            index_store.delete_document_builds(tenant_id, kb_id, doc_uid)
-            by_build: dict[str, list[ChunkRecord]] = {}
-            for chunk in preserved_chunks:
-                by_build.setdefault(chunk.build_uid, []).append(chunk)
-            for active_uid, active_chunks in by_build.items():
-                index_store.upsert_build(tenant_id, kb_id, doc_uid, active_uid, active_chunks)
 
     # 5. 清理 RustFS 中仅归属本构建的产物（DocPack 与 Parquet），严禁触碰共享原件
     deleted_objects: list[str] = []

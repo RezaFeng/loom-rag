@@ -12,9 +12,8 @@ from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums import OntologyReviewStatus
-from app.models.document import KbDocChunk
+from app.models.document import KbDocBuild
 from app.models.ontology import KbOntologyProcess, KbOntologyRule
-from app.ontology.quality_gate import compute_clause_fingerprint
 from app.utils.uuid_tools import generate_uuid7
 
 
@@ -263,35 +262,31 @@ async def reconcile_rules_on_document_version_publish(
     if not existing_rules:
         return {"inherited_rule_uids": [], "downgraded_rule_uids": [], "v2_draft_rule_uids": []}
 
-    # 从新构建的切块中计算各条款指纹映射（支持按 node_id / heading_path / 内容指纹匹配）
+    # 从新构建的 manifest_json 读取预计算的条款指纹映射（零 PG 切块表、零事务内远端 I/O）
     fp_by_key: dict[str, str] = dict(clause_fingerprints or {})
     all_new_fps: set[str] = set(fp_by_key.values())
-    new_chunks = list(
-        (
-            await db.execute(
-                select(KbDocChunk).where(
-                    KbDocChunk.tenant_id == tenant_id,
-                    KbDocChunk.kb_id == kb_id,
-                    KbDocChunk.doc_uid == doc_uid,
-                    KbDocChunk.build_uid == new_build_uid,
-                ),
-            )
+    build_manifest = (
+        await db.execute(
+            select(KbDocBuild.manifest_json).where(
+                KbDocBuild.tenant_id == tenant_id,
+                KbDocBuild.kb_id == kb_id,
+                KbDocBuild.doc_uid == doc_uid,
+                KbDocBuild.build_uid == new_build_uid,
+            ),
         )
-        .scalars()
-        .all(),
-    )
-    for chunk in new_chunks:
-        chunk_text = chunk.content_text or ""
-        chunk_fp = compute_clause_fingerprint(chunk_text)
-        all_new_fps.add(chunk_fp)
-        for line in chunk_text.splitlines():
-            cleaned_line = line.strip()
-            if len(cleaned_line) >= 8:
-                all_new_fps.add(compute_clause_fingerprint(cleaned_line))
-        if chunk.node_id:
-            fp_by_key.setdefault(str(chunk.node_id), chunk_fp)
-        if chunk.heading_path:
-            fp_by_key.setdefault(str(chunk.heading_path), chunk_fp)
+    ).scalar_one_or_none()
+    if isinstance(build_manifest, dict):
+        raw_fp_map = build_manifest.get("clause_fingerprints")
+        if isinstance(raw_fp_map, dict):
+            for key, fp_val in raw_fp_map.items():
+                if isinstance(key, str) and isinstance(fp_val, str) and fp_val:
+                    fp_by_key.setdefault(key, fp_val)
+                    all_new_fps.add(fp_val)
+        raw_fp_vals = build_manifest.get("clause_fingerprint_values")
+        if isinstance(raw_fp_vals, list):
+            for fp_val in raw_fp_vals:
+                if isinstance(fp_val, str) and fp_val:
+                    all_new_fps.add(fp_val)
 
     inherited: list[str] = []
     downgraded: list[str] = []

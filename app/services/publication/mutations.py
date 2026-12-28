@@ -4,7 +4,6 @@
 # @File    : mutations.py
 """构建与发布域原子单域写原语（publication 域独占写 kb_doc_builds、kb_active_pointers 与 kb_outbox_events）。"""
 
-import hashlib
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, cast
@@ -30,7 +29,6 @@ from app.core.transitions import (
 from app.models.document import (
     KbActivePointer,
     KbDocBuild,
-    KbDocChunk,
     KbDocTree,
 )
 from app.models.outbox import KbOutboxEvent
@@ -743,7 +741,7 @@ async def stage_build_artifacts_in_tx(
     tree_json: dict[str, Any],
     total_tokens: int,
     warnings_json: list[dict[str, Any]],
-    chunk_payloads: list[dict[str, Any]],
+    chunk_count: int,
     table_payloads: list[dict[str, Any]] | None = None,
     enqueue_upsert_outbox: bool = True,
     outbox_payload: dict[str, Any] | None = None,
@@ -751,7 +749,7 @@ async def stage_build_artifacts_in_tx(
     clock: Clock = default_clock,
     auto_commit: bool = False,
 ) -> TransitionResult[KbDocBuild]:
-    """在 publication 域原子落盘隔离构建的切块、结构树、表元数据与 INDEXING 清单（带 STAGING+epoch CAS 围栏）。"""
+    """在 publication 域原子落盘隔离构建的瘦身目录树、表元数据与 INDEXING 清单（冷切块已落盘 RustFS DocPack）。"""
     now = normalize_clock_time(clock())
     now_ts = int(now.timestamp())
 
@@ -762,7 +760,7 @@ async def stage_build_artifacts_in_tx(
         build_uid=build_uid,
         run_uid=run_uid,
         run_epoch=run_epoch,
-        chunk_count=len(chunk_payloads),
+        chunk_count=int(chunk_count),
         manifest_json=manifest_json,
         docpack_object_key=docpack_object_key,
         trace_id=trace_id,
@@ -771,44 +769,6 @@ async def stage_build_artifacts_in_tx(
     )
     if not build_res.applied and build_res.conflict_kind != TransitionConflictKind.REPLAY_IDEMPOTENT:
         return build_res
-
-    await db.execute(
-        delete(KbDocChunk).where(
-            KbDocChunk.tenant_id == tenant_id,
-            KbDocChunk.kb_id == kb_id,
-            KbDocChunk.doc_uid == doc_uid,
-            KbDocChunk.build_uid == build_uid,
-        ),
-    )
-    for item in chunk_payloads:
-        db.add(
-            KbDocChunk(
-                tenant_id=tenant_id,
-                kb_id=kb_id,
-                doc_uid=doc_uid,
-                doc_version=doc_version,
-                build_uid=build_uid,
-                chunk_uid=str(item["chunk_uid"]),
-                chunk_index=int(item["chunk_index"]),
-                node_id=str(item["node_id"]),
-                parent_node_id=item.get("parent_node_id"),
-                doc_title=str(item["doc_title"]),
-                doc_series=item.get("doc_series"),
-                doc_year=item.get("doc_year"),
-                heading_path=list(item.get("heading_path") or []),
-                page_no=int(item.get("page_no") or 1),
-                bbox_precision=str(item["bbox_precision"]),
-                bbox_json=list(item.get("bbox_json") or []),
-                content_layer=str(item["content_layer"]),
-                content_text=str(item["content_text"]),
-                raw_text=str(item["raw_text"]),
-                kv_header=item.get("kv_header"),
-                tags_json=list(item.get("tags_json") or []),
-                token_count=int(item.get("token_count") or 0),
-                token_vector_json=dict(item.get("token_vector_json") or {}),
-                content_hash=str(item["content_hash"]),
-            ),
-        )
 
     existing_tree = (
         await db.execute(
@@ -888,7 +848,7 @@ async def stage_build_artifacts_in_tx(
         payload.setdefault("build_uid", build_uid)
         payload.setdefault("target_version", doc_version)
         payload.setdefault("target_build_uid", build_uid)
-        payload.setdefault("chunk_count", len(chunk_payloads))
+        payload.setdefault("chunk_count", int(chunk_count))
         payload.setdefault("docpack_object_key", docpack_object_key)
         await enqueue_outbox_event_in_tx(
             db,
@@ -919,8 +879,9 @@ async def update_build_metadata_in_tx(
     tags: list[str] | None = None,
     directory_id: str | None = None,
     normalized_facets: list[str] | None = None,
-) -> list[KbDocChunk]:
-    """在 publication 域内原子更新指定构建清单的目录/标签元数据及关联切块的标签分面。"""
+    clock: Clock = default_clock,
+) -> KbOutboxEvent | None:
+    """在 publication 域内原子更新构建清单元数据，并在标签分面变更时同事务登记 UPDATE_TAGS 发件箱事件。"""
     build = (
         await db.execute(
             select(KbDocBuild).where(
@@ -930,34 +891,53 @@ async def update_build_metadata_in_tx(
             ),
         )
     ).scalar_one_or_none()
-    if build is not None:
-        manifest = dict(build.manifest_json or {})
-        if tags is not None:
-            manifest["caller_tags"] = [t.strip() for t in tags if t.strip()]
-        if directory_id is not None:
-            manifest["directory_id"] = directory_id
-        build.manifest_json = manifest
+    if build is None:
+        return None
 
-    updated_chunks: list[KbDocChunk] = []
+    manifest = dict(build.manifest_json or {})
+    if tags is not None:
+        manifest["caller_tags"] = [t.strip() for t in tags if t.strip()]
+    if directory_id is not None:
+        manifest["directory_id"] = directory_id
     if normalized_facets is not None:
-        updated_chunks = list(
-            (
-                await db.execute(
-                    select(KbDocChunk).where(
-                        KbDocChunk.tenant_id == tenant_id,
-                        KbDocChunk.kb_id == kb_id,
-                        KbDocChunk.build_uid == build_uid,
-                    ),
-                )
-            )
-            .scalars()
-            .all(),
+        manifest["normalized_facets"] = [str(f).strip() for f in normalized_facets if str(f).strip()]
+    build.manifest_json = manifest
+
+    outbox_event: KbOutboxEvent | None = None
+    if normalized_facets is not None:
+        now_ts = normalize_clock_time((clock if clock is not None else default_clock)())
+        dedup_key = deterministic_uuid5(
+            "outbox",
+            tenant_id,
+            kb_id,
+            build.doc_uid,
+            int(build.doc_version),
+            build_uid,
+            OutboxEventType.UPDATE_TAGS.value,
+            ",".join(sorted(manifest["normalized_facets"])),
+            now_ts.isoformat(),
         )
-        for chunk in updated_chunks:
-            chunk.tags_json = list(normalized_facets)
+        outbox_event, _ = await enqueue_outbox_event_in_tx(
+            db,
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            doc_uid=build.doc_uid,
+            doc_version=int(build.doc_version),
+            build_uid=build_uid,
+            event_type=OutboxEventType.UPDATE_TAGS,
+            dedup_key=dedup_key,
+            payload_json={
+                "doc_uid": build.doc_uid,
+                "doc_version": int(build.doc_version),
+                "generation": int(build.generation),
+                "build_uid": build_uid,
+                "normalized_facets": list(manifest["normalized_facets"]),
+            },
+            clock=clock,
+        )
 
     await db.flush()
-    return updated_chunks
+    return outbox_event
 
 
 async def register_backfill_published_build_in_tx(
@@ -1142,59 +1122,14 @@ async def persist_backfill_artifacts_in_tx(
     doc_version: int,
     source_build_uid: str,
     target_build_uid: str,
-    chunks: list[Any],
+    chunk_count: int = 0,
     clock: Clock = default_clock,
 ) -> dict[str, int]:
-    """在双代际回填短事务内为目标构建落盘 KbDocChunk、克隆 KbDocTree 与 KbTableMeta，保障切换后精读/表格零断链。"""
+    """在双代际回填短事务内克隆 KbDocTree 与 KbTableMeta（冷切块直接复用不可变 RustFS DocPack）。"""
     now = normalize_clock_time(clock())
     now_ts = int(now.timestamp())
 
-    # 1. 幂等写入目标构建切块
-    await db.execute(
-        delete(KbDocChunk).where(
-            KbDocChunk.tenant_id == tenant_id,
-            KbDocChunk.kb_id == kb_id,
-            KbDocChunk.doc_uid == doc_uid,
-            KbDocChunk.build_uid == target_build_uid,
-        ),
-    )
-    for rec in chunks:
-        heading_list = [seg.strip() for seg in str(getattr(rec, "heading_path", "") or "").split(">") if seg.strip()]
-        prov_boxes = list(getattr(rec, "prov_boxes", None) or [])
-        precision = "bbox" if any(isinstance(b, dict) and b.get("bbox") for b in prov_boxes) else "page"
-        content_text = str(getattr(rec, "chunk_text", "") or "")
-        raw_text = str(getattr(rec, "raw_text", "") or content_text)
-        content_hash = hashlib.sha256(content_text.encode("utf-8")).hexdigest()
-        db.add(
-            KbDocChunk(
-                tenant_id=tenant_id,
-                kb_id=kb_id,
-                doc_uid=doc_uid,
-                doc_version=int(doc_version),
-                build_uid=target_build_uid,
-                chunk_uid=str(rec.chunk_uid),
-                chunk_index=int(rec.chunk_index),
-                node_id=str(getattr(rec, "node_id", "") or f"n-{int(rec.chunk_index)}"),
-                parent_node_id=getattr(rec, "parent_node_id", None),
-                doc_title=str(getattr(rec, "doc_title", "") or ""),
-                doc_series=getattr(rec, "std_code", None),
-                doc_year=getattr(rec, "doc_year", None),
-                heading_path=heading_list,
-                page_no=int(getattr(rec, "page_start", 1) or 1),
-                bbox_precision=precision,
-                bbox_json=prov_boxes,
-                content_layer="body",
-                content_text=content_text,
-                raw_text=raw_text,
-                kv_header=None,
-                tags_json=list(getattr(rec, "tag_facets", None) or []),
-                token_count=int(getattr(rec, "token_count", 0) or 0),
-                token_vector_json=dict(getattr(rec, "token_vector", None) or {}),
-                content_hash=content_hash,
-            ),
-        )
-
-    # 2. 克隆来源构建的 KbDocTree 至目标构建
+    # 1. 克隆来源构建的 KbDocTree 至目标构建
     tree_copied = 0
     src_tree = (
         await db.execute(
@@ -1295,7 +1230,7 @@ async def persist_backfill_artifacts_in_tx(
 
     await db.flush()
     return {
-        "chunks_persisted": len(chunks),
+        "chunks_persisted": int(chunk_count),
         "tree_copied": tree_copied,
         "tables_copied": tables_copied,
     }

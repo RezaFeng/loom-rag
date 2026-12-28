@@ -14,6 +14,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.components.builtin import ensure_builtin_operators_registered
+from app.core.config import BaseConfig, get_config
 from app.core.custom_exception import CustomException
 from app.core.enums import DocumentLifecycleStatus, ReleaseStatus
 from app.models.base import shanghai_now
@@ -730,6 +731,52 @@ async def _assert_inplace_switch_compatible(
         )
 
 
+async def validate_embedding_dimension_contract(
+    index_contract: dict[str, Any] | None,
+    *,
+    model_gateway: Any | None = None,
+    settings: BaseConfig | None = None,
+) -> None:
+    """PR14: 在 Release 发布或激活前探测 Embedding 网关并强校验返回维度与索引契约一致。"""
+    if model_gateway is None:
+        return
+    embed_fn = getattr(model_gateway, "embeddings", None)
+    if not callable(embed_fn):
+        return
+
+    cfg = settings or get_config()
+    contract = dict(index_contract or {})
+    raw_emb = contract.get("embedding")
+    emb_cfg: dict[str, Any] = raw_emb if isinstance(raw_emb, dict) else {}
+    raw_dim = emb_cfg.get("dimensions") or contract.get("knn_dim") or cfg.MODEL_EMBEDDING_DIMENSIONS
+    expected_dim = max(1, int(raw_dim))
+    emb_model = str(emb_cfg.get("model") or cfg.MODEL_EMBEDDING_NAME or "").strip()
+    if not emb_model:
+        return
+
+    try:
+        resp = await embed_fn(
+            {"model": emb_model, "input": ["release_dimension_check"]},
+            timeout_seconds=3.0,
+        )
+    except Exception as exc:
+        raise CustomException(
+            status_code=503,
+            detail=f"发布/激活前探测 Embedding 网关失败，拒绝切换: {type(exc).__name__}",
+            custom_code=50314,
+        ) from exc
+
+    raw_items = resp.get("data") if isinstance(resp, dict) else None
+    first_vec = raw_items[0].get("embedding") if isinstance(raw_items, list) and raw_items and isinstance(raw_items[0], dict) else None
+    actual_dim = len(first_vec) if isinstance(first_vec, list) else 0
+    if actual_dim != expected_dim:
+        raise CustomException(
+            status_code=422,
+            detail=f"Embedding 网关返回维度({actual_dim})与索引契约维度({expected_dim})不匹配，拒绝发布或激活",
+            custom_code=42214,
+        )
+
+
 async def publish_kb_release(
     db: AsyncSession,
     *,
@@ -740,10 +787,17 @@ async def publish_kb_release(
     expected_revision: int | None = None,
     creator: str | None = None,
     summary: str | None = None,
+    model_gateway: Any | None = None,
+    settings: BaseConfig | None = None,
 ) -> dict[str, Any]:
     """校验全部入库与检索流水线后，登记不可变发布版本并执行 CAS 绑定切换。"""
     compiled_ingest, compiled_retrieve, compiled_digests = _compile_release_pipelines(definition)
     _check_release_policies(definition, compiled_retrieve)
+    await validate_embedding_dimension_contract(
+        dict(definition.get("index_contract") or {}),
+        model_gateway=model_gateway,
+        settings=settings,
+    )
     digest_payload = {
         "compiled_digests": compiled_digests,
         "definition": definition,
@@ -920,6 +974,8 @@ async def activate_kb_release(
     kb_id: str,
     release_code: str,
     expected_revision: int | None = None,
+    model_gateway: Any | None = None,
+    settings: BaseConfig | None = None,
 ) -> dict[str, Any]:
     """将知识库绑定原子回滚或切换至指定的已有不可变发布版本。"""
     target_release = (
@@ -937,6 +993,12 @@ async def activate_kb_release(
             detail=f"目标发布版本不存在: release_code={release_code}",
             custom_code=40411,
         )
+
+    await validate_embedding_dimension_contract(
+        dict(target_release.index_contract_json or (target_release.definition_json or {}).get("index_contract") or {}),
+        model_gateway=model_gateway,
+        settings=settings,
+    )
 
     existing_binding, prev_release = await ensure_default_binding(db, tenant_id, kb_id)
     if target_release.release_code != existing_binding.active_release_code:

@@ -84,7 +84,6 @@ def chunk_record_to_haystack_document(chunk: ChunkRecord) -> Document:
             "tag_facets": list(chunk.tag_facets),
             "prov_boxes": [dict(box) for box in chunk.prov_boxes],
             "token_count": chunk.token_count,
-            "token_vector": dict(chunk.token_vector),
             "concept_uids": list(chunk.concept_uids),
             "entity_uids": list(chunk.entity_uids),
             "assertions": [dict(assertion) for assertion in chunk.assertions],
@@ -113,8 +112,6 @@ def haystack_document_to_chunk_record(doc: Document) -> ChunkRecord:
     parent_node_raw = meta.get("parent_node_id")
     parent_node_id = str(parent_node_raw) if parent_node_raw is not None else None
 
-    raw_token_vector = meta.get("token_vector")
-    token_vector: dict[str, float] = {str(key): float(val) for key, val in raw_token_vector.items()} if isinstance(raw_token_vector, dict) else {}
     raw_prov_boxes = meta.get("prov_boxes")
     prov_boxes: list[dict[str, Any]] = [dict(box) for box in raw_prov_boxes] if isinstance(raw_prov_boxes, list) else []
     raw_assertions = meta.get("assertions")
@@ -140,7 +137,6 @@ def haystack_document_to_chunk_record(doc: Document) -> ChunkRecord:
         tag_facets=[str(item) for item in (meta.get("tag_facets") or [])],
         prov_boxes=prov_boxes,
         token_count=int(meta.get("token_count") or 0),
-        token_vector=token_vector,
         concept_uids=[str(item) for item in (meta.get("concept_uids") or [])],
         entity_uids=[str(item) for item in (meta.get("entity_uids") or [])],
         assertions=assertions,

@@ -152,6 +152,33 @@ class DOMNode:
             payload["table_span_meta"] = dict(self.table_span_meta)
         return payload
 
+    def to_slim_outline_dict(
+        self,
+        chunk_ranges: dict[str, tuple[int, int]] | None = None,
+    ) -> dict[str, Any]:
+        """将当前节点及子树序列化为不含正文与表格明细的轻量导航目录骨架。"""
+        est_tokens = max(0, (len(self.text) + 1) // 2) if self.text else 0
+        payload: dict[str, Any] = {
+            "node_id": self.node_id,
+            "parent_id": self.parent_id,
+            "kind": self.kind,
+            "title": self.title,
+            "level": self.level,
+            "layer": str(self.layer),
+            "page_no": self.page_no,
+            "bbox": list(self.bbox),
+            "precision": str(self.precision),
+            "token_count": est_tokens,
+            "children": [child.to_slim_outline_dict(chunk_ranges) for child in self.children],
+        }
+        if chunk_ranges and self.node_id in chunk_ranges:
+            start_idx, end_idx = chunk_ranges[self.node_id]
+            payload["chunk_start"] = start_idx
+            payload["chunk_end"] = end_idx
+        if self.asset_ref:
+            payload["asset_ref"] = self.asset_ref
+        return payload
+
 
 @dataclass(frozen=True)
 class ExtractedRelation:
@@ -204,7 +231,6 @@ class ChunkRecord:
     tag_facets: list[str]
     prov_boxes: list[dict[str, Any]]
     token_count: int
-    token_vector: dict[str, float] = field(default_factory=dict)
     dense_vector: tuple[float, ...] | list[float] | None = None
     concept_uids: list[str] = field(default_factory=list)
     entity_uids: list[str] = field(default_factory=list)
@@ -268,8 +294,7 @@ class QueryPlan:
     intent: str = "StandardHybrid"
     detected_tags: list[str] = field(default_factory=list)
     synonym_weights: dict[str, float] = field(default_factory=dict)
-    allowed_build_uids: tuple[str, ...] | None = None
-    query_vector: dict[str, float] | list[float] | None = None
+    query_vector: list[float] | None = None
 
 
 @dataclass(frozen=True)

@@ -151,7 +151,6 @@ def test_chunk_record_haystack_document_round_trip_preserves_all_fields() -> Non
             {"page": 13, "bbox": [100, 50, 900, 180], "precision": "REGION_BAND"},
         ],
         token_count=42,
-        token_vector={"审计": 0.72, "快照": 0.69},
         concept_uids=["concept-audit-01"],
         entity_uids=["entity-release-02"],
         assertions=[{"predicate": "requires", "object": "immutable_snapshot"}],

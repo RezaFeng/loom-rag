@@ -38,10 +38,10 @@ from app.integrations.vision_spi import (
     QwenVlmFallbackProvider,
     VisionProviderError,
 )
-from app.models.document import KbDocChunk, KbIngestRun
-from app.retrieval.index_backend import chunk_index_store
+from app.models.document import KbIngestRun
 from app.services.ingestion.worker_runner import run_ingest_worker_job
 from app.tasks import ingest_tasks
+from tests.fakes import deterministic_unit_vector
 from tests.ingest_support import MemoryIndices, OpenSearchTestClient, create_ingest_app
 
 _MINIMAL_PNG_HEADER = (
@@ -621,6 +621,22 @@ class _FakeAsyncOpenSearchClient(OpenSearchTestClient):
 
     def _score_clause(self, doc: dict[str, Any], clause: dict[str, Any]) -> float:
         """按 OpenSearch DSL 子句计算单篇文档匹配得分（0 表示未命中）。"""
+        if "knn" in clause:
+            field_name, knn_spec = next(iter(clause["knn"].items()))
+            flt = knn_spec.get("filter")
+            if isinstance(flt, dict) and self._score_clause(doc, flt) <= 0.0:
+                return 0.0
+            q_vec = knn_spec.get("vector")
+            d_vec = doc.get(field_name)
+            boost = float(knn_spec.get("boost", 1.0))
+            if isinstance(q_vec, list) and isinstance(d_vec, list) and len(q_vec) == len(d_vec):
+                dot = sum(float(x) * float(y) for x, y in zip(q_vec, d_vec, strict=False))
+                na = sum(float(x) * float(x) for x in q_vec) ** 0.5
+                nb = sum(float(y) * float(y) for y in d_vec) ** 0.5
+                sim = dot / (na * nb) if na > 0 and nb > 0 else 0.0
+                return sim * boost if sim > 0.12 else 0.0
+            return 0.0
+
         if "term" in clause:
             field_name, expected = next(iter(clause["term"].items()))
             if isinstance(expected, dict):
@@ -682,6 +698,9 @@ class _FakeAsyncOpenSearchClient(OpenSearchTestClient):
             boost = float(sub.get("boost", 1.0))
             for flt in sub.get("filter", []):
                 if self._score_clause(doc, flt) <= 0.0:
+                    return 0.0
+            for mn in sub.get("must_not", []):
+                if self._score_clause(doc, mn) > 0.0:
                     return 0.0
             total = 0.0
             for must_c in sub.get("must", []):
@@ -785,8 +804,11 @@ def test_live_vision_e2e_png_scanned_pdf_docx_shell_and_async_worker(isolated_db
         assert png_data["chunk_count"] >= 2
         assert len(paddle_calls) == 1
 
-        dom_png = client.get(f"/v1/documents/{png_data['doc_uid']}/dom", headers=hdrs).json()["data"]
-        nodes_png = _walk_tree_nodes(dom_png["tree"]["root_nodes"])
+        dom_png_full = client.get(
+            f"/v1/documents/{png_data['doc_uid']}/docpack?entry=dom.json",
+            headers=hdrs,
+        ).json()["data"]["content"]
+        nodes_png = _walk_tree_nodes(dom_png_full["root_nodes"])
         assert any(n["kind"] == "heading" and "视觉识别安全规范（批次1）" in n["title"] for n in nodes_png)
         assert any(n["kind"] == "table" and n["table_rows"] and "HSM-Node-1" in str(n["table_rows"]) for n in nodes_png)
 
@@ -878,6 +900,8 @@ def test_live_vision_e2e_png_scanned_pdf_docx_shell_and_async_worker(isolated_db
                 async_data["run_uid"],
                 storage_client=app.state.rustfs_client,
                 vision_registry=app.state.vision_registry,
+                opensearch_gateway=app.state.opensearch_gateway,
+                model_gateway=app.state.model_gateway,
             ),
         )
         assert job_result["status"] == "completed"
@@ -952,24 +976,14 @@ def test_live_vision_qwen_ngram_loop_degradation_and_page_anchor_precision(isola
             assert chunk["prov_boxes"][0]["precision"] == BBoxPrecision.PAGE_ANCHOR.value
             assert chunk["chunk_text"].count("系统合规审查记录重复输出循环告警片段") <= 1
 
-        async def _check_db_precision() -> list[str]:
-            async with db_session.AsyncSessionLocal() as db:
-                rows = (
-                    (
-                        await db.execute(
-                            select(KbDocChunk.bbox_precision).where(
-                                KbDocChunk.doc_uid == submit_data["doc_uid"],
-                            ),
-                        )
-                    )
-                    .scalars()
-                    .all()
-                )
-                return [str(v) for v in rows]
-
-        db_precisions = asyncio.run(_check_db_precision())
-        assert db_precisions
-        assert all(p == BBoxPrecision.PAGE_ANCHOR.value for p in db_precisions)
+        docpack_chunks_resp = client.get(
+            f"/v1/documents/{submit_data['doc_uid']}/docpack?entry=chunks.json",
+            headers=hdrs,
+        )
+        assert docpack_chunks_resp.status_code == 200
+        docpack_chunks = docpack_chunks_resp.json()["data"]["content"]
+        assert docpack_chunks
+        assert all(c["prov_boxes"][0]["precision"] == BBoxPrecision.PAGE_ANCHOR.value for c in docpack_chunks)
 
         ret = client.post(
             "/v1/retrieve",
@@ -1163,6 +1177,7 @@ def test_opensearch_online_retrieval_amends_pg_gate_and_dify(isolated_db: Path) 
             "kb_id": "kb-os-live",
             "doc_uid": ghost_doc_uid,
             "doc_version": 1,
+            "generation": 1,
             "build_uid": ghost_build_uid,
             "chunk_index": 0,
             "node_id": "n-ghost",
@@ -1171,6 +1186,7 @@ def test_opensearch_online_retrieval_amends_pg_gate_and_dify(isolated_db: Path) 
             "heading_path": "ISO/IEC 27001-2022 废弃草稿 > 第4章",
             "chunk_text": "ISO/IEC 27001 第4.2条 关键凭证轮换周期 废弃脏数据",
             "raw_text": "ISO/IEC 27001 第4.2条 关键凭证轮换周期 废弃脏数据",
+            "dense_vec": deterministic_unit_vector("ISO/IEC 27001 第4.2条 关键凭证轮换周期 废弃脏数据"),
             "page_start": 1,
             "std_code": "ISO/IEC_27001",
             "doc_year": 2022,
@@ -1180,11 +1196,6 @@ def test_opensearch_online_retrieval_amends_pg_gate_and_dify(isolated_db: Path) 
         }
 
         assert fake_os.bulk_calls >= 2
-
-        # 清空本地 RAM 混合索引，确保检索不可能回退命中本地内存
-        chunk_index_store.reset()
-        assert chunk_index_store.list_doc_chunks("tenant-os-live", "kb-os-live", base_doc_uid) == []
-        assert chunk_index_store.list_doc_chunks("tenant-os-live", "kb-os-live", amend_doc_uid) == []
 
         # 4. 调用 POST /v1/retrieve
         ret_resp = client.post(
@@ -1216,8 +1227,6 @@ def test_opensearch_online_retrieval_amends_pg_gate_and_dify(isolated_db: Path) 
         assert citations[0]["ref_id"] == "c1"
         assert citations[0]["doc_uid"] == amend_doc_uid
         assert citations[0]["is_amendment"] is True
-        # 在线检索走 OpenSearch 时不触发本地全量 RAM 水化
-        assert chunk_index_store.list_doc_chunks("tenant-os-live", "kb-os-live", base_doc_uid) == []
 
         # 5. 调用 POST /v1/dify/retrieval
         calls_before_dify = fake_os.search_calls
@@ -1301,8 +1310,8 @@ def test_legacy_office_and_xlsb_api_ingest_retrieve_and_precheck_guards(isolated
         )
         assert r_xls.status_code == 200, r_xls.text
         xls_uid = r_xls.json()["data"]["doc_uid"]
-        dom_xls = client.get(f"/v1/documents/{xls_uid}/dom", headers=hdrs).json()["data"]
-        xls_tables = [n for n in _walk_tree_nodes(dom_xls["tree"]["root_nodes"]) if n["kind"] == "table"]
+        dom_xls_full = client.get(f"/v1/documents/{xls_uid}/docpack?entry=dom.json", headers=hdrs).json()["data"]["content"]
+        xls_tables = [n for n in _walk_tree_nodes(dom_xls_full["root_nodes"]) if n["kind"] == "table"]
         assert len(xls_tables) == 1
         assert xls_tables[0]["table_rows"][1] == ["缓存网关", "P99延迟毫秒", "120"]
         assert xls_tables[0]["table_rows"][2] == ["^", "吞吐量QPS", "4500"]
@@ -1323,8 +1332,8 @@ def test_legacy_office_and_xlsb_api_ingest_retrieve_and_precheck_guards(isolated
         )
         assert r_ppt.status_code == 200, r_ppt.text
         ppt_uid = r_ppt.json()["data"]["doc_uid"]
-        dom_ppt = client.get(f"/v1/documents/{ppt_uid}/dom", headers=hdrs).json()["data"]
-        ppt_nodes = _walk_tree_nodes(dom_ppt["tree"]["root_nodes"])
+        dom_ppt_full = client.get(f"/v1/documents/{ppt_uid}/docpack?entry=dom.json", headers=hdrs).json()["data"]["content"]
+        ppt_nodes = _walk_tree_nodes(dom_ppt_full["root_nodes"])
         notes_nodes = [n for n in ppt_nodes if n["layer"] == ContentLayer.NOTES.value]
         assert len(notes_nodes) == 1
         assert "PPT-NOTES-ONLY-2026" in notes_nodes[0]["text"]
@@ -1345,8 +1354,8 @@ def test_legacy_office_and_xlsb_api_ingest_retrieve_and_precheck_guards(isolated
         )
         assert r_xlsb.status_code == 200, r_xlsb.text
         xlsb_uid = r_xlsb.json()["data"]["doc_uid"]
-        dom_xlsb = client.get(f"/v1/documents/{xlsb_uid}/dom", headers=hdrs).json()["data"]
-        xlsb_tables = [n for n in _walk_tree_nodes(dom_xlsb["tree"]["root_nodes"]) if n["kind"] == "table"]
+        dom_xlsb_full = client.get(f"/v1/documents/{xlsb_uid}/docpack?entry=dom.json", headers=hdrs).json()["data"]["content"]
+        xlsb_tables = [n for n in _walk_tree_nodes(dom_xlsb_full["root_nodes"]) if n["kind"] == "table"]
         assert len(xlsb_tables) == 1
         assert xlsb_tables[0]["table_rows"][1] == ["索引引擎", "内存配额GB", "64"]
         assert xlsb_tables[0]["table_rows"][2] == ["^", "查询并发数", "1024"]
@@ -1471,8 +1480,11 @@ def test_windowed_pass_runner_70_pages_stitching_heading_and_pixel_shrink(isolat
         assert len(db_cp["window_checkpoints"]) == 3
 
         # 2. 验证第 32-33 页跨窗续表合并为单个表格且无重复表头
-        dom_data = client.get(f"/v1/documents/{doc_uid}/dom", headers=hdrs).json()["data"]
-        table_nodes = [n for n in _walk_tree_nodes(dom_data["tree"]["root_nodes"]) if n["kind"] == "table"]
+        dom_full = client.get(
+            f"/v1/documents/{doc_uid}/docpack?entry=dom.json",
+            headers=hdrs,
+        ).json()["data"]["content"]
+        table_nodes = [n for n in _walk_tree_nodes(dom_full["root_nodes"]) if n["kind"] == "table"]
         assert len(table_nodes) == 1
         stitched_rows = table_nodes[0]["table_rows"]
         assert stitched_rows == [
@@ -1515,10 +1527,21 @@ def test_windowed_pass_runner_70_pages_stitching_heading_and_pixel_shrink(isolat
         assert all(plan.shrink_reason == "pixel_budget" for plan in shrunk_plans[:-1])
 
         # 真实异步入库路径配合紧凑像素预算：6 页扫描 PDF 应按 2 页/窗收缩为 3 窗
+        page_topics = [
+            "系统架构总则与多活容灾隔离要求",
+            "身份鉴权与最小权限访问控制矩阵",
+            "存储加密与主密钥周期性轮换规程",
+            "检索审计日志留存与不可篡改校验",
+            "高可用流量调度与熔断限流治理",
+            "离线内网发布核验与回滚演练规范",
+        ]
         app.state.vision_registry.register(
             PaddleOCRProvider(
                 transport=lambda payload: {
-                    "text": f"第{payload['page_no']}页 扫描规范正文 PIXEL-BUDGET-P{payload['page_no']}",
+                    "text": (
+                        f"第{payload['page_no']}页 {page_topics[(int(payload['page_no']) - 1) % len(page_topics)]}："
+                        f"详细规定该阶段在线服务与离线构建的质量门禁要求（PIXEL-BUDGET-P{payload['page_no']}）。"
+                    ),
                     "bbox_precision": BBoxPrecision.EXACT_ELEMENT.value,
                     "confidence": 0.95,
                 },
@@ -1546,13 +1569,15 @@ def test_windowed_pass_runner_70_pages_stitching_heading_and_pixel_shrink(isolat
                 run_uid=queued_data["run_uid"],
                 storage_client=app.state.rustfs_client,
                 vision_registry=app.state.vision_registry,
+                opensearch_gateway=app.state.opensearch_gateway,
+                model_gateway=app.state.model_gateway,
                 window_budget=tight_budget,
                 settings=app.state.settings,
             )
 
         shrunk_exec = asyncio.run(_run_with_tight_pixel_budget())
         assert shrunk_exec is not None
-        assert shrunk_exec["status"] == "completed"
+        assert shrunk_exec["status"] == "completed", shrunk_exec
 
         shrunk_run = client.get(f"/v1/runs/{queued_data['run_uid']}", headers=hdrs).json()["data"]
         shrunk_cps = shrunk_run["checkpoint"]["window_checkpoints"]
@@ -1597,6 +1622,20 @@ def test_celery_worker_default_vision_registry_uses_model_gateway_and_multipage_
 
     def _mock_http_handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
+        if request.url.path == "/v1/embeddings":
+            inputs = body.get("input", [])
+            if isinstance(inputs, str):
+                inputs = [inputs]
+            data = [
+                {"index": idx, "embedding": deterministic_unit_vector(str(item), dim=worker_cfg.MODEL_EMBEDDING_DIMENSIONS)} for idx, item in enumerate(inputs)
+            ]
+            return httpx.Response(status_code=200, json={"data": data})
+        if request.url.path == "/v1/rerank":
+            docs = body.get("documents", [])
+            return httpx.Response(
+                status_code=200,
+                json={"results": [{"index": idx, "relevance_score": max(0.05, 0.9 - idx * 0.05)} for idx in range(len(docs))]},
+            )
         gateway_requests.append((str(request.url), body))
         page_no = int(body["page_no"])
         return httpx.Response(
@@ -1643,6 +1682,7 @@ def test_celery_worker_default_vision_registry_uses_model_gateway_and_multipage_
                 png_queued["run_uid"],
                 storage_client=app.state.rustfs_client,
                 vision_registry=None,
+                opensearch_gateway=app.state.opensearch_gateway,
                 settings=worker_cfg,
             ),
         )
@@ -1684,6 +1724,7 @@ def test_celery_worker_default_vision_registry_uses_model_gateway_and_multipage_
                 tiff_queued["run_uid"],
                 storage_client=app.state.rustfs_client,
                 vision_registry=None,
+                opensearch_gateway=app.state.opensearch_gateway,
                 settings=worker_cfg,
             ),
         )

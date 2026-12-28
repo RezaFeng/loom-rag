@@ -12,6 +12,7 @@ from sqlalchemy import or_, select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import BaseConfig, get_config
 from app.core.custom_exception import CustomException
 from app.core.domain_contracts import STATE_MACHINES
 from app.core.enums import (
@@ -27,9 +28,10 @@ from app.core.transitions import (
     default_clock,
     normalize_clock_time,
 )
+from app.integrations.opensearch import OpenSearchGateway
 from app.models.document import KbActivePointer, KbDocument, KbDocVersion
 from app.models.lineage import KbDocReference
-from app.retrieval.index_backend import chunk_index_store
+from app.services.publication.delivery import dispatch_single_outbox_event
 from app.services.publication.mutations import update_build_metadata_in_tx
 from app.services.vocabulary.rules import deactivate_rules_for_document
 from app.services.vocabulary.tags import upsert_canonical_tags
@@ -1035,9 +1037,10 @@ async def update_document_metadata(
     doc_uid: str,
     tags: list[str] | None = None,
     directory_id: str | None = None,
-    store: Any = None,
+    opensearch_gateway: OpenSearchGateway | None = None,
+    settings: BaseConfig | None = None,
 ) -> dict[str, Any]:
-    """在 documents 域协调更新文档标签与目录，委托 publication 与 vocabulary 域落库并刷新内存索引。"""
+    """在 documents 域协调更新文档标签与目录，原子写入构建清单与 UPDATE_TAGS Outbox 并同步 OpenSearch。"""
     doc = (
         await db.execute(
             select(KbDocument).where(
@@ -1068,9 +1071,9 @@ async def update_document_metadata(
         doc.directory_uid = directory_id
 
     normalized_facets = sorted(_normalize_caller_tag_facets(tags)) if tags is not None else None
-    updated_chunks: list[Any] = []
+    outbox_event = None
     if effective_build_uid:
-        updated_chunks = await update_build_metadata_in_tx(
+        outbox_event = await update_build_metadata_in_tx(
             db,
             tenant_id=tenant_id,
             kb_id=kb_id,
@@ -1087,9 +1090,15 @@ async def update_document_metadata(
             await upsert_canonical_tags(db, tenant_id=tenant_id, kb_id=kb_id, tags=dim_map)
 
     await db.commit()
-    active_store = store or chunk_index_store
-    if normalized_facets is not None and effective_build_uid and updated_chunks:
-        active_store.hydrate_build_from_rows(tenant_id, kb_id, doc_uid, effective_build_uid, updated_chunks)
+    if outbox_event is not None:
+        cfg = settings or get_config()
+        if opensearch_gateway is not None or getattr(cfg, "OPENSEARCH_ENABLED", False):
+            await dispatch_single_outbox_event(
+                db,
+                outbox_event,
+                opensearch_gateway=opensearch_gateway,
+                settings=cfg,
+            )
 
     return {
         "doc_uid": doc.doc_uid,

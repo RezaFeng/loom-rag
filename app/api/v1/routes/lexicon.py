@@ -7,7 +7,7 @@
 from email.utils import format_datetime
 from typing import Annotated
 
-from fastapi import APIRouter, Body, Depends, Header
+from fastapi import APIRouter, Body, Depends, Header, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -77,6 +77,7 @@ async def get_ik_ext_dict(
     summary="触发语料词库冷启动扫描与幂等入库",
 )
 async def trigger_lexicon_bootstrap(
+    request: Request,
     scope: Annotated[TenantScope, Depends(require_admin_scope)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
     payload: Annotated[LexiconBootstrapIn | None, Body()] = None,
@@ -91,6 +92,8 @@ async def trigger_lexicon_bootstrap(
         max_terms=opts.max_terms,
         min_term_len=opts.min_term_len,
         max_term_len=opts.max_term_len,
+        storage_client=getattr(request.app.state, "rustfs_client", None),
+        settings=getattr(request.app.state, "settings", None),
     )
     return api_response(data=result)
 

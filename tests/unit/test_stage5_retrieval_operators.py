@@ -42,7 +42,9 @@ from app.profiles.policies import (
     POLICY_CURRENT_VERSION,
     POLICY_SOURCE_REQUIRED,
 )
-from app.retrieval.index_backend import HybridChunkIndexStore, compute_sparse_vector
+from tests.fakes import InMemoryOpenSearchGateway
+from tests.fakes.docpack_helper import index_test_chunks
+from tests.fakes.embedding_fake import deterministic_unit_vector
 
 _PIPELINES_DIR = Path(__file__).resolve().parents[2] / "pipelines"
 
@@ -119,7 +121,6 @@ def _make_chunk(
         tag_facets=list(tag_facets or ["org_domain:信息安全"]),
         prov_boxes=boxes,
         token_count=token_count,
-        token_vector=compute_sparse_vector(f"{doc_title} {heading_path} {chunk_text}"),
     )
 
 
@@ -368,14 +369,13 @@ def test_compiler_validation_40031_40032_and_yaml_digest_parity() -> None:
 
 def test_query_analyze_and_query_route_operators() -> None:
     """验证 query.analyze@1.0.0 与 query.route@1.0.0 的文号/条款/同义词解析、四级路由及显式覆写。"""
-    handlers = build_retrieve_handlers(HybridChunkIndexStore())
+    handlers = build_retrieve_handlers()
     analyze = handlers["query.analyze@1.0.0"]
     route = handlers["query.route@1.0.0"]
 
     ctx: dict[str, Any] = {
         "synonyms": {"认证": ["双因素鉴权"]},
         "legacy_subtokens": {"审计日志": ("审计", "日志")},
-        "allowed_build_uids": ("build-active-1",),
     }
     plan = analyze("ISO/IEC 27001-2025 第4.2条 认证与审计日志要求", {}, ctx)
     assert isinstance(plan, QueryPlan)
@@ -384,7 +384,6 @@ def test_query_analyze_and_query_route_operators() -> None:
     assert plan.year == 2025
     assert "双因素鉴权" in plan.expanded_terms
     assert ("审计", "日志") in plan.legacy_phrase_pairs
-    assert plan.allowed_build_uids == ("build-active-1",)
     assert ctx["_query_plan"] is plan
 
     routed_exact = route(plan, {}, ctx)
@@ -404,8 +403,8 @@ def test_query_analyze_and_query_route_operators() -> None:
 
 
 def test_recall_bm25_dense_opensearch_and_anchor_handlers() -> None:
-    """验证 recall.bm25、recall.dense、recall.opensearch 与 recall.anchor 的构建下推与故障回退。"""
-    store = HybridChunkIndexStore()
+    """PR14: 验证 recall.bm25 / recall.dense / recall.opensearch / recall.anchor 单轨 OpenSearch 召回与无网关 fail-closed。"""
+    fake_os = InMemoryOpenSearchGateway()
     c_active_title = _make_chunk(
         "chk-title",
         doc_uid="doc-a",
@@ -419,7 +418,7 @@ def test_recall_bm25_dense_opensearch_and_anchor_handlers() -> None:
     c_active_body = _make_chunk(
         "chk-body",
         doc_uid="doc-b",
-        build_uid="build-v2",
+        build_uid="build-b-v2",
         doc_title="日常办公制度",
         heading_path="第4.2条 补充说明",
         chunk_text="ISO/IEC 27001 第4.2条 涉及数据容灾切换演练与硬件令牌校验。",
@@ -436,46 +435,42 @@ def test_recall_bm25_dense_opensearch_and_anchor_handlers() -> None:
         std_code="CORP_101",
         doc_year=2020,
     )
-    store.upsert_build("t-unit", "kb-unit", "doc-a", "build-v2", [c_active_title])
-    store.upsert_build("t-unit", "kb-unit", "doc-b", "build-v2", [c_active_body])
-    store.upsert_build("t-unit", "kb-unit", "doc-a", "build-v1-stale", [c_stale_v1])
+    asyncio.run(index_test_chunks(fake_os, tenant_id="t-unit", kb_id="kb-unit", chunks=[c_active_title, c_active_body, c_stale_v1]))
 
-    # 1. 本地 BM25 / Dense / Anchor + allowed_build_uids 下推
-    local_handlers = build_retrieve_handlers(store)
+    # 1. 单轨 OpenSearch BM25 / Dense / Anchor + exclude_build_uids(must_not)
+    os_handlers = build_retrieve_handlers(opensearch_gateway=fake_os)
     ctx_base: dict[str, Any] = {
         "tenant_id": "t-unit",
         "kb_id": "kb-unit",
-        "allowed_build_uids": ("build-v2",),
+        "active_generation": 1,
+        "_exclude_build_uids": ("build-v1-stale",),
     }
 
-    plan_lex = local_handlers["query.analyze@1.0.0"]("数据容灾切换演练", {}, ctx_base)
-    bm25_hits = asyncio.run(local_handlers["recall.bm25@1.0.0"](plan_lex, {"limit": 10}, ctx_base))
+    plan_lex = os_handlers["query.analyze@1.0.0"]("数据容灾切换演练", {}, ctx_base)
+    plan_lex.query_vector = deterministic_unit_vector("数据容灾切换演练", dim=1024)
+    bm25_hits = asyncio.run(os_handlers["recall.bm25@1.0.0"](plan_lex, {"limit": 10}, ctx_base))
     assert len(bm25_hits) == 2
     assert bm25_hits[0].chunk.chunk_uid == "chk-title"  # doc_title^3.0 权重高于正文
-    assert all(h.chunk.build_uid == "build-v2" for h in bm25_hits)
+    assert all(h.chunk.build_uid in {"build-v2", "build-b-v2"} for h in bm25_hits)
 
-    # 空 allowed_build_uids 白名单必须返回空列表
-    ctx_empty_builds = {**ctx_base, "allowed_build_uids": ()}
-    assert asyncio.run(local_handlers["recall.bm25@1.0.0"](plan_lex, {"limit": 10}, ctx_empty_builds)) == []
-    assert asyncio.run(local_handlers["recall.dense@1.0.0"](plan_lex, {"limit": 10}, ctx_empty_builds)) == []
-
-    dense_hits = asyncio.run(local_handlers["recall.dense@1.0.0"](plan_lex, {"limit": 10}, ctx_base))
+    dense_hits = asyncio.run(os_handlers["recall.dense@1.0.0"](plan_lex, {"limit": 10}, ctx_base))
     assert dense_hits
-    assert all(h.chunk.build_uid == "build-v2" for h in dense_hits)
+    assert all(h.chunk.build_uid in {"build-v2", "build-b-v2"} for h in dense_hits)
 
-    plan_anchor = local_handlers["query.analyze@1.0.0"]("ISO/IEC 27001-2025 第4.2条", {}, ctx_base)
-    anchor_hits = asyncio.run(local_handlers["recall.anchor@1.0.0"](plan_anchor, {"limit": 10}, ctx_base))
+    plan_anchor = os_handlers["query.analyze@1.0.0"]("ISO/IEC 27001-2025 第4.2条", {}, ctx_base)
+    anchor_hits = asyncio.run(os_handlers["recall.anchor@1.0.0"](plan_anchor, {"limit": 10}, ctx_base))
     assert len(anchor_hits) == 1
     assert anchor_hits[0].chunk.chunk_uid == "chk-body"
     assert anchor_hits[0].protected is True
 
-    # recall.opensearch 无网关且 fallback_to_local=False 时抛 50312
+    # 无 OpenSearch 网关时强制 fail-closed 抛 50312（零本地兜底）
+    no_gw_handlers = build_retrieve_handlers(opensearch_gateway=None)
     with pytest.raises(CustomException) as exc_no_os:
-        asyncio.run(local_handlers["recall.opensearch@1.0.0"](plan_anchor, {"limit": 10, "fallback_to_local": False}, ctx_base))
+        asyncio.run(no_gw_handlers["recall.opensearch@1.0.0"](plan_anchor, {"limit": 10}, ctx_base))
     assert exc_no_os.value.status_code == 503
-    assert exc_no_os.value.custom_code == 50312
+    assert exc_no_os.value.custom_code == 50310
 
-    # 2. OpenSearch 正常路径（验证 build_uid terms 下推与 protected 锚点）
+    # 2. OpenSearch DSL 验证：仅过滤 (tenant_id, kb_id, generation)，严禁下发 build_uid terms 白名单
     stub_os_ok = _StubOpenSearchClient(
         sources=[
             {
@@ -498,65 +493,33 @@ def test_recall_bm25_dense_opensearch_and_anchor_handlers() -> None:
                 "token_count": 30,
                 "_mock_score": 2.4,
             },
-            {
-                "chunk_uid": "chk-stale",
-                "tenant_id": "t-unit",
-                "kb_id": "kb-unit",
-                "doc_uid": "doc-a",
-                "doc_version": 1,
-                "build_uid": "build-v1-stale",
-                "chunk_index": 0,
-                "node_id": "n-0",
-                "doc_title": "旧版",
-                "heading_path": "旧版",
-                "chunk_text": "ISO/IEC 27001 第4.2条 旧版脏块",
-                "page_start": 1,
-                "std_code": "ISO/IEC_27001",
-                "doc_year": 2020,
-                "tag_facets": [],
-                "prov_boxes": [],
-                "token_count": 20,
-                "_mock_score": 5.0,
-            },
         ],
     )
-    os_handlers = build_retrieve_handlers(store, opensearch_gateway=OpenSearchGateway(client=stub_os_ok))
+    stub_handlers = build_retrieve_handlers(opensearch_gateway=OpenSearchGateway(client=stub_os_ok))
     os_ctx: dict[str, Any] = {
         "tenant_id": "t-unit",
         "kb_id": "kb-unit",
-        "allowed_build_uids": ("build-v2",),
+        "active_generation": 1,
     }
-    os_hits = asyncio.run(os_handlers["recall.opensearch@1.0.0"](plan_anchor, {"limit": 10}, os_ctx))
+    os_hits = asyncio.run(stub_handlers["recall.opensearch@1.0.0"](plan_anchor, {"limit": 10}, os_ctx))
     assert len(os_hits) == 1
     assert os_hits[0].chunk.chunk_uid == "chk-body"
     assert os_hits[0].protected is True
     assert os_ctx["_retrieval_backend"] == "opensearch"
     filters_sent = stub_os_ok.recorded_bodies[0]["query"]["bool"]["filter"]
-    assert {"terms": {"build_uid": ["build-v2"]}} in filters_sent
+    assert not any("build_uid" in str(flt) for flt in filters_sent)
 
-    # 3. OpenSearch 故障时 fallback_to_local=True 触发单次回填与降级记录；False 时向上抛异常
-    hydrated_calls = 0
-
-    async def _hydrate_cb() -> int:
-        nonlocal hydrated_calls
-        hydrated_calls += 1
-        return 2
-
+    # 3. OpenSearch 故障时直接 fail-closed 抛 503/50310，严禁静默回退本地索引
     stub_os_fail = _StubOpenSearchClient(fail_with=RuntimeError("opensearch cluster unreachable"))
-    fail_handlers = build_retrieve_handlers(
-        store,
-        opensearch_gateway=OpenSearchGateway(client=stub_os_fail),
-        local_hydration_callback=_hydrate_cb,
-    )
-    fb_ctx = dict(ctx_base)
-    fb_hits = asyncio.run(fail_handlers["recall.opensearch@1.0.0"](plan_lex, {"limit": 10, "fallback_to_local": True}, fb_ctx))
-    assert len(fb_hits) == 2
-    assert hydrated_calls == 1
-    assert fb_ctx["_retrieval_backend"] == "local_hybrid_store_fallback"
-    assert any("recall.opensearch_fallback_local" in r for r in fb_ctx["_degradation_reasons"])
-
-    with pytest.raises(RuntimeError, match="opensearch cluster unreachable"):
-        asyncio.run(fail_handlers["recall.dense@1.0.0"](plan_lex, {"limit": 10, "fallback_to_local": False}, dict(ctx_base)))
+    fail_handlers = build_retrieve_handlers(opensearch_gateway=OpenSearchGateway(client=stub_os_fail))
+    with pytest.raises(CustomException) as exc_os_fail:
+        asyncio.run(fail_handlers["recall.opensearch@1.0.0"](plan_lex, {"limit": 10}, dict(ctx_base)))
+    assert exc_os_fail.value.status_code == 503
+    assert exc_os_fail.value.custom_code == 50310
+    with pytest.raises(CustomException) as exc_dense_fail:
+        asyncio.run(fail_handlers["recall.dense@1.0.0"](plan_lex, {"limit": 10}, dict(ctx_base)))
+    assert exc_dense_fail.value.status_code == 503
+    assert exc_dense_fail.value.custom_code == 50310
 
 
 def test_gate_pg_visibility_fail_closed_and_filtering() -> None:
@@ -572,7 +535,7 @@ def test_gate_pg_visibility_fail_closed_and_filtering() -> None:
     ]
 
     # 1. 未注入回调 -> 50311 fail-closed
-    handlers_no_cb = build_retrieve_handlers(HybridChunkIndexStore())
+    handlers_no_cb = build_retrieve_handlers()
     with pytest.raises(CustomException) as exc_missing:
         asyncio.run(handlers_no_cb["gate.pg_visibility@1.0.0"](raw_hits, {}, {}))
     assert exc_missing.value.status_code == 503
@@ -582,7 +545,7 @@ def test_gate_pg_visibility_fail_closed_and_filtering() -> None:
     async def _broken_gate(_hits: list[RecallHit]) -> tuple[list[RecallHit], dict[str, DocVisibilitySnapshot]]:
         raise RuntimeError("postgres connection refused")
 
-    handlers_err = build_retrieve_handlers(HybridChunkIndexStore(), visibility_gate_callback=_broken_gate)
+    handlers_err = build_retrieve_handlers(visibility_gate_callback=_broken_gate)
     with pytest.raises(CustomException) as exc_broken:
         asyncio.run(handlers_err["gate.pg_visibility@1.0.0"](raw_hits, {}, {}))
     assert exc_broken.value.status_code == 503
@@ -594,7 +557,7 @@ def test_gate_pg_visibility_fail_closed_and_filtering() -> None:
         verified = [h for h in hits if h.chunk.doc_uid == "doc-ok" and h.chunk.doc_version == 2 and h.chunk.build_uid == "b-2"]
         return (verified, {"doc-ok": snap_ok})
 
-    handlers_ok = build_retrieve_handlers(HybridChunkIndexStore(), visibility_gate_callback=_strict_gate)
+    handlers_ok = build_retrieve_handlers(visibility_gate_callback=_strict_gate)
     ctx: dict[str, Any] = {}
     verified = asyncio.run(handlers_ok["gate.pg_visibility@1.0.0"](raw_hits, {"deduplicate": True}, ctx))
     assert len(verified) == 1
@@ -655,7 +618,6 @@ def test_fusion_rrf_dbsf_amends_and_hierarchy_ref_walk_operators() -> None:
         return extras[:max_extra]
 
     handlers = build_retrieve_handlers(
-        HybridChunkIndexStore(),
         amends_callback=_amends_cb,
         hierarchy_ref_walk_callback=_walk_cb,
         active_policies=(POLICY_CURRENT_VERSION, POLICY_SOURCE_REQUIRED, POLICY_AMENDS_CO_RECALL),
@@ -701,7 +663,7 @@ def test_fusion_rrf_dbsf_amends_and_hierarchy_ref_walk_operators() -> None:
 
 def test_recall_stat_multihop_operator() -> None:
     """验证 recall.stat_multihop@1.0.0 高 IDF 二跳补召回、二次可见性门控及非 DeepMultiHop 跳过逻辑。"""
-    store = HybridChunkIndexStore()
+    fake_os = InMemoryOpenSearchGateway()
     c_seed = _make_chunk(
         "chk-seed",
         doc_uid="doc-seed",
@@ -726,16 +688,14 @@ def test_recall_stat_multihop_operator() -> None:
         heading_path="旧版",
         chunk_text="QUORUM_LEASE_EXPIRED 历史废止条款。",
     )
-    store.upsert_build("t-unit", "kb-unit", "doc-seed", "b-seed", [c_seed])
-    store.upsert_build("t-unit", "kb-unit", "doc-hop2", "b-hop2", [c_hop2])
-    store.upsert_build("t-unit", "kb-unit", "doc-hidden", "b-hidden", [c_hop2_hidden])
+    asyncio.run(index_test_chunks(fake_os, tenant_id="t-unit", kb_id="kb-unit", chunks=[c_seed, c_hop2, c_hop2_hidden]))
 
     async def _gate_cb(hits: list[RecallHit]) -> tuple[list[RecallHit], dict[str, DocVisibilitySnapshot]]:
         verified = [h for h in hits if h.chunk.doc_uid != "doc-hidden"]
         snaps = {h.chunk.doc_uid: _make_snapshot(h.chunk.doc_uid, active_build_uid=h.chunk.build_uid) for h in verified}
         return (verified, snaps)
 
-    handlers = build_retrieve_handlers(store, visibility_gate_callback=_gate_cb)
+    handlers = build_retrieve_handlers(opensearch_gateway=fake_os, visibility_gate_callback=_gate_cb)
     seed_hits = [_make_hit(c_seed, score=0.35, channel="bm25")]
 
     # 1. StandardHybrid 且 force=False 不触发二跳
@@ -821,7 +781,7 @@ def test_rank_cross_encoder_remote_timeout_fallback_dpp_and_mmr() -> None:
         base_url="http://mock-reranker.internal",
         transport=httpx.MockTransport(_fast_rerank_handler),
     )
-    remote_handlers = build_retrieve_handlers(HybridChunkIndexStore(), model_gateway=fast_gw, reranker_model="bge-reranker-v2")
+    remote_handlers = build_retrieve_handlers(model_gateway=fast_gw, reranker_model="bge-reranker-v2")
     reranked = asyncio.run(remote_handlers["rank.cross_encoder@1.0.0"]([plan, hits], {"limit": 10}, {}))
     assert len(rerank_requests) == 1
     assert rerank_requests[0]["model"] == "bge-reranker-v2"
@@ -860,10 +820,10 @@ def test_rank_cross_encoder_remote_timeout_fallback_dpp_and_mmr() -> None:
         ],
         "output": "reranked",
     }
-    store = HybridChunkIndexStore()
-    store.upsert_build("t-unit", "kb-unit", "doc-exact", "build-1", [c_exact])
+    fake_os = InMemoryOpenSearchGateway()
+    asyncio.run(index_test_chunks(fake_os, tenant_id="t-unit", kb_id="kb-unit", chunks=[c_exact]))
     compiled_mini = compile_pipeline(mini_dag, registry=registry)
-    slow_handlers = build_retrieve_handlers(store, model_gateway=slow_gw, reranker_model="bge-reranker-v2")
+    slow_handlers = build_retrieve_handlers(opensearch_gateway=fake_os, model_gateway=slow_gw, reranker_model="bge-reranker-v2")
     out_hits, traces = asyncio.run(
         execute_pipeline(
             compiled=compiled_mini,
@@ -962,7 +922,6 @@ def test_evidence_pack_policies_source_required_and_token_budget() -> None:
     ]
 
     handlers = build_retrieve_handlers(
-        HybridChunkIndexStore(),
         active_policies=(POLICY_CURRENT_VERSION, POLICY_SOURCE_REQUIRED, POLICY_AMENDS_CO_RECALL),
     )
     ctx: dict[str, Any] = {

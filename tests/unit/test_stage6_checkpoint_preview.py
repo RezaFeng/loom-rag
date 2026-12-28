@@ -45,6 +45,7 @@ from app.services.evidence.reader import (
     get_document_page_preview,
 )
 from app.services.ingestion.worker_runner import run_ingest_worker_job
+from tests.fakes import DeterministicEmbeddingGateway, InMemoryOpenSearchGateway
 from tests.ingest_support import create_ingest_app, submit_with_test_worker
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -311,6 +312,8 @@ def test_execute_claimed_ingest_run_persists_rustfs_checkpoints_and_resumes_on_r
                 doc_uid=doc_uid,
                 run_uid=run_uid,
                 storage_client=storage,
+                opensearch_gateway=InMemoryOpenSearchGateway(),
+                model_gateway=DeterministicEmbeddingGateway(),
                 window_budget=WindowBudgetConfig(max_window_pages=1),
             )
             assert result is not None
@@ -910,6 +913,8 @@ def test_post_pipeline_cancel_race_atomic_cas_blocks_promotion(
                         assert cancel_out["run_status"] == IngestRunStatus.CANCELLED.value
                 return res
 
+            fake_os = InMemoryOpenSearchGateway()
+            fake_embed = DeterministicEmbeddingGateway()
             storage.put_object = _put_docpack_with_concurrent_cancel  # type: ignore[method-assign]
             cancelled_result = await run_ingest_worker_job(
                 db_session.AsyncSessionLocal,
@@ -918,6 +923,8 @@ def test_post_pipeline_cancel_race_atomic_cas_blocks_promotion(
                 doc_uid=doc_uid,
                 run_uid=run_uid_v2,
                 storage_client=storage,
+                opensearch_gateway=fake_os,
+                model_gateway=fake_embed,
             )
             storage.put_object = real_put  # type: ignore[method-assign]
             assert docpack_cancel_triggered["done"] is True
@@ -957,6 +964,8 @@ def test_post_pipeline_cancel_race_atomic_cas_blocks_promotion(
                 doc_uid=doc_uid,
                 run_uid=run_uid_v3,
                 storage_client=storage,
+                opensearch_gateway=fake_os,
+                model_gateway=fake_embed,
                 before_stage_hook=_cancel_before_publish,
             )
             assert cas_race_triggered["done"] is True

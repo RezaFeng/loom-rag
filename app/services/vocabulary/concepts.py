@@ -17,6 +17,7 @@ from sqlalchemy import or_, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import BaseConfig, get_config
 from app.core.custom_exception import CustomException
 from app.core.enums import (
     ConceptRelationType,
@@ -24,8 +25,10 @@ from app.core.enums import (
     DocumentLifecycleStatus,
     OntologyReviewStatus,
 )
+from app.integrations.opensearch import OpenSearchGateway
+from app.integrations.storage import RustFSClient
 from app.models.base import shanghai_datetime, shanghai_now
-from app.models.document import KbActivePointer, KbDocChunk, KbDocument
+from app.models.document import KbActivePointer, KbDocument
 from app.models.lineage import KbDocReference
 from app.models.ontology import KbConcept, KbEntity, KbOntologyRule
 from app.ontology.applicability import ClauseApplicabilityRule, evaluate_clauses_with_isolation
@@ -39,7 +42,8 @@ from app.ontology.hierarchy import (
 )
 from app.ontology.validator import validate_assertion_payload
 from app.pipelines.contracts import ChunkRecord, QueryPlan, RecallHit
-from app.retrieval.index_backend import HybridChunkIndexStore, chunk_record_from_orm
+from app.retrieval.opensearch_recall import search_opensearch_bm25
+from app.services.publication.chunk_loader import load_build_chunks, load_builds_chunks_map
 from app.services.vocabulary.rules import (
     close_open_approved_rules,
     create_ontology_rule,
@@ -1753,11 +1757,12 @@ async def recall_chunks_by_concepts(
     kb_id: str,
     query_plan: QueryPlan,
     expanded_concept_uids: Sequence[str],
-    index_store: HybridChunkIndexStore,
-    allowed_build_uids: Sequence[str] | None = None,
+    storage: RustFSClient,
+    opensearch_gateway: OpenSearchGateway,
+    active_generation: int = 1,
     limit: int = 30,
 ) -> list[RecallHit]:
-    """按扩展概念闭包查询已批准断言与概念实体关联的生效文档切块，构造概念召回通道命中。"""
+    """按扩展概念闭包查询已批准断言（RustFS DocPack）与 OpenSearch 词面概念召回命中。"""
     concept_uids = [str(uid).strip() for uid in expanded_concept_uids if str(uid).strip()]
     if not concept_uids:
         _, seeds = await load_concept_nodes_and_seeds(session, tenant_id, kb_id, query_plan.raw_query)
@@ -1807,7 +1812,6 @@ async def recall_chunks_by_concepts(
         )
     ]
 
-    allowed_build_set = set(allowed_build_uids) if allowed_build_uids is not None else None
     today = now_ts.date()
     candidate_doc_uids = sorted({row.doc_uid for row in visible_assertions if row.doc_uid})
     eligible_docs_by_uid: dict[str, KbDocument] = {}
@@ -1820,13 +1824,9 @@ async def recall_chunks_by_concepts(
             KbDocument.kb_id == kb_id,
             KbDocument.doc_uid.in_(candidate_doc_uids),
             KbDocument.active_version > 0,
-            KbDocument.lifecycle_status != DocumentLifecycleStatus.DELETED.value,
+            KbDocument.lifecycle_status == DocumentLifecycleStatus.ACTIVE.value,
+            or_(KbDocument.effective_date.is_(None), KbDocument.effective_date <= today),
         )
-        if allowed_build_set is None:
-            doc_stmt = doc_stmt.where(
-                KbDocument.lifecycle_status == DocumentLifecycleStatus.ACTIVE.value,
-                or_(KbDocument.effective_date.is_(None), KbDocument.effective_date <= today),
-            )
         docs = list((await session.execute(doc_stmt.order_by(KbDocument.doc_uid.asc()))).scalars().all())
         ptr_rows = (
             await session.execute(
@@ -1848,10 +1848,7 @@ async def recall_chunks_by_concepts(
             resolved_build = pointer_map.get(doc.doc_uid) or doc.active_build_uid
             if not resolved_build:
                 continue
-            if allowed_build_set is not None:
-                if resolved_build not in allowed_build_set:
-                    continue
-            elif not _is_doc_currently_visible(doc, today=today):
+            if not _is_doc_currently_visible(doc, today=today):
                 continue
             eligible_docs_by_uid[doc.doc_uid] = doc
             effective_build_by_doc[doc.doc_uid] = resolved_build
@@ -1880,25 +1877,14 @@ async def recall_chunks_by_concepts(
             if not build_uid:
                 continue
 
-            doc_chunks = index_store.list_doc_chunks(tenant_id, kb_id, doc.doc_uid, build_uid=build_uid)
-            if not doc_chunks:
-                chunk_rows = list(
-                    (
-                        await session.execute(
-                            select(KbDocChunk)
-                            .where(
-                                KbDocChunk.tenant_id == tenant_id,
-                                KbDocChunk.kb_id == kb_id,
-                                KbDocChunk.doc_uid == doc.doc_uid,
-                                KbDocChunk.build_uid == build_uid,
-                            )
-                            .order_by(KbDocChunk.chunk_index.asc()),
-                        )
-                    )
-                    .scalars()
-                    .all(),
-                )
-                doc_chunks = [chunk_record_from_orm(item) for item in chunk_rows]
+            doc_chunks = await load_build_chunks(
+                session,
+                storage=storage,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                doc_uid=doc.doc_uid,
+                build_uid=build_uid,
+            )
 
             preferred_nodes = preferred_nodes_by_doc.get(doc.doc_uid, set())
             matched_chunks = [c for c in doc_chunks if c.node_id in preferred_nodes] if preferred_nodes else doc_chunks
@@ -1922,8 +1908,8 @@ async def recall_chunks_by_concepts(
                 if len(hits) >= max(1, limit):
                     return hits
 
-    # 若未通过显式断言命中足够切块，则按概念名称/实体别称在生效切块中补充词面概念召回。
-    if len(hits) < max(1, limit) and allowed_build_set:
+    # 若未通过显式断言命中足够切块，则按概念名称/实体别称经 OpenSearch 倒排索引补充词面概念召回。
+    if len(hits) < max(1, limit):
         concepts = list(
             (
                 await session.execute(
@@ -1962,33 +1948,31 @@ async def recall_chunks_by_concepts(
         terms = {t for t in terms if len(t) >= 2}
 
         if terms:
-            chunk_rows = list(
-                (
-                    await session.execute(
-                        select(KbDocChunk)
-                        .where(
-                            KbDocChunk.tenant_id == tenant_id,
-                            KbDocChunk.kb_id == kb_id,
-                            KbDocChunk.build_uid.in_(sorted(allowed_build_set)),
-                        )
-                        .order_by(KbDocChunk.doc_uid.asc(), KbDocChunk.chunk_index.asc()),
-                    )
-                )
-                .scalars()
-                .all(),
+            sorted_terms = sorted(terms)[:32]
+            concept_plan = QueryPlan(
+                raw_query=" ".join(sorted_terms),
+                expanded_terms=sorted_terms,
             )
-            for chunk_row in chunk_rows:
-                if chunk_row.chunk_uid in seen_chunk_uids:
+            os_hits = await search_opensearch_bm25(
+                opensearch_gateway,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                query_plan=concept_plan,
+                limit=max(1, limit),
+                generation=active_generation,
+            )
+            for os_hit in os_hits:
+                if os_hit.chunk.chunk_uid in seen_chunk_uids:
                     continue
-                lowered_text = chunk_row.content_text.lower()
+                lowered_text = os_hit.chunk.chunk_text.lower()
                 matched_count = sum(1 for term in terms if term in lowered_text)
                 if matched_count <= 0:
                     continue
-                seen_chunk_uids.add(chunk_row.chunk_uid)
+                seen_chunk_uids.add(os_hit.chunk.chunk_uid)
                 score = round(min(0.85, 0.45 + matched_count * 0.12), 6)
                 hits.append(
                     RecallHit(
-                        chunk=chunk_record_from_orm(chunk_row),
+                        chunk=os_hit.chunk,
                         score=score,
                         channel="concept_recall",
                         rank=len(hits) + 1,
@@ -2192,8 +2176,10 @@ async def extract_candidate_assertions_from_kb(
     kb_id: str,
     *,
     max_rules: int = 20,
+    storage_client: RustFSClient | None = None,
+    settings: BaseConfig | None = None,
 ) -> dict[str, Any]:
-    """扫描当前知识库生效文档切块中的规范性条款，自动抽取候选本体概念与待审核规则断言。"""
+    """扫描当前知识库生效文档 DocPack 切块中的规范性条款，自动抽取候选本体概念与待审核规则断言。"""
     docs = list(
         (
             await session.execute(
@@ -2228,22 +2214,27 @@ async def extract_candidate_assertions_from_kb(
     if not active_build_uids:
         return {"scanned_chunks": 0, "created_concepts": 0, "created_assertions": 0, "items": []}
 
-    chunks = list(
-        (
-            await session.execute(
-                select(KbDocChunk)
-                .where(
-                    KbDocChunk.tenant_id == tenant_id,
-                    KbDocChunk.kb_id == kb_id,
-                    KbDocChunk.build_uid.in_(active_build_uids),
-                )
-                .order_by(KbDocChunk.id.asc())
-                .limit(300),
-            )
+    owns_storage = storage_client is None
+    storage = storage_client or RustFSClient.from_settings(settings or get_config())
+    chunks: list[ChunkRecord] = []
+    try:
+        chunks_by_build = await load_builds_chunks_map(
+            session,
+            storage=storage,
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            build_uids=active_build_uids,
         )
-        .scalars()
-        .all(),
-    )
+        for b_uid in active_build_uids:
+            for item in chunks_by_build.get(b_uid, []):
+                chunks.append(item)
+                if len(chunks) >= 300:
+                    break
+            if len(chunks) >= 300:
+                break
+    finally:
+        if owns_storage:
+            await storage.close()
 
     existing_concepts = list(
         (
@@ -2297,14 +2288,14 @@ async def extract_candidate_assertions_from_kb(
     for chunk in chunks:
         if len(created_items) >= max_rules:
             break
-        raw_text = (chunk.raw_text or chunk.content_text or "").strip()
+        raw_text = (chunk.raw_text or chunk.chunk_text or "").strip()
         if len(raw_text) < 12:
             continue
         lowered = raw_text.lower()
         if not any(kw in lowered for kw in _RULE_TRIGGER_KEYWORDS):
             continue
 
-        heading = " / ".join(chunk.heading_path or []) or chunk.doc_title
+        heading = chunk.heading_path.strip() or chunk.doc_title
         subject_ref = f"{chunk.doc_title}#{chunk.node_id}"[:180]
         if subject_ref in existing_refs:
             continue
@@ -2335,7 +2326,7 @@ async def extract_candidate_assertions_from_kb(
                 {"__meta__": True, "conclusion": summary_text},
             ],
             except_if_json=[],
-            evidence_refs_json=[f"{chunk.doc_title} 第 {int(chunk.page_no)} 页"],
+            evidence_refs_json=[f"{chunk.doc_title} 第 {int(chunk.page_start)} 页"],
             review_status=OntologyReviewStatus.CANDIDATE.value,
             valid_from=now_naive,
             valid_to=None,

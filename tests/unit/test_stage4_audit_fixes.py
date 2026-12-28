@@ -46,6 +46,7 @@ from app.services.releases import (
     publish_kb_release,
     validate_single_pipeline,
 )
+from tests.fakes import DeterministicEmbeddingGateway, InMemoryOpenSearchGateway
 from tests.ingest_support import submit_with_test_worker
 from tests.unit.test_architecture_constraints import (
     API_ROOT,
@@ -337,6 +338,8 @@ def test_document_service_wires_heartbeat_and_prefer_layout_into_claimed_ingest(
                 run_uid=submit_res["run_uid"],
                 storage_client=storage,
                 vision_registry=vision_registry,
+                opensearch_gateway=InMemoryOpenSearchGateway(),
+                model_gateway=DeterministicEmbeddingGateway(dimensions=cfg.MODEL_EMBEDDING_DIMENSIONS),
                 window_budget=WindowBudgetConfig(max_window_pages=2),
                 settings=cfg,
             )

@@ -14,6 +14,7 @@ from typing import Any
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import BaseConfig, get_config
 from app.core.custom_exception import CustomException
 from app.core.enums import (
     ConceptRelationType,
@@ -22,9 +23,10 @@ from app.core.enums import (
     OntologyVerifyVerdict,
 )
 from app.documents.precheck import spec_diff_veto
+from app.integrations.storage import RustFSClient
 from app.models.access import KbAuditLog
 from app.models.base import shanghai_now
-from app.models.document import KbActivePointer, KbDocChunk, KbDocument
+from app.models.document import KbActivePointer, KbDocument
 from app.models.ontology import (
     KbConcept,
     KbOntologyAudit,
@@ -48,6 +50,7 @@ from app.ontology.quality_gate import (
     should_extract_ontology_from_content,
 )
 from app.services.access.service import record_audit_log
+from app.services.publication.chunk_loader import load_build_chunks
 from app.utils.uuid_tools import generate_uuid7
 
 _ACTIVE_ONTOLOGY_STATUSES = (
@@ -1227,6 +1230,8 @@ async def bootstrap_document_ontology_advisory(
     doc_version: int | None = None,
     build_uid: str | None = None,
     extra_candidates: Mapping[str, list[dict[str, Any]]] | None = None,
+    storage_client: RustFSClient | None = None,
+    settings: BaseConfig | None = None,
     auto_commit: bool = True,
 ) -> dict[str, Any]:
     """P2 后台异步本体冷启动：结构预筛跳过普通通知 -> 候选抽取 -> QualityGate -> 默认 ADVISORY 落库。"""
@@ -1259,22 +1264,25 @@ async def bootstrap_document_ontology_advisory(
         eff_build_uid = str(ptr or doc.active_build_uid or "")
     eff_version = int(doc_version or doc.active_version or doc.latest_version or 1)
 
-    chunks = list(
-        (
-            await db.execute(
-                select(KbDocChunk)
-                .where(
-                    KbDocChunk.tenant_id == tenant_id,
-                    KbDocChunk.kb_id == kb_id,
-                    KbDocChunk.doc_uid == doc_uid,
-                    KbDocChunk.build_uid == eff_build_uid,
-                )
-                .order_by(KbDocChunk.chunk_index.asc()),
+    owns_storage = storage_client is None
+    storage = storage_client or RustFSClient.from_settings(settings or get_config())
+    try:
+        chunks = (
+            await load_build_chunks(
+                db,
+                storage=storage,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                doc_uid=doc_uid,
+                build_uid=eff_build_uid,
             )
+            if eff_build_uid
+            else []
         )
-        .scalars()
-        .all(),
-    )
+    finally:
+        if owns_storage:
+            await storage.close()
+
     tables = list(
         (
             await db.execute(
@@ -1290,7 +1298,7 @@ async def bootstrap_document_ontology_advisory(
         .all(),
     )
 
-    chunk_texts = [str(c.content_text or "") for c in chunks]
+    chunk_texts = [str(c.chunk_text or "") for c in chunks]
     table_headers: list[list[str]] = []
     for tbl in tables:
         schema = tbl.schema_json if isinstance(tbl.schema_json, dict) else {}
@@ -1321,7 +1329,7 @@ async def bootstrap_document_ontology_advisory(
 
     seen_concept_codes: set[str] = set()
     for chunk in chunks:
-        text = str(chunk.content_text or "")
+        text = str(chunk.chunk_text or "")
         ref_id = f"{doc_uid}:v{eff_version}:{chunk.chunk_uid}"
         clause_fp = compute_clause_fingerprint(text)
         for match in _INLINE_TERM_PATTERN.finditer(text):

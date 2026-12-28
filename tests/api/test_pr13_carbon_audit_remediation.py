@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import io
+import json
 import math
 import time
 import zipfile
@@ -105,9 +106,13 @@ def test_p0_sec_01_gateway_hmac_binding_and_write_rbac(
     del isolated_db
     gw_secret = "gw-secret-test-key-with-sufficient-entropy-0123456789"
 
+    from tests.fakes import DeterministicEmbeddingGateway, InMemoryOpenSearchGateway
+
     with TestClient(app) as client:
         monkeypatch.setattr(app.state.settings, "AUTH_MODE", AuthMode.GATEWAY_HMAC)
         monkeypatch.setattr(app.state.settings, "AUTH_GATEWAY_HMAC_SECRET", gw_secret)
+        monkeypatch.setattr(app.state, "opensearch_gateway", InMemoryOpenSearchGateway(), raising=False)
+        monkeypatch.setattr(app.state, "model_gateway", DeterministicEmbeddingGateway(), raising=False)
         # 1. 合法 retrieve_only 签名调用写接口必须 403/40302
         ro_headers = _make_gateway_headers(
             secret=gw_secret,
@@ -529,7 +534,10 @@ def test_p0_perf_01_and_p1_search_01_bulk_chunking_413_split_and_hnsw_prefilter(
             size = int(body.get("size", 10))
             return {"hits": {"total": {"value": len(hits)}, "hits": hits[:size]}}
 
+    from tests.fakes import DeterministicEmbeddingGateway
+
     fake_os = _SplittingFakeOpenSearch()
+    fake_embed = DeterministicEmbeddingGateway(dimensions=8)
 
     async def _run() -> None:
         res = await index_and_verify_build(
@@ -541,15 +549,15 @@ def test_p0_perf_01_and_p1_search_01_bulk_chunking_413_split_and_hnsw_prefilter(
             generation=1,
             build_uid="build-bulk-1",
             chunks=chunks,
-            model_gateway=None,
-            embedding_model="",
+            model_gateway=fake_embed,  # type: ignore[arg-type]
+            embedding_model="test-embed-8d",
             embedding_dim=8,
         )
         assert res.verified is True
         # 250 条先按 200+50 拆批，200 条触 413 再二分为 100+100，最终 3 批 [100, 100, 50]
         assert fake_os.bulk_sizes == [100, 100, 50]
 
-        # 验证 search_opensearch_dense 使用 FAISS HNSW knn.dense_vec.filter pre-filter 且向量已 L2 归一化
+        # 验证 search_opensearch_dense 使用 FAISS HNSW knn.dense_vec.filter pre-filter 且向量已 L2 归一化（零 build_uid 白名单）
         fake_os.recorded_queries.clear()
         await search_opensearch_dense(
             fake_os,  # type: ignore[arg-type]
@@ -557,13 +565,13 @@ def test_p0_perf_01_and_p1_search_01_bulk_chunking_413_split_and_hnsw_prefilter(
             kb_id="kb-bulk",
             query_plan=QueryPlan(raw_query="bulk spec", intent="general", expanded_terms=[]),
             limit=5,
-            allowed_build_uids=["build-bulk-1"],
             query_vector=[3.0, 4.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
             generation=1,
         )
         assert len(fake_os.recorded_queries) == 1
         knn_spec = fake_os.recorded_queries[0]["query"]["bool"]["must"][0]["knn"][DENSE_VECTOR_FIELD]
         assert "filter" in knn_spec
+        assert "build_uid" not in json.dumps(knn_spec["filter"])
         assert math.isclose(math.sqrt(sum(v * v for v in knn_spec["vector"])), 1.0, rel_tol=1e-6)
 
     asyncio.run(_run())

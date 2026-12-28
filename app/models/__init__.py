@@ -9,7 +9,6 @@ from app.models.catalog import KbCatalog, KbDirectory
 from app.models.document import (
     KbActivePointer,
     KbDocBuild,
-    KbDocChunk,
     KbDocTree,
     KbDocument,
     KbDocVersion,
@@ -41,7 +40,6 @@ __all__ = [
     "KbCredential",
     "KbDirectory",
     "KbDocBuild",
-    "KbDocChunk",
     "KbDocReference",
     "KbDocTree",
     "KbDocVersion",

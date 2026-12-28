@@ -2,7 +2,7 @@
 # @Time    : 2026-12-24 16:09:00
 # @Author  : yangyuexiong
 # @File    : conftest.py
-"""全局测试夹具：隔离 SQLite 数据库并重置配置缓存。"""
+"""全局测试夹具：隔离 SQLite 数据库、RustFS 本地目录，并提供显式注入的内存 OpenSearch / Embedding 测试替身。"""
 
 import asyncio
 from collections.abc import Iterator
@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from app.core import config as config_module
 from app.db import session as db_session
 from app.models.base import Base
-from app.retrieval.index_backend import chunk_index_store
+from tests.fakes import DeterministicEmbeddingGateway, InMemoryOpenSearchGateway
 
 
 @pytest.fixture(autouse=True)
@@ -44,11 +44,21 @@ def isolated_db(tmp_path: Path) -> Iterator[Path]:
     old_engine = db_session.engine
     db_session.configure_engine(test_engine)
     config_module.get_config.cache_clear()
-    chunk_index_store.reset()
     try:
         yield db_file
     finally:
-        chunk_index_store.reset()
         asyncio.run(test_engine.dispose())
         db_session.configure_engine(old_engine)
         config_module.get_config.cache_clear()
+
+
+@pytest.fixture
+def fake_opensearch() -> InMemoryOpenSearchGateway:
+    """显式注入的内存 OpenSearch 网关测试替身（替代已退役的生产双轨内存索引）。"""
+    return InMemoryOpenSearchGateway()
+
+
+@pytest.fixture
+def fake_embedding() -> DeterministicEmbeddingGateway:
+    """显式注入的确定性 Embedding 网关测试替身（1024 维，无伪向量本地回退）。"""
+    return DeterministicEmbeddingGateway(dimensions=1024)

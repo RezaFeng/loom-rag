@@ -16,11 +16,14 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import BaseConfig, get_config
 from app.core.enums import DocumentLifecycleStatus
 from app.documents.precheck import spec_diff_veto
+from app.integrations.storage import RustFSClient
 from app.models.base import shanghai_datetime
-from app.models.document import KbActivePointer, KbDocChunk, KbDocument
+from app.models.document import KbActivePointer, KbDocument
 from app.models.ontology import KbConcept
+from app.services.publication.chunk_loader import load_builds_chunks_map
 from app.services.vocabulary.tags import (
     bulk_upsert_lexicon_concepts,
     query_active_lexicon_concepts,
@@ -289,8 +292,10 @@ async def bootstrap_corpus_lexicon(
     max_terms: int = 500,
     min_term_len: int = 2,
     max_term_len: int = 8,
+    storage_client: RustFSClient | None = None,
+    settings: BaseConfig | None = None,
 ) -> dict[str, Any]:
-    """扫描租户知识库活跃切块语料，确定性、幂等提取高频领域词条与行内同义词并写入 ``KbConcept``。"""
+    """扫描租户知识库活跃构建 DocPack 语料，确定性、幂等提取高频领域词条与行内同义词并写入 ``KbConcept``。"""
     active_docs = list(
         (
             await db.execute(
@@ -325,25 +330,25 @@ async def bootstrap_corpus_lexicon(
 
     chunk_texts: list[tuple[str, str]] = []
     if active_build_uids:
-        chunk_rows = list(
-            (
-                await db.execute(
-                    select(KbDocChunk.doc_uid, KbDocChunk.build_uid, KbDocChunk.doc_title, KbDocChunk.content_text)
-                    .where(
-                        KbDocChunk.tenant_id == tenant_id,
-                        KbDocChunk.kb_id == kb_id,
-                        KbDocChunk.build_uid.in_(active_build_uids),
-                    )
-                    .order_by(KbDocChunk.doc_uid.asc(), KbDocChunk.chunk_index.asc()),
-                )
-            ).all(),
-        )
-        for doc_uid, build_uid, doc_title, content_text in chunk_rows:
-            if (str(doc_uid), str(build_uid)) not in active_build_pairs:
-                continue
-            combined_text = f"{doc_title or ''}\n{content_text or ''}".strip()
-            if combined_text:
-                chunk_texts.append((str(doc_uid), combined_text))
+        owns_storage = storage_client is None
+        storage = storage_client or RustFSClient.from_settings(settings or get_config())
+        try:
+            chunks_by_build = await load_builds_chunks_map(
+                db,
+                storage=storage,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                build_uids=active_build_uids,
+            )
+        finally:
+            if owns_storage:
+                await storage.close()
+
+        for doc_uid, build_uid in sorted(active_build_pairs):
+            for chunk in chunks_by_build.get(build_uid, []):
+                combined_text = f"{chunk.doc_title or ''}\n{chunk.chunk_text or ''}".strip()
+                if combined_text:
+                    chunk_texts.append((doc_uid, combined_text))
 
     extracted_terms, extracted_synonyms = _extract_corpus_terms_and_synonyms(
         chunk_texts,

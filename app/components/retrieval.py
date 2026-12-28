@@ -4,13 +4,11 @@
 # @File    : retrieval.py
 """版本化在线检索算子规格与可执行处理句柄集合（16 个标准检索算子）。"""
 
-import asyncio
 from collections.abc import Awaitable, Callable, Collection
 from typing import Any
 
 from loguru import logger
 
-from app.core.config import get_config
 from app.core.custom_exception import CustomException
 from app.integrations.model_gateway import ModelGatewayClient
 from app.integrations.opensearch import OpenSearchGateway
@@ -23,7 +21,6 @@ from app.profiles.policies import (
 )
 from app.retrieval.citations import validate_and_pack_evidence
 from app.retrieval.fusion_dpp import fuse_adaptive_dbsf, fuse_rrf, rerank_cholesky_dpp
-from app.retrieval.index_backend import HybridChunkIndexStore, chunk_index_store
 from app.retrieval.opensearch_recall import (
     search_opensearch_anchor,
     search_opensearch_bm25,
@@ -50,7 +47,6 @@ HierarchyRefWalkCallback = Callable[
     [list[RecallHit], dict[str, DocVisibilitySnapshot], int, int, bool],
     Awaitable[list[RecallHit]],
 ]
-LocalHydrationCallback = Callable[[], Awaitable[int]]
 
 _DEFAULT_ACTIVE_POLICIES: frozenset[str] = frozenset(
     {
@@ -112,27 +108,20 @@ RETRIEVAL_OPERATOR_SPECS: tuple[OperatorSpec, ...] = (
         kind="retrieve",
         input_types=("query_plan/v1",),
         output_type="ranked_list/v1",
-        description="多字段加权 Okapi BM25 词法召回（支持构建下推与离线回退）",
+        description="基于 OpenSearch 的多字段加权 Okapi BM25 词法召回",
         default_params={
             "limit": 60,
-            "fallback_to_local": True,
         },
-        allowed_params=(
-            "limit",
-            "fallback_to_local",
-        ),
+        allowed_params=("limit",),
         param_schema={
             "limit": {
                 "type": "int",
                 "min": 1,
                 "max": 500,
             },
-            "fallback_to_local": {
-                "type": "bool",
-            },
         },
-        failure_semantics="degrade_or_fallback",
-        required_capabilities=(),
+        failure_semantics="fail_fast",
+        required_capabilities=("opensearch",),
         resource_budget=OperatorResourceBudget(
             default_timeout_ms=3_000,
             max_timeout_ms=15_000,
@@ -144,17 +133,14 @@ RETRIEVAL_OPERATOR_SPECS: tuple[OperatorSpec, ...] = (
         kind="retrieve",
         input_types=("query_plan/v1",),
         output_type="ranked_list/v1",
-        description="归一化向量余弦相似度语义召回（支持构建下推与离线回退）",
+        description="基于 OpenSearch k-NN 的稠密向量语义召回",
         default_params={
             "limit": 60,
-            "model": "sparse_local_v1",
-            "fallback_to_local": True,
         },
         allowed_params=(
             "limit",
             "model",
             "dimensions",
-            "fallback_to_local",
         ),
         param_schema={
             "limit": {
@@ -170,12 +156,9 @@ RETRIEVAL_OPERATOR_SPECS: tuple[OperatorSpec, ...] = (
                 "min": 1,
                 "max": 8192,
             },
-            "fallback_to_local": {
-                "type": "bool",
-            },
         },
         failure_semantics="degrade_or_skip",
-        required_capabilities=("embedding",),
+        required_capabilities=("opensearch", "embedding"),
         resource_budget=OperatorResourceBudget(
             default_timeout_ms=3_000,
             max_timeout_ms=15_000,
@@ -187,26 +170,19 @@ RETRIEVAL_OPERATOR_SPECS: tuple[OperatorSpec, ...] = (
         kind="retrieve",
         input_types=("query_plan/v1",),
         output_type="ranked_list/v1",
-        description="OpenSearch 一体化多字段混合召回（词法、锚点与语义联合查询，支持离线回退）",
+        description="OpenSearch 一体化多字段混合召回（词法、锚点与稠密向量联合查询）",
         default_params={
             "limit": 60,
-            "fallback_to_local": True,
         },
-        allowed_params=(
-            "limit",
-            "fallback_to_local",
-        ),
+        allowed_params=("limit",),
         param_schema={
             "limit": {
                 "type": "int",
                 "min": 1,
                 "max": 500,
             },
-            "fallback_to_local": {
-                "type": "bool",
-            },
         },
-        failure_semantics="degrade_or_fallback",
+        failure_semantics="fail_fast",
         required_capabilities=("opensearch",),
         resource_budget=OperatorResourceBudget(
             default_timeout_ms=3_000,
@@ -219,27 +195,20 @@ RETRIEVAL_OPERATOR_SPECS: tuple[OperatorSpec, ...] = (
         kind="retrieve",
         input_types=("query_plan/v1",),
         output_type="ranked_list/v1",
-        description="精确文号与条款号锚点保送召回（支持构建下推与离线回退）",
+        description="基于 OpenSearch 的精确文号与条款号锚点保送召回",
         default_params={
             "limit": 20,
-            "fallback_to_local": True,
         },
-        allowed_params=(
-            "limit",
-            "fallback_to_local",
-        ),
+        allowed_params=("limit",),
         param_schema={
             "limit": {
                 "type": "int",
                 "min": 1,
                 "max": 100,
             },
-            "fallback_to_local": {
-                "type": "bool",
-            },
         },
         failure_semantics="degrade_or_skip",
-        required_capabilities=(),
+        required_capabilities=("opensearch",),
         resource_budget=OperatorResourceBudget(
             default_timeout_ms=2_000,
             max_timeout_ms=10_000,
@@ -637,19 +606,6 @@ def _record_degradation(context: dict[str, Any], reason: str) -> None:
         reasons.append(reason)
 
 
-def _normalize_allowed_build_uids(
-    context: dict[str, Any],
-    query_plan: QueryPlan | None = None,
-) -> tuple[str, ...] | None:
-    """从上下文或查询计划提取规范化生效构建白名单（空集合保留为语义空元组）。"""
-    raw_builds = context.get("allowed_build_uids")
-    if raw_builds is None and query_plan is not None:
-        raw_builds = query_plan.allowed_build_uids
-    if raw_builds is None:
-        return None
-    return tuple(str(uid).strip() for uid in raw_builds if str(uid).strip())
-
-
 def _resolve_active_policies(
     active_policies: Collection[str] | None,
     context: dict[str, Any],
@@ -676,6 +632,20 @@ def _resolve_dense_vector(
     return None
 
 
+def _resolve_overfetch_limit(
+    params: dict[str, Any],
+    context: dict[str, Any],
+    *,
+    default_limit: int,
+    max_limit: int = 500,
+) -> int:
+    """结合 top_k 与 2× 过召回系数计算单次 OpenSearch 召回上限。"""
+    requested = int(params.get("limit", default_limit))
+    top_k_hint = int(context.get("top_k", 0) or 0)
+    multiplier = max(1, int(context.get("recall_overfetch_multiplier", 2)))
+    return min(max(requested, top_k_hint * multiplier), max_limit)
+
+
 def _get_mutable_visibility_map(context: dict[str, Any]) -> dict[str, DocVisibilitySnapshot]:
     """获取并保持上下文中的共享可见性快照字典，便于下游回调增量补充新文档快照。"""
     existing = context.get("_visibility_map")
@@ -687,7 +657,6 @@ def _get_mutable_visibility_map(context: dict[str, Any]) -> dict[str, DocVisibil
 
 
 def build_retrieve_handlers(
-    store: HybridChunkIndexStore | None = None,
     opensearch_gateway: OpenSearchGateway | None = None,
     *,
     model_gateway: ModelGatewayClient | None = None,
@@ -695,93 +664,18 @@ def build_retrieve_handlers(
     visibility_gate_callback: VisibilityGateCallback | None = None,
     amends_callback: AmendsCoRecallCallback | None = None,
     hierarchy_ref_walk_callback: HierarchyRefWalkCallback | None = None,
-    local_hydration_callback: LocalHydrationCallback | None = None,
     active_policies: Collection[str] | None = None,
-    strict_integration: bool | None = None,
 ) -> dict[str, Callable[..., Any]]:
-    """构造在线检索流水线全部 16 个内置算子的可执行处理函数映射表。
+    """构造在线检索流水线全部 16 个内置算子的可执行处理函数映射表（OpenSearch 单轨）。"""
 
-    通过异步 Port 回调注入 PG 可见性门控、AMENDS 修订联带、层级与引用图扩展以及
-    本地索引回填能力，确保 ``app.components`` 层与数据库会话及 ORM 模型完全隔离。
-
-    Args:
-        store: 本地混合检索引擎实例；为空时默认使用全局单例 ``chunk_index_store``。
-        opensearch_gateway: 可选 OpenSearch 异步网关；提供时召回算子优先走 OpenSearch 读路径。
-        model_gateway: 可选内网模型网关客户端，供交叉编码精排算子调用 ``/v1/rerank``。
-        reranker_model: 默认精排模型名称；可被节点 ``with.model`` 参数覆盖。
-        visibility_gate_callback: PG 主键强一致可见性门控异步回调（fail-closed）。
-        amends_callback: 活跃 ``AMENDS`` 修订文档置顶命中收集异步回调。
-        hierarchy_ref_walk_callback: 父级前导块与 1-2 跳 ``CITES`` 引用图扩展异步回调。
-        local_hydration_callback: OpenSearch 降级本地检索前触发的本地索引回填异步回调。
-        active_policies: 当前知识库发布版本启用的策略集合；为空时读取上下文或采用企业默认策略。
-        strict_integration: 是否启用严格集成模式；为 True 时禁止静默回退本地索引，缺失或故障均返回 503/50310。
-
-    Returns:
-        16 个 ``op_id`` 到处理函数 ``(node_input, params, context) -> Any`` 的映射字典。
-    """
-    active_store = store if store is not None else chunk_index_store
-    hydration_lock = asyncio.Lock()
-
-    async def _ensure_local_hydrated(context: dict[str, Any]) -> None:
-        """在并发降级路径下串行执行一次本地索引回填，避免数据库会话并发冲突。"""
-        if local_hydration_callback is None or context.get("_local_hydrated"):
-            return
-        async with hydration_lock:
-            if context.get("_local_hydrated"):
-                return
-            await local_hydration_callback()
-            context["_local_hydrated"] = True
-
-    def _run_local_hybrid_search(
-        *,
-        tenant_id: str,
-        kb_id: str,
-        query_plan: QueryPlan,
-        limit: int,
-        tag_filters: list[str] | None,
-        allowed_build_uids: tuple[str, ...] | None,
-        query_vector: list[float] | None = None,
-    ) -> list[RecallHit]:
-        """在本地混合索引中模拟 OpenSearch 一体化混合召回（词法 + 语义 + 精确锚点）。"""
-        bm25_hits = active_store.search_bm25(
-            tenant_id=tenant_id,
-            kb_id=kb_id,
-            query_plan=query_plan,
-            limit=limit,
-            tag_filters=tag_filters,
-            allowed_build_uids=allowed_build_uids,
-        )
-        dense_hits = active_store.search_dense(
-            tenant_id=tenant_id,
-            kb_id=kb_id,
-            query_plan=query_plan,
-            limit=limit,
-            tag_filters=tag_filters,
-            allowed_build_uids=allowed_build_uids,
-            query_vector=query_vector,
-        )
-        anchor_hits = active_store.search_anchor(
-            tenant_id=tenant_id,
-            kb_id=kb_id,
-            query_plan=query_plan,
-            limit=min(limit, 20),
-            tag_filters=tag_filters,
-            allowed_build_uids=allowed_build_uids,
-        )
-        non_empty = [branch for branch in (bm25_hits, dense_hits, anchor_hits) if branch]
-        if not non_empty:
-            return []
-        if len(non_empty) == 1:
-            return non_empty[0][:limit]
-        fused_hits, _ = fuse_adaptive_dbsf(
-            non_empty,
-            detected_tags=query_plan.detected_tags,
-            k=60,
-        )
-        trimmed = fused_hits[:limit]
-        for idx, hit in enumerate(trimmed, start=1):
-            hit.rank = idx
-        return trimmed
+    def _require_opensearch() -> OpenSearchGateway:
+        if opensearch_gateway is None:
+            raise CustomException(
+                status_code=503,
+                detail="OpenSearch 检索后端未配置，拒绝执行检索",
+                custom_code=50310,
+            )
+        return opensearch_gateway
 
     def _handle_query_analyze(
         node_input: Any,
@@ -798,9 +692,6 @@ def build_retrieve_handlers(
                 synonyms=context.get("synonyms"),
                 legacy_subtokens=context.get("legacy_subtokens"),
             )
-        allowed_builds = _normalize_allowed_build_uids(context, plan)
-        if allowed_builds is not None:
-            plan.allowed_build_uids = allowed_builds
         if plan.query_vector is None and context.get("query_vector") is not None:
             plan.query_vector = context.get("query_vector")
         context["_query_plan"] = plan
@@ -820,279 +711,166 @@ def build_retrieve_handlers(
         context["_query_plan"] = node_input
         return node_input
 
-    def _is_strict_integration() -> bool:
-        """解析是否启用严格集成模式，优先采用注入配置而非进程全局配置。"""
-        if strict_integration is not None:
-            return bool(strict_integration)
-        return bool(get_config().KB_STRICT_INTEGRATION)
-
     async def _handle_recall_bm25(
         node_input: QueryPlan,
         params: dict[str, Any],
         context: dict[str, Any],
     ) -> list[RecallHit]:
-        """执行 BM25 词法召回，并在 OpenSearch 不可用且允许回退时降级至本地索引。"""
-        limit = int(params.get("limit", 60))
-        is_strict = _is_strict_integration()
-        fallback_to_local = False if is_strict else bool(params.get("fallback_to_local", True))
+        """基于 OpenSearch 单轨执行多字段加权 BM25 词法召回。"""
+        gateway = _require_opensearch()
+        limit = _resolve_overfetch_limit(params, context, default_limit=60, max_limit=500)
         tenant_id = str(context["tenant_id"])
         kb_id = str(context["kb_id"])
         tag_filters = context.get("tag_filters")
-        allowed_build_uids = _normalize_allowed_build_uids(context, node_input)
         raw_gen = context.get("active_generation")
         active_generation = int(raw_gen) if isinstance(raw_gen, int) and not isinstance(raw_gen, bool) else None
+        exclude_build_uids = context.get("_exclude_build_uids")
 
-        if opensearch_gateway is None:
-            if is_strict:
-                raise CustomException(
-                    status_code=503,
-                    detail="严格集成模式下 OpenSearch 检索后端未配置，禁止静默回退本地索引",
-                    custom_code=50310,
-                )
-        else:
-            try:
-                hits = await search_opensearch_bm25(
-                    opensearch_gateway,
-                    tenant_id=tenant_id,
-                    kb_id=kb_id,
-                    query_plan=node_input,
-                    limit=limit,
-                    tag_filters=tag_filters,
-                    allowed_build_uids=allowed_build_uids,
-                    generation=active_generation,
-                )
-                context.setdefault("_retrieval_backend", "opensearch")
-                return hits
-            except Exception as exc:
-                if is_strict:
-                    raise CustomException(
-                        status_code=503,
-                        detail=f"OpenSearch 检索后端不可用: {type(exc).__name__}",
-                        custom_code=50310,
-                    ) from exc
-                if not fallback_to_local:
-                    raise
-                logger.warning(f"recall.bm25 OpenSearch 失败，回退本地混合索引: {type(exc).__name__}: {exc}")
-                await _ensure_local_hydrated(context)
-                _record_degradation(context, f"recall.bm25_fallback_local:{type(exc).__name__}")
-                context["_retrieval_backend"] = "local_hybrid_store_fallback"
+        try:
+            hits = await search_opensearch_bm25(
+                gateway,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                query_plan=node_input,
+                limit=limit,
+                tag_filters=tag_filters,
+                generation=active_generation,
+                exclude_build_uids=exclude_build_uids,
+            )
+        except CustomException:
+            raise
+        except Exception as exc:
+            raise CustomException(
+                status_code=503,
+                detail=f"OpenSearch 检索后端不可用: {type(exc).__name__}",
+                custom_code=50310,
+            ) from exc
 
-        context.setdefault("_retrieval_backend", "local_hybrid_store")
-        return active_store.search_bm25(
-            tenant_id=tenant_id,
-            kb_id=kb_id,
-            query_plan=node_input,
-            limit=limit,
-            tag_filters=tag_filters,
-            allowed_build_uids=allowed_build_uids,
-        )
+        context.setdefault("_retrieval_backend", "opensearch")
+        return hits
 
     async def _handle_recall_dense(
         node_input: QueryPlan,
         params: dict[str, Any],
         context: dict[str, Any],
     ) -> list[RecallHit]:
-        """执行稠密/稀疏语义召回，并在语义/向量服务不可用时回退词法通道并记录显式降级原因。"""
-        limit = int(params.get("limit", 60))
-        is_strict = _is_strict_integration()
-        fallback_to_local = False if is_strict else bool(params.get("fallback_to_local", True))
+        """基于 OpenSearch 单轨执行稠密 k-NN 语义召回（在线向量服务不可用时显式降级跳过）。"""
+        gateway = _require_opensearch()
+        limit = _resolve_overfetch_limit(params, context, default_limit=60, max_limit=500)
         tenant_id = str(context["tenant_id"])
         kb_id = str(context["kb_id"])
         tag_filters = context.get("tag_filters")
-        allowed_build_uids = _normalize_allowed_build_uids(context, node_input)
         query_vector = _resolve_dense_vector(context, node_input)
         raw_gen = context.get("active_generation")
         active_generation = int(raw_gen) if isinstance(raw_gen, int) and not isinstance(raw_gen, bool) else None
+        exclude_build_uids = context.get("_exclude_build_uids")
 
-        if context.get("_embedding_unavailable") and query_vector is None:
-            _record_degradation(context, "recall.dense_skipped:semantic_service_unavailable")
+        if query_vector is None:
+            if context.get("_embedding_unavailable"):
+                _record_degradation(context, "recall.dense_skipped:semantic_service_unavailable")
             return []
 
-        if opensearch_gateway is None:
-            if is_strict:
-                raise CustomException(
-                    status_code=503,
-                    detail="严格集成模式下 OpenSearch 检索后端未配置，禁止静默回退本地索引",
-                    custom_code=50310,
-                )
-        else:
-            try:
-                hits = await search_opensearch_dense(
-                    opensearch_gateway,
-                    tenant_id=tenant_id,
-                    kb_id=kb_id,
-                    query_plan=node_input,
-                    limit=limit,
-                    tag_filters=tag_filters,
-                    allowed_build_uids=allowed_build_uids,
-                    query_vector=query_vector,
-                    generation=active_generation,
-                )
-                context.setdefault("_retrieval_backend", "opensearch")
-                return hits
-            except Exception as exc:
-                if is_strict:
-                    raise CustomException(
-                        status_code=503,
-                        detail=f"OpenSearch 检索后端不可用: {type(exc).__name__}",
-                        custom_code=50310,
-                    ) from exc
-                if not fallback_to_local:
-                    raise
-                logger.warning(f"recall.dense OpenSearch 失败，回退本地混合索引: {type(exc).__name__}: {exc}")
-                await _ensure_local_hydrated(context)
-                _record_degradation(context, f"recall.dense_fallback_local:{type(exc).__name__}")
-                context["_retrieval_backend"] = "local_hybrid_store_fallback"
+        try:
+            hits = await search_opensearch_dense(
+                gateway,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                query_plan=node_input,
+                limit=limit,
+                tag_filters=tag_filters,
+                query_vector=query_vector,
+                generation=active_generation,
+                exclude_build_uids=exclude_build_uids,
+            )
+        except CustomException:
+            raise
+        except Exception as exc:
+            raise CustomException(
+                status_code=503,
+                detail=f"OpenSearch 检索后端不可用: {type(exc).__name__}",
+                custom_code=50310,
+            ) from exc
 
-        context.setdefault("_retrieval_backend", "local_hybrid_store")
-        return active_store.search_dense(
-            tenant_id=tenant_id,
-            kb_id=kb_id,
-            query_plan=node_input,
-            limit=limit,
-            tag_filters=tag_filters,
-            allowed_build_uids=allowed_build_uids,
-            query_vector=query_vector,
-        )
+        context.setdefault("_retrieval_backend", "opensearch")
+        return hits
 
     async def _handle_recall_opensearch(
         node_input: QueryPlan,
         params: dict[str, Any],
         context: dict[str, Any],
     ) -> list[RecallHit]:
-        """执行 OpenSearch 一体化混合召回，未配置或故障时按 fallback_to_local 决定回退策略。"""
-        limit = int(params.get("limit", 60))
-        is_strict = _is_strict_integration()
-        fallback_to_local = False if is_strict else bool(params.get("fallback_to_local", True))
+        """执行 OpenSearch 单轨一体化混合召回。"""
+        gateway = _require_opensearch()
+        limit = _resolve_overfetch_limit(params, context, default_limit=60, max_limit=500)
         tenant_id = str(context["tenant_id"])
         kb_id = str(context["kb_id"])
         tag_filters = context.get("tag_filters")
-        allowed_build_uids = _normalize_allowed_build_uids(context, node_input)
         query_vector = _resolve_dense_vector(context, node_input)
         raw_gen = context.get("active_generation")
         active_generation = int(raw_gen) if isinstance(raw_gen, int) and not isinstance(raw_gen, bool) else None
+        exclude_build_uids = context.get("_exclude_build_uids")
 
-        if opensearch_gateway is not None:
-            try:
-                hits = await search_opensearch_hybrid(
-                    opensearch_gateway,
-                    tenant_id=tenant_id,
-                    kb_id=kb_id,
-                    query_plan=node_input,
-                    limit=limit,
-                    tag_filters=tag_filters,
-                    allowed_build_uids=allowed_build_uids,
-                    query_vector=query_vector,
-                    generation=active_generation,
-                )
-                context.setdefault("_retrieval_backend", "opensearch")
-                return hits
-            except Exception as exc:
-                if is_strict:
-                    raise CustomException(
-                        status_code=503,
-                        detail=f"OpenSearch 检索后端不可用: {type(exc).__name__}",
-                        custom_code=50310,
-                    ) from exc
-                if not fallback_to_local:
-                    raise
-                logger.warning(f"recall.opensearch 失败，回退本地混合索引: {type(exc).__name__}: {exc}")
-                await _ensure_local_hydrated(context)
-                _record_degradation(context, f"recall.opensearch_fallback_local:{type(exc).__name__}")
-                context["_retrieval_backend"] = "local_hybrid_store_fallback"
-                return _run_local_hybrid_search(
-                    tenant_id=tenant_id,
-                    kb_id=kb_id,
-                    query_plan=node_input,
-                    limit=limit,
-                    tag_filters=tag_filters,
-                    allowed_build_uids=allowed_build_uids,
-                )
-
-        if is_strict:
+        try:
+            hits = await search_opensearch_hybrid(
+                gateway,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                query_plan=node_input,
+                limit=limit,
+                tag_filters=tag_filters,
+                query_vector=query_vector,
+                generation=active_generation,
+                exclude_build_uids=exclude_build_uids,
+            )
+        except CustomException:
+            raise
+        except Exception as exc:
             raise CustomException(
                 status_code=503,
-                detail="严格集成模式下 OpenSearch 检索后端未配置，禁止静默回退本地索引",
+                detail=f"OpenSearch 检索后端不可用: {type(exc).__name__}",
                 custom_code=50310,
-            )
-        if not fallback_to_local:
-            raise CustomException(
-                status_code=503,
-                detail="OpenSearch 网关未配置且算子禁止回退本地索引",
-                custom_code=50312,
-            )
+            ) from exc
 
-        await _ensure_local_hydrated(context)
-        context.setdefault("_retrieval_backend", "local_hybrid_store")
-        return _run_local_hybrid_search(
-            tenant_id=tenant_id,
-            kb_id=kb_id,
-            query_plan=node_input,
-            limit=limit,
-            tag_filters=tag_filters,
-            allowed_build_uids=allowed_build_uids,
-        )
+        context.setdefault("_retrieval_backend", "opensearch")
+        return hits
 
     async def _handle_recall_anchor(
         node_input: QueryPlan,
         params: dict[str, Any],
         context: dict[str, Any],
     ) -> list[RecallHit]:
-        """执行精确文号与条款号锚点召回，并在 OpenSearch 不可用且允许回退时降级至本地索引。"""
-        limit = int(params.get("limit", 20))
-        is_strict = _is_strict_integration()
-        fallback_to_local = False if is_strict else bool(params.get("fallback_to_local", True))
+        """基于 OpenSearch 单轨执行精确文号与条款号锚点召回。"""
+        gateway = _require_opensearch()
+        limit = _resolve_overfetch_limit(params, context, default_limit=20, max_limit=100)
         tenant_id = str(context["tenant_id"])
         kb_id = str(context["kb_id"])
         tag_filters = context.get("tag_filters")
-        allowed_build_uids = _normalize_allowed_build_uids(context, node_input)
         raw_gen = context.get("active_generation")
         active_generation = int(raw_gen) if isinstance(raw_gen, int) and not isinstance(raw_gen, bool) else None
+        exclude_build_uids = context.get("_exclude_build_uids")
 
-        if opensearch_gateway is None:
-            if is_strict:
-                raise CustomException(
-                    status_code=503,
-                    detail="严格集成模式下 OpenSearch 检索后端未配置，禁止静默回退本地索引",
-                    custom_code=50310,
-                )
-        else:
-            try:
-                hits = await search_opensearch_anchor(
-                    opensearch_gateway,
-                    tenant_id=tenant_id,
-                    kb_id=kb_id,
-                    query_plan=node_input,
-                    limit=limit,
-                    tag_filters=tag_filters,
-                    allowed_build_uids=allowed_build_uids,
-                    generation=active_generation,
-                )
-                context.setdefault("_retrieval_backend", "opensearch")
-                return hits
-            except Exception as exc:
-                if is_strict:
-                    raise CustomException(
-                        status_code=503,
-                        detail=f"OpenSearch 检索后端不可用: {type(exc).__name__}",
-                        custom_code=50310,
-                    ) from exc
-                if not fallback_to_local:
-                    raise
-                logger.warning(f"recall.anchor OpenSearch 失败，回退本地混合索引: {type(exc).__name__}: {exc}")
-                await _ensure_local_hydrated(context)
-                _record_degradation(context, f"recall.anchor_fallback_local:{type(exc).__name__}")
-                context["_retrieval_backend"] = "local_hybrid_store_fallback"
+        try:
+            hits = await search_opensearch_anchor(
+                gateway,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                query_plan=node_input,
+                limit=limit,
+                tag_filters=tag_filters,
+                generation=active_generation,
+                exclude_build_uids=exclude_build_uids,
+            )
+        except CustomException:
+            raise
+        except Exception as exc:
+            raise CustomException(
+                status_code=503,
+                detail=f"OpenSearch 检索后端不可用: {type(exc).__name__}",
+                custom_code=50310,
+            ) from exc
 
-        context.setdefault("_retrieval_backend", "local_hybrid_store")
-        return active_store.search_anchor(
-            tenant_id=tenant_id,
-            kb_id=kb_id,
-            query_plan=node_input,
-            limit=limit,
-            tag_filters=tag_filters,
-            allowed_build_uids=allowed_build_uids,
-        )
+        context.setdefault("_retrieval_backend", "opensearch")
+        return hits
 
     async def _handle_gate_pg_visibility(
         node_input: Any,
@@ -1320,7 +1098,6 @@ def build_retrieve_handlers(
         tenant_id = str(context["tenant_id"])
         kb_id = str(context["kb_id"])
         tag_filters = context.get("tag_filters")
-        allowed_build_uids = _normalize_allowed_build_uids(context, plan)
         hop_plan = QueryPlan(
             raw_query=" ".join(expansion_terms),
             expanded_terms=list(expansion_terms),
@@ -1330,58 +1107,31 @@ def build_retrieve_handlers(
             year=plan.year,
             intent=plan.intent,
             detected_tags=list(plan.detected_tags),
-            allowed_build_uids=allowed_build_uids,
         )
 
         raw_gen = context.get("active_generation")
         active_generation = int(raw_gen) if isinstance(raw_gen, int) and not isinstance(raw_gen, bool) else None
-        is_strict = _is_strict_integration()
-        raw_hop_hits: list[RecallHit]
-        if opensearch_gateway is None:
-            if is_strict:
-                raise CustomException(
-                    status_code=503,
-                    detail="严格集成模式下 OpenSearch 检索后端未配置，禁止 stat_multihop 静默回退本地索引",
-                    custom_code=50310,
-                )
-            raw_hop_hits = active_store.search_bm25(
+        exclude_build_uids = context.get("_exclude_build_uids")
+        gateway = _require_opensearch()
+        try:
+            raw_hop_hits = await search_opensearch_bm25(
+                gateway,
                 tenant_id=tenant_id,
                 kb_id=kb_id,
                 query_plan=hop_plan,
                 limit=limit,
                 tag_filters=tag_filters,
-                allowed_build_uids=allowed_build_uids,
+                generation=active_generation,
+                exclude_build_uids=exclude_build_uids,
             )
-        else:
-            try:
-                raw_hop_hits = await search_opensearch_bm25(
-                    opensearch_gateway,
-                    tenant_id=tenant_id,
-                    kb_id=kb_id,
-                    query_plan=hop_plan,
-                    limit=limit,
-                    tag_filters=tag_filters,
-                    allowed_build_uids=allowed_build_uids,
-                    generation=active_generation,
-                )
-            except Exception as exc:
-                if is_strict:
-                    raise CustomException(
-                        status_code=503,
-                        detail=f"OpenSearch stat_multihop 检索后端不可用: {type(exc).__name__}",
-                        custom_code=50310,
-                    ) from exc
-                logger.warning(f"recall.stat_multihop OpenSearch 失败，回退本地 BM25: {type(exc).__name__}: {exc}")
-                await _ensure_local_hydrated(context)
-                _record_degradation(context, f"recall.stat_multihop_fallback_local:{type(exc).__name__}")
-                raw_hop_hits = active_store.search_bm25(
-                    tenant_id=tenant_id,
-                    kb_id=kb_id,
-                    query_plan=hop_plan,
-                    limit=limit,
-                    tag_filters=tag_filters,
-                    allowed_build_uids=allowed_build_uids,
-                )
+        except CustomException:
+            raise
+        except Exception as exc:
+            raise CustomException(
+                status_code=503,
+                detail=f"OpenSearch stat_multihop 检索后端不可用: {type(exc).__name__}",
+                custom_code=50310,
+            ) from exc
 
         existing_keys = {_hit_dedup_key(hit) for hit in hits}
         existing_uids = {hit.chunk.chunk_uid for hit in hits}
@@ -1543,7 +1293,6 @@ __all__ = [
     "RETRIEVAL_OPERATOR_SPECS",
     "AmendsCoRecallCallback",
     "HierarchyRefWalkCallback",
-    "LocalHydrationCallback",
     "VisibilityGateCallback",
     "build_retrieve_handlers",
 ]

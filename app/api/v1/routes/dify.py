@@ -56,6 +56,7 @@ async def dify_retrieval(
             custom_code=40301,
         )
 
+    storage_client = getattr(request.app.state, "rustfs_client", None)
     opensearch_gateway = getattr(request.app.state, "opensearch_gateway", None)
     model_gateway = getattr(request.app.state, "model_gateway", None)
     settings = getattr(request.app.state, "settings", None)
@@ -69,6 +70,7 @@ async def dify_retrieval(
         metadata_condition=payload.metadata_condition,
         allow_historical=scope.allow_historical,
         authorized_kb_ids=scope.authorized_kb_ids,
+        storage_client=storage_client,
         opensearch_gateway=opensearch_gateway,
         model_gateway=model_gateway,
         settings=settings,

@@ -50,7 +50,8 @@ from app.pipelines.templates import (
     RETRIEVE_PIPELINE_TEMPLATES,
     resolve_pipeline_reference,
 )
-from app.retrieval.index_backend import HybridChunkIndexStore, compute_sparse_vector
+from tests.fakes import InMemoryOpenSearchGateway
+from tests.fakes.docpack_helper import index_test_chunks
 
 _PIPELINES_DIR = Path(__file__).resolve().parents[2] / "pipelines"
 _SHANGHAI_TZ = timezone(timedelta(hours=8))
@@ -104,7 +105,6 @@ def _make_chunk(
             },
         ],
         token_count=32,
-        token_vector=compute_sparse_vector(f"{doc_title} {heading_path} {chunk_text}"),
         concept_uids=list(concept_uids or []),
         entity_uids=list(entity_uids or []),
         assertions=list(assertions or []),
@@ -544,7 +544,7 @@ def test_all_6_ontology_operators_registry_and_execution() -> None:
         )
         assert {"ontology.link@1.0.0", "ontology.extract@1.0.0", "ontology.validate@1.0.0", "ontology.resolve@1.0.0"}.issubset(ingest_handlers.keys())
 
-        retrieve_handlers = build_retrieve_handlers(HybridChunkIndexStore())
+        retrieve_handlers = build_retrieve_handlers()
         assert {"recall.concept@1.0.0", "evidence.applicability@1.0.0"}.issubset(retrieve_handlers.keys())
 
         # 1) ontology.link@1.0.0 无 Port 时优雅直通；有 Port 时富化 concept_uids/entity_uids
@@ -708,15 +708,14 @@ def test_ontology_assisted_yaml_digest_parity_and_fallback_execution() -> None:
         assert compiled_yaml.nodes["concept"].on_unavailable == "skip"
         assert compiled_yaml.nodes["applicable"].on_unavailable == {"use": "amended"}
 
-        # 准备本地索引与最小可见性门控，验证完整执行闭环
-        store = HybridChunkIndexStore()
+        # 准备内存 OpenSearch 替身与最小可见性门控，验证完整执行闭环
+        fake_os = InMemoryOpenSearchGateway()
         doc_chunk = _make_chunk("chk-live-1", doc_uid="doc-live", chunk_text="工业阀门例行检查规程与验收标准")
-        store.upsert_build(
-            doc_chunk.tenant_id,
-            doc_chunk.kb_id,
-            doc_chunk.doc_uid,
-            doc_chunk.build_uid,
-            [doc_chunk],
+        await index_test_chunks(
+            fake_os,
+            tenant_id=doc_chunk.tenant_id,
+            kb_id=doc_chunk.kb_id,
+            chunks=[doc_chunk],
         )
 
         async def _visibility_gate(hits: list[RecallHit]) -> tuple[list[RecallHit], dict[str, DocVisibilitySnapshot]]:
@@ -746,7 +745,7 @@ def test_ontology_assisted_yaml_digest_parity_and_fallback_execution() -> None:
             return []
 
         handlers = build_retrieve_handlers(
-            store,
+            opensearch_gateway=fake_os,
             visibility_gate_callback=_visibility_gate,
             amends_callback=_amends_cb,
             hierarchy_ref_walk_callback=_ref_walk_cb,

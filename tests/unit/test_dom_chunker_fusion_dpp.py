@@ -12,7 +12,6 @@ from app.documents.precheck import probe_text_garbled, spec_diff_veto
 from app.pipelines.contracts import ChunkRecord, RecallHit, SourceRef
 from app.profiles.policies import extract_doc_series_metadata
 from app.retrieval.fusion_dpp import fuse_adaptive_dbsf, rerank_cholesky_dpp
-from app.retrieval.index_backend import compute_sparse_vector
 
 
 def _make_source(filename: str, text: str, mime_type: str = "text/markdown") -> SourceRef:
@@ -59,7 +58,6 @@ def _make_hit(
         tag_facets=list(tag_facets or []),
         prov_boxes=[],
         token_count=len(text),
-        token_vector=compute_sparse_vector(text),
     )
     return RecallHit(
         chunk=chunk,

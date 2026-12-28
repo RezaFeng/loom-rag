@@ -216,7 +216,6 @@ DOMAIN_SPECS: dict[DomainName, DomainBoundarySpec] = {
             "kb_doc_builds",
             "kb_active_pointers",
             "kb_doc_trees",
-            "kb_doc_chunks",
             "kb_tables_meta",
             "kb_outbox_events",
         ),
@@ -310,6 +309,10 @@ RETIRED_IN_PR03_TABLES: dict[str, str] = {
     "kb_pending_lineage_tombstones": "PR03",
     "kb_canonical_tags": "PR03",
     "kb_assertions": "PR03",
+}
+
+RETIRED_IN_PR14_TABLES: dict[str, str] = {
+    "kb_doc_chunks": "PR14",
 }
 
 
@@ -1704,6 +1707,7 @@ __all__ = [
     "PLANNED_TABLE_OWNERSHIP",
     "POISON_CRASH_THRESHOLD",
     "RETIRED_IN_PR03_TABLES",
+    "RETIRED_IN_PR14_TABLES",
     "STATE_MACHINES",
     "UNRELEASED_BUILD_STATES",
     "CommandTransitionSpec",

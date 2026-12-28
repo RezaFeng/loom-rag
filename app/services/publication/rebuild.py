@@ -6,7 +6,6 @@
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass
 from typing import Any
 
@@ -14,7 +13,6 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums import BuildStatus, DocumentLifecycleStatus
-from app.documents.docpack import DocPackRangeReader
 from app.integrations.model_gateway import ModelGatewayClient
 from app.integrations.opensearch import (
     DEFAULT_DENSE_VECTOR_DIM,
@@ -25,7 +23,10 @@ from app.integrations.opensearch import (
 from app.integrations.storage import RustFSClient
 from app.models.document import KbActivePointer, KbDocBuild, KbDocument
 from app.pipelines.contracts import ChunkRecord
-from app.retrieval.index_backend import HybridChunkIndexStore, compute_sparse_vector
+from app.services.publication.chunk_loader import (
+    extract_manifest_tag_facets,
+    load_chunks_from_docpack_key,
+)
 from app.services.publication.indexer import index_and_verify_build
 
 
@@ -43,6 +44,7 @@ class _PublishedBuildSnapshot:
     expected_chunk_count: int
     doc_title: str
     source_build_uid: str | None = None
+    override_tag_facets: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,72 +61,28 @@ class RebuildIndexSummary:
     indexed_document_count: int
 
 
-def _chunk_record_from_docpack_entry(
-    entry: dict[str, Any],
-    *,
+async def _load_chunks_from_docpack(
+    storage: RustFSClient,
     snapshot: _PublishedBuildSnapshot,
-) -> ChunkRecord:
-    """从 DocPack chunks.json 条目反序列化标准 ChunkRecord。"""
-    chunk_text = str(entry.get("chunk_text") or "")
-    raw_text = str(entry.get("raw_text") or chunk_text)
-    doc_title = str(entry.get("doc_title") or snapshot.doc_title)
-    heading_path = str(entry.get("heading_path") or "")
-    raw_tags = entry.get("tag_facets")
-    tag_facets = [str(t) for t in raw_tags] if isinstance(raw_tags, list) else []
-    raw_boxes = entry.get("prov_boxes")
-    prov_boxes = [dict(b) for b in raw_boxes if isinstance(b, dict)] if isinstance(raw_boxes, list) else []
-    doc_year_raw = entry.get("doc_year")
-    doc_year = int(doc_year_raw) if isinstance(doc_year_raw, int) and not isinstance(doc_year_raw, bool) else None
-    sparse_vec = compute_sparse_vector(f"{doc_title} {heading_path} {chunk_text}")
-
-    return ChunkRecord(
-        chunk_uid=str(entry["chunk_uid"]),
+) -> tuple[dict[str, Any], list[ChunkRecord]]:
+    """通过统一 DocPack 读取器加载构建清单与全量切块列表。"""
+    allowed = {snapshot.build_uid}
+    if snapshot.source_build_uid:
+        allowed.add(snapshot.source_build_uid)
+    manifest, chunks = await load_chunks_from_docpack_key(
+        storage,
+        docpack_object_key=snapshot.docpack_object_key,
         tenant_id=snapshot.tenant_id,
         kb_id=snapshot.kb_id,
         doc_uid=snapshot.doc_uid,
         doc_version=snapshot.doc_version,
         build_uid=snapshot.build_uid,
-        chunk_index=int(entry["chunk_index"]),
-        node_id=str(entry.get("node_id") or ""),
-        parent_node_id=str(entry["parent_node_id"]) if entry.get("parent_node_id") is not None else None,
-        doc_title=doc_title,
-        heading_path=heading_path,
-        chunk_text=chunk_text,
-        raw_text=raw_text,
-        page_start=int(entry.get("page_start") or 1),
-        std_code=str(entry["std_code"]) if entry.get("std_code") is not None else None,
-        doc_year=doc_year,
-        tag_facets=tag_facets,
-        prov_boxes=prov_boxes,
-        token_count=int(entry.get("token_count") or 0),
-        token_vector=sparse_vec,
+        fallback_doc_title=snapshot.doc_title,
+        override_tag_facets=list(snapshot.override_tag_facets) if snapshot.override_tag_facets is not None else None,
+        verify_manifest=True,
+        allowed_manifest_build_uids=allowed,
     )
-
-
-async def _load_chunks_from_docpack(
-    storage: RustFSClient,
-    snapshot: _PublishedBuildSnapshot,
-) -> tuple[dict[str, Any], list[ChunkRecord]]:
-    """通过 HTTP Range 读取器从 RustFS DocPack 加载构建清单与全量切块列表。"""
-    manifest_bytes = await DocPackRangeReader.read_entry(storage, storage.bucket_docpack, snapshot.docpack_object_key, "manifest.json")
-    manifest = json.loads(manifest_bytes.decode("utf-8"))
-    if not isinstance(manifest, dict):
-        raise ValueError(f"DocPack manifest.json 格式非法: build_uid={snapshot.build_uid}")
-    manifest_build_uid = str(manifest.get("build_uid") or "")
-    allowed_build_uids = {snapshot.build_uid}
-    if snapshot.source_build_uid:
-        allowed_build_uids.add(snapshot.source_build_uid)
-    if manifest_build_uid and manifest_build_uid not in allowed_build_uids:
-        raise ValueError(f"DocPack manifest build_uid 不匹配: expected={snapshot.build_uid}, actual={manifest_build_uid}")
-
-    chunks_bytes = await DocPackRangeReader.read_entry(storage, storage.bucket_docpack, snapshot.docpack_object_key, "chunks.json")
-    raw_chunks = json.loads(chunks_bytes.decode("utf-8"))
-    if not isinstance(raw_chunks, list):
-        raise ValueError(f"DocPack chunks.json 格式非法: build_uid={snapshot.build_uid}")
-
-    chunks = [_chunk_record_from_docpack_entry(item, snapshot=snapshot) for item in raw_chunks if isinstance(item, dict)]
-    chunks.sort(key=lambda item: item.chunk_index)
-    return manifest, chunks
+    return (manifest or {}, chunks)
 
 
 async def rebuild_index_from_published_manifests(
@@ -136,7 +94,6 @@ async def rebuild_index_from_published_manifests(
     storage: RustFSClient,
     opensearch_gateway: OpenSearchGateway,
     model_gateway: ModelGatewayClient | None = None,
-    index_store: HybridChunkIndexStore | None = None,
     embedding_model: str = "",
     embedding_dim: int = DEFAULT_DENSE_VECTOR_DIM,
     recreate_index: bool = True,
@@ -178,6 +135,7 @@ async def rebuild_index_from_published_manifests(
         manifest_meta = dict(build.manifest_json or {})
         raw_source_build = manifest_meta.get("backfilled_from_build_uid")
         source_build_uid = str(raw_source_build).strip() if isinstance(raw_source_build, str) and raw_source_build.strip() else None
+        override_facets = extract_manifest_tag_facets(manifest_meta)
         snapshots.append(
             _PublishedBuildSnapshot(
                 tenant_id=tenant_id,
@@ -190,6 +148,7 @@ async def rebuild_index_from_published_manifests(
                 expected_chunk_count=int(build.chunk_count or 0),
                 doc_title=str(doc.title or ""),
                 source_build_uid=source_build_uid,
+                override_tag_facets=tuple(override_facets) if override_facets is not None else None,
             ),
         )
 
@@ -260,9 +219,6 @@ async def rebuild_index_from_published_manifests(
             raise RuntimeError(
                 f"重建构建核验失败: build_uid={snapshot.build_uid}, code={batch_res.error_code}, detail={batch_res.error_detail}",
             )
-        if index_store is not None:
-            index_store.delete_document_builds(snapshot.tenant_id, snapshot.kb_id, snapshot.doc_uid)
-            index_store.upsert_build(snapshot.tenant_id, snapshot.kb_id, snapshot.doc_uid, snapshot.build_uid, chunks)
         verified_builds.append(snapshot.build_uid)
         total_chunks += len(chunks)
 

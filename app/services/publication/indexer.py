@@ -10,14 +10,21 @@ import asyncio
 import json
 import math
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Any
 
+import httpx
 from loguru import logger
 
 from app.core.enums import QoSPriority
 from app.core.transitions import IndexVerificationProof
-from app.integrations.model_gateway import ModelGatewayClient
+from app.integrations.model_gateway import (
+    ModelGatewayClient,
+    ModelGatewayError,
+    ModelGatewayHTTPError,
+    ModelGatewayQoSRejectedError,
+    ModelGatewayTimeoutError,
+)
 from app.integrations.opensearch import (
     DEFAULT_DENSE_VECTOR_DIM,
     DENSE_VECTOR_FIELD,
@@ -28,16 +35,11 @@ from app.integrations.opensearch import (
     classify_bulk_items,
     ensure_chunk_index,
 )
-from app.integrations.storage import RustFSClient
 from app.pipelines.contracts import ChunkRecord
-from app.retrieval.index_backend import (
-    build_dense_vector_sidecar_key,
-    compute_local_dense_vector,
-    pack_dense_vectors_payload,
-)
 from app.utils.uuid_tools import deterministic_uuid5
 
 _EMBEDDING_BATCH_SIZE = 32
+_EMBEDDING_MAX_CONCURRENCY = 4
 _EMBEDDING_MAX_TEXT_CHARS = 4000
 _VERIFY_SCROLL_PAGE_SIZE = 500
 _BULK_MAX_DOCS_PER_BATCH = 200
@@ -103,6 +105,70 @@ LeaseRenewCallback = Callable[[str, int], Awaitable[bool]]
 
 class IndexLeaseFencedError(RuntimeError):
     """索引写入或核验等待期续租失败时抛出的围栏中止异常。"""
+
+
+class EmbeddingIndexError(RuntimeError):
+    """Embedding 向量化阶段领域异常（携带结构化错误码与可重试语义，与 OpenSearch 故障严格隔离）。"""
+
+    def __init__(self, *, error_code: str, detail: str, retryable: bool) -> None:
+        """初始化 Embedding 错误码、详情与重试语义。"""
+        super().__init__(detail)
+        self.error_code = error_code
+        self.detail = detail
+        self.retryable = retryable
+
+
+def _classify_embedding_gateway_exception(exc: Exception) -> EmbeddingIndexError:
+    """将模型网关异常归类为独立的 Embedding 领域错误码与重试语义。"""
+    if isinstance(exc, EmbeddingIndexError):
+        return exc
+    if isinstance(exc, (ModelGatewayTimeoutError, httpx.TimeoutException, TimeoutError)):
+        return EmbeddingIndexError(
+            error_code="EMBEDDING_TIMEOUT",
+            detail=f"Embedding 模型网关请求超时: {exc}",
+            retryable=True,
+        )
+    if isinstance(exc, ModelGatewayQoSRejectedError):
+        return EmbeddingIndexError(
+            error_code="EMBEDDING_RATE_LIMITED",
+            detail=f"Embedding 请求受 QoS 限流或熔断保护: {exc}",
+            retryable=True,
+        )
+    if isinstance(exc, ModelGatewayHTTPError):
+        if exc.status_code in (401, 403):
+            return EmbeddingIndexError(
+                error_code="EMBEDDING_AUTH_FAILED",
+                detail=f"Embedding 模型网关鉴权失败 (HTTP {exc.status_code}): {exc}",
+                retryable=False,
+            )
+        if exc.status_code == 429:
+            return EmbeddingIndexError(
+                error_code="EMBEDDING_RATE_LIMITED",
+                detail=f"Embedding 模型网关触发限流 (HTTP 429): {exc}",
+                retryable=True,
+            )
+        if 400 <= exc.status_code < 500:
+            return EmbeddingIndexError(
+                error_code="EMBEDDING_MODEL_ERROR",
+                detail=f"Embedding 请求参数或模型名无效 (HTTP {exc.status_code}): {exc}",
+                retryable=False,
+            )
+        return EmbeddingIndexError(
+            error_code="EMBEDDING_UNAVAILABLE",
+            detail=f"Embedding 模型网关服务异常 (HTTP {exc.status_code}): {exc}",
+            retryable=True,
+        )
+    if isinstance(exc, (ModelGatewayError, httpx.HTTPError, OSError)):
+        return EmbeddingIndexError(
+            error_code="EMBEDDING_UNAVAILABLE",
+            detail=f"Embedding 模型网关不可达或调用失败: {exc}",
+            retryable=True,
+        )
+    return EmbeddingIndexError(
+        error_code="EMBEDDING_UNAVAILABLE",
+        detail=f"Embedding 向量化调用异常: {exc}",
+        retryable=True,
+    )
 
 
 def build_chunk_doc_id(build_uid: str, chunk_index: int) -> str:
@@ -204,94 +270,75 @@ def _parse_embeddings_response(response: dict[str, Any], expected_count: int) ->
     return None
 
 
+def _build_chunk_embedding_text(chunk: ChunkRecord) -> str:
+    """构造单次不重复标题前缀的切块向量化输入文本（chunker 已前置紧凑标题路径）。"""
+    doc_title = (chunk.doc_title or "").strip()
+    body = (chunk.chunk_text or "").strip()
+    if doc_title and not body.startswith(doc_title):
+        return f"{doc_title}\n{body}"[:_EMBEDDING_MAX_TEXT_CHARS]
+    return body[:_EMBEDDING_MAX_TEXT_CHARS]
+
+
 async def resolve_chunk_dense_vectors(
     chunks: Sequence[ChunkRecord],
     *,
     model_gateway: ModelGatewayClient | None,
     embedding_model: str,
     dimensions: int = DEFAULT_DENSE_VECTOR_DIM,
-    allow_local_fallback: bool = True,
 ) -> list[list[float]]:
-    """为待索引切块生成稠密向量；配置模型网关时按批调用 /v1/embeddings，离线或异常时回退本地确定性投影。"""
-    texts = [f"{chunk.doc_title} {chunk.heading_path} {chunk.chunk_text}".strip()[:_EMBEDDING_MAX_TEXT_CHARS] for chunk in chunks]
+    """为待索引切块调用真实 Embedding 模型生成稠密向量；严禁伪哈希兜底，支持有界并发批处理与独立错误码。"""
+    texts = [_build_chunk_embedding_text(chunk) for chunk in chunks]
     if not texts:
         return []
 
-    if model_gateway is not None and model_gateway.base_url.strip():
-        try:
-            all_vectors: list[list[float]] = []
-            for start in range(0, len(texts), _EMBEDDING_BATCH_SIZE):
-                batch_texts = texts[start : start + _EMBEDDING_BATCH_SIZE]
+    if model_gateway is None or not model_gateway.base_url.strip():
+        raise EmbeddingIndexError(
+            error_code="EMBEDDING_UNCONFIGURED",
+            detail="Embedding 模型网关未配置，拒绝以伪向量继续索引构建",
+            retryable=False,
+        )
+
+    expected_dim = int(dimensions)
+    batches = [texts[start : start + _EMBEDDING_BATCH_SIZE] for start in range(0, len(texts), _EMBEDDING_BATCH_SIZE)]
+    semaphore = asyncio.Semaphore(_EMBEDDING_MAX_CONCURRENCY)
+    model_name = embedding_model or "embedding-default"
+
+    async def _embed_batch(batch_texts: list[str]) -> list[list[float]]:
+        async with semaphore:
+            try:
                 response = await model_gateway.embeddings(
                     payload={
-                        "model": embedding_model or "embedding-default",
+                        "model": model_name,
                         "input": batch_texts,
                     },
                     priority=QoSPriority.P2_BULK,
                 )
-                parsed = _parse_embeddings_response(response, len(batch_texts))
-                if parsed is None:
-                    raise ValueError("embeddings 响应格式非法或数量不匹配")
-                all_vectors.extend(parsed)
-            return all_vectors
-        except Exception as exc:
-            if not allow_local_fallback:
-                raise
-            logger.warning(f"构建索引批量向量化失败，回退确定性本地稠密投影: {type(exc).__name__}: {exc}")
-
-    if not allow_local_fallback:
-        return []
-    return [compute_local_dense_vector(text, dimensions=dimensions) for text in texts]
-
-
-async def persist_build_dense_vectors(
-    chunks: list[ChunkRecord],
-    *,
-    build_uid: str,
-    model_gateway: ModelGatewayClient | None,
-    storage: RustFSClient,
-    embedding_model: str,
-    dimensions: int = DEFAULT_DENSE_VECTOR_DIM,
-    precomputed_vectors: list[list[float]] | None = None,
-) -> list[ChunkRecord]:
-    """为单次文档构建生成（或复用）稠密向量并写入对象存储旁路。"""
-    clean_model = embedding_model.strip()
-    if not chunks or not build_uid or not clean_model:
-        return chunks
-
-    vectors: list[list[float]] = []
-    if precomputed_vectors is not None and len(precomputed_vectors) == len(chunks):
-        vectors = precomputed_vectors
-    elif model_gateway is not None and model_gateway.base_url.strip():
-        try:
-            vectors = await resolve_chunk_dense_vectors(
-                chunks,
-                model_gateway=model_gateway,
-                embedding_model=clean_model,
-                dimensions=dimensions,
-                allow_local_fallback=False,
+            except Exception as exc:
+                raise _classify_embedding_gateway_exception(exc) from exc
+        parsed = _parse_embeddings_response(response, len(batch_texts))
+        if parsed is None:
+            raise EmbeddingIndexError(
+                error_code="EMBEDDING_INVALID_RESPONSE",
+                detail="Embedding 响应格式非法或向量条数不匹配",
+                retryable=True,
             )
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(f"本地稠密向量旁路生成失败: build={build_uid}, err={type(exc).__name__}: {exc}")
-            return chunks
-    else:
-        return chunks
+        for vec in parsed:
+            if expected_dim > 0 and len(vec) != expected_dim:
+                raise EmbeddingIndexError(
+                    error_code="EMBEDDING_DIMENSION_MISMATCH",
+                    detail=f"Embedding 向量维度不匹配: expected={expected_dim}, actual={len(vec)}",
+                    retryable=False,
+                )
+        return parsed
 
-    if len(vectors) != len(chunks):
-        return chunks
+    if len(batches) == 1:
+        return await _embed_batch(batches[0])
 
-    try:
-        sidecar_key = build_dense_vector_sidecar_key(build_uid, clean_model)
-        packed = pack_dense_vectors_payload(
-            [str(chunk.chunk_uid) for chunk in chunks],
-            vectors,
-            model_name=clean_model,
-        )
-        await storage.put_object(storage.bucket_docpack, sidecar_key, packed, content_type="application/octet-stream")
-    except Exception as exc:  # noqa: BLE001
-        logger.warning(f"稠密向量旁路落盘失败: build={build_uid}, err={type(exc).__name__}: {exc}")
-
-    return [replace(chunk, dense_vector=tuple(float(v) for v in vec)) for chunk, vec in zip(chunks, vectors, strict=True)]
+    batch_results = await asyncio.gather(*(_embed_batch(batch) for batch in batches))
+    all_vectors: list[list[float]] = []
+    for batch_vecs in batch_results:
+        all_vectors.extend(batch_vecs)
+    return all_vectors
 
 
 def build_chunk_index_document(
@@ -535,7 +582,6 @@ async def index_and_verify_build(
         model_gateway=model_gateway,
         embedding_model=embedding_model,
         dimensions=embedding_dim,
-        allow_local_fallback=True,
     )
     resolved_dim = len(dense_vectors[0]) if dense_vectors else int(embedding_dim)
     await ensure_chunk_index(
@@ -728,7 +774,6 @@ __all__ = [
     "build_chunk_doc_id",
     "build_chunk_index_document",
     "index_and_verify_build",
-    "persist_build_dense_vectors",
     "resolve_chunk_dense_vectors",
     "verify_build_visibility_in_opensearch",
 ]

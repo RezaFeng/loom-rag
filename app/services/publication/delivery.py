@@ -41,13 +41,8 @@ from app.integrations.opensearch import (
     ensure_chunk_index,
 )
 from app.integrations.storage import RustFSClient
-from app.models.document import KbDocChunk
 from app.models.outbox import KbOutboxEvent
-from app.retrieval.index_backend import (
-    HybridChunkIndexStore,
-    chunk_index_store,
-    chunk_record_from_orm,
-)
+from app.services.publication.chunk_loader import load_build_chunks
 from app.services.publication.cleanup import (
     DEFAULT_BUILD_RETENTION_SECONDS,
     cleanup_build_artifacts,
@@ -55,7 +50,6 @@ from app.services.publication.cleanup import (
 from app.services.publication.indexer import (
     build_chunk_doc_id,
     build_chunk_index_document,
-    persist_build_dense_vectors,
     resolve_chunk_dense_vectors,
 )
 from app.services.publication.mutations import (
@@ -774,7 +768,6 @@ async def dispatch_single_outbox_event(
     opensearch_gateway: OpenSearchGateway | None = None,
     model_gateway: ModelGatewayClient | None = None,
     storage_client: RustFSClient | None = None,
-    index_store: HybridChunkIndexStore | None = None,
     settings: BaseConfig | None = None,
     backoff_seconds: int = 15,
     max_retries: int = MAX_OUTBOX_RETRIES,
@@ -787,7 +780,6 @@ async def dispatch_single_outbox_event(
 ) -> dict[str, Any]:
     """派发单条非激活类事务发件箱事件；确认投递绝不切换 KbActivePointer 或提升文档版本。"""
     cfg = settings or get_config()
-    store = index_store or chunk_index_store
     owns_gateway = False
     gateway: OpenSearchGateway | None = opensearch_gateway
     if gateway is None and cfg.OPENSEARCH_ENABLED:
@@ -825,16 +817,19 @@ async def dispatch_single_outbox_event(
             ev_generation = int(payload.get("generation") or 1)
             ev_type = str(event.event_type)
 
-            stmt = select(KbDocChunk).where(
-                KbDocChunk.tenant_id == ev_tenant_id,
-                KbDocChunk.kb_id == ev_kb_id,
-                KbDocChunk.doc_uid == ev_doc_uid,
+            all_chunks = (
+                await load_build_chunks(
+                    session,
+                    tenant_id=ev_tenant_id,
+                    kb_id=ev_kb_id,
+                    doc_uid=ev_doc_uid,
+                    build_uid=ev_build_uid,
+                    storage=storage_client,
+                    settings=cfg,
+                )
+                if ev_build_uid is not None
+                else []
             )
-            if ev_build_uid is not None:
-                stmt = stmt.where(KbDocChunk.build_uid == ev_build_uid)
-            stmt = stmt.order_by(KbDocChunk.chunk_index.asc())
-            chunk_rows = list((await session.execute(stmt)).scalars().all())
-            all_chunks = [chunk_record_from_orm(row) for row in chunk_rows]
             if session.in_transaction():
                 await session.commit()
 
@@ -855,18 +850,36 @@ async def dispatch_single_outbox_event(
                 1,
                 int(getattr(cfg, "MODEL_EMBEDDING_DIMENSIONS", DEFAULT_DENSE_VECTOR_DIM) or DEFAULT_DENSE_VECTOR_DIM),
             )
-            computed_dense_vectors: list[list[float]] | None = None
 
             if gateway is not None and chunks_to_send:
                 embedding_model = explicit_embedding_model or "embedding-default"
-                dense_vectors = await resolve_chunk_dense_vectors(
-                    chunks_to_send,
-                    model_gateway=active_model_gateway,
-                    embedding_model=embedding_model,
-                    dimensions=embedding_dim,
-                )
-                if len(chunks_to_send) == len(all_chunks) and active_model_gateway is not None and active_model_gateway.base_url.strip():
-                    computed_dense_vectors = dense_vectors
+                try:
+                    dense_vectors = await resolve_chunk_dense_vectors(
+                        chunks_to_send,
+                        model_gateway=active_model_gateway,
+                        embedding_model=embedding_model,
+                        dimensions=embedding_dim,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(f"Outbox UPSERT_INDEX 向量化失败（待重试）: event_id={event_id}, err={exc}")
+                    retry_count = await fail_outbox_attempt(
+                        session,
+                        event_id=event_id,
+                        backoff_seconds=backoff_seconds,
+                        max_retries=max_retries,
+                        dead_letter_reason=str(exc),
+                        clock=clock,
+                    )
+                    is_dead = retry_count >= max_retries
+                    return {
+                        "event_id": event_id,
+                        "event_type": ev_type,
+                        "acked": False,
+                        "dead_lettered": is_dead,
+                        "status": OUTBOX_STATUS_FAILED if is_dead else OUTBOX_STATUS_RETRYING,
+                        "retry_count": retry_count,
+                        "error": str(exc),
+                    }
                 resolved_dim = len(dense_vectors[0]) if dense_vectors else embedding_dim
                 bulk_body: list[dict[str, Any]] = []
                 for chunk, dense_vec in zip(chunks_to_send, dense_vectors, strict=True):
@@ -956,26 +969,6 @@ async def dispatch_single_outbox_event(
                     "permanent_ids": accumulated_permanent,
                 }
 
-            if all_chunks and ev_build_uid is not None and explicit_embedding_model and active_model_gateway is not None:
-                storage = storage_client or RustFSClient.from_settings(cfg)
-                owns_local_storage = storage_client is None
-                try:
-                    all_chunks = await persist_build_dense_vectors(
-                        all_chunks,
-                        build_uid=ev_build_uid,
-                        model_gateway=active_model_gateway,
-                        storage=storage,
-                        embedding_model=explicit_embedding_model,
-                        dimensions=embedding_dim,
-                        precomputed_vectors=computed_dense_vectors,
-                    )
-                finally:
-                    if owns_local_storage:
-                        await storage.close()
-
-            if all_chunks and ev_build_uid is not None:
-                store.upsert_build(ev_tenant_id, ev_kb_id, ev_doc_uid, ev_build_uid, all_chunks)
-
             done_mask = await ack_outbox_target(
                 session,
                 event_id=event_id,
@@ -989,6 +982,77 @@ async def dispatch_single_outbox_event(
                 "promoted": False,
                 "done_mask": done_mask,
                 "chunk_count": len(all_chunks),
+            }
+
+        if event.event_type == OutboxEventType.UPDATE_TAGS.value:
+            ev_tenant_id = str(event.tenant_id)
+            ev_kb_id = str(event.kb_id)
+            ev_build_uid = str(event.build_uid or payload.get("build_uid") or "").strip()
+            ev_type = str(event.event_type)
+            raw_facets = payload.get("normalized_facets")
+            normalized_facets = [str(f).strip() for f in raw_facets if str(f).strip()] if isinstance(raw_facets, list) else []
+            if session.in_transaction():
+                await session.commit()
+
+            updated_count = 0
+            if gateway is not None and ev_build_uid:
+                try:
+                    resp = await gateway.update_by_query(
+                        index=index_name,
+                        body={
+                            "script": {
+                                "source": "ctx._source.tag_facets = params.tags",
+                                "lang": "painless",
+                                "params": {
+                                    "tags": normalized_facets,
+                                },
+                            },
+                            "query": {
+                                "bool": {
+                                    "filter": [
+                                        {"term": {"tenant_id": ev_tenant_id}},
+                                        {"term": {"kb_id": ev_kb_id}},
+                                        {"term": {"build_uid": ev_build_uid}},
+                                    ],
+                                },
+                            },
+                        },
+                        refresh=True,
+                    )
+                    updated_count = int(resp.get("updated", 0)) if isinstance(resp, dict) else 0
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(f"Outbox UPDATE_TAGS OpenSearch 更新失败（待重试）: event_id={event_id}, err={exc}")
+                    retry_count = await fail_outbox_attempt(
+                        session,
+                        event_id=event_id,
+                        backoff_seconds=backoff_seconds,
+                        max_retries=max_retries,
+                        dead_letter_reason=str(exc),
+                        clock=clock,
+                    )
+                    is_dead = retry_count >= max_retries
+                    return {
+                        "event_id": event_id,
+                        "event_type": ev_type,
+                        "acked": False,
+                        "dead_lettered": is_dead,
+                        "status": OUTBOX_STATUS_FAILED if is_dead else OUTBOX_STATUS_RETRYING,
+                        "retry_count": retry_count,
+                        "error": str(exc),
+                    }
+
+            done_mask = await ack_outbox_target(
+                session,
+                event_id=event_id,
+                completed_bit=target_mask,
+                clock=clock,
+            )
+            return {
+                "event_id": event_id,
+                "event_type": ev_type,
+                "acked": True,
+                "done_mask": done_mask,
+                "updated_chunks": updated_count,
             }
 
         if event.event_type == OutboxEventType.DELETE_VERSION.value:
@@ -1013,7 +1077,6 @@ async def dispatch_single_outbox_event(
                         build_uid=ev_build_uid,
                         storage=cleanup_storage,
                         opensearch_gateway=gateway,
-                        index_store=store,
                         retention_seconds=retention_seconds,
                         clock=clock,
                     )
@@ -1088,7 +1151,6 @@ async def dispatch_single_outbox_event(
                     "preserved_raw_object_key": report.preserved_raw_object_key,
                 }
 
-            store.delete_document_builds(ev_tenant_id, ev_kb_id, ev_doc_uid)
             done_mask = await ack_outbox_target(
                 session,
                 event_id=event_id,

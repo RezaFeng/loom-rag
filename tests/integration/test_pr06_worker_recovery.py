@@ -38,9 +38,8 @@ from app.documents.window_runner import WindowBudgetConfig
 from app.integrations.qos import QoSGovernor
 from app.integrations.storage import RustFSClient, build_raw_key
 from app.models.access import KbAuditLog
-from app.models.document import KbActivePointer, KbDocBuild, KbDocChunk, KbDocument, KbIngestRun
+from app.models.document import KbActivePointer, KbDocBuild, KbDocument, KbIngestRun
 from app.models.outbox import KbOutboxEvent
-from app.retrieval.index_backend import HybridChunkIndexStore
 from app.services.evidence.reader import (
     get_document_detail,
     get_document_raw_file,
@@ -77,6 +76,7 @@ from app.services.publication.mutations import (
 )
 from app.services.releases.service import ensure_default_binding
 from app.utils.uuid_tools import generate_uuid7
+from tests.fakes import DeterministicEmbeddingGateway, InMemoryOpenSearchGateway
 
 pytestmark = pytest.mark.skipif(
     os.getenv("KB_RUN_REAL_INTEGRATION") != "1",
@@ -647,8 +647,8 @@ def test_pr06_ac04_worker_kill_reclaim_epoch_fencing_and_active_isolation(
                 manifest_json={"stale": True},
                 tree_json={},
                 total_tokens=0,
+                chunk_count=0,
                 warnings_json=[],
-                chunk_payloads=[],
                 auto_commit=True,
             )
             assert stale_stage.applied is False
@@ -856,6 +856,8 @@ def test_pr06_ac06_markdown_and_native_chinese_pdf_checkpoints_and_reclaim_isola
             raw_bytes=pdf_bytes,
         )
 
+        fake_os = InMemoryOpenSearchGateway()
+        fake_embed = DeterministicEmbeddingGateway()
         md_res = await run_ingest_worker_job(
             session_factory,
             tenant_id="tenant-pr06-ac06",
@@ -864,6 +866,8 @@ def test_pr06_ac06_markdown_and_native_chinese_pdf_checkpoints_and_reclaim_isola
             run_uid=md_run_uid,
             worker_id="worker-ac06-md",
             storage_client=storage,
+            opensearch_gateway=fake_os,
+            model_gateway=fake_embed,
             settings=cfg,
             stage_only=False,
         )
@@ -879,6 +883,8 @@ def test_pr06_ac06_markdown_and_native_chinese_pdf_checkpoints_and_reclaim_isola
             run_uid=pdf_run_uid,
             worker_id="worker-ac06-pdf",
             storage_client=storage,
+            opensearch_gateway=fake_os,
+            model_gateway=fake_embed,
             settings=cfg,
             window_budget=WindowBudgetConfig(max_window_pages=1),
             stage_only=False,
@@ -1013,19 +1019,20 @@ def test_pr06_ac07_cancel_mid_execution_bounded_window_and_bulk_qos(
                 )
             ).scalar_one_or_none()
             assert ptr is None
-            chunks = list(
+            published_builds = list(
                 (
                     await db.execute(
-                        select(KbDocChunk).where(
-                            KbDocChunk.tenant_id == "tenant-pr06-ac07",
-                            KbDocChunk.doc_uid == doc_uid,
+                        select(KbDocBuild).where(
+                            KbDocBuild.tenant_id == "tenant-pr06-ac07",
+                            KbDocBuild.doc_uid == doc_uid,
+                            KbDocBuild.build_status == BuildStatus.PUBLISHED.value,
                         ),
                     )
                 )
                 .scalars()
                 .all(),
             )
-            assert chunks == []
+            assert published_builds == []
 
         # 2. 批量 QoS 反压冷却期延后执行 p2_bulk，保护 P0/P1
         doc_uid_2, run_uid_2, _ = await _seed_raw_and_accept(
@@ -1119,6 +1126,8 @@ def test_pr06_ac08_zero_legacy_non_build_uid_key_access_and_stale_write_isolatio
                 run_uid=run_uid,
                 worker_id="worker-ac08",
                 storage_client=storage,
+                opensearch_gateway=InMemoryOpenSearchGateway(),
+                model_gateway=DeterministicEmbeddingGateway(),
                 settings=cfg,
                 stage_only=False,
             )
@@ -1159,7 +1168,8 @@ def test_pr06_spec01_active_pointer_precedence_over_stale_legacy_doc_build_uid(
     engine, session_factory = _make_pg_session_factory(PG_TEST_DB)
 
     async def _run() -> None:
-        local_store = HybridChunkIndexStore()
+        fake_os = InMemoryOpenSearchGateway()
+        fake_embed = DeterministicEmbeddingGateway()
         v1_bytes = b"# Upgrade Policy v1\n\nLegacy marker V1_STALE_POINTER_CHECK.\n"
         v2_bytes = b"# Upgrade Policy v2\n\nAuthoritative marker V2_ACTIVE_POINTER_WINS.\n"
 
@@ -1182,8 +1192,9 @@ def test_pr06_spec01_active_pointer_precedence_over_stale_legacy_doc_build_uid(
             run_uid=run_v1,
             worker_id="worker-spec01-v1",
             storage_client=storage,
+            opensearch_gateway=fake_os,
+            model_gateway=fake_embed,
             settings=cfg,
-            store=local_store,
             stage_only=False,
         )
         assert res_v1["status"] == "completed"
@@ -1215,8 +1226,9 @@ def test_pr06_spec01_active_pointer_precedence_over_stale_legacy_doc_build_uid(
             run_uid=run_v2,
             worker_id="worker-spec01-v2",
             storage_client=storage,
+            opensearch_gateway=fake_os,
+            model_gateway=fake_embed,
             settings=cfg,
-            store=local_store,
             stage_only=False,
         )
         assert res_v2["status"] == "completed"
@@ -1248,7 +1260,7 @@ def test_pr06_spec01_active_pointer_precedence_over_stale_legacy_doc_build_uid(
                 tenant_id="tenant-pr06-spec01",
                 kb_id="kb-spec01",
                 doc_uid=doc_uid,
-                store=local_store,
+                storage_client=storage,
             )
             assert chunks_res["total"] >= 1
             assert any("V2_ACTIVE_POINTER_WINS" in r["chunk_text"] for r in chunks_res["records"])
@@ -1260,7 +1272,8 @@ def test_pr06_spec01_active_pointer_precedence_over_stale_legacy_doc_build_uid(
                 kb_id="kb-spec01",
                 query="V2_ACTIVE_POINTER_WINS",
                 top_k=5,
-                store=local_store,
+                opensearch_gateway=fake_os,
+                model_gateway=fake_embed,
                 settings=cfg,
             )
             assert len(ret_res["evidences"]) >= 1

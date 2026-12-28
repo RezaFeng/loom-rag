@@ -505,9 +505,9 @@ def test_e2e_pdf_ofd_family_dag_furniture_demotion_vision_and_retrieve(isolated_
         assert checkpoint["vision_metrics"]["provider_calls"] == 1
         assert checkpoint["repair_metrics"]["furniture_demoted"] >= 3
 
-        # 验证 DOM 中重复页眉已降级至 FURNITURE 层，且正文切块不包含页眉
-        dom_data = client.get(f"/v1/documents/{pdf_doc['doc_uid']}/dom", headers=hdrs).json()["data"]
-        flat_nodes = _walk_tree_nodes(dom_data["tree"]["root_nodes"])
+        # 验证 DocPack 完整 DOM 中重复页眉已降级至 FURNITURE 层，且正文切块不包含页眉
+        dom_archive = client.get(f"/v1/documents/{pdf_doc['doc_uid']}/docpack?entry=dom.json", headers=hdrs).json()["data"]["content"]
+        flat_nodes = _walk_tree_nodes(dom_archive["root_nodes"])
         furniture_nodes = [n for n in flat_nodes if n["layer"] == ContentLayer.FURNITURE.value]
         assert len(furniture_nodes) >= 3
         assert any("云平台架构白皮书 第1页" in n["text"] for n in furniture_nodes)
@@ -735,8 +735,8 @@ def test_e2e_office_doc_family_docx_shell_scan_and_ppt_notes(isolated_db: Path) 
         assert ppt_run["checkpoint"]["pipeline_name"] == "office-document"
         assert next(t["op"] for t in ppt_run["checkpoint"]["operator_traces"]) == "office.decode@1.0.0"
 
-        ppt_dom = client.get(f"/v1/documents/{ppt_doc['doc_uid']}/dom", headers=hdrs).json()["data"]
-        ppt_nodes = _walk_tree_nodes(ppt_dom["tree"]["root_nodes"])
+        ppt_dom_archive = client.get(f"/v1/documents/{ppt_doc['doc_uid']}/docpack?entry=dom.json", headers=hdrs).json()["data"]["content"]
+        ppt_nodes = _walk_tree_nodes(ppt_dom_archive["root_nodes"])
         notes_nodes = [n for n in ppt_nodes if n["layer"] == ContentLayer.NOTES.value]
         assert len(notes_nodes) >= 1
         assert any("PPT-SPEAKER-NOTE-ONLY-9090" in n["text"] for n in notes_nodes)
@@ -815,8 +815,8 @@ def test_e2e_spreadsheet_family_xlsx_xlsb_and_csv_dags(isolated_db: Path) -> Non
             assert run_data["checkpoint"]["pipeline_name"] == "spreadsheet-table"
             assert [t["op"] for t in run_data["checkpoint"]["operator_traces"]] == expected_ops
 
-            dom_data = client.get(f"/v1/documents/{doc_data['doc_uid']}/dom", headers=hdrs).json()["data"]
-            flat_nodes = _walk_tree_nodes(dom_data["tree"]["root_nodes"])
+            dom_archive = client.get(f"/v1/documents/{doc_data['doc_uid']}/docpack?entry=dom.json", headers=hdrs).json()["data"]["content"]
+            flat_nodes = _walk_tree_nodes(dom_archive["root_nodes"])
             assert any(n["kind"] == "table" and n.get("table_rows") for n in flat_nodes)
 
             ret = client.post(
@@ -900,8 +900,8 @@ def test_e2e_markup_text_family_markdown_and_html_dags(isolated_db: Path) -> Non
         assert html_run["checkpoint"]["pipeline_name"] == "structured-text"
         assert [t["op"] for t in html_run["checkpoint"]["operator_traces"]] == expected_ops
 
-        html_dom = client.get(f"/v1/documents/{html_doc['doc_uid']}/dom", headers=hdrs).json()["data"]
-        html_nodes = _walk_tree_nodes(html_dom["tree"]["root_nodes"])
+        html_dom_archive = client.get(f"/v1/documents/{html_doc['doc_uid']}/docpack?entry=dom.json", headers=hdrs).json()["data"]["content"]
+        html_nodes = _walk_tree_nodes(html_dom_archive["root_nodes"])
         assert any(n["kind"] == "table" and n.get("table_rows") for n in html_nodes)
 
         ret_html = client.post(

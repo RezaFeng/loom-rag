@@ -339,12 +339,15 @@ async def read_documents_list(
     summary="更新文档业务标签与归属目录",
 )
 async def patch_document_metadata(
+    request: Request,
     doc_uid: Annotated[str, Path(min_length=1, max_length=36, description="文档全局唯一标识")],
     payload: DocumentMetadataUpdateIn,
     scope: Annotated[TenantScope, Depends(require_write_scope)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> JSONResponse:
-    """持久化更新文档标签与归属目录并同步刷新检索切块分面。"""
+    """持久化更新文档标签与归属目录，并通过 UPDATE_TAGS Outbox 同步更新 OpenSearch 切块分面。"""
+    settings: BaseConfig = getattr(request.app.state, "settings", None) or get_config()
+    opensearch_gateway = getattr(request.app.state, "opensearch_gateway", None)
     updated = await update_document_metadata(
         db,
         tenant_id=scope.tenant_id,
@@ -352,6 +355,8 @@ async def patch_document_metadata(
         doc_uid=doc_uid,
         tags=payload.tags,
         directory_id=payload.directory_id,
+        opensearch_gateway=opensearch_gateway,
+        settings=settings,
     )
     return api_response(data=updated)
 
@@ -544,6 +549,7 @@ async def read_document_raw(
     summary="分页查询文档生效切块列表",
 )
 async def read_document_chunks(
+    request: Request,
     doc_uid: Annotated[str, Path(min_length=1, max_length=36, description="文档全局唯一标识")],
     scope: Annotated[TenantScope, Depends(get_tenant_scope)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
@@ -551,6 +557,8 @@ async def read_document_chunks(
     size: Annotated[int, Query(ge=1, le=200, description="每页切块条数")] = 20,
 ) -> JSONResponse:
     """分页返回文档当前生效构建生成的检索切块明细。"""
+    settings: BaseConfig = getattr(request.app.state, "settings", None) or get_config()
+    storage_client = getattr(request.app.state, "rustfs_client", None)
     page_data = await list_document_chunks(
         db,
         tenant_id=scope.tenant_id,
@@ -559,6 +567,8 @@ async def read_document_chunks(
         page=page,
         size=size,
         authorized_kb_ids=scope.authorized_kb_ids,
+        storage_client=storage_client,
+        settings=settings,
     )
     return api_response(data=page_data)
 

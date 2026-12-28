@@ -32,11 +32,13 @@ from app.integrations.mcp_server import (
 )
 from app.integrations.storage import RustFSClient
 from app.main import create_app
-from app.models.document import KbDocChunk, KbDocTree, KbDocument
-from app.pipelines.contracts import DOMNode, UnifiedDOM
+from app.models.document import KbDocBuild, KbDocTree, KbDocument
+from app.pipelines.contracts import ChunkRecord, DOMNode, UnifiedDOM
 from app.schemas.mcp import JSONRPC_INVALID_PARAMS, get_mcp_tool_descriptors
 from app.services.publication.tables import persist_structured_tables_for_build
 from app.utils.uuid_tools import deterministic_uuid5, generate_uuid7
+from tests.fakes import DeterministicEmbeddingGateway, InMemoryOpenSearchGateway
+from tests.fakes.docpack_helper import index_test_chunks, write_test_docpack
 
 
 def _make_settings(**overrides: Any) -> BaseConfig:
@@ -64,13 +66,47 @@ def _headers(*, tenant_id: str = "tenant-sdk", kb_id: str = "kb-sdk", accept: st
     return hdrs
 
 
-def _seed_full_mcp_fixture(*, tenant_id: str, kb_id: str, settings: BaseConfig) -> tuple[str, str]:
-    """写入支持全部 4 个防爆工具联调的文档、目录树、切块与结构化表格，返回 ``(doc_uid, table_uid)``。"""
+def _seed_full_mcp_fixture(*, tenant_id: str, kb_id: str, settings: BaseConfig) -> tuple[str, str, InMemoryOpenSearchGateway]:
+    """写入支持全部 4 个防爆工具联调的文档、目录树、DocPack 切块与结构化表格，返回 ``(doc_uid, table_uid, fake_os)``。"""
     doc_uid = generate_uuid7()
     build_uid = generate_uuid7()
     table_rows = [["item_name", "amount"]] + [[f"item-{i:02d}", f"{i * 10}元"] for i in range(1, 26)]
+    fake_os = InMemoryOpenSearchGateway()
 
     async def _seed() -> str:
+        storage = RustFSClient.from_settings(settings)
+        chunk = ChunkRecord(
+            chunk_uid=deterministic_uuid5("chunk", doc_uid, build_uid, 0),
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            doc_uid=doc_uid,
+            doc_version=1,
+            build_uid=build_uid,
+            chunk_index=0,
+            node_id="sec-1",
+            parent_node_id=None,
+            doc_title="企业级访问审计与指标台账规范",
+            heading_path="企业级访问审计与指标台账规范 > 第1章 访问审计要求",
+            chunk_text="SDKVERIFYKEY 所有关键系统必须按月执行访问审计并保留完整校验日志。",
+            raw_text="SDKVERIFYKEY 所有关键系统必须按月执行访问审计并保留完整校验日志。",
+            page_start=1,
+            std_code="CORP-SDK-01",
+            doc_year=2025,
+            tag_facets=["org_domain:信息安全"],
+            prov_boxes=[],
+            token_count=32,
+        )
+        docpack_key = await write_test_docpack(
+            storage,
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            doc_uid=doc_uid,
+            doc_version=1,
+            build_uid=build_uid,
+            chunks=[chunk],
+        )
+        await index_test_chunks(fake_os, tenant_id=tenant_id, kb_id=kb_id, chunks=[chunk])
+
         async with db_session.AsyncSessionLocal() as session:
             session.add(
                 KbDocument(
@@ -92,6 +128,21 @@ def _seed_full_mcp_fixture(*, tenant_id: str, kb_id: str, settings: BaseConfig) 
                 ),
             )
             session.add(
+                KbDocBuild(
+                    build_uid=build_uid,
+                    tenant_id=tenant_id,
+                    kb_id=kb_id,
+                    doc_uid=doc_uid,
+                    doc_version=1,
+                    generation=1,
+                    release_code="rel-default-v1",
+                    raw_object_key=f"raw/{doc_uid}.md",
+                    docpack_object_key=docpack_key,
+                    chunk_count=1,
+                    manifest_json={"normalized_facets": ["org_domain:信息安全"], "page_numbers": [1]},
+                ),
+            )
+            session.add(
                 KbDocTree(
                     tenant_id=tenant_id,
                     kb_id=kb_id,
@@ -106,41 +157,17 @@ def _seed_full_mcp_fixture(*, tenant_id: str, kb_id: str, settings: BaseConfig) 
                                 "parent_id": None,
                                 "kind": "section",
                                 "title": "第1章 访问审计要求",
-                                "text": "所有关键系统必须按月执行访问审计并保留完整校验日志。",
                                 "level": 1,
                                 "layer": "BODY",
                                 "page_no": 1,
+                                "chunk_start": 0,
+                                "chunk_end": 1,
                                 "children": [],
                             },
                         ],
                     },
                     total_tokens=260,
                     warnings_json=[],
-                ),
-            )
-            session.add(
-                KbDocChunk(
-                    tenant_id=tenant_id,
-                    kb_id=kb_id,
-                    doc_uid=doc_uid,
-                    doc_version=1,
-                    build_uid=build_uid,
-                    chunk_uid=deterministic_uuid5("chunk", doc_uid, build_uid, 0),
-                    chunk_index=0,
-                    node_id="sec-1",
-                    parent_node_id=None,
-                    doc_title="企业级访问审计与指标台账规范",
-                    doc_series="CORP-SDK-01",
-                    doc_year=2025,
-                    heading_path=["企业级访问审计与指标台账规范", "第1章 访问审计要求"],
-                    page_no=1,
-                    content_layer=ContentLayer.BODY.value,
-                    content_text="SDKVERIFYKEY 所有关键系统必须按月执行访问审计并保留完整校验日志。",
-                    raw_text="SDKVERIFYKEY 所有关键系统必须按月执行访问审计并保留完整校验日志。",
-                    tags_json=["org_domain:信息安全"],
-                    token_count=32,
-                    token_vector_json={},
-                    content_hash="d" * 64,
                 ),
             )
             dom = UnifiedDOM(
@@ -163,7 +190,6 @@ def _seed_full_mcp_fixture(*, tenant_id: str, kb_id: str, settings: BaseConfig) 
                 ],
                 total_tokens=260,
             )
-            storage = RustFSClient.from_settings(settings)
             persisted = await persist_structured_tables_for_build(
                 session,
                 tenant_id=tenant_id,
@@ -179,7 +205,7 @@ def _seed_full_mcp_fixture(*, tenant_id: str, kb_id: str, settings: BaseConfig) 
             return str(persisted[0]["table_uid"])
 
     table_uid = asyncio.run(_seed())
-    return (doc_uid, table_uid)
+    return (doc_uid, table_uid, fake_os)
 
 
 def test_create_loom_mcp_server_returns_official_sdk_server_with_four_tools() -> None:
@@ -329,7 +355,7 @@ def test_mcp_endpoints_route_all_protocol_methods_and_four_tools_via_streamable_
     tenant_id = "tenant-sdk-e2e"
     kb_id = "kb-sdk-e2e"
     settings = _make_settings()
-    doc_uid, table_uid = _seed_full_mcp_fixture(tenant_id=tenant_id, kb_id=kb_id, settings=settings)
+    doc_uid, table_uid, fake_os = _seed_full_mcp_fixture(tenant_id=tenant_id, kb_id=kb_id, settings=settings)
 
     transport_calls = 0
     original_handle_request = StreamableHTTPServerTransport.handle_request
@@ -345,6 +371,8 @@ def test_mcp_endpoints_route_all_protocol_methods_and_four_tools_via_streamable_
     hdrs = _headers(tenant_id=tenant_id, kb_id=kb_id, accept=accept_header)
 
     with TestClient(app) as client:
+        app.state.opensearch_gateway = fake_os
+        app.state.model_gateway = DeterministicEmbeddingGateway()
         # 1. initialize
         init_resp = client.post(
             endpoint,
@@ -460,8 +488,10 @@ def test_official_mcp_python_client_session_over_streamable_http(isolated_db: Pa
     tenant_id = "tenant-sdk-client"
     kb_id = "kb-sdk-client"
     settings = _make_settings()
-    doc_uid, table_uid = _seed_full_mcp_fixture(tenant_id=tenant_id, kb_id=kb_id, settings=settings)
+    doc_uid, table_uid, fake_os = _seed_full_mcp_fixture(tenant_id=tenant_id, kb_id=kb_id, settings=settings)
     app = create_app(settings)
+    app.state.opensearch_gateway = fake_os
+    app.state.model_gateway = DeterministicEmbeddingGateway()
 
     async def _run_client_session() -> None:
         async with (

@@ -392,6 +392,28 @@ class OpenSearchGateway:
                 return {"deleted": 0, "not_found": True}
             raise
 
+    async def update_by_query(
+        self,
+        *,
+        index: str,
+        body: dict[str, Any],
+        refresh: bool = True,
+    ) -> dict[str, Any]:
+        """按查询条件原子更新目标索引中的切块字段（例如按 build_uid 刷新 tag_facets）。"""
+        client = self._get_client()
+        try:
+            response = await client.update_by_query(
+                index=index,
+                body=body,
+                refresh=refresh,
+                conflicts="proceed",
+            )
+            return dict(response) if isinstance(response, dict) else {}
+        except Exception as exc:
+            if "index_not_found_exception" in str(exc).lower() or "404" in str(exc):
+                return {"updated": 0, "not_found": True}
+            raise
+
     async def count_documents(
         self,
         *,

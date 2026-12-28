@@ -49,7 +49,6 @@ from app.models.document import KbIngestRun
 from app.models.outbox import KbOutboxEvent
 from app.pipelines.compiler import compile_pipeline
 from app.pipelines.contracts import SourceRef
-from app.retrieval.index_backend import chunk_index_store
 from app.services.ingestion.transitions import claim_run
 from app.tasks import ingest_tasks
 from tests.ingest_support import ExistingIndexGateway, create_ingest_app
@@ -431,6 +430,9 @@ def test_finding_1_and_2_async_ingest_rustfs_and_zip64_docpack(
                 "kb-async",
                 doc_uid,
                 run_uid,
+                storage_client=app.state.rustfs_client,
+                opensearch_gateway=app.state.opensearch_gateway,
+                model_gateway=app.state.model_gateway,
             ),
         )
         assert worker_result["status"] == "completed"
@@ -654,6 +656,8 @@ def test_finding_3_outbox_bulk_failure_retry_and_db_index_hydration(
         first_dispatch = asyncio.run(
             ingest_tasks.dispatch_outbox_batch_async(
                 opensearch_gateway=flaky_gateway,  # type: ignore[arg-type]
+                storage_client=app.state.rustfs_client,
+                model_gateway=app.state.model_gateway,
             ),
         )
         assert first_dispatch == {
@@ -672,6 +676,8 @@ def test_finding_3_outbox_bulk_failure_retry_and_db_index_hydration(
         second_dispatch = asyncio.run(
             ingest_tasks.dispatch_outbox_batch_async(
                 opensearch_gateway=flaky_gateway,  # type: ignore[arg-type]
+                storage_client=app.state.rustfs_client,
+                model_gateway=app.state.model_gateway,
             ),
         )
         assert second_dispatch == {
@@ -684,10 +690,7 @@ def test_finding_3_outbox_bulk_failure_retry_and_db_index_hydration(
         assert retry_count_after == 1
         assert next_retry_at_after is None
 
-        # 模拟进程重启或无状态多副本冷启动：清空内存倒排索引后，POST /v1/retrieve 自动从 kb_doc_chunks 水合命中
-        chunk_index_store.reset()
-        assert chunk_index_store.list_doc_chunks("tenant-outbox", "kb-outbox", doc_uid) == []
-
+        # 单轨 OpenSearch 检索直接命中，且切块持久化来自 RustFS DocPack（无本地 RAM 水合）
         hydrated_ret = client.post(
             "/v1/retrieve",
             headers=hdrs,
@@ -700,7 +703,9 @@ def test_finding_3_outbox_bulk_failure_retry_and_db_index_hydration(
         evidences = hydrated_ret.json()["data"]["evidences"]
         assert len(evidences) >= 1
         assert any(ev["doc_uid"] == doc_uid for ev in evidences)
-        assert len(chunk_index_store.list_doc_chunks("tenant-outbox", "kb-outbox", doc_uid)) >= 1
+        chunks_resp = client.get(f"/v1/documents/{doc_uid}/chunks", headers=hdrs)
+        assert chunks_resp.status_code == 200
+        assert len(chunks_resp.json()["data"]["records"]) >= 1
 
 
 def test_finding_4_cas_claim_exclusion_prevents_stealing_live_processing_worker(

@@ -20,7 +20,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.components.builtin import ensure_builtin_operators_registered
 from app.core.config import BaseConfig
 from app.core.custom_exception import CustomException
-from app.core.enums import BBoxPrecision, BuildStatus, ContentLayer, DocumentLifecycleStatus, IngestRunStatus, ReleaseStatus
+from app.core.enums import (
+    BBoxPrecision,
+    BuildStatus,
+    ContentLayer,
+    DocumentLifecycleStatus,
+    IngestRunStatus,
+    ReleaseStatus,
+)
 from app.documents.chunker import chunk_unified_dom
 from app.documents.docpack import DocPackRangeReader
 from app.integrations.model_gateway import ModelGatewayClient
@@ -32,14 +39,17 @@ from app.integrations.opensearch import (
 )
 from app.integrations.storage import RustFSClient
 from app.models.base import shanghai_now
-from app.models.document import KbActivePointer, KbDocBuild, KbDocChunk, KbDocTree, KbDocument, KbIngestRun
+from app.models.document import KbActivePointer, KbDocBuild, KbDocTree, KbDocument, KbIngestRun
 from app.models.release import KbBinding, KbRelease
 from app.pipelines.compiler import CompiledPipeline, compile_pipeline
 from app.pipelines.contracts import ChunkRecord, DOMNode, UnifiedDOM
 from app.pipelines.templates import DEFAULT_RELEASE_DEFINITION, resolve_pipeline_reference
-from app.retrieval.index_backend import HybridChunkIndexStore, chunk_record_from_orm, compute_sparse_vector
 from app.services.access.service import record_audit_log
 from app.services.ingestion.mutations import reschedule_stale_generation_runs_in_tx
+from app.services.publication.chunk_loader import (
+    extract_manifest_tag_facets,
+    load_chunks_from_docpack_key,
+)
 from app.services.publication.indexer import index_and_verify_build
 from app.services.publication.mutations import (
     delete_active_pointer_for_generation_in_tx,
@@ -734,20 +744,35 @@ async def _load_chunks_for_build(
 ) -> list[ChunkRecord]:
     """按目标代际重算范围加载或从 DOM 重切文档切块，并为目标代际构建生成全局唯一 chunk_uid。"""
     doc_version = int(doc.active_version or 1)
+    docpack_key = str(source_build.docpack_object_key or "").strip()
     if recompute_scope in {RECOMPUTE_SCOPE_REBUILD_FROM_DOM, RECOMPUTE_SCOPE_REBUILD_FROM_RAW}:
-        src_tree = (
-            await db.execute(
-                select(KbDocTree).where(
-                    KbDocTree.tenant_id == tenant_id,
-                    KbDocTree.kb_id == kb_id,
-                    KbDocTree.doc_uid == doc.doc_uid,
-                    KbDocTree.build_uid == source_build.build_uid,
-                ),
-            )
-        ).scalar_one_or_none()
-        if src_tree is not None and isinstance(src_tree.tree_json, dict):
+        dom_payload: dict[str, Any] | None = None
+        if storage is not None and docpack_key:
             try:
-                dom = _unified_dom_from_tree_json(src_tree.tree_json, fallback_title=str(doc.title or ""))
+                raw_dom = await DocPackRangeReader.read_entry(storage, storage.bucket_docpack, docpack_key, "dom.json")
+                parsed_dom = json.loads(raw_dom.decode("utf-8"))
+                if isinstance(parsed_dom, dict):
+                    dom_payload = parsed_dom
+            except Exception as exc:  # noqa: BLE001
+                logger.debug(f"从 DocPack 读取 dom.json 失败，尝试退回 KbDocTree: doc_uid={doc.doc_uid}, err={exc}")
+
+        if dom_payload is None:
+            src_tree = (
+                await db.execute(
+                    select(KbDocTree).where(
+                        KbDocTree.tenant_id == tenant_id,
+                        KbDocTree.kb_id == kb_id,
+                        KbDocTree.doc_uid == doc.doc_uid,
+                        KbDocTree.build_uid == source_build.build_uid,
+                    ),
+                )
+            ).scalar_one_or_none()
+            if src_tree is not None and isinstance(src_tree.tree_json, dict):
+                dom_payload = src_tree.tree_json
+
+        if dom_payload is not None:
+            try:
+                dom = _unified_dom_from_tree_json(dom_payload, fallback_title=str(doc.title or ""))
                 if dom is not None:
                     params = dict(target_chunk_params or {})
                     rechunked = chunk_unified_dom(
@@ -771,84 +796,22 @@ async def _load_chunks_for_build(
             except Exception as exc:  # noqa: BLE001
                 logger.warning(f"回填按 DOM 重切失败，回退至源构建切块: doc_uid={doc.doc_uid}, err={type(exc).__name__}: {exc}")
 
-    docpack_key = str(source_build.docpack_object_key or "").strip()
-    if storage is not None and docpack_key:
-        try:
-            chunks_bytes = await DocPackRangeReader.read_entry(storage, storage.bucket_docpack, docpack_key, "chunks.json")
-            raw_chunks = json.loads(chunks_bytes.decode("utf-8"))
-            if isinstance(raw_chunks, list) and raw_chunks:
-                records: list[ChunkRecord] = []
-                for idx, item in enumerate(raw_chunks):
-                    if not isinstance(item, dict):
-                        continue
-                    chunk_index = int(item.get("chunk_index", idx))
-                    chunk_text = str(item.get("chunk_text") or "")
-                    raw_text = str(item.get("raw_text") or chunk_text)
-                    doc_title = str(item.get("doc_title") or doc.title or "")
-                    heading_path = str(item.get("heading_path") or "")
-                    raw_tags = item.get("tag_facets")
-                    tag_facets = [str(t) for t in raw_tags] if isinstance(raw_tags, list) else []
-                    raw_boxes = item.get("prov_boxes")
-                    prov_boxes = [dict(b) for b in raw_boxes if isinstance(b, dict)] if isinstance(raw_boxes, list) else []
-                    doc_year_raw = item.get("doc_year")
-                    doc_year = int(doc_year_raw) if isinstance(doc_year_raw, int) and not isinstance(doc_year_raw, bool) else None
-                    new_chunk_uid = deterministic_uuid5(
-                        "chunk",
-                        tenant_id,
-                        kb_id,
-                        doc.doc_uid,
-                        doc_version,
-                        target_build_uid,
-                        chunk_index,
-                    )
-                    records.append(
-                        ChunkRecord(
-                            chunk_uid=new_chunk_uid,
-                            tenant_id=tenant_id,
-                            kb_id=kb_id,
-                            doc_uid=doc.doc_uid,
-                            doc_version=doc_version,
-                            build_uid=target_build_uid,
-                            chunk_index=chunk_index,
-                            node_id=str(item.get("node_id") or ""),
-                            parent_node_id=str(item["parent_node_id"]) if item.get("parent_node_id") is not None else None,
-                            doc_title=doc_title,
-                            heading_path=heading_path,
-                            chunk_text=chunk_text,
-                            raw_text=raw_text,
-                            page_start=int(item.get("page_start") or 1),
-                            std_code=str(item["std_code"]) if item.get("std_code") is not None else None,
-                            doc_year=doc_year,
-                            tag_facets=tag_facets,
-                            prov_boxes=prov_boxes,
-                            token_count=int(item.get("token_count") or 0),
-                            token_vector=compute_sparse_vector(f"{doc_title} {heading_path} {chunk_text}"),
-                        ),
-                    )
-                records.sort(key=lambda c: c.chunk_index)
-                return records
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(f"回填读取 DocPack 失败，回退至 PG 切块表: doc_uid={doc.doc_uid}, err={type(exc).__name__}: {exc}")
+    if storage is None or not docpack_key:
+        logger.warning(f"回填缺少 RustFS 客户端或 docpack_object_key，跳过读取切块: doc_uid={doc.doc_uid}, build_uid={source_build.build_uid}")
+        return []
 
-    chunk_rows = list(
-        (
-            await db.execute(
-                select(KbDocChunk)
-                .where(
-                    KbDocChunk.tenant_id == tenant_id,
-                    KbDocChunk.kb_id == kb_id,
-                    KbDocChunk.doc_uid == doc.doc_uid,
-                    KbDocChunk.build_uid == source_build.build_uid,
-                )
-                .order_by(KbDocChunk.chunk_index.asc()),
-            )
-        )
-        .scalars()
-        .all(),
+    _, source_chunks = await load_chunks_from_docpack_key(
+        storage,
+        docpack_object_key=docpack_key,
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        doc_uid=doc.doc_uid,
+        doc_version=doc_version,
+        build_uid=target_build_uid,
+        override_tag_facets=extract_manifest_tag_facets(source_build.manifest_json),
     )
     rebound: list[ChunkRecord] = []
-    for row in chunk_rows:
-        rec = chunk_record_from_orm(row)
+    for rec in source_chunks:
         new_chunk_uid = deterministic_uuid5(
             "chunk",
             tenant_id,
@@ -869,19 +832,21 @@ async def _load_chunks_for_build(
                 chunk_index=rec.chunk_index,
                 node_id=rec.node_id,
                 parent_node_id=rec.parent_node_id,
-                doc_title=rec.doc_title,
+                doc_title=rec.doc_title or doc.title or "",
                 heading_path=rec.heading_path,
                 chunk_text=rec.chunk_text,
                 raw_text=rec.raw_text,
                 page_start=rec.page_start,
                 std_code=rec.std_code,
                 doc_year=rec.doc_year,
-                tag_facets=rec.tag_facets,
-                prov_boxes=rec.prov_boxes,
+                tag_facets=list(rec.tag_facets),
+                concept_uids=list(rec.concept_uids),
+                entity_uids=list(rec.entity_uids),
+                prov_boxes=list(rec.prov_boxes),
                 token_count=rec.token_count,
-                token_vector=rec.token_vector,
             ),
         )
+    rebound.sort(key=lambda c: c.chunk_index)
     return rebound
 
 
@@ -895,7 +860,6 @@ async def catch_up_generation_watermark(
     target_generation: int,
     target_release_code: str | None = None,
     model_gateway: ModelGatewayClient | None = None,
-    index_store: HybridChunkIndexStore | None = None,
     embedding_model: str = "",
     embedding_dim: int = DEFAULT_DENSE_VECTOR_DIM,
     actor: str = "system",
@@ -1163,7 +1127,7 @@ async def catch_up_generation_watermark(
             doc_version=int(doc.active_version),
             source_build_uid=str(source_build.build_uid),
             target_build_uid=new_build_uid,
-            chunks=chunks,
+            chunk_count=len(chunks),
         )
         _, replaced_old_build_uid = await upsert_active_pointer_for_generation_in_tx(
             db,
@@ -1195,9 +1159,6 @@ async def catch_up_generation_watermark(
                 },
                 refresh=True,
             )
-
-        if index_store is not None:
-            index_store.upsert_build(tenant_id, kb_id, doc_uid, new_build_uid, chunks)
 
         synced_doc_uids.append(doc_uid)
         if is_replacement:

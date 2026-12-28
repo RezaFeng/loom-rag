@@ -17,6 +17,9 @@
 | [PR11 知识治理与轻量可执行本体](PR11-governance.md) | 08，重建验收依赖 09 | 审核、替代、修改单与本体试点 |
 | [PR12 开放接入与运维](PR12-integrations-operations.md) | 08，完整协议验收依赖 09 至 11 | 协议回放、控制台和运维闭环 |
 | [PR13 上线演练](PR13-release-rehearsal.md) | 09 至 12 | 离线部署、容量、恢复和回切 |
+| [PR14 存储与检索单轨化](PR14-storage-retrieval-single-track.md) | 13 | 退役 `kb_doc_chunks`、拆除双轨检索、O(K) 门控与向量纯洁性 |
+| [PR15 视觉算子化接入](PR15-vision-operatorization.md) | 14 | 视觉网关配置解耦、PaddleOCR `/layout-parsing` 与 `mineru-vl-utils` 统一接入 |
+| [PR16 原生解析栈统一](PR16-native-parsing-unification.md) | 15 | 收归 `office-oxide` + `pdfplumber/pypdfium2`、卸载 `docling/torch` 与单一 2D IR 收口 |
 
 ## 领取与验收
 

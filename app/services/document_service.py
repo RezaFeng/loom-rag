@@ -45,7 +45,6 @@ from app.models.lineage import KbDocReference
 from app.models.outbox import KbOutboxEvent
 from app.models.release import KbBinding
 from app.models.taxonomy import KbTableMeta
-from app.retrieval.index_backend import HybridChunkIndexStore, chunk_index_store
 from app.services.documents.transitions import delete_or_abolish_document
 from app.services.ingestion.transitions import (
     accept_submission,
@@ -1025,7 +1024,6 @@ async def delete_document(
     doc_uid: str,
     actor: str = "system:delete_document",
     is_admin: bool = False,
-    store: HybridChunkIndexStore | None = None,
     settings: BaseConfig | None = None,
     opensearch_gateway: OpenSearchGateway | None = None,
     storage_client: RustFSClient | None = None,
@@ -1066,7 +1064,6 @@ async def delete_document(
         if owns_storage:
             await storage.close()
 
-    index_store = store or chunk_index_store
     if delete_data.cleanup_outbox_dedup_key:
         outbox_event = (
             await db.execute(
@@ -1080,11 +1077,8 @@ async def delete_document(
                 db,
                 outbox_event,
                 opensearch_gateway=opensearch_gateway,
-                index_store=index_store,
                 settings=settings,
             )
-    else:
-        index_store.delete_document_builds(tenant_id, kb_id, doc_uid)
 
     return {
         "doc_uid": doc_uid,

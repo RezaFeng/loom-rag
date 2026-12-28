@@ -19,7 +19,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import BaseConfig
 from app.integrations.model_gateway import ModelGatewayClient
 from app.integrations.opensearch import OpenSearchGateway
-from app.retrieval.index_backend import HybridChunkIndexStore
 from app.services.evidence.search import execute_retrieval
 
 
@@ -271,7 +270,6 @@ async def run_retrieval_evaluation(
     queries: Sequence[EvalQueryCase] = FROZEN_EVAL_QUERIES,
     corpus: Sequence[EvalCorpusDocument] = FROZEN_EVAL_CORPUS,
     authorized_kb_ids: frozenset[str] | None = None,
-    store: HybridChunkIndexStore | None = None,
     opensearch_gateway: OpenSearchGateway | None = None,
     model_gateway: ModelGatewayClient | None = None,
     settings: BaseConfig | None = None,
@@ -301,7 +299,6 @@ async def run_retrieval_evaluation(
                 authorized_kb_ids=authorized_kb_ids,
                 synonyms=cfg.synonyms or None,
                 debug_trace=True,
-                store=store,
                 opensearch_gateway=opensearch_gateway,
                 model_gateway=model_gateway,
                 settings=settings,

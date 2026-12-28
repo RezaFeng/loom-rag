@@ -6,13 +6,14 @@
 
 import base64
 import binascii
+import contextlib
 import hashlib
 import hmac
 import json
 import re
 import secrets
 import time
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Mapping
 from typing import Any
 
 from pydantic import ValidationError
@@ -35,9 +36,10 @@ from app.integrations.model_gateway import ModelGatewayClient
 from app.integrations.opensearch import OpenSearchGateway
 from app.integrations.storage import RustFSClient
 from app.models.base import shanghai_now
-from app.models.document import KbDocChunk, KbDocTree, KbDocument
+from app.models.document import KbDocTree, KbDocument
 from app.models.lineage import KbDocReference
 from app.models.taxonomy import KbTableMeta
+from app.pipelines.contracts import ChunkRecord
 from app.retrieval.citations import index_citations_by_ref_id
 from app.schemas.mcp import (
     JSONRPC_INVALID_PARAMS,
@@ -66,6 +68,7 @@ from app.services.evidence.visibility import (
     query_visible_documents_batch,
     resolve_visible_document,
 )
+from app.services.publication.chunk_loader import load_build_chunks
 from app.services.vocabulary.governance import (
     load_certified_terms_and_matched_processes,
     verify_process,
@@ -605,6 +608,22 @@ def _parse_page_range(raw_range: list[int] | str | dict[str, int] | None) -> tup
     return (start, end)
 
 
+@contextlib.asynccontextmanager
+async def _borrow_storage_client(
+    storage_client: RustFSClient | None,
+    settings: BaseConfig | None,
+) -> AsyncIterator[RustFSClient]:
+    """复用注入的 RustFSClient，缺省时按当前配置临时创建并在退出时关闭。"""
+    if storage_client is not None:
+        yield storage_client
+        return
+    owned = RustFSClient.from_settings(settings or get_config())
+    try:
+        yield owned
+    finally:
+        await owned.close()
+
+
 async def _load_active_amends_notices_for_doc(
     db: AsyncSession,
     *,
@@ -612,6 +631,8 @@ async def _load_active_amends_notices_for_doc(
     kb_id: str,
     doc: KbDocument,
     max_tokens_budget: int = 800,
+    storage_client: RustFSClient | None = None,
+    settings: BaseConfig | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
     """查询指向目标文档的活跃 ``AMENDS`` 局部修订文档并提取强制置顶通知条款。"""
     conditions: list[Any] = [KbDocReference.dst_doc_uid == doc.doc_uid]
@@ -659,65 +680,61 @@ async def _load_active_amends_notices_for_doc(
     used_tokens = 0
     budget = max(32, int(max_tokens_budget))
 
-    for ref in amend_refs:
-        visible_amend = visible_amends.get(ref.src_doc_uid)
-        if visible_amend is None:
-            continue
-        amend_doc = visible_amend.doc
+    async with _borrow_storage_client(storage_client, settings) as storage:
+        for ref in amend_refs:
+            visible_amend = visible_amends.get(ref.src_doc_uid)
+            if visible_amend is None:
+                continue
+            amend_doc = visible_amend.doc
 
-        dedup_key = (amend_doc.doc_uid, ref.dst_clause)
-        if dedup_key in seen_keys:
-            continue
-        seen_keys.add(dedup_key)
+            dedup_key = (amend_doc.doc_uid, ref.dst_clause)
+            if dedup_key in seen_keys:
+                continue
+            seen_keys.add(dedup_key)
 
-        chunk_rows = list(
-            (
-                await db.execute(
-                    select(KbDocChunk)
-                    .where(
-                        KbDocChunk.tenant_id == tenant_id,
-                        KbDocChunk.kb_id == kb_id,
-                        KbDocChunk.doc_uid == amend_doc.doc_uid,
-                        KbDocChunk.build_uid == amend_doc.active_build_uid,
-                    )
-                    .order_by(KbDocChunk.chunk_index.asc()),
+            chunk_rows = await load_build_chunks(
+                db,
+                storage=storage,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                doc_uid=amend_doc.doc_uid,
+                build_uid=visible_amend.active_build_uid,
+            )
+            chosen: ChunkRecord | None = None
+            if ref.src_node_id:
+                chosen = next((row for row in chunk_rows if row.node_id == ref.src_node_id), None)
+            if chosen is None and ref.dst_clause:
+                needle = ref.dst_clause.strip()
+                chosen = next(
+                    (row for row in chunk_rows if needle and (needle in row.chunk_text or needle in row.heading_path)),
+                    None,
                 )
-            )
-            .scalars()
-            .all(),
-        )
-        chosen: KbDocChunk | None = None
-        if ref.src_node_id:
-            chosen = next((row for row in chunk_rows if row.node_id == ref.src_node_id), None)
-        if chosen is None and ref.dst_clause:
-            needle = ref.dst_clause.strip()
-            chosen = next(
-                (row for row in chunk_rows if needle and (needle in row.content_text or any(needle in h for h in (row.heading_path or [])))),
-                None,
-            )
-        if chosen is None and chunk_rows:
-            chosen = chunk_rows[0]
+            if chosen is None and chunk_rows:
+                chosen = chunk_rows[0]
 
-        raw_excerpt = chosen.content_text if chosen is not None else amend_doc.title
-        remaining = budget - used_tokens
-        if remaining <= 0:
-            break
-        excerpt, excerpt_tokens = _truncate_to_token_budget(raw_excerpt, remaining)
-        used_tokens += excerpt_tokens
+            raw_excerpt = chosen.chunk_text if chosen is not None else amend_doc.title
+            remaining = budget - used_tokens
+            if remaining <= 0:
+                break
+            excerpt, excerpt_tokens = _truncate_to_token_budget(raw_excerpt, remaining)
+            used_tokens += excerpt_tokens
 
-        notices.append(
-            {
-                "doc_uid": amend_doc.doc_uid,
-                "doc_title": amend_doc.title,
-                "amendment_of_doc_uid": doc.doc_uid,
-                "dst_clause": ref.dst_clause,
-                "src_node_id": chosen.node_id if chosen is not None else ref.src_node_id,
-                "heading_path": list(chosen.heading_path or []) if chosen is not None else [amend_doc.title],
-                "page_no": int(chosen.page_no) if chosen is not None else 1,
-                "excerpt": excerpt,
-                "token_count": excerpt_tokens,
-            },
-        )
+            heading_parts = (
+                [part.strip() for part in chosen.heading_path.split(" > ") if part.strip()] if chosen is not None and chosen.heading_path else [amend_doc.title]
+            )
+            notices.append(
+                {
+                    "doc_uid": amend_doc.doc_uid,
+                    "doc_title": amend_doc.title,
+                    "amendment_of_doc_uid": doc.doc_uid,
+                    "dst_clause": ref.dst_clause,
+                    "src_node_id": chosen.node_id if chosen is not None else ref.src_node_id,
+                    "heading_path": heading_parts,
+                    "page_no": int(chosen.page_start) if chosen is not None else 1,
+                    "excerpt": excerpt,
+                    "token_count": excerpt_tokens,
+                },
+            )
 
     return (notices, used_tokens)
 
@@ -818,6 +835,7 @@ async def execute_mcp_search(
     authorized_kb_ids: frozenset[str],
     allow_historical: bool,
     args: McpSearchArgs,
+    storage_client: RustFSClient | None = None,
     opensearch_gateway: OpenSearchGateway | None = None,
     model_gateway: ModelGatewayClient | None = None,
     settings: BaseConfig | None = None,
@@ -877,6 +895,7 @@ async def execute_mcp_search(
             allow_historical=allow_historical,
             tag_filters=merged_tag_filters,
             debug_trace=False,
+            storage_client=storage_client,
             opensearch_gateway=opensearch_gateway,
             model_gateway=model_gateway,
             settings=settings,
@@ -1095,6 +1114,8 @@ async def execute_mcp_inspect_doc(
     authorized_kb_ids: frozenset[str],
     allow_historical: bool,
     args: McpInspectDocArgs,
+    storage_client: RustFSClient | None = None,
+    settings: BaseConfig | None = None,
 ) -> dict[str, Any]:
     """执行 MCP ``kb_inspect_doc`` 工具：返回文档元数据、目录大纲、表格清单及短文档直出快路径。"""
     target_kb_id = _resolve_target_kb_id(
@@ -1174,24 +1195,17 @@ async def execute_mcp_inspect_doc(
     inline_content: str | None = None
 
     if fast_path:
-        chunk_rows = list(
-            (
-                await db.execute(
-                    select(KbDocChunk)
-                    .where(
-                        KbDocChunk.tenant_id == tenant_id,
-                        KbDocChunk.kb_id == target_kb_id,
-                        KbDocChunk.doc_uid == doc.doc_uid,
-                        KbDocChunk.build_uid == active_build_uid,
-                    )
-                    .order_by(KbDocChunk.chunk_index.asc()),
-                )
+        async with _borrow_storage_client(storage_client, settings) as storage:
+            chunk_rows = await load_build_chunks(
+                db,
+                storage=storage,
+                tenant_id=tenant_id,
+                kb_id=target_kb_id,
+                doc_uid=doc.doc_uid,
+                build_uid=active_build_uid,
             )
-            .scalars()
-            .all(),
-        )
         if chunk_rows:
-            assembled = "\n\n".join(str(row.content_text).strip() for row in chunk_rows if str(row.content_text).strip())
+            assembled = "\n\n".join(str(row.chunk_text).strip() for row in chunk_rows if str(row.chunk_text).strip())
         else:
             units = _flatten_dom_body_units(root_nodes, doc_uid=doc.doc_uid, doc_title=doc.title)
             assembled = "\n\n".join(str(unit["content"]).strip() for unit in units if str(unit["content"]).strip())
@@ -1203,6 +1217,8 @@ async def execute_mcp_inspect_doc(
         kb_id=target_kb_id,
         doc=doc,
         max_tokens_budget=400,
+        storage_client=storage_client,
+        settings=settings,
     )
 
     return {
@@ -1290,6 +1306,7 @@ async def execute_mcp_read(
     allow_historical: bool,
     args: McpReadArgs,
     principal_id: str | None = None,
+    storage_client: RustFSClient | None = None,
     settings: BaseConfig | None = None,
 ) -> dict[str, Any]:
     """执行 MCP ``kb_read`` 工具：严格 ``<= 6000`` Token 预算精读、父章导言、AMENDS 置顶、出边引用与无状态 HMAC 游标翻页。"""
@@ -1387,22 +1404,15 @@ async def execute_mcp_read(
     root_nodes = raw_roots if isinstance(raw_roots, list) else []
     dom_node_map, dom_ancestors_map = _index_dom_nodes(root_nodes)
 
-    chunk_rows = list(
-        (
-            await db.execute(
-                select(KbDocChunk)
-                .where(
-                    KbDocChunk.tenant_id == tenant_id,
-                    KbDocChunk.kb_id == target_kb_id,
-                    KbDocChunk.doc_uid == doc.doc_uid,
-                    KbDocChunk.build_uid == active_build_uid,
-                )
-                .order_by(KbDocChunk.chunk_index.asc()),
-            )
+    async with _borrow_storage_client(storage_client, cfg) as storage:
+        chunk_rows = await load_build_chunks(
+            db,
+            storage=storage,
+            tenant_id=tenant_id,
+            kb_id=target_kb_id,
+            doc_uid=doc.doc_uid,
+            build_uid=active_build_uid,
         )
-        .scalars()
-        .all(),
-    )
 
     all_units: list[dict[str, Any]]
     if chunk_rows:
@@ -1412,10 +1422,10 @@ async def execute_mcp_read(
                 "chunk_index": int(row.chunk_index),
                 "node_id": row.node_id,
                 "parent_node_id": row.parent_node_id,
-                "heading_path": list(row.heading_path or []) or [doc.title],
-                "page_no": int(row.page_no),
-                "content": str(row.content_text or ""),
-                "token_count": int(row.token_count) if int(row.token_count) > 0 else _estimate_tokens(str(row.content_text or "")),
+                "heading_path": ([part.strip() for part in row.heading_path.split(" > ") if part.strip()] if row.heading_path else [doc.title]),
+                "page_no": int(row.page_start),
+                "content": str(row.chunk_text or ""),
+                "token_count": int(row.token_count) if int(row.token_count) > 0 else _estimate_tokens(str(row.chunk_text or "")),
             }
             for row in chunk_rows
         ]
@@ -1426,7 +1436,15 @@ async def execute_mcp_read(
     if effective_node_id:
         target_node = dom_node_map.get(str(effective_node_id))
         subtree_ids = _collect_subtree_node_ids(target_node) if target_node is not None else {str(effective_node_id)}
-        matched = [unit for unit in all_units if unit["node_id"] in subtree_ids or unit.get("parent_node_id") in subtree_ids]
+        chunk_start = target_node.get("chunk_start") if isinstance(target_node, dict) else None
+        chunk_end = target_node.get("chunk_end") if isinstance(target_node, dict) else None
+        matched = [
+            unit
+            for unit in all_units
+            if unit["node_id"] in subtree_ids
+            or unit.get("parent_node_id") in subtree_ids
+            or (isinstance(chunk_start, int) and isinstance(chunk_end, int) and chunk_start <= int(unit["chunk_index"]) < chunk_end)
+        ]
         if matched:
             scoped_units = matched
         elif target_node is not None:
@@ -1462,6 +1480,8 @@ async def execute_mcp_read(
             kb_id=target_kb_id,
             doc=doc,
             max_tokens_budget=amends_budget,
+            storage_client=storage_client,
+            settings=cfg,
         )
 
     preamble_budget = min(300, max(16, (effective_max_tokens - amends_tokens) // 4)) if effective_max_tokens - amends_tokens >= 48 else 0
@@ -1851,6 +1871,7 @@ async def execute_mcp_tool_call(
             authorized_kb_ids=authorized_kb_ids,
             allow_historical=allow_historical,
             args=parsed_search,
+            storage_client=storage_client,
             opensearch_gateway=opensearch_gateway,
             model_gateway=model_gateway,
             settings=settings,
@@ -1864,6 +1885,8 @@ async def execute_mcp_tool_call(
             authorized_kb_ids=authorized_kb_ids,
             allow_historical=allow_historical,
             args=parsed_inspect,
+            storage_client=storage_client,
+            settings=settings,
         )
     if tool_name == "kb_read":
         parsed_read = McpReadArgs.model_validate(arguments)
@@ -1875,6 +1898,7 @@ async def execute_mcp_tool_call(
             allow_historical=allow_historical,
             args=parsed_read,
             principal_id=principal_id,
+            storage_client=storage_client,
             settings=settings,
         )
     if tool_name == "kb_query_table":

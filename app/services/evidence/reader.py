@@ -39,7 +39,6 @@ from app.models.base import shanghai_now
 from app.models.document import (
     KbActivePointer,
     KbDocBuild,
-    KbDocChunk,
     KbDocTree,
     KbDocument,
     KbIngestRun,
@@ -47,7 +46,6 @@ from app.models.document import (
 from app.models.lineage import KbDocReference
 from app.models.taxonomy import KbTableMeta
 from app.pipelines.contracts import ChunkRecord
-from app.retrieval.index_backend import HybridChunkIndexStore, chunk_index_store
 from app.schemas.pagination import page_size, query_result
 from app.services.evidence.visibility import (
     is_document_currently_visible,
@@ -56,6 +54,7 @@ from app.services.evidence.visibility import (
     resolve_visible_document,
 )
 from app.services.ingestion.transitions import derive_document_ingest_status
+from app.services.publication.chunk_loader import load_build_chunks, load_chunks_from_docpack_key
 
 
 def _resolve_storage_client(
@@ -591,9 +590,10 @@ async def list_document_chunks(
     authorized_kb_ids: frozenset[str] | None = None,
     include_abolished: bool = False,
     allow_historical: bool = False,
-    store: HybridChunkIndexStore | None = None,
+    storage_client: RustFSClient | None = None,
+    settings: BaseConfig | None = None,
 ) -> dict[str, Any]:
-    """经共享三重门控分页查询文档当前生效构建的检索切块（DELETED/ABOLISHED 严格 404/40401）。"""
+    """经共享三重门控按需从 RustFS DocPack 分页查询文档当前生效构建的检索切块（DELETED/ABOLISHED 严格 404/40401）。"""
     visible = await resolve_visible_document(
         db,
         tenant_id=tenant_id,
@@ -604,42 +604,24 @@ async def list_document_chunks(
         allow_historical=allow_historical,
     )
     effective_build_uid = visible.active_build_uid
-    index_store = store or chunk_index_store
-    if not index_store.has_build(tenant_id, kb_id, doc_uid, effective_build_uid):
-        try:
-            chunk_rows = list(
-                (
-                    await db.execute(
-                        select(KbDocChunk)
-                        .where(
-                            KbDocChunk.tenant_id == tenant_id,
-                            KbDocChunk.kb_id == kb_id,
-                            KbDocChunk.doc_uid == doc_uid,
-                            KbDocChunk.build_uid == effective_build_uid,
-                        )
-                        .order_by(KbDocChunk.chunk_index.asc()),
-                    )
-                )
-                .scalars()
-                .all(),
-            )
-        except (SQLAlchemyError, OSError) as exc:
-            raise_pg_unavailable(exc, stage="list_document_chunks")
-        if chunk_rows:
-            index_store.hydrate_build_from_rows(
-                tenant_id,
-                kb_id,
-                doc_uid,
-                effective_build_uid,
-                chunk_rows,
-            )
+    cfg = settings or get_config()
+    owns_storage = storage_client is None
+    storage = _resolve_storage_client(storage_client, cfg)
+    try:
+        all_chunks = await load_build_chunks(
+            db,
+            storage=storage,
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            doc_uid=doc_uid,
+            build_uid=effective_build_uid,
+        )
+    except (SQLAlchemyError, OSError) as exc:
+        raise_pg_unavailable(exc, stage="list_document_chunks")
+    finally:
+        if owns_storage:
+            await storage.close()
 
-    all_chunks = index_store.list_doc_chunks(
-        tenant_id,
-        kb_id,
-        doc_uid,
-        build_uid=effective_build_uid,
-    )
     offset, limit = page_size(page, size)
     sliced = [_serialize_chunk(chunk) for chunk in all_chunks[offset : offset + limit]]
     return query_result(records=sliced, now_page=page, total=len(all_chunks))
@@ -700,27 +682,6 @@ async def get_document_page_preview(
         ).scalar_one_or_none()
         if tree is not None and isinstance(tree.tree_json, dict):
             excerpt, total_pages = extract_page_excerpt_from_tree(tree.tree_json, page_no)
-
-        if not excerpt:
-            page_chunks = list(
-                (
-                    await db.execute(
-                        select(KbDocChunk)
-                        .where(
-                            KbDocChunk.tenant_id == tenant_id,
-                            KbDocChunk.kb_id == kb_id,
-                            KbDocChunk.doc_uid == doc_uid,
-                            KbDocChunk.build_uid == active_build_uid,
-                            KbDocChunk.page_no == page_no,
-                        )
-                        .order_by(KbDocChunk.chunk_index.asc()),
-                    )
-                )
-                .scalars()
-                .all(),
-            )
-            if page_chunks:
-                excerpt = "\n".join(str(row.raw_text or row.content_text) for row in page_chunks if (row.raw_text or row.content_text))[:1600]
     except (SQLAlchemyError, OSError) as exc:
         raise_pg_unavailable(exc, stage="get_document_page_preview")
     if db.in_transaction():
@@ -767,6 +728,23 @@ async def get_document_page_preview(
                             cached_png = entry_bytes
                             cached_source = "docpack_cache"
                             break
+                if cached_png is None and docpack_index.get("chunks.json") is not None:
+                    _, doc_chunks = await load_chunks_from_docpack_key(
+                        storage,
+                        docpack_object_key=docpack_object_key,
+                        tenant_id=tenant_id,
+                        kb_id=kb_id,
+                        doc_uid=doc_uid,
+                        doc_version=active_version,
+                        build_uid=active_build_uid,
+                    )
+                    page_chunks = [chunk for chunk in doc_chunks if int(chunk.page_start) == page_no]
+                    if page_chunks:
+                        chunk_excerpt = "\n".join(str(chunk.raw_text or chunk.chunk_text) for chunk in page_chunks if (chunk.raw_text or chunk.chunk_text))[
+                            :1600
+                        ]
+                        if chunk_excerpt:
+                            excerpt = chunk_excerpt
             except (FileNotFoundError, KeyError, ValueError):
                 cached_png = None
 
@@ -970,25 +948,23 @@ async def list_documents(
         if active_build_uids:
             for b in (await db.execute(select(KbDocBuild).where(KbDocBuild.build_uid.in_(active_build_uids)))).scalars().all():
                 builds_by_uid[b.build_uid] = b
+                b_manifest = dict(b.manifest_json or {})
+                page_nums = b_manifest.get("page_numbers")
+                if isinstance(page_nums, list) and page_nums:
+                    numeric_pages = [int(p) for p in page_nums if isinstance(p, int) and p > 0]
+                    if numeric_pages:
+                        max_page_by_build[b.build_uid] = max(max_page_by_build.get(b.build_uid, 1), max(numeric_pages))
+                raw_manifest_facets = b_manifest.get("normalized_facets")
+                if isinstance(raw_manifest_facets, list):
+                    existing_tags = chunk_tags_by_build.setdefault(b.build_uid, [])
+                    for raw_t in raw_manifest_facets:
+                        label = str(raw_t).split(":", 1)[-1].strip()
+                        if label and label not in existing_tags and len(existing_tags) < 12:
+                            existing_tags.append(label)
             for t in (await db.execute(select(KbDocTree).where(KbDocTree.build_uid.in_(active_build_uids)))).scalars().all():
                 trees_by_build[t.build_uid] = t
             for tbl in (await db.execute(select(KbTableMeta).where(KbTableMeta.build_uid.in_(active_build_uids)))).scalars().all():
                 table_counts_by_build[tbl.build_uid] = table_counts_by_build.get(tbl.build_uid, 0) + 1
-            chunk_rows = (
-                await db.execute(
-                    select(KbDocChunk.build_uid, KbDocChunk.page_no, KbDocChunk.tags_json).where(
-                        KbDocChunk.build_uid.in_(active_build_uids),
-                    ),
-                )
-            ).all()
-            for b_uid, pg_no, t_json in chunk_rows:
-                max_page_by_build[b_uid] = max(max_page_by_build.get(b_uid, 1), int(pg_no or 1))
-                if isinstance(t_json, list):
-                    existing_tags = chunk_tags_by_build.setdefault(b_uid, [])
-                    for raw_t in t_json:
-                        label = str(raw_t).split(":", 1)[-1].strip()
-                        if label and label not in existing_tags and len(existing_tags) < 12:
-                            existing_tags.append(label)
 
         latest_run_by_doc: dict[str, KbIngestRun] = {}
         for run in (

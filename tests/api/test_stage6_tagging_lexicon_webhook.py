@@ -46,6 +46,7 @@ from app.services.publication.delivery import (
 )
 from app.services.vocabulary.lexicon import upsert_kb_synonym
 from app.utils.uuid_tools import deterministic_uuid5, generate_uuid7
+from tests.fakes import InMemoryOpenSearchGateway, deterministic_unit_vector
 from tests.ingest_support import create_ingest_app, submit_with_test_worker
 
 
@@ -859,8 +860,20 @@ def test_kb_llm_tagging_enabled_live_ingest_path_and_gateway_lifecycle(
     llm_requests: list[dict[str, Any]] = []
     created_clients: list[ModelGatewayClient] = []
 
+    fake_os = InMemoryOpenSearchGateway()
+
     def _llm_handler(request: httpx.Request) -> httpx.Response:
-        llm_requests.append(json.loads(request.content.decode("utf-8")))
+        body = json.loads(request.content.decode("utf-8"))
+        if request.url.path.endswith("/embeddings"):
+            raw_inputs = body.get("input", [])
+            inputs = [raw_inputs] if isinstance(raw_inputs, str) else list(raw_inputs)
+            return httpx.Response(
+                200,
+                json={
+                    "data": [{"index": idx, "embedding": deterministic_unit_vector(str(text), dim=1024)} for idx, text in enumerate(inputs)],
+                },
+            )
+        llm_requests.append(body)
         return httpx.Response(
             200,
             json={
@@ -924,6 +937,7 @@ def test_kb_llm_tagging_enabled_live_ingest_path_and_gateway_lifecycle(
                 doc_uid=queued["doc_uid"],
                 run_uid=queued["run_uid"],
                 storage_client=storage,
+                opensearch_gateway=fake_os,
                 settings=cfg_enabled,
             )
             assert res is not None
@@ -939,6 +953,7 @@ def test_kb_llm_tagging_enabled_live_ingest_path_and_gateway_lifecycle(
                 kb_id="kb-llm-live",
                 query="网关接口协议集成规范",
                 tag_filters=["org_domain:研发工程", "doc_type:架构设计"],
+                opensearch_gateway=fake_os,
                 settings=cfg_enabled,
             )
             assert len(filtered_ret["evidences"]) >= 1

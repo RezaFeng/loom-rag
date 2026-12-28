@@ -15,6 +15,7 @@ from fastapi.testclient import TestClient
 from app.core.config import BaseConfig
 from app.core.enums import (
     AuthMode,
+    BuildStatus,
     ContentLayer,
     DocReferenceStatus,
     DocRelationType,
@@ -25,13 +26,15 @@ from app.db import session as db_session
 from app.documents.tagging import estimate_token_count
 from app.integrations.storage import RustFSClient
 from app.main import create_app
-from app.models.document import KbDocChunk, KbDocTree, KbDocument
+from app.models.document import KbActivePointer, KbDocBuild, KbDocTree, KbDocument
 from app.models.lineage import KbDocReference
 from app.models.taxonomy import KbTableMeta
-from app.pipelines.contracts import DOMNode, UnifiedDOM
+from app.pipelines.contracts import ChunkRecord, DOMNode, UnifiedDOM
 from app.services.mcp_service import McpInvalidParamsError, decode_and_verify_read_cursor, encode_read_cursor
 from app.services.publication.tables import persist_structured_tables_for_build
 from app.utils.uuid_tools import deterministic_uuid5, generate_uuid7
+from tests.fakes import DeterministicEmbeddingGateway, InMemoryOpenSearchGateway, index_test_chunks, write_test_docpack
+from tests.ingest_support import create_ingest_app
 
 
 def _headers(
@@ -106,12 +109,69 @@ def _seed_document_fixture(
     lifecycle_status: str = DocumentLifecycleStatus.ACTIVE.value,
     tables_spec: list[dict[str, Any]] | None = None,
     stale_table_build_uid: str | None = None,
+    opensearch_gateway: InMemoryOpenSearchGateway | None = None,
+    settings: BaseConfig | None = None,
 ) -> tuple[str, str]:
-    """向隔离测试库写入完整的文档、DOM 树、切块及可选表格元数据并返回 ``(doc_uid, build_uid)``。"""
+    """向隔离测试库写入完整的文档、构建、生效指针、DOM 树、RustFS DocPack 及可选 OpenSearch 索引并返回 ``(doc_uid, build_uid)``。"""
     doc_uid = generate_uuid7()
     build_uid = generate_uuid7()
+    cfg = settings or _make_settings()
 
     async def _insert() -> None:
+        chunk_records: list[ChunkRecord] = []
+        for idx, spec in enumerate(chunks_spec):
+            content_text = str(spec["content"])
+            raw_hp = spec.get("heading_path") or [title]
+            heading_str = " > ".join(str(x) for x in raw_hp) if isinstance(raw_hp, list) else str(raw_hp)
+            chunk_records.append(
+                ChunkRecord(
+                    chunk_uid=deterministic_uuid5("chunk", doc_uid, build_uid, idx),
+                    tenant_id=tenant_id,
+                    kb_id=kb_id,
+                    doc_uid=doc_uid,
+                    doc_version=1,
+                    build_uid=build_uid,
+                    chunk_index=idx,
+                    node_id=str(spec.get("node_id", f"n-{idx}")),
+                    parent_node_id=spec.get("parent_node_id"),
+                    doc_title=title,
+                    heading_path=heading_str,
+                    chunk_text=content_text,
+                    raw_text=content_text,
+                    page_start=int(spec.get("page_no", 1)),
+                    std_code=std_series_key,
+                    doc_year=std_year,
+                    tag_facets=list(spec.get("tags") or ["org_domain:信息安全"]),
+                    prov_boxes=[],
+                    token_count=int(spec.get("token_count", max(len(content_text.split()), 10))),
+                ),
+            )
+
+        storage = RustFSClient.from_settings(cfg)
+        docpack_key = await write_test_docpack(
+            storage,
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            doc_uid=doc_uid,
+            doc_version=1,
+            build_uid=build_uid,
+            chunks=chunk_records,
+            dom_payload={
+                "doc_title": title,
+                "std_series_key": std_series_key,
+                "std_year": std_year,
+                "root_nodes": tree_nodes,
+            },
+        )
+        if opensearch_gateway is not None and chunk_records:
+            await index_test_chunks(
+                opensearch_gateway,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                chunks=chunk_records,
+                generation=1,
+            )
+
         async with db_session.AsyncSessionLocal() as session:
             session.add(
                 KbDocument(
@@ -130,6 +190,32 @@ def _seed_document_fixture(
                     lifecycle_status=lifecycle_status,
                     ingest_status=DocumentIngestStatus.COMPLETED.value,
                     raw_object_key=f"raw/{doc_uid}.md",
+                    docpack_object_key=docpack_key,
+                ),
+            )
+            session.add(
+                KbDocBuild(
+                    build_uid=build_uid,
+                    tenant_id=tenant_id,
+                    kb_id=kb_id,
+                    doc_uid=doc_uid,
+                    doc_version=1,
+                    generation=1,
+                    build_status=BuildStatus.PUBLISHED.value,
+                    raw_object_key=f"raw/{doc_uid}.md",
+                    docpack_object_key=docpack_key,
+                    chunk_count=len(chunk_records),
+                    manifest_json={"title": title, "doc_version": 1, "chunk_count": len(chunk_records)},
+                ),
+            )
+            session.add(
+                KbActivePointer(
+                    tenant_id=tenant_id,
+                    kb_id=kb_id,
+                    doc_uid=doc_uid,
+                    generation=1,
+                    active_doc_version=1,
+                    active_build_uid=build_uid,
                 ),
             )
             session.add(
@@ -149,33 +235,6 @@ def _seed_document_fixture(
                     warnings_json=[],
                 ),
             )
-            for idx, spec in enumerate(chunks_spec):
-                content_text = str(spec["content"])
-                session.add(
-                    KbDocChunk(
-                        tenant_id=tenant_id,
-                        kb_id=kb_id,
-                        doc_uid=doc_uid,
-                        doc_version=1,
-                        build_uid=build_uid,
-                        chunk_uid=deterministic_uuid5("chunk", doc_uid, build_uid, idx),
-                        chunk_index=idx,
-                        node_id=str(spec.get("node_id", f"n-{idx}")),
-                        parent_node_id=spec.get("parent_node_id"),
-                        doc_title=title,
-                        doc_series=std_series_key,
-                        doc_year=std_year,
-                        heading_path=list(spec.get("heading_path") or [title]),
-                        page_no=int(spec.get("page_no", 1)),
-                        content_layer=ContentLayer.BODY.value,
-                        content_text=content_text,
-                        raw_text=content_text,
-                        tags_json=list(spec.get("tags") or ["org_domain:信息安全"]),
-                        token_count=int(spec.get("token_count", max(len(content_text.split()), 10))),
-                        token_vector_json={},
-                        content_hash="b" * 64,
-                    ),
-                )
             for tbl in tables_spec or []:
                 session.add(
                     KbTableMeta(
@@ -402,6 +461,7 @@ def test_mcp_kb_search_caps_tokens_at_3500_and_pins_amends(isolated_db: Path) ->
         }
         for i in range(1, 8)
     ]
+    fake_os = InMemoryOpenSearchGateway()
     host_doc_uid, _ = _seed_document_fixture(
         tenant_id=tenant_id,
         kb_id=kb_id,
@@ -411,6 +471,7 @@ def test_mcp_kb_search_caps_tokens_at_3500_and_pins_amends(isolated_db: Path) ->
         std_year=2022,
         tree_nodes=[],
         chunks_spec=host_chunks,
+        opensearch_gateway=fake_os,
     )
 
     amend_doc_uid, _ = _seed_document_fixture(
@@ -429,6 +490,7 @@ def test_mcp_kb_search_caps_tokens_at_3500_and_pins_amends(isolated_db: Path) ->
                 "tags": ["doc_type:修订单", "org_domain:信息安全"],
             },
         ],
+        opensearch_gateway=fake_os,
     )
 
     _seed_reference(
@@ -440,7 +502,11 @@ def test_mcp_kb_search_caps_tokens_at_3500_and_pins_amends(isolated_db: Path) ->
         dst_clause="3.1",
     )
 
-    app = create_app(_make_settings())
+    app = create_ingest_app(
+        _make_settings(),
+        opensearch_gateway=fake_os,
+        model_gateway=DeterministicEmbeddingGateway(),
+    )
     with TestClient(app) as client:
         # 请求超大 max_tokens=99999 与 top_k=50，验证服务端硬卡 <=3500 Token 与 <=10 条命中，且置顶 AMENDS。
         search_rpc = _rpc_call(
@@ -1340,6 +1406,7 @@ def test_mcp_kb_search_rendered_text_strictly_capped_at_3500_with_large_amends(i
         }
         for i in range(1, 6)
     ]
+    fake_os = InMemoryOpenSearchGateway()
     host_doc_uid, _ = _seed_document_fixture(
         tenant_id=tenant_id,
         kb_id=kb_id,
@@ -1349,6 +1416,7 @@ def test_mcp_kb_search_rendered_text_strictly_capped_at_3500_with_large_amends(i
         std_year=2025,
         tree_nodes=[],
         chunks_spec=host_chunks,
+        opensearch_gateway=fake_os,
     )
 
     amend_content = "修订条款 STRICTTOKENLIMIT 局部补遗：" + ("新增零信任持续鉴权与每小时令牌刷新强制要求，涵盖全部远程接入节点。" * 95)
@@ -1368,6 +1436,7 @@ def test_mcp_kb_search_rendered_text_strictly_capped_at_3500_with_large_amends(i
                 "tags": ["doc_type:修订单", "org_domain:信息安全"],
             },
         ],
+        opensearch_gateway=fake_os,
     )
     _seed_reference(
         tenant_id=tenant_id,
@@ -1378,7 +1447,11 @@ def test_mcp_kb_search_rendered_text_strictly_capped_at_3500_with_large_amends(i
         dst_clause="1",
     )
 
-    app = create_app(_make_settings())
+    app = create_ingest_app(
+        _make_settings(),
+        opensearch_gateway=fake_os,
+        model_gateway=DeterministicEmbeddingGateway(),
+    )
     with TestClient(app) as client:
         # 1. 请求超额 max_tokens=99999 -> 服务端渲染文本严格 <= 3500，且修订 ref_id 仅出现一次（无重复渲染）。
         res_max = _rpc_call(
@@ -1733,6 +1806,7 @@ def test_mcp_url_kb_id_binding_and_kb_list_kbs(isolated_db: Path) -> None:
     """验证 /mcp?kb_id=<target> 与 /mcp?kb_id=* 的目标库绑定、kb_list_kbs 发现及鉴权越界拦截。"""
     del isolated_db
     tenant_id = "tenant-mcp-bind"
+    fake_os = InMemoryOpenSearchGateway()
     _seed_document_fixture(
         tenant_id=tenant_id,
         kb_id="kb-alpha",
@@ -1748,6 +1822,7 @@ def test_mcp_url_kb_id_binding_and_kb_list_kbs(isolated_db: Path) -> None:
                 "token_count": 40,
             },
         ],
+        opensearch_gateway=fake_os,
     )
     _seed_document_fixture(
         tenant_id=tenant_id,
@@ -1764,9 +1839,14 @@ def test_mcp_url_kb_id_binding_and_kb_list_kbs(isolated_db: Path) -> None:
                 "token_count": 40,
             },
         ],
+        opensearch_gateway=fake_os,
     )
 
-    app = create_app(_make_settings())
+    app = create_ingest_app(
+        _make_settings(),
+        opensearch_gateway=fake_os,
+        model_gateway=DeterministicEmbeddingGateway(),
+    )
     tenant_hdrs = {
         "X-Tenant-ID": tenant_id,
         "Accept": "application/json, text/event-stream",

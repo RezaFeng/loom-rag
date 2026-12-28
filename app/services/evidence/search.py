@@ -19,10 +19,10 @@ from app.core.config import BaseConfig, get_config
 from app.core.custom_exception import CustomException
 from app.core.enums import DocReferenceStatus, DocRelationType, DocumentLifecycleStatus, QoSPriority
 from app.integrations.model_gateway import ModelGatewayClient
-from app.integrations.opensearch import OpenSearchGateway
+from app.integrations.opensearch import DEFAULT_DENSE_VECTOR_DIM, OpenSearchGateway
 from app.integrations.storage import RustFSClient
 from app.models.base import shanghai_now
-from app.models.document import KbActivePointer, KbDocChunk, KbDocument
+from app.models.document import KbActivePointer, KbDocument
 from app.models.lineage import KbDocReference
 from app.models.release import KbBinding, KbRelease
 from app.ontology.applicability import ClauseApplicabilityRule
@@ -49,18 +49,12 @@ from app.profiles.policies import (
     POLICY_SOURCE_REQUIRED,
 )
 from app.retrieval.citations import index_citations_by_ref_id, validate_and_pack_evidence
-from app.retrieval.index_backend import (
-    HybridChunkIndexStore,
-    build_dense_vector_sidecar_key,
-    chunk_index_store,
-    chunk_record_from_orm,
-    unpack_dense_vectors_payload,
-)
 from app.services.evidence.visibility import (
     intersect_authorized_kbs,
     query_visible_documents_batch,
     raise_pg_unavailable,
 )
+from app.services.publication.chunk_loader import load_build_chunks
 from app.services.vocabulary.concepts import (
     load_applicability_rules_for_hits,
     load_concept_nodes_and_seeds,
@@ -105,8 +99,8 @@ def _matches_tag_filters(chunk_facets: list[str], tag_filters: list[str]) -> boo
 
 
 _IN_CLAUSE_BATCH_SIZE = 5000
-_MAX_OPENSEARCH_BUILD_FILTER = 2000
 _MAX_FALLBACK_DOC_CHUNKS = 2000
+_MAX_RETRY_EXCLUDE_BUILDS = 64
 
 
 async def _load_active_build_pointer_map(
@@ -151,83 +145,6 @@ async def _load_active_build_pointer_map(
     return pointer_map
 
 
-async def _load_bounded_allowed_build_uids(
-    db: AsyncSession,
-    *,
-    tenant_id: str,
-    kb_id: str,
-    active_generation: int,
-    include_abolished: bool,
-    today: date,
-    max_builds: int = _MAX_OPENSEARCH_BUILD_FILTER,
-) -> tuple[str, ...] | None:
-    """在 OpenSearch 在线路径下有界拉取生效 build_uid 白名单；超大规模知识库返回 None 交由代际过滤与 PG 门控兜底。"""
-    allowed_statuses = [DocumentLifecycleStatus.ACTIVE.value]
-    if include_abolished:
-        allowed_statuses.extend(
-            [
-                DocumentLifecycleStatus.ABOLISHED.value,
-                DocumentLifecycleStatus.SUPERSEDED_CASCADE.value,
-            ],
-        )
-
-    doc_stmt = (
-        select(
-            KbDocument.doc_uid,
-            KbDocument.active_version,
-            KbDocument.active_build_uid,
-        )
-        .where(
-            KbDocument.tenant_id == tenant_id,
-            KbDocument.kb_id == kb_id,
-            KbDocument.lifecycle_status.in_(allowed_statuses),
-        )
-        .limit(max_builds + 1)
-    )
-    if not include_abolished:
-        doc_stmt = doc_stmt.where(
-            or_(KbDocument.effective_date.is_(None), KbDocument.effective_date <= today),
-        )
-
-    doc_rows = (await db.execute(doc_stmt)).all()
-    if len(doc_rows) > max_builds:
-        return None
-    if not doc_rows:
-        return ()
-
-    doc_uid_set = {str(row.doc_uid) for row in doc_rows}
-    ptr_rows = (
-        await db.execute(
-            select(
-                KbActivePointer.doc_uid,
-                KbActivePointer.generation,
-                KbActivePointer.active_build_uid,
-                KbActivePointer.active_doc_version,
-            ).where(
-                KbActivePointer.tenant_id == tenant_id,
-                KbActivePointer.kb_id == kb_id,
-                KbActivePointer.doc_uid.in_(sorted(doc_uid_set)),
-            ),
-        )
-    ).all()
-    docs_with_any_ptr: set[str] = set()
-    ptr_for_gen: dict[str, str] = {}
-    for ptr in ptr_rows:
-        p_uid = str(ptr.doc_uid)
-        docs_with_any_ptr.add(p_uid)
-        if int(ptr.generation) == active_generation and ptr.active_build_uid and int(ptr.active_doc_version or 0) > 0:
-            ptr_for_gen[p_uid] = str(ptr.active_build_uid)
-
-    allowed: set[str] = set()
-    for row in doc_rows:
-        d_uid = str(row.doc_uid)
-        if d_uid in ptr_for_gen:
-            allowed.add(ptr_for_gen[d_uid])
-        elif d_uid not in docs_with_any_ptr and active_generation == 1 and row.active_build_uid and int(row.active_version or 0) > 0:
-            allowed.add(str(row.active_build_uid))
-    return tuple(sorted(allowed))
-
-
 def _is_doc_visible(
     doc: KbDocument,
     *,
@@ -265,141 +182,6 @@ def _doc_to_visibility_snapshot(
         effective_date=doc.effective_date.isoformat() if doc.effective_date is not None else None,
         superseded_by=doc.superseded_by_doc_uid,
     )
-
-
-async def _query_visible_documents(
-    db: AsyncSession,
-    *,
-    tenant_id: str,
-    kb_id: str,
-    include_abolished: bool,
-    today: date,
-    authorized_kb_ids: frozenset[str] | None = None,
-    allow_historical: bool = False,
-) -> list[KbDocument]:
-    """经 evidence.visibility 共享三重门控查询目标知识库中所有当前生效且可见的文档。"""
-    visible_map = await query_visible_documents_batch(
-        db,
-        tenant_id=tenant_id,
-        kb_id=kb_id,
-        authorized_kb_ids=authorized_kb_ids,
-        include_abolished=include_abolished,
-        allow_historical=allow_historical or include_abolished,
-        today=today,
-    )
-    return [visible_map[uid].doc for uid in sorted(visible_map.keys())]
-
-
-async def _load_build_dense_vectors(
-    storage: RustFSClient | None,
-    *,
-    build_uid: str,
-    embedding_model: str,
-) -> dict[str, tuple[float, ...]] | None:
-    """从对象存储旁路加载指定构建的 float32 稠密向量映射；缺失时返回 ``None``。"""
-    clean_model = embedding_model.strip()
-    if storage is None or not build_uid or not clean_model:
-        return None
-    sidecar_key = build_dense_vector_sidecar_key(build_uid, clean_model)
-    try:
-        raw = await storage.get_object(storage.bucket_docpack, sidecar_key)
-    except Exception:  # noqa: BLE001
-        return None
-    _, mapping = unpack_dense_vectors_payload(raw)
-    return mapping or None
-
-
-async def _ensure_active_builds_hydrated(
-    db: AsyncSession,
-    *,
-    tenant_id: str,
-    kb_id: str,
-    include_abolished: bool,
-    index_store: HybridChunkIndexStore,
-    visible_docs: list[KbDocument] | None = None,
-    today: date | None = None,
-    storage: RustFSClient | None = None,
-    embedding_model: str = "",
-) -> int:
-    """检查当前知识库全部可见生效文档，对内存索引缺失的构建自动从 kb_doc_chunks 回填并加载稠密向量旁路。"""
-    resolved_today = today or shanghai_now().date()
-    docs = (
-        visible_docs
-        if visible_docs is not None
-        else await _query_visible_documents(
-            db,
-            tenant_id=tenant_id,
-            kb_id=kb_id,
-            include_abolished=include_abolished,
-            today=resolved_today,
-        )
-    )
-
-    pointer_map = await _load_active_build_pointer_map(
-        db,
-        tenant_id=tenant_id,
-        kb_id=kb_id,
-        doc_uids={doc.doc_uid for doc in docs},
-    )
-    missing_pairs: list[tuple[str, str]] = []
-    missing_dense_pairs: list[tuple[str, str]] = []
-    clean_embed_model = embedding_model.strip()
-    for doc in docs:
-        build_uid = pointer_map.get(doc.doc_uid) or doc.active_build_uid
-        if build_uid is None:
-            continue
-        if not index_store.has_build(tenant_id, kb_id, doc.doc_uid, build_uid):
-            missing_pairs.append((doc.doc_uid, build_uid))
-        elif storage is not None and clean_embed_model and not index_store.has_dense_vectors(tenant_id, kb_id, doc.doc_uid, build_uid):
-            missing_dense_pairs.append((doc.doc_uid, build_uid))
-
-    for doc_uid, build_uid in missing_dense_pairs:
-        dense_map = await _load_build_dense_vectors(storage, build_uid=build_uid, embedding_model=clean_embed_model)
-        if dense_map:
-            index_store.attach_dense_vectors(tenant_id, kb_id, doc_uid, build_uid, dense_map)
-
-    if not missing_pairs:
-        return 0
-
-    missing_build_uids = [build_uid for _, build_uid in missing_pairs]
-    chunk_rows: list[KbDocChunk] = []
-    for start in range(0, len(missing_build_uids), _IN_CLAUSE_BATCH_SIZE):
-        batch_builds = missing_build_uids[start : start + _IN_CLAUSE_BATCH_SIZE]
-        batch_rows = (
-            (
-                await db.execute(
-                    select(KbDocChunk)
-                    .where(
-                        KbDocChunk.tenant_id == tenant_id,
-                        KbDocChunk.kb_id == kb_id,
-                        KbDocChunk.build_uid.in_(batch_builds),
-                    )
-                    .order_by(KbDocChunk.doc_uid.asc(), KbDocChunk.chunk_index.asc()),
-                )
-            )
-            .scalars()
-            .all()
-        )
-        chunk_rows.extend(batch_rows)
-
-    grouped: dict[tuple[str, str], list[KbDocChunk]] = {}
-    for row in chunk_rows:
-        grouped.setdefault((row.doc_uid, row.build_uid), []).append(row)
-
-    hydrated_count = 0
-    for doc_uid, build_uid in missing_pairs:
-        rows = grouped.get((doc_uid, build_uid), [])
-        if rows:
-            dense_map = await _load_build_dense_vectors(storage, build_uid=build_uid, embedding_model=clean_embed_model)
-            hydrated_count += index_store.hydrate_build_from_rows(
-                tenant_id,
-                kb_id,
-                doc_uid,
-                build_uid,
-                rows,
-                dense_vectors=dense_map,
-            )
-    return hydrated_count
 
 
 async def _apply_pg_visibility_gate(
@@ -453,50 +235,36 @@ async def _apply_pg_visibility_gate(
     return (verified_hits, verified_snapshots)
 
 
-async def _load_doc_chunks_with_db_fallback(
+async def _load_build_chunks_cold(
     db: AsyncSession,
     *,
+    storage: RustFSClient,
     tenant_id: str,
     kb_id: str,
     doc_uid: str,
     build_uid: str,
-    index_store: HybridChunkIndexStore,
     max_chunks: int = _MAX_FALLBACK_DOC_CHUNKS,
 ) -> list[ChunkRecord]:
-    """优先从内存索引读取文档生效切块，缺失时从 kb_doc_chunks 按构建主键有界回补读取。"""
-    doc_chunks = index_store.list_doc_chunks(
-        tenant_id,
-        kb_id,
-        doc_uid,
+    """从 RustFS DocPack（chunks.json）按需有界读取指定构建的切块列表（PR14 冷数据单一事实源）。"""
+    chunks = await load_build_chunks(
+        db,
+        storage=storage,
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        doc_uid=doc_uid,
         build_uid=build_uid,
     )
-    if doc_chunks:
-        return doc_chunks[:max_chunks] if max_chunks > 0 else doc_chunks
-
-    stmt = (
-        select(KbDocChunk)
-        .where(
-            KbDocChunk.tenant_id == tenant_id,
-            KbDocChunk.kb_id == kb_id,
-            KbDocChunk.doc_uid == doc_uid,
-            KbDocChunk.build_uid == build_uid,
-        )
-        .order_by(KbDocChunk.chunk_index.asc())
-    )
-    if max_chunks > 0:
-        stmt = stmt.limit(max_chunks)
-    chunk_rows = list((await db.execute(stmt)).scalars().all())
-    return [chunk_record_from_orm(row) for row in chunk_rows]
+    return chunks[:max_chunks] if max_chunks > 0 else chunks
 
 
 async def _collect_amends_pins(
     db: AsyncSession,
     *,
+    storage: RustFSClient,
     tenant_id: str,
     kb_id: str,
     verified_hits: list[RecallHit],
     visibility_map: dict[str, DocVisibilitySnapshot],
-    index_store: HybridChunkIndexStore,
     today: date | None = None,
 ) -> list[RecallHit]:
     """检索指向已验证命中文档的活跃 AMENDS 修订文档，并构造强制置顶命中项。"""
@@ -597,13 +365,13 @@ async def _collect_amends_pins(
         if chosen_chunk is None:
             cache_key = (amend_doc.doc_uid, amend_build_uid)
             if cache_key not in doc_chunks_cache:
-                doc_chunks_cache[cache_key] = await _load_doc_chunks_with_db_fallback(
+                doc_chunks_cache[cache_key] = await _load_build_chunks_cold(
                     db,
+                    storage=storage,
                     tenant_id=tenant_id,
                     kb_id=kb_id,
                     doc_uid=amend_doc.doc_uid,
                     build_uid=amend_build_uid,
-                    index_store=index_store,
                 )
             doc_chunks = doc_chunks_cache[cache_key]
             if not doc_chunks:
@@ -656,12 +424,12 @@ async def _collect_amends_pins(
 async def _collect_parent_preamble_hits(
     db: AsyncSession,
     *,
+    storage: RustFSClient,
     tenant_id: str,
     kb_id: str,
     hits: list[RecallHit],
     visibility_map: dict[str, DocVisibilitySnapshot],
     existing_chunk_uids: set[str],
-    index_store: HybridChunkIndexStore,
     max_extra: int,
 ) -> list[RecallHit]:
     """按父节点标识回溯同文档生效构建内的上级章节前导切块。"""
@@ -689,13 +457,13 @@ async def _collect_parent_preamble_hits(
 
         doc_key = (hit.chunk.doc_uid, hit.chunk.build_uid)
         if doc_key not in chunks_cache:
-            chunks_cache[doc_key] = await _load_doc_chunks_with_db_fallback(
+            chunks_cache[doc_key] = await _load_build_chunks_cold(
                 db,
+                storage=storage,
                 tenant_id=tenant_id,
                 kb_id=kb_id,
                 doc_uid=hit.chunk.doc_uid,
                 build_uid=hit.chunk.build_uid,
-                index_store=index_store,
             )
 
         parent_chunk = next(
@@ -750,12 +518,12 @@ def _select_chunk_for_clause(chunks: list[ChunkRecord], dst_clause: str | None) 
 async def _collect_cites_closure_hits(
     db: AsyncSession,
     *,
+    storage: RustFSClient,
     tenant_id: str,
     kb_id: str,
     hits: list[RecallHit],
     visibility_map: dict[str, DocVisibilitySnapshot],
     existing_chunk_uids: set[str],
-    index_store: HybridChunkIndexStore,
     max_hops: int,
     max_extra: int,
     today: date,
@@ -854,13 +622,13 @@ async def _collect_cites_closure_hits(
             next_frontier.add(doc.doc_uid)
             visibility_map[doc.doc_uid] = _doc_to_visibility_snapshot(doc, resolved_build_uid=eff_build)
 
-            chunks = await _load_doc_chunks_with_db_fallback(
+            chunks = await _load_build_chunks_cold(
                 db,
+                storage=storage,
                 tenant_id=tenant_id,
                 kb_id=kb_id,
                 doc_uid=doc.doc_uid,
                 build_uid=eff_build,
-                index_store=index_store,
             )
             if not chunks:
                 continue
@@ -931,11 +699,11 @@ def _merge_balanced_expansions(
 async def _collect_hierarchy_and_ref_walk(
     db: AsyncSession,
     *,
+    storage: RustFSClient,
     tenant_id: str,
     kb_id: str,
     hits: list[RecallHit],
     visibility_map: dict[str, DocVisibilitySnapshot],
-    index_store: HybridChunkIndexStore,
     max_hops: int,
     max_extra: int,
     expand_parent: bool,
@@ -951,23 +719,23 @@ async def _collect_hierarchy_and_ref_walk(
     if expand_parent:
         parent_hits = await _collect_parent_preamble_hits(
             db,
+            storage=storage,
             tenant_id=tenant_id,
             kb_id=kb_id,
             hits=hits,
             visibility_map=visibility_map,
             existing_chunk_uids=existing_chunk_uids,
-            index_store=index_store,
             max_extra=max_extra,
         )
 
     cites_hits = await _collect_cites_closure_hits(
         db,
+        storage=storage,
         tenant_id=tenant_id,
         kb_id=kb_id,
         hits=hits,
         visibility_map=visibility_map,
         existing_chunk_uids=existing_chunk_uids,
-        index_store=index_store,
         max_hops=max_hops,
         max_extra=max_extra,
         today=resolved_today,
@@ -1012,35 +780,45 @@ def _parse_single_embedding_response(response: dict[str, Any]) -> list[float] | 
 async def _resolve_online_query_dense_vector(
     *,
     query: str,
-    opensearch_gateway: OpenSearchGateway | None,
     model_gateway: ModelGatewayClient | None,
     embedding_model: str,
-    allow_local_dense: bool = False,
+    query_instruction: str = "",
+    expected_dim: int = DEFAULT_DENSE_VECTOR_DIM,
 ) -> tuple[list[float] | None, str | None]:
-    """在启用 OpenSearch 或本地稠密向量索引且配置模型网关时以 P0_ONLINE 优先级生成查询稠密向量。
+    """以 P0_ONLINE 优先级生成查询稠密向量，支持非对称查询指令前缀与维度一致性校验（PR14-AC06）。
 
-    当向量接口超时、熔断或异常时记录降级原因并返回 ``None``，使检索自动平滑降级为词法/离线召回。
+    当向量接口超时、熔断、异常或返回维度与契约不符时记录降级原因并返回 ``None``，
+    使在线检索自动平滑降级为 OpenSearch BM25 词法召回。
     """
-    if (opensearch_gateway is None and not allow_local_dense) or model_gateway is None or not model_gateway.base_url.strip():
+    if model_gateway is None or not model_gateway.base_url.strip():
         return (None, None)
 
     cleaned_query = query.strip()
     if not cleaned_query:
         return (None, None)
 
+    embedding_input = f"{query_instruction}{cleaned_query}" if query_instruction.strip() else cleaned_query
     online_timeout = min(max(0.05, float(model_gateway.read_timeout_seconds)), 1.5)
     try:
         response = await model_gateway.embeddings(
             payload={
                 "model": embedding_model or "embedding-default",
-                "input": [cleaned_query],
+                "input": [embedding_input],
             },
             priority=QoSPriority.P0_ONLINE,
             timeout_seconds=online_timeout,
         )
-        return (_parse_single_embedding_response(response), None)
+        vector = _parse_single_embedding_response(response)
+        if vector is None:
+            return (None, "query_embedding_empty_response")
+        if expected_dim > 0 and len(vector) != expected_dim:
+            logger.warning(
+                f"在线查询向量维度不匹配（expected={expected_dim}, actual={len(vector)}），降级为 BM25 词法召回",
+            )
+            return (None, f"query_embedding_dimension_mismatch:expected={expected_dim},actual={len(vector)}")
+        return (vector, None)
     except Exception as exc:  # noqa: BLE001
-        logger.warning(f"在线查询向量化失败，降级为词法/离线召回: {type(exc).__name__}: {exc}")
+        logger.warning(f"在线查询向量化失败，降级为 OpenSearch BM25 词法召回: {type(exc).__name__}: {exc}")
         return (None, f"query_embedding_fallback:{type(exc).__name__}")
 
 
@@ -1089,12 +867,12 @@ async def execute_retrieval(
     debug_trace: bool = False,
     synonyms: dict[str, list[str]] | None = None,
     query_facts: dict[str, Any] | None = None,
-    store: HybridChunkIndexStore | None = None,
+    storage_client: RustFSClient | None = None,
     opensearch_gateway: OpenSearchGateway | None = None,
     model_gateway: ModelGatewayClient | None = None,
     settings: BaseConfig | None = None,
 ) -> dict[str, Any]:
-    """执行知识库绑定检索流水线、PG 可见性门控、策略驱动修订置顶与双层引用打包。"""
+    """执行单轨 OpenSearch 检索流水线、O(K) PG 可见性门控（含单次过滤重试）、策略驱动修订置顶与双层引用打包。"""
     if authorized_kb_ids is not None:
         intersect_authorized_kbs(authorized_kb_ids=authorized_kb_ids, default_kb_id=kb_id)
 
@@ -1106,19 +884,34 @@ async def execute_retrieval(
         )
 
     cfg = settings or get_config()
-    index_store = store or chunk_index_store
     owns_gateway = False
     gateway: OpenSearchGateway | None = opensearch_gateway
     if gateway is None and cfg.OPENSEARCH_ENABLED:
         gateway = OpenSearchGateway.from_settings(cfg)
         owns_gateway = True
 
+    if gateway is None:
+        raise CustomException(
+            status_code=503,
+            detail="OpenSearch 未启用或不可用，PR14 单轨架构禁止降级至本地内存检索",
+            custom_code=50310,
+        )
+
     owns_model_gateway = False
     active_model_gateway: ModelGatewayClient | None = model_gateway
     if active_model_gateway is None and cfg.MODEL_GATEWAY_BASE_URL:
         active_model_gateway = ModelGatewayClient.from_settings(cfg)
         owns_model_gateway = True
-    storage_client: RustFSClient | None = None
+
+    owns_storage = False
+    active_storage: RustFSClient | None = storage_client
+
+    def _get_storage() -> RustFSClient:
+        nonlocal active_storage, owns_storage
+        if active_storage is None:
+            active_storage = RustFSClient.from_settings(cfg)
+            owns_storage = True
+        return active_storage
 
     try:
         today = shanghai_now().date()
@@ -1135,53 +928,11 @@ async def execute_retrieval(
         release_code = binding_row.active_release_code if binding_row is not None else DEFAULT_RELEASE_CODE
 
         explicit_embedding_model = str(getattr(cfg, "MODEL_EMBEDDING_NAME", "") or "").strip()
-        storage_client = RustFSClient.from_settings(cfg) if explicit_embedding_model else None
-
-        allowed_build_uids: tuple[str, ...] | None
-        if gateway is not None:
-            allowed_build_uids = await _load_bounded_allowed_build_uids(
-                db,
-                tenant_id=tenant_id,
-                kb_id=kb_id,
-                active_generation=active_generation,
-                include_abolished=include_abolished,
-                today=today,
-            )
-        else:
-            visible_docs = await _query_visible_documents(
-                db,
-                tenant_id=tenant_id,
-                kb_id=kb_id,
-                include_abolished=include_abolished,
-                today=today,
-            )
-            visible_pointer_map = await _load_active_build_pointer_map(
-                db,
-                tenant_id=tenant_id,
-                kb_id=kb_id,
-                doc_uids={doc.doc_uid for doc in visible_docs},
-                active_generation=active_generation,
-            )
-            allowed_build_uids = tuple(
-                sorted(
-                    {
-                        eff_build
-                        for doc in visible_docs
-                        if (eff_build := (visible_pointer_map.get(doc.doc_uid) or (doc.active_build_uid if active_generation == 1 else None)))
-                    },
-                ),
-            )
-            await _ensure_active_builds_hydrated(
-                db,
-                tenant_id=tenant_id,
-                kb_id=kb_id,
-                include_abolished=include_abolished,
-                index_store=index_store,
-                visible_docs=visible_docs,
-                today=today,
-                storage=storage_client,
-                embedding_model=explicit_embedding_model,
-            )
+        embedding_dim = max(
+            1,
+            int(getattr(cfg, "MODEL_EMBEDDING_DIMENSIONS", DEFAULT_DENSE_VECTOR_DIM) or DEFAULT_DENSE_VECTOR_DIM),
+        )
+        query_instruction = str(getattr(cfg, "MODEL_EMBEDDING_QUERY_INSTRUCTION", "") or "")
 
         release_row = (
             await db.execute(
@@ -1227,8 +978,8 @@ async def execute_retrieval(
 
         normalized_tag_filters = list(tag_filters or [])
         db_lock = asyncio.Lock()
-        hydrated_locally = gateway is None
         known_visibility_map: dict[str, DocVisibilitySnapshot] = {}
+        rejected_build_uids: set[str] = set()
 
         async def _visibility_gate_callback(
             hits: list[RecallHit],
@@ -1247,6 +998,10 @@ async def execute_retrieval(
                 finally:
                     if db.in_transaction():
                         await db.rollback()
+            kept_chunk_uids = {hit.chunk.chunk_uid for hit in verified_hits}
+            for hit in hits:
+                if hit.chunk.chunk_uid not in kept_chunk_uids and hit.chunk.build_uid:
+                    rejected_build_uids.add(hit.chunk.build_uid)
             known_visibility_map.update(verified_snapshots)
             return (verified_hits, verified_snapshots)
 
@@ -1258,11 +1013,11 @@ async def execute_retrieval(
                 try:
                     pinned_hits = await _collect_amends_pins(
                         db,
+                        storage=_get_storage(),
                         tenant_id=tenant_id,
                         kb_id=kb_id,
                         verified_hits=verified_hits,
                         visibility_map=visibility_map,
-                        index_store=index_store,
                         today=today,
                     )
                 finally:
@@ -1282,11 +1037,11 @@ async def execute_retrieval(
                 try:
                     extra_hits = await _collect_hierarchy_and_ref_walk(
                         db,
+                        storage=_get_storage(),
                         tenant_id=tenant_id,
                         kb_id=kb_id,
                         hits=hits,
                         visibility_map=visibility_map,
-                        index_store=index_store,
                         max_hops=max_hops,
                         max_extra=max_extra,
                         expand_parent=expand_parent,
@@ -1297,29 +1052,6 @@ async def execute_retrieval(
                         await db.rollback()
             known_visibility_map.update(visibility_map)
             return extra_hits
-
-        async def _local_hydration_callback() -> int:
-            nonlocal hydrated_locally
-            async with db_lock:
-                if hydrated_locally:
-                    return 0
-                try:
-                    count = await _ensure_active_builds_hydrated(
-                        db,
-                        tenant_id=tenant_id,
-                        kb_id=kb_id,
-                        include_abolished=include_abolished,
-                        index_store=index_store,
-                        visible_docs=None,
-                        today=today,
-                        storage=storage_client,
-                        embedding_model=explicit_embedding_model,
-                    )
-                finally:
-                    if db.in_transaction():
-                        await db.rollback()
-                hydrated_locally = True
-                return count
 
         async def _concept_recall_port(
             query_plan: QueryPlan,
@@ -1334,8 +1066,9 @@ async def execute_retrieval(
                         kb_id=kb_id,
                         query_plan=query_plan,
                         expanded_concept_uids=expanded_concept_uids,
-                        index_store=index_store,
-                        allowed_build_uids=allowed_build_uids,
+                        storage=_get_storage(),
+                        opensearch_gateway=gateway,
+                        active_generation=active_generation,
                         limit=max(int(context.get("top_k", top_k)) * 4, 20),
                     )
                 finally:
@@ -1386,82 +1119,71 @@ async def execute_retrieval(
             db_synonyms,
             synonyms,
         )
-        has_local_dense = (
-            gateway is None
-            and bool(explicit_embedding_model)
-            and any(
-                (eff := (visible_pointer_map.get(doc.doc_uid) or doc.active_build_uid)) is not None
-                and index_store.has_dense_vectors(tenant_id, kb_id, doc.doc_uid, eff)
-                for doc in visible_docs
-            )
-        )
         # 在执行远端向量网关与 OpenSearch 检索前释放前置只读事务，避免连接池长时间 idle in transaction
         if db.in_transaction():
             await db.rollback()
         query_dense_vector, embedding_degradation = await _resolve_online_query_dense_vector(
             query=query,
-            opensearch_gateway=gateway,
             model_gateway=active_model_gateway,
             embedding_model=embedding_model,
-            allow_local_dense=has_local_dense,
+            query_instruction=query_instruction,
+            expected_dim=embedding_dim,
         )
 
         handlers = build_retrieve_handlers(
-            index_store,
             opensearch_gateway=gateway,
             model_gateway=active_model_gateway,
             reranker_model=reranker_model,
             visibility_gate_callback=_visibility_gate_callback,
             amends_callback=_amends_callback,
             hierarchy_ref_walk_callback=_hierarchy_ref_walk_callback,
-            local_hydration_callback=_local_hydration_callback,
             active_policies=active_policies,
-            strict_integration=bool(getattr(cfg, "KB_STRICT_INTEGRATION", False)),
         )
 
-        exec_context: dict[str, Any] = {
-            "tenant_id": tenant_id,
-            "kb_id": kb_id,
-            "active_generation": active_generation,
-            "top_k": top_k,
-            "dpp_top_k": max(top_k * 2, 16),
-            "mmr_top_k": max(top_k * 2, 16),
-            "tag_filters": normalized_tag_filters,
-            "include_abolished": include_abolished,
-            "allow_historical": allow_historical,
-            "allowed_build_uids": allowed_build_uids,
-            "active_policies": active_policies,
-            "synonyms": merged_synonyms,
-            "store": index_store,
-            "query_facts": dict(query_facts or {}),
-            "concept_nodes": concept_nodes,
-            "seed_concept_uids": seed_concept_uids,
-            "concept_recall_port": _concept_recall_port,
-            "applicability_rules_port": _applicability_rules_port,
-        }
-        if query_dense_vector is not None:
-            exec_context["query_vector"] = query_dense_vector
-        if embedding_degradation is not None:
-            exec_context["_embedding_unavailable"] = True
-            exec_context["_degradation_reasons"] = [embedding_degradation]
-        raw_output, traces = await execute_pipeline(
-            compiled=compiled,
-            initial_input=query,
-            handlers=handlers,
-            context=exec_context,
-        )
+        async def _execute_once(exclude_builds: list[str] | None = None) -> tuple[EvidenceSet, list[PipelineStageTrace], dict[str, Any]]:
+            ctx: dict[str, Any] = {
+                "tenant_id": tenant_id,
+                "kb_id": kb_id,
+                "active_generation": active_generation,
+                "top_k": top_k,
+                "dpp_top_k": max(top_k * 2, 16),
+                "mmr_top_k": max(top_k * 2, 16),
+                "tag_filters": normalized_tag_filters,
+                "include_abolished": include_abolished,
+                "allow_historical": allow_historical,
+                "active_policies": active_policies,
+                "synonyms": merged_synonyms,
+                "query_facts": dict(query_facts or {}),
+                "concept_nodes": concept_nodes,
+                "seed_concept_uids": seed_concept_uids,
+                "concept_recall_port": _concept_recall_port,
+                "applicability_rules_port": _applicability_rules_port,
+            }
+            if exclude_builds:
+                ctx["_exclude_build_uids"] = list(exclude_builds)
+            if query_dense_vector is not None:
+                ctx["query_vector"] = query_dense_vector
+            if embedding_degradation is not None:
+                ctx["_embedding_unavailable"] = True
+                ctx["_degradation_reasons"] = [embedding_degradation]
 
-        pg_gate_applied = bool(exec_context.get("_pg_gate_applied"))
-        amends_applied = bool(exec_context.get("_amends_applied"))
-        evidence_set: EvidenceSet
+            raw_out, stage_traces = await execute_pipeline(
+                compiled=compiled,
+                initial_input=query,
+                handlers=handlers,
+                context=ctx,
+            )
 
-        if pg_gate_applied and isinstance(raw_output, EvidenceSet) and (not amends_enabled or amends_applied):
-            evidence_set = raw_output
-        else:
+            pg_gate_applied = bool(ctx.get("_pg_gate_applied"))
+            amends_applied = bool(ctx.get("_amends_applied"))
+
+            if pg_gate_applied and isinstance(raw_out, EvidenceSet) and (not amends_enabled or amends_applied):
+                return (raw_out, stage_traces, ctx)
+
             # 安全兜底网：防止自定义发布的检索 DAG 绕过 PG 可见性门控、AMENDS 联带或引用打包校验。
-            candidate_hits = _extract_candidate_hits(raw_output)
+            candidate_hits = _extract_candidate_hits(raw_out)
             visibility_map: dict[str, DocVisibilitySnapshot] = dict(
-                exec_context.get("_visibility_map") or known_visibility_map,
+                ctx.get("_visibility_map") or known_visibility_map,
             )
 
             if not pg_gate_applied:
@@ -1477,7 +1199,7 @@ async def execute_retrieval(
                         custom_code=50311,
                     ) from exc
                 visibility_map.update(gate_snapshots)
-                traces.append(
+                stage_traces.append(
                     PipelineStageTrace(
                         node_id="pg_visibility_gate",
                         op="gate.pg_visibility@1.0.0",
@@ -1508,7 +1230,7 @@ async def execute_retrieval(
                     *pinned_hits,
                     *remaining_verified,
                 ]
-                traces.append(
+                stage_traces.append(
                     PipelineStageTrace(
                         node_id="amends_co_recall",
                         op="policy.amends_co_recall@1.0.0",
@@ -1522,7 +1244,7 @@ async def execute_retrieval(
                     ),
                 )
 
-            evidence_set = validate_and_pack_evidence(
+            packed_set = validate_and_pack_evidence(
                 verified_hits,
                 top_k=top_k,
                 visibility_map=visibility_map,
@@ -1531,15 +1253,29 @@ async def execute_retrieval(
                 include_abolished=include_abolished,
                 allow_historical=allow_historical,
             )
+            return (packed_set, stage_traces, ctx)
+
+        evidence_set, traces, exec_context = await _execute_once(exclude_builds=None)
+
+        # PR14-AC04: 当 PG O(K) 可见性门控淘汰过期/废止构建导致结果不足 top_k 时，最多执行 1 次带小集合 must_not 的重试。
+        visibility_gate_retried = False
+        excluded_stale_builds_count = 0
+        if len(evidence_set.evidences) < top_k and rejected_build_uids:
+            retry_exclude = sorted(rejected_build_uids)[:_MAX_RETRY_EXCLUDE_BUILDS]
+            excluded_stale_builds_count = len(retry_exclude)
+            retry_evidence_set, retry_traces, retry_ctx = await _execute_once(exclude_builds=retry_exclude)
+            visibility_gate_retried = True
+            if len(retry_evidence_set.evidences) >= len(evidence_set.evidences):
+                evidence_set = retry_evidence_set
+                traces = retry_traces
+                exec_context = retry_ctx
 
         degraded, degradation_reasons = _collect_degradation_signals(
             traces=traces,
             exec_context=exec_context,
             evidence_set=evidence_set,
         )
-        retrieval_backend = str(
-            exec_context.get("_retrieval_backend") or ("opensearch" if gateway is not None else "local_hybrid_store"),
-        )
+        retrieval_backend = str(exec_context.get("_retrieval_backend") or "opensearch")
         normalized_citations: list[dict[str, Any]] = []
         for item in evidence_set.citations:
             cit = dict(item)
@@ -1558,6 +1294,8 @@ async def execute_retrieval(
             "degradation_reasons": degradation_reasons,
             "stage_latencies_ms": stage_latencies_ms,
             "validation": dict(evidence_set.validation_summary),
+            "visibility_gate_retried": visibility_gate_retried,
+            "excluded_stale_builds": excluded_stale_builds_count,
         }
         raw_applicability_summary = exec_context.get("_applicability_summary")
         if isinstance(raw_applicability_summary, dict):
@@ -1611,8 +1349,8 @@ async def execute_retrieval(
             await gateway.close()
         if owns_model_gateway and active_model_gateway is not None:
             await active_model_gateway.close()
-        if storage_client is not None:
-            await storage_client.close()
+        if owns_storage and active_storage is not None:
+            await active_storage.close()
 
 
 def _normalize_dify_scores(raw_scores: list[float]) -> list[float]:
@@ -1775,7 +1513,7 @@ async def execute_dify_retrieval(
     metadata_condition: dict[str, Any] | None = None,
     allow_historical: bool = False,
     authorized_kb_ids: frozenset[str] | None = None,
-    store: HybridChunkIndexStore | None = None,
+    storage_client: RustFSClient | None = None,
     opensearch_gateway: OpenSearchGateway | None = None,
     model_gateway: ModelGatewayClient | None = None,
     settings: BaseConfig | None = None,
@@ -1795,7 +1533,7 @@ async def execute_dify_retrieval(
         include_abolished=False,
         allow_historical=allow_historical,
         authorized_kb_ids=authorized_kb_ids,
-        store=store,
+        storage_client=storage_client,
         opensearch_gateway=opensearch_gateway,
         model_gateway=model_gateway,
         settings=settings,

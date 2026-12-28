@@ -6,7 +6,6 @@
 
 from __future__ import annotations
 
-import math
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -21,7 +20,6 @@ from app.documents.table_span import (
 from app.pipelines.contracts import ChunkRecord, DOMNode, UnifiedDOM
 from app.utils.uuid_tools import deterministic_uuid5
 
-_STD_TOKEN_PATTERN = re.compile(r"[A-Za-z]{2,6}/[A-Za-z]{1,4}\s*[-_]?\s*\d+(?:\.\d+)*(?:-\d{4})?")
 _ASCII_TOKEN_PATTERN = re.compile(r"#?\d+(?:\.\d+)*[A-Za-z]*|[A-Za-z][A-Za-z0-9_./-]*")
 _CJK_RUN_PATTERN = re.compile(r"[\u4e00-\u9fff]+")
 _SENTENCE_BREAK_PATTERN = re.compile(r"(?<=[。！？；!?;])\s*|\n+")
@@ -114,34 +112,6 @@ class _SentenceAtom:
     text: str
     tokens: int
     separator: str = ""
-
-
-def _tokenize_for_vector(text: str) -> list[str]:
-    """提取标准号、英文/数字词元及中文单字/二元组用于稀疏向量计算。"""
-    tokens: list[str] = []
-    for match in _STD_TOKEN_PATTERN.finditer(text):
-        normalized = re.sub(r"\s+", "_", match.group(0).strip()).lower()
-        tokens.append(normalized)
-    tokens.extend(match.group(0).lower() for match in _ASCII_TOKEN_PATTERN.finditer(text))
-    for match in _CJK_RUN_PATTERN.finditer(text):
-        run = match.group(0)
-        tokens.extend(run)
-        if len(run) >= 2:
-            tokens.extend(run[i : i + 2] for i in range(len(run) - 1))
-    return tokens
-
-
-def _compute_normalized_vector(text: str) -> dict[str, float]:
-    """计算 L2 归一化的轻量稀疏词频向量。"""
-    counts: dict[str, float] = {}
-    for token in _tokenize_for_vector(text):
-        counts[token] = counts.get(token, 0.0) + 1.0
-    if not counts:
-        return {}
-    norm = math.sqrt(sum(val * val for val in counts.values()))
-    if norm <= 0.0:
-        return {}
-    return {token: round(val / norm, 6) for token, val in counts.items()}
 
 
 def _estimate_token_count(text: str) -> int:
@@ -1191,7 +1161,6 @@ def chunk_unified_dom(
                 tag_facets=list(tag_facets),
                 prov_boxes=prov_boxes,
                 token_count=_estimate_token_count(chunk_text),
-                token_vector=_compute_normalized_vector(chunk_text),
             ),
         )
 

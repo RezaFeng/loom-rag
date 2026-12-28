@@ -230,6 +230,39 @@ async def _probe_model_gateway(
             impacted_capabilities=list(MODEL_GATEWAY_CAPABILITIES),
         )
 
+    # PR14: 若已配置 Embedding 模型且网关暴露 embeddings() 接口，主动校验返回向量维度与 MODEL_EMBEDDING_DIMENSIONS 一致
+    embedding_model = (settings.MODEL_EMBEDDING_NAME or "").strip()
+    embed_fn = getattr(model_gateway, "embeddings", None)
+    if embedding_model and callable(embed_fn):
+        expected_dim = max(1, int(settings.MODEL_EMBEDDING_DIMENSIONS))
+        try:
+            emb_payload = await asyncio.wait_for(
+                embed_fn(
+                    {"model": embedding_model, "input": ["healthcheck"]},
+                    timeout_seconds=timeout_seconds,
+                ),
+                timeout=timeout_seconds + 0.5,
+            )
+        except Exception as exc:  # noqa: BLE001
+            return ComponentHealthOut(
+                status=ServiceStatus.DEGRADED,
+                enabled=True,
+                required=False,
+                detail=f"Embedding 维度探针调用失败: {type(exc).__name__}",
+                impacted_capabilities=[SystemCapability.SEMANTIC_EMBEDDING],
+            )
+        raw_items = emb_payload.get("data") if isinstance(emb_payload, dict) else None
+        first_vec = raw_items[0].get("embedding") if isinstance(raw_items, list) and raw_items and isinstance(raw_items[0], dict) else None
+        if not isinstance(first_vec, list) or len(first_vec) != expected_dim:
+            actual_dim = len(first_vec) if isinstance(first_vec, list) else 0
+            return ComponentHealthOut(
+                status=ServiceStatus.UNAVAILABLE,
+                enabled=True,
+                required=True,
+                detail=f"Embedding 维度不匹配: 网关返回 {actual_dim}，索引契约要求 {expected_dim}",
+                impacted_capabilities=[SystemCapability.SEMANTIC_EMBEDDING, SystemCapability.INDEX_PUBLISH],
+            )
+
     return ComponentHealthOut(
         status=ServiceStatus.OK,
         enabled=True,

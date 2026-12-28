@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""显式注入的测试消费者夹具。零生产钩子，在独立会话中驱动 QUEUED 任务完成以配合只读观察测试。"""
+"""显式注入的测试消费者夹具。零生产钩子，在独立会话中驱动 QUEUED 任务完成并显式注入测试替身。"""
 
 import asyncio
 import contextlib
@@ -17,6 +17,7 @@ from app.main import create_app
 from app.models.document import KbDocBuild, KbDocTree, KbDocument, KbIngestRun
 from app.services.document_service import submit_document
 from app.services.ingestion.worker_runner import run_ingest_worker_job
+from tests.fakes import DeterministicEmbeddingGateway, InMemoryOpenSearchGateway
 
 
 async def _consume_queued_runs_once(
@@ -81,13 +82,57 @@ def _should_drive_test_worker(scope: dict[str, Any]) -> bool:
 
 
 class _TestWorkerObservationMiddleware:
-    """仅用于测试夹具的 ASGI 包装器：在请求进入只读等待时于后台独立会话驱动测试 Worker。"""
+    """仅用于测试夹具的 ASGI 包装器：在 lifespan 启动后注入显式测试替身，并在等待期内驱动测试 Worker。"""
 
-    def __init__(self, app: Any, *, root_app: FastAPI) -> None:
+    def __init__(
+        self,
+        app: Any,
+        *,
+        root_app: FastAPI,
+        opensearch_gateway: Any | None = None,
+        model_gateway: Any | None = None,
+        inject_fakes: bool = True,
+    ) -> None:
         self.app = app
         self.root_app = root_app
+        self.opensearch_gateway = opensearch_gateway
+        self.model_gateway = model_gateway
+        self.inject_fakes = inject_fakes
+        self._fakes_initialized = False
+
+    def _ensure_test_fakes_on_state(self) -> None:
+        """在 lifespan 启动完成后（或无 lifespan 的 ASGITransport 首次请求时）为测试应用显式挂载内存替身。"""
+        if not self.inject_fakes:
+            return
+        self._fakes_initialized = True
+        if self.opensearch_gateway is not None:
+            self.root_app.state.opensearch_gateway = self.opensearch_gateway
+        elif getattr(self.root_app.state, "opensearch_gateway", None) is None:
+            self.root_app.state.opensearch_gateway = InMemoryOpenSearchGateway()
+
+        if self.model_gateway is not None:
+            self.root_app.state.model_gateway = self.model_gateway
+        else:
+            existing_mg = getattr(self.root_app.state, "model_gateway", None)
+            has_base_url = bool(str(getattr(existing_mg, "base_url", "") or "").strip())
+            if existing_mg is None or not has_base_url:
+                dim = int(getattr(getattr(self.root_app.state, "settings", None), "MODEL_EMBEDDING_DIMENSIONS", 1024))
+                self.root_app.state.model_gateway = DeterministicEmbeddingGateway(dimensions=dim)
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") == "lifespan":
+
+            async def _wrapped_send(message: dict[str, Any]) -> None:
+                if message.get("type") == "lifespan.startup.complete":
+                    self._ensure_test_fakes_on_state()
+                await send(message)
+
+            await self.app(scope, receive, _wrapped_send)
+            return
+
+        if scope.get("type") == "http" and not self._fakes_initialized:
+            self._ensure_test_fakes_on_state()
+
         if not _should_drive_test_worker(scope):
             await self.app(scope, receive, send)
             return
@@ -117,17 +162,29 @@ class _TestWorkerObservationMiddleware:
                 await pump_task
 
 
-def create_ingest_app(settings: BaseConfig | None = None) -> FastAPI:
+def create_ingest_app(
+    settings: BaseConfig | None = None,
+    *,
+    opensearch_gateway: Any | None = None,
+    model_gateway: Any | None = None,
+    inject_fakes: bool = True,
+) -> FastAPI:
     """创建连接测试消费者的 FastAPI 应用，零生产代码钩子。"""
     app = create_app(settings)
-    app.add_middleware(_TestWorkerObservationMiddleware, root_app=app)
+    app.add_middleware(
+        _TestWorkerObservationMiddleware,
+        root_app=app,
+        opensearch_gateway=opensearch_gateway,
+        model_gateway=model_gateway,
+        inject_fakes=inject_fakes,
+    )
     return app
 
 
 async def submit_with_test_worker(db: AsyncSession, **submission: Any) -> dict[str, Any]:
-    """为直接调用受理用例的测试装配消费者与存储、索引依赖。"""
-    store = submission.pop("store", None)
-    gateway = submission.pop("opensearch_gateway", None)
+    """为直接调用受理用例的测试装配消费者与显式测试替身依赖。"""
+    gateway = submission.pop("opensearch_gateway", None) or InMemoryOpenSearchGateway()
+    model_gateway = submission.pop("model_gateway", None) or DeterministicEmbeddingGateway()
     requested_wait = int(submission.pop("wait_timeout_ms", 8000))
 
     receipt = await submit_document(db, wait_timeout_ms=0, **submission)
@@ -148,8 +205,8 @@ async def submit_with_test_worker(db: AsyncSession, **submission: Any) -> dict[s
         worker_id="fixture-worker",
         settings=submission.get("settings"),
         storage_client=submission.get("storage_client"),
-        store=store,
         opensearch_gateway=gateway,
+        model_gateway=model_gateway,
     )
 
     async with db_session.AsyncSessionLocal() as read_db:

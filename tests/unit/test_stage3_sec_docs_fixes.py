@@ -251,7 +251,10 @@ def test_admin_endpoints_require_auth_and_enforce_kb_authorization(
         ),
     )
 
+    from tests.fakes import DeterministicEmbeddingGateway
+
     with TestClient(app) as client:
+        app.state.model_gateway = DeterministicEmbeddingGateway()
         # 1. 未认证请求访问所有 /v1/admin/* 均返回 401 (40101)
         assert client.get("/v1/admin/operators").status_code == 401
         assert client.get("/v1/admin/operators").json()["code"] == 40101

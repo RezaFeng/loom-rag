@@ -7,7 +7,7 @@
 from datetime import datetime
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Path, Query
+from fastapi import APIRouter, Depends, Path, Query, Request
 from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -373,6 +373,7 @@ async def get_document_ontology_impact(
     summary="从知识库生效文档自动抽取候选本体概念与待审核规则断言",
 )
 async def extract_ontology_rules(
+    request: Request,
     payload: OntologyExtractIn,
     scope: Annotated[TenantScope, Depends(require_write_scope)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
@@ -383,6 +384,8 @@ async def extract_ontology_rules(
         scope.tenant_id,
         scope.kb_id,
         max_rules=payload.max_rules,
+        storage_client=getattr(request.app.state, "rustfs_client", None),
+        settings=getattr(request.app.state, "settings", None),
     )
     return api_response(data=result)
 
@@ -597,6 +600,7 @@ async def post_ontology_verify(
 
 @router.post("/bootstrap", summary="触发文档 P2 ADVISORY 本体冷启动与质量门禁校验")
 async def post_ontology_bootstrap(
+    request: Request,
     payload: OntologyBootstrapIn,
     scope: Annotated[TenantScope, Depends(require_write_scope)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
@@ -609,6 +613,8 @@ async def post_ontology_bootstrap(
         doc_uid=payload.doc_uid,
         doc_version=payload.doc_version,
         build_uid=payload.build_uid,
+        storage_client=getattr(request.app.state, "rustfs_client", None),
+        settings=getattr(request.app.state, "settings", None),
     )
     return api_response(data=result)
 

@@ -33,7 +33,6 @@ from app.pipelines.templates import (
     DEFAULT_RELEASE_DEFINITION,
 )
 from app.retrieval.citations import validate_and_pack_evidence
-from app.retrieval.index_backend import chunk_index_store
 from app.services.publication.delivery import claim_pending_outbox_batch, dispatch_single_outbox_event
 from tests.ingest_support import create_ingest_app
 
@@ -185,12 +184,15 @@ class _FullFeatureFakeOpenSearchClient:
         """评估 OpenSearch 3.x DSL 子句得分（含 dense_vec knn）。"""
         if "knn" in clause:
             field_name, knn_spec = next(iter(clause["knn"].items()))
+            flt = knn_spec.get("filter")
+            if isinstance(flt, dict) and self._score_clause(doc, flt) <= 0.0:
+                return 0.0
             q_vec = knn_spec.get("vector")
             d_vec = doc.get(field_name)
             boost = float(knn_spec.get("boost", 1.0))
-            if isinstance(q_vec, list) and isinstance(d_vec, list):
+            if isinstance(q_vec, list) and isinstance(d_vec, list) and len(q_vec) == len(d_vec):
                 sim = self._cosine([float(x) for x in q_vec], [float(x) for x in d_vec])
-                return sim * boost if sim > 0.0 else 0.0
+                return sim * boost if sim > 0.12 else 0.0
             return 0.0
 
         if "term" in clause:
@@ -248,6 +250,9 @@ class _FullFeatureFakeOpenSearchClient:
             boost = float(sub.get("boost", 1.0))
             for flt in sub.get("filter", []):
                 if self._score_clause(doc, flt) <= 0.0:
+                    return 0.0
+            for mn in sub.get("must_not", []):
+                if self._score_clause(doc, mn) > 0.0:
                     return 0.0
             total = 0.0
             for must_c in sub.get("must", []):
@@ -664,7 +669,6 @@ def test_p1_2_blue_green_promotion_waits_for_outbox_ack_and_cleans_old_build(iso
         assert pending_detail["active_build_uid"] == v1_build
 
         # 故障期间在线检索依然只返回 v1，零 v2 泄露
-        chunk_index_store.reset()
         during_v1 = client.post("/v1/retrieve", headers=hdrs, json={"query": "BG_V1_ACTIVE_MARKER"})
         assert during_v1.status_code == 200
         assert len(during_v1.json()["data"]["evidences"]) == 1
@@ -693,6 +697,8 @@ def test_p1_2_blue_green_promotion_waits_for_outbox_ack_and_cleans_old_build(iso
                             session,
                             ev,
                             opensearch_gateway=os_gw,
+                            storage_client=app.state.rustfs_client,
+                            model_gateway=app.state.model_gateway,
                             backoff_seconds=0,
                             retention_seconds=0,
                         )
@@ -845,9 +851,6 @@ def test_p1_12_tag_filters_and_semantics_parity_opensearch_and_local(isolated_db
         ]
 
         for tag_filters, expected_uids in cases:
-            # OpenSearch 路径
-            chunk_index_store.reset()
-            app.state.opensearch_gateway = OpenSearchGateway(client=fake_os)
             os_res = client.post(
                 "/v1/retrieve",
                 headers=hdrs,
@@ -857,17 +860,6 @@ def test_p1_12_tag_filters_and_semantics_parity_opensearch_and_local(isolated_db
             os_uids = {ev["doc_uid"] for ev in os_res.json()["data"]["evidences"]}
             assert os_uids == expected_uids, f"opensearch filters={tag_filters}: got {os_uids}, expected {expected_uids}"
 
-            # 离线本地索引路径
-            app.state.opensearch_gateway = None
-            local_res = client.post(
-                "/v1/retrieve",
-                headers=hdrs,
-                json={"query": "TAG_PARITY_TOKEN_88", "tag_filters": tag_filters, "top_k": 10},
-            )
-            assert local_res.status_code == 200
-            local_uids = {ev["doc_uid"] for ev in local_res.json()["data"]["evidences"]}
-            assert local_uids == expected_uids, f"local filters={tag_filters}: got {local_uids}, expected {expected_uids}"
-
 
 # ---------------------------------------------------------------------------
 # P1-13: OpenSearch dense_vec mapping, Outbox indexing & P0_ONLINE query embedding
@@ -875,39 +867,20 @@ def test_p1_12_tag_filters_and_semantics_parity_opensearch_and_local(isolated_db
 
 
 def test_p1_13_opensearch_dense_vec_mapping_outbox_and_online_embedding(isolated_db: Path) -> None:
-    """[P1-13] 验证 dense_vec 索引映射、Outbox 离线/在线向量写入、P0_ONLINE 在线向量召回与超时降级。"""
+    """[P1-13] 验证 dense_vec 2.x/3.x 映射契约、真实 Embedding 写入、P0_ONLINE 向量召回与超时降级。"""
     del isolated_db
     tenant_id = "tenant-p1-13"
     kb_id = "kb-p1-13"
     hdrs = _headers(tenant_id, kb_id, authorized_kb_ids=kb_id)
 
-    app = create_ingest_app(BaseConfig(ENV="test", KB_OFFLINE_STRICT=True))
+    app = create_ingest_app(BaseConfig(ENV="test", KB_OFFLINE_STRICT=True, MODEL_EMBEDDING_DIMENSIONS=8))
     fake_os = _FullFeatureFakeOpenSearchClient()
     index_name = f"kb_chunks_{tenant_id}_{kb_id}"
 
     with TestClient(app) as client:
         app.state.opensearch_gateway = OpenSearchGateway(client=fake_os)
 
-        # 1. 离线无 model_gateway 时：Outbox 自动按 2.x 默认能力协商创建索引（knn + dense_vec innerproduct）并写入确定性本地稠密向量
-        offline_doc = client.post(
-            "/v1/documents?wait_timeout_ms=10000",
-            headers=hdrs,
-            json={
-                "title": "离线向量回退文档",
-                "mime_type": "text/markdown",
-                "content": "# 离线向量\nOFFLINE_DENSE_FALLBACK_DOC_11 词法与本地投影测试。",
-            },
-        )
-        assert offline_doc.status_code == 200
-        assert index_name in fake_os.indices.created_indices
-        created_body = fake_os.indices.created_indices[index_name]
-        assert created_body["settings"]["index"]["knn"] is True
-        assert "codec" not in created_body["settings"]["index"]
-        assert "knn.derived_source.enabled" not in created_body["settings"]["index"]
-        assert created_body["mappings"]["properties"][DENSE_VECTOR_FIELD]["type"] == "knn_vector"
-        assert created_body["mappings"]["properties"][DENSE_VECTOR_FIELD]["method"]["space_type"] == "innerproduct"
-
-        # 显式验证 OpenSearch 3.x 映射分支仍输出 zstd_no_dict + derived_source + cosinesimil
+        # 显式验证 OpenSearch 3.x 映射分支输出 zstd_no_dict + derived_source + cosinesimil
         v3_mapping = build_chunk_index_mapping(server_major_version=3)
         assert v3_mapping["settings"]["index"]["codec"] == "zstd_no_dict"
         assert v3_mapping["settings"]["index"]["knn.derived_source.enabled"] is True
@@ -915,12 +888,7 @@ def test_p1_13_opensearch_dense_vec_mapping_outbox_and_online_embedding(isolated
         assert v3_mapping["mappings"]["properties"][DENSE_VECTOR_FIELD]["mode"] == "on_disk"
         assert v3_mapping["mappings"]["properties"][DENSE_VECTOR_FIELD]["compression_level"] == "32x"
 
-        indexed_docs = list(fake_os.docs_by_index[index_name].values())
-        assert len(indexed_docs) >= 1
-        assert isinstance(indexed_docs[0][DENSE_VECTOR_FIELD], list)
-        assert len(indexed_docs[0][DENSE_VECTOR_FIELD]) == 1024
-
-        # 2. 配置 ModelGatewayClient + QoSGovernor：入库通过 /v1/embeddings 写入 dense_vec，检索以 P0_ONLINE 查询 dense_vec kNN
+        # 配置 ModelGatewayClient + QoSGovernor：入库通过 /v1/embeddings 写入 dense_vec，检索以 P0_ONLINE 查询 dense_vec kNN
         recorded_embed_calls: list[dict[str, Any]] = []
         recorded_priorities: list[QoSPriority | str] = []
         fail_embed_timeout = False
@@ -972,6 +940,14 @@ def test_p1_13_opensearch_dense_vec_mapping_outbox_and_online_embedding(isolated
             },
         )
         assert vec_doc.status_code == 200
+        assert index_name in fake_os.indices.created_indices
+        created_body = fake_os.indices.created_indices[index_name]
+        assert created_body["settings"]["index"]["knn"] is True
+        assert "codec" not in created_body["settings"]["index"]
+        assert "knn.derived_source.enabled" not in created_body["settings"]["index"]
+        assert created_body["mappings"]["properties"][DENSE_VECTOR_FIELD]["type"] == "knn_vector"
+        assert created_body["mappings"]["properties"][DENSE_VECTOR_FIELD]["method"]["space_type"] == "innerproduct"
+
         vec_doc_uid = vec_doc.json()["data"]["doc_uid"]
         assert any(
             doc.get("doc_uid") == vec_doc_uid and doc.get(DENSE_VECTOR_FIELD) == [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
@@ -980,7 +956,6 @@ def test_p1_13_opensearch_dense_vec_mapping_outbox_and_online_embedding(isolated
         assert QoSPriority.P2_BULK in recorded_priorities
 
         # 词面与 ALPHA_VECTOR_EXCLUSIVE_BODY_99 零重叠，仅能通过 dense_vec kNN 召回
-        chunk_index_store.reset()
         recorded_priorities.clear()
         fake_os.recorded_queries.clear()
         knn_resp = client.post(

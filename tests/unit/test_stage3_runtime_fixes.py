@@ -47,11 +47,11 @@ from app.integrations.vision_spi import (
     render_vision_table_markdown,
 )
 from app.models.base import shanghai_now
-from app.models.document import KbDocBuild, KbDocChunk, KbDocument, KbIngestRun
+from app.models.document import KbDocBuild, KbDocument, KbIngestRun
 from app.models.outbox import KbOutboxEvent
 from app.models.release import KbBinding, KbRelease
+from app.pipelines.contracts import ChunkRecord
 from app.pipelines.templates import DEFAULT_RELEASE_DEFINITION
-from app.retrieval.index_backend import HybridChunkIndexStore
 from app.services.publication.delivery import (
     MAX_OUTBOX_RETRIES,
     OUTBOX_STATUS_FAILED,
@@ -191,6 +191,7 @@ def test_vision_registry_qos_acquire_success_failure_release_and_lifespan_wiring
             RUSTFS_LOCAL_DIR=str(isolated_rustfs_local_dir),
             KB_VISION_PROVIDERS=["paddleocr"],
         ),
+        inject_fakes=False,
     )
     with TestClient(app):
         assert app.state.qos_governor is not None
@@ -572,9 +573,14 @@ def test_ingest_tasks_worker_loop_beat_names_reconcile_redispatch_crash_and_p2_c
     asyncio.run(_verify_reconcile_and_crash_and_cooldown())
 
 
-def test_outbox_partial_retry_only_resends_retryable_chunks_and_dead_letters(isolated_db: Path) -> None:
+def test_outbox_partial_retry_only_resends_retryable_chunks_and_dead_letters(
+    isolated_db: Path,
+    isolated_rustfs_local_dir: Path,
+) -> None:
     """验证 Outbox 局部失败仅重发 retryable_chunk_ids，以及永久失败与超过 MAX_OUTBOX_RETRIES 时死信终态。"""
     del isolated_db
+    from tests.fakes import DeterministicEmbeddingGateway
+    from tests.fakes.docpack_helper import write_test_docpack
 
     async def _run() -> None:
         tenant_id = "tenant-ob"
@@ -584,29 +590,58 @@ def test_outbox_partial_retry_only_resends_retryable_chunks_and_dead_letters(iso
         c1_uid = generate_uuid7()
         c2_uid = generate_uuid7()
         c3_uid = generate_uuid7()
-        local_store = HybridChunkIndexStore()
+        storage = RustFSClient(enabled=False, local_dir=isolated_rustfs_local_dir)
+        fake_emb = DeterministicEmbeddingGateway()
+
+        chunks = [
+            ChunkRecord(
+                chunk_uid=cid,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                doc_uid=doc_uid,
+                doc_version=1,
+                build_uid=build_uid,
+                chunk_index=idx,
+                node_id=f"n{idx + 1}",
+                parent_node_id=None,
+                doc_title="partial-retry.md",
+                heading_path="Section 1",
+                chunk_text=f"chunk body {idx}",
+                raw_text=f"chunk body {idx}",
+                page_start=1,
+                std_code=None,
+                doc_year=None,
+                tag_facets=[],
+                prov_boxes=[],
+                token_count=4,
+            )
+            for idx, cid in enumerate((c1_uid, c2_uid, c3_uid))
+        ]
+        docpack_key = await write_test_docpack(
+            storage,
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            doc_uid=doc_uid,
+            doc_version=1,
+            build_uid=build_uid,
+            chunks=chunks,
+        )
 
         async with db_session.AsyncSessionLocal() as db:
-            for idx, cid in enumerate((c1_uid, c2_uid, c3_uid)):
-                db.add(
-                    KbDocChunk(
-                        tenant_id=tenant_id,
-                        kb_id=kb_id,
-                        doc_uid=doc_uid,
-                        doc_version=1,
-                        build_uid=build_uid,
-                        chunk_uid=cid,
-                        chunk_index=idx,
-                        node_id=f"n{idx + 1}",
-                        doc_title="partial-retry.md",
-                        heading_path=["Section 1"],
-                        page_no=1,
-                        content_text=f"chunk body {idx}",
-                        raw_text=f"chunk body {idx}",
-                        token_count=4,
-                        content_hash=f"{idx}" * 64,
-                    ),
-                )
+            db.add(
+                KbDocBuild(
+                    build_uid=build_uid,
+                    tenant_id=tenant_id,
+                    kb_id=kb_id,
+                    doc_uid=doc_uid,
+                    doc_version=1,
+                    generation=1,
+                    release_code="rel-default-v1",
+                    raw_object_key=f"raw/{doc_uid}.md",
+                    docpack_object_key=docpack_key,
+                    chunk_count=3,
+                ),
+            )
             ev_partial = await enqueue_outbox_event(
                 db,
                 tenant_id=tenant_id,
@@ -662,7 +697,8 @@ def test_outbox_partial_retry_only_resends_retryable_chunks_and_dead_letters(iso
                 db,
                 ev,
                 opensearch_gateway=partial_gw,  # type: ignore[arg-type]
-                index_store=local_store,
+                storage_client=storage,
+                model_gateway=fake_emb,  # type: ignore[arg-type]
             )
             assert r1["acked"] is False
             assert r1["dead_lettered"] is False
@@ -678,12 +714,11 @@ def test_outbox_partial_retry_only_resends_retryable_chunks_and_dead_letters(iso
                 db,
                 ev,
                 opensearch_gateway=partial_gw,  # type: ignore[arg-type]
-                index_store=local_store,
+                storage_client=storage,
+                model_gateway=fake_emb,  # type: ignore[arg-type]
             )
             assert r2["acked"] is True
             assert sent_batches == [[d1_id, d2_id, d3_id], [d2_id]]
-            # 全量切块在确认后应完整写入内存索引
-            assert len(local_store.list_doc_chunks(tenant_id, kb_id, doc_uid, build_uid=build_uid)) == 3
 
         # 场景 2：仅余 permanent_failures -> 立即标记终态 FAILED 死信，不再被认领
         async with db_session.AsyncSessionLocal() as db:
@@ -725,7 +760,8 @@ def test_outbox_partial_retry_only_resends_retryable_chunks_and_dead_letters(iso
                 db,
                 ev,
                 opensearch_gateway=_PermanentFailureGateway(),  # type: ignore[arg-type]
-                index_store=local_store,
+                storage_client=storage,
+                model_gateway=fake_emb,  # type: ignore[arg-type]
             )
             assert r_perm["acked"] is False
             assert r_perm["dead_lettered"] is True
@@ -782,7 +818,8 @@ def test_outbox_partial_retry_only_resends_retryable_chunks_and_dead_letters(iso
                     db,
                     claimed[0],
                     opensearch_gateway=always_503,  # type: ignore[arg-type]
-                    index_store=local_store,
+                    storage_client=storage,
+                    model_gateway=fake_emb,  # type: ignore[arg-type]
                     backoff_seconds=0,
                 )
                 assert res["acked"] is False
@@ -870,13 +907,20 @@ def test_blue_green_staging_preserves_old_version_on_os_503_and_promotes_on_ack(
             return {"hits": {"total": {"value": len(matched)}, "hits": matched}}
 
         async def delete_by_query(self, *, index: str, body: dict[str, Any], refresh: bool = False) -> dict[str, Any]:
-            del index, body, refresh
-            return {"deleted": 1}
+            del index, refresh
+            filters = body.get("query", {}).get("bool", {}).get("filter", [])
+            want_build: str | None = None
+            for flt in filters:
+                if isinstance(flt, dict) and "term" in flt and "build_uid" in flt["term"]:
+                    want_build = str(flt["term"]["build_uid"])
+            to_del = [cid for cid, doc in self.indexed_docs.items() if want_build is None or doc.get("build_uid") == want_build]
+            for cid in to_del:
+                self.indexed_docs.pop(cid, None)
+            return {"deleted": len(to_del)}
 
     async def _run() -> None:
         cfg = BaseConfig(ENV="test", RUSTFS_LOCAL_DIR=str(isolated_rustfs_local_dir))
         storage = RustFSClient(enabled=False, local_dir=isolated_rustfs_local_dir)
-        local_store = HybridChunkIndexStore()
         gateway = _ToggleOpenSearchGateway()
 
         # 1. 提交 v1：OpenSearch 正常 -> 立即提升为 active_version=1
@@ -889,7 +933,6 @@ def test_blue_green_staging_preserves_old_version_on_os_503_and_promotes_on_ack(
                 client_doc_id="bg-doc-01",
                 content="# 蓝绿发布规范\n## 1.1 第一版\n旧版生效词条 BLUE_GREEN_V1_LIVE。",
                 settings=cfg,
-                store=local_store,
                 storage_client=storage,
                 opensearch_gateway=gateway,  # type: ignore[arg-type]
             )
@@ -897,7 +940,7 @@ def test_blue_green_staging_preserves_old_version_on_os_503_and_promotes_on_ack(
             doc_uid = v1_res["doc_uid"]
             b1_uid = v1_res["build_uid"]
 
-        # 2. 提交 v2：模拟 OpenSearch 503 -> PG 与内存索引必须维持 v1/b1 不变（零黑窗）
+        # 2. 提交 v2：模拟 OpenSearch 503 -> PG 与 OpenSearch 索引必须维持 v1/b1 不变（零黑窗）
         gateway.fail_upsert = True
         async with db_session.AsyncSessionLocal() as db:
             v2_res = await submit_with_test_worker(
@@ -908,7 +951,6 @@ def test_blue_green_staging_preserves_old_version_on_os_503_and_promotes_on_ack(
                 client_doc_id="bg-doc-01",
                 content="# 蓝绿发布规范\n## 1.1 第二版\n新版待提升词条 BLUE_GREEN_V2_NEXT。",
                 settings=cfg,
-                store=local_store,
                 storage_client=storage,
                 opensearch_gateway=gateway,  # type: ignore[arg-type]
             )
@@ -933,10 +975,10 @@ def test_blue_green_staging_preserves_old_version_on_os_503_and_promotes_on_ack(
             assert doc_during_outage.active_version == 1
             assert ptr_during_outage.active_build_uid == b1_uid
 
-            # 内存检索索引依然完整服务 v1，零黑窗
-            live_chunks = local_store.list_doc_chunks("tenant-bg", "kb-bg", doc_uid)
-            assert len(live_chunks) >= 1
-            assert all(chunk.build_uid == b1_uid for chunk in live_chunks)
+            # OpenSearch 索引依然完整服务 v1，零黑窗
+            live_docs = [doc for doc in gateway.indexed_docs.values() if doc.get("doc_uid") == doc_uid]
+            assert len(live_docs) >= 1
+            assert all(doc.get("build_uid") == b1_uid for doc in live_docs)
 
         # 3. OpenSearch 恢复后完整提交新版 -> 正式切换生效版本并入队 DELETE_VERSION(b1)
         gateway.fail_upsert = False
@@ -949,7 +991,6 @@ def test_blue_green_staging_preserves_old_version_on_os_503_and_promotes_on_ack(
                 client_doc_id="bg-doc-01",
                 content="# 蓝绿发布规范\n## 1.1 第三版\n恢复后完整提升词条 BLUE_GREEN_V3_RECOVERED。",
                 settings=cfg,
-                store=local_store,
                 storage_client=storage,
                 opensearch_gateway=gateway,  # type: ignore[arg-type]
             )
@@ -983,18 +1024,17 @@ def test_blue_green_staging_preserves_old_version_on_os_503_and_promotes_on_ack(
             assert del_event.done_mask == 0
             assert (del_event.payload_json.get("previous_build_uid") or del_event.payload_json.get("old_build_uid") or del_event.build_uid) == b1_uid
 
-            # 派发 DELETE_VERSION(b1) 后：内存索引保留 b3 不被误清
+            # 派发 DELETE_VERSION(b1) 后：OpenSearch 索引保留 b3 不被误清
             del_res = await dispatch_single_outbox_event(
                 db,
                 del_event,
                 opensearch_gateway=gateway,  # type: ignore[arg-type]
-                index_store=local_store,
                 retention_seconds=0,
             )
             assert del_res["acked"] is True
-            post_del_chunks = local_store.list_doc_chunks("tenant-bg", "kb-bg", doc_uid)
-            assert len(post_del_chunks) >= 1
-            assert all(chunk.build_uid == b3_uid for chunk in post_del_chunks)
+            post_del_docs = [doc for doc in gateway.indexed_docs.values() if doc.get("doc_uid") == doc_uid]
+            assert len(post_del_docs) >= 1
+            assert all(doc.get("build_uid") == b3_uid for doc in post_del_docs)
 
     asyncio.run(_run())
 

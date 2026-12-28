@@ -26,11 +26,11 @@ from app.core.telemetry import (
 )
 from app.db import redis_client as db_redis
 from app.db import session as db_session
+from app.integrations.model_gateway import ModelGatewayClient
 from app.integrations.opensearch import OpenSearchGateway
 from app.integrations.qos import QoSGovernor
 from app.integrations.storage import RustFSClient
 from app.integrations.vision_spi import VisionProviderRegistry
-from app.retrieval.index_backend import HybridChunkIndexStore
 from app.services.document_service import reconcile_orphan_objects
 from app.services.ingestion.dispatcher import (
     INGEST_DISPATCH_SCHEMA_VERSION,
@@ -93,12 +93,12 @@ async def execute_ingest_job(
     worker_id: str | None = None,
     storage_client: RustFSClient | None = None,
     opensearch_gateway: OpenSearchGateway | None = None,
+    model_gateway: ModelGatewayClient | None = None,
     vision_registry: VisionProviderRegistry | None = None,
     qos_governor: QoSGovernor | None = None,
     is_bulk: bool = False,
     stage_only: bool = False,
     settings: BaseConfig | None = None,
-    store: HybridChunkIndexStore | None = None,
 ) -> dict[str, Any]:
     """按 ID-only 契约委派至应用层 worker_runner 执行文档入库流水线。"""
     cfg = settings or get_config()
@@ -122,12 +122,12 @@ async def execute_ingest_job(
         worker_id=worker_id,
         storage_client=storage_client,
         opensearch_gateway=opensearch_gateway,
+        model_gateway=model_gateway,
         vision_registry=vision_registry,
         qos_governor=governor,
         is_bulk=is_bulk,
         stage_only=stage_only,
         settings=cfg,
-        store=store,
     )
 
 
@@ -418,7 +418,8 @@ async def dispatch_outbox_batch_async(
     lease_seconds: int = 30,
     *,
     opensearch_gateway: OpenSearchGateway | None = None,
-    index_store: HybridChunkIndexStore | None = None,
+    storage_client: RustFSClient | None = None,
+    model_gateway: ModelGatewayClient | None = None,
     settings: BaseConfig | None = None,
 ) -> dict[str, Any]:
     """异步批量认领并派发非 DISPATCH_INGEST 事务发件箱事件（索引同步/清理/通知）。"""
@@ -435,7 +436,8 @@ async def dispatch_outbox_batch_async(
                 db,
                 event,
                 opensearch_gateway=opensearch_gateway,
-                index_store=index_store,
+                storage_client=storage_client,
+                model_gateway=model_gateway,
                 settings=settings,
             )
             if result.get("acked"):

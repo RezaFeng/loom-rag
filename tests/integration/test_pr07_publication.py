@@ -39,11 +39,10 @@ from app.integrations.opensearch import (
 )
 from app.integrations.storage import RustFSClient, build_raw_key
 from app.models.access import KbAuditLog
-from app.models.document import KbActivePointer, KbDocBuild, KbDocChunk, KbDocument, KbIngestRun
+from app.models.document import KbActivePointer, KbDocBuild, KbDocument, KbIngestRun
 from app.models.outbox import KbOutboxEvent
 from app.models.release import KbBinding
 from app.pipelines.contracts import QueryPlan
-from app.retrieval.index_backend import HybridChunkIndexStore, chunk_record_from_orm
 from app.retrieval.opensearch_recall import search_opensearch_bm25
 from app.services.documents.transitions import delete_or_abolish_document
 from app.services.ingestion.transitions import (
@@ -52,6 +51,7 @@ from app.services.ingestion.transitions import (
     enqueue_due_retry,
 )
 from app.services.ingestion.worker_runner import run_ingest_worker_job
+from app.services.publication.chunk_loader import load_build_chunks
 from app.services.publication.delivery import (
     ack_outbox_target,
     dispatch_single_outbox_event,
@@ -70,6 +70,7 @@ from app.services.publication.transitions import (
 )
 from app.services.releases.service import ensure_default_binding
 from app.utils.uuid_tools import deterministic_uuid5, generate_uuid7
+from tests.fakes import DeterministicEmbeddingGateway
 
 pytestmark = pytest.mark.skipif(
     os.getenv("KB_RUN_REAL_INTEGRATION") != "1",
@@ -260,29 +261,21 @@ async def _upload_and_accept(
 async def _load_chunks_for_build(
     session_factory: Any,
     *,
+    storage: RustFSClient,
     tenant_id: str,
     kb_id: str,
     doc_uid: str,
     build_uid: str,
 ) -> list[Any]:
     async with session_factory() as db:
-        rows = list(
-            (
-                await db.execute(
-                    select(KbDocChunk)
-                    .where(
-                        KbDocChunk.tenant_id == tenant_id,
-                        KbDocChunk.kb_id == kb_id,
-                        KbDocChunk.doc_uid == doc_uid,
-                        KbDocChunk.build_uid == build_uid,
-                    )
-                    .order_by(KbDocChunk.chunk_index.asc()),
-                )
-            )
-            .scalars()
-            .all(),
+        return await load_build_chunks(
+            db,
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            doc_uid=doc_uid,
+            build_uid=build_uid,
+            storage=storage,
         )
-    return [chunk_record_from_orm(row) for row in rows]
 
 
 class _SingleItemBulkFaultOpenSearchGateway(OpenSearchGateway):
@@ -407,8 +400,8 @@ def test_pr07_ac01_dual_samples_single_item_bulk_failure_and_refresh_visibility(
                 run_uid=md_sub["run_uid"],
                 worker_id="worker-ac01-md",
                 storage_client=storage,
+                model_gateway=DeterministicEmbeddingGateway(),
                 settings=cfg,
-                store=HybridChunkIndexStore(),
                 stage_only=True,
             )
             assert md_staged["status"] == "staged"
@@ -416,6 +409,7 @@ def test_pr07_ac01_dual_samples_single_item_bulk_failure_and_refresh_visibility(
             md_epoch = md_staged["epoch"]
             md_chunks = await _load_chunks_for_build(
                 session_factory,
+                storage=storage,
                 tenant_id=tenant_id,
                 kb_id=kb_id,
                 doc_uid=md_sub["doc_uid"],
@@ -425,6 +419,7 @@ def test_pr07_ac01_dual_samples_single_item_bulk_failure_and_refresh_visibility(
 
             target_fail_id = build_chunk_doc_id(md_build_uid, md_chunks[1].chunk_index)
             fault_gw = _SingleItemBulkFaultOpenSearchGateway(fail_first_doc_id=target_fail_id)
+            fake_embed = DeterministicEmbeddingGateway()
             try:
                 # 首轮写入：注入单条 429 失败 -> 必须阻止 VERIFIED，并保留失败项清单
                 first_res = await index_and_verify_build(
@@ -436,6 +431,7 @@ def test_pr07_ac01_dual_samples_single_item_bulk_failure_and_refresh_visibility(
                     generation=md_sub["generation"],
                     build_uid=md_build_uid,
                     chunks=md_chunks,
+                    model_gateway=fake_embed,
                     manifest_digest=md_sub["raw_sha256"],
                     auto_retry_retryable=False,
                 )
@@ -484,6 +480,7 @@ def test_pr07_ac01_dual_samples_single_item_bulk_failure_and_refresh_visibility(
                     generation=md_sub["generation"],
                     build_uid=md_build_uid,
                     chunks=md_chunks,
+                    model_gateway=fake_embed,
                     manifest_digest=md_sub["raw_sha256"],
                     only_doc_ids=first_res.failed_doc_ids,
                 )
@@ -543,8 +540,8 @@ def test_pr07_ac01_dual_samples_single_item_bulk_failure_and_refresh_visibility(
                 worker_id="worker-ac01-pdf",
                 storage_client=storage,
                 opensearch_gateway=os_gw,
+                model_gateway=fake_embed,
                 settings=cfg,
-                store=HybridChunkIndexStore(),
             )
             assert pdf_done["status"] == "completed"
             pdf_build_uid = pdf_done["build_uid"]
@@ -557,7 +554,6 @@ def test_pr07_ac01_dual_samples_single_item_bulk_failure_and_refresh_visibility(
                 query_plan=QueryPlan(
                     raw_query="PR07_AC01_CLAUSE_BETA",
                     expanded_terms=["PR07_AC01_CLAUSE_BETA"],
-                    allowed_build_uids=(md_build_uid, pdf_build_uid),
                 ),
                 limit=10,
             )
@@ -565,6 +561,7 @@ def test_pr07_ac01_dual_samples_single_item_bulk_failure_and_refresh_visibility(
 
             pdf_chunks = await _load_chunks_for_build(
                 session_factory,
+                storage=storage,
                 tenant_id=tenant_id,
                 kb_id=kb_id,
                 doc_uid=pdf_sub["doc_uid"],
@@ -631,8 +628,8 @@ def test_pr07_ac02_v1_served_during_opensearch_outage_and_v2_recovers_cleanly(pr
                 worker_id="worker-ac02-v1",
                 storage_client=storage,
                 opensearch_gateway=toggle_gw,
+                model_gateway=DeterministicEmbeddingGateway(),
                 settings=cfg,
-                store=HybridChunkIndexStore(),
                 clock=lambda: now,
             )
             assert v1_done["status"] == "completed"
@@ -661,8 +658,8 @@ def test_pr07_ac02_v1_served_during_opensearch_outage_and_v2_recovers_cleanly(pr
                 worker_id="worker-ac02-v2-fail",
                 storage_client=storage,
                 opensearch_gateway=toggle_gw,
+                model_gateway=DeterministicEmbeddingGateway(),
                 settings=cfg,
-                store=HybridChunkIndexStore(),
                 clock=lambda: now + timedelta(seconds=6),
             )
             assert v2_failed["status"] == "retry_wait"
@@ -693,7 +690,6 @@ def test_pr07_ac02_v1_served_during_opensearch_outage_and_v2_recovers_cleanly(pr
                 query_plan=QueryPlan(
                     raw_query="PR07_AC02_V1_SERVED",
                     expanded_terms=["PR07_AC02_V1_SERVED"],
-                    allowed_build_uids=(v1_build,),
                 ),
                 limit=5,
             )
@@ -723,8 +719,8 @@ def test_pr07_ac02_v1_served_during_opensearch_outage_and_v2_recovers_cleanly(pr
                 worker_id="worker-ac02-v2-ok",
                 storage_client=storage,
                 opensearch_gateway=toggle_gw,
+                model_gateway=DeterministicEmbeddingGateway(),
                 settings=cfg,
-                store=HybridChunkIndexStore(),
                 clock=lambda: recover_time + timedelta(seconds=1),
             )
             assert v2_ok["status"] == "completed"
@@ -793,8 +789,8 @@ def test_pr07_ac03_replay_out_of_order_verify_stale_publish_duplicate_publish_an
                 worker_id="worker-ac03-v1",
                 storage_client=storage,
                 opensearch_gateway=os_gw,
+                model_gateway=DeterministicEmbeddingGateway(),
                 settings=cfg,
-                store=HybridChunkIndexStore(),
             )
             b1_uid = v1_done["build_uid"]
 
@@ -818,8 +814,8 @@ def test_pr07_ac03_replay_out_of_order_verify_stale_publish_duplicate_publish_an
                 worker_id="worker-ac03-v2",
                 storage_client=storage,
                 opensearch_gateway=os_gw,
+                model_gateway=DeterministicEmbeddingGateway(),
                 settings=cfg,
-                store=HybridChunkIndexStore(),
             )
             b2_uid = v2_done["build_uid"]
 
@@ -983,12 +979,13 @@ def test_pr07_ac04_mid_tx_rollback_and_concurrent_cancel_delete_races(pr07_pg_db
                 run_uid=sub_a["run_uid"],
                 worker_id="worker-ac04-a",
                 storage_client=storage,
+                model_gateway=DeterministicEmbeddingGateway(),
                 settings=cfg,
-                store=HybridChunkIndexStore(),
                 stage_only=True,
             )
             chunks_a = await _load_chunks_for_build(
                 session_factory,
+                storage=storage,
                 tenant_id=tenant_id,
                 kb_id=kb_id,
                 doc_uid=sub_a["doc_uid"],
@@ -1003,6 +1000,7 @@ def test_pr07_ac04_mid_tx_rollback_and_concurrent_cancel_delete_races(pr07_pg_db
                 generation=1,
                 build_uid=staged_a["build_uid"],
                 chunks=chunks_a,
+                model_gateway=DeterministicEmbeddingGateway(),
             )
             assert idx_a.verified
             assert idx_a.proof is not None
@@ -1102,8 +1100,8 @@ def test_pr07_ac04_mid_tx_rollback_and_concurrent_cancel_delete_races(pr07_pg_db
                 worker_id="worker-ac04-c1",
                 storage_client=storage,
                 opensearch_gateway=os_gw,
+                model_gateway=DeterministicEmbeddingGateway(),
                 settings=cfg,
-                store=HybridChunkIndexStore(),
             )
             assert done_c1["status"] == "completed"
 
@@ -1126,12 +1124,13 @@ def test_pr07_ac04_mid_tx_rollback_and_concurrent_cancel_delete_races(pr07_pg_db
                 run_uid=sub_c2["run_uid"],
                 worker_id="worker-ac04-c2",
                 storage_client=storage,
+                model_gateway=DeterministicEmbeddingGateway(),
                 settings=cfg,
-                store=HybridChunkIndexStore(),
                 stage_only=True,
             )
             chunks_c2 = await _load_chunks_for_build(
                 session_factory,
+                storage=storage,
                 tenant_id=tenant_id,
                 kb_id=kb_id,
                 doc_uid=sub_c1["doc_uid"],
@@ -1146,6 +1145,7 @@ def test_pr07_ac04_mid_tx_rollback_and_concurrent_cancel_delete_races(pr07_pg_db
                 generation=1,
                 build_uid=staged_c2["build_uid"],
                 chunks=chunks_c2,
+                model_gateway=DeterministicEmbeddingGateway(),
             )
             assert idx_c2.verified
             assert idx_c2.proof is not None
@@ -1281,8 +1281,8 @@ def test_pr07_ac05_future_effective_replacement_binding_change_delete_and_clock_
                     worker_id=f"w-ac05-{tag}-v1",
                     storage_client=storage,
                     opensearch_gateway=os_gw,
+                    model_gateway=DeterministicEmbeddingGateway(),
                     settings=cfg,
-                    store=HybridChunkIndexStore(),
                     clock=lambda: t0,
                 )
                 assert d1["status"] == "completed"
@@ -1310,8 +1310,8 @@ def test_pr07_ac05_future_effective_replacement_binding_change_delete_and_clock_
                     worker_id=f"w-ac05-{tag}-v2",
                     storage_client=storage,
                     opensearch_gateway=os_gw,
+                    model_gateway=DeterministicEmbeddingGateway(),
                     settings=cfg,
-                    store=HybridChunkIndexStore(),
                     clock=lambda: t0 + timedelta(hours=1),
                 )
                 assert d2["status"] == "completed"
@@ -1478,8 +1478,8 @@ def test_pr07_ac06_rechunk_fewer_chunks_and_rebuild_from_published_manifests(pr0
                 worker_id="w-ac06-a1",
                 storage_client=storage,
                 opensearch_gateway=os_gw,
+                model_gateway=DeterministicEmbeddingGateway(),
                 settings=cfg,
-                store=HybridChunkIndexStore(),
             )
             assert done_a1["status"] == "completed"
             v1_chunk_count = done_a1["chunk_count"]
@@ -1507,8 +1507,8 @@ def test_pr07_ac06_rechunk_fewer_chunks_and_rebuild_from_published_manifests(pr0
                 worker_id="w-ac06-a2",
                 storage_client=storage,
                 opensearch_gateway=os_gw,
+                model_gateway=DeterministicEmbeddingGateway(),
                 settings=cfg,
-                store=HybridChunkIndexStore(),
             )
             assert done_a2["status"] == "completed"
             v2_build_a = done_a2["build_uid"]
@@ -1534,8 +1534,8 @@ def test_pr07_ac06_rechunk_fewer_chunks_and_rebuild_from_published_manifests(pr0
                 worker_id="w-ac06-b",
                 storage_client=storage,
                 opensearch_gateway=os_gw,
+                model_gateway=DeterministicEmbeddingGateway(),
                 settings=cfg,
-                store=HybridChunkIndexStore(),
             )
             assert done_b["status"] == "completed"
             async with session_factory() as db:
@@ -1564,6 +1564,7 @@ def test_pr07_ac06_rechunk_fewer_chunks_and_rebuild_from_published_manifests(pr0
                     generation=1,
                     storage=storage,
                     opensearch_gateway=os_gw,
+                    model_gateway=DeterministicEmbeddingGateway(),
                 )
             assert summary.documents_rebuilt == 1
             assert summary.chunks_rebuilt == v2_chunk_count
@@ -1660,8 +1661,8 @@ def test_pr07_ac07_reference_safe_cleanup_with_rustfs_failure_retry(pr07_pg_db: 
                 worker_id="w-ac07-v1",
                 storage_client=storage,
                 opensearch_gateway=os_gw,
+                model_gateway=DeterministicEmbeddingGateway(),
                 settings=cfg,
-                store=HybridChunkIndexStore(),
                 clock=lambda: t0,
             )
             b1_uid = done1["build_uid"]
@@ -1690,8 +1691,8 @@ def test_pr07_ac07_reference_safe_cleanup_with_rustfs_failure_retry(pr07_pg_db: 
                 worker_id="w-ac07-v2",
                 storage_client=storage,
                 opensearch_gateway=os_gw,
+                model_gateway=DeterministicEmbeddingGateway(),
                 settings=cfg,
-                store=HybridChunkIndexStore(),
                 clock=lambda: t0 + timedelta(seconds=10),
             )
             b2_uid = done2["build_uid"]
@@ -1833,8 +1834,8 @@ def test_pr07_ac08_delivery_ack_and_legacy_upsert_ack_cannot_promote_pointer(pr0
                 worker_id="w-ac08-v1",
                 storage_client=storage,
                 opensearch_gateway=os_gw,
+                model_gateway=DeterministicEmbeddingGateway(),
                 settings=cfg,
-                store=HybridChunkIndexStore(),
             )
             b1_uid = done1["build_uid"]
 
@@ -1858,8 +1859,8 @@ def test_pr07_ac08_delivery_ack_and_legacy_upsert_ack_cannot_promote_pointer(pr0
                 run_uid=sub2["run_uid"],
                 worker_id="w-ac08-v2",
                 storage_client=storage,
+                model_gateway=DeterministicEmbeddingGateway(),
                 settings=cfg,
-                store=HybridChunkIndexStore(),
                 stage_only=True,
             )
             b2_uid = staged2["build_uid"]
@@ -1903,8 +1904,9 @@ def test_pr07_ac08_delivery_ack_and_legacy_upsert_ack_cannot_promote_pointer(pr0
                 replay_res = await dispatch_single_outbox_event(
                     db,
                     legacy_ev,
+                    storage_client=storage,
                     opensearch_gateway=os_gw,
-                    index_store=HybridChunkIndexStore(),
+                    model_gateway=DeterministicEmbeddingGateway(),
                 )
                 assert replay_res["acked"] is True
                 assert replay_res["promoted"] is False

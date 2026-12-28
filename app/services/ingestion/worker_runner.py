@@ -25,8 +25,6 @@ from app.components.builtin import build_ingest_handlers, ensure_builtin_operato
 from app.core.config import BaseConfig, get_config
 from app.core.custom_exception import CustomException
 from app.core.enums import (
-    BBoxPrecision,
-    ContentLayer,
     DocumentIngestStatus,
     IngestOutcome,
     IngestRunStatus,
@@ -49,8 +47,9 @@ from app.integrations.storage import RustFSClient
 from app.integrations.vision_spi import VisionProviderRegistry
 from app.models.document import KbDocument, KbDocVersion, KbIngestRun
 from app.models.release import KbRelease
+from app.ontology.quality_gate import compute_clause_fingerprint
 from app.pipelines.compiler import compile_pipeline
-from app.pipelines.contracts import ChunkRecord, SourceRef, UnifiedDOM
+from app.pipelines.contracts import ChunkRecord, DOMNode, SourceRef, UnifiedDOM
 from app.pipelines.executor import execute_pipeline
 from app.pipelines.templates import (
     DEFAULT_IMAGE_INGEST_PIPELINE,
@@ -60,7 +59,6 @@ from app.pipelines.templates import (
     DEFAULT_TEXT_INGEST_PIPELINE,
     resolve_pipeline_reference,
 )
-from app.retrieval.index_backend import HybridChunkIndexStore, chunk_index_store
 from app.services.documents.mutations import sync_document_relations_in_tx
 from app.services.ingestion.transitions import (
     claim_run,
@@ -69,11 +67,10 @@ from app.services.ingestion.transitions import (
     renew_lease_and_progress,
     report_transient_failure,
 )
-from app.services.publication.indexer import IndexLeaseFencedError, index_and_verify_build
+from app.services.publication.indexer import EmbeddingIndexError, IndexLeaseFencedError, index_and_verify_build
 from app.services.publication.mutations import stage_build_artifacts_in_tx
 from app.services.publication.tables import extract_and_upload_structured_tables
 from app.services.publication.transitions import (
-    IndexVerificationProof,
     publish_verified_build,
     verify_build_index,
 )
@@ -395,36 +392,37 @@ def _serialize_chunk(chunk: ChunkRecord) -> dict[str, Any]:
     }
 
 
-def _build_chunk_stage_payload(chunk: ChunkRecord) -> dict[str, Any]:
-    """将内存 ChunkRecord 映射为传入 publication 域的纯字典载荷。"""
-    heading_parts = [part.strip() for part in chunk.heading_path.split(" > ") if part.strip()] if chunk.heading_path else []
-    first_precision = BBoxPrecision.PAGE_ANCHOR.value
-    if chunk.prov_boxes:
-        raw_prec = chunk.prov_boxes[0].get("precision")
-        if isinstance(raw_prec, str) and raw_prec:
-            first_precision = raw_prec
+def _compute_node_chunk_ranges(
+    root_nodes: list[DOMNode],
+    chunks: list[ChunkRecord],
+) -> dict[str, tuple[int, int]]:
+    """计算每个 DOM 节点对应的有序 chunk 下标半开区间 [chunk_start, chunk_end)，并向上聚合到祖先章节。"""
+    direct: dict[str, tuple[int, int]] = {}
+    for pos, chunk in enumerate(chunks):
+        node_id = chunk.node_id
+        if not node_id:
+            continue
+        cur = direct.get(node_id)
+        if cur is None:
+            direct[node_id] = (pos, pos + 1)
+        else:
+            direct[node_id] = (min(cur[0], pos), max(cur[1], pos + 1))
 
-    return {
-        "chunk_uid": chunk.chunk_uid,
-        "chunk_index": chunk.chunk_index,
-        "node_id": chunk.node_id,
-        "parent_node_id": chunk.parent_node_id,
-        "doc_title": chunk.doc_title,
-        "doc_series": chunk.std_code,
-        "doc_year": chunk.doc_year,
-        "heading_path": heading_parts,
-        "page_no": chunk.page_start,
-        "bbox_precision": first_precision,
-        "bbox_json": list(chunk.prov_boxes),
-        "content_layer": ContentLayer.BODY.value,
-        "content_text": chunk.chunk_text,
-        "raw_text": chunk.raw_text,
-        "kv_header": None,
-        "tags_json": list(chunk.tag_facets),
-        "token_count": chunk.token_count,
-        "token_vector_json": dict(chunk.token_vector),
-        "content_hash": hashlib.sha256(chunk.chunk_text.encode()).hexdigest(),
-    }
+    resolved: dict[str, tuple[int, int]] = {}
+
+    def _walk(node: DOMNode) -> tuple[int, int] | None:
+        span = direct.get(node.node_id)
+        for child in node.children:
+            child_span = _walk(child)
+            if child_span is not None:
+                span = child_span if span is None else (min(span[0], child_span[0]), max(span[1], child_span[1]))
+        if span is not None:
+            resolved[node.node_id] = span
+        return span
+
+    for root in root_nodes:
+        _walk(root)
+    return resolved
 
 
 async def record_unhandled_worker_crash(
@@ -504,7 +502,6 @@ async def run_ingest_worker_job(
     qos_governor: QoSGovernor | None = None,
     window_budget: WindowBudgetConfig | None = None,
     settings: BaseConfig | None = None,
-    store: HybridChunkIndexStore | None = None,
     min_table_rows: int = DEFAULT_MIN_STRUCTURED_TABLE_ROWS,
     is_bulk: bool = False,
     stage_only: bool = False,
@@ -568,7 +565,6 @@ async def run_ingest_worker_job(
 
     owns_storage = storage_client is None
     storage = storage_client if storage_client is not None else RustFSClient.from_settings(cfg)
-    index_store = store or chunk_index_store
     owned_gateway: ModelGatewayClient | None = None
     if model_gateway is None and cfg.MODEL_GATEWAY_BASE_URL:
         owned_gateway = ModelGatewayClient.from_settings(cfg, qos_governor=qos_governor)
@@ -993,16 +989,22 @@ async def run_ingest_worker_job(
             raise WorkerFencedError(fenced_reason or "fenced_before_storage_write")
 
         docpack_object_key = RustFSClient.build_docpack_key(doc_sha256, doc_uid, doc_version, build_uid)
-        tree_payload: dict[str, Any] = {
+        chunk_ranges = _compute_node_chunk_ranges(dom.root_nodes, chunks)
+        slim_tree_payload: dict[str, Any] = {
+            "doc_title": dom.doc_title,
+            "std_series_key": dom.std_series_key,
+            "std_year": dom.std_year,
+            "is_draft": dom.is_draft,
+            "root_nodes": [node.to_slim_outline_dict(chunk_ranges) for node in dom.root_nodes],
+            "page_probes": [asdict(probe) for probe in dom.page_probes],
+        }
+        dom_archive_payload: dict[str, Any] = {
             "doc_title": dom.doc_title,
             "std_series_key": dom.std_series_key,
             "std_year": dom.std_year,
             "is_draft": dom.is_draft,
             "root_nodes": [node.to_tree_dict() for node in dom.root_nodes],
             "page_probes": [asdict(probe) for probe in dom.page_probes],
-        }
-        dom_archive_payload: dict[str, Any] = {
-            **tree_payload,
             "total_tokens": dom.total_tokens,
             "tags": dom.tags,
             "warnings": all_warnings,
@@ -1064,6 +1066,21 @@ async def run_ingest_worker_job(
         )
         written_parquet_keys.extend(parquet_keys)
 
+        clause_fingerprints: dict[str, str] = {}
+        clause_fingerprint_values_set: set[str] = set()
+        for chunk in chunks:
+            c_text = chunk.chunk_text or ""
+            c_fp = compute_clause_fingerprint(c_text)
+            clause_fingerprint_values_set.add(c_fp)
+            for line in c_text.splitlines():
+                cleaned_line = line.strip()
+                if len(cleaned_line) >= 8:
+                    clause_fingerprint_values_set.add(compute_clause_fingerprint(cleaned_line))
+            if chunk.node_id:
+                clause_fingerprints.setdefault(str(chunk.node_id), c_fp)
+            if chunk.heading_path:
+                clause_fingerprints.setdefault(str(chunk.heading_path), c_fp)
+
         build_manifest = {
             **docpack_manifest,
             "table_count": len(table_payloads),
@@ -1073,13 +1090,14 @@ async def run_ingest_worker_job(
             "operator_traces": operator_traces,
             "decoder": dict(exec_context.get("_decoder_provenance") or {}),
             "signatures": list(exec_context.get("_signature_metadata") or []),
+            "clause_fingerprints": clause_fingerprints,
+            "clause_fingerprint_values": sorted(clause_fingerprint_values_set),
         }
 
-        # 6. 短事务落盘 publication 隔离构建产物与清单（STAGING + epoch CAS 围栏）。
+        # 6. 短事务落盘 publication 隔离构建产物与清单（STAGING + epoch CAS 围栏；PR14 零 PG 切块表）。
         if not await _renew_once(stage="indexing", progress_pct=85):
             raise WorkerFencedError(fenced_reason or "fenced_before_pg_stage")
 
-        chunk_payloads = [_build_chunk_stage_payload(chunk) for chunk in chunks]
         async with session_factory() as stage_db:
             stage_res = await stage_build_artifacts_in_tx(
                 stage_db,
@@ -1093,10 +1111,10 @@ async def run_ingest_worker_job(
                 run_epoch=epoch,
                 docpack_object_key=docpack_object_key,
                 manifest_json=build_manifest,
-                tree_json=tree_payload,
+                tree_json=slim_tree_payload,
                 total_tokens=dom.total_tokens,
                 warnings_json=all_warnings,
-                chunk_payloads=chunk_payloads,
+                chunk_count=len(chunks),
                 table_payloads=table_payloads,
                 enqueue_upsert_outbox=stage_only,
                 clock=clock,
@@ -1158,70 +1176,56 @@ async def run_ingest_worker_job(
             return await _renew_once(stage=stage_name, progress_pct=pct)
 
         try:
-            if effective_opensearch is not None:
-                try:
-                    batch_res = await index_and_verify_build(
-                        effective_opensearch,
-                        tenant_id=tenant_id,
-                        kb_id=kb_id,
-                        doc_uid=doc_uid,
-                        doc_version=doc_version,
-                        generation=generation,
-                        build_uid=build_uid,
-                        chunks=chunks,
-                        model_gateway=model_gateway or owned_gateway,
-                        embedding_model=embedding_model,
-                        embedding_dim=embedding_dim,
-                        manifest_digest=doc_sha256,
-                        lease_renew_callback=_renew_during_index,
-                    )
-                except IndexLeaseFencedError as exc:
-                    raise WorkerFencedError(fenced_reason or str(exc)) from exc
-                except Exception as exc:
-                    raise TransientIngestError(
-                        error_code="OPENSEARCH_UNAVAILABLE",
-                        detail=f"OpenSearch 索引写入或核验失败: {exc}",
-                    ) from exc
-
-                if not batch_res.verified or batch_res.proof is None:
-                    if batch_res.permanent_failures:
-                        raise PermanentIngestError(
-                            error_code=batch_res.error_code or "OPENSEARCH_BULK_PERMANENT_FAILURE",
-                            detail=batch_res.error_detail or "OpenSearch Bulk 永久失败，阻止 VERIFIED",
-                        )
-                    raise TransientIngestError(
-                        error_code=batch_res.error_code or "OPENSEARCH_INDEX_UNVERIFIED",
-                        detail=batch_res.error_detail or "OpenSearch 索引写入或刷新核验未通过，阻止 VERIFIED",
-                    )
-                proof = batch_res.proof
-                if store is not None:
-                    index_store.upsert_build(
-                        tenant_id=tenant_id,
-                        kb_id=kb_id,
-                        doc_uid=doc_uid,
-                        build_uid=build_uid,
-                        chunks=chunks,
-                    )
-            else:
-                index_store.upsert_build(
+            if effective_opensearch is None:
+                raise TransientIngestError(
+                    error_code="OPENSEARCH_UNAVAILABLE",
+                    detail="OpenSearch 未启用或未注入，PR14 单轨架构禁止降级至进程内内存索引",
+                )
+            try:
+                batch_res = await index_and_verify_build(
+                    effective_opensearch,
                     tenant_id=tenant_id,
                     kb_id=kb_id,
                     doc_uid=doc_uid,
+                    doc_version=doc_version,
+                    generation=generation,
                     build_uid=build_uid,
                     chunks=chunks,
-                )
-                local_chunks = [item for item in index_store.list_doc_chunks(tenant_id, kb_id, doc_uid) if item.build_uid == build_uid]
-                local_verified = len(local_chunks) == len(chunks)
-                proof = IndexVerificationProof(
-                    build_uid=build_uid,
-                    generation=generation,
-                    chunk_count=len(local_chunks),
-                    expected_chunk_count=len(chunks),
-                    targets_verified=local_verified,
-                    refresh_visible=local_verified,
-                    verified_targets=("local_hybrid_store",) if local_verified else (),
+                    model_gateway=model_gateway or owned_gateway,
+                    embedding_model=embedding_model,
+                    embedding_dim=embedding_dim,
                     manifest_digest=doc_sha256,
+                    lease_renew_callback=_renew_during_index,
                 )
+            except IndexLeaseFencedError as exc:
+                raise WorkerFencedError(fenced_reason or str(exc)) from exc
+            except EmbeddingIndexError as exc:
+                if exc.retryable:
+                    raise TransientIngestError(
+                        error_code=exc.error_code,
+                        detail=exc.detail,
+                    ) from exc
+                raise PermanentIngestError(
+                    error_code=exc.error_code,
+                    detail=exc.detail,
+                ) from exc
+            except Exception as exc:
+                raise TransientIngestError(
+                    error_code="OPENSEARCH_UNAVAILABLE",
+                    detail=f"OpenSearch 索引写入或核验失败: {exc}",
+                ) from exc
+
+            if not batch_res.verified or batch_res.proof is None:
+                if batch_res.permanent_failures:
+                    raise PermanentIngestError(
+                        error_code=batch_res.error_code or "OPENSEARCH_BULK_PERMANENT_FAILURE",
+                        detail=batch_res.error_detail or "OpenSearch Bulk 永久失败，阻止 VERIFIED",
+                    )
+                raise TransientIngestError(
+                    error_code=batch_res.error_code or "OPENSEARCH_INDEX_UNVERIFIED",
+                    detail=batch_res.error_detail or "OpenSearch 索引写入或刷新核验未通过，阻止 VERIFIED",
+                )
+            proof = batch_res.proof
         finally:
             if owns_opensearch and effective_opensearch is not None:
                 await effective_opensearch.close()

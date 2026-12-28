@@ -157,6 +157,7 @@ async def preview_release(
 )
 async def publish_release(
     payload: ReleasePublishIn,
+    request: Request,
     kb_id: Annotated[str, Path(min_length=1, max_length=64, description="目标知识库标识")],
     scope: Annotated[TenantScope, Depends(require_admin_scope)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
@@ -168,6 +169,7 @@ async def publish_release(
             detail="当前请求未获目标知识库访问授权",
             custom_code=40301,
         )
+    settings: BaseConfig = getattr(request.app.state, "settings", None) or get_config()
     result = await publish_kb_release(
         db,
         tenant_id=scope.tenant_id,
@@ -177,6 +179,8 @@ async def publish_release(
         expected_revision=payload.expected_revision,
         creator=scope.principal_id,
         summary=payload.summary,
+        model_gateway=getattr(request.app.state, "model_gateway", None),
+        settings=settings,
     )
     return api_response(data=result)
 
@@ -248,6 +252,7 @@ async def read_kb_releases(
     summary="原子回滚或切换知识库至指定已有发布版本",
 )
 async def activate_release(
+    request: Request,
     kb_id: Annotated[str, Path(min_length=1, max_length=64, description="目标知识库标识")],
     release_code: Annotated[str, Path(min_length=1, max_length=128, description="目标发布版本编码")],
     scope: Annotated[TenantScope, Depends(require_admin_scope)],
@@ -256,7 +261,15 @@ async def activate_release(
     """通过 CAS 原子切换知识库当前生效的不可变发布版本。"""
     if "*" not in scope.authorized_kb_ids and kb_id not in scope.authorized_kb_ids:
         raise CustomException(status_code=403, detail="当前请求未获目标知识库访问授权", custom_code=40301)
-    result = await activate_kb_release(db, tenant_id=scope.tenant_id, kb_id=kb_id, release_code=release_code)
+    settings: BaseConfig = getattr(request.app.state, "settings", None) or get_config()
+    result = await activate_kb_release(
+        db,
+        tenant_id=scope.tenant_id,
+        kb_id=kb_id,
+        release_code=release_code,
+        model_gateway=getattr(request.app.state, "model_gateway", None),
+        settings=settings,
+    )
     return api_response(data=result)
 
 
