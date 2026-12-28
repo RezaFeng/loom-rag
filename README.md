@@ -11,7 +11,8 @@ Python 3.12 + FastAPI + SQLAlchemy 2.0 + Alembic + Haystack 算子化流水线�
 - [算子与流水线设计](docs/PIPELINES.md) — Haystack 算子边界、DAG 编译校验、知识库发布绑定与分阶段实施路线
 - [可重复多进程运行清单](docs/RUNTIME_MANIFEST.md) — 锁定摘要镜像、真实依赖 Compose 拓扑、`verify-lockfile`/`offline-bundle`/`verify-console-browser` 与故障恢复矩阵
 - [领域本体决策](docs/ONTOLOGY.md) — 受控概念、适用条件匹配、例外判定与试点验收
-- [控制台产品定义](PRODUCT.md) · [界面设计规范](DESIGN.md) · [研究资料索引](docs/reference/README.md)
+- [控制台产品定义](PRODUCT.md) · [界面设计规范](DESIGN.md)
+- [向量引擎实测](docs/reference/vector-engine-lab-20261228.md) · [组件复用](docs/reference/09-component-reuse.md) · [本体与版本](docs/reference/03-ontology-temporal-and-versioned-rag.md) · [多模态检索](docs/reference/04-multimodal-parsing-embedding-and-chunking.md) · [评测与安全](docs/reference/06-evaluation-security-and-papers-index.md)
 
 ## 仓库分层（对齐 `docs/PIPELINES.md` §8）
 
@@ -68,7 +69,9 @@ uv run local_run.py
 
 需要精确还原 Office 字体时，在构建前使用本地授权字体库执行 `node scripts/build-office-fonts.mjs <字体库目录>`。生成脚本需要 cn-font-split、uvx、fonttools 和 brotli，字体名称和目录见 [生成脚本](web/scripts/build-office-fonts.mjs)。生成的 office-fonts 目录由部署环境提供，按授权范围随离线包分发。
 
-### 提交前全量自检
+### 本地验证与全量自检
+
+日常修改按 [AGENTS.md 的按风险验证规则](AGENTS.md#按风险验证)选择检查项。需要全量验证时，在隔离测试环境执行以下命令。
 
 ```bash
 uv run ruff check .

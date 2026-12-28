@@ -27,7 +27,7 @@
 - **生产存储挑战与压缩解法**：
   - 原始多向量存储开销极高（百万页即对应数亿级向量）。
   - 工程主流缓解方案包括：**二值/非对称量化**、PLAID 类倒排聚类、**MUVERA**（将可变多向量集合编码为紧凑固定维度单向量用于 HNSW 粗筛，再回原多向量重排），以及 GLIE（生成式按需解压）。
-  - 该路线与 `rag-pro` Phase 2 引入的 **`Qdrant v1.21+`** 多向量及量化能力高度契合。
+  - 视觉多向量需要单独验证每页向量数、过滤后召回、定位精度和存储开销。现有[单机对照](vector-engine-lab-20261228.md)只覆盖单向量检索。
 
 ---
 
@@ -37,7 +37,7 @@
 | :--- | :--- | :--- | :--- | :--- |
 | **Anthropic Contextual Retrieval** | Anthropic（2024） | 入库时由 LLM 阅读“全文+单块”生成定位前缀并拼在块首，配合 BM25 + Rerank（报告漏召下降 30%–50%+） | **高**（每块调一次 LLM） | 语义补全极强，但 50TB 全量灌库时内网算力难以承受 |
 | **Jina Late Chunking** | [`arXiv:2409.04701`](https://arxiv.org/abs/2409.04701) | 整篇/长节先输入长上下文 Embedding 模型得到已做全文自注意力的 Token 向量，再按块 Span 做 Mean Pooling | **零 LLM 成本** | 优雅且保留代词指代，但要求推理引擎暴露 **Token 级向量输出**（标准 OpenAI `/embeddings` 兼容接口通常不提供） |
-| **DOM 层级切块 + 祖先标题路径注入** | `rag-pro` `HybridChunker` | 按章节/条款/表格边界切块，将 `文档名 > 章节号 > 条款标题` 与父节点语义前缀拼入索引字段 | **零 LLM 成本** | 天然适配长规程与复合表格，稳定性 100%；高价值规程库可按配置对摘要/无标题块叠加轻量化 Contextual 前缀 |
+| **DOM 层级切块 + 祖先标题路径注入** | 章节路径与表格结构 | 按条款、章节或表格边界切块，将标题路径写入索引字段 | 无需生成模型 | 用跨页表格、缺失标题和多级条款样本验证边界与出处 |
 
 ---
 
@@ -53,21 +53,13 @@
 | **Jina Embeddings v4/v5** | 多规格 | 部分 **CC-BY-NC** ⚠ | 长上下文与任务蒸馏强、多模态探索活跃 | **商用交付前必须核查对应版本许可证**，规避非商用限制 |
 
 ### 4.2 OpenSearch 3.x（至 `v3.10.1`）关键 AI 检索能力
-经 GitHub Release 核实，OpenSearch 3.x 已推进至 **`3.10.1`（`2026-11-24`）**，除传统 BM25（`analysis-ik`）与 Faiss HNSW/Disk 量化外，新增三大与 `rag-pro` 强相关的能力：
-1. **Neural Sparse Search**：利用标准倒排结构（`rank_features`）与 **Neural Sparse ANN** 存储神经网络稀疏词权重，在毫秒级延迟下显著弥补纯 BM25 的同义词/语义鸿沟，且内存开销远低于 Dense 向量。
-2. **原生 Hybrid Search 管道**：内置 `min_max`、`l2` 归一化与算术/几何均值及 **RRF** 融合处理器（注意：若要实现 `rag-pro` 的 DBSF + QuDAR 自适应权重与保送池逻辑，仍推荐在 Python 层编排）。
-3. **Agentic Search 与 MCP 集成**：OpenSearch 3.3+ 提供自然语言查询规划与 MCP 服务插件（`rag-pro` 因自带强隔离咽喉 `app/retrieval/recall` 与 PG 门控，**不直接暴露 OpenSearch 内建 MCP 给外部**，但可参考其接口模式）。
+[PR20](../specs/PR20-runtime-upgrade.md) 将 3.10.1 列为升级目标。可对照稀疏检索、原生混合检索与应用侧融合的结果，按同一授权范围检查过滤、排序与证据出处。MCP 由应用统一执行授权和版本校验。
 
 ---
 
-## 5. 对 `rag-pro` 架构设计的落地建议
+## 5. 待验证的方案
 
-1. **`VisionProvider` 优先级明确为 `PaddleOCR-VL` → `MinerU 2.5+` → `Qwen 3.5+ VLM` 兜底**
-   - `PaddleOCR-VL`（Apache-2.0，~0.9B）在精度、显存与商用合规三维度最适配国产离线内网；接入 `MinerU` 时在交付清单标注需核查其最新许可条款（或作为客户自备外部服务对接）。
-2. **采用 `Qwen3-Embedding` + MRL 裁剪压缩 50TB 索引成本**
-   - 借助 Qwen3 的 Matryoshka（MRL）特性，在验证集确认无明显掉点后将高维向量按需裁剪（如 `1024` 维），叠加 OpenSearch 3.x `on_disk` 量化（Phase 1）与 Qdrant 量化（Phase 2），大幅降低 JVM / 内存占用。
-   - **切记统一 Instruction 前缀**：Query 侧带任务指令、Document 侧不带，并在索引契约（[PIPELINES.md 第 3.3 节](../PIPELINES.md)）中锁定模板哈希防止换模静默漂移。
-3. **预留 Neural Sparse 作为可选第三路召回算子**
-   - 在 [PIPELINES.md](../PIPELINES.md) 算子注册表中预留 `sparse.recall@1.0.0`（对接 OpenSearch 3.x `rank_features` + `BGE-M3` 稀疏权重）。电力规程缩略语密集，Neural Sparse 可在不引入 LLM 查询改写延迟的前提下补强召回。
-4. **Phase 2 视觉多向量路径**
-   - 仅对“CAD 接线图 / 复杂扫描图表”等高视觉信息密度文档启用 `ColQwen` + `Qdrant`（MUVERA/二值量化），绝不对普通纯文本规范页做昂贵的视觉 Patch 向量化。
+1. 用同一组中文扫描件对照视觉提供方的文字、表格和版面识别结果，记录显存、时延、降级路径及离线许可条件。
+2. 比较 Qwen3-Embedding 原始维度与 MRL 裁剪、量化后的召回及全栈资源。按[索引契约](../DOMAIN_CONTRACTS.md)固定模型版本、维度和距离，记录查询指令与文档模板。
+3. 用规程缩略语和编号查询对照 BGE-M3 稀疏召回与现有混合检索。
+4. 用接线图和复杂扫描图表比较 ColQwen 多向量与局部裁剪方案。向量后端选择和生产准入分别依照 [PR21](../specs/PR21-vector-targets.md) 和 [PR22](../specs/PR22-enterprise-capacity.md)。

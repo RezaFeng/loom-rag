@@ -64,8 +64,6 @@ from tests.unit.test_architecture_constraints import (
     build_import_graphs,
     find_api_persistence_violations,
     find_directed_cycles,
-    test_api_v1_routes_forbid_transactions_and_direct_orm_queries,
-    test_module_and_package_import_graph_is_strictly_acyclic,
 )
 
 _PIPELINES_DIR = Path(__file__).resolve().parents[2] / "pipelines"
@@ -700,7 +698,3 @@ def test_architecture_constraints_implicit_init_edges_and_full_api_scan() -> Non
     mcp_violations = find_api_persistence_violations("app/api/mcp/handler.py", mcp_bad_source)
     assert any("app.models.document" in item for item in mcp_violations)
     assert any(".execute()" in item for item in mcp_violations)
-
-    # 3. 真实仓库运行无环检查与全量 app/api/** 边界检查均通过
-    test_module_and_package_import_graph_is_strictly_acyclic()
-    test_api_v1_routes_forbid_transactions_and_direct_orm_queries()

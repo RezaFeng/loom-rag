@@ -85,19 +85,8 @@
 
 ---
 
-## 5. 对 `rag-pro` 架构设计的落地建议（轻量级 PG-Native Ontology）
+## 5. 版本与本体评测建议
 
-**原则**：绝不引入独立 RDF 三元组库（Jena/Fuseki）或重量级 OWL 推理机，在既有 PostgreSQL 核心表上通过“**轻量受控本体 + 双时态字段 + Python Schema 校验**”达成 80%+ 的工业价值。
-
-1. **将「动态标准标签池」平滑升级为轻量级受控本体（对齐第 5 章）**
-   - 在现有 Canonical Tag Registry 表结构中预留：
-     - `parent_id`：支持简洁的 `is_a` 上位类层次（如 `主变压器 → 油浸式变压器 → 220kV主变`）；
-     - `entity_class`：对齐电力行业顶层类目（如 `STANDARD` / `CLAUSE` / `EQUIPMENT` / `VOLTAGE_LEVEL` / `PROTECTION_DEVICE` / `WORK_SCENARIO`）；
-     - 关系表 `kb_doc_references` 锁定**受控关系枚举**：`SUPERSEDES`、`AMENDS`、`CITES`、`APPLIES_TO`、`PART_OF`（禁止自由谓词写入生产边表）。
-2. **补齐双时态字段，形成合规级版本账本（对齐第 6.2、6.4 章）**
-   - 在文档版本与引用/修订边表预留 4 个时间戳：`valid_from`（发布/生效日期）、`valid_to`（废止/失效日期）、`ingested_at`（系统入库时间）、`invalidated_at`（被新版本替代而逻辑关闭的时间）。
-   - 与现有 `kb_pending_lineage_tombstones` 墓碑表结合，不仅防“乱序旧版复活”，还能零成本支撑外部审计的“历史某日适用哪版标准”时点查询（As-of Query）。
-3. **借鉴 LinkML + SHACL 思想做 Python 声明式抽取校验**
-   - 无需运行 Python `pySHACL`；在 Python 算子层用声明式 YAML/JSON 规则定义每类实体/边的必填字段、正则格式（如标准号格式）和头尾类型签名（如 `AMENDS` 必须指向 `CLAUSE/STANDARD`）。**校验不通过的抽取结果进待审队列或丢弃，绝不污染生产图边。**
-4. **复用电力原生权威本体衔接二期槽位（对齐第 13 章）**
-   - IEC 61850（`.scd/.icd`）和 CIM/E 本身就是电力行业最权威的现成本体（变电站 → 间隔 → IED → 逻辑节点）。二期开发 `PowerDomainDecoder` 时，直接把解析出的对象映射至上述 `entity_class` 与关系枚举，实现“文档规程知识 + 电网拓扑模型”同库打通。
+- 按[本体设计](../ONTOLOGY.md)审核受控概念和关系。将行业术语、实体类型与约束放在各自的领域配置和评测样本中。
+- 分开记录业务生效区间与系统获知时间，用乱序到达的废止、补传和局部修订单验证当前版本。历史时点查询还需要保存当时的关系、版本与授权依据。
+- 用 LinkML 或 SHACL 的约束思路检查必填字段、标准号格式及关系两端的类型。校验失败的提案进入复核，已生效映射按[领域契约](../DOMAIN_CONTRACTS.md)读取。

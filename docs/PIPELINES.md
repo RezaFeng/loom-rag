@@ -40,7 +40,7 @@ flowchart TB
     Q --> M
 ~~~
 
-FastAPI 和 Celery Worker 共享 Python 包与应用镜像，独立扩容。PG 管状态，Redis 管消息和模型配额，RustFS 管文件。OpenSearch 提供全文及默认向量检索。独立向量方案见[架构 §12.2](ARCHITECTURE.md)和[目标契约](DOMAIN_CONTRACTS.md)。
+FastAPI 和 Celery Worker 共享 Python 包与应用镜像，独立扩容。PG 管状态，Redis 管消息和模型配额，RustFS 管文件。OpenSearch 提供词法检索与证据定位。当前向量由 OpenSearch 承载，分离部署优先验证 Qdrant。独立向量方案见[架构 §12.2](ARCHITECTURE.md)和[目标契约](DOMAIN_CONTRACTS.md)。
 
 ## 2. 哪些部分交给配置
 

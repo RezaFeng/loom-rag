@@ -36,7 +36,7 @@ flowchart TD
     dispatcher --> redis[(Redis)]
     redis --> worker[Celery Worker]
     worker --> batch[Haystack Pipeline]
-    batch --> os[(OpenSearch 全文及默认向量)]
+    batch --> os[(OpenSearch 词法与证据，一体化部署兼管向量)]
     batch -.独立向量部署.-> vector[(Qdrant 或 Milvus)]
     online -.按代际选择.-> vector
     batch --> objects[(RustFS)]
@@ -50,7 +50,7 @@ flowchart TD
 
 ### 2.1 服务边界
 
-[PR20](specs/PR20-runtime-upgrade.md) 以 PostgreSQL 19、OpenSearch 3.10.1 为升级目标。PG 保存业务状态、执行权和发布指针，RustFS 保存原件与构建产物，OpenSearch 承担全文及默认向量检索。独立向量服务按 §12.2 选装。Redis 负责 Celery 消息和按实际模型池共享的额度。Celery 管执行进程，Haystack 管算子图。API 与 Worker 共用应用镜像并独立伸缩。openGauss 按驱动、DDL 与事务语义单独验证。
+[PR20](specs/PR20-runtime-upgrade.md) 以 PostgreSQL 19、OpenSearch 3.10.1 为升级目标。PG 保存业务状态、执行权和发布指针，RustFS 保存原件与构建产物，OpenSearch 提供词法检索与证据定位。当前向量也在 OpenSearch，分离部署的目标见 §12.2。Redis 负责 Celery 消息和按实际模型池共享的额度。Celery 管执行进程，Haystack 管算子图。API 与 Worker 共用应用镜像并独立伸缩。openGauss 按驱动、DDL 与事务语义单独验证。
 
 ### 2.2 请求与任务生命周期
 
@@ -61,7 +61,7 @@ flowchart TD
 
 ### 2.3 领域边界
 
-采用 [app 分包](PIPELINES.md)。Haystack 执行图，应用管理模板、策略与发布。结合文档定义与 SQLAlchemy Inspector 读取的授权元数据生成[领域本体](ONTOLOGY.md)，专家审核后发布映射。大表优先在源端聚合，批量同步复用数据平台。[建模流程](reference/07-semantica-and-assisted-modeling.md)
+采用 [app 分包](PIPELINES.md)。Haystack 执行图，应用管理模板、策略与发布。结合文档定义与 SQLAlchemy Inspector 读取的授权元数据生成[领域本体](ONTOLOGY.md)，专家审核后发布映射。大表优先在源端聚合，批量同步复用数据平台。
 
 ## 第 3 章：零配置无感自适应文档解析引擎（Ingestion & Parsing Engine）
 
@@ -215,14 +215,13 @@ flowchart TD
 
 ## 第 9 章：共享内网算力反压治理（QoS）与多实例高可用自愈
 
-### 9.1 保护客户内网公共模型池（Redis `ZSET` 租约 + Min-RTT AIMD + 三级 QoS）
-绝不使用单进程信号量或崩溃易泄漏的 `INCR/DECR` 计数器，采用轻量 **Redis Lua `ZSET` 加权租约信号量**（自动驱逐超时死租约；VLM 视觉页 `weight = 3`，文本打标/Embed `weight = 1`）：
-- **三级严格优先级水位**：
-  - `P0_ONLINE`（在线检索 Query Embedding / Rerank）：独占 `reserved_p0` 保底槽位，**无视离线退避，绝对不卡前台用户**；
-  - `P1_FASTTRACK`（聊天窗口即时上传小文件）：抢占中优槽位；
-  - `P2_BULK`（后台批量存量刷库）：仅消费空闲剩余配额。
-- **延迟膨胀前置退避（Windowed Min-RTT AIMD）**：不依赖客户内网网关配置 429，实时追踪每个外部模型池的滑动基准 RTT——当 `ewma_rtt > 2.5 × base_rtt` 即温和乘性缩窗礼让前台智能体；遇 `429/503` 触发带 3s 节流锁的全局指数退避冷却；叠加**日夜潮汐配置**（日间微批 8–16，夜间 64）与 `Celery 批量队列暂停消费` 防止 Worker 领任务占内存空等。
-- **五舱独立熔断有损降级**：`llm_tagging` 熔断时零阻塞跳过（夜间异步补标）；`embedding` 宕机自动降级纯 OpenSearch BM25；`reranker` 超 450ms 自动回退融合排序。
+### 9.1 模型池配额与背压目标
+
+[PR18](specs/PR18-bulk-scheduling.md) 按实际模型池共享 Redis 加权租约。在线检索 P0 和即时入库 P1 各有预留，批量 P2 只用剩余额度。按实测模型成本确定权重，以端到端 P99 验证在线体验。扩容 Worker 时保持池总预算稳定。
+
+批量有效额度取剩余容量、时段配额与 AIMD 窗口的最小值。暂停或冷却时停止新增批量调用。容量不足只允许有界短等，随后由 PG 保存下次可执行时间并释放执行槽。按池记录限流、熔断、失败和恢复。禁止在模型客户端、批次和任务层叠加重试。
+
+检索时按方案显式声明词法降级并返回降级标记。入库时缺少必需向量则阻止发布，保留旧版可读。
 
 ### 9.2 多实例派发、恢复与缩容
 
@@ -351,9 +350,13 @@ web/
 
 | 部署 | 召回与写入 | 进入支持矩阵的依据 |
 | --- | --- | --- |
-| OpenSearch 一体化（默认） | 同一目标承载全文和向量，保留原生组合查询 | 升级后用标注集复核分数、召回、容量和恢复 |
-| OpenSearch + Qdrant（候选） | OpenSearch 负责词法和证据，Qdrant 负责向量 | 验证租户过滤、分片再平衡、快照恢复与总成本 |
-| OpenSearch + Milvus（候选） | OpenSearch 负责词法和证据，Milvus 负责向量 | 验证写后可见性、查询扩容、元数据与对象存储依赖及总成本 |
+| OpenSearch 一体化（现行及紧凑部署） | 同一目标承载全文和向量，保留原生组合查询 | 升级后用标注集复核分数、召回、容量和恢复 |
+| OpenSearch + Qdrant（分离部署优先验证） | OpenSearch 负责词法和证据，Qdrant 负责向量 | 验证租户过滤、分片再平衡、快照恢复与总成本 |
+| OpenSearch + Milvus（分布式扩容候选） | OpenSearch 负责词法和证据，Milvus 负责向量 | 验证写后可见性、查询扩容、元数据与对象存储依赖及总成本 |
+
+分离部署可独立扩容向量索引与词法分片。OpenSearch 省去向量字段和 ANN 构建，但全栈增加过滤元数据副本、跨服务取回正文和故障恢复成本。[单机对照](reference/vector-engine-lab-20261228.md)中 Qdrant 在强过滤下吞吐最高，OpenSearch 召回最高。样本只有两万条向量，无法据此推算生产容量或总资源节省。
+
+新建分离部署优先验证 Qdrant，通过 PR21 和 PR22 后才作为对应部署档的默认向量引擎。若持续写入、重平衡或独立扩容成为瓶颈，用相同工作负载验证 Milvus 的收益是否覆盖额外依赖。按测得的容量区间选型，禁止按原件 TB 数自动切换。
 
 每个生效代际只有一个向量后端。部署配置只为新方案提供默认值。切换时由新代际回填、追平增量、影子查询并验证所有必需目标，最终由 PG 条件切换绑定。旧代在回滚窗口内保留并按需追平。单引擎别名只在本引擎内有效。
 

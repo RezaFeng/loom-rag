@@ -357,4 +357,4 @@ def b() -> int:
 - **目录镜像**：`tests/` 目录结构尽量与 `app/` 保持对应（如 `tests/services/test_user.py`），测试文件统一以 `test_` 开头。
 - **异步测试**：统一使用 `pytest`，异步测试可通过 `asyncio.run()` 或按需引入 `pytest-asyncio` 执行，测试函数必须编写中文文档字符串说明测试场景。
 - **外部依赖隔离**：单元测试中涉及第三方 API、Redis、消息队列等外部依赖时，必须使用 `unittest.mock` 或 `monkeypatch` 进行隔离，保证测试可离线、快速、幂等执行。
-- **提交前自检**：提交代码前本地需通过 `uv run ruff check .`、`uv run ruff format --check .`、`uv run lint-imports`、`uv run deptry .`、`uv run mypy app`、`ENV=test uv run alembic check` 及 `ENV=test uv run pytest -q`。
+- **提交前自检**。按 [AGENTS.md 的按风险验证规则](AGENTS.md#按风险验证)定向检查改动及调用方。涉及退役时执行 §1.3 的专项检查。需要全量验证时使用 [README 自检命令](README.md#本地验证与全量自检)。
