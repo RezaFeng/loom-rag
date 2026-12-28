@@ -1,6 +1,6 @@
 # RAG-Pro 基础架构重构开发计划
 
-建议稿，2026-12-26。基于 `99ade9a` 及移除内置智能问答后的工作区。适用范围涵盖后端、控制台、离线部署、数据与验收。下文的模块、表名、状态和 PR 编号均为目标设计，PR 编号表示建议交付顺序。
+2026-12-28 更新。PR01–16 记录首轮交付范围。阶段 D 以 `fb08447` 为审计基线，实施前核对合并后的迁移、QoS 工作区与部署清单。规划中的能力按每项 AC 重新验收。
 
 ## 1. 首次交付的目标
 
@@ -17,7 +17,7 @@
 | 决策 | 落地要求 | 首次证明 |
 | --- | --- | --- |
 | 模块化单体 | 共用代码库、镜像和发布版本。API、Celery Worker、Beat、PG 派发与对账进程独立启动。单机可以同机部署 | PR 02 从空环境启动，逐个重启进程 |
-| 单一权威源 | PostgreSQL 16 管理可变业务数据、运行记录、发布指针和事件。RustFS 管原件与不可变派生产物。OpenSearch 提供可重建索引。Redis 7 负责 Broker 与资源租约 | PR 03 并发写与 PR 07 索引重建 |
+| 单一权威源 | PostgreSQL 管理业务状态、发布指针和事件。RustFS 管原件与不可变产物。OpenSearch 承担全文及默认向量索引，独立向量目标由方案代际选择。Redis 负责 Broker 与资源租约 | PR 03 并发写与 PR 07 索引重建，阶段 D 复验 |
 | 单一执行路径 | 所有上传、重解析、批量回填走相同的受理、认领与发布用例。HTTP 只限时观察结果。在线检索直接执行 | PR 05、06 的超时及重试实验 |
 | 两级执行职责 | Celery 管任务投递与进程调度。版本化配置经静态校验后由 Haystack 2.x 执行图内算子。PG 保存认领、恢复点和终态 | PR 06 杀 Worker 后恢复 |
 | 统一状态转换规则 | 每种业务对象单独定义状态、事件和守卫条件。复用条件更新、幂等、审计、事务和错误分类 | PR 04 的合法、非法、并发转换矩阵 |
@@ -46,10 +46,10 @@
 
 | 当前位置 | 迁出职责 | 完成检查 |
 | --- | --- | --- |
-| [release_service.py](../app/services/release_service.py) | 库和目录移给 catalog，凭证移给 access，运行配额和监控移给 operations。可变目录和凭证元数据迁到 PG，凭证校验与吊销接入实际鉴权入口 | 并发编辑目录可检测冲突，撤销后新请求被拒绝，策略跨进程生效 |
+| `release_service.py` | 库和目录移给 catalog，凭证移给 access，运行配额和监控移给 operations。可变目录和凭证元数据迁到 PG，凭证校验与吊销接入实际鉴权入口 | 并发编辑目录可检测冲突，撤销后新请求被拒绝，策略跨进程生效 |
 | [document_service.py](../app/services/document_service.py) | 按受理、执行、发布、文档生命周期和证据查询拆分。解析器只接收固定输入并返回产物与告警 | API 请求中执行解析的路径消失，文档读取通过同一个可见性规则 |
-| [ingest_tasks.py](../app/tasks/ingest_tasks.py)、[fencing_service.py](../app/services/fencing_service.py)、[outbox_service.py](../app/services/outbox_service.py) | 认领、重排队、取消和终态归 ingestion，激活归 publication。消息处理函数完成反序列化后调用用例 | 并发对账、Worker 和手工重试只有一个合法转换获准 |
-| [mcp_service.py](../app/services/mcp_service.py)、[retrieval_service.py](../app/services/retrieval_service.py) | 授权、库发现、证据读取和修订关系交给共享查询用例 | 同一主体跨 REST、MCP、Dify 获得一致的可见文档集合与版本 |
+| [ingest_tasks.py](../app/tasks/ingest_tasks.py)、`fencing_service.py`、`outbox_service.py` | 认领、重排队、取消和终态归 ingestion，激活归 publication。消息处理函数完成反序列化后调用用例 | 并发对账、Worker 和手工重试只有一个合法转换获准 |
+| [mcp_service.py](../app/services/mcp_service.py)、`retrieval_service.py` | 授权、库发现、证据读取和修订关系交给共享查询用例 | 同一主体跨 REST、MCP、Dify 获得一致的可见文档集合与版本 |
 
 现有 import-linter 规则继续约束入口和依赖方向。为领域内部实现增加导入限制，公开用例接收明确参数和返回值。对关键 ORM 字段赋值和批量 UPDATE 建立写入位置检查，并用真实 PG 并发测试验证约束。每次迁出同步删除旧写路径，避免双写产生分歧。
 
@@ -119,7 +119,7 @@
 
 ## 5. 按依赖交付的开发计划
 
-从 [PR01–PR13 规格索引](specs/README.md) 进入对应交付单元。下表维护范围和依赖，规格定义逐项验收条件和验证入口。提交时按 [证据表](specs/TEMPLATE.md) 记录实际结果。
+从[规格索引](specs/README.md)进入交付单元。阶段 D 的依赖和唯一退出编号以对应规格及领域契约为准。
 
 PR 编号代表可验收的交付单元。跨迁移、后端与界面的单元可以再按独立可合并的变化拆小。每个单元附上实际执行记录和重放方法。首次端到端演示包含 PR 01 至 08。PR 09 至 13 负责覆盖剩余一期范围和交付条件。
 
@@ -157,14 +157,22 @@ PR 编号代表可验收的交付单元。跨迁移、后端与界面的单元�
 
 **并行安排。** PR 01 完成后，运行环境、PG 模型和前端契约样例可并行。PR 04 完成后，上传、执行恢复和证据查询可以按相同的固定样例联调。PR 08 后，检索、解析、治理和接入四组可以并行。单人按表中顺序交付。跨模块共享的表和状态定义由所属模块先合并，消费者随后接入。
 
-### 首个迭代可直接领取的任务
+### 阶段 D · 企业批量入库与可选向量检索
 
-- [ ] 列出当前数据库 revision 和现有外部调用方。工作区仍含 0002、0003 建聊天表以及 0004 删表的迁移。若都未对外发布且环境可重建，整理成无聊天表的迁移基线。已使用这些 revision 的环境另行核验数据归属、PG 布尔默认值、升级及恢复路径。保留已有数据直到迁移核验通过。（PR 01 已在 [DOMAIN_CONTRACTS.md](DOMAIN_CONTRACTS.md) §1.2 与 §3.3 完成本地 revision、存量 SQLite 数据核查与调用方迁移矩阵盘点，隔离 PostgreSQL 16 布尔默认值与升降级核验待 PR 02/03 完成。）
-- [x] 修订三处设计差异。DocPack 按构建隔离，受理响应按 run_uid 追踪，MCP 契约明确四个文档工具和工作区新增的 kb_list_kbs 库发现工具。协议列表、实际注册和示例做一致性检查。（已在 [DOMAIN_CONTRACTS.md](DOMAIN_CONTRACTS.md)、[ARCHITECTURE.md](ARCHITECTURE.md)、[PIPELINES.md](PIPELINES.md)、[DESIGN.md](../DESIGN.md) 与自动化测试中对齐校验。）
-- [x] 建立演示库 A、无访问权限的库 B，以及包含已知条款、文档版本和页码的 Markdown 与 PDF 样本。保存一套查询、精读、更新、删除及预期结果。（见 [tests/fixtures/pr01_baseline/](../tests/fixtures/pr01_baseline/samples.py) 与 [protocol_examples.json](../tests/fixtures/pr01_baseline/protocol_examples.json)。）
-- [ ] 给环境提供启动、停止、迁移、导入固定样本和执行单条端到端验收的命令。将配置分成必需依赖、可选模型和测试替身，生产配置缺项时显示对应能力不可用。
-- [ ] 建立持续集成任务，覆盖 Ruff、类型检查、依赖方向、迁移、PG 并发、真实 Worker、协议回放、前端构建与浏览器测试。真实集成进程和普通单元测试使用显式配置。
-- [ ] 定义状态转换表和响应样例，先验收相同请求重放、两个 Worker 争抢、v1 已发布而 v2 失败、删除与发布竞争四条路径。（状态转换表与 15 场景协议样例已在 PR 01 固化于 [domain_contracts.py](../app/core/domain_contracts.py) 与 [protocol_examples.json](../tests/fixtures/pr01_baseline/protocol_examples.json)，四条真实 PostgreSQL 并发事务路径待 PR 04 验收。）
+先用上一版本重放故障和测量基线，每项整改保留原反例。每行可以拆小提交，依赖编号约束正式切换。PR20 的迁移预演和 PR22 的单引擎实验可以提前进行。
+
+| 顺序与规格 | 实施依赖 | 交付判据 |
+| --- | --- | --- |
+| [PR17 原件回收与派发所有权](specs/PR17-ownership-recovery.md) | 16 | 并发上传同一原件、补投与失联恢复时，只有当前持有者能改变状态 |
+| [PR18 批量受理与弹性调度](specs/PR18-bulk-scheduling.md) | 17 | 批量导入有界，扩缩容期间即时上传与在线检索满足约定延迟 |
+| [PR19 大文件解析与索引写入](specs/PR19-bounded-ingestion.md) | 18 | 限制窗口、向量和索引内存，失败微批独立恢复，消除重复计算 |
+| [PR20 数据库与搜索版本升级](specs/PR20-runtime-upgrade.md) | 19 | PG19 和 OpenSearch 3.10.1 经存量升级、离线安装和回退验证 |
+| [PR21 向量目标与代际回填](specs/PR21-vector-targets.md) | 20 | 每个代际固定一个向量后端，真实入口可回填、切换、删除和回滚 |
+| [PR22 企业容量与故障演练](specs/PR22-enterprise-capacity.md) | 20，独立向量模式另依赖 21 | 在同等召回质量和资源预算下验证持续发布、检索、扩缩容及恢复 |
+
+首批从原件并发删除与过期派发回写开始。复现后先加能阻止回归的断言，再修改状态转换和调用方。PR18 先处理批量标识与积压，PR19 逐项测量解析、向量化与索引。PR20 分别演练数据库和搜索升级。PR21 先接通生产回填，再逐个接入独立引擎。PR22 对每个组合单独给出可交付容量。
+
+保留 Celery 进程管理和 Redis 共享额度。固定等待、全量扫描及重复序列化优先在现有路径消除。以实测的队列延迟、资源约束和故障恢复决定是否需要新的基础服务。
 
 ## 6. 发布验收与回退
 

@@ -21,6 +21,19 @@
 | [PR15 视觉算子化接入](PR15-vision-operatorization.md) | 14 | 视觉网关配置解耦、PaddleOCR `/layout-parsing` 与 `mineru-vl-utils` 统一接入 |
 | [PR16 原生解析栈统一](PR16-native-parsing-unification.md) | 15 | 收归 `office-oxide` + `pdfplumber/pypdfium2`、卸载 `docling/torch` 与单一 2D IR 收口 |
 
+## PR16 后的企业部署阶段
+
+| 交付单元 | 前置依赖 | 本次要证明的结果 |
+| --- | --- | --- |
+| [PR17 原件回收与派发所有权](PR17-ownership-recovery.md) | 16 | 并发上传同一原件、补投与失联恢复时，只有当前持有者能改变状态 |
+| [PR18 批量受理与弹性调度](PR18-bulk-scheduling.md) | 17 | 批量导入有界，扩缩容期间即时上传与在线检索满足约定延迟 |
+| [PR19 大文件解析与索引写入](PR19-bounded-ingestion.md) | 18 | 限制窗口、向量和索引内存，失败微批独立恢复，消除重复计算 |
+| [PR20 数据库与搜索版本升级](PR20-runtime-upgrade.md) | 19 | PG19 和 OpenSearch 3.10.1 经存量升级、离线安装和回退验证 |
+| [PR21 向量目标与代际回填](PR21-vector-targets.md) | 20 | 每个代际固定一个向量后端，真实入口可回填、切换、删除和回滚 |
+| [PR22 企业容量与故障演练](PR22-enterprise-capacity.md) | 20，独立向量模式另依赖 21 | 在同等召回质量和资源预算下验证持续发布、检索、扩缩容及恢复 |
+
+各项初始状态为 UNVERIFIED。单机探针、替身故障回放和容量验收分别记录。用 [PR 证据表](TEMPLATE.md) 绑定提交、版本、命令、原始记录与缺口。PR22 的支持矩阵按实际通过的部署组合发布。
+
 ## 领取与验收
 
 1. 按 [AGENTS.md](../../AGENTS.md) 核对工作区，读当前规格及引用的设计。依赖编号指上表对应单元。仅集成验收依赖的工作可先用固定输入开发，最终用真实前置交付重放。

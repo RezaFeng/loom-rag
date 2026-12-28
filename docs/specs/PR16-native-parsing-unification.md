@@ -77,7 +77,7 @@
 
 ## 范围边界与后续
 
-- 本 PR 完成本地解析栈统一与单一 2D IR 收口；后续 PR17 可承接 `WindowedPassRunner` 磁盘 mmap 真流式内存封顶与 MCP `structured_table_card` / DocPack `.webp` 块级裁图直出。
+- 本 PR 交付原生解析与单一 2D IR。窗口内存、光栅化预算和恢复由 [PR19](PR19-bounded-ingestion.md) 承接。MCP `structured_table_card` 与 DocPack `.webp` 块级裁图单独排期。
 
 ---
 

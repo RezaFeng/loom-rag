@@ -1,6 +1,6 @@
 # 企业级外部多模态知识库服务架构设计规范（ARCHITECTURE）
 
-**v2 · Python 3.12 / FastAPI / Haystack 2.x**。当前实现为 API 脚手架。业务流程与部署为目标设计，容量、性能及国产兼容性指标需在客户环境验证。
+**Python 3.12 / FastAPI / Haystack 2.x**。部署现状见[运行清单](RUNTIME_MANIFEST.md)，PR16 后的目标与退出条件见[重构计划 §5](REFACTOR_PLAN.md)。容量、性能与平台兼容性按实际版本和负载验收。
 
 ---
 
@@ -13,8 +13,8 @@
 - **扫描件与公文**：红头发文、圆/椭圆红章压字、倾斜/弯曲拍照件、满页斜向防泄密工号水印、老旧方正/WPS 导出的 CMap 乱码伪文字层 PDF、国产 OFD。
 - **混合图文与课件**：设备拆解图文指导书、事故通报 PPT、知网学术论文、CAD 一次/二次接线图及电力专用文件（`.scd`/CIM/E/COMTRADE）。
 
-### 1.2 已锁定的六大工程边界
-1. **容量演进模型**：50TB 为终态存量+增量总容量，**按批次渐进式入库**（非一夜瞬时灌入），需平滑支持从 1TB 起步水平扩容至 50TB（数亿至十亿级 Chunk）。
+### 1.2 工程边界
+1. **容量演进模型**。1–50 TB 是分批导入的规划范围。原件字节、切块数量、向量维度、过滤选择性和在线并发分别测量。扩容与后端选择见 §12.2。
 2. **离线与算力边界**：100% 绝对离线内网；外部 `PaddleOCR` 与 `MinerU` 为**热插拔接入**（双接 / 单接 / 均未接），均未接时自动退化至内网已有的 **`Qwen 3.5+` 多模态大模型**兜底；三者均无则对纯扫描件同步报错。
 3. **权限与生命周期边界**：不做底层复杂 RBAC/文档级 ACL，直接透传外部智能体平台的多租户隔离键 **`(tenant_id, kb_id)`**；核心攻坚**新旧文档蓝绿热更新、跨文档标准废止替换（含乱序入库防复活）与局部修改单（`AMENDS`）强制联动**。
 4. **模态分期策略**：
@@ -36,7 +36,9 @@ flowchart TD
     dispatcher --> redis[(Redis)]
     redis --> worker[Celery Worker]
     worker --> batch[Haystack Pipeline]
-    batch --> os[(OpenSearch)]
+    batch --> os[(OpenSearch 全文及默认向量)]
+    batch -.独立向量部署.-> vector[(Qdrant 或 Milvus)]
+    online -.按代际选择.-> vector
     batch --> objects[(RustFS)]
     worker --> pg
     online --> os
@@ -48,7 +50,7 @@ flowchart TD
 
 ### 2.1 服务边界
 
-一个应用镜像和四个基础服务。API 和 Worker 可在同一主机启动，按负载分别扩容。PostgreSQL 16 管理权威状态，Redis 7 作为 broker 和资源租约存储，RustFS 管原件与派生物，OpenSearch 3.x 提供词法和向量检索。openGauss 按目标驱动、DDL 与事务语义单独验证。详见[组件选型](reference/09-component-reuse.md)。
+[PR20](specs/PR20-runtime-upgrade.md) 以 PostgreSQL 19、OpenSearch 3.10.1 为升级目标。PG 保存业务状态、执行权和发布指针，RustFS 保存原件与构建产物，OpenSearch 承担全文及默认向量检索。独立向量服务按 §12.2 选装。Redis 负责 Celery 消息和按实际模型池共享的额度。Celery 管执行进程，Haystack 管算子图。API 与 Worker 共用应用镜像并独立伸缩。openGauss 按驱动、DDL 与事务语义单独验证。
 
 ### 2.2 请求与任务生命周期
 
@@ -153,217 +155,22 @@ flowchart TD
 ## 第 6 章：存储架构、数据模型 DDL 与新旧文档生命周期一致性
 
 ### 6.1 「热内联 / 冷对象」存储边界
-- **热数据（OpenSearch 3.x 压缩 `_source`）**：开启 `index.codec: "zstd_no_dict"`（压缩比 ~4×，解压比 zlib 快 3–4 倍）与 **`index.knn.derived_source.enabled: true`**（自动剥离占 80% 体积的向量浮点 JSON）。50TB 提纯文本单副本 `_source` 仅 **450–600GB**（每数据节点 ~100GB NVMe）。直接内联 `chunk_text (<=4KB)`、`heading_path`、`prov_boxes`，**保证常规混合检索 + Top-50 Rerank + Unified Highlighter 原生高亮 0 次 RustFS 访问**！
+- **热数据**。OpenSearch 保存召回与证据定位所需的正文、标题、版本和出处。独立向量目标只保存向量、标识及过滤元数据。压缩率、索引驻留内存、原生内存、页缓存和双代磁盘峰值分别实测。
 - **冷重资产（RustFS v1.1.0）**：
   - `kb-raw/{sha256[0:2]}/{sha256[2:4]}/{sha256}`：原始文件去重存储；
   - `kb-docpack/{sha256[0:2]}/{sha256[2:4]}/{doc_uid}_v{doc_version}_{build_uid}.zip`：**按构建隔离的单文档 Indexed ZIP64 归档包**（条目级独立 Zstd/Store 压缩，严禁单流 `.tar.zst`），打包存放完整 `Unified DOM`、超大表格完整 HTML、裁剪图与高清页图，支持尾部目录 HTTP Range 精确随机跳读，将亿级小对象压降至千万级防 `xl.meta` inode 爆炸（注：现存旧路径 `{doc_uid}_v{ver}.zip` 将在重构 PR03/PR06 统一迁至含 `{build_uid}` 隔离键，详见[领域边界与契约基线](DOMAIN_CONTRACTS.md)）；
   - `kb-parquet/{tenant_id}/{kb_id}/{build_uid}/{table_uid}.parquet`：按构建隔离的规整结构化明细表。
 
-### 6.2 核心 PostgreSQL 16 DDL（全面兼容信创 `openGauss`）
+### 6.2 PostgreSQL 数据模型
 
-> *openGauss 兼容纪律与重构口径说明*：所有 `UUIDv7 / UUIDv5` 由 Python 应用层生成（不依赖 PG 专有函数）；认证使用 `SCRAM-SHA-256`；热更新状态表设 `fillfactor = 80` 激活 HOT Update 防 MVCC 膨胀。下方 7 张表为初版概念示例 DDL；生产 ORM 模型与重构目标统一采用 `doc_uid` / `run_uid` / `build_uid` / `release_code` 标识命名，并将文档生命周期（以 `DRAFT` 替代 `INGESTING`）、入库任务、构建、方案绑定、发件箱目标与本体审核拆分为六类独立状态机，完整数据所有权与转换矩阵见[领域边界与契约基线](DOMAIN_CONTRACTS.md)与 [Pipeline 第 6 节](PIPELINES.md)。
+数据库结构由[已发布迁移](../migrations/versions/)与[领域模型](../app/models/)定义。入库任务、构建、文档有效性、库绑定和事件投递按[领域契约 §4](DOMAIN_CONTRACTS.md)分别转换。任务心跳只更新租约和必要进度。为到期重试、过期租约与在途事件核对真实执行计划、锁等待及 WAL。部署前按实际 revision、扩展和存量数据演练升级与恢复。
 
-```sql
--- 1. 文档热状态表（窄表，高频心跳与版本栅栏，防大 JSONB 拖慢 MVCC）
-CREATE TABLE kb_documents (
-    doc_id            UUID PRIMARY KEY,                     -- 应用生成 UUIDv7
-    tenant_id         VARCHAR(64) NOT NULL,
-    kb_id             VARCHAR(64) NOT NULL,
-    client_doc_id     VARCHAR(256),                         -- 上游幂等业务 ID
-    title             TEXT NOT NULL,
-    std_series_key    VARCHAR(128),                         -- 归一化标准系列号(保留分册如 DL/T_596.1)
-    std_year          SMALLINT,                             -- 标准年份
-    doc_sha256        CHAR(64) NOT NULL,
-    latest_version    INT NOT NULL DEFAULT 1,               -- 写栅栏 Fencing Token（防慢 Worker ABA）
-    active_version    INT NOT NULL DEFAULT 0,               -- 读可见快照版本号（0=尚未发布）
-    lifecycle_status  VARCHAR(32) NOT NULL DEFAULT 'INGESTING',
-                      -- INGESTING | ACTIVE | PENDING_EFFECTIVE | ABOLISHED | SUPERSEDED_CASCADE | DELETED
-    effective_date    DATE,
-    superseded_by     UUID,
-    ingest_status     VARCHAR(32) NOT NULL DEFAULT 'QUEUED',
-                      -- QUEUED | PROCESSING | COMPLETED | COMPLETED_WITH_DEGRADATION | FAILED | POISONED
-    processing_epoch  BIGINT NOT NULL DEFAULT 0,            -- 单调递增执行围栏令牌
-    crash_count       SMALLINT NOT NULL DEFAULT 0,          -- >=4 触发 Poison Pill 熔断
-    heartbeat_at      TIMESTAMPTZ,
-    raw_s3_key        TEXT NOT NULL,
-    docpack_s3_key    TEXT,
-    updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    UNIQUE (tenant_id, kb_id, client_doc_id)
-) WITH (fillfactor = 80);
+### 6.3 索引布局
 
-CREATE INDEX idx_docs_active_reconcile ON kb_documents (ingest_status, heartbeat_at)
-    WHERE ingest_status IN ('QUEUED', 'PROCESSING');
-CREATE INDEX idx_docs_series ON kb_documents (tenant_id, kb_id, std_series_key, std_year);
-
--- 2. 文档冷表：导航 DOM 树与诊断告警（垂直拆分）
-CREATE TABLE kb_doc_trees (
-    doc_id        UUID NOT NULL,
-    doc_version   INT NOT NULL,
-    tree_json     JSONB NOT NULL,      -- 轻量化目录树（node_id, parent_id, title, pages, token_count, key_items）
-    total_tokens  INT NOT NULL DEFAULT 0,
-    warnings_json JSONB,
-    created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    PRIMARY KEY (doc_id, doc_version)
-);
-
--- 3. 跨条款/跨文档强类型关系边（省去独立图数据库，PG 2跳递归 < 5ms）
-CREATE TABLE kb_doc_references (
-    id            BIGSERIAL PRIMARY KEY,
-    tenant_id     VARCHAR(64) NOT NULL,
-    kb_id         VARCHAR(64) NOT NULL,
-    src_doc_id    UUID NOT NULL,
-    src_node_id   VARCHAR(64),
-    rel_type      VARCHAR(24) NOT NULL, -- CITES | AMENDS | SUPERSEDES
-    dst_doc_id    UUID,                 -- 目标文档已入库时绑定
-    dst_std_key   VARCHAR(128),         -- 目标标准号归一化键（支持跨文档延迟解析）
-    dst_clause    VARCHAR(64),          -- 目标条款号（如 5.3.2 / 附录B）
-    status        VARCHAR(16) NOT NULL DEFAULT 'ACTIVE',
-    created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-CREATE INDEX idx_refs_src ON kb_doc_references (src_doc_id, rel_type) WHERE status = 'ACTIVE';
-CREATE INDEX idx_refs_dst ON kb_doc_references (dst_doc_id, rel_type) WHERE status = 'ACTIVE';
-
--- 4. 待决废止/修订墓碑表（根除“先传2025新版、后传2018旧版”乱序复活漏洞）
-CREATE TABLE kb_pending_lineage_tombstones (
-    id                BIGSERIAL PRIMARY KEY,
-    tenant_id         VARCHAR(64) NOT NULL,
-    kb_id             VARCHAR(64) NOT NULL,
-    target_std_key    VARCHAR(128) NOT NULL, -- 被废止的旧标准归一化键（保留 .1/.2 分册）
-    target_max_year   SMALLINT,              -- 隔代缺环高水位线（如 < 2025 全拦截）
-    declared_by_doc   UUID NOT NULL,
-    rel_type          VARCHAR(24) NOT NULL,  -- SUPERSEDES | AMENDS
-    effective_date    DATE,
-    created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-CREATE INDEX idx_tombstone_lookup ON kb_pending_lineage_tombstones (tenant_id, kb_id, target_std_key);
-
--- 5. 动态标准标签池（Canonical Tag Registry，按租户/知识库隔离）
-CREATE TABLE kb_canonical_tags (
-    tag_id        BIGSERIAL PRIMARY KEY,
-    tenant_id     VARCHAR(64) NOT NULL,
-    kb_id         VARCHAR(64) NOT NULL,
-    dimension     VARCHAR(32) NOT NULL, -- doc_type | subject | business_activity | spec_param | org_domain
-    canonical     VARCHAR(128) NOT NULL,
-    aliases       JSONB NOT NULL DEFAULT '[]'::jsonb,
-    doc_freq      INT NOT NULL DEFAULT 1,
-    merged_into   BIGINT,               -- 异步同义归并指向
-    updated_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    UNIQUE (tenant_id, kb_id, dimension, canonical)
-);
-
--- 6. 结构化表格目录表（单表存百万张表元数据，彻底杜绝动态 CREATE TABLE 导致的 pg_class 崩溃）
-CREATE TABLE kb_tables_meta (
-    table_id      UUID PRIMARY KEY,
-    tenant_id     VARCHAR(64) NOT NULL,
-    kb_id         VARCHAR(64) NOT NULL,
-    doc_id        UUID NOT NULL,
-    doc_version   INT NOT NULL,
-    table_title   TEXT,
-    kv_context    JSONB,                -- 上半截剥离出的设备/站所 KV 上下文
-    schema_json   JSONB NOT NULL,       -- 列名、清洗类型、原始中文列名映射
-    row_count     INT NOT NULL,
-    parquet_s3    TEXT NOT NULL,
-    created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-CREATE INDEX idx_tables_doc ON kb_tables_meta (doc_id, doc_version);
-
--- 7. 无 Kafka 跨库一致性事务发件箱（驱动 OpenSearch / Qdrant 同步与 Webhook 回调）
-CREATE TABLE kb_outbox_events (
-    seq_id        BIGSERIAL PRIMARY KEY,
-    tenant_id     VARCHAR(64) NOT NULL,
-    kb_id         VARCHAR(64) NOT NULL,
-    doc_id        UUID NOT NULL,
-    doc_version   INT NOT NULL,
-    event_type    VARCHAR(32) NOT NULL, -- UPSERT_INDEX | DELETE_VERSION | STATUS_SWITCH | WEBHOOK_NOTIFY
-    payload       JSONB NOT NULL,
-    done_mask     INT NOT NULL DEFAULT 0, -- 位图记录多目标完成态（Bit0=OpenSearch, Bit1=Qdrant）
-    locked_until  TIMESTAMPTZ,
-    retry_count   SMALLINT NOT NULL DEFAULT 0,
-    created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-CREATE INDEX idx_outbox_pending ON kb_outbox_events (seq_id) WHERE done_mask < 3;
-```
-
-### 6.3 OpenSearch 3.x 生产 Index Settings & Strict Mapping（与 Phase 2 Qdrant 100% 同构）
-
-```json
-{
-  "settings": {
-    "index": {
-      "number_of_shards": 12,
-      "number_of_replicas": 1,
-      "routing_partition_size": 4,
-      "codec": "zstd_no_dict",
-      "knn": true,
-      "knn.derived_source.enabled": true
-    },
-    "analysis": {
-      "char_filter": {
-        "grid_norm": {
-          "type": "mapping",
-          "mappings": ["＃ => #", "ＫＶ => kV", "ｋｖ => kV", "KV => kV", "— => -"]
-        },
-        "preserve_std_code": {
-          "type": "pattern_replace",
-          "pattern": "([A-Za-z]+/[A-Za-z]+)\\s+(\\d+(?:\\.\\d+)*(?:-\\d+)?)",
-          "replacement": "$1_$2"
-        }
-      },
-      "analyzer": {
-        "kb_ik_index": {
-          "type": "custom",
-          "char_filter": ["grid_norm", "preserve_std_code"],
-          "tokenizer": "ik_max_word",
-          "filter": ["lowercase"]
-        },
-        "kb_ik_search": {
-          "type": "custom",
-          "char_filter": ["grid_norm", "preserve_std_code"],
-          "tokenizer": "ik_smart",
-          "filter": ["lowercase"]
-        }
-      }
-    }
-  },
-  "mappings": {
-    "dynamic": "strict",
-    "properties": {
-      "chunk_id":       { "type": "keyword" },
-      "tenant_id":      { "type": "keyword" },
-      "kb_id":          { "type": "keyword" },
-      "doc_id":         { "type": "keyword" },
-      "doc_version":    { "type": "integer" },
-      "node_id":        { "type": "keyword" },
-      "parent_node_id": { "type": "keyword" },
-      "doc_title":      { "type": "text", "analyzer": "kb_ik_index", "search_analyzer": "kb_ik_search" },
-      "heading_path":   { "type": "text", "analyzer": "kb_ik_index", "search_analyzer": "kb_ik_search" },
-      "chunk_text":     { "type": "text", "analyzer": "kb_ik_index", "search_analyzer": "kb_ik_search", "index_options": "positions" },
-      "std_code":       { "type": "keyword" },
-      "doc_year":       { "type": "short" },
-      "effective_ts":   { "type": "epoch_second" },
-      "lifecycle_status": { "type": "keyword" },
-      "tag_facets":     { "type": "keyword" },
-      "custom_num_1":   { "type": "double" },
-      "custom_date_1":  { "type": "epoch_second" },
-      "page_start":     { "type": "integer" },
-      "prov_boxes":     { "type": "object", "enabled": false },
-      "dense_vec": {
-        "type": "knn_vector",
-        "dimension": 1024,
-        "data_type": "float",
-        "mode": "on_disk",
-        "compression_level": "32x",
-        "space_type": "cosinesimil",
-        "method": { "name": "hnsw", "engine": "faiss", "parameters": { "ef_construction": 128, "m": 16 } }
-      }
-    }
-  }
-}
-```
+[当前映射](../app/integrations/opensearch.py)与[写入核验](../app/services/publication/indexer.py)是 OpenSearch 基线。按代际固定目标、分词器、距离函数、向量维度与精度。独立向量模式下新建仅含词法和证据字段的 OpenSearch 目标，向量写入一个选定引擎。分片、副本、量化和刷新策略依据真实负载决定。每个引擎分别核验过滤、持久化及可见性。
 
 ### 6.4 跨库一致性与新旧版本生命周期闭环
-1. **幂等标识**。按 `build_uid` 与块序号生成确定性 `chunk_uid`。本章 DDL 和映射为基础示例，正式表所有权、六类状态机及构建/发布/绑定/目标掩码契约以[领域边界与契约基线](DOMAIN_CONTRACTS.md)与 [Pipeline 第 6 节](PIPELINES.md) 为准。
+1. **幂等标识**。同一 `build_uid` 与块序号生成稳定索引 ID，保留证据 `chunk_uid`。每个必要目标均按构建清单核验，发布前在 PG 事务内复核证明与当前绑定。
 2. **蓝绿热切换 + 乱序替代防复活**：新版解析写入 `doc_version = v2` 至检索引擎后，在 PG 同事务切 `active_version = v2` 并落 Outbox 清理 `v1`；当新标准声明替代旧标准时，在统一文档血缘表 `kb_doc_references` 登记 `SUPERSEDES` 关系（支持目标旧文档未入库时按 `dst_std_key` 延迟匹配、保留 `.1/.2` 分册号并豁免“征求意见稿”；PR 03 增量迁移将存量 `kb_pending_lineage_tombstones` 合并入 `kb_doc_references` 后移除），后续乱序补传的历史旧版入库前先查替代血缘，命中直接标为 `ABOLISHED`；宿主规程被替代时事务内**级联废止附属 `AMENDS` 修改单（`SUPERSEDED_CASCADE`）**并同步停用关联的旧本体规则。
 3. **读侧门控**。PG 批量核验授权范围、有效期、版本和生效构建。返回前复核新增引用与修订单。
 
@@ -373,7 +180,7 @@ CREATE INDEX idx_outbox_pending ON kb_outbox_events (seq_id) WHERE done_mask < 3
 
 ### 7.1 受控召回
 
-app.services.retrieval.recall 统一下推授权租户、库与状态，历史模式单独授权。补召回复用相同门控。
+词法、向量、补召回和跨库检索逐库固定获授权的租户、知识库、代际与过滤条件。向量命中按稳定 ID 批量取回正文并核验构建。沿用有限候选集的 PG 门控，最终证据再次复核版本和授权。跨引擎按同一问集校准融合策略，历史模式单独授权。
 
 ### 7.2 Haystack AsyncPipeline 十步检索模板
 
@@ -417,10 +224,11 @@ app.services.retrieval.recall 统一下推授权租户、库与状态，历史�
 - **延迟膨胀前置退避（Windowed Min-RTT AIMD）**：不依赖客户内网网关配置 429，实时追踪每个外部模型池的滑动基准 RTT——当 `ewma_rtt > 2.5 × base_rtt` 即温和乘性缩窗礼让前台智能体；遇 `429/503` 触发带 3s 节流锁的全局指数退避冷却；叠加**日夜潮汐配置**（日间微批 8–16，夜间 64）与 `Celery 批量队列暂停消费` 防止 Worker 领任务占内存空等。
 - **五舱独立熔断有损降级**：`llm_tagging` 熔断时零阻塞跳过（夜间异步补标）；`embedding` 宕机自动降级纯 OpenSearch BM25；`reranker` 超 450ms 自动回退融合排序。
 
-### 9.2 多实例高可用与任务 100% 不丢闭环
-- **防脑裂围栏令牌**：Redis 仅作低延迟唤醒器，PG `kb_documents` 为唯一真值源；Worker 通过 CAS 认领递增 `processing_epoch`、每 20s 续约 `heartbeat_at`，一旦失联苏醒发现 `RowsAffected == 0` 立即自杀放弃写盘。
-- **自愈 Reconciler + Poison Pill 熔断**：多实例通过 PG 原生 `pg_try_advisory_xact_lock` 抢锁，每 15s 扫 `idx_docs_active_reconcile` 部分索引（`< 2ms`），自动补投因 Redis 主从切换丢失或 Worker 宕机僵死的任务；对连续 4 次搞崩 Worker 的畸形毒文档置为 `POISONED` 终态隔离。
-- boto3 连接池访问 RustFS，opensearch-py 批写逐项检查响应，仅重试临时失败项。
+### 9.2 多实例派发、恢复与缩容
+
+- PG 以受理事务中的 Outbox 保证可恢复投递。多派发器按短租约分批认领，Broker I/O 在事务外。成功与失败回写均校验认领凭证及有效期。滞留任务经同一路径登记补投，限制在途量、扫描量与补投速率。
+- 满批且有余量时继续派发。空闲时退避，允许 PG 通知唤醒，定期扫描兜底。Celery 按 ID 投递，Worker 在 PG 认领入库任务并获得新 `run_epoch` 和 `build_uid`。缩容先停领，允许在途完成，超期由对账回收。迟到持有者的续租、发布与清理均须拒绝。
+- 对模型池以共享时钟计租约。配额状态失联或空实例接管时暂停新批量调用，核对旧请求后逐步恢复。原件以对象键串行协调写入和回收，引用或租约状态不明时推迟删除。故障反例见 [PR17](specs/PR17-ownership-recovery.md)。
 
 ---
 
@@ -539,19 +347,24 @@ web/
 
 - **公文字体与存储调优**：容器预装合规开源中文字体与 `fontconfig` 映射（覆盖仿宋_GB2312 / 楷体_GB2312 / 小标宋 / Symbol 电气符号）；RustFS 底层盘统一 XFS `mkfs.xfs -i size=512`，开启后台 Scanner 限速防 I/O 抖动。
 
-### 12.2 0 → 50TB 两阶段平滑演进路线
-- **Phase 1（0 → 10TB / ≤ 1 亿 Chunk）**：落地 `OpenSearch 3.x` 单集群（`LexicalStore` 与 `VectorStore` 均指向 OpenSearch），零双写一致性负担、运维最简、交付最快。
-- **Phase 2（10TB → 50TB / 1–10 亿 Chunk，或引入 ColPali/ColQwen 视觉多向量）**：
-  1. 部署无外部依赖的 `Qdrant v1.18+` 分布式集群（开启 `shard_key` 租户/分桶分片 + TurboQuant 4-bit / 1.5–2bit 非对称量化 + MUVERA ColPali）；
-  2. 切换配置将 `VectorStore` 指向 Qdrant，后台任务从 PG + OpenSearch `_source` 流式双写回填向量（或重算新一代国产 Embedding 维度）；
-  3. 灰度验证召回一致后，通过 Alias 原子切换查询流量并剥离 OpenSearch 中的 `dense_vec` 字段，释放 70%+ JVM 内存，让 OpenSearch 专职中文词法、短语与分面聚合。
+### 12.2 全文固定，向量后端按知识库代际选择
+
+| 部署 | 召回与写入 | 进入支持矩阵的依据 |
+| --- | --- | --- |
+| OpenSearch 一体化（默认） | 同一目标承载全文和向量，保留原生组合查询 | 升级后用标注集复核分数、召回、容量和恢复 |
+| OpenSearch + Qdrant（候选） | OpenSearch 负责词法和证据，Qdrant 负责向量 | 验证租户过滤、分片再平衡、快照恢复与总成本 |
+| OpenSearch + Milvus（候选） | OpenSearch 负责词法和证据，Milvus 负责向量 | 验证写后可见性、查询扩容、元数据与对象存储依赖及总成本 |
+
+每个生效代际只有一个向量后端。部署配置只为新方案提供默认值。切换时由新代际回填、追平增量、影子查询并验证所有必需目标，最终由 PG 条件切换绑定。旧代在回滚窗口内保留并按需追平。单引擎别名只在本引擎内有效。
+
+以相同召回质量下的吞吐、过滤后有效命中、在线 P99、持续导入影响、扩缩容恢复时间及整套部署成本选型。独立向量引擎的接入与生产准入分别见 [PR21](specs/PR21-vector-targets.md) 和 [PR22](specs/PR22-enterprise-capacity.md)。
 
 ---
 
 ## 第 13 章：二期平滑扩展槽位设计
 
 一期架构已在 `ContainerDecoder`、`NodeKind` 与 `kb_documents` 预留了完全正交的二期扩展口，后续扩展无需改动任何主流程与表结构：
-1. **CAD 图纸（`.dwg/.dxf`）**：新增 `CADDecoder`，提取图签（Title Block）元数据 + 图层文本块属性入文本索引，矢量转分块高清 PNG 瓦片走 Phase 2 `Qdrant` ColPali/MUVERA 视觉多向量 + 局部裁剪。
+1. **CAD 图纸（`.dwg/.dxf`）**。提取图签与图层文本作为词法输入。独立评测局部裁剪与视觉多向量的召回收益和成本后再确定后端。
 2. **知网论文（`.caj`）**：新增 `CAJDecoder` 沙箱解包转标准 PDF 流后直接无缝接入既有四阶段 Pass 管线。
 3. **电力专用文件（IEC 61850 `.scd/.icd`、CIM/E、COMTRADE）**：新增流式 XML/头解析器 `PowerDomainDecoder`，将变电站-间隔-IED-逻辑节点拓扑直接写入 `kb_doc_references` 关系表与 `kb_tables_meta` 台账 Parquet。
 4. **专题 Wiki 编译层（Topic Wiki Compiler）**：按知识库开关异步启用，仅面向“故障复盘库 / 设备技改经验库”等经验汇总类知识库（**严禁用于需逐字合规的《安规》/标准**），后台定期将分散通报编译为 `doc_kind = 'COMPILED_WIKI'` 虚拟文档页，每段强绑原件 `chunk_id` 溯源链。

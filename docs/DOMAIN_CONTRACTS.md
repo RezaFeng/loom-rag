@@ -14,10 +14,10 @@
 
 | 现存位置 | 当前实现行为 | 与目标架构的差距 | 目标拆分归属与计划 PR |
 | --- | --- | --- | --- |
-| [release_service.py](../app/services/release_service.py)（1,256 行） | 混杂不可变方案编译、知识库列表/创建、目录树读写、接入凭证生成/吊销、QoS 配额策略与监控总览；目录树与凭证以 JSON 写入 RustFS `kb-docpack` 桶的 `console/...` 路径，凭证吊销未接入 [deps.py](../app/api/deps.py) | 可变业务数据落对象存储而非 PostgreSQL；目录无 `revision` 并发冲突检测；凭证吊销不阻断实际请求；QoS 策略修改仅作用于单进程内存 | `releases` 仅保留方案与绑定；知识库与目录迁至 `catalog`；凭证迁至 `access` 并接入统一鉴权；配额与监控迁至 `operations`（PR03 退出旧存储写入，PR12 退出进程内策略） |
+| `release_service.py`（1,256 行） | 混杂不可变方案编译、知识库列表/创建、目录树读写、接入凭证生成/吊销、QoS 配额策略与监控总览；目录树与凭证以 JSON 写入 RustFS `kb-docpack` 桶的 `console/...` 路径，凭证吊销未接入 [deps.py](../app/api/deps.py) | 可变业务数据落对象存储而非 PostgreSQL；目录无 `revision` 并发冲突检测；凭证吊销不阻断实际请求；QoS 策略修改仅作用于单进程内存 | `releases` 仅保留方案与绑定；知识库与目录迁至 `catalog`；凭证迁至 `access` 并接入统一鉴权；配额与监控迁至 `operations`（PR03 退出旧存储写入，PR12 退出进程内策略） |
 | [document_service.py](../app/services/document_service.py)（3,867 行） | 混杂预检、原件写盘、入库受理、API 进程内同步执行（`wait_timeout_ms > 0` 时以 `worker_id="api-inline"` 调用 `execute_claimed_ingest_run`）、构建落盘、文档生命周期、替代血缘级联、标签写入、DOM/切块/原件/页预览读取与孤儿对象清理 | API 请求内直接执行重解析与切块写入，超时回滚并重置状态；未将受理、Worker 认领、构建发布、文档生命周期与证据读取拆解为单一职责用例 | 拆分为 `ingestion`（受理/任务）、`publication`（构建/发布）、`documents`（源版本/生命周期/替代血缘）、`evidence`（受控读取）、`vocabulary`（语义与可执行本体）（PR 04–PR 08） |
-| [ingest_tasks.py](../app/tasks/ingest_tasks.py)、[fencing_service.py](../app/services/fencing_service.py)、[outbox_service.py](../app/services/outbox_service.py) | 围栏代数 `processing_epoch`、心跳 `heartbeat_time`、崩溃计数 `crash_count` 耦合在 `kb_documents` 主表；`ack_outbox_target` 在发件箱确认时隐式提升 `active_version` / `active_build_uid`；无 Redis 时在 API 进程内派生 `asyncio.Task` 本地执行 | 无法区分多代际回填与常规升版的独立尝试租约；发件箱承担了本属 `publication` 事务的蓝绿发布指针切换职责；单机内联后台协程与独立 Worker 语义混杂 | 认领/续租/重排/取消/隔离归 `ingestion`；索引核验与原子发布归 `publication`；发件箱仅负责投递状态推进（PR02 退出本地执行，PR04 退出旧围栏，PR06 退出任务直写，PR07 退出 ACK 发布） |
-| [retrieval_service.py](../app/services/retrieval_service.py)、[mcp_service.py](../app/services/mcp_service.py)、[table_service.py](../app/services/table_service.py)、[document_service.py](../app/services/document_service.py) | 三处各自实现 `_is_doc_visible`、`_is_document_accessible` 与 SQL 内联可见性过滤条件；实测发现 [get_document_raw_file](../app/services/document_service.py#L2288)、[get_document_page_preview](../app/services/document_service.py#L2716)、[list_document_chunks](../app/services/document_service.py#L2541)、`/v1/retrieve` 与 MCP `kb_read` 已阻断 `DELETED` 文档，但 [get_document_dom](../app/services/document_service.py#L2338) 与 [read_document_docpack](../app/services/document_service.py#L2376) 漏检 `lifecycle_status == DELETED` | 跨 REST、MCP、Dify、原件、预览、DOM 与 DocPack 存在可见性判定漂移；未按代际生效构建指针统一核验 | 全部收敛到 `evidence` 共享受控读取用例并补齐 `/dom` 与 `/docpack` 的删除态 `404` 拦截，各协议适配层仅做入参解析与出参裁剪（PR 08） |
+| [ingest_tasks.py](../app/tasks/ingest_tasks.py)、`fencing_service.py`、`outbox_service.py` | 围栏代数 `processing_epoch`、心跳 `heartbeat_time`、崩溃计数 `crash_count` 耦合在 `kb_documents` 主表；`ack_outbox_target` 在发件箱确认时隐式提升 `active_version` / `active_build_uid`；无 Redis 时在 API 进程内派生 `asyncio.Task` 本地执行 | 无法区分多代际回填与常规升版的独立尝试租约；发件箱承担了本属 `publication` 事务的蓝绿发布指针切换职责；单机内联后台协程与独立 Worker 语义混杂 | 认领/续租/重排/取消/隔离归 `ingestion`；索引核验与原子发布归 `publication`；发件箱仅负责投递状态推进（PR02 退出本地执行，PR04 退出旧围栏，PR06 退出任务直写，PR07 退出 ACK 发布） |
+| `retrieval_service.py`、[mcp_service.py](../app/services/mcp_service.py)、`table_service.py`、[document_service.py](../app/services/document_service.py) | 三处各自实现 `_is_doc_visible`、`_is_document_accessible` 与 SQL 内联可见性过滤条件；实测发现 [get_document_raw_file](../app/services/document_service.py#L2288)、[get_document_page_preview](../app/services/document_service.py#L2716)、[list_document_chunks](../app/services/document_service.py#L2541)、`/v1/retrieve` 与 MCP `kb_read` 已阻断 `DELETED` 文档，但 [get_document_dom](../app/services/document_service.py#L2338) 与 [read_document_docpack](../app/services/document_service.py#L2376) 漏检 `lifecycle_status == DELETED` | 跨 REST、MCP、Dify、原件、预览、DOM 与 DocPack 存在可见性判定漂移；未按代际生效构建指针统一核验 | 全部收敛到 `evidence` 共享受控读取用例并补齐 `/dom` 与 `/docpack` 的删除态 `404` 拦截，各协议适配层仅做入参解析与出参裁剪（PR 08） |
 
 ### 1.2 数据库迁移与已部署 Revision 审计
 
@@ -133,7 +133,21 @@
 
 ---
 
-## 4. 六类状态机、合法转换矩阵与故障恢复
+### 3.4 企业部署阶段的写入权与切换边界
+
+按[阶段 D](REFACTOR_PLAN.md)顺序执行。各单元完成前沿用现行部署，切换时一次性迁移已登记的调用者、配置及在途数据。
+
+| 领域 | 命令与不变量 | 旧入口及唯一退出单元 |
+| --- | --- | --- |
+| documents | 按原件键协调写入登记与回收认领。写入者先登记，再传输，最后提交引用。回收只认领无引用、无在途写且过保留期的对象。删除中阻止新引用，结果未知先查存储再收敛 | 上传失败直接补偿删除、Redis 不可用即放行删除，PR17 |
+| publication | 每次投递认领产生独立凭证，成功与失败回写同时检查状态、凭证与未过期。迟到回执不改变新持有者或重试计数 | 仅凭事件 ID 与状态回写，PR17 |
+| ingestion | 补投与正常派发共用持久事件。批量属性随受理固定，调度、认领、模型请求及恢复继承。PG 续租与终态校验 owner、epoch、build 和到期时间 | 直接补投在 PR17 退出。散参消息、按重试猜优先级、重复调度入口在 PR18 退出 |
+| operations | 模型额度按服务池跨实例协调。失联或旧请求状态不明时冻结新批量请求，恢复须核对在途占用。强制全局上限时由推理服务共同约束真实执行 | 以客户端时间提前驱逐共享租约及多实例静默本地放量，PR18 |
+| ingestion / publication | 解析复用校验输入与算子签名，写入归属当前构建。发布前按清单验证可见性 | 累计全树快照与全量向量聚合，PR19 |
+| releases | 迁移期间保留可恢复的旧集群与增量日志，验证后移除旧部署入口 | PG16、OpenSearch 2.x 运行配置和双版本映射，PR20 |
+| releases / publication / evidence | 每代绑定一个向量后端。发布证明与目标集合一致，查询先授权并固定代际，最终结果批量复核。失败保留旧指针 | 固定目标位含义、向量始终写入 OpenSearch 的假设，PR21 |
+
+## 4. 六类状态机
 
 ### 4.1 六类正交状态机与进度/质量分离
 
@@ -205,6 +219,8 @@ stateDiagram-v2
 
 - 方案：`DRAFT -> PUBLISHED -> DEPRECATED`（`PUBLISHED` 不可变；`DEPRECATED` 为终态）。
 - 库绑定 `KbBinding`：独立维护 `active_release_code`、`active_generation` 与单调递增 `revision`，仅允许 CAS 指向 `PUBLISHED` 方案；兼容改排仅切 `release_code`，切块/向量/分析器重建须走新 `generation` 回填追平后单事务 CAS 切换。
+
+PR21 起，已发布方案固定向量提供方、模型版本、维度、距离、归一化、索引参数和物理目标标识。每份构建清单保存目标集合及逐目标验证结果。OpenSearch 一体化按一个物理目标验证词法和向量两类能力。独立部署须同时验证词法、向量目标的版本、块 ID、数量、内容或向量契约和查询可见性。缺项、未知目标、只获得写入回执或证明属于其他构建时拒绝 VERIFIED。发布事务复核当前目标与证明，异步清理只处理事件冻结的旧目标。
 
 #### 5. 发件箱目标投递状态机（`outbox_target`，归属 `publication`）
 

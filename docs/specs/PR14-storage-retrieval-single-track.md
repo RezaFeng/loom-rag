@@ -4,6 +4,8 @@
 
 设计依据：[总体架构](../ARCHITECTURE.md) §3/§5/§6、[领域契约](../DOMAIN_CONTRACTS.md) §2/§3、[工程规范](../../BACKEND_GUIDELINES.md) §1.3。本次变更基于“生产环境必有 OpenSearch 与真实 Embedding 模型”的强架构前提，遵循干净切口原则，彻底消除存储三写、检索引擎双轨、全库 `allowed_build_uids` 预拉取及伪向量污染。
 
+PR14 的生产基线为 OpenSearch。后续 [PR21](PR21-vector-targets.md) 允许按代际明确选择一个向量目标，保留 OpenSearch 全文入口、真实向量、有限候选 PG 复核及本规格全部退役约束。
+
 ## 问题与方案
 
 1. **关系库写放大与存储职责越界**：当前每次发布除了写入 RustFS DocPack（已含 `chunks.json`）与 OpenSearch `_source`，还在 PostgreSQL `kb_doc_chunks` 全量落盘 `content_text`、`raw_text` 与手搓稀疏词频 `token_vector_json`，且 `kb_doc_trees.tree_json` 携带完整段落 `text` 与 `table_rows`。亿级切片规模下将导致 PG WAL、TOAST 与 VACUUM 膨胀失控。
