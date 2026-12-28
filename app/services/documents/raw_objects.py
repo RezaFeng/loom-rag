@@ -50,8 +50,11 @@ async def register_raw_write(db: AsyncSession, content_key: str, *, lease_second
             if row is None:
                 raise RuntimeError("原件协调记录不存在")
             now = default_clock()
-            if row.reclaim_key is None and (row.writer_until is None or row.writer_until <= now):
+            reclaim_active = row.reclaim_key is not None or (row.reclaim_until is not None and row.reclaim_until > now)
+            if not reclaim_active and (row.writer_until is None or row.writer_until <= now):
                 token = generate_uuid7()
+                row.reclaim_token = None
+                row.reclaim_until = None
                 row.writer_token = token
                 row.writer_until = now + timedelta(seconds=max(1, lease_seconds))
                 # 即使 API 在 PUT 后立刻退出，回收器也能找到该对象。
@@ -72,12 +75,17 @@ async def commit_raw_reference_in_tx(db: AsyncSession, write: RawWrite) -> None:
     row.reclaim_after = None
 
 
-async def abandon_raw_write(db: AsyncSession, write: RawWrite, *, grace_seconds: int) -> None:
+async def abandon_raw_write(db: AsyncSession, write: RawWrite, *, grace_seconds: int, storage_settled: bool) -> None:
     """失败时只登记回收意图，保留疑似仍在存储端执行的写入保护期。"""
     async with db.begin():
         row = await _lock_object(db, write.content_key)
         if row is not None and row.writer_token == write.token and row.writer_until is not None:
-            row.reclaim_after = max(row.writer_until, default_clock() + timedelta(seconds=max(0, grace_seconds)))
+            row.reclaim_after = default_clock() + timedelta(seconds=max(0, grace_seconds))
+            if storage_settled:
+                row.writer_token = None
+                row.writer_until = None
+            else:
+                row.reclaim_after = max(row.writer_until, row.reclaim_after)
 
 
 async def _is_referenced(db: AsyncSession, object_key: str) -> bool:
@@ -123,11 +131,34 @@ async def _claim_reclaim(
         if dry_run:
             return key, ""
         token = generate_uuid7()
-        row.reclaim_key = key
         row.reclaim_token = token
         row.reclaim_until = now + timedelta(seconds=max(1, lease_seconds))
         row.reclaim_after = row.reclaim_until
         return key, token
+
+
+async def _authorize_delete(db: AsyncSession, content_key: str, *, key: str, token: str) -> bool:
+    """登记即将发出的 DELETE，阻止旧探查者与新写入竞争。"""
+    async with db.begin():
+        row = await _lock_object(db, content_key)
+        if row is None or row.reclaim_token != token or row.reclaim_until is None or row.reclaim_until <= default_clock():
+            return False
+        row.reclaim_key = key
+        return True
+
+
+async def _defer_reclaim(db: AsyncSession, content_key: str, *, token: str, delay: timedelta) -> None:
+    """保留复查计划。只有可能已发出 DELETE 的物理键继续阻塞写入。"""
+    async with db.begin():
+        row = await _lock_object(db, content_key)
+        if row is None or row.reclaim_token != token:
+            return
+        row.reclaim_after = default_clock() + max(delay, timedelta(seconds=1))
+        if row.reclaim_key is None:
+            row.reclaim_token = None
+            row.reclaim_until = None
+        else:
+            row.reclaim_until = row.reclaim_after
 
 
 async def reclaim_raw_object(
@@ -157,12 +188,16 @@ async def reclaim_raw_object(
         else:
             modified = metadata.get("LastModified")
             if cutoff is not None and (not isinstance(modified, datetime) or modified.astimezone(UTC) > cutoff):
-                # HEAD 比列表更新。等待宽限期后再核对，期间保持物理键围栏。
+                delay = modified.astimezone(UTC) - cutoff if isinstance(modified, datetime) else timedelta(seconds=lease_seconds)
+                await _defer_reclaim(db, content_key, token=token, delay=delay)
+                return key, False
+            if not await _authorize_delete(db, content_key, key=key, token=token):
                 return key, False
             await storage.delete_object(storage.bucket_raw, key)
             absent = not await storage.exists(storage.bucket_raw, key)
     except Exception as exc:  # noqa: BLE001
         logger.warning("原件回收结果待核验: key={}, error={}", key, exc)
+        await _defer_reclaim(db, content_key, token=token, delay=timedelta(seconds=lease_seconds))
         return key, False
 
     if absent:

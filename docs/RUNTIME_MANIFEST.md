@@ -43,7 +43,7 @@
 - **Celery 显式三队列与远端注册核验**：
   - `p1_fasttrack`：`loom_rag.ingest.run_document`、`loom_rag.runtime.queue_probe`
   - `p2_bulk`：`loom_rag.ingest.run_document`、`loom_rag.runtime.queue_probe`
-  - `maintenance`：`loom_rag.runtime.queue_probe`、`loom_rag.reconcile_stale_documents`、`loom_rag.dispatch_outbox_batch`、`loom_rag.reconcile_orphan_objects`
+  - `maintenance`：`loom_rag.runtime.queue_probe`、`loom_rag.dispatch_outbox_batch`、`loom_rag.reconcile_orphan_objects`
 
 ---
 

@@ -708,14 +708,17 @@ async def submit_document(
 
     write = await register_raw_write(db, RustFSClient.build_raw_key(doc_sha256), lease_seconds=cfg.KB_RAW_OBJECT_LEASE_GRACE_SECONDS)
     raw_object_key = write.object_key
+    storage_settled = True
     try:
         if not await storage.exists(storage.bucket_raw, raw_object_key):
+            storage_settled = False
             if raw_file_path is not None:
                 await storage.put_file(storage.bucket_raw, raw_object_key, raw_file_path, content_type=mime_type)
             else:
                 if resolved_raw_bytes is None:
                     raise RuntimeError("resolved_raw_bytes 不能为空")
                 await storage.put_object(storage.bucket_raw, raw_object_key, resolved_raw_bytes, content_type=mime_type)
+            storage_settled = True
 
         if binding_release_code is None or binding_generation is None:
             ensured_binding, _release = await ensure_default_binding(db, tenant_id, kb_id)
@@ -762,7 +765,7 @@ async def submit_document(
     except BaseException:
         await db.rollback()
         try:
-            await abandon_raw_write(db, write, grace_seconds=cfg.KB_RAW_OBJECT_LEASE_GRACE_SECONDS)
+            await abandon_raw_write(db, write, grace_seconds=cfg.KB_RAW_OBJECT_LEASE_GRACE_SECONDS, storage_settled=storage_settled)
         except Exception:  # noqa: BLE001
             logger.exception("原件回收意图登记失败，等待已登记写入到期: key={}", raw_object_key)
         raise

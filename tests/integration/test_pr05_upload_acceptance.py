@@ -652,8 +652,6 @@ def test_pr05_ac08_raw_object_rollback_with_concurrent_write_lease_protection(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """受理失败依旧保留原件，恢复后跨租户引用阻止清理。"""
-    from datetime import timedelta
-
     from app.services import document_service
     from app.services.documents import raw_objects
 
@@ -679,17 +677,67 @@ def test_pr05_ac08_raw_object_rollback_with_concurrent_write_lease_protection(
             )
 
     async def check() -> None:
-        later = raw_objects.default_clock()
-        monkeypatch.setattr(raw_objects, "default_clock", lambda: later)
         with monkeypatch.context() as fault:
             fault.setattr(document_service, "accept_submission", fail_accept)
             with pytest.raises(RuntimeError, match="simulated acceptance failure"):
                 await submit("tenant-pr05-failed")
         assert await storage.get_object(storage.bucket_raw, key) == body
-        later += timedelta(seconds=settings.KB_RAW_OBJECT_LEASE_GRACE_SECONDS + 1)
-        assert (await submit("tenant-pr05-winner"))["http_status"] == 202
+        winner = await asyncio.wait_for(submit("tenant-pr05-winner"), timeout=5)
+        assert winner["http_status"] == 202
         async with db_session.AsyncSessionLocal() as db:
             assert await raw_objects.reclaim_raw_object(db, storage, key, observed_key=key) is None
         assert await storage.get_object(storage.bucket_raw, key) == body
+
+    asyncio.run(check())
+
+
+def test_pr17_ac01_fresh_object_releases_probe_and_late_delete_stays_fenced(
+    pr05_pg_and_rustfs: tuple[BaseConfig, RustFSClient, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """HEAD freshness releases a probe, while uncertain deletion prevents physical key reuse."""
+    from datetime import UTC, datetime, timedelta
+
+    from app.services.documents import raw_objects
+
+    _, storage, _ = pr05_pg_and_rustfs
+    body = f"# Raw recovery {time.time_ns()}".encode()
+    key = RustFSClient.build_raw_key(hashlib.sha256(body).hexdigest())
+    delete = storage.delete_object
+
+    async def recover() -> tuple[str, bool] | None:
+        async with db_session.AsyncSessionLocal() as db:
+            return await raw_objects.reclaim_raw_object(db, storage, key, observed_key=key, lease_seconds=1)
+
+    async def check() -> None:
+        now = raw_objects.default_clock()
+        monkeypatch.setattr(raw_objects, "default_clock", lambda: now)
+        await storage.put_object(storage.bucket_raw, key, body)
+        async with db_session.AsyncSessionLocal() as db:
+            result = await raw_objects.reclaim_raw_object(db, storage, key, observed_key=key, cutoff=datetime.now(UTC) - timedelta(hours=1))
+            assert result == (key, False)
+            write = await asyncio.wait_for(raw_objects.register_raw_write(db, key, lease_seconds=5), timeout=5)
+            assert write.object_key == key
+            await raw_objects.abandon_raw_write(db, write, grace_seconds=0, storage_settled=True)
+
+        async def lost_reply(bucket: str, object_key: str) -> bool:
+            await delete(bucket, object_key)
+            raise TimeoutError("DELETE completed before transport timeout")
+
+        with monkeypatch.context() as fault:
+            fault.setattr(storage, "delete_object", lost_reply)
+            assert await recover() == (key, False)
+        assert not await storage.exists(storage.bucket_raw, key)
+        async with db_session.AsyncSessionLocal() as db:
+            waiting = asyncio.create_task(raw_objects.register_raw_write(db, key, lease_seconds=5))
+            await asyncio.sleep(0.2)
+            assert not waiting.done()
+            now += timedelta(seconds=2)
+            assert await recover() == (key, True)
+            replacement = await asyncio.wait_for(waiting, timeout=5)
+        assert replacement.object_key != key
+        await storage.put_object(storage.bucket_raw, replacement.object_key, body)
+        await delete(storage.bucket_raw, key)
+        assert await storage.get_object(storage.bucket_raw, replacement.object_key) == body
 
     asyncio.run(check())

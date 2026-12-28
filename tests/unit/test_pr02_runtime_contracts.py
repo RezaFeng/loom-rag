@@ -45,7 +45,6 @@ from app.tasks import ingest_tasks
 from app.tasks.celery_app import (
     BEAT_TASK_DISPATCH_OUTBOX_BATCH,
     BEAT_TASK_RECONCILE_ORPHAN_OBJECTS,
-    BEAT_TASK_RECONCILE_STALE_DOCUMENTS,
     EXPECTED_QUEUE_REQUIRED_TASKS,
     EXPECTED_REGISTERED_TASKS,
     EXPECTED_TASK_QUEUES,
@@ -122,7 +121,7 @@ class _FailingEngineProxy:
 
 
 def test_pr02_ac02_celery_topology_queues_routes_and_zero_deprecation() -> None:
-    """PR02-AC02: 验证三队列声明、5 项任务注册、显式路由/Beat 指向、零弃用告警及拓扑校验错误定位。"""
+    """PR02-AC02: 验证三队列声明、4 项任务注册、显式路由/Beat 指向、零弃用告警及拓扑校验错误定位。"""
     assert QUEUE_P1_FASTTRACK == "p1_fasttrack"
     assert QUEUE_P2_BULK == "p2_bulk"
     assert QUEUE_MAINTENANCE == "maintenance"
@@ -132,20 +131,23 @@ def test_pr02_ac02_celery_topology_queues_routes_and_zero_deprecation() -> None:
         "maintenance",
     )
 
-    expected_five = frozenset(
+    expected_tasks = frozenset(
         {
             TASK_INGEST_DOCUMENT,
             TASK_QUEUE_PROBE,
-            BEAT_TASK_RECONCILE_STALE_DOCUMENTS,
             BEAT_TASK_DISPATCH_OUTBOX_BATCH,
             BEAT_TASK_RECONCILE_ORPHAN_OBJECTS,
         },
     )
-    assert expected_five == EXPECTED_REGISTERED_TASKS
+    assert expected_tasks == EXPECTED_REGISTERED_TASKS
     for task_name in EXPECTED_REGISTERED_TASKS:
         assert task_name in celery_app.tasks, f"Celery 任务未注册: {task_name}"
 
     configured_routes = dict(celery_app.conf.task_routes or {})
+    retired_task = "loom_rag.reconcile_stale_documents"
+    assert retired_task not in celery_app.tasks
+    assert retired_task not in configured_routes
+    assert all(entry["task"] != retired_task for entry in celery_app.conf.beat_schedule.values())
     declared_queue_names = {queue.name for queue in (celery_app.conf.task_queues or ())}
     assert set(EXPECTED_TASK_QUEUES).issubset(declared_queue_names)
 
