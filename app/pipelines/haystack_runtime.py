@@ -34,7 +34,6 @@ from app.pipelines.contracts import (
     QueryPlan,
     RecallHit,
     UnifiedDOM,
-    UnitStream,
 )
 from app.pipelines.registry import global_operator_registry
 
@@ -145,7 +144,7 @@ def haystack_document_to_chunk_record(doc: Document) -> ChunkRecord:
 
 def summarize_stage_output(output: Any) -> dict[str, Any]:
     """提取节点输出摘要用于阶段追踪诊断。"""
-    if isinstance(output, UnitStream):
+    if isinstance(output, UnifiedDOM):
         summary: dict[str, Any] = {
             "schema_version": output.schema_version,
             "input_family": output.input_family,
@@ -153,20 +152,15 @@ def summarize_stage_output(output: Any) -> dict[str, Any]:
             "page_count": len(output.pages),
             "probed": output.probed,
             "vision_resolved": output.vision_resolved,
-            "warning_count": len(output.warnings),
-        }
-        if output.metrics:
-            summary["metrics"] = dict(output.metrics)
-        return summary
-    if isinstance(output, UnifiedDOM):
-        return {
-            "schema_version": "dom_ref/v1",
             "root_node_count": len(output.root_nodes),
             "page_probe_count": len(output.page_probes),
             "relation_count": len(output.relations),
             "warning_count": len(output.warnings),
             "total_tokens": output.total_tokens,
         }
+        if output.metrics:
+            summary["metrics"] = dict(output.metrics)
+        return summary
     if isinstance(output, IndexBundle):
         return {
             "schema_version": output.schema_version,

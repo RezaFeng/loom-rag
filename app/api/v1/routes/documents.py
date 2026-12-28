@@ -75,6 +75,7 @@ SUPPORTED_UPLOAD_FORMATS: tuple[str, ...] = (
     "xlsx",
     "xls",
     "xlsb",
+    "ods",
     "csv",
     "md",
     "txt",

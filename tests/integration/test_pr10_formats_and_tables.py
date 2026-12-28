@@ -18,11 +18,8 @@ from pathlib import Path
 from typing import Any
 
 import asyncpg
-import docx
 import httpx
-import openpyxl
 import pikepdf
-import pptx
 import pytest
 from PIL import Image
 from sqlalchemy import func, select
@@ -167,35 +164,26 @@ def _make_pdf_bytes(page_texts: list[str | None], *, encrypt_password: str | Non
 
 
 def _make_docx_bytes() -> bytes:
-    doc = docx.Document()
-    doc.add_heading("1 核心系统保护运行规程", level=1)
-    doc.add_paragraph("核心装置差动保护动作时间不得超过 25ms。")
-    buf = io.BytesIO()
-    doc.save(buf)
-    return buf.getvalue()
+    from tests.fixtures.office_builders import build_minimal_docx
+
+    return build_minimal_docx(
+        "核心装置差动保护动作时间不得超过 25ms。",
+        heading_text="1 核心系统保护运行规程",
+    )
 
 
 def _make_xlsx_bytes() -> bytes:
-    wb = openpyxl.Workbook()
-    ws = wb.active
-    assert ws is not None
-    ws.title = "设备清单"
-    ws.append(["设备编号", "电压等级", "延迟"])
-    for idx in range(20):
-        ws.append([f"XL-{idx:02d}", f"{110 + (idx % 2) * 110}kV", f"{10.5 + idx}ms"])
-    buf = io.BytesIO()
-    wb.save(buf)
-    return buf.getvalue()
+    from tests.fixtures.office_builders import build_xlsx_bytes
+
+    rows: list[list[object]] = [["设备编号", "电压等级", "延迟"]]
+    rows.extend([f"XL-{idx:02d}", f"{110 + (idx % 2) * 110}kV", f"{10.5 + idx}ms"] for idx in range(20))
+    return build_xlsx_bytes(rows, sheet_name="设备清单")
 
 
 def _make_pptx_bytes() -> bytes:
-    prs = pptx.Presentation()
-    s1 = prs.slides.add_slide(prs.slide_layouts[1])
-    s1.shapes.title.text = "PR10 幻灯片验收"
-    s1.placeholders[1].text = "核心设备缺陷闭环率 100%。"
-    buf = io.BytesIO()
-    prs.save(buf)
-    return buf.getvalue()
+    from tests.fixtures.office_builders import build_pptx_bytes
+
+    return build_pptx_bytes([("PR10 幻灯片验收", ["核心设备缺陷闭环率 100%。"])])
 
 
 def _make_ofd_bytes() -> bytes:

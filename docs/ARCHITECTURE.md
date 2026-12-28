@@ -65,17 +65,17 @@ flowchart TD
 
 ### 3.1 统一文档结构
 
-将 DoclingDocument 和其他格式输出适配为版本化 DOM。节点包含 ID、父节点、类型、内容、层级、出处数组与资源引用。保留正文、页眉页脚、背景、隐藏内容和备注五层，默认检索正文。标题、段落、图像、表格和缺页占位均可追溯到原文。页框归一到 0–1000，精度区分元素、区域和页级。保留表格合并范围、标题与脚注。Haystack Document 承载切块文本与来源引用。
+原生解码器、PDF/Office 转换与视觉算子统一输出版本化 2D `UnifiedDOM`，节点 `DOMNode` 直接携带内容、层级、出处、合并单元格 `TableGrid`、双层坐标/多边形、资源引用与排版特征。保留正文、页眉页脚、背景、隐藏内容和备注五层，默认检索正文。标题、段落、图像、表格和缺页占位均可追溯到原文。页框归一到 0–1000，精度区分元素、区域和页级。保留表格合并范围、标题与脚注。Haystack Document 承载切块文本与来源引用。
 
 ### 3.2 格式解码
 
 1. 检查文件签名、加密、ZIP 路径穿越和解压预算。
-2. 优先验证 Docling 处理 PDF、DOCX、PPTX。工作表使用 openpyxl 或 Calamine，旧版 Office 走兼容解析器或隔离转换。HTML、Markdown、CSV 按格式选择解析组件。
+2. 现代与旧版微软 Office（`.doc`/`.docx`/`.xls`/`.xlsx`/`.ppt`/`.pptx`）统一经 `office-oxide` 的 `from_bytes().to_ir()` 解码；`.xlsb`/`.ods` 由 `python-calamine` 解码。数字 PDF 由 `pypdfium2` 唯一取字与渲染，结合 `pdfplumber.find_tables()` 恢复矢量线框合并表并回填单元格文本；`pikepdf` 负责隐形层、加密与容器结构。HTML、Markdown、CSV、OFD 按格式选择轻量解析组件。
 3. OFD 专用适配器提取版面、图像和签章元数据，扫描页送内网视觉服务。
 
 4. **PDF 与图片零分支统一分页流**：
    - 图片（含多页 TIFF）在解码层伪装为“0 可见字符 + 全页位图”的逻辑 PDF 页，零 `if is_image` 分支复用全部视觉与结构 Pass；
-   - 通过同镜像 `pdfium-cli` + `qpdf` 受控短进程执行逐页文本提取、按页光栅化与 `SliceSubPDF` 子 PDF 切片。
+   - 通过进程内 `pypdfium2` 与 `pikepdf` 执行逐页文本提取、按页光栅化与 `SliceSubPDF` 子 PDF 切片，避免外部短进程开销。
 
 ### 3.3 三级微观自动探针（纯 CPU 1–15ms/页，削减 85%–95% 无效外部 OCR）
 

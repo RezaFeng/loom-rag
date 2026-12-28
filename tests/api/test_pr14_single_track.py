@@ -172,7 +172,7 @@ def test_pr14_ac02_single_track_slim_tree_zero_sidecar_mcp_and_fail_closed(isola
         assert amend_resp.status_code == 200, amend_resp.text
         amend_doc_uid = amend_resp.json()["data"]["doc_uid"]
 
-        # 2. 检查 PG kb_doc_trees.tree_json：严格不含段落正文 text 与 table_rows，仅保留骨架与 chunk 偏移
+        # 2. 检查 PG kb_doc_trees.tree_json：严格不含段落正文 text 与 table_grid，仅保留骨架与 chunk 偏移
         async def _inspect_tree_and_storage() -> tuple[dict[str, Any], list[str]]:
             async with db_session.AsyncSessionLocal() as db:
                 tree = (
@@ -199,7 +199,7 @@ def test_pr14_ac02_single_track_slim_tree_zero_sidecar_mcp_and_fail_closed(isola
         assert nodes, "tree_json 应包含目录骨架节点"
         for node in nodes:
             assert "text" not in node, f"slim tree_json 不得保留正文 text: {node}"
-            assert "table_rows" not in node, f"slim tree_json 不得保留 table_rows: {node}"
+            assert "table_grid" not in node, f"slim tree_json 不得保留 table_grid: {node}"
         assert any(isinstance(node.get("chunk_start"), int) and isinstance(node.get("chunk_end"), int) for node in nodes)
 
         # RustFS 全桶零 .f32.bin 向量旁路文件
@@ -213,7 +213,7 @@ def test_pr14_ac02_single_track_slim_tree_zero_sidecar_mcp_and_fail_closed(isola
 
         dom_archive = client.get(f"/v1/documents/{base_doc_uid}/docpack?entry=dom.json", headers=hdrs).json()["data"]["content"]
         archive_nodes = _walk_nodes(dom_archive["root_nodes"])
-        assert any(n["kind"] == "table" and n.get("table_rows") for n in archive_nodes)
+        assert any(n["kind"] == "table" and n.get("table_grid") for n in archive_nodes)
 
         # 4. 在线检索修订单置顶
         ret_resp = client.post(

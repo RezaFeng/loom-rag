@@ -16,6 +16,7 @@ ingest_routes:
   application/vnd.openxmlformats-officedocument.spreadsheetml.sheet: spreadsheet-table@1
   application/vnd.ms-excel.sheet.binary.macroenabled.12: spreadsheet-table@1
   application/vnd.ms-excel: spreadsheet-table@1
+  application/vnd.oasis.opendocument.spreadsheet: spreadsheet-table@1
   text/csv: spreadsheet-table@1
   text/html: structured-text@1
   text/markdown: structured-text@1

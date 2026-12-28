@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from app.core.enums import BBoxPrecision, ContentLayer, DocRelationType
+from app.utils.html_table import TableGrid
 
 
 @dataclass(frozen=True)
@@ -40,35 +41,6 @@ class PageProbeReport:
 
 
 @dataclass
-class UnitPage:
-    """跨解析算子传递的单页规范化单元载荷。"""
-
-    page_no: int
-    raw_text: str = ""
-    blocks: list[Any] = field(default_factory=list)
-    invisible_blocks: list[Any] = field(default_factory=list)
-    notes_blocks: list[Any] = field(default_factory=list)
-    furniture_blocks: list[Any] = field(default_factory=list)
-    is_scan_page: bool = False
-    has_red_seal: bool = False
-    skew_angle: float = 0.0
-    needs_deskew: bool = False
-    visible_char_count: int = 0
-    image_bytes: bytes | None = None
-    image_mime_type: str = "image/png"
-    probe: PageProbeReport | None = None
-    vision_text: str | None = None
-    vision_tables: list[list[list[str]]] = field(default_factory=list)
-    vision_blocks: list[dict[str, Any]] = field(default_factory=list)
-    vision_precision: BBoxPrecision | None = None
-    vision_provider: str | None = None
-    vision_confidence: float | None = None
-    vision_degraded: bool = False
-    vision_cached: bool = False
-    vision_skipped: bool = False
-
-
-@dataclass
 class MediaAsset:
     """文档内嵌图片/图表/公式的去重资产记录（按 SHA-256 哈希去重，供元素级视觉与 DocPack 落盘共用）。"""
 
@@ -84,27 +56,6 @@ class MediaAsset:
     native_chart_rows: list[list[str]] | None = None
     math_latex: str = ""
     is_vector_metafile: bool = False
-
-
-@dataclass
-class UnitStream:
-    """解码、探针与视觉解析阶段之间传递的统一页流契约。"""
-
-    source: SourceRef
-    input_family: str
-    doc_format: str
-    pages: list[UnitPage] = field(default_factory=list)
-    schema_version: str = "unit_stream/v1"
-    media_count: int = 0
-    has_signatures: bool = False
-    is_encrypted: bool = False
-    probed: bool = False
-    vision_resolved: bool = False
-    window_plans: list[dict[str, Any]] = field(default_factory=list)
-    warnings: list[dict[str, Any]] = field(default_factory=list)
-    metrics: dict[str, Any] = field(default_factory=dict)
-    assets: dict[str, MediaAsset] = field(default_factory=dict)
-    outline: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -124,14 +75,13 @@ class DOMNode:
     group_bbox: list[int] | None = None
     polygon: list[list[int]] | None = None
     precision: BBoxPrecision = BBoxPrecision.EXACT_ELEMENT
-    table_rows: list[list[str]] | None = None
+    table_grid: TableGrid | None = None
     kv_header: dict[str, str] | None = None
     asset_ref: str | None = None
     style_name: str = ""
     font_size_pt: float | None = None
     is_bold: bool = False
     meta: dict[str, Any] = field(default_factory=dict)
-    table_span_meta: dict[str, Any] | None = None
     children: list[DOMNode] = field(default_factory=list)
 
     def to_tree_dict(self) -> dict[str, Any]:
@@ -147,7 +97,7 @@ class DOMNode:
             "page_no": self.page_no,
             "bbox": list(self.body_bbox if self.body_bbox is not None else self.bbox),
             "precision": str(self.precision),
-            "table_rows": self.table_rows,
+            "table_grid": self.table_grid.to_dict() if self.table_grid is not None else None,
             "kv_header": dict(self.kv_header) if self.kv_header is not None else None,
             "children": [child.to_tree_dict() for child in self.children],
         }
@@ -167,8 +117,6 @@ class DOMNode:
             payload["is_bold"] = True
         if self.meta:
             payload["meta"] = dict(self.meta)
-        if self.table_span_meta is not None:
-            payload["table_span_meta"] = dict(self.table_span_meta)
         return payload
 
     def to_slim_outline_dict(
@@ -211,8 +159,38 @@ class ExtractedRelation:
 
 
 @dataclass
+class DocumentPage:
+    """原始文档单页元数据（页面内容节点统一存放于 ``UnifiedDOM.root_nodes`` 中）。"""
+
+    page_no: int
+    raw_text: str = ""
+    is_scan_page: bool = False
+    has_red_seal: bool = False
+    skew_angle: float = 0.0
+    needs_deskew: bool = False
+    visible_char_count: int = 0
+    image_bytes: bytes | None = None
+    image_mime_type: str = "image/png"
+    probe: PageProbeReport | None = None
+    vision_text: str | None = None
+    vision_tables: list[list[list[str]]] = field(default_factory=list)
+    vision_nodes: list[DOMNode] = field(default_factory=list)
+    vision_precision: BBoxPrecision | None = None
+    vision_provider: str | None = None
+    vision_confidence: float | None = None
+    vision_degraded: bool = False
+    vision_cached: bool = False
+    vision_skipped: bool = False
+    width: int = 0
+    height: int = 0
+    vector_path_count: int = 0
+    vector_oom_guard_triggered: bool = False
+    meta: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
 class UnifiedDOM:
-    """解析归并后的统一文档结构对象。"""
+    """统一文档 IR 与解析归并后的统一文档结构对象（原始解码阶段为扁平 2D 节点 + 页元数据，归并后为树）。"""
 
     doc_title: str
     std_series_key: str | None
@@ -225,6 +203,32 @@ class UnifiedDOM:
     warnings: list[dict[str, Any]] = field(default_factory=list)
     outline: list[dict[str, Any]] = field(default_factory=list)
     total_tokens: int = 0
+    schema_version: str = "document_ir/v1"
+    source: SourceRef | None = None
+    input_family: str = ""
+    doc_format: str = ""
+    pages: list[DocumentPage] = field(default_factory=list)
+    media_count: int = 0
+    has_signatures: bool = False
+    is_encrypted: bool = False
+    probed: bool = False
+    vision_resolved: bool = False
+    window_plans: list[dict[str, Any]] = field(default_factory=list)
+    metrics: dict[str, Any] = field(default_factory=dict)
+    assets: dict[str, MediaAsset] = field(default_factory=dict)
+    decoder_tool: str = ""
+    decoder_version: str = ""
+    signature_metadata: list[dict[str, Any]] = field(default_factory=list)
+
+    @property
+    def full_text(self) -> str:
+        """派生全文纯文本视图（按页序拼接各页 ``raw_text``）。"""
+        return "\n".join(page.raw_text for page in self.pages if page.raw_text)
+
+    @property
+    def page_count(self) -> int:
+        """派生总页数。"""
+        return len(self.pages)
 
 
 @dataclass(frozen=True)

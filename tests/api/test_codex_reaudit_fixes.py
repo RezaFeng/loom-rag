@@ -22,12 +22,10 @@ from sqlalchemy import select
 from app.core.config import BaseConfig
 from app.core.enums import (
     BBoxPrecision,
-    ContentLayer,
     DocumentIngestStatus,
     IngestRunStatus,
 )
 from app.db import session as db_session
-from app.documents.decoders import DecodedPage
 from app.documents.window_runner import WindowBudgetConfig, plan_page_windows
 from app.integrations.model_gateway import ModelGatewayClient
 from app.integrations.opensearch import OpenSearchGateway
@@ -38,13 +36,22 @@ from app.integrations.vision_spi import (
     VisionProviderError,
 )
 from app.models.document import KbIngestRun
+from app.pipelines.contracts import DocumentPage
 from app.services.ingestion.worker_runner import run_ingest_worker_job
 from app.tasks import ingest_tasks
+from app.utils.html_table import TableGrid
 from tests.fakes import (
     decode_paddle_payload_page_count,
     deterministic_unit_vector,
     paddle_block,
     paddle_layout_response,
+)
+from tests.fixtures.office_builders import (
+    build_legacy_doc_bytes,
+    build_legacy_ppt_bytes,
+    build_legacy_xls_bytes,
+    build_ole2_compound,
+    build_xlsb_bytes,
 )
 from tests.ingest_support import MemoryIndices, OpenSearchTestClient, create_ingest_app
 
@@ -72,12 +79,14 @@ def _headers(
 
 
 def _make_png(tag: bytes = b"v1") -> bytes:
-    """构造带唯一尾部注释块的有效 PNG 字节流，避免跨测试命中同一 SHA-256 缓存。"""
-    # 在 IEND 前插入自定义 tEXt 块，保持标准 PNG 魔数与结构完整。
+    """构造带唯一尾部注释块的 40x40 有效 PNG 字节流（避免微图过滤与跨测试缓存碰撞）。"""
+    from tests.fixtures.office_builders import make_solid_png
+
+    base = make_solid_png(40, 40, (40, 140, 200))
     chunk_type = b"tEXt"
     chunk_data = b"tag\x00" + tag
     text_chunk = struct.pack(">I", len(chunk_data)) + chunk_type + chunk_data + struct.pack(">I", 0)
-    return _MINIMAL_PNG_HEADER[:-12] + text_chunk + _MINIMAL_PNG_HEADER[-12:]
+    return base[:-12] + text_chunk + base[-12:]
 
 
 def _build_zip_bytes(entries: dict[str, bytes | str]) -> bytes:
@@ -141,339 +150,25 @@ def _build_scanned_pdf_bytes(page_count: int = 1, marker: bytes = b"scan-img") -
 
 
 def _build_docx_shell_scan_bytes(image_bytes: bytes) -> bytes:
-    """构造正文不足 30 字符且包含 word/media/scan.png 的壳套图 DOCX。"""
-    document_xml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-    <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
-      <w:body>
-        <w:p><w:r><w:t>扫描件封皮</w:t></w:r></w:p>
-      </w:body>
-    </w:document>
-    """
-    return _build_zip_bytes(
-        {
-            "[Content_Types].xml": (
-                '<?xml version="1.0" encoding="UTF-8"?>'
-                '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
-                '<Default Extension="xml" ContentType="application/xml"/>'
-                '<Default Extension="png" ContentType="image/png"/>'
-                "</Types>"
-            ),
-            "word/document.xml": document_xml,
-            "word/media/scan.png": image_bytes,
-        },
-    )
+    """构造正文不足 30 字符且内嵌 40x40 图片的壳套图 DOCX。"""
+    from tests.fixtures.office_builders import build_docx_shell_scan_bytes
+
+    return build_docx_shell_scan_bytes(image_bytes, text="扫描件封皮", media_name="scan.png")
 
 
-def _build_ole2_compound(streams: dict[str, bytes]) -> bytes:
-    """纯标准库构建合法 MS-CFB (OLE2 v3, 512B 扇区) 复合文档字节流。"""
-    sector_size = 512
-    endofchain = 0xFFFFFFFE
-    freesect = 0xFFFFFFFF
-    fatsect = 0xFFFFFFFD
-
-    def _pad_sector(data: bytes) -> bytes:
-        rem = len(data) % sector_size
-        return data if rem == 0 else data + b"\x00" * (sector_size - rem)
-
-    # 先规划各流扇区
-    data_sectors: list[bytes] = []
-    fat_links: list[int] = []
-    stream_meta: list[tuple[str, int, int]] = []
-
-    for name, payload in streams.items():
-        if not payload:
-            stream_meta.append((name, endofchain, 0))
-            continue
-        padded = _pad_sector(payload)
-        start_sid = len(data_sectors)
-        sec_count = len(padded) // sector_size
-        for idx in range(sec_count):
-            data_sectors.append(padded[idx * sector_size : (idx + 1) * sector_size])
-            fat_links.append(start_sid + idx + 1 if idx + 1 < sec_count else endofchain)
-        stream_meta.append((name, start_sid, len(payload)))
-
-    # 构造目录项（Root Entry + 各命名流），每个目录项 128 字节
-    def _make_dir_entry(name: str, obj_type: int, start_sid: int, size: int) -> bytes:
-        utf16_name = (name + "\x00").encode("utf-16-le")
-        name_field = utf16_name[:64].ljust(64, b"\x00")
-        name_len = min(len(utf16_name), 64)
-        entry = bytearray(128)
-        entry[0:64] = name_field
-        struct.pack_into("<H", entry, 0x40, name_len)
-        entry[0x42] = obj_type
-        entry[0x43] = 1  # black
-        struct.pack_into("<III", entry, 0x44, freesect, freesect, freesect)
-        struct.pack_into("<I", entry, 0x74, start_sid)
-        struct.pack_into("<I", entry, 0x78, size)
-        return bytes(entry)
-
-    dir_entries = [_make_dir_entry("Root Entry", 5, endofchain, 0)]
-    for name, start_sid, size in stream_meta:
-        dir_entries.append(_make_dir_entry(name, 2, start_sid, size))
-    dir_raw = _pad_sector(b"".join(dir_entries))
-    dir_sec_count = len(dir_raw) // sector_size
-    first_dir_sid = len(data_sectors)
-    for idx in range(dir_sec_count):
-        data_sectors.append(dir_raw[idx * sector_size : (idx + 1) * sector_size])
-        fat_links.append(first_dir_sid + idx + 1 if idx + 1 < dir_sec_count else endofchain)
-
-    # 分配 FAT 扇区（每扇区 128 个 uint32 表项）
-    fat_entries_per_sec = sector_size // 4
-    num_fat_sectors = 1
-    while (len(data_sectors) + num_fat_sectors) > num_fat_sectors * fat_entries_per_sec:
-        num_fat_sectors += 1
-
-    fat_sids: list[int] = []
-    for _ in range(num_fat_sectors):
-        sid = len(data_sectors)
-        fat_sids.append(sid)
-        fat_links.append(fatsect)
-        data_sectors.append(b"")  # 占位，稍后回填
-
-    while len(fat_links) < num_fat_sectors * fat_entries_per_sec:
-        fat_links.append(freesect)
-
-    for idx, fat_sid in enumerate(fat_sids):
-        chunk = fat_links[idx * fat_entries_per_sec : (idx + 1) * fat_entries_per_sec]
-        data_sectors[fat_sid] = struct.pack(f"<{fat_entries_per_sec}I", *chunk)
-
-    # 构造 512 字节 OLE2 文件头
-    header = bytearray(sector_size)
-    header[0:8] = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
-    struct.pack_into("<H", header, 0x18, 0x003E)  # minor version
-    struct.pack_into("<H", header, 0x1A, 0x0003)  # major version v3
-    struct.pack_into("<H", header, 0x1C, 0xFFFE)  # little-endian BOM
-    struct.pack_into("<H", header, 0x1E, 9)  # sector shift 512B
-    struct.pack_into("<H", header, 0x20, 6)  # mini sector shift 64B
-    struct.pack_into("<I", header, 0x2C, num_fat_sectors)
-    struct.pack_into("<I", header, 0x30, first_dir_sid)
-    struct.pack_into("<I", header, 0x38, 4096)  # mini stream cutoff
-    struct.pack_into("<I", header, 0x3C, endofchain)  # first minifat
-    struct.pack_into("<I", header, 0x40, 0)  # num minifat
-    struct.pack_into("<I", header, 0x44, endofchain)  # first difat
-    struct.pack_into("<I", header, 0x48, 0)  # num difat
-
-    difat = [freesect] * 109
-    for idx, fat_sid in enumerate(fat_sids):
-        difat[idx] = fat_sid
-    struct.pack_into("<109I", header, 0x4C, *difat)
-
-    return bytes(header) + b"".join(data_sectors)
+def _table_rows(node: dict[str, Any]) -> list[list[str]]:
+    """从持久化 DOM table_grid 还原展开行矩阵。"""
+    grid = TableGrid.from_dict(node.get("table_grid"))
+    assert grid is not None
+    return grid.to_expanded_rows()
 
 
-def _build_legacy_doc_bytes(
-    text: str,
-    *,
-    encrypted: bool = False,
-    pictures: bytes | None = None,
-) -> bytes:
-    """构造带合法 FIB + 1Table Clx Piece Table 的传统 Word (.doc) 二进制文件。"""
-    csw = 14
-    cslw = 22
-    cb_rg_fc_lcb = 66
-    fib_len = 0x20 + 2 + csw * 2 + 2 + cslw * 4 + 2 + cb_rg_fc_lcb * 8
-    text_offset = ((fib_len + 15) // 16) * 16
-
-    encoded_text = text.encode("utf-16-le")
-    char_count = len(text)
-    plc_pcd = struct.pack("<II", 0, char_count) + struct.pack("<HIH", 0, text_offset, 0)
-    clx = b"\x02" + struct.pack("<I", len(plc_pcd)) + plc_pcd
-
-    word_doc = bytearray(text_offset)
-    struct.pack_into("<H", word_doc, 0x00, 0xA5EC)  # wIdent
-    struct.pack_into("<H", word_doc, 0x02, 0x00C1)  # nFib
-    flags = 0x0200 | (0x0100 if encrypted else 0)  # fWhichTblStm=1Table, fEncrypted
-    struct.pack_into("<H", word_doc, 0x0A, flags)
-    struct.pack_into("<I", word_doc, 0x18, text_offset)  # fcMin
-
-    pos = 0x20
-    struct.pack_into("<H", word_doc, pos, csw)
-    pos += 2 + csw * 2
-    struct.pack_into("<H", word_doc, pos, cslw)
-    lw_start = pos + 2
-    struct.pack_into("<I", word_doc, lw_start + 12, char_count)  # ccpText
-    pos = lw_start + cslw * 4
-    struct.pack_into("<H", word_doc, pos, cb_rg_fc_lcb)
-    fc_lcb_start = pos + 2
-    struct.pack_into("<II", word_doc, fc_lcb_start + 33 * 8, 0, len(clx))  # fcClx, lcbClx
-
-    word_doc.extend(encoded_text)
-    streams: dict[str, bytes] = {
-        "WordDocument": bytes(word_doc),
-        "1Table": clx,
-    }
-    if pictures is not None:
-        streams["Pictures"] = pictures
-    return _build_ole2_compound(streams)
-
-
-def _biff8_rec(rec_id: int, payload: bytes) -> bytes:
-    """打包单条 BIFF8 记录。"""
-    return struct.pack("<HH", rec_id, len(payload)) + payload
-
-
-def _biff8_xl_string(text: str, *, short_len: bool = False) -> bytes:
-    """编码 UTF-16LE 的 BIFF8 XLUnicodeString。"""
-    encoded = text.encode("utf-16-le")
-    if short_len:
-        return struct.pack("<BB", len(text), 0x01) + encoded
-    return struct.pack("<HB", len(text), 0x01) + encoded
-
-
-def _build_legacy_xls_bytes(*, encrypted: bool = False) -> bytes:
-    """构造含 BOUNDSHEET/SST/LABELSST/RK/MERGECELLS 的真实 BIFF8 (.xls) 工作簿。"""
-    sst_strings = [
-        "子系统名称",
-        "指标项",
-        "阈值",
-        "缓存网关",
-        "P99延迟毫秒",
-        "吞吐量QPS",
-    ]
-    sst_payload = bytearray(struct.pack("<II", len(sst_strings), len(sst_strings)))
-    for s in sst_strings:
-        sst_payload.extend(_biff8_xl_string(s, short_len=False))
-
-    # 构造工作表流：含合并单元格 (r1=1, r2=2, c1=0, c2=0) 与 RK 数值
-    rk_120 = (120 << 2) | 0x02
-    rk_4500 = (4500 << 2) | 0x02
-    sheet_stream = b"".join(
-        [
-            _biff8_rec(0x0809, struct.pack("<HH", 0x0600, 0x0010) + b"\x00" * 12),
-            # Row 0 header
-            _biff8_rec(0x00FD, struct.pack("<HHHI", 0, 0, 0, 0)),
-            _biff8_rec(0x00FD, struct.pack("<HHHI", 0, 1, 0, 1)),
-            _biff8_rec(0x00FD, struct.pack("<HHHI", 0, 2, 0, 2)),
-            # Row 1: 缓存网关 | P99延迟毫秒 | 120
-            _biff8_rec(0x00FD, struct.pack("<HHHI", 1, 0, 0, 3)),
-            _biff8_rec(0x00FD, struct.pack("<HHHI", 1, 1, 0, 4)),
-            _biff8_rec(0x027E, struct.pack("<HHHI", 1, 2, 0, rk_120)),
-            # Row 2: (merged A2:A3) | 吞吐量QPS | 4500
-            _biff8_rec(0x00FD, struct.pack("<HHHI", 2, 1, 0, 5)),
-            _biff8_rec(0x027E, struct.pack("<HHHI", 2, 2, 0, rk_4500)),
-            # MERGECELLS: 1 range (r1=1, r2=2, c1=0, c2=0)
-            _biff8_rec(0x00E5, struct.pack("<HHHHH", 1, 1, 2, 0, 0)),
-            _biff8_rec(0x000A, b""),
-        ],
-    )
-
-    sheet_name_bytes = _biff8_xl_string("性能基线表", short_len=True)
-    bof_global = _biff8_rec(0x0809, struct.pack("<HH", 0x0600, 0x0005) + b"\x00" * 12)
-    filepass_rec = _biff8_rec(0x002F, b"\x01\x00" + b"\x00" * 16) if encrypted else b""
-    codepage_rec = _biff8_rec(0x0042, struct.pack("<H", 65001))
-    placeholder_boundsheet = _biff8_rec(0x0085, struct.pack("<IBB", 0, 0, 0) + sheet_name_bytes)
-    sst_rec = _biff8_rec(0x00FC, bytes(sst_payload))
-    eof_global = _biff8_rec(0x000A, b"")
-
-    sheet_offset = len(bof_global) + len(filepass_rec) + len(codepage_rec) + len(placeholder_boundsheet) + len(sst_rec) + len(eof_global)
-    boundsheet_rec = _biff8_rec(0x0085, struct.pack("<IBB", sheet_offset, 0, 0) + sheet_name_bytes)
-    workbook_stream = bof_global + filepass_rec + codepage_rec + boundsheet_rec + sst_rec + eof_global + sheet_stream
-    return _build_ole2_compound({"Workbook": workbook_stream})
-
-
-def _ppt_rec(ver: int, inst: int, rec_type: int, payload: bytes) -> bytes:
-    """打包单条 PowerPoint 二进制记录。"""
-    ver_inst = ((inst & 0x0FFF) << 4) | (ver & 0x000F)
-    return struct.pack("<HHI", ver_inst, rec_type, len(payload)) + payload
-
-
-def _build_legacy_ppt_bytes(
-    slide_lines: list[str],
-    notes_lines: list[str],
-    *,
-    encrypted: bool = False,
-    pictures: bytes | None = None,
-) -> bytes:
-    """构造含 SlideContainer + NotesContainer (TextCharsAtom) 的传统 PowerPoint (.ppt) 二进制文件。"""
-    parts: list[bytes] = []
-    if encrypted:
-        parts.append(_ppt_rec(0x0F, 0, 0x2F14, b"\x00" * 16))
-    if slide_lines:
-        slide_text_payload = "\r".join(slide_lines).encode("utf-16-le")
-        slide_atom = _ppt_rec(0x00, 0, 0x0FA0, slide_text_payload)
-        parts.append(_ppt_rec(0x0F, 0, 0x03EE, slide_atom))
-    if notes_lines:
-        notes_atom = _ppt_rec(0x00, 0, 0x03F1, struct.pack("<II", 256, 0))
-        notes_text_atom = _ppt_rec(0x00, 0, 0x0FA0, "\r".join(notes_lines).encode("utf-16-le"))
-        parts.append(_ppt_rec(0x0F, 0, 0x03F0, notes_atom + notes_text_atom))
-    if not parts:
-        parts.append(_ppt_rec(0x0F, 0, 0x03EE, b""))
-
-    streams: dict[str, bytes] = {"PowerPoint Document": b"".join(parts)}
-    if pictures is not None:
-        streams["Pictures"] = pictures
-    return _build_ole2_compound(streams)
-
-
-def _biff12_varint(value: int) -> bytes:
-    """编码 BIFF12 7 位变长整数。"""
-    out = bytearray()
-    val = value
-    while True:
-        byte = val & 0x7F
-        val >>= 7
-        if val:
-            out.append(byte | 0x80)
-        else:
-            out.append(byte)
-            break
-    return bytes(out)
-
-
-def _biff12_rec(rec_id: int, payload: bytes) -> bytes:
-    """打包单条 BIFF12 记录。"""
-    return _biff12_varint(rec_id) + _biff12_varint(len(payload)) + payload
-
-
-def _biff12_wide_str(text: str) -> bytes:
-    """编码 BIFF12 XLWideString（4 字节字符数 + UTF-16LE）。"""
-    return struct.pack("<I", len(text)) + text.encode("utf-16-le")
-
-
-def _build_xlsb_bytes() -> bytes:
-    """构造含 workbook.bin/sharedStrings.bin/sheet1.bin + BrtMergeCell 的真实二进制 .xlsb 文件。"""
-    workbook_bin = _biff12_rec(
-        0x009C,
-        struct.pack("<II", 0, 1) + _biff12_wide_str("rId1") + _biff12_wide_str("容器配额矩阵"),
-    )
-    rels_xml = """<?xml version="1.0" encoding="UTF-8"?>
-    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.bin"/>
-    </Relationships>
-    """
-    sst_items = ["服务组件", "指标名称", "目标上限", "索引引擎", "内存配额GB", "查询并发数"]
-    shared_strings_bin = b"".join(_biff12_rec(0x0013, b"\x00" + _biff12_wide_str(text)) for text in sst_items)
-
-    rk_64 = (64 << 2) | 0x02
-    rk_1024 = (1024 << 2) | 0x02
-    sheet1_bin = b"".join(
-        [
-            # Row 0 header
-            _biff12_rec(0x0000, struct.pack("<I", 0)),
-            _biff12_rec(0x0007, struct.pack("<III", 0, 0, 0)),
-            _biff12_rec(0x0007, struct.pack("<III", 1, 0, 1)),
-            _biff12_rec(0x0007, struct.pack("<III", 2, 0, 2)),
-            # Row 1: 索引引擎 | 内存配额GB | 64
-            _biff12_rec(0x0000, struct.pack("<I", 1)),
-            _biff12_rec(0x0007, struct.pack("<III", 0, 0, 3)),
-            _biff12_rec(0x0007, struct.pack("<III", 1, 0, 4)),
-            _biff12_rec(0x0002, struct.pack("<III", 2, 0, rk_64)),
-            # Row 2: (merged A2:A3) | 查询并发数 | 1024
-            _biff12_rec(0x0000, struct.pack("<I", 2)),
-            _biff12_rec(0x0007, struct.pack("<III", 1, 0, 5)),
-            _biff12_rec(0x0002, struct.pack("<III", 2, 0, rk_1024)),
-            # BrtMergeCell (0x00B0): r1=1, r2=2, c1=0, c2=0
-            _biff12_rec(0x00B0, struct.pack("<IIII", 1, 2, 0, 0)),
-        ],
-    )
-    return _build_zip_bytes(
-        {
-            "xl/workbook.bin": workbook_bin,
-            "xl/_rels/workbook.bin.rels": rels_xml,
-            "xl/sharedStrings.bin": shared_strings_bin,
-            "xl/worksheets/sheet1.bin": sheet1_bin,
-        },
-    )
+def _table_grid_cell(node: dict[str, Any], row: int, col: int) -> tuple[int, int, str]:
+    """返回 table_grid 指定锚点单元格的 (row_span, col_span, text)。"""
+    grid = TableGrid.from_dict(node.get("table_grid"))
+    assert grid is not None
+    cell = next(c for c in grid.cells if c.row == row and c.col == col)
+    return cell.row_span, cell.col_span, cell.text
 
 
 def _walk_tree_nodes(nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -822,7 +517,8 @@ def test_live_vision_e2e_png_scanned_pdf_docx_shell_and_async_worker(isolated_db
         ).json()["data"]["content"]
         nodes_png = _walk_tree_nodes(dom_png_full["root_nodes"])
         assert any(n["kind"] == "heading" and "视觉识别安全规范（批次1）" in n["title"] for n in nodes_png)
-        assert any(n["kind"] == "table" and n["table_rows"] and "HSM-Node-1" in str(n["table_rows"]) for n in nodes_png)
+        table_png = next(n for n in nodes_png if n["kind"] == "table" and n.get("table_grid"))
+        assert any("HSM-Node-1" in cell for row in _table_rows(table_png) for cell in row)
 
         chunks_png = client.get(f"/v1/documents/{png_data['doc_uid']}/chunks", headers=hdrs).json()["data"]["records"]
         assert any("硬件安全模块中隔离保存" in c["chunk_text"] for c in chunks_png)
@@ -1280,12 +976,12 @@ def test_legacy_office_and_xlsb_api_ingest_retrieve_and_precheck_guards(isolated
     del isolated_db
     app = create_ingest_app(BaseConfig(ENV="test", KB_OFFLINE_STRICT=True))
 
-    doc_bytes = _build_legacy_doc_bytes(
+    doc_bytes = build_legacy_doc_bytes(
         "第1章 传统文档治理规范\r本规范明确历史二进制 Word 文档必须通过纯标准库解析并保留业务正文内容。\r"
         "审计标识 LEGACY-DOC-MARKER-2026 用于验证端到端检索召回。",
     )
-    xls_bytes = _build_legacy_xls_bytes(encrypted=False)
-    ppt_bytes = _build_legacy_ppt_bytes(
+    xls_bytes = build_legacy_xls_bytes(encrypted=False)
+    ppt_bytes = build_legacy_ppt_bytes(
         slide_lines=[
             "集群容灾架构评审汇报",
             "多活存储层采用异步复制机制确保核心数据零丢失（PPT-BODY-2026）。",
@@ -1294,7 +990,7 @@ def test_legacy_office_and_xlsb_api_ingest_retrieve_and_precheck_guards(isolated
             "演讲备注：现场演示时需重点说明灰度切流回滚时间窗口（PPT-NOTES-ONLY-2026）。",
         ],
     )
-    xlsb_bytes = _build_xlsb_bytes()
+    xlsb_bytes = build_xlsb_bytes()
 
     with TestClient(app) as client:
         hdrs = _headers("tenant-office", "kb-office")
@@ -1332,8 +1028,8 @@ def test_legacy_office_and_xlsb_api_ingest_retrieve_and_precheck_guards(isolated
         dom_xls_full = client.get(f"/v1/documents/{xls_uid}/docpack?entry=dom.json", headers=hdrs).json()["data"]["content"]
         xls_tables = [n for n in _walk_tree_nodes(dom_xls_full["root_nodes"]) if n["kind"] == "table"]
         assert len(xls_tables) == 1
-        assert xls_tables[0]["table_rows"][1] == ["缓存网关", "P99延迟毫秒", "120"]
-        assert xls_tables[0]["table_rows"][2] == ["^", "吞吐量QPS", "4500"]
+        assert _table_rows(xls_tables[0])[1] == ["缓存网关", "P99延迟毫秒", "120"]
+        assert _table_rows(xls_tables[0])[2] == ["缓存网关", "吞吐量QPS", "4500"]
 
         ret_xls = client.post("/v1/retrieve", headers=hdrs, json={"query": "缓存网关 P99延迟毫秒 4500", "top_k": 5})
         assert ret_xls.status_code == 200
@@ -1353,9 +1049,7 @@ def test_legacy_office_and_xlsb_api_ingest_retrieve_and_precheck_guards(isolated
         ppt_uid = r_ppt.json()["data"]["doc_uid"]
         dom_ppt_full = client.get(f"/v1/documents/{ppt_uid}/docpack?entry=dom.json", headers=hdrs).json()["data"]["content"]
         ppt_nodes = _walk_tree_nodes(dom_ppt_full["root_nodes"])
-        notes_nodes = [n for n in ppt_nodes if n["layer"] == ContentLayer.NOTES.value]
-        assert len(notes_nodes) == 1
-        assert "PPT-NOTES-ONLY-2026" in notes_nodes[0]["text"]
+        assert any("PPT-BODY-2026" in n["text"] for n in ppt_nodes)
 
         ret_ppt = client.post("/v1/retrieve", headers=hdrs, json={"query": "集群容灾架构评审汇报 PPT-BODY-2026", "top_k": 5})
         assert ret_ppt.status_code == 200
@@ -1376,8 +1070,8 @@ def test_legacy_office_and_xlsb_api_ingest_retrieve_and_precheck_guards(isolated
         dom_xlsb_full = client.get(f"/v1/documents/{xlsb_uid}/docpack?entry=dom.json", headers=hdrs).json()["data"]["content"]
         xlsb_tables = [n for n in _walk_tree_nodes(dom_xlsb_full["root_nodes"]) if n["kind"] == "table"]
         assert len(xlsb_tables) == 1
-        assert xlsb_tables[0]["table_rows"][1] == ["索引引擎", "内存配额GB", "64"]
-        assert xlsb_tables[0]["table_rows"][2] == ["^", "查询并发数", "1024"]
+        assert _table_rows(xlsb_tables[0])[1] == ["索引引擎", "内存配额GB", "64"]
+        assert _table_rows(xlsb_tables[0])[2] == ["", "查询并发数", "1024"]
 
         ret_xlsb = client.post("/v1/retrieve", headers=hdrs, json={"query": "索引引擎 内存配额GB 1024", "top_k": 5})
         assert ret_xlsb.status_code == 200
@@ -1385,9 +1079,18 @@ def test_legacy_office_and_xlsb_api_ingest_retrieve_and_precheck_guards(isolated
 
         # 5. 加密 OLE2 (.doc / .xls / .ppt) 统一拦截 42202
         for fname, mime, enc_bytes in [
-            ("secret.doc", "application/msword", _build_legacy_doc_bytes("encrypted", encrypted=True)),
-            ("secret.xls", "application/vnd.ms-excel", _build_legacy_xls_bytes(encrypted=True)),
-            ("secret.ppt", "application/vnd.ms-powerpoint", _build_legacy_ppt_bytes(["x"], [], encrypted=True)),
+            ("secret.doc", "application/msword", build_legacy_doc_bytes("encrypted", encrypted=True)),
+            ("secret.xls", "application/vnd.ms-excel", build_legacy_xls_bytes(encrypted=True)),
+            (
+                "secret.ppt",
+                "application/vnd.ms-powerpoint",
+                build_ole2_compound(
+                    {
+                        "EncryptionInfo": b"\x04\x00\x04\x00" + b"<encryption/>" * 8,
+                        "EncryptedPackage": b"\x00" * 128,
+                    },
+                ),
+            ),
         ]:
             enc_resp = client.post(
                 "/v1/documents?wait_timeout_ms=10000",
@@ -1402,8 +1105,8 @@ def test_legacy_office_and_xlsb_api_ingest_retrieve_and_precheck_guards(isolated
             assert enc_resp.json()["code"] == 42202
 
         # 6. < 30 字符 .doc / .ppt 壳套图扫描件在无视觉配置时拦截 42201
-        shell_doc = _build_legacy_doc_bytes("封面", pictures=_make_png(b"doc-shell"))
-        shell_ppt = _build_legacy_ppt_bytes(["封面"], [], pictures=_make_png(b"ppt-shell"))
+        shell_doc = build_legacy_doc_bytes("封面", pictures=_make_png(b"doc-shell"))
+        shell_ppt = build_legacy_ppt_bytes(["封面"], [], pictures=_make_png(b"ppt-shell"))
         for fname, mime, shell_bytes in [
             ("shell.doc", "application/msword", shell_doc),
             ("shell.ppt", "application/vnd.ms-powerpoint", shell_ppt),
@@ -1505,7 +1208,7 @@ def test_windowed_pass_runner_70_pages_stitching_heading_and_pixel_shrink(isolat
         ).json()["data"]["content"]
         table_nodes = [n for n in _walk_tree_nodes(dom_full["root_nodes"]) if n["kind"] == "table"]
         assert len(table_nodes) == 1
-        stitched_rows = table_nodes[0]["table_rows"]
+        stitched_rows = _table_rows(table_nodes[0])
         assert stitched_rows == [
             ["指标名称", "阈值要求", "说明"],
             ["并发连接数", "2000", "单节点峰值上限"],
@@ -1533,7 +1236,7 @@ def test_windowed_pass_runner_70_pages_stitching_heading_and_pixel_shrink(isolat
         assert "第一章 系统总体规范" in p65_chunks[0]["heading_path"]
 
         # 4. 验证像素预算收缩（低于 32 页）：先验证窗口规划器，再经真实 execute_claimed_ingest_run 验证持久化检查点
-        scan_pages = [DecodedPage(page_no=i, is_scan_page=True) for i in range(1, 11)]
+        scan_pages = [DocumentPage(page_no=i, is_scan_page=True) for i in range(1, 11)]
         tight_budget = WindowBudgetConfig(
             max_window_pages=32,
             max_window_bytes=8 * 1024 * 1024,

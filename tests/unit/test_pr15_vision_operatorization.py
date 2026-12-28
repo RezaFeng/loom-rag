@@ -22,7 +22,7 @@ from app.core.custom_exception import CustomException
 from app.core.enums import BBoxPrecision, CircuitCompartment, CircuitState, QoSPriority, ServiceStatus, VisionProviderKind
 from app.documents.decoders import slice_sub_pdf
 from app.documents.precheck import precheck_upload_file
-from app.documents.window_runner import _extract_kv_pair_from_row, _split_kv_header_and_detail
+from app.documents.window_runner import _extract_kv_pair_from_row, _grid_from_rows, split_kv_header_and_detail_grid
 from app.integrations.model_gateway import ModelGatewayHTTPError
 from app.integrations.qos import QoSGovernor
 from app.integrations.storage import RustFSClient
@@ -761,46 +761,54 @@ def test_pr15_ac04_expanded_colspan_kv_header_split_and_detail_guard() -> None:
     assert rows[1] == ["电压等级", "110kV", "110kV"]
     assert rows[2] == ["编号", "试验项目", "结论"]
 
-    span_meta = grid.to_span_meta()
-    kv_header, detail_rows = _split_kv_header_and_detail(rows, table_span_meta=span_meta)
-    assert kv_header == {"设备名称": "1号主设备", "电压等级": "110kV"}
-    assert detail_rows == [
+    detail_rows = [
         ["编号", "试验项目", "结论"],
         ["YB-01", "绝缘电阻", "合格"],
         ["YB-02", "介损", "合格"],
     ]
+    kv_header, detail_grid = split_kv_header_and_detail_grid(grid)
+    assert kv_header == {"设备名称": "1号主设备", "电压等级": "110kV"}
+    assert detail_grid.to_expanded_rows() == detail_rows
 
-    # 无 span 元数据时也能识别已展开的等宽复合表头行
-    kv_no_meta, detail_no_meta = _split_kv_header_and_detail(rows, table_span_meta=None)
+    # 无 span 元数据的等宽网格也能识别已展开的复合表头行
+    plain_grid = _grid_from_rows(rows, page_no=1, explicit_vmerge_only=False)
+    assert plain_grid is not None
+    kv_no_meta, detail_no_meta = split_kv_header_and_detail_grid(plain_grid)
     assert kv_no_meta == {"设备名称": "1号主设备", "电压等级": "110kV"}
-    assert detail_no_meta == detail_rows
+    assert detail_no_meta.to_expanded_rows() == detail_rows
 
     # 单列填充空串的展开行同样可识别
     assert _extract_kv_pair_from_row(["设备名称", "1号主设备", ""], row_index=0) == ("设备名称", "1号主设备")
     assert _extract_kv_pair_from_row(["编号", "试验项目", "结论"], row_index=2) is None
 
     # 明细表首行有效列头不足 3 个时不得误切分
-    kv_guard, rows_guard = _split_kv_header_and_detail(
+    guard_grid = _grid_from_rows(
         [
             ["设备名称", "1号主设备", "1号主设备"],
             ["编号", "项目", "编号"],
             ["1", "2", "3"],
         ],
-        table_span_meta=None,
+        page_no=1,
+        explicit_vmerge_only=False,
     )
+    assert guard_grid is not None
+    kv_guard, rows_guard = split_kv_header_and_detail_grid(guard_grid)
     assert kv_guard is None
-    assert rows_guard[0] == ["设备名称", "1号主设备", "1号主设备"]
+    assert rows_guard.to_expanded_rows()[0] == ["设备名称", "1号主设备", "1号主设备"]
 
     # 仅 2 列明细表不得误判为 KV + 明细组合
-    kv_two_col, rows_two_col = _split_kv_header_and_detail(
+    two_col_grid = _grid_from_rows(
         [
             ["数据表头", "说明"],
             ["字段A", "含义A"],
         ],
-        table_span_meta=None,
+        page_no=1,
+        explicit_vmerge_only=False,
     )
+    assert two_col_grid is not None
+    kv_two_col, rows_two_col = split_kv_header_and_detail_grid(two_col_grid)
     assert kv_two_col is None
-    assert rows_two_col == [["数据表头", "说明"], ["字段A", "含义A"]]
+    assert rows_two_col.to_expanded_rows() == [["数据表头", "说明"], ["字段A", "含义A"]]
 
 
 def test_pr15_ac05_zero_legacy_cutover_and_lossless_table_html() -> None:
@@ -858,8 +866,7 @@ def test_pr15_ac05_zero_legacy_cutover_and_lossless_table_html() -> None:
         title="参数 <表>",
         text="",
         page_no=1,
-        table_rows=grid.to_expanded_rows(),
-        table_span_meta=grid.to_span_meta(),
+        table_grid=grid,
     )
     dom = UnifiedDOM(doc_title="参数文档", std_series_key=None, std_year=None, is_draft=False, root_nodes=[table_node])
     entries = _collect_table_html_entries(dom)
@@ -878,18 +885,14 @@ def test_pr15_ac05_zero_legacy_cutover_and_lossless_table_html() -> None:
     assert reparsed.to_expanded_rows() == grid.to_expanded_rows()
     assert reparsed.to_span_meta() == grid.to_span_meta()
 
-    # 无结构化行的 Markdown 兜底路径同样必须 html.escape 防 XSS
+    # 无 table_grid 的旧式 Markdown 表格节点不再反向拆分为结构化表格
     raw_node = DOMNode(
         node_id="n-table-2",
         parent_id=None,
         kind="table",
-        title="兜底表格",
+        title="无结构化表格",
         text="| 名称 | 说明 |\n| --- | --- |\n| <img src=x onerror=alert(1)> | A & B |",
         page_no=1,
     )
     dom_fallback = UnifiedDOM(doc_title="兜底", std_series_key=None, std_year=None, is_draft=False, root_nodes=[raw_node])
-    fallback_entries = _collect_table_html_entries(dom_fallback)
-    fallback_html = fallback_entries["tables/table_1.html"].decode("utf-8")
-    assert "&lt;img src=x onerror=alert(1)&gt;" in fallback_html
-    assert "A &amp; B" in fallback_html
-    assert "<img" not in fallback_html
+    assert _collect_table_html_entries(dom_fallback) == {}

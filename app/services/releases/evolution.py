@@ -57,6 +57,7 @@ from app.services.publication.mutations import (
     register_backfill_published_build_in_tx,
     upsert_active_pointer_for_generation_in_tx,
 )
+from app.utils.html_table import TableGrid
 from app.utils.uuid_tools import deterministic_uuid5, generate_uuid7
 
 RECOMPUTE_SCOPE_REUSE_INDEX = "REUSE_INDEX"
@@ -680,30 +681,45 @@ def _dom_node_from_tree_dict(raw: dict[str, Any]) -> DOMNode:
     bbox = [int(v) for v in raw_bbox] if isinstance(raw_bbox, list) and len(raw_bbox) == 4 else [0, 0, 1000, 1000]
     raw_children = raw.get("children")
     children = [_dom_node_from_tree_dict(child) for child in raw_children if isinstance(child, dict)] if isinstance(raw_children, list) else []
-    raw_table = raw.get("table_rows")
-    table_rows = [[str(cell) for cell in row] for row in raw_table if isinstance(row, list)] if isinstance(raw_table, list) else None
     raw_kv = raw.get("kv_header")
     kv_header = {str(k): str(v) for k, v in raw_kv.items()} if isinstance(raw_kv, dict) else None
     raw_meta = raw.get("meta")
     meta = dict(raw_meta) if isinstance(raw_meta, dict) else {}
-    raw_span = raw.get("table_span_meta")
-    table_span_meta = dict(raw_span) if isinstance(raw_span, dict) else None
+    raw_body_bbox = raw.get("body_bbox")
+    body_bbox = [int(v) for v in raw_body_bbox] if isinstance(raw_body_bbox, list) and len(raw_body_bbox) == 4 else None
+    raw_group_bbox = raw.get("group_bbox")
+    group_bbox = [int(v) for v in raw_group_bbox] if isinstance(raw_group_bbox, list) and len(raw_group_bbox) == 4 else None
+    raw_polygon = raw.get("polygon")
+    polygon = (
+        [[int(pt[0]), int(pt[1])] for pt in raw_polygon if isinstance(pt, list) and len(pt) == 2]
+        if isinstance(raw_polygon, list) and len(raw_polygon) >= 3
+        else None
+    )
+    raw_font_size = raw.get("font_size_pt")
+    font_size_pt = float(raw_font_size) if isinstance(raw_font_size, (int, float)) else None
+    title = str(raw.get("title") or "")
+    table_grid = TableGrid.from_dict(raw.get("table_grid"))
     return DOMNode(
         node_id=str(raw.get("node_id") or ""),
         parent_id=str(raw["parent_id"]) if raw.get("parent_id") is not None else None,
         kind=str(raw.get("kind") or "paragraph"),
-        title=str(raw.get("title") or ""),
+        title=title,
         text=str(raw.get("text") or ""),
         level=int(raw.get("level") or 0),
         layer=layer,
         page_no=int(raw.get("page_no") or 1),
         bbox=bbox,
+        body_bbox=body_bbox,
+        group_bbox=group_bbox,
+        polygon=polygon,
         precision=precision,
-        table_rows=table_rows,
+        table_grid=table_grid,
         kv_header=kv_header,
         asset_ref=str(raw["asset_ref"]) if raw.get("asset_ref") else None,
+        style_name=str(raw.get("style_name") or ""),
+        font_size_pt=font_size_pt,
+        is_bold=bool(raw.get("is_bold", False)),
         meta=meta,
-        table_span_meta=table_span_meta,
         children=children,
     )
 

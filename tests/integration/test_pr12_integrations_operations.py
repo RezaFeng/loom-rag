@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import io
 import json
 import os
 import subprocess
@@ -19,7 +18,6 @@ from typing import Any
 
 import asyncpg
 import httpx
-import openpyxl
 import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
@@ -163,16 +161,11 @@ def _build_settings(db_name: str) -> BaseConfig:
 
 
 def _build_60_row_xlsx_bytes() -> bytes:
-    wb = openpyxl.Workbook()
-    ws = wb.active
-    assert ws is not None
-    ws.title = "sla_matrix"
-    ws.append(["item_code", "region", "limit_hours", "owner_team"])
-    for idx in range(1, 61):
-        ws.append([f"SLA-{idx:03d}", "east" if idx % 2 == 0 else "west", float(idx * 2), "ops-team"])
-    buf = io.BytesIO()
-    wb.save(buf)
-    return buf.getvalue()
+    from tests.fixtures.office_builders import build_xlsx_bytes
+
+    rows: list[list[object]] = [["item_code", "region", "limit_hours", "owner_team"]]
+    rows.extend([f"SLA-{idx:03d}", "east" if idx % 2 == 0 else "west", float(idx * 2), "ops-team"] for idx in range(1, 61))
+    return build_xlsx_bytes(rows, sheet_name="sla_matrix")
 
 
 async def _mcp_rpc(

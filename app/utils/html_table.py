@@ -53,6 +53,308 @@ class TableGrid:
     num_cols: int
     cells: tuple[TableCellSpec, ...]
     title: str = ""
+    row_pages: tuple[int, ...] = ()
+    explicit_vmerge_only: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        """导出可直接落盘 JSON 的无损 TableGrid 字典表示。"""
+        payload: dict[str, Any] = {
+            "num_rows": self.num_rows,
+            "num_cols": self.num_cols,
+            "cells": [
+                {
+                    "row": cell.row,
+                    "col": cell.col,
+                    "row_span": cell.row_span,
+                    "col_span": cell.col_span,
+                    "text": cell.text,
+                    "is_header": cell.is_header,
+                }
+                for cell in self.cells
+            ],
+        }
+        if self.title:
+            payload["title"] = self.title
+        if self.row_pages:
+            payload["row_pages"] = list(self.row_pages)
+        if self.explicit_vmerge_only:
+            payload["explicit_vmerge_only"] = True
+        return payload
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, Any] | None, *, title: str = "") -> TableGrid | None:
+        """从持久化字典还原 ``TableGrid``，非法或空拓扑返回 ``None``。"""
+        if not isinstance(payload, Mapping):
+            return None
+        raw_cells = payload.get("cells")
+        if not isinstance(raw_cells, list) or not raw_cells:
+            return None
+        specs: list[TableCellSpec] = []
+        max_r = max(0, int(payload.get("num_rows") or 0))
+        max_c = max(0, int(payload.get("num_cols") or 0))
+        for item in raw_cells:
+            if not isinstance(item, Mapping):
+                continue
+            r = max(0, int(item.get("row", 0)))
+            c = max(0, int(item.get("col", 0)))
+            rs = max(1, int(item.get("row_span", item.get("rowspan", 1))))
+            cs = max(1, int(item.get("col_span", item.get("colspan", 1))))
+            specs.append(
+                TableCellSpec(
+                    row=r,
+                    col=c,
+                    row_span=rs,
+                    col_span=cs,
+                    text=str(item.get("text", "")),
+                    is_header=bool(item.get("is_header", r == 0)),
+                ),
+            )
+            max_r = max(max_r, r + rs)
+            max_c = max(max_c, c + cs)
+        if not specs or max_r <= 0 or max_c <= 0:
+            return None
+        raw_pages = payload.get("row_pages")
+        row_pages = tuple(int(p) for p in raw_pages if isinstance(p, (int, float))) if isinstance(raw_pages, list) else ()
+        raw_title = payload.get("title")
+        effective_title = title or (raw_title.strip() if isinstance(raw_title, str) else "")
+        return cls(
+            num_rows=max_r,
+            num_cols=max_c,
+            cells=tuple(specs),
+            title=effective_title,
+            row_pages=row_pages,
+            explicit_vmerge_only=bool(payload.get("explicit_vmerge_only", False)),
+        )
+
+    def compile_inputs(self) -> tuple[list[list[str]], int | None, set[tuple[int, int]], bool]:
+        """导出 ``compile_logical_table`` 所需的展开行、显式表头行数、纵向合并坐标与哨兵开关。"""
+        rows = self.to_expanded_rows()
+        vmerge: set[tuple[int, int]] = set()
+        for cell in self.cells:
+            if cell.row_span <= 1:
+                continue
+            for r in range(cell.row + 1, min(self.num_rows, cell.row + cell.row_span)):
+                for c in range(cell.col, min(self.num_cols, cell.col + cell.col_span)):
+                    vmerge.add((r, c))
+        if not self.explicit_vmerge_only:
+            for r_idx, row in enumerate(rows):
+                for c_idx, val in enumerate(row):
+                    if val.strip() == "^":
+                        vmerge.add((r_idx, c_idx))
+        leading_header_rows = 0
+        cells_by_row: dict[int, list[TableCellSpec]] = {}
+        for cell in self.cells:
+            cells_by_row.setdefault(cell.row, []).append(cell)
+        for r_idx in range(self.num_rows):
+            row_cells = cells_by_row.get(r_idx, [])
+            if row_cells and any(cell.is_header for cell in row_cells):
+                leading_header_rows = r_idx + 1
+            else:
+                break
+        explicit_header_rows = leading_header_rows if leading_header_rows > 0 else None
+        return rows, explicit_header_rows, vmerge, False
+
+    def slice_rows(self, start_row: int) -> TableGrid | None:
+        """裁剪前 ``start_row`` 行并保持剩余跨行/跨列拓扑与行页映射。"""
+        if start_row <= 0:
+            return self
+        if start_row >= self.num_rows:
+            return None
+        new_cells: list[TableCellSpec] = []
+        for cell in self.cells:
+            if cell.row + cell.row_span <= start_row:
+                continue
+            new_row = max(cell.row, start_row) - start_row
+            row_span = cell.row_span - max(0, start_row - cell.row)
+            new_cells.append(
+                TableCellSpec(
+                    row=new_row,
+                    col=cell.col,
+                    row_span=max(1, row_span),
+                    col_span=cell.col_span,
+                    text=cell.text,
+                    is_header=cell.is_header,
+                ),
+            )
+        if not new_cells:
+            return None
+        return TableGrid(
+            num_rows=self.num_rows - start_row,
+            num_cols=self.num_cols,
+            cells=tuple(new_cells),
+            title=self.title,
+            row_pages=self.row_pages[start_row:] if len(self.row_pages) >= self.num_rows else self.row_pages,
+            explicit_vmerge_only=self.explicit_vmerge_only,
+        )
+
+    def truncate_rows(self, max_rows: int) -> TableGrid | None:
+        """截断至最多 ``max_rows`` 行，保留被截断单元格拓扑完整性的最小裁剪。"""
+        if max_rows <= 0:
+            return None
+        if max_rows >= self.num_rows:
+            return self
+        kept = self.slice_rows(0)
+        if kept is None:
+            return None
+        cells: list[TableCellSpec] = []
+        for cell in kept.cells:
+            if cell.row >= max_rows:
+                continue
+            row_span = min(cell.row_span, max_rows - cell.row)
+            cells.append(
+                TableCellSpec(
+                    row=cell.row,
+                    col=cell.col,
+                    row_span=max(1, row_span),
+                    col_span=cell.col_span,
+                    text=cell.text,
+                    is_header=cell.is_header,
+                ),
+            )
+        if not cells:
+            return None
+        return TableGrid(
+            num_rows=max_rows,
+            num_cols=kept.num_cols,
+            cells=tuple(cells),
+            title=kept.title,
+            row_pages=kept.row_pages[:max_rows] if kept.row_pages else (),
+            explicit_vmerge_only=kept.explicit_vmerge_only,
+        )
+
+    def append_grid(self, other: TableGrid, *, skip_leading_rows: int = 0, page_no: int = 1) -> TableGrid:
+        """将后续续表网格拼接至当前网格并保留合并拓扑与逐行页码。
+
+        跨页续表首列常以 ``^`` 延续上一页锚点；拼接时把这类续行折叠回上一页锚点的
+        ``row_span``（并保留其跨行范围与页码映射），确保 13 行跨页纵向合并组无重行漏行。
+        """
+        skip = max(0, min(skip_leading_rows, other.num_rows))
+        base_cells: list[TableCellSpec] = list(self.cells)
+        pos_to_idx: dict[tuple[int, int], int] = {}
+        for idx, cell in enumerate(base_cells):
+            for r in range(cell.row, min(self.num_rows, cell.row + cell.row_span)):
+                for c in range(cell.col, min(self.num_cols, cell.col + cell.col_span)):
+                    pos_to_idx[(r, c)] = idx
+        incoming: list[TableCellSpec] = []
+        for cell in other.cells:
+            if cell.row + cell.row_span <= skip:
+                continue
+            new_row = self.num_rows + max(cell.row, skip) - skip
+            row_span = cell.row_span - max(0, skip - cell.row)
+            incoming.append(
+                TableCellSpec(
+                    row=new_row,
+                    col=cell.col,
+                    row_span=max(1, row_span),
+                    col_span=cell.col_span,
+                    text=cell.text,
+                    is_header=cell.is_header,
+                ),
+            )
+        incoming.sort(key=lambda item: (item.row, item.col))
+        for cell in incoming:
+            if cell.text.strip() == "^":
+                anchor_idx: int | None = None
+                for c in range(cell.col, cell.col + cell.col_span):
+                    candidate = pos_to_idx.get((cell.row - 1, c))
+                    if candidate is None:
+                        anchor_idx = None
+                        break
+                    candidate_cell = base_cells[candidate]
+                    if candidate_cell.text.strip() == "^" or candidate_cell.row + candidate_cell.row_span != cell.row:
+                        anchor_idx = None
+                        break
+                    if anchor_idx is not None and anchor_idx != candidate:
+                        anchor_idx = None
+                        break
+                    anchor_idx = candidate
+                if anchor_idx is not None:
+                    anchor = base_cells[anchor_idx]
+                    extended = TableCellSpec(
+                        row=anchor.row,
+                        col=anchor.col,
+                        row_span=anchor.row_span + 1,
+                        col_span=anchor.col_span,
+                        text=anchor.text,
+                        is_header=anchor.is_header,
+                    )
+                    base_cells[anchor_idx] = extended
+                    new_bottom = extended.row + extended.row_span - 1
+                    for c in range(extended.col, extended.col + extended.col_span):
+                        pos_to_idx[(new_bottom, c)] = anchor_idx
+                    continue
+            new_idx = len(base_cells)
+            base_cells.append(cell)
+            for r in range(cell.row, cell.row + cell.row_span):
+                for c in range(cell.col, cell.col + cell.col_span):
+                    pos_to_idx[(r, c)] = new_idx
+        base_pages = list(self.row_pages) if len(self.row_pages) >= self.num_rows else [page_no] * self.num_rows
+        other_pages = list(other.row_pages) if len(other.row_pages) >= other.num_rows else [page_no] * other.num_rows
+        merged_pages = tuple(base_pages[: self.num_rows] + other_pages[skip : other.num_rows])
+        return TableGrid(
+            num_rows=self.num_rows + other.num_rows - skip,
+            num_cols=max(self.num_cols, other.num_cols),
+            cells=tuple(base_cells),
+            title=self.title or other.title,
+            row_pages=merged_pages,
+            explicit_vmerge_only=self.explicit_vmerge_only and other.explicit_vmerge_only,
+        )
+
+    def strip_caret_spans(self) -> TableGrid:
+        """将连续的显式 ``^`` 续行单元格折叠为上方锚点单元格的完整 ``row_span``。"""
+        non_caret = [cell for cell in self.cells if cell.text.strip() != "^"]
+        caret_cells = sorted((cell for cell in self.cells if cell.text.strip() == "^"), key=lambda item: (item.row, item.col))
+        if not caret_cells:
+            return self
+        working: list[TableCellSpec] = list(non_caret)
+        pos_to_idx: dict[tuple[int, int], int] = {}
+        for idx, cell in enumerate(working):
+            for r in range(cell.row, min(self.num_rows, cell.row + cell.row_span)):
+                for c in range(cell.col, min(self.num_cols, cell.col + cell.col_span)):
+                    pos_to_idx[(r, c)] = idx
+        for caret in caret_cells:
+            if caret.row <= 0:
+                working.append(caret)
+                continue
+            anchor_idx: int | None = None
+            for c in range(caret.col, caret.col + caret.col_span):
+                candidate = pos_to_idx.get((caret.row - 1, c))
+                if candidate is None:
+                    anchor_idx = None
+                    break
+                candidate_cell = working[candidate]
+                if candidate_cell.text.strip() == "^" or candidate_cell.row + candidate_cell.row_span != caret.row:
+                    anchor_idx = None
+                    break
+                if anchor_idx is not None and anchor_idx != candidate:
+                    anchor_idx = None
+                    break
+                anchor_idx = candidate
+            if anchor_idx is None:
+                working.append(caret)
+                continue
+            anchor = working[anchor_idx]
+            extended = TableCellSpec(
+                row=anchor.row,
+                col=anchor.col,
+                row_span=anchor.row_span + 1,
+                col_span=anchor.col_span,
+                text=anchor.text,
+                is_header=anchor.is_header,
+            )
+            working[anchor_idx] = extended
+            new_bottom = extended.row + extended.row_span - 1
+            for c in range(extended.col, min(self.num_cols, extended.col + extended.col_span)):
+                pos_to_idx[(new_bottom, c)] = anchor_idx
+        working.sort(key=lambda item: (item.row, item.col))
+        return TableGrid(
+            num_rows=self.num_rows,
+            num_cols=self.num_cols,
+            cells=tuple(working),
+            title=self.title,
+            row_pages=self.row_pages,
+            explicit_vmerge_only=self.explicit_vmerge_only,
+        )
 
     def to_expanded_rows(self) -> list[list[str]]:
         """将合并单元格展开为等宽二维字符串矩阵（供检索切块、Parquet 与 DuckDB 消费）。"""
@@ -67,7 +369,7 @@ class TableGrid:
         return matrix
 
     def to_span_meta(self) -> dict[str, Any]:
-        """导出可持久化于 DOMNode.table_span_meta 的无损单元格拓扑字典。"""
+        """导出可持久化与跨算子传输的无损单元格拓扑字典。"""
         return {
             "num_rows": self.num_rows,
             "num_cols": self.num_cols,
@@ -207,7 +509,7 @@ def table_grid_from_rows_and_meta(
     *,
     title: str = "",
 ) -> TableGrid | None:
-    """从 DOMNode.table_rows 与可选 table_span_meta 还原无损 TableGrid，彻底替代 Markdown 反拆。"""
+    """从视觉提供方行矩阵与无损单元格拓扑元数据还原 ``TableGrid``，不使用 Markdown 反拆。"""
     if isinstance(span_meta, Mapping):
         raw_cells = span_meta.get("cells")
         if isinstance(raw_cells, list) and raw_cells:

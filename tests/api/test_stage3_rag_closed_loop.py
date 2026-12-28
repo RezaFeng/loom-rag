@@ -4,6 +4,7 @@
 # @File    : test_stage3_rag_closed_loop.py
 """验证 Stage-3 全链路闭环 API：入库蓝绿切换、血缘墓碑防复活、草案豁免、策略驱动修订置顶级联、预检与管理端。"""
 
+import base64
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
@@ -12,6 +13,7 @@ from fastapi.testclient import TestClient
 
 from app.core.config import BaseConfig
 from app.pipelines.templates import DEFAULT_HYBRID_RETRIEVE_PIPELINE, DEFAULT_RELEASE_DEFINITION
+from tests.fixtures.pdf_builders import build_text_and_scan_pdf
 from tests.ingest_support import create_ingest_app
 
 
@@ -335,14 +337,16 @@ def test_precheck_mixed_pdf_isolation_dify_and_admin_endpoints(isolated_db: Path
         assert img_resp.json()["code"] == 42201
 
         # 2. 混合 PDF（数字页 + 扫描页）：strict 模式 422，allow_partial 模式 200 且含 NodeVisionSkip 告警
-        mixed_pdf = "%PDF-1.4\nBT (Digital Operations Manual Section 1) Tj ET\n---PAGE---\n---SCAN_PAGE---"
+        mixed_pdf_b64 = base64.b64encode(
+            build_text_and_scan_pdf([("Digital Operations Manual Section 1",), None]),
+        ).decode("ascii")
         strict_resp = client.post(
             "/v1/documents?wait_timeout_ms=10000",
             headers=hdrs,
             json={
                 "title": "混合运维手册.pdf",
                 "mime_type": "application/pdf",
-                "content": mixed_pdf,
+                "content_base64": mixed_pdf_b64,
                 "vision_policy": "strict",
             },
         )
@@ -355,7 +359,7 @@ def test_precheck_mixed_pdf_isolation_dify_and_admin_endpoints(isolated_db: Path
             json={
                 "title": "混合运维手册.pdf",
                 "mime_type": "application/pdf",
-                "content": mixed_pdf,
+                "content_base64": mixed_pdf_b64,
                 "vision_policy": "allow_partial",
             },
         )

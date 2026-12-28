@@ -26,7 +26,7 @@ SeaTunnel 属于可选的外部数据集成作业，Trino 属于查询服务，�
 | API | FastAPI、Pydantic Settings、Uvicorn、官方 MCP Python SDK | 身份、证据预算、REST 和 Dify 契约 |
 | 流程与后台任务 | Haystack 2.x、Celery、Redis | 版本模板、强制门控、恢复点与发布事务 |
 | 持久化 | SQLAlchemy 2.x、Alembic、opensearch-py、boto3 | 版本、来源与索引一致性 |
-| 文件与分析 | Docling、内网 OCR、Polars、PyArrow、DuckDB、SQLGlot | 文档结构、条款切块、表格与引用 |
+| 文件与分析 | office-oxide、python-calamine、pdfplumber、pypdfium2、内网 OCR、Polars、PyArrow、DuckDB、SQLGlot | 原生 Office/PDF 解码、文档结构、条款切块、表格与引用 |
 | 自动建模 | 内网模型与 Pydantic，按需评估 Semantica、LinkML、RDFLib、pySHACL | 受控类型、条件、专家纠正与增量映射 |
 | 评测 | RAGAS、RAGChecker、OpenTelemetry | 脱敏评测集、证据质量与延迟对照 |
 

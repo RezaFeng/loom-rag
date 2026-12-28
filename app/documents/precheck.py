@@ -5,15 +5,12 @@
 """上传同步预检、魔数与容器壳套图识别、CMap 乱码探针及标签规格差异否决器。"""
 
 import re
-import struct
 import threading
-import xml.etree.ElementTree as ET
 import zipfile
 import zlib
 from pathlib import Path
 from typing import Any
 
-import olefile
 import pikepdf
 import pypdfium2 as pdfium
 from loguru import logger
@@ -32,17 +29,11 @@ from app.documents.decoders import (
     _parse_xml_safe,
     _strip_invisible_lines_from_visible,
     count_tiff_pages,
-    decode_doc,
-    decode_docx,
     decode_ofd,
-    decode_ppt,
-    decode_pptx,
-    decode_xls,
-    decode_xlsb,
+    decode_office,
+    decode_spreadsheet,
     detect_document_format,
     is_encrypted_ooxml_ole2,
-    probe_image_red_seal,
-    probe_image_skew_angle,
     sample_pdf_pages,
     validate_zip_archive_bounded,
 )
@@ -68,6 +59,7 @@ _ZIP_CONTAINER_FORMATS: frozenset[DocumentFormat] = frozenset(
         DocumentFormat.DOCX,
         DocumentFormat.XLSX,
         DocumentFormat.XLSB,
+        DocumentFormat.ODS,
         DocumentFormat.PPTX,
         DocumentFormat.OFD,
         DocumentFormat.ZIP,
@@ -220,15 +212,15 @@ def _check_shell_scan_container(
 ) -> None:
     """检测 DOCX/PPTX/OFD 壳套图扫描文档（正文少于 30 字符且含内嵌媒体图片）。"""
     try:
-        if doc_format == DocumentFormat.DOCX:
-            decoded = decode_docx(raw_bytes)
-        elif doc_format == DocumentFormat.PPTX:
-            decoded = decode_pptx(raw_bytes)
+        if doc_format in (DocumentFormat.DOCX, DocumentFormat.PPTX):
+            decoded = decode_office(raw_bytes, doc_format)
         elif doc_format == DocumentFormat.OFD:
             decoded = decode_ofd(raw_bytes)
         else:
             return
-    except (zipfile.BadZipFile, ET.ParseError, ValueError) as exc:
+    except CustomException:
+        raise
+    except Exception as exc:
         raise CustomException(
             status_code=422,
             detail="ERR_BAD_ZIP: Office/OFD 容器内部结构损坏或包含非法 XML 声明",
@@ -253,16 +245,13 @@ def _check_ole2_document(
     has_vision: bool,
 ) -> None:
     """校验传统 OLE2 Office（DOC/XLS/PPT）完整性、加密状态与壳套图扫描文档。"""
+    if doc_format not in _OLE2_FORMATS:
+        return
     try:
-        if doc_format == DocumentFormat.DOC:
-            decoded = decode_doc(raw_bytes)
-        elif doc_format == DocumentFormat.XLS:
-            decoded = decode_xls(raw_bytes)
-        elif doc_format == DocumentFormat.PPT:
-            decoded = decode_ppt(raw_bytes)
-        else:
-            return
-    except (ValueError, struct.error) as exc:
+        decoded = decode_office(raw_bytes, doc_format)
+    except CustomException:
+        raise
+    except Exception as exc:
         raise CustomException(
             status_code=422,
             detail=f"ERR_BAD_OLE2: {doc_format.value.upper()} OLE2 复合文档结构损坏或流解析失败",
@@ -289,14 +278,16 @@ def _check_ole2_document(
             )
 
 
-def _check_xlsb_container(raw_bytes: bytes) -> None:
-    """校验 XLSB BIFF12 二进制工作簿结构完整性。"""
+def _check_spreadsheet_container(raw_bytes: bytes, doc_format: DocumentFormat) -> None:
+    """校验 XLSB/ODS 电子表格工作簿结构完整性（python-calamine 单轨）。"""
     try:
-        decode_xlsb(raw_bytes)
-    except (zipfile.BadZipFile, ET.ParseError, ValueError, struct.error) as exc:
+        decode_spreadsheet(raw_bytes, doc_format)
+    except CustomException:
+        raise
+    except Exception as exc:
         raise CustomException(
             status_code=422,
-            detail="ERR_BAD_XLSB: XLSB BIFF12 工作簿内部结构损坏或记录越界",
+            detail=f"ERR_BAD_SPREADSHEET: {doc_format.value.upper()} 工作簿内部结构损坏或记录越界",
             custom_code=42204,
         ) from exc
 
@@ -430,8 +421,8 @@ def precheck_upload(
             max_compression_ratio=max_zip_compression_ratio,
             max_entries=max_zip_entries,
         )
-        if doc_format == DocumentFormat.XLSB:
-            _check_xlsb_container(raw_bytes)
+        if doc_format in (DocumentFormat.XLSB, DocumentFormat.ODS):
+            _check_spreadsheet_container(raw_bytes, doc_format)
         elif doc_format in _SHELL_SCAN_FORMATS:
             _check_shell_scan_container(raw_bytes, doc_format, has_vision)
         return warnings
@@ -749,59 +740,35 @@ def _precheck_image_file_bounded(
         )
 
 
+def _file_has_ole2_encryption_markers(file_path: Path, *, chunk_size: int = 262_144) -> bool:
+    """以固定窗口流式扫描 OLE2 文件中 OOXML 加密目录流名称标记，避免 OLE2 全量解析与内存驻留。"""
+    markers = ("EncryptionInfo".encode("utf-16-le"), "EncryptedPackage".encode("utf-16-le"))
+    overlap = max(len(marker) for marker in markers)
+    tail = b""
+    with file_path.open("rb") as handle:
+        while True:
+            chunk = handle.read(chunk_size)
+            if not chunk:
+                return False
+            window = tail + chunk
+            if all(marker in window for marker in markers):
+                return True
+            tail = window[-overlap:] if len(window) >= overlap else window
+
+
 def _precheck_ole2_file_bounded(
     file_path: Path,
     *,
     doc_format: DocumentFormat,
     has_vision: bool = False,
 ) -> None:
-    """基于文件路径检查 OLE2 复合文档完整性、OOXML/传统 Office 加密标志与壳套图扫描件。"""
-    try:
-        with olefile.OleFileIO(str(file_path)) as ole:
-            entries = ole.listdir()
-            streams = {"/".join(entry).lower() for entry in entries}
-            if "encryptioninfo" in streams or "encryptedpackage" in streams:
-                raise CustomException(
-                    status_code=422,
-                    detail=f"ERR_ENCRYPTED_DOCUMENT: 检测到加密 {doc_format.value.upper()} 文档，请先解除密码保护",
-                    custom_code=42202,
-                )
-            # 传统 Word (.doc): 检查 FibBase 偏移 10 字节处的 fEncrypted 标志位 (0x0100)
-            for entry in entries:
-                lower_path = "/".join(entry).lower()
-                if lower_path == "worddocument":
-                    with ole.openstream(entry) as stream:
-                        fib_head = stream.read(32)
-                    if len(fib_head) >= 12 and (struct.unpack_from("<H", fib_head, 10)[0] & 0x0100):
-                        raise CustomException(
-                            status_code=422,
-                            detail=f"ERR_ENCRYPTED_DOCUMENT: 检测到加密 {doc_format.value.upper()} 文档，请先解除密码保护",
-                            custom_code=42202,
-                        )
-                elif lower_path in ("workbook", "book"):
-                    with ole.openstream(entry) as stream:
-                        biff_head = stream.read(65_536)
-                    offset = 0
-                    while offset + 4 <= len(biff_head):
-                        rec_id, rec_len = struct.unpack_from("<HH", biff_head, offset)
-                        if rec_id == 0x002F:
-                            raise CustomException(
-                                status_code=422,
-                                detail=f"ERR_ENCRYPTED_DOCUMENT: 检测到加密 {doc_format.value.upper()} 文档，请先解除密码保护",
-                                custom_code=42202,
-                            )
-                        offset += 4 + rec_len
-                        if rec_id == 0x000A:
-                            break
-    except CustomException:
-        raise
-    except Exception as exc:
+    """基于文件路径流式检查 OLE2 复合文档加密标记、完整性、损坏与壳套图扫描件。"""
+    if _file_has_ole2_encryption_markers(file_path):
         raise CustomException(
             status_code=422,
-            detail=f"ERR_BAD_OLE2: {doc_format.value.upper()} OLE2 复合文档结构损坏或流解析失败",
-            custom_code=42204,
-        ) from exc
-
+            detail=f"ERR_ENCRYPTED_DOCUMENT: 检测到加密 {doc_format.value.upper()} 文档，请先解除密码保护",
+            custom_code=42202,
+        )
     if file_path.stat().st_size <= 16 * 1024 * 1024:
         _check_ole2_document(file_path.read_bytes(), doc_format, has_vision)
 
@@ -837,7 +804,9 @@ def precheck_upload_file(
     with file_path.open("rb") as handle:
         header_sample = handle.read(65_536)
 
-    if is_encrypted_ooxml_ole2(header_sample):
+    if is_encrypted_ooxml_ole2(header_sample) or (
+        header_sample.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1") and _file_has_ole2_encryption_markers(file_path)
+    ):
         raise CustomException(
             status_code=422,
             detail="ERR_DOC_ENCRYPTED: 检测到密码加密的 OOXML OLE2 容器文档，请先解除密码保护",
@@ -981,8 +950,6 @@ def spec_diff_veto(tag_a: str, tag_b: str) -> bool:
 __all__ = [
     "precheck_upload",
     "precheck_upload_file",
-    "probe_image_red_seal",
-    "probe_image_skew_angle",
     "probe_text_garbled",
     "spec_diff_veto",
 ]

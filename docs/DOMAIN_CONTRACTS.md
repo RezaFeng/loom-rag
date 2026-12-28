@@ -101,8 +101,8 @@
 
 ### 3.2 跨算子数据契约与按 `build_uid` 隔离的对象存储契约
 
-- **流水线八类版本化契约**（定义于 [contracts.py](../app/pipelines/contracts.py) 与 [PIPELINES.md](PIPELINES.md) §3.1）：
-  `SourceRef` → `UnitStream`（`unit_stream/v1`）→ `UnifiedDOM`（五层 `ContentLayer` + 三级 `BBoxPrecision`）→ `ChunkRecord` → `IndexBundle`（`index_bundle/v1`）；在线检索链路传递 `QueryPlan` → `RecallHit` → `EvidenceSet`（`evidence_set/v1`，`_meta.citations` 与正文 `[ref:cN]` 物理隔离）。
+- **流水线版本化契约**（定义于 [contracts.py](../app/pipelines/contracts.py) 与 [PIPELINES.md](PIPELINES.md) §3.1）：
+  `SourceRef` → `UnifiedDOM`（`document_ir/v1`，原始扁平 2D `DOMNode` + `DocumentPage`，归并后为结构树；五层 `ContentLayer` + 三级 `BBoxPrecision`）→ `ChunkRecord` → `IndexBundle`（`index_bundle/v1`）；在线检索链路传递 `QueryPlan` → `RecallHit` → `EvidenceSet`（`evidence_set/v1`，`_meta.citations` 与正文 `[ref:cN]` 物理隔离）。
 - **对象存储路径规范（全面按构建隔离）**：
   - 原件桶 `kb-raw`：`{sha256[0:2]}/{sha256[2:4]}/{sha256}`（内容寻址去重，回收须经引用计数与宽限期复核）。
   - 归档包桶 `kb-docpack`：`{sha256[0:2]}/{sha256[2:4]}/{doc_uid}_v{doc_version}_{build_uid}.zip`（Indexed ZIP64，支持尾部 HTTP Range 随机读取；PR06 按 PR03 登记的映射校验、迁移旧对象并移除旧键读取。无法核实的对象隔离待复核）。

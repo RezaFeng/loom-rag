@@ -276,7 +276,7 @@ async def get_monitor_overview(
             "name": "文档与版面解析引擎",
             "status": "online",
             "badge": "在线",
-            "detail": "Docling / pypdfium2 / pikepdf",
+            "detail": "office-oxide / python-calamine / pdfplumber / pypdfium2 / pikepdf",
             "metric": "本地就绪",
         },
         {

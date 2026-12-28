@@ -9,7 +9,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
-import html as html_lib
 import inspect
 import json
 import math
@@ -77,7 +76,6 @@ from app.services.publication.transitions import (
 from app.services.releases.service import ensure_default_binding
 from app.services.vocabulary.concepts import link_chunks_to_ontology
 from app.services.vocabulary.tags import upsert_canonical_tags
-from app.utils.html_table import table_grid_from_rows_and_meta
 
 MAX_WINDOW_PAGES_HARD_LIMIT = 32
 DEFAULT_LEASE_TTL_SECONDS = 60
@@ -102,6 +100,7 @@ _FORMAT_PIPELINE_MAP: dict[DocumentFormat, dict[str, Any]] = {
     DocumentFormat.XLSX: DEFAULT_SPREADSHEET_INGEST_PIPELINE,
     DocumentFormat.XLSB: DEFAULT_SPREADSHEET_INGEST_PIPELINE,
     DocumentFormat.XLS: DEFAULT_SPREADSHEET_INGEST_PIPELINE,
+    DocumentFormat.ODS: DEFAULT_SPREADSHEET_INGEST_PIPELINE,
     DocumentFormat.CSV: DEFAULT_SPREADSHEET_INGEST_PIPELINE,
     DocumentFormat.MARKDOWN: DEFAULT_TEXT_INGEST_PIPELINE,
     DocumentFormat.HTML: DEFAULT_TEXT_INGEST_PIPELINE,
@@ -352,31 +351,26 @@ def _collect_table_html_entries(dom: UnifiedDOM) -> dict[str, bytes]:
         nonlocal counter
         for node in nodes:
             if getattr(node, "kind", None) == "table":
-                table_rows = getattr(node, "table_rows", None)
-                span_meta = getattr(node, "table_span_meta", None)
-                title = str(getattr(node, "title", "") or "").strip()
-                grid = table_grid_from_rows_and_meta(table_rows, span_meta, title=title) if table_rows else None
+                grid = getattr(node, "table_grid", None)
                 if grid is not None:
                     counter += 1
-                    html_doc = grid.to_html() + "\n"
-                    entries[f"tables/table_{counter}.html"] = html_doc.encode("utf-8")
-                elif getattr(node, "text", None):
-                    counter += 1
-                    rows_html: list[str] = []
-                    for line in str(node.text).splitlines():
-                        stripped = line.strip()
-                        if not stripped or set(stripped.replace("|", "").replace("-", "").replace(":", "").strip()) == set():
-                            continue
-                        cells = [html_lib.escape(c.strip()) for c in stripped.strip("|").split("|")]
-                        tag = "th" if not rows_html else "td"
-                        rows_html.append("<tr>" + "".join(f"<{tag}>{cell}</{tag}>" for cell in cells) + "</tr>")
-                    html_doc = f"<table>\n{''.join(rows_html)}\n</table>\n"
-                    entries[f"tables/table_{counter}.html"] = html_doc.encode("utf-8")
+                    entries[f"tables/table_{counter}.html"] = grid.to_html().encode("utf-8")
             children = getattr(node, "children", None)
             if isinstance(children, list) and children:
                 _walk(children)
 
     _walk(list(dom.root_nodes))
+    return entries
+
+
+def _collect_asset_entries(dom: UnifiedDOM) -> dict[str, bytes]:
+    """遍历 UnifiedDOM 资产表并按 ``asset_ref`` 路径归档原始媒体字节至 DocPack。"""
+    entries: dict[str, bytes] = {}
+    for asset in dom.assets.values():
+        if not asset.image_bytes:
+            continue
+        filename = asset.filename or f"{asset.asset_id}.bin"
+        entries[f"assets/{filename}"] = bytes(asset.image_bytes)
     return entries
 
 
@@ -799,7 +793,7 @@ async def run_ingest_worker_job(
             raw_sha256=doc_sha256,
             release_code=release_code,
             generation=generation,
-            schema_version="unit_stream/v1",
+            schema_version="document_ir/v1",
             build_uid=build_uid,
         )
         checkpoint_store = BuildCheckpointStore(
@@ -946,8 +940,8 @@ async def run_ingest_worker_job(
         operator_traces = [trace.to_dict() for trace in traces]
         schema_versions = {
             "source_ref": "source_ref/v1",
-            "unit_stream": "unit_stream/v1",
-            "dom": "unified_dom/v1",
+            "document_ir": "document_ir/v1",
+            "dom": "document_ir/v1",
             "chunk_set": "chunk_set/v1",
             "index_bundle": str(bundle.get("schema_version") or "index_bundle/v1"),
             "window_checkpoint": CHECKPOINT_SCHEMA_VERSION,
@@ -1008,12 +1002,14 @@ async def run_ingest_worker_job(
         }
 
         table_html_entries = _collect_table_html_entries(dom)
+        asset_entries = _collect_asset_entries(dom)
+        extra_pack_entries = {**table_html_entries, **asset_entries}
         zip_bytes = await asyncio.to_thread(
             build_indexed_zip64_docpack,
             manifest=docpack_manifest,
             dom_payload=dom_archive_payload,
             chunks_payload=chunks_archive_payload,
-            extra_entries=table_html_entries or None,
+            extra_entries=extra_pack_entries or None,
         )
         await storage.put_object(
             storage.bucket_docpack,

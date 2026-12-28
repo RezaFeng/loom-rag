@@ -36,6 +36,7 @@ from app.models.document import KbDocBuild, KbDocTree, KbDocument
 from app.pipelines.contracts import ChunkRecord, DOMNode, UnifiedDOM
 from app.schemas.mcp import JSONRPC_INVALID_PARAMS, get_mcp_tool_descriptors
 from app.services.publication.tables import persist_structured_tables_for_build
+from app.utils.html_table import table_grid_from_rows_and_meta
 from app.utils.uuid_tools import deterministic_uuid5, generate_uuid7
 from tests.fakes import DeterministicEmbeddingGateway, InMemoryOpenSearchGateway
 from tests.fakes.docpack_helper import index_test_chunks, write_test_docpack
@@ -185,7 +186,7 @@ def _seed_full_mcp_fixture(*, tenant_id: str, kb_id: str, settings: BaseConfig) 
                         level=1,
                         layer=ContentLayer.BODY,
                         page_no=2,
-                        table_rows=table_rows,
+                        table_grid=table_grid_from_rows_and_meta(table_rows),
                     ),
                 ],
                 total_tokens=260,

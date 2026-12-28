@@ -12,11 +12,8 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
-import docx
 import duckdb
-import openpyxl
 import pikepdf
-import pptx
 import pytest
 from PIL import Image
 
@@ -26,9 +23,6 @@ from app.core.custom_exception import CustomException
 from app.core.enums import BBoxPrecision, ContentLayer, VisionProviderKind
 from app.documents.chunker import chunk_unified_dom
 from app.documents.decoders import (
-    DecodedBlock,
-    DecodedDocument,
-    DecodedPage,
     DocumentFormat,
     decode_csv,
     decode_document,
@@ -55,7 +49,7 @@ from app.documents.table_store import (
     serialize_columnar_table,
     validate_readonly_duckdb_sql,
 )
-from app.documents.window_runner import VisionResolvedPage, WindowBudgetConfig, WindowedPassRunner
+from app.documents.window_runner import VisionResolvedPage, WindowBudgetConfig, WindowedPassRunner, _grid_from_rows
 from app.integrations.vision_spi import (
     MinerUProvider,
     PaddleOCRProvider,
@@ -65,7 +59,7 @@ from app.integrations.vision_spi import (
     VisionRoutingState,
 )
 from app.pipelines.compiler import compile_pipeline
-from app.pipelines.contracts import SourceRef
+from app.pipelines.contracts import DocumentPage, DOMNode, SourceRef, UnifiedDOM
 from app.pipelines.executor import execute_pipeline
 from app.pipelines.templates import DEFAULT_PDF_INGEST_PIPELINE
 from tests.fakes import (
@@ -122,51 +116,47 @@ def _make_pdf_bytes(page_texts: list[str | None], *, encrypt_password: str | Non
 
 
 def _make_docx_bytes() -> bytes:
-    document = docx.Document()
-    document.add_heading("1 核心设备运维总则", level=1)
-    document.add_paragraph("本规程适用于 220kV 核心装置运行维护与故障处置。")
-    tbl = document.add_table(rows=3, cols=3)
-    headers = ["设备编号", "额定电压", "状态"]
-    rows = [["TX-001", "220kV", "运行"], ["TX-002", "110kV", "备用"]]
-    for c_idx, h in enumerate(headers):
-        tbl.rows[0].cells[c_idx].text = h
-    for r_idx, row in enumerate(rows, start=1):
-        for c_idx, val in enumerate(row):
-            tbl.rows[r_idx].cells[c_idx].text = val
-    buf = io.BytesIO()
-    document.save(buf)
-    return buf.getvalue()
+    from tests.fixtures.office_builders import (
+        build_docx_bytes,
+        docx_paragraph_xml,
+        docx_table_xml,
+    )
+
+    body_xml = (
+        docx_paragraph_xml("1 核心设备运维总则", style="Heading1")
+        + docx_paragraph_xml("本规程适用于 220kV 核心装置运行维护与故障处置。")
+        + docx_table_xml(
+            [
+                ["设备编号", "额定电压", "状态"],
+                ["TX-001", "220kV", "运行"],
+                ["TX-002", "110kV", "备用"],
+            ],
+        )
+    )
+    return build_docx_bytes(body_xml)
 
 
 def _make_xlsx_bytes() -> bytes:
-    wb = openpyxl.Workbook()
-    ws = wb.active
-    assert ws is not None
-    ws.title = "设备台账"
-    ws.append(["设备编号", "额定容量", "损耗"])
-    ws.append(["TX-101", "180MVA", "12.5kW"])
-    ws.append(["TX-102", "240MVA", "15.2kW"])
-    ws2 = wb.create_sheet("试验记录")
-    ws2.append(["项目", "测试值"])
-    ws2.append(["绝缘电阻", "5000MΩ"])
-    buf = io.BytesIO()
-    wb.save(buf)
-    return buf.getvalue()
+    from tests.fixtures.office_builders import build_xlsx_sheets_bytes
+
+    return build_xlsx_sheets_bytes(
+        [
+            ("设备台账", [["设备编号", "额定容量", "损耗"], ["TX-101", "180MVA", "12.5kW"], ["TX-102", "240MVA", "15.2kW"]], []),
+            ("试验记录", [["项目", "测试值"], ["绝缘电阻", "5000MΩ"]], []),
+        ],
+    )
 
 
 def _make_pptx_bytes() -> bytes:
-    prs = pptx.Presentation()
-    slide_layout = prs.slide_layouts[1]
-    slide1 = prs.slides.add_slide(slide_layout)
-    slide1.shapes.title.text = "季度安全通报"
-    slide1.placeholders[1].text = "第一页核心结论：生产系统零故障。"
-    slide1.notes_slide.notes_text_frame.text = "演讲者备注：强调操作票核验。"
-    slide2 = prs.slides.add_slide(slide_layout)
-    slide2.shapes.title.text = "整改计划"
-    slide2.placeholders[1].text = "第二页整改项：完善参数定值复核。"
-    buf = io.BytesIO()
-    prs.save(buf)
-    return buf.getvalue()
+    from tests.fixtures.office_builders import build_pptx_bytes
+
+    return build_pptx_bytes(
+        [
+            ("季度安全通报", ["第一页核心结论：生产系统零故障。"]),
+            ("整改计划", ["第二页整改项：完善参数定值复核。"]),
+        ],
+        notes={0: "演讲者备注：强调操作票核验。"},
+    )
 
 
 def _make_ofd_with_signature_bytes() -> bytes:
@@ -369,7 +359,7 @@ def test_pr10_ac02_office_formats_ofd_signatures_and_honest_failure() -> None:
     assert d_pptx.doc_format == DocumentFormat.PPTX
     assert d_pptx.page_count == 2
     assert "季度安全通报" in d_pptx.pages[0].raw_text
-    assert any("演讲者备注" in b.text for b in d_pptx.pages[0].notes_blocks)
+    assert any(n.layer == ContentLayer.NOTES and "演讲者备注" in n.text for n in d_pptx.root_nodes)
     assert "整改计划" in d_pptx.pages[1].raw_text
 
     d_ofd = decode_ofd(_make_ofd_with_signature_bytes())
@@ -384,17 +374,22 @@ def test_pr10_ac02_office_formats_ofd_signatures_and_honest_failure() -> None:
     assert sig["seal_page_ref"] == "1"
     assert sig["seal_boundary"] == "120 200 42 42"
 
-    # .xlsb 工具版本出处与损坏容器诚实报错
+    # .xlsb 工具版本出处（python-calamine 单轨）与损坏容器诚实报错
+    from tests.fixtures.office_builders import build_xlsb_bytes
+
     xlsb_tool, xlsb_ver = resolve_decoder_provenance(DocumentFormat.XLSB)
-    assert xlsb_tool == "pyxlsb+calamine"
+    assert xlsb_tool == "python-calamine"
     assert xlsb_ver
+    d_xlsb = decode_document("sample.xlsb", build_xlsb_bytes())
+    assert d_xlsb.doc_format == DocumentFormat.XLSB
+    assert d_xlsb.decoder_tool == "python-calamine"
+    assert d_xlsb.decoder_version
     empty_xlsb_buf = io.BytesIO()
     with zipfile.ZipFile(empty_xlsb_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("xl/workbook.bin", b"\x00\x01\x02")
-    d_xlsb = decode_document("sample.xlsb", empty_xlsb_buf.getvalue())
-    assert d_xlsb.doc_format == DocumentFormat.XLSB
-    assert d_xlsb.decoder_tool == "pyxlsb+calamine"
-    assert d_xlsb.decoder_version
+    with pytest.raises(CustomException) as exc_corrupt_xlsb:
+        decode_document("sample.xlsb", empty_xlsb_buf.getvalue())
+    assert exc_corrupt_xlsb.value.custom_code == 42204
     with pytest.raises(CustomException) as exc_bad_xlsb:
         precheck_upload(
             b"PK\x03\x04corrupt-xlsb-payload",
@@ -610,73 +605,78 @@ def test_pr10_ac04_vision_budget_zero_and_mid_window_outage_strict_vs_partial() 
 
 def test_pr10_ac05_cross_window_32_33_continuation_and_13_row_rowspan_safecut() -> None:
     """PR10-AC05: 验证 32->33 页跨窗续表与 13 行 rowspan 合并组保留表头、合并范围、顺序与原页坐标，零重行漏行。"""
-    pages: list[DecodedPage] = []
+    pages: list[DocumentPage] = []
+    raw_nodes: list[DOMNode] = []
     for pno in range(1, 32):
         txt = f"第 {pno} 页正文：系统运行规范第 {pno} 条。"
-        pages.append(
-            DecodedPage(
-                page_no=pno,
-                blocks=[DecodedBlock(kind="paragraph", text=txt, layer=ContentLayer.BODY)],
-                raw_text=txt,
-                visible_char_count=len(txt),
-            ),
-        )
+        pages.append(DocumentPage(page_no=pno, raw_text=txt, is_scan_page=False, visible_char_count=len(txt)))
 
     # 第 32 页（窗口 0 末页）：表头 + 13 行 rowspan 合并组的前 7 行（row 1..7）
     p32_rows = [["保护分组", "定值项", "整定值"]]
-    p32_vmerge: list[list[int]] = []
     for idx in range(1, 8):
         if idx == 1:
             p32_rows.append(["差动保护组A", f"定值项-{idx:02d}", f"{idx * 10}ms"])
         else:
             p32_rows.append(["^", f"定值项-{idx:02d}", f"{idx * 10}ms"])
-            p32_vmerge.append([idx, 0])
+    p32_grid = _grid_from_rows(p32_rows, page_no=32, explicit_vmerge_only=False)
+    assert p32_grid is not None
 
-    pages.append(
-        DecodedPage(
-            page_no=32,
-            blocks=[
-                DecodedBlock(kind="heading", title="附表A 继保定值跨页明细", text="附表A 继保定值跨页明细", level=2),
-                DecodedBlock(
-                    kind="table",
-                    title="附表A 继保定值跨页明细",
-                    text="\n".join(" | ".join(r) for r in p32_rows),
-                    table_rows=p32_rows,
-                    table_span_meta={"vmerge_coords": p32_vmerge, "explicit_vmerge_only": True},
-                ),
-            ],
-            raw_text="附表A 继保定值跨页明细",
-            visible_char_count=30,
-        ),
+    pages.append(DocumentPage(page_no=32, raw_text="附表A 继保定值跨页明细", is_scan_page=False, visible_char_count=30))
+    raw_nodes.extend(
+        [
+            DOMNode(
+                node_id="raw-h32",
+                parent_id=None,
+                kind="heading",
+                title="附表A 继保定值跨页明细",
+                text="附表A 继保定值跨页明细",
+                level=2,
+                page_no=32,
+            ),
+            DOMNode(
+                node_id="raw-t32",
+                parent_id=None,
+                kind="table",
+                title="附表A 继保定值跨页明细",
+                text="\n".join(" | ".join(r) for r in p32_rows),
+                page_no=32,
+                table_grid=p32_grid,
+            ),
+        ],
     )
 
     # 第 33 页（窗口 1 首页）：重复表头 + 13 行 rowspan 合并组的后 6 行（row 8..13）+ 独立分组第 14 行
-    p33_rows = [["保护分组", "定值项", "整定值"]]
-    p33_vmerge: list[list[int]] = []
-    for offset, idx in enumerate(range(8, 14), start=1):
-        p33_rows.append(["^", f"定值项-{idx:02d}", f"{idx * 10}ms"])
-        p33_vmerge.append([offset, 0])
+    p33_rows = [["保护分组", "定值项", "整定值"]] + [["^", f"定值项-{idx:02d}", f"{idx * 10}ms"] for idx in range(8, 14)]
     p33_rows.append(["后备保护组B", "定值项-14", "140ms"])
+    p33_grid = _grid_from_rows(p33_rows, page_no=33, explicit_vmerge_only=False, fold_caret_spans=False)
+    assert p33_grid is not None
 
-    pages.append(
-        DecodedPage(
+    pages.append(DocumentPage(page_no=33, raw_text="续表 附表A 继保定值跨页明细", is_scan_page=False, visible_char_count=30))
+    raw_nodes.append(
+        DOMNode(
+            node_id="raw-t33",
+            parent_id=None,
+            kind="table",
+            title="续表 附表A 继保定值跨页明细",
+            text="\n".join(" | ".join(r) for r in p33_rows),
             page_no=33,
-            blocks=[
-                DecodedBlock(
-                    kind="table",
-                    title="续表 附表A 继保定值跨页明细",
-                    text="\n".join(" | ".join(r) for r in p33_rows),
-                    table_rows=p33_rows,
-                    table_span_meta={"vmerge_coords": p33_vmerge, "explicit_vmerge_only": True},
-                ),
-            ],
-            raw_text="续表 附表A 继保定值跨页明细",
-            visible_char_count=30,
+            table_grid=p33_grid,
         ),
     )
 
-    decoded = DecodedDocument(doc_format=DocumentFormat.PDF, pages=pages, full_text="", page_count=len(pages))
-    source = SourceRef("cross33.pdf", "application/pdf", "f" * 64, 1024, b"%PDF-1.4", "raw/cross33.pdf")
+    decoded = UnifiedDOM(
+        doc_title="cross33.pdf",
+        std_series_key=None,
+        std_year=None,
+        is_draft=False,
+        root_nodes=raw_nodes,
+        source=SourceRef("cross33.pdf", "application/pdf", "f" * 64, 1024, b"%PDF-1.4", "raw/cross33.pdf"),
+        input_family="pdf_ofd",
+        doc_format="pdf",
+        pages=pages,
+    )
+    source = decoded.source
+    assert source is not None
     runner = WindowedPassRunner(budget=WindowBudgetConfig(max_window_pages=32))
     dom, checkpoints = runner.run_sync(decoded, source=source, doc_title="cross33.pdf")
 
@@ -696,18 +696,23 @@ def test_pr10_ac05_cross_window_32_33_continuation_and_13_row_rowspan_safecut() 
     _collect_tables(dom.root_nodes)
     assert len(tables) == 1, "第 32、33 页续表应缝合为唯一表格节点"
     tbl_node = tables[0]
+    table_grid = tbl_node.table_grid
+    assert table_grid is not None
     # 1 行表头 + 14 行数据（零重行、零漏行）
-    assert len(tbl_node.table_rows) == 15
-    assert tbl_node.table_rows[0] == ["保护分组", "定值项", "整定值"]
-    assert tbl_node.table_span_meta is not None
-    assert tbl_node.table_span_meta["page_nos"] == [32, 33]
-    assert len(tbl_node.table_span_meta["row_pages"]) == 15
-    assert tbl_node.table_span_meta["row_pages"][1]["page_no"] == 32
-    assert tbl_node.table_span_meta["row_pages"][8]["page_no"] == 33
+    expanded_rows = table_grid.to_expanded_rows()
+    assert len(expanded_rows) == 15
+    assert expanded_rows[0] == ["保护分组", "定值项", "整定值"]
+    assert table_grid.row_pages[1] == 32
+    assert table_grid.row_pages[8] == 33
 
     # 编译逻辑网格并验证 13 行 rowspan 合并组完整性与 safeCut 切块无丢行
-    vmerge_set = {(int(r), int(c)) for r, c in tbl_node.table_span_meta["vmerge_coords"]}
-    grid = compile_logical_table(tbl_node.table_rows, vmerge_coords=vmerge_set)
+    rows, explicit_header_rows, vmerge_set, allow_caret_sentinel = table_grid.compile_inputs()
+    grid = compile_logical_table(
+        rows,
+        explicit_header_rows=explicit_header_rows,
+        vmerge_coords=vmerge_set,
+        allow_caret_sentinel=allow_caret_sentinel,
+    )
     assert grid is not None
     assert len(grid.logical_rows) == 14
     assert len(grid.rowspan_groups) == 2

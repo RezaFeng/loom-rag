@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import re
+import statistics
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -28,9 +29,28 @@ _TOC_STYLE_RE = re.compile(
     re.IGNORECASE,
 )
 _EXPLICIT_HEADING_STYLE_RE = re.compile(
-    r"^(?:heading\s*([1-9])|标题\s*([1-9])|title|subtitle)$",
+    r"^(?:heading\s*([1-9])|标题\s*([1-9一二三四五六七八九])|title|subtitle)$",
     re.IGNORECASE,
 )
+_CN_HEADING_LEVEL_TOKEN_RE = re.compile(
+    r"(?:第?([一二三四五六七八九1-9])级|level\s*([1-9]))\s*(?:标题|题名|标题样式)",
+    re.IGNORECASE,
+)
+_CN_STRUCTURAL_STYLE_RE = re.compile(
+    r"(?:章|篇|部分|chapter|part)\s*(?:标题|题名|名|样式)|(?:节|section)\s*(?:标题|题名|名)|(?:条|clause)\s*(?:标题|题名)",
+    re.IGNORECASE,
+)
+_CN_DIGIT_LEVEL_MAP: dict[str, int] = {
+    "一": 1,
+    "二": 2,
+    "三": 3,
+    "四": 4,
+    "五": 5,
+    "六": 6,
+    "七": 7,
+    "八": 8,
+    "九": 9,
+}
 _LIST_STYLE_RE = re.compile(
     r"(?:list\s*(?:paragraph|bullet|number)|列表段落|项目符号|编号列表)",
     re.IGNORECASE,
@@ -392,16 +412,35 @@ def _parse_explicit_style_level(style_name: str, raw_level: int) -> int | None:
     if not cleaned:
         return None
     match = _EXPLICIT_HEADING_STYLE_RE.match(cleaned)
-    if match is None:
-        return None
-    lvl_str = match.group(1) or match.group(2)
-    if lvl_str and lvl_str.isdigit():
-        return max(1, min(_MAX_HEADING_LEVEL, int(lvl_str)))
-    if cleaned.lower() == "title":
+    if match is not None:
+        lvl_str = match.group(1) or match.group(2)
+        if lvl_str:
+            if lvl_str.isdigit():
+                return max(1, min(_MAX_HEADING_LEVEL, int(lvl_str)))
+            mapped = _CN_DIGIT_LEVEL_MAP.get(lvl_str)
+            if mapped is not None:
+                return max(1, min(_MAX_HEADING_LEVEL, mapped))
+        if cleaned.lower() == "title":
+            return 1
+        if cleaned.lower() == "subtitle":
+            return 2
+        return max(1, min(_MAX_HEADING_LEVEL, raw_level)) if raw_level > 0 else 1
+
+    level_token_match = _CN_HEADING_LEVEL_TOKEN_RE.search(cleaned)
+    if level_token_match is not None:
+        token = level_token_match.group(1) or level_token_match.group(2) or ""
+        lvl = int(token) if token.isdigit() else _CN_DIGIT_LEVEL_MAP.get(token, 1)
+        return max(1, min(_MAX_HEADING_LEVEL, lvl))
+
+    structural_match = _CN_STRUCTURAL_STYLE_RE.search(cleaned)
+    if structural_match is not None:
+        matched_name = structural_match.group(0).lower()
+        if "节" in matched_name or "section" in matched_name:
+            return 2
+        if "条" in matched_name or "clause" in matched_name:
+            return 3
         return 1
-    if cleaned.lower() == "subtitle":
-        return 2
-    return max(1, min(_MAX_HEADING_LEVEL, raw_level)) if raw_level > 0 else 1
+    return None
 
 
 def is_pseudo_heading(
@@ -454,7 +493,7 @@ def is_pseudo_heading(
         if _cjk_char_len(dot_rest) > 18 or "，" in dot_rest or _is_normative_clause_sentence(dot_rest, allow_short_modal=True):
             return True
 
-    is_explicit_style = source_lower in ("explicit_style", "docling_title") or (_parse_explicit_style_level(style_clean, 0) is not None)
+    is_explicit_style = source_lower == "explicit_style" or (_parse_explicit_style_level(style_clean, 0) is not None)
     vis_len = _visible_char_len(stripped)
     cjk_len = _cjk_char_len(stripped)
     comma_count = stripped.count("，") + stripped.count(",")
@@ -538,15 +577,15 @@ def detect_heading_multisignal(
         if family in ("cn_clause", "cn_enum_l1", "cn_enum_l2") and _cjk_char_len(collapsed) > 26:
             return None
         resolved_lvl = prefix_level
-        if raw_level > 0 and source_lower in ("explicit_style", "docling_title") and not family.startswith("num_l"):
+        if raw_level > 0 and source_lower in ("explicit_style", "native_heading") and not family.startswith("num_l"):
             resolved_lvl = max(1, min(_MAX_HEADING_LEVEL, raw_level))
         return max(1, min(_MAX_HEADING_LEVEL, resolved_lvl)), collapsed, family
 
-    if explicit_lvl is not None or source_lower in ("explicit_style", "docling_title"):
+    if explicit_lvl is not None or source_lower == "explicit_style":
         lvl = explicit_lvl if explicit_lvl is not None else (max(1, min(_MAX_HEADING_LEVEL, raw_level)) if raw_level > 0 else 1)
         return lvl, collapsed, "explicit_style"
 
-    if source_lower in ("outline_lvl", "docling_section") and raw_level > 0:
+    if source_lower in ("outline_lvl", "native_heading") and raw_level > 0:
         return max(1, min(_MAX_HEADING_LEVEL, raw_level)), collapsed, "outline_lvl"
 
     return None
@@ -883,7 +922,7 @@ def _merge_broken_headings_in_stream(
                     joined_num_title = _collapse_spaces(f"{curr_text} {nxt_text}")
                     detected_num = detect_heading_multisignal(
                         joined_num_title,
-                        style_name=_get_node_meta_str(curr, "style_name"),
+                        style_name=curr.style_name,
                         heading_source=_get_node_meta_str(curr, "heading_source"),
                         raw_level=0,
                     )
@@ -904,8 +943,8 @@ def _merge_broken_headings_in_stream(
                     joined_title = _collapse_spaces(f"{curr_text}{joiner}{nxt_text}")
                     detected = detect_heading_multisignal(
                         joined_title,
-                        style_name=_get_node_meta_str(curr, "style_name"),
-                        heading_source=_get_node_meta_str(curr, "heading_source") or ("docling_section" if curr.kind == "heading" else ""),
+                        style_name=curr.style_name,
+                        heading_source=_get_node_meta_str(curr, "heading_source") or ("native_heading" if curr.kind == "heading" else ""),
                         raw_level=curr.level if curr.kind == "heading" else 0,
                     )
                     if detected is not None:
@@ -1209,6 +1248,64 @@ def normalize_heading_levels_in_dom(dom: UnifiedDOM) -> int:
     return normalized_count
 
 
+def _promote_styled_and_typographic_headings(stream_nodes: Sequence[DOMNode]) -> int:
+    """直接消费 DOMNode.style_name/font_size_pt/is_bold 将国标中文自定义样式与无编号排版标题提拔为标题节点。"""
+    body_font_sizes: list[float] = []
+    for node in stream_nodes:
+        if node.layer != ContentLayer.BODY:
+            continue
+        if node.kind in ("paragraph", "heading") and isinstance(node.font_size_pt, (int, float)) and node.font_size_pt > 0:
+            body_font_sizes.append(float(node.font_size_pt))
+    body_base_size: float | None = statistics.median(body_font_sizes) if body_font_sizes else None
+
+    candidates: list[tuple[DOMNode, str, int | None]] = []
+    typography_sizes: set[float] = set()
+    for node in stream_nodes:
+        if node.layer != ContentLayer.BODY or node.kind != "paragraph":
+            continue
+        text = node.text.strip()
+        if not text or "\n" in text:
+            continue
+        style_level = _parse_explicit_style_level(node.style_name, 0) if node.style_name.strip() else None
+        typography_level: int | None = None
+        if (
+            style_level is None
+            and node.is_bold
+            and isinstance(node.font_size_pt, (int, float))
+            and node.font_size_pt > 0
+            and (body_base_size is None or float(node.font_size_pt) >= body_base_size * 1.15)
+        ):
+            typography_level = 0
+            typography_sizes.add(round(float(node.font_size_pt), 2))
+        if style_level is None and typography_level is None:
+            continue
+        if is_pseudo_heading(text, heading_source="explicit_style" if style_level is not None else "", style_name=node.style_name):
+            continue
+        candidates.append((node, text, style_level))
+
+    sorted_sizes = sorted(typography_sizes, reverse=True)
+    size_to_level = {size: min(_MAX_HEADING_LEVEL, idx + 1) for idx, size in enumerate(sorted_sizes)}
+
+    promoted = 0
+    for node, text, style_level in candidates:
+        if style_level is not None:
+            level = style_level
+            source_tag = "explicit_style"
+        else:
+            size_key = round(float(node.font_size_pt or 0.0), 2)
+            level = size_to_level.get(size_key, 2)
+            source_tag = "typography"
+        if is_pseudo_heading(text, heading_source=source_tag, style_name=node.style_name):
+            continue
+        node.kind = "heading"
+        node.title = _collapse_spaces(text)
+        node.text = ""
+        node.level = max(1, min(_MAX_HEADING_LEVEL, level))
+        _set_node_meta_value(node, "heading_source", source_tag)
+        promoted += 1
+    return promoted
+
+
 def repair_dom_structure(
     dom: UnifiedDOM,
     *,
@@ -1277,6 +1374,8 @@ def repair_dom_structure(
                 outline_entries.append(entry)
                 seen_outline_norms.add(entry.norm_key)
 
+    _promote_styled_and_typographic_headings(stream_nodes)
+
     if hasattr(dom, "outline") and outline_entries and not getattr(dom, "outline", None):
         dom.outline = [
             {
@@ -1325,7 +1424,7 @@ def repair_dom_structure(
             if is_pseudo_heading(
                 cand_title,
                 heading_source=_get_node_meta_str(node, "heading_source"),
-                style_name=_get_node_meta_str(node, "style_name"),
+                style_name=node.style_name,
             ):
                 _demote_heading_node_to_paragraph(node)
                 pseudo_headings_demoted += 1

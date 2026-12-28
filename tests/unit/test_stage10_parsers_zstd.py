@@ -2,7 +2,7 @@
 # @Time    : 2026-12-25 11:30:00
 # @Author  : yangyuexiong
 # @File    : test_stage10_parsers_zstd.py
-"""Stage 10 Slice 4 测试：DocPack Zstd Codec 93、xxhash64、离线 Docling、PDFium/QPDF、Pillow L2 探针与成熟格式解码器。"""
+"""Stage 10 Slice 4 测试：DocPack Zstd Codec 93、xxhash64、office-oxide/calamine/pdfium 原生解码、Pillow L2 探针与成熟格式解码器。"""
 
 from __future__ import annotations
 
@@ -10,20 +10,15 @@ import asyncio
 import hashlib
 import io
 import json
-import os
 import struct
 import zipfile
 import zlib
 from typing import Any
 
-import docx
-import openpyxl
 import pikepdf
-import pptx
 import pytest
 import xxhash
 import zstandard
-from docling_core.types.doc import BoundingBox, CoordOrigin, DocItemLabel, DoclingDocument, ProvenanceItem, Size
 from PIL import Image, ImageDraw
 
 from app.components.parsing import build_ingest_handlers
@@ -32,26 +27,18 @@ from app.core.enums import ContentLayer
 from app.documents.decoders import (
     DocumentFormat,
     decode_document,
-    decode_docx,
     decode_html,
     decode_ofd,
     decode_pdf,
-    decode_pptx,
     decode_text_or_markdown,
-    decode_xls,
-    decode_xlsb,
-    decode_xlsx,
     extract_pdf_outline,
     extract_pdf_page_text_and_bboxes,
     is_encrypted_ooxml_ole2,
+    probe_image_red_seal,
+    probe_image_skew_angle,
     render_pdf_page_jpeg_aligned,
     render_pdf_page_png,
     slice_sub_pdf,
-)
-from app.documents.docling_adapter import (
-    adapt_docling_document_to_pages,
-    adapt_docling_document_to_unit_stream,
-    convert_bytes_with_docling,
 )
 from app.documents.docpack import (
     ZIP_METHOD_DEFLATE,
@@ -61,7 +48,7 @@ from app.documents.docpack import (
     build_indexed_zip64_docpack,
     zstd_decompress_bounded,
 )
-from app.documents.precheck import precheck_upload, probe_image_red_seal, probe_image_skew_angle
+from app.documents.precheck import precheck_upload
 from app.documents.preview import PNG_MAGIC, render_page_preview
 from app.documents.tagging import compute_skeleton_template_hash, normalize_h1_skeleton
 from app.pipelines.contracts import SourceRef
@@ -131,207 +118,73 @@ def _build_real_pdf_bytes(
 
 
 def _build_real_docx_bytes() -> bytes:
-    """使用 ``python-docx`` 构造含页眉页脚、标题、正文与合并单元格表格的真实 DOCX。"""
-    doc = docx.Document()
-    doc.sections[0].header.paragraphs[0].text = "ENTERPRISE HEADER FURNITURE"
-    doc.sections[0].footer.paragraphs[0].text = "CONFIDENTIAL FOOTER FURNITURE"
-    doc.add_heading("Architecture Specification", level=1)
-    doc.add_paragraph("Docling offline adapter converts office layouts into normalized blocks.")
-    table = doc.add_table(rows=3, cols=2)
-    table.cell(0, 0).text = "Region"
-    table.cell(0, 1).text = "SLO"
-    table.cell(1, 0).text = "Core"
-    table.cell(1, 1).text = "99.95%"
-    table.cell(2, 0).text = "Edge"
-    table.cell(2, 1).text = "99.90%"
-    table.cell(1, 0).merge(table.cell(2, 0))
-    buf = io.BytesIO()
-    doc.save(buf)
-    return buf.getvalue()
+    """使用共享构建器构造含页眉页脚、标题、正文与纵向合并单元格表格的 DOCX。"""
+    from tests.fixtures.office_builders import (
+        build_docx_bytes,
+        docx_paragraph_xml,
+        docx_table_xml,
+    )
+
+    body_xml = (
+        docx_paragraph_xml("Architecture Specification", style="Heading1")
+        + docx_paragraph_xml("Native office_oxide conversion into normalized 2D DOM blocks.")
+        + docx_table_xml(
+            [
+                ["Region", "SLO"],
+                ["Core", "99.95%"],
+                ["Edge", "99.90%"],
+            ],
+            merges=[(1, 0, 2, 1)],
+        )
+    )
+    return build_docx_bytes(
+        body_xml,
+        header_text="ENTERPRISE HEADER FURNITURE",
+        footer_text="CONFIDENTIAL FOOTER FURNITURE",
+    )
 
 
 def _build_real_pptx_bytes() -> bytes:
-    """使用 ``python-pptx`` 构造含多页幻灯片与演讲者备注的真实 PPTX。"""
-    prs = pptx.Presentation()
-    slide1 = prs.slides.add_slide(prs.slide_layouts[1])
-    slide1.shapes.title.text = "Slide One Overview"
-    slide1.placeholders[1].text = "Primary slide body content for Docling extraction."
-    slide1.notes_slide.notes_text_frame.text = "PRIVATE_SPEAKER_NOTES_771"
+    """使用共享构建器构造含多页幻灯片与演讲者备注的 PPTX。"""
+    from tests.fixtures.office_builders import build_pptx_bytes
 
-    slide2 = prs.slides.add_slide(prs.slide_layouts[1])
-    slide2.shapes.title.text = "Slide Two Details"
-    slide2.placeholders[1].text = "Second slide engineering metrics."
-    buf = io.BytesIO()
-    prs.save(buf)
-    return buf.getvalue()
+    return build_pptx_bytes(
+        [
+            ("Slide One Overview", ["Primary slide body content for native extraction."]),
+            ("Slide Two Details", ["Second slide engineering metrics."]),
+        ],
+        notes={0: "PRIVATE_SPEAKER_NOTES_771"},
+    )
 
 
 def _build_real_xlsx_bytes() -> bytes:
-    """使用 ``openpyxl`` 构造含可见表（合并单元格）、无合并快速表及隐藏工作表的真实 XLSX。"""
-    wb = openpyxl.Workbook()
-    ws1 = wb.active
-    assert ws1 is not None
-    ws1.title = "MergedMetrics"
-    ws1["A1"] = "Cluster Summary"
-    ws1.merge_cells("A1:B1")
-    ws1["A2"] = "Core"
-    ws1["B2"] = 120
-    ws1["B3"] = 140
-    ws1.merge_cells("A2:A3")
+    """构造含合并表、普通表与隐藏工作表的 XLSX。"""
+    from tests.fixtures.office_builders import build_xlsx_sheets_bytes
 
-    ws2 = wb.create_sheet(title="FastPlain")
-    ws2.append(["Metric", "Threshold"])
-    ws2.append(["latency_ms", 150])
-    ws2.append(["rps", 2000])
-
-    ws3 = wb.create_sheet(title="HiddenAudit")
-    ws3.sheet_state = "hidden"
-    ws3.append(["SecretCol", "InternalFlag"])
-    ws3.append(["HIDDEN_SHEET_TOKEN_99", "YES"])
-
-    buf = io.BytesIO()
-    wb.save(buf)
-    return buf.getvalue()
-
-
-def _build_minimal_xlsb_bytes() -> bytes:
-    """构造最小合法 BIFF12 XLSB 压缩包（含 workbook.bin、sharedStrings.bin 与 sheet1.bin）。"""
-
-    def _biff12_varint(val: int) -> bytes:
-        out = bytearray()
-        while True:
-            byte = val & 0x7F
-            val >>= 7
-            if val:
-                out.append(byte | 0x80)
-            else:
-                out.append(byte)
-                break
-        return bytes(out)
-
-    def _rec(rec_id: int, payload: bytes) -> bytes:
-        return _biff12_varint(rec_id) + _biff12_varint(len(payload)) + payload
-
-    def _wstr(text: str) -> bytes:
-        enc = text.encode("utf-16-le")
-        return struct.pack("<I", len(text)) + enc
-
-    wb_bin = _rec(0x009C, struct.pack("<II", 0, 1) + _wstr("rId1") + _wstr("BinarySheet"))
-    wb_rels = (
-        b'<?xml version="1.0" encoding="UTF-8"?>'
-        b'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
-        b'<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.bin"/>'
-        b"</Relationships>"
+    return build_xlsx_sheets_bytes(
+        [
+            (
+                "MergedMetrics",
+                [
+                    ["Cluster Summary", None],
+                    ["Core", 120],
+                    [None, 140],
+                ],
+                [(0, 0, 1, 2), (1, 0, 2, 1)],
+            ),
+            (
+                "FastPlain",
+                [["Metric", "Threshold"], ["latency_ms", 150], ["rps", 2000]],
+                [],
+            ),
+            (
+                "HiddenAudit",
+                [["SecretCol", "InternalFlag"], ["HIDDEN_SHEET_TOKEN_99", "YES"]],
+                [],
+            ),
+        ],
+        hidden_sheets=["HiddenAudit"],
     )
-    sst_bin = _rec(0x0013, b"\x00" + _wstr("MetricKey")) + _rec(0x0013, b"\x00" + _wstr("XLSB_VALUE_42"))
-    sheet_bin = _rec(0x0000, struct.pack("<I", 0)) + _rec(0x0007, struct.pack("<III", 0, 0, 0)) + _rec(0x0007, struct.pack("<III", 1, 0, 1))
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("xl/workbook.bin", wb_bin)
-        zf.writestr("xl/_rels/workbook.bin.rels", wb_rels)
-        zf.writestr("xl/sharedStrings.bin", sst_bin)
-        zf.writestr("xl/worksheets/sheet1.bin", sheet_bin)
-    return buf.getvalue()
-
-
-def _build_ole2_compound(streams: dict[str, bytes]) -> bytes:
-    """构造最小合法 MS-CFB OLE2 复合文档容器（可被 ``olefile.OleFileIO`` 解析）。"""
-    sector_size = 512
-    dir_sid = 1
-    next_sid = 2
-    stream_meta: list[tuple[str, int, bytes, int]] = []
-    for name, payload in streams.items():
-        # 统一扩充到 >=4096 字节以免依赖 MiniFAT 链，确保 olefile 100% 兼容
-        padded_len = max(len(payload), 4096)
-        n_sec = (padded_len + sector_size - 1) // sector_size
-        stream_meta.append((name, next_sid, payload, n_sec))
-        next_sid += n_sec
-    total_sectors = next_sid
-
-    header = bytearray(sector_size)
-    header[0:8] = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
-    struct.pack_into("<H", header, 0x18, 0x003E)
-    struct.pack_into("<H", header, 0x1A, 0x0003)
-    struct.pack_into("<H", header, 0x1C, 0xFFFE)
-    struct.pack_into("<H", header, 0x1E, 9)
-    struct.pack_into("<H", header, 0x20, 6)
-    struct.pack_into("<I", header, 0x2C, 1)
-    struct.pack_into("<I", header, 0x30, dir_sid)
-    struct.pack_into("<I", header, 0x38, 0x00001000)
-    struct.pack_into("<I", header, 0x3C, 0xFFFFFFFE)
-    struct.pack_into("<I", header, 0x40, 0)
-    struct.pack_into("<I", header, 0x44, 0xFFFFFFFE)
-    struct.pack_into("<I", header, 0x48, 0)
-    difat = [0xFFFFFFFF] * 109
-    difat[0] = 0
-    struct.pack_into("<109I", header, 0x4C, *difat)
-
-    fat = [0xFFFFFFFF] * (sector_size // 4)
-    fat[0] = 0xFFFFFFFD
-    fat[dir_sid] = 0xFFFFFFFE
-    for _, start_sid, _, n_sec in stream_meta:
-        for i in range(n_sec):
-            fat[start_sid + i] = start_sid + i + 1 if i + 1 < n_sec else 0xFFFFFFFE
-    fat_bytes = struct.pack(f"<{sector_size // 4}I", *fat)
-
-    def _dir_entry(
-        name: str,
-        obj_type: int,
-        start_sid: int,
-        size: int,
-        *,
-        left: int = 0xFFFFFFFF,
-        right: int = 0xFFFFFFFF,
-        child: int = 0xFFFFFFFF,
-    ) -> bytes:
-        entry = bytearray(128)
-        encoded = (name + "\x00").encode("utf-16-le")
-        entry[: len(encoded)] = encoded
-        struct.pack_into("<H", entry, 0x40, len(encoded))
-        entry[0x42] = obj_type
-        entry[0x43] = 1
-        struct.pack_into("<III", entry, 0x44, left, right, child)
-        struct.pack_into("<I", entry, 0x74, start_sid)
-        struct.pack_into("<I", entry, 0x78, size)
-        return bytes(entry)
-
-    dir_sector = bytearray(sector_size)
-    first_child = 1 if stream_meta else 0xFFFFFFFF
-    dir_sector[0:128] = _dir_entry("Root Entry", 5, 0xFFFFFFFE, 0, child=first_child)
-    for idx, (name, start_sid, payload, _) in enumerate(stream_meta, start=1):
-        right_sid = idx + 1 if idx < len(stream_meta) else 0xFFFFFFFF
-        dir_sector[idx * 128 : (idx + 1) * 128] = _dir_entry(name, 2, start_sid, max(len(payload), 4096), right=right_sid)
-
-    body = bytearray(total_sectors * sector_size)
-    body[0:sector_size] = fat_bytes
-    body[dir_sid * sector_size : (dir_sid + 1) * sector_size] = dir_sector
-    for _, start_sid, payload, _ in stream_meta:
-        body[start_sid * sector_size : start_sid * sector_size + len(payload)] = payload
-    return bytes(header) + bytes(body)
-
-
-def _build_minimal_xls_bytes() -> bytes:
-    """构造最小合法 BIFF8 XLS OLE2 工作簿字节流。"""
-
-    def _rec(rec_id: int, payload: bytes) -> bytes:
-        return struct.pack("<HH", rec_id, len(payload)) + payload
-
-    ws_bof = _rec(0x0809, struct.pack("<HHHHII", 0x0600, 0x0010, 0x0DBB, 0x07CC, 0, 0))
-    lbl_text = "XLS_CELL_900".encode("latin-1")
-    ws_label = _rec(0x0204, struct.pack("<HHHHB", 0, 0, 0, len(lbl_text), 0) + lbl_text)
-    ws_num = _rec(0x0203, struct.pack("<HHHd", 0, 1, 0, 123.5))
-    ws_eof = _rec(0x000A, b"")
-    ws_stream = ws_bof + ws_label + ws_num + ws_eof
-
-    sheet_name = b"LegacyData"
-    wb_bof = _rec(0x0809, struct.pack("<HHHHII", 0x0600, 0x0005, 0x0DBB, 0x07CC, 0, 0))
-    codepage = _rec(0x0042, struct.pack("<H", 1252))
-    placeholder_bs = _rec(0x0085, struct.pack("<IBBBB", 0, 0, 0, len(sheet_name), 0) + sheet_name)
-    wb_eof = _rec(0x000A, b"")
-    ws_offset = len(wb_bof) + len(codepage) + len(placeholder_bs) + len(wb_eof)
-    boundsheet = _rec(0x0085, struct.pack("<IBBBB", ws_offset, 0, 0, len(sheet_name), 0) + sheet_name)
-    workbook_stream = wb_bof + codepage + boundsheet + wb_eof + ws_stream
-    return _build_ole2_compound({"Workbook": workbook_stream})
 
 
 # ---------------------------------------------------------------------------
@@ -435,62 +288,42 @@ def test_skeleton_template_hash_matches_xxhash64() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 3. Offline Docling Adapter
+# 3. Native office-oxide / calamine decoding
 # ---------------------------------------------------------------------------
 
 
-def test_docling_offline_conversion_for_docx_pptx_html_md_and_pdf() -> None:
-    """验证离线 Docling（HF_HUB_OFFLINE=1）转换 DOCX/PPTX/HTML/MD/PDF 并适配为 DecodedPage 与 UnitStream。"""
-    assert os.environ.get("HF_HUB_OFFLINE") == "1"
-    assert os.environ.get("TRANSFORMERS_OFFLINE") == "1"
+def test_native_format_decode_builds_unified_document_ir() -> None:
+    """验证统一原生解码入口将 DOCX/PPTX/HTML/MD/PDF 输出为 document_ir/v1 的 UnifiedDOM。"""
+    docx_doc = decode_document("spec.docx", _build_real_docx_bytes(), mime_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+    assert docx_doc.schema_version == "document_ir/v1"
+    assert docx_doc.doc_format == DocumentFormat.DOCX.value
+    assert any(n.kind == "table" and n.table_grid is not None for n in docx_doc.root_nodes)
+    assert any(n.layer == ContentLayer.FURNITURE and "ENTERPRISE HEADER FURNITURE" in n.text for n in docx_doc.root_nodes)
 
-    docx_bytes = _build_real_docx_bytes()
-    docx_doc = convert_bytes_with_docling(docx_bytes, "spec.docx", DocumentFormat.DOCX)
-    assert isinstance(docx_doc, DoclingDocument)
-    docx_pages = adapt_docling_document_to_pages(docx_doc)
-    assert docx_pages
-    assert any(b.kind == "heading" and "Architecture Specification" in b.title for b in docx_pages[0].blocks)
-    docx_tables = [b for b in docx_pages[0].blocks if b.kind == "table" and b.table_rows]
-    assert docx_tables
-    assert any("^" in row for row in docx_tables[0].table_rows or [])
+    pptx_doc = decode_document("deck.pptx", _build_real_pptx_bytes(), mime_type="application/vnd.openxmlformats-officedocument.presentationml.presentation")
+    assert pptx_doc.page_count == 2
+    assert "Slide One Overview" in pptx_doc.full_text
+    assert "PRIVATE_SPEAKER_NOTES_771" not in pptx_doc.full_text
+    assert any(n.layer == ContentLayer.NOTES and "PRIVATE_SPEAKER_NOTES_771" in n.text for n in pptx_doc.root_nodes)
 
-    pptx_bytes = _build_real_pptx_bytes()
-    pptx_doc = convert_bytes_with_docling(pptx_bytes, "deck.pptx", DocumentFormat.PPTX)
-    assert isinstance(pptx_doc, DoclingDocument)
-    pptx_pages = adapt_docling_document_to_pages(pptx_doc)
-    assert len(pptx_pages) == 2
-    assert "Slide One Overview" in pptx_pages[0].raw_text
-    assert any(b.bbox is not None and all(0 <= c <= 1000 for c in b.bbox) for b in pptx_pages[0].blocks)
-
-    html_bytes = (
-        b"<html><body><h1>Service Matrix</h1><p>Offline HTML body.</p><table><tr><th>K</th><th>V</th></tr><tr><td>A</td><td>1</td></tr></table></body></html>"
+    html_doc = decode_document(
+        "page.html",
+        b"<html><body><h1>Service Matrix</h1><p>Offline HTML body.</p><table><tr><th>K</th><th>V</th></tr><tr><td>A</td><td>1</td></tr></table></body></html>",
+        mime_type="text/html",
     )
-    html_doc = convert_bytes_with_docling(html_bytes, "page.html", DocumentFormat.HTML)
-    assert isinstance(html_doc, DoclingDocument)
-    html_pages = adapt_docling_document_to_pages(html_doc)
-    assert any(b.kind == "table" for b in html_pages[0].blocks)
+    assert any(n.kind == "table" and n.table_grid is not None for n in html_doc.root_nodes)
 
-    md_bytes = b"# Offline Markdown\n\nDocling markdown paragraph.\n\n| Name | Value |\n| --- | --- |\n| Alpha | 10 |\n"
-    md_doc = convert_bytes_with_docling(md_bytes, "readme.md", DocumentFormat.MARKDOWN)
-    assert isinstance(md_doc, DoclingDocument)
-    source = SourceRef(
-        filename="readme.md",
-        mime_type="text/markdown",
-        sha256=hashlib.sha256(md_bytes).hexdigest(),
-        size_bytes=len(md_bytes),
-        raw_bytes=md_bytes,
-        object_key="readme.md",
-    )
-    unit_stream = adapt_docling_document_to_unit_stream(md_doc, source=source, doc_format=DocumentFormat.MARKDOWN, input_family="web_markdown")
-    assert unit_stream.pages
-    assert "Offline Markdown" in unit_stream.pages[0].raw_text
+    md_bytes = b"# Offline Markdown\n\nNative markdown paragraph.\n\n| Name | Value |\n| --- | --- |\n| Alpha | 10 |\n"
+    md_doc = decode_document("readme.md", md_bytes, mime_type="text/markdown")
+    assert any(n.kind == "heading" and n.title == "Offline Markdown" for n in md_doc.root_nodes)
+    assert any(n.kind == "table" and n.table_grid is not None for n in md_doc.root_nodes)
+    assert md_doc.pages
+    assert "Offline Markdown" in md_doc.pages[0].raw_text
 
-    pdf_bytes = _build_real_pdf_bytes(["Docling PyPdfium Offline Page"])
-    pdf_doc = convert_bytes_with_docling(pdf_bytes, "offline.pdf", DocumentFormat.PDF)
-    assert isinstance(pdf_doc, DoclingDocument)
-    pdf_pages = adapt_docling_document_to_pages(pdf_doc)
-    assert "Docling PyPdfium Offline Page" in pdf_pages[0].raw_text
-    assert any(b.bbox is not None and all(0 <= c <= 1000 for c in b.bbox) for b in pdf_pages[0].blocks)
+    pdf_doc = decode_document("offline.pdf", _build_real_pdf_bytes(["Native PyPDFium2 Offline Page"]), mime_type="application/pdf")
+    assert "Native PyPDFium2 Offline Page" in pdf_doc.pages[0].raw_text
+    assert pdf_doc.root_nodes
+    assert any(n.bbox != [0, 0, 1000, 1000] and all(0 <= c <= 1000 for c in n.bbox) for n in pdf_doc.root_nodes)
 
 
 # ---------------------------------------------------------------------------
@@ -524,7 +357,7 @@ def test_pypdfium2_and_pikepdf_text_bbox_slice_raster_outline_and_encryption() -
     assert decoded_pdf.page_count == 3
     assert "Page 1 Visible Specification Text" in decoded_pdf.full_text
     assert "HIDDEN_3TR_OCR_LAYER_888" not in decoded_pdf.full_text
-    assert any("HIDDEN_3TR_OCR_LAYER_888" in blk.text and blk.layer == ContentLayer.INVISIBLE for blk in decoded_pdf.pages[0].invisible_blocks)
+    assert any("HIDDEN_3TR_OCR_LAYER_888" in n.text and n.layer == ContentLayer.INVISIBLE for n in decoded_pdf.root_nodes)
     outline = extract_pdf_outline(pdf_3p)
     assert [item["title"] for item in outline] == ["Chapter 1 Spec", "Chapter 2 Ops", "Chapter 3 Appendix"]
     assert [item["page_no"] for item in outline] == [1, 2, 3]
@@ -658,43 +491,57 @@ def test_pillow_l2_red_seal_skew_probes_and_multipage_tiff() -> None:
 
 
 def test_mature_spreadsheets_office_ole2_html_markdown_and_xxe_safe_ofd() -> None:
-    """验证 openpyxl/calamine/xlrd/pyxlsb、python-docx/python-pptx、olefile、BS4、markdown-it 与 lxml XXE 拦截。"""
-    # 1) XLSX: openpyxl merged_cells + hidden sheet isolation + calamine fast path
-    xlsx_doc = decode_xlsx(_build_real_xlsx_bytes())
+    """验证 office-oxide/calamine/BS4/markdown-it 与 lxml XXE 拦截等原生格式解码行为。"""
+    # 1) XLSX: 合并单元格展开 + 隐藏工作表隔离
+    xlsx_doc = decode_document("metrics.xlsx", _build_real_xlsx_bytes())
+    assert xlsx_doc.doc_format == DocumentFormat.XLSX.value
     assert xlsx_doc.page_count == 3
-    merged_tbl = next(b for b in xlsx_doc.pages[0].blocks if b.kind == "table")
-    assert merged_tbl.table_rows is not None
-    assert merged_tbl.table_rows[0][:2] == ["Cluster Summary", "Cluster Summary"]
-    assert merged_tbl.table_rows[2][0] == "^"
+    merged_tbl = next(n for n in xlsx_doc.root_nodes if n.kind == "table" and n.page_no == 1)
+    assert merged_tbl.table_grid is not None
+    merged_rows = merged_tbl.table_grid.to_expanded_rows()
+    assert merged_rows[0][:2] == ["Cluster Summary", "Cluster Summary"]
+    assert merged_rows[1][0] == "Core"
+    assert merged_rows[2][0] == "Core"
     assert "latency_ms" in xlsx_doc.pages[1].raw_text
     assert "HIDDEN_SHEET_TOKEN_99" not in xlsx_doc.full_text
-    assert any("HIDDEN_SHEET_TOKEN_99" in b.text and b.layer == ContentLayer.INVISIBLE for b in xlsx_doc.pages[2].invisible_blocks)
+    assert any("HIDDEN_SHEET_TOKEN_99" in n.text and n.layer == ContentLayer.INVISIBLE for n in xlsx_doc.root_nodes)
 
-    # 2) XLS via olefile + xlrd/calamine/BIFF8
-    xls_doc = decode_xls(_build_minimal_xls_bytes())
+    # 2) XLS via office-oxide（BIFF8）
+    from tests.fixtures.office_builders import build_legacy_xls_bytes
+
+    xls_doc = decode_document("legacy.xls", build_legacy_xls_bytes())
+    assert xls_doc.doc_format == DocumentFormat.XLS.value
     assert xls_doc.page_count == 1
-    assert "XLS_CELL_900" in xls_doc.full_text
-    assert "123.5" in xls_doc.full_text
+    assert "子系统名称" in xls_doc.full_text
+    assert "缓存网关" in xls_doc.full_text
+    assert "120" in xls_doc.full_text
+    assert "4500" in xls_doc.full_text
 
-    # 3) XLSB via BoundedZipReader + pyxlsb/calamine/BIFF12
-    xlsb_doc = decode_xlsb(_build_minimal_xlsb_bytes())
+    # 3) XLSB via python-calamine（BIFF12）
+    from tests.fixtures.office_builders import build_xlsb_bytes
+
+    xlsb_doc = decode_document("legacy.xlsb", build_xlsb_bytes())
+    assert xlsb_doc.doc_format == DocumentFormat.XLSB.value
     assert xlsb_doc.page_count == 1
-    assert "XLSB_VALUE_42" in xlsb_doc.full_text
+    assert "索引引擎" in xlsb_doc.full_text
 
-    # 4) DOCX: python-docx header/footer -> FURNITURE + Docling body
-    docx_doc = decode_docx(_build_real_docx_bytes())
+    # 4) DOCX: office-oxide 页眉页脚 -> FURNITURE，正文表格 -> TableGrid
+    docx_doc = decode_document("spec.docx", _build_real_docx_bytes())
     assert "Architecture Specification" in docx_doc.full_text
-    assert any(b.layer == ContentLayer.FURNITURE and "ENTERPRISE HEADER FURNITURE" in b.text for b in docx_doc.pages[0].furniture_blocks)
+    assert any(n.layer == ContentLayer.FURNITURE and "ENTERPRISE HEADER FURNITURE" in n.text for n in docx_doc.root_nodes)
+    assert any(n.kind == "table" and n.table_grid is not None for n in docx_doc.root_nodes)
 
-    # 5) PPTX: Docling slides + python-pptx speaker notes -> NOTES (never in full_text)
-    pptx_doc = decode_pptx(_build_real_pptx_bytes())
+    # 5) PPTX: office-oxide 幻灯片 + 演讲者备注 -> NOTES（永不进入 full_text）
+    pptx_doc = decode_document("deck.pptx", _build_real_pptx_bytes())
     assert pptx_doc.page_count == 2
     assert "Slide One Overview" in pptx_doc.full_text
     assert "PRIVATE_SPEAKER_NOTES_771" not in pptx_doc.full_text
-    assert any(b.layer == ContentLayer.NOTES and "PRIVATE_SPEAKER_NOTES_771" in b.text for b in pptx_doc.pages[0].notes_blocks)
+    assert any(n.layer == ContentLayer.NOTES and "PRIVATE_SPEAKER_NOTES_771" in n.text for n in pptx_doc.root_nodes)
 
-    # 6) Encrypted OOXML OLE2 via olefile.OleFileIO
-    enc_ole2 = _build_ole2_compound({"EncryptionInfo": b"\x04\x00\x04\x00<enc/>", "EncryptedPackage": b"\x00" * 64})
+    # 6) Encrypted OOXML OLE2 容器探测
+    from tests.fixtures.office_builders import build_ole2_compound
+
+    enc_ole2 = build_ole2_compound({"EncryptionInfo": b"\x04\x00\x04\x00<enc/>", "EncryptedPackage": b"\x00" * 64})
     assert is_encrypted_ooxml_ole2(enc_ole2) is True
 
     # 7) HTML via BeautifulSoup("lxml") with script stripping & rowspan/colspan
@@ -705,15 +552,16 @@ def test_mature_spreadsheets_office_ole2_html_markdown_and_xxe_safe_ofd() -> Non
     )
     html_doc = decode_html(html_raw)
     assert "var x" not in html_doc.full_text
-    html_tbl = next(b for b in html_doc.pages[0].blocks if b.kind == "table")
-    assert html_tbl.table_rows is not None
-    assert html_tbl.table_rows[0] == ["Group", "Group"]
-    assert html_tbl.table_rows[2][0] == "^"
+    html_tbl = next(n for n in html_doc.root_nodes if n.kind == "table")
+    assert html_tbl.table_grid is not None
+    assert html_tbl.table_grid.to_expanded_rows() == [["Group", "Group"], ["A", "1"], ["A", "2"]]
 
     # 8) Markdown via markdown-it-py
     md_doc = decode_text_or_markdown(b"# MD Heading\n\n| K | V |\n| --- | --- |\n| x | 9 |\n", DocumentFormat.MARKDOWN)
-    assert any(b.kind == "heading" and b.title == "MD Heading" for b in md_doc.pages[0].blocks)
-    assert any(b.kind == "table" and b.table_rows == [["K", "V"], ["x", "9"]] for b in md_doc.pages[0].blocks)
+    assert any(n.kind == "heading" and n.title == "MD Heading" for n in md_doc.root_nodes)
+    md_tbl = next(n for n in md_doc.root_nodes if n.kind == "table")
+    assert md_tbl.table_grid is not None
+    assert md_tbl.table_grid.to_expanded_rows() == [["K", "V"], ["x", "9"]]
 
     # 9) OFD via BoundedZipReader + XXE-safe lxml parser
     xxe_ofd_buf = io.BytesIO()
@@ -833,8 +681,8 @@ def test_live_image_decode_and_precheck_enforce_bomb_guard_and_l2_probes() -> No
     assert tiff_stream.metrics["red_seal_pages"] == [2]
 
 
-def test_live_docx_and_docling_preserve_furniture_layer_and_normalized_bbox() -> None:
-    """验证真实 DOCX/Docling 页眉页脚以 ContentLayer.FURNITURE 落入 UnifiedDOM，且 PDF/Docling 非默认 BBox 端到端保留至 ChunkRecord。"""
+def test_live_office_pdf_preserve_furniture_notes_and_bbox_to_chunks() -> None:
+    """验证真实 DOCX/PPTX 页眉页脚/备注层隔离及 PDF/DOCX/PPTX 经算子链入库切块保留出处。"""
     handlers = build_ingest_handlers(
         doc_title="stage10-live-e2e",
         tenant_id="tenant-s10",
@@ -852,7 +700,7 @@ def test_live_docx_and_docling_preserve_furniture_layer_and_normalized_bbox() ->
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     )
     docx_stream = handlers["office.decode@1.0.0"](docx_src, {}, {})
-    assert any("ENTERPRISE HEADER FURNITURE" in blk.text for blk in docx_stream.pages[0].furniture_blocks)
+    assert any(n.layer == ContentLayer.FURNITURE and "ENTERPRISE HEADER FURNITURE" in n.text for n in docx_stream.root_nodes)
 
     docx_dom = asyncio.run(handlers["dom.assemble@1.0.0"](docx_stream, {}, {}))
     all_docx_nodes = _collect_all_dom_nodes(docx_dom.root_nodes)
@@ -865,44 +713,7 @@ def test_live_docx_and_docling_preserve_furniture_layer_and_normalized_bbox() ->
     assert all("ENTERPRISE HEADER FURNITURE" not in chunk.chunk_text for chunk in docx_chunks)
     assert all("CONFIDENTIAL FOOTER FURNITURE" not in chunk.chunk_text for chunk in docx_chunks)
 
-    # 2) 带真实坐标的 DoclingDocument（DOCX/页眉/正文）经 adapt_docling_document_to_unit_stream -> dom.assemble -> chunk.hybrid 保留 BBox 与 FURNITURE
-    docling_doc = DoclingDocument(name="layout.docx")
-    docling_doc.add_page(page_no=1, size=Size(width=595.0, height=842.0))
-    docling_doc.add_text(
-        label=DocItemLabel.PAGE_HEADER,
-        text="DOCLING RUNNING HEADER",
-        prov=ProvenanceItem(
-            page_no=1,
-            bbox=BoundingBox(l=60.0, t=20.0, r=420.0, b=48.0, coord_origin=CoordOrigin.TOPLEFT),
-            charspan=(0, 22),
-        ),
-    )
-    docling_doc.add_text(
-        label=DocItemLabel.TEXT,
-        text="Docling positioned paragraph body text.",
-        prov=ProvenanceItem(
-            page_no=1,
-            bbox=BoundingBox(l=72.0, t=120.0, r=500.0, b=180.0, coord_origin=CoordOrigin.TOPLEFT),
-            charspan=(0, 39),
-        ),
-    )
-    docling_stream = adapt_docling_document_to_unit_stream(docling_doc, source=docx_src, doc_format=DocumentFormat.DOCX)
-    assert len(docling_stream.pages[0].furniture_blocks) == 1
-    docling_dom = asyncio.run(handlers["dom.assemble@1.0.0"](docling_stream, {}, {}))
-    docling_nodes = _collect_all_dom_nodes(docling_dom.root_nodes)
-    docling_furn = [n for n in docling_nodes if n.layer == ContentLayer.FURNITURE]
-    assert len(docling_furn) == 1
-    assert docling_furn[0].bbox != [0, 0, 1000, 1000]
-    assert all(0 <= c <= 1000 for c in docling_furn[0].bbox)
-    docling_body = [n for n in docling_nodes if n.layer == ContentLayer.BODY and "Docling positioned paragraph" in n.text]
-    assert len(docling_body) == 1
-    assert docling_body[0].bbox != [0, 0, 1000, 1000]
-    docling_chunks = asyncio.run(handlers["chunk.hybrid@1.0.0"](docling_dom, {}, {}))
-    assert docling_chunks
-    assert docling_chunks[0].prov_boxes[0]["bbox"] == docling_body[0].bbox
-    assert docling_chunks[0].prov_boxes[0]["bbox"] != [0, 0, 1000, 1000]
-
-    # 3) 真实 PPTX（Docling 原生坐标）经 office.decode -> dom.assemble -> chunk.hybrid 保留非默认 [0, 1000] BBox
+    # 2) 真实 PPTX 经 office.decode -> dom.assemble -> chunk.hybrid：备注隔离在 NOTES 层
     pptx_bytes = _build_real_pptx_bytes()
     pptx_src = _make_source_ref(
         "deck.pptx",
@@ -911,13 +722,13 @@ def test_live_docx_and_docling_preserve_furniture_layer_and_normalized_bbox() ->
     )
     pptx_stream = handlers["office.decode@1.0.0"](pptx_src, {}, {})
     pptx_dom = asyncio.run(handlers["dom.assemble@1.0.0"](pptx_stream, {}, {}))
-    pptx_nodes = [n for n in _collect_all_dom_nodes(pptx_dom.root_nodes) if n.layer == ContentLayer.BODY]
-    assert any(n.bbox != [0, 0, 1000, 1000] and all(0 <= c <= 1000 for c in n.bbox) for n in pptx_nodes)
+    pptx_nodes = _collect_all_dom_nodes(pptx_dom.root_nodes)
+    assert any(n.layer == ContentLayer.NOTES and "PRIVATE_SPEAKER_NOTES_771" in n.text for n in pptx_nodes)
     pptx_chunks = asyncio.run(handlers["chunk.hybrid@1.0.0"](pptx_dom, {}, {}))
     assert pptx_chunks
-    assert any(box["bbox"] != [0, 0, 1000, 1000] and all(0 <= c <= 1000 for c in box["bbox"]) for chunk in pptx_chunks for box in chunk.prov_boxes)
+    assert all("PRIVATE_SPEAKER_NOTES_771" not in chunk.chunk_text for chunk in pptx_chunks)
 
-    # 4) 真实 PDF（pypdfium2 原生坐标）经 pdf.decode -> dom.assemble -> chunk.hybrid 保留非默认 [0, 1000] BBox
+    # 3) 真实 PDF（pypdfium2 原生坐标）经 pdf.decode -> dom.assemble -> chunk.hybrid 保留非默认 [0, 1000] BBox
     pdf_bytes = _build_real_pdf_bytes(["Live PyPDFium2 BBox Verification Paragraph"])
     pdf_src = _make_source_ref("bbox_live.pdf", pdf_bytes, "application/pdf")
     pdf_stream = handlers["pdf.decode@1.0.0"](pdf_src, {}, {})

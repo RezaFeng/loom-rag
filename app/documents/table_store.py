@@ -654,18 +654,11 @@ def extract_structured_tables(
             for node in nodes:
                 if node.layer in {ContentLayer.INVISIBLE, ContentLayer.NOTES}:
                     continue
-                if node.kind == "table" and node.table_rows:
-                    span_meta = getattr(node, "table_span_meta", None)
-                    raw_header_rows = span_meta.get("header_rows") if isinstance(span_meta, Mapping) else None
-                    explicit_hdr = int(raw_header_rows) if isinstance(raw_header_rows, int) and raw_header_rows >= 1 else None
-                    raw_vmerge = span_meta.get("vmerge_coords") if isinstance(span_meta, Mapping) else None
-                    vmerge_set: set[tuple[int, int]] | None = None
-                    if isinstance(raw_vmerge, Sequence):
-                        vmerge_set = {(int(pair[0]), int(pair[1])) for pair in raw_vmerge if isinstance(pair, Sequence) and len(pair) == 2}
-                    explicit_only = bool(span_meta.get("explicit_vmerge_only")) if isinstance(span_meta, Mapping) else False
-                    allow_caret = False if (explicit_only or vmerge_set is not None) else None
+                grid = node.table_grid
+                if node.kind == "table" and grid is not None:
+                    raw_rows, explicit_hdr, vmerge_set, allow_caret = grid.compile_inputs()
                     built = build_structured_table_from_rows(
-                        node.table_rows,
+                        raw_rows,
                         table_index=table_counter,
                         node_id=node.node_id,
                         page_no=node.page_no,

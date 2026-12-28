@@ -31,7 +31,7 @@ from app.integrations.vision_spi import (
     VisionProviderRegistry,
 )
 from app.pipelines.compiler import compile_pipeline
-from app.pipelines.contracts import SourceRef, UnitPage, UnitStream
+from app.pipelines.contracts import DocumentPage, SourceRef, UnifiedDOM
 from app.pipelines.executor import execute_pipeline
 from app.pipelines.registry import OperatorRegistry, OperatorResourceBudget, OperatorSpec
 from app.pipelines.templates import (
@@ -151,11 +151,16 @@ def test_vision_resolve_renews_heartbeat_passes_unmodified_bytes_and_wires_prefe
         vision_registry=registry,
     )
 
-    stream = UnitStream(
+    stream = UnifiedDOM(
+        doc_title="多页扫描规范",
+        std_series_key=None,
+        std_year=None,
+        is_draft=False,
+        root_nodes=[],
         source=source,
         input_family="pdf_ofd",
         doc_format="pdf",
-        pages=[UnitPage(page_no=idx, raw_text="", is_scan_page=True) for idx in range(1, 6)],
+        pages=[DocumentPage(page_no=idx, raw_text="", is_scan_page=True) for idx in range(1, 6)],
     )
     ctx: dict[str, Any] = {
         "on_heartbeat": _on_heartbeat,
@@ -189,11 +194,16 @@ def test_vision_resolve_renews_heartbeat_passes_unmodified_bytes_and_wires_prefe
     assert [page.vision_text for page in resolved.pages] == [f"mineru-p{i}-layout=True" for i in range(1, 6)]
 
     # 3. 同文档二次运行命中按 (provider_kind, model_ver, sha256, page_no) 隔离的缓存，不重复调用提供方且每页文本互不串页
-    stream_repeat = UnitStream(
+    stream_repeat = UnifiedDOM(
+        doc_title="多页扫描规范",
+        std_series_key=None,
+        std_year=None,
+        is_draft=False,
+        root_nodes=[],
         source=source,
         input_family="pdf_ofd",
         doc_format="pdf",
-        pages=[UnitPage(page_no=idx, raw_text="", is_scan_page=True) for idx in range(1, 6)],
+        pages=[DocumentPage(page_no=idx, raw_text="", is_scan_page=True) for idx in range(1, 6)],
     )
     ctx_repeat: dict[str, Any] = {
         "on_window_checkpoint": _on_heartbeat,
@@ -217,11 +227,16 @@ def test_vision_resolve_renews_heartbeat_passes_unmodified_bytes_and_wires_prefe
     assert len(heartbeat_events) == 6
 
     # 4. prefer_layout=False 必须回落至默认 PaddleOCR 批解析路由，且请求体严格遵循 /layout-parsing 单轨契约
-    stream_default = UnitStream(
+    stream_default = UnifiedDOM(
+        doc_title="多页扫描规范",
+        std_series_key=None,
+        std_year=None,
+        is_draft=False,
+        root_nodes=[],
         source=source,
         input_family="pdf_ofd",
         doc_format="pdf",
-        pages=[UnitPage(page_no=1, raw_text="", is_scan_page=True)],
+        pages=[DocumentPage(page_no=1, raw_text="", is_scan_page=True)],
     )
     probed_default = handlers["page.probe@1.0.0"](stream_default, {}, {})
     resolved_default = asyncio.run(

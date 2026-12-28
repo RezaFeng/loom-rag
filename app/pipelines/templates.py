@@ -795,6 +795,7 @@ DEFAULT_RELEASE_DEFINITION: dict[str, Any] = {
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": DEFAULT_SPREADSHEET_INGEST_PIPELINE,
         "application/vnd.ms-excel.sheet.binary.macroenabled.12": DEFAULT_SPREADSHEET_INGEST_PIPELINE,
         "application/vnd.ms-excel": DEFAULT_SPREADSHEET_INGEST_PIPELINE,
+        "application/vnd.oasis.opendocument.spreadsheet": DEFAULT_SPREADSHEET_INGEST_PIPELINE,
         "text/csv": DEFAULT_SPREADSHEET_INGEST_PIPELINE,
         "text/html": DEFAULT_TEXT_INGEST_PIPELINE,
         "text/markdown": DEFAULT_TEXT_INGEST_PIPELINE,

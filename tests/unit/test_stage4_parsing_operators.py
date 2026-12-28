@@ -9,7 +9,6 @@ import hashlib
 import io
 import struct
 import zipfile
-import zlib
 from pathlib import Path
 from typing import Any
 
@@ -22,17 +21,16 @@ from app.components.parsing import PARSING_OPERATOR_SPECS, build_ingest_handlers
 from app.core.config import BaseConfig
 from app.core.custom_exception import CustomException
 from app.core.enums import BBoxPrecision, ContentLayer
-from app.documents.window_runner import VisionResolvedPage
+from app.documents.window_runner import VisionResolvedPage, _grid_from_rows
 from app.main import create_app
 from app.pipelines.compiler import compile_pipeline
 from app.pipelines.contracts import (
     ChunkRecord,
+    DocumentPage,
     DOMNode,
     IndexBundle,
     SourceRef,
     UnifiedDOM,
-    UnitPage,
-    UnitStream,
 )
 from app.pipelines.executor import execute_pipeline
 from app.pipelines.registry import OperatorRegistry
@@ -46,6 +44,7 @@ from app.pipelines.templates import (
     DEFAULT_TEXT_INGEST_PIPELINE,
     INGEST_PIPELINE_TEMPLATES,
 )
+from tests.fixtures.pdf_builders import build_text_and_scan_pdf
 
 _PIPELINES_DIR = Path(__file__).resolve().parents[2] / "pipelines"
 
@@ -112,80 +111,11 @@ def _build_binary_pdf_bytes(
     *,
     encrypted: bool = False,
 ) -> bytes:
-    """构造多页二进制 PDF；列表中元素为 None 表示该页为仅含图像绘制指令的扫描页。"""
-    objects: list[bytes] = []
-    page_obj_ids: list[int] = []
-
-    next_id = 3
-    page_specs: list[tuple[int, int, int | None, list[str] | None]] = []
-    for lines in pages:
-        page_id = next_id
-        content_id = next_id + 1
-        if lines is None:
-            img_id: int | None = next_id + 2
-            next_id += 3
-        else:
-            img_id = None
-            next_id += 2
-        page_obj_ids.append(page_id)
-        page_specs.append((page_id, content_id, img_id, lines))
-
-    kids_ref = " ".join(f"{pid} 0 R" for pid in page_obj_ids).encode("ascii")
-    objects.append(b"<< /Type /Catalog /Pages 2 0 R >>")
-    objects.append(b"<< /Type /Pages /Kids [ " + kids_ref + b" ] /Count " + str(len(pages)).encode("ascii") + b" >>")
-
-    for idx, (_page_id, content_id, img_id, lines) in enumerate(page_specs, start=1):
-        if lines is None:
-            assert img_id is not None
-            page_dict = (
-                f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /XObject << /Im{idx} {img_id} 0 R >> >> /Contents {content_id} 0 R >>"
-            ).encode("ascii")
-            objects.append(page_dict)
-            content_stream = f"q 595 0 0 842 0 0 cm /Im{idx} Do Q\n".encode("ascii")
-            objects.append(
-                f"<< /Length {len(content_stream)} >>\nstream\n".encode("ascii") + content_stream + b"endstream",
-            )
-            img_payload = f"scan-page-{idx}".encode("ascii") + b"\xff\x00\x00"
-            objects.append(
-                (
-                    f"<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceRGB /Length {len(img_payload)} >>\nstream\n"
-                ).encode("ascii")
-                + img_payload
-                + b"\nendstream",
-            )
-        else:
-            page_dict = f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents {content_id} 0 R >>".encode("ascii")
-            objects.append(page_dict)
-            ops = [b"BT /F1 12 Tf 72 720 Td 0 Tr"]
-            ops.extend(_pdf_hex_utf16be(line) + b" Tj" for line in lines)
-            ops.append(b"ET\n")
-            compressed = zlib.compress(b"\n".join(ops))
-            objects.append(
-                f"<< /Length {len(compressed)} /Filter /FlateDecode >>\nstream\n".encode("ascii") + compressed + b"\nendstream",
-            )
-
-    encrypt_id: int | None = None
-    if encrypted:
-        encrypt_id = next_id
-        objects.append(b"<< /Filter /Standard /V 2 /R 3 /Length 128 >>")
-
-    out = bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
-    offsets: list[int] = [0]
-    for obj_num, body in enumerate(objects, start=1):
-        offsets.append(len(out))
-        out.extend(f"{obj_num} 0 obj\n".encode("ascii"))
-        out.extend(body)
-        out.extend(b"\nendobj\n")
-
-    xref_pos = len(out)
-    out.extend(f"xref\n0 {len(objects) + 1}\n0000000000 65535 f \n".encode("ascii"))
-    for off in offsets[1:]:
-        out.extend(f"{off:010d} 00000 n \n".encode("ascii"))
-    encrypt_ref = f" /Encrypt {encrypt_id} 0 R" if encrypt_id is not None else ""
-    out.extend(
-        f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R{encrypt_ref} >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("ascii"),
+    """构造多页 PDF（文本页使用完整 CID/ToUnicode CMap；``None`` 表示纯图像扫描页）。"""
+    return build_text_and_scan_pdf(
+        [tuple(page) if page is not None else None for page in pages],
+        password="secret-password" if encrypted else None,
     )
-    return bytes(out)
 
 
 def _build_multipage_tiff_bytes(page_count: int = 2) -> bytes:
@@ -234,122 +164,34 @@ def _build_ofd_bytes(lines: list[str]) -> bytes:
 
 def _build_docx_shell_scan_bytes() -> bytes:
     """构造正文不足 30 字符且含内嵌图片的壳套图 DOCX。"""
-    document_xml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-    <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
-      <w:body>
-        <w:p><w:r><w:t>扫描封皮</w:t></w:r></w:p>
-      </w:body>
-    </w:document>
-    """
-    return _build_zip_bytes(
-        {
-            "[Content_Types].xml": (
-                '<?xml version="1.0" encoding="UTF-8"?>'
-                '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
-                '<Default Extension="xml" ContentType="application/xml"/>'
-                '<Default Extension="png" ContentType="image/png"/>'
-                "</Types>"
-            ),
-            "word/document.xml": document_xml,
-            "word/media/scan.png": _MINIMAL_PNG_BYTES,
-        },
-    )
+    from tests.fixtures.office_builders import build_docx_shell_scan_bytes
+
+    return build_docx_shell_scan_bytes(text="扫描封皮")
 
 
 def _build_pptx_with_notes_bytes() -> bytes:
     """构造含正文与演讲备注层的 PPTX 二进制字节流。"""
-    presentation_xml = """<?xml version="1.0" encoding="UTF-8"?>
-    <p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
-                    xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
-      <p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst>
-    </p:presentation>
-    """
-    pres_rels = """<?xml version="1.0" encoding="UTF-8"?>
-    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/>
-    </Relationships>
-    """
-    slide1_xml = """<?xml version="1.0" encoding="UTF-8"?>
-    <p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
-           xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
-      <p:cSld><p:spTree>
-        <p:sp>
-          <p:nvSpPr><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr>
-          <p:txBody><a:p><a:r><a:t>发布架构说明</a:t></a:r></a:p></p:txBody>
-        </p:sp>
-        <p:sp>
-          <p:nvSpPr><p:nvPr/></p:nvSpPr>
-          <p:txBody><a:p><a:r><a:t>蓝绿索引切换可确保文档重算期间在线检索零中断。</a:t></a:r></a:p></p:txBody>
-        </p:sp>
-      </p:spTree></p:cSld>
-    </p:sld>
-    """
-    slide1_rels = """<?xml version="1.0" encoding="UTF-8"?>
-    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-      <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide" Target="../notesSlides/notesSlide1.xml"/>
-    </Relationships>
-    """
-    notes1_xml = """<?xml version="1.0" encoding="UTF-8"?>
-    <p:notes xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
-             xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
-      <p:cSld><p:spTree>
-        <p:sp><p:txBody><a:p><a:r><a:t>INTERNAL_SPEAKER_NOTE_ONLY</a:t></a:r></a:p></p:txBody></p:sp>
-      </p:spTree></p:cSld>
-    </p:notes>
-    """
-    return _build_zip_bytes(
-        {
-            "ppt/presentation.xml": presentation_xml,
-            "ppt/_rels/presentation.xml.rels": pres_rels,
-            "ppt/slides/slide1.xml": slide1_xml,
-            "ppt/slides/_rels/slide1.xml.rels": slide1_rels,
-            "ppt/notesSlides/notesSlide1.xml": notes1_xml,
-        },
+    from tests.fixtures.office_builders import build_pptx_bytes
+
+    return build_pptx_bytes(
+        [("发布架构说明", ["蓝绿索引切换可确保文档重算期间在线检索零中断。"])],
+        notes={0: "INTERNAL_SPEAKER_NOTE_ONLY"},
     )
 
 
 def _build_xlsx_bytes() -> bytes:
     """构造含共享字符串与合并单元格的真实二进制 XLSX 字节流。"""
-    workbook_xml = """<?xml version="1.0" encoding="UTF-8"?>
-    <workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
-              xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
-      <sheets><sheet name="QuotaSheet" sheetId="1" r:id="rId1"/></sheets>
-    </workbook>
-    """
-    rels_xml = """<?xml version="1.0" encoding="UTF-8"?>
-    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
-    </Relationships>
-    """
-    sst_xml = """<?xml version="1.0" encoding="UTF-8"?>
-    <sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="7" uniqueCount="7">
-      <si><t>Service</t></si>
-      <si><t>Limit</t></si>
-      <si><t>Gateway</t></si>
-      <si><t>P99-80ms</t></si>
-      <si><t>P95-40ms</t></si>
-      <si><t>Indexer</t></si>
-      <si><t>QPS-500</t></si>
-    </sst>
-    """
-    sheet1_xml = """<?xml version="1.0" encoding="UTF-8"?>
-    <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
-      <sheetData>
-        <row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c></row>
-        <row r="2"><c r="A2" t="s"><v>2</v></c><c r="B2" t="s"><v>3</v></c></row>
-        <row r="3"><c r="B3" t="s"><v>4</v></c></row>
-        <row r="4"><c r="A4" t="s"><v>5</v></c><c r="B4" t="s"><v>6</v></c></row>
-      </sheetData>
-      <mergeCells count="1"><mergeCell ref="A2:A3"/></mergeCells>
-    </worksheet>
-    """
-    return _build_zip_bytes(
-        {
-            "xl/workbook.xml": workbook_xml,
-            "xl/_rels/workbook.xml.rels": rels_xml,
-            "xl/sharedStrings.xml": sst_xml,
-            "xl/worksheets/sheet1.xml": sheet1_xml,
-        },
+    from tests.fixtures.office_builders import build_xlsx_bytes
+
+    return build_xlsx_bytes(
+        [
+            ["Service", "Limit"],
+            ["Gateway", "P99-80ms"],
+            [None, "P95-40ms"],
+            ["Indexer", "QPS-500"],
+        ],
+        sheet_name="QuotaSheet",
+        merges=[(1, 0, 2, 1)],
     )
 
 
@@ -620,7 +462,7 @@ def test_compiler_default_param_merging_digest_determinism_and_all_yaml_files() 
         parsed = yaml.safe_load(raw_text)
         if parsed.get("kind") == "release":
             assert parsed["name"] == "default-enterprise"
-            assert len(parsed["ingest_routes"]) == 18
+            assert len(parsed["ingest_routes"]) == 19
             for route_target in parsed["ingest_routes"].values():
                 base_name = str(route_target).split("@", 1)[0]
                 assert base_name in INGEST_PIPELINE_TEMPLATES
@@ -637,7 +479,7 @@ def test_compiler_default_param_merging_digest_determinism_and_all_yaml_files() 
     assert "native-pdf.yaml" in compiled_yaml_names
 
     # 确认 DEFAULT_RELEASE_DEFINITION 全部 18 条入库路由与检索配置均可编译
-    assert len(DEFAULT_RELEASE_DEFINITION["ingest_routes"]) == 18
+    assert len(DEFAULT_RELEASE_DEFINITION["ingest_routes"]) == 19
     for route_def in DEFAULT_RELEASE_DEFINITION["ingest_routes"].values():
         assert compile_pipeline(route_def, registry=registry).kind == "ingest"
 
@@ -662,7 +504,7 @@ def _default_handlers(**overrides: Any) -> dict[str, Any]:
 
 
 def test_direct_decode_handlers_across_all_families() -> None:
-    """隔离调用 pdf/image/office/sheet/text/doc 六类解码算子并校验 UnitStream 契约。"""
+    """隔离调用 pdf/image/office/sheet/text/doc 六类解码算子并校验 document_ir/v1 契约。"""
     handlers = _default_handlers()
 
     # 1. pdf.decode@1.0.0（原生 PDF 与 OFD）
@@ -672,7 +514,7 @@ def test_direct_decode_handlers_across_all_families() -> None:
         {},
         {},
     )
-    assert isinstance(pdf_stream, UnitStream)
+    assert isinstance(pdf_stream, UnifiedDOM)
     assert pdf_stream.input_family == "pdf_ofd"
     assert pdf_stream.doc_format == "pdf"
     assert len(pdf_stream.pages) == 1
@@ -728,7 +570,7 @@ def test_direct_decode_handlers_across_all_families() -> None:
     )
     assert pptx_stream.input_family == "office_doc"
     assert pptx_stream.doc_format == "pptx"
-    assert any("INTERNAL_SPEAKER_NOTE_ONLY" in b.text for b in pptx_stream.pages[0].notes_blocks)
+    assert any(n.layer == ContentLayer.NOTES and "INTERNAL_SPEAKER_NOTE_ONLY" in n.text for n in pptx_stream.root_nodes)
 
     # 4. sheet.decode@1.0.0（XLSX 合并单元格展开 + CSV 行预算截断告警）
     xlsx_stream = handlers["sheet.decode@1.0.0"](
@@ -739,9 +581,9 @@ def test_direct_decode_handlers_across_all_families() -> None:
     assert xlsx_stream.input_family == "spreadsheet"
     assert xlsx_stream.doc_format == "xlsx"
     assert any(w["code"] == "SHEET_ROW_BUDGET_TRUNCATED" for w in xlsx_stream.warnings)
-    table_block = next(b for b in xlsx_stream.pages[0].blocks if b.kind == "table")
-    assert table_block.table_rows is not None
-    assert len(table_block.table_rows) == 3
+    table_block = next(n for n in xlsx_stream.root_nodes if n.kind == "table")
+    assert table_block.table_grid is not None
+    assert table_block.table_grid.num_rows == 3
 
     csv_stream = handlers["sheet.decode@1.0.0"](
         _make_source("sla.csv", "组件,阈值\n网关,99.95%\n索引,99.90%\n".encode(), "text/csv"),
@@ -805,14 +647,19 @@ def test_direct_probe_vision_dom_assemble_without_double_vision_call() -> None:
         caller_tags=["org_domain:平台工程", "合规基线"],
     )
     source = _make_source("mixed.pdf", b"%PDF-1.4\n%%EOF", "application/pdf")
-    stream = UnitStream(
+    stream = UnifiedDOM(
+        doc_title="mixed",
+        std_series_key=None,
+        std_year=None,
+        is_draft=False,
+        root_nodes=[],
         source=source,
         input_family="pdf_ofd",
         doc_format="pdf",
         pages=[
-            UnitPage(page_no=1, raw_text="# 第1章 总则\n正常数字页正文内容，无乱码特征。"),
-            UnitPage(page_no=2, raw_text="", is_scan_page=True),
-            UnitPage(page_no=3, raw_text="乱码内容\ufffd\ufffd\ufffd\ufffd\ufffd(cid:99)(cid:100)"),
+            DocumentPage(page_no=1, raw_text="# 第1章 总则\n正常数字页正文内容，无乱码特征。"),
+            DocumentPage(page_no=2, raw_text="", is_scan_page=True),
+            DocumentPage(page_no=3, raw_text="乱码内容\ufffd\ufffd\ufffd\ufffd\ufffd(cid:99)(cid:100)"),
         ],
     )
 
@@ -924,13 +771,16 @@ def test_direct_structure_repair_chunk_index_prepare_and_write() -> None:
                                 text="",
                                 level=3,
                                 page_no=1,
-                                table_rows=[
-                                    ["审批单号", "CHG-2026-001"],
-                                    ["负责人", "架构委员会"],
-                                    ["模块", "阈值", "说明"],
-                                    ["网关", "120ms", "P99上限"],
-                                    ["检索", "80ms", "P99上限"],
-                                ],
+                                table_grid=_grid_from_rows(
+                                    [
+                                        ["审批单号", "CHG-2026-001"],
+                                        ["负责人", "架构委员会"],
+                                        ["模块", "阈值", "说明"],
+                                        ["网关", "120ms", "P99上限"],
+                                        ["检索", "80ms", "P99上限"],
+                                    ],
+                                    page_no=1,
+                                ),
                             ),
                             # 第 2 页重复页眉 + 续表（同表头）+ 重复页脚
                             DOMNode(
@@ -950,10 +800,13 @@ def test_direct_structure_repair_chunk_index_prepare_and_write() -> None:
                                 text="",
                                 level=3,
                                 page_no=2,
-                                table_rows=[
-                                    ["模块", "阈值", "说明"],
-                                    ["存储", "50ms", "写入延迟"],
-                                ],
+                                table_grid=_grid_from_rows(
+                                    [
+                                        ["模块", "阈值", "说明"],
+                                        ["存储", "50ms", "写入延迟"],
+                                    ],
+                                    page_no=2,
+                                ),
                             ),
                             DOMNode(
                                 node_id="n8",
@@ -1029,7 +882,8 @@ def test_direct_structure_repair_chunk_index_prepare_and_write() -> None:
     assert len(tables) == 1
     merged_table = tables[0]
     assert merged_table.kv_header == {"审批单号": "CHG-2026-001", "负责人": "架构委员会"}
-    assert merged_table.table_rows == [
+    assert merged_table.table_grid is not None
+    assert merged_table.table_grid.to_expanded_rows() == [
         ["模块", "阈值", "说明"],
         ["网关", "120ms", "P99上限"],
         ["检索", "80ms", "P99上限"],
@@ -1158,7 +1012,7 @@ def test_direct_handler_failure_semantics_and_mixed_scan_allow_partial() -> None
     assert any(w["code"] == "VISION_SKIP_PAGE" and w["page_no"] == 2 for w in partial_dom.warnings)
 
 
-def test_execute_pipeline_propagates_metrics_and_summarizes_unit_stream_and_bundle() -> None:
+def test_execute_pipeline_propagates_metrics_and_summarizes_document_ir_and_bundle() -> None:
     """验证 execute_pipeline 正确回写 _ 前缀算子指标并在 PipelineStageTrace 中记录结构化摘要。"""
     registry = ensure_builtin_operators_registered(OperatorRegistry())
     compiled = compile_pipeline(DEFAULT_TEXT_INGEST_PIPELINE, registry=registry)
@@ -1178,6 +1032,6 @@ def test_execute_pipeline_propagates_metrics_and_summarizes_unit_stream_and_bund
     assert "_probe_metrics" in exec_ctx
     assert "_repair_metrics" in exec_ctx
     trace_by_op = {trace.op: trace for trace in traces}
-    assert trace_by_op["text.decode@1.0.0"].detail["schema_version"] == "unit_stream/v1"
-    assert trace_by_op["dom.assemble@1.0.0"].detail["schema_version"] == "dom_ref/v1"
+    assert trace_by_op["text.decode@1.0.0"].detail["schema_version"] == "document_ir/v1"
+    assert trace_by_op["dom.assemble@1.0.0"].detail["schema_version"] == "document_ir/v1"
     assert trace_by_op["index.prepare@1.0.0"].detail["schema_version"] == "index_bundle/v1"

@@ -748,19 +748,12 @@ def chunk_unified_dom(
         heading_stack: list[str],
         section_heading: DOMNode | None,
     ) -> None:
-        raw_rows = node.table_rows or []
+        grid = node.table_grid
+        if grid is None:
+            return
+        raw_rows, explicit_hdr, vmerge_set, allow_caret = grid.compile_inputs()
         if not raw_rows:
             return
-
-        span_meta = getattr(node, "table_span_meta", None)
-        raw_hdr_cnt = span_meta.get("header_rows") if isinstance(span_meta, Mapping) else None
-        explicit_hdr = int(raw_hdr_cnt) if isinstance(raw_hdr_cnt, int) and raw_hdr_cnt >= 1 else None
-        raw_vmerge = span_meta.get("vmerge_coords") if isinstance(span_meta, Mapping) else None
-        vmerge_set: set[tuple[int, int]] | None = None
-        if isinstance(raw_vmerge, Sequence):
-            vmerge_set = {(int(pair[0]), int(pair[1])) for pair in raw_vmerge if isinstance(pair, Sequence) and len(pair) == 2}
-        explicit_only = bool(span_meta.get("explicit_vmerge_only")) if isinstance(span_meta, Mapping) else False
-        allow_caret = not (explicit_only or vmerge_set is not None)
 
         compiled = compile_logical_table(
             raw_rows,
@@ -792,10 +785,9 @@ def chunk_unified_dom(
             )
             return
 
-        raw_row_pages = span_meta.get("row_pages") if isinstance(span_meta, Mapping) else None
         data_row_pages: list[int] = (
-            [int(rp["page_no"]) for rp in raw_row_pages[compiled.header_row_count :] if isinstance(rp, Mapping) and isinstance(rp.get("page_no"), int)]
-            if isinstance(raw_row_pages, Sequence) and len(raw_row_pages) > compiled.header_row_count
+            [int(page_no) for page_no in grid.row_pages[compiled.header_row_count :]]
+            if len(grid.row_pages) >= grid.num_rows and len(grid.row_pages) > compiled.header_row_count
             else []
         )
 
@@ -1039,7 +1031,7 @@ def chunk_unified_dom(
                 continue
 
             if node.kind in _FIGURE_NODE_KINDS:
-                if node.table_rows:
+                if node.table_grid is not None:
                     _flush_pending_units()
                     _append_table_drafts(node, heading_stack, section_heading)
                     continue

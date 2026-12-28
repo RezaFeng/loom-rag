@@ -11,7 +11,6 @@ import io
 import json
 import time
 import zipfile
-import zlib
 from pathlib import Path
 from typing import Any
 
@@ -53,6 +52,16 @@ from app.pipelines.contracts import SourceRef
 from app.services.ingestion.transitions import claim_run
 from app.tasks import ingest_tasks
 from tests.fakes import FakeMineruClient, paddle_block, paddle_layout_response
+from tests.fixtures.office_builders import (
+    build_docx_bytes,
+    build_docx_shell_scan_bytes,
+    build_pptx_bytes,
+    build_xlsx_bytes,
+    docx_paragraph_xml,
+    docx_table_xml,
+    make_solid_png,
+)
+from tests.fixtures.pdf_builders import build_pdf_with_invisible_layer
 from tests.ingest_support import ExistingIndexGateway, create_ingest_app
 
 
@@ -79,204 +88,6 @@ def _build_zip_bytes(entries: dict[str, bytes | str]) -> bytes:
             raw = content.encode("utf-8") if isinstance(content, str) else content
             archive.writestr(name, raw)
     return buf.getvalue()
-
-
-def _build_docx_bytes(*, heading: str, paragraph: str, include_merged_table: bool = True) -> bytes:
-    """构造包含标题、段落与合并单元格表格的真实二进制 DOCX 字节流。"""
-    table_xml = ""
-    if include_merged_table:
-        table_xml = """
-        <w:tbl>
-          <w:tr>
-            <w:tc>
-              <w:tcPr><w:gridSpan w:val="2"/></w:tcPr>
-              <w:p><w:r><w:t>Cluster Overview</w:t></w:r></w:p>
-            </w:tc>
-            <w:tc>
-              <w:p><w:r><w:t>Target</w:t></w:r></w:p>
-            </w:tc>
-          </w:tr>
-          <w:tr>
-            <w:tc>
-              <w:tcPr><w:vMerge w:val="restart"/></w:tcPr>
-              <w:p><w:r><w:t>StorageTier</w:t></w:r></w:p>
-            </w:tc>
-            <w:tc><w:p><w:r><w:t>HotNode</w:t></w:r></w:p></w:tc>
-            <w:tc><w:p><w:r><w:t>NVMe-16GB</w:t></w:r></w:p></w:tc>
-          </w:tr>
-          <w:tr>
-            <w:tc>
-              <w:tcPr><w:vMerge/></w:tcPr>
-              <w:p><w:r><w:t/></w:r></w:p>
-            </w:tc>
-            <w:tc><w:p><w:r><w:t>ColdNode</w:t></w:r></w:p></w:tc>
-            <w:tc><w:p><w:r><w:t>Object-32GB</w:t></w:r></w:p></w:tc>
-          </w:tr>
-        </w:tbl>
-        """
-    document_xml = f"""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-    <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
-      <w:body>
-        <w:p>
-          <w:pPr><w:pStyle w:val="Heading1"/></w:pPr>
-          <w:r><w:t>{heading}</w:t></w:r>
-        </w:p>
-        <w:p>
-          <w:r><w:t>{paragraph}</w:t></w:r>
-        </w:p>
-        {table_xml}
-      </w:body>
-    </w:document>
-    """
-    return _build_zip_bytes(
-        {
-            "[Content_Types].xml": (
-                '<?xml version="1.0" encoding="UTF-8"?>'
-                '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
-                '<Default Extension="xml" ContentType="application/xml"/>'
-                "</Types>"
-            ),
-            "word/document.xml": document_xml,
-        },
-    )
-
-
-def _build_docx_shell_scan_bytes() -> bytes:
-    """构造正文不足 30 字符且包含 word/media/ 图片的壳套图 DOCX。"""
-    minimal_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde"
-    document_xml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-    <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
-      <w:body>
-        <w:p><w:r><w:t>扫描件封面</w:t></w:r></w:p>
-      </w:body>
-    </w:document>
-    """
-    return _build_zip_bytes(
-        {
-            "word/document.xml": document_xml,
-            "word/media/image1.png": minimal_png,
-        },
-    )
-
-
-def _build_xlsx_bytes() -> bytes:
-    """构造包含共享字符串与 mergeCells 的真实二进制 XLSX 字节流。"""
-    workbook_xml = """<?xml version="1.0" encoding="UTF-8"?>
-    <workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
-              xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
-      <sheets>
-        <sheet name="QuotaMatrix" sheetId="1" r:id="rId1"/>
-      </sheets>
-    </workbook>
-    """
-    rels_xml = """<?xml version="1.0" encoding="UTF-8"?>
-    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
-    </Relationships>
-    """
-    shared_strings_xml = """<?xml version="1.0" encoding="UTF-8"?>
-    <sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="5" uniqueCount="5">
-      <si><t>Service</t></si>
-      <si><t>LatencyLimit</t></si>
-      <si><t>GatewayAPI</t></si>
-      <si><t>P99-120ms</t></si>
-      <si><t>P95-60ms</t></si>
-    </sst>
-    """
-    sheet1_xml = """<?xml version="1.0" encoding="UTF-8"?>
-    <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
-      <sheetData>
-        <row r="1">
-          <c r="A1" t="s"><v>0</v></c>
-          <c r="B1" t="s"><v>1</v></c>
-        </row>
-        <row r="2">
-          <c r="A2" t="s"><v>2</v></c>
-          <c r="B2" t="s"><v>3</v></c>
-        </row>
-        <row r="3">
-          <c r="B3" t="s"><v>4</v></c>
-        </row>
-      </sheetData>
-      <mergeCells count="1">
-        <mergeCell ref="A2:A3"/>
-      </mergeCells>
-    </worksheet>
-    """
-    return _build_zip_bytes(
-        {
-            "xl/workbook.xml": workbook_xml,
-            "xl/_rels/workbook.xml.rels": rels_xml,
-            "xl/sharedStrings.xml": shared_strings_xml,
-            "xl/worksheets/sheet1.xml": sheet1_xml,
-        },
-    )
-
-
-def _build_pptx_bytes() -> bytes:
-    """构造包含正文、表格及演讲者备注（ContentLayer.NOTES）的真实二进制 PPTX。"""
-    presentation_xml = """<?xml version="1.0" encoding="UTF-8"?>
-    <p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
-                    xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
-      <p:sldIdLst>
-        <p:sldId id="256" r:id="rId1"/>
-      </p:sldIdLst>
-    </p:presentation>
-    """
-    pres_rels_xml = """<?xml version="1.0" encoding="UTF-8"?>
-    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/>
-    </Relationships>
-    """
-    slide1_xml = """<?xml version="1.0" encoding="UTF-8"?>
-    <p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
-           xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
-      <p:cSld>
-        <p:spTree>
-          <p:sp>
-            <p:nvSpPr><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr>
-            <p:txBody>
-              <a:p><a:r><a:t>Release Architecture Slide</a:t></a:r></a:p>
-            </p:txBody>
-          </p:sp>
-          <p:sp>
-            <p:nvSpPr><p:nvPr/></p:nvSpPr>
-            <p:txBody>
-              <a:p><a:r><a:t>Blue-green index switching guarantees zero downtime during corpus rebuilds.</a:t></a:r></a:p>
-            </p:txBody>
-          </p:sp>
-        </p:spTree>
-      </p:cSld>
-    </p:sld>
-    """
-    slide1_rels_xml = """<?xml version="1.0" encoding="UTF-8"?>
-    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-      <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide" Target="../notesSlides/notesSlide1.xml"/>
-    </Relationships>
-    """
-    notes1_xml = """<?xml version="1.0" encoding="UTF-8"?>
-    <p:notes xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
-             xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
-      <p:cSld>
-        <p:spTree>
-          <p:sp>
-            <p:txBody>
-              <a:p><a:r><a:t>SPEAKER_NOTE_ONLY_REMARK_42</a:t></a:r></a:p>
-            </p:txBody>
-          </p:sp>
-        </p:spTree>
-      </p:cSld>
-    </p:notes>
-    """
-    return _build_zip_bytes(
-        {
-            "ppt/presentation.xml": presentation_xml,
-            "ppt/_rels/presentation.xml.rels": pres_rels_xml,
-            "ppt/slides/slide1.xml": slide1_xml,
-            "ppt/slides/_rels/slide1.xml.rels": slide1_rels_xml,
-            "ppt/notesSlides/notesSlide1.xml": notes1_xml,
-        },
-    )
 
 
 def _build_ofd_bytes() -> bytes:
@@ -323,31 +134,6 @@ def _build_ofd_bytes() -> bytes:
             "Doc_0/Signs/Signatures.xml": signatures_xml,
         },
     )
-
-
-def _build_flate_pdf_with_invisible_layer(*, visible_text: str, invisible_text: str) -> bytes:
-    """构造含 FlateDecode 压缩流与 3 Tr 不可见层的真实二进制 PDF。"""
-    content_stream = f"BT /F1 12 Tf 72 720 Td 0 Tr ({visible_text}) Tj q 3 Tr ({invisible_text}) Tj Q ET\n".encode("latin-1")
-    compressed = zlib.compress(content_stream)
-    objects: list[bytes] = [
-        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
-        b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
-        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>\nendobj\n",
-        (b"4 0 obj\n<< /Length " + str(len(compressed)).encode("ascii") + b" /Filter /FlateDecode >>\nstream\n" + compressed + b"\nendstream\nendobj\n"),
-    ]
-    out = bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
-    offsets: list[int] = []
-    for obj in objects:
-        offsets.append(len(out))
-        out.extend(obj)
-    xref_pos = len(out)
-    out.extend(f"xref\n0 {len(objects) + 1}\n0000000000 65535 f \n".encode("ascii"))
-    for offset in offsets:
-        out.extend(f"{offset:010d} 00000 n \n".encode("ascii"))
-    out.extend(
-        (f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n").encode("ascii"),
-    )
-    return bytes(out)
 
 
 def test_finding_1_and_2_async_ingest_rustfs_and_zip64_docpack(
@@ -797,37 +583,69 @@ def test_finding_5_multimodal_binary_decoders_precheck_and_vision_spi(
     del isolated_db
 
     # 1. 真实二进制 DOCX（标题 + 合并单元格表格）
-    docx_bytes = _build_docx_bytes(
-        heading="Storage Capacity Matrix",
-        paragraph="Tiered architecture separates active hot storage from archival packs DOCX_MARKER_881.",
+    docx_bytes = build_docx_bytes(
+        docx_paragraph_xml("Storage Capacity Matrix", style="Heading1")
+        + docx_paragraph_xml("Tiered architecture separates active hot storage from archival packs DOCX_MARKER_881.")
+        + docx_table_xml(
+            [
+                ["Cluster Overview", "", "Target"],
+                ["StorageTier", "HotNode", "NVMe-16GB"],
+                ["", "ColdNode", "Object-32GB"],
+            ],
+            merges=[(0, 0, 1, 2), (1, 0, 2, 1)],
+        ),
     )
     assert detect_document_format("capacity.docx", docx_bytes) == DocumentFormat.DOCX
     decoded_docx = decode_document("capacity.docx", docx_bytes)
-    assert any(b.kind == "heading" and "Storage Capacity Matrix" in b.title for b in decoded_docx.pages[0].blocks)
-    docx_tables = [b for b in decoded_docx.pages[0].blocks if b.kind == "table" and b.table_rows]
+    assert any(n.kind == "heading" and n.title == "Storage Capacity Matrix" for n in decoded_docx.root_nodes)
+    docx_tables = [n for n in decoded_docx.root_nodes if n.kind == "table" and n.table_grid is not None]
     assert len(docx_tables) == 1
-    assert docx_tables[0].table_rows is not None
-    assert docx_tables[0].table_rows[0][:2] == ["Cluster Overview", "Cluster Overview"]
-    assert docx_tables[0].table_rows[2][0] == "^"
+    docx_grid = docx_tables[0].table_grid
+    assert docx_grid is not None
+    docx_anchor = next(c for c in docx_grid.cells if c.row == 0 and c.col == 0)
+    assert (docx_anchor.row_span, docx_anchor.col_span) == (1, 2)
+    docx_vertical = next(c for c in docx_grid.cells if c.row == 1 and c.col == 0)
+    assert (docx_vertical.row_span, docx_vertical.col_span) == (2, 1)
+    assert docx_grid.to_expanded_rows()[0][:2] == ["Cluster Overview", "Cluster Overview"]
+    assert docx_grid.to_expanded_rows()[2][0] == "StorageTier"
 
     # 2. 真实二进制 XLSX（sharedStrings + mergeCells）
-    xlsx_bytes = _build_xlsx_bytes()
+    xlsx_bytes = build_xlsx_bytes(
+        [
+            ["Service", "LatencyLimit"],
+            ["GatewayAPI", "P99-120ms"],
+            ["", "P95-60ms"],
+        ],
+        sheet_name="QuotaMatrix",
+        merges=[(1, 0, 2, 1)],
+    )
     assert detect_document_format("quotas.xlsx", xlsx_bytes) == DocumentFormat.XLSX
     decoded_xlsx = decode_document("quotas.xlsx", xlsx_bytes)
     assert "GatewayAPI" in decoded_xlsx.full_text
     assert "P99-120ms" in decoded_xlsx.full_text
-    xlsx_tables = [b for b in decoded_xlsx.pages[0].blocks if b.kind == "table" and b.table_rows]
+    xlsx_tables = [n for n in decoded_xlsx.root_nodes if n.kind == "table" and n.table_grid is not None]
     assert xlsx_tables
-    assert xlsx_tables[0].table_rows is not None
-    assert xlsx_tables[0].table_rows[2][0] == "^"
+    xlsx_grid = xlsx_tables[0].table_grid
+    assert xlsx_grid is not None
+    xlsx_anchor = next(c for c in xlsx_grid.cells if c.row == 1 and c.col == 0)
+    assert xlsx_anchor.row_span == 2
+    assert xlsx_grid.to_expanded_rows()[2][0] == "GatewayAPI"
 
     # 3. 真实二进制 PPTX（正文 + ContentLayer.NOTES 备注隔离）
-    pptx_bytes = _build_pptx_bytes()
+    pptx_bytes = build_pptx_bytes(
+        [
+            (
+                "Release Architecture Slide",
+                ["Blue-green index switching guarantees zero downtime during corpus rebuilds."],
+            ),
+        ],
+        notes={0: "SPEAKER_NOTE_ONLY_REMARK_42"},
+    )
     assert detect_document_format("slides.pptx", pptx_bytes) == DocumentFormat.PPTX
     decoded_pptx = decode_document("slides.pptx", pptx_bytes)
     assert "Release Architecture Slide" in decoded_pptx.full_text
     assert "SPEAKER_NOTE_ONLY_REMARK_42" not in decoded_pptx.full_text
-    assert any(nb.layer == ContentLayer.NOTES and "SPEAKER_NOTE_ONLY_REMARK_42" in nb.text for nb in decoded_pptx.pages[0].notes_blocks)
+    assert any(n.layer == ContentLayer.NOTES and "SPEAKER_NOTE_ONLY_REMARK_42" in n.text for n in decoded_pptx.root_nodes)
     pptx_dom = build_unified_dom(
         SourceRef(
             filename="slides.pptx",
@@ -859,11 +677,16 @@ def test_finding_5_multimodal_binary_decoders_precheck_and_vision_spi(
     )
     assert detect_document_format("matrix.html", html_bytes, mime_type="text/html") == DocumentFormat.HTML
     decoded_html = decode_document("matrix.html", html_bytes, mime_type="text/html")
-    html_tables = [b for b in decoded_html.pages[0].blocks if b.kind == "table" and b.table_rows]
+    html_tables = [n for n in decoded_html.root_nodes if n.kind == "table" and n.table_grid is not None]
     assert html_tables
-    assert html_tables[0].table_rows is not None
-    assert html_tables[0].table_rows[0][:2] == ["Region", "Region"]
-    assert html_tables[0].table_rows[2][0] == "^"
+    html_grid = html_tables[0].table_grid
+    assert html_grid is not None
+    html_col = next(c for c in html_grid.cells if c.row == 0 and c.col == 0)
+    assert (html_col.row_span, html_col.col_span) == (1, 2)
+    html_row = next(c for c in html_grid.cells if c.row == 1 and c.col == 0)
+    assert html_row.row_span == 2
+    assert html_grid.to_expanded_rows()[0][:2] == ["Region", "Region"]
+    assert html_grid.to_expanded_rows()[2][0] == "Core"
 
     # 6. CSV
     csv_bytes = b"metric,threshold,unit\nlatency_p99,150,ms\nthroughput,1200,rps\n"
@@ -872,7 +695,7 @@ def test_finding_5_multimodal_binary_decoders_precheck_and_vision_spi(
     assert "latency_p99" in decoded_csv.full_text
 
     # 7. 真实二进制 FlateDecode PDF + 3 Tr 不可见文本从 BODY 剥离至 ContentLayer.INVISIBLE
-    pdf_bytes = _build_flate_pdf_with_invisible_layer(
+    pdf_bytes = build_pdf_with_invisible_layer(
         visible_text="VISIBLE_BINARY_PDF_BODY_TEXT_512",
         invisible_text="INVISIBLE_3TR_SHADOW_LAYER_999",
     )
@@ -930,7 +753,7 @@ def test_finding_5_multimodal_binary_decoders_precheck_and_vision_spi(
         assert all("INVISIBLE_3TR_SHADOW_LAYER_999" not in ev["content"] for ev in inv_ret.json()["data"]["evidences"])
 
         # DOCX 壳套图（<30 字符 + word/media/）无视觉服务 -> 422 / 42201
-        shell_scan_bytes = _build_docx_shell_scan_bytes()
+        shell_scan_bytes = build_docx_shell_scan_bytes(make_solid_png(40, 40, (40, 140, 200)))
         shell_resp = client.post(
             "/v1/documents?wait_timeout_ms=10000",
             headers=hdrs,

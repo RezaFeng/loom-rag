@@ -202,13 +202,9 @@ def test_console_dynamic_endpoints_roundtrip(isolated_db: Path) -> None:
     asyncio.run(_run())
 
 
-def test_pdfium_cid_mojibake_preference_and_line_coalescing() -> None:
-    """验证中文 CID PDF 优先采用 PDFium 清晰中文文本并按视觉行合并字符级 BBox。"""
-    from app.documents.decoders import _coalesce_pdfium_line_items, _should_prefer_pdfium_text
-
-    garbled_pike = "\x00ü\x04Ý\x08n\x10Ã\x0e£\x0eÀ" * 80
-    clean_pdfium = "集团安监〔2024〕21号附件2\n现场作业违章扣分通用条款（2024版）\n无票作业"
-    assert _should_prefer_pdfium_text(clean_pdfium, garbled_pike) is True
+def test_pdfium_line_coalescing() -> None:
+    """验证 PDFium 文本片段按视觉行合并字符级 BBox。"""
+    from app.documents.decoders import _coalesce_pdfium_line_items
 
     merged = _coalesce_pdfium_line_items(
         [

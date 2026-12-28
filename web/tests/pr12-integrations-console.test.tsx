@@ -231,7 +231,7 @@ describe('PR12 开放接入 6 工具调测、本体错误横幅与五大控制�
         JSON.stringify({
           code: 200,
           data: {
-            engines: [{ key: 'doc_parser', name: '文档与版面解析引擎', status: 'online', badge: '在线', detail: 'Docling', metric: '就绪' }],
+            engines: [{ key: 'doc_parser', name: '文档与版面解析引擎', status: 'online', badge: '在线', detail: 'office-oxide', metric: '就绪' }],
             activity: [],
             abnormal_documents: [],
             runtime_policy: { day_bulk_quota: 2, night_bulk_quota: 8, pause_bulk: false },
@@ -371,7 +371,7 @@ describe('PR12 开放接入 6 工具调测、本体错误横幅与五大控制�
         JSON.stringify({
           code: 200,
           data: {
-            engines: [{ key: 'doc_parser', name: '文档与版面解析引擎', status: 'online', badge: '在线', detail: 'Docling', metric: '就绪' }],
+            engines: [{ key: 'doc_parser', name: '文档与版面解析引擎', status: 'online', badge: '在线', detail: 'office-oxide', metric: '就绪' }],
             activity: [
               {
                 id: 'run-run-failed-01',

@@ -921,7 +921,7 @@ def test_pr06_ac06_markdown_and_native_chinese_pdf_checkpoints_and_reclaim_isola
             raw_sha256=pdf_sha,
             release_code="default@1",
             generation=1,
-            schema_version="unit_stream/v1",
+            schema_version="document_ir/v1",
             build_uid=build_a,
         )
         store_a = BuildCheckpointStore(storage=storage, binding=binding_a, is_fenced=lambda: False)
@@ -948,7 +948,7 @@ def test_pr06_ac06_markdown_and_native_chinese_pdf_checkpoints_and_reclaim_isola
             raw_sha256=pdf_sha,
             release_code="default@1",
             generation=1,
-            schema_version="unit_stream/v1",
+            schema_version="document_ir/v1",
             build_uid=build_b,
         )
         store_b = BuildCheckpointStore(storage=storage, binding=binding_b, is_fenced=lambda: False)

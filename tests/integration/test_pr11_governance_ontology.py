@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import io
 import os
 import subprocess
 import sys
@@ -19,7 +18,6 @@ from typing import Any
 
 import asyncpg
 import httpx
-import openpyxl
 import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
@@ -155,16 +153,11 @@ def _headers(tenant_id: str, kb_id: str, *, authorized_kbs: str | None = None, a
 
 
 def _build_excel_ledger_bytes() -> bytes:
-    wb = openpyxl.Workbook()
-    ws = wb.active
-    assert ws is not None
-    ws.title = "设备台账"
-    ws.append(["asset_code", "station_id", "voltage_kv", "budget_cny"])
-    for idx in range(1, 26):
-        ws.append([f"AST-{idx:03d}", f"ST-{'A' if idx % 2 else 'B'}", 110 if idx % 2 else 220, 30000 + idx * 5000])
-    buf = io.BytesIO()
-    wb.save(buf)
-    return buf.getvalue()
+    from tests.fixtures.office_builders import build_xlsx_bytes
+
+    rows: list[list[object]] = [["asset_code", "station_id", "voltage_kv", "budget_cny"]]
+    rows.extend([f"AST-{idx:03d}", f"ST-{'A' if idx % 2 else 'B'}", 110 if idx % 2 else 220, 30000 + idx * 5000] for idx in range(1, 26))
+    return build_xlsx_bytes(rows, sheet_name="设备台账")
 
 
 async def _submit_and_run_worker(

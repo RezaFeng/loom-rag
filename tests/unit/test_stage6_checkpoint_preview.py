@@ -19,7 +19,6 @@ from app.core.config import BaseConfig, get_config
 from app.core.custom_exception import CustomException
 from app.core.enums import BBoxPrecision, DocumentLifecycleStatus, IngestRunStatus, OutboxEventType
 from app.db import session as db_session
-from app.documents.decoders import DecodedDocument, DecodedPage, DocumentFormat
 from app.documents.preview import PNG_MAGIC, render_page_preview, render_svg_page_preview
 from app.documents.window_runner import (
     RunCancelledError,
@@ -31,7 +30,7 @@ from app.integrations.storage import RustFSClient
 from app.models.document import KbActivePointer, KbDocument, KbIngestRun
 from app.models.outbox import KbOutboxEvent
 from app.models.release import KbBinding, KbRelease
-from app.pipelines.contracts import ChunkRecord, DocVisibilitySnapshot, RecallHit, SourceRef, UnitPage, UnitStream
+from app.pipelines.contracts import ChunkRecord, DocumentPage, DocVisibilitySnapshot, RecallHit, SourceRef, UnifiedDOM
 from app.pipelines.templates import (
     DEFAULT_HYBRID_RETRIEVE_PIPELINE,
     DEFAULT_LEXICAL_RETRIEVE_PIPELINE,
@@ -46,53 +45,58 @@ from app.services.evidence.reader import (
 )
 from app.services.ingestion.worker_runner import run_ingest_worker_job
 from tests.fakes import DeterministicEmbeddingGateway, InMemoryOpenSearchGateway
+from tests.fixtures.pdf_builders import build_text_and_scan_pdf
 from tests.ingest_support import create_ingest_app, submit_with_test_worker
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 _TINY_VALID_PNG = PNG_MAGIC + b"\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde"
 
 
-def _make_multipage_decoded_doc() -> tuple[DecodedDocument, SourceRef]:
+def _make_multipage_decoded_doc() -> tuple[UnifiedDOM, SourceRef]:
     """构造 6 页测试文档（含跨窗标题栈与跨窗续表）。"""
     pages = [
-        DecodedPage(
+        DocumentPage(
             page_no=1,
             raw_text="# 第一章 总则\n本规范用于企业级文档解析测试。\n| 指标 | 阈值 |\n| --- | --- |\n| 延迟 | 200ms |",
             visible_char_count=48,
         ),
-        DecodedPage(
+        DocumentPage(
             page_no=2,
             raw_text="| 指标 | 阈值 |\n| --- | --- |\n| 吞吐 | 1000rps |",
             visible_char_count=26,
         ),
-        DecodedPage(
+        DocumentPage(
             page_no=3,
             raw_text="续表\n| 指标 | 阈值 |\n| --- | --- |\n| 可用性 | 99.99% |",
             visible_char_count=28,
         ),
-        DecodedPage(
+        DocumentPage(
             page_no=4,
             raw_text="## 1.1 安全基线\n所有访问必须携带租户作用域头。",
             visible_char_count=26,
         ),
-        DecodedPage(
+        DocumentPage(
             page_no=5,
             raw_text="",
             is_scan_page=True,
             visible_char_count=0,
         ),
-        DecodedPage(
+        DocumentPage(
             page_no=6,
             raw_text="## 1.2 审计留痕\n所有关键操作均记录不可变审计日志。",
             visible_char_count=28,
         ),
     ]
     raw_bytes = b"\n---PAGE---\n".join(p.raw_text.encode("utf-8") for p in pages)
-    decoded = DecodedDocument(
-        doc_format=DocumentFormat.PDF,
+    decoded = UnifiedDOM(
+        doc_title="enterprise-spec",
+        std_series_key=None,
+        std_year=None,
+        is_draft=False,
+        root_nodes=[],
+        doc_format="pdf",
+        input_family="pdf_ofd",
         pages=pages,
-        full_text="\n".join(p.raw_text for p in pages),
-        page_count=len(pages),
     )
     source = SourceRef(
         filename="enterprise-spec.pdf",
@@ -230,13 +234,12 @@ def test_execute_claimed_ingest_run_persists_rustfs_checkpoints_and_resumes_on_r
     """验证 worker_runner 使用 RustFS 持久化按 build_uid 隔离的 window_{idx}.json 检查点并在崩溃后安全重试完成。"""
     del isolated_db
     storage = RustFSClient(enabled=False, local_dir=tmp_path / "rustfs_cp")
-    raw_pdf_text = (
-        "%PDF-1.4\n"
-        "BT (Chapter 1 Architecture Overview: Native typed async DAG engine for enterprise multimodal knowledge base) Tj ET\n"
-        "---PAGE---\n"
-        "BT (Section 1.1 Interface Specification: Precheck windowed parsing structure repair hybrid chunking and archival) Tj ET\n"
-        "---PAGE---\n"
-        "BT (Section 1.2 Security Policy: Per window checkpoint persisted to RustFS and resumed from next window on retry) Tj ET"
+    raw_pdf_bytes = build_text_and_scan_pdf(
+        [
+            ("Chapter 1 Architecture Overview: Native typed async DAG engine for enterprise multimodal knowledge base",),
+            ("Section 1.1 Interface Specification: Precheck windowed parsing structure repair hybrid chunking and archival",),
+            ("Section 1.2 Security Policy: Per window checkpoint persisted to RustFS and resumed from next window on retry",),
+        ],
     )
 
     async def _run_scenario() -> None:
@@ -246,7 +249,7 @@ def test_execute_claimed_ingest_run_persists_rustfs_checkpoints_and_resumes_on_r
                 tenant_id="tenant-cp",
                 kb_id="kb-cp",
                 title="checkpoint-resume.pdf",
-                content=raw_pdf_text,
+                raw_bytes=raw_pdf_bytes,
                 mime_type="application/pdf",
                 wait_timeout_ms=0,
                 storage_client=storage,
@@ -353,8 +356,13 @@ def test_cooperative_cancellation_in_window_runner_and_vision_resolve() -> None:
     assert processed_windows == [0]
 
     # 验证 vision.resolve@1.0.0 在窗口边界同样响应 is_cancelled。
-    scan_pages = [UnitPage(page_no=idx, raw_text="", is_scan_page=True) for idx in range(1, 5)]
-    stream = UnitStream(
+    scan_pages = [DocumentPage(page_no=idx, raw_text="", is_scan_page=True) for idx in range(1, 5)]
+    stream = UnifiedDOM(
+        doc_title="scan.pdf",
+        std_series_key=None,
+        std_year=None,
+        is_draft=False,
+        root_nodes=[],
         source=source,
         input_family="pdf_ofd",
         doc_format="pdf",
@@ -402,7 +410,9 @@ def test_cooperative_cancel_endpoint_tenant_isolation_and_no_promotion(
                 tenant_id="tenant-c",
                 kb_id="kb-c",
                 title="policy-doc.pdf",
-                content="%PDF-1.4\nBT (Chapter 1 Initial Version: Enterprise knowledge base blue green release standard) Tj ET",
+                raw_bytes=build_text_and_scan_pdf(
+                    [("Chapter 1 Initial Version: Enterprise knowledge base blue green release standard",)],
+                ),
                 mime_type="application/pdf",
                 client_doc_id="cancel-doc-1",
                 wait_timeout_ms=8000,
@@ -412,20 +422,19 @@ def test_cooperative_cancel_endpoint_tenant_isolation_and_no_promotion(
             doc_uid = v1_res["doc_uid"]
 
             # 2) 提交 v2 为异步排队任务（含 3 页分 3 窗）。
-            v2_content = (
-                "%PDF-1.4\n"
-                "BT (Chapter 1 Version Two Page One: Cooperative cancellation check at every window boundary) Tj ET\n"
-                "---PAGE---\n"
-                "BT (Section 1.1 Version Two Page Two: Abort cleanly without promoting active version on cancel) Tj ET\n"
-                "---PAGE---\n"
-                "BT (Section 1.2 Version Two Page Three: No index outbox event emitted for cancelled ingest run) Tj ET"
+            v2_bytes = build_text_and_scan_pdf(
+                [
+                    ("Chapter 1 Version Two Page One: Cooperative cancellation check at every window boundary",),
+                    ("Section 1.1 Version Two Page Two: Abort cleanly without promoting active version on cancel",),
+                    ("Section 1.2 Version Two Page Three: No index outbox event emitted for cancelled ingest run",),
+                ],
             )
             v2_queued = await submit_with_test_worker(
                 session,
                 tenant_id="tenant-c",
                 kb_id="kb-c",
                 title="policy-doc.pdf",
-                content=v2_content,
+                raw_bytes=v2_bytes,
                 mime_type="application/pdf",
                 client_doc_id="cancel-doc-1",
                 wait_timeout_ms=0,
@@ -1001,7 +1010,7 @@ def test_post_pipeline_cancel_race_atomic_cas_blocks_promotion(
 def test_vision_resolve_page_based_checkpoint_resume_with_mismatched_window_sizes() -> None:
     """验证 vision.resolve 按 page_end 逐页跳过断点续跑：vision 窗=64 且 DOM 检查点 page_end=32 时仍解析第 33..40 页。"""
     total_pages = 40
-    scan_pages = [UnitPage(page_no=idx, raw_text="", is_scan_page=True) for idx in range(1, total_pages + 1)]
+    scan_pages = [DocumentPage(page_no=idx, raw_text="", is_scan_page=True) for idx in range(1, total_pages + 1)]
     source = SourceRef(
         filename="scan-40p.pdf",
         mime_type="application/pdf",
@@ -1010,7 +1019,12 @@ def test_vision_resolve_page_based_checkpoint_resume_with_mismatched_window_size
         raw_bytes=b"%PDF-1.4\n%%EOF",
         object_key="bb/bb/" + "b" * 64,
     )
-    stream = UnitStream(
+    stream = UnifiedDOM(
+        doc_title="scan.pdf",
+        std_series_key=None,
+        std_year=None,
+        is_draft=False,
+        root_nodes=[],
         source=source,
         input_family="pdf_ofd",
         doc_format="pdf",
@@ -1089,8 +1103,8 @@ def test_page_preview_uses_active_build_raw_key_xml10_sanitization_and_publish_p
     storage = RustFSClient(enabled=False, local_dir=tmp_path / "rustfs_active_raw")
 
     async def _active_build_raw_scenario() -> None:
-        v1_bytes = b"%PDF-1.4\nBT (Chapter 1 V1 Active Raw Content) Tj ET"
-        v2_bytes = b"%PDF-1.4\nBT (Chapter 1 V2 Pending Raw Content) Tj ET"
+        v1_bytes = build_text_and_scan_pdf([("Chapter 1 V1 Active Raw Content",)])
+        v2_bytes = build_text_and_scan_pdf([("Chapter 1 V2 Pending Raw Content",)])
         async with db_session.AsyncSessionLocal() as session:
             v1_res = await submit_with_test_worker(
                 session,

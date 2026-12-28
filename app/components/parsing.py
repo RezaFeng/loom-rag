@@ -10,8 +10,6 @@ import inspect
 import io
 import json
 import re
-import struct
-import xml.etree.ElementTree as ET
 import zipfile
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Any, cast
@@ -20,26 +18,19 @@ from app.core.custom_exception import CustomException
 from app.core.enums import BBoxPrecision, ContentLayer, TagDimension
 from app.documents.chunker import chunk_unified_dom
 from app.documents.decoders import (
-    DecodedBlock,
-    DecodedDocument,
-    DecodedPage,
     DocumentFormat,
+    bind_document_ir_source,
     decode_csv,
-    decode_doc,
     decode_document,
-    decode_docx,
     decode_html,
     decode_image,
     decode_ofd,
+    decode_office,
     decode_pdf,
-    decode_ppt,
-    decode_pptx,
+    decode_spreadsheet,
     decode_text_or_markdown,
-    decode_xls,
-    decode_xlsb,
-    decode_xlsx,
     detect_document_format,
-    resolve_decoder_provenance,
+    render_pdf_page_png,
     slice_sub_pdf,
 )
 from app.documents.figure_triage import (
@@ -64,6 +55,7 @@ from app.documents.window_runner import (
     check_run_cancelled,
     coalesce_page_ranges,
     plan_page_windows,
+    split_kv_header_and_detail_grid,
 )
 from app.integrations.vision_spi import (
     PaddleOCRProvider,
@@ -73,15 +65,20 @@ from app.integrations.vision_spi import (
 )
 from app.pipelines.contracts import (
     ChunkRecord,
+    DocumentPage,
     DOMNode,
     IndexBundle,
     PageProbeReport,
     SourceRef,
     UnifiedDOM,
-    UnitPage,
-    UnitStream,
 )
 from app.pipelines.registry import OperatorResourceBudget, OperatorSpec
+from app.utils.html_table import (
+    TableCellSpec,
+    TableGrid,
+    parse_html_table_to_grid,
+    table_grid_from_rows_and_meta,
+)
 
 _DEFAULT_MAX_INPUT_BYTES = 104_857_600
 _DEFAULT_IMAGE_MAX_INPUT_BYTES = 52_428_800
@@ -137,6 +134,7 @@ _SPREADSHEET_FORMATS: frozenset[DocumentFormat] = frozenset(
         DocumentFormat.XLSX,
         DocumentFormat.XLSB,
         DocumentFormat.XLS,
+        DocumentFormat.ODS,
         DocumentFormat.CSV,
     },
 )
@@ -158,8 +156,8 @@ PARSING_OPERATOR_SPECS: tuple[OperatorSpec, ...] = (
         op_id="pdf.decode@1.0.0",
         kind="ingest",
         input_types=("source_ref/v1",),
-        output_type="unit_stream/v1",
-        description="解码原生 PDF 与 OFD 源文件为统一页流，校验大小、加密与结构完整性",
+        output_type="document_ir/v1",
+        description="解码原生 PDF 与 OFD 源文件为统一 2D 原始 IR，校验大小、加密与结构完整性",
         default_params={
             "max_input_bytes": _DEFAULT_MAX_INPUT_BYTES,
             "max_pages": _DEFAULT_MAX_PAGES,
@@ -194,8 +192,8 @@ PARSING_OPERATOR_SPECS: tuple[OperatorSpec, ...] = (
         op_id="image.decode@1.0.0",
         kind="ingest",
         input_types=("source_ref/v1",),
-        output_type="unit_stream/v1",
-        description="解码 PNG/JPEG/多页 TIFF/GIF 图像为待视觉识别的统一位图页流",
+        output_type="document_ir/v1",
+        description="解码 PNG/JPEG/多页 TIFF/GIF 图像为待视觉识别的统一 2D 原始 IR",
         default_params={
             "max_input_bytes": _DEFAULT_IMAGE_MAX_INPUT_BYTES,
             "max_pages": _DEFAULT_IMAGE_MAX_PAGES,
@@ -230,8 +228,8 @@ PARSING_OPERATOR_SPECS: tuple[OperatorSpec, ...] = (
         op_id="office.decode@1.0.0",
         kind="ingest",
         input_types=("source_ref/v1",),
-        output_type="unit_stream/v1",
-        description="解码 DOCX/DOC/PPTX/PPT 办公文档，保留备注层、内嵌媒体计数与容器安全校验",
+        output_type="document_ir/v1",
+        description="解码六种微软 Office 文档为统一 2D 原始 IR，保留备注层、内嵌媒体资产与容器安全校验",
         default_params={
             "max_input_bytes": _DEFAULT_MAX_INPUT_BYTES,
             "max_pages": _DEFAULT_MAX_PAGES,
@@ -266,8 +264,8 @@ PARSING_OPERATOR_SPECS: tuple[OperatorSpec, ...] = (
         op_id="sheet.decode@1.0.0",
         kind="ingest",
         input_types=("source_ref/v1",),
-        output_type="unit_stream/v1",
-        description="解码 XLSX/XLSB/XLS/CSV 工作簿，支持合并单元格展开与单表行数预算保护",
+        output_type="document_ir/v1",
+        description="解码 XLSX/XLS/XLSB/ODS/CSV 工作簿为统一 2D 原始 IR，支持合并单元格拓扑与单表行数预算保护",
         default_params={
             "max_input_bytes": _DEFAULT_MAX_INPUT_BYTES,
             "max_rows_per_sheet": _DEFAULT_MAX_ROWS_PER_SHEET,
@@ -302,8 +300,8 @@ PARSING_OPERATOR_SPECS: tuple[OperatorSpec, ...] = (
         op_id="text.decode@1.0.0",
         kind="ingest",
         input_types=("source_ref/v1",),
-        output_type="unit_stream/v1",
-        description="解码 HTML/Markdown/纯文本源文件为统一页流，兼容通用格式自动回退",
+        output_type="document_ir/v1",
+        description="解码 HTML/Markdown/纯文本源文件为统一 2D 原始 IR，兼容通用格式自动回退",
         default_params={
             "max_input_bytes": _DEFAULT_TEXT_MAX_INPUT_BYTES,
             "encoding_fallback": "gb18030",
@@ -341,8 +339,8 @@ PARSING_OPERATOR_SPECS: tuple[OperatorSpec, ...] = (
         op_id="doc.decode@1.0.0",
         kind="ingest",
         input_types=("source_ref/v1",),
-        output_type="unit_stream/v1",
-        description="跨五大输入族的通用自动格式识别与统一页流解码算子",
+        output_type="document_ir/v1",
+        description="跨五大输入族的通用自动格式识别与统一 2D 原始 IR 解码算子",
         default_params={
             "max_input_bytes": _DEFAULT_MAX_INPUT_BYTES,
             "max_pages": _DEFAULT_MAX_PAGES,
@@ -383,8 +381,8 @@ PARSING_OPERATOR_SPECS: tuple[OperatorSpec, ...] = (
     OperatorSpec(
         op_id="page.probe@1.0.0",
         kind="ingest",
-        input_types=("unit_stream/v1",),
-        output_type="unit_stream/v1",
+        input_types=("document_ir/v1",),
+        output_type="document_ir/v1",
         description="逐页执行 CMap 乱码探针与壳套图扫描页体检，生成每页质量报告",
         default_params={
             "bad_char_threshold": 0.03,
@@ -425,8 +423,8 @@ PARSING_OPERATOR_SPECS: tuple[OperatorSpec, ...] = (
     OperatorSpec(
         op_id="vision.resolve@1.0.0",
         kind="ingest",
-        input_types=("unit_stream/v1",),
-        output_type="unit_stream/v1",
+        input_types=("document_ir/v1",),
+        output_type="document_ir/v1",
         description="按动态页窗与连续扫描页区间调用视觉提供方解析扫描页与乱码页",
         default_params={
             "window_pages": 32,
@@ -489,8 +487,8 @@ PARSING_OPERATOR_SPECS: tuple[OperatorSpec, ...] = (
     OperatorSpec(
         op_id="page.resolve@1.0.0",
         kind="ingest",
-        input_types=("unit_stream/v1",),
-        output_type="unit_stream/v1",
+        input_types=("document_ir/v1",),
+        output_type="document_ir/v1",
         description="按页选择文字层或视觉提供方解析扫描页与乱码页（vision.resolve 协议别名）",
         default_params={
             "window_pages": 32,
@@ -553,9 +551,9 @@ PARSING_OPERATOR_SPECS: tuple[OperatorSpec, ...] = (
     OperatorSpec(
         op_id="dom.assemble@1.0.0",
         kind="ingest",
-        input_types=("unit_stream/v1",),
+        input_types=("document_ir/v1",),
         output_type="dom_ref/v1",
-        description="将统一页流窗口化归并为五层 Unified DOM 并抽取关系与规则标签",
+        description="将原始 2D IR 窗口化归并为五层 Unified DOM 并抽取关系与规则标签",
         default_params={
             "extract_relations": True,
             "extract_rule_tags": True,
@@ -793,100 +791,52 @@ def _family_for_format(doc_format: DocumentFormat) -> str:
     return "markup_text"
 
 
-def _decoded_to_unit_stream(
+def _document_format_from_dom(dom: UnifiedDOM) -> DocumentFormat:
+    """从原始 IR 的格式标识安全还原 ``DocumentFormat`` 枚举。"""
+    try:
+        return DocumentFormat(dom.doc_format)
+    except ValueError:
+        return DocumentFormat.TEXT
+
+
+def _finalize_raw_dom(
     source: SourceRef,
-    decoded: DecodedDocument,
+    dom: UnifiedDOM,
     *,
     input_family: str,
     max_pages: int | None = None,
     extra_warnings: list[dict[str, Any]] | None = None,
-) -> UnitStream:
-    """将解码层 ``DecodedDocument`` 转换为跨算子标准契约 ``UnitStream``。"""
-    if max_pages is not None and len(decoded.pages) > max_pages:
+) -> UnifiedDOM:
+    """绑定来源与解码出处并统一校验页数预算，产出跨算子传递的 ``document_ir/v1`` 原始 IR。"""
+    if max_pages is not None and len(dom.pages) > max_pages:
         raise CustomException(
             status_code=413,
-            detail=f"文档页数 {len(decoded.pages)} 超出算子上限 {max_pages}",
+            detail=f"文档页数 {len(dom.pages)} 超出算子上限 {max_pages}",
             custom_code=41301,
         )
 
-    unit_pages = [
-        UnitPage(
-            page_no=page.page_no,
-            raw_text=page.raw_text,
-            blocks=list(page.blocks),
-            invisible_blocks=list(page.invisible_blocks),
-            notes_blocks=list(page.notes_blocks),
-            furniture_blocks=list(page.furniture_blocks),
-            is_scan_page=page.is_scan_page,
-            has_red_seal=page.has_red_seal,
-            skew_angle=page.skew_angle,
-            needs_deskew=page.needs_deskew,
-            visible_char_count=page.visible_char_count,
-            image_bytes=page.image_bytes,
-            image_mime_type=page.image_mime_type,
-        )
-        for page in decoded.pages
-    ]
-    warnings = list(decoded.warnings)
     if extra_warnings:
-        warnings.extend(extra_warnings)
-
-    tool_name = decoded.decoder_tool
-    tool_ver = decoded.decoder_version
-    if not tool_name or not tool_ver:
-        resolved_tool, resolved_ver = resolve_decoder_provenance(decoded.doc_format)
-        tool_name = tool_name or resolved_tool
-        tool_ver = tool_ver or resolved_ver
-
-    stream_metrics: dict[str, Any] = {
-        "input_bytes": len(source.raw_bytes),
-        "page_count": len(unit_pages),
-        "media_count": decoded.media_count,
-        "unique_asset_count": len(decoded.assets),
-        "doc_format": decoded.doc_format.value,
-        "decoder": {
-            "tool": tool_name,
-            "version": tool_ver,
-            "format": decoded.doc_format.value,
-        },
-    }
-    if decoded.signature_metadata:
-        stream_metrics["signatures"] = list(decoded.signature_metadata)
-
-    return UnitStream(
-        source=source,
-        input_family=input_family,
-        doc_format=decoded.doc_format.value,
-        pages=unit_pages,
-        schema_version="unit_stream/v1",
-        media_count=decoded.media_count,
-        has_signatures=decoded.has_signatures,
-        is_encrypted=decoded.is_encrypted,
-        probed=False,
-        vision_resolved=False,
-        window_plans=[],
-        warnings=warnings,
-        assets=dict(decoded.assets),
-        outline=list(decoded.outline),
-        metrics=stream_metrics,
-    )
+        dom.warnings.extend(extra_warnings)
+    return bind_document_ir_source(dom, source=source, input_family=input_family)
 
 
-def _decode_pdf_ofd_to_stream(
+def _decode_pdf_ofd_to_dom(
     source: SourceRef,
     *,
     max_input_bytes: int,
     max_pages: int | None,
-) -> UnitStream:
-    """执行 PDF 与 OFD 输入族的安全校验与解码。"""
+) -> UnifiedDOM:
+    """执行 PDF 与 OFD 输入族的安全校验与原始 2D IR 解码。"""
     _validate_source_budget(source, max_input_bytes)
     doc_format = detect_document_format(source.filename, source.raw_bytes, mime_type=source.mime_type)
 
     if doc_format == DocumentFormat.OFD:
         _validate_zip_safety(source.raw_bytes)
         try:
-            decoded = decode_ofd(source.raw_bytes)
-        except (zipfile.BadZipFile, ET.ParseError, ValueError) as exc:
+            dom = decode_ofd(source.raw_bytes)
+        except CustomException:
+            raise
+        except Exception as exc:
             raise CustomException(
                 status_code=422,
                 detail="ERR_CORRUPT_OFD: OFD 容器结构损坏或包含非法 XML",
@@ -895,8 +845,10 @@ def _decode_pdf_ofd_to_stream(
     elif doc_format == DocumentFormat.PDF:
         _validate_pdf_structure(source.raw_bytes)
         try:
-            decoded = decode_pdf(source.raw_bytes)
-        except (ValueError, struct.error) as exc:
+            dom = decode_pdf(source.raw_bytes)
+        except CustomException:
+            raise
+        except Exception as exc:
             raise CustomException(
                 status_code=422,
                 detail="ERR_CORRUPT_PDF: PDF 对象流损坏，无法解析",
@@ -911,28 +863,22 @@ def _decode_pdf_ofd_to_stream(
             custom_code=42204,
         )
 
-    if decoded.is_encrypted:
+    if dom.is_encrypted:
         raise CustomException(
             status_code=422,
             detail=f"ERR_ENCRYPTED_DOCUMENT: 检测到加密 {doc_format.value.upper()} 文档，请先解除密码保护",
             custom_code=42202,
         )
-
-    return _decoded_to_unit_stream(
-        source,
-        decoded,
-        input_family="pdf_ofd",
-        max_pages=max_pages,
-    )
+    return _finalize_raw_dom(source, dom, input_family="pdf_ofd", max_pages=max_pages)
 
 
-def _decode_image_to_stream(
+def _decode_image_to_dom(
     source: SourceRef,
     *,
     max_input_bytes: int,
     max_pages: int | None,
-) -> UnitStream:
-    """执行 PNG/JPEG/多页 TIFF/GIF 图像族解码，为多页 TIFF 保留每页独立缓存键语义。"""
+) -> UnifiedDOM:
+    """执行 PNG/JPEG/多页 TIFF/GIF 图像族解码并保留逐页位图与质量探针元数据。"""
     _validate_source_budget(source, max_input_bytes)
     doc_format = detect_document_format(source.filename, source.raw_bytes, mime_type=source.mime_type)
     if doc_format not in _IMAGE_FORMATS:
@@ -942,260 +888,162 @@ def _decode_image_to_stream(
             custom_code=42204,
         )
     _validate_image_magic(source.raw_bytes, doc_format)
-
-    decoded = decode_image(source.raw_bytes, doc_format, filename=source.filename)
-    page_count = len(decoded.pages)
-    if max_pages is not None and page_count > max_pages:
+    try:
+        dom = decode_image(source.raw_bytes, doc_format, filename=source.filename)
+    except CustomException:
+        raise
+    except Exception as exc:
         raise CustomException(
-            status_code=413,
-            detail=f"图像页数 {page_count} 超出算子上限 {max_pages}",
-            custom_code=41301,
-        )
+            status_code=422,
+            detail=f"ERR_CORRUPT_IMAGE: {doc_format.value.upper()} 图像解码失败或字节流损坏",
+            custom_code=42204,
+        ) from exc
 
-    img_mime = _IMAGE_MIME_BY_FORMAT[doc_format]
-    # 单帧图像直接携带原始字节；多页 TIFF 转为逐帧 PNG 字节，避免视觉阶段丢失分页边界与缓存隔离。
-    pages = [
-        UnitPage(
-            page_no=decoded_page.page_no,
-            raw_text="",
-            blocks=[],
-            is_scan_page=True,
-            has_red_seal=decoded_page.has_red_seal,
-            skew_angle=decoded_page.skew_angle,
-            needs_deskew=decoded_page.needs_deskew,
-            visible_char_count=0,
-            image_bytes=source.raw_bytes if page_count == 1 else (decoded_page.image_bytes or None),
-            image_mime_type=img_mime if page_count == 1 else (decoded_page.image_mime_type or img_mime),
-        )
-        for decoded_page in decoded.pages
-    ]
-    red_seal_pages = [page.page_no for page in pages if page.has_red_seal]
-    deskew_pages = [{"page_no": page.page_no, "skew_angle": page.skew_angle} for page in pages if page.needs_deskew]
-    tool_name, tool_ver = resolve_decoder_provenance(doc_format)
-    return UnitStream(
-        source=source,
-        input_family="image",
-        doc_format=doc_format.value,
-        pages=pages,
-        schema_version="unit_stream/v1",
-        media_count=page_count,
-        has_signatures=False,
-        is_encrypted=False,
-        probed=False,
-        vision_resolved=False,
-        window_plans=[],
-        warnings=list(decoded.warnings),
-        metrics={
-            "input_bytes": len(source.raw_bytes),
-            "page_count": page_count,
-            "media_count": page_count,
-            "doc_format": doc_format.value,
-            "decoder": {
-                "tool": decoded.decoder_tool or tool_name,
-                "version": decoded.decoder_version or tool_ver,
-                "format": doc_format.value,
-            },
+    red_seal_pages = [page.page_no for page in dom.pages if page.has_red_seal]
+    deskew_pages = [{"page_no": page.page_no, "skew_angle": page.skew_angle} for page in dom.pages if page.needs_deskew]
+    metrics: dict[str, Any] = dict(dom.metrics)
+    metrics.update(
+        {
             "red_seal_pages": red_seal_pages,
             "deskew_pages": deskew_pages,
-            "page_skew_angles": {page.page_no: page.skew_angle for page in pages},
+            "page_skew_angles": {page.page_no: page.skew_angle for page in dom.pages},
             "needs_deskew": bool(deskew_pages),
         },
     )
+    dom.metrics = metrics
+    return _finalize_raw_dom(source, dom, input_family="image", max_pages=max_pages)
 
 
-def _decode_office_to_stream(
+def _decode_office_to_dom(
     source: SourceRef,
     *,
     max_input_bytes: int,
     max_pages: int | None,
-) -> UnitStream:
-    """执行 DOCX/DOC/PPTX/PPT 办公文档解码与容器/加密/损坏校验。"""
+) -> UnifiedDOM:
+    """执行微软 Office 六格式的 ``office-oxide`` 单轨解码与容器/加密/损坏校验。"""
     _validate_source_budget(source, max_input_bytes)
     doc_format = detect_document_format(source.filename, source.raw_bytes, mime_type=source.mime_type)
 
     if source.raw_bytes.startswith(_ZIP_SIGNATURES):
         _validate_zip_safety(source.raw_bytes)
-
+    if doc_format not in _OFFICE_FORMATS:
+        raise CustomException(
+            status_code=422,
+            detail=f"ERR_CORRUPT_OFFICE: 无法按 Office 格式解码（识别类型: {doc_format.value}）",
+            custom_code=42204,
+        )
     try:
-        if doc_format == DocumentFormat.DOCX:
-            _validate_zip_safety(source.raw_bytes)
-            decoded = decode_docx(source.raw_bytes)
-        elif doc_format == DocumentFormat.PPTX:
-            _validate_zip_safety(source.raw_bytes)
-            decoded = decode_pptx(source.raw_bytes)
-        elif doc_format == DocumentFormat.DOC:
-            decoded = decode_doc(source.raw_bytes)
-        elif doc_format == DocumentFormat.PPT:
-            decoded = decode_ppt(source.raw_bytes)
-        else:
-            raise CustomException(
-                status_code=422,
-                detail=f"ERR_CORRUPT_OFFICE: 无法按 Office 格式解码（识别类型: {doc_format.value}）",
-                custom_code=42204,
-            )
+        dom = decode_office(source.raw_bytes, doc_format)
     except CustomException:
         raise
-    except (zipfile.BadZipFile, ET.ParseError, ValueError, struct.error) as exc:
+    except Exception as exc:
         raise CustomException(
             status_code=422,
             detail=f"ERR_CORRUPT_OFFICE: {doc_format.value.upper()} 文档结构损坏或包含非法内容",
             custom_code=42204,
         ) from exc
 
-    if decoded.is_encrypted:
+    if dom.is_encrypted:
         raise CustomException(
             status_code=422,
             detail=f"ERR_ENCRYPTED_DOCUMENT: 检测到加密 {doc_format.value.upper()} 文档，请先解除密码保护",
             custom_code=42202,
         )
-
-    return _decoded_to_unit_stream(
-        source,
-        decoded,
-        input_family="office_doc",
-        max_pages=max_pages,
-    )
+    return _finalize_raw_dom(source, dom, input_family="office_doc", max_pages=max_pages)
 
 
 def _apply_sheet_row_budget(
-    decoded: DecodedDocument,
+    dom: UnifiedDOM,
     max_rows_per_sheet: int,
-) -> tuple[DecodedDocument, list[dict[str, Any]]]:
-    """按单工作表行数预算裁剪超长表格并生成截断告警。"""
+) -> tuple[UnifiedDOM, list[dict[str, Any]]]:
+    """按单工作表行数预算裁剪超长 ``TableGrid`` 并生成截断告警，保持显式合并拓扑无损。"""
     truncation_warnings: list[dict[str, Any]] = []
-    updated_pages: list[DecodedPage] = []
-    any_truncated = False
+    affected_pages: set[int] = set()
+    for node in dom.root_nodes:
+        grid = node.table_grid
+        if node.kind != "table" or grid is None or grid.num_rows <= max_rows_per_sheet:
+            continue
+        original_rows = grid.num_rows
+        truncated = grid.truncate_rows(max_rows_per_sheet)
+        if truncated is None:
+            continue
+        node.table_grid = truncated
+        node.text = "\n".join(" | ".join(row) for row in truncated.to_expanded_rows())
+        sheet_label = node.title or f"Sheet{node.page_no}"
+        affected_pages.add(node.page_no)
+        truncation_warnings.append(
+            {
+                "code": "SHEET_ROW_BUDGET_TRUNCATED",
+                "page_no": node.page_no,
+                "sheet": sheet_label,
+                "original_rows": original_rows,
+                "kept_rows": max_rows_per_sheet,
+                "message": f"工作表 {sheet_label} 共 {original_rows} 行，超出预算 {max_rows_per_sheet} 行并已截断",
+            },
+        )
+    if not truncation_warnings:
+        return dom, []
 
-    for page in decoded.pages:
-        new_blocks: list[DecodedBlock] = []
-        page_text_parts: list[str] = []
-        page_truncated = False
-
-        for block in page.blocks:
-            if block.kind == "table" and block.table_rows and len(block.table_rows) > max_rows_per_sheet:
-                original_rows = len(block.table_rows)
-                kept_rows = [list(row) for row in block.table_rows[:max_rows_per_sheet]]
-                table_text = "\n".join(" | ".join(row) for row in kept_rows)
-                new_blocks.append(
-                    DecodedBlock(
-                        kind=block.kind,
-                        text=table_text,
-                        level=block.level,
-                        layer=block.layer,
-                        table_rows=kept_rows,
-                        title=block.title,
-                        bbox=list(block.bbox) if block.bbox is not None else None,
-                    ),
-                )
-                page_text_parts.append(table_text)
-                page_truncated = True
-                any_truncated = True
-                sheet_label = block.title or f"Sheet{page.page_no}"
-                truncation_warnings.append(
-                    {
-                        "code": "SHEET_ROW_BUDGET_TRUNCATED",
-                        "page_no": page.page_no,
-                        "sheet": sheet_label,
-                        "original_rows": original_rows,
-                        "kept_rows": max_rows_per_sheet,
-                        "message": f"工作表 {sheet_label} 共 {original_rows} 行，超出预算 {max_rows_per_sheet} 行并已截断",
-                    },
-                )
-            else:
-                new_blocks.append(block)
-                if block.text:
-                    page_text_parts.append(block.text)
-
-        if page_truncated:
-            new_raw_text = "\n".join(part for part in page_text_parts if part)
-            updated_pages.append(
-                DecodedPage(
-                    page_no=page.page_no,
-                    blocks=new_blocks,
-                    invisible_blocks=list(page.invisible_blocks),
-                    notes_blocks=list(page.notes_blocks),
-                    furniture_blocks=list(page.furniture_blocks),
-                    raw_text=new_raw_text,
-                    is_scan_page=page.is_scan_page,
-                    has_red_seal=page.has_red_seal,
-                    visible_char_count=len(_WHITESPACE_PATTERN.sub("", new_raw_text)),
-                    image_bytes=page.image_bytes,
-                    image_mime_type=page.image_mime_type,
-                    skew_angle=page.skew_angle,
-                    needs_deskew=page.needs_deskew,
-                    vector_path_count=page.vector_path_count,
-                    vector_oom_guard_triggered=page.vector_oom_guard_triggered,
-                ),
-            )
-        else:
-            updated_pages.append(page)
-
-    if not any_truncated:
-        return decoded, []
-
-    updated_doc = DecodedDocument(
-        doc_format=decoded.doc_format,
-        pages=updated_pages,
-        full_text="\n".join(page.raw_text for page in updated_pages if page.raw_text),
-        media_count=decoded.media_count,
-        has_signatures=decoded.has_signatures,
-        is_encrypted=decoded.is_encrypted,
-        page_count=len(updated_pages),
-        warnings=list(decoded.warnings),
-    )
-    return updated_doc, truncation_warnings
+    for page in dom.pages:
+        if page.page_no not in affected_pages:
+            continue
+        parts: list[str] = []
+        for node in dom.root_nodes:
+            if node.page_no != page.page_no or node.layer != ContentLayer.BODY:
+                continue
+            if node.kind == "heading" and node.title.strip():
+                parts.append(node.title.strip())
+            if node.text.strip():
+                parts.append(node.text.strip())
+        page.raw_text = "\n".join(parts)
+        page.visible_char_count = len(_WHITESPACE_PATTERN.sub("", page.raw_text))
+    return dom, truncation_warnings
 
 
-def _decode_sheet_to_stream(
+def _decode_sheet_to_dom(
     source: SourceRef,
     *,
     max_input_bytes: int,
     max_rows_per_sheet: int,
-) -> UnitStream:
-    """执行 XLSX/XLSB/XLS/CSV 表格族解码与行数预算控制。"""
+) -> UnifiedDOM:
+    """执行电子表格族解码：XLSX/XLS 走 office-oxide，XLSB/ODS 走 python-calamine，CSV 走标准库。"""
     _validate_source_budget(source, max_input_bytes)
     doc_format = detect_document_format(source.filename, source.raw_bytes, mime_type=source.mime_type)
 
     if source.raw_bytes.startswith(_ZIP_SIGNATURES):
         _validate_zip_safety(source.raw_bytes)
-
+    if doc_format not in _SPREADSHEET_FORMATS:
+        raise CustomException(
+            status_code=422,
+            detail=f"ERR_CORRUPT_SPREADSHEET: 无法按表格格式解码（识别类型: {doc_format.value}）",
+            custom_code=42204,
+        )
     try:
-        if doc_format == DocumentFormat.XLSX:
-            _validate_zip_safety(source.raw_bytes)
-            decoded = decode_xlsx(source.raw_bytes)
-        elif doc_format == DocumentFormat.XLSB:
-            _validate_zip_safety(source.raw_bytes)
-            decoded = decode_xlsb(source.raw_bytes)
-        elif doc_format == DocumentFormat.XLS:
-            decoded = decode_xls(source.raw_bytes)
-        elif doc_format == DocumentFormat.CSV:
-            decoded = decode_csv(source.raw_bytes)
+        if doc_format in (DocumentFormat.XLSX, DocumentFormat.XLS):
+            dom = decode_office(source.raw_bytes, doc_format)
+        elif doc_format in (DocumentFormat.XLSB, DocumentFormat.ODS):
+            dom = decode_spreadsheet(source.raw_bytes, doc_format)
         else:
-            raise CustomException(
-                status_code=422,
-                detail=f"ERR_CORRUPT_SPREADSHEET: 无法按表格格式解码（识别类型: {doc_format.value}）",
-                custom_code=42204,
-            )
+            dom = decode_csv(source.raw_bytes)
     except CustomException:
         raise
-    except (zipfile.BadZipFile, ET.ParseError, ValueError, struct.error) as exc:
+    except Exception as exc:
         raise CustomException(
             status_code=422,
             detail=f"ERR_CORRUPT_SPREADSHEET: {doc_format.value.upper()} 工作簿结构损坏或解析失败",
             custom_code=42204,
         ) from exc
 
-    if decoded.is_encrypted:
+    if dom.is_encrypted:
         raise CustomException(
             status_code=422,
             detail=f"ERR_ENCRYPTED_DOCUMENT: 检测到加密 {doc_format.value.upper()} 工作簿，请先解除密码保护",
             custom_code=42202,
         )
-
-    bounded_doc, row_warnings = _apply_sheet_row_budget(decoded, max_rows_per_sheet)
-    return _decoded_to_unit_stream(
+    bounded_dom, row_warnings = _apply_sheet_row_budget(dom, max_rows_per_sheet)
+    return _finalize_raw_dom(
         source,
-        bounded_doc,
+        bounded_dom,
         input_family="spreadsheet",
         extra_warnings=row_warnings,
     )
@@ -1211,64 +1059,43 @@ def _normalize_text_encoding(raw_bytes: bytes, encoding_fallback: str) -> bytes:
     return raw_bytes
 
 
-def _decode_universal_to_stream(
+def _decode_universal_to_dom(
     source: SourceRef,
     *,
     max_input_bytes: int,
     max_pages: int | None,
     max_rows_per_sheet: int,
     encoding_fallback: str = "gb18030",
-) -> UnitStream:
-    """跨五大输入族自动识别格式并派发至对应家族解码器。"""
+) -> UnifiedDOM:
+    """跨五大输入族自动识别格式并派发至对应家族解码器输出统一 2D 原始 IR。"""
     _validate_source_budget(source, max_input_bytes)
     doc_format = detect_document_format(source.filename, source.raw_bytes, mime_type=source.mime_type)
 
     if doc_format in (DocumentFormat.PDF, DocumentFormat.OFD):
-        return _decode_pdf_ofd_to_stream(
-            source,
-            max_input_bytes=max_input_bytes,
-            max_pages=max_pages,
-        )
+        return _decode_pdf_ofd_to_dom(source, max_input_bytes=max_input_bytes, max_pages=max_pages)
     if doc_format in _IMAGE_FORMATS:
-        return _decode_image_to_stream(
-            source,
-            max_input_bytes=max_input_bytes,
-            max_pages=max_pages,
-        )
+        return _decode_image_to_dom(source, max_input_bytes=max_input_bytes, max_pages=max_pages)
     if doc_format in _OFFICE_FORMATS:
-        return _decode_office_to_stream(
-            source,
-            max_input_bytes=max_input_bytes,
-            max_pages=max_pages,
-        )
+        return _decode_office_to_dom(source, max_input_bytes=max_input_bytes, max_pages=max_pages)
     if doc_format in _SPREADSHEET_FORMATS:
-        return _decode_sheet_to_stream(
-            source,
-            max_input_bytes=max_input_bytes,
-            max_rows_per_sheet=max_rows_per_sheet,
-        )
+        return _decode_sheet_to_dom(source, max_input_bytes=max_input_bytes, max_rows_per_sheet=max_rows_per_sheet)
 
     normalized_bytes = _normalize_text_encoding(source.raw_bytes, encoding_fallback)
-    decoded = decode_html(normalized_bytes) if doc_format == DocumentFormat.HTML else decode_text_or_markdown(normalized_bytes, doc_format)
-    return _decoded_to_unit_stream(
-        source,
-        decoded,
-        input_family="markup_text",
-        max_pages=max_pages,
-    )
+    dom = decode_html(normalized_bytes) if doc_format == DocumentFormat.HTML else decode_text_or_markdown(normalized_bytes, doc_format)
+    return _finalize_raw_dom(source, dom, input_family="markup_text", max_pages=max_pages)
 
 
-def _decode_text_to_stream(
+def _decode_text_to_dom(
     source: SourceRef,
     *,
     max_input_bytes: int,
     encoding_fallback: str,
-) -> UnitStream:
-    """解码 HTML/Markdown/TXT 文本族；若传入其他二进制格式则平滑回退通用解码器以兼容既有图定义。"""
+) -> UnifiedDOM:
+    """解码 HTML/Markdown/TXT 文本族；若传入其他二进制格式则派发通用解码器。"""
     _validate_source_budget(source, max_input_bytes)
     doc_format = detect_document_format(source.filename, source.raw_bytes, mime_type=source.mime_type)
     if doc_format not in _MARKUP_TEXT_FORMATS:
-        return _decode_universal_to_stream(
+        return _decode_universal_to_dom(
             source,
             max_input_bytes=max_input_bytes,
             max_pages=None,
@@ -1277,54 +1104,8 @@ def _decode_text_to_stream(
         )
 
     normalized_bytes = _normalize_text_encoding(source.raw_bytes, encoding_fallback)
-    decoded = decode_html(normalized_bytes) if doc_format == DocumentFormat.HTML else decode_text_or_markdown(normalized_bytes, doc_format)
-    return _decoded_to_unit_stream(
-        source,
-        decoded,
-        input_family="markup_text",
-    )
-
-
-def _unit_page_to_decoded_page(page: UnitPage) -> DecodedPage:
-    """将 ``UnitPage`` 转换为窗口规划器与 DOM 组装器使用的 ``DecodedPage``。"""
-    return DecodedPage(
-        page_no=page.page_no,
-        blocks=[block for block in page.blocks if isinstance(block, DecodedBlock)],
-        invisible_blocks=[block for block in page.invisible_blocks if isinstance(block, DecodedBlock)],
-        notes_blocks=[block for block in page.notes_blocks if isinstance(block, DecodedBlock)],
-        furniture_blocks=[block for block in page.furniture_blocks if isinstance(block, DecodedBlock)],
-        raw_text=page.raw_text,
-        is_scan_page=page.is_scan_page,
-        has_red_seal=page.has_red_seal,
-        visible_char_count=page.visible_char_count,
-        image_bytes=page.image_bytes,
-        image_mime_type=page.image_mime_type,
-        skew_angle=page.skew_angle,
-        needs_deskew=page.needs_deskew,
-    )
-
-
-def _unit_stream_to_decoded_document(stream: UnitStream) -> DecodedDocument:
-    """从 ``UnitStream`` 重建 ``DecodedDocument``，完整保留页块、不可见层、备注层与告警。"""
-    try:
-        doc_format = DocumentFormat(stream.doc_format)
-    except ValueError:
-        doc_format = DocumentFormat.TEXT
-
-    decoded_pages = [_unit_page_to_decoded_page(page) for page in stream.pages]
-    full_text = "\n".join(page.raw_text for page in decoded_pages if page.raw_text)
-    return DecodedDocument(
-        doc_format=doc_format,
-        pages=decoded_pages,
-        full_text=full_text,
-        media_count=stream.media_count,
-        has_signatures=stream.has_signatures,
-        is_encrypted=stream.is_encrypted,
-        page_count=len(decoded_pages),
-        warnings=list(stream.warnings),
-        outline=list(stream.outline),
-        assets=dict(stream.assets),
-    )
+    dom = decode_html(normalized_bytes) if doc_format == DocumentFormat.HTML else decode_text_or_markdown(normalized_bytes, doc_format)
+    return _finalize_raw_dom(source, dom, input_family="markup_text")
 
 
 def _sniff_image_mime(image_bytes: bytes) -> str:
@@ -1347,60 +1128,111 @@ def _rasterize_pdf_page_png(raw_pdf_bytes: bytes, page_no: int, *, dpi: int = 15
     if not raw_pdf_bytes or page_no < 1:
         return None
     try:
-        import pypdfium2
-
-        pdf = pypdfium2.PdfDocument(raw_pdf_bytes)
-        try:
-            if page_no > len(pdf):
-                return None
-            page = pdf[page_no - 1]
-            try:
-                bitmap = page.render(scale=dpi / 72.0)
-                pil_img = bitmap.to_pil()
-                buf = io.BytesIO()
-                pil_img.save(buf, format="PNG")
-                return buf.getvalue()
-            finally:
-                page.close()
-        finally:
-            pdf.close()
+        return render_pdf_page_png(raw_pdf_bytes, page_no, dpi=dpi)
     except Exception:  # noqa: BLE001
         return None
 
 
-def _build_unit_page_vision_payload(page: UnitPage, stream: UnitStream) -> tuple[bytes, str]:
+def _build_page_vision_payload(page: DocumentPage, dom: UnifiedDOM) -> tuple[bytes, str]:
     """构造传入视觉解析提供方的单页图像字节流与 MIME 类型（PDF 缺失页图时惰性光栅化为 PNG）。"""
-    if isinstance(page.image_bytes, bytes) and len(page.image_bytes) > 0:
-        page_mime = page.image_mime_type.strip() if page.image_mime_type.strip() else _sniff_image_mime(page.image_bytes)
-        return page.image_bytes, page_mime
+    if isinstance(page.image_bytes, (bytes, bytearray)) and len(page.image_bytes) > 0:
+        raw_image = bytes(page.image_bytes)
+        page_mime = page.image_mime_type.strip() if page.image_mime_type.strip() else _sniff_image_mime(raw_image)
+        return raw_image, page_mime
 
-    try:
-        doc_format = DocumentFormat(stream.doc_format)
-    except ValueError:
-        doc_format = DocumentFormat.TEXT
-
-    if doc_format == DocumentFormat.PDF and stream.source.raw_bytes:
-        rendered_png = _rasterize_pdf_page_png(stream.source.raw_bytes, page.page_no, dpi=150)
+    doc_format = _document_format_from_dom(dom)
+    source = dom.source
+    if doc_format == DocumentFormat.PDF and source is not None and source.raw_bytes:
+        rendered_png = _rasterize_pdf_page_png(source.raw_bytes, page.page_no, dpi=150)
         if rendered_png:
             page.image_bytes = rendered_png
             page.image_mime_type = "image/png"
             return rendered_png, "image/png"
 
-    page_mime = _IMAGE_MIME_BY_FORMAT.get(doc_format) or stream.source.mime_type or "image/png"
-    return stream.source.raw_bytes, page_mime
+    page_mime = _IMAGE_MIME_BY_FORMAT.get(doc_format) or (source.mime_type if source is not None else "") or "image/png"
+    return (source.raw_bytes if source is not None else b""), page_mime
+
+
+def _vision_block_to_dom_node(
+    block: Any,
+    *,
+    page_no: int,
+    index: int,
+    precision: BBoxPrecision,
+) -> DOMNode:
+    """将视觉提供方 ``VisionBlock`` 契约映射为统一 2D ``DOMNode``（含显式 ``TableGrid``）。"""
+    kind = str(getattr(block, "kind", "") or "paragraph")
+    layer = ContentLayer.FURNITURE if kind == "furniture" else ContentLayer.BODY
+    raw_bbox = getattr(block, "bbox", None)
+    has_bbox = isinstance(raw_bbox, list) and len(raw_bbox) == 4
+    bbox = [int(v) for v in raw_bbox] if has_bbox and raw_bbox is not None else [0, 0, 1000, 1000]
+    body_bbox = list(bbox) if has_bbox else None
+    raw_group_bbox = getattr(block, "group_bbox", None)
+    group_bbox = [int(v) for v in raw_group_bbox] if isinstance(raw_group_bbox, list) and len(raw_group_bbox) == 4 else None
+    raw_polygon = getattr(block, "polygon", None)
+    polygon = (
+        [[int(pt[0]), int(pt[1])] for pt in raw_polygon if isinstance(pt, list) and len(pt) == 2]
+        if isinstance(raw_polygon, list) and len(raw_polygon) >= 3
+        else None
+    )
+
+    title = str(getattr(block, "title", "") or "")
+    rows = getattr(block, "table_rows", None)
+    span_meta = getattr(block, "table_span_meta", None)
+    raw_html = str(getattr(block, "html", "") or "")
+    table_grid: TableGrid | None = None
+    if kind == "table" or rows or raw_html:
+        table_grid = table_grid_from_rows_and_meta(rows, span_meta, title=title)
+        if table_grid is None and raw_html:
+            table_grid = parse_html_table_to_grid(raw_html, title=title)
+
+    meta: dict[str, Any] = {"confidence": float(getattr(block, "confidence", 0.9) or 0.0)}
+    raw_angle = getattr(block, "angle", None)
+    if isinstance(raw_angle, int):
+        meta["angle"] = raw_angle
+    if bool(getattr(block, "failed", False)):
+        meta["failed"] = True
+
+    return DOMNode(
+        node_id=f"vision-p{page_no}-{index}",
+        parent_id=None,
+        kind=kind,
+        title=title,
+        text=str(getattr(block, "text", "") or ""),
+        level=int(getattr(block, "level", 0) or 0),
+        layer=layer,
+        page_no=page_no,
+        bbox=bbox,
+        body_bbox=body_bbox,
+        group_bbox=group_bbox,
+        polygon=polygon,
+        precision=precision,
+        table_grid=table_grid,
+        meta=meta,
+    )
 
 
 def _vision_page_result_to_resolved(vision_result: VisionPageResult) -> VisionResolvedPage:
-    """将结构化 2D ``VisionPageResult`` 转换为窗口运行器消费的 ``VisionResolvedPage``。"""
+    """将结构化 2D ``VisionPageResult`` 转换为窗口运行器消费的 ``VisionResolvedPage``（统一 DOMNode 节点）。"""
+    nodes = [
+        _vision_block_to_dom_node(
+            block,
+            page_no=vision_result.page_no,
+            index=idx,
+            precision=vision_result.bbox_precision,
+        )
+        for idx, block in enumerate(vision_result.blocks, start=1)
+    ]
     return VisionResolvedPage(
         page_no=vision_result.page_no,
         text=vision_result.plain_text(),
         tables=[blk.table_rows for blk in vision_result.table_blocks() if blk.table_rows],
-        blocks=[blk.model_dump() for blk in vision_result.blocks],
+        nodes=nodes,
         bbox_precision=vision_result.bbox_precision,
         degraded=vision_result.degraded,
         provider_kind=vision_result.provider_kind.value,
         cached=vision_result.cached,
+        confidence=float(vision_result.confidence),
     )
 
 
@@ -1448,40 +1280,42 @@ async def _invoke_heartbeat_callback(
         await result
 
 
-def _probe_unit_stream(
-    stream: UnitStream,
+def _probe_document_dom(
+    dom: UnifiedDOM,
     *,
     bad_char_threshold: float = 0.03,
     min_cjk_coverage: float = 0.55,
     shell_scan_min_chars: int = 30,
-) -> UnitStream:
-    """对 ``UnitStream`` 执行逐页 CMap 乱码检测与壳套图扫描页识别。"""
-    total_pages = len(stream.pages)
+) -> UnifiedDOM:
+    """对原始 2D IR 逐页执行 CMap 乱码检测与壳套图扫描页识别并写入页探针报告。"""
+    total_pages = len(dom.pages)
     digital_pages = 0
     scan_pages = 0
     garbled_pages = 0
+    total_doc_visible_chars = sum(len(_WHITESPACE_PATTERN.sub("", page.raw_text)) for page in dom.pages)
+    pages_with_figures = {
+        node.page_no for node in dom.root_nodes if node.kind == "figure" and node.layer == ContentLayer.BODY and str(node.meta.get("asset_id") or "").strip()
+    }
 
-    total_doc_visible_chars = sum(len(_WHITESPACE_PATTERN.sub("", page.raw_text)) for page in stream.pages)
-
-    for page in stream.pages:
+    for page in dom.pages:
         visible_chars = len(_WHITESPACE_PATTERN.sub("", page.raw_text))
         page.visible_char_count = visible_chars
         _, bad_ratio, cjk_cov = probe_text_garbled(page.raw_text)
         cjk_count = sum(1 for ch in page.raw_text if 0x4E00 <= ord(ch) <= 0x9FFF)
         is_garbled = bad_ratio >= bad_char_threshold or (cjk_count >= 6 and cjk_cov < min_cjk_coverage)
 
-        # 数字 Office 文档中的纯附图页（已拆出独立 figure 块）由 Level B 元素级视觉逐图解析，避免把整份 DOCX ZIP 当页面图送入视觉网关。
-        has_extracted_figures = any(isinstance(blk, DecodedBlock) and blk.kind == "figure" and blk.asset_id for blk in page.blocks)
+        # 数字 Office 文档中的纯附图页（已拆出独立 figure 节点）由 Level B 元素级视觉逐图解析，避免把整份 DOCX ZIP 当页面图送入视觉网关。
+        has_extracted_figures = page.page_no in pages_with_figures
         is_digital_office_figure_page = (
-            stream.input_family == "office_doc" and total_doc_visible_chars >= shell_scan_min_chars and (has_extracted_figures or page.image_bytes is None)
+            dom.input_family == "office_doc" and total_doc_visible_chars >= shell_scan_min_chars and (has_extracted_figures or page.image_bytes is None)
         )
 
         if (
             not page.is_scan_page
             and not is_digital_office_figure_page
-            and stream.input_family in ("office_doc", "pdf_ofd")
+            and dom.input_family in ("office_doc", "pdf_ofd")
             and visible_chars < shell_scan_min_chars
-            and (stream.media_count > 0 or page.image_bytes is not None)
+            and (dom.media_count > 0 or page.image_bytes is not None)
         ):
             page.is_scan_page = True
 
@@ -1503,12 +1337,12 @@ def _probe_unit_stream(
         else:
             digital_pages += 1
 
-    stream.probed = True
-    stream.metrics["total_pages"] = total_pages
-    stream.metrics["digital_pages"] = digital_pages
-    stream.metrics["scan_pages"] = scan_pages
-    stream.metrics["garbled_pages"] = garbled_pages
-    return stream
+    dom.probed = True
+    dom.metrics["total_pages"] = total_pages
+    dom.metrics["digital_pages"] = digital_pages
+    dom.metrics["scan_pages"] = scan_pages
+    dom.metrics["garbled_pages"] = garbled_pages
+    return dom
 
 
 def _format_vision_tables_markdown(tables: Sequence[list[list[str]]]) -> str:
@@ -1703,8 +1537,38 @@ def _rows_equal(row_a: Sequence[str], row_b: Sequence[str]) -> bool:
     return all(a.strip() == b.strip() for a, b in zip(row_a, row_b, strict=True))
 
 
+def _table_grid_from_rows(rows: Sequence[Sequence[str]], *, page_no: int, title: str = "") -> TableGrid | None:
+    """将二维字符串行矩阵构造为带显式单元格拓扑的 ``TableGrid``。"""
+    cleaned = [[str(cell) for cell in row] for row in rows if isinstance(row, (list, tuple))]
+    if not cleaned:
+        return None
+    num_cols = max((len(row) for row in cleaned), default=0)
+    if num_cols <= 0:
+        return None
+    padded = [row + [""] * (num_cols - len(row)) for row in cleaned]
+    specs = tuple(
+        TableCellSpec(
+            row=row_idx,
+            col=col_idx,
+            row_span=1,
+            col_span=1,
+            text=cell,
+            is_header=row_idx == 0,
+        )
+        for row_idx, row in enumerate(padded)
+        for col_idx, cell in enumerate(row)
+    )
+    return TableGrid(
+        num_rows=len(padded),
+        num_cols=num_cols,
+        cells=specs,
+        title=title,
+        row_pages=tuple([page_no] * len(padded)),
+    )
+
+
 def _stitch_cross_page_tables(dom: UnifiedDOM) -> int:
-    """在相邻连续页间拼接续表节点，剥离重复表头并移除已合入的后继表节点。"""
+    """在相邻连续页间基于 ``TableGrid.append_grid`` 拼接续表并剥离重复表头。"""
     stitched_count = 0
 
     def _stitch_list(nodes: list[DOMNode]) -> list[DOMNode]:
@@ -1721,16 +1585,20 @@ def _stitch_cross_page_tables(dom: UnifiedDOM) -> int:
                 result.append(node)
                 continue
 
-            if node.kind == "table" and node.table_rows:
-                if active_table is not None and active_table.table_rows and active_last_page <= node.page_no <= active_last_page + 1:
-                    prev_header = active_table.table_rows[0]
-                    next_first = node.table_rows[0]
+            if node.kind == "table" and node.table_grid is not None:
+                active_grid = active_table.table_grid if active_table is not None else None
+                if active_table is not None and active_grid is not None and active_last_page <= node.page_no <= active_last_page + 1:
+                    prev_rows = active_grid.to_expanded_rows()
+                    next_rows = node.table_grid.to_expanded_rows()
+                    repeats_header = bool(prev_rows and next_rows and _rows_equal(prev_rows[0], next_rows[0]))
                     is_continuation_title = node.title.strip().startswith("续表")
-                    repeats_header = len(next_first) == len(prev_header) and _rows_equal(prev_header, next_first)
-                    if is_continuation_title or repeats_header:
-                        rows_to_append = node.table_rows[1:] if repeats_header else node.table_rows
-                        active_table.table_rows.extend([list(row) for row in rows_to_append])
-                        active_table.text = "\n".join(" | ".join(row) for row in active_table.table_rows)
+                    if prev_rows and next_rows and (is_continuation_title or repeats_header):
+                        active_table.table_grid = active_grid.append_grid(
+                            node.table_grid,
+                            skip_leading_rows=1 if repeats_header else 0,
+                            page_no=node.page_no,
+                        )
+                        active_table.text = "\n".join(" | ".join(row) for row in active_table.table_grid.to_expanded_rows())
                         active_last_page = node.page_no
                         stitched_count += 1
                         continue
@@ -1749,32 +1617,20 @@ def _stitch_cross_page_tables(dom: UnifiedDOM) -> int:
 
 
 def _split_kv_headers_in_dom(dom: UnifiedDOM) -> int:
-    """将尚未拆分的顶部 2 列键值表头与多列明细表解耦为 ``kv_header`` 与 ``table_rows``。"""
+    """将尚未拆分的顶部 2 列键值表头与多列明细表解耦为 ``kv_header`` 与剩余 ``TableGrid``。"""
     split_count = 0
 
     def _walk(nodes: list[DOMNode]) -> None:
         nonlocal split_count
         for node in nodes:
-            if node.kind == "table" and node.kv_header is None and node.table_rows:
-                rows = node.table_rows
-                kv_end = 0
-                for row in rows:
-                    if len(row) == 2 and row[0].strip():
-                        kv_end += 1
-                    else:
-                        break
-                remaining = rows[kv_end:]
-                if kv_end >= 1 and len(remaining) >= 2 and all(len(row) >= 3 for row in remaining):
-                    kv_header: dict[str, str] = {}
-                    for key, value in rows[:kv_end]:
-                        clean_key = key.strip().rstrip(":：")
-                        if clean_key:
-                            kv_header[clean_key] = value.strip()
-                    if kv_header:
-                        node.kv_header = kv_header
-                        node.table_rows = [list(row) for row in remaining]
-                        node.text = "\n".join(" | ".join(row) for row in node.table_rows)
-                        split_count += 1
+            grid = node.table_grid
+            if node.kind == "table" and node.kv_header is None and grid is not None:
+                kv_header, sliced = split_kv_header_and_detail_grid(grid)
+                if kv_header and sliced is not grid:
+                    node.kv_header = kv_header
+                    node.table_grid = sliced
+                    node.text = "\n".join(" | ".join(row) for row in sliced.to_expanded_rows())
+                    split_count += 1
             if node.children:
                 _walk(node.children)
 
@@ -1871,16 +1727,16 @@ def _coerce_source_ref(node_input: Any) -> SourceRef:
     )
 
 
-def _coerce_unit_stream(node_input: Any) -> UnitStream:
-    """从算子输入中提取 ``UnitStream``，兼容旧版 ``SourceRef`` 或字典输入。"""
-    if isinstance(node_input, UnitStream):
+def _coerce_document_dom(node_input: Any) -> UnifiedDOM:
+    """从算子输入中提取 ``UnifiedDOM`` 原始 IR；仅在明确传入 ``SourceRef`` 时执行通用解码。"""
+    if isinstance(node_input, UnifiedDOM):
         return node_input
     source = _coerce_source_ref(node_input)
-    decoded = decode_document(source.filename, source.raw_bytes, mime_type=source.mime_type)
-    return _decoded_to_unit_stream(
+    dom = decode_document(source.filename, source.raw_bytes, mime_type=source.mime_type)
+    return _finalize_raw_dom(
         source,
-        decoded,
-        input_family=_family_for_format(decoded.doc_format),
+        dom,
+        input_family=_family_for_format(_document_format_from_dom(dom)),
     )
 
 
@@ -1929,10 +1785,10 @@ def build_ingest_handlers(
         node_input: SourceRef,
         params: dict[str, Any],
         context: dict[str, Any],
-    ) -> UnitStream:
+    ) -> UnifiedDOM:
         del context
         source = _coerce_source_ref(node_input)
-        return _decode_pdf_ofd_to_stream(
+        return _decode_pdf_ofd_to_dom(
             source,
             max_input_bytes=int(params.get("max_input_bytes", _DEFAULT_MAX_INPUT_BYTES)),
             max_pages=int(params.get("max_pages", _DEFAULT_MAX_PAGES)),
@@ -1942,10 +1798,10 @@ def build_ingest_handlers(
         node_input: SourceRef,
         params: dict[str, Any],
         context: dict[str, Any],
-    ) -> UnitStream:
+    ) -> UnifiedDOM:
         del context
         source = _coerce_source_ref(node_input)
-        return _decode_image_to_stream(
+        return _decode_image_to_dom(
             source,
             max_input_bytes=int(params.get("max_input_bytes", _DEFAULT_IMAGE_MAX_INPUT_BYTES)),
             max_pages=int(params.get("max_pages", _DEFAULT_IMAGE_MAX_PAGES)),
@@ -1955,10 +1811,10 @@ def build_ingest_handlers(
         node_input: SourceRef,
         params: dict[str, Any],
         context: dict[str, Any],
-    ) -> UnitStream:
+    ) -> UnifiedDOM:
         del context
         source = _coerce_source_ref(node_input)
-        return _decode_office_to_stream(
+        return _decode_office_to_dom(
             source,
             max_input_bytes=int(params.get("max_input_bytes", _DEFAULT_MAX_INPUT_BYTES)),
             max_pages=int(params.get("max_pages", _DEFAULT_MAX_PAGES)),
@@ -1968,10 +1824,10 @@ def build_ingest_handlers(
         node_input: SourceRef,
         params: dict[str, Any],
         context: dict[str, Any],
-    ) -> UnitStream:
+    ) -> UnifiedDOM:
         del context
         source = _coerce_source_ref(node_input)
-        return _decode_sheet_to_stream(
+        return _decode_sheet_to_dom(
             source,
             max_input_bytes=int(params.get("max_input_bytes", _DEFAULT_MAX_INPUT_BYTES)),
             max_rows_per_sheet=int(params.get("max_rows_per_sheet", _DEFAULT_MAX_ROWS_PER_SHEET)),
@@ -1981,10 +1837,10 @@ def build_ingest_handlers(
         node_input: SourceRef,
         params: dict[str, Any],
         context: dict[str, Any],
-    ) -> UnitStream:
+    ) -> UnifiedDOM:
         del context
         source = _coerce_source_ref(node_input)
-        return _decode_text_to_stream(
+        return _decode_text_to_dom(
             source,
             max_input_bytes=int(params.get("max_input_bytes", _DEFAULT_TEXT_MAX_INPUT_BYTES)),
             encoding_fallback=str(params.get("encoding_fallback", "gb18030")),
@@ -1994,10 +1850,10 @@ def build_ingest_handlers(
         node_input: SourceRef,
         params: dict[str, Any],
         context: dict[str, Any],
-    ) -> UnitStream:
+    ) -> UnifiedDOM:
         del context
         source = _coerce_source_ref(node_input)
-        return _decode_universal_to_stream(
+        return _decode_universal_to_dom(
             source,
             max_input_bytes=int(params.get("max_input_bytes", _DEFAULT_MAX_INPUT_BYTES)),
             max_pages=int(params.get("max_pages", _DEFAULT_MAX_PAGES)),
@@ -2008,32 +1864,32 @@ def build_ingest_handlers(
         node_input: Any,
         params: dict[str, Any],
         context: dict[str, Any],
-    ) -> UnitStream:
-        stream = _coerce_unit_stream(node_input)
-        probed_stream = _probe_unit_stream(
-            stream,
+    ) -> UnifiedDOM:
+        dom = _coerce_document_dom(node_input)
+        probed_dom = _probe_document_dom(
+            dom,
             bad_char_threshold=float(params.get("bad_char_threshold", 0.03)),
             min_cjk_coverage=float(params.get("min_cjk_coverage", 0.55)),
             shell_scan_min_chars=int(params.get("shell_scan_min_chars", 30)),
         )
         context["_probe_metrics"] = {
-            "total_pages": probed_stream.metrics.get("total_pages", 0),
-            "digital_pages": probed_stream.metrics.get("digital_pages", 0),
-            "scan_pages": probed_stream.metrics.get("scan_pages", 0),
-            "garbled_pages": probed_stream.metrics.get("garbled_pages", 0),
+            "total_pages": probed_dom.metrics.get("total_pages", 0),
+            "digital_pages": probed_dom.metrics.get("digital_pages", 0),
+            "scan_pages": probed_dom.metrics.get("scan_pages", 0),
+            "garbled_pages": probed_dom.metrics.get("garbled_pages", 0),
         }
-        return probed_stream
+        return probed_dom
 
     async def _handle_vision_resolve(
         node_input: Any,
         params: dict[str, Any],
         context: dict[str, Any],
-    ) -> UnitStream:
+    ) -> UnifiedDOM:
         effective_is_cancelled = is_cancelled if is_cancelled is not None else context.get("is_cancelled")
         await check_run_cancelled(effective_is_cancelled, stage="vision.resolve.start")
-        stream = _coerce_unit_stream(node_input)
-        if not stream.probed:
-            _probe_unit_stream(stream)
+        dom = _coerce_document_dom(node_input)
+        if not dom.probed:
+            _probe_document_dom(dom)
 
         effective_budget = (
             window_budget
@@ -2044,9 +1900,11 @@ def build_ingest_handlers(
                 max_window_pixels=int(params.get("max_window_pixels", 64_000_000)),
             )
         )
-        decoded_pages = [_unit_page_to_decoded_page(page) for page in stream.pages]
-        plans = plan_page_windows(decoded_pages, effective_budget)
-        stream.window_plans = [
+        nodes_by_page: dict[int, list[DOMNode]] = {}
+        for raw_node in dom.root_nodes:
+            nodes_by_page.setdefault(raw_node.page_no, []).append(raw_node)
+        plans = plan_page_windows(dom.pages, effective_budget, nodes_by_page=nodes_by_page)
+        dom.window_plans = [
             {
                 "window_index": plan.window_index,
                 "page_start": plan.page_start,
@@ -2068,9 +1926,9 @@ def build_ingest_handlers(
                 if parsed_page_end > 0:
                     resumed_page_end = parsed_page_end
 
-        vision_needed_pages = [page for page in stream.pages if page.is_scan_page or (page.probe is not None and page.probe.needs_vision)]
+        vision_needed_pages = [page for page in dom.pages if page.is_scan_page or (page.probe is not None and page.probe.needs_vision)]
         vision_needed_set = {page.page_no for page in vision_needed_pages}
-        pages_by_no = {page.page_no: page for page in stream.pages}
+        pages_by_no = {page.page_no: page for page in dom.pages}
 
         effective_policy = str(context.get("vision_policy") or vision_policy or "strict")
         mixed_missing = str(params.get("mixed_missing", "strict"))
@@ -2127,7 +1985,7 @@ def build_ingest_handlers(
         max_vision_pages: int | None = int(raw_page_budget) if raw_page_budget is not None else None
 
         if vision_pages_total > 0:
-            is_pure_scan = len(stream.pages) > 0 and vision_pages_total == len(stream.pages)
+            is_pure_scan = len(dom.pages) > 0 and vision_pages_total == len(dom.pages)
             if max_vision_pages is not None and max_vision_pages <= 0:
                 if is_pure_scan and not allow_partial:
                     raise CustomException(
@@ -2139,7 +1997,7 @@ def build_ingest_handlers(
                     for page in vision_needed_pages:
                         page.vision_skipped = True
                         skipped_pages += 1
-                    stream.warnings.append(
+                    dom.warnings.append(
                         {
                             "code": "PARTIAL_VISION_SKIPPED",
                             "reason": "vision_budget_exhausted",
@@ -2164,7 +2022,7 @@ def build_ingest_handlers(
                     for page in vision_needed_pages:
                         page.vision_skipped = True
                         skipped_pages += 1
-                    stream.warnings.append(
+                    dom.warnings.append(
                         {
                             "code": "PARTIAL_VISION_SKIPPED",
                             "reason": "no_vision_provider",
@@ -2204,9 +2062,10 @@ def build_ingest_handlers(
                     can_use_pdf_batch = (
                         vision_resolver is None
                         and effective_registry is not None
-                        and stream.doc_format == DocumentFormat.PDF.value
-                        and bool(stream.source.raw_bytes)
-                        and b"%PDF-" in stream.source.raw_bytes[:1024]
+                        and dom.doc_format == DocumentFormat.PDF.value
+                        and dom.source is not None
+                        and bool(dom.source.raw_bytes)
+                        and b"%PDF-" in ((dom.source.raw_bytes if dom.source is not None else b"")[:1024])
                         and not prefer_layout
                         and any(isinstance(effective_registry.get(k), PaddleOCRProvider) for k in effective_registry.list_kinds())
                     )
@@ -2225,7 +2084,7 @@ def build_ingest_handlers(
                                 try:
                                     red_seal_set = {pno for pno in batch_target_pages if pages_by_no[pno].has_red_seal}
                                     raw_batch = await effective_registry.parse_pdf_batch_with_fallback(
-                                        stream.source.raw_bytes,
+                                        (dom.source.raw_bytes if dom.source is not None else b""),
                                         page_nos=batch_target_pages,
                                         slice_fn=slice_sub_pdf,
                                         render_page_fn=lambda raw_b, pno: _rasterize_pdf_page_png(raw_b, pno, dpi=150),
@@ -2244,7 +2103,7 @@ def build_ingest_handlers(
                                             skipped_pages += 1
                                             provider_calls += 1
                                             outage_page_nos.append(pno)
-                                            stream.warnings.append(
+                                            dom.warnings.append(
                                                 {
                                                     "code": "VISION_OUTAGE_PAGE_SKIPPED",
                                                     "page_no": pno,
@@ -2280,7 +2139,7 @@ def build_ingest_handlers(
                             if page_no in batch_resolved:
                                 resolved: VisionResolvedPage | None = batch_resolved[page_no]
                             else:
-                                page_bytes, page_mime = _build_unit_page_vision_payload(page, stream)
+                                page_bytes, page_mime = _build_page_vision_payload(page, dom)
                                 try:
                                     resolved = await active_resolver(page_no, page_bytes, page_mime, **resolver_kwargs)
                                 except RunCancelledError:
@@ -2291,7 +2150,7 @@ def build_ingest_handlers(
                                         page.vision_skipped = True
                                         skipped_pages += 1
                                         outage_page_nos.append(page_no)
-                                        stream.warnings.append(
+                                        dom.warnings.append(
                                             {
                                                 "code": "VISION_OUTAGE_PAGE_SKIPPED",
                                                 "page_no": page_no,
@@ -2310,7 +2169,8 @@ def build_ingest_handlers(
                             if resolved is not None:
                                 page.vision_text = resolved.text
                                 page.vision_tables = list(resolved.tables)
-                                page.vision_blocks = list(resolved.blocks)
+                                page.vision_nodes = list(resolved.nodes)
+                                page.vision_confidence = resolved.confidence
                                 page.vision_precision = resolved.bbox_precision
                                 page.vision_provider = resolved.provider_kind
                                 page.vision_confidence = getattr(resolved, "confidence", None)
@@ -2321,7 +2181,7 @@ def build_ingest_handlers(
                                     cache_hits += 1
                                 if resolved.degraded:
                                     degraded_pages += 1
-                                    stream.warnings.append(
+                                    dom.warnings.append(
                                         {
                                             "code": "VISION_DEGRADED",
                                             "page_no": page_no,
@@ -2368,7 +2228,7 @@ def build_ingest_handlers(
                         )
 
                 if skipped_page_nos:
-                    stream.warnings.append(
+                    dom.warnings.append(
                         {
                             "code": "PARTIAL_VISION_SKIPPED",
                             "reason": "empty_vision_result",
@@ -2377,7 +2237,7 @@ def build_ingest_handlers(
                         },
                     )
                 if budget_exhausted_pages:
-                    stream.warnings.append(
+                    dom.warnings.append(
                         {
                             "code": "PARTIAL_VISION_SKIPPED",
                             "reason": "vision_budget_exhausted",
@@ -2386,7 +2246,7 @@ def build_ingest_handlers(
                         },
                     )
                 if outage_page_nos:
-                    stream.warnings.append(
+                    dom.warnings.append(
                         {
                             "code": "PARTIAL_VISION_SKIPPED",
                             "reason": "vision_service_outage",
@@ -2399,34 +2259,43 @@ def build_ingest_handlers(
 
         # Level B：元素级多模态图表/示意图算力漏斗（CPU 装饰过滤 -> XML 零成本直提 -> OCR/VLM 分级路由与预算控制）
         element_candidates: list[FigureCandidate] = []
-        figure_refs: list[tuple[UnitPage, int, DecodedBlock, str, str]] = []
+        figure_caption_by_node: dict[int, str] = {}
         active_heading = doc_title
-        for page in stream.pages:
-            for blk_idx, blk in enumerate(page.blocks):
-                if not isinstance(blk, DecodedBlock):
+        body_nodes_by_page: dict[int, list[DOMNode]] = {}
+        for raw_node in dom.root_nodes:
+            if raw_node.layer == ContentLayer.BODY:
+                body_nodes_by_page.setdefault(raw_node.page_no, []).append(raw_node)
+        for page in dom.pages:
+            page_nodes = body_nodes_by_page.get(page.page_no, [])
+            for node_idx, node in enumerate(page_nodes):
+                if node.kind == "heading":
+                    heading_text = (node.title or node.text).strip()
+                    if heading_text:
+                        active_heading = heading_text
                     continue
-                if blk.kind == "heading" and (blk.title or blk.text).strip():
-                    active_heading = (blk.title or blk.text).strip()
+                if node.kind != "figure":
                     continue
-                if blk.kind != "figure" or not blk.asset_id:
+                asset_id = str(node.meta.get("asset_id") or "").strip()
+                if not asset_id:
                     continue
-                asset = stream.assets.get(blk.asset_id)
+                asset = dom.assets.get(asset_id)
                 if asset is None:
                     continue
                 prev_text = ""
-                for back_i in range(blk_idx - 1, max(-1, blk_idx - 3), -1):
-                    prev_blk = page.blocks[back_i]
-                    if isinstance(prev_blk, DecodedBlock) and prev_blk.kind in ("paragraph", "caption") and prev_blk.text.strip():
-                        prev_text = prev_blk.text.strip()[:240]
+                for back_i in range(node_idx - 1, max(-1, node_idx - 3), -1):
+                    prev_node = page_nodes[back_i]
+                    if prev_node.kind in ("paragraph", "caption") and prev_node.text.strip():
+                        prev_text = prev_node.text.strip()[:240]
                         break
-                next_caption = blk.caption.strip()
-                if not next_caption and blk_idx + 1 < len(page.blocks):
-                    nxt = page.blocks[blk_idx + 1]
-                    if isinstance(nxt, DecodedBlock) and nxt.kind in ("caption", "paragraph"):
+                next_caption = str(node.meta.get("caption") or node.title or "").strip()
+                if not next_caption and node_idx + 1 < len(page_nodes):
+                    nxt = page_nodes[node_idx + 1]
+                    if nxt.kind in ("caption", "paragraph"):
                         nxt_txt = nxt.text.strip()
                         if re.match(r"^(?:图|表|附图|示意图|Figure|Fig\.?)\s*[\dA-Za-z一二三四五六七八九十.-]+", nxt_txt, re.IGNORECASE):
                             next_caption = nxt_txt[:160]
-                figure_refs.append((page, blk_idx, blk, next_caption, prev_text))
+                if next_caption:
+                    figure_caption_by_node[id(node)] = next_caption
                 element_candidates.append(
                     FigureCandidate(
                         asset_id=asset.asset_id,
@@ -2567,39 +2436,36 @@ def build_ingest_handlers(
                     resolved_text_by_asset[aid] = f"[附图占位: {placeholder_label}（未配置视觉模型）]"
                     element_degraded_placeholders += 1
 
-            # 回写解析结果到页面块并剔除被过滤的装饰图标
-            for page in stream.pages:
-                updated_blocks: list[Any] = []
-                for blk in page.blocks:
-                    if not isinstance(blk, DecodedBlock) or blk.kind != "figure" or not blk.asset_id:
-                        updated_blocks.append(blk)
-                        continue
-                    decision = decisions_by_asset.get(blk.asset_id)
-                    if decision is not None and decision.tier == FigureTier.SKIP_DECORATIVE:
-                        continue
-                    resolved_txt = resolved_text_by_asset.get(blk.asset_id, blk.text)
-                    resolved_tbl = resolved_rows_by_asset.get(blk.asset_id, blk.table_rows)
-                    updated_blocks.append(
-                        DecodedBlock(
-                            kind="figure",
-                            title=blk.title or blk.caption,
-                            text=resolved_txt,
-                            level=blk.level,
-                            layer=blk.layer,
-                            table_rows=resolved_tbl,
-                            bbox=blk.bbox,
-                            asset_id=blk.asset_id,
-                            caption=blk.caption,
-                            style_name=blk.style_name,
-                            heading_source=blk.heading_source,
-                            is_toc=blk.is_toc,
-                            list_marker=blk.list_marker,
-                        ),
-                    )
-                page.blocks = updated_blocks
+            # 回写解析结果到 2D figure 节点并剔除被过滤的装饰图标
+            removed_figure_ids: set[int] = set()
+            for node in dom.root_nodes:
+                if node.kind != "figure" or node.layer != ContentLayer.BODY:
+                    continue
+                asset_id = str(node.meta.get("asset_id") or "").strip()
+                if not asset_id or asset_id not in dom.assets:
+                    continue
+                decision = decisions_by_asset.get(asset_id)
+                if decision is not None and decision.tier == FigureTier.SKIP_DECORATIVE:
+                    removed_figure_ids.add(id(node))
+                    continue
+                resolved_txt = resolved_text_by_asset.get(asset_id, node.text)
+                node.text = resolved_txt
+                resolved_rows = resolved_rows_by_asset.get(asset_id)
+                if resolved_rows:
+                    grid = _table_grid_from_rows(resolved_rows, page_no=node.page_no, title=node.title)
+                    if grid is not None:
+                        node.table_grid = grid
+                caption = figure_caption_by_node.get(id(node), "")
+                if caption:
+                    if not node.title:
+                        node.title = caption
+                    if "caption" not in node.meta:
+                        node.meta["caption"] = caption
+            if removed_figure_ids:
+                dom.root_nodes = [node for node in dom.root_nodes if id(node) not in removed_figure_ids]
 
             if element_degraded_placeholders > 0 and not has_elem_vision:
-                stream.warnings.append(
+                dom.warnings.append(
                     {
                         "code": "FIGURE_VISION_PLACEHOLDER",
                         "degraded_figures": element_degraded_placeholders,
@@ -2634,10 +2500,10 @@ def build_ingest_handlers(
         if resumed_page_end > 0:
             vision_metrics["resumed_skipped_pages"] = resumed_skipped_pages
             vision_metrics["resumed_page_end"] = resumed_page_end
-        stream.vision_resolved = True
-        stream.metrics["vision"] = vision_metrics
+        dom.vision_resolved = True
+        dom.metrics["vision"] = vision_metrics
         context["_vision_metrics"] = vision_metrics
-        return stream
+        return dom
 
     async def _handle_dom_assemble(
         node_input: Any,
@@ -2649,11 +2515,17 @@ def build_ingest_handlers(
         effective_loader = load_latest_window_checkpoint if load_latest_window_checkpoint is not None else context.get("load_latest_window_checkpoint")
         await check_run_cancelled(effective_is_cancelled, stage="dom.assemble.start")
 
-        stream = _coerce_unit_stream(node_input)
-        decoded = _unit_stream_to_decoded_document(stream)
+        raw_dom = _coerce_document_dom(node_input)
+        source = raw_dom.source
+        if source is None:
+            raise CustomException(
+                status_code=500,
+                detail="dom.assemble@1.0.0 缺少合法的 SourceRef 来源",
+                custom_code=50023,
+            )
 
         effective_policy = str(context.get("vision_policy") or vision_policy or "strict")
-        allow_partial = effective_policy == "allow_partial" or any(page.vision_skipped for page in stream.pages)
+        allow_partial = effective_policy == "allow_partial" or any(page.vision_skipped for page in raw_dom.pages)
         runner = WindowedPassRunner(budget=window_budget)
         raw_checkpoint_cb = on_window_checkpoint or context.get("on_window_checkpoint") or context.get("on_heartbeat")
         effective_checkpoint_sink: WindowCheckpointSink | None = None
@@ -2664,22 +2536,23 @@ def build_ingest_handlers(
 
             effective_checkpoint_sink = _effective_checkpoint_sink
 
-        if stream.vision_resolved:
+        if raw_dom.vision_resolved:
             vision_texts: dict[int, str] = {}
             vision_precisions: dict[int, BBoxPrecision] = {}
             vision_providers: dict[int, str] = {}
             vision_resolved_pages: dict[int, VisionResolvedPage] = {}
-            for page in stream.pages:
-                if page.vision_blocks:
+            for page in raw_dom.pages:
+                if page.vision_nodes:
                     vision_resolved_pages[page.page_no] = VisionResolvedPage(
                         page_no=page.page_no,
                         text=page.vision_text or "",
                         tables=list(page.vision_tables),
-                        blocks=list(page.vision_blocks),
+                        nodes=list(page.vision_nodes),
                         bbox_precision=page.vision_precision or BBoxPrecision.EXACT_ELEMENT,
                         degraded=page.vision_degraded,
                         provider_kind=page.vision_provider or "",
                         cached=page.vision_cached,
+                        confidence=page.vision_confidence,
                     )
                     continue
                 parts: list[str] = []
@@ -2695,10 +2568,10 @@ def build_ingest_handlers(
                     if page.vision_provider:
                         vision_providers[page.page_no] = page.vision_provider
 
-            # 上游 vision.resolve 已完成视觉解析，传入 vision_resolver=None 杜绝重复调用外部提供方，同时保留结构化 2D 视觉块与窗口检查点。
+            # 上游 vision.resolve 已完成视觉解析，传入 vision_resolver=None 杜绝重复调用外部提供方，同时保留结构化 2D 视觉节点与窗口检查点。
             dom, _checkpoints = await runner.run(
-                decoded,
-                source=stream.source,
+                raw_dom,
+                source=source,
                 doc_title=doc_title,
                 allow_partial_vision=allow_partial,
                 vision_texts=vision_texts,
@@ -2713,8 +2586,8 @@ def build_ingest_handlers(
             )
         else:
             dom, _checkpoints = await runner.run(
-                decoded,
-                source=stream.source,
+                raw_dom,
+                source=source,
                 doc_title=doc_title,
                 allow_partial_vision=allow_partial,
                 vision_resolver=vision_resolver,
@@ -2730,17 +2603,19 @@ def build_ingest_handlers(
             dom.tags = {}
 
         _merge_caller_tags(dom, caller_tags)
-        if stream.outline and not dom.outline:
-            dom.outline = list(stream.outline)
-        if stream.assets:
-            context["_stream_assets"] = dict(stream.assets)
+        if raw_dom.outline and not dom.outline:
+            dom.outline = list(raw_dom.outline)
+        if dom.assets:
+            context["_stream_assets"] = dict(dom.assets)
 
-        if isinstance(stream.metrics.get("vision"), dict) and "_vision_metrics" not in context:
-            context["_vision_metrics"] = dict(stream.metrics["vision"])
-        if isinstance(stream.metrics.get("decoder"), dict):
-            context["_decoder_provenance"] = dict(stream.metrics["decoder"])
-        if isinstance(stream.metrics.get("signatures"), list):
-            context["_signature_metadata"] = list(stream.metrics["signatures"])
+        if isinstance(dom.metrics.get("vision"), dict) and "_vision_metrics" not in context:
+            context["_vision_metrics"] = dict(dom.metrics["vision"])
+        if isinstance(dom.metrics.get("decoder"), dict):
+            context["_decoder_provenance"] = dict(dom.metrics["decoder"])
+        if dom.signature_metadata:
+            context["_signature_metadata"] = list(dom.signature_metadata)
+        elif isinstance(dom.metrics.get("signatures"), list):
+            context["_signature_metadata"] = list(dom.metrics["signatures"])
         return dom
 
     def _handle_structure_repair(

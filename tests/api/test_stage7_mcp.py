@@ -32,6 +32,7 @@ from app.models.taxonomy import KbTableMeta
 from app.pipelines.contracts import ChunkRecord, DOMNode, UnifiedDOM
 from app.services.mcp_service import McpInvalidParamsError, decode_and_verify_read_cursor, encode_read_cursor
 from app.services.publication.tables import persist_structured_tables_for_build
+from app.utils.html_table import table_grid_from_rows_and_meta
 from app.utils.uuid_tools import deterministic_uuid5, generate_uuid7
 from tests.fakes import DeterministicEmbeddingGateway, InMemoryOpenSearchGateway, index_test_chunks, write_test_docpack
 from tests.ingest_support import create_ingest_app
@@ -1186,7 +1187,7 @@ def test_mcp_kb_query_table_delegation_and_end_to_end(isolated_db: Path, monkeyp
                 level=1,
                 layer=ContentLayer.BODY,
                 page_no=1,
-                table_rows=table_rows,
+                table_grid=table_grid_from_rows_and_meta(table_rows),
             ),
         ],
         total_tokens=1500,
@@ -1721,7 +1722,7 @@ def test_mcp_kb_query_table_order_by_string_shorthand(isolated_db: Path) -> None
                 level=1,
                 layer=ContentLayer.BODY,
                 page_no=1,
-                table_rows=table_rows,
+                table_grid=table_grid_from_rows_and_meta(table_rows),
             ),
         ],
         total_tokens=1200,

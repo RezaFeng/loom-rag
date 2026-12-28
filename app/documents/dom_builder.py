@@ -5,9 +5,26 @@
 """统一文档结构（Unified DOM）多格式解析器与窗口化五层结构构建入口。"""
 
 from app.core.enums import BBoxPrecision
-from app.documents.decoders import decode_document
+from app.documents.decoders import DocumentFormat, bind_document_ir_source, decode_document
 from app.documents.window_runner import WindowBudgetConfig, WindowedPassRunner
 from app.pipelines.contracts import SourceRef, UnifiedDOM
+
+
+def _family_for_dom(dom: UnifiedDOM) -> str:
+    """按文档格式标识推导五大输入族名称。"""
+    try:
+        doc_format = DocumentFormat(dom.doc_format)
+    except ValueError:
+        return "markup_text"
+    if doc_format in (DocumentFormat.PDF, DocumentFormat.OFD):
+        return "pdf_ofd"
+    if doc_format in (DocumentFormat.PNG, DocumentFormat.JPEG, DocumentFormat.TIFF, DocumentFormat.GIF, DocumentFormat.WEBP):
+        return "image"
+    if doc_format in (DocumentFormat.DOCX, DocumentFormat.DOC, DocumentFormat.PPTX, DocumentFormat.PPT):
+        return "office_doc"
+    if doc_format in (DocumentFormat.XLSX, DocumentFormat.XLSB, DocumentFormat.XLS, DocumentFormat.ODS, DocumentFormat.CSV):
+        return "spreadsheet"
+    return "markup_text"
 
 
 def build_unified_dom(
@@ -21,7 +38,7 @@ def build_unified_dom(
     """将多格式源文档同步解码并构建为五层统一文档结构（Unified DOM）。
 
     底层复用 ``WindowedPassRunner.run_sync``，在不依赖异步事件循环的前提下提供跨窗标题栈、
-    跨页续表拼接与视觉定位精度透传，保持对既有同步调用方的完全向后兼容。
+    跨页续表拼接与视觉定位精度透传。
 
     Args:
         source: 只读源文件引用。
@@ -34,10 +51,11 @@ def build_unified_dom(
     Returns:
         构建完成的 ``UnifiedDOM`` 对象。
     """
-    decoded = decode_document(source.filename, source.raw_bytes, mime_type=source.mime_type)
+    raw_dom = decode_document(source.filename, source.raw_bytes, mime_type=source.mime_type)
+    bind_document_ir_source(raw_dom, source=source, input_family=_family_for_dom(raw_dom))
     runner = WindowedPassRunner(budget=window_budget)
     dom, _checkpoints = runner.run_sync(
-        decoded,
+        raw_dom,
         source=source,
         doc_title=doc_title,
         allow_partial_vision=allow_partial_vision,
