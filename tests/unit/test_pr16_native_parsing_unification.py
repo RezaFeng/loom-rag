@@ -95,13 +95,13 @@ def test_pr16_ac01_six_office_formats_merged_tables_styles_media_and_notes() -> 
     docx_body = (
         docx_paragraph_xml("第一章 总则", style="Heading1")
         + docx_paragraph_xml(
-            "设备运行规程",
+            "变电站运行规程",
             style="CnChapterTitle",
             bold=True,
             font_size_pt=18,
             east_asia_font="仿宋",
         )
-        + docx_paragraph_xml("本手册适用于 220kV 设备运行维护。")
+        + docx_paragraph_xml("本规程适用于 220kV 变电站运行维护。")
         + docx_table_xml(
             [
                 ["设备编号", "额定参数", ""],
@@ -127,7 +127,7 @@ def test_pr16_ac01_six_office_formats_merged_tables_styles_media_and_notes() -> 
             "word/media/image2.jpeg": jpeg_bytes,
             "word/media/image3.wmf": wmf_bytes,
         },
-        header_text="示例系统页眉",
+        header_text="南方电网页眉",
         footer_text="内部资料页脚",
         styles_xml=custom_styles,
     )
@@ -139,8 +139,8 @@ def test_pr16_ac01_six_office_formats_merged_tables_styles_media_and_notes() -> 
 
     headings = [node for node in docx_dom.root_nodes if node.kind == "heading"]
     heading_titles = {node.title for node in headings}
-    assert {"第一章 总则", "设备运行规程"} <= heading_titles
-    custom_heading = next(node for node in headings if node.title == "设备运行规程")
+    assert {"第一章 总则", "变电站运行规程"} <= heading_titles
+    custom_heading = next(node for node in headings if node.title == "变电站运行规程")
     assert custom_heading.font_size_pt == 18.0
     assert custom_heading.is_bold is True
     assert custom_heading.meta.get("font_names") == ["仿宋"]
@@ -159,9 +159,9 @@ def test_pr16_ac01_six_office_formats_merged_tables_styles_media_and_notes() -> 
 
     furniture = [node for node in docx_dom.root_nodes if node.layer == ContentLayer.FURNITURE]
     furniture_text = "\n".join(node.text for node in furniture)
-    assert "示例系统页眉" in furniture_text
+    assert "南方电网页眉" in furniture_text
     assert "内部资料页脚" in furniture_text
-    assert "示例系统页眉" not in docx_dom.full_text
+    assert "南方电网页眉" not in docx_dom.full_text
     assert "内部资料页脚" not in docx_dom.full_text
 
     figures = [node for node in docx_dom.root_nodes if node.kind == "figure"]
@@ -257,11 +257,11 @@ def test_pr16_ac01_six_office_formats_merged_tables_styles_media_and_notes() -> 
 
 def test_pr16_ac02_chinese_cid_pdf_vector_tables_and_parquet_duckdb_flow() -> None:
     """验证中文 CID 无乱码、pdfplumber+pypdfium2 恢复矢量合并表，并贯通 Parquet 与 DuckDB 查询。"""
-    cid_pdf = build_text_and_scan_pdf([("中文规程定值表", "核心设备额定电压 220kV")])
+    cid_pdf = build_text_and_scan_pdf([("中文规程定值表", "主变压器额定电压 220kV")])
     cid_dom = decode_document("cid.pdf", cid_pdf, mime_type="application/pdf")
     assert cid_dom.decoder_tool == "pypdfium2+pdfplumber+pikepdf"
     assert "中文规程定值表" in cid_dom.full_text
-    assert "核心设备额定电压 220kV" in cid_dom.full_text
+    assert "主变压器额定电压 220kV" in cid_dom.full_text
     assert "(cid:" not in cid_dom.full_text
     assert all("(cid:" not in node.text for node in cid_dom.root_nodes)
     assert cid_dom.pages[0].is_scan_page is False

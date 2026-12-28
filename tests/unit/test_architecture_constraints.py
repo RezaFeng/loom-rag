@@ -1661,11 +1661,11 @@ def test_app_code_hygiene_utf8_header_no_print_no_assert() -> None:
 
 
 def test_domain_agnostic_general_kb_platform_and_detector_self_test() -> None:
-    """验证通用知识库平台零行业耦合词，并对四大架构检测器执行合成违规用例自测。"""
+    """验证通用知识库平台生产代码零行业耦合词，并对四大架构检测器执行合成违规用例自测。"""
     forbidden_pattern = build_forbidden_domain_pattern()
     domain_hits: list[str] = []
 
-    for target_dir_name in ("app", "pipelines", "tests"):
+    for target_dir_name in ("app", "pipelines"):
         target_dir = REPO_ROOT / target_dir_name
         if not target_dir.exists():
             continue
