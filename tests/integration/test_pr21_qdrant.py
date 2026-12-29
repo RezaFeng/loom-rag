@@ -82,6 +82,23 @@ async def _verify_split() -> None:
                 )
                 assert response["evidences"][0]["doc_uid"] == result["doc_uid"]
                 assert response["_meta"]["citations"][0]["build_uid"] == build_uid
+                offline_model = DeterministicEmbeddingGateway(fail_with=TimeoutError("lexical-only"))
+                fast = await execute_retrieval(
+                    db,
+                    tenant_id=tenant,
+                    kb_id=kb,
+                    query="断路器动作时限",
+                    profile="fast",
+                    top_k=3,
+                    authorized_kb_ids=frozenset({kb}),
+                    opensearch_gateway=search,
+                    model_gateway=offline_model,
+                    storage_client=storage,
+                    settings=settings,
+                )
+                assert fast["evidences"][0]["doc_uid"] == result["doc_uid"]
+                assert offline_model.calls == []
+                assert not fast["_meta"]["degraded"]
             mapping = await search._get_client().indices.get_mapping(index=target.index)
             assert "dense_vec" not in mapping[target.index]["mappings"]["properties"]
             raw = await search.search_documents(index=target.index, body={"query": {"match_all": {}}})

@@ -13,7 +13,7 @@ from vectors import DIM, QUERIES, generate_vectors
 
 from app.core.config import BaseConfig
 from app.integrations.opensearch import OpenSearchGateway, ensure_chunk_index
-from app.integrations.qdrant import QdrantTarget
+from app.integrations.qdrant import QdrantTarget, qdrant_session
 from app.pipelines.contracts import QueryPlan
 from app.retrieval.fusion_dpp import fuse_rrf
 from app.retrieval.opensearch_recall import search_opensearch_bm25, search_opensearch_dense
@@ -102,36 +102,44 @@ async def _run() -> None:
             ):
                 raise RuntimeError(f"证据错位或越界 {i}")
         ids = [int(hit.chunk.chunk_uid) for hit in dense]
-        return {"ms": elapsed, "anchor": anchor, "dense": ids, "truth": truth[i], "first": fused[0].chunk.chunk_uid}
+        return {
+            "ms": elapsed,
+            "anchor": anchor,
+            "dense": ids,
+            "order": [hit.chunk.chunk_uid for hit in fused],
+            "truth": truth[i],
+            "first": fused[0].chunk.chunk_uid,
+        }
 
-    try:
-        if not await gateway.ping():
-            raise RuntimeError("OpenSearch 未就绪")
-        await ensure_chunk_index(gateway, tenant_id=target.tenant_id, kb_id=target.kb_id, qdrant=target)
-        begin = time.perf_counter()
-        for start in range(0, COUNT, BATCH):
-            await write(start, min(start + BATCH, COUNT))
-        await gateway.refresh_index(index=target.index)
-        summary["load_seconds"] = time.perf_counter() - begin
-        if not await gateway.ping() or await gateway.count_documents(index=target.index) != COUNT:
-            raise RuntimeError("词法索引核验失败")
-        for phase in ("first", "warm"):
-            rows = []
+    async with qdrant_session(settings):
+        try:
+            if not await gateway.ping():
+                raise RuntimeError("OpenSearch 未就绪")
+            await ensure_chunk_index(gateway, tenant_id=target.tenant_id, kb_id=target.kb_id, qdrant=target)
             begin = time.perf_counter()
-            for start in range(0, QUERIES, 4):
-                rows.extend(await asyncio.gather(*(query(i) for i in range(start, start + 4))))
-            elapsed = time.perf_counter() - begin
-            (output / f"{phase}.json").write_text(json.dumps(rows))
-            summary[phase] = {
-                "qps": len(rows) / elapsed,
-                "p50_p95_p99_ms": np.percentile([r["ms"] for r in rows], [50, 95, 99]).tolist(),
-                "dense_recall": sum(len(set(r["dense"]) & set(r["truth"])) for r in rows) / (10 * len(rows)),
-                "dense_valid": sum(len(set(r["dense"])) for r in rows),
-                "first_correct": sum(int(r["first"]) == r["anchor"] for r in rows),
-            }
-            (output / "summary.json").write_text(json.dumps(summary, indent=2))
-    finally:
-        await gateway.close()
+            for start in range(0, COUNT, BATCH):
+                await write(start, min(start + BATCH, COUNT))
+            await gateway.refresh_index(index=target.index)
+            summary["load_seconds"] = time.perf_counter() - begin
+            if not await gateway.ping() or await gateway.count_documents(index=target.index) != COUNT:
+                raise RuntimeError("词法索引核验失败")
+            for phase in ("first", "warm", "warm2", "warm3"):
+                rows = []
+                begin = time.perf_counter()
+                for start in range(0, QUERIES, 4):
+                    rows.extend(await asyncio.gather(*(query(i) for i in range(start, start + 4))))
+                elapsed = time.perf_counter() - begin
+                (output / f"{phase}.json").write_text(json.dumps(rows))
+                summary[phase] = {
+                    "qps": len(rows) / elapsed,
+                    "p50_p95_p99_ms": np.percentile([r["ms"] for r in rows], [50, 95, 99]).tolist(),
+                    "dense_recall": sum(len(set(r["dense"]) & set(r["truth"])) for r in rows) / (10 * len(rows)),
+                    "dense_valid": sum(len(set(r["dense"])) for r in rows),
+                    "first_correct": sum(int(r["first"]) == r["anchor"] for r in rows),
+                }
+                (output / "summary.json").write_text(json.dumps(summary, indent=2))
+        finally:
+            await gateway.close()
 
 
 if __name__ == "__main__":

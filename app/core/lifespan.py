@@ -9,7 +9,7 @@ import platform
 import threading
 from collections.abc import AsyncIterator, Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from types import SimpleNamespace
 from typing import Any
 
@@ -24,6 +24,7 @@ from app.db.redis_client import close_redis_connection_pool, create_redis_connec
 from app.db.session import close_db, init_db
 from app.integrations.model_gateway import ModelGatewayClient
 from app.integrations.opensearch import OpenSearchGateway
+from app.integrations.qdrant import qdrant_session
 from app.integrations.qos import QoSGovernor
 from app.integrations.storage import RustFSClient
 from app.integrations.vision_spi import VisionProviderRegistry
@@ -413,8 +414,12 @@ async def shutdown_event(app: FastAPI) -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """FastAPI 应用生命周期上下文管理器。"""
-    await startup_event(app)
-    try:
-        yield
-    finally:
-        await shutdown_event(app)
+    async with AsyncExitStack() as resources:
+        await startup_event(app)
+        try:
+            config = app.state.settings
+            if config.QDRANT_URL:
+                await resources.enter_async_context(qdrant_session(config))
+            yield
+        finally:
+            await shutdown_event(app)

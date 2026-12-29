@@ -13,6 +13,7 @@ import httpx
 import pytest
 from celery.signals import worker_process_init, worker_process_shutdown
 
+from app.core.config import BaseConfig
 from app.core.enums import (
     CircuitCompartment as CoreCircuitCompartment,
 )
@@ -39,6 +40,7 @@ from app.integrations import (
     WeightedLeaseSemaphore,
     WindowedMinRttAimd,
 )
+from app.integrations.qdrant import qdrant_session
 from app.tasks import celery_app as celery_module
 
 
@@ -354,3 +356,36 @@ def test_celery_priority_queues_and_worker_signals() -> None:
     shutdown_receivers = [receiver() for _, receiver in worker_process_shutdown.receivers]
     assert celery_module.on_worker_process_init in init_receivers
     assert celery_module.on_worker_process_shutdown in shutdown_receivers
+
+
+def test_qdrant_session_ownership_and_isolation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """并发借用与退出顺序不影响持有者，凭据变更和重新进入时使用新连接。"""
+    from qdrant_client import AsyncQdrantClient
+
+    closed: list[AsyncQdrantClient] = []
+    original_close = AsyncQdrantClient.close
+
+    async def record_close(client: AsyncQdrantClient) -> None:
+        closed.append(client)
+        await original_close(client)
+
+    monkeypatch.setattr(AsyncQdrantClient, "close", record_close)
+    settings = BaseConfig(ENV="test", QDRANT_URL="https://localhost:6333", QDRANT_API_KEY="a")
+
+    async def borrow() -> AsyncQdrantClient:
+        async with qdrant_session(settings) as client:
+            await asyncio.sleep(0)
+            return client
+
+    async def run() -> None:
+        async with qdrant_session(settings) as owner:
+            assert await asyncio.gather(borrow(), borrow()) == [owner, owner]
+            async with qdrant_session(settings.model_copy(update={"QDRANT_API_KEY": "b"})) as other:
+                assert other is not owner
+            assert closed == [other]
+        assert closed == [other, owner]
+        fresh = await borrow()
+        assert fresh is not owner
+        assert closed == [other, owner, fresh]
+
+    asyncio.run(run())

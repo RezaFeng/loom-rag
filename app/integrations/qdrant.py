@@ -1,8 +1,10 @@
 # -*- coding: utf-8 -*-
 """Qdrant 分离部署。原文、引用和有效版本仍由 OpenSearch 与 PG 提供。"""
 
+import asyncio
 import hashlib
 import math
+import os
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -13,6 +15,37 @@ from qdrant_client.http.exceptions import UnexpectedResponse
 
 from app.core.config import BaseConfig, get_config
 from app.core.custom_exception import CustomException
+
+
+@dataclass(slots=True)
+class _ClientLease:
+    client: AsyncQdrantClient
+    users: int = 0
+
+
+# 同一事件循环内借还计数均在首次 await 之前完成，连接不得跨进程或循环复用。
+_clients: dict[tuple[int, asyncio.AbstractEventLoop, str, str, int], _ClientLease] = {}
+
+
+@asynccontextmanager
+async def qdrant_session(settings: BaseConfig) -> AsyncIterator[AsyncQdrantClient]:
+    """在相同端点、凭据和超时配置下共享连接，最后一个使用者退出时关闭。"""
+    url = settings.QDRANT_URL
+    if not url:
+        raise RuntimeError("未配置 QDRANT_URL")
+    key = (os.getpid(), asyncio.get_running_loop(), url, settings.QDRANT_API_KEY, settings.QDRANT_TIMEOUT_SECONDS)
+    lease = _clients.get(key)
+    if lease is None:
+        client = AsyncQdrantClient(url=url, api_key=settings.QDRANT_API_KEY or None, timeout=settings.QDRANT_TIMEOUT_SECONDS, check_compatibility=False)
+        lease = _clients[key] = _ClientLease(client)
+    lease.users += 1
+    try:
+        yield lease.client
+    finally:
+        lease.users -= 1
+        if not lease.users:
+            del _clients[key]
+            await lease.client.close()
 
 
 def freeze_vector_contract(contract: dict[str, Any], settings: BaseConfig | None = None) -> dict[str, Any]:
@@ -79,18 +112,6 @@ class QdrantTarget:
         """需要同时取得可见性证明的目标。"""
         return (f"opensearch:{self.index}", f"qdrant:{self.collection}")
 
-    @asynccontextmanager
-    async def _client(self) -> AsyncIterator[AsyncQdrantClient]:
-        if not self.settings.QDRANT_URL:
-            raise RuntimeError("未配置 QDRANT_URL")
-        client = AsyncQdrantClient(
-            url=self.settings.QDRANT_URL, api_key=self.settings.QDRANT_API_KEY or None, timeout=self.settings.QDRANT_TIMEOUT_SECONDS, check_compatibility=False
-        )
-        try:
-            yield client
-        finally:
-            await client.close()
-
     def _filter(self, **terms: str | int) -> models.Filter:
         return models.Filter(
             must=[
@@ -103,7 +124,7 @@ class QdrantTarget:
 
     async def ensure(self) -> None:
         """幂等建集合，并校验并发建成的目标。"""
-        async with self._client() as client:
+        async with qdrant_session(self.settings) as client:
             if not await client.collection_exists(self.collection):
                 try:
                     await client.create_collection(self.collection, vectors_config=models.VectorParams(size=self.dimensions, distance=models.Distance.COSINE))
@@ -123,7 +144,7 @@ class QdrantTarget:
 
     async def write(self, entries: dict[str, dict[str, Any]]) -> None:
         """从待写批次移出向量，只向 Qdrant 写向量和过滤元数据。"""
-        async with self._client() as client:
+        async with qdrant_session(self.settings) as client:
             items = list(entries.items())
             for offset in range(0, len(items), 128):
                 points = []
@@ -142,7 +163,7 @@ class QdrantTarget:
         """按确定性 ID 从所有副本回读，核查归属、维度、数量与可检索性。"""
         if not expected:
             return False
-        async with self._client() as client:
+        async with qdrant_session(self.settings) as client:
             if not await client.collection_exists(self.collection):
                 return False
             count = await client.count(self.collection, count_filter=self._filter(build_uid=build_uid), exact=True)
@@ -183,7 +204,7 @@ class QdrantTarget:
         condition.must = [*(condition.must or []), *[_term("tags", tag.strip()) for tag in tags if tag.strip()]]
         if excluded:
             condition.must_not = [models.FieldCondition(key="build_uid", match=models.MatchAny(any=list(excluded)))]
-        async with self._client() as client:
+        async with qdrant_session(self.settings) as client:
             result = await client.query_points(
                 self.collection, query=vector, query_filter=condition, limit=limit, consistency=models.ReadConsistencyType.ALL, with_payload=False
             )
@@ -191,7 +212,7 @@ class QdrantTarget:
 
     async def delete_build(self, build_uid: str) -> None:
         """按冻结代际和构建删除，允许重复投递。"""
-        async with self._client() as client:
+        async with qdrant_session(self.settings) as client:
             if await client.collection_exists(self.collection):
                 await client.delete(self.collection, points_selector=models.FilterSelector(filter=self._filter(build_uid=build_uid)), wait=True)
 
@@ -203,10 +224,10 @@ class QdrantTarget:
         condition.must = [*(condition.must or []), models.FieldCondition(key="doc_uid", match=models.MatchAny(any=doc_uids))]
         if retained:
             condition.must_not = [models.FieldCondition(key="build_uid", match=models.MatchAny(any=retained))]
-        async with self._client() as client:
+        async with qdrant_session(self.settings) as client:
             await client.delete(self.collection, points_selector=models.FilterSelector(filter=condition), wait=True)
 
     async def update_tags(self, build_uid: str, facets: list[str]) -> None:
         """更新过滤标签，不写入正文。"""
-        async with self._client() as client:
+        async with qdrant_session(self.settings) as client:
             await client.set_payload(self.collection, payload={"tags": _tags(facets)}, points=self._filter(build_uid=build_uid), wait=True)

@@ -1118,13 +1118,16 @@ async def execute_retrieval(
         # 在执行远端向量网关与 OpenSearch 检索前释放前置只读事务，避免连接池长时间 idle in transaction
         if db.in_transaction():
             await db.rollback()
-        query_dense_vector, embedding_degradation = await _resolve_online_query_dense_vector(
-            query=query,
-            model_gateway=active_model_gateway,
-            embedding_model=embedding_model,
-            query_instruction=query_instruction,
-            expected_dim=embedding_dim,
-        )
+        query_dense_vector = None
+        embedding_degradation = None
+        if any(node.op.startswith(("recall.dense@", "recall.opensearch@")) for node in compiled.nodes.values()):
+            query_dense_vector, embedding_degradation = await _resolve_online_query_dense_vector(
+                query=query,
+                model_gateway=active_model_gateway,
+                embedding_model=embedding_model,
+                query_instruction=query_instruction,
+                expected_dim=embedding_dim,
+            )
 
         handlers = build_retrieve_handlers(
             opensearch_gateway=gateway,

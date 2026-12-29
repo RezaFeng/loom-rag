@@ -8,6 +8,7 @@ import asyncio
 import os
 import threading
 from collections.abc import Coroutine, Mapping, Sequence
+from contextlib import AsyncExitStack
 from typing import Any
 
 from celery import Celery
@@ -17,6 +18,7 @@ from loguru import logger
 
 from app.core.config import get_config
 from app.core.enums import QoSPriority
+from app.integrations.qdrant import qdrant_session
 
 QUEUE_P1_FASTTRACK = QoSPriority.P1_FASTTRACK.value
 QUEUE_P2_BULK = QoSPriority.P2_BULK.value
@@ -73,15 +75,17 @@ EXPECTED_QUEUE_REQUIRED_TASKS: dict[str, frozenset[str]] = {
 _WORKER_LOOP_LOCK = threading.Lock()
 _WORKER_LOOP: asyncio.AbstractEventLoop | None = None
 _WORKER_LOOP_PID: int | None = None
+_WORKER_RESOURCES: AsyncExitStack | None = None
 
 
 def get_worker_loop() -> asyncio.AbstractEventLoop:
     """按当前 Worker 进程 PID 懒创建并复用持久化 asyncio 事件循环。"""
-    global _WORKER_LOOP, _WORKER_LOOP_PID
+    global _WORKER_LOOP, _WORKER_LOOP_PID, _WORKER_RESOURCES
     current_pid = os.getpid()
     with _WORKER_LOOP_LOCK:
         if _WORKER_LOOP is None or _WORKER_LOOP.is_closed() or _WORKER_LOOP_PID != current_pid:
             _WORKER_LOOP = asyncio.new_event_loop()
+            _WORKER_RESOURCES = AsyncExitStack()
             _WORKER_LOOP_PID = current_pid
             asyncio.set_event_loop(_WORKER_LOOP)
         return _WORKER_LOOP
@@ -95,11 +99,13 @@ def run_in_worker_loop[T](coro: Coroutine[Any, Any, T]) -> T:
 
 def close_worker_loop() -> None:
     """关闭并重置当前 Worker 进程持有的持久化事件循环。"""
-    global _WORKER_LOOP, _WORKER_LOOP_PID
+    global _WORKER_LOOP, _WORKER_LOOP_PID, _WORKER_RESOURCES
     current_pid = os.getpid()
     with _WORKER_LOOP_LOCK:
         loop = _WORKER_LOOP
         loop_pid = _WORKER_LOOP_PID
+        resources = _WORKER_RESOURCES
+        _WORKER_RESOURCES = None
         _WORKER_LOOP = None
         _WORKER_LOOP_PID = None
 
@@ -109,6 +115,8 @@ def close_worker_loop() -> None:
     if loop_pid is not None and loop_pid != current_pid:
         return
     try:
+        if resources is not None:
+            loop.run_until_complete(resources.aclose())
         loop.run_until_complete(loop.shutdown_asyncgens())
     except Exception:  # noqa: BLE001
         logger.exception(f"Celery Worker 子进程关闭异步生成器失败: pid={current_pid}")
@@ -299,6 +307,8 @@ def on_worker_process_init(**kwargs: Any) -> None:
 
     settings = get_config()
     get_worker_loop()
+    if settings.QDRANT_URL and _WORKER_RESOURCES is not None:
+        run_in_worker_loop(_WORKER_RESOURCES.enter_async_context(qdrant_session(settings)))
     session.engine.sync_engine.dispose(close=False)
     session.configure_engine(session.build_async_engine())
 
