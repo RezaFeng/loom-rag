@@ -44,7 +44,7 @@ def upgrade() -> None:
     if db.dialect.name == "postgresql":
         op.execute(
             "UPDATE kb_outbox_events SET payload_json = (payload_json::jsonb - 'queue' - 'is_bulk') "
-            "|| '{\"priority\":\"p1_fasttrack\",\"batch_uid\": null}'::jsonb "
+            '|| \'{"priority":"p1_fasttrack","batch_uid": null}\'::jsonb '
             "WHERE event_type = 'DISPATCH_INGEST' AND dispatch_run_uid IS NOT NULL"
         )
     else:
