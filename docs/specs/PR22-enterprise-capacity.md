@@ -82,3 +82,30 @@
 480 次暖查询的结果顺序差异为零。原路径每轮构造 160 次客户端，单次同步构造中位数约 50 ms。共享后暖轮构造为零。另试验 BM25 只取 ID 后与向量候选合并回读，第二组中位吞吐 104.6 QPS，同期两侧复用客户端对照114.4 和 97.5 QPS。短正文和精确编号样本下收益不稳定，保留现有受限批取。长正文、多关键词、真实模型和默认三路 DBSF 流水线的吞吐仍为 UNVERIFIED。
 
 纯词法 fast 方案通过真实 PG、RustFS、OpenSearch、Qdrant 与故障模型替身复验，查询向量调用从 1 次降为 0 次，命中目标文档且无模型降级标记。按编译后算子决定是否请求向量。
+
+## A、C、D 等预算检索对照（基线 4fb8d47）
+
+按 PR22-AC01 和 AC06 补充组件实验。三个方案在独立容器中顺序运行，各 2.5 vCPU 和 3 GiB，包含 PostgreSQL 19 的 0.5 vCPU 和 512 MiB。A 使用 2 核 2560 MiB 的 OpenSearch 3.10.1（堆 768 MiB）。C 为 1 核 1536 MiB 的精简 OpenSearch（堆 512 MiB）和 1 核 1024 MiB 的 Qdrant 1.15.5。D 用 2 核 2560 MiB 的 Qdrant，单次批查稠密向量与 IDF 稀疏向量，由 PG 保存并回取正文和条款。客户端与离线向量生成在容器外。
+
+输入为 3,315 个段落，另加入 320 个同文副本，受限标签和失效版本各 160 个。固定抽取 256 道中文阅读题，另有 60 个合成条款和 4 道 PR09 冻结题。语义标签取自原题所在段落。每路最多 20 条，使用仓库 DBSF 和 PG 生效构建校验。A、C 使用现有 BM25、向量、锚点算子。D 用仓库中英分词、稀疏词频饱和与 Qdrant IDF，另走 PG 编号锚点。脚本逐条验证最终 Top 10 正文、模拟页码与权限。四并发，首轮后两轮共 640 次计时，每组另跑 320 次查询并穿插 80 条受限写入。暖测 QPS 按两轮总墙钟计算，P99 合并两轮样本，内存为逐容器轮询 cgroup memory.current 后的同轮合计最大值。
+
+| 组合 | 写入至可见 s | 暖测 QPS | P50 / P99 ms | 穿插写入 QPS | 内存 MiB | 中文 Top1 / Top10 | nDCG@10 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| A | 5.39 | 46.94 | 81.51 / 201.38 | 54.3 | 1337.5 | 238 / 248 | 0.9490 |
+| C | 6.61 | 34.40 | 99.24 / 284.78 | 32.0 | 1018.9 | 237 / 248 | 0.9488 |
+| D | 9.80 | 118.08 | 29.04 / 46.04 | 100.4 | 335.6 | 246 / 254 | 0.9783 |
+
+三组编号与冻结题首位均为 64/64。D 在中文阅读题上相对 A 有 16 道排名分提高，1 道降低，其余相同（第 10 名以外得分为零）。比较覆盖具体检索组合，分词、压缩方式、正文存储和召回实现共同影响结果。计时从查询分析到召回、融合及 PG 校验，排除在线模型、网关、完整发布与多跳重排。真实页码、严格短语位置、跨租户、多节点恢复、长稳与维护成本 UNVERIFIED。D 为实验实现，生产切换仍缺验收证据。
+
+### 复跑
+
+将 [CMRC 开发集](https://github.com/ymcui/cmrc2018/blob/master/squad-style-data/cmrc2018_dev.json) 和 [训练集](https://github.com/ymcui/cmrc2018/blob/master/squad-style-data/cmrc2018_train.json) 分别保存为 dev.json 和 train.json。将 [BGE-small-zh-v1.5](https://huggingface.co/Xenova/bge-small-zh-v1.5/tree/75c43b069aac4d136ba6bc1122f995fedcfd2781) 的 tokenizer.json 和 onnx/model_quantized.onnx 保存为 tokenizer.json 和 bge.onnx。四文件放入同一目录，DATA 指向该目录，容器使用 [脚本](../../scripts/pr22/compare.sh) 固定的本地镜像。预处理另需 tokenizers 0.21.4、onnxruntime 1.32.0 和 NumPy 2.6.0。[数据生成](../../scripts/pr22/prepare.py) 使用 512 token 截断、CLS 归一化与查询指令，三组共享同一个 vectors.npy。本次该文件 SHA-256 为 885374fba1790fe05aebd19c0f003a0ff85a62ae878ac462e092a9eb0499e3af。
+
+```bash
+PYTHONPATH=. OPENBLAS_NUM_THREADS=1 uv run --with tokenizers==0.21.4 --with onnxruntime==1.32.0 --with numpy==2.6.0 python scripts/pr22/prepare.py "$DATA"
+bash scripts/pr22/compare.sh A "$DATA" "$DATA/run-a"
+bash scripts/pr22/compare.sh C "$DATA" "$DATA/run-c"
+bash scripts/pr22/compare.sh D "$DATA" "$DATA/run-d"
+```
+
+每个结果目录保存 [执行器](../../scripts/pr22/compare.py) 的 summary.json、逐题排名和延迟、资源采样与容器状态。
