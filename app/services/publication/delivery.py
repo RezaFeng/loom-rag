@@ -443,7 +443,7 @@ async def ack_outbox_target(
 
     event = (
         await db.execute(
-            select(KbOutboxEvent).where(KbOutboxEvent.id == event_id),
+            select(KbOutboxEvent).where(KbOutboxEvent.id == event_id, KbOutboxEvent.event_type != OutboxEventType.DISPATCH_INGEST.value),
         )
     ).scalar_one_or_none()
     if event is None:
@@ -511,7 +511,7 @@ async def fail_outbox_attempt(
 
     event = (
         await db.execute(
-            select(KbOutboxEvent).where(KbOutboxEvent.id == event_id),
+            select(KbOutboxEvent).where(KbOutboxEvent.id == event_id, KbOutboxEvent.event_type != OutboxEventType.DISPATCH_INGEST.value),
         )
     ).scalar_one_or_none()
     if event is None:

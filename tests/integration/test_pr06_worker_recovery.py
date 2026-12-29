@@ -328,16 +328,22 @@ def test_pr06_ac01_dispatcher_crash_broker_outage_and_lost_message_reconcile(
             return f"reconcile-task-{msg.run_uid}"
 
         t_stale = t0 + timedelta(seconds=120)
+        backlog = await reconcile_ingest_runs(session_factory, broker_idle=False, clock=lambda: t_stale)
+        assert backlog["redriven_run_uids"] == []
         rec_res = await reconcile_ingest_runs(
             session_factory,
+            broker_idle=True,
             stale_queued_seconds=60,
             clock=lambda: t_stale,
         )
         assert doc_uid in rec_res["requeued_doc_uids"]
+        assert rec_res["redriven_run_uids"] == [run_uid]
         assert redispatched == []
         dispatch = await dispatch_pending_ingest_outbox(session_factory, dispatch_fn=_reconcile_dispatch, clock=lambda: t_stale)
         assert dispatch["dispatched"] == 1
         assert any(m.run_uid == run_uid and m.queue == QUEUE_P2_BULK for m in redispatched)
+        backoff = await reconcile_ingest_runs(session_factory, broker_idle=True, clock=lambda: t_stale + timedelta(seconds=61))
+        assert backoff["redriven_run_uids"] == []
 
         # 4. PR06-SPEC-02: 模拟派发进程在认领 DISPATCH_INGEST 进入 IN_FLIGHT 后立即崩溃退出
         # 租约未过期前不可重复认领；租约到期后新派发进程自动重新认领并成功投递。
@@ -586,6 +592,7 @@ def test_pr06_ac04_worker_kill_reclaim_epoch_fencing_and_active_isolation(
         # 租约有效期内（t0 + 15s）对账：绝不误抢
         early_rec = await reconcile_ingest_runs(
             session_factory,
+            broker_idle=False,
             clock=lambda: t0 + timedelta(seconds=15),
         )
         assert run_uid not in early_rec["reclaimed_run_uids"]
@@ -594,6 +601,7 @@ def test_pr06_ac04_worker_kill_reclaim_epoch_fencing_and_active_isolation(
         t_expired = t0 + timedelta(seconds=35)
         late_rec = await reconcile_ingest_runs(
             session_factory,
+            broker_idle=False,
             retry_delay_seconds=0,
             clock=lambda: t_expired,
         )
@@ -1284,6 +1292,8 @@ def test_pr06_spec01_active_pointer_precedence_over_stale_legacy_doc_build_uid(
 
 def test_pr17_ac02_expired_dispatch_claim_cannot_settle(pr06_infra: tuple[BaseConfig, RustFSClient]) -> None:
     """在真实 PG 的独立会话验证两种迟到回执均更新零行。"""
+    from app.core.custom_exception import CustomException
+    from app.services.publication.delivery import ack_outbox_target, fail_outbox_attempt
     from app.services.publication.mutations import settle_ingest_dispatch_claim
 
     settings, _ = pr06_infra
@@ -1312,11 +1322,18 @@ def test_pr17_ac02_expired_dispatch_claim_cannot_settle(pr06_infra: tuple[BaseCo
                 claims_b = await claim_pending_dispatch_ingest_outbox_batch(b, batch_size=100, lease_seconds=30, clock=clock_b)
                 claim_b = next(claim for claim in claims_b if claim.event_id == event_id)
                 assert claim_a.dispatch_token != claim_b.dispatch_token
+                with pytest.raises(CustomException, match="Outbox 事件不存在"):
+                    await ack_outbox_target(a, event_id=event_id, completed_bit=1)
+                with pytest.raises(CustomException, match="Outbox 事件不存在"):
+                    await fail_outbox_attempt(a, event_id=event_id)
+                await a.commit()
                 assert not await settle_ingest_dispatch_claim(a, event=claim_a, clock=clock_b)
                 assert not await settle_ingest_dispatch_claim(a, event=claim_a, error_message="late failure", clock=clock_b)
                 row = await b.get(KbOutboxEvent, event_id)
                 assert row is not None
                 assert row.dispatch_token == claim_b.dispatch_token
+                assert row.payload_json == {"run_uid": "pr17-ac02"}
+                assert row.done_mask == 0
                 assert row.locked_until is not None
                 assert row.retry_count == 0
                 assert row.next_retry_at is None

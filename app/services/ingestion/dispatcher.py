@@ -220,6 +220,7 @@ async def reconcile_ingest_runs(
     batch_size: int = 50,
     stale_queued_seconds: int = 60,
     retry_delay_seconds: int = 0,
+    broker_idle: bool,
     clock: Clock = default_clock,
 ) -> dict[str, Any]:
     """每类最多处理一批，锁定候选后仅在数据库内登记待派发事件。"""
@@ -236,15 +237,13 @@ async def reconcile_ingest_runs(
         )
         .exists()
     )
-    recent_delivery = (
-        select(KbOutboxEvent.id)
-        .where(
-            KbOutboxEvent.dispatch_run_uid == KbIngestRun.run_uid,
-            KbOutboxEvent.target_status == OutboxTargetStatus.DELIVERED.value,
-            KbOutboxEvent.update_time > queued_cutoff,
-        )
-        .exists()
+    delivery = select(KbOutboxEvent.id).where(
+        KbOutboxEvent.dispatch_run_uid == KbIngestRun.run_uid,
+        KbOutboxEvent.target_status == OutboxTargetStatus.DELIVERED.value,
     )
+    if broker_idle:
+        delivery = delivery.where(KbOutboxEvent.update_time > queued_cutoff)
+    protected_delivery = delivery.exists()
     valid_document = (
         select(KbDocument.id)
         .where(
@@ -274,7 +273,7 @@ async def reconcile_ingest_runs(
         for run in expired:
             if run.build_uid is None:
                 continue
-            result = await reclaim_expired_attempt(
+            reclaimed = await reclaim_expired_attempt(
                 db,
                 tenant_id=run.tenant_id,
                 kb_id=run.kb_id,
@@ -285,10 +284,10 @@ async def reconcile_ingest_runs(
                 clock=lambda: now,
                 auto_commit=False,
             )
-            if result.applied and result.data is not None:
+            if reclaimed.applied and reclaimed.data is not None:
                 reclaimed_run_uids.append(run.run_uid)
                 reconciled_doc_uids.add(run.doc_uid)
-                if result.data.next_status == IngestRunStatus.POISONED.value:
+                if reclaimed.data.next_status == IngestRunStatus.POISONED.value:
                     poisoned_doc_uids.add(run.doc_uid)
 
     async with session_factory() as db, db.begin():
@@ -300,8 +299,8 @@ async def reconcile_ingest_runs(
             .with_for_update(skip_locked=True),
         )
         for run in due:
-            result = await enqueue_due_retry(db, tenant_id=run.tenant_id, kb_id=run.kb_id, run_uid=run.run_uid, clock=lambda: now, auto_commit=False)
-            if result.applied:
+            enqueued = await enqueue_due_retry(db, tenant_id=run.tenant_id, kb_id=run.kb_id, run_uid=run.run_uid, clock=lambda: now, auto_commit=False)
+            if enqueued.applied:
                 reconciled_doc_uids.add(run.doc_uid)
                 requeued_doc_uids.add(run.doc_uid)
 
@@ -314,7 +313,7 @@ async def reconcile_ingest_runs(
                 or_(KbIngestRun.next_redrive_at.is_(None), KbIngestRun.next_redrive_at <= now),
                 valid_document,
                 ~active_dispatch,
-                ~recent_delivery,
+                ~protected_delivery,
             )
             .order_by(KbIngestRun.update_time, KbIngestRun.id)
             .limit(batch_size)

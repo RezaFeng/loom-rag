@@ -10,7 +10,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from celery.app.task import Task as CeleryTask
-from kombu.exceptions import OperationalError
+from kombu.exceptions import ChannelError, OperationalError
 from loguru import logger
 from redis.exceptions import RedisError
 
@@ -351,15 +351,37 @@ async def dispatch_ingest_outbox_async(
     )
 
 
+def _ingest_queues_idle() -> bool:
+    """使用 Celery 传输层读取真实队列深度，计入 Redis 优先级分片。"""
+    with celery_app.connection_for_read() as connection:
+        for queue in (QUEUE_P1_FASTTRACK, QUEUE_P2_BULK):
+            with connection.channel() as channel:
+                try:
+                    if channel.queue_declare(queue=queue, passive=True)[1] > 0:
+                        return False
+                except ChannelError as exc:
+                    # Redis 的空列表会消失，Kombu 对缺失队列返回字符串形式的 404。
+                    if str(exc.reply_code) != "404":
+                        raise
+    return True
+
+
 async def reconcile_stale_documents_async(
     stale_timeout_seconds: int = 60,
     batch_size: int = 50,
 ) -> dict[str, Any]:
     """委派至 ingestion.dispatcher 执行统一对账循环（过期租约回收、到期重试与滞留 QUEUED 补投）。"""
+    try:
+        broker_idle = await run_in_sync_executor(_ingest_queues_idle)
+    except (ChannelError, OperationalError, RedisError, OSError, TimeoutError) as exc:
+        logger.warning("无法确认入库队列深度，暂缓已投递任务的补投: {}", type(exc).__name__)
+        broker_idle = False
+
     reconcile_summary = await reconcile_ingest_runs(
         db_session.AsyncSessionLocal,
         batch_size=batch_size,
         stale_queued_seconds=stale_timeout_seconds,
+        broker_idle=broker_idle,
     )
     async with db_session.AsyncSessionLocal() as db:
         activation_summary = await activate_due_pending_effective_documents(db)
@@ -383,9 +405,10 @@ async def dispatch_outbox_batch_async(
             batch_size=batch_size,
             lease_seconds=lease_seconds,
         )
-        acked = 0
-        failed = 0
-        for event in events:
+    # 认领会话关闭后再逐项派发，单条通知回滚不能使同批后续事件失效。
+    acked = 0
+    for event in events:
+        async with db_session.AsyncSessionLocal() as db:
             result = await dispatch_single_outbox_event(
                 db,
                 event,
@@ -396,13 +419,11 @@ async def dispatch_outbox_batch_async(
             )
             if result.get("acked"):
                 acked += 1
-            else:
-                failed += 1
-        return {
-            "claimed": len(events),
-            "acked": acked,
-            "failed": failed,
-        }
+    return {
+        "claimed": len(events),
+        "acked": acked,
+        "failed": len(events) - acked,
+    }
 
 
 @celery_app.task(
