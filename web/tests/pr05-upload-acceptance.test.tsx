@@ -246,6 +246,57 @@ describe('PR05 控制台流式上传、动态能力、幂等重连与刷新恢�
     });
   });
 
+  it('PR18 按服务端并发上限发送同批文件，超载重试仅重放失败项及原始键', async () => {
+    const calls: Array<{ name: string; batch: FormDataEntryValue | null; key: string | null }> = [];
+    let active = 0;
+    let peak = 0;
+    let overloaded = true;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes('/v1/health')) return jsonResponse({ status: 'ok', components: {} });
+      if (url.endsWith('/upload-capabilities')) {
+        return jsonResponse({ max_upload_bytes: 2097152, max_concurrent_uploads: 2 });
+      }
+      if (url.includes('/documents/upload?')) {
+        const form = init?.body as FormData;
+        const name = String(form.get('title'));
+        calls.push({ name, batch: form.get('batch_uid'), key: new Headers(init?.headers).get('Idempotency-Key') });
+        active += 1;
+        peak = Math.max(peak, active);
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        active -= 1;
+        if (name === 'b.md' && overloaded) {
+          overloaded = false;
+          return jsonResponse({}, 429);
+        }
+        return jsonResponse({ doc_uid: name, run_uid: 'run-' + name, ingest_status: 'QUEUED', doc_version: 1 }, 202);
+      }
+      if (url.includes('/directories')) return jsonResponse([]);
+      if (url.includes('/releases')) return jsonResponse({ items: [] });
+      if (url.includes('/admin/kbs')) return jsonResponse([{ kb_id: 'kb-pr18', name: '批量库', doc_count: 0 }]);
+      return jsonResponse({ records: [], total: 0 });
+    });
+    const user = userEvent.setup();
+    renderConsole();
+    await user.click(within(screen.getByRole('navigation', { name: '一级菜单' })).getByRole('button', { name: '知识库' }));
+    await user.click(await screen.findByRole('button', { name: '上传文档' }));
+    const dialog = within(await screen.findByRole('dialog'));
+    await dialog.findByText(/单文件上限 2.0 MB/);
+    const files = ['a.md', 'b.md', 'c.md'].map((name) => new File(['# hello'], name));
+    fireEvent.change(document.querySelector('input[type=file]')!, { target: { files } });
+    await user.click(dialog.getByRole('button', { name: '开始上传与预检' }));
+    await dialog.findByText('上传失败');
+    expect(peak).toBe(2);
+    expect(calls).toHaveLength(3);
+    expect(new Set(calls.map((item) => item.batch)).size).toBe(1);
+    expect(calls[0].batch).toMatch(/^[a-f0-9-]{36}$/);
+    expect(new Set(calls.map((item) => item.key)).size).toBe(3);
+    await user.click(dialog.getByRole('button', { name: '开始上传与预检' }));
+    await waitFor(() => expect(calls).toHaveLength(4));
+    expect(calls[3]).toEqual(calls[1]);
+    await waitFor(() => expect(window.localStorage.getItem('loom_rag_active_runs_v1')).toContain('run-b.md'));
+  });
+
   it('页面刷新后从 localStorage 恢复活跃 run_uid 并立即查询服务端真实进度', async () => {
     window.localStorage.setItem(
       'loom_rag_active_runs_v1',

@@ -99,7 +99,7 @@ function saveTrackedActiveRuns(runs: TrackedActiveRun[]): void {
     if (runs.length === 0) {
       window.localStorage.removeItem(ACTIVE_RUNS_STORAGE_KEY);
     } else {
-      window.localStorage.setItem(ACTIVE_RUNS_STORAGE_KEY, JSON.stringify(runs.slice(0, 50)));
+      window.localStorage.setItem(ACTIVE_RUNS_STORAGE_KEY, JSON.stringify(runs));
     }
   } catch {
     // ignore storage errors in restricted contexts
@@ -425,9 +425,15 @@ export function App() {
     if (!hasPendingIngest || !activeKbId) return;
     let active = true;
 
+    let polling = false;
+    let offset = 0;
     const pollActiveRuns = async () => {
       const pendingList = pendingDocsRef.current;
-      const runTargets = pendingList.filter((d) => Boolean(d.runUid));
+      const targets = pendingList.filter((d) => Boolean(d.runUid));
+      // 按轮次读取一小页，限制刷新恢复时的并发请求。
+      offset = offset < targets.length ? offset : 0;
+      const runTargets = targets.slice(offset, offset + 8);
+      offset += runTargets.length;
       let hasTerminalTransition = false;
 
       if (runTargets.length > 0) {
@@ -537,15 +543,18 @@ export function App() {
         }
       }
 
-      if (hasTerminalTransition || runTargets.length < pendingList.length) {
+      if (hasTerminalTransition || targets.length < pendingList.length) {
         await Promise.allSettled([loadLiveKbData(activeKbId), loadLiveGlobalData(activeKbId)]);
       }
     };
 
-    void pollActiveRuns();
-    const timer = window.setInterval(() => {
-      void pollActiveRuns();
-    }, 2500);
+    const poll = () => {
+      if (polling) return;
+      polling = true;
+      void pollActiveRuns().finally(() => { polling = false; });
+    };
+    poll();
+    const timer = window.setInterval(poll, 2500);
     return () => {
       active = false;
       window.clearInterval(timer);
@@ -1130,20 +1139,30 @@ export function App() {
             uploadOpen={uploadOpen}
             onUploadOpenChange={setUploadOpen}
             onViewDocument={(doc) => setViewingDoc(doc)}
-            onDocumentAdded={(doc) => {
-              setDocuments((prev) => [doc, ...prev.filter((d) => d.docUid !== doc.docUid)]);
-              setRecentDocuments((prev) => [doc, ...prev.filter((d) => d.docUid !== doc.docUid)]);
-              setKbs((prev) => prev.map((k) => (k.kbId === doc.kbId ? { ...k, docCount: k.docCount + 1 } : k)));
-              if (isLiveMode && doc.runUid && (doc.ingestStatus === 'QUEUED' || doc.ingestStatus === 'PROCESSING')) {
-                upsertTrackedRun({
-                  kbId: doc.kbId || activeKbId,
-                  docUid: doc.docUid,
-                  runUid: doc.runUid,
-                  title: doc.title,
-                  updatedAt: doc.updatedAt,
-                });
+            onDocumentsAdded={(docs, finished) => {
+              if (docs.length) {
+                const accepted = new Map(docs.map((doc) => [doc.docUid, doc]));
+                const prepend = (prev: DocumentRecord[]) => [...accepted.values(), ...prev.filter((doc) => !accepted.has(doc.docUid))];
+                setDocuments(prepend);
+                setRecentDocuments((prev) => prepend(prev).slice(0, 100));
+                if (!isLiveMode) {
+                  setKbs((prev) => prev.map((k) => k.kbId === activeKbId ? { ...k, docCount: k.docCount + accepted.size } : k));
+                }
+                const runs = new Map<string, TrackedActiveRun>();
+                for (const doc of docs) {
+                  if (doc.runUid && (doc.ingestStatus === 'QUEUED' || doc.ingestStatus === 'PROCESSING')) {
+                    runs.set(doc.runUid, { kbId: doc.kbId, docUid: doc.docUid, runUid: doc.runUid, title: doc.title, updatedAt: doc.updatedAt });
+                  }
+                }
+                if (runs.size) {
+                  setTrackedActiveRuns((prev) => {
+                    const next = [...runs.values(), ...prev.filter((entry) => !runs.has(entry.runUid))];
+                    saveTrackedActiveRuns(next);
+                    return next;
+                  });
+                }
               }
-              if (isLiveMode) {
+              if (isLiveMode && finished) {
                 void loadLiveKbData(activeKbId);
                 void loadLiveGlobalData(activeKbId);
               }

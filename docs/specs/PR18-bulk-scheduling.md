@@ -66,4 +66,26 @@
 
 回滚前冻结新派发并排空消息，按 PG 记录重建未完成工作。存量来源无法确认时按审计清单显式分类。长期压力由 PR22 复验。
 
-各项初始状态 UNVERIFIED。按[证据表](TEMPLATE.md)记录环境、提交、命令、逐项结果与复验缺口，执行[退役检查](README.md#删除与切换验收)。
+首轮执行前各项状态为 UNVERIFIED，以下记录复验后的状态。按[证据表](TEMPLATE.md)记录环境、提交、命令、逐项结果与复验缺口，执行[退役检查](README.md#删除与切换验收)。
+
+## 验收记录
+
+本地基线为 PR17 提交 `43ce208`。后端实现提交为 `2a8f488`、`920f945`，前端和本记录在当前工作区。真实依赖环境使用隔离 PostgreSQL、Redis、RustFS、OpenSearch、独立 PG 派发器和 Celery Worker，模型调用使用本地 HTTP 替身。
+
+| 编号 | 验证入口与实际结果 | 状态 | 证据 |
+| --- | --- | --- | --- |
+| PR18-AC01 | 浏览器从真实网关选择 10,000 份 Markdown。峰值并发 4，12 份返回 202，9,988 份返回 429。单传进入 P1，同键重放返回原 `run_uid`，同键异内容返回 409，超限带 `Retry-After`。PG 任务、提交、事件和 RustFS 原件各 13 条，临时受理名额为 0 | PASS | `/tmp/pr18-browser.log`、`/tmp/pr18-verify.log` |
+| PR18-AC02 | 两个租户各投递 12 个 P2，独立 Worker、PG 派发器和 Celery 探针均在线。消费者从 1 个子进程扩到 3 个，强杀持有租约的进程后由新 epoch 和新 build 继续执行，旧 build 为 `DISCARDED`，新 build 唯一发布。单机多节点副本和生产资源上界尚未覆盖 | PASS | `/tmp/pr18-seed.log`、`/tmp/pr18-kill.log`、`/tmp/pr18-lat.log`、`/tmp/pr18-probe.log` |
+| PR18-AC03 | 6.2 Sol 的 Redis 四进程用例验证 P2/P1/P0 分别放行 6/3/3，包含租约续期、客户端时钟偏差、空 Redis 接管和失联冻结 | PASS | `/tmp/pr18-backend-focused.log` |
+| PR18-AC04 | 版本化 ID-only 消息、旧重试注册与旧派发路径扫描，架构约束定向用例 5 项通过。修复并重新登记 `kb_bulk_admissions` 的唯一写入域 | PASS | `/tmp/pr18-backend-regressions.log`、架构定向测试结果 |
+| PR18-AC05 | 上海时间 08:00 和 20:00 边界、持续 429、权重超限、批量暂停和 P0/P1 预留通过定向测试。真实模型替身观测到 40 次检索均有证据，P99 受本机替身延迟影响 | PASS | `/tmp/pr18-backend-focused.log`、`/tmp/pr18-lat.log` |
+| PR18-AC06 | 隔离空库和存量库升级、人工修改、新增策略回退、`alembic check` 均通过。回退条件保留人工值和升级后新建行 | PASS | `/tmp/pr18-backend-migration-roundtrip.log` |
+
+独立审计首轮发现新表未登记领域归属、ORM 注释缺失、受理模块缺少 UTF-8 头和打标模块依赖白名单缺口，已在工作区修复并由 5 项架构定向用例复验通过。扩展回归首轮的 5 项失败均为这些契约卫生问题，修复后未再复跑完整扩展套件。生产跨节点容量、真实模型在途上限和长期压力仍由 PR22 验收。
+
+定向命令如下。
+
+```bash
+uv run pytest -q --tb=short tests/unit/test_architecture_constraints.py -k 'package_dependency_allowlist_top_and_lazy or orm_models_zero_foreign_keys_and_chinese_comments or app_code_hygiene_utf8_header_no_print_no_assert or all_orm_kb_tables_assigned_to_single_canonical_domain or orm_write_locations_and_legacy_coupling_ceiling'
+cd web && NODE_OPTIONS=--no-experimental-webstorage pnpm test tests/pr05-upload-acceptance.test.tsx tests/console.test.tsx tests/mobile-responsive.test.tsx -t '上传|知识库|PR05|批量'
+```

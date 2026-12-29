@@ -354,44 +354,6 @@ export const kbApi = {
       timeoutMs: 4000,
     }),
 
-  submitDocument: (
-    kbId: string,
-    payload: {
-      title: string;
-      content?: string;
-      content_base64?: string;
-      mime_type: string;
-      client_doc_id?: string;
-      mode?: 'auto' | 'create' | 'replace';
-      target_doc_uid?: string;
-      expected_version?: number;
-      vision_policy?: 'strict' | 'allow_partial';
-      caller_tags?: string[];
-      directory_id?: string;
-    },
-    waitTimeoutMs = 0,
-    idempotencyKey?: string,
-  ) =>
-    apiFetch<{
-      doc_uid: string;
-      run_uid: string;
-      build_uid: string | null;
-      release_code: string;
-      doc_version: number;
-      active_version: number;
-      lifecycle_status: string;
-      ingest_status: string;
-      chunk_count: number;
-      warnings: Array<Record<string, unknown>>;
-      idempotent_hit: boolean;
-    }>(`/v1/documents?wait_timeout_ms=${waitTimeoutMs}`, {
-      method: 'POST',
-      kbId,
-      headers: idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : undefined,
-      body: JSON.stringify(payload),
-      timeoutMs: Math.max(waitTimeoutMs + 8000, 15000),
-    }),
-
   uploadDocumentFile: (
     kbId: string,
     file: File,
@@ -406,12 +368,14 @@ export const kbApi = {
       targetDocUid?: string;
       expectedVersion?: number;
       idempotencyKey?: string;
+      batchUid?: string;
       minBandwidthBps?: number;
     } = {},
     waitTimeoutMs = 0,
   ) => {
     const formData = new FormData();
     formData.append('file', file, meta.title || file.name);
+    if (meta.batchUid) formData.append('batch_uid', meta.batchUid);
     if (meta.title) formData.append('title', meta.title);
     if (meta.mimeType) formData.append('mime_type', meta.mimeType);
     if (meta.visionPolicy) formData.append('vision_policy', meta.visionPolicy);

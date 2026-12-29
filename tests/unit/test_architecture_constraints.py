@@ -83,6 +83,7 @@ PACKAGE_ALLOWLIST: dict[str, frozenset[str]] = {
     "documents": frozenset(
         {
             "core",
+            "integrations",
             "pipelines",
             "profiles",
             "utils",

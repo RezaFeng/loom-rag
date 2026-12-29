@@ -193,6 +193,7 @@ DOMAIN_SPECS: dict[DomainName, DomainBoundarySpec] = {
         owned_current_tables=(
             "kb_ingest_runs",
             "kb_ingest_submissions",
+            "kb_bulk_admissions",
         ),
         planned_tables=(),
         exclusive_commands=(

@@ -81,6 +81,7 @@ export interface DocumentRecord {
 
 export interface UploadCapabilities {
   max_upload_bytes: number;
+  max_concurrent_uploads: number;
   multipart_overhead_bytes: number;
   max_request_body_bytes: number;
   max_inline_json_bytes: number;
@@ -103,19 +104,17 @@ export interface TrackedActiveRun {
 
 export interface UploadQueueItem {
   id: string;
-  idempotencyKey?: string;
+  batchUid?: string;
+  submission?: { directoryId: string; callerTags: string[]; visionPolicy: 'strict' | 'allow_partial' };
   clientDocId?: string;
   fileName: string;
   sizeBytes: number;
   fileExt: FileExtKind;
   mimeType: string;
   rawFile?: File;
-  content?: string;
-  contentBase64?: string;
-  precheckStatus: 'ready' | 'vision_required' | 'encrypted' | 'duplicate';
+  precheckStatus: 'ready' | 'vision_required' | 'oversized' | 'encrypted' | 'duplicate';
   precheckDetail: string;
   uploadState?: 'ready' | 'uploading' | 'unknown_result' | 'accepted' | 'error';
-  uploadProgressPct?: number;
   uploadError?: string;
   mode?: 'create' | 'replace';
   targetDocUid?: string;

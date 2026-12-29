@@ -108,7 +108,7 @@ describe('移动端与平板自适应布局行为', () => {
           uploadOpen={false}
           onUploadOpenChange={() => {}}
           onViewDocument={() => {}}
-          onDocumentAdded={() => {}}
+          onDocumentsAdded={() => {}}
           onUpdateDocumentTags={() => {}}
           onSaveDirectory={() => {}}
           onCancelRun={() => {}}

@@ -141,16 +141,18 @@ class KbBulkAdmission(CustomBaseModel):
     """租户新增批量原件写入的有期受理名额。"""
 
     __table_name__ = "bulk_admissions"
+    __table_comment__ = "租户批量原件写入有期受理名额"
     __enable_audit_columns__ = False
     __table_args__ = (
         UniqueConstraint("admission_uid", name="uq_kb_bulk_admissions_uid"),
         Index("idx_kb_bulk_admissions_tenant_expiry", "tenant_id", "expires_at"),
+        {"comment": "租户批量原件写入有期受理名额"},
     )
 
-    admission_uid: Mapped[str] = mapped_column(String(36), nullable=False)
-    tenant_id: Mapped[str] = mapped_column(String(64), nullable=False)
-    byte_size: Mapped[int] = mapped_column(BigInteger, nullable=False)
-    expires_at: Mapped[datetime] = mapped_column(ShanghaiDateTime(), nullable=False)
+    admission_uid: Mapped[str] = mapped_column(String(36), nullable=False, comment="批量受理名额唯一标识")
+    tenant_id: Mapped[str] = mapped_column(String(64), nullable=False, comment="租户标识")
+    byte_size: Mapped[int] = mapped_column(BigInteger, nullable=False, comment="原件字节数")
+    expires_at: Mapped[datetime] = mapped_column(ShanghaiDateTime(), nullable=False, comment="名额过期时间")
 
 
 class KbIngestRun(CustomBaseModel):

@@ -1,3 +1,4 @@
+# -*- coding: utf-8 -*-
 """PostgreSQL 批量提交受理限制。"""
 
 from collections.abc import AsyncIterator
