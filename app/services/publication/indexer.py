@@ -245,28 +245,11 @@ def _parse_embeddings_response(response: dict[str, Any], expected_count: int) ->
             vec = item.get("embedding")
             if isinstance(vec, list) and vec and all(isinstance(val, int | float) and not isinstance(val, bool) for val in vec):
                 indexed.append((int(item.get("index", pos)), [float(val) for val in vec]))
-        if len(indexed) == expected_count:
+        indices = [index for index, _ in indexed]
+        expected_indices = set(range(expected_count))
+        if len(indexed) == expected_count and len(set(indices)) == expected_count and set(indices) == expected_indices:
             indexed.sort(key=lambda pair: pair[0])
             return [vec for _, vec in indexed]
-
-    raw_embeddings = response.get("embeddings")
-    if isinstance(raw_embeddings, list) and len(raw_embeddings) == expected_count:
-        parsed: list[list[float]] = [
-            [float(val) for val in vec]
-            for vec in raw_embeddings
-            if isinstance(vec, list) and vec and all(isinstance(val, int | float) and not isinstance(val, bool) for val in vec)
-        ]
-        if len(parsed) == expected_count:
-            return parsed
-
-    single_vec = response.get("embedding")
-    if (
-        expected_count == 1
-        and isinstance(single_vec, list)
-        and single_vec
-        and all(isinstance(val, int | float) and not isinstance(val, bool) for val in single_vec)
-    ):
-        return [[float(val) for val in single_vec]]
 
     return None
 
@@ -302,23 +285,21 @@ async def resolve_chunk_dense_vectors(
 
     expected_dim = int(dimensions)
     batches = [texts[start : start + _EMBEDDING_BATCH_SIZE] for start in range(0, len(texts), _EMBEDDING_BATCH_SIZE)]
-    semaphore = asyncio.Semaphore(_EMBEDDING_MAX_CONCURRENCY)
     model_name = embedding_model or "embedding-default"
 
     async def _embed_batch(batch_texts: list[str]) -> list[list[float]]:
-        async with semaphore:
-            try:
-                response = await model_gateway.embeddings(
-                    payload={
-                        "model": model_name,
-                        "input": batch_texts,
-                    },
-                    priority=priority,
-                )
-            except (QoSDeferred, QoSWeightError):
-                raise
-            except Exception as exc:
-                raise _classify_embedding_gateway_exception(exc) from exc
+        try:
+            response = await model_gateway.embeddings(
+                payload={
+                    "model": model_name,
+                    "input": batch_texts,
+                },
+                priority=priority,
+            )
+        except (QoSDeferred, QoSWeightError):
+            raise
+        except Exception as exc:
+            raise _classify_embedding_gateway_exception(exc) from exc
         parsed = _parse_embeddings_response(response, len(batch_texts))
         if parsed is None:
             raise EmbeddingIndexError(
@@ -335,13 +316,12 @@ async def resolve_chunk_dense_vectors(
                 )
         return parsed
 
-    if len(batches) == 1:
-        return await _embed_batch(batches[0])
-
-    batch_results = await asyncio.gather(*(_embed_batch(batch) for batch in batches))
     all_vectors: list[list[float]] = []
-    for batch_vecs in batch_results:
-        all_vectors.extend(batch_vecs)
+    for start in range(0, len(batches), _EMBEDDING_MAX_CONCURRENCY):
+        batch_group = batches[start : start + _EMBEDDING_MAX_CONCURRENCY]
+        batch_results = await asyncio.gather(*(_embed_batch(batch) for batch in batch_group))
+        for batch_vecs in batch_results:
+            all_vectors.extend(batch_vecs)
     return all_vectors
 
 
@@ -582,8 +562,12 @@ async def index_and_verify_build(
 
     await _renew("indexing", 86)
 
+    selected_set = {str(item).strip() for item in only_doc_ids or () if str(item).strip()}
+    selected_chunks = (
+        [chunk for chunk in chunk_list if build_chunk_doc_id(build_uid, chunk.chunk_index) in selected_set] if only_doc_ids is not None else chunk_list
+    )
     dense_vectors = await resolve_chunk_dense_vectors(
-        chunk_list,
+        selected_chunks,
         model_gateway=model_gateway,
         embedding_model=embedding_model,
         priority=priority,
@@ -599,7 +583,7 @@ async def index_and_verify_build(
 
     doc_entries_by_id: dict[str, dict[str, Any]] = {}
     ordered_doc_ids: list[str] = []
-    for chunk, dense_vec in zip(chunk_list, dense_vectors, strict=True):
+    for chunk, dense_vec in zip(selected_chunks, dense_vectors, strict=True):
         doc_id = build_chunk_doc_id(build_uid, chunk.chunk_index)
         doc_entries_by_id[doc_id] = build_chunk_index_document(
             chunk,
@@ -608,13 +592,9 @@ async def index_and_verify_build(
         )
         ordered_doc_ids.append(doc_id)
 
-    if only_doc_ids is not None:
-        selected_set = {str(item).strip() for item in only_doc_ids if str(item).strip()}
-        pending_ids = [doc_id for doc_id in ordered_doc_ids if doc_id in selected_set]
-    else:
-        pending_ids = list(ordered_doc_ids)
-
-    succeeded_ids: list[str] = [doc_id for doc_id in ordered_doc_ids if doc_id not in set(pending_ids)]
+    pending_ids = list(ordered_doc_ids)
+    all_expected_ids = [build_chunk_doc_id(build_uid, chunk.chunk_index) for chunk in chunk_list]
+    succeeded_ids: list[str] = [doc_id for doc_id in all_expected_ids if doc_id not in set(pending_ids)]
     sent_batches: list[tuple[str, ...]] = []
     remaining_retryable: list[BulkItemFailure] = []
     accumulated_permanent: list[BulkItemFailure] = []

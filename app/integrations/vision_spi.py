@@ -1158,9 +1158,10 @@ class VisionPageCache:
         *,
         page_no: int = 1,
         model_ver: str = "",
+        content_sha256: str | None = None,
     ) -> VisionPageResult | None:
         """按 ``(provider_kind, model_ver, sha256, page_no)`` 查询页面级视觉缓存。"""
-        digest = compute_image_sha256(image_bytes)
+        digest = content_sha256 or compute_image_sha256(image_bytes)
         cache_key = build_vision_cache_key(provider_kind, digest, page_no=page_no, model_ver=model_ver)
         try:
             raw_bytes = await self.storage.get_object(self.bucket, cache_key)
@@ -1186,9 +1187,10 @@ class VisionPageCache:
         *,
         page_no: int | None = None,
         model_ver: str = "",
+        content_sha256: str | None = None,
     ) -> str:
         """将结构化 2D 视觉页面结果写入对象存储缓存。"""
-        digest = compute_image_sha256(image_bytes)
+        digest = content_sha256 or compute_image_sha256(image_bytes)
         resolved_page_no = result.page_no if page_no is None else int(page_no)
         cache_key = build_vision_cache_key(provider_kind, digest, page_no=resolved_page_no, model_ver=model_ver)
         payload = result.model_copy(update={"page_no": resolved_page_no, "cached": False}).model_dump_json()
@@ -1581,10 +1583,17 @@ class VisionProviderRegistry:
             can_call_primary = governor is None or governor.circuit_breaker.get_state(compartment) != CircuitState.OPEN
             if can_call_primary:
                 cache_ver = self._provider_cache_model_ver(primary, model_ver)
+                pdf_sha256 = compute_image_sha256(pdf_bytes) if use_cache and self.cache is not None else None
                 pending_pages: list[int] = []
                 if use_cache and self.cache is not None:
                     for pno in ordered_pages:
-                        cached = await self.cache.get(primary.kind, pdf_bytes, page_no=pno, model_ver=cache_ver)
+                        cached = await self.cache.get(
+                            primary.kind,
+                            pdf_bytes,
+                            page_no=pno,
+                            model_ver=cache_ver,
+                            content_sha256=pdf_sha256,
+                        )
                         if cached is not None:
                             results_by_page[pno] = cached
                         else:
@@ -1610,7 +1619,14 @@ class VisionProviderRegistry:
                             for res in batch_results:
                                 results_by_page[res.page_no] = res
                                 if use_cache and self.cache is not None:
-                                    await self.cache.put(primary.kind, pdf_bytes, res, page_no=res.page_no, model_ver=cache_ver)
+                                    await self.cache.put(
+                                        primary.kind,
+                                        pdf_bytes,
+                                        res,
+                                        page_no=res.page_no,
+                                        model_ver=cache_ver,
+                                        content_sha256=pdf_sha256,
+                                    )
                         except (QoSDeferred, QoSWeightError):
                             raise
                         except _RECOVERABLE_PROVIDER_ERRORS as exc:

@@ -61,4 +61,26 @@
 
 检查点升级前排空旧持有者，旧格式从最近可信完整阶段重算。保留原件、有效 DocPack 和旧指针直至新代发布。
 
-各项初始状态 UNVERIFIED。按[证据表](TEMPLATE.md)记录环境、提交、命令、逐项结果与复验缺口，执行[退役检查](README.md#删除与切换验收)。
+首轮执行前各项状态为 UNVERIFIED，以下记录本次已复验的范围。按[证据表](TEMPLATE.md)记录环境、提交、命令、逐项结果与复验缺口，执行[退役检查](README.md#删除与切换验收)。
+
+## 验收记录
+
+基线为 PR18 提交 735681e。本次变更位于 refactor/19-bounded-ingestion，使用已有窗口执行器、构建检查点、视觉页缓存和 OpenSearch 写入入口。
+
+| 编号 | 验证入口与实际结果 | 状态 | 证据 |
+| --- | --- | --- | --- |
+| PR19-AC01 | 视觉页缓存继续按算子、模型版本、原件摘要和页码隔离。PDF 批处理在一次调用中计算原件摘要，冷热缓存和页面回退定向用例通过 | PASS | tests/unit/test_pr15_vision_operatorization.py -k cache or pdf |
+| PR19-AC02 | 窗口计划、像素预算、检查点完整性校验、损坏末片重算和新 build 隔离定向用例通过。现有执行器仍将最终 DOM 和切块集保留到构建归档阶段 | PASS | tests/unit/test_stage6_checkpoint_preview.py tests/unit/test_stage4_audit_fixes.py -k window or checkpoint or budget |
+| PR19-AC03 | OpenSearch Bulk 413 二分拆批、部分失败重试和向量维度校验通过。重复或缺失 Embedding index 会拒绝响应，局部重试只重新向量化失败切块 | PASS | tests/api/test_pr13_carbon_audit_remediation.py -k bulk or embedding、tests/unit/test_pr19_bounded_ingestion.py |
+| PR19-AC04 | 删除索引器旧的 embeddings 和单条 embedding 响应兼容分支，查询侧同步清理旧响应解析。旧调用零引用扫描和完整生产资源压测尚未执行 | UNVERIFIED | rg -n -F raw_embeddings app、rg -n -F single_vec app |
+
+独立审计发现局部 Bulk 重试仍会先为整份文档重新生成向量，以及重复向量序号未被拒绝。两项已修复并由新增 PR19 定向用例复验。当前窗口执行器和 Worker 仍在流水线结束时构造完整 DOM、Chunk 列表和 DocPack，这是本 PR 的已知资源边界，真实 128 至 1024 页 RSS、临时盘和写放大仍需在真实 Worker 与 RustFS/OpenSearch 环境中复验。
+
+定向命令如下。
+
+~~~bash
+uv run pytest -q --tb=short tests/unit/test_pr19_bounded_ingestion.py
+uv run pytest -q --tb=short tests/api/test_pr13_carbon_audit_remediation.py -k 'bulk or embedding'
+uv run pytest -q --tb=short tests/unit/test_pr15_vision_operatorization.py -k 'cache or pdf'
+uv run pytest -q --tb=short tests/unit/test_stage6_checkpoint_preview.py tests/unit/test_stage4_audit_fixes.py -k 'window or checkpoint or budget'
+~~~

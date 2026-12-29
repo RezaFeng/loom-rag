@@ -764,16 +764,6 @@ def _parse_single_embedding_response(response: dict[str, Any]) -> list[float] | 
             if isinstance(vec, list) and vec and all(isinstance(val, int | float) and not isinstance(val, bool) for val in vec):
                 return [float(val) for val in vec]
 
-    raw_embeddings = response.get("embeddings")
-    if isinstance(raw_embeddings, list) and raw_embeddings:
-        first_vec = raw_embeddings[0]
-        if isinstance(first_vec, list) and first_vec and all(isinstance(val, int | float) and not isinstance(val, bool) for val in first_vec):
-            return [float(val) for val in first_vec]
-
-    single_vec = response.get("embedding")
-    if isinstance(single_vec, list) and single_vec and all(isinstance(val, int | float) and not isinstance(val, bool) for val in single_vec):
-        return [float(val) for val in single_vec]
-
     return None
 
 
