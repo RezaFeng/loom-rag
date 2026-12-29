@@ -139,3 +139,43 @@ Top30 平均涉及 14.96 个包。每包首次需要 HEAD、尾部索引和整�
 同一份 300.73 MiB JSON 对应 PG 表含索引 170.76 MiB，加载窗口 WAL 增量 233.70 MiB，DocPack 对象合计 76.61 MiB。WAL 为累计写入量。对象量排除完整 DOM、原件、副本和存储内部开销。生产选型还需计入双代重建、备份和发布元数据。
 
 当前包格式适合归档与精读。在线候选回取优先验证可批取的小粒度证据，保留精确编号路径。PG 全量正文的长期写放大、宽过滤、百万以上独立向量、真实 TB 级语料、混合写入、故障恢复及端到端延迟仍为 UNVERIFIED。此次实验没有建立退役 OpenSearch 或恢复生产切块表的依据。
+
+## Colab 公开检索评测与单机规模实验（基线 f4a170c）
+
+PR22-AC01、AC06 组件实验。使用 Colab CLI 0.8.1 和两个独立实例，各运行 Qdrant 1.15.5 单节点、qdrant-client 1.15.1、NumPy 2.4.6。质量与容量的向量格式、数据分布和过滤条件不同。
+
+### 公开数据集文档召回
+
+T4 实例使用 BAAI 的 bge-small-zh-v1.5 和 bge-small-en-v1.5。文档级候选，英文拼接标题与正文。稠密路取前 512 token、FP16 推理、CLS 归一化、float32 余弦相似度。词法路覆盖全文，中文单字和相邻双字、英文小写字母数字串，词频饱和与长度归一化，Qdrant IDF。两路各取前 30 条，等权 RRF 常数 60，平分时按首次出现顺序。无 PG 编号检索、重排或答案生成。长文截断给稠密路带来劣势。
+
+- 中文 [DuRetrieval](https://huggingface.co/datasets/C-MTEB/DuRetrieval) 的 100001 篇不同文本，2000 道题，9839 条正例，依据 [dev 标注](https://huggingface.co/datasets/C-MTEB/DuRetrieval-qrels) 匹配文档 ID。
+- 英文 [MultiHop-RAG](https://huggingface.co/datasets/yixuantt/MultiHopRAG) 的 609 篇不同文章，2556 道题。按 URL 匹配 5908 条证据，2255 题计分。另 301 道无证据题执行检索，拒答能力 UNVERIFIED。
+
+| 数据集 | 路径 | Recall@10 | nDCG@10 | 前 10 条找齐 | 前 30 条找齐 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| DuRetrieval | 稠密 | 78.95% | 0.7730 | 50.90% | 70.80% |
+| DuRetrieval | 词法 | 61.73% | 0.6059 | 30.00% | 45.35% |
+| DuRetrieval | RRF | 76.22% | 0.7386 | 45.30% | 69.25% |
+| MultiHop-RAG | 稠密 | 73.02% | 0.6156 | 43.95% | 66.96% |
+| MultiHop-RAG | 词法 | 84.84% | 0.7347 | 63.55% | 89.36% |
+| MultiHop-RAG | RRF | 81.77% | 0.7042 | 56.41% | 93.22% |
+
+Recall 按题计算已命中正例比例后取均值，找齐要求覆盖该题全部标注。逐题重算融合顺序一致。两路并集最多 60 条，中文 1498 题、英文 2180 题已找齐，融合截到 30 条分别损失 113 和 78 题。两套数据均有单路在前十排序上胜过等权融合，按候选预算分别评估排序与覆盖。此次没有在相同语料上运行 OpenSearch 对照。
+
+### 单机合成规模
+
+高内存 CPU 实例 8 逻辑核，约 51 GiB RAM，初始可用盘 226 GiB。固定种子逐批独立生成 512 维 uint8 点积向量，每点 8 个稀疏词项，4 分片，向量落盘，HNSW m=0。按 1000 个 scope 交错写入，每题筛入 0.1%。各规模精确计数后串行 64 次 gRPC 双路批查，每路最多 30 条。查询取原向量前 64 维替换为 128，稀疏路取原点前 6 个词项。两路每级首位均找回源点 64/64。该指标仅用于核查合成负载。累计耗时含前级测量，磁盘取 storage 目录 du -sk。
+
+| 点数 | 累计耗时 s | 盘 GiB | P50 / P95 / P99 ms |
+| --- | ---: | ---: | ---: |
+| 100 万 | 37.88 | 1.18 | 3.52 / 4.17 / 5.00 |
+| 1000 万 | 405.54 | 8.09 | 12.04 / 18.08 / 21.63 |
+| 1 亿 | 4456.05 | 78.35 | 44889.63 / 48908.13 / 49870.25 |
+
+亿级 64 次批查合计 46.64 分钟。Qdrant 进程累计 read_bytes 从第 7 次返回后的约 2.69 GB 增至结束时的 21.99 GB。工作集与每题可见点数同步增大，单次运行无法归因于某一因素。此配置的亿级延迟不适合在线服务。生产配置、真实亿级文本、TB 级容量、全链路与恢复仍为 UNVERIFIED。
+
+### 复跑和核验
+
+使用 Colab CLI 分别执行 `colab new -s rag22-public --gpu T4` 和 `colab new -s rag22-scale --high-mem`。每个新实例在 /content 解压 [Qdrant 1.15.5](https://github.com/qdrant/qdrant/releases/tag/v1.15.5) 的 x86_64 Linux musl 包，指定 QDRANT__SERVICE__HOST=127.0.0.1 和 QDRANT__TELEMETRY_DISABLED=true 启动 ./qdrant，使用默认 storage 目录。安装 qdrant-client==1.15.1，容量脚本另用 psutil 5.9.5。公开评测使用 PyTorch 2.14.1+cu130、transformers 5.24.1、pandas 2.2.3、PyArrow 和 huggingface_hub，数据及模型版本见脚本。
+
+通过 `colab exec -s rag22-public -f scripts/pr22/colab_public.py --timeout 0` 执行[检索评测](../../scripts/pr22/colab_public.py)，通过 `colab exec -s rag22-scale -f scripts/pr22/colab_qdrant.py --timeout 0` 执行[容量实验](../../scripts/pr22/colab_qdrant.py)。长任务可用 upload 上传后在内核用 subprocess.Popen 运行 python -u 并将输出写入文件。本次远端分步下载、编码和查询，整理后的脚本合并了下载与编码入口。用 `colab download -s 会话名 /content/文件名 本地文件名` 取回 en-ranks.json、zh-ranks.json 及各级 qd-点数.json。用 `uv run --offline python scripts/pr22/colab_public.py en-ranks.json zh-ranks.json` 离线复算。完成后按会话名执行 colab stop。
