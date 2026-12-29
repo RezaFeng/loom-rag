@@ -8,6 +8,7 @@ from app.models.access import KbAuditLog, KbCredential
 from app.models.catalog import KbCatalog, KbDirectory
 from app.models.document import (
     KbActivePointer,
+    KbBulkAdmission,
     KbDocBuild,
     KbDocTree,
     KbDocument,
@@ -36,6 +37,7 @@ __all__ = [
     "KbActivePointer",
     "KbAuditLog",
     "KbBinding",
+    "KbBulkAdmission",
     "KbCatalog",
     "KbConcept",
     "KbCredential",

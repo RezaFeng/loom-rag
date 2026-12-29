@@ -120,6 +120,7 @@ class DocumentCreateIn(BaseModel):
 class UploadCapabilitiesOut(BaseModel):
     """服务端实时下发的上传能力、限额与观察等待配置契约。"""
 
+    max_concurrent_uploads: int = Field(..., ge=1, description="多选上传并发上限")
     max_upload_bytes: int = Field(..., ge=1, description="单文件 multipart 上传上限字节数（含上界）")
     multipart_overhead_bytes: int = Field(..., ge=0, description="multipart 表单字段与边界额外预算字节数")
     max_request_body_bytes: int = Field(..., ge=1, description="multipart 请求体总字节上限")

@@ -123,15 +123,16 @@ async def get_or_create_qos_policy(
         return existing
 
     cfg = settings or get_config()
+    bulk_default = max(0, cfg.QOS_TOTAL_WEIGHT_CAPACITY - cfg.QOS_RESERVED_P0_WEIGHT - cfg.QOS_RESERVED_P1_WEIGHT)
     policy = KbQosPolicy(
         tenant_id=tenant_id,
         policy_scope=policy_scope,
-        day_bulk_quota=int(getattr(cfg, "QOS_DAY_BULK_QUOTA", 1)),
-        night_bulk_quota=int(getattr(cfg, "QOS_NIGHT_BULK_QUOTA", 4)),
+        day_bulk_quota=bulk_default,
+        night_bulk_quota=bulk_default,
         pause_bulk=False,
-        total_weight_capacity=int(getattr(cfg, "QOS_TOTAL_WEIGHT_CAPACITY", 8)),
-        reserved_p0_weight=int(getattr(cfg, "QOS_RESERVED_P0_WEIGHT", 3)),
-        reserved_p1_weight=int(getattr(cfg, "QOS_RESERVED_P1_WEIGHT", 2)),
+        total_weight_capacity=cfg.QOS_TOTAL_WEIGHT_CAPACITY,
+        reserved_p0_weight=cfg.QOS_RESERVED_P0_WEIGHT,
+        reserved_p1_weight=cfg.QOS_RESERVED_P1_WEIGHT,
         updated_by="system",
         revision=1,
         is_deleted=0,

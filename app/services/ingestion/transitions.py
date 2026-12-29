@@ -25,6 +25,7 @@ from app.core.enums import (
     DocumentLifecycleStatus,
     IngestRunStatus,
     OutboxEventType,
+    QoSPriority,
     TransitionConflictKind,
 )
 from app.core.transitions import (
@@ -101,6 +102,7 @@ class ClaimRunResult:
     run_epoch: int
     build_uid: str
     worker_owner: str
+    priority: QoSPriority
     lease_expires_at: str
 
 
@@ -160,6 +162,7 @@ async def accept_submission(
     generation: int = 1,
     plan_digest: str = "",
     byte_size: int = 0,
+    batch_uid: str | None = None,
     intent: str = "upload",
     client_doc_id: str | None = None,
     doc_uid: str | None = None,
@@ -212,6 +215,7 @@ async def accept_submission(
             generation=generation,
             plan_digest=plan_digest,
             byte_size=byte_size,
+            batch_uid=batch_uid,
             intent=intent,
             client_doc_id=client_doc_id,
             doc_uid=doc_uid,
@@ -248,6 +252,7 @@ async def _accept_submission_inner(
     generation: int,
     plan_digest: str,
     byte_size: int,
+    batch_uid: str | None,
     intent: str,
     client_doc_id: str | None,
     doc_uid: str | None,
@@ -379,6 +384,8 @@ async def _accept_submission_inner(
                 release_code=release_code,
                 build_uid=None,
                 plan_digest=plan_digest,
+                batch_uid=batch_uid,
+                priority=QoSPriority.P2_BULK.value if batch_uid is not None else QoSPriority.P1_FASTTRACK.value,
                 run_epoch=0,
                 run_status=IngestRunStatus.QUEUED.value,
                 current_stage="queued",
@@ -438,6 +445,8 @@ async def _accept_submission_inner(
                     "doc_version": reg.doc_version,
                     "generation": generation,
                     "release_code": release_code,
+                    "priority": run.priority,
+                    "batch_uid": run.batch_uid,
                     "trace_id": trace_id,
                 },
                 clock=clock,
@@ -551,6 +560,9 @@ async def claim_run(
     kb_id: str,
     run_uid: str,
     worker_owner: str,
+    expected_doc_uid: str | None = None,
+    expected_doc_version: int | None = None,
+    expected_generation: int | None = None,
     lease_ttl_seconds: int = 60,
     actor: str | None = None,
     trace_id: str | None = None,
@@ -585,6 +597,13 @@ async def claim_run(
             trace_id=trace_id,
         )
 
+    if (
+        (expected_doc_uid is not None and run.doc_uid != expected_doc_uid)
+        or (expected_doc_version is not None and run.doc_version != expected_doc_version)
+        or (expected_generation is not None and run.generation != expected_generation)
+    ):
+        return TransitionResult(applied=False, reason="run_target_mismatch", trace_id=trace_id)
+
     if run.run_status == IngestRunStatus.RUNNING.value:
         if run.worker_owner == worker_owner and run.lease_expires_at is not None and normalize_clock_time(run.lease_expires_at) > now and run.build_uid:
             return TransitionResult(
@@ -600,6 +619,7 @@ async def claim_run(
                     run_epoch=int(run.run_epoch),
                     build_uid=run.build_uid,
                     worker_owner=worker_owner,
+                    priority=QoSPriority(run.priority),
                     lease_expires_at=normalize_clock_time(run.lease_expires_at).isoformat(),
                 ),
             )
@@ -749,6 +769,7 @@ async def claim_run(
             run_epoch=next_epoch,
             build_uid=build.build_uid,
             worker_owner=worker_owner,
+            priority=QoSPriority(run.priority),
             lease_expires_at=lease_expires_at.isoformat(),
         ),
     )
@@ -1570,6 +1591,8 @@ async def enqueue_due_retry(
             "generation": int(run.generation),
             "release_code": run.release_code,
             "retry_after_epoch": int(run.run_epoch),
+            "priority": run.priority,
+            "batch_uid": run.batch_uid,
             "trace_id": trace_id,
         },
         clock=clock,
@@ -1961,6 +1984,8 @@ async def create_manual_retry_run(
         warnings_json=None,
         superseded_by_run_uid=None,
         parent_run_uid=parent_run.run_uid,
+        priority=parent_run.priority,
+        batch_uid=parent_run.batch_uid,
         checkpoint_json=retry_checkpoint,
         error_code=None,
         error_detail=None,
@@ -2002,6 +2027,8 @@ async def create_manual_retry_run(
             "action": "dispatch_manual_retry_run",
             "run_uid": new_run_uid,
             "parent_run_uid": parent_run.run_uid,
+            "priority": new_run.priority,
+            "batch_uid": new_run.batch_uid,
             "doc_uid": parent_run.doc_uid,
             "doc_version": int(parent_run.doc_version),
             "generation": int(parent_run.generation),

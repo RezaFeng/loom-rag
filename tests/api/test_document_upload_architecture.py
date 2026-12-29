@@ -19,6 +19,8 @@ from app.core.enums import DocumentIngestStatus, IngestRunStatus
 from app.db import session as db_session
 from app.integrations.storage import RustFSClient
 from app.models.document import KbDocBuild, KbDocument, KbIngestRun
+from app.models.outbox import KbOutboxEvent
+from app.models.raw_object import KbRawObject
 from app.services.document_service import reconcile_orphan_objects
 from app.tasks import celery_app as celery_module
 from app.tasks import ingest_tasks
@@ -398,3 +400,48 @@ def test_reconcile_orphan_objects_respects_references_and_grace_period(isolated_
             await storage.close()
 
     asyncio.run(_run())
+
+
+def test_pr18_upload_replay_precedes_bulk_admission_limit(isolated_db: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """PR18-AC01 exercises the multipart route and the authoritative run and Outbox rows."""
+    del isolated_db
+    monkeypatch.setattr(app.state.settings, "KB_BULK_MAX_PENDING_PER_TENANT", 1)
+    monkeypatch.setattr(app.state.settings, "KB_MAX_CONCURRENT_UPLOADS", 2)
+    batch = "32129f3a-5165-41db-b252-c80944a69c12"
+
+    async def verify() -> None:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+            headers={"X-KB-ID": "kb-pr18-upload"},
+        ) as client:
+            assert (await client.get("/v1/documents/upload-capabilities")).json()["data"]["max_concurrent_uploads"] == 2
+            files = {"file": ("bulk.md", b"# Bulk", "text/markdown")}
+            key = {"Idempotency-Key": "pr18-bulk-first"}
+            data = {"batch_uid": batch}
+            bulk = await client.post("/v1/documents/upload", files=files, data=data, headers=key)
+            assert bulk.status_code == 202, bulk.text
+            rejected_files = {"file": ("rejected.md", b"# Rejected", "text/markdown")}
+            rejected = await client.post("/v1/documents/upload", files=rejected_files, data=data)
+            assert rejected.status_code == 429, rejected.text
+            assert int(rejected.headers["Retry-After"]) >= 1
+            replay = await client.post("/v1/documents/upload", files=files, data=data, headers=key)
+            assert replay.status_code == 202
+            assert replay.json()["data"]["idempotent_hit"] is True
+            assert replay.json()["data"]["run_uid"] == bulk.json()["data"]["run_uid"]
+            assert (await client.post("/v1/documents/upload", files=files, headers=key)).status_code == 409
+            single = await client.post("/v1/documents/upload", files={"file": ("single.md", b"# Single", "text/markdown")})
+            assert single.status_code == 202, single.text
+        async with db_session.AsyncSessionLocal() as db:
+            runs = {run.run_uid: run for run in await db.scalars(select(KbIngestRun))}
+            events = {event.dispatch_run_uid: event for event in await db.scalars(select(KbOutboxEvent))}
+            bulk_uid = bulk.json()["data"]["run_uid"]
+            single_uid = single.json()["data"]["run_uid"]
+            assert set(runs) == set(events) == {bulk_uid, single_uid}
+            assert (runs[bulk_uid].priority, runs[bulk_uid].batch_uid) == ("p2_bulk", batch)
+            assert (runs[single_uid].priority, runs[single_uid].batch_uid) == ("p1_fasttrack", None)
+            assert (events[bulk_uid].payload_json["priority"], events[bulk_uid].payload_json["batch_uid"]) == ("p2_bulk", batch)
+            rejected_key = RustFSClient.build_raw_key(hashlib.sha256(b"# Rejected").hexdigest())
+            assert not await db.scalar(select(KbRawObject.content_key).where(KbRawObject.content_key == rejected_key))
+
+    asyncio.run(verify())

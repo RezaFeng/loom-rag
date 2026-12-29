@@ -16,9 +16,10 @@ from kombu import Queue
 from loguru import logger
 
 from app.core.config import get_config
+from app.core.enums import QoSPriority
 
-QUEUE_P1_FASTTRACK = "p1_fasttrack"
-QUEUE_P2_BULK = "p2_bulk"
+QUEUE_P1_FASTTRACK = QoSPriority.P1_FASTTRACK.value
+QUEUE_P2_BULK = QoSPriority.P2_BULK.value
 QUEUE_MAINTENANCE = "maintenance"
 EXPECTED_TASK_QUEUES: tuple[str, ...] = (
     QUEUE_P1_FASTTRACK,
@@ -28,14 +29,12 @@ EXPECTED_TASK_QUEUES: tuple[str, ...] = (
 
 TASK_INGEST_DOCUMENT = "loom_rag.ingest.run_document"
 TASK_QUEUE_PROBE = "loom_rag.runtime.queue_probe"
-BEAT_TASK_DISPATCH_OUTBOX_BATCH = "loom_rag.dispatch_outbox_batch"
 BEAT_TASK_RECONCILE_ORPHAN_OBJECTS = "loom_rag.reconcile_orphan_objects"
 
 EXPECTED_REGISTERED_TASKS: frozenset[str] = frozenset(
     {
         TASK_INGEST_DOCUMENT,
         TASK_QUEUE_PROBE,
-        BEAT_TASK_DISPATCH_OUTBOX_BATCH,
         BEAT_TASK_RECONCILE_ORPHAN_OBJECTS,
     },
 )
@@ -43,7 +42,6 @@ EXPECTED_REGISTERED_TASKS: frozenset[str] = frozenset(
 EXPECTED_TASK_ROUTES: dict[str, str] = {
     TASK_INGEST_DOCUMENT: QUEUE_P1_FASTTRACK,
     TASK_QUEUE_PROBE: QUEUE_MAINTENANCE,
-    BEAT_TASK_DISPATCH_OUTBOX_BATCH: QUEUE_MAINTENANCE,
     BEAT_TASK_RECONCILE_ORPHAN_OBJECTS: QUEUE_MAINTENANCE,
 }
 
@@ -62,7 +60,6 @@ EXPECTED_QUEUE_REQUIRED_TASKS: dict[str, frozenset[str]] = {
     ),
     QUEUE_MAINTENANCE: frozenset(
         {
-            BEAT_TASK_DISPATCH_OUTBOX_BATCH,
             BEAT_TASK_RECONCILE_ORPHAN_OBJECTS,
             TASK_QUEUE_PROBE,
         },
@@ -332,7 +329,6 @@ def on_worker_process_shutdown(**kwargs: Any) -> None:
 celery_app = create_celery_app()
 
 __all__ = [
-    "BEAT_TASK_DISPATCH_OUTBOX_BATCH",
     "BEAT_TASK_RECONCILE_ORPHAN_OBJECTS",
     "EXPECTED_QUEUE_REQUIRED_TASKS",
     "EXPECTED_REGISTERED_TASKS",

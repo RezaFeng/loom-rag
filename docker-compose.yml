@@ -53,6 +53,21 @@ x-app-common: &app-common
     OPENSEARCH_USERNAME: ${OPENSEARCH_USERNAME:-}
     OPENSEARCH_PASSWORD: ${OPENSEARCH_PASSWORD:-}
     OPENSEARCH_VERIFY_CERTS: "false"
+    KB_MAX_CONCURRENT_UPLOADS: ${KB_MAX_CONCURRENT_UPLOADS:-4}
+    KB_BULK_MAX_PENDING_PER_TENANT: ${KB_BULK_MAX_PENDING_PER_TENANT:-10000}
+    KB_BULK_ADMISSION_LEASE_SECONDS: ${KB_BULK_ADMISSION_LEASE_SECONDS:-300}
+    KB_BULK_ADMISSION_RETRY_SECONDS: ${KB_BULK_ADMISSION_RETRY_SECONDS:-5}
+    KB_DISPATCH_P1_IN_FLIGHT: ${KB_DISPATCH_P1_IN_FLIGHT:-32}
+    KB_DISPATCH_P2_IN_FLIGHT: ${KB_DISPATCH_P2_IN_FLIGHT:-64}
+    QOS_MODEL_POOL: ${QOS_MODEL_POOL:-default}
+    QOS_TOTAL_WEIGHT_CAPACITY: ${QOS_TOTAL_WEIGHT_CAPACITY:-32}
+    QOS_RESERVED_P0_WEIGHT: ${QOS_RESERVED_P0_WEIGHT:-8}
+    QOS_RESERVED_P1_WEIGHT: ${QOS_RESERVED_P1_WEIGHT:-8}
+    QOS_LEASE_TTL_SECONDS: ${QOS_LEASE_TTL_SECONDS:-60}
+    QOS_REDIS_RECOVERY_SECONDS: ${QOS_REDIS_RECOVERY_SECONDS:-120}
+    QOS_SHORT_WAIT_SECONDS: ${QOS_SHORT_WAIT_SECONDS:-0.25}
+    QOS_DAY_START_HOUR: ${QOS_DAY_START_HOUR:-8}
+    QOS_DAY_END_HOUR: ${QOS_DAY_END_HOUR:-20}
     MODEL_GATEWAY_BASE_URL: ${MODEL_GATEWAY_BASE_URL:-}
     MODEL_GATEWAY_API_KEY: ${MODEL_GATEWAY_API_KEY:-}
     MODEL_LLM_NAME: ${MODEL_LLM_NAME:-}
@@ -194,8 +209,9 @@ services:
 
   worker-p1:
     <<: *app-common
+    stop_grace_period: 120s
     restart: unless-stopped
-    command: ["celery", "-A", "app.tasks.celery_app:celery_app", "worker", "-Q", "p1_fasttrack", "-c", "2", "-l", "info", "-n", "worker-p1@%h"]
+    command: ["celery", "-A", "app.tasks.celery_app:celery_app", "worker", "-Q", "p1_fasttrack", "--autoscale=${CELERY_P1_AUTOSCALE:-2,1}", "-l", "info", "-n", "worker-p1@%h"]
     depends_on:
       init:
         condition: service_completed_successfully
@@ -210,8 +226,9 @@ services:
 
   worker-p2:
     <<: *app-common
+    stop_grace_period: 120s
     restart: unless-stopped
-    command: ["celery", "-A", "app.tasks.celery_app:celery_app", "worker", "-Q", "p2_bulk", "-c", "2", "-l", "info", "-n", "worker-p2@%h"]
+    command: ["celery", "-A", "app.tasks.celery_app:celery_app", "worker", "-Q", "p2_bulk", "--autoscale=${CELERY_P2_AUTOSCALE:-2,1}", "-l", "info", "-n", "worker-p2@%h"]
     depends_on:
       init:
         condition: service_completed_successfully

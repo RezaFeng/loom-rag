@@ -15,6 +15,7 @@ from loguru import logger
 from redis.exceptions import RedisError
 
 from app.core.config import BaseConfig, get_config
+from app.core.enums import QoSPriority
 from app.core.executor import run_in_sync_executor
 from app.core.telemetry import (
     bind_trace_context,
@@ -33,7 +34,6 @@ from app.integrations.storage import RustFSClient
 from app.integrations.vision_spi import VisionProviderRegistry
 from app.services.document_service import reconcile_orphan_objects
 from app.services.ingestion.dispatcher import (
-    INGEST_DISPATCH_SCHEMA_VERSION,
     IngestDispatchMessage,
     dispatch_pending_ingest_outbox,
     reconcile_ingest_runs,
@@ -46,11 +46,8 @@ from app.services.publication.delivery import (
 )
 from app.services.publication.transitions import activate_due_pending_effective_documents
 from app.tasks.celery_app import (
-    BEAT_TASK_DISPATCH_OUTBOX_BATCH,
     BEAT_TASK_RECONCILE_ORPHAN_OBJECTS,
     QUEUE_MAINTENANCE,
-    QUEUE_P1_FASTTRACK,
-    QUEUE_P2_BULK,
     TASK_INGEST_DOCUMENT,
     TASK_QUEUE_PROBE,
     celery_app,
@@ -95,7 +92,8 @@ async def execute_ingest_job(
     model_gateway: ModelGatewayClient | None = None,
     vision_registry: VisionProviderRegistry | None = None,
     qos_governor: QoSGovernor | None = None,
-    is_bulk: bool = False,
+    doc_version: int | None = None,
+    generation: int | None = None,
     stage_only: bool = False,
     settings: BaseConfig | None = None,
 ) -> dict[str, Any]:
@@ -124,70 +122,17 @@ async def execute_ingest_job(
         model_gateway=model_gateway,
         vision_registry=vision_registry,
         qos_governor=governor,
-        is_bulk=is_bulk,
+        expected_doc_version=doc_version,
+        expected_generation=generation,
         stage_only=stage_only,
         settings=cfg,
     )
 
 
-def _deserialize_ingest_message(
-    payload: Mapping[str, Any] | None,
-    tenant_id: str | None,
-    kb_id: str | None,
-    doc_uid: str | None,
-    run_uid: str | None,
-    doc_version: int,
-    generation: int,
-    queue_name: str,
-    is_bulk: bool,
-) -> IngestDispatchMessage:
-    """将 Celery 入参反序列化并严格校验为 ID-only IngestDispatchMessage。"""
-    if payload is not None:
-        return IngestDispatchMessage.from_payload(payload)
-    resolved_queue = QUEUE_P2_BULK if (is_bulk or queue_name == QUEUE_P2_BULK) else QUEUE_P1_FASTTRACK
-    return IngestDispatchMessage(
-        schema_version=INGEST_DISPATCH_SCHEMA_VERSION,
-        run_uid=str(run_uid or ""),
-        tenant_id=str(tenant_id or ""),
-        kb_id=str(kb_id or ""),
-        doc_uid=str(doc_uid or ""),
-        doc_version=int(doc_version),
-        generation=int(generation),
-        queue=resolved_queue,
-    )
-
-
-@celery_app.task(
-    bind=True,
-    name=TASK_INGEST_DOCUMENT,
-)
-def run_ingest_task(
-    self: CeleryTask,
-    tenant_id: str | None = None,
-    kb_id: str | None = None,
-    doc_uid: str | None = None,
-    run_uid: str | None = None,
-    *,
-    payload: Mapping[str, Any] | None = None,
-    doc_version: int = 1,
-    generation: int = 1,
-    is_bulk: bool = False,
-) -> dict[str, Any]:
-    """执行文档异步入库任务（仅反序列化受控 ID-only 消息并委派给 worker_runner）。"""
-    delivery_info = getattr(self.request, "delivery_info", None) or {}
-    queue_name = str(delivery_info.get("routing_key") or delivery_info.get("queue") or "")
-    message = _deserialize_ingest_message(
-        payload=payload,
-        tenant_id=tenant_id,
-        kb_id=kb_id,
-        doc_uid=doc_uid,
-        run_uid=run_uid,
-        doc_version=doc_version,
-        generation=generation,
-        queue_name=queue_name,
-        is_bulk=is_bulk,
-    )
-    effective_is_bulk = bool(is_bulk or message.queue == QUEUE_P2_BULK or queue_name == QUEUE_P2_BULK)
+@celery_app.task(bind=True, name=TASK_INGEST_DOCUMENT, ignore_result=True)
+def run_ingest_task(self: CeleryTask, *, payload: Mapping[str, Any]) -> None:
+    """Validate the broker message and delegate execution. PostgreSQL holds the result."""
+    message = IngestDispatchMessage.from_payload(payload)
     trace_id, request_id = _extract_task_trace_headers(self)
     tokens = bind_trace_context(trace_id=trace_id, request_id=request_id)
     try:
@@ -215,24 +160,18 @@ def run_ingest_task(
                 f"doc_uid={message.doc_uid}, run_uid={message.run_uid}, version={message.doc_version}, "
                 f"gen={message.generation}, queue={message.queue}, pid={os.getpid()}",
             )
-            result = _run_async(
+            _run_async(
                 execute_ingest_job(
                     message.tenant_id,
                     message.kb_id,
                     message.doc_uid,
                     message.run_uid,
-                    is_bulk=effective_is_bulk,
+                    doc_version=message.doc_version,
+                    generation=message.generation,
                 ),
             )
     finally:
         reset_trace_context(tokens)
-
-    if result.get("status") == "deferred_cooldown":
-        has_active_request = bool(getattr(self.request, "id", None))
-        if has_active_request and not celery_app.conf.task_always_eager:
-            countdown = int(result.get("retry_after_seconds") or 5)
-            raise self.retry(countdown=countdown)
-    return result
 
 
 @celery_app.task(
@@ -343,27 +282,34 @@ async def dispatch_ingest_outbox_async(
     lease_seconds: int = 15,
 ) -> dict[str, Any]:
     """委派至 ingestion.dispatcher 认领 DISPATCH_INGEST 发件箱并在事务外投递 ID-only 消息。"""
+    cfg = get_config()
+    governor = _resolve_worker_qos_governor(cfg)
+    deferred = await governor.bulk_deferral()
     return await dispatch_pending_ingest_outbox(
         db_session.AsyncSessionLocal,
         dispatch_fn=dispatch_ingest_message,
         batch_size=batch_size,
         lease_seconds=lease_seconds,
+        p1_in_flight=max(1, cfg.KB_DISPATCH_P1_IN_FLIGHT),
+        p2_in_flight=max(1, cfg.KB_DISPATCH_P2_IN_FLIGHT),
+        allow_bulk=deferred is None,
     )
 
 
-def _ingest_queues_idle() -> bool:
-    """使用 Celery 传输层读取真实队列深度，计入 Redis 优先级分片。"""
+def _idle_ingest_priorities() -> frozenset[QoSPriority]:
+    """Inspect each Redis queue, including the transport's priority shards."""
+    idle: set[QoSPriority] = set()
     with celery_app.connection_for_read() as connection:
-        for queue in (QUEUE_P1_FASTTRACK, QUEUE_P2_BULK):
+        for priority in (QoSPriority.P1_FASTTRACK, QoSPriority.P2_BULK):
             with connection.channel() as channel:
                 try:
-                    if channel.queue_declare(queue=queue, passive=True)[1] > 0:
-                        return False
+                    if channel.queue_declare(queue=priority.value, passive=True)[1] == 0:
+                        idle.add(priority)
                 except ChannelError as exc:
-                    # Redis 的空列表会消失，Kombu 对缺失队列返回字符串形式的 404。
                     if str(exc.reply_code) != "404":
                         raise
-    return True
+                    idle.add(priority)
+    return frozenset(idle)
 
 
 async def reconcile_stale_documents_async(
@@ -372,16 +318,16 @@ async def reconcile_stale_documents_async(
 ) -> dict[str, Any]:
     """委派至 ingestion.dispatcher 执行统一对账循环（过期租约回收、到期重试与滞留 QUEUED 补投）。"""
     try:
-        broker_idle = await run_in_sync_executor(_ingest_queues_idle)
+        idle_priorities = await run_in_sync_executor(_idle_ingest_priorities)
     except (ChannelError, OperationalError, RedisError, OSError, TimeoutError) as exc:
         logger.warning("无法确认入库队列深度，暂缓已投递任务的补投: {}", type(exc).__name__)
-        broker_idle = False
+        idle_priorities = frozenset()
 
     reconcile_summary = await reconcile_ingest_runs(
         db_session.AsyncSessionLocal,
         batch_size=batch_size,
         stale_queued_seconds=stale_timeout_seconds,
-        broker_idle=broker_idle,
+        idle_priorities=idle_priorities,
     )
     async with db_session.AsyncSessionLocal() as db:
         activation_summary = await activate_due_pending_effective_documents(db)
@@ -424,17 +370,6 @@ async def dispatch_outbox_batch_async(
         "acked": acked,
         "failed": len(events) - acked,
     }
-
-
-@celery_app.task(
-    name=BEAT_TASK_DISPATCH_OUTBOX_BATCH,
-)
-def dispatch_outbox_batch_task(
-    batch_size: int = 50,
-    lease_seconds: int = 30,
-) -> dict[str, Any]:
-    """批量认领并派发非入库派发类事务发件箱事件的 Celery 周期维护任务（不重复 pg-dispatcher）。"""
-    return _run_async(dispatch_outbox_batch_async(batch_size, lease_seconds))
 
 
 async def _reconcile_orphan_objects_job(

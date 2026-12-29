@@ -61,7 +61,7 @@ def register_exception_handlers(app: FastAPI, debug: bool) -> None:
         """处理业务自定义异常并返回统一结构。"""
         request_id = _get_request_id(request)
         trace_id = _get_trace_id(request)
-        return _build_error_response(
+        response = _build_error_response(
             code=exc.custom_code,
             message=str(exc.detail),
             http_status=exc.status_code,
@@ -69,6 +69,10 @@ def register_exception_handlers(app: FastAPI, debug: bool) -> None:
             request_id=request_id,
             trace_id=trace_id,
         )
+
+        if exc.retry_after_seconds is not None:
+            response.headers["Retry-After"] = str(exc.retry_after_seconds)
+        return response
 
     @app.exception_handler(StarletteHTTPException)
     async def http_exception_handler(request: Request, exc: StarletteHTTPException) -> JSONResponse:

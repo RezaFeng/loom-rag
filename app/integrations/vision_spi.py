@@ -12,10 +12,11 @@ import hashlib
 import inspect
 import io
 import json
-import random
 import re
 import time
 from collections.abc import Awaitable, Callable, Sequence
+from contextlib import nullcontext
+from copy import copy
 from enum import StrEnum
 from typing import Any, Literal, Protocol, runtime_checkable
 
@@ -29,7 +30,7 @@ from pydantic import BaseModel, Field, ValidationError
 from app.core.custom_exception import CustomException
 from app.core.enums import BBoxPrecision, CircuitCompartment, CircuitState, QoSPriority, VisionProviderKind
 from app.integrations.model_gateway import ModelGatewayClient, ModelGatewayError
-from app.integrations.qos import WEIGHT_TEXT_UNIT, WEIGHT_VLM_ELEMENT, WEIGHT_VLM_PAGE, LeaseToken, QoSGovernor
+from app.integrations.qos import WEIGHT_TEXT_UNIT, WEIGHT_VLM_ELEMENT, WEIGHT_VLM_PAGE, LeaseToken, QoSDeferred, QoSGovernor, QoSWeightError
 from app.integrations.storage import RustFSClient
 from app.utils.html_table import (
     fade_red_seal_for_ocr,
@@ -1297,6 +1298,7 @@ class VisionProviderRegistry:
         gateway: ModelGatewayClient | None = None,
         storage: RustFSClient | None = None,
         qos_governor: QoSGovernor | None = None,
+        default_qos_priority: QoSPriority = QoSPriority.P1_FASTTRACK,
     ) -> VisionProviderRegistry:
         """按独立算子配置（``VISION_PADDLEOCR_*`` / ``VISION_MINERU_*`` / ``VISION_QWEN_VLM_*``）注册视觉提供方，缺失配置不注册。"""
         explicit_names = {str(item).strip().lower() for item in (getattr(settings, "KB_VISION_PROVIDERS", []) or []) if str(item).strip()}
@@ -1393,7 +1395,14 @@ class VisionProviderRegistry:
             storage=storage,
             cache_bucket=getattr(settings, "RUSTFS_BUCKET_RAW", None),
             qos_governor=qos_governor,
+            default_qos_priority=default_qos_priority,
         )
+
+    def with_ingest_priority(self, priority: QoSPriority) -> VisionProviderRegistry:
+        """Bind an attempt priority without mutating the shared provider registry."""
+        registry = copy(self)
+        registry.default_qos_priority = priority
+        return registry
 
     async def aclose(self) -> None:
         """释放各视觉算子自建的异步 HTTP 客户端。"""
@@ -1473,40 +1482,6 @@ class VisionProviderRegistry:
             return WEIGHT_VLM_PAGE
         return WEIGHT_TEXT_UNIT
 
-    async def _acquire_qos_lease_with_backoff(
-        self,
-        *,
-        provider: VisionProvider,
-        priority: QoSPriority,
-        weight: int,
-        max_wait_seconds: float = 0.0,
-    ) -> tuple[LeaseToken | None, int]:
-        """按视觉提供方专属隔离舱获取 QoS 租约：单方熔断器 OPEN 时仅拒绝该提供方，不影响其他提供方。"""
-        governor = self.qos_governor
-        if governor is None:
-            return (None, 0)
-
-        compartment = provider_compartment(provider.kind)
-        started = time.perf_counter()
-        deadline = started + max(0.0, float(max_wait_seconds))
-        attempt = 0
-        while True:
-            if governor.circuit_breaker.get_state(compartment) == CircuitState.OPEN:
-                return (None, int((time.perf_counter() - started) * 1000))
-            lease_token = await governor.acquire(
-                compartment=compartment,
-                priority=priority,
-                weight=weight,
-            )
-            if lease_token is not None:
-                return (lease_token, int((time.perf_counter() - started) * 1000))
-            now = time.perf_counter()
-            if now >= deadline:
-                return (None, int((now - started) * 1000))
-            sleep_sec = min(0.15 * (1.6**attempt) + random.uniform(0.02, 0.08), max(0.02, deadline - now))  # noqa: S311
-            attempt += 1
-            await asyncio.sleep(sleep_sec)
-
     async def _invoke_provider(
         self,
         provider: VisionProvider,
@@ -1520,7 +1495,6 @@ class VisionProviderRegistry:
         max_tokens: int | None = None,
         fade_red_seal: bool = False,
         weight_override: int | None = None,
-        max_lease_wait_seconds: float = 0.0,
     ) -> VisionPageResult:
         """在提供方专属分舱熔断与 QoS 租约保护下调用单个视觉解析提供方。"""
         governor = self.qos_governor
@@ -1528,16 +1502,10 @@ class VisionProviderRegistry:
         lease_token: LeaseToken | None = None
         effective_weight = weight_override if weight_override is not None else self._provider_qos_weight(provider)
         if governor is not None:
-            lease_token, _ = await self._acquire_qos_lease_with_backoff(
-                provider=provider,
-                priority=priority,
-                weight=effective_weight,
-                max_wait_seconds=max_lease_wait_seconds,
-            )
-            if lease_token is None:
-                raise VisionProviderUnavailableError(
-                    f"视觉提供方 {provider.kind.value} 被分舱 QoS 治理拒绝或熔断: compartment={compartment.value}, priority={priority.value}",
-                )
+            governor = governor.for_compartment(compartment)
+            if governor.circuit_breaker.get_state(compartment) == CircuitState.OPEN:
+                raise VisionProviderUnavailableError(f"视觉提供方 {provider.kind.value} 熔断")
+            lease_token = await governor.acquire_for_request(compartment, priority, effective_weight)
 
         parse_kwargs: dict[str, Any] = {"page_no": page_no, "mime_type": mime_type}
         try:
@@ -1557,20 +1525,20 @@ class VisionProviderRegistry:
             pass
 
         started = time.perf_counter()
-        try:
-            result = await provider.parse_page(image_bytes, **parse_kwargs)
-            if governor is not None:
-                governor.record_success(compartment, rtt_seconds=max(0.0, time.perf_counter() - started))
-            return result
-        except Exception as exc:
-            if governor is not None:
-                raw_status = getattr(exc, "status_code", None)
-                status_code = int(raw_status) if isinstance(raw_status, int) else None
-                await governor.record_failure_async(compartment, status_code=status_code)
-            raise
-        finally:
-            if governor is not None and lease_token is not None:
-                await governor.release(lease_token)
+        async with governor.active_request(lease_token) if governor is not None and lease_token is not None else nullcontext():
+            try:
+                result = await provider.parse_page(image_bytes, **parse_kwargs)
+                if governor is not None:
+                    await governor.record_success_async(compartment, rtt_seconds=max(0.0, time.perf_counter() - started))
+                return result
+            except Exception as exc:
+                if governor is not None:
+                    raw_status = getattr(exc, "status_code", None)
+                    status_code = int(raw_status) if isinstance(raw_status, int) else None
+                    await governor.record_failure_async(compartment, status_code=status_code)
+                    if status_code in (429, 503):
+                        raise await governor.bulk_deferral() or QoSDeferred("upstream_throttle") from exc
+                raise
 
     async def parse_pdf_batch_with_fallback(
         self,
@@ -1608,6 +1576,8 @@ class VisionProviderRegistry:
         if isinstance(primary, PaddleOCRProvider):
             governor = self.qos_governor
             compartment = provider_compartment(primary.kind)
+            if governor is not None:
+                governor = governor.for_compartment(compartment)
             can_call_primary = governor is None or governor.circuit_breaker.get_state(compartment) != CircuitState.OPEN
             if can_call_primary:
                 cache_ver = self._provider_cache_model_ver(primary, model_ver)
@@ -1625,12 +1595,8 @@ class VisionProviderRegistry:
                 if pending_pages:
                     lease_token: LeaseToken | None = None
                     if governor is not None:
-                        lease_token, _ = await self._acquire_qos_lease_with_backoff(
-                            provider=primary,
-                            priority=effective_priority,
-                            weight=WEIGHT_TEXT_UNIT,
-                        )
-                    if governor is None or lease_token is not None:
+                        lease_token = await governor.acquire_for_request(compartment, effective_priority, WEIGHT_TEXT_UNIT)
+                    async with governor.active_request(lease_token) if governor is not None and lease_token is not None else nullcontext():
                         started = time.perf_counter()
                         try:
                             batch_results = await primary.parse_pdf_batch(
@@ -1640,11 +1606,13 @@ class VisionProviderRegistry:
                                 bypass_qos=governor is not None,
                             )
                             if governor is not None:
-                                governor.record_success(compartment, rtt_seconds=max(0.0, time.perf_counter() - started))
+                                await governor.record_success_async(compartment, rtt_seconds=max(0.0, time.perf_counter() - started))
                             for res in batch_results:
                                 results_by_page[res.page_no] = res
                                 if use_cache and self.cache is not None:
                                     await self.cache.put(primary.kind, pdf_bytes, res, page_no=res.page_no, model_ver=cache_ver)
+                        except (QoSDeferred, QoSWeightError):
+                            raise
                         except _RECOVERABLE_PROVIDER_ERRORS as exc:
                             if governor is not None:
                                 raw_status = getattr(exc, "status_code", None)
@@ -1652,6 +1620,8 @@ class VisionProviderRegistry:
                                     compartment,
                                     status_code=int(raw_status) if isinstance(raw_status, int) else None,
                                 )
+                                if raw_status in (429, 503):
+                                    raise await governor.bulk_deferral() or QoSDeferred("upstream_throttle") from exc
                             # 若无备用算子，直接上抛错误触发重试（杜绝静默吞掉页数不匹配等错误）
                             if len(chain) == 1:
                                 raise CustomException(
@@ -1660,9 +1630,6 @@ class VisionProviderRegistry:
                                     custom_code=50201,
                                 ) from exc
                             logger.warning(f"PaddleOCR 批解析失败，降级逐页回退链: pages={pending_pages}, err={exc}")
-                        finally:
-                            if governor is not None and lease_token is not None:
-                                await governor.release(lease_token)
 
         # 对尚未产出的页码逐页光栅化并走标准降级链
         missing_pages = [pno for pno in ordered_pages if pno not in results_by_page]
@@ -1696,7 +1663,6 @@ class VisionProviderRegistry:
         use_cache: bool = True,
         model_ver: str = "",
         priority: QoSPriority | str | None = None,
-        max_lease_wait_seconds: float = 6.0,
     ) -> VisionPageResult:
         """按元素级算力路由与跨页 SHA-256 缓存解析裁切后的内嵌图表/手写体/公式。"""
         if not self.is_available():
@@ -1744,8 +1710,9 @@ class VisionProviderRegistry:
                     prompt=prompt,
                     max_tokens=max_tokens,
                     weight_override=element_weight,
-                    max_lease_wait_seconds=max_lease_wait_seconds,
                 )
+            except (QoSDeferred, QoSWeightError):
+                raise
             except _RECOVERABLE_PROVIDER_ERRORS as exc:
                 had_failure = True
                 last_error = exc
@@ -1864,6 +1831,8 @@ class VisionProviderRegistry:
                     priority=effective_priority,
                     fade_red_seal=fade_red_seal and provider.kind == VisionProviderKind.PADDLEOCR,
                 )
+            except (QoSDeferred, QoSWeightError):
+                raise
             except _RECOVERABLE_PROVIDER_ERRORS as exc:
                 had_failure = True
                 last_error = exc

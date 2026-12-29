@@ -12,6 +12,7 @@ import json
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
+from uuid import UUID
 
 from loguru import logger
 from sqlalchemy import select
@@ -53,6 +54,7 @@ from app.services.documents.raw_objects import (
     register_raw_write,
 )
 from app.services.documents.transitions import delete_or_abolish_document
+from app.services.ingestion.admission import consume_bulk_admission_in_tx, reserve_bulk_admission
 from app.services.ingestion.transitions import (
     accept_submission,
     cancel_or_supersede_run,
@@ -222,6 +224,7 @@ def _build_submission_request_digest(
     effective_date: date | None,
     caller_tags: list[str] | None,
     force_reparse: bool,
+    batch_uid: UUID | None,
 ) -> str:
     """构造规范化入库提交请求摘要（用于 Idempotency-Key 同键异摘要 409/40930 冲突校验）。"""
     canonical = {
@@ -240,6 +243,8 @@ def _build_submission_request_digest(
         "caller_tags": sorted({str(tag).strip() for tag in (caller_tags or []) if str(tag).strip()}),
         "force_reparse": bool(force_reparse),
     }
+    if batch_uid is not None:
+        canonical["batch_uid"] = str(batch_uid)
     encoded = json.dumps(canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
@@ -358,6 +363,7 @@ async def submit_document(
     raw_file_path: Path | None = None,
     raw_byte_size: int | None = None,
     raw_sha256: str | None = None,
+    batch_uid: UUID | None = None,
     mime_type: str = "text/markdown",
     client_doc_id: str | None = None,
     mode: Literal["auto", "create", "replace"] = "auto",
@@ -475,6 +481,7 @@ async def submit_document(
         effective_date=effective_date,
         caller_tags=caller_tags,
         force_reparse=force_reparse,
+        batch_uid=batch_uid,
     )
 
     # 显式传入 Idempotency-Key 时在写 RustFS 之前先做快速幂等与冲突核验，避免无谓对象写入
@@ -706,69 +713,72 @@ async def submit_document(
     if db.in_transaction():
         await db.rollback()
 
-    write = await register_raw_write(db, RustFSClient.build_raw_key(doc_sha256), lease_seconds=cfg.KB_RAW_OBJECT_LEASE_GRACE_SECONDS)
-    raw_object_key = write.object_key
-    storage_settled = True
-    try:
-        if not await storage.exists(storage.bucket_raw, raw_object_key):
-            storage_settled = False
-            if raw_file_path is not None:
-                await storage.put_file(storage.bucket_raw, raw_object_key, raw_file_path, content_type=mime_type)
-            else:
-                if resolved_raw_bytes is None:
-                    raise RuntimeError("resolved_raw_bytes 不能为空")
-                await storage.put_object(storage.bucket_raw, raw_object_key, resolved_raw_bytes, content_type=mime_type)
-            storage_settled = True
-
-        if binding_release_code is None or binding_generation is None:
-            ensured_binding, _release = await ensure_default_binding(db, tenant_id, kb_id)
-            binding_release_code = str(ensured_binding.active_release_code)
-            binding_generation = int(ensured_binding.active_generation)
-
-        if db.in_transaction():
-            await db.rollback()
-        async with db.begin():
-            await commit_raw_reference_in_tx(db, write)
-            accept_res = await accept_submission(
-                db,
-                tenant_id=tenant_id,
-                kb_id=kb_id,
-                submission_key=effective_submission_key,
-                request_digest=request_digest,
-                title=title,
-                mime_type=mime_type,
-                raw_sha256=doc_sha256,
-                raw_object_key=raw_object_key,
-                release_code=binding_release_code,
-                generation=binding_generation,
-                byte_size=resolved_byte_size,
-                intent="reparse" if force_reparse else effective_mode,
-                client_doc_id=client_doc_id,
-                doc_uid=resolved_target_doc_uid,
-                expected_version=expected_version,
-                forbid_existing=(effective_mode == "create"),
-                require_existing=(effective_mode == "replace"),
-                directory_uid=directory_id,
-                effective_date=effective_date,
-                caller_tags=list(caller_tags or []),
-                checkpoint_json={
-                    "wait_timeout_ms": wait_timeout_ms,
-                    "vision_policy": vision_policy,
-                    "caller_tags": list(caller_tags or []),
-                    "directory_id": directory_id or "",
-                    "precheck_warnings": precheck_warnings,
-                },
-                actor=actor,
-                trace_id=trace_id,
-                auto_commit=False,
-            )
-    except BaseException:
-        await db.rollback()
+    async with reserve_bulk_admission(db, tenant_id=tenant_id, batch_uid=batch_uid, byte_size=resolved_byte_size, settings=cfg) as admission_uid:
+        write = await register_raw_write(db, RustFSClient.build_raw_key(doc_sha256), lease_seconds=cfg.KB_RAW_OBJECT_LEASE_GRACE_SECONDS)
+        raw_object_key = write.object_key
+        storage_settled = True
         try:
-            await abandon_raw_write(db, write, grace_seconds=cfg.KB_RAW_OBJECT_LEASE_GRACE_SECONDS, storage_settled=storage_settled)
-        except Exception:  # noqa: BLE001
-            logger.exception("原件回收意图登记失败，等待已登记写入到期: key={}", raw_object_key)
-        raise
+            if not await storage.exists(storage.bucket_raw, raw_object_key):
+                storage_settled = False
+                if raw_file_path is not None:
+                    await storage.put_file(storage.bucket_raw, raw_object_key, raw_file_path, content_type=mime_type)
+                else:
+                    if resolved_raw_bytes is None:
+                        raise RuntimeError("resolved_raw_bytes 不能为空")
+                    await storage.put_object(storage.bucket_raw, raw_object_key, resolved_raw_bytes, content_type=mime_type)
+                storage_settled = True
+
+            if binding_release_code is None or binding_generation is None:
+                ensured_binding, _release = await ensure_default_binding(db, tenant_id, kb_id)
+                binding_release_code = str(ensured_binding.active_release_code)
+                binding_generation = int(ensured_binding.active_generation)
+
+            if db.in_transaction():
+                await db.rollback()
+            async with db.begin():
+                await consume_bulk_admission_in_tx(db, admission_uid)
+                await commit_raw_reference_in_tx(db, write)
+                accept_res = await accept_submission(
+                    db,
+                    tenant_id=tenant_id,
+                    kb_id=kb_id,
+                    submission_key=effective_submission_key,
+                    request_digest=request_digest,
+                    title=title,
+                    mime_type=mime_type,
+                    raw_sha256=doc_sha256,
+                    raw_object_key=raw_object_key,
+                    release_code=binding_release_code,
+                    generation=binding_generation,
+                    byte_size=resolved_byte_size,
+                    batch_uid=str(batch_uid) if batch_uid else None,
+                    intent="reparse" if force_reparse else effective_mode,
+                    client_doc_id=client_doc_id,
+                    doc_uid=resolved_target_doc_uid,
+                    expected_version=expected_version,
+                    forbid_existing=(effective_mode == "create"),
+                    require_existing=(effective_mode == "replace"),
+                    directory_uid=directory_id,
+                    effective_date=effective_date,
+                    caller_tags=list(caller_tags or []),
+                    checkpoint_json={
+                        "wait_timeout_ms": wait_timeout_ms,
+                        "vision_policy": vision_policy,
+                        "caller_tags": list(caller_tags or []),
+                        "directory_id": directory_id or "",
+                        "precheck_warnings": precheck_warnings,
+                    },
+                    actor=actor,
+                    trace_id=trace_id,
+                    auto_commit=False,
+                )
+        except BaseException:
+            await db.rollback()
+            try:
+                await abandon_raw_write(db, write, grace_seconds=cfg.KB_RAW_OBJECT_LEASE_GRACE_SECONDS, storage_settled=storage_settled)
+            except Exception:  # noqa: BLE001
+                logger.exception("原件回收意图登记失败，等待已登记写入到期: key={}", raw_object_key)
+            raise
 
     accept_data = accept_res.data
     if accept_data is None:

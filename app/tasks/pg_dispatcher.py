@@ -129,8 +129,9 @@ async def _run_dispatcher_process(
             due_outbox = now >= next_outbox_at
             due_reconcile = now >= next_reconcile_at
             if due_outbox or due_reconcile:
+                more_ingest = False
                 try:
-                    await run_dispatcher_cycle(
+                    summary = await run_dispatcher_cycle(
                         run_ingest_dispatch=due_outbox,
                         run_outbox=due_outbox,
                         run_reconcile=due_reconcile,
@@ -138,14 +139,19 @@ async def _run_dispatcher_process(
                         lease_seconds=lease_seconds,
                         stale_timeout_seconds=stale_timeout_seconds,
                     )
+                    dispatch = summary["ingest_dispatch"]
+                    more_ingest = bool(dispatch and dispatch["saturated_batch"] and not dispatch["failed"])
                 except Exception:  # noqa: BLE001
                     logger.exception(f"PG 派发与对账周期执行异常，将在下个周期重试: pid={os.getpid()}")
                 finished_at = loop.time()
                 if due_outbox:
-                    next_outbox_at = finished_at + outbox_interval
+                    next_outbox_at = finished_at if more_ingest else finished_at + outbox_interval
                 if due_reconcile:
                     next_reconcile_at = finished_at + reconcile_interval
 
+            if due_outbox and more_ingest:
+                await asyncio.sleep(0)
+                continue
             sleep_seconds = max(0.1, min(next_outbox_at, next_reconcile_at) - loop.time())
             try:
                 await asyncio.wait_for(stop_event.wait(), timeout=sleep_seconds)

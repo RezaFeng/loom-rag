@@ -24,8 +24,8 @@ class KbQosPolicy(CustomBaseModel):
 
     tenant_id: Mapped[str] = mapped_column(String(64), nullable=False, comment="租户标识")
     policy_scope: Mapped[str] = mapped_column(String(64), nullable=False, default="default", comment="策略作用范围标识")
-    day_bulk_quota: Mapped[int] = mapped_column(Integer, nullable=False, default=1, comment="日间批量任务并发配额上限")
-    night_bulk_quota: Mapped[int] = mapped_column(Integer, nullable=False, default=4, comment="夜间批量任务并发配额上限")
+    day_bulk_quota: Mapped[int] = mapped_column(Integer, nullable=False, comment="日间批量任务并发配额上限")
+    night_bulk_quota: Mapped[int] = mapped_column(Integer, nullable=False, comment="夜间批量任务并发配额上限")
     pause_bulk: Mapped[bool] = mapped_column(
         Boolean,
         nullable=False,

@@ -17,6 +17,7 @@ from app.core.enums import (
     DocumentIngestStatus,
     DocumentLifecycleStatus,
     IngestRunStatus,
+    QoSPriority,
 )
 from app.models.base import CustomBaseModel, ShanghaiDateTime
 
@@ -136,6 +137,22 @@ class KbIngestSubmission(CustomBaseModel):
     run_uid: Mapped[str] = mapped_column(String(36), nullable=False, comment="关联入库任务唯一标识")
 
 
+class KbBulkAdmission(CustomBaseModel):
+    """租户新增批量原件写入的有期受理名额。"""
+
+    __table_name__ = "bulk_admissions"
+    __enable_audit_columns__ = False
+    __table_args__ = (
+        UniqueConstraint("admission_uid", name="uq_kb_bulk_admissions_uid"),
+        Index("idx_kb_bulk_admissions_tenant_expiry", "tenant_id", "expires_at"),
+    )
+
+    admission_uid: Mapped[str] = mapped_column(String(36), nullable=False)
+    tenant_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    byte_size: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(ShanghaiDateTime(), nullable=False)
+
+
 class KbIngestRun(CustomBaseModel):
     """单次文档入库执行记录、租约围栏与断点恢复模型。"""
 
@@ -144,6 +161,11 @@ class KbIngestRun(CustomBaseModel):
         UniqueConstraint("run_uid", name="uq_kb_ingest_runs_run_uid"),
         Index("idx_kb_ingest_runs_scope_doc_ver", "tenant_id", "kb_id", "doc_uid", "doc_version"),
         Index("idx_kb_ingest_runs_status", "run_status"),
+        Index("idx_kb_ingest_runs_priority_status_tenant", "priority", "run_status", "tenant_id"),
+        sa.CheckConstraint(
+            "(priority = 'p1_fasttrack' AND batch_uid IS NULL) OR (priority = 'p2_bulk' AND batch_uid IS NOT NULL)",
+            name="ck_kb_ingest_runs_priority_batch",
+        ),
         Index("idx_kb_ingest_runs_recover_lease", "run_status", "lease_expires_at", "id"),
         Index("idx_kb_ingest_runs_recover_retry", "run_status", "next_retry_at", "id"),
         Index("idx_kb_ingest_runs_recover_queued", "run_status", "update_time", "id"),
@@ -172,6 +194,14 @@ class KbIngestRun(CustomBaseModel):
     generation: Mapped[int] = mapped_column(Integer, nullable=False, default=1, comment="目标索引代际号")
     release_code: Mapped[str] = mapped_column(String(128), nullable=False, comment="本次执行绑定的发布编码")
     build_uid: Mapped[str | None] = mapped_column(String(36), nullable=True, comment="本次隔离写入构建标识（受理态可为空）")
+    priority: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default=QoSPriority.P1_FASTTRACK.value,
+        server_default=QoSPriority.P1_FASTTRACK.value,
+        comment="受理时固定的调度类别",
+    )
+    batch_uid: Mapped[str | None] = mapped_column(String(36), nullable=True, comment="多选上传批次标识")
     plan_digest: Mapped[str] = mapped_column(String(128), nullable=False, default="", comment="执行计划与编译定义摘要")
     run_epoch: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0, comment="本次执行围栏令牌")
     run_status: Mapped[str] = mapped_column(

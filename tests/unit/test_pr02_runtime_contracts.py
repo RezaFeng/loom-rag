@@ -43,7 +43,6 @@ from app.services import document_service
 from app.services.releases import ensure_default_binding
 from app.tasks import ingest_tasks
 from app.tasks.celery_app import (
-    BEAT_TASK_DISPATCH_OUTBOX_BATCH,
     BEAT_TASK_RECONCILE_ORPHAN_OBJECTS,
     EXPECTED_QUEUE_REQUIRED_TASKS,
     EXPECTED_REGISTERED_TASKS,
@@ -121,7 +120,7 @@ class _FailingEngineProxy:
 
 
 def test_pr02_ac02_celery_topology_queues_routes_and_zero_deprecation() -> None:
-    """PR02-AC02: 验证三队列声明、4 项任务注册、显式路由/Beat 指向、零弃用告警及拓扑校验错误定位。"""
+    """PR02-AC02: 验证三队列声明、3 项任务注册、显式路由/Beat 指向、零弃用告警及拓扑校验错误定位。"""
     assert QUEUE_P1_FASTTRACK == "p1_fasttrack"
     assert QUEUE_P2_BULK == "p2_bulk"
     assert QUEUE_MAINTENANCE == "maintenance"
@@ -135,7 +134,6 @@ def test_pr02_ac02_celery_topology_queues_routes_and_zero_deprecation() -> None:
         {
             TASK_INGEST_DOCUMENT,
             TASK_QUEUE_PROBE,
-            BEAT_TASK_DISPATCH_OUTBOX_BATCH,
             BEAT_TASK_RECONCILE_ORPHAN_OBJECTS,
         },
     )

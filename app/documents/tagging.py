@@ -17,6 +17,7 @@ import xxhash
 from loguru import logger
 
 from app.core.enums import ContentLayer, QoSPriority
+from app.integrations.qos import QoSDeferred, QoSWeightError
 from app.pipelines.contracts import DOMNode, UnifiedDOM
 
 FIVE_TAG_DIMENSIONS: tuple[str, ...] = (
@@ -658,6 +659,7 @@ async def tag_document_with_llm_skeleton(
     sections: Sequence[H1SectionInput | DOMNode | tuple[str, str] | Mapping[str, Any]] | None = None,
     std_series_key: str | None = None,
     model_gateway: ChatCompletionsGateway | None = None,
+    priority: QoSPriority = QoSPriority.P2_BULK,
     model_name: str = "llm-tagging-default",
     max_tokens: int = MAX_SKELETON_PROMPT_TOKENS,
     cache: SkeletonTagCache | None = None,
@@ -736,7 +738,7 @@ async def tag_document_with_llm_skeleton(
                     },
                 ],
             },
-            priority=QoSPriority.P2_BULK,
+            priority=priority,
             timeout_seconds=timeout_seconds,
         )
         raw_content = _extract_llm_content(response)
@@ -752,6 +754,8 @@ async def tag_document_with_llm_skeleton(
             degraded=False,
             fallback_reason=None,
         )
+    except (QoSDeferred, QoSWeightError):
+        raise
     except Exception as exc:  # noqa: BLE001
         logger.warning(f"LLM 骨架打标失败，回退五维规则打标: {type(exc).__name__}: {exc}")
         return DocumentTaggingResult(

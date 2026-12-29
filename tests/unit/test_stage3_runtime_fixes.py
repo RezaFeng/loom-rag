@@ -32,6 +32,7 @@ from app.db import session as db_session
 from app.integrations.model_gateway import ModelGatewayHTTPError
 from app.integrations.qos import (
     CompartmentCircuitBreaker,
+    QoSDeferred,
     QoSGovernor,
     WeightedLeaseSemaphore,
     WindowedMinRttAimd,
@@ -126,40 +127,40 @@ def test_vision_registry_qos_acquire_success_failure_release_and_lifespan_wiring
             providers=[PaddleOCRProvider(transport=_throttle_transport)],
             qos_governor=governor,
         )
-        with pytest.raises(CustomException) as exc_info:
+        with pytest.raises(QoSDeferred, match="pool_cooldown"):
             await failing_registry.recognize_page(
                 b"\x89PNG\r\n\x1a\nQOS_FAIL_PAGE",
                 page_no=1,
                 priority=QoSPriority.P2_BULK,
                 use_cache=False,
             )
-        assert exc_info.value.custom_code == 50201
         assert throttle_calls == 1
         assert governor.semaphore.snapshot()["active_leases"] == 0
         assert governor.aimd.is_in_cooldown() is True
 
         # 冷却期内后续 P2_BULK 请求直接被 QoS 拒绝，不再触发底层调用
-        with pytest.raises(CustomException) as cooled_exc:
+        with pytest.raises(QoSDeferred, match="pool_cooldown"):
             await failing_registry.recognize_page(
                 b"\x89PNG\r\n\x1a\nQOS_FAIL_PAGE_2",
                 page_no=1,
                 priority=QoSPriority.P2_BULK,
                 use_cache=False,
             )
-        assert cooled_exc.value.custom_code == 50201
         assert throttle_calls == 1
 
-        # 2. P1_FASTTRACK 不受 P2 冷却阻塞；再失败一次后达到熔断阈值（2），打开 VISION 熔断器
-        with pytest.raises(CustomException) as p1_fail_exc:
+        # 2. P1_FASTTRACK 不受批量冷却阻塞，服务限流单独计入 AIMD
+        with pytest.raises(QoSDeferred, match="pool_cooldown"):
             await failing_registry.recognize_page(
                 b"\x89PNG\r\n\x1a\nQOS_FAIL_P1",
                 page_no=1,
                 priority=QoSPriority.P1_FASTTRACK,
                 use_cache=False,
             )
-        assert p1_fail_exc.value.custom_code == 50201
         assert throttle_calls == 2
         assert governor.semaphore.snapshot()["active_leases"] == 0
+        assert governor.circuit_breaker.get_state(CircuitCompartment.VISION_PADDLEOCR) == CircuitState.CLOSED
+        for _ in range(2):
+            await governor.record_failure_async(CircuitCompartment.VISION_PADDLEOCR)
         assert governor.circuit_breaker.get_state(CircuitCompartment.VISION_PADDLEOCR) == CircuitState.OPEN
 
         # 熔断打开后即使提供方恢复正常，QoS 也应直接拒绝（不再调用底层传输）
@@ -341,9 +342,7 @@ def test_ingest_tasks_worker_loop_beat_names_reconcile_redispatch_crash_and_p2_c
     # 1. DOMAIN-006：Beat 仅调度周期维护任务，不重复 pg-dispatcher；任务名仍与注册表完全一致
     beat_tasks = {entry["task"] for entry in celery_module.celery_app.conf.beat_schedule.values()}
     assert celery_module.BEAT_TASK_RECONCILE_ORPHAN_OBJECTS in beat_tasks
-    assert celery_module.BEAT_TASK_DISPATCH_OUTBOX_BATCH not in beat_tasks
-    assert ingest_tasks.dispatch_outbox_batch_task.name == celery_module.BEAT_TASK_DISPATCH_OUTBOX_BATCH
-    assert celery_module.BEAT_TASK_DISPATCH_OUTBOX_BATCH in celery_module.celery_app.tasks
+    assert "loom_rag.dispatch_outbox_batch" not in celery_module.celery_app.tasks
 
     # 2. _run_async 必须经由 run_in_worker_loop 执行，而非每次 asyncio.run
     worker_loop_calls: list[str] = []
@@ -497,21 +496,7 @@ def test_ingest_tasks_worker_loop_beat_names_reconcile_redispatch_crash_and_p2_c
         assert len(dispatched_calls) == 1
         assert dispatched_calls[0]["doc_uid"] == doc_requeue_uid
         assert dispatched_calls[0]["run_uid"] == run_requeue_uid
-        assert dispatched_calls[0]["queue"] == celery_module.QUEUE_P2_BULK
-
-        # 4. p2_bulk 在 QoSGovernor 冷却期必须干净延后而不认领执行
-        cooled_governor = _build_test_governor()
-        cooled_governor.aimd.record_throttle(status_code=429)
-        deferred = await ingest_tasks.execute_ingest_job(
-            "tenant-t3",
-            "kb-t3",
-            doc_requeue_uid,
-            run_requeue_uid,
-            qos_governor=cooled_governor,
-            is_bulk=True,
-        )
-        assert deferred["status"] == "deferred_cooldown"
-        assert deferred["retry_after_seconds"] >= 1
+        assert dispatched_calls[0]["queue"] == celery_module.QUEUE_P1_FASTTRACK
 
         # 5. 未捕获异常崩溃必须通过 reclaim_expired_attempt 递增 crash_count 并转入 RETRY_WAIT
         crash_doc_uid = generate_uuid7()

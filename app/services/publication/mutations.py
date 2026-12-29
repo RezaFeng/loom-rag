@@ -8,16 +8,19 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, cast
 
-from sqlalchemy import case, delete, func, or_, select, update
+from sqlalchemy import delete, func, or_, select, text, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from app.core.domain_contracts import STATE_MACHINES, UNRELEASED_BUILD_STATES
 from app.core.enums import (
     BuildStatus,
+    IngestRunStatus,
     OutboxEventType,
     OutboxTargetStatus,
+    QoSPriority,
     TransitionConflictKind,
 )
 from app.core.transitions import (
@@ -30,7 +33,9 @@ from app.models.document import (
     KbActivePointer,
     KbDocBuild,
     KbDocTree,
+    KbIngestRun,
 )
+from app.models.operations import KbQosPolicy
 from app.models.outbox import KbOutboxEvent
 from app.models.taxonomy import KbTableMeta
 from app.utils.uuid_tools import deterministic_uuid5, generate_uuid7
@@ -585,81 +590,131 @@ class ClaimedDispatchEvent:
     doc_uid: str
     doc_version: int
     dedup_key: str
-    payload_json: dict[str, Any]
+    run_uid: str
+    generation: int
+    priority: QoSPriority
     retry_count: int
 
 
 async def claim_pending_dispatch_ingest_outbox_batch(
     db: AsyncSession,
     *,
+    priority: QoSPriority,
+    max_in_flight: int,
     batch_size: int = 50,
     lease_seconds: int = 15,
     max_retries: int = 5,
     clock: Clock = default_clock,
 ) -> list[ClaimedDispatchEvent]:
-    """按短租约批量认领待投递或租约过期的 DISPATCH_INGEST 发件箱事件并返回轻量 DTO。"""
-    if batch_size < 1:
-        raise ValueError("batch_size 必须大于等于 1")
-    if lease_seconds < 1:
-        raise ValueError("lease_seconds 必须大于等于 1")
-    if max_retries < 1:
-        raise ValueError("max_retries 必须大于等于 1")
+    """Reserve bounded broker slots and claim events fairly across tenants in one transaction."""
+    if min(batch_size, max_in_flight, lease_seconds, max_retries) < 1:
+        raise ValueError("派发上限和租约必须大于等于 1")
+
+    is_pg = await _is_postgresql(db)
+    if is_pg:
+        # Outstanding deliveries and short claims share one budget across dispatcher processes.
+        await db.execute(text("SELECT pg_advisory_xact_lock(1802, hashtext(:priority))"), {"priority": priority.value})
 
     now = normalize_clock_time(clock())
-    now_ts = int(now.timestamp())
-    lease_deadline = now + timedelta(seconds=lease_seconds)
-
-    stmt = (
-        select(KbOutboxEvent)
-        .where(
-            KbOutboxEvent.event_type == OutboxEventType.DISPATCH_INGEST.value,
-            KbOutboxEvent.done_mask.bitwise_and(KbOutboxEvent.target_mask) != KbOutboxEvent.target_mask,
-            KbOutboxEvent.target_status.in_(
-                (
-                    OutboxTargetStatus.PENDING.value,
-                    OutboxTargetStatus.RETRY_WAIT.value,
-                    OutboxTargetStatus.IN_FLIGHT.value,
+    queued = (
+        KbIngestRun.priority == priority.value,
+        KbIngestRun.run_status == IngestRunStatus.QUEUED.value,
+    )
+    newer = aliased(KbOutboxEvent)
+    latest = ~select(newer.id).where(newer.dispatch_run_uid == KbOutboxEvent.dispatch_run_uid, newer.id > KbOutboxEvent.id).exists()
+    occupied = (
+        await db.scalar(
+            select(func.count())
+            .select_from(KbOutboxEvent)
+            .join(KbIngestRun, KbIngestRun.run_uid == KbOutboxEvent.dispatch_run_uid)
+            .where(
+                *queued,
+                latest,
+                or_(
+                    KbOutboxEvent.target_status == OutboxTargetStatus.DELIVERED.value,
+                    (KbOutboxEvent.target_status == OutboxTargetStatus.IN_FLIGHT.value) & (KbOutboxEvent.locked_until > now),
                 ),
             ),
-            KbOutboxEvent.retry_count < max_retries,
-            or_(
-                KbOutboxEvent.locked_until.is_(None),
-                KbOutboxEvent.locked_until <= now,
-            ),
-            or_(
-                KbOutboxEvent.next_retry_at.is_(None),
-                KbOutboxEvent.next_retry_at <= now,
-            ),
         )
-        .order_by(case((KbOutboxEvent.payload_json["action"].as_string() == "redrive_ingest_run", 1), else_=0), KbOutboxEvent.id)
-        .limit(batch_size)
+        or 0
     )
-    if await _is_postgresql(db):
-        stmt = stmt.with_for_update(skip_locked=True)
+    limit = min(batch_size, max_in_flight - occupied)
+    if limit <= 0:
+        await db.commit()
+        return []
 
-    rows = list((await db.execute(stmt)).scalars().all())
+    recent = (
+        select(KbOutboxEvent.tenant_id, func.max(KbOutboxEvent.update_time).label("last_dispatch"))
+        .join(KbIngestRun, KbIngestRun.run_uid == KbOutboxEvent.dispatch_run_uid)
+        .where(
+            KbIngestRun.priority == priority.value,
+            KbOutboxEvent.update_time >= now - timedelta(minutes=5),
+            KbOutboxEvent.target_status.in_((OutboxTargetStatus.IN_FLIGHT.value, OutboxTargetStatus.DELIVERED.value)),
+        )
+        .group_by(KbOutboxEvent.tenant_id)
+        .subquery()
+    )
+    candidates = (
+        select(
+            KbOutboxEvent.id,
+            KbIngestRun.generation,
+            func.row_number().over(partition_by=KbOutboxEvent.tenant_id, order_by=KbOutboxEvent.id).label("tenant_rank"),
+            recent.c.last_dispatch,
+        )
+        .join(KbIngestRun, KbIngestRun.run_uid == KbOutboxEvent.dispatch_run_uid)
+        .outerjoin(recent, KbOutboxEvent.tenant_id == recent.c.tenant_id)
+        .where(
+            *queued,
+            latest,
+            KbOutboxEvent.target_status.in_((OutboxTargetStatus.PENDING.value, OutboxTargetStatus.RETRY_WAIT.value, OutboxTargetStatus.IN_FLIGHT.value)),
+            KbOutboxEvent.retry_count < max_retries,
+            or_(KbOutboxEvent.locked_until.is_(None), KbOutboxEvent.locked_until <= now),
+            or_(KbOutboxEvent.next_retry_at.is_(None), KbOutboxEvent.next_retry_at <= now),
+        )
+    )
+    if priority == QoSPriority.P2_BULK:
+        candidates = candidates.where(
+            ~select(KbQosPolicy.id)
+            .where(
+                KbQosPolicy.tenant_id == KbIngestRun.tenant_id,
+                KbQosPolicy.policy_scope == "default",
+                KbQosPolicy.pause_bulk.is_(True),
+            )
+            .exists()
+        )
+    ranked = candidates.subquery()
+    stmt = (
+        select(KbOutboxEvent, ranked.c.generation)
+        .join(ranked, ranked.c.id == KbOutboxEvent.id)
+        .order_by(ranked.c.tenant_rank, ranked.c.last_dispatch.asc().nulls_first(), KbOutboxEvent.id)
+        .limit(limit)
+    )
+    if is_pg:
+        stmt = stmt.with_for_update(of=KbOutboxEvent, skip_locked=True)
+
     claimed: list[ClaimedDispatchEvent] = []
-    for row in rows:
+    for row, generation in (await db.execute(stmt)).all():
         row.target_status = OutboxTargetStatus.IN_FLIGHT.value
-        row.locked_until = lease_deadline
+        row.locked_until = now + timedelta(seconds=lease_seconds)
         token = generate_uuid7()
         row.dispatch_token = token
         row.update_time = now
-        row.update_timestamp = now_ts
+        row.update_timestamp = int(now.timestamp())
         claimed.append(
             ClaimedDispatchEvent(
-                event_id=int(row.id),
+                event_id=row.id,
                 dispatch_token=token,
-                tenant_id=str(row.tenant_id),
-                kb_id=str(row.kb_id),
-                doc_uid=str(row.doc_uid),
-                doc_version=int(row.doc_version),
-                dedup_key=str(row.dedup_key),
-                payload_json=dict(row.payload_json or {}),
-                retry_count=int(row.retry_count or 0),
-            ),
+                tenant_id=row.tenant_id,
+                kb_id=row.kb_id,
+                doc_uid=row.doc_uid,
+                doc_version=row.doc_version,
+                dedup_key=row.dedup_key,
+                run_uid=row.dispatch_run_uid,
+                generation=generation,
+                priority=priority,
+                retry_count=row.retry_count,
+            )
         )
-
     await db.commit()
     return claimed
 

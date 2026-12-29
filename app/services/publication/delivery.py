@@ -29,7 +29,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import BaseConfig, get_config
 from app.core.custom_exception import CustomException
-from app.core.enums import Environment, OutboxEventType, OutboxTargetStatus
+from app.core.enums import Environment, OutboxEventType, OutboxTargetStatus, QoSPriority
 from app.core.transitions import Clock, default_clock, normalize_clock_time
 from app.integrations.model_gateway import ModelGatewayClient
 from app.integrations.opensearch import (
@@ -858,6 +858,7 @@ async def dispatch_single_outbox_event(
                         chunks_to_send,
                         model_gateway=active_model_gateway,
                         embedding_model=embedding_model,
+                        priority=QoSPriority.P2_BULK,
                         dimensions=embedding_dim,
                     )
                 except Exception as exc:  # noqa: BLE001

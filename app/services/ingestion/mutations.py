@@ -171,6 +171,8 @@ async def reschedule_stale_generation_runs_in_tx(
             run_status=IngestRunStatus.QUEUED.value,
             current_stage="queued",
             parent_run_uid=stale.run_uid,
+            priority=stale.priority,
+            batch_uid=stale.batch_uid,
             revision=1,
             create_time=now,
             update_time=now,

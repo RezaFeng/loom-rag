@@ -16,6 +16,7 @@ class CustomException(Exception):
         detail: str = "出现异常",
         custom_code: int | None = None,
         data: Any = None,
+        retry_after_seconds: int | None = None,
     ) -> None:
         """保存 HTTP 状态码、业务错误码及可选附加数据。"""
         super().__init__(detail)
@@ -23,3 +24,4 @@ class CustomException(Exception):
         self.detail = detail
         self.custom_code = status_code if custom_code is None else custom_code
         self.data = data
+        self.retry_after_seconds = retry_after_seconds

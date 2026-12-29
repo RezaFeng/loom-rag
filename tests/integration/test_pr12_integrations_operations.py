@@ -155,8 +155,6 @@ def _build_settings(db_name: str) -> BaseConfig:
         QOS_TOTAL_WEIGHT_CAPACITY=8,
         QOS_RESERVED_P0_WEIGHT=4,
         QOS_RESERVED_P1_WEIGHT=2,
-        QOS_DAY_BULK_QUOTA=2,
-        QOS_NIGHT_BULK_QUOTA=4,
     )
 
 

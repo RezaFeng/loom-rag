@@ -8,6 +8,7 @@ import json
 from datetime import date
 from typing import Annotated, Literal
 from urllib.parse import quote
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, File, Form, Header, Path, Query, Request, UploadFile
 from fastapi.responses import JSONResponse, Response
@@ -133,6 +134,7 @@ async def read_upload_capabilities(
     return api_response(
         data={
             "max_upload_bytes": max_upload,
+            "max_concurrent_uploads": max(1, settings.KB_MAX_CONCURRENT_UPLOADS),
             "multipart_overhead_bytes": overhead,
             "max_request_body_bytes": max_upload + overhead,
             "max_inline_json_bytes": int(settings.KB_MAX_INLINE_JSON_BYTES),
@@ -208,6 +210,7 @@ async def upload_document_multipart(
     scope: Annotated[TenantScope, Depends(require_write_scope)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
     file: Annotated[UploadFile, File(description="上传的原始文档文件")],
+    batch_uid: Annotated[UUID | None, Form(description="多选上传批次标识")] = None,
     title: Annotated[str | None, Form(description="可选自定义文档标题，默认取上传文件名")] = None,
     mime_type: Annotated[str | None, Form(description="可选文档 MIME 类型，默认取表单文件类型")] = None,
     effective_date: Annotated[date | None, Form(description="可选文档生效日期（YYYY-MM-DD）")] = None,
@@ -276,6 +279,7 @@ async def upload_document_multipart(
                 kb_id=scope.kb_id,
                 title=resolved_title,
                 raw_file_path=streamed.path,
+                batch_uid=batch_uid,
                 raw_byte_size=streamed.byte_size,
                 raw_sha256=streamed.sha256,
                 mime_type=resolved_mime,

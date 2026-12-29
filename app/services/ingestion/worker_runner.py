@@ -11,7 +11,6 @@ import contextlib
 import hashlib
 import inspect
 import json
-import math
 import os
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass, field, replace
@@ -41,7 +40,7 @@ from app.documents.window_runner import (
 )
 from app.integrations.model_gateway import ModelGatewayClient
 from app.integrations.opensearch import DEFAULT_DENSE_VECTOR_DIM, OpenSearchGateway
-from app.integrations.qos import QoSGovernor
+from app.integrations.qos import QoSDeferred, QoSGovernor, QoSWeightError
 from app.integrations.storage import RustFSClient
 from app.integrations.vision_spi import VisionProviderRegistry
 from app.models.document import KbDocument, KbDocVersion, KbIngestRun
@@ -508,7 +507,8 @@ async def run_ingest_worker_job(
     window_budget: WindowBudgetConfig | None = None,
     settings: BaseConfig | None = None,
     min_table_rows: int = DEFAULT_MIN_STRUCTURED_TABLE_ROWS,
-    is_bulk: bool = False,
+    expected_doc_version: int | None = None,
+    expected_generation: int | None = None,
     stage_only: bool = False,
     keep_checkpoints: bool = False,
     is_cancelled_callback: Callable[[], Awaitable[bool] | bool] | None = None,
@@ -520,23 +520,6 @@ async def run_ingest_worker_job(
     cfg = settings or get_config()
     effective_budget = _clamp_window_budget(window_budget)
 
-    if is_bulk and qos_governor is not None:
-        in_cooldown = await qos_governor.aimd.is_in_cooldown_async()
-        if in_cooldown or qos_governor.aimd.effective_bulk_limit() <= 0:
-            aimd_snap = qos_governor.aimd.snapshot()
-            remaining = float(aimd_snap.get("cooldown_remaining_seconds") or 0.0)
-            retry_after = max(1, math.ceil(remaining if remaining > 0 else qos_governor.aimd.throttle_lock_seconds))
-            logger.warning(
-                f"QoS 反压冷却期生效，延后执行 p2_bulk 入库任务: tenant_id={tenant_id}, kb_id={kb_id}, "
-                f"doc_uid={doc_uid}, run_uid={run_uid}, retry_after={retry_after}s",
-            )
-            return {
-                "status": "deferred_cooldown",
-                "doc_uid": doc_uid,
-                "run_uid": run_uid,
-                "retry_after_seconds": retry_after,
-            }
-
     # 1. 短事务原子认领执行权（重复消息或已被他节点认领则安全退出为 no-op）。
     async with session_factory() as claim_db:
         claim_res = await claim_run(
@@ -545,6 +528,9 @@ async def run_ingest_worker_job(
             kb_id=kb_id,
             run_uid=run_uid,
             worker_owner=resolved_worker_id,
+            expected_doc_uid=doc_uid,
+            expected_doc_version=expected_doc_version,
+            expected_generation=expected_generation,
             lease_ttl_seconds=lease_ttl_seconds,
             actor=resolved_worker_id,
             clock=clock,
@@ -563,6 +549,7 @@ async def run_ingest_worker_job(
             "run_uid": run_uid,
         }
 
+    priority = claim_res.data.priority
     epoch = int(claim_res.data.run_epoch)
     build_uid = str(claim_res.data.build_uid)
     doc_version = int(claim_res.data.doc_version)
@@ -575,13 +562,14 @@ async def run_ingest_worker_job(
         owned_gateway = ModelGatewayClient.from_settings(cfg, qos_governor=qos_governor)
     effective_gateway = model_gateway or owned_gateway
     if vision_registry is not None:
-        active_vision = vision_registry
+        active_vision = vision_registry.with_ingest_priority(priority)
     else:
         active_vision = VisionProviderRegistry.from_settings(
             cfg,
             gateway=effective_gateway,
             storage=storage,
             qos_governor=qos_governor,
+            default_qos_priority=priority,
         )
 
     progress_state = _ProgressState(stage="loading_source", progress_pct=15)
@@ -685,6 +673,8 @@ async def run_ingest_worker_job(
     heartbeat_task = asyncio.create_task(_heartbeat_loop())
 
     try:
+        if qos_governor is not None and priority.value == "p2_bulk" and (deferred := await qos_governor.bulk_deferral()) is not None:
+            raise deferred
         # 2. 读取文档元信息与不可变方案定义（短只读事务）。
         async with session_factory() as read_db:
             session: AsyncSession = read_db
@@ -853,6 +843,7 @@ async def run_ingest_worker_job(
                 )
 
         exec_context: dict[str, Any] = {
+            "is_bulk": priority.value == "p2_bulk",
             "tenant_id": tenant_id,
             "kb_id": kb_id,
             "doc_uid": doc_uid,
@@ -871,12 +862,20 @@ async def run_ingest_worker_job(
             "ontology_link_port": _ontology_link_port,
         }
 
-        bundle, traces = await execute_pipeline(
-            compiled=compiled,
-            initial_input=source,
-            handlers=ingest_handlers,
-            context=exec_context,
-        )
+        try:
+            bundle, traces = await execute_pipeline(
+                compiled=compiled,
+                initial_input=source,
+                handlers=ingest_handlers,
+                context=exec_context,
+            )
+        except Exception as exc:
+            cause = exc.__cause__
+            while cause is not None:
+                if isinstance(cause, (QoSDeferred, QoSWeightError)):
+                    raise cause from None
+                cause = cause.__cause__
+            raise
 
         if fenced_event.is_set():
             raise WorkerFencedError(fenced_reason or "fenced_after_pipeline")
@@ -888,53 +887,49 @@ async def run_ingest_worker_job(
 
         # 确定性五维 H1 章节级规则打标（仅当 KB_LLM_TAGGING_ENABLED=True 且配置网关时才调用外部 LLM，并确保自建客户端关闭）
         llm_tagging_enabled = bool(getattr(cfg, "KB_LLM_TAGGING_ENABLED", False))
-        owns_tag_gateway = llm_tagging_enabled and model_gateway is None and bool(getattr(cfg, "MODEL_GATEWAY_BASE_URL", ""))
-        tag_gateway = (model_gateway or (ModelGatewayClient.from_settings(cfg) if owns_tag_gateway else None)) if llm_tagging_enabled else None
-        try:
-            headings = [node.title for node in dom.root_nodes if node.title]
-            sample_excerpt = "\n".join(c.raw_text for c in chunks[:3] if c.raw_text)[:1200]
-            tag_res = await tag_document_with_llm_skeleton(
-                title=dom.doc_title or doc_title,
-                headings=headings,
-                sample_excerpt=sample_excerpt,
-                tenant_id=tenant_id,
-                kb_id=kb_id,
-                sections=dom.root_nodes,
-                std_series_key=dom.std_series_key,
-                model_gateway=tag_gateway,
-                model_name=str(getattr(cfg, "MODEL_LLM_TAGGING_NAME", "llm-tagging-default") or "llm-tagging-default"),
-            )
-            for dim, vals in tag_res.document_tags.items():
-                existing = dom.tags.setdefault(dim, [])
-                for val in vals:
-                    if val not in existing:
-                        existing.append(val)
-            doc_facets = [f"{dim}:{val}" for dim, vals in tag_res.document_tags.items() for val in vals]
-            section_tags_by_id = {sec.node_id: sec.tags for sec in tag_res.sections}
-            node_to_section_id: dict[str, str] = {}
+        tag_gateway = effective_gateway if llm_tagging_enabled else None
+        headings = [node.title for node in dom.root_nodes if node.title]
+        sample_excerpt = "\n".join(c.raw_text for c in chunks[:3] if c.raw_text)[:1200]
+        tag_res = await tag_document_with_llm_skeleton(
+            title=dom.doc_title or doc_title,
+            headings=headings,
+            sample_excerpt=sample_excerpt,
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            sections=dom.root_nodes,
+            std_series_key=dom.std_series_key,
+            model_gateway=tag_gateway,
+            priority=priority,
+            model_name=str(getattr(cfg, "MODEL_LLM_TAGGING_NAME", "llm-tagging-default") or "llm-tagging-default"),
+        )
+        for dim, vals in tag_res.document_tags.items():
+            existing = dom.tags.setdefault(dim, [])
+            for val in vals:
+                if val not in existing:
+                    existing.append(val)
+        doc_facets = [f"{dim}:{val}" for dim, vals in tag_res.document_tags.items() for val in vals]
+        section_tags_by_id = {sec.node_id: sec.tags for sec in tag_res.sections}
+        node_to_section_id: dict[str, str] = {}
 
-            def _map_section_descendants(node_obj: Any, root_sec_id: str) -> None:
-                nid = getattr(node_obj, "node_id", None)
-                if nid:
-                    node_to_section_id[str(nid)] = root_sec_id
-                for child in getattr(node_obj, "children", None) or []:
-                    _map_section_descendants(child, root_sec_id)
+        def _map_section_descendants(node_obj: Any, root_sec_id: str) -> None:
+            nid = getattr(node_obj, "node_id", None)
+            if nid:
+                node_to_section_id[str(nid)] = root_sec_id
+            for child in getattr(node_obj, "children", None) or []:
+                _map_section_descendants(child, root_sec_id)
 
-            for root_node in dom.root_nodes:
-                if getattr(root_node, "kind", None) == "heading" and root_node.node_id in section_tags_by_id:
-                    _map_section_descendants(root_node, root_node.node_id)
+        for root_node in dom.root_nodes:
+            if getattr(root_node, "kind", None) == "heading" and root_node.node_id in section_tags_by_id:
+                _map_section_descendants(root_node, root_node.node_id)
 
-            updated_chunks: list[ChunkRecord] = []
-            for chunk in chunks:
-                sec_id = node_to_section_id.get(chunk.node_id) or node_to_section_id.get(chunk.parent_node_id or "") or ""
-                sec_tags = section_tags_by_id.get(sec_id) or {}
-                sec_facets = [f"{dim}:{val}" for dim, vals in sec_tags.items() for val in vals]
-                merged = list(dict.fromkeys([*caller_tags, *sec_facets])) if sec_facets else list(dict.fromkeys([*chunk.tag_facets, *doc_facets]))
-                updated_chunks.append(replace(chunk, tag_facets=merged))
-            chunks = updated_chunks
-        finally:
-            if owns_tag_gateway and tag_gateway is not None:
-                await tag_gateway.close()
+        updated_chunks: list[ChunkRecord] = []
+        for chunk in chunks:
+            sec_id = node_to_section_id.get(chunk.node_id) or node_to_section_id.get(chunk.parent_node_id or "") or ""
+            sec_tags = section_tags_by_id.get(sec_id) or {}
+            sec_facets = [f"{dim}:{val}" for dim, vals in sec_tags.items() for val in vals]
+            merged = list(dict.fromkeys([*caller_tags, *sec_facets])) if sec_facets else list(dict.fromkeys([*chunk.tag_facets, *doc_facets]))
+            updated_chunks.append(replace(chunk, tag_facets=merged))
+        chunks = updated_chunks
 
         all_warnings: list[dict[str, Any]] = [*precheck_warnings, *dom.warnings]
         operator_traces = [trace.to_dict() for trace in traces]
@@ -1159,12 +1154,15 @@ async def run_ingest_worker_job(
                     chunks=chunks,
                     model_gateway=model_gateway or owned_gateway,
                     embedding_model=embedding_model,
+                    priority=priority,
                     embedding_dim=embedding_dim,
                     manifest_digest=doc_sha256,
                     lease_renew_callback=_renew_during_index,
                 )
             except IndexLeaseFencedError as exc:
                 raise WorkerFencedError(fenced_reason or str(exc)) from exc
+            except (QoSDeferred, QoSWeightError):
+                raise
             except EmbeddingIndexError as exc:
                 if exc.retryable:
                     raise TransientIngestError(
@@ -1316,7 +1314,9 @@ async def run_ingest_worker_job(
             "run_status": IngestRunStatus.CANCELLED.value,
             "heartbeat_count": heartbeat_count,
         }
-    except TransientIngestError as exc:
+    except (TransientIngestError, QoSDeferred) as exc:
+        error_code = exc.error_code if isinstance(exc, TransientIngestError) else f"QOS_{exc.reason.upper()}"
+        detail = exc.detail if isinstance(exc, TransientIngestError) else str(exc)
         await _compensate_uncommitted_objects()
         async with session_factory() as fail_db:
             await report_transient_failure(
@@ -1327,9 +1327,9 @@ async def run_ingest_worker_job(
                 worker_owner=resolved_worker_id,
                 expected_epoch=epoch,
                 expected_build_uid=build_uid,
-                error_code=exc.error_code,
-                error_detail=exc.detail,
-                retry_delay_seconds=exc.retry_delay_seconds,
+                error_code=error_code,
+                error_detail=detail,
+                retry_delay_seconds=exc.retry_delay_seconds if isinstance(exc, TransientIngestError) else exc.retry_after_seconds,
                 actor=resolved_worker_id,
                 clock=clock,
                 auto_commit=True,
@@ -1341,9 +1341,9 @@ async def run_ingest_worker_job(
             "build_uid": build_uid,
             "epoch": epoch,
             "run_status": IngestRunStatus.RETRY_WAIT.value,
-            "error_code": exc.error_code,
+            "error_code": error_code,
         }
-    except (PermanentIngestError, CustomException) as exc:
+    except (PermanentIngestError, QoSWeightError, CustomException) as exc:
         if isinstance(exc.__cause__, RunCancelledError) or isinstance(exc.__context__, RunCancelledError) or await _is_cancelled_or_fenced():
             await _compensate_uncommitted_objects()
             detail_msg = (
@@ -1364,7 +1364,12 @@ async def run_ingest_worker_job(
                 "heartbeat_count": heartbeat_count,
             }
         await _compensate_uncommitted_objects()
-        err_code = exc.error_code if isinstance(exc, PermanentIngestError) else f"HTTP_{exc.status_code}"
+        if isinstance(exc, PermanentIngestError):
+            err_code = exc.error_code
+        elif isinstance(exc, QoSWeightError):
+            err_code = "QOS_WEIGHT_EXCEEDS_CAPACITY"
+        else:
+            err_code = f"HTTP_{exc.status_code}"
         err_detail = exc.detail if isinstance(exc, (PermanentIngestError, CustomException)) else str(exc)
         async with session_factory() as fail_db:
             await fail_run_permanently(
@@ -1408,6 +1413,8 @@ async def run_ingest_worker_job(
             await heartbeat_task
         if owned_gateway is not None:
             await owned_gateway.close()
+        if vision_registry is None:
+            await active_vision.aclose()
         if owns_storage:
             await storage.close()
 

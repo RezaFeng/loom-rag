@@ -30,6 +30,7 @@ from app.core.enums import (
     IngestRunStatus,
     OutboxEventType,
     OutboxTargetStatus,
+    QoSPriority,
     TransitionConflictKind,
 )
 from app.core.transitions import default_clock, normalize_clock_time
@@ -49,7 +50,6 @@ from app.services.evidence.search import execute_retrieval
 from app.services.ingestion.dispatcher import (
     INGEST_DISPATCH_SCHEMA_VERSION,
     QUEUE_P1_FASTTRACK,
-    QUEUE_P2_BULK,
     IngestDispatchMessage,
     dispatch_pending_ingest_outbox,
     reconcile_ingest_runs,
@@ -216,6 +216,7 @@ async def _seed_raw_and_accept(
     mime_type: str,
     raw_bytes: bytes,
     clock: Any = default_clock,
+    batch_uid: str | None = None,
 ) -> tuple[str, str, str]:
     """将原件写入真实 RustFS 并通过 PR04 accept_submission 受理入库任务。"""
     sha256 = hashlib.sha256(raw_bytes).hexdigest()
@@ -235,6 +236,7 @@ async def _seed_raw_and_accept(
             raw_sha256=sha256,
             raw_object_key=raw_key,
             byte_size=len(raw_bytes),
+            batch_uid=batch_uid,
             submission_key=sub_key,
             request_digest=hashlib.sha256(f"{client_doc_id}:{sha256}".encode()).hexdigest(),
             release_code=release.release_code,
@@ -328,11 +330,11 @@ def test_pr06_ac01_dispatcher_crash_broker_outage_and_lost_message_reconcile(
             return f"reconcile-task-{msg.run_uid}"
 
         t_stale = t0 + timedelta(seconds=120)
-        backlog = await reconcile_ingest_runs(session_factory, broker_idle=False, clock=lambda: t_stale)
+        backlog = await reconcile_ingest_runs(session_factory, idle_priorities=frozenset(), clock=lambda: t_stale)
         assert backlog["redriven_run_uids"] == []
         rec_res = await reconcile_ingest_runs(
             session_factory,
-            broker_idle=True,
+            idle_priorities=frozenset({QoSPriority.P1_FASTTRACK, QoSPriority.P2_BULK}),
             stale_queued_seconds=60,
             clock=lambda: t_stale,
         )
@@ -341,8 +343,12 @@ def test_pr06_ac01_dispatcher_crash_broker_outage_and_lost_message_reconcile(
         assert redispatched == []
         dispatch = await dispatch_pending_ingest_outbox(session_factory, dispatch_fn=_reconcile_dispatch, clock=lambda: t_stale)
         assert dispatch["dispatched"] == 1
-        assert any(m.run_uid == run_uid and m.queue == QUEUE_P2_BULK for m in redispatched)
-        backoff = await reconcile_ingest_runs(session_factory, broker_idle=True, clock=lambda: t_stale + timedelta(seconds=61))
+        assert any(m.run_uid == run_uid and m.queue == QUEUE_P1_FASTTRACK for m in redispatched)
+        backoff = await reconcile_ingest_runs(
+            session_factory,
+            idle_priorities=frozenset({QoSPriority.P1_FASTTRACK, QoSPriority.P2_BULK}),
+            clock=lambda: t_stale + timedelta(seconds=61),
+        )
         assert backoff["redriven_run_uids"] == []
 
         # 4. PR06-SPEC-02: 模拟派发进程在认领 DISPATCH_INGEST 进入 IN_FLIGHT 后立即崩溃退出
@@ -362,10 +368,12 @@ def test_pr06_ac01_dispatcher_crash_broker_outage_and_lost_message_reconcile(
             claimed_inflight = await claim_pending_dispatch_ingest_outbox_batch(
                 db,
                 batch_size=10,
+                priority=QoSPriority.P1_FASTTRACK,
+                max_in_flight=32,
                 lease_seconds=15,
                 clock=lambda: t_stale,
             )
-            assert any(ev.payload_json.get("run_uid") == run_uid_crash for ev in claimed_inflight)
+            assert any(ev.run_uid == run_uid_crash for ev in claimed_inflight)
 
         inflight_recovered: list[IngestDispatchMessage] = []
 
@@ -592,7 +600,7 @@ def test_pr06_ac04_worker_kill_reclaim_epoch_fencing_and_active_isolation(
         # 租约有效期内（t0 + 15s）对账：绝不误抢
         early_rec = await reconcile_ingest_runs(
             session_factory,
-            broker_idle=False,
+            idle_priorities=frozenset(),
             clock=lambda: t0 + timedelta(seconds=15),
         )
         assert run_uid not in early_rec["reclaimed_run_uids"]
@@ -601,7 +609,7 @@ def test_pr06_ac04_worker_kill_reclaim_epoch_fencing_and_active_isolation(
         t_expired = t0 + timedelta(seconds=35)
         late_rec = await reconcile_ingest_runs(
             session_factory,
-            broker_idle=False,
+            idle_priorities=frozenset(),
             retry_delay_seconds=0,
             clock=lambda: t_expired,
         )
@@ -1046,11 +1054,12 @@ def test_pr06_ac07_cancel_mid_execution_bounded_window_and_bulk_qos(
             tenant_id="tenant-pr06-ac07",
             kb_id="kb-ac07",
             client_doc_id="doc-ac07-bulk",
+            batch_uid=generate_uuid7(),
             title="ac07-bulk.md",
             mime_type="text/markdown",
             raw_bytes=raw_bytes,
         )
-        gov = QoSGovernor.from_settings(cfg, redis_client=None)
+        gov = QoSGovernor.from_settings(cfg.model_copy(update={"REDIS_ENABLED": False}))
         gov.aimd.record_throttle(status_code=429)
         deferred = await run_ingest_worker_job(
             session_factory,
@@ -1059,11 +1068,17 @@ def test_pr06_ac07_cancel_mid_execution_bounded_window_and_bulk_qos(
             doc_uid=doc_uid_2,
             run_uid=run_uid_2,
             qos_governor=gov,
-            is_bulk=True,
             storage_client=storage,
             settings=cfg,
         )
-        assert deferred["status"] == "deferred_cooldown"
+        assert deferred["status"] == "retry_wait"
+        assert deferred["error_code"] == "QOS_POOL_COOLDOWN"
+        async with session_factory() as db:
+            run = await db.scalar(select(KbIngestRun).where(KbIngestRun.run_uid == run_uid_2))
+            assert run is not None
+            assert run.next_retry_at is not None
+            due = run.next_retry_at + timedelta(seconds=1)
+        await reconcile_ingest_runs(session_factory, idle_priorities=frozenset(), clock=lambda: due)
 
         # 3. 校验超限窗口请求（64 页）被强制收紧至 <=32 页
         ok_res = await run_ingest_worker_job(
@@ -1303,7 +1318,17 @@ def test_pr17_ac02_expired_dispatch_claim_cannot_settle(pr06_infra: tuple[BaseCo
         now = datetime.now(UTC)
         try:
             async with factory.begin() as db:
+                db.add(
+                    KbIngestRun(
+                        run_uid="pr17-ac02",
+                        tenant_id="tenant-pr17",
+                        kb_id="kb-pr17",
+                        doc_uid="pr17-ac02",
+                        release_code="pr17-ac02",
+                    )
+                )
                 event = KbOutboxEvent(
+                    dispatch_run_uid="pr17-ac02",
                     tenant_id="tenant-pr17",
                     kb_id="kb-pr17",
                     doc_uid="pr17-ac02",
@@ -1317,9 +1342,23 @@ def test_pr17_ac02_expired_dispatch_claim_cannot_settle(pr06_infra: tuple[BaseCo
             async with factory() as a, factory() as b:
                 clock_a = lambda: now  # noqa: E731
                 clock_b = lambda: now + timedelta(seconds=2)  # noqa: E731
-                claims_a = await claim_pending_dispatch_ingest_outbox_batch(a, batch_size=100, lease_seconds=1, clock=clock_a)
+                claims_a = await claim_pending_dispatch_ingest_outbox_batch(
+                    a,
+                    priority=QoSPriority.P1_FASTTRACK,
+                    max_in_flight=100,
+                    batch_size=100,
+                    lease_seconds=1,
+                    clock=clock_a,
+                )
                 claim_a = next(claim for claim in claims_a if claim.event_id == event_id)
-                claims_b = await claim_pending_dispatch_ingest_outbox_batch(b, batch_size=100, lease_seconds=30, clock=clock_b)
+                claims_b = await claim_pending_dispatch_ingest_outbox_batch(
+                    b,
+                    priority=QoSPriority.P1_FASTTRACK,
+                    max_in_flight=100,
+                    batch_size=100,
+                    lease_seconds=30,
+                    clock=clock_b,
+                )
                 claim_b = next(claim for claim in claims_b if claim.event_id == event_id)
                 assert claim_a.dispatch_token != claim_b.dispatch_token
                 with pytest.raises(CustomException, match="Outbox 事件不存在"):

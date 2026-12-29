@@ -57,6 +57,7 @@ from app.documents.window_runner import (
     plan_page_windows,
     split_kv_header_and_detail_grid,
 )
+from app.integrations.qos import QoSDeferred, QoSWeightError
 from app.integrations.vision_spi import (
     PaddleOCRProvider,
     VisionPageResult,
@@ -2094,7 +2095,7 @@ def build_ingest_handlers(
                                     )
                                     for pno, vres in raw_batch.items():
                                         batch_resolved[pno] = _vision_page_result_to_resolved(vres)
-                                except RunCancelledError:
+                                except (RunCancelledError, QoSDeferred, QoSWeightError):
                                     raise
                                 except (CustomException, VisionProviderError, TimeoutError, ConnectionError, OSError, RuntimeError) as exc:
                                     if allow_partial:
@@ -2142,7 +2143,7 @@ def build_ingest_handlers(
                                 page_bytes, page_mime = _build_page_vision_payload(page, dom)
                                 try:
                                     resolved = await active_resolver(page_no, page_bytes, page_mime, **resolver_kwargs)
-                                except RunCancelledError:
+                                except (RunCancelledError, QoSDeferred, QoSWeightError):
                                     raise
                                 except (CustomException, VisionProviderError, TimeoutError, ConnectionError, OSError, RuntimeError) as exc:
                                     provider_calls += 1
@@ -2422,6 +2423,8 @@ def build_ingest_handlers(
                                 placeholder_label = cand.caption or f"内嵌图示 {asset_id}"
                                 resolved_text_by_asset[asset_id] = f"[附图占位: {placeholder_label}（视觉返回为空）]"
                                 element_degraded_placeholders += 1
+                        except (QoSDeferred, QoSWeightError):
+                            raise
                         except Exception:  # noqa: BLE001
                             failed_assets.add(asset_id)
                             placeholder_label = cand.caption or f"内嵌图示 {asset_id}"

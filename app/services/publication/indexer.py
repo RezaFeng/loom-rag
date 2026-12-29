@@ -35,6 +35,7 @@ from app.integrations.opensearch import (
     classify_bulk_items,
     ensure_chunk_index,
 )
+from app.integrations.qos import QoSDeferred, QoSWeightError
 from app.pipelines.contracts import ChunkRecord
 from app.utils.uuid_tools import deterministic_uuid5
 
@@ -284,6 +285,7 @@ async def resolve_chunk_dense_vectors(
     *,
     model_gateway: ModelGatewayClient | None,
     embedding_model: str,
+    priority: QoSPriority,
     dimensions: int = DEFAULT_DENSE_VECTOR_DIM,
 ) -> list[list[float]]:
     """为待索引切块调用真实 Embedding 模型生成稠密向量；严禁伪哈希兜底，支持有界并发批处理与独立错误码。"""
@@ -311,8 +313,10 @@ async def resolve_chunk_dense_vectors(
                         "model": model_name,
                         "input": batch_texts,
                     },
-                    priority=QoSPriority.P2_BULK,
+                    priority=priority,
                 )
+            except (QoSDeferred, QoSWeightError):
+                raise
             except Exception as exc:
                 raise _classify_embedding_gateway_exception(exc) from exc
         parsed = _parse_embeddings_response(response, len(batch_texts))
@@ -528,6 +532,7 @@ async def index_and_verify_build(
     chunks: Sequence[ChunkRecord],
     model_gateway: ModelGatewayClient | None = None,
     embedding_model: str = "",
+    priority: QoSPriority = QoSPriority.P2_BULK,
     embedding_dim: int = DEFAULT_DENSE_VECTOR_DIM,
     manifest_digest: str | None = None,
     max_bulk_retries: int = 3,
@@ -581,6 +586,7 @@ async def index_and_verify_build(
         chunk_list,
         model_gateway=model_gateway,
         embedding_model=embedding_model,
+        priority=priority,
         dimensions=embedding_dim,
     )
     resolved_dim = len(dense_vectors[0]) if dense_vectors else int(embedding_dim)

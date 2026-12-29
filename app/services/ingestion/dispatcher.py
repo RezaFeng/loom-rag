@@ -19,6 +19,7 @@ from app.core.enums import (
     IngestRunStatus,
     OutboxEventType,
     OutboxTargetStatus,
+    QoSPriority,
 )
 from app.core.transitions import Clock, default_clock, normalize_clock_time
 from app.models.document import KbDocument, KbIngestRun
@@ -35,9 +36,9 @@ from app.services.publication.mutations import (
     settle_ingest_dispatch_claim,
 )
 
-INGEST_DISPATCH_SCHEMA_VERSION = "ingest_dispatch/v1"
-QUEUE_P1_FASTTRACK = "p1_fasttrack"
-QUEUE_P2_BULK = "p2_bulk"
+INGEST_DISPATCH_SCHEMA_VERSION = "ingest_dispatch/v2"
+QUEUE_P1_FASTTRACK = QoSPriority.P1_FASTTRACK.value
+QUEUE_P2_BULK = QoSPriority.P2_BULK.value
 ALLOWED_INGEST_QUEUES: frozenset[str] = frozenset({QUEUE_P1_FASTTRACK, QUEUE_P2_BULK})
 ALLOWED_DISPATCH_PAYLOAD_KEYS: frozenset[str] = frozenset(
     {
@@ -110,46 +111,11 @@ class IngestDispatchMessage:
         missing = ALLOWED_DISPATCH_PAYLOAD_KEYS - keys
         if missing:
             raise ValueError(f"派发消息缺少必需字段: {sorted(missing)}")
-        return cls(
-            schema_version=str(payload["schema_version"]),
-            run_uid=str(payload["run_uid"]),
-            tenant_id=str(payload["tenant_id"]),
-            kb_id=str(payload["kb_id"]),
-            doc_uid=str(payload["doc_uid"]),
-            doc_version=int(payload["doc_version"]),
-            generation=int(payload["generation"]),
-            queue=str(payload["queue"]),
-        )
+        return cls(**payload)
 
 
 DispatchCallable = Callable[[IngestDispatchMessage], Awaitable[str]]
 SessionFactory = Callable[[], Any]
-
-
-def build_dispatch_message_from_outbox(event: ClaimedDispatchEvent) -> IngestDispatchMessage:
-    """将已认领的 DISPATCH_INGEST 发件箱事件转换为严格 ID-only 派发消息。"""
-    payload = event.payload_json
-    run_uid = str(payload.get("run_uid") or "").strip()
-    if not run_uid:
-        raise ValueError(f"DISPATCH_INGEST 发件箱事件缺少 run_uid: event_id={event.event_id}")
-    generation = int(payload.get("generation") or 1)
-    raw_queue = str(payload.get("queue") or "").strip()
-    if raw_queue in ALLOWED_INGEST_QUEUES:
-        queue = raw_queue
-    elif payload.get("is_bulk") or payload.get("action") == "dispatch_ingest_run_retry":
-        queue = QUEUE_P2_BULK
-    else:
-        queue = QUEUE_P1_FASTTRACK
-    return IngestDispatchMessage(
-        schema_version=INGEST_DISPATCH_SCHEMA_VERSION,
-        run_uid=run_uid,
-        tenant_id=event.tenant_id,
-        kb_id=event.kb_id,
-        doc_uid=event.doc_uid,
-        doc_version=event.doc_version,
-        generation=generation,
-        queue=queue,
-    )
 
 
 async def dispatch_pending_ingest_outbox(
@@ -160,17 +126,30 @@ async def dispatch_pending_ingest_outbox(
     lease_seconds: int = 15,
     retry_delay_seconds: int = 5,
     max_retries: int = 5,
+    p1_in_flight: int = 32,
+    p2_in_flight: int = 64,
+    allow_bulk: bool = True,
     clock: Clock = default_clock,
 ) -> dict[str, Any]:
     """短租约认领 DISPATCH_INGEST 发件箱并在 PG 事务外投递 ID-only Celery 消息。"""
-    async with session_factory() as claim_db:
-        claimed_events = await claim_pending_dispatch_ingest_outbox_batch(
-            claim_db,
-            batch_size=batch_size,
-            lease_seconds=lease_seconds,
-            max_retries=max_retries,
-            clock=clock,
-        )
+    limits = [(QoSPriority.P1_FASTTRACK, p1_in_flight)]
+    if allow_bulk:
+        limits.append((QoSPriority.P2_BULK, p2_in_flight))
+    claimed_events: list[ClaimedDispatchEvent] = []
+    saturated_batch = False
+    for priority, limit in limits:
+        async with session_factory() as claim_db:
+            batch = await claim_pending_dispatch_ingest_outbox_batch(
+                claim_db,
+                priority=priority,
+                max_in_flight=limit,
+                batch_size=batch_size,
+                lease_seconds=lease_seconds,
+                max_retries=max_retries,
+                clock=clock,
+            )
+        claimed_events.extend(batch)
+        saturated_batch |= len(batch) == batch_size
 
     dispatched_tasks: list[dict[str, Any]] = []
     failed_dispatches: list[dict[str, Any]] = []
@@ -180,7 +159,16 @@ async def dispatch_pending_ingest_outbox(
         failure: str | None = None
         task_id = ""
         try:
-            message = build_dispatch_message_from_outbox(event)
+            queue = event.priority.value
+            message = IngestDispatchMessage(
+                run_uid=event.run_uid,
+                tenant_id=event.tenant_id,
+                kb_id=event.kb_id,
+                doc_uid=event.doc_uid,
+                doc_version=event.doc_version,
+                generation=event.generation,
+                queue=queue,
+            )
             task_id = await dispatch_fn(message)
         except Exception as exc:  # noqa: BLE001
             failure = str(exc) or type(exc).__name__
@@ -198,17 +186,18 @@ async def dispatch_pending_ingest_outbox(
             stale_receipts += 1
             logger.warning("忽略迟到派发回执: event_id={}, token={}, failure={}", event.event_id, event.dispatch_token, failure is not None)
             continue
-        details = {"event_id": event.event_id, "doc_uid": event.doc_uid, "run_uid": str(event.payload_json.get("run_uid") or "")}
+        details = {"event_id": event.event_id, "doc_uid": event.doc_uid, "run_uid": event.run_uid}
         if failure is not None:
             failed_dispatches.append({**details, "error": failure})
         else:
-            dispatched_tasks.append({**details, "queue": message.queue, "task_id": task_id})
+            dispatched_tasks.append({**details, "queue": queue, "task_id": task_id})
 
     return {
         "claimed": len(claimed_events),
         "dispatched": len(dispatched_tasks),
         "failed": len(failed_dispatches),
         "stale_receipts": stale_receipts,
+        "saturated_batch": saturated_batch,
         "dispatched_tasks": dispatched_tasks,
         "failed_dispatches": failed_dispatches,
     }
@@ -220,7 +209,7 @@ async def reconcile_ingest_runs(
     batch_size: int = 50,
     stale_queued_seconds: int = 60,
     retry_delay_seconds: int = 0,
-    broker_idle: bool,
+    idle_priorities: frozenset[QoSPriority],
     clock: Clock = default_clock,
 ) -> dict[str, Any]:
     """每类最多处理一批，锁定候选后仅在数据库内登记待派发事件。"""
@@ -241,8 +230,7 @@ async def reconcile_ingest_runs(
         KbOutboxEvent.dispatch_run_uid == KbIngestRun.run_uid,
         KbOutboxEvent.target_status == OutboxTargetStatus.DELIVERED.value,
     )
-    if broker_idle:
-        delivery = delivery.where(KbOutboxEvent.update_time > queued_cutoff)
+    delivery = delivery.where(or_(KbIngestRun.priority.not_in(idle_priorities), KbOutboxEvent.update_time > queued_cutoff))
     protected_delivery = delivery.exists()
     valid_document = (
         select(KbDocument.id)
@@ -333,7 +321,13 @@ async def reconcile_ingest_runs(
                 doc_version=run.doc_version,
                 event_type=OutboxEventType.DISPATCH_INGEST,
                 dedup_key=dedup_key,
-                payload_json={"action": "redrive_ingest_run", "run_uid": run.run_uid, "generation": run.generation, "queue": QUEUE_P2_BULK},
+                payload_json={
+                    "action": "redrive_ingest_run",
+                    "run_uid": run.run_uid,
+                    "generation": run.generation,
+                    "priority": run.priority,
+                    "batch_uid": run.batch_uid,
+                },
                 clock=lambda: now,
             )
             await record_audit_log(
@@ -373,7 +367,6 @@ __all__ = [
     "QUEUE_P2_BULK",
     "DispatchCallable",
     "IngestDispatchMessage",
-    "build_dispatch_message_from_outbox",
     "dispatch_pending_ingest_outbox",
     "reconcile_ingest_runs",
 ]

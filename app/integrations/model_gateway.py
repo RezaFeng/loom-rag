@@ -8,6 +8,7 @@ import asyncio
 import json
 import time
 from collections.abc import AsyncIterator, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
@@ -16,7 +17,7 @@ import httpx
 from loguru import logger
 
 from app.core.enums import CircuitCompartment, QoSPriority
-from app.integrations.qos import WEIGHT_TEXT_UNIT, LeaseToken, QoSGovernor
+from app.integrations.qos import WEIGHT_TEXT_UNIT, LeaseToken, QoSDeferred, QoSGovernor
 
 HARD_RERANK_BUDGET_MS = 450
 _MODELS_CACHE_TTL_SECONDS = 30.0
@@ -191,57 +192,55 @@ class ModelGatewayClient:
         lease_token: LeaseToken | None = None
 
         if governor is not None:
-            lease_token = await governor.acquire(
-                compartment=resolved_compartment,
-                priority=priority,
-                weight=weight,
-            )
-            if lease_token is None:
-                logger.warning(
-                    f"模型网关请求被 QoS 治理拒绝或熔断: path={path}, compartment={resolved_compartment}, priority={priority}",
-                )
-                raise ModelGatewayQoSRejectedError(f"模型网关请求被 QoS 治理拒绝或熔断: {path}")
+            governor = governor.for_compartment(resolved_compartment)
+            try:
+                lease_token = await governor.acquire_for_request(resolved_compartment, priority, weight)
+            except QoSDeferred as exc:
+                if priority == QoSPriority.P0_ONLINE:
+                    raise ModelGatewayQoSRejectedError(str(exc)) from exc
+                raise
 
         client = self._get_client()
         timeout = self._build_timeout(timeout_seconds)
         started = time.perf_counter()
-        try:
-            response = await client.post(
-                path,
-                json=payload,
-                headers=headers,
-                timeout=timeout,
-            )
-            response.raise_for_status()
-            data = response.json()
-            if governor is not None:
-                governor.record_success(
-                    resolved_compartment,
-                    rtt_seconds=max(0.0, time.perf_counter() - started),
+        async with governor.active_request(lease_token) if governor is not None and lease_token is not None else nullcontext():
+            try:
+                response = await client.post(
+                    path,
+                    json=payload,
+                    headers=headers,
+                    timeout=timeout,
                 )
-            if isinstance(data, dict):
-                return data
-            return {
-                "data": data,
-            }
-        except httpx.TimeoutException as exc:
-            if governor is not None:
-                await governor.record_failure_async(resolved_compartment, status_code=None)
-            logger.warning(f"模型网关请求超时: path={path}, timeout={timeout.read}s")
-            raise ModelGatewayTimeoutError(f"模型网关请求超时: {path}") from exc
-        except httpx.HTTPStatusError as exc:
-            status_code = exc.response.status_code
-            if governor is not None and (status_code == 429 or status_code >= 500):
-                await governor.record_failure_async(resolved_compartment, status_code=status_code)
-            logger.warning(f"模型网关返回错误状态码: path={path}, status_code={status_code}")
-            raise ModelGatewayHTTPError(status_code=status_code, message=f"模型网关请求失败，状态码: {status_code}") from exc
-        except Exception:
-            if governor is not None:
-                await governor.record_failure_async(resolved_compartment, status_code=None)
-            raise
-        finally:
-            if governor is not None and lease_token is not None:
-                await governor.release(lease_token)
+                response.raise_for_status()
+                data = response.json()
+                if governor is not None:
+                    await governor.record_success_async(
+                        resolved_compartment,
+                        rtt_seconds=max(0.0, time.perf_counter() - started),
+                    )
+                if isinstance(data, dict):
+                    return data
+                return {
+                    "data": data,
+                }
+            except httpx.TimeoutException as exc:
+                if governor is not None:
+                    await governor.record_failure_async(resolved_compartment, status_code=None)
+                logger.warning(f"模型网关请求超时: path={path}, timeout={timeout.read}s")
+                raise ModelGatewayTimeoutError(f"模型网关请求超时: {path}") from exc
+            except httpx.HTTPStatusError as exc:
+                status_code = exc.response.status_code
+                if governor is not None and (status_code == 429 or status_code >= 500):
+                    await governor.record_failure_async(resolved_compartment, status_code=status_code)
+                    if priority != QoSPriority.P0_ONLINE and status_code in (429, 503):
+                        deferred = await governor.bulk_deferral()
+                        raise deferred or QoSDeferred("upstream_throttle") from exc
+                logger.warning(f"模型网关返回错误状态码: path={path}, status_code={status_code}")
+                raise ModelGatewayHTTPError(status_code=status_code, message=f"模型网关请求失败，状态码: {status_code}") from exc
+            except Exception:
+                if governor is not None:
+                    await governor.record_failure_async(resolved_compartment, status_code=None)
+                raise
 
     async def chat_completions(
         self,
@@ -280,16 +279,13 @@ class ModelGatewayClient:
         lease_token: LeaseToken | None = None
 
         if governor is not None:
-            lease_token = await governor.acquire(
-                compartment=resolved_compartment,
-                priority=priority,
-                weight=weight,
-            )
-            if lease_token is None:
-                logger.warning(
-                    f"模型网关流式请求被 QoS 治理拒绝或熔断: path={path}, compartment={resolved_compartment}, priority={priority}",
-                )
-                raise ModelGatewayQoSRejectedError(f"模型网关请求被 QoS 治理拒绝或熔断: {path}")
+            governor = governor.for_compartment(resolved_compartment)
+            try:
+                lease_token = await governor.acquire_for_request(resolved_compartment, priority, weight)
+            except QoSDeferred as exc:
+                if priority == QoSPriority.P0_ONLINE:
+                    raise ModelGatewayQoSRejectedError(str(exc)) from exc
+                raise
 
         stream_payload = dict(payload)
         stream_payload["stream"] = True
@@ -302,58 +298,59 @@ class ModelGatewayClient:
         client = self._get_client()
         timeout = self._build_timeout(timeout_seconds)
         started = time.perf_counter()
-        try:
-            async with client.stream(
-                "POST",
-                path,
-                json=stream_payload,
-                headers=req_headers,
-                timeout=timeout,
-            ) as response:
-                if response.status_code >= 400:
-                    await response.aread()
-                    response.raise_for_status()
-                async for raw_line in response.aiter_lines():
-                    line = raw_line.strip()
-                    if not line or line.startswith(":") or not line.startswith("data:"):
-                        continue
-                    data_str = line[5:].strip()
-                    if not data_str:
-                        continue
-                    if data_str == "[DONE]":
-                        break
-                    try:
-                        chunk = json.loads(data_str)
-                    except json.JSONDecodeError:
-                        logger.debug(f"忽略无法解析的模型流式片段: {data_str[:120]}")
-                        continue
-                    if isinstance(chunk, dict):
-                        yield chunk
-            if governor is not None:
-                governor.record_success(
-                    resolved_compartment,
-                    rtt_seconds=max(0.0, time.perf_counter() - started),
-                )
-        except asyncio.CancelledError:
-            raise
-        except httpx.TimeoutException as exc:
-            if governor is not None:
-                await governor.record_failure_async(resolved_compartment, status_code=None)
-            logger.warning(f"模型网关流式请求超时: path={path}, timeout={timeout.read}s")
-            raise ModelGatewayTimeoutError(f"模型网关请求超时: {path}") from exc
-        except httpx.HTTPStatusError as exc:
-            status_code = exc.response.status_code
-            if governor is not None and (status_code == 429 or status_code >= 500):
-                await governor.record_failure_async(resolved_compartment, status_code=status_code)
-            logger.warning(f"模型网关流式请求返回错误状态码: path={path}, status_code={status_code}")
-            raise ModelGatewayHTTPError(status_code=status_code, message=f"模型网关请求失败，状态码: {status_code}") from exc
-        except Exception:
-            if governor is not None:
-                await governor.record_failure_async(resolved_compartment, status_code=None)
-            raise
-        finally:
-            if governor is not None and lease_token is not None:
-                await governor.release(lease_token)
+        async with governor.active_request(lease_token) if governor is not None and lease_token is not None else nullcontext():
+            try:
+                async with client.stream(
+                    "POST",
+                    path,
+                    json=stream_payload,
+                    headers=req_headers,
+                    timeout=timeout,
+                ) as response:
+                    if response.status_code >= 400:
+                        await response.aread()
+                        response.raise_for_status()
+                    async for raw_line in response.aiter_lines():
+                        line = raw_line.strip()
+                        if not line or line.startswith(":") or not line.startswith("data:"):
+                            continue
+                        data_str = line[5:].strip()
+                        if not data_str:
+                            continue
+                        if data_str == "[DONE]":
+                            break
+                        try:
+                            chunk = json.loads(data_str)
+                        except json.JSONDecodeError:
+                            logger.debug(f"忽略无法解析的模型流式片段: {data_str[:120]}")
+                            continue
+                        if isinstance(chunk, dict):
+                            yield chunk
+                if governor is not None:
+                    await governor.record_success_async(
+                        resolved_compartment,
+                        rtt_seconds=max(0.0, time.perf_counter() - started),
+                    )
+            except asyncio.CancelledError:
+                raise
+            except httpx.TimeoutException as exc:
+                if governor is not None:
+                    await governor.record_failure_async(resolved_compartment, status_code=None)
+                logger.warning(f"模型网关流式请求超时: path={path}, timeout={timeout.read}s")
+                raise ModelGatewayTimeoutError(f"模型网关请求超时: {path}") from exc
+            except httpx.HTTPStatusError as exc:
+                status_code = exc.response.status_code
+                if governor is not None and (status_code == 429 or status_code >= 500):
+                    await governor.record_failure_async(resolved_compartment, status_code=status_code)
+                    if priority != QoSPriority.P0_ONLINE and status_code in (429, 503):
+                        deferred = await governor.bulk_deferral()
+                        raise deferred or QoSDeferred("upstream_throttle") from exc
+                logger.warning(f"模型网关流式请求返回错误状态码: path={path}, status_code={status_code}")
+                raise ModelGatewayHTTPError(status_code=status_code, message=f"模型网关请求失败，状态码: {status_code}") from exc
+            except Exception:
+                if governor is not None:
+                    await governor.record_failure_async(resolved_compartment, status_code=None)
+                raise
 
     async def embeddings(
         self,

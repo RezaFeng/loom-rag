@@ -874,7 +874,7 @@ def test_pr13_ac04_ac05_ac06_fault_injection_and_resilience_matrix() -> None:
                 t_exp = t0 + timedelta(seconds=35)
                 rec = await reconcile_ingest_runs(
                     session_factory,
-                    broker_idle=False,
+                    idle_priorities=frozenset(),
                     retry_delay_seconds=0,
                     clock=lambda: t_exp,
                 )
