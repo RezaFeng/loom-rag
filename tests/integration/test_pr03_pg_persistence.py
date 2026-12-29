@@ -2,7 +2,7 @@
 # @Time    : 2026-12-26 18:40:00
 # @Author  : yangyuexiong
 # @File    : test_pr03_pg_persistence.py
-"""PR03 真实 PostgreSQL 16 持久化与并发约束集成验收测试（PR03-AC01..PR03-AC09）。"""
+"""PR03 真实 PostgreSQL 持久化与并发约束集成验收测试（PR03-AC01..PR03-AC09）。"""
 
 from __future__ import annotations
 
@@ -51,7 +51,7 @@ from app.utils.uuid_tools import generate_uuid7
 
 pytestmark = pytest.mark.skipif(
     os.getenv("KB_RUN_REAL_INTEGRATION") != "1",
-    reason="仅在显式开启 KB_RUN_REAL_INTEGRATION=1 的真实 PostgreSQL 16 集成环境运行",
+    reason="仅在显式开启 KB_RUN_REAL_INTEGRATION=1 的真实 PostgreSQL 集成环境运行",
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -63,7 +63,7 @@ PG_TEST_DB = os.getenv("PR03_PG_DB", "loom_rag_pr03_test")
 
 
 def _pg_env(db_name: str) -> dict[str, str]:
-    """构造指向隔离 PostgreSQL 16 测试库的环境变量字典。"""
+    """构造指向隔离 PostgreSQL 测试库的环境变量字典。"""
     env = os.environ.copy()
     env.update(
         {
@@ -128,7 +128,7 @@ def _drop_pg_db(db_name: str) -> None:
 
 
 def _run_alembic(db_name: str, *args: str) -> subprocess.CompletedProcess[str]:
-    """针对指定 PG16 数据库运行 Alembic 子命令。"""
+    """针对指定 PG 数据库运行 Alembic 子命令。"""
     return subprocess.run(  # noqa: S603
         [sys.executable, "-m", "alembic", *args],
         cwd=REPO_ROOT,
@@ -140,8 +140,8 @@ def _run_alembic(db_name: str, *args: str) -> subprocess.CompletedProcess[str]:
 
 
 @pytest.fixture
-def pg16_head_db() -> Generator[str, None, None]:
-    """提供已升级至 Alembic head 的干净 PostgreSQL 16 隔离测试库。"""
+def pg_head_db() -> Generator[str, None, None]:
+    """提供已升级至 Alembic head 的干净 PostgreSQL 隔离测试库。"""
     _recreate_pg_db(PG_TEST_DB)
     _run_alembic(PG_TEST_DB, "upgrade", "head")
     try:
@@ -150,11 +150,11 @@ def pg16_head_db() -> Generator[str, None, None]:
         _drop_pg_db(PG_TEST_DB)
 
 
-def test_pr03_ac01_pg16_empty_and_stateful_migrations_and_alembic_check() -> None:
-    """PR03-AC01：验证 PG16 空库升级、0004 带存量数据升级至 0005、alembic check 与布尔 server_default。"""
+def test_pr03_ac01_pg_empty_and_stateful_migrations_and_alembic_check() -> None:
+    """PR03-AC01：验证 PG 空库升级、0004 带存量数据升级至 0005、alembic check 与布尔 server_default。"""
     _recreate_pg_db(PG_TEST_DB)
     try:
-        # 1. 空库升级到 head 并校验 alembic check 与 26 张表 + 布尔列 server_default
+        # 1. 空库升级到 head 并校验 alembic check 与 27 张表 + 布尔列 server_default
         _run_alembic(PG_TEST_DB, "upgrade", "head")
         check_res = _run_alembic(PG_TEST_DB, "check")
         assert "No new upgrade operations detected" in check_res.stdout
@@ -172,7 +172,7 @@ def test_pr03_ac01_pg16_empty_and_stateful_migrations_and_alembic_check() -> Non
                         .scalars()
                         .all(),
                     )
-                    assert len(tables) == 26
+                    assert len(tables) == 27
                     assert "kb_raw_objects" in tables
                     assert "kb_doc_chunks" not in tables
                     assert "kb_pending_lineage_tombstones" not in tables
@@ -421,11 +421,11 @@ def test_pr03_ac01_pg16_empty_and_stateful_migrations_and_alembic_check() -> Non
         _drop_pg_db(PG_TEST_DB)
 
 
-def test_pr03_ac02_pg16_concurrent_client_doc_id_and_cross_kb_isolation(pg16_head_db: str) -> None:
+def test_pr03_ac02_pg_concurrent_client_doc_id_and_cross_kb_isolation(pg_head_db: str) -> None:
     """PR03-AC02：双 PG 会话并发插入同库相同 client_doc_id 唯一冲突、跨库独立创建成功。"""
 
     async def _run() -> None:
-        engine = create_async_engine(_pg_async_url(pg16_head_db))
+        engine = create_async_engine(_pg_async_url(pg_head_db))
         factory = async_sessionmaker(engine, expire_on_commit=False)
         try:
 
@@ -465,14 +465,14 @@ def test_pr03_ac02_pg16_concurrent_client_doc_id_and_cross_kb_isolation(pg16_hea
     asyncio.run(_run())
 
 
-def test_pr03_ac03_pg16_directory_cas_cycle_and_credential_revocation(
-    pg16_head_db: str,
+def test_pr03_ac03_pg_directory_cas_cycle_and_credential_revocation(
+    pg_head_db: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """PR03-AC03：同 revision 目录并发编辑 CAS 冲突、成环拒绝、PG 凭证鉴权及吊销后立即 401 拒访。"""
 
     async def _run_dir_and_cred() -> tuple[str, str]:
-        engine = create_async_engine(_pg_async_url(pg16_head_db))
+        engine = create_async_engine(_pg_async_url(pg_head_db))
         factory = async_sessionmaker(engine, expire_on_commit=False)
         try:
             async with factory() as db:
@@ -521,7 +521,7 @@ def test_pr03_ac03_pg16_directory_cas_cycle_and_credential_revocation(
                 assert cycle_exc.value.status_code == 400
                 assert cycle_exc.value.custom_code == 40052
 
-            # 3. 在 PG16 中签发开放接入凭证
+            # 3. 在 PG 中签发开放接入凭证
             async with factory() as db:
                 created_cred = await create_api_credential(
                     db,
@@ -545,12 +545,12 @@ def test_pr03_ac03_pg16_directory_cas_cycle_and_credential_revocation(
         POSTGRESQL_PORT=PG_PORT,
         POSTGRESQL_USERNAME=PG_USER,
         POSTGRESQL_PASSWORD=PG_PASSWORD,
-        POSTGRESQL_DATABASE=pg16_head_db,
+        POSTGRESQL_DATABASE=pg_head_db,
         AUTH_MODE=AuthMode.SERVICE_TOKEN,
         AUTH_GATEWAY_TOKEN="gw-bootstrap-token",
     )
     app = create_app(pg_cfg)
-    pg_engine = create_async_engine(_pg_async_url(pg16_head_db), poolclass=NullPool)
+    pg_engine = create_async_engine(_pg_async_url(pg_head_db), poolclass=NullPool)
     pg_factory = async_sessionmaker(pg_engine, expire_on_commit=False)
 
     async def _override_pg_session() -> Any:
@@ -602,11 +602,11 @@ def test_pr03_ac03_pg16_directory_cas_cycle_and_credential_revocation(
         asyncio.run(pg_engine.dispose())
 
 
-def test_pr03_ac04_pg16_kb_default_binding_and_invalid_switch_rejection(pg16_head_db: str) -> None:
+def test_pr03_ac04_pg_kb_default_binding_and_invalid_switch_rejection(pg_head_db: str) -> None:
     """PR03-AC04：创建知识库自动绑定默认已发布方案，提交无效引用或旧 revision 失败并保留原绑定。"""
 
     async def _run() -> None:
-        engine = create_async_engine(_pg_async_url(pg16_head_db))
+        engine = create_async_engine(_pg_async_url(pg_head_db))
         factory = async_sessionmaker(engine, expire_on_commit=False)
         try:
             async with factory() as db:
@@ -664,11 +664,11 @@ def test_pr03_ac04_pg16_kb_default_binding_and_invalid_switch_rejection(pg16_hea
     asyncio.run(_run())
 
 
-def test_pr03_ac05_pg16_doc_version_submission_key_and_active_run_partial_unique(pg16_head_db: str) -> None:
+def test_pr03_ac05_pg_doc_version_submission_key_and_active_run_partial_unique(pg_head_db: str) -> None:
     """PR03-AC05：验证源版本唯一、提交幂等键唯一、在途任务部分唯一约束及终态后允许重建。"""
 
     async def _run() -> None:
-        engine = create_async_engine(_pg_async_url(pg16_head_db))
+        engine = create_async_engine(_pg_async_url(pg_head_db))
         factory = async_sessionmaker(engine, expire_on_commit=False)
         doc_uid = generate_uuid7()
         try:
@@ -807,11 +807,11 @@ def test_pr03_ac05_pg16_doc_version_submission_key_and_active_run_partial_unique
     asyncio.run(_run())
 
 
-def test_pr03_ac06_pg16_multi_epoch_builds_coexist_object_isolation_and_active_pointer(pg16_head_db: str) -> None:
+def test_pr03_ac06_pg_multi_epoch_builds_coexist_object_isolation_and_active_pointer(pg_head_db: str) -> None:
     """PR03-AC06：同源同代际不同 epoch 构建并存且对象路径按 build_uid 隔离；重复 (run_uid, epoch) 拒绝；每文档每代际唯一指针。"""
 
     async def _run() -> None:
-        engine = create_async_engine(_pg_async_url(pg16_head_db))
+        engine = create_async_engine(_pg_async_url(pg_head_db))
         factory = async_sessionmaker(engine, expire_on_commit=False)
         doc_uid = generate_uuid7()
         run_uid = generate_uuid7()
@@ -931,11 +931,11 @@ def test_pr03_ac06_pg16_multi_epoch_builds_coexist_object_isolation_and_active_p
     asyncio.run(_run())
 
 
-def test_pr03_ac07_ac08_ac09_pg16_outbox_audit_qos_and_retired_tables_removed(pg16_head_db: str) -> None:
+def test_pr03_ac07_ac08_ac09_pg_outbox_audit_qos_and_retired_tables_removed(pg_head_db: str) -> None:
     """PR03-AC07/AC08/AC09：验证 Outbox 去重与到期扫描、审计日志完整性、QoS 持久化及退役表物理移除。"""
 
     async def _run() -> None:
-        engine = create_async_engine(_pg_async_url(pg16_head_db))
+        engine = create_async_engine(_pg_async_url(pg_head_db))
         factory = async_sessionmaker(engine, expire_on_commit=False)
         doc_uid = generate_uuid7()
         now = shanghai_now(naive=True)
@@ -1072,11 +1072,11 @@ def test_pr03_ac07_ac08_ac09_pg16_outbox_audit_qos_and_retired_tables_removed(pg
     asyncio.run(_run())
 
 
-def test_pr03_audit_concurrency_cross_kb_and_version_backfill(pg16_head_db: str) -> None:
+def test_pr03_audit_concurrency_cross_kb_and_version_backfill(pg_head_db: str) -> None:
     """复核 PR03-DOM-001/002/004 与 PR03-SPEC-02：并发兄弟目录防环、QoS 原子 CAS、并发默认绑定、伪造跨库父目录拒绝。"""
 
     async def _run() -> None:
-        engine = create_async_engine(_pg_async_url(pg16_head_db))
+        engine = create_async_engine(_pg_async_url(pg_head_db))
         factory = async_sessionmaker(engine, expire_on_commit=False)
         try:
             # 1. PR03-DOM-001: 双会话并发互设父目录 A.parent=B 与 B.parent=A -> 至少一方被拒绝且最终目录无环

@@ -115,12 +115,12 @@ class _RecordingEmbeddingGateway(DeterministicEmbeddingGateway):
 
 
 def test_pr14_ac01_metadata_retires_kb_doc_chunks_table() -> None:
-    """PR14-AC01: ORM 元数据中彻底退役 kb_doc_chunks 表，且核心 KB 表为 26 张。"""
+    """PR14-AC01: ORM 元数据中彻底退役 kb_doc_chunks 表，且核心 KB 表为 27 张。"""
     assert "kb_doc_chunks" not in Base.metadata.tables
     assert not hasattr(doc_models, "KbDocChunk")
     kb_tables = {name for name in Base.metadata.tables if name.startswith("kb_")}
     assert "kb_raw_objects" in kb_tables
-    assert len(kb_tables) == 26, f"unexpected kb table count: {len(kb_tables)} ({sorted(kb_tables)})"
+    assert len(kb_tables) == 27, f"unexpected kb table count: {len(kb_tables)} ({sorted(kb_tables)})"
 
 
 def test_pr14_ac02_single_track_slim_tree_zero_sidecar_mcp_and_fail_closed(isolated_db: Path) -> None:

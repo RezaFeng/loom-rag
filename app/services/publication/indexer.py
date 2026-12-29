@@ -16,6 +16,7 @@ from typing import Any
 import httpx
 from loguru import logger
 
+from app.core.custom_exception import QoSDeferred, QoSWeightError
 from app.core.enums import QoSPriority
 from app.core.transitions import IndexVerificationProof
 from app.integrations.model_gateway import (
@@ -35,7 +36,6 @@ from app.integrations.opensearch import (
     classify_bulk_items,
     ensure_chunk_index,
 )
-from app.integrations.qos import QoSDeferred, QoSWeightError
 from app.pipelines.contracts import ChunkRecord
 from app.utils.uuid_tools import deterministic_uuid5
 
@@ -48,7 +48,7 @@ _BULK_MAX_BYTES_PER_BATCH = 4 * 1024 * 1024
 
 
 def _l2_normalize_vector(vector: Sequence[float]) -> list[float]:
-    """对稠密向量做 L2 单位归一化，使 OpenSearch 2.x innerproduct 与余弦相似度严格等价。"""
+    """对入库向量做 L2 单位归一化。"""
     values = [float(val) for val in vector]
     norm = math.sqrt(sum(v * v for v in values))
     if norm <= 1e-12:

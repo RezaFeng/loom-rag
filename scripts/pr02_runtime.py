@@ -39,6 +39,7 @@ from redis.asyncio import Redis as AsyncRedis
 from app.core.config import BASE_DIR, BaseConfig, get_config
 from app.core.enums import DocumentIngestStatus, IngestRunStatus
 from app.core.lifespan import validate_startup_security, validate_strict_integration_config
+from app.db.session import build_async_engine, check_database_runtime
 from app.integrations.opensearch import OpenSearchGateway
 from app.integrations.storage import RustFSClient
 from app.retrieval.citations import index_citations_by_ref_id
@@ -59,7 +60,7 @@ PINNED_BASE_AND_INFRA_IMAGES: tuple[tuple[str, str], ...] = (
     ),
     (
         "postgres",
-        "pgvector/pgvector:pg16@sha256:7b822b0aac60967beb1ea5e576b8602c94c300a157d187f385ae3e0da199b90a",
+        "public.ecr.aws/docker/library/postgres:19@sha256:a3b48114862b375a73475637947e96ac529f8833eb805f85e9b3c7257e5f03e8",
     ),
     (
         "redis",
@@ -71,7 +72,7 @@ PINNED_BASE_AND_INFRA_IMAGES: tuple[tuple[str, str], ...] = (
     ),
     (
         "opensearch",
-        "opensearchproject/opensearch:2.18.0@sha256:7f6fa1efee8f39e94ca30a0a31f95d866c8a99f25a86e6cf6691142d1eab4f9e",
+        "public.ecr.aws/opensearchproject/opensearch:3.10.1@sha256:e4376b22e50c281676aba06a35eefcb28c6481d956ac751c71f2a4551eb4a108",
     ),
 )
 
@@ -299,6 +300,23 @@ def _ensure_s3_buckets(rustfs: RustFSClient, buckets: tuple[str, ...]) -> list[s
 
 async def _bootstrap_infra_async(cfg: BaseConfig) -> dict[str, Any]:
     """异步校验 Redis、RustFS 桶初始化与 OpenSearch 连通性。"""
+    engine = build_async_engine(cfg.database_url)
+    try:
+        async with engine.connect() as conn:
+            await check_database_runtime(conn)
+    finally:
+        await engine.dispose()
+
+    opensearch_ok = False
+    if cfg.OPENSEARCH_ENABLED:
+        gateway = OpenSearchGateway.from_settings(cfg)
+        try:
+            opensearch_ok = await gateway.ping()
+        finally:
+            await gateway.close()
+        if not opensearch_ok:
+            raise RuntimeError(f"OpenSearch 版本、插件或索引就绪检查失败: hosts={cfg.OPENSEARCH_HOSTS}")
+
     buckets = (
         cfg.RUSTFS_BUCKET_RAW,
         cfg.RUSTFS_BUCKET_DOCPACK,
@@ -318,16 +336,6 @@ async def _bootstrap_infra_async(cfg: BaseConfig) -> dict[str, Any]:
             ensured_buckets = await asyncio.to_thread(_ensure_s3_buckets, rustfs, buckets)
     finally:
         await rustfs.close()
-
-    opensearch_ok = False
-    if cfg.OPENSEARCH_ENABLED:
-        gateway = OpenSearchGateway.from_settings(cfg)
-        try:
-            opensearch_ok = await gateway.ping()
-        finally:
-            await gateway.close()
-        if not opensearch_ok:
-            raise RuntimeError(f"OpenSearch 连通性探测失败: hosts={cfg.OPENSEARCH_HOSTS}")
 
     redis_ok = False
     if cfg.REDIS_ENABLED:
@@ -433,8 +441,8 @@ def cmd_bootstrap(_args: argparse.Namespace) -> int:
     cfg = _reload_config()
     validate_startup_security(cfg)
     validate_strict_integration_config(cfg)
-    alembic_target = _run_alembic_upgrade_head()
     infra_summary = asyncio.run(_bootstrap_infra_async(cfg))
+    alembic_target = _run_alembic_upgrade_head()
     _write_json(
         {
             "status": "ok",
@@ -916,11 +924,12 @@ def cmd_offline_bundle(args: argparse.Namespace) -> int:
     """检视、导出或校验加载离线镜像交付包（支持 inspect / export / load 三种模式）。"""
     mode = str(args.mode)
     output_dir = Path(str(args.output_dir)).resolve()
-    app_image = str(args.app_image or os.getenv("RAGPRO_APP_IMAGE", "loom-rag:pr02-local"))
+    app_image = str(args.app_image or os.getenv("RAGPRO_APP_IMAGE", "loom-rag:pr20-local"))
     pinned_images = _collect_pinned_image_list(app_image)
-    archive_name = "ragpro-pr02-images.tar"
+    archive_name = "ragpro-pr20-images.tar"
     manifest_name = "images.manifest.json"
     checksum_name = "SHA256SUMS"
+    deployment_files = ("docker-compose.yml", ".env.compose.example")
 
     if mode == "inspect":
         inspected = [
@@ -964,12 +973,13 @@ def cmd_offline_bundle(args: argparse.Namespace) -> int:
         manifest_path.write_text(json.dumps(manifest_payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
         archive_sha = _sha256_file(archive_path)
-        manifest_sha = _sha256_file(manifest_path)
+        for filename in deployment_files:
+            shutil.copyfile(BASE_DIR / filename, output_dir / filename)
+        checksums = {archive_name: archive_sha}
+        for filename in (manifest_name, *deployment_files):
+            checksums[filename] = _sha256_file(output_dir / filename)
         checksum_path = output_dir / checksum_name
-        checksum_path.write_text(
-            f"{archive_sha}  {archive_name}\n{manifest_sha}  {manifest_name}\n",
-            encoding="utf-8",
-        )
+        checksum_path.write_text("".join(f"{digest}  {name}\n" for name, digest in checksums.items()), encoding="utf-8")
         _write_json(
             {
                 "status": "ok",
@@ -988,6 +998,7 @@ def cmd_offline_bundle(args: argparse.Namespace) -> int:
         checksum_path = output_dir / checksum_name
         if not checksum_path.is_file():
             raise FileNotFoundError(f"离线镜像包缺少校验文件: {checksum_path}")
+        required = {archive_name, manifest_name, *deployment_files}
         verified_files: dict[str, str] = {}
         for line in checksum_path.read_text(encoding="utf-8").splitlines():
             stripped = line.strip()
@@ -997,6 +1008,8 @@ def cmd_offline_bundle(args: argparse.Namespace) -> int:
             if len(parts) != 2:
                 raise RuntimeError(f"SHA256SUMS 行格式非法: {stripped!r}")
             expected_sha, filename = parts[0].strip().lower(), parts[1].strip()
+            if filename not in required or filename in verified_files:
+                raise RuntimeError(f"SHA256SUMS 文件名非法或重复: {filename}")
             target_file = output_dir / filename
             if not target_file.is_file():
                 raise FileNotFoundError(f"离线镜像包缺少文件: {target_file}")
@@ -1006,13 +1019,23 @@ def cmd_offline_bundle(args: argparse.Namespace) -> int:
             verified_files[filename] = actual_sha
 
         archive_path = output_dir / archive_name
-        if archive_name not in verified_files or not archive_path.is_file():
-            raise RuntimeError(f"SHA256SUMS 未覆盖镜像归档文件: {archive_name}")
+        if set(verified_files) != required:
+            raise RuntimeError(f"SHA256SUMS 未覆盖全部交付文件: {sorted(required - verified_files.keys())}")
+        manifest = json.loads((output_dir / manifest_name).read_text(encoding="utf-8"))
+        images = manifest["images"]
+        if manifest["archive"] != archive_name or len(images) != len(pinned_images):
+            raise RuntimeError("离线归档或镜像数量不匹配")
+        for expected, image in zip(pinned_images, images, strict=True):
+            if image["role"] != expected["role"] or image["image"] != expected["image"] or not re.fullmatch(r"sha256:[0-9a-f]{64}", image["id"]):
+                raise RuntimeError(f"离线镜像清单不匹配: {expected['role']}")
 
         subprocess.run(  # noqa: S603
             ["docker", "load", "-i", str(archive_path)],  # noqa: S607
             check=True,
         )
+        for image in images:
+            if _inspect_docker_image(image["image"])["id"] != image["id"]:
+                raise RuntimeError(f"加载后的镜像 ID 不匹配: {image['role']}")
         _write_json(
             {
                 "status": "ok",
@@ -1211,7 +1234,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_bundle = subparsers.add_parser("offline-bundle", help="检视、导出或校验加载离线镜像包")
     p_bundle.add_argument("--mode", choices=["inspect", "export", "load"], required=True, help="操作模式")
     p_bundle.add_argument("--output-dir", default="./offline-bundle", help="离线包目录")
-    p_bundle.add_argument("--app-image", default="", help="应用镜像引用（默认取 RAGPRO_APP_IMAGE 或 loom-rag:pr02-local）")
+    p_bundle.add_argument("--app-image", default="", help="应用镜像引用（默认取 RAGPRO_APP_IMAGE 或 loom-rag:pr20-local）")
     p_bundle.set_defaults(func=cmd_offline_bundle)
 
     p_browser = subparsers.add_parser("verify-console-browser", help="验证离线控制台零外链静态资源与无头 Chromium 渲染")

@@ -19,7 +19,7 @@ from app.pipelines.contracts import ChunkRecord, QueryPlan, RecallHit
 
 
 def _l2_normalize_vector(vector: Sequence[float]) -> list[float]:
-    """对在线查询向量做 L2 单位归一化，保证 FAISS innerproduct 得分与余弦相似度一致。"""
+    """对在线查询向量做 L2 单位归一化。"""
     values = [float(val) for val in vector]
     norm = math.sqrt(sum(v * v for v in values))
     if norm <= 1e-12:

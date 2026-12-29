@@ -25,3 +25,17 @@ class CustomException(Exception):
         self.custom_code = status_code if custom_code is None else custom_code
         self.data = data
         self.retry_after_seconds = retry_after_seconds
+
+
+class QoSDeferred(RuntimeError):
+    """Transient admission failure with a delay for the PG scheduler."""
+
+    def __init__(self, reason: str, retry_after_seconds: int = 5) -> None:
+        """Store the deferral reason and the scheduler delay."""
+        super().__init__(reason)
+        self.reason = reason
+        self.retry_after_seconds = retry_after_seconds
+
+
+class QoSWeightError(ValueError):
+    """The requested weight can never fit into the configured pool tier."""

@@ -34,7 +34,7 @@ from app.pipelines.templates import (
 )
 from app.retrieval.citations import validate_and_pack_evidence
 from app.services.publication.delivery import claim_pending_outbox_batch, dispatch_single_outbox_event
-from tests.ingest_support import create_ingest_app
+from tests.ingest_support import MemoryIndices, OpenSearchTestClient, create_ingest_app
 
 _PIPELINES_DIR = Path(__file__).resolve().parents[2] / "pipelines"
 
@@ -58,41 +58,14 @@ def _headers(
     return hdrs
 
 
-class _FakeIndicesAPI:
-    """模拟 OpenSearch ``client.indices`` 的 exists/create 管理接口。"""
-
-    def __init__(self) -> None:
-        self.created_indices: dict[str, dict[str, Any]] = {}
-
-    async def exists(self, *, index: str) -> bool:
-        """检查索引是否已创建。"""
-        return index in self.created_indices
-
-    async def create(self, *, index: str, body: dict[str, Any]) -> dict[str, Any]:
-        """记录创建的索引设置与映射。"""
-        self.created_indices[index] = deepcopy(body)
-        return {"acknowledged": True, "index": index}
-
-    async def refresh(self, *, index: str) -> dict[str, Any]:
-        """内存索引即时可见，返回标准 refresh 响应。"""
-        return {"_shards": {"total": 1, "successful": 1, "failed": 0}}
-
-
-class _FullFeatureFakeOpenSearchClient:
+class _FullFeatureFakeOpenSearchClient(OpenSearchTestClient):
     """支持 indices 管理、dense_vec 余弦 kNN、词法/过滤子句与故障注入的内存 OpenSearch 客户端。"""
 
     def __init__(self) -> None:
-        self.indices = _FakeIndicesAPI()
+        self.indices = MemoryIndices()
         self.docs_by_index: dict[str, dict[str, dict[str, Any]]] = {}
         self.recorded_queries: list[tuple[str, dict[str, Any]]] = []
         self.fail_bulk_with_503: bool = False
-
-    async def info(self) -> dict[str, Any]:
-        return {"version": {"number": "2.18.0"}}
-
-    async def ping(self) -> bool:
-        """模拟集群连通性探测。"""
-        return True
 
     async def close(self) -> None:
         """模拟关闭连接。"""
@@ -867,7 +840,7 @@ def test_p1_12_tag_filters_and_semantics_parity_opensearch_and_local(isolated_db
 
 
 def test_p1_13_opensearch_dense_vec_mapping_outbox_and_online_embedding(isolated_db: Path) -> None:
-    """[P1-13] 验证 dense_vec 2.x/3.x 映射契约、真实 Embedding 写入、P0_ONLINE 向量召回与超时降级。"""
+    """[P1-13] 验证 dense_vec 3.10.1 映射契约、真实 Embedding 写入、P0_ONLINE 向量召回与超时降级。"""
     del isolated_db
     tenant_id = "tenant-p1-13"
     kb_id = "kb-p1-13"
@@ -880,8 +853,8 @@ def test_p1_13_opensearch_dense_vec_mapping_outbox_and_online_embedding(isolated
     with TestClient(app) as client:
         app.state.opensearch_gateway = OpenSearchGateway(client=fake_os)
 
-        # 显式验证 OpenSearch 3.x 映射分支输出 zstd_no_dict + derived_source + cosinesimil
-        v3_mapping = build_chunk_index_mapping(server_major_version=3)
+        # 显式验证 OpenSearch 3.10.1 映射输出 zstd_no_dict + derived_source + cosinesimil
+        v3_mapping = build_chunk_index_mapping(dimension=8)
         assert v3_mapping["settings"]["index"]["codec"] == "zstd_no_dict"
         assert v3_mapping["settings"]["index"]["knn.derived_source.enabled"] is True
         assert v3_mapping["mappings"]["properties"][DENSE_VECTOR_FIELD]["space_type"] == "cosinesimil"
@@ -943,17 +916,15 @@ def test_p1_13_opensearch_dense_vec_mapping_outbox_and_online_embedding(isolated
         assert index_name in fake_os.indices.created_indices
         created_body = fake_os.indices.created_indices[index_name]
         assert created_body["settings"]["index"]["knn"] is True
-        assert "codec" not in created_body["settings"]["index"]
-        assert "knn.derived_source.enabled" not in created_body["settings"]["index"]
+        assert created_body == v3_mapping
         assert created_body["mappings"]["properties"][DENSE_VECTOR_FIELD]["type"] == "knn_vector"
-        assert created_body["mappings"]["properties"][DENSE_VECTOR_FIELD]["method"]["space_type"] == "innerproduct"
 
         vec_doc_uid = vec_doc.json()["data"]["doc_uid"]
         assert any(
             doc.get("doc_uid") == vec_doc_uid and doc.get(DENSE_VECTOR_FIELD) == [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
             for doc in fake_os.docs_by_index[index_name].values()
         )
-        assert QoSPriority.P2_BULK in recorded_priorities
+        assert recorded_priorities == [QoSPriority.P1_FASTTRACK]
 
         # 词面与 ALPHA_VECTOR_EXCLUSIVE_BODY_99 零重叠，仅能通过 dense_vec kNN 召回
         recorded_priorities.clear()

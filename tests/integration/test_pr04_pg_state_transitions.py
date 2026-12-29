@@ -2,7 +2,7 @@
 # @Time    : 2026-12-26 19:45:00
 # @Author  : yangyuexiong
 # @File    : test_pr04_pg_state_transitions.py
-"""PR04 真实 PostgreSQL 16 业务状态转换与并发屏障集成验收测试（PR04-AC01..PR04-AC11）。"""
+"""PR04 真实 PostgreSQL 业务状态转换与并发屏障集成验收测试（PR04-AC01..PR04-AC11）。"""
 
 from __future__ import annotations
 
@@ -83,7 +83,7 @@ from app.utils.uuid_tools import generate_uuid7
 
 pytestmark = pytest.mark.skipif(
     os.getenv("KB_RUN_REAL_INTEGRATION") != "1",
-    reason="仅在显式开启 KB_RUN_REAL_INTEGRATION=1 的真实 PostgreSQL 16 集成环境运行",
+    reason="仅在显式开启 KB_RUN_REAL_INTEGRATION=1 的真实 PostgreSQL 集成环境运行",
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -97,7 +97,7 @@ BASE_CLOCK_TIME = datetime(2026, 12, 26, 10, 0, 0)  # noqa: DTZ001
 
 
 def _pg_env(db_name: str) -> dict[str, str]:
-    """构造指向隔离 PostgreSQL 16 测试库的环境变量字典。"""
+    """构造指向隔离 PostgreSQL 测试库的环境变量字典。"""
     env = os.environ.copy()
     env.update(
         {
@@ -162,7 +162,7 @@ def _drop_pg_db(db_name: str) -> None:
 
 
 def _run_alembic(db_name: str, *args: str) -> subprocess.CompletedProcess[str]:
-    """针对指定 PG16 数据库运行 Alembic 子命令。"""
+    """针对指定 PG 数据库运行 Alembic 子命令。"""
     return subprocess.run(  # noqa: S603
         [sys.executable, "-m", "alembic", *args],
         cwd=REPO_ROOT,
@@ -174,8 +174,8 @@ def _run_alembic(db_name: str, *args: str) -> subprocess.CompletedProcess[str]:
 
 
 @pytest.fixture
-def pg16_head_db() -> Generator[str, None, None]:
-    """提供已升级至 Alembic head（0006）的干净 PostgreSQL 16 隔离测试库。"""
+def pg_head_db() -> Generator[str, None, None]:
+    """提供已升级至 Alembic head的干净 PostgreSQL 隔离测试库。"""
     _recreate_pg_db(PG_TEST_DB)
     _run_alembic(PG_TEST_DB, "upgrade", "head")
     try:
@@ -185,7 +185,7 @@ def pg16_head_db() -> Generator[str, None, None]:
 
 
 def _make_session_factory(db_name: str) -> tuple[Any, async_sessionmaker[AsyncSession]]:
-    """为指定 PG16 测试库创建 NullPool 异步引擎与会话工厂（确保多会话严格独立连接）。"""
+    """为指定 PG 测试库创建 NullPool 异步引擎与会话工厂（确保多会话严格独立连接）。"""
     engine = create_async_engine(_pg_async_url(db_name), poolclass=NullPool)
     return engine, async_sessionmaker(bind=engine, class_=AsyncSession, expire_on_commit=False)
 
@@ -304,13 +304,13 @@ async def _publish_full_pipeline(
 
 
 def test_pr04_ac01_command_matrix_forbidden_edges_and_mid_tx_rollback(
-    pg16_head_db: str,
+    pg_head_db: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """PR04-AC01：验证核心命令矩阵、禁止转换边拦截与事务中途异常整体回滚（零部分提交）。"""
 
     async def _run() -> None:
-        engine, session_factory = _make_session_factory(pg16_head_db)
+        engine, session_factory = _make_session_factory(pg_head_db)
         try:
             async with session_factory() as db:
                 await _seed_binding(db, tenant_id="t-ac01", kb_id="kb-ac01", active_generation=1)
@@ -406,11 +406,11 @@ def test_pr04_ac01_command_matrix_forbidden_edges_and_mid_tx_rollback(
     asyncio.run(_run())
 
 
-def test_pr04_ac02_concurrent_accept_submission_idempotency_and_digest_conflict(pg16_head_db: str) -> None:
-    """PR04-AC02：真实 PG16 双会话并发同键同摘要（仅一份版本/run/派发）与同键异摘要（409/40930）。"""
+def test_pr04_ac02_concurrent_accept_submission_idempotency_and_digest_conflict(pg_head_db: str) -> None:
+    """PR04-AC02：真实 PG 双会话并发同键同摘要（仅一份版本/run/派发）与同键异摘要（409/40930）。"""
 
     async def _run() -> None:
-        engine, session_factory = _make_session_factory(pg16_head_db)
+        engine, session_factory = _make_session_factory(pg_head_db)
         try:
             barrier = asyncio.Barrier(2)
 
@@ -511,11 +511,11 @@ def test_pr04_ac02_concurrent_accept_submission_idempotency_and_digest_conflict(
     asyncio.run(_run())
 
 
-def test_pr04_ac03_concurrent_dual_worker_claim_and_fenced_renew(pg16_head_db: str) -> None:
+def test_pr04_ac03_concurrent_dual_worker_claim_and_fenced_renew(pg_head_db: str) -> None:
     """PR04-AC03：双 Worker 并发认领互斥，错误 owner、旧 epoch 与租约过期均被拒绝续租。"""
 
     async def _run() -> None:
-        engine, session_factory = _make_session_factory(pg16_head_db)
+        engine, session_factory = _make_session_factory(pg_head_db)
         try:
             async with session_factory() as db:
                 acc = await accept_submission(
@@ -633,11 +633,11 @@ def test_pr04_ac03_concurrent_dual_worker_claim_and_fenced_renew(pg16_head_db: s
     asyncio.run(_run())
 
 
-def test_pr04_ac04_transient_failure_16_guard_reclaim_truth_table_and_poison_threshold(pg16_head_db: str) -> None:
+def test_pr04_ac04_transient_failure_16_guard_reclaim_truth_table_and_poison_threshold(pg_head_db: str) -> None:
     """PR04-AC04：主动临时故障租约守卫、16 组合失联回收真值表、双回收竞争、4 次崩溃隔离与重复到期扫描幂等。"""
 
     async def _run() -> None:
-        engine, session_factory = _make_session_factory(pg16_head_db)
+        engine, session_factory = _make_session_factory(pg_head_db)
         try:
             # 1. 验证 report_transient_failure 须持有有效租约且不递增 crash_count
             async with session_factory() as db:
@@ -864,11 +864,11 @@ def test_pr04_ac04_transient_failure_16_guard_reclaim_truth_table_and_poison_thr
     asyncio.run(_run())
 
 
-def test_pr04_ac05_v1_active_preserved_when_v2_fails_and_manual_retry_chain(pg16_head_db: str) -> None:
+def test_pr04_ac05_v1_active_preserved_when_v2_fails_and_manual_retry_chain(pg_head_db: str) -> None:
     """PR04-AC05：v1 生效期间 v2 在 STAGING/INDEXING/VERIFIED 失败均废弃未发布构建且保留 v1 指针，人工重试建立关联新 run。"""
 
     async def _run() -> None:
-        engine, session_factory = _make_session_factory(pg16_head_db)
+        engine, session_factory = _make_session_factory(pg_head_db)
         try:
             async with session_factory() as db:
                 await _seed_binding(db, tenant_id="t-ac05", kb_id="kb-ac05", active_generation=1)
@@ -1010,11 +1010,11 @@ def test_pr04_ac05_v1_active_preserved_when_v2_fails_and_manual_retry_chain(pg16
     asyncio.run(_run())
 
 
-def test_pr04_ac06_index_verification_proof_and_outbox_ack_cannot_publish(pg16_head_db: str) -> None:
+def test_pr04_ac06_index_verification_proof_and_outbox_ack_cannot_publish(pg_head_db: str) -> None:
     """PR04-AC06：缺块/错误代际/未刷新/过期尝试拒绝核验与发布；未核验构建不可发布；Outbox ACK 无法单独激活指针。"""
 
     async def _run() -> None:
-        engine, session_factory = _make_session_factory(pg16_head_db)
+        engine, session_factory = _make_session_factory(pg_head_db)
         try:
             async with session_factory() as db:
                 await _seed_binding(db, tenant_id="t-ac06", kb_id="kb-ac06", active_generation=1)
@@ -1162,11 +1162,11 @@ def test_pr04_ac06_index_verification_proof_and_outbox_ack_cannot_publish(pg16_h
     asyncio.run(_run())
 
 
-def test_pr04_ac07_concurrent_cancel_or_supersede_vs_publish_both_orders(pg16_head_db: str) -> None:
+def test_pr04_ac07_concurrent_cancel_or_supersede_vs_publish_both_orders(pg_head_db: str) -> None:
     """PR04-AC07：并发取消/取代与发布在两种提交顺序下终态唯一，终止先提交阻断发布，发布先提交返回 409/40921。"""
 
     async def _run() -> None:
-        engine, session_factory = _make_session_factory(pg16_head_db)
+        engine, session_factory = _make_session_factory(pg_head_db)
         try:
             async with session_factory() as db:
                 await _seed_binding(db, tenant_id="t-ac07", kb_id="kb-ac07", active_generation=1)
@@ -1332,11 +1332,11 @@ def test_pr04_ac07_concurrent_cancel_or_supersede_vs_publish_both_orders(pg16_he
     asyncio.run(_run())
 
 
-def test_pr04_ac08_delete_and_abolish_vs_late_publish_and_cascade_amends(pg16_head_db: str) -> None:
+def test_pr04_ac08_delete_and_abolish_vs_late_publish_and_cascade_amends(pg_head_db: str) -> None:
     """PR04-AC08：删除/废止立即撤销全代际读取资格、级联修订单、停用本体规则、保留历史成功任务且阻断迟到发布复活文档。"""
 
     async def _run() -> None:
-        engine, session_factory = _make_session_factory(pg16_head_db)
+        engine, session_factory = _make_session_factory(pg_head_db)
         try:
             async with session_factory() as db:
                 await _seed_binding(db, tenant_id="t-ac08", kb_id="kb-ac08", active_generation=1)
@@ -1627,11 +1627,11 @@ def test_pr04_ac08_delete_and_abolish_vs_late_publish_and_cascade_amends(pg16_he
     asyncio.run(_run())
 
 
-def test_pr04_ac09_replay_dead_outbox_target_audit_guards_and_delivered_immutable(pg16_head_db: str) -> None:
+def test_pr04_ac09_replay_dead_outbox_target_audit_guards_and_delivered_immutable(pg_head_db: str) -> None:
     """PR04-AC09：重放 DEAD 目标缺失权限/理由/幂等键均被拒绝，合法命令仅重开一次且 DELIVERED 不可重开。"""
 
     async def _run() -> None:
-        engine, session_factory = _make_session_factory(pg16_head_db)
+        engine, session_factory = _make_session_factory(pg_head_db)
         try:
             async with session_factory() as db:
                 ev_dead, _ = await enqueue_outbox_event_in_tx(
@@ -1767,11 +1767,11 @@ def test_pr04_ac09_replay_dead_outbox_target_audit_guards_and_delivered_immutabl
     asyncio.run(_run())
 
 
-def test_pr04_ac10_read_views_nullable_build_uid_degraded_outcome_and_schemas(pg16_head_db: str) -> None:
+def test_pr04_ac10_read_views_nullable_build_uid_degraded_outcome_and_schemas(pg_head_db: str) -> None:
     """PR04-AC10：验证认领前空 build_uid、降级成功（SUCCEEDED+DEGRADED）、旧版生效新版失败视图与 Pydantic 契约。"""
 
     async def _run() -> None:
-        engine, session_factory = _make_session_factory(pg16_head_db)
+        engine, session_factory = _make_session_factory(pg_head_db)
         try:
             async with session_factory() as db:
                 await _seed_binding(db, tenant_id="t-ac10", kb_id="kb-ac10", active_generation=1)

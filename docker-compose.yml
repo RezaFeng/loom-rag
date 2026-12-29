@@ -1,7 +1,7 @@
 name: ${COMPOSE_PROJECT_NAME:-ragpro_pr02}
 
 x-app-common: &app-common
-  image: ${RAGPRO_APP_IMAGE:-loom-rag:pr02-local}
+  image: ${RAGPRO_APP_IMAGE:-loom-rag:pr20-local}
   build:
     context: .
     dockerfile: Dockerfile
@@ -90,7 +90,7 @@ x-app-common: &app-common
 
 services:
   postgres:
-    image: ${RAGPRO_PG_IMAGE:-pgvector/pgvector:pg16@sha256:7b822b0aac60967beb1ea5e576b8602c94c300a157d187f385ae3e0da199b90a}
+    image: ${RAGPRO_PG_IMAGE:-public.ecr.aws/docker/library/postgres:19@sha256:a3b48114862b375a73475637947e96ac529f8833eb805f85e9b3c7257e5f03e8}
     pull_policy: if_not_present
     restart: unless-stopped
     environment:
@@ -100,9 +100,9 @@ services:
     ports:
       - "${RAGPRO_PG_PORT:-25432}:5432"
     volumes:
-      - pg_data:/var/lib/postgresql/data
+      - pg19_data:/var/lib/postgresql
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRESQL_USERNAME:-ragpro} -d ${POSTGRESQL_DATABASE:-loom_rag}"]
+      test: ["CMD-SHELL", "psql -U ${POSTGRESQL_USERNAME:-ragpro} -d ${POSTGRESQL_DATABASE:-loom_rag} -Atc 'SHOW server_version_num' | grep -qx 190000"]
       interval: 5s
       timeout: 5s
       retries: 20
@@ -149,7 +149,7 @@ services:
       start_period: 10s
 
   opensearch:
-    image: ${RAGPRO_OPENSEARCH_IMAGE:-opensearchproject/opensearch:2.18.0@sha256:7f6fa1efee8f39e94ca30a0a31f95d866c8a99f25a86e6cf6691142d1eab4f9e}
+    image: ${RAGPRO_OPENSEARCH_IMAGE:-public.ecr.aws/opensearchproject/opensearch:3.10.1@sha256:e4376b22e50c281676aba06a35eefcb28c6481d956ac751c71f2a4551eb4a108}
     pull_policy: if_not_present
     restart: unless-stopped
     environment:
@@ -161,9 +161,9 @@ services:
     ports:
       - "${RAGPRO_OPENSEARCH_PORT:-29200}:9200"
     volumes:
-      - opensearch_data:/usr/share/opensearch/data
+      - opensearch310_data:/usr/share/opensearch/data
     healthcheck:
-      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9200/_cluster/health | grep -Eq '\"status\":\"(green|yellow)\"'"]
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9200/ | grep -Eq '\"number\" *: *\"3[.]10[.]1\"' && curl -fsS http://127.0.0.1:9200/_cluster/health | grep -Eq '\"status\":\"(green|yellow)\"'"]
       interval: 5s
       timeout: 5s
       retries: 30
@@ -280,7 +280,7 @@ services:
         condition: service_healthy
 
 volumes:
-  pg_data:
+  pg19_data:
   redis_data:
   rustfs_data:
-  opensearch_data:
+  opensearch310_data:

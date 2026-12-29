@@ -1,21 +1,21 @@
 # PR02 可重复多进程运行清单（RUNTIME MANIFEST）
 
-本文档定义 `loom-rag` 在真实依赖拓扑（PostgreSQL 16 + Redis 7 + RustFS + OpenSearch）下的同一镜像多进程启动清单、锁定镜像摘要、端口与存储约定、环境变量分类、启停/离线包/浏览器校验流程以及故障注入与恢复操作，对应规格见 [PR02 可重复环境](specs/PR02-runtime-infrastructure.md)。
+本文档定义 `loom-rag` 在真实依赖拓扑（PostgreSQL 19.0 + Redis 7 + RustFS + OpenSearch）下的同一镜像多进程启动清单、锁定镜像摘要、端口与存储约定、环境变量分类、启停/离线包/浏览器校验流程以及故障注入与恢复操作，对应规格见 [PR02 可重复环境](specs/PR02-runtime-infrastructure.md)。
 
 ---
 
 ## 1. 镜像与进程拓扑（全部锁定 `sha256` 摘要，禁止 `:latest`）
 
-应用侧使用单一镜像 `loom-rag:pr02-local`（由仓库根目录 [Dockerfile](../Dockerfile) 构建，基础镜像锁定为 `python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64` 与 `ghcr.io/astral-sh/uv:0.11.16@sha256:88bc6eb1ccd4b82efd0e1b530caffabddf50dc2bf612e66c14ea25b8ee8a4d3d`；构建期执行 `scripts/pr02_runtime.py verify-lockfile` 强校验已安装依赖与 `uv.lock` 一致并写入 `/app/BUILD_METADATA.json`），通过 [docker-compose.yml](../docker-compose.yml) 启动 4 个基础服务与 7 个独立应用进程角色。
+应用侧使用单一镜像 `loom-rag:pr20-local`（由仓库根目录 [Dockerfile](../Dockerfile) 构建，基础镜像锁定为 `python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64` 与 `ghcr.io/astral-sh/uv:0.11.16@sha256:88bc6eb1ccd4b82efd0e1b530caffabddf50dc2bf612e66c14ea25b8ee8a4d3d`；构建期执行 `scripts/pr02_runtime.py verify-lockfile` 强校验已安装依赖与 `uv.lock` 一致并写入 `/app/BUILD_METADATA.json`），通过 [docker-compose.yml](../docker-compose.yml) 启动 4 个基础服务与 7 个独立应用进程角色。
 
 ### 1.1 基础设施服务
 
 | 服务 | 锁定镜像与摘要 | 拉取策略 | 默认宿主机端口 | 持久化卷 | 健康检查 |
 | --- | --- | --- | --- | --- | --- |
-| `postgres` | `pgvector/pgvector:pg16@sha256:7b822b0aac60967beb1ea5e576b8602c94c300a157d187f385ae3e0da199b90a` | `if_not_present` | `25432 -> 5432` | `pg_data` | `pg_isready -U ragpro -d loom_rag` |
+| `postgres` | `public.ecr.aws/docker/library/postgres:19@sha256:a3b48114862b375a73475637947e96ac529f8833eb805f85e9b3c7257e5f03e8` | `if_not_present` | `25432 -> 5432` | `pg19_data` | `SHOW server_version_num 返回 190000` |
 | `redis` | `redis:7.4-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe` | `if_not_present` | `26379 -> 6379` | `redis_data` | `redis-cli ping` |
 | `rustfs` | `rustfs/rustfs@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c` | `if_not_present` | `29000 -> 9000`（S3）<br>`29001 -> 9001`（控制台） | `rustfs_data` | `curl --fail http://127.0.0.1:9000/health/ready` |
-| `opensearch` | `opensearchproject/opensearch:2.18.0@sha256:7f6fa1efee8f39e94ca30a0a31f95d866c8a99f25a86e6cf6691142d1eab4f9e` | `if_not_present` | `29200 -> 9200` | `opensearch_data` | `curl -fsS http://127.0.0.1:9200/_cluster/health` |
+| `opensearch` | `public.ecr.aws/opensearchproject/opensearch:3.10.1@sha256:e4376b22e50c281676aba06a35eefcb28c6481d956ac751c71f2a4551eb4a108` | `if_not_present` | `29200 -> 9200` | `opensearch310_data` | `curl -fsS http://127.0.0.1:9200/_cluster/health` |
 
 > 默认工程名为 `COMPOSE_PROJECT_NAME=ragpro_pr02`，宿主机端口避开常见端口（`8000`、`15433`、`18080`、`19000`、`19001`、`5180`），所有清理操作必须严格限定在 `-p <project>` 内。
 
@@ -25,10 +25,10 @@
 | --- | --- | --- | --- |
 | `init` | `python scripts/pr02_runtime.py bootstrap` | 一次性初始化：配置预检、Alembic 升级、创建 RustFS 三桶、校验 OpenSearch/Redis | 无 |
 | `api` | `uvicorn app.main:app --host 0.0.0.0 --port 8080` | 在线 HTTP/MCP/Dify 接口与 `/console/` 静态托管；禁止后台接管解析 | `28080 -> 8080` |
-| `worker-p1` | `celery -A app.tasks.celery_app:celery_app worker -Q p1_fasttrack -c 2 -l info -n worker-p1@%h` | P1 交互式实时入库队列消费者 | 无 |
-| `worker-p2` | `celery -A app.tasks.celery_app:celery_app worker -Q p2_bulk -c 2 -l info -n worker-p2@%h` | P2 批量导入与回填队列消费者 | 无 |
+| `worker-p1` | `celery -A app.tasks.celery_app:celery_app worker -Q p1_fasttrack --autoscale=2,1 -l info -n worker-p1@%h` | P1 交互式实时入库队列消费者 | 无 |
+| `worker-p2` | `celery -A app.tasks.celery_app:celery_app worker -Q p2_bulk --autoscale=2,1 -l info -n worker-p2@%h` | P2 批量导入与回填队列消费者 | 无 |
 | `worker-maintenance` | `celery -A app.tasks.celery_app:celery_app worker -Q maintenance -c 1 -l info -n worker-maint@%h` | 运维巡检、对账、孤儿清理与队列探针消费者 | 无 |
-| `beat` | `celery -A app.tasks.celery_app:celery_app beat -l info` | 周期性调度发件箱投递、僵死任务对账与对象巡检至 `maintenance` 队列 | 无 |
+| `beat` | `celery -A app.tasks.celery_app:celery_app beat -l info` | 周期性调度对象巡检至 `maintenance` 队列 | 无 |
 | `pg-dispatcher` | `python -m app.tasks.pg_dispatcher` | 独立 PG 事务发件箱与对账轮询守护进程 | 无 |
 
 ---
@@ -39,11 +39,11 @@
   - `kb-raw`：原始文件按 SHA-256 去重存储
   - `kb-docpack`：单文档 Indexed ZIP64 归档包
   - `kb-parquet`：结构化表格 Parquet 产物
-- **OpenSearch 索引命名与版本协商**：`kb_chunks_<tenant_id>_<kb_id>`（由入库/检索按租户与知识库隔离创建）。当前 PR02 基线镜像锁定为 `opensearchproject/opensearch:2.18.0@sha256:7f6fa1efee8f39e94ca30a0a31f95d866c8a99f25a86e6cf6691142d1eab4f9e`，`OpenSearchGateway` 通过 `info()` 自动协商集群主版本（2.x 使用 `knn: true` + `faiss/innerproduct`，3.x 启用 `zstd_no_dict` + `knn.derived_source.enabled` + `cosinesimil`）。严格集成模式下禁用本地索引静默回退，OpenSearch 异常直接返回 `503 / 50310`。
+- OpenSearch 3.10.1 所有节点须加载 opensearch-knn 3.10.1.0。就绪检查核验切块映射、维度和分片。默认单主分片、零副本，使用 zstd_no_dict、derived source 和 Faiss HNSW 余弦距离，磁盘模式 32x。驱动锁定 opensearch-py 3.2.0 和 asyncpg 0.32.0。
 - **Celery 显式三队列与远端注册核验**：
   - `p1_fasttrack`：`loom_rag.ingest.run_document`、`loom_rag.runtime.queue_probe`
   - `p2_bulk`：`loom_rag.ingest.run_document`、`loom_rag.runtime.queue_probe`
-  - `maintenance`：`loom_rag.runtime.queue_probe`、`loom_rag.dispatch_outbox_batch`、`loom_rag.reconcile_orphan_objects`
+  - `maintenance`：`loom_rag.runtime.queue_probe`、`loom_rag.reconcile_orphan_objects`
 
 ---
 
@@ -74,16 +74,16 @@
 
 ```bash
 # 在线或复用 BuildKit uv 缓存构建（构建期自动运行 verify-lockfile 并写入 BUILD_METADATA.json）
-docker build --build-arg GIT_COMMIT_SHA="$(git rev-parse --short HEAD)" -t loom-rag:pr02-local .
+docker build --build-arg GIT_COMMIT_SHA="$(git rev-parse --short HEAD)" -t loom-rag:pr20-local .
 
 # 离线构建（同构 Linux x86_64 Python 3.12 宿主机预同步 --no-dev 虚拟环境，完全断网）
 UV_PROJECT_ENVIRONMENT=/tmp/ragpro-prod-venv uv sync --frozen --no-dev --no-install-project --offline
-docker build --network=none --build-arg GIT_COMMIT_SHA="$(git rev-parse --short HEAD)" --build-context prebuilt_venv=/tmp/ragpro-prod-venv -t loom-rag:pr02-local .
+docker build --network=none --build-arg GIT_COMMIT_SHA="$(git rev-parse --short HEAD)" --build-context prebuilt_venv=/tmp/ragpro-prod-venv -t loom-rag:pr20-local .
 rm -rf /tmp/ragpro-prod-venv
 
 # 离线构建（同版本 uv 缓存或已准备 vendor/wheels/）
-docker build --network=none --build-context uv_cache="${HOME}/.cache/uv" -t loom-rag:pr02-local .
-docker build --network=none --build-arg UV_OFFLINE=1 -t loom-rag:pr02-local .
+docker build --network=none --build-context uv_cache="${HOME}/.cache/uv" -t loom-rag:pr20-local .
+docker build --network=none --build-arg UV_OFFLINE=1 -t loom-rag:pr20-local .
 
 # 独立校验本地环境与 uv.lock 一致性
 uv run --no-sync --offline python scripts/pr02_runtime.py verify-lockfile
@@ -137,7 +137,7 @@ uv run --no-sync --offline python scripts/pr02_runtime.py verify-console-browser
 ### 4.4 重启（保留数据）、停止与隔离清理
 
 ```bash
-# 仅重启应用或全栈（保留 pg_data / redis_data / rustfs_data / opensearch_data）
+# 仅重启应用或全栈（保留 pg19_data / redis_data / rustfs_data / opensearch310_data）
 docker compose -p ragpro_pr02 restart api
 docker compose -p ragpro_pr02 down && docker compose -p ragpro_pr02 --env-file .env.compose up -d --no-build
 
@@ -163,5 +163,12 @@ docker compose -p ragpro_pr02 down -v
 
 ### 迁移失败与快照恢复
 
-- 若 `init` 阶段的 `alembic upgrade head` 失败，容器退出为非零状态并阻止 `api` 与 Worker 启动；保留 `pg_data` 卷与 `docker compose -p ragpro_pr02 logs init` 日志用于排查。
+- 若 `init` 阶段的 `alembic upgrade head` 失败，容器退出为非零状态并阻止 `api` 与 Worker 启动；保留 `pg19_data` 卷与 `docker compose -p ragpro_pr02 logs init` 日志用于排查。
 - 生产/预发布升级前使用 `pg_dump -Fc` 导出隔离快照；回退时停止应用进程并按快照 `pg_restore --clean` 还原后，再以目标镜像重新执行 `bootstrap`。
+
+## PR20 升级与恢复
+
+1. 记录源库版本、扩展、时区、排序规则、角色授权、序列、Alembic revision、行数与在途任务。冻结写入并记录最后提交的业务事件与构建清单。保留旧卷，准备匹配的角色。确认无 vector 类型依赖后用源端 pg_dump -Fc 导出，在新项目的 PG19 空库以 pg_restore --exit-on-error 恢复。PG19 卷挂载 /var/lib/postgresql。
+2. 在新库运行 alembic upgrade head 和 alembic check，核对版本、幂等键、审计、约束、序列与权限。使用新搜索卷，按生效清单从 RustFS DocPack 重建，核对查询、撤权及删除。分别确认 PG 和搜索水位后才恢复写入。
+3. 核对交付方提供的 SHA256SUMS，使用同版本的 offline-bundle --mode load 校验清单和镜像 ID。配置模型网关、凭据和端口后执行 docker compose --env-file .env.compose up -d --pull never --no-build。
+4. 切换中断时维持冻结。若已有新写入，先在隔离副本按业务事件顺序回放新增、换版、标签、撤权与删除，再以最后写入水位检查幂等键和生效清单。回退需要恢复匹配的应用、数据库和索引，增量无法对齐时保持冻结。

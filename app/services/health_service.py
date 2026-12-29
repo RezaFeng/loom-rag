@@ -9,8 +9,6 @@ import os
 from collections.abc import Sequence
 from typing import Any, Protocol
 
-from sqlalchemy import text
-
 from app.core.config import BaseConfig
 from app.core.enums import ServiceStatus, SystemCapability
 from app.db import session as db_session
@@ -77,11 +75,11 @@ def evaluate_liveness(settings: BaseConfig) -> LivenessStatusOut:
 
 
 async def _probe_database(settings: BaseConfig, timeout_seconds: float) -> ComponentHealthOut:
-    """通过只读 SELECT 1 主动探测数据库连接池可用性。"""
+    """核对数据库连接和运行版本。"""
 
     async def _run_select() -> None:
         async with db_session.engine.connect() as conn:
-            await conn.execute(text("SELECT 1"))
+            await db_session.check_database_runtime(conn)
 
     try:
         await asyncio.wait_for(_run_select(), timeout=timeout_seconds)

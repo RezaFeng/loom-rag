@@ -1023,7 +1023,7 @@ dev = [
 requires-dist = [
     { name = "aiosqlite", specifier = ">=0.20,<1" },
     { name = "alembic", specifier = ">=1.15,<2" },
-    { name = "asyncpg", specifier = ">=0.30,<1" },
+    { name = "asyncpg", specifier = "==0.32.0" },
     { name = "beautifulsoup4", specifier = ">=4.12,<5" },
     { name = "boto3", specifier = ">=1.35,<2" },
     { name = "celery", extras = ["redis"], specifier = ">=5.4,<6" },
@@ -1037,7 +1037,7 @@ requires-dist = [
     { name = "mcp", specifier = ">=1.6,<2" },
     { name = "mineru-vl-utils", specifier = ">=2.1.1,<3" },
     { name = "office-oxide", specifier = ">=0.1.17,<0.2" },
-    { name = "opensearch-py", extras = ["async"], specifier = ">=2.8,<4" },
+    { name = "opensearch-py", extras = ["async"], specifier = "==3.2.0" },
     { name = "opentelemetry-api", specifier = ">=1.28,<2" },
     { name = "opentelemetry-sdk", specifier = ">=1.28,<2" },
     { name = "pdfplumber", specifier = ">=0.11.11,<0.12" },

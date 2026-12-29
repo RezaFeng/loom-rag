@@ -22,7 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.components.builtin import build_ingest_handlers, ensure_builtin_operators_registered
 from app.core.config import BaseConfig, get_config
-from app.core.custom_exception import CustomException
+from app.core.custom_exception import CustomException, QoSDeferred, QoSWeightError
 from app.core.enums import (
     DocumentIngestStatus,
     IngestOutcome,
@@ -40,7 +40,7 @@ from app.documents.window_runner import (
 )
 from app.integrations.model_gateway import ModelGatewayClient
 from app.integrations.opensearch import DEFAULT_DENSE_VECTOR_DIM, OpenSearchGateway
-from app.integrations.qos import QoSDeferred, QoSGovernor, QoSWeightError
+from app.integrations.qos import QoSGovernor
 from app.integrations.storage import RustFSClient
 from app.integrations.vision_spi import VisionProviderRegistry
 from app.models.document import KbDocument, KbDocVersion, KbIngestRun

@@ -9,10 +9,13 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from loguru import logger
+from opensearchpy.exceptions import RequestError
 
 _INDEX_SEGMENT_SANITIZE_PATTERN = re.compile(r"[^a-z0-9_-]+")
 DENSE_VECTOR_FIELD = "dense_vec"
 DEFAULT_DENSE_VECTOR_DIM = 1024
+OPENSEARCH_VERSION = "3.10.1"
+KNN_PLUGIN_VERSION = "3.10.1.0"
 
 
 def build_chunk_index_name(tenant_id: str, kb_id: str) -> str:
@@ -35,15 +38,13 @@ def build_chunk_index_mapping(
     dimension: int = DEFAULT_DENSE_VECTOR_DIM,
     number_of_shards: int = 1,
     number_of_replicas: int = 0,
-    server_major_version: int = 2,
 ) -> dict[str, Any]:
-    """按 OpenSearch 主版本构造切块索引设置与 dense_vec kNN 映射（兼容 2.x 与 3.x）。
+    """构造 OpenSearch 3.10.1 切块索引与稠密向量映射。
 
     Args:
         dimension: ``dense_vec`` kNN 向量维度，默认 1024。
         number_of_shards: 主分片数量。
         number_of_replicas: 副本分片数量。
-        server_major_version: OpenSearch 集群主版本号，默认 2（兼容 2.18.0）。
 
     Returns:
         可直接传入 ``indices.create(body=...)`` 的 OpenSearch 索引配置字典。
@@ -54,39 +55,24 @@ def build_chunk_index_mapping(
         "number_of_replicas": max(0, int(number_of_replicas)),
         "knn": True,
     }
-    if server_major_version >= 3:
-        index_settings["codec"] = "zstd_no_dict"
-        index_settings["knn.derived_source.enabled"] = True
-        dense_vec_mapping: dict[str, Any] = {
-            "type": "knn_vector",
-            "dimension": resolved_dim,
-            "data_type": "float",
-            "mode": "on_disk",
-            "compression_level": "32x",
-            "space_type": "cosinesimil",
-            "method": {
-                "name": "hnsw",
-                "engine": "faiss",
-                "parameters": {
-                    "ef_construction": 128,
-                    "m": 16,
-                },
+    index_settings["codec"] = "zstd_no_dict"
+    index_settings["knn.derived_source.enabled"] = True
+    dense_vec_mapping: dict[str, Any] = {
+        "type": "knn_vector",
+        "dimension": resolved_dim,
+        "data_type": "float",
+        "mode": "on_disk",
+        "compression_level": "32x",
+        "space_type": "cosinesimil",
+        "method": {
+            "name": "hnsw",
+            "engine": "faiss",
+            "parameters": {
+                "ef_construction": 128,
+                "m": 16,
             },
-        }
-    else:
-        dense_vec_mapping = {
-            "type": "knn_vector",
-            "dimension": resolved_dim,
-            "method": {
-                "name": "hnsw",
-                "space_type": "innerproduct",
-                "engine": "faiss",
-                "parameters": {
-                    "ef_construction": 128,
-                    "m": 16,
-                },
-            },
-        }
+        },
+    }
 
     return {
         "settings": {
@@ -118,6 +104,29 @@ def build_chunk_index_mapping(
             },
         },
     }
+
+
+def _validate_chunk_index(index: str, actual: dict[str, Any], expected: dict[str, Any]) -> None:
+    """核对 flat_settings 和字段契约，处理 OpenSearch 返回时省略的默认属性。"""
+    settings = actual["settings"]
+    for key, value in expected["settings"]["index"].items():
+        if settings.get(f"index.{key}") != str(value).lower():
+            raise RuntimeError(f"OpenSearch 索引 {index} 设置不匹配: {key}")
+    mappings = actual["mappings"]
+    if mappings.get("_source", {}).get("enabled") is False:
+        raise RuntimeError(f"OpenSearch 索引 {index} 已禁用 _source")
+    for field_name, definition in expected["mappings"]["properties"].items():
+        field_mapping = dict(mappings["properties"].get(field_name, {}))
+        if field_name == DENSE_VECTOR_FIELD:
+            field_mapping.setdefault("data_type", "float")
+            method = dict(field_mapping.get("method", {}))
+            if method.pop("space_type", definition["space_type"]) != definition["space_type"]:
+                raise RuntimeError(f"OpenSearch 索引 {index} 距离不匹配")
+            field_mapping["method"] = method
+        elif field_name == "chunk_text":
+            field_mapping.setdefault("index_options", "positions")
+        if field_mapping != definition:
+            raise RuntimeError(f"OpenSearch 索引 {index} 映射不匹配: {field_name}")
 
 
 RETRYABLE_HTTP_STATUSES = frozenset(
@@ -255,6 +264,7 @@ class OpenSearchGateway:
         verify_certs: bool = False,
         timeout_seconds: float = 10.0,
         client: Any | None = None,
+        embedding_dimension: int = DEFAULT_DENSE_VECTOR_DIM,
     ) -> None:
         """初始化 OpenSearch 连接参数与可选的外部异步客户端。"""
         self.hosts = list(hosts) if hosts else ["http://127.0.0.1:9200"]
@@ -263,12 +273,13 @@ class OpenSearchGateway:
         self.verify_certs = bool(verify_certs)
         self.timeout_seconds = float(timeout_seconds)
         self._client = client
-        self._server_major_version: int | None = None
+        self.embedding_dimension = embedding_dimension
 
     @classmethod
     def from_settings(cls, settings: Any) -> "OpenSearchGateway":
         """根据应用配置构造 OpenSearchGateway 实例。"""
         return cls(
+            embedding_dimension=settings.MODEL_EMBEDDING_DIMENSIONS,
             hosts=getattr(settings, "OPENSEARCH_HOSTS", ["http://127.0.0.1:9200"]),
             username=getattr(settings, "OPENSEARCH_USERNAME", ""),
             password=getattr(settings, "OPENSEARCH_PASSWORD", ""),
@@ -336,18 +347,19 @@ class OpenSearchGateway:
         Returns:
             若本次实际触发了索引创建返回 ``True``，已存在时返回 ``False``。
         """
-        client = self._get_client()
-        indices_api = client.indices
-        exists = await indices_api.exists(index=index)
-        if exists:
-            return False
-        try:
-            await indices_api.create(index=index, body=body)
-            return True
-        except Exception as exc:
-            if "resource_already_exists_exception" in str(exc).lower():
-                return False
-            raise
+        await self._validate_cluster()
+        indices = self._get_client().indices
+        created = False
+        if not await indices.exists(index=index):
+            try:
+                await indices.create(index=index, body=body)
+                created = True
+            except RequestError as exc:
+                if exc.error != "resource_already_exists_exception":
+                    raise
+        metadata = await indices.get(index=index, params={"flat_settings": "true"})
+        _validate_chunk_index(index, metadata[index], body)
+        return created
 
     async def refresh_index(self, *, index: str) -> dict[str, Any]:
         """显式触发目标索引刷新以保证新写入切块在后续核验查询中立即可见。"""
@@ -430,26 +442,35 @@ class OpenSearchGateway:
                 return 0
             raise
 
-    async def detect_server_major_version(self) -> int:
-        """探测并缓存 OpenSearch 集群主版本号。"""
-        if self._server_major_version is not None:
-            return self._server_major_version
-
+    async def _validate_cluster(self) -> None:
+        """每个节点都必须运行锁定版本并加载对应 k-NN 插件。"""
         client = self._get_client()
-        payload = await client.info()
-        major = int(payload["version"]["number"].split(".", 1)[0])
-        if major not in {2, 3}:
-            raise ValueError(f"不支持的 OpenSearch 主版本 {major}")
-        self._server_major_version = major
-        return major
+        version = (await client.info())["version"]
+        if version["distribution"] != "opensearch" or version["number"] != OPENSEARCH_VERSION:
+            raise RuntimeError(f"需要 OpenSearch {OPENSEARCH_VERSION}")
+        response = await client.nodes.info(metric="plugins")
+        nodes = response["nodes"]
+        if not nodes or response["_nodes"]["total"] != len(nodes) or response["_nodes"]["failed"]:
+            raise RuntimeError("OpenSearch 节点信息不完整")
+        for node_id, node in nodes.items():
+            plugins = {plugin["name"]: plugin["version"] for plugin in node["plugins"]}
+            if node["version"] != OPENSEARCH_VERSION or plugins.get("opensearch-knn") != KNN_PLUGIN_VERSION:
+                raise RuntimeError(f"OpenSearch 节点 {node_id} 版本或 k-NN 插件不匹配")
 
     async def ping(self) -> bool:
-        """探测 OpenSearch 集群连通性。"""
+        """就绪前核对所有切块索引，允许新集群尚未创建索引。"""
         try:
-            client = self._get_client()
-            return bool(await client.ping())
+            await self._validate_cluster()
+            metadata = await self._get_client().indices.get(
+                index="kb_chunks_*",
+                params={"flat_settings": "true", "allow_no_indices": "true", "expand_wildcards": "all"},
+            )
+            expected = build_chunk_index_mapping(dimension=self.embedding_dimension)
+            for index, actual in metadata.items():
+                _validate_chunk_index(index, actual, expected)
+            return True
         except Exception as exc:  # noqa: BLE001
-            logger.warning(f"OpenSearch 连通性探测失败: {exc}")
+            logger.warning(f"OpenSearch 就绪检查失败: {exc}")
             return False
 
     async def close(self) -> None:
@@ -483,12 +504,10 @@ async def ensure_chunk_index(
     Returns:
         本次新建索引返回 ``True``，已存在返回 ``False``。
     """
-    server_major_version = await gateway.detect_server_major_version()
     index_name = build_chunk_index_name(tenant_id, kb_id)
     mapping_body = build_chunk_index_mapping(
         dimension=dimension,
         number_of_shards=number_of_shards,
         number_of_replicas=number_of_replicas,
-        server_major_version=server_major_version,
     )
     return await gateway.ensure_index(index=index_name, body=mapping_body)

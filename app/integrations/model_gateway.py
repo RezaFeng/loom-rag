@@ -16,8 +16,9 @@ from typing import Any
 import httpx
 from loguru import logger
 
+from app.core.custom_exception import QoSDeferred
 from app.core.enums import CircuitCompartment, QoSPriority
-from app.integrations.qos import WEIGHT_TEXT_UNIT, LeaseToken, QoSDeferred, QoSGovernor
+from app.integrations.qos import WEIGHT_TEXT_UNIT, LeaseToken, QoSGovernor
 
 HARD_RERANK_BUDGET_MS = 450
 _MODELS_CACHE_TTL_SECONDS = 30.0

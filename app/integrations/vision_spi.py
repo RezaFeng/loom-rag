@@ -27,10 +27,10 @@ from mineru_vl_utils.post_process.otsl2html import convert_otsl_to_html
 from PIL import Image
 from pydantic import BaseModel, Field, ValidationError
 
-from app.core.custom_exception import CustomException
+from app.core.custom_exception import CustomException, QoSDeferred, QoSWeightError
 from app.core.enums import BBoxPrecision, CircuitCompartment, CircuitState, QoSPriority, VisionProviderKind
 from app.integrations.model_gateway import ModelGatewayClient, ModelGatewayError
-from app.integrations.qos import WEIGHT_TEXT_UNIT, WEIGHT_VLM_ELEMENT, WEIGHT_VLM_PAGE, LeaseToken, QoSDeferred, QoSGovernor, QoSWeightError
+from app.integrations.qos import WEIGHT_TEXT_UNIT, WEIGHT_VLM_ELEMENT, WEIGHT_VLM_PAGE, LeaseToken, QoSGovernor
 from app.integrations.storage import RustFSClient
 from app.utils.html_table import (
     fade_red_seal_for_ocr,

@@ -20,6 +20,7 @@ from zoneinfo import ZoneInfo
 from loguru import logger
 from redis.exceptions import RedisError
 
+from app.core.custom_exception import QoSDeferred, QoSWeightError
 from app.core.enums import CircuitCompartment, CircuitState, QoSPriority
 
 WEIGHT_VLM_PAGE = 3
@@ -31,20 +32,6 @@ THROTTLE_STATUS_CODES = frozenset(
         503,
     },
 )
-
-
-class QoSDeferred(RuntimeError):
-    """Transient admission failure with a delay for the PG scheduler."""
-
-    def __init__(self, reason: str, retry_after_seconds: int = 5) -> None:
-        """Store the deferral reason and the scheduler delay."""
-        super().__init__(reason)
-        self.reason = reason
-        self.retry_after_seconds = retry_after_seconds
-
-
-class QoSWeightError(ValueError):
-    """The requested weight can never fit into the configured pool tier."""
 
 
 _REDIS_CLOCK = """

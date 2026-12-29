@@ -78,7 +78,7 @@ class _ParityAsyncOpenSearchClient(OpenSearchTestClient):
             action_name, meta = next(iter(action_obj.items()))
             index_name = str(meta.get("_index") or "")
             doc_id = str(meta.get("_id") or "")
-            bucket = self.indices.setdefault(index_name, {})
+            bucket = self.indices.docs.setdefault(index_name, {})
 
             if action_name == "index":
                 source_doc = body[idx] if idx < len(body) else {}
@@ -243,7 +243,7 @@ class _ParityAsyncOpenSearchClient(OpenSearchTestClient):
 
         size = int(body.get("size", 10))
         query = body.get("query", {})
-        bucket = self.indices.get(index, {})
+        bucket = self.indices.docs.get(index, {})
 
         scored_hits: list[tuple[float, str, dict[str, Any]]] = []
         for doc_id, source in bucket.items():
@@ -318,7 +318,7 @@ def _ingest_parity_corpus(
     # 人为在 fake_os 中回注残留的 v1 旧构建脏块，验证 O(K) PG 门控与 1 次排除重召回零泄露
     index_name = f"kb_chunks_{tenant_id}_{kb_id}"
     stale_text = "旧版参数表 LEGACY_V1_MARKER99 服务级别参数表 核心检索P99延迟 900ms"
-    fake_os.indices.setdefault(index_name, {})["stale-v1-ghost-chunk"] = {
+    fake_os.indices.docs.setdefault(index_name, {})["stale-v1-ghost-chunk"] = {
         "chunk_uid": "stale-v1-ghost-chunk",
         "tenant_id": tenant_id,
         "kb_id": kb_id,

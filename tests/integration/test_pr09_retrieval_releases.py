@@ -2,7 +2,7 @@
 # @Time    : 2026-12-27 01:15:00
 # @Author  : yangyuexiong
 # @File    : test_pr09_retrieval_releases.py
-"""PR09 真实 PG16 + RustFS + OpenSearch 方案演进、双代际回填/切流/回滚与检索质量评测集成验收（PR09-AC01..AC08）。"""
+"""PR09 真实 PG + RustFS + OpenSearch 方案演进、双代际回填/切流/回滚与检索质量评测集成验收（PR09-AC01..AC08）。"""
 
 from __future__ import annotations
 
@@ -64,10 +64,11 @@ from app.services.releases import (
     validate_and_preview_release,
 )
 from app.utils.uuid_tools import generate_uuid7
+from tests.fakes import DeterministicEmbeddingGateway
 
 pytestmark = pytest.mark.skipif(
     os.getenv("KB_RUN_REAL_INTEGRATION") != "1",
-    reason="仅在显式开启 KB_RUN_REAL_INTEGRATION=1 的真实 PG16 + RustFS + OpenSearch 集成环境运行",
+    reason="仅在显式开启 KB_RUN_REAL_INTEGRATION=1 的真实 PG + RustFS + OpenSearch 集成环境运行",
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -255,6 +256,7 @@ async def _upload_and_publish_markdown(
 
     result = await run_ingest_worker_job(
         session_factory,
+        model_gateway=DeterministicEmbeddingGateway(),
         tenant_id=tenant_id,
         kb_id=kb_id,
         doc_uid=doc_uid,
@@ -747,6 +749,7 @@ async def _run_pr09_ac04_ac05_ac06_ac08() -> None:
         async with session_factory() as db:
             catch_up = await catch_up_generation_watermark(
                 db,
+                model_gateway=DeterministicEmbeddingGateway(),
                 storage=storage,
                 opensearch_gateway=os_gw,
                 tenant_id=tenant_id,
@@ -797,6 +800,7 @@ async def _run_pr09_ac04_ac05_ac06_ac08() -> None:
         async with session_factory() as db:
             rebuild_summary = await rebuild_index_from_published_manifests(
                 db,
+                model_gateway=DeterministicEmbeddingGateway(),
                 tenant_id=tenant_id,
                 kb_id=kb_id,
                 generation=2,
@@ -845,6 +849,7 @@ async def _run_pr09_ac04_ac05_ac06_ac08() -> None:
             # Restore gen 2 chunk parity via catch-up
             await catch_up_generation_watermark(
                 db,
+                model_gateway=DeterministicEmbeddingGateway(),
                 storage=storage,
                 opensearch_gateway=os_gw,
                 tenant_id=tenant_id,
@@ -953,6 +958,7 @@ async def _run_pr09_ac04_ac05_ac06_ac08() -> None:
             # Catch up gen 1 so Doc E is present and Doc C is removed
             await catch_up_generation_watermark(
                 db,
+                model_gateway=DeterministicEmbeddingGateway(),
                 storage=storage,
                 opensearch_gateway=os_gw,
                 tenant_id=tenant_id,
@@ -1023,7 +1029,7 @@ def test_pr09_ac04_ac05_ac06_ac08_dual_generation_lifecycle_and_pr07_dom_004() -
 
 
 async def _run_pr09_ac07() -> None:
-    """PR09-AC07: 在真实 PG16 + RustFS + OpenSearch 上回放冻结中英文标注语料，输出 Recall@20/nDCG@10/出处/精确条款首位/P95/P99。"""
+    """PR09-AC07: 在真实 PG + RustFS + OpenSearch 上回放冻结中英文标注语料，输出 Recall@20/nDCG@10/出处/精确条款首位/P95/P99。"""
     db_name = f"{PG_TEST_DB}_ac07"
     tenant_id = "t-pr09-eval"
     kb_id = f"kb-pr09-eval-{generate_uuid7()[:8]}"
@@ -1095,5 +1101,5 @@ async def _run_pr09_ac07() -> None:
 
 
 def test_pr09_ac07_reproducible_retrieval_evaluation_harness() -> None:
-    """PR09-AC07: 在真实 PG16 + RustFS + OpenSearch 上回放冻结中英文标注语料，输出 Recall@20/nDCG@10/出处/精确条款首位/P95/P99。"""
+    """PR09-AC07: 在真实 PG + RustFS + OpenSearch 上回放冻结中英文标注语料，输出 Recall@20/nDCG@10/出处/精确条款首位/P95/P99。"""
     asyncio.run(_run_pr09_ac07())

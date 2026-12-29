@@ -261,37 +261,61 @@ async def submit_with_test_worker(db: AsyncSession, **submission: Any) -> dict[s
 
 
 class ExistingIndexGateway:
-    """显式模拟索引已存在的 OpenSearch 2.x 网关。"""
-
-    async def detect_server_major_version(self) -> int:
-        """固定为当前集成基线版本。"""
-        return 2
+    """显式模拟索引已存在的 OpenSearch 网关。"""
 
     async def ensure_index(self, *, index: str, body: dict[str, Any]) -> bool:
         """索引已存在，无需创建。"""
         return False
 
 
-class MemoryIndices(dict[str, dict[str, dict[str, Any]]]):
-    """可按真实客户端协议探测和创建的内存索引。"""
+class MemoryIndices:
+    """分别存放索引定义和文档，按 OpenSearch 的 flat_settings 返回元数据。"""
+
+    def __init__(self) -> None:
+        """初始化独立索引与文档集合。"""
+        self.created_indices: dict[str, dict[str, Any]] = {}
+        self.docs: dict[str, dict[str, dict[str, Any]]] = {}
 
     async def exists(self, *, index: str) -> bool:
-        """按名称检查索引。"""
-        return index in self
+        """判断索引是否存在。"""
+        return index in self.created_indices
 
     async def create(self, *, index: str, body: dict[str, Any]) -> None:
-        """按名称创建空索引。"""
-        self.setdefault(index, {})
+        """保存创建时的设置和映射。"""
+        self.created_indices[index] = body
+        self.docs.setdefault(index, {})
+
+    async def get(self, *, index: str, params: dict[str, str]) -> dict[str, Any]:
+        """读取指定索引或全部切块索引。"""
+        assert params["flat_settings"] == "true"
+        return {
+            name: {
+                "settings": {f"index.{key}": str(value).lower() for key, value in body["settings"]["index"].items()},
+                "mappings": body["mappings"],
+            }
+            for name, body in self.created_indices.items()
+            if name == index or index == "kb_chunks_*"
+        }
 
     async def refresh(self, *, index: str) -> dict[str, Any]:
-        """内存索引即时可见，返回标准 OpenSearch refresh 响应。"""
-        self.setdefault(index, {})
+        """返回即时可见的刷新结果。"""
         return {"_shards": {"total": 1, "successful": 1, "failed": 0}}
 
 
+class _Nodes:
+    async def info(self, *, metric: str) -> dict[str, Any]:
+        assert metric == "plugins"
+        return {
+            "_nodes": {"total": 1, "failed": 0},
+            "nodes": {"local": {"version": "3.10.1", "plugins": [{"name": "opensearch-knn", "version": "3.10.1.0"}]}},
+        }
+
+
 class OpenSearchTestClient:
-    """显式声明索引服务版本。"""
+    """显式声明索引服务版本与插件。"""
+
+    nodes = _Nodes()
 
     async def info(self) -> dict[str, Any]:
-        """提供版本协商响应。"""
-        return {"version": {"number": "2.18.0"}}
+        """返回目标发行版。"""
+        return {"version": {"distribution": "opensearch", "number": "3.10.1"}}

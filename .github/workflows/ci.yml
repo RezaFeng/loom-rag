@@ -79,11 +79,11 @@ jobs:
           pnpm build
 
   real-integration:
-    name: Real Infrastructure Compose Integration (PG16 + Redis7 + RustFS + OpenSearch)
+    name: Real Infrastructure Compose Integration (PG19 + Redis7 + RustFS + OpenSearch 3.10.1)
     runs-on: ubuntu-latest
     env:
       COMPOSE_PROJECT_NAME: ragpro_ci
-      RAGPRO_APP_IMAGE: loom-rag:pr02-local
+      RAGPRO_APP_IMAGE: loom-rag:pr20-local
       RAGPRO_API_BASE: http://127.0.0.1:28080
       ENV: development
       SECRET_KEY: ragpro-ci-real-integration-secret-key-0123456789abcdef
@@ -170,6 +170,11 @@ jobs:
           docker compose -p ragpro_ci ps
           docker compose -p ragpro_ci logs --tail=80
           exit 1
+
+      - name: Verify deployed schema and pinned search runtime
+        run: |
+          uv run alembic check
+          docker compose -p ragpro_ci run --rm --no-deps init
 
       - name: Probe all 3 Celery queues, seed PR01 samples, and verify console in headless browser
         run: |

@@ -2,7 +2,7 @@
 # @Time    : 2026-12-26 21:35:00
 # @Author  : yangyuexiong
 # @File    : test_pr06_worker_recovery.py
-"""PR06 真实 PostgreSQL 16 + Redis 7 + RustFS 独立执行、派发对账与故障恢复集成验收测试（PR06-AC01..AC08）。"""
+"""PR06 真实 PostgreSQL + Redis 7 + RustFS 独立执行、派发对账与故障恢复集成验收测试（PR06-AC01..AC08）。"""
 
 from __future__ import annotations
 
@@ -80,7 +80,7 @@ from tests.fakes import DeterministicEmbeddingGateway, InMemoryOpenSearchGateway
 
 pytestmark = pytest.mark.skipif(
     os.getenv("KB_RUN_REAL_INTEGRATION") != "1",
-    reason="仅在显式开启 KB_RUN_REAL_INTEGRATION=1 的真实 PG16 + Redis7 + RustFS 集成环境运行",
+    reason="仅在显式开启 KB_RUN_REAL_INTEGRATION=1 的真实 PG + Redis7 + RustFS 集成环境运行",
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -175,7 +175,7 @@ def _make_pg_session_factory(db_name: str) -> tuple[Any, async_sessionmaker[Any]
 
 @pytest.fixture(scope="module")
 def pr06_infra() -> Generator[tuple[BaseConfig, RustFSClient], None, None]:
-    """初始化隔离的真实 PG16 测试库（Alembic 升级至 head）、Redis 7 探活与真实 RustFS 客户端。"""
+    """初始化隔离的真实 PG 测试库（Alembic 升级至 head）、Redis 7 探活与真实 RustFS 客户端。"""
     asyncio.run(_recreate_database(PG_TEST_DB))
     upgrade = _run_alembic(["upgrade", "head"], db_name=PG_TEST_DB)
     assert upgrade.returncode == 0, f"Alembic upgrade head 失败:\n{upgrade.stdout}\n{upgrade.stderr}"
@@ -847,7 +847,7 @@ def test_pr06_ac06_markdown_and_native_chinese_pdf_checkpoints_and_reclaim_isola
     ).encode()
 
     async def _run() -> None:
-        # 1. 真实 Markdown + 原生中文 PDF 经 worker_runner 完整执行并落盘到真实 RustFS + PG16
+        # 1. 真实 Markdown + 原生中文 PDF 经 worker_runner 完整执行并落盘到真实 RustFS + PG
         md_doc_uid, md_run_uid, _ = await _seed_raw_and_accept(
             session_factory,
             storage,

@@ -2,7 +2,7 @@
 # @Time    : 2026-12-26 22:20:00
 # @Author  : yangyuexiong
 # @File    : test_pr07_publication.py
-"""PR07 真实 PostgreSQL 16 + RustFS + OpenSearch 索引核验、原子发布、未来生效、重建与清理集成验收测试（PR07-AC01..AC08）。"""
+"""PR07 真实 PostgreSQL + RustFS + OpenSearch 索引核验、原子发布、未来生效、重建与清理集成验收测试（PR07-AC01..AC08）。"""
 
 from __future__ import annotations
 
@@ -74,7 +74,7 @@ from tests.fakes import DeterministicEmbeddingGateway
 
 pytestmark = pytest.mark.skipif(
     os.getenv("KB_RUN_REAL_INTEGRATION") != "1",
-    reason="仅在显式开启 KB_RUN_REAL_INTEGRATION=1 的真实 PG16 + RustFS + OpenSearch 集成环境运行",
+    reason="仅在显式开启 KB_RUN_REAL_INTEGRATION=1 的真实 PG + RustFS + OpenSearch 集成环境运行",
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -196,7 +196,7 @@ def _build_settings() -> BaseConfig:
 
 @pytest.fixture(scope="module")
 def pr07_pg_db() -> str:
-    """创建并迁移隔离的 PR07 PostgreSQL 16 测试数据库。"""
+    """创建并迁移隔离的 PR07 PostgreSQL 测试数据库。"""
     asyncio.run(_recreate_database(PG_TEST_DB))
     up = _run_alembic(["upgrade", "head"], db_name=PG_TEST_DB)
     assert up.returncode == 0, f"alembic upgrade head 失败:\n{up.stdout}\n{up.stderr}"

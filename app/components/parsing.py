@@ -14,7 +14,7 @@ import zipfile
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Any, cast
 
-from app.core.custom_exception import CustomException
+from app.core.custom_exception import CustomException, QoSDeferred, QoSWeightError
 from app.core.enums import BBoxPrecision, ContentLayer, TagDimension
 from app.documents.chunker import chunk_unified_dom
 from app.documents.decoders import (
@@ -57,7 +57,6 @@ from app.documents.window_runner import (
     plan_page_windows,
     split_kv_header_and_detail_grid,
 )
-from app.integrations.qos import QoSDeferred, QoSWeightError
 from app.integrations.vision_spi import (
     PaddleOCRProvider,
     VisionPageResult,

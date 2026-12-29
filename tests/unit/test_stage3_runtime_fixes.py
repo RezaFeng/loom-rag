@@ -18,7 +18,7 @@ from PIL import Image
 from sqlalchemy import select, update
 
 from app.core.config import BaseConfig
-from app.core.custom_exception import CustomException
+from app.core.custom_exception import CustomException, QoSDeferred
 from app.core.enums import (
     CircuitCompartment,
     CircuitState,
@@ -32,7 +32,6 @@ from app.db import session as db_session
 from app.integrations.model_gateway import ModelGatewayHTTPError
 from app.integrations.qos import (
     CompartmentCircuitBreaker,
-    QoSDeferred,
     QoSGovernor,
     WeightedLeaseSemaphore,
     WindowedMinRttAimd,

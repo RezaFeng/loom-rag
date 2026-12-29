@@ -2,7 +2,7 @@
 # @Time    : 2026-12-27 02:50:00
 # @Author  : yangyuexiong
 # @File    : test_pr11_governance_ontology.py
-"""PR11 真实 PG16 + RustFS + OpenSearch 知识治理、轻量可执行本体与血缘集成验收（PR11-AC01..AC08）。"""
+"""PR11 真实 PG + RustFS + OpenSearch 知识治理、轻量可执行本体与血缘集成验收（PR11-AC01..AC08）。"""
 
 from __future__ import annotations
 
@@ -43,7 +43,7 @@ from app.services.vocabulary.lexicon import upsert_kb_synonym
 
 pytestmark = pytest.mark.skipif(
     os.getenv("KB_RUN_REAL_INTEGRATION") != "1",
-    reason="仅在显式开启 KB_RUN_REAL_INTEGRATION=1 的真实 PG16 + RustFS + OpenSearch 集成环境运行",
+    reason="仅在显式开启 KB_RUN_REAL_INTEGRATION=1 的真实 PG + RustFS + OpenSearch 集成环境运行",
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -222,7 +222,7 @@ async def _submit_and_run_worker(
 
 
 def test_pr11_governance_executable_ontology_end_to_end_real_infra() -> None:
-    """PR11-AC01..AC08 全链路真实 PG16 + RustFS + OpenSearch 集成验收。"""
+    """PR11-AC01..AC08 全链路真实 PG + RustFS + OpenSearch 集成验收。"""
 
     async def _run() -> None:
         await _recreate_pg_database(PG_TEST_DB)

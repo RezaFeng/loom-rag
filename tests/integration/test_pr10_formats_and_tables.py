@@ -2,7 +2,7 @@
 # @Time    : 2026-12-27 01:55:00
 # @Author  : yangyuexiong
 # @File    : test_pr10_formats_and_tables.py
-"""PR10 真实 PG16 + RustFS + OpenSearch 复杂文档格式、视觉降级、跨页表与双轨 Parquet/DuckDB 集成验收（PR10-AC01..AC09）。"""
+"""PR10 真实 PG + RustFS + OpenSearch 复杂文档格式、视觉降级、跨页表与双轨 Parquet/DuckDB 集成验收（PR10-AC01..AC09）。"""
 
 from __future__ import annotations
 
@@ -44,10 +44,12 @@ from app.services.catalog import create_knowledge_base
 from app.services.evidence.reader import list_document_chunks
 from app.services.evidence.tables import list_structured_tables, query_structured_table
 from app.services.ingestion.worker_runner import run_ingest_worker_job
+from tests.fakes import DeterministicEmbeddingGateway
+from tests.fakes.vision_fake import decode_paddle_payload_page_count, paddle_block, paddle_layout_response
 
 pytestmark = pytest.mark.skipif(
     os.getenv("KB_RUN_REAL_INTEGRATION") != "1",
-    reason="仅在显式开启 KB_RUN_REAL_INTEGRATION=1 的真实 PG16 + RustFS + OpenSearch 集成环境运行",
+    reason="仅在显式开启 KB_RUN_REAL_INTEGRATION=1 的真实 PG + RustFS + OpenSearch 集成环境运行",
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -265,7 +267,7 @@ def _make_dual_track_markdown(version_tag: str) -> bytes:
 
 
 def test_pr10_real_infrastructure_formats_vision_and_dual_track_tables() -> None:
-    """PR10-AC01..AC09 真实 PG16 + RustFS + OpenSearch 端到端闭环验收。"""
+    """PR10-AC01..AC09 真实 PG + RustFS + OpenSearch 端到端闭环验收。"""
 
     async def _run() -> None:
         await _recreate_pg_database(PG_TEST_DB)
@@ -322,6 +324,7 @@ def test_pr10_real_infrastructure_formats_vision_and_dual_track_tables() -> None
 
                 res_v1 = await run_ingest_worker_job(
                     session_factory,
+                    model_gateway=DeterministicEmbeddingGateway(),
                     tenant_id=tenant_id,
                     kb_id=kb_id,
                     doc_uid=doc_uid,
@@ -425,6 +428,7 @@ def test_pr10_real_infrastructure_formats_vision_and_dual_track_tables() -> None
                 run_v2 = up_v2.json()["data"]["run_uid"]
                 res_v2 = await run_ingest_worker_job(
                     session_factory,
+                    model_gateway=DeterministicEmbeddingGateway(),
                     tenant_id=tenant_id,
                     kb_id=kb_id,
                     doc_uid=doc_uid,
@@ -471,11 +475,13 @@ def test_pr10_real_infrastructure_formats_vision_and_dual_track_tables() -> None
                 def _ok_paddle(payload: dict[str, Any]) -> dict[str, Any]:
                     nonlocal paddle_calls
                     paddle_calls += 1
-                    return {"text": f"OCR 第{payload.get('page_no', 1)}页", "bbox_precision": "EXACT_ELEMENT", "confidence": 0.95}
+                    assert decode_paddle_payload_page_count(payload) == 1
+                    return paddle_layout_response([[paddle_block("text", "OCR 第2页")]])
 
                 ok_vision = VisionProviderRegistry(providers=[PaddleOCRProvider(transport=_ok_paddle)])
                 res_m1 = await run_ingest_worker_job(
                     session_factory,
+                    model_gateway=DeterministicEmbeddingGateway(),
                     tenant_id=tenant_id,
                     kb_id=kb_id,
                     doc_uid=m_doc_uid,
@@ -485,7 +491,7 @@ def test_pr10_real_infrastructure_formats_vision_and_dual_track_tables() -> None
                     vision_registry=ok_vision,
                     settings=settings,
                 )
-                assert res_m1["status"] == "completed"
+                assert res_m1["status"] == "completed", res_m1.get("error_code")
                 assert paddle_calls == 1  # 仅扫描页第 2 页触发 1 次视觉调用
                 m_v1_build = res_m1["build_uid"]
 
@@ -503,6 +509,7 @@ def test_pr10_real_infrastructure_formats_vision_and_dual_track_tables() -> None
                 zero_budget_settings = _make_settings(vision_providers=["paddleocr"], max_vision_pages=0)
                 res_m2 = await run_ingest_worker_job(
                     session_factory,
+                    model_gateway=DeterministicEmbeddingGateway(),
                     tenant_id=tenant_id,
                     kb_id=kb_id,
                     doc_uid=m_doc_uid,
@@ -541,6 +548,7 @@ def test_pr10_real_infrastructure_formats_vision_and_dual_track_tables() -> None
                 m_run3 = up_m3.json()["data"]["run_uid"]
                 res_m3 = await run_ingest_worker_job(
                     session_factory,
+                    model_gateway=DeterministicEmbeddingGateway(),
                     tenant_id=tenant_id,
                     kb_id=kb_id,
                     doc_uid=m_doc_uid,
@@ -606,6 +614,7 @@ def test_pr10_real_infrastructure_formats_vision_and_dual_track_tables() -> None
                     f_run_uid = up.json()["data"]["run_uid"]
                     f_res = await run_ingest_worker_job(
                         session_factory,
+                        model_gateway=DeterministicEmbeddingGateway(),
                         tenant_id=tenant_id,
                         kb_id=kb_id,
                         doc_uid=f_doc_uid,
@@ -624,6 +633,7 @@ def test_pr10_real_infrastructure_formats_vision_and_dual_track_tables() -> None
                     async with session_factory() as db:
                         ev = await list_document_chunks(
                             db,
+                            storage_client=storage,
                             tenant_id=tenant_id,
                             kb_id=kb_id,
                             doc_uid=f_doc_uid,

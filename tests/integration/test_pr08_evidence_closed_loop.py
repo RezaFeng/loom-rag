@@ -2,7 +2,7 @@
 # @Time    : 2026-12-26 23:20:00
 # @Author  : yangyuexiong
 # @File    : test_pr08_evidence_closed_loop.py
-"""PR08 真实 PG16 + RustFS + OpenSearch 统一只读证据域与多协议闭环集成验收测试（PR08-AC01..AC07）。"""
+"""PR08 真实 PG + RustFS + OpenSearch 统一只读证据域与多协议闭环集成验收测试（PR08-AC01..AC07）。"""
 
 from __future__ import annotations
 
@@ -46,7 +46,7 @@ from tests.fixtures.pr01_baseline.samples import (
 
 pytestmark = pytest.mark.skipif(
     os.getenv("KB_RUN_REAL_INTEGRATION") != "1",
-    reason="仅在显式开启 KB_RUN_REAL_INTEGRATION=1 的真实 PG16 + RustFS + OpenSearch 集成环境运行",
+    reason="仅在显式开启 KB_RUN_REAL_INTEGRATION=1 的真实 PG + RustFS + OpenSearch 集成环境运行",
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -181,7 +181,7 @@ async def _mcp_call(
 
 @pytest.fixture(scope="module")
 def pr08_pg_db() -> str:
-    """初始化并升级 PR08 隔离 PostgreSQL 16 测试数据库。"""
+    """初始化并升级 PR08 隔离 PostgreSQL 测试数据库。"""
     asyncio.run(_recreate_database(PG_TEST_DB))
     res = _run_alembic(["upgrade", "head"], db_name=PG_TEST_DB)
     assert res.returncode == 0, f"alembic upgrade head failed: {res.stdout}\n{res.stderr}"
@@ -219,7 +219,7 @@ async def _setup_app_and_resources(
 
 
 def test_pr08_ac01_ac02_upload_publish_and_cross_protocol_provenance(pr08_pg_db: str) -> None:
-    """PR08-AC01 & AC02: 真实 PG16 + RustFS + OpenSearch 上传 Markdown 与原生中文 PDF，全协议返回一致的 (doc_uid, doc_version, active_build_uid) 与页码溯源。"""
+    """PR08-AC01 & AC02: 真实 PG + RustFS + OpenSearch 上传 Markdown 与原生中文 PDF，全协议返回一致的 (doc_uid, doc_version, active_build_uid) 与页码溯源。"""
 
     async def _run() -> None:
         prefix = f"pr08_ac01_{generate_uuid7().replace('-', '')[:10]}"
@@ -262,7 +262,7 @@ def test_pr08_ac01_ac02_upload_publish_and_cross_protocol_provenance(pr08_pg_db:
                 assert pdf_resp.status_code == 202, pdf_resp.text
                 pdf_sub = pdf_resp.json()["data"]
 
-                # 2. 独立 Worker 在真实 PG16 + RustFS + OpenSearch 执行并原子发布
+                # 2. 独立 Worker 在真实 PG + RustFS + OpenSearch 执行并原子发布
                 md_job = await run_ingest_worker_job(
                     sf,
                     tenant_id=tenant_id,

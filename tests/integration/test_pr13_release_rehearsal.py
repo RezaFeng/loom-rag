@@ -2,7 +2,7 @@
 # @Time    : 2026-12-27 04:00:00
 # @Author  : yangyuexiong
 # @File    : test_pr13_release_rehearsal.py
-"""PR13 生产上线演练真实集成套件（PG16 + RustFS + OpenSearch + Headless Chrome，覆盖 PR13-AC02..AC10）。"""
+"""PR13 生产上线演练真实集成套件（PG + RustFS + OpenSearch + Headless Chrome，覆盖 PR13-AC02..AC10）。"""
 
 from __future__ import annotations
 
@@ -74,6 +74,7 @@ from app.services.releases import (
     switch_binding_generation,
 )
 from app.utils.uuid_tools import generate_uuid7
+from tests.fakes import DeterministicEmbeddingGateway
 from tests.fixtures.pr01_baseline.samples import (
     FIXTURE_DIR,
     load_baseline_markdown_v1,
@@ -83,7 +84,7 @@ from tests.fixtures.pr01_baseline.samples import (
 
 pytestmark = pytest.mark.skipif(
     os.getenv("KB_RUN_REAL_INTEGRATION") != "1",
-    reason="仅在显式开启 KB_RUN_REAL_INTEGRATION=1 的真实 PG16 + RustFS + OpenSearch 集成环境运行",
+    reason="仅在显式开启 KB_RUN_REAL_INTEGRATION=1 的真实 PG + RustFS + OpenSearch 集成环境运行",
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -439,6 +440,7 @@ def test_pr13_ac02_end_to_end_dual_samples_cross_protocol_and_live_console() -> 
 
                 res_md_v1 = await run_ingest_worker_job(
                     session_factory,
+                    model_gateway=DeterministicEmbeddingGateway(),
                     tenant_id=tenant_id,
                     kb_id=kb_alpha,
                     doc_uid=md_doc_uid,
@@ -463,6 +465,7 @@ def test_pr13_ac02_end_to_end_dual_samples_cross_protocol_and_live_console() -> 
 
                 res_pdf_v1 = await run_ingest_worker_job(
                     session_factory,
+                    model_gateway=DeterministicEmbeddingGateway(),
                     tenant_id=tenant_id,
                     kb_id=kb_alpha,
                     doc_uid=pdf_doc_uid,
@@ -498,6 +501,7 @@ def test_pr13_ac02_end_to_end_dual_samples_cross_protocol_and_live_console() -> 
 
                 res_v2_fail = await run_ingest_worker_job(
                     session_factory,
+                    model_gateway=DeterministicEmbeddingGateway(),
                     tenant_id=tenant_id,
                     kb_id=kb_alpha,
                     doc_uid=md_doc_uid,
@@ -537,6 +541,7 @@ def test_pr13_ac02_end_to_end_dual_samples_cross_protocol_and_live_console() -> 
 
                 res_md_v2 = await run_ingest_worker_job(
                     session_factory,
+                    model_gateway=DeterministicEmbeddingGateway(),
                     tenant_id=tenant_id,
                     kb_id=kb_alpha,
                     doc_uid=md_doc_uid,
@@ -689,6 +694,7 @@ def test_pr13_ac03_100mib_exact_boundary_upload_publish_and_search() -> None:
                     t_pub_start = time.perf_counter()
                     pub = await run_ingest_worker_job(
                         session_factory,
+                        model_gateway=DeterministicEmbeddingGateway(),
                         tenant_id=tenant_id,
                         kb_id=kb_id,
                         doc_uid=doc_uid,
@@ -918,6 +924,7 @@ def test_pr13_ac04_ac05_ac06_fault_injection_and_resilience_matrix() -> None:
                 ac06_doc_uid = str(up_base.json()["data"]["doc_uid"])
                 res_base = await run_ingest_worker_job(
                     session_factory,
+                    model_gateway=DeterministicEmbeddingGateway(),
                     tenant_id=tenant_id,
                     kb_id=kb_id,
                     doc_uid=ac06_doc_uid,
@@ -951,6 +958,7 @@ def test_pr13_ac04_ac05_ac06_fault_injection_and_resilience_matrix() -> None:
                 rfs_run_uid = str(up_rfs.json()["data"]["run_uid"])
                 rfs_fail = await run_ingest_worker_job(
                     session_factory,
+                    model_gateway=DeterministicEmbeddingGateway(),
                     tenant_id=tenant_id,
                     kb_id=kb_id,
                     doc_uid=ac06_doc_uid,
@@ -1009,6 +1017,7 @@ def test_pr13_ac04_ac05_ac06_fault_injection_and_resilience_matrix() -> None:
 
                 os_part_fail = await run_ingest_worker_job(
                     session_factory,
+                    model_gateway=DeterministicEmbeddingGateway(),
                     tenant_id=tenant_id,
                     kb_id=kb_id,
                     doc_uid=ac06_doc_uid,
@@ -1160,6 +1169,7 @@ def test_pr13_ac07_stepped_concurrency_capacity_benchmark() -> None:
                     assert up.status_code == 202
                     pub = await run_ingest_worker_job(
                         session_factory,
+                        model_gateway=DeterministicEmbeddingGateway(),
                         tenant_id=tenant_id,
                         kb_id=kb_id,
                         doc_uid=str(up.json()["data"]["doc_uid"]),
@@ -1282,6 +1292,7 @@ def test_pr13_ac08_backup_restore_and_index_rebuild_rto_rpo() -> None:
                     doc1_uid = str(up1.json()["data"]["doc_uid"])
                     pub1_v1 = await run_ingest_worker_job(
                         src_factory,
+                        model_gateway=DeterministicEmbeddingGateway(),
                         tenant_id=tenant_id,
                         kb_id=kb_id,
                         doc_uid=doc1_uid,
@@ -1301,6 +1312,7 @@ def test_pr13_ac08_backup_restore_and_index_rebuild_rto_rpo() -> None:
                     assert up1_v2.status_code == 202
                     pub1_v2 = await run_ingest_worker_job(
                         src_factory,
+                        model_gateway=DeterministicEmbeddingGateway(),
                         tenant_id=tenant_id,
                         kb_id=kb_id,
                         doc_uid=doc1_uid,
@@ -1323,6 +1335,7 @@ def test_pr13_ac08_backup_restore_and_index_rebuild_rto_rpo() -> None:
                     doc2_uid = str(up2.json()["data"]["doc_uid"])
                     pub2 = await run_ingest_worker_job(
                         src_factory,
+                        model_gateway=DeterministicEmbeddingGateway(),
                         tenant_id=tenant_id,
                         kb_id=kb_id,
                         doc_uid=doc2_uid,
@@ -1338,7 +1351,7 @@ def test_pr13_ac08_backup_restore_and_index_rebuild_rto_rpo() -> None:
                 # 1. 真实 pg_dump -Fc 导出源库快照
                 dump_path, dump_bytes, dump_ms = await asyncio.to_thread(_pg_dump_to_file, src_db)
                 try:
-                    # 2. 模拟灾难：删除 OpenSearch 索引，从零恢复至全新空 PG16 库 dst_db 并重建索引
+                    # 2. 模拟灾难：删除 OpenSearch 索引，从零恢复至全新空 PG 库 dst_db 并重建索引
                     await os_gw.delete_index(index=index_name)
 
                     t_rto_start = time.perf_counter()
@@ -1351,6 +1364,7 @@ def test_pr13_ac08_backup_restore_and_index_rebuild_rto_rpo() -> None:
                         async with dst_factory() as dst_session:
                             rebuild_summary = await rebuild_index_from_published_manifests(
                                 dst_session,
+                                model_gateway=DeterministicEmbeddingGateway(),
                                 tenant_id=tenant_id,
                                 kb_id=kb_id,
                                 generation=1,
@@ -1417,10 +1431,10 @@ def test_pr13_ac08_backup_restore_and_index_rebuild_rto_rpo() -> None:
 
 
 # =============================================================================
-# PR13-AC09 / AC10: 0004->0007 升级、换版删除后安全代际回切、旧进程写入隔离与审计对账
+# PR13-AC09 / AC10: 0004->head 升级、换版删除后安全代际回切、旧进程写入隔离与审计对账
 # =============================================================================
-def test_pr13_ac09_ac10_upgrade_0004_to_0007_rollback_and_old_process_isolation() -> None:
-    """PR13-AC09 & AC10: 验证 0004->0007 真实 PG 升级、切流后换版删除、安全回滚及旧进程 stale revision/epoch 写入隔离。"""
+def test_pr13_ac09_ac10_upgrade_0004_to_head_rollback_and_old_process_isolation() -> None:
+    """PR13-AC09 & AC10: 验证 0004->head 真实 PG 升级、切流后换版删除、安全回滚及旧进程 stale revision/epoch 写入隔离。"""
 
     async def _run() -> None:
         db_name = f"loom_rag_pr13_ac09_{generate_uuid7()[:8]}"
@@ -1428,7 +1442,7 @@ def test_pr13_ac09_ac10_upgrade_0004_to_0007_rollback_and_old_process_isolation(
         kb_id = f"kb-pr13-upg-{generate_uuid7()[:6]}"
         index_name = build_chunk_index_name(tenant_id, kb_id)
 
-        # 先升级至 0004，再原地升级至 0007 (head) 并执行 alembic check
+        # 先升级至 0004，再原地升级至 head 并执行 alembic check
         async with _pr13_env(db_name, alembic_target="0004", cleanup_indices=[index_name]) as (
             session_factory,
             storage,
@@ -1462,6 +1476,7 @@ def test_pr13_ac09_ac10_upgrade_0004_to_0007_rollback_and_old_process_isolation(
                 assert (
                     await run_ingest_worker_job(
                         session_factory,
+                        model_gateway=DeterministicEmbeddingGateway(),
                         tenant_id=tenant_id,
                         kb_id=kb_id,
                         doc_uid=doc_a_uid,
@@ -1483,6 +1498,7 @@ def test_pr13_ac09_ac10_upgrade_0004_to_0007_rollback_and_old_process_isolation(
                 assert (
                     await run_ingest_worker_job(
                         session_factory,
+                        model_gateway=DeterministicEmbeddingGateway(),
                         tenant_id=tenant_id,
                         kb_id=kb_id,
                         doc_uid=doc_b_uid,
@@ -1518,6 +1534,7 @@ def test_pr13_ac09_ac10_upgrade_0004_to_0007_rollback_and_old_process_isolation(
                     rev_bf = int(bf["revision"])
                     await catch_up_generation_watermark(
                         db,
+                        model_gateway=DeterministicEmbeddingGateway(),
                         storage=storage,
                         opensearch_gateway=os_gw,
                         tenant_id=tenant_id,
@@ -1549,6 +1566,7 @@ def test_pr13_ac09_ac10_upgrade_0004_to_0007_rollback_and_old_process_isolation(
                 assert (
                     await run_ingest_worker_job(
                         session_factory,
+                        model_gateway=DeterministicEmbeddingGateway(),
                         tenant_id=tenant_id,
                         kb_id=kb_id,
                         doc_uid=doc_a_uid,
@@ -1587,6 +1605,7 @@ def test_pr13_ac09_ac10_upgrade_0004_to_0007_rollback_and_old_process_isolation(
                     # 追平 Gen 1 后执行安全回切
                     await catch_up_generation_watermark(
                         db,
+                        model_gateway=DeterministicEmbeddingGateway(),
                         storage=storage,
                         opensearch_gateway=os_gw,
                         tenant_id=tenant_id,

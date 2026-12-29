@@ -124,16 +124,17 @@ def _poll_retrieve_phrase(
 
 
 def test_pr02_real_pg_alembic_version_and_kb_tables() -> None:
-    """验证真实 PostgreSQL 16 已迁移至 revision 0004 且全部 15 张 kb_* 表已就绪。"""
+    """验证真实 PostgreSQL 已迁移至 head 且全部 27 张 kb_* 表已就绪。"""
     cfg = _assert_strict_real_config()
     expected_kb_tables = {name for name in CustomBaseModel.metadata.tables if name.startswith("kb_")}
-    assert len(expected_kb_tables) >= 15
+    assert len(expected_kb_tables) == 27
 
     async def _inspect_pg() -> tuple[str, set[str]]:
         """查询 alembic_version 与 public schema 下的 kb_* 业务表集合。"""
         engine = build_async_engine(cfg.pg_async_url, echo=False)
         try:
             async with engine.connect() as conn:
+                assert await conn.scalar(text("SHOW server_version_num")) == "190000"
                 version = (await conn.execute(text("SELECT version_num FROM alembic_version"))).scalar_one()
                 rows = (
                     (
@@ -151,7 +152,7 @@ def test_pr02_real_pg_alembic_version_and_kb_tables() -> None:
             await engine.dispose()
 
     alembic_version, actual_kb_tables = asyncio.run(_inspect_pg())
-    assert alembic_version == "0004"
+    assert alembic_version == "0012_pr20_admission_comments"
     missing_tables = expected_kb_tables - actual_kb_tables
     assert not missing_tables, f"真实 PostgreSQL 缺少 kb_* 表: {sorted(missing_tables)}"
 

@@ -2,7 +2,7 @@
 # @Time    : 2026-12-27 03:20:00
 # @Author  : yangyuexiong
 # @File    : test_pr12_integrations_operations.py
-"""PR12 真实 PG16 + RustFS + OpenSearch 开放接入（6 工具 MCP / Dify / REST）、跨实例 QoS、运维授权与事件游标集成验收（PR12-AC01..AC10）。"""
+"""PR12 真实 PG + RustFS + OpenSearch 开放接入（6 工具 MCP / Dify / REST）、跨实例 QoS、运维授权与事件游标集成验收（PR12-AC01..AC10）。"""
 
 from __future__ import annotations
 
@@ -46,7 +46,7 @@ from app.utils.uuid_tools import generate_uuid7
 
 pytestmark = pytest.mark.skipif(
     os.getenv("KB_RUN_REAL_INTEGRATION") != "1",
-    reason="仅在显式开启 KB_RUN_REAL_INTEGRATION=1 的真实 PG16 + RustFS + OpenSearch 集成环境运行",
+    reason="仅在显式开启 KB_RUN_REAL_INTEGRATION=1 的真实 PG + RustFS + OpenSearch 集成环境运行",
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -201,7 +201,7 @@ def _parse_mcp_json(resp: httpx.Response) -> dict[str, Any]:
 
 
 def test_pr12_integrations_qos_operations_real_infrastructure() -> None:
-    """PR12-AC01..AC10 真实 PG16 + RustFS + OpenSearch 全闭环集成验收。"""
+    """PR12-AC01..AC10 真实 PG + RustFS + OpenSearch 全闭环集成验收。"""
 
     async def _run() -> None:
         db_name = PG_TEST_DB

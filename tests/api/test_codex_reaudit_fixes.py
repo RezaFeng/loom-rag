@@ -281,7 +281,7 @@ class _FakeAsyncOpenSearchClient(OpenSearchTestClient):
             action_name, meta = next(iter(action_obj.items()))
             index_name = str(meta.get("_index") or "")
             doc_id = str(meta.get("_id") or "")
-            bucket = self.indices.setdefault(index_name, {})
+            bucket = self.indices.docs.setdefault(index_name, {})
 
             if action_name == "index":
                 source_doc = body[idx] if idx < len(body) else {}
@@ -430,7 +430,7 @@ class _FakeAsyncOpenSearchClient(OpenSearchTestClient):
         self.recorded_queries.append((index, body))
         size = int(body.get("size", 10))
         query = body.get("query", {})
-        bucket = self.indices.get(index, {})
+        bucket = self.indices.docs.get(index, {})
 
         scored_hits: list[tuple[float, str, dict[str, Any]]] = []
         for doc_id, source in bucket.items():
@@ -886,7 +886,7 @@ def test_opensearch_online_retrieval_amends_pg_gate_and_dify(isolated_db: Path) 
 
         # 模拟 OpenSearch 异步延迟尚未清除的脏文档块
         index_name = "kb_chunks_tenant-os-live_kb-os-live"
-        fake_os.indices.setdefault(index_name, {})["stale-ghost-chunk"] = {
+        fake_os.indices.docs.setdefault(index_name, {})["stale-ghost-chunk"] = {
             "chunk_uid": "stale-ghost-chunk",
             "tenant_id": "tenant-os-live",
             "kb_id": "kb-os-live",

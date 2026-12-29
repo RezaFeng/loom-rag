@@ -11,8 +11,9 @@ import pytest
 from redis.asyncio import Redis
 
 from app.core.config import BaseConfig
+from app.core.custom_exception import QoSDeferred, QoSWeightError
 from app.core.enums import CircuitCompartment, QoSPriority
-from app.integrations.qos import QoSDeferred, QoSGovernor, QoSWeightError
+from app.integrations.qos import QoSGovernor
 
 COMPARTMENT = CircuitCompartment.EMBEDDING
 

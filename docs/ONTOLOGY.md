@@ -2,7 +2,7 @@
 
 本文档定义 RAG-Pro 面向 B 端企业的**可执行、可校验、渐进演化轻量本体（Executable & Verifiable Ontology）**底座设计，作为 [领域边界与契约基线](DOMAIN_CONTRACTS.md) 与 [PR11 知识治理规格](specs/PR11-governance.md) 的权威依据。
 
-本方案不引入重型独立图数据库或学术 RDF/OWL 推理机，依托既有 **PostgreSQL 16 + Python 确定性求值内核 + OpenSearch** 离线交付，解决 B 端企业大量内部专有名词、业务流程、关联关系与合规红线的**业务真实性（Business Grounding）**问题——核心原则是：**让流程与规则进入代码级确定性执行与校验链路，而不是仅仅贴在 Prompt 中祈祷大模型遵守。**
+本方案不引入重型独立图数据库或学术 RDF/OWL 推理机，依托既有 **PostgreSQL 19.0 + Python 确定性求值内核 + OpenSearch** 离线交付，解决 B 端企业大量内部专有名词、业务流程、关联关系与合规红线的**业务真实性（Business Grounding）**问题——核心原则是：**让流程与规则进入代码级确定性执行与校验链路，而不是仅仅贴在 Prompt 中祈祷大模型遵守。**
 
 ---
 

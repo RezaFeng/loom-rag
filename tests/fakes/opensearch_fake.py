@@ -221,11 +221,10 @@ def _score_clause(doc: dict[str, Any], clause: dict[str, Any]) -> float:
 class InMemoryOpenSearchGateway(OpenSearchGateway):
     """仅供 tests/ 显式注入的内存 OpenSearch 网关替身，完全遵循 OpenSearchGateway 接口契约。"""
 
-    def __init__(self, *, healthy: bool = True, server_major_version: int = 3) -> None:
+    def __init__(self, *, healthy: bool = True) -> None:
         """初始化内存 OpenSearch 网关测试替身。"""
         super().__init__(hosts=["http://fake-opensearch.local:9200"])
         self.healthy = healthy
-        self._server_major_version = server_major_version
         self._indices: dict[str, dict[str, Any]] = {}
         self._docs: dict[str, dict[str, dict[str, Any]]] = {}
         self.search_history: list[dict[str, Any]] = []
@@ -244,10 +243,6 @@ class InMemoryOpenSearchGateway(OpenSearchGateway):
     def list_index_docs(self, index: str) -> list[dict[str, Any]]:
         """测试断言辅助：返回指定索引当前全部文档副本。"""
         return [copy.deepcopy(doc) for doc in self._docs.get(index, {}).values()]
-
-    async def detect_server_major_version(self) -> int:
-        """返回模拟的 OpenSearch 服务端主版本号。"""
-        return int(self._server_major_version or 3)
 
     async def ping(self) -> bool:
         """返回模拟的集群健康探测结果。"""

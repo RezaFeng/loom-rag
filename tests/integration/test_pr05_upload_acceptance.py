@@ -2,7 +2,7 @@
 # @Time    : 2026-12-26 20:20:00
 # @Author  : yangyuexiong
 # @File    : test_pr05_upload_acceptance.py
-"""PR05 真实 PostgreSQL 16 + RustFS 流式上传、有界受理与任务查询集成验收测试（PR05-AC01..PR05-AC09）。"""
+"""PR05 真实 PostgreSQL + RustFS 流式上传、有界受理与任务查询集成验收测试（PR05-AC01..PR05-AC09）。"""
 
 from __future__ import annotations
 
@@ -35,7 +35,7 @@ from app.services.ingestion.worker_runner import run_ingest_worker_job
 
 pytestmark = pytest.mark.skipif(
     os.getenv("KB_RUN_REAL_INTEGRATION") != "1",
-    reason="仅在显式开启 KB_RUN_REAL_INTEGRATION=1 的真实 PG16 + RustFS 集成环境运行",
+    reason="仅在显式开启 KB_RUN_REAL_INTEGRATION=1 的真实 PG + RustFS 集成环境运行",
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -112,7 +112,7 @@ async def _ensure_rustfs_buckets(client: RustFSClient) -> None:
 
 @pytest.fixture(scope="module")
 def pr05_pg_and_rustfs(tmp_path_factory: pytest.TempPathFactory) -> Generator[tuple[BaseConfig, RustFSClient, Path], None, None]:
-    """初始化隔离的真实 PG16 测试库（Alembic 升级至 head）与真实 RustFS 客户端。"""
+    """初始化隔离的真实 PG 测试库（Alembic 升级至 head）与真实 RustFS 客户端。"""
     asyncio.run(_recreate_database(PG_TEST_DB))
     upgrade = _run_alembic(["upgrade", "head"], db_name=PG_TEST_DB)
     assert upgrade.returncode == 0, f"Alembic upgrade head 失败:\n{upgrade.stdout}\n{upgrade.stderr}"

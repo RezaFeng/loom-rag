@@ -492,20 +492,9 @@ def test_p0_perf_01_and_p1_search_01_bulk_chunking_413_split_and_hnsw_prefilter(
             self.recorded_queries: list[dict[str, Any]] = []
             self._triggered_413 = False
 
-        async def index_exists(self, *, index: str) -> bool:
-            del index
-            return True
-
-        async def detect_server_major_version(self) -> int:
-            return 2
-
         async def ensure_index(self, *, index: str, body: dict[str, Any]) -> bool:
             del index, body
             return True
-
-        async def ensure_chunk_index(self, *, tenant_id: str, kb_id: str, embedding_dim: int = 1024) -> str:
-            del embedding_dim
-            return f"kb_chunks_{tenant_id}_{kb_id}"
 
         async def bulk_write(self, body: list[dict[str, Any]], *, refresh: bool = False) -> dict[str, Any]:
             del refresh

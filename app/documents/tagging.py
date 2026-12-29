@@ -16,8 +16,8 @@ from typing import Any, Protocol
 import xxhash
 from loguru import logger
 
+from app.core.custom_exception import QoSDeferred, QoSWeightError
 from app.core.enums import ContentLayer, QoSPriority
-from app.integrations.qos import QoSDeferred, QoSWeightError
 from app.pipelines.contracts import DOMNode, UnifiedDOM
 
 FIVE_TAG_DIMENSIONS: tuple[str, ...] = (
