@@ -60,17 +60,30 @@
 
 状态异常先停删除与补投，重新核验 PG 引用和当前凭证，按已登记代次恢复。PR18 承接吞吐和弹性。
 
-各项初始状态 UNVERIFIED。按[证据表](TEMPLATE.md)记录环境、提交、命令、逐项结果与复验缺口，执行[退役检查](README.md#删除与切换验收)。
+## 切换与恢复
 
-## 切换与复核记录
+部署库的 revision 已只读核对为 `0009`，历史迁移原样恢复。升级前停旧 API、回收、派发与消费进程，排空在途存储请求，备份 PG 及对应存储桶，核对未终态事件和租约。每套 PG 使用独立的一组桶，孤儿扫描的引用范围必须覆盖整桶。无法确认所有权时暂停回收。
 
-实现基于 PR16 fdbba42。部署库的 revision 0009 已只读核对，历史迁移原样恢复。升级前停止旧 API、孤儿回收任务及派发器，等待在途存储请求结束，记录未终态事件与租约截止时间，并备份 PostgreSQL 和原件桶。运行 Alembic upgrade head 后统一启动新版组件。保留已投递历史。旧在途事件由新版派发器在原期限结束后重领。原件扫描按全库的文档、源版本和构建引用核对。删除结果不明时保留认领。回退前需停机核对在途操作，并保留新版产生的原件键和事件。
+执行 `alembic upgrade head` 和 `alembic check`，核对事件去重键、投递历史和原件引用后统一启动新进程。旧在途事件等原租约到期后重新认领。回退前停写并对账，保存原件物理键、补投代次与租约快照。已有新版写入时恢复同一时间点的库和桶，再重放已核对的增量。仅在无未结操作和新版独有状态时可直接降至 `0009`。
 
-| 验收 | 已执行证据 | 状态 | 剩余复核 |
+## 验收记录
+
+PR16 基线 fdbba42，PR17 实现 729cb64、4ee7890、114c89c。隔离 PostgreSQL 16、Redis 7、RustFS、OpenSearch、双 API、独立派发进程与 Celery Worker。模型接口用本地替身。下列路径为本次机器上的临时证据。
+
+| 编号 | 验证入口与观测结果 | 状态 | 证据 |
 | --- | --- | --- | --- |
-| PR17-AC01 | 隔离 PG16、RustFS。PR05 AC04、AC08 两项通过，覆盖受理失败与跨租户引用保护。日志 /tmp/pr17-raw.log | UNVERIFIED | 双网关屏障、API 退出、Redis 超时、删除回执丢失及授权下载 |
-| PR17-AC02 | 隔离 PG16。双会话验证 A 的成功与失败回执更新零行，B 的令牌、租约和计数准确，B 仅提交一次。日志 /tmp/pr17-dispatch.log | PASS | 无 |
-| PR17-AC03 | 隔离 PG16、Redis 7、RustFS。PR06 AC01、AC04 通过，Broker 响应由测试注入。日志 /tmp/pr17-dispatch.log | UNVERIFIED | 101 个任务、两个派发进程、真实丢失投递、独立 Worker 发布次数及执行计划 |
-| PR17-AC04 | 相对 fdbba42 的退役与架构守卫 72 项通过。日志 /tmp/pr17-cutover.log | UNVERIFIED | 逐项回放、部署端核对与独立审计 |
+| PR17-AC01 | PR05 AC08 和 PR17 AC01。受理失败后同键重传、Redis 超时、PUT 后终止 API、DELETE 丢回执和迟到删除均已回放。3 个任务成功，授权下载摘要一致，跨库 404、无令牌 401 | PASS | `/tmp/ragpro-pr17-e2e/ac01-faults.log`、`ac01-authorized-download.log`、`ac01-regression.log` |
+| PR17-AC02 | PR06 集成套件的 PR17 AC02。双会话迟到成功、失败更新零行，通用按 ID 回执被拒绝，载荷、完成位、租约与计数完整，新持有者仅成功一次 | PASS | `/tmp/pr17-ack-final.log`、`/tmp/pr17-outbox-final.log` |
+| PR17-AC03 | 101 次网关上传，双派发器每批 50。首次投递 50、50、1，移除 1 条，暂停期间补投 0。恢复后仅丢失项补投一次，4 个词条并发冲突经重试恢复。101 个任务各发布一次，逐份核对生效指针、DocPack 非空和原件摘要 | PASS | `/tmp/pr17-iso-ac03.log`、`/tmp/pr17final3291120/` 下的 builds.json、explain.txt、dispatch.log |
+| PR17-AC04 | 退役与架构守卫 72 项通过。旧写租约、直接补投、旧认领回执和 Celery 对账任务已移除。PR02 注册、PR06 恢复、PR07 AC07 和数据库迁移回归通过 | PASS | `/tmp/pr17-cutover-final.log`、`/tmp/pr17-audit-retest.log`、`/tmp/pr17-pg-retest.log`、`/tmp/pr17-pr07.log` |
 
-定向测试入口为 tests/integration/test_pr05_upload_acceptance.py、tests/integration/test_pr06_worker_recovery.py、tests/unit/test_cutover.py 和 tests/unit/test_architecture_constraints.py。使用隔离 Compose 项目 ragpro_pr17，集成测试开启 KB_RUN_REAL_INTEGRATION=1。
+首轮 AC01、AC03 共用测试桶，孤儿扫描误删 AC03 的 101 份测试归档。该轮结果作废。表中两项使用各自独立的数据库和桶复验。存量演练从 0008 带已投递、在途事件和人工配额升级至 0009、head，降至 0009 后再次升级，两次 Alembic 检查通过，见 `/tmp/pr17-audit-upgrade.log`。
+
+定向复验在隔离环境设置连接参数和 `KB_RUN_REAL_INTEGRATION=1`，执行以下命令。
+
+```bash
+uv run pytest -q --tb=short tests/integration/test_pr05_upload_acceptance.py -k 'pr05_ac08 or pr17_ac01'
+uv run pytest -q --tb=short tests/integration/test_pr06_worker_recovery.py -k 'pr06_ac01 or pr06_ac04 or pr17_ac02'
+uv run pytest -q --tb=short tests/integration/test_pr07_publication.py -k pr07_ac07
+CUTOVER_BASE=fdbba42 CUTOVER_BRANCH=refactor/17-ownership-recovery uv run pytest -q --tb=short tests/unit/test_cutover.py tests/unit/test_architecture_constraints.py
+```
