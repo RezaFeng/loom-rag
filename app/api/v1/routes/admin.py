@@ -172,6 +172,7 @@ async def publish_release(
     settings: BaseConfig = getattr(request.app.state, "settings", None) or get_config()
     result = await publish_kb_release(
         db,
+        activate=payload.activate,
         tenant_id=scope.tenant_id,
         kb_id=kb_id,
         release_code=payload.release_code,

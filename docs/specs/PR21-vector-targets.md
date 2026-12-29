@@ -68,4 +68,17 @@
 
 当前 OpenSearch 一体化可单独交付。新建分离部署优先验证 Qdrant，按 PR22 准入结果设置默认值。独立提供方分别登记依赖、离线包和支持范围，未验收组合配置时显式拒绝。故障保留旧绑定和可重放增量，禁止运行中静默切换引擎。
 
-各项初始状态 UNVERIFIED。按[证据表](TEMPLATE.md)记录环境、提交、命令、逐项结果与复验缺口，执行[退役检查](README.md#删除与切换验收)。
+## Qdrant 增量复验（2026-12-29）
+
+基线 dfa665e，代码快照为本节所在提交。按[运行清单](../RUNTIME_MANIFEST.md)启动隔离依赖，使用 PG 19、OpenSearch 3.10.1、Qdrant 1.15.5、Redis、RustFS。设置 KB_RUN_REAL_INTEGRATION=1、QDRANT_URL 和各隔离端口，运行 `uv run pytest -q --tb=short tests/integration/test_pr21_qdrant.py`。管理入口通过 ASGI 调用，向量由确定性模型替身生成。独立 Celery 验证使用 prefork 单并发、p2_bulk 和本机 HTTP 模型替身。
+
+| 范围 | 结果 | 复验及缺口 |
+| --- | --- | --- |
+| AC01 | PASS（分页与恢复） | PR09 AC04/05/06/08 覆盖过期认领、页间增删换版与废止。PR21 的 pool_recovery 保留游标、退让后重试，独立 Worker 完成三次回填。强杀后跨引擎恢复 UNVERIFIED。 |
+| AC02 | PASS（缺块） | PR21 两例通过。删去真实向量点后可见性验证失败，切流返回 40913，重验后可切。跨副本延迟与旧证明重放 UNVERIFIED。 |
+| AC03 | UNVERIFIED | 纯语义命中、引用、排除构建、标签过滤通过。Qdrant 下双主体经网关、MCP、Dify 撤权及 PDF 精读仍待验。 |
+| AC04 | PASS（单机切回） | 同版本改标签后旧目标切流被拒，重验后标签可查。回切前追平上一代。PR09 验证并发 CAS，Qdrant 旧事件与并发换版组合 UNVERIFIED。 |
+| AC05 | UNVERIFIED | 旧追平函数与全库快照字段在 app、scripts、tests 零引用，迁移后在途绑定重新排队。固定事件掩码的逐目标迁移仍待核验。 |
+| AC06 | UNVERIFIED | Qdrant 默认值、显式 OpenSearch、未知组合拒绝、词法索引无向量和向量点无正文均通过。Milvus 生产适配待交付。 |
+
+独立审计发现并修复三类反例。P1 资源池恢复误报终态失败，按 retry_at 重新认领。P1 按最大代际写标签会修改候选，改按绑定的生效指针写入，切换前对比源与目标清单。P2 长作用域发布幂等键超出 128 字符，迁移扩至 256。PG16 的 0009 副本恢复至 PG19，升级到 0012、登记在途绑定、升级 head、alembic check、降至 0012 再升级均通过。降级遇到 Qdrant 方案或超长键须恢复升级前快照。变更解析契约须从原件重建，禁止用旧切块冒充新结果。完整单元验收仍为 UNVERIFIED。

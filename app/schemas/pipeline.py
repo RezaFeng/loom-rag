@@ -175,6 +175,8 @@ class PipelineValidateOut(BaseModel):
 class ReleasePublishIn(BaseModel):
     """知识库不可变发布与 CAS 绑定切换请求契约。"""
 
+    activate: bool = Field(default=True, description="跨代迁移先设为 false 登记候选方案，再启动回填")
+
     release_code: str = Field(
         ...,
         min_length=1,
@@ -781,6 +783,8 @@ class OutboxReplayIn(BaseModel):
 
 class ReleaseBackfillIn(BaseModel):
     """启动知识库双代际后台回填请求契约。"""
+
+    target_generation: int | None = Field(default=None, ge=1, description="重验当前目标或追平上一代；省略时分配新代际")
 
     kb_id: str | None = Field(default=None, min_length=1, max_length=64, description="目标知识库标识（默认取请求头 X-KB-ID）")
     target_release_code: str = Field(..., min_length=1, max_length=128, description="待回填的目标不可变发布编码")

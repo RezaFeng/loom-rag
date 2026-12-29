@@ -172,3 +172,9 @@ docker compose -p ragpro_pr02 down -v
 2. 在新库运行 alembic upgrade head 和 alembic check，核对版本、幂等键、审计、约束、序列与权限。使用新搜索卷，按生效清单从 RustFS DocPack 重建，核对查询、撤权及删除。分别确认 PG 和搜索水位后才恢复写入。
 3. 核对交付方提供的 SHA256SUMS，使用同版本的 offline-bundle --mode load 校验清单和镜像 ID。配置模型网关、凭据和端口后执行 docker compose --env-file .env.compose up -d --pull never --no-build。
 4. 切换中断时维持冻结。若已有新写入，先在隔离副本按业务事件顺序回放新增、换版、标签、撤权与删除，再以最后写入水位检查幂等键和生效清单。回退需要恢复匹配的应用、数据库和索引，增量无法对齐时保持冻结。
+
+## PR21 Qdrant 分离部署
+
+使用 Qdrant 1.15.5 和 qdrant-client 1.15.1。离线镜像包导出和加载均加 --with-qdrant。Compose 启用 --profile qdrant，设置 QDRANT_URL=http://qdrant:6333 和 QDRANT_API_KEY，或配置外部 Qdrant 地址。默认 VECTOR_DEFAULT_PROVIDER=opensearch，设为 qdrant 后仅影响新方案。切换前停止旧消费者，备份 PG、索引和 RustFS，运行 alembic upgrade head。存在 Qdrant 方案时回退应用须恢复匹配的升级前快照。
+
+已有库通过 POST /v1/admin/kbs/{kb_id}/releases 提交完整方案，设置 activate=false、definition.index_contract.vector_provider=qdrant，embedding 指定模型、维度和 cosine。仅在允许语义故障降级时设置 index_contract.allow_lexical_fallback=true。POST /v1/releases/backfill 提交 target_release_code 和 expected_revision，Beat 每 10 秒投递到 p2_bulk，每批至多 16 个文档。GET /v1/releases/backfill 查看进度。ready 后携带目标代际、方案与最新修订号调用 POST /v1/releases/switch。回切前向回填接口显式指定上一代 target_generation 与对应方案，追平后调用 POST /v1/releases/rollback。

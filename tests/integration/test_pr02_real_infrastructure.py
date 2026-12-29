@@ -152,7 +152,7 @@ def test_pr02_real_pg_alembic_version_and_kb_tables() -> None:
             await engine.dispose()
 
     alembic_version, actual_kb_tables = asyncio.run(_inspect_pg())
-    assert alembic_version == "0012_pr20_admission_comments"
+    assert alembic_version == "0013_pr21_backfill_cursor"
     missing_tables = expected_kb_tables - actual_kb_tables
     assert not missing_tables, f"真实 PostgreSQL 缺少 kb_* 表: {sorted(missing_tables)}"
 

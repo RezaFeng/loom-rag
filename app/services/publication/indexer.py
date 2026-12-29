@@ -36,6 +36,7 @@ from app.integrations.opensearch import (
     classify_bulk_items,
     ensure_chunk_index,
 )
+from app.integrations.qdrant import QdrantTarget
 from app.pipelines.contracts import ChunkRecord
 from app.utils.uuid_tools import deterministic_uuid5
 
@@ -510,6 +511,7 @@ async def index_and_verify_build(
     generation: int,
     build_uid: str,
     chunks: Sequence[ChunkRecord],
+    qdrant: QdrantTarget | None = None,
     model_gateway: ModelGatewayClient | None = None,
     embedding_model: str = "",
     priority: QoSPriority = QoSPriority.P2_BULK,
@@ -522,7 +524,11 @@ async def index_and_verify_build(
     lease_renew_callback: LeaseRenewCallback | None = None,
 ) -> IndexBatchResult:
     """将构建切块写入真实 OpenSearch、逐项校验 Bulk 响应、仅重发失败项并在刷新后核验可见性。"""
-    index_name = build_chunk_index_name(tenant_id, kb_id)
+    index_name = qdrant.index if qdrant else build_chunk_index_name(tenant_id, kb_id)
+    if qdrant:
+        if (tenant_id, kb_id, generation) != (qdrant.tenant_id, qdrant.kb_id, qdrant.generation):
+            raise ValueError("向量目标与构建范围不一致")
+        embedding_dim, embedding_model = qdrant.dimensions, qdrant.model
     chunk_list = list(chunks)
     if not chunk_list:
         return IndexBatchResult(
@@ -579,6 +585,7 @@ async def index_and_verify_build(
         tenant_id=tenant_id,
         kb_id=kb_id,
         dimension=resolved_dim,
+        qdrant=qdrant,
     )
 
     doc_entries_by_id: dict[str, dict[str, Any]] = {}
@@ -592,6 +599,11 @@ async def index_and_verify_build(
         )
         ordered_doc_ids.append(doc_id)
 
+    expected = {build_chunk_doc_id(build_uid, chunk.chunk_index): chunk.chunk_index for chunk in chunk_list}
+    if len(expected) != len(chunk_list):
+        raise ValueError("构建包含重复块序号")
+    if qdrant:
+        await qdrant.write(doc_entries_by_id)
     pending_ids = list(ordered_doc_ids)
     all_expected_ids = [build_chunk_doc_id(build_uid, chunk.chunk_index) for chunk in chunk_list]
     succeeded_ids: list[str] = [doc_id for doc_id in all_expected_ids if doc_id not in set(pending_ids)]
@@ -722,6 +734,9 @@ async def index_and_verify_build(
         index_name=index_name,
     )
 
+    if qdrant and visibility.visible and not await qdrant.verify(build_uid, doc_uid, doc_version, expected):
+        raise RuntimeError("Qdrant 构建缺块、归属错误或不可检索")
+    targets = qdrant.targets if qdrant else (f"opensearch:{index_name}",)
     proof = IndexVerificationProof(
         build_uid=build_uid,
         generation=int(generation),
@@ -731,7 +746,7 @@ async def index_and_verify_build(
         expected_vector_dim=resolved_dim,
         targets_verified=visibility.visible,
         refresh_visible=visibility.visible,
-        verified_targets=(f"opensearch:{index_name}",) if visibility.visible else (),
+        verified_targets=targets if visibility.visible else (),
         manifest_digest=manifest_digest,
     )
     return IndexBatchResult(

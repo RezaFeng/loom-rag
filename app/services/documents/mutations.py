@@ -31,6 +31,7 @@ from app.core.transitions import (
 from app.integrations.opensearch import OpenSearchGateway
 from app.models.document import KbActivePointer, KbDocument, KbDocVersion
 from app.models.lineage import KbDocReference
+from app.models.release import KbBinding
 from app.services.publication.delivery import dispatch_single_outbox_event
 from app.services.publication.mutations import update_build_metadata_in_tx
 from app.services.vocabulary.rules import deactivate_rules_for_document
@@ -1053,19 +1054,17 @@ async def update_document_metadata(
     if doc is None:
         raise CustomException(status_code=404, detail=f"文档不存在: doc_uid={doc_uid}", custom_code=40401)
 
-    pointer = (
-        await db.execute(
-            select(KbActivePointer)
-            .where(
-                KbActivePointer.tenant_id == tenant_id,
-                KbActivePointer.kb_id == kb_id,
-                KbActivePointer.doc_uid == doc_uid,
-            )
-            .order_by(KbActivePointer.generation.desc(), KbActivePointer.id.desc())
-            .limit(1),
+    binding = await db.scalar(select(KbBinding).where(KbBinding.tenant_id == tenant_id, KbBinding.kb_id == kb_id).with_for_update())
+    if binding is None:
+        raise CustomException(status_code=409, detail="知识库缺少生效绑定", custom_code=40913)
+    effective_build_uid = await db.scalar(
+        select(KbActivePointer.active_build_uid).where(
+            KbActivePointer.tenant_id == tenant_id,
+            KbActivePointer.kb_id == kb_id,
+            KbActivePointer.doc_uid == doc_uid,
+            KbActivePointer.generation == binding.active_generation,
         )
-    ).scalar_one_or_none()
-    effective_build_uid = (pointer.active_build_uid if pointer is not None and pointer.active_build_uid else None) or doc.active_build_uid
+    )
 
     if directory_id is not None:
         doc.directory_uid = directory_id

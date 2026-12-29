@@ -51,6 +51,7 @@ from app.tasks.celery_app import (
     QUEUE_MAINTENANCE,
     QUEUE_P1_FASTTRACK,
     QUEUE_P2_BULK,
+    TASK_BACKFILL,
     TASK_INGEST_DOCUMENT,
     TASK_QUEUE_PROBE,
     celery_app,
@@ -132,6 +133,7 @@ def test_pr02_ac02_celery_topology_queues_routes_and_zero_deprecation() -> None:
 
     expected_tasks = frozenset(
         {
+            TASK_BACKFILL,
             TASK_INGEST_DOCUMENT,
             TASK_QUEUE_PROBE,
             BEAT_TASK_RECONCILE_ORPHAN_OBJECTS,
@@ -156,7 +158,8 @@ def test_pr02_ac02_celery_topology_queues_routes_and_zero_deprecation() -> None:
         assert route_entry.get("queue") == expected_queue
 
     beat_schedule = dict(celery_app.conf.beat_schedule or {})
-    assert beat_schedule, "Beat 周期调度表不能为空"
+    assert beat_schedule["generation-backfill-10s"]["task"] == TASK_BACKFILL
+    assert beat_schedule["generation-backfill-10s"]["options"]["queue"] == QUEUE_P2_BULK
     for entry_name, entry in beat_schedule.items():
         assert entry.get("task") in EXPECTED_REGISTERED_TASKS, f"Beat 调度 {entry_name} 指向未注册任务"
         options = entry.get("options") or {}

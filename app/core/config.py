@@ -172,6 +172,10 @@ class BaseConfig(BaseSettings):
     OPENSEARCH_VERIFY_CERTS: bool = False
     OPENSEARCH_TIMEOUT_SECONDS: float = 10.0
     OPENSEARCH_ENABLED: bool = False
+    VECTOR_DEFAULT_PROVIDER: str = "opensearch"
+    QDRANT_URL: str = ""
+    QDRANT_API_KEY: str = ""
+    QDRANT_TIMEOUT_SECONDS: int = 10
 
     RUSTFS_ENDPOINT_URL: str = "http://127.0.0.1:9000"
     RUSTFS_ACCESS_KEY: str = ""

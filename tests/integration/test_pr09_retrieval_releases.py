@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import copy
+import json
 import os
 import subprocess
 import sys
@@ -56,9 +57,9 @@ from app.services.releases import (
     RECOMPUTE_SCOPE_REBUILD_FROM_INDEX_INPUT,
     RECOMPUTE_SCOPE_REBUILD_FROM_RAW,
     RECOMPUTE_SCOPE_REUSE_INDEX,
-    catch_up_generation_watermark,
     register_immutable_release,
     rollback_binding_generation,
+    run_backfill_batch,
     start_generation_backfill,
     switch_binding_generation,
     validate_and_preview_release,
@@ -242,7 +243,7 @@ async def _upload_and_publish_markdown(
             "wait_timeout_ms": "0",
         }
         if tags:
-            data["tags"] = ",".join(tags)
+            data["caller_tags_json"] = json.dumps(tags)
         resp = await client.post(
             "/v1/documents/upload",
             headers=headers,
@@ -266,10 +267,11 @@ async def _upload_and_publish_markdown(
         opensearch_gateway=os_gw,
         settings=settings,
     )
-    assert result.get("status") in ("succeeded", "published", "completed", "SUCCEEDED") or result.get("published") is True, f"worker failed: {result}"
+    if result.get("status") != "completed":
+        async with session_factory() as db:
+            error = await db.scalar(select(KbIngestRun.error_detail).where(KbIngestRun.run_uid == run_uid))
+            pytest.fail(f"worker failed: {result}, detail={error}")
 
-    index_name = build_chunk_index_name(tenant_id, kb_id)
-    await os_gw.refresh_index(index=index_name)
     return {"doc_uid": doc_uid, "run_uid": run_uid, "worker_result": result}
 
 
@@ -644,17 +646,36 @@ async def _run_pr09_ac04_ac05_ac06_ac08() -> None:
             )
             binding0 = (await db.execute(select(KbBinding).where(KbBinding.tenant_id == tenant_id, KbBinding.kb_id == kb_id))).scalar_one()
             initial_release_code = binding0.active_release_code
-            bf = await start_generation_backfill(
-                db,
-                tenant_id=tenant_id,
-                kb_id=kb_id,
-                target_release_code="rel-gen2@2",
-                expected_revision=int(binding0.revision),
-                actor="admin",
-            )
+            headers = {"X-Tenant-ID": tenant_id, "X-KB-ID": kb_id, "X-Authorized-KB-IDs": kb_id, "X-Principal-Role": "admin"}
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver", headers=headers) as client:
+                response = await client.post("/v1/releases/backfill", json={"target_release_code": "rel-gen2@2", "expected_revision": int(binding0.revision)})
+                assert response.status_code == 200, response.text
+                bf = response.json()["data"]
+                status = await client.get("/v1/releases/backfill")
+                assert status.json()["data"]["watermark"]["status"] == "queued"
+                assert (await client.get("/v1/releases/backfill", params={"kb_id": "outside"})).status_code == 403
+                assert (await client.get("/v1/releases/backfill", headers={"X-Principal-Role": "reader"})).status_code == 403
+            await db.commit()
             assert bf["backfill_generation"] == 2
             assert bf["active_generation"] == 1
             rev_after_bf = int(bf["revision"])
+
+        # 第一页只写入 A，模拟认领第二页时进程退出。新会话必须等待过期并从游标继续。
+        async with session_factory() as db:
+            first = await run_backfill_batch(db, model_gateway=DeterministicEmbeddingGateway(), storage=storage, opensearch_gateway=os_gw, batch_size=1)
+            assert first is not None
+            assert first.synced_doc_uids == (doc_a_v1["doc_uid"],)
+            task = (await db.execute(select(KbBinding).where(KbBinding.kb_id == kb_id))).scalar_one()
+            progress = dict(task.backfill_watermark_json or {})
+            assert progress["cursor"] == doc_a_v1["doc_uid"]
+            assert progress["status"] == "queued"
+            task.backfill_watermark_json = {**progress, "status": "running", "lease_until": 4102444800, "claim": "lost"}
+            await db.commit()
+        async with session_factory() as db:
+            assert await run_backfill_batch(db, model_gateway=DeterministicEmbeddingGateway(), storage=storage, opensearch_gateway=os_gw) is None
+            task = (await db.execute(select(KbBinding).where(KbBinding.kb_id == kb_id))).scalar_one()
+            task.backfill_watermark_json = {**task.backfill_watermark_json, "lease_until": 0}
+            await db.commit()
 
         # During backfill: create Doc C, replace Doc A v1 -> v2, delete Doc B, create & abolish Doc D, insert stale gen-1 queued run
         doc_c = await _upload_and_publish_markdown(
@@ -747,19 +768,18 @@ async def _run_pr09_ac04_ac05_ac06_ac08() -> None:
 
         # PR09-AC04: Catch up watermark to generation 2
         async with session_factory() as db:
-            catch_up = await catch_up_generation_watermark(
-                db,
-                model_gateway=DeterministicEmbeddingGateway(),
-                storage=storage,
-                opensearch_gateway=os_gw,
-                tenant_id=tenant_id,
-                kb_id=kb_id,
-                target_generation=2,
-                target_release_code="rel-gen2@2",
-            )
-            assert catch_up.manifest_parity is True
+            resumed = await run_backfill_batch(db, model_gateway=DeterministicEmbeddingGateway(), storage=storage, opensearch_gateway=os_gw)
+            assert resumed is not None
+            assert not resumed.manifest_parity
+            assert doc_c["doc_uid"] in resumed.synced_doc_uids
+            assert doc_a_v1["doc_uid"] not in resumed.synced_doc_uids
+        async with session_factory() as db:
+            catch_up = await run_backfill_batch(db, model_gateway=DeterministicEmbeddingGateway(), storage=storage, opensearch_gateway=os_gw)
+            assert catch_up is not None
+            assert catch_up.manifest_parity
             assert doc_a_v1["doc_uid"] in catch_up.synced_doc_uids
-            assert doc_c["doc_uid"] in catch_up.synced_doc_uids
+            assert doc_c["doc_uid"] not in catch_up.synced_doc_uids
+            assert await run_backfill_batch(db, model_gateway=DeterministicEmbeddingGateway(), storage=storage, opensearch_gateway=os_gw) is None
             assert any(old_id == stale_run_uid for old_id, _ in catch_up.rescheduled_runs)
 
             # Verify stale gen-1 run was superseded and new run targets gen 2 (complete it so cutover backlog is clear)
@@ -847,16 +867,11 @@ async def _run_pr09_ac04_ac05_ac06_ac08() -> None:
             assert exc_missing_chunks.value.custom_code == 40913
 
             # Restore gen 2 chunk parity via catch-up
-            await catch_up_generation_watermark(
-                db,
-                model_gateway=DeterministicEmbeddingGateway(),
-                storage=storage,
-                opensearch_gateway=os_gw,
-                tenant_id=tenant_id,
-                kb_id=kb_id,
-                target_generation=2,
-                target_release_code="rel-gen2@2",
+            resume = await start_generation_backfill(
+                db, tenant_id=tenant_id, kb_id=kb_id, target_generation=2, target_release_code="rel-gen2@2", expected_revision=rev_after_bf
             )
+            rev_after_bf = int(resume["revision"])
+            await run_backfill_batch(db, model_gateway=DeterministicEmbeddingGateway(), storage=storage, opensearch_gateway=os_gw)
 
         # PR09-AC05: Concurrent CAS cutover with asyncio.Barrier(2) on same expected_revision
         barrier = asyncio.Barrier(2)
@@ -956,16 +971,11 @@ async def _run_pr09_ac04_ac05_ac06_ac08() -> None:
             assert exc_premature.value.custom_code == 40914
 
             # Catch up gen 1 so Doc E is present and Doc C is removed
-            await catch_up_generation_watermark(
-                db,
-                model_gateway=DeterministicEmbeddingGateway(),
-                storage=storage,
-                opensearch_gateway=os_gw,
-                tenant_id=tenant_id,
-                kb_id=kb_id,
-                target_generation=1,
-                target_release_code=initial_release_code,
+            resume = await start_generation_backfill(
+                db, tenant_id=tenant_id, kb_id=kb_id, target_generation=1, target_release_code=initial_release_code, expected_revision=rev_gen2
             )
+            rev_gen2 = int(resume["revision"])
+            await run_backfill_batch(db, model_gateway=DeterministicEmbeddingGateway(), storage=storage, opensearch_gateway=os_gw)
 
             # Now rollback to gen 1 succeeds cleanly
             rb = await rollback_binding_generation(

@@ -1081,7 +1081,7 @@ def test_pr01_ac08_alembic_stateful_migration_0003_to_0004_and_downgrade(tmp_pat
     # 再次升级 0003 -> head
     alembic_command.upgrade(alembic_cfg, "head")
     with sqlite3.connect(db_file) as conn:
-        assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == ("0012_pr20_admission_comments",)
+        assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == ("0013_pr21_backfill_cursor",)
         assert conn.execute("SELECT COUNT(*) FROM kb_documents WHERE tenant_id='tenant-mig'").fetchone() == (1,)
 
 

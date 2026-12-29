@@ -45,9 +45,11 @@ from app.services.publication.delivery import (
     dispatch_single_outbox_event,
 )
 from app.services.publication.transitions import activate_due_pending_effective_documents
+from app.services.releases import run_backfill_batch
 from app.tasks.celery_app import (
     BEAT_TASK_RECONCILE_ORPHAN_OBJECTS,
     QUEUE_MAINTENANCE,
+    TASK_BACKFILL,
     TASK_INGEST_DOCUMENT,
     TASK_QUEUE_PROBE,
     celery_app,
@@ -401,3 +403,27 @@ def reconcile_orphan_objects_task(
 ) -> dict[str, Any]:
     """周期巡检并回收对象存储中未被引用的孤儿原件、归档包与列存文件。"""
     return _run_async(_reconcile_orphan_objects_job(grace_period_seconds, dry_run))
+
+
+async def _backfill_job() -> dict[str, Any]:
+    cfg = get_config()
+    governor = _resolve_worker_qos_governor(cfg)
+    storage = RustFSClient.from_settings(cfg)
+    search = OpenSearchGateway.from_settings(cfg)
+    model = ModelGatewayClient.from_settings(cfg, qos_governor=governor)
+    try:
+        async with db_session.AsyncSessionLocal() as db:
+            result = await run_backfill_batch(db, storage=storage, opensearch_gateway=search, model_gateway=model, qos_governor=governor)
+            if result is None:
+                return {"status": "idle"}
+            return {"kb_id": result.kb_id, "generation": result.target_generation, "synced": len(result.synced_doc_uids)}
+    finally:
+        await model.close()
+        await search.close()
+        await storage.close()
+
+
+@celery_app.task(name=TASK_BACKFILL)
+def backfill_generation_task() -> dict[str, Any]:
+    """按 P2 配额消费一页已登记的回填工作。"""
+    return _run_async(_backfill_job())

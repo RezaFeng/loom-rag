@@ -66,10 +66,10 @@ from app.services.ingestion.worker_runner import run_ingest_worker_job
 from app.services.publication.rebuild import rebuild_index_from_published_manifests
 from app.services.publication.transitions import publish_verified_build, verify_build_index
 from app.services.releases import (
-    catch_up_generation_watermark,
     ensure_default_binding,
     register_immutable_release,
     rollback_binding_generation,
+    run_backfill_batch,
     start_generation_backfill,
     switch_binding_generation,
 )
@@ -1532,16 +1532,7 @@ def test_pr13_ac09_ac10_upgrade_0004_to_head_rollback_and_old_process_isolation(
                     )
                     gen2 = int(bf["backfill_generation"])
                     rev_bf = int(bf["revision"])
-                    await catch_up_generation_watermark(
-                        db,
-                        model_gateway=DeterministicEmbeddingGateway(),
-                        storage=storage,
-                        opensearch_gateway=os_gw,
-                        tenant_id=tenant_id,
-                        kb_id=kb_id,
-                        target_generation=gen2,
-                        target_release_code="rel-pr13-gen2@2",
-                    )
+                    await run_backfill_batch(db, model_gateway=DeterministicEmbeddingGateway(), storage=storage, opensearch_gateway=os_gw)
                     sw = await switch_binding_generation(
                         db,
                         opensearch_gateway=os_gw,
@@ -1603,16 +1594,11 @@ def test_pr13_ac09_ac10_upgrade_0004_to_head_rollback_and_old_process_isolation(
                     assert exc_unready.value.custom_code == 40914
 
                     # 追平 Gen 1 后执行安全回切
-                    await catch_up_generation_watermark(
-                        db,
-                        model_gateway=DeterministicEmbeddingGateway(),
-                        storage=storage,
-                        opensearch_gateway=os_gw,
-                        tenant_id=tenant_id,
-                        kb_id=kb_id,
-                        target_generation=1,
-                        target_release_code=gen1_release_code,
+                    resume = await start_generation_backfill(
+                        db, tenant_id=tenant_id, kb_id=kb_id, target_generation=1, target_release_code=gen1_release_code, expected_revision=rev_gen2
                     )
+                    rev_gen2 = int(resume["revision"])
+                    await run_backfill_batch(db, model_gateway=DeterministicEmbeddingGateway(), storage=storage, opensearch_gateway=os_gw)
                     rb = await rollback_binding_generation(
                         db,
                         opensearch_gateway=os_gw,

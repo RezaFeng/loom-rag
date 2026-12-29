@@ -459,6 +459,10 @@ async def create_knowledge_base(
 
     release_code = "console-init@1"
     definition = dict(DEFAULT_RELEASE_DEFINITION)
+    contract = dict(definition["index_contract"])
+    if embedding_model.strip():
+        contract["embedding"] = {**contract["embedding"], "model": embedding_model.strip()}
+    definition["index_contract"] = contract
     console_meta = {
         "name": name.strip(),
         "template_name": template_name.strip() or "制度标准解析模板",

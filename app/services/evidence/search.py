@@ -20,6 +20,7 @@ from app.core.custom_exception import CustomException
 from app.core.enums import DocReferenceStatus, DocRelationType, DocumentLifecycleStatus, QoSPriority
 from app.integrations.model_gateway import ModelGatewayClient
 from app.integrations.opensearch import DEFAULT_DENSE_VECTOR_DIM, OpenSearchGateway
+from app.integrations.qdrant import QdrantTarget
 from app.integrations.storage import RustFSClient
 from app.models.base import shanghai_now
 from app.models.document import KbActivePointer, KbDocument
@@ -937,6 +938,11 @@ async def execute_retrieval(
             dict(release_row.definition_json) if release_row is not None and isinstance(release_row.definition_json, dict) else dict(DEFAULT_RELEASE_DEFINITION)
         )
 
+        qdrant = QdrantTarget.resolve(release_row.index_contract_json, tenant_id, kb_id, active_generation, cfg) if release_row else None
+        if qdrant:
+            explicit_embedding_model = qdrant.model
+            embedding_dim = qdrant.dimensions
+
         retrieve_profiles = release_definition.get("retrieve_profiles", {})
         if isinstance(retrieve_profiles, dict) and profile in retrieve_profiles:
             resolved_profile = profile
@@ -1135,6 +1141,7 @@ async def execute_retrieval(
                 "tenant_id": tenant_id,
                 "kb_id": kb_id,
                 "active_generation": active_generation,
+                "qdrant": qdrant,
                 "top_k": top_k,
                 "dpp_top_k": max(top_k * 2, 16),
                 "mmr_top_k": max(top_k * 2, 16),
@@ -1279,6 +1286,7 @@ async def execute_retrieval(
         meta_payload: dict[str, Any] = {
             "citations": normalized_citations,
             "retrieval_backend": retrieval_backend,
+            "vector_provider": "qdrant" if qdrant else "opensearch",
             "active_generation": active_generation,
             "degraded": degraded,
             "degradation_reasons": degradation_reasons,

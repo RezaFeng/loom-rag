@@ -40,6 +40,7 @@ from app.documents.window_runner import (
 )
 from app.integrations.model_gateway import ModelGatewayClient
 from app.integrations.opensearch import DEFAULT_DENSE_VECTOR_DIM, OpenSearchGateway
+from app.integrations.qdrant import QdrantTarget
 from app.integrations.qos import QoSGovernor
 from app.integrations.storage import RustFSClient
 from app.integrations.vision_spi import VisionProviderRegistry
@@ -72,7 +73,6 @@ from app.services.publication.transitions import (
     publish_verified_build,
     verify_build_index,
 )
-from app.services.releases.service import ensure_default_binding
 from app.services.vocabulary.concepts import link_chunks_to_ontology
 from app.services.vocabulary.tags import upsert_canonical_tags
 
@@ -743,7 +743,8 @@ async def run_ingest_worker_job(
                 )
             ).scalar_one_or_none()
             if release is None:
-                _, release = await ensure_default_binding(session, tenant_id, kb_id)
+                raise PermanentIngestError(error_code="MISSING_RELEASE", detail="受理时绑定的发布方案不存在")
+            qdrant = QdrantTarget.resolve(release.index_contract_json, tenant_id, kb_id, generation, cfg)
 
         hook_ctx = {
             "tenant_id": tenant_id,
@@ -1145,6 +1146,7 @@ async def run_ingest_worker_job(
             try:
                 batch_res = await index_and_verify_build(
                     effective_opensearch,
+                    qdrant=qdrant,
                     tenant_id=tenant_id,
                     kb_id=kb_id,
                     doc_uid=doc_uid,

@@ -43,6 +43,7 @@ from app.services.publication.mutations import (
     mark_build_indexing,
     revoke_active_pointers_for_document,
 )
+from app.services.publication.targets import build_vector_target
 from app.services.vocabulary.rules import reconcile_rules_on_document_version_publish
 
 
@@ -201,7 +202,9 @@ async def verify_build_index(
             data=build,
         )
 
-    if not proof.targets_verified or not proof.refresh_visible or not proof.verified_targets:
+    qdrant = await build_vector_target(db, build)
+    target_mismatch = qdrant is not None and (proof.verified_targets != qdrant.targets or proof.vector_dim != qdrant.dimensions)
+    if target_mismatch or not proof.targets_verified or not proof.refresh_visible or not proof.verified_targets:
         return TransitionResult(
             applied=False,
             conflict_kind=TransitionConflictKind.STATE_CONFLICT,
@@ -242,6 +245,7 @@ async def verify_build_index(
 
     next_manifest = dict(build.manifest_json or {})
     next_manifest["index_verification"] = {
+        "build_uid": build_uid,
         "generation": int(proof.generation),
         "chunk_count": int(proof.chunk_count),
         "expected_chunk_count": int(proof.expected_chunk_count),
@@ -583,9 +587,20 @@ async def publish_verified_build(
             retryable=False,
             trace_id=trace_id,
         )
+    qdrant = await build_vector_target(db, build)
+    verification = (build.manifest_json or {}).get("index_verification", {})
+    invalid_target = qdrant is not None and (
+        verification.get("verified_targets") != list(qdrant.targets)
+        or verification.get("build_uid") != build_uid
+        or verification.get("vector_dim") != qdrant.dimensions
+        or verification.get("generation") != target_generation
+        or verification.get("chunk_count") != build.chunk_count
+        or not verification.get("refresh_visible")
+    )
     observed_build_status = str(build.build_status)
     if (
-        observed_build_status != BuildStatus.VERIFIED.value
+        invalid_target
+        or observed_build_status != BuildStatus.VERIFIED.value
         or build.run_uid != run_uid
         or int(build.run_epoch) != expected_epoch
         or int(build.doc_version) != observed_run_ver

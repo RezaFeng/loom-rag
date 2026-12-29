@@ -17,6 +17,7 @@ from app.components.builtin import ensure_builtin_operators_registered
 from app.core.config import BaseConfig, get_config
 from app.core.custom_exception import CustomException
 from app.core.enums import DocumentLifecycleStatus, ReleaseStatus
+from app.integrations.qdrant import freeze_vector_contract
 from app.models.base import shanghai_now
 from app.models.document import KbActivePointer, KbDocument
 from app.models.release import KbBinding, KbRelease
@@ -67,6 +68,7 @@ async def register_immutable_release(
     compiled_digest: str,
     definition_json: dict[str, Any],
     index_contract_json: dict[str, Any],
+    settings: BaseConfig | None = None,
     dependency_lock_json: dict[str, Any] | None = None,
     creator: str | None = None,
     auto_commit: bool = True,
@@ -88,6 +90,8 @@ async def register_immutable_release(
             custom_code=40910,
         )
 
+    index_contract_json = freeze_vector_contract(index_contract_json, settings)
+    definition_json = {**definition_json, "index_contract": index_contract_json}
     release = KbRelease(
         tenant_id=tenant_id,
         kb_id=kb_id,
@@ -194,6 +198,7 @@ async def switch_binding_cas(
             KbBinding.tenant_id == tenant_id,
             KbBinding.kb_id == kb_id,
             KbBinding.revision == expected_revision,
+            KbBinding.backfill_generation.is_(None),
         )
         .values(
             previous_release_code=KbBinding.active_release_code,
@@ -785,12 +790,14 @@ async def publish_kb_release(
     release_code: str,
     definition: dict[str, Any],
     expected_revision: int | None = None,
+    activate: bool = True,
     creator: str | None = None,
     summary: str | None = None,
     model_gateway: Any | None = None,
     settings: BaseConfig | None = None,
 ) -> dict[str, Any]:
     """校验全部入库与检索流水线后，登记不可变发布版本并执行 CAS 绑定切换。"""
+    definition = {**definition, "index_contract": freeze_vector_contract(dict(definition.get("index_contract") or {}), settings)}
     compiled_ingest, compiled_retrieve, compiled_digests = _compile_release_pipelines(definition)
     _check_release_policies(definition, compiled_retrieve)
     await validate_embedding_dimension_contract(
@@ -843,16 +850,19 @@ async def publish_kb_release(
             if isinstance(prev_meta, dict):
                 preserved_console_meta = dict(prev_meta)
 
-    await _assert_inplace_switch_compatible(
-        db,
-        tenant_id=tenant_id,
-        kb_id=kb_id,
-        existing_binding=existing_binding,
-        prev_release=prev_release,
-        target_definition=definition,
-        compiled_target_ingest=compiled_ingest,
-        compiled_target_retrieve=compiled_retrieve,
-    )
+    if not activate and (existing_binding is None or existing_binding.revision != resolved_expected_revision):
+        raise CustomException(status_code=409, detail="候选方案的源绑定不存在或修订号冲突", custom_code=40911)
+    if activate:
+        await _assert_inplace_switch_compatible(
+            db,
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            existing_binding=existing_binding,
+            prev_release=prev_release,
+            target_definition=definition,
+            compiled_target_ingest=compiled_ingest,
+            compiled_target_retrieve=compiled_retrieve,
+        )
 
     dep_lock: dict[str, Any] = {
         "operator_pack": "builtin@1.0.0",
@@ -874,17 +884,21 @@ async def publish_kb_release(
             index_contract_json=dict(definition.get("index_contract", {})),
             dependency_lock_json=dep_lock,
             creator=creator,
+            settings=settings,
             auto_commit=False,
         )
-        binding = await switch_binding_cas(
-            db,
-            tenant_id=tenant_id,
-            kb_id=kb_id,
-            target_release_code=release.release_code,
-            target_generation=None,
-            expected_revision=resolved_expected_revision,
-            auto_commit=False,
-        )
+        if existing_binding is not None and not activate:
+            binding = existing_binding
+        else:
+            binding = await switch_binding_cas(
+                db,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                target_release_code=release.release_code,
+                target_generation=None,
+                expected_revision=resolved_expected_revision,
+                auto_commit=False,
+            )
         await db.commit()
     except Exception:
         await db.rollback()

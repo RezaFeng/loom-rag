@@ -37,7 +37,7 @@ class KbOutboxEvent(CustomBaseModel):
     doc_uid: Mapped[str] = mapped_column(String(36), nullable=False, comment="关联文档唯一标识")
     doc_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, comment="关联文档版本号")
     build_uid: Mapped[str | None] = mapped_column(String(36), nullable=True, comment="关联构建唯一标识")
-    dedup_key: Mapped[str] = mapped_column(String(128), nullable=False, comment="事件幂等去重键")
+    dedup_key: Mapped[str] = mapped_column(String(256), nullable=False, comment="事件幂等去重键")
     event_type: Mapped[str] = mapped_column(String(32), nullable=False, comment="发件箱事件类型")
     payload_json: Mapped[dict[str, Any]] = mapped_column(JSON_VARIANT, nullable=False, default=dict, comment="事件负载 JSON")
     target_mask: Mapped[int] = mapped_column(Integer, nullable=False, default=1, comment="目标消费位图掩码（Bit0=OpenSearch，Bit1=Qdrant）")

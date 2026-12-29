@@ -76,6 +76,7 @@ async def reschedule_stale_generation_runs_in_tx(
     kb_id: str,
     target_generation: int,
     target_release_code: str,
+    limit: int,
     clock: Clock = default_clock,
 ) -> list[tuple[str, str]]:
     """将指向旧代际的 QUEUED/RETRY_WAIT 入库任务标记为 SUPERSEDED 并按目标代际重建待执行任务。"""
@@ -96,7 +97,8 @@ async def reschedule_stale_generation_runs_in_tx(
                         ),
                     ),
                 )
-                .order_by(KbIngestRun.id.asc()),
+                .order_by(KbIngestRun.id.asc())
+                .limit(limit),
             )
         )
         .scalars()

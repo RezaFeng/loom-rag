@@ -48,6 +48,10 @@ x-app-common: &app-common
     RUSTFS_BUCKET_RAW: ${RUSTFS_BUCKET_RAW:-kb-raw}
     RUSTFS_BUCKET_DOCPACK: ${RUSTFS_BUCKET_DOCPACK:-kb-docpack}
     RUSTFS_BUCKET_PARQUET: ${RUSTFS_BUCKET_PARQUET:-kb-parquet}
+    VECTOR_DEFAULT_PROVIDER: ${VECTOR_DEFAULT_PROVIDER:-opensearch}
+    QDRANT_URL: ${QDRANT_URL:-}
+    QDRANT_API_KEY: ${QDRANT_API_KEY:-}
+    QDRANT_TIMEOUT_SECONDS: ${QDRANT_TIMEOUT_SECONDS:-10}
     OPENSEARCH_ENABLED: "true"
     OPENSEARCH_HOSTS: '["http://opensearch:9200"]'
     OPENSEARCH_USERNAME: ${OPENSEARCH_USERNAME:-}
@@ -147,6 +151,16 @@ services:
       timeout: 5s
       retries: 20
       start_period: 10s
+
+  qdrant:
+    profiles: ["qdrant"]
+    image: mirror.gcr.io/qdrant/qdrant@sha256:53d8c371bc3ae99e4353897ee594bfcfab7f72c4925f74471ebb34d9f6103a3e
+    restart: unless-stopped
+    environment:
+      QDRANT__TELEMETRY_DISABLED: "true"
+      QDRANT__SERVICE__API_KEY: ${QDRANT_API_KEY:-}
+    volumes:
+      - qdrant_data:/qdrant/storage
 
   opensearch:
     image: ${RAGPRO_OPENSEARCH_IMAGE:-public.ecr.aws/opensearchproject/opensearch:3.10.1@sha256:e4376b22e50c281676aba06a35eefcb28c6481d956ac751c71f2a4551eb4a108}
@@ -284,3 +298,4 @@ volumes:
   redis_data:
   rustfs_data:
   opensearch310_data:
+  qdrant_data:

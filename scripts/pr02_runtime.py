@@ -86,6 +86,7 @@ KEY_RUNTIME_PACKAGES: tuple[str, ...] = (
     "httpx",
     "kombu",
     "opensearch-py",
+    "qdrant-client",
     "pydantic",
     "redis",
     "sqlalchemy",
@@ -926,6 +927,8 @@ def cmd_offline_bundle(args: argparse.Namespace) -> int:
     output_dir = Path(str(args.output_dir)).resolve()
     app_image = str(args.app_image or os.getenv("RAGPRO_APP_IMAGE", "loom-rag:pr20-local"))
     pinned_images = _collect_pinned_image_list(app_image)
+    if args.with_qdrant:
+        pinned_images.append({"role": "qdrant", "image": "mirror.gcr.io/qdrant/qdrant@sha256:53d8c371bc3ae99e4353897ee594bfcfab7f72c4925f74471ebb34d9f6103a3e"})
     archive_name = "ragpro-pr20-images.tar"
     manifest_name = "images.manifest.json"
     checksum_name = "SHA256SUMS"
@@ -1235,6 +1238,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_bundle.add_argument("--mode", choices=["inspect", "export", "load"], required=True, help="操作模式")
     p_bundle.add_argument("--output-dir", default="./offline-bundle", help="离线包目录")
     p_bundle.add_argument("--app-image", default="", help="应用镜像引用（默认取 RAGPRO_APP_IMAGE 或 loom-rag:pr20-local）")
+    p_bundle.add_argument("--with-qdrant", action="store_true", help="包含分离部署的 Qdrant 镜像")
     p_bundle.set_defaults(func=cmd_offline_bundle)
 
     p_browser = subparsers.add_parser("verify-console-browser", help="验证离线控制台零外链静态资源与无头 Chromium 渲染")

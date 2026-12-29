@@ -735,6 +735,7 @@ def build_retrieve_handlers(
                 limit=limit,
                 tag_filters=tag_filters,
                 generation=active_generation,
+                qdrant=context.get("qdrant"),
                 exclude_build_uids=exclude_build_uids,
             )
         except CustomException:
@@ -766,6 +767,9 @@ def build_retrieve_handlers(
         exclude_build_uids = context.get("_exclude_build_uids")
 
         if query_vector is None:
+            target = context.get("qdrant")
+            if target and not target.allow_lexical_fallback:
+                raise CustomException(status_code=503, detail="方案要求语义召回，查询向量不可用", custom_code=50310)
             if context.get("_embedding_unavailable"):
                 _record_degradation(context, "recall.dense_skipped:semantic_service_unavailable")
             return []
@@ -780,14 +784,19 @@ def build_retrieve_handlers(
                 tag_filters=tag_filters,
                 query_vector=query_vector,
                 generation=active_generation,
+                qdrant=context.get("qdrant"),
                 exclude_build_uids=exclude_build_uids,
             )
         except CustomException:
             raise
         except Exception as exc:
+            target = context.get("qdrant")
+            if target and target.allow_lexical_fallback:
+                _record_degradation(context, "recall.dense_skipped:qdrant_unavailable")
+                return []
             raise CustomException(
                 status_code=503,
-                detail=f"OpenSearch 检索后端不可用: {type(exc).__name__}",
+                detail=f"稠密检索后端不可用: {type(exc).__name__}",
                 custom_code=50310,
             ) from exc
 
@@ -820,6 +829,7 @@ def build_retrieve_handlers(
                 tag_filters=tag_filters,
                 query_vector=query_vector,
                 generation=active_generation,
+                qdrant=context.get("qdrant"),
                 exclude_build_uids=exclude_build_uids,
             )
         except CustomException:
@@ -831,6 +841,10 @@ def build_retrieve_handlers(
                 custom_code=50310,
             ) from exc
 
+        if context.get("qdrant"):
+            dense_hits = await _handle_recall_dense(node_input, params, context)
+            if dense_hits:
+                hits = fuse_rrf([hits, dense_hits], k=60)[:limit]
         context.setdefault("_retrieval_backend", "opensearch")
         return hits
 
@@ -858,6 +872,7 @@ def build_retrieve_handlers(
                 limit=limit,
                 tag_filters=tag_filters,
                 generation=active_generation,
+                qdrant=context.get("qdrant"),
                 exclude_build_uids=exclude_build_uids,
             )
         except CustomException:
@@ -1122,6 +1137,7 @@ def build_retrieve_handlers(
                 limit=limit,
                 tag_filters=tag_filters,
                 generation=active_generation,
+                qdrant=context.get("qdrant"),
                 exclude_build_uids=exclude_build_uids,
             )
         except CustomException:

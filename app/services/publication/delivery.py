@@ -41,6 +41,7 @@ from app.integrations.opensearch import (
     ensure_chunk_index,
 )
 from app.integrations.storage import RustFSClient
+from app.models.document import KbDocBuild
 from app.models.outbox import KbOutboxEvent
 from app.services.publication.chunk_loader import load_build_chunks
 from app.services.publication.cleanup import (
@@ -56,6 +57,7 @@ from app.services.publication.mutations import (
     advance_outbox_target_delivery,
     enqueue_outbox_event_in_tx,
 )
+from app.services.publication.targets import build_vector_target
 
 _OBFUSCATED_IPV4_PART_PATTERN = re.compile(r"^(?:0x[0-9a-f]+|0[0-7]+|\d+)$")
 
@@ -808,13 +810,23 @@ async def dispatch_single_outbox_event(
         }
 
     try:
+        qdrant = None
+        if event.event_type in (OutboxEventType.UPSERT_INDEX.value, OutboxEventType.UPDATE_TAGS.value):
+            ref = event.build_uid or payload.get("build_uid")
+            build = await session.scalar(
+                select(KbDocBuild).where(KbDocBuild.tenant_id == event.tenant_id, KbDocBuild.kb_id == event.kb_id, KbDocBuild.build_uid == ref)
+            )
+            if build is not None:
+                qdrant = await build_vector_target(session, build)
+                if qdrant:
+                    index_name = qdrant.index
         if event.event_type == OutboxEventType.UPSERT_INDEX.value:
             # PR07-AC08: 仅执行索引同步与投递确认，严禁修改 KbActivePointer 或 KbDocument.active_version。
             ev_tenant_id = str(event.tenant_id)
             ev_kb_id = str(event.kb_id)
             ev_doc_uid = str(event.doc_uid)
             ev_build_uid = event.build_uid
-            ev_generation = int(payload.get("generation") or 1)
+            ev_generation = qdrant.generation if qdrant else int(payload.get("generation") or 1)
             ev_type = str(event.event_type)
 
             all_chunks = (
@@ -852,7 +864,9 @@ async def dispatch_single_outbox_event(
             )
 
             if gateway is not None and chunks_to_send:
-                embedding_model = explicit_embedding_model or "embedding-default"
+                embedding_model = qdrant.model if qdrant else explicit_embedding_model or "embedding-default"
+                if qdrant:
+                    embedding_dim = qdrant.dimensions
                 try:
                     dense_vectors = await resolve_chunk_dense_vectors(
                         chunks_to_send,
@@ -883,17 +897,22 @@ async def dispatch_single_outbox_event(
                     }
                 resolved_dim = len(dense_vectors[0]) if dense_vectors else embedding_dim
                 bulk_body: list[dict[str, Any]] = []
+                entries = {}
                 for chunk, dense_vec in zip(chunks_to_send, dense_vectors, strict=True):
                     doc_id = build_chunk_doc_id(chunk.build_uid, chunk.chunk_index) if chunk.build_uid else chunk.chunk_uid
                     bulk_body.append({"index": {"_index": index_name, "_id": doc_id}})
-                    bulk_body.append(build_chunk_index_document(chunk, generation=ev_generation, dense_vector=dense_vec))
+                    entries[doc_id] = build_chunk_index_document(chunk, generation=ev_generation, dense_vector=dense_vec)
+                    bulk_body.append(entries[doc_id])
                 try:
                     await ensure_chunk_index(
                         gateway,
                         tenant_id=ev_tenant_id,
                         kb_id=ev_kb_id,
                         dimension=resolved_dim,
+                        qdrant=qdrant,
                     )
+                    if qdrant:
+                        await qdrant.write(entries)
                     raw_bulk = await gateway.bulk_write(bulk_body)
                 except Exception as exc:  # noqa: BLE001
                     logger.warning(f"Outbox UPSERT_INDEX OpenSearch 派发异常: event_id={event_id}, err={exc}")
@@ -998,6 +1017,8 @@ async def dispatch_single_outbox_event(
             updated_count = 0
             if gateway is not None and ev_build_uid:
                 try:
+                    if qdrant:
+                        await qdrant.update_tags(ev_build_uid, normalized_facets)
                     resp = await gateway.update_by_query(
                         index=index_name,
                         body={

@@ -28,6 +28,7 @@ from app.services.publication.chunk_loader import (
     load_chunks_from_docpack_key,
 )
 from app.services.publication.indexer import index_and_verify_build
+from app.services.publication.targets import generation_vector_target
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,6 +121,7 @@ async def rebuild_index_from_published_manifests(
         )
         .order_by(KbActivePointer.doc_uid.asc())
     )
+    qdrant = await generation_vector_target(db, tenant_id, kb_id, generation)
     rows = list((await db.execute(stmt)).all())
 
     snapshots: list[_PublishedBuildSnapshot] = []
@@ -156,7 +158,7 @@ async def rebuild_index_from_published_manifests(
     if db.in_transaction():
         await db.commit()
 
-    index_name = build_chunk_index_name(tenant_id, kb_id)
+    index_name = qdrant.index if qdrant else build_chunk_index_name(tenant_id, kb_id)
     recreated = False
     if recreate_index and not preserve_other_generations:
         await opensearch_gateway.delete_index(index=index_name)
@@ -165,6 +167,7 @@ async def rebuild_index_from_published_manifests(
             tenant_id=tenant_id,
             kb_id=kb_id,
             dimension=embedding_dim,
+            qdrant=qdrant,
         )
     else:
         recreated = await ensure_chunk_index(
@@ -172,6 +175,7 @@ async def rebuild_index_from_published_manifests(
             tenant_id=tenant_id,
             kb_id=kb_id,
             dimension=embedding_dim,
+            qdrant=qdrant,
         )
         if not recreated:
             # 严格按 generation 维度清理目标代际旧块，绝不误删其他在服代际（关闭 PR07-DOM-004）。
@@ -210,6 +214,7 @@ async def rebuild_index_from_published_manifests(
             generation=snapshot.generation,
             build_uid=snapshot.build_uid,
             chunks=chunks,
+            qdrant=qdrant,
             model_gateway=model_gateway,
             embedding_model=embedding_model,
             embedding_dim=embedding_dim,

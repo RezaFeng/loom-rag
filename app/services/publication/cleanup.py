@@ -20,6 +20,7 @@ from app.integrations.opensearch import OpenSearchGateway, build_chunk_index_nam
 from app.integrations.storage import RustFSClient
 from app.models.document import KbActivePointer, KbDocBuild, KbDocVersion, KbIngestRun
 from app.models.taxonomy import KbTableMeta
+from app.services.publication.targets import build_vector_target
 
 DEFAULT_BUILD_RETENTION_SECONDS = 3600
 _CLEANABLE_BUILD_STATUSES: frozenset[str] = frozenset(
@@ -235,6 +236,7 @@ async def cleanup_build_artifacts(
                 )
             ).scalar_one_or_none()
 
+    qdrant = await build_vector_target(db, build) if build else None
     build_generation = int(build.generation) if build is not None and build.generation is not None else None
 
     # 释放只读事务后再执行 OpenSearch 与 RustFS 外部 I/O
@@ -244,7 +246,7 @@ async def cleanup_build_artifacts(
     # 4. 清理 OpenSearch 中该退役/丢弃构建的陈旧切块（严格按 build_uid 与所属代际过滤）
     deleted_os_chunks = 0
     if opensearch_gateway is not None:
-        index_name = build_chunk_index_name(tenant_id, kb_id)
+        index_name = qdrant.index if qdrant else build_chunk_index_name(tenant_id, kb_id)
         os_filters: list[dict[str, Any]] = [
             {"term": {"tenant_id": tenant_id}},
             {"term": {"kb_id": kb_id}},
@@ -253,6 +255,8 @@ async def cleanup_build_artifacts(
         if build_generation is not None:
             os_filters.append({"term": {"generation": build_generation}})
         try:
+            if qdrant:
+                await qdrant.delete_build(clean_build_uid)
             del_resp = await opensearch_gateway.delete_by_query(
                 index=index_name,
                 body={

@@ -15,6 +15,7 @@ from app.integrations.opensearch import (
     build_chunk_index_name,
     ensure_chunk_index,
 )
+from app.integrations.qdrant import QdrantTarget
 from app.pipelines.contracts import ChunkRecord, QueryPlan, RecallHit
 
 
@@ -280,6 +281,7 @@ async def search_opensearch_bm25(
     tag_filters: list[str] | None = None,
     generation: int | None = None,
     exclude_build_uids: set[str] | Sequence[str] | None = None,
+    qdrant: QdrantTarget | None = None,
 ) -> list[RecallHit]:
     """通过 OpenSearch 3.x DSL 执行多字段加权 BM25 词法召回。"""
     if limit <= 0:
@@ -304,7 +306,7 @@ async def search_opensearch_bm25(
             "bool": bool_query,
         },
     }
-    index_name = build_chunk_index_name(tenant_id, kb_id)
+    index_name = qdrant.index if qdrant else build_chunk_index_name(tenant_id, kb_id)
     response = await gateway.search_documents(index=index_name, body=body)
     raw_hits = _extract_raw_hits(response)
 
@@ -351,6 +353,7 @@ async def search_opensearch_dense(
     query_vector: list[float] | None = None,
     generation: int | None = None,
     exclude_build_uids: set[str] | Sequence[str] | None = None,
+    qdrant: QdrantTarget | None = None,
 ) -> list[RecallHit]:
     """通过 OpenSearch 3.x DSL 执行稠密 k-NN 召回（无查询向量时仅当在线超时降级返回空列表由 BM25 承载）。"""
     if limit <= 0:
@@ -365,36 +368,46 @@ async def search_opensearch_dense(
     filters = _build_base_filters(tenant_id, kb_id, tag_filters, generation=generation)
     must_not = _build_exclude_clauses(exclude_build_uids)
 
-    knn_filter_bool: dict[str, Any] = {"filter": filters}
-    if must_not:
-        knn_filter_bool["must_not"] = must_not
+    scores: dict[str, float] | None = None
+    body: dict[str, Any]
+    if qdrant:
+        scores = await qdrant.search(effective_vector, limit, tag_filters or [], list(exclude_build_uids or []))
+        if not scores:
+            return []
+        # 候选 ID 必须同时通过 OpenSearch 过滤与后续 PG 生效版本校验。
+        filters.append({"ids": {"values": list(scores)}})
+        body = {"size": len(scores), "query": {"bool": {"filter": filters, "must_not": must_not}}}
+    else:
+        knn_filter_bool: dict[str, Any] = {"filter": filters}
+        if must_not:
+            knn_filter_bool["must_not"] = must_not
 
-    knn_clause: dict[str, Any] = {
-        "vector": _l2_normalize_vector(effective_vector),
-        "k": limit,
-        "filter": {"bool": knn_filter_bool},
-    }
-    outer_bool: dict[str, Any] = {
-        "filter": filters,
-        "must": [
-            {
-                "knn": {
-                    DENSE_VECTOR_FIELD: knn_clause,
+        knn_clause: dict[str, Any] = {
+            "vector": _l2_normalize_vector(effective_vector),
+            "k": limit,
+            "filter": {"bool": knn_filter_bool},
+        }
+        outer_bool: dict[str, Any] = {
+            "filter": filters,
+            "must": [
+                {
+                    "knn": {
+                        DENSE_VECTOR_FIELD: knn_clause,
+                    },
                 },
+            ],
+        }
+        if must_not:
+            outer_bool["must_not"] = must_not
+
+        body = {
+            "size": limit,
+            "query": {
+                "bool": outer_bool,
             },
-        ],
-    }
-    if must_not:
-        outer_bool["must_not"] = must_not
+        }
 
-    body: dict[str, Any] = {
-        "size": limit,
-        "query": {
-            "bool": outer_bool,
-        },
-    }
-
-    index_name = build_chunk_index_name(tenant_id, kb_id)
+    index_name = qdrant.index if qdrant else build_chunk_index_name(tenant_id, kb_id)
     response = await gateway.search_documents(index=index_name, body=body)
     raw_hits = _extract_raw_hits(response)
     excluded = {str(uid).strip() for uid in (exclude_build_uids or ()) if str(uid).strip()}
@@ -412,7 +425,7 @@ async def search_opensearch_dense(
         )
         if chunk is None or (excluded and chunk.build_uid in excluded):
             continue
-        raw_score = float(raw_hit.get("_score") or 0.0)
+        raw_score = scores[str(raw_hit["_id"])] if scores is not None else float(raw_hit.get("_score") or 0.0)
         score = raw_score if raw_score > 0.0 else 0.01
         scored.append((round(score, 6), chunk))
 
@@ -441,6 +454,7 @@ async def search_opensearch_anchor(
     tag_filters: list[str] | None = None,
     generation: int | None = None,
     exclude_build_uids: set[str] | Sequence[str] | None = None,
+    qdrant: QdrantTarget | None = None,
 ) -> list[RecallHit]:
     """通过 OpenSearch 3.x DSL 执行精确文号与条款号锚点召回。"""
     if (query_plan.std_code is None and query_plan.clause_no is None) or limit <= 0:
@@ -504,7 +518,7 @@ async def search_opensearch_anchor(
             "bool": bool_query,
         },
     }
-    index_name = build_chunk_index_name(tenant_id, kb_id)
+    index_name = qdrant.index if qdrant else build_chunk_index_name(tenant_id, kb_id)
     response = await gateway.search_documents(index=index_name, body=body)
     raw_hits = _extract_raw_hits(response)
     excluded = {str(uid).strip() for uid in (exclude_build_uids or ()) if str(uid).strip()}
@@ -570,6 +584,7 @@ async def search_opensearch_hybrid(
     query_vector: list[float] | None = None,
     generation: int | None = None,
     exclude_build_uids: set[str] | Sequence[str] | None = None,
+    qdrant: QdrantTarget | None = None,
 ) -> list[RecallHit]:
     """通过单次 OpenSearch 3.x 统一混合查询融合词法 BM25、同义词/碎词、精确锚点与稠密向量提权。"""
     if limit <= 0:
@@ -627,7 +642,7 @@ async def search_opensearch_hybrid(
 
     base_filters = _build_base_filters(tenant_id, kb_id, tag_filters, generation=generation)
     must_not = _build_exclude_clauses(exclude_build_uids)
-    if effective_vector:
+    if effective_vector and qdrant is None:
         knn_filter_bool: dict[str, Any] = {"filter": base_filters}
         if must_not:
             knn_filter_bool["must_not"] = must_not
@@ -662,7 +677,7 @@ async def search_opensearch_hybrid(
             "bool": bool_query,
         },
     }
-    index_name = build_chunk_index_name(tenant_id, kb_id)
+    index_name = qdrant.index if qdrant else build_chunk_index_name(tenant_id, kb_id)
     response = await gateway.search_documents(index=index_name, body=body)
     raw_hits = _extract_raw_hits(response)
     excluded = {str(uid).strip() for uid in (exclude_build_uids or ()) if str(uid).strip()}

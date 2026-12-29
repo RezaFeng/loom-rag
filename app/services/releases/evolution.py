@@ -10,16 +10,18 @@ import hashlib
 import json
 import re
 from dataclasses import dataclass
+from time import time
 from typing import Any, cast
 
 from loguru import logger
-from sqlalchemy import select, update
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from app.components.builtin import ensure_builtin_operators_registered
 from app.core.config import BaseConfig
-from app.core.custom_exception import CustomException
+from app.core.custom_exception import CustomException, QoSDeferred
 from app.core.enums import (
     BBoxPrecision,
     BuildStatus,
@@ -32,11 +34,12 @@ from app.documents.chunker import chunk_unified_dom
 from app.documents.docpack import DocPackRangeReader
 from app.integrations.model_gateway import ModelGatewayClient
 from app.integrations.opensearch import (
-    DEFAULT_DENSE_VECTOR_DIM,
     OpenSearchGateway,
     build_chunk_index_name,
     ensure_chunk_index,
 )
+from app.integrations.qdrant import QdrantTarget, freeze_vector_contract
+from app.integrations.qos import QoSGovernor
 from app.integrations.storage import RustFSClient
 from app.models.base import shanghai_now
 from app.models.document import KbActivePointer, KbDocBuild, KbDocTree, KbDocument, KbIngestRun
@@ -46,17 +49,19 @@ from app.pipelines.contracts import ChunkRecord, DOMNode, UnifiedDOM
 from app.pipelines.templates import DEFAULT_RELEASE_DEFINITION, resolve_pipeline_reference
 from app.services.access.service import record_audit_log
 from app.services.ingestion.mutations import reschedule_stale_generation_runs_in_tx
+from app.services.operations.service import apply_persisted_qos_policy_readonly
 from app.services.publication.chunk_loader import (
     extract_manifest_tag_facets,
     load_chunks_from_docpack_key,
 )
-from app.services.publication.indexer import index_and_verify_build
+from app.services.publication.indexer import build_chunk_doc_id, index_and_verify_build
 from app.services.publication.mutations import (
     delete_active_pointer_for_generation_in_tx,
     persist_backfill_artifacts_in_tx,
     register_backfill_published_build_in_tx,
     upsert_active_pointer_for_generation_in_tx,
 )
+from app.services.publication.targets import generation_vector_target
 from app.utils.html_table import TableGrid
 from app.utils.uuid_tools import deterministic_uuid5, generate_uuid7
 
@@ -301,6 +306,7 @@ async def validate_and_preview_release(
 ) -> dict[str, Any]:
     """严格只读地校验候选发布定义、输出节点级编译诊断与五层依赖摘要影响分析（PR09-AC01/AC02）。"""
     ensure_builtin_operators_registered()
+    candidate_definition = {**candidate_definition, "index_contract": freeze_vector_contract(dict(candidate_definition.get("index_contract") or {}))}
     diagnostics: list[dict[str, Any]] = []
     compiled_ingest: dict[str, CompiledPipeline] = {}
     compiled_retrieve: dict[str, CompiledPipeline] = {}
@@ -477,19 +483,15 @@ class WatermarkCatchUpResult:
     indexed_chunk_count: int
     manifest_parity: bool
 
-    def to_dict(self) -> dict[str, Any]:
-        """转换为可 JSON 序列化的响应字典。"""
-        return {
-            "tenant_id": self.tenant_id,
-            "kb_id": self.kb_id,
-            "target_generation": self.target_generation,
-            "synced_doc_uids": list(self.synced_doc_uids),
-            "replaced_doc_uids": list(self.replaced_doc_uids),
-            "removed_doc_uids": list(self.removed_doc_uids),
-            "rescheduled_runs": [{"old_run_uid": old_id, "new_run_uid": new_id} for old_id, new_id in self.rescheduled_runs],
-            "indexed_chunk_count": self.indexed_chunk_count,
-            "manifest_parity": self.manifest_parity,
-        }
+
+async def get_backfill_progress(db: AsyncSession, *, tenant_id: str, kb_id: str) -> dict[str, Any]:
+    """仅读取授权库的持久化进度，隐藏内部认领凭证。"""
+    binding = await db.scalar(select(KbBinding).where(KbBinding.tenant_id == tenant_id, KbBinding.kb_id == kb_id))
+    if binding is None:
+        raise CustomException(status_code=404, detail="知识库尚未初始化绑定记录", custom_code=40411)
+    progress = dict(binding.backfill_watermark_json or {})
+    progress.pop("claim", None)
+    return {"kb_id": kb_id, "revision": binding.revision, "active_generation": binding.active_generation, "watermark": progress}
 
 
 async def start_generation_backfill(
@@ -499,11 +501,12 @@ async def start_generation_backfill(
     kb_id: str,
     target_release_code: str,
     expected_revision: int,
+    target_generation: int | None = None,
     actor: str = "system",
     trace_id: str | None = None,
     auto_commit: bool = True,
 ) -> dict[str, Any]:
-    """通过 revision 条件 CAS 启动新代际后台回填，记录源文档快照与增量水位（PR09-AC04）。"""
+    """通过 revision 条件 CAS 启动新代际后台回填，登记可恢复的分页工作（PR09-AC04）。"""
     target_release = (
         await db.execute(
             select(KbRelease).where(
@@ -548,31 +551,30 @@ async def start_generation_backfill(
         )
 
     active_generation = int(binding.active_generation)
-    backfill_generation = max(active_generation, int(binding.previous_generation or 0), int(binding.backfill_generation or 0)) + 1
-
-    active_docs = list(
-        (
-            await db.execute(
-                select(KbDocument).where(
-                    KbDocument.tenant_id == tenant_id,
-                    KbDocument.kb_id == kb_id,
-                    KbDocument.lifecycle_status == DocumentLifecycleStatus.ACTIVE.value,
-                    KbDocument.active_version > 0,
-                ),
-            )
-        )
-        .scalars()
-        .all(),
-    )
-    now = shanghai_now()
-    watermark_snapshot: dict[str, Any] = {
+    if binding.backfill_generation is not None:
+        if (target_generation, target_release_code) != (binding.backfill_generation, binding.target_release_code):
+            raise CustomException(status_code=409, detail="已有回填目标，请指定原方案与代际重验", custom_code=40913)
+        if (binding.backfill_watermark_json or {}).get("status") in {"queued", "running"}:
+            raise CustomException(status_code=409, detail="回填正在执行", custom_code=40913)
+    elif target_generation is not None and (target_generation, target_release_code) != (binding.previous_generation, binding.previous_release_code):
+        raise CustomException(status_code=409, detail="只允许追平已登记的上一代际", custom_code=40914)
+    backfill_generation = target_generation or max(active_generation, int(binding.previous_generation or 0)) + 1
+    preview = await validate_and_preview_release(db, tenant_id=tenant_id, kb_id=kb_id, candidate_definition=target_release.definition_json)
+    scope = preview["impact"]["recompute_scope"]
+    if scope == RECOMPUTE_SCOPE_REBUILD_FROM_RAW:
+        raise CustomException(status_code=409, detail="解析契约变更需要从原件重新解析", custom_code=40913)
+    progress: dict[str, Any] = {
+        "recompute_scope": scope,
         "source_generation": active_generation,
         "target_generation": backfill_generation,
         "target_release_code": target_release_code,
-        "snapshot_at": now.isoformat(),
-        "snapshot_doc_versions": {str(doc.doc_uid): int(doc.active_version) for doc in active_docs},
+        "status": "queued",
+        "cursor": "",
+        "submitted_at": shanghai_now().isoformat(),
+        "scanned": 0,
+        "synced_doc_count": 0,
+        "removed_doc_count": 0,
         "caught_up": False,
-        "caught_up_at": None,
     }
 
     before_state = {
@@ -592,7 +594,7 @@ async def start_generation_backfill(
         .values(
             backfill_generation=backfill_generation,
             target_release_code=target_release_code,
-            backfill_watermark_json=watermark_snapshot,
+            backfill_watermark_json=progress,
             revision=KbBinding.revision + 1,
         )
         .execution_options(synchronize_session="fetch")
@@ -640,7 +642,7 @@ async def start_generation_backfill(
         "backfill_generation": backfill_generation,
         "target_release_code": target_release_code,
         "revision": int(expected_revision) + 1,
-        "watermark": watermark_snapshot,
+        "watermark": progress,
     }
 
 
@@ -761,7 +763,7 @@ async def _load_chunks_for_build(
     """按目标代际重算范围加载或从 DOM 重切文档切块，并为目标代际构建生成全局唯一 chunk_uid。"""
     doc_version = int(doc.active_version or 1)
     docpack_key = str(source_build.docpack_object_key or "").strip()
-    if recompute_scope in {RECOMPUTE_SCOPE_REBUILD_FROM_DOM, RECOMPUTE_SCOPE_REBUILD_FROM_RAW}:
+    if recompute_scope == RECOMPUTE_SCOPE_REBUILD_FROM_DOM:
         dom_payload: dict[str, Any] | None = None
         if storage is not None and docpack_key:
             try:
@@ -809,8 +811,9 @@ async def _load_chunks_for_build(
                     )
                     if rechunked:
                         return rechunked
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(f"回填按 DOM 重切失败，回退至源构建切块: doc_uid={doc.doc_uid}, err={type(exc).__name__}: {exc}")
+            except Exception as exc:
+                raise CustomException(status_code=409, detail="目标代际重切失败", custom_code=40913) from exc
+        raise CustomException(status_code=409, detail="缺少可用于目标代际重切的 DOM", custom_code=40913)
 
     if storage is None or not docpack_key:
         logger.warning(f"回填缺少 RustFS 客户端或 docpack_object_key，跳过读取切块: doc_uid={doc.doc_uid}, build_uid={source_build.build_uid}")
@@ -866,36 +869,100 @@ async def _load_chunks_for_build(
     return rebound
 
 
-async def catch_up_generation_watermark(
+async def _lock_claim(db: AsyncSession, binding_id: int, claim: str) -> KbBinding:
+    binding = await db.scalar(
+        select(KbBinding)
+        .where(KbBinding.id == binding_id, KbBinding.backfill_watermark_json["claim"].as_string() == claim)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if binding is None or binding.backfill_watermark_json is None or float(binding.backfill_watermark_json["lease_until"]) <= time():
+        raise CustomException(status_code=409, detail="回填认领已失效", custom_code=40913)
+    return binding
+
+
+async def run_backfill_batch(
     db: AsyncSession,
     *,
-    storage: RustFSClient | None,
+    storage: RustFSClient,
     opensearch_gateway: OpenSearchGateway,
-    tenant_id: str,
-    kb_id: str,
-    target_generation: int,
-    target_release_code: str | None = None,
-    model_gateway: ModelGatewayClient | None = None,
-    embedding_model: str = "",
-    embedding_dim: int = DEFAULT_DENSE_VECTOR_DIM,
-    actor: str = "system",
-    trace_id: str | None = None,
-) -> WatermarkCatchUpResult:
-    """追平目标代际的全部新增、换版、删除与废止增量，确保零复活并重调度旧代际任务（PR09-AC04/AC06）。"""
-    binding = (
-        await db.execute(
-            select(KbBinding).where(
-                KbBinding.tenant_id == tenant_id,
-                KbBinding.kb_id == kb_id,
+    model_gateway: ModelGatewayClient,
+    batch_size: int = 16,
+    qos_governor: QoSGovernor | None = None,
+) -> WatermarkCatchUpResult | None:
+    """从绑定表认领一页，进程退出后由下一轮重新认领过期工作。"""
+    if not 1 <= batch_size <= 100:
+        raise ValueError("回填批次必须在 1..100 之间")
+    state = KbBinding.backfill_watermark_json
+    binding = await db.scalar(
+        select(KbBinding)
+        .where(
+            KbBinding.backfill_generation.is_not(None),
+            or_(
+                and_(state["status"].as_string() == "queued", func.coalesce(state["retry_at"].as_float(), 0) <= time()),
+                and_(state["status"].as_string() == "running", state["lease_until"].as_float() <= time()),
             ),
         )
-    ).scalar_one_or_none()
-    resolved_release_code = (
-        target_release_code
-        or (binding.target_release_code if binding is not None and binding.backfill_generation == int(target_generation) else None)
-        or (binding.previous_release_code if binding is not None and binding.previous_generation == int(target_generation) else None)
-        or (binding.active_release_code if binding is not None else "default-enterprise@1")
+        .order_by(KbBinding.update_time, KbBinding.id)
+        .limit(1)
+        .with_for_update(skip_locked=True)
+        .execution_options(populate_existing=True)
     )
+    if binding is None:
+        return None
+    claim = generate_uuid7()
+    binding_id = binding.id
+    progress = dict(binding.backfill_watermark_json or {})
+    for field in ("retry_at", "error", "current_doc_uid"):
+        progress.pop(field, None)
+    binding.backfill_watermark_json = {**progress, "status": "running", "claim": claim, "lease_until": time() + 900}
+    await db.commit()
+    try:
+        if qos_governor is not None:
+            await apply_persisted_qos_policy_readonly(db, tenant_id=binding.tenant_id, governor=qos_governor)
+            await db.commit()
+            deferred = await qos_governor.bulk_deferral()
+            if deferred:
+                raise deferred
+        return await _process_backfill_page(
+            db, binding=binding, claim=claim, storage=storage, opensearch_gateway=opensearch_gateway, model_gateway=model_gateway, batch_size=batch_size
+        )
+    except Exception as exc:
+        await db.rollback()
+        failed = await db.scalar(
+            select(KbBinding).where(KbBinding.id == binding_id, state["claim"].as_string() == claim, state["lease_until"].as_float() > time()).with_for_update()
+        )
+        if failed is not None:
+            progress = dict(failed.backfill_watermark_json or {})
+            progress.pop("claim")
+            progress.pop("lease_until")
+            if isinstance(exc, QoSDeferred):
+                progress.update(status="queued", error=exc.reason, retry_at=time() + max(1, exc.retry_after_seconds))
+            else:
+                progress.update(status="failed", error=type(exc).__name__)
+            failed.backfill_watermark_json = progress
+            await db.commit()
+        if isinstance(exc, QoSDeferred):
+            return None
+        raise
+
+
+async def _process_backfill_page(
+    db: AsyncSession,
+    *,
+    binding: KbBinding,
+    claim: str,
+    storage: RustFSClient,
+    opensearch_gateway: OpenSearchGateway,
+    model_gateway: ModelGatewayClient,
+    batch_size: int,
+) -> WatermarkCatchUpResult:
+    tenant_id, kb_id = binding.tenant_id, binding.kb_id
+    target_generation = int(binding.backfill_generation or 0)
+    resolved_release_code = str(binding.target_release_code)
+    progress = dict(binding.backfill_watermark_json or {})
+    if target_generation == binding.active_generation or progress["source_generation"] != binding.active_generation:
+        raise CustomException(status_code=409, detail="回填源代际已变更", custom_code=40913)
     target_release_row = (
         await db.execute(
             select(KbRelease).where(
@@ -905,41 +972,26 @@ async def catch_up_generation_watermark(
             ),
         )
     ).scalar_one_or_none()
-    target_release_def: dict[str, Any] | None = (
-        dict(target_release_row.definition_json or {}) if target_release_row is not None and isinstance(target_release_row.definition_json, dict) else None
-    )
-    target_index_contract = (
-        dict(target_release_row.index_contract_json or {})
-        if target_release_row is not None and isinstance(target_release_row.index_contract_json, dict)
-        else {}
-    )
-    raw_emb_contract = target_index_contract.get("embedding")
-    emb_contract: dict[str, Any] = raw_emb_contract if isinstance(raw_emb_contract, dict) else {}
-    effective_embedding_model = embedding_model.strip() or str(emb_contract.get("model") or "").strip()
-    raw_contract_dim = emb_contract.get("dim") if emb_contract.get("dim") is not None else emb_contract.get("dimension")
-    effective_embedding_dim = embedding_dim
-    if (
-        effective_embedding_dim == DEFAULT_DENSE_VECTOR_DIM
-        and isinstance(raw_contract_dim, int)
-        and not isinstance(raw_contract_dim, bool)
-        and raw_contract_dim > 0
-    ):
-        effective_embedding_dim = int(raw_contract_dim)
-    recompute_scope = (
-        str((binding.backfill_watermark_json or {}).get("recompute_scope") or "").strip() or None
-        if binding is not None and isinstance(binding.backfill_watermark_json, dict)
-        else None
-    )
+    if target_release_row is None or target_release_row.release_status != ReleaseStatus.PUBLISHED.value:
+        raise CustomException(status_code=409, detail="回填方案不可用", custom_code=40912)
+    qdrant = QdrantTarget.resolve(target_release_row.index_contract_json, tenant_id, kb_id, target_generation)
+    target_release_def = target_release_row.definition_json
+    embedding = target_release_row.index_contract_json["embedding"]
+    effective_embedding_model = str(embedding["model"])
+    effective_embedding_dim = int(embedding["dimensions"])
+    recompute_scope = progress.get("recompute_scope")
 
-    all_docs = list(
+    page_docs = list(
         (
             await db.execute(
                 select(KbDocument)
                 .where(
                     KbDocument.tenant_id == tenant_id,
                     KbDocument.kb_id == kb_id,
+                    KbDocument.doc_uid > progress["cursor"],
                 )
-                .order_by(KbDocument.doc_uid.asc()),
+                .order_by(KbDocument.doc_uid.asc())
+                .limit(batch_size),
             )
         )
         .scalars()
@@ -952,6 +1004,7 @@ async def catch_up_generation_watermark(
                 select(KbActivePointer).where(
                     KbActivePointer.tenant_id == tenant_id,
                     KbActivePointer.kb_id == kb_id,
+                    KbActivePointer.doc_uid.in_([doc.doc_uid for doc in page_docs]),
                     KbActivePointer.generation == int(target_generation),
                 ),
             )
@@ -964,20 +1017,24 @@ async def catch_up_generation_watermark(
     if db.in_transaction():
         await db.commit()
 
-    index_name = build_chunk_index_name(tenant_id, kb_id)
+    index_name = qdrant.index if qdrant else build_chunk_index_name(tenant_id, kb_id)
     await ensure_chunk_index(
         opensearch_gateway,
         tenant_id=tenant_id,
         kb_id=kb_id,
         dimension=effective_embedding_dim,
+        qdrant=qdrant,
     )
 
     synced_doc_uids: list[str] = []
     replaced_doc_uids: list[str] = []
     removed_doc_uids: list[str] = []
 
-    for doc in all_docs:
+    for doc in page_docs:
         doc_uid = str(doc.doc_uid)
+        locked = await _lock_claim(db, binding.id, claim)
+        locked.backfill_watermark_json = {**progress, "current_doc_uid": doc_uid, "lease_until": time() + 900}
+        await db.commit()
         existing_ptr = target_pointers.get(doc_uid)
         is_active = str(doc.lifecycle_status) == DocumentLifecycleStatus.ACTIVE.value and int(doc.active_version or 0) > 0
 
@@ -1007,9 +1064,41 @@ async def catch_up_generation_watermark(
                 },
                 refresh=True,
             )
+            if qdrant and old_build_uid:
+                await qdrant.delete_build(old_build_uid)
             if old_build_uid is not None or int(delete_res.get("deleted") or 0) > 0:
                 removed_doc_uids.append(doc_uid)
             continue
+
+        # 查找该文档当前权威 active_version 对应的已发布源构建。
+        source_build = (
+            await db.execute(
+                select(KbDocBuild)
+                .join(
+                    KbActivePointer,
+                    and_(
+                        KbActivePointer.tenant_id == KbDocBuild.tenant_id,
+                        KbActivePointer.kb_id == KbDocBuild.kb_id,
+                        KbActivePointer.doc_uid == KbDocBuild.doc_uid,
+                        KbActivePointer.generation == KbDocBuild.generation,
+                        KbActivePointer.active_build_uid == KbDocBuild.build_uid,
+                    ),
+                )
+                .where(
+                    KbDocBuild.tenant_id == tenant_id,
+                    KbDocBuild.kb_id == kb_id,
+                    KbDocBuild.doc_uid == doc_uid,
+                    KbDocBuild.doc_version == int(doc.active_version),
+                    KbDocBuild.generation == progress["source_generation"],
+                    KbDocBuild.build_status == BuildStatus.PUBLISHED.value,
+                )
+                .execution_options(populate_existing=True),
+            )
+        ).scalar_one_or_none()
+        if db.in_transaction():
+            await db.commit()
+        if source_build is None:
+            raise CustomException(status_code=409, detail="生效源构建缺失", custom_code=40913)
 
         # 活跃文档：校验目标代际指针版本与 OpenSearch 块数是否一致。
         need_sync = False
@@ -1033,7 +1122,11 @@ async def catch_up_generation_watermark(
             existing_build_published = existing_build is not None and existing_build.build_status == BuildStatus.PUBLISHED.value
             if db.in_transaction():
                 await db.commit()
-            if not existing_build_published:
+            if (
+                not existing_build_published
+                or existing_build is None
+                or extract_manifest_tag_facets(existing_build.manifest_json) != extract_manifest_tag_facets(source_build.manifest_json)
+            ):
                 need_sync = True
             else:
                 os_count = await opensearch_gateway.count_documents(
@@ -1053,28 +1146,11 @@ async def catch_up_generation_watermark(
                 )
                 if os_count != expected_chunk_count:
                     need_sync = True
+                elif qdrant:
+                    expected_ids = {build_chunk_doc_id(existing_ptr.active_build_uid, i): i for i in range(expected_chunk_count)}
+                    need_sync = not await qdrant.verify(existing_ptr.active_build_uid, doc_uid, doc.active_version, expected_ids)
 
         if not need_sync:
-            continue
-
-        # 查找该文档当前权威 active_version 对应的已发布源构建。
-        source_build = (
-            await db.execute(
-                select(KbDocBuild)
-                .where(
-                    KbDocBuild.tenant_id == tenant_id,
-                    KbDocBuild.kb_id == kb_id,
-                    KbDocBuild.doc_uid == doc_uid,
-                    KbDocBuild.doc_version == int(doc.active_version),
-                    KbDocBuild.build_status == BuildStatus.PUBLISHED.value,
-                )
-                .order_by(KbDocBuild.id.desc())
-                .limit(1),
-            )
-        ).scalar_one_or_none()
-        if db.in_transaction():
-            await db.commit()
-        if source_build is None:
             continue
 
         new_build_uid = generate_uuid7()
@@ -1090,12 +1166,12 @@ async def catch_up_generation_watermark(
             recompute_scope=recompute_scope,
             target_chunk_params=target_chunk_params,
         )
-        # 释放可能由 PG 切块表回退开启的只读事务，避免在外部 OpenSearch/Embedding I/O 期间占用连接。
         if db.in_transaction():
             await db.commit()
 
         batch_res = await index_and_verify_build(
             opensearch_gateway,
+            qdrant=qdrant,
             tenant_id=tenant_id,
             kb_id=kb_id,
             doc_uid=doc_uid,
@@ -1107,13 +1183,21 @@ async def catch_up_generation_watermark(
             embedding_model=effective_embedding_model,
             embedding_dim=effective_embedding_dim,
         )
-        if not batch_res.verified:
+        if not batch_res.verified or batch_res.proof is None:
             raise CustomException(
                 status_code=503,
                 detail=f"目标代际索引核验失败: doc_uid={doc_uid}, generation={target_generation}, detail={batch_res.error_detail}",
                 custom_code=50310,
             )
 
+        await _lock_claim(db, binding.id, claim)
+        current = await db.scalar(select(KbDocument).where(KbDocument.id == doc.id).with_for_update().execution_options(populate_existing=True))
+        if current is None or current.lifecycle_status != DocumentLifecycleStatus.ACTIVE.value or current.active_version != source_build.doc_version:
+            await db.commit()
+            if qdrant:
+                await qdrant.delete_build(new_build_uid)
+            await opensearch_gateway.delete_by_query(index=index_name, body={"query": {"term": {"build_uid": new_build_uid}}}, refresh=True)
+            continue
         await register_backfill_published_build_in_tx(
             db,
             tenant_id=tenant_id,
@@ -1128,6 +1212,14 @@ async def catch_up_generation_watermark(
             manifest_json={
                 **dict(source_build.manifest_json or {}),
                 "backfilled_from_build_uid": source_build.build_uid,
+                "index_verification": {
+                    "build_uid": new_build_uid,
+                    "generation": target_generation,
+                    "chunk_count": len(chunks),
+                    "vector_dim": effective_embedding_dim,
+                    "verified_targets": list(batch_res.proof.verified_targets),
+                    "refresh_visible": True,
+                },
                 "generation": int(target_generation),
                 "recompute_scope": recompute_scope,
                 "embedding_model": effective_embedding_model,
@@ -1158,6 +1250,8 @@ async def catch_up_generation_watermark(
         await db.commit()
 
         if replaced_old_build_uid is not None:
+            if qdrant:
+                await qdrant.delete_build(replaced_old_build_uid)
             await opensearch_gateway.delete_by_query(
                 index=index_name,
                 body={
@@ -1180,112 +1274,77 @@ async def catch_up_generation_watermark(
         if is_replacement:
             replaced_doc_uids.append(doc_uid)
 
-    # 清理目标代际中已退役/孤儿 build_uid 的残留切块，保证 OpenSearch 与权威生效指针清单严格一致且不触碰其他代际。
-    final_active_build_uids = sorted(
-        {
-            str(build_uid)
-            for build_uid in (
-                await db.execute(
-                    select(KbActivePointer.active_build_uid).where(
-                        KbActivePointer.tenant_id == tenant_id,
-                        KbActivePointer.kb_id == kb_id,
-                        KbActivePointer.generation == int(target_generation),
-                    ),
-                )
+    # 仅清理本页已处理文档的退役构建，避免按全库指针生成无界排除列表。
+    await _lock_claim(db, binding.id, claim)
+    page_ids = [doc.doc_uid for doc in page_docs]
+    retained = list(
+        await db.scalars(
+            select(KbActivePointer.active_build_uid).where(
+                KbActivePointer.tenant_id == tenant_id,
+                KbActivePointer.kb_id == kb_id,
+                KbActivePointer.generation == target_generation,
+                KbActivePointer.doc_uid.in_(page_ids),
             )
-            .scalars()
-            .all()
-            if build_uid
-        },
+        )
     )
-    if db.in_transaction():
-        await db.commit()
-
-    prune_bool: dict[str, Any] = {
-        "filter": [
+    await db.commit()
+    if page_ids:
+        if qdrant:
+            await qdrant.prune_page(page_ids, retained)
+        filters = [
             {"term": {"tenant_id": tenant_id}},
             {"term": {"kb_id": kb_id}},
-            {"term": {"generation": int(target_generation)}},
-        ],
-    }
-    if final_active_build_uids:
-        prune_bool["must_not"] = [{"terms": {"build_uid": final_active_build_uids}}]
-    await opensearch_gateway.delete_by_query(
-        index=index_name,
-        body={"query": {"bool": prune_bool}},
-        refresh=True,
-    )
-    await opensearch_gateway.refresh_index(index=index_name)
-    indexed_chunk_count = await opensearch_gateway.count_documents(
-        index=index_name,
-        body={
-            "query": {
-                "bool": {
-                    "filter": [
-                        {"term": {"tenant_id": tenant_id}},
-                        {"term": {"kb_id": kb_id}},
-                        {"term": {"generation": int(target_generation)}},
-                    ],
-                },
-            },
-        },
-    )
+            {"term": {"generation": target_generation}},
+            {"terms": {"doc_uid": page_ids}},
+        ]
+        query: dict[str, Any] = {"filter": filters}
+        if retained:
+            query["must_not"] = [{"terms": {"build_uid": retained}}]
+        await opensearch_gateway.delete_by_query(index=index_name, body={"query": {"bool": query}}, refresh=True)
 
-    # 所有外部 OpenSearch I/O 完成后，在同一短 PG 事务内重调度旧代际任务、更新水位并写审计日志。
-    rescheduled_runs = await reschedule_stale_generation_runs_in_tx(
-        db,
-        tenant_id=tenant_id,
-        kb_id=kb_id,
-        target_generation=int(target_generation),
-        target_release_code=resolved_release_code,
-    )
-
-    if binding is not None:
-        fresh_binding = (
-            await db.execute(
-                select(KbBinding).where(
-                    KbBinding.tenant_id == tenant_id,
-                    KbBinding.kb_id == kb_id,
-                ),
-            )
-        ).scalar_one_or_none()
-        if fresh_binding is not None:
-            watermark = dict(fresh_binding.backfill_watermark_json or {})
-            watermark["caught_up"] = True
-            watermark["caught_up_at"] = shanghai_now().isoformat()
-            watermark["last_synced_generation"] = int(target_generation)
-            watermark["synced_doc_count"] = len(synced_doc_uids)
-            watermark["removed_doc_count"] = len(removed_doc_uids)
-            watermark["rescheduled_run_count"] = len(rescheduled_runs)
-            await db.execute(
-                update(KbBinding)
-                .where(
-                    KbBinding.tenant_id == tenant_id,
-                    KbBinding.kb_id == kb_id,
-                    KbBinding.revision == fresh_binding.revision,
-                )
-                .values(backfill_watermark_json=watermark),
-            )
-
+    last_page = len(page_docs) < batch_size
+    rescheduled_runs: list[tuple[str, str]] = []
+    indexed_chunk_count = 0
+    parity = False
+    if last_page:
+        _, _, details = await check_generation_readiness(
+            db, opensearch_gateway=opensearch_gateway, tenant_id=tenant_id, kb_id=kb_id, target_generation=target_generation
+        )
+        indexed_chunk_count = details["actual_indexed_chunks"]
+        parity = (
+            not any(details[key] for key in ("missing_docs", "stale_version_docs", "lingering_deleted_docs"))
+            and indexed_chunk_count == details["expected_chunk_count"]
+        )
+    locked = await _lock_claim(db, binding.id, claim)
+    if parity:
+        rescheduled_runs = await reschedule_stale_generation_runs_in_tx(
+            db, tenant_id=tenant_id, kb_id=kb_id, target_generation=target_generation, target_release_code=resolved_release_code, limit=batch_size
+        )
+    finished = parity and len(rescheduled_runs) < batch_size
+    for field in ("claim", "lease_until", "current_doc_uid"):
+        progress.pop(field, None)
+    progress["cursor"] = page_docs[-1].doc_uid if page_docs else progress["cursor"]
+    if last_page and not parity:
+        progress["cursor"] = ""
+    progress["scanned"] += len(page_docs)
+    progress["synced_doc_count"] += len(synced_doc_uids)
+    progress["removed_doc_count"] += len(removed_doc_uids)
+    progress["caught_up"] = finished
+    progress["status"] = "ready" if finished else "queued"
+    if finished:
+        progress["caught_up_at"] = shanghai_now().isoformat()
+    locked.backfill_watermark_json = progress
     await record_audit_log(
         db,
         tenant_id=tenant_id,
         kb_id=kb_id,
         domain="releases",
-        command="catch_up_generation_watermark",
-        actor=actor,
+        command="process_backfill_batch",
+        actor="system",
         resource_type="kb_binding",
         resource_uid=f"{tenant_id}:{kb_id}",
-        after_state={
-            "target_generation": int(target_generation),
-            "synced_doc_uids": synced_doc_uids,
-            "replaced_doc_uids": replaced_doc_uids,
-            "removed_doc_uids": removed_doc_uids,
-            "rescheduled_runs": len(rescheduled_runs),
-            "indexed_chunk_count": indexed_chunk_count,
-        },
-        reason=f"watermark catch-up for generation {target_generation}",
-        trace_id=trace_id,
+        after_state=progress,
+        reason=f"backfill generation {target_generation}",
         auto_commit=False,
     )
     await db.commit()
@@ -1299,7 +1358,7 @@ async def catch_up_generation_watermark(
         removed_doc_uids=tuple(removed_doc_uids),
         rescheduled_runs=tuple(rescheduled_runs),
         indexed_chunk_count=indexed_chunk_count,
-        manifest_parity=True,
+        manifest_parity=parity,
     )
 
 
@@ -1314,73 +1373,59 @@ async def check_generation_readiness(
     """校验目标代际是否已完全追平增量积压且 OpenSearch 切块总数完整，缺块或未追平时返回拒绝原因。"""
     reasons: list[str] = []
 
-    all_docs = list(
-        (
-            await db.execute(
-                select(KbDocument).where(
-                    KbDocument.tenant_id == tenant_id,
-                    KbDocument.kb_id == kb_id,
-                ),
-            )
-        )
-        .scalars()
-        .all(),
+    scope = (KbDocument.tenant_id == tenant_id, KbDocument.kb_id == kb_id)
+    active = and_(KbDocument.lifecycle_status == DocumentLifecycleStatus.ACTIVE.value, KbDocument.active_version > 0)
+    pointer = and_(
+        KbActivePointer.tenant_id == KbDocument.tenant_id,
+        KbActivePointer.kb_id == KbDocument.kb_id,
+        KbActivePointer.doc_uid == KbDocument.doc_uid,
+        KbActivePointer.generation == target_generation,
     )
-    target_pointers = {
-        str(ptr.doc_uid): ptr
-        for ptr in (
-            await db.execute(
-                select(KbActivePointer).where(
-                    KbActivePointer.tenant_id == tenant_id,
-                    KbActivePointer.kb_id == kb_id,
-                    KbActivePointer.generation == int(target_generation),
-                ),
-            )
+    published = and_(
+        KbDocBuild.tenant_id == tenant_id,
+        KbDocBuild.kb_id == kb_id,
+        KbDocBuild.doc_uid == KbDocument.doc_uid,
+        KbDocBuild.build_uid == KbActivePointer.active_build_uid,
+        KbDocBuild.generation == target_generation,
+        KbDocBuild.doc_version == KbActivePointer.active_doc_version,
+        KbDocBuild.build_status == BuildStatus.PUBLISHED.value,
+    )
+    documents = select(KbDocument.doc_uid).outerjoin(KbActivePointer, pointer).outerjoin(KbDocBuild, published).where(*scope)
+
+    # 拒绝原因只采样前 20 个文档，汇总由数据库完成。
+    async def sample(condition: Any) -> list[str]:
+        return list(await db.scalars(documents.where(condition).order_by(KbDocument.doc_uid).limit(20)))
+
+    missing_docs = await sample(and_(active, KbDocBuild.id.is_(None)))
+    stale_version_docs = await sample(and_(active, KbActivePointer.active_doc_version != KbDocument.active_version))
+    source_ptr = aliased(KbActivePointer)
+    source_build = aliased(KbDocBuild)
+    stale_tags = await db.scalars(
+        documents.join(KbBinding, and_(KbBinding.tenant_id == KbDocument.tenant_id, KbBinding.kb_id == KbDocument.kb_id))
+        .join(
+            source_ptr,
+            and_(
+                source_ptr.tenant_id == KbDocument.tenant_id,
+                source_ptr.kb_id == KbDocument.kb_id,
+                source_ptr.doc_uid == KbDocument.doc_uid,
+                source_ptr.generation == KbBinding.active_generation,
+            ),
         )
-        .scalars()
-        .all()
-    }
-    build_uids = [str(ptr.active_build_uid) for ptr in target_pointers.values()]
-    builds_by_uid: dict[str, KbDocBuild] = {}
-    if build_uids:
-        builds_by_uid = {
-            str(b.build_uid): b
-            for b in (
-                await db.execute(
-                    select(KbDocBuild).where(
-                        KbDocBuild.tenant_id == tenant_id,
-                        KbDocBuild.kb_id == kb_id,
-                        KbDocBuild.build_uid.in_(build_uids),
-                    ),
-                )
-            )
-            .scalars()
-            .all()
-        }
-
-    missing_docs: list[str] = []
-    stale_version_docs: list[str] = []
-    lingering_deleted_docs: list[str] = []
-    expected_total_chunks = 0
-
-    for doc in all_docs:
-        doc_uid = str(doc.doc_uid)
-        ptr = target_pointers.get(doc_uid)
-        is_active = str(doc.lifecycle_status) == DocumentLifecycleStatus.ACTIVE.value and int(doc.active_version or 0) > 0
-        if is_active:
-            if ptr is None:
-                missing_docs.append(doc_uid)
-                continue
-            if int(ptr.active_doc_version) != int(doc.active_version):
-                stale_version_docs.append(doc_uid)
-                continue
-            build = builds_by_uid.get(str(ptr.active_build_uid))
-            if build is None or build.build_status != BuildStatus.PUBLISHED.value:
-                missing_docs.append(doc_uid)
-                continue
-            expected_total_chunks += int(build.chunk_count or 0)
-        elif ptr is not None:
-            lingering_deleted_docs.append(doc_uid)
+        .join(
+            source_build,
+            and_(source_build.tenant_id == source_ptr.tenant_id, source_build.kb_id == source_ptr.kb_id, source_build.build_uid == source_ptr.active_build_uid),
+        )
+        .where(active, source_build.manifest_json["normalized_facets"].as_string().is_distinct_from(KbDocBuild.manifest_json["normalized_facets"].as_string()))
+        .limit(20)
+    )
+    stale_version_docs.extend(stale_tags)
+    lingering_deleted_docs = await sample(and_(~active, KbActivePointer.id.is_not(None)))
+    expected_total_chunks = int(
+        await db.scalar(
+            select(func.sum(KbDocBuild.chunk_count)).select_from(KbDocument).join(KbActivePointer, pointer).join(KbDocBuild, published).where(*scope, active)
+        )
+        or 0
+    )
 
     if missing_docs:
         reasons.append(f"uncaught_up_missing_docs:{','.join(sorted(missing_docs))}")
@@ -1389,35 +1434,58 @@ async def check_generation_readiness(
     if lingering_deleted_docs:
         reasons.append(f"uncaught_up_deleted_or_abolished_docs:{','.join(sorted(lingering_deleted_docs))}")
 
-    pending_runs = list(
-        (
-            await db.execute(
-                select(KbIngestRun.run_uid).where(
-                    KbIngestRun.tenant_id == tenant_id,
-                    KbIngestRun.kb_id == kb_id,
-                    KbIngestRun.generation == int(target_generation),
-                    KbIngestRun.run_status.in_(
-                        (
-                            IngestRunStatus.QUEUED.value,
-                            IngestRunStatus.RUNNING.value,
-                            IngestRunStatus.RETRY_WAIT.value,
-                        ),
-                    ),
-                ),
+    pending_runs = int(
+        await db.scalar(
+            select(func.count())
+            .select_from(KbIngestRun)
+            .where(
+                KbIngestRun.tenant_id == tenant_id,
+                KbIngestRun.kb_id == kb_id,
+                KbIngestRun.generation == target_generation,
+                KbIngestRun.run_status.in_((IngestRunStatus.QUEUED.value, IngestRunStatus.RUNNING.value, IngestRunStatus.RETRY_WAIT.value)),
             )
         )
-        .scalars()
-        .all(),
+        or 0
     )
     if pending_runs:
-        reasons.append(f"pending_target_generation_runs:{len(pending_runs)}")
+        reasons.append(f"pending_target_generation_runs:{pending_runs}")
 
     if db.in_transaction():
         await db.commit()
 
+    qdrant = await generation_vector_target(db, tenant_id, kb_id, target_generation)
+    await db.commit()
+    if qdrant:
+        cursor = 0
+        while True:
+            rows = (
+                await db.execute(
+                    select(KbDocBuild.id, KbDocBuild.build_uid, KbDocBuild.doc_uid, KbDocBuild.doc_version, KbDocBuild.chunk_count)
+                    .select_from(KbDocument)
+                    .join(KbActivePointer, pointer)
+                    .join(KbDocBuild, published)
+                    .where(*scope, active, KbDocBuild.id > cursor)
+                    .order_by(KbDocBuild.id)
+                    .limit(32)
+                )
+            ).all()
+            await db.commit()
+            if not rows:
+                break
+            for row in rows:
+                expected_ids = {build_chunk_doc_id(row.build_uid, i): i for i in range(row.chunk_count)}
+                if not await qdrant.verify(row.build_uid, row.doc_uid, row.doc_version, expected_ids):
+                    missing_docs.append(row.doc_uid)
+                    reasons.append("qdrant_build_unverified")
+                    break
+            if missing_docs:
+                break
+            cursor = rows[-1].id
     actual_indexed_chunks: int | None = None
-    if opensearch_gateway is not None:
-        index_name = build_chunk_index_name(tenant_id, kb_id)
+    if opensearch_gateway is None:
+        reasons.append("opensearch_unavailable")
+    else:
+        index_name = qdrant.index if qdrant else build_chunk_index_name(tenant_id, kb_id)
         actual_indexed_chunks = await opensearch_gateway.count_documents(
             index=index_name,
             body={
@@ -1440,7 +1508,7 @@ async def check_generation_readiness(
         "missing_docs": sorted(missing_docs),
         "stale_version_docs": sorted(stale_version_docs),
         "lingering_deleted_docs": sorted(lingering_deleted_docs),
-        "pending_run_count": len(pending_runs),
+        "pending_run_count": pending_runs,
         "expected_chunk_count": expected_total_chunks,
         "actual_indexed_chunks": actual_indexed_chunks,
     }
@@ -1512,6 +1580,16 @@ async def switch_binding_generation(
                 custom_code=40911,
             )
 
+        progress = binding.backfill_watermark_json or {}
+        if (
+            binding.backfill_generation != target_generation
+            or binding.target_release_code != target_release_code
+            or progress.get("status") != "ready"
+            or progress.get("source_generation") != binding.active_generation
+            or binding.previous_generation == target_generation
+        ):
+            raise CustomException(status_code=409, detail="回填目标不匹配或尚未追平", custom_code=40913)
+
         ready, reasons, readiness_details = await check_generation_readiness(
             db,
             opensearch_gateway=gateway,
@@ -1539,6 +1617,9 @@ async def switch_binding_generation(
                 KbBinding.tenant_id == tenant_id,
                 KbBinding.kb_id == kb_id,
                 KbBinding.revision == int(expected_revision),
+                KbBinding.backfill_generation == target_generation,
+                KbBinding.target_release_code == target_release_code,
+                KbBinding.backfill_watermark_json["status"].as_string() == "ready",
             )
             .values(
                 previous_release_code=KbBinding.active_release_code,
@@ -1546,6 +1627,7 @@ async def switch_binding_generation(
                 active_release_code=target_release_code,
                 active_generation=int(target_generation),
                 backfill_generation=None,
+                backfill_watermark_json=None,
                 target_release_code=None,
                 revision=KbBinding.revision + 1,
             )
@@ -1654,21 +1736,6 @@ async def rollback_binding_generation(
                 custom_code=40912,
             )
 
-        ready, reasons, readiness_details = await check_generation_readiness(
-            db,
-            opensearch_gateway=gateway,
-            tenant_id=tenant_id,
-            kb_id=kb_id,
-            target_generation=int(target_generation),
-        )
-        if not ready:
-            raise CustomException(
-                status_code=409,
-                detail=f"回滚目标代际 {target_generation} 尚未追平切换后增量变更，拒绝过早回切: {'; '.join(reasons)}",
-                custom_code=40914,
-                data={"reasons": reasons, "readiness": readiness_details},
-            )
-
         binding = (
             await db.execute(
                 select(KbBinding).where(
@@ -1684,6 +1751,31 @@ async def rollback_binding_generation(
                 custom_code=40411,
             )
 
+        progress = binding.backfill_watermark_json or {}
+        if (
+            binding.backfill_generation != target_generation
+            or binding.target_release_code != target_release_code
+            or progress.get("status") != "ready"
+            or progress.get("source_generation") != binding.active_generation
+            or binding.previous_generation != target_generation
+        ):
+            raise CustomException(status_code=409, detail="回填目标不匹配或尚未追平", custom_code=40914)
+
+        ready, reasons, readiness_details = await check_generation_readiness(
+            db,
+            opensearch_gateway=gateway,
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            target_generation=int(target_generation),
+        )
+        if not ready:
+            raise CustomException(
+                status_code=409,
+                detail=f"回滚目标代际 {target_generation} 尚未追平切换后增量变更，拒绝过早回切: {'; '.join(reasons)}",
+                custom_code=40914,
+                data={"reasons": reasons, "readiness": readiness_details},
+            )
+
         before_state = {
             "active_release_code": binding.active_release_code,
             "active_generation": int(binding.active_generation),
@@ -1696,6 +1788,9 @@ async def rollback_binding_generation(
                 KbBinding.tenant_id == tenant_id,
                 KbBinding.kb_id == kb_id,
                 KbBinding.revision == int(expected_revision),
+                KbBinding.backfill_generation == target_generation,
+                KbBinding.target_release_code == target_release_code,
+                KbBinding.backfill_watermark_json["status"].as_string() == "ready",
             )
             .values(
                 previous_release_code=KbBinding.active_release_code,
@@ -1703,6 +1798,7 @@ async def rollback_binding_generation(
                 active_release_code=target_release_code,
                 active_generation=int(target_generation),
                 backfill_generation=None,
+                backfill_watermark_json=None,
                 target_release_code=None,
                 revision=KbBinding.revision + 1,
             )
@@ -1774,9 +1870,10 @@ __all__ = [
     "RECOMPUTE_SCOPE_REBUILD_FROM_RAW",
     "RECOMPUTE_SCOPE_REUSE_INDEX",
     "WatermarkCatchUpResult",
-    "catch_up_generation_watermark",
     "check_generation_readiness",
+    "get_backfill_progress",
     "rollback_binding_generation",
+    "run_backfill_batch",
     "start_generation_backfill",
     "switch_binding_generation",
     "validate_and_preview_release",

@@ -11,6 +11,8 @@ from typing import Any
 from loguru import logger
 from opensearchpy.exceptions import RequestError
 
+from app.integrations.qdrant import QdrantTarget
+
 _INDEX_SEGMENT_SANITIZE_PATTERN = re.compile(r"[^a-z0-9_-]+")
 DENSE_VECTOR_FIELD = "dense_vec"
 DEFAULT_DENSE_VECTOR_DIM = 1024
@@ -38,10 +40,12 @@ def build_chunk_index_mapping(
     dimension: int = DEFAULT_DENSE_VECTOR_DIM,
     number_of_shards: int = 1,
     number_of_replicas: int = 0,
+    lexical_only: bool = False,
 ) -> dict[str, Any]:
     """构造 OpenSearch 3.10.1 切块索引与稠密向量映射。
 
     Args:
+        lexical_only: 仅保留词法和证据字段。
         dimension: ``dense_vec`` kNN 向量维度，默认 1024。
         number_of_shards: 主分片数量。
         number_of_replicas: 副本分片数量。
@@ -53,10 +57,11 @@ def build_chunk_index_mapping(
     index_settings: dict[str, Any] = {
         "number_of_shards": max(1, int(number_of_shards)),
         "number_of_replicas": max(0, int(number_of_replicas)),
-        "knn": True,
+        "knn": not lexical_only,
     }
     index_settings["codec"] = "zstd_no_dict"
-    index_settings["knn.derived_source.enabled"] = True
+    if not lexical_only:
+        index_settings["knn.derived_source.enabled"] = True
     dense_vec_mapping: dict[str, Any] = {
         "type": "knn_vector",
         "dimension": resolved_dim,
@@ -79,6 +84,7 @@ def build_chunk_index_mapping(
             "index": index_settings,
         },
         "mappings": {
+            **({"dynamic": "strict"} if lexical_only else {}),
             "properties": {
                 "chunk_uid": {"type": "keyword"},
                 "tenant_id": {"type": "keyword"},
@@ -100,7 +106,7 @@ def build_chunk_index_mapping(
                 "tag_facets": {"type": "keyword"},
                 "prov_boxes": {"type": "object", "enabled": False},
                 "token_count": {"type": "integer"},
-                DENSE_VECTOR_FIELD: dense_vec_mapping,
+                **({} if lexical_only else {DENSE_VECTOR_FIELD: dense_vec_mapping}),
             },
         },
     }
@@ -113,6 +119,8 @@ def _validate_chunk_index(index: str, actual: dict[str, Any], expected: dict[str
         if settings.get(f"index.{key}") != str(value).lower():
             raise RuntimeError(f"OpenSearch 索引 {index} 设置不匹配: {key}")
     mappings = actual["mappings"]
+    if expected["mappings"].get("dynamic") == "strict" and (DENSE_VECTOR_FIELD in mappings["properties"] or mappings.get("dynamic") != "strict"):
+        raise RuntimeError(f"词法索引映射不匹配: {index}")
     if mappings.get("_source", {}).get("enabled") is False:
         raise RuntimeError(f"OpenSearch 索引 {index} 已禁用 _source")
     for field_name, definition in expected["mappings"]["properties"].items():
@@ -462,12 +470,13 @@ class OpenSearchGateway:
         try:
             await self._validate_cluster()
             metadata = await self._get_client().indices.get(
-                index="kb_chunks_*",
+                index="kb_chunks_*,kb_lex_*",
                 params={"flat_settings": "true", "allow_no_indices": "true", "expand_wildcards": "all"},
             )
             expected = build_chunk_index_mapping(dimension=self.embedding_dimension)
+            lexical = build_chunk_index_mapping(lexical_only=True)
             for index, actual in metadata.items():
-                _validate_chunk_index(index, actual, expected)
+                _validate_chunk_index(index, actual, lexical if index.startswith("kb_lex_") else expected)
             return True
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"OpenSearch 就绪检查失败: {exc}")
@@ -490,11 +499,13 @@ async def ensure_chunk_index(
     dimension: int = DEFAULT_DENSE_VECTOR_DIM,
     number_of_shards: int = 1,
     number_of_replicas: int = 0,
+    qdrant: QdrantTarget | None = None,
 ) -> bool:
     """按租户与知识库幂等确保 OpenSearch 切块索引及 dense_vec 映射已就绪。
 
     Args:
         gateway: OpenSearch 异步网关实例。
+        qdrant: 独立向量目标。
         tenant_id: 租户标识。
         kb_id: 知识库标识。
         dimension: ``dense_vec`` kNN 向量维度。
@@ -504,8 +515,11 @@ async def ensure_chunk_index(
     Returns:
         本次新建索引返回 ``True``，已存在返回 ``False``。
     """
-    index_name = build_chunk_index_name(tenant_id, kb_id)
+    index_name = qdrant.index if qdrant else build_chunk_index_name(tenant_id, kb_id)
+    if qdrant:
+        await qdrant.ensure()
     mapping_body = build_chunk_index_mapping(
+        lexical_only=qdrant is not None,
         dimension=dimension,
         number_of_shards=number_of_shards,
         number_of_replicas=number_of_replicas,

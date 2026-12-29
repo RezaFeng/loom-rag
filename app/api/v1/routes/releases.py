@@ -23,6 +23,7 @@ from app.schemas.pipeline import (
     ReleaseSwitchIn,
 )
 from app.services.releases import (
+    get_backfill_progress,
     rollback_binding_generation,
     start_generation_backfill,
     switch_binding_generation,
@@ -69,17 +70,29 @@ async def preview_release_evolution(
     return api_response(data=result)
 
 
+@router.get("/backfill", response_model=ApiResponseOut[dict], summary="查询代际回填进度与失败项")
+async def release_backfill_progress(
+    scope: Annotated[TenantScope, Depends(require_admin_scope)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    kb_id: str | None = None,
+) -> JSONResponse:
+    """按管理权限与知识库范围查询后台工作。"""
+    target = kb_id or scope.kb_id
+    _assert_kb_authorized(scope, target)
+    return api_response(data=await get_backfill_progress(db, tenant_id=scope.tenant_id, kb_id=target))
+
+
 @router.post(
     "/backfill",
     response_model=ApiResponseOut[dict],
-    summary="启动新代际后台回填并记录源快照与增量水位（CAS）",
+    summary="启动新代际后台回填并登记增量水位（CAS）",
 )
 async def start_release_backfill(
     payload: ReleaseBackfillIn,
     scope: Annotated[TenantScope, Depends(require_admin_scope)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> JSONResponse:
-    """基于 expected_revision CAS 设置 backfill_generation 与 target_release_code 并记录源快照（需管理员或运维角色）。"""
+    """基于 expected_revision CAS 设置 backfill_generation 与 target_release_code 并登记后台工作（需管理员或运维角色）。"""
     target_kb_id = payload.kb_id or scope.kb_id
     _assert_kb_authorized(scope, target_kb_id)
     result = await start_generation_backfill(
@@ -87,6 +100,7 @@ async def start_release_backfill(
         tenant_id=scope.tenant_id,
         kb_id=target_kb_id,
         target_release_code=payload.target_release_code,
+        target_generation=payload.target_generation,
         expected_revision=payload.expected_revision,
         actor=scope.principal_id,
         trace_id=get_bound_trace_id(),

@@ -33,6 +33,7 @@ from app.models.base import Base
 from app.models.document import KbActivePointer, KbDocBuild, KbDocTree, KbDocument, KbIngestRun
 from app.models.outbox import KbOutboxEvent
 from app.pipelines.contracts import ChunkRecord
+from app.pipelines.templates import DEFAULT_RELEASE_DEFINITION
 from app.services.ingestion.worker_runner import run_ingest_worker_job
 from app.services.publication.delivery import dispatch_single_outbox_event
 from tests.fakes import (
@@ -425,8 +426,8 @@ def test_pr14_ac04_embedding_purity_build_failure_online_degradation_and_dim_rej
         docs_after_v1 = len(fake_os.list_index_docs(index_name))
         assert docs_after_v1 >= 1
 
-        # (a) 注入 P2_BULK Embedding 故障并提交 v2 换版 -> 构建失败，保留 v1 可读，绝不向 OpenSearch 写入伪向量
-        fake_embed.fail_on_priority.add(QoSPriority.P2_BULK.value)
+        # (a) 注入 P1_FASTTRACK Embedding 故障并提交 v2 换版 -> 构建失败，保留 v1 可读，绝不向 OpenSearch 写入伪向量
+        fake_embed.fail_on_priority.add(QoSPriority.P1_FASTTRACK.value)
         v2_resp = client.post(
             "/v1/documents?wait_timeout_ms=1500",
             headers=hdrs,
@@ -477,43 +478,14 @@ def test_pr14_ac04_embedding_purity_build_failure_online_degradation_and_dim_rej
             headers=hdrs,
             json={
                 "release_code": "rel-dim-mismatch@1",
-                "ingest_pipeline": {
-                    "name": "structured-text",
-                    "kind": "ingest",
-                    "nodes": [
-                        {"id": "decode", "op_id": "decode.text@1.0.0", "params": {}},
-                        {"id": "probe", "op_id": "page.probe@1.0.0", "params": {}},
-                        {"id": "dom", "op_id": "dom.assemble@1.0.0", "params": {}},
-                        {"id": "chunk", "op_id": "chunk.hierarchical@1.0.0", "params": {}},
-                    ],
-                    "edges": [
-                        {"from": "decode", "to": "probe"},
-                        {"from": "probe", "to": "dom"},
-                        {"from": "dom", "to": "chunk"},
-                    ],
-                },
-                "retrieve_pipeline": {
-                    "name": "hybrid-retrieve",
-                    "kind": "retrieve",
-                    "nodes": [
-                        {"id": "rewrite", "op_id": "query.rewrite@1.0.0", "params": {}},
-                        {"id": "recall", "op_id": "recall.bm25@1.0.0", "params": {}},
-                        {"id": "fuse", "op_id": "fuse.rrf@1.0.0", "params": {}},
-                    ],
-                    "edges": [
-                        {"from": "rewrite", "to": "recall"},
-                        {"from": "recall", "to": "fuse"},
-                    ],
-                },
-                "index_contract": {
-                    "embedding": {
-                        "model": "qwen3-embedding-8b",
-                        "dimensions": 16,
-                    },
+                "definition": {
+                    **DEFAULT_RELEASE_DEFINITION,
+                    "index_contract": {"embedding": {"model": "qwen3-embedding-8b", "dimensions": 16}},
                 },
             },
         )
-        assert rel_resp.status_code in {400, 422, 503}, rel_resp.text
+        assert rel_resp.status_code == 422, rel_resp.text
+        assert rel_resp.json()["code"] == 42214
         fake_embed.override_return_dim = None
 
 
@@ -655,15 +627,15 @@ def test_pr14_ac06_zero_double_title_prefix_and_query_instruction_injection(isol
         )
         assert sub.status_code == 200, sub.text
 
-        # 检查入库 P2_BULK 发往 /v1/embeddings 的文本：严禁重复拼接 doc_title
-        bulk_inputs: list[str] = []
+        # 检查入库 P1_FASTTRACK 发往 /v1/embeddings 的文本：严禁重复拼接 doc_title
+        ingest_inputs: list[str] = []
         for prio, req_payload in fake_embed.recorded_requests:
             prio_val = prio.value if isinstance(prio, QoSPriority) else str(prio)
-            if prio_val == QoSPriority.P2_BULK.value:
+            if prio_val == QoSPriority.P1_FASTTRACK.value:
                 raw_in = req_payload.get("input", [])
-                bulk_inputs.extend([raw_in] if isinstance(raw_in, str) else [str(x) for x in raw_in])
-        assert bulk_inputs, "应捕获到入库 P2_BULK Embedding 请求"
-        for text in bulk_inputs:
+                ingest_inputs.extend([raw_in] if isinstance(raw_in, str) else [str(x) for x in raw_in])
+        assert ingest_inputs, "应捕获到入库 P1_FASTTRACK Embedding 请求"
+        for text in ingest_inputs:
             assert text.count(unique_title) <= 1, f"检测到 doc_title 双重拼接: {text!r}"
 
         # 检查在线 P0_ONLINE 查询发往 /v1/embeddings 的文本：必须携带非对称 query_instruction

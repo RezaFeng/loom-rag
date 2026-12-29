@@ -29,11 +29,13 @@ EXPECTED_TASK_QUEUES: tuple[str, ...] = (
 
 TASK_INGEST_DOCUMENT = "loom_rag.ingest.run_document"
 TASK_QUEUE_PROBE = "loom_rag.runtime.queue_probe"
+TASK_BACKFILL = "loom_rag.releases.backfill"
 BEAT_TASK_RECONCILE_ORPHAN_OBJECTS = "loom_rag.reconcile_orphan_objects"
 
 EXPECTED_REGISTERED_TASKS: frozenset[str] = frozenset(
     {
         TASK_INGEST_DOCUMENT,
+        TASK_BACKFILL,
         TASK_QUEUE_PROBE,
         BEAT_TASK_RECONCILE_ORPHAN_OBJECTS,
     },
@@ -41,6 +43,7 @@ EXPECTED_REGISTERED_TASKS: frozenset[str] = frozenset(
 
 EXPECTED_TASK_ROUTES: dict[str, str] = {
     TASK_INGEST_DOCUMENT: QUEUE_P1_FASTTRACK,
+    TASK_BACKFILL: QUEUE_P2_BULK,
     TASK_QUEUE_PROBE: QUEUE_MAINTENANCE,
     BEAT_TASK_RECONCILE_ORPHAN_OBJECTS: QUEUE_MAINTENANCE,
 }
@@ -54,6 +57,7 @@ EXPECTED_QUEUE_REQUIRED_TASKS: dict[str, frozenset[str]] = {
     ),
     QUEUE_P2_BULK: frozenset(
         {
+            TASK_BACKFILL,
             TASK_INGEST_DOCUMENT,
             TASK_QUEUE_PROBE,
         },
@@ -163,6 +167,11 @@ def create_celery_app() -> Celery:
         enable_utc=False,
         beat_schedule={
             # DOMAIN-006: pg-dispatcher 独占 DISPATCH_INGEST、发件箱与对账轮询；Beat 仅负责周期维护任务。
+            "generation-backfill-10s": {
+                "task": TASK_BACKFILL,
+                "schedule": 10.0,
+                "options": {"queue": QUEUE_P2_BULK, "expires": 10},
+            },
             "reconcile-orphan-objects-3600s": {
                 "task": BEAT_TASK_RECONCILE_ORPHAN_OBJECTS,
                 "schedule": 3600.0,
