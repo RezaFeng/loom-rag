@@ -5,6 +5,7 @@
 """PR #8 Slice 1 单元测试：纯本体引擎、6 个版本化本体算子与 ontology-assisted.yaml 编译执行闭环。"""
 
 import asyncio
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -50,7 +51,8 @@ from app.pipelines.templates import (
     RETRIEVE_PIPELINE_TEMPLATES,
     resolve_pipeline_reference,
 )
-from tests.fakes import InMemoryOpenSearchGateway
+from app.services.publication.indexer import build_chunk_doc_id
+from tests.fakes import InMemoryHybridVectorStore
 from tests.fakes.docpack_helper import index_test_chunks
 
 _PIPELINES_DIR = Path(__file__).resolve().parents[2] / "pipelines"
@@ -708,15 +710,19 @@ def test_ontology_assisted_yaml_digest_parity_and_fallback_execution() -> None:
         assert compiled_yaml.nodes["concept"].on_unavailable == "skip"
         assert compiled_yaml.nodes["applicable"].on_unavailable == {"use": "amended"}
 
-        # 准备内存 OpenSearch 替身与最小可见性门控，验证完整执行闭环
-        fake_os = InMemoryOpenSearchGateway()
+        # 准备内存混合向量存储替身、证据回读回调与最小可见性门控，验证完整执行闭环
+        fake_vs = InMemoryHybridVectorStore()
         doc_chunk = _make_chunk("chk-live-1", doc_uid="doc-live", chunk_text="工业阀门例行检查规程与验收标准")
         await index_test_chunks(
-            fake_os,
+            fake_vs,
             tenant_id=doc_chunk.tenant_id,
             kb_id=doc_chunk.kb_id,
             chunks=[doc_chunk],
         )
+        chunk_by_point_id = {build_chunk_doc_id(doc_chunk.build_uid, doc_chunk.chunk_index): doc_chunk}
+
+        async def _evidence_hydrate(point_ids: Sequence[str]) -> dict[str, ChunkRecord]:
+            return {pid: chunk_by_point_id[pid] for pid in point_ids if pid in chunk_by_point_id}
 
         async def _visibility_gate(hits: list[RecallHit]) -> tuple[list[RecallHit], dict[str, DocVisibilitySnapshot]]:
             snapshots = {
@@ -745,7 +751,8 @@ def test_ontology_assisted_yaml_digest_parity_and_fallback_execution() -> None:
             return []
 
         handlers = build_retrieve_handlers(
-            opensearch_gateway=fake_os,
+            vector_store=fake_vs,
+            evidence_hydrate_callback=_evidence_hydrate,
             visibility_gate_callback=_visibility_gate,
             amends_callback=_amends_cb,
             hierarchy_ref_walk_callback=_ref_walk_cb,

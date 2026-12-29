@@ -223,32 +223,33 @@ def test_partial_startup_reverse_cleanup(monkeypatch: pytest.MonkeyPatch) -> Non
         del app
         teardown_order.append("redis")
 
-    async def _close_opensearch(app: object) -> None:
-        """记录 OpenSearch 客户端回收顺序。"""
+    async def _close_vector_store(app: object) -> None:
+        """记录 Qdrant 客户端回收顺序。"""
         del app
-        teardown_order.append("opensearch")
+        teardown_order.append("vector_store")
 
     monkeypatch.setattr(lifespan, "_init_executor", lambda cfg: object())
     monkeypatch.setattr(lifespan, "_init_db", AsyncMock())
     monkeypatch.setattr(lifespan, "_init_redis", AsyncMock(return_value=object()))
-    monkeypatch.setattr(lifespan, "_init_opensearch", AsyncMock(side_effect=RuntimeError("opensearch startup failed")))
+    monkeypatch.setattr(lifespan, "_init_vector_store", AsyncMock(side_effect=RuntimeError("qdrant startup failed")))
     monkeypatch.setattr(lifespan, "_shutdown_executor", _close_executor)
     monkeypatch.setattr(lifespan, "_shutdown_db", _close_db)
     monkeypatch.setattr(lifespan, "_shutdown_redis", _close_redis)
-    monkeypatch.setattr(lifespan, "_shutdown_opensearch", _close_opensearch)
+    monkeypatch.setattr(lifespan, "_shutdown_vector_store", _close_vector_store)
 
     app = create_app(
         config.BaseConfig(
             ENV="test",
             REDIS_ENABLED=True,
-            OPENSEARCH_ENABLED=True,
+            QDRANT_ENABLED=True,
+            QDRANT_URL="http://127.0.0.1:6333",
         ),
     )
-    with pytest.raises(RuntimeError, match="opensearch startup failed"):
+    with pytest.raises(RuntimeError, match="qdrant startup failed"):
         asyncio.run(lifespan.startup_event(app))
 
     assert teardown_order == [
-        "opensearch",
+        "vector_store",
         "redis",
         "db",
         "executor",

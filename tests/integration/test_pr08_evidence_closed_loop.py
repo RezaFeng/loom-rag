@@ -2,7 +2,7 @@
 # @Time    : 2026-12-26 23:20:00
 # @Author  : yangyuexiong
 # @File    : test_pr08_evidence_closed_loop.py
-"""PR08 真实 PG + RustFS + OpenSearch 统一只读证据域与多协议闭环集成验收测试（PR08-AC01..AC07）。"""
+"""PR08 真实 PG + RustFS + Qdrant 统一只读证据域与多协议闭环集成验收测试（PR08-AC01..AC07）。"""
 
 from __future__ import annotations
 
@@ -28,13 +28,15 @@ from app.api.deps import get_db_session
 from app.core.config import BaseConfig
 from app.core.enums import AuthMode
 from app.integrations.model_gateway import ModelGatewayClient
-from app.integrations.opensearch import OpenSearchGateway, build_chunk_index_name
+from app.integrations.qdrant import QdrantHybridVectorStore
 from app.integrations.storage import RustFSClient
+from app.integrations.vector_store import VectorCollectionTarget
 from app.main import create_app
 from app.services.access import create_api_credential, revoke_api_credential
 from app.services.catalog import create_knowledge_base
 from app.services.ingestion.worker_runner import PermanentIngestError, run_ingest_worker_job
 from app.utils.uuid_tools import generate_uuid7
+from tests.fakes import DeterministicEmbeddingGateway
 from tests.fixtures.pr01_baseline.samples import (
     FIXTURE_DIR,
     _build_cid_chinese_pdf_bytes,
@@ -46,7 +48,7 @@ from tests.fixtures.pr01_baseline.samples import (
 
 pytestmark = pytest.mark.skipif(
     os.getenv("KB_RUN_REAL_INTEGRATION") != "1",
-    reason="仅在显式开启 KB_RUN_REAL_INTEGRATION=1 的真实 PG + RustFS + OpenSearch 集成环境运行",
+    reason="仅在显式开启 KB_RUN_REAL_INTEGRATION=1 的真实 PG + RustFS + Qdrant 集成环境运行",
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -66,7 +68,7 @@ RUSTFS_ENDPOINT = os.getenv("RUSTFS_ENDPOINT_URL") or "http://127.0.0.1:29000"
 RUSTFS_ACCESS_KEY = os.getenv("RUSTFS_ACCESS_KEY") or "ragpro_access_key"
 RUSTFS_SECRET_KEY = os.getenv("RUSTFS_SECRET_KEY") or "ragpro_secret_key_change_me"
 RUSTFS_REGION = os.getenv("RUSTFS_REGION") or "cn-north-1"
-OPENSEARCH_HOST = os.getenv("PR08_OPENSEARCH_HOST") or "http://127.0.0.1:29200"
+QDRANT_URL = os.getenv("PR08_QDRANT_URL") or os.getenv("QDRANT_URL") or "http://127.0.0.1:26333"
 
 
 def _pg_env(db_name: str) -> dict[str, str]:
@@ -118,9 +120,8 @@ async def _recreate_database(db_name: str) -> None:
 def _make_settings(
     *,
     db_name: str,
-    index_prefix: str,
     auth_mode: AuthMode = AuthMode.SERVICE_TOKEN,
-    opensearch_hosts: str = OPENSEARCH_HOST,
+    qdrant_url: str = QDRANT_URL,
     strict_integration: bool = True,
 ) -> BaseConfig:
     return BaseConfig(
@@ -139,13 +140,27 @@ def _make_settings(
         RUSTFS_ACCESS_KEY=RUSTFS_ACCESS_KEY,
         RUSTFS_SECRET_KEY=RUSTFS_SECRET_KEY,
         RUSTFS_REGION=RUSTFS_REGION,
-        OPENSEARCH_ENABLED=True,
-        OPENSEARCH_HOSTS=[opensearch_hosts],
-        OPENSEARCH_INDEX_PREFIX=index_prefix,
+        QDRANT_ENABLED=True,
+        QDRANT_URL=qdrant_url,
         REDIS_ENABLED=False,
         MODEL_GATEWAY_BASE_URL="",
         KB_STRICT_INTEGRATION=strict_integration,
     )
+
+
+async def _cleanup_qdrant_collection(store: QdrantHybridVectorStore, tenant_id: str, kb_id: str, generation: int = 1) -> None:
+    target = VectorCollectionTarget(
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        generation=generation,
+        dimensions=1024,
+        model="sparse_local_v1",
+        allow_lexical_fallback=True,
+    )
+    with contextlib.suppress(Exception):
+        client = store._get_client()
+        if await client.collection_exists(target.collection):
+            await client.delete_collection(collection_name=target.collection)
 
 
 def _build_session_factory(db_name: str) -> tuple[Any, async_sessionmaker[AsyncSession]]:
@@ -191,39 +206,38 @@ def pr08_pg_db() -> str:
 async def _setup_app_and_resources(
     db_name: str,
     *,
-    index_prefix: str,
-    opensearch_hosts: str = OPENSEARCH_HOST,
+    qdrant_url: str = QDRANT_URL,
     strict_integration: bool = True,
-) -> tuple[Any, Any, async_sessionmaker[AsyncSession], RustFSClient, OpenSearchGateway, BaseConfig]:
+) -> tuple[Any, Any, async_sessionmaker[AsyncSession], RustFSClient, QdrantHybridVectorStore, DeterministicEmbeddingGateway, BaseConfig]:
     settings = _make_settings(
         db_name=db_name,
-        index_prefix=index_prefix,
-        opensearch_hosts=opensearch_hosts,
+        qdrant_url=qdrant_url,
         strict_integration=strict_integration,
     )
     engine, session_factory = _build_session_factory(db_name)
     storage = RustFSClient.from_settings(settings)
-    os_gw = OpenSearchGateway.from_settings(settings)
+    vector_store = QdrantHybridVectorStore.from_settings(settings)
+    model_gateway = DeterministicEmbeddingGateway()
 
     app = create_app(settings)
     app.state.settings = settings
     app.state.rustfs_client = storage
-    app.state.opensearch_gateway = os_gw
+    app.state.vector_store = vector_store
+    app.state.model_gateway = model_gateway
 
     async def _override_db() -> AsyncGenerator[AsyncSession, None]:
         async with session_factory() as session:
             yield session
 
     app.dependency_overrides[get_db_session] = _override_db
-    return app, engine, session_factory, storage, os_gw, settings
+    return app, engine, session_factory, storage, vector_store, model_gateway, settings
 
 
 def test_pr08_ac01_ac02_upload_publish_and_cross_protocol_provenance(pr08_pg_db: str) -> None:
-    """PR08-AC01 & AC02: 真实 PG + RustFS + OpenSearch 上传 Markdown 与原生中文 PDF，全协议返回一致的 (doc_uid, doc_version, active_build_uid) 与页码溯源。"""
+    """PR08-AC01 & AC02: 真实 PG + RustFS + Qdrant 上传 Markdown 与原生中文 PDF，全协议返回一致的 (doc_uid, doc_version, active_build_uid) 与页码溯源。"""
 
     async def _run() -> None:
-        prefix = f"pr08_ac01_{generate_uuid7().replace('-', '')[:10]}"
-        app, engine, sf, storage, os_gw, settings = await _setup_app_and_resources(pr08_pg_db, index_prefix=prefix)
+        app, engine, sf, storage, vector_store, model_gateway, settings = await _setup_app_and_resources(pr08_pg_db)
         tenant_id = f"tenant-pr08-ac01-{generate_uuid7()[-12:]}"
         kb_alpha = "kb-alpha"
 
@@ -262,7 +276,7 @@ def test_pr08_ac01_ac02_upload_publish_and_cross_protocol_provenance(pr08_pg_db:
                 assert pdf_resp.status_code == 202, pdf_resp.text
                 pdf_sub = pdf_resp.json()["data"]
 
-                # 2. 独立 Worker 在真实 PG + RustFS + OpenSearch 执行并原子发布
+                # 2. 独立 Worker 在真实 PG + RustFS + Qdrant 执行并原子发布
                 md_job = await run_ingest_worker_job(
                     sf,
                     tenant_id=tenant_id,
@@ -270,7 +284,8 @@ def test_pr08_ac01_ac02_upload_publish_and_cross_protocol_provenance(pr08_pg_db:
                     doc_uid=md_sub["doc_uid"],
                     run_uid=md_sub["run_uid"],
                     storage_client=storage,
-                    opensearch_gateway=os_gw,
+                    vector_store=vector_store,
+                    model_gateway=model_gateway,
                     settings=settings,
                 )
                 assert md_job["status"] == "completed", md_job
@@ -282,7 +297,8 @@ def test_pr08_ac01_ac02_upload_publish_and_cross_protocol_provenance(pr08_pg_db:
                     doc_uid=pdf_sub["doc_uid"],
                     run_uid=pdf_sub["run_uid"],
                     storage_client=storage,
-                    opensearch_gateway=os_gw,
+                    vector_store=vector_store,
+                    model_gateway=model_gateway,
                     settings=settings,
                 )
                 assert pdf_job["status"] == "completed", pdf_job
@@ -431,9 +447,8 @@ def test_pr08_ac01_ac02_upload_publish_and_cross_protocol_provenance(pr08_pg_db:
                 assert md_dify[0]["metadata"]["doc_version"] == 1
                 assert md_dify[0]["metadata"]["build_uid"] == md_build
         finally:
-            with contextlib.suppress(Exception):
-                await os_gw.delete_index(index=build_chunk_index_name(prefix, tenant_id, kb_alpha))
-            await os_gw.close()
+            await _cleanup_qdrant_collection(vector_store, tenant_id, kb_alpha)
+            await vector_store.close()
             await storage.close()
             await engine.dispose()
 
@@ -444,8 +459,7 @@ def test_pr08_ac03_ac07_replace_v2_failure_recovery_cursor_and_revocation(pr08_p
     """PR08-AC03 & AC07: v2 换版失败时 v1 跨全协议持续可读且 latest_run 揭示失败；v2 恢复成功后仅新版可见且旧游标报错；撤权后全协议立即拒访。"""
 
     async def _run() -> None:
-        prefix = f"pr08_ac03_{generate_uuid7().replace('-', '')[:10]}"
-        app, engine, sf, storage, os_gw, settings = await _setup_app_and_resources(pr08_pg_db, index_prefix=prefix)
+        app, engine, sf, storage, vector_store, model_gateway, settings = await _setup_app_and_resources(pr08_pg_db)
         tenant_id = f"tenant-pr08-ac03-{generate_uuid7()[-12:]}"
         kb_alpha = "kb-alpha"
 
@@ -480,7 +494,8 @@ def test_pr08_ac03_ac07_replace_v2_failure_recovery_cursor_and_revocation(pr08_p
                     doc_uid=doc_uid,
                     run_uid=v1_sub["run_uid"],
                     storage_client=storage,
-                    opensearch_gateway=os_gw,
+                    vector_store=vector_store,
+                    model_gateway=model_gateway,
                     settings=settings,
                 )
                 assert v1_job["status"] == "completed"
@@ -520,7 +535,8 @@ def test_pr08_ac03_ac07_replace_v2_failure_recovery_cursor_and_revocation(pr08_p
                     doc_uid=doc_uid,
                     run_uid=v2_fail_sub["run_uid"],
                     storage_client=storage,
-                    opensearch_gateway=os_gw,
+                    vector_store=vector_store,
+                    model_gateway=model_gateway,
                     settings=settings,
                     before_stage_hook=_fail_on_parsing,
                 )
@@ -581,7 +597,8 @@ def test_pr08_ac03_ac07_replace_v2_failure_recovery_cursor_and_revocation(pr08_p
                     doc_uid=doc_uid,
                     run_uid=recover_sub["run_uid"],
                     storage_client=storage,
-                    opensearch_gateway=os_gw,
+                    vector_store=vector_store,
+                    model_gateway=model_gateway,
                     settings=settings,
                 )
                 assert v2_job["status"] == "completed"
@@ -632,7 +649,8 @@ def test_pr08_ac03_ac07_replace_v2_failure_recovery_cursor_and_revocation(pr08_p
                     doc_uid=pdf_doc_uid,
                     run_uid=pdf_v1_sub["run_uid"],
                     storage_client=storage,
-                    opensearch_gateway=os_gw,
+                    vector_store=vector_store,
+                    model_gateway=model_gateway,
                     settings=settings,
                 )
                 assert pdf_v1_job["status"] == "completed"
@@ -666,7 +684,8 @@ def test_pr08_ac03_ac07_replace_v2_failure_recovery_cursor_and_revocation(pr08_p
                     doc_uid=pdf_doc_uid,
                     run_uid=pdf_v2_sub["run_uid"],
                     storage_client=storage,
-                    opensearch_gateway=os_gw,
+                    vector_store=vector_store,
+                    model_gateway=model_gateway,
                     settings=settings,
                     before_stage_hook=_fail_on_parsing,
                 )
@@ -690,7 +709,8 @@ def test_pr08_ac03_ac07_replace_v2_failure_recovery_cursor_and_revocation(pr08_p
                     doc_uid=pdf_doc_uid,
                     run_uid=r_pdf_recover.json()["data"]["run_uid"],
                     storage_client=storage,
-                    opensearch_gateway=os_gw,
+                    vector_store=vector_store,
+                    model_gateway=model_gateway,
                     settings=settings,
                 )
                 assert pdf_v2_job["status"] == "completed"
@@ -729,9 +749,8 @@ def test_pr08_ac03_ac07_replace_v2_failure_recovery_cursor_and_revocation(pr08_p
                     )
                 ).status_code == 401
         finally:
-            with contextlib.suppress(Exception):
-                await os_gw.delete_index(index=build_chunk_index_name(prefix, tenant_id, kb_alpha))
-            await os_gw.close()
+            await _cleanup_qdrant_collection(vector_store, tenant_id, kb_alpha)
+            await vector_store.close()
             await storage.close()
             await engine.dispose()
 
@@ -742,8 +761,7 @@ def test_pr08_ac04_ac05_dual_principal_isolation_and_delete_all_endpoints(pr08_p
     """PR08-AC04 & AC05: 双主体双库零泄露隔离（改库/复用引用/游标/资源 ID 均拒绝），以及删除后全入口清零与 404。"""
 
     async def _run() -> None:
-        prefix = f"pr08_ac04_{generate_uuid7().replace('-', '')[:10]}"
-        app, engine, sf, storage, os_gw, settings = await _setup_app_and_resources(pr08_pg_db, index_prefix=prefix)
+        app, engine, sf, storage, vector_store, model_gateway, settings = await _setup_app_and_resources(pr08_pg_db)
         tenant_id = f"tenant-pr08-ac04-{generate_uuid7()[-12:]}"
         kb_alpha = "kb-alpha"
         kb_bravo = "kb-bravo"
@@ -787,7 +805,8 @@ def test_pr08_ac04_ac05_dual_principal_isolation_and_delete_all_endpoints(pr08_p
                     doc_uid=b_uid,
                     run_uid=b_sub["run_uid"],
                     storage_client=storage,
-                    opensearch_gateway=os_gw,
+                    vector_store=vector_store,
+                    model_gateway=model_gateway,
                     settings=settings,
                 )
                 assert b_job["status"] == "completed"
@@ -891,9 +910,8 @@ def test_pr08_ac04_ac05_dual_principal_isolation_and_delete_all_endpoints(pr08_p
                 assert mcp_after_del.get("error") is not None or mcp_after_del.get("result", {}).get("isError") is True
         finally:
             for kb_cleanup in (kb_alpha, kb_bravo):
-                with contextlib.suppress(Exception):
-                    await os_gw.delete_index(index=build_chunk_index_name(prefix, tenant_id, kb_cleanup))
-            await os_gw.close()
+                await _cleanup_qdrant_collection(vector_store, tenant_id, kb_cleanup)
+            await vector_store.close()
             await storage.close()
             await engine.dispose()
 
@@ -901,11 +919,10 @@ def test_pr08_ac04_ac05_dual_principal_isolation_and_delete_all_endpoints(pr08_p
 
 
 def test_pr08_ac06_fail_closed_pg_opensearch_empty_and_degraded(pr08_pg_db: str) -> None:
-    """PR08-AC06: 验证无匹配词返回真实空结果、OpenSearch/PG 故障 fail-closed 返回 503/50310 与 trace_id，以及可区分的 DEGRADED 状态。"""
+    """PR08-AC06: 验证无匹配词返回真实空结果、Qdrant/PG 故障 fail-closed 返回 503/50310 与 trace_id，以及可区分的 DEGRADED 状态。"""
 
     async def _run() -> None:
-        prefix = f"pr08_ac06_{generate_uuid7().replace('-', '')[:10]}"
-        app, engine, sf, storage, os_gw, settings = await _setup_app_and_resources(pr08_pg_db, index_prefix=prefix)
+        app, engine, sf, storage, vector_store, model_gateway, settings = await _setup_app_and_resources(pr08_pg_db)
         tenant_id = f"tenant-pr08-ac06-{generate_uuid7()[-12:]}"
         kb_alpha = "kb-alpha"
 
@@ -923,7 +940,7 @@ def test_pr08_ac06_fail_closed_pg_opensearch_empty_and_degraded(pr08_pg_db: str)
 
             transport = httpx.ASGITransport(app=app)
             async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
-                # 0. 先发布一篇真实文档，确保知识库非空且检索真实经过 OpenSearch
+                # 0. 先发布一篇真实文档，确保知识库非空且检索真实经过 Qdrant
                 up = await client.post(
                     "/v1/documents/upload?wait_timeout_ms=0",
                     headers={**hdrs, "Idempotency-Key": f"pr08-ac06-{generate_uuid7()}"},
@@ -938,23 +955,24 @@ def test_pr08_ac06_fail_closed_pg_opensearch_empty_and_degraded(pr08_pg_db: str)
                     doc_uid=up_sub["doc_uid"],
                     run_uid=up_sub["run_uid"],
                     storage_client=storage,
-                    opensearch_gateway=os_gw,
+                    vector_store=vector_store,
+                    model_gateway=model_gateway,
                     settings=settings,
                 )
                 assert up_job["status"] == "completed"
 
-                # 1. 无匹配词 -> 真实空结果（200，evidences=[]，degraded=False）
+                # 1. 无匹配词（词法快路径）-> 真实空结果（200，evidences=[]，degraded=False）
                 empty_resp = await client.post(
                     "/v1/retrieve",
                     headers=hdrs,
-                    json={"query": "zzzz_nonexistent_sentinel_phrase_99999", "top_k": 5},
+                    json={"query": "zzzz_nonexistent_sentinel_phrase_99999", "profile": "lexical-fast", "top_k": 5},
                 )
                 assert empty_resp.status_code == 200
                 empty_data = empty_resp.json()["data"]
                 assert empty_data["evidences"] == []
                 assert empty_data["_meta"]["degraded"] is False
 
-                # 1b. PR08-AC06: 重排网关不可达时返回可区分的 DEGRADED 降级结果（200，degraded=True，含 degradation_reasons）
+                # 1b. PR08-AC06: 模型网关不可达时返回可区分的 DEGRADED 降级结果（200，degraded=True，含 degradation_reasons）
                 dead_rerank_gw = ModelGatewayClient(base_url="http://127.0.0.1:29998")
                 prev_model_gw = getattr(app.state, "model_gateway", None)
                 app.state.model_gateway = dead_rerank_gw
@@ -973,24 +991,24 @@ def test_pr08_ac06_fail_closed_pg_opensearch_empty_and_degraded(pr08_pg_db: str)
                     await dead_rerank_gw.close()
                     app.state.model_gateway = prev_model_gw
 
-                # 2. 不可达 OpenSearch（strict_integration=True）-> fail-closed 503/50310 + trace_id
-                dead_os_gw = OpenSearchGateway.from_settings(
-                    _make_settings(db_name=pr08_pg_db, index_prefix=prefix, opensearch_hosts="http://127.0.0.1:29999"),
+                # 2. 不可达 Qdrant（strict_integration=True）-> fail-closed 503/50310 + trace_id
+                dead_store = QdrantHybridVectorStore.from_settings(
+                    _make_settings(db_name=pr08_pg_db, qdrant_url="http://127.0.0.1:29999"),
                 )
-                app.state.opensearch_gateway = dead_os_gw
+                app.state.vector_store = dead_store
                 try:
-                    os_down_resp = await client.post(
+                    qdrant_down_resp = await client.post(
                         "/v1/retrieve",
-                        headers={**hdrs, "X-Trace-ID": "trace-pr08-os-down"},
+                        headers={**hdrs, "X-Trace-ID": "trace-pr08-qdrant-down"},
                         json={"query": "风险评估", "top_k": 5},
                     )
-                    assert os_down_resp.status_code == 503, os_down_resp.text
-                    os_body = os_down_resp.json()
-                    assert os_body["code"] == 50310
-                    assert os_body.get("trace_id") or os_down_resp.headers.get("X-Trace-ID")
+                    assert qdrant_down_resp.status_code == 503, qdrant_down_resp.text
+                    qdrant_body = qdrant_down_resp.json()
+                    assert qdrant_body["code"] == 50310
+                    assert qdrant_body.get("trace_id") or qdrant_down_resp.headers.get("X-Trace-ID")
                 finally:
-                    await dead_os_gw.close()
-                    app.state.opensearch_gateway = os_gw
+                    await dead_store.close()
+                    app.state.vector_store = vector_store
 
                 # 3. 不可达 PG（在 evidence 层触发 OperationalError）-> fail-closed 503/50310 + trace_id
                 class _BrokenDbSession:
@@ -1003,13 +1021,13 @@ def test_pr08_ac06_fail_closed_pg_opensearch_empty_and_degraded(pr08_pg_db: str)
                 # 切为 dev_passthrough 绕过鉴权表查询，直接命中 evidence.visibility PG 门控
                 settings_dev = _make_settings(
                     db_name=pr08_pg_db,
-                    index_prefix=prefix,
                     auth_mode=AuthMode.DEV_PASSTHROUGH,
                 )
                 app_pg_down = create_app(settings_dev)
                 app_pg_down.state.settings = settings_dev
                 app_pg_down.state.rustfs_client = storage
-                app_pg_down.state.opensearch_gateway = os_gw
+                app_pg_down.state.vector_store = vector_store
+                app_pg_down.state.model_gateway = model_gateway
                 app_pg_down.dependency_overrides[get_db_session] = _broken_db
 
                 async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app_pg_down), base_url="http://testserver") as pg_down_client:
@@ -1030,9 +1048,8 @@ def test_pr08_ac06_fail_closed_pg_opensearch_empty_and_degraded(pr08_pg_db: str)
                 async with sf() as check_db:
                     assert (await check_db.execute(text("SELECT 1"))).scalar_one() == 1
         finally:
-            with contextlib.suppress(Exception):
-                await os_gw.delete_index(index=build_chunk_index_name(prefix, tenant_id, kb_alpha))
-            await os_gw.close()
+            await _cleanup_qdrant_collection(vector_store, tenant_id, kb_alpha)
+            await vector_store.close()
             await storage.close()
             await engine.dispose()
 

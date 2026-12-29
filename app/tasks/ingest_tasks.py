@@ -28,9 +28,10 @@ from app.core.telemetry import (
 from app.db import redis_client as db_redis
 from app.db import session as db_session
 from app.integrations.model_gateway import ModelGatewayClient
-from app.integrations.opensearch import OpenSearchGateway
+from app.integrations.qdrant import QdrantHybridVectorStore
 from app.integrations.qos import QoSGovernor
 from app.integrations.storage import RustFSClient
+from app.integrations.vector_store import HybridVectorStore
 from app.integrations.vision_spi import VisionProviderRegistry
 from app.services.document_service import reconcile_orphan_objects
 from app.services.ingestion.dispatcher import (
@@ -90,7 +91,7 @@ async def execute_ingest_job(
     *,
     worker_id: str | None = None,
     storage_client: RustFSClient | None = None,
-    opensearch_gateway: OpenSearchGateway | None = None,
+    vector_store: HybridVectorStore | None = None,
     model_gateway: ModelGatewayClient | None = None,
     vision_registry: VisionProviderRegistry | None = None,
     qos_governor: QoSGovernor | None = None,
@@ -120,7 +121,7 @@ async def execute_ingest_job(
         run_uid=run_uid,
         worker_id=worker_id,
         storage_client=storage_client,
-        opensearch_gateway=opensearch_gateway,
+        vector_store=vector_store,
         model_gateway=model_gateway,
         vision_registry=vision_registry,
         qos_governor=governor,
@@ -341,7 +342,7 @@ async def dispatch_outbox_batch_async(
     batch_size: int = 50,
     lease_seconds: int = 30,
     *,
-    opensearch_gateway: OpenSearchGateway | None = None,
+    vector_store: HybridVectorStore | None = None,
     storage_client: RustFSClient | None = None,
     model_gateway: ModelGatewayClient | None = None,
     settings: BaseConfig | None = None,
@@ -360,7 +361,7 @@ async def dispatch_outbox_batch_async(
             result = await dispatch_single_outbox_event(
                 db,
                 event,
-                opensearch_gateway=opensearch_gateway,
+                vector_store=vector_store,
                 storage_client=storage_client,
                 model_gateway=model_gateway,
                 settings=settings,
@@ -409,17 +410,17 @@ async def _backfill_job() -> dict[str, Any]:
     cfg = get_config()
     governor = _resolve_worker_qos_governor(cfg)
     storage = RustFSClient.from_settings(cfg)
-    search = OpenSearchGateway.from_settings(cfg)
+    store = QdrantHybridVectorStore.from_settings(cfg)
     model = ModelGatewayClient.from_settings(cfg, qos_governor=governor)
     try:
         async with db_session.AsyncSessionLocal() as db:
-            result = await run_backfill_batch(db, storage=storage, opensearch_gateway=search, model_gateway=model, qos_governor=governor)
+            result = await run_backfill_batch(db, storage=storage, vector_store=store, model_gateway=model, qos_governor=governor)
             if result is None:
                 return {"status": "idle"}
             return {"kb_id": result.kb_id, "generation": result.target_generation, "synced": len(result.synced_doc_uids)}
     finally:
         await model.close()
-        await search.close()
+        await store.close()
         await storage.close()
 
 

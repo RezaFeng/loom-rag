@@ -256,8 +256,11 @@ def _get_operator_semaphore(op_id: str, max_concurrency: int | None) -> asyncio.
 
 def _is_fail_closed_node(node: CompiledNode, exc: BaseException | None = None) -> bool:
     """判断节点或异常是否属于不可降级、不可绕过的 fail_closed 安全语义。"""
-    if isinstance(exc, CustomException) and exc.custom_code == 50311:
-        return True
+    if isinstance(exc, CustomException):
+        if exc.custom_code == 50311:
+            return True
+        if isinstance(exc.data, dict) and bool(exc.data.get("fail_closed")):
+            return True
     if bool(node.params.get("fail_closed", False)):
         return True
     try:

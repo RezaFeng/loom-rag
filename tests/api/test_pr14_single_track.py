@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import json
 from pathlib import Path
 from typing import Any
 
@@ -38,7 +37,7 @@ from app.services.ingestion.worker_runner import run_ingest_worker_job
 from app.services.publication.delivery import dispatch_single_outbox_event
 from tests.fakes import (
     DeterministicEmbeddingGateway,
-    InMemoryOpenSearchGateway,
+    InMemoryHybridVectorStore,
     deterministic_unit_vector,
     index_test_chunks,
 )
@@ -116,29 +115,30 @@ class _RecordingEmbeddingGateway(DeterministicEmbeddingGateway):
 
 
 def test_pr14_ac01_metadata_retires_kb_doc_chunks_table() -> None:
-    """PR14-AC01: ORM 元数据中彻底退役 kb_doc_chunks 表，且核心 KB 表为 27 张。"""
+    """PR14-AC01: ORM 元数据中彻底退役 kb_doc_chunks 表，PR23 新增 kb_chunk_evidences 后核心 KB 表为 28 张。"""
     assert "kb_doc_chunks" not in Base.metadata.tables
     assert not hasattr(doc_models, "KbDocChunk")
     kb_tables = {name for name in Base.metadata.tables if name.startswith("kb_")}
     assert "kb_raw_objects" in kb_tables
-    assert len(kb_tables) == 27, f"unexpected kb table count: {len(kb_tables)} ({sorted(kb_tables)})"
+    assert "kb_chunk_evidences" in kb_tables
+    assert len(kb_tables) == 28, f"unexpected kb table count: {len(kb_tables)} ({sorted(kb_tables)})"
 
 
 def test_pr14_ac02_single_track_slim_tree_zero_sidecar_mcp_and_fail_closed(isolated_db: Path) -> None:
-    """PR14-AC02: 验证单轨入库、瘦身 tree_json、零 .f32.bin 写入、REST+MCP 精读、修订单置顶及 OpenSearch 不可用 503/50310。"""
+    """PR14-AC02: 验证单轨入库、瘦身 tree_json、零 .f32.bin 写入、REST+MCP 精读、修订单置顶及 Qdrant 不可用 503/50310。"""
     del isolated_db
     tenant_id = "tenant-pr14-ac02"
     kb_id = "kb-pr14-ac02"
     hdrs = _headers(tenant_id, kb_id)
 
-    fake_os = InMemoryOpenSearchGateway()
-    fake_embed = _RecordingEmbeddingGateway(dimensions=16)
+    fake_vs = InMemoryHybridVectorStore()
+    fake_embed = _RecordingEmbeddingGateway(dimensions=1024)
     cfg = BaseConfig(
         ENV="test",
         KB_OFFLINE_STRICT=True,
-        MODEL_EMBEDDING_DIMENSIONS=16,
+        MODEL_EMBEDDING_DIMENSIONS=1024,
     )
-    app = create_ingest_app(cfg, opensearch_gateway=fake_os, model_gateway=fake_embed)
+    app = create_ingest_app(cfg, vector_store=fake_vs, model_gateway=fake_embed)
 
     with TestClient(app) as client:
         # 1. 上传含表格的原标准文档 + 修订单文档
@@ -258,24 +258,24 @@ def test_pr14_ac02_single_track_slim_tree_zero_sidecar_mcp_and_fail_closed(isola
         read_text = read_resp.json()["result"]["content"][0]["text"]
         assert "PR14_BASE_TOKEN" in read_text
 
-        # 6. OpenSearch 不可用时单轨严格 fail-closed 503/50310（绝不回退本地内存）
-        app.state.opensearch_gateway = None
+        # 6. Qdrant 不可用时单轨严格 fail-closed 503/50310（绝不回退本地内存）
+        app.state.vector_store = None
         fail_resp = client.post("/v1/retrieve", headers=hdrs, json={"query": "PR14_BASE_TOKEN", "top_k": 5})
         assert fail_resp.status_code == 503
         assert fail_resp.json()["code"] == 50310
 
 
 def test_pr14_ac03_ok_visibility_gate_zero_build_uid_pushdown_and_one_shot_retry(isolated_db: Path) -> None:
-    """PR14-AC03: 大规模指针下 OpenSearch 仅按 (tenant_id, kb_id, generation) 过滤，零 build_uid 白名单下推，并经单轮排除重试拦截脏块。"""
+    """PR14-AC03: 大规模指针下 Qdrant 仅按 (tenant_id, kb_id, generation) 过滤，零 build_uid 白名单下推，并经单轮排除重试拦截脏块。"""
     del isolated_db
     tenant_id = "tenant-pr14-ac03"
     kb_id = "kb-pr14-ac03"
     hdrs = _headers(tenant_id, kb_id)
 
-    fake_os = InMemoryOpenSearchGateway()
-    fake_embed = _RecordingEmbeddingGateway(dimensions=16)
-    cfg = BaseConfig(ENV="test", KB_OFFLINE_STRICT=True, MODEL_EMBEDDING_DIMENSIONS=16)
-    app = create_ingest_app(cfg, opensearch_gateway=fake_os, model_gateway=fake_embed)
+    fake_vs = InMemoryHybridVectorStore()
+    fake_embed = _RecordingEmbeddingGateway(dimensions=1024)
+    cfg = BaseConfig(ENV="test", KB_OFFLINE_STRICT=True, MODEL_EMBEDDING_DIMENSIONS=1024)
+    app = create_ingest_app(cfg, vector_store=fake_vs, model_gateway=fake_embed)
 
     with TestClient(app) as client:
         # 1. 灌入 45 篇活跃文档指针 + 1 篇目标活跃文档 + 8 条高相关脏构建（已删/已换版/已废止）
@@ -323,48 +323,48 @@ def test_pr14_ac03_ok_visibility_gate_zero_build_uid_pushdown_and_one_shot_retry
                             revision=1,
                         ),
                     )
+                # 注入 8 条匹配度极高但无 PG 有效指针的脏构建切块，验证 O(K) 门控 + 1-shot exclude_build_uids 补召回
+                for idx in range(8):
+                    stale_doc_uid = f"0195c000-0000-7000-8000-{idx:012d}"
+                    stale_build_uid = f"0195d000-0000-7000-8000-{idx:012d}"
+                    stale_build_uids.append(stale_build_uid)
+                    await index_test_chunks(
+                        fake_vs,
+                        tenant_id=tenant_id,
+                        kb_id=kb_id,
+                        generation=1,
+                        chunks=[
+                            ChunkRecord(
+                                chunk_uid=f"stale-chunk-{idx}",
+                                tenant_id=tenant_id,
+                                kb_id=kb_id,
+                                doc_uid=stale_doc_uid,
+                                doc_version=1,
+                                build_uid=stale_build_uid,
+                                chunk_index=0,
+                                node_id=f"n-stale-{idx}",
+                                parent_node_id=None,
+                                doc_title=f"过期脏构建-{idx}",
+                                heading_path="过期脏构建",
+                                chunk_text=("PR14_OK_GATE_ACTIVE_TARGET PR14_OK_GATE_ACTIVE_TARGET 核心主保护配置整定原则 历史已删除脏构建"),
+                                raw_text="PR14_OK_GATE_ACTIVE_TARGET 历史已删除脏构建",
+                                page_start=1,
+                                std_code=None,
+                                doc_year=None,
+                                tag_facets=[],
+                                prov_boxes=[],
+                                token_count=20,
+                            ),
+                        ],
+                        dim=1024,
+                        db=db,
+                    )
                 await db.commit()
-
-            # 注入 8 条匹配度极高但无 PG 有效指针的脏构建切块，验证 O(K) 门控 + 1-shot must_not 排除补召回
-            for idx in range(8):
-                stale_doc_uid = f"0195c000-0000-7000-8000-{idx:012d}"
-                stale_build_uid = f"0195d000-0000-7000-8000-{idx:012d}"
-                stale_build_uids.append(stale_build_uid)
-                await index_test_chunks(
-                    fake_os,
-                    tenant_id=tenant_id,
-                    kb_id=kb_id,
-                    generation=1,
-                    chunks=[
-                        ChunkRecord(
-                            chunk_uid=f"stale-chunk-{idx}",
-                            tenant_id=tenant_id,
-                            kb_id=kb_id,
-                            doc_uid=stale_doc_uid,
-                            doc_version=1,
-                            build_uid=stale_build_uid,
-                            chunk_index=0,
-                            node_id=f"n-stale-{idx}",
-                            parent_node_id=None,
-                            doc_title=f"过期脏构建-{idx}",
-                            heading_path="过期脏构建",
-                            chunk_text=("PR14_OK_GATE_ACTIVE_TARGET PR14_OK_GATE_ACTIVE_TARGET 核心主保护配置整定原则 历史已删除脏构建"),
-                            raw_text="PR14_OK_GATE_ACTIVE_TARGET 历史已删除脏构建",
-                            page_start=1,
-                            std_code=None,
-                            doc_year=None,
-                            tag_facets=[],
-                            prov_boxes=[],
-                            token_count=20,
-                        ),
-                    ],
-                    dim=16,
-                )
             return stale_build_uids
 
         asyncio.run(_seed_scale_and_stale_builds())
 
-        fake_os.search_history.clear()
+        fake_vs.search_history.clear()
         ret_resp = client.post(
             "/v1/retrieve",
             headers=hdrs,
@@ -377,35 +377,29 @@ def test_pr14_ac03_ok_visibility_gate_zero_build_uid_pushdown_and_one_shot_retry
         assert all(not str(ev["chunk_uid"]).startswith("stale-chunk-") for ev in evidences)
         assert ret_resp.json()["data"]["_meta"]["excluded_stale_builds"] >= 1
 
-        # 断言 OpenSearch 首轮查询绝不包含任何正选 build_uid 白名单（零 allowed_build_uids 下推）
-        assert fake_os.search_history, "应记录到 OpenSearch 检索 DSL"
-        for entry in fake_os.search_history:
-            body = entry["body"]
-            dsl_text = json.dumps(body, ensure_ascii=False)
-            assert '"terms": {"build_uid"' not in dsl_text or '"must_not"' in dsl_text
-            # 确认正选 filter 仅含 tenant_id / kb_id / generation
-            first_filter_block = body.get("query", {}).get("bool", {}).get("filter", [])
-            for flt in first_filter_block:
-                assert "build_uid" not in json.dumps(flt), f"禁止在正选 filter 下推 build_uid: {flt}"
+        # 断言 Qdrant 首轮查询绝不包含任何 build_uid 白名单下推，仅在单轮补召回时传递排除列表
+        assert fake_vs.search_history, "应记录到 Qdrant 检索调用历史"
+        assert fake_vs.search_history[0]["exclude_build_uids"] == []
+        assert any(entry["exclude_build_uids"] for entry in fake_vs.search_history[1:])
 
 
 def test_pr14_ac04_embedding_purity_build_failure_online_degradation_and_dim_rejection(isolated_db: Path) -> None:
-    """PR14-AC04: Embedding 构建故障保留 v1 零伪向量；在线超时降级 BM25(degraded=True)；维度失配阻断健康就绪与 Release 激活。"""
+    """PR14-AC04: Embedding 构建故障保留 v1 零伪向量；在线超时降级稀疏词法(degraded=True)；维度失配阻断健康就绪与 Release 激活。"""
     del isolated_db
     tenant_id = "tenant-pr14-ac04"
     kb_id = "kb-pr14-ac04"
     hdrs = _headers(tenant_id, kb_id)
 
-    fake_os = InMemoryOpenSearchGateway()
-    fake_embed = _RecordingEmbeddingGateway(dimensions=16)
+    fake_vs = InMemoryHybridVectorStore()
+    fake_embed = _RecordingEmbeddingGateway(dimensions=1024)
     cfg = BaseConfig(
         ENV="test",
         KB_OFFLINE_STRICT=True,
         MODEL_GATEWAY_BASE_URL="http://embed-gw.internal",
         MODEL_EMBEDDING_NAME="qwen3-embedding-8b",
-        MODEL_EMBEDDING_DIMENSIONS=16,
+        MODEL_EMBEDDING_DIMENSIONS=1024,
     )
-    app = create_ingest_app(cfg, opensearch_gateway=fake_os, model_gateway=fake_embed)
+    app = create_ingest_app(cfg, vector_store=fake_vs, model_gateway=fake_embed)
 
     with TestClient(app) as client:
         # 1. 正常发布 v1
@@ -422,11 +416,10 @@ def test_pr14_ac04_embedding_purity_build_failure_online_degradation_and_dim_rej
         assert v1_resp.status_code == 200, v1_resp.text
         doc_uid = v1_resp.json()["data"]["doc_uid"]
         v1_build_uid = v1_resp.json()["data"]["build_uid"]
-        index_name = f"kb_chunks_{tenant_id}_{kb_id}"
-        docs_after_v1 = len(fake_os.list_index_docs(index_name))
-        assert docs_after_v1 >= 1
+        points_after_v1 = fake_vs.all_points()
+        assert len(points_after_v1) >= 1
 
-        # (a) 注入 P1_FASTTRACK Embedding 故障并提交 v2 换版 -> 构建失败，保留 v1 可读，绝不向 OpenSearch 写入伪向量
+        # (a) 注入 P1_FASTTRACK Embedding 故障并提交 v2 换版 -> 构建失败，保留 v1 可读，绝不向 Qdrant 写入伪向量
         fake_embed.fail_on_priority.add(QoSPriority.P1_FASTTRACK.value)
         v2_resp = client.post(
             "/v1/documents?wait_timeout_ms=1500",
@@ -440,18 +433,18 @@ def test_pr14_ac04_embedding_purity_build_failure_online_degradation_and_dim_rej
         )
         assert v2_resp.status_code in {202, 503}, v2_resp.text
 
-        # 确认 v1 指针未被破坏，且 OpenSearch 中零 v2 伪向量，同时失败任务精确记录 EMBEDDING_TIMEOUT（非 OPENSEARCH_UNAVAILABLE）
+        # 确认 v1 指针未被破坏，且 Qdrant 中零 v2 伪向量，同时失败任务精确记录 EMBEDDING_TIMEOUT
         detail = client.get(f"/v1/documents/{doc_uid}", headers=hdrs).json()["data"]
         assert detail["active_version"] == 1
         assert detail["active_build_uid"] == v1_build_uid
-        assert all("PR14_V2_SHOULD_NOT_POLLUTE" not in str(doc.get("chunk_text", "")) for doc in fake_os.list_index_docs(index_name))
+        assert all(pt["payload"]["build_uid"] == v1_build_uid for pt in fake_vs.all_points())
         v2_run_uid = v2_resp.json()["data"]["run_uid"]
         v2_run = client.get(f"/v1/runs/{v2_run_uid}", headers=hdrs).json()["data"]
         assert v2_run["run_status"] == "RETRY_WAIT"
         assert v2_run["error_code"] == "EMBEDDING_TIMEOUT"
         fake_embed.fail_on_priority.clear()
 
-        # (b) 注入 P0_ONLINE Embedding 超时 -> 在线检索降级至 BM25 并返回 degraded=True
+        # (b) 注入 P0_ONLINE Embedding 超时 -> 在线检索降级至稀疏词法并返回 degraded=True
         fake_embed.fail_on_priority.add(QoSPriority.P0_ONLINE.value)
         degraded_ret = client.post(
             "/v1/retrieve",
@@ -465,7 +458,7 @@ def test_pr14_ac04_embedding_purity_build_failure_online_degradation_and_dim_rej
         assert any("dense" in str(r).lower() or "embedding" in str(r).lower() for r in ret_data["_meta"].get("degradation_reasons", []))
         fake_embed.fail_on_priority.clear()
 
-        # (c) 注入 Embedding 维度失配（契约要求 16，网关返回 32）-> /v1/health/ready 拒绝就绪，Release 发布拒绝激活
+        # (c) 注入 Embedding 维度失配（契约要求 1024，网关返回 32）-> /v1/health/ready 拒绝就绪，Release 发布拒绝激活
         fake_embed.override_return_dim = 32
         ready_resp = client.get("/v1/health/ready")
         assert ready_resp.status_code == 503, ready_resp.text
@@ -480,7 +473,14 @@ def test_pr14_ac04_embedding_purity_build_failure_online_degradation_and_dim_rej
                 "release_code": "rel-dim-mismatch@1",
                 "definition": {
                     **DEFAULT_RELEASE_DEFINITION,
-                    "index_contract": {"embedding": {"model": "qwen3-embedding-8b", "dimensions": 16}},
+                    "index_contract": {
+                        **DEFAULT_RELEASE_DEFINITION["index_contract"],
+                        "embedding": {
+                            **DEFAULT_RELEASE_DEFINITION["index_contract"]["embedding"],
+                            "model": "qwen3-embedding-8b",
+                            "dimensions": 1024,
+                        },
+                    },
                 },
             },
         )
@@ -490,16 +490,16 @@ def test_pr14_ac04_embedding_purity_build_failure_online_degradation_and_dim_rej
 
 
 def test_pr14_ac05_dynamic_tag_update_outbox_docpack_immutability_and_lexicon(isolated_db: Path) -> None:
-    """PR14-AC05: 标签在线修改更新 manifest_json + UPDATE_TAGS Outbox 刷新 OpenSearch，原 DocPack 不可变，词库治理从 DocPack 读取。"""
+    """PR14-AC05: 标签在线修改更新 manifest_json + UPDATE_TAGS Outbox 刷新 Qdrant，原 DocPack 不可变，词库治理从 DocPack 读取。"""
     del isolated_db
     tenant_id = "tenant-pr14-ac05"
     kb_id = "kb-pr14-ac05"
     hdrs = _headers(tenant_id, kb_id)
 
-    fake_os = InMemoryOpenSearchGateway()
-    fake_embed = _RecordingEmbeddingGateway(dimensions=16)
-    cfg = BaseConfig(ENV="test", KB_OFFLINE_STRICT=True, MODEL_EMBEDDING_DIMENSIONS=16)
-    app = create_ingest_app(cfg, opensearch_gateway=fake_os, model_gateway=fake_embed)
+    fake_vs = InMemoryHybridVectorStore()
+    fake_embed = _RecordingEmbeddingGateway(dimensions=1024)
+    cfg = BaseConfig(ENV="test", KB_OFFLINE_STRICT=True, MODEL_EMBEDDING_DIMENSIONS=1024)
+    app = create_ingest_app(cfg, vector_store=fake_vs, model_gateway=fake_embed)
 
     with TestClient(app) as client:
         sub = client.post(
@@ -565,7 +565,7 @@ def test_pr14_ac05_dynamic_tag_update_outbox_docpack_immutability_and_lexicon(is
                         await dispatch_single_outbox_event(
                             db,
                             ev,
-                            opensearch_gateway=fake_os,
+                            vector_store=fake_vs,
                             storage_client=app.state.rustfs_client,
                             model_gateway=fake_embed,
                         )
@@ -604,15 +604,15 @@ def test_pr14_ac06_zero_double_title_prefix_and_query_instruction_injection(isol
     hdrs = _headers(tenant_id, kb_id)
 
     instruction = "Instruct: Given a technical standards query, retrieve relevant normative clauses.\nQuery: "
-    fake_os = InMemoryOpenSearchGateway()
-    fake_embed = _RecordingEmbeddingGateway(dimensions=16)
+    fake_vs = InMemoryHybridVectorStore()
+    fake_embed = _RecordingEmbeddingGateway(dimensions=1024)
     cfg = BaseConfig(
         ENV="test",
         KB_OFFLINE_STRICT=True,
-        MODEL_EMBEDDING_DIMENSIONS=16,
+        MODEL_EMBEDDING_DIMENSIONS=1024,
         MODEL_EMBEDDING_QUERY_INSTRUCTION=instruction,
     )
-    app = create_ingest_app(cfg, opensearch_gateway=fake_os, model_gateway=fake_embed)
+    app = create_ingest_app(cfg, vector_store=fake_vs, model_gateway=fake_embed)
 
     with TestClient(app) as client:
         unique_title = "UNIQUE_DOC_TITLE_PR14_PREFIX_CHECK"
@@ -685,17 +685,17 @@ def test_pr14_embedding_error_codes_and_stale_error_cleared_on_recovery(isolated
                 headers=headers,
             )
 
-    fake_os = InMemoryOpenSearchGateway()
-    fake_embed = _ConfigurableEmbeddingGateway(dimensions=16)
+    fake_vs = InMemoryHybridVectorStore()
+    fake_embed = _ConfigurableEmbeddingGateway(dimensions=1024)
     cfg = BaseConfig(
         ENV="test",
         KB_OFFLINE_STRICT=True,
         MODEL_GATEWAY_BASE_URL="http://embed-gw.internal",
         MODEL_EMBEDDING_NAME="bge-m3",
-        MODEL_EMBEDDING_DIMENSIONS=16,
+        MODEL_EMBEDDING_DIMENSIONS=1024,
     )
     app = create_app(cfg)
-    app.state.opensearch_gateway = fake_os
+    app.state.vector_store = fake_vs
     app.state.model_gateway = fake_embed
 
     with TestClient(app) as client:
@@ -722,7 +722,7 @@ def test_pr14_embedding_error_codes_and_stale_error_cleared_on_recovery(isolated
                 doc_uid=doc_uid_1,
                 run_uid=run_uid_1,
                 storage_client=app.state.rustfs_client,
-                opensearch_gateway=fake_os,
+                vector_store=fake_vs,
                 model_gateway=fake_embed,
                 settings=cfg,
             ),
@@ -749,7 +749,7 @@ def test_pr14_embedding_error_codes_and_stale_error_cleared_on_recovery(isolated
                 doc_uid=doc_uid_1,
                 run_uid=run_uid_1,
                 storage_client=app.state.rustfs_client,
-                opensearch_gateway=fake_os,
+                vector_store=fake_vs,
                 model_gateway=fake_embed,
                 settings=cfg,
             ),
@@ -780,7 +780,7 @@ def test_pr14_embedding_error_codes_and_stale_error_cleared_on_recovery(isolated
                 doc_uid=sub2.json()["data"]["doc_uid"],
                 run_uid=sub2.json()["data"]["run_uid"],
                 storage_client=app.state.rustfs_client,
-                opensearch_gateway=fake_os,
+                vector_store=fake_vs,
                 model_gateway=fake_embed,
                 settings=cfg,
             ),
@@ -809,7 +809,7 @@ def test_pr14_embedding_error_codes_and_stale_error_cleared_on_recovery(isolated
                 doc_uid=sub3.json()["data"]["doc_uid"],
                 run_uid=sub3.json()["data"]["run_uid"],
                 storage_client=app.state.rustfs_client,
-                opensearch_gateway=fake_os,
+                vector_store=fake_vs,
                 model_gateway=fake_embed,
                 settings=cfg,
             ),

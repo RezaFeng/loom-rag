@@ -166,16 +166,13 @@ class BaseConfig(BaseSettings):
     KB_CONSOLE_DIST_DIR: str = "web/dist"
     KB_STRICT_INTEGRATION: bool = False
 
-    OPENSEARCH_HOSTS: list[str] = ["http://127.0.0.1:9200"]
-    OPENSEARCH_USERNAME: str = ""
-    OPENSEARCH_PASSWORD: str = ""
-    OPENSEARCH_VERIFY_CERTS: bool = False
-    OPENSEARCH_TIMEOUT_SECONDS: float = 10.0
-    OPENSEARCH_ENABLED: bool = False
-    VECTOR_DEFAULT_PROVIDER: str = "opensearch"
+    VECTOR_DEFAULT_PROVIDER: str = "qdrant"
+    QDRANT_ENABLED: bool = False
     QDRANT_URL: str = ""
     QDRANT_API_KEY: str = ""
     QDRANT_TIMEOUT_SECONDS: int = 10
+    QDRANT_GRPC_PORT: int = 6334
+    QDRANT_PREFER_GRPC: bool = False
 
     RUSTFS_ENDPOINT_URL: str = "http://127.0.0.1:9000"
     RUSTFS_ACCESS_KEY: str = ""

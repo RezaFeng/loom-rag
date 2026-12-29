@@ -17,7 +17,7 @@ from app.components.builtin import ensure_builtin_operators_registered
 from app.core.config import BaseConfig, get_config
 from app.core.custom_exception import CustomException
 from app.core.enums import DocumentLifecycleStatus, ReleaseStatus
-from app.integrations.qdrant import freeze_vector_contract
+from app.integrations.vector_store import freeze_vector_contract
 from app.models.base import shanghai_now
 from app.models.document import KbActivePointer, KbDocument
 from app.models.release import KbBinding, KbRelease
@@ -1008,8 +1008,10 @@ async def activate_kb_release(
             custom_code=40411,
         )
 
+    target_contract = dict(target_release.index_contract_json or (target_release.definition_json or {}).get("index_contract") or {})
+    freeze_vector_contract(target_contract, settings=settings)
     await validate_embedding_dimension_contract(
-        dict(target_release.index_contract_json or (target_release.definition_json or {}).get("index_contract") or {}),
+        target_contract,
         model_gateway=model_gateway,
         settings=settings,
     )

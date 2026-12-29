@@ -8,7 +8,6 @@ import asyncio
 import base64
 import io
 import json
-import re
 import struct
 import zipfile
 from pathlib import Path
@@ -28,7 +27,6 @@ from app.core.enums import (
 from app.db import session as db_session
 from app.documents.window_runner import WindowBudgetConfig, plan_page_windows
 from app.integrations.model_gateway import ModelGatewayClient
-from app.integrations.opensearch import OpenSearchGateway
 from app.integrations.storage import RustFSClient
 from app.integrations.vision_spi import (
     PaddleOCRProvider,
@@ -36,13 +34,15 @@ from app.integrations.vision_spi import (
     VisionProviderError,
 )
 from app.models.document import KbIngestRun
-from app.pipelines.contracts import DocumentPage
+from app.pipelines.contracts import ChunkRecord, DocumentPage
 from app.services.ingestion.worker_runner import run_ingest_worker_job
 from app.tasks import ingest_tasks
 from app.utils.html_table import TableGrid
 from tests.fakes import (
+    InMemoryHybridVectorStore,
     decode_paddle_payload_page_count,
     deterministic_unit_vector,
+    index_test_chunks,
     paddle_block,
     paddle_layout_response,
 )
@@ -53,7 +53,7 @@ from tests.fixtures.office_builders import (
     build_ole2_compound,
     build_xlsb_bytes,
 )
-from tests.ingest_support import MemoryIndices, OpenSearchTestClient, create_ingest_app
+from tests.ingest_support import create_ingest_app
 
 _MINIMAL_PNG_HEADER = (
     b"\x89PNG\r\n\x1a\n"
@@ -247,215 +247,6 @@ class _SpyRustFSClient:
         await self._inner.close()
 
 
-class _FakeAsyncOpenSearchClient(OpenSearchTestClient):
-    """状态化内存 AsyncOpenSearch 模拟客户端，完整支持 bulk 与 OpenSearch 3.x search DSL。"""
-
-    def __init__(self) -> None:
-        self.indices = MemoryIndices()
-        self.bulk_calls = 0
-        self.search_calls = 0
-        self.recorded_queries: list[tuple[str, dict[str, Any]]] = []
-
-    async def ping(self) -> bool:
-        """模拟集群连通性探测。"""
-        return True
-
-    async def close(self) -> None:
-        """模拟异步客户端关闭。"""
-        return None
-
-    async def bulk(self, *, body: list[dict[str, Any]] | str, refresh: bool | str = False) -> dict[str, Any]:
-        """执行批量写入与删除，返回标准 OpenSearch bulk items 响应。"""
-        del refresh
-        self.bulk_calls += 1
-        items: list[dict[str, Any]] = []
-        if not isinstance(body, list):
-            return {"errors": False, "items": items}
-
-        idx = 0
-        while idx < len(body):
-            action_obj = body[idx]
-            idx += 1
-            if not isinstance(action_obj, dict) or not action_obj:
-                continue
-            action_name, meta = next(iter(action_obj.items()))
-            index_name = str(meta.get("_index") or "")
-            doc_id = str(meta.get("_id") or "")
-            bucket = self.indices.docs.setdefault(index_name, {})
-
-            if action_name == "index":
-                source_doc = body[idx] if idx < len(body) else {}
-                idx += 1
-                bucket[doc_id] = dict(source_doc)
-                items.append({"index": {"_index": index_name, "_id": doc_id, "status": 201}})
-            elif action_name == "delete":
-                existed = bucket.pop(doc_id, None) is not None
-                items.append({"delete": {"_index": index_name, "_id": doc_id, "status": 200 if existed else 404}})
-
-        return {"errors": False, "items": items}
-
-    @staticmethod
-    def _tokenize(text: str) -> set[str]:
-        """切分中英文检索词元用于内存相关性评分。"""
-        tokens: set[str] = set()
-        for match in re.finditer(r"[A-Za-z0-9_./-]+", text.lower()):
-            tokens.add(match.group(0))
-        for match in re.finditer(r"[\u4e00-\u9fff]+", text):
-            run = match.group(0)
-            tokens.update(run)
-            if len(run) >= 2:
-                tokens.update(run[i : i + 2] for i in range(len(run) - 1))
-        return tokens
-
-    @staticmethod
-    def _field_values(doc: dict[str, Any], field_name: str) -> list[str]:
-        """提取文档字段的字符串值列表。"""
-        base_field = field_name.split("^", 1)[0]
-        raw = doc.get(base_field)
-        if raw is None:
-            return []
-        if isinstance(raw, list):
-            return [str(v) for v in raw]
-        return [str(raw)]
-
-    def _score_clause(self, doc: dict[str, Any], clause: dict[str, Any]) -> float:
-        """按 OpenSearch DSL 子句计算单篇文档匹配得分（0 表示未命中）。"""
-        if "knn" in clause:
-            field_name, knn_spec = next(iter(clause["knn"].items()))
-            flt = knn_spec.get("filter")
-            if isinstance(flt, dict) and self._score_clause(doc, flt) <= 0.0:
-                return 0.0
-            q_vec = knn_spec.get("vector")
-            d_vec = doc.get(field_name)
-            boost = float(knn_spec.get("boost", 1.0))
-            if isinstance(q_vec, list) and isinstance(d_vec, list) and len(q_vec) == len(d_vec):
-                dot = sum(float(x) * float(y) for x, y in zip(q_vec, d_vec, strict=False))
-                na = sum(float(x) * float(x) for x in q_vec) ** 0.5
-                nb = sum(float(y) * float(y) for y in d_vec) ** 0.5
-                sim = dot / (na * nb) if na > 0 and nb > 0 else 0.0
-                return sim * boost if sim > 0.12 else 0.0
-            return 0.0
-
-        if "term" in clause:
-            field_name, expected = next(iter(clause["term"].items()))
-            if isinstance(expected, dict):
-                expected_val = str(expected.get("value"))
-                boost = float(expected.get("boost", 1.0))
-            else:
-                expected_val = str(expected)
-                boost = 1.0
-            values = self._field_values(doc, field_name)
-            return boost if any(v == expected_val for v in values) else 0.0
-
-        if "terms" in clause:
-            field_name, expected_list = next(iter(clause["terms"].items()))
-            expected_set = {str(item) for item in expected_list} if isinstance(expected_list, list) else {str(expected_list)}
-            values = self._field_values(doc, field_name)
-            return 1.0 if any(v in expected_set for v in values) else 0.0
-
-        if "wildcard" in clause:
-            field_name, pattern = next(iter(clause["wildcard"].items()))
-            regex = "^" + re.escape(str(pattern)).replace(r"\*", ".*") + "$"
-            values = self._field_values(doc, field_name)
-            return 1.0 if any(re.match(regex, v) for v in values) else 0.0
-
-        if "match_phrase" in clause:
-            field_name, phrase = next(iter(clause["match_phrase"].items()))
-            if isinstance(phrase, dict):
-                phrase_str = str(phrase.get("query") or "").lower()
-                boost = float(phrase.get("boost", 1.5))
-            else:
-                phrase_str = str(phrase).lower()
-                boost = 1.5
-            values = self._field_values(doc, field_name)
-            return boost if phrase_str and any(phrase_str in v.lower() for v in values) else 0.0
-
-        if "multi_match" in clause:
-            mm = clause["multi_match"]
-            query_str = str(mm.get("query") or "")
-            fields = list(mm.get("fields") or ["chunk_text"])
-            boost = float(mm.get("boost", 1.0))
-            q_tokens = self._tokenize(query_str)
-            if not q_tokens:
-                return 0.0
-            best = 0.0
-            for f_spec in fields:
-                f_parts = f_spec.split("^", 1)
-                f_boost = float(f_parts[1]) if len(f_parts) == 2 else 1.0
-                text_val = " ".join(self._field_values(doc, f_parts[0]))
-                if not text_val:
-                    continue
-                d_tokens = self._tokenize(text_val)
-                overlap = len(q_tokens & d_tokens)
-                if overlap > 0:
-                    ratio = overlap / len(q_tokens)
-                    best = max(best, ratio * f_boost * boost)
-            return best
-
-        if "bool" in clause:
-            sub = clause["bool"]
-            boost = float(sub.get("boost", 1.0))
-            for flt in sub.get("filter", []):
-                if self._score_clause(doc, flt) <= 0.0:
-                    return 0.0
-            for mn in sub.get("must_not", []):
-                if self._score_clause(doc, mn) > 0.0:
-                    return 0.0
-            total = 0.0
-            for must_c in sub.get("must", []):
-                sc = self._score_clause(doc, must_c)
-                if sc <= 0.0:
-                    return 0.0
-                total += sc
-            should_list = sub.get("should", [])
-            if should_list:
-                matched_should = 0
-                should_score = 0.0
-                for sh_c in should_list:
-                    sc = self._score_clause(doc, sh_c)
-                    if sc > 0.0:
-                        matched_should += 1
-                        should_score += sc
-                min_match = int(sub.get("minimum_should_match", 1 if not sub.get("must") else 0))
-                if matched_should < min_match:
-                    return 0.0
-                total += should_score
-            return (total if total > 0.0 else 1.0) * boost
-
-        return 0.0
-
-    async def search(self, *, index: str, body: dict[str, Any]) -> dict[str, Any]:
-        """执行 OpenSearch 3.x DSL 查询并返回按得分降序排列的 hits 结构。"""
-        self.search_calls += 1
-        self.recorded_queries.append((index, body))
-        size = int(body.get("size", 10))
-        query = body.get("query", {})
-        bucket = self.indices.docs.get(index, {})
-
-        scored_hits: list[tuple[float, str, dict[str, Any]]] = []
-        for doc_id, source in bucket.items():
-            score = self._score_clause(source, query)
-            if score > 0.0:
-                scored_hits.append((round(score, 6), doc_id, source))
-
-        scored_hits.sort(key=lambda item: (-item[0], item[1]))
-        top_hits = [
-            {
-                "_index": index,
-                "_id": doc_id,
-                "_score": score,
-                "_source": dict(source),
-            }
-            for score, doc_id, source in scored_hits[:size]
-        ]
-        return {
-            "hits": {
-                "total": {"value": len(scored_hits)},
-                "hits": top_hits,
-            },
-        }
-
-
 # ---------------------------------------------------------------------------
 # Finding #1 & #2: Live Vision E2E (Sync API + Async Worker + Qwen Degradation)
 # ---------------------------------------------------------------------------
@@ -608,7 +399,7 @@ def test_live_vision_e2e_png_scanned_pdf_docx_shell_and_async_worker(isolated_db
                 async_data["run_uid"],
                 storage_client=app.state.rustfs_client,
                 vision_registry=app.state.vision_registry,
-                opensearch_gateway=app.state.opensearch_gateway,
+                vector_store=app.state.vector_store,
                 model_gateway=app.state.model_gateway,
             ),
         )
@@ -826,18 +617,17 @@ def test_indexed_zip64_docpack_and_range_random_access_api(isolated_db: Path) ->
 
 
 # ---------------------------------------------------------------------------
-# Finding #4: Online Retrieval via OpenSearchGateway (+ Dify + AMENDS + PG Gate)
+# Finding #4: Online Retrieval via Qdrant HybridVectorStore (+ Dify + AMENDS + PG Gate)
 # ---------------------------------------------------------------------------
 
 
-def test_opensearch_online_retrieval_amends_pg_gate_and_dify(isolated_db: Path) -> None:
-    """验证清空本地 RAM 索引后，在线检索与 Dify 接口均真实走 OpenSearchGateway 读路径并执行 PG 门控与 AMENDS 置顶。"""
+def test_qdrant_online_retrieval_amends_pg_gate_and_dify(isolated_db: Path) -> None:
+    """验证在线检索与 Dify 接口均真实走 Qdrant HybridVectorStore 读路径并执行 PG 门控与 AMENDS 置顶。"""
     del isolated_db
-    app = create_ingest_app(BaseConfig(ENV="test", KB_OFFLINE_STRICT=True))
-    fake_os = _FakeAsyncOpenSearchClient()
+    fake_vs = InMemoryHybridVectorStore()
+    app = create_ingest_app(BaseConfig(ENV="test", KB_OFFLINE_STRICT=True), vector_store=fake_vs)
 
     with TestClient(app) as client:
-        app.state.opensearch_gateway = OpenSearchGateway(client=fake_os)
         hdrs = _headers("tenant-os-live", "kb-os-live", authorized_kb_ids="kb-os-live")
 
         # 1. 入库基础标准文档
@@ -868,7 +658,7 @@ def test_opensearch_online_retrieval_amends_pg_gate_and_dify(isolated_db: Path) 
         assert amend_resp.status_code == 200, amend_resp.text
         amend_doc_uid = amend_resp.json()["data"]["doc_uid"]
 
-        # 3. 入库并逻辑删除第三篇文档，同时在 fake_os 中人为注入其残留脏块以检验 PG 强一致可见性门控
+        # 3. 入库并逻辑删除第三篇文档，同时在 fake_vs 中人为注入其残留脏块以检验 PG 强一致可见性门控
         ghost_resp = client.post(
             "/v1/documents?wait_timeout_ms=10000",
             headers=hdrs,
@@ -884,33 +674,44 @@ def test_opensearch_online_retrieval_amends_pg_gate_and_dify(isolated_db: Path) 
         del_resp = client.delete(f"/v1/documents/{ghost_doc_uid}", headers=hdrs)
         assert del_resp.status_code == 200
 
-        # 模拟 OpenSearch 异步延迟尚未清除的脏文档块
-        index_name = "kb_chunks_tenant-os-live_kb-os-live"
-        fake_os.indices.docs.setdefault(index_name, {})["stale-ghost-chunk"] = {
-            "chunk_uid": "stale-ghost-chunk",
-            "tenant_id": "tenant-os-live",
-            "kb_id": "kb-os-live",
-            "doc_uid": ghost_doc_uid,
-            "doc_version": 1,
-            "generation": 1,
-            "build_uid": ghost_build_uid,
-            "chunk_index": 0,
-            "node_id": "n-ghost",
-            "parent_node_id": None,
-            "doc_title": "ISO/IEC 27001-2022 废弃草稿",
-            "heading_path": "ISO/IEC 27001-2022 废弃草稿 > 第4章",
-            "chunk_text": "ISO/IEC 27001 第4.2条 关键凭证轮换周期 废弃脏数据",
-            "raw_text": "ISO/IEC 27001 第4.2条 关键凭证轮换周期 废弃脏数据",
-            "dense_vec": deterministic_unit_vector("ISO/IEC 27001 第4.2条 关键凭证轮换周期 废弃脏数据"),
-            "page_start": 1,
-            "std_code": "ISO/IEC_27001",
-            "doc_year": 2022,
-            "tag_facets": [],
-            "prov_boxes": [{"page_no": 1, "bbox": [0, 0, 1000, 1000], "precision": BBoxPrecision.EXACT_ELEMENT.value}],
-            "token_count": 20,
-        }
+        # 模拟 Qdrant 异步延迟尚未清除的脏文档块
+        async def _inject_ghost() -> None:
+            async with db_session.AsyncSessionLocal() as db:
+                await index_test_chunks(
+                    fake_vs,
+                    tenant_id="tenant-os-live",
+                    kb_id="kb-os-live",
+                    generation=1,
+                    chunks=[
+                        ChunkRecord(
+                            chunk_uid="stale-ghost-chunk",
+                            tenant_id="tenant-os-live",
+                            kb_id="kb-os-live",
+                            doc_uid=ghost_doc_uid,
+                            doc_version=1,
+                            build_uid=ghost_build_uid,
+                            chunk_index=0,
+                            node_id="n-ghost",
+                            parent_node_id=None,
+                            doc_title="ISO/IEC 27001-2022 废弃草稿",
+                            heading_path="ISO/IEC 27001-2022 废弃草稿 > 第4章",
+                            chunk_text="ISO/IEC 27001 第4.2条 关键凭证轮换周期 废弃脏数据",
+                            raw_text="ISO/IEC 27001 第4.2条 关键凭证轮换周期 废弃脏数据",
+                            page_start=1,
+                            std_code="ISO/IEC_27001",
+                            doc_year=2022,
+                            tag_facets=[],
+                            prov_boxes=[{"page_no": 1, "bbox": [0, 0, 1000, 1000], "precision": BBoxPrecision.EXACT_ELEMENT.value}],
+                            token_count=20,
+                        ),
+                    ],
+                    db=db,
+                )
+                await db.commit()
 
-        assert fake_os.bulk_calls >= 2
+        asyncio.run(_inject_ghost())
+
+        assert len(fake_vs.upsert_history) >= 2
 
         # 4. 调用 POST /v1/retrieve
         ret_resp = client.post(
@@ -924,8 +725,8 @@ def test_opensearch_online_retrieval_amends_pg_gate_and_dify(isolated_db: Path) 
         )
         assert ret_resp.status_code == 200, ret_resp.text
         ret_data = ret_resp.json()["data"]
-        assert fake_os.search_calls >= 1
-        assert ret_data["_meta"]["retrieval_backend"] == "opensearch"
+        assert len(fake_vs.search_history) >= 1
+        assert ret_data["_meta"]["retrieval_backend"] == "qdrant"
 
         evidences = ret_data["evidences"]
         assert len(evidences) >= 2
@@ -944,7 +745,7 @@ def test_opensearch_online_retrieval_amends_pg_gate_and_dify(isolated_db: Path) 
         assert citations[0]["is_amendment"] is True
 
         # 5. 调用 POST /v1/dify/retrieval
-        calls_before_dify = fake_os.search_calls
+        calls_before_dify = len(fake_vs.search_history)
         dify_resp = client.post(
             "/v1/dify/retrieval",
             headers=hdrs,
@@ -958,7 +759,7 @@ def test_opensearch_online_retrieval_amends_pg_gate_and_dify(isolated_db: Path) 
             },
         )
         assert dify_resp.status_code == 200, dify_resp.text
-        assert fake_os.search_calls > calls_before_dify
+        assert len(fake_vs.search_history) > calls_before_dify
         records = dify_resp.json()["records"]
         assert len(records) >= 2
         assert all(rec["metadata"]["doc_uid"] != ghost_doc_uid for rec in records)
@@ -1309,7 +1110,7 @@ def test_windowed_pass_runner_70_pages_stitching_heading_and_pixel_shrink(isolat
                 run_uid=queued_data["run_uid"],
                 storage_client=app.state.rustfs_client,
                 vision_registry=app.state.vision_registry,
-                opensearch_gateway=app.state.opensearch_gateway,
+                vector_store=app.state.vector_store,
                 model_gateway=app.state.model_gateway,
                 window_budget=tight_budget,
                 settings=app.state.settings,
@@ -1433,7 +1234,7 @@ def test_celery_worker_default_vision_registry_uses_model_gateway_and_multipage_
                 png_queued["run_uid"],
                 storage_client=app.state.rustfs_client,
                 vision_registry=None,
-                opensearch_gateway=app.state.opensearch_gateway,
+                vector_store=app.state.vector_store,
                 settings=worker_cfg,
             ),
         )
@@ -1477,7 +1278,7 @@ def test_celery_worker_default_vision_registry_uses_model_gateway_and_multipage_
                 tiff_queued["run_uid"],
                 storage_client=app.state.rustfs_client,
                 vision_registry=None,
-                opensearch_gateway=app.state.opensearch_gateway,
+                vector_store=app.state.vector_store,
                 settings=worker_cfg,
             ),
         )

@@ -29,13 +29,11 @@ import type { DocumentRecord, KnowledgeBaseSummary, RetrievalHit, RetrievalRespo
 const PROFILE_OPTIONS = [
   { value: 'default', label: '方案：混合检索默认' },
   { value: 'fast', label: '方案：关键词快速匹配' },
-  { value: 'opensearch', label: '方案：混合索引增强' },
 ];
 
 const COMPARE_PLAN_OPTIONS = [
   { value: 'default', label: '混合检索策略（默认）' },
   { value: 'fast', label: '关键词快速检索' },
-  { value: 'opensearch', label: '混合索引增强检索' },
 ];
 
 export interface RetrievalPageProps {

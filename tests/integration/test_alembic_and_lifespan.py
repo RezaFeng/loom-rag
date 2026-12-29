@@ -29,16 +29,16 @@ def test_full_lifespan_startup_and_reverse_shutdown(isolated_db: Path, monkeypat
             """返回连通性成功。"""
             return True
 
-    class _FakeOpenSearch:
-        """模拟 OpenSearch 异步网关。"""
+    class _FakeVectorStore:
+        """模拟 Qdrant 混合向量存储异步客户端。"""
 
-        async def ping(self) -> bool:
+        async def ping(self) -> dict[str, str]:
             """返回连通性成功。"""
-            return True
+            return {"status": "ok", "provider": "qdrant"}
 
         async def close(self) -> None:
             """记录关闭顺序。"""
-            close_events.append("opensearch")
+            close_events.append("qdrant")
 
     class _FakeRustFS:
         """模拟 RustFS 异步客户端。"""
@@ -83,7 +83,7 @@ def test_full_lifespan_startup_and_reverse_shutdown(isolated_db: Path, monkeypat
     monkeypatch.setattr(lifespan, "create_redis_connection_pool", AsyncMock(return_value=_FakeRedis()))
     monkeypatch.setattr(lifespan, "close_redis_connection_pool", _fake_close_redis)
     monkeypatch.setattr(lifespan, "close_db", _fake_close_db)
-    monkeypatch.setattr(lifespan.OpenSearchGateway, "from_settings", classmethod(lambda cls, cfg: _FakeOpenSearch()))
+    monkeypatch.setattr(lifespan.QdrantHybridVectorStore, "from_settings", classmethod(lambda cls, cfg: _FakeVectorStore()))
     monkeypatch.setattr(lifespan.RustFSClient, "from_settings", classmethod(lambda cls, cfg, sync_runner=None: _FakeRustFS()))
     monkeypatch.setattr(lifespan.ModelGatewayClient, "from_settings", classmethod(lambda cls, cfg, qos_governor=None: _FakeModelGateway()))
 
@@ -91,7 +91,7 @@ def test_full_lifespan_startup_and_reverse_shutdown(isolated_db: Path, monkeypat
         BaseConfig(
             ENV="test",
             REDIS_ENABLED=True,
-            OPENSEARCH_ENABLED=True,
+            QDRANT_ENABLED=True,
             RUSTFS_ENABLED=True,
             MODEL_GATEWAY_BASE_URL="http://model-gateway.local",
             EXECUTOR_SYNC_MAX_WORKERS=4,
@@ -102,7 +102,7 @@ def test_full_lifespan_startup_and_reverse_shutdown(isolated_db: Path, monkeypat
         assert app.state.sync_executor is not None
         assert get_sync_executor() is app.state.sync_executor
         assert app.state.redis_client is not None
-        assert app.state.opensearch_gateway is not None
+        assert app.state.vector_store is not None
         assert app.state.rustfs_client is not None
         assert app.state.model_gateway is not None
         assert app.state.qos_governor is not None
@@ -113,7 +113,7 @@ def test_full_lifespan_startup_and_reverse_shutdown(isolated_db: Path, monkeypat
         assert components["executor"]["enabled"] is True
         assert components["database"]["enabled"] is True
         assert components["redis"]["enabled"] is True
-        assert components["opensearch"]["enabled"] is True
+        assert components["qdrant"]["enabled"] is True
         assert components["rustfs"]["enabled"] is True
         assert components["model_gateway"]["enabled"] is True
         assert components["qos_governor"]["detail"] == "redis"
@@ -122,7 +122,7 @@ def test_full_lifespan_startup_and_reverse_shutdown(isolated_db: Path, monkeypat
     assert close_events == [
         "model_gateway",
         "rustfs",
-        "opensearch",
+        "qdrant",
         "redis",
         "db",
     ]

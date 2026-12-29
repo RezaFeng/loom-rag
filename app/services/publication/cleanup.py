@@ -2,13 +2,12 @@
 # @Time    : 2026-12-26 22:05:00
 # @Author  : yangyuexiong
 # @File    : cleanup.py
-"""引用安全的退役/丢弃构建异步回收服务（严格保护生效指针、在途任务、共享原件与在用代际产物，PR07-AC07）。"""
+"""引用安全的退役/丢弃构建异步回收服务（对称清理 Qdrant 点集、PG kb_chunk_evidences 与未共享对象，PR23-AC05）。"""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import Any
 
 from loguru import logger
 from sqlalchemy import select
@@ -16,11 +15,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums import BuildStatus, IngestRunStatus
 from app.core.transitions import Clock, default_clock, normalize_clock_time
-from app.integrations.opensearch import OpenSearchGateway, build_chunk_index_name
 from app.integrations.storage import RustFSClient
+from app.integrations.vector_store import HybridVectorStore
 from app.models.document import KbActivePointer, KbDocBuild, KbDocVersion, KbIngestRun
 from app.models.taxonomy import KbTableMeta
-from app.services.publication.targets import build_vector_target
+from app.services.publication.mutations import delete_build_chunk_evidences_in_tx
+from app.services.publication.targets import try_build_vector_target
 
 DEFAULT_BUILD_RETENTION_SECONDS = 3600
 _CLEANABLE_BUILD_STATUSES: frozenset[str] = frozenset(
@@ -45,7 +45,8 @@ class BuildCleanupReport:
     retryable: bool = False
     retry_after_seconds: int | None = None
     skipped_reason: str | None = None
-    deleted_opensearch_chunks: int = 0
+    deleted_vector_points: int = 0
+    deleted_pg_evidences: int = 0
     deleted_storage_objects: tuple[str, ...] = ()
     preserved_raw_object_key: str | None = None
     preserved_shared_objects: tuple[str, ...] = ()
@@ -61,19 +62,12 @@ async def cleanup_build_artifacts(
     doc_uid: str,
     build_uid: str,
     storage: RustFSClient | None = None,
-    opensearch_gateway: OpenSearchGateway | None = None,
+    vector_store: HybridVectorStore | None = None,
     retention_seconds: int = DEFAULT_BUILD_RETENTION_SECONDS,
     clock: Clock = default_clock,
 ) -> BuildCleanupReport:
-    """按 PG 权威引用核查后回收单个已退役或已丢弃且过保留期的构建产物与索引块。
-
-    硬性安全不变量：
-    1. 任一代际 ``KbActivePointer`` 仍指向 ``build_uid`` 时严禁删除；
-    2. 非 ``RETIRED``/``DISCARDED`` 状态或仍被在途 ``KbIngestRun`` 引用时严禁删除；
-    3. 未过保留期（``retention_seconds``）的构建延后回收（``retryable=True``）；
-    4. 共享原件（``raw_object_key``）与被其他构建引用的对象绝不删除；
-    5. 对象存储删除失败时返回 ``cleaned=False, retryable=True``，等待重放安全重试。
-    """
+    """按 PG 权威引用核查后对称回收退役/废弃构建的 Qdrant 向量点、PG 证据行与对象产物。"""
+    del doc_uid
     now = normalize_clock_time(clock())
     clean_build_uid = build_uid.strip()
     if not clean_build_uid:
@@ -191,7 +185,6 @@ async def cleanup_build_artifacts(
             if key not in candidate_parquets:
                 candidate_parquets.append(key)
 
-        # 检查是否被其他构建共享（若共享则保留）
         if candidate_docpack:
             other_docpack_ref = (
                 await db.execute(
@@ -224,64 +217,67 @@ async def cleanup_build_artifacts(
             else:
                 parquet_keys.append(pq_key)
 
-        # 显式核查共享原件（raw_object_key 永不由构建清理删除）
         if raw_object_key:
             _ = (
                 await db.execute(
-                    select(KbDocVersion.id)
-                    .where(
-                        KbDocVersion.raw_object_key == raw_object_key,
-                    )
-                    .limit(1),
+                    select(KbDocVersion.id).where(KbDocVersion.raw_object_key == raw_object_key).limit(1),
                 )
             ).scalar_one_or_none()
 
-    qdrant = await build_vector_target(db, build) if build else None
-    build_generation = int(build.generation) if build is not None and build.generation is not None else None
+    target = await try_build_vector_target(db, build) if build is not None else None
 
-    # 释放只读事务后再执行 OpenSearch 与 RustFS 外部 I/O
+    # 释放只读事务后再执行 Qdrant 与 RustFS 外部 I/O
     if db.in_transaction():
         await db.rollback()
 
-    # 4. 清理 OpenSearch 中该退役/丢弃构建的陈旧切块（严格按 build_uid 与所属代际过滤）
-    deleted_os_chunks = 0
-    if opensearch_gateway is not None:
-        index_name = qdrant.index if qdrant else build_chunk_index_name(tenant_id, kb_id)
-        os_filters: list[dict[str, Any]] = [
-            {"term": {"tenant_id": tenant_id}},
-            {"term": {"kb_id": kb_id}},
-            {"term": {"build_uid": clean_build_uid}},
-        ]
-        if build_generation is not None:
-            os_filters.append({"term": {"generation": build_generation}})
+    # 4. 清理 Qdrant 中该退役/丢弃构建的陈旧向量点
+    deleted_vector_points = 0
+    if vector_store is not None and target is not None:
         try:
-            if qdrant:
-                await qdrant.delete_build(clean_build_uid)
-            del_resp = await opensearch_gateway.delete_by_query(
-                index=index_name,
-                body={
-                    "query": {
-                        "bool": {
-                            "filter": os_filters,
-                        },
-                    },
-                },
-                refresh=True,
-            )
-            deleted_os_chunks = int(del_resp.get("deleted", 0)) if isinstance(del_resp, dict) else 0
+            deleted_vector_points = await vector_store.delete_build(target, build_uid=clean_build_uid)
         except Exception as exc:  # noqa: BLE001
-            logger.warning(f"构建清理 OpenSearch 失败（可重试）: build_uid={clean_build_uid}, err={exc}")
+            logger.warning(f"构建清理 Qdrant 向量点失败（可重试）: build_uid={clean_build_uid}, err={exc}")
             return BuildCleanupReport(
                 build_uid=clean_build_uid,
                 cleaned=False,
                 retryable=True,
-                skipped_reason="opensearch_delete_failed",
+                skipped_reason="vector_store_delete_failed",
                 preserved_raw_object_key=raw_object_key,
                 preserved_shared_objects=tuple(preserved_shared),
                 last_error=str(exc),
             )
 
-    # 5. 清理 RustFS 中仅归属本构建的产物（DocPack 与 Parquet），严禁触碰共享原件
+    # 5. 短事务对称删除 PG kb_chunk_evidences 行（删除前二次校验无生效指针引用）
+    deleted_pg_evidences = 0
+    recheck_pointer = (
+        await db.execute(
+            select(KbActivePointer.id)
+            .where(
+                KbActivePointer.tenant_id == tenant_id,
+                KbActivePointer.kb_id == kb_id,
+                KbActivePointer.active_build_uid == clean_build_uid,
+            )
+            .limit(1),
+        )
+    ).scalar_one_or_none()
+    if recheck_pointer is None:
+        deleted_pg_evidences = await delete_build_chunk_evidences_in_tx(
+            db,
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            build_uid=clean_build_uid,
+        )
+        await db.commit()
+    else:
+        await db.rollback()
+        return BuildCleanupReport(
+            build_uid=clean_build_uid,
+            cleaned=False,
+            retryable=False,
+            skipped_reason="active_pointer_referenced",
+        )
+
+    # 6. 清理 RustFS 中仅归属本构建的产物（DocPack 与 Parquet），严禁触碰共享原件
     deleted_objects: list[str] = []
     failed_objects: list[str] = []
     last_error: str | None = None
@@ -306,7 +302,8 @@ async def cleanup_build_artifacts(
             cleaned=False,
             retryable=True,
             skipped_reason="storage_delete_failed",
-            deleted_opensearch_chunks=deleted_os_chunks,
+            deleted_vector_points=deleted_vector_points,
+            deleted_pg_evidences=deleted_pg_evidences,
             deleted_storage_objects=tuple(deleted_objects),
             preserved_raw_object_key=raw_object_key,
             preserved_shared_objects=tuple(preserved_shared),
@@ -318,7 +315,8 @@ async def cleanup_build_artifacts(
         build_uid=clean_build_uid,
         cleaned=True,
         retryable=False,
-        deleted_opensearch_chunks=deleted_os_chunks,
+        deleted_vector_points=deleted_vector_points,
+        deleted_pg_evidences=deleted_pg_evidences,
         deleted_storage_objects=tuple(deleted_objects),
         preserved_raw_object_key=raw_object_key,
         preserved_shared_objects=tuple(preserved_shared),

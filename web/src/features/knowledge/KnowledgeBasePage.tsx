@@ -762,11 +762,12 @@ export function KnowledgeBasePage({
         retrieve_profiles: {
           default: 'enterprise-hybrid@1',
           fast: 'lexical-fast@1',
-          opensearch: 'opensearch-hybrid@1',
         },
         index_contract: {
           schema: 'chunks/v1',
           analyzer: 'zh_v1',
+          vector_provider: 'qdrant',
+          allow_lexical_fallback: true,
           embedding: {
             model: 'sparse_local_v1',
             revision: 'r1',

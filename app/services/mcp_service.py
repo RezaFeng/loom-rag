@@ -33,8 +33,8 @@ from app.integrations.mcp_server import (
     handle_mcp_streamable_http_request,
 )
 from app.integrations.model_gateway import ModelGatewayClient
-from app.integrations.opensearch import OpenSearchGateway
 from app.integrations.storage import RustFSClient
+from app.integrations.vector_store import HybridVectorStore
 from app.models.base import shanghai_now
 from app.models.document import KbDocTree, KbDocument
 from app.models.lineage import KbDocReference
@@ -836,7 +836,7 @@ async def execute_mcp_search(
     allow_historical: bool,
     args: McpSearchArgs,
     storage_client: RustFSClient | None = None,
-    opensearch_gateway: OpenSearchGateway | None = None,
+    vector_store: HybridVectorStore | None = None,
     model_gateway: ModelGatewayClient | None = None,
     settings: BaseConfig | None = None,
 ) -> dict[str, Any]:
@@ -896,7 +896,7 @@ async def execute_mcp_search(
             tag_filters=merged_tag_filters,
             debug_trace=False,
             storage_client=storage_client,
-            opensearch_gateway=opensearch_gateway,
+            vector_store=vector_store,
             model_gateway=model_gateway,
             settings=settings,
         )
@@ -1848,7 +1848,7 @@ async def execute_mcp_tool_call(
     allow_historical: bool,
     principal_id: str | None = None,
     storage_client: RustFSClient | None = None,
-    opensearch_gateway: OpenSearchGateway | None = None,
+    vector_store: HybridVectorStore | None = None,
     model_gateway: ModelGatewayClient | None = None,
     settings: BaseConfig | None = None,
 ) -> dict[str, Any]:
@@ -1872,7 +1872,7 @@ async def execute_mcp_tool_call(
             allow_historical=allow_historical,
             args=parsed_search,
             storage_client=storage_client,
-            opensearch_gateway=opensearch_gateway,
+            vector_store=vector_store,
             model_gateway=model_gateway,
             settings=settings,
         )
@@ -1935,7 +1935,7 @@ async def handle_mcp_http_request(
     allow_historical: bool,
     principal_id: str | None = None,
     storage_client: RustFSClient | None = None,
-    opensearch_gateway: OpenSearchGateway | None = None,
+    vector_store: HybridVectorStore | None = None,
     model_gateway: ModelGatewayClient | None = None,
     settings: BaseConfig | None = None,
 ) -> McpHttpResponse:
@@ -1953,7 +1953,7 @@ async def handle_mcp_http_request(
                 allow_historical=allow_historical,
                 principal_id=principal_id,
                 storage_client=storage_client,
-                opensearch_gateway=opensearch_gateway,
+                vector_store=vector_store,
                 model_gateway=model_gateway,
                 settings=settings,
             )

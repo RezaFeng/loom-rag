@@ -38,7 +38,7 @@ describe('前后端契约映射与 MCP 协议回归测试', () => {
   });
 
   it('translateOpName 与 formatTraceDetail 将算子追踪字典转为自然中文且不出现 object Object', () => {
-    expect(translateOpName('recall.bm25@1.0.0', 'bm25')).toBe('关键词召回');
+    expect(translateOpName('recall.bm25@1.0.0', 'bm25')).toBe('稀疏关键词召回');
     expect(translateOpName('graph.hierarchy_ref_walk@1.0.0', 'expanded')).toBe('关联引用条款补全');
     expect(translateOpName('policy.amends_co_recall@1.0.0', 'amended')).toBe('最新修订补丁置顶');
     expect(translateOpName('rank.dpp@1.0.0', 'ranked')).toBe('结果去重与多样性重排');

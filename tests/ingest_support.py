@@ -17,7 +17,7 @@ from app.main import create_app
 from app.models.document import KbDocBuild, KbDocTree, KbDocument, KbIngestRun
 from app.services.document_service import submit_document
 from app.services.ingestion.worker_runner import run_ingest_worker_job
-from tests.fakes import DeterministicEmbeddingGateway, InMemoryOpenSearchGateway
+from tests.fakes import DeterministicEmbeddingGateway, InMemoryHybridVectorStore
 
 
 async def _consume_queued_runs_once(
@@ -89,13 +89,13 @@ class _TestWorkerObservationMiddleware:
         app: Any,
         *,
         root_app: FastAPI,
-        opensearch_gateway: Any | None = None,
+        vector_store: Any | None = None,
         model_gateway: Any | None = None,
         inject_fakes: bool = True,
     ) -> None:
         self.app = app
         self.root_app = root_app
-        self.opensearch_gateway = opensearch_gateway
+        self.vector_store = vector_store
         self.model_gateway = model_gateway
         self.inject_fakes = inject_fakes
         self._fakes_initialized = False
@@ -105,10 +105,10 @@ class _TestWorkerObservationMiddleware:
         if not self.inject_fakes:
             return
         self._fakes_initialized = True
-        if self.opensearch_gateway is not None:
-            self.root_app.state.opensearch_gateway = self.opensearch_gateway
-        elif getattr(self.root_app.state, "opensearch_gateway", None) is None:
-            self.root_app.state.opensearch_gateway = InMemoryOpenSearchGateway()
+        if self.vector_store is not None:
+            self.root_app.state.vector_store = self.vector_store
+        elif getattr(self.root_app.state, "vector_store", None) is None:
+            self.root_app.state.vector_store = InMemoryHybridVectorStore()
 
         if self.model_gateway is not None:
             self.root_app.state.model_gateway = self.model_gateway
@@ -147,7 +147,7 @@ class _TestWorkerObservationMiddleware:
                         seen_run_uids=seen_run_uids,
                         settings=self.root_app.state.settings,
                         storage_client=getattr(self.root_app.state, "rustfs_client", None),
-                        opensearch_gateway=getattr(self.root_app.state, "opensearch_gateway", None),
+                        vector_store=getattr(self.root_app.state, "vector_store", None),
                         model_gateway=getattr(self.root_app.state, "model_gateway", None),
                         vision_registry=getattr(self.root_app.state, "vision_registry", None),
                     )
@@ -165,7 +165,7 @@ class _TestWorkerObservationMiddleware:
 def create_ingest_app(
     settings: BaseConfig | None = None,
     *,
-    opensearch_gateway: Any | None = None,
+    vector_store: Any | None = None,
     model_gateway: Any | None = None,
     inject_fakes: bool = True,
 ) -> FastAPI:
@@ -174,7 +174,7 @@ def create_ingest_app(
     app.add_middleware(
         _TestWorkerObservationMiddleware,
         root_app=app,
-        opensearch_gateway=opensearch_gateway,
+        vector_store=vector_store,
         model_gateway=model_gateway,
         inject_fakes=inject_fakes,
     )
@@ -183,7 +183,7 @@ def create_ingest_app(
 
 async def submit_with_test_worker(db: AsyncSession, **submission: Any) -> dict[str, Any]:
     """为直接调用受理用例的测试装配消费者与显式测试替身依赖。"""
-    gateway = submission.pop("opensearch_gateway", None) or InMemoryOpenSearchGateway()
+    store = submission.pop("vector_store", None) or InMemoryHybridVectorStore()
     model_gateway = submission.pop("model_gateway", None) or DeterministicEmbeddingGateway()
     requested_wait = int(submission.pop("wait_timeout_ms", 8000))
 
@@ -205,7 +205,7 @@ async def submit_with_test_worker(db: AsyncSession, **submission: Any) -> dict[s
         worker_id="fixture-worker",
         settings=submission.get("settings"),
         storage_client=submission.get("storage_client"),
-        opensearch_gateway=gateway,
+        vector_store=store,
         model_gateway=model_gateway,
     )
 
@@ -258,64 +258,3 @@ async def submit_with_test_worker(db: AsyncSession, **submission: Any) -> dict[s
         "chunk_count": int(build.chunk_count or 0) if build is not None else 0,
         "warnings": list(tree.warnings_json or []) if tree is not None else list(receipt.get("warnings") or []),
     }
-
-
-class ExistingIndexGateway:
-    """显式模拟索引已存在的 OpenSearch 网关。"""
-
-    async def ensure_index(self, *, index: str, body: dict[str, Any]) -> bool:
-        """索引已存在，无需创建。"""
-        return False
-
-
-class MemoryIndices:
-    """分别存放索引定义和文档，按 OpenSearch 的 flat_settings 返回元数据。"""
-
-    def __init__(self) -> None:
-        """初始化独立索引与文档集合。"""
-        self.created_indices: dict[str, dict[str, Any]] = {}
-        self.docs: dict[str, dict[str, dict[str, Any]]] = {}
-
-    async def exists(self, *, index: str) -> bool:
-        """判断索引是否存在。"""
-        return index in self.created_indices
-
-    async def create(self, *, index: str, body: dict[str, Any]) -> None:
-        """保存创建时的设置和映射。"""
-        self.created_indices[index] = body
-        self.docs.setdefault(index, {})
-
-    async def get(self, *, index: str, params: dict[str, str]) -> dict[str, Any]:
-        """读取指定索引或全部切块索引。"""
-        assert params["flat_settings"] == "true"
-        return {
-            name: {
-                "settings": {f"index.{key}": str(value).lower() for key, value in body["settings"]["index"].items()},
-                "mappings": body["mappings"],
-            }
-            for name, body in self.created_indices.items()
-            if name == index or index == "kb_chunks_*"
-        }
-
-    async def refresh(self, *, index: str) -> dict[str, Any]:
-        """返回即时可见的刷新结果。"""
-        return {"_shards": {"total": 1, "successful": 1, "failed": 0}}
-
-
-class _Nodes:
-    async def info(self, *, metric: str) -> dict[str, Any]:
-        assert metric == "plugins"
-        return {
-            "_nodes": {"total": 1, "failed": 0},
-            "nodes": {"local": {"version": "3.10.1", "plugins": [{"name": "opensearch-knn", "version": "3.10.1.0"}]}},
-        }
-
-
-class OpenSearchTestClient:
-    """显式声明索引服务版本与插件。"""
-
-    nodes = _Nodes()
-
-    async def info(self) -> dict[str, Any]:
-        """返回目标发行版。"""
-        return {"version": {"distribution": "opensearch", "number": "3.10.1"}}

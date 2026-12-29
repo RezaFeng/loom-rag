@@ -32,7 +32,7 @@ from alembic.config import Config as AlembicConfig
 from botocore.config import Config as BotoConfig
 from botocore.exceptions import ClientError
 from kombu.transport.redis import Transport as KombuRedisTransport
-from opensearchpy import AsyncOpenSearch
+from qdrant_client import AsyncQdrantClient
 from redis import Redis
 from redis.asyncio import Redis as AsyncRedis
 
@@ -40,7 +40,7 @@ from app.core.config import BASE_DIR, BaseConfig, get_config
 from app.core.enums import DocumentIngestStatus, IngestRunStatus
 from app.core.lifespan import validate_startup_security, validate_strict_integration_config
 from app.db.session import build_async_engine, check_database_runtime
-from app.integrations.opensearch import OpenSearchGateway
+from app.integrations.qdrant import QdrantHybridVectorStore
 from app.integrations.storage import RustFSClient
 from app.retrieval.citations import index_citations_by_ref_id
 from app.tasks.celery_app import EXPECTED_TASK_QUEUES, celery_app, validate_celery_topology
@@ -71,13 +71,12 @@ PINNED_BASE_AND_INFRA_IMAGES: tuple[tuple[str, str], ...] = (
         "rustfs/rustfs@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c",
     ),
     (
-        "opensearch",
-        "public.ecr.aws/opensearchproject/opensearch:3.10.1@sha256:e4376b22e50c281676aba06a35eefcb28c6481d956ac751c71f2a4551eb4a108",
+        "qdrant",
+        "mirror.gcr.io/qdrant/qdrant:v1.21.0@sha256:2cbc4543e574deb7df55e41eea0acfe577765ed5c3eebd850e9b6000466aeb23",
     ),
 )
 
 KEY_RUNTIME_PACKAGES: tuple[str, ...] = (
-    "aiohttp",
     "alembic",
     "asyncpg",
     "boto3",
@@ -85,7 +84,7 @@ KEY_RUNTIME_PACKAGES: tuple[str, ...] = (
     "fastapi",
     "httpx",
     "kombu",
-    "opensearch-py",
+    "pypinyin",
     "qdrant-client",
     "pydantic",
     "redis",
@@ -171,7 +170,7 @@ def verify_installed_packages_match_uv_lock(
     metadata_path: Path | None = None,
     version_lookup: Callable[[str], str] | None = None,
 ) -> dict[str, Any]:
-    """校验当前已安装运行时依赖版本与 uv.lock、Kombu/Redis 传输及 AsyncOpenSearch 完全一致。
+    """校验当前已安装运行时依赖版本与 uv.lock、Kombu/Redis 传输及 AsyncQdrantClient 完全一致。
 
     Args:
         uv_lock_path: ``uv.lock`` 锁文件路径。
@@ -229,9 +228,9 @@ def verify_installed_packages_match_uv_lock(
 
     transport = KombuRedisTransport(celery_app.connection())
     driver_version = str(transport.driver_version())
-    async_opensearch_ready = AsyncOpenSearch is not None
-    if not async_opensearch_ready:
-        mismatches.append("opensearchpy.AsyncOpenSearch 不可用")
+    async_qdrant_ready = AsyncQdrantClient is not None
+    if not async_qdrant_ready:
+        mismatches.append("qdrant_client.AsyncQdrantClient 不可用")
 
     if mismatches:
         raise RuntimeError("运行时依赖与 uv.lock 不一致: " + "; ".join(mismatches))
@@ -243,7 +242,7 @@ def verify_installed_packages_match_uv_lock(
         "checked_count": len(checked),
         "checked_packages": checked,
         "kombu_redis_driver": driver_version,
-        "async_opensearch": async_opensearch_ready,
+        "async_qdrant": async_qdrant_ready,
         "metadata_verified": metadata_verified,
     }
 
@@ -300,7 +299,7 @@ def _ensure_s3_buckets(rustfs: RustFSClient, buckets: tuple[str, ...]) -> list[s
 
 
 async def _bootstrap_infra_async(cfg: BaseConfig) -> dict[str, Any]:
-    """异步校验 Redis、RustFS 桶初始化与 OpenSearch 连通性。"""
+    """异步校验 Redis、RustFS 桶初始化与 Qdrant 连通性。"""
     engine = build_async_engine(cfg.database_url)
     try:
         async with engine.connect() as conn:
@@ -308,15 +307,16 @@ async def _bootstrap_infra_async(cfg: BaseConfig) -> dict[str, Any]:
     finally:
         await engine.dispose()
 
-    opensearch_ok = False
-    if cfg.OPENSEARCH_ENABLED:
-        gateway = OpenSearchGateway.from_settings(cfg)
+    qdrant_ok = False
+    if cfg.QDRANT_ENABLED or cfg.QDRANT_URL.strip():
+        store = QdrantHybridVectorStore.from_settings(cfg)
         try:
-            opensearch_ok = await gateway.ping()
+            await store.ping()
+            qdrant_ok = True
         finally:
-            await gateway.close()
-        if not opensearch_ok:
-            raise RuntimeError(f"OpenSearch 版本、插件或索引就绪检查失败: hosts={cfg.OPENSEARCH_HOSTS}")
+            await store.close()
+        if not qdrant_ok:
+            raise RuntimeError(f"Qdrant 就绪检查失败: url={cfg.QDRANT_URL}")
 
     buckets = (
         cfg.RUSTFS_BUCKET_RAW,
@@ -357,7 +357,7 @@ async def _bootstrap_infra_async(cfg: BaseConfig) -> dict[str, Any]:
     return {
         "rustfs_ok": rustfs_ok,
         "buckets": ensured_buckets,
-        "opensearch_ok": opensearch_ok,
+        "qdrant_ok": qdrant_ok,
         "redis_ok": redis_ok,
     }
 
@@ -411,7 +411,7 @@ def cmd_preflight(_args: argparse.Namespace) -> int:
                 "strict_integration": cfg.KB_STRICT_INTEGRATION,
                 "redis_enabled": cfg.REDIS_ENABLED,
                 "rustfs_enabled": cfg.RUSTFS_ENABLED,
-                "opensearch_enabled": cfg.OPENSEARCH_ENABLED,
+                "qdrant_enabled": cfg.QDRANT_ENABLED,
             },
             stream=sys.stderr,
         )
@@ -426,7 +426,7 @@ def cmd_preflight(_args: argparse.Namespace) -> int:
             "offline_strict": cfg.KB_OFFLINE_STRICT,
             "redis_enabled": cfg.REDIS_ENABLED,
             "rustfs_enabled": cfg.RUSTFS_ENABLED,
-            "opensearch_enabled": cfg.OPENSEARCH_ENABLED,
+            "qdrant_enabled": cfg.QDRANT_ENABLED,
             "model_gateway_configured": bool(cfg.MODEL_GATEWAY_BASE_URL),
             "vision_providers": list(cfg.KB_VISION_PROVIDERS),
             "uv_lock_sha256": lock_report["uv_lock_sha256"],
@@ -438,7 +438,7 @@ def cmd_preflight(_args: argparse.Namespace) -> int:
 
 
 def cmd_bootstrap(_args: argparse.Namespace) -> int:
-    """执行配置预检、Alembic 数据库迁移、RustFS 桶初始化与 OpenSearch/Redis 连通校验。"""
+    """执行配置预检、Alembic 数据库迁移、RustFS 桶初始化与 Qdrant/Redis 连通校验。"""
     cfg = _reload_config()
     validate_startup_security(cfg)
     validate_strict_integration_config(cfg)
@@ -496,7 +496,7 @@ def _verify_retrieve_phrase(
     top_k: int = 8,
     timeout_seconds: float = 20.0,
 ) -> dict[str, Any]:
-    """轮询调用 /v1/retrieve，严格校验 OpenSearch 真实后端、可见性延迟及命中证据的溯源引用标识。"""
+    """轮询调用 /v1/retrieve，严格校验 Qdrant 单引擎真实后端、可见性延迟及命中证据的溯源引用标识。"""
     started = time.monotonic()
     deadline = started + timeout_seconds
     attempts = 0
@@ -518,8 +518,8 @@ def _verify_retrieve_phrase(
         data = body.get("data", {}) if isinstance(body, dict) else {}
         meta = data.get("_meta", {}) if isinstance(data, dict) else {}
         last_backend = str(meta.get("retrieval_backend", ""))
-        if last_backend != "opensearch":
-            raise RuntimeError(f"检索后端不是真实 OpenSearch: expected='opensearch', actual={last_backend!r}")
+        if last_backend != "qdrant":
+            raise RuntimeError(f"检索后端不是真实 Qdrant: expected='qdrant', actual={last_backend!r}")
 
         evidences = data.get("evidences", []) if isinstance(data, dict) else []
         last_hit_count = len(evidences)
@@ -561,7 +561,7 @@ def _verify_retrieve_phrase(
 
 
 def cmd_seed_samples(args: argparse.Namespace) -> int:
-    """向运行中 API 上传 PR01 固定 Markdown v1 与原生中文 PDF 样本，等待入库并验证真实 OpenSearch 检索命中。"""
+    """向运行中 API 上传 PR01 固定 Markdown v1 与原生中文 PDF 样本，等待入库并验证真实 Qdrant 单引擎检索命中。"""
     api_base = str(args.api_base).rstrip("/")
     timeout_seconds = float(args.timeout)
     trace_id = str(args.trace_id or f"pr02-seed-{uuid.uuid4().hex[:12]}")
@@ -927,8 +927,6 @@ def cmd_offline_bundle(args: argparse.Namespace) -> int:
     output_dir = Path(str(args.output_dir)).resolve()
     app_image = str(args.app_image or os.getenv("RAGPRO_APP_IMAGE", "loom-rag:pr20-local"))
     pinned_images = _collect_pinned_image_list(app_image)
-    if args.with_qdrant:
-        pinned_images.append({"role": "qdrant", "image": "mirror.gcr.io/qdrant/qdrant@sha256:53d8c371bc3ae99e4353897ee594bfcfab7f72c4925f74471ebb34d9f6103a3e"})
     archive_name = "ragpro-pr20-images.tar"
     manifest_name = "images.manifest.json"
     checksum_name = "SHA256SUMS"
@@ -1214,10 +1212,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_preflight = subparsers.add_parser("preflight", help="校验启动安全、严格真实集成配置及锁文件一致性")
     p_preflight.set_defaults(func=cmd_preflight)
 
-    p_bootstrap = subparsers.add_parser("bootstrap", help="执行迁移、RustFS 建桶与 OpenSearch/Redis 连通校验")
+    p_bootstrap = subparsers.add_parser("bootstrap", help="执行迁移、RustFS 建桶与 Qdrant/Redis 连通校验")
     p_bootstrap.set_defaults(func=cmd_bootstrap)
 
-    p_seed = subparsers.add_parser("seed-samples", help="上传 PR01 基线样本并验证真实 OpenSearch 检索命中")
+    p_seed = subparsers.add_parser("seed-samples", help="上传 PR01 基线样本并验证真实 Qdrant 单引擎检索命中")
     p_seed.add_argument("--api-base", default="http://127.0.0.1:28080", help="API 服务地址")
     p_seed.add_argument("--trace-id", default="", help="可选链路追踪 ID")
     p_seed.add_argument("--timeout", type=float, default=60.0, help="等待异步入库完成超时秒数")
@@ -1238,7 +1236,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_bundle.add_argument("--mode", choices=["inspect", "export", "load"], required=True, help="操作模式")
     p_bundle.add_argument("--output-dir", default="./offline-bundle", help="离线包目录")
     p_bundle.add_argument("--app-image", default="", help="应用镜像引用（默认取 RAGPRO_APP_IMAGE 或 loom-rag:pr20-local）")
-    p_bundle.add_argument("--with-qdrant", action="store_true", help="包含分离部署的 Qdrant 镜像")
     p_bundle.set_defaults(func=cmd_offline_bundle)
 
     p_browser = subparsers.add_parser("verify-console-browser", help="验证离线控制台零外链静态资源与无头 Chromium 渲染")

@@ -51,7 +51,7 @@ from app.pipelines.compiler import compile_pipeline
 from app.pipelines.contracts import SourceRef
 from app.services.ingestion.transitions import claim_run
 from app.tasks import ingest_tasks
-from tests.fakes import FakeMineruClient, paddle_block, paddle_layout_response
+from tests.fakes import FakeMineruClient, InMemoryHybridVectorStore, paddle_block, paddle_layout_response
 from tests.fixtures.office_builders import (
     build_docx_bytes,
     build_docx_shell_scan_bytes,
@@ -62,7 +62,7 @@ from tests.fixtures.office_builders import (
     make_solid_png,
 )
 from tests.fixtures.pdf_builders import build_pdf_with_invisible_layer
-from tests.ingest_support import ExistingIndexGateway, create_ingest_app
+from tests.ingest_support import create_ingest_app
 
 
 def _headers(
@@ -219,7 +219,7 @@ def test_finding_1_and_2_async_ingest_rustfs_and_zip64_docpack(
                 doc_uid,
                 run_uid,
                 storage_client=app.state.rustfs_client,
-                opensearch_gateway=app.state.opensearch_gateway,
+                vector_store=app.state.vector_store,
                 model_gateway=app.state.model_gateway,
             ),
         )
@@ -286,60 +286,14 @@ def test_finding_3_outbox_bulk_failure_retry_and_db_index_hydration(
     isolated_db: Path,
     isolated_rustfs_local_dir: Path,
 ) -> None:
-    """验证 Finding #3（OpenSearch 429/503 不确认 -> 重试成功确认 + 内存清空后从 kb_doc_chunks 自动水合检索）。"""
+    """验证 Finding #3（Qdrant 429/503 写入失败不确认 -> 重试成功确认 + DocPack 切块持久化检索）。"""
     del isolated_db
     app = create_ingest_app(BaseConfig(ENV="test", RUSTFS_LOCAL_DIR=str(isolated_rustfs_local_dir)))
     hdrs = _headers(tenant_id="tenant-outbox", kb_id="kb-outbox")
 
-    class _FlakyOpenSearchGateway(ExistingIndexGateway):
-        """先返回 429/503 批量错误，后续返回全部成功的模拟 OpenSearch 网关。"""
-
-        def __init__(self) -> None:
-            self.calls: int = 0
-
-        async def bulk_write(self, actions: list[dict[str, Any]]) -> dict[str, Any]:
-            self.calls += 1
-            doc_ids = [item["index"]["_id"] for item in actions if "index" in item]
-            if self.calls == 1:
-                first_id = doc_ids[0] if doc_ids else "chunk-0"
-                second_id = doc_ids[1] if len(doc_ids) > 1 else "chunk-1"
-                return {
-                    "errors": True,
-                    "items": [
-                        {
-                            "index": {
-                                "_id": first_id,
-                                "status": 429,
-                                "error": {
-                                    "type": "es_rejected_execution_exception",
-                                    "reason": "bulk queue full",
-                                },
-                            },
-                        },
-                        {
-                            "index": {
-                                "_id": second_id,
-                                "status": 503,
-                                "error": {
-                                    "type": "unavailable_shards_exception",
-                                    "reason": "primary shard unavailable",
-                                },
-                            },
-                        },
-                    ],
-                }
-            return {
-                "errors": False,
-                "items": [
-                    {
-                        "index": {
-                            "_id": doc_id,
-                            "status": 201,
-                        },
-                    }
-                    for doc_id in doc_ids
-                ],
-            }
+    flaky_store = InMemoryHybridVectorStore()
+    flaky_store.fail_upsert_times = 1
+    flaky_store.fail_upsert_error = RuntimeError("429/503 simulated qdrant transient failure")
 
     with TestClient(app) as client:
         submit_resp = client.post(
@@ -438,12 +392,11 @@ def test_finding_3_outbox_bulk_failure_retry_and_db_index_hydration(
                 await session.commit()
 
         event_id = asyncio.run(_reset_outbox_for_dispatch())
-        flaky_gateway = _FlakyOpenSearchGateway()
 
         # 首次派发命中 429/503：必须调用 fail_outbox_attempt 且严禁 ack done_mask
         first_dispatch = asyncio.run(
             ingest_tasks.dispatch_outbox_batch_async(
-                opensearch_gateway=flaky_gateway,  # type: ignore[arg-type]
+                vector_store=flaky_store,
                 storage_client=app.state.rustfs_client,
                 model_gateway=app.state.model_gateway,
             ),
@@ -463,7 +416,7 @@ def test_finding_3_outbox_bulk_failure_retry_and_db_index_hydration(
         asyncio.run(_release_outbox_backoff(event_id))
         second_dispatch = asyncio.run(
             ingest_tasks.dispatch_outbox_batch_async(
-                opensearch_gateway=flaky_gateway,  # type: ignore[arg-type]
+                vector_store=flaky_store,
                 storage_client=app.state.rustfs_client,
                 model_gateway=app.state.model_gateway,
             ),

@@ -2,7 +2,7 @@
 # @Time    : 2026-12-27 01:55:00
 # @Author  : yangyuexiong
 # @File    : test_pr10_formats_and_tables.py
-"""PR10 真实 PG + RustFS + OpenSearch 复杂文档格式、视觉降级、跨页表与双轨 Parquet/DuckDB 集成验收（PR10-AC01..AC09）。"""
+"""PR10 真实 PG + RustFS + Qdrant 复杂文档格式、视觉降级、跨页表与双轨 Parquet/DuckDB 集成验收（PR10-AC01..AC09）。"""
 
 from __future__ import annotations
 
@@ -31,8 +31,9 @@ from app.core.config import BaseConfig
 from app.core.custom_exception import CustomException
 from app.core.enums import AuthMode, IngestOutcome, IngestRunStatus
 from app.documents.table_store import MAX_QUERY_FILTERS, PARQUET_MAGIC
-from app.integrations.opensearch import OpenSearchGateway, build_chunk_index_name
+from app.integrations.qdrant import QdrantHybridVectorStore
 from app.integrations.storage import RustFSClient
+from app.integrations.vector_store import VectorCollectionTarget
 from app.integrations.vision_spi import (
     PaddleOCRProvider,
     QwenVlmFallbackProvider,
@@ -49,7 +50,7 @@ from tests.fakes.vision_fake import decode_paddle_payload_page_count, paddle_blo
 
 pytestmark = pytest.mark.skipif(
     os.getenv("KB_RUN_REAL_INTEGRATION") != "1",
-    reason="仅在显式开启 KB_RUN_REAL_INTEGRATION=1 的真实 PG + RustFS + OpenSearch 集成环境运行",
+    reason="仅在显式开启 KB_RUN_REAL_INTEGRATION=1 的真实 PG + RustFS + Qdrant 集成环境运行",
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -63,7 +64,7 @@ RUSTFS_ENDPOINT = os.getenv("RUSTFS_ENDPOINT_URL") or "http://127.0.0.1:29000"
 RUSTFS_ACCESS_KEY = os.getenv("RUSTFS_ACCESS_KEY") or "ragpro_access_key"
 RUSTFS_SECRET_KEY = os.getenv("RUSTFS_SECRET_KEY") or "ragpro_secret_key_change_me"
 RUSTFS_REGION = os.getenv("RUSTFS_REGION") or "cn-north-1"
-OPENSEARCH_HOST = os.getenv("PR10_OPENSEARCH_HOST") or "http://127.0.0.1:29200"
+QDRANT_URL = os.getenv("PR10_QDRANT_URL") or os.getenv("QDRANT_URL") or "http://127.0.0.1:26333"
 
 
 def _pg_env(db_name: str) -> dict[str, str]:
@@ -127,9 +128,8 @@ def _make_settings(*, vision_providers: list[str] | None = None, max_vision_page
         RUSTFS_ACCESS_KEY=RUSTFS_ACCESS_KEY,
         RUSTFS_SECRET_KEY=RUSTFS_SECRET_KEY,
         RUSTFS_REGION=RUSTFS_REGION,
-        OPENSEARCH_ENABLED=True,
-        OPENSEARCH_HOSTS=[OPENSEARCH_HOST],
-        OPENSEARCH_VERIFY_CERTS=False,
+        QDRANT_ENABLED=True,
+        QDRANT_URL=QDRANT_URL,
         REDIS_ENABLED=False,
         KB_VISION_PROVIDERS=list(vision_providers or []),
         MODEL_VISION_MAX_PAGES_PER_DOC=max_vision_pages,
@@ -267,7 +267,7 @@ def _make_dual_track_markdown(version_tag: str) -> bytes:
 
 
 def test_pr10_real_infrastructure_formats_vision_and_dual_track_tables() -> None:
-    """PR10-AC01..AC09 真实 PG + RustFS + OpenSearch 端到端闭环验收。"""
+    """PR10-AC01..AC09 真实 PG + RustFS + Qdrant 端到端闭环验收。"""
 
     async def _run() -> None:
         await _recreate_pg_database(PG_TEST_DB)
@@ -286,7 +286,7 @@ def test_pr10_real_infrastructure_formats_vision_and_dual_track_tables() -> None
         session_factory = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
         settings = _make_settings(vision_providers=["paddleocr", "mineru", "qwen_vlm"])
         storage = RustFSClient.from_settings(settings)
-        os_gw = OpenSearchGateway.from_settings(settings)
+        vector_store = QdrantHybridVectorStore.from_settings(settings)
 
         tenant_id = "tenant-pr10"
         kb_id = "kb-pr10-main"
@@ -330,7 +330,7 @@ def test_pr10_real_infrastructure_formats_vision_and_dual_track_tables() -> None
                     doc_uid=doc_uid,
                     run_uid=run_v1,
                     storage_client=storage,
-                    opensearch_gateway=os_gw,
+                    vector_store=vector_store,
                     settings=settings,
                 )
                 assert res_v1["status"] == "completed"
@@ -434,7 +434,7 @@ def test_pr10_real_infrastructure_formats_vision_and_dual_track_tables() -> None
                     doc_uid=doc_uid,
                     run_uid=run_v2,
                     storage_client=storage,
-                    opensearch_gateway=os_gw,
+                    vector_store=vector_store,
                     settings=settings,
                 )
                 assert res_v2["status"] == "completed"
@@ -487,7 +487,7 @@ def test_pr10_real_infrastructure_formats_vision_and_dual_track_tables() -> None
                     doc_uid=m_doc_uid,
                     run_uid=m_run1,
                     storage_client=storage,
-                    opensearch_gateway=os_gw,
+                    vector_store=vector_store,
                     vision_registry=ok_vision,
                     settings=settings,
                 )
@@ -515,7 +515,7 @@ def test_pr10_real_infrastructure_formats_vision_and_dual_track_tables() -> None
                     doc_uid=m_doc_uid,
                     run_uid=m_run2,
                     storage_client=storage,
-                    opensearch_gateway=os_gw,
+                    vector_store=vector_store,
                     vision_registry=ok_vision,
                     settings=zero_budget_settings,
                 )
@@ -554,7 +554,7 @@ def test_pr10_real_infrastructure_formats_vision_and_dual_track_tables() -> None
                     doc_uid=m_doc_uid,
                     run_uid=m_run3,
                     storage_client=storage,
-                    opensearch_gateway=os_gw,
+                    vector_store=vector_store,
                     vision_registry=ok_vision,
                     settings=zero_budget_settings,
                 )
@@ -620,7 +620,7 @@ def test_pr10_real_infrastructure_formats_vision_and_dual_track_tables() -> None
                         doc_uid=f_doc_uid,
                         run_uid=f_run_uid,
                         storage_client=storage,
-                        opensearch_gateway=os_gw,
+                        vector_store=vector_store,
                         vision_registry=vis_reg,
                         settings=settings,
                     )
@@ -700,10 +700,20 @@ def test_pr10_real_infrastructure_formats_vision_and_dual_track_tables() -> None
                 assert r_scan.json().get("code") == 42201
 
         finally:
+            target = VectorCollectionTarget(
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                generation=1,
+                dimensions=1024,
+                model="sparse_local_v1",
+                allow_lexical_fallback=True,
+            )
             with contextlib.suppress(Exception):
-                await os_gw.delete_index(index=build_chunk_index_name(tenant_id, kb_id))
+                client = vector_store._get_client()
+                if await client.collection_exists(target.collection):
+                    await client.delete_collection(collection_name=target.collection)
             await storage.close()
-            await os_gw.close()
+            await vector_store.close()
             await engine.dispose()
             with contextlib.suppress(Exception):
                 await _drop_pg_database(PG_TEST_DB)

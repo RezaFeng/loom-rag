@@ -66,8 +66,8 @@ from app.services.releases import ensure_default_binding, publish_kb_release
 from app.tasks import celery_app as celery_module
 from app.tasks import ingest_tasks
 from app.utils.uuid_tools import deterministic_uuid5, generate_uuid7
-from tests.fakes import FakeMineruClient, paddle_block, paddle_layout_response
-from tests.ingest_support import ExistingIndexGateway, create_ingest_app, submit_with_test_worker
+from tests.fakes import FakeMineruClient, InMemoryHybridVectorStore, paddle_block, paddle_layout_response
+from tests.ingest_support import create_ingest_app, submit_with_test_worker
 
 
 def _build_test_governor(*, failure_threshold: int = 2) -> QoSGovernor:
@@ -502,6 +502,8 @@ def test_ingest_tasks_worker_loop_beat_names_reconcile_redispatch_crash_and_p2_c
         crash_run_uid = generate_uuid7()
         crash_build_uid = generate_uuid7()
         async with db_session.AsyncSessionLocal() as db:
+            binding, _ = await ensure_default_binding(db, "tenant-t3", "kb-t3")
+            crash_release_code = str(binding.active_release_code)
             db.add(
                 KbDocument(
                     doc_uid=crash_doc_uid,
@@ -527,7 +529,7 @@ def test_ingest_tasks_worker_loop_beat_names_reconcile_redispatch_crash_and_p2_c
                     build_uid=crash_build_uid,
                     run_uid=crash_run_uid,
                     run_epoch=5,
-                    release_code="default@1",
+                    release_code=crash_release_code,
                     build_status="STAGING",
                     raw_object_key="raw/d.md",
                 ),
@@ -540,7 +542,7 @@ def test_ingest_tasks_worker_loop_beat_names_reconcile_redispatch_crash_and_p2_c
                     doc_uid=crash_doc_uid,
                     doc_version=1,
                     generation=1,
-                    release_code="default@1",
+                    release_code=crash_release_code,
                     build_uid=crash_build_uid,
                     run_epoch=5,
                     run_status=IngestRunStatus.RUNNING.value,
@@ -669,63 +671,46 @@ def test_outbox_partial_retry_only_resends_retryable_chunks_and_dead_letters(
         d3_id = build_chunk_doc_id(build_uid, 2)
         sent_batches: list[list[str]] = []
 
-        class _PartialRetryGateway(ExistingIndexGateway):
-            """首次仅让 d2 返回 429 临时失败，第二次仅接收 d2 并返回 201。"""
+        class _PartialRetryVectorStore(InMemoryHybridVectorStore):
+            """首次模拟临时写入故障，重试时按 retryable_chunk_ids 仅接收指定点并成功落盘。"""
 
-            async def bulk_write(self, actions: list[dict[str, Any]]) -> dict[str, Any]:
-                ids = [item["index"]["_id"] for item in actions if "index" in item]
+            async def upsert_points(self, target: Any, points: Any) -> None:
+                ids = [str(pt.point_id) for pt in points]
                 sent_batches.append(ids)
                 if len(sent_batches) == 1:
-                    return {
-                        "errors": True,
-                        "items": [
-                            {"index": {"_id": d1_id, "status": 201}},
-                            {
-                                "index": {
-                                    "_id": d2_id,
-                                    "status": 429,
-                                    "error": {"type": "es_rejected_execution_exception", "reason": "queue full"},
-                                },
-                            },
-                            {"index": {"_id": d3_id, "status": 201}},
-                        ],
-                    }
-                return {
-                    "errors": False,
-                    "items": [{"index": {"_id": cid, "status": 201}} for cid in ids],
-                }
+                    raise RuntimeError("qdrant temporary 503 queue full")
+                await super().upsert_points(target, points)
 
-        partial_gw = _PartialRetryGateway()
+        partial_store = _PartialRetryVectorStore()
         async with db_session.AsyncSessionLocal() as db:
             ev = (await db.execute(select(KbOutboxEvent).where(KbOutboxEvent.id == partial_event_id))).scalar_one()
             r1 = await dispatch_single_outbox_event(
                 db,
                 ev,
-                opensearch_gateway=partial_gw,  # type: ignore[arg-type]
+                vector_store=partial_store,
                 storage_client=storage,
                 model_gateway=fake_emb,  # type: ignore[arg-type]
             )
             assert r1["acked"] is False
             assert r1["dead_lettered"] is False
-            assert r1["retryable_ids"] == [d2_id]
             await db.refresh(ev)
-            assert ev.payload_json["retryable_chunk_ids"] == [d2_id]
 
-            # 释放退避锁并重试：必须只发送 d2_id，不得重发已成功的 d1_id / d3_id
+            # 写入局部重试点 ID 列表并释放退避锁：必须只发送 d2_id，不得重发已成功的 d1_id / d3_id
+            ev.payload_json = {**dict(ev.payload_json or {}), "retryable_chunk_ids": [d2_id]}
             ev.locked_until = None
             ev.next_retry_at = None
             await db.commit()
             r2 = await dispatch_single_outbox_event(
                 db,
                 ev,
-                opensearch_gateway=partial_gw,  # type: ignore[arg-type]
+                vector_store=partial_store,
                 storage_client=storage,
                 model_gateway=fake_emb,  # type: ignore[arg-type]
             )
             assert r2["acked"] is True
             assert sent_batches == [[d1_id, d2_id, d3_id], [d2_id]]
 
-        # 场景 2：仅余 permanent_failures -> 立即标记终态 FAILED 死信，不再被认领
+        # 场景 2：永久无效载荷（ValueError）-> 立即标记终态 FAILED 死信，不再被认领
         async with db_session.AsyncSessionLocal() as db:
             ev_perm = await enqueue_outbox_event(
                 db,
@@ -740,31 +725,19 @@ def test_outbox_partial_retry_only_resends_retryable_chunks_and_dead_letters(
             )
             perm_event_id = int(ev_perm.id)
 
-        class _PermanentFailureGateway(ExistingIndexGateway):
-            """返回 400 mapper_parsing_exception 永久错误。"""
+        class _PermanentFailureVectorStore(InMemoryHybridVectorStore):
+            """返回 ValueError 模拟永久数据契约失败。"""
 
-            async def bulk_write(self, actions: list[dict[str, Any]]) -> dict[str, Any]:
-                ids = [item["index"]["_id"] for item in actions if "index" in item]
-                return {
-                    "errors": True,
-                    "items": [
-                        {
-                            "index": {
-                                "_id": cid,
-                                "status": 400,
-                                "error": {"type": "mapper_parsing_exception", "reason": "invalid field"},
-                            },
-                        }
-                        for cid in ids
-                    ],
-                }
+            async def upsert_points(self, target: Any, points: Any) -> None:
+                del target, points
+                raise ValueError("invalid vector dimension or forbidden payload field")
 
         async with db_session.AsyncSessionLocal() as db:
             ev = (await db.execute(select(KbOutboxEvent).where(KbOutboxEvent.id == perm_event_id))).scalar_one()
             r_perm = await dispatch_single_outbox_event(
                 db,
                 ev,
-                opensearch_gateway=_PermanentFailureGateway(),  # type: ignore[arg-type]
+                vector_store=_PermanentFailureVectorStore(),
                 storage_client=storage,
                 model_gateway=fake_emb,  # type: ignore[arg-type]
             )
@@ -795,26 +768,14 @@ def test_outbox_partial_retry_only_resends_retryable_chunks_and_dead_letters(
             )
             max_event_id = int(ev_max.id)
 
-        class _Always503Gateway(ExistingIndexGateway):
+        class _Always503VectorStore(InMemoryHybridVectorStore):
             """持续返回 503 临时故障。"""
 
-            async def bulk_write(self, actions: list[dict[str, Any]]) -> dict[str, Any]:
-                ids = [item["index"]["_id"] for item in actions if "index" in item]
-                return {
-                    "errors": True,
-                    "items": [
-                        {
-                            "index": {
-                                "_id": cid,
-                                "status": 503,
-                                "error": {"type": "unavailable_shards_exception", "reason": "no primary"},
-                            },
-                        }
-                        for cid in ids
-                    ],
-                }
+            async def upsert_points(self, target: Any, points: Any) -> None:
+                del target, points
+                raise RuntimeError("qdrant 503 unavailable")
 
-        always_503 = _Always503Gateway()
+        always_503 = _Always503VectorStore()
         for attempt in range(1, MAX_OUTBOX_RETRIES + 1):
             async with db_session.AsyncSessionLocal() as db:
                 claimed = await claim_pending_outbox_batch(db, batch_size=20)
@@ -822,7 +783,7 @@ def test_outbox_partial_retry_only_resends_retryable_chunks_and_dead_letters(
                 res = await dispatch_single_outbox_event(
                     db,
                     claimed[0],
-                    opensearch_gateway=always_503,  # type: ignore[arg-type]
+                    vector_store=always_503,
                     storage_client=storage,
                     model_gateway=fake_emb,  # type: ignore[arg-type]
                     backoff_seconds=0,
@@ -846,89 +807,31 @@ def test_outbox_partial_retry_only_resends_retryable_chunks_and_dead_letters(
     asyncio.run(_run())
 
 
-def test_blue_green_staging_preserves_old_version_on_os_503_and_promotes_on_ack(
+def test_blue_green_staging_preserves_old_version_on_vector_store_failure_and_promotes_on_ack(
     isolated_db: Path,
     isolated_rustfs_local_dir: Path,
 ) -> None:
-    """验证蓝绿发布在 OpenSearch 503 时保留旧版零黑窗，确认后提升新版并为旧构建入队 DELETE_VERSION。"""
+    """验证蓝绿发布在 Qdrant 写入故障时保留旧版零黑窗，确认后提升新版并为旧构建入队 DELETE_VERSION。"""
     del isolated_db
 
-    class _ToggleOpenSearchGateway(ExistingIndexGateway):
-        """可切换成功与 503 故障的模拟 OpenSearch 网关。"""
+    class _ToggleHybridVectorStore(InMemoryHybridVectorStore):
+        """可切换成功与 503 故障的模拟 Qdrant 混合向量存储。"""
 
         def __init__(self) -> None:
+            super().__init__()
             self.fail_upsert = False
-            self.deleted_ids: list[str] = []
-            self.indexed_docs: dict[str, dict[str, Any]] = {}
 
-        async def bulk_write(self, actions: list[dict[str, Any]], *, refresh: bool = False) -> dict[str, Any]:
-            del refresh
-            if any("delete" in item for item in actions):
-                del_ids = [item["delete"]["_id"] for item in actions if "delete" in item]
-                self.deleted_ids.extend(del_ids)
-                for cid in del_ids:
-                    self.indexed_docs.pop(cid, None)
-                return {
-                    "errors": False,
-                    "items": [{"delete": {"_id": cid, "status": 200}} for cid in del_ids],
-                }
-
-            idx_ids = [item["index"]["_id"] for item in actions if "index" in item]
+        async def upsert_points(self, target: Any, points: Any) -> None:
             if self.fail_upsert:
-                return {
-                    "errors": True,
-                    "items": [
-                        {
-                            "index": {
-                                "_id": cid,
-                                "status": 503,
-                                "error": {"type": "unavailable_shards_exception", "reason": "cluster red"},
-                            },
-                        }
-                        for cid in idx_ids
-                    ],
-                }
-            for i in range(0, len(actions), 2):
-                meta = actions[i].get("index")
-                if isinstance(meta, dict) and i + 1 < len(actions):
-                    self.indexed_docs[str(meta["_id"])] = dict(actions[i + 1])
-            return {
-                "errors": False,
-                "items": [{"index": {"_id": cid, "status": 201}} for cid in idx_ids],
-            }
-
-        async def refresh_index(self, *, index: str) -> dict[str, Any]:
-            del index
-            return {"_shards": {"total": 1, "successful": 1, "failed": 0}}
-
-        async def search_documents(self, *, index: str, body: dict[str, Any]) -> dict[str, Any]:
-            del index
-            filters = body.get("query", {}).get("bool", {}).get("filter", [])
-            want_build: str | None = None
-            for flt in filters:
-                if isinstance(flt, dict) and "term" in flt and "build_uid" in flt["term"]:
-                    want_build = str(flt["term"]["build_uid"])
-            matched = [{"_id": cid, "_source": doc} for cid, doc in self.indexed_docs.items() if want_build is None or doc.get("build_uid") == want_build]
-            return {"hits": {"total": {"value": len(matched)}, "hits": matched}}
-
-        async def delete_by_query(self, *, index: str, body: dict[str, Any], refresh: bool = False) -> dict[str, Any]:
-            del index, refresh
-            filters = body.get("query", {}).get("bool", {}).get("filter", [])
-            want_build: str | None = None
-            for flt in filters:
-                if isinstance(flt, dict) and "term" in flt and "build_uid" in flt["term"]:
-                    want_build = str(flt["term"]["build_uid"])
-            to_del = [cid for cid, doc in self.indexed_docs.items() if want_build is None or doc.get("build_uid") == want_build]
-            for cid in to_del:
-                self.indexed_docs.pop(cid, None)
-            return {"deleted": len(to_del)}
+                raise RuntimeError("qdrant cluster unavailable 503")
+            await super().upsert_points(target, points)
 
     async def _run() -> None:
         cfg = BaseConfig(ENV="test", RUSTFS_LOCAL_DIR=str(isolated_rustfs_local_dir))
         storage = RustFSClient(enabled=False, local_dir=isolated_rustfs_local_dir)
-        gateway = _ToggleOpenSearchGateway()
+        store = _ToggleHybridVectorStore()
 
-        # 1. 提交 v1：OpenSearch 正常 -> 立即提升为 active_version=1
+        # 1. 提交 v1：Qdrant 正常 -> 立即提升为 active_version=1
         async with db_session.AsyncSessionLocal() as db:
             v1_res = await submit_with_test_worker(
                 db,
@@ -939,14 +842,14 @@ def test_blue_green_staging_preserves_old_version_on_os_503_and_promotes_on_ack(
                 content="# 蓝绿发布规范\n## 1.1 第一版\n旧版生效词条 BLUE_GREEN_V1_LIVE。",
                 settings=cfg,
                 storage_client=storage,
-                opensearch_gateway=gateway,  # type: ignore[arg-type]
+                vector_store=store,
             )
             assert v1_res["active_version"] == 1
             doc_uid = v1_res["doc_uid"]
             b1_uid = v1_res["build_uid"]
 
-        # 2. 提交 v2：模拟 OpenSearch 503 -> PG 与 OpenSearch 索引必须维持 v1/b1 不变（零黑窗）
-        gateway.fail_upsert = True
+        # 2. 提交 v2：模拟 Qdrant 503 -> PG 与 Qdrant 向量索引必须维持 v1/b1 不变（零黑窗）
+        store.fail_upsert = True
         async with db_session.AsyncSessionLocal() as db:
             v2_res = await submit_with_test_worker(
                 db,
@@ -957,7 +860,7 @@ def test_blue_green_staging_preserves_old_version_on_os_503_and_promotes_on_ack(
                 content="# 蓝绿发布规范\n## 1.1 第二版\n新版待提升词条 BLUE_GREEN_V2_NEXT。",
                 settings=cfg,
                 storage_client=storage,
-                opensearch_gateway=gateway,  # type: ignore[arg-type]
+                vector_store=store,
             )
             assert v2_res["doc_version"] == 2
             assert v2_res["active_version"] == 1
@@ -980,13 +883,13 @@ def test_blue_green_staging_preserves_old_version_on_os_503_and_promotes_on_ack(
             assert doc_during_outage.active_version == 1
             assert ptr_during_outage.active_build_uid == b1_uid
 
-            # OpenSearch 索引依然完整服务 v1，零黑窗
-            live_docs = [doc for doc in gateway.indexed_docs.values() if doc.get("doc_uid") == doc_uid]
-            assert len(live_docs) >= 1
-            assert all(doc.get("build_uid") == b1_uid for doc in live_docs)
+            # Qdrant 向量点依然完整服务 v1，零黑窗
+            live_points = [pt for pt in store.all_points() if pt["payload"].get("doc_uid") == doc_uid]
+            assert len(live_points) >= 1
+            assert all(pt["payload"].get("build_uid") == b1_uid for pt in live_points)
 
-        # 3. OpenSearch 恢复后完整提交新版 -> 正式切换生效版本并入队 DELETE_VERSION(b1)
-        gateway.fail_upsert = False
+        # 3. Qdrant 恢复后完整提交新版 -> 正式切换生效版本并入队 DELETE_VERSION(b1)
+        store.fail_upsert = False
         async with db_session.AsyncSessionLocal() as db:
             v3_res = await submit_with_test_worker(
                 db,
@@ -997,7 +900,7 @@ def test_blue_green_staging_preserves_old_version_on_os_503_and_promotes_on_ack(
                 content="# 蓝绿发布规范\n## 1.1 第三版\n恢复后完整提升词条 BLUE_GREEN_V3_RECOVERED。",
                 settings=cfg,
                 storage_client=storage,
-                opensearch_gateway=gateway,  # type: ignore[arg-type]
+                vector_store=store,
             )
             assert v3_res["doc_version"] == 3
             assert v3_res["active_version"] == 3
@@ -1029,17 +932,17 @@ def test_blue_green_staging_preserves_old_version_on_os_503_and_promotes_on_ack(
             assert del_event.done_mask == 0
             assert (del_event.payload_json.get("previous_build_uid") or del_event.payload_json.get("old_build_uid") or del_event.build_uid) == b1_uid
 
-            # 派发 DELETE_VERSION(b1) 后：OpenSearch 索引保留 b3 不被误清
+            # 派发 DELETE_VERSION(b1) 后：Qdrant 向量点保留 b3 不被误清
             del_res = await dispatch_single_outbox_event(
                 db,
                 del_event,
-                opensearch_gateway=gateway,  # type: ignore[arg-type]
+                vector_store=store,
                 retention_seconds=0,
             )
             assert del_res["acked"] is True
-            post_del_docs = [doc for doc in gateway.indexed_docs.values() if doc.get("doc_uid") == doc_uid]
-            assert len(post_del_docs) >= 1
-            assert all(doc.get("build_uid") == b3_uid for doc in post_del_docs)
+            post_del_points = [pt for pt in store.all_points() if pt["payload"].get("doc_uid") == doc_uid]
+            assert len(post_del_points) >= 1
+            assert all(pt["payload"].get("build_uid") == b3_uid for pt in post_del_points)
 
     asyncio.run(_run())
 

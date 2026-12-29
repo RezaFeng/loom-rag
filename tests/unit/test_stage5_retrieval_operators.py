@@ -2,9 +2,10 @@
 # @Time    : 2026-12-24 23:20:00
 # @Author  : yangyuexiong
 # @File    : test_stage5_retrieval_operators.py
-"""PR #5 单元测试：16 个检索算子注册元数据、编译器静态校验、YAML 摘要一致及逐算子隔离执行。"""
+"""PR #5 单元测试：15 个检索算子注册元数据、编译器静态校验、YAML 摘要一致及逐算子隔离执行。"""
 
 import asyncio
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -19,7 +20,6 @@ from app.core.config import BaseConfig
 from app.core.custom_exception import CustomException
 from app.core.enums import BBoxPrecision, DocumentLifecycleStatus
 from app.integrations.model_gateway import ModelGatewayClient
-from app.integrations.opensearch import OpenSearchGateway
 from app.main import create_app
 from app.pipelines.compiler import compile_pipeline
 from app.pipelines.contracts import (
@@ -33,7 +33,6 @@ from app.pipelines.executor import execute_pipeline
 from app.pipelines.templates import (
     DEFAULT_HYBRID_RETRIEVE_PIPELINE,
     DEFAULT_LEXICAL_RETRIEVE_PIPELINE,
-    DEFAULT_OPENSEARCH_RETRIEVE_PIPELINE,
     DEFAULT_RELEASE_DEFINITION,
     RETRIEVE_PIPELINE_TEMPLATES,
 )
@@ -42,7 +41,9 @@ from app.profiles.policies import (
     POLICY_CURRENT_VERSION,
     POLICY_SOURCE_REQUIRED,
 )
-from tests.fakes import InMemoryOpenSearchGateway
+from app.retrieval.hybrid_recall import score_anchor_candidates
+from app.services.publication.indexer import build_chunk_doc_id
+from tests.fakes import InMemoryHybridVectorStore
 from tests.fakes.docpack_helper import index_test_chunks
 from tests.fakes.embedding_fake import deterministic_unit_vector
 
@@ -53,7 +54,6 @@ _EXPECTED_RETRIEVAL_OP_IDS: tuple[str, ...] = (
     "query.route@1.0.0",
     "recall.bm25@1.0.0",
     "recall.dense@1.0.0",
-    "recall.opensearch@1.0.0",
     "recall.anchor@1.0.0",
     "gate.pg_visibility@1.0.0",
     "fusion.rrf@1.0.0",
@@ -169,43 +169,14 @@ def _make_snapshot(
     )
 
 
-class _StubOpenSearchClient:
-    """支持预设命中结果与模拟故障注入的轻量级异步 OpenSearch 客户端。"""
+def _build_hydrate_cb(chunks: Sequence[ChunkRecord]) -> Any:
+    """构造内存点 ID -> ChunkRecord 的测试证据回读回调。"""
+    by_point_id = {build_chunk_doc_id(c.build_uid, c.chunk_index): c for c in chunks}
 
-    def __init__(
-        self,
-        *,
-        sources: list[dict[str, Any]] | None = None,
-        fail_with: Exception | None = None,
-    ) -> None:
-        self.sources = list(sources or [])
-        self.fail_with = fail_with
-        self.recorded_bodies: list[dict[str, Any]] = []
+    async def _hydrate(point_ids: Sequence[str]) -> dict[str, ChunkRecord]:
+        return {pid: by_point_id[pid] for pid in point_ids if pid in by_point_id}
 
-    async def ping(self) -> bool:
-        """模拟集群连通性探测。"""
-        return True
-
-    async def close(self) -> None:
-        """模拟连接关闭。"""
-        return None
-
-    async def search(self, *, index: str, body: dict[str, Any]) -> dict[str, Any]:
-        """记录 DSL 请求体并返回模拟命中或抛出预设异常。"""
-        del index
-        self.recorded_bodies.append(body)
-        if self.fail_with is not None:
-            raise self.fail_with
-        hits = [
-            {
-                "_index": "kb_chunks_t-unit_kb-unit",
-                "_id": src["chunk_uid"],
-                "_score": float(src.get("_mock_score", 2.0 - idx * 0.1)),
-                "_source": src,
-            }
-            for idx, src in enumerate(self.sources)
-        ]
-        return {"hits": {"total": {"value": len(hits)}, "hits": hits}}
+    return _hydrate
 
 
 # ---------------------------------------------------------------------------
@@ -213,10 +184,10 @@ class _StubOpenSearchClient:
 # ---------------------------------------------------------------------------
 
 
-def test_admin_operators_endpoint_exposes_all_16_retrieval_operators(isolated_db: Path) -> None:
-    """验证 GET /v1/admin/operators?kind=retrieve 完整返回 16 个检索算子及契约、预算与失败语义。"""
+def test_admin_operators_endpoint_exposes_all_15_retrieval_operators(isolated_db: Path) -> None:
+    """验证 GET /v1/admin/operators?kind=retrieve 完整返回 15 个检索算子及契约、预算与失败语义。"""
     del isolated_db
-    assert len(RETRIEVAL_OPERATOR_SPECS) == 16
+    assert len(RETRIEVAL_OPERATOR_SPECS) == 15
     assert {spec.op_id for spec in RETRIEVAL_OPERATOR_SPECS} == set(_EXPECTED_RETRIEVAL_OP_IDS)
 
     app = create_app(BaseConfig(ENV="test"))
@@ -225,7 +196,7 @@ def test_admin_operators_endpoint_exposes_all_16_retrieval_operators(isolated_db
         assert resp.status_code == 200
         payload = resp.json()["data"]
 
-    assert len(payload) >= 16
+    assert len(payload) >= 15
     by_id = {item["op_id"]: item for item in payload}
     assert set(_EXPECTED_RETRIEVAL_OP_IDS).issubset(set(by_id.keys()))
 
@@ -249,14 +220,13 @@ def test_admin_operators_endpoint_exposes_all_16_retrieval_operators(isolated_db
 
 
 def test_compiler_validation_40031_40032_and_yaml_digest_parity() -> None:
-    """验证编译器精确拦截参数越界/未知参数（40031）与超时超预算（40032），并校验三套 YAML 摘要一致。"""
+    """验证编译器精确拦截参数越界/未知参数（40031）与超时超预算（40032），并校验两套 YAML 摘要一致。"""
     registry = ensure_builtin_operators_registered()
 
     # 1. YAML 与 Python 模板编译摘要严格一致
     template_pairs = (
         ("enterprise-hybrid.yaml", DEFAULT_HYBRID_RETRIEVE_PIPELINE, 13),
         ("lexical-fast.yaml", DEFAULT_LEXICAL_RETRIEVE_PIPELINE, 8),
-        ("opensearch-hybrid.yaml", DEFAULT_OPENSEARCH_RETRIEVE_PIPELINE, 10),
     )
     for filename, py_template, expected_nodes in template_pairs:
         yaml_text = (_PIPELINES_DIR / filename).read_text(encoding="utf-8")
@@ -270,12 +240,11 @@ def test_compiler_validation_40031_40032_and_yaml_digest_parity() -> None:
     assert {
         "enterprise-hybrid",
         "lexical-fast",
-        "opensearch-hybrid",
     }.issubset(RETRIEVE_PIPELINE_TEMPLATES.keys())
 
     release_yaml = yaml.safe_load((_PIPELINES_DIR / "default-release.yaml").read_text(encoding="utf-8"))
-    assert set(release_yaml["retrieve_profiles"].keys()) == {"default", "fast", "opensearch"}
-    assert set(DEFAULT_RELEASE_DEFINITION["retrieve_profiles"].keys()) == {"default", "fast", "opensearch"}
+    assert set(release_yaml["retrieve_profiles"].keys()) == {"default", "fast"}
+    assert set(DEFAULT_RELEASE_DEFINITION["retrieve_profiles"].keys()) == {"default", "fast"}
 
     # 2. 40031: 未允许参数
     bad_unknown_param: dict[str, Any] = {
@@ -363,7 +332,7 @@ def test_compiler_validation_40031_40032_and_yaml_digest_parity() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 2. Isolated Handler Tests for All 16 Retrieval Operators
+# 2. Isolated Handler Tests for All 15 Retrieval Operators
 # ---------------------------------------------------------------------------
 
 
@@ -375,7 +344,6 @@ def test_query_analyze_and_query_route_operators() -> None:
 
     ctx: dict[str, Any] = {
         "synonyms": {"认证": ["双因素鉴权"]},
-        "legacy_subtokens": {"审计日志": ("审计", "日志")},
     }
     plan = analyze("ISO/IEC 27001-2025 第4.2条 认证与审计日志要求", {}, ctx)
     assert isinstance(plan, QueryPlan)
@@ -383,7 +351,7 @@ def test_query_analyze_and_query_route_operators() -> None:
     assert plan.clause_no == "4.2"
     assert plan.year == 2025
     assert "双因素鉴权" in plan.expanded_terms
-    assert ("审计", "日志") in plan.legacy_phrase_pairs
+    assert plan.synonym_weights["双因素鉴权"] == pytest.approx(0.75)
     assert ctx["_query_plan"] is plan
 
     routed_exact = route(plan, {}, ctx)
@@ -402,9 +370,9 @@ def test_query_analyze_and_query_route_operators() -> None:
     assert std_plan.intent == "StandardHybrid"
 
 
-def test_recall_bm25_dense_opensearch_and_anchor_handlers() -> None:
-    """PR14: 验证 recall.bm25 / recall.dense / recall.opensearch / recall.anchor 单轨 OpenSearch 召回与无网关 fail-closed。"""
-    fake_os = InMemoryOpenSearchGateway()
+def test_recall_bm25_dense_and_anchor_handlers() -> None:
+    """PR23: 验证 recall.bm25 / recall.dense / recall.anchor 单引擎 Qdrant + PG 证据召回与无引擎 fail-closed。"""
+    fake_vs = InMemoryHybridVectorStore()
     c_active_title = _make_chunk(
         "chk-title",
         doc_uid="doc-a",
@@ -435,10 +403,26 @@ def test_recall_bm25_dense_opensearch_and_anchor_handlers() -> None:
         std_code="CORP_101",
         doc_year=2020,
     )
-    asyncio.run(index_test_chunks(fake_os, tenant_id="t-unit", kb_id="kb-unit", chunks=[c_active_title, c_active_body, c_stale_v1]))
+    all_chunks = [c_active_title, c_active_body, c_stale_v1]
+    asyncio.run(index_test_chunks(fake_vs, tenant_id="t-unit", kb_id="kb-unit", chunks=all_chunks))
 
-    # 1. 单轨 OpenSearch BM25 / Dense / Anchor + exclude_build_uids(must_not)
-    os_handlers = build_retrieve_handlers(opensearch_gateway=fake_os)
+    async def _anchor_cb(
+        plan: QueryPlan,
+        limit: int,
+        tag_filters: Sequence[str],
+        exclude_build_uids: Sequence[str],
+    ) -> list[RecallHit]:
+        del tag_filters
+        excluded = set(exclude_build_uids)
+        candidates = [c for c in all_chunks if c.build_uid not in excluded]
+        return score_anchor_candidates(candidates, plan, limit=limit)
+
+    # 1. Qdrant 稀疏 BM25 / 稠密 Dense / PG Anchor + exclude_build_uids(must_not)
+    vs_handlers = build_retrieve_handlers(
+        vector_store=fake_vs,
+        evidence_hydrate_callback=_build_hydrate_cb(all_chunks),
+        anchor_recall_callback=_anchor_cb,
+    )
     ctx_base: dict[str, Any] = {
         "tenant_id": "t-unit",
         "kb_id": "kb-unit",
@@ -446,80 +430,48 @@ def test_recall_bm25_dense_opensearch_and_anchor_handlers() -> None:
         "_exclude_build_uids": ("build-v1-stale",),
     }
 
-    plan_lex = os_handlers["query.analyze@1.0.0"]("数据容灾切换演练", {}, ctx_base)
+    plan_lex = vs_handlers["query.analyze@1.0.0"]("数据容灾切换演练", {}, ctx_base)
     plan_lex.query_vector = deterministic_unit_vector("数据容灾切换演练", dim=1024)
-    bm25_hits = asyncio.run(os_handlers["recall.bm25@1.0.0"](plan_lex, {"limit": 10}, ctx_base))
+    bm25_hits = asyncio.run(vs_handlers["recall.bm25@1.0.0"](plan_lex, {"limit": 10}, ctx_base))
     assert len(bm25_hits) == 2
-    assert bm25_hits[0].chunk.chunk_uid == "chk-title"  # doc_title^3.0 权重高于正文
+    assert bm25_hits[0].chunk.chunk_uid == "chk-title"  # 标题词频加权高于正文
     assert all(h.chunk.build_uid in {"build-v2", "build-b-v2"} for h in bm25_hits)
+    assert ctx_base["_retrieval_backend"] == "qdrant"
 
-    dense_hits = asyncio.run(os_handlers["recall.dense@1.0.0"](plan_lex, {"limit": 10}, ctx_base))
+    dense_hits = asyncio.run(vs_handlers["recall.dense@1.0.0"](plan_lex, {"limit": 10}, ctx_base))
     assert dense_hits
     assert all(h.chunk.build_uid in {"build-v2", "build-b-v2"} for h in dense_hits)
 
-    plan_anchor = os_handlers["query.analyze@1.0.0"]("ISO/IEC 27001-2025 第4.2条", {}, ctx_base)
-    anchor_hits = asyncio.run(os_handlers["recall.anchor@1.0.0"](plan_anchor, {"limit": 10}, ctx_base))
+    plan_anchor = vs_handlers["query.analyze@1.0.0"]("ISO/IEC 27001-2025 第4.2条", {}, ctx_base)
+    anchor_hits = asyncio.run(vs_handlers["recall.anchor@1.0.0"](plan_anchor, {"limit": 10}, ctx_base))
     assert len(anchor_hits) == 1
     assert anchor_hits[0].chunk.chunk_uid == "chk-body"
     assert anchor_hits[0].protected is True
 
-    # 无 OpenSearch 网关时强制 fail-closed 抛 50312（零本地兜底）
-    no_gw_handlers = build_retrieve_handlers(opensearch_gateway=None)
-    with pytest.raises(CustomException) as exc_no_os:
-        asyncio.run(no_gw_handlers["recall.opensearch@1.0.0"](plan_anchor, {"limit": 10}, ctx_base))
-    assert exc_no_os.value.status_code == 503
-    assert exc_no_os.value.custom_code == 50310
+    # 2. 无向量引擎时强制 fail-closed 抛 503/50310（零本地兜底）
+    no_gw_handlers = build_retrieve_handlers(vector_store=None)
+    with pytest.raises(CustomException) as exc_no_vs:
+        asyncio.run(no_gw_handlers["recall.bm25@1.0.0"](plan_lex, {"limit": 10}, ctx_base))
+    assert exc_no_vs.value.status_code == 503
+    assert exc_no_vs.value.custom_code == 50310
+    with pytest.raises(CustomException) as exc_no_dense:
+        asyncio.run(no_gw_handlers["recall.dense@1.0.0"](plan_lex, {"limit": 10}, ctx_base))
+    assert exc_no_dense.value.status_code == 503
+    assert exc_no_dense.value.custom_code == 50310
 
-    # 2. OpenSearch DSL 验证：仅过滤 (tenant_id, kb_id, generation)，严禁下发 build_uid terms 白名单
-    stub_os_ok = _StubOpenSearchClient(
-        sources=[
-            {
-                "chunk_uid": "chk-body",
-                "tenant_id": "t-unit",
-                "kb_id": "kb-unit",
-                "doc_uid": "doc-b",
-                "doc_version": 1,
-                "build_uid": "build-v2",
-                "chunk_index": 0,
-                "node_id": "n-1",
-                "doc_title": "日常办公制度",
-                "heading_path": "第4.2条 补充说明",
-                "chunk_text": "ISO/IEC 27001 第4.2条 涉及数据容灾切换演练与硬件令牌校验。",
-                "page_start": 1,
-                "std_code": "ISO/IEC_27001",
-                "doc_year": 2025,
-                "tag_facets": ["org_domain:信息安全"],
-                "prov_boxes": [],
-                "token_count": 30,
-                "_mock_score": 2.4,
-            },
-        ],
-    )
-    stub_handlers = build_retrieve_handlers(opensearch_gateway=OpenSearchGateway(client=stub_os_ok))
-    os_ctx: dict[str, Any] = {
-        "tenant_id": "t-unit",
-        "kb_id": "kb-unit",
-        "active_generation": 1,
-    }
-    os_hits = asyncio.run(stub_handlers["recall.opensearch@1.0.0"](plan_anchor, {"limit": 10}, os_ctx))
-    assert len(os_hits) == 1
-    assert os_hits[0].chunk.chunk_uid == "chk-body"
-    assert os_hits[0].protected is True
-    assert os_ctx["_retrieval_backend"] == "opensearch"
-    filters_sent = stub_os_ok.recorded_bodies[0]["query"]["bool"]["filter"]
-    assert not any("build_uid" in str(flt) for flt in filters_sent)
-
-    # 3. OpenSearch 故障时直接 fail-closed 抛 503/50310，严禁静默回退本地索引
-    stub_os_fail = _StubOpenSearchClient(fail_with=RuntimeError("opensearch cluster unreachable"))
-    fail_handlers = build_retrieve_handlers(opensearch_gateway=OpenSearchGateway(client=stub_os_fail))
-    with pytest.raises(CustomException) as exc_os_fail:
-        asyncio.run(fail_handlers["recall.opensearch@1.0.0"](plan_lex, {"limit": 10}, dict(ctx_base)))
-    assert exc_os_fail.value.status_code == 503
-    assert exc_os_fail.value.custom_code == 50310
-    with pytest.raises(CustomException) as exc_dense_fail:
-        asyncio.run(fail_handlers["recall.dense@1.0.0"](plan_lex, {"limit": 10}, dict(ctx_base)))
-    assert exc_dense_fail.value.status_code == 503
-    assert exc_dense_fail.value.custom_code == 50310
+    # 3. Qdrant 故障时直接 fail-closed 抛 503/50310，严禁静默回退本地索引
+    fake_vs.fail_search_error = RuntimeError("qdrant cluster unreachable")
+    try:
+        with pytest.raises(CustomException) as exc_bm25_fail:
+            asyncio.run(vs_handlers["recall.bm25@1.0.0"](plan_lex, {"limit": 10}, dict(ctx_base)))
+        assert exc_bm25_fail.value.status_code == 503
+        assert exc_bm25_fail.value.custom_code == 50310
+        with pytest.raises(CustomException) as exc_dense_fail:
+            asyncio.run(vs_handlers["recall.dense@1.0.0"](plan_lex, {"limit": 10}, dict(ctx_base)))
+        assert exc_dense_fail.value.status_code == 503
+        assert exc_dense_fail.value.custom_code == 50310
+    finally:
+        fake_vs.fail_search_error = None
 
 
 def test_gate_pg_visibility_fail_closed_and_filtering() -> None:
@@ -663,7 +615,7 @@ def test_fusion_rrf_dbsf_amends_and_hierarchy_ref_walk_operators() -> None:
 
 def test_recall_stat_multihop_operator() -> None:
     """验证 recall.stat_multihop@1.0.0 高 IDF 二跳补召回、二次可见性门控及非 DeepMultiHop 跳过逻辑。"""
-    fake_os = InMemoryOpenSearchGateway()
+    fake_vs = InMemoryHybridVectorStore()
     c_seed = _make_chunk(
         "chk-seed",
         doc_uid="doc-seed",
@@ -688,14 +640,19 @@ def test_recall_stat_multihop_operator() -> None:
         heading_path="旧版",
         chunk_text="QUORUM_LEASE_EXPIRED 历史废止条款。",
     )
-    asyncio.run(index_test_chunks(fake_os, tenant_id="t-unit", kb_id="kb-unit", chunks=[c_seed, c_hop2, c_hop2_hidden]))
+    all_chunks = [c_seed, c_hop2, c_hop2_hidden]
+    asyncio.run(index_test_chunks(fake_vs, tenant_id="t-unit", kb_id="kb-unit", chunks=all_chunks))
 
     async def _gate_cb(hits: list[RecallHit]) -> tuple[list[RecallHit], dict[str, DocVisibilitySnapshot]]:
         verified = [h for h in hits if h.chunk.doc_uid != "doc-hidden"]
         snaps = {h.chunk.doc_uid: _make_snapshot(h.chunk.doc_uid, active_build_uid=h.chunk.build_uid) for h in verified}
         return (verified, snaps)
 
-    handlers = build_retrieve_handlers(opensearch_gateway=fake_os, visibility_gate_callback=_gate_cb)
+    handlers = build_retrieve_handlers(
+        vector_store=fake_vs,
+        evidence_hydrate_callback=_build_hydrate_cb(all_chunks),
+        visibility_gate_callback=_gate_cb,
+    )
     seed_hits = [_make_hit(c_seed, score=0.35, channel="bm25")]
 
     # 1. StandardHybrid 且 force=False 不触发二跳
@@ -820,10 +777,15 @@ def test_rank_cross_encoder_remote_timeout_fallback_dpp_and_mmr() -> None:
         ],
         "output": "reranked",
     }
-    fake_os = InMemoryOpenSearchGateway()
-    asyncio.run(index_test_chunks(fake_os, tenant_id="t-unit", kb_id="kb-unit", chunks=[c_exact]))
+    fake_vs = InMemoryHybridVectorStore()
+    asyncio.run(index_test_chunks(fake_vs, tenant_id="t-unit", kb_id="kb-unit", chunks=[c_exact]))
     compiled_mini = compile_pipeline(mini_dag, registry=registry)
-    slow_handlers = build_retrieve_handlers(opensearch_gateway=fake_os, model_gateway=slow_gw, reranker_model="bge-reranker-v2")
+    slow_handlers = build_retrieve_handlers(
+        vector_store=fake_vs,
+        model_gateway=slow_gw,
+        reranker_model="bge-reranker-v2",
+        evidence_hydrate_callback=_build_hydrate_cb([c_exact]),
+    )
     out_hits, traces = asyncio.run(
         execute_pipeline(
             compiled=compiled_mini,

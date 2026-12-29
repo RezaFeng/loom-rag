@@ -32,15 +32,13 @@ from app.core.custom_exception import CustomException
 from app.core.enums import Environment, OutboxEventType, OutboxTargetStatus, QoSPriority
 from app.core.transitions import Clock, default_clock, normalize_clock_time
 from app.integrations.model_gateway import ModelGatewayClient
-from app.integrations.opensearch import (
-    DEFAULT_DENSE_VECTOR_DIM,
-    BulkClassification,
-    OpenSearchGateway,
-    build_chunk_index_name,
-    classify_bulk_items,
-    ensure_chunk_index,
-)
+from app.integrations.qdrant import QdrantHybridVectorStore
 from app.integrations.storage import RustFSClient
+from app.integrations.vector_store import (
+    DEFAULT_DENSE_VECTOR_DIM,
+    HybridVectorStore,
+    VectorCollectionTarget,
+)
 from app.models.document import KbDocBuild
 from app.models.outbox import KbOutboxEvent
 from app.services.publication.chunk_loader import load_build_chunks
@@ -50,14 +48,16 @@ from app.services.publication.cleanup import (
 )
 from app.services.publication.indexer import (
     build_chunk_doc_id,
-    build_chunk_index_document,
+    build_hybrid_vector_point,
     resolve_chunk_dense_vectors,
 )
 from app.services.publication.mutations import (
     advance_outbox_target_delivery,
     enqueue_outbox_event_in_tx,
+    update_build_chunk_evidence_tags_in_tx,
+    upsert_build_chunk_evidences_in_tx,
 )
-from app.services.publication.targets import build_vector_target
+from app.services.publication.targets import try_build_vector_target
 
 _OBFUSCATED_IPV4_PART_PATTERN = re.compile(r"^(?:0x[0-9a-f]+|0[0-7]+|\d+)$")
 
@@ -319,15 +319,6 @@ def _merge_unique_ids(existing: Any, incoming: list[str]) -> list[str]:
         if text and text not in merged:
             merged.append(text)
     return merged
-
-
-def _coerce_bulk_classification(raw_result: Any) -> BulkClassification:
-    """将 OpenSearch bulk 原始响应或分类对象统一规整为 BulkClassification。"""
-    if isinstance(raw_result, BulkClassification):
-        return raw_result
-    if isinstance(raw_result, dict):
-        return classify_bulk_items(raw_result)
-    return BulkClassification()
 
 
 async def enqueue_outbox_event(
@@ -767,7 +758,7 @@ async def dispatch_single_outbox_event(
     session: AsyncSession,
     event: KbOutboxEvent,
     *,
-    opensearch_gateway: OpenSearchGateway | None = None,
+    vector_store: HybridVectorStore | None = None,
     model_gateway: ModelGatewayClient | None = None,
     storage_client: RustFSClient | None = None,
     settings: BaseConfig | None = None,
@@ -780,13 +771,13 @@ async def dispatch_single_outbox_event(
     allow_private_urls: bool = False,
     clock: Clock = default_clock,
 ) -> dict[str, Any]:
-    """派发单条非激活类事务发件箱事件；确认投递绝不切换 KbActivePointer 或提升文档版本。"""
+    """派发单条非激活类事务发件箱事件；确认投递绝不切换生效指针或提升文档版本。"""
     cfg = settings or get_config()
-    owns_gateway = False
-    gateway: OpenSearchGateway | None = opensearch_gateway
-    if gateway is None and cfg.OPENSEARCH_ENABLED:
-        gateway = OpenSearchGateway.from_settings(cfg)
-        owns_gateway = True
+    owns_store = False
+    store: HybridVectorStore | None = vector_store
+    if store is None and (getattr(cfg, "QDRANT_ENABLED", False) or str(getattr(cfg, "QDRANT_URL", "")).strip()):
+        store = QdrantHybridVectorStore.from_settings(cfg)
+        owns_store = True
 
     owns_model_gateway = False
     active_model_gateway: ModelGatewayClient | None = model_gateway
@@ -794,7 +785,6 @@ async def dispatch_single_outbox_event(
         active_model_gateway = ModelGatewayClient.from_settings(cfg)
         owns_model_gateway = True
 
-    index_name = build_chunk_index_name(event.tenant_id, event.kb_id)
     event_id = int(event.id)
     target_mask = int(event.target_mask)
     payload = dict(event.payload_json or {})
@@ -810,23 +800,21 @@ async def dispatch_single_outbox_event(
         }
 
     try:
-        qdrant = None
+        target: VectorCollectionTarget | None = None
         if event.event_type in (OutboxEventType.UPSERT_INDEX.value, OutboxEventType.UPDATE_TAGS.value):
             ref = event.build_uid or payload.get("build_uid")
             build = await session.scalar(
-                select(KbDocBuild).where(KbDocBuild.tenant_id == event.tenant_id, KbDocBuild.kb_id == event.kb_id, KbDocBuild.build_uid == ref)
+                select(KbDocBuild).where(KbDocBuild.tenant_id == event.tenant_id, KbDocBuild.kb_id == event.kb_id, KbDocBuild.build_uid == ref),
             )
             if build is not None:
-                qdrant = await build_vector_target(session, build)
-                if qdrant:
-                    index_name = qdrant.index
+                target = await try_build_vector_target(session, build)
         if event.event_type == OutboxEventType.UPSERT_INDEX.value:
-            # PR07-AC08: 仅执行索引同步与投递确认，严禁修改 KbActivePointer 或 KbDocument.active_version。
             ev_tenant_id = str(event.tenant_id)
             ev_kb_id = str(event.kb_id)
             ev_doc_uid = str(event.doc_uid)
+            ev_doc_version = int(event.doc_version)
             ev_build_uid = event.build_uid
-            ev_generation = qdrant.generation if qdrant else int(payload.get("generation") or 1)
+            ev_generation = target.generation if target else int(payload.get("generation") or 1)
             ev_type = str(event.event_type)
 
             all_chunks = (
@@ -863,10 +851,18 @@ async def dispatch_single_outbox_event(
                 int(getattr(cfg, "MODEL_EMBEDDING_DIMENSIONS", DEFAULT_DENSE_VECTOR_DIM) or DEFAULT_DENSE_VECTOR_DIM),
             )
 
-            if gateway is not None and chunks_to_send:
-                embedding_model = qdrant.model if qdrant else explicit_embedding_model or "embedding-default"
-                if qdrant:
-                    embedding_dim = qdrant.dimensions
+            if store is not None and chunks_to_send:
+                embedding_model = target.model if target else explicit_embedding_model or "embedding-default"
+                if target:
+                    embedding_dim = target.dimensions
+                resolved_target = target or VectorCollectionTarget(
+                    tenant_id=ev_tenant_id,
+                    kb_id=ev_kb_id,
+                    generation=ev_generation,
+                    dimensions=embedding_dim,
+                    model=embedding_model,
+                    allow_lexical_fallback=True,
+                )
                 try:
                     dense_vectors = await resolve_chunk_dense_vectors(
                         chunks_to_send,
@@ -895,27 +891,49 @@ async def dispatch_single_outbox_event(
                         "retry_count": retry_count,
                         "error": str(exc),
                     }
-                resolved_dim = len(dense_vectors[0]) if dense_vectors else embedding_dim
-                bulk_body: list[dict[str, Any]] = []
-                entries = {}
-                for chunk, dense_vec in zip(chunks_to_send, dense_vectors, strict=True):
-                    doc_id = build_chunk_doc_id(chunk.build_uid, chunk.chunk_index) if chunk.build_uid else chunk.chunk_uid
-                    bulk_body.append({"index": {"_index": index_name, "_id": doc_id}})
-                    entries[doc_id] = build_chunk_index_document(chunk, generation=ev_generation, dense_vector=dense_vec)
-                    bulk_body.append(entries[doc_id])
+
+                points = [
+                    build_hybrid_vector_point(chunk, generation=ev_generation, dense_vector=dense_vec)
+                    for chunk, dense_vec in zip(chunks_to_send, dense_vectors, strict=True)
+                ]
                 try:
-                    await ensure_chunk_index(
-                        gateway,
-                        tenant_id=ev_tenant_id,
-                        kb_id=ev_kb_id,
-                        dimension=resolved_dim,
-                        qdrant=qdrant,
+                    await store.ensure_target(resolved_target)
+                    await store.upsert_points(resolved_target, points)
+                    if ev_build_uid is not None:
+                        only_pids = {pt.point_id for pt in points} if isinstance(raw_retryable_ids, list) and raw_retryable_ids else None
+                        await upsert_build_chunk_evidences_in_tx(
+                            session,
+                            tenant_id=ev_tenant_id,
+                            kb_id=ev_kb_id,
+                            doc_uid=ev_doc_uid,
+                            doc_version=ev_doc_version,
+                            generation=ev_generation,
+                            build_uid=ev_build_uid,
+                            chunks=chunks_to_send,
+                            only_point_ids=only_pids,
+                        )
+                        await session.commit()
+                except ValueError as exc:
+                    retry_count = await fail_outbox_attempt(
+                        session,
+                        event_id=event_id,
+                        backoff_seconds=backoff_seconds,
+                        max_retries=max_retries,
+                        dead_letter=True,
+                        dead_letter_reason=str(exc),
+                        clock=clock,
                     )
-                    if qdrant:
-                        await qdrant.write(entries)
-                    raw_bulk = await gateway.bulk_write(bulk_body)
+                    return {
+                        "event_id": event_id,
+                        "event_type": ev_type,
+                        "acked": False,
+                        "dead_lettered": True,
+                        "status": OUTBOX_STATUS_FAILED,
+                        "retry_count": retry_count,
+                        "error": str(exc),
+                    }
                 except Exception as exc:  # noqa: BLE001
-                    logger.warning(f"Outbox UPSERT_INDEX OpenSearch 派发异常: event_id={event_id}, err={exc}")
+                    logger.warning(f"Outbox UPSERT_INDEX Qdrant 派发异常: event_id={event_id}, err={exc}")
                     retry_count = await fail_outbox_attempt(
                         session,
                         event_id=event_id,
@@ -933,35 +951,6 @@ async def dispatch_single_outbox_event(
                         "status": OUTBOX_STATUS_FAILED if is_dead else OUTBOX_STATUS_RETRYING,
                         "retry_count": retry_count,
                         "error": str(exc),
-                    }
-
-                classification = _coerce_bulk_classification(raw_bulk)
-                if classification.has_errors:
-                    merged_permanent = _merge_unique_ids(accumulated_permanent, classification.permanent_ids)
-                    only_permanent = bool(classification.permanent_failures) and not classification.retryable_failures
-                    patch: dict[str, Any] = {"retryable_chunk_ids": list(classification.retryable_ids)}
-                    if merged_permanent:
-                        patch["permanent_failure_ids"] = merged_permanent
-                    retry_count = await fail_outbox_attempt(
-                        session,
-                        event_id=event_id,
-                        backoff_seconds=backoff_seconds,
-                        max_retries=max_retries,
-                        dead_letter=only_permanent,
-                        dead_letter_reason="permanent_failures" if only_permanent else None,
-                        payload_patch=patch,
-                        clock=clock,
-                    )
-                    is_dead = only_permanent or retry_count >= max_retries
-                    return {
-                        "event_id": event_id,
-                        "event_type": ev_type,
-                        "acked": False,
-                        "dead_lettered": is_dead,
-                        "status": OUTBOX_STATUS_FAILED if is_dead else OUTBOX_STATUS_RETRYING,
-                        "retry_count": retry_count,
-                        "retryable_ids": classification.retryable_ids,
-                        "permanent_ids": merged_permanent,
                     }
 
             if accumulated_permanent:
@@ -1011,39 +1000,24 @@ async def dispatch_single_outbox_event(
             ev_type = str(event.event_type)
             raw_facets = payload.get("normalized_facets")
             normalized_facets = [str(f).strip() for f in raw_facets if str(f).strip()] if isinstance(raw_facets, list) else []
+
+            updated_count = 0
+            if ev_build_uid:
+                updated_count = await update_build_chunk_evidence_tags_in_tx(
+                    session,
+                    tenant_id=ev_tenant_id,
+                    kb_id=ev_kb_id,
+                    build_uid=ev_build_uid,
+                    normalized_facets=normalized_facets,
+                )
             if session.in_transaction():
                 await session.commit()
 
-            updated_count = 0
-            if gateway is not None and ev_build_uid:
+            if store is not None and target is not None and ev_build_uid:
                 try:
-                    if qdrant:
-                        await qdrant.update_tags(ev_build_uid, normalized_facets)
-                    resp = await gateway.update_by_query(
-                        index=index_name,
-                        body={
-                            "script": {
-                                "source": "ctx._source.tag_facets = params.tags",
-                                "lang": "painless",
-                                "params": {
-                                    "tags": normalized_facets,
-                                },
-                            },
-                            "query": {
-                                "bool": {
-                                    "filter": [
-                                        {"term": {"tenant_id": ev_tenant_id}},
-                                        {"term": {"kb_id": ev_kb_id}},
-                                        {"term": {"build_uid": ev_build_uid}},
-                                    ],
-                                },
-                            },
-                        },
-                        refresh=True,
-                    )
-                    updated_count = int(resp.get("updated", 0)) if isinstance(resp, dict) else 0
+                    await store.update_tags(target, build_uid=ev_build_uid, tag_facets=normalized_facets)
                 except Exception as exc:  # noqa: BLE001
-                    logger.warning(f"Outbox UPDATE_TAGS OpenSearch 更新失败（待重试）: event_id={event_id}, err={exc}")
+                    logger.warning(f"Outbox UPDATE_TAGS Qdrant 更新失败（待重试）: event_id={event_id}, err={exc}")
                     retry_count = await fail_outbox_attempt(
                         session,
                         event_id=event_id,
@@ -1098,7 +1072,7 @@ async def dispatch_single_outbox_event(
                         doc_uid=ev_doc_uid,
                         build_uid=ev_build_uid,
                         storage=cleanup_storage,
-                        opensearch_gateway=gateway,
+                        vector_store=store,
                         retention_seconds=retention_seconds,
                         clock=clock,
                     )
@@ -1168,7 +1142,8 @@ async def dispatch_single_outbox_event(
                     "done_mask": done_mask,
                     "cleaned": report.cleaned,
                     "skipped_reason": report.skipped_reason,
-                    "deleted_opensearch_chunks": report.deleted_opensearch_chunks,
+                    "deleted_vector_points": report.deleted_vector_points,
+                    "deleted_pg_evidences": report.deleted_pg_evidences,
                     "deleted_storage_objects": list(report.deleted_storage_objects),
                     "preserved_raw_object_key": report.preserved_raw_object_key,
                 }
@@ -1238,8 +1213,8 @@ async def dispatch_single_outbox_event(
             "error": f"unsupported_event_type:{event.event_type}",
         }
     finally:
-        if owns_gateway and gateway is not None:
-            await gateway.close()
+        if owns_store and store is not None:
+            await store.close()
         if owns_model_gateway and active_model_gateway is not None:
             await active_model_gateway.close()
 

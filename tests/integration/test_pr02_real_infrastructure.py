@@ -91,7 +91,7 @@ def _poll_retrieve_phrase(
     expected_build_uid: str,
     timeout_seconds: float = 20.0,
 ) -> dict[str, Any]:
-    """轮询在线混合检索接口，验证真实 OpenSearch 召回目标短语及引用 doc_uid/doc_version/build_uid 精确匹配。"""
+    """轮询在线混合检索接口，验证真实 Qdrant 召回目标短语及引用 doc_uid/doc_version/build_uid 精确匹配。"""
     deadline = time.monotonic() + timeout_seconds
     last_data: dict[str, Any] = {}
     while time.monotonic() < deadline:
@@ -106,7 +106,7 @@ def _poll_retrieve_phrase(
         assert resp.status_code == 200, f"检索接口返回异常: status={resp.status_code}, body={resp.text}"
         last_data = resp.json()["data"]
         meta = last_data.get("_meta") or {}
-        assert meta.get("retrieval_backend") == "opensearch", f"真实集成检索必须命中 OpenSearch，禁止静默回退: _meta={meta}"
+        assert meta.get("retrieval_backend") == "qdrant", f"真实集成检索必须命中 Qdrant，禁止静默回退: _meta={meta}"
         evidences = last_data.get("evidences") or []
         citations_by_ref = index_citations_by_ref_id(meta.get("citations"), copy_items=False)
         matched_hits = [hit for hit in evidences if isinstance(hit, dict) and expected_phrase in str(hit.get("content") or hit.get("text") or "")]
@@ -124,10 +124,10 @@ def _poll_retrieve_phrase(
 
 
 def test_pr02_real_pg_alembic_version_and_kb_tables() -> None:
-    """验证真实 PostgreSQL 已迁移至 head 且全部 27 张 kb_* 表已就绪。"""
+    """验证真实 PostgreSQL 已迁移至 head 且全部 28 张 kb_* 表已就绪。"""
     cfg = _assert_strict_real_config()
     expected_kb_tables = {name for name in CustomBaseModel.metadata.tables if name.startswith("kb_")}
-    assert len(expected_kb_tables) == 27
+    assert len(expected_kb_tables) == 28
 
     async def _inspect_pg() -> tuple[str, set[str]]:
         """查询 alembic_version 与 public schema 下的 kb_* 业务表集合。"""
@@ -152,7 +152,8 @@ def test_pr02_real_pg_alembic_version_and_kb_tables() -> None:
             await engine.dispose()
 
     alembic_version, actual_kb_tables = asyncio.run(_inspect_pg())
-    assert alembic_version == "0013_pr21_backfill_cursor"
+    assert alembic_version == "0014_pr23_qdrant_chunk_evidences"
+    assert "kb_chunk_evidences" in actual_kb_tables
     missing_tables = expected_kb_tables - actual_kb_tables
     assert not missing_tables, f"真实 PostgreSQL 缺少 kb_* 表: {sorted(missing_tables)}"
 
@@ -176,7 +177,7 @@ def test_pr02_real_api_liveness_and_readiness() -> None:
             "database",
             "redis",
             "rustfs",
-            "opensearch",
+            "qdrant",
         ):
             assert components[dep_name]["enabled"] is True, f"依赖 {dep_name} 未启用"
             assert components[dep_name]["status"] == ServiceStatus.OK.value, f"依赖 {dep_name} 状态异常: {components[dep_name]}"
@@ -253,7 +254,7 @@ def test_pr02_real_pg_dispatcher_once_cli() -> None:
 
 
 def test_pr02_real_baseline_markdown_and_chinese_pdf_seed_and_retrieve() -> None:
-    """验证真实 API、Worker、PG、RustFS 与 OpenSearch 链路下的 Markdown 与原生中文 PDF 上传入库与检索召回。"""
+    """验证真实 API、Worker、PG、RustFS 与 Qdrant 链路下的 Markdown 与原生中文 PDF 上传入库与检索召回。"""
     _assert_strict_real_config()
     api_base = _api_base_url()
     evidence = load_expected_evidence()
@@ -321,7 +322,7 @@ def test_pr02_real_baseline_markdown_and_chinese_pdf_seed_and_retrieve() -> None
             assert pdf_detail["active_build_uid"] == pdf_build_uid
             assert int(pdf_detail["active_version"]) == pdf_version
 
-        # 3. 校验真实 OpenSearch 索引检索召回 Markdown 与双页原生中文 PDF 预期短语及引用元数据
+        # 3. 校验真实 Qdrant 单引擎混合检索召回 Markdown 与双页原生中文 PDF 预期短语及引用元数据
         _poll_retrieve_phrase(
             client,
             headers=headers,

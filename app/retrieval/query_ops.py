@@ -120,14 +120,12 @@ def route_query_intent(plan: QueryPlan) -> str:
 def analyze_query(
     raw_query: str,
     synonyms: dict[str, list[str]] | None = None,
-    legacy_subtokens: dict[str, tuple[str, str]] | None = None,
 ) -> QueryPlan:
-    """执行在线查询解析：提取文号/条款/年份、扩展租户同义词、构造历史碎词对并识别标签与意图。
+    """执行在线查询解析：提取文号/条款/年份、扩展租户受控同义词并识别标签与意图。
 
     Args:
         raw_query: 用户原始查询语句。
         synonyms: 租户知识库隔离的同义词映射表。
-        legacy_subtokens: 热更新分词词条对应的历史碎词二元组映射。
 
     Returns:
         填充完毕且已完成意图路由的 ``QueryPlan`` 对象。
@@ -147,18 +145,14 @@ def analyze_query(
         clause_no = clause_match.group("multi") or clause_match.group("single")
 
     expanded_terms: list[str] = []
+    synonym_weights: dict[str, float] = {}
     if synonyms:
         for term, aliases in synonyms.items():
             if term and term in cleaned:
                 for alias in aliases:
                     if alias and alias not in expanded_terms and alias != term:
                         expanded_terms.append(alias)
-
-    legacy_phrase_pairs: list[tuple[str, str]] = []
-    if legacy_subtokens:
-        for term, pair in legacy_subtokens.items():
-            if term and term in cleaned and pair not in legacy_phrase_pairs:
-                legacy_phrase_pairs.append(pair)
+                        synonym_weights[alias] = 0.75
 
     detected_tags: list[str] = []
     for spec_match in _SPEC_TAG_PATTERN.finditer(cleaned):
@@ -172,11 +166,11 @@ def analyze_query(
     plan = QueryPlan(
         raw_query=cleaned,
         expanded_terms=expanded_terms,
-        legacy_phrase_pairs=legacy_phrase_pairs,
         std_code=std_code,
         clause_no=clause_no,
         year=year,
         detected_tags=detected_tags,
+        synonym_weights=synonym_weights,
     )
     plan.intent = route_query_intent(plan)
     return plan

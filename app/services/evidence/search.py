@@ -6,6 +6,7 @@
 
 import asyncio
 import time
+from collections.abc import Sequence
 from datetime import date
 from typing import Any
 
@@ -19,11 +20,15 @@ from app.core.config import BaseConfig, get_config
 from app.core.custom_exception import CustomException
 from app.core.enums import DocReferenceStatus, DocRelationType, DocumentLifecycleStatus, QoSPriority
 from app.integrations.model_gateway import ModelGatewayClient
-from app.integrations.opensearch import DEFAULT_DENSE_VECTOR_DIM, OpenSearchGateway
-from app.integrations.qdrant import QdrantTarget
+from app.integrations.qdrant import QdrantHybridVectorStore
 from app.integrations.storage import RustFSClient
+from app.integrations.vector_store import (
+    DEFAULT_DENSE_VECTOR_DIM,
+    HybridVectorStore,
+    resolve_vector_target,
+)
 from app.models.base import shanghai_now
-from app.models.document import KbActivePointer, KbDocument
+from app.models.document import KbActivePointer, KbChunkEvidence, KbDocument
 from app.models.lineage import KbDocReference
 from app.models.release import KbBinding, KbRelease
 from app.ontology.applicability import ClauseApplicabilityRule
@@ -50,6 +55,10 @@ from app.profiles.policies import (
     POLICY_SOURCE_REQUIRED,
 )
 from app.retrieval.citations import index_citations_by_ref_id, validate_and_pack_evidence
+from app.retrieval.hybrid_recall import (
+    hydrate_chunk_from_mapping,
+    score_anchor_candidates,
+)
 from app.services.evidence.visibility import (
     intersect_authorized_kbs,
     query_visible_documents_batch,
@@ -83,7 +92,7 @@ def _merge_synonym_maps(*sources: dict[str, list[str]] | None) -> dict[str, list
 
 
 def _matches_tag_filters(chunk_facets: list[str], tag_filters: list[str]) -> bool:
-    """校验切块标签分面是否满足全部显式标签过滤条件（与 OpenSearch 与本地索引 AND 语义一致）。"""
+    """校验切块标签分面是否满足全部显式标签过滤条件（与向量引擎标量过滤 AND 语义一致）。"""
     if not tag_filters:
         return True
     for expected in tag_filters:
@@ -236,6 +245,163 @@ async def _apply_pg_visibility_gate(
     return (verified_hits, verified_snapshots)
 
 
+def _row_to_chunk_record(row: KbChunkEvidence) -> ChunkRecord | None:
+    """将只读查询得到的 KbChunkEvidence ORM 行转换为 ChunkRecord。"""
+    return hydrate_chunk_from_mapping(
+        {
+            "tenant_id": row.tenant_id,
+            "kb_id": row.kb_id,
+            "doc_uid": row.doc_uid,
+            "doc_version": row.doc_version,
+            "build_uid": row.build_uid,
+            "chunk_uid": row.chunk_uid,
+            "chunk_index": row.chunk_index,
+            "node_id": row.node_id,
+            "parent_node_id": row.parent_node_id,
+            "doc_title": row.doc_title,
+            "heading_path": row.heading_path,
+            "chunk_text": row.chunk_text,
+            "raw_text": row.raw_text,
+            "page_start": row.page_start,
+            "std_code": row.std_code,
+            "doc_year": row.doc_year,
+            "tag_facets_json": list(row.tag_facets_json or []),
+            "prov_boxes_json": list(row.prov_boxes_json or []),
+            "token_count": row.token_count,
+        },
+        fallback_tenant_id=row.tenant_id,
+        fallback_kb_id=row.kb_id,
+        fallback_chunk_uid=row.chunk_uid,
+    )
+
+
+async def _hydrate_evidences_from_pg(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    point_ids: Sequence[str],
+) -> dict[str, ChunkRecord]:
+    """按 Qdrant 候选点 ID 批量从 PG kb_chunk_evidences 回读切块正文与出处坐标。"""
+    clean_ids = [str(pid).strip() for pid in point_ids if str(pid).strip()]
+    if not clean_ids:
+        return {}
+    try:
+        rows = list(
+            (
+                await db.execute(
+                    select(KbChunkEvidence).where(
+                        KbChunkEvidence.tenant_id == tenant_id,
+                        KbChunkEvidence.kb_id == kb_id,
+                        or_(
+                            KbChunkEvidence.point_id.in_(clean_ids),
+                            KbChunkEvidence.chunk_uid.in_(clean_ids),
+                        ),
+                    ),
+                )
+            )
+            .scalars()
+            .all(),
+        )
+    except SQLAlchemyError as exc:
+        raise_pg_unavailable(exc, stage="evidence_hydrate")
+
+    hydrated: dict[str, ChunkRecord] = {}
+    for row in rows:
+        chunk = _row_to_chunk_record(row)
+        if chunk is None:
+            continue
+        hydrated[str(row.point_id)] = chunk
+        hydrated[str(row.chunk_uid)] = chunk
+    return hydrated
+
+
+async def _recall_anchors_from_pg(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    generation: int,
+    query_plan: QueryPlan,
+    limit: int,
+    tag_filters: Sequence[str],
+    exclude_build_uids: Sequence[str],
+) -> list[RecallHit]:
+    """基于 PG kb_chunk_evidences 与 kb_active_pointers 联查精确标准文号/条款号锚点（Protected Pool）。"""
+    if not query_plan.std_code and not query_plan.clause_no:
+        return []
+
+    conditions: list[Any] = [
+        KbChunkEvidence.tenant_id == tenant_id,
+        KbChunkEvidence.kb_id == kb_id,
+        KbChunkEvidence.generation == int(generation),
+    ]
+    clean_excludes = [str(uid).strip() for uid in exclude_build_uids if str(uid).strip()]
+    if clean_excludes:
+        conditions.append(KbChunkEvidence.build_uid.not_in(clean_excludes))
+
+    anchor_or: list[Any] = []
+    if query_plan.std_code:
+        std_upper = query_plan.std_code.strip().upper()
+        spaced_std = std_upper.replace("_", " ")
+        hyphen_std = std_upper.replace("_", "-")
+        anchor_or.extend(
+            [
+                KbChunkEvidence.std_code == std_upper,
+                KbChunkEvidence.doc_title.ilike(f"%{spaced_std}%"),
+                KbChunkEvidence.doc_title.ilike(f"%{hyphen_std}%"),
+                KbChunkEvidence.chunk_text.ilike(f"%{spaced_std}%"),
+                KbChunkEvidence.chunk_text.ilike(f"%{hyphen_std}%"),
+            ],
+        )
+    elif query_plan.clause_no:
+        clause = query_plan.clause_no.strip()
+        anchor_or.extend(
+            [
+                KbChunkEvidence.clause_no == clause,
+                KbChunkEvidence.heading_path.ilike(f"%{clause}%"),
+                KbChunkEvidence.chunk_text.ilike(f"%第{clause}条%"),
+                KbChunkEvidence.chunk_text.ilike(f"%{clause}%"),
+            ],
+        )
+    if anchor_or:
+        conditions.append(or_(*anchor_or))
+
+    try:
+        rows = list(
+            (
+                await db.execute(
+                    select(KbChunkEvidence)
+                    .join(
+                        KbActivePointer,
+                        (KbActivePointer.tenant_id == KbChunkEvidence.tenant_id)
+                        & (KbActivePointer.kb_id == KbChunkEvidence.kb_id)
+                        & (KbActivePointer.doc_uid == KbChunkEvidence.doc_uid)
+                        & (KbActivePointer.generation == KbChunkEvidence.generation)
+                        & (KbActivePointer.active_build_uid == KbChunkEvidence.build_uid),
+                    )
+                    .where(*conditions)
+                    .limit(max(int(limit) * 4, 80)),
+                )
+            )
+            .scalars()
+            .all(),
+        )
+    except SQLAlchemyError as exc:
+        raise_pg_unavailable(exc, stage="evidence_anchor")
+
+    normalized_tags = [str(tag).strip() for tag in tag_filters if str(tag).strip()]
+    candidates: list[ChunkRecord] = []
+    for row in rows:
+        chunk = _row_to_chunk_record(row)
+        if chunk is None:
+            continue
+        if normalized_tags and not _matches_tag_filters(chunk.tag_facets, normalized_tags):
+            continue
+        candidates.append(chunk)
+    return score_anchor_candidates(candidates, query_plan, limit=limit)
+
+
 async def _load_build_chunks_cold(
     db: AsyncSession,
     *,
@@ -246,7 +412,25 @@ async def _load_build_chunks_cold(
     build_uid: str,
     max_chunks: int = _MAX_FALLBACK_DOC_CHUNKS,
 ) -> list[ChunkRecord]:
-    """从 RustFS DocPack（chunks.json）按需有界读取指定构建的切块列表（PR14 冷数据单一事实源）。"""
+    """优先从 PG kb_chunk_evidences 在线批读指定构建切块，缺失时回退至 RustFS DocPack。"""
+    stmt = (
+        select(KbChunkEvidence)
+        .where(
+            KbChunkEvidence.tenant_id == tenant_id,
+            KbChunkEvidence.kb_id == kb_id,
+            KbChunkEvidence.doc_uid == doc_uid,
+            KbChunkEvidence.build_uid == build_uid,
+        )
+        .order_by(KbChunkEvidence.chunk_index.asc())
+    )
+    if max_chunks > 0:
+        stmt = stmt.limit(max_chunks)
+    rows = list((await db.execute(stmt)).scalars().all())
+    if rows:
+        loaded = [chunk for row in rows if (chunk := _row_to_chunk_record(row)) is not None]
+        if loaded:
+            return loaded
+
     chunks = await load_build_chunks(
         db,
         storage=storage,
@@ -779,7 +963,7 @@ async def _resolve_online_query_dense_vector(
     """以 P0_ONLINE 优先级生成查询稠密向量，支持非对称查询指令前缀与维度一致性校验（PR14-AC06）。
 
     当向量接口超时、熔断、异常或返回维度与契约不符时记录降级原因并返回 ``None``，
-    使在线检索自动平滑降级为 OpenSearch BM25 词法召回。
+    使在线检索在方案允许时平滑降级为 Qdrant 稀疏向量与 PG 文号锚点词法召回。
     """
     if model_gateway is None or not model_gateway.base_url.strip():
         return (None, None)
@@ -809,7 +993,7 @@ async def _resolve_online_query_dense_vector(
             return (None, f"query_embedding_dimension_mismatch:expected={expected_dim},actual={len(vector)}")
         return (vector, None)
     except Exception as exc:  # noqa: BLE001
-        logger.warning(f"在线查询向量化失败，降级为 OpenSearch BM25 词法召回: {type(exc).__name__}: {exc}")
+        logger.warning(f"在线查询向量化失败，尝试降级为 Qdrant 稀疏词法召回: {type(exc).__name__}: {exc}")
         return (None, f"query_embedding_fallback:{type(exc).__name__}")
 
 
@@ -859,11 +1043,11 @@ async def execute_retrieval(
     synonyms: dict[str, list[str]] | None = None,
     query_facts: dict[str, Any] | None = None,
     storage_client: RustFSClient | None = None,
-    opensearch_gateway: OpenSearchGateway | None = None,
+    vector_store: HybridVectorStore | None = None,
     model_gateway: ModelGatewayClient | None = None,
     settings: BaseConfig | None = None,
 ) -> dict[str, Any]:
-    """执行单轨 OpenSearch 检索流水线、O(K) PG 可见性门控（含单次过滤重试）、策略驱动修订置顶与双层引用打包。"""
+    """执行 Qdrant 单引擎双路检索、PG kb_chunk_evidences 锚点/回读与 O(K) 可见性门控、策略驱动修订置顶与双层引用打包。"""
     if authorized_kb_ids is not None:
         intersect_authorized_kbs(authorized_kb_ids=authorized_kb_ids, default_kb_id=kb_id)
 
@@ -875,16 +1059,16 @@ async def execute_retrieval(
         )
 
     cfg = settings or get_config()
-    owns_gateway = False
-    gateway: OpenSearchGateway | None = opensearch_gateway
-    if gateway is None and cfg.OPENSEARCH_ENABLED:
-        gateway = OpenSearchGateway.from_settings(cfg)
-        owns_gateway = True
+    owns_store = False
+    store: HybridVectorStore | None = vector_store
+    if store is None and (getattr(cfg, "QDRANT_ENABLED", False) or str(getattr(cfg, "QDRANT_URL", "")).strip()):
+        store = QdrantHybridVectorStore.from_settings(cfg)
+        owns_store = True
 
-    if gateway is None:
+    if store is None:
         raise CustomException(
             status_code=503,
-            detail="OpenSearch 未启用或不可用，PR14 单轨架构禁止降级至本地内存检索",
+            detail="Qdrant 混合检索引擎未启用或不可用，拒绝降级至本地内存检索",
             custom_code=50310,
         )
 
@@ -938,10 +1122,19 @@ async def execute_retrieval(
             dict(release_row.definition_json) if release_row is not None and isinstance(release_row.definition_json, dict) else dict(DEFAULT_RELEASE_DEFINITION)
         )
 
-        qdrant = QdrantTarget.resolve(release_row.index_contract_json, tenant_id, kb_id, active_generation, cfg) if release_row else None
-        if qdrant:
-            explicit_embedding_model = qdrant.model
-            embedding_dim = qdrant.dimensions
+        effective_contract = (
+            dict(release_row.index_contract_json)
+            if release_row is not None and isinstance(release_row.index_contract_json, dict)
+            else dict(DEFAULT_RELEASE_DEFINITION["index_contract"])
+        )
+        vector_target = resolve_vector_target(
+            effective_contract,
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            generation=active_generation,
+        )
+        explicit_embedding_model = explicit_embedding_model or vector_target.model
+        embedding_dim = vector_target.dimensions or embedding_dim
 
         retrieve_profiles = release_definition.get("retrieve_profiles", {})
         if isinstance(retrieve_profiles, dict) and profile in retrieve_profiles:
@@ -1049,6 +1242,43 @@ async def execute_retrieval(
             known_visibility_map.update(visibility_map)
             return extra_hits
 
+        async def _evidence_hydrate_callback(
+            point_ids: Sequence[str],
+        ) -> dict[str, ChunkRecord]:
+            async with db_lock:
+                try:
+                    return await _hydrate_evidences_from_pg(
+                        db,
+                        tenant_id=tenant_id,
+                        kb_id=kb_id,
+                        point_ids=point_ids,
+                    )
+                finally:
+                    if db.in_transaction():
+                        await db.rollback()
+
+        async def _anchor_recall_callback(
+            query_plan: QueryPlan,
+            limit: int,
+            filter_tags: Sequence[str],
+            exclude_builds: Sequence[str],
+        ) -> list[RecallHit]:
+            async with db_lock:
+                try:
+                    return await _recall_anchors_from_pg(
+                        db,
+                        tenant_id=tenant_id,
+                        kb_id=kb_id,
+                        generation=active_generation,
+                        query_plan=query_plan,
+                        limit=limit,
+                        tag_filters=filter_tags,
+                        exclude_build_uids=exclude_builds,
+                    )
+                finally:
+                    if db.in_transaction():
+                        await db.rollback()
+
         async def _concept_recall_port(
             query_plan: QueryPlan,
             expanded_concept_uids: list[str],
@@ -1063,7 +1293,8 @@ async def execute_retrieval(
                         query_plan=query_plan,
                         expanded_concept_uids=expanded_concept_uids,
                         storage=_get_storage(),
-                        opensearch_gateway=gateway,
+                        vector_store=store,
+                        vector_target=vector_target,
                         active_generation=active_generation,
                         limit=max(int(context.get("top_k", top_k)) * 4, 20),
                     )
@@ -1115,12 +1346,14 @@ async def execute_retrieval(
             db_synonyms,
             synonyms,
         )
-        # 在执行远端向量网关与 OpenSearch 检索前释放前置只读事务，避免连接池长时间 idle in transaction
+        # 在执行远端向量网关与 Qdrant 检索前释放前置只读事务，避免连接池长时间 idle in transaction
         if db.in_transaction():
             await db.rollback()
+        has_dense_recall = any(node.op.startswith("recall.dense@") for node in compiled.nodes.values())
+        has_sparse_recall = any(node.op.startswith("recall.bm25@") for node in compiled.nodes.values())
         query_dense_vector = None
         embedding_degradation = None
-        if any(node.op.startswith(("recall.dense@", "recall.opensearch@")) for node in compiled.nodes.values()):
+        if has_dense_recall:
             query_dense_vector, embedding_degradation = await _resolve_online_query_dense_vector(
                 query=query,
                 model_gateway=active_model_gateway,
@@ -1128,11 +1361,24 @@ async def execute_retrieval(
                 query_instruction=query_instruction,
                 expected_dim=embedding_dim,
             )
+            if query_dense_vector is None and not vector_target.allow_lexical_fallback:
+                raise CustomException(
+                    status_code=503,
+                    detail="方案要求语义召回且禁止词法降级，查询向量不可用",
+                    custom_code=50310,
+                    data={
+                        "error_code": "SEMANTIC_REQUIRED_EMBEDDING_UNAVAILABLE",
+                        "fail_closed": True,
+                        "reason": embedding_degradation or "embedding_unavailable",
+                    },
+                )
 
         handlers = build_retrieve_handlers(
-            opensearch_gateway=gateway,
+            vector_store=store,
             model_gateway=active_model_gateway,
             reranker_model=reranker_model,
+            evidence_hydrate_callback=_evidence_hydrate_callback,
+            anchor_recall_callback=_anchor_recall_callback,
             visibility_gate_callback=_visibility_gate_callback,
             amends_callback=_amends_callback,
             hierarchy_ref_walk_callback=_hierarchy_ref_walk_callback,
@@ -1144,7 +1390,13 @@ async def execute_retrieval(
                 "tenant_id": tenant_id,
                 "kb_id": kb_id,
                 "active_generation": active_generation,
-                "qdrant": qdrant,
+                "vector_target": vector_target,
+                "embedding_dim": embedding_dim,
+                "embedding_model": embedding_model,
+                "_allow_lexical_fallback": vector_target.allow_lexical_fallback,
+                "_coalesce_hybrid_batch": bool(has_dense_recall and has_sparse_recall),
+                "_has_dense_recall": has_dense_recall,
+                "_has_sparse_recall": has_sparse_recall,
                 "top_k": top_k,
                 "dpp_top_k": max(top_k * 2, 16),
                 "mmr_top_k": max(top_k * 2, 16),
@@ -1275,7 +1527,7 @@ async def execute_retrieval(
             exec_context=exec_context,
             evidence_set=evidence_set,
         )
-        retrieval_backend = str(exec_context.get("_retrieval_backend") or "opensearch")
+        retrieval_backend = str(exec_context.get("_retrieval_backend") or "qdrant")
         normalized_citations: list[dict[str, Any]] = []
         for item in evidence_set.citations:
             cit = dict(item)
@@ -1289,7 +1541,7 @@ async def execute_retrieval(
         meta_payload: dict[str, Any] = {
             "citations": normalized_citations,
             "retrieval_backend": retrieval_backend,
-            "vector_provider": "qdrant" if qdrant else "opensearch",
+            "vector_provider": vector_target.provider,
             "active_generation": active_generation,
             "degraded": degraded,
             "degradation_reasons": degradation_reasons,
@@ -1346,8 +1598,8 @@ async def execute_retrieval(
     except (SQLAlchemyError, OSError) as exc:
         raise_pg_unavailable(exc, stage="execute_retrieval")
     finally:
-        if owns_gateway and gateway is not None:
-            await gateway.close()
+        if owns_store and store is not None:
+            await store.close()
         if owns_model_gateway and active_model_gateway is not None:
             await active_model_gateway.close()
         if owns_storage and active_storage is not None:
@@ -1515,7 +1767,7 @@ async def execute_dify_retrieval(
     allow_historical: bool = False,
     authorized_kb_ids: frozenset[str] | None = None,
     storage_client: RustFSClient | None = None,
-    opensearch_gateway: OpenSearchGateway | None = None,
+    vector_store: HybridVectorStore | None = None,
     model_gateway: ModelGatewayClient | None = None,
     settings: BaseConfig | None = None,
 ) -> list[dict[str, Any]]:
@@ -1535,7 +1787,7 @@ async def execute_dify_retrieval(
         allow_historical=allow_historical,
         authorized_kb_ids=authorized_kb_ids,
         storage_client=storage_client,
-        opensearch_gateway=opensearch_gateway,
+        vector_store=vector_store,
         model_gateway=model_gateway,
         settings=settings,
     )

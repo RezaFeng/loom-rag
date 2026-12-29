@@ -397,17 +397,17 @@ def test_pr02_ac04_sequential_dependency_failure_and_recovery_matrix(
     isolated_db: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """PR02-AC04: 逐个模拟 database/redis/rustfs/opensearch 与可选 model_gateway 故障与恢复，校验 live/ready 区分与受损能力上报。"""
+    """PR02-AC04: 逐个模拟 database/redis/rustfs/qdrant 与可选 model_gateway 故障与恢复，校验 live/ready 区分与受损能力上报。"""
     del isolated_db
     fake_redis = _ToggleablePingClient(name="redis", raise_on_fail=True)
     fake_rustfs = _ToggleablePingClient(name="rustfs", raise_on_fail=False)
-    fake_opensearch = _ToggleablePingClient(name="opensearch", raise_on_fail=True)
+    fake_qdrant = _ToggleablePingClient(name="qdrant", raise_on_fail=True)
     fake_model_gateway = _ToggleablePingClient(name="model_gateway", raise_on_fail=False)
 
     monkeypatch.setattr(lifespan, "create_redis_connection_pool", AsyncMock(return_value=fake_redis))
     monkeypatch.setattr(lifespan, "close_redis_connection_pool", AsyncMock())
     monkeypatch.setattr(lifespan.RustFSClient, "from_settings", classmethod(lambda cls, cfg, sync_runner=None: fake_rustfs))
-    monkeypatch.setattr(lifespan.OpenSearchGateway, "from_settings", classmethod(lambda cls, cfg: fake_opensearch))
+    monkeypatch.setattr(lifespan.QdrantHybridVectorStore, "from_settings", classmethod(lambda cls, cfg=None: fake_qdrant))
     monkeypatch.setattr(
         lifespan.ModelGatewayClient,
         "from_settings",
@@ -419,7 +419,8 @@ def test_pr02_ac04_sequential_dependency_failure_and_recovery_matrix(
             ENV="test",
             REDIS_ENABLED=True,
             RUSTFS_ENABLED=True,
-            OPENSEARCH_ENABLED=True,
+            QDRANT_ENABLED=True,
+            QDRANT_URL="http://127.0.0.1:6333",
             MODEL_GATEWAY_BASE_URL="http://model-gateway.local",
             KB_VISION_PROVIDERS=["paddleocr"],
         ),
@@ -458,11 +459,11 @@ def test_pr02_ac04_sequential_dependency_failure_and_recovery_matrix(
         assert db_recovered.json()["data"]["ready"] is True
         assert db_recovered.json()["data"]["status"] == ServiceStatus.OK.value
 
-        # 2. redis / rustfs / opensearch 逐个故障与恢复
+        # 2. redis / rustfs / qdrant 逐个故障与恢复
         required_clients = (
             ("redis", fake_redis),
             ("rustfs", fake_rustfs),
-            ("opensearch", fake_opensearch),
+            ("qdrant", fake_qdrant),
         )
         for dep_name, fake_client in required_clients:
             fake_client.healthy = False
@@ -665,9 +666,10 @@ def test_pr02_ac05_trace_propagation_redaction_and_strict_offline_docs(
         ),
         (
             {
-                "OPENSEARCH_ENABLED": False,
+                "QDRANT_ENABLED": False,
+                "QDRANT_URL": "",
             },
-            "opensearch",
+            "qdrant",
         ),
     ],
 )
@@ -682,7 +684,8 @@ def test_pr02_ac06_strict_integration_config_fails_fast_on_any_missing_dependenc
         "DB_BACKEND": "postgresql",
         "REDIS_ENABLED": True,
         "RUSTFS_ENABLED": True,
-        "OPENSEARCH_ENABLED": True,
+        "QDRANT_ENABLED": True,
+        "QDRANT_URL": "http://127.0.0.1:6333",
     }
     base_strict.update(override_kwargs)
     broken_cfg = BaseConfig(**base_strict)
@@ -699,7 +702,8 @@ def test_pr02_ac06_strict_integration_passes_when_complete_and_ci_splits_jobs() 
         DB_BACKEND="postgresql",
         REDIS_ENABLED=True,
         RUSTFS_ENABLED=True,
-        OPENSEARCH_ENABLED=True,
+        QDRANT_ENABLED=True,
+        QDRANT_URL="http://127.0.0.1:6333",
     )
     lifespan.validate_strict_integration_config(full_strict_cfg)
 
@@ -709,7 +713,8 @@ def test_pr02_ac06_strict_integration_passes_when_complete_and_ci_splits_jobs() 
         DB_BACKEND="sqlite",
         REDIS_ENABLED=False,
         RUSTFS_ENABLED=False,
-        OPENSEARCH_ENABLED=False,
+        QDRANT_ENABLED=False,
+        QDRANT_URL="",
     )
     lifespan.validate_strict_integration_config(non_strict_cfg)
 
@@ -728,7 +733,7 @@ def test_pr02_ac06_strict_integration_passes_when_complete_and_ci_splits_jobs() 
     assert "KB_STRICT_INTEGRATION" in step_runs
     assert "preflight" in step_runs
     for missing_flag in (
-        "OPENSEARCH_ENABLED=false",
+        "QDRANT_ENABLED=false",
         "DB_BACKEND=sqlite",
         "REDIS_ENABLED=false",
         "RUSTFS_ENABLED=false",
@@ -1235,26 +1240,26 @@ def test_p1_01_lockfile_drift_detection() -> None:
         )
 
 
-def test_p1_2_strict_integration_opensearch_forbids_silent_local_fallback(
+def test_p1_2_strict_integration_qdrant_forbids_silent_local_fallback(
     isolated_db: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """P1-2: 验证 KB_STRICT_INTEGRATION=True 且 OpenSearch 检索失败时直接返回 503/50310，禁止静默回退本地索引。"""
+    """P1-2: 验证 KB_STRICT_INTEGRATION=True 且 Qdrant 检索失败时直接返回 503/50310，禁止静默回退本地索引。"""
     del isolated_db
     fake_redis = _ToggleablePingClient(name="redis")
     fake_rustfs = _ToggleablePingClient(name="rustfs")
 
-    class _FailingSearchOpenSearch:
-        """启动探活成功但执行检索必抛异常的 OpenSearch 替身。"""
+    class _FailingSearchVectorStore:
+        """启动探活成功但执行检索必抛异常的 Qdrant 向量存储替身。"""
 
-        async def ping(self) -> bool:
+        async def ping(self) -> dict[str, Any]:
             """模拟启动时连通性正常。"""
-            return True
+            return {"status": "ok", "provider": "qdrant", "collections": 0}
 
-        async def search(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        async def search_hybrid(self, *args: Any, **kwargs: Any) -> Any:
             """模拟检索期集群断联异常。"""
             del args, kwargs
-            raise ConnectionError("opensearch cluster unreachable during retrieve")
+            raise ConnectionError("qdrant cluster unreachable during retrieve")
 
         async def close(self) -> None:
             """空关闭回调。"""
@@ -1264,13 +1269,14 @@ def test_p1_2_strict_integration_opensearch_forbids_silent_local_fallback(
     monkeypatch.setenv("DB_BACKEND", "postgresql")
     monkeypatch.setenv("REDIS_ENABLED", "true")
     monkeypatch.setenv("RUSTFS_ENABLED", "true")
-    monkeypatch.setenv("OPENSEARCH_ENABLED", "true")
+    monkeypatch.setenv("QDRANT_ENABLED", "true")
+    monkeypatch.setenv("QDRANT_URL", "http://127.0.0.1:6333")
     config_module.get_config.cache_clear()
 
     monkeypatch.setattr(lifespan, "create_redis_connection_pool", AsyncMock(return_value=fake_redis))
     monkeypatch.setattr(lifespan, "close_redis_connection_pool", AsyncMock())
     monkeypatch.setattr(lifespan.RustFSClient, "from_settings", classmethod(lambda cls, cfg, sync_runner=None: fake_rustfs))
-    monkeypatch.setattr(lifespan.OpenSearchGateway, "from_settings", classmethod(lambda cls, cfg: _FailingSearchOpenSearch()))
+    monkeypatch.setattr(lifespan.QdrantHybridVectorStore, "from_settings", classmethod(lambda cls, cfg=None: _FailingSearchVectorStore()))
 
     app = create_app(
         BaseConfig(
@@ -1279,33 +1285,34 @@ def test_p1_2_strict_integration_opensearch_forbids_silent_local_fallback(
             DB_BACKEND="postgresql",
             REDIS_ENABLED=True,
             RUSTFS_ENABLED=True,
-            OPENSEARCH_ENABLED=True,
+            QDRANT_ENABLED=True,
+            QDRANT_URL="http://127.0.0.1:6333",
         ),
     )
 
     with TestClient(app) as client:
-        # 预置一篇 ACTIVE 文档使检索进入真实 OpenSearch 召回路径（非空库短路）
+        # 预置一篇 ACTIVE 文档使检索进入真实 Qdrant 召回路径（非空库短路）
         async def _seed_active_doc() -> None:
-            """写入一条 ACTIVE 文档记录以触发 OpenSearch 召回路径。"""
+            """写入一条 ACTIVE 文档记录以触发 Qdrant 召回路径。"""
             async with db_session.AsyncSessionLocal() as seed_db:
-                await ensure_default_binding(seed_db, "tenant-strict-os", "kb-strict-os")
+                await ensure_default_binding(seed_db, "tenant-strict-qdrant", "kb-strict-qdrant")
                 seed_db.add(
                     KbDocument(
-                        doc_uid="doc-strict-os-001",
-                        tenant_id="tenant-strict-os",
-                        kb_id="kb-strict-os",
-                        client_doc_id="strict-os-doc",
-                        title="Strict OpenSearch Test Doc",
+                        doc_uid="doc-strict-qdrant-001",
+                        tenant_id="tenant-strict-qdrant",
+                        kb_id="kb-strict-qdrant",
+                        client_doc_id="strict-qdrant-doc",
+                        title="Strict Qdrant Test Doc",
                         mime_type="text/markdown",
                         doc_sha256="a" * 64,
                         latest_version=1,
                         active_version=1,
-                        active_build_uid="build-strict-os-001",
+                        active_build_uid="build-strict-qdrant-001",
                         lifecycle_status=DocumentLifecycleStatus.ACTIVE.value,
                         ingest_status=DocumentIngestStatus.COMPLETED.value,
                         processing_epoch=1,
                         crash_count=0,
-                        raw_object_key="raw/aa/strict-os-doc",
+                        raw_object_key="raw/aa/strict-qdrant-doc",
                     ),
                 )
                 await seed_db.commit()
@@ -1315,9 +1322,9 @@ def test_p1_2_strict_integration_opensearch_forbids_silent_local_fallback(
         resp = client.post(
             "/v1/retrieve",
             headers={
-                "X-Tenant-ID": "tenant-strict-os",
-                "X-KB-ID": "kb-strict-os",
-                "X-Authorized-KB-IDs": "kb-strict-os",
+                "X-Tenant-ID": "tenant-strict-qdrant",
+                "X-KB-ID": "kb-strict-qdrant",
+                "X-Authorized-KB-IDs": "kb-strict-qdrant",
             },
             json={
                 "query": "信息安全风险评估要求",

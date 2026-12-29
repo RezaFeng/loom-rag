@@ -38,6 +38,7 @@ from app.services.ingestion.mutations import complete_run_in_tx
 from app.services.publication.mutations import (
     advance_outbox_target_delivery,
     allocate_staging_build,
+    count_build_chunk_evidences,
     discard_unreleased_build,
     enqueue_outbox_event_in_tx,
     mark_build_indexing,
@@ -202,8 +203,26 @@ async def verify_build_index(
             data=build,
         )
 
-    qdrant = await build_vector_target(db, build)
-    target_mismatch = qdrant is not None and (proof.verified_targets != qdrant.targets or proof.vector_dim != qdrant.dimensions)
+    target = await build_vector_target(db, build)
+    pg_evidence_count = await count_build_chunk_evidences(
+        db,
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        build_uid=build_uid,
+    )
+    if pg_evidence_count != proof.expected_chunk_count:
+        return TransitionResult(
+            applied=False,
+            conflict_kind=TransitionConflictKind.STATE_CONFLICT,
+            reason=f"pg_chunk_evidence_count_mismatch(pg={pg_evidence_count},expected={proof.expected_chunk_count})",
+            error_code="INDEX_PROOF_CHUNK_MISMATCH",
+            stage="indexing",
+            retryable=True,
+            trace_id=trace_id,
+            data=build,
+        )
+
+    target_mismatch = tuple(proof.verified_targets) != target.verified_targets or proof.vector_dim != target.dimensions
     if target_mismatch or not proof.targets_verified or not proof.refresh_visible or not proof.verified_targets:
         return TransitionResult(
             applied=False,
@@ -587,14 +606,21 @@ async def publish_verified_build(
             retryable=False,
             trace_id=trace_id,
         )
-    qdrant = await build_vector_target(db, build)
+    target = await build_vector_target(db, build)
+    pg_evidence_count = await count_build_chunk_evidences(
+        db,
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        build_uid=build_uid,
+    )
     verification = (build.manifest_json or {}).get("index_verification", {})
-    invalid_target = qdrant is not None and (
-        verification.get("verified_targets") != list(qdrant.targets)
+    invalid_target = (
+        verification.get("verified_targets") != list(target.verified_targets)
         or verification.get("build_uid") != build_uid
-        or verification.get("vector_dim") != qdrant.dimensions
+        or verification.get("vector_dim") != target.dimensions
         or verification.get("generation") != target_generation
         or verification.get("chunk_count") != build.chunk_count
+        or pg_evidence_count != int(build.chunk_count or 0)
         or not verification.get("refresh_visible")
     )
     observed_build_status = str(build.build_status)

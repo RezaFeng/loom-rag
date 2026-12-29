@@ -39,10 +39,14 @@ from app.documents.window_runner import (
     WindowBudgetConfig,
 )
 from app.integrations.model_gateway import ModelGatewayClient
-from app.integrations.opensearch import DEFAULT_DENSE_VECTOR_DIM, OpenSearchGateway
-from app.integrations.qdrant import QdrantTarget
+from app.integrations.qdrant import QdrantHybridVectorStore
 from app.integrations.qos import QoSGovernor
 from app.integrations.storage import RustFSClient
+from app.integrations.vector_store import (
+    DEFAULT_DENSE_VECTOR_DIM,
+    HybridVectorStore,
+    resolve_vector_target,
+)
 from app.integrations.vision_spi import VisionProviderRegistry
 from app.models.document import KbDocument, KbDocVersion, KbIngestRun
 from app.models.release import KbRelease
@@ -500,7 +504,7 @@ async def run_ingest_worker_job(
     lease_ttl_seconds: int = DEFAULT_LEASE_TTL_SECONDS,
     heartbeat_interval_seconds: float = DEFAULT_HEARTBEAT_INTERVAL_SECONDS,
     storage_client: RustFSClient | None = None,
-    opensearch_gateway: OpenSearchGateway | None = None,
+    vector_store: HybridVectorStore | None = None,
     model_gateway: ModelGatewayClient | None = None,
     vision_registry: VisionProviderRegistry | None = None,
     qos_governor: QoSGovernor | None = None,
@@ -744,7 +748,12 @@ async def run_ingest_worker_job(
             ).scalar_one_or_none()
             if release is None:
                 raise PermanentIngestError(error_code="MISSING_RELEASE", detail="受理时绑定的发布方案不存在")
-            qdrant = QdrantTarget.resolve(release.index_contract_json, tenant_id, kb_id, generation, cfg)
+            vector_target = resolve_vector_target(
+                release.index_contract_json,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                generation=generation,
+            )
 
         hook_ctx = {
             "tenant_id": tenant_id,
@@ -1121,15 +1130,15 @@ async def run_ingest_worker_job(
                 "checkpoint_metrics": checkpoint_store.metrics(),
             }
 
-        # 7. 事务外写入真实 OpenSearch、逐项校验与刷新可见性核验（PR07-AC01/AC02，闭环 PR06-DOM-002）。
-        effective_opensearch: OpenSearchGateway | None = opensearch_gateway
-        owns_opensearch = False
-        if effective_opensearch is None and getattr(cfg, "OPENSEARCH_ENABLED", False):
-            effective_opensearch = OpenSearchGateway.from_settings(cfg)
-            owns_opensearch = True
+        # 7. 事务外写入真实 Qdrant 单引擎与 PG kb_chunk_evidences，并逐项核验双端可见性（PR23）。
+        effective_store: HybridVectorStore | None = vector_store
+        owns_store = False
+        if effective_store is None and (getattr(cfg, "QDRANT_ENABLED", False) or str(getattr(cfg, "QDRANT_URL", "")).strip()):
+            effective_store = QdrantHybridVectorStore.from_settings(cfg)
+            owns_store = True
 
-        embedding_model = str(getattr(cfg, "MODEL_EMBEDDING_NAME", "") or "").strip()
-        embedding_dim = max(
+        embedding_model = str(getattr(cfg, "MODEL_EMBEDDING_NAME", "") or "").strip() or vector_target.model
+        embedding_dim = vector_target.dimensions or max(
             1,
             int(getattr(cfg, "MODEL_EMBEDDING_DIMENSIONS", DEFAULT_DENSE_VECTOR_DIM) or DEFAULT_DENSE_VECTOR_DIM),
         )
@@ -1138,15 +1147,16 @@ async def run_ingest_worker_job(
             return await _renew_once(stage=stage_name, progress_pct=pct)
 
         try:
-            if effective_opensearch is None:
+            if effective_store is None:
                 raise TransientIngestError(
-                    error_code="OPENSEARCH_UNAVAILABLE",
-                    detail="OpenSearch 未启用或未注入，PR14 单轨架构禁止降级至进程内内存索引",
+                    error_code="VECTOR_STORE_UNAVAILABLE",
+                    detail="Qdrant 混合向量存储未启用或未注入，禁止降级至进程内内存索引",
                 )
             try:
                 batch_res = await index_and_verify_build(
-                    effective_opensearch,
-                    qdrant=qdrant,
+                    effective_store,
+                    target=vector_target,
+                    session_factory=session_factory,
                     tenant_id=tenant_id,
                     kb_id=kb_id,
                     doc_uid=doc_uid,
@@ -1177,24 +1187,24 @@ async def run_ingest_worker_job(
                 ) from exc
             except Exception as exc:
                 raise TransientIngestError(
-                    error_code="OPENSEARCH_UNAVAILABLE",
-                    detail=f"OpenSearch 索引写入或核验失败: {exc}",
+                    error_code="VECTOR_STORE_UNAVAILABLE",
+                    detail=f"Qdrant 混合索引写入或核验失败: {exc}",
                 ) from exc
 
             if not batch_res.verified or batch_res.proof is None:
-                if batch_res.permanent_failures:
+                if batch_res.permanent_failure:
                     raise PermanentIngestError(
-                        error_code=batch_res.error_code or "OPENSEARCH_BULK_PERMANENT_FAILURE",
-                        detail=batch_res.error_detail or "OpenSearch Bulk 永久失败，阻止 VERIFIED",
+                        error_code=batch_res.error_code or "VECTOR_STORE_PERMANENT_FAILURE",
+                        detail=batch_res.error_detail or "向量写入永久失败，阻止 VERIFIED",
                     )
                 raise TransientIngestError(
-                    error_code=batch_res.error_code or "OPENSEARCH_INDEX_UNVERIFIED",
-                    detail=batch_res.error_detail or "OpenSearch 索引写入或刷新核验未通过，阻止 VERIFIED",
+                    error_code=batch_res.error_code or "INDEX_VERIFICATION_FAILED",
+                    detail=batch_res.error_detail or "Qdrant 与 PG 证据核验未通过，阻止 VERIFIED",
                 )
             proof = batch_res.proof
         finally:
-            if owns_opensearch and effective_opensearch is not None:
-                await effective_opensearch.close()
+            if owns_store and effective_store is not None:
+                await effective_store.close()
 
         await _invoke_hook(before_stage_hook, "publishing", hook_ctx)
         final_cp_patch: dict[str, Any] = {

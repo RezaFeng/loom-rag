@@ -33,14 +33,14 @@ from app.core.enums import (
 from app.documents.chunker import chunk_unified_dom
 from app.documents.docpack import DocPackRangeReader
 from app.integrations.model_gateway import ModelGatewayClient
-from app.integrations.opensearch import (
-    OpenSearchGateway,
-    build_chunk_index_name,
-    ensure_chunk_index,
-)
-from app.integrations.qdrant import QdrantTarget, freeze_vector_contract
+from app.integrations.qdrant import QdrantHybridVectorStore
 from app.integrations.qos import QoSGovernor
 from app.integrations.storage import RustFSClient
+from app.integrations.vector_store import (
+    HybridVectorStore,
+    freeze_vector_contract,
+    resolve_vector_target,
+)
 from app.models.base import shanghai_now
 from app.models.document import KbActivePointer, KbDocBuild, KbDocTree, KbDocument, KbIngestRun
 from app.models.release import KbBinding, KbRelease
@@ -56,8 +56,12 @@ from app.services.publication.chunk_loader import (
 )
 from app.services.publication.indexer import build_chunk_doc_id, index_and_verify_build
 from app.services.publication.mutations import (
+    count_build_chunk_evidences,
+    count_generation_chunk_evidences,
     delete_active_pointer_for_generation_in_tx,
+    delete_build_chunk_evidences_in_tx,
     persist_backfill_artifacts_in_tx,
+    prune_page_chunk_evidences_in_tx,
     register_backfill_published_build_in_tx,
     upsert_active_pointer_for_generation_in_tx,
 )
@@ -885,7 +889,7 @@ async def run_backfill_batch(
     db: AsyncSession,
     *,
     storage: RustFSClient,
-    opensearch_gateway: OpenSearchGateway,
+    vector_store: HybridVectorStore,
     model_gateway: ModelGatewayClient,
     batch_size: int = 16,
     qos_governor: QoSGovernor | None = None,
@@ -925,7 +929,7 @@ async def run_backfill_batch(
             if deferred:
                 raise deferred
         return await _process_backfill_page(
-            db, binding=binding, claim=claim, storage=storage, opensearch_gateway=opensearch_gateway, model_gateway=model_gateway, batch_size=batch_size
+            db, binding=binding, claim=claim, storage=storage, vector_store=vector_store, model_gateway=model_gateway, batch_size=batch_size
         )
     except Exception as exc:
         await db.rollback()
@@ -953,7 +957,7 @@ async def _process_backfill_page(
     binding: KbBinding,
     claim: str,
     storage: RustFSClient,
-    opensearch_gateway: OpenSearchGateway,
+    vector_store: HybridVectorStore,
     model_gateway: ModelGatewayClient,
     batch_size: int,
 ) -> WatermarkCatchUpResult:
@@ -974,7 +978,12 @@ async def _process_backfill_page(
     ).scalar_one_or_none()
     if target_release_row is None or target_release_row.release_status != ReleaseStatus.PUBLISHED.value:
         raise CustomException(status_code=409, detail="回填方案不可用", custom_code=40912)
-    qdrant = QdrantTarget.resolve(target_release_row.index_contract_json, tenant_id, kb_id, target_generation)
+    target = resolve_vector_target(
+        target_release_row.index_contract_json,
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        generation=target_generation,
+    )
     target_release_def = target_release_row.definition_json
     embedding = target_release_row.index_contract_json["embedding"]
     effective_embedding_model = str(embedding["model"])
@@ -1013,18 +1022,11 @@ async def _process_backfill_page(
         .all()
     }
 
-    # 释放初始只读事务，避免在外部 OpenSearch ensure_chunk_index I/O 期间持有 idle in transaction。
+    # 释放初始只读事务，避免在外部 Qdrant ensure_target I/O 期间持有 idle in transaction。
     if db.in_transaction():
         await db.commit()
 
-    index_name = qdrant.index if qdrant else build_chunk_index_name(tenant_id, kb_id)
-    await ensure_chunk_index(
-        opensearch_gateway,
-        tenant_id=tenant_id,
-        kb_id=kb_id,
-        dimension=effective_embedding_dim,
-        qdrant=qdrant,
-    )
+    await vector_store.ensure_target(target)
 
     synced_doc_uids: list[str] = []
     replaced_doc_uids: list[str] = []
@@ -1039,7 +1041,7 @@ async def _process_backfill_page(
         is_active = str(doc.lifecycle_status) == DocumentLifecycleStatus.ACTIVE.value and int(doc.active_version or 0) > 0
 
         if not is_active:
-            # 已删除/废止/级联替代文档：清理目标代际指针与 OpenSearch 切块，确保零复活。
+            # 已删除/废止/级联替代文档：清理目标代际指针、PG 证据行与 Qdrant 向量点，确保零复活。
             old_build_uid = await delete_active_pointer_for_generation_in_tx(
                 db,
                 tenant_id=tenant_id,
@@ -1047,26 +1049,17 @@ async def _process_backfill_page(
                 doc_uid=doc_uid,
                 generation=int(target_generation),
             )
+            deleted_pg = 0
+            if old_build_uid:
+                deleted_pg = await delete_build_chunk_evidences_in_tx(
+                    db,
+                    tenant_id=tenant_id,
+                    kb_id=kb_id,
+                    build_uid=old_build_uid,
+                )
             await db.commit()
-            delete_res = await opensearch_gateway.delete_by_query(
-                index=index_name,
-                body={
-                    "query": {
-                        "bool": {
-                            "filter": [
-                                {"term": {"tenant_id": tenant_id}},
-                                {"term": {"kb_id": kb_id}},
-                                {"term": {"doc_uid": doc_uid}},
-                                {"term": {"generation": int(target_generation)}},
-                            ],
-                        },
-                    },
-                },
-                refresh=True,
-            )
-            if qdrant and old_build_uid:
-                await qdrant.delete_build(old_build_uid)
-            if old_build_uid is not None or int(delete_res.get("deleted") or 0) > 0:
+            deleted_vec = await vector_store.delete_build(target, build_uid=old_build_uid) if old_build_uid else 0
+            if old_build_uid is not None or deleted_pg > 0 or deleted_vec > 0:
                 removed_doc_uids.append(doc_uid)
             continue
 
@@ -1100,7 +1093,7 @@ async def _process_backfill_page(
         if source_build is None:
             raise CustomException(status_code=409, detail="生效源构建缺失", custom_code=40913)
 
-        # 活跃文档：校验目标代际指针版本与 OpenSearch 块数是否一致。
+        # 活跃文档：校验目标代际指针版本、PG 证据表与 Qdrant 点数是否一致。
         need_sync = False
         is_replacement = False
         if existing_ptr is None:
@@ -1129,26 +1122,26 @@ async def _process_backfill_page(
             ):
                 need_sync = True
             else:
-                os_count = await opensearch_gateway.count_documents(
-                    index=index_name,
-                    body={
-                        "query": {
-                            "bool": {
-                                "filter": [
-                                    {"term": {"tenant_id": tenant_id}},
-                                    {"term": {"kb_id": kb_id}},
-                                    {"term": {"generation": int(target_generation)}},
-                                    {"term": {"build_uid": str(existing_ptr.active_build_uid)}},
-                                ],
-                            },
-                        },
-                    },
+                pg_count = await count_build_chunk_evidences(
+                    db,
+                    tenant_id=tenant_id,
+                    kb_id=kb_id,
+                    build_uid=str(existing_ptr.active_build_uid),
                 )
-                if os_count != expected_chunk_count:
+                if db.in_transaction():
+                    await db.commit()
+                if pg_count != expected_chunk_count:
                     need_sync = True
-                elif qdrant:
+                else:
                     expected_ids = {build_chunk_doc_id(existing_ptr.active_build_uid, i): i for i in range(expected_chunk_count)}
-                    need_sync = not await qdrant.verify(existing_ptr.active_build_uid, doc_uid, doc.active_version, expected_ids)
+                    need_sync = not await vector_store.verify_build(
+                        target,
+                        build_uid=existing_ptr.active_build_uid,
+                        doc_uid=doc_uid,
+                        doc_version=int(doc.active_version),
+                        expected_chunks=expected_ids,
+                        non_empty_sparse_ids=(),
+                    )
 
         if not need_sync:
             continue
@@ -1170,8 +1163,9 @@ async def _process_backfill_page(
             await db.commit()
 
         batch_res = await index_and_verify_build(
-            opensearch_gateway,
-            qdrant=qdrant,
+            vector_store,
+            target=target,
+            db=db,
             tenant_id=tenant_id,
             kb_id=kb_id,
             doc_uid=doc_uid,
@@ -1193,10 +1187,9 @@ async def _process_backfill_page(
         await _lock_claim(db, binding.id, claim)
         current = await db.scalar(select(KbDocument).where(KbDocument.id == doc.id).with_for_update().execution_options(populate_existing=True))
         if current is None or current.lifecycle_status != DocumentLifecycleStatus.ACTIVE.value or current.active_version != source_build.doc_version:
+            await delete_build_chunk_evidences_in_tx(db, tenant_id=tenant_id, kb_id=kb_id, build_uid=new_build_uid)
             await db.commit()
-            if qdrant:
-                await qdrant.delete_build(new_build_uid)
-            await opensearch_gateway.delete_by_query(index=index_name, body={"query": {"term": {"build_uid": new_build_uid}}}, refresh=True)
+            await vector_store.delete_build(target, build_uid=new_build_uid)
             continue
         await register_backfill_published_build_in_tx(
             db,
@@ -1250,25 +1243,14 @@ async def _process_backfill_page(
         await db.commit()
 
         if replaced_old_build_uid is not None:
-            if qdrant:
-                await qdrant.delete_build(replaced_old_build_uid)
-            await opensearch_gateway.delete_by_query(
-                index=index_name,
-                body={
-                    "query": {
-                        "bool": {
-                            "filter": [
-                                {"term": {"tenant_id": tenant_id}},
-                                {"term": {"kb_id": kb_id}},
-                                {"term": {"doc_uid": doc_uid}},
-                                {"term": {"generation": int(target_generation)}},
-                                {"term": {"build_uid": replaced_old_build_uid}},
-                            ],
-                        },
-                    },
-                },
-                refresh=True,
+            await delete_build_chunk_evidences_in_tx(
+                db,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                build_uid=replaced_old_build_uid,
             )
+            await db.commit()
+            await vector_store.delete_build(target, build_uid=replaced_old_build_uid)
 
         synced_doc_uids.append(doc_uid)
         if is_replacement:
@@ -1287,33 +1269,30 @@ async def _process_backfill_page(
             )
         )
     )
+    if page_ids:
+        await prune_page_chunk_evidences_in_tx(
+            db,
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            generation=target_generation,
+            doc_uids=page_ids,
+            retained_build_uids=retained,
+        )
     await db.commit()
     if page_ids:
-        if qdrant:
-            await qdrant.prune_page(page_ids, retained)
-        filters = [
-            {"term": {"tenant_id": tenant_id}},
-            {"term": {"kb_id": kb_id}},
-            {"term": {"generation": target_generation}},
-            {"terms": {"doc_uid": page_ids}},
-        ]
-        query: dict[str, Any] = {"filter": filters}
-        if retained:
-            query["must_not"] = [{"terms": {"build_uid": retained}}]
-        await opensearch_gateway.delete_by_query(index=index_name, body={"query": {"bool": query}}, refresh=True)
+        await vector_store.prune_page(target, doc_uids=page_ids, retained_build_uids=retained)
 
     last_page = len(page_docs) < batch_size
     rescheduled_runs: list[tuple[str, str]] = []
     indexed_chunk_count = 0
     parity = False
     if last_page:
-        _, _, details = await check_generation_readiness(
-            db, opensearch_gateway=opensearch_gateway, tenant_id=tenant_id, kb_id=kb_id, target_generation=target_generation
-        )
-        indexed_chunk_count = details["actual_indexed_chunks"]
+        _, _, details = await check_generation_readiness(db, vector_store=vector_store, tenant_id=tenant_id, kb_id=kb_id, target_generation=target_generation)
+        indexed_chunk_count = int(details["actual_indexed_chunks"] or 0)
         parity = (
             not any(details[key] for key in ("missing_docs", "stale_version_docs", "lingering_deleted_docs"))
             and indexed_chunk_count == details["expected_chunk_count"]
+            and int(details.get("pg_evidence_count") or 0) == details["expected_chunk_count"]
         )
     locked = await _lock_claim(db, binding.id, claim)
     if parity:
@@ -1365,12 +1344,12 @@ async def _process_backfill_page(
 async def check_generation_readiness(
     db: AsyncSession,
     *,
-    opensearch_gateway: OpenSearchGateway | None,
+    vector_store: HybridVectorStore | None,
     tenant_id: str,
     kb_id: str,
     target_generation: int,
 ) -> tuple[bool, list[str], dict[str, Any]]:
-    """校验目标代际是否已完全追平增量积压且 OpenSearch 切块总数完整，缺块或未追平时返回拒绝原因。"""
+    """校验目标代际是否已完全追平增量积压且 Qdrant 点数与 PG 证据行数双端完整。"""
     reasons: list[str] = []
 
     scope = (KbDocument.tenant_id == tenant_id, KbDocument.kb_id == kb_id)
@@ -1453,9 +1432,21 @@ async def check_generation_readiness(
     if db.in_transaction():
         await db.commit()
 
-    qdrant = await generation_vector_target(db, tenant_id, kb_id, target_generation)
+    target = await generation_vector_target(db, tenant_id, kb_id, target_generation)
+    pg_evidence_count = await count_generation_chunk_evidences(
+        db,
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        generation=int(target_generation),
+    )
     await db.commit()
-    if qdrant:
+    if pg_evidence_count != expected_total_chunks:
+        reasons.append(f"pg_evidence_count_mismatch:expected={expected_total_chunks},actual={pg_evidence_count}")
+
+    actual_indexed_chunks: int | None = None
+    if vector_store is None:
+        reasons.append("vector_store_unavailable")
+    else:
         cursor = 0
         while True:
             rows = (
@@ -1474,32 +1465,22 @@ async def check_generation_readiness(
                 break
             for row in rows:
                 expected_ids = {build_chunk_doc_id(row.build_uid, i): i for i in range(row.chunk_count)}
-                if not await qdrant.verify(row.build_uid, row.doc_uid, row.doc_version, expected_ids):
+                if not await vector_store.verify_build(
+                    target,
+                    build_uid=row.build_uid,
+                    doc_uid=row.doc_uid,
+                    doc_version=row.doc_version,
+                    expected_chunks=expected_ids,
+                    non_empty_sparse_ids=(),
+                ):
                     missing_docs.append(row.doc_uid)
                     reasons.append("qdrant_build_unverified")
                     break
             if missing_docs:
                 break
             cursor = rows[-1].id
-    actual_indexed_chunks: int | None = None
-    if opensearch_gateway is None:
-        reasons.append("opensearch_unavailable")
-    else:
-        index_name = qdrant.index if qdrant else build_chunk_index_name(tenant_id, kb_id)
-        actual_indexed_chunks = await opensearch_gateway.count_documents(
-            index=index_name,
-            body={
-                "query": {
-                    "bool": {
-                        "filter": [
-                            {"term": {"tenant_id": tenant_id}},
-                            {"term": {"kb_id": kb_id}},
-                            {"term": {"generation": int(target_generation)}},
-                        ],
-                    },
-                },
-            },
-        )
+
+        actual_indexed_chunks = await vector_store.count_points(target)
         if actual_indexed_chunks != expected_total_chunks:
             reasons.append(f"index_chunk_count_mismatch:expected={expected_total_chunks},actual={actual_indexed_chunks}")
 
@@ -1511,6 +1492,7 @@ async def check_generation_readiness(
         "pending_run_count": pending_runs,
         "expected_chunk_count": expected_total_chunks,
         "actual_indexed_chunks": actual_indexed_chunks,
+        "pg_evidence_count": pg_evidence_count,
     }
     return (not reasons, reasons, details)
 
@@ -1518,7 +1500,7 @@ async def check_generation_readiness(
 async def switch_binding_generation(
     db: AsyncSession,
     *,
-    opensearch_gateway: OpenSearchGateway | None,
+    vector_store: HybridVectorStore | None,
     tenant_id: str,
     kb_id: str,
     target_release_code: str,
@@ -1530,11 +1512,11 @@ async def switch_binding_generation(
     settings: BaseConfig | None = None,
 ) -> dict[str, Any]:
     """校验目标代际完整性与积压清零后，以严格 expected_revision CAS 原子切换生效方案与代际（PR09-AC05/AC08）。"""
-    owns_gateway = False
-    gateway = opensearch_gateway
-    if gateway is None and settings is not None and getattr(settings, "OPENSEARCH_ENABLED", False):
-        gateway = OpenSearchGateway.from_settings(settings)
-        owns_gateway = True
+    owns_store = False
+    store: HybridVectorStore | None = vector_store
+    if store is None and settings is not None and (getattr(settings, "QDRANT_ENABLED", False) or str(getattr(settings, "QDRANT_URL", "")).strip()):
+        store = QdrantHybridVectorStore.from_settings(settings)
+        owns_store = True
 
     try:
         target_release = (
@@ -1558,6 +1540,7 @@ async def switch_binding_generation(
                 detail=f"目标发布版本未处于可切换状态: status={target_release.release_status}",
                 custom_code=40912,
             )
+        freeze_vector_contract(dict(target_release.index_contract_json or {}), settings=settings)
 
         binding = (
             await db.execute(
@@ -1592,7 +1575,7 @@ async def switch_binding_generation(
 
         ready, reasons, readiness_details = await check_generation_readiness(
             db,
-            opensearch_gateway=gateway,
+            vector_store=store,
             tenant_id=tenant_id,
             kb_id=kb_id,
             target_generation=int(target_generation),
@@ -1688,14 +1671,14 @@ async def switch_binding_generation(
             "readiness": readiness_details,
         }
     finally:
-        if owns_gateway and gateway is not None:
-            await gateway.close()
+        if owns_store and store is not None:
+            await store.close()
 
 
 async def rollback_binding_generation(
     db: AsyncSession,
     *,
-    opensearch_gateway: OpenSearchGateway | None,
+    vector_store: HybridVectorStore | None,
     tenant_id: str,
     kb_id: str,
     target_release_code: str,
@@ -1707,11 +1690,11 @@ async def rollback_binding_generation(
     settings: BaseConfig | None = None,
 ) -> dict[str, Any]:
     """校验回滚目标代际已追平切换后全部新增、删除与废止变更后，通过 CAS 安全回切（PR09-AC06）。"""
-    owns_gateway = False
-    gateway = opensearch_gateway
-    if gateway is None and settings is not None and getattr(settings, "OPENSEARCH_ENABLED", False):
-        gateway = OpenSearchGateway.from_settings(settings)
-        owns_gateway = True
+    owns_store = False
+    store: HybridVectorStore | None = vector_store
+    if store is None and settings is not None and (getattr(settings, "QDRANT_ENABLED", False) or str(getattr(settings, "QDRANT_URL", "")).strip()):
+        store = QdrantHybridVectorStore.from_settings(settings)
+        owns_store = True
 
     try:
         target_release = (
@@ -1735,6 +1718,7 @@ async def rollback_binding_generation(
                 detail=f"回滚目标发布版本不可用: status={target_release.release_status}",
                 custom_code=40912,
             )
+        freeze_vector_contract(dict(target_release.index_contract_json or {}), settings=settings)
 
         binding = (
             await db.execute(
@@ -1763,7 +1747,7 @@ async def rollback_binding_generation(
 
         ready, reasons, readiness_details = await check_generation_readiness(
             db,
-            opensearch_gateway=gateway,
+            vector_store=store,
             tenant_id=tenant_id,
             kb_id=kb_id,
             target_generation=int(target_generation),
@@ -1859,8 +1843,8 @@ async def rollback_binding_generation(
             "readiness": readiness_details,
         }
     finally:
-        if owns_gateway and gateway is not None:
-            await gateway.close()
+        if owns_store and store is not None:
+            await store.close()
 
 
 __all__ = [

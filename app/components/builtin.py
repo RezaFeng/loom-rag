@@ -24,6 +24,8 @@ from app.components.parsing import build_ingest_handlers as _build_parsing_inges
 from app.components.retrieval import (
     RETRIEVAL_OPERATOR_SPECS,
     AmendsCoRecallCallback,
+    AnchorRecallCallback,
+    EvidenceHydrateCallback,
     HierarchyRefWalkCallback,
     VisibilityGateCallback,
 )
@@ -37,7 +39,7 @@ from app.documents.window_runner import (
     WindowCheckpointSink,
 )
 from app.integrations.model_gateway import ModelGatewayClient
-from app.integrations.opensearch import OpenSearchGateway
+from app.integrations.vector_store import HybridVectorStore
 from app.integrations.vision_spi import VisionProviderRegistry
 from app.pipelines.registry import (
     OperatorRegistry,
@@ -93,10 +95,12 @@ def build_ingest_handlers(
 
 
 def build_retrieve_handlers(
-    opensearch_gateway: OpenSearchGateway | None = None,
+    vector_store: HybridVectorStore | None = None,
     *,
     model_gateway: ModelGatewayClient | None = None,
     reranker_model: str = "",
+    evidence_hydrate_callback: EvidenceHydrateCallback | None = None,
+    anchor_recall_callback: AnchorRecallCallback | None = None,
     visibility_gate_callback: VisibilityGateCallback | None = None,
     amends_callback: AmendsCoRecallCallback | None = None,
     hierarchy_ref_walk_callback: HierarchyRefWalkCallback | None = None,
@@ -104,9 +108,11 @@ def build_retrieve_handlers(
 ) -> dict[str, Callable[..., Any]]:
     """构造全部内置在线检索算子（核心检索算子 + 本体检索与适用性算子）的处理函数映射表。"""
     handlers = _build_core_retrieve_handlers(
-        opensearch_gateway=opensearch_gateway,
+        vector_store=vector_store,
         model_gateway=model_gateway,
         reranker_model=reranker_model,
+        evidence_hydrate_callback=evidence_hydrate_callback,
+        anchor_recall_callback=anchor_recall_callback,
         visibility_gate_callback=visibility_gate_callback,
         amends_callback=amends_callback,
         hierarchy_ref_walk_callback=hierarchy_ref_walk_callback,
@@ -138,8 +144,10 @@ __all__ = [
     "PARSING_OPERATOR_SPECS",
     "RETRIEVAL_OPERATOR_SPECS",
     "AmendsCoRecallCallback",
+    "AnchorRecallCallback",
     "ApplicabilityRulesPort",
     "ConceptRecallPort",
+    "EvidenceHydrateCallback",
     "HierarchyRefWalkCallback",
     "OntologyExtractPort",
     "OntologyLinkPort",

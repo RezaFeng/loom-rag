@@ -72,7 +72,7 @@ class CircuitCompartment(StrEnum):
     LLM_TAGGING = "llm_tagging"
     EMBEDDING = "embedding"
     RERANKER = "reranker"
-    OPENSEARCH = "opensearch"
+    QDRANT = "qdrant"
 
 
 class CircuitState(StrEnum):

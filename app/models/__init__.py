@@ -9,6 +9,7 @@ from app.models.catalog import KbCatalog, KbDirectory
 from app.models.document import (
     KbActivePointer,
     KbBulkAdmission,
+    KbChunkEvidence,
     KbDocBuild,
     KbDocTree,
     KbDocument,
@@ -39,6 +40,7 @@ __all__ = [
     "KbBinding",
     "KbBulkAdmission",
     "KbCatalog",
+    "KbChunkEvidence",
     "KbConcept",
     "KbCredential",
     "KbDirectory",

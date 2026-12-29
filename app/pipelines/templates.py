@@ -485,96 +485,6 @@ DEFAULT_LEXICAL_RETRIEVE_PIPELINE: dict[str, Any] = {
     "output": "evidence",
 }
 
-DEFAULT_OPENSEARCH_RETRIEVE_PIPELINE: dict[str, Any] = {
-    "kind": "retrieve",
-    "name": "opensearch-hybrid",
-    "version": 1,
-    "input": "query/v1",
-    "nodes": [
-        {
-            "id": "plan",
-            "op": "query.analyze@1.0.0",
-            "from": "input",
-        },
-        {
-            "id": "routed",
-            "op": "query.route@1.0.0",
-            "from": "plan",
-        },
-        {
-            "id": "os_hybrid",
-            "op": "recall.opensearch@1.0.0",
-            "from": "routed",
-            "with": {
-                "limit": 60,
-            },
-        },
-        {
-            "id": "anchor",
-            "op": "recall.anchor@1.0.0",
-            "from": "routed",
-            "with": {
-                "limit": 20,
-            },
-            "on_unavailable": "skip",
-        },
-        {
-            "id": "fused",
-            "op": "fusion.dbsf@1.0.0",
-            "from": [
-                "os_hybrid",
-                "anchor",
-            ],
-            "with": {
-                "k": 60,
-            },
-        },
-        {
-            "id": "visible",
-            "op": "gate.pg_visibility@1.0.0",
-            "from": "fused",
-        },
-        {
-            "id": "expanded",
-            "op": "graph.hierarchy_ref_walk@1.0.0",
-            "from": "visible",
-            "with": {
-                "max_hops": 1,
-                "max_extra": 4,
-                "expand_parent": True,
-            },
-        },
-        {
-            "id": "amended",
-            "op": "policy.amends_co_recall@1.0.0",
-            "from": "expanded",
-        },
-        {
-            "id": "diverse",
-            "op": "rank.mmr@1.0.0",
-            "from": "amended",
-            "with": {
-                "top_k": 16,
-                "lambda_mult": 0.75,
-            },
-            "timeout_ms": 450,
-            "on_unavailable": {
-                "use": "amended",
-            },
-        },
-        {
-            "id": "evidence",
-            "op": "evidence.pack@1.0.0",
-            "from": "diverse",
-            "with": {
-                "top_k": 8,
-                "max_tokens": 3500,
-            },
-        },
-    ],
-    "output": "evidence",
-}
-
 DEFAULT_ONTOLOGY_RETRIEVE_PIPELINE: dict[str, Any] = {
     "kind": "retrieve",
     "name": "ontology-assisted",
@@ -695,7 +605,6 @@ RETRIEVE_PIPELINE_TEMPLATES: dict[str, dict[str, Any]] = {
     "enterprise-hybrid": DEFAULT_HYBRID_RETRIEVE_PIPELINE,
     "lexical-fast": DEFAULT_LEXICAL_RETRIEVE_PIPELINE,
     "lexical-only": DEFAULT_LEXICAL_RETRIEVE_PIPELINE,
-    "opensearch-hybrid": DEFAULT_OPENSEARCH_RETRIEVE_PIPELINE,
     "ontology-assisted": DEFAULT_ONTOLOGY_RETRIEVE_PIPELINE,
 }
 
@@ -804,11 +713,12 @@ DEFAULT_RELEASE_DEFINITION: dict[str, Any] = {
     "retrieve_profiles": {
         "default": DEFAULT_HYBRID_RETRIEVE_PIPELINE,
         "fast": DEFAULT_LEXICAL_RETRIEVE_PIPELINE,
-        "opensearch": DEFAULT_OPENSEARCH_RETRIEVE_PIPELINE,
     },
     "index_contract": {
         "schema": "chunks/v1",
         "analyzer": "zh_v1",
+        "vector_provider": "qdrant",
+        "allow_lexical_fallback": True,
         "embedding": {
             "model": "sparse_local_v1",
             "revision": "r1",
@@ -829,7 +739,6 @@ __all__ = [
     "DEFAULT_LEXICAL_RETRIEVE_PIPELINE",
     "DEFAULT_OFFICE_INGEST_PIPELINE",
     "DEFAULT_ONTOLOGY_RETRIEVE_PIPELINE",
-    "DEFAULT_OPENSEARCH_RETRIEVE_PIPELINE",
     "DEFAULT_PDF_INGEST_PIPELINE",
     "DEFAULT_RELEASE_CODE",
     "DEFAULT_RELEASE_DEFINITION",

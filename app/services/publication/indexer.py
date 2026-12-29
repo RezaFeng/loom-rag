@@ -2,12 +2,11 @@
 # @Time    : 2026-12-26 21:55:00
 # @Author  : yangyuexiong
 # @File    : indexer.py
-"""真实 OpenSearch 构建索引写入器、逐项 Bulk 局部重试与刷新后可见性核验器（PR07）。"""
+"""Qdrant 稠密+稀疏单引擎与 PG 在线证据双目标写入器、局部重试与一致性可见核验器（PR23）。"""
 
 from __future__ import annotations
 
 import asyncio
-import json
 import math
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
@@ -15,10 +14,12 @@ from typing import Any
 
 import httpx
 from loguru import logger
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import QoSDeferred, QoSWeightError
 from app.core.enums import QoSPriority
 from app.core.transitions import IndexVerificationProof
+from app.db import session as db_session
 from app.integrations.model_gateway import (
     ModelGatewayClient,
     ModelGatewayError,
@@ -26,80 +27,33 @@ from app.integrations.model_gateway import (
     ModelGatewayQoSRejectedError,
     ModelGatewayTimeoutError,
 )
-from app.integrations.opensearch import (
+from app.integrations.vector_store import (
     DEFAULT_DENSE_VECTOR_DIM,
-    DENSE_VECTOR_FIELD,
-    BulkClassification,
-    BulkItemFailure,
-    OpenSearchGateway,
-    build_chunk_index_name,
-    classify_bulk_items,
-    ensure_chunk_index,
+    HybridVectorPoint,
+    HybridVectorStore,
+    VectorCollectionTarget,
 )
-from app.integrations.qdrant import QdrantTarget
 from app.pipelines.contracts import ChunkRecord
+from app.services.publication.mutations import (
+    count_build_chunk_evidences,
+    upsert_build_chunk_evidences_in_tx,
+)
+from app.utils.sparse_encoder import encode_document_sparse_terms
 from app.utils.uuid_tools import deterministic_uuid5
 
 _EMBEDDING_BATCH_SIZE = 32
 _EMBEDDING_MAX_CONCURRENCY = 4
 _EMBEDDING_MAX_TEXT_CHARS = 4000
-_VERIFY_SCROLL_PAGE_SIZE = 500
-_BULK_MAX_DOCS_PER_BATCH = 200
-_BULK_MAX_BYTES_PER_BATCH = 4 * 1024 * 1024
+_UPSERT_CHUNK_BATCH_SIZE = 128
 
 
 def _l2_normalize_vector(vector: Sequence[float]) -> list[float]:
-    """对入库向量做 L2 单位归一化。"""
+    """对入库稠密向量执行 L2 单位归一化。"""
     values = [float(val) for val in vector]
     norm = math.sqrt(sum(v * v for v in values))
     if norm <= 1e-12:
         return values
     return [v / norm for v in values]
-
-
-def _estimate_bulk_item_bytes(index_name: str, doc_id: str, doc_body: dict[str, Any]) -> int:
-    """估算单条 OpenSearch _bulk NDJSON 项的序列化字节长度（用于 4MiB 分批上限控制）。"""
-    action_bytes = len(json.dumps({"index": {"_index": index_name, "_id": doc_id}}, separators=(",", ":")).encode("utf-8"))
-    body_bytes = len(json.dumps(doc_body, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
-    return action_bytes + body_bytes + 2
-
-
-def _partition_bulk_doc_ids(
-    doc_ids: Sequence[str],
-    doc_entries_by_id: dict[str, dict[str, Any]],
-    *,
-    index_name: str,
-    max_docs: int = _BULK_MAX_DOCS_PER_BATCH,
-    max_bytes: int = _BULK_MAX_BYTES_PER_BATCH,
-) -> list[tuple[str, ...]]:
-    """按文档条数与估算字节预算双上限将待写入列表切分为有界 Bulk 子批。"""
-    batches: list[tuple[str, ...]] = []
-    current: list[str] = []
-    current_bytes = 0
-    for doc_id in doc_ids:
-        item_bytes = _estimate_bulk_item_bytes(index_name, doc_id, doc_entries_by_id[doc_id])
-        if current and (len(current) >= max_docs or (current_bytes + item_bytes) > max_bytes):
-            batches.append(tuple(current))
-            current = []
-            current_bytes = 0
-        current.append(doc_id)
-        current_bytes += item_bytes
-    if current:
-        batches.append(tuple(current))
-    return batches
-
-
-def _is_payload_too_large_error(exc: Exception) -> bool:
-    """判定底层 OpenSearch Bulk 异常是否属于 HTTP 413 Request Entity Too Large。"""
-    status_code = getattr(exc, "status_code", None)
-    if status_code == 413:
-        return True
-    response = getattr(exc, "response", None)
-    if response is not None and getattr(response, "status_code", None) == 413:
-        return True
-    err_name = type(exc).__name__.lower()
-    err_msg = str(exc).lower()
-    return "413" in err_msg or "requestentitytoolarge" in err_name or "too large" in err_msg
 
 
 LeaseRenewCallback = Callable[[str, int], Awaitable[bool]]
@@ -110,7 +64,7 @@ class IndexLeaseFencedError(RuntimeError):
 
 
 class EmbeddingIndexError(RuntimeError):
-    """Embedding 向量化阶段领域异常（携带结构化错误码与可重试语义，与 OpenSearch 故障严格隔离）。"""
+    """Embedding 向量化阶段领域异常（携带结构化错误码与可重试语义，与向量库故障严格隔离）。"""
 
     def __init__(self, *, error_code: str, detail: str, retryable: bool) -> None:
         """初始化 Embedding 错误码、详情与重试语义。"""
@@ -174,36 +128,34 @@ def _classify_embedding_gateway_exception(exc: Exception) -> EmbeddingIndexError
 
 
 def build_chunk_doc_id(build_uid: str, chunk_index: int) -> str:
-    """按 build_uid 与块序号生成确定性 OpenSearch 文档 _id，保证局部重试绝对幂等。"""
+    """按 build_uid 与块序号生成确定性 UUIDv5 点标识，保证局部重试绝对幂等。"""
     return deterministic_uuid5("chunk", build_uid, int(chunk_index))
 
 
 @dataclass(frozen=True, slots=True)
 class VisibilityVerificationResult:
-    """单次 OpenSearch 可见性核验查询结果快照。"""
+    """单次双目标可见性核验结果快照。"""
 
-    index_name: str
+    collection_name: str
     build_uid: str
     generation: int
     visible: bool
     verified_chunk_count: int
     expected_chunk_count: int
-    missing_doc_ids: tuple[str, ...] = ()
-    mismatched_doc_ids: tuple[str, ...] = ()
+    vector_verified: bool
+    pg_evidence_count: int
     reason: str = "ok"
 
 
 @dataclass(frozen=True, slots=True)
 class IndexBatchResult:
-    """单次构建 OpenSearch 批量写入、局部重试与可见性核验完整结果。"""
+    """构建写入与双目标一致性可见性核验结果。"""
 
-    index_name: str
+    collection_name: str
     build_uid: str
     generation: int
     total_chunks: int
     succeeded_doc_ids: tuple[str, ...]
-    retryable_failures: tuple[BulkItemFailure, ...]
-    permanent_failures: tuple[BulkItemFailure, ...]
     attempts: int
     sent_batches: tuple[tuple[str, ...], ...]
     visibility: VisibilityVerificationResult | None
@@ -211,52 +163,38 @@ class IndexBatchResult:
     verified: bool
     error_code: str | None = None
     error_detail: str | None = None
-
-    @property
-    def failed_doc_ids(self) -> tuple[str, ...]:
-        """返回仍需补发的临时失败文档 ID 列表。"""
-        return tuple(item.item_id for item in self.retryable_failures if item.item_id is not None)
-
-    @property
-    def permanent_doc_ids(self) -> tuple[str, ...]:
-        """返回不可重试的永久失败文档 ID 列表。"""
-        return tuple(item.item_id for item in self.permanent_failures if item.item_id is not None)
+    permanent_failure: bool = False
 
 
-def _coerce_bulk_classification(raw_result: Any) -> BulkClassification:
-    """将 OpenSearch bulk 原始响应或分类对象统一规整为 BulkClassification。"""
-    if isinstance(raw_result, BulkClassification):
-        return raw_result
-    if isinstance(raw_result, dict):
-        return classify_bulk_items(raw_result)
-    return BulkClassification()
-
-
-def _parse_embeddings_response(response: dict[str, Any], expected_count: int) -> list[list[float]] | None:
-    """解析模型网关 /v1/embeddings 响应为等长浮点稠密向量列表。"""
-    if expected_count <= 0:
-        return []
-
+def _parse_embeddings_response(response: Any, expected_count: int) -> list[list[float]] | None:
+    """兼容 OpenAI 标准格式解析 Embedding 响应并校验顺序与条数。"""
+    if not isinstance(response, dict):
+        return None
     raw_data = response.get("data")
-    if isinstance(raw_data, list):
+    if isinstance(raw_data, list) and len(raw_data) == expected_count:
         indexed: list[tuple[int, list[float]]] = []
         for pos, item in enumerate(raw_data):
             if not isinstance(item, dict):
-                continue
+                return None
             vec = item.get("embedding")
-            if isinstance(vec, list) and vec and all(isinstance(val, int | float) and not isinstance(val, bool) for val in vec):
-                indexed.append((int(item.get("index", pos)), [float(val) for val in vec]))
-        indices = [index for index, _ in indexed]
-        expected_indices = set(range(expected_count))
-        if len(indexed) == expected_count and len(set(indices)) == expected_count and set(indices) == expected_indices:
+            if not isinstance(vec, list) or not vec:
+                return None
+            try:
+                floats = [float(v) for v in vec]
+            except (TypeError, ValueError):
+                return None
+            raw_idx = item.get("index", pos)
+            idx = int(raw_idx) if isinstance(raw_idx, int) and not isinstance(raw_idx, bool) else pos
+            indexed.append((idx, floats))
+        indices = [idx for idx, _ in indexed]
+        if len(set(indices)) == expected_count and set(indices) == set(range(expected_count)):
             indexed.sort(key=lambda pair: pair[0])
             return [vec for _, vec in indexed]
-
     return None
 
 
 def _build_chunk_embedding_text(chunk: ChunkRecord) -> str:
-    """构造单次不重复标题前缀的切块向量化输入文本（chunker 已前置紧凑标题路径）。"""
+    """构造单次不重复标题前缀的切块向量化输入文本。"""
     doc_title = (chunk.doc_title or "").strip()
     body = (chunk.chunk_text or "").strip()
     if doc_title and not body.startswith(doc_title):
@@ -272,7 +210,7 @@ async def resolve_chunk_dense_vectors(
     priority: QoSPriority,
     dimensions: int = DEFAULT_DENSE_VECTOR_DIM,
 ) -> list[list[float]]:
-    """为待索引切块调用真实 Embedding 模型生成稠密向量；严禁伪哈希兜底，支持有界并发批处理与独立错误码。"""
+    """为待索引切块调用真实 Embedding 模型生成稠密向量；严禁伪哈希兜底。"""
     texts = [_build_chunk_embedding_text(chunk) for chunk in chunks]
     if not texts:
         return []
@@ -326,183 +264,38 @@ async def resolve_chunk_dense_vectors(
     return all_vectors
 
 
-def build_chunk_index_document(
+def build_hybrid_vector_point(
     chunk: ChunkRecord,
     *,
     generation: int,
     dense_vector: Sequence[float],
-) -> dict[str, Any]:
-    """将 ChunkRecord 映射为与在线检索契约完全一致的 OpenSearch 索引文档结构。"""
-    return {
-        "chunk_uid": chunk.chunk_uid,
-        "tenant_id": chunk.tenant_id,
-        "kb_id": chunk.kb_id,
-        "doc_uid": chunk.doc_uid,
-        "doc_version": int(chunk.doc_version),
-        "generation": int(generation),
-        "build_uid": chunk.build_uid,
-        "chunk_index": int(chunk.chunk_index),
-        "node_id": chunk.node_id,
-        "parent_node_id": chunk.parent_node_id,
-        "doc_title": chunk.doc_title,
-        "heading_path": chunk.heading_path,
-        "chunk_text": chunk.chunk_text,
-        "raw_text": chunk.raw_text,
-        "page_start": int(chunk.page_start),
-        "std_code": chunk.std_code,
-        "doc_year": chunk.doc_year,
-        "tag_facets": list(chunk.tag_facets),
-        "prov_boxes": list(chunk.prov_boxes),
-        "token_count": int(chunk.token_count),
-        DENSE_VECTOR_FIELD: _l2_normalize_vector(dense_vector),
-    }
-
-
-async def verify_build_visibility_in_opensearch(
-    opensearch_gateway: OpenSearchGateway,
-    *,
-    tenant_id: str,
-    kb_id: str,
-    doc_uid: str,
-    doc_version: int,
-    generation: int,
-    build_uid: str,
-    expected_chunks: Sequence[ChunkRecord],
-    index_name: str | None = None,
-) -> VisibilityVerificationResult:
-    """执行真实 OpenSearch 检索查询，逐块核验构建数量、确定性 ID、文本内容与出处页码。"""
-    target_index = index_name or build_chunk_index_name(tenant_id, kb_id)
-    expected_by_id: dict[str, ChunkRecord] = {build_chunk_doc_id(build_uid, chunk.chunk_index): chunk for chunk in expected_chunks}
-    expected_count = len(expected_by_id)
-    if expected_count == 0:
-        return VisibilityVerificationResult(
-            index_name=target_index,
-            build_uid=build_uid,
-            generation=int(generation),
-            visible=False,
-            verified_chunk_count=0,
-            expected_chunk_count=0,
-            reason="empty_expected_chunks",
-        )
-
-    base_filter: list[dict[str, Any]] = [
-        {"term": {"tenant_id": tenant_id}},
-        {"term": {"kb_id": kb_id}},
-        {"term": {"doc_uid": doc_uid}},
-        {"term": {"doc_version": int(doc_version)}},
-        {"term": {"build_uid": build_uid}},
-        {"term": {"generation": int(generation)}},
-    ]
-    found_by_id: dict[str, dict[str, Any]] = {}
-    search_after: list[Any] | None = None
-    total_hits = 0
-    page_size = _VERIFY_SCROLL_PAGE_SIZE
-
-    while True:
-        search_body: dict[str, Any] = {
-            "size": page_size,
-            "track_total_hits": True,
-            "_source": [
-                "chunk_uid",
-                "chunk_index",
-                "chunk_text",
-                "doc_uid",
-                "doc_version",
-                "generation",
-                "build_uid",
-                "page_start",
-            ],
-            "query": {
-                "bool": {
-                    "filter": base_filter,
-                },
-            },
-            "sort": [
-                {"chunk_index": {"order": "asc"}},
-                {"chunk_uid": {"order": "asc"}},
-            ],
-        }
-        if search_after is not None:
-            search_body["search_after"] = search_after
-
-        response = await opensearch_gateway.search_documents(index=target_index, body=search_body)
-        hits_block = response.get("hits") if isinstance(response, dict) else {}
-        raw_hits = hits_block.get("hits") if isinstance(hits_block, dict) else []
-        hits = [item for item in raw_hits if isinstance(item, dict)] if isinstance(raw_hits, list) else []
-        if search_after is None:
-            total_meta = hits_block.get("total") if isinstance(hits_block, dict) else None
-            if isinstance(total_meta, dict):
-                total_hits = int(total_meta.get("value", len(hits)))
-            elif isinstance(total_meta, int):
-                total_hits = total_meta
-            else:
-                total_hits = len(hits)
-
-        if not hits:
-            break
-
-        for hit in hits:
-            doc_id = str(hit.get("_id") or "").strip()
-            source = hit.get("_source")
-            if doc_id and isinstance(source, dict):
-                found_by_id[doc_id] = source
-
-        last_sort = hits[-1].get("sort")
-        if len(hits) < page_size or not isinstance(last_sort, list) or not last_sort:
-            break
-        search_after = last_sort
-
-    missing_ids: list[str] = []
-    mismatched_ids: list[str] = []
-    matched_count = 0
-    for doc_id, expected_chunk in expected_by_id.items():
-        source = found_by_id.get(doc_id)
-        if source is None:
-            missing_ids.append(doc_id)
-            continue
-        source_text = str(source.get("chunk_text") or "")
-        source_version = int(source.get("doc_version") or 0)
-        source_page = int(source.get("page_start") or 0)
-        raw_idx = source.get("chunk_index")
-        source_chunk_index = int(raw_idx) if raw_idx is not None else -1
-        source_build_uid = str(source.get("build_uid") or "")
-        if (
-            source_text != expected_chunk.chunk_text
-            or source_version != int(expected_chunk.doc_version)
-            or source_page != int(expected_chunk.page_start)
-            or source_chunk_index != int(expected_chunk.chunk_index)
-            or source_build_uid != build_uid
-        ):
-            mismatched_ids.append(doc_id)
-            continue
-        matched_count += 1
-
-    extra_count_mismatch = total_hits != expected_count
-    is_visible = not missing_ids and not mismatched_ids and not extra_count_mismatch and matched_count == expected_count
-    if is_visible:
-        reason = "verified_visible"
-    elif missing_ids:
-        reason = f"missing_chunks:{len(missing_ids)}"
-    elif mismatched_ids:
-        reason = f"content_or_provenance_mismatch:{len(mismatched_ids)}"
-    else:
-        reason = f"total_hits_mismatch:expected={expected_count},actual={total_hits}"
-
-    return VisibilityVerificationResult(
-        index_name=target_index,
-        build_uid=build_uid,
+    enable_title_pinyin: bool = True,
+) -> HybridVectorPoint:
+    """将 ChunkRecord 转换为严格零正文的 HybridVectorPoint（稠密 + 中文稀疏 + 标量过滤）。"""
+    point_id = build_chunk_doc_id(chunk.build_uid, chunk.chunk_index)
+    sparse_vec = encode_document_sparse_terms(
+        chunk.chunk_text,
+        doc_title=chunk.doc_title,
+        heading_path=chunk.heading_path,
+        enable_title_pinyin=enable_title_pinyin,
+    )
+    return HybridVectorPoint(
+        point_id=point_id,
+        dense_vector=_l2_normalize_vector(dense_vector),
+        sparse_vector=sparse_vec,
+        tenant_id=chunk.tenant_id,
+        kb_id=chunk.kb_id,
         generation=int(generation),
-        visible=is_visible,
-        verified_chunk_count=matched_count,
-        expected_chunk_count=expected_count,
-        missing_doc_ids=tuple(missing_ids),
-        mismatched_doc_ids=tuple(mismatched_ids),
-        reason=reason,
+        doc_uid=chunk.doc_uid,
+        doc_version=int(chunk.doc_version),
+        build_uid=chunk.build_uid,
+        chunk_index=int(chunk.chunk_index),
+        tags=list(chunk.tag_facets),
     )
 
 
 async def index_and_verify_build(
-    opensearch_gateway: OpenSearchGateway,
+    vector_store: HybridVectorStore,
     *,
     tenant_id: str,
     kb_id: str,
@@ -511,34 +304,42 @@ async def index_and_verify_build(
     generation: int,
     build_uid: str,
     chunks: Sequence[ChunkRecord],
-    qdrant: QdrantTarget | None = None,
+    target: VectorCollectionTarget | None = None,
+    db: AsyncSession | None = None,
+    session_factory: Callable[[], Any] | None = None,
     model_gateway: ModelGatewayClient | None = None,
     embedding_model: str = "",
     priority: QoSPriority = QoSPriority.P2_BULK,
     embedding_dim: int = DEFAULT_DENSE_VECTOR_DIM,
     manifest_digest: str | None = None,
-    max_bulk_retries: int = 3,
+    max_retries: int = 3,
     retry_delay_seconds: float = 0.05,
     auto_retry_retryable: bool = True,
     only_doc_ids: Sequence[str] | None = None,
     lease_renew_callback: LeaseRenewCallback | None = None,
 ) -> IndexBatchResult:
-    """将构建切块写入真实 OpenSearch、逐项校验 Bulk 响应、仅重发失败项并在刷新后核验可见性。"""
-    index_name = qdrant.index if qdrant else build_chunk_index_name(tenant_id, kb_id)
-    if qdrant:
-        if (tenant_id, kb_id, generation) != (qdrant.tenant_id, qdrant.kb_id, qdrant.generation):
-            raise ValueError("向量目标与构建范围不一致")
-        embedding_dim, embedding_model = qdrant.dimensions, qdrant.model
+    """双目标持久化写入 Qdrant（稠密+稀疏）与 PG kb_chunk_evidences，并逐项核验两端一致性。"""
+    resolved_target = target or VectorCollectionTarget(
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        generation=int(generation),
+        dimensions=int(embedding_dim),
+        model=embedding_model or "embedding-default",
+        allow_lexical_fallback=True,
+    )
+    if (tenant_id, kb_id, int(generation)) != (resolved_target.tenant_id, resolved_target.kb_id, resolved_target.generation):
+        raise ValueError("向量目标与构建范围不一致")
+
+    effective_dim = resolved_target.dimensions
+    effective_model = embedding_model or resolved_target.model
     chunk_list = list(chunks)
     if not chunk_list:
         return IndexBatchResult(
-            index_name=index_name,
+            collection_name=resolved_target.collection,
             build_uid=build_uid,
             generation=int(generation),
             total_chunks=0,
             succeeded_doc_ids=(),
-            retryable_failures=(),
-            permanent_failures=(),
             attempts=0,
             sent_batches=(),
             visibility=None,
@@ -547,8 +348,8 @@ async def index_and_verify_build(
                 generation=int(generation),
                 chunk_count=0,
                 expected_chunk_count=0,
-                vector_dim=embedding_dim,
-                expected_vector_dim=embedding_dim,
+                vector_dim=effective_dim,
+                expected_vector_dim=effective_dim,
                 targets_verified=False,
                 refresh_visible=False,
                 verified_targets=(),
@@ -568,213 +369,233 @@ async def index_and_verify_build(
 
     await _renew("indexing", 86)
 
+    expected: dict[str, int] = {}
+    non_empty_sparse_ids: set[str] = set()
+    for chunk in chunk_list:
+        pid = build_chunk_doc_id(build_uid, chunk.chunk_index)
+        expected[pid] = int(chunk.chunk_index)
+        if encode_document_sparse_terms(chunk.chunk_text, doc_title=chunk.doc_title, heading_path=chunk.heading_path):
+            non_empty_sparse_ids.add(pid)
+    if len(expected) != len(chunk_list):
+        raise ValueError("构建包含重复块序号")
+
     selected_set = {str(item).strip() for item in only_doc_ids or () if str(item).strip()}
     selected_chunks = (
         [chunk for chunk in chunk_list if build_chunk_doc_id(build_uid, chunk.chunk_index) in selected_set] if only_doc_ids is not None else chunk_list
     )
+
     dense_vectors = await resolve_chunk_dense_vectors(
         selected_chunks,
         model_gateway=model_gateway,
-        embedding_model=embedding_model,
+        embedding_model=effective_model,
         priority=priority,
-        dimensions=embedding_dim,
+        dimensions=effective_dim,
     )
-    resolved_dim = len(dense_vectors[0]) if dense_vectors else int(embedding_dim)
-    await ensure_chunk_index(
-        opensearch_gateway,
-        tenant_id=tenant_id,
-        kb_id=kb_id,
-        dimension=resolved_dim,
-        qdrant=qdrant,
-    )
-
-    doc_entries_by_id: dict[str, dict[str, Any]] = {}
-    ordered_doc_ids: list[str] = []
-    for chunk, dense_vec in zip(selected_chunks, dense_vectors, strict=True):
-        doc_id = build_chunk_doc_id(build_uid, chunk.chunk_index)
-        doc_entries_by_id[doc_id] = build_chunk_index_document(
-            chunk,
-            generation=int(generation),
-            dense_vector=dense_vec,
+    resolved_dim = len(dense_vectors[0]) if dense_vectors else int(effective_dim)
+    if resolved_dim != resolved_target.dimensions:
+        resolved_target = VectorCollectionTarget(
+            tenant_id=resolved_target.tenant_id,
+            kb_id=resolved_target.kb_id,
+            generation=resolved_target.generation,
+            dimensions=resolved_dim,
+            model=resolved_target.model,
+            allow_lexical_fallback=resolved_target.allow_lexical_fallback,
+            provider=resolved_target.provider,
         )
-        ordered_doc_ids.append(doc_id)
 
-    expected = {build_chunk_doc_id(build_uid, chunk.chunk_index): chunk.chunk_index for chunk in chunk_list}
-    if len(expected) != len(chunk_list):
-        raise ValueError("构建包含重复块序号")
-    if qdrant:
-        await qdrant.write(doc_entries_by_id)
-    pending_ids = list(ordered_doc_ids)
-    all_expected_ids = [build_chunk_doc_id(build_uid, chunk.chunk_index) for chunk in chunk_list]
-    succeeded_ids: list[str] = [doc_id for doc_id in all_expected_ids if doc_id not in set(pending_ids)]
+    points = [build_hybrid_vector_point(chunk, generation=int(generation), dense_vector=vec) for chunk, vec in zip(selected_chunks, dense_vectors, strict=True)]
+
+    await vector_store.ensure_target(resolved_target)
+
     sent_batches: list[tuple[str, ...]] = []
-    remaining_retryable: list[BulkItemFailure] = []
-    accumulated_permanent: list[BulkItemFailure] = []
     attempts = 0
-    max_attempts = max(1, int(max_bulk_retries)) if auto_retry_retryable else 1
+    max_attempts = max(1, int(max_retries)) if auto_retry_retryable else 1
+    last_exc: Exception | None = None
 
-    while pending_ids and attempts < max_attempts:
+    while attempts < max_attempts:
         attempts += 1
         await _renew("indexing", min(92, 86 + attempts * 2))
-
-        sub_batches: list[tuple[str, ...]] = _partition_bulk_doc_ids(
-            pending_ids,
-            doc_entries_by_id,
-            index_name=index_name,
-        )
-        attempt_retryable: list[BulkItemFailure] = []
-        sub_idx = 0
-        while sub_idx < len(sub_batches):
-            batch_ids = sub_batches[sub_idx]
-            if sub_idx > 0:
-                await _renew("indexing", min(92, 86 + attempts * 2))
-            bulk_body: list[dict[str, Any]] = []
-            for doc_id in batch_ids:
-                bulk_body.append({"index": {"_index": index_name, "_id": doc_id}})
-                bulk_body.append(doc_entries_by_id[doc_id])
-
-            try:
-                raw_bulk = await opensearch_gateway.bulk_write(bulk_body, refresh=False)
-            except Exception as exc:
-                if _is_payload_too_large_error(exc) and len(batch_ids) > 1:
-                    mid = len(batch_ids) // 2
-                    logger.warning(
-                        f"OpenSearch Bulk 触发 413 体积超限，自动二分拆批重试: batch_size={len(batch_ids)} -> ({mid}, {len(batch_ids) - mid})",
-                    )
-                    sub_batches[sub_idx : sub_idx + 1] = [batch_ids[:mid], batch_ids[mid:]]
-                    continue
-                raise
-
-            sent_batches.append(batch_ids)
-            classification = _coerce_bulk_classification(raw_bulk)
-
-            for ok_id in classification.succeeded_ids:
-                if ok_id not in succeeded_ids:
-                    succeeded_ids.append(ok_id)
-            accumulated_permanent.extend(classification.permanent_failures)
-            attempt_retryable.extend(classification.retryable_failures)
-
-            # 若 Bulk 响应未覆盖全部发送项（例如截断响应），把缺失项视为可重试失败以阻止虚假 VERIFIED。
-            accounted_ids = set(classification.succeeded_ids) | set(classification.retryable_ids) | set(classification.permanent_ids)
-            attempt_retryable.extend(
-                BulkItemFailure(
-                    item_id=sent_id,
-                    action="index",
-                    status=503,
-                    error_type="missing_bulk_item_response",
-                    reason="bulk response omitted item result",
-                )
-                for sent_id in batch_ids
-                if sent_id not in accounted_ids
+        try:
+            sent_batches.clear()
+            for offset in range(0, len(points), _UPSERT_CHUNK_BATCH_SIZE):
+                batch = points[offset : offset + _UPSERT_CHUNK_BATCH_SIZE]
+                if offset > 0:
+                    await _renew("indexing", min(92, 86 + attempts * 2))
+                await vector_store.upsert_points(resolved_target, batch)
+                sent_batches.append(tuple(pt.point_id for pt in batch))
+            last_exc = None
+            break
+        except ValueError as exc:
+            return IndexBatchResult(
+                collection_name=resolved_target.collection,
+                build_uid=build_uid,
+                generation=int(generation),
+                total_chunks=len(chunk_list),
+                succeeded_doc_ids=(),
+                attempts=attempts,
+                sent_batches=tuple(sent_batches),
+                visibility=None,
+                proof=IndexVerificationProof(
+                    build_uid=build_uid,
+                    generation=int(generation),
+                    chunk_count=0,
+                    expected_chunk_count=len(chunk_list),
+                    vector_dim=resolved_dim,
+                    expected_vector_dim=resolved_dim,
+                    targets_verified=False,
+                    refresh_visible=False,
+                    verified_targets=(),
+                    manifest_digest=manifest_digest,
+                ),
+                verified=False,
+                error_code="VECTOR_POINT_INVALID",
+                error_detail=str(exc),
+                permanent_failure=True,
             )
-
-            if accumulated_permanent:
+        except IndexLeaseFencedError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            last_exc = exc
+            logger.warning(f"Qdrant 写入失败（attempt={attempts}/{max_attempts}）: build_uid={build_uid}, err={exc}")
+            if attempts >= max_attempts:
                 break
-            sub_idx += 1
+            if retry_delay_seconds > 0:
+                await asyncio.sleep(retry_delay_seconds)
 
-        remaining_retryable = attempt_retryable
-        if accumulated_permanent:
-            break
-        if not remaining_retryable:
-            pending_ids = []
-            break
-
-        pending_ids = [item.item_id for item in remaining_retryable if item.item_id is not None]
-        if not auto_retry_retryable or attempts >= max_attempts:
-            break
-        if retry_delay_seconds > 0:
-            await asyncio.sleep(retry_delay_seconds)
-
-    if accumulated_permanent or remaining_retryable:
-        err_code = "OPENSEARCH_BULK_PERMANENT_FAILURE" if accumulated_permanent else "OPENSEARCH_BULK_PARTIAL_FAILURE"
-        err_detail = f"Bulk 写入存在失败项: retryable={len(remaining_retryable)}, permanent={len(accumulated_permanent)}"
-        failed_proof = IndexVerificationProof(
-            build_uid=build_uid,
-            generation=int(generation),
-            chunk_count=len(succeeded_ids),
-            expected_chunk_count=len(chunk_list),
-            vector_dim=resolved_dim,
-            expected_vector_dim=resolved_dim,
-            targets_verified=False,
-            refresh_visible=False,
-            verified_targets=(),
-            manifest_digest=manifest_digest,
-        )
+    if last_exc is not None:
         return IndexBatchResult(
-            index_name=index_name,
+            collection_name=resolved_target.collection,
             build_uid=build_uid,
             generation=int(generation),
             total_chunks=len(chunk_list),
-            succeeded_doc_ids=tuple(succeeded_ids),
-            retryable_failures=tuple(remaining_retryable),
-            permanent_failures=tuple(accumulated_permanent),
+            succeeded_doc_ids=(),
             attempts=attempts,
             sent_batches=tuple(sent_batches),
             visibility=None,
-            proof=failed_proof,
+            proof=IndexVerificationProof(
+                build_uid=build_uid,
+                generation=int(generation),
+                chunk_count=0,
+                expected_chunk_count=len(chunk_list),
+                vector_dim=resolved_dim,
+                expected_vector_dim=resolved_dim,
+                targets_verified=False,
+                refresh_visible=False,
+                verified_targets=(),
+                manifest_digest=manifest_digest,
+            ),
             verified=False,
-            error_code=err_code,
-            error_detail=err_detail,
+            error_code="VECTOR_STORE_UPSERT_FAILED",
+            error_detail=str(last_exc),
+            permanent_failure=False,
         )
 
-    # 所有项写入成功后显式刷新索引并在核验前续租。
+    # 短事务持久化 PG kb_chunk_evidences（仅在外部向量 I/O 完成后提交）
     await _renew("indexing", 93)
-    await opensearch_gateway.refresh_index(index=index_name)
+    resolved_session_factory = session_factory or db_session.AsyncSessionLocal
+    if db is not None:
+        await upsert_build_chunk_evidences_in_tx(
+            db,
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            doc_uid=doc_uid,
+            doc_version=int(doc_version),
+            generation=int(generation),
+            build_uid=build_uid,
+            chunks=selected_chunks,
+            only_point_ids=selected_set if only_doc_ids is not None else None,
+        )
+        await db.commit()
+    else:
+        async with resolved_session_factory() as write_db:
+            await upsert_build_chunk_evidences_in_tx(
+                write_db,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                doc_uid=doc_uid,
+                doc_version=int(doc_version),
+                generation=int(generation),
+                build_uid=build_uid,
+                chunks=selected_chunks,
+                only_point_ids=selected_set if only_doc_ids is not None else None,
+            )
+            await write_db.commit()
+
     await _renew("indexing", 94)
 
-    visibility = await verify_build_visibility_in_opensearch(
-        opensearch_gateway,
-        tenant_id=tenant_id,
-        kb_id=kb_id,
+    # 双目标核验：Qdrant 向量点可见性 + PG kb_chunk_evidences 行数完全一致
+    vector_ok = await vector_store.verify_build(
+        resolved_target,
+        build_uid=build_uid,
         doc_uid=doc_uid,
         doc_version=int(doc_version),
-        generation=int(generation),
-        build_uid=build_uid,
-        expected_chunks=chunk_list,
-        index_name=index_name,
+        expected_chunks=expected,
+        non_empty_sparse_ids=non_empty_sparse_ids,
     )
+    if db is not None:
+        pg_count = await count_build_chunk_evidences(db, tenant_id=tenant_id, kb_id=kb_id, build_uid=build_uid)
+    else:
+        async with resolved_session_factory() as verify_db:
+            pg_count = await count_build_chunk_evidences(verify_db, tenant_id=tenant_id, kb_id=kb_id, build_uid=build_uid)
 
-    if qdrant and visibility.visible and not await qdrant.verify(build_uid, doc_uid, doc_version, expected):
-        raise RuntimeError("Qdrant 构建缺块、归属错误或不可检索")
-    targets = qdrant.targets if qdrant else (f"opensearch:{index_name}",)
+    pg_ok = pg_count == len(chunk_list)
+    both_visible = bool(vector_ok and pg_ok)
+    reason = "ok"
+    if not vector_ok and not pg_ok:
+        reason = f"qdrant_and_pg_evidence_mismatch(pg={pg_count},expected={len(chunk_list)})"
+    elif not vector_ok:
+        reason = "qdrant_build_visibility_failed"
+    elif not pg_ok:
+        reason = f"pg_chunk_evidence_count_mismatch(pg={pg_count},expected={len(chunk_list)})"
+
+    visibility = VisibilityVerificationResult(
+        collection_name=resolved_target.collection,
+        build_uid=build_uid,
+        generation=int(generation),
+        visible=both_visible,
+        verified_chunk_count=pg_count if both_visible else min(pg_count, len(chunk_list)),
+        expected_chunk_count=len(chunk_list),
+        vector_verified=vector_ok,
+        pg_evidence_count=pg_count,
+        reason=reason,
+    )
     proof = IndexVerificationProof(
         build_uid=build_uid,
         generation=int(generation),
         chunk_count=visibility.verified_chunk_count,
-        expected_chunk_count=visibility.expected_chunk_count,
+        expected_chunk_count=len(chunk_list),
         vector_dim=resolved_dim,
         expected_vector_dim=resolved_dim,
-        targets_verified=visibility.visible,
-        refresh_visible=visibility.visible,
-        verified_targets=targets if visibility.visible else (),
+        targets_verified=both_visible,
+        refresh_visible=both_visible,
+        verified_targets=resolved_target.verified_targets if both_visible else (),
         manifest_digest=manifest_digest,
     )
+    all_expected_ids = tuple(expected.keys())
     return IndexBatchResult(
-        index_name=index_name,
+        collection_name=resolved_target.collection,
         build_uid=build_uid,
         generation=int(generation),
         total_chunks=len(chunk_list),
-        succeeded_doc_ids=tuple(succeeded_ids),
-        retryable_failures=(),
-        permanent_failures=(),
+        succeeded_doc_ids=all_expected_ids if both_visible else tuple(pt.point_id for pt in points),
         attempts=attempts,
         sent_batches=tuple(sent_batches),
         visibility=visibility,
         proof=proof,
-        verified=visibility.visible,
-        error_code=None if visibility.visible else "OPENSEARCH_VISIBILITY_MISMATCH",
-        error_detail=None if visibility.visible else visibility.reason,
+        verified=both_visible,
+        error_code=None if both_visible else "INDEX_VISIBILITY_MISMATCH",
+        error_detail=None if both_visible else reason,
     )
 
 
 __all__ = [
+    "EmbeddingIndexError",
     "IndexBatchResult",
     "IndexLeaseFencedError",
     "LeaseRenewCallback",
     "VisibilityVerificationResult",
     "build_chunk_doc_id",
-    "build_chunk_index_document",
+    "build_hybrid_vector_point",
     "index_and_verify_build",
     "resolve_chunk_dense_vectors",
-    "verify_build_visibility_in_opensearch",
 ]

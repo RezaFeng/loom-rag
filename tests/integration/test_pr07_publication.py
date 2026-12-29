@@ -2,15 +2,17 @@
 # @Time    : 2026-12-26 22:20:00
 # @Author  : yangyuexiong
 # @File    : test_pr07_publication.py
-"""PR07 真实 PostgreSQL + RustFS + OpenSearch 索引核验、原子发布、未来生效、重建与清理集成验收测试（PR07-AC01..AC08）。"""
+"""PR07 真实 PostgreSQL + RustFS + Qdrant 索引核验、原子发布、未来生效、重建与清理集成验收测试（PR07-AC01..AC08）。"""
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import os
 import subprocess
 import sys
+from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -31,20 +33,15 @@ from app.core.enums import (
     TransitionConflictKind,
 )
 from app.core.transitions import IndexVerificationProof, default_clock, normalize_clock_time
-from app.integrations.opensearch import (
-    BulkClassification,
-    OpenSearchGateway,
-    build_chunk_index_name,
-    classify_bulk_items,
-)
+from app.integrations.qdrant import QdrantHybridVectorStore
 from app.integrations.storage import RustFSClient, build_raw_key
+from app.integrations.vector_store import HybridVectorPoint, VectorCollectionTarget
 from app.models.access import KbAuditLog
 from app.models.document import KbActivePointer, KbDocBuild, KbDocument, KbIngestRun
 from app.models.outbox import KbOutboxEvent
 from app.models.release import KbBinding
-from app.pipelines.contracts import QueryPlan
-from app.retrieval.opensearch_recall import search_opensearch_bm25
 from app.services.documents.transitions import delete_or_abolish_document
+from app.services.evidence.search import execute_retrieval
 from app.services.ingestion.transitions import (
     accept_submission,
     cancel_or_supersede_run,
@@ -60,7 +57,6 @@ from app.services.publication.delivery import (
 from app.services.publication.indexer import (
     build_chunk_doc_id,
     index_and_verify_build,
-    verify_build_visibility_in_opensearch,
 )
 from app.services.publication.rebuild import rebuild_index_from_published_manifests
 from app.services.publication.transitions import (
@@ -69,12 +65,13 @@ from app.services.publication.transitions import (
     verify_build_index,
 )
 from app.services.releases.service import ensure_default_binding
+from app.utils.sparse_encoder import encode_document_sparse_terms
 from app.utils.uuid_tools import deterministic_uuid5, generate_uuid7
 from tests.fakes import DeterministicEmbeddingGateway
 
 pytestmark = pytest.mark.skipif(
     os.getenv("KB_RUN_REAL_INTEGRATION") != "1",
-    reason="仅在显式开启 KB_RUN_REAL_INTEGRATION=1 的真实 PG + RustFS + OpenSearch 集成环境运行",
+    reason="仅在显式开启 KB_RUN_REAL_INTEGRATION=1 的真实 PG + RustFS + Qdrant 集成环境运行",
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -91,7 +88,7 @@ RUSTFS_ACCESS_KEY = os.getenv("RUSTFS_ACCESS_KEY") or "ragpro_access_key"
 RUSTFS_SECRET_KEY = os.getenv("RUSTFS_SECRET_KEY") or "ragpro_secret_key_change_me"
 RUSTFS_REGION = os.getenv("RUSTFS_REGION") or "cn-north-1"
 
-OPENSEARCH_HOST = os.getenv("PR07_OPENSEARCH_HOST") or "http://127.0.0.1:29200"
+QDRANT_URL = os.getenv("PR07_QDRANT_URL") or os.getenv("QDRANT_URL") or "http://127.0.0.1:26333"
 
 
 def _pg_env(db_name: str) -> dict[str, str]:
@@ -170,10 +167,6 @@ def _build_storage() -> RustFSClient:
     )
 
 
-def _build_opensearch() -> OpenSearchGateway:
-    return OpenSearchGateway(hosts=[OPENSEARCH_HOST], verify_certs=False, timeout_seconds=15.0)
-
-
 def _build_settings() -> BaseConfig:
     return BaseConfig(
         ENV="test",
@@ -188,10 +181,31 @@ def _build_settings() -> BaseConfig:
         RUSTFS_ACCESS_KEY=RUSTFS_ACCESS_KEY,
         RUSTFS_SECRET_KEY=RUSTFS_SECRET_KEY,
         RUSTFS_REGION=RUSTFS_REGION,
-        OPENSEARCH_ENABLED=True,
-        OPENSEARCH_HOSTS=[OPENSEARCH_HOST],
-        OPENSEARCH_VERIFY_CERTS=False,
+        QDRANT_ENABLED=True,
+        QDRANT_URL=QDRANT_URL,
     )
+
+
+def _build_vector_store() -> QdrantHybridVectorStore:
+    return QdrantHybridVectorStore.from_settings(_build_settings())
+
+
+def _target_for(tenant_id: str, kb_id: str, generation: int = 1) -> VectorCollectionTarget:
+    return VectorCollectionTarget(
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        generation=generation,
+        dimensions=1024,
+        model="sparse_local_v1",
+        allow_lexical_fallback=True,
+    )
+
+
+async def _delete_collection_if_exists(store: QdrantHybridVectorStore, target: VectorCollectionTarget) -> None:
+    with contextlib.suppress(Exception):
+        client = store._get_client()
+        if await client.collection_exists(target.collection):
+            await client.delete_collection(collection_name=target.collection)
 
 
 @pytest.fixture(scope="module")
@@ -278,59 +292,46 @@ async def _load_chunks_for_build(
         )
 
 
-class _SingleItemBulkFaultOpenSearchGateway(OpenSearchGateway):
-    """包装真实 OpenSearchGateway，仅在首轮 Bulk 对指定目标块注入单条 429 失败，其余透传真实集群。"""
+class _SingleItemUpsertFaultVectorStore(QdrantHybridVectorStore):
+    """包装真实 QdrantHybridVectorStore，仅在首轮 upsert 丢弃指定目标点以触发核验阻断，其余透传真实 Qdrant。"""
 
     def __init__(self, *, fail_first_doc_id: str) -> None:
-        super().__init__(hosts=[OPENSEARCH_HOST], verify_certs=False, timeout_seconds=15.0)
+        super().__init__(settings=_build_settings())
         self.fail_first_doc_id = fail_first_doc_id
         self.injected = False
         self.sent_doc_ids_per_call: list[list[str]] = []
 
-    async def bulk_write(self, body: list[dict[str, Any]] | str, refresh: bool | str = False) -> BulkClassification:
-        assert isinstance(body, list)
-        pairs: list[tuple[dict[str, Any], dict[str, Any]]] = [(body[i], body[i + 1]) for i in range(0, len(body), 2)]
-        sent_ids = [str(action["index"]["_id"]) for action, _ in pairs]
+    async def upsert_points(
+        self,
+        target: VectorCollectionTarget,
+        points: Sequence[HybridVectorPoint],
+    ) -> None:
+        sent_ids = [pt.point_id for pt in points]
         self.sent_doc_ids_per_call.append(sent_ids)
-
         if not self.injected and self.fail_first_doc_id in sent_ids:
             self.injected = True
-            filtered_body: list[dict[str, Any]] = []
-            for action, doc in pairs:
-                if str(action["index"]["_id"]) == self.fail_first_doc_id:
-                    continue
-                filtered_body.append(action)
-                filtered_body.append(doc)
-            real_items: list[dict[str, Any]] = []
-            if filtered_body:
-                client = self._get_client()
-                raw_resp = await client.bulk(body=filtered_body, refresh=refresh)
-                real_items = list(raw_resp.get("items") or [])
-            real_items.append(
-                {
-                    "index": {
-                        "_id": self.fail_first_doc_id,
-                        "status": 429,
-                        "error": {"type": "es_rejected_execution_exception", "reason": "injected single-item 429"},
-                    },
-                },
-            )
-            return classify_bulk_items({"errors": True, "items": real_items})
-
-        return await super().bulk_write(body, refresh=refresh)
+            filtered = [pt for pt in points if pt.point_id != self.fail_first_doc_id]
+            if filtered:
+                await super().upsert_points(target, filtered)
+            return
+        await super().upsert_points(target, points)
 
 
-class _OutageToggleOpenSearchGateway(OpenSearchGateway):
-    """可切换连接故障与正常透传的真实 OpenSearch 网关包装器。"""
+class _OutageToggleVectorStore(QdrantHybridVectorStore):
+    """可切换写入故障与正常透传的真实 Qdrant 混合向量存储包装器。"""
 
     def __init__(self) -> None:
-        super().__init__(hosts=[OPENSEARCH_HOST], verify_certs=False, timeout_seconds=15.0)
+        super().__init__(settings=_build_settings())
         self.outage = False
 
-    async def bulk_write(self, body: list[dict[str, Any]] | str, refresh: bool | str = False) -> BulkClassification:
+    async def upsert_points(
+        self,
+        target: VectorCollectionTarget,
+        points: Sequence[HybridVectorPoint],
+    ) -> None:
         if self.outage:
-            raise ConnectionError("injected OpenSearch outage during indexing")
-        return await super().bulk_write(body, refresh=refresh)
+            raise ConnectionError("injected Qdrant outage during indexing")
+        await super().upsert_points(target, points)
 
 
 class _FailOnceDeleteStorage(RustFSClient):
@@ -361,25 +362,25 @@ class _FailOnceDeleteStorage(RustFSClient):
 
 
 def test_pr07_ac01_dual_samples_single_item_bulk_failure_and_refresh_visibility(pr07_pg_db: str) -> None:
-    """PR07-AC01: 双样本写入真实 OpenSearch，注入单条 Bulk 失败阻止 VERIFIED，重试仅补失败项，刷新后查询匹配清单。"""
+    """PR07-AC01: 双样本写入真实 Qdrant，注入单点缺失阻止 VERIFIED，局部重试仅补失败项，刷新后查询匹配清单。"""
 
     async def _run() -> None:
         engine, session_factory = _build_session_factory(pr07_pg_db)
         storage = _build_storage()
-        os_gw = _build_opensearch()
+        vector_store = _build_vector_store()
         cfg = _build_settings()
         tenant_id = f"t-ac01-{generate_uuid7()[:8]}"
         kb_id = f"kb-ac01-{generate_uuid7()[:8]}"
-        index_name = build_chunk_index_name(tenant_id, kb_id)
+        target = _target_for(tenant_id, kb_id, generation=1)
 
         try:
             await _ensure_rustfs_buckets(storage)
-            assert await os_gw.ping()
+            assert (await vector_store.ping())["status"] == "ok"
 
-            # 样本 1: 多段 Markdown（产生多个切块以便注入单条 Bulk 失败）
+            # 样本 1: 多段 Markdown（产生多个切块以便注入单点缺失失败）
             md_content = (
                 "# 第一章 索引核验规范\n\n"
-                + ("PR07_AC01_CLAUSE_ALPHA 规定逐项 Bulk 响应检查必须阻断缺块构建进入 VERIFIED。\n" * 18)
+                + ("PR07_AC01_CLAUSE_ALPHA 规定逐项写入核验必须阻断缺块构建进入 VERIFIED。\n" * 18)
                 + "\n## 第二章 刷新可见性\n\n"
                 + ("PR07_AC01_CLAUSE_BETA 规定刷新后必须按构建标识与块序号核对文本与出处页码。\n" * 18)
             ).encode("utf-8")
@@ -418,25 +419,27 @@ def test_pr07_ac01_dual_samples_single_item_bulk_failure_and_refresh_visibility(
             assert len(md_chunks) >= 2
 
             target_fail_id = build_chunk_doc_id(md_build_uid, md_chunks[1].chunk_index)
-            fault_gw = _SingleItemBulkFaultOpenSearchGateway(fail_first_doc_id=target_fail_id)
+            fault_store = _SingleItemUpsertFaultVectorStore(fail_first_doc_id=target_fail_id)
             fake_embed = DeterministicEmbeddingGateway()
             try:
-                # 首轮写入：注入单条 429 失败 -> 必须阻止 VERIFIED，并保留失败项清单
-                first_res = await index_and_verify_build(
-                    fault_gw,
-                    tenant_id=tenant_id,
-                    kb_id=kb_id,
-                    doc_uid=md_sub["doc_uid"],
-                    doc_version=md_sub["doc_version"],
-                    generation=md_sub["generation"],
-                    build_uid=md_build_uid,
-                    chunks=md_chunks,
-                    model_gateway=fake_embed,
-                    manifest_digest=md_sub["raw_sha256"],
-                    auto_retry_retryable=False,
-                )
+                # 首轮写入：注入单点缺失 -> 必须阻止 VERIFIED
+                async with session_factory() as db:
+                    first_res = await index_and_verify_build(
+                        fault_store,
+                        tenant_id=tenant_id,
+                        kb_id=kb_id,
+                        doc_uid=md_sub["doc_uid"],
+                        doc_version=md_sub["doc_version"],
+                        generation=md_sub["generation"],
+                        build_uid=md_build_uid,
+                        chunks=md_chunks,
+                        target=target,
+                        db=db,
+                        model_gateway=fake_embed,
+                        manifest_digest=md_sub["raw_sha256"],
+                        auto_retry_retryable=False,
+                    )
                 assert first_res.verified is False
-                assert first_res.failed_doc_ids == (target_fail_id,)
                 assert first_res.proof is not None
                 assert first_res.proof.targets_verified is False
                 assert first_res.proof.refresh_visible is False
@@ -456,37 +459,26 @@ def test_pr07_ac01_dual_samples_single_item_bulk_failure_and_refresh_visibility(
                     assert blocked_verify.applied is False
                     assert blocked_verify.error_code in {"INDEX_PROOF_CHUNK_MISMATCH", "INDEX_PROOF_UNVERIFIED"}
 
-                # 刷新前查询：缺块必须报告不可见
-                pre_vis = await verify_build_visibility_in_opensearch(
-                    fault_gw,
-                    tenant_id=tenant_id,
-                    kb_id=kb_id,
-                    doc_uid=md_sub["doc_uid"],
-                    doc_version=md_sub["doc_version"],
-                    generation=md_sub["generation"],
-                    build_uid=md_build_uid,
-                    expected_chunks=md_chunks,
-                )
-                assert pre_vis.visible is False
-                assert target_fail_id in pre_vis.missing_doc_ids
-
                 # 二轮局部重试：仅补发失败项 target_fail_id，绝不重发已成功项
-                retry_res = await index_and_verify_build(
-                    fault_gw,
-                    tenant_id=tenant_id,
-                    kb_id=kb_id,
-                    doc_uid=md_sub["doc_uid"],
-                    doc_version=md_sub["doc_version"],
-                    generation=md_sub["generation"],
-                    build_uid=md_build_uid,
-                    chunks=md_chunks,
-                    model_gateway=fake_embed,
-                    manifest_digest=md_sub["raw_sha256"],
-                    only_doc_ids=first_res.failed_doc_ids,
-                )
+                async with session_factory() as db:
+                    retry_res = await index_and_verify_build(
+                        fault_store,
+                        tenant_id=tenant_id,
+                        kb_id=kb_id,
+                        doc_uid=md_sub["doc_uid"],
+                        doc_version=md_sub["doc_version"],
+                        generation=md_sub["generation"],
+                        build_uid=md_build_uid,
+                        chunks=md_chunks,
+                        target=target,
+                        db=db,
+                        model_gateway=fake_embed,
+                        manifest_digest=md_sub["raw_sha256"],
+                        only_doc_ids=(target_fail_id,),
+                    )
                 assert retry_res.verified is True
                 assert retry_res.sent_batches == ((target_fail_id,),)
-                assert fault_gw.sent_doc_ids_per_call[1] == [target_fail_id]
+                assert fault_store.sent_doc_ids_per_call[1] == [target_fail_id]
                 assert retry_res.proof is not None
                 assert retry_res.proof.targets_verified is True
                 assert retry_res.proof.refresh_visible is True
@@ -518,7 +510,7 @@ def test_pr07_ac01_dual_samples_single_item_bulk_failure_and_refresh_visibility(
                     )
                     assert ok_pub.applied is True
             finally:
-                await fault_gw.close()
+                await fault_store.close()
 
             # 样本 2: 原生中文 PDF（tests/fixtures/pr01_baseline/native_chinese.pdf）走完整 Worker 真实索引与核验发布
             pdf_bytes = NATIVE_PDF_FIXTURE.read_bytes()
@@ -539,25 +531,30 @@ def test_pr07_ac01_dual_samples_single_item_bulk_failure_and_refresh_visibility(
                 run_uid=pdf_sub["run_uid"],
                 worker_id="worker-ac01-pdf",
                 storage_client=storage,
-                opensearch_gateway=os_gw,
+                vector_store=vector_store,
                 model_gateway=fake_embed,
                 settings=cfg,
             )
             assert pdf_done["status"] == "completed"
             pdf_build_uid = pdf_done["build_uid"]
 
-            # 通过真实 OpenSearch BM25 检索验证双样本均已可查且内容与构建标识精确一致
-            md_hits = await search_opensearch_bm25(
-                os_gw,
-                tenant_id=tenant_id,
-                kb_id=kb_id,
-                query_plan=QueryPlan(
-                    raw_query="PR07_AC01_CLAUSE_BETA",
-                    expanded_terms=["PR07_AC01_CLAUSE_BETA"],
-                ),
-                limit=10,
+            # 通过真实 Qdrant 混合检索验证双样本均已可查且内容与构建标识精确一致
+            async with session_factory() as db:
+                md_ret = await execute_retrieval(
+                    db,
+                    tenant_id=tenant_id,
+                    kb_id=kb_id,
+                    query="PR07_AC01_CLAUSE_BETA",
+                    top_k=10,
+                    vector_store=vector_store,
+                    model_gateway=fake_embed,
+                    settings=cfg,
+                )
+            assert any(
+                ev["doc_uid"] == md_sub["doc_uid"] and "PR07_AC01_CLAUSE_BETA" in str(ev.get("raw_text") or ev.get("content") or "")
+                for ev in md_ret["evidences"]
             )
-            assert any(h.chunk.build_uid == md_build_uid and "PR07_AC01_CLAUSE_BETA" in h.chunk.chunk_text for h in md_hits)
+            assert any(c["build_uid"] == md_build_uid for c in md_ret["_meta"]["citations"])
 
             pdf_chunks = await _load_chunks_for_build(
                 session_factory,
@@ -568,21 +565,24 @@ def test_pr07_ac01_dual_samples_single_item_bulk_failure_and_refresh_visibility(
                 build_uid=pdf_build_uid,
             )
             assert len(pdf_chunks) >= 1
-            pdf_vis = await verify_build_visibility_in_opensearch(
-                os_gw,
-                tenant_id=tenant_id,
-                kb_id=kb_id,
+            pdf_expected = {build_chunk_doc_id(pdf_build_uid, c.chunk_index): int(c.chunk_index) for c in pdf_chunks}
+            pdf_non_empty = {
+                build_chunk_doc_id(pdf_build_uid, c.chunk_index)
+                for c in pdf_chunks
+                if encode_document_sparse_terms(c.chunk_text, doc_title=c.doc_title, heading_path=c.heading_path)
+            }
+            pdf_vis = await vector_store.verify_build(
+                target,
+                build_uid=pdf_build_uid,
                 doc_uid=pdf_sub["doc_uid"],
                 doc_version=pdf_sub["doc_version"],
-                generation=pdf_sub["generation"],
-                build_uid=pdf_build_uid,
-                expected_chunks=pdf_chunks,
+                expected_chunks=pdf_expected,
+                non_empty_sparse_ids=pdf_non_empty,
             )
-            assert pdf_vis.visible is True
-            assert pdf_vis.verified_chunk_count == len(pdf_chunks)
+            assert pdf_vis is True
         finally:
-            await os_gw.delete_index(index=index_name)
-            await os_gw.close()
+            await _delete_collection_if_exists(vector_store, target)
+            await vector_store.close()
             await storage.close()
             await engine.dispose()
 
@@ -590,21 +590,21 @@ def test_pr07_ac01_dual_samples_single_item_bulk_failure_and_refresh_visibility(
 
 
 # ---------------------------------------------------------------------------
-# PR07-AC02: v1 生效期间 OpenSearch 故障上传 v2 -> v1 持续可读，恢复后完整 v2 仅切换一次
+# PR07-AC02: v1 生效期间 Qdrant 故障上传 v2 -> v1 持续可读，恢复后完整 v2 仅切换一次
 # ---------------------------------------------------------------------------
 
 
 def test_pr07_ac02_v1_served_during_opensearch_outage_and_v2_recovers_cleanly(pr07_pg_db: str) -> None:
-    """PR07-AC02: v1 生效后注入 OpenSearch 故障上传 v2，v1 持续可读且 v2 明确失败，恢复后完整 v2 仅切换指针一次。"""
+    """PR07-AC02: v1 生效后注入 Qdrant 写入故障上传 v2，v1 持续可读且 v2 明确失败，恢复后完整 v2 仅切换指针一次。"""
 
     async def _run() -> None:
         engine, session_factory = _build_session_factory(pr07_pg_db)
         storage = _build_storage()
-        toggle_gw = _OutageToggleOpenSearchGateway()
+        toggle_store = _OutageToggleVectorStore()
         cfg = _build_settings()
         tenant_id = f"t-ac02-{generate_uuid7()[:8]}"
         kb_id = f"kb-ac02-{generate_uuid7()[:8]}"
-        index_name = build_chunk_index_name(tenant_id, kb_id)
+        target = _target_for(tenant_id, kb_id, generation=1)
         now = normalize_clock_time(default_clock())
 
         try:
@@ -627,7 +627,7 @@ def test_pr07_ac02_v1_served_during_opensearch_outage_and_v2_recovers_cleanly(pr
                 run_uid=v1_sub["run_uid"],
                 worker_id="worker-ac02-v1",
                 storage_client=storage,
-                opensearch_gateway=toggle_gw,
+                vector_store=toggle_store,
                 model_gateway=DeterministicEmbeddingGateway(),
                 settings=cfg,
                 clock=lambda: now,
@@ -635,8 +635,8 @@ def test_pr07_ac02_v1_served_during_opensearch_outage_and_v2_recovers_cleanly(pr
             assert v1_done["status"] == "completed"
             v1_build = v1_done["build_uid"]
 
-            # 注入 OpenSearch 不可用后上传 v2
-            toggle_gw.outage = True
+            # 注入 Qdrant 写入不可用后上传 v2
+            toggle_store.outage = True
             v2_sub = await _upload_and_accept(
                 session_factory,
                 storage,
@@ -657,15 +657,15 @@ def test_pr07_ac02_v1_served_during_opensearch_outage_and_v2_recovers_cleanly(pr
                 run_uid=v2_sub["run_uid"],
                 worker_id="worker-ac02-v2-fail",
                 storage_client=storage,
-                opensearch_gateway=toggle_gw,
+                vector_store=toggle_store,
                 model_gateway=DeterministicEmbeddingGateway(),
                 settings=cfg,
                 clock=lambda: now + timedelta(seconds=6),
             )
             assert v2_failed["status"] == "retry_wait"
-            assert v2_failed["error_code"] == "OPENSEARCH_UNAVAILABLE"
+            assert v2_failed["error_code"] in {"VECTOR_STORE_UNAVAILABLE", "VECTOR_STORE_UPSERT_FAILED"}
 
-            # 故障期间 PG 指针与真实 OpenSearch 检索均维持 v1 完整可读
+            # 故障期间 PG 指针与真实 Qdrant 检索均维持 v1 完整可读
             async with session_factory() as db:
                 ptr_during = (
                     await db.execute(
@@ -681,23 +681,23 @@ def test_pr07_ac02_v1_served_during_opensearch_outage_and_v2_recovers_cleanly(pr
                 assert ptr_during.revision == 1
                 v2_run = (await db.execute(select(KbIngestRun).where(KbIngestRun.run_uid == v2_sub["run_uid"]))).scalar_one()
                 assert v2_run.run_status == IngestRunStatus.RETRY_WAIT.value
-                assert v2_run.error_code == "OPENSEARCH_UNAVAILABLE"
+                assert v2_run.error_code in {"VECTOR_STORE_UNAVAILABLE", "VECTOR_STORE_UPSERT_FAILED"}
 
-            v1_hits = await search_opensearch_bm25(
-                toggle_gw,
-                tenant_id=tenant_id,
-                kb_id=kb_id,
-                query_plan=QueryPlan(
-                    raw_query="PR07_AC02_V1_SERVED",
-                    expanded_terms=["PR07_AC02_V1_SERVED"],
-                ),
-                limit=5,
-            )
-            assert len(v1_hits) >= 1
-            assert all(h.chunk.build_uid == v1_build for h in v1_hits)
+                v1_ret = await execute_retrieval(
+                    db,
+                    tenant_id=tenant_id,
+                    kb_id=kb_id,
+                    query="PR07_AC02_V1_SERVED",
+                    top_k=5,
+                    vector_store=toggle_store,
+                    model_gateway=DeterministicEmbeddingGateway(),
+                    settings=cfg,
+                )
+            assert len(v1_ret["evidences"]) >= 1
+            assert all(c["build_uid"] == v1_build for c in v1_ret["_meta"]["citations"])
 
-            # 恢复 OpenSearch -> 到期重试入队 -> 完整 v2 仅切换指针一次
-            toggle_gw.outage = False
+            # 恢复 Qdrant -> 到期重试入队 -> 完整 v2 仅切换指针一次
+            toggle_store.outage = False
             recover_time = now + timedelta(minutes=2)
             async with session_factory() as db:
                 enq = await enqueue_due_retry(
@@ -718,7 +718,7 @@ def test_pr07_ac02_v1_served_during_opensearch_outage_and_v2_recovers_cleanly(pr
                 run_uid=v2_sub["run_uid"],
                 worker_id="worker-ac02-v2-ok",
                 storage_client=storage,
-                opensearch_gateway=toggle_gw,
+                vector_store=toggle_store,
                 model_gateway=DeterministicEmbeddingGateway(),
                 settings=cfg,
                 clock=lambda: recover_time + timedelta(seconds=1),
@@ -744,8 +744,8 @@ def test_pr07_ac02_v1_served_during_opensearch_outage_and_v2_recovers_cleanly(pr
                 assert b1_row.build_status == BuildStatus.RETIRED.value
                 assert b2_row.build_status == BuildStatus.PUBLISHED.value
         finally:
-            await toggle_gw.delete_index(index=index_name)
-            await toggle_gw.close()
+            await _delete_collection_if_exists(toggle_store, target)
+            await toggle_store.close()
             await storage.close()
             await engine.dispose()
 
@@ -763,11 +763,11 @@ def test_pr07_ac03_replay_out_of_order_verify_stale_publish_duplicate_publish_an
     async def _run() -> None:
         engine, session_factory = _build_session_factory(pr07_pg_db)
         storage = _build_storage()
-        os_gw = _build_opensearch()
+        vector_store = _build_vector_store()
         cfg = _build_settings()
         tenant_id = f"t-ac03-{generate_uuid7()[:8]}"
         kb_id = f"kb-ac03-{generate_uuid7()[:8]}"
-        index_name = build_chunk_index_name(tenant_id, kb_id)
+        target = _target_for(tenant_id, kb_id, generation=1)
 
         try:
             await _ensure_rustfs_buckets(storage)
@@ -788,7 +788,7 @@ def test_pr07_ac03_replay_out_of_order_verify_stale_publish_duplicate_publish_an
                 run_uid=v1_sub["run_uid"],
                 worker_id="worker-ac03-v1",
                 storage_client=storage,
-                opensearch_gateway=os_gw,
+                vector_store=vector_store,
                 model_gateway=DeterministicEmbeddingGateway(),
                 settings=cfg,
             )
@@ -813,7 +813,7 @@ def test_pr07_ac03_replay_out_of_order_verify_stale_publish_duplicate_publish_an
                 run_uid=v2_sub["run_uid"],
                 worker_id="worker-ac03-v2",
                 storage_client=storage,
-                opensearch_gateway=os_gw,
+                vector_store=vector_store,
                 model_gateway=DeterministicEmbeddingGateway(),
                 settings=cfg,
             )
@@ -848,6 +848,9 @@ def test_pr07_ac03_replay_out_of_order_verify_stale_publish_duplicate_publish_an
                         generation=1,
                         chunk_count=1,
                         expected_chunk_count=1,
+                        vector_dim=1024,
+                        expected_vector_dim=1024,
+                        verified_targets=target.verified_targets,
                     ),
                     auto_commit=True,
                 )
@@ -899,7 +902,7 @@ def test_pr07_ac03_replay_out_of_order_verify_stale_publish_duplicate_publish_an
                     db,
                     rogue_del,
                     storage_client=storage,
-                    opensearch_gateway=os_gw,
+                    vector_store=vector_store,
                     retention_seconds=0,
                 )
                 assert del_res["acked"] is True
@@ -934,8 +937,8 @@ def test_pr07_ac03_replay_out_of_order_verify_stale_publish_duplicate_publish_an
                 )
                 assert audit_after == audit_before
         finally:
-            await os_gw.delete_index(index=index_name)
-            await os_gw.close()
+            await _delete_collection_if_exists(vector_store, target)
+            await vector_store.close()
             await storage.close()
             await engine.dispose()
 
@@ -953,11 +956,11 @@ def test_pr07_ac04_mid_tx_rollback_and_concurrent_cancel_delete_races(pr07_pg_db
     async def _run() -> None:
         engine, session_factory = _build_session_factory(pr07_pg_db)
         storage = _build_storage()
-        os_gw = _build_opensearch()
+        vector_store = _build_vector_store()
         cfg = _build_settings()
         tenant_id = f"t-ac04-{generate_uuid7()[:8]}"
         kb_id = f"kb-ac04-{generate_uuid7()[:8]}"
-        index_name = build_chunk_index_name(tenant_id, kb_id)
+        target = _target_for(tenant_id, kb_id, generation=1)
 
         try:
             await _ensure_rustfs_buckets(storage)
@@ -991,17 +994,20 @@ def test_pr07_ac04_mid_tx_rollback_and_concurrent_cancel_delete_races(pr07_pg_db
                 doc_uid=sub_a["doc_uid"],
                 build_uid=staged_a["build_uid"],
             )
-            idx_a = await index_and_verify_build(
-                os_gw,
-                tenant_id=tenant_id,
-                kb_id=kb_id,
-                doc_uid=sub_a["doc_uid"],
-                doc_version=1,
-                generation=1,
-                build_uid=staged_a["build_uid"],
-                chunks=chunks_a,
-                model_gateway=DeterministicEmbeddingGateway(),
-            )
+            async with session_factory() as db:
+                idx_a = await index_and_verify_build(
+                    vector_store,
+                    tenant_id=tenant_id,
+                    kb_id=kb_id,
+                    doc_uid=sub_a["doc_uid"],
+                    doc_version=1,
+                    generation=1,
+                    build_uid=staged_a["build_uid"],
+                    chunks=chunks_a,
+                    target=target,
+                    db=db,
+                    model_gateway=DeterministicEmbeddingGateway(),
+                )
             assert idx_a.verified
             assert idx_a.proof is not None
             async with session_factory() as db:
@@ -1099,7 +1105,7 @@ def test_pr07_ac04_mid_tx_rollback_and_concurrent_cancel_delete_races(pr07_pg_db
                 run_uid=sub_c1["run_uid"],
                 worker_id="worker-ac04-c1",
                 storage_client=storage,
-                opensearch_gateway=os_gw,
+                vector_store=vector_store,
                 model_gateway=DeterministicEmbeddingGateway(),
                 settings=cfg,
             )
@@ -1136,17 +1142,20 @@ def test_pr07_ac04_mid_tx_rollback_and_concurrent_cancel_delete_races(pr07_pg_db
                 doc_uid=sub_c1["doc_uid"],
                 build_uid=staged_c2["build_uid"],
             )
-            idx_c2 = await index_and_verify_build(
-                os_gw,
-                tenant_id=tenant_id,
-                kb_id=kb_id,
-                doc_uid=sub_c1["doc_uid"],
-                doc_version=2,
-                generation=1,
-                build_uid=staged_c2["build_uid"],
-                chunks=chunks_c2,
-                model_gateway=DeterministicEmbeddingGateway(),
-            )
+            async with session_factory() as db:
+                idx_c2 = await index_and_verify_build(
+                    vector_store,
+                    tenant_id=tenant_id,
+                    kb_id=kb_id,
+                    doc_uid=sub_c1["doc_uid"],
+                    doc_version=2,
+                    generation=1,
+                    build_uid=staged_c2["build_uid"],
+                    chunks=chunks_c2,
+                    target=target,
+                    db=db,
+                    model_gateway=DeterministicEmbeddingGateway(),
+                )
             assert idx_c2.verified
             assert idx_c2.proof is not None
             async with session_factory() as db:
@@ -1231,8 +1240,8 @@ def test_pr07_ac04_mid_tx_rollback_and_concurrent_cancel_delete_races(pr07_pg_db
                 if not race_pub_res.applied:
                     assert race_pub_res.error_code == "DOC_DELETED_OR_SUPERSEDED"
         finally:
-            await os_gw.delete_index(index=index_name)
-            await os_gw.close()
+            await _delete_collection_if_exists(vector_store, target)
+            await vector_store.close()
             await storage.close()
             await engine.dispose()
 
@@ -1250,7 +1259,7 @@ def test_pr07_ac05_future_effective_replacement_binding_change_delete_and_clock_
     async def _run() -> None:
         engine, session_factory = _build_session_factory(pr07_pg_db)
         storage = _build_storage()
-        os_gw = _build_opensearch()
+        vector_store = _build_vector_store()
         cfg = _build_settings()
         tenant_id = f"t-ac05-{generate_uuid7()[:8]}"
         kb_main = f"kb-ac05-main-{generate_uuid7()[:8]}"
@@ -1280,7 +1289,7 @@ def test_pr07_ac05_future_effective_replacement_binding_change_delete_and_clock_
                     run_uid=s1["run_uid"],
                     worker_id=f"w-ac05-{tag}-v1",
                     storage_client=storage,
-                    opensearch_gateway=os_gw,
+                    vector_store=vector_store,
                     model_gateway=DeterministicEmbeddingGateway(),
                     settings=cfg,
                     clock=lambda: t0,
@@ -1309,7 +1318,7 @@ def test_pr07_ac05_future_effective_replacement_binding_change_delete_and_clock_
                     run_uid=s2["run_uid"],
                     worker_id=f"w-ac05-{tag}-v2",
                     storage_client=storage,
-                    opensearch_gateway=os_gw,
+                    vector_store=vector_store,
                     model_gateway=DeterministicEmbeddingGateway(),
                     settings=cfg,
                     clock=lambda: t0 + timedelta(hours=1),
@@ -1424,9 +1433,9 @@ def test_pr07_ac05_future_effective_replacement_binding_change_delete_and_clock_
                     b_row = (await db.execute(select(KbDocBuild).where(KbDocBuild.build_uid == rejected_build))).scalar_one()
                     assert b_row.build_status == BuildStatus.DISCARDED.value
         finally:
-            await os_gw.delete_index(index=build_chunk_index_name(tenant_id, kb_main))
-            await os_gw.delete_index(index=build_chunk_index_name(tenant_id, kb_bind))
-            await os_gw.close()
+            await _delete_collection_if_exists(vector_store, _target_for(tenant_id, kb_main, generation=1))
+            await _delete_collection_if_exists(vector_store, _target_for(tenant_id, kb_bind, generation=1))
+            await vector_store.close()
             await storage.close()
             await engine.dispose()
 
@@ -1439,16 +1448,16 @@ def test_pr07_ac05_future_effective_replacement_binding_change_delete_and_clock_
 
 
 def test_pr07_ac06_rechunk_fewer_chunks_and_rebuild_from_published_manifests(pr07_pg_db: str) -> None:
-    """PR07-AC06: 重切块数变少后无旧尾块，清空 OpenSearch 后从已发布 RustFS 清单重建并保持已删文档排除。"""
+    """PR07-AC06: 重切块数变少后无旧尾块，清空 Qdrant 后从已发布 RustFS 清单重建并保持已删文档排除。"""
 
     async def _run() -> None:
         engine, session_factory = _build_session_factory(pr07_pg_db)
         storage = _build_storage()
-        os_gw = _build_opensearch()
+        vector_store = _build_vector_store()
         cfg = _build_settings()
         tenant_id = f"t-ac06-{generate_uuid7()[:8]}"
         kb_id = f"kb-ac06-{generate_uuid7()[:8]}"
-        index_name = build_chunk_index_name(tenant_id, kb_id)
+        target = _target_for(tenant_id, kb_id, generation=1)
 
         try:
             await _ensure_rustfs_buckets(storage)
@@ -1477,7 +1486,7 @@ def test_pr07_ac06_rechunk_fewer_chunks_and_rebuild_from_published_manifests(pr0
                 run_uid=sub_a1["run_uid"],
                 worker_id="w-ac06-a1",
                 storage_client=storage,
-                opensearch_gateway=os_gw,
+                vector_store=vector_store,
                 model_gateway=DeterministicEmbeddingGateway(),
                 settings=cfg,
             )
@@ -1506,7 +1515,7 @@ def test_pr07_ac06_rechunk_fewer_chunks_and_rebuild_from_published_manifests(pr0
                 run_uid=sub_a2["run_uid"],
                 worker_id="w-ac06-a2",
                 storage_client=storage,
-                opensearch_gateway=os_gw,
+                vector_store=vector_store,
                 model_gateway=DeterministicEmbeddingGateway(),
                 settings=cfg,
             )
@@ -1533,7 +1542,7 @@ def test_pr07_ac06_rechunk_fewer_chunks_and_rebuild_from_published_manifests(pr0
                 run_uid=sub_b["run_uid"],
                 worker_id="w-ac06-b",
                 storage_client=storage,
-                opensearch_gateway=os_gw,
+                vector_store=vector_store,
                 model_gateway=DeterministicEmbeddingGateway(),
                 settings=cfg,
             )
@@ -1551,9 +1560,9 @@ def test_pr07_ac06_rechunk_fewer_chunks_and_rebuild_from_published_manifests(pr0
                     auto_commit=True,
                 )
 
-            # 清空真实 OpenSearch 索引并验证归零
-            await os_gw.delete_index(index=index_name)
-            assert await os_gw.count_documents(index=index_name) == 0
+            # 清空真实 Qdrant 集合并验证归零
+            await _delete_collection_if_exists(vector_store, target)
+            assert await vector_store.count_points(target) == 0
 
             # 从 PG PUBLISHED 生效指针对应的 RustFS 构建清单重建索引
             async with session_factory() as db:
@@ -1563,7 +1572,7 @@ def test_pr07_ac06_rechunk_fewer_chunks_and_rebuild_from_published_manifests(pr0
                     kb_id=kb_id,
                     generation=1,
                     storage=storage,
-                    opensearch_gateway=os_gw,
+                    vector_store=vector_store,
                     model_gateway=DeterministicEmbeddingGateway(),
                 )
             assert summary.documents_rebuilt == 1
@@ -1572,48 +1581,52 @@ def test_pr07_ac06_rechunk_fewer_chunks_and_rebuild_from_published_manifests(pr0
             assert summary.verified_build_uids == (v2_build_a,)
 
             # 复核重建后命中：文档 A v2 精确命中，无旧尾块，已删文档 B 为 0 命中
-            a_hits = await search_opensearch_bm25(
-                os_gw,
-                tenant_id=tenant_id,
-                kb_id=kb_id,
-                query_plan=QueryPlan(
-                    raw_query="AC06_V2_EXACT_CLAUSE",
-                    expanded_terms=["AC06_V2_EXACT_CLAUSE"],
-                ),
-                limit=10,
-            )
-            assert len(a_hits) == 1
-            assert a_hits[0].chunk.doc_uid == sub_a1["doc_uid"]
-            assert a_hits[0].chunk.doc_version == 2
-            assert a_hits[0].chunk.build_uid == v2_build_a
-            assert a_hits[0].chunk.page_start == 1
+            async with session_factory() as db:
+                a_ret = await execute_retrieval(
+                    db,
+                    tenant_id=tenant_id,
+                    kb_id=kb_id,
+                    query="AC06_V2_EXACT_CLAUSE",
+                    profile="lexical-fast",
+                    top_k=10,
+                    vector_store=vector_store,
+                    model_gateway=DeterministicEmbeddingGateway(),
+                    settings=cfg,
+                )
+                assert len(a_ret["evidences"]) == 1
+                assert a_ret["evidences"][0]["doc_uid"] == sub_a1["doc_uid"]
+                assert a_ret["evidences"][0]["doc_version"] == 2
+                assert a_ret["_meta"]["citations"][0]["build_uid"] == v2_build_a
+                assert a_ret["_meta"]["citations"][0]["page_start"] == 1
 
-            tail_hits = await search_opensearch_bm25(
-                os_gw,
-                tenant_id=tenant_id,
-                kb_id=kb_id,
-                query_plan=QueryPlan(
-                    raw_query="AC06_V1_TAIL_MARKER",
-                    expanded_terms=["AC06_V1_TAIL_MARKER"],
-                ),
-                limit=10,
-            )
-            assert tail_hits == []
+                tail_ret = await execute_retrieval(
+                    db,
+                    tenant_id=tenant_id,
+                    kb_id=kb_id,
+                    query="AC06_V1_TAIL_MARKER",
+                    profile="lexical-fast",
+                    top_k=10,
+                    vector_store=vector_store,
+                    model_gateway=DeterministicEmbeddingGateway(),
+                    settings=cfg,
+                )
+                assert tail_ret["evidences"] == []
 
-            del_hits = await search_opensearch_bm25(
-                os_gw,
-                tenant_id=tenant_id,
-                kb_id=kb_id,
-                query_plan=QueryPlan(
-                    raw_query="AC06_DELETED_DOC_SECRET",
-                    expanded_terms=["AC06_DELETED_DOC_SECRET"],
-                ),
-                limit=10,
-            )
-            assert del_hits == []
+                del_ret = await execute_retrieval(
+                    db,
+                    tenant_id=tenant_id,
+                    kb_id=kb_id,
+                    query="AC06_DELETED_DOC_SECRET",
+                    profile="lexical-fast",
+                    top_k=10,
+                    vector_store=vector_store,
+                    model_gateway=DeterministicEmbeddingGateway(),
+                    settings=cfg,
+                )
+                assert del_ret["evidences"] == []
         finally:
-            await os_gw.delete_index(index=index_name)
-            await os_gw.close()
+            await _delete_collection_if_exists(vector_store, target)
+            await vector_store.close()
             await storage.close()
             await engine.dispose()
 
@@ -1631,11 +1644,11 @@ def test_pr07_ac07_reference_safe_cleanup_with_rustfs_failure_retry(pr07_pg_db: 
     async def _run() -> None:
         engine, session_factory = _build_session_factory(pr07_pg_db)
         storage = _FailOnceDeleteStorage()
-        os_gw = _build_opensearch()
+        vector_store = _build_vector_store()
         cfg = _build_settings()
         tenant_id = f"t-ac07-{generate_uuid7()[:8]}"
         kb_id = f"kb-ac07-{generate_uuid7()[:8]}"
-        index_name = build_chunk_index_name(tenant_id, kb_id)
+        target = _target_for(tenant_id, kb_id, generation=1)
         t0 = datetime(2026, 7, 1, 12, 0, 0, tzinfo=timezone(timedelta(hours=8)))
 
         try:
@@ -1660,7 +1673,7 @@ def test_pr07_ac07_reference_safe_cleanup_with_rustfs_failure_retry(pr07_pg_db: 
                 run_uid=sub1["run_uid"],
                 worker_id="w-ac07-v1",
                 storage_client=storage,
-                opensearch_gateway=os_gw,
+                vector_store=vector_store,
                 model_gateway=DeterministicEmbeddingGateway(),
                 settings=cfg,
                 clock=lambda: t0,
@@ -1690,7 +1703,7 @@ def test_pr07_ac07_reference_safe_cleanup_with_rustfs_failure_retry(pr07_pg_db: 
                 run_uid=sub2["run_uid"],
                 worker_id="w-ac07-v2",
                 storage_client=storage,
-                opensearch_gateway=os_gw,
+                vector_store=vector_store,
                 model_gateway=DeterministicEmbeddingGateway(),
                 settings=cfg,
                 clock=lambda: t0 + timedelta(seconds=10),
@@ -1716,7 +1729,7 @@ def test_pr07_ac07_reference_safe_cleanup_with_rustfs_failure_retry(pr07_pg_db: 
                     db,
                     del_ev,
                     storage_client=storage,
-                    opensearch_gateway=os_gw,
+                    vector_store=vector_store,
                     retention_seconds=3600,
                     backoff_seconds=0,
                     clock=lambda: t0 + timedelta(seconds=60),
@@ -1744,7 +1757,7 @@ def test_pr07_ac07_reference_safe_cleanup_with_rustfs_failure_retry(pr07_pg_db: 
                     db,
                     ev_retry1,
                     storage_client=storage,
-                    opensearch_gateway=os_gw,
+                    vector_store=vector_store,
                     retention_seconds=3600,
                     backoff_seconds=0,
                     clock=lambda: t0 + timedelta(hours=2),
@@ -1753,7 +1766,7 @@ def test_pr07_ac07_reference_safe_cleanup_with_rustfs_failure_retry(pr07_pg_db: 
                 assert r_fail["skipped_reason"] == "storage_delete_failed"
                 assert len(r_fail["failed_storage_objects"]) == 1
 
-                # 3. RustFS 恢复后重放 -> 回收成功，仅删除 b1 专属 DocPack 与索引块
+                # 3. RustFS 恢复后重放 -> 回收成功，仅删除 b1 专属 DocPack 与向量点
                 await db.execute(
                     update(KbOutboxEvent).where(KbOutboxEvent.id == del_ev_id).values(locked_until=None, next_retry_at=None),
                 )
@@ -1763,7 +1776,7 @@ def test_pr07_ac07_reference_safe_cleanup_with_rustfs_failure_retry(pr07_pg_db: 
                     db,
                     ev_retry2,
                     storage_client=storage,
-                    opensearch_gateway=os_gw,
+                    vector_store=vector_store,
                     retention_seconds=3600,
                     backoff_seconds=0,
                     clock=lambda: t0 + timedelta(hours=2, minutes=1),
@@ -1772,25 +1785,19 @@ def test_pr07_ac07_reference_safe_cleanup_with_rustfs_failure_retry(pr07_pg_db: 
                 assert r_ok["cleaned"] is True
                 assert r_ok["preserved_raw_object_key"] == shared_raw_key
 
-            # 验证：b1 DocPack 已删、b1 OpenSearch 块归零；共享原件与在用 b2 完整保留
+            # 验证：b1 DocPack 已删、b1 Qdrant 点归零；共享原件与在用 b2 完整保留
             with pytest.raises(FileNotFoundError):
                 await storage.head_object(storage.bucket_docpack, b1_docpack)
             assert await storage.head_object(storage.bucket_raw, shared_raw_key)
             assert await storage.head_object(storage.bucket_docpack, b2_docpack)
 
-            b1_count = await os_gw.count_documents(
-                index=index_name,
-                body={"query": {"term": {"build_uid": b1_uid}}},
-            )
-            b2_count = await os_gw.count_documents(
-                index=index_name,
-                body={"query": {"term": {"build_uid": b2_uid}}},
-            )
+            b1_count = await vector_store.count_points(target, build_uid=b1_uid)
+            b2_count = await vector_store.count_points(target, build_uid=b2_uid)
             assert b1_count == 0
             assert b2_count >= 1
         finally:
-            await os_gw.delete_index(index=index_name)
-            await os_gw.close()
+            await _delete_collection_if_exists(vector_store, target)
+            await vector_store.close()
             await storage.close()
             await engine.dispose()
 
@@ -1808,11 +1815,11 @@ def test_pr07_ac08_delivery_ack_and_legacy_upsert_ack_cannot_promote_pointer(pr0
     async def _run() -> None:
         engine, session_factory = _build_session_factory(pr07_pg_db)
         storage = _build_storage()
-        os_gw = _build_opensearch()
+        vector_store = _build_vector_store()
         cfg = _build_settings()
         tenant_id = f"t-ac08-{generate_uuid7()[:8]}"
         kb_id = f"kb-ac08-{generate_uuid7()[:8]}"
-        index_name = build_chunk_index_name(tenant_id, kb_id)
+        target = _target_for(tenant_id, kb_id, generation=1)
 
         try:
             await _ensure_rustfs_buckets(storage)
@@ -1833,7 +1840,7 @@ def test_pr07_ac08_delivery_ack_and_legacy_upsert_ack_cannot_promote_pointer(pr0
                 run_uid=sub1["run_uid"],
                 worker_id="w-ac08-v1",
                 storage_client=storage,
-                opensearch_gateway=os_gw,
+                vector_store=vector_store,
                 model_gateway=DeterministicEmbeddingGateway(),
                 settings=cfg,
             )
@@ -1905,7 +1912,7 @@ def test_pr07_ac08_delivery_ack_and_legacy_upsert_ack_cannot_promote_pointer(pr0
                     db,
                     legacy_ev,
                     storage_client=storage,
-                    opensearch_gateway=os_gw,
+                    vector_store=vector_store,
                     model_gateway=DeterministicEmbeddingGateway(),
                 )
                 assert replay_res["acked"] is True
@@ -1928,8 +1935,8 @@ def test_pr07_ac08_delivery_ack_and_legacy_upsert_ack_cannot_promote_pointer(pr0
                 doc = (await db.execute(select(KbDocument).where(KbDocument.doc_uid == sub1["doc_uid"]))).scalar_one()
                 assert doc.active_version == 1
         finally:
-            await os_gw.delete_index(index=index_name)
-            await os_gw.close()
+            await _delete_collection_if_exists(vector_store, target)
+            await vector_store.close()
             await storage.close()
             await engine.dispose()
 

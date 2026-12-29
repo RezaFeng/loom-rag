@@ -50,7 +50,7 @@ def _make_settings() -> BaseConfig:
     """构造离线测试环境配置。"""
     return BaseConfig(
         ENV=Environment.TEST.value,
-        OPENSEARCH_ENABLED=False,
+        QDRANT_ENABLED=False,
         REDIS_ENABLED=False,
         MODEL_GATEWAY_BASE_URL="",
     )

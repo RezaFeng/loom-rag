@@ -23,10 +23,10 @@ from app.core.executor import init_sync_executor, run_in_sync_executor, shutdown
 from app.db.redis_client import close_redis_connection_pool, create_redis_connection_pool
 from app.db.session import close_db, init_db
 from app.integrations.model_gateway import ModelGatewayClient
-from app.integrations.opensearch import OpenSearchGateway
-from app.integrations.qdrant import qdrant_session
+from app.integrations.qdrant import QdrantHybridVectorStore, qdrant_session
 from app.integrations.qos import QoSGovernor
 from app.integrations.storage import RustFSClient
+from app.integrations.vector_store import HybridVectorStore
 from app.integrations.vision_spi import VisionProviderRegistry
 from app.models.base import shanghai_now
 from app.schemas.system import ComponentHealthOut
@@ -92,26 +92,28 @@ async def _shutdown_redis(app: FastAPI | None = None) -> None:
             app.state.redis_client = None
 
 
-async def _init_opensearch(config: BaseConfig) -> OpenSearchGateway:
-    """初始化 OpenSearch 异步网关并探测集群连通性。"""
-    gateway = OpenSearchGateway.from_settings(config)
-    if not await gateway.ping():
-        await gateway.close()
-        raise RuntimeError("OpenSearch 集群连通性探测失败")
-    logger.info(">>> OpenSearch 客户端初始化完成")
-    return gateway
+async def _init_vector_store(config: BaseConfig) -> HybridVectorStore:
+    """初始化 Qdrant 单引擎混合向量存储并探测节点连通性。"""
+    store = QdrantHybridVectorStore.from_settings(config)
+    try:
+        await store.ping()
+    except Exception as exc:
+        await store.close()
+        raise RuntimeError(f"Qdrant 检索引擎连通性探测失败: {exc}") from exc
+    logger.info(">>> Qdrant 混合向量存储客户端初始化完成")
+    return store
 
 
-async def _shutdown_opensearch(app: FastAPI) -> None:
-    """关闭 OpenSearch 客户端连接池。"""
-    gateway: OpenSearchGateway | None = getattr(app.state, "opensearch_gateway", None)
-    app.state.opensearch_gateway = None
-    if gateway is None:
+async def _shutdown_vector_store(app: FastAPI) -> None:
+    """关闭 Qdrant 客户端连接池。"""
+    store: HybridVectorStore | None = getattr(app.state, "vector_store", None)
+    app.state.vector_store = None
+    if store is None:
         return
     try:
-        await gateway.close()
+        await store.close()
     except Exception:  # noqa: BLE001
-        logger.exception(">>> OpenSearch 客户端关闭失败")
+        logger.exception(">>> Qdrant 客户端关闭失败")
 
 
 async def _init_rustfs(config: BaseConfig) -> RustFSClient:
@@ -208,11 +210,11 @@ def _build_component_health(config: BaseConfig) -> dict[str, ComponentHealthOut]
             required=config.REDIS_ENABLED,
             detail="连接正常" if config.REDIS_ENABLED else "未启用",
         ),
-        "opensearch": ComponentHealthOut(
+        "qdrant": ComponentHealthOut(
             status=ServiceStatus.OK,
-            enabled=config.OPENSEARCH_ENABLED,
-            required=config.OPENSEARCH_ENABLED,
-            detail="连接正常" if config.OPENSEARCH_ENABLED else "未启用",
+            enabled=config.QDRANT_ENABLED,
+            required=config.QDRANT_ENABLED,
+            detail="连接正常" if config.QDRANT_ENABLED else "未启用",
         ),
         "rustfs": ComponentHealthOut(
             status=ServiceStatus.OK,
@@ -322,8 +324,8 @@ def validate_strict_integration_config(config: BaseConfig) -> None:
         missing.append("REDIS_ENABLED=False (需为 True)")
     if not config.RUSTFS_ENABLED:
         missing.append("RUSTFS_ENABLED=False (需为 True)")
-    if not config.OPENSEARCH_ENABLED:
-        missing.append("OPENSEARCH_ENABLED=False (需为 True)")
+    if not config.QDRANT_ENABLED or not config.QDRANT_URL.strip():
+        missing.append("QDRANT_ENABLED=True 且 QDRANT_URL 非空 (需启用 Qdrant)")
 
     if missing:
         detail = "; ".join(missing)
@@ -342,7 +344,7 @@ async def startup_event(app: FastAPI) -> None:
     app.state.project_config = config.model_dump()
     app.state.sync_executor = None
     app.state.redis_client = None
-    app.state.opensearch_gateway = None
+    app.state.vector_store = None
     app.state.rustfs_client = None
     app.state.model_gateway = None
     app.state.qos_governor = None
@@ -369,10 +371,10 @@ async def startup_event(app: FastAPI) -> None:
             redis_client = await _init_redis()
             app.state.redis_client = redis_client
 
-        # 4. 可选 OpenSearch 客户端
-        if config.OPENSEARCH_ENABLED:
-            cleanups.append(lambda: _shutdown_opensearch(app))
-            app.state.opensearch_gateway = await _init_opensearch(config)
+        # 4. 可选 Qdrant 混合向量存储客户端
+        if config.QDRANT_ENABLED or config.QDRANT_URL.strip():
+            cleanups.append(lambda: _shutdown_vector_store(app))
+            app.state.vector_store = await _init_vector_store(config)
 
         # 5. RustFS 对象存储客户端（远端 S3 或本地持久化目录后端）
         cleanups.append(lambda: _shutdown_rustfs(app))
@@ -404,7 +406,7 @@ async def shutdown_event(app: FastAPI) -> None:
             lambda: _shutdown_executor(app),
             _shutdown_db,
             lambda: _shutdown_redis(app),
-            lambda: _shutdown_opensearch(app),
+            lambda: _shutdown_vector_store(app),
             lambda: _shutdown_rustfs(app),
             lambda: _shutdown_model_gateway(app),
         ],

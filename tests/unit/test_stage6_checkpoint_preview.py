@@ -35,6 +35,7 @@ from app.pipelines.templates import (
     DEFAULT_HYBRID_RETRIEVE_PIPELINE,
     DEFAULT_LEXICAL_RETRIEVE_PIPELINE,
     DEFAULT_PDF_INGEST_PIPELINE,
+    DEFAULT_RELEASE_DEFINITION,
     DEFAULT_TEXT_INGEST_PIPELINE,
 )
 from app.retrieval.citations import pack_dual_citations, validate_and_pack_evidence
@@ -44,7 +45,7 @@ from app.services.evidence.reader import (
     get_document_page_preview,
 )
 from app.services.ingestion.worker_runner import run_ingest_worker_job
-from tests.fakes import DeterministicEmbeddingGateway, InMemoryOpenSearchGateway
+from tests.fakes import DeterministicEmbeddingGateway, InMemoryHybridVectorStore
 from tests.fixtures.pdf_builders import build_text_and_scan_pdf
 from tests.ingest_support import create_ingest_app, submit_with_test_worker
 
@@ -315,7 +316,7 @@ def test_execute_claimed_ingest_run_persists_rustfs_checkpoints_and_resumes_on_r
                 doc_uid=doc_uid,
                 run_uid=run_uid,
                 storage_client=storage,
-                opensearch_gateway=InMemoryOpenSearchGateway(),
+                vector_store=InMemoryHybridVectorStore(),
                 model_gateway=DeterministicEmbeddingGateway(),
                 window_budget=WindowBudgetConfig(max_window_pages=1),
             )
@@ -717,7 +718,7 @@ def test_release_dry_run_preview_zero_mutation_and_diff(
             "source-required@1",
             "amends-co-recall@1",
         ],
-        "index_contract": {"schema": "chunks/v1"},
+        "index_contract": dict(DEFAULT_RELEASE_DEFINITION["index_contract"]),
     }
 
     async def _db_counts() -> tuple[int, int]:
@@ -787,7 +788,10 @@ def test_release_dry_run_preview_zero_mutation_and_diff(
                 "current-version@1",
                 "source-required@1",
             ],
-            "index_contract": {"schema": "chunks/v2"},
+            "index_contract": {
+                **DEFAULT_RELEASE_DEFINITION["index_contract"],
+                "schema": "chunks/v2",
+            },
         }
         diff_preview = client.post(
             "/v1/admin/releases/preview",
@@ -922,7 +926,7 @@ def test_post_pipeline_cancel_race_atomic_cas_blocks_promotion(
                         assert cancel_out["run_status"] == IngestRunStatus.CANCELLED.value
                 return res
 
-            fake_os = InMemoryOpenSearchGateway()
+            fake_vs = InMemoryHybridVectorStore()
             fake_embed = DeterministicEmbeddingGateway()
             storage.put_object = _put_docpack_with_concurrent_cancel  # type: ignore[method-assign]
             cancelled_result = await run_ingest_worker_job(
@@ -932,7 +936,7 @@ def test_post_pipeline_cancel_race_atomic_cas_blocks_promotion(
                 doc_uid=doc_uid,
                 run_uid=run_uid_v2,
                 storage_client=storage,
-                opensearch_gateway=fake_os,
+                vector_store=fake_vs,
                 model_gateway=fake_embed,
             )
             storage.put_object = real_put  # type: ignore[method-assign]
@@ -973,7 +977,7 @@ def test_post_pipeline_cancel_race_atomic_cas_blocks_promotion(
                 doc_uid=doc_uid,
                 run_uid=run_uid_v3,
                 storage_client=storage,
-                opensearch_gateway=fake_os,
+                vector_store=fake_vs,
                 model_gateway=fake_embed,
                 before_stage_hook=_cancel_before_publish,
             )
@@ -1167,6 +1171,7 @@ def test_page_preview_uses_active_build_raw_key_xml10_sanitization_and_publish_p
                 "definition": {
                     "ingest_routes": {"text/markdown": DEFAULT_TEXT_INGEST_PIPELINE},
                     "retrieve_profiles": {"default": DEFAULT_HYBRID_RETRIEVE_PIPELINE},
+                    "index_contract": dict(DEFAULT_RELEASE_DEFINITION["index_contract"]),
                     "policies": ["unknown-policy@9"],
                 },
             },

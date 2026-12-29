@@ -76,7 +76,7 @@ from app.services.publication.mutations import (
 )
 from app.services.releases.service import ensure_default_binding
 from app.utils.uuid_tools import generate_uuid7
-from tests.fakes import DeterministicEmbeddingGateway, InMemoryOpenSearchGateway
+from tests.fakes import DeterministicEmbeddingGateway, InMemoryHybridVectorStore
 
 pytestmark = pytest.mark.skipif(
     os.getenv("KB_RUN_REAL_INTEGRATION") != "1",
@@ -869,7 +869,7 @@ def test_pr06_ac06_markdown_and_native_chinese_pdf_checkpoints_and_reclaim_isola
             raw_bytes=pdf_bytes,
         )
 
-        fake_os = InMemoryOpenSearchGateway()
+        fake_store = InMemoryHybridVectorStore()
         fake_embed = DeterministicEmbeddingGateway()
         md_res = await run_ingest_worker_job(
             session_factory,
@@ -879,7 +879,7 @@ def test_pr06_ac06_markdown_and_native_chinese_pdf_checkpoints_and_reclaim_isola
             run_uid=md_run_uid,
             worker_id="worker-ac06-md",
             storage_client=storage,
-            opensearch_gateway=fake_os,
+            vector_store=fake_store,
             model_gateway=fake_embed,
             settings=cfg,
             stage_only=False,
@@ -896,7 +896,7 @@ def test_pr06_ac06_markdown_and_native_chinese_pdf_checkpoints_and_reclaim_isola
             run_uid=pdf_run_uid,
             worker_id="worker-ac06-pdf",
             storage_client=storage,
-            opensearch_gateway=fake_os,
+            vector_store=fake_store,
             model_gateway=fake_embed,
             settings=cfg,
             window_budget=WindowBudgetConfig(max_window_pages=1),
@@ -1146,7 +1146,7 @@ def test_pr06_ac08_zero_legacy_non_build_uid_key_access_and_stale_write_isolatio
                 run_uid=run_uid,
                 worker_id="worker-ac08",
                 storage_client=storage,
-                opensearch_gateway=InMemoryOpenSearchGateway(),
+                vector_store=InMemoryHybridVectorStore(),
                 model_gateway=DeterministicEmbeddingGateway(),
                 settings=cfg,
                 stage_only=False,
@@ -1188,7 +1188,7 @@ def test_pr06_spec01_active_pointer_precedence_over_stale_legacy_doc_build_uid(
     engine, session_factory = _make_pg_session_factory(PG_TEST_DB)
 
     async def _run() -> None:
-        fake_os = InMemoryOpenSearchGateway()
+        fake_store = InMemoryHybridVectorStore()
         fake_embed = DeterministicEmbeddingGateway()
         v1_bytes = b"# Upgrade Policy v1\n\nLegacy marker V1_STALE_POINTER_CHECK.\n"
         v2_bytes = b"# Upgrade Policy v2\n\nAuthoritative marker V2_ACTIVE_POINTER_WINS.\n"
@@ -1212,7 +1212,7 @@ def test_pr06_spec01_active_pointer_precedence_over_stale_legacy_doc_build_uid(
             run_uid=run_v1,
             worker_id="worker-spec01-v1",
             storage_client=storage,
-            opensearch_gateway=fake_os,
+            vector_store=fake_store,
             model_gateway=fake_embed,
             settings=cfg,
             stage_only=False,
@@ -1246,7 +1246,7 @@ def test_pr06_spec01_active_pointer_precedence_over_stale_legacy_doc_build_uid(
             run_uid=run_v2,
             worker_id="worker-spec01-v2",
             storage_client=storage,
-            opensearch_gateway=fake_os,
+            vector_store=fake_store,
             model_gateway=fake_embed,
             settings=cfg,
             stage_only=False,
@@ -1292,7 +1292,7 @@ def test_pr06_spec01_active_pointer_precedence_over_stale_legacy_doc_build_uid(
                 kb_id="kb-spec01",
                 query="V2_ACTIVE_POINTER_WINS",
                 top_k=5,
-                opensearch_gateway=fake_os,
+                vector_store=fake_store,
                 model_gateway=fake_embed,
                 settings=cfg,
             )

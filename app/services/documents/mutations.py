@@ -28,7 +28,7 @@ from app.core.transitions import (
     default_clock,
     normalize_clock_time,
 )
-from app.integrations.opensearch import OpenSearchGateway
+from app.integrations.vector_store import HybridVectorStore
 from app.models.document import KbActivePointer, KbDocument, KbDocVersion
 from app.models.lineage import KbDocReference
 from app.models.release import KbBinding
@@ -1038,10 +1038,10 @@ async def update_document_metadata(
     doc_uid: str,
     tags: list[str] | None = None,
     directory_id: str | None = None,
-    opensearch_gateway: OpenSearchGateway | None = None,
+    vector_store: HybridVectorStore | None = None,
     settings: BaseConfig | None = None,
 ) -> dict[str, Any]:
-    """在 documents 域协调更新文档标签与目录，原子写入构建清单与 UPDATE_TAGS Outbox 并同步 OpenSearch。"""
+    """在 documents 域协调更新文档标签与目录，原子写入构建清单、PG 证据表与 UPDATE_TAGS Outbox 并同步 Qdrant。"""
     doc = (
         await db.execute(
             select(KbDocument).where(
@@ -1091,11 +1091,11 @@ async def update_document_metadata(
     await db.commit()
     if outbox_event is not None:
         cfg = settings or get_config()
-        if opensearch_gateway is not None or getattr(cfg, "OPENSEARCH_ENABLED", False):
+        if vector_store is not None or getattr(cfg, "QDRANT_ENABLED", False) or str(getattr(cfg, "QDRANT_URL", "")).strip():
             await dispatch_single_outbox_event(
                 db,
                 outbox_event,
-                opensearch_gateway=opensearch_gateway,
+                vector_store=vector_store,
                 settings=cfg,
             )
 

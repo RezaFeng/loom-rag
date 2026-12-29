@@ -85,11 +85,11 @@
 
 | 编号及场景 | 实现位置 | 环境、入口与命令 | 实际结果及证据 | 状态 | 缺口、影响及复验 |
 | --- | --- | --- | --- | --- | --- |
-| PR23-AC01 | 待填 | 待填 | 待填 | UNVERIFIED | 待实现与实测 |
-| PR23-AC02 | 待填 | 待填 | 待填 | UNVERIFIED | 待实现与实测 |
-| PR23-AC03 | 待填 | 待填 | 待填 | UNVERIFIED | 待实现与实测 |
-| PR23-AC04 | 待填 | 待填 | 待填 | UNVERIFIED | 待实现与实测 |
-| PR23-AC05 | 待填 | 待填 | 待填 | UNVERIFIED | 待实现与实测 |
-| PR23-AC06 | 待填 | 待填 | 待填 | UNVERIFIED | 待实现与实测 |
-| PR23-AC07 | 待填 | 待填 | 待填 | UNVERIFIED | 待实现与实测 |
-| PR23-AC08 | 待填 | 待填 | 待填 | UNVERIFIED | 待实现与实测 |
+| PR23-AC01 | `app/integrations/vector_store.py`、`app/integrations/qdrant.py`、`docker-compose.yml`、`docs/RUNTIME_MANIFEST.md`、`web/` | 零 OpenSearch 四件套（PG19 + Redis 7.4 + RustFS + Qdrant `v1.21.0@sha256:2cbc4543...`）；`tests/api/test_pr23_qdrant_single_engine.py::test_pr23_ac01_*`、`tests/integration/test_pr23_qdrant_single_engine.py`、`pnpm --dir web test/build` | 四件套 8.6s Healthy，版本号实测 `1.21.0`；REST/Dify/MCP/DocPack/表格查询全通，Qdrant 载荷 0 正文；前端 44/44 通过且产物零旧引用 | PASS | 无 |
+| PR23-AC02 | `app/utils/sparse_encoder.py`、`app/retrieval/hybrid_recall.py`、`app/services/evidence/search.py` | `tests/api/test_pr23_qdrant_single_engine.py::test_pr23_ac02_*`、`tests/integration/test_pr23_qdrant_single_engine.py` | 5 类中文查询（语义、文号+条款锚点、ASCII 型号、免重建同义词、标题全拼防正文同音污染）在内存替身与真 Qdrant `v1.21.0` 全部命中 | PASS | 无 |
+| PR23-AC03 | `app/services/publication/indexer.py`、`app/services/publication/transitions.py`、`app/services/publication/mutations.py` | `tests/api/test_pr23_qdrant_single_engine.py::test_pr23_ac03_*`、`tests/integration/test_pr23_qdrant_single_engine.py`、`tests/integration/test_pr07_publication.py` | Qdrant 缺 1 点、PG `kb_chunk_evidences` 缺 1 行、过期 epoch 重放与 v2 向量故障均阻断发布，v1 持续可读 | PASS | 无 |
+| PR23-AC04 | `migrations/versions/0014_pr23_qdrant_chunk_evidences.py`、`app/services/releases/evolution.py` | PG19 `alembic upgrade 0013 -> 0014` & `alembic check`；`tests/api/test_pr23_qdrant_single_engine.py::test_pr23_ac04_*`、`tests/integration/test_pr21_qdrant.py` | PG19 与 SQLite 升级回退及 `alembic check` 无漂移；DocPack 分页续跑、并发换版/改标/删文档追平及并发 CAS 切代（409 冲突）全部通过 | PASS | 无 |
+| PR23-AC05 | `app/services/evidence/search.py`、`app/services/publication/cleanup.py`、`app/services/publication/mutations.py` | `tests/api/test_pr23_qdrant_single_engine.py::test_pr23_ac05_*`、`tests/integration/test_pr23_qdrant_single_engine.py` | 跨库越权 0 命中且直访 403/40301；删除即时不可见；退役构建清理同步清空 Qdrant 点与 PG 证据行，活跃构建零误删 | PASS | 无 |
+| PR23-AC06 | `app/services/evidence/search.py`、`app/services/health_service.py`、`app/pipelines/haystack_runtime.py` | `tests/api/test_pr23_qdrant_single_engine.py::test_pr23_ac06_*`、`tests/api/test_stage5_retrieval_parity_and_fallbacks.py` | Embedding 故障在 `allow_lexical_fallback=true` 下显式降级稀疏召回，在 `false` 下严格 503；Qdrant 停服就绪与检索均报 503 且恢复即回 200 | PASS | 无 |
+| PR23-AC07 | `app/integrations/vector_store.py`、`app/services/releases/service.py`、`app/api/v1/routes/lexicon.py` | `tests/api/test_pr23_qdrant_single_engine.py::test_pr23_ac07_*`、`tests/api/test_stage6_tagging_lexicon_webhook.py`、`tests/integration/test_pr21_qdrant.py` | 创建/绑定 `opensearch` 或未启用 `milvus` 稳定返回 `422 / 42214`；`GET /v1/lexicon/ik-ext-dict` 返回 `404` | PASS | 无 |
+| PR23-AC08 | `tests/unit/test_cutover.py`、`tests/unit/test_architecture_constraints.py`、`pyproject.toml` | `ruff format --check`、`ruff check`、`lint-imports`、`deptry .`、`mypy app`、`pytest tests/unit/test_cutover.py tests/unit/test_architecture_constraints.py`、`rg` 全仓扫描 | 全部静态门禁绿（8/8 分层、0 依赖告警、162 源码 0 类型错）；78/78 退役与写入权守卫通过；生产与编排零 OpenSearch 残留 | PASS | 无 |

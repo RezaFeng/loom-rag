@@ -1,6 +1,6 @@
-# PR02 可重复多进程运行清单（RUNTIME MANIFEST）
+# PR02/PR23 可重复多进程运行清单（RUNTIME MANIFEST）
 
-本文档定义 `loom-rag` 在真实依赖拓扑（PostgreSQL 19.0 + Redis 7 + RustFS + OpenSearch）下的同一镜像多进程启动清单、锁定镜像摘要、端口与存储约定、环境变量分类、启停/离线包/浏览器校验流程以及故障注入与恢复操作，对应规格见 [PR02 可重复环境](specs/PR02-runtime-infrastructure.md)。
+本文档定义 `loom-rag` 在真实依赖拓扑（PostgreSQL 19.0 + Redis 7.4 + RustFS + Qdrant v1.21.0）下的同一镜像多进程启动清单、锁定镜像摘要、端口与存储约定、环境变量分类、启停/离线包/浏览器校验流程以及故障注入与恢复操作，对应规格见 [PR02 可重复环境](specs/PR02-runtime-infrastructure.md) 与 [PR23 单引擎切换至 Qdrant](specs/PR23-qdrant-single-engine-cutover.md)。
 
 ---
 
@@ -15,15 +15,15 @@
 | `postgres` | `public.ecr.aws/docker/library/postgres:19@sha256:a3b48114862b375a73475637947e96ac529f8833eb805f85e9b3c7257e5f03e8` | `if_not_present` | `25432 -> 5432` | `pg19_data` | `SHOW server_version_num 返回 190000` |
 | `redis` | `redis:7.4-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe` | `if_not_present` | `26379 -> 6379` | `redis_data` | `redis-cli ping` |
 | `rustfs` | `rustfs/rustfs@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c` | `if_not_present` | `29000 -> 9000`（S3）<br>`29001 -> 9001`（控制台） | `rustfs_data` | `curl --fail http://127.0.0.1:9000/health/ready` |
-| `opensearch` | `public.ecr.aws/opensearchproject/opensearch:3.10.1@sha256:e4376b22e50c281676aba06a35eefcb28c6481d956ac751c71f2a4551eb4a108` | `if_not_present` | `29200 -> 9200` | `opensearch310_data` | `curl -fsS http://127.0.0.1:9200/_cluster/health` |
+| `qdrant` | `mirror.gcr.io/qdrant/qdrant:v1.21.0@sha256:2cbc4543e574deb7df55e41eea0acfe577765ed5c3eebd850e9b6000466aeb23` | `if_not_present` | `26333 -> 6333`（HTTP）<br>`26334 -> 6334`（gRPC） | `qdrant_data` | `bash /dev/tcp/127.0.0.1/6333 GET /readyz 返回 200 OK` |
 
-> 默认工程名为 `COMPOSE_PROJECT_NAME=ragpro_pr02`，宿主机端口避开常见端口（`8000`、`15433`、`18080`、`19000`、`19001`、`5180`），所有清理操作必须严格限定在 `-p <project>` 内。
+> 默认工程名为 `COMPOSE_PROJECT_NAME=ragpro_pr02`，宿主机端口避开常见端口（`8000`、`15433`、`18080`、`19000`、`19001`、`5180`），所有清理操作必须严格限定在 `-p <project>` 内。本地已有离线缓存镜像但无法联网拉取时，可通过 `RAGPRO_QDRANT_IMAGE` 显式覆盖并在交付证据中分开记录目标版本与实测镜像版本。
 
 ### 1.2 应用进程角色（同镜像分进程）
 
 | 服务名 | 启动命令 | 职责与边界 | 端口 |
 | --- | --- | --- | --- |
-| `init` | `python scripts/pr02_runtime.py bootstrap` | 一次性初始化：配置预检、Alembic 升级、创建 RustFS 三桶、校验 OpenSearch/Redis | 无 |
+| `init` | `python scripts/pr02_runtime.py bootstrap` | 一次性初始化：配置预检、Alembic 升级、创建 RustFS 三桶、校验 Qdrant/Redis | 无 |
 | `api` | `uvicorn app.main:app --host 0.0.0.0 --port 8080` | 在线 HTTP/MCP/Dify 接口与 `/console/` 静态托管；禁止后台接管解析 | `28080 -> 8080` |
 | `worker-p1` | `celery -A app.tasks.celery_app:celery_app worker -Q p1_fasttrack --autoscale=2,1 -l info -n worker-p1@%h` | P1 交互式实时入库队列消费者 | 无 |
 | `worker-p2` | `celery -A app.tasks.celery_app:celery_app worker -Q p2_bulk --autoscale=2,1 -l info -n worker-p2@%h` | P2 批量导入与回填队列消费者 | 无 |
@@ -33,13 +33,17 @@
 
 ---
 
-## 2. 存储桶、索引与任务队列约定
+## 2. 存储桶、检索索引与任务队列约定
 
 - **RustFS 独立存储桶**（由 `bootstrap` 幂等创建）：
   - `kb-raw`：原始文件按 SHA-256 去重存储
   - `kb-docpack`：单文档 Indexed ZIP64 归档包
   - `kb-parquet`：结构化表格 Parquet 产物
-- OpenSearch 3.10.1 在一体化模式或仍有 kb_chunks_* 索引时，所有节点须加载 opensearch-knn 3.10.1.0。纯词法模式需配置 VECTOR_DEFAULT_PROVIDER=qdrant、QDRANT_URL，保留 zstd_no_dict 所需的 opensearch-custom-codecs。移除 k-NN 前须确认存量方案、回切和重建均已脱离 OpenSearch 向量索引。就绪检查核验切块映射、维度和分片。默认单主分片、零副本，一体化使用 zstd_no_dict、derived source 和 Faiss HNSW 余弦距离，磁盘模式 32x。驱动锁定 opensearch-py 3.2.0 和 asyncpg 0.32.0。
+- **Qdrant 单引擎混合检索与 PG 在线证据表（PR23）**：
+  - 统一通过 `HybridVectorStore` 协议由 Qdrant（目标镜像 `v1.21.0`，客户端驱动锁定 `qdrant-client==1.21.0`）单引擎承载稠密（`dense` Cosine，多租户 HNSW `m=0, payload_m=16, on_disk=True`）与稀疏（`sparse` `Modifier.IDF` 无状态中文字符 1/2-gram + ASCII 型号词 + 可选标题拼音）双路召回。
+  - Qdrant Payload 严禁存放切块正文、标题与坐标文本，仅保留租户/知识库/代际/文档/构建/切块序号与标签标量（`tenant_id`/`kb_id` 启用 `is_tenant=True` 载荷索引）。
+  - 切块原文、标题路径、条款号、结构化页码/坐标与上下文锚点统一由 PostgreSQL `kb_chunk_evidences` 表按构建隔离托管，与 Qdrant 同步核验后准入发布。
+  - 驱动锁定 `qdrant-client==1.21.0`、`pypinyin==0.56.0` 与 `asyncpg==0.32.0`。
 - **Celery 显式三队列与远端注册核验**：
   - `p1_fasttrack`：`loom_rag.ingest.run_document`、`loom_rag.runtime.queue_probe`
   - `p2_bulk`：`loom_rag.ingest.run_document`、`loom_rag.runtime.queue_probe`
@@ -55,15 +59,15 @@
    - `DB_BACKEND=postgresql`、`POSTGRESQL_*`
    - `REDIS_ENABLED=true`、`REDIS_*`、`CELERY_BROKER_URL`、`CELERY_RESULT_BACKEND`、`CELERY_TASK_QUEUE=maintenance`
    - `RUSTFS_ENABLED=true`、`RUSTFS_ENDPOINT_URL`、`RUSTFS_ACCESS_KEY`、`RUSTFS_SECRET_KEY`、`RUSTFS_BUCKET_*`
-   - `OPENSEARCH_ENABLED=true`、`OPENSEARCH_HOSTS`
+   - `VECTOR_DEFAULT_PROVIDER=qdrant`、`QDRANT_ENABLED=true`、`QDRANT_URL=http://qdrant:6333`、`QDRANT_GRPC_PORT=6334`、`QDRANT_PREFER_GRPC=false`
    - 离线约束：`KB_OFFLINE_STRICT=true`、`HF_HUB_OFFLINE=1`、`TRANSFORMERS_OFFLINE=1`
 2. **可选模型与视觉服务（Optional Model & Vision Services）**：
    - `MODEL_GATEWAY_BASE_URL`、`MODEL_LLM_NAME`、`MODEL_EMBEDDING_NAME`、`MODEL_RERANKER_NAME`
-   - `KB_VISION_PROVIDERS`、`MODEL_PADDLEOCR_NAME`、`MODEL_MINERU_NAME`、`MODEL_VISION_VLM_NAME`
-   - 未配置时保持核心就绪（`/v1/health/ready` 为 `200`），健康响应显式标注降级能力（`NO_VISION` / 纯词法检索），纯扫描 PDF 同步返回 `422 / 42201`。
+   - `KB_VISION_PROVIDERS`、`VISION_PADDLEOCR_MODEL`、`VISION_MINERU_MODEL`、`VISION_QWEN_VLM_MODEL`
+   - 未配置时保持核心就绪（`/v1/health/ready` 为 `200`），健康响应显式标注降级能力（`NO_VISION` / 纯稀疏检索），纯扫描 PDF 同步返回 `422 / 42201`。
 3. **显式测试与集成开关（Explicit Test & Integration Switches）**：
    - `KB_STRICT_INTEGRATION=true`：强制启用全部真实依赖，缺项即启动失败，严禁静默退化到 SQLite/本地目录/内存替身。
-   - `KB_RUN_REAL_INTEGRATION=1`：显式放行 `tests/integration/test_pr02_real_infrastructure.py`。
+   - `KB_RUN_REAL_INTEGRATION=1`：显式放行真实容器集成测试。
    - `UV_OFFLINE=1`：在本地预置 `vendor/wheels/` 或 BuildKit uv 缓存时启用离线构建。
 
 ---
@@ -117,7 +121,7 @@ docker compose -p ragpro_pr02 ps
 curl -fsS http://127.0.0.1:28080/v1/health/live
 curl -fsS http://127.0.0.1:28080/v1/health/ready
 
-# 4. 导入 PR01 固定 Markdown v1 与原生中文 PDF 样本，校验真实 OpenSearch 后端与精确引用标识
+# 4. 导入 PR01 固定 Markdown v1 与原生中文 PDF 样本，校验真实 Qdrant + PG 证据回读与精确引用标识
 docker compose -p ragpro_pr02 exec -T api \
   python scripts/pr02_runtime.py seed-samples --api-base http://127.0.0.1:8080
 
@@ -137,7 +141,7 @@ uv run --no-sync --offline python scripts/pr02_runtime.py verify-console-browser
 ### 4.4 重启（保留数据）、停止与隔离清理
 
 ```bash
-# 仅重启应用或全栈（保留 pg19_data / redis_data / rustfs_data / opensearch310_data）
+# 仅重启应用或全栈（保留 pg19_data / redis_data / rustfs_data / qdrant_data）
 docker compose -p ragpro_pr02 restart api
 docker compose -p ragpro_pr02 down && docker compose -p ragpro_pr02 --env-file .env.compose up -d --no-build
 
@@ -158,23 +162,17 @@ docker compose -p ragpro_pr02 down -v
 | 停止 PostgreSQL | `docker compose -p ragpro_pr02 stop postgres` | `/v1/health/live` 保持 `200`；`/v1/health/ready` 返回 `503`（`code=50310`），标注 `database` 不可用及受损能力 | `docker compose -p ragpro_pr02 start postgres`，恢复后 `/v1/health/ready` 返回 `200` |
 | 停止 Redis | `docker compose -p ragpro_pr02 stop redis` | `/v1/health/live` 为 `200`；`/v1/health/ready` 返回 `503`（`code=50310`），标注 `redis` 不可用 | `docker compose -p ragpro_pr02 start redis`，恢复后 `/v1/health/ready` 返回 `200` |
 | 停止 RustFS | `docker compose -p ragpro_pr02 stop rustfs` | `/v1/health/live` 为 `200`；`/v1/health/ready` 返回 `503`（`code=50310`），标注 `rustfs` 不可用 | `docker compose -p ragpro_pr02 start rustfs`，恢复后 `/v1/health/ready` 返回 `200` |
-| 停止 OpenSearch | `docker compose -p ragpro_pr02 stop opensearch` | `/v1/health/live` 为 `200`；`/v1/health/ready` 返回 `503`（`code=50310`），标注 `opensearch` 不可用；严格模式下 `/v1/retrieve` 直接返回 `503 / 50310` 禁止静默降级 | `docker compose -p ragpro_pr02 start opensearch`，恢复后 `/v1/health/ready` 与 `/v1/retrieve` 均恢复 `200` |
-| 缺失严格集成配置 | `KB_STRICT_INTEGRATION=true OPENSEARCH_ENABLED=false uv run python scripts/pr02_runtime.py preflight` | 非零退出并明确列出缺失依赖，禁止静默降级至替身 | 补齐配置后 `preflight` 返回 `0` |
+| 停止 Qdrant | `docker compose -p ragpro_pr02 stop qdrant` | `/v1/health/live` 为 `200`；`/v1/health/ready` 返回 `503`（`code=50310`），标注 `qdrant` 不可用；严格模式下 `/v1/retrieve` 直接返回 `503 / 50310` 禁止静默降级 | `docker compose -p ragpro_pr02 start qdrant`，恢复后 `/v1/health/ready` 与 `/v1/retrieve` 均恢复 `200` |
+| 缺失严格集成配置 | `KB_STRICT_INTEGRATION=true QDRANT_ENABLED=false uv run python scripts/pr02_runtime.py preflight` | 非零退出并明确列出缺失依赖，禁止静默降级至替身 | 补齐配置后 `preflight` 返回 `0` |
 
 ### 迁移失败与快照恢复
 
 - 若 `init` 阶段的 `alembic upgrade head` 失败，容器退出为非零状态并阻止 `api` 与 Worker 启动；保留 `pg19_data` 卷与 `docker compose -p ragpro_pr02 logs init` 日志用于排查。
 - 生产/预发布升级前使用 `pg_dump -Fc` 导出隔离快照；回退时停止应用进程并按快照 `pg_restore --clean` 还原后，再以目标镜像重新执行 `bootstrap`。
 
-## PR20 升级与恢复
+## PR23 升级、回填切换与恢复
 
-1. 记录源库版本、扩展、时区、排序规则、角色授权、序列、Alembic revision、行数与在途任务。冻结写入并记录最后提交的业务事件与构建清单。保留旧卷，准备匹配的角色。确认无 vector 类型依赖后用源端 pg_dump -Fc 导出，在新项目的 PG19 空库以 pg_restore --exit-on-error 恢复。PG19 卷挂载 /var/lib/postgresql。
-2. 在新库运行 alembic upgrade head 和 alembic check，核对版本、幂等键、审计、约束、序列与权限。使用新搜索卷，按生效清单从 RustFS DocPack 重建，核对查询、撤权及删除。分别确认 PG 和搜索水位后才恢复写入。
-3. 核对交付方提供的 SHA256SUMS，使用同版本的 offline-bundle --mode load 校验清单和镜像 ID。配置模型网关、凭据和端口后执行 docker compose --env-file .env.compose up -d --pull never --no-build。
-4. 切换中断时维持冻结。若已有新写入，先在隔离副本按业务事件顺序回放新增、换版、标签、撤权与删除，再以最后写入水位检查幂等键和生效清单。回退需要恢复匹配的应用、数据库和索引，增量无法对齐时保持冻结。
-
-## PR21 Qdrant 分离部署
-
-使用 Qdrant 1.15.5 和 qdrant-client 1.15.1。离线镜像包导出和加载均加 --with-qdrant。Compose 启用 --profile qdrant，设置 QDRANT_URL=http://qdrant:6333 和 QDRANT_API_KEY，或配置外部 Qdrant 地址。默认 VECTOR_DEFAULT_PROVIDER=opensearch，设为 qdrant 后仅影响新方案。切换前停止旧消费者，备份 PG、索引和 RustFS，运行 alembic upgrade head。存在 Qdrant 方案时回退应用须恢复匹配的升级前快照。
-
-已有库通过 POST /v1/admin/kbs/{kb_id}/releases 提交完整方案，设置 activate=false、definition.index_contract.vector_provider=qdrant，embedding 指定模型、维度和 cosine。仅在允许语义故障降级时设置 index_contract.allow_lexical_fallback=true。POST /v1/releases/backfill 提交 target_release_code 和 expected_revision，Beat 每 10 秒投递到 p2_bulk，每批至多 16 个文档。GET /v1/releases/backfill 查看进度。ready 后携带目标代际、方案与最新修订号调用 POST /v1/releases/switch。回切前向回填接口显式指定上一代 target_generation 与对应方案，追平后调用 POST /v1/releases/rollback。
+1. **升级前冻结与备份**：升级前停止旧 Worker 与 Beat，使用 `pg_dump -Fc` 备份 PostgreSQL，保留 RustFS 对象与存量卷快照。
+2. **数据库迁移**：执行 `alembic upgrade head` 与 `alembic check`，生成按构建隔离的在线证据表 `kb_chunk_evidences`（revision `0014_pr23_qdrant_chunk_evidences`）。
+3. **代际切换与回填**：新知识库默认绑定 `vector_provider=qdrant`；存量历史方案通过 `POST /v1/admin/kbs/{kb_id}/releases` 提交 `vector_provider=qdrant` 新方案，`POST /v1/releases/backfill` 从 RustFS DocPack 离线重建并双写 Qdrant + `kb_chunk_evidences`，全部构建通过双目标核验且 `GET /v1/releases/backfill` 就绪后，调用 `POST /v1/releases/switch` 完成代际切换。
+4. **严格语义模式与回滚**：仅在允许语义模型故障时自动降级到稀疏召回的场景设置 `index_contract.allow_lexical_fallback=true`；若设为 `false`，嵌入模型不可用时在线检索严格返回 `503` 拒绝静默降级。回退上一版本应用时须同时恢复升级前匹配的 PG 与索引快照。

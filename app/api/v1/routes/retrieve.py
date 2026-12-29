@@ -32,7 +32,7 @@ async def retrieve_knowledge(
 ) -> JSONResponse:
     """执行知识库绑定检索流水线、PG 可见性门控、策略驱动修订置顶并返回双层引用。"""
     storage_client = getattr(request.app.state, "rustfs_client", None)
-    opensearch_gateway = getattr(request.app.state, "opensearch_gateway", None)
+    vector_store = getattr(request.app.state, "vector_store", None)
     model_gateway = getattr(request.app.state, "model_gateway", None)
     settings = getattr(request.app.state, "settings", None)
     result = await execute_retrieval(
@@ -49,7 +49,7 @@ async def retrieve_knowledge(
         query_facts=payload.query_facts,
         debug_trace=bool(payload.debug_trace and scope.is_admin),
         storage_client=storage_client,
-        opensearch_gateway=opensearch_gateway,
+        vector_store=vector_store,
         model_gateway=model_gateway,
         settings=settings,
     )

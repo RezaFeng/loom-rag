@@ -765,7 +765,7 @@ export const INITIAL_QOS_COMPARTMENTS: QosCompartmentView[] = [
   { key: 'llm_tagging', label: '智能标签抽取', subtitle: '文档入库后自动识别维度标签', thresholdText: '连续失败 5 次触发', fallbackText: '恢复时长 30 秒，跳过实时打标并后台补齐', state: 'half_open', latencyMs: 260, failures: 2 },
   { key: 'embedding', label: '语义向量服务', subtitle: '文本切块与查询语义向量化', thresholdText: '连续失败 5 次触发', fallbackText: '恢复时长 30 秒，自动降级为关键词检索', state: 'closed', latencyMs: 62, failures: 0 },
   { key: 'reranker', label: '相关性重排服务', subtitle: '对前 50 条候选执行精排', thresholdText: '超时 450 ms 触发', fallbackText: '恢复时长 30 秒，回退融合得分排序', state: 'closed', latencyMs: 74, failures: 0 },
-  { key: 'opensearch', label: '检索索引集群', subtitle: '词法与向量混合检索存储', thresholdText: '连续失败 5 次触发', fallbackText: '恢复时长 30 秒，切换只读降级提示', state: 'closed', latencyMs: 18, failures: 0 },
+  { key: 'qdrant', label: 'Qdrant 混合检索引擎', subtitle: '稠密向量与原生 IDF 稀疏单引擎', thresholdText: '连续失败 5 次触发', fallbackText: '恢复时长 30 秒，切换只读降级提示', state: 'closed', latencyMs: 18, failures: 0 },
 ];
 
 export const INITIAL_EVENTS: SystemEventRow[] = [

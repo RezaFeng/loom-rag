@@ -678,7 +678,7 @@ class _CompartmentBucket:
 
 
 class CompartmentCircuitBreaker:
-    """五舱独立熔断器（VISION / LLM_TAGGING / EMBEDDING / RERANKER / OPENSEARCH）。"""
+    """多舱独立熔断器（VISION / LLM_TAGGING / EMBEDDING / RERANKER / QDRANT）。"""
 
     def __init__(
         self,

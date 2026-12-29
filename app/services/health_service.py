@@ -43,7 +43,7 @@ REDIS_CAPABILITIES: tuple[SystemCapability, ...] = (
     SystemCapability.TASK_DISPATCH,
     SystemCapability.QOS_DISTRIBUTED_LEASE,
 )
-OPENSEARCH_CAPABILITIES: tuple[SystemCapability, ...] = (
+QDRANT_CAPABILITIES: tuple[SystemCapability, ...] = (
     SystemCapability.HYBRID_RETRIEVAL,
     SystemCapability.INDEX_PUBLISH,
 )
@@ -339,7 +339,7 @@ async def evaluate_runtime_health(
     settings: BaseConfig,
     sync_executor: Any,
     redis_client: Any,
-    opensearch_gateway: Any,
+    vector_store: Any,
     rustfs_client: Any,
     model_gateway: Any,
     probe_timeout_seconds: float = 1.5,
@@ -355,7 +355,8 @@ async def evaluate_runtime_health(
         impacted_capabilities=[] if sync_executor is not None else list(EXECUTOR_CAPABILITIES),
     )
 
-    database_health, redis_health, opensearch_health, rustfs_health, model_gateway_health = await asyncio.gather(
+    qdrant_enabled = bool(settings.QDRANT_ENABLED or settings.QDRANT_URL.strip())
+    database_health, redis_health, qdrant_health, rustfs_health, model_gateway_health = await asyncio.gather(
         _probe_database(settings, timeout),
         _probe_ping_component(
             enabled=settings.REDIS_ENABLED,
@@ -367,12 +368,12 @@ async def evaluate_runtime_health(
             timeout_seconds=timeout,
         ),
         _probe_ping_component(
-            enabled=settings.OPENSEARCH_ENABLED,
-            client=opensearch_gateway,
+            enabled=qdrant_enabled,
+            client=vector_store,
             disabled_detail="未启用",
-            missing_detail="OpenSearch 网关未初始化",
-            label="OpenSearch",
-            capabilities=OPENSEARCH_CAPABILITIES,
+            missing_detail="Qdrant 客户端未初始化",
+            label="Qdrant",
+            capabilities=QDRANT_CAPABILITIES,
             timeout_seconds=timeout,
         ),
         _probe_ping_component(
@@ -409,7 +410,7 @@ async def evaluate_runtime_health(
         "executor": executor_health,
         "database": database_health,
         "redis": redis_health,
-        "opensearch": opensearch_health,
+        "qdrant": qdrant_health,
         "rustfs": rustfs_health,
         "model_gateway": model_gateway_health,
         "vision": vision_health,

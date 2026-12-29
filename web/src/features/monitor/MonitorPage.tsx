@@ -58,9 +58,9 @@ const COMPARTMENT_METADATA: Record<
     thresholdText: '超时 450 ms 触发',
     fallbackText: '恢复时长 30 秒，回退融合得分排序',
   },
-  opensearch: {
-    label: '检索索引集群',
-    subtitle: '词法与向量混合检索存储',
+  qdrant: {
+    label: 'Qdrant 混合检索引擎',
+    subtitle: '稠密向量与原生 IDF 稀疏单引擎',
     thresholdText: '连续失败 5 次触发',
     fallbackText: '恢复时长 30 秒，切换只读降级提示',
   },
@@ -107,7 +107,7 @@ export function MonitorPage({ isLiveMode, activeTab, degradeOpen, onDegradeOpenC
           { name: '数据库', state: toInfraState(comps.database) },
           { name: 'Redis', state: toInfraState(comps.redis) },
           { name: '对象存储', state: toInfraState(comps.rustfs) },
-          { name: '检索索引', state: toInfraState(comps.opensearch) },
+          { name: '检索引擎', state: toInfraState(comps.qdrant) },
         ]);
       } else if (hRes.status === 'rejected') {
         firstErr = hRes.reason;

@@ -2,7 +2,7 @@
 # @Time    : 2026-12-24 16:09:00
 # @Author  : yangyuexiong
 # @File    : conftest.py
-"""全局测试夹具：隔离 SQLite 数据库、RustFS 本地目录，并提供显式注入的内存 OpenSearch / Embedding 测试替身。"""
+"""全局测试夹具：隔离 SQLite 数据库、RustFS 本地目录，并提供显式注入的内存混合向量存储 / Embedding 测试替身。"""
 
 import asyncio
 from collections.abc import Iterator
@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from app.core import config as config_module
 from app.db import session as db_session
 from app.models.base import Base
-from tests.fakes import DeterministicEmbeddingGateway, InMemoryOpenSearchGateway
+from tests.fakes import DeterministicEmbeddingGateway, InMemoryHybridVectorStore
 
 
 @pytest.fixture(autouse=True)
@@ -53,9 +53,9 @@ def isolated_db(tmp_path: Path) -> Iterator[Path]:
 
 
 @pytest.fixture
-def fake_opensearch() -> InMemoryOpenSearchGateway:
-    """显式注入的内存 OpenSearch 网关测试替身（替代已退役的生产双轨内存索引）。"""
-    return InMemoryOpenSearchGateway()
+def fake_vector_store() -> InMemoryHybridVectorStore:
+    """显式注入的内存混合向量存储测试替身（实现 HybridVectorStore 协议）。"""
+    return InMemoryHybridVectorStore()
 
 
 @pytest.fixture

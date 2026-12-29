@@ -1,17 +1,21 @@
 # -*- coding: utf-8 -*-
-"""PR14 测试辅助：在隔离 RustFS 目录写入标准 ZIP64 Indexed DocPack 并可选索引至内存 OpenSearch。"""
+"""PR23 测试辅助：在隔离 RustFS 目录写入标准 ZIP64 Indexed DocPack，并同步写入混合向量存储与可选 PG 在线证据表。"""
 
 from __future__ import annotations
 
 import hashlib
+from collections import defaultdict
 from collections.abc import Sequence
 from typing import Any
 
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from app.documents.docpack import build_indexed_zip64_docpack
-from app.integrations.opensearch import OpenSearchGateway, build_chunk_index_name
 from app.integrations.storage import RustFSClient
+from app.integrations.vector_store import HybridVectorStore, VectorCollectionTarget
 from app.pipelines.contracts import ChunkRecord
-from app.services.publication.indexer import build_chunk_doc_id, build_chunk_index_document
+from app.services.publication.indexer import build_hybrid_vector_point
+from app.services.publication.mutations import upsert_build_chunk_evidences_in_tx
 from tests.fakes.embedding_fake import deterministic_unit_vector
 
 
@@ -71,23 +75,49 @@ async def write_test_docpack(
 
 
 async def index_test_chunks(
-    gateway: OpenSearchGateway,
+    vector_store: HybridVectorStore,
     *,
     tenant_id: str,
     kb_id: str,
     chunks: Sequence[ChunkRecord],
     generation: int = 1,
     dim: int = 1024,
-) -> str:
-    """将测试切块连同确定性 1024 维向量写入测试 OpenSearch 网关，返回索引名。"""
-    index_name = build_chunk_index_name(tenant_id, kb_id)
-    actions: list[dict[str, Any]] = []
-    for chunk in chunks:
-        doc_id = build_chunk_doc_id(chunk.build_uid, chunk.chunk_index)
-        dense_vec = deterministic_unit_vector(chunk.chunk_text, dim=dim)
-        doc_body = build_chunk_index_document(chunk, generation=generation, dense_vector=dense_vec)
-        actions.append({"index": {"_index": index_name, "_id": doc_id}})
-        actions.append(doc_body)
-    if actions:
-        await gateway.bulk_write(actions, refresh=True)
-    return index_name
+    db: AsyncSession | None = None,
+) -> VectorCollectionTarget:
+    """将测试切块写入混合向量存储（稠密 + 稀疏 + 标量载荷），传入 db 时同步写入 PG kb_chunk_evidences。"""
+    target = VectorCollectionTarget(
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        generation=int(generation),
+        dimensions=int(dim),
+        model="embedding-default",
+        allow_lexical_fallback=True,
+    )
+    await vector_store.ensure_target(target)
+    points = [
+        build_hybrid_vector_point(
+            chunk,
+            generation=int(generation),
+            dense_vector=deterministic_unit_vector(chunk.chunk_text, dim=dim),
+        )
+        for chunk in chunks
+    ]
+    if points:
+        await vector_store.upsert_points(target, points)
+    if db is not None and chunks:
+        grouped: dict[tuple[str, int, str], list[ChunkRecord]] = defaultdict(list)
+        for chunk in chunks:
+            grouped[(chunk.doc_uid, int(chunk.doc_version), chunk.build_uid)].append(chunk)
+        for (doc_uid, doc_version, build_uid), group_chunks in grouped.items():
+            await upsert_build_chunk_evidences_in_tx(
+                db,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                doc_uid=doc_uid,
+                doc_version=doc_version,
+                generation=int(generation),
+                build_uid=build_uid,
+                chunks=group_chunks,
+            )
+        await db.flush()
+    return target

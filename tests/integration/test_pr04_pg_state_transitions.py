@@ -37,9 +37,11 @@ from app.core.enums import (
     TransitionConflictKind,
 )
 from app.core.transitions import IndexVerificationProof, TransitionConflictError
+from app.integrations.vector_store import VectorCollectionTarget
 from app.models.access import KbAuditLog
 from app.models.document import (
     KbActivePointer,
+    KbChunkEvidence,
     KbDocBuild,
     KbDocument,
     KbDocVersion,
@@ -49,7 +51,8 @@ from app.models.document import (
 from app.models.lineage import KbDocReference
 from app.models.ontology import KbOntologyRule
 from app.models.outbox import KbOutboxEvent
-from app.models.release import KbBinding
+from app.models.release import KbBinding, KbRelease
+from app.pipelines.templates import DEFAULT_RELEASE_DEFINITION
 from app.schemas.document import DocumentSubmitOut, IngestRunOut
 from app.services.documents.transitions import (
     apply_lifecycle_transition,
@@ -79,7 +82,7 @@ from app.services.publication.transitions import (
     verify_build_index,
 )
 from app.services.vocabulary.rules import create_ontology_rule
-from app.utils.uuid_tools import generate_uuid7
+from app.utils.uuid_tools import deterministic_uuid5, generate_uuid7
 
 pytestmark = pytest.mark.skipif(
     os.getenv("KB_RUN_REAL_INTEGRATION") != "1",
@@ -198,9 +201,29 @@ async def _seed_binding(
     active_generation: int = 1,
     release_code: str = "rel@1",
 ) -> None:
-    """在测试库中预置知识库生效绑定记录。"""
+    """在测试库中预置知识库生效绑定与不可变发布契约记录。"""
     now = BASE_CLOCK_TIME
     now_ts = int(now.timestamp())
+    db.add(
+        KbRelease(
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            release_code=release_code,
+            release_version=1,
+            release_status="PUBLISHED",
+            compiled_digest=f"digest-{release_code}",
+            dependency_lock_json={},
+            definition_json=dict(DEFAULT_RELEASE_DEFINITION),
+            index_contract_json=dict(DEFAULT_RELEASE_DEFINITION["index_contract"]),
+            creator="pr04-test",
+            create_time=now,
+            update_time=now,
+            create_timestamp=now_ts,
+            update_timestamp=now_ts,
+            is_deleted=0,
+            status=1,
+        ),
+    )
     db.add(
         KbBinding(
             tenant_id=tenant_id,
@@ -217,6 +240,71 @@ async def _seed_binding(
         ),
     )
     await db.commit()
+
+
+async def _seed_chunk_evidences_and_proof(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    doc_uid: str,
+    doc_version: int,
+    generation: int,
+    build_uid: str,
+    chunk_count: int,
+) -> IndexVerificationProof:
+    """为构建预置 PG kb_chunk_evidences 行并构造符合 PR23 双目标契约的核验证明。"""
+    now = BASE_CLOCK_TIME
+    now_ts = int(now.timestamp())
+    for idx in range(chunk_count):
+        db.add(
+            KbChunkEvidence(
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                doc_uid=doc_uid,
+                doc_version=doc_version,
+                generation=generation,
+                build_uid=build_uid,
+                point_id=deterministic_uuid5("chunk", build_uid, idx),
+                chunk_uid=f"{build_uid}:c{idx}",
+                chunk_index=idx,
+                node_id=f"n-{idx}",
+                doc_title="PR04 Test Doc",
+                heading_path="Section 1",
+                chunk_text=f"chunk {idx}",
+                raw_text=f"chunk {idx}",
+                page_start=1,
+                tag_facets_json=[],
+                prov_boxes_json=[],
+                token_count=4,
+                create_time=now,
+                update_time=now,
+                create_timestamp=now_ts,
+                update_timestamp=now_ts,
+                is_deleted=0,
+                status=1,
+            ),
+        )
+    await db.flush()
+    target = VectorCollectionTarget(
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        generation=generation,
+        dimensions=1024,
+        model="sparse_local_v1",
+        allow_lexical_fallback=True,
+    )
+    return IndexVerificationProof(
+        build_uid=build_uid,
+        generation=generation,
+        chunk_count=chunk_count,
+        expected_chunk_count=chunk_count,
+        vector_dim=1024,
+        expected_vector_dim=1024,
+        targets_verified=True,
+        refresh_visible=True,
+        verified_targets=target.verified_targets,
+    )
 
 
 async def _publish_full_pipeline(
@@ -268,6 +356,16 @@ async def _publish_full_pipeline(
         assert clm.data is not None
         build_uid = clm.data.build_uid
 
+        proof = await _seed_chunk_evidences_and_proof(
+            db,
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            doc_uid=out_doc_uid,
+            doc_version=int(acc.data.doc_version),
+            generation=generation,
+            build_uid=build_uid,
+            chunk_count=5,
+        )
         ver = await verify_build_index(
             db,
             tenant_id=tenant_id,
@@ -276,14 +374,7 @@ async def _publish_full_pipeline(
             build_uid=build_uid,
             worker_owner="worker-pub",
             expected_epoch=1,
-            proof=IndexVerificationProof(
-                build_uid=build_uid,
-                generation=generation,
-                chunk_count=5,
-                expected_chunk_count=5,
-                targets_verified=True,
-                refresh_visible=True,
-            ),
+            proof=proof,
             clock=lambda: clock_time + timedelta(seconds=2),
         )
         assert ver.applied is True
@@ -930,6 +1021,16 @@ def test_pr04_ac05_v1_active_preserved_when_v2_fails_and_manual_retry_chain(pg_h
                         )
                         assert idx_res.applied is True
                     if target_stage == "VERIFIED":
+                        ver_proof = await _seed_chunk_evidences_and_proof(
+                            db,
+                            tenant_id="t-ac05",
+                            kb_id="kb-ac05",
+                            doc_uid=doc_uid,
+                            doc_version=int(acc_v2.data.doc_version),
+                            generation=1,
+                            build_uid=v2_build_uid,
+                            chunk_count=3,
+                        )
                         ver_res = await verify_build_index(
                             db,
                             tenant_id="t-ac05",
@@ -938,12 +1039,7 @@ def test_pr04_ac05_v1_active_preserved_when_v2_fails_and_manual_retry_chain(pg_h
                             build_uid=v2_build_uid,
                             worker_owner="w-v2",
                             expected_epoch=1,
-                            proof=IndexVerificationProof(
-                                build_uid=v2_build_uid,
-                                generation=1,
-                                chunk_count=3,
-                                expected_chunk_count=3,
-                            ),
+                            proof=ver_proof,
                             clock=lambda t=t_step: t + timedelta(seconds=3),
                         )
                         assert ver_res.applied is True
@@ -1131,6 +1227,16 @@ def test_pr04_ac06_index_verification_proof_and_outbox_ack_cannot_publish(pg_hea
                 assert ptr_after_ack is None
 
                 # 6. 通过有效核验证明后发布成功
+                ok_proof = await _seed_chunk_evidences_and_proof(
+                    db,
+                    tenant_id="t-ac06",
+                    kb_id="kb-ac06",
+                    doc_uid=doc_uid,
+                    doc_version=1,
+                    generation=1,
+                    build_uid=build_uid,
+                    chunk_count=5,
+                )
                 ok_ver = await verify_build_index(
                     db,
                     tenant_id="t-ac06",
@@ -1139,7 +1245,7 @@ def test_pr04_ac06_index_verification_proof_and_outbox_ack_cannot_publish(pg_hea
                     build_uid=build_uid,
                     worker_owner="w-ac06",
                     expected_epoch=1,
-                    proof=IndexVerificationProof(build_uid=build_uid, generation=1, chunk_count=5, expected_chunk_count=5),
+                    proof=ok_proof,
                     clock=lambda: BASE_CLOCK_TIME + timedelta(seconds=15),
                 )
                 assert ok_ver.applied is True
@@ -1197,6 +1303,16 @@ def test_pr04_ac07_concurrent_cancel_or_supersede_vs_publish_both_orders(pg_head
                         clock=lambda: BASE_CLOCK_TIME + timedelta(seconds=1),
                     )
                     assert clm.data is not None
+                    ver_proof = await _seed_chunk_evidences_and_proof(
+                        db,
+                        tenant_id="t-ac07",
+                        kb_id="kb-ac07",
+                        doc_uid=acc.data.doc_uid,
+                        doc_version=int(acc.data.doc_version),
+                        generation=1,
+                        build_uid=clm.data.build_uid,
+                        chunk_count=4,
+                    )
                     ver = await verify_build_index(
                         db,
                         tenant_id="t-ac07",
@@ -1205,12 +1321,7 @@ def test_pr04_ac07_concurrent_cancel_or_supersede_vs_publish_both_orders(pg_head
                         build_uid=clm.data.build_uid,
                         worker_owner="w-ac07",
                         expected_epoch=1,
-                        proof=IndexVerificationProof(
-                            build_uid=clm.data.build_uid,
-                            generation=1,
-                            chunk_count=4,
-                            expected_chunk_count=4,
-                        ),
+                        proof=ver_proof,
                         clock=lambda: BASE_CLOCK_TIME + timedelta(seconds=2),
                     )
                     assert ver.applied is True
@@ -1449,6 +1560,16 @@ def test_pr04_ac08_delete_and_abolish_vs_late_publish_and_cascade_amends(pg_head
                 )
                 assert clm_v2.data is not None
                 v2_build_a = clm_v2.data.build_uid
+                ver_v2_proof = await _seed_chunk_evidences_and_proof(
+                    db,
+                    tenant_id="t-ac08",
+                    kb_id="kb-ac08",
+                    doc_uid=doc_a,
+                    doc_version=int(acc_v2.data.doc_version),
+                    generation=1,
+                    build_uid=v2_build_a,
+                    chunk_count=6,
+                )
                 ver_v2 = await verify_build_index(
                     db,
                     tenant_id="t-ac08",
@@ -1457,7 +1578,7 @@ def test_pr04_ac08_delete_and_abolish_vs_late_publish_and_cascade_amends(pg_head
                     build_uid=v2_build_a,
                     worker_owner="w-v2",
                     expected_epoch=1,
-                    proof=IndexVerificationProof(build_uid=v2_build_a, generation=1, chunk_count=6, expected_chunk_count=6),
+                    proof=ver_v2_proof,
                     clock=lambda: BASE_CLOCK_TIME + timedelta(seconds=22),
                 )
                 assert ver_v2.applied is True
@@ -1561,6 +1682,16 @@ def test_pr04_ac08_delete_and_abolish_vs_late_publish_and_cascade_amends(pg_head
                 )
                 assert clm_del_v2.data is not None
                 del_v2_build = clm_del_v2.data.build_uid
+                ver_del_v2_proof = await _seed_chunk_evidences_and_proof(
+                    db,
+                    tenant_id="t-ac08",
+                    kb_id="kb-ac08",
+                    doc_uid=doc_del,
+                    doc_version=int(acc_del_v2.data.doc_version),
+                    generation=1,
+                    build_uid=del_v2_build,
+                    chunk_count=4,
+                )
                 ver_del_v2 = await verify_build_index(
                     db,
                     tenant_id="t-ac08",
@@ -1569,7 +1700,7 @@ def test_pr04_ac08_delete_and_abolish_vs_late_publish_and_cascade_amends(pg_head
                     build_uid=del_v2_build,
                     worker_owner="w-del-v2",
                     expected_epoch=1,
-                    proof=IndexVerificationProof(build_uid=del_v2_build, generation=1, chunk_count=4, expected_chunk_count=4),
+                    proof=ver_del_v2_proof,
                     clock=lambda: BASE_CLOCK_TIME + timedelta(seconds=42),
                 )
                 assert ver_del_v2.applied is True
@@ -1715,7 +1846,7 @@ def test_pr04_ac09_replay_dead_outbox_target_audit_guards_and_delivered_immutabl
                     event_id=int(ev_dead.id),
                     actor="admin-ops",
                     is_admin=True,
-                    reason="OpenSearch 恢复后人工重放",
+                    reason="Qdrant 恢复后人工重放",
                     idempotency_key="idem-ac09-001",
                     trace_id="trace-ac09",
                     clock=lambda: BASE_CLOCK_TIME + timedelta(seconds=30),
@@ -1731,7 +1862,7 @@ def test_pr04_ac09_replay_dead_outbox_target_audit_guards_and_delivered_immutabl
                     event_id=int(ev_dead.id),
                     actor="admin-ops",
                     is_admin=True,
-                    reason="OpenSearch 恢复后人工重放",
+                    reason="Qdrant 恢复后人工重放",
                     idempotency_key="idem-ac09-001",
                     trace_id="trace-ac09",
                     clock=lambda: BASE_CLOCK_TIME + timedelta(seconds=31),

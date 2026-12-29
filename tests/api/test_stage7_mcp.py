@@ -34,7 +34,7 @@ from app.services.mcp_service import McpInvalidParamsError, decode_and_verify_re
 from app.services.publication.tables import persist_structured_tables_for_build
 from app.utils.html_table import table_grid_from_rows_and_meta
 from app.utils.uuid_tools import deterministic_uuid5, generate_uuid7
-from tests.fakes import DeterministicEmbeddingGateway, InMemoryOpenSearchGateway, index_test_chunks, write_test_docpack
+from tests.fakes import DeterministicEmbeddingGateway, InMemoryHybridVectorStore, index_test_chunks, write_test_docpack
 from tests.ingest_support import create_ingest_app
 
 
@@ -66,7 +66,7 @@ def _make_settings(**overrides: Any) -> BaseConfig:
         "ENV": "test",
         "SECRET_KEY": "stage7-mcp-test-hmac-secret-key",
         "MCP_CURSOR_SECRET": "stage7-mcp-test-cursor-hmac-secret",
-        "OPENSEARCH_ENABLED": False,
+        "QDRANT_ENABLED": False,
         "REDIS_ENABLED": False,
         "MODEL_GATEWAY_BASE_URL": "",
     }
@@ -110,10 +110,10 @@ def _seed_document_fixture(
     lifecycle_status: str = DocumentLifecycleStatus.ACTIVE.value,
     tables_spec: list[dict[str, Any]] | None = None,
     stale_table_build_uid: str | None = None,
-    opensearch_gateway: InMemoryOpenSearchGateway | None = None,
+    vector_store: InMemoryHybridVectorStore | None = None,
     settings: BaseConfig | None = None,
 ) -> tuple[str, str]:
-    """向隔离测试库写入完整的文档、构建、生效指针、DOM 树、RustFS DocPack 及可选 OpenSearch 索引并返回 ``(doc_uid, build_uid)``。"""
+    """向隔离测试库写入完整的文档、构建、生效指针、DOM 树、RustFS DocPack 及可选 Qdrant+PG 证据索引并返回 ``(doc_uid, build_uid)``。"""
     doc_uid = generate_uuid7()
     build_uid = generate_uuid7()
     cfg = settings or _make_settings()
@@ -164,16 +164,16 @@ def _seed_document_fixture(
                 "root_nodes": tree_nodes,
             },
         )
-        if opensearch_gateway is not None and chunk_records:
-            await index_test_chunks(
-                opensearch_gateway,
-                tenant_id=tenant_id,
-                kb_id=kb_id,
-                chunks=chunk_records,
-                generation=1,
-            )
-
         async with db_session.AsyncSessionLocal() as session:
+            if vector_store is not None and chunk_records:
+                await index_test_chunks(
+                    vector_store,
+                    tenant_id=tenant_id,
+                    kb_id=kb_id,
+                    chunks=chunk_records,
+                    generation=1,
+                    db=session,
+                )
             session.add(
                 KbDocument(
                     doc_uid=doc_uid,
@@ -462,7 +462,7 @@ def test_mcp_kb_search_caps_tokens_at_3500_and_pins_amends(isolated_db: Path) ->
         }
         for i in range(1, 8)
     ]
-    fake_os = InMemoryOpenSearchGateway()
+    fake_vs = InMemoryHybridVectorStore()
     host_doc_uid, _ = _seed_document_fixture(
         tenant_id=tenant_id,
         kb_id=kb_id,
@@ -472,7 +472,7 @@ def test_mcp_kb_search_caps_tokens_at_3500_and_pins_amends(isolated_db: Path) ->
         std_year=2022,
         tree_nodes=[],
         chunks_spec=host_chunks,
-        opensearch_gateway=fake_os,
+        vector_store=fake_vs,
     )
 
     amend_doc_uid, _ = _seed_document_fixture(
@@ -491,7 +491,7 @@ def test_mcp_kb_search_caps_tokens_at_3500_and_pins_amends(isolated_db: Path) ->
                 "tags": ["doc_type:修订单", "org_domain:信息安全"],
             },
         ],
-        opensearch_gateway=fake_os,
+        vector_store=fake_vs,
     )
 
     _seed_reference(
@@ -505,7 +505,7 @@ def test_mcp_kb_search_caps_tokens_at_3500_and_pins_amends(isolated_db: Path) ->
 
     app = create_ingest_app(
         _make_settings(),
-        opensearch_gateway=fake_os,
+        vector_store=fake_vs,
         model_gateway=DeterministicEmbeddingGateway(),
     )
     with TestClient(app) as client:
@@ -1407,7 +1407,7 @@ def test_mcp_kb_search_rendered_text_strictly_capped_at_3500_with_large_amends(i
         }
         for i in range(1, 6)
     ]
-    fake_os = InMemoryOpenSearchGateway()
+    fake_vs = InMemoryHybridVectorStore()
     host_doc_uid, _ = _seed_document_fixture(
         tenant_id=tenant_id,
         kb_id=kb_id,
@@ -1417,7 +1417,7 @@ def test_mcp_kb_search_rendered_text_strictly_capped_at_3500_with_large_amends(i
         std_year=2025,
         tree_nodes=[],
         chunks_spec=host_chunks,
-        opensearch_gateway=fake_os,
+        vector_store=fake_vs,
     )
 
     amend_content = "修订条款 STRICTTOKENLIMIT 局部补遗：" + ("新增零信任持续鉴权与每小时令牌刷新强制要求，涵盖全部远程接入节点。" * 95)
@@ -1437,7 +1437,7 @@ def test_mcp_kb_search_rendered_text_strictly_capped_at_3500_with_large_amends(i
                 "tags": ["doc_type:修订单", "org_domain:信息安全"],
             },
         ],
-        opensearch_gateway=fake_os,
+        vector_store=fake_vs,
     )
     _seed_reference(
         tenant_id=tenant_id,
@@ -1450,7 +1450,7 @@ def test_mcp_kb_search_rendered_text_strictly_capped_at_3500_with_large_amends(i
 
     app = create_ingest_app(
         _make_settings(),
-        opensearch_gateway=fake_os,
+        vector_store=fake_vs,
         model_gateway=DeterministicEmbeddingGateway(),
     )
     with TestClient(app) as client:
@@ -1807,7 +1807,7 @@ def test_mcp_url_kb_id_binding_and_kb_list_kbs(isolated_db: Path) -> None:
     """验证 /mcp?kb_id=<target> 与 /mcp?kb_id=* 的目标库绑定、kb_list_kbs 发现及鉴权越界拦截。"""
     del isolated_db
     tenant_id = "tenant-mcp-bind"
-    fake_os = InMemoryOpenSearchGateway()
+    fake_vs = InMemoryHybridVectorStore()
     _seed_document_fixture(
         tenant_id=tenant_id,
         kb_id="kb-alpha",
@@ -1823,7 +1823,7 @@ def test_mcp_url_kb_id_binding_and_kb_list_kbs(isolated_db: Path) -> None:
                 "token_count": 40,
             },
         ],
-        opensearch_gateway=fake_os,
+        vector_store=fake_vs,
     )
     _seed_document_fixture(
         tenant_id=tenant_id,
@@ -1840,12 +1840,12 @@ def test_mcp_url_kb_id_binding_and_kb_list_kbs(isolated_db: Path) -> None:
                 "token_count": 40,
             },
         ],
-        opensearch_gateway=fake_os,
+        vector_store=fake_vs,
     )
 
     app = create_ingest_app(
         _make_settings(),
-        opensearch_gateway=fake_os,
+        vector_store=fake_vs,
         model_gateway=DeterministicEmbeddingGateway(),
     )
     tenant_hdrs = {

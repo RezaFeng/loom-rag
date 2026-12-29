@@ -2,7 +2,7 @@
 # @Time    : 2026-12-27 01:15:00
 # @Author  : yangyuexiong
 # @File    : test_pr09_retrieval_releases.py
-"""PR09 真实 PG + RustFS + OpenSearch 方案演进、双代际回填/切流/回滚与检索质量评测集成验收（PR09-AC01..AC08）。"""
+"""PR09 真实 PG + RustFS + Qdrant 方案演进、双代际回填/切流/回滚与检索质量评测集成验收（PR09-AC01..AC08）。"""
 
 from __future__ import annotations
 
@@ -29,8 +29,9 @@ from app.core.config import BaseConfig
 from app.core.custom_exception import CustomException
 from app.core.enums import AuthMode, DocumentLifecycleStatus, IngestRunStatus
 from app.integrations.model_gateway import ModelGatewayClient
-from app.integrations.opensearch import OpenSearchGateway, build_chunk_index_name
+from app.integrations.qdrant import QdrantHybridVectorStore
 from app.integrations.storage import RustFSClient
+from app.integrations.vector_store import HybridVectorStore, VectorCollectionTarget
 from app.main import create_app
 from app.models.access import KbAuditLog
 from app.models.document import KbActivePointer, KbIngestRun
@@ -69,7 +70,7 @@ from tests.fakes import DeterministicEmbeddingGateway
 
 pytestmark = pytest.mark.skipif(
     os.getenv("KB_RUN_REAL_INTEGRATION") != "1",
-    reason="仅在显式开启 KB_RUN_REAL_INTEGRATION=1 的真实 PG + RustFS + OpenSearch 集成环境运行",
+    reason="仅在显式开启 KB_RUN_REAL_INTEGRATION=1 的真实 PG + RustFS + Qdrant 集成环境运行",
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -83,7 +84,7 @@ RUSTFS_ENDPOINT = os.getenv("RUSTFS_ENDPOINT_URL") or "http://127.0.0.1:29000"
 RUSTFS_ACCESS_KEY = os.getenv("RUSTFS_ACCESS_KEY") or "ragpro_access_key"
 RUSTFS_SECRET_KEY = os.getenv("RUSTFS_SECRET_KEY") or "ragpro_secret_key_change_me"
 RUSTFS_REGION = os.getenv("RUSTFS_REGION") or "cn-north-1"
-OPENSEARCH_HOST = os.getenv("PR09_OPENSEARCH_HOST") or "http://127.0.0.1:29200"
+QDRANT_URL = os.getenv("PR09_QDRANT_URL") or os.getenv("QDRANT_URL") or "http://127.0.0.1:26333"
 
 
 def _pg_env(db_name: str) -> dict[str, str]:
@@ -166,12 +167,22 @@ def _make_settings(*, db_name: str, model_gateway_url: str = "") -> BaseConfig:
         RUSTFS_ACCESS_KEY=RUSTFS_ACCESS_KEY,
         RUSTFS_SECRET_KEY=RUSTFS_SECRET_KEY,
         RUSTFS_REGION=RUSTFS_REGION,
-        OPENSEARCH_ENABLED=True,
-        OPENSEARCH_HOSTS=[OPENSEARCH_HOST],
-        OPENSEARCH_VERIFY_CERTS=False,
+        QDRANT_ENABLED=True,
+        QDRANT_URL=QDRANT_URL,
         MODEL_GATEWAY_BASE_URL=model_gateway_url,
         MODEL_RERANKER_NAME="rerank-test" if model_gateway_url else "",
         MODEL_EMBEDDING_NAME="embed-test" if model_gateway_url else "",
+    )
+
+
+def _collection_target(tenant_id: str, kb_id: str, generation: int = 1, model: str = "sparse_local_v1") -> VectorCollectionTarget:
+    return VectorCollectionTarget(
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        generation=generation,
+        dimensions=1024,
+        model=model,
+        allow_lexical_fallback=True,
     )
 
 
@@ -180,8 +191,8 @@ async def _pr09_env(
     db_name: str,
     *,
     model_gateway_url: str = "",
-    cleanup_indices: tuple[str, ...] = (),
-) -> AsyncGenerator[tuple[async_sessionmaker[AsyncSession], RustFSClient, OpenSearchGateway, BaseConfig, Any], None]:
+    cleanup_collections: tuple[str, ...] = (),
+) -> AsyncGenerator[tuple[async_sessionmaker[AsyncSession], RustFSClient, QdrantHybridVectorStore, BaseConfig, Any], None]:
     await _recreate_database(db_name)
     up = _run_alembic(["upgrade", "head"], db_name=db_name)
     assert up.returncode == 0, f"alembic upgrade head failed: {up.stdout}\n{up.stderr}"
@@ -193,9 +204,11 @@ async def _pr09_env(
     session_factory = async_sessionmaker(bind=engine, class_=AsyncSession, expire_on_commit=False, autoflush=False)
 
     storage = RustFSClient.from_settings(settings)
-    os_gw = OpenSearchGateway.from_settings(settings)
+    vector_store = QdrantHybridVectorStore.from_settings(settings)
 
     app = create_app(settings=settings)
+    app.state.rustfs_client = storage
+    app.state.vector_store = vector_store
 
     async def _override_db() -> AsyncGenerator[AsyncSession, None]:
         async with session_factory() as session:
@@ -203,12 +216,14 @@ async def _pr09_env(
 
     app.dependency_overrides[get_db_session] = _override_db
     try:
-        yield session_factory, storage, os_gw, settings, app
+        yield session_factory, storage, vector_store, settings, app
     finally:
-        for idx_name in cleanup_indices:
+        for collection_name in cleanup_collections:
             with contextlib.suppress(Exception):
-                await os_gw.delete_index(index=idx_name)
-        await os_gw.close()
+                client = vector_store._get_client()
+                if await client.collection_exists(collection_name):
+                    await client.delete_collection(collection_name=collection_name)
+        await vector_store.close()
         await storage.close()
         await engine.dispose()
         with contextlib.suppress(Exception):
@@ -220,7 +235,7 @@ async def _upload_and_publish_markdown(
     app: Any,
     session_factory: async_sessionmaker[AsyncSession],
     storage: RustFSClient,
-    os_gw: OpenSearchGateway,
+    vector_store: HybridVectorStore,
     settings: BaseConfig,
     tenant_id: str,
     kb_id: str,
@@ -229,7 +244,7 @@ async def _upload_and_publish_markdown(
     external_doc_id: str,
     tags: list[str] | None = None,
 ) -> dict[str, Any]:
-    """经正式 HTTP 上传入口受理并经真实 Worker 完成入库与 OpenSearch 发布。"""
+    """经正式 HTTP 上传入口受理并经真实 Worker 完成入库与 Qdrant 发布。"""
     headers = {
         "X-Tenant-ID": tenant_id,
         "X-KB-ID": kb_id,
@@ -264,7 +279,7 @@ async def _upload_and_publish_markdown(
         run_uid=run_uid,
         worker_id="pr09-integration-worker",
         storage_client=storage,
-        opensearch_gateway=os_gw,
+        vector_store=vector_store,
         settings=settings,
     )
     if result.get("status") != "completed":
@@ -281,7 +296,7 @@ async def _run_pr09_ac01_and_ac02() -> None:
     tenant_id = "t-pr09-ac01"
     kb_id = f"kb-pr09-ac01-{generate_uuid7()[:8]}"
 
-    async with _pr09_env(db_name) as (session_factory, _storage, os_gw, _settings, app):
+    async with _pr09_env(db_name) as (session_factory, _storage, vector_store, _settings, app):
         async with session_factory() as db:
             await create_knowledge_base(db, tenant_id=tenant_id, name="PR09 AC01 KB", kb_id=kb_id)
 
@@ -291,8 +306,8 @@ async def _run_pr09_ac01_and_ac02() -> None:
             )
             before_snapshot = (binding_before.active_release_code, int(binding_before.active_generation), int(binding_before.revision))
 
-        index_name = build_chunk_index_name(tenant_id, kb_id)
-        os_count_before = await os_gw.count_documents(index=index_name)
+        target_g1 = _collection_target(tenant_id, kb_id, generation=1)
+        points_before = await vector_store.count_points(target_g1)
 
         headers = {"X-Tenant-ID": tenant_id, "X-KB-ID": kb_id, "X-Authorized-KB-IDs": kb_id}
         transport = httpx.ASGITransport(app=app)
@@ -383,7 +398,7 @@ async def _run_pr09_ac01_and_ac02() -> None:
 
             # Analyzer/mapping change -> REBUILD_FROM_INDEX_INPUT
             analyzer_def = copy.deepcopy(DEFAULT_RELEASE_DEFINITION)
-            analyzer_def["index_contract"]["analyzer"] = "zh_ik_smart_v2"
+            analyzer_def["index_contract"]["analyzer"] = "zh_v2"
             res_analyzer = await validate_and_preview_release(db, tenant_id=tenant_id, kb_id=kb_id, candidate_definition=analyzer_def)
             assert res_analyzer["valid"] is True
             assert res_analyzer["impact"]["recompute_scope"] == RECOMPUTE_SCOPE_REBUILD_FROM_INDEX_INPUT
@@ -424,7 +439,7 @@ async def _run_pr09_ac01_and_ac02() -> None:
             )
             assert (binding_after.active_release_code, int(binding_after.active_generation), int(binding_after.revision)) == before_snapshot
             assert release_count_after == release_count_before
-            assert await os_gw.count_documents(index=index_name) == os_count_before
+            assert await vector_store.count_points(target_g1) == points_before
 
 
 def test_pr09_ac01_and_ac02_preview_diagnostics_impact_and_zero_mutation() -> None:
@@ -439,8 +454,8 @@ async def _run_pr09_ac03() -> None:
     kb_id = f"kb-pr09-ac03-{generate_uuid7()[:8]}"
     other_kb_id = f"kb-pr09-other-{generate_uuid7()[:8]}"
 
-    index_name = build_chunk_index_name(tenant_id, kb_id)
-    async with _pr09_env(db_name, cleanup_indices=(index_name,)) as (session_factory, storage, os_gw, settings, app):
+    target_g1 = _collection_target(tenant_id, kb_id, generation=1)
+    async with _pr09_env(db_name, cleanup_collections=(target_g1.collection,)) as (session_factory, storage, vector_store, settings, app):
         async with session_factory() as db:
             await create_knowledge_base(db, tenant_id=tenant_id, name="PR09 AC03 KB", kb_id=kb_id)
 
@@ -448,7 +463,7 @@ async def _run_pr09_ac03() -> None:
             app=app,
             session_factory=session_factory,
             storage=storage,
-            os_gw=os_gw,
+            vector_store=vector_store,
             settings=settings,
             tenant_id=tenant_id,
             kb_id=kb_id,
@@ -460,7 +475,7 @@ async def _run_pr09_ac03() -> None:
             app=app,
             session_factory=session_factory,
             storage=storage,
-            os_gw=os_gw,
+            vector_store=vector_store,
             settings=settings,
             tenant_id=tenant_id,
             kb_id=kb_id,
@@ -478,7 +493,7 @@ async def _run_pr09_ac03() -> None:
                 auto_commit=True,
             )
 
-        # 1. Replay lexical-fast & enterprise-hybrid (DBSF) on real OpenSearch
+        # 1. Replay lexical-fast & enterprise-hybrid (DBSF) on real Qdrant
         async with session_factory() as db:
             lex_res = await execute_retrieval(
                 db,
@@ -489,11 +504,12 @@ async def _run_pr09_ac03() -> None:
                 top_k=5,
                 authorized_kb_ids=frozenset({kb_id}),
                 debug_trace=True,
-                opensearch_gateway=os_gw,
+                vector_store=vector_store,
+                model_gateway=DeterministicEmbeddingGateway(),
                 settings=settings,
             )
             assert lex_res["evidences"], "lexical-fast must hit active doc"
-            assert lex_res["_meta"]["retrieval_backend"] == "opensearch"
+            assert lex_res["_meta"]["retrieval_backend"] == "qdrant"
             assert all(ev["doc_uid"] == active_doc["doc_uid"] for ev in lex_res["evidences"])
             assert lex_res["_meta"]["stage_latencies_ms"]
 
@@ -506,15 +522,16 @@ async def _run_pr09_ac03() -> None:
                 top_k=5,
                 authorized_kb_ids=frozenset({kb_id}),
                 debug_trace=True,
-                opensearch_gateway=os_gw,
+                vector_store=vector_store,
+                model_gateway=DeterministicEmbeddingGateway(),
                 settings=settings,
             )
             assert hyb_res["evidences"], "enterprise-hybrid must hit active doc"
-            assert hyb_res["_meta"]["retrieval_backend"] == "opensearch"
+            assert hyb_res["_meta"]["retrieval_backend"] == "qdrant"
             assert all(ev["doc_uid"] == active_doc["doc_uid"] for ev in hyb_res["evidences"])
             assert hyb_res["trace"]["fusion_metrics"]
 
-            # 2. Disable semantic/embedding service -> cleanly degrade to lexical BM25
+            # 2. Disable semantic/embedding service -> cleanly degrade to Qdrant sparse recall
             async def _failing_transport(request: httpx.Request) -> httpx.Response:
                 if request.url.path.endswith("/embeddings"):
                     return httpx.Response(503, json={"error": "embedding_down"})
@@ -531,12 +548,12 @@ async def _run_pr09_ac03() -> None:
                     top_k=5,
                     authorized_kb_ids=frozenset({kb_id}),
                     debug_trace=True,
-                    opensearch_gateway=os_gw,
+                    vector_store=vector_store,
                     model_gateway=down_embed_gw,
                     settings=settings,
                 )
-            assert sem_deg_res["evidences"], "must fall back to lexical BM25 when embedding is unavailable"
-            assert sem_deg_res["_meta"]["retrieval_backend"] == "opensearch"
+            assert sem_deg_res["evidences"], "must fall back to sparse lexical recall when embedding is unavailable"
+            assert sem_deg_res["_meta"]["retrieval_backend"] == "qdrant"
             assert all(ev["doc_uid"] == active_doc["doc_uid"] for ev in sem_deg_res["evidences"])
             assert sem_deg_res["_meta"]["degraded"] is True
             assert any("embedding" in r or "semantic" in r for r in sem_deg_res["_meta"]["degradation_reasons"])
@@ -561,12 +578,12 @@ async def _run_pr09_ac03() -> None:
                     top_k=5,
                     authorized_kb_ids=frozenset({kb_id}),
                     debug_trace=True,
-                    opensearch_gateway=os_gw,
+                    vector_store=vector_store,
                     model_gateway=slow_rerank_gw,
                     settings=settings_with_reranker,
                 )
             assert rerank_deg_res["evidences"], "must preserve fusion order when reranker times out"
-            assert rerank_deg_res["_meta"]["retrieval_backend"] == "opensearch"
+            assert rerank_deg_res["_meta"]["retrieval_backend"] == "qdrant"
             assert all(ev["doc_uid"] == active_doc["doc_uid"] for ev in rerank_deg_res["evidences"])
             assert rerank_deg_res["_meta"]["degraded"] is True
             assert any("rerank" in r.lower() or "timeout" in r.lower() for r in rerank_deg_res["_meta"]["degradation_reasons"])
@@ -580,7 +597,7 @@ async def _run_pr09_ac03() -> None:
                     query="保护接地电阻限值",
                     profile="lexical-fast",
                     authorized_kb_ids=frozenset({kb_id}),
-                    opensearch_gateway=os_gw,
+                    vector_store=vector_store,
                     settings=settings,
                 )
             assert exc_info.value.status_code == 403
@@ -596,9 +613,14 @@ async def _run_pr09_ac04_ac05_ac06_ac08() -> None:
     db_name = f"{PG_TEST_DB}_ac04_08"
     tenant_id = "t-pr09-gen"
     kb_id = f"kb-pr09-gen-{generate_uuid7()[:8]}"
-    index_name = build_chunk_index_name(tenant_id, kb_id)
+    target_g1 = _collection_target(tenant_id, kb_id, generation=1)
+    target_g2 = _collection_target(tenant_id, kb_id, generation=2, model="embed-v2")
+    target_g3 = _collection_target(tenant_id, kb_id, generation=3, model="embed-v2")
 
-    async with _pr09_env(db_name, cleanup_indices=(index_name,)) as (session_factory, storage, os_gw, settings, app):
+    async with _pr09_env(
+        db_name,
+        cleanup_collections=(target_g1.collection, target_g2.collection, target_g3.collection),
+    ) as (session_factory, storage, vector_store, settings, app):
         async with session_factory() as db:
             await create_knowledge_base(db, tenant_id=tenant_id, name="PR09 Gen KB", kb_id=kb_id)
 
@@ -607,7 +629,7 @@ async def _run_pr09_ac04_ac05_ac06_ac08() -> None:
             app=app,
             session_factory=session_factory,
             storage=storage,
-            os_gw=os_gw,
+            vector_store=vector_store,
             settings=settings,
             tenant_id=tenant_id,
             kb_id=kb_id,
@@ -619,7 +641,7 @@ async def _run_pr09_ac04_ac05_ac06_ac08() -> None:
             app=app,
             session_factory=session_factory,
             storage=storage,
-            os_gw=os_gw,
+            vector_store=vector_store,
             settings=settings,
             tenant_id=tenant_id,
             kb_id=kb_id,
@@ -662,7 +684,7 @@ async def _run_pr09_ac04_ac05_ac06_ac08() -> None:
 
         # 第一页只写入 A，模拟认领第二页时进程退出。新会话必须等待过期并从游标继续。
         async with session_factory() as db:
-            first = await run_backfill_batch(db, model_gateway=DeterministicEmbeddingGateway(), storage=storage, opensearch_gateway=os_gw, batch_size=1)
+            first = await run_backfill_batch(db, model_gateway=DeterministicEmbeddingGateway(), storage=storage, vector_store=vector_store, batch_size=1)
             assert first is not None
             assert first.synced_doc_uids == (doc_a_v1["doc_uid"],)
             task = (await db.execute(select(KbBinding).where(KbBinding.kb_id == kb_id))).scalar_one()
@@ -672,7 +694,7 @@ async def _run_pr09_ac04_ac05_ac06_ac08() -> None:
             task.backfill_watermark_json = {**progress, "status": "running", "lease_until": 4102444800, "claim": "lost"}
             await db.commit()
         async with session_factory() as db:
-            assert await run_backfill_batch(db, model_gateway=DeterministicEmbeddingGateway(), storage=storage, opensearch_gateway=os_gw) is None
+            assert await run_backfill_batch(db, model_gateway=DeterministicEmbeddingGateway(), storage=storage, vector_store=vector_store) is None
             task = (await db.execute(select(KbBinding).where(KbBinding.kb_id == kb_id))).scalar_one()
             task.backfill_watermark_json = {**task.backfill_watermark_json, "lease_until": 0}
             await db.commit()
@@ -682,7 +704,7 @@ async def _run_pr09_ac04_ac05_ac06_ac08() -> None:
             app=app,
             session_factory=session_factory,
             storage=storage,
-            os_gw=os_gw,
+            vector_store=vector_store,
             settings=settings,
             tenant_id=tenant_id,
             kb_id=kb_id,
@@ -694,7 +716,7 @@ async def _run_pr09_ac04_ac05_ac06_ac08() -> None:
             app=app,
             session_factory=session_factory,
             storage=storage,
-            os_gw=os_gw,
+            vector_store=vector_store,
             settings=settings,
             tenant_id=tenant_id,
             kb_id=kb_id,
@@ -706,7 +728,7 @@ async def _run_pr09_ac04_ac05_ac06_ac08() -> None:
             app=app,
             session_factory=session_factory,
             storage=storage,
-            os_gw=os_gw,
+            vector_store=vector_store,
             settings=settings,
             tenant_id=tenant_id,
             kb_id=kb_id,
@@ -756,7 +778,7 @@ async def _run_pr09_ac04_ac05_ac06_ac08() -> None:
             with pytest.raises(CustomException) as exc_uncaught:
                 await switch_binding_generation(
                     db,
-                    opensearch_gateway=os_gw,
+                    vector_store=vector_store,
                     tenant_id=tenant_id,
                     kb_id=kb_id,
                     target_release_code="rel-gen2@2",
@@ -768,18 +790,18 @@ async def _run_pr09_ac04_ac05_ac06_ac08() -> None:
 
         # PR09-AC04: Catch up watermark to generation 2
         async with session_factory() as db:
-            resumed = await run_backfill_batch(db, model_gateway=DeterministicEmbeddingGateway(), storage=storage, opensearch_gateway=os_gw)
+            resumed = await run_backfill_batch(db, model_gateway=DeterministicEmbeddingGateway(), storage=storage, vector_store=vector_store)
             assert resumed is not None
             assert not resumed.manifest_parity
             assert doc_c["doc_uid"] in resumed.synced_doc_uids
             assert doc_a_v1["doc_uid"] not in resumed.synced_doc_uids
         async with session_factory() as db:
-            catch_up = await run_backfill_batch(db, model_gateway=DeterministicEmbeddingGateway(), storage=storage, opensearch_gateway=os_gw)
+            catch_up = await run_backfill_batch(db, model_gateway=DeterministicEmbeddingGateway(), storage=storage, vector_store=vector_store)
             assert catch_up is not None
             assert catch_up.manifest_parity
             assert doc_a_v1["doc_uid"] in catch_up.synced_doc_uids
             assert doc_c["doc_uid"] not in catch_up.synced_doc_uids
-            assert await run_backfill_batch(db, model_gateway=DeterministicEmbeddingGateway(), storage=storage, opensearch_gateway=os_gw) is None
+            assert await run_backfill_batch(db, model_gateway=DeterministicEmbeddingGateway(), storage=storage, vector_store=vector_store) is None
             assert any(old_id == stale_run_uid for old_id, _ in catch_up.rescheduled_runs)
 
             # Verify stale gen-1 run was superseded and new run targets gen 2 (complete it so cutover backlog is clear)
@@ -792,7 +814,7 @@ async def _run_pr09_ac04_ac05_ac06_ac08() -> None:
             new_run.run_status = IngestRunStatus.SUCCEEDED.value
             await db.commit()
 
-            # Zero resurrection check in gen 2 pointers & OpenSearch
+            # Zero resurrection check in gen 2 pointers & Qdrant
             gen2_ptrs = {
                 str(p.doc_uid): int(p.active_doc_version)
                 for p in (
@@ -812,10 +834,7 @@ async def _run_pr09_ac04_ac05_ac06_ac08() -> None:
             assert doc_d["doc_uid"] not in gen2_ptrs
 
         # PR07-DOM-004: Rebuild generation 2 with preserve_other_generations=True MUST NOT wipe generation 1!
-        gen1_count_before = await os_gw.count_documents(
-            index=index_name,
-            body={"query": {"bool": {"filter": [{"term": {"tenant_id": tenant_id}}, {"term": {"kb_id": kb_id}}, {"term": {"generation": 1}}]}}},
-        )
+        gen1_count_before = await vector_store.count_points(target_g1)
         assert gen1_count_before > 0
         async with session_factory() as db:
             rebuild_summary = await rebuild_index_from_published_manifests(
@@ -825,38 +844,20 @@ async def _run_pr09_ac04_ac05_ac06_ac08() -> None:
                 kb_id=kb_id,
                 generation=2,
                 storage=storage,
-                opensearch_gateway=os_gw,
+                vector_store=vector_store,
                 preserve_other_generations=True,
             )
             assert rebuild_summary.documents_rebuilt == 2
-        gen1_count_after = await os_gw.count_documents(
-            index=index_name,
-            body={"query": {"bool": {"filter": [{"term": {"tenant_id": tenant_id}}, {"term": {"kb_id": kb_id}}, {"term": {"generation": 1}}]}}},
-        )
+        gen1_count_after = await vector_store.count_points(target_g1)
         assert gen1_count_after == gen1_count_before, "PR07-DOM-004 regression: rebuilding gen 2 wiped gen 1!"
 
         # PR09-AC05: Simulate missing chunks in gen 2 -> cutover MUST be rejected (40913)
-        await os_gw.delete_by_query(
-            index=index_name,
-            body={
-                "query": {
-                    "bool": {
-                        "filter": [
-                            {"term": {"tenant_id": tenant_id}},
-                            {"term": {"kb_id": kb_id}},
-                            {"term": {"generation": 2}},
-                            {"term": {"doc_uid": doc_c["doc_uid"]}},
-                        ],
-                    },
-                },
-            },
-            refresh=True,
-        )
+        await vector_store.prune_page(target_g2, doc_uids=[doc_c["doc_uid"]], retained_build_uids=[])
         async with session_factory() as db:
             with pytest.raises(CustomException) as exc_missing_chunks:
                 await switch_binding_generation(
                     db,
-                    opensearch_gateway=os_gw,
+                    vector_store=vector_store,
                     tenant_id=tenant_id,
                     kb_id=kb_id,
                     target_release_code="rel-gen2@2",
@@ -871,7 +872,7 @@ async def _run_pr09_ac04_ac05_ac06_ac08() -> None:
                 db, tenant_id=tenant_id, kb_id=kb_id, target_generation=2, target_release_code="rel-gen2@2", expected_revision=rev_after_bf
             )
             rev_after_bf = int(resume["revision"])
-            await run_backfill_batch(db, model_gateway=DeterministicEmbeddingGateway(), storage=storage, opensearch_gateway=os_gw)
+            await run_backfill_batch(db, model_gateway=DeterministicEmbeddingGateway(), storage=storage, vector_store=vector_store)
 
         # PR09-AC05: Concurrent CAS cutover with asyncio.Barrier(2) on same expected_revision
         barrier = asyncio.Barrier(2)
@@ -882,7 +883,7 @@ async def _run_pr09_ac04_ac05_ac06_ac08() -> None:
                 try:
                     await switch_binding_generation(
                         db,
-                        opensearch_gateway=os_gw,
+                        vector_store=vector_store,
                         tenant_id=tenant_id,
                         kb_id=kb_id,
                         target_release_code="rel-gen2@2",
@@ -902,7 +903,7 @@ async def _run_pr09_ac04_ac05_ac06_ac08() -> None:
             with pytest.raises(CustomException) as exc_stale:
                 await switch_binding_generation(
                     db,
-                    opensearch_gateway=os_gw,
+                    vector_store=vector_store,
                     tenant_id=tenant_id,
                     kb_id=kb_id,
                     target_release_code=initial_release_code,
@@ -937,7 +938,7 @@ async def _run_pr09_ac04_ac05_ac06_ac08() -> None:
             app=app,
             session_factory=session_factory,
             storage=storage,
-            os_gw=os_gw,
+            vector_store=vector_store,
             settings=settings,
             tenant_id=tenant_id,
             kb_id=kb_id,
@@ -959,7 +960,7 @@ async def _run_pr09_ac04_ac05_ac06_ac08() -> None:
             with pytest.raises(CustomException) as exc_premature:
                 await rollback_binding_generation(
                     db,
-                    opensearch_gateway=os_gw,
+                    vector_store=vector_store,
                     tenant_id=tenant_id,
                     kb_id=kb_id,
                     target_release_code=initial_release_code,
@@ -975,12 +976,12 @@ async def _run_pr09_ac04_ac05_ac06_ac08() -> None:
                 db, tenant_id=tenant_id, kb_id=kb_id, target_generation=1, target_release_code=initial_release_code, expected_revision=rev_gen2
             )
             rev_gen2 = int(resume["revision"])
-            await run_backfill_batch(db, model_gateway=DeterministicEmbeddingGateway(), storage=storage, opensearch_gateway=os_gw)
+            await run_backfill_batch(db, model_gateway=DeterministicEmbeddingGateway(), storage=storage, vector_store=vector_store)
 
             # Now rollback to gen 1 succeeds cleanly
             rb = await rollback_binding_generation(
                 db,
-                opensearch_gateway=os_gw,
+                vector_store=vector_store,
                 tenant_id=tenant_id,
                 kb_id=kb_id,
                 target_release_code=initial_release_code,
@@ -1000,11 +1001,11 @@ async def _run_pr09_ac04_ac05_ac06_ac08() -> None:
                 profile="lexical-fast",
                 top_k=5,
                 authorized_kb_ids=frozenset({kb_id}),
-                opensearch_gateway=os_gw,
+                vector_store=vector_store,
                 settings=settings,
             )
             assert res_e["_meta"]["active_generation"] == 1
-            assert res_e["_meta"]["retrieval_backend"] == "opensearch"
+            assert res_e["_meta"]["retrieval_backend"] == "qdrant"
             assert any(ev["doc_uid"] == doc_e["doc_uid"] for ev in res_e["evidences"])
 
             res_c = await execute_retrieval(
@@ -1015,10 +1016,10 @@ async def _run_pr09_ac04_ac05_ac06_ac08() -> None:
                 profile="lexical-fast",
                 top_k=5,
                 authorized_kb_ids=frozenset({kb_id}),
-                opensearch_gateway=os_gw,
+                vector_store=vector_store,
                 settings=settings,
             )
-            assert res_c["_meta"]["retrieval_backend"] == "opensearch"
+            assert res_c["_meta"]["retrieval_backend"] == "qdrant"
             assert all(ev["doc_uid"] != doc_c["doc_uid"] for ev in res_c["evidences"])
 
             # PR09-DOM-002: Post-rollback backfill MUST allocate monotonic generation 3 (never colliding with gen 2)
@@ -1039,13 +1040,13 @@ def test_pr09_ac04_ac05_ac06_ac08_dual_generation_lifecycle_and_pr07_dom_004() -
 
 
 async def _run_pr09_ac07() -> None:
-    """PR09-AC07: 在真实 PG + RustFS + OpenSearch 上回放冻结中英文标注语料，输出 Recall@20/nDCG@10/出处/精确条款首位/P95/P99。"""
+    """PR09-AC07: 在真实 PG + RustFS + Qdrant 上回放冻结中英文标注语料，输出 Recall@20/nDCG@10/出处/精确条款首位/P95/P99。"""
     db_name = f"{PG_TEST_DB}_ac07"
     tenant_id = "t-pr09-eval"
     kb_id = f"kb-pr09-eval-{generate_uuid7()[:8]}"
-    index_name = build_chunk_index_name(tenant_id, kb_id)
+    target_g1 = _collection_target(tenant_id, kb_id, generation=1)
 
-    async with _pr09_env(db_name, cleanup_indices=(index_name,)) as (session_factory, storage, os_gw, settings, app):
+    async with _pr09_env(db_name, cleanup_collections=(target_g1.collection,)) as (session_factory, storage, vector_store, settings, app):
         async with session_factory() as db:
             await create_knowledge_base(db, tenant_id=tenant_id, name="PR09 Eval KB", kb_id=kb_id)
 
@@ -1055,7 +1056,7 @@ async def _run_pr09_ac07() -> None:
                 app=app,
                 session_factory=session_factory,
                 storage=storage,
-                os_gw=os_gw,
+                vector_store=vector_store,
                 settings=settings,
                 tenant_id=tenant_id,
                 kb_id=kb_id,
@@ -1067,9 +1068,10 @@ async def _run_pr09_ac07() -> None:
             doc_uid_to_key[uploaded["doc_uid"]] = corpus_doc.doc_key
 
         configs = (
-            EvalOperatorConfig(config_id="lexical-fast", profile="lexical-fast", description="BM25 + Anchor + RRF"),
-            EvalOperatorConfig(config_id="enterprise-hybrid", profile="enterprise-hybrid", description="BM25 + Dense + DBSF + Rerank + DPP"),
+            EvalOperatorConfig(config_id="lexical-fast", profile="lexical-fast", description="Sparse + Anchor + RRF"),
+            EvalOperatorConfig(config_id="enterprise-hybrid", profile="enterprise-hybrid", description="Sparse + Dense + DBSF + Rerank + DPP"),
         )
+        eval_embed = DeterministicEmbeddingGateway()
         async with session_factory() as db:
             report1 = await run_retrieval_evaluation(
                 db,
@@ -1080,7 +1082,8 @@ async def _run_pr09_ac07() -> None:
                 queries=FROZEN_EVAL_QUERIES,
                 corpus=FROZEN_EVAL_CORPUS,
                 authorized_kb_ids=frozenset({kb_id}),
-                opensearch_gateway=os_gw,
+                vector_store=vector_store,
+                model_gateway=eval_embed,
                 settings=settings,
             )
             report2 = await run_retrieval_evaluation(
@@ -1092,7 +1095,8 @@ async def _run_pr09_ac07() -> None:
                 queries=FROZEN_EVAL_QUERIES,
                 corpus=FROZEN_EVAL_CORPUS,
                 authorized_kb_ids=frozenset({kb_id}),
-                opensearch_gateway=os_gw,
+                vector_store=vector_store,
+                model_gateway=eval_embed,
                 settings=settings,
             )
 
@@ -1107,9 +1111,9 @@ async def _run_pr09_ac07() -> None:
             assert cfg_report["p95_latency_ms"] >= 0.0
             assert cfg_report["p99_latency_ms"] >= cfg_report["p95_latency_ms"]
             assert len(cfg_report["per_query_diagnostics"]) == len(FROZEN_EVAL_QUERIES)
-            assert all(q["retrieval_backend"] == "opensearch" for q in cfg_report["per_query_diagnostics"])
+            assert all(q["retrieval_backend"] == "qdrant" for q in cfg_report["per_query_diagnostics"])
 
 
 def test_pr09_ac07_reproducible_retrieval_evaluation_harness() -> None:
-    """PR09-AC07: 在真实 PG + RustFS + OpenSearch 上回放冻结中英文标注语料，输出 Recall@20/nDCG@10/出处/精确条款首位/P95/P99。"""
+    """PR09-AC07: 在真实 PG + RustFS + Qdrant 上回放冻结中英文标注语料，输出 Recall@20/nDCG@10/出处/精确条款首位/P95/P99。"""
     asyncio.run(_run_pr09_ac07())

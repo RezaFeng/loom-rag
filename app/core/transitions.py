@@ -96,7 +96,7 @@ class IndexVerificationProof:
     expected_vector_dim: int | None = None
     targets_verified: bool = True
     refresh_visible: bool = True
-    verified_targets: tuple[str, ...] = ("opensearch",)
+    verified_targets: tuple[str, ...] = ()
     manifest_digest: str | None = None
 
 

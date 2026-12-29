@@ -25,10 +25,14 @@ from app.core.enums import (
     DocumentLifecycleStatus,
     OntologyReviewStatus,
 )
-from app.integrations.opensearch import OpenSearchGateway
 from app.integrations.storage import RustFSClient
+from app.integrations.vector_store import (
+    DEFAULT_DENSE_VECTOR_DIM,
+    HybridVectorStore,
+    VectorCollectionTarget,
+)
 from app.models.base import shanghai_datetime, shanghai_now
-from app.models.document import KbActivePointer, KbDocument
+from app.models.document import KbActivePointer, KbChunkEvidence, KbDocument
 from app.models.lineage import KbDocReference
 from app.models.ontology import KbConcept, KbEntity, KbOntologyRule
 from app.ontology.applicability import ClauseApplicabilityRule, evaluate_clauses_with_isolation
@@ -42,7 +46,11 @@ from app.ontology.hierarchy import (
 )
 from app.ontology.validator import validate_assertion_payload
 from app.pipelines.contracts import ChunkRecord, QueryPlan, RecallHit
-from app.retrieval.opensearch_recall import search_opensearch_bm25
+from app.retrieval.hybrid_recall import (
+    hydrate_chunk_from_mapping,
+    materialize_channel_hits,
+    run_hybrid_vector_batch_search,
+)
 from app.services.publication.chunk_loader import load_build_chunks, load_builds_chunks_map
 from app.services.vocabulary.rules import (
     close_open_approved_rules,
@@ -1758,11 +1766,12 @@ async def recall_chunks_by_concepts(
     query_plan: QueryPlan,
     expanded_concept_uids: Sequence[str],
     storage: RustFSClient,
-    opensearch_gateway: OpenSearchGateway,
+    vector_store: HybridVectorStore,
+    vector_target: VectorCollectionTarget | None = None,
     active_generation: int = 1,
     limit: int = 30,
 ) -> list[RecallHit]:
-    """按扩展概念闭包查询已批准断言（RustFS DocPack）与 OpenSearch 词面概念召回命中。"""
+    """按扩展概念闭包查询已批准断言与 Qdrant 稀疏向量 + PG kb_chunk_evidences 词面概念召回命中。"""
     concept_uids = [str(uid).strip() for uid in expanded_concept_uids if str(uid).strip()]
     if not concept_uids:
         _, seeds = await load_concept_nodes_and_seeds(session, tenant_id, kb_id, query_plan.raw_query)
@@ -1908,7 +1917,7 @@ async def recall_chunks_by_concepts(
                 if len(hits) >= max(1, limit):
                     return hits
 
-    # 若未通过显式断言命中足够切块，则按概念名称/实体别称经 OpenSearch 倒排索引补充词面概念召回。
+    # 若未通过显式断言命中足够切块，则按概念名称/实体别称经 Qdrant 稀疏向量与 PG 证据表补充词面概念召回。
     if len(hits) < max(1, limit):
         concepts = list(
             (
@@ -1953,26 +1962,84 @@ async def recall_chunks_by_concepts(
                 raw_query=" ".join(sorted_terms),
                 expanded_terms=sorted_terms,
             )
-            os_hits = await search_opensearch_bm25(
-                opensearch_gateway,
+            resolved_target = vector_target or VectorCollectionTarget(
                 tenant_id=tenant_id,
                 kb_id=kb_id,
-                query_plan=concept_plan,
-                limit=max(1, limit),
-                generation=active_generation,
+                generation=int(active_generation),
+                dimensions=DEFAULT_DENSE_VECTOR_DIM,
+                model="embedding-default",
+                allow_lexical_fallback=True,
             )
-            for os_hit in os_hits:
-                if os_hit.chunk.chunk_uid in seen_chunk_uids:
+            sparse_batch = await run_hybrid_vector_batch_search(
+                vector_store,
+                target=resolved_target,
+                query_plan=concept_plan,
+                dense_vector=None,
+                include_sparse=True,
+                limit=max(1, limit),
+            )
+            point_ids = [pid for pid, _ in sparse_batch.sparse_hits]
+            hydrated: dict[str, ChunkRecord] = {}
+            if point_ids:
+                ev_rows = list(
+                    (
+                        await session.execute(
+                            select(KbChunkEvidence).where(
+                                KbChunkEvidence.tenant_id == tenant_id,
+                                KbChunkEvidence.kb_id == kb_id,
+                                or_(
+                                    KbChunkEvidence.point_id.in_(point_ids),
+                                    KbChunkEvidence.chunk_uid.in_(point_ids),
+                                ),
+                            ),
+                        )
+                    )
+                    .scalars()
+                    .all(),
+                )
+                for ev_row in ev_rows:
+                    chunk_obj = hydrate_chunk_from_mapping(
+                        {
+                            "tenant_id": ev_row.tenant_id,
+                            "kb_id": ev_row.kb_id,
+                            "doc_uid": ev_row.doc_uid,
+                            "doc_version": ev_row.doc_version,
+                            "build_uid": ev_row.build_uid,
+                            "chunk_uid": ev_row.chunk_uid,
+                            "chunk_index": ev_row.chunk_index,
+                            "node_id": ev_row.node_id,
+                            "parent_node_id": ev_row.parent_node_id,
+                            "doc_title": ev_row.doc_title,
+                            "heading_path": ev_row.heading_path,
+                            "chunk_text": ev_row.chunk_text,
+                            "raw_text": ev_row.raw_text,
+                            "page_start": ev_row.page_start,
+                            "std_code": ev_row.std_code,
+                            "doc_year": ev_row.doc_year,
+                            "tag_facets_json": list(ev_row.tag_facets_json or []),
+                            "prov_boxes_json": list(ev_row.prov_boxes_json or []),
+                            "token_count": ev_row.token_count,
+                        },
+                        fallback_tenant_id=ev_row.tenant_id,
+                        fallback_kb_id=ev_row.kb_id,
+                        fallback_chunk_uid=ev_row.chunk_uid,
+                    )
+                    if chunk_obj is not None:
+                        hydrated[str(ev_row.point_id)] = chunk_obj
+                        hydrated[str(ev_row.chunk_uid)] = chunk_obj
+            sparse_hits = materialize_channel_hits(sparse_batch.sparse_hits, hydrated, channel="bm25", limit=max(1, limit))
+            for sparse_hit in sparse_hits:
+                if sparse_hit.chunk.chunk_uid in seen_chunk_uids:
                     continue
-                lowered_text = os_hit.chunk.chunk_text.lower()
+                lowered_text = sparse_hit.chunk.chunk_text.lower()
                 matched_count = sum(1 for term in terms if term in lowered_text)
                 if matched_count <= 0:
                     continue
-                seen_chunk_uids.add(os_hit.chunk.chunk_uid)
+                seen_chunk_uids.add(sparse_hit.chunk.chunk_uid)
                 score = round(min(0.85, 0.45 + matched_count * 0.12), 6)
                 hits.append(
                     RecallHit(
-                        chunk=os_hit.chunk,
+                        chunk=sparse_hit.chunk,
                         score=score,
                         channel="concept_recall",
                         rank=len(hits) + 1,

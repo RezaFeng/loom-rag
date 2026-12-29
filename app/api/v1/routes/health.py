@@ -24,7 +24,7 @@ async def _evaluate_from_request(request: Request) -> HealthStatusOut:
         settings=settings,
         sync_executor=getattr(request.app.state, "sync_executor", None),
         redis_client=getattr(request.app.state, "redis_client", None),
-        opensearch_gateway=getattr(request.app.state, "opensearch_gateway", None),
+        vector_store=getattr(request.app.state, "vector_store", None),
         rustfs_client=getattr(request.app.state, "rustfs_client", None),
         model_gateway=getattr(request.app.state, "model_gateway", None),
     )

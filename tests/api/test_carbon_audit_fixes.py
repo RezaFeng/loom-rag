@@ -8,8 +8,6 @@ import asyncio
 import base64
 import io
 import json
-import math
-import re
 import zipfile
 from copy import deepcopy
 from pathlib import Path
@@ -23,18 +21,18 @@ import app.db.session as db_session
 from app.core.config import BaseConfig
 from app.core.enums import AuthMode, BBoxPrecision, QoSPriority
 from app.integrations.model_gateway import ModelGatewayClient
-from app.integrations.opensearch import DENSE_VECTOR_FIELD, OpenSearchGateway, build_chunk_index_mapping
 from app.integrations.qos import QoSGovernor
+from app.integrations.vector_store import ALLOWED_PAYLOAD_SCALAR_KEYS, VectorCollectionTarget
 from app.pipelines.compiler import compile_pipeline
 from app.pipelines.contracts import ChunkRecord, RecallHit
 from app.pipelines.templates import (
     DEFAULT_HYBRID_RETRIEVE_PIPELINE,
-    DEFAULT_OPENSEARCH_RETRIEVE_PIPELINE,
     DEFAULT_RELEASE_DEFINITION,
 )
 from app.retrieval.citations import validate_and_pack_evidence
 from app.services.publication.delivery import claim_pending_outbox_batch, dispatch_single_outbox_event
-from tests.ingest_support import MemoryIndices, OpenSearchTestClient, create_ingest_app
+from tests.fakes import InMemoryHybridVectorStore
+from tests.ingest_support import create_ingest_app
 
 _PIPELINES_DIR = Path(__file__).resolve().parents[2] / "pipelines"
 
@@ -56,228 +54,6 @@ def _headers(
     if allow_historical:
         hdrs["X-Allow-Historical"] = "true"
     return hdrs
-
-
-class _FullFeatureFakeOpenSearchClient(OpenSearchTestClient):
-    """支持 indices 管理、dense_vec 余弦 kNN、词法/过滤子句与故障注入的内存 OpenSearch 客户端。"""
-
-    def __init__(self) -> None:
-        self.indices = MemoryIndices()
-        self.docs_by_index: dict[str, dict[str, dict[str, Any]]] = {}
-        self.recorded_queries: list[tuple[str, dict[str, Any]]] = []
-        self.fail_bulk_with_503: bool = False
-
-    async def close(self) -> None:
-        """模拟关闭连接。"""
-        return None
-
-    async def bulk(self, *, body: list[dict[str, Any]] | str, refresh: bool | str = False) -> dict[str, Any]:
-        """执行批量写入/删除或按注入开关模拟 503 临时故障。"""
-        del refresh
-        items: list[dict[str, Any]] = []
-        if not isinstance(body, list):
-            return {"errors": False, "items": items}
-
-        idx = 0
-        has_errors = False
-        while idx < len(body):
-            action_obj = body[idx]
-            idx += 1
-            if not isinstance(action_obj, dict) or not action_obj:
-                continue
-            action_name, meta = next(iter(action_obj.items()))
-            index_name = str(meta.get("_index") or "")
-            doc_id = str(meta.get("_id") or "")
-            bucket = self.docs_by_index.setdefault(index_name, {})
-
-            if action_name == "index":
-                source_doc = body[idx] if idx < len(body) else {}
-                idx += 1
-                if self.fail_bulk_with_503:
-                    has_errors = True
-                    items.append(
-                        {
-                            "index": {
-                                "_index": index_name,
-                                "_id": doc_id,
-                                "status": 503,
-                                "error": {
-                                    "type": "unavailable_shards_exception",
-                                    "reason": "simulated 503 outage",
-                                },
-                            },
-                        },
-                    )
-                    continue
-                bucket[doc_id] = deepcopy(source_doc)
-                items.append({"index": {"_index": index_name, "_id": doc_id, "status": 201}})
-            elif action_name == "delete":
-                existed = bucket.pop(doc_id, None) is not None
-                items.append({"delete": {"_index": index_name, "_id": doc_id, "status": 200 if existed else 404}})
-
-        return {"errors": has_errors, "items": items}
-
-    @staticmethod
-    def _tokenize(text: str) -> set[str]:
-        """切分中英文检索词元。"""
-        tokens: set[str] = set()
-        for match in re.finditer(r"[A-Za-z0-9_./-]+", text.lower()):
-            tokens.add(match.group(0))
-        for match in re.finditer(r"[\u4e00-\u9fff]+", text):
-            run = match.group(0)
-            tokens.update(run)
-            if len(run) >= 2:
-                tokens.update(run[i : i + 2] for i in range(len(run) - 1))
-        return tokens
-
-    @staticmethod
-    def _field_values(doc: dict[str, Any], field_name: str) -> list[str]:
-        """提取文档字段字符串列表。"""
-        base_field = field_name.split("^", 1)[0]
-        raw = doc.get(base_field)
-        if raw is None:
-            return []
-        if isinstance(raw, list):
-            return [str(v) for v in raw]
-        return [str(raw)]
-
-    @staticmethod
-    def _cosine(vec_a: list[float], vec_b: list[float]) -> float:
-        """计算两个浮点稠密向量的余弦相似度。"""
-        if not vec_a or not vec_b or len(vec_a) != len(vec_b):
-            return 0.0
-        dot = sum(a * b for a, b in zip(vec_a, vec_b, strict=True))
-        norm_a = math.sqrt(sum(a * a for a in vec_a))
-        norm_b = math.sqrt(sum(b * b for b in vec_b))
-        if norm_a <= 0.0 or norm_b <= 0.0:
-            return 0.0
-        return max(0.0, dot / (norm_a * norm_b))
-
-    def _score_clause(self, doc: dict[str, Any], clause: dict[str, Any]) -> float:
-        """评估 OpenSearch 3.x DSL 子句得分（含 dense_vec knn）。"""
-        if "knn" in clause:
-            field_name, knn_spec = next(iter(clause["knn"].items()))
-            flt = knn_spec.get("filter")
-            if isinstance(flt, dict) and self._score_clause(doc, flt) <= 0.0:
-                return 0.0
-            q_vec = knn_spec.get("vector")
-            d_vec = doc.get(field_name)
-            boost = float(knn_spec.get("boost", 1.0))
-            if isinstance(q_vec, list) and isinstance(d_vec, list) and len(q_vec) == len(d_vec):
-                sim = self._cosine([float(x) for x in q_vec], [float(x) for x in d_vec])
-                return sim * boost if sim > 0.12 else 0.0
-            return 0.0
-
-        if "term" in clause:
-            field_name, expected = next(iter(clause["term"].items()))
-            if isinstance(expected, dict):
-                expected_val = str(expected.get("value"))
-                boost = float(expected.get("boost", 1.0))
-            else:
-                expected_val = str(expected)
-                boost = 1.0
-            return boost if any(v == expected_val for v in self._field_values(doc, field_name)) else 0.0
-
-        if "terms" in clause:
-            field_name, expected_list = next(iter(clause["terms"].items()))
-            expected_set = {str(item) for item in expected_list} if isinstance(expected_list, list) else {str(expected_list)}
-            return 1.0 if any(v in expected_set for v in self._field_values(doc, field_name)) else 0.0
-
-        if "wildcard" in clause:
-            field_name, pattern = next(iter(clause["wildcard"].items()))
-            regex = "^" + re.escape(str(pattern)).replace(r"\*", ".*") + "$"
-            return 1.0 if any(re.match(regex, v) for v in self._field_values(doc, field_name)) else 0.0
-
-        if "match_phrase" in clause:
-            field_name, phrase = next(iter(clause["match_phrase"].items()))
-            if isinstance(phrase, dict):
-                phrase_str = str(phrase.get("query") or "").lower()
-                boost = float(phrase.get("boost", 1.5))
-            else:
-                phrase_str = str(phrase).lower()
-                boost = 1.5
-            return boost if phrase_str and any(phrase_str in v.lower() for v in self._field_values(doc, field_name)) else 0.0
-
-        if "multi_match" in clause:
-            mm = clause["multi_match"]
-            query_str = str(mm.get("query") or "")
-            fields = list(mm.get("fields") or ["chunk_text"])
-            boost = float(mm.get("boost", 1.0))
-            q_tokens = self._tokenize(query_str)
-            if not q_tokens:
-                return 0.0
-            best = 0.0
-            for f_spec in fields:
-                f_parts = f_spec.split("^", 1)
-                f_boost = float(f_parts[1]) if len(f_parts) == 2 else 1.0
-                text_val = " ".join(self._field_values(doc, f_parts[0]))
-                if not text_val:
-                    continue
-                overlap = len(q_tokens & self._tokenize(text_val))
-                if overlap > 0:
-                    best = max(best, (overlap / len(q_tokens)) * f_boost * boost)
-            return best
-
-        if "bool" in clause:
-            sub = clause["bool"]
-            boost = float(sub.get("boost", 1.0))
-            for flt in sub.get("filter", []):
-                if self._score_clause(doc, flt) <= 0.0:
-                    return 0.0
-            for mn in sub.get("must_not", []):
-                if self._score_clause(doc, mn) > 0.0:
-                    return 0.0
-            total = 0.0
-            for must_c in sub.get("must", []):
-                sc = self._score_clause(doc, must_c)
-                if sc <= 0.0:
-                    return 0.0
-                total += sc
-            should_list = sub.get("should", [])
-            if should_list:
-                matched_should = 0
-                should_score = 0.0
-                for sh_c in should_list:
-                    sc = self._score_clause(doc, sh_c)
-                    if sc > 0.0:
-                        matched_should += 1
-                        should_score += sc
-                min_match = int(sub.get("minimum_should_match", 1 if not sub.get("must") else 0))
-                if matched_should < min_match:
-                    return 0.0
-                total += should_score
-            return (total if total > 0.0 else 1.0) * boost
-
-        return 0.0
-
-    async def search(self, *, index: str, body: dict[str, Any]) -> dict[str, Any]:
-        """执行 OpenSearch 查询并返回命中结果。"""
-        self.recorded_queries.append((index, deepcopy(body)))
-        size = int(body.get("size", 10))
-        query = body.get("query", {})
-        bucket = self.docs_by_index.get(index, {})
-
-        scored_hits: list[tuple[float, str, dict[str, Any]]] = []
-        for doc_id, source in bucket.items():
-            score = self._score_clause(source, query)
-            if score > 0.0:
-                scored_hits.append((round(score, 6), doc_id, source))
-
-        scored_hits.sort(key=lambda item: (-item[0], item[1]))
-        return {
-            "hits": {
-                "total": {"value": len(scored_hits)},
-                "hits": [
-                    {
-                        "_index": index,
-                        "_id": doc_id,
-                        "_score": score,
-                        "_source": deepcopy(source),
-                    }
-                    for score, doc_id, source in scored_hits[:size]
-                ],
-            },
-        }
 
 
 # ---------------------------------------------------------------------------
@@ -407,10 +183,7 @@ def test_p1_1_amends_safety_net_order_dst_clause_and_host_protection(isolated_db
     hdrs = _headers(tenant_id, kb_id, authorized_kb_ids=kb_id)
 
     # 1. 验证 YAML 与 Python 模板编译摘要一致且 amended 位于 expanded/multihop 之后
-    for filename, py_tpl in (
-        ("enterprise-hybrid.yaml", DEFAULT_HYBRID_RETRIEVE_PIPELINE),
-        ("opensearch-hybrid.yaml", DEFAULT_OPENSEARCH_RETRIEVE_PIPELINE),
-    ):
+    for filename, py_tpl in (("enterprise-hybrid.yaml", DEFAULT_HYBRID_RETRIEVE_PIPELINE),):
         yaml_text = (_PIPELINES_DIR / filename).read_text(encoding="utf-8")
         c_yaml = compile_pipeline(yaml_text)
         c_py = compile_pipeline(py_tpl)
@@ -459,7 +232,7 @@ def test_p1_1_amends_safety_net_order_dst_clause_and_host_protection(isolated_db
         assert entry_doc.status_code == 200
 
         # 验证 CITES 扩展后的目标文档依然会被后置的 policy.amends_co_recall 联带置顶其修订单
-        for profile in ("default", "opensearch"):
+        for profile in ("default",):
             chain_resp = client.post(
                 "/v1/retrieve",
                 headers=hdrs,
@@ -585,24 +358,21 @@ def test_p1_1_amends_safety_net_order_dst_clause_and_host_protection(isolated_db
 
 
 # ---------------------------------------------------------------------------
-# P1-2: Deferred blue-green promotion until OpenSearch Outbox ACK
+# P1-2: Deferred blue-green promotion until vector store verification & publish
 # ---------------------------------------------------------------------------
 
 
 def test_p1_2_blue_green_promotion_waits_for_outbox_ack_and_cleans_old_build(isolated_db: Path) -> None:
-    """[P1-2] 验证 OpenSearch 写入 503 时不提前切 active_version，恢复并 ACK 后原子提升并清理旧构建。"""
+    """[P1-2] 验证 Qdrant 写入故障时不提前切 active_version，恢复后完整发布并清理旧构建。"""
     del isolated_db
     tenant_id = "tenant-p1-2"
     kb_id = "kb-p1-2"
     hdrs = _headers(tenant_id, kb_id, authorized_kb_ids=kb_id)
 
-    app = create_ingest_app(BaseConfig(ENV="test", KB_OFFLINE_STRICT=True))
-    fake_os = _FullFeatureFakeOpenSearchClient()
+    fake_vs = InMemoryHybridVectorStore()
+    app = create_ingest_app(BaseConfig(ENV="test", KB_OFFLINE_STRICT=True), vector_store=fake_vs)
 
     with TestClient(app) as client:
-        os_gw = OpenSearchGateway(client=fake_os)
-        app.state.opensearch_gateway = os_gw
-
         v1 = client.post(
             "/v1/documents?wait_timeout_ms=10000",
             headers=hdrs,
@@ -620,8 +390,8 @@ def test_p1_2_blue_green_promotion_waits_for_outbox_ack_and_cleans_old_build(iso
         v1_detail = client.get(f"/v1/documents/{doc_uid}", headers=hdrs).json()["data"]
         assert v1_detail["active_build_uid"] == v1_build
 
-        # 注入 OpenSearch 503 临时故障后提交 v2
-        fake_os.fail_bulk_with_503 = True
+        # 注入 Qdrant 写入临时故障后提交 v2
+        fake_vs.fail_upsert_times = 10
         v2 = client.post(
             "/v1/documents?wait_timeout_ms=100",
             headers=hdrs,
@@ -645,12 +415,17 @@ def test_p1_2_blue_green_promotion_waits_for_outbox_ack_and_cleans_old_build(iso
         during_v1 = client.post("/v1/retrieve", headers=hdrs, json={"query": "BG_V1_ACTIVE_MARKER"})
         assert during_v1.status_code == 200
         assert len(during_v1.json()["data"]["evidences"]) == 1
-        during_v2 = client.post("/v1/retrieve", headers=hdrs, json={"query": "BG_V2_PENDING_MARKER"})
-        assert during_v2.status_code == 200
-        assert during_v2.json()["data"]["evidences"] == []
+        assert "BG_V1_ACTIVE_MARKER" in during_v1.json()["data"]["evidences"][0]["content"]
+        during_v2_fast = client.post("/v1/retrieve", headers=hdrs, json={"query": "BG_V2_PENDING_MARKER", "profile": "fast"})
+        assert during_v2_fast.status_code == 200
+        assert during_v2_fast.json()["data"]["evidences"] == []
+        during_v2_hybrid = client.post("/v1/retrieve", headers=hdrs, json={"query": "BG_V2_PENDING_MARKER", "profile": "default"})
+        assert during_v2_hybrid.status_code == 200
+        assert all("BG_V2_PENDING_MARKER" not in ev["content"] for ev in during_v2_hybrid.json()["data"]["evidences"])
+        assert all(cit["build_uid"] == v1_build for cit in during_v2_hybrid.json()["data"]["_meta"]["citations"])
 
-        # PR07-AC08: OpenSearch 恢复后仅通过 Outbox ACK 补派发不得提升 active_version（仍保持 v1）
-        fake_os.fail_bulk_with_503 = False
+        # PR07-AC08: Qdrant 恢复后仅通过 Outbox ACK 补派发不得提升 active_version（仍保持 v1）
+        fake_vs.fail_upsert_times = 0
 
         async def _clear_locks_and_drain() -> None:
             from sqlalchemy import update
@@ -669,7 +444,7 @@ def test_p1_2_blue_green_promotion_waits_for_outbox_ack_and_cleans_old_build(iso
                         await dispatch_single_outbox_event(
                             session,
                             ev,
-                            opensearch_gateway=os_gw,
+                            vector_store=fake_vs,
                             storage_client=app.state.rustfs_client,
                             model_gateway=app.state.model_gateway,
                             backoff_seconds=0,
@@ -683,7 +458,7 @@ def test_p1_2_blue_green_promotion_waits_for_outbox_ack_and_cleans_old_build(iso
         assert detail_after_ack.json()["data"]["active_version"] == 1
         assert detail_after_ack.json()["data"]["active_build_uid"] == v1_build
 
-        # OpenSearch 恢复后完整提交新版 -> 正式切换生效版本并触发旧构建清理
+        # Qdrant 恢复后完整提交新版 -> 正式切换生效版本并触发旧构建清理
         v3 = client.post(
             "/v1/documents?wait_timeout_ms=10000",
             headers=hdrs,
@@ -719,7 +494,7 @@ def test_p1_11_default_release_yaml_validate_publish_ingest_and_retrieve(isolate
     assert release_yaml_dict["ingest_routes"]["application/pdf"] == "pdf-multimodal@1"
     assert release_yaml_dict["retrieve_profiles"]["default"] == "enterprise-hybrid@1"
     assert release_yaml_dict["retrieve_profiles"]["fast"] == "lexical-fast@1"
-    assert release_yaml_dict["retrieve_profiles"]["opensearch"] == "opensearch-hybrid@1"
+    assert release_yaml_dict["index_contract"]["vector_provider"] == "qdrant"
 
     app = create_ingest_app(BaseConfig(ENV="test", KB_OFFLINE_STRICT=True))
     with TestClient(app) as client:
@@ -753,7 +528,7 @@ def test_p1_11_default_release_yaml_validate_publish_ingest_and_retrieve(isolate
         assert ing_resp.status_code == 200, ing_resp.text
         doc_uid = ing_resp.json()["data"]["doc_uid"]
 
-        for profile in ("default", "fast", "opensearch"):
+        for profile in ("default", "fast"):
             ret_resp = client.post(
                 "/v1/retrieve",
                 headers=hdrs,
@@ -772,19 +547,17 @@ def test_p1_11_default_release_yaml_validate_publish_ingest_and_retrieve(isolate
 # ---------------------------------------------------------------------------
 
 
-def test_p1_12_tag_filters_and_semantics_parity_opensearch_and_local(isolated_db: Path) -> None:
-    """[P1-12] 验证本地索引、OpenSearch 与 PG 门控在 tag_filters 上的 AND 与前缀/后缀精确对等。"""
+def test_p1_12_tag_filters_and_semantics_parity_qdrant(isolated_db: Path) -> None:
+    """[P1-12] 验证 Qdrant 标量过滤与 PG 门控在 tag_filters 上的 AND 与前缀/后缀精确对等。"""
     del isolated_db
     tenant_id = "tenant-p1-12"
     kb_id = "kb-p1-12"
     hdrs = _headers(tenant_id, kb_id, authorized_kb_ids=kb_id)
 
-    app = create_ingest_app(BaseConfig(ENV="test", KB_OFFLINE_STRICT=True))
-    fake_os = _FullFeatureFakeOpenSearchClient()
+    fake_vs = InMemoryHybridVectorStore()
+    app = create_ingest_app(BaseConfig(ENV="test", KB_OFFLINE_STRICT=True), vector_store=fake_vs)
 
     with TestClient(app) as client:
-        app.state.opensearch_gateway = OpenSearchGateway(client=fake_os)
-
         doc_a = client.post(
             "/v1/documents?wait_timeout_ms=10000",
             headers=hdrs,
@@ -835,33 +608,31 @@ def test_p1_12_tag_filters_and_semantics_parity_opensearch_and_local(isolated_db
 
 
 # ---------------------------------------------------------------------------
-# P1-13: OpenSearch dense_vec mapping, Outbox indexing & P0_ONLINE query embedding
+# P1-13: Qdrant dense+sparse collection contract & P0_ONLINE query embedding
 # ---------------------------------------------------------------------------
 
 
-def test_p1_13_opensearch_dense_vec_mapping_outbox_and_online_embedding(isolated_db: Path) -> None:
-    """[P1-13] 验证 dense_vec 3.10.1 映射契约、真实 Embedding 写入、P0_ONLINE 向量召回与超时降级。"""
+def test_p1_13_qdrant_dense_sparse_indexing_and_online_embedding(isolated_db: Path) -> None:
+    """[P1-13] 验证 Qdrant 多租户 HNSW/IDF 契约、零正文载荷、真实 Embedding 写入、P0_ONLINE 向量召回与超时降级。"""
     del isolated_db
     tenant_id = "tenant-p1-13"
     kb_id = "kb-p1-13"
     hdrs = _headers(tenant_id, kb_id, authorized_kb_ids=kb_id)
 
-    app = create_ingest_app(BaseConfig(ENV="test", KB_OFFLINE_STRICT=True, MODEL_EMBEDDING_DIMENSIONS=8))
-    fake_os = _FullFeatureFakeOpenSearchClient()
-    index_name = f"kb_chunks_{tenant_id}_{kb_id}"
+    fake_vs = InMemoryHybridVectorStore()
+    app = create_ingest_app(BaseConfig(ENV="test", KB_OFFLINE_STRICT=True, MODEL_EMBEDDING_DIMENSIONS=1024), vector_store=fake_vs)
+    expected_vec = [1.0] + [0.0] * 1023
+    expected_collection = VectorCollectionTarget(
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        generation=1,
+        dimensions=1024,
+        model="embedding-default",
+        allow_lexical_fallback=True,
+    ).collection
 
     with TestClient(app) as client:
-        app.state.opensearch_gateway = OpenSearchGateway(client=fake_os)
-
-        # 显式验证 OpenSearch 3.10.1 映射输出 zstd_no_dict + derived_source + cosinesimil
-        v3_mapping = build_chunk_index_mapping(dimension=8)
-        assert v3_mapping["settings"]["index"]["codec"] == "zstd_no_dict"
-        assert v3_mapping["settings"]["index"]["knn.derived_source.enabled"] is True
-        assert v3_mapping["mappings"]["properties"][DENSE_VECTOR_FIELD]["space_type"] == "cosinesimil"
-        assert v3_mapping["mappings"]["properties"][DENSE_VECTOR_FIELD]["mode"] == "on_disk"
-        assert v3_mapping["mappings"]["properties"][DENSE_VECTOR_FIELD]["compression_level"] == "32x"
-
-        # 配置 ModelGatewayClient + QoSGovernor：入库通过 /v1/embeddings 写入 dense_vec，检索以 P0_ONLINE 查询 dense_vec kNN
+        # 配置 ModelGatewayClient + QoSGovernor：入库通过 /v1/embeddings 写入稠密向量，检索以 P0_ONLINE 触发稠密召回
         recorded_embed_calls: list[dict[str, Any]] = []
         recorded_priorities: list[QoSPriority | str] = []
         fail_embed_timeout = False
@@ -874,7 +645,7 @@ def test_p1_13_opensearch_dense_vec_mapping_outbox_and_online_embedding(isolated
                     payload = json.loads(request.content.decode("utf-8"))
                     recorded_embed_calls.append(payload)
                     inputs = payload.get("input", [])
-                    data = [{"index": i, "embedding": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]} for i in range(len(inputs))]
+                    data = [{"index": i, "embedding": list(expected_vec)} for i in range(len(inputs))]
                     return httpx.Response(200, json={"data": data})
                 if request.url.path == "/v1/rerank":
                     payload = json.loads(request.content.decode("utf-8"))
@@ -913,22 +684,24 @@ def test_p1_13_opensearch_dense_vec_mapping_outbox_and_online_embedding(isolated
             },
         )
         assert vec_doc.status_code == 200
-        assert index_name in fake_os.indices.created_indices
-        created_body = fake_os.indices.created_indices[index_name]
-        assert created_body["settings"]["index"]["knn"] is True
-        assert created_body == v3_mapping
-        assert created_body["mappings"]["properties"][DENSE_VECTOR_FIELD]["type"] == "knn_vector"
+        col_cfg = fake_vs.get_collection_config(expected_collection)
+        assert col_cfg is not None
+        assert col_cfg["distance"] == "Cosine"
+        assert col_cfg["dimensions"] == 1024
+        assert col_cfg["hnsw_m"] == 0
+        assert col_cfg["hnsw_payload_m"] == 16
+        assert col_cfg["on_disk"] is True
+        assert col_cfg["sparse_modifier"] == "idf"
 
         vec_doc_uid = vec_doc.json()["data"]["doc_uid"]
-        assert any(
-            doc.get("doc_uid") == vec_doc_uid and doc.get(DENSE_VECTOR_FIELD) == [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-            for doc in fake_os.docs_by_index[index_name].values()
-        )
+        col_points = fake_vs.list_collection_points(expected_collection)
+        assert any(pt["payload"].get("doc_uid") == vec_doc_uid and pt["dense_vector"] == expected_vec for pt in col_points)
+        assert all(set(pt["payload"].keys()) <= ALLOWED_PAYLOAD_SCALAR_KEYS for pt in col_points)
         assert recorded_priorities == [QoSPriority.P1_FASTTRACK]
 
-        # 词面与 ALPHA_VECTOR_EXCLUSIVE_BODY_99 零重叠，仅能通过 dense_vec kNN 召回
+        # 词面与 ALPHA_VECTOR_EXCLUSIVE_BODY_99 零重叠，仅能通过稠密向量召回
         recorded_priorities.clear()
-        fake_os.recorded_queries.clear()
+        fake_vs.search_history.clear()
         knn_resp = client.post(
             "/v1/retrieve",
             headers=hdrs,
@@ -938,12 +711,9 @@ def test_p1_13_opensearch_dense_vec_mapping_outbox_and_online_embedding(isolated
         knn_data = knn_resp.json()["data"]
         assert QoSPriority.P0_ONLINE in recorded_priorities
         assert any(ev["doc_uid"] == vec_doc_uid for ev in knn_data["evidences"])
-        # 验证发送给 OpenSearch 的 DSL 使用了 dense_vec 字段而非旧 embedding 字段
-        knn_queries = [q for _, q in fake_os.recorded_queries if "dense_vec" in json.dumps(q)]
-        assert len(knn_queries) >= 1
-        assert all('"embedding"' not in json.dumps(q) for _, q in fake_os.recorded_queries)
+        assert any(entry["has_dense"] is True for entry in fake_vs.search_history)
 
-        # 3. 向量服务超时时：平滑降级为词法召回，HTTP 200 且记录 query_embedding_fallback 降级原因
+        # 3. 向量服务超时时：平滑降级为稀疏词法召回，HTTP 200 且记录 query_embedding_fallback 降级原因
         fail_embed_timeout = True
         degraded_resp = client.post(
             "/v1/retrieve",

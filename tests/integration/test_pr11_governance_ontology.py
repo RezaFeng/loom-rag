@@ -2,7 +2,7 @@
 # @Time    : 2026-12-27 02:50:00
 # @Author  : yangyuexiong
 # @File    : test_pr11_governance_ontology.py
-"""PR11 真实 PG + RustFS + OpenSearch 知识治理、轻量可执行本体与血缘集成验收（PR11-AC01..AC08）。"""
+"""PR11 真实 PG + RustFS + Qdrant 知识治理、轻量可执行本体与血缘集成验收（PR11-AC01..AC08）。"""
 
 from __future__ import annotations
 
@@ -26,8 +26,9 @@ from sqlalchemy.pool import NullPool
 from app.api.deps import get_db_session
 from app.core.config import BaseConfig
 from app.core.enums import AuthMode, DocumentLifecycleStatus, OntologyReviewStatus
-from app.integrations.opensearch import OpenSearchGateway, build_chunk_index_name
+from app.integrations.qdrant import QdrantHybridVectorStore
 from app.integrations.storage import RustFSClient
+from app.integrations.vector_store import HybridVectorStore, VectorCollectionTarget
 from app.main import create_app
 from app.models.document import KbDocument
 from app.models.ontology import KbOntologyRule
@@ -40,10 +41,11 @@ from app.services.ingestion.worker_runner import run_ingest_worker_job
 from app.services.releases.evolution import validate_and_preview_release
 from app.services.vocabulary.governance import bootstrap_document_ontology_advisory
 from app.services.vocabulary.lexicon import upsert_kb_synonym
+from tests.fakes import DeterministicEmbeddingGateway
 
 pytestmark = pytest.mark.skipif(
     os.getenv("KB_RUN_REAL_INTEGRATION") != "1",
-    reason="仅在显式开启 KB_RUN_REAL_INTEGRATION=1 的真实 PG + RustFS + OpenSearch 集成环境运行",
+    reason="仅在显式开启 KB_RUN_REAL_INTEGRATION=1 的真实 PG + RustFS + Qdrant 集成环境运行",
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -57,7 +59,7 @@ RUSTFS_ENDPOINT = os.getenv("RUSTFS_ENDPOINT_URL") or "http://127.0.0.1:29000"
 RUSTFS_ACCESS_KEY = os.getenv("RUSTFS_ACCESS_KEY") or "ragpro_access_key"
 RUSTFS_SECRET_KEY = os.getenv("RUSTFS_SECRET_KEY") or "ragpro_secret_key_change_me"
 RUSTFS_REGION = os.getenv("RUSTFS_REGION") or "cn-north-1"
-OPENSEARCH_HOST = os.getenv("PR11_OPENSEARCH_HOST") or "http://127.0.0.1:29200"
+QDRANT_URL = os.getenv("PR11_QDRANT_URL") or os.getenv("QDRANT_URL") or "http://127.0.0.1:26333"
 
 
 def _pg_env(db_name: str) -> dict[str, str]:
@@ -132,9 +134,8 @@ def _make_settings(db_name: str) -> BaseConfig:
         RUSTFS_ACCESS_KEY=RUSTFS_ACCESS_KEY,
         RUSTFS_SECRET_KEY=RUSTFS_SECRET_KEY,
         RUSTFS_REGION=RUSTFS_REGION,
-        OPENSEARCH_ENABLED=True,
-        OPENSEARCH_HOSTS=[OPENSEARCH_HOST],
-        OPENSEARCH_VERIFY_CERTS=False,
+        QDRANT_ENABLED=True,
+        QDRANT_URL=QDRANT_URL,
         REDIS_ENABLED=False,
         MODEL_GATEWAY_BASE_URL="",
         KB_VISION_PROVIDERS=[],
@@ -172,7 +173,8 @@ async def _submit_and_run_worker(
     mime_type: str,
     client_doc_id: str,
     storage: RustFSClient,
-    os_gw: OpenSearchGateway,
+    vector_store: HybridVectorStore,
+    model_gateway: DeterministicEmbeddingGateway,
     settings: BaseConfig,
     effective_date: str | None = None,
 ) -> dict[str, Any]:
@@ -211,7 +213,8 @@ async def _submit_and_run_worker(
         run_uid=sub["run_uid"],
         worker_id="pr11-real-worker",
         storage_client=storage,
-        opensearch_gateway=os_gw,
+        vector_store=vector_store,
+        model_gateway=model_gateway,
         settings=settings,
     )
     assert (
@@ -222,7 +225,7 @@ async def _submit_and_run_worker(
 
 
 def test_pr11_governance_executable_ontology_end_to_end_real_infra() -> None:
-    """PR11-AC01..AC08 全链路真实 PG + RustFS + OpenSearch 集成验收。"""
+    """PR11-AC01..AC08 全链路真实 PG + RustFS + Qdrant 集成验收。"""
 
     async def _run() -> None:
         await _recreate_pg_database(PG_TEST_DB)
@@ -231,14 +234,22 @@ def test_pr11_governance_executable_ontology_end_to_end_real_infra() -> None:
         engine = create_async_engine(_pg_async_url(PG_TEST_DB), poolclass=NullPool)
         session_factory = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
         storage = RustFSClient.from_settings(settings)
-        os_gw = OpenSearchGateway.from_settings(settings)
+        vector_store = QdrantHybridVectorStore.from_settings(settings)
+        model_gateway = DeterministicEmbeddingGateway()
 
         tenant_id = "tenant-pr11"
         kb_group = "kb-pr11-group"
         kb_dept = "kb-pr11-dept"
-        created_indices: list[str] = [
-            build_chunk_index_name(tenant_id, kb_group),
-            build_chunk_index_name(tenant_id, kb_dept),
+        created_collections: list[str] = [
+            VectorCollectionTarget(
+                tenant_id=tenant_id,
+                kb_id=kb,
+                generation=1,
+                dimensions=1024,
+                model="sparse_local_v1",
+                allow_lexical_fallback=True,
+            ).collection
+            for kb in (kb_group, kb_dept)
         ]
 
         try:
@@ -254,7 +265,8 @@ def test_pr11_governance_executable_ontology_end_to_end_real_infra() -> None:
 
             app.dependency_overrides[get_db_session] = _override_db
             app.state.rustfs_client = storage
-            app.state.opensearch_gateway = os_gw
+            app.state.vector_store = vector_store
+            app.state.model_gateway = model_gateway
 
             transport = httpx.ASGITransport(app=app)
             async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
@@ -272,7 +284,8 @@ def test_pr11_governance_executable_ontology_end_to_end_real_infra() -> None:
                     mime_type="text/markdown",
                     client_doc_id="doc-notice-1",
                     storage=storage,
-                    os_gw=os_gw,
+                    vector_store=vector_store,
+                    model_gateway=model_gateway,
                     settings=settings,
                 )
                 notice_boot = (
@@ -303,7 +316,8 @@ def test_pr11_governance_executable_ontology_end_to_end_real_infra() -> None:
                     mime_type="text/markdown",
                     client_doc_id="doc-sop-arch",
                     storage=storage,
-                    os_gw=os_gw,
+                    vector_store=vector_store,
+                    model_gateway=model_gateway,
                     settings=settings,
                 )
                 sop_doc_uid = sop_sub["doc_uid"]
@@ -795,7 +809,8 @@ def test_pr11_governance_executable_ontology_end_to_end_real_infra() -> None:
                     mime_type="text/markdown",
                     client_doc_id="doc-sop-arch",
                     storage=storage,
-                    os_gw=os_gw,
+                    vector_store=vector_store,
+                    model_gateway=model_gateway,
                     settings=settings,
                 )
                 async with session_factory() as db:
@@ -849,7 +864,8 @@ def test_pr11_governance_executable_ontology_end_to_end_real_infra() -> None:
                     mime_type="text/markdown",
                     client_doc_id="std-2026-001",
                     storage=storage,
-                    os_gw=os_gw,
+                    vector_store=vector_store,
+                    model_gateway=model_gateway,
                     settings=settings,
                 )
                 # 注册 SUPERSEDES 血缘（基于 kb_doc_references）
@@ -876,7 +892,8 @@ def test_pr11_governance_executable_ontology_end_to_end_real_infra() -> None:
                     mime_type="text/markdown",
                     client_doc_id="std-2020-001",
                     storage=storage,
-                    os_gw=os_gw,
+                    vector_store=vector_store,
+                    model_gateway=model_gateway,
                     settings=settings,
                 )
                 async with session_factory() as db:
@@ -888,7 +905,8 @@ def test_pr11_governance_executable_ontology_end_to_end_real_infra() -> None:
                         kb_id=kb_dept,
                         query="OLD_ABOLISHED_SENTINEL_2020",
                         top_k=5,
-                        opensearch_gateway=os_gw,
+                        vector_store=vector_store,
+                        model_gateway=model_gateway,
                         settings=settings,
                     )
                     assert all(ev.get("doc_uid") != old_std["doc_uid"] for ev in (old_search.get("evidences") or []))
@@ -906,7 +924,8 @@ def test_pr11_governance_executable_ontology_end_to_end_real_infra() -> None:
                     mime_type="text/markdown",
                     client_doc_id="std-2027-future",
                     storage=storage,
-                    os_gw=os_gw,
+                    vector_store=vector_store,
+                    model_gateway=model_gateway,
                     settings=settings,
                     effective_date=future_date,
                 )
@@ -929,7 +948,8 @@ def test_pr11_governance_executable_ontology_end_to_end_real_infra() -> None:
                     mime_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                     client_doc_id="doc-excel-ledger",
                     storage=storage,
-                    os_gw=os_gw,
+                    vector_store=vector_store,
+                    model_gateway=model_gateway,
                     settings=settings,
                 )
                 tables_resp = await client.get(
@@ -1012,7 +1032,8 @@ def test_pr11_governance_executable_ontology_end_to_end_real_infra() -> None:
                         kb_id=kb_dept,
                         query="ZTNA_ALIAS_TERM",
                         top_k=5,
-                        opensearch_gateway=os_gw,
+                        vector_store=vector_store,
+                        model_gateway=model_gateway,
                         settings=settings,
                     )
                     assert len(ret_syn.get("evidences") or []) >= 1
@@ -1032,11 +1053,13 @@ def test_pr11_governance_executable_ontology_end_to_end_real_infra() -> None:
                     assert impact["recompute_scope"] == "REUSE_INDEX"
                     assert impact["requires_new_generation"] is False
         finally:
-            for idx_name in created_indices:
+            for collection_name in created_collections:
                 with contextlib.suppress(Exception):
-                    await os_gw.delete_index(idx_name)
+                    client = vector_store._get_client()
+                    if await client.collection_exists(collection_name):
+                        await client.delete_collection(collection_name=collection_name)
             with contextlib.suppress(Exception):
-                await os_gw.close()
+                await vector_store.close()
             with contextlib.suppress(Exception):
                 await storage.close()
             await engine.dispose()

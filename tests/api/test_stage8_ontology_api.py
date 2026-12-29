@@ -35,7 +35,7 @@ from app.services.vocabulary.concepts import (
     recall_chunks_by_concepts,
     review_assertion,
 )
-from tests.fakes import DeterministicEmbeddingGateway, InMemoryOpenSearchGateway
+from tests.fakes import DeterministicEmbeddingGateway, InMemoryHybridVectorStore
 from tests.ingest_support import create_ingest_app, submit_with_test_worker
 
 
@@ -51,7 +51,7 @@ def _make_settings() -> BaseConfig:
     """构造离线测试环境配置。"""
     return BaseConfig(
         ENV=Environment.TEST.value,
-        OPENSEARCH_ENABLED=False,
+        QDRANT_ENABLED=False,
         REDIS_ENABLED=False,
         MODEL_GATEWAY_BASE_URL="",
     )
@@ -731,7 +731,7 @@ def test_live_ontology_assisted_retrieval_and_ingest_link_port(isolated_db: Path
     kb_id = "kb-ont-live"
     settings = _make_settings()
     storage = RustFSClient.from_settings(settings)
-    fake_os = InMemoryOpenSearchGateway()
+    fake_vs = InMemoryHybridVectorStore()
     fake_embed = DeterministicEmbeddingGateway()
 
     async def _seed_and_verify() -> dict[str, Any]:
@@ -748,7 +748,7 @@ def test_live_ontology_assisted_retrieval_and_ingest_link_port(isolated_db: Path
                 client_doc_id="ont-live-doc-1",
                 settings=settings,
                 storage_client=storage,
-                opensearch_gateway=fake_os,
+                vector_store=fake_vs,
                 model_gateway=fake_embed,
             )
             assert doc_res["http_status"] == 200
@@ -757,7 +757,7 @@ def test_live_ontology_assisted_retrieval_and_ingest_link_port(isolated_db: Path
     doc_res = asyncio.run(_seed_and_verify())
     doc_uid = str(doc_res["doc_uid"])
 
-    app = create_ingest_app(settings=settings, opensearch_gateway=fake_os, model_gateway=fake_embed)
+    app = create_ingest_app(settings=settings, vector_store=fake_vs, model_gateway=fake_embed)
     headers = _headers(tenant_id, kb_id)
 
     with TestClient(app) as client:
@@ -847,7 +847,7 @@ def test_live_ontology_assisted_retrieval_and_ingest_link_port(isolated_db: Path
                 profile="ontology-assisted",
                 top_k=5,
                 query_facts={"operating_mode": "production", "trial_phase": False},
-                opensearch_gateway=fake_os,
+                vector_store=fake_vs,
                 model_gateway=fake_embed,
                 settings=settings,
             )
@@ -864,7 +864,7 @@ def test_live_ontology_assisted_retrieval_and_ingest_link_port(isolated_db: Path
                 profile="ontology-assisted",
                 top_k=5,
                 query_facts={"operating_mode": "production", "trial_phase": True},
-                opensearch_gateway=fake_os,
+                vector_store=fake_vs,
                 model_gateway=fake_embed,
                 settings=settings,
             )
@@ -939,6 +939,8 @@ def test_live_ontology_assisted_retrieval_and_ingest_link_port(isolated_db: Path
                     "index_contract": {
                         "schema": "chunks/v1",
                         "analyzer": "zh_v1",
+                        "vector_provider": "qdrant",
+                        "allow_lexical_fallback": True,
                         "embedding": {
                             "model": "sparse_local_v1",
                             "revision": "r1",
@@ -1040,7 +1042,7 @@ def test_p1_lifecycle_and_active_version_gating_across_applicability_and_ports(i
     kb_id = "kb-ont-p1-gate"
     settings = _make_settings()
     storage = RustFSClient.from_settings(settings)
-    fake_os = InMemoryOpenSearchGateway()
+    fake_vs = InMemoryHybridVectorStore()
     fake_embed = DeterministicEmbeddingGateway()
 
     async def _seed_docs() -> dict[str, dict[str, Any]]:
@@ -1055,7 +1057,7 @@ def test_p1_lifecycle_and_active_version_gating_across_applicability_and_ports(i
                 client_doc_id="p1-doc-deleted",
                 settings=settings,
                 storage_client=storage,
-                opensearch_gateway=fake_os,
+                vector_store=fake_vs,
                 model_gateway=fake_embed,
             )
             d_abo = await submit_with_test_worker(
@@ -1068,7 +1070,7 @@ def test_p1_lifecycle_and_active_version_gating_across_applicability_and_ports(i
                 client_doc_id="p1-doc-abolished",
                 settings=settings,
                 storage_client=storage,
-                opensearch_gateway=fake_os,
+                vector_store=fake_vs,
                 model_gateway=fake_embed,
             )
             d_fut = await submit_with_test_worker(
@@ -1081,7 +1083,7 @@ def test_p1_lifecycle_and_active_version_gating_across_applicability_and_ports(i
                 client_doc_id="p1-doc-future",
                 settings=settings,
                 storage_client=storage,
-                opensearch_gateway=fake_os,
+                vector_store=fake_vs,
                 model_gateway=fake_embed,
             )
             d_upg_v1 = await submit_with_test_worker(
@@ -1094,7 +1096,7 @@ def test_p1_lifecycle_and_active_version_gating_across_applicability_and_ports(i
                 client_doc_id="p1-doc-upgraded",
                 settings=settings,
                 storage_client=storage,
-                opensearch_gateway=fake_os,
+                vector_store=fake_vs,
                 model_gateway=fake_embed,
             )
             return {
@@ -1105,7 +1107,7 @@ def test_p1_lifecycle_and_active_version_gating_across_applicability_and_ports(i
             }
 
     seeded = asyncio.run(_seed_docs())
-    app = create_ingest_app(settings=settings, opensearch_gateway=fake_os, model_gateway=fake_embed)
+    app = create_ingest_app(settings=settings, vector_store=fake_vs, model_gateway=fake_embed)
     headers = _headers(tenant_id, kb_id)
 
     with TestClient(app) as client:
@@ -1184,7 +1186,7 @@ def test_p1_lifecycle_and_active_version_gating_across_applicability_and_ports(i
                 client_doc_id="p1-doc-upgraded",
                 settings=settings,
                 storage_client=storage,
-                opensearch_gateway=fake_os,
+                vector_store=fake_vs,
                 model_gateway=fake_embed,
             )
             assert upgraded_v2["doc_version"] == 2
@@ -1301,7 +1303,7 @@ def test_p1_lifecycle_and_active_version_gating_across_applicability_and_ports(i
                 kb_id=kb_id,
                 query_plan=QueryPlan(raw_query="压差调节阀", expanded_terms=["压差调节阀"]),
                 expanded_concept_uids=[concept_uid],
-                opensearch_gateway=fake_os,
+                vector_store=fake_vs,
                 storage=app.state.rustfs_client,
             )
             assert recalled == []
@@ -1378,7 +1380,7 @@ def test_p1_lifecycle_and_active_version_gating_across_applicability_and_ports(i
                 kb_id=kb_id,
                 query_plan=QueryPlan(raw_query="压差调节阀", expanded_terms=["压差调节阀"]),
                 expanded_concept_uids=[concept_uid],
-                opensearch_gateway=fake_os,
+                vector_store=fake_vs,
                 storage=app.state.rustfs_client,
             )
             assert len(recalled) >= 1

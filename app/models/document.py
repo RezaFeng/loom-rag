@@ -314,8 +314,49 @@ class KbDocTree(CustomBaseModel):
     warnings_json: Mapped[list[dict[str, Any]] | None] = mapped_column(JSON_VARIANT, nullable=True, comment="解析与质检告警列表")
 
 
+class KbChunkEvidence(CustomBaseModel):
+    """构建强隔离的在线切块证据与标准文号锚点表模型（publication 域独占写，evidence 域只读）。"""
+
+    __table_name__ = "chunk_evidences"
+    __enable_audit_columns__ = False
+    __table_args__ = (
+        UniqueConstraint("build_uid", "chunk_uid", name="uq_kb_chunk_evidences_build_chunk"),
+        UniqueConstraint("point_id", name="uq_kb_chunk_evidences_point_id"),
+        Index("idx_kb_chunk_evidences_scope_anchor", "tenant_id", "kb_id", "generation", "std_code", "clause_no"),
+        Index("idx_kb_chunk_evidences_scope_doc_build", "tenant_id", "kb_id", "doc_uid", "build_uid"),
+        {
+            "comment": "构建隔离在线切块证据与标准文号锚点表",
+        },
+    )
+
+    tenant_id: Mapped[str] = mapped_column(String(64), nullable=False, comment="租户标识")
+    kb_id: Mapped[str] = mapped_column(String(64), nullable=False, comment="知识库标识")
+    doc_uid: Mapped[str] = mapped_column(String(36), nullable=False, comment="关联文档唯一标识")
+    doc_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, comment="文档版本号")
+    generation: Mapped[int] = mapped_column(Integer, nullable=False, default=1, comment="索引代际号")
+    build_uid: Mapped[str] = mapped_column(String(36), nullable=False, comment="构建唯一标识")
+    point_id: Mapped[str] = mapped_column(String(36), nullable=False, comment="向量引擎确定性点标识")
+    chunk_uid: Mapped[str] = mapped_column(String(64), nullable=False, comment="切块确定性唯一标识")
+    chunk_index: Mapped[int] = mapped_column(Integer, nullable=False, default=0, comment="构建内切块顺序号")
+    node_id: Mapped[str] = mapped_column(String(128), nullable=False, default="", comment="所属语法树节点标识")
+    parent_node_id: Mapped[str | None] = mapped_column(String(128), nullable=True, comment="父级语法树节点标识")
+    doc_title: Mapped[str] = mapped_column(Text, nullable=False, default="", comment="文档标题")
+    heading_path: Mapped[str] = mapped_column(Text, nullable=False, default="", comment="章节标题层级路径")
+    chunk_text: Mapped[str] = mapped_column(Text, nullable=False, default="", comment="用于展示与重排的切块正文")
+    raw_text: Mapped[str] = mapped_column(Text, nullable=False, default="", comment="原始未加工切块文本")
+    page_start: Mapped[int] = mapped_column(Integer, nullable=False, default=1, comment="起始页码")
+    std_code: Mapped[str | None] = mapped_column(String(128), nullable=True, comment="规范化标准文号锚点")
+    clause_no: Mapped[str | None] = mapped_column(String(128), nullable=True, comment="规范化条款号锚点")
+    doc_year: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="文档年份属性")
+    tag_facets_json: Mapped[list[str]] = mapped_column(JSON_VARIANT, nullable=False, default=list, comment="受控标签分面列表")
+    prov_boxes_json: Mapped[list[dict[str, Any]]] = mapped_column(JSON_VARIANT, nullable=False, default=list, comment="版面精确出处坐标框列表")
+    token_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, comment="切块估算 Token 数")
+
+
 __all__ = [
     "KbActivePointer",
+    "KbBulkAdmission",
+    "KbChunkEvidence",
     "KbDocBuild",
     "KbDocTree",
     "KbDocVersion",

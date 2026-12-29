@@ -1,6 +1,5 @@
 import { useEffect, useState } from 'react';
 import {
-  Download,
   Minus,
   Plus,
   Sparkles,
@@ -414,27 +413,6 @@ export function OntologyPage({
       }
       pushToast('离线演示模式：已完成语料词频与别名扫描（新增 12 条候选）', 'info');
     }
-  };
-
-  const handleExportDict = async () => {
-    let text = '核心业务系统\n访问控制\n合规审计\n局部修改单\n';
-    try {
-      text = await kbApi.exportIkDict(kbId);
-    } catch (err) {
-      if (isLiveMode) {
-        pushToast(`导出分词词典失败：${formatApiError(err)}`, 'danger');
-        return;
-      }
-      // offline demo fallback dictionary
-    }
-    const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `lexicon-${kbId}.txt`;
-    a.click();
-    URL.revokeObjectURL(url);
-    pushToast('已导出专业分词词典文件', 'success');
   };
 
   const openEditTag = (tag: CanonicalTagRecord) => {
@@ -982,10 +960,6 @@ export function OntologyPage({
             <div className="flex flex-wrap items-center justify-between gap-2.5 shrink-0">
               <SearchInput value={tagSearch} onChange={setTagSearch} placeholder="搜索标准标签或别名..." className="w-full sm:w-[260px]" />
               <div className="flex flex-wrap items-center gap-2">
-                <AppButton variant="outline" size="sm" onClick={() => void handleExportDict()}>
-                  <Download className="w-3.5 h-3.5" strokeWidth={1.75} />
-                  专业词典导出
-                </AppButton>
                 <AppButton variant="outline" size="sm" onClick={() => void handleBootstrapLexicon()}>
                   <Sparkles className="w-3.5 h-3.5" strokeWidth={1.75} />
                   文档自动发现

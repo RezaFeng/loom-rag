@@ -79,7 +79,7 @@ jobs:
           pnpm build
 
   real-integration:
-    name: Real Infrastructure Compose Integration (PG19 + Redis7 + RustFS + OpenSearch 3.10.1)
+    name: Real Infrastructure Compose Integration (PG19 + Redis7 + RustFS + Qdrant v1.21.0)
     runs-on: ubuntu-latest
     env:
       COMPOSE_PROJECT_NAME: ragpro_ci
@@ -110,9 +110,11 @@ jobs:
       RUSTFS_ACCESS_KEY: ragpro_access_key
       RUSTFS_SECRET_KEY: ragpro_secret_key_change_me
       RUSTFS_REGION: cn-north-1
-      OPENSEARCH_ENABLED: "true"
-      OPENSEARCH_HOSTS: '["http://127.0.0.1:29200"]'
-      OPENSEARCH_VERIFY_CERTS: "false"
+      VECTOR_DEFAULT_PROVIDER: qdrant
+      QDRANT_ENABLED: "true"
+      QDRANT_URL: http://127.0.0.1:26333
+      QDRANT_API_KEY: ""
+      QDRANT_TIMEOUT_SECONDS: "10"
 
     steps:
       - name: Checkout repository
@@ -139,8 +141,8 @@ jobs:
 
       - name: Verify strict integration fail-fast when any required dependency is missing
         run: |
-          if KB_STRICT_INTEGRATION=true OPENSEARCH_ENABLED=false uv run python scripts/pr02_runtime.py preflight; then
-            echo "ERROR: preflight unexpectedly succeeded with OPENSEARCH_ENABLED=false"
+          if KB_STRICT_INTEGRATION=true QDRANT_ENABLED=false QDRANT_URL="" uv run python scripts/pr02_runtime.py preflight; then
+            echo "ERROR: preflight unexpectedly succeeded with QDRANT_ENABLED=false"
             exit 1
           fi
           if KB_STRICT_INTEGRATION=true DB_BACKEND=sqlite uv run python scripts/pr02_runtime.py preflight; then
@@ -187,9 +189,9 @@ jobs:
           KB_RUN_REAL_INTEGRATION: "1"
         run: uv run pytest tests/integration/test_pr02_real_infrastructure.py tests/integration/test_pr03_pg_persistence.py tests/integration/test_pr04_pg_state_transitions.py tests/integration/test_pr05_upload_acceptance.py tests/integration/test_pr06_worker_recovery.py tests/integration/test_pr07_publication.py tests/integration/test_pr08_evidence_closed_loop.py tests/integration/test_pr09_retrieval_releases.py tests/integration/test_pr10_formats_and_tables.py tests/integration/test_pr11_governance_ontology.py tests/integration/test_pr12_integrations_operations.py tests/integration/test_pr13_release_rehearsal.py -q
 
-      - name: Verify live dependency stop/start health degradation and recovery (PG, Redis, RustFS, OpenSearch)
+      - name: Verify live dependency stop/start health degradation and recovery (PG, Redis, RustFS, Qdrant)
         run: |
-          for dep in postgres redis rustfs opensearch; do
+          for dep in postgres redis rustfs qdrant; do
             echo "=== Fault injection: stop ${dep} ==="
             docker compose -p ragpro_ci stop "${dep}"
             sleep 2

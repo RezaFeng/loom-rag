@@ -53,7 +53,7 @@ def test_health_openapi_and_trace_headers(isolated_db: Path) -> None:
         assert components["database"]["enabled"] is True
         assert components["executor"]["enabled"] is True
         assert components["redis"]["enabled"] is False
-        assert components["opensearch"]["enabled"] is False
+        assert components["qdrant"]["enabled"] is False
         assert components["rustfs"]["enabled"] is False
 
         schema_resp = client.get("/openapi.json")

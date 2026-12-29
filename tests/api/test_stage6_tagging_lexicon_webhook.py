@@ -46,7 +46,7 @@ from app.services.publication.delivery import (
 )
 from app.services.vocabulary.lexicon import upsert_kb_synonym
 from app.utils.uuid_tools import deterministic_uuid5, generate_uuid7
-from tests.fakes import InMemoryOpenSearchGateway, deterministic_unit_vector
+from tests.fakes import InMemoryHybridVectorStore, deterministic_unit_vector
 from tests.ingest_support import create_ingest_app, submit_with_test_worker
 
 
@@ -62,7 +62,7 @@ def _make_settings(*, env: str = Environment.TEST.value) -> BaseConfig:
     """构造测试应用配置。"""
     return BaseConfig(
         ENV=env,
-        OPENSEARCH_ENABLED=False,
+        QDRANT_ENABLED=False,
         REDIS_ENABLED=False,
         MODEL_GATEWAY_BASE_URL="",
     )
@@ -312,33 +312,11 @@ def test_lexicon_bootstrap_ik_etag_304_and_db_synonym_retrieval_expansion(isolat
         assert boot2_data["created_terms"] == 0
         assert boot2_data["updated_terms"] == 0
 
-        # 4) GET /v1/lexicon/ik-ext-dict 返回 200 + text/plain + ETag + Last-Modified
+        # 4) GET /v1/lexicon/ik-ext-dict 已在 PR23 彻底退役，必须返回 404
         dict_resp = client.get("/v1/lexicon/ik-ext-dict", headers=hdrs)
-        assert dict_resp.status_code == 200
-        assert dict_resp.headers["content-type"].startswith("text/plain")
-        etag = dict_resp.headers.get("etag")
-        last_modified = dict_resp.headers.get("last-modified")
-        assert etag is not None
-        assert etag.startswith('"')
-        assert etag.endswith('"')
-        assert last_modified is not None
-        assert len(last_modified) > 10
-        lines = [line.strip() for line in dict_resp.text.splitlines() if line.strip()]
-        assert "双因素认证" in lines
-        assert "MFA" in lines
-        assert "服务等级协议" in lines
-        assert "SLA" in lines
+        assert dict_resp.status_code == 404
 
-        # 5) 携带匹配 If-None-Match 再次请求 -> 返回 304 Not Modified 且空响应体
-        not_mod = client.get(
-            "/v1/lexicon/ik-ext-dict",
-            headers={**hdrs, "If-None-Match": etag},
-        )
-        assert not_mod.status_code == 304
-        assert not_mod.content == b""
-        assert not_mod.headers.get("etag") == etag
-
-        # 6) 查询同义词列表接口
+        # 5) 查询同义词列表接口
         syn_resp = client.get("/v1/lexicon/synonyms", headers=hdrs)
         assert syn_resp.status_code == 200
         syn_data = syn_resp.json()["data"]
@@ -346,7 +324,7 @@ def test_lexicon_bootstrap_ik_etag_304_and_db_synonym_retrieval_expansion(isolat
         assert "MFA" in syn_data["synonyms"].get("双因素认证", [])
         assert "双因素认证" in syn_data["synonyms"].get("MFA", [])
 
-        # 7) 额外写入一条仅存在于数据库的同义词（原文只有“量子密钥托管”，从未出现“QKM-ALIAS”）
+        # 6) 额外写入一条仅存在于数据库的同义词（原文只有“量子密钥托管”，从未出现“QKM-ALIAS”）
         async def _seed_db_synonym() -> None:
             async with db_session.AsyncSessionLocal() as db:
                 await upsert_kb_synonym(
@@ -359,16 +337,7 @@ def test_lexicon_bootstrap_ik_etag_304_and_db_synonym_retrieval_expansion(isolat
 
         asyncio.run(_seed_db_synonym())
 
-        # 更新词库后 ETag 必须变化，旧 ETag 应返回 200 新词典
-        dict_after = client.get(
-            "/v1/lexicon/ik-ext-dict",
-            headers={**hdrs, "If-None-Match": etag},
-        )
-        assert dict_after.status_code == 200
-        assert dict_after.headers.get("etag") != etag
-        assert "QKM-ALIAS" in dict_after.text
-
-        # 8) POST /v1/retrieve 使用仅存于 DB 同义词表的别名“QKM-ALIAS”检索 -> 成功召回含“量子密钥托管”的证据！
+        # 7) POST /v1/retrieve 使用仅存于 DB 同义词表的别名“QKM-ALIAS”检索 -> 成功召回含“量子密钥托管”的证据！
         retrieve_resp = client.post(
             "/v1/retrieve",
             headers=hdrs,
@@ -860,7 +829,7 @@ def test_kb_llm_tagging_enabled_live_ingest_path_and_gateway_lifecycle(
     llm_requests: list[dict[str, Any]] = []
     created_clients: list[ModelGatewayClient] = []
 
-    fake_os = InMemoryOpenSearchGateway()
+    fake_vs = InMemoryHybridVectorStore()
 
     def _llm_handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
@@ -911,7 +880,7 @@ def test_kb_llm_tagging_enabled_live_ingest_path_and_gateway_lifecycle(
         KB_OFFLINE_STRICT=True,
         KB_LLM_TAGGING_ENABLED=True,
         MODEL_GATEWAY_BASE_URL="http://intranet-llm.internal",
-        OPENSEARCH_ENABLED=False,
+        QDRANT_ENABLED=False,
         REDIS_ENABLED=False,
         RUSTFS_LOCAL_DIR=str(tmp_path / "rustfs_llm_tag"),
     )
@@ -937,7 +906,7 @@ def test_kb_llm_tagging_enabled_live_ingest_path_and_gateway_lifecycle(
                 doc_uid=queued["doc_uid"],
                 run_uid=queued["run_uid"],
                 storage_client=storage,
-                opensearch_gateway=fake_os,
+                vector_store=fake_vs,
                 settings=cfg_enabled,
             )
             assert res is not None
@@ -953,7 +922,7 @@ def test_kb_llm_tagging_enabled_live_ingest_path_and_gateway_lifecycle(
                 kb_id="kb-llm-live",
                 query="网关接口协议集成规范",
                 tag_filters=["org_domain:研发工程", "doc_type:架构设计"],
-                opensearch_gateway=fake_os,
+                vector_store=fake_vs,
                 settings=cfg_enabled,
             )
             assert len(filtered_ret["evidences"]) >= 1
@@ -965,7 +934,7 @@ def test_kb_llm_tagging_enabled_live_ingest_path_and_gateway_lifecycle(
             KB_OFFLINE_STRICT=True,
             KB_LLM_TAGGING_ENABLED=False,
             MODEL_GATEWAY_BASE_URL="http://intranet-llm.internal",
-            OPENSEARCH_ENABLED=False,
+            QDRANT_ENABLED=False,
             REDIS_ENABLED=False,
             RUSTFS_LOCAL_DIR=str(tmp_path / "rustfs_llm_tag"),
         )
@@ -997,7 +966,7 @@ def test_webhook_dns_fail_closed_pinned_ip_hmac_config_and_events_redaction(
     del isolated_db
     cfg = BaseConfig(
         ENV=Environment.TEST.value,
-        OPENSEARCH_ENABLED=False,
+        QDRANT_ENABLED=False,
         REDIS_ENABLED=False,
         MODEL_GATEWAY_BASE_URL="",
         WEBHOOK_HMAC_SECRET="cfg-global-hmac-secret-2026",

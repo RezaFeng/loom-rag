@@ -2,7 +2,7 @@
 # @Time    : 2026-12-24 16:46:00
 # @Author  : yangyuexiong
 # @File    : test_qos_and_integrations.py
-"""验证 QoS 信号量/AIMD/五舱熔断、OpenSearch 批量分类、RustFS 卸载与 Celery 队列配置。"""
+"""验证 QoS 信号量/AIMD/五舱熔断、Qdrant 混合向量契约、RustFS 卸载与 Celery 队列配置。"""
 
 import asyncio
 import json
@@ -14,6 +14,7 @@ import pytest
 from celery.signals import worker_process_init, worker_process_shutdown
 
 from app.core.config import BaseConfig
+from app.core.custom_exception import CustomException
 from app.core.enums import (
     CircuitCompartment as CoreCircuitCompartment,
 )
@@ -25,20 +26,24 @@ from app.core.enums import (
 )
 from app.core.executor import init_sync_executor, shutdown_sync_executor
 from app.integrations import (
+    ALLOWED_PAYLOAD_SCALAR_KEYS,
     HARD_RERANK_BUDGET_MS,
+    PG_EVIDENCE_TARGET_NAME,
     WEIGHT_VLM_PAGE,
     CircuitCompartment,
     CircuitState,
     CompartmentCircuitBreaker,
+    HybridVectorPoint,
     ModelGatewayClient,
     ModelGatewayHTTPError,
     ModelGatewayTimeoutError,
-    OpenSearchGateway,
     QoSGovernor,
     QoSPriority,
     RustFSClient,
+    VectorCollectionTarget,
     WeightedLeaseSemaphore,
     WindowedMinRttAimd,
+    freeze_vector_contract,
 )
 from app.integrations.qdrant import qdrant_session
 from app.tasks import celery_app as celery_module
@@ -147,7 +152,7 @@ def test_five_compartment_circuit_breaker_isolation_and_half_open_recovery() -> 
         CircuitCompartment.LLM_TAGGING,
         CircuitCompartment.EMBEDDING,
         CircuitCompartment.RERANKER,
-        CircuitCompartment.OPENSEARCH,
+        CircuitCompartment.QDRANT,
     ):
         assert breaker.get_state(healthy) == CircuitState.CLOSED
         assert breaker.allow_request(healthy) is True
@@ -181,58 +186,66 @@ def test_qos_governor_snapshot_json_serializable() -> None:
     assert "circuits" in serialized
 
 
-def test_opensearch_classify_bulk_items_split() -> None:
-    """验证 OpenSearch 批量响应逐项拆分为成功、临时可重试与永久失败三类。"""
-    bulk_response: dict[str, Any] = {
-        "errors": True,
-        "items": [
-            {
-                "index": {
-                    "_id": "chunk-ok-1",
-                    "status": 201,
-                },
-            },
-            {
-                "index": {
-                    "_id": "chunk-transient-429",
-                    "status": 429,
-                    "error": {
-                        "type": "es_rejected_execution_exception",
-                        "reason": "queue capacity exceeded",
-                    },
-                },
-            },
-            {
-                "index": {
-                    "_id": "chunk-transient-503",
-                    "status": 503,
-                    "error": {
-                        "type": "unavailable_shards_exception",
-                        "reason": "primary shard not active",
-                    },
-                },
-            },
-            {
-                "index": {
-                    "_id": "chunk-permanent-400",
-                    "status": 400,
-                    "error": {
-                        "type": "mapper_parsing_exception",
-                        "reason": "failed to parse field [vector]",
-                    },
-                },
-            },
-        ],
-    }
+def test_vector_store_target_payload_purity_and_contract_freeze() -> None:
+    """验证混合向量点零正文标量载荷白名单、多租户集合名隔离与方案契约冻结校验。"""
+    target_a = VectorCollectionTarget(
+        tenant_id="tenant-a",
+        kb_id="kb-1",
+        generation=2,
+        dimensions=1024,
+        model="bge-m3",
+        allow_lexical_fallback=True,
+    )
+    target_b = VectorCollectionTarget(
+        tenant_id="tenant-a",
+        kb_id="kb-2",
+        generation=2,
+        dimensions=1024,
+        model="bge-m3",
+        allow_lexical_fallback=True,
+    )
+    assert target_a.collection != target_b.collection
+    assert target_a.collection.endswith("_g2")
+    assert target_a.verified_targets == (f"qdrant:{target_a.collection}", PG_EVIDENCE_TARGET_NAME)
 
-    result = OpenSearchGateway.classify_bulk_items(bulk_response)
-    assert result.has_errors is True
-    assert result.succeeded_ids == ["chunk-ok-1"]
-    assert result.retryable_ids == [
-        "chunk-transient-429",
-        "chunk-transient-503",
-    ]
-    assert result.permanent_ids == ["chunk-permanent-400"]
+    point = HybridVectorPoint(
+        point_id="pt-001",
+        dense_vector=[1.0, 0.0],
+        sparse_vector={42: 1.5},
+        tenant_id="tenant-a",
+        kb_id="kb-1",
+        generation=2,
+        doc_uid="doc-1",
+        doc_version=1,
+        build_uid="build-1",
+        chunk_index=0,
+        tags=["org_domain:信息安全", "doc_type:标准"],
+    )
+    payload = point.to_scalar_payload()
+    assert set(payload.keys()) == ALLOWED_PAYLOAD_SCALAR_KEYS
+    assert set(payload["tags"]) == {"doc_type:标准", "org_domain:信息安全", "信息安全", "标准"}
+
+    frozen = freeze_vector_contract(
+        {
+            "vector_provider": "qdrant",
+            "allow_lexical_fallback": True,
+            "embedding": {"model": "bge-m3", "dimensions": 1024, "metric": "cosine"},
+        },
+        settings=BaseConfig(ENV="test", KB_STRICT_INTEGRATION=False),
+    )
+    assert frozen["vector_provider"] == "qdrant"
+    assert frozen["allow_lexical_fallback"] is True
+
+    with pytest.raises(CustomException) as exc_info:
+        freeze_vector_contract(
+            {
+                "vector_provider": "retired_backend",
+                "embedding": {"model": "bge-m3", "dimensions": 1024, "metric": "cosine"},
+            },
+            settings=BaseConfig(ENV="test", KB_STRICT_INTEGRATION=False),
+        )
+    assert exc_info.value.status_code == 422
+    assert exc_info.value.custom_code == 42214
 
 
 def test_rustfs_key_builders_and_off_loop_execution() -> None:

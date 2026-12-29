@@ -4,11 +4,13 @@
 # @File    : mutations.py
 """构建与发布域原子单域写原语（publication 域独占写 kb_doc_builds、kb_active_pointers 与 kb_outbox_events）。"""
 
+import re
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, cast
 
-from sqlalchemy import delete, func, or_, select, text, update
+from sqlalchemy import delete, func, insert, or_, select, text, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -31,6 +33,7 @@ from app.core.transitions import (
 )
 from app.models.document import (
     KbActivePointer,
+    KbChunkEvidence,
     KbDocBuild,
     KbDocTree,
     KbIngestRun,
@@ -38,7 +41,231 @@ from app.models.document import (
 from app.models.operations import KbQosPolicy
 from app.models.outbox import KbOutboxEvent
 from app.models.taxonomy import KbTableMeta
+from app.pipelines.contracts import ChunkRecord
 from app.utils.uuid_tools import deterministic_uuid5, generate_uuid7
+
+_CLAUSE_ARTICLE_RE = re.compile(r"第\s*(\d+(?:\.\d+)*)\s*条")
+_CLAUSE_SECTION_RE = re.compile(r"(?:^|>\s*|第\s*)(\d+\.\d+(?:\.\d+)*)")
+_EVIDENCE_INSERT_BATCH_SIZE = 100
+
+
+def _extract_chunk_clause_no(chunk: ChunkRecord) -> str | None:
+    """从切块标题路径或首段文本提取规范化条款号（用于 PG 精确文号+条款锚点索引）。"""
+    for source in (chunk.heading_path or "", (chunk.chunk_text or "")[:160]):
+        article_match = _CLAUSE_ARTICLE_RE.search(source)
+        if article_match:
+            return article_match.group(1)
+        sec_match = _CLAUSE_SECTION_RE.search(source)
+        if sec_match:
+            return sec_match.group(1)
+    return None
+
+
+async def upsert_build_chunk_evidences_in_tx(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    doc_uid: str,
+    doc_version: int,
+    generation: int,
+    build_uid: str,
+    chunks: Sequence[ChunkRecord],
+    only_point_ids: Collection[str] | None = None,
+) -> int:
+    """在 publication 域短事务内幂等写入按 build_uid 隔离的在线切块证据行。"""
+    if only_point_ids is not None:
+        selected_ids = [str(pid).strip() for pid in only_point_ids if str(pid).strip()]
+        if selected_ids:
+            await db.execute(
+                delete(KbChunkEvidence).where(
+                    KbChunkEvidence.tenant_id == tenant_id,
+                    KbChunkEvidence.kb_id == kb_id,
+                    KbChunkEvidence.build_uid == build_uid,
+                    KbChunkEvidence.point_id.in_(selected_ids),
+                ),
+            )
+    else:
+        await db.execute(
+            delete(KbChunkEvidence).where(
+                KbChunkEvidence.tenant_id == tenant_id,
+                KbChunkEvidence.kb_id == kb_id,
+                KbChunkEvidence.build_uid == build_uid,
+            ),
+        )
+
+    rows: list[dict[str, Any]] = []
+    for chunk in chunks:
+        point_id = deterministic_uuid5("chunk", build_uid, int(chunk.chunk_index))
+        if only_point_ids is not None and point_id not in only_point_ids:
+            continue
+        rows.append(
+            {
+                "tenant_id": tenant_id,
+                "kb_id": kb_id,
+                "doc_uid": doc_uid,
+                "doc_version": int(doc_version),
+                "generation": int(generation),
+                "build_uid": build_uid,
+                "point_id": point_id,
+                "chunk_uid": str(chunk.chunk_uid),
+                "chunk_index": int(chunk.chunk_index),
+                "node_id": str(chunk.node_id or ""),
+                "parent_node_id": str(chunk.parent_node_id) if chunk.parent_node_id is not None else None,
+                "doc_title": str(chunk.doc_title or ""),
+                "heading_path": str(chunk.heading_path or ""),
+                "chunk_text": str(chunk.chunk_text or ""),
+                "raw_text": str(chunk.raw_text or ""),
+                "page_start": max(1, int(chunk.page_start or 1)),
+                "std_code": str(chunk.std_code).strip().upper() if chunk.std_code and str(chunk.std_code).strip() else None,
+                "clause_no": _extract_chunk_clause_no(chunk),
+                "doc_year": int(chunk.doc_year) if chunk.doc_year is not None else None,
+                "tag_facets_json": [str(tag).strip() for tag in chunk.tag_facets if str(tag).strip()],
+                "prov_boxes_json": [dict(box) for box in chunk.prov_boxes if isinstance(box, dict)],
+                "token_count": max(0, int(chunk.token_count or 0)),
+            },
+        )
+
+    for offset in range(0, len(rows), _EVIDENCE_INSERT_BATCH_SIZE):
+        batch = rows[offset : offset + _EVIDENCE_INSERT_BATCH_SIZE]
+        await db.execute(insert(KbChunkEvidence), batch)
+
+    await db.flush()
+    return len(rows)
+
+
+async def count_build_chunk_evidences(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    build_uid: str,
+) -> int:
+    """统计指定构建当前在 PG kb_chunk_evidences 中的精确行数。"""
+    total = await db.scalar(
+        select(func.count(KbChunkEvidence.id)).where(
+            KbChunkEvidence.tenant_id == tenant_id,
+            KbChunkEvidence.kb_id == kb_id,
+            KbChunkEvidence.build_uid == build_uid,
+        ),
+    )
+    return int(total or 0)
+
+
+async def count_generation_chunk_evidences(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    generation: int,
+    build_uids: Sequence[str] | None = None,
+) -> int:
+    """统计指定代际（或限定构建集合）在 PG kb_chunk_evidences 中的精确行数。"""
+    stmt = select(func.count(KbChunkEvidence.id)).where(
+        KbChunkEvidence.tenant_id == tenant_id,
+        KbChunkEvidence.kb_id == kb_id,
+        KbChunkEvidence.generation == int(generation),
+    )
+    if build_uids is not None:
+        clean_uids = [str(uid).strip() for uid in build_uids if str(uid).strip()]
+        if not clean_uids:
+            return 0
+        stmt = stmt.where(KbChunkEvidence.build_uid.in_(clean_uids))
+    total = await db.scalar(stmt)
+    return int(total or 0)
+
+
+async def update_build_chunk_evidence_tags_in_tx(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    build_uid: str,
+    normalized_facets: Sequence[str],
+) -> int:
+    """在同事务内同步刷新 kb_chunk_evidences 指定构建的受控标签分面。"""
+    cleaned = [str(tag).strip() for tag in normalized_facets if str(tag).strip()]
+    result = cast(
+        CursorResult[Any],
+        await db.execute(
+            update(KbChunkEvidence)
+            .where(
+                KbChunkEvidence.tenant_id == tenant_id,
+                KbChunkEvidence.kb_id == kb_id,
+                KbChunkEvidence.build_uid == build_uid,
+            )
+            .values(tag_facets_json=cleaned),
+        ),
+    )
+    return int(result.rowcount or 0)
+
+
+async def delete_build_chunk_evidences_in_tx(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    build_uid: str,
+) -> int:
+    """按 build_uid 删除已退役或废弃构建的在线切块证据行。"""
+    result = cast(
+        CursorResult[Any],
+        await db.execute(
+            delete(KbChunkEvidence).where(
+                KbChunkEvidence.tenant_id == tenant_id,
+                KbChunkEvidence.kb_id == kb_id,
+                KbChunkEvidence.build_uid == build_uid,
+            ),
+        ),
+    )
+    return int(result.rowcount or 0)
+
+
+async def delete_generation_chunk_evidences_in_tx(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    generation: int,
+) -> int:
+    """按代际清空目标代际在线切块证据行（仅用于受控灾备重建）。"""
+    result = cast(
+        CursorResult[Any],
+        await db.execute(
+            delete(KbChunkEvidence).where(
+                KbChunkEvidence.tenant_id == tenant_id,
+                KbChunkEvidence.kb_id == kb_id,
+                KbChunkEvidence.generation == int(generation),
+            ),
+        ),
+    )
+    return int(result.rowcount or 0)
+
+
+async def prune_page_chunk_evidences_in_tx(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    generation: int,
+    doc_uids: Sequence[str],
+    retained_build_uids: Sequence[str],
+) -> int:
+    """在分页回填过程中清除目标代际下本页非保留构建的残留证据行。"""
+    clean_docs = [str(uid).strip() for uid in doc_uids if str(uid).strip()]
+    if not clean_docs:
+        return 0
+    stmt = delete(KbChunkEvidence).where(
+        KbChunkEvidence.tenant_id == tenant_id,
+        KbChunkEvidence.kb_id == kb_id,
+        KbChunkEvidence.generation == int(generation),
+        KbChunkEvidence.doc_uid.in_(clean_docs),
+    )
+    clean_retained = [str(uid).strip() for uid in retained_build_uids if str(uid).strip()]
+    if clean_retained:
+        stmt = stmt.where(KbChunkEvidence.build_uid.not_in(clean_retained))
+    result = cast(CursorResult[Any], await db.execute(stmt))
+    return int(result.rowcount or 0)
 
 
 async def _is_postgresql(db: AsyncSession) -> bool:
@@ -709,7 +936,7 @@ async def claim_pending_dispatch_ingest_outbox_batch(
                 doc_uid=row.doc_uid,
                 doc_version=row.doc_version,
                 dedup_key=row.dedup_key,
-                run_uid=row.dispatch_run_uid,
+                run_uid=str(row.dispatch_run_uid or ""),
                 generation=generation,
                 priority=priority,
                 retry_count=row.retry_count,
@@ -943,6 +1170,13 @@ async def update_build_metadata_in_tx(
         manifest["directory_id"] = directory_id
     if normalized_facets is not None:
         manifest["normalized_facets"] = [str(f).strip() for f in normalized_facets if str(f).strip()]
+        await update_build_chunk_evidence_tags_in_tx(
+            db,
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            build_uid=build_uid,
+            normalized_facets=manifest["normalized_facets"],
+        )
     build.manifest_json = manifest
 
     outbox_event: KbOutboxEvent | None = None
@@ -1283,16 +1517,23 @@ __all__ = [
     "advance_outbox_target_delivery",
     "allocate_staging_build",
     "claim_pending_dispatch_ingest_outbox_batch",
+    "count_build_chunk_evidences",
+    "count_generation_chunk_evidences",
     "delete_active_pointer_for_generation_in_tx",
+    "delete_build_chunk_evidences_in_tx",
+    "delete_generation_chunk_evidences_in_tx",
     "discard_unreleased_build",
     "enqueue_outbox_event_in_tx",
     "mark_build_indexing",
     "persist_backfill_artifacts_in_tx",
+    "prune_page_chunk_evidences_in_tx",
     "register_backfill_published_build_in_tx",
     "reopen_dead_outbox_target_in_tx",
     "revoke_active_pointers_for_document",
     "settle_ingest_dispatch_claim",
     "stage_build_artifacts_in_tx",
+    "update_build_chunk_evidence_tags_in_tx",
     "update_build_metadata_in_tx",
     "upsert_active_pointer_for_generation_in_tx",
+    "upsert_build_chunk_evidences_in_tx",
 ]

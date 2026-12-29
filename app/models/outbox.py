@@ -40,7 +40,7 @@ class KbOutboxEvent(CustomBaseModel):
     dedup_key: Mapped[str] = mapped_column(String(256), nullable=False, comment="事件幂等去重键")
     event_type: Mapped[str] = mapped_column(String(32), nullable=False, comment="发件箱事件类型")
     payload_json: Mapped[dict[str, Any]] = mapped_column(JSON_VARIANT, nullable=False, default=dict, comment="事件负载 JSON")
-    target_mask: Mapped[int] = mapped_column(Integer, nullable=False, default=1, comment="目标消费位图掩码（Bit0=OpenSearch，Bit1=Qdrant）")
+    target_mask: Mapped[int] = mapped_column(Integer, nullable=False, default=1, comment="目标消费位图掩码（单目标默认 Bit0=1）")
     done_mask: Mapped[int] = mapped_column(Integer, nullable=False, default=0, comment="已完成目标位图掩码")
     target_status: Mapped[str] = mapped_column(
         String(32),

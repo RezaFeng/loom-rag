@@ -2,7 +2,7 @@
 # @Time    : 2026-12-27 03:20:00
 # @Author  : yangyuexiong
 # @File    : test_pr12_integrations_operations.py
-"""PR12 真实 PG + RustFS + OpenSearch 开放接入（6 工具 MCP / Dify / REST）、跨实例 QoS、运维授权与事件游标集成验收（PR12-AC01..AC10）。"""
+"""PR12 真实 PG + RustFS + Qdrant 开放接入（6 工具 MCP / Dify / REST）、跨实例 QoS、运维授权与事件游标集成验收（PR12-AC01..AC10）。"""
 
 from __future__ import annotations
 
@@ -26,9 +26,10 @@ from sqlalchemy.pool import NullPool
 from app.api.deps import get_db_session
 from app.core.config import BaseConfig
 from app.core.enums import AuthMode, IngestRunStatus, OutboxEventType, OutboxTargetStatus, QoSPriority
-from app.integrations.opensearch import OpenSearchGateway, build_chunk_index_name
+from app.integrations.qdrant import QdrantHybridVectorStore
 from app.integrations.qos import QoSGovernor
 from app.integrations.storage import RustFSClient
+from app.integrations.vector_store import VectorCollectionTarget
 from app.main import create_app
 from app.models.document import KbIngestRun
 from app.models.outbox import KbOutboxEvent
@@ -43,10 +44,11 @@ from app.services.vocabulary.governance import (
     upsert_ontology_process,
 )
 from app.utils.uuid_tools import generate_uuid7
+from tests.fakes import DeterministicEmbeddingGateway
 
 pytestmark = pytest.mark.skipif(
     os.getenv("KB_RUN_REAL_INTEGRATION") != "1",
-    reason="仅在显式开启 KB_RUN_REAL_INTEGRATION=1 的真实 PG + RustFS + OpenSearch 集成环境运行",
+    reason="仅在显式开启 KB_RUN_REAL_INTEGRATION=1 的真实 PG + RustFS + Qdrant 集成环境运行",
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -60,7 +62,7 @@ RUSTFS_ENDPOINT = os.getenv("RUSTFS_ENDPOINT_URL") or "http://127.0.0.1:29000"
 RUSTFS_ACCESS_KEY = os.getenv("RUSTFS_ACCESS_KEY") or "ragpro_access_key"
 RUSTFS_SECRET_KEY = os.getenv("RUSTFS_SECRET_KEY") or "ragpro_secret_key_change_me"
 RUSTFS_REGION = os.getenv("RUSTFS_REGION") or "cn-north-1"
-OPENSEARCH_HOST = os.getenv("PR12_OPENSEARCH_HOST") or "http://127.0.0.1:29200"
+QDRANT_URL = os.getenv("PR12_QDRANT_URL") or os.getenv("QDRANT_URL") or "http://127.0.0.1:26333"
 
 EXPECTED_SIX_MCP_TOOLS = {
     "kb_list_kbs",
@@ -148,9 +150,8 @@ def _build_settings(db_name: str) -> BaseConfig:
         RUSTFS_ACCESS_KEY=RUSTFS_ACCESS_KEY,
         RUSTFS_SECRET_KEY=RUSTFS_SECRET_KEY,
         RUSTFS_REGION=RUSTFS_REGION,
-        OPENSEARCH_ENABLED=True,
-        OPENSEARCH_HOSTS=[OPENSEARCH_HOST],
-        OPENSEARCH_VERIFY_CERTS=False,
+        QDRANT_ENABLED=True,
+        QDRANT_URL=QDRANT_URL,
         MODEL_GATEWAY_BASE_URL="",
         QOS_TOTAL_WEIGHT_CAPACITY=8,
         QOS_RESERVED_P0_WEIGHT=4,
@@ -201,7 +202,7 @@ def _parse_mcp_json(resp: httpx.Response) -> dict[str, Any]:
 
 
 def test_pr12_integrations_qos_operations_real_infrastructure() -> None:
-    """PR12-AC01..AC10 真实 PG + RustFS + OpenSearch 全闭环集成验收。"""
+    """PR12-AC01..AC10 真实 PG + RustFS + Qdrant 全闭环集成验收。"""
 
     async def _run() -> None:
         db_name = PG_TEST_DB
@@ -216,10 +217,18 @@ def test_pr12_integrations_qos_operations_real_infrastructure() -> None:
         engine = create_async_engine(_pg_async_url(db_name), poolclass=NullPool, future=True)
         session_factory = async_sessionmaker(bind=engine, class_=AsyncSession, expire_on_commit=False)
         rustfs = RustFSClient.from_settings(settings)
-        os_gateway = OpenSearchGateway.from_settings(settings)
-        created_indices: set[str] = {
-            build_chunk_index_name(tenant_id, kb_alpha),
-            build_chunk_index_name(tenant_id, kb_bravo),
+        vector_store = QdrantHybridVectorStore.from_settings(settings)
+        model_gateway = DeterministicEmbeddingGateway()
+        created_collections: set[str] = {
+            VectorCollectionTarget(
+                tenant_id=tenant_id,
+                kb_id=kb,
+                generation=1,
+                dimensions=1024,
+                model="sparse_local_v1",
+                allow_lexical_fallback=True,
+            ).collection
+            for kb in (kb_alpha, kb_bravo)
         }
 
         try:
@@ -319,7 +328,8 @@ def test_pr12_integrations_qos_operations_real_infrastructure() -> None:
             app = create_app(settings=settings)
             app.state.settings = settings
             app.state.rustfs_client = rustfs
-            app.state.opensearch_gateway = os_gateway
+            app.state.vector_store = vector_store
+            app.state.model_gateway = model_gateway
             app.state.qos_governor = QoSGovernor.from_settings(settings)
 
             async def _override_db() -> AsyncGenerator[AsyncSession, None]:
@@ -390,7 +400,7 @@ def test_pr12_integrations_qos_operations_real_infrastructure() -> None:
                 run_table_uid = sub_table.json()["data"]["run_uid"]
 
                 doc_bravo_uid = sub_bravo.json()["data"]["doc_uid"]
-                # 通过真实 Worker 执行三份入库任务并发布到 PG + RustFS + OpenSearch
+                # 通过真实 Worker 执行三份入库任务并发布到 PG + RustFS + Qdrant
                 for run_uid_item, doc_uid_item, target_kb in [
                     (run_alpha_uid, doc_alpha_uid, kb_alpha),
                     (run_bravo_uid, doc_bravo_uid, kb_bravo),
@@ -405,7 +415,8 @@ def test_pr12_integrations_qos_operations_real_infrastructure() -> None:
                         worker_id="pr12-worker",
                         settings=settings,
                         storage_client=rustfs,
-                        opensearch_gateway=os_gateway,
+                        vector_store=vector_store,
+                        model_gateway=model_gateway,
                     )
                     assert worker_res["status"] == "completed", worker_res
 
@@ -712,7 +723,8 @@ def test_pr12_integrations_qos_operations_real_infrastructure() -> None:
                     worker_id="pr12-worker-v2",
                     settings=settings,
                     storage_client=rustfs,
-                    opensearch_gateway=os_gateway,
+                    vector_store=vector_store,
+                    model_gateway=model_gateway,
                 )
                 assert v2_res["status"] == "completed", v2_res
 
@@ -985,10 +997,12 @@ def test_pr12_integrations_qos_operations_real_infrastructure() -> None:
 
         finally:
             await engine.dispose()
-            for idx_name in created_indices:
+            for collection_name in created_collections:
                 with contextlib.suppress(Exception):
-                    await os_gateway.delete_index(idx_name)
-            await os_gateway.close()
+                    client = vector_store._get_client()
+                    if await client.collection_exists(collection_name):
+                        await client.delete_collection(collection_name=collection_name)
+            await vector_store.close()
             await rustfs.close()
             await _drop_pg_database(db_name)
 

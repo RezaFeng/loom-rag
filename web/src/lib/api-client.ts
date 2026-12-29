@@ -735,16 +735,6 @@ export const kbApi = {
       body: JSON.stringify({ min_freq: 2, max_terms: 500 }),
     }),
 
-  exportIkDict: async (kbId: string): Promise<string> => {
-    const response = await fetch('/v1/lexicon/ik-ext-dict', {
-      headers: buildHeaders({ kbId }),
-    });
-    if (!response.ok) {
-      throw new ApiClientError('导出专业词典失败', response.status);
-    }
-    return response.text();
-  },
-
   getQosMetrics: () => apiFetch<Record<string, unknown>>('/v1/admin/qos/metrics'),
 
   validatePipeline: (definition: Record<string, unknown> | string) =>
@@ -1401,10 +1391,9 @@ export function mapTableQueryResult(res: Record<string, unknown>): StructuredTab
 const OP_LABEL_MAP: Record<string, string> = {
   'query.analyze': '问题解析与词条识别',
   'query.route': '查询意图识别',
-  'recall.bm25': '关键词召回',
+  'recall.bm25': '稀疏关键词召回',
   'recall.dense': '语义向量召回',
   'recall.anchor': '精确文号召回',
-  'recall.opensearch': '混合索引召回',
   'recall.stat_multihop': '跨文档关联补查',
   'recall.concept': '本体概念扩展召回',
   'gate.pg_visibility': '版本与有效性校验',

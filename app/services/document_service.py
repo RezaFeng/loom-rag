@@ -30,8 +30,8 @@ from app.core.enums import (
 )
 from app.db import session as db_session
 from app.documents.precheck import precheck_upload, precheck_upload_file
-from app.integrations.opensearch import OpenSearchGateway
 from app.integrations.storage import RustFSClient
+from app.integrations.vector_store import HybridVectorStore
 from app.integrations.vision_spi import VisionProviderRegistry
 from app.models.document import (
     KbActivePointer,
@@ -928,7 +928,7 @@ async def delete_document(
     actor: str = "system:delete_document",
     is_admin: bool = False,
     settings: BaseConfig | None = None,
-    opensearch_gateway: OpenSearchGateway | None = None,
+    vector_store: HybridVectorStore | None = None,
     storage_client: RustFSClient | None = None,
 ) -> dict[str, Any]:
     """委托 documents 与 publication 领域命令逻辑删除文档、撤销生效指针、清理表格并派发删除发件箱。"""
@@ -979,7 +979,7 @@ async def delete_document(
             await dispatch_single_outbox_event(
                 db,
                 outbox_event,
-                opensearch_gateway=opensearch_gateway,
+                vector_store=vector_store,
                 settings=settings,
             )
 

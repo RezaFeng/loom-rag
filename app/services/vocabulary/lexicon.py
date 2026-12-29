@@ -6,7 +6,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import re
 from collections import Counter
 from collections.abc import Sequence
@@ -20,7 +19,6 @@ from app.core.config import BaseConfig, get_config
 from app.core.enums import DocumentLifecycleStatus
 from app.documents.precheck import spec_diff_veto
 from app.integrations.storage import RustFSClient
-from app.models.base import shanghai_datetime
 from app.models.document import KbActivePointer, KbDocument
 from app.models.ontology import KbConcept
 from app.services.publication.chunk_loader import load_builds_chunks_map
@@ -383,38 +381,6 @@ async def bootstrap_corpus_lexicon(
     }
 
 
-async def build_ik_ext_dict(
-    db: AsyncSession,
-    tenant_id: str,
-    kb_id: str,
-) -> tuple[str, str, datetime]:
-    """构建词典导出正文、强 ETag（SHA-256）及最后修改时间。"""
-    rows = await query_active_lexicon_concepts(db, tenant_id=tenant_id, kb_id=kb_id)
-
-    terms: set[str] = set()
-    latest_modified: datetime | None = None
-    for row in rows:
-        canonical = str(row.canonical_label or "").replace("\r", " ").replace("\n", " ").strip()
-        if canonical:
-            terms.add(canonical)
-        for alias in row.aliases_json or []:
-            cleaned_alias = str(alias).replace("\r", " ").replace("\n", " ").strip()
-            if cleaned_alias:
-                terms.add(cleaned_alias)
-
-        row_dt = shanghai_datetime(row.update_time)
-        if row_dt is not None:
-            row_utc = row_dt.astimezone(UTC)
-            if latest_modified is None or row_utc > latest_modified:
-                latest_modified = row_utc
-
-    sorted_terms = sorted(terms)
-    body = ("\n".join(sorted_terms) + "\n") if sorted_terms else ""
-    strong_etag = f'"{hashlib.sha256(body.encode("utf-8")).hexdigest()}"'
-    last_modified = (latest_modified or _EPOCH_UTC).replace(microsecond=0)
-    return (body, strong_etag, last_modified)
-
-
 def _add_synonym_edge(mapping: dict[str, list[str]], source: str, target: str) -> None:
     """向同义词映射表安全追加一条去重且通过 ``spec_diff_veto`` 的展开边。"""
     src = source.strip()
@@ -512,7 +478,6 @@ __all__ = [
     "LEXICON_SYNONYM_DIMENSION",
     "LEXICON_TERM_DIMENSION",
     "bootstrap_corpus_lexicon",
-    "build_ik_ext_dict",
     "list_kb_synonyms",
     "load_kb_synonyms",
     "upsert_kb_synonym",

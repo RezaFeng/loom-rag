@@ -38,7 +38,7 @@ from app.schemas.mcp import JSONRPC_INVALID_PARAMS, get_mcp_tool_descriptors
 from app.services.publication.tables import persist_structured_tables_for_build
 from app.utils.html_table import table_grid_from_rows_and_meta
 from app.utils.uuid_tools import deterministic_uuid5, generate_uuid7
-from tests.fakes import DeterministicEmbeddingGateway, InMemoryOpenSearchGateway
+from tests.fakes import DeterministicEmbeddingGateway, InMemoryHybridVectorStore
 from tests.fakes.docpack_helper import index_test_chunks, write_test_docpack
 
 
@@ -48,7 +48,8 @@ def _make_settings(**overrides: Any) -> BaseConfig:
         "ENV": "test",
         "SECRET_KEY": "stage10-mcp-sdk-test-secret",
         "MCP_CURSOR_SECRET": "stage10-mcp-sdk-cursor-secret",
-        "OPENSEARCH_ENABLED": False,
+        "QDRANT_ENABLED": False,
+        "QDRANT_URL": "",
         "REDIS_ENABLED": False,
         "MODEL_GATEWAY_BASE_URL": "",
     }
@@ -67,12 +68,12 @@ def _headers(*, tenant_id: str = "tenant-sdk", kb_id: str = "kb-sdk", accept: st
     return hdrs
 
 
-def _seed_full_mcp_fixture(*, tenant_id: str, kb_id: str, settings: BaseConfig) -> tuple[str, str, InMemoryOpenSearchGateway]:
-    """写入支持全部 4 个防爆工具联调的文档、目录树、DocPack 切块与结构化表格，返回 ``(doc_uid, table_uid, fake_os)``。"""
+def _seed_full_mcp_fixture(*, tenant_id: str, kb_id: str, settings: BaseConfig) -> tuple[str, str, InMemoryHybridVectorStore]:
+    """写入支持全部 4 个防爆工具联调的文档、目录树、DocPack 切块与结构化表格，返回 ``(doc_uid, table_uid, fake_vs)``。"""
     doc_uid = generate_uuid7()
     build_uid = generate_uuid7()
     table_rows = [["item_name", "amount"]] + [[f"item-{i:02d}", f"{i * 10}元"] for i in range(1, 26)]
-    fake_os = InMemoryOpenSearchGateway()
+    fake_vs = InMemoryHybridVectorStore()
 
     async def _seed() -> str:
         storage = RustFSClient.from_settings(settings)
@@ -106,9 +107,9 @@ def _seed_full_mcp_fixture(*, tenant_id: str, kb_id: str, settings: BaseConfig) 
             build_uid=build_uid,
             chunks=[chunk],
         )
-        await index_test_chunks(fake_os, tenant_id=tenant_id, kb_id=kb_id, chunks=[chunk])
 
         async with db_session.AsyncSessionLocal() as session:
+            await index_test_chunks(fake_vs, tenant_id=tenant_id, kb_id=kb_id, chunks=[chunk], db=session)
             session.add(
                 KbDocument(
                     doc_uid=doc_uid,
@@ -206,7 +207,7 @@ def _seed_full_mcp_fixture(*, tenant_id: str, kb_id: str, settings: BaseConfig) 
             return str(persisted[0]["table_uid"])
 
     table_uid = asyncio.run(_seed())
-    return (doc_uid, table_uid, fake_os)
+    return (doc_uid, table_uid, fake_vs)
 
 
 def test_create_loom_mcp_server_returns_official_sdk_server_with_four_tools() -> None:
@@ -356,7 +357,7 @@ def test_mcp_endpoints_route_all_protocol_methods_and_four_tools_via_streamable_
     tenant_id = "tenant-sdk-e2e"
     kb_id = "kb-sdk-e2e"
     settings = _make_settings()
-    doc_uid, table_uid, fake_os = _seed_full_mcp_fixture(tenant_id=tenant_id, kb_id=kb_id, settings=settings)
+    doc_uid, table_uid, fake_vs = _seed_full_mcp_fixture(tenant_id=tenant_id, kb_id=kb_id, settings=settings)
 
     transport_calls = 0
     original_handle_request = StreamableHTTPServerTransport.handle_request
@@ -372,7 +373,7 @@ def test_mcp_endpoints_route_all_protocol_methods_and_four_tools_via_streamable_
     hdrs = _headers(tenant_id=tenant_id, kb_id=kb_id, accept=accept_header)
 
     with TestClient(app) as client:
-        app.state.opensearch_gateway = fake_os
+        app.state.vector_store = fake_vs
         app.state.model_gateway = DeterministicEmbeddingGateway()
         # 1. initialize
         init_resp = client.post(
@@ -489,9 +490,9 @@ def test_official_mcp_python_client_session_over_streamable_http(isolated_db: Pa
     tenant_id = "tenant-sdk-client"
     kb_id = "kb-sdk-client"
     settings = _make_settings()
-    doc_uid, table_uid, fake_os = _seed_full_mcp_fixture(tenant_id=tenant_id, kb_id=kb_id, settings=settings)
+    doc_uid, table_uid, fake_vs = _seed_full_mcp_fixture(tenant_id=tenant_id, kb_id=kb_id, settings=settings)
     app = create_app(settings)
-    app.state.opensearch_gateway = fake_os
+    app.state.vector_store = fake_vs
     app.state.model_gateway = DeterministicEmbeddingGateway()
 
     async def _run_client_session() -> None:

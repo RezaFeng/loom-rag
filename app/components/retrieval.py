@@ -2,8 +2,9 @@
 # @Time    : 2026-12-24 23:06:00
 # @Author  : yangyuexiong
 # @File    : retrieval.py
-"""版本化在线检索算子规格与可执行处理句柄集合（16 个标准检索算子）。"""
+"""版本化在线检索算子规格与可执行处理句柄集合（15 个标准检索算子，Qdrant 单引擎 + PG 在线证据）。"""
 
+import asyncio
 from collections.abc import Awaitable, Callable, Collection
 from typing import Any
 
@@ -11,8 +12,12 @@ from loguru import logger
 
 from app.core.custom_exception import CustomException
 from app.integrations.model_gateway import ModelGatewayClient
-from app.integrations.opensearch import OpenSearchGateway
-from app.pipelines.contracts import DocVisibilitySnapshot, EvidenceSet, QueryPlan, RecallHit
+from app.integrations.vector_store import (
+    DEFAULT_DENSE_VECTOR_DIM,
+    HybridVectorStore,
+    VectorCollectionTarget,
+)
+from app.pipelines.contracts import ChunkRecord, DocVisibilitySnapshot, EvidenceSet, QueryPlan, RecallHit
 from app.pipelines.registry import OperatorResourceBudget, OperatorSpec
 from app.profiles.policies import (
     POLICY_AMENDS_CO_RECALL,
@@ -21,11 +26,11 @@ from app.profiles.policies import (
 )
 from app.retrieval.citations import validate_and_pack_evidence
 from app.retrieval.fusion_dpp import fuse_adaptive_dbsf, fuse_rrf, rerank_cholesky_dpp
-from app.retrieval.opensearch_recall import (
-    search_opensearch_anchor,
-    search_opensearch_bm25,
-    search_opensearch_dense,
-    search_opensearch_hybrid,
+from app.retrieval.hybrid_recall import (
+    AnchorRecallCallback,
+    EvidenceHydrateCallback,
+    materialize_channel_hits,
+    run_hybrid_vector_batch_search,
 )
 from app.retrieval.query_ops import analyze_query, route_query_intent
 from app.retrieval.rerank_multihop import (
@@ -69,7 +74,7 @@ RETRIEVAL_OPERATOR_SPECS: tuple[OperatorSpec, ...] = (
         kind="retrieve",
         input_types=("query/v1",),
         output_type="query_plan/v1",
-        description="解析查询文号、条款、年份、同义词扩展与历史碎词兼容对",
+        description="解析查询文号、条款、年份与受控同义词扩展",
         default_params={},
         allowed_params=(),
         param_schema={},
@@ -108,7 +113,7 @@ RETRIEVAL_OPERATOR_SPECS: tuple[OperatorSpec, ...] = (
         kind="retrieve",
         input_types=("query_plan/v1",),
         output_type="ranked_list/v1",
-        description="基于 OpenSearch 的多字段加权 Okapi BM25 词法召回",
+        description="基于 Qdrant 原生 IDF 稀疏向量的中文单双字、同义词与标题拼音词法召回",
         default_params={
             "limit": 60,
         },
@@ -121,7 +126,7 @@ RETRIEVAL_OPERATOR_SPECS: tuple[OperatorSpec, ...] = (
             },
         },
         failure_semantics="fail_fast",
-        required_capabilities=("opensearch",),
+        required_capabilities=("vector_store",),
         resource_budget=OperatorResourceBudget(
             default_timeout_ms=3_000,
             max_timeout_ms=15_000,
@@ -133,7 +138,7 @@ RETRIEVAL_OPERATOR_SPECS: tuple[OperatorSpec, ...] = (
         kind="retrieve",
         input_types=("query_plan/v1",),
         output_type="ranked_list/v1",
-        description="基于 OpenSearch k-NN 的稠密向量语义召回",
+        description="基于 Qdrant 多租户局部子图 HNSW 的稠密向量语义召回",
         default_params={
             "limit": 60,
         },
@@ -158,32 +163,7 @@ RETRIEVAL_OPERATOR_SPECS: tuple[OperatorSpec, ...] = (
             },
         },
         failure_semantics="degrade_or_skip",
-        required_capabilities=("opensearch", "embedding"),
-        resource_budget=OperatorResourceBudget(
-            default_timeout_ms=3_000,
-            max_timeout_ms=15_000,
-            max_concurrency=8,
-        ),
-    ),
-    OperatorSpec(
-        op_id="recall.opensearch@1.0.0",
-        kind="retrieve",
-        input_types=("query_plan/v1",),
-        output_type="ranked_list/v1",
-        description="OpenSearch 一体化多字段混合召回（词法、锚点与稠密向量联合查询）",
-        default_params={
-            "limit": 60,
-        },
-        allowed_params=("limit",),
-        param_schema={
-            "limit": {
-                "type": "int",
-                "min": 1,
-                "max": 500,
-            },
-        },
-        failure_semantics="fail_fast",
-        required_capabilities=("opensearch",),
+        required_capabilities=("vector_store", "embedding"),
         resource_budget=OperatorResourceBudget(
             default_timeout_ms=3_000,
             max_timeout_ms=15_000,
@@ -195,7 +175,7 @@ RETRIEVAL_OPERATOR_SPECS: tuple[OperatorSpec, ...] = (
         kind="retrieve",
         input_types=("query_plan/v1",),
         output_type="ranked_list/v1",
-        description="基于 OpenSearch 的精确文号与条款号锚点保送召回",
+        description="基于 PostgreSQL kb_chunk_evidences 索引的精确文号与条款号锚点保送召回",
         default_params={
             "limit": 20,
         },
@@ -208,7 +188,7 @@ RETRIEVAL_OPERATOR_SPECS: tuple[OperatorSpec, ...] = (
             },
         },
         failure_semantics="degrade_or_skip",
-        required_capabilities=("opensearch",),
+        required_capabilities=("pg_visibility",),
         resource_budget=OperatorResourceBudget(
             default_timeout_ms=2_000,
             max_timeout_ms=10_000,
@@ -623,7 +603,7 @@ def _resolve_dense_vector(
     context: dict[str, Any],
     query_plan: QueryPlan,
 ) -> list[float] | None:
-    """提取可用于 OpenSearch k-NN 检索的稠密浮点向量。"""
+    """提取可用于 Qdrant 稠密检索的浮点向量。"""
     candidate = context.get("query_vector")
     if candidate is None:
         candidate = query_plan.query_vector
@@ -639,7 +619,7 @@ def _resolve_overfetch_limit(
     default_limit: int,
     max_limit: int = 500,
 ) -> int:
-    """结合 top_k 与 2× 过召回系数计算单次 OpenSearch 召回上限。"""
+    """结合 top_k 与 2× 过召回系数计算单次混合召回上限。"""
     requested = int(params.get("limit", default_limit))
     top_k_hint = int(context.get("top_k", 0) or 0)
     multiplier = max(1, int(context.get("recall_overfetch_multiplier", 2)))
@@ -657,25 +637,123 @@ def _get_mutable_visibility_map(context: dict[str, Any]) -> dict[str, DocVisibil
 
 
 def build_retrieve_handlers(
-    opensearch_gateway: OpenSearchGateway | None = None,
+    vector_store: HybridVectorStore | None = None,
     *,
     model_gateway: ModelGatewayClient | None = None,
     reranker_model: str = "",
+    evidence_hydrate_callback: EvidenceHydrateCallback | None = None,
+    anchor_recall_callback: AnchorRecallCallback | None = None,
     visibility_gate_callback: VisibilityGateCallback | None = None,
     amends_callback: AmendsCoRecallCallback | None = None,
     hierarchy_ref_walk_callback: HierarchyRefWalkCallback | None = None,
     active_policies: Collection[str] | None = None,
 ) -> dict[str, Callable[..., Any]]:
-    """构造在线检索流水线全部 16 个内置算子的可执行处理函数映射表（OpenSearch 单轨）。"""
+    """构造在线检索流水线全部 15 个内置算子的可执行处理函数映射表（Qdrant 单引擎 + PG 在线证据）。"""
 
-    def _require_opensearch() -> OpenSearchGateway:
-        if opensearch_gateway is None:
+    def _require_vector_store() -> HybridVectorStore:
+        if vector_store is None:
             raise CustomException(
                 status_code=503,
-                detail="OpenSearch 检索后端未配置，拒绝执行检索",
+                detail="Qdrant 混合检索引擎未配置，拒绝执行检索",
                 custom_code=50310,
+                data={"fail_closed": True, "error_code": "VECTOR_STORE_UNAVAILABLE"},
             )
-        return opensearch_gateway
+        return vector_store
+
+    def _resolve_target(context: dict[str, Any]) -> VectorCollectionTarget:
+        existing = context.get("vector_target")
+        if isinstance(existing, VectorCollectionTarget):
+            return existing
+        raw_gen = context.get("active_generation")
+        gen = int(raw_gen) if isinstance(raw_gen, int) and not isinstance(raw_gen, bool) and raw_gen >= 1 else 1
+        raw_dim = context.get("embedding_dim")
+        dim = int(raw_dim) if isinstance(raw_dim, int) and not isinstance(raw_dim, bool) and raw_dim > 0 else DEFAULT_DENSE_VECTOR_DIM
+        return VectorCollectionTarget(
+            tenant_id=str(context["tenant_id"]),
+            kb_id=str(context["kb_id"]),
+            generation=gen,
+            dimensions=dim,
+            model=str(context.get("embedding_model") or "embedding-default"),
+            allow_lexical_fallback=bool(context.get("_allow_lexical_fallback", True)),
+        )
+
+    async def _hydrate_point_ids(point_ids: list[str], context: dict[str, Any]) -> dict[str, ChunkRecord]:
+        if not point_ids:
+            return {}
+        if evidence_hydrate_callback is not None:
+            return await evidence_hydrate_callback(point_ids)
+        fallback_cb = context.get("_evidence_hydrate_callback")
+        if callable(fallback_cb):
+            return await fallback_cb(point_ids)
+        return {}
+
+    async def _execute_coalesced_hybrid_batch(
+        node_input: QueryPlan,
+        limit: int,
+        context: dict[str, Any],
+        *,
+        need_dense: bool,
+        need_sparse: bool,
+    ) -> tuple[list[RecallHit], list[RecallHit]]:
+        """将并发执行的稠密与稀疏召回合并为单次 Qdrant 批查 + 单次 PG 证据批取。"""
+        store = _require_vector_store()
+        target = _resolve_target(context)
+        tag_filters = list(context.get("tag_filters") or [])
+        exclude_build_uids = list(context.get("_exclude_build_uids") or [])
+        query_vector = _resolve_dense_vector(context, node_input)
+
+        coalesce_enabled = bool(context.get("_coalesce_hybrid_batch", False))
+        batch_key = "_hybrid_batch_task"
+
+        async def _run_batch(run_dense: bool, run_sparse: bool, batch_limit: int) -> tuple[list[RecallHit], list[RecallHit]]:
+            dense_vec = query_vector if (run_dense and query_vector is not None) else None
+            try:
+                batch_res = await run_hybrid_vector_batch_search(
+                    store,
+                    target=target,
+                    query_plan=node_input,
+                    dense_vector=dense_vec,
+                    include_sparse=run_sparse,
+                    limit=batch_limit,
+                    tag_filters=tag_filters,
+                    exclude_build_uids=exclude_build_uids,
+                )
+            except CustomException:
+                raise
+            except Exception as exc:
+                raise CustomException(
+                    status_code=503,
+                    detail=f"Qdrant 混合检索引擎不可用: {type(exc).__name__}",
+                    custom_code=50310,
+                    data={"fail_closed": True, "error_code": "VECTOR_STORE_UNAVAILABLE"},
+                ) from exc
+
+            ordered_ids: list[str] = []
+            seen: set[str] = set()
+            for pid, _ in (*batch_res.sparse_hits, *batch_res.dense_hits):
+                if pid not in seen:
+                    seen.add(pid)
+                    ordered_ids.append(pid)
+            hydrated = await _hydrate_point_ids(ordered_ids, context)
+            sparse_hits = materialize_channel_hits(batch_res.sparse_hits, hydrated, channel="bm25", limit=batch_limit)
+            dense_hits = materialize_channel_hits(batch_res.dense_hits, hydrated, channel="dense", limit=batch_limit)
+            return (sparse_hits, dense_hits)
+
+        if coalesce_enabled:
+            task = context.get(batch_key)
+            if not isinstance(task, asyncio.Task):
+                shared_limit = max(limit, int(context.get("_coalesce_hybrid_limit") or limit))
+                task = asyncio.create_task(
+                    _run_batch(
+                        run_dense=bool(context.get("_has_dense_recall", True)),
+                        run_sparse=bool(context.get("_has_sparse_recall", True)),
+                        batch_limit=shared_limit,
+                    ),
+                )
+                context[batch_key] = task
+            return await task
+
+        return await _run_batch(run_dense=need_dense, run_sparse=need_sparse, batch_limit=limit)
 
     def _handle_query_analyze(
         node_input: Any,
@@ -684,14 +762,7 @@ def build_retrieve_handlers(
     ) -> QueryPlan:
         """执行在线查询解析并写入上下文共享的 QueryPlan。"""
         del params
-        if isinstance(node_input, QueryPlan):
-            plan = node_input
-        else:
-            plan = analyze_query(
-                raw_query=str(node_input),
-                synonyms=context.get("synonyms"),
-                legacy_subtokens=context.get("legacy_subtokens"),
-            )
+        plan = node_input if isinstance(node_input, QueryPlan) else analyze_query(raw_query=str(node_input), synonyms=context.get("synonyms"))
         if plan.query_vector is None and context.get("query_vector") is not None:
             plan.query_vector = context.get("query_vector")
         context["_query_plan"] = plan
@@ -716,175 +787,78 @@ def build_retrieve_handlers(
         params: dict[str, Any],
         context: dict[str, Any],
     ) -> list[RecallHit]:
-        """基于 OpenSearch 单轨执行多字段加权 BM25 词法召回。"""
-        gateway = _require_opensearch()
+        """基于 Qdrant 原生 IDF 稀疏向量执行中文词法、同义词与标题拼音召回。"""
         limit = _resolve_overfetch_limit(params, context, default_limit=60, max_limit=500)
-        tenant_id = str(context["tenant_id"])
-        kb_id = str(context["kb_id"])
-        tag_filters = context.get("tag_filters")
-        raw_gen = context.get("active_generation")
-        active_generation = int(raw_gen) if isinstance(raw_gen, int) and not isinstance(raw_gen, bool) else None
-        exclude_build_uids = context.get("_exclude_build_uids")
-
-        try:
-            hits = await search_opensearch_bm25(
-                gateway,
-                tenant_id=tenant_id,
-                kb_id=kb_id,
-                query_plan=node_input,
-                limit=limit,
-                tag_filters=tag_filters,
-                generation=active_generation,
-                qdrant=context.get("qdrant"),
-                exclude_build_uids=exclude_build_uids,
-            )
-        except CustomException:
-            raise
-        except Exception as exc:
-            raise CustomException(
-                status_code=503,
-                detail=f"OpenSearch 检索后端不可用: {type(exc).__name__}",
-                custom_code=50310,
-            ) from exc
-
-        context.setdefault("_retrieval_backend", "opensearch")
-        return hits
+        sparse_hits, _ = await _execute_coalesced_hybrid_batch(
+            node_input,
+            limit,
+            context,
+            need_dense=False,
+            need_sparse=True,
+        )
+        context.setdefault("_retrieval_backend", "qdrant")
+        return sparse_hits[:limit]
 
     async def _handle_recall_dense(
         node_input: QueryPlan,
         params: dict[str, Any],
         context: dict[str, Any],
     ) -> list[RecallHit]:
-        """基于 OpenSearch 单轨执行稠密 k-NN 语义召回（在线向量服务不可用时显式降级跳过）。"""
-        gateway = _require_opensearch()
+        """基于 Qdrant 多租户 HNSW 执行稠密语义召回（按方案契约决定是否允许纯词法降级）。"""
+        _require_vector_store()
         limit = _resolve_overfetch_limit(params, context, default_limit=60, max_limit=500)
-        tenant_id = str(context["tenant_id"])
-        kb_id = str(context["kb_id"])
-        tag_filters = context.get("tag_filters")
         query_vector = _resolve_dense_vector(context, node_input)
-        raw_gen = context.get("active_generation")
-        active_generation = int(raw_gen) if isinstance(raw_gen, int) and not isinstance(raw_gen, bool) else None
-        exclude_build_uids = context.get("_exclude_build_uids")
+        target = _resolve_target(context)
 
         if query_vector is None:
-            target = context.get("qdrant")
-            if target and not target.allow_lexical_fallback:
-                raise CustomException(status_code=503, detail="方案要求语义召回，查询向量不可用", custom_code=50310)
+            if not target.allow_lexical_fallback:
+                raise CustomException(
+                    status_code=503,
+                    detail="方案要求语义召回且禁止词法降级，查询向量不可用",
+                    custom_code=50310,
+                    data={"fail_closed": True, "error_code": "SEMANTIC_REQUIRED_EMBEDDING_UNAVAILABLE"},
+                )
             if context.get("_embedding_unavailable"):
                 _record_degradation(context, "recall.dense_skipped:semantic_service_unavailable")
             return []
 
-        try:
-            hits = await search_opensearch_dense(
-                gateway,
-                tenant_id=tenant_id,
-                kb_id=kb_id,
-                query_plan=node_input,
-                limit=limit,
-                tag_filters=tag_filters,
-                query_vector=query_vector,
-                generation=active_generation,
-                qdrant=context.get("qdrant"),
-                exclude_build_uids=exclude_build_uids,
-            )
-        except CustomException:
-            raise
-        except Exception as exc:
-            target = context.get("qdrant")
-            if target and target.allow_lexical_fallback:
-                _record_degradation(context, "recall.dense_skipped:qdrant_unavailable")
-                return []
-            raise CustomException(
-                status_code=503,
-                detail=f"稠密检索后端不可用: {type(exc).__name__}",
-                custom_code=50310,
-            ) from exc
-
-        context.setdefault("_retrieval_backend", "opensearch")
-        return hits
-
-    async def _handle_recall_opensearch(
-        node_input: QueryPlan,
-        params: dict[str, Any],
-        context: dict[str, Any],
-    ) -> list[RecallHit]:
-        """执行 OpenSearch 单轨一体化混合召回。"""
-        gateway = _require_opensearch()
-        limit = _resolve_overfetch_limit(params, context, default_limit=60, max_limit=500)
-        tenant_id = str(context["tenant_id"])
-        kb_id = str(context["kb_id"])
-        tag_filters = context.get("tag_filters")
-        query_vector = _resolve_dense_vector(context, node_input)
-        raw_gen = context.get("active_generation")
-        active_generation = int(raw_gen) if isinstance(raw_gen, int) and not isinstance(raw_gen, bool) else None
-        exclude_build_uids = context.get("_exclude_build_uids")
-
-        try:
-            hits = await search_opensearch_hybrid(
-                gateway,
-                tenant_id=tenant_id,
-                kb_id=kb_id,
-                query_plan=node_input,
-                limit=limit,
-                tag_filters=tag_filters,
-                query_vector=query_vector,
-                generation=active_generation,
-                qdrant=context.get("qdrant"),
-                exclude_build_uids=exclude_build_uids,
-            )
-        except CustomException:
-            raise
-        except Exception as exc:
-            raise CustomException(
-                status_code=503,
-                detail=f"OpenSearch 检索后端不可用: {type(exc).__name__}",
-                custom_code=50310,
-            ) from exc
-
-        if context.get("qdrant"):
-            dense_hits = await _handle_recall_dense(node_input, params, context)
-            if dense_hits:
-                hits = fuse_rrf([hits, dense_hits], k=60)[:limit]
-        context.setdefault("_retrieval_backend", "opensearch")
-        return hits
+        _, dense_hits = await _execute_coalesced_hybrid_batch(
+            node_input,
+            limit,
+            context,
+            need_dense=True,
+            need_sparse=False,
+        )
+        context.setdefault("_retrieval_backend", "qdrant")
+        return dense_hits[:limit]
 
     async def _handle_recall_anchor(
         node_input: QueryPlan,
         params: dict[str, Any],
         context: dict[str, Any],
     ) -> list[RecallHit]:
-        """基于 OpenSearch 单轨执行精确文号与条款号锚点召回。"""
-        gateway = _require_opensearch()
+        """基于 PostgreSQL kb_chunk_evidences 索引执行精确文号与条款号锚点召回。"""
+        if not node_input.std_code and not node_input.clause_no:
+            return []
         limit = _resolve_overfetch_limit(params, context, default_limit=20, max_limit=100)
-        tenant_id = str(context["tenant_id"])
-        kb_id = str(context["kb_id"])
-        tag_filters = context.get("tag_filters")
-        raw_gen = context.get("active_generation")
-        active_generation = int(raw_gen) if isinstance(raw_gen, int) and not isinstance(raw_gen, bool) else None
-        exclude_build_uids = context.get("_exclude_build_uids")
-
+        tag_filters = list(context.get("tag_filters") or [])
+        exclude_build_uids = list(context.get("_exclude_build_uids") or [])
+        callback = anchor_recall_callback or context.get("_anchor_recall_callback")
+        if callback is None:
+            return []
         try:
-            hits = await search_opensearch_anchor(
-                gateway,
-                tenant_id=tenant_id,
-                kb_id=kb_id,
-                query_plan=node_input,
-                limit=limit,
-                tag_filters=tag_filters,
-                generation=active_generation,
-                qdrant=context.get("qdrant"),
-                exclude_build_uids=exclude_build_uids,
-            )
+            hits = await callback(node_input, limit, tag_filters, exclude_build_uids)
         except CustomException:
             raise
         except Exception as exc:
             raise CustomException(
                 status_code=503,
-                detail=f"OpenSearch 检索后端不可用: {type(exc).__name__}",
+                detail=f"PG 精确文号锚点召回不可用: {type(exc).__name__}",
                 custom_code=50310,
+                data={"fail_closed": True, "error_code": "PG_ANCHOR_UNAVAILABLE"},
             ) from exc
 
-        context.setdefault("_retrieval_backend", "opensearch")
+        context.setdefault("_retrieval_backend", "qdrant")
         return hits
 
     async def _handle_gate_pg_visibility(
@@ -1110,13 +1084,10 @@ def build_retrieve_handlers(
             return hits
 
         context["_multihop_terms"] = list(expansion_terms)
-        tenant_id = str(context["tenant_id"])
-        kb_id = str(context["kb_id"])
         tag_filters = context.get("tag_filters")
         hop_plan = QueryPlan(
             raw_query=" ".join(expansion_terms),
             expanded_terms=list(expansion_terms),
-            legacy_phrase_pairs=[],
             std_code=None,
             clause_no=None,
             year=plan.year,
@@ -1124,28 +1095,29 @@ def build_retrieve_handlers(
             detected_tags=list(plan.detected_tags),
         )
 
-        raw_gen = context.get("active_generation")
-        active_generation = int(raw_gen) if isinstance(raw_gen, int) and not isinstance(raw_gen, bool) else None
-        exclude_build_uids = context.get("_exclude_build_uids")
-        gateway = _require_opensearch()
+        store = _require_vector_store()
+        target = _resolve_target(context)
+        exclude_build_uids = list(context.get("_exclude_build_uids") or [])
         try:
-            raw_hop_hits = await search_opensearch_bm25(
-                gateway,
-                tenant_id=tenant_id,
-                kb_id=kb_id,
+            hop_batch = await run_hybrid_vector_batch_search(
+                store,
+                target=target,
                 query_plan=hop_plan,
+                dense_vector=None,
+                include_sparse=True,
                 limit=limit,
-                tag_filters=tag_filters,
-                generation=active_generation,
-                qdrant=context.get("qdrant"),
+                tag_filters=list(tag_filters or []),
                 exclude_build_uids=exclude_build_uids,
             )
+            hop_ids = [pid for pid, _ in hop_batch.sparse_hits]
+            hop_hydrated = await _hydrate_point_ids(hop_ids, context)
+            raw_hop_hits = materialize_channel_hits(hop_batch.sparse_hits, hop_hydrated, channel="bm25", limit=limit)
         except CustomException:
             raise
         except Exception as exc:
             raise CustomException(
                 status_code=503,
-                detail=f"OpenSearch stat_multihop 检索后端不可用: {type(exc).__name__}",
+                detail=f"Qdrant stat_multihop 检索后端不可用: {type(exc).__name__}",
                 custom_code=50310,
             ) from exc
 
@@ -1290,7 +1262,6 @@ def build_retrieve_handlers(
         "query.route@1.0.0": _handle_query_route,
         "recall.bm25@1.0.0": _handle_recall_bm25,
         "recall.dense@1.0.0": _handle_recall_dense,
-        "recall.opensearch@1.0.0": _handle_recall_opensearch,
         "recall.anchor@1.0.0": _handle_recall_anchor,
         "gate.pg_visibility@1.0.0": _handle_gate_pg_visibility,
         "fusion.rrf@1.0.0": _handle_fusion_rrf,
@@ -1308,6 +1279,8 @@ def build_retrieve_handlers(
 __all__ = [
     "RETRIEVAL_OPERATOR_SPECS",
     "AmendsCoRecallCallback",
+    "AnchorRecallCallback",
+    "EvidenceHydrateCallback",
     "HierarchyRefWalkCallback",
     "VisibilityGateCallback",
     "build_retrieve_handlers",

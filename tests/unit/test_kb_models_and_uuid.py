@@ -36,6 +36,7 @@ EXPECTED_KB_TABLES = {
     "kb_doc_builds",
     "kb_active_pointers",
     "kb_doc_trees",
+    "kb_chunk_evidences",
     "kb_tables_meta",
     "kb_outbox_events",
     "kb_concepts",
@@ -52,9 +53,9 @@ CHINESE_CHAR_PATTERN = re.compile(r"[\u4e00-\u9fff]")
 
 
 def test_all_kb_tables_registered_with_chinese_comments_and_no_fk() -> None:
-    """验证 PR14 退役 kb_doc_chunks 后 27 张规范核心表均已注册、表与列均含中文注释且无任何数据库物理外键。"""
+    """验证 PR23 引入 kb_chunk_evidences 后 28 张规范核心表均已注册、表与列均含中文注释且无任何数据库物理外键。"""
     registered_tables = set(Base.metadata.tables.keys())
-    assert len(EXPECTED_KB_TABLES) == 27
+    assert len(EXPECTED_KB_TABLES) == 28
     assert EXPECTED_KB_TABLES == {t for t in registered_tables if t.startswith("kb_")}
 
     for table_name in sorted(EXPECTED_KB_TABLES):

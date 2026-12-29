@@ -38,6 +38,7 @@ from app.pipelines.templates import (
     DEFAULT_HYBRID_RETRIEVE_PIPELINE,
     DEFAULT_LEXICAL_RETRIEVE_PIPELINE,
     DEFAULT_PDF_INGEST_PIPELINE,
+    DEFAULT_RELEASE_DEFINITION,
     INGEST_PIPELINE_TEMPLATES,
     RETRIEVE_PIPELINE_TEMPLATES,
     resolve_pipeline_reference,
@@ -50,7 +51,7 @@ from app.services.releases import (
 from tests.fakes import (
     DeterministicEmbeddingGateway,
     FakeMineruClient,
-    InMemoryOpenSearchGateway,
+    InMemoryHybridVectorStore,
     build_scanned_pdf_bytes,
     decode_paddle_payload_page_count,
     paddle_block,
@@ -361,6 +362,7 @@ def test_document_service_wires_heartbeat_and_prefer_layout_into_claimed_ingest(
                     "retrieve_profiles": {
                         "default": "enterprise-hybrid@1",
                     },
+                    "index_contract": dict(DEFAULT_RELEASE_DEFINITION["index_contract"]),
                 },
             )
             submit_res = await submit_with_test_worker(
@@ -382,7 +384,7 @@ def test_document_service_wires_heartbeat_and_prefer_layout_into_claimed_ingest(
                 run_uid=submit_res["run_uid"],
                 storage_client=storage,
                 vision_registry=vision_registry,
-                opensearch_gateway=InMemoryOpenSearchGateway(),
+                vector_store=InMemoryHybridVectorStore(),
                 model_gateway=DeterministicEmbeddingGateway(dimensions=cfg.MODEL_EMBEDDING_DIMENSIONS),
                 window_budget=WindowBudgetConfig(max_window_pages=2),
                 settings=cfg,

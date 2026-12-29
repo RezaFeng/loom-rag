@@ -48,15 +48,13 @@ x-app-common: &app-common
     RUSTFS_BUCKET_RAW: ${RUSTFS_BUCKET_RAW:-kb-raw}
     RUSTFS_BUCKET_DOCPACK: ${RUSTFS_BUCKET_DOCPACK:-kb-docpack}
     RUSTFS_BUCKET_PARQUET: ${RUSTFS_BUCKET_PARQUET:-kb-parquet}
-    VECTOR_DEFAULT_PROVIDER: ${VECTOR_DEFAULT_PROVIDER:-opensearch}
-    QDRANT_URL: ${QDRANT_URL:-}
+    VECTOR_DEFAULT_PROVIDER: ${VECTOR_DEFAULT_PROVIDER:-qdrant}
+    QDRANT_ENABLED: ${QDRANT_ENABLED:-true}
+    QDRANT_URL: ${QDRANT_URL:-http://qdrant:6333}
+    QDRANT_GRPC_PORT: ${QDRANT_GRPC_PORT:-6334}
+    QDRANT_PREFER_GRPC: ${QDRANT_PREFER_GRPC:-false}
     QDRANT_API_KEY: ${QDRANT_API_KEY:-}
     QDRANT_TIMEOUT_SECONDS: ${QDRANT_TIMEOUT_SECONDS:-10}
-    OPENSEARCH_ENABLED: "true"
-    OPENSEARCH_HOSTS: '["http://opensearch:9200"]'
-    OPENSEARCH_USERNAME: ${OPENSEARCH_USERNAME:-}
-    OPENSEARCH_PASSWORD: ${OPENSEARCH_PASSWORD:-}
-    OPENSEARCH_VERIFY_CERTS: "false"
     KB_MAX_CONCURRENT_UPLOADS: ${KB_MAX_CONCURRENT_UPLOADS:-4}
     KB_BULK_MAX_PENDING_PER_TENANT: ${KB_BULK_MAX_PENDING_PER_TENANT:-10000}
     KB_BULK_ADMISSION_LEASE_SECONDS: ${KB_BULK_ADMISSION_LEASE_SECONDS:-300}
@@ -153,35 +151,24 @@ services:
       start_period: 10s
 
   qdrant:
-    profiles: ["qdrant"]
-    image: mirror.gcr.io/qdrant/qdrant@sha256:53d8c371bc3ae99e4353897ee594bfcfab7f72c4925f74471ebb34d9f6103a3e
-    restart: unless-stopped
-    environment:
-      QDRANT__TELEMETRY_DISABLED: "true"
-      QDRANT__SERVICE__API_KEY: ${QDRANT_API_KEY:-}
-    volumes:
-      - qdrant_data:/qdrant/storage
-
-  opensearch:
-    image: ${RAGPRO_OPENSEARCH_IMAGE:-public.ecr.aws/opensearchproject/opensearch:3.10.1@sha256:e4376b22e50c281676aba06a35eefcb28c6481d956ac751c71f2a4551eb4a108}
+    image: ${RAGPRO_QDRANT_IMAGE:-mirror.gcr.io/qdrant/qdrant:v1.21.0@sha256:2cbc4543e574deb7df55e41eea0acfe577765ed5c3eebd850e9b6000466aeb23}
     pull_policy: if_not_present
     restart: unless-stopped
     environment:
-      discovery.type: "single-node"
-      DISABLE_SECURITY_PLUGIN: "true"
-      DISABLE_INSTALL_DEMO_CONFIG: "true"
-      OPENSEARCH_JAVA_OPTS: ${OPENSEARCH_JAVA_OPTS:--Xms512m -Xmx512m}
-      bootstrap.memory_lock: "false"
+      QDRANT__TELEMETRY_DISABLED: "true"
+      QDRANT_API_KEY: ${QDRANT_API_KEY:-}
+    entrypoint: ["bash", "-c", "if [ -n \"$$QDRANT_API_KEY\" ]; then export QDRANT__SERVICE__API_KEY=\"$$QDRANT_API_KEY\"; fi; exec ./entrypoint.sh"]
     ports:
-      - "${RAGPRO_OPENSEARCH_PORT:-29200}:9200"
+      - "${RAGPRO_QDRANT_PORT:-26333}:6333"
+      - "${RAGPRO_QDRANT_GRPC_PORT:-26334}:6334"
     volumes:
-      - opensearch310_data:/usr/share/opensearch/data
+      - qdrant_data:/qdrant/storage
     healthcheck:
-      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9200/ | grep -Eq '\"number\" *: *\"3[.]10[.]1\"' && curl -fsS http://127.0.0.1:9200/_cluster/health | grep -Eq '\"status\":\"(green|yellow)\"'"]
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/6333 && printf \"GET /readyz HTTP/1.0\\r\\nHost: 127.0.0.1\\r\\n\\r\\n\" >&3 && cat <&3 | grep -q \"200 OK\"'"]
       interval: 5s
       timeout: 5s
-      retries: 30
-      start_period: 15s
+      retries: 20
+      start_period: 10s
 
   init:
     <<: *app-common
@@ -194,7 +181,7 @@ services:
         condition: service_healthy
       rustfs:
         condition: service_healthy
-      opensearch:
+      qdrant:
         condition: service_healthy
 
   api:
@@ -212,7 +199,7 @@ services:
         condition: service_healthy
       rustfs:
         condition: service_healthy
-      opensearch:
+      qdrant:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/v1/health/live', timeout=3)"]
@@ -235,7 +222,7 @@ services:
         condition: service_healthy
       rustfs:
         condition: service_healthy
-      opensearch:
+      qdrant:
         condition: service_healthy
 
   worker-p2:
@@ -252,7 +239,7 @@ services:
         condition: service_healthy
       rustfs:
         condition: service_healthy
-      opensearch:
+      qdrant:
         condition: service_healthy
 
   worker-maintenance:
@@ -268,7 +255,7 @@ services:
         condition: service_healthy
       rustfs:
         condition: service_healthy
-      opensearch:
+      qdrant:
         condition: service_healthy
 
   beat:
@@ -297,5 +284,4 @@ volumes:
   pg19_data:
   redis_data:
   rustfs_data:
-  opensearch310_data:
   qdrant_data:

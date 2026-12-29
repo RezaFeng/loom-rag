@@ -61,6 +61,18 @@ RETIRED = {
     "persist_build_dense_vectors",
     "_load_bounded_allowed_build_uids",
     "LocalHydrationCallback",
+    "OpenSearchGateway",
+    "opensearch_recall",
+    "build_chunk_index_name",
+    "build_chunk_index_body",
+    "build_chunk_index_document",
+    "build_ik_ext_dict",
+    "legacy_subtokens",
+    "legacy_phrase_pairs",
+    "DEFAULT_OPENSEARCH_RETRIEVE_PIPELINE",
+    "InMemoryOpenSearchGateway",
+    "ExistingIndexGateway",
+    "OpenSearchTestClient",
 }
 WORKER_ENTRIES = {"execute_claimed_ingest_run", "execute_ingest_job", "run_ingest_task"}
 
@@ -127,6 +139,10 @@ def cutover_errors(path: str, tree: ast.Module, stage: int = 0) -> list[str]:
                 or "directories.json" in node.value
                 or "credentials.json" in node.value
                 or ".f32.bin" in node.value
+                or "ik-ext-dict" in node.value
+                or "opensearch-hybrid" in node.value
+                or node.value.startswith("kb_lex_")
+                or node.value.startswith("kb_chunks_")
             )
         ):
             errors.append(f"{path}:{node.lineno} 已退役的执行分支或演练旁路 {node.value}")
@@ -391,6 +407,12 @@ def test_no_retired_paths() -> None:
         ("app/services/operations/service.py", "async def update_qos_policy(db=None, *, day_bulk_quota=1): pass"),
         ("app/services/ingestion/transitions.py", 'if os.getenv("KB_REHEARSAL_BYPASS"): pass'),
         ("app/services/publication/transitions.py", 'mode = "BYPASS_FENCING"'),
+        ("app/services/publication/indexer.py", "from app.integrations.opensearch import OpenSearchGateway"),
+        ("app/api/v1/routes/lexicon.py", 'route = "/v1/lexicon/ik-ext-dict"'),
+        ("app/services/vocabulary/lexicon.py", "async def build_ik_ext_dict(): pass"),
+        ("app/retrieval/query_ops.py", "def legacy_subtokens(q): return []"),
+        ("app/pipelines/templates.py", 'profile = "opensearch-hybrid"'),
+        ("app/services/publication/targets.py", 'idx = "kb_lex_demo"'),
     ],
 )
 def test_reintroduced_paths_are_detected(path: str, source: str) -> None:

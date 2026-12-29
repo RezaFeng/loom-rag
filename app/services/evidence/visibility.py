@@ -73,7 +73,7 @@ def raise_index_unavailable(
         detail="检索引擎不可用，已按 fail-closed 策略拒绝检索请求",
         custom_code=50310,
         data={
-            "error_code": "OPENSEARCH_UNAVAILABLE",
+            "error_code": "VECTOR_STORE_UNAVAILABLE",
             "stage": stage,
             "retryable": True,
             "trace_id": resolved_trace,

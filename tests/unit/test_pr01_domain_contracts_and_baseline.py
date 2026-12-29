@@ -139,7 +139,7 @@ def _make_baseline_settings() -> BaseConfig:
                 },
             },
         ),
-        OPENSEARCH_ENABLED=False,
+        QDRANT_ENABLED=False,
         REDIS_ENABLED=False,
         RUSTFS_ENABLED=False,
         MODEL_GATEWAY_BASE_URL="",
@@ -303,7 +303,7 @@ def test_pr01_ac02_nine_business_domains_and_exclusive_table_ownership() -> None
 
     overlap = set(CURRENT_TABLE_OWNERSHIP.keys()) & set(PLANNED_TABLE_OWNERSHIP.keys())
     assert not overlap, f"现存表与规划表存在命名重叠: {sorted(overlap)}"
-    assert len(CURRENT_TABLE_OWNERSHIP) == 27
+    assert len(CURRENT_TABLE_OWNERSHIP) == 28
     assert CURRENT_TABLE_OWNERSHIP["kb_raw_objects"] == DomainName.DOCUMENTS
     assert len(PLANNED_TABLE_OWNERSHIP) == 0
     assert len(ALL_TABLE_OWNERSHIP) == len(CURRENT_TABLE_OWNERSHIP) + len(PLANNED_TABLE_OWNERSHIP)
@@ -869,7 +869,7 @@ def test_pr01_ac07_external_protocols_mcp_openapi_and_15_examples(isolated_db: P
         SECRET_KEY="pr01-protocol-replay-secret",
         MCP_CURSOR_SECRET="pr01-protocol-replay-cursor-secret",
         AUTH_MODE=AuthMode.DEV_PASSTHROUGH,
-        OPENSEARCH_ENABLED=False,
+        QDRANT_ENABLED=False,
         REDIS_ENABLED=False,
         RUSTFS_ENABLED=False,
         MODEL_GATEWAY_BASE_URL="",
@@ -1081,7 +1081,7 @@ def test_pr01_ac08_alembic_stateful_migration_0003_to_0004_and_downgrade(tmp_pat
     # 再次升级 0003 -> head
     alembic_command.upgrade(alembic_cfg, "head")
     with sqlite3.connect(db_file) as conn:
-        assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == ("0013_pr21_backfill_cursor",)
+        assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == ("0014_pr23_qdrant_chunk_evidences",)
         assert conn.execute("SELECT COUNT(*) FROM kb_documents WHERE tenant_id='tenant-mig'").fetchone() == (1,)
 
 

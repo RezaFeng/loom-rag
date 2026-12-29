@@ -310,7 +310,6 @@ class QueryPlan:
 
     raw_query: str
     expanded_terms: list[str]
-    legacy_phrase_pairs: list[tuple[str, str]] = field(default_factory=list)
     std_code: str | None = None
     clause_no: str | None = None
     year: int | None = None

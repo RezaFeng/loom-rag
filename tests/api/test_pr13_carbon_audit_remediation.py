@@ -9,10 +9,10 @@ from __future__ import annotations
 import asyncio
 import copy
 import io
-import json
 import math
 import time
 import zipfile
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -36,9 +36,14 @@ from app.core.lifespan import validate_startup_security
 from app.db import session as db_session
 from app.documents.precheck import precheck_upload, precheck_upload_file
 from app.integrations.model_gateway import ModelGatewayClient
-from app.integrations.opensearch import DENSE_VECTOR_FIELD
 from app.integrations.qos import LUA_ACQUIRE_LEASE, QoSGovernor
 from app.integrations.storage import RustFSClient
+from app.integrations.vector_store import (
+    ALLOWED_PAYLOAD_SCALAR_KEYS,
+    HybridSearchBatchResult,
+    HybridVectorPoint,
+    VectorCollectionTarget,
+)
 from app.integrations.vision_spi import PaddleOCRProvider, VisionProviderRegistry
 from app.main import app
 from app.models.document import KbActivePointer, KbDocBuild, KbDocument
@@ -47,16 +52,16 @@ from app.ontology.ast_evaluator import evaluate_ast_expression, validate_ast_exp
 from app.ontology.process_engine import ExecutableRuleSpec, ProcessSpec, evaluate_process_verification
 from app.pipelines.contracts import ChunkRecord, QueryPlan
 from app.pipelines.templates import DEFAULT_RELEASE_DEFINITION
-from app.retrieval.opensearch_recall import search_opensearch_dense
+from app.retrieval.hybrid_recall import run_hybrid_vector_batch_search
 from app.services.document_service import reconcile_orphan_objects
-from app.services.publication.indexer import build_chunk_index_document, index_and_verify_build
+from app.services.publication.indexer import build_hybrid_vector_point, index_and_verify_build
 from app.services.releases.service import (
     activate_kb_release,
     ensure_default_binding,
     publish_kb_release,
     register_immutable_release,
 )
-from tests.fakes import paddle_block, paddle_layout_response
+from tests.fakes import DeterministicEmbeddingGateway, InMemoryHybridVectorStore, paddle_block, paddle_layout_response
 
 
 def _make_gateway_headers(
@@ -107,12 +112,10 @@ def test_p0_sec_01_gateway_hmac_binding_and_write_rbac(
     del isolated_db
     gw_secret = "gw-secret-test-key-with-sufficient-entropy-0123456789"
 
-    from tests.fakes import DeterministicEmbeddingGateway, InMemoryOpenSearchGateway
-
     with TestClient(app) as client:
         monkeypatch.setattr(app.state.settings, "AUTH_MODE", AuthMode.GATEWAY_HMAC)
         monkeypatch.setattr(app.state.settings, "AUTH_GATEWAY_HMAC_SECRET", gw_secret)
-        monkeypatch.setattr(app.state, "opensearch_gateway", InMemoryOpenSearchGateway(), raising=False)
+        monkeypatch.setattr(app.state, "vector_store", InMemoryHybridVectorStore(), raising=False)
         monkeypatch.setattr(app.state, "model_gateway", DeterministicEmbeddingGateway(), raising=False)
         # 1. 合法 retrieve_only 签名调用写接口必须 403/40302
         ro_headers = _make_gateway_headers(
@@ -451,8 +454,9 @@ def test_p0_arch_01_04_readonly_get_and_incompatible_release_409(isolated_db: Pa
     asyncio.run(_verify_and_test_release())
 
 
-def test_p0_perf_01_and_p1_search_01_bulk_chunking_413_split_and_hnsw_prefilter() -> None:
-    """[P0-PERF-01 + P1-SEARCH-01] 验证 Bulk 按条数/413 自动拆批、向量 L2 归一化与 FAISS HNSW pre-filter。"""
+def test_p0_perf_01_and_p1_search_01_bulk_chunking_and_vector_l2_prefilter(isolated_db: Path) -> None:
+    """[P0-PERF-01 + P1-SEARCH-01] 验证 Qdrant 分批写入、零正文载荷纯洁性、稠密向量 L2 归一化与无 build_uid 白名单下推。"""
+    del isolated_db
     chunks = [
         ChunkRecord(
             chunk_uid=f"chunk-{idx:04d}",
@@ -478,60 +482,63 @@ def test_p0_perf_01_and_p1_search_01_bulk_chunking_413_split_and_hnsw_prefilter(
         for idx in range(250)
     ]
 
-    # 验证 L2 归一化
-    doc_payload = build_chunk_index_document(chunks[0], generation=1, dense_vector=[3.0, 4.0, 0.0, 0.0])
-    vec = doc_payload[DENSE_VECTOR_FIELD]
+    # 验证入库点 L2 归一化与零正文白名单载荷
+    point = build_hybrid_vector_point(chunks[0], generation=1, dense_vector=[3.0, 4.0, 0.0, 0.0])
+    vec = point.dense_vector
     assert math.isclose(math.sqrt(sum(v * v for v in vec)), 1.0, rel_tol=1e-6)
     assert math.isclose(vec[0], 0.6, rel_tol=1e-6)
     assert math.isclose(vec[1], 0.8, rel_tol=1e-6)
+    assert set(point.to_scalar_payload().keys()) <= ALLOWED_PAYLOAD_SCALAR_KEYS
 
-    class _SplittingFakeOpenSearch:
+    class _InspectingVectorStore(InMemoryHybridVectorStore):
         def __init__(self) -> None:
-            self.bulk_sizes: list[int] = []
-            self.docs: dict[str, dict[str, Any]] = {}
-            self.recorded_queries: list[dict[str, Any]] = []
-            self._triggered_413 = False
+            super().__init__()
+            self.upsert_batch_sizes: list[int] = []
+            self.recorded_dense_queries: list[list[float]] = []
 
-        async def ensure_index(self, *, index: str, body: dict[str, Any]) -> bool:
-            del index, body
-            return True
+        async def upsert_points(
+            self,
+            target: VectorCollectionTarget,
+            points: Sequence[HybridVectorPoint],
+        ) -> None:
+            self.upsert_batch_sizes.append(len(points))
+            await super().upsert_points(target, points)
 
-        async def bulk_write(self, body: list[dict[str, Any]], *, refresh: bool = False) -> dict[str, Any]:
-            del refresh
-            item_count = len(body) // 2
-            # 模拟首个超过 150 条的批次触发 HTTP 413 Request Entity Too Large
-            if not self._triggered_413 and item_count > 150:
-                self._triggered_413 = True
-                err = RuntimeError("413 Request Entity Too Large")
-                err.status_code = 413  # type: ignore[attr-defined]
-                raise err
-            self.bulk_sizes.append(item_count)
-            items = []
-            for pos in range(0, len(body), 2):
-                doc_id = body[pos]["index"]["_id"]
-                self.docs[doc_id] = dict(body[pos + 1])
-                items.append({"index": {"_id": doc_id, "status": 201}})
-            return {"errors": False, "items": items}
+        async def search_hybrid(
+            self,
+            target: VectorCollectionTarget,
+            *,
+            dense_vector: Sequence[float] | None,
+            sparse_vector: Mapping[int, float] | None,
+            limit: int,
+            tag_filters: Sequence[str] = (),
+            exclude_build_uids: Sequence[str] = (),
+        ) -> HybridSearchBatchResult:
+            if dense_vector is not None:
+                self.recorded_dense_queries.append([float(v) for v in dense_vector])
+            return await super().search_hybrid(
+                target,
+                dense_vector=dense_vector,
+                sparse_vector=sparse_vector,
+                limit=limit,
+                tag_filters=tag_filters,
+                exclude_build_uids=exclude_build_uids,
+            )
 
-        async def refresh_index(self, *, index: str) -> dict[str, Any]:
-            del index
-            return {"_shards": {"successful": 1}}
-
-        async def search_documents(self, *, index: str, body: dict[str, Any]) -> dict[str, Any]:
-            del index
-            self.recorded_queries.append(body)
-            hits = [{"_id": did, "_score": 1.0, "_source": src} for did, src in self.docs.items()]
-            size = int(body.get("size", 10))
-            return {"hits": {"total": {"value": len(hits)}, "hits": hits[:size]}}
-
-    from tests.fakes import DeterministicEmbeddingGateway
-
-    fake_os = _SplittingFakeOpenSearch()
+    fake_vs = _InspectingVectorStore()
     fake_embed = DeterministicEmbeddingGateway(dimensions=8)
+    target = VectorCollectionTarget(
+        tenant_id="t-bulk",
+        kb_id="kb-bulk",
+        generation=1,
+        dimensions=8,
+        model="test-embed-8d",
+        allow_lexical_fallback=True,
+    )
 
     async def _run() -> None:
         res = await index_and_verify_build(
-            fake_os,  # type: ignore[arg-type]
+            fake_vs,
             tenant_id="t-bulk",
             kb_id="kb-bulk",
             doc_uid="doc-bulk",
@@ -539,30 +546,29 @@ def test_p0_perf_01_and_p1_search_01_bulk_chunking_413_split_and_hnsw_prefilter(
             generation=1,
             build_uid="build-bulk-1",
             chunks=chunks,
+            target=target,
             model_gateway=fake_embed,  # type: ignore[arg-type]
             embedding_model="test-embed-8d",
             embedding_dim=8,
         )
         assert res.verified is True
-        # 250 条先按 200+50 拆批，200 条触 413 再二分为 100+100，最终 3 批 [100, 100, 50]
-        assert fake_os.bulk_sizes == [100, 100, 50]
+        # 250 条按每批 128 条稳定拆批为 [128, 122]
+        assert fake_vs.upsert_batch_sizes == [128, 122]
 
-        # 验证 search_opensearch_dense 使用 FAISS HNSW knn.dense_vec.filter pre-filter 且向量已 L2 归一化（零 build_uid 白名单）
-        fake_os.recorded_queries.clear()
-        await search_opensearch_dense(
-            fake_os,  # type: ignore[arg-type]
-            tenant_id="t-bulk",
-            kb_id="kb-bulk",
+        # 验证 run_hybrid_vector_batch_search 对查询向量 L2 归一化，且首轮零 build_uid 白名单下推
+        fake_vs.search_history.clear()
+        fake_vs.recorded_dense_queries.clear()
+        await run_hybrid_vector_batch_search(
+            fake_vs,
+            target=target,
             query_plan=QueryPlan(raw_query="bulk spec", intent="general", expanded_terms=[]),
+            dense_vector=[3.0, 4.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            include_sparse=True,
             limit=5,
-            query_vector=[3.0, 4.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-            generation=1,
         )
-        assert len(fake_os.recorded_queries) == 1
-        knn_spec = fake_os.recorded_queries[0]["query"]["bool"]["must"][0]["knn"][DENSE_VECTOR_FIELD]
-        assert "filter" in knn_spec
-        assert "build_uid" not in json.dumps(knn_spec["filter"])
-        assert math.isclose(math.sqrt(sum(v * v for v in knn_spec["vector"])), 1.0, rel_tol=1e-6)
+        assert len(fake_vs.recorded_dense_queries) == 1
+        assert math.isclose(math.sqrt(sum(v * v for v in fake_vs.recorded_dense_queries[0])), 1.0, rel_tol=1e-6)
+        assert fake_vs.search_history[0]["exclude_build_uids"] == []
 
     asyncio.run(_run())
 

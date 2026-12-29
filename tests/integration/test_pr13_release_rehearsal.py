@@ -2,7 +2,7 @@
 # @Time    : 2026-12-27 04:00:00
 # @Author  : yangyuexiong
 # @File    : test_pr13_release_rehearsal.py
-"""PR13 生产上线演练真实集成套件（PG + RustFS + OpenSearch + Headless Chrome，覆盖 PR13-AC02..AC10）。"""
+"""PR13 生产上线演练真实集成套件（PG + RustFS + Qdrant + Headless Chrome，覆盖 PR13-AC02..AC10）。"""
 
 from __future__ import annotations
 
@@ -44,12 +44,13 @@ from app.core.enums import (
     QoSPriority,
 )
 from app.core.transitions import IndexVerificationProof, default_clock, normalize_clock_time
-from app.integrations.opensearch import BulkClassification, BulkItemFailure, OpenSearchGateway, build_chunk_index_name
+from app.integrations.qdrant import QdrantHybridVectorStore
 from app.integrations.qos import QoSGovernor
 from app.integrations.storage import RustFSClient
+from app.integrations.vector_store import VectorCollectionTarget
 from app.main import create_app
 from app.models.access import KbAuditLog
-from app.models.document import KbIngestRun
+from app.models.document import KbChunkEvidence, KbIngestRun
 from app.retrieval.citations import index_citations_by_ref_id
 from app.services.access import create_api_credential, revoke_api_credential
 from app.services.catalog import create_knowledge_base
@@ -73,7 +74,7 @@ from app.services.releases import (
     start_generation_backfill,
     switch_binding_generation,
 )
-from app.utils.uuid_tools import generate_uuid7
+from app.utils.uuid_tools import deterministic_uuid5, generate_uuid7
 from tests.fakes import DeterministicEmbeddingGateway
 from tests.fixtures.pr01_baseline.samples import (
     FIXTURE_DIR,
@@ -84,7 +85,7 @@ from tests.fixtures.pr01_baseline.samples import (
 
 pytestmark = pytest.mark.skipif(
     os.getenv("KB_RUN_REAL_INTEGRATION") != "1",
-    reason="仅在显式开启 KB_RUN_REAL_INTEGRATION=1 的真实 PG + RustFS + OpenSearch 集成环境运行",
+    reason="仅在显式开启 KB_RUN_REAL_INTEGRATION=1 的真实 PG + RustFS + Qdrant 集成环境运行",
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -103,7 +104,7 @@ RUSTFS_ENDPOINT = os.getenv("RUSTFS_ENDPOINT_URL") or "http://127.0.0.1:29000"
 RUSTFS_ACCESS_KEY = os.getenv("RUSTFS_ACCESS_KEY") or "ragpro_access_key"
 RUSTFS_SECRET_KEY = os.getenv("RUSTFS_SECRET_KEY") or "ragpro_secret_key_change_me"
 RUSTFS_REGION = os.getenv("RUSTFS_REGION") or "cn-north-1"
-OPENSEARCH_HOST = os.getenv("PR13_OPENSEARCH_HOST") or "http://127.0.0.1:29200"
+QDRANT_URL = os.getenv("PR13_QDRANT_URL") or os.getenv("QDRANT_URL") or "http://127.0.0.1:26333"
 LIVE_API_BASE = os.getenv("RAGPRO_API_BASE", "http://127.0.0.1:28080").rstrip("/")
 logger = logging.getLogger(__name__)
 
@@ -231,10 +232,20 @@ def _make_settings(
         RUSTFS_ACCESS_KEY=RUSTFS_ACCESS_KEY,
         RUSTFS_SECRET_KEY=RUSTFS_SECRET_KEY,
         RUSTFS_REGION=RUSTFS_REGION,
-        OPENSEARCH_ENABLED=True,
-        OPENSEARCH_HOSTS=[OPENSEARCH_HOST],
-        OPENSEARCH_VERIFY_CERTS=False,
+        QDRANT_ENABLED=True,
+        QDRANT_URL=QDRANT_URL,
         KB_VISION_PROVIDERS=list(vision_providers or []),
+    )
+
+
+def _collection_target(tenant_id: str, kb_id: str, generation: int = 1) -> VectorCollectionTarget:
+    return VectorCollectionTarget(
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        generation=generation,
+        dimensions=1024,
+        model="sparse_local_v1",
+        allow_lexical_fallback=True,
     )
 
 
@@ -245,9 +256,9 @@ async def _pr13_env(
     auth_mode: str = AuthMode.DEV_PASSTHROUGH.value,
     vision_providers: list[str] | None = None,
     alembic_target: str = "head",
-    cleanup_indices: list[str] | None = None,
+    cleanup_collections: list[str] | None = None,
     cleanup_rustfs: list[tuple[str, str]] | None = None,
-) -> AsyncGenerator[tuple[async_sessionmaker[AsyncSession], RustFSClient, OpenSearchGateway, BaseConfig, Any], None]:
+) -> AsyncGenerator[tuple[async_sessionmaker[AsyncSession], RustFSClient, QdrantHybridVectorStore, BaseConfig, Any], None]:
     await _recreate_pg_database(db_name)
     up = _run_alembic(["upgrade", alembic_target], db_name=db_name)
     assert up.returncode == 0, f"alembic upgrade {alembic_target} failed: {up.stdout}\n{up.stderr}"
@@ -259,28 +270,31 @@ async def _pr13_env(
     engine = create_async_engine(settings.database_url, future=True, poolclass=NullPool)
     session_factory = async_sessionmaker(bind=engine, class_=AsyncSession, expire_on_commit=False, autoflush=False)
     storage = RustFSClient.from_settings(settings)
-    os_gw = OpenSearchGateway.from_settings(settings)
+    vector_store = QdrantHybridVectorStore.from_settings(settings)
     app = create_app(settings=settings)
     app.state.rustfs_client = storage
-    app.state.opensearch_gateway = os_gw
+    app.state.vector_store = vector_store
+    app.state.model_gateway = DeterministicEmbeddingGateway()
 
     async def _override_db() -> AsyncGenerator[AsyncSession, None]:
         async with session_factory() as session:
             yield session
 
     app.dependency_overrides[get_db_session] = _override_db
-    indices_to_clean = cleanup_indices if cleanup_indices is not None else []
+    collections_to_clean = cleanup_collections if cleanup_collections is not None else []
     blobs_to_clean = cleanup_rustfs if cleanup_rustfs is not None else []
     try:
-        yield session_factory, storage, os_gw, settings, app
+        yield session_factory, storage, vector_store, settings, app
     finally:
-        for idx_name in indices_to_clean:
+        for collection_name in collections_to_clean:
             with contextlib.suppress(Exception):
-                await os_gw.delete_index(index=idx_name)
+                client = vector_store._get_client()
+                if await client.collection_exists(collection_name):
+                    await client.delete_collection(collection_name=collection_name)
         for bucket, key in blobs_to_clean:
             with contextlib.suppress(Exception):
                 await storage.delete_object(bucket, key)
-        await os_gw.close()
+        await vector_store.close()
         await storage.close()
         await engine.dispose()
         with contextlib.suppress(Exception):
@@ -392,18 +406,18 @@ def test_pr13_ac02_end_to_end_dual_samples_cross_protocol_and_live_console() -> 
         tenant_id = "tenant-pr13-ac02"
         kb_alpha = f"kb-pr13-alpha-{generate_uuid7()[:6]}"
         kb_bravo = f"kb-pr13-bravo-{generate_uuid7()[:6]}"
-        cleanup_indices = [
-            build_chunk_index_name(tenant_id, kb_alpha),
-            build_chunk_index_name(tenant_id, kb_bravo),
+        cleanup_collections = [
+            _collection_target(tenant_id, kb_alpha).collection,
+            _collection_target(tenant_id, kb_bravo).collection,
         ]
         cleanup_rustfs: list[tuple[str, str]] = []
 
         async with _pr13_env(
             db_name,
             auth_mode=AuthMode.SERVICE_TOKEN.value,
-            cleanup_indices=cleanup_indices,
+            cleanup_collections=cleanup_collections,
             cleanup_rustfs=cleanup_rustfs,
-        ) as (session_factory, storage, os_gw, settings, app):
+        ) as (session_factory, storage, vector_store, settings, app):
             async with session_factory() as db:
                 await create_knowledge_base(db, tenant_id=tenant_id, kb_id=kb_alpha, name="PR13 Alpha 授权库")
                 await create_knowledge_base(db, tenant_id=tenant_id, kb_id=kb_bravo, name="PR13 Bravo 隔离库")
@@ -446,7 +460,7 @@ def test_pr13_ac02_end_to_end_dual_samples_cross_protocol_and_live_console() -> 
                     doc_uid=md_doc_uid,
                     run_uid=md_run_v1,
                     storage_client=storage,
-                    opensearch_gateway=os_gw,
+                    vector_store=vector_store,
                     settings=settings,
                 )
                 assert res_md_v1["status"] == "completed"
@@ -471,12 +485,12 @@ def test_pr13_ac02_end_to_end_dual_samples_cross_protocol_and_live_console() -> 
                     doc_uid=pdf_doc_uid,
                     run_uid=pdf_run_v1,
                     storage_client=storage,
-                    opensearch_gateway=os_gw,
+                    vector_store=vector_store,
                     settings=settings,
                 )
                 assert res_pdf_v1["status"] == "completed"
 
-                # 2. v2 换版故意注入 OpenSearch 失败 -> v1 必须完好可读
+                # 2. v2 换版故意注入 Qdrant 失败 -> v1 必须完好可读
                 md_v2_bytes = SAMPLE_MARKDOWN_V2.encode("utf-8")
                 up_md_v2_fail = await client.post(
                     "/v1/documents/upload",
@@ -492,12 +506,12 @@ def test_pr13_ac02_end_to_end_dual_samples_cross_protocol_and_live_console() -> 
                 assert up_md_v2_fail.status_code == 202, up_md_v2_fail.text
                 md_run_v2_fail = str(up_md_v2_fail.json()["data"]["run_uid"])
 
-                class _FailingOpenSearchGateway:
-                    async def ensure_index(self, *_a: Any, **_kw: Any) -> bool:
-                        raise RuntimeError("simulated opensearch outage during v2")
+                class _FailingVectorStore:
+                    async def ensure_target(self, *_a: Any, **_kw: Any) -> None:
+                        raise RuntimeError("simulated qdrant outage during v2")
 
-                    async def bulk(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
-                        raise RuntimeError("simulated opensearch outage during v2")
+                    async def upsert_points(self, *_a: Any, **_kw: Any) -> None:
+                        raise RuntimeError("simulated qdrant outage during v2")
 
                 res_v2_fail = await run_ingest_worker_job(
                     session_factory,
@@ -507,7 +521,7 @@ def test_pr13_ac02_end_to_end_dual_samples_cross_protocol_and_live_console() -> 
                     doc_uid=md_doc_uid,
                     run_uid=md_run_v2_fail,
                     storage_client=storage,
-                    opensearch_gateway=_FailingOpenSearchGateway(),  # type: ignore[arg-type]
+                    vector_store=_FailingVectorStore(),  # type: ignore[arg-type]
                     settings=settings,
                 )
                 assert res_v2_fail["status"] in {"failed", "transient_failed", "retry_wait"}
@@ -527,7 +541,7 @@ def test_pr13_ac02_end_to_end_dual_samples_cross_protocol_and_live_console() -> 
                     for ev in ret_v1_data["evidences"]
                 )
 
-                # 3. 恢复 v2 发布（到期重试入队后使用真实 OpenSearch 完成发布）
+                # 3. 恢复 v2 发布（到期重试入队后使用真实 Qdrant 完成发布）
                 future_retry_clock = lambda: normalize_clock_time(default_clock()) + timedelta(hours=1)  # noqa: E731
                 async with session_factory() as db:
                     enq = await enqueue_due_retry(
@@ -547,7 +561,7 @@ def test_pr13_ac02_end_to_end_dual_samples_cross_protocol_and_live_console() -> 
                     doc_uid=md_doc_uid,
                     run_uid=md_run_v2_fail,
                     storage_client=storage,
-                    opensearch_gateway=os_gw,
+                    vector_store=vector_store,
                     settings=settings,
                 )
                 assert res_md_v2["status"] == "completed"
@@ -650,14 +664,14 @@ def test_pr13_ac03_100mib_exact_boundary_upload_publish_and_search() -> None:
         db_name = f"loom_rag_pr13_ac03_{generate_uuid7()[:8]}"
         tenant_id = "tenant-pr13-ac03"
         kb_id = f"kb-pr13-boundary-{generate_uuid7()[:6]}"
-        cleanup_indices = [build_chunk_index_name(tenant_id, kb_id)]
+        cleanup_collections = [_collection_target(tenant_id, kb_id).collection]
         cleanup_rustfs: list[tuple[str, str]] = []
         timings: dict[str, dict[str, Any]] = {}
 
-        async with _pr13_env(db_name, cleanup_indices=cleanup_indices, cleanup_rustfs=cleanup_rustfs) as (
+        async with _pr13_env(db_name, cleanup_collections=cleanup_collections, cleanup_rustfs=cleanup_rustfs) as (
             session_factory,
             storage,
-            os_gw,
+            vector_store,
             settings,
             app,
         ):
@@ -700,7 +714,7 @@ def test_pr13_ac03_100mib_exact_boundary_upload_publish_and_search() -> None:
                         doc_uid=doc_uid,
                         run_uid=run_uid,
                         storage_client=storage,
-                        opensearch_gateway=os_gw,
+                        vector_store=vector_store,
                         settings=settings,
                     )
                     publish_ms = round((time.perf_counter() - t_pub_start) * 1000.0, 2)
@@ -772,12 +786,12 @@ def test_pr13_ac04_ac05_ac06_fault_injection_and_resilience_matrix() -> None:
         db_name = f"loom_rag_pr13_resilience_{generate_uuid7()[:8]}"
         tenant_id = "tenant-pr13-resilience"
         kb_id = f"kb-pr13-res-{generate_uuid7()[:6]}"
-        cleanup_indices = [build_chunk_index_name(tenant_id, kb_id)]
+        cleanup_collections = [_collection_target(tenant_id, kb_id).collection]
 
-        async with _pr13_env(db_name, vision_providers=[], cleanup_indices=cleanup_indices) as (
+        async with _pr13_env(db_name, vision_providers=[], cleanup_collections=cleanup_collections) as (
             session_factory,
             storage,
-            os_gw,
+            vector_store,
             settings,
             app,
         ):
@@ -913,7 +927,7 @@ def test_pr13_ac04_ac05_ac06_fault_injection_and_resilience_matrix() -> None:
                     )
                     assert not stale.applied
 
-                # --- PR13-AC06: RustFS transient error, partial OpenSearch bulk failure, cancel-vs-publish race ---
+                # --- PR13-AC06: RustFS transient error, partial Qdrant write failure, cancel-vs-publish race ---
                 up_base = await client.post(
                     "/v1/documents/upload",
                     headers={**headers, "Idempotency-Key": "pr13-ac06-v1"},
@@ -930,7 +944,7 @@ def test_pr13_ac04_ac05_ac06_fault_injection_and_resilience_matrix() -> None:
                     doc_uid=ac06_doc_uid,
                     run_uid=str(up_base.json()["data"]["run_uid"]),
                     storage_client=storage,
-                    opensearch_gateway=os_gw,
+                    vector_store=vector_store,
                     settings=settings,
                 )
                 assert res_base["status"] == "completed"
@@ -964,7 +978,7 @@ def test_pr13_ac04_ac05_ac06_fault_injection_and_resilience_matrix() -> None:
                     doc_uid=ac06_doc_uid,
                     run_uid=rfs_run_uid,
                     storage_client=_TransientRustFSProxy(storage),  # type: ignore[arg-type]
-                    opensearch_gateway=os_gw,
+                    vector_store=vector_store,
                     settings=settings,
                 )
                 assert rfs_fail["status"] in {"failed", "transient_failed", "retry_wait"}
@@ -979,54 +993,43 @@ def test_pr13_ac04_ac05_ac06_fault_injection_and_resilience_matrix() -> None:
                             reason="pr13_clear_before_partial_os_test",
                         )
 
-                # 6b. OpenSearch bulk 部分项失败 -> 禁止缺块激活，v1 依然可读
+                # 6b. Qdrant 部分点写入失败 -> 禁止缺块激活，v1 依然可读
                 rfs_doc_ver = str(up_rfs.json()["data"]["doc_version"])
-                up_os_part = await client.post(
+                up_vs_part = await client.post(
                     "/v1/documents/upload",
-                    headers={**headers, "Idempotency-Key": "pr13-ac06-v2-ospart"},
+                    headers={**headers, "Idempotency-Key": "pr13-ac06-v2-vspart"},
                     data={
-                        "title": "AC06 v2 OS partial",
+                        "title": "AC06 v2 vector partial",
                         "client_doc_id": "ac06-base",
                         "doc_uid": ac06_doc_uid,
                         "expected_version": rfs_doc_ver,
                     },
                     files={"file": ("ac06_v2b.md", b"# AC06 v2b\n\nPR13_AC06_PARTIAL_CHUNK\n", "text/markdown")},
                 )
-                assert up_os_part.status_code == 202
+                assert up_vs_part.status_code == 202
 
-                class _PartialBulkOpenSearchProxy:
-                    def __init__(self, inner: OpenSearchGateway) -> None:
+                class _PartialWriteVectorStoreProxy:
+                    def __init__(self, inner: QdrantHybridVectorStore) -> None:
                         self._inner = inner
 
                     def __getattr__(self, name: str) -> Any:
                         return getattr(self._inner, name)
 
-                    async def bulk_write(self, *_a: Any, **_kw: Any) -> BulkClassification:
-                        return BulkClassification(
-                            succeeded_ids=[],
-                            retryable_failures=[
-                                BulkItemFailure(
-                                    item_id="chunk-0",
-                                    action="index",
-                                    status=500,
-                                    error_type="simulated_partial_failure",
-                                    reason="simulated partial OpenSearch bulk failure",
-                                ),
-                            ],
-                        )
+                    async def upsert_points(self, *_a: Any, **_kw: Any) -> None:
+                        raise RuntimeError("simulated partial Qdrant write failure")
 
-                os_part_fail = await run_ingest_worker_job(
+                vs_part_fail = await run_ingest_worker_job(
                     session_factory,
                     model_gateway=DeterministicEmbeddingGateway(),
                     tenant_id=tenant_id,
                     kb_id=kb_id,
                     doc_uid=ac06_doc_uid,
-                    run_uid=str(up_os_part.json()["data"]["run_uid"]),
+                    run_uid=str(up_vs_part.json()["data"]["run_uid"]),
                     storage_client=storage,
-                    opensearch_gateway=_PartialBulkOpenSearchProxy(os_gw),  # type: ignore[arg-type]
+                    vector_store=_PartialWriteVectorStoreProxy(vector_store),  # type: ignore[arg-type]
                     settings=settings,
                 )
-                assert os_part_fail["status"] in {"failed", "transient_failed", "retry_wait"}
+                assert vs_part_fail["status"] in {"failed", "transient_failed", "retry_wait"}
 
                 # 确认 v1 仍为生效版本
                 ret_v1 = await client.post("/v1/retrieve", headers=headers, json={"query": "PR13_AC06_V1_STABLE_CLAUSE", "top_k": 5})
@@ -1046,11 +1049,13 @@ def test_pr13_ac04_ac05_ac06_fault_injection_and_resilience_matrix() -> None:
                     files={"file": ("ac06_race.md", b"# Race\n\nPR13_AC06_RACE_CLAUSE\n", "text/markdown")},
                 )
                 assert up_race.status_code == 202
+                race_doc_uid = str(up_race.json()["data"]["doc_uid"])
                 race_run_uid = str(up_race.json()["data"]["run_uid"])
 
                 # 推进至 VERIFIED 再用 Barrier(2) 并发竞争 cancel vs publish（PR13-SPEC-02）
                 race_claim_epoch = 0
                 race_build_uid = ""
+                race_target = _collection_target(tenant_id, kb_id, generation=1)
                 async with session_factory() as db:
                     rc = await claim_run(
                         db,
@@ -1064,6 +1069,37 @@ def test_pr13_ac04_ac05_ac06_fault_injection_and_resilience_matrix() -> None:
                     assert rc.data is not None
                     race_claim_epoch = rc.data.run_epoch
                     race_build_uid = rc.data.build_uid
+                    now_race = normalize_clock_time(default_clock())
+                    now_race_ts = int(now_race.timestamp())
+                    db.add(
+                        KbChunkEvidence(
+                            tenant_id=tenant_id,
+                            kb_id=kb_id,
+                            doc_uid=race_doc_uid,
+                            doc_version=1,
+                            generation=1,
+                            build_uid=race_build_uid,
+                            point_id=deterministic_uuid5("chunk", race_build_uid, 0),
+                            chunk_uid=f"{race_build_uid}:c0",
+                            chunk_index=0,
+                            node_id="n-0",
+                            doc_title="AC06 Cancel vs Publish Race",
+                            heading_path="Race",
+                            chunk_text="PR13_AC06_RACE_CLAUSE",
+                            raw_text="PR13_AC06_RACE_CLAUSE",
+                            page_start=1,
+                            tag_facets_json=[],
+                            prov_boxes_json=[],
+                            token_count=4,
+                            create_time=now_race,
+                            update_time=now_race,
+                            create_timestamp=now_race_ts,
+                            update_timestamp=now_race_ts,
+                            is_deleted=0,
+                            status=1,
+                        ),
+                    )
+                    await db.flush()
                     verify_res = await verify_build_index(
                         db,
                         tenant_id=tenant_id,
@@ -1077,8 +1113,11 @@ def test_pr13_ac04_ac05_ac06_fault_injection_and_resilience_matrix() -> None:
                             generation=1,
                             chunk_count=1,
                             expected_chunk_count=1,
+                            vector_dim=1024,
+                            expected_vector_dim=1024,
                             targets_verified=True,
                             refresh_visible=True,
+                            verified_targets=race_target.verified_targets,
                         ),
                     )
                     assert verify_res.applied
@@ -1136,13 +1175,13 @@ def test_pr13_ac07_stepped_concurrency_capacity_benchmark() -> None:
         db_name = f"loom_rag_pr13_ac07_{generate_uuid7()[:8]}"
         tenant_id = "tenant-pr13-bench"
         kb_id = f"kb-pr13-bench-{generate_uuid7()[:6]}"
-        cleanup_indices = [build_chunk_index_name(tenant_id, kb_id)]
+        cleanup_collections = [_collection_target(tenant_id, kb_id).collection]
         step_results: list[dict[str, Any]] = []
 
-        async with _pr13_env(db_name, cleanup_indices=cleanup_indices) as (
+        async with _pr13_env(db_name, cleanup_collections=cleanup_collections) as (
             session_factory,
             storage,
-            os_gw,
+            vector_store,
             settings,
             app,
         ):
@@ -1175,7 +1214,7 @@ def test_pr13_ac07_stepped_concurrency_capacity_benchmark() -> None:
                         doc_uid=str(up.json()["data"]["doc_uid"]),
                         run_uid=str(up.json()["data"]["run_uid"]),
                         storage_client=storage,
-                        opensearch_gateway=os_gw,
+                        vector_store=vector_store,
                         settings=settings,
                     )
                     assert pub["status"] == "completed"
@@ -1264,14 +1303,14 @@ def test_pr13_ac08_backup_restore_and_index_rebuild_rto_rpo() -> None:
         dst_db = f"loom_rag_pr13_ac08_dst_{suffix}"
         tenant_id = "tenant-pr13-backup"
         kb_id = f"kb-pr13-bak-{suffix}"
-        index_name = build_chunk_index_name(tenant_id, kb_id)
+        target_g1 = _collection_target(tenant_id, kb_id, generation=1)
 
         await _recreate_pg_database(dst_db)
         try:
-            async with _pr13_env(src_db, cleanup_indices=[index_name]) as (
+            async with _pr13_env(src_db, cleanup_collections=[target_g1.collection]) as (
                 src_factory,
                 storage,
-                os_gw,
+                vector_store,
                 src_settings,
                 src_app,
             ):
@@ -1298,7 +1337,7 @@ def test_pr13_ac08_backup_restore_and_index_rebuild_rto_rpo() -> None:
                         doc_uid=doc1_uid,
                         run_uid=str(up1.json()["data"]["run_uid"]),
                         storage_client=storage,
-                        opensearch_gateway=os_gw,
+                        vector_store=vector_store,
                         settings=src_settings,
                     )
                     assert pub1_v1["status"] == "completed"
@@ -1318,7 +1357,7 @@ def test_pr13_ac08_backup_restore_and_index_rebuild_rto_rpo() -> None:
                         doc_uid=doc1_uid,
                         run_uid=str(up1_v2.json()["data"]["run_uid"]),
                         storage_client=storage,
-                        opensearch_gateway=os_gw,
+                        vector_store=vector_store,
                         settings=src_settings,
                     )
                     assert pub1_v2["status"] == "completed"
@@ -1341,7 +1380,7 @@ def test_pr13_ac08_backup_restore_and_index_rebuild_rto_rpo() -> None:
                         doc_uid=doc2_uid,
                         run_uid=str(up2.json()["data"]["run_uid"]),
                         storage_client=storage,
-                        opensearch_gateway=os_gw,
+                        vector_store=vector_store,
                         settings=src_settings,
                     )
                     assert pub2["status"] == "completed"
@@ -1351,8 +1390,10 @@ def test_pr13_ac08_backup_restore_and_index_rebuild_rto_rpo() -> None:
                 # 1. 真实 pg_dump -Fc 导出源库快照
                 dump_path, dump_bytes, dump_ms = await asyncio.to_thread(_pg_dump_to_file, src_db)
                 try:
-                    # 2. 模拟灾难：删除 OpenSearch 索引，从零恢复至全新空 PG 库 dst_db 并重建索引
-                    await os_gw.delete_index(index=index_name)
+                    # 2. 模拟灾难：删除 Qdrant 集合，从零恢复至全新空 PG 库 dst_db 并重建索引
+                    qdrant_client = vector_store._get_client()
+                    if await qdrant_client.collection_exists(target_g1.collection):
+                        await qdrant_client.delete_collection(collection_name=target_g1.collection)
 
                     t_rto_start = time.perf_counter()
                     await asyncio.to_thread(_pg_restore_from_file, dst_db, dump_path)
@@ -1369,7 +1410,7 @@ def test_pr13_ac08_backup_restore_and_index_rebuild_rto_rpo() -> None:
                                 kb_id=kb_id,
                                 generation=1,
                                 storage=storage,
-                                opensearch_gateway=os_gw,
+                                vector_store=vector_store,
                                 recreate_index=True,
                                 preserve_other_generations=False,
                             )
@@ -1387,10 +1428,10 @@ def test_pr13_ac08_backup_restore_and_index_rebuild_rto_rpo() -> None:
                                 profile="lexical-fast",
                                 top_k=5,
                                 authorized_kb_ids=frozenset({kb_id}),
-                                opensearch_gateway=os_gw,
+                                vector_store=vector_store,
                                 settings=dst_settings,
                             )
-                            assert ret_doc1["_meta"]["retrieval_backend"] == "opensearch"
+                            assert ret_doc1["_meta"]["retrieval_backend"] == "qdrant"
                             cits_doc1 = index_citations_by_ref_id(ret_doc1["_meta"].get("citations"), copy_items=False)
                             hits1 = [e for e in ret_doc1["evidences"] if e["doc_uid"] == doc1_uid]
                             assert hits1
@@ -1405,7 +1446,7 @@ def test_pr13_ac08_backup_restore_and_index_rebuild_rto_rpo() -> None:
                                 profile="lexical-fast",
                                 top_k=5,
                                 authorized_kb_ids=frozenset({kb_id}),
-                                opensearch_gateway=os_gw,
+                                vector_store=vector_store,
                                 settings=dst_settings,
                             )
                             assert all(e["doc_uid"] != doc2_uid for e in ret_doc2["evidences"])
@@ -1440,13 +1481,16 @@ def test_pr13_ac09_ac10_upgrade_0004_to_head_rollback_and_old_process_isolation(
         db_name = f"loom_rag_pr13_ac09_{generate_uuid7()[:8]}"
         tenant_id = "tenant-pr13-upgrade"
         kb_id = f"kb-pr13-upg-{generate_uuid7()[:6]}"
-        index_name = build_chunk_index_name(tenant_id, kb_id)
+        cleanup_collections = [
+            _collection_target(tenant_id, kb_id, generation=1).collection,
+            _collection_target(tenant_id, kb_id, generation=2).collection,
+        ]
 
         # 先升级至 0004，再原地升级至 head 并执行 alembic check
-        async with _pr13_env(db_name, alembic_target="0004", cleanup_indices=[index_name]) as (
+        async with _pr13_env(db_name, alembic_target="0004", cleanup_collections=cleanup_collections) as (
             session_factory,
             storage,
-            os_gw,
+            vector_store,
             settings,
             app,
         ):
@@ -1482,7 +1526,7 @@ def test_pr13_ac09_ac10_upgrade_0004_to_head_rollback_and_old_process_isolation(
                         doc_uid=doc_a_uid,
                         run_uid=str(up_a1.json()["data"]["run_uid"]),
                         storage_client=storage,
-                        opensearch_gateway=os_gw,
+                        vector_store=vector_store,
                         settings=settings,
                     )
                 )["status"] == "completed"
@@ -1504,7 +1548,7 @@ def test_pr13_ac09_ac10_upgrade_0004_to_head_rollback_and_old_process_isolation(
                         doc_uid=doc_b_uid,
                         run_uid=str(up_b.json()["data"]["run_uid"]),
                         storage_client=storage,
-                        opensearch_gateway=os_gw,
+                        vector_store=vector_store,
                         settings=settings,
                     )
                 )["status"] == "completed"
@@ -1532,10 +1576,10 @@ def test_pr13_ac09_ac10_upgrade_0004_to_head_rollback_and_old_process_isolation(
                     )
                     gen2 = int(bf["backfill_generation"])
                     rev_bf = int(bf["revision"])
-                    await run_backfill_batch(db, model_gateway=DeterministicEmbeddingGateway(), storage=storage, opensearch_gateway=os_gw)
+                    await run_backfill_batch(db, model_gateway=DeterministicEmbeddingGateway(), storage=storage, vector_store=vector_store)
                     sw = await switch_binding_generation(
                         db,
-                        opensearch_gateway=os_gw,
+                        vector_store=vector_store,
                         tenant_id=tenant_id,
                         kb_id=kb_id,
                         target_release_code="rel-pr13-gen2@2",
@@ -1563,7 +1607,7 @@ def test_pr13_ac09_ac10_upgrade_0004_to_head_rollback_and_old_process_isolation(
                         doc_uid=doc_a_uid,
                         run_uid=str(up_a2.json()["data"]["run_uid"]),
                         storage_client=storage,
-                        opensearch_gateway=os_gw,
+                        vector_store=vector_store,
                         settings=settings,
                     )
                 )["status"] == "completed"
@@ -1582,7 +1626,7 @@ def test_pr13_ac09_ac10_upgrade_0004_to_head_rollback_and_old_process_isolation(
                     with pytest.raises(CustomException) as exc_unready:
                         await rollback_binding_generation(
                             db,
-                            opensearch_gateway=os_gw,
+                            vector_store=vector_store,
                             tenant_id=tenant_id,
                             kb_id=kb_id,
                             target_release_code=gen1_release_code,
@@ -1598,10 +1642,10 @@ def test_pr13_ac09_ac10_upgrade_0004_to_head_rollback_and_old_process_isolation(
                         db, tenant_id=tenant_id, kb_id=kb_id, target_generation=1, target_release_code=gen1_release_code, expected_revision=rev_gen2
                     )
                     rev_gen2 = int(resume["revision"])
-                    await run_backfill_batch(db, model_gateway=DeterministicEmbeddingGateway(), storage=storage, opensearch_gateway=os_gw)
+                    await run_backfill_batch(db, model_gateway=DeterministicEmbeddingGateway(), storage=storage, vector_store=vector_store)
                     rb = await rollback_binding_generation(
                         db,
-                        opensearch_gateway=os_gw,
+                        vector_store=vector_store,
                         tenant_id=tenant_id,
                         kb_id=kb_id,
                         target_release_code=gen1_release_code,
@@ -1620,7 +1664,7 @@ def test_pr13_ac09_ac10_upgrade_0004_to_head_rollback_and_old_process_isolation(
                         profile="lexical-fast",
                         top_k=5,
                         authorized_kb_ids=frozenset({kb_id}),
-                        opensearch_gateway=os_gw,
+                        vector_store=vector_store,
                         settings=settings,
                     )
                     assert any(e["doc_uid"] == doc_a_uid and e["doc_version"] == 2 for e in res_a["evidences"])
@@ -1633,7 +1677,7 @@ def test_pr13_ac09_ac10_upgrade_0004_to_head_rollback_and_old_process_isolation(
                         profile="lexical-fast",
                         top_k=5,
                         authorized_kb_ids=frozenset({kb_id}),
-                        opensearch_gateway=os_gw,
+                        vector_store=vector_store,
                         settings=settings,
                     )
                     assert all(e["doc_uid"] != doc_b_uid for e in res_b["evidences"])
@@ -1642,7 +1686,7 @@ def test_pr13_ac09_ac10_upgrade_0004_to_head_rollback_and_old_process_isolation(
                     with pytest.raises(CustomException) as exc_stale_rev:
                         await switch_binding_generation(
                             db,
-                            opensearch_gateway=os_gw,
+                            vector_store=vector_store,
                             tenant_id=tenant_id,
                             kb_id=kb_id,
                             target_release_code="rel-pr13-gen2@2",

@@ -30,7 +30,7 @@ async def mcp_streamable_http_endpoint(
     raw_body = await request.body()
     settings = getattr(request.app.state, "settings", None) or get_config()
     storage_client = getattr(request.app.state, "rustfs_client", None)
-    opensearch_gateway = getattr(request.app.state, "opensearch_gateway", None)
+    vector_store = getattr(request.app.state, "vector_store", None)
     model_gateway = getattr(request.app.state, "model_gateway", None)
 
     effective_kb_id, effective_authorized_kb_ids = resolve_mcp_request_kb_scope(
@@ -52,7 +52,7 @@ async def mcp_streamable_http_endpoint(
         allow_historical=scope.allow_historical,
         principal_id=scope.principal_id,
         storage_client=storage_client,
-        opensearch_gateway=opensearch_gateway,
+        vector_store=vector_store,
         model_gateway=model_gateway,
         settings=settings,
     )

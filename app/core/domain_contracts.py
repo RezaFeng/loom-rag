@@ -220,6 +220,7 @@ DOMAIN_SPECS: dict[DomainName, DomainBoundarySpec] = {
             "kb_doc_builds",
             "kb_active_pointers",
             "kb_doc_trees",
+            "kb_chunk_evidences",
             "kb_tables_meta",
             "kb_outbox_events",
         ),

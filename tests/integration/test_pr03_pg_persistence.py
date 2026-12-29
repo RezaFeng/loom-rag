@@ -154,7 +154,7 @@ def test_pr03_ac01_pg_empty_and_stateful_migrations_and_alembic_check() -> None:
     """PR03-AC01：验证 PG 空库升级、0004 带存量数据升级至 0005、alembic check 与布尔 server_default。"""
     _recreate_pg_db(PG_TEST_DB)
     try:
-        # 1. 空库升级到 head 并校验 alembic check 与 27 张表 + 布尔列 server_default
+        # 1. 空库升级到 head 并校验 alembic check 与 28 张表 + 布尔列 server_default
         _run_alembic(PG_TEST_DB, "upgrade", "head")
         check_res = _run_alembic(PG_TEST_DB, "check")
         assert "No new upgrade operations detected" in check_res.stdout
@@ -172,8 +172,9 @@ def test_pr03_ac01_pg_empty_and_stateful_migrations_and_alembic_check() -> None:
                         .scalars()
                         .all(),
                     )
-                    assert len(tables) == 27
+                    assert len(tables) == 28
                     assert "kb_raw_objects" in tables
+                    assert "kb_chunk_evidences" in tables
                     assert "kb_doc_chunks" not in tables
                     assert "kb_pending_lineage_tombstones" not in tables
                     assert "kb_canonical_tags" not in tables
@@ -635,7 +636,11 @@ def test_pr03_ac04_pg_kb_default_binding_and_invalid_switch_rejection(pg_head_db
                     release_version=2,
                     compiled_digest="d" * 64,
                     definition_json={},
-                    index_contract_json={},
+                    index_contract_json={
+                        "vector_provider": "qdrant",
+                        "embedding": {"model": "embedding-default", "dimensions": 1024, "metric": "cosine"},
+                        "allow_lexical_fallback": True,
+                    },
                 )
                 with pytest.raises(CustomException) as stale_exc:
                     await switch_binding_cas(
@@ -1014,13 +1019,13 @@ def test_pr03_ac07_ac08_ac09_pg_outbox_audit_qos_and_retired_tables_removed(pg_h
                     idempotency_key="replay-001",
                     before_state={"target_status": "DEAD"},
                     after_state={"target_status": "PENDING"},
-                    reason="OpenSearch 恢复后受审计重放",
+                    reason="Qdrant 恢复后受审计重放",
                     trace_id="trace-ac07-001",
                     auto_commit=True,
                 )
                 loaded_audit = (await db.execute(select(KbAuditLog).where(KbAuditLog.audit_uid == audit.audit_uid))).scalar_one()
                 assert loaded_audit.actor == "admin-01"
-                assert loaded_audit.reason == "OpenSearch 恢复后受审计重放"
+                assert loaded_audit.reason == "Qdrant 恢复后受审计重放"
                 assert loaded_audit.before_state_json == {"target_status": "DEAD"}
                 assert loaded_audit.after_state_json == {"target_status": "PENDING"}
                 assert loaded_audit.trace_id == "trace-ac07-001"

@@ -350,9 +350,9 @@ async def patch_document_metadata(
     scope: Annotated[TenantScope, Depends(require_write_scope)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> JSONResponse:
-    """持久化更新文档标签与归属目录，并通过 UPDATE_TAGS Outbox 同步更新 OpenSearch 切块分面。"""
+    """持久化更新文档标签与归属目录，并通过 UPDATE_TAGS Outbox 同步更新 PG 证据表与 Qdrant 切块分面。"""
     settings: BaseConfig = getattr(request.app.state, "settings", None) or get_config()
-    opensearch_gateway = getattr(request.app.state, "opensearch_gateway", None)
+    vector_store = getattr(request.app.state, "vector_store", None)
     updated = await update_document_metadata(
         db,
         tenant_id=scope.tenant_id,
@@ -360,7 +360,7 @@ async def patch_document_metadata(
         doc_uid=doc_uid,
         tags=payload.tags,
         directory_id=payload.directory_id,
-        opensearch_gateway=opensearch_gateway,
+        vector_store=vector_store,
         settings=settings,
     )
     return api_response(data=updated)
@@ -592,7 +592,7 @@ async def remove_document(
     """将文档标记为已删除、清除索引切块并写入 DELETE_VERSION 事务发件箱（需管理员或运维角色）。"""
     settings: BaseConfig = getattr(request.app.state, "settings", None) or get_config()
     storage_client = getattr(request.app.state, "rustfs_client", None)
-    opensearch_gateway = getattr(request.app.state, "opensearch_gateway", None)
+    vector_store = getattr(request.app.state, "vector_store", None)
     result = await delete_document(
         db,
         tenant_id=scope.tenant_id,
@@ -601,7 +601,7 @@ async def remove_document(
         actor=scope.principal_id,
         is_admin=scope.is_admin,
         settings=settings,
-        opensearch_gateway=opensearch_gateway,
+        vector_store=vector_store,
         storage_client=storage_client,
     )
     return api_response(data=result)
