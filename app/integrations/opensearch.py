@@ -57,10 +57,10 @@ def build_chunk_index_mapping(
     index_settings: dict[str, Any] = {
         "number_of_shards": max(1, int(number_of_shards)),
         "number_of_replicas": max(0, int(number_of_replicas)),
-        "knn": not lexical_only,
     }
     index_settings["codec"] = "zstd_no_dict"
     if not lexical_only:
+        index_settings["knn"] = True
         index_settings["knn.derived_source.enabled"] = True
     dense_vec_mapping: dict[str, Any] = {
         "type": "knn_vector",
@@ -119,7 +119,9 @@ def _validate_chunk_index(index: str, actual: dict[str, Any], expected: dict[str
         if settings.get(f"index.{key}") != str(value).lower():
             raise RuntimeError(f"OpenSearch 索引 {index} 设置不匹配: {key}")
     mappings = actual["mappings"]
-    if expected["mappings"].get("dynamic") == "strict" and (DENSE_VECTOR_FIELD in mappings["properties"] or mappings.get("dynamic") != "strict"):
+    if expected["mappings"].get("dynamic") == "strict" and (
+        DENSE_VECTOR_FIELD in mappings["properties"] or mappings.get("dynamic") != "strict" or settings.get("index.knn", "false") != "false"
+    ):
         raise RuntimeError(f"词法索引映射不匹配: {index}")
     if mappings.get("_source", {}).get("enabled") is False:
         raise RuntimeError(f"OpenSearch 索引 {index} 已禁用 _source")
@@ -273,6 +275,7 @@ class OpenSearchGateway:
         timeout_seconds: float = 10.0,
         client: Any | None = None,
         embedding_dimension: int = DEFAULT_DENSE_VECTOR_DIM,
+        require_knn: bool = True,
     ) -> None:
         """初始化 OpenSearch 连接参数与可选的外部异步客户端。"""
         self.hosts = list(hosts) if hosts else ["http://127.0.0.1:9200"]
@@ -282,12 +285,14 @@ class OpenSearchGateway:
         self.timeout_seconds = float(timeout_seconds)
         self._client = client
         self.embedding_dimension = embedding_dimension
+        self.require_knn = require_knn
 
     @classmethod
     def from_settings(cls, settings: Any) -> "OpenSearchGateway":
         """根据应用配置构造 OpenSearchGateway 实例。"""
         return cls(
             embedding_dimension=settings.MODEL_EMBEDDING_DIMENSIONS,
+            require_knn=settings.VECTOR_DEFAULT_PROVIDER != "qdrant" or not settings.QDRANT_URL,
             hosts=getattr(settings, "OPENSEARCH_HOSTS", ["http://127.0.0.1:9200"]),
             username=getattr(settings, "OPENSEARCH_USERNAME", ""),
             password=getattr(settings, "OPENSEARCH_PASSWORD", ""),
@@ -355,7 +360,7 @@ class OpenSearchGateway:
         Returns:
             若本次实际触发了索引创建返回 ``True``，已存在时返回 ``False``。
         """
-        await self._validate_cluster()
+        await self._validate_cluster(require_knn=DENSE_VECTOR_FIELD in body["mappings"]["properties"])
         indices = self._get_client().indices
         created = False
         if not await indices.exists(index=index):
@@ -450,8 +455,8 @@ class OpenSearchGateway:
                 return 0
             raise
 
-    async def _validate_cluster(self) -> None:
-        """每个节点都必须运行锁定版本并加载对应 k-NN 插件。"""
+    async def _validate_cluster(self, *, require_knn: bool) -> None:
+        """始终校验节点版本，仅在 OpenSearch 承载向量时要求对应版本的 k-NN。"""
         client = self._get_client()
         version = (await client.info())["version"]
         if version["distribution"] != "opensearch" or version["number"] != OPENSEARCH_VERSION:
@@ -462,17 +467,17 @@ class OpenSearchGateway:
             raise RuntimeError("OpenSearch 节点信息不完整")
         for node_id, node in nodes.items():
             plugins = {plugin["name"]: plugin["version"] for plugin in node["plugins"]}
-            if node["version"] != OPENSEARCH_VERSION or plugins.get("opensearch-knn") != KNN_PLUGIN_VERSION:
+            if node["version"] != OPENSEARCH_VERSION or (require_knn and plugins.get("opensearch-knn") != KNN_PLUGIN_VERSION):
                 raise RuntimeError(f"OpenSearch 节点 {node_id} 版本或 k-NN 插件不匹配")
 
     async def ping(self) -> bool:
         """就绪前核对所有切块索引，允许新集群尚未创建索引。"""
         try:
-            await self._validate_cluster()
             metadata = await self._get_client().indices.get(
                 index="kb_chunks_*,kb_lex_*",
                 params={"flat_settings": "true", "allow_no_indices": "true", "expand_wildcards": "all"},
             )
+            await self._validate_cluster(require_knn=self.require_knn or any(name.startswith("kb_chunks_") for name in metadata))
             expected = build_chunk_index_mapping(dimension=self.embedding_dimension)
             lexical = build_chunk_index_mapping(lexical_only=True)
             for index, actual in metadata.items():

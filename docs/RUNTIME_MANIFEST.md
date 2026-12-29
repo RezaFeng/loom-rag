@@ -39,7 +39,7 @@
   - `kb-raw`：原始文件按 SHA-256 去重存储
   - `kb-docpack`：单文档 Indexed ZIP64 归档包
   - `kb-parquet`：结构化表格 Parquet 产物
-- OpenSearch 3.10.1 所有节点须加载 opensearch-knn 3.10.1.0。就绪检查核验切块映射、维度和分片。默认单主分片、零副本，使用 zstd_no_dict、derived source 和 Faiss HNSW 余弦距离，磁盘模式 32x。驱动锁定 opensearch-py 3.2.0 和 asyncpg 0.32.0。
+- OpenSearch 3.10.1 在一体化模式或仍有 kb_chunks_* 索引时，所有节点须加载 opensearch-knn 3.10.1.0。纯词法模式需配置 VECTOR_DEFAULT_PROVIDER=qdrant、QDRANT_URL，保留 zstd_no_dict 所需的 opensearch-custom-codecs。移除 k-NN 前须确认存量方案、回切和重建均已脱离 OpenSearch 向量索引。就绪检查核验切块映射、维度和分片。默认单主分片、零副本，一体化使用 zstd_no_dict、derived source 和 Faiss HNSW 余弦距离，磁盘模式 32x。驱动锁定 opensearch-py 3.2.0 和 asyncpg 0.32.0。
 - **Celery 显式三队列与远端注册核验**：
   - `p1_fasttrack`：`loom_rag.ingest.run_document`、`loom_rag.runtime.queue_probe`
   - `p2_bulk`：`loom_rag.ingest.run_document`、`loom_rag.runtime.queue_probe`
