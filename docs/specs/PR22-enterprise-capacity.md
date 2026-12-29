@@ -179,3 +179,47 @@ Recall 按题计算已命中正例比例后取均值，找齐要求覆盖该题�
 使用 Colab CLI 分别执行 `colab new -s rag22-public --gpu T4` 和 `colab new -s rag22-scale --high-mem`。每个新实例在 /content 解压 [Qdrant 1.15.5](https://github.com/qdrant/qdrant/releases/tag/v1.15.5) 的 x86_64 Linux musl 包，指定 QDRANT__SERVICE__HOST=127.0.0.1 和 QDRANT__TELEMETRY_DISABLED=true 启动 ./qdrant，使用默认 storage 目录。安装 qdrant-client==1.15.1，容量脚本另用 psutil 5.9.5。公开评测使用 PyTorch 2.14.1+cu130、transformers 5.24.1、pandas 2.2.3、PyArrow 和 huggingface_hub，数据及模型版本见脚本。
 
 通过 `colab exec -s rag22-public -f scripts/pr22/colab_public.py --timeout 0` 执行[检索评测](../../scripts/pr22/colab_public.py)，通过 `colab exec -s rag22-scale -f scripts/pr22/colab_qdrant.py --timeout 0` 执行[容量实验](../../scripts/pr22/colab_qdrant.py)。长任务可用 upload 上传后在内核用 subprocess.Popen 运行 python -u 并将输出写入文件。本次远端分步下载、编码和查询，整理后的脚本合并了下载与编码入口。用 `colab download -s 会话名 /content/文件名 本地文件名` 取回 en-ranks.json、zh-ranks.json 及各级 qd-点数.json。用 `uv run --offline python scripts/pr22/colab_public.py en-ranks.json zh-ranks.json` 离线复算。完成后按会话名执行 colab stop。
+
+## 四引擎公开中文基准与多租户 HNSW 容量复验（2026-12-29）
+
+PR22-AC01、AC06 架构选型实验。在 Colab T4（2 vCPU、T4 GPU）同机顺序对比最新版四套检索栈，并在独立 Colab High-RAM（8 vCPU、50 GiB RAM）验证 Qdrant 多租户局部子图 HNSW（`m=0, payload_m=16, is_tenant=True, full_scan_threshold=256, on_disk=True`）。
+
+### 1. 四引擎公开中文垂类基准（169,271 篇真实文档 / 2,429 道官方题）
+
+共享同一套 `BAAI/bge-base-zh-v1.5`（768 维 FP16 CLS 归一化）向量，零自造语料与自造标准答案：
+- `C-MTEB/EcomRetrieval@687de13dc729` + `qrels@39c90699b034`：100,902 篇商品型号（中位 31 字），1,000 题；
+- `CMIRB/CSLCiteRetrieval@ecd53120e18c`：36,703 篇中文理工文献（中位 233 字），573 题；
+- `CMIRB/MedExamRetrieval@dc97d7c0af`：27,871 篇专业教材与考题（中位 432 字），697 题；
+- `mteb/LeCaRDv2@566865fc50a5`：3,795 篇长篇法院判决书（中位 4,825 字 / P95 21,690 字），159 题（词法查询统一截断至前 1,000 字避免 3.4 万字整篇判决书触发查询子句上限，其余 3 集最长 <= 299 字一字未改）。
+
+8 并发实测结果（`nDCG@10 / Recall@30`）：
+
+| 检索方案（最新版，同机 2 vCPU） | Ecom | CSL | MedExam | LeCaRDv2 | 4 集均分 nDCG@10 | QPS 区间 | P99 延迟（ms） | 峰值 RSS（MiB） |
+| --- | --- | --- | --- | --- | ---: | ---: | ---: | ---: |
+| Pure Dense 精确基线（BGE 768d） | 0.6432 / 89.0% | 0.4374 / 73.1% | 0.5875 / 92.1% | 0.5748 / 46.9% | 0.5607 | — | — | — |
+| Qdrant `v1.21.0` 单引擎（Dense + 中文单双字 Sparse IDF，DBSF） | 0.6082 / 87.1% | 0.4322 / 73.5% | 0.7032 / 96.6% | 0.6823 / 54.2% | **0.6065** | **108.3–242.5** | **54.8–115.2** | 4,325.2 |
+| OpenSearch `3.10.1`（`analysis-ik` + `analysis-pinyin` + 33 组 `synonym_graph`）+ Qdrant `v1.21.0` 延迟回读（DBSF） | 0.5787 / 85.0% | 0.4278 / 73.1% | 0.6716 / 94.4% | **0.6991** / 55.2% | 0.5943 | 34.8–90.4 | 165.0–426.4 | 3,432.3 |
+| OpenSearch `3.10.1`（裸默认 `standard`，当前仓库现状）+ Qdrant `v1.21.0`（DBSF） | 0.6146 / 87.5% | 0.4205 / 71.2% | 0.6276 / 94.3% | 0.6598 / 50.0% | 0.5806 | 30.9–106.7 | 182.0–474.8 | 3,432.3 |
+| InfiniFlow Infinity `v0.7.6-dev8`（内置 `rag-fine` 分词，RRF） | 0.5653 / 85.9% | 0.4096 / 73.1% | 0.6429 / 95.3% | 0.6949 / **56.5%** | 0.5782 | 12.5–138.5 | 96.6–1,298.4 | **1,462.8** |
+| InfiniFlow Infinity `v0.7.6-dev8`（内置 `chinese` 结巴，RRF） | 0.5350 / 85.7% | 0.4195 / 73.7% | 0.6330 / 94.7% | 0.6768 / 55.9% | 0.5661 | 14.3–157.2 | 74.9–1,145.5 | 1,371.3 |
+| Vespa `8.806.16`（内置 `LuceneLinguistics` CJK-Bigram + 768d HNSW） | 0.6201 / 85.3% | 0.4184 / 69.8% | 0.0677 / 12.2% | 0.3719 / 21.3% | — | 10.4–58.3 | 362.2–2,131.4 | 3,526.0 |
+
+基于上述公开语料与官方 qrels 衍生的 345 条中文高级查询切片（全拼 100 题、首字母 100 题、同音错字 100 题、跨词同义替换 45 题）：
+- 全拼（`pinyin_full`）：仅装有 `analysis-pinyin` 的 OpenSearch 取得 `DBSF 0.2691 / R@30 52%`（纯词法 `0.3435 / 59%`），其余引擎默认均为 `0%`（Qdrant 可在应用层将文档标题拼音编码为稀疏词项补齐）；
+- 医疗/理工同义词与同音错字：OpenSearch 启用 `IK + synonym_graph` 后医疗同义词纯词法得分翻倍（`0.1553 -> 0.3254`，混合 `0.4421`），理工同义词升至 `0.4517`；Qdrant 单引擎依靠中文单双字切分 + 向量在同音错字（`0.5181 / 79%`）与医疗同义词（`0.4697 / 95%`）表现稳健，结合查询期 PG 受控同义词注入稀疏路即可补齐中英缩写同义词；
+- Vespa 官方镜像仅内嵌 `lucene-analysis-common`，不含 `smartcn`/`IK`/`pinyin`，且长中文查询与 `synonymGraph` 存在显著性能与召回退化；Infinity 处于 Rust 重写 `dev8` 阶段，长查询 `P99` 达 `1.3s` 且引擎层无原生同义词/拼音。
+
+### 2. Qdrant 多租户 HNSW 规模复验（Colab 8 vCPU / 50 GiB RAM）
+
+同源 512 维 uint8 点积 + 8 稀疏词项、1,000 个租户 scope（每题过滤 0.1%）、`m=0, payload_m=16, is_tenant=True, on_disk=True`：
+
+| 规模 | 累计写入 s | 建图耗时 s | 双路热查询 P50 / P95 / P99 ms | 精确过滤 Recall@10 / Recall@30 | 盘 GiB / 峰值 VmHWM |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 100 万（`ef_construct=64`） | 46.24 | 18.02 | 2.58 / 2.72 / 2.85 | 100.0% / 100.0% | 1.07 / 2.25 GiB |
+| 1,000 万（`ef_construct=64`） | 474.77 | 5,133.74 | 3.72 / 4.10 / 4.43 | 92.50% / 96.46% | 8.74 / 20.73 GiB |
+| 1 亿（`ef_construct=32`） | 4,971.18 | 运行 7,746s 达 1.16 亿 / 2 亿后主动终止 | 未测（单机长时建图瓶颈确立） | 未测 | 峰值 VmHWM 37.63 GiB |
+
+### 3. 架构选型裁决与后续交付
+
+1. **开发与常规生产同构收敛（[PR23](PR23-qdrant-single-engine-cutover.md)）**：千万级切块以内，统一采用 **`Qdrant v1.21.0` 单引擎（Dense + 中文单双字/受控扩展词 Sparse IDF）+ PostgreSQL 19 在线切块证据表 `kb_chunk_evidences` + RustFS `DocPack` 冷归档**，彻底退役 OpenSearch 与 `opensearch-py`，同时抽象 `HybridVectorStore` 协议为亿级客户或既有集群预留分布式 **Milvus 2.5/2.6+** 接入槽位（严禁开发用 Qdrant、生产静默切 Milvus 的异构分裂）。
+2. **零硬编码业务标签与智能体协同（[PR24](PR24-configurable-taxonomy-agent-facets.md)）**：移除源码中的行业硬编码标签与底层文档类型静态偏置，由知识库级 PG `kb_concepts` 驱动分类标签与受控同义词，并向上游智能体暴露有界标签地图（`kb_list_kbs`）与同维度 OR / 跨维度 AND 分面过滤。

@@ -70,7 +70,7 @@
 | **`releases`** 方案与绑定 | `kb_releases`、`kb_bindings` | 无 | 静态编译登记不可变 `KbRelease`、弃用旧方案、按 `revision` CAS 切换绑定与 `active_generation` | 获取当前生效绑定与执行计划、隔离预览变更影响与重建范围 |
 | **`documents`** 文档与版本 | `kb_documents`、`kb_doc_references`、`kb_pending_lineage_tombstones`（PR 03 并入 `kb_doc_references` 后退场） | `kb_doc_versions` | 分配 `doc_uid` 与不可变 `doc_version`、维护 `client_doc_id` 唯一性、控制文档业务生命周期、登记/撤销文档替代与 `AMENDS` 局部修订血缘及级联废止 | 登记源版本、核验生命周期与替代废止血缘、执行删除或废止、解析可见文档权威记录 |
 | **`ingestion`** 入库任务 | `kb_ingest_runs` | `kb_ingest_submissions` | 提交幂等键校验、创建/认领/续租/更新阶段与检查点、临时故障转 `RETRY_WAIT`、连续 4 次崩溃转 `POISONED`、失败/取消/新目标取代 | 受理提交、Worker 认领与续租、任务进度查询、过期租约对账恢复 |
-| **`publication`** 构建与发布 | `kb_doc_builds`、`kb_doc_trees`、`kb_doc_chunks`、`kb_tables_meta`、`kb_outbox_events` | `kb_active_pointers` | 登记构建清单与按 `build_uid` 隔离的派生产物、逐项核验目标索引可见性、同事务原子发布切换生效指针与退役旧构建、回收废弃资产、推进发件箱投递状态 | 准备与核验构建、原子发布、按 `(scope, doc_uid, generation)` 解析生效构建、孤儿产物清理 |
+| **`publication`** 构建与发布 | `kb_doc_builds`、`kb_doc_trees`、`kb_doc_chunks`（PR14 退役）、`kb_tables_meta`、`kb_outbox_events` | `kb_active_pointers`（PR03）、`kb_chunk_evidences`（PR23：按 `build_uid` 隔离的在线切块证据与文号锚点表） | 登记构建清单与按 `build_uid` 隔离的派生产物、逐项核验目标索引可见性、同事务原子发布切换生效指针与退役旧构建、回收废弃资产、推进发件箱投递状态 | 准备与核验构建、原子发布、按 `(scope, doc_uid, generation)` 解析生效构建、孤儿产物清理 |
 | **`evidence`** 检索与证据 | **无（纯只读查询与编排域）** | **无** | **严禁写入业务状态表**；仅消费已发布的只读索引与 PG 权威快照 | 统一受控混合召回、PG 门控与修订置顶、文档目录/精读/原件/页图/DocPack 读取、Parquet+DuckDB 只读表查询 |
 | **`vocabulary`** 语义与可执行本体 | `kb_canonical_tags`（PR 03 收归 `kb_concepts`）、`kb_concepts`、`kb_entities`、`kb_assertions`（PR 03 升级替换） | `kb_ontology_modules`、`kb_ontology_links`、`kb_ontology_processes`、`kb_ontology_rules`、`kb_ontology_audits`、`kb_ontology_golden_cases` | 按业务模块分片的轻量可执行本体（术语/实体锚定、受控关系连接键、支持会签与子流程的 `Process`、安全 AST `Rule`）、过 `QualityGate` 默认 `ADVISORY` 自动上线、审计异议自动拟补丁与 Golden 回归门禁后升 `ENFORCED`、源文档换版差异继承与降级复核 | 按授权库交集加载局部本体子图、向 `kb_search` 下发已认证术语与流程契约卡、校验 `kb_query_table` 口径与连接键、纯代码执行 `kb_verify_process` 确定性流程校验 |
 | **`operations`** 运行治理 | 无（现存于进程内存） | `kb_qos_policies` | 持久化跨进程生效的 QoS 配额/分时段限流/暂停批量策略版本；通过调用 `ingestion`/`publication` 公开命令触发受审计重试或死信重放 | 输出生效 QoS 策略、视觉/模型引擎健康态、队列与发件箱积压视图 |
@@ -146,6 +146,8 @@
 | ingestion / publication | 解析复用校验输入与算子签名，写入归属当前构建。发布前按清单验证可见性 | 累计全树快照与全量向量聚合，PR19 |
 | releases | 迁移期间保留可恢复的旧集群与增量日志，验证后移除旧部署入口 | PG16、OpenSearch 2.x 运行配置和双版本映射，PR20 |
 | releases / publication / evidence | 每代绑定一个向量后端。发布证明与目标集合一致，查询先授权并固定代际，最终结果批量复核。失败保留旧指针 | 固定目标位含义、向量始终写入 OpenSearch 的假设，PR21 |
+| releases / publication / evidence / vocabulary | 检索收口为 `HybridVectorStore`（默认 `Qdrant v1.21.0` 稠密+稀疏双路，预留亿级 Milvus 槽位），`publication` 独占写 `kb_chunk_evidences` 承接在线正文回读与文号锚点；`evidence` 单次 PG 门控与回读合一 | OpenSearch 集成/召回/替身/容器、`opensearch-py`、`GET /v1/lexicon/ik-ext-dict`、`build_ik_ext_dict`、`legacy_subtokens` / `legacy_phrase_pairs`，PR23 |
+| vocabulary / documents / evidence | 业务分类标签与专业同义词全部由 PG `kb_concepts` 配置驱动，支持 YAML/CSV 外部包导入与通用结构抽词；`kb_list_kbs` 暴露有界标签地图，`tag_filters` 支持同维度 OR、跨维度 AND；禁止融合层写死文档类别静态偏置 | `app/documents/tagging.py` 五组 IT 硬编码规则、`app/retrieval/query_ops.py` `_KNOWN_PREFIXES`/`_DOC_TYPE_CUES` 及硬编码类别提权分支，PR24 |
 
 ## 4. 六类状态机
 
@@ -266,7 +268,7 @@ flowchart TD
     svc --> comp["app.components (Haystack 算子)"]
     svc --> cap["app.documents / retrieval / ontology / profiles"]
     svc --> pipe["app.pipelines (注册与编译器)"]
-    svc --> integ["app.integrations (RustFS / OpenSearch / Model / MCP)"]
+    svc --> integ["app.integrations (RustFS / HybridVectorStore / Model / MCP)"]
     svc --> db["app.db + app.models.<domain>"]
     svc --> schemas["app.schemas.<domain>"]
     comp --> cap
@@ -287,7 +289,7 @@ flowchart TD
 ### 5.2 短事务与外部副作用边界
 
 1. **单会话短事务**：跨领域命令（如 `accept_submission`、`publish_verified_build`）由外层编排用例持有同一个 `AsyncSession`，依次调用各所属域的写操作（`auto_commit=False`），在同一 PG 事务内提交业务状态、审计记录与 Outbox 事件。
-2. **远程调用全在事务外**：RustFS 上传/删除、模型网关（OCR/VLM/Embedding/Rerank/Tagging）、OpenSearch Bulk/Refresh 与 Webhook HTTP 请求**一律在事务之外执行**，避免长事务锁表与连接池耗尽。
+2. **远程调用全在事务外**：RustFS 上传/删除、模型网关（OCR/VLM/Embedding/Rerank/Tagging）、向量检索索引写入/核验（PR23 收口为 Qdrant / HybridVectorStore，退出 OpenSearch）与 Webhook HTTP 请求**一律在事务之外执行**，避免长事务锁表与连接池耗尽。
 3. **测试替身显式注入**：禁止业务代码通过检测 `PYTEST_CURRENT_TEST` 或 `ENV=test` 隐式切换业务分支；测试替身一律通过显式配置或依赖注入传入。
 
 ---

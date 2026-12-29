@@ -31,6 +31,8 @@
 | [PR20 数据库与搜索版本升级](PR20-runtime-upgrade.md) | 19 | PG19 和 OpenSearch 3.10.1 经存量升级、离线安装和回退验证 |
 | [PR21 向量目标与代际回填](PR21-vector-targets.md) | 20 | 每个代际固定一个向量后端，真实入口可回填、切换、删除和回滚 |
 | [PR22 企业容量与故障演练](PR22-enterprise-capacity.md) | 20，独立向量模式另依赖 21 | 在同等召回质量和资源预算下验证持续发布、检索、扩缩容及恢复 |
+| [PR23 Qdrant 单引擎收口与 OpenSearch 彻底退役](PR23-qdrant-single-engine-cutover.md) | 21、22 | 收口为 Qdrant `v1.21.0` 稠密+稀疏单引擎与 PG 在线证据表，抽象 `HybridVectorStore`，彻底清理 OpenSearch |
+| [PR24 零硬编码业务标签分类、受控词库闭环与智能体分面发现](PR24-configurable-taxonomy-agent-facets.md) | 11、23 | 清除源码行业硬编码，落地数据库驱动标签/同义词包闭环，向上游智能体暴露标签地图与布尔分面过滤 |
 
 各项初始状态为 UNVERIFIED。单机探针、替身故障回放和容量验收分别记录。用 [PR 证据表](TEMPLATE.md) 绑定提交、版本、命令、原始记录与缺口。PR22 的支持矩阵按实际通过的部署组合发布。
 

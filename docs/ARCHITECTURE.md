@@ -31,17 +31,15 @@ flowchart TD
     client[业务系统 / 控制台 / MCP] --> api[FastAPI + Uvicorn]
     api --> service[应用服务]
     service --> online[Haystack AsyncPipeline]
-    service --> pg[(PostgreSQL)]
+    service --> pg[(PostgreSQL 19: 状态 / 指针 / 在线证据 / 词库与本体)]
     pg --> dispatcher[Outbox 投递]
     dispatcher --> redis[(Redis)]
     redis --> worker[Celery Worker]
     worker --> batch[Haystack Pipeline]
-    batch --> os[(OpenSearch 词法与证据，一体化部署兼管向量)]
-    batch -.独立向量部署.-> vector[(Qdrant 或 Milvus)]
-    online -.按代际选择.-> vector
-    batch --> objects[(RustFS)]
+    batch --> vector[(Qdrant v1.21.0 稠密+稀疏双路引擎，亿级可按代际扩展 Milvus)]
+    online --> vector
+    batch --> objects[(RustFS: 原件 / DocPack / Parquet)]
     worker --> pg
-    online --> os
     online --> pg
     online --> objects
     online --> models[内网模型服务]
@@ -50,7 +48,7 @@ flowchart TD
 
 ### 2.1 服务边界
 
-[PR20](specs/PR20-runtime-upgrade.md) 以 PostgreSQL 19、OpenSearch 3.10.1 为升级目标。PG 保存业务状态、执行权和发布指针，RustFS 保存原件与构建产物，OpenSearch 提供词法检索与证据定位。当前向量也在 OpenSearch，分离部署的目标见 §12.2。Redis 负责 Celery 消息和按实际模型池共享的额度。Celery 管执行进程，Haystack 管算子图。API 与 Worker 共用应用镜像并独立伸缩。openGauss 按驱动、DDL 与事务语义单独验证。
+PR20–PR22 基线为 PostgreSQL 19、OpenSearch 3.10.1 与分离式 Qdrant；依据 [PR22](specs/PR22-enterprise-capacity.md) 公开中文基准与容量复验，**[PR23](specs/PR23-qdrant-single-engine-cutover.md) 将开发与常规生产统一收口为 PostgreSQL 19 + Redis 7 + RustFS + Qdrant `v1.21.0` 单检索引擎并彻底退役 OpenSearch**。PG 保存业务状态、执行权、发布指针、受控词库本体及按 `build_uid` 隔离的在线切块证据与文号锚点表（`kb_chunk_evidences`）；RustFS 保存原件、Indexed ZIP64 `DocPack`（完整 DOM 与页图）与表格 Parquet；Qdrant 承担稠密语义 + 中文单双字/受控扩展词稀疏 IDF 双路召回与租户/标签标量过滤（通过 `HybridVectorStore` 协议为亿级部署预留分布式 Milvus 扩展口，详见 §12.2）。Redis 负责 Celery 消息和按实际模型池共享的额度。Celery 管执行进程，Haystack 管算子图。API 与 Worker 共用应用镜像并独立伸缩。openGauss 按驱动、DDL 与事务语义单独验证。
 
 ### 2.2 请求与任务生命周期
 
@@ -131,13 +129,12 @@ flowchart TD
 
 彻底抛弃“研发手工预造内置行业词表”，保持引擎 **100% 行业中立（Domain-Agnostic）**，标签在文档解析生成统一 DOM 之后自动生长：
 
-### 5.1 三源解析后打标与 DOM 子树作用域继承
+### 5.1 数据库驱动的配置化分类标签体系与三源打标（PR24 收口）
 1. **来源 1（最高优）**：上游调用方透传的 `caller_tags` / `caller_attrs`。
-2. **来源 2（`< 1ms` 纯通用编码规则）**：无行业绑定的通用正则——提取文件形态、公历年份、通用标准编号语法（如 `[A-Z]{1,4}(?:/[A-Z]{1,4})?\s*\d+(?:\.\d+)*-\d{4}`，通吃 `DL/T`、`GB/T`、`SH/T`、`Q/XXX`、`IEC`）及中文红头发文字号（`XX〔2025〕18号`）。
-3. **来源 3（`< 900 Tokens` 骨架调 1 次 `Qwen 3.5+`）**：
-   - 从统一 DOM 抽取 5 槽位紧凑骨架（文档名 + 红头/封面元数据 + 顶层 `H1–H3` 目录树含 `node_id` + 首尾摘要 + 表题列表），总量硬控 `< 900 Tokens`；
-   - **同模板表单指纹缓存**：对高重复表单（如数万份同模板试验报告）计算骨架结构 `xxhash64` 缓存，省掉 **60%–80%** 打标 LLM 调用；
-   - **单次调用解决跨章污染**：同一 JSON 响应同时输出全局 `doc_tags` 与顶层 `H1 section_tags(node_id)`（仅增 ~100 Output Tokens）；`HybridChunker` 遍历 DOM 树时压栈继承、出章弹栈，第 5 章“主变压器”绝不污染第 9 章“电力电缆”；无 LLM 环境自动降级为 DOM 标题中心词 + TF-IDF/TextRank。
+2. **来源 2（`< 1ms` 纯通用语法规则，零行业硬编码）**：无行业前缀枚举的通用正则——提取文件形态、公历年份、通用标准编号语法（如 `[A-Z]{2,8}(?:[/-][A-Z0-9]{1,8})?\s*[-—–]?\s*\d+(?:[.-]\d+)*(?:\s*[-—–]\s*(?:19|20)\d{2})?`，自然通吃任意行业标准）及中文机关发文字号（`XX〔2025〕18号`）。
+3. **来源 3（读取知识库 PG 受控标签池 + `< 900 Tokens` 骨架打标）**：
+   - 彻底废除源码中硬编码的行业分类规则（见 [PR24](specs/PR24-configurable-taxonomy-agent-facets.md)）；每个知识库（支持显式只读继承同租户公共模板库）在 PG `kb_concepts` 中维护自身的业务分类标签维度与枚举池（如按需导入外部行业数据包 YAML/CSV）；
+   - 从统一 DOM 抽取 5 槽位紧凑骨架（文档名 + 封面元数据 + 顶层 `H1–H3` 目录树含 `node_id` + 首尾摘要 + 表题列表，硬控 `< 900 Tokens`），同模板 `xxhash64` 缓存复用；将当前知识库受控标签池注入 Prompt 由内网 LLM 归类并支持 `H1` 章节级继承；离线无 LLM 时仅按数据库标签条目配置的别名/提示词确定性匹配兜底；后台人工改标秒级同步 PG `kb_chunk_evidences` 与 Qdrant Payload，免重解析。
 
 ### 5.2 动态标准标签池（Canonical Tag Registry）与 `Spec-Diff Veto`
 - **锁死 5 大跨行业通用元维度**：`doc_type`（文档形态）、`subject`（核心对象）、`business_activity`（业务活动）、`spec_param`（关键规格参数）、`org_domain`（业务领域），从根源消灭自定义 Key 碎片化。
@@ -155,7 +152,7 @@ flowchart TD
 ## 第 6 章：存储架构、数据模型 DDL 与新旧文档生命周期一致性
 
 ### 6.1 「热内联 / 冷对象」存储边界
-- **热数据**。OpenSearch 保存召回与证据定位所需的正文、标题、版本和出处。独立向量目标只保存向量、标识及过滤元数据。压缩率、索引驻留内存、原生内存、页缓存和双代磁盘峰值分别实测。
+- **热索引与热证据（PR23 目标态）**：`Qdrant v1.21.0` 单集合仅保存稠密向量、中文单双字/扩展词稀疏向量及轻量过滤标量（`tenant_id/kb_id/generation/doc_uid/doc_version/build_uid/tags`），严禁写入大段正文；PostgreSQL 19 维护按 `build_uid` 隔离的紧凑在线证据与文号锚点表 `kb_chunk_evidences`，承接精确文号召回与 Top-K 命中正文/页码/BBox 毫秒级批取（PR23 实施前暂由 OpenSearch 承载，详见 [PR23](specs/PR23-qdrant-single-engine-cutover.md)）。
 - **冷重资产（RustFS v1.1.0）**：
   - `kb-raw/{sha256[0:2]}/{sha256[2:4]}/{sha256}`：原始文件去重存储；
   - `kb-docpack/{sha256[0:2]}/{sha256[2:4]}/{doc_uid}_v{doc_version}_{build_uid}.zip`：**按构建隔离的单文档 Indexed ZIP64 归档包**（条目级独立 Zstd/Store 压缩，严禁单流 `.tar.zst`），打包存放完整 `Unified DOM`、超大表格完整 HTML、裁剪图与高清页图，支持尾部目录 HTTP Range 精确随机跳读，将亿级小对象压降至千万级防 `xl.meta` inode 爆炸（注：现存旧路径 `{doc_uid}_v{ver}.zip` 将在重构 PR03/PR06 统一迁至含 `{build_uid}` 隔离键，详见[领域边界与契约基线](DOMAIN_CONTRACTS.md)）；
@@ -167,7 +164,7 @@ flowchart TD
 
 ### 6.3 索引布局
 
-[当前映射](../app/integrations/opensearch.py)与[写入核验](../app/services/publication/indexer.py)是 OpenSearch 基线。按代际固定目标、分词器、距离函数、向量维度与精度。独立向量模式下新建仅含词法和证据字段的 OpenSearch 目标，向量写入一个选定引擎。分片、副本、量化和刷新策略依据真实负载决定。每个引擎分别核验过滤、持久化及可见性。
+PR21–PR22 基线暂存 OpenSearch 映射，**[PR23](specs/PR23-qdrant-single-engine-cutover.md) 统一切换为 `HybridVectorStore` 协议 + `Qdrant v1.21.0` 单集合双路索引（`dense` Cosine 多租户局部子图 HNSW `m=0, payload_m=16, is_tenant=True, on_disk=True` + `sparse` `Modifier.IDF` 稀疏倒排索引）与 PG `kb_chunk_evidences` 在线证据表**。按代际固定目标、距离函数、向量维度与精度；分片、副本与量化策略依据真实负载决定，并逐项核验过滤、持久化及可见性。
 
 ### 6.4 跨库一致性与新旧版本生命周期闭环
 1. **幂等标识**。同一 `build_uid` 与块序号生成稳定索引 ID，保留证据 `chunk_uid`。每个必要目标均按构建清单核验，发布前在 PG 事务内复核证明与当前绑定。
@@ -184,16 +181,16 @@ flowchart TD
 
 ### 7.2 Haystack AsyncPipeline 十步检索模板
 
-1. **`QueryAnalyzeOp`（`< 5ms` 零 LLM）**：正则提取文号、条款号、年份；按 `(tenant_id, kb_id)` 从内存加载语料自举同义词表执行带衰减权重扩展，并对刚热更的词自动构建 `dis_max(整词^2.0 OR 历史碎词短语^1.6)` 兼容老文档。
+1. **`QueryAnalyzeOp`（`< 5ms` 零 LLM）**：以跨行业通用正则提取文号、条款号、年份；按 `(tenant_id, kb_id)` 从 PG `kb_concepts` 加载受控同义词表执行带衰减权重扩展并注入查询侧稀疏向量（PR23 同步退役原 OpenSearch IK 热更遗留的 `legacy_subtokens` 碎词补丁）。
 2. **`LightweightRouterOp`（零 LLM 四级分流）**：分为 `ExactAnchor`（点名文号/条款）、`StandardHybrid`（常规）、`TabularQuery`（表格过滤/统计）、`DeepMultiHop`（跨文档归因）。
-3. **`ParallelRecallOp`（`AsyncPipeline` 并行扇出）**：同时拉取多字段加权 BM25（`doc_title^3 + heading_path^2 + chunk_text^1` + `match_phrase/slop`）、Dense 向量 ANN 及精确文号保送池（`Protected Pool`）。
-4. **`PGPrimaryKeyGateOp`（`~0.2ms`）**：剔除任何刚被删除、换版或废止的幽灵候选。
-5. **`AdaptiveHybridFusionOp`（锚点保送 + DBSF 归一化 + Margin 动态加权 + 软提权）**：
+3. **`ParallelRecallOp`（`AsyncPipeline` 并行扇出）**：单次 `HybridVectorStore.search_hybrid`（Qdrant `query_batch_points`）并发拉取 `dense` 语义与 `sparse`（中文单双字 + 扩展同义词 + 标题拼音）IDF 词法候选（严格下推租户、代际与显式 `tag_filters` 同维度 OR / 跨维度 AND 过滤），点名文号/条款时同步从 PG `kb_chunk_evidences` 拉取精确锚点保送池（`Protected Pool`）。
+4. **`PGPrimaryKeyGateOp`（`~2.6ms` 门控与延迟回读合一）**：按融合前后的有限候选 ID 集合单次联查 PG `kb_active_pointers`、`kb_documents` 与 `kb_chunk_evidences`，同步剔除已删/旧版/废止幽灵块并延迟回读 Top-K 正文、页码与 BBox 坐标。
+5. **`AdaptiveHybridFusionOp`（锚点保送 + DBSF 归一化 + Margin 动态加权）**：
    - 精确匹配用户指定文号+条款号的现行块进入 `Protected` 保送集；
    - 各路分数经 **DBSF 3-Sigma 分布归一化**统一映射至 `[0, 1]`：
      $$\hat{s}_k(d) = \text{clamp}\left(\frac{s_k(d) - (\mu_k - 3\sigma_k)}{6\sigma_k},\ 0,\ 1\right)$$
-   - 基于头部置信度陡峭度 $\Delta_k = \hat{s}_{k,(1)} - \hat{s}_{k,(10)}$（借鉴 ACL'26 `QuDAR`）动态调整 $w_{\text{bm25}}$ 与 $w_{\text{dense}}$；
-   - 对自动识别出的领域标签执行**软提权（Soft Boost `× 1.15~1.25`，绝不做硬过滤以防误杀通用总则条款）**。
+   - 基于头部置信度陡峭度 $\Delta_k = \hat{s}_{k,(1)} - \hat{s}_{k,(10)}$（借鉴 ACL'26 `QuDAR`）动态调整 $w_{\text{sparse}}$ 与 $w_{\text{dense}}$；
+   - **中立排序纪律（[PR24](specs/PR24-configurable-taxonomy-agent-facets.md)）**：严禁在底座融合层对特定文档类别（如规程 vs 周报）写死固定提权或降权偏置；业务文档范围定位由上游智能体依据 `kb_list_kbs` 标签地图与检索响应 `facets` 分面分布，通过显式 `tag_filters` 完成。
 6. **`HierarchyAndRefWalkOp`（上下文重构与合规安全防线）**：
    - 同父子块命中超阈值自动上卷父条款，深层条款自动补全父章总则导言；
    - 沿 `kb_doc_references` 执行 1–2 跳 **`RefWalk` 引用闭包**拉取被引用的条款/附表；
@@ -251,7 +248,7 @@ flowchart TD
 | **`kb_inspect_doc`** | 查看文档目录树与表格清单 | `doc_uid`（兼容 `doc_id`）, `part` (分片页码) | **短文档（`total_tokens <= 2000`）单次直接内联返回全文**（省掉多余 Tool Call）；长文档返回折叠目录树 + 内含结构化表清单（`table_uid` + 列名）。 |
 | **`kb_read`** | 按条款/节点/页码精读与引用追踪 | `doc_uid`（兼容 `doc_id`）, `node_id` 或 `page_range`, `cursor` | 硬上限 `<= 6k tokens`（段落/表行安全截断）；自动附带父章前提导言、**强制置顶关联 `AMENDS` 修订通知**、返回文内 `refs_out` 跳转句柄与无状态 HMAC `next_cursor`（含下一节标题剧透、版本变更检测与 `STOP_IF_SUFFICIENT` 止损提示）。 |
 | **`kb_query_table`** | 结构化大表精确筛选与聚合计算 | `table_uid`（兼容 `table_id`）, `filters[]`, `group_by[]`, `aggregations[]`, `order_by`, `limit` (≤50) | Parquet+DuckDB 只读沙箱执行；模糊列名自动纠偏并在 PR 11 受本体口径/单位/连接键强校验；超 50 行硬截断并**自动附带全量命中行的数值统计摘要 `summary_stats`（count/min/max/avg/sum）**。 |
-| **`kb_list_kbs`** | 发现当前连接已授权的知识库摘要 | `keyword`（可选名称/标识过滤） | 仅返回当前鉴权主体有权限访问的知识库清单（`kb_id`、名称、文档/切块/表格统计、当前发布编码与默认库标识），用于多库路由，**绝不枚举文档列表**。 |
+| **`kb_list_kbs`** | 发现当前连接已授权的知识库摘要与标签地图 | `keyword`（可选名称/标识过滤） | 仅返回当前鉴权主体有权限访问的知识库清单（`kb_id`、名称、文档/切块/表格统计、当前发布编码、默认库标识及 PR24 启用的有界 `taxonomy_summary` 分类标签分布摘要），供上游智能体路由与构造 `tag_filters`，**绝不枚举文档列表**。 |
 | **`kb_verify_process`**（PR 11 目标） | 确定性业务流程与合规规则校验 | `process_code`, `current_stage`, `proposed_action`, `actor_role`, `facts`, `kb_ids[]` | 纯 Python 确定性代码求值（零 LLM、毫秒级）；校验多前置会签条件、跨文档子流程挂接与“细则覆盖总则”规则，返回 `VERIFIED`/`BLOCKED`/`NEEDS_INPUT`/`REQUIRES_APPROVAL` + `explain` + 原文引用 + `audit_id`（`ADVISORY` 规则仅告警不硬拦）。 |
 
 ### 10.3 白盒诊断与测试控制台专用 REST 接口（仅 `KB_ENABLE_CONSOLE=true` 或内网管理鉴权放行）
@@ -309,10 +306,9 @@ flowchart TD
 4. **原生 MCP 工具交互调测台（MCP Tool Playground）**：
    - **单工具协议调测模式**：内置无状态 MCP `Streamable HTTP` 客户端，提供表单化调用 `kb_list_kbs`、`kb_search`、`kb_inspect_doc`、`kb_read`（一键沿 HMAC `next_cursor` 翻页并校验版本失效提示）与 `kb_query_table`（可视化拼装 JSON 过滤聚合 DSL，校验模糊列名纠偏与 `summary_stats`），双栏对比“送给上游智能体的精简正文 Token 数”与“旁路 `_meta.citations` 坐标 JSON（基于 Animate UI `CodeBlock` + `CopyButton`）”。
    - **产品边界说明**：多轮对话、智能体 ReAct 编排与最终答案生成由上游智能体平台（如 Loom / Dify）承担，本控制台不内置聊天问答模块。
-5. **自生长标签池、语料自举词库与新旧版本血缘台（Tagging, Lexicon & Lineage）**：
-   - 按 5 大元维度浏览/手动归并 `kb_canonical_tags` 标准标签池，审计 `Spec-Diff Veto` 拦截日志；
-   - 一键触发并预览语料自举生成的 IK 分词词表与租户同义词表；
-   - 可视化展示同标准系列的新旧替换链、`AMENDS` 挂载关系及 `kb_pending_lineage_tombstones` 待决废止墓碑，便于现场演示“先传 2025 版、再传 2018 版”乱序拦截效果。
+5. **可配置业务标签池、受控同义词闭环与新旧版本血缘台（Tagging, Lexicon & Lineage）**：
+   - 按知识库配置管理 `kb_concepts` 业务分类标签池与同义词表（支持 YAML/CSV 行业数据包批量导入/导出、文档入库自动抽词待审确认及 `Spec-Diff Veto` 拦截日志审计，PR23 同步移除原 IK 扩展词典导出）；
+   - 可视化展示同标准系列的新旧替换链、`AMENDS` 挂载关系及文档血缘，便于现场演示“先传 2025 版、再传 2018 版”乱序拦截效果。
 
 ### 11.4 `web/` 前端工程目录结构
 
@@ -346,21 +342,19 @@ web/
 
 - **公文字体与存储调优**：容器预装合规开源中文字体与 `fontconfig` 映射（覆盖仿宋_GB2312 / 楷体_GB2312 / 小标宋 / Symbol 电气符号）；RustFS 底层盘统一 XFS `mkfs.xfs -i size=512`，开启后台 Scanner 限速防 I/O 抖动。
 
-### 12.2 全文固定，向量后端按知识库代际选择
+### 12.2 检索单引擎收口与两档容量演进（PR23 裁决）
 
-| 部署 | 召回与写入 | 进入支持矩阵的依据 |
+依据 [PR22 公开中文基准与多租户 HNSW 实测](specs/PR22-enterprise-capacity.md)（169,271 篇 4 个公开中文集 + 100 万/1,000 万/1 亿条规模验证），确定开发与生产遵循**同构优先**原则，按切块规模分两档选型：
+
+| 部署档位 | 召回、证据与适用规模 | 进入支持矩阵的依据 |
 | --- | --- | --- |
-| OpenSearch 一体化（现行及紧凑部署） | 同一目标承载全文和向量，保留原生组合查询 | 升级后用标注集复核分数、召回、容量和恢复 |
-| OpenSearch + Qdrant（分离部署优先验证） | OpenSearch 负责词法和证据，Qdrant 负责向量 | 验证租户过滤、分片再平衡、快照恢复与总成本 |
-| OpenSearch + Milvus（分布式扩容候选） | OpenSearch 负责词法和证据，Milvus 负责向量 | 验证写后可见性、查询扩容、元数据与对象存储依赖及总成本 |
+| **Qdrant `v1.21.0` 单引擎 + PG 在线证据表（默认及主力生产）** | Qdrant 单集合承载 `dense` 语义 + `sparse` 中文单双字/受控扩展词 IDF + 租户/标签过滤；PG `kb_chunk_evidences` 负责文号精确锚点与 Top-K 正文回读；适用万级至数千万切块（95%+ 私有化交付） | PR22 公开中文 4 集综合 `nDCG@10` 最高（`0.6065`）、吞吐最快（`108–242 QPS`），1,000 万多租户 HNSW 热查 `P99 4.43 ms`；离线交付仅需单二进制 Rust 容器，无 JVM 与插件锁链（[PR23](specs/PR23-qdrant-single-engine-cutover.md) 落地并彻底退役 OpenSearch） |
+| **Milvus 2.5/2.6+ 分布式扩展（超大规模专项候选）** | 复用同一 `HybridVectorStore` 协议与 PG 词库/证据底座，切换为 Milvus `FLOAT_VECTOR` + `SPARSE_FLOAT_VECTOR`（或内置 BM25）+ `Partition Key`；适用上亿切块集中平台或客户既有 Milvus 集群 | PR22 实测单机 Qdrant 在 1 亿条建图阶段耗时显著拉长；采用 Milvus 时须开发/测试与生产同构，独立完成写后可见性、分片扩容与恢复验收后方允许在配置中启用 |
 
-分离部署可独立扩容向量索引与词法分片。OpenSearch 省去向量字段和 ANN 构建，但全栈增加过滤元数据副本、跨服务取回正文和故障恢复成本。[单机对照](reference/vector-engine-lab-20261228.md)中 Qdrant 在强过滤下吞吐最高，OpenSearch 召回最高。样本只有两万条向量，无法据此推算生产容量或总资源节省。
-
-新建分离部署优先验证 Qdrant，通过 PR21 和 PR22 后才作为对应部署档的默认向量引擎。若持续写入、重平衡或独立扩容成为瓶颈，用相同工作负载验证 Milvus 的收益是否覆盖额外依赖。按测得的容量区间选型，禁止按原件 TB 数自动切换。
-
-每个生效代际只有一个向量后端。部署配置只为新方案提供默认值。切换时由新代际回填、追平增量、影子查询并验证所有必需目标，最终由 PG 条件切换绑定。旧代在回滚窗口内保留并按需追平。单引擎别名只在本引擎内有效。
-
-以相同召回质量下的吞吐、过滤后有效命中、在线 P99、持续导入影响、扩缩容恢复时间及整套部署成本选型。独立向量引擎的接入与生产准入分别见 [PR21](specs/PR21-vector-targets.md) 和 [PR22](specs/PR22-enterprise-capacity.md)。
+**核心架构纪律**：
+- 严禁“本地开发用 Qdrant、生产静默切 Milvus”的异构开发模式；常规生产与开发统一使用 Qdrant `v1.21.0`，仅在专项对接亿级集群或既有 Milvus 平台时同步以真实 Milvus 环境开发验收。
+- 每个生效代际仅绑定一个检索引擎目标；跨引擎/跨代际切换复用 [PR21](specs/PR21-vector-targets.md) 的分页可恢复回填、清单核验与 PG 原子 CAS 切代流程。
+- 业务分类标签与专业同义词全部归属 PG `kb_concepts` 与应用层查询扩展，彻底解耦底层检索引擎（详见 [PR24](specs/PR24-configurable-taxonomy-agent-facets.md)）。
 
 ---
 

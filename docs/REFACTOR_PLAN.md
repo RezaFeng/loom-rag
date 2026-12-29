@@ -17,7 +17,7 @@
 | 决策 | 落地要求 | 首次证明 |
 | --- | --- | --- |
 | 模块化单体 | 共用代码库、镜像和发布版本。API、Celery Worker、Beat、PG 派发与对账进程独立启动。单机可以同机部署 | PR 02 从空环境启动，逐个重启进程 |
-| 单一权威源 | PostgreSQL 管理业务状态、发布指针和事件。RustFS 管原件与不可变产物。OpenSearch 承担词法与证据索引，每代绑定一个向量目标。分离部署优先验证 Qdrant，分布式扩容对照 Milvus。Redis 负责 Broker 与资源租约 | PR 03 并发写与 PR 07 索引重建，阶段 D 复验 |
+| 单一权威源 | PostgreSQL 管理业务状态、发布指针、事件、受控词库本体与（PR23 起）按 `build_uid` 隔离的在线切块证据表 `kb_chunk_evidences`。RustFS 管原件与不可变 `DocPack`/Parquet 冷产物。PR23 退役 OpenSearch 后由 Qdrant `v1.21.0` 单引擎承载稠密+稀疏双路召回与标量过滤，亿级规模通过 `HybridVectorStore` 按代际扩展分布式 Milvus。Redis 负责 Broker 与资源租约 | PR 03 并发写与 PR 07 索引重建，阶段 D 及 PR23 复验 |
 | 单一执行路径 | 所有上传、重解析、批量回填走相同的受理、认领与发布用例。HTTP 只限时观察结果。在线检索直接执行 | PR 05、06 的超时及重试实验 |
 | 两级执行职责 | Celery 管任务投递与进程调度。版本化配置经静态校验后由 Haystack 2.x 执行图内算子。PG 保存认领、恢复点和终态 | PR 06 杀 Worker 后恢复 |
 | 统一状态转换规则 | 每种业务对象单独定义状态、事件和守卫条件。复用条件更新、幂等、审计、事务和错误分类 | PR 04 的合法、非法、并发转换矩阵 |
@@ -169,6 +169,8 @@ PR 编号代表可验收的交付单元。跨迁移、后端与界面的单元�
 | [PR20 数据库与搜索版本升级](specs/PR20-runtime-upgrade.md) | 19 | PG19 和 OpenSearch 3.10.1 经存量升级、离线安装和回退验证 |
 | [PR21 向量目标与代际回填](specs/PR21-vector-targets.md) | 20 | 每个代际固定一个向量后端，真实入口可回填、切换、删除和回滚 |
 | [PR22 企业容量与故障演练](specs/PR22-enterprise-capacity.md) | 20，独立向量模式另依赖 21 | 在同等召回质量和资源预算下验证持续发布、检索、扩缩容及恢复 |
+| [PR23 Qdrant 单引擎收口与 OpenSearch 彻底退役](specs/PR23-qdrant-single-engine-cutover.md) | 21、22 | 收口为 Qdrant `v1.21.0` 稠密+稀疏单引擎与 PG 在线证据表，抽象 `HybridVectorStore`，彻底清理 OpenSearch |
+| [PR24 零硬编码业务标签分类、受控词库闭环与智能体分面发现](specs/PR24-configurable-taxonomy-agent-facets.md) | 11、23 | 清除源码行业硬编码，落地数据库驱动标签/同义词包闭环，向上游智能体暴露标签地图与布尔分面过滤 |
 
 首批从原件并发删除与过期派发回写开始。复现后先加能阻止回归的断言，再修改状态转换和调用方。PR18 先处理批量标识与积压，PR19 逐项测量解析、向量化与索引。PR20 分别演练数据库和搜索升级。PR21 先接通生产回填，再逐个接入独立引擎。PR22 对每个组合单独给出可交付容量。
 
