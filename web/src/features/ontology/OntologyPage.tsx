@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   Download,
   Minus,
@@ -78,6 +79,237 @@ function summarizeSchemaAttrs(raw: unknown): Record<string, string> {
     }
   }
   return out;
+}
+
+function observeNonZeroElementRect<T extends Element>(
+  instance: { scrollElement: T | null },
+  cb: (rect: { width: number; height: number }) => void,
+) {
+  const el = instance.scrollElement;
+  if (!el) return;
+  const emit = () => {
+    const rect = el.getBoundingClientRect();
+    if (rect.height > 0 && rect.width > 0) {
+      cb({ width: rect.width, height: rect.height });
+    }
+  };
+  emit();
+  if (typeof ResizeObserver === 'undefined') return;
+  const ro = new ResizeObserver(emit);
+  ro.observe(el);
+  return () => ro.disconnect();
+}
+
+interface VirtualizedRulesTableProps {
+  rules: OntologyRuleItem[];
+  onReviewRule: (assertionUid: string, action: 'APPROVE' | 'REJECT') => void;
+}
+
+function VirtualizedRulesTable({ rules, onReviewRule }: VirtualizedRulesTableProps) {
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const virtualizer = useVirtualizer({
+    count: rules.length,
+    getScrollElement: () => scrollRef.current,
+    estimateSize: () => 58,
+    overscan: 8,
+    initialRect: { width: 900, height: 520 },
+    observeElementRect: observeNonZeroElementRect,
+  });
+  const virtualRows = virtualizer.getVirtualItems();
+  const paddingTop = virtualRows.length > 0 ? virtualRows[0].start : 0;
+  const paddingBottom =
+    virtualRows.length > 0
+      ? Math.max(0, virtualizer.getTotalSize() - virtualRows[virtualRows.length - 1].end)
+      : 0;
+
+  return (
+    <div ref={scrollRef} className="bg-canvas border border-nw-line rounded-[12px] overflow-auto max-h-[560px]">
+      <table className="w-full min-w-[640px] border-collapse">
+        <thead>
+          <tr className="h-10 bg-surface-subtle border-b border-nw-line text-left sticky top-0 z-10">
+            <th scope="col" className="px-4 text-[12px] font-semibold text-nw-muted">来源条款与关系</th>
+            <th scope="col" className="px-4 text-[12px] font-semibold text-nw-muted">适用条件</th>
+            <th scope="col" className="px-4 text-[12px] font-semibold text-nw-muted">例外情况</th>
+            <th scope="col" className="px-4 text-[12px] font-semibold text-nw-muted">原文出处</th>
+            <th scope="col" className="px-4 text-[12px] font-semibold text-nw-muted">审核状态</th>
+            <th scope="col" className="px-4 text-[12px] font-semibold text-nw-muted">操作</th>
+          </tr>
+        </thead>
+        <tbody>
+          {rules.length === 0 ? (
+            <tr>
+              <td colSpan={6} className="py-14 text-center text-[13px] text-nw-muted">
+                当前筛选条件下暂无规则记录，可点击右上角新增本体关系提交审核。
+              </td>
+            </tr>
+          ) : (
+            <>
+              {paddingTop > 0 && (
+                <tr aria-hidden="true">
+                  <td colSpan={6} style={{ height: `${paddingTop}px`, padding: 0 }} />
+                </tr>
+              )}
+              {virtualRows.map((vRow) => {
+                const rule = rules[vRow.index];
+                return (
+                  <tr
+                    key={rule.assertionUid}
+                    className={cn(
+                      'h-[58px] border-b border-border-row last:border-b-0',
+                      rule.hasConflict && 'bg-semantic-warning-bg/35',
+                    )}
+                  >
+                    <td className="px-4 text-[13px] font-medium text-nw-ink whitespace-nowrap">
+                      {rule.subjectRef} {rule.predicateLabel}
+                    </td>
+                    <td className="px-4 text-[12px] text-nw-body max-w-[260px] truncate">{rule.allOfText.join('，')}</td>
+                    <td className="px-4 whitespace-nowrap">
+                      {rule.exceptIfText.length > 0 ? <AppBadge tone="warning">存在例外</AppBadge> : <span className="text-nw-muted">—</span>}
+                    </td>
+                    <td className="px-4 text-[12px] text-nw-type-accent whitespace-nowrap">{rule.sourceRef}</td>
+                    <td className="px-4 whitespace-nowrap">
+                      {rule.hasConflict ? (
+                        <AppBadge tone="warning">冲突待核</AppBadge>
+                      ) : rule.reviewStatus === 'APPROVED' ? (
+                        <AppBadge tone="success">已核对</AppBadge>
+                      ) : rule.reviewStatus === 'REJECTED' ? (
+                        <AppBadge tone="danger">已驳回</AppBadge>
+                      ) : (
+                        <AppBadge tone="info">待审核</AppBadge>
+                      )}
+                    </td>
+                    <td className="px-4 whitespace-nowrap">
+                      <div className="flex items-center gap-3">
+                        {rule.reviewStatus !== 'APPROVED' && (
+                          <AppButton variant="link" className="text-[12px]" onClick={() => onReviewRule(rule.assertionUid, 'APPROVE')}>
+                            通过
+                          </AppButton>
+                        )}
+                        {rule.reviewStatus === 'CANDIDATE' && (
+                          <AppButton variant="link" className="text-[12px] text-semantic-danger-ink" onClick={() => onReviewRule(rule.assertionUid, 'REJECT')}>
+                            驳回
+                          </AppButton>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
+              {paddingBottom > 0 && (
+                <tr aria-hidden="true">
+                  <td colSpan={6} style={{ height: `${paddingBottom}px`, padding: 0 }} />
+                </tr>
+              )}
+            </>
+          )}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+interface VirtualizedLexiconTableProps {
+  tags: CanonicalTagRecord[];
+  onEditTag: (tag: CanonicalTagRecord) => void;
+}
+
+function VirtualizedLexiconTable({ tags, onEditTag }: VirtualizedLexiconTableProps) {
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const virtualizer = useVirtualizer({
+    count: tags.length,
+    getScrollElement: () => scrollRef.current,
+    estimateSize: () => 48,
+    overscan: 8,
+    initialRect: { width: 900, height: 520 },
+    observeElementRect: observeNonZeroElementRect,
+  });
+  const virtualRows = virtualizer.getVirtualItems();
+  const paddingTop = virtualRows.length > 0 ? virtualRows[0].start : 0;
+  const paddingBottom =
+    virtualRows.length > 0
+      ? Math.max(0, virtualizer.getTotalSize() - virtualRows[virtualRows.length - 1].end)
+      : 0;
+
+  return (
+    <div ref={scrollRef} className="flex-1 overflow-auto bg-canvas border border-nw-line rounded-[12px]">
+      <table className="w-full min-w-[600px] border-collapse">
+        <thead>
+          <tr className="h-10 bg-surface-subtle border-b border-nw-line text-left sticky top-0 z-10">
+            <th scope="col" className="px-4 text-[12px] font-semibold text-nw-muted">标签名称</th>
+            <th scope="col" className="px-4 text-[12px] font-semibold text-nw-muted">分类维度</th>
+            <th scope="col" className="px-4 text-[12px] font-semibold text-nw-muted">已合并简称 / 同义词</th>
+            <th scope="col" className="px-4 text-[12px] font-semibold text-nw-muted">命中文档</th>
+            <th scope="col" className="px-4 text-[12px] font-semibold text-nw-muted">来源</th>
+            <th scope="col" className="px-4 text-[12px] font-semibold text-nw-muted">操作</th>
+          </tr>
+        </thead>
+        <tbody>
+          {tags.length === 0 ? (
+            <tr>
+              <td colSpan={6} className="py-14 text-center text-[13px] text-nw-muted">
+                当前维度或搜索条件下暂无标准标签。
+              </td>
+            </tr>
+          ) : (
+            <>
+              {paddingTop > 0 && (
+                <tr aria-hidden="true">
+                  <td colSpan={6} style={{ height: `${paddingTop}px`, padding: 0 }} />
+                </tr>
+              )}
+              {virtualRows.map((vRow) => {
+                const tag = tags[vRow.index];
+                return (
+                  <tr
+                    key={tag.id}
+                    className="h-12 border-b border-border-row last:border-b-0 [@media(hover:hover)_and_(pointer:fine)]:hover:bg-surface-hover"
+                  >
+                    <td className="px-4 text-[13px] font-medium text-nw-ink whitespace-nowrap">{tag.canonicalName}</td>
+                    <td className="px-4 whitespace-nowrap">
+                      <AppBadge tone="neutral">{getDimensionMeta(tag.dimension).label}</AppBadge>
+                    </td>
+                    <td className="px-4 text-[12px] text-nw-body">{tag.aliases.join('，') || '—'}</td>
+                    <td className="px-4 text-[12px] text-nw-ink tabular-nums whitespace-nowrap">{tag.docFreq} 篇</td>
+                    <td className="px-4 whitespace-nowrap">
+                      <AppBadge
+                        tone={
+                          tag.source === 'review_needed'
+                            ? 'warning'
+                            : tag.source === 'auto_discover'
+                              ? 'info'
+                              : tag.source === 'manual'
+                                ? 'neutral'
+                                : 'success'
+                        }
+                      >
+                        {tag.source === 'auto_extract'
+                          ? '系统自动提取'
+                          : tag.source === 'auto_discover'
+                            ? '文档自动发现'
+                            : tag.source === 'manual'
+                              ? '人工维护'
+                              : '需人工复核'}
+                      </AppBadge>
+                    </td>
+                    <td className="px-4 whitespace-nowrap">
+                      <AppButton variant="link" className="text-[12px]" onClick={() => onEditTag(tag)}>
+                        编辑
+                      </AppButton>
+                    </td>
+                  </tr>
+                );
+              })}
+              {paddingBottom > 0 && (
+                <tr aria-hidden="true">
+                  <td colSpan={6} style={{ height: `${paddingBottom}px`, padding: 0 }} />
+                </tr>
+              )}
+            </>
+          )}
+        </tbody>
+      </table>
+    </div>
+  );
 }
 
 export interface OntologyPageProps {
@@ -181,35 +413,24 @@ export function OntologyPage({
 
   const effectiveReplacingDocUid = replacingDocUid || documents[0]?.docUid || '';
 
+  // 按当前激活页签按需拉取数据，避免每次进入本体页并发触发全部 9 个接口
   useEffect(() => {
     if (!isLiveMode) return;
     let active = true;
-    Promise.allSettled([
-      kbApi.listConcepts(kbId),
-      kbApi.listAssertions(kbId),
-      kbApi.getTagPool(kbId),
-      kbApi.getLineage(kbId),
-      kbApi.listOntologyModules(kbId),
-      kbApi.listOntologyProcesses(kbId),
-      kbApi.listExecutableRules(kbId),
-      kbApi.listOntologyAudits(kbId),
-      fetchLexiconCandidates(kbId, 'ADVISORY'),
-    ]).then(([cRes, aRes, tRes, lRes, mRes, pRes, rRes, auRes, candRes]) => {
-      if (!active) return;
-      if (mRes.status === 'fulfilled') setOntologyModules(mRes.value.items);
-      else setOntologyModules([]);
-      if (pRes.status === 'fulfilled') {
-        setOntologyProcesses(pRes.value.items);
-        if (pRes.value.items.length > 0 && !verifyProcessCode) {
-          setVerifyProcessCode(String(pRes.value.items[0].process_code ?? ''));
-        }
+
+    const handleSettledErrors = (results: Array<PromiseSettledResult<unknown>>) => {
+      const firstRejected = results.find((res): res is PromiseRejectedResult => res.status === 'rejected');
+      if (firstRejected) {
+        setLoadError({
+          message: formatApiError(firstRejected.reason, '本体与词库数据加载失败'),
+          traceId: extractErrorTraceId(firstRejected.reason),
+        });
       } else {
-        setOntologyProcesses([]);
+        setLoadError(null);
       }
-      if (rRes.status === 'fulfilled') setExecutableRules(rRes.value.items);
-      else setExecutableRules([]);
-      if (auRes.status === 'fulfilled') setOntologyAudits(auRes.value.items);
-      else setOntologyAudits([]);
+    };
+
+    const applyConceptsResult = (cRes: PromiseSettledResult<{ total: number; items: Array<Record<string, unknown>> }>) => {
       if (cRes.status === 'fulfilled') {
         const mapped = cRes.value.items.map((item, idx) => ({
           conceptUid: String(item.concept_uid),
@@ -239,110 +460,134 @@ export function OntologyPage({
         setSelectedConceptUid(mapped[0]?.conceptUid ?? '');
         setRelTarget(mapped[0]?.conceptUid ?? '');
         setSelectedRuleConcept('all');
-      } else if (isLiveMode) {
+      } else {
         setConcepts([]);
         setEdges([]);
-      } else {
-        setConcepts(INITIAL_CONCEPTS);
-        setEdges(INITIAL_EDGES);
       }
-      if (aRes.status === 'fulfilled') {
-        setRules(
-          aRes.value.items.map((a) => ({
-            assertionUid: String(a.assertion_uid),
-            conceptUid: String(a.target_concept_uid ?? ''),
-            conceptLabel: String(a.subject_ref ?? ''),
-            subjectRef: String(a.subject_ref ?? ''),
-            predicateLabel: PREDICATE_LABELS[String(a.predicate ?? '')] ?? String(a.predicate ?? '适用于'),
-            allOfText: Array.isArray(a.all_of) ? a.all_of.map(formatConditionItem) : [],
-            exceptIfText: Array.isArray(a.except_if) ? a.except_if.map(formatConditionItem) : [],
-            exceptionNote: Array.isArray(a.except_if) && a.except_if.length > 0 ? '存在例外' : '—',
-            sourceRef: String(a.node_id ?? a.doc_uid ?? '来源条款'),
-            sourceDocUid: a.doc_uid ? String(a.doc_uid) : undefined,
-            reviewStatus: String(a.review_status ?? 'CANDIDATE') as OntologyRuleItem['reviewStatus'],
-            conclusion: a.conclusion ? String(a.conclusion) : undefined,
-          })),
-        );
-      } else if (isLiveMode) {
-        setRules([]);
-      } else {
-        setRules(INITIAL_RULES);
-      }
-      if (tRes.status === 'fulfilled') {
-        setTags(
-          (Array.isArray(tRes.value.tags) ? tRes.value.tags : []).map((t) => ({
-            id: t.id,
-            dimension: String(t.dimension ?? '').trim() || 'subject',
-            canonicalName: t.canonical_name,
-            aliases: Array.isArray(t.aliases) ? t.aliases : [],
-            docFreq: t.doc_freq,
-            source: 'auto_extract',
-            scopeLabel: '当前知识库',
-          })),
-        );
-        setTombstones(
-          (Array.isArray(tRes.value.tombstones) ? tRes.value.tombstones : []).map((tm) => ({
-            id: tm.id,
-            abolishedStdCode: tm.target_std_key,
-            replacedByCode: tm.declared_by_doc_uid,
-            reasonLabel: tm.rel_type === 'AMENDS' ? '局部修订关联' : '标准替代废止',
-            interceptCount: 0,
-            status: 'active',
-            effectiveDate: tm.effective_date ?? undefined,
-            relType: tm.rel_type === 'AMENDS' ? 'AMENDS' : 'SUPERSEDES',
-          })),
-        );
-      } else if (isLiveMode) {
-        setTags([]);
-        setTombstones([]);
-      } else {
-        setTags(INITIAL_TAGS);
-        setTombstones(INITIAL_TOMBSTONES);
-      }
-      if (candRes.status === 'fulfilled' && Array.isArray(candRes.value?.items)) {
-        setCandidates(candRes.value.items);
-      } else {
-        setCandidates([]);
-      }
-      if (lRes.status === 'fulfilled') {
-        setLineageGroups(lRes.value.version_groups ?? []);
-        setLineageRelations(lRes.value.relations ?? []);
-        if (Array.isArray(lRes.value.tombstones)) {
-          setTombstones(
-            lRes.value.tombstones.map((tm) => ({
-              id: Number(tm.id),
-              abolishedStdCode: String(tm.target_std_key ?? ''),
-              replacedByCode: String(tm.declared_by_title ?? tm.declared_by_doc_uid ?? ''),
-              replacedByDocUid: tm.declared_by_doc_uid ? String(tm.declared_by_doc_uid) : undefined,
-              reasonLabel: tm.rel_type === 'AMENDS' ? '局部修订关联' : '标准替代废止',
-              interceptCount: 0,
-              status: 'active',
-              effectiveDate: tm.effective_date ? String(tm.effective_date) : undefined,
-              relType: tm.rel_type === 'AMENDS' ? 'AMENDS' : 'SUPERSEDES',
+    };
+
+    if (activeTab === 'graph') {
+      Promise.allSettled([kbApi.listConcepts(kbId)]).then(([cRes]) => {
+        if (!active) return;
+        applyConceptsResult(cRes);
+        handleSettledErrors([cRes]);
+      });
+    } else if (activeTab === 'rules') {
+      Promise.allSettled([
+        kbApi.listConcepts(kbId),
+        kbApi.listAssertions(kbId),
+        kbApi.listOntologyModules(kbId),
+        kbApi.listOntologyProcesses(kbId),
+        kbApi.listExecutableRules(kbId),
+        kbApi.listOntologyAudits(kbId),
+      ]).then(([cRes, aRes, mRes, pRes, rRes, auRes]) => {
+        if (!active) return;
+        applyConceptsResult(cRes);
+        if (mRes.status === 'fulfilled') setOntologyModules(mRes.value.items);
+        else setOntologyModules([]);
+        if (pRes.status === 'fulfilled') {
+          setOntologyProcesses(pRes.value.items);
+          if (pRes.value.items.length > 0) {
+            const firstCode = String(pRes.value.items[0].process_code ?? '');
+            setVerifyProcessCode((prev) => prev || firstCode);
+          }
+        } else {
+          setOntologyProcesses([]);
+        }
+        if (rRes.status === 'fulfilled') setExecutableRules(rRes.value.items);
+        else setExecutableRules([]);
+        if (auRes.status === 'fulfilled') setOntologyAudits(auRes.value.items);
+        else setOntologyAudits([]);
+        if (aRes.status === 'fulfilled') {
+          setRules(
+            aRes.value.items.map((a) => ({
+              assertionUid: String(a.assertion_uid),
+              conceptUid: String(a.target_concept_uid ?? ''),
+              conceptLabel: String(a.subject_ref ?? ''),
+              subjectRef: String(a.subject_ref ?? ''),
+              predicateLabel: PREDICATE_LABELS[String(a.predicate ?? '')] ?? String(a.predicate ?? '适用于'),
+              allOfText: Array.isArray(a.all_of) ? a.all_of.map(formatConditionItem) : [],
+              exceptIfText: Array.isArray(a.except_if) ? a.except_if.map(formatConditionItem) : [],
+              exceptionNote: Array.isArray(a.except_if) && a.except_if.length > 0 ? '存在例外' : '—',
+              sourceRef: String(a.node_id ?? a.doc_uid ?? '来源条款'),
+              sourceDocUid: a.doc_uid ? String(a.doc_uid) : undefined,
+              reviewStatus: String(a.review_status ?? 'CANDIDATE') as OntologyRuleItem['reviewStatus'],
+              conclusion: a.conclusion ? String(a.conclusion) : undefined,
             })),
           );
+        } else {
+          setRules([]);
         }
-      } else if (isLiveMode) {
-        setLineageGroups([]);
-        setLineageRelations([]);
-      }
-      const settled = [cRes, aRes, tRes, lRes, mRes, pRes, rRes, auRes];
-      const firstRejected = settled.find((res): res is PromiseRejectedResult => res.status === 'rejected');
-      if (firstRejected) {
-        setLoadError({
-          message: formatApiError(firstRejected.reason, '本体与词库数据加载失败'),
-          traceId: extractErrorTraceId(firstRejected.reason),
-        });
-      } else {
-        setLoadError(null);
-      }
-    });
+        handleSettledErrors([cRes, aRes, mRes, pRes, rRes, auRes]);
+      });
+    } else if (activeTab === 'lexicon') {
+      Promise.allSettled([
+        kbApi.getTagPool(kbId),
+        fetchLexiconCandidates(kbId, 'ADVISORY'),
+      ]).then(([tRes, candRes]) => {
+        if (!active) return;
+        if (tRes.status === 'fulfilled') {
+          setTags(
+            (Array.isArray(tRes.value.tags) ? tRes.value.tags : []).map((t) => ({
+              id: t.id,
+              dimension: String(t.dimension ?? '').trim() || 'subject',
+              canonicalName: t.canonical_name,
+              aliases: Array.isArray(t.aliases) ? t.aliases : [],
+              docFreq: t.doc_freq,
+              source: 'auto_extract',
+              scopeLabel: '当前知识库',
+            })),
+          );
+        } else {
+          setTags([]);
+        }
+        if (candRes.status === 'fulfilled' && Array.isArray(candRes.value?.items)) {
+          setCandidates(candRes.value.items);
+        } else {
+          setCandidates([]);
+        }
+        handleSettledErrors([tRes]);
+      });
+    } else if (activeTab === 'versions') {
+      Promise.allSettled([kbApi.getLineage(kbId)]).then(([lRes]) => {
+        if (!active) return;
+        if (lRes.status === 'fulfilled') {
+          setLineageGroups(lRes.value.version_groups ?? []);
+          setLineageRelations(lRes.value.relations ?? []);
+          if (Array.isArray(lRes.value.tombstones)) {
+            setTombstones(
+              lRes.value.tombstones.map((tm) => ({
+                id: Number(tm.id),
+                abolishedStdCode: String(tm.target_std_key ?? ''),
+                replacedByCode: String(tm.declared_by_title ?? tm.declared_by_doc_uid ?? ''),
+                replacedByDocUid: tm.declared_by_doc_uid ? String(tm.declared_by_doc_uid) : undefined,
+                reasonLabel: tm.rel_type === 'AMENDS' ? '局部修订关联' : '标准替代废止',
+                interceptCount: 0,
+                status: 'active',
+                effectiveDate: tm.effective_date ? String(tm.effective_date) : undefined,
+                relType: tm.rel_type === 'AMENDS' ? 'AMENDS' : 'SUPERSEDES',
+              })),
+            );
+          }
+        } else {
+          setLineageGroups([]);
+          setLineageRelations([]);
+          setTombstones([]);
+        }
+        handleSettledErrors([lRes]);
+      });
+    }
+
     return () => {
       active = false;
     };
-  }, [kbId, isLiveMode, refreshTick, localRefreshTick]);
+  }, [kbId, isLiveMode, activeTab, refreshTick, localRefreshTick]);
 
-  const selectedConcept = concepts.find((c) => c.conceptUid === selectedConceptUid) ?? concepts[0];
+  const conceptByUid = useMemo(
+    () => new Map(concepts.map((c) => [c.conceptUid, c])),
+    [concepts],
+  );
+  const selectedConcept = conceptByUid.get(selectedConceptUid) ?? concepts[0];
 
   const handleReviewRule = async (assertionUid: string, action: 'APPROVE' | 'REJECT') => {
     if (isLiveMode) {
@@ -803,72 +1048,10 @@ export function OntologyPage({
             {evalResultText && <AppBadge tone="info">{evalResultText}</AppBadge>}
           </div>
 
-          <div className="bg-canvas border border-nw-line rounded-[12px] overflow-x-auto">
-            <table className="w-full min-w-[640px] border-collapse">
-              <thead>
-                <tr className="h-10 bg-surface-subtle border-b border-nw-line text-left">
-                  <th scope="col" className="px-4 text-[12px] font-semibold text-nw-muted">来源条款与关系</th>
-                  <th scope="col" className="px-4 text-[12px] font-semibold text-nw-muted">适用条件</th>
-                  <th scope="col" className="px-4 text-[12px] font-semibold text-nw-muted">例外情况</th>
-                  <th scope="col" className="px-4 text-[12px] font-semibold text-nw-muted">原文出处</th>
-                  <th scope="col" className="px-4 text-[12px] font-semibold text-nw-muted">审核状态</th>
-                  <th scope="col" className="px-4 text-[12px] font-semibold text-nw-muted">操作</th>
-                </tr>
-              </thead>
-              <tbody>
-                {visibleRules.length === 0 ? (
-                  <tr>
-                    <td colSpan={6} className="py-14 text-center text-[13px] text-nw-muted">
-                      当前筛选条件下暂无规则记录，可点击右上角新增本体关系提交审核。
-                    </td>
-                  </tr>
-                ) : (
-                  visibleRules.map((rule) => (
-                  <tr
-                    key={rule.assertionUid}
-                    className={cn(
-                      'h-[58px] border-b border-border-row last:border-b-0',
-                      rule.hasConflict && 'bg-semantic-warning-bg/35',
-                    )}
-                  >
-                    <td className="px-4 text-[13px] font-medium text-nw-ink whitespace-nowrap">
-                      {rule.subjectRef} {rule.predicateLabel}
-                    </td>
-                    <td className="px-4 text-[12px] text-nw-body max-w-[260px] truncate">{rule.allOfText.join('，')}</td>
-                    <td className="px-4 whitespace-nowrap">
-                      {rule.exceptIfText.length > 0 ? <AppBadge tone="warning">存在例外</AppBadge> : <span className="text-nw-muted">—</span>}
-                    </td>
-                    <td className="px-4 text-[12px] text-nw-type-accent whitespace-nowrap">{rule.sourceRef}</td>
-                    <td className="px-4 whitespace-nowrap">
-                      {rule.hasConflict ? (
-                        <AppBadge tone="warning">冲突待核</AppBadge>
-                      ) : rule.reviewStatus === 'APPROVED' ? (
-                        <AppBadge tone="success">已核对</AppBadge>
-                      ) : rule.reviewStatus === 'REJECTED' ? (
-                        <AppBadge tone="danger">已驳回</AppBadge>
-                      ) : (
-                        <AppBadge tone="info">待审核</AppBadge>
-                      )}
-                    </td>
-                    <td className="px-4 whitespace-nowrap">
-                      <div className="flex items-center gap-3">
-                        {rule.reviewStatus !== 'APPROVED' && (
-                          <AppButton variant="link" className="text-[12px]" onClick={() => void handleReviewRule(rule.assertionUid, 'APPROVE')}>
-                            通过
-                          </AppButton>
-                        )}
-                        {rule.reviewStatus === 'CANDIDATE' && (
-                          <AppButton variant="link" className="text-[12px] text-semantic-danger-ink" onClick={() => void handleReviewRule(rule.assertionUid, 'REJECT')}>
-                            驳回
-                          </AppButton>
-                        )}
-                      </div>
-                    </td>
-                  </tr>
-                )))}
-              </tbody>
-            </table>
-          </div>
+          <VirtualizedRulesTable
+            rules={visibleRules}
+            onReviewRule={(assertionUid, action) => void handleReviewRule(assertionUid, action)}
+          />
 
           {isLiveMode && (
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 shrink-0">
@@ -1136,65 +1319,7 @@ export function OntologyPage({
               </div>
             </div>
 
-            <div className="flex-1 overflow-auto bg-canvas border border-nw-line rounded-[12px]">
-              <table className="w-full min-w-[600px] border-collapse">
-                <thead>
-                  <tr className="h-10 bg-surface-subtle border-b border-nw-line text-left sticky top-0">
-                    <th scope="col" className="px-4 text-[12px] font-semibold text-nw-muted">标签名称</th>
-                    <th scope="col" className="px-4 text-[12px] font-semibold text-nw-muted">分类维度</th>
-                    <th scope="col" className="px-4 text-[12px] font-semibold text-nw-muted">已合并简称 / 同义词</th>
-                    <th scope="col" className="px-4 text-[12px] font-semibold text-nw-muted">命中文档</th>
-                    <th scope="col" className="px-4 text-[12px] font-semibold text-nw-muted">来源</th>
-                    <th scope="col" className="px-4 text-[12px] font-semibold text-nw-muted">操作</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {filteredTags.length === 0 ? (
-                    <tr>
-                      <td colSpan={6} className="py-14 text-center text-[13px] text-nw-muted">
-                        当前维度或搜索条件下暂无标准标签。
-                      </td>
-                    </tr>
-                  ) : (
-                    filteredTags.map((tag) => (
-                    <tr key={tag.id} className="h-12 border-b border-border-row last:border-b-0 [@media(hover:hover)_and_(pointer:fine)]:hover:bg-surface-hover">
-                      <td className="px-4 text-[13px] font-medium text-nw-ink whitespace-nowrap">{tag.canonicalName}</td>
-                      <td className="px-4 whitespace-nowrap">
-                        <AppBadge tone="neutral">{getDimensionMeta(tag.dimension).label}</AppBadge>
-                      </td>
-                      <td className="px-4 text-[12px] text-nw-body">{tag.aliases.join('，') || '—'}</td>
-                      <td className="px-4 text-[12px] text-nw-ink tabular-nums whitespace-nowrap">{tag.docFreq} 篇</td>
-                      <td className="px-4 whitespace-nowrap">
-                        <AppBadge
-                          tone={
-                            tag.source === 'review_needed'
-                              ? 'warning'
-                              : tag.source === 'auto_discover'
-                                ? 'info'
-                                : tag.source === 'manual'
-                                  ? 'neutral'
-                                  : 'success'
-                          }
-                        >
-                          {tag.source === 'auto_extract'
-                            ? '系统自动提取'
-                            : tag.source === 'auto_discover'
-                              ? '文档自动发现'
-                              : tag.source === 'manual'
-                                ? '人工维护'
-                                : '需人工复核'}
-                        </AppBadge>
-                      </td>
-                      <td className="px-4 whitespace-nowrap">
-                        <AppButton variant="link" className="text-[12px]" onClick={() => openEditTag(tag)}>
-                          编辑
-                        </AppButton>
-                      </td>
-                    </tr>
-                  )))}
-                </tbody>
-              </table>
-            </div>
+            <VirtualizedLexiconTable tags={filteredTags} onEditTag={openEditTag} />
 
             {isLiveMode && (
               <section
@@ -1758,8 +1883,8 @@ export function OntologyPage({
           >
             <svg className="absolute inset-0 w-full h-full pointer-events-none" viewBox="0 0 760 440">
               {visibleEdges.map((edge) => {
-                const src = concepts.find((c) => c.conceptUid === edge.sourceUid);
-                const dst = concepts.find((c) => c.conceptUid === edge.targetUid);
+                const src = conceptByUid.get(edge.sourceUid);
+                const dst = conceptByUid.get(edge.targetUid);
                 if (!src || !dst) return null;
                 const x1 = src.position.x + 92;
                 const y1 = src.position.y + 38;

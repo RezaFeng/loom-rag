@@ -1,4 +1,5 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   ChevronDown,
   ChevronLeft,
@@ -243,6 +244,248 @@ function OutlineTreeNode({ node, depth, activeNodeId, onJump }: OutlineTreeNodeP
   );
 }
 
+function observeNonZeroElementRect<T extends Element>(
+  instance: { scrollElement: T | null },
+  cb: (rect: { width: number; height: number }) => void,
+) {
+  const el = instance.scrollElement;
+  if (!el) return;
+  const emit = () => {
+    const rect = el.getBoundingClientRect();
+    if (rect.height > 0 && rect.width > 0) {
+      cb({ width: rect.width, height: rect.height });
+    }
+  };
+  emit();
+  if (typeof ResizeObserver === 'undefined') return;
+  const ro = new ResizeObserver(emit);
+  ro.observe(el);
+  return () => ro.disconnect();
+}
+
+function shallowEqualFileViewerMeta(a: FileViewerMeta, b: FileViewerMeta): boolean {
+  return (
+    a.ready === b.ready &&
+    a.loading === b.loading &&
+    a.page === b.page &&
+    a.zoomPercent === b.zoomPercent &&
+    a.canZoomIn === b.canZoomIn &&
+    a.canZoomOut === b.canZoomOut &&
+    a.canResetZoom === b.canResetZoom &&
+    a.searchTotal === b.searchTotal &&
+    a.searchIndex === b.searchIndex &&
+    a.fullscreen === b.fullscreen &&
+    a.error === b.error
+  );
+}
+
+interface VirtualizedChunkListProps {
+  chunks: DocumentChunkView[];
+  docTitle: string;
+  selectedChunkUid: string;
+  hasMore: boolean;
+  loadingMore: boolean;
+  totalChunks: number;
+  loadedChunksCount: number;
+  onSelectChunk: (chunk: DocumentChunkView) => void;
+  onLoadMore: () => void;
+}
+
+function VirtualizedChunkList({
+  chunks,
+  docTitle,
+  selectedChunkUid,
+  hasMore,
+  loadingMore,
+  totalChunks,
+  loadedChunksCount,
+  onSelectChunk,
+  onLoadMore,
+}: VirtualizedChunkListProps) {
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const virtualizer = useVirtualizer({
+    count: chunks.length,
+    getScrollElement: () => scrollRef.current,
+    estimateSize: () => 176,
+    overscan: 6,
+    initialRect: { width: 520, height: 720 },
+    observeElementRect: observeNonZeroElementRect,
+    measureElement: (el) => {
+      const h = el.getBoundingClientRect().height;
+      return h > 0 ? h : 176;
+    },
+  });
+  const virtualItems = virtualizer.getVirtualItems();
+
+  return (
+    <div ref={scrollRef} role="tabpanel" className="flex-1 overflow-y-auto scrollbar-thin p-4">
+      <div
+        style={{ height: `${virtualizer.getTotalSize()}px`, position: 'relative', width: '100%' }}
+      >
+        {virtualItems.map((vRow) => {
+          const chunk = chunks[vRow.index];
+          const selected = chunk.chunkUid === selectedChunkUid;
+          const sectionTitle = formatRelativeHeadingPath(chunk.headingPath, docTitle);
+          const displayBody = formatChunkDisplayText(chunk.chunkText, chunk.headingPath, docTitle);
+          const displayTags = formatChunkDisplayTags(chunk.tagFacets, 4);
+          return (
+            <div
+              key={chunk.chunkUid}
+              data-index={vRow.index}
+              ref={virtualizer.measureElement}
+              style={{
+                position: 'absolute',
+                top: 0,
+                left: 0,
+                width: '100%',
+                transform: `translateY(${vRow.start}px)`,
+              }}
+              className="pb-3"
+            >
+              <article
+                role="button"
+                tabIndex={0}
+                aria-pressed={selected}
+                onClick={() => onSelectChunk(chunk)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    onSelectChunk(chunk);
+                  }
+                }}
+                className={cn(
+                  'rounded-[10px] border p-4 cursor-pointer transition-colors flex flex-col gap-2',
+                  selected
+                    ? 'border-nw-accent bg-surface-hover ring-1 ring-nw-accent/20'
+                    : 'border-nw-line bg-canvas [@media(hover:hover)_and_(pointer:fine)]:hover:border-border-control-hover',
+                )}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <AppBadge tone={chunk.kind === 'seal_note' ? 'danger' : chunk.kind === 'table' ? 'info' : 'neutral'}>
+                      #{String(chunk.chunkIndex + 1).padStart(2, '0')}
+                    </AppBadge>
+                    {sectionTitle && (
+                      <span className="text-[12px] font-semibold text-nw-ink truncate">{sectionTitle}</span>
+                    )}
+                  </div>
+                  <span className="text-[11px] text-nw-muted whitespace-nowrap tabular-nums">
+                    第 {chunk.pageStart} 页 {chunk.tokenCount} 字
+                  </span>
+                </div>
+
+                <p className="text-[12px] text-nw-body leading-[1.6] whitespace-pre-wrap break-words">{displayBody}</p>
+
+                {chunk.tableSummary && (
+                  <div className="rounded-[8px] border border-nw-line overflow-hidden mt-1">
+                    <table className="w-full text-[11px] border-collapse">
+                      <thead>
+                        <tr className="bg-surface-subtle border-b border-nw-line text-left text-nw-muted">
+                          {chunk.tableSummary.headers.map((h) => (
+                            <th key={h} className="px-2.5 py-1.5 font-medium">{h}</th>
+                          ))}
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {chunk.tableSummary.rows.map((r, i) => (
+                          <tr key={i} className="border-b border-border-row last:border-b-0">
+                            {r.map((cell, ci) => (
+                              <td key={ci} className="px-2.5 py-1.5 text-nw-ink">{cell}</td>
+                            ))}
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+
+                {displayTags.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5 pt-0.5">
+                    {displayTags.map((tag) => (
+                      <AppBadge key={tag} tone="neutral" dense>
+                        {tag}
+                      </AppBadge>
+                    ))}
+                  </div>
+                )}
+              </article>
+            </div>
+          );
+        })}
+      </div>
+      {hasMore && (
+        <div className="pt-2 pb-4 flex justify-center">
+          <AppButton variant="outline" size="sm" disabled={loadingMore} onClick={onLoadMore}>
+            {loadingMore ? '加载中...' : `加载更多切片（已加载 ${loadedChunksCount} / ${totalChunks}）`}
+          </AppButton>
+        </div>
+      )}
+    </div>
+  );
+}
+
+interface VirtualizedTableResultProps {
+  result: StructuredTableQueryResult;
+}
+
+function VirtualizedTableResult({ result }: VirtualizedTableResultProps) {
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const virtualizer = useVirtualizer({
+    count: result.rows.length,
+    getScrollElement: () => scrollRef.current,
+    estimateSize: () => 36,
+    overscan: 8,
+    initialRect: { width: 520, height: 360 },
+    observeElementRect: observeNonZeroElementRect,
+  });
+  const virtualItems = virtualizer.getVirtualItems();
+  const paddingTop = virtualItems.length > 0 ? virtualItems[0].start : 0;
+  const paddingBottom =
+    virtualItems.length > 0
+      ? Math.max(0, virtualizer.getTotalSize() - virtualItems[virtualItems.length - 1].end)
+      : 0;
+
+  return (
+    <div ref={scrollRef} className="border border-nw-line rounded-[10px] overflow-auto max-h-[420px] bg-canvas">
+      <table className="w-full text-[12px] border-collapse">
+        <thead>
+          <tr className="bg-surface-subtle border-b border-nw-line text-left sticky top-0 z-10">
+            {result.columns.map((col) => (
+              <th key={col} className="px-3 py-2 text-[12px] font-semibold text-nw-muted whitespace-nowrap">
+                {col}
+              </th>
+            ))}
+          </tr>
+        </thead>
+        <tbody>
+          {paddingTop > 0 && (
+            <tr aria-hidden="true">
+              <td colSpan={Math.max(1, result.columns.length)} style={{ height: `${paddingTop}px`, padding: 0 }} />
+            </tr>
+          )}
+          {virtualItems.map((vRow) => {
+            const r = result.rows[vRow.index];
+            return (
+              <tr key={vRow.index} className="h-9 border-b border-border-row last:border-b-0">
+                {result.columns.map((col) => (
+                  <td key={col} className="px-3 py-1.5 text-nw-ink whitespace-nowrap tabular-nums">
+                    {String(r[col] ?? '—')}
+                  </td>
+                ))}
+              </tr>
+            );
+          })}
+          {paddingBottom > 0 && (
+            <tr aria-hidden="true">
+              <td colSpan={Math.max(1, result.columns.length)} style={{ height: `${paddingBottom}px`, padding: 0 }} />
+            </tr>
+          )}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
 export function DocumentCompareView({ doc, kbId, isLiveMode }: DocumentCompareViewProps) {
   const { pushToast } = useToast();
   const isLaptopUp = useMinWidth(breakpoints.laptop);
@@ -323,8 +566,11 @@ export function DocumentCompareView({ doc, kbId, isLiveMode }: DocumentCompareVi
   });
 
   const viewerControlRef = useRef<FileViewerPaneControls>(null);
+  const domLoadedKeyRef = useRef<string>('');
+  const docpackLoadedKeyRef = useRef<string>('');
 
   const isParsing = isLiveMode && (doc.ingestStatus === 'QUEUED' || doc.ingestStatus === 'PROCESSING');
+  const docDataKey = `${kbId}:${doc.docUid}:${doc.version}:${doc.ingestStatus}`;
   const rawFileKey = `${kbId}:${doc.docUid}:${doc.version}:${rawReloadTick}`;
   const activeRawFile = rawFileState.key === rawFileKey ? rawFileState.file : null;
   const rawFileLoading =
@@ -334,21 +580,21 @@ export function DocumentCompareView({ doc, kbId, isLiveMode }: DocumentCompareVi
   const rawFileError = rawFileState.key === rawFileKey ? rawFileState.error : null;
 
   const handleViewerMetaChange = useCallback((meta: FileViewerMeta) => {
-    setViewerMeta(meta);
+    setViewerMeta((prev) => (shallowEqualFileViewerMeta(prev, meta) ? prev : meta));
     if (typeof meta.page === 'number' && meta.page >= 1) {
-      setPageNo(meta.page);
+      setPageNo((prev) => (prev === meta.page ? prev : meta.page!));
     }
   }, []);
 
   useEffect(() => {
+    domLoadedKeyRef.current = '';
+    docpackLoadedKeyRef.current = '';
     let active = true;
     Promise.allSettled([
       kbApi.getDocumentChunks(kbId, doc.docUid, 1, 100),
-      kbApi.getDocumentDom(kbId, doc.docUid),
       kbApi.listTables(kbId, doc.docUid),
-      kbApi.getDocumentDocpack(kbId, doc.docUid),
       kbApi.getDocument(kbId, doc.docUid),
-    ]).then(([chunkRes, domRes, tblRes, dpRes, detailRes]) => {
+    ]).then(([chunkRes, tblRes, detailRes]) => {
       if (!active) return;
       if (chunkRes.status === 'fulfilled') {
         const mapped = mapChunkRecords(chunkRes.value.records);
@@ -365,29 +611,10 @@ export function DocumentCompareView({ doc, kbId, isLiveMode }: DocumentCompareVi
         setSelectedChunkUid('chk-02');
       }
 
-      if (domRes.status === 'fulfilled') {
-        const treeObj = domRes.value.tree as Record<string, unknown> | undefined;
-        if (Array.isArray(treeObj?.root_nodes)) {
-          const rawRoots = treeObj.root_nodes as Array<Record<string, unknown>>;
-          setOutline(mapDomOutlineNodes(rawRoots));
-          setDomBlocks(flattenDomBlocks(rawRoots));
-        }
-        if (Array.isArray(treeObj?.page_probes)) {
-          setDomProbePages(treeObj.page_probes.length);
-        }
-        setDomWarnings(Array.isArray(domRes.value.warnings) ? domRes.value.warnings : []);
-      } else if (!isLiveMode) {
-        setOutline(INITIAL_DOM_OUTLINE);
-      }
-
       if (tblRes.status === 'fulfilled') {
         setTables(mapTableMeta(tblRes.value));
       } else if (!isLiveMode) {
         setTables(INITIAL_STRUCTURED_TABLES);
-      }
-
-      if (dpRes.status === 'fulfilled') {
-        setDocpackEntries(dpRes.value.entries);
       }
 
       if (detailRes.status === 'fulfilled' && detailRes.value) {
@@ -415,6 +642,56 @@ export function DocumentCompareView({ doc, kbId, isLiveMode }: DocumentCompareVi
       active = false;
     };
   }, [doc.docUid, doc.ingestStatus, doc.version, kbId, isLiveMode]);
+
+  // 仅当进入「解析结构」视图或「文档大纲」页签时按需拉取 /dom
+  useEffect(() => {
+    const needsDom = viewMode === 'structured' || rightTab === 'outline';
+    if (!needsDom || !isLiveMode) return;
+    if (domLoadedKeyRef.current === docDataKey) return;
+    let active = true;
+    kbApi
+      .getDocumentDom(kbId, doc.docUid)
+      .then((domVal) => {
+        if (!active) return;
+        domLoadedKeyRef.current = docDataKey;
+        const treeObj = domVal.tree as Record<string, unknown> | undefined;
+        if (Array.isArray(treeObj?.root_nodes)) {
+          const rawRoots = treeObj.root_nodes as Array<Record<string, unknown>>;
+          setOutline(mapDomOutlineNodes(rawRoots));
+          setDomBlocks(flattenDomBlocks(rawRoots));
+        }
+        if (Array.isArray(treeObj?.page_probes)) {
+          setDomProbePages(treeObj.page_probes.length);
+        }
+        setDomWarnings(Array.isArray(domVal.warnings) ? domVal.warnings : []);
+      })
+      .catch(() => {
+        // ignore transient dom errors
+      });
+    return () => {
+      active = false;
+    };
+  }, [viewMode, rightTab, isLiveMode, kbId, doc.docUid, docDataKey]);
+
+  // 仅当进入「解析诊断」页签时按需拉取 /docpack
+  useEffect(() => {
+    if (rightTab !== 'diag' || !isLiveMode) return;
+    if (docpackLoadedKeyRef.current === docDataKey) return;
+    let active = true;
+    kbApi
+      .getDocumentDocpack(kbId, doc.docUid)
+      .then((dpVal) => {
+        if (!active) return;
+        docpackLoadedKeyRef.current = docDataKey;
+        setDocpackEntries(dpVal.entries);
+      })
+      .catch(() => {
+        // ignore transient docpack errors
+      });
+    return () => {
+      active = false;
+    };
+  }, [rightTab, isLiveMode, kbId, doc.docUid, docDataKey]);
 
   useEffect(() => {
     if (!isLiveMode || isParsing) return;
@@ -581,6 +858,19 @@ export function DocumentCompareView({ doc, kbId, isLiveMode }: DocumentCompareVi
 
   const handleDownloadRaw = async () => {
     try {
+      if (activeRawFile) {
+        const url = URL.createObjectURL(activeRawFile);
+        const anchor = document.createElement('a');
+        anchor.href = url;
+        anchor.download = doc.title;
+        anchor.click();
+        window.setTimeout(() => {
+          if (typeof URL.revokeObjectURL === 'function') {
+            URL.revokeObjectURL(url);
+          }
+        }, 1000);
+        return;
+      }
       await downloadDocumentRawFile(kbId, doc.docUid, doc.title);
     } catch (err) {
       pushToast(`下载原件失败：${err instanceof Error ? err.message : '请求异常'}`, 'danger');
@@ -1017,105 +1307,28 @@ export function DocumentCompareView({ doc, kbId, isLiveMode }: DocumentCompareVi
           )}
         </div>
 
-        {rightTab === 'chunks' && (
-          <div role="tabpanel" className="flex-1 overflow-y-auto scrollbar-thin p-4">
-            {filteredChunks.length === 0 ? (
+        {rightTab === 'chunks' &&
+          (filteredChunks.length === 0 ? (
+            <div role="tabpanel" className="flex-1 overflow-y-auto scrollbar-thin p-4">
               <div className="py-16 text-center text-[13px] text-nw-muted">
                 {isParsing
                   ? '文档正在后台解析与切块中，完成后将自动刷新展示切片与表格...'
                   : '暂无匹配的解析切片。'}
               </div>
-            ) : (
-              <div className="flex flex-col gap-3">
-                {filteredChunks.map((chunk) => {
-                  const selected = chunk.chunkUid === selectedChunkUid;
-                  const sectionTitle = formatRelativeHeadingPath(chunk.headingPath, doc.title);
-                  const displayBody = formatChunkDisplayText(chunk.chunkText, chunk.headingPath, doc.title);
-                  return (
-                    <article
-                      key={chunk.chunkUid}
-                      role="button"
-                      tabIndex={0}
-                      aria-pressed={selected}
-                      style={{ contentVisibility: 'auto', containIntrinsicSize: '0 168px' }}
-                      onClick={() => handleJumpToChunk(chunk)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' || e.key === ' ') {
-                          e.preventDefault();
-                          handleJumpToChunk(chunk);
-                        }
-                      }}
-                      className={cn(
-                        'rounded-[10px] border p-4 cursor-pointer transition-colors flex flex-col gap-2',
-                        selected ? 'border-nw-accent bg-surface-hover ring-1 ring-nw-accent/20' : 'border-nw-line bg-canvas [@media(hover:hover)_and_(pointer:fine)]:hover:border-border-control-hover',
-                      )}
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-2 min-w-0">
-                          <AppBadge tone={chunk.kind === 'seal_note' ? 'danger' : chunk.kind === 'table' ? 'info' : 'neutral'}>
-                            #{String(chunk.chunkIndex + 1).padStart(2, '0')}
-                          </AppBadge>
-                          {sectionTitle && (
-                            <span className="text-[12px] font-semibold text-nw-ink truncate">{sectionTitle}</span>
-                          )}
-                        </div>
-                        <span className="text-[11px] text-nw-muted whitespace-nowrap tabular-nums">
-                          第 {chunk.pageStart} 页 {chunk.tokenCount} 字
-                        </span>
-                      </div>
-
-                      <p className="text-[12px] text-nw-body leading-[1.6] whitespace-pre-wrap break-words">{displayBody}</p>
-
-                      {chunk.tableSummary && (
-                        <div className="rounded-[8px] border border-nw-line overflow-hidden mt-1">
-                          <table className="w-full text-[11px] border-collapse">
-                            <thead>
-                              <tr className="bg-surface-subtle border-b border-nw-line text-left text-nw-muted">
-                                {chunk.tableSummary.headers.map((h) => (
-                                  <th key={h} className="px-2.5 py-1.5 font-medium">{h}</th>
-                                ))}
-                              </tr>
-                            </thead>
-                            <tbody>
-                              {chunk.tableSummary.rows.map((r, i) => (
-                                <tr key={i} className="border-b border-border-row last:border-b-0">
-                                  {r.map((cell, ci) => (
-                                    <td key={ci} className="px-2.5 py-1.5 text-nw-ink">{cell}</td>
-                                  ))}
-                                </tr>
-                              ))}
-                            </tbody>
-                          </table>
-                        </div>
-                      )}
-
-                      {(() => {
-                        const displayTags = formatChunkDisplayTags(chunk.tagFacets, 4);
-                        if (displayTags.length === 0) return null;
-                        return (
-                          <div className="flex flex-wrap gap-1.5 pt-0.5">
-                            {displayTags.map((tag) => (
-                              <AppBadge key={tag} tone="neutral" dense>
-                                {tag}
-                              </AppBadge>
-                            ))}
-                          </div>
-                        );
-                      })()}
-                    </article>
-                  );
-                })}
-                {!search.trim() && chunks.length < totalChunks && (
-                  <div className="pt-2 pb-4 flex justify-center">
-                    <AppButton variant="outline" size="sm" disabled={loadingMoreChunks} onClick={() => void loadMoreChunks()}>
-                      {loadingMoreChunks ? '加载中...' : `加载更多切片（已加载 ${chunks.length} / ${totalChunks}）`}
-                    </AppButton>
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-        )}
+            </div>
+          ) : (
+            <VirtualizedChunkList
+              chunks={filteredChunks}
+              docTitle={doc.title}
+              selectedChunkUid={selectedChunkUid}
+              hasMore={!search.trim() && chunks.length < totalChunks}
+              loadingMore={loadingMoreChunks}
+              totalChunks={totalChunks}
+              loadedChunksCount={chunks.length}
+              onSelectChunk={handleJumpToChunk}
+              onLoadMore={() => void loadMoreChunks()}
+            />
+          ))}
 
         {rightTab === 'outline' && (
           <div role="tabpanel" className="flex-1 overflow-y-auto scrollbar-thin p-4 flex flex-col gap-1">
@@ -1158,32 +1371,7 @@ export function DocumentCompareView({ doc, kbId, isLiveMode }: DocumentCompareVi
               )}
             </div>
 
-            {tableResult && (
-              <div className="border border-nw-line rounded-[10px] overflow-x-auto bg-canvas">
-                <table className="w-full text-[12px] border-collapse">
-                  <thead>
-                    <tr className="bg-surface-subtle border-b border-nw-line text-left">
-                      {tableResult.columns.map((col) => (
-                        <th key={col} className="px-3 py-2 text-[12px] font-semibold text-nw-muted whitespace-nowrap">
-                          {col}
-                        </th>
-                      ))}
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {tableResult.rows.map((r, idx) => (
-                      <tr key={idx} className="h-9 border-b border-border-row last:border-b-0">
-                        {tableResult.columns.map((col) => (
-                          <td key={col} className="px-3 py-1.5 text-nw-ink whitespace-nowrap tabular-nums">
-                            {String(r[col] ?? '—')}
-                          </td>
-                        ))}
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
+            {tableResult && <VirtualizedTableResult result={tableResult} />}
           </div>
         )}
 

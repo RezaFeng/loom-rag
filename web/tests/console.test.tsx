@@ -32,9 +32,9 @@ describe('企业知识库服务控制台', () => {
     vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('offline'));
     renderConsole(true);
 
-    expect(screen.getByText('我的知识库')).toBeInTheDocument();
-    expect(screen.getAllByText('企业制度与合规库').length).toBeGreaterThanOrEqual(1);
-    expect(screen.getByText('产品技术文档库')).toBeInTheDocument();
+    expect(await screen.findByText('我的知识库')).toBeInTheDocument();
+    expect((await screen.findAllByText('企业制度与合规库')).length).toBeGreaterThanOrEqual(1);
+    expect(await screen.findByText('产品技术文档库')).toBeInTheDocument();
     expect(await screen.findByText('离线演示模式')).toBeInTheDocument();
   });
 

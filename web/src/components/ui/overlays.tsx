@@ -56,9 +56,9 @@ export function AppDialog({
               </BaseDialog.Description>
             )}
             <div className="px-4 sm:px-[22px] py-4 sm:py-5 overflow-y-auto scrollbar-thin flex flex-col gap-4">
-              {children}
+              {open ? children : null}
             </div>
-            {footer && (
+            {open && footer && (
               <div className="min-h-[56px] shrink-0 px-4 sm:px-[22px] pt-2.5 pb-[max(0.75rem,env(safe-area-inset-bottom))] border-t border-nw-line flex flex-wrap items-center justify-end gap-2 bg-canvas">
                 {footer}
               </div>
@@ -145,9 +145,9 @@ export function AppSheet({
                 noBodyPadding ? 'overflow-hidden' : 'overflow-y-auto scrollbar-thin px-4 sm:px-[22px] py-4 sm:py-5 gap-4',
               )}
             >
-              {children}
+              {open ? children : null}
             </div>
-            {footer && (
+            {open && footer && (
               <div className="min-h-[58px] shrink-0 px-4 sm:px-[22px] pt-2.5 pb-[max(0.75rem,env(safe-area-inset-bottom))] border-t border-nw-line flex flex-wrap items-center justify-between gap-2.5 bg-canvas">
                 {footer}
               </div>

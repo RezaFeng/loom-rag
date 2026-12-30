@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Play, Plus, RefreshCw } from 'lucide-react';
 import { AppButton } from '@/components/ui/button';
 import { AppBadge } from '@/components/ui/badge';
@@ -258,16 +258,29 @@ export function IntegrationsPage({
     pushToast('已吊销该凭证', 'warning');
   };
 
+  const difySnippet = useMemo(
+    () =>
+      JSON.stringify(
+        {
+          knowledge_id: kbId,
+          query: 'L3 核心系统权限复核周期',
+          retrieval_setting: { top_k: 5, score_threshold: 0.2 },
+        },
+        null,
+        2,
+      ),
+    [kbId],
+  );
+  const metaJson = useMemo(
+    () => JSON.stringify(response?.metaCitations ?? { citations: {} }, null, 2),
+    [response?.metaCitations],
+  );
+  const responseResultJson = useMemo(
+    () => (response ? JSON.stringify(response.result, null, 2) : null),
+    [response],
+  );
+
   if (activeTab === 'rest') {
-    const difySnippet = JSON.stringify(
-      {
-        knowledge_id: kbId,
-        query: 'L3 核心系统权限复核周期',
-        retrieval_setting: { top_k: 5, score_threshold: 0.2 },
-      },
-      null,
-      2,
-    );
     return (
       <div className="flex-1 overflow-y-auto scrollbar-thin px-3.5 py-4 sm:px-6 sm:py-5 flex flex-col gap-4 max-w-[960px]">
         {[
@@ -349,8 +362,6 @@ export function IntegrationsPage({
       </div>
     );
   }
-
-  const metaJson = JSON.stringify(response?.metaCitations ?? { citations: {} }, null, 2);
 
   return (
     <div className="flex-1 min-h-0 flex flex-col overflow-y-auto lg:overflow-hidden p-3.5 sm:p-5 gap-4 bg-page-bg">
@@ -579,7 +590,7 @@ export function IntegrationsPage({
           </div>
 
           <pre className="font-mono text-[12px] bg-surface-subtle border border-nw-line rounded-[8px] p-3.5 overflow-x-auto max-h-[260px] text-nw-ink leading-[1.55]">
-            {response ? JSON.stringify(response.result, null, 2) : '点击左侧发送调用按钮，实时检视 MCP JSON-RPC 2.0 响应结果。'}
+            {responseResultJson ?? '点击左侧发送调用按钮，实时检视 MCP JSON-RPC 2.0 响应结果。'}
           </pre>
         </div>
 

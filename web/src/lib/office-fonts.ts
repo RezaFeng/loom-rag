@@ -17,8 +17,8 @@ export type OfficeFontSlug = (typeof OFFICE_FONT_SLUGS)[number];
 
 export const isDocxFile = (name: string) => /\.(docx|docm|dotx|dotm)$/i.test(name);
 
-/** 非 DOCX 的办公文档与 PDF 无法在渲染前预读 OOXML 字体表，按需注入全量 12 套公文字体。 */
-export const needsAllOfficeFonts = (name: string) =>
+/** 需要监听渲染器动态 CJK 回退样式或按需注入公文字体的文档后缀（不再预注入全量 12 套字体表）。 */
+export const supportsOnDemandOfficeFonts = (name: string) =>
   /\.(pdf|doc|ppt|pptx|xls|xlsx|xlsm|odt|ods|odp|rtf|ofd|wps)$/i.test(name);
 
 const EXACT_ALIAS_MAP = new Map<string, OfficeFontSlug>([
@@ -107,24 +107,54 @@ export function resolveOfficeFontSlugs(fontNames: Iterable<string>): OfficeFontS
   return Array.from(matched);
 }
 
+function handlePdfFallbackStyle(head: HTMLHeadElement, node: HTMLStyleElement) {
+  const family = node.dataset.fileViewerPdfCjkFallbackFamily;
+  if (family) {
+    const matchedSlugs = resolveOfficeFontSlugs([family]);
+    if (matchedSlugs.length > 0) {
+      ensureOfficeFonts(matchedSlugs);
+    }
+  }
+  const firstFontLink = head.querySelector<HTMLLinkElement>(`link[${OFFICE_FONT_ATTR}]`);
+  if (
+    firstFontLink &&
+    !(node.compareDocumentPosition(firstFontLink) & Node.DOCUMENT_POSITION_FOLLOWING)
+  ) {
+    // 仅当回退 style 尚未位于首个公文字体 <link> 之前时前移，避免 MutationObserver 自触发无限微任务循环
+    head.insertBefore(node, firstFontLink);
+  }
+}
+
 function ensurePdfFallbackOrderObserver(head: HTMLHeadElement) {
   if (officeFontsObserver || typeof MutationObserver === 'undefined') return;
   officeFontsObserver = new MutationObserver((mutations) => {
-    const firstFontLink = head.querySelector<HTMLLinkElement>(`link[${OFFICE_FONT_ATTR}]`);
-    if (!firstFontLink) return;
     for (const mutation of mutations) {
       for (const node of mutation.addedNodes) {
         if (
           node instanceof HTMLStyleElement &&
           node.dataset.fileViewerPdfCjkFallbackFamily !== undefined
         ) {
-          // 仅前移单个回退 style 节点，避免反复摘插 12 个字体 <link> 触发全量 @font-face 重算
-          head.insertBefore(node, firstFontLink);
+          handlePdfFallbackStyle(head, node);
         }
       }
     }
   });
   officeFontsObserver.observe(head, { childList: true });
+}
+
+/**
+ * 启动 PDF / 办公文档 CJK 回退字体按需监听：不预先注入全量 12 套字体样式表，
+ * 仅在检测到缺失 PDF CJK 回退字体族时注入匹配的公文字体，并保证回退 style 位于公文字体 link 之前。
+ */
+export function observeOfficeFontFallbacks() {
+  if (typeof document === 'undefined' || !document.head) return;
+  const head = document.head;
+  ensurePdfFallbackOrderObserver(head);
+  for (const style of head.querySelectorAll<HTMLStyleElement>(
+    'style[data-file-viewer-pdf-cjk-fallback-family]',
+  )) {
+    handlePdfFallbackStyle(head, style);
+  }
 }
 
 /**
@@ -149,9 +179,14 @@ export function ensureOfficeFonts(slugs: Iterable<OfficeFontSlug>) {
   ensurePdfFallbackOrderObserver(head);
 }
 
-/** 注入全部 12 套自托管公文字体表（用于 PDF / DOC / PPTX / XLSX / OFD 等无法预读 OOXML 字体表的格式）。 */
-export function ensureAllOfficeFonts() {
-  ensureOfficeFonts(OFFICE_FONT_SLUGS);
+/** 按文档实际声明或检测到的字体名按需注入对应公文字体表（未命中时不发起任何样式表请求）。 */
+export function ensureOfficeFontsForNames(fontNames: Iterable<string>) {
+  const slugs = resolveOfficeFontSlugs(fontNames);
+  if (slugs.length > 0) {
+    ensureOfficeFonts(slugs);
+  } else {
+    observeOfficeFontFallbacks();
+  }
 }
 
 /** 依据 DOCX 文档声明的字体名按需注入对应公文字体表，始终附带 1.2 KB 的 Times New Roman 覆盖默认西文。 */
