@@ -6,12 +6,14 @@ from __future__ import annotations
 import re
 import zlib
 from collections.abc import Mapping, Sequence
+from functools import lru_cache
 
 from pypinyin import Style, lazy_pinyin
 
 _ASCII_TOKEN_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_./-]*")
 _PURE_ALPHA_PATTERN = re.compile(r"^[a-z]{2,48}$")
 _CJK_RUN_PATTERN = re.compile(r"[\u4e00-\u9fff]+")
+_NON_ALPHA_RE = re.compile(r"[^a-z]")
 _PINYIN_PREFIX = "py:"
 _MAX_JOINED_PINYIN_LEN = 48
 _BM25_K1 = 1.2
@@ -33,6 +35,33 @@ def tokenize_bilingual_terms(text: str) -> list[str]:
     return tokens
 
 
+@lru_cache(maxsize=16384)
+def _extract_cjk_run_pinyin_terms(run: str) -> tuple[str, ...]:
+    """对单个连续汉字片段执行带 LRU 缓存的全拼与滑动窗口切分。"""
+    syllables = [_NON_ALPHA_RE.sub("", item.lower()) for item in lazy_pinyin(run, style=Style.NORMAL, errors="ignore")]
+    clean = [syl for syl in syllables if syl]
+    if not clean:
+        return ()
+    terms: list[str] = [f"{_PINYIN_PREFIX}{syl}" for syl in clean]
+    if len(clean) >= 2:
+        for span in (2, 3, 4):
+            if len(clean) < span:
+                continue
+            for idx in range(len(clean) - span + 1):
+                ngram = "".join(clean[idx : idx + span])
+                if len(ngram) <= _MAX_JOINED_PINYIN_LEN:
+                    terms.append(f"{_PINYIN_PREFIX}{ngram}")
+        joined = "".join(clean)
+        if len(joined) <= _MAX_JOINED_PINYIN_LEN:
+            terms.append(f"{_PINYIN_PREFIX}{joined}")
+        else:
+            for start in range(0, len(clean), 4):
+                window = "".join(clean[start : start + 6])
+                if 2 <= len(window) <= _MAX_JOINED_PINYIN_LEN:
+                    terms.append(f"{_PINYIN_PREFIX}{window}")
+    return tuple(terms)
+
+
 def extract_title_pinyin_terms(doc_title: str, heading_path: str = "") -> list[str]:
     """仅对文档标题与章节路径生成带命名空间前缀的全拼词项，避免正文同音扩散。"""
     source = f"{doc_title or ''} {heading_path or ''}".strip()
@@ -40,31 +69,11 @@ def extract_title_pinyin_terms(doc_title: str, heading_path: str = "") -> list[s
         return []
     terms: list[str] = []
     for match in _CJK_RUN_PATTERN.finditer(source):
-        run = match.group(0)
-        syllables = [re.sub(r"[^a-z]", "", item.lower()) for item in lazy_pinyin(run, style=Style.NORMAL, errors="ignore")]
-        clean = [syl for syl in syllables if syl]
-        if not clean:
-            continue
-        terms.extend(f"{_PINYIN_PREFIX}{syl}" for syl in clean)
-        if len(clean) >= 2:
-            for span in (2, 3, 4):
-                if len(clean) < span:
-                    continue
-                for idx in range(len(clean) - span + 1):
-                    ngram = "".join(clean[idx : idx + span])
-                    if len(ngram) <= _MAX_JOINED_PINYIN_LEN:
-                        terms.append(f"{_PINYIN_PREFIX}{ngram}")
-            joined = "".join(clean)
-            if len(joined) <= _MAX_JOINED_PINYIN_LEN:
-                terms.append(f"{_PINYIN_PREFIX}{joined}")
-            else:
-                for start in range(0, len(clean), 4):
-                    window = "".join(clean[start : start + 6])
-                    if 2 <= len(window) <= _MAX_JOINED_PINYIN_LEN:
-                        terms.append(f"{_PINYIN_PREFIX}{window}")
+        terms.extend(_extract_cjk_run_pinyin_terms(match.group(0)))
     return terms
 
 
+@lru_cache(maxsize=65536)
 def token_to_sparse_id(token: str) -> int:
     """将词项确定性映射为 uint32 稀疏维度索引（跨进程与跨引擎同构）。"""
     return zlib.crc32(token.encode("utf-8")) & 0xFFFFFFFF

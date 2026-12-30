@@ -4,13 +4,14 @@
 # @File    : mutations.py
 """构建与发布域原子单域写原语（publication 域独占写 kb_doc_builds、kb_active_pointers 与 kb_outbox_events）。"""
 
+import json
 import re
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, cast
 
-from sqlalchemy import delete, func, insert, or_, select, text, update
+from sqlalchemy import Boolean, DateTime, Integer, String, Text, case, column, delete, func, insert, or_, select, text, update, values
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -47,7 +48,26 @@ from app.utils.uuid_tools import deterministic_uuid5, generate_uuid7
 
 _CLAUSE_ARTICLE_RE = re.compile(r"第\s*(\d+(?:\.\d+)*)\s*条")
 _CLAUSE_SECTION_RE = re.compile(r"(?:^|>\s*|第\s*)(\d+\.\d+(?:\.\d+)*)")
-_EVIDENCE_INSERT_BATCH_SIZE = 100
+_EVIDENCE_INSERT_BATCH_SIZE = 1000
+_MAX_BIND_PARAMS_PER_STATEMENT = 32000
+
+
+def _session_dialect_name(db: AsyncSession) -> str:
+    """读取当前会话底层方言名称（postgresql / sqlite），严禁依赖测试环境变量。"""
+    try:
+        bind = db.get_bind()
+    except Exception:  # noqa: BLE001
+        bind = None
+    return str(getattr(getattr(bind, "dialect", None), "name", "") or "").lower()
+
+
+def _resolve_evidence_insert_batch_size(db: AsyncSession, num_columns: int) -> int:
+    """根据列数与方言绑定参数上限计算单条批量插入的安全行数（最高 1000 行）。"""
+    if num_columns <= 0:
+        return _EVIDENCE_INSERT_BATCH_SIZE
+    _ = _session_dialect_name(db)
+    safe_rows = max(1, _MAX_BIND_PARAMS_PER_STATEMENT // num_columns)
+    return min(_EVIDENCE_INSERT_BATCH_SIZE, safe_rows)
 
 
 def _extract_chunk_clause_no(chunk: ChunkRecord) -> str | None:
@@ -130,8 +150,9 @@ async def upsert_build_chunk_evidences_in_tx(
             },
         )
 
-    for offset in range(0, len(rows), _EVIDENCE_INSERT_BATCH_SIZE):
-        batch = rows[offset : offset + _EVIDENCE_INSERT_BATCH_SIZE]
+    batch_size = _resolve_evidence_insert_batch_size(db, len(rows[0]) if rows else 0)
+    for offset in range(0, len(rows), batch_size):
+        batch = rows[offset : offset + batch_size]
         await db.execute(insert(KbChunkEvidence), batch)
 
     await db.flush()
@@ -515,6 +536,13 @@ async def enqueue_outbox_event_in_tx(
             )
         ).scalar_one()
         return existing_after, False
+
+    if event_type_value == OutboxEventType.DISPATCH_INGEST.value and _session_dialect_name(db) == "postgresql":
+        notify_payload = str(event.dispatch_run_uid or event.id or dedup_key)
+        await db.execute(
+            text("SELECT pg_notify('loom_ingest_outbox', :payload)"),
+            {"payload": notify_payload},
+        )
 
     if auto_commit:
         await db.commit()
@@ -998,6 +1026,120 @@ async def settle_ingest_dispatch_claim(
     return result.rowcount == 1
 
 
+async def settle_ingest_dispatch_claims_batch(
+    db: AsyncSession,
+    *,
+    settlements: Sequence[tuple[ClaimedDispatchEvent, str | None]],
+    retry_delay_seconds: int = 5,
+    max_retries: int = 5,
+    clock: Clock = default_clock,
+) -> set[int]:
+    """单事务批量提交派发回执（按 event_id + dispatch_token + locked_until 围栏保护，PG 走单条 VALUES UPDATE）。"""
+    if not settlements:
+        return set()
+
+    now = normalize_clock_time(clock())
+    now_ts = int(now.timestamp())
+    is_pg = _session_dialect_name(db) == "postgresql"
+
+    if is_pg:
+        rows: list[tuple[int, str, str, int, datetime | None, str | None, bool]] = []
+        for event, error_message in settlements:
+            failures = event.retry_count + int(error_message is not None)
+            if error_message is None:
+                target = OutboxTargetStatus.DELIVERED
+            elif failures >= max_retries:
+                target = OutboxTargetStatus.DEAD
+            else:
+                target = OutboxTargetStatus.RETRY_WAIT
+            next_retry = now + timedelta(seconds=max(1, retry_delay_seconds)) if target is OutboxTargetStatus.RETRY_WAIT else None
+            rows.append(
+                (
+                    int(event.event_id),
+                    str(event.dispatch_token),
+                    target.value,
+                    int(failures),
+                    next_retry,
+                    error_message[:1000] if error_message is not None else None,
+                    target is OutboxTargetStatus.DELIVERED,
+                ),
+            )
+        val_table = values(
+            column("event_id", Integer),
+            column("dispatch_token", String),
+            column("target_status", String),
+            column("retry_count", Integer),
+            column("next_retry_at", DateTime(timezone=True)),
+            column("last_error", Text),
+            column("is_delivered", Boolean),
+            name="v",
+        ).data(rows)
+        valid_at = func.clock_timestamp() if clock is default_clock else now
+        stmt = (
+            update(KbOutboxEvent)
+            .where(
+                KbOutboxEvent.id == val_table.c.event_id,
+                KbOutboxEvent.event_type == OutboxEventType.DISPATCH_INGEST.value,
+                KbOutboxEvent.target_status == OutboxTargetStatus.IN_FLIGHT.value,
+                KbOutboxEvent.dispatch_token == val_table.c.dispatch_token,
+                KbOutboxEvent.locked_until > valid_at,
+            )
+            .values(
+                target_status=val_table.c.target_status,
+                done_mask=case((val_table.c.is_delivered, KbOutboxEvent.target_mask), else_=KbOutboxEvent.done_mask),
+                retry_count=val_table.c.retry_count,
+                next_retry_at=val_table.c.next_retry_at,
+                locked_until=None,
+                last_error=case((val_table.c.last_error.is_not(None), val_table.c.last_error), else_=KbOutboxEvent.last_error),
+                update_time=now,
+                update_timestamp=now_ts,
+            )
+            .returning(KbOutboxEvent.id)
+            .execution_options(synchronize_session=False)
+        )
+        updated_ids = (await db.execute(stmt)).scalars().all()
+        await db.commit()
+        return {int(eid) for eid in updated_ids}
+
+    applied_ids: set[int] = set()
+    for event, error_message in settlements:
+        failures = event.retry_count + int(error_message is not None)
+        if error_message is None:
+            target = OutboxTargetStatus.DELIVERED
+        elif failures >= max_retries:
+            target = OutboxTargetStatus.DEAD
+        else:
+            target = OutboxTargetStatus.RETRY_WAIT
+        result = cast(
+            CursorResult[Any],
+            await db.execute(
+                update(KbOutboxEvent)
+                .where(
+                    KbOutboxEvent.id == event.event_id,
+                    KbOutboxEvent.event_type == OutboxEventType.DISPATCH_INGEST.value,
+                    KbOutboxEvent.target_status == OutboxTargetStatus.IN_FLIGHT.value,
+                    KbOutboxEvent.dispatch_token == event.dispatch_token,
+                    KbOutboxEvent.locked_until > now,
+                )
+                .values(
+                    target_status=target.value,
+                    done_mask=KbOutboxEvent.target_mask if target is OutboxTargetStatus.DELIVERED else KbOutboxEvent.done_mask,
+                    retry_count=failures,
+                    next_retry_at=now + timedelta(seconds=max(1, retry_delay_seconds)) if target is OutboxTargetStatus.RETRY_WAIT else None,
+                    locked_until=None,
+                    last_error=error_message[:1000] if error_message is not None else KbOutboxEvent.last_error,
+                    update_time=now,
+                    update_timestamp=now_ts,
+                )
+                .execution_options(synchronize_session=False),
+            ),
+        )
+        if (result.rowcount or 0) == 1:
+            applied_ids.add(int(event.event_id))
+    await db.commit()
+    return applied_ids
+
+
 async def stage_build_artifacts_in_tx(
     db: AsyncSession,
     *,
@@ -1229,24 +1371,30 @@ def _normalize_facet_match_key(raw_facet: str) -> str:
     return cleaned
 
 
-async def replace_tag_facet_across_active_builds_in_tx(
+async def replace_tag_facets_across_active_builds_in_tx(
     db: AsyncSession,
     *,
     tenant_id: str,
     kb_id: str,
-    old_facet: str,
-    new_facet: str,
+    replacements: Sequence[tuple[str, str]],
     clock: Clock = default_clock,
     auto_commit: bool = False,
 ) -> list[KbOutboxEvent]:
-    """在单次短事务内将目标知识库全部活跃构建中的旧标签分面替换为新分面并登记 UPDATE_TAGS Outbox（零重解析、零重向量化）。"""
-    old_clean = str(old_facet or "").strip()
-    new_clean = str(new_facet or "").strip()
-    if not old_clean or not new_clean:
-        return []
-    old_key = _normalize_facet_match_key(old_clean)
-    new_key = _normalize_facet_match_key(new_clean)
-    if old_key == new_key:
+    """在单次短事务内批量将目标知识库全部活跃构建中的多个旧标签分面替换为新分面并登记 UPDATE_TAGS Outbox（零重解析、零重向量化）。"""
+    replacement_map: dict[str, str] = {}
+    normalized_pairs: list[tuple[str, str]] = []
+    for raw_old, raw_new in replacements:
+        old_clean = str(raw_old or "").strip()
+        new_clean = str(raw_new or "").strip()
+        if not old_clean or not new_clean:
+            continue
+        old_key = _normalize_facet_match_key(old_clean)
+        new_key = _normalize_facet_match_key(new_clean)
+        if old_key == new_key:
+            continue
+        replacement_map[old_key] = new_clean
+        normalized_pairs.append((old_clean, new_clean))
+    if not replacement_map:
         return []
 
     pointer_rows = list(
@@ -1265,22 +1413,119 @@ async def replace_tag_facet_across_active_builds_in_tx(
     if not active_build_uids:
         return []
 
-    evidence_rows = list(
-        (
-            await db.execute(
-                select(KbChunkEvidence).where(
-                    KbChunkEvidence.tenant_id == tenant_id,
-                    KbChunkEvidence.kb_id == kb_id,
-                    KbChunkEvidence.build_uid.in_(active_build_uids),
-                ),
+    def _replace_list(items: Sequence[Any]) -> tuple[list[str], bool]:
+        replaced: list[str] = []
+        seen: set[str] = set()
+        changed = False
+        for raw_item in items:
+            token = str(raw_item or "").strip()
+            if not token:
+                continue
+            mapped = replacement_map.get(_normalize_facet_match_key(token))
+            if mapped is not None:
+                target_token = mapped
+                changed = True
+            else:
+                target_token = token
+            if target_token not in seen:
+                seen.add(target_token)
+                replaced.append(target_token)
+        return (replaced, changed)
+
+    dialect_name = _session_dialect_name(db)
+    chunk_changed_build_uids: set[str] = set()
+    merged_facets_by_build: dict[str, list[str]] = {}
+
+    if dialect_name == "postgresql":
+        # PostgreSQL 集合式 JSONB 批量更新：单条 SQLAlchemy Core UPDATE 原地替换并去重保序，仅返回实际变更的 build_uid。
+        replacement_json = json.dumps(replacement_map, ensure_ascii=False)
+        pg_exists_filter = text(
+            """
+            EXISTS (
+                SELECT 1
+                FROM jsonb_array_elements_text(COALESCE(kb_chunk_evidences.tag_facets_json::jsonb, '[]'::jsonb)) AS t(elem)
+                WHERE CAST(:replacement_map AS jsonb) ? (
+                    CASE
+                        WHEN strpos(btrim(elem), ':') > 0 THEN
+                            lower(btrim(split_part(btrim(elem), ':', 1))) || ':' || btrim(substr(btrim(elem), strpos(btrim(elem), ':') + 1))
+                        ELSE btrim(elem)
+                    END
+                )
             )
+            """,
+        ).bindparams(replacement_map=replacement_json)
+        pg_replaced_jsonb = text(
+            """
+            (
+                SELECT COALESCE(jsonb_agg(val ORDER BY first_ord), '[]'::jsonb)
+                FROM (
+                    SELECT mapped_val AS val, MIN(ord) AS first_ord
+                    FROM (
+                        SELECT
+                            ord,
+                            COALESCE(
+                                CAST(:replacement_map AS jsonb) ->> (
+                                    CASE
+                                        WHEN strpos(btrim(elem), ':') > 0 THEN
+                                            lower(btrim(split_part(btrim(elem), ':', 1))) || ':' || btrim(substr(btrim(elem), strpos(btrim(elem), ':') + 1))
+                                        ELSE btrim(elem)
+                                    END
+                                ),
+                                btrim(elem)
+                            ) AS mapped_val
+                        FROM jsonb_array_elements_text(COALESCE(kb_chunk_evidences.tag_facets_json::jsonb, '[]'::jsonb)) WITH ORDINALITY AS t(elem, ord)
+                        WHERE btrim(elem) <> ''
+                    ) AS mapped
+                    GROUP BY mapped_val
+                ) AS deduped
+            )
+            """,
+        ).bindparams(replacement_map=replacement_json)
+        pg_update_stmt = (
+            update(KbChunkEvidence)
+            .where(
+                KbChunkEvidence.tenant_id == tenant_id,
+                KbChunkEvidence.kb_id == kb_id,
+                KbChunkEvidence.build_uid.in_(active_build_uids),
+                pg_exists_filter,
+            )
+            .values(tag_facets_json=pg_replaced_jsonb)
+            .returning(KbChunkEvidence.build_uid)
+            .execution_options(synchronize_session=False)
         )
-        .scalars()
-        .all(),
-    )
-    evidences_by_build: dict[str, list[KbChunkEvidence]] = {}
-    for row in evidence_rows:
-        evidences_by_build.setdefault(str(row.build_uid), []).append(row)
+        updated_uids = list((await db.execute(pg_update_stmt)).scalars().all())
+        chunk_changed_build_uids = {str(uid) for uid in updated_uids if uid}
+    else:
+        evidence_rows = list(
+            (
+                await db.execute(
+                    select(KbChunkEvidence).where(
+                        KbChunkEvidence.tenant_id == tenant_id,
+                        KbChunkEvidence.kb_id == kb_id,
+                        KbChunkEvidence.build_uid.in_(active_build_uids),
+                    ),
+                )
+            )
+            .scalars()
+            .all(),
+        )
+        evidences_by_build: dict[str, list[KbChunkEvidence]] = {}
+        for row in evidence_rows:
+            evidences_by_build.setdefault(str(row.build_uid), []).append(row)
+
+        for build_uid in active_build_uids:
+            merged_facets: list[str] = []
+            seen_merged: set[str] = set()
+            for row in evidences_by_build.get(build_uid, ()):
+                updated_facets, row_changed = _replace_list(list(row.tag_facets_json or []))
+                if row_changed:
+                    row.tag_facets_json = updated_facets
+                    chunk_changed_build_uids.add(build_uid)
+                for facet in updated_facets:
+                    if facet not in seen_merged:
+                        seen_merged.add(facet)
+                        merged_facets.append(facet)
+            merged_facets_by_build[build_uid] = merged_facets
 
     build_rows = list(
         (
@@ -1297,45 +1542,49 @@ async def replace_tag_facet_across_active_builds_in_tx(
     )
     builds_by_uid = {str(b.build_uid): b for b in build_rows}
 
-    def _replace_list(items: Sequence[Any]) -> tuple[list[str], bool]:
-        replaced: list[str] = []
-        seen: set[str] = set()
-        changed = False
-        for raw_item in items:
-            token = str(raw_item or "").strip()
-            if not token:
-                continue
-            if _normalize_facet_match_key(token) == old_key:
-                target_token = new_clean
-                changed = True
-            else:
-                target_token = token
-            if target_token not in seen:
-                seen.add(target_token)
-                replaced.append(target_token)
-        return (replaced, changed)
+    if dialect_name == "postgresql" and chunk_changed_build_uids:
+        pg_facets_sql = text(
+            """
+            SELECT build_uid, elem
+            FROM (
+                SELECT
+                    e.build_uid,
+                    btrim(t.elem) AS elem,
+                    MIN(e.chunk_index) AS first_chunk,
+                    MIN(t.ord) AS first_ord
+                FROM kb_chunk_evidences AS e
+                CROSS JOIN LATERAL jsonb_array_elements_text(COALESCE(e.tag_facets_json::jsonb, '[]'::jsonb)) WITH ORDINALITY AS t(elem, ord)
+                WHERE e.tenant_id = :tenant_id
+                  AND e.kb_id = :kb_id
+                  AND e.build_uid = ANY(:changed_uids)
+                  AND btrim(t.elem) <> ''
+                GROUP BY e.build_uid, btrim(t.elem)
+            ) AS aggregated
+            ORDER BY build_uid, first_chunk, first_ord
+            """,
+        )
+        facet_rows = (
+            await db.execute(
+                pg_facets_sql,
+                {
+                    "tenant_id": tenant_id,
+                    "kb_id": kb_id,
+                    "changed_uids": list(chunk_changed_build_uids),
+                },
+            )
+        ).all()
+        for b_uid, facet_val in facet_rows:
+            merged_facets_by_build.setdefault(str(b_uid), []).append(str(facet_val))
 
     now_ts = normalize_clock_time((clock if clock is not None else default_clock)())
     outbox_events: list[KbOutboxEvent] = []
+    pair_fingerprint = ";".join(f"{old_f}->{new_f}" for old_f, new_f in normalized_pairs)
 
     for build_uid in active_build_uids:
         build = builds_by_uid.get(build_uid)
         if build is None:
             continue
-        chunk_rows = evidences_by_build.get(build_uid, [])
-        build_changed = False
-        merged_facets: list[str] = []
-        seen_merged: set[str] = set()
-
-        for row in chunk_rows:
-            updated_facets, row_changed = _replace_list(list(row.tag_facets_json or []))
-            if row_changed:
-                row.tag_facets_json = updated_facets
-                build_changed = True
-            for facet in updated_facets:
-                if facet not in seen_merged:
-                    seen_merged.add(facet)
-                    merged_facets.append(facet)
+        build_changed = build_uid in chunk_changed_build_uids
 
         manifest = dict(build.manifest_json or {})
         raw_manifest_facets = manifest.get("normalized_facets")
@@ -1354,6 +1603,7 @@ async def replace_tag_facet_across_active_builds_in_tx(
         if not build_changed:
             continue
 
+        merged_facets = merged_facets_by_build.get(build_uid, [])
         effective_facets = merged_facets if merged_facets else list(manifest.get("normalized_facets") or [])
         manifest["normalized_facets"] = effective_facets
         build.manifest_json = manifest
@@ -1366,8 +1616,7 @@ async def replace_tag_facet_across_active_builds_in_tx(
             int(build.doc_version),
             build_uid,
             OutboxEventType.UPDATE_TAGS.value,
-            old_clean,
-            new_clean,
+            pair_fingerprint,
             ",".join(sorted(effective_facets)),
             now_ts.isoformat(),
         )
@@ -1386,7 +1635,8 @@ async def replace_tag_facet_across_active_builds_in_tx(
                 "generation": int(build.generation),
                 "build_uid": build_uid,
                 "normalized_facets": effective_facets,
-                "replaced_facet": {"old": old_clean, "new": new_clean},
+                "replaced_facet": {"old": normalized_pairs[0][0], "new": normalized_pairs[0][1]},
+                "replaced_facets": [{"old": old_f, "new": new_f} for old_f, new_f in normalized_pairs],
             },
             clock=clock,
         )
@@ -1396,6 +1646,27 @@ async def replace_tag_facet_across_active_builds_in_tx(
     if auto_commit and outbox_events:
         await db.commit()
     return outbox_events
+
+
+async def replace_tag_facet_across_active_builds_in_tx(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    old_facet: str,
+    new_facet: str,
+    clock: Clock = default_clock,
+    auto_commit: bool = False,
+) -> list[KbOutboxEvent]:
+    """在单次短事务内将目标知识库全部活跃构建中的单个旧标签分面替换为新分面并登记 UPDATE_TAGS Outbox。"""
+    return await replace_tag_facets_across_active_builds_in_tx(
+        db,
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        replacements=((old_facet, new_facet),),
+        clock=clock,
+        auto_commit=auto_commit,
+    )
 
 
 async def register_backfill_published_build_in_tx(
@@ -1712,8 +1983,10 @@ __all__ = [
     "register_backfill_published_build_in_tx",
     "reopen_dead_outbox_target_in_tx",
     "replace_tag_facet_across_active_builds_in_tx",
+    "replace_tag_facets_across_active_builds_in_tx",
     "revoke_active_pointers_for_document",
     "settle_ingest_dispatch_claim",
+    "settle_ingest_dispatch_claims_batch",
     "stage_build_artifacts_in_tx",
     "update_build_chunk_evidence_tags_in_tx",
     "update_build_metadata_in_tx",

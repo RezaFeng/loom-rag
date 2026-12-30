@@ -980,6 +980,51 @@ class PaddleOCRProvider:
         )
 
 
+_VISION_CACHE_CONCURRENCY = 16
+_VISION_PAGE_FALLBACK_CONCURRENCY = 8
+_VISION_PDF_RASTER_DPI = 150
+
+
+def _encode_pil_png(pil_image: Image.Image) -> bytes:
+    """将 PIL 图像编码为 PNG 字节流。"""
+    buf = io.BytesIO()
+    pil_image.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _rasterize_pdf_pages_single_doc(
+    pdf_bytes: bytes,
+    page_nos: Sequence[int],
+    *,
+    dpi: int = _VISION_PDF_RASTER_DPI,
+) -> dict[int, bytes]:
+    """复用单个 ``pypdfium2.PdfDocument`` 批量光栅化指定页为 PNG 字节流。"""
+    import pypdfium2
+
+    safe_dpi = max(72, min(int(dpi), 300))
+    scale = safe_dpi / 72.0
+    rendered: dict[int, bytes] = {}
+    pdfium_doc = pypdfium2.PdfDocument(pdf_bytes)
+    try:
+        total_pages = len(pdfium_doc)
+        for pno in page_nos:
+            if pno < 1 or pno > total_pages:
+                continue
+            page = pdfium_doc[pno - 1]
+            try:
+                bitmap = page.render(scale=scale)
+                try:
+                    pil_img = bitmap.to_pil()
+                    rendered[pno] = _encode_pil_png(pil_img)
+                finally:
+                    bitmap.close()
+            finally:
+                page.close()
+    finally:
+        pdfium_doc.close()
+    return rendered
+
+
 class MinerUProvider:
     """MinerU 官方 ``mineru-vl-utils`` 两阶段算子（单轨 OpenAI ``/v1``，无分支兼容 NPU 2.5 与 GPU 4.x）。"""
 
@@ -1101,12 +1146,24 @@ class MinerUProvider:
         if not page_images:
             return []
         client = self._get_client()
-        pil_images = [await asyncio.to_thread(self._decode_pil_image, img_bytes) for _, img_bytes in page_images]
+        decode_sem = asyncio.Semaphore(_VISION_CACHE_CONCURRENCY)
+
+        async def _decode_one(img_bytes: bytes) -> Image.Image:
+            async with decode_sem:
+                return await asyncio.to_thread(self._decode_pil_image, img_bytes)
+
+        pil_images = list(await asyncio.gather(*(_decode_one(img_bytes) for _, img_bytes in page_images)))
         batch_fn = getattr(client, "aio_batch_two_step_extract", None)
         if callable(batch_fn):
             batch_results = await batch_fn(pil_images)
         else:
-            batch_results = [await client.aio_two_step_extract(img) for img in pil_images]
+            extract_sem = asyncio.Semaphore(_VISION_PAGE_FALLBACK_CONCURRENCY)
+
+            async def _extract_one(img: Image.Image) -> Any:
+                async with extract_sem:
+                    return await client.aio_two_step_extract(img)
+
+            batch_results = list(await asyncio.gather(*(_extract_one(img) for img in pil_images)))
         if len(batch_results) != len(page_images):
             raise VisionProviderError(f"MinerU 批量提取返回页数不匹配: expected={len(page_images)}, actual={len(batch_results)}")
         return [_convert_mineru_blocks_to_page_result(raw_blocks, page_no=page_no) for (page_no, _), raw_blocks in zip(page_images, batch_results, strict=True)]
@@ -1703,6 +1760,7 @@ class VisionProviderRegistry:
         priority: QoSPriority | str | None = None,
         red_seal_pages: set[int] | None = None,
         deskew_pages: set[int] | None = None,
+        content_sha256: str | None = None,
     ) -> dict[int, VisionPageResult]:
         """对连续 PDF 视觉页区间优先使用 PaddleOCR ``<=8`` 页子 PDF 微批或 MinerU 批提取，失败逐页回退链。"""
         if not self.is_available():
@@ -1722,6 +1780,86 @@ class VisionProviderRegistry:
         chain = self._resolve_chain(prefer_layout=prefer_layout)
         primary = chain[0]
         results_by_page: dict[int, VisionPageResult] = {}
+        rasterized_pages: dict[int, bytes] = {}
+        normalized_sha256 = content_sha256.strip().lower() if isinstance(content_sha256, str) and content_sha256.strip() else None
+
+        async def _batch_cache_get(
+            provider_kind: VisionProviderKind,
+            pages: Sequence[int],
+            *,
+            cache_ver: str,
+            pdf_sha256: str | None,
+        ) -> list[int]:
+            if not (use_cache and self.cache is not None):
+                return list(pages)
+            cache_sem = asyncio.Semaphore(_VISION_CACHE_CONCURRENCY)
+            cache_obj = self.cache
+
+            async def _get_one(pno: int) -> tuple[int, VisionPageResult | None]:
+                async with cache_sem:
+                    cached = await cache_obj.get(
+                        provider_kind,
+                        pdf_bytes,
+                        page_no=pno,
+                        model_ver=cache_ver,
+                        content_sha256=pdf_sha256,
+                    )
+                    return pno, cached
+
+            fetched = await asyncio.gather(*(_get_one(pno) for pno in pages))
+            pending: list[int] = []
+            for pno, cached in fetched:
+                if cached is not None:
+                    results_by_page[pno] = cached
+                else:
+                    pending.append(pno)
+            return pending
+
+        async def _batch_cache_put(
+            provider_kind: VisionProviderKind,
+            batch_results: Sequence[VisionPageResult],
+            *,
+            cache_ver: str,
+            pdf_sha256: str | None,
+        ) -> None:
+            if not (use_cache and self.cache is not None and batch_results):
+                return
+            cache_sem = asyncio.Semaphore(_VISION_CACHE_CONCURRENCY)
+            cache_obj = self.cache
+
+            async def _put_one(res: VisionPageResult) -> None:
+                async with cache_sem:
+                    await cache_obj.put(
+                        provider_kind,
+                        pdf_bytes,
+                        res,
+                        page_no=res.page_no,
+                        model_ver=cache_ver,
+                        content_sha256=pdf_sha256,
+                    )
+
+            await asyncio.gather(*(_put_one(res) for res in batch_results))
+
+        async def _rasterize_pages(pages: Sequence[int]) -> dict[int, bytes]:
+            uncached = [pno for pno in pages if pno not in rasterized_pages]
+            if uncached:
+                try:
+                    batch_rendered = await asyncio.to_thread(_rasterize_pdf_pages_single_doc, pdf_bytes, uncached)
+                    rasterized_pages.update(batch_rendered)
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug(f"pypdfium2 单文档批量光栅化回退至逐页回调: err={exc}")
+                still_missing = [pno for pno in uncached if pno not in rasterized_pages]
+                if still_missing:
+                    render_sem = asyncio.Semaphore(_VISION_PAGE_FALLBACK_CONCURRENCY)
+
+                    async def _render_one(pno: int) -> tuple[int, bytes]:
+                        async with render_sem:
+                            rendered = await asyncio.to_thread(render_page_fn, pdf_bytes, pno)
+                            return pno, (rendered or pdf_bytes)
+
+                    rendered_pairs = await asyncio.gather(*(_render_one(pno) for pno in still_missing))
+                    rasterized_pages.update(dict(rendered_pairs))
+            return {pno: rasterized_pages[pno] for pno in pages}
 
         # 当主算子是 PaddleOCRProvider 且支持 parse_pdf_batch，直接走 <=8 页子 PDF 批接口
         if isinstance(primary, PaddleOCRProvider):
@@ -1732,23 +1870,13 @@ class VisionProviderRegistry:
             can_call_primary = governor is None or governor.circuit_breaker.get_state(compartment) != CircuitState.OPEN
             if can_call_primary:
                 cache_ver = self._provider_cache_model_ver(primary, model_ver)
-                pdf_sha256 = compute_image_sha256(pdf_bytes) if use_cache and self.cache is not None else None
-                pending_pages: list[int] = []
-                if use_cache and self.cache is not None:
-                    for pno in ordered_pages:
-                        cached = await self.cache.get(
-                            primary.kind,
-                            pdf_bytes,
-                            page_no=pno,
-                            model_ver=cache_ver,
-                            content_sha256=pdf_sha256,
-                        )
-                        if cached is not None:
-                            results_by_page[pno] = cached
-                        else:
-                            pending_pages.append(pno)
-                else:
-                    pending_pages = list(ordered_pages)
+                pdf_sha256 = normalized_sha256 or (compute_image_sha256(pdf_bytes) if use_cache and self.cache is not None else None)
+                pending_pages = await _batch_cache_get(
+                    primary.kind,
+                    ordered_pages,
+                    cache_ver=cache_ver,
+                    pdf_sha256=pdf_sha256,
+                )
 
                 if pending_pages:
                     lease_token: LeaseToken | None = None
@@ -1769,15 +1897,12 @@ class VisionProviderRegistry:
                                 await governor.record_success_async(compartment, rtt_seconds=max(0.0, time.perf_counter() - started))
                             for res in batch_results:
                                 results_by_page[res.page_no] = res
-                                if use_cache and self.cache is not None:
-                                    await self.cache.put(
-                                        primary.kind,
-                                        pdf_bytes,
-                                        res,
-                                        page_no=res.page_no,
-                                        model_ver=cache_ver,
-                                        content_sha256=pdf_sha256,
-                                    )
+                            await _batch_cache_put(
+                                primary.kind,
+                                batch_results,
+                                cache_ver=cache_ver,
+                                pdf_sha256=pdf_sha256,
+                            )
                         except (QoSDeferred, QoSWeightError):
                             raise
                         except _RECOVERABLE_PROVIDER_ERRORS as exc:
@@ -1797,27 +1922,92 @@ class VisionProviderRegistry:
                                     custom_code=50201,
                                 ) from exc
                             logger.warning(f"PaddleOCR 批解析失败，降级逐页回退链: pages={pending_pages}, err={exc}")
+        elif isinstance(primary, MinerUProvider):
+            governor = self.qos_governor
+            compartment = provider_compartment(primary.kind)
+            if governor is not None:
+                governor = governor.for_compartment(compartment)
+            can_call_primary = governor is None or governor.circuit_breaker.get_state(compartment) != CircuitState.OPEN
+            if can_call_primary:
+                cache_ver = self._provider_cache_model_ver(primary, model_ver)
+                pdf_sha256 = normalized_sha256 or (compute_image_sha256(pdf_bytes) if use_cache and self.cache is not None else None)
+                pending_pages = await _batch_cache_get(
+                    primary.kind,
+                    ordered_pages,
+                    cache_ver=cache_ver,
+                    pdf_sha256=pdf_sha256,
+                )
 
-        # 对尚未产出的页码逐页光栅化并走标准降级链
+                if pending_pages:
+                    page_imgs_map = await _rasterize_pages(pending_pages)
+                    page_images = [(pno, page_imgs_map[pno]) for pno in pending_pages]
+                    lease_token_mineru: LeaseToken | None = None
+                    if governor is not None:
+                        lease_token_mineru = await governor.acquire_for_request(compartment, effective_priority, WEIGHT_TEXT_UNIT)
+                    async with governor.active_request(lease_token_mineru) if governor is not None and lease_token_mineru is not None else nullcontext():
+                        started = time.perf_counter()
+                        try:
+                            batch_results = await primary.parse_pages_batch(page_images)
+                            if governor is not None:
+                                await governor.record_success_async(compartment, rtt_seconds=max(0.0, time.perf_counter() - started))
+                            for res in batch_results:
+                                results_by_page[res.page_no] = res
+                            await _batch_cache_put(
+                                primary.kind,
+                                batch_results,
+                                cache_ver=cache_ver,
+                                pdf_sha256=pdf_sha256,
+                            )
+                        except (QoSDeferred, QoSWeightError):
+                            raise
+                        except _RECOVERABLE_PROVIDER_ERRORS as exc:
+                            if governor is not None:
+                                raw_status = getattr(exc, "status_code", None)
+                                await governor.record_failure_async(
+                                    compartment,
+                                    status_code=int(raw_status) if isinstance(raw_status, int) else None,
+                                )
+                                if raw_status in (429, 503):
+                                    raise await governor.bulk_deferral() or QoSDeferred("upstream_throttle") from exc
+                            if len(chain) == 1:
+                                raise CustomException(
+                                    status_code=502,
+                                    detail=f"MinerU 批量解析失败: {exc}",
+                                    custom_code=50201,
+                                ) from exc
+                            logger.warning(f"MinerU 批解析失败，降级逐页回退链: pages={pending_pages}, err={exc}")
+
+        # 对尚未产出的页码有界并发光栅化并走标准降级链，保持确定性页序
         missing_pages = [pno for pno in ordered_pages if pno not in results_by_page]
-        for pno in missing_pages:
-            img_bytes = render_page_fn(pdf_bytes, pno) or pdf_bytes
-            mime = "image/png" if img_bytes.startswith(b"\x89PNG") else "application/pdf"
-            page_has_seal = bool(red_seal_pages and pno in red_seal_pages)
-            page_needs_deskew = bool(deskew_pages and pno in deskew_pages)
-            results_by_page[pno] = await self.parse_page_with_fallback(
-                img_bytes,
-                page_no=pno,
-                mime_type=mime,
-                prefer_layout=prefer_layout,
-                use_cache=use_cache,
-                model_ver=model_ver,
-                priority=effective_priority,
-                fade_red_seal=page_has_seal,
-                has_red_seal=page_has_seal,
-                needs_deskew=page_needs_deskew,
-            )
-        return results_by_page
+        if missing_pages:
+            fallback_sem = asyncio.Semaphore(_VISION_PAGE_FALLBACK_CONCURRENCY)
+
+            async def _resolve_missing_page(pno: int) -> tuple[int, VisionPageResult]:
+                async with fallback_sem:
+                    img_bytes = rasterized_pages.get(pno)
+                    if img_bytes is None:
+                        img_bytes = (await asyncio.to_thread(render_page_fn, pdf_bytes, pno)) or pdf_bytes
+                    mime = "image/png" if img_bytes.startswith(b"\x89PNG") else "application/pdf"
+                    page_has_seal = bool(red_seal_pages and pno in red_seal_pages)
+                    page_needs_deskew = bool(deskew_pages and pno in deskew_pages)
+                    res = await self.parse_page_with_fallback(
+                        img_bytes,
+                        page_no=pno,
+                        mime_type=mime,
+                        prefer_layout=prefer_layout,
+                        use_cache=use_cache,
+                        model_ver=model_ver,
+                        priority=effective_priority,
+                        fade_red_seal=page_has_seal,
+                        has_red_seal=page_has_seal,
+                        needs_deskew=page_needs_deskew,
+                    )
+                    return pno, res
+
+            fallback_results = await asyncio.gather(*(_resolve_missing_page(pno) for pno in missing_pages))
+            results_by_page.update(dict(fallback_results))
+
+        return {pno: results_by_page[pno] for pno in ordered_pages if pno in results_by_page}
 
     async def parse_element_with_fallback(
         self,

@@ -1875,6 +1875,7 @@ async def reconcile_orphan_objects(
         scanned_total = 0
         orphan_total = 0
         deleted_total = 0
+        failed_total = 0
         skipped_grace_total = 0
         bucket_reports: dict[str, dict[str, Any]] = {}
 
@@ -1885,6 +1886,7 @@ async def reconcile_orphan_objects(
             scanned_total += len(objects)
             orphan_keys: list[str] = []
             deleted_keys: list[str] = []
+            failed_keys: list[dict[str, str]] = []
             skipped_grace = 0
             handled_raw_keys: set[str] = set()
             if label == "raw" and raw_available and not dry_run:
@@ -1986,20 +1988,26 @@ async def reconcile_orphan_objects(
                             deleted_keys.append(claimed_key)
                     continue
                 orphan_keys.append(key)
-                if not dry_run and await storage.delete_object(bucket_name, key):
-                    deleted_keys.append(key)
+
+            if label != "raw" and not dry_run and orphan_keys:
+                deleted_batch, failed_batch = await storage.delete_objects(bucket_name, orphan_keys)
+                deleted_keys.extend(deleted_batch)
+                failed_keys.extend({"key": f_key, "error": f_err} for f_key, f_err in failed_batch)
 
             orphan_total += len(orphan_keys)
             deleted_total += len(deleted_keys)
+            failed_total += len(failed_keys)
             skipped_grace_total += skipped_grace
             bucket_reports[label] = {
                 "bucket": bucket_name,
                 "scanned": len(objects),
                 "orphans": len(orphan_keys),
                 "deleted": len(deleted_keys),
+                "failed": len(failed_keys),
                 "skipped_within_grace": skipped_grace,
                 "orphan_keys": orphan_keys,
                 "deleted_keys": deleted_keys,
+                "failed_keys": failed_keys,
             }
 
         return {
@@ -2008,6 +2016,7 @@ async def reconcile_orphan_objects(
             "scanned_total": scanned_total,
             "orphan_total": orphan_total,
             "deleted_total": deleted_total,
+            "failed_total": failed_total,
             "skipped_within_grace_total": skipped_grace_total,
             "buckets": bucket_reports,
         }

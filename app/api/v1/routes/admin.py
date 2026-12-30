@@ -6,9 +6,8 @@
 
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, Header, Path, Query, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, Path, Query, Request
 from fastapi.responses import JSONResponse
-from loguru import logger
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import (
@@ -71,8 +70,8 @@ from app.services.operations import (
     retry_ingest_run_by_operator,
     update_qos_policy,
 )
-from app.services.publication.delivery import dispatch_single_outbox_event
-from app.services.publication.mutations import replace_tag_facet_across_active_builds_in_tx
+from app.services.publication.delivery import dispatch_outbox_events_by_ids_async
+from app.services.publication.mutations import replace_tag_facets_across_active_builds_in_tx
 from app.services.releases import (
     activate_kb_release,
     list_kb_releases,
@@ -573,12 +572,13 @@ async def read_tags_pool(
 )
 async def edit_canonical_tag(
     request: Request,
+    background_tasks: BackgroundTasks,
     tag_id: Annotated[int, Path(ge=1, description="标准标签主键 ID")],
     payload: CanonicalTagUpdateIn,
     scope: Annotated[TenantScope, Depends(require_admin_scope)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> JSONResponse:
-    """持久化修改标准标签池记录；规范名、维度变更或别名归并时同步刷新活跃构建标签分面（免重解析）。"""
+    """持久化修改标准标签池记录；规范名、维度变更或别名归并时单次批量刷新活跃构建标签分面并异步投递 Outbox（免重解析）。"""
     await ensure_kb_authorized(db, request=request, scope=scope, target_kb_id=scope.kb_id)
     trace_id = get_bound_trace_id() or getattr(request.state, "trace_id", None)
     updated = await update_canonical_tag_row(
@@ -598,18 +598,9 @@ async def edit_canonical_tag(
     new_dim = str(updated.get("dimension") or "").strip().lower()
     new_name = str(updated.get("canonical_name") or "").strip()
 
-    outbox_events = []
+    replacements: list[tuple[str, str]] = []
     if old_facet and new_facet and old_facet != new_facet:
-        outbox_events.extend(
-            await replace_tag_facet_across_active_builds_in_tx(
-                db,
-                tenant_id=scope.tenant_id,
-                kb_id=scope.kb_id,
-                old_facet=old_facet,
-                new_facet=new_facet,
-                auto_commit=True,
-            ),
-        )
+        replacements.append((old_facet, new_facet))
     if new_dim and new_name and payload.aliases:
         for raw_alias in payload.aliases:
             alias_clean = str(raw_alias).strip()
@@ -617,33 +608,33 @@ async def edit_canonical_tag(
                 continue
             alias_facet = f"{new_dim}:{alias_clean}"
             if alias_facet != new_facet:
-                outbox_events.extend(
-                    await replace_tag_facet_across_active_builds_in_tx(
-                        db,
-                        tenant_id=scope.tenant_id,
-                        kb_id=scope.kb_id,
-                        old_facet=alias_facet,
-                        new_facet=new_facet,
-                        auto_commit=True,
-                    ),
-                )
+                replacements.append((alias_facet, new_facet))
+
+    outbox_events = (
+        await replace_tag_facets_across_active_builds_in_tx(
+            db,
+            tenant_id=scope.tenant_id,
+            kb_id=scope.kb_id,
+            replacements=replacements,
+            auto_commit=True,
+        )
+        if replacements
+        else []
+    )
 
     if outbox_events:
         settings: BaseConfig = getattr(request.app.state, "settings", None) or get_config()
         vector_store = getattr(request.app.state, "vector_store", None)
         if vector_store is not None or getattr(settings, "QDRANT_ENABLED", False) or str(getattr(settings, "QDRANT_URL", "")).strip():
-            for outbox_event in outbox_events:
-                try:
-                    await dispatch_single_outbox_event(
-                        db,
-                        outbox_event,
-                        vector_store=vector_store,
-                        settings=settings,
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning(
-                        f"标准标签归并 Outbox 立即同步 Qdrant 失败，将由后台重试保障一致: tag_id={tag_id}, event_id={outbox_event.id}, err={exc}",
-                    )
+            event_ids = [int(ev.id) for ev in outbox_events if ev.id is not None]
+            if event_ids:
+                background_tasks.add_task(
+                    dispatch_outbox_events_by_ids_async,
+                    event_ids,
+                    vector_store=vector_store,
+                    settings=settings,
+                    context_label=f"canonical_tag:{tag_id}",
+                )
 
     return api_response(data=updated)
 

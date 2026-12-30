@@ -10,15 +10,16 @@ import math
 import time
 import uuid
 from collections import deque
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 from zoneinfo import ZoneInfo
 
 from loguru import logger
-from redis.exceptions import RedisError
+from redis.exceptions import RedisError, ResponseError
 
 from app.core.custom_exception import QoSDeferred, QoSWeightError
 from app.core.enums import CircuitCompartment, CircuitState, QoSPriority
@@ -186,6 +187,147 @@ local member = ARGV[1]
 return redis.call('ZREM', key, member)
 """
 
+LUA_ACQUIRE_BULK_ATOMIC = (
+    _REDIS_CLOCK
+    + _REDIS_POOL_READY
+    + """
+if tonumber(ready_at) > now_ts then
+    return {'DEFER', 'pool_recovery', tostring(math.max(1, math.ceil(tonumber(ready_at) - now_ts)))}
+end
+
+local pttl = tonumber(redis.call('PTTL', KEYS[3])) or -2
+if pttl > 0 then
+    return {'DEFER', 'pool_cooldown', tostring(math.max(1, math.ceil(pttl / 1000)))}
+end
+
+local tz_offset = tonumber(ARGV[13])
+local local_secs = math.floor(now_ts) + tz_offset
+local secs_in_day = local_secs % 86400
+local hour = math.floor(secs_in_day / 3600)
+local day_start = tonumber(ARGV[11])
+local day_end = tonumber(ARGV[12])
+local is_day = (hour >= day_start) and (hour < day_end)
+local quota = is_day and tonumber(ARGV[9]) or tonumber(ARGV[10])
+if quota <= 0 then
+    local boundary = is_day and day_end or day_start
+    local wait_secs = (boundary * 3600 - secs_in_day) % 86400
+    wait_secs = math.max(1, wait_secs)
+    return {'DEFER', 'bulk_schedule', tostring(math.min(30, wait_secs))}
+end
+
+local max_window = tonumber(ARGV[8])
+local raw_window = redis.call('GET', KEYS[4])
+local shared_window = max_window
+if raw_window then
+    shared_window = math.min(max_window, tonumber(raw_window))
+end
+local bulk_limit = math.min(shared_window, quota)
+
+local key = KEYS[1]
+local ttl_seconds = tonumber(ARGV[2])
+local lease_id = ARGV[3]
+local weight = tonumber(ARGV[4])
+local total_capacity = tonumber(ARGV[5])
+local reserved_p0 = tonumber(ARGV[6])
+local reserved_p1 = tonumber(ARGV[7])
+
+redis.call('ZREMRANGEBYSCORE', key, '-inf', now_ts)
+local members = redis.call('ZRANGE', key, 0, -1)
+local total_used = 0
+local p1_used = 0
+local p2_used = 0
+
+for _, member in ipairs(members) do
+    local p, w = string.match(member, '^([^|]+)|(%d+)|')
+    local mw = tonumber(w) or 0
+    total_used = total_used + mw
+    if p == 'p1_fasttrack' then
+        p1_used = p1_used + mw
+    elseif p ~= 'p0_online' then
+        p2_used = p2_used + mw
+    end
+end
+
+if total_used + weight > total_capacity then
+    return {'CAPACITY', '0', '0'}
+end
+
+local non_p0_cap = math.max(0, total_capacity - reserved_p0)
+local idle_quota = math.max(0, total_capacity - reserved_p0 - reserved_p1)
+local effective_cap = idle_quota
+if bulk_limit >= 0 and bulk_limit < effective_cap then
+    effective_cap = bulk_limit
+end
+if (p2_used + weight) > effective_cap or (p1_used + p2_used + weight) > non_p0_cap then
+    return {'CAPACITY', '0', '0'}
+end
+
+local expires_at = now_ts + ttl_seconds
+local member = 'p2_bulk|' .. tostring(weight) .. '|' .. lease_id
+redis.call('ZADD', key, expires_at, member)
+local target_ttl = math.max(1, math.ceil(ttl_seconds * 2))
+local cur_ttl = tonumber(redis.call('TTL', key)) or -1
+if cur_ttl < target_ttl then
+    redis.call('EXPIRE', key, target_ttl)
+end
+return {'OK', tostring(expires_at), member}
+"""
+)
+
+LUA_RELEASE_AND_RECORD_WINDOW = """
+local removed = redis.call('ZREM', KEYS[1], ARGV[1])
+local window = tonumber(redis.call('GET', KEYS[2]) or ARGV[2])
+if redis.call('EXISTS', KEYS[3]) == 0 then
+    if ARGV[3] == '1' then
+        window = math.max(tonumber(ARGV[4]), math.floor(window * tonumber(ARGV[5])))
+    else
+        window = math.min(tonumber(ARGV[2]), window + tonumber(ARGV[6]))
+    end
+    redis.call('SET', KEYS[2], window)
+end
+return {removed, window}
+"""
+
+_SHANGHAI_TZ_OFFSET_SECONDS = 8 * 3600
+_POLICY_CACHE_TTL_SECONDS = 5.0
+_ACTIVE_REQUEST_SUCCESS: ContextVar[dict[str, Any] | None] = ContextVar("qos_active_request_success", default=None)
+
+
+async def _eval_lua(
+    redis_client: Any,
+    sha_cache: dict[str, str],
+    script: str,
+    numkeys: int,
+    *keys_and_args: Any,
+) -> Any:
+    """通过 script_load 缓存 SHA 执行 EVALSHA；遇 NOSCRIPT 时回退 EVAL 并重缓存。"""
+    if not (hasattr(redis_client, "evalsha") and hasattr(redis_client, "script_load")):
+        return await redis_client.eval(script, numkeys, *keys_and_args)
+
+    sha = sha_cache.get(script)
+    if sha is None:
+        loaded = await redis_client.script_load(script)
+        sha = loaded.decode("utf-8") if isinstance(loaded, bytes) else str(loaded)
+        sha_cache[script] = sha
+
+    try:
+        return await redis_client.evalsha(sha, numkeys, *keys_and_args)
+    except ResponseError as exc:
+        if "NOSCRIPT" not in str(exc).upper():
+            raise
+        sha_cache.pop(script, None)
+        result = await redis_client.eval(script, numkeys, *keys_and_args)
+        try:
+            reloaded = await redis_client.script_load(script)
+            sha_cache[script] = reloaded.decode("utf-8") if isinstance(reloaded, bytes) else str(reloaded)
+        except (RedisError, OSError):
+            pass
+        return result
+
+
+def _decode_redis_str(raw: Any) -> str:
+    return raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
+
 
 @dataclass(frozen=True, slots=True)
 class LeaseToken:
@@ -232,6 +374,7 @@ class WeightedLeaseSemaphore:
         self._require_redis = require_redis
         self._clock = clock
         self._memory_leases: dict[str, tuple[QoSPriority, int, float]] = {}
+        self._lua_shas: dict[str, str] = {}
 
     @property
     def idle_quota(self) -> int:
@@ -317,7 +460,9 @@ class WeightedLeaseSemaphore:
                 keys.append(cooldown_key)
             try:
                 granted = float(
-                    await self._redis.eval(
+                    await _eval_lua(
+                        self._redis,
+                        self._lua_shas,
                         LUA_ACQUIRE_LEASE,
                         len(keys),
                         *keys,
@@ -374,7 +519,7 @@ class WeightedLeaseSemaphore:
         member = token.member if isinstance(token, LeaseToken) else str(token)
         if self._redis is not None:
             try:
-                removed = await self._redis.eval(LUA_RELEASE_LEASE, 1, self.redis_key, member)
+                removed = await _eval_lua(self._redis, self._lua_shas, LUA_RELEASE_LEASE, 1, self.redis_key, member)
             except (RedisError, OSError):
                 logger.warning("模型租约释放失败，将等待过期: {}", self.redis_key)
                 return False
@@ -388,7 +533,7 @@ class WeightedLeaseSemaphore:
                 raise QoSDeferred("redis_unavailable")
             return 0
         try:
-            return int(await self._redis.eval(LUA_POOL_WAIT, 2, self.redis_key, self._ready_key, self._recovery_seconds))
+            return int(await _eval_lua(self._redis, self._lua_shas, LUA_POOL_WAIT, 2, self.redis_key, self._ready_key, self._recovery_seconds))
         except (RedisError, OSError) as exc:
             raise QoSDeferred("redis_unavailable") from exc
 
@@ -403,7 +548,7 @@ class WeightedLeaseSemaphore:
                 self._memory_leases[token.member] = (token.priority, token.weight, self._clock() + ttl)
                 continue
             try:
-                renewed = await self._redis.eval(LUA_RENEW_LEASE, 1, self.redis_key, token.member, ttl)
+                renewed = await _eval_lua(self._redis, self._lua_shas, LUA_RENEW_LEASE, 1, self.redis_key, token.member, ttl)
             except (RedisError, OSError):
                 logger.warning("模型租约续期暂时失败: {}", self.redis_key)
                 continue
@@ -454,7 +599,7 @@ class WeightedLeaseSemaphore:
         if self._redis is None:
             return self.snapshot()
 
-        members = await self._redis.eval(LUA_LIST_LEASES, 1, self.redis_key)
+        members = await _eval_lua(self._redis, self._lua_shas, LUA_LIST_LEASES, 1, self.redis_key)
 
         total_used = 0
         p0_used = 0
@@ -530,6 +675,7 @@ class WindowedMinRttAimd:
         self._backoff_level: int = 0
         self._cooldown_until: float = 0.0
         self._throttle_lock_until: float = 0.0
+        self._lua_shas: dict[str, str] = {}
 
     def is_in_cooldown(self) -> bool:
         """判断离线批量通道当前是否处于 429/503 冷却退避期。"""
@@ -616,7 +762,9 @@ class WindowedMinRttAimd:
             self.record_throttle(status_code=status_code)
             return True
 
-        cooldown_ms = await self._redis.eval(
+        cooldown_ms = await _eval_lua(
+            self._redis,
+            self._lua_shas,
             LUA_THROTTLE,
             4,
             f"{self.redis_prefix}:throttle_lock",
@@ -638,7 +786,9 @@ class WindowedMinRttAimd:
         self.record_success(rtt_seconds)
         if self._redis is not None:
             inflated = bool(self.base_rtt and self.ewma_rtt and self.ewma_rtt > self.inflation_factor * self.base_rtt)
-            await self._redis.eval(
+            await _eval_lua(
+                self._redis,
+                self._lua_shas,
                 LUA_RECORD_WINDOW,
                 2,
                 self.window_key,
@@ -792,6 +942,100 @@ class QoSGovernor:
         self._day_hours = (8, 20)
         self._short_wait_seconds = 0.25
         self._compartment_pools: dict[str, QoSGovernor] = {}
+        self._lua_shas: dict[str, str] = {}
+        self._policy_cache: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
+        self._policy_cache_ttl_seconds: float = _POLICY_CACHE_TTL_SECONDS
+        self._policy_clock: Callable[[], float] = aimd._clock  # noqa: SLF001
+
+    def get_cached_tenant_policy(self, tenant_id: str, policy_scope: str = "default") -> dict[str, Any] | None:
+        """按 5 秒 TTL 读取租户 QoS 策略缓存，过期返回 None。"""
+        key = (str(tenant_id), str(policy_scope))
+        entry = self._policy_cache.get(key)
+        if entry is None:
+            return None
+        cached_at, payload = entry
+        if (float(self._policy_clock()) - cached_at) >= self._policy_cache_ttl_seconds:
+            self._policy_cache.pop(key, None)
+            return None
+        return dict(payload)
+
+    def set_cached_tenant_policy(
+        self,
+        tenant_id: str,
+        policy: dict[str, Any],
+        *,
+        policy_scope: str = "default",
+    ) -> None:
+        """写入租户 QoS 策略 5 秒 TTL 缓存。"""
+        self._policy_cache[(str(tenant_id), str(policy_scope))] = (float(self._policy_clock()), dict(policy))
+
+    def invalidate_tenant_policy_cache(
+        self,
+        tenant_id: str | None = None,
+        *,
+        policy_scope: str | None = None,
+    ) -> None:
+        """清除指定或全部租户策略缓存。"""
+        if tenant_id is None and policy_scope is None:
+            self._policy_cache.clear()
+            return
+        to_delete = [
+            key for key in self._policy_cache if (tenant_id is None or key[0] == str(tenant_id)) and (policy_scope is None or key[1] == str(policy_scope))
+        ]
+        for key in to_delete:
+            self._policy_cache.pop(key, None)
+
+    async def get_or_load_tenant_policy(
+        self,
+        tenant_id: str,
+        loader: Callable[[], Awaitable[dict[str, Any] | None]],
+        *,
+        policy_scope: str = "default",
+        apply: bool = True,
+    ) -> dict[str, Any] | None:
+        """优先命中 5 秒 TTL 租户策略缓存，未命中时调用 loader 并回填缓存与运行策略。"""
+        cached = self.get_cached_tenant_policy(tenant_id, policy_scope=policy_scope)
+        if cached is not None:
+            if apply:
+                self._apply_runtime_policy_values(
+                    day_bulk_quota=cached.get("day_bulk_quota"),
+                    night_bulk_quota=cached.get("night_bulk_quota"),
+                    pause_bulk=cached.get("pause_bulk"),
+                )
+            return cached
+
+        loaded = await loader()
+        if loaded is None:
+            return None
+        snapshot = dict(loaded)
+        self.set_cached_tenant_policy(tenant_id, snapshot, policy_scope=policy_scope)
+        if apply:
+            self._apply_runtime_policy_values(
+                day_bulk_quota=snapshot.get("day_bulk_quota"),
+                night_bulk_quota=snapshot.get("night_bulk_quota"),
+                pause_bulk=snapshot.get("pause_bulk"),
+            )
+        return snapshot
+
+    def _apply_runtime_policy_values(
+        self,
+        *,
+        day_bulk_quota: int | None = None,
+        night_bulk_quota: int | None = None,
+        pause_bulk: bool | None = None,
+    ) -> None:
+        if day_bulk_quota is not None:
+            self._day_bulk_quota = max(0, int(day_bulk_quota))
+        if night_bulk_quota is not None:
+            self._night_bulk_quota = max(0, int(night_bulk_quota))
+        if pause_bulk is not None:
+            self._pause_bulk = bool(pause_bulk)
+        for pool in self._compartment_pools.values():
+            pool._apply_runtime_policy_values(  # noqa: SLF001
+                day_bulk_quota=day_bulk_quota,
+                night_bulk_quota=night_bulk_quota,
+                pause_bulk=pause_bulk,
+            )
 
     def update_runtime_policy(
         self,
@@ -801,14 +1045,14 @@ class QoSGovernor:
         pause_bulk: bool | None = None,
     ) -> dict[str, Any]:
         """动态更新当前实例的后台批量限流配额与暂停策略。"""
-        if day_bulk_quota is not None:
-            self._day_bulk_quota = max(0, int(day_bulk_quota))
-        if night_bulk_quota is not None:
-            self._night_bulk_quota = max(0, int(night_bulk_quota))
-        if pause_bulk is not None:
-            self._pause_bulk = bool(pause_bulk)
+        self._apply_runtime_policy_values(
+            day_bulk_quota=day_bulk_quota,
+            night_bulk_quota=night_bulk_quota,
+            pause_bulk=pause_bulk,
+        )
+        self.invalidate_tenant_policy_cache()
         for pool in self._compartment_pools.values():
-            pool.update_runtime_policy(day_bulk_quota=day_bulk_quota, night_bulk_quota=night_bulk_quota, pause_bulk=pause_bulk)
+            pool.invalidate_tenant_policy_cache()
         return self.runtime_policy_snapshot()
 
     def runtime_policy_snapshot(self) -> dict[str, Any]:
@@ -929,6 +1173,68 @@ class QoSGovernor:
             return self.semaphore.total_capacity - self.semaphore.reserved_p0
         return min(self.semaphore.idle_quota, max(self._day_bulk_quota, self._night_bulk_quota))
 
+    async def _acquire_bulk_atomic_redis(
+        self,
+        *,
+        weight: int,
+        lease_id: str | None = None,
+        ttl_seconds: float | None = None,
+    ) -> tuple[LeaseToken | None, QoSDeferred | None]:
+        """单次 EVALSHA 原子执行 P2_BULK 恢复/冷却/分时段配额/AIMD 窗口与加权租约获取。"""
+        if weight < 1:
+            raise ValueError("weight 必须大于等于 1")
+        if self._pause_bulk:
+            return None, QoSDeferred("bulk_paused", 15)
+        ttl = self.semaphore.lease_ttl_seconds if ttl_seconds is None else max(0.1, float(ttl_seconds))
+        token_id = lease_id or uuid.uuid4().hex
+        start_hour, end_hour = self._day_hours
+        try:
+            raw_res = await _eval_lua(
+                self._redis,
+                self._lua_shas,
+                LUA_ACQUIRE_BULK_ATOMIC,
+                4,
+                self.semaphore.redis_key,
+                self.semaphore._ready_key,  # noqa: SLF001
+                self.aimd.cooldown_key,
+                self.aimd.window_key,
+                self.semaphore._recovery_seconds,  # noqa: SLF001
+                ttl,
+                token_id,
+                weight,
+                self.semaphore.total_capacity,
+                self.semaphore.reserved_p0,
+                self.semaphore.reserved_p1,
+                self.aimd.max_window,
+                self._day_bulk_quota,
+                self._night_bulk_quota,
+                start_hour,
+                end_hour,
+                _SHANGHAI_TZ_OFFSET_SECONDS,
+            )
+        except (RedisError, OSError) as exc:
+            raise QoSDeferred("redis_unavailable") from exc
+
+        tag = _decode_redis_str(raw_res[0])
+        if tag == "DEFER":
+            reason = _decode_redis_str(raw_res[1])
+            retry_after = max(1, int(float(_decode_redis_str(raw_res[2]))))
+            return None, QoSDeferred(reason, retry_after)
+        if tag == "OK":
+            expires_at = float(_decode_redis_str(raw_res[1]))
+            member = _decode_redis_str(raw_res[2])
+            return (
+                LeaseToken(
+                    lease_id=token_id,
+                    priority=QoSPriority.P2_BULK,
+                    weight=weight,
+                    member=member,
+                    expires_at=expires_at,
+                ),
+                None,
+            )
+        return None, None
+
     async def acquire(
         self,
         compartment: CircuitCompartment | str,
@@ -942,6 +1248,19 @@ class QoSGovernor:
             return None
 
         tier = priority if isinstance(priority, QoSPriority) else QoSPriority(str(priority).strip().lower())
+        if tier == QoSPriority.P2_BULK and self._redis is not None:
+            token, deferred = await self._acquire_bulk_atomic_redis(
+                weight=weight,
+                lease_id=lease_id,
+                ttl_seconds=ttl_seconds,
+            )
+            if deferred is not None or token is None:
+                return None
+            if not self.circuit_breaker.allow_request(compartment):
+                await self.release(token)
+                return None
+            return token
+
         bulk_limit: int | None = None
         cooldown_key: str | None = None
         if tier == QoSPriority.P2_BULK:
@@ -974,31 +1293,85 @@ class QoSGovernor:
             raise QoSWeightError(f"pool={self.redis_prefix}, priority={tier}, weight={weight}, maximum={maximum}")
         deadline = time.monotonic() + self._short_wait_seconds
         while True:
-            if tier == QoSPriority.P2_BULK:
-                deferred = await self.bulk_deferral()
-                if deferred is not None:
-                    raise deferred
             if self.circuit_breaker.get_state(compartment) == CircuitState.OPEN:
                 raise QoSDeferred("pool_circuit_open", math.ceil(self.circuit_breaker.recovery_timeout_seconds))
-            token = await self.acquire(compartment, tier, weight)
-            if token is not None:
-                return token
+            if tier == QoSPriority.P2_BULK and self._redis is not None:
+                token, deferred = await self._acquire_bulk_atomic_redis(weight=weight)
+                if deferred is not None:
+                    raise deferred
+                if token is not None:
+                    if not self.circuit_breaker.allow_request(compartment):
+                        await self.release(token)
+                    else:
+                        return token
+            else:
+                if tier == QoSPriority.P2_BULK:
+                    deferred = await self.bulk_deferral()
+                    if deferred is not None:
+                        raise deferred
+                token = await self.acquire(compartment, tier, weight)
+                if token is not None:
+                    return token
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise QoSDeferred("pool_capacity")
             await asyncio.sleep(min(0.05, remaining))
 
+    async def _release_and_record_window_redis(self, member: str) -> bool:
+        """单次 EVALSHA 原子释放租约并按当前 AIMD 膨胀态更新共享窗口。"""
+        inflated = bool(self.aimd.base_rtt and self.aimd.ewma_rtt and self.aimd.ewma_rtt > self.aimd.inflation_factor * self.aimd.base_rtt)
+        try:
+            raw_res = await _eval_lua(
+                self._redis,
+                self._lua_shas,
+                LUA_RELEASE_AND_RECORD_WINDOW,
+                3,
+                self.semaphore.redis_key,
+                self.aimd.window_key,
+                self.aimd.cooldown_key,
+                member,
+                self.aimd.max_window,
+                int(inflated),
+                self.aimd.min_window,
+                self.aimd.multiplicative_decrease,
+                self.aimd.additive_increase,
+            )
+            return int(raw_res[0]) > 0
+        except (RedisError, OSError):
+            logger.warning("模型租约释放与 AIMD 更新失败: {}", self.redis_prefix)
+            return False
+
+    async def release_and_record_success(
+        self,
+        token: LeaseToken | str,
+        compartment: CircuitCompartment | str,
+        rtt_seconds: float,
+    ) -> bool:
+        """单次 EVALSHA 原子释放租约并记录成功 RTT 窗口（Redis 关闭时等价走内存路径）。"""
+        self.circuit_breaker.record_success(compartment)
+        self.aimd.record_success(rtt_seconds)
+        member = token.member if isinstance(token, LeaseToken) else str(token)
+        if self._redis is None:
+            return await self.semaphore.release(member)
+        return await self._release_and_record_window_redis(member)
+
     @asynccontextmanager
     async def active_request(self, token: LeaseToken) -> AsyncIterator[None]:
-        """Keep the lease renewed until the request exits."""
+        """Keep the lease renewed until the request exits; coalesces release + record_success into 1 EVALSHA."""
         heartbeat = asyncio.create_task(self.semaphore.renew_while_active(token))
+        ctx_state: dict[str, Any] = {"governor": self, "recorded": False}
+        ctx_token = _ACTIVE_REQUEST_SUCCESS.set(ctx_state)
         try:
             yield
         finally:
+            _ACTIVE_REQUEST_SUCCESS.reset(ctx_token)
             heartbeat.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await heartbeat
-            await self.release(token)
+            if ctx_state["recorded"] and self._redis is not None:
+                await self._release_and_record_window_redis(token.member)
+            else:
+                await self.release(token)
 
     async def release(self, token: LeaseToken | str) -> bool:
         """释放由本治理器签发的算力租约。"""
@@ -1013,6 +1386,11 @@ class QoSGovernor:
     async def record_success_async(self, compartment: CircuitCompartment | str, rtt_seconds: float) -> None:
         """Record successful model execution and update pool capacity."""
         self.circuit_breaker.record_success(compartment)
+        ctx_state = _ACTIVE_REQUEST_SUCCESS.get()
+        if self._redis is not None and ctx_state is not None and ctx_state.get("governor") is self:
+            self.aimd.record_success(rtt_seconds)
+            ctx_state["recorded"] = True
+            return
         try:
             await self.aimd.record_success_async(rtt_seconds)
         except (RedisError, OSError):

@@ -12,10 +12,13 @@ import hashlib
 import inspect
 import json
 import os
+import threading
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 
+import httpx
 from loguru import logger
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -66,6 +69,7 @@ from app.services.documents.mutations import sync_document_relations_in_tx
 from app.services.ingestion.transitions import (
     claim_run,
     fail_run_permanently,
+    publish_ingest_run_terminal_notification,
     record_worker_crash_attempt,
     renew_lease_and_progress,
     report_transient_failure,
@@ -84,10 +88,159 @@ from app.services.vocabulary.tags import upsert_canonical_tags
 MAX_WINDOW_PAGES_HARD_LIMIT = 32
 DEFAULT_LEASE_TTL_SECONDS = 60
 DEFAULT_HEARTBEAT_INTERVAL_SECONDS = 20.0
+DEFAULT_CANCEL_CHECK_CACHE_TTL_SECONDS = 1.5
 CHECKPOINT_SCHEMA_VERSION = "window_checkpoint/v1"
 
 SessionFactory = Callable[[], Any]
 BeforeStageHook = Callable[[str, dict[str, Any]], Awaitable[None] | None]
+
+
+def _pool_config_signature(cfg: BaseConfig, redis_client: Any | None) -> tuple[Any, ...]:
+    """构建进程级客户端池的配置指纹，确保配置或 Redis 池变化时重建客户端。"""
+    return (
+        os.getpid(),
+        getattr(cfg, "RUSTFS_ENDPOINT", ""),
+        getattr(cfg, "RUSTFS_ACCESS_KEY", ""),
+        getattr(cfg, "MODEL_GATEWAY_BASE_URL", ""),
+        getattr(cfg, "QDRANT_URL", ""),
+        bool(getattr(cfg, "QDRANT_ENABLED", False)),
+        bool(getattr(cfg, "REDIS_ENABLED", False)),
+        id(redis_client) if redis_client is not None else 0,
+    )
+
+
+class WorkerClientPool:
+    """进程级池化客户端容器：按 PID 复用对象存储、模型网关、视觉注册表、向量库、QoS 与 Webhook HTTP 客户端。"""
+
+    def __init__(self, cfg: BaseConfig, *, redis_client: Any | None = None) -> None:
+        """初始化进程级池化客户端容器。"""
+        self._cfg = cfg
+        self._redis_client = redis_client
+        self._signature = _pool_config_signature(cfg, redis_client)
+        self._storage: RustFSClient | None = None
+        self._qos_governor: QoSGovernor | None = None
+        self._model_gateway: ModelGatewayClient | None = None
+        self._vision_registry: VisionProviderRegistry | None = None
+        self._vector_store: QdrantHybridVectorStore | None = None
+        self._webhook_http_client: httpx.AsyncClient | None = None
+
+    @property
+    def signature(self) -> tuple[Any, ...]:
+        """返回当前客户端池的配置指纹。"""
+        return self._signature
+
+    def get_storage_client(self) -> RustFSClient:
+        """懒创建并复用对象存储客户端。"""
+        if self._storage is None:
+            self._storage = RustFSClient.from_settings(self._cfg)
+        return self._storage
+
+    def get_qos_governor(self) -> QoSGovernor:
+        """懒创建并复用 QoS 治理器。"""
+        if self._qos_governor is None:
+            self._qos_governor = QoSGovernor.from_settings(self._cfg, redis_client=self._redis_client)
+        return self._qos_governor
+
+    def get_model_gateway(self) -> ModelGatewayClient | None:
+        """懒创建并复用模型网关客户端。"""
+        if not getattr(self._cfg, "MODEL_GATEWAY_BASE_URL", ""):
+            return None
+        if self._model_gateway is None:
+            self._model_gateway = ModelGatewayClient.from_settings(self._cfg, qos_governor=self.get_qos_governor())
+        return self._model_gateway
+
+    def get_vision_registry(self) -> VisionProviderRegistry:
+        """懒创建并复用视觉提供方注册表。"""
+        if self._vision_registry is None:
+            self._vision_registry = VisionProviderRegistry.from_settings(
+                self._cfg,
+                gateway=self.get_model_gateway(),
+                storage=self.get_storage_client(),
+                qos_governor=self.get_qos_governor(),
+            )
+        return self._vision_registry
+
+    def get_vector_store(self) -> QdrantHybridVectorStore | None:
+        """懒创建并复用混合向量存储客户端。"""
+        if not (getattr(self._cfg, "QDRANT_ENABLED", False) or str(getattr(self._cfg, "QDRANT_URL", "")).strip()):
+            return None
+        if self._vector_store is None:
+            self._vector_store = QdrantHybridVectorStore.from_settings(self._cfg)
+        return self._vector_store
+
+    def get_webhook_http_client(self) -> httpx.AsyncClient:
+        """懒创建并复用持久化 Webhook HTTP 客户端。"""
+        if self._webhook_http_client is None or self._webhook_http_client.is_closed:
+            self._webhook_http_client = httpx.AsyncClient(
+                follow_redirects=False,
+                trust_env=False,
+                limits=httpx.Limits(max_connections=64, max_keepalive_connections=16),
+            )
+        return self._webhook_http_client
+
+    async def aclose(self) -> None:
+        """按安全顺序关闭本进程已创建的全部池化客户端。"""
+        webhook_client = self._webhook_http_client
+        vision_registry = self._vision_registry
+        model_gateway = self._model_gateway
+        vector_store = self._vector_store
+        storage = self._storage
+        self._webhook_http_client = None
+        self._vision_registry = None
+        self._model_gateway = None
+        self._vector_store = None
+        self._storage = None
+        self._qos_governor = None
+
+        if webhook_client is not None and not webhook_client.is_closed:
+            with contextlib.suppress(Exception):
+                await webhook_client.aclose()
+        if vision_registry is not None:
+            with contextlib.suppress(Exception):
+                await vision_registry.aclose()
+        if model_gateway is not None:
+            with contextlib.suppress(Exception):
+                await model_gateway.close()
+        if vector_store is not None:
+            with contextlib.suppress(Exception):
+                await vector_store.close()
+        if storage is not None:
+            with contextlib.suppress(Exception):
+                await storage.close()
+
+
+_WORKER_POOL_LOCK = threading.Lock()
+_WORKER_CLIENT_POOL: WorkerClientPool | None = None
+
+
+def get_worker_client_pool(cfg: BaseConfig | None = None, *, redis_client: Any | None = None) -> WorkerClientPool:
+    """获取当前进程（PID）的池化客户端实例，配置或 PID 变化时懒重建。"""
+    global _WORKER_CLIENT_POOL
+    resolved_cfg = cfg or get_config()
+    expected_sig = _pool_config_signature(resolved_cfg, redis_client)
+    with _WORKER_POOL_LOCK:
+        if _WORKER_CLIENT_POOL is None or _WORKER_CLIENT_POOL.signature != expected_sig:
+            _WORKER_CLIENT_POOL = WorkerClientPool(resolved_cfg, redis_client=redis_client)
+        return _WORKER_CLIENT_POOL
+
+
+def reset_worker_client_pool_after_fork() -> None:
+    """Worker 子进程 fork 后丢弃父进程客户端引用，避免误关父进程底层套接字。"""
+    global _WORKER_CLIENT_POOL
+    with _WORKER_POOL_LOCK:
+        _WORKER_CLIENT_POOL = None
+
+
+async def close_worker_client_pool() -> None:
+    """关闭并清空当前 Worker/派发进程的池化客户端。"""
+    global _WORKER_CLIENT_POOL
+    with _WORKER_POOL_LOCK:
+        pool = _WORKER_CLIENT_POOL
+        _WORKER_CLIENT_POOL = None
+    if pool is not None:
+        await pool.aclose()
+
+
 PostPublishLexiconHook = Callable[[str, str, str, str], Awaitable[None] | None]
 
 _FORMAT_PIPELINE_MAP: dict[DocumentFormat, dict[str, Any]] = {
@@ -180,6 +333,25 @@ def _canonical_json_sha256(payload: dict[str, Any]) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+def _serialize_checkpoint_envelope(binding_dict: dict[str, Any], window_index: int, state_payload: dict[str, Any]) -> bytes:
+    """单遍序列化窗口检查点载荷并同步计算规范化 SHA-256，避免对大状态字典二次 JSON 编码。"""
+    state_json = json.dumps(state_payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    payload_sha256 = hashlib.sha256(state_json.encode("utf-8")).hexdigest()
+    header_json = json.dumps(
+        {
+            "checkpoint_schema_version": CHECKPOINT_SCHEMA_VERSION,
+            "binding": binding_dict,
+            "window_index": int(window_index),
+            "payload_sha256": payload_sha256,
+        },
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    # header_json ends with '}'; splice pre-serialized state_json in a single pass.
+    envelope_json = f'{header_json[:-1]},"state":{state_json}}}'
+    return envelope_json.encode("utf-8")
+
+
 @dataclass
 class BuildCheckpointStore:
     """按 build_uid 隔离、带指纹绑定、完整性校验与滑动窗口剪枝的窗口检查点读写器。"""
@@ -198,14 +370,12 @@ class BuildCheckpointStore:
         if self.is_fenced():
             raise WorkerFencedError("save_window_checkpoint_fenced")
         cp_key = build_isolated_checkpoint_key(self.binding.build_uid, window_idx)
-        envelope = {
-            "checkpoint_schema_version": CHECKPOINT_SCHEMA_VERSION,
-            "binding": self.binding.to_dict(),
-            "window_index": int(window_idx),
-            "payload_sha256": _canonical_json_sha256(state_payload),
-            "state": state_payload,
-        }
-        cp_bytes = json.dumps(envelope, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        cp_bytes = await asyncio.to_thread(
+            _serialize_checkpoint_envelope,
+            self.binding.to_dict(),
+            int(window_idx),
+            state_payload,
+        )
         await self.storage.put_object(
             self.storage.bucket_docpack,
             cp_key,
@@ -218,7 +388,7 @@ class BuildCheckpointStore:
         if prune_idx >= 0:
             obsolete_key = build_isolated_checkpoint_key(self.binding.build_uid, prune_idx)
             with contextlib.suppress(Exception):
-                await self.storage.delete_object(self.storage.bucket_docpack, obsolete_key)
+                await self.storage.delete_objects(self.storage.bucket_docpack, [obsolete_key])
             self.saved_keys.discard(obsolete_key)
         return cp_key
 
@@ -247,30 +417,30 @@ class BuildCheckpointStore:
         return indices
 
     async def load_latest_valid_checkpoint(self) -> dict[str, Any] | None:
-        """按现存窗口顺序校验检查点绑定与摘要完整性；遇损坏或失配立即截断并从最早受影响窗口重算。"""
+        """按最新窗口倒序校验检查点绑定与摘要完整性，命中最新有效快照即返回，遇损坏向前回退。"""
         self.reused_window_indices.clear()
         self.corrupted_window_indices.clear()
         self.recomputed_from_window = None
 
-        last_valid_state: dict[str, Any] | None = None
         expected_binding = self.binding.to_dict()
         window_indices = await self._discover_window_indices()
+        if not window_indices:
+            return None
 
-        for window_idx in window_indices:
+        corrupted: list[int] = []
+        for window_idx in reversed(window_indices):
             cp_key = build_isolated_checkpoint_key(self.binding.build_uid, window_idx)
             try:
                 raw_bytes = await self.storage.get_object(self.storage.bucket_docpack, cp_key)
-                envelope = json.loads(raw_bytes.decode("utf-8"))
+                envelope = await asyncio.to_thread(json.loads, raw_bytes.decode("utf-8"))
             except Exception as exc:  # noqa: BLE001
-                logger.warning(f"窗口检查点解析损坏，将从窗口 {window_idx} 重算: key={cp_key}, err={exc}")
-                self.corrupted_window_indices.append(window_idx)
-                self.recomputed_from_window = window_idx
-                break
+                logger.warning(f"窗口检查点解析损坏，将回退检查更早窗口 {window_idx}: key={cp_key}, err={exc}")
+                corrupted.append(window_idx)
+                continue
 
             if not isinstance(envelope, dict):
-                self.corrupted_window_indices.append(window_idx)
-                self.recomputed_from_window = window_idx
-                break
+                corrupted.append(window_idx)
+                continue
 
             schema_ver = envelope.get("checkpoint_schema_version")
             binding = envelope.get("binding")
@@ -281,26 +451,32 @@ class BuildCheckpointStore:
                 or binding != expected_binding
                 or not isinstance(state, dict)
                 or not isinstance(recorded_sha, str)
-                or _canonical_json_sha256(state) != recorded_sha
+                or (await asyncio.to_thread(_canonical_json_sha256, state)) != recorded_sha
             ):
                 logger.warning(
-                    f"窗口检查点指纹或摘要校验失败，将从窗口 {window_idx} 重算: key={cp_key}, schema={schema_ver}, binding_match={binding == expected_binding}",
+                    f"窗口检查点指纹或摘要校验失败，将回退检查更早窗口 {window_idx}: "
+                    f"key={cp_key}, schema={schema_ver}, binding_match={binding == expected_binding}",
                 )
-                self.corrupted_window_indices.append(window_idx)
-                self.recomputed_from_window = window_idx
-                break
+                corrupted.append(window_idx)
+                continue
 
-            self.reused_window_indices.append(window_idx)
-            last_valid_state = state
+            self.reused_window_indices = [idx for idx in window_indices if idx <= window_idx]
+            if corrupted:
+                self.corrupted_window_indices = sorted(corrupted)
+                self.recomputed_from_window = min(corrupted)
+            return state
 
-        return last_valid_state
+        if corrupted:
+            self.corrupted_window_indices = sorted(corrupted)
+            self.recomputed_from_window = min(corrupted)
+        return None
 
     async def cleanup_all(self) -> None:
-        """构建成功发布后主动清理本次构建遗留的临时窗口检查点对象。"""
-        for cp_key in list(self.saved_keys):
+        """构建成功发布后批量清理本次构建遗留的临时窗口检查点对象。"""
+        if self.saved_keys:
             with contextlib.suppress(Exception):
-                await self.storage.delete_object(self.storage.bucket_docpack, cp_key)
-        self.saved_keys.clear()
+                await self.storage.delete_objects(self.storage.bucket_docpack, sorted(self.saved_keys))
+            self.saved_keys.clear()
 
     def metrics(self) -> dict[str, Any]:
         """返回本次执行的检查点复用与重算诊断指标。"""
@@ -495,6 +671,72 @@ async def _invoke_hook(hook: BeforeStageHook | None, stage: str, info: dict[str,
         await res
 
 
+class _CachedCancelChecker:
+    """带 1.5s TTL 缓存的取消与围栏检查器，避免窗口热循环高频重复查库。"""
+
+    def __init__(
+        self,
+        *,
+        session_factory: SessionFactory,
+        tenant_id: str,
+        kb_id: str,
+        run_uid: str,
+        expected_epoch: int,
+        worker_owner: str,
+        fenced_event: asyncio.Event,
+        is_cancelled_callback: Callable[[], Awaitable[bool] | bool] | None = None,
+        ttl_seconds: float = DEFAULT_CANCEL_CHECK_CACHE_TTL_SECONDS,
+        monotonic_fn: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._session_factory = session_factory
+        self._tenant_id = tenant_id
+        self._kb_id = kb_id
+        self._run_uid = run_uid
+        self._expected_epoch = expected_epoch
+        self._worker_owner = worker_owner
+        self._fenced_event = fenced_event
+        self._is_cancelled_callback = is_cancelled_callback
+        self._ttl_seconds = max(0.0, float(ttl_seconds))
+        self._monotonic = monotonic_fn
+        self._last_checked_at: float | None = None
+        self._last_cancelled = False
+
+    async def is_cancelled_or_fenced(self) -> bool:
+        if self._fenced_event.is_set() or self._last_cancelled:
+            return True
+        if self._is_cancelled_callback is not None:
+            cb_val = self._is_cancelled_callback()
+            if bool(await cb_val) if inspect.isawaitable(cb_val) else bool(cb_val):
+                return True
+        now = self._monotonic()
+        if self._last_checked_at is not None and (now - self._last_checked_at) < self._ttl_seconds:
+            return False
+        async with self._session_factory() as check_db:
+            row = (
+                await check_db.execute(
+                    select(KbIngestRun.run_status, KbIngestRun.run_epoch, KbIngestRun.worker_owner).where(
+                        KbIngestRun.tenant_id == self._tenant_id,
+                        KbIngestRun.kb_id == self._kb_id,
+                        KbIngestRun.run_uid == self._run_uid,
+                    ),
+                )
+            ).one_or_none()
+        self._last_checked_at = self._monotonic()
+        if row is None:
+            self._fenced_event.set()
+            self._last_cancelled = True
+            return True
+        status_val, db_epoch, db_owner = row
+        if status_val in {IngestRunStatus.CANCELLED.value, IngestRunStatus.SUPERSEDED.value}:
+            self._last_cancelled = True
+            return True
+        if int(db_epoch or 0) != self._expected_epoch or db_owner != self._worker_owner:
+            self._fenced_event.set()
+            self._last_cancelled = True
+            return True
+        return False
+
+
 async def run_ingest_worker_job(
     session_factory: SessionFactory,
     *,
@@ -637,34 +879,21 @@ async def run_ingest_worker_job(
             except Exception as exc:  # noqa: BLE001
                 logger.warning(f"后台心跳续租暂时异常: run_uid={run_uid}, epoch={epoch}, err={exc}")
 
+    cancel_checker = _CachedCancelChecker(
+        session_factory=session_factory,
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        run_uid=run_uid,
+        expected_epoch=epoch,
+        worker_owner=resolved_worker_id,
+        fenced_event=fenced_event,
+        is_cancelled_callback=is_cancelled_callback,
+        ttl_seconds=DEFAULT_CANCEL_CHECK_CACHE_TTL_SECONDS,
+    )
+
     async def _is_cancelled_or_fenced() -> bool:
-        """检测外部取消回调、后台心跳围栏信号或数据库 CANCELLED/SUPERSEDED 状态。"""
-        if fenced_event.is_set():
-            return True
-        if is_cancelled_callback is not None:
-            cb_val = is_cancelled_callback()
-            if bool(await cb_val) if inspect.isawaitable(cb_val) else bool(cb_val):
-                return True
-        async with session_factory() as check_db:
-            row = (
-                await check_db.execute(
-                    select(KbIngestRun.run_status, KbIngestRun.run_epoch, KbIngestRun.worker_owner).where(
-                        KbIngestRun.tenant_id == tenant_id,
-                        KbIngestRun.kb_id == kb_id,
-                        KbIngestRun.run_uid == run_uid,
-                    ),
-                )
-            ).one_or_none()
-        if row is None:
-            fenced_event.set()
-            return True
-        status_val, db_epoch, db_owner = row
-        if status_val in {IngestRunStatus.CANCELLED.value, IngestRunStatus.SUPERSEDED.value}:
-            return True
-        if int(db_epoch or 0) != epoch or db_owner != resolved_worker_id:
-            fenced_event.set()
-            return True
-        return False
+        """检测外部取消回调、后台心跳围栏信号或带 1.5s 缓存的数据库 CANCELLED/SUPERSEDED 状态。"""
+        return await cancel_checker.is_cancelled_or_fenced()
 
     async def _compensate_uncommitted_objects() -> None:
         """在未落盘构建中止或失栏时补偿删除本次写入的隔离 RustFS 对象。"""
@@ -672,10 +901,10 @@ async def run_ingest_worker_job(
             return
         if written_docpack_key:
             with contextlib.suppress(Exception):
-                await storage.delete_object(storage.bucket_docpack, written_docpack_key)
-        for pkey in written_parquet_keys:
+                await storage.delete_objects(storage.bucket_docpack, [written_docpack_key])
+        if written_parquet_keys:
             with contextlib.suppress(Exception):
-                await storage.delete_object(storage.bucket_parquet, pkey)
+                await storage.delete_objects(storage.bucket_parquet, list(written_parquet_keys))
 
     heartbeat_task = asyncio.create_task(_heartbeat_loop())
 
@@ -1291,6 +1520,8 @@ async def run_ingest_worker_job(
         if not publish_res.applied and publish_res.conflict_kind != TransitionConflictKind.REPLAY_IDEMPOTENT:
             raise WorkerFencedError(f"publish_build_rejected:{publish_res.reason}")
 
+        await publish_ingest_run_terminal_notification(run_uid, IngestRunStatus.SUCCEEDED.value)
+
         # ACTIVE 发布落库后非阻塞派发 P2 通用结构候选词库抽取（任何延迟或异常严禁阻塞或回滚已发布的 ACTIVE 构建）
         if post_publish_lexicon_hook is not None:
             try:
@@ -1455,6 +1686,7 @@ async def run_ingest_worker_job(
 
 __all__ = [
     "CHECKPOINT_SCHEMA_VERSION",
+    "DEFAULT_CANCEL_CHECK_CACHE_TTL_SECONDS",
     "DEFAULT_HEARTBEAT_INTERVAL_SECONDS",
     "DEFAULT_LEASE_TTL_SECONDS",
     "MAX_WINDOW_PAGES_HARD_LIMIT",
@@ -1463,8 +1695,12 @@ __all__ = [
     "PermanentIngestError",
     "PostPublishLexiconHook",
     "TransientIngestError",
+    "WorkerClientPool",
     "WorkerFencedError",
     "build_isolated_checkpoint_key",
+    "close_worker_client_pool",
+    "get_worker_client_pool",
     "record_unhandled_worker_crash",
+    "reset_worker_client_pool_after_fork",
     "run_ingest_worker_job",
 ]

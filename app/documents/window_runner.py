@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import re
 from collections.abc import Awaitable, Callable, Sequence
@@ -2167,18 +2168,32 @@ class WindowedPassRunner:
 
             resolved_by_page: dict[int, VisionResolvedPage] = dict(vision_resolved_pages) if vision_resolved_pages else {}
             if vision_resolver is not None and coalesced_ranges:
+                pending_vision_pages: list[tuple[int, DocumentPage]] = []
                 for range_start, range_end in coalesced_ranges:
                     for page_no in range(range_start, range_end + 1):
                         if page_no in resolved_by_page or (vision_texts and vision_texts.get(page_no, "").strip()):
                             continue
                         page_obj = pages_by_no.get(page_no)
-                        if page_obj is None:
-                            continue
-                        page_bytes, page_mime = _build_vision_page_payload(page_obj, raw_dom, source)
-                        resolved = await vision_resolver(page_no, page_bytes, page_mime)
-                        if resolved is not None:
-                            resolved_by_page[page_no] = resolved
-                        page_obj.image_bytes = None
+                        if page_obj is not None:
+                            pending_vision_pages.append((page_no, page_obj))
+
+                if pending_vision_pages:
+                    resolver_sem = asyncio.Semaphore(8)
+
+                    async def _resolve_window_page(
+                        target_page_no: int,
+                        target_page_obj: DocumentPage,
+                        *,
+                        sem: asyncio.Semaphore = resolver_sem,
+                    ) -> tuple[int, VisionResolvedPage | None]:
+                        async with sem:
+                            page_bytes, page_mime = _build_vision_page_payload(target_page_obj, raw_dom, source)
+                            resolved = await vision_resolver(target_page_no, page_bytes, page_mime)
+                            target_page_obj.image_bytes = None
+                            return target_page_no, resolved
+
+                    resolved_items = await asyncio.gather(*(_resolve_window_page(pno, pobj) for pno, pobj in pending_vision_pages))
+                    resolved_by_page.update({page_no: resolved for page_no, resolved in resolved_items if resolved is not None})
 
             for page in window_pages:
                 accumulator.process_page(

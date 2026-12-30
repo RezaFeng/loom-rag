@@ -18,19 +18,21 @@ import ipaddress
 import json
 import re
 import socket
+from collections.abc import Sequence
 from datetime import timedelta
 from typing import Any
 from urllib.parse import urlparse, urlunparse
 
 import httpx
 from loguru import logger
-from sqlalchemy import or_, select
+from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import BaseConfig, get_config
 from app.core.custom_exception import CustomException
 from app.core.enums import Environment, OutboxEventType, OutboxTargetStatus, QoSPriority
 from app.core.transitions import Clock, default_clock, normalize_clock_time
+from app.db import session as db_session
 from app.integrations.model_gateway import ModelGatewayClient
 from app.integrations.qdrant import QdrantHybridVectorStore
 from app.integrations.storage import RustFSClient
@@ -451,35 +453,52 @@ async def ack_outbox_target(
         raise ValueError(f"completed_bit={completed_bit} 未命中事件目标位掩码 target_mask={target_mask}")
 
     updated_mask = int(event.done_mask) | (completed_bit & target_mask)
+    now = normalize_clock_time(clock())
+    now_ts = int(now.timestamp())
     if is_outbox_target_completed(updated_mask, target_mask):
         updated_payload = dict(event.payload_json or {})
         updated_payload.pop("retryable_chunk_ids", None)
         if updated_payload.get("status") in {OUTBOX_STATUS_RETRYING, OUTBOX_STATUS_FAILED}:
             updated_payload["status"] = OUTBOX_STATUS_COMPLETED
-        event.payload_json = updated_payload
-
-        if str(event.target_status) in {OutboxTargetStatus.PENDING.value, OutboxTargetStatus.RETRY_WAIT.value}:
-            await advance_outbox_target_delivery(
-                db,
-                event_id=event_id,
-                target_status=OutboxTargetStatus.IN_FLIGHT,
-                done_mask=updated_mask,
-                trace_id=trace_id,
-                clock=clock,
-                auto_commit=False,
-            )
-
-        await advance_outbox_target_delivery(
-            db,
-            event_id=event_id,
-            target_status=OutboxTargetStatus.DELIVERED,
-            done_mask=updated_mask,
-            trace_id=trace_id,
-            clock=clock,
-            auto_commit=True,
+        allowed_statuses = (
+            OutboxTargetStatus.PENDING.value,
+            OutboxTargetStatus.RETRY_WAIT.value,
+            OutboxTargetStatus.IN_FLIGHT.value,
+            OutboxTargetStatus.DELIVERED.value,
         )
+        await db.execute(
+            update(KbOutboxEvent)
+            .where(
+                KbOutboxEvent.id == event_id,
+                KbOutboxEvent.event_type != OutboxEventType.DISPATCH_INGEST.value,
+                KbOutboxEvent.target_status.in_(allowed_statuses),
+            )
+            .values(
+                target_status=OutboxTargetStatus.DELIVERED.value,
+                done_mask=updated_mask,
+                payload_json=updated_payload,
+                locked_until=None,
+                next_retry_at=None,
+                update_time=now,
+                update_timestamp=now_ts,
+            )
+            .execution_options(synchronize_session="fetch"),
+        )
+        await db.commit()
     else:
-        event.done_mask = updated_mask
+        await db.execute(
+            update(KbOutboxEvent)
+            .where(
+                KbOutboxEvent.id == event_id,
+                KbOutboxEvent.event_type != OutboxEventType.DISPATCH_INGEST.value,
+            )
+            .values(
+                done_mask=updated_mask,
+                update_time=now,
+                update_timestamp=now_ts,
+            )
+            .execution_options(synchronize_session="fetch"),
+        )
         await db.commit()
     return updated_mask
 
@@ -1219,6 +1238,45 @@ async def dispatch_single_outbox_event(
             await active_model_gateway.close()
 
 
+async def dispatch_outbox_events_by_ids_async(
+    event_ids: Sequence[int],
+    *,
+    vector_store: HybridVectorStore | None = None,
+    settings: BaseConfig | None = None,
+    context_label: str = "outbox_async",
+) -> None:
+    """在独立异步短会话中后台投递指定 Outbox 事件，避免阻塞 HTTP 请求路径。"""
+    clean_ids = [int(eid) for eid in event_ids if int(eid) > 0]
+    if not clean_ids:
+        return
+    cfg = settings or get_config()
+    try:
+        async with db_session.AsyncSessionLocal() as bg_db:
+            events = list(
+                (
+                    await bg_db.execute(
+                        select(KbOutboxEvent).where(KbOutboxEvent.id.in_(clean_ids)),
+                    )
+                )
+                .scalars()
+                .all(),
+            )
+            for outbox_event in events:
+                try:
+                    await dispatch_single_outbox_event(
+                        bg_db,
+                        outbox_event,
+                        vector_store=vector_store,
+                        settings=cfg,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        f"{context_label} Outbox 后台投递失败，将由重试调度保障一致: event_id={outbox_event.id}, err={exc}",
+                    )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"{context_label} Outbox 后台会话执行失败: event_ids={clean_ids}, err={exc}")
+
+
 __all__ = [
     "DEFAULT_WEBHOOK_TIMEOUT_SECONDS",
     "MAX_OUTBOX_RETRIES",
@@ -1231,6 +1289,7 @@ __all__ = [
     "ack_outbox_target",
     "claim_pending_outbox_batch",
     "compute_webhook_signature",
+    "dispatch_outbox_events_by_ids_async",
     "dispatch_single_outbox_event",
     "enqueue_outbox_event",
     "fail_outbox_attempt",

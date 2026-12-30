@@ -4,6 +4,7 @@
 # @File    : ingest_tasks.py
 """薄 Celery 任务入口：严格 ID-only 协议反序列化与领域用例委派（严禁直接写 ORM 或操作事务）。"""
 
+import asyncio
 import json
 import os
 from collections.abc import Mapping
@@ -28,7 +29,6 @@ from app.core.telemetry import (
 from app.db import redis_client as db_redis
 from app.db import session as db_session
 from app.integrations.model_gateway import ModelGatewayClient
-from app.integrations.qdrant import QdrantHybridVectorStore
 from app.integrations.qos import QoSGovernor
 from app.integrations.storage import RustFSClient
 from app.integrations.vector_store import HybridVectorStore
@@ -39,7 +39,12 @@ from app.services.ingestion.dispatcher import (
     dispatch_pending_ingest_outbox,
     reconcile_ingest_runs,
 )
-from app.services.ingestion.worker_runner import PostPublishLexiconHook, run_ingest_worker_job
+from app.services.ingestion.worker_runner import (
+    PostPublishLexiconHook,
+    WorkerClientPool,
+    get_worker_client_pool,
+    run_ingest_worker_job,
+)
 from app.services.operations.service import apply_persisted_qos_policy_readonly
 from app.services.publication.delivery import (
     claim_pending_outbox_batch,
@@ -75,15 +80,20 @@ def _extract_task_trace_headers(task: CeleryTask) -> tuple[str, str]:
     return trace_id, request_id
 
 
+def _resolve_worker_pool(cfg: BaseConfig) -> WorkerClientPool:
+    """解析当前 Worker 进程的池化客户端容器。"""
+    redis_pool = db_redis.redis_pool if getattr(cfg, "REDIS_ENABLED", False) else None
+    return get_worker_client_pool(cfg, redis_client=redis_pool)
+
+
 def _resolve_worker_qos_governor(
     cfg: BaseConfig,
     qos_governor: QoSGovernor | None = None,
 ) -> QoSGovernor:
-    """解析当前 Worker 使用的 QoS 治理器实例（优先使用显式注入实例）。"""
+    """解析当前 Worker 使用的 QoS 治理器实例（优先使用显式注入实例，否则复用进程池）。"""
     if qos_governor is not None:
         return qos_governor
-    redis_pool = db_redis.redis_pool if getattr(cfg, "REDIS_ENABLED", False) else None
-    return QoSGovernor.from_settings(cfg, redis_client=redis_pool)
+    return _resolve_worker_pool(cfg).get_qos_governor()
 
 
 async def execute_ingest_job(
@@ -106,7 +116,24 @@ async def execute_ingest_job(
 ) -> dict[str, Any]:
     """按 ID-only 契约委派至应用层 worker_runner 执行文档入库流水线。"""
     cfg = settings or get_config()
-    governor = _resolve_worker_qos_governor(cfg, qos_governor=qos_governor)
+    use_process_pool = settings is None
+    effective_storage: RustFSClient | None
+    effective_store: HybridVectorStore | None
+    effective_gateway: ModelGatewayClient | None
+    effective_vision: VisionProviderRegistry | None
+    if use_process_pool:
+        pool = _resolve_worker_pool(cfg)
+        governor = qos_governor if qos_governor is not None else pool.get_qos_governor()
+        effective_storage = storage_client if storage_client is not None else pool.get_storage_client()
+        effective_store = vector_store if vector_store is not None else pool.get_vector_store()
+        effective_gateway = model_gateway if model_gateway is not None else pool.get_model_gateway()
+        effective_vision = vision_registry if vision_registry is not None else pool.get_vision_registry()
+    else:
+        governor = _resolve_worker_qos_governor(cfg, qos_governor=qos_governor)
+        effective_storage = storage_client
+        effective_store = vector_store
+        effective_gateway = model_gateway
+        effective_vision = vision_registry
     if qos_governor is None:
         try:
             async with db_session.AsyncSessionLocal() as qos_db:
@@ -126,10 +153,10 @@ async def execute_ingest_job(
         doc_uid=doc_uid,
         run_uid=run_uid,
         worker_id=worker_id,
-        storage_client=storage_client,
-        vector_store=vector_store,
-        model_gateway=model_gateway,
-        vision_registry=vision_registry,
+        storage_client=effective_storage,
+        vector_store=effective_store,
+        model_gateway=effective_gateway,
+        vision_registry=effective_vision,
         qos_governor=governor,
         expected_doc_version=doc_version,
         expected_generation=generation,
@@ -349,32 +376,50 @@ async def dispatch_outbox_batch_async(
     batch_size: int = 50,
     lease_seconds: int = 30,
     *,
+    max_concurrency: int = 16,
     vector_store: HybridVectorStore | None = None,
     storage_client: RustFSClient | None = None,
     model_gateway: ModelGatewayClient | None = None,
     settings: BaseConfig | None = None,
 ) -> dict[str, Any]:
-    """异步批量认领并派发非 DISPATCH_INGEST 事务发件箱事件（索引同步/清理/通知）。"""
+    """异步批量认领并以有界并发派发非 DISPATCH_INGEST 事务发件箱事件（每项独立会话，复用进程池客户端）。"""
+    cfg = settings or get_config()
+    pool = _resolve_worker_pool(cfg)
+    effective_store = vector_store if vector_store is not None else pool.get_vector_store()
+    effective_storage = storage_client if storage_client is not None else pool.get_storage_client()
+    effective_gateway = model_gateway if model_gateway is not None else pool.get_model_gateway()
+    http_client = pool.get_webhook_http_client()
+
     async with db_session.AsyncSessionLocal() as db:
         events = await claim_pending_outbox_batch(
             db,
             batch_size=batch_size,
             lease_seconds=lease_seconds,
         )
-    # 认领会话关闭后再逐项派发，单条通知回滚不能使同批后续事件失效。
-    acked = 0
-    for event in events:
-        async with db_session.AsyncSessionLocal() as db:
+    if not events:
+        return {"claimed": 0, "acked": 0, "failed": 0}
+
+    # 认领会话关闭后按有界并发逐项使用独立会话派发，避免慢 Webhook 相互阻塞或共享会话冲突。
+    sem = asyncio.Semaphore(max(1, int(max_concurrency)))
+
+    async def _deliver_one(event: Any) -> bool:
+        async with sem, db_session.AsyncSessionLocal() as event_db:
             result = await dispatch_single_outbox_event(
-                db,
+                event_db,
                 event,
-                vector_store=vector_store,
-                storage_client=storage_client,
-                model_gateway=model_gateway,
-                settings=settings,
+                vector_store=effective_store,
+                storage_client=effective_storage,
+                model_gateway=effective_gateway,
+                http_client=http_client,
+                settings=cfg,
             )
-            if result.get("acked"):
-                acked += 1
+            return bool(result.get("acked"))
+
+    outcomes = await asyncio.gather(*(_deliver_one(event) for event in events), return_exceptions=True)
+    acked = sum(1 for item in outcomes if item is True)
+    for item in outcomes:
+        if isinstance(item, BaseException):
+            logger.warning(f"发件箱并发派发单条异常: err={item}")
     return {
         "claimed": len(events),
         "acked": acked,
@@ -388,18 +433,15 @@ async def _reconcile_orphan_objects_job(
 ) -> dict[str, Any]:
     """异步扫描并回收超过宽限期且无数据库引用的对象存储孤儿文件。"""
     cfg = get_config()
-    storage = RustFSClient.from_settings(cfg)
-    try:
-        async with db_session.AsyncSessionLocal() as db:
-            return await reconcile_orphan_objects(
-                db,
-                storage_client=storage,
-                settings=cfg,
-                grace_period_seconds=grace_period_seconds,
-                dry_run=dry_run,
-            )
-    finally:
-        await storage.close()
+    storage = _resolve_worker_pool(cfg).get_storage_client()
+    async with db_session.AsyncSessionLocal() as db:
+        return await reconcile_orphan_objects(
+            db,
+            storage_client=storage,
+            settings=cfg,
+            grace_period_seconds=grace_period_seconds,
+            dry_run=dry_run,
+        )
 
 
 @celery_app.task(
@@ -415,20 +457,18 @@ def reconcile_orphan_objects_task(
 
 async def _backfill_job() -> dict[str, Any]:
     cfg = get_config()
-    governor = _resolve_worker_qos_governor(cfg)
-    storage = RustFSClient.from_settings(cfg)
-    store = QdrantHybridVectorStore.from_settings(cfg)
-    model = ModelGatewayClient.from_settings(cfg, qos_governor=governor)
-    try:
-        async with db_session.AsyncSessionLocal() as db:
-            result = await run_backfill_batch(db, storage=storage, vector_store=store, model_gateway=model, qos_governor=governor)
-            if result is None:
-                return {"status": "idle"}
-            return {"kb_id": result.kb_id, "generation": result.target_generation, "synced": len(result.synced_doc_uids)}
-    finally:
-        await model.close()
-        await store.close()
-        await storage.close()
+    pool = _resolve_worker_pool(cfg)
+    governor = pool.get_qos_governor()
+    storage = pool.get_storage_client()
+    store = pool.get_vector_store()
+    model = pool.get_model_gateway()
+    if store is None or model is None:
+        return {"status": "idle"}
+    async with db_session.AsyncSessionLocal() as db:
+        result = await run_backfill_batch(db, storage=storage, vector_store=store, model_gateway=model, qos_governor=governor)
+        if result is None:
+            return {"status": "idle"}
+        return {"kb_id": result.kb_id, "generation": result.target_generation, "synced": len(result.synced_doc_uids)}
 
 
 @celery_app.task(name=TASK_BACKFILL)

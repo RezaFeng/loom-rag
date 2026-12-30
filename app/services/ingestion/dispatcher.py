@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import timedelta
@@ -27,13 +28,14 @@ from app.models.outbox import KbOutboxEvent
 from app.services.access.service import record_audit_log
 from app.services.ingestion.transitions import (
     enqueue_due_retry,
+    publish_ingest_run_terminal_notification,
     reclaim_expired_attempt,
 )
 from app.services.publication.mutations import (
     ClaimedDispatchEvent,
     claim_pending_dispatch_ingest_outbox_batch,
     enqueue_outbox_event_in_tx,
-    settle_ingest_dispatch_claim,
+    settle_ingest_dispatch_claims_batch,
 )
 
 INGEST_DISPATCH_SCHEMA_VERSION = "ingest_dispatch/v2"
@@ -118,6 +120,17 @@ DispatchCallable = Callable[[IngestDispatchMessage], Awaitable[str]]
 SessionFactory = Callable[[], Any]
 
 
+_DISPATCH_PUBLISH_CONCURRENCY = 16
+
+
+@dataclass(frozen=True, slots=True)
+class _DispatchAttemptReceipt:
+    event: ClaimedDispatchEvent
+    queue: str
+    task_id: str
+    failure: str | None
+
+
 async def dispatch_pending_ingest_outbox(
     session_factory: SessionFactory,
     *,
@@ -129,9 +142,10 @@ async def dispatch_pending_ingest_outbox(
     p1_in_flight: int = 32,
     p2_in_flight: int = 64,
     allow_bulk: bool = True,
+    publish_concurrency: int = _DISPATCH_PUBLISH_CONCURRENCY,
     clock: Clock = default_clock,
 ) -> dict[str, Any]:
-    """短租约认领 DISPATCH_INGEST 发件箱并在 PG 事务外投递 ID-only Celery 消息。"""
+    """短租约认领 DISPATCH_INGEST 发件箱，并发投递 Broker 后以单次令牌围栏批更新结算。"""
     limits = [(QoSPriority.P1_FASTTRACK, p1_in_flight)]
     if allow_bulk:
         limits.append((QoSPriority.P2_BULK, p2_in_flight))
@@ -153,44 +167,58 @@ async def dispatch_pending_ingest_outbox(
 
     dispatched_tasks: list[dict[str, Any]] = []
     failed_dispatches: list[dict[str, Any]] = []
-
     stale_receipts = 0
-    for event in claimed_events:
-        failure: str | None = None
-        task_id = ""
-        try:
+
+    if claimed_events:
+        sem = asyncio.Semaphore(max(1, int(publish_concurrency)))
+
+        async def _publish_one(event: ClaimedDispatchEvent) -> _DispatchAttemptReceipt:
             queue = event.priority.value
-            message = IngestDispatchMessage(
-                run_uid=event.run_uid,
-                tenant_id=event.tenant_id,
-                kb_id=event.kb_id,
-                doc_uid=event.doc_uid,
-                doc_version=event.doc_version,
-                generation=event.generation,
-                queue=queue,
-            )
-            task_id = await dispatch_fn(message)
-        except Exception as exc:  # noqa: BLE001
-            failure = str(exc) or type(exc).__name__
+            failure: str | None = None
+            task_id = ""
+            async with sem:
+                try:
+                    message = IngestDispatchMessage(
+                        run_uid=event.run_uid,
+                        tenant_id=event.tenant_id,
+                        kb_id=event.kb_id,
+                        doc_uid=event.doc_uid,
+                        doc_version=event.doc_version,
+                        generation=event.generation,
+                        queue=queue,
+                    )
+                    task_id = await dispatch_fn(message)
+                except Exception as exc:  # noqa: BLE001
+                    failure = str(exc) or type(exc).__name__
+            return _DispatchAttemptReceipt(event=event, queue=queue, task_id=task_id, failure=failure)
+
+        receipts = list(await asyncio.gather(*(_publish_one(ev) for ev in claimed_events)))
 
         async with session_factory() as receipt_db:
-            applied = await settle_ingest_dispatch_claim(
+            applied_ids = await settle_ingest_dispatch_claims_batch(
                 receipt_db,
-                event=event,
-                error_message=failure,
+                settlements=[(r.event, r.failure) for r in receipts],
                 retry_delay_seconds=retry_delay_seconds,
                 max_retries=max_retries,
                 clock=clock,
             )
-        if not applied:
-            stale_receipts += 1
-            logger.warning("忽略迟到派发回执: event_id={}, token={}, failure={}", event.event_id, event.dispatch_token, failure is not None)
-            continue
-        details = {"event_id": event.event_id, "doc_uid": event.doc_uid, "run_uid": event.run_uid}
-        if failure is not None:
-            failed_dispatches.append({**details, "error": failure})
-        else:
-            dispatched_tasks.append({**details, "queue": queue, "task_id": task_id})
+
+        for receipt in receipts:
+            event = receipt.event
+            if int(event.event_id) not in applied_ids:
+                stale_receipts += 1
+                logger.warning(
+                    "忽略迟到派发回执: event_id={}, token={}, failure={}",
+                    event.event_id,
+                    event.dispatch_token,
+                    receipt.failure is not None,
+                )
+                continue
+            details = {"event_id": event.event_id, "doc_uid": event.doc_uid, "run_uid": event.run_uid}
+            if receipt.failure is not None:
+                failed_dispatches.append({**details, "error": receipt.failure})
+            else:
+                dispatched_tasks.append({**details, "queue": receipt.queue, "task_id": receipt.task_id})
 
     return {
         "claimed": len(claimed_events),
@@ -250,6 +278,7 @@ async def reconcile_ingest_runs(
     poisoned_doc_uids: set[str] = set()
     redriven_run_uids: list[str] = []
 
+    poisoned_run_uids: list[str] = []
     async with session_factory() as db, db.begin():
         expired = await db.scalars(
             select(KbIngestRun)
@@ -277,6 +306,9 @@ async def reconcile_ingest_runs(
                 reconciled_doc_uids.add(run.doc_uid)
                 if reclaimed.data.next_status == IngestRunStatus.POISONED.value:
                     poisoned_doc_uids.add(run.doc_uid)
+                    poisoned_run_uids.append(run.run_uid)
+    for poisoned_uid in poisoned_run_uids:
+        await publish_ingest_run_terminal_notification(poisoned_uid, IngestRunStatus.POISONED.value)
 
     async with session_factory() as db, db.begin():
         due = await db.scalars(

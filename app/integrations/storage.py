@@ -7,7 +7,7 @@
 import hashlib
 import os
 import tempfile
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -19,6 +19,7 @@ from app.core.executor import run_in_sync_executor
 
 SyncRunner = Callable[..., Awaitable[Any]]
 DEFAULT_LOCAL_DIR = ".loom_storage"
+S3_DELETE_OBJECTS_MAX_KEYS = 1000
 
 
 def _normalize_sha256(sha256: str) -> str:
@@ -451,6 +452,64 @@ class RustFSClient:
 
         return await self._run_sync(_get)
 
+    async def get_object_suffix(
+        self,
+        bucket: str,
+        key: str,
+        suffix_bytes: int = 4096,
+    ) -> tuple[bytes, int]:
+        """单次请求读取对象尾部至多 ``suffix_bytes`` 字节并返回 ``(tail_bytes, total_size)``。"""
+        probe_size = max(1, int(suffix_bytes))
+
+        if self.use_local_backend:
+            target_path = self.resolve_local_path(bucket, key)
+
+            def _get_local_suffix() -> tuple[bytes, int]:
+                if not target_path.is_file():
+                    raise FileNotFoundError(f"对象不存在: {bucket}/{key}")
+                total_size = int(target_path.stat().st_size)
+                if total_size <= 0:
+                    return b"", 0
+                start = max(0, total_size - probe_size)
+                with target_path.open("rb") as handle:
+                    handle.seek(start)
+                    return handle.read(), total_size
+
+            tail_data, total_size = await self._run_sync(_get_local_suffix)
+            return bytes(tail_data), int(total_size)
+
+        def _get_s3_suffix() -> tuple[bytes, int]:
+            client = self._get_client()
+            try:
+                response = client.get_object(
+                    Bucket=bucket,
+                    Key=key,
+                    Range=f"bytes=-{probe_size}",
+                )
+            except Exception as exc:
+                if _is_not_found_s3_error(exc):
+                    raise FileNotFoundError(f"对象不存在: {bucket}/{key}") from exc
+                raise
+            stream = response["Body"]
+            try:
+                payload = bytes(stream.read())
+            finally:
+                close_method = getattr(stream, "close", None)
+                if callable(close_method):
+                    close_method()
+            total = len(payload)
+            content_range = str(response.get("ContentRange") or "")
+            if "/" in content_range:
+                raw_total = content_range.rsplit("/", 1)[-1].strip()
+                if raw_total.isdigit():
+                    total = int(raw_total)
+            elif isinstance(response.get("ContentLength"), int):
+                total = max(total, int(response["ContentLength"]))
+            return payload, total
+
+        tail_data, total_size = await self._run_sync(_get_s3_suffix)
+        return bytes(tail_data), int(total_size)
+
     async def head_object(self, bucket: str, key: str) -> dict[str, Any]:
         """异步查询对象元信息与内容长度，对象缺失时抛出 FileNotFoundError。"""
         if self.use_local_backend:
@@ -521,6 +580,76 @@ class RustFSClient:
             return True
 
         return bool(await self._run_sync(_delete))
+
+    async def delete_objects(self, bucket: str, keys: Sequence[str]) -> tuple[list[str], list[tuple[str, str]]]:
+        """批量删除对象（S3 每批至多 1,000 键，本地后端单线程批量 unlink）。
+
+        对象不存在视为已删除（与 S3 ``DeleteObjects`` 幂等语义一致）。
+
+        Returns:
+            ``(deleted_keys, failed)``：``failed`` 为 ``(key, error)`` 列表，逐键上报且绝不计入已删除。
+        """
+        unique_keys = list(dict.fromkeys(str(key) for key in keys if key))
+        if not unique_keys:
+            return [], []
+
+        if self.use_local_backend:
+            resolved: list[tuple[str, Path]] = []
+            failed: list[tuple[str, str]] = []
+            for key in unique_keys:
+                try:
+                    resolved.append((key, self.resolve_local_path(bucket, key)))
+                except ValueError as exc:
+                    failed.append((key, str(exc)))
+
+            def _delete_local_batch() -> tuple[list[str], list[tuple[str, str]]]:
+                """在单个同步线程内批量 unlink 本地持久化对象。"""
+                deleted_local: list[str] = []
+                failed_local: list[tuple[str, str]] = []
+                for key, path in resolved:
+                    try:
+                        path.unlink(missing_ok=True)
+                    except OSError as exc:
+                        failed_local.append((key, f"{type(exc).__name__}: {exc}"))
+                    else:
+                        deleted_local.append(key)
+                return deleted_local, failed_local
+
+            deleted_keys, local_failed = await self._run_sync(_delete_local_batch)
+            return list(deleted_keys), failed + list(local_failed)
+
+        def _delete_s3_batches() -> tuple[list[str], list[tuple[str, str]]]:
+            """在同步线程中按 1,000 键分批执行 S3 delete_objects 并逐键收集结果。"""
+            client = self._get_client()
+            deleted_s3: list[str] = []
+            failed_s3: list[tuple[str, str]] = []
+            for start in range(0, len(unique_keys), S3_DELETE_OBJECTS_MAX_KEYS):
+                batch = unique_keys[start : start + S3_DELETE_OBJECTS_MAX_KEYS]
+                try:
+                    response = client.delete_objects(
+                        Bucket=bucket,
+                        Delete={"Objects": [{"Key": key} for key in batch], "Quiet": False},
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    failed_s3.extend((key, f"{type(exc).__name__}: {exc}") for key in batch)
+                    continue
+                errors = {
+                    str(item.get("Key")): f"{item.get('Code', 'Error')}: {item.get('Message', '')}".strip()
+                    for item in response.get("Errors") or []
+                    if item.get("Key")
+                }
+                confirmed = {str(item.get("Key")) for item in response.get("Deleted") or [] if item.get("Key")}
+                for key in batch:
+                    if key in errors:
+                        failed_s3.append((key, errors[key]))
+                    elif key in confirmed:
+                        deleted_s3.append(key)
+                    else:
+                        failed_s3.append((key, "NotConfirmed: delete_objects 未确认删除"))
+            return deleted_s3, failed_s3
+
+        deleted_remote, failed_remote = await self._run_sync(_delete_s3_batches)
+        return list(deleted_remote), list(failed_remote)
 
     async def list_objects(
         self,

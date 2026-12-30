@@ -41,10 +41,12 @@ from app.services.publication.mutations import (
 from app.utils.sparse_encoder import encode_document_sparse_terms
 from app.utils.uuid_tools import deterministic_uuid5
 
-_EMBEDDING_BATCH_SIZE = 32
-_EMBEDDING_MAX_CONCURRENCY = 4
+_EMBEDDING_BATCH_SIZE = 128
+_EMBEDDING_MAX_CONCURRENCY = 8
+_EMBEDDING_BATCH_CHAR_BUDGET = 65536
 _EMBEDDING_MAX_TEXT_CHARS = 4000
 _UPSERT_CHUNK_BATCH_SIZE = 128
+_SPARSE_ENCODE_OFFLOAD_THRESHOLD = 64
 
 
 def _l2_normalize_vector(vector: Sequence[float]) -> list[float]:
@@ -202,6 +204,29 @@ def _build_chunk_embedding_text(chunk: ChunkRecord) -> str:
     return body[:_EMBEDDING_MAX_TEXT_CHARS]
 
 
+def _partition_embedding_batches(
+    texts: Sequence[str],
+    *,
+    max_batch_size: int = _EMBEDDING_BATCH_SIZE,
+    max_batch_chars: int = _EMBEDDING_BATCH_CHAR_BUDGET,
+) -> list[list[str]]:
+    """按最大条数与总字符预算切分嵌入批次，保持原始顺序。"""
+    batches: list[list[str]] = []
+    current: list[str] = []
+    current_chars = 0
+    for text in texts:
+        text_len = len(text)
+        if current and (len(current) >= max_batch_size or current_chars + text_len > max_batch_chars):
+            batches.append(current)
+            current = []
+            current_chars = 0
+        current.append(text)
+        current_chars += text_len
+    if current:
+        batches.append(current)
+    return batches
+
+
 async def resolve_chunk_dense_vectors(
     chunks: Sequence[ChunkRecord],
     *,
@@ -223,22 +248,24 @@ async def resolve_chunk_dense_vectors(
         )
 
     expected_dim = int(dimensions)
-    batches = [texts[start : start + _EMBEDDING_BATCH_SIZE] for start in range(0, len(texts), _EMBEDDING_BATCH_SIZE)]
+    batches = _partition_embedding_batches(texts)
     model_name = embedding_model or "embedding-default"
+    semaphore = asyncio.Semaphore(_EMBEDDING_MAX_CONCURRENCY)
 
     async def _embed_batch(batch_texts: list[str]) -> list[list[float]]:
-        try:
-            response = await model_gateway.embeddings(
-                payload={
-                    "model": model_name,
-                    "input": batch_texts,
-                },
-                priority=priority,
-            )
-        except (QoSDeferred, QoSWeightError):
-            raise
-        except Exception as exc:
-            raise _classify_embedding_gateway_exception(exc) from exc
+        async with semaphore:
+            try:
+                response = await model_gateway.embeddings(
+                    payload={
+                        "model": model_name,
+                        "input": batch_texts,
+                    },
+                    priority=priority,
+                )
+            except (QoSDeferred, QoSWeightError):
+                raise
+            except Exception as exc:
+                raise _classify_embedding_gateway_exception(exc) from exc
         parsed = _parse_embeddings_response(response, len(batch_texts))
         if parsed is None:
             raise EmbeddingIndexError(
@@ -255,13 +282,32 @@ async def resolve_chunk_dense_vectors(
                 )
         return parsed
 
+    batch_results = await asyncio.gather(*(_embed_batch(batch) for batch in batches))
     all_vectors: list[list[float]] = []
-    for start in range(0, len(batches), _EMBEDDING_MAX_CONCURRENCY):
-        batch_group = batches[start : start + _EMBEDDING_MAX_CONCURRENCY]
-        batch_results = await asyncio.gather(*(_embed_batch(batch) for batch in batch_group))
-        for batch_vecs in batch_results:
-            all_vectors.extend(batch_vecs)
+    for batch_vecs in batch_results:
+        all_vectors.extend(batch_vecs)
     return all_vectors
+
+
+def _prepare_chunk_sparse_entries(
+    build_uid: str,
+    chunks: Sequence[ChunkRecord],
+    *,
+    enable_title_pinyin: bool = True,
+) -> list[tuple[str, dict[int, float]]]:
+    """批量单次计算每个切块的 (point_id, sparse_vec)。"""
+    return [
+        (
+            build_chunk_doc_id(build_uid, chunk.chunk_index),
+            encode_document_sparse_terms(
+                chunk.chunk_text,
+                doc_title=chunk.doc_title,
+                heading_path=chunk.heading_path,
+                enable_title_pinyin=enable_title_pinyin,
+            ),
+        )
+        for chunk in chunks
+    ]
 
 
 def build_hybrid_vector_point(
@@ -270,17 +316,23 @@ def build_hybrid_vector_point(
     generation: int,
     dense_vector: Sequence[float],
     enable_title_pinyin: bool = True,
+    point_id: str | None = None,
+    sparse_vector: dict[int, float] | None = None,
 ) -> HybridVectorPoint:
     """将 ChunkRecord 转换为严格零正文的 HybridVectorPoint（稠密 + 中文稀疏 + 标量过滤）。"""
-    point_id = build_chunk_doc_id(chunk.build_uid, chunk.chunk_index)
-    sparse_vec = encode_document_sparse_terms(
-        chunk.chunk_text,
-        doc_title=chunk.doc_title,
-        heading_path=chunk.heading_path,
-        enable_title_pinyin=enable_title_pinyin,
+    resolved_point_id = point_id if point_id is not None else build_chunk_doc_id(chunk.build_uid, chunk.chunk_index)
+    sparse_vec = (
+        sparse_vector
+        if sparse_vector is not None
+        else encode_document_sparse_terms(
+            chunk.chunk_text,
+            doc_title=chunk.doc_title,
+            heading_path=chunk.heading_path,
+            enable_title_pinyin=enable_title_pinyin,
+        )
     )
     return HybridVectorPoint(
-        point_id=point_id,
+        point_id=resolved_point_id,
         dense_vector=_l2_normalize_vector(dense_vector),
         sparse_vector=sparse_vec,
         tenant_id=chunk.tenant_id,
@@ -369,20 +421,29 @@ async def index_and_verify_build(
 
     await _renew("indexing", 86)
 
+    if len(chunk_list) >= _SPARSE_ENCODE_OFFLOAD_THRESHOLD:
+        prepared_entries = await asyncio.to_thread(_prepare_chunk_sparse_entries, build_uid, chunk_list)
+    else:
+        prepared_entries = _prepare_chunk_sparse_entries(build_uid, chunk_list)
+
     expected: dict[str, int] = {}
     non_empty_sparse_ids: set[str] = set()
-    for chunk in chunk_list:
-        pid = build_chunk_doc_id(build_uid, chunk.chunk_index)
+    prepared_by_index: dict[int, tuple[str, dict[int, float]]] = {}
+    for chunk, (pid, sparse_vec) in zip(chunk_list, prepared_entries, strict=True):
         expected[pid] = int(chunk.chunk_index)
-        if encode_document_sparse_terms(chunk.chunk_text, doc_title=chunk.doc_title, heading_path=chunk.heading_path):
+        prepared_by_index[int(chunk.chunk_index)] = (pid, sparse_vec)
+        if sparse_vec:
             non_empty_sparse_ids.add(pid)
     if len(expected) != len(chunk_list):
         raise ValueError("构建包含重复块序号")
 
     selected_set = {str(item).strip() for item in only_doc_ids or () if str(item).strip()}
-    selected_chunks = (
-        [chunk for chunk in chunk_list if build_chunk_doc_id(build_uid, chunk.chunk_index) in selected_set] if only_doc_ids is not None else chunk_list
+    selected_pairs = (
+        [(chunk, prepared_by_index[int(chunk.chunk_index)]) for chunk in chunk_list if prepared_by_index[int(chunk.chunk_index)][0] in selected_set]
+        if only_doc_ids is not None
+        else [(chunk, prepared_by_index[int(chunk.chunk_index)]) for chunk in chunk_list]
     )
+    selected_chunks = [chunk for chunk, _ in selected_pairs]
 
     dense_vectors = await resolve_chunk_dense_vectors(
         selected_chunks,
@@ -403,7 +464,16 @@ async def index_and_verify_build(
             provider=resolved_target.provider,
         )
 
-    points = [build_hybrid_vector_point(chunk, generation=int(generation), dense_vector=vec) for chunk, vec in zip(selected_chunks, dense_vectors, strict=True)]
+    points = [
+        build_hybrid_vector_point(
+            chunk,
+            generation=int(generation),
+            dense_vector=vec,
+            point_id=pid,
+            sparse_vector=sparse_vec,
+        )
+        for (chunk, (pid, sparse_vec)), vec in zip(selected_pairs, dense_vectors, strict=True)
+    ]
 
     await vector_store.ensure_target(resolved_target)
 

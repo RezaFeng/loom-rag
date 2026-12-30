@@ -13,10 +13,35 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any, BinaryIO
 
 from app.core.custom_exception import CustomException
 
 UPLOAD_STREAM_CHUNK_BYTES = 1024 * 1024
+
+
+def _open_bounded_temp_file(target_dir: Path, buffer_size: int) -> tuple[Path, BinaryIO]:
+    """在线程中创建受限临时目录与带缓冲的临时文件句柄。"""
+    target_dir.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix="upload_", suffix=".tmp", dir=str(target_dir))
+    handle = os.fdopen(fd, "wb", buffering=max(8192, int(buffer_size)))
+    return Path(tmp_name), handle
+
+
+def _write_and_hash_chunk(handle: BinaryIO, hasher: Any, chunk: bytes) -> None:
+    """在线程中执行磁盘缓冲写入与增量 SHA-256 摘要更新。"""
+    handle.write(chunk)
+    hasher.update(chunk)
+
+
+def _flush_and_close_handle(handle: BinaryIO) -> None:
+    """在线程中刷新并关闭临时文件句柄。"""
+    try:
+        if not handle.closed:
+            handle.flush()
+    finally:
+        if not handle.closed:
+            handle.close()
 
 
 class TempDiskBudgetTracker:
@@ -97,15 +122,13 @@ async def stream_reader_to_bounded_temp_file(
     """
     tracker = budget_tracker or temp_disk_budget_tracker
     target_dir = Path(temp_dir)
-    await asyncio.to_thread(target_dir.mkdir, parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix="upload_", suffix=".tmp", dir=str(target_dir))
-    tmp_path = Path(tmp_name)
+    tmp_path, handle = await asyncio.to_thread(_open_bounded_temp_file, target_dir, chunk_size)
     reserved_bytes = 0
     total_bytes = 0
     hasher = hashlib.sha256()
 
     try:
-        with os.fdopen(fd, "wb") as handle:
+        try:
             while True:
                 try:
                     chunk = await asyncio.wait_for(read_chunk(chunk_size), timeout=max(0.5, float(stall_timeout_seconds)))
@@ -129,10 +152,10 @@ async def stream_reader_to_bounded_temp_file(
 
                 tracker.reserve(chunk_len, budget_bytes=temp_disk_budget_bytes)
                 reserved_bytes += chunk_len
-                handle.write(chunk)
-                hasher.update(chunk)
+                await asyncio.to_thread(_write_and_hash_chunk, handle, hasher, chunk)
                 total_bytes += chunk_len
-            handle.flush()
+        finally:
+            await asyncio.to_thread(_flush_and_close_handle, handle)
 
         if total_bytes == 0:
             raise CustomException(
