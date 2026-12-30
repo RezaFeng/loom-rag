@@ -12,18 +12,31 @@ nodes:
   - id: tree
     op: dom.assemble@1.0.0
     from: probed
-  - id: repaired
-    op: structure.repair@1.0.0
+  - id: figures
+    op: vision.figure_parse@1.0.0
     from: tree
+  - id: tables
+    op: table.normalize@1.0.0
+    from: figures
+    with:
+      split_kv_headers: true
+      stitch_cross_page_tables: false
+      drop_empty_tables: true
   - id: chunks
     op: chunk.hybrid@1.0.0
-    from: repaired
+    from: tables
     with:
       target_tokens: 640
       max_table_rows_per_chunk: 12
+      profile: table
+  - id: tagged
+    op: tag.skeleton@1.0.0
+    from:
+      - tables
+      - chunks
   - id: bundle
     op: index.prepare@1.0.0
     from:
-      - repaired
-      - chunks
+      - tables
+      - tagged
 output: bundle

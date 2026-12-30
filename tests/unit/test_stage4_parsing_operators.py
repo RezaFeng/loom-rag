@@ -56,13 +56,14 @@ _EXPECTED_PARSING_OP_IDS: tuple[str, ...] = (
     "text.decode@1.0.0",
     "doc.decode@1.0.0",
     "page.probe@1.0.0",
-    "vision.resolve@1.0.0",
-    "page.resolve@1.0.0",
+    "vision.page_parse@1.0.0",
+    "vision.figure_parse@1.0.0",
     "dom.assemble@1.0.0",
+    "table.normalize@1.0.0",
     "structure.repair@1.0.0",
     "chunk.hybrid@1.0.0",
+    "tag.skeleton@1.0.0",
     "index.prepare@1.0.0",
-    "index.write@1.0.0",
 )
 
 _MINIMAL_PNG_BYTES = (
@@ -219,7 +220,7 @@ def test_registry_and_admin_api_expose_full_parsing_operator_metadata(isolated_d
     ingest_specs = isolated_registry.list_specs(kind="ingest")
     ingest_by_id = {spec.op_id: spec for spec in ingest_specs}
     assert set(_EXPECTED_PARSING_OP_IDS).issubset(set(ingest_by_id.keys()))
-    assert len(PARSING_OPERATOR_SPECS) == 14
+    assert len(PARSING_OPERATOR_SPECS) == 15
 
     required_meta_keys = {
         "op_id",
@@ -263,14 +264,18 @@ def test_registry_and_admin_api_expose_full_parsing_operator_metadata(isolated_d
         assert meta["resource_budget"]["max_timeout_ms"] >= meta["resource_budget"]["default_timeout_ms"]
 
     # 校验关键算子特有声明
-    for vision_op in ("vision.resolve@1.0.0", "page.resolve@1.0.0"):
+    for vision_op in ("vision.page_parse@1.0.0",):
         meta = ingest_by_id[vision_op].to_metadata()
         assert meta["required_capabilities"] == ["vision"]
         assert meta["failure_semantics"] == "degrade_or_fail"
         assert meta["resource_budget"]["max_window_pages"] == 32
         assert meta["resource_budget"]["max_window_pixels"] == 64_000_000
 
-    assert ingest_by_id["index.write@1.0.0"].is_write_op is True
+    fig_meta = ingest_by_id["vision.figure_parse@1.0.0"].to_metadata()
+    assert fig_meta["required_capabilities"] == ["vision"]
+    assert fig_meta["failure_semantics"] == "degrade_or_fail"
+    assert ingest_by_id["table.normalize@1.0.0"].input_types == ("dom_ref/v1",)
+    assert ingest_by_id["tag.skeleton@1.0.0"].input_types == ("dom_ref/v1", "chunk_set/v1")
     assert ingest_by_id["index.prepare@1.0.0"].input_types == ("dom_ref/v1", "chunk_set/v1")
 
     # 通过真实 FastAPI GET /v1/admin/operators?kind=ingest 验证 API 契约暴露一致
@@ -318,7 +323,7 @@ def _single_text_pipeline(
         nodes.append(
             {
                 "id": "resolved",
-                "op": "vision.resolve@1.0.0",
+                "op": "vision.page_parse@1.0.0",
                 "from": "probed",
                 "with": vision_with,
             },
@@ -627,7 +632,7 @@ def test_direct_decode_handlers_across_all_families() -> None:
 
 
 def test_direct_probe_vision_dom_assemble_without_double_vision_call() -> None:
-    """隔离测试 page.probe、vision.resolve/page.resolve 与 dom.assemble，确保不会重复调用视觉提供方。"""
+    """隔离测试 page.probe、vision.page_parse 与 dom.assemble，确保不会重复调用视觉提供方。"""
     vision_calls: list[tuple[int, str, str]] = []
 
     async def _fake_vision(page_no: int, page_bytes: bytes, page_mime: str) -> VisionResolvedPage | None:
@@ -679,8 +684,8 @@ def test_direct_probe_vision_dom_assemble_without_double_vision_call() -> None:
     assert probed.pages[2].probe is not None
     assert probed.pages[2].probe.is_garbled is True
 
-    # 通过 page.resolve@1.0.0（vision.resolve 协议别名）解析页 2 与页 3，透传未篡改的原始字节流
-    resolved = asyncio.run(handlers["page.resolve@1.0.0"](probed, {"window_pages": 16}, ctx))
+    # 通过 vision.page_parse@1.0.0 解析页 2 与页 3，透传未篡改的原始字节流
+    resolved = asyncio.run(handlers["vision.page_parse@1.0.0"](probed, {"window_pages": 16}, ctx))
     assert resolved.vision_resolved is True
     assert len(vision_calls) == 2
     assert [call[0] for call in vision_calls] == [2, 3]
@@ -852,18 +857,25 @@ def test_direct_structure_repair_chunk_index_prepare_and_write() -> None:
         {
             "demote_running_furniture": True,
             "furniture_min_repeat_pages": 3,
-            "stitch_cross_page_tables": True,
-            "split_kv_headers": True,
             "normalize_heading_levels": True,
         },
         ctx,
     )
+    repaired = handlers["table.normalize@1.0.0"](
+        repaired,
+        {
+            "stitch_cross_page_tables": True,
+            "split_kv_headers": True,
+            "drop_empty_tables": False,
+        },
+        ctx,
+    )
 
-    # 1. 验证 _repair_metrics 全部 4 项修复均生效
+    # 1. 验证 structure.repair 与 table.normalize 修复指标均生效
     assert ctx["_repair_metrics"]["furniture_demoted"] == 6
-    assert ctx["_repair_metrics"]["kv_split_tables"] == 1
-    assert ctx["_repair_metrics"]["stitched_tables"] == 1
     assert ctx["_repair_metrics"]["normalized_headings"] == 2
+    assert ctx["_table_normalize_metrics"]["kv_split_tables"] == 1
+    assert ctx["_table_normalize_metrics"]["stitched_tables"] == 1
 
     flat_nodes = _walk_dom_nodes(repaired.root_nodes)
     furniture_nodes = [n for n in flat_nodes if n.layer == ContentLayer.FURNITURE]
@@ -917,11 +929,10 @@ def test_direct_structure_repair_chunk_index_prepare_and_write() -> None:
     bundle_repeat = handlers["index.prepare@1.0.0"]([repaired, chunks], {}, ctx)
     assert bundle_repeat.bundle_sha256 == bundle.bundle_sha256
 
-    # 6. index.write@1.0.0 标记 write_prepared=True
-    receipt = handlers["index.write@1.0.0"](bundle, {}, ctx)
-    assert isinstance(receipt, IndexBundle)
-    assert receipt.write_prepared is True
-    assert receipt.bundle_sha256 == bundle.bundle_sha256
+    # 6. tag.skeleton@1.0.0 无标签池时优雅直通保持切块一致
+    tagged_chunks = asyncio.run(handlers["tag.skeleton@1.0.0"]([repaired, chunks], {}, ctx))
+    assert len(tagged_chunks) == len(chunks)
+    assert ctx["_tagging_metrics"]["applied"] is False
 
 
 def test_direct_handler_failure_semantics_and_mixed_scan_allow_partial() -> None:
@@ -981,7 +992,7 @@ def test_direct_handler_failure_semantics_and_mixed_scan_allow_partial() -> None
     scan_stream = handlers["pdf.decode@1.0.0"](_make_source("scan.pdf", pure_scan_pdf, "application/pdf"), {}, {})
     scan_probed = handlers["page.probe@1.0.0"](scan_stream, {}, {})
     with pytest.raises(CustomException) as no_vision_exc:
-        asyncio.run(handlers["vision.resolve@1.0.0"](scan_probed, {}, {}))
+        asyncio.run(handlers["vision.page_parse@1.0.0"](scan_probed, {}, {}))
     assert no_vision_exc.value.status_code == 422
     assert no_vision_exc.value.custom_code == 42201
 
@@ -990,7 +1001,7 @@ def test_direct_handler_failure_semantics_and_mixed_scan_allow_partial() -> None
     mixed_stream = handlers["pdf.decode@1.0.0"](_make_source("mixed.pdf", mixed_pdf, "application/pdf"), {}, {})
     mixed_probed = handlers["page.probe@1.0.0"](mixed_stream, {}, {})
     with pytest.raises(CustomException) as strict_mixed_exc:
-        asyncio.run(handlers["vision.resolve@1.0.0"](mixed_probed, {"mixed_missing": "strict"}, {}))
+        asyncio.run(handlers["vision.page_parse@1.0.0"](mixed_probed, {"mixed_missing": "strict"}, {}))
     assert strict_mixed_exc.value.status_code == 422
     assert strict_mixed_exc.value.custom_code == 42205
 
@@ -1000,7 +1011,7 @@ def test_direct_handler_failure_semantics_and_mixed_scan_allow_partial() -> None
     partial_stream = partial_handlers["pdf.decode@1.0.0"](_make_source("mixed.pdf", mixed_pdf, "application/pdf"), {}, partial_ctx)
     partial_probed = partial_handlers["page.probe@1.0.0"](partial_stream, {}, partial_ctx)
     partial_resolved = asyncio.run(
-        partial_handlers["vision.resolve@1.0.0"](partial_probed, {"mixed_missing": "allow_partial"}, partial_ctx),
+        partial_handlers["vision.page_parse@1.0.0"](partial_probed, {"mixed_missing": "allow_partial"}, partial_ctx),
     )
     assert partial_resolved.pages[1].vision_skipped is True
     assert partial_ctx["_vision_metrics"]["skipped_pages"] == 1

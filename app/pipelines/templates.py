@@ -44,8 +44,8 @@ DEFAULT_PDF_INGEST_PIPELINE: dict[str, Any] = {
             "from": "pages",
         },
         {
-            "id": "resolved",
-            "op": "vision.resolve@1.0.0",
+            "id": "page_vision",
+            "op": "vision.page_parse@1.0.0",
             "from": "probed",
             "with": {
                 "window_pages": 32,
@@ -55,7 +55,7 @@ DEFAULT_PDF_INGEST_PIPELINE: dict[str, Any] = {
         {
             "id": "tree",
             "op": "dom.assemble@1.0.0",
-            "from": "resolved",
+            "from": "page_vision",
         },
         {
             "id": "repaired",
@@ -63,20 +63,111 @@ DEFAULT_PDF_INGEST_PIPELINE: dict[str, Any] = {
             "from": "tree",
         },
         {
+            "id": "figures",
+            "op": "vision.figure_parse@1.0.0",
+            "from": "repaired",
+        },
+        {
+            "id": "tables",
+            "op": "table.normalize@1.0.0",
+            "from": "figures",
+            "with": {
+                "split_kv_headers": True,
+                "stitch_cross_page_tables": True,
+                "drop_empty_tables": False,
+            },
+        },
+        {
             "id": "chunks",
             "op": "chunk.hybrid@1.0.0",
-            "from": "repaired",
+            "from": "tables",
             "with": {
                 "target_tokens": 640,
                 "max_table_rows_per_chunk": 12,
             },
         },
         {
+            "id": "tagged",
+            "op": "tag.skeleton@1.0.0",
+            "from": [
+                "tables",
+                "chunks",
+            ],
+        },
+        {
             "id": "bundle",
             "op": "index.prepare@1.0.0",
             "from": [
-                "repaired",
+                "tables",
+                "tagged",
+            ],
+        },
+    ],
+    "output": "bundle",
+}
+
+DEFAULT_NATIVE_PDF_INGEST_PIPELINE: dict[str, Any] = {
+    "kind": "ingest",
+    "name": "native-pdf",
+    "version": 1,
+    "input": "source_ref/v1",
+    "nodes": [
+        {
+            "id": "pages",
+            "op": "pdf.decode@1.0.0",
+            "from": "input",
+        },
+        {
+            "id": "probed",
+            "op": "page.probe@1.0.0",
+            "from": "pages",
+        },
+        {
+            "id": "tree",
+            "op": "dom.assemble@1.0.0",
+            "from": "probed",
+            "with": {
+                "allow_partial_vision": True,
+            },
+        },
+        {
+            "id": "repaired",
+            "op": "structure.repair@1.0.0",
+            "from": "tree",
+        },
+        {
+            "id": "tables",
+            "op": "table.normalize@1.0.0",
+            "from": "repaired",
+            "with": {
+                "split_kv_headers": True,
+                "stitch_cross_page_tables": True,
+                "drop_empty_tables": False,
+            },
+        },
+        {
+            "id": "chunks",
+            "op": "chunk.hybrid@1.0.0",
+            "from": "tables",
+            "with": {
+                "target_tokens": 640,
+                "max_table_rows_per_chunk": 12,
+            },
+        },
+        {
+            "id": "tagged",
+            "op": "tag.skeleton@1.0.0",
+            "from": [
+                "tables",
                 "chunks",
+            ],
+        },
+        {
+            "id": "bundle",
+            "op": "index.prepare@1.0.0",
+            "from": [
+                "tables",
+                "tagged",
             ],
         },
     ],
@@ -100,8 +191,8 @@ DEFAULT_IMAGE_INGEST_PIPELINE: dict[str, Any] = {
             "from": "pages",
         },
         {
-            "id": "resolved",
-            "op": "vision.resolve@1.0.0",
+            "id": "page_vision",
+            "op": "vision.page_parse@1.0.0",
             "from": "probed",
             "with": {
                 "window_pages": 32,
@@ -111,28 +202,54 @@ DEFAULT_IMAGE_INGEST_PIPELINE: dict[str, Any] = {
         {
             "id": "tree",
             "op": "dom.assemble@1.0.0",
-            "from": "resolved",
+            "from": "page_vision",
         },
         {
             "id": "repaired",
             "op": "structure.repair@1.0.0",
             "from": "tree",
+            "with": {
+                "demote_running_furniture": False,
+            },
+        },
+        {
+            "id": "figures",
+            "op": "vision.figure_parse@1.0.0",
+            "from": "repaired",
+        },
+        {
+            "id": "tables",
+            "op": "table.normalize@1.0.0",
+            "from": "figures",
+            "with": {
+                "split_kv_headers": True,
+                "stitch_cross_page_tables": True,
+                "drop_empty_tables": False,
+            },
         },
         {
             "id": "chunks",
             "op": "chunk.hybrid@1.0.0",
-            "from": "repaired",
+            "from": "tables",
             "with": {
                 "target_tokens": 640,
                 "max_table_rows_per_chunk": 12,
             },
         },
         {
+            "id": "tagged",
+            "op": "tag.skeleton@1.0.0",
+            "from": [
+                "tables",
+                "chunks",
+            ],
+        },
+        {
             "id": "bundle",
             "op": "index.prepare@1.0.0",
             "from": [
-                "repaired",
-                "chunks",
+                "tables",
+                "tagged",
             ],
         },
     ],
@@ -156,8 +273,8 @@ DEFAULT_OFFICE_INGEST_PIPELINE: dict[str, Any] = {
             "from": "pages",
         },
         {
-            "id": "resolved",
-            "op": "vision.resolve@1.0.0",
+            "id": "page_vision",
+            "op": "vision.page_parse@1.0.0",
             "from": "probed",
             "with": {
                 "window_pages": 32,
@@ -167,7 +284,7 @@ DEFAULT_OFFICE_INGEST_PIPELINE: dict[str, Any] = {
         {
             "id": "tree",
             "op": "dom.assemble@1.0.0",
-            "from": "resolved",
+            "from": "page_vision",
         },
         {
             "id": "repaired",
@@ -175,20 +292,43 @@ DEFAULT_OFFICE_INGEST_PIPELINE: dict[str, Any] = {
             "from": "tree",
         },
         {
+            "id": "figures",
+            "op": "vision.figure_parse@1.0.0",
+            "from": "repaired",
+        },
+        {
+            "id": "tables",
+            "op": "table.normalize@1.0.0",
+            "from": "figures",
+            "with": {
+                "split_kv_headers": True,
+                "stitch_cross_page_tables": True,
+                "drop_empty_tables": False,
+            },
+        },
+        {
             "id": "chunks",
             "op": "chunk.hybrid@1.0.0",
-            "from": "repaired",
+            "from": "tables",
             "with": {
                 "target_tokens": 640,
                 "max_table_rows_per_chunk": 12,
             },
         },
         {
+            "id": "tagged",
+            "op": "tag.skeleton@1.0.0",
+            "from": [
+                "tables",
+                "chunks",
+            ],
+        },
+        {
             "id": "bundle",
             "op": "index.prepare@1.0.0",
             "from": [
-                "repaired",
-                "chunks",
+                "tables",
+                "tagged",
             ],
         },
     ],
@@ -217,25 +357,44 @@ DEFAULT_SPREADSHEET_INGEST_PIPELINE: dict[str, Any] = {
             "from": "probed",
         },
         {
-            "id": "repaired",
-            "op": "structure.repair@1.0.0",
+            "id": "figures",
+            "op": "vision.figure_parse@1.0.0",
             "from": "tree",
+        },
+        {
+            "id": "tables",
+            "op": "table.normalize@1.0.0",
+            "from": "figures",
+            "with": {
+                "split_kv_headers": True,
+                "stitch_cross_page_tables": False,
+                "drop_empty_tables": True,
+            },
         },
         {
             "id": "chunks",
             "op": "chunk.hybrid@1.0.0",
-            "from": "repaired",
+            "from": "tables",
             "with": {
                 "target_tokens": 640,
                 "max_table_rows_per_chunk": 12,
+                "profile": "table",
             },
+        },
+        {
+            "id": "tagged",
+            "op": "tag.skeleton@1.0.0",
+            "from": [
+                "tables",
+                "chunks",
+            ],
         },
         {
             "id": "bundle",
             "op": "index.prepare@1.0.0",
             "from": [
-                "repaired",
-                "chunks",
+                "tables",
+                "tagged",
             ],
         },
     ],
@@ -267,22 +426,43 @@ DEFAULT_TEXT_INGEST_PIPELINE: dict[str, Any] = {
             "id": "repaired",
             "op": "structure.repair@1.0.0",
             "from": "tree",
+            "with": {
+                "demote_running_furniture": False,
+            },
+        },
+        {
+            "id": "tables",
+            "op": "table.normalize@1.0.0",
+            "from": "repaired",
+            "with": {
+                "split_kv_headers": True,
+                "stitch_cross_page_tables": False,
+                "drop_empty_tables": False,
+            },
         },
         {
             "id": "chunks",
             "op": "chunk.hybrid@1.0.0",
-            "from": "repaired",
+            "from": "tables",
             "with": {
                 "target_tokens": 640,
                 "max_table_rows_per_chunk": 12,
             },
         },
         {
+            "id": "tagged",
+            "op": "tag.skeleton@1.0.0",
+            "from": [
+                "tables",
+                "chunks",
+            ],
+        },
+        {
             "id": "bundle",
             "op": "index.prepare@1.0.0",
             "from": [
-                "repaired",
-                "chunks",
+                "tables",
+                "tagged",
             ],
         },
     ],
@@ -291,7 +471,7 @@ DEFAULT_TEXT_INGEST_PIPELINE: dict[str, Any] = {
 
 INGEST_PIPELINE_TEMPLATES: dict[str, dict[str, Any]] = {
     "pdf-multimodal": DEFAULT_PDF_INGEST_PIPELINE,
-    "native-pdf": DEFAULT_PDF_INGEST_PIPELINE,
+    "native-pdf": DEFAULT_NATIVE_PDF_INGEST_PIPELINE,
     "image-vision": DEFAULT_IMAGE_INGEST_PIPELINE,
     "office-document": DEFAULT_OFFICE_INGEST_PIPELINE,
     "spreadsheet-table": DEFAULT_SPREADSHEET_INGEST_PIPELINE,
@@ -801,6 +981,7 @@ __all__ = [
     "DEFAULT_HYBRID_RETRIEVE_PIPELINE",
     "DEFAULT_IMAGE_INGEST_PIPELINE",
     "DEFAULT_LEXICAL_RETRIEVE_PIPELINE",
+    "DEFAULT_NATIVE_PDF_INGEST_PIPELINE",
     "DEFAULT_OFFICE_INGEST_PIPELINE",
     "DEFAULT_ONTOLOGY_RETRIEVE_PIPELINE",
     "DEFAULT_PDF_INGEST_PIPELINE",

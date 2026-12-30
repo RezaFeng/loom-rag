@@ -15,6 +15,7 @@ from app.components.builtin import ensure_builtin_operators_registered
 from app.core.custom_exception import CustomException
 from app.pipelines.compiler import compile_pipeline
 from app.pipelines.executor import execute_pipeline
+from app.pipelines.registry import OperatorRegistry, OperatorSpec
 from app.pipelines.templates import (
     DEFAULT_HYBRID_RETRIEVE_PIPELINE,
     DEFAULT_RELEASE_DEFINITION,
@@ -125,6 +126,18 @@ def test_compiler_rejects_cycle_port_mismatch_and_online_write_op() -> None:
     assert port_exc.value.status_code == 400
     assert port_exc.value.custom_code == 40025
 
+    write_test_registry = OperatorRegistry()
+    ensure_builtin_operators_registered(write_test_registry)
+    write_test_registry.register(
+        OperatorSpec(
+            op_id="test.write_sink@1.0.0",
+            kind="ingest",
+            input_types=("index_bundle/v1",),
+            output_type="write_receipt/v1",
+            description="测试专用写算子（用于验证在线图写禁令 40018）",
+            is_write_op=True,
+        ),
+    )
     online_write_pipeline: dict[str, Any] = {
         "kind": "retrieve",
         "name": "online-write-forbidden",
@@ -133,14 +146,14 @@ def test_compiler_rejects_cycle_port_mismatch_and_online_write_op() -> None:
         "nodes": [
             {
                 "id": "illegal_write",
-                "op": "index.write@1.0.0",
+                "op": "test.write_sink@1.0.0",
                 "from": "input",
             },
         ],
         "output": "illegal_write",
     }
     with pytest.raises(CustomException) as write_exc:
-        compile_pipeline(online_write_pipeline, registry=registry)
+        compile_pipeline(online_write_pipeline, registry=write_test_registry)
     assert write_exc.value.status_code == 400
     assert write_exc.value.custom_code == 40018
 

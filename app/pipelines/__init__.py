@@ -20,6 +20,7 @@ from app.pipelines.contracts import (
     RecallHit,
     SourceRef,
     UnifiedDOM,
+    build_slim_outline_roots,
 )
 from app.pipelines.executor import execute_pipeline
 from app.pipelines.haystack_runtime import (
@@ -34,6 +35,7 @@ from app.pipelines.registry import OperatorRegistry, OperatorSpec, global_operat
 from app.pipelines.templates import (
     DEFAULT_HYBRID_RETRIEVE_PIPELINE,
     DEFAULT_LEXICAL_RETRIEVE_PIPELINE,
+    DEFAULT_NATIVE_PDF_INGEST_PIPELINE,
     DEFAULT_PDF_INGEST_PIPELINE,
     DEFAULT_RELEASE_CODE,
     DEFAULT_RELEASE_DEFINITION,
@@ -46,6 +48,7 @@ from app.pipelines.templates import (
 __all__ = [
     "DEFAULT_HYBRID_RETRIEVE_PIPELINE",
     "DEFAULT_LEXICAL_RETRIEVE_PIPELINE",
+    "DEFAULT_NATIVE_PDF_INGEST_PIPELINE",
     "DEFAULT_PDF_INGEST_PIPELINE",
     "DEFAULT_RELEASE_CODE",
     "DEFAULT_RELEASE_DEFINITION",
@@ -68,6 +71,7 @@ __all__ = [
     "UnifiedDOM",
     "build_haystack_async_pipeline",
     "build_haystack_pipeline",
+    "build_slim_outline_roots",
     "chunk_record_to_haystack_document",
     "compile_pipeline",
     "create_haystack_operator_component",

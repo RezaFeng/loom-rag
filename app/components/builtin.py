@@ -19,7 +19,7 @@ from app.components.ontology import (
     build_ontology_ingest_handlers,
     build_ontology_retrieve_handlers,
 )
-from app.components.parsing import PARSING_OPERATOR_SPECS
+from app.components.parsing import PARSING_OPERATOR_SPECS, TaxonomyPoolPort
 from app.components.parsing import build_ingest_handlers as _build_parsing_ingest_handlers
 from app.components.retrieval import (
     RETRIEVAL_OPERATOR_SPECS,
@@ -30,6 +30,8 @@ from app.components.retrieval import (
     VisibilityGateCallback,
 )
 from app.components.retrieval import build_retrieve_handlers as _build_core_retrieve_handlers
+from app.core.enums import QoSPriority
+from app.documents.tagging import ChatCompletionsGateway
 from app.documents.window_runner import (
     CancelCheckCallback,
     PageVisionResolver,
@@ -71,6 +73,9 @@ def build_ingest_handlers(
     save_window_checkpoint: WindowCheckpointSaver | None = None,
     load_latest_window_checkpoint: WindowCheckpointLoader | None = None,
     is_cancelled: CancelCheckCallback | None = None,
+    taxonomy_pool_port: TaxonomyPoolPort | None = None,
+    tag_gateway: ChatCompletionsGateway | None = None,
+    qos_priority: QoSPriority = QoSPriority.P1_FASTTRACK,
 ) -> dict[str, Callable[..., Any]]:
     """构造全部内置入库算子（解析算子 + 本体入库算子）的可执行处理函数映射表。"""
     handlers = _build_parsing_ingest_handlers(
@@ -89,6 +94,9 @@ def build_ingest_handlers(
         save_window_checkpoint=save_window_checkpoint,
         load_latest_window_checkpoint=load_latest_window_checkpoint,
         is_cancelled=is_cancelled,
+        taxonomy_pool_port=taxonomy_pool_port,
+        tag_gateway=tag_gateway,
+        qos_priority=qos_priority,
     )
     handlers.update(build_ontology_ingest_handlers())
     return handlers

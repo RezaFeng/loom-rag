@@ -6,11 +6,24 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
 from app.core.enums import BBoxPrecision, ContentLayer, DocRelationType
 from app.utils.html_table import TableGrid
+
+_OUTLINE_SKELETON_KINDS = frozenset({"heading", "table", "figure", "chart", "formula", "seal"})
+
+
+def _estimate_node_tokens(node: DOMNode) -> int:
+    """估算单个 DOM 节点正文的 Token 数量。"""
+    return max(0, (len(node.text) + 1) // 2) if node.text else 0
+
+
+def _is_outline_skeleton_node(node: DOMNode) -> bool:
+    """判断节点是否属于导航目录骨架（标题/表/图/公式/印章，或含子节点/资产引用）。"""
+    return node.kind in _OUTLINE_SKELETON_KINDS or bool(node.children) or bool(node.asset_ref)
 
 
 @dataclass(frozen=True)
@@ -123,8 +136,14 @@ class DOMNode:
         self,
         chunk_ranges: dict[str, tuple[int, int]] | None = None,
     ) -> dict[str, Any]:
-        """将当前节点及子树序列化为不含正文与表格明细的轻量导航目录骨架。"""
-        est_tokens = max(0, (len(self.text) + 1) // 2) if self.text else 0
+        """将当前节点及子树序列化为不含正文、表格明细与纯正文叶子的轻量导航目录骨架。"""
+        est_tokens = _estimate_node_tokens(self)
+        slim_children: list[dict[str, Any]] = []
+        for child in self.children:
+            if _is_outline_skeleton_node(child):
+                slim_children.append(child.to_slim_outline_dict(chunk_ranges))
+            else:
+                est_tokens += _estimate_node_tokens(child)
         payload: dict[str, Any] = {
             "node_id": self.node_id,
             "parent_id": self.parent_id,
@@ -136,7 +155,7 @@ class DOMNode:
             "bbox": list(self.bbox),
             "precision": str(self.precision),
             "token_count": est_tokens,
-            "children": [child.to_slim_outline_dict(chunk_ranges) for child in self.children],
+            "children": slim_children,
         }
         if chunk_ranges and self.node_id in chunk_ranges:
             start_idx, end_idx = chunk_ranges[self.node_id]
@@ -145,6 +164,47 @@ class DOMNode:
         if self.asset_ref:
             payload["asset_ref"] = self.asset_ref
         return payload
+
+
+def build_slim_outline_roots(
+    root_nodes: Sequence[DOMNode],
+    chunk_ranges: dict[str, tuple[int, int]] | None = None,
+    *,
+    doc_title: str = "",
+) -> list[dict[str, Any]]:
+    """构造瘦身后的顶层目录骨架列表；若整篇无标题/表格/图件则生成单个紧凑根摘要骨架。"""
+    if not root_nodes:
+        return []
+    slim_roots: list[dict[str, Any]] = [node.to_slim_outline_dict(chunk_ranges) for node in root_nodes if _is_outline_skeleton_node(node)]
+    if slim_roots:
+        return slim_roots
+
+    total_tokens = 0
+    merged_range: tuple[int, int] | None = None
+    for node in root_nodes:
+        total_tokens += _estimate_node_tokens(node)
+        if chunk_ranges and node.node_id in chunk_ranges:
+            span = chunk_ranges[node.node_id]
+            merged_range = span if merged_range is None else (min(merged_range[0], span[0]), max(merged_range[1], span[1]))
+
+    first = root_nodes[0]
+    summary: dict[str, Any] = {
+        "node_id": first.node_id,
+        "parent_id": None,
+        "kind": "section",
+        "title": doc_title or "正文",
+        "level": 1,
+        "layer": str(first.layer),
+        "page_no": first.page_no,
+        "bbox": list(first.bbox),
+        "precision": str(first.precision),
+        "token_count": total_tokens,
+        "children": [],
+    }
+    if merged_range is not None:
+        summary["chunk_start"] = merged_range[0]
+        summary["chunk_end"] = merged_range[1]
+    return [summary]
 
 
 @dataclass(frozen=True)

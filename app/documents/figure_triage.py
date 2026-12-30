@@ -83,6 +83,14 @@ _PHOTO_CUE_PATTERN = re.compile(
     re.IGNORECASE,
 )
 _WHITESPACE_COLLAPSE_PATTERN = re.compile(r"\s+")
+_SVG_TEXT_TAG_PATTERN = re.compile(r"<(?:text|tspan)\b[^>]*>(.*?)</(?:text|tspan)>", re.IGNORECASE | re.DOTALL)
+_HTML_TAG_STRIP_PATTERN = re.compile(r"<[^>]+>")
+_PNG_SIG = b"\x89PNG\r\n\x1a\n"
+_PNG_IEND = b"IEND\xaeB`\x82"
+_EMF_MAX_RECORDS = 4_096
+_EMF_REC_GDICOMMENT = 70
+_EMF_REC_EXTTEXTOUTA = 83
+_EMF_REC_EXTTEXTOUTW = 84
 
 
 class FigureTier(StrEnum):
@@ -183,6 +191,91 @@ def _sniff_vector_metafile(image_bytes: bytes, mime_type: str) -> tuple[bool, in
         return True, 0, 0
 
     return False, 0, 0
+
+
+def _join_vector_text_fragments(fragments: list[str]) -> str:
+    """合并 EMF/SVG 断行文本片段：去除相邻重复重影，中文直接拼接、英文保留空格。"""
+    cleaned: list[str] = []
+    for raw in fragments:
+        item = _WHITESPACE_COLLAPSE_PATTERN.sub(" ", raw.replace("\x00", "")).strip()
+        if not item:
+            continue
+        if cleaned and cleaned[-1] == item:
+            continue
+        cleaned.append(item)
+    if not cleaned:
+        return ""
+    out = cleaned[0]
+    for nxt in cleaned[1:]:
+        prev_ch = out[-1]
+        curr_ch = nxt[0]
+        out = f"{out} {nxt}" if prev_ch.isascii() and prev_ch.isalnum() and curr_ch.isascii() and curr_ch.isalnum() else f"{out}{nxt}"
+    return out.strip()
+
+
+def extract_vector_metafile_text(image_bytes: bytes, mime_type: str = "") -> str:
+    """零成本提取 EMF（``EMR_EXTTEXTOUTW/A``）与 SVG（``<text>``）矢量图元内嵌文字或附件名。"""
+    if not image_bytes:
+        return ""
+    norm_mime = mime_type.lower().strip()
+    is_emf = (len(image_bytes) >= 44 and image_bytes[:4] == b"\x01\x00\x00\x00" and image_bytes[40:44] == b" EMF") or "emf" in norm_mime
+    if is_emf and len(image_bytes) >= 44 and image_bytes[:4] == b"\x01\x00\x00\x00":
+        fragments: list[str] = []
+        offset = 0
+        total = len(image_bytes)
+        records_seen = 0
+        while offset + 8 <= total and records_seen < _EMF_MAX_RECORDS:
+            rtype, rsize = struct.unpack_from("<II", image_bytes, offset)
+            if rsize < 8 or offset + rsize > total:
+                break
+            records_seen += 1
+            if rtype == _EMF_REC_EXTTEXTOUTW and rsize >= 76:
+                nchars, off_str = struct.unpack_from("<II", image_bytes, offset + 44)
+                byte_len = nchars * 2
+                if 0 < nchars <= 2_000 and 44 <= off_str and off_str + byte_len <= rsize:
+                    raw_text = image_bytes[offset + off_str : offset + off_str + byte_len].decode("utf-16-le", errors="ignore")
+                    fragments.append(raw_text)
+            elif rtype == _EMF_REC_EXTTEXTOUTA and rsize >= 76:
+                nchars, off_str = struct.unpack_from("<II", image_bytes, offset + 44)
+                if 0 < nchars <= 2_000 and 44 <= off_str and off_str + nchars <= rsize:
+                    raw_text = image_bytes[offset + off_str : offset + off_str + nchars].decode("gb18030", errors="ignore")
+                    fragments.append(raw_text)
+            offset += rsize
+        return _join_vector_text_fragments(fragments)
+
+    head = image_bytes[:1024].lstrip()
+    is_svg = "svg" in norm_mime or head.startswith(b"<svg") or (head.startswith(b"<?xml") and b"<svg" in head)
+    if is_svg:
+        svg_text = image_bytes[:524_288].decode("utf-8", errors="ignore")
+        svg_fragments = [_HTML_TAG_STRIP_PATTERN.sub("", m.group(1)) for m in _SVG_TEXT_TAG_PATTERN.finditer(svg_text)]
+        return _join_vector_text_fragments(svg_fragments)
+    return ""
+
+
+def extract_emf_embedded_png(image_bytes: bytes, *, min_side_px: int = DEFAULT_MIN_SIDE_PX) -> bytes:
+    """从 EMF+ 双模态图元（``EMR_GDICOMMENT``）中解包内嵌 PNG 光栅流，供视觉模型直接识别。"""
+    if len(image_bytes) < 44 or image_bytes[:4] != b"\x01\x00\x00\x00" or image_bytes[40:44] != b" EMF":
+        return b""
+    offset = 0
+    total = len(image_bytes)
+    records_seen = 0
+    while offset + 8 <= total and records_seen < _EMF_MAX_RECORDS:
+        rtype, rsize = struct.unpack_from("<II", image_bytes, offset)
+        if rsize < 8 or offset + rsize > total:
+            break
+        records_seen += 1
+        if rtype == _EMF_REC_GDICOMMENT and rsize > 32:
+            rec_data = image_bytes[offset : offset + rsize]
+            png_start = rec_data.find(_PNG_SIG)
+            if png_start >= 0:
+                png_end = rec_data.find(_PNG_IEND, png_start)
+                if png_end > png_start:
+                    png_bytes = rec_data[png_start : png_end + len(_PNG_IEND)]
+                    with contextlib.suppress(Exception), Image.open(io.BytesIO(png_bytes)) as img:
+                        if img.width >= min_side_px and img.height >= min_side_px:
+                            return png_bytes
+        offset += rsize
+    return b""
 
 
 def _sniff_raster_mime(image_bytes: bytes, fallback: str = "image/png") -> str:
@@ -554,9 +647,21 @@ def classify_figure_tier(
     has_ocr_cue = bool(_OCR_TABLE_CUE_PATTERN.search(combined_context))
     has_photo_cue = bool(_PHOTO_CUE_PATTERN.search(combined_context))
 
-    # 无法在本地光栅化的纯 WMF/EMF/SVG 矢量图元：保留题注与上下文占位，禁止向 HTTP 视觉接口发送非法二进制格式
+    # 无法在本地光栅化的纯 WMF/EMF/SVG 矢量图元：优先零成本提取内嵌文字/附件名，其余保留题注占位
     is_unrasterized_vector = metrics.is_vector_metafile and metrics.shannon_entropy == 0.0 and metrics.edge_density == 0.0
     if is_unrasterized_vector:
+        embedded_vec_text = extract_vector_metafile_text(candidate.image_bytes, candidate.mime_type)
+        if embedded_vec_text:
+            return FigureTriageDecision(
+                asset_id=candidate.asset_id,
+                tier=FigureTier.ZERO_COST_XML,
+                preferred_provider="none",
+                salience_score=salience,
+                reason="vector_metafile_embedded_text",
+                qos_weight=WEIGHT_ZERO_COST,
+                max_tokens=0,
+                budget_downgraded=False,
+            )
         if metrics.width > 0 and metrics.height > 0 and metrics.area < DEFAULT_CAPTIONED_MIN_AREA_PX and not has_explicit_caption:
             return FigureTriageDecision(
                 asset_id=candidate.asset_id,
@@ -822,8 +927,8 @@ def plan_document_figure_budget(
             if vlm_allocated < safe_max_vlm:
                 vlm_allocated += 1
                 vision_allocated += 1
-            elif dec.tier == FigureTier.VLM_DIAGRAM:
-                # VLM 配额耗尽但总视觉配额尚有余量：将工程示意图平滑降级至轻量 OCR 提取图中文字标注
+            elif dec.tier == FigureTier.VLM_DIAGRAM or not cand_by_id[aid].caption.strip():
+                # VLM 配额耗尽但总视觉配额尚有余量：工程图或无题注图片平滑降级至轻量 OCR 提取文字，避免空占位
                 vision_allocated += 1
                 final_decisions[aid] = replace(
                     dec,
@@ -997,6 +1102,8 @@ __all__ = [
     "analyze_image_metrics",
     "build_figure_prompt",
     "classify_figure_tier",
+    "extract_emf_embedded_png",
+    "extract_vector_metafile_text",
     "plan_document_figure_budget",
     "prepare_vlm_image_bytes",
 ]

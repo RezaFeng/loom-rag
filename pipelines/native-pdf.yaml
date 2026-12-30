@@ -1,5 +1,5 @@
 kind: ingest
-name: pdf-multimodal
+name: native-pdf
 version: 1
 input: source_ref/v1
 nodes:
@@ -9,27 +9,35 @@ nodes:
   - id: probed
     op: page.probe@1.0.0
     from: pages
-  - id: resolved
-    op: vision.resolve@1.0.0
-    from: probed
-    with:
-      window_pages: 32
-      mixed_missing: strict
   - id: tree
     op: dom.assemble@1.0.0
-    from: resolved
+    from: probed
+    with:
+      allow_partial_vision: true
   - id: repaired
     op: structure.repair@1.0.0
     from: tree
+  - id: tables
+    op: table.normalize@1.0.0
+    from: repaired
+    with:
+      split_kv_headers: true
+      stitch_cross_page_tables: true
+      drop_empty_tables: false
   - id: chunks
     op: chunk.hybrid@1.0.0
-    from: repaired
+    from: tables
     with:
       target_tokens: 640
       max_table_rows_per_chunk: 12
+  - id: tagged
+    op: tag.skeleton@1.0.0
+    from:
+      - tables
+      - chunks
   - id: bundle
     op: index.prepare@1.0.0
     from:
-      - repaired
-      - chunks
+      - tables
+      - tagged
 output: bundle

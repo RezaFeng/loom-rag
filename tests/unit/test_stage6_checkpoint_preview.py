@@ -356,7 +356,7 @@ def test_cooperative_cancellation_in_window_runner_and_vision_resolve() -> None:
     assert isinstance(exc_info.value, CustomException)
     assert processed_windows == [0]
 
-    # 验证 vision.resolve@1.0.0 在窗口边界同样响应 is_cancelled。
+    # 验证 vision.page_parse@1.0.0 在窗口边界同样响应 is_cancelled。
     scan_pages = [DocumentPage(page_no=idx, raw_text="", is_scan_page=True) for idx in range(1, 5)]
     stream = UnifiedDOM(
         doc_title="scan.pdf",
@@ -390,7 +390,7 @@ def test_cooperative_cancellation_in_window_runner_and_vision_resolve() -> None:
         is_cancelled=lambda: vision_cancel["flag"],
     )
     with pytest.raises(RunCancelledError):
-        asyncio.run(handlers["vision.resolve@1.0.0"](stream, {"window_pages": 2}, {}))
+        asyncio.run(handlers["vision.page_parse@1.0.0"](stream, {"window_pages": 2}, {}))
     assert vision_calls == [1, 2]
 
 
@@ -1063,7 +1063,7 @@ def test_vision_resolve_page_based_checkpoint_resume_with_mismatched_window_size
 
     ctx: dict[str, Any] = {}
     out_stream = asyncio.run(
-        handlers["vision.resolve@1.0.0"](
+        handlers["vision.page_parse@1.0.0"](
             stream,
             {"window_pages": 64, "max_window_pixels": 1_000_000_000},
             ctx,

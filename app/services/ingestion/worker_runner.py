@@ -15,7 +15,7 @@ import os
 import threading
 import time
 from collections.abc import Awaitable, Callable
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, field
 from typing import Any
 
 import httpx
@@ -36,7 +36,6 @@ from app.core.transitions import Clock, default_clock, normalize_clock_time
 from app.documents.decoders import DocumentFormat, detect_document_format
 from app.documents.docpack import build_indexed_zip64_docpack
 from app.documents.table_store import DEFAULT_MIN_STRUCTURED_TABLE_ROWS
-from app.documents.tagging import tag_document_with_llm_skeleton
 from app.documents.window_runner import (
     RunCancelledError,
     WindowBudgetConfig,
@@ -55,7 +54,7 @@ from app.models.document import KbDocument, KbDocVersion, KbIngestRun
 from app.models.release import KbRelease
 from app.ontology.quality_gate import compute_clause_fingerprint
 from app.pipelines.compiler import compile_pipeline
-from app.pipelines.contracts import ChunkRecord, DOMNode, SourceRef, UnifiedDOM
+from app.pipelines.contracts import ChunkRecord, DOMNode, SourceRef, UnifiedDOM, build_slim_outline_roots
 from app.pipelines.executor import execute_pipeline
 from app.pipelines.templates import (
     DEFAULT_IMAGE_INGEST_PIPELINE,
@@ -1057,6 +1056,25 @@ async def run_ingest_worker_job(
         if not await _renew_once(stage="parsing", progress_pct=30):
             raise WorkerFencedError(fenced_reason or "fenced_before_parsing")
 
+        cached_taxonomy_pool: list[Any] | None = None
+
+        async def _taxonomy_pool_port(_ctx: dict[str, Any]) -> list[Any]:
+            nonlocal cached_taxonomy_pool
+            if cached_taxonomy_pool is None:
+                async with session_factory() as tax_db:
+                    cached_taxonomy_pool = list(
+                        await load_effective_taxonomy_pool(
+                            tax_db,
+                            tenant_id=tenant_id,
+                            kb_id=kb_id,
+                        ),
+                    )
+            return cached_taxonomy_pool
+
+        llm_tagging_enabled = bool(getattr(cfg, "KB_LLM_TAGGING_ENABLED", False))
+        tag_gateway = effective_gateway if llm_tagging_enabled else None
+        llm_tagging_model_name = str(getattr(cfg, "MODEL_LLM_TAGGING_NAME", "llm-tagging-default") or "llm-tagging-default")
+
         ingest_handlers = build_ingest_handlers(
             doc_title=doc_title,
             tenant_id=tenant_id,
@@ -1073,6 +1091,9 @@ async def run_ingest_worker_job(
             save_window_checkpoint=_save_window_checkpoint,
             load_latest_window_checkpoint=_load_latest_window_checkpoint,
             is_cancelled=_is_cancelled_or_fenced,
+            taxonomy_pool_port=_taxonomy_pool_port,
+            tag_gateway=tag_gateway,
+            qos_priority=priority,
         )
 
         async def _ontology_link_port(target_chunks: list[ChunkRecord], _ctx: dict[str, Any]) -> dict[str, Any]:
@@ -1096,6 +1117,8 @@ async def run_ingest_worker_job(
             "max_vision_pages": int(getattr(cfg, "MODEL_VISION_MAX_PAGES_PER_DOC", 500)),
             "max_vision_elements": int(getattr(cfg, "MODEL_VISION_MAX_ELEMENTS_PER_DOC", 48)),
             "max_vlm_elements": int(getattr(cfg, "MODEL_VISION_MAX_VLM_ELEMENTS_PER_DOC", 24)),
+            "llm_tagging_enabled": llm_tagging_enabled,
+            "llm_tagging_model_name": llm_tagging_model_name,
             "on_heartbeat": _on_heartbeat,
             "on_window_checkpoint": _on_window_checkpoint,
             "save_window_checkpoint": _save_window_checkpoint,
@@ -1127,59 +1150,6 @@ async def run_ingest_worker_job(
         dom: UnifiedDOM = bundle["dom"]
         chunks: list[ChunkRecord] = list(bundle["chunks"])
 
-        # 基于知识库可配置标签池执行确定性/有界骨架打标（空标签池时不臆造业务标签，仅保留显式标签与通用结构属性）
-        async with session_factory() as tax_db:
-            taxonomy_pool = await load_effective_taxonomy_pool(
-                tax_db,
-                tenant_id=tenant_id,
-                kb_id=kb_id,
-            )
-        llm_tagging_enabled = bool(getattr(cfg, "KB_LLM_TAGGING_ENABLED", False))
-        tag_gateway = effective_gateway if llm_tagging_enabled else None
-        headings = [node.title for node in dom.root_nodes if node.title]
-        sample_excerpt = "\n".join(c.raw_text for c in chunks[:3] if c.raw_text)[:1200]
-        tag_res = await tag_document_with_llm_skeleton(
-            title=dom.doc_title or doc_title,
-            headings=headings,
-            sample_excerpt=sample_excerpt,
-            tenant_id=tenant_id,
-            kb_id=kb_id,
-            sections=dom.root_nodes,
-            std_series_key=dom.std_series_key,
-            taxonomy_pool=taxonomy_pool,
-            model_gateway=tag_gateway,
-            priority=priority,
-            model_name=str(getattr(cfg, "MODEL_LLM_TAGGING_NAME", "llm-tagging-default") or "llm-tagging-default"),
-        )
-        for dim, vals in tag_res.document_tags.items():
-            existing = dom.tags.setdefault(dim, [])
-            for val in vals:
-                if val not in existing:
-                    existing.append(val)
-        doc_facets = [f"{dim}:{val}" for dim, vals in tag_res.document_tags.items() for val in vals]
-        section_tags_by_id = {sec.node_id: sec.tags for sec in tag_res.sections}
-        node_to_section_id: dict[str, str] = {}
-
-        def _map_section_descendants(node_obj: Any, root_sec_id: str) -> None:
-            nid = getattr(node_obj, "node_id", None)
-            if nid:
-                node_to_section_id[str(nid)] = root_sec_id
-            for child in getattr(node_obj, "children", None) or []:
-                _map_section_descendants(child, root_sec_id)
-
-        for root_node in dom.root_nodes:
-            if getattr(root_node, "kind", None) == "heading" and root_node.node_id in section_tags_by_id:
-                _map_section_descendants(root_node, root_node.node_id)
-
-        updated_chunks: list[ChunkRecord] = []
-        for chunk in chunks:
-            sec_id = node_to_section_id.get(chunk.node_id) or node_to_section_id.get(chunk.parent_node_id or "") or ""
-            sec_tags = section_tags_by_id.get(sec_id) or {}
-            sec_facets = [f"{dim}:{val}" for dim, vals in sec_tags.items() for val in vals]
-            merged = list(dict.fromkeys([*caller_tags, *sec_facets])) if sec_facets else list(dict.fromkeys([*chunk.tag_facets, *doc_facets]))
-            updated_chunks.append(replace(chunk, tag_facets=merged))
-        chunks = updated_chunks
-
         all_warnings: list[dict[str, Any]] = [*precheck_warnings, *dom.warnings]
         operator_traces = [trace.to_dict() for trace in traces]
         schema_versions = {
@@ -1203,7 +1173,7 @@ async def run_ingest_worker_job(
             "std_series_key": dom.std_series_key,
             "std_year": dom.std_year,
             "is_draft": dom.is_draft,
-            "root_nodes": [node.to_slim_outline_dict(chunk_ranges) for node in dom.root_nodes],
+            "root_nodes": build_slim_outline_roots(dom.root_nodes, chunk_ranges, doc_title=dom.doc_title),
             "page_probes": [asdict(probe) for probe in dom.page_probes],
         }
         dom_archive_payload: dict[str, Any] = {

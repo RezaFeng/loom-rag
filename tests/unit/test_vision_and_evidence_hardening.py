@@ -17,7 +17,7 @@ from alembic.config import Config
 from PIL import Image
 from sqlalchemy import select
 
-from app.components.parsing import _vision_page_result_to_resolved
+from app.components.parsing.vision_common import vision_page_result_to_resolved
 from app.core.enums import BBoxPrecision, ContentLayer
 from app.db import session as db_session
 from app.documents.decoders import slice_sub_pdf
@@ -212,7 +212,7 @@ def test_paddle_and_mineru_labels_toc_demotion_and_footnote_group_bbox() -> None
         object_key="raw/caption.png",
     )
     accumulator = _WindowedDOMAccumulator(raw_dom, source=source_ref, doc_title="注脚留存测试")
-    attached = accumulator._apply_vision_resolution(page_4, _vision_page_result_to_resolved(orphan_caption_res))
+    attached = accumulator._apply_vision_resolution(page_4, vision_page_result_to_resolved(orphan_caption_res))
     assert attached is True
     dom_built = accumulator.finalize()
 

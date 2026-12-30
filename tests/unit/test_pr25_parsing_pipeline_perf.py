@@ -19,7 +19,8 @@ from bs4 import BeautifulSoup
 from PIL import Image, ImageDraw
 
 from app.components.ontology import build_ontology_handlers
-from app.components.parsing import _stitch_cross_page_tables, build_ingest_handlers
+from app.components.parsing import build_ingest_handlers
+from app.components.parsing.structure import stitch_cross_page_tables
 from app.core.custom_exception import CustomException
 from app.core.enums import BBoxPrecision, ContentLayer, DocRelationType, OntologyReviewStatus, OntologyVerifyVerdict
 from app.documents.decoders import (
@@ -638,7 +639,7 @@ def test_table_grid_kv_split_stitching_and_html_table_equivalence() -> None:
     assert grid_bs4.title == grid_lxml.title
     assert grid_bs4.header_row_expanded() == grid_bs4.to_expanded_rows()[0]
 
-    # 2. append_grid（含 ^ 续行与不含 ^ 续行）+ _stitch_cross_page_tables
+    # 2. append_grid（含 ^ 续行与不含 ^ 续行）+ stitch_cross_page_tables
     g1 = TableGrid(
         num_rows=3,
         num_cols=3,
@@ -691,7 +692,7 @@ def test_table_grid_kv_split_stitching_and_html_table_equivalence() -> None:
             DOMNode(node_id="n2", parent_id=None, kind="table", title="续表", text="", page_no=2, table_grid=g2),
         ],
     )
-    assert _stitch_cross_page_tables(dom_stitch) == 1
+    assert stitch_cross_page_tables(dom_stitch) == 1
     assert len(dom_stitch.root_nodes) == 1
     assert "G2 | P3 | 30" in dom_stitch.root_nodes[0].text
 
@@ -971,7 +972,7 @@ def test_vision_resolve_clears_page_image_bytes_and_pdf_table_gating() -> None:
         build_uid="b1",
         vision_resolver=_stub_vision,
     )
-    out_dom = asyncio.run(handlers["vision.resolve@1.0.0"](raw_dom, {"window_pages": 8}, {}))
+    out_dom = asyncio.run(handlers["vision.page_parse@1.0.0"](raw_dom, {"window_pages": 8}, {}))
     assert out_dom.pages[0].vision_text == "视觉识别正文内容"
     assert out_dom.pages[0].image_bytes is None
 

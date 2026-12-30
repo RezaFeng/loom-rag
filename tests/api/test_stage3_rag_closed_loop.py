@@ -422,7 +422,10 @@ def test_precheck_mixed_pdf_isolation_dify_and_admin_endpoints(isolated_db: Path
         assert ops_resp.status_code == 200
         op_ids = {item["op_id"] for item in ops_resp.json()["data"]}
         assert "recall.bm25@1.0.0" in op_ids
-        assert "index.write@1.0.0" in op_ids
+        assert "vision.page_parse@1.0.0" in op_ids
+        assert "vision.figure_parse@1.0.0" in op_ids
+        assert "table.normalize@1.0.0" in op_ids
+        assert "tag.skeleton@1.0.0" in op_ids
 
         validate_resp = client.post(
             "/v1/admin/releases/validate",

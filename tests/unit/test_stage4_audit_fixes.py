@@ -90,7 +90,7 @@ def _build_scanned_pdf(page_count: int = 4) -> bytes:
 def test_vision_resolve_renews_heartbeat_passes_unmodified_bytes_and_wires_prefer_layout(
     tmp_path: Path,
 ) -> None:
-    """验证 vision.resolve@1.0.0 按窗口触发心跳续期、透传未篡改页面字节及 page_no/model_ver/prefer_layout 路由。"""
+    """验证 vision.page_parse@1.0.0 按窗口触发心跳续期、透传未篡改页面字节及 page_no/model_ver/prefer_layout 路由。"""
     raw_pdf_bytes = _build_scanned_pdf(page_count=5)
     source = _make_source("multi_scan.pdf", raw_pdf_bytes, "application/pdf")
 
@@ -168,7 +168,7 @@ def test_vision_resolve_renews_heartbeat_passes_unmodified_bytes_and_wires_prefe
 
     probed = handlers["page.probe@1.0.0"](stream, {}, ctx)
     resolved = asyncio.run(
-        handlers["vision.resolve@1.0.0"](
+        handlers["vision.page_parse@1.0.0"](
             probed,
             {
                 "window_pages": 2,
@@ -182,7 +182,7 @@ def test_vision_resolve_renews_heartbeat_passes_unmodified_bytes_and_wires_prefe
     # 1. 5 页按 window_pages=2 分为 3 窗（1..2, 3..4, 5..5），每窗边界必须触发心跳续期
     assert len(heartbeat_events) == 3
     assert [(ev["page_start"], ev["page_end"]) for ev in heartbeat_events] == [(1, 2), (3, 4), (5, 5)]
-    assert all(ev["stage"] == "vision.resolve" for ev in heartbeat_events)
+    assert all(ev["stage"] == "vision.page_parse" for ev in heartbeat_events)
 
     # 2. prefer_layout=True 必须路由至 MinerU，逐页光栅化独立页面图像并按真实块级结果回写
     assert paddle_payloads == []
@@ -210,7 +210,7 @@ def test_vision_resolve_renews_heartbeat_passes_unmodified_bytes_and_wires_prefe
     }
     probed_repeat = handlers["page.probe@1.0.0"](stream_repeat, {}, ctx_repeat)
     resolved_repeat = asyncio.run(
-        handlers["vision.resolve@1.0.0"](
+        handlers["vision.page_parse@1.0.0"](
             probed_repeat,
             {
                 "window_pages": 2,
@@ -239,7 +239,7 @@ def test_vision_resolve_renews_heartbeat_passes_unmodified_bytes_and_wires_prefe
     )
     probed_default = handlers["page.probe@1.0.0"](stream_default, {}, {})
     resolved_default = asyncio.run(
-        handlers["vision.resolve@1.0.0"](
+        handlers["vision.page_parse@1.0.0"](
             probed_default,
             {
                 "window_pages": 2,
@@ -317,7 +317,7 @@ def test_document_service_wires_heartbeat_and_prefer_layout_into_claimed_ingest(
 
     monkeypatch.setattr(worker_runner_mod, "renew_lease_and_progress", _counting_renew)
 
-    # 发布一条在 vision.resolve@1.0.0 上开启 prefer_layout=True 的入库流水线
+    # 发布一条在 vision.page_parse@1.0.0 上开启 prefer_layout=True 的入库流水线
     layout_pdf_pipeline = {
         **DEFAULT_PDF_INGEST_PIPELINE,
         "name": "pdf-layout-prefer",
@@ -331,7 +331,7 @@ def test_document_service_wires_heartbeat_and_prefer_layout_into_claimed_ingest(
                         "prefer_layout": True,
                     },
                 }
-                if node["op"] == "vision.resolve@1.0.0"
+                if node["op"] == "vision.page_parse@1.0.0"
                 else dict(node)
             )
             for node in DEFAULT_PDF_INGEST_PIPELINE["nodes"]
@@ -618,7 +618,7 @@ def test_resolve_pipeline_reference_and_native_pdf_yaml_parity() -> None:
     assert isinstance(resolved_hybrid, dict)
     assert isinstance(resolved_lexical, dict)
     assert resolved_pdf["name"] == "pdf-multimodal"
-    assert resolved_native["name"] == "pdf-multimodal"
+    assert resolved_native["name"] == "native-pdf"
     assert resolved_hybrid["name"] == DEFAULT_HYBRID_RETRIEVE_PIPELINE["name"]
     assert resolved_lexical["name"] == DEFAULT_LEXICAL_RETRIEVE_PIPELINE["name"]
     assert "enterprise-hybrid" in RETRIEVE_PIPELINE_TEMPLATES
@@ -641,18 +641,20 @@ def test_resolve_pipeline_reference_and_native_pdf_yaml_parity() -> None:
     assert bad_ver_exc.value.status_code == 400
     assert bad_ver_exc.value.custom_code == 40020
 
-    # 4. pipelines/native-pdf.yaml 与 INGEST_PIPELINE_TEMPLATES["native-pdf"] 名称及编译摘要 100% 一致
+    # 4. pipelines/native-pdf.yaml 与 INGEST_PIPELINE_TEMPLATES["native-pdf"] 名称及编译摘要 100% 一致，且独立于 pdf-multimodal
     native_yaml_obj = yaml.safe_load(raw_yaml)
-    assert native_yaml_obj["name"] == INGEST_PIPELINE_TEMPLATES["native-pdf"]["name"] == "pdf-multimodal"
+    assert native_yaml_obj["name"] == INGEST_PIPELINE_TEMPLATES["native-pdf"]["name"] == "native-pdf"
     compiled_native_yaml = compile_pipeline(raw_yaml, registry=registry)
     compiled_native_tpl = compile_pipeline(INGEST_PIPELINE_TEMPLATES["native-pdf"], registry=registry)
     compiled_native_ref = compile_pipeline(resolve_pipeline_reference("native-pdf@1"), registry=registry)
+    compiled_pdf_tpl = compile_pipeline(DEFAULT_PDF_INGEST_PIPELINE, registry=registry)
     assert compiled_native_yaml.compiled_digest == compiled_native_tpl.compiled_digest
     assert compiled_native_ref.compiled_digest == compiled_native_tpl.compiled_digest
+    assert compiled_native_tpl.compiled_digest != compiled_pdf_tpl.compiled_digest
 
     # 5. pipelines/default-release.yaml 含模板引用字符串，经 releases 域公开入口可直接完整编译校验
     default_release_yaml = yaml.safe_load((_PIPELINES_DIR / "default-release.yaml").read_text(encoding="utf-8"))
-    assert validate_single_pipeline(default_release_yaml["ingest_routes"]["application/pdf"]).compiled_digest == compiled_native_tpl.compiled_digest
+    assert validate_single_pipeline(default_release_yaml["ingest_routes"]["application/pdf"]).compiled_digest == compiled_pdf_tpl.compiled_digest
     assert (
         validate_single_pipeline(default_release_yaml["retrieve_profiles"]["default"]).compiled_digest
         == compile_pipeline(
@@ -667,7 +669,7 @@ def test_resolve_pipeline_reference_and_native_pdf_yaml_parity() -> None:
             registry=registry,
         ).compiled_digest
     )
-    assert validate_single_pipeline("pdf-multimodal@1").compiled_digest == compiled_native_tpl.compiled_digest
+    assert validate_single_pipeline("pdf-multimodal@1").compiled_digest == compiled_pdf_tpl.compiled_digest
     assert validate_single_pipeline("enterprise-hybrid@1").kind == "retrieve"
 
 

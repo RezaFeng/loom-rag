@@ -180,10 +180,13 @@ def test_e2e_pdf_ofd_family_dag_furniture_demotion_vision_and_retrieve(isolated_
         assert trace_ops == [
             "pdf.decode@1.0.0",
             "page.probe@1.0.0",
-            "vision.resolve@1.0.0",
+            "vision.page_parse@1.0.0",
             "dom.assemble@1.0.0",
             "structure.repair@1.0.0",
+            "vision.figure_parse@1.0.0",
+            "table.normalize@1.0.0",
             "chunk.hybrid@1.0.0",
+            "tag.skeleton@1.0.0",
             "index.prepare@1.0.0",
         ]
         assert checkpoint["vision_metrics"]["vision_pages_total"] == 1
@@ -298,10 +301,13 @@ def test_e2e_image_family_octet_stream_auto_routing_png_and_multipage_tiff(isola
         assert [t["op"] for t in png_run["checkpoint"]["operator_traces"]] == [
             "image.decode@1.0.0",
             "page.probe@1.0.0",
-            "vision.resolve@1.0.0",
+            "vision.page_parse@1.0.0",
             "dom.assemble@1.0.0",
             "structure.repair@1.0.0",
+            "vision.figure_parse@1.0.0",
+            "table.normalize@1.0.0",
             "chunk.hybrid@1.0.0",
+            "tag.skeleton@1.0.0",
             "index.prepare@1.0.0",
         ]
         assert png_run["checkpoint"]["vision_metrics"]["provider_calls"] == 1
@@ -376,7 +382,7 @@ def test_e2e_office_doc_family_docx_shell_scan_and_ppt_notes(isolated_db: Path) 
         app.state.vision_registry.register(PaddleOCRProvider(transport=_mock_paddle))
         hdrs = _headers("tenant-stage4-office", "kb-stage4-office")
 
-        # 1. 壳套图 .docx -> office-document DAG -> vision.resolve
+        # 1. 壳套图 .docx -> office-document DAG -> vision.page_parse
         docx_bytes = build_docx_shell_scan_bytes(_make_png(b"stage4-docx-shell"))
         resp_docx = client.post(
             "/v1/documents?wait_timeout_ms=10000",
@@ -394,10 +400,13 @@ def test_e2e_office_doc_family_docx_shell_scan_and_ppt_notes(isolated_db: Path) 
         assert [t["op"] for t in docx_run["checkpoint"]["operator_traces"]] == [
             "office.decode@1.0.0",
             "page.probe@1.0.0",
-            "vision.resolve@1.0.0",
+            "vision.page_parse@1.0.0",
             "dom.assemble@1.0.0",
             "structure.repair@1.0.0",
+            "vision.figure_parse@1.0.0",
+            "table.normalize@1.0.0",
             "chunk.hybrid@1.0.0",
+            "tag.skeleton@1.0.0",
             "index.prepare@1.0.0",
         ]
         assert len(ocr_calls) == 1
@@ -467,8 +476,10 @@ def test_e2e_spreadsheet_family_xlsx_xlsb_and_csv_dags(isolated_db: Path) -> Non
         "sheet.decode@1.0.0",
         "page.probe@1.0.0",
         "dom.assemble@1.0.0",
-        "structure.repair@1.0.0",
+        "vision.figure_parse@1.0.0",
+        "table.normalize@1.0.0",
         "chunk.hybrid@1.0.0",
+        "tag.skeleton@1.0.0",
         "index.prepare@1.0.0",
     ]
 
@@ -549,7 +560,9 @@ def test_e2e_markup_text_family_markdown_and_html_dags(isolated_db: Path) -> Non
         "page.probe@1.0.0",
         "dom.assemble@1.0.0",
         "structure.repair@1.0.0",
+        "table.normalize@1.0.0",
         "chunk.hybrid@1.0.0",
+        "tag.skeleton@1.0.0",
         "index.prepare@1.0.0",
     ]
 
