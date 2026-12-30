@@ -69,6 +69,7 @@ from app.services.evidence.visibility import (
     resolve_visible_document,
 )
 from app.services.publication.chunk_loader import load_build_chunks
+from app.services.vocabulary import build_kb_taxonomy_summary
 from app.services.vocabulary.governance import (
     load_certified_terms_and_matched_processes,
     verify_process,
@@ -79,6 +80,8 @@ _PAGE_RANGE_STR_PATTERN = re.compile(r"^\s*(\d+)(?:\s*[-:,~]\s*(\d+))?\s*$")
 
 _OUTLINE_PART_SIZE = 50
 _DEFAULT_CURSOR_TTL_SECONDS = 3600
+_KB_LIST_KBS_MAX_TOKENS_BUDGET = 3000
+_KB_LIST_KBS_MAX_CHARS_BUDGET = 12000
 _VISIBLE_BODY_LAYERS = frozenset({ContentLayer.BODY.value, "BODY", ""})
 
 
@@ -1745,11 +1748,16 @@ def _render_tool_text(tool_name: str, payload: dict[str, Any]) -> str:
         lines = [f"共 {len(items)} 个已授权知识库（默认库：{payload.get('default_kb_id')}）："]
         for item in items:
             mark = " [默认]" if item.get("is_default") else ""
-            lines.append(
+            base_line = (
                 f"- {item.get('kb_id')}（{item.get('name')}）{mark}：{item.get('doc_count', 0)} 文档 / "
-                f"{item.get('chunk_count', 0)} 切片 / {item.get('table_count', 0)} 表格",
+                f"{item.get('chunk_count', 0)} 切片 / {item.get('table_count', 0)} 表格"
             )
-        return "\n".join(lines)
+            dim_preview = _format_taxonomy_summary_brief(item.get("taxonomy_summary"))
+            lines.append(f"{base_line}；标签维度：{dim_preview}" if dim_preview else base_line)
+        rendered = "\n".join(lines)
+        if _estimate_tokens(rendered) > _KB_LIST_KBS_MAX_TOKENS_BUDGET:
+            rendered, _ = _truncate_to_token_budget(rendered, _KB_LIST_KBS_MAX_TOKENS_BUDGET)
+        return rendered
 
     if tool_name == "kb_verify_process":
         verdict = str(payload.get("verdict") or "VERIFIED")
@@ -1770,6 +1778,117 @@ def _render_tool_text(tool_name: str, payload: dict[str, Any]) -> str:
     return json.dumps(payload, ensure_ascii=False)
 
 
+def _format_taxonomy_summary_brief(summary: Any) -> str:
+    """将单个知识库的 taxonomy_summary 压缩为简短可读的维度标签预览串。"""
+    if not isinstance(summary, dict):
+        return ""
+    raw_dims = summary.get("dimensions")
+    parts: list[str] = []
+    if isinstance(raw_dims, list):
+        for dim_entry in raw_dims[:4]:
+            if not isinstance(dim_entry, dict):
+                continue
+            dim_name = str(dim_entry.get("dimension") or dim_entry.get("name") or "").strip()
+            if not dim_name:
+                continue
+            raw_vals = dim_entry.get("top_values") or dim_entry.get("values") or []
+            val_strs: list[str] = []
+            if isinstance(raw_vals, list):
+                for val_entry in raw_vals[:3]:
+                    if isinstance(val_entry, dict):
+                        v_name = str(val_entry.get("value") or val_entry.get("canonical_name") or val_entry.get("name") or "").strip()
+                        v_cnt = val_entry.get("doc_count", val_entry.get("count"))
+                        if v_name:
+                            val_strs.append(f"{v_name}({v_cnt})" if isinstance(v_cnt, int) else v_name)
+                    elif isinstance(val_entry, str) and val_entry.strip():
+                        val_strs.append(val_entry.strip())
+            if val_strs:
+                parts.append(f"{dim_name}[{', '.join(val_strs)}]")
+    elif isinstance(raw_dims, dict):
+        for dim_name, dim_vals in list(raw_dims.items())[:4]:
+            val_strs = []
+            if isinstance(dim_vals, list):
+                for val_entry in dim_vals[:3]:
+                    if isinstance(val_entry, dict):
+                        v_name = str(val_entry.get("value") or val_entry.get("canonical_name") or "").strip()
+                        v_cnt = val_entry.get("doc_count", val_entry.get("count"))
+                        if v_name:
+                            val_strs.append(f"{v_name}({v_cnt})" if isinstance(v_cnt, int) else v_name)
+                    elif isinstance(val_entry, str) and val_entry.strip():
+                        val_strs.append(val_entry.strip())
+            if val_strs:
+                parts.append(f"{dim_name}[{', '.join(val_strs)}]")
+    return "; ".join(parts)
+
+
+def _trim_single_taxonomy_summary(
+    summary: dict[str, Any],
+    *,
+    max_dimensions: int,
+    max_values_per_dim: int,
+) -> dict[str, Any]:
+    """按有界维度数与每维 Top-N 上限裁剪 taxonomy_summary 并准确累计溢出计数。"""
+    trimmed = dict(summary)
+    raw_dims = summary.get("dimensions")
+    if isinstance(raw_dims, list):
+        kept_dims: list[dict[str, Any]] = []
+        extra_dim_overflow = max(0, len(raw_dims) - max_dimensions)
+        for dim_entry in raw_dims[:max_dimensions]:
+            if not isinstance(dim_entry, dict):
+                continue
+            entry_copy = dict(dim_entry)
+            for val_key in ("values", "top_values"):
+                raw_vals = entry_copy.get(val_key)
+                if isinstance(raw_vals, list) and len(raw_vals) > max_values_per_dim:
+                    dropped = len(raw_vals) - max_values_per_dim
+                    entry_copy[val_key] = raw_vals[:max_values_per_dim]
+                    prev_overflow = int(entry_copy.get("overflow_value_count") or 0)
+                    entry_copy["overflow_value_count"] = prev_overflow + dropped
+                    trimmed["truncated"] = True
+            kept_dims.append(entry_copy)
+        trimmed["dimensions"] = kept_dims
+        if extra_dim_overflow > 0:
+            trimmed["overflow_dimension_count"] = int(trimmed.get("overflow_dimension_count") or 0) + extra_dim_overflow
+            trimmed["truncated"] = True
+    elif isinstance(raw_dims, dict):
+        items_list = list(raw_dims.items())
+        extra_dim_overflow = max(0, len(items_list) - max_dimensions)
+        new_dims: dict[str, Any] = {}
+        for dim_name, dim_vals in items_list[:max_dimensions]:
+            if isinstance(dim_vals, list) and len(dim_vals) > max_values_per_dim:
+                new_dims[dim_name] = dim_vals[:max_values_per_dim]
+                trimmed["truncated"] = True
+            else:
+                new_dims[dim_name] = dim_vals
+        trimmed["dimensions"] = new_dims
+        if extra_dim_overflow > 0:
+            trimmed["overflow_dimension_count"] = int(trimmed.get("overflow_dimension_count") or 0) + extra_dim_overflow
+            trimmed["truncated"] = True
+    return trimmed
+
+
+def _enforce_list_kbs_budget(items: list[dict[str, Any]]) -> None:
+    """在多库或超高基数词表下对 kb_list_kbs 载荷实施渐进式 Token/字符防爆裁剪。"""
+
+    def _within_budget() -> bool:
+        encoded = json.dumps(items, ensure_ascii=False, separators=(",", ":"))
+        return len(encoded) <= _KB_LIST_KBS_MAX_CHARS_BUDGET and _estimate_tokens(encoded) <= _KB_LIST_KBS_MAX_TOKENS_BUDGET
+
+    if _within_budget():
+        return
+    for max_dims, max_vals in ((8, 5), (5, 3), (3, 2), (2, 1), (1, 1), (0, 0)):
+        for item in items:
+            summary = item.get("taxonomy_summary")
+            if isinstance(summary, dict):
+                item["taxonomy_summary"] = _trim_single_taxonomy_summary(
+                    summary,
+                    max_dimensions=max_dims,
+                    max_values_per_dim=max_vals,
+                )
+        if _within_budget():
+            return
+
+
 async def execute_mcp_list_kbs(
     db: AsyncSession,
     *,
@@ -1778,20 +1897,37 @@ async def execute_mcp_list_kbs(
     authorized_kb_ids: frozenset[str],
     args: McpListKbsArgs,
 ) -> dict[str, Any]:
-    """执行 MCP ``kb_list_kbs`` 工具：列出当前连接授权范围内的知识库列表与摘要统计。"""
+    """执行 MCP ``kb_list_kbs`` 工具：列出当前连接授权范围内的知识库列表、摘要统计与有界馆藏标签地图。"""
     rows = await list_knowledge_bases(
         db,
         tenant_id=tenant_id,
         authorized_kb_ids=authorized_kb_ids,
     )
     kw = (args.keyword or "").strip().lower()
-    items: list[dict[str, Any]] = []
+    filtered_rows: list[dict[str, Any]] = []
     for row in rows:
         kid = str(row.get("kb_id") or "")
         name = str(row.get("name") or kid)
         template_name = str(row.get("template_name") or "")
         if kw and kw not in kid.lower() and kw not in name.lower() and kw not in template_name.lower():
             continue
+        filtered_rows.append(row)
+
+    per_dim_limit = 5 if len(filtered_rows) > 8 else 8
+    max_dims = 6 if len(filtered_rows) > 8 else 10
+
+    items: list[dict[str, Any]] = []
+    for row in filtered_rows:
+        kid = str(row.get("kb_id") or "")
+        name = str(row.get("name") or kid)
+        template_name = str(row.get("template_name") or "")
+        taxonomy_summary = await build_kb_taxonomy_summary(
+            db,
+            tenant_id=tenant_id,
+            kb_id=kid,
+            top_values_per_dim=per_dim_limit,
+            max_dimensions=max_dims,
+        )
         items.append(
             {
                 "kb_id": kid,
@@ -1803,8 +1939,10 @@ async def execute_mcp_list_kbs(
                 "active_release_code": str(row.get("active_release_code") or ""),
                 "status": str(row.get("status") or "normal"),
                 "is_default": kid == default_kb_id,
+                "taxonomy_summary": taxonomy_summary,
             },
         )
+    _enforce_list_kbs_budget(items)
     scope_mode = "all_authorized" if ("*" in authorized_kb_ids or len(authorized_kb_ids) > 1) else "single_kb"
     return {
         "default_kb_id": default_kb_id,

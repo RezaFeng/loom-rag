@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
-# @Time    : 2026-12-27 02:40:00
+# @Time    : 2026-12-29 16:30:00
 # @Author  : yangyuexiong
 # @File    : __init__.py
-"""vocabulary 业务域公开能力入口：受控概念词库、同义词扩展、可执行本体治理与确定性流程校验。"""
+"""vocabulary 业务域公开能力入口：受控概念词库、可配置标签词包、同义词审核闭环与可执行本体治理。"""
 
 from app.services.vocabulary.concepts import (
     analyze_document_ontology_impact,
@@ -47,9 +47,23 @@ from app.services.vocabulary.lexicon import (
     LEXICON_SYNONYM_DIMENSION,
     LEXICON_TERM_DIMENSION,
     bootstrap_corpus_lexicon,
+    compute_synonym_pair_fingerprint,
+    extract_document_synonym_candidates,
     list_kb_synonyms,
+    list_lexicon_candidates,
     load_kb_synonyms,
+    match_certified_terms_for_query,
+    review_lexicon_candidate,
     upsert_kb_synonym,
+)
+from app.services.vocabulary.packages import (
+    TAXONOMY_MODULE_CODE,
+    build_kb_taxonomy_summary,
+    export_lexicon_package,
+    import_lexicon_package,
+    load_effective_taxonomy_pool,
+    resolve_kb_inherited_ids,
+    set_kb_inherited_ids,
 )
 from app.services.vocabulary.rules import (
     close_open_approved_rules,
@@ -72,11 +86,14 @@ from app.services.vocabulary.tags import (
 __all__ = [
     "LEXICON_SYNONYM_DIMENSION",
     "LEXICON_TERM_DIMENSION",
+    "TAXONOMY_MODULE_CODE",
     "analyze_document_ontology_impact",
     "bootstrap_corpus_lexicon",
     "bootstrap_document_ontology_advisory",
+    "build_kb_taxonomy_summary",
     "bulk_upsert_lexicon_concepts",
     "close_open_approved_rules",
+    "compute_synonym_pair_fingerprint",
     "create_assertion",
     "create_concept",
     "create_entity",
@@ -87,7 +104,10 @@ __all__ = [
     "delete_canonical_tag_row",
     "dispute_ontology_audit",
     "evaluate_applicability",
+    "export_lexicon_package",
     "extract_candidate_assertions_from_kb",
+    "extract_document_synonym_candidates",
+    "import_lexicon_package",
     "link_chunks_to_ontology",
     "list_assertions",
     "list_canonical_tag_rows",
@@ -96,6 +116,7 @@ __all__ = [
     "list_executable_rules",
     "list_golden_cases",
     "list_kb_synonyms",
+    "list_lexicon_candidates",
     "list_ontology_audits",
     "list_ontology_links",
     "list_ontology_modules",
@@ -103,16 +124,21 @@ __all__ = [
     "load_applicability_rules_for_hits",
     "load_certified_terms_and_matched_processes",
     "load_concept_nodes_and_seeds",
+    "load_effective_taxonomy_pool",
     "load_kb_synonyms",
     "make_tag_concept_code",
+    "match_certified_terms_for_query",
     "propose_and_test_ontology_patch",
     "publish_ontology_patch",
     "query_active_lexicon_concepts",
     "recall_chunks_by_concepts",
     "reconcile_rules_on_document_version_publish",
+    "resolve_kb_inherited_ids",
     "resolve_visible_ontology_kb_ids",
     "review_assertion",
+    "review_lexicon_candidate",
     "rollback_ontology_snapshot",
+    "set_kb_inherited_ids",
     "transition_rule_review_status",
     "update_canonical_tag_row",
     "update_concept",

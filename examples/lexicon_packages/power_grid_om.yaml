@@ -1,0 +1,200 @@
+version: 1
+inherited_kb_ids: []
+tags:
+  - dimension: doc_type
+    canonical_name: 安全规程
+    aliases:
+      - 安规
+      - 安全工作规程
+    description: 电力生产现场人身、电网与设备安全红线规程
+    match_hints:
+      - 安全规程
+      - 安规
+      - 安全工作规程
+      - 倒闸操作安全
+    parent: null
+  - dimension: doc_type
+    canonical_name: 技术标准
+    aliases:
+      - 电力标准
+      - 企业标准
+    description: 国标、电力行标及电网企业技术规范标准
+    match_hints:
+      - 技术标准
+      - 技术规范
+      - 电力行业标准
+      - 试验规程
+    parent: null
+  - dimension: doc_type
+    canonical_name: 作业指导书
+    aliases:
+      - 标准化作业指导书
+      - 现场作业卡
+    description: 现场检修、巡视、带电作业与试验标准化指导文件
+    match_hints:
+      - 作业指导书
+      - 检修工艺
+      - 作业卡
+    parent: null
+  - dimension: doc_type
+    canonical_name: 试验报告
+    aliases:
+      - 预试报告
+      - 交接试验报告
+    description: 电气设备预防性试验、交接试验与带电检测报告
+    match_hints:
+      - 试验报告
+      - 预试报告
+      - 检测报告
+      - 绝缘试验
+    parent: null
+  - dimension: doc_type
+    canonical_name: 运行周报
+    aliases:
+      - 运检周报
+      - 运维周报
+    description: 周期性电网设备运行态势、缺陷统计与工作汇总周报
+    match_hints:
+      - 运行周报
+      - 运检周报
+      - 运维周报
+      - 本周工作总结
+    parent: null
+  - dimension: doc_type
+    canonical_name: 应急预案
+    aliases:
+      - 事故处置预案
+      - 反事故措施
+    description: 电网故障抢修、大面积停电及设备异常应急处置预案
+    match_hints:
+      - 应急预案
+      - 事故处置
+      - 反事故措施
+    parent: null
+  - dimension: org_domain
+    canonical_name: 变电
+    aliases:
+      - 变电运检
+      - 变电运维
+    description: 变电站一次与二次设备运行维护及检修专业域
+    match_hints:
+      - 变电
+      - 变电站
+      - 变电运维
+      - 变电检修
+    parent: null
+  - dimension: org_domain
+    canonical_name: 输电
+    aliases:
+      - 输电运检
+      - 输电线路
+    description: 架空输电线路与高压电缆通道巡视检修专业域
+    match_hints:
+      - 输电
+      - 输电线路
+      - 杆塔
+      - 高压电缆
+    parent: null
+  - dimension: org_domain
+    canonical_name: 配电
+    aliases:
+      - 配电运检
+      - 配网运维
+    description: 中低压配电网、配电室与台区运维抢修专业域
+    match_hints:
+      - 配电
+      - 配电网
+      - 配网
+      - 台区
+    parent: null
+  - dimension: org_domain
+    canonical_name: 继电保护
+    aliases:
+      - 继保专业
+      - 二次专业
+    description: 继电保护、安全自动装置及二次回路专业域
+    match_hints:
+      - 继电保护
+      - 二次回路
+      - 保护定值
+    parent: null
+  - dimension: org_domain
+    canonical_name: 调度运行
+    aliases:
+      - 调控运行
+      - 电网调度
+    description: 电网运行方式安排、调度令执行与监控指挥专业域
+    match_hints:
+      - 调度运行
+      - 电网调度
+      - 调度令
+    parent: null
+  - dimension: equipment_type
+    canonical_name: 主变压器
+    aliases:
+      - 主变
+    description: 变电站核心电力变压器设备
+    match_hints:
+      - 主变压器
+      - 主变
+      - 油浸式变压器
+    parent: null
+  - dimension: equipment_type
+    canonical_name: 全封闭组合电器
+    aliases:
+      - GIS组合电器
+    description: 气体绝缘金属封闭开关设备
+    match_hints:
+      - 全封闭组合电器
+      - 组合电器
+      - GIS
+    parent: null
+  - dimension: equipment_type
+    canonical_name: 断路器
+    aliases:
+      - 开关设备
+    description: 具备灭弧能力的高压断路器设备
+    match_hints:
+      - 断路器
+      - SF6断路器
+      - 真空断路器
+    parent: null
+  - dimension: equipment_type
+    canonical_name: 隔离开关
+    aliases:
+      - 刀闸
+    description: 用于电气隔离形成明显断开点的隔离开关
+    match_hints:
+      - 隔离开关
+      - 刀闸
+    parent: null
+synonyms:
+  - canonical_name: 全封闭组合电器
+    aliases:
+      - GIS
+      - GIS组合开关柜
+      - 气体绝缘组合电器
+    description: 将断路器、隔离开关、互感器等高压元件封闭于充有绝缘气体金属壳体内的成套开关设备
+  - canonical_name: 高压预防性试验
+    aliases:
+      - 预试
+      - 电气预试
+    description: 按周期对运行中高压电气设备绝缘与特性进行的预防性检测试验
+  - canonical_name: 主变压器
+    aliases:
+      - 主变
+    description: 变电站中承担电压变换与功率传输的核心变压器
+  - canonical_name: 隔离开关
+    aliases:
+      - 刀闸
+    description: 无专门灭弧装置、用于倒闸操作形成明显电气断开点的开关设备
+  - canonical_name: 继电保护装置
+    aliases:
+      - 继保
+      - 保护装置
+    description: 检测电力系统故障或异常并及时发出跳闸指令或告警信号的自动装置
+  - canonical_name: 调度自动化系统
+    aliases:
+      - SCADA
+      - 调自系统
+    description: 实现电网实时数据采集、监视控制与运行状态分析的自动化系统

@@ -8,13 +8,21 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Header, Path, Query, Request
 from fastapi.responses import JSONResponse
+from loguru import logger
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import TenantScope, get_db_session, get_tenant_scope, require_admin_scope
+from app.api.deps import (
+    TenantScope,
+    ensure_kb_authorized,
+    get_db_session,
+    get_tenant_scope,
+    require_admin_scope,
+)
 from app.core.config import BaseConfig, get_config
 from app.core.custom_exception import CustomException
 from app.core.enums import AuthMode
 from app.core.response import api_response
+from app.core.telemetry import get_bound_trace_id
 from app.schemas.common import ApiResponseOut
 from app.schemas.pipeline import (
     ApiCredentialCreateIn,
@@ -48,10 +56,8 @@ from app.services.catalog import (
     save_kb_directories,
 )
 from app.services.document_service import (
-    delete_canonical_tag,
     get_kb_lineage,
     list_canonical_tags,
-    update_canonical_tag,
 )
 from app.services.documents.mutations import (
     create_lineage_tombstone,
@@ -64,6 +70,8 @@ from app.services.operations import (
     retry_ingest_run_by_operator,
     update_qos_policy,
 )
+from app.services.publication.delivery import dispatch_single_outbox_event
+from app.services.publication.mutations import replace_tag_facet_across_active_builds_in_tx
 from app.services.releases import (
     activate_kb_release,
     list_kb_releases,
@@ -72,6 +80,7 @@ from app.services.releases import (
     publish_kb_release,
     validate_single_pipeline,
 )
+from app.services.vocabulary import delete_canonical_tag_row, update_canonical_tag_row
 
 router = APIRouter(
     prefix="/admin",
@@ -561,13 +570,16 @@ async def read_tags_pool(
     summary="更新标准标签名称、维度与同义别名",
 )
 async def edit_canonical_tag(
+    request: Request,
     tag_id: Annotated[int, Path(ge=1, description="标准标签主键 ID")],
     payload: CanonicalTagUpdateIn,
     scope: Annotated[TenantScope, Depends(require_admin_scope)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> JSONResponse:
-    """持久化修改标准标签池记录。"""
-    updated = await update_canonical_tag(
+    """持久化修改标准标签池记录；规范名、维度变更或别名归并时同步刷新活跃构建标签分面（免重解析）。"""
+    await ensure_kb_authorized(db, request=request, scope=scope, target_kb_id=scope.kb_id)
+    trace_id = get_bound_trace_id() or getattr(request.state, "trace_id", None)
+    updated = await update_canonical_tag_row(
         db,
         tenant_id=scope.tenant_id,
         kb_id=scope.kb_id,
@@ -575,7 +587,62 @@ async def edit_canonical_tag(
         canonical_name=payload.canonical_name,
         dimension=payload.dimension,
         aliases=payload.aliases,
+        actor=scope.principal_id,
+        trace_id=trace_id,
     )
+
+    old_facet = str(updated.get("old_facet") or "").strip()
+    new_facet = str(updated.get("new_facet") or "").strip()
+    new_dim = str(updated.get("dimension") or "").strip().lower()
+    new_name = str(updated.get("canonical_name") or "").strip()
+
+    outbox_events = []
+    if old_facet and new_facet and old_facet != new_facet:
+        outbox_events.extend(
+            await replace_tag_facet_across_active_builds_in_tx(
+                db,
+                tenant_id=scope.tenant_id,
+                kb_id=scope.kb_id,
+                old_facet=old_facet,
+                new_facet=new_facet,
+                auto_commit=True,
+            ),
+        )
+    if new_dim and new_name and payload.aliases:
+        for raw_alias in payload.aliases:
+            alias_clean = str(raw_alias).strip()
+            if not alias_clean or alias_clean == new_name:
+                continue
+            alias_facet = f"{new_dim}:{alias_clean}"
+            if alias_facet != new_facet:
+                outbox_events.extend(
+                    await replace_tag_facet_across_active_builds_in_tx(
+                        db,
+                        tenant_id=scope.tenant_id,
+                        kb_id=scope.kb_id,
+                        old_facet=alias_facet,
+                        new_facet=new_facet,
+                        auto_commit=True,
+                    ),
+                )
+
+    if outbox_events:
+        settings: BaseConfig = getattr(request.app.state, "settings", None) or get_config()
+        vector_store = getattr(request.app.state, "vector_store", None)
+        if vector_store is not None or getattr(settings, "QDRANT_ENABLED", False) or str(getattr(settings, "QDRANT_URL", "")).strip():
+            for outbox_event in outbox_events:
+                try:
+                    await dispatch_single_outbox_event(
+                        db,
+                        outbox_event,
+                        vector_store=vector_store,
+                        settings=settings,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        f"标准标签归并 Outbox 立即同步 Qdrant 失败，将由后台重试保障一致: tag_id={tag_id}, event_id={outbox_event.id}, err={exc}",
+                    )
+
     return api_response(data=updated)
 
 
@@ -585,16 +652,21 @@ async def edit_canonical_tag(
     summary="删除标准标签池记录",
 )
 async def remove_canonical_tag(
+    request: Request,
     tag_id: Annotated[int, Path(ge=1, description="标准标签主键 ID")],
     scope: Annotated[TenantScope, Depends(require_admin_scope)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> JSONResponse:
     """删除当前知识库中的指定标准标签记录。"""
-    removed = await delete_canonical_tag(
+    await ensure_kb_authorized(db, request=request, scope=scope, target_kb_id=scope.kb_id)
+    trace_id = get_bound_trace_id() or getattr(request.state, "trace_id", None)
+    removed = await delete_canonical_tag_row(
         db,
         tenant_id=scope.tenant_id,
         kb_id=scope.kb_id,
         tag_id=tag_id,
+        actor=scope.principal_id,
+        trace_id=trace_id,
     )
     return api_response(data=removed)
 

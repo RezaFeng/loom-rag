@@ -73,6 +73,17 @@ RETIRED = {
     "InMemoryOpenSearchGateway",
     "ExistingIndexGateway",
     "OpenSearchTestClient",
+    "_DOC_TYPE_RULES",
+    "_ORG_DOMAIN_RULES",
+    "_AUDIENCE_RULES",
+    "_LIFECYCLE_PHASE_RULES",
+    "_TOPIC_DOMAIN_RULES",
+    "_DEFAULT_DIMENSION_FALLBACKS",
+    "classify_five_dimensions",
+    "_KNOWN_PREFIXES",
+    "_KNOWN_SERIES_PREFIXES",
+    "_DOC_TYPE_CUES",
+    "_extract_rule_tags",
 }
 WORKER_ENTRIES = {"execute_claimed_ingest_run", "execute_ingest_job", "run_ingest_task"}
 
@@ -141,6 +152,7 @@ def cutover_errors(path: str, tree: ast.Module, stage: int = 0) -> list[str]:
                 or ".f32.bin" in node.value
                 or "ik-ext-dict" in node.value
                 or "opensearch-hybrid" in node.value
+                or "lexicon_packages" in node.value
                 or node.value.startswith("kb_lex_")
                 or node.value.startswith("kb_chunks_")
             )
@@ -413,6 +425,18 @@ def test_no_retired_paths() -> None:
         ("app/retrieval/query_ops.py", "def legacy_subtokens(q): return []"),
         ("app/pipelines/templates.py", 'profile = "opensearch-hybrid"'),
         ("app/services/publication/targets.py", 'idx = "kb_lex_demo"'),
+        ("app/documents/tagging.py", "_DOC_TYPE_RULES = (('操作手册', ('操作手册',)),)"),
+        ("app/documents/tagging.py", "_ORG_DOMAIN_RULES = (('信息安全', ('安全',)),)"),
+        ("app/documents/tagging.py", "_AUDIENCE_RULES = (('运维工程师', ('运维',)),)"),
+        ("app/documents/tagging.py", "_LIFECYCLE_PHASE_RULES = (('运行维护', ('运维',)),)"),
+        ("app/documents/tagging.py", "_TOPIC_DOMAIN_RULES = (('身份认证与访问控制', ('MFA',)),)"),
+        ("app/documents/tagging.py", "_DEFAULT_DIMENSION_FALLBACKS = {'org_domain': '通用业务'}"),
+        ("app/documents/tagging.py", "def classify_five_dimensions(text): return {}"),
+        ("app/retrieval/query_ops.py", "_KNOWN_PREFIXES = ('GB/T', 'DL/T')"),
+        ("app/retrieval/query_ops.py", "_KNOWN_SERIES_PREFIXES = ('GB/T', 'ISO')"),
+        ("app/retrieval/query_ops.py", "_DOC_TYPE_CUES = {'安全规程': ('安规',)}"),
+        ("app/documents/chunker.py", "def _extract_rule_tags(text): return []"),
+        ("app/services/vocabulary/packages.py", 'pkg = Path("examples/lexicon_packages/power_grid_om.yaml")'),
     ],
 )
 def test_reintroduced_paths_are_detected(path: str, source: str) -> None:

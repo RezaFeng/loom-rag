@@ -65,12 +65,16 @@ from app.services.evidence.visibility import (
     raise_pg_unavailable,
 )
 from app.services.publication.chunk_loader import load_build_chunks
+from app.services.vocabulary import (
+    load_kb_synonyms,
+    match_certified_terms_for_query,
+)
 from app.services.vocabulary.concepts import (
     load_applicability_rules_for_hits,
     load_concept_nodes_and_seeds,
     recall_chunks_by_concepts,
 )
-from app.services.vocabulary.lexicon import load_kb_synonyms
+from app.utils.tag_filter_ops import matches_boolean_tag_filters
 
 
 def _merge_synonym_maps(*sources: dict[str, list[str]] | None) -> dict[str, list[str]]:
@@ -92,20 +96,8 @@ def _merge_synonym_maps(*sources: dict[str, list[str]] | None) -> dict[str, list
 
 
 def _matches_tag_filters(chunk_facets: list[str], tag_filters: list[str]) -> bool:
-    """校验切块标签分面是否满足全部显式标签过滤条件（与向量引擎标量过滤 AND 语义一致）。"""
-    if not tag_filters:
-        return True
-    for expected in tag_filters:
-        cleaned = expected.strip()
-        if not cleaned:
-            continue
-        if ":" in cleaned:
-            matched = any(facet == cleaned for facet in chunk_facets)
-        else:
-            matched = any(facet == cleaned or facet.endswith(f":{cleaned}") for facet in chunk_facets)
-        if not matched:
-            return False
-    return True
+    """校验切块标签分面是否满足同维度多值 OR、跨维度 AND 布尔过滤语义（与向量引擎标量过滤严格一致）。"""
+    return matches_boolean_tag_filters(chunk_facets, tag_filters)
 
 
 _IN_CLAUSE_BATCH_SIZE = 5000
@@ -342,18 +334,26 @@ async def _recall_anchors_from_pg(
 
     anchor_or: list[Any] = []
     if query_plan.std_code:
-        std_upper = query_plan.std_code.strip().upper()
+        raw_std = query_plan.std_code.strip()
+        std_upper = raw_std.upper()
         spaced_std = std_upper.replace("_", " ")
         hyphen_std = std_upper.replace("_", "-")
+        std_variants = list(dict.fromkeys(v for v in (raw_std, std_upper) if v))
+        anchor_or.extend(KbChunkEvidence.std_code == variant for variant in std_variants)
         anchor_or.extend(
             [
-                KbChunkEvidence.std_code == std_upper,
                 KbChunkEvidence.doc_title.ilike(f"%{spaced_std}%"),
                 KbChunkEvidence.doc_title.ilike(f"%{hyphen_std}%"),
                 KbChunkEvidence.chunk_text.ilike(f"%{spaced_std}%"),
                 KbChunkEvidence.chunk_text.ilike(f"%{hyphen_std}%"),
             ],
         )
+        # 兼容中文红头发文字号（如 国网运检_18 -> %国网运检%18%）及多段标准系列
+        parts = [part for part in std_upper.split("_") if part]
+        if len(parts) >= 2:
+            fuzzy_pattern = "%" + "%".join(parts) + "%"
+            anchor_or.append(KbChunkEvidence.doc_title.ilike(fuzzy_pattern))
+            anchor_or.append(KbChunkEvidence.chunk_text.ilike(fuzzy_pattern))
     elif query_plan.clause_no:
         clause = query_plan.clause_no.strip()
         anchor_or.extend(
@@ -1041,6 +1041,7 @@ async def execute_retrieval(
     tag_filters: list[str] | None = None,
     debug_trace: bool = False,
     synonyms: dict[str, list[str]] | None = None,
+    include_advisory_synonyms: bool = False,
     query_facts: dict[str, Any] | None = None,
     storage_client: RustFSClient | None = None,
     vector_store: HybridVectorStore | None = None,
@@ -1337,7 +1338,19 @@ async def execute_retrieval(
 
         reranker_model = str(getattr(cfg, "MODEL_RERANKER_NAME", "") or "")
         embedding_model = explicit_embedding_model or "embedding-default"
-        db_synonyms = await load_kb_synonyms(db, tenant_id, kb_id)
+        db_synonyms = await load_kb_synonyms(
+            db,
+            tenant_id,
+            kb_id,
+            include_advisory=include_advisory_synonyms,
+            inherited_kb_ids=None,
+        )
+        certified_terms = await match_certified_terms_for_query(
+            db,
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            query_text=query,
+        )
         release_synonyms = release_definition.get("synonyms") if isinstance(release_definition, dict) else None
         config_synonyms = getattr(cfg, "KB_STATIC_SYNONYMS", None)
         merged_synonyms = _merge_synonym_maps(
@@ -1540,6 +1553,7 @@ async def execute_retrieval(
         stage_latencies_ms = {stage.node_id: float(stage.duration_ms) for stage in traces}
         meta_payload: dict[str, Any] = {
             "citations": normalized_citations,
+            "certified_terms": list(certified_terms),
             "retrieval_backend": retrieval_backend,
             "vector_provider": vector_target.provider,
             "active_generation": active_generation,

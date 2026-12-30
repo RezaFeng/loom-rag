@@ -8,6 +8,7 @@ import re
 
 from app.core.enums import DocRelationType
 from app.pipelines.contracts import ExtractedRelation
+from app.utils.doc_code_parser import iter_universal_doc_series, normalize_doc_series_code
 
 POLICY_CURRENT_VERSION = "current-version@1"
 POLICY_SOURCE_REQUIRED = "source-required@1"
@@ -19,37 +20,6 @@ _DRAFT_KEYWORDS: tuple[str, ...] = (
     "送审稿",
 )
 _DRAFT_ENGLISH_PATTERN = re.compile(r"\bDRAFT\b", re.IGNORECASE)
-
-_DOC_SERIES_CODE_PATTERN = re.compile(
-    r"(?<![A-Za-z0-9/])(?P<prefix>[A-Za-z]{2,8}(?:[/-][A-Za-z]{1,6})?)\s*[-—–]?\s*"
-    r"(?P<number>\d+(?:\.\d+)*)(?:\s*[-—–]\s*(?P<year>(?:19|20)\d{2}))?(?![A-Za-z0-9])",
-)
-_CN_ISSUANCE_PATTERN = re.compile(
-    r"(?P<prefix>[\u4e00-\u9fff]{1,8})\s*[〔\[（(]\s*(?P<year>(?:19|20)\d{2})\s*[〕\]）)]\s*(?P<number>\d+)\s*号",
-)
-
-_KNOWN_SERIES_PREFIXES: frozenset[str] = frozenset(
-    {
-        "ANSI",
-        "AQ",
-        "AQ/T",
-        "ASTM",
-        "CORP",
-        "GB",
-        "GB/T",
-        "GB/Z",
-        "IEC",
-        "IEEE",
-        "ISO",
-        "ISO/IEC",
-        "IT",
-        "NIST",
-        "POLICY",
-        "RFC",
-        "SOP",
-        "STD",
-    },
-)
 
 _CLAUSE_PATTERN = re.compile(r"第?\s*(?P<clause>\d+(?:\.\d+)+)\s*条?|第\s*(?P<single_clause>\d+)\s*条")
 _SENTENCE_SPLIT_PATTERN = re.compile(r"[。；;，,！!？?\n]+")
@@ -71,48 +41,21 @@ _RELATION_RULES: tuple[tuple[DocRelationType, re.Pattern[str]], ...] = (
 
 
 def normalize_doc_series(prefix: str, number: str) -> str:
-    """规范化文档系列编号键，统一大写前缀并保留分册号。
+    """规范化文档系列编号键，委托跨行业通用文号解析器统一格式化。
 
     Args:
-        prefix: 文档代号前缀（如 ``iso/iec``、``GB/T``、``CORP-SEC``、``SOP-IT``）。
-        number: 文档主编号及可选分册号（如 ``27001.1``、``001``）。
+        prefix: 文档代号前缀（如 ``ISO/IEC``、``GB/T``、``SH/T``、``YY/T``、``CORP-SEC``）。
+        number: 文档主编号及可选分册号（如 ``27001.1``、``3005``、``001``）。
 
     Returns:
-        规范化后的文档系列键（如 ``ISO/IEC_27001.1``、``CORP-SEC_001``）。
+        规范化后的文档系列键（如 ``ISO/IEC_27001.1``、``SH/T_3005``、``CORP-SEC_001``）。
     """
-    clean_prefix = re.sub(r"\s+", "", prefix).upper()
-    clean_number = re.sub(r"\s+", "", number).strip(".")
-    return f"{clean_prefix}_{clean_number}"
-
-
-def _is_valid_series_match(prefix: str, year: str | None) -> bool:
-    """判断正则命中的前缀与年份组合是否为有效文档系列编号。"""
-    upper_prefix = prefix.upper()
-    if upper_prefix in _KNOWN_SERIES_PREFIXES or "/" in upper_prefix or "-" in upper_prefix:
-        return True
-    return year is not None and len(upper_prefix) >= 2
+    return normalize_doc_series_code(prefix, number)
 
 
 def _iter_series_matches(text: str) -> list[tuple[int, int, str, int | None]]:
-    """从文本中按出现顺序提取所有合法文档系列编号。"""
-    results: list[tuple[int, int, str, int | None]] = []
-    for match in _DOC_SERIES_CODE_PATTERN.finditer(text):
-        prefix = match.group("prefix")
-        number = match.group("number")
-        year_str = match.group("year")
-        if not _is_valid_series_match(prefix, year_str):
-            continue
-        series_key = normalize_doc_series(prefix, number)
-        year_val = int(year_str) if year_str is not None else None
-        results.append((match.start(), match.end(), series_key, year_val))
-
-    for match in _CN_ISSUANCE_PATTERN.finditer(text):
-        series_key = normalize_doc_series(match.group("prefix"), match.group("number"))
-        year_val = int(match.group("year"))
-        results.append((match.start(), match.end(), series_key, year_val))
-
-    results.sort(key=lambda item: item[0])
-    return results
+    """从文本中按出现顺序提取所有合法文档系列编号（委托行业中立通用文号语法）。"""
+    return iter_universal_doc_series(text)
 
 
 def extract_doc_series_metadata(text: str) -> tuple[str | None, int | None, bool]:

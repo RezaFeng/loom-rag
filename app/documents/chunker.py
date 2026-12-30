@@ -45,30 +45,6 @@ _PRECISION_RANK: dict[str, int] = {
     BBoxPrecision.REGION_BAND.value: 2,
     BBoxPrecision.PAGE_ANCHOR.value: 1,
 }
-_LAWS_TITLE_KEYWORDS: tuple[str, ...] = (
-    "规程",
-    "规范",
-    "标准",
-    "条例",
-    "办法",
-    "制度",
-    "准则",
-    "规定",
-    "修订单",
-    "法律",
-    "法规",
-)
-_MANUAL_TITLE_KEYWORDS: tuple[str, ...] = (
-    "方案",
-    "手册",
-    "指导书",
-    "SOP",
-    "指南",
-    "标书",
-    "设计",
-    "报告",
-    "交底",
-)
 _FIGURE_NODE_KINDS: frozenset[str] = frozenset(
     {
         "figure",
@@ -212,19 +188,12 @@ def _resolve_profile_params(
                     _inspect(item.children)
 
         _inspect(dom.root_nodes)
-        title_text = dom.doc_title or ""
-        doc_types = set(dom.tags.get("doc_type", []))
 
         if body_nodes > 0 and table_nodes >= 1 and (table_nodes / max(1, body_nodes)) >= 0.6:
             normalized = "table"
-        elif (
-            dom.std_series_key is not None
-            or clause_headings >= 3
-            or bool(doc_types & {"技术标准", "管理制度", "修订单"})
-            or any(kw in title_text for kw in _LAWS_TITLE_KEYWORDS)
-        ):
+        elif dom.std_series_key is not None or clause_headings >= 3:
             normalized = "laws"
-        elif figure_nodes >= 2 or bool(doc_types & {"操作手册", "检测报告"}) or any(kw in title_text for kw in _MANUAL_TITLE_KEYWORDS):
+        elif figure_nodes >= 2:
             normalized = "manual"
         else:
             normalized = "general"

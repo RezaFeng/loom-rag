@@ -18,13 +18,31 @@ import type {
   TombstoneRecord,
 } from '@/types/console';
 
-export const DIMENSION_META: Record<CanonicalTagRecord['dimension'], { label: string; badgeBg: string; badgeInk: string }> = {
+export interface DimensionMeta {
+  label: string;
+  badgeBg: string;
+  badgeInk: string;
+}
+
+export const DIMENSION_META: Record<string, DimensionMeta> = {
   spec_param: { label: '关键规格', badgeBg: 'bg-surface-muted', badgeInk: 'text-nw-type-muted' },
   subject: { label: '对象类型', badgeBg: 'bg-nw-soft', badgeInk: 'text-nw-type-accent' },
   org_domain: { label: '业务领域', badgeBg: 'bg-semantic-violet-bg', badgeInk: 'text-semantic-violet-ink' },
   doc_type: { label: '文档类型', badgeBg: 'bg-surface-muted', badgeInk: 'text-nw-type-muted' },
   business_activity: { label: '业务活动', badgeBg: 'bg-semantic-success-bg', badgeInk: 'text-semantic-success-ink' },
 };
+
+export function getDimensionMeta(dimension: string): DimensionMeta {
+  const key = dimension.trim();
+  if (key && Object.prototype.hasOwnProperty.call(DIMENSION_META, key)) {
+    return DIMENSION_META[key];
+  }
+  return {
+    label: key || dimension,
+    badgeBg: 'bg-surface-2',
+    badgeInk: 'text-ink-2',
+  };
+}
 
 export const INITIAL_KBS: KnowledgeBaseSummary[] = [
   {

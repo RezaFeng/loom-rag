@@ -77,6 +77,7 @@ from app.services.publication.transitions import (
     publish_verified_build,
     verify_build_index,
 )
+from app.services.vocabulary import load_effective_taxonomy_pool
 from app.services.vocabulary.concepts import link_chunks_to_ontology
 from app.services.vocabulary.tags import upsert_canonical_tags
 
@@ -87,6 +88,7 @@ CHECKPOINT_SCHEMA_VERSION = "window_checkpoint/v1"
 
 SessionFactory = Callable[[], Any]
 BeforeStageHook = Callable[[str, dict[str, Any]], Awaitable[None] | None]
+PostPublishLexiconHook = Callable[[str, str, str, str], Awaitable[None] | None]
 
 _FORMAT_PIPELINE_MAP: dict[DocumentFormat, dict[str, Any]] = {
     DocumentFormat.PDF: DEFAULT_PDF_INGEST_PIPELINE,
@@ -517,6 +519,7 @@ async def run_ingest_worker_job(
     keep_checkpoints: bool = False,
     is_cancelled_callback: Callable[[], Awaitable[bool] | bool] | None = None,
     before_stage_hook: BeforeStageHook | None = None,
+    post_publish_lexicon_hook: PostPublishLexiconHook | None = None,
     clock: Clock = default_clock,
 ) -> dict[str, Any]:
     """独立 Worker 单次入库执行完整编排入口（认领、周期心跳、有界窗口、隔离检查点、落盘与发布）。"""
@@ -895,7 +898,13 @@ async def run_ingest_worker_job(
         dom: UnifiedDOM = bundle["dom"]
         chunks: list[ChunkRecord] = list(bundle["chunks"])
 
-        # 确定性五维 H1 章节级规则打标（仅当 KB_LLM_TAGGING_ENABLED=True 且配置网关时才调用外部 LLM，并确保自建客户端关闭）
+        # 基于知识库可配置标签池执行确定性/有界骨架打标（空标签池时不臆造业务标签，仅保留显式标签与通用结构属性）
+        async with session_factory() as tax_db:
+            taxonomy_pool = await load_effective_taxonomy_pool(
+                tax_db,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+            )
         llm_tagging_enabled = bool(getattr(cfg, "KB_LLM_TAGGING_ENABLED", False))
         tag_gateway = effective_gateway if llm_tagging_enabled else None
         headings = [node.title for node in dom.root_nodes if node.title]
@@ -908,6 +917,7 @@ async def run_ingest_worker_job(
             kb_id=kb_id,
             sections=dom.root_nodes,
             std_series_key=dom.std_series_key,
+            taxonomy_pool=taxonomy_pool,
             model_gateway=tag_gateway,
             priority=priority,
             model_name=str(getattr(cfg, "MODEL_LLM_TAGGING_NAME", "llm-tagging-default") or "llm-tagging-default"),
@@ -1281,6 +1291,18 @@ async def run_ingest_worker_job(
         if not publish_res.applied and publish_res.conflict_kind != TransitionConflictKind.REPLAY_IDEMPOTENT:
             raise WorkerFencedError(f"publish_build_rejected:{publish_res.reason}")
 
+        # ACTIVE 发布落库后非阻塞派发 P2 通用结构候选词库抽取（任何延迟或异常严禁阻塞或回滚已发布的 ACTIVE 构建）
+        if post_publish_lexicon_hook is not None:
+            try:
+                hook_result = post_publish_lexicon_hook(tenant_id, kb_id, doc_uid, build_uid)
+                if inspect.isawaitable(hook_result):
+                    await hook_result
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    f"文档发布后派发 P2 候选词库抽取失败（已忽略，不影响 ACTIVE 发布）: "
+                    f"tenant_id={tenant_id}, kb_id={kb_id}, doc_uid={doc_uid}, build_uid={build_uid}, err={exc}",
+                )
+
         return {
             "status": "completed",
             "outcome": final_outcome.value,
@@ -1439,6 +1461,7 @@ __all__ = [
     "BuildCheckpointStore",
     "CheckpointBinding",
     "PermanentIngestError",
+    "PostPublishLexiconHook",
     "TransientIngestError",
     "WorkerFencedError",
     "build_isolated_checkpoint_key",

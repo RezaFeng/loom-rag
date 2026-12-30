@@ -13,7 +13,7 @@ from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 
 from app.core.custom_exception import CustomException
-from app.core.enums import BBoxPrecision, ContentLayer, TagDimension
+from app.core.enums import BBoxPrecision, ContentLayer
 from app.documents.decoders import DocumentFormat
 from app.documents.precheck import probe_text_garbled
 from app.documents.structure_analyzer import detect_heading_multisignal
@@ -668,38 +668,6 @@ def split_kv_header_and_detail_grid(grid: TableGrid) -> tuple[dict[str, str] | N
             if remaining_grid is not None:
                 return kv_header, remaining_grid
     return None, grid
-
-
-def _extract_rule_tags(doc_title: str, full_text: str, std_series_key: str | None) -> dict[str, list[str]]:
-    """基于零预置行业词表的通用规则提取文档级标签。"""
-    tags: dict[str, list[str]] = {}
-    header_scope = f"{doc_title}\n{full_text[:800]}"
-
-    doc_types: list[str] = []
-    if any(kw in header_scope for kw in ("修订单", "局部修订", "补遗")):
-        doc_types.append("修订单")
-    elif any(kw in header_scope for kw in ("施工方案", "技术方案", "专项方案", "实施方案")):
-        doc_types.append("技术方案")
-    elif any(kw in header_scope for kw in ("检测报告", "测试报告", "审计报告")):
-        doc_types.append("检测报告")
-    elif any(kw in header_scope for kw in ("操作手册", "作业指导书", "SOP")):
-        doc_types.append("操作手册")
-    elif any(kw in header_scope for kw in ("管理规范", "管理制度", "政策")):
-        doc_types.append("管理制度")
-    elif std_series_key is not None:
-        doc_types.append("技术标准")
-    else:
-        doc_types.append("技术文档")
-    tags[TagDimension.DOC_TYPE.value] = doc_types
-
-    org_domains: list[str] = []
-    for kw in ("信息安全", "数据合规", "质量管理", "运维管理", "财务内控", "研发工程"):
-        if kw in header_scope and kw not in org_domains:
-            org_domains.append(kw)
-    if org_domains:
-        tags[TagDimension.ORG_DOMAIN.value] = org_domains
-
-    return tags
 
 
 def _estimate_tokens(text: str) -> int:
@@ -1898,13 +1866,12 @@ class _WindowedDOMAccumulator:
         return []
 
     def finalize(self) -> UnifiedDOM:
-        """汇总全文元数据、文档关系、五维规则标签并输出最终 ``UnifiedDOM``。"""
+        """汇总全文通用结构元数据、跨文档血缘关系并输出最终 ``UnifiedDOM``（零硬编码业务标签）。"""
         body_full_text = "\n".join(part for part in self.body_text_parts if part)
         final_title = self.inferred_title or self.source.filename or "未命名文档"
         metadata_text = f"{final_title}\n{body_full_text}"
         std_series_key, std_year, is_draft = extract_doc_series_metadata(metadata_text)
         relations = extract_document_relations(body_full_text, std_series_key, std_year)
-        tags = _extract_rule_tags(final_title, body_full_text, std_series_key)
         total_tokens = _estimate_tokens(body_full_text)
 
         return UnifiedDOM(
@@ -1914,7 +1881,7 @@ class _WindowedDOMAccumulator:
             is_draft=is_draft,
             root_nodes=self.root_nodes,
             relations=relations,
-            tags=tags,
+            tags={},
             page_probes=self.page_probes,
             warnings=self.warnings,
             outline=list(self.raw_dom.outline),

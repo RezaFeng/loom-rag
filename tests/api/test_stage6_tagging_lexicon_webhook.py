@@ -18,14 +18,15 @@ from app.core.config import BaseConfig
 from app.core.enums import ContentLayer, Environment, OutboxEventType, QoSPriority
 from app.db import session as db_session
 from app.documents.tagging import (
-    FIVE_TAG_DIMENSIONS,
     H1SectionInput,
     InMemorySkeletonTagCache,
+    TaxonomyTagSpec,
     build_skeleton_prompt,
     compute_skeleton_template_hash,
     default_skeleton_tag_cache,
     estimate_token_count,
     tag_document_with_llm_skeleton,
+    tag_dom_by_h1_sections,
     tag_h1_sections,
 )
 from app.integrations.model_gateway import ModelGatewayClient
@@ -45,6 +46,7 @@ from app.services.publication.delivery import (
     validate_webhook_url,
 )
 from app.services.vocabulary.lexicon import upsert_kb_synonym
+from app.services.vocabulary.packages import import_lexicon_package
 from app.utils.uuid_tools import deterministic_uuid5, generate_uuid7
 from tests.fakes import InMemoryHybridVectorStore, deterministic_unit_vector
 from tests.ingest_support import create_ingest_app, submit_with_test_worker
@@ -68,8 +70,35 @@ def _make_settings(*, env: str = Environment.TEST.value) -> BaseConfig:
     )
 
 
+_TEST_FIVE_DIMENSIONS = ("doc_type", "org_domain", "audience", "lifecycle_phase", "topic_domain")
+
+
+def _sample_taxonomy_pool() -> list[TaxonomyTagSpec]:
+    """构造测试专用的显式受控标签池（替代已退役的源码硬编码规则）。"""
+    return [
+        TaxonomyTagSpec(dimension="doc_type", canonical_name="操作手册", match_hints=("操作手册", "作业手册")),
+        TaxonomyTagSpec(dimension="doc_type", canonical_name="管理制度", match_hints=("管理制度", "规范")),
+        TaxonomyTagSpec(dimension="doc_type", canonical_name="架构设计", match_hints=("架构设计", "架构规范")),
+        TaxonomyTagSpec(dimension="org_domain", canonical_name="信息安全", match_hints=("信息安全", "安全审计", "MFA", "RBAC")),
+        TaxonomyTagSpec(dimension="org_domain", canonical_name="运维管理", match_hints=("运维管理", "日常运维", "容灾", "备份恢复")),
+        TaxonomyTagSpec(dimension="org_domain", canonical_name="数据合规", match_hints=("数据合规", "数据脱敏", "隐私保护")),
+        TaxonomyTagSpec(dimension="org_domain", canonical_name="财务内控", match_hints=("财务内控", "预算管理")),
+        TaxonomyTagSpec(dimension="org_domain", canonical_name="法务合规", match_hints=("法务合规", "合同审查")),
+        TaxonomyTagSpec(dimension="org_domain", canonical_name="研发工程", match_hints=("研发工程", "接口协议")),
+        TaxonomyTagSpec(dimension="audience", canonical_name="安全审计员", match_hints=("安全审计员",)),
+        TaxonomyTagSpec(dimension="audience", canonical_name="运维工程师", match_hints=("运维工程师",)),
+        TaxonomyTagSpec(dimension="audience", canonical_name="研发工程师", match_hints=("研发工程师",)),
+        TaxonomyTagSpec(dimension="lifecycle_phase", canonical_name="监控审计", match_hints=("监控审计", "合规审计")),
+        TaxonomyTagSpec(dimension="lifecycle_phase", canonical_name="运行维护", match_hints=("运行维护", "日常运维")),
+        TaxonomyTagSpec(dimension="lifecycle_phase", canonical_name="设计评审", match_hints=("设计评审",)),
+        TaxonomyTagSpec(dimension="topic_domain", canonical_name="身份认证与访问控制", match_hints=("身份认证", "访问控制", "MFA", "RBAC")),
+        TaxonomyTagSpec(dimension="topic_domain", canonical_name="备份与容灾恢复", match_hints=("备份恢复", "容灾")),
+        TaxonomyTagSpec(dimension="topic_domain", canonical_name="接口协议与集成", match_hints=("接口协议", "接口集成")),
+    ]
+
+
 def test_five_dimension_h1_rule_tagging_is_section_scoped_and_domain_agnostic() -> None:
-    """验证五维 H1 章节级规则打标严格按章节隔离且覆盖全部 5 个通用企业维度。"""
+    """验证基于显式受控标签池的 H1 章节级打标严格按章节隔离，且空标签池产出空字典零臆造 IT 标签。"""
     sections = [
         H1SectionInput(
             heading="1. 身份认证与访问控制审计",
@@ -83,17 +112,28 @@ def test_five_dimension_h1_rule_tagging_is_section_scoped_and_domain_agnostic() 
         ),
     ]
 
+    # 空标签池必须严格返回空字典与空分面，绝不臆造写死的 IT 行业标签。
+    empty_report = tag_h1_sections(
+        title="企业平台操作手册",
+        sections=sections,
+        taxonomy_pool=[],
+    )
+    assert empty_report.document_tags == {}
+    assert empty_report.tag_facets == []
+    assert len(empty_report.sections) == 2
+    assert all(sec.tags == {} and sec.tag_facets == [] for sec in empty_report.sections)
+
     report = tag_h1_sections(
         title="企业平台操作手册",
         sections=sections,
+        taxonomy_pool=_sample_taxonomy_pool(),
     )
 
-    assert tuple(report.document_tags.keys()) == FIVE_TAG_DIMENSIONS
+    assert set(report.document_tags.keys()) == set(_TEST_FIVE_DIMENSIONS)
     assert "操作手册" in report.document_tags["doc_type"]
     assert len(report.sections) == 2
 
     sec1, sec2 = report.sections
-    assert set(sec1.tags.keys()) == set(FIVE_TAG_DIMENSIONS)
     assert "信息安全" in sec1.tags["org_domain"]
     assert "运维管理" not in sec1.tags["org_domain"]
     assert "安全审计员" in sec1.tags["audience"]
@@ -118,10 +158,12 @@ def test_llm_skeleton_prompt_strictly_under_900_tokens_cache_hit_and_fallback() 
     huge_headings = [f"{idx}. 章节标题关于接口协议与备份恢复与权限审计的详细规范条款" for idx in range(1, 200)]
     huge_excerpt = "本章节详细描述了持续集成、蓝绿发布、容灾备份、安全审计与数据脱敏流程。" * 600
 
+    pool = _sample_taxonomy_pool()
     prompt = build_skeleton_prompt(
         title=huge_title,
         headings=huge_headings,
         sample_excerpt=huge_excerpt,
+        taxonomy_pool=pool,
         max_tokens=900,
     )
     assert estimate_token_count(prompt) < 900
@@ -192,11 +234,25 @@ def test_llm_skeleton_prompt_strictly_under_900_tokens_cache_hit_and_fallback() 
             transport=httpx.MockTransport(_mock_handler),
         )
         try:
+            # 0) 空标签池直接返回空标签且不触发任何 LLM 调用。
+            res_empty = await tag_document_with_llm_skeleton(
+                title="2025版平台安全管理制度",
+                headings=h1_doc_a,
+                sample_excerpt="安全审计员定期检查 RBAC 权限与双因素认证记录。",
+                taxonomy_pool=[],
+                model_gateway=gateway,
+                cache=cache,
+            )
+            assert res_empty.document_tags == {}
+            assert res_empty.tag_facets == []
+            assert len(recorded_calls) == 0
+
             # 1) 首次调用命中 LLM（P2_BULK），Prompt < 900 Token，并写入模板哈希缓存。
             res_first = await tag_document_with_llm_skeleton(
                 title="2025版平台安全管理制度",
                 headings=h1_doc_a,
                 sample_excerpt="安全审计员定期检查 RBAC 权限与双因素认证记录。",
+                taxonomy_pool=pool,
                 model_gateway=gateway,
                 cache=cache,
             )
@@ -213,6 +269,7 @@ def test_llm_skeleton_prompt_strictly_under_900_tokens_cache_hit_and_fallback() 
                 title="2026版平台安全管理制度（修订）",
                 headings=h1_doc_b,
                 sample_excerpt="完全不同的正文段落样本。",
+                taxonomy_pool=pool,
                 model_gateway=gateway,
                 cache=cache,
             )
@@ -222,11 +279,12 @@ def test_llm_skeleton_prompt_strictly_under_900_tokens_cache_hit_and_fallback() 
             assert res_cached.document_tags == res_first.document_tags
             assert len(recorded_calls) == 1
 
-            # 3) 网关未配置时干净回退至规则打标。
+            # 3) 网关未配置时干净回退至受控标签池确定性匹配。
             res_offline = await tag_document_with_llm_skeleton(
                 title="备份与容灾操作手册",
                 headings=["1. 容灾恢复步骤"],
                 sample_excerpt="运维工程师按步骤执行备份恢复演练。",
+                taxonomy_pool=pool,
                 model_gateway=None,
                 cache=InMemorySkeletonTagCache(),
             )
@@ -238,7 +296,7 @@ def test_llm_skeleton_prompt_strictly_under_900_tokens_cache_hit_and_fallback() 
         finally:
             await gateway.close()
 
-        # 4) 网关异常（HTTP 503）时优雅降级至五维规则打标。
+        # 4) 网关异常（HTTP 503）时优雅降级至受控标签池确定性匹配。
         failing_gw = ModelGatewayClient(
             base_url="http://model-gateway.internal",
             transport=httpx.MockTransport(lambda _req: httpx.Response(503, json={"error": "overloaded"})),
@@ -248,6 +306,7 @@ def test_llm_skeleton_prompt_strictly_under_900_tokens_cache_hit_and_fallback() 
                 title="数据治理合规审计报告",
                 headings=["1. 隐私保护抽检"],
                 sample_excerpt="安全审计员对数据脱敏与隐私保护执行合规审计。",
+                taxonomy_pool=pool,
                 model_gateway=failing_gw,
                 cache=InMemorySkeletonTagCache(),
             )
@@ -316,8 +375,12 @@ def test_lexicon_bootstrap_ik_etag_304_and_db_synonym_retrieval_expansion(isolat
         dict_resp = client.get("/v1/lexicon/ik-ext-dict", headers=hdrs)
         assert dict_resp.status_code == 404
 
-        # 5) 查询同义词列表接口
-        syn_resp = client.get("/v1/lexicon/synonyms", headers=hdrs)
+        # 5) 查询同义词列表接口：自动冷启动抽取的候选词默认进入 ADVISORY 待审池，未转正前不进入默认生效表
+        enforced_syn_resp = client.get("/v1/lexicon/synonyms", headers=hdrs)
+        assert enforced_syn_resp.status_code == 200
+        assert enforced_syn_resp.json()["data"]["total"] == 0
+
+        syn_resp = client.get("/v1/lexicon/synonyms?include_advisory=true", headers=hdrs)
         assert syn_resp.status_code == 200
         syn_data = syn_resp.json()["data"]
         assert syn_data["total"] >= 2
@@ -665,6 +728,12 @@ def test_skeleton_tag_cache_tenant_isolation_and_h1_section_scoped_ingest_chunks
             },
         )
 
+    tenant_pool = [
+        *_sample_taxonomy_pool(),
+        TaxonomyTagSpec(dimension="org_domain", canonical_name="租户甲专属域"),
+        TaxonomyTagSpec(dimension="org_domain", canonical_name="租户乙专属域"),
+    ]
+
     async def _run_cache_isolation() -> None:
         gw = ModelGatewayClient(
             base_url="http://llm-tag.internal",
@@ -677,6 +746,7 @@ def test_skeleton_tag_cache_tenant_isolation_and_h1_section_scoped_ingest_chunks
                 headings=headings,
                 tenant_id="tenant-a",
                 kb_id="kb-1",
+                taxonomy_pool=tenant_pool,
                 model_gateway=gw,
                 cache=shared_cache,
             )
@@ -689,6 +759,7 @@ def test_skeleton_tag_cache_tenant_isolation_and_h1_section_scoped_ingest_chunks
                 headings=headings,
                 tenant_id="tenant-a",
                 kb_id="kb-1",
+                taxonomy_pool=tenant_pool,
                 model_gateway=gw,
                 cache=shared_cache,
             )
@@ -696,12 +767,13 @@ def test_skeleton_tag_cache_tenant_isolation_and_h1_section_scoped_ingest_chunks
             assert res_a_hit.document_tags["org_domain"] == ["租户甲专属域"]
             assert llm_call_idx == 1
 
-            # 不同 tenant_id（相同 H1 骨架）-> 绝不命中 Tenant A 缓存，必须重新打标
+            # 不同 tenant_id（相同 H1 骨架与相同标签池）-> 绝不命中 Tenant A 缓存，必须重新打标
             res_b = await tag_document_with_llm_skeleton(
                 title="安全规范",
                 headings=headings,
                 tenant_id="tenant-b",
                 kb_id="kb-1",
+                taxonomy_pool=tenant_pool,
                 model_gateway=gw,
                 cache=shared_cache,
             )
@@ -713,9 +785,7 @@ def test_skeleton_tag_cache_tenant_isolation_and_h1_section_scoped_ingest_chunks
 
     asyncio.run(_run_cache_isolation())
 
-    # 2) 验证 tag_dom_by_h1_sections 过滤 INVISIBLE 与 NOTES 层节点
-    from app.documents.tagging import tag_dom_by_h1_sections
-
+    # 2) 验证 tag_dom_by_h1_sections 过滤 INVISIBLE 与 NOTES 层节点，且空标签池产出空标签
     dom_with_hidden = UnifiedDOM(
         doc_title="混合层文档",
         std_series_key=None,
@@ -754,13 +824,17 @@ def test_skeleton_tag_cache_tenant_isolation_and_h1_section_scoped_ingest_chunks
             ),
         ],
     )
-    dom_tag_res = tag_dom_by_h1_sections(dom_with_hidden)
+    dom_empty_res = tag_dom_by_h1_sections(dom_with_hidden, taxonomy_pool=[])
+    assert dom_empty_res.document_tags == {}
+    assert dom_empty_res.tag_facets == []
+
+    dom_tag_res = tag_dom_by_h1_sections(dom_with_hidden, taxonomy_pool=_sample_taxonomy_pool())
     assert len(dom_tag_res.sections) == 1
     assert "信息安全" in dom_tag_res.document_tags["org_domain"]
     assert "财务内控" not in dom_tag_res.document_tags["org_domain"]
     assert "法务合规" not in dom_tag_res.document_tags["org_domain"]
 
-    # 3) 端到端入库：两章不同主题的 H1 切块各自仅携带所属 H1 章节标签，前言块回退文档级标签
+    # 3) 端到端入库：配置知识库受控标签池后，两章不同主题的 H1 切块各自仅携带所属 H1 章节标签，前言块回退文档级标签
     app = create_ingest_app(BaseConfig(ENV="test", RUSTFS_LOCAL_DIR=str(isolated_rustfs_local_dir)))
     hdrs = _headers("tenant-h1-scope", "kb-h1-scope")
     md_doc = (
@@ -770,7 +844,35 @@ def test_skeleton_tag_cache_tenant_isolation_and_h1_section_scoped_ingest_chunks
         "# 2. 备份恢复与灾备演练\n\n"
         "运维工程师在日常运维与运行维护阶段执行异地容灾备份恢复演练，保障运维管理连续性。\n"
     )
+    pkg_yaml = "\n".join(
+        [
+            "version: 1",
+            "tags:",
+            "  - dimension: doc_type",
+            "    canonical_name: 操作手册",
+            "    match_hints: [操作手册]",
+            "  - dimension: org_domain",
+            "    canonical_name: 信息安全",
+            "    match_hints: [信息安全, MFA, RBAC]",
+            "  - dimension: org_domain",
+            "    canonical_name: 运维管理",
+            "    match_hints: [运维管理, 日常运维, 容灾, 备份恢复]",
+            "  - dimension: audience",
+            "    canonical_name: 安全审计员",
+            "    match_hints: [安全审计员]",
+            "  - dimension: audience",
+            "    canonical_name: 运维工程师",
+            "    match_hints: [运维工程师]",
+        ],
+    )
     with TestClient(app) as client:
+        imp = client.post(
+            "/v1/lexicon/packages/import",
+            headers=hdrs,
+            json={"format": "yaml", "content": pkg_yaml},
+        )
+        assert imp.status_code == 200, imp.text
+
         sub = client.post(
             "/v1/documents?wait_timeout_ms=10000",
             headers=hdrs,
@@ -885,9 +987,33 @@ def test_kb_llm_tagging_enabled_live_ingest_path_and_gateway_lifecycle(
         RUSTFS_LOCAL_DIR=str(tmp_path / "rustfs_llm_tag"),
     )
 
+    llm_pkg_yaml = "\n".join(
+        [
+            "version: 1",
+            "tags:",
+            "  - dimension: doc_type",
+            "    canonical_name: 架构设计",
+            "  - dimension: org_domain",
+            "    canonical_name: 研发工程",
+            "  - dimension: audience",
+            "    canonical_name: 研发工程师",
+            "  - dimension: lifecycle_phase",
+            "    canonical_name: 设计评审",
+            "  - dimension: topic_domain",
+            "    canonical_name: 接口协议与集成",
+        ],
+    )
+
     async def _run_ingest() -> None:
-        # 1) Celery / 无显式 model_gateway 路径：按 cfg 自建网关调用 LLM 并在 finally 关闭
+        # 1) Celery / 无显式 model_gateway 路径：配置知识库标签池后按 cfg 自建网关调用 LLM 并在 finally 关闭
         async with db_session.AsyncSessionLocal() as session:
+            await import_lexicon_package(
+                session,
+                tenant_id="tenant-llm-live",
+                kb_id="kb-llm-live",
+                fmt="yaml",
+                content=llm_pkg_yaml,
+            )
             queued = await submit_with_test_worker(
                 session,
                 tenant_id="tenant-llm-live",

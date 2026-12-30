@@ -41,8 +41,10 @@ class RetrieveIn(BaseModel):
     tag_filters: list[str] = Field(
         default_factory=list,
         max_length=32,
-        description="显式标签过滤条件列表",
-        examples=[["org_domain:信息安全"]],
+        description=(
+            "同维度多值 OR、跨维度 AND 布尔分面过滤（如 ['doc_type:安全规范', 'doc_type:技术标准', 'org_domain:工程部']）；传入不存在标签严格返回 0 命中"
+        ),
+        examples=[["doc_type:安全规范", "doc_type:技术标准", "org_domain:工程部"]],
     )
     query_facts: dict[str, Any] | None = Field(
         default=None,

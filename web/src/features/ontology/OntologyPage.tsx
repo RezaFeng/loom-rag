@@ -1,21 +1,35 @@
 import { useEffect, useState } from 'react';
 import {
+  Download,
   Minus,
   Plus,
   Sparkles,
   Trash2,
+  Upload,
 } from 'lucide-react';
 import { AppButton } from '@/components/ui/button';
 import { AppBadge } from '@/components/ui/badge';
 import { AppDialog, AppSheet } from '@/components/ui/overlays';
 import { AppInput, AppSelect, AppSwitch, SearchInput } from '@/components/ui/controls';
-import { DIMENSION_META, INITIAL_CONCEPTS, INITIAL_EDGES, INITIAL_RULES, INITIAL_TAGS, INITIAL_TOMBSTONES } from '@/data/demo-data';
-import { extractErrorTraceId, formatApiError, kbApi } from '@/lib/api-client';
+import { DIMENSION_META, getDimensionMeta, INITIAL_CONCEPTS, INITIAL_EDGES, INITIAL_RULES, INITIAL_TAGS, INITIAL_TOMBSTONES } from '@/data/demo-data';
+import {
+  downloadTextFile,
+  exportLexiconPackage,
+  extractErrorTraceId,
+  extractLexiconImportErrors,
+  fetchLexiconCandidates,
+  formatApiError,
+  importLexiconPackage,
+  kbApi,
+  reviewLexiconCandidate,
+} from '@/lib/api-client';
 import { useToast } from '@/components/ui/toast';
 import { cn } from '@/lib/utils';
 import type {
   CanonicalTagRecord,
   DocumentRecord,
+  LexiconCandidateRecord,
+  LexiconPackageImportError,
   OntologyConceptNode,
   OntologyRelationEdge,
   OntologyRuleItem,
@@ -134,13 +148,29 @@ export function OntologyPage({
   const [relEffective, setRelEffective] = useState('2025-09-01');
   const [relSource, setRelSource] = useState('ENT-SEC-2025-018 第 6.2 条');
 
-  const [activeDim, setActiveDim] = useState<'all' | CanonicalTagRecord['dimension']>('all');
+  const [activeDim, setActiveDim] = useState<string>('all');
   const [tagSearch, setTagSearch] = useState('');
   const [editingTag, setEditingTag] = useState<CanonicalTagRecord | null>(null);
   const [tagNameInput, setTagNameInput] = useState('');
-  const [tagDimInput, setTagDimInput] = useState<CanonicalTagRecord['dimension']>('subject');
+  const [tagDimInput, setTagDimInput] = useState<string>('subject');
   const [tagAliasInput, setTagAliasInput] = useState('');
   const [tagScopeInput, setTagScopeInput] = useState('全部知识库');
+
+  const [candidates, setCandidates] = useState<LexiconCandidateRecord[]>([]);
+  const [reviewingCandidateUid, setReviewingCandidateUid] = useState<string | null>(null);
+
+  const [importOpen, setImportOpen] = useState(false);
+  const [importFormat, setImportFormat] = useState<'yaml' | 'csv'>('yaml');
+  const [importContent, setImportContent] = useState('');
+  const [importInheritedKbs, setImportInheritedKbs] = useState('');
+  const [importingPackage, setImportingPackage] = useState(false);
+  const [importErrors, setImportErrors] = useState<LexiconPackageImportError[]>([]);
+  const [importGeneralError, setImportGeneralError] = useState('');
+
+  const [exportOpen, setExportOpen] = useState(false);
+  const [exportFormat, setExportFormat] = useState<'yaml' | 'csv'>('yaml');
+  const [exportIncludeInherited, setExportIncludeInherited] = useState(false);
+  const [exportingPackage, setExportingPackage] = useState(false);
 
   const [oldStdCode, setOldStdCode] = useState('ENT-SEC-2022-004');
   const [replacingDocUid, setReplacingDocUid] = useState(documents[0]?.docUid ?? '');
@@ -163,7 +193,8 @@ export function OntologyPage({
       kbApi.listOntologyProcesses(kbId),
       kbApi.listExecutableRules(kbId),
       kbApi.listOntologyAudits(kbId),
-    ]).then(([cRes, aRes, tRes, lRes, mRes, pRes, rRes, auRes]) => {
+      fetchLexiconCandidates(kbId, 'ADVISORY'),
+    ]).then(([cRes, aRes, tRes, lRes, mRes, pRes, rRes, auRes, candRes]) => {
       if (!active) return;
       if (mRes.status === 'fulfilled') setOntologyModules(mRes.value.items);
       else setOntologyModules([]);
@@ -239,18 +270,18 @@ export function OntologyPage({
       }
       if (tRes.status === 'fulfilled') {
         setTags(
-          tRes.value.tags.map((t) => ({
+          (Array.isArray(tRes.value.tags) ? tRes.value.tags : []).map((t) => ({
             id: t.id,
-            dimension: (t.dimension in DIMENSION_META ? t.dimension : 'subject') as CanonicalTagRecord['dimension'],
+            dimension: String(t.dimension ?? '').trim() || 'subject',
             canonicalName: t.canonical_name,
-            aliases: t.aliases,
+            aliases: Array.isArray(t.aliases) ? t.aliases : [],
             docFreq: t.doc_freq,
             source: 'auto_extract',
             scopeLabel: '当前知识库',
           })),
         );
         setTombstones(
-          tRes.value.tombstones.map((tm) => ({
+          (Array.isArray(tRes.value.tombstones) ? tRes.value.tombstones : []).map((tm) => ({
             id: tm.id,
             abolishedStdCode: tm.target_std_key,
             replacedByCode: tm.declared_by_doc_uid,
@@ -267,6 +298,11 @@ export function OntologyPage({
       } else {
         setTags(INITIAL_TAGS);
         setTombstones(INITIAL_TOMBSTONES);
+      }
+      if (candRes.status === 'fulfilled' && Array.isArray(candRes.value?.items)) {
+        setCandidates(candRes.value.items);
+      } else {
+        setCandidates([]);
       }
       if (lRes.status === 'fulfilled') {
         setLineageGroups(lRes.value.version_groups ?? []);
@@ -412,6 +448,102 @@ export function OntologyPage({
         return;
       }
       pushToast('离线演示模式：已完成语料词频与别名扫描（新增 12 条候选）', 'info');
+    }
+  };
+
+  const handleImportPackageFileChange = async (file: File | null) => {
+    if (!file) return;
+    if (file.name.toLowerCase().endsWith('.csv')) {
+      setImportFormat('csv');
+    } else if (/\.ya?ml$/i.test(file.name)) {
+      setImportFormat('yaml');
+    }
+    try {
+      const text = await file.text();
+      setImportContent(text);
+      setImportErrors([]);
+      setImportGeneralError('');
+    } catch {
+      pushToast('读取词包文件失败，请检查文件编码', 'danger');
+    }
+  };
+
+  const handleImportLexiconPackage = async () => {
+    if (!isLiveMode) return;
+    if (!importContent.trim()) {
+      setImportGeneralError('请粘贴或上传 YAML / CSV 词包内容');
+      return;
+    }
+    setImportingPackage(true);
+    setImportErrors([]);
+    setImportGeneralError('');
+    try {
+      const inherited = importInheritedKbs
+        .split(/[,，\s]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const res = await importLexiconPackage(kbId, {
+        format: importFormat,
+        content: importContent,
+        ...(inherited.length > 0 ? { inherited_kb_ids: inherited } : {}),
+      });
+      setImportOpen(false);
+      setImportContent('');
+      setImportInheritedKbs('');
+      setLocalRefreshTick((t) => t + 1);
+      pushToast(
+        `词包导入完成：新增 ${res.created}，更新 ${res.updated}，未变更 ${res.unchanged}（共 ${res.total} 条）`,
+        'success',
+      );
+    } catch (err) {
+      const rowErrors = extractLexiconImportErrors(err);
+      if (rowErrors.length > 0) {
+        setImportErrors(rowErrors);
+      } else {
+        setImportGeneralError(formatApiError(err, '词包导入失败'));
+      }
+      pushToast('词包校验未通过，整批已回滚，请查看逐行原因', 'danger');
+    } finally {
+      setImportingPackage(false);
+    }
+  };
+
+  const handleExportLexiconPackage = async () => {
+    if (!isLiveMode) return;
+    setExportingPackage(true);
+    try {
+      const res = await exportLexiconPackage(kbId, exportFormat, exportIncludeInherited);
+      const ext = res.format === 'csv' ? 'csv' : 'yaml';
+      const mime = ext === 'csv' ? 'text/csv;charset=utf-8' : 'application/x-yaml;charset=utf-8';
+      downloadTextFile(`lexicon-${kbId}.${ext}`, res.content, mime);
+      setExportOpen(false);
+      pushToast(`已导出 ${ext.toUpperCase()} 词包（${res.tag_count} 个标签，${res.synonym_count} 个同义词）`, 'success');
+    } catch (err) {
+      pushToast(`词包导出失败：${formatApiError(err)}`, 'danger');
+    } finally {
+      setExportingPackage(false);
+    }
+  };
+
+  const handleReviewCandidate = async (candidate: LexiconCandidateRecord, action: 'APPROVE' | 'REJECT') => {
+    if (!isLiveMode) return;
+    setReviewingCandidateUid(candidate.concept_uid);
+    try {
+      await reviewLexiconCandidate(kbId, candidate.concept_uid, { action });
+      setCandidates((prev) => prev.filter((item) => item.concept_uid !== candidate.concept_uid));
+      if (action === 'APPROVE') {
+        setLocalRefreshTick((t) => t + 1);
+      }
+      pushToast(
+        action === 'APPROVE'
+          ? `已审核通过并转正「${candidate.canonical_name}」`
+          : `已驳回候选同义词「${candidate.canonical_name}」`,
+        action === 'APPROVE' ? 'success' : 'info',
+      );
+    } catch (err) {
+      pushToast(`候选同义词审核失败：${formatApiError(err)}`, 'danger');
+    } finally {
+      setReviewingCandidateUid(null);
     }
   };
 
@@ -858,21 +990,34 @@ export function OntologyPage({
   }
 
   if (activeTab === 'lexicon') {
+    const dynamicDimensions = Array.from(
+      new Set([
+        ...tags.map((t) => t.dimension).filter(Boolean),
+        ...Object.keys(DIMENSION_META),
+      ]),
+    );
+    const effectiveActiveDim = activeDim === 'all' || dynamicDimensions.includes(activeDim) ? activeDim : 'all';
     const filteredTags = tags.filter((t) => {
-      if (activeDim !== 'all' && t.dimension !== activeDim) return false;
+      if (effectiveActiveDim !== 'all' && t.dimension !== effectiveActiveDim) return false;
       if (tagSearch.trim()) {
         const q = tagSearch.trim().toLowerCase();
         return t.canonicalName.toLowerCase().includes(q) || t.aliases.some((a) => a.toLowerCase().includes(q));
       }
       return true;
     });
+    const editDimOptions = Array.from(
+      new Set([...dynamicDimensions, ...(tagDimInput ? [tagDimInput] : [])]),
+    ).map((d) => ({
+      value: d,
+      label: getDimensionMeta(d).label,
+    }));
 
     return (
       <div className="flex-1 min-h-0 flex flex-col overflow-hidden px-3.5 py-3.5 sm:px-6 sm:py-4 gap-3.5 sm:gap-4">
         {renderLoadErrorBanner()}
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-3.5 shrink-0">
           {(() => {
-            const candidateCount = isLiveMode ? tags.filter((t) => t.docFreq <= 1).length : 12;
+            const candidateCount = isLiveMode ? candidates.length : 12;
             const aliasSeen = new Set<string>();
             let conflictCount = 0;
             for (const t of tags) {
@@ -903,26 +1048,26 @@ export function OntologyPage({
               onClick={() => setActiveDim('all')}
               className={cn(
                 'h-7 px-2.5 rounded-full text-[12px] whitespace-nowrap shrink-0 border transition-colors',
-                activeDim === 'all'
+                effectiveActiveDim === 'all'
                   ? 'border-border-accent-soft bg-nw-soft text-nw-type-accent font-medium'
                   : 'border-nw-line bg-canvas text-nw-body',
               )}
             >
               全部 ({tags.length})
             </button>
-            {(Object.keys(DIMENSION_META) as Array<CanonicalTagRecord['dimension']>).map((dim) => (
+            {dynamicDimensions.map((dim) => (
               <button
                 key={dim}
                 type="button"
                 onClick={() => setActiveDim(dim)}
                 className={cn(
                   'h-7 px-2.5 rounded-full text-[12px] whitespace-nowrap shrink-0 border transition-colors',
-                  activeDim === dim
+                  effectiveActiveDim === dim
                     ? 'border-border-accent-soft bg-nw-soft text-nw-type-accent font-medium'
                     : 'border-nw-line bg-canvas text-nw-body',
                 )}
               >
-                {DIMENSION_META[dim].label} ({tags.filter((t) => t.dimension === dim).length})
+                {getDimensionMeta(dim).label} ({tags.filter((t) => t.dimension === dim).length})
               </button>
             ))}
           </div>
@@ -934,23 +1079,23 @@ export function OntologyPage({
               onClick={() => setActiveDim('all')}
               className={cn(
                 'h-8 px-2.5 rounded-[8px] flex items-center justify-between text-[13px]',
-                activeDim === 'all' ? 'bg-nav-active-bg text-nw-type-accent font-medium' : 'text-nw-body [@media(hover:hover)_and_(pointer:fine)]:hover:bg-surface-muted',
+                effectiveActiveDim === 'all' ? 'bg-nav-active-bg text-nw-type-accent font-medium' : 'text-nw-body [@media(hover:hover)_and_(pointer:fine)]:hover:bg-surface-muted',
               )}
             >
               <span>全部维度</span>
               <span className="text-[12px] tabular-nums">{tags.length}</span>
             </button>
-            {(Object.keys(DIMENSION_META) as Array<CanonicalTagRecord['dimension']>).map((dim) => (
+            {dynamicDimensions.map((dim) => (
               <button
                 key={dim}
                 type="button"
                 onClick={() => setActiveDim(dim)}
                 className={cn(
                   'h-8 px-2.5 rounded-[8px] flex items-center justify-between text-[13px]',
-                  activeDim === dim ? 'bg-nav-active-bg text-nw-type-accent font-medium' : 'text-nw-body [@media(hover:hover)_and_(pointer:fine)]:hover:bg-surface-muted',
+                  effectiveActiveDim === dim ? 'bg-nav-active-bg text-nw-type-accent font-medium' : 'text-nw-body [@media(hover:hover)_and_(pointer:fine)]:hover:bg-surface-muted',
                 )}
               >
-                <span>{DIMENSION_META[dim].label}</span>
+                <span className="truncate">{getDimensionMeta(dim).label}</span>
                 <span className="text-[12px] text-nw-muted tabular-nums">{tags.filter((t) => t.dimension === dim).length}</span>
               </button>
             ))}
@@ -960,6 +1105,30 @@ export function OntologyPage({
             <div className="flex flex-wrap items-center justify-between gap-2.5 shrink-0">
               <SearchInput value={tagSearch} onChange={setTagSearch} placeholder="搜索标准标签或别名..." className="w-full sm:w-[260px]" />
               <div className="flex flex-wrap items-center gap-2">
+                <AppButton
+                  variant="outline"
+                  size="sm"
+                  disabled={!isLiveMode}
+                  title={!isLiveMode ? '演示模式不支持导入真实词包' : undefined}
+                  onClick={() => {
+                    setImportErrors([]);
+                    setImportGeneralError('');
+                    setImportOpen(true);
+                  }}
+                >
+                  <Upload className="w-3.5 h-3.5" strokeWidth={1.75} />
+                  导入词包
+                </AppButton>
+                <AppButton
+                  variant="outline"
+                  size="sm"
+                  disabled={!isLiveMode}
+                  title={!isLiveMode ? '演示模式不支持导出真实词包' : undefined}
+                  onClick={() => setExportOpen(true)}
+                >
+                  <Download className="w-3.5 h-3.5" strokeWidth={1.75} />
+                  导出词包
+                </AppButton>
                 <AppButton variant="outline" size="sm" onClick={() => void handleBootstrapLexicon()}>
                   <Sparkles className="w-3.5 h-3.5" strokeWidth={1.75} />
                   文档自动发现
@@ -991,7 +1160,7 @@ export function OntologyPage({
                     <tr key={tag.id} className="h-12 border-b border-border-row last:border-b-0 [@media(hover:hover)_and_(pointer:fine)]:hover:bg-surface-hover">
                       <td className="px-4 text-[13px] font-medium text-nw-ink whitespace-nowrap">{tag.canonicalName}</td>
                       <td className="px-4 whitespace-nowrap">
-                        <AppBadge tone="neutral">{DIMENSION_META[tag.dimension].label}</AppBadge>
+                        <AppBadge tone="neutral">{getDimensionMeta(tag.dimension).label}</AppBadge>
                       </td>
                       <td className="px-4 text-[12px] text-nw-body">{tag.aliases.join('，') || '—'}</td>
                       <td className="px-4 text-[12px] text-nw-ink tabular-nums whitespace-nowrap">{tag.docFreq} 篇</td>
@@ -1026,8 +1195,251 @@ export function OntologyPage({
                 </tbody>
               </table>
             </div>
+
+            {isLiveMode && (
+              <section
+                aria-label="待审候选同义词"
+                className="shrink-0 bg-canvas border border-nw-line rounded-[12px] p-3.5 flex flex-col gap-2.5 max-h-[240px] overflow-hidden"
+              >
+                <div className="flex items-center justify-between gap-2 flex-wrap shrink-0">
+                  <div className="flex items-center gap-2">
+                    <h3 className="text-[13px] font-semibold text-nw-ink">待审候选同义词</h3>
+                    <AppBadge tone={candidates.length > 0 ? 'info' : 'neutral'}>
+                      {candidates.length} 条待审
+                    </AppBadge>
+                  </div>
+                  <span className="text-[11px] text-nw-muted">
+                    审核转正后即刻查询生效，驳回词写入负例指纹不复发
+                  </span>
+                </div>
+                {candidates.length === 0 ? (
+                  <p className="text-[12px] text-nw-muted py-1">
+                    当前暂无待审候选同义词（文档发布后系统会在后台自动抽取术语与缩略语候选）。
+                  </p>
+                ) : (
+                  <div className="overflow-auto scrollbar-thin">
+                    <table className="w-full min-w-[540px] border-collapse">
+                      <thead>
+                        <tr className="h-8 bg-surface-subtle border-b border-nw-line text-left">
+                          <th scope="col" className="px-3 text-[11px] font-semibold text-nw-muted">规范词</th>
+                          <th scope="col" className="px-3 text-[11px] font-semibold text-nw-muted">分类维度</th>
+                          <th scope="col" className="px-3 text-[11px] font-semibold text-nw-muted">候选同义词 / 简称</th>
+                          <th scope="col" className="px-3 text-[11px] font-semibold text-nw-muted">频次</th>
+                          <th scope="col" className="px-3 text-[11px] font-semibold text-nw-muted">审核操作</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {candidates.map((cand) => {
+                          const busy = reviewingCandidateUid === cand.concept_uid;
+                          return (
+                            <tr key={cand.concept_uid} className="h-10 border-b border-border-row last:border-b-0">
+                              <td className="px-3 text-[12px] font-medium text-nw-ink whitespace-nowrap">
+                                {cand.canonical_name}
+                                {cand.description && (
+                                  <span className="block text-[11px] font-normal text-nw-muted truncate max-w-[200px]">
+                                    {cand.description}
+                                  </span>
+                                )}
+                              </td>
+                              <td className="px-3 whitespace-nowrap">
+                                <AppBadge tone="neutral" dense>{getDimensionMeta(cand.dimension).label}</AppBadge>
+                              </td>
+                              <td className="px-3 text-[12px] text-nw-body">
+                                {cand.aliases.join('，') || '—'}
+                              </td>
+                              <td className="px-3 text-[12px] text-nw-muted tabular-nums whitespace-nowrap">
+                                {cand.doc_freq} 篇
+                              </td>
+                              <td className="px-3 whitespace-nowrap">
+                                <div className="flex items-center gap-2.5">
+                                  <AppButton
+                                    variant="link"
+                                    disabled={busy}
+                                    className="text-[12px]"
+                                    onClick={() => void handleReviewCandidate(cand, 'APPROVE')}
+                                  >
+                                    通过
+                                  </AppButton>
+                                  <AppButton
+                                    variant="link"
+                                    disabled={busy}
+                                    className="text-[12px] text-semantic-danger-ink"
+                                    onClick={() => void handleReviewCandidate(cand, 'REJECT')}
+                                  >
+                                    驳回
+                                  </AppButton>
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </section>
+            )}
           </div>
         </div>
+
+        {/* PR24 导入词库包弹窗 */}
+        <AppDialog
+          open={importOpen}
+          onOpenChange={(open) => {
+            setImportOpen(open);
+            if (!open) {
+              setImportErrors([]);
+              setImportGeneralError('');
+            }
+          }}
+          title="导入词库包（YAML / CSV）"
+          description="幂等批量导入分类标签维度与同义词定义；如存在格式错误或 Spec-Diff Veto 规格冲突，将整批回滚并逐行提示。"
+          width="lg"
+          footer={
+            <>
+              <AppButton variant="outline" size="sm" onClick={() => setImportOpen(false)}>
+                取消
+              </AppButton>
+              <AppButton
+                variant="primary"
+                size="sm"
+                disabled={importingPackage || !importContent.trim() || !isLiveMode}
+                onClick={() => void handleImportLexiconPackage()}
+              >
+                {importingPackage ? '导入校验中...' : '确认导入'}
+              </AppButton>
+            </>
+          }
+        >
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div className="flex flex-col gap-1.5">
+              <span className="text-[12px] font-medium text-nw-body">词包格式</span>
+              <AppSelect
+                value={importFormat}
+                onValueChange={(v) => setImportFormat(v === 'csv' ? 'csv' : 'yaml')}
+                options={[
+                  { value: 'yaml', label: 'YAML (.yaml / .yml)' },
+                  { value: 'csv', label: 'CSV (.csv)' },
+                ]}
+                ariaLabel="词包格式"
+              />
+            </div>
+            <div className="flex flex-col gap-1.5">
+              <label htmlFor="lexicon-package-file" className="text-[12px] font-medium text-nw-body">
+                从本地文件载入（可选）
+              </label>
+              <input
+                id="lexicon-package-file"
+                type="file"
+                accept=".yaml,.yml,.csv,.txt"
+                onChange={(e) => void handleImportPackageFileChange(e.target.files?.[0] ?? null)}
+                className="h-9 w-full text-[12px] text-nw-body file:mr-2 file:h-7 file:px-2.5 file:rounded-[6px] file:border file:border-border-control file:bg-surface-subtle file:text-[12px] file:text-nw-ink"
+              />
+            </div>
+          </div>
+
+          <div className="flex flex-col gap-1.5">
+            <label htmlFor="lexicon-package-content" className="text-[12px] font-medium text-nw-body">
+              词包内容（{importFormat.toUpperCase()}）
+            </label>
+            <textarea
+              id="lexicon-package-content"
+              rows={8}
+              value={importContent}
+              onChange={(e) => {
+                setImportContent(e.target.value);
+                if (importErrors.length > 0) setImportErrors([]);
+                if (importGeneralError) setImportGeneralError('');
+              }}
+              placeholder={
+                importFormat === 'yaml'
+                  ? 'dimensions:\n  - dimension: voltage_level\n    tags:\n      - canonical_name: 110kV\n        aliases: [110千伏]'
+                  : 'dimension,canonical_name,aliases,description\nvoltage_level,110kV,110千伏,高压等级'
+              }
+              className="w-full rounded-[8px] border border-border-control bg-canvas px-3 py-2 font-mono text-[12px] text-nw-ink placeholder:text-nw-placeholder focus:border-nw-accent focus:outline-none focus:shadow-[0_0_0_2px_#EAF1FF]"
+            />
+          </div>
+
+          <div className="flex flex-col gap-1.5">
+            <label htmlFor="lexicon-inherited-kbs" className="text-[12px] font-medium text-nw-body">
+              只读继承公共模板库 ID（可选，逗号分隔）
+            </label>
+            <AppInput
+              id="lexicon-inherited-kbs"
+              value={importInheritedKbs}
+              onChange={(e) => setImportInheritedKbs(e.target.value)}
+              placeholder="例如：tenant-public-template"
+            />
+          </div>
+
+          {(importErrors.length > 0 || importGeneralError) && (
+            <div
+              role="alert"
+              className="rounded-[10px] bg-semantic-danger-bg border border-semantic-danger-border p-3 flex flex-col gap-1.5 text-[12px] text-semantic-danger-ink"
+            >
+              <div className="font-semibold">词包校验失败，整批已原子回滚：</div>
+              {importGeneralError && <div>{importGeneralError}</div>}
+              {importErrors.length > 0 && (
+                <ul className="list-disc pl-4 flex flex-col gap-1 max-h-[140px] overflow-y-auto">
+                  {importErrors.map((err, idx) => (
+                    <li key={`${err.line}-${err.field}-${idx}`}>
+                      {err.line > 0 ? `第 ${err.line} 行` : '校验项'}
+                      {err.field ? ` · ${err.field}` : ''}：{err.reason}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+        </AppDialog>
+
+        {/* PR24 导出词库包弹窗 */}
+        <AppDialog
+          open={exportOpen}
+          onOpenChange={setExportOpen}
+          title="导出词库包"
+          description="导出当前知识库的分类维度标签与受控同义词包，可直接迁移导入其他知识库。"
+          width="sm"
+          footer={
+            <>
+              <AppButton variant="outline" size="sm" onClick={() => setExportOpen(false)}>
+                取消
+              </AppButton>
+              <AppButton
+                variant="primary"
+                size="sm"
+                disabled={exportingPackage || !isLiveMode}
+                onClick={() => void handleExportLexiconPackage()}
+              >
+                {exportingPackage ? '导出中...' : '导出并下载'}
+              </AppButton>
+            </>
+          }
+        >
+          <div className="flex flex-col gap-1.5">
+            <span className="text-[12px] font-medium text-nw-body">导出格式</span>
+            <AppSelect
+              value={exportFormat}
+              onValueChange={(v) => setExportFormat(v === 'csv' ? 'csv' : 'yaml')}
+              options={[
+                { value: 'yaml', label: 'YAML (.yaml)' },
+                { value: 'csv', label: 'CSV (.csv)' },
+              ]}
+              ariaLabel="导出格式"
+            />
+          </div>
+          <div className="flex items-center justify-between gap-3 p-3 rounded-[10px] bg-surface-subtle border border-nw-line">
+            <div className="flex flex-col">
+              <span className="text-[13px] font-medium text-nw-ink">包含继承的公共模板词条</span>
+              <span className="text-[12px] text-nw-muted">默认仅导出当前知识库自有定义</span>
+            </div>
+            <AppSwitch
+              checked={exportIncludeInherited}
+              onCheckedChange={setExportIncludeInherited}
+              ariaLabel="包含继承的公共模板词条"
+            />
+          </div>
+        </AppDialog>
 
         {/* 03.07 编辑标准标签弹窗 */}
         <AppDialog
@@ -1068,11 +1480,8 @@ export function OntologyPage({
             <span className="text-[12px] font-medium text-nw-body">分类维度</span>
             <AppSelect
               value={tagDimInput}
-              onValueChange={(v) => setTagDimInput(v as CanonicalTagRecord['dimension'])}
-              options={(Object.keys(DIMENSION_META) as Array<CanonicalTagRecord['dimension']>).map((d) => ({
-                value: d,
-                label: DIMENSION_META[d].label,
-              }))}
+              onValueChange={(v) => setTagDimInput(v)}
+              options={editDimOptions}
               ariaLabel="分类维度"
             />
           </div>

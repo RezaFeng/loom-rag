@@ -1216,6 +1216,184 @@ async def update_build_metadata_in_tx(
     return outbox_event
 
 
+def _normalize_facet_match_key(raw_facet: str) -> str:
+    """将标签分面标准化为小写维度前缀以便稳定比对。"""
+    cleaned = str(raw_facet or "").strip()
+    if ":" in cleaned:
+        dim, val = cleaned.split(":", 1)
+        return f"{dim.strip().lower()}:{val.strip()}"
+    return cleaned
+
+
+async def replace_tag_facet_across_active_builds_in_tx(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    old_facet: str,
+    new_facet: str,
+    clock: Clock = default_clock,
+    auto_commit: bool = False,
+) -> list[KbOutboxEvent]:
+    """在单次短事务内将目标知识库全部活跃构建中的旧标签分面替换为新分面并登记 UPDATE_TAGS Outbox（零重解析、零重向量化）。"""
+    old_clean = str(old_facet or "").strip()
+    new_clean = str(new_facet or "").strip()
+    if not old_clean or not new_clean:
+        return []
+    old_key = _normalize_facet_match_key(old_clean)
+    new_key = _normalize_facet_match_key(new_clean)
+    if old_key == new_key:
+        return []
+
+    pointer_rows = list(
+        (
+            await db.execute(
+                select(KbActivePointer).where(
+                    KbActivePointer.tenant_id == tenant_id,
+                    KbActivePointer.kb_id == kb_id,
+                ),
+            )
+        )
+        .scalars()
+        .all(),
+    )
+    active_build_uids = list(dict.fromkeys(str(ptr.active_build_uid).strip() for ptr in pointer_rows if str(ptr.active_build_uid or "").strip()))
+    if not active_build_uids:
+        return []
+
+    evidence_rows = list(
+        (
+            await db.execute(
+                select(KbChunkEvidence).where(
+                    KbChunkEvidence.tenant_id == tenant_id,
+                    KbChunkEvidence.kb_id == kb_id,
+                    KbChunkEvidence.build_uid.in_(active_build_uids),
+                ),
+            )
+        )
+        .scalars()
+        .all(),
+    )
+    evidences_by_build: dict[str, list[KbChunkEvidence]] = {}
+    for row in evidence_rows:
+        evidences_by_build.setdefault(str(row.build_uid), []).append(row)
+
+    build_rows = list(
+        (
+            await db.execute(
+                select(KbDocBuild).where(
+                    KbDocBuild.tenant_id == tenant_id,
+                    KbDocBuild.kb_id == kb_id,
+                    KbDocBuild.build_uid.in_(active_build_uids),
+                ),
+            )
+        )
+        .scalars()
+        .all(),
+    )
+    builds_by_uid = {str(b.build_uid): b for b in build_rows}
+
+    def _replace_list(items: Sequence[Any]) -> tuple[list[str], bool]:
+        replaced: list[str] = []
+        seen: set[str] = set()
+        changed = False
+        for raw_item in items:
+            token = str(raw_item or "").strip()
+            if not token:
+                continue
+            if _normalize_facet_match_key(token) == old_key:
+                target_token = new_clean
+                changed = True
+            else:
+                target_token = token
+            if target_token not in seen:
+                seen.add(target_token)
+                replaced.append(target_token)
+        return (replaced, changed)
+
+    now_ts = normalize_clock_time((clock if clock is not None else default_clock)())
+    outbox_events: list[KbOutboxEvent] = []
+
+    for build_uid in active_build_uids:
+        build = builds_by_uid.get(build_uid)
+        if build is None:
+            continue
+        chunk_rows = evidences_by_build.get(build_uid, [])
+        build_changed = False
+        merged_facets: list[str] = []
+        seen_merged: set[str] = set()
+
+        for row in chunk_rows:
+            updated_facets, row_changed = _replace_list(list(row.tag_facets_json or []))
+            if row_changed:
+                row.tag_facets_json = updated_facets
+                build_changed = True
+            for facet in updated_facets:
+                if facet not in seen_merged:
+                    seen_merged.add(facet)
+                    merged_facets.append(facet)
+
+        manifest = dict(build.manifest_json or {})
+        raw_manifest_facets = manifest.get("normalized_facets")
+        if isinstance(raw_manifest_facets, list):
+            next_manifest_facets, manifest_facets_changed = _replace_list(raw_manifest_facets)
+            if manifest_facets_changed:
+                manifest["normalized_facets"] = next_manifest_facets
+                build_changed = True
+        raw_caller_tags = manifest.get("caller_tags")
+        if isinstance(raw_caller_tags, list):
+            next_caller_tags, caller_tags_changed = _replace_list(raw_caller_tags)
+            if caller_tags_changed:
+                manifest["caller_tags"] = next_caller_tags
+                build_changed = True
+
+        if not build_changed:
+            continue
+
+        effective_facets = merged_facets if merged_facets else list(manifest.get("normalized_facets") or [])
+        manifest["normalized_facets"] = effective_facets
+        build.manifest_json = manifest
+
+        dedup_key = deterministic_uuid5(
+            "outbox",
+            tenant_id,
+            kb_id,
+            build.doc_uid,
+            int(build.doc_version),
+            build_uid,
+            OutboxEventType.UPDATE_TAGS.value,
+            old_clean,
+            new_clean,
+            ",".join(sorted(effective_facets)),
+            now_ts.isoformat(),
+        )
+        outbox_event, _ = await enqueue_outbox_event_in_tx(
+            db,
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            doc_uid=build.doc_uid,
+            doc_version=int(build.doc_version),
+            build_uid=build_uid,
+            event_type=OutboxEventType.UPDATE_TAGS,
+            dedup_key=dedup_key,
+            payload_json={
+                "doc_uid": build.doc_uid,
+                "doc_version": int(build.doc_version),
+                "generation": int(build.generation),
+                "build_uid": build_uid,
+                "normalized_facets": effective_facets,
+                "replaced_facet": {"old": old_clean, "new": new_clean},
+            },
+            clock=clock,
+        )
+        outbox_events.append(outbox_event)
+
+    await db.flush()
+    if auto_commit and outbox_events:
+        await db.commit()
+    return outbox_events
+
+
 async def register_backfill_published_build_in_tx(
     db: AsyncSession,
     *,
@@ -1529,6 +1707,7 @@ __all__ = [
     "prune_page_chunk_evidences_in_tx",
     "register_backfill_published_build_in_tx",
     "reopen_dead_outbox_target_in_tx",
+    "replace_tag_facet_across_active_builds_in_tx",
     "revoke_active_pointers_for_document",
     "settle_ingest_dispatch_claim",
     "stage_build_artifacts_in_tx",

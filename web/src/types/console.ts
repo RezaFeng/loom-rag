@@ -311,12 +311,78 @@ export interface OntologyRuleItem {
 
 export interface CanonicalTagRecord {
   id: number;
-  dimension: 'spec_param' | 'subject' | 'org_domain' | 'doc_type' | 'business_activity';
+  dimension: string;
   canonicalName: string;
   aliases: string[];
   docFreq: number;
   source: 'auto_extract' | 'auto_discover' | 'manual' | 'review_needed';
   scopeLabel: string;
+}
+
+export interface LexiconTaxonomyValue {
+  value: string;
+  facet: string;
+  doc_count: number;
+}
+
+export interface LexiconTaxonomyDimension {
+  dimension: string;
+  total_values: number;
+  overflow_value_count: number;
+  values: LexiconTaxonomyValue[];
+}
+
+export interface LexiconTaxonomyResponse {
+  kb_id: string;
+  active_doc_count: number;
+  total_dimensions: number;
+  overflow_dimension_count: number;
+  dimensions: LexiconTaxonomyDimension[];
+}
+
+export interface LexiconPackageImportError {
+  line: number;
+  field: string;
+  reason: string;
+}
+
+export interface LexiconPackageImportResponse {
+  created: number;
+  updated: number;
+  unchanged: number;
+  total: number;
+  inherited_kb_ids: string[];
+}
+
+export interface LexiconPackageExportResponse {
+  format: 'yaml' | 'csv';
+  content: string;
+  tag_count: number;
+  synonym_count: number;
+}
+
+export interface LexiconCandidateRecord {
+  concept_uid: string;
+  dimension: string;
+  canonical_name: string;
+  aliases: string[];
+  description?: string | null;
+  review_status: string;
+  doc_freq: number;
+}
+
+export interface LexiconCandidatesResponse {
+  total: number;
+  items: LexiconCandidateRecord[];
+}
+
+export interface LexiconCandidateReviewResponse {
+  concept_uid: string;
+  review_status: string;
+  canonical_name?: string;
+  aliases?: string[];
+  description?: string | null;
+  [key: string]: unknown;
 }
 
 export interface TombstoneRecord {

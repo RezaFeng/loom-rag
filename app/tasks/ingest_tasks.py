@@ -39,7 +39,7 @@ from app.services.ingestion.dispatcher import (
     dispatch_pending_ingest_outbox,
     reconcile_ingest_runs,
 )
-from app.services.ingestion.worker_runner import run_ingest_worker_job
+from app.services.ingestion.worker_runner import PostPublishLexiconHook, run_ingest_worker_job
 from app.services.operations.service import apply_persisted_qos_policy_readonly
 from app.services.publication.delivery import (
     claim_pending_outbox_batch,
@@ -47,10 +47,13 @@ from app.services.publication.delivery import (
 )
 from app.services.publication.transitions import activate_due_pending_effective_documents
 from app.services.releases import run_backfill_batch
+from app.services.vocabulary import extract_document_synonym_candidates
 from app.tasks.celery_app import (
     BEAT_TASK_RECONCILE_ORPHAN_OBJECTS,
     QUEUE_MAINTENANCE,
+    QUEUE_P2_BULK,
     TASK_BACKFILL,
+    TASK_EXTRACT_LEXICON_CANDIDATES,
     TASK_INGEST_DOCUMENT,
     TASK_QUEUE_PROBE,
     celery_app,
@@ -98,6 +101,7 @@ async def execute_ingest_job(
     doc_version: int | None = None,
     generation: int | None = None,
     stage_only: bool = False,
+    post_publish_lexicon_hook: PostPublishLexiconHook | None = None,
     settings: BaseConfig | None = None,
 ) -> dict[str, Any]:
     """按 ID-only 契约委派至应用层 worker_runner 执行文档入库流水线。"""
@@ -113,6 +117,8 @@ async def execute_ingest_job(
                 )
         except Exception as exc:  # noqa: BLE001
             logger.debug(f"Worker 同步持久化 QoS 策略跳过（将沿用默认水位）: tenant_id={tenant_id}, err={exc}")
+    default_hook = _enqueue_lexicon_candidate_extraction if not stage_only else None
+    effective_lexicon_hook = post_publish_lexicon_hook if post_publish_lexicon_hook is not None else default_hook
     return await run_ingest_worker_job(
         db_session.AsyncSessionLocal,
         tenant_id=tenant_id,
@@ -128,6 +134,7 @@ async def execute_ingest_job(
         expected_doc_version=doc_version,
         expected_generation=generation,
         stage_only=stage_only,
+        post_publish_lexicon_hook=effective_lexicon_hook,
         settings=cfg,
     )
 
@@ -428,3 +435,70 @@ async def _backfill_job() -> dict[str, Any]:
 def backfill_generation_task() -> dict[str, Any]:
     """按 P2 配额消费一页已登记的回填工作。"""
     return _run_async(_backfill_job())
+
+
+async def _extract_document_lexicon_candidates_job(
+    *,
+    tenant_id: str,
+    kb_id: str,
+    doc_uid: str,
+    build_uid: str,
+) -> dict[str, Any]:
+    """异步扫描已发布文档切块的通用结构并写入受控 ADVISORY 待审同义词候选池。"""
+    async with db_session.AsyncSessionLocal() as db:
+        return await extract_document_synonym_candidates(
+            db,
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            doc_uid=doc_uid,
+            build_uid=build_uid,
+        )
+
+
+@celery_app.task(name=TASK_EXTRACT_LEXICON_CANDIDATES, ignore_result=True)
+def extract_lexicon_candidates_task(
+    tenant_id: str,
+    kb_id: str,
+    doc_uid: str,
+    build_uid: str,
+) -> None:
+    """P2 低优异步抽取已发布文档的通用结构同义词候选（绝不阻塞文档发布）。"""
+    _run_async(
+        _extract_document_lexicon_candidates_job(
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            doc_uid=doc_uid,
+            build_uid=build_uid,
+        ),
+    )
+
+
+async def _enqueue_lexicon_candidate_extraction(
+    tenant_id: str,
+    kb_id: str,
+    doc_uid: str,
+    build_uid: str,
+) -> None:
+    """非阻塞投递 P2 候选词库抽取任务；Broker 异常仅记录告警而不影响文档 ACTIVE 发布。"""
+    trace_headers = {
+        "trace_id": get_bound_trace_id() or "",
+        "request_id": get_bound_request_id() or "",
+    }
+    try:
+        await run_in_sync_executor(
+            extract_lexicon_candidates_task.apply_async,
+            kwargs={
+                "tenant_id": tenant_id,
+                "kb_id": kb_id,
+                "doc_uid": doc_uid,
+                "build_uid": build_uid,
+            },
+            queue=QUEUE_P2_BULK,
+            headers=trace_headers,
+            retry=False,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            f"投递 P2 候选词库抽取任务失败（已忽略，不影响文档发布）: "
+            f"tenant_id={tenant_id}, kb_id={kb_id}, doc_uid={doc_uid}, build_uid={build_uid}, err={exc}",
+        )

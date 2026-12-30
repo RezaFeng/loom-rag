@@ -52,6 +52,7 @@ from app.tasks.celery_app import (
     QUEUE_P1_FASTTRACK,
     QUEUE_P2_BULK,
     TASK_BACKFILL,
+    TASK_EXTRACT_LEXICON_CANDIDATES,
     TASK_INGEST_DOCUMENT,
     TASK_QUEUE_PROBE,
     celery_app,
@@ -131,9 +132,11 @@ def test_pr02_ac02_celery_topology_queues_routes_and_zero_deprecation() -> None:
         "maintenance",
     )
 
+    assert TASK_EXTRACT_LEXICON_CANDIDATES == "loom_rag.lexicon.extract_document_candidates"
     expected_tasks = frozenset(
         {
             TASK_BACKFILL,
+            TASK_EXTRACT_LEXICON_CANDIDATES,
             TASK_INGEST_DOCUMENT,
             TASK_QUEUE_PROBE,
             BEAT_TASK_RECONCILE_ORPHAN_OBJECTS,

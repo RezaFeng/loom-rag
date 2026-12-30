@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   FileSearch,
   X,
@@ -7,10 +7,11 @@ import { AppButton } from '@/components/ui/button';
 import { AppBadge } from '@/components/ui/badge';
 import { AppSheet } from '@/components/ui/overlays';
 import { AppInput, AppProgress, AppSelect, AppSwitch } from '@/components/ui/controls';
-import { INITIAL_RETRIEVAL_DEMO } from '@/data/demo-data';
+import { getDimensionMeta, INITIAL_RETRIEVAL_DEMO } from '@/data/demo-data';
 import {
   downloadJsonFile,
   extractErrorTraceId,
+  fetchLexiconTaxonomy,
   formatApiError,
   formatChunkDisplayTags,
   formatChunkDisplayText,
@@ -24,7 +25,34 @@ import {
 } from '@/lib/api-client';
 import { useToast } from '@/components/ui/toast';
 import { cn } from '@/lib/utils';
-import type { DocumentRecord, KnowledgeBaseSummary, RetrievalHit, RetrievalResponseView } from '@/types/console';
+import type {
+  DocumentRecord,
+  KnowledgeBaseSummary,
+  LexiconTaxonomyDimension,
+  RetrievalHit,
+  RetrievalResponseView,
+} from '@/types/console';
+
+const DEMO_TAXONOMY_DIMENSIONS: LexiconTaxonomyDimension[] = [
+  {
+    dimension: 'org_domain',
+    total_values: 2,
+    overflow_value_count: 0,
+    values: [
+      { value: '信息安全', facet: 'org_domain:信息安全', doc_count: 34 },
+      { value: '数据治理', facet: 'org_domain:数据治理', doc_count: 18 },
+    ],
+  },
+  {
+    dimension: 'doc_type',
+    total_values: 2,
+    overflow_value_count: 0,
+    values: [
+      { value: '管理规范', facet: 'doc_type:管理规范', doc_count: 22 },
+      { value: '局部修改单', facet: 'doc_type:局部修改单', doc_count: 15 },
+    ],
+  },
+];
 
 const PROFILE_OPTIONS = [
   { value: 'default', label: '方案：混合检索默认' },
@@ -161,13 +189,29 @@ export function RetrievalPage({
   const seedDocQuery = documents[0]?.title.replace(/\.[^.]+$/, '') ?? '';
   const [query, setQuery] = useState(() => (isLiveMode ? seedDocQuery : INITIAL_RETRIEVAL_DEMO.query));
   const [profile, setProfile] = useState('default');
-  const [domainFilter, setDomainFilter] = useState('all');
-  const [domainOptions, setDomainOptions] = useState<Array<{ value: string; label: string }>>([
-    { value: 'all', label: '领域：全部范围' },
-    { value: 'org_domain:信息安全', label: '领域：信息安全' },
-    { value: 'org_domain:数据治理', label: '领域：数据治理' },
-  ]);
+  const filterScopeKey = `${isLiveMode ? 'live' : 'demo'}:${activeKbId}`;
+  const [selectedTagState, setSelectedTagState] = useState<{ scopeKey: string; facets: string[] }>({
+    scopeKey: filterScopeKey,
+    facets: [],
+  });
+  const [liveTaxonomy, setLiveTaxonomy] = useState<{
+    kbId: string;
+    dimensions: LexiconTaxonomyDimension[];
+    overflowDimCount: number;
+  } | null>(null);
   const [includeAbolished, setIncludeAbolished] = useState(false);
+
+  const taxonomyDimensions = isLiveMode
+    ? liveTaxonomy?.kbId === activeKbId
+      ? liveTaxonomy.dimensions
+      : []
+    : DEMO_TAXONOMY_DIMENSIONS;
+  const taxonomyOverflowDimCount =
+    isLiveMode && liveTaxonomy?.kbId === activeKbId ? liveTaxonomy.overflowDimCount : 0;
+  const selectedTagFilters = useMemo(
+    () => (selectedTagState.scopeKey === filterScopeKey ? selectedTagState.facets : []),
+    [selectedTagState, filterScopeKey],
+  );
   const [running, setRunning] = useState(false);
   const [searchError, setSearchError] = useState<{ message: string; traceId?: string } | null>(null);
   const [hasSearched, setHasSearched] = useState(false);
@@ -187,6 +231,21 @@ export function RetrievalPage({
   const activeCompareKey = `${planA}:${planB}:${query.trim()}`;
   const compareLoading = isLiveMode && compareOpen && Boolean(query.trim()) && comparePairKey !== activeCompareKey;
 
+  const toggleTagFilter = useCallback(
+    (facet: string) => {
+      setSelectedTagState((prev) => {
+        const current = prev.scopeKey === filterScopeKey ? prev.facets : [];
+        const next = current.includes(facet) ? current.filter((item) => item !== facet) : [...current, facet];
+        return { scopeKey: filterScopeKey, facets: next };
+      });
+    },
+    [filterScopeKey],
+  );
+
+  const clearTagFilters = useCallback(() => {
+    setSelectedTagState({ scopeKey: filterScopeKey, facets: [] });
+  }, [filterScopeKey]);
+
   const executeLiveSearch = useCallback(
     async (targetQuery: string, silent = false) => {
       const q = targetQuery.trim();
@@ -202,7 +261,7 @@ export function RetrievalPage({
             profile,
             top_k: 8,
             include_abolished: includeAbolished,
-            tag_filters: domainFilter === 'all' ? [] : [domainFilter],
+            tag_filters: selectedTagFilters,
             debug_trace: true,
           },
           includeAbolished,
@@ -230,7 +289,7 @@ export function RetrievalPage({
         setRunning(false);
       }
     },
-    [activeKbId, domainFilter, includeAbolished, isLiveMode, onLatestResultChange, profile, pushToast],
+    [activeKbId, includeAbolished, isLiveMode, onLatestResultChange, profile, pushToast, selectedTagFilters],
   );
 
   useEffect(() => {
@@ -240,22 +299,33 @@ export function RetrievalPage({
   useEffect(() => {
     if (!isLiveMode) return;
     let active = true;
-    kbApi
-      .getTagPool(activeKbId)
-      .then((pool) => {
+    fetchLexiconTaxonomy(activeKbId)
+      .then((tax) => {
         if (!active) return;
-        const dynamicOpts = pool.tags
-          .filter((t) => !isNoisyAutoFacet(`${t.dimension}:${t.canonical_name}`))
-          .slice(0, 12)
-          .map((t) => ({
-            value: `${t.dimension}:${t.canonical_name}`,
-            label: `标签：${t.canonical_name}`,
-          }));
-        setDomainOptions([{ value: 'all', label: '领域：全部范围' }, ...dynamicOpts]);
-        setDomainFilter('all');
+        const dims = Array.isArray(tax?.dimensions)
+          ? tax.dimensions
+              .map((dim) => ({
+                ...dim,
+                values: (Array.isArray(dim.values) ? dim.values : []).filter(
+                  (v) => v && v.value && !isNoisyAutoFacet(v.facet || `${dim.dimension}:${v.value}`),
+                ),
+              }))
+              .filter((dim) => dim.dimension && dim.values.length > 0)
+          : [];
+        setLiveTaxonomy({
+          kbId: activeKbId,
+          dimensions: dims,
+          overflowDimCount: Number(tax?.overflow_dimension_count ?? 0),
+        });
       })
       .catch(() => {
-        if (active) setDomainOptions([{ value: 'all', label: '领域：全部范围' }]);
+        if (active) {
+          setLiveTaxonomy({
+            kbId: activeKbId,
+            dimensions: [],
+            overflowDimCount: 0,
+          });
+        }
       });
 
     if (seedDocQuery && !userEditedQueryRef.current) {
@@ -283,8 +353,8 @@ export function RetrievalPage({
     let active = true;
     const targetKey = `${planA}:${planB}:${q}`;
     Promise.all([
-      kbApi.retrieve(activeKbId, { query: q, profile: planA, top_k: 5, debug_trace: true }),
-      kbApi.retrieve(activeKbId, { query: q, profile: planB, top_k: 5, debug_trace: true }),
+      kbApi.retrieve(activeKbId, { query: q, profile: planA, top_k: 5, tag_filters: selectedTagFilters, debug_trace: true }),
+      kbApi.retrieve(activeKbId, { query: q, profile: planB, top_k: 5, tag_filters: selectedTagFilters, debug_trace: true }),
     ])
       .then(([resA, resB]) => {
         if (!active) return;
@@ -302,7 +372,7 @@ export function RetrievalPage({
     return () => {
       active = false;
     };
-  }, [compareOpen, isLiveMode, activeKbId, planA, planB, query]);
+  }, [compareOpen, isLiveMode, activeKbId, planA, planB, query, selectedTagFilters]);
 
   const runSearch = async () => {
     if (!query.trim()) {
@@ -376,13 +446,6 @@ export function RetrievalPage({
               ariaLabel="选择目标知识库"
             />
             <AppSelect compact value={profile} onValueChange={setProfile} options={PROFILE_OPTIONS} ariaLabel="检索方案" />
-            <AppSelect
-              compact
-              value={domainFilter}
-              onValueChange={setDomainFilter}
-              options={domainOptions}
-              ariaLabel="按领域筛选"
-            />
             <label className="inline-flex items-center gap-2 text-[12px] text-nw-body ml-1">
               <AppSwitch checked={includeAbolished} onCheckedChange={setIncludeAbolished} ariaLabel="含已废止文档" />
               <span>含已废止</span>
@@ -390,6 +453,77 @@ export function RetrievalPage({
             <AppButton variant="outline" size="sm" onClick={() => void runDifyCheck()} className="sm:ml-auto">
               校验 Dify 协议
             </AppButton>
+          </div>
+          <div
+            aria-label="多维布尔标签筛选"
+            className="pt-2.5 border-t border-nw-line flex flex-col gap-2"
+          >
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="text-[12px] font-medium text-nw-ink">标签分面筛选</span>
+                <span className="text-[11px] text-nw-muted">同维度多选为 OR，跨维度为 AND</span>
+                {!isLiveMode && <AppBadge tone="neutral" dense>演示标签</AppBadge>}
+                {selectedTagFilters.length > 0 && (
+                  <AppBadge tone="info" dense>已选 {selectedTagFilters.length} 项</AppBadge>
+                )}
+              </div>
+              {selectedTagFilters.length > 0 && (
+                <button
+                  type="button"
+                  onClick={clearTagFilters}
+                  className="text-[12px] text-nw-type-accent [@media(hover:hover)_and_(pointer:fine)]:hover:underline"
+                >
+                  清空标签筛选
+                </button>
+              )}
+            </div>
+            {taxonomyDimensions.length === 0 ? (
+              <span className="text-[12px] text-nw-muted">
+                当前知识库暂无可用分类标签，默认在全库生效文档范围内检索。
+              </span>
+            ) : (
+              <div className="flex flex-col gap-1.5">
+                {taxonomyDimensions.map((dim) => {
+                  const meta = getDimensionMeta(dim.dimension);
+                  return (
+                    <div key={dim.dimension} className="flex items-center gap-1.5 flex-wrap">
+                      <span className="text-[11px] font-medium text-nw-muted min-w-[64px] shrink-0">
+                        {meta.label}
+                      </span>
+                      {dim.values.map((item) => {
+                        const facet = item.facet || `${dim.dimension}:${item.value}`;
+                        const active = selectedTagFilters.includes(facet);
+                        return (
+                          <button
+                            key={facet}
+                            type="button"
+                            aria-pressed={active}
+                            onClick={() => toggleTagFilter(facet)}
+                            className={cn(
+                              'h-7 px-2.5 rounded-full text-[12px] border transition-colors inline-flex items-center gap-1',
+                              active
+                                ? 'border-nw-accent bg-nw-soft text-nw-type-accent font-medium'
+                                : 'border-nw-line bg-surface-subtle text-nw-body [@media(hover:hover)_and_(pointer:fine)]:hover:border-border-control-hover',
+                            )}
+                          >
+                            <span>{item.value}</span>
+                            <span className="text-[11px] opacity-75 tabular-nums">({item.doc_count})</span>
+                          </button>
+                        );
+                      })}
+                      {dim.overflow_value_count > 0 && (
+                        <span className="text-[11px] text-nw-muted">+{dim.overflow_value_count}</span>
+                      )}
+                    </div>
+                  );
+                })}
+                {taxonomyOverflowDimCount > 0 && (
+                  <span className="text-[11px] text-nw-muted">
+                    另有 {taxonomyOverflowDimCount} 个低频分类维度未展开
+                  </span>
+                )}
+              </div>
+            )}
           </div>
           {difySummary && (
             <div className="px-3 py-2 rounded-[8px] bg-semantic-success-bg border border-semantic-success-border text-[12px] text-semantic-success-ink">

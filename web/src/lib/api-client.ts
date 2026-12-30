@@ -7,6 +7,12 @@ import type {
   DomOutlineNode,
   FileExtKind,
   KnowledgeBaseSummary,
+  LexiconCandidateReviewResponse,
+  LexiconCandidatesResponse,
+  LexiconPackageExportResponse,
+  LexiconPackageImportError,
+  LexiconPackageImportResponse,
+  LexiconTaxonomyResponse,
   ReleaseHistoryRow,
   StructuredTableMeta,
   StructuredTableQueryResult,
@@ -329,13 +335,94 @@ export async function downloadDocumentRawFile(kbId: string, docUid: string, file
 
 export function downloadJsonFile(filename: string, payload: unknown): void {
   const content = JSON.stringify(payload, null, 2);
-  const blob = new Blob([content], { type: 'application/json;charset=utf-8' });
+  downloadTextFile(filename, content, 'application/json;charset=utf-8');
+}
+
+export function downloadTextFile(filename: string, content: string, mimeType = 'text/plain;charset=utf-8'): void {
+  const blob = new Blob([content], { type: mimeType });
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement('a');
   anchor.href = url;
   anchor.download = filename;
   anchor.click();
   URL.revokeObjectURL(url);
+}
+
+export function extractLexiconImportErrors(err: unknown): LexiconPackageImportError[] {
+  if (!(err instanceof ApiClientError) || !err.payload || typeof err.payload !== 'object') {
+    return [];
+  }
+  const payload = err.payload as Record<string, unknown>;
+  const dataObj = payload.data && typeof payload.data === 'object' ? (payload.data as Record<string, unknown>) : undefined;
+  const detailObj = payload.detail && typeof payload.detail === 'object' ? (payload.detail as Record<string, unknown>) : undefined;
+  const rawErrors = dataObj?.errors ?? payload.errors ?? detailObj?.errors;
+  if (!Array.isArray(rawErrors)) return [];
+  return rawErrors
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+    .map((item) => ({
+      line: Number(item.line ?? 0),
+      field: String(item.field ?? ''),
+      reason: String(item.reason ?? item.message ?? '校验失败'),
+    }));
+}
+
+export function fetchLexiconTaxonomy(kbId: string): Promise<LexiconTaxonomyResponse> {
+  const qs = new URLSearchParams();
+  if (kbId) qs.set('kb_id', kbId);
+  return apiFetch<LexiconTaxonomyResponse>(`/v1/lexicon/taxonomy?${qs.toString()}`, { kbId });
+}
+
+export function importLexiconPackage(
+  kbId: string,
+  payload: { format: 'yaml' | 'csv'; content: string; inherited_kb_ids?: string[] },
+): Promise<LexiconPackageImportResponse> {
+  return apiFetch<LexiconPackageImportResponse>('/v1/lexicon/packages/import', {
+    method: 'POST',
+    kbId,
+    body: JSON.stringify(payload),
+    timeoutMs: 15000,
+  });
+}
+
+export function exportLexiconPackage(
+  kbId: string,
+  format: 'yaml' | 'csv' = 'yaml',
+  includeInherited = false,
+): Promise<LexiconPackageExportResponse> {
+  const qs = new URLSearchParams({
+    format,
+    include_inherited: includeInherited ? 'true' : 'false',
+  });
+  return apiFetch<LexiconPackageExportResponse>(`/v1/lexicon/packages/export?${qs.toString()}`, { kbId });
+}
+
+export function fetchLexiconCandidates(
+  kbId: string,
+  reviewStatus = 'ADVISORY',
+): Promise<LexiconCandidatesResponse> {
+  const qs = new URLSearchParams();
+  if (reviewStatus) qs.set('review_status', reviewStatus);
+  return apiFetch<LexiconCandidatesResponse>(`/v1/lexicon/candidates?${qs.toString()}`, { kbId });
+}
+
+export function reviewLexiconCandidate(
+  kbId: string,
+  conceptUid: string,
+  payload: {
+    action: 'APPROVE' | 'REJECT';
+    canonical_name?: string;
+    aliases?: string[];
+    description?: string;
+  },
+): Promise<LexiconCandidateReviewResponse> {
+  return apiFetch<LexiconCandidateReviewResponse>(
+    `/v1/lexicon/candidates/${encodeURIComponent(conceptUid)}/review`,
+    {
+      method: 'POST',
+      kbId,
+      body: JSON.stringify(payload),
+    },
+  );
 }
 
 export interface HealthApiResponse {
@@ -734,6 +821,12 @@ export const kbApi = {
       kbId,
       body: JSON.stringify({ min_freq: 2, max_terms: 500 }),
     }),
+
+  fetchLexiconTaxonomy,
+  importLexiconPackage,
+  exportLexiconPackage,
+  fetchLexiconCandidates,
+  reviewLexiconCandidate,
 
   getQosMetrics: () => apiFetch<Record<string, unknown>>('/v1/admin/qos/metrics'),
 

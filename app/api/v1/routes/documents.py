@@ -25,6 +25,7 @@ from app.core.config import BaseConfig, get_config
 from app.core.custom_exception import CustomException
 from app.core.enums import AuthMode
 from app.core.response import api_response
+from app.core.telemetry import get_bound_trace_id
 from app.schemas.common import ApiResponseOut
 from app.schemas.document import (
     DocumentChunkPageOut,
@@ -360,6 +361,8 @@ async def patch_document_metadata(
         doc_uid=doc_uid,
         tags=payload.tags,
         directory_id=payload.directory_id,
+        actor=scope.principal_id,
+        trace_id=get_bound_trace_id() or getattr(request.state, "trace_id", None),
         vector_store=vector_store,
         settings=settings,
     )

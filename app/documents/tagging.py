@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
-# @Time    : 2026-12-24 17:35:00
+# @Time    : 2026-12-29 16:08:00
 # @Author  : yangyuexiong
 # @File    : tagging.py
-"""五维 H1 章节级规则打标与 <900 Token LLM 骨架打标（含模板哈希缓存与离线回退）。"""
+"""零硬编码、数据库驱动的可配置 H1 章节级打标与 <900 Token LLM 骨架打标（含模板哈希缓存与离线回退）。"""
 
 from __future__ import annotations
 
@@ -20,14 +20,6 @@ from app.core.custom_exception import QoSDeferred, QoSWeightError
 from app.core.enums import ContentLayer, QoSPriority
 from app.pipelines.contracts import DOMNode, UnifiedDOM
 
-FIVE_TAG_DIMENSIONS: tuple[str, ...] = (
-    "doc_type",
-    "org_domain",
-    "audience",
-    "lifecycle_phase",
-    "topic_domain",
-)
-
 MAX_SKELETON_PROMPT_TOKENS = 900
 DEFAULT_SKELETON_CACHE_SIZE = 1024
 
@@ -44,68 +36,16 @@ _HEADING_PREFIX_PATTERN = re.compile(
 _WHITESPACE_PATTERN = re.compile(r"\s+")
 _CODE_FENCE_PATTERN = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
 
-_DOC_TYPE_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("修订单", ("修订单", "局部修订", "补遗", "勘误", "amendment", "addendum", "errata")),
-    ("检测报告", ("检测报告", "测试报告", "审计报告", "评估报告", "验收报告", "audit report", "test report")),
-    ("应急预案", ("应急预案", "应急响应", "灾备演练", "故障处置预案", "incident response", "playbook")),
-    ("操作手册", ("操作手册", "作业指导书", "操作指南", "使用手册", "sop", "runbook", "handbook", "manual")),
-    ("管理制度", ("管理规范", "管理制度", "管理办法", "实施细则", "规章制度", "政策", "policy", "governance")),
-    ("架构设计", ("架构设计", "系统设计", "概要设计", "详细设计", "方案设计", "architecture", "rfc", "design doc")),
-    ("技术标准", ("技术标准", "技术规范", "行业标准", "国家标准", "企业标准", "specification", "standard")),
-    ("培训材料", ("培训手册", "培训材料", "入门指南", "学习手册", "onboarding", "tutorial", "training")),
-)
 
-_ORG_DOMAIN_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("信息安全", ("信息安全", "网络安全", "权限控制", "访问控制", "零信任", "加密", "密钥", "渗透", "漏洞", "security", "iam", "rbac", "sso")),
-    ("数据合规", ("数据合规", "隐私保护", "个人信息", "数据分类", "数据脱敏", "合规审计", "gdpr", "privacy", "compliance", "pii")),
-    ("质量管理", ("质量管理", "质量保证", "缺陷管理", "验收标准", "抽检", "iso9001", "quality", "qa")),
-    ("运维管理", ("运维管理", "基础设施", "容灾", "备份", "监控告警", "故障恢复", "值班", "sre", "ops", "devops", "backup", "disaster recovery")),
-    ("财务内控", ("财务内控", "预算管理", "费用报销", "采购审批", "会计核算", "财务审计", "finance", "procurement", "billing")),
-    ("研发工程", ("研发工程", "代码评审", "持续集成", "发布流水线", "接口设计", "微服务", "ci/cd", "engineering", "api", "sdk")),
-    ("法务合规", ("法务合规", "合同审查", "知识产权", "免责条款", "法律风险", "legal", "contract")),
-    ("人力行政", ("人力行政", "入职流程", "绩效考核", "考勤制度", "差旅管理", "hr", "onboarding")),
-    ("客户服务", ("客户服务", "工单处理", "服务等级", "投诉处理", "sla", "support", "helpdesk")),
-)
+@dataclass(frozen=True, slots=True)
+class TaxonomyTagSpec:
+    """知识库受控标签池中的单个可配置标签定义。"""
 
-_AUDIENCE_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("安全审计员", ("安全审计", "审计员", "合规官", "风控人员", "内审", "auditor", "security officer", "compliance")),
-    ("运维工程师", ("运维人员", "运维工程师", "值班工程师", "系统管理员", "sre", "operator", "sysadmin", "administrator")),
-    ("研发工程师", ("研发人员", "研发工程师", "开发人员", "架构师", "测试工程师", "developer", "engineer", "architect")),
-    ("质量管理员", ("质量管理员", "质检人员", "验收人员", "qa engineer", "quality manager")),
-    ("业务管理者", ("管理者", "负责人", "审批人", "部门经理", "决策层", "manager", "approver", "executive")),
-    ("外部合作方", ("供应商", "外包人员", "第三方", "合作伙伴", "vendor", "partner", "external")),
-    ("普通员工", ("全体员工", "内部员工", "新员工", "通用岗位", "all staff", "employees")),
-)
-
-_LIFECYCLE_PHASE_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("规划立项", ("立项", "需求分析", "可行性", "规划", "预算编制", "planning", "initiation", "proposal")),
-    ("设计评审", ("架构设计", "方案评审", "概要设计", "接口定义", "技术选型", "design", "review", "blueprint")),
-    ("开发测试", ("编码", "单元测试", "集成测试", "压测", "缺陷修复", "联调", "development", "testing", "staging")),
-    ("部署上线", ("部署", "上线", "发布", "灰度", "蓝绿", "切流", "投产", "deployment", "release", "rollout")),
-    ("运行维护", ("日常运维", "巡检", "故障处置", "应急恢复", "备份恢复", "扩容", "operation", "maintenance", "recovery")),
-    ("监控审计", ("审计", "合规检查", "日志留存", "指标监控", "告警", "复盘", "audit", "monitoring", "inspection")),
-    ("变更修订", ("变更", "修订", "版本升级", "补丁", "回滚", "change management", "revision", "rollback")),
-    ("退役归档", ("退役", "下线", "归档", "废止", "销毁", "留存到期", "decommission", "archive", "deprecation")),
-)
-
-_TOPIC_DOMAIN_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("身份认证与访问控制", ("双因素", "多因素", "单点登录", "身份认证", "访问控制", "权限", "令牌", "mfa", "sso", "rbac", "oauth", "jwt", "auth")),
-    ("数据治理与隐私保护", ("数据分类", "数据分级", "脱敏", "隐私", "数据生命周期", "留存", "匿名化", "pii", "masking", "governance")),
-    ("接口协议与集成", ("接口", "协议", "回调", "webhook", "openapi", "rest", "grpc", "签名验签", "sdk", "integration")),
-    ("备份与容灾恢复", ("备份", "容灾", "双活", "异地多活", "恢复演练", "rto", "rpo", "backup", "failover", "disaster")),
-    ("监控告警与排障", ("监控", "告警", "日志", "链路追踪", "排障", "指标", "sla", "slo", "observability", "alerting")),
-    ("发布部署与配置管理", ("发布", "部署", "容器", "配置管理", "蓝绿", "灰度", "回滚", "ci/cd", "deployment", "release")),
-    ("流程审批与内控", ("审批", "工单", "报销", "采购", "合同", "风控", "内控", "workflow", "approval")),
-    ("指标评估与审计", ("审计", "测评", "评估", "合规检查", "抽检", "打分", "benchmark", "audit", "assessment")),
-)
-
-_DEFAULT_DIMENSION_FALLBACKS: dict[str, str] = {
-    "doc_type": "技术文档",
-    "org_domain": "通用业务",
-    "audience": "通用受众",
-    "lifecycle_phase": "通用阶段",
-    "topic_domain": "通用知识",
-}
+    dimension: str
+    canonical_name: str
+    aliases: tuple[str, ...] = ()
+    match_hints: tuple[str, ...] = ()
+    description: str = ""
 
 
 class ChatCompletionsGateway(Protocol):
@@ -126,10 +66,10 @@ class SkeletonTagCache(Protocol):
     """骨架模板哈希标签缓存协议，支持内存或外部存储实现。"""
 
     def get(self, key: str) -> dict[str, list[str]] | None:
-        """按模板哈希查询缓存的五维标签字典。"""
+        """按模板哈希查询缓存的动态维度标签字典。"""
 
     def set(self, key: str, value: dict[str, list[str]]) -> None:
-        """按模板哈希写入五维标签字典。"""
+        """按模板哈希写入动态维度标签字典。"""
 
 
 class InMemorySkeletonTagCache:
@@ -149,7 +89,7 @@ class InMemorySkeletonTagCache:
         return {dim: list(vals) for dim, vals in cached.items()}
 
     def set(self, key: str, value: dict[str, list[str]]) -> None:
-        """写入规范化五维标签快照，超出容量时淘汰最久未用项。"""
+        """写入规范化标签快照，超出容量时淘汰最久未用项。"""
         copied = {dim: list(vals) for dim, vals in value.items()}
         if key in self._entries:
             self._entries.move_to_end(key)
@@ -180,7 +120,7 @@ class H1SectionInput:
 
 @dataclass(frozen=True, slots=True)
 class SectionTagResult:
-    """单个 H1 章节产出的五维标签与扁平分面结果。"""
+    """单个 H1 章节产出的动态维度标签与扁平分面结果。"""
 
     heading: str
     node_id: str | None
@@ -190,7 +130,7 @@ class SectionTagResult:
 
 @dataclass(frozen=True, slots=True)
 class DocumentTaggingResult:
-    """文档级与 H1 章节级五维打标综合结果。"""
+    """文档级与 H1 章节级打标综合结果。"""
 
     document_tags: dict[str, list[str]]
     sections: list[SectionTagResult] = field(default_factory=list)
@@ -203,8 +143,8 @@ class DocumentTaggingResult:
 
     @property
     def tag_facets(self) -> list[str]:
-        """返回去重后的文档级 ``dimension:value`` 分面标签列表。"""
-        return flatten_five_dim_facets(self.document_tags)
+        """返回去重且确定性排序后的文档级 ``dimension:value`` 分面标签列表。"""
+        return flatten_tag_facets(self.document_tags)
 
 
 def estimate_token_count(text: str) -> int:
@@ -214,90 +154,92 @@ def estimate_token_count(text: str) -> int:
     return len(_TOKEN_ESTIMATE_PATTERN.findall(text))
 
 
-def flatten_five_dim_facets(tags: Mapping[str, Sequence[str]]) -> list[str]:
-    """将五维标签字典按固定维度顺序展平为 ``dimension:value`` 分面列表。"""
+def flatten_tag_facets(tags: Mapping[str, Sequence[str]]) -> list[str]:
+    """将动态维度标签字典按维度名确定性排序并展平为 ``dimension:value`` 分面列表。"""
     facets: list[str] = []
     seen: set[str] = set()
-    for dimension in FIVE_TAG_DIMENSIONS:
-        for raw_val in tags.get(dimension, ()):
+    for raw_dim in sorted(tags.keys(), key=lambda key: str(key).strip()):
+        dimension = str(raw_dim).strip()
+        if not dimension:
+            continue
+        for raw_val in tags.get(raw_dim, ()):
             cleaned = str(raw_val).strip()
             if not cleaned:
                 continue
-            facet = f"{dimension}:{cleaned}"
+            facet = cleaned if ":" in cleaned else f"{dimension}:{cleaned}"
             if facet not in seen:
                 seen.add(facet)
                 facets.append(facet)
     return facets
 
 
-def _match_rules(text: str, rules: tuple[tuple[str, tuple[str, ...]], ...], *, max_matches: int = 3) -> list[str]:
-    """按大小写不敏感关键词表提取最多 ``max_matches`` 个匹配标签。"""
-    if not text.strip():
-        return []
-    lowered = text.lower()
-    matched: list[str] = []
-    for label, keywords in rules:
-        if any(kw.lower() in lowered for kw in keywords):
-            matched.append(label)
-            if len(matched) >= max_matches:
-                break
-    return matched
+def _phrase_matches_text(phrase: str, lowered_text: str) -> bool:
+    """判断单个规范名、别名或提示词是否在目标文本中大小写不敏感命中。"""
+    needle = phrase.strip().lower()
+    if not needle:
+        return False
+    if needle.isascii() and needle.isalnum():
+        return bool(re.search(rf"(?<![a-z0-9]){re.escape(needle)}(?![a-z0-9])", lowered_text))
+    return needle in lowered_text
 
 
-def classify_five_dimensions(
-    title: str,
-    section_heading: str = "",
-    text: str = "",
+def _normalize_taxonomy_pool(taxonomy_pool: Sequence[TaxonomyTagSpec]) -> list[TaxonomyTagSpec]:
+    """规范化并按 (dimension, canonical_name) 确定性排序标签池，过滤空定义。"""
+    deduped: dict[tuple[str, str], TaxonomyTagSpec] = {}
+    for spec in taxonomy_pool:
+        dim = spec.dimension.strip()
+        canonical = spec.canonical_name.strip()
+        if not dim or not canonical:
+            continue
+        aliases = tuple(dict.fromkeys(a.strip() for a in spec.aliases if str(a).strip() and a.strip() != canonical))
+        match_hints = tuple(dict.fromkeys(h.strip() for h in spec.match_hints if str(h).strip()))
+        deduped[(dim, canonical)] = TaxonomyTagSpec(
+            dimension=dim,
+            canonical_name=canonical,
+            aliases=aliases,
+            match_hints=match_hints,
+            description=spec.description.strip(),
+        )
+    return [deduped[key] for key in sorted(deduped.keys())]
+
+
+def _compute_taxonomy_pool_digest(taxonomy_pool: Sequence[TaxonomyTagSpec]) -> str:
+    """对排序后的标签池定义计算确定性 xxhash64 摘要，用于缓存隔离。"""
+    normalized = _normalize_taxonomy_pool(taxonomy_pool)
+    payload = [
+        {
+            "d": spec.dimension,
+            "c": spec.canonical_name,
+            "a": list(spec.aliases),
+            "h": list(spec.match_hints),
+        }
+        for spec in normalized
+    ]
+    serialized = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return str(xxhash.xxh64(serialized.encode("utf-8")).hexdigest())
+
+
+def _match_taxonomy_pool(
+    text: str,
+    normalized_pool: Sequence[TaxonomyTagSpec],
     *,
-    std_series_key: str | None = None,
-    section_scoped: bool = True,
+    max_per_dim: int = 3,
 ) -> dict[str, list[str]]:
-    """基于零行业耦合规则对文档或单个 H1 章节执行五维标签分类。
-
-    Args:
-        title: 文档标题。
-        section_heading: 当前 H1 章节标题。
-        text: 当前章节正文或文档全文摘录。
-        std_series_key: 可选归一化标准系列号。
-        section_scoped: 为 ``True`` 且提供章节内容时，``org_domain``、``audience``、
-            ``lifecycle_phase`` 与 ``topic_domain`` 严格限定在当前 H1 章节文本范围内匹配，
-            防止跨章节标签污染。
-
-    Returns:
-        包含全部五个标准维度键（``doc_type``、``org_domain``、``audience``、
-        ``lifecycle_phase``、``topic_domain``）的非空标签字典。
-    """
-    section_blob = f"{section_heading}\n{text}".strip()
-    doc_blob = f"{title}\n{section_blob}".strip()
-    scoped_blob = section_blob if (section_scoped and section_blob) else doc_blob
-
-    doc_types = _match_rules(f"{title}\n{section_heading}\n{text[:400]}", _DOC_TYPE_RULES, max_matches=2)
-    if not doc_types:
-        doc_types = ["技术标准"] if std_series_key else [_DEFAULT_DIMENSION_FALLBACKS["doc_type"]]
-
-    org_domains = _match_rules(scoped_blob, _ORG_DOMAIN_RULES, max_matches=3)
-    if not org_domains:
-        org_domains = [_DEFAULT_DIMENSION_FALLBACKS["org_domain"]]
-
-    audiences = _match_rules(scoped_blob, _AUDIENCE_RULES, max_matches=3)
-    if not audiences:
-        audiences = [_DEFAULT_DIMENSION_FALLBACKS["audience"]]
-
-    lifecycle_phases = _match_rules(scoped_blob, _LIFECYCLE_PHASE_RULES, max_matches=3)
-    if not lifecycle_phases:
-        lifecycle_phases = [_DEFAULT_DIMENSION_FALLBACKS["lifecycle_phase"]]
-
-    topic_domains = _match_rules(scoped_blob, _TOPIC_DOMAIN_RULES, max_matches=3)
-    if not topic_domains:
-        topic_domains = [_DEFAULT_DIMENSION_FALLBACKS["topic_domain"]]
-
-    return {
-        "doc_type": doc_types,
-        "org_domain": org_domains,
-        "audience": audiences,
-        "lifecycle_phase": lifecycle_phases,
-        "topic_domain": topic_domains,
-    }
+    """按配置标签池的规范名、别名与提示词在文本中执行确定性匹配。"""
+    if not text.strip() or not normalized_pool:
+        return {}
+    lowered = text.lower()
+    matched: dict[str, list[str]] = {}
+    for spec in normalized_pool:
+        bucket = matched.get(spec.dimension)
+        if bucket is not None and len(bucket) >= max_per_dim:
+            continue
+        phrases = (spec.canonical_name, *spec.aliases, *spec.match_hints)
+        if any(_phrase_matches_text(phrase, lowered) for phrase in phrases):
+            dim_list = matched.setdefault(spec.dimension, [])
+            if spec.canonical_name not in dim_list:
+                dim_list.append(spec.canonical_name)
+    return {dim: matched[dim] for dim in sorted(matched.keys()) if matched[dim]}
 
 
 def _collect_node_subtree_text(node: DOMNode) -> str:
@@ -325,6 +267,8 @@ def _coerce_h1_sections(
         if isinstance(item, H1SectionInput):
             normalized.append(item)
         elif isinstance(item, DOMNode):
+            if item.layer in {ContentLayer.INVISIBLE, ContentLayer.NOTES}:
+                continue
             normalized.append(
                 H1SectionInput(
                     heading=item.title.strip() or item.node_id,
@@ -355,40 +299,6 @@ def _coerce_h1_sections(
     return normalized
 
 
-def _merge_section_tags_to_document(
-    title: str,
-    section_results: Sequence[SectionTagResult],
-    *,
-    std_series_key: str | None = None,
-) -> dict[str, list[str]]:
-    """聚合全部 H1 章节标签为文档级五维标签，并在某维仅有默认值时保留非默认精确标签。"""
-    if not section_results:
-        return classify_five_dimensions(
-            title=title,
-            section_heading="",
-            text="",
-            std_series_key=std_series_key,
-            section_scoped=False,
-        )
-
-    merged: dict[str, list[str]] = {dim: [] for dim in FIVE_TAG_DIMENSIONS}
-    for sec in section_results:
-        for dim in FIVE_TAG_DIMENSIONS:
-            for val in sec.tags.get(dim, []):
-                if val not in merged[dim]:
-                    merged[dim].append(val)
-
-    for dim in FIVE_TAG_DIMENSIONS:
-        default_val = _DEFAULT_DIMENSION_FALLBACKS[dim]
-        non_default = [val for val in merged[dim] if val != default_val]
-        if non_default:
-            merged[dim] = non_default[:5]
-        elif not merged[dim]:
-            merged[dim] = [default_val]
-
-    return merged
-
-
 def normalize_h1_skeleton(headings: Sequence[str], *, fallback_title: str = "") -> tuple[str, ...]:
     """规整 H1 章节标题骨架（剥离章编号与多余空白、统一小写）以便稳定计算模板哈希。"""
     normalized: list[str] = []
@@ -416,37 +326,74 @@ def tag_h1_sections(
     title: str,
     sections: Sequence[H1SectionInput | DOMNode | tuple[str, str] | Mapping[str, Any]],
     *,
+    taxonomy_pool: Sequence[TaxonomyTagSpec] = (),
     std_series_key: str | None = None,
 ) -> DocumentTaggingResult:
-    """对文档的每个 H1 章节独立执行五维规则打标，并汇总生成文档级五维标签。"""
+    """基于知识库受控标签池对文档的每个 H1 章节执行确定性打标并汇总文档级标签。
+
+    当 ``taxonomy_pool`` 为空时，返回空文档标签与空章节标签，绝不臆造任何硬编码行业标签。
+    """
+    _ = std_series_key
     coerced = _coerce_h1_sections(sections)
-    section_results: list[SectionTagResult] = []
-    for sec in coerced:
-        sec_tags = classify_five_dimensions(
-            title=title,
-            section_heading=sec.heading,
-            text=sec.body,
-            std_series_key=std_series_key,
-            section_scoped=True,
+    headings = [sec.heading for sec in coerced if sec.heading]
+    template_hash = compute_skeleton_template_hash(headings, fallback_title=title)
+    normalized_pool = _normalize_taxonomy_pool(taxonomy_pool)
+
+    if not normalized_pool:
+        empty_sections = [
+            SectionTagResult(
+                heading=sec.heading,
+                node_id=sec.node_id,
+                tags={},
+                tag_facets=[],
+            )
+            for sec in coerced
+        ]
+        return DocumentTaggingResult(
+            document_tags={},
+            sections=empty_sections,
+            template_hash=template_hash,
+            source="rule",
+            cache_hit=False,
+            prompt_tokens=0,
+            degraded=False,
+            fallback_reason=None,
         )
+
+    section_results: list[SectionTagResult] = []
+    merged_doc_tags: dict[str, list[str]] = {}
+
+    title_matches = _match_taxonomy_pool(title, normalized_pool, max_per_dim=5)
+    title_section_defaults = {dim: vals[:3] for dim, vals in title_matches.items() if vals}
+    for dim, vals in title_matches.items():
+        bucket = merged_doc_tags.setdefault(dim, [])
+        for val in vals:
+            if val not in bucket and len(bucket) < 5:
+                bucket.append(val)
+
+    for sec in coerced:
+        sec_blob = f"{sec.heading}\n{sec.body}".strip()
+        sec_tags = _match_taxonomy_pool(sec_blob, normalized_pool, max_per_dim=3)
         section_results.append(
             SectionTagResult(
                 heading=sec.heading,
                 node_id=sec.node_id,
                 tags=sec_tags,
-                tag_facets=flatten_five_dim_facets(sec_tags),
+                tag_facets=flatten_tag_facets(sec_tags),
             ),
         )
+        for dim, vals in sec_tags.items():
+            bucket = merged_doc_tags.setdefault(dim, [])
+            for val in vals:
+                if val not in bucket and len(bucket) < 5:
+                    bucket.append(val)
 
-    doc_tags = _merge_section_tags_to_document(
-        title=title,
-        section_results=section_results,
-        std_series_key=std_series_key,
-    )
-    headings = [sec.heading for sec in coerced if sec.heading]
-    template_hash = compute_skeleton_template_hash(headings, fallback_title=title)
+    if title_section_defaults:
+        section_results = _propagate_document_tags_to_sections(section_results, title_section_defaults)
+
+    ordered_doc_tags = {dim: merged_doc_tags[dim] for dim in sorted(merged_doc_tags.keys()) if merged_doc_tags[dim]}
     return DocumentTaggingResult(
-        document_tags=doc_tags,
+        document_tags=ordered_doc_tags,
         sections=section_results,
         template_hash=template_hash,
         source="rule",
@@ -457,8 +404,12 @@ def tag_h1_sections(
     )
 
 
-def tag_dom_by_h1_sections(dom: UnifiedDOM) -> DocumentTaggingResult:
-    """直接对 ``UnifiedDOM`` 按可见 H1 顶层章节节点执行五维规则打标。"""
+def tag_dom_by_h1_sections(
+    dom: UnifiedDOM,
+    *,
+    taxonomy_pool: Sequence[TaxonomyTagSpec] = (),
+) -> DocumentTaggingResult:
+    """直接对 ``UnifiedDOM`` 按可见 H1 顶层章节节点执行基于受控标签池的确定性打标。"""
     h1_inputs = [
         H1SectionInput(
             heading=root.title.strip() or dom.doc_title,
@@ -471,6 +422,7 @@ def tag_dom_by_h1_sections(dom: UnifiedDOM) -> DocumentTaggingResult:
     return tag_h1_sections(
         title=dom.doc_title,
         sections=h1_inputs,
+        taxonomy_pool=taxonomy_pool,
         std_series_key=dom.std_series_key,
     )
 
@@ -502,35 +454,68 @@ def build_skeleton_prompt(
     headings: Sequence[str],
     sample_excerpt: str = "",
     *,
+    taxonomy_pool: Sequence[TaxonomyTagSpec] = (),
     max_tokens: int = MAX_SKELETON_PROMPT_TOKENS,
 ) -> str:
-    """构造严格小于 ``max_tokens``（默认 <900 Token）的企业文档骨架打标 Prompt。
+    """构造严格小于 ``max_tokens``（且严格 <900 Token）的动态受控标签骨架打标 Prompt。
 
     Args:
         title: 文档标题。
         headings: H1 章节标题列表。
         sample_excerpt: 文档正文采样摘录。
+        taxonomy_pool: 当前知识库生效的可配置标签池定义。
         max_tokens: 最大 Token 预算上限（严格上界，最终 Prompt Token 数保证 ``< max_tokens`` 且 ``< 900``）。
 
     Returns:
         满足严格 Token 上界约束的纯文本 Prompt 字符串。
     """
     hard_limit = min(max(32, int(max_tokens) - 1), MAX_SKELETON_PROMPT_TOKENS - 1)
+    normalized_pool = _normalize_taxonomy_pool(taxonomy_pool)
 
     header_block = (
-        "你是企业知识库分类器。请仅依据文档骨架输出严格 JSON 对象，键固定为 "
-        "doc_type, org_domain, audience, lifecycle_phase, topic_domain，每项为 1~3 个简短中文标签数组，不要输出其他说明。"
+        "你是企业知识库分类器。请严格从下方允许的维度与候选标签中选择最匹配的标签，"
+        "输出严格 JSON 对象（键为维度名，值为允许列表中的标签数组，每维0~3项），禁止编造列表外标签。"
     )
     header_tokens = estimate_token_count(header_block)
     if header_tokens >= hard_limit:
         return _truncate_text_to_token_budget(header_block, hard_limit)
 
-    remaining = hard_limit - header_tokens - 6
-    title_budget = min(64, max(8, remaining // 6))
+    remaining = max(0, hard_limit - header_tokens - 6)
+    taxonomy_budget = max(0, int(remaining * 0.42))
+    dim_to_labels: dict[str, list[str]] = {}
+    for spec in normalized_pool:
+        dim_to_labels.setdefault(spec.dimension, []).append(spec.canonical_name)
+
+    tax_lines: list[str] = []
+    used_tax_tokens = 0
+    for dim, labels in dim_to_labels.items():
+        if used_tax_tokens >= taxonomy_budget:
+            break
+        line_prefix = f"- {dim}: "
+        line_tokens = estimate_token_count(line_prefix)
+        if used_tax_tokens + line_tokens > taxonomy_budget:
+            break
+        picked: list[str] = []
+        for label in labels:
+            sep = ", " if picked else ""
+            piece_tokens = estimate_token_count(f"{sep}{label}")
+            if used_tax_tokens + line_tokens + piece_tokens > taxonomy_budget:
+                break
+            picked.append(label)
+            line_tokens += piece_tokens
+        if picked:
+            tax_lines.append(f"{line_prefix}{', '.join(picked)}")
+            used_tax_tokens += line_tokens
+
+    taxonomy_block = "允许维度与标签:\n" + ("\n".join(tax_lines) if tax_lines else "(未配置标签维度)")
+    header_and_tax = f"{header_block}\n{taxonomy_block}"
+
+    remaining = max(0, hard_limit - estimate_token_count(header_and_tax) - 6)
+    title_budget = min(64, max(8, remaining // 5))
     safe_title = _truncate_text_to_token_budget(title or "未命名文档", title_budget)
     title_line = f"标题: {safe_title}"
-    remaining = max(0, hard_limit - estimate_token_count(f"{header_block}\n{title_line}") - 6)
 
+    remaining = max(0, hard_limit - estimate_token_count(f"{header_and_tax}\n{title_line}") - 6)
     headings_budget = max(0, int(remaining * 0.55))
     heading_lines: list[str] = []
     used_heading_tokens = 0
@@ -547,7 +532,7 @@ def build_skeleton_prompt(
         used_heading_tokens += line_tokens
 
     headings_block = "H1骨架:\n" + ("\n".join(heading_lines) if heading_lines else "1. (无章节标题)")
-    prefix = f"{header_block}\n{title_line}\n{headings_block}"
+    prefix = f"{header_and_tax}\n{title_line}\n{headings_block}"
     prefix_tokens = estimate_token_count(prefix)
 
     excerpt_budget = max(0, hard_limit - prefix_tokens - 8)
@@ -576,11 +561,12 @@ def _extract_llm_content(response: Mapping[str, Any]) -> str:
     return ""
 
 
-def _parse_five_dim_llm_json(
+def _parse_taxonomy_llm_json(
     raw_text: str,
+    normalized_pool: Sequence[TaxonomyTagSpec],
     fallback_tags: Mapping[str, Sequence[str]],
 ) -> dict[str, list[str]]:
-    """解析 LLM 返回的五维 JSON 标签，对缺失或非法维度回退至规则标签。"""
+    """解析 LLM 返回的动态维度 JSON 标签，严格约束在 ``taxonomy_pool`` 允许范围内并将别名归一到规范名。"""
     cleaned = raw_text.strip()
     fence_match = _CODE_FENCE_PATTERN.search(cleaned)
     if fence_match is not None:
@@ -596,29 +582,43 @@ def _parse_five_dim_llm_json(
     if not isinstance(parsed, dict):
         raise ValueError("LLM 骨架打标响应不是 JSON 对象")
 
+    allowed_by_dim: dict[str, dict[str, str]] = {}
+    for spec in normalized_pool:
+        dim_map = allowed_by_dim.setdefault(spec.dimension, {})
+        dim_map[spec.canonical_name.lower()] = spec.canonical_name
+        for alias in spec.aliases:
+            dim_map.setdefault(alias.lower(), spec.canonical_name)
+
     result: dict[str, list[str]] = {}
-    matched_any_dim = False
-    for dim in FIVE_TAG_DIMENSIONS:
+    for dim in sorted(allowed_by_dim.keys()):
         raw_val = parsed.get(dim)
+        dim_lookup = allowed_by_dim[dim]
         items: list[str] = []
+        raw_entries: list[Any]
         if isinstance(raw_val, list):
-            for entry in raw_val:
-                text = _WHITESPACE_PATTERN.sub(" ", str(entry).strip())
-                if text and len(text) <= 64 and text not in items:
-                    items.append(text)
+            raw_entries = raw_val
         elif isinstance(raw_val, str) and raw_val.strip():
-            text = _WHITESPACE_PATTERN.sub(" ", raw_val.strip())
-            if len(text) <= 64:
-                items.append(text)
+            raw_entries = [raw_val]
+        else:
+            raw_entries = []
+
+        for entry in raw_entries:
+            text = _WHITESPACE_PATTERN.sub(" ", str(entry).strip())
+            if not text or len(text) > 128:
+                continue
+            canonical = dim_lookup.get(text.lower())
+            if canonical is not None and canonical not in items:
+                items.append(canonical)
+            if len(items) >= 5:
+                break
 
         if items:
-            matched_any_dim = True
-            result[dim] = items[:5]
+            result[dim] = items
         else:
-            result[dim] = list(fallback_tags.get(dim, (_DEFAULT_DIMENSION_FALLBACKS[dim],)))
+            fb_vals = [str(v).strip() for v in fallback_tags.get(dim, ()) if str(v).strip() and str(v).strip().lower() in dim_lookup]
+            if fb_vals:
+                result[dim] = list(dict.fromkeys(dim_lookup[v.lower()] for v in fb_vals))[:5]
 
-    if not matched_any_dim:
-        raise ValueError("LLM 骨架打标响应未包含任何有效五维标签")
     return result
 
 
@@ -626,25 +626,25 @@ def _propagate_document_tags_to_sections(
     sections: Sequence[SectionTagResult],
     doc_tags: Mapping[str, Sequence[str]],
 ) -> list[SectionTagResult]:
-    """将 LLM/缓存产出的文档级五维标签同步到 H1 章节标签中（保留章节级非默认规则命中，替换通用兜底值与文档类型）。"""
+    """将 LLM/缓存产出的文档级标签同步到 H1 章节标签（保留章节已命中的维度，补全缺失维度）。"""
     propagated: list[SectionTagResult] = []
+    all_dims = sorted(doc_tags.keys())
     for sec in sections:
-        merged_tags: dict[str, list[str]] = {}
-        for dim in FIVE_TAG_DIMENSIONS:
+        merged_tags: dict[str, list[str]] = {dim: list(vals) for dim, vals in sec.tags.items() if vals}
+        for dim in all_dims:
             doc_vals = [str(v).strip() for v in doc_tags.get(dim, ()) if str(v).strip()]
-            sec_vals = [str(v).strip() for v in sec.tags.get(dim, ()) if str(v).strip()]
-            default_val = _DEFAULT_DIMENSION_FALLBACKS[dim]
-            if doc_vals and (dim == "doc_type" or not sec_vals or sec_vals == [default_val]):
+            if not doc_vals:
+                continue
+            if dim not in merged_tags:
                 merged_tags[dim] = doc_vals
-            else:
-                merged_tags[dim] = sec_vals if sec_vals else (doc_vals or [default_val])
+        ordered_tags = {dim: merged_tags[dim] for dim in sorted(merged_tags.keys()) if merged_tags[dim]}
         propagated.append(
             SectionTagResult(
                 heading=sec.heading,
                 node_id=sec.node_id,
-                tags=merged_tags,
-                tag_facets=flatten_five_dim_facets(merged_tags),
-            )
+                tags=ordered_tags,
+                tag_facets=flatten_tag_facets(ordered_tags),
+            ),
         )
     return propagated
 
@@ -658,6 +658,7 @@ async def tag_document_with_llm_skeleton(
     kb_id: str = "",
     sections: Sequence[H1SectionInput | DOMNode | tuple[str, str] | Mapping[str, Any]] | None = None,
     std_series_key: str | None = None,
+    taxonomy_pool: Sequence[TaxonomyTagSpec] = (),
     model_gateway: ChatCompletionsGateway | None = None,
     priority: QoSPriority = QoSPriority.P2_BULK,
     model_name: str = "llm-tagging-default",
@@ -665,10 +666,11 @@ async def tag_document_with_llm_skeleton(
     cache: SkeletonTagCache | None = None,
     timeout_seconds: float | None = 15.0,
 ) -> DocumentTaggingResult:
-    """结合五维 H1 规则基线与可选 <900 Token LLM 骨架打标（P2_BULK + 租户隔离模板哈希缓存）。
+    """结合知识库受控标签池确定性基线与可选 <900 Token LLM 骨架打标（P2_BULK + 标签池摘要隔离缓存）。
 
-    当相同租户/知识库下相同规范化 H1 骨架已命中缓存时直接复用缓存标签且不触发模型调用；
-    当模型网关未配置或调用失败时，优雅回退至五维规则打标结果。
+    当 ``taxonomy_pool`` 为空时直接返回空结果，不调用 LLM 且不编造任何硬编码标签；
+    当相同租户/知识库/标签池摘要/H1 骨架命中缓存时直接复用缓存结果；
+    当模型网关未配置或调用失败时，优雅回退至受控标签池确定性匹配结果。
     """
     effective_sections: Sequence[H1SectionInput | DOMNode | tuple[str, str] | Mapping[str, Any]]
     if sections is not None:
@@ -678,14 +680,20 @@ async def tag_document_with_llm_skeleton(
     else:
         effective_sections = [H1SectionInput(heading=title, body=sample_excerpt)]
 
+    normalized_pool = _normalize_taxonomy_pool(taxonomy_pool)
     rule_result = tag_h1_sections(
         title=title,
         sections=effective_sections,
+        taxonomy_pool=normalized_pool,
         std_series_key=std_series_key,
     )
+    if not normalized_pool:
+        return rule_result
+
     resolved_headings = list(headings) if headings else [sec.heading for sec in rule_result.sections if sec.heading]
     template_hash = compute_skeleton_template_hash(resolved_headings, fallback_title=title)
-    cache_key = f"{tenant_id}:{kb_id}:{template_hash}"
+    pool_digest = _compute_taxonomy_pool_digest(normalized_pool)
+    cache_key = f"{tenant_id}:{kb_id}:{pool_digest}:{template_hash}"
     active_cache = cache if cache is not None else default_skeleton_tag_cache
 
     cached_tags = active_cache.get(cache_key)
@@ -718,6 +726,7 @@ async def tag_document_with_llm_skeleton(
         title=title,
         headings=resolved_headings,
         sample_excerpt=sample_excerpt,
+        taxonomy_pool=normalized_pool,
         max_tokens=max_tokens,
     )
     prompt_tokens = estimate_token_count(prompt)
@@ -730,7 +739,7 @@ async def tag_document_with_llm_skeleton(
                 "messages": [
                     {
                         "role": "system",
-                        "content": "你是企业知识库五维文档标签分类助手，仅输出合法 JSON。",
+                        "content": "你是企业知识库受控标签分类助手，仅从给定维度与允许标签中选择并输出合法 JSON。",
                     },
                     {
                         "role": "user",
@@ -742,7 +751,7 @@ async def tag_document_with_llm_skeleton(
             timeout_seconds=timeout_seconds,
         )
         raw_content = _extract_llm_content(response)
-        llm_tags = _parse_five_dim_llm_json(raw_content, rule_result.document_tags)
+        llm_tags = _parse_taxonomy_llm_json(raw_content, normalized_pool, rule_result.document_tags)
         active_cache.set(cache_key, llm_tags)
         return DocumentTaggingResult(
             document_tags=llm_tags,
@@ -757,7 +766,7 @@ async def tag_document_with_llm_skeleton(
     except (QoSDeferred, QoSWeightError):
         raise
     except Exception as exc:  # noqa: BLE001
-        logger.warning(f"LLM 骨架打标失败，回退五维规则打标: {type(exc).__name__}: {exc}")
+        logger.warning(f"LLM 骨架打标失败，回退受控标签池确定性匹配: {type(exc).__name__}: {exc}")
         return DocumentTaggingResult(
             document_tags=rule_result.document_tags,
             sections=rule_result.sections,
@@ -772,7 +781,6 @@ async def tag_document_with_llm_skeleton(
 
 __all__ = [
     "DEFAULT_SKELETON_CACHE_SIZE",
-    "FIVE_TAG_DIMENSIONS",
     "MAX_SKELETON_PROMPT_TOKENS",
     "ChatCompletionsGateway",
     "DocumentTaggingResult",
@@ -780,12 +788,12 @@ __all__ = [
     "InMemorySkeletonTagCache",
     "SectionTagResult",
     "SkeletonTagCache",
+    "TaxonomyTagSpec",
     "build_skeleton_prompt",
-    "classify_five_dimensions",
     "compute_skeleton_template_hash",
     "default_skeleton_tag_cache",
     "estimate_token_count",
-    "flatten_five_dim_facets",
+    "flatten_tag_facets",
     "normalize_h1_skeleton",
     "tag_document_with_llm_skeleton",
     "tag_dom_by_h1_sections",

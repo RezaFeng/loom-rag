@@ -1364,17 +1364,16 @@ def _format_vision_tables_markdown(tables: Sequence[list[list[str]]]) -> str:
 
 
 def _merge_caller_tags(dom: UnifiedDOM, caller_tags: list[str] | None) -> None:
-    """将调用方透传标签合入 UnifiedDOM 的五维标签字典中。"""
+    """将调用方透传的动态维度标签合入 UnifiedDOM 标签字典（完整保留自定义维度名）。"""
     if not caller_tags:
         return
-    valid_dimensions = {dim.value for dim in TagDimension}
     for raw_tag in caller_tags:
         cleaned = raw_tag.strip()
         if not cleaned:
             continue
         if ":" in cleaned:
             raw_dim, raw_val = cleaned.split(":", 1)
-            dimension = raw_dim.strip() if raw_dim.strip() in valid_dimensions else TagDimension.ORG_DOMAIN.value
+            dimension = raw_dim.strip() or TagDimension.ORG_DOMAIN.value
             value = raw_val.strip()
         else:
             dimension = TagDimension.ORG_DOMAIN.value

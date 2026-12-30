@@ -2,55 +2,19 @@
 # @Time    : 2026-12-24 17:28:00
 # @Author  : yangyuexiong
 # @File    : query_ops.py
-"""在线查询分析与零 LLM 四级意图路由器。"""
+"""在线查询分析与零 LLM 四级意图路由器（100% 行业中立，零硬编码前缀与文档类别触发词）。"""
 
 import re
+from collections.abc import Iterable
 
 from app.pipelines.contracts import QueryPlan
+from app.utils.doc_code_parser import extract_primary_doc_series, iter_universal_doc_series
 
-_STD_CODE_PATTERN = re.compile(
-    r"(?<![A-Za-z0-9/])(?P<prefix>[A-Za-z]{2,8}(?:[/-][A-Za-z]{1,6})?)\s*[-—–]?\s*"
-    r"(?P<number>\d+(?:\.\d+)*)(?:\s*[-—–]\s*(?P<year>(?:19|20)\d{2}))?(?![A-Za-z0-9])",
-)
-_KNOWN_PREFIXES: frozenset[str] = frozenset(
-    {
-        "ANSI",
-        "AQ",
-        "AQ/T",
-        "ASTM",
-        "CORP",
-        "GB",
-        "GB/T",
-        "GB/Z",
-        "IEC",
-        "IEEE",
-        "ISO",
-        "ISO/IEC",
-        "IT",
-        "NIST",
-        "POLICY",
-        "RFC",
-        "SOP",
-        "STD",
-    },
-)
 _CLAUSE_PATTERN = re.compile(r"第?\s*(?P<multi>\d+(?:\.\d+)+)\s*条?|第\s*(?P<single>\d+)\s*条")
 _YEAR_HINT_PATTERN = re.compile(r"(?:^|[^\d])((?:19|20)\d{2})\s*(?:年|版)")
 _SPEC_TAG_PATTERN = re.compile(
     r"\b\d+(?:\.\d+)?\s*(?:TB|GB|MB|KB|ms|mm|cm|kg|Hz|MHz|GHz)\b|\bv\d+(?:\.\d+)*\b",
     re.IGNORECASE,
-)
-
-_DOC_TYPE_CUES: tuple[str, ...] = (
-    "技术标准",
-    "修订单",
-    "操作手册",
-    "管理制度",
-    "检测报告",
-    "信息安全",
-    "数据合规",
-    "质量管理",
-    "运维管理",
 )
 
 _TABULAR_CUES: tuple[str, ...] = (
@@ -82,23 +46,6 @@ _MULTIHOP_CUES: tuple[str, ...] = (
 )
 
 
-def _extract_query_series(raw_query: str) -> tuple[str | None, int | None]:
-    """从查询文本中提取规范化文档系列编号与年份。"""
-    for match in _STD_CODE_PATTERN.finditer(raw_query):
-        prefix = match.group("prefix")
-        number = match.group("number")
-        year_str = match.group("year")
-        upper_prefix = prefix.upper()
-        if upper_prefix not in _KNOWN_PREFIXES and "/" not in upper_prefix and "-" not in upper_prefix and year_str is None:
-            continue
-        clean_prefix = re.sub(r"\s+", "", upper_prefix)
-        clean_number = re.sub(r"\s+", "", number).strip(".")
-        std_code = f"{clean_prefix}_{clean_number}"
-        year = int(year_str) if year_str is not None else None
-        return std_code, year
-    return None, None
-
-
 def route_query_intent(plan: QueryPlan) -> str:
     """基于零 LLM 规则将查询计划分流至四类检索意图。
 
@@ -120,18 +67,22 @@ def route_query_intent(plan: QueryPlan) -> str:
 def analyze_query(
     raw_query: str,
     synonyms: dict[str, list[str]] | None = None,
+    *,
+    known_prefixes: Iterable[str] = (),
 ) -> QueryPlan:
-    """执行在线查询解析：提取文号/条款/年份、扩展租户受控同义词并识别标签与意图。
+    """执行在线查询解析：跨行业通用文号/发文字号提取、条款/年份解析、受控同义词扩展与意图路由。
 
     Args:
         raw_query: 用户原始查询语句。
         synonyms: 租户知识库隔离的同义词映射表。
+        known_prefixes: 可选的知识库已登记标准系列前缀集合（用于补充复核无斜杠前缀）。
 
     Returns:
         填充完毕且已完成意图路由的 ``QueryPlan`` 对象。
     """
     cleaned = raw_query.strip()
-    std_code, year = _extract_query_series(cleaned)
+    prefix_tuple = tuple(known_prefixes)
+    std_code, year = extract_primary_doc_series(cleaned, extra_prefixes=prefix_tuple)
 
     if year is None:
         year_match = _YEAR_HINT_PATTERN.search(cleaned)
@@ -139,7 +90,15 @@ def analyze_query(
             year = int(year_match.group(1))
 
     clause_no: str | None = None
-    clause_search_text = _STD_CODE_PATTERN.sub(" ", cleaned)
+    series_matches = iter_universal_doc_series(cleaned, extra_prefixes=prefix_tuple)
+    if series_matches:
+        masked_chars = list(cleaned)
+        for start, end, _, _ in series_matches:
+            for pos in range(start, end):
+                masked_chars[pos] = " "
+        clause_search_text = "".join(masked_chars)
+    else:
+        clause_search_text = cleaned
     clause_match = _CLAUSE_PATTERN.search(clause_search_text)
     if clause_match is not None:
         clause_no = clause_match.group("multi") or clause_match.group("single")
@@ -159,9 +118,6 @@ def analyze_query(
         normalized = re.sub(r"\s+", "", spec_match.group(0))
         if normalized not in detected_tags:
             detected_tags.append(normalized)
-    for cue in _DOC_TYPE_CUES:
-        if cue in cleaned and cue not in detected_tags:
-            detected_tags.append(cue)
 
     plan = QueryPlan(
         raw_query=cleaned,

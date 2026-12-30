@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from datetime import date
 from typing import Any, cast
 
+from loguru import logger
 from sqlalchemy import or_, select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -32,6 +33,7 @@ from app.integrations.vector_store import HybridVectorStore
 from app.models.document import KbActivePointer, KbDocument, KbDocVersion
 from app.models.lineage import KbDocReference
 from app.models.release import KbBinding
+from app.services.access import record_audit_log
 from app.services.publication.delivery import dispatch_single_outbox_event
 from app.services.publication.mutations import update_build_metadata_in_tx
 from app.services.vocabulary.rules import deactivate_rules_for_document
@@ -1038,10 +1040,12 @@ async def update_document_metadata(
     doc_uid: str,
     tags: list[str] | None = None,
     directory_id: str | None = None,
+    actor: str = "system",
+    trace_id: str | None = None,
     vector_store: HybridVectorStore | None = None,
     settings: BaseConfig | None = None,
 ) -> dict[str, Any]:
-    """在 documents 域协调更新文档标签与目录，原子写入构建清单、PG 证据表与 UPDATE_TAGS Outbox 并同步 Qdrant。"""
+    """在 documents 域协调更新文档标签与目录，原子写入构建清单、PG 证据表、审计日志与 UPDATE_TAGS Outbox 并同步 Qdrant。"""
     doc = (
         await db.execute(
             select(KbDocument).where(
@@ -1066,6 +1070,7 @@ async def update_document_metadata(
         )
     )
 
+    before_directory = doc.directory_uid
     if directory_id is not None:
         doc.directory_uid = directory_id
 
@@ -1088,21 +1093,52 @@ async def update_document_metadata(
                 dim_map.setdefault(dim, []).append(val)
             await upsert_canonical_tags(db, tenant_id=tenant_id, kb_id=kb_id, tags=dim_map)
 
+    await record_audit_log(
+        db,
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        domain="documents",
+        command="update_document_metadata",
+        actor=actor,
+        resource_type="document",
+        resource_uid=doc_uid,
+        before_state={"directory_id": before_directory},
+        after_state={"tags": normalized_facets, "directory_id": directory_id},
+        trace_id=trace_id,
+        auto_commit=False,
+    )
+
     await db.commit()
+    synced = True
+    outbox_status = "not_required"
+    outbox_event_id: int | None = None
     if outbox_event is not None:
+        outbox_event_id = int(outbox_event.id)
+        outbox_status = "pending"
+        synced = False
         cfg = settings or get_config()
         if vector_store is not None or getattr(cfg, "QDRANT_ENABLED", False) or str(getattr(cfg, "QDRANT_URL", "")).strip():
-            await dispatch_single_outbox_event(
-                db,
-                outbox_event,
-                vector_store=vector_store,
-                settings=cfg,
-            )
+            try:
+                dispatch_result = await dispatch_single_outbox_event(
+                    db,
+                    outbox_event,
+                    vector_store=vector_store,
+                    settings=cfg,
+                )
+                synced = bool(dispatch_result.get("acked", False))
+                outbox_status = "delivered" if synced else str(dispatch_result.get("status") or "RETRYING").lower()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"文档改标 Outbox 立即同步 Qdrant 失败，将由后台重试保障最终一致: doc_uid={doc_uid}, event_id={outbox_event_id}, err={exc}")
+                synced = False
+                outbox_status = "retrying"
 
     return {
         "doc_uid": doc.doc_uid,
         "tags": [t.strip() for t in (tags or []) if t.strip()],
         "directory_id": directory_id or "",
+        "synced": synced,
+        "outbox_status": outbox_status,
+        "outbox_event_id": outbox_event_id,
     }
 
 

@@ -32,12 +32,14 @@ EXPECTED_TASK_QUEUES: tuple[str, ...] = (
 TASK_INGEST_DOCUMENT = "loom_rag.ingest.run_document"
 TASK_QUEUE_PROBE = "loom_rag.runtime.queue_probe"
 TASK_BACKFILL = "loom_rag.releases.backfill"
+TASK_EXTRACT_LEXICON_CANDIDATES = "loom_rag.lexicon.extract_document_candidates"
 BEAT_TASK_RECONCILE_ORPHAN_OBJECTS = "loom_rag.reconcile_orphan_objects"
 
 EXPECTED_REGISTERED_TASKS: frozenset[str] = frozenset(
     {
         TASK_INGEST_DOCUMENT,
         TASK_BACKFILL,
+        TASK_EXTRACT_LEXICON_CANDIDATES,
         TASK_QUEUE_PROBE,
         BEAT_TASK_RECONCILE_ORPHAN_OBJECTS,
     },
@@ -46,6 +48,7 @@ EXPECTED_REGISTERED_TASKS: frozenset[str] = frozenset(
 EXPECTED_TASK_ROUTES: dict[str, str] = {
     TASK_INGEST_DOCUMENT: QUEUE_P1_FASTTRACK,
     TASK_BACKFILL: QUEUE_P2_BULK,
+    TASK_EXTRACT_LEXICON_CANDIDATES: QUEUE_P2_BULK,
     TASK_QUEUE_PROBE: QUEUE_MAINTENANCE,
     BEAT_TASK_RECONCILE_ORPHAN_OBJECTS: QUEUE_MAINTENANCE,
 }
@@ -60,6 +63,7 @@ EXPECTED_QUEUE_REQUIRED_TASKS: dict[str, frozenset[str]] = {
     QUEUE_P2_BULK: frozenset(
         {
             TASK_BACKFILL,
+            TASK_EXTRACT_LEXICON_CANDIDATES,
             TASK_INGEST_DOCUMENT,
             TASK_QUEUE_PROBE,
         },
@@ -356,6 +360,8 @@ __all__ = [
     "QUEUE_MAINTENANCE",
     "QUEUE_P1_FASTTRACK",
     "QUEUE_P2_BULK",
+    "TASK_BACKFILL",
+    "TASK_EXTRACT_LEXICON_CANDIDATES",
     "TASK_INGEST_DOCUMENT",
     "TASK_QUEUE_PROBE",
     "build_task_queues",

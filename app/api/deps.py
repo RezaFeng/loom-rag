@@ -4,6 +4,7 @@
 # @File    : deps.py
 """路由层通用依赖注入（多租户授权范围、可信鉴权边界与数据库会话）。"""
 
+import contextlib
 import hashlib
 import hmac
 import time
@@ -17,8 +18,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import BaseConfig, ServiceCredential, get_config
 from app.core.custom_exception import CustomException
 from app.core.enums import AuthMode
+from app.core.telemetry import get_bound_trace_id
 from app.db.session import get_db_session
-from app.services.access import resolve_credential_by_token
+from app.services.access import record_audit_log, resolve_credential_by_token
 
 _ADMIN_ROLES: frozenset[str] = frozenset({"admin", "operator"})
 _WRITE_ROLES: frozenset[str] = frozenset({"admin", "operator", "read_write"})
@@ -340,60 +342,143 @@ async def get_tenant_scope(
     """按当前 AUTH_MODE 鉴权并解析请求的多租户、目标知识库、主体身份与角色范围。"""
     settings: BaseConfig = getattr(request.app.state, "settings", None) or get_config()
 
-    if settings.AUTH_MODE == AuthMode.SERVICE_TOKEN:
-        return await _authenticate_service_token(
-            settings=settings,
-            db=db,
-            x_tenant_id=x_tenant_id,
-            x_kb_id=x_kb_id,
-            x_authorized_kb_ids=x_authorized_kb_ids,
-            x_allow_historical=x_allow_historical,
-            authorization=authorization,
-            x_service_token=x_service_token,
-            x_principal_id=x_principal_id,
-            x_principal_role=x_principal_role,
-        )
+    try:
+        if settings.AUTH_MODE == AuthMode.SERVICE_TOKEN:
+            return await _authenticate_service_token(
+                settings=settings,
+                db=db,
+                x_tenant_id=x_tenant_id,
+                x_kb_id=x_kb_id,
+                x_authorized_kb_ids=x_authorized_kb_ids,
+                x_allow_historical=x_allow_historical,
+                authorization=authorization,
+                x_service_token=x_service_token,
+                x_principal_id=x_principal_id,
+                x_principal_role=x_principal_role,
+            )
 
-    if settings.AUTH_MODE == AuthMode.GATEWAY_HMAC:
-        _verify_gateway_hmac(
-            settings=settings,
-            x_tenant_id=x_tenant_id,
-            x_kb_id=x_kb_id,
-            x_authorized_kb_ids=x_authorized_kb_ids,
-            x_allow_historical=x_allow_historical,
-            x_gateway_timestamp=x_gateway_timestamp,
-            x_gateway_signature=x_gateway_signature,
-            x_principal_id=x_principal_id,
-            x_principal_role=x_principal_role,
-            method=request.method,
-            path=request.url.path,
-        )
+        if settings.AUTH_MODE == AuthMode.GATEWAY_HMAC:
+            _verify_gateway_hmac(
+                settings=settings,
+                x_tenant_id=x_tenant_id,
+                x_kb_id=x_kb_id,
+                x_authorized_kb_ids=x_authorized_kb_ids,
+                x_allow_historical=x_allow_historical,
+                x_gateway_timestamp=x_gateway_timestamp,
+                x_gateway_signature=x_gateway_signature,
+                x_principal_id=x_principal_id,
+                x_principal_role=x_principal_role,
+                method=request.method,
+                path=request.url.path,
+            )
+            return _parse_forwarded_tenant_scope(
+                settings=settings,
+                x_tenant_id=x_tenant_id,
+                x_kb_id=x_kb_id,
+                x_authorized_kb_ids=x_authorized_kb_ids,
+                x_allow_historical=x_allow_historical,
+                principal_id=x_principal_id or f"gateway-hmac:{(x_tenant_id or settings.KB_DEFAULT_TENANT_ID).strip()}",
+                role=x_principal_role or "retrieve_only",
+            )
+
         return _parse_forwarded_tenant_scope(
             settings=settings,
             x_tenant_id=x_tenant_id,
             x_kb_id=x_kb_id,
             x_authorized_kb_ids=x_authorized_kb_ids,
             x_allow_historical=x_allow_historical,
-            principal_id=x_principal_id or f"gateway-hmac:{(x_tenant_id or settings.KB_DEFAULT_TENANT_ID).strip()}",
-            role=x_principal_role or "retrieve_only",
+            principal_id=x_principal_id or "dev-console",
+            role=x_principal_role or "admin",
+        )
+    except CustomException as exc:
+        if exc.status_code == 403 and exc.custom_code == 40301:
+            await _record_access_denied_audit(
+                db,
+                request=request,
+                tenant_id=(x_tenant_id or settings.KB_DEFAULT_TENANT_ID).strip() or settings.KB_DEFAULT_TENANT_ID,
+                kb_id=(x_kb_id or settings.KB_DEFAULT_KB_ID).strip() or settings.KB_DEFAULT_KB_ID,
+                actor=(x_principal_id or "anonymous").strip() or "anonymous",
+                resource_type="knowledge_base",
+                resource_uid=(x_kb_id or request.url.path).strip() or request.url.path,
+                reason="unauthorized_kb:40301",
+            )
+        raise
+
+
+async def _record_access_denied_audit(
+    db: AsyncSession,
+    *,
+    request: Request,
+    tenant_id: str,
+    kb_id: str | None,
+    actor: str,
+    resource_type: str,
+    resource_uid: str,
+    reason: str,
+) -> None:
+    """尽最大努力落盘 403 越权访问审计日志，数据库不可用时绝不掩盖原始 403 响应。"""
+    with contextlib.suppress(Exception):
+        await record_audit_log(
+            db,
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            domain="access",
+            command=f"denied:{request.method}:{request.url.path}",
+            actor=actor,
+            resource_type=resource_type,
+            resource_uid=resource_uid,
+            reason=reason,
+            trace_id=get_bound_trace_id(),
+            auto_commit=True,
         )
 
-    return _parse_forwarded_tenant_scope(
-        settings=settings,
-        x_tenant_id=x_tenant_id,
-        x_kb_id=x_kb_id,
-        x_authorized_kb_ids=x_authorized_kb_ids,
-        x_allow_historical=x_allow_historical,
-        principal_id=x_principal_id or "dev-console",
-        role=x_principal_role or "admin",
-    )
+
+async def ensure_kb_authorized(
+    db: AsyncSession,
+    *,
+    request: Request,
+    scope: TenantScope,
+    target_kb_id: str,
+    detail: str = "当前请求未获目标知识库访问授权",
+) -> str:
+    """校验目标知识库是否处于当前主体授权范围内，越权时记录 40301 审计并抛出 403。"""
+    cleaned = target_kb_id.strip()
+    if not cleaned or ("*" not in scope.authorized_kb_ids and cleaned not in scope.authorized_kb_ids):
+        await _record_access_denied_audit(
+            db,
+            request=request,
+            tenant_id=scope.tenant_id,
+            kb_id=cleaned or scope.kb_id,
+            actor=scope.principal_id,
+            resource_type="knowledge_base",
+            resource_uid=cleaned or scope.kb_id,
+            reason="unauthorized_kb:40301",
+        )
+        raise CustomException(
+            status_code=403,
+            detail=detail,
+            custom_code=40301,
+        )
+    return cleaned
 
 
 async def require_write_scope(
+    request: Request,
     scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> TenantScope:
-    """校验当前调用主体具备写入权限（read_write / operator / admin），普通只读检索凭证拒绝 403。"""
+    """校验当前调用主体具备写入权限（read_write / operator / admin），普通只读检索凭证拒绝 403 并落审计。"""
     if not scope.can_write:
+        await _record_access_denied_audit(
+            db,
+            request=request,
+            tenant_id=scope.tenant_id,
+            kb_id=scope.kb_id,
+            actor=scope.principal_id,
+            resource_type="api_endpoint",
+            resource_uid=request.url.path,
+            reason="permission_denied:40302",
+        )
         raise CustomException(
             status_code=403,
             detail="当前凭证或角色仅限检索，无权执行写入或变更操作（需要 read_write/operator/admin）",
@@ -403,10 +488,22 @@ async def require_write_scope(
 
 
 async def require_admin_scope(
+    request: Request,
     scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> TenantScope:
-    """校验当前调用主体具备管理员或运维角色（admin / operator），普通检索凭证拒绝 403。"""
+    """校验当前调用主体具备管理员或运维角色（admin / operator），普通检索凭证拒绝 403 并落审计。"""
     if not scope.is_admin:
+        await _record_access_denied_audit(
+            db,
+            request=request,
+            tenant_id=scope.tenant_id,
+            kb_id=scope.kb_id,
+            actor=scope.principal_id,
+            resource_type="api_endpoint",
+            resource_uid=request.url.path,
+            reason="permission_denied:40302",
+        )
         raise CustomException(
             status_code=403,
             detail="当前凭证或角色无权执行运维管理操作，需要管理员或运维角色（admin/operator）",
@@ -419,6 +516,7 @@ __all__ = [
     "TenantScope",
     "build_gateway_hmac_payload",
     "compute_gateway_hmac_signature",
+    "ensure_kb_authorized",
     "get_db_session",
     "get_tenant_scope",
     "require_admin_scope",

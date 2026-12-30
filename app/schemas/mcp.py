@@ -84,8 +84,19 @@ class McpSearchArgs(BaseModel):
 
     query: str = Field(..., min_length=1, max_length=2000, description="用户检索问句")
     kb_ids: list[str] | None = Field(default=None, max_length=16, description="可选目标知识库标识列表（须在授权集合内）")
-    filters: dict[str, Any] | None = Field(default=None, description="可选结构化过滤条件（tags/doc_year/std_code）")
-    tag_filters: list[str] = Field(default_factory=list, max_length=32, description="可选显式标签分面过滤列表")
+    filters: dict[str, Any] | None = Field(
+        default=None,
+        description=(
+            "可选结构化过滤条件（tags/tag_filters 支持同维度多值 OR、跨维度 AND 布尔分面过滤，传入不存在标签严格返回 0 命中；另支持 doc_year/std_code）"
+        ),
+    )
+    tag_filters: list[str] = Field(
+        default_factory=list,
+        max_length=32,
+        description=(
+            "同维度多值 OR、跨维度 AND 布尔分面过滤（如 ['doc_type:安全规范', 'doc_type:技术标准', 'org_domain:工程部']）；传入不存在标签严格返回 0 命中"
+        ),
+    )
     top_k: int = Field(default=KB_SEARCH_DEFAULT_TOP_K, ge=1, description="期望返回条数（服务端硬上限 10）")
     max_tokens: int = Field(default=KB_SEARCH_MAX_TOKENS_CAP, ge=1, description="期望 Token 预算（服务端硬上限 3500）")
     include_abolished: bool = Field(default=False, description="是否包含历史已废止文档（须持有历史授权）")
@@ -220,10 +231,30 @@ def get_mcp_tool_descriptors() -> list[dict[str, Any]]:
                     },
                     "filters": {
                         "type": "object",
-                        "description": "Optional filter object supporting tags, doc_year, and std_code.",
+                        "description": (
+                            "Optional filter object supporting tags/tag_filters (同维度多值 OR、跨维度 AND 布尔分面过滤，"
+                            "如 ['doc_type:安全规范', 'doc_type:技术标准', 'org_domain:工程部']；传入不存在标签严格返回 0 命中), "
+                            "doc_year, and std_code."
+                        ),
                         "properties": {
-                            "tags": {"type": "array", "items": {"type": "string"}},
-                            "tag_filters": {"type": "array", "items": {"type": "string"}},
+                            "tags": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "description": (
+                                    "同维度多值 OR、跨维度 AND 布尔分面过滤"
+                                    "（如 ['doc_type:安全规范', 'doc_type:技术标准', 'org_domain:工程部']）；"
+                                    "传入不存在标签严格返回 0 命中"
+                                ),
+                            },
+                            "tag_filters": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "description": (
+                                    "同维度多值 OR、跨维度 AND 布尔分面过滤"
+                                    "（如 ['doc_type:安全规范', 'doc_type:技术标准', 'org_domain:工程部']）；"
+                                    "传入不存在标签严格返回 0 命中"
+                                ),
+                            },
                             "doc_year": {"type": "integer"},
                             "year": {"type": "integer"},
                             "std_code": {"type": "string"},
@@ -233,7 +264,11 @@ def get_mcp_tool_descriptors() -> list[dict[str, Any]]:
                         "type": "array",
                         "items": {"type": "string"},
                         "maxItems": 32,
-                        "description": "Optional explicit tag facet filters.",
+                        "description": (
+                            "同维度多值 OR、跨维度 AND 布尔分面过滤"
+                            "（如 ['doc_type:安全规范', 'doc_type:技术标准', 'org_domain:工程部']）；"
+                            "传入不存在标签严格返回 0 命中"
+                        ),
                     },
                     "top_k": {
                         "type": "integer",
@@ -480,8 +515,9 @@ def get_mcp_tool_descriptors() -> list[dict[str, Any]]:
             "name": "kb_list_kbs",
             "description": (
                 "List authorized knowledge bases available to this MCP connection, including kb_id, name, "
-                "document/chunk/table counts, active_release_code, and is_default. "
-                "Use this when multiple knowledge bases are exposed so you can select target kb_id / kb_ids "
+                "document/chunk/table counts, active_release_code, is_default, and bounded taxonomy_summary "
+                "(configured tag dimensions and top active-document facet counts). "
+                "Use this before routing to select target kb_id / kb_ids and boolean tag_filters "
                 "for kb_search, kb_inspect_doc, kb_read, or kb_query_table."
             ),
             "inputSchema": {

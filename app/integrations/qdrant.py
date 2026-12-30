@@ -21,6 +21,7 @@ from app.integrations.vector_store import (
     VectorCollectionTarget,
     normalize_tag_tokens,
 )
+from app.utils.tag_filter_ops import group_boolean_tag_filters
 
 DENSE_VECTOR_NAME = "dense"
 SPARSE_VECTOR_NAME = "sparse"
@@ -386,10 +387,15 @@ class QdrantHybridVectorStore:
 
         condition = _scope_filter(target)
         must_clauses: list[Any] = list(condition.must or [])
-        for raw_tag in tag_filters:
-            cleaned = str(raw_tag or "").strip()
-            if cleaned:
-                must_clauses.append(_term("tags", cleaned))
+        dim_groups, bare_tokens = group_boolean_tag_filters(tag_filters)
+        if not dim_groups and not bare_tokens and any(str(item or "").strip() for item in tag_filters):
+            return HybridSearchBatchResult()
+        for group_tokens in dim_groups.values():
+            if len(group_tokens) == 1:
+                must_clauses.append(models.FieldCondition(key="tags", match=models.MatchValue(value=group_tokens[0])))
+            elif len(group_tokens) >= 2:
+                must_clauses.append(models.FieldCondition(key="tags", match=models.MatchAny(any=list(group_tokens))))
+        must_clauses.extend(models.FieldCondition(key="tags", match=models.MatchValue(value=bare)) for bare in bare_tokens)
         condition.must = must_clauses
         if exclude_build_uids:
             condition.must_not = [

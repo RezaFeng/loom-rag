@@ -16,6 +16,7 @@ from app.integrations.vector_store import (
     VectorCollectionTarget,
     normalize_tag_tokens,
 )
+from app.utils.tag_filter_ops import matches_boolean_tag_filters
 
 _FORBIDDEN_PAYLOAD_TEXT_KEYS = frozenset(
     {
@@ -55,6 +56,7 @@ class InMemoryHybridVectorStore:
         self.fail_upsert_times: int = 0
         self.fail_upsert_error: Exception | None = None
         self.fail_search_error: Exception | None = None
+        self.fail_update_tags_error: Exception | None = None
         self.force_verify_false: bool = False
 
     def reset(self) -> None:
@@ -69,6 +71,7 @@ class InMemoryHybridVectorStore:
         self.fail_upsert_times = 0
         self.fail_upsert_error = None
         self.fail_search_error = None
+        self.fail_update_tags_error = None
         self.force_verify_false = False
 
     def get_collection_config(self, collection: str) -> dict[str, Any] | None:
@@ -287,10 +290,8 @@ class InMemoryHybridVectorStore:
                 continue
             if str(p.get("build_uid") or "") in excluded:
                 continue
-            if clean_tags:
-                pt_tags = set(p.get("tags") or [])
-                if not all(tag in pt_tags for tag in clean_tags):
-                    continue
+            if clean_tags and not matches_boolean_tag_filters(p.get("tags") or [], clean_tags):
+                continue
             candidates.append(pt)
 
         dense_hits: list[tuple[str, float]] = []
@@ -347,6 +348,8 @@ class InMemoryHybridVectorStore:
         """原地刷新活跃构建的标签载荷。"""
         if not self.healthy:
             raise RuntimeError("fake_qdrant_unhealthy")
+        if self.fail_update_tags_error is not None:
+            raise self.fail_update_tags_error
         normalized = normalize_tag_tokens(tag_facets)
         self.update_history.append(
             {

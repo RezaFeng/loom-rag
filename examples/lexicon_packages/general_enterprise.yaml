@@ -1,0 +1,157 @@
+version: 1
+inherited_kb_ids: []
+tags:
+  - dimension: doc_type
+    canonical_name: 管理制度
+    aliases:
+      - 规章制度
+      - 管理办法
+    description: 组织级管理规定、管理办法与实施细则
+    match_hints:
+      - 管理制度
+      - 管理办法
+      - 实施细则
+      - 规章制度
+    parent: null
+  - dimension: doc_type
+    canonical_name: 技术标准
+    aliases:
+      - 规范标准
+      - 企业标准
+    description: 国家标准、行业标准、企业技术标准与规范文件
+    match_hints:
+      - 技术标准
+      - 技术规范
+      - 国家标准
+      - 行业标准
+    parent: null
+  - dimension: doc_type
+    canonical_name: 操作手册
+    aliases:
+      - 作业指导书
+      - 操作指南
+    description: 标准作业程序、操作指引与运维手册
+    match_hints:
+      - 操作手册
+      - 作业指导书
+      - 操作指南
+      - SOP
+    parent: null
+  - dimension: doc_type
+    canonical_name: 应急预案
+    aliases:
+      - 应急响应预案
+    description: 突发事件处置、应急演练与故障恢复预案
+    match_hints:
+      - 应急预案
+      - 应急响应
+      - 应急处置
+    parent: null
+  - dimension: doc_type
+    canonical_name: 报告材料
+    aliases:
+      - 汇报材料
+      - 工作报告
+    description: 周报、月报、检查评估报告与汇报材料
+    match_hints:
+      - 汇报材料
+      - 运行周报
+      - 评估报告
+      - 总结报告
+    parent: null
+  - dimension: org_domain
+    canonical_name: 综合管理
+    aliases:
+      - 行政综合
+    description: 集团综合办公、印章档案与通用行政管理域
+    match_hints:
+      - 综合管理
+      - 档案管理
+      - 办公管理
+    parent: null
+  - dimension: org_domain
+    canonical_name: 质量管理
+    aliases:
+      - 质保管理
+    description: 质量体系、验收检验与持续改进业务域
+    match_hints:
+      - 质量管理
+      - 质量体系
+      - 验收标准
+    parent: null
+  - dimension: org_domain
+    canonical_name: 安全合规
+    aliases:
+      - 合规风控
+    description: 生产安全、合规审计与风险内控业务域
+    match_hints:
+      - 安全合规
+      - 风险控制
+      - 合规审计
+    parent: null
+  - dimension: org_domain
+    canonical_name: 运行维护
+    aliases:
+      - 生产运维
+    description: 设备设施日常巡检、维护检修与运行保障业务域
+    match_hints:
+      - 运行维护
+      - 日常巡检
+      - 运维保障
+    parent: null
+  - dimension: lifecycle_phase
+    canonical_name: 规划立项
+    aliases:
+      - 需求规划
+    description: 项目立项、可行性研究与方案规划阶段
+    match_hints:
+      - 立项
+      - 可行性研究
+      - 方案规划
+    parent: null
+  - dimension: lifecycle_phase
+    canonical_name: 运行维护
+    aliases:
+      - 日常运行
+    description: 投产后的常态化运行监控与检修维护阶段
+    match_hints:
+      - 日常运行
+      - 巡检维护
+      - 故障处置
+    parent: null
+  - dimension: lifecycle_phase
+    canonical_name: 变更修订
+    aliases:
+      - 修订升级
+    description: 制度标准修订、局部变更与版本演进阶段
+    match_hints:
+      - 修订单
+      - 局部修订
+      - 变更管理
+    parent: null
+  - dimension: lifecycle_phase
+    canonical_name: 归档废止
+    aliases:
+      - 退役归档
+    description: 资产退役、文档废止与历史档案留存阶段
+    match_hints:
+      - 废止
+      - 归档
+      - 退役下线
+    parent: null
+synonyms:
+  - canonical_name: 标准操作程序
+    aliases:
+      - SOP
+      - 标准作业流程
+    description: 规范岗位重复性操作的书面化标准步骤文件
+  - canonical_name: 服务级别协议
+    aliases:
+      - SLA
+      - 服务等级协议
+    description: 服务提供方与需求方约定的可用性及响应时效承诺
+  - canonical_name: 关键绩效指标
+    aliases:
+      - KPI
+      - 绩效考核指标
+    description: 用于衡量组织与流程目标达成度的量化核心指标
