@@ -180,7 +180,7 @@ def test_pr25_migration_0016_upgrade_downgrade_and_pg_ddl(tmp_path: Path, monkey
 
         alembic_command.upgrade(alembic_cfg, "head")
         with sqlite3.connect(db_file) as conn:
-            assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == ("0016_pr25_ten_x_performance_indexes",)
+            assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == ("0016_pr25_perf_indexes",)
             existing_indexes = {
                 row[0]
                 for row in conn.execute(
@@ -213,7 +213,7 @@ def test_pr25_migration_0016_upgrade_downgrade_and_pg_ddl(tmp_path: Path, monkey
 
         alembic_command.upgrade(alembic_cfg, "head")
         with sqlite3.connect(db_file) as conn:
-            assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == ("0016_pr25_ten_x_performance_indexes",)
+            assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == ("0016_pr25_perf_indexes",)
     finally:
         get_config.cache_clear()
 

@@ -19,7 +19,7 @@
 
 在不改变业务契约、授权隔离和状态机的前提下，按六个互不重叠的支柱收口，每项优化给出可复现的前后对照并保持等价输出：
 
-- 新增单个前向迁移 `0016_pr25_ten_x_performance_indexes` 补齐热路径索引，领域服务以集合式 SQL 聚合取代 N+1，词库按 `(tenant_id, kb_id)` 水位缓存编译结果；
+- 新增单个前向迁移 `0016_pr25_perf_indexes` 补齐热路径索引，领域服务以集合式 SQL 聚合取代 N+1，词库按 `(tenant_id, kb_id)` 水位缓存编译结果；
 - 解析与本体改为零拷贝偏移匹配、预编译 Aho-Corasick 与 AST 缓存，Haystack 阶段交接传递引用而非深拷贝；
 - 入库链路批量化（视觉批处理、批量删除、单 Lua 往返 QoS、有界并发嵌入），派发器事件驱动并拆分循环；
 - 在线检索向量化重排、SQL 联接取代多次往返、MCP 无状态快速路径与共享嵌入；
@@ -69,7 +69,7 @@
 
 ### 支柱 A：前向索引（迁移 `0016`）与集合式领域聚合
 
-1. 新增唯一前向迁移 `0016_pr25_ten_x_performance_indexes`（`down_revision` 为 `0015_dedup_evidence_raw_text`），不改写 `0001`–`0015`。为 `kb_chunk_evidences`、`kb_doc_trees`、`kb_tables_meta`、`kb_doc_builds`、`kb_documents`、`kb_ingest_submissions`、`kb_ingest_runs`、`kb_outbox_events` 增加热路径复合索引；PostgreSQL 专属的 GIN（`tag_facets_json` 路径操作符）与偏索引仅在 PG 方言创建，SQLite 离线测试通过 ORM `Index(...)` 的方言参数保持一致，`alembic check` 无漂移。
+1. 新增唯一前向迁移 `0016_pr25_perf_indexes`（`down_revision` 为 `0015_dedup_evidence_raw_text`），不改写 `0001`–`0015`。为 `kb_chunk_evidences`、`kb_doc_trees`、`kb_tables_meta`、`kb_doc_builds`、`kb_documents`、`kb_ingest_submissions`、`kb_ingest_runs`、`kb_outbox_events` 增加热路径复合索引；PostgreSQL 专属的 GIN（`tag_facets_json` 路径操作符）与偏索引仅在 PG 方言创建，SQLite 离线测试通过 ORM `Index(...)` 的方言参数保持一致，`alembic check` 无漂移。
 2. 旧的 `0014` 迁移头硬编码断言统一更新为新头；这是上一次迁移落地时遗留的失配，不是兼容补丁。
 3. `list_knowledge_bases` 以 6–7 条按租户限定的 `GROUP BY kb_id` 聚合取代每库约 10 次查询与全量 ORM 水合，并对库发现去重。
 4. `document_service` 的上传预检移入线程，两次幂等查询合并为一次 `(tenant_id, submission_key)` 查询，等待轮询仅查询状态标量并在成功时一次性读取告警，`REDIS_ENABLED` 时订阅完成通知并保留有界轮询兜底；重新解析使用 `head_object` 与既有版本元数据直接受理；孤儿对账先按批过滤仍被引用的原件键。
@@ -127,7 +127,8 @@
 | 逐个 `delete_object` 的清理与对账循环 | `delete_objects` 批量删除 | 构建清理、表删除、检查点清理、孤儿对账 | PR25 | 旧逐个删除零引用；失败项逐键上报 |
 | 网关整请求持有 PG 会话的鉴权依赖 | 独立短会话加 3 秒缓存与撤销驱逐 | 全部受保护路由 | PR25 | 撤销后立即 401 的反例 |
 | `office-fonts.ts` 的无条件插入与全量 CJK 预注入 | 顺序判断与按需注入 | 文件预览 | PR25 | 多微任务回归；网络请求计数下降 |
-| `0014` 迁移头的硬编码断言 | `0016_pr25_ten_x_performance_indexes` | PR01 单测、PR02 真实基础设施测试、运行清单 | PR25 | 新头断言通过；旧头字面量零引用 |
+| `0014` 迁移头的硬编码断言 | `0016_pr25_perf_indexes` | PR01 单测、PR02 真实基础设施测试、运行清单 | PR25 | 新头断言通过；旧头字面量零引用 |
+| `test_stage10_mcp_sdk.py` 旧内部传输间谍断言（`assert transport_calls == 8`） | 正式 `/mcp`、`/v1/mcp` 协议与工具契约断言 + 非快路径 `StreamableHTTPServerTransport` 回退断言 | `tests/unit/test_stage10_mcp_sdk.py` | PR25 | 8 项协议与工具断言全通、快路径零传输调用、非快路径与官方 `ClientSession` 仍经官方传输 |
 
 ## Testing Decisions
 

@@ -2646,3 +2646,135 @@ async def _test_pr25_dispatch_micro_benchmarks(tmp_path: Path) -> None:
     )
     assert cp_ratio > 1.0
     assert cancel_ratio > 1.0
+
+
+def test_index_and_verify_build_debounces_lease_renewal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """验证 index_and_verify_build 对子秒级分批写入防抖续租（>=5.0s 单调间隔），超窗后正常续租与围栏中止。"""
+
+    async def _run() -> None:
+        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'lease_debounce.db'}")
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        session_factory = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
+
+        chunks = [
+            ChunkRecord(
+                tenant_id="tenant-pr25",
+                kb_id="kb-pr25",
+                doc_uid="doc-debounce",
+                doc_version=1,
+                build_uid="bld-debounce",
+                chunk_uid=f"chk-{i:04d}",
+                chunk_index=i,
+                node_id=f"n-{i:04d}",
+                parent_node_id=None,
+                doc_title="防抖测试文档",
+                heading_path="第1章",
+                chunk_text=f"第 {i} 条测试内容",
+                raw_text=f"第 {i} 条测试内容",
+                page_start=1,
+                std_code=None,
+                doc_year=2026,
+                tag_facets=[],
+                prov_boxes=[],
+                token_count=8,
+            )
+            for i in range(300)
+        ]
+
+        class _FakeGateway:
+            base_url = "http://fake-gateway"
+
+            async def embeddings(self, *, payload: dict[str, Any], priority: QoSPriority) -> dict[str, Any]:
+                del priority
+                inputs = payload["input"]
+                return {"data": [{"index": idx, "embedding": [1.0, 0.0, 0.0, 0.0]} for idx in range(len(inputs))]}
+
+        class _FakeVectorStore:
+            def __init__(self, advance_clock: Any) -> None:
+                self._advance = advance_clock
+                self.upsert_calls = 0
+
+            async def ensure_target(self, target: Any) -> None:
+                del target
+
+            async def upsert_points(self, target: Any, points: Sequence[Any]) -> None:
+                del target, points
+                self.upsert_calls += 1
+                self._advance()
+
+            async def verify_build(self, *args: Any, **kwargs: Any) -> bool:
+                del args, kwargs
+                return True
+
+        # 场景 1：多批写入总耗时 < 5.0s -> 仅入口续租 1 次
+        clock_val = 100.0
+        monkeypatch.setattr(indexer_mod.time, "monotonic", lambda: clock_val)
+
+        def _tick_fast() -> None:
+            nonlocal clock_val
+            clock_val += 0.2
+
+        renew_calls_fast: list[tuple[str, int]] = []
+
+        async def _renew_ok(stage: str, pct: int) -> bool:
+            renew_calls_fast.append((stage, pct))
+            return True
+
+        vs_fast = _FakeVectorStore(_tick_fast)
+        res = await indexer_mod.index_and_verify_build(
+            vs_fast,  # type: ignore[arg-type]
+            tenant_id="tenant-pr25",
+            kb_id="kb-pr25",
+            doc_uid="doc-debounce",
+            doc_version=1,
+            generation=1,
+            build_uid="bld-debounce",
+            chunks=chunks,
+            session_factory=session_factory,
+            model_gateway=_FakeGateway(),  # type: ignore[arg-type]
+            embedding_model="emb-test",
+            embedding_dim=4,
+            lease_renew_callback=_renew_ok,
+        )
+        assert res.verified is True
+        assert vs_fast.upsert_calls == 3  # 300 / 128 -> 3 batches
+        assert len(renew_calls_fast) == 1
+
+        # 场景 2：批间超过 5.0s -> 再次续租，返回 False 时立即触发 IndexLeaseFencedError
+        clock_val = 200.0
+
+        def _tick_slow() -> None:
+            nonlocal clock_val
+            clock_val += 6.0
+
+        renew_calls_slow: list[tuple[str, int]] = []
+
+        async def _renew_fence_second(stage: str, pct: int) -> bool:
+            renew_calls_slow.append((stage, pct))
+            return len(renew_calls_slow) == 1
+
+        vs_slow = _FakeVectorStore(_tick_slow)
+        with pytest.raises(indexer_mod.IndexLeaseFencedError):
+            await indexer_mod.index_and_verify_build(
+                vs_slow,  # type: ignore[arg-type]
+                tenant_id="tenant-pr25",
+                kb_id="kb-pr25",
+                doc_uid="doc-debounce",
+                doc_version=1,
+                generation=1,
+                build_uid="bld-debounce-2",
+                chunks=chunks,
+                session_factory=session_factory,
+                model_gateway=_FakeGateway(),  # type: ignore[arg-type]
+                embedding_model="emb-test",
+                embedding_dim=4,
+                lease_renew_callback=_renew_fence_second,
+            )
+        assert len(renew_calls_slow) == 2
+        await engine.dispose()
+
+    asyncio.run(_run())

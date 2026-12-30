@@ -480,8 +480,21 @@ def test_mcp_endpoints_route_all_protocol_methods_and_four_tools_via_streamable_
         assert table_res["isError"] is False
         assert [row["amount"] for row in table_res["structuredContent"]["rows"]] == [250, 240]
 
-    # 8 次请求全部真实经过官方 StreamableHTTPServerTransport.handle_request
-    assert transport_calls == 8
+        # PR25 无状态 JSON-RPC 直通快路径覆盖上述 8 次标准 POST 请求，不经由 StreamableHTTPServerTransport
+        assert transport_calls == 0
+
+        # 非快路径方法（notifications/cancelled）仍回退至官方 StreamableHTTPServerTransport.handle_request
+        cancel_resp = client.post(
+            endpoint,
+            headers=hdrs,
+            json={
+                "jsonrpc": "2.0",
+                "method": "notifications/cancelled",
+                "params": {"requestId": "req-cancel-1", "reason": "client_cancelled"},
+            },
+        )
+        assert cancel_resp.status_code == 202
+        assert transport_calls == 1
 
 
 def test_official_mcp_python_client_session_over_streamable_http(isolated_db: Path) -> None:

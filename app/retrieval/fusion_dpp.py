@@ -285,21 +285,37 @@ def rerank_cholesky_dpp(
     n = len(candidates)
     clamped_alpha = min(1.0, max(0.1, relevance_weight))
     q_arr = np.asarray([max(hit.score, 1e-6) ** clamped_alpha for hit in candidates], dtype=np.float64)
-    vectors = [compute_lexical_tf(hit.chunk.chunk_text) for hit in candidates]
+
+    # 单次调用内按原文去重词频计算，再批量构造特征矩阵 X 并用 BLAS 计算 S = clip(X @ X.T, 0, 1)
+    tf_memo: dict[str, dict[str, float]] = {}
+    vectors: list[dict[str, float]] = []
+    for hit in candidates:
+        text = hit.chunk.chunk_text
+        vec = tf_memo.get(text)
+        if vec is None:
+            vec = compute_lexical_tf(text)
+            tf_memo[text] = vec
+        vectors.append(vec)
 
     vocab: dict[str, int] = {}
-    for vec in vectors:
-        for tok in vec:
-            if tok not in vocab:
-                vocab[tok] = len(vocab)
+    vocab_setdefault = vocab.setdefault
+    rows: list[int] = []
+    cols: list[int] = []
+    vals: list[float] = []
+    for row_idx, vec in enumerate(vectors):
+        if not vec:
+            continue
+        for tok, weight in vec.items():
+            rows.append(row_idx)
+            cols.append(vocab_setdefault(tok, len(vocab)))
+            vals.append(weight)
 
     v = len(vocab)
-    mat: np.ndarray | None = None
+    sim_mat: np.ndarray | None = None
     if v > 0:
         mat = np.zeros((n, v), dtype=np.float64)
-        for row_idx, vec in enumerate(vectors):
-            for tok, weight in vec.items():
-                mat[row_idx, vocab[tok]] = weight
+        mat[rows, cols] = vals
+        sim_mat = np.clip(mat @ mat.T, 0.0, 1.0)
 
     # NumPy BLAS 贪心 Cholesky 因子维护（Chen et al., Fast Greedy MAP Inference for DPP）
     chol = np.zeros((n, remaining_slots), dtype=np.float64)
@@ -329,7 +345,7 @@ def rerank_cholesky_dpp(
 
         if step + 1 < remaining_slots:
             sqrt_diag = math.sqrt(best_gain)
-            sims = np.clip(mat @ mat[best_idx], 0.0, 1.0) if mat is not None else np.zeros(n, dtype=np.float64)
+            sims = sim_mat[:, best_idx] if sim_mat is not None else np.zeros(n, dtype=np.float64)
             kernel_col = q_arr * sims * q_arr[best_idx]
             if step == 0:
                 e_vec = kernel_col / sqrt_diag
