@@ -6,9 +6,11 @@
 
 import inspect
 import re
+from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import replace
 from datetime import datetime
+from functools import lru_cache
 from typing import Any
 
 from app.ontology.applicability import (
@@ -19,7 +21,7 @@ from app.ontology.bitemporal import (
     compute_supersession_window,
     is_bitemporal_visible,
 )
-from app.ontology.hierarchy import ConceptNode, resolve_concept_closure
+from app.ontology.hierarchy import ConceptHierarchyIndex, ConceptNode, build_concept_hierarchy_index
 from app.ontology.validator import validate_assertion_payload
 from app.pipelines.contracts import ChunkRecord, QueryPlan, RecallHit
 from app.pipelines.registry import OperatorResourceBudget, OperatorSpec
@@ -288,6 +290,133 @@ def _coerce_hits(node_input: Any) -> list[RecallHit]:
     return []
 
 
+class _ConceptNameAutomaton:
+    """面向受控本体概念名的纯 Python Aho-Corasick 多模式匹配器（保序输出命中的概念索引）。"""
+
+    __slots__ = ("_fail", "_goto", "_name_lower_to_indices", "_nodes", "_out", "_uid_lower_to_indices")
+
+    def __init__(self, nodes: tuple[ConceptNode, ...], *, case_sensitive: bool) -> None:
+        """从概念节点元组构建多模式自动机与小写名称/UID 哈希倒排表。"""
+        self._nodes = nodes
+        goto: list[dict[str, int]] = [{}]
+        raw_out: list[list[int]] = [[]]
+        name_lower_to_indices: dict[str, list[int]] = {}
+        uid_lower_to_indices: dict[str, list[int]] = {}
+
+        for node_idx, node in enumerate(nodes):
+            name_lower = node.name.lower()
+            uid_lower = node.concept_uid.lower()
+            if name_lower:
+                name_lower_to_indices.setdefault(name_lower, []).append(node_idx)
+            if uid_lower:
+                uid_lower_to_indices.setdefault(uid_lower, []).append(node_idx)
+
+            needle = node.name if case_sensitive else name_lower
+            if not needle:
+                continue
+            state = 0
+            for ch in needle:
+                nxt = goto[state].get(ch)
+                if nxt is None:
+                    nxt = len(goto)
+                    goto[state][ch] = nxt
+                    goto.append({})
+                    raw_out.append([])
+                state = nxt
+            raw_out[state].append(node_idx)
+
+        fail: list[int] = [0] * len(goto)
+        queue: deque[int] = deque()
+        for nxt in goto[0].values():
+            fail[nxt] = 0
+            queue.append(nxt)
+
+        while queue:
+            r = queue.popleft()
+            for ch, u in goto[r].items():
+                queue.append(u)
+                state = fail[r]
+                while state != 0 and ch not in goto[state]:
+                    state = fail[state]
+                fail_state = goto[state].get(ch, 0)
+                fail[u] = fail_state
+                if raw_out[fail_state]:
+                    raw_out[u].extend(raw_out[fail_state])
+
+        self._goto = goto
+        self._fail = fail
+        self._out: list[tuple[int, ...] | None] = [tuple(entries) if entries else None for entries in raw_out]
+        self._name_lower_to_indices = name_lower_to_indices
+        self._uid_lower_to_indices = uid_lower_to_indices
+
+    def match_indices(self, text: str) -> set[int]:
+        """单次线性扫描文本并返回所有命中概念在原始序列中的下标集合。"""
+        if not text or not self._nodes:
+            return set()
+        goto = self._goto
+        fail = self._fail
+        out = self._out
+        state = 0
+        matched: set[int] = set()
+        for ch in text:
+            nxt = goto[state].get(ch)
+            if nxt is None:
+                while state != 0:
+                    state = fail[state]
+                    nxt = goto[state].get(ch)
+                    if nxt is not None:
+                        break
+                if nxt is None:
+                    state = 0
+                    continue
+            state = nxt
+            outputs = out[state]
+            if outputs is not None:
+                matched.update(outputs)
+        return matched
+
+    def match_uids_ordered(self, text: str) -> list[str]:
+        """按原始概念节点顺序返回文本中命中的 ``concept_uid`` 列表。"""
+        indices = self.match_indices(text)
+        if not indices:
+            return []
+        nodes = self._nodes
+        return [nodes[idx].concept_uid for idx in sorted(indices)]
+
+    def match_query_seed_uids(
+        self,
+        query_lower: str,
+        term_set: set[str],
+        tag_set: set[str],
+    ) -> list[str]:
+        """结合 Aho-Corasick 查询扫描与扩展词/标签精确哈希查找，保序返回种子概念 UID。"""
+        matched = self.match_indices(query_lower)
+        for term in term_set:
+            if term in self._name_lower_to_indices:
+                matched.update(self._name_lower_to_indices[term])
+            if term in self._uid_lower_to_indices:
+                matched.update(self._uid_lower_to_indices[term])
+        for tag in tag_set:
+            if tag in self._uid_lower_to_indices:
+                matched.update(self._uid_lower_to_indices[tag])
+        if not matched:
+            return []
+        nodes = self._nodes
+        return [nodes[idx].concept_uid for idx in sorted(matched)]
+
+
+@lru_cache(maxsize=64)
+def _get_memoized_hierarchy_index(nodes: tuple[ConceptNode, ...]) -> ConceptHierarchyIndex:
+    """按不可变概念节点元组缓存预编译概念层级父子索引。"""
+    return build_concept_hierarchy_index(nodes)
+
+
+@lru_cache(maxsize=64)
+def _get_memoized_concept_automaton(nodes: tuple[ConceptNode, ...], case_sensitive: bool) -> _ConceptNameAutomaton:
+    """按不可变概念节点元组与大小写开关缓存 Aho-Corasick 概念名称匹配器。"""
+    return _ConceptNameAutomaton(nodes, case_sensitive=case_sensitive)
+
+
 def _coerce_concept_nodes(raw_nodes: Any) -> list[ConceptNode]:
     """从上下文中安全解析 ``ConceptNode`` 列表。"""
     if not isinstance(raw_nodes, Sequence) or isinstance(raw_nodes, (str, bytes)):
@@ -450,16 +579,14 @@ async def _handle_ontology_link(
     else:
         concept_nodes = _coerce_concept_nodes(context.get("concept_nodes"))
         if concept_nodes:
+            automaton = _get_memoized_concept_automaton(tuple(concept_nodes), case_sensitive)
             updated_chunks = []
             for chunk in chunks:
                 haystack = f"{chunk.heading_path} {chunk.chunk_text}"
                 if not case_sensitive:
                     haystack = haystack.lower()
                 matched_uids: list[str] = list(chunk.concept_uids)
-                for node in concept_nodes:
-                    needle = node.name if case_sensitive else node.name.lower()
-                    if needle and needle in haystack:
-                        matched_uids.append(node.concept_uid)
+                matched_uids.extend(automaton.match_uids_ordered(haystack))
                 deduped = _dedup_str_list(matched_uids, limit=max_concepts)
                 if deduped != chunk.concept_uids:
                     updated_chunks.append(replace(chunk, concept_uids=deduped))
@@ -548,7 +675,7 @@ async def _handle_ontology_validate(
     raw_schemas = context.get("property_schemas")
     property_schemas: Mapping[str, Any] = raw_schemas if isinstance(raw_schemas, Mapping) else {}
     concept_nodes = _coerce_concept_nodes(context.get("concept_nodes"))
-    nodes_or_none = concept_nodes if concept_nodes else None
+    hierarchy_index = _get_memoized_hierarchy_index(tuple(concept_nodes)) if concept_nodes else None
 
     validate_port = context.get("ontology_validate_port")
     port_used = callable(validate_port)
@@ -579,7 +706,7 @@ async def _handle_ontology_validate(
             property_schema=schema_arg,
             subject_concept_uid=subject_concept_uid,
             allowed_domain_uids=allowed_domains,
-            concept_nodes=nodes_or_none,
+            hierarchy_index=hierarchy_index,
         )
         item["validation"] = result.to_dict()
         if result.valid:
@@ -788,20 +915,18 @@ async def _handle_recall_concept(
     if isinstance(raw_seeds, Sequence) and not isinstance(raw_seeds, (str, bytes)):
         seed_uids.extend(str(uid) for uid in raw_seeds if str(uid).strip())
 
-    if concept_nodes:
+    concept_tuple = tuple(concept_nodes)
+    if concept_tuple:
         query_lower = plan.raw_query.lower()
         term_set = {term.lower() for term in plan.expanded_terms if term}
         tag_set = {tag.lower() for tag in plan.detected_tags if tag}
-        for node in concept_nodes:
-            name_lower = node.name.lower()
-            uid_lower = node.concept_uid.lower()
-            if (name_lower and (name_lower in query_lower or name_lower in term_set)) or uid_lower in term_set or uid_lower in tag_set:
-                seed_uids.append(node.concept_uid)
+        automaton = _get_memoized_concept_automaton(concept_tuple, False)
+        seed_uids.extend(automaton.match_query_seed_uids(query_lower, term_set, tag_set))
 
     deduped_seeds = _dedup_str_list(seed_uids)
-    if concept_nodes and deduped_seeds:
-        expanded_uids = resolve_concept_closure(
-            concept_nodes,
+    if concept_tuple and deduped_seeds:
+        hierarchy_index = _get_memoized_hierarchy_index(concept_tuple)
+        expanded_uids = hierarchy_index.resolve_closure(
             deduped_seeds,
             direction=expand_direction,
         )
@@ -893,6 +1018,22 @@ async def _handle_evidence_applicability(
     overall_summary = evaluate_clauses_with_isolation(global_rules, facts)
     context["_applicability_summary"] = overall_summary
 
+    rules_by_chunk_uid: dict[str, list[int]] = {}
+    rules_by_doc_uid: dict[str, list[int]] = {}
+    rules_by_clause_id: dict[str, list[int]] = {}
+    has_any_scoped_rule = False
+    if not per_hit_rules and global_rules:
+        for rule_idx, rule_item in enumerate(global_rules):
+            r_chunk_uid, r_doc_uid, r_clause_id = _extract_rule_binding(rule_item)
+            if r_chunk_uid is not None:
+                has_any_scoped_rule = True
+                rules_by_chunk_uid.setdefault(r_chunk_uid, []).append(rule_idx)
+            if r_doc_uid is not None:
+                has_any_scoped_rule = True
+                rules_by_doc_uid.setdefault(r_doc_uid, []).append(rule_idx)
+            if r_clause_id:
+                rules_by_clause_id.setdefault(r_clause_id, []).append(rule_idx)
+
     output_hits: list[RecallHit] = []
     filtered_count = 0
     for hit in hits:
@@ -904,17 +1045,18 @@ async def _handle_evidence_applicability(
             elif chunk.doc_uid in per_hit_rules:
                 matched_rules.extend(per_hit_rules[chunk.doc_uid])
         elif global_rules:
-            for rule_item in global_rules:
-                r_chunk_uid, r_doc_uid, r_clause_id = _extract_rule_binding(rule_item)
-                if (
-                    (r_chunk_uid is not None and r_chunk_uid == chunk.chunk_uid)
-                    or (r_doc_uid is not None and r_doc_uid == chunk.doc_uid)
-                    or (r_clause_id and r_clause_id in (chunk.node_id, chunk.chunk_uid))
-                ):
-                    matched_rules.append(rule_item)
-            if not matched_rules and not any(
-                _extract_rule_binding(rule_item)[0] is not None or _extract_rule_binding(rule_item)[1] is not None for rule_item in global_rules
-            ):
+            matched_indices: set[int] = set()
+            if chunk.chunk_uid in rules_by_chunk_uid:
+                matched_indices.update(rules_by_chunk_uid[chunk.chunk_uid])
+            if chunk.doc_uid in rules_by_doc_uid:
+                matched_indices.update(rules_by_doc_uid[chunk.doc_uid])
+            if chunk.node_id and chunk.node_id in rules_by_clause_id:
+                matched_indices.update(rules_by_clause_id[chunk.node_id])
+            if chunk.chunk_uid in rules_by_clause_id:
+                matched_indices.update(rules_by_clause_id[chunk.chunk_uid])
+            if matched_indices:
+                matched_rules = [global_rules[idx] for idx in sorted(matched_indices)]
+            elif not has_any_scoped_rule:
                 matched_rules = list(global_rules)
 
         if matched_rules:

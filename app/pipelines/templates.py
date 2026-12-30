@@ -5,16 +5,25 @@
 """版本化默认入库（五类输入族）、检索流水线模板、引用解析器与企业默认发布定义。"""
 
 import copy
+import hashlib
+import json
 import re
+from collections import OrderedDict
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 import yaml
 
 from app.core.custom_exception import CustomException
+from app.pipelines.compiler import CompiledPipeline, compile_pipeline
+from app.pipelines.registry import OperatorRegistry, global_operator_registry
 
 _PIPELINES_DIR = Path(__file__).resolve().parents[2] / "pipelines"
 _PIPELINE_REF_PATTERN = re.compile(r"^(?P<name>[A-Za-z0-9][A-Za-z0-9._-]*)(?:@(?P<version>\d+))?$")
+_YAML_SAFE_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+_MAX_COMPILED_CACHE_ENTRIES = 256
+_COMPILED_PIPELINE_CACHE: OrderedDict[tuple[int, int, str], CompiledPipeline] = OrderedDict()
 
 DEFAULT_RELEASE_CODE = "default-enterprise@1"
 
@@ -609,6 +618,77 @@ RETRIEVE_PIPELINE_TEMPLATES: dict[str, dict[str, Any]] = {
 }
 
 
+@lru_cache(maxsize=64)
+def _load_yaml_template_definition(base_name: str) -> dict[str, Any] | None:
+    """按模板基名读取并缓存 ``pipelines/<name>.yaml`` 原始字典定义。"""
+    yaml_path = _PIPELINES_DIR / f"{base_name}.yaml"
+    if not yaml_path.is_file():
+        return None
+    loaded = yaml.load(yaml_path.read_text(encoding="utf-8"), Loader=_YAML_SAFE_LOADER)  # noqa: S506
+    if isinstance(loaded, dict) and loaded.get("kind") in ("ingest", "retrieve"):
+        return loaded
+    return None
+
+
+def _resolve_template_candidate(
+    ref_or_def: dict[str, Any] | str,
+    *,
+    expected_kind: str | None = None,
+) -> tuple[dict[str, Any] | str, bool]:
+    """解析模板引用并返回 ``(definition, is_builtin_template)``（不复制只读模板字典）。"""
+    if isinstance(ref_or_def, dict):
+        return ref_or_def, False
+
+    if not isinstance(ref_or_def, str):
+        return ref_or_def, False
+
+    stripped = ref_or_def.strip()
+    if not stripped:
+        raise CustomException(
+            status_code=400,
+            detail="流水线定义或模板引用不能为空",
+            custom_code=40020,
+        )
+
+    match = _PIPELINE_REF_PATTERN.match(stripped)
+    if match is None:
+        return ref_or_def, False
+
+    base_name = match.group("name")
+    raw_version = match.group("version")
+    requested_version = int(raw_version) if raw_version is not None else None
+
+    if expected_kind == "retrieve":
+        search_tables = (RETRIEVE_PIPELINE_TEMPLATES, INGEST_PIPELINE_TEMPLATES)
+    else:
+        search_tables = (INGEST_PIPELINE_TEMPLATES, RETRIEVE_PIPELINE_TEMPLATES)
+
+    candidate: dict[str, Any] | None = None
+    for table in search_tables:
+        if base_name in table:
+            candidate = table[base_name]
+            break
+
+    if candidate is None:
+        candidate = _load_yaml_template_definition(base_name)
+
+    if candidate is None:
+        raise CustomException(
+            status_code=400,
+            detail=f"未找到流水线模板引用: {stripped}",
+            custom_code=40020,
+        )
+
+    if requested_version is not None and int(candidate.get("version", 0)) != requested_version:
+        raise CustomException(
+            status_code=400,
+            detail=f"流水线模板引用版本不匹配: {stripped}（可用版本: {candidate.get('version')}）",
+            custom_code=40020,
+        )
+
+    return candidate, True
+
+
 def resolve_pipeline_reference(
     ref_or_def: dict[str, Any] | str,
     *,
@@ -628,61 +708,45 @@ def resolve_pipeline_reference(
     Raises:
         CustomException: 当传入空字符串或无法匹配到对应版本模板引用时抛出 40020 异常。
     """
-    if isinstance(ref_or_def, dict):
-        return ref_or_def
+    resolved, is_template = _resolve_template_candidate(ref_or_def, expected_kind=expected_kind)
+    if is_template and isinstance(resolved, dict):
+        return copy.deepcopy(resolved)
+    return resolved
 
-    if not isinstance(ref_or_def, str):
-        return ref_or_def
 
-    stripped = ref_or_def.strip()
-    if not stripped:
-        raise CustomException(
-            status_code=400,
-            detail="流水线定义或模板引用不能为空",
-            custom_code=40020,
-        )
+def _pipeline_definition_digest(definition: dict[str, Any] | str) -> str:
+    """为内置模板或自定义流水线定义计算确定性 SHA-256 缓存摘要。"""
+    if isinstance(definition, str):
+        return hashlib.sha256(definition.encode("utf-8")).hexdigest()
+    canonical = json.dumps(definition, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
-    match = _PIPELINE_REF_PATTERN.match(stripped)
-    if match is None:
-        return ref_or_def
 
-    base_name = match.group("name")
-    raw_version = match.group("version")
-    requested_version = int(raw_version) if raw_version is not None else None
+def compile_cached_pipeline(
+    ref_or_def: dict[str, Any] | str,
+    *,
+    expected_kind: str | None = None,
+    registry: OperatorRegistry | None = None,
+) -> CompiledPipeline:
+    """按定义摘要缓存并复用已编译的内置/模板 ``CompiledPipeline``（不可变对象零重编）。"""
+    active_registry = registry if registry is not None else global_operator_registry
+    resolved, _is_template = _resolve_template_candidate(ref_or_def, expected_kind=expected_kind)
+    try:
+        digest = _pipeline_definition_digest(resolved)
+    except TypeError:
+        return compile_pipeline(resolved, registry=active_registry)
 
-    if expected_kind == "retrieve":
-        search_tables = (RETRIEVE_PIPELINE_TEMPLATES, INGEST_PIPELINE_TEMPLATES)
-    else:
-        search_tables = (INGEST_PIPELINE_TEMPLATES, RETRIEVE_PIPELINE_TEMPLATES)
+    cache_key = (id(active_registry), len(active_registry.list_specs()), digest)
+    cached = _COMPILED_PIPELINE_CACHE.get(cache_key)
+    if cached is not None:
+        _COMPILED_PIPELINE_CACHE.move_to_end(cache_key)
+        return cached
 
-    candidate: dict[str, Any] | None = None
-    for table in search_tables:
-        if base_name in table:
-            candidate = table[base_name]
-            break
-
-    if candidate is None:
-        yaml_path = _PIPELINES_DIR / f"{base_name}.yaml"
-        if yaml_path.is_file():
-            loaded = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict) and loaded.get("kind") in ("ingest", "retrieve"):
-                candidate = loaded
-
-    if candidate is None:
-        raise CustomException(
-            status_code=400,
-            detail=f"未找到流水线模板引用: {stripped}",
-            custom_code=40020,
-        )
-
-    if requested_version is not None and int(candidate.get("version", 0)) != requested_version:
-        raise CustomException(
-            status_code=400,
-            detail=f"流水线模板引用版本不匹配: {stripped}（可用版本: {candidate.get('version')}）",
-            custom_code=40020,
-        )
-
-    return copy.deepcopy(candidate)
+    compiled = compile_pipeline(resolved, registry=active_registry)
+    _COMPILED_PIPELINE_CACHE[cache_key] = compiled
+    while len(_COMPILED_PIPELINE_CACHE) > _MAX_COMPILED_CACHE_ENTRIES:
+        _COMPILED_PIPELINE_CACHE.popitem(last=False)
+    return compiled
 
 
 DEFAULT_RELEASE_DEFINITION: dict[str, Any] = {
@@ -746,5 +810,6 @@ __all__ = [
     "DEFAULT_TEXT_INGEST_PIPELINE",
     "INGEST_PIPELINE_TEMPLATES",
     "RETRIEVE_PIPELINE_TEMPLATES",
+    "compile_cached_pipeline",
     "resolve_pipeline_reference",
 ]

@@ -20,6 +20,8 @@ from app.pipelines.haystack_runtime import (
     build_haystack_async_pipeline,
     collect_topological_traces,
     unwrap_haystack_runtime_error,
+    unwrap_stage_payload,
+    wrap_stage_payload,
 )
 
 
@@ -69,7 +71,7 @@ async def execute_pipeline(
         )
         try:
             raw_results = await hs_pipeline.run_async(
-                data={PIPELINE_INPUT_NODE_ID: {"payload": initial_input}},
+                data={PIPELINE_INPUT_NODE_ID: {"payload": wrap_stage_payload(initial_input)}},
                 include_outputs_from={compiled.output_node_id},
                 concurrency_limit=concurrency_limit,
             )
@@ -86,5 +88,5 @@ async def execute_pipeline(
         traces = collect_topological_traces(compiled, trace_sink)
         span.set_attribute("pipeline.stage_count", len(traces))
         span.set_status(Status(StatusCode.OK))
-        final_output = raw_results[compiled.output_node_id]["payload"]
+        final_output = unwrap_stage_payload(raw_results[compiled.output_node_id]["payload"], copy_if_shared=False)
         return (final_output, traces)

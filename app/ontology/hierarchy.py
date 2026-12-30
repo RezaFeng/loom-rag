@@ -48,6 +48,117 @@ def _build_parent_map(nodes: Sequence[ConceptNode]) -> dict[str, str | None]:
     return parent_map
 
 
+def _build_children_map(nodes: Sequence[ConceptNode]) -> dict[str, list[str]]:
+    """从概念节点序列一次性构建受控层级（is_a / part_of）的子节点邻接表。"""
+    children_map: dict[str, list[str]] = defaultdict(list)
+    seen_edges: set[tuple[str, str]] = set()
+    for node in nodes:
+        if node.relation_kind in VALID_HIERARCHY_RELATIONS and node.parent_concept_uid is not None:
+            edge = (node.parent_concept_uid, node.concept_uid)
+            if edge not in seen_edges:
+                seen_edges.add(edge)
+                children_map[node.parent_concept_uid].append(node.concept_uid)
+    return dict(children_map)
+
+
+def _walk_ancestors(
+    parent_map: dict[str, str | None],
+    concept_uid: str,
+    *,
+    include_self: bool = True,
+) -> list[str]:
+    """基于预建父节点映射表自底向上收集祖先概念标识列表（含环路防护）。"""
+    ancestors: list[str] = []
+    visited: set[str] = {concept_uid}
+    if include_self:
+        ancestors.append(concept_uid)
+    current = parent_map.get(concept_uid)
+    while current is not None and current not in visited:
+        visited.add(current)
+        ancestors.append(current)
+        current = parent_map.get(current)
+    return ancestors
+
+
+def _walk_descendants(
+    children_map: dict[str, list[str]],
+    concept_uid: str,
+    *,
+    include_self: bool = True,
+) -> list[str]:
+    """基于预建子节点映射表广度优先收集后代概念标识列表（含环路防护）。"""
+    descendants: list[str] = []
+    visited: set[str] = {concept_uid}
+    if include_self:
+        descendants.append(concept_uid)
+    queue: deque[str] = deque([concept_uid])
+    while queue:
+        current = queue.popleft()
+        for child_uid in children_map.get(current, ()):
+            if child_uid in visited:
+                continue
+            visited.add(child_uid)
+            descendants.append(child_uid)
+            queue.append(child_uid)
+    return descendants
+
+
+@dataclass(frozen=True, slots=True)
+class ConceptHierarchyIndex:
+    """预编译概念层级父子索引，支持单批内 O(深度)/O(子树) 复用查询。"""
+
+    parent_map: dict[str, str | None]
+    children_map: dict[str, list[str]]
+
+    def get_ancestor_uids(self, concept_uid: str, *, include_self: bool = True) -> list[str]:
+        """返回指定概念的祖先标识列表。"""
+        return _walk_ancestors(self.parent_map, concept_uid, include_self=include_self)
+
+    def get_descendant_uids(self, concept_uid: str, *, include_self: bool = True) -> list[str]:
+        """返回指定概念的后代标识列表。"""
+        return _walk_descendants(self.children_map, concept_uid, include_self=include_self)
+
+    def resolve_closure(self, seed_uids: Sequence[str], *, direction: str = "both") -> list[str]:
+        """基于预建父子映射计算种子集合的传递闭包。"""
+        if direction not in _VALID_CLOSURE_DIRECTIONS:
+            raise CustomException(
+                status_code=400,
+                detail=f"不支持的概念闭包扩展方向: {direction!r}，允许值: {sorted(_VALID_CLOSURE_DIRECTIONS)}",
+                custom_code=40051,
+            )
+
+        closure: list[str] = []
+        seen: set[str] = set()
+        want_ancestors = direction in ("ancestors", "both")
+        want_descendants = direction in ("descendants", "both")
+
+        def _append_unique(uid: str) -> None:
+            if uid not in seen:
+                seen.add(uid)
+                closure.append(uid)
+
+        for seed_uid in seed_uids:
+            if not seed_uid:
+                continue
+            _append_unique(seed_uid)
+            if want_ancestors:
+                for ancestor_uid in _walk_ancestors(self.parent_map, seed_uid, include_self=False):
+                    _append_unique(ancestor_uid)
+            if want_descendants:
+                for descendant_uid in _walk_descendants(self.children_map, seed_uid, include_self=False):
+                    _append_unique(descendant_uid)
+
+        return closure
+
+
+def build_concept_hierarchy_index(nodes: Sequence[ConceptNode]) -> ConceptHierarchyIndex:
+    """一次性构建可复用的概念层级父子索引。"""
+    return ConceptHierarchyIndex(
+        parent_map=_build_parent_map(nodes),
+        children_map=_build_children_map(nodes),
+    )
+
+
 def validate_concept_hierarchy_acyclic(
     nodes: Sequence[ConceptNode],
     *,
@@ -122,19 +233,7 @@ def get_ancestor_uids(
         去重且保序的祖先概念唯一标识列表。
     """
     parent_map = _build_parent_map(nodes)
-    ancestors: list[str] = []
-    visited: set[str] = {concept_uid}
-
-    if include_self:
-        ancestors.append(concept_uid)
-
-    current = parent_map.get(concept_uid)
-    while current is not None and current not in visited:
-        visited.add(current)
-        ancestors.append(current)
-        current = parent_map.get(current)
-
-    return ancestors
+    return _walk_ancestors(parent_map, concept_uid, include_self=include_self)
 
 
 def get_descendant_uids(
@@ -153,31 +252,8 @@ def get_descendant_uids(
     Returns:
         去重且保序的后代概念唯一标识列表。
     """
-    children_map: dict[str, list[str]] = defaultdict(list)
-    seen_edges: set[tuple[str, str]] = set()
-    for node in nodes:
-        if node.relation_kind in VALID_HIERARCHY_RELATIONS and node.parent_concept_uid is not None:
-            edge = (node.parent_concept_uid, node.concept_uid)
-            if edge not in seen_edges:
-                seen_edges.add(edge)
-                children_map[node.parent_concept_uid].append(node.concept_uid)
-
-    descendants: list[str] = []
-    visited: set[str] = {concept_uid}
-    if include_self:
-        descendants.append(concept_uid)
-
-    queue: deque[str] = deque([concept_uid])
-    while queue:
-        current = queue.popleft()
-        for child_uid in children_map.get(current, ()):
-            if child_uid in visited:
-                continue
-            visited.add(child_uid)
-            descendants.append(child_uid)
-            queue.append(child_uid)
-
-    return descendants
+    children_map = _build_children_map(nodes)
+    return _walk_descendants(children_map, concept_uid, include_self=include_self)
 
 
 def resolve_concept_closure(
@@ -206,6 +282,11 @@ def resolve_concept_closure(
             custom_code=40051,
         )
 
+    want_ancestors = direction in ("ancestors", "both")
+    want_descendants = direction in ("descendants", "both")
+    parent_map = _build_parent_map(nodes) if want_ancestors else {}
+    children_map = _build_children_map(nodes) if want_descendants else {}
+
     closure: list[str] = []
     seen: set[str] = set()
 
@@ -218,11 +299,11 @@ def resolve_concept_closure(
         if not seed_uid:
             continue
         _append_unique(seed_uid)
-        if direction in ("ancestors", "both"):
-            for ancestor_uid in get_ancestor_uids(nodes, seed_uid, include_self=False):
+        if want_ancestors:
+            for ancestor_uid in _walk_ancestors(parent_map, seed_uid, include_self=False):
                 _append_unique(ancestor_uid)
-        if direction in ("descendants", "both"):
-            for descendant_uid in get_descendant_uids(nodes, seed_uid, include_self=False):
+        if want_descendants:
+            for descendant_uid in _walk_descendants(children_map, seed_uid, include_self=False):
                 _append_unique(descendant_uid)
 
     return closure
@@ -230,7 +311,9 @@ def resolve_concept_closure(
 
 __all__ = [
     "VALID_HIERARCHY_RELATIONS",
+    "ConceptHierarchyIndex",
     "ConceptNode",
+    "build_concept_hierarchy_index",
     "get_ancestor_uids",
     "get_descendant_uids",
     "resolve_concept_closure",

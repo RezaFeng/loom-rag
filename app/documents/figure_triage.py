@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import io
 import math
 import re
@@ -40,6 +41,7 @@ MAX_TOKENS_PHOTO = 192
 
 _THUMB_ANALYZE_MAX_SIDE = 256
 _EDGE_GRADIENT_THRESHOLD = 28
+_QUANT_4BIT_LUT: tuple[int, ...] = tuple((p >> 6) * 85 for p in range(256))
 
 _WMF_PLACEABLE_MAGIC = b"\xd7\xcd\xc6\x9a"
 _WMF_STD_HEADERS: tuple[bytes, ...] = (
@@ -229,7 +231,7 @@ def _compute_shannon_entropy(gray: Image.Image) -> float:
 def _compute_quantized_color_ratio(rgb_thumb: Image.Image) -> float:
     """将缩略图量化至 4x4x4（64 桶）RGB 立方体并计算有效色彩桶占比。"""
     small = rgb_thumb.resize((64, 64), Image.Resampling.BILINEAR) if (rgb_thumb.width > 64 or rgb_thumb.height > 64) else rgb_thumb
-    quantized_channels = [ch.point(lambda p: (p >> 6) * 85) for ch in small.split()]
+    quantized_channels = [ch.point(_QUANT_4BIT_LUT) for ch in small.split()]
     merged = Image.merge("RGB", quantized_channels)
     colors = merged.getcolors(maxcolors=65)
     if not colors:
@@ -306,6 +308,11 @@ def analyze_image_metrics(
                     custom_code=41302,
                 )
             aspect_ratio = round(width / height, 4) if height > 0 else 0.0
+            if width > _THUMB_ANALYZE_MAX_SIDE or height > _THUMB_ANALYZE_MAX_SIDE:
+                with contextlib.suppress(Exception):
+                    raw_img.draft(None, (_THUMB_ANALYZE_MAX_SIDE, _THUMB_ANALYZE_MAX_SIDE))
+                if raw_img.mode != "P" and (raw_img.width > _THUMB_ANALYZE_MAX_SIDE or raw_img.height > _THUMB_ANALYZE_MAX_SIDE):
+                    raw_img.thumbnail((_THUMB_ANALYZE_MAX_SIDE, _THUMB_ANALYZE_MAX_SIDE), Image.Resampling.BILINEAR)
             rgb = _composite_to_rgb_white(raw_img)
     except CustomException:
         raise

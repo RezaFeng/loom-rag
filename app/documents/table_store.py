@@ -161,6 +161,10 @@ _NULL_TOKENS: frozenset[str] = frozenset(
 )
 _BOOL_TRUE_TOKENS: frozenset[str] = frozenset({"true", "yes", "是"})
 _BOOL_FALSE_TOKENS: frozenset[str] = frozenset({"false", "no", "否"})
+_NULL_TOKENS_LIST: list[str] = list(_NULL_TOKENS)
+_BOOL_TRUE_LIST: list[str] = list(_BOOL_TRUE_TOKENS)
+_BOOL_FALSE_LIST: list[str] = list(_BOOL_FALSE_TOKENS)
+_VECTORIZED_COL_MIN_ROWS: int = 32
 
 _MARKDOWN_SEP_PATTERN = re.compile(r"^\s*\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?\s*$")
 _HEADER_UNIT_PATTERN = re.compile(r"[（(\[]([^（）()\[\]]{1,24})[）)\]]\s*$")
@@ -472,6 +476,172 @@ def _is_heterogeneous_table(
     return num_cols >= 3 and len(merged_col_indices) >= max(2, (num_cols // 2) + 1)
 
 
+def _clean_column_fast(
+    col_raws: list[str],
+    *,
+    original_name: str,
+) -> tuple[str, list[Any], int, str | None, list[str]]:
+    """对单列原始字符串执行非数值短路径与 Polars 向量化量纲清洗，语义与逐格 ``clean_numeric_cell`` 严格等价。"""
+    total_rows = len(col_raws)
+
+    def _finish_string_column() -> tuple[str, list[Any], int, str | None, list[str]]:
+        null_tokens = _NULL_TOKENS
+        values: list[Any] = []
+        non_null_count = 0
+        for raw in col_raws:
+            if not raw or raw.lower() in null_tokens:
+                values.append(None)
+            else:
+                values.append(raw)
+                non_null_count += 1
+        return ("string", values, non_null_count, None, [])
+
+    def _fallback_python_column() -> tuple[str, list[Any], int, str | None, list[str]]:
+        cleaned_cells = [clean_numeric_cell(cell_raw) for cell_raw in col_raws]
+        non_null_cells = [cell for cell in cleaned_cells if cell.value_type != "null"]
+        non_null_types = {cell.value_type for cell in non_null_cells}
+        if not non_null_cells:
+            inferred_type = "string"
+        elif non_null_types == {"integer"}:
+            inferred_type = "integer"
+        elif non_null_types <= {"integer", "float"}:
+            inferred_type = "float"
+        elif non_null_types == {"boolean"}:
+            inferred_type = "boolean"
+        else:
+            inferred_type = "string"
+
+        if inferred_type == "integer":
+            col_values: list[Any] = [int(cell.value) if cell.value is not None else None for cell in cleaned_cells]
+        elif inferred_type == "float":
+            col_values = [float(cell.value) if cell.value is not None else None for cell in cleaned_cells]
+        elif inferred_type == "boolean":
+            col_values = [bool(cell.value) if cell.value is not None else None for cell in cleaned_cells]
+        else:
+            col_values = [cell.raw.strip() if cell.value_type != "null" else None for cell in cleaned_cells]
+
+        unit_counter: Counter[str] = Counter()
+        if inferred_type in {"integer", "float"}:
+            for cell in non_null_cells:
+                if cell.unit:
+                    unit_counter[cell.unit] += 1
+        detected_units = [unit for unit, _count in unit_counter.most_common()]
+        primary_unit = detected_units[0] if detected_units else (_extract_header_unit(original_name) if inferred_type in {"integer", "float"} else None)
+        if primary_unit and primary_unit not in detected_units:
+            detected_units.append(primary_unit)
+        return (inferred_type, col_values, len(non_null_cells), primary_unit, detected_units)
+
+    if total_rows < _VECTORIZED_COL_MIN_ROWS:
+        return _fallback_python_column()
+
+    # 采样前 8 个非空值：若任一单元格为非数值/非布尔字符串或混合冲突类型，立即短路为 string 列
+    null_tokens = _NULL_TOKENS
+    probe_types: set[str] = set()
+    probe_prefixes: set[str] = set()
+    probe_suffixes: set[str] = set()
+    probe_has_comma = False
+    probed = 0
+    for raw in col_raws:
+        if not raw or raw.lower() in null_tokens:
+            continue
+        probe_cell = clean_numeric_cell(raw)
+        if probe_cell.value_type == "string":
+            return _finish_string_column()
+        probe_types.add(probe_cell.value_type)
+        if probe_cell.value_type in {"integer", "float"}:
+            probe_match = _NUMERIC_CELL_PATTERN.match(raw)
+            if probe_match is not None:
+                probe_prefixes.add((probe_match.group("prefix") or "").strip())
+                probe_suffixes.add((probe_match.group("suffix") or "").strip())
+            if "," in raw:
+                probe_has_comma = True
+        probed += 1
+        if len(probe_types) > 1 and not (probe_types <= {"integer", "float"}):
+            return _finish_string_column()
+        if probed >= 8:
+            break
+
+    if not probe_types:
+        return ("string", [None] * total_rows, 0, None, [])
+
+    raw_df = pl.DataFrame({"raw": pl.Series("raw", col_raws, dtype=pl.String)})
+    lower_expr = pl.col("raw").str.to_lowercase()
+    is_null_expr = lower_expr.is_in(_NULL_TOKENS_LIST)
+
+    if probe_types == {"boolean"}:
+        bool_df = raw_df.select(
+            is_null_expr.alias("is_null"),
+            lower_expr.is_in(_BOOL_TRUE_LIST).alias("is_true"),
+            lower_expr.is_in(_BOOL_FALSE_LIST).alias("is_false"),
+        )
+        has_invalid_bool = bool(bool_df.select((~pl.col("is_null") & ~pl.col("is_true") & ~pl.col("is_false")).any()).item())
+        if has_invalid_bool:
+            return _finish_string_column()
+        bool_series = bool_df.select(
+            pl.when(pl.col("is_null")).then(None).when(pl.col("is_true")).then(True).otherwise(False).alias("v"),
+        )["v"]
+        non_null_count = total_rows - int(bool_series.null_count())
+        return ("boolean", bool_series.to_list(), non_null_count, None, [])
+
+    # 向量化数值清洗快速路径：当样本具有单一前后缀（含无单位）时直接以 Polars 字面量剥离 + Rust cast，免百分支正则编译开销
+    if len(probe_prefixes) <= 1 and len(probe_suffixes) <= 1:
+        p_str = next(iter(probe_prefixes), "")
+        s_str = next(iter(probe_suffixes), "")
+        cleaned_expr = pl.col("raw")
+        if p_str:
+            cleaned_expr = cleaned_expr.str.strip_prefix(p_str).str.strip_chars()
+        if s_str:
+            cleaned_expr = cleaned_expr.str.strip_suffix(s_str).str.strip_chars()
+        if probe_has_comma:
+            cleaned_expr = cleaned_expr.str.replace_all(",", "")
+
+        non_null_expr = ~is_null_expr
+        has_underscore_expr = non_null_expr & pl.col("raw").str.contains("_", literal=True)
+        pref_ok_expr = pl.col("raw").str.starts_with(p_str) if p_str else pl.lit(True)
+        suf_ok_expr = pl.col("raw").str.ends_with(s_str) if s_str else pl.lit(True)
+        unit_consistent_expr = ~non_null_expr | (pref_ok_expr & suf_ok_expr)
+
+        eval_df = raw_df.select(
+            non_null_expr.alias("nn"),
+            has_underscore_expr.alias("bad_us"),
+            unit_consistent_expr.alias("u_ok"),
+            cleaned_expr.str.contains(r"[.eE]").alias("is_flt"),
+            pl.when(non_null_expr).then(cleaned_expr.cast(pl.Int64, strict=False)).otherwise(None).alias("vi"),
+            pl.when(non_null_expr).then(cleaned_expr.cast(pl.Float64, strict=False)).otherwise(None).alias("vf"),
+        )
+        any_us, any_u_mismatch, any_flt, any_vi_fail, any_vf_fail = eval_df.select(
+            pl.col("bad_us").any().alias("any_us"),
+            (~pl.col("u_ok")).any().alias("any_u_mismatch"),
+            (pl.col("nn") & pl.col("is_flt")).any().alias("any_flt"),
+            (pl.col("nn") & pl.col("vi").is_null()).any().alias("any_vi_fail"),
+            (pl.col("nn") & (pl.col("vf").is_null() | ~pl.col("vf").is_finite())).any().alias("any_vf_fail"),
+        ).row(0)
+        if not any_us and not any_u_mismatch:
+            unit_str: str | None = None
+            if p_str and s_str:
+                unit_str = f"{p_str}/{s_str}"
+            elif s_str:
+                unit_str = s_str
+            elif p_str:
+                unit_str = p_str
+
+            if not any_flt and not any_vi_fail:
+                val_series = eval_df["vi"]
+                non_null_count = total_rows - int(val_series.null_count())
+                primary_unit = unit_str or _extract_header_unit(original_name)
+                detected_units = [primary_unit] if primary_unit else []
+                return ("integer", val_series.to_list(), non_null_count, primary_unit, detected_units)
+            if any_flt and not any_vf_fail:
+                val_series = eval_df["vf"]
+                non_null_count = total_rows - int(val_series.null_count())
+                primary_unit = unit_str or _extract_header_unit(original_name)
+                detected_units = [primary_unit] if primary_unit else []
+                return ("float", val_series.to_list(), non_null_count, primary_unit, detected_units)
+
+    # 混合单位、非规整千分位或超 64 位整数等长尾列安全回退至逐单元格清洗，确保 100% 语义等价
+    return _fallback_python_column()
+
+
 def build_structured_table_from_rows(
     rows: Sequence[Sequence[str]],
     *,
@@ -526,45 +696,21 @@ def build_structured_table_from_rows(
 
     for col_idx, (col_name, original_name) in enumerate(normalized_headers):
         col_raws = [row[col_idx].strip() if col_idx < len(row) else "" for row in data_rows]
-        cleaned_cells = [clean_numeric_cell(cell_raw) for cell_raw in col_raws]
-        non_null_cells = [cell for cell in cleaned_cells if cell.value_type != "null"]
-        non_null_types = {cell.value_type for cell in non_null_cells}
-
-        if not non_null_cells:
-            inferred_type = "string"
-        elif non_null_types == {"integer"}:
-            inferred_type = "integer"
-        elif non_null_types <= {"integer", "float"}:
-            inferred_type = "float"
-        elif non_null_types == {"boolean"}:
-            inferred_type = "boolean"
-        else:
-            inferred_type = "string"
-
-        if inferred_type == "integer":
-            col_values: list[Any] = [int(cell.value) if cell.value is not None else None for cell in cleaned_cells]
-        elif inferred_type == "float":
-            col_values = [float(cell.value) if cell.value is not None else None for cell in cleaned_cells]
-        elif inferred_type == "boolean":
-            col_values = [bool(cell.value) if cell.value is not None else None for cell in cleaned_cells]
-        else:
-            col_values = [cell.raw.strip() if cell.value_type != "null" else None for cell in cleaned_cells]
-
-        unit_counter: Counter[str] = Counter()
-        if inferred_type in {"integer", "float"}:
-            for cell in non_null_cells:
-                if cell.unit:
-                    unit_counter[cell.unit] += 1
-
-        detected_units = [unit for unit, _count in unit_counter.most_common()]
-        primary_unit = detected_units[0] if detected_units else (_extract_header_unit(original_name) if inferred_type in {"integer", "float"} else None)
-        if primary_unit and primary_unit not in detected_units:
-            detected_units.append(primary_unit)
+        inferred_type, col_values, non_null_count, primary_unit, detected_units = _clean_column_fast(
+            col_raws,
+            original_name=original_name,
+        )
         if primary_unit:
             unit_map[col_name] = primary_unit
 
-        sample_values = [val for val in col_values if val is not None][:3]
-        sample_raw_values = [raw_val for raw_val, val in zip(col_raws, col_values, strict=True) if val is not None][:3]
+        sample_values: list[Any] = []
+        sample_raw_values: list[str] = []
+        for raw_val, val in zip(col_raws, col_values, strict=True):
+            if val is not None:
+                sample_values.append(val)
+                sample_raw_values.append(raw_val)
+                if len(sample_values) >= 3:
+                    break
 
         typed_columns[col_name] = col_values
         raw_columns[col_name] = col_raws
@@ -575,8 +721,8 @@ def build_structured_table_from_rows(
                 "type": inferred_type,
                 "unit": primary_unit,
                 "units": detected_units,
-                "nullable": len(non_null_cells) < len(data_rows),
-                "non_null_count": len(non_null_cells),
+                "nullable": non_null_count < len(data_rows),
+                "non_null_count": non_null_count,
                 "sample_values": sample_values,
                 "sample_raw_values": sample_raw_values,
             },

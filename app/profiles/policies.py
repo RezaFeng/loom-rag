@@ -22,7 +22,9 @@ _DRAFT_KEYWORDS: tuple[str, ...] = (
 _DRAFT_ENGLISH_PATTERN = re.compile(r"\bDRAFT\b", re.IGNORECASE)
 
 _CLAUSE_PATTERN = re.compile(r"第?\s*(?P<clause>\d+(?:\.\d+)+)\s*条?|第\s*(?P<single_clause>\d+)\s*条")
-_SENTENCE_SPLIT_PATTERN = re.compile(r"[。；;，,！!？?\n]+")
+_SENTENCE_TOKEN_PATTERN = re.compile(r"[^。；;，,！!？?\n]+")
+_HAS_DIGIT_PATTERN = re.compile(r"\d")
+_YEAR_HINT_PATTERN = re.compile(r"[〔\[（(]?\s*((?:19|20)\d{2})\s*[〕\]）)年]")
 
 _RELATION_RULES: tuple[tuple[DocRelationType, re.Pattern[str]], ...] = (
     (
@@ -73,6 +75,9 @@ def extract_doc_series_metadata(text: str) -> tuple[str | None, int | None, bool
         三元组 ``(std_series_key, std_year, is_draft)``。
     """
     is_draft = any(keyword in text for keyword in _DRAFT_KEYWORDS) or bool(_DRAFT_ENGLISH_PATTERN.search(text))
+    if _HAS_DIGIT_PATTERN.search(text) is None:
+        return None, None, is_draft
+
     fallback_series: str | None = None
     fallback_year: int | None = None
 
@@ -83,7 +88,7 @@ def extract_doc_series_metadata(text: str) -> tuple[str | None, int | None, bool
             fallback_series = series_key
 
     if fallback_series is not None:
-        year_hint = re.search(r"[〔\[（(]?\s*((?:19|20)\d{2})\s*[〕\]）)年]", text)
+        year_hint = _YEAR_HINT_PATTERN.search(text)
         if year_hint is not None:
             fallback_year = int(year_hint.group(1))
     return fallback_series, fallback_year, is_draft
@@ -116,9 +121,12 @@ def extract_document_relations(
     relations: list[ExtractedRelation] = []
     seen: set[tuple[DocRelationType, str, int | None, str | None]] = set()
 
-    for sentence in _SENTENCE_SPLIT_PATTERN.split(text):
-        clean_sentence = sentence.strip()
-        if not clean_sentence:
+    if _HAS_DIGIT_PATTERN.search(text) is None:
+        return relations
+
+    for sentence_match in _SENTENCE_TOKEN_PATTERN.finditer(text):
+        clean_sentence = sentence_match.group(0).strip()
+        if not clean_sentence or _HAS_DIGIT_PATTERN.search(clean_sentence) is None:
             continue
 
         matched_rel: DocRelationType | None = None

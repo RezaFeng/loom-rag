@@ -9,7 +9,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from app.ontology.hierarchy import ConceptNode, get_ancestor_uids
+from app.ontology.hierarchy import ConceptHierarchyIndex, ConceptNode, get_ancestor_uids
 
 _SUPPORTED_VALUE_TYPES: frozenset[str] = frozenset(
     {
@@ -341,6 +341,7 @@ def validate_assertion_payload(
     subject_concept_uid: str | None = None,
     allowed_domain_uids: Sequence[str] | None = None,
     concept_nodes: Sequence[ConceptNode] | None = None,
+    hierarchy_index: ConceptHierarchyIndex | None = None,
 ) -> AssertionValidationResult:
     """校验领域本体断言载荷的定义域概念成员资格与属性类型/范围/单位约束。
 
@@ -352,6 +353,7 @@ def validate_assertion_payload(
         subject_concept_uid: 可选断言主语所属受控概念标识。
         allowed_domain_uids: 可选谓词允许的定义域概念标识列表（或其已展开的层级闭包）。
         concept_nodes: 可选概念层级节点序列；提供时自动展开 ``subject_concept_uid`` 的祖先闭包进行定义域继承判定。
+        hierarchy_index: 可选预编译概念层级索引；提供时复用已有父子映射避免重复建表。
 
     Returns:
         包含校验通过标记与结构化问题列表的 ``AssertionValidationResult``。
@@ -386,9 +388,12 @@ def validate_assertion_payload(
                 ),
             )
         else:
-            subject_lineage = (
-                set(get_ancestor_uids(concept_nodes, subject_concept_uid, include_self=True)) if concept_nodes is not None else {subject_concept_uid}
-            )
+            if hierarchy_index is not None:
+                subject_lineage = set(hierarchy_index.get_ancestor_uids(subject_concept_uid, include_self=True))
+            elif concept_nodes is not None:
+                subject_lineage = set(get_ancestor_uids(concept_nodes, subject_concept_uid, include_self=True))
+            else:
+                subject_lineage = {subject_concept_uid}
             if not (subject_lineage & allowed_set):
                 issues.append(
                     ValidationIssue(

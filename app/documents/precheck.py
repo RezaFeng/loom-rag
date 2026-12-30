@@ -4,6 +4,8 @@
 # @File    : precheck.py
 """上传同步预检、魔数与容器壳套图识别、CMap 乱码探针及标签规格差异否决器。"""
 
+import contextlib
+import io
 import re
 import threading
 import zipfile
@@ -14,7 +16,9 @@ from typing import Any
 import pikepdf
 import pypdfium2 as pdfium
 from loguru import logger
+from lxml import etree as lxml_etree
 from PIL import Image
+from python_calamine import CalamineWorkbook
 
 from app.core.custom_exception import CustomException
 from app.documents.decoders import (
@@ -29,9 +33,7 @@ from app.documents.decoders import (
     _parse_xml_safe,
     _strip_invisible_lines_from_visible,
     count_tiff_pages,
-    decode_ofd,
     decode_office,
-    decode_spreadsheet,
     detect_document_format,
     is_encrypted_ooxml_ole2,
     sample_pdf_pages,
@@ -74,6 +76,9 @@ _SHELL_SCAN_FORMATS: frozenset[DocumentFormat] = frozenset(
 )
 _SHELL_SCAN_MIN_CHARS = 30
 _PDF_PRECHECK_MAX_SAMPLES = 16
+_XML_UNSAFE_DECL_PATTERN = re.compile(rb"<!(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+_SHELL_MEDIA_EXTS: tuple[str, ...] = (".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp", ".gif", ".emf", ".wmf", ".jp2", ".jb2")
+_WHITESPACE_PATTERN = re.compile(r"\s+")
 
 _SCAN_PAGE_MARKERS: tuple[bytes, ...] = (
     b"---SCAN_PAGE---",
@@ -208,19 +213,147 @@ def _validate_zip_container(
         ) from exc
 
 
+def _stream_xml_visible_chars_bounded(
+    member_stream: Any,
+    *,
+    remaining_chars: int,
+    max_scan_bytes: int = 262_144,
+) -> int:
+    """流式扫描 XML 成员的可见字符数并校验 XXE/语法合法性，达到字符阈值后立即早停。"""
+    head = member_stream.read(min(65_536, max_scan_bytes))
+    if not head:
+        return 0
+    if _XML_UNSAFE_DECL_PATTERN.search(head):
+        raise CustomException(
+            status_code=422,
+            detail="ERR_UNSAFE_XML: 压缩包 XML 包含禁止的 DOCTYPE 或实体声明",
+            custom_code=42204,
+        )
+
+    # 尝试直接流式解析：若成员完整落入首个窗口则一次校验；否则按 iterparse 在达到 visible_chars 后早停
+    rest = member_stream.read(max(0, max_scan_bytes - len(head)))
+    buf = head + rest
+    more = member_stream.read(1)
+    if not more:
+        root = _parse_xml_safe(buf)
+        text_content = "".join(root.itertext())
+        return len(_WHITESPACE_PATTERN.sub("", text_content))
+
+    # 超大 XML（>256KB）：流式 iterparse 只解析到满足 visible_chars >= remaining_chars 即早停
+    class _PrefixChainStream(io.RawIOBase):
+        def __init__(self, prefix: bytes, inner: Any) -> None:
+            self._prefix = memoryview(prefix)
+            self._pos = 0
+            self._inner = inner
+
+        def readable(self) -> bool:
+            return True
+
+        def read(self, size: int = -1) -> bytes:
+            if self._pos < len(self._prefix):
+                if size < 0:
+                    chunk = bytes(self._prefix[self._pos :])
+                    self._pos = len(self._prefix)
+                    return chunk + bytes(self._inner.read())
+                end = min(len(self._prefix), self._pos + size)
+                chunk = bytes(self._prefix[self._pos : end])
+                self._pos = end
+                return chunk
+            return bytes(self._inner.read(size))
+
+    chained = _PrefixChainStream(buf + more, member_stream)
+    counted = 0
+    for _event, elem in lxml_etree.iterparse(
+        chained,
+        events=("end",),
+        resolve_entities=False,
+        no_network=True,
+        huge_tree=False,
+    ):
+        if elem.text:
+            counted += len(_WHITESPACE_PATTERN.sub("", elem.text))
+        if elem.tail:
+            counted += len(_WHITESPACE_PATTERN.sub("", elem.tail))
+        elem.clear()
+        if counted >= remaining_chars:
+            return counted
+    return counted
+
+
 def _check_shell_scan_container(
     raw_bytes: bytes,
     doc_format: DocumentFormat,
     has_vision: bool,
 ) -> None:
-    """检测 DOCX/PPTX/OFD 壳套图扫描文档（正文少于 30 字符且含内嵌媒体图片）。"""
+    """流式有界检测 DOCX/PPTX/OFD 结构完整性、XXE 与壳套图扫描文档（达到 30 可见字即早停）。"""
+    if doc_format not in _SHELL_SCAN_FORMATS:
+        return
+    media_count = 0
+    visible_chars = 0
     try:
-        if doc_format in (DocumentFormat.DOCX, DocumentFormat.PPTX):
-            decoded = decode_office(raw_bytes, doc_format)
-        elif doc_format == DocumentFormat.OFD:
-            decoded = decode_ofd(raw_bytes)
-        else:
-            return
+        with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zf:
+            infos = zf.infolist()
+            lower_to_info: dict[str, zipfile.ZipInfo] = {}
+            xml_candidates: list[zipfile.ZipInfo] = []
+            for info in infos:
+                if info.is_dir():
+                    continue
+                norm_name = info.filename.replace("\\", "/")
+                lower_name = norm_name.lower()
+                lower_to_info[lower_name] = info
+                if any(seg in lower_name for seg in ("/media/", "/res/")) and lower_name.endswith(_SHELL_MEDIA_EXTS):
+                    media_count += 1
+                elif lower_name.endswith(".xml"):
+                    xml_candidates.append(info)
+
+            if doc_format == DocumentFormat.DOCX:
+                doc_xml = lower_to_info.get("word/document.xml")
+                if doc_xml is None:
+                    raise CustomException(
+                        status_code=422,
+                        detail="ERR_BAD_ZIP: DOCX 缺少核心 word/document.xml 结构",
+                        custom_code=42204,
+                    )
+                ordered_xml = [doc_xml] + [
+                    info for info in xml_candidates if info.filename != doc_xml.filename and info.filename.replace("\\", "/").lower().startswith("word/")
+                ]
+            elif doc_format == DocumentFormat.PPTX:
+                slide_xmls = [info for info in xml_candidates if info.filename.replace("\\", "/").lower().startswith("ppt/slides/slide")]
+                pres_xml = lower_to_info.get("ppt/presentation.xml")
+                if not slide_xmls and pres_xml is None:
+                    raise CustomException(
+                        status_code=422,
+                        detail="ERR_BAD_ZIP: PPTX 缺少核心幻灯片结构",
+                        custom_code=42204,
+                    )
+                ordered_xml = slide_xmls + ([pres_xml] if pres_xml is not None else [])
+            else:
+                ofd_xml = lower_to_info.get("ofd.xml")
+                if ofd_xml is None:
+                    raise CustomException(
+                        status_code=422,
+                        detail="ERR_BAD_ZIP: OFD 缺少核心 OFD.xml 入口",
+                        custom_code=42204,
+                    )
+                content_xmls = [info for info in xml_candidates if info.filename.replace("\\", "/").lower().endswith("content.xml")]
+                ordered_xml = [ofd_xml, *content_xmls]
+
+            for info in ordered_xml:
+                need_more_chars = visible_chars < _SHELL_SCAN_MIN_CHARS
+                is_primary_entry = (doc_format == DocumentFormat.DOCX and info.filename.replace("\\", "/").lower() == "word/document.xml") or (
+                    doc_format == DocumentFormat.OFD and info.filename.replace("\\", "/").lower() == "ofd.xml"
+                )
+                if not need_more_chars and not is_primary_entry:
+                    break
+                with zf.open(info, "r") as member:
+                    if is_primary_entry and doc_format == DocumentFormat.OFD:
+                        # 校验 OFD.xml 合法性，不将元数据节点计入正文可见字
+                        _stream_xml_visible_chars_bounded(member, remaining_chars=_SHELL_SCAN_MIN_CHARS)
+                    else:
+                        visible_chars += _stream_xml_visible_chars_bounded(
+                            member,
+                            remaining_chars=max(1, _SHELL_SCAN_MIN_CHARS - visible_chars),
+                        )
     except CustomException:
         raise
     except Exception as exc:
@@ -230,13 +363,12 @@ def _check_shell_scan_container(
             custom_code=42204,
         ) from exc
 
-    visible_chars = len(re.sub(r"\s+", "", decoded.full_text))
-    if visible_chars < _SHELL_SCAN_MIN_CHARS and decoded.media_count > 0 and not has_vision:
+    if visible_chars < _SHELL_SCAN_MIN_CHARS and media_count > 0 and not has_vision:
         raise CustomException(
             status_code=422,
             detail=(
                 f"ERR_NO_VISION_PROVIDER: 检测到 {doc_format.value.upper()} 壳套图扫描文档"
-                f"（可见正文 {visible_chars} 字、内嵌图片 {decoded.media_count} 张），且未配置可用视觉解析服务"
+                f"（可见正文 {visible_chars} 字、内嵌图片 {media_count} 张），且未配置可用视觉解析服务"
             ),
             custom_code=42201,
         )
@@ -282,9 +414,13 @@ def _check_ole2_document(
 
 
 def _check_spreadsheet_container(raw_bytes: bytes, doc_format: DocumentFormat) -> None:
-    """校验 XLSB/ODS 电子表格工作簿结构完整性（python-calamine 单轨）。"""
+    """轻量校验 XLSB/ODS 电子表格工作簿结构完整性（仅打开工作簿与首表句柄，避免全表物化）。"""
+    workbook: Any | None = None
     try:
-        decode_spreadsheet(raw_bytes, doc_format)
+        workbook = CalamineWorkbook.from_filelike(io.BytesIO(raw_bytes))
+        sheet_names = list(workbook.sheet_names)
+        if sheet_names:
+            workbook.get_sheet_by_name(sheet_names[0])
     except CustomException:
         raise
     except Exception as exc:
@@ -293,6 +429,10 @@ def _check_spreadsheet_container(raw_bytes: bytes, doc_format: DocumentFormat) -
             detail=f"ERR_BAD_SPREADSHEET: {doc_format.value.upper()} 工作簿内部结构损坏或记录越界",
             custom_code=42204,
         ) from exc
+    finally:
+        if workbook is not None:
+            with contextlib.suppress(Exception):
+                workbook.close()
 
 
 def _has_scan_marker(raw_bytes: bytes) -> bool:
@@ -539,7 +679,10 @@ def _precheck_pdf_file_bounded(
                 page.close()
             if pike_doc is not None and idx < len(pike_doc.pages):
                 try:
-                    _pike_body, pike_invisible, _has_img, _vec_cnt = _inspect_pikepdf_page_stream(pike_doc.pages[idx])
+                    _pike_body, pike_invisible, _has_img, _vec_cnt, _line_ops = _inspect_pikepdf_page_stream(
+                        pike_doc.pages[idx],
+                        decode_visible_text=False,
+                    )
                     if pike_invisible.strip():
                         text = _strip_invisible_lines_from_visible(text, pike_invisible)
                 except Exception as exc:  # noqa: BLE001
@@ -860,18 +1003,24 @@ def precheck_upload_file(
     return warnings
 
 
-def _is_gb2312_level1_char(ch: str) -> bool:
-    """判断单个汉字是否属于 GB2312 一级常用字（3,755 字）。"""
-    try:
-        encoded = ch.encode("gb2312")
-    except UnicodeEncodeError:
-        return False
-    if len(encoded) != 2:
-        return False
-    lead, trail = encoded[0], encoded[1]
-    if 0xB0 <= lead <= 0xD6:
-        return True
-    return lead == 0xD7 and trail <= 0xF9
+def _build_gb2312_l1_table() -> bytes:
+    """预构建 65,536 字节 BMP 查表，用于 O(1) 判定 GB2312 一级常用字（3,755 字）。"""
+    table = bytearray(65536)
+    for lead in range(0xB0, 0xD8):
+        max_trail = 0xF9 if lead == 0xD7 else 0xFE
+        for trail in range(0xA1, max_trail + 1):
+            try:
+                ch = bytes((lead, trail)).decode("gb2312")
+            except UnicodeDecodeError:
+                continue
+            if len(ch) == 1:
+                code = ord(ch)
+                if code < 65536:
+                    table[code] = 1
+    return bytes(table)
+
+
+_GB2312_L1_TABLE: bytes = _build_gb2312_l1_table()
 
 
 def probe_text_garbled(text: str) -> tuple[bool, float, float]:
@@ -886,26 +1035,29 @@ def probe_text_garbled(text: str) -> tuple[bool, float, float]:
     Returns:
         三元组 ``(is_garbled, bad_char_ratio, cjk_coverage)``。
     """
-    stripped = re.sub(r"\s+", "", text)
+    stripped = _WHITESPACE_PATTERN.sub("", text)
     if not stripped:
         return False, 0.0, 1.0
 
-    cid_matches = _CID_PATTERN.findall(stripped)
-    cid_count = len(cid_matches)
-    without_cid = _CID_PATTERN.sub("", stripped)
+    if "(cid:" in stripped:
+        cid_count = len(_CID_PATTERN.findall(stripped))
+        without_cid = _CID_PATTERN.sub("", stripped)
+    else:
+        cid_count = 0
+        without_cid = stripped
 
     bad_char_count = cid_count
     cjk_count = 0
     common_cjk_count = 0
+    gb2312_table = _GB2312_L1_TABLE
 
     for ch in without_cid:
         code = ord(ch)
-        if ch == "\ufffd" or 0xE000 <= code <= 0xF8FF:
+        if code == 0xFFFD or 0xE000 <= code <= 0xF8FF:
             bad_char_count += 1
         elif 0x4E00 <= code <= 0x9FFF:
             cjk_count += 1
-            if _is_gb2312_level1_char(ch):
-                common_cjk_count += 1
+            common_cjk_count += gb2312_table[code]
 
     total_units = len(without_cid) + cid_count
     bad_char_ratio = round(bad_char_count / total_units, 4) if total_units > 0 else 0.0

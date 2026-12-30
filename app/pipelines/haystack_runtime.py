@@ -4,12 +4,16 @@
 # @File    : haystack_runtime.py
 """基于 Haystack 2.x (@component / AsyncPipeline / Pipeline / Document) 的声明式流水线运行时。"""
 
+from __future__ import annotations
+
 import asyncio
+import copy
 import functools
 import inspect
 import os
 import time
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from typing import Any
 from weakref import WeakKeyDictionary
 
@@ -50,6 +54,34 @@ _RECOVERABLE_NODE_ERRORS = (
     ValueError,
     LookupError,
 )
+
+
+@dataclass(frozen=True, slots=True)
+class _StagePayloadRef:
+    """不可变流水线阶段载荷引用句柄：屏蔽 Haystack 边级全量 deepcopy，仅在多消费者扇出时浅拷贝隔离。"""
+
+    value: Any
+    shared_fanout: bool = False
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> _StagePayloadRef:
+        """返回自身句柄以避免跨阶段传递大载荷时触发 O(N) 深拷贝。"""
+        del memo
+        return self
+
+
+def wrap_stage_payload(payload: Any, *, shared_fanout: bool = False) -> _StagePayloadRef:
+    """将阶段输出封装为防深拷贝引用句柄（若已封装则解包内层值避免嵌套）。"""
+    inner = payload.value if isinstance(payload, _StagePayloadRef) else payload
+    return _StagePayloadRef(value=inner, shared_fanout=shared_fanout)
+
+
+def unwrap_stage_payload(payload: Any, *, copy_if_shared: bool = False) -> Any:
+    """解包阶段引用句柄；当且仅当多消费者扇出且请求隔离时执行浅拷贝。"""
+    if isinstance(payload, _StagePayloadRef):
+        if copy_if_shared and payload.shared_fanout:
+            return copy.copy(payload.value)
+        return payload.value
+    return payload
 
 
 def chunk_record_to_haystack_document(chunk: ChunkRecord) -> Document:
@@ -297,7 +329,7 @@ def _resolve_fallback_from_kwargs(
 
     if isinstance(node.on_unavailable, dict):
         fallback_target = node.on_unavailable["use"]
-        fallback_output = kwargs[FALLBACK_INPUT_SLOT]
+        fallback_output = unwrap_stage_payload(kwargs[FALLBACK_INPUT_SLOT], copy_if_shared=True)
         return (
             fallback_output,
             PipelineStageTrace(
@@ -323,8 +355,8 @@ def _extract_node_input(node: CompiledNode, kwargs: dict[str, Any]) -> Any:
     if upstream_count == 0:
         return None
     if upstream_count == 1:
-        return kwargs["in_0"]
-    return [kwargs[f"in_{idx}"] for idx in range(upstream_count)]
+        return unwrap_stage_payload(kwargs["in_0"], copy_if_shared=True)
+    return [unwrap_stage_payload(kwargs[f"in_{idx}"], copy_if_shared=True) for idx in range(upstream_count)]
 
 
 def _build_node_input_slots(node: CompiledNode) -> list[str]:
@@ -367,15 +399,19 @@ def _raise_node_failure(node: CompiledNode, exc: Exception) -> None:
 class PipelineInputEmitter:
     """将流水线初始输入载荷作为 Haystack 2.x 入口节点广播至各直连下游算子。"""
 
+    def __init__(self, *, fanout: bool = False) -> None:
+        """初始化入口广播器并记录下游是否存在多消费者扇出。"""
+        self._fanout = fanout
+
     @component.output_types(payload=Any)
     def run(self, payload: Any) -> dict[str, Any]:
-        """同步透传初始输入载荷。"""
-        return {"payload": payload}
+        """同步透传初始输入载荷（封装为防深拷贝引用）。"""
+        return {"payload": wrap_stage_payload(payload, shared_fanout=self._fanout)}
 
     @component.output_types(payload=Any)
     async def run_async(self, payload: Any) -> dict[str, Any]:
-        """异步透传初始输入载荷。"""
-        return {"payload": payload}
+        """异步透传初始输入载荷（封装为防深拷贝引用）。"""
+        return {"payload": wrap_stage_payload(payload, shared_fanout=self._fanout)}
 
 
 @component
@@ -388,12 +424,15 @@ class CompiledOperatorComponent:
         handler: Callable[..., Any] | None,
         exec_context: dict[str, Any],
         trace_sink: dict[str, PipelineStageTrace] | None = None,
+        *,
+        fanout: bool = False,
     ) -> None:
         """初始化 Haystack 节点组件并按上游与降级边动态声明输入输出端口。"""
         self._node = node
         self._handler = handler
         self._exec_context = exec_context
         self._trace_sink = trace_sink
+        self._fanout = fanout
 
         input_slot_types: dict[str, Any] = dict.fromkeys(_build_node_input_slots(node), Any)
         component.set_input_types(self, **input_slot_types)
@@ -424,7 +463,7 @@ class CompiledOperatorComponent:
             span.set_attribute("degraded", True)
             span.set_status(Status(StatusCode.OK))
             self._record_trace(stage_trace)
-            return {"payload": fallback_output}
+            return {"payload": wrap_stage_payload(fallback_output, shared_fanout=self._fanout)}
 
         span.set_attribute("status", "error")
         exc = CustomException(
@@ -462,7 +501,7 @@ class CompiledOperatorComponent:
             span.set_attribute("degraded", True)
             span.set_status(Status(StatusCode.OK))
             self._record_trace(stage_trace)
-            return {"payload": fallback_output}
+            return {"payload": wrap_stage_payload(fallback_output, shared_fanout=self._fanout)}
 
         span.set_attribute("status", "error")
         span.set_attribute("fail_closed", is_fail_closed)
@@ -513,7 +552,7 @@ class CompiledOperatorComponent:
             span.set_attribute("status", "ok")
             span.set_status(Status(StatusCode.OK))
             self._record_trace(stage_trace)
-            return {"payload": output}
+            return {"payload": wrap_stage_payload(output, shared_fanout=self._fanout)}
 
     async def run_async(self, **kwargs: Any) -> dict[str, Any]:
         """异步执行节点逻辑，供在线并发 ``haystack.AsyncPipeline.run_async`` 调用。"""
@@ -569,7 +608,7 @@ class CompiledOperatorComponent:
             span.set_attribute("status", "ok")
             span.set_status(Status(StatusCode.OK))
             self._record_trace(stage_trace)
-            return {"payload": output}
+            return {"payload": wrap_stage_payload(output, shared_fanout=self._fanout)}
 
 
 def create_haystack_operator_component(
@@ -578,6 +617,7 @@ def create_haystack_operator_component(
     exec_context: dict[str, Any],
     *,
     trace_sink: dict[str, PipelineStageTrace] | None = None,
+    fanout: bool = False,
 ) -> CompiledOperatorComponent:
     """为指定 ``CompiledNode`` 构造可加入 Haystack 2.x 流水线的 ``@component`` 实例。
 
@@ -586,6 +626,7 @@ def create_haystack_operator_component(
         handlers: 算子标识到处理函数的映射表。
         exec_context: 请求级或任务级执行上下文。
         trace_sink: 可选阶段追踪收集字典。
+        fanout: 该节点输出是否被多个下游消费者共享扇出。
 
     Returns:
         配置好动态输入输出端口的 ``CompiledOperatorComponent`` 实例。
@@ -595,6 +636,7 @@ def create_haystack_operator_component(
         handler=handlers.get(node.op),
         exec_context=exec_context,
         trace_sink=trace_sink,
+        fanout=fanout,
     )
 
 
@@ -607,7 +649,22 @@ def _wire_haystack_pipeline(
     trace_sink: dict[str, PipelineStageTrace] | None = None,
 ) -> None:
     """将 ``CompiledPipeline`` 的全部节点、数据边与降级边装配至 Haystack 2.x 流水线图。"""
-    pipeline.add_component(PIPELINE_INPUT_NODE_ID, PipelineInputEmitter())
+    consumer_counts: dict[str, int] = {}
+    for layer in compiled.layers:
+        for node_id in layer:
+            node = compiled.nodes[node_id]
+            for src in node.upstream_ids:
+                src_comp = PIPELINE_INPUT_NODE_ID if src == "input" else src
+                consumer_counts[src_comp] = consumer_counts.get(src_comp, 0) + 1
+            if isinstance(node.on_unavailable, dict):
+                fallback_target = node.on_unavailable["use"]
+                fallback_src = PIPELINE_INPUT_NODE_ID if fallback_target == "input" else fallback_target
+                consumer_counts[fallback_src] = consumer_counts.get(fallback_src, 0) + 1
+
+    pipeline.add_component(
+        PIPELINE_INPUT_NODE_ID,
+        PipelineInputEmitter(fanout=consumer_counts.get(PIPELINE_INPUT_NODE_ID, 0) > 1),
+    )
 
     for layer in compiled.layers:
         for node_id in layer:
@@ -617,6 +674,7 @@ def _wire_haystack_pipeline(
                 handlers=handlers,
                 exec_context=exec_context,
                 trace_sink=trace_sink,
+                fanout=consumer_counts.get(node_id, 0) > 1,
             )
             pipeline.add_component(node_id, comp)
 
@@ -722,4 +780,6 @@ __all__ = [
     "haystack_document_to_chunk_record",
     "summarize_stage_output",
     "unwrap_haystack_runtime_error",
+    "unwrap_stage_payload",
+    "wrap_stage_payload",
 ]
