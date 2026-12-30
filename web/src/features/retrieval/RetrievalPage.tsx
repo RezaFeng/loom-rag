@@ -228,7 +228,8 @@ export function RetrievalPage({
   const userEditedQueryRef = useRef(false);
   const queryInputBoxRef = useRef<HTMLDivElement>(null);
 
-  const activeCompareKey = `${planA}:${planB}:${query.trim()}`;
+  const compareFilterKey = selectedTagFilters.join(',');
+  const activeCompareKey = `${planA}:${planB}:${query.trim()}:${compareFilterKey}`;
   const compareLoading = isLiveMode && compareOpen && Boolean(query.trim()) && comparePairKey !== activeCompareKey;
 
   const toggleTagFilter = useCallback(
@@ -330,36 +331,46 @@ export function RetrievalPage({
 
     if (seedDocQuery && !userEditedQueryRef.current) {
       setQuery((prev) => (prev === '' && !userEditedQueryRef.current ? seedDocQuery : prev));
-      kbApi
-        .retrieve(activeKbId, { query: seedDocQuery, profile: 'default', top_k: 8, debug_trace: true })
-        .then((res) => {
-          if (!active) return;
-          const next = mapRetrieveApiResponse(res);
-          setResult(next);
-          onLatestResultChange?.(next);
-          setSelectedRef(next.hits[0]?.refKey ?? '');
-        })
-        .catch(() => {});
     }
     return () => {
       active = false;
     };
-  }, [isLiveMode, activeKbId, seedDocQuery, onLatestResultChange]);
+  }, [isLiveMode, activeKbId, seedDocQuery]);
 
   useEffect(() => {
     if (!compareOpen || !isLiveMode) return;
     const q = query.trim();
     if (!q) return;
+    const targetKey = `${planA}:${planB}:${q}:${compareFilterKey}`;
+    if (comparePairKey === targetKey) return;
     let active = true;
-    const targetKey = `${planA}:${planB}:${q}`;
-    Promise.all([
-      kbApi.retrieve(activeKbId, { query: q, profile: planA, top_k: 5, tag_filters: selectedTagFilters, debug_trace: true }),
-      kbApi.retrieve(activeKbId, { query: q, profile: planB, top_k: 5, tag_filters: selectedTagFilters, debug_trace: true }),
-    ])
+    const reqA = kbApi.retrieve(activeKbId, {
+      query: q,
+      profile: planA,
+      top_k: 5,
+      tag_filters: selectedTagFilters,
+      debug_trace: true,
+    });
+    const pairPromise =
+      planA === planB
+        ? reqA.then((res) => [res, res] as const)
+        : Promise.all([
+            reqA,
+            kbApi.retrieve(activeKbId, {
+              query: q,
+              profile: planB,
+              top_k: 5,
+              tag_filters: selectedTagFilters,
+              debug_trace: true,
+            }),
+          ]);
+    pairPromise
       .then(([resA, resB]) => {
         if (!active) return;
-        setCompareResA(mapRetrieveApiResponse(resA));
-        setCompareResB(mapRetrieveApiResponse(resB));
+        const mappedA = mapRetrieveApiResponse(resA);
+        const mappedB = planA === planB ? mappedA : mapRetrieveApiResponse(resB);
+        setCompareResA(mappedA);
+        setCompareResB(mappedB);
         setComparePairKey(targetKey);
       })
       .catch(() => {
@@ -372,7 +383,7 @@ export function RetrievalPage({
     return () => {
       active = false;
     };
-  }, [compareOpen, isLiveMode, activeKbId, planA, planB, query, selectedTagFilters]);
+  }, [compareOpen, isLiveMode, activeKbId, planA, planB, query, selectedTagFilters, compareFilterKey, comparePairKey]);
 
   const runSearch = async () => {
     if (!query.trim()) {

@@ -7,6 +7,7 @@ import {
   type ColumnDef,
   type PaginationState,
 } from '@tanstack/react-table';
+import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   ChevronDown,
   ChevronLeft,
@@ -38,6 +39,25 @@ import type {
   UploadCapabilities,
   UploadQueueItem,
 } from '@/types/console';
+
+function observeNonZeroElementRect<T extends Element>(
+  instance: { scrollElement: T | null },
+  cb: (rect: { width: number; height: number }) => void,
+) {
+  const el = instance.scrollElement;
+  if (!el) return;
+  const emit = () => {
+    const rect = el.getBoundingClientRect();
+    if (rect.height > 0 && rect.width > 0) {
+      cb({ width: rect.width, height: rect.height });
+    }
+  };
+  emit();
+  if (typeof ResizeObserver === 'undefined') return;
+  const ro = new ResizeObserver(emit);
+  ro.observe(el);
+  return () => ro.disconnect();
+}
 
 const DEFAULT_MAX_UPLOAD_BYTES = 104_857_600;
 
@@ -263,28 +283,47 @@ export function KnowledgeBasePage({
   const kbDocs = useMemo(() => documents.filter((d) => d.kbId === kb.kbId), [documents, kb.kbId]);
 
   const dirDocCount = useMemo(() => {
+    const directCounts = new Map<string, number>();
+    for (const doc of kbDocs) {
+      if (!doc.directoryId) continue;
+      directCounts.set(doc.directoryId, (directCounts.get(doc.directoryId) ?? 0) + 1);
+    }
     const map: Record<string, number> = {};
-    for (const d of kbDirs) {
-      let count = kbDocs.filter((doc) => doc.directoryId === d.id).length;
-      if (d.children) {
-        for (const ch of d.children) {
-          const cc = kbDocs.filter((doc) => doc.directoryId === ch.id).length;
-          map[ch.id] = cc;
-          count += cc;
+    const accumulate = (node: DirectoryNode): number => {
+      let total = directCounts.get(node.id) ?? 0;
+      if (node.children) {
+        for (const child of node.children) {
+          total += accumulate(child);
         }
       }
-      map[d.id] = count;
+      map[node.id] = total;
+      return total;
+    };
+    for (const dir of kbDirs) {
+      accumulate(dir);
     }
     return map;
   }, [kbDirs, kbDocs]);
 
-  const filteredDocs = useMemo(() => {
-    return kbDocs.filter((doc) => {
-      if (selectedDirId !== 'all') {
-        const selectedNode = flatDirs.find((d) => d.id === selectedDirId);
-        const childIds = selectedNode?.children?.map((c) => c.id) ?? [];
-        if (doc.directoryId !== selectedDirId && !childIds.includes(doc.directoryId)) return false;
+  const selectedDirSet = useMemo(() => {
+    if (selectedDirId === 'all') return null;
+    const allowed = new Set<string>([selectedDirId]);
+    const selectedNode = flatDirs.find((d) => d.id === selectedDirId);
+    const collectChildren = (node?: DirectoryNode) => {
+      if (!node?.children) return;
+      for (const ch of node.children) {
+        allowed.add(ch.id);
+        collectChildren(ch);
       }
+    };
+    collectChildren(selectedNode);
+    return allowed;
+  }, [selectedDirId, flatDirs]);
+
+  const filteredDocs = useMemo(() => {
+    const trimmedQuery = docSearch.trim().toLowerCase();
+    return kbDocs.filter((doc) => {
+      if (selectedDirSet && !selectedDirSet.has(doc.directoryId)) return false;
       if (
         statusFilter === 'ready' &&
         ((doc.ingestStatus !== 'COMPLETED' && doc.ingestStatus !== 'COMPLETED_WITH_DEGRADATION') ||
@@ -295,13 +334,12 @@ export function KnowledgeBasePage({
       if (statusFilter === 'parsing' && doc.ingestStatus !== 'PROCESSING' && doc.ingestStatus !== 'QUEUED') return false;
       if (statusFilter === 'abolished' && doc.lifecycleStatus !== 'ABOLISHED') return false;
       if (formatFilter !== 'all' && doc.fileExt !== formatFilter) return false;
-      if (docSearch.trim()) {
-        const q = docSearch.trim().toLowerCase();
-        if (!doc.title.toLowerCase().includes(q) && !doc.stdCode.toLowerCase().includes(q)) return false;
+      if (trimmedQuery) {
+        if (!doc.title.toLowerCase().includes(trimmedQuery) && !doc.stdCode.toLowerCase().includes(trimmedQuery)) return false;
       }
       return true;
     });
-  }, [kbDocs, selectedDirId, flatDirs, statusFilter, formatFilter, docSearch]);
+  }, [kbDocs, selectedDirSet, statusFilter, formatFilter, docSearch]);
 
   const columns = useMemo<ColumnDef<DocumentRecord>[]>(
     () => [
@@ -526,6 +564,23 @@ export function KnowledgeBasePage({
     getCoreRowModel: getCoreRowModel(),
     getPaginationRowModel: getPaginationRowModel(),
   });
+
+  const docTableScrollRef = useRef<HTMLDivElement>(null);
+  const tableRows = table.getRowModel().rows;
+  const docRowVirtualizer = useVirtualizer({
+    count: tableRows.length,
+    getScrollElement: () => docTableScrollRef.current,
+    estimateSize: () => 62,
+    overscan: 6,
+    initialRect: { width: 960, height: 600 },
+    observeElementRect: observeNonZeroElementRect,
+  });
+  const virtualDocRows = docRowVirtualizer.getVirtualItems();
+  const docPaddingTop = virtualDocRows.length > 0 ? virtualDocRows[0].start : 0;
+  const docPaddingBottom =
+    virtualDocRows.length > 0
+      ? Math.max(0, docRowVirtualizer.getTotalSize() - virtualDocRows[virtualDocRows.length - 1].end)
+      : 0;
 
   const openCreateDir = () => {
     setEditingDir(null);
@@ -1303,10 +1358,11 @@ export function KnowledgeBasePage({
           </div>
         ) : (
           <div
+            ref={docTableScrollRef}
             tabIndex={0}
             role="region"
             aria-label="知识库文档列表"
-            className="bg-canvas border border-nw-line rounded-[12px] overflow-x-auto"
+            className="bg-canvas border border-nw-line rounded-[12px] overflow-auto max-h-[680px]"
           >
           <table className="w-full border-collapse">
             <thead>
@@ -1321,25 +1377,40 @@ export function KnowledgeBasePage({
               ))}
             </thead>
             <tbody>
-              {table.getRowModel().rows.length === 0 ? (
+              {tableRows.length === 0 ? (
                 <tr>
                   <td colSpan={columns.length} className="py-16 text-center text-[13px] text-nw-muted">
                     当前筛选条件下暂无文档，点击右上角上传文档添加内容。
                   </td>
                 </tr>
               ) : (
-                table.getRowModel().rows.map((row) => (
-                  <tr
-                    key={row.id}
-                    className="h-[62px] border-b border-border-row last:border-b-0 [@media(hover:hover)_and_(pointer:fine)]:hover:bg-surface-hover transition-colors"
-                  >
-                    {row.getVisibleCells().map((cell) => (
-                      <td key={cell.id} className="px-4 align-middle">
-                        {flexRender(cell.column.columnDef.cell, cell.getContext())}
-                      </td>
-                    ))}
-                  </tr>
-                ))
+                <>
+                  {docPaddingTop > 0 && (
+                    <tr aria-hidden="true">
+                      <td colSpan={columns.length} style={{ height: `${docPaddingTop}px`, padding: 0 }} />
+                    </tr>
+                  )}
+                  {virtualDocRows.map((vRow) => {
+                    const row = tableRows[vRow.index];
+                    return (
+                      <tr
+                        key={row.id}
+                        className="h-[62px] border-b border-border-row last:border-b-0 [@media(hover:hover)_and_(pointer:fine)]:hover:bg-surface-hover transition-colors"
+                      >
+                        {row.getVisibleCells().map((cell) => (
+                          <td key={cell.id} className="px-4 align-middle">
+                            {flexRender(cell.column.columnDef.cell, cell.getContext())}
+                          </td>
+                        ))}
+                      </tr>
+                    );
+                  })}
+                  {docPaddingBottom > 0 && (
+                    <tr aria-hidden="true">
+                      <td colSpan={columns.length} style={{ height: `${docPaddingBottom}px`, padding: 0 }} />
+                    </tr>
+                  )}
+                </>
               )}
             </tbody>
           </table>

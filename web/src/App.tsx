@@ -15,9 +15,9 @@ import { AppShell, type BreadcrumbPart } from '@/components/layout/AppShell';
 import { AppButton } from '@/components/ui/button';
 import { AppBadge } from '@/components/ui/badge';
 import { AppSelect, UnderlineTabs } from '@/components/ui/controls';
-import { HomePage } from '@/features/home/HomePage';
-import { INITIAL_DIRECTORIES, INITIAL_DOCUMENTS, INITIAL_KBS, INITIAL_RELEASE_HISTORY } from '@/data/demo-data';
-
+const HomePage = lazy(() =>
+  import('@/features/home/HomePage').then((m) => ({ default: m.HomePage })),
+);
 const KnowledgeBasePage = lazy(() =>
   import('@/features/knowledge/KnowledgeBasePage').then((m) => ({ default: m.KnowledgeBasePage })),
 );
@@ -168,12 +168,12 @@ export function App() {
   const [activeNav, setActiveNav] = useState<NavSection>(() => readNavFromPath());
   const [sidebarExpanded, setSidebarExpanded] = useState(false);
 
-  const [kbs, setKbs] = useState<KnowledgeBaseSummary[]>(() => (explicitDemo ? INITIAL_KBS : []));
-  const [activeKbId, setActiveKbId] = useState<string>(() => (explicitDemo ? INITIAL_KBS[0].kbId : 'default-kb'));
-  const [directories, setDirectories] = useState<DirectoryNode[]>(() => (explicitDemo ? INITIAL_DIRECTORIES : []));
-  const [documents, setDocuments] = useState<DocumentRecord[]>(() => (explicitDemo ? INITIAL_DOCUMENTS : []));
-  const [recentDocuments, setRecentDocuments] = useState<DocumentRecord[]>(() => (explicitDemo ? INITIAL_DOCUMENTS : []));
-  const [releaseHistory, setReleaseHistory] = useState<ReleaseHistoryRow[]>(() => (explicitDemo ? INITIAL_RELEASE_HISTORY : []));
+  const [kbs, setKbs] = useState<KnowledgeBaseSummary[]>([]);
+  const [activeKbId, setActiveKbId] = useState<string>('');
+  const [directories, setDirectories] = useState<DirectoryNode[]>([]);
+  const [documents, setDocuments] = useState<DocumentRecord[]>([]);
+  const [recentDocuments, setRecentDocuments] = useState<DocumentRecord[]>([]);
+  const [releaseHistory, setReleaseHistory] = useState<ReleaseHistoryRow[]>([]);
   const [onlineEngineText, setOnlineEngineText] = useState<string>(() => (explicitDemo ? '4/4 在线' : '检测中'));
   const [liveError, setLiveError] = useState<{ message: string; traceId?: string } | null>(null);
   const [ontologyRefreshTick, setOntologyRefreshTick] = useState(0);
@@ -293,24 +293,73 @@ export function App() {
   }, []);
 
   useEffect(() => {
+    if (!explicitDemo) return;
+    let active = true;
+    import('@/data/demo-data').then((demo) => {
+      if (!active) return;
+      setKbs(demo.INITIAL_KBS);
+      setActiveKbId(demo.INITIAL_KBS[0]?.kbId ?? 'default-kb');
+      setDirectories(demo.INITIAL_DIRECTORIES);
+      setDocuments(demo.INITIAL_DOCUMENTS);
+      setRecentDocuments(demo.INITIAL_DOCUMENTS);
+      setReleaseHistory(demo.INITIAL_RELEASE_HISTORY);
+    });
+    return () => {
+      active = false;
+    };
+  }, [explicitDemo]);
+
+  useEffect(() => {
     if (explicitDemo) {
       return;
     }
     let active = true;
-    kbApi
-      .checkHealth()
-      .then(async (res) => {
-        if (!active) return;
-        await loadLiveGlobalData();
-        if (!active) return;
+    void Promise.allSettled([
+      kbApi.checkHealth(),
+      kbApi.listKbs(),
+      kbApi.listDocuments('default-kb', { allKbs: true, page: 1, size: 30 }),
+      kbApi.getMonitorOverview(),
+    ]).then(([healthRes, kbsRes, recentRes, monRes]) => {
+      if (!active) return;
+      let firstError: unknown = null;
+      if (kbsRes.status === 'fulfilled') {
+        const mappedKbs = kbsRes.value.map(mapKbSummary);
+        setKbs(mappedKbs);
+        if (mappedKbs.length > 0) {
+          const resolvedKbId = mappedKbs.find((k) => k.docCount > 0)?.kbId ?? mappedKbs[0].kbId;
+          setActiveKbId(resolvedKbId);
+        }
+      } else {
+        firstError = kbsRes.reason;
+        setKbs([]);
+      }
+      if (recentRes.status === 'fulfilled') {
+        setRecentDocuments(recentRes.value.records.map(mapDocumentRecord));
+      } else {
+        firstError = firstError ?? recentRes.reason;
+        setRecentDocuments([]);
+      }
+      if (monRes.status === 'fulfilled') {
+        setOnlineEngineText(`${monRes.value.online_engine_count}/${monRes.value.total_engine_count} 在线`);
+      } else {
+        setOnlineEngineText('不可用');
+      }
+
+      if (healthRes.status === 'fulfilled') {
         setRuntimeStatus({
           mode: 'live',
-          backendHealthy: res.status !== 'unavailable',
+          backendHealthy: healthRes.value.status !== 'unavailable',
           lastCheckedAt: new Date().toISOString(),
         });
-      })
-      .catch((err) => {
-        if (!active) return;
+        if (firstError) {
+          setLiveError({
+            message: formatApiError(firstError, '加载知识库数据失败'),
+            traceId: extractErrorTraceId(firstError),
+          });
+        } else {
+          setLiveError(null);
+        }
+      } else {
         setRuntimeStatus({
           mode: 'live',
           backendHealthy: false,
@@ -318,14 +367,15 @@ export function App() {
         });
         setOnlineEngineText('依赖异常');
         setLiveError({
-          message: formatApiError(err, '核心服务或元数据库不可用，请检查后端依赖后重试'),
-          traceId: extractErrorTraceId(err),
+          message: formatApiError(healthRes.reason, '核心服务或元数据库不可用，请检查后端依赖后重试'),
+          traceId: extractErrorTraceId(healthRes.reason),
         });
-      });
+      }
+    });
     return () => {
       active = false;
     };
-  }, [explicitDemo, probeTick, loadLiveGlobalData]);
+  }, [explicitDemo, probeTick]);
 
   useEffect(() => {
     if (!isLiveMode || !activeKbId) return;
@@ -543,7 +593,7 @@ export function App() {
         }
       }
 
-      if (hasTerminalTransition || targets.length < pendingList.length) {
+      if (hasTerminalTransition) {
         await Promise.allSettled([loadLiveKbData(activeKbId), loadLiveGlobalData(activeKbId)]);
       }
     };
@@ -1074,27 +1124,6 @@ export function App() {
         </div>
       )}
 
-      {activeNav === 'home' && (
-        <HomePage
-          kbs={kbs}
-          documents={isLiveMode ? recentDocuments : documents}
-          onlineEngineText={onlineEngineText}
-          createOpen={createKbOpen}
-          onCreateOpenChange={setCreateKbOpen}
-          onCreateKb={(payload) => void handleCreateKb(payload)}
-          onEnterKb={(kbId, initialTab = 'docs') => {
-            setActiveKbId(kbId);
-            setKbTab(initialTab);
-            setViewingDoc(null);
-            handleSelectNav('kb');
-          }}
-          onNavigate={(section, subTab) => {
-            handleSelectNav(section);
-            if (section === 'integrations' && subTab === 'mcp') setIntegrationsTab('mcp');
-          }}
-        />
-      )}
-
       <Suspense
         fallback={
           <div className="flex-1 flex items-center justify-center text-[13px] text-nw-muted">
@@ -1102,6 +1131,27 @@ export function App() {
           </div>
         }
       >
+        {activeNav === 'home' && (
+          <HomePage
+            kbs={kbs}
+            documents={isLiveMode ? recentDocuments : documents}
+            onlineEngineText={onlineEngineText}
+            createOpen={createKbOpen}
+            onCreateOpenChange={setCreateKbOpen}
+            onCreateKb={(payload) => void handleCreateKb(payload)}
+            onEnterKb={(kbId, initialTab = 'docs') => {
+              setActiveKbId(kbId);
+              setKbTab(initialTab);
+              setViewingDoc(null);
+              handleSelectNav('kb');
+            }}
+            onNavigate={(section, subTab) => {
+              handleSelectNav(section);
+              if (section === 'integrations' && subTab === 'mcp') setIntegrationsTab('mcp');
+            }}
+          />
+        )}
+
         {activeNav === 'kb' && viewingDoc && (
           <DocumentCompareView key={viewingDoc.docUid} doc={viewingDoc} kbId={activeKbId} isLiveMode={isLiveMode} />
         )}

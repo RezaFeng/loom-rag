@@ -32,21 +32,164 @@ export interface ChunkAnchorResult {
   rangeCount: number;
 }
 
-interface CompactOffset {
-  node: Text;
-  startOffset: number;
-  endOffset: number;
+interface CachedNormalizedTextNode {
+  rawData: string;
+  compact: string;
+  /** null 表示 1:1 恒等映射（startOffset = localIdx, endOffset = localIdx + 1） */
+  startOffsets: Int32Array | null;
+  /** null 表示每个码元长度为 1（endOffset = startOffset + 1） */
+  endOffsets: Int32Array | null;
 }
 
 interface CompactCharMap {
   text: string;
-  lower: string;
-  offsets: CompactOffset[];
+  lowerCache: string | null;
+  nodes: Text[];
+  nodeEntries: CachedNormalizedTextNode[];
+  /** prefixSums[i] 为 nodes[i] 在 text 中的起始偏移，长度 nodes.length + 1，严格递增 */
+  prefixSums: Int32Array;
 }
 
 interface CharInterval {
   start: number;
   end: number;
+}
+
+const normalizedTextNodeCache = new WeakMap<Text, CachedNormalizedTextNode>();
+
+function isJsWhitespaceCode(code: number): boolean {
+  return (
+    code === 0x20 ||
+    (code >= 0x09 && code <= 0x0d) ||
+    code === 0xa0 ||
+    code === 0x1680 ||
+    (code >= 0x2000 && code <= 0x200a) ||
+    code === 0x2028 ||
+    code === 0x2029 ||
+    code === 0x202f ||
+    code === 0x205f ||
+    code === 0x3000 ||
+    code === 0xfeff
+  );
+}
+
+function isGuaranteed1To1Nfkc(code: number): boolean {
+  return (
+    code <= 0x007f ||
+    code === 0x00a0 ||
+    code === 0x00b7 ||
+    (code >= 0x2010 && code <= 0x2022 && code !== 0x2017) ||
+    (code >= 0x3000 && code <= 0x303f) ||
+    (code >= 0x4e00 && code <= 0x9fff) ||
+    (code >= 0xff01 && code <= 0xff5e)
+  );
+}
+
+function getNormalizedTextNode(node: Text): CachedNormalizedTextNode {
+  const data = node.data;
+  const cached = normalizedTextNodeCache.get(node);
+  if (cached && cached.rawData === data) {
+    return cached;
+  }
+
+  let entry: CachedNormalizedTextNode;
+  if (data.length === 0) {
+    entry = { rawData: data, compact: '', startOffsets: null, endOffsets: null };
+    normalizedTextNodeCache.set(node, entry);
+    return entry;
+  }
+
+  let allOneToOne = true;
+  let hasWhitespace = false;
+  let needsNfkc = false;
+  for (let i = 0; i < data.length; i += 1) {
+    const code = data.charCodeAt(i);
+    if (!isGuaranteed1To1Nfkc(code)) {
+      allOneToOne = false;
+      break;
+    }
+    if (!hasWhitespace && isJsWhitespaceCode(code)) {
+      hasWhitespace = true;
+    }
+    if (
+      !needsNfkc &&
+      (code === 0x00a0 || code === 0x3000 || (code >= 0xff01 && code <= 0xff5e))
+    ) {
+      needsNfkc = true;
+    }
+  }
+
+  if (allOneToOne) {
+    const norm = needsNfkc ? data.normalize('NFKC') : data;
+    if (!hasWhitespace) {
+      // 最常见热路径：整段无空白、严格 1:1 映射，直接零偏移表
+      entry = { rawData: data, compact: norm, startOffsets: null, endOffsets: null };
+    } else {
+      // 仅剥离空白，单次线性扫描构建 Int32Array 偏移表
+      const starts = new Int32Array(norm.length);
+      const parts: string[] = [];
+      let count = 0;
+      let runStart = -1;
+      for (let i = 0; i < norm.length; i += 1) {
+        if (isJsWhitespaceCode(norm.charCodeAt(i))) {
+          if (runStart >= 0) {
+            parts.push(norm.slice(runStart, i));
+            runStart = -1;
+          }
+        } else {
+          if (runStart < 0) runStart = i;
+          starts[count] = i;
+          count += 1;
+        }
+      }
+      if (runStart >= 0) {
+        parts.push(norm.slice(runStart));
+      }
+      entry = {
+        rawData: data,
+        compact: count === 0 ? '' : parts.length === 1 ? parts[0] : parts.join(''),
+        startOffsets: count === 0 ? null : starts.subarray(0, count),
+        endOffsets: null,
+      };
+    }
+  } else {
+    // 含 NFKC 长度变化（如 ㎡/²/ﬁ/℃/…）或代理对/组合符的稀有节点：按码点精确映射并缓存至 WeakMap
+    const parts: string[] = [];
+    const startList: number[] = [];
+    const endList: number[] = [];
+    for (let i = 0; i < data.length; ) {
+      const cp = data.codePointAt(i)!;
+      const len = cp > 0xffff ? 2 : 1;
+      const rawCh = data.slice(i, i + len);
+      const norm = rawCh.normalize('NFKC');
+      let normStart = -1;
+      for (let k = 0; k < norm.length; k += 1) {
+        if (isJsWhitespaceCode(norm.charCodeAt(k))) {
+          if (normStart >= 0) {
+            parts.push(norm.slice(normStart, k));
+            normStart = -1;
+          }
+        } else {
+          if (normStart < 0) normStart = k;
+          startList.push(i);
+          endList.push(i + len);
+        }
+      }
+      if (normStart >= 0) {
+        parts.push(norm.slice(normStart));
+      }
+      i += len;
+    }
+    entry = {
+      rawData: data,
+      compact: parts.join(''),
+      startOffsets: startList.length > 0 ? Int32Array.from(startList) : null,
+      endOffsets: endList.length > 0 ? Int32Array.from(endList) : null,
+    };
+  }
+
+  normalizedTextNodeCache.set(node, entry);
+  return entry;
 }
 
 export function detectViewerFormat(filename: string, mediaType?: string): ViewerFormat {
@@ -349,39 +492,70 @@ export function collectTextNodesByRoot(container: Node): Map<Node, Text[]> {
 
 function buildCompactCharMap(nodes: Text[]): CompactCharMap {
   const chunks: string[] = [];
-  const offsets: CompactOffset[] = [];
+  const activeNodes: Text[] = [];
+  const activeEntries: CachedNormalizedTextNode[] = [];
+  const prefixSums = new Int32Array(nodes.length + 1);
+  let totalLen = 0;
+  let activeCount = 0;
 
-  for (const node of nodes) {
-    const data = node.data;
-    for (let i = 0; i < data.length; ) {
-      const cp = data.codePointAt(i)!;
-      const len = cp > 0xffff ? 2 : 1;
-      const rawCh = data.slice(i, i + len);
-      const norm = rawCh.normalize('NFKC').replace(/\s+/g, '');
-      if (norm.length > 0) {
-        chunks.push(norm);
-        for (let k = 0; k < norm.length; k += 1) {
-          offsets.push({ node, startOffset: i, endOffset: i + len });
-        }
-      }
-      i += len;
-    }
+  for (let i = 0; i < nodes.length; i += 1) {
+    const node = nodes[i];
+    const entry = getNormalizedTextNode(node);
+    if (entry.compact.length === 0) continue;
+    prefixSums[activeCount] = totalLen;
+    activeNodes.push(node);
+    activeEntries.push(entry);
+    chunks.push(entry.compact);
+    totalLen += entry.compact.length;
+    activeCount += 1;
   }
+  prefixSums[activeCount] = totalLen;
 
-  const text = chunks.join('');
   return {
-    text,
-    lower: text.toLowerCase(),
-    offsets,
+    text: chunks.join(''),
+    lowerCache: null,
+    nodes: activeNodes,
+    nodeEntries: activeEntries,
+    prefixSums: prefixSums.subarray(0, activeCount + 1),
   };
 }
 
-function buildRangeFromInterval(map: CompactCharMap, startIdx: number, endIdxExclusive: number): Range | null {
-  if (startIdx < 0 || endIdxExclusive <= startIdx || endIdxExclusive > map.offsets.length) {
+function locateCharPosition(
+  map: CompactCharMap,
+  charIdx: number,
+): { node: Text; startOffset: number; endOffset: number } | null {
+  const count = map.nodes.length;
+  if (count === 0 || charIdx < 0 || charIdx >= map.prefixSums[count]) {
     return null;
   }
-  const startPos = map.offsets[startIdx];
-  const endPos = map.offsets[endIdxExclusive - 1];
+  let lo = 0;
+  let hi = count - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (map.prefixSums[mid] <= charIdx) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  const node = map.nodes[lo];
+  const entry = map.nodeEntries[lo];
+  const localIdx = charIdx - map.prefixSums[lo];
+  const startOffset = entry.startOffsets ? entry.startOffsets[localIdx] : localIdx;
+  const endOffset = entry.endOffsets
+    ? entry.endOffsets[localIdx]
+    : entry.startOffsets
+      ? startOffset + 1
+      : localIdx + 1;
+  return { node, startOffset, endOffset };
+}
+
+function buildRangeFromInterval(map: CompactCharMap, startIdx: number, endIdxExclusive: number): Range | null {
+  if (startIdx < 0 || endIdxExclusive <= startIdx || endIdxExclusive > map.text.length) {
+    return null;
+  }
+  const startPos = locateCharPosition(map, startIdx);
+  const endPos = locateCharPosition(map, endIdxExclusive - 1);
   if (!startPos || !endPos) return null;
   try {
     const ownerDoc = startPos.node.ownerDocument ?? document;
@@ -408,7 +582,10 @@ function indexOfInWindow(
   if (exact >= 0 && exact + needle.length <= limit) return exact;
 
   const lowerNeedle = needle.toLowerCase();
-  const ci = map.lower.indexOf(lowerNeedle, fromIdx);
+  if (map.lowerCache === null) {
+    map.lowerCache = map.text.toLowerCase();
+  }
+  const ci = map.lowerCache.indexOf(lowerNeedle, fromIdx);
   if (ci >= 0 && ci + lowerNeedle.length <= limit) return ci;
 
   return -1;
@@ -947,17 +1124,10 @@ export function anchorChunkInStage(
     return { matched: false, coverage: 0, rangeCount: 0 };
   }
 
-  const candidateNodeMaps: Array<Map<Node, Text[]>> = [];
-  if (format === 'pdf' && pageNumbers.length > 0) {
-    const pdfScoped = collectScopedPdfTextNodes(stage, pageNumbers);
-    if (pdfScoped.size > 0) candidateNodeMaps.push(pdfScoped);
-  }
-  candidateNodeMaps.push(collectTextNodesByRoot(stage));
-
   let bestRanges: Range[] = [];
   let bestCoverage = 0;
 
-  for (const byRoot of candidateNodeMaps) {
+  const scanNodeMap = (byRoot: Map<Node, Text[]>) => {
     for (const nodes of byRoot.values()) {
       const { ranges, coverage } = findChunkRangesInTextNodes(nodes, target);
       if (ranges.length > 0 && coverage > bestCoverage) {
@@ -966,7 +1136,18 @@ export function anchorChunkInStage(
         if (bestCoverage >= 0.98) break;
       }
     }
-    if (bestCoverage >= 0.98) break;
+  };
+
+  if (format === 'pdf' && pageNumbers.length > 0) {
+    const pdfScoped = collectScopedPdfTextNodes(stage, pageNumbers);
+    if (pdfScoped.size > 0) {
+      scanNodeMap(pdfScoped);
+    }
+  }
+
+  // 仅当 PDF 页级局部定位覆盖率不足 0.98 时才惰性遍历整个舞台 DOM 文本节点
+  if (bestCoverage < 0.98) {
+    scanNodeMap(collectTextNodesByRoot(stage));
   }
 
   if (bestRanges.length > 0) {
