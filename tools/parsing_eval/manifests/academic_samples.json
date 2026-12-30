@@ -1,0 +1,182 @@
+{
+  "schema_version": "academic_sample_index/v1",
+  "total_samples": 22,
+  "samples": [
+    {
+      "doc_id": "omnidoc_docstructbench_dianzishu_zhongwe_d048f22a",
+      "dataset": "omnidocbench",
+      "pdf_url": "https://huggingface.co/datasets/Quivr/OmniDocBench/resolve/main/ori_pdfs/docstructbench_dianzishu_zhongwenzaixian-o.O-60403612.pdf_179.pdf",
+      "sha256": "1c9a784d0b4ba7496f6068f0ad56885bab0c6cc206fd7ff0b26cae7cc4a9ef1e",
+      "headings": 0,
+      "tables": 2
+    },
+    {
+      "doc_id": "omnidoc_docstructbench_dianzishu_zhongwe_ed4e451a",
+      "dataset": "omnidocbench",
+      "pdf_url": "https://huggingface.co/datasets/Quivr/OmniDocBench/resolve/main/ori_pdfs/docstructbench_dianzishu_zhongwenzaixian-o.O-61323717.pdf_203.pdf",
+      "sha256": "66fecf3541bed2975af289dfb82c685435c95392d8f2d9b978e63a8618807902",
+      "headings": 0,
+      "tables": 1
+    },
+    {
+      "doc_id": "omnidoc_docstructbench_dianzishu_zhongwe_38ae6501",
+      "dataset": "omnidocbench",
+      "pdf_url": "https://huggingface.co/datasets/Quivr/OmniDocBench/resolve/main/ori_pdfs/docstructbench_dianzishu_zhongwenzaixian-o.O-61518266.pdf_149.pdf",
+      "sha256": "0c1391c5240f66b688842546502b08f7b80c3e606ed7db4f46fc9dcd4e04164f",
+      "headings": 1,
+      "tables": 2
+    },
+    {
+      "doc_id": "omnidoc_docstructbench_dianzishu_zhongwe_349c48cd",
+      "dataset": "omnidocbench",
+      "pdf_url": "https://huggingface.co/datasets/Quivr/OmniDocBench/resolve/main/ori_pdfs/docstructbench_dianzishu_zhongwenzaixian-o.O-61520612.pdf_140.pdf",
+      "sha256": "58554c5bcb32b4a1a30425ee4e2afb8a43fbc349f1ab8743388099f15facb51c",
+      "headings": 0,
+      "tables": 1
+    },
+    {
+      "doc_id": "omnidoc_docstructbench_dianzishu_zhongwe_712fa692",
+      "dataset": "omnidocbench",
+      "pdf_url": "https://huggingface.co/datasets/Quivr/OmniDocBench/resolve/main/ori_pdfs/docstructbench_dianzishu_zhongwenzaixian-o.O-61510863.pdf_73.pdf",
+      "sha256": "98ffcec9d3de0d3abf4ab2b861fba0b47de5f3c51a87b810c9febc739a01aa2d",
+      "headings": 3,
+      "tables": 0
+    },
+    {
+      "doc_id": "omnidoc_docstructbench_dianzishu_zhongwe_37a95cd5",
+      "dataset": "omnidocbench",
+      "pdf_url": "https://huggingface.co/datasets/Quivr/OmniDocBench/resolve/main/ori_pdfs/docstructbench_dianzishu_zhongwenzaixian-o.O-61521185.pdf_167.pdf",
+      "sha256": "a9196e8194a7eef7c8133a224709bf09c8dfe6418165ab6658d679497a5b937d",
+      "headings": 5,
+      "tables": 0
+    },
+    {
+      "doc_id": "omnidoc_docstructbench_dianzishu_zhongwe_d8128c1b",
+      "dataset": "omnidocbench",
+      "pdf_url": "https://huggingface.co/datasets/Quivr/OmniDocBench/resolve/main/ori_pdfs/docstructbench_dianzishu_zhongwenzaixian-o.O-61570552.pdf_129.pdf",
+      "sha256": "3130fa960f13fe9aa7ae3629d890fe3ebd8fb7711e569f24491c6b75df420fc2",
+      "headings": 3,
+      "tables": 0
+    },
+    {
+      "doc_id": "omnidoc_docstructbench_dianzishu_zhongwe_70df794a",
+      "dataset": "omnidocbench",
+      "pdf_url": "https://huggingface.co/datasets/Quivr/OmniDocBench/resolve/main/ori_pdfs/docstructbench_dianzishu_zhongwenzaixian-o.O-61571237.pdf_81.pdf",
+      "sha256": "3abfa4ddfc8d09b553cd7096569f3550c7adb11a0fc98711eb8daf234e8c718f",
+      "headings": 2,
+      "tables": 2
+    },
+    {
+      "doc_id": "omnidoc_docstructbench_enbook-zlib-o.O-1_97f83604",
+      "dataset": "omnidocbench",
+      "pdf_url": "https://huggingface.co/datasets/Quivr/OmniDocBench/resolve/main/ori_pdfs/docstructbench_enbook-zlib-o.O-17761417.pdf_894.pdf",
+      "sha256": "af0bd68faf0a07db42bab22bc447ccad12f7c55f19d1606ba70342b771a5c303",
+      "headings": 2,
+      "tables": 1
+    },
+    {
+      "doc_id": "omnidoc_docstructbench_llm-raw-scihub-o._8cf4e381",
+      "dataset": "omnidocbench",
+      "pdf_url": "https://huggingface.co/datasets/Quivr/OmniDocBench/resolve/main/ori_pdfs/docstructbench_llm-raw-scihub-o.O-ceat.200407001.pdf_3.pdf",
+      "sha256": "aba154722672bb90d38b84d8d013666d4792b2fdd74196c11fd034da73570ed5",
+      "headings": 1,
+      "tables": 1
+    },
+    {
+      "doc_id": "omnidoc_docstructbench_llm-raw-scihub-o._3db0028c",
+      "dataset": "omnidocbench",
+      "pdf_url": "https://huggingface.co/datasets/Quivr/OmniDocBench/resolve/main/ori_pdfs/docstructbench_llm-raw-scihub-o.O-ceat.200600266.pdf_2.pdf",
+      "sha256": "8e6aeeae263dddeed615c340d4bb20662a0e00de5141f707c21b71eb755ac9ec",
+      "headings": 5,
+      "tables": 1
+    },
+    {
+      "doc_id": "omnidoc_docstructbench_llm-raw-scihub-o._8070eed8",
+      "dataset": "omnidocbench",
+      "pdf_url": "https://huggingface.co/datasets/Quivr/OmniDocBench/resolve/main/ori_pdfs/docstructbench_llm-raw-scihub-o.O-j.1444-2906.2002.00466.x.pdf_4.pdf",
+      "sha256": "cd9c4268d36a1e1ad70f83f26a3101112c645fd0bfedc29a7d7785af58e3cc44",
+      "headings": 3,
+      "tables": 1
+    },
+    {
+      "doc_id": "hrdoc_ACL_2020.acl-main.1",
+      "dataset": "hrdoc",
+      "pdf_url": "https://aclanthology.org/2020.acl-main.1.pdf",
+      "sha256": "bd2680310de89488ca086aa8378ed095ecf5e4b56588812f62b11667de66d70e",
+      "headings": 16,
+      "tables": 0
+    },
+    {
+      "doc_id": "hrdoc_ACL_2020.acl-main.5",
+      "dataset": "hrdoc",
+      "pdf_url": "https://aclanthology.org/2020.acl-main.5.pdf",
+      "sha256": "c36ea80e30f6032a96d7006a56505c231795e913c48932c7af75dcb49eb29e42",
+      "headings": 19,
+      "tables": 0
+    },
+    {
+      "doc_id": "hrdoc_NAACL_2021.naacl-main.2",
+      "dataset": "hrdoc",
+      "pdf_url": "https://aclanthology.org/2021.naacl-main.2.pdf",
+      "sha256": "d8f8b68a81d80a6b5fc7fcecab9a1491288a61a4dbbdc76c981eb53a336cd670",
+      "headings": 42,
+      "tables": 0
+    },
+    {
+      "doc_id": "hrdoc_NAACL_2021.naacl-main.12",
+      "dataset": "hrdoc",
+      "pdf_url": "https://aclanthology.org/2021.naacl-main.12.pdf",
+      "sha256": "2184d2975c6987de5ace1531286ccff85767fc093a0b8d2912faf116bb74ad62",
+      "headings": 13,
+      "tables": 0
+    },
+    {
+      "doc_id": "readoc_github_100181",
+      "dataset": "readoc",
+      "pdf_url": "https://huggingface.co/datasets/youdotcom/readoc-github-pdfs/resolve/main/100181.pdf",
+      "sha256": "3c8bf69c7169a61bb4ec31ec749166ba5f6fbfbf901cfb9522a943079f09bf4f",
+      "headings": 24,
+      "tables": 0
+    },
+    {
+      "doc_id": "readoc_github_100190149",
+      "dataset": "readoc",
+      "pdf_url": "https://huggingface.co/datasets/youdotcom/readoc-github-pdfs/resolve/main/100190149.pdf",
+      "sha256": "eecd9eef2d5d3d76b44014cd6d0bb9df30013c90311d55eda4bd04afbe98c806",
+      "headings": 22,
+      "tables": 0
+    },
+    {
+      "doc_id": "readoc_github_100425035",
+      "dataset": "readoc",
+      "pdf_url": "https://huggingface.co/datasets/youdotcom/readoc-github-pdfs/resolve/main/100425035.pdf",
+      "sha256": "dee0998732f375eb12b1d9d2f222c798b6b6fd0bf739b4dfc72ab07c7495501f",
+      "headings": 23,
+      "tables": 0
+    },
+    {
+      "doc_id": "readoc_github_10075815",
+      "dataset": "readoc",
+      "pdf_url": "https://huggingface.co/datasets/youdotcom/readoc-github-pdfs/resolve/main/10075815.pdf",
+      "sha256": "57f7cbd0da6ad48055bb35c046a6ae112cd08f640e64b05eb6ad59a8ddd30add",
+      "headings": 10,
+      "tables": 0
+    },
+    {
+      "doc_id": "readoc_arxiv_0706.0028",
+      "dataset": "readoc",
+      "pdf_url": "https://huggingface.co/datasets/youdotcom/readoc-arxiv-pdfs/resolve/main/0706.0028.pdf",
+      "sha256": "c616f9fdd1399ae58c25c4a441e8b0f5e4f2a37d2bebb3a2e63c300208c74902",
+      "headings": 15,
+      "tables": 0
+    },
+    {
+      "doc_id": "readoc_arxiv_0707.1301",
+      "dataset": "readoc",
+      "pdf_url": "https://huggingface.co/datasets/youdotcom/readoc-arxiv-pdfs/resolve/main/0707.1301.pdf",
+      "sha256": "d4a732b90dd86bb1e36d459074990c5320f300220344fa54e232bfa979925b94",
+      "headings": 8,
+      "tables": 0
+    }
+  ]
+}

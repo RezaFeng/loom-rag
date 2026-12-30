@@ -277,7 +277,7 @@ forbidden_modules = [
 
 [tool.deptry]
 known_first_party = ["app"]
-extend_exclude = ["tests", "migrations", "docs", "scripts", "pipelines"]
+extend_exclude = ["tests", "migrations", "docs", "scripts", "pipelines", "tools"]
 
 [tool.deptry.package_module_name_map]
 beautifulsoup4 = "bs4"
