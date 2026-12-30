@@ -7,7 +7,10 @@
 import math
 import re
 from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Any
+
+import numpy as np
 
 from app.integrations.model_gateway import ModelGatewayClient
 from app.pipelines.contracts import QueryPlan, RecallHit
@@ -324,63 +327,120 @@ def _parse_remote_rerank_scores(response: dict[str, Any], candidate_count: int) 
     return index_scores
 
 
-def _ordered_bigram_proximity_ratio(query_tokens: list[str], doc_tokens: list[str], max_window: int = 4) -> float:
-    """计算查询相邻词二元组在文档词序列中的有序近邻命中比例。"""
+@dataclass(frozen=True, slots=True)
+class _PreparedQueryInteraction:
+    """预计算的查询侧交互特征，避免在候选命中循环内重复分词与大小写规范化。"""
+
+    query_lower: str
+    query_tokens: list[str]
+    unique_q: frozenset[str]
+    bigrams: tuple[tuple[str, str], ...]
+    target_std: str | None
+    compact_std: str | None
+    clause_no: str | None
+    clause_marker: str | None
+
+
+def _prepare_query_interaction(query_plan: QueryPlan) -> _PreparedQueryInteraction:
+    """提取单次查询的共享交互特征供整批候选命中复用。"""
+    query_lower = query_plan.raw_query.strip().lower()
+    query_tokens = tokenize_text(query_plan.raw_query)
+    unique_q = frozenset(query_tokens)
+    bigrams = tuple((query_tokens[i], query_tokens[i + 1]) for i in range(len(query_tokens) - 1))
+    target_std = query_plan.std_code.upper() if query_plan.std_code is not None else None
+    compact_std = target_std.replace("_", " ") if target_std is not None else None
+    clause_no = query_plan.clause_no
+    clause_marker = f"第{clause_no}条" if clause_no is not None else None
+    return _PreparedQueryInteraction(
+        query_lower=query_lower,
+        query_tokens=query_tokens,
+        unique_q=unique_q,
+        bigrams=bigrams,
+        target_std=target_std,
+        compact_std=compact_std,
+        clause_no=clause_no,
+        clause_marker=clause_marker,
+    )
+
+
+def _ordered_bigram_proximity_ratio(
+    query_tokens: list[str],
+    doc_tokens: list[str],
+    max_window: int = 4,
+    *,
+    query_token_set: frozenset[str] | None = None,
+    bigrams: tuple[tuple[str, str], ...] | None = None,
+) -> float:
+    """O(|A|+|B|) 双指针计算查询相邻词二元组在文档词序列中的有序近邻命中比例。"""
     if len(query_tokens) < 2 or not doc_tokens:
         return 0.0
 
+    q_set = query_token_set if query_token_set is not None else frozenset(query_tokens)
     positions: dict[str, list[int]] = {}
     for pos, tok in enumerate(doc_tokens):
-        positions.setdefault(tok, []).append(pos)
+        if tok in q_set:
+            positions.setdefault(tok, []).append(pos)
 
-    bigrams = [(query_tokens[i], query_tokens[i + 1]) for i in range(len(query_tokens) - 1)]
+    pairs = bigrams if bigrams is not None else tuple((query_tokens[i], query_tokens[i + 1]) for i in range(len(query_tokens) - 1))
     matched = 0
-    for first, second in bigrams:
+    for first, second in pairs:
         pos_a = positions.get(first)
         pos_b = positions.get(second)
         if not pos_a or not pos_b:
             continue
+        idx_a = 0
+        idx_b = 0
+        len_a = len(pos_a)
+        len_b = len(pos_b)
         found = False
-        for idx_a in pos_a:
-            for idx_b in pos_b:
-                if 0 < idx_b - idx_a <= max_window:
-                    found = True
-                    break
-            if found:
+        while idx_a < len_a and idx_b < len_b:
+            diff = pos_b[idx_b] - pos_a[idx_a]
+            if diff <= 0:
+                idx_b += 1
+            elif diff <= max_window:
+                found = True
                 break
+            else:
+                idx_a += 1
         if found:
             matched += 1
-    return matched / len(bigrams)
+    return matched / len(pairs)
 
 
-def _compute_local_cross_interaction_score(query_plan: QueryPlan, hit: RecallHit) -> float:
+def _compute_local_cross_interaction_score(
+    query_plan: QueryPlan,
+    hit: RecallHit,
+    *,
+    prepared: _PreparedQueryInteraction | None = None,
+) -> float:
     """计算离线确定性交叉交互精排分数（短语匹配 + 有序近邻二元组 + 文号/条款/标题对齐）。"""
+    feat = prepared if prepared is not None else _prepare_query_interaction(query_plan)
     chunk = hit.chunk
     base_score = max(hit.score, 0.0)
     interaction_bonus = 0.0
 
-    query_lower = query_plan.raw_query.strip().lower()
-    text_lower = chunk.chunk_text.lower()
-    heading_lower = chunk.heading_path.lower()
-    title_lower = chunk.doc_title.lower()
-
+    query_lower = feat.query_lower
     if len(query_lower) >= 2:
-        if query_lower in text_lower:
+        if query_lower in chunk.chunk_text.lower():
             interaction_bonus += 0.35
-        if query_lower in heading_lower:
+        if query_lower in chunk.heading_path.lower():
             interaction_bonus += 0.25
-        if query_lower in title_lower:
+        if query_lower in chunk.doc_title.lower():
             interaction_bonus += 0.20
 
-    query_tokens = tokenize_text(query_plan.raw_query)
-    if query_tokens:
+    if feat.query_tokens:
         doc_tokens = tokenize_text(f"{chunk.doc_title} {chunk.heading_path} {chunk.chunk_text}")
         doc_token_set = set(doc_tokens)
-        unique_q = set(query_tokens)
+        unique_q = feat.unique_q
         overlap_ratio = len(unique_q & doc_token_set) / len(unique_q)
         interaction_bonus += 0.25 * overlap_ratio
 
-        proximity_ratio = _ordered_bigram_proximity_ratio(query_tokens, doc_tokens)
+        proximity_ratio = _ordered_bigram_proximity_ratio(
+            feat.query_tokens,
+            doc_tokens,
+            query_token_set=unique_q,
+            bigrams=feat.bigrams,
+        )
         interaction_bonus += 0.30 * proximity_ratio
 
         heading_tokens = set(tokenize_text(chunk.heading_path))
@@ -388,25 +448,24 @@ def _compute_local_cross_interaction_score(query_plan: QueryPlan, hit: RecallHit
             heading_overlap = len(unique_q & heading_tokens) / len(unique_q)
             interaction_bonus += 0.15 * heading_overlap
 
-    if query_plan.std_code is not None:
-        target_std = query_plan.std_code.upper()
-        compact_std = target_std.replace("_", " ")
+    if feat.target_std is not None and feat.compact_std is not None:
+        doc_title_upper = chunk.doc_title.upper()
+        chunk_text_upper = chunk.chunk_text.upper()
         if (
-            (chunk.std_code is not None and chunk.std_code.upper() == target_std)
-            or target_std in chunk.doc_title.upper()
-            or compact_std in chunk.doc_title.upper()
-            or target_std in chunk.chunk_text.upper()
-            or compact_std in chunk.chunk_text.upper()
+            (chunk.std_code is not None and chunk.std_code.upper() == feat.target_std)
+            or feat.target_std in doc_title_upper
+            or feat.compact_std in doc_title_upper
+            or feat.target_std in chunk_text_upper
+            or feat.compact_std in chunk_text_upper
         ):
             interaction_bonus += 0.30
 
-    if query_plan.clause_no is not None:
-        clause = query_plan.clause_no
-        if clause in chunk.heading_path:
+    if feat.clause_no is not None and feat.clause_marker is not None:
+        if feat.clause_no in chunk.heading_path:
             interaction_bonus += 0.35
-        elif f"第{clause}条" in chunk.chunk_text:
+        elif feat.clause_marker in chunk.chunk_text:
             interaction_bonus += 0.25
-        elif clause in chunk.chunk_text:
+        elif feat.clause_no in chunk.chunk_text:
             interaction_bonus += 0.15
 
     return round(base_score + interaction_bonus, 6)
@@ -478,11 +537,12 @@ async def rerank_cross_encoder(
             updated.score = round(min_remote_score - 1e-4 * idx, 6)
             reranked.append(updated)
     else:
+        prepared = _prepare_query_interaction(query_plan) if query_plan is not None and has_query else None
         reranked = []
         for hit in candidates:
             updated = _clone_hit(hit)
-            if query_plan is not None and has_query:
-                new_score = _compute_local_cross_interaction_score(query_plan, hit)
+            if query_plan is not None and prepared is not None:
+                new_score = _compute_local_cross_interaction_score(query_plan, hit, prepared=prepared)
                 updated.score = new_score
                 updated.channel_scores["cross_encoder"] = new_score
             reranked.append(updated)
@@ -528,35 +588,59 @@ def rerank_mmr(
     min_score = min(scores)
     max_score = max(scores)
     span = max_score - min_score
-    rel_norms = [(s - min_score) / span if span > 1e-12 else 1.0 for s in scores]
+    rel_arr = np.asarray([(s - min_score) / span if span > 1e-12 else 1.0 for s in scores], dtype=np.float64)
 
     pinned_vecs = [compute_lexical_tf(hit.chunk.chunk_text) for hit in pinned]
     cand_vecs = [compute_lexical_tf(hit.chunk.chunk_text) for hit in candidates]
 
-    selected_vecs: list[dict[str, float]] = list(pinned_vecs)
-    selected_candidates: list[RecallHit] = []
-    remaining_indices = list(range(len(candidates)))
-    slots = min(top_k - len(pinned), len(candidates))
+    vocab: dict[str, int] = {}
+    for vec in cand_vecs:
+        for tok in vec:
+            if tok not in vocab:
+                vocab[tok] = len(vocab)
+    for vec in pinned_vecs:
+        for tok in vec:
+            if tok not in vocab:
+                vocab[tok] = len(vocab)
 
-    for _ in range(slots):
-        best_idx = -1
-        best_key: tuple[float, float, str] | None = None
-        for idx in remaining_indices:
-            max_sim = max((_sparse_cosine(cand_vecs[idx], sv) for sv in selected_vecs), default=0.0)
-            mmr_val = lam * rel_norms[idx] - (1.0 - lam) * max_sim
-            candidate_key = (mmr_val, candidates[idx].score, candidates[idx].chunk.chunk_uid)
-            if best_key is None or (
-                candidate_key[0] > best_key[0]
-                or (candidate_key[0] == best_key[0] and candidate_key[1] > best_key[1])
-                or (candidate_key[0] == best_key[0] and candidate_key[1] == best_key[1] and candidate_key[2] < best_key[2])
-            ):
-                best_key = candidate_key
-                best_idx = idx
-        if best_idx < 0:
+    n = len(candidates)
+    v = len(vocab)
+    max_sim = np.zeros(n, dtype=np.float64)
+    cand_mat: np.ndarray | None = None
+    if v > 0:
+        cand_mat = np.zeros((n, v), dtype=np.float64)
+        for row_idx, vec in enumerate(cand_vecs):
+            for tok, weight in vec.items():
+                cand_mat[row_idx, vocab[tok]] = weight
+        if pinned_vecs:
+            pinned_mat = np.zeros((len(pinned_vecs), v), dtype=np.float64)
+            for row_idx, vec in enumerate(pinned_vecs):
+                for tok, weight in vec.items():
+                    pinned_mat[row_idx, vocab[tok]] = weight
+            pinned_sims = np.clip(cand_mat @ pinned_mat.T, 0.0, 1.0)
+            max_sim = pinned_sims.max(axis=1)
+
+    selected_mask = np.zeros(n, dtype=bool)
+    selected_candidates: list[RecallHit] = []
+    cand_scores = scores
+    cand_uids = [hit.chunk.chunk_uid for hit in candidates]
+    slots = min(top_k - len(pinned), n)
+    one_minus_lam = 1.0 - lam
+    lam_rel = lam * rel_arr
+
+    for step in range(slots):
+        mmr_vals = lam_rel - one_minus_lam * max_sim
+        mmr_vals[selected_mask] = -np.inf
+        max_mmr = float(np.max(mmr_vals))
+        if not math.isfinite(max_mmr):
             break
-        remaining_indices.remove(best_idx)
+        tied = np.flatnonzero(mmr_vals >= max_mmr - 1e-13)
+        best_idx = int(tied[0]) if len(tied) == 1 else min((int(idx) for idx in tied), key=lambda idx: (-cand_scores[idx], cand_uids[idx]))
+        selected_mask[best_idx] = True
         selected_candidates.append(candidates[best_idx])
-        selected_vecs.append(cand_vecs[best_idx])
+        if step + 1 < slots and cand_mat is not None:
+            sims = np.clip(cand_mat @ cand_mat[best_idx], 0.0, 1.0)
+            np.maximum(max_sim, sims, out=max_sim)
 
     final_hits = [*pinned, *selected_candidates]
     for rank_idx, hit in enumerate(final_hits, start=1):

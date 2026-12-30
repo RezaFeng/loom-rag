@@ -7,6 +7,8 @@
 import math
 from typing import Any
 
+import numpy as np
+
 from app.pipelines.contracts import ChunkRecord, RecallHit
 from app.retrieval.text_tokens import compute_lexical_tf
 
@@ -282,52 +284,61 @@ def rerank_cholesky_dpp(
     remaining_slots = min(top_k - len(pinned), len(candidates))
     n = len(candidates)
     clamped_alpha = min(1.0, max(0.1, relevance_weight))
-    qualities = [max(hit.score, 1e-6) ** clamped_alpha for hit in candidates]
+    q_arr = np.asarray([max(hit.score, 1e-6) ** clamped_alpha for hit in candidates], dtype=np.float64)
     vectors = [compute_lexical_tf(hit.chunk.chunk_text) for hit in candidates]
 
-    # 贪心 Cholesky 因子维护（Chen et al., Fast Greedy MAP Inference for DPP）
-    cholesky_rows: list[list[float]] = [[] for _ in range(n)]
-    di2 = [q * q for q in qualities]
+    vocab: dict[str, int] = {}
+    for vec in vectors:
+        for tok in vec:
+            if tok not in vocab:
+                vocab[tok] = len(vocab)
+
+    v = len(vocab)
+    mat: np.ndarray | None = None
+    if v > 0:
+        mat = np.zeros((n, v), dtype=np.float64)
+        for row_idx, vec in enumerate(vectors):
+            for tok, weight in vec.items():
+                mat[row_idx, vocab[tok]] = weight
+
+    # NumPy BLAS 贪心 Cholesky 因子维护（Chen et al., Fast Greedy MAP Inference for DPP）
+    chol = np.zeros((n, remaining_slots), dtype=np.float64)
+    di2 = q_arr * q_arr
+    selected_mask = np.zeros(n, dtype=bool)
     selected_indices: list[int] = []
-    selected_set: set[int] = set()
 
-    for _ in range(remaining_slots):
-        best_idx = -1
-        best_gain = -1.0
-        for i in range(n):
-            if i in selected_set:
-                continue
-            if di2[i] > best_gain:
-                best_gain = di2[i]
-                best_idx = i
-
-        if best_idx < 0:
+    for step in range(remaining_slots):
+        max_idx = int(np.argmax(di2))
+        max_gain = float(di2[max_idx])
+        if max_gain < 0.0:
             break
-        if best_gain <= 1e-12:
+        if max_gain <= 1e-12:
             # 剩余候选与已选集合高度共线时按原相关性补齐
-            fallback_rest = [i for i in range(n) if i not in selected_set]
+            fallback_rest = [i for i in range(n) if not selected_mask[i]]
             fallback_rest.sort(key=lambda i: (-candidates[i].score, candidates[i].chunk.chunk_uid))
             needed = remaining_slots - len(selected_indices)
             selected_indices.extend(fallback_rest[:needed])
             break
 
+        tied = np.flatnonzero(di2 >= max_gain - 1e-13)
+        best_idx = int(tied[0])
+        best_gain = float(di2[best_idx])
+
         selected_indices.append(best_idx)
-        selected_set.add(best_idx)
+        selected_mask[best_idx] = True
 
-        sqrt_diag = math.sqrt(best_gain)
-        c_best = cholesky_rows[best_idx]
-        q_best = qualities[best_idx]
-        vec_best = vectors[best_idx]
-
-        for i in range(n):
-            if i in selected_set:
-                continue
-            sim = _sparse_cosine(vectors[i], vec_best)
-            kernel_val = qualities[i] * sim * q_best
-            dot_c = sum(a * b for a, b in zip(cholesky_rows[i], c_best, strict=True))
-            e_val = (kernel_val - dot_c) / sqrt_diag
-            cholesky_rows[i].append(e_val)
-            di2[i] = max(di2[i] - e_val * e_val, 0.0)
+        if step + 1 < remaining_slots:
+            sqrt_diag = math.sqrt(best_gain)
+            sims = np.clip(mat @ mat[best_idx], 0.0, 1.0) if mat is not None else np.zeros(n, dtype=np.float64)
+            kernel_col = q_arr * sims * q_arr[best_idx]
+            if step == 0:
+                e_vec = kernel_col / sqrt_diag
+            else:
+                dot_c = chol[:, :step] @ chol[best_idx, :step]
+                e_vec = (kernel_col - dot_c) / sqrt_diag
+            chol[:, step] = e_vec
+            di2 = np.maximum(di2 - e_vec * e_vec, 0.0)
+            di2[selected_mask] = -1.0
 
     final_hits = [*pinned, *(candidates[i] for i in selected_indices)]
     for idx, hit in enumerate(final_hits, start=1):

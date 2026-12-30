@@ -8,13 +8,19 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import hashlib
 import json
-from collections.abc import Collection
+import os
+import tempfile
+from collections import OrderedDict
+from collections.abc import AsyncIterator, Collection
+from pathlib import Path
 from typing import Any
 
 from loguru import logger
-from sqlalchemy import select
+from sqlalchemy import case, cast, func, or_, select
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -38,14 +44,17 @@ from app.integrations.storage import RustFSClient
 from app.models.base import shanghai_now
 from app.models.document import (
     KbActivePointer,
+    KbChunkEvidence,
     KbDocBuild,
     KbDocTree,
     KbDocument,
     KbIngestRun,
 )
 from app.models.lineage import KbDocReference
+from app.models.release import KbBinding
 from app.models.taxonomy import KbTableMeta
 from app.pipelines.contracts import ChunkRecord
+from app.retrieval.hybrid_recall import hydrate_chunk_from_mapping
 from app.schemas.pagination import page_size, query_result
 from app.services.evidence.visibility import (
     is_document_currently_visible,
@@ -55,6 +64,106 @@ from app.services.evidence.visibility import (
 )
 from app.services.ingestion.transitions import derive_document_ingest_status
 from app.services.publication.chunk_loader import load_build_chunks, load_chunks_from_docpack_key
+
+_PDF_PREVIEW_TEMP_CACHE_MAX_FILES = 16
+_PDF_PREVIEW_TEMP_CACHE_MAX_BYTES = 256 * 1024 * 1024
+_PDF_PREVIEW_TEMP_CACHE: OrderedDict[tuple[str, str, str], tuple[Path, int]] = OrderedDict()
+_PDF_PREVIEW_TEMP_CACHE_BYTES = 0
+_PDF_PREVIEW_LOCKS: dict[tuple[str, str, str], asyncio.Lock] = {}
+_RAW_STREAM_CHUNK_BYTES = 256 * 1024
+
+
+def _preview_storage_scope(storage: RustFSClient) -> str:
+    """为预览临时文件缓存构造稳定的存储作用域键。"""
+    local_root = getattr(storage, "_local_root", None)
+    endpoint = getattr(storage, "_endpoint", None) or getattr(storage, "endpoint_url", None)
+    if local_root:
+        return f"local:{local_root}"
+    if endpoint:
+        return f"s3:{endpoint}"
+    return f"obj:{id(storage)}"
+
+
+async def _get_or_download_pdf_temp_bytes(
+    storage: RustFSClient,
+    *,
+    bucket: str,
+    raw_object_key: str,
+) -> bytes | None:
+    """单飞缓存 PDF 原件至受限临时文件，同文档多页并发光栅化仅下载一次。"""
+    global _PDF_PREVIEW_TEMP_CACHE_BYTES
+    key = (_preview_storage_scope(storage), bucket, raw_object_key)
+    lock = _PDF_PREVIEW_LOCKS.setdefault(key, asyncio.Lock())
+    async with lock:
+        cached = _PDF_PREVIEW_TEMP_CACHE.get(key)
+        if cached is not None:
+            cached_path, _size = cached
+            if cached_path.exists():
+                _PDF_PREVIEW_TEMP_CACHE.move_to_end(key)
+                return await asyncio.to_thread(cached_path.read_bytes)
+            _PDF_PREVIEW_TEMP_CACHE.pop(key, None)
+            _PDF_PREVIEW_TEMP_CACHE_BYTES = max(0, _PDF_PREVIEW_TEMP_CACHE_BYTES - _size)
+
+        try:
+            raw_bytes = await storage.get_object(bucket, raw_object_key)
+        except FileNotFoundError:
+            return None
+
+        size_bytes = len(raw_bytes)
+        if size_bytes <= _PDF_PREVIEW_TEMP_CACHE_MAX_BYTES:
+
+            def _write_temp_file() -> Path:
+                fd, tmp_name = tempfile.mkstemp(prefix="rag_preview_", suffix=".pdf")
+                try:
+                    os.write(fd, raw_bytes)
+                finally:
+                    os.close(fd)
+                return Path(tmp_name)
+
+            tmp_path = await asyncio.to_thread(_write_temp_file)
+            while _PDF_PREVIEW_TEMP_CACHE and (
+                len(_PDF_PREVIEW_TEMP_CACHE) >= _PDF_PREVIEW_TEMP_CACHE_MAX_FILES
+                or _PDF_PREVIEW_TEMP_CACHE_BYTES + size_bytes > _PDF_PREVIEW_TEMP_CACHE_MAX_BYTES
+            ):
+                _evicted_key, (evicted_path, evicted_size) = _PDF_PREVIEW_TEMP_CACHE.popitem(last=False)
+                _PDF_PREVIEW_TEMP_CACHE_BYTES = max(0, _PDF_PREVIEW_TEMP_CACHE_BYTES - evicted_size)
+                _PDF_PREVIEW_LOCKS.pop(_evicted_key, None)
+                with contextlib.suppress(OSError):
+                    evicted_path.unlink(missing_ok=True)
+            _PDF_PREVIEW_TEMP_CACHE[key] = (tmp_path, size_bytes)
+            _PDF_PREVIEW_TEMP_CACHE_BYTES += size_bytes
+        return raw_bytes
+
+
+def _evidence_row_to_chunk(row: KbChunkEvidence) -> ChunkRecord | None:
+    """将 KbChunkEvidence 只读 ORM 行转换为 ChunkRecord。"""
+    return hydrate_chunk_from_mapping(
+        {
+            "tenant_id": row.tenant_id,
+            "kb_id": row.kb_id,
+            "doc_uid": row.doc_uid,
+            "doc_version": row.doc_version,
+            "build_uid": row.build_uid,
+            "chunk_uid": row.chunk_uid,
+            "chunk_index": row.chunk_index,
+            "node_id": row.node_id,
+            "parent_node_id": row.parent_node_id,
+            "doc_title": row.doc_title,
+            "heading_path": row.heading_path,
+            "chunk_text": row.chunk_text,
+            "raw_text": row.raw_text,
+            "raw_text_offset": row.raw_text_offset,
+            "page_start": row.page_start,
+            "std_code": row.std_code,
+            "doc_year": row.doc_year,
+            "tag_facets_json": list(row.tag_facets_json or []),
+            "prov_boxes_json": list(row.prov_boxes_json or []),
+            "token_count": row.token_count,
+        },
+        fallback_tenant_id=row.tenant_id,
+        fallback_kb_id=row.kb_id,
+        fallback_chunk_uid=row.chunk_uid,
+    )
 
 
 def _resolve_storage_client(
@@ -400,6 +509,133 @@ async def get_document_raw_file(
     }
 
 
+async def get_document_raw_file_range(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    doc_uid: str,
+    start_byte: int = 0,
+    end_byte: int | None = None,
+    authorized_kb_ids: frozenset[str] | None = None,
+    include_abolished: bool = False,
+    allow_historical: bool = False,
+    storage_client: RustFSClient | None = None,
+    settings: BaseConfig | None = None,
+) -> dict[str, Any]:
+    """经共享三重门控按字节区间读取文档原件（支持 HTTP Range 零全量缓冲读取）。"""
+    visible = await resolve_visible_document(
+        db,
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        doc_uid=doc_uid,
+        authorized_kb_ids=authorized_kb_ids,
+        include_abolished=include_abolished,
+        allow_historical=allow_historical,
+    )
+    try:
+        build = (
+            await db.execute(
+                select(KbDocBuild).where(
+                    KbDocBuild.tenant_id == tenant_id,
+                    KbDocBuild.kb_id == kb_id,
+                    KbDocBuild.doc_uid == doc_uid,
+                    KbDocBuild.build_uid == visible.active_build_uid,
+                ),
+            )
+        ).scalar_one_or_none()
+    except (SQLAlchemyError, OSError) as exc:
+        raise_pg_unavailable(exc, stage="get_document_raw_file_range")
+
+    raw_object_key = (build.raw_object_key if build is not None and build.raw_object_key else None) or visible.raw_object_key
+    if not raw_object_key:
+        raise CustomException(
+            status_code=404,
+            detail=f"文档原件不存在: doc_uid={doc_uid}",
+            custom_code=40404,
+        )
+
+    manifest = dict(build.manifest_json or {}) if build is not None else {}
+    doc_title = str(visible.doc.title)
+    doc_mime_type = str(visible.doc.mime_type or "application/octet-stream")
+    if db.in_transaction():
+        await db.rollback()
+
+    cfg = settings or get_config()
+    owns_storage = storage_client is None
+    storage = _resolve_storage_client(storage_client, cfg)
+    try:
+        try:
+            head_meta = await storage.head_object(storage.bucket_raw, raw_object_key)
+            total_size = int(head_meta.get("size_bytes") or head_meta.get("ContentLength") or 0)
+            resolved_start = max(0, int(start_byte))
+            if total_size > 0:
+                resolved_end = min(total_size - 1, int(end_byte)) if end_byte is not None else (total_size - 1)
+                if resolved_start > resolved_end:
+                    chunk_bytes = b""
+                else:
+                    chunk_bytes = await storage.get_object_range(
+                        storage.bucket_raw,
+                        raw_object_key,
+                        resolved_start,
+                        resolved_end - resolved_start + 1,
+                    )
+            else:
+                chunk_bytes = await storage.get_object(storage.bucket_raw, raw_object_key)
+                total_size = len(chunk_bytes)
+                resolved_end = max(0, total_size - 1)
+                if end_byte is not None or resolved_start > 0:
+                    resolved_end = min(total_size - 1, int(end_byte)) if end_byte is not None else (total_size - 1)
+                    chunk_bytes = chunk_bytes[resolved_start : resolved_end + 1] if resolved_start <= resolved_end else b""
+        except FileNotFoundError as exc:
+            raise CustomException(
+                status_code=404,
+                detail=f"文档原件对象不存在: doc_uid={doc_uid}",
+                custom_code=40404,
+            ) from exc
+    finally:
+        if owns_storage:
+            await storage.close()
+
+    return {
+        "doc_uid": visible.doc_uid,
+        "doc_version": int(visible.active_version),
+        "build_uid": visible.active_build_uid,
+        "active_build_uid": visible.active_build_uid,
+        "content": chunk_bytes,
+        "start_byte": resolved_start,
+        "end_byte": resolved_end,
+        "total_size": total_size,
+        "media_type": manifest.get("mime_type") or doc_mime_type,
+        "filename": manifest.get("title") or doc_title or f"{visible.doc_uid}.bin",
+    }
+
+
+async def stream_document_raw_file(
+    storage: RustFSClient,
+    *,
+    raw_object_key: str,
+    start_byte: int = 0,
+    end_byte: int | None = None,
+    chunk_size: int = _RAW_STREAM_CHUNK_BYTES,
+) -> AsyncIterator[bytes]:
+    """按有界分片流式迭代对象存储中的原件字节区间，避免大文件整块驻留内存。"""
+    head_meta = await storage.head_object(storage.bucket_raw, raw_object_key)
+    total_size = int(head_meta.get("size_bytes") or head_meta.get("ContentLength") or 0)
+    if total_size <= 0:
+        return
+    offset = max(0, int(start_byte))
+    last_byte = min(total_size - 1, int(end_byte)) if end_byte is not None else (total_size - 1)
+    step = max(4096, int(chunk_size))
+    while offset <= last_byte:
+        length = min(step, last_byte - offset + 1)
+        data = await storage.get_object_range(storage.bucket_raw, raw_object_key, offset, length)
+        if not data:
+            break
+        yield data
+        offset += len(data)
+
+
 async def get_document_dom(
     db: AsyncSession,
     *,
@@ -593,7 +829,7 @@ async def list_document_chunks(
     storage_client: RustFSClient | None = None,
     settings: BaseConfig | None = None,
 ) -> dict[str, Any]:
-    """经共享三重门控按需从 RustFS DocPack 分页查询文档当前生效构建的检索切块（DELETED/ABOLISHED 严格 404/40401）。"""
+    """经共享三重门控优先从 PG kb_chunk_evidences 直接 SQL 分页查询切块，仅当 PG 无行时回退 DocPack。"""
     visible = await resolve_visible_document(
         db,
         tenant_id=tenant_id,
@@ -604,6 +840,46 @@ async def list_document_chunks(
         allow_historical=allow_historical,
     )
     effective_build_uid = visible.active_build_uid
+    offset, limit = page_size(page, size)
+
+    try:
+        pg_total = int(
+            (
+                await db.execute(
+                    select(func.count(KbChunkEvidence.id)).where(
+                        KbChunkEvidence.tenant_id == tenant_id,
+                        KbChunkEvidence.kb_id == kb_id,
+                        KbChunkEvidence.doc_uid == doc_uid,
+                        KbChunkEvidence.build_uid == effective_build_uid,
+                    ),
+                )
+            ).scalar_one()
+            or 0,
+        )
+        if pg_total > 0:
+            rows = list(
+                (
+                    await db.execute(
+                        select(KbChunkEvidence)
+                        .where(
+                            KbChunkEvidence.tenant_id == tenant_id,
+                            KbChunkEvidence.kb_id == kb_id,
+                            KbChunkEvidence.doc_uid == doc_uid,
+                            KbChunkEvidence.build_uid == effective_build_uid,
+                        )
+                        .order_by(KbChunkEvidence.chunk_index.asc())
+                        .offset(offset)
+                        .limit(limit),
+                    )
+                )
+                .scalars()
+                .all(),
+            )
+            sliced = [_serialize_chunk(chunk) for row in rows if (chunk := _evidence_row_to_chunk(row)) is not None]
+            return query_result(records=sliced, now_page=page, total=pg_total)
+    except (SQLAlchemyError, OSError) as exc:
+        raise_pg_unavailable(exc, stage="list_document_chunks")
+
     cfg = settings or get_config()
     owns_storage = storage_client is None
     storage = _resolve_storage_client(storage_client, cfg)
@@ -622,7 +898,6 @@ async def list_document_chunks(
         if owns_storage:
             await storage.close()
 
-    offset, limit = page_size(page, size)
     sliced = [_serialize_chunk(chunk) for chunk in all_chunks[offset : offset + limit]]
     return query_result(records=sliced, now_page=page, total=len(all_chunks))
 
@@ -642,7 +917,7 @@ async def get_document_page_preview(
     external_renderer: ExternalPngRenderer | None = None,
     enable_cli_renderer: bool = True,
 ) -> dict[str, Any]:
-    """经共享三重门控渲染或读取文档当前生效构建指定页码的预览图（PNG 或离线 SVG）。"""
+    """经共享三重门控渲染或读取文档当前生效构建指定页码的预览图（直读缓存 + PDF 单飞临时文件光栅化，跳过无用 exists/tree_json/chunks.json）。"""
     if page_no < 1:
         raise CustomException(
             status_code=400,
@@ -661,29 +936,13 @@ async def get_document_page_preview(
     )
     doc_title = str(visible.doc.title)
     doc_mime_type = str(visible.doc.mime_type or "application/octet-stream")
+    normalized_mime = doc_mime_type.lower().strip()
     active_version = int(visible.active_version)
     active_build_uid = str(visible.active_build_uid)
     docpack_object_key = visible.docpack_object_key
     raw_object_key = visible.raw_object_key
 
-    # 先完成 PG 目录树/切块摘要只读查询并立即释放只读事务，避免在 RustFS I/O 期间保持 idle in transaction。
-    excerpt = ""
-    total_pages: int | None = None
-    try:
-        tree = (
-            await db.execute(
-                select(KbDocTree).where(
-                    KbDocTree.tenant_id == tenant_id,
-                    KbDocTree.kb_id == kb_id,
-                    KbDocTree.doc_uid == doc_uid,
-                    KbDocTree.build_uid == active_build_uid,
-                ),
-            )
-        ).scalar_one_or_none()
-        if tree is not None and isinstance(tree.tree_json, dict):
-            excerpt, total_pages = extract_page_excerpt_from_tree(tree.tree_json, page_no)
-    except (SQLAlchemyError, OSError) as exc:
-        raise_pg_unavailable(exc, stage="get_document_page_preview")
+    # 在进入 RustFS I/O 前释放前置只读事务，避免 idle in transaction
     if db.in_transaction():
         await db.rollback()
 
@@ -700,74 +959,144 @@ async def get_document_page_preview(
     cached_png: bytes | None = None
     cached_source = "rustfs_cache"
     try:
-        if await storage.exists(storage.bucket_docpack, preview_cache_key):
-            try:
-                candidate_png = await storage.get_object(storage.bucket_docpack, preview_cache_key)
-                if is_valid_png(candidate_png):
-                    cached_png = candidate_png
-            except FileNotFoundError:
-                cached_png = None
+        # 1. 直接读取缓存对象（跳过多余的 exists() HEAD 往返）
+        try:
+            candidate_png = await storage.get_object(storage.bucket_docpack, preview_cache_key)
+            if is_valid_png(candidate_png):
+                cached_png = candidate_png
+        except FileNotFoundError:
+            cached_png = None
 
-        if cached_png is None and docpack_object_key:
-            try:
-                docpack_index = await DocPackRangeReader.read_index(
+        if cached_png is not None:
+            rendered = await asyncio.to_thread(
+                render_page_preview,
+                doc_title=doc_title,
+                page_no=page_no,
+                excerpt="",
+                total_pages=None,
+                cached_png=cached_png,
+                cached_source=cached_source,
+                raw_bytes=None,
+                mime_type=doc_mime_type,
+                enable_cli_renderer=enable_cli_renderer,
+                external_renderer=external_renderer,
+            )
+        else:
+            pdf_fast_rendered = None
+            raw_bytes: bytes | None = None
+
+            # 2. PDF 页光栅化快路径：通过单飞临时文件缓存直接渲染，跳过 tree_json 与 chunks.json 读取
+            if normalized_mime == "application/pdf" and raw_object_key and external_renderer is None:
+                raw_bytes = await _get_or_download_pdf_temp_bytes(
                     storage,
-                    storage.bucket_docpack,
-                    docpack_object_key,
+                    bucket=storage.bucket_raw,
+                    raw_object_key=raw_object_key,
                 )
-                for candidate_entry in (f"pages/page_{page_no}.png", f"previews/page_{page_no}.png"):
-                    if docpack_index.get(candidate_entry) is not None:
-                        entry_bytes = await DocPackRangeReader.read_entry(
+                if raw_bytes is not None:
+                    pdf_rendered = await asyncio.to_thread(
+                        render_page_preview,
+                        doc_title=doc_title,
+                        page_no=page_no,
+                        excerpt="",
+                        total_pages=None,
+                        cached_png=None,
+                        cached_source=cached_source,
+                        raw_bytes=raw_bytes,
+                        mime_type=doc_mime_type,
+                        enable_cli_renderer=enable_cli_renderer,
+                        external_renderer=None,
+                    )
+                    if pdf_rendered.media_type == "image/png":
+                        pdf_fast_rendered = pdf_rendered
+
+            # 3. 非 PDF 或光栅化回退路径：按需读取 DocPack 缓存/摘录与 KbDocTree
+            if pdf_fast_rendered is not None:
+                rendered = pdf_fast_rendered
+            else:
+                excerpt = ""
+                total_pages: int | None = None
+                try:
+                    tree = (
+                        await db.execute(
+                            select(KbDocTree).where(
+                                KbDocTree.tenant_id == tenant_id,
+                                KbDocTree.kb_id == kb_id,
+                                KbDocTree.doc_uid == doc_uid,
+                                KbDocTree.build_uid == active_build_uid,
+                            ),
+                        )
+                    ).scalar_one_or_none()
+                    if tree is not None and isinstance(tree.tree_json, dict):
+                        excerpt, total_pages = extract_page_excerpt_from_tree(tree.tree_json, page_no)
+                except (SQLAlchemyError, OSError) as exc:
+                    raise_pg_unavailable(exc, stage="get_document_page_preview")
+                if db.in_transaction():
+                    await db.rollback()
+
+                if docpack_object_key:
+                    try:
+                        docpack_index = await DocPackRangeReader.read_index(
                             storage,
                             storage.bucket_docpack,
                             docpack_object_key,
-                            candidate_entry,
-                            index=docpack_index,
                         )
-                        if is_valid_png(entry_bytes):
-                            cached_png = entry_bytes
-                            cached_source = "docpack_cache"
-                            break
-                if cached_png is None and docpack_index.get("chunks.json") is not None:
-                    _, doc_chunks = await load_chunks_from_docpack_key(
-                        storage,
-                        docpack_object_key=docpack_object_key,
-                        tenant_id=tenant_id,
-                        kb_id=kb_id,
-                        doc_uid=doc_uid,
-                        doc_version=active_version,
-                        build_uid=active_build_uid,
-                    )
-                    page_chunks = [chunk for chunk in doc_chunks if int(chunk.page_start) == page_no]
-                    if page_chunks:
-                        chunk_excerpt = "\n".join(str(chunk.raw_text or chunk.chunk_text) for chunk in page_chunks if (chunk.raw_text or chunk.chunk_text))[
-                            :1600
-                        ]
-                        if chunk_excerpt:
-                            excerpt = chunk_excerpt
-            except (FileNotFoundError, KeyError, ValueError):
-                cached_png = None
+                        for candidate_entry in (f"pages/page_{page_no}.png", f"previews/page_{page_no}.png"):
+                            if docpack_index.get(candidate_entry) is not None:
+                                entry_bytes = await DocPackRangeReader.read_entry(
+                                    storage,
+                                    storage.bucket_docpack,
+                                    docpack_object_key,
+                                    candidate_entry,
+                                    index=docpack_index,
+                                )
+                                if is_valid_png(entry_bytes):
+                                    cached_png = entry_bytes
+                                    cached_source = "docpack_cache"
+                                    break
+                        if cached_png is None and docpack_index.get("chunks.json") is not None:
+                            _, doc_chunks = await load_chunks_from_docpack_key(
+                                storage,
+                                docpack_object_key=docpack_object_key,
+                                tenant_id=tenant_id,
+                                kb_id=kb_id,
+                                doc_uid=doc_uid,
+                                doc_version=active_version,
+                                build_uid=active_build_uid,
+                            )
+                            page_chunks = [chunk for chunk in doc_chunks if int(chunk.page_start) == page_no]
+                            if page_chunks:
+                                chunk_excerpt = "\n".join(
+                                    str(chunk.raw_text or chunk.chunk_text) for chunk in page_chunks if (chunk.raw_text or chunk.chunk_text)
+                                )[:1600]
+                                if chunk_excerpt:
+                                    excerpt = chunk_excerpt
+                    except (FileNotFoundError, KeyError, ValueError):
+                        cached_png = None
 
-        raw_bytes: bytes | None = None
-        if cached_png is None and raw_object_key and (doc_mime_type.lower().strip() in {"application/pdf", "image/png"} or external_renderer is not None):
-            try:
-                raw_bytes = await storage.get_object(storage.bucket_raw, raw_object_key)
-            except FileNotFoundError:
-                raw_bytes = None
+                if (
+                    cached_png is None
+                    and raw_bytes is None
+                    and raw_object_key
+                    and (normalized_mime in {"application/pdf", "image/png"} or external_renderer is not None)
+                ):
+                    try:
+                        raw_bytes = await storage.get_object(storage.bucket_raw, raw_object_key)
+                    except FileNotFoundError:
+                        raw_bytes = None
 
-        rendered = await asyncio.to_thread(
-            render_page_preview,
-            doc_title=doc_title,
-            page_no=page_no,
-            excerpt=excerpt,
-            total_pages=total_pages,
-            cached_png=cached_png,
-            cached_source=cached_source,
-            raw_bytes=raw_bytes,
-            mime_type=doc_mime_type,
-            enable_cli_renderer=enable_cli_renderer,
-            external_renderer=external_renderer,
-        )
+                rendered = await asyncio.to_thread(
+                    render_page_preview,
+                    doc_title=doc_title,
+                    page_no=page_no,
+                    excerpt=excerpt,
+                    total_pages=total_pages,
+                    cached_png=cached_png,
+                    cached_source=cached_source,
+                    raw_bytes=raw_bytes,
+                    mime_type=doc_mime_type,
+                    enable_cli_renderer=enable_cli_renderer,
+                    external_renderer=external_renderer,
+                )
 
         if rendered.media_type == "image/png" and rendered.renderer in {"pdftoppm", "pdfium", "pypdfium2", "external_renderer"}:
             try:
@@ -810,99 +1139,128 @@ async def list_documents(
     page: int = 1,
     size: int = 50,
 ) -> dict[str, Any]:
-    """按租户与授权知识库隔离范围分页列出真实文档，并列返回 active_version、active_build_uid、visible 与 latest_run。"""
+    """按租户与授权知识库隔离范围以 SQL 分页与标量 JSONB 长度投影列出真实文档（不加载完整 tree_json）。"""
+    safe_page = max(1, int(page))
+    safe_size = max(1, int(size))
+    offset = (safe_page - 1) * safe_size
+    ingest_status_filter = ingest_status.strip().upper() if ingest_status and ingest_status.strip() else None
+
     try:
-        stmt = select(KbDocument).where(KbDocument.tenant_id == tenant_id)
+        base_where: list[Any] = [KbDocument.tenant_id == tenant_id]
         if all_kbs:
             if "*" not in authorized_kb_ids:
-                stmt = stmt.where(KbDocument.kb_id.in_(list(authorized_kb_ids)))
+                base_where.append(KbDocument.kb_id.in_(list(authorized_kb_ids)))
         else:
-            stmt = stmt.where(KbDocument.kb_id == kb_id)
+            base_where.append(KbDocument.kb_id == kb_id)
 
         if not include_deleted:
-            stmt = stmt.where(KbDocument.lifecycle_status != DocumentLifecycleStatus.DELETED.value)
+            base_where.append(KbDocument.lifecycle_status != DocumentLifecycleStatus.DELETED.value)
         if lifecycle_status and lifecycle_status.strip():
-            stmt = stmt.where(KbDocument.lifecycle_status == lifecycle_status.strip().upper())
+            base_where.append(KbDocument.lifecycle_status == lifecycle_status.strip().upper())
+        if q and q.strip():
+            like_pattern = f"%{q.strip()}%"
+            base_where.append(
+                or_(
+                    KbDocument.title.ilike(like_pattern),
+                    KbDocument.std_series_key.ilike(like_pattern),
+                ),
+            )
 
-        all_docs = list((await db.execute(stmt.order_by(KbDocument.id.desc()))).scalars().all())
-    except (SQLAlchemyError, OSError) as exc:
-        raise_pg_unavailable(exc, stage="list_documents")
-
-    if q and q.strip():
-        keyword = q.strip().lower()
-        all_docs = [doc for doc in all_docs if keyword in doc.title.lower() or (doc.std_series_key and keyword in doc.std_series_key.lower())]
-
-    ingest_status_filter = ingest_status.strip().upper() if ingest_status and ingest_status.strip() else None
-    if ingest_status_filter and all_docs:
-        try:
-            all_doc_uids = [doc.doc_uid for doc in all_docs]
-            all_kb_ids = sorted({doc.kb_id for doc in all_docs})
-            filter_gen_by_kb: dict[str, int] = {}
-            for target_kb in all_kb_ids:
-                filter_gen_by_kb[target_kb] = await resolve_active_generation(db, tenant_id=tenant_id, kb_id=target_kb)
-            filter_ptrs = list(
+        if ingest_status_filter is None:
+            total = int((await db.execute(select(func.count(KbDocument.id)).where(*base_where))).scalar_one() or 0)
+            if total == 0:
+                return {"records": [], "now_page": page, "total": 0}
+            page_docs = list(
                 (
                     await db.execute(
-                        select(KbActivePointer).where(
-                            KbActivePointer.tenant_id == tenant_id,
-                            KbActivePointer.doc_uid.in_(all_doc_uids),
-                        ),
+                        select(KbDocument).where(*base_where).order_by(KbDocument.id.desc()).offset(offset).limit(safe_size),
                     )
                 )
                 .scalars()
                 .all(),
             )
-            filter_ptr_by_doc: dict[str, KbActivePointer] = {}
-            filter_docs_with_ptr: set[str] = set()
-            for ptr_row in filter_ptrs:
-                filter_docs_with_ptr.add(ptr_row.doc_uid)
-                if int(ptr_row.generation) == filter_gen_by_kb.get(ptr_row.kb_id, 1):
-                    filter_ptr_by_doc[ptr_row.doc_uid] = ptr_row
-            filter_latest_run_by_doc: dict[str, KbIngestRun] = {}
-            for run in (
-                (
+        else:
+            all_docs = list((await db.execute(select(KbDocument).where(*base_where).order_by(KbDocument.id.desc()))).scalars().all())
+            if all_docs:
+                all_doc_uids = [doc.doc_uid for doc in all_docs]
+                all_kb_ids = sorted({doc.kb_id for doc in all_docs})
+                binding_rows = (
                     await db.execute(
-                        select(KbIngestRun).where(KbIngestRun.tenant_id == tenant_id, KbIngestRun.doc_uid.in_(all_doc_uids)).order_by(KbIngestRun.id.desc()),
+                        select(KbBinding.kb_id, KbBinding.active_generation).where(
+                            KbBinding.tenant_id == tenant_id,
+                            KbBinding.kb_id.in_(all_kb_ids),
+                        ),
                     )
+                ).all()
+                filter_gen_by_kb = {str(kid): max(1, int(gen or 1)) for kid, gen in binding_rows}
+                filter_ptrs = list(
+                    (
+                        await db.execute(
+                            select(KbActivePointer).where(
+                                KbActivePointer.tenant_id == tenant_id,
+                                KbActivePointer.doc_uid.in_(all_doc_uids),
+                            ),
+                        )
+                    )
+                    .scalars()
+                    .all(),
                 )
-                .scalars()
-                .all()
-            ):
-                if run.doc_uid not in filter_latest_run_by_doc:
-                    filter_latest_run_by_doc[run.doc_uid] = run
-        except (SQLAlchemyError, OSError) as exc:
-            raise_pg_unavailable(exc, stage="list_documents")
+                filter_ptr_by_doc: dict[str, KbActivePointer] = {}
+                filter_docs_with_ptr: set[str] = set()
+                for ptr_row in filter_ptrs:
+                    filter_docs_with_ptr.add(ptr_row.doc_uid)
+                    if int(ptr_row.generation) == filter_gen_by_kb.get(ptr_row.kb_id, 1):
+                        filter_ptr_by_doc[ptr_row.doc_uid] = ptr_row
 
-        filtered_docs: list[KbDocument] = []
-        for doc in all_docs:
-            ptr_match = filter_ptr_by_doc.get(doc.doc_uid)
-            if doc.lifecycle_status == DocumentLifecycleStatus.DELETED.value:
-                derived_active_ver = 0
-            elif ptr_match is not None and ptr_match.active_build_uid:
-                derived_active_ver = int(ptr_match.active_doc_version or doc.active_version or 0)
-            elif doc.doc_uid not in filter_docs_with_ptr and filter_gen_by_kb.get(doc.kb_id, 1) == 1 and doc.active_build_uid:
-                derived_active_ver = int(doc.active_version or 0)
-            else:
-                derived_active_ver = 0
-            latest_run = filter_latest_run_by_doc.get(doc.doc_uid)
-            derived_status = derive_document_ingest_status(latest_run, active_version=derived_active_ver) if latest_run is not None else str(doc.ingest_status)
-            if derived_status.upper() == ingest_status_filter:
-                filtered_docs.append(doc)
-        all_docs = filtered_docs
+                latest_run_id_subq = (
+                    select(func.max(KbIngestRun.id).label("max_id"))
+                    .where(KbIngestRun.tenant_id == tenant_id, KbIngestRun.doc_uid.in_(all_doc_uids))
+                    .group_by(KbIngestRun.doc_uid)
+                )
+                filter_latest_run_by_doc = {
+                    run.doc_uid: run for run in (await db.execute(select(KbIngestRun).where(KbIngestRun.id.in_(latest_run_id_subq)))).scalars().all()
+                }
 
-    total = len(all_docs)
-    offset = (max(1, page) - 1) * max(1, size)
-    page_docs = all_docs[offset : offset + size]
+                filtered_docs: list[KbDocument] = []
+                for doc in all_docs:
+                    ptr_match = filter_ptr_by_doc.get(doc.doc_uid)
+                    if doc.lifecycle_status == DocumentLifecycleStatus.DELETED.value:
+                        derived_active_ver = 0
+                    elif ptr_match is not None and ptr_match.active_build_uid:
+                        derived_active_ver = int(ptr_match.active_doc_version or doc.active_version or 0)
+                    elif doc.doc_uid not in filter_docs_with_ptr and filter_gen_by_kb.get(doc.kb_id, 1) == 1 and doc.active_build_uid:
+                        derived_active_ver = int(doc.active_version or 0)
+                    else:
+                        derived_active_ver = 0
+                    latest_run = filter_latest_run_by_doc.get(doc.doc_uid)
+                    derived_status = (
+                        derive_document_ingest_status(latest_run, active_version=derived_active_ver) if latest_run is not None else str(doc.ingest_status)
+                    )
+                    if derived_status.upper() == ingest_status_filter:
+                        filtered_docs.append(doc)
+                all_docs = filtered_docs
+            total = len(all_docs)
+            page_docs = all_docs[offset : offset + safe_size]
+    except (SQLAlchemyError, OSError) as exc:
+        raise_pg_unavailable(exc, stage="list_documents")
+
     if not page_docs:
         return {"records": [], "now_page": page, "total": total}
 
     doc_uids = [doc.doc_uid for doc in page_docs]
     kb_ids_in_page = sorted({doc.kb_id for doc in page_docs})
-    active_gen_by_kb: dict[str, int] = {}
-    for target_kb in kb_ids_in_page:
-        active_gen_by_kb[target_kb] = await resolve_active_generation(db, tenant_id=tenant_id, kb_id=target_kb)
 
     try:
+        page_binding_rows = (
+            await db.execute(
+                select(KbBinding.kb_id, KbBinding.active_generation).where(
+                    KbBinding.tenant_id == tenant_id,
+                    KbBinding.kb_id.in_(kb_ids_in_page),
+                ),
+            )
+        ).all()
+        active_gen_by_kb: dict[str, int] = {str(kid): max(1, int(gen or 1)) for kid, gen in page_binding_rows}
+
         ptr_rows = list(
             (
                 await db.execute(
@@ -940,7 +1298,7 @@ async def list_documents(
 
         active_build_uids = sorted(set(resolved_active_build_by_doc.values()))
         builds_by_uid: dict[str, KbDocBuild] = {}
-        trees_by_build: dict[str, KbDocTree] = {}
+        tree_scalars_by_build: dict[str, tuple[int, int, int | None]] = {}
         table_counts_by_build: dict[str, int] = {}
         chunk_tags_by_build: dict[str, list[str]] = {}
         max_page_by_build: dict[str, int] = {}
@@ -961,23 +1319,67 @@ async def list_documents(
                         label = str(raw_t).split(":", 1)[-1].strip()
                         if label and label not in existing_tags and len(existing_tags) < 12:
                             existing_tags.append(label)
-            for t in (await db.execute(select(KbDocTree).where(KbDocTree.build_uid.in_(active_build_uids)))).scalars().all():
-                trees_by_build[t.build_uid] = t
-            for tbl in (await db.execute(select(KbTableMeta).where(KbTableMeta.build_uid.in_(active_build_uids)))).scalars().all():
-                table_counts_by_build[tbl.build_uid] = table_counts_by_build.get(tbl.build_uid, 0) + 1
 
-        latest_run_by_doc: dict[str, KbIngestRun] = {}
-        for run in (
-            (
-                await db.execute(
-                    select(KbIngestRun).where(KbIngestRun.tenant_id == tenant_id, KbIngestRun.doc_uid.in_(doc_uids)).order_by(KbIngestRun.id.desc()),
+            # 标量 JSONB 长度投影：仅读取 total_tokens、page_probes 长度与 warnings_json 长度，严禁拉取完整 tree_json
+            bind = db.get_bind()
+            is_pg = bind is not None and bind.dialect.name == "postgresql"
+            if is_pg:
+                tree_jsonb = cast(KbDocTree.tree_json, JSONB)
+                probes_node = tree_jsonb["page_probes"]
+                probes_len_expr: Any = case(
+                    (func.jsonb_typeof(probes_node) == "array", func.jsonb_array_length(probes_node)),
+                    else_=0,
                 )
-            )
-            .scalars()
-            .all()
-        ):
-            if run.doc_uid not in latest_run_by_doc:
-                latest_run_by_doc[run.doc_uid] = run
+                warnings_jsonb = cast(KbDocTree.warnings_json, JSONB)
+                warnings_len_expr: Any = case(
+                    (func.jsonb_typeof(warnings_jsonb) == "array", func.jsonb_array_length(warnings_jsonb)),
+                    else_=None,
+                )
+            else:
+                probes_len_expr = case(
+                    (func.json_type(KbDocTree.tree_json, "$.page_probes") == "array", func.json_array_length(KbDocTree.tree_json, "$.page_probes")),
+                    else_=0,
+                )
+                warnings_len_expr = case(
+                    (func.json_type(KbDocTree.warnings_json) == "array", func.json_array_length(KbDocTree.warnings_json)),
+                    else_=None,
+                )
+
+            tree_rows = (
+                await db.execute(
+                    select(
+                        KbDocTree.build_uid,
+                        KbDocTree.total_tokens,
+                        probes_len_expr.label("probes_len"),
+                        warnings_len_expr.label("warnings_len"),
+                    ).where(KbDocTree.build_uid.in_(active_build_uids)),
+                )
+            ).all()
+            for t_build_uid, t_total_tokens, t_probes_len, t_warnings_len in tree_rows:
+                tree_scalars_by_build[str(t_build_uid)] = (
+                    int(t_total_tokens or 0),
+                    int(t_probes_len or 0),
+                    int(t_warnings_len) if t_warnings_len is not None else None,
+                )
+
+            table_count_rows = (
+                await db.execute(
+                    select(KbTableMeta.build_uid, func.count(KbTableMeta.id))
+                    .where(KbTableMeta.build_uid.in_(active_build_uids))
+                    .group_by(KbTableMeta.build_uid),
+                )
+            ).all()
+            for tbl_build_uid, tbl_cnt in table_count_rows:
+                table_counts_by_build[str(tbl_build_uid)] = int(tbl_cnt or 0)
+
+        page_latest_run_id_subq = (
+            select(func.max(KbIngestRun.id).label("max_id"))
+            .where(KbIngestRun.tenant_id == tenant_id, KbIngestRun.doc_uid.in_(doc_uids))
+            .group_by(KbIngestRun.doc_uid)
+        )
+        latest_run_by_doc: dict[str, KbIngestRun] = {
+            run.doc_uid: run for run in (await db.execute(select(KbIngestRun).where(KbIngestRun.id.in_(page_latest_run_id_subq)))).scalars().all()
+        }
 
         amends_by_dst: dict[str, str] = {}
         for ref in (
@@ -1004,16 +1406,14 @@ async def list_documents(
         active_build_uid = resolved_active_build_by_doc.get(doc.doc_uid)
         active_version = resolved_active_version_by_doc.get(doc.doc_uid, 0)
         build = builds_by_uid.get(active_build_uid or "")
-        tree = trees_by_build.get(active_build_uid or "")
+        tree_scalars = tree_scalars_by_build.get(active_build_uid or "")
         latest_run = latest_run_by_doc.get(doc.doc_uid)
         manifest = dict(build.manifest_json or {}) if build is not None else {}
         checkpoint = dict(latest_run.checkpoint_json or {}) if latest_run is not None else {}
 
         page_count = max_page_by_build.get(active_build_uid or "", 1)
-        if tree is not None and isinstance(tree.tree_json, dict):
-            probes = tree.tree_json.get("page_probes")
-            if isinstance(probes, list) and len(probes) > page_count:
-                page_count = len(probes)
+        if tree_scalars is not None and tree_scalars[1] > page_count:
+            page_count = tree_scalars[1]
 
         manifest_tags = [str(t).split(":", 1)[-1].strip() for t in (manifest.get("caller_tags") or checkpoint.get("caller_tags") or []) if str(t).strip()]
         merged_tags = list(dict.fromkeys([*manifest_tags, *chunk_tags_by_build.get(active_build_uid or "", [])]))
@@ -1041,13 +1441,14 @@ async def list_documents(
         else:
             ingest_progress = 0
 
-        warnings_list: list[Any] = []
-        if tree is not None and isinstance(tree.warnings_json, list):
-            warnings_list = tree.warnings_json
+        if tree_scalars is not None and tree_scalars[2] is not None:
+            warnings_count = tree_scalars[2]
         elif latest_run is not None and isinstance(latest_run.warnings_json, list) and latest_run.warnings_json:
-            warnings_list = latest_run.warnings_json
+            warnings_count = len(latest_run.warnings_json)
         elif isinstance(checkpoint.get("precheck_warnings"), list):
-            warnings_list = checkpoint["precheck_warnings"]
+            warnings_count = len(checkpoint["precheck_warnings"])
+        else:
+            warnings_count = 0
 
         visible = is_document_currently_visible(
             doc,
@@ -1079,7 +1480,7 @@ async def list_documents(
                 "chunk_count": int(build.chunk_count) if build is not None else 0,
                 "table_count": int(table_counts_by_build.get(active_build_uid or "", 0)),
                 "page_count": max(1, page_count),
-                "total_tokens": int(tree.total_tokens) if tree is not None else 0,
+                "total_tokens": tree_scalars[0] if tree_scalars is not None else 0,
                 "tags": merged_tags,
                 "directory_id": directory_id,
                 "run_uid": latest_run.run_uid if latest_run is not None else None,
@@ -1088,7 +1489,7 @@ async def list_documents(
                 "ingest_progress": ingest_progress,
                 "error_code": latest_run.error_code if latest_run is not None else None,
                 "error_detail": latest_run.error_detail if latest_run is not None else None,
-                "warnings_count": len(warnings_list),
+                "warnings_count": warnings_count,
                 "retryable": _is_ingest_run_retryable(run_status, resolved_ingest_status, doc.lifecycle_status),
                 "latest_run": latest_run_summary,
                 "amendment_note": amends_by_dst.get(doc.doc_uid),
@@ -1105,7 +1506,9 @@ __all__ = [
     "get_document_dom",
     "get_document_page_preview",
     "get_document_raw_file",
+    "get_document_raw_file_range",
     "list_document_chunks",
     "list_documents",
     "read_document_docpack",
+    "stream_document_raw_file",
 ]

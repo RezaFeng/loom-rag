@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import math
@@ -14,12 +15,14 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
-from app.core.config import BaseConfig
+from app.core.config import BaseConfig, get_config
 from app.integrations.model_gateway import ModelGatewayClient
-from app.integrations.vector_store import HybridVectorStore
-from app.services.evidence.search import execute_retrieval
+from app.integrations.vector_store import DEFAULT_DENSE_VECTOR_DIM, HybridVectorStore
+from app.services.evidence.search import execute_retrieval, resolve_query_dense_vectors_batch
+
+_EVAL_CONCURRENCY_LIMIT = 16
 
 
 @dataclass(frozen=True, slots=True)
@@ -274,38 +277,42 @@ async def run_retrieval_evaluation(
     model_gateway: ModelGatewayClient | None = None,
     settings: BaseConfig | None = None,
 ) -> dict[str, Any]:
-    """在固定标注语料与问题集上逐项回放多组算子配置并输出标准质量与时延指标（PR09-AC07）。"""
+    """在固定标注语料与问题集上以去重查询嵌入与独立只读会话有界并发回放多组算子配置（PR09-AC07）。"""
     input_digest = compute_eval_input_digest(corpus=corpus, queries=queries, configs=configs)
-    config_reports: list[dict[str, Any]] = []
+    cfg_settings = settings or get_config()
+    owns_gateway = False
+    active_gateway: ModelGatewayClient | None = model_gateway
+    if active_gateway is None and cfg_settings.MODEL_GATEWAY_BASE_URL:
+        active_gateway = ModelGatewayClient.from_settings(cfg_settings)
+        owns_gateway = True
 
-    for cfg in configs:
-        latencies_ms: list[float] = []
-        recalls: list[float] = []
-        ndcgs: list[float] = []
-        citation_hits: list[bool] = []
-        exact_clause_hits: list[bool] = []
-        degraded_cases: list[str] = []
-        per_query: list[dict[str, Any]] = []
+    try:
+        # 1. 对全部唯一查询去重后一次性并发生成查询稠密向量，避免多组配置重复向量化
+        embedding_model = str(getattr(cfg_settings, "MODEL_EMBEDDING_NAME", "") or "").strip() or "embedding-default"
+        embedding_dim = max(
+            1,
+            int(getattr(cfg_settings, "MODEL_EMBEDDING_DIMENSIONS", DEFAULT_DENSE_VECTOR_DIM) or DEFAULT_DENSE_VECTOR_DIM),
+        )
+        query_instruction = str(getattr(cfg_settings, "MODEL_EMBEDDING_QUERY_INSTRUCTION", "") or "")
+        precomputed_vectors = await resolve_query_dense_vectors_batch(
+            queries=[q.query for q in queries],
+            model_gateway=active_gateway,
+            embedding_model=embedding_model,
+            query_instruction=query_instruction,
+            expected_dim=embedding_dim,
+            max_concurrency=_EVAL_CONCURRENCY_LIMIT,
+        )
 
-        for qcase in queries:
-            started = time.perf_counter()
-            resp = await execute_retrieval(
-                db,
-                tenant_id=tenant_id,
-                kb_id=kb_id,
-                query=qcase.query,
-                profile=cfg.profile,
-                top_k=cfg.top_k,
-                authorized_kb_ids=authorized_kb_ids,
-                synonyms=cfg.synonyms or None,
-                debug_trace=True,
-                vector_store=vector_store,
-                model_gateway=model_gateway,
-                settings=settings,
-            )
-            elapsed_ms = round((time.perf_counter() - started) * 1000.0, 3)
-            latencies_ms.append(elapsed_ms)
+        raw_bind = db.bind
+        session_factory: async_sessionmaker[AsyncSession] | None = (
+            async_sessionmaker(raw_bind, expire_on_commit=False, class_=AsyncSession) if isinstance(raw_bind, AsyncEngine) else None
+        )
 
+        def _evaluate_response(
+            qcase: EvalQueryCase,
+            resp: dict[str, Any],
+            elapsed_ms: float,
+        ) -> tuple[float, float, bool, bool | None, bool, dict[str, Any]]:
             evidences = list(resp.get("evidences") or [])
             meta = dict(resp.get("_meta") or {})
             citations = list(meta.get("citations") or [])
@@ -315,8 +322,6 @@ async def run_retrieval_evaluation(
             ranked_keys = [doc_uid_to_key.get(str(ev.get("doc_uid") or ""), str(ev.get("doc_uid") or "")) for ev in evidences]
             recall_20 = compute_recall_at_k(ranked_keys, qcase.relevant_doc_grades, k=20)
             ndcg_10 = compute_ndcg_at_k(ranked_keys, qcase.relevant_doc_grades, k=10)
-            recalls.append(recall_20)
-            ndcgs.append(ndcg_10)
 
             relevant_set = {k for k, g in qcase.relevant_doc_grades.items() if g > 0}
             cit_hit = any(
@@ -326,7 +331,6 @@ async def run_retrieval_evaluation(
                 and cit.get("page_start") is not None
                 for cit in citations
             )
-            citation_hits.append(cit_hit)
 
             exact_top1_hit: bool | None = None
             if qcase.exact_clause_doc_key is not None:
@@ -338,57 +342,133 @@ async def run_retrieval_evaluation(
                     exact_top1_hit = top_key == qcase.exact_clause_doc_key and marker_ok
                 else:
                     exact_top1_hit = False
-                exact_clause_hits.append(exact_top1_hit)
 
-            if degraded:
-                degraded_cases.append(qcase.query_id)
+            diag = {
+                "query_id": qcase.query_id,
+                "language": qcase.language,
+                "recall_at_20": recall_20,
+                "ndcg_at_10": ndcg_10,
+                "citation_hit": cit_hit,
+                "exact_clause_top1_hit": exact_top1_hit,
+                "latency_ms": elapsed_ms,
+                "degraded": degraded,
+                "degradation_reasons": degradation_reasons,
+                "retrieval_backend": str(meta.get("retrieval_backend") or ""),
+                "top_doc_keys": ranked_keys[:5],
+                "stage_latencies_ms": dict(meta.get("stage_latencies_ms") or {}),
+            }
+            return (recall_20, ndcg_10, cit_hit, exact_top1_hit, degraded, diag)
 
-            per_query.append(
+        config_reports: list[dict[str, Any]] = []
+        sem = asyncio.Semaphore(_EVAL_CONCURRENCY_LIMIT)
+
+        for cfg in configs:
+            if session_factory is not None and len(queries) > 1:
+                if db.in_transaction():
+                    await db.rollback()
+
+                async def _run_single_concurrent(
+                    qcase: EvalQueryCase,
+                    *,
+                    target_cfg: EvalOperatorConfig = cfg,
+                ) -> tuple[float, float, bool, bool | None, bool, dict[str, Any], float]:
+                    vec_entry = precomputed_vectors.get(qcase.query.strip())
+                    pre_vec = vec_entry[0] if vec_entry is not None else None
+                    pre_deg = vec_entry[1] if vec_entry is not None else None
+                    async with sem, session_factory() as task_session:
+                        started = time.perf_counter()
+                        try:
+                            resp = await execute_retrieval(
+                                task_session,
+                                tenant_id=tenant_id,
+                                kb_id=kb_id,
+                                query=qcase.query,
+                                profile=target_cfg.profile,
+                                top_k=target_cfg.top_k,
+                                authorized_kb_ids=authorized_kb_ids,
+                                synonyms=target_cfg.synonyms or None,
+                                debug_trace=True,
+                                vector_store=vector_store,
+                                model_gateway=active_gateway,
+                                settings=cfg_settings,
+                                precomputed_query_vector=pre_vec,
+                                precomputed_embedding_degradation=pre_deg,
+                            )
+                        finally:
+                            if task_session.in_transaction():
+                                await task_session.rollback()
+                        elapsed_ms = round((time.perf_counter() - started) * 1000.0, 3)
+                    r20, n10, ch, ex, deg, diag = _evaluate_response(qcase, resp, elapsed_ms)
+                    return (r20, n10, ch, ex, deg, diag, elapsed_ms)
+
+                outcomes = await asyncio.gather(*(_run_single_concurrent(qcase) for qcase in queries))
+            else:
+                outcomes = []
+                for qcase in queries:
+                    vec_entry = precomputed_vectors.get(qcase.query.strip())
+                    pre_vec = vec_entry[0] if vec_entry is not None else None
+                    pre_deg = vec_entry[1] if vec_entry is not None else None
+                    started = time.perf_counter()
+                    resp = await execute_retrieval(
+                        db,
+                        tenant_id=tenant_id,
+                        kb_id=kb_id,
+                        query=qcase.query,
+                        profile=cfg.profile,
+                        top_k=cfg.top_k,
+                        authorized_kb_ids=authorized_kb_ids,
+                        synonyms=cfg.synonyms or None,
+                        debug_trace=True,
+                        vector_store=vector_store,
+                        model_gateway=active_gateway,
+                        settings=cfg_settings,
+                        precomputed_query_vector=pre_vec,
+                        precomputed_embedding_degradation=pre_deg,
+                    )
+                    elapsed_ms = round((time.perf_counter() - started) * 1000.0, 3)
+                    r20, n10, ch, ex, deg, diag = _evaluate_response(qcase, resp, elapsed_ms)
+                    outcomes.append((r20, n10, ch, ex, deg, diag, elapsed_ms))
+
+            latencies_ms = [item[6] for item in outcomes]
+            recalls = [item[0] for item in outcomes]
+            ndcgs = [item[1] for item in outcomes]
+            citation_hits = [item[2] for item in outcomes]
+            exact_clause_hits = [item[3] for item in outcomes if item[3] is not None]
+            degraded_cases = [qcase.query_id for qcase, item in zip(queries, outcomes, strict=True) if item[4]]
+            per_query = [item[5] for item in outcomes]
+
+            total_q = max(1, len(queries))
+            mean_recall = round(sum(recalls) / total_q, 6)
+            mean_ndcg = round(sum(ndcgs) / total_q, 6)
+            cit_rate = round(sum(1 for hit in citation_hits if hit) / total_q, 6)
+            exact_rate = round(sum(1 for hit in exact_clause_hits if hit) / len(exact_clause_hits), 6) if exact_clause_hits else 1.0
+            config_reports.append(
                 {
-                    "query_id": qcase.query_id,
-                    "language": qcase.language,
-                    "recall_at_20": recall_20,
-                    "ndcg_at_10": ndcg_10,
-                    "citation_hit": cit_hit,
-                    "exact_clause_top1_hit": exact_top1_hit,
-                    "latency_ms": elapsed_ms,
-                    "degraded": degraded,
-                    "degradation_reasons": degradation_reasons,
-                    "retrieval_backend": str(meta.get("retrieval_backend") or ""),
-                    "top_doc_keys": ranked_keys[:5],
-                    "stage_latencies_ms": dict(meta.get("stage_latencies_ms") or {}),
+                    "config_id": cfg.config_id,
+                    "profile": cfg.profile,
+                    "description": cfg.description,
+                    "query_count": len(queries),
+                    "recall_at_20": mean_recall,
+                    "ndcg_at_10": mean_ndcg,
+                    "citation_hit_rate": cit_rate,
+                    "exact_clause_top1_hit_rate": exact_rate,
+                    "mean_latency_ms": round(sum(latencies_ms) / total_q, 3),
+                    "p95_latency_ms": compute_percentile(latencies_ms, 95.0),
+                    "p99_latency_ms": compute_percentile(latencies_ms, 99.0),
+                    "degraded_cases": degraded_cases,
+                    "per_query_diagnostics": per_query,
                 },
             )
 
-        total_q = max(1, len(queries))
-        mean_recall = round(sum(recalls) / total_q, 6)
-        mean_ndcg = round(sum(ndcgs) / total_q, 6)
-        cit_rate = round(sum(1 for hit in citation_hits if hit) / total_q, 6)
-        exact_rate = round(sum(1 for hit in exact_clause_hits if hit) / len(exact_clause_hits), 6) if exact_clause_hits else 1.0
-        config_reports.append(
-            {
-                "config_id": cfg.config_id,
-                "profile": cfg.profile,
-                "description": cfg.description,
-                "query_count": len(queries),
-                "recall_at_20": mean_recall,
-                "ndcg_at_10": mean_ndcg,
-                "citation_hit_rate": cit_rate,
-                "exact_clause_top1_hit_rate": exact_rate,
-                "mean_latency_ms": round(sum(latencies_ms) / total_q, 3),
-                "p95_latency_ms": compute_percentile(latencies_ms, 95.0),
-                "p99_latency_ms": compute_percentile(latencies_ms, 99.0),
-                "degraded_cases": degraded_cases,
-                "per_query_diagnostics": per_query,
-            },
-        )
-
-    return {
-        "input_digest": input_digest,
-        "corpus_size": len(corpus),
-        "query_count": len(queries),
-        "configs": config_reports,
-    }
+        return {
+            "input_digest": input_digest,
+            "corpus_size": len(corpus),
+            "query_count": len(queries),
+            "configs": config_reports,
+        }
+    finally:
+        if owns_gateway and active_gateway is not None:
+            await active_gateway.close()
 
 
 __all__ = [

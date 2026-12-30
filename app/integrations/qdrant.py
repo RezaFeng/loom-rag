@@ -25,7 +25,32 @@ from app.utils.tag_filter_ops import group_boolean_tag_filters
 
 DENSE_VECTOR_NAME = "dense"
 SPARSE_VECTOR_NAME = "sparse"
-_UPSERT_BATCH_SIZE = 128
+_UPSERT_BATCH_SIZE = 512
+
+# 进程内已验证集合目标缓存：(pid, url, collection, dimensions) -> 已核验，跳过重复 get_collection RPC。
+_verified_targets: set[tuple[int, str, str, int]] = set()
+
+
+def _is_collection_not_found(exc: BaseException) -> bool:
+    """判断异常是否表示 Qdrant 目标集合不存在（HTTP 404 / gRPC NOT_FOUND / 本地 ValueError）。"""
+    if isinstance(exc, UnexpectedResponse):
+        return exc.status_code == 404
+    if isinstance(exc, ValueError) and "not found" in str(exc).lower():
+        return True
+    code_fn = getattr(exc, "code", None)
+    if callable(code_fn):
+        code = code_fn()
+        if getattr(code, "name", None) == "NOT_FOUND" or code == "NOT_FOUND":
+            return True
+    return False
+
+
+def _invalidate_verified_target(url: str, collection: str) -> None:
+    """按进程、端点和集合名清除进程内 ensure_target 核验缓存。"""
+    pid = os.getpid()
+    stale = [key for key in _verified_targets if key[0] == pid and key[1] == url and key[2] == collection]
+    for key in stale:
+        _verified_targets.discard(key)
 
 
 @dataclass(slots=True)
@@ -173,7 +198,14 @@ class QdrantHybridVectorStore:
             await client.close()
 
     async def ensure_target(self, target: VectorCollectionTarget) -> None:
-        """幂等创建单集合稠密多租户 HNSW + 原生 IDF 稀疏配置并核验过滤索引。"""
+        """幂等创建每库集合 HNSW（常驻内存）+ 原生 IDF 稀疏配置并核验过滤索引（带进程内缓存）。"""
+        url = self._settings.QDRANT_URL.strip()
+        if not url:
+            raise RuntimeError("未配置 QDRANT_URL")
+        cache_key = (os.getpid(), url, target.collection, int(target.dimensions))
+        if cache_key in _verified_targets:
+            return
+
         client = self._get_client()
         if not await client.collection_exists(target.collection):
             try:
@@ -193,11 +225,11 @@ class QdrantHybridVectorStore:
                         ),
                     },
                     hnsw_config=models.HnswConfigDiff(
-                        m=0,
+                        m=16,
                         payload_m=16,
                         ef_construct=128,
                         full_scan_threshold=256,
-                        on_disk=True,
+                        on_disk=False,
                     ),
                 )
             except UnexpectedResponse as exc:
@@ -241,8 +273,12 @@ class QdrantHybridVectorStore:
             elif info.payload_schema[field_name].data_type != expected_type:
                 raise RuntimeError(f"Qdrant 过滤字段类型不匹配: {field_name}")
 
+        _verified_targets.add(cache_key)
+
     async def recreate_target(self, target: VectorCollectionTarget) -> None:
-        """删除目标集合后按契约重建。"""
+        """删除目标集合后使进程内缓存失效并按契约重建。"""
+        url = self._settings.QDRANT_URL.strip()
+        _invalidate_verified_target(url, target.collection)
         client = self._get_client()
         if await client.collection_exists(target.collection):
             await client.delete_collection(collection_name=target.collection)
@@ -253,12 +289,14 @@ class QdrantHybridVectorStore:
         target: VectorCollectionTarget,
         points: Sequence[HybridVectorPoint],
     ) -> None:
-        """批量写入稠密 + 稀疏向量点（严格零正文 Payload，wait=True 确保落盘）。"""
+        """按 512 点批次写入稠密 + 稀疏向量点（中间批 wait=False，末批 wait=True 确保落盘）。"""
         if not points:
             return
         client = self._get_client()
-        for offset in range(0, len(points), _UPSERT_BATCH_SIZE):
+        total_points = len(points)
+        for offset in range(0, total_points, _UPSERT_BATCH_SIZE):
             batch = points[offset : offset + _UPSERT_BATCH_SIZE]
+            is_last_batch = (offset + _UPSERT_BATCH_SIZE) >= total_points
             structs: list[models.PointStruct] = []
             for point in batch:
                 if len(point.dense_vector) != target.dimensions or not all(math.isfinite(val) for val in point.dense_vector) or not any(point.dense_vector):
@@ -276,10 +314,13 @@ class QdrantHybridVectorStore:
             receipt = await client.upsert(
                 collection_name=target.collection,
                 points=structs,
-                wait=True,
+                wait=is_last_batch,
             )
-            if receipt.status != models.UpdateStatus.COMPLETED:
-                raise RuntimeError(f"Qdrant 持久化写入未完成: status={receipt.status}")
+            if is_last_batch:
+                if receipt.status != models.UpdateStatus.COMPLETED:
+                    raise RuntimeError(f"Qdrant 持久化写入未完成: status={receipt.status}")
+            elif receipt.status not in (models.UpdateStatus.ACKNOWLEDGED, models.UpdateStatus.COMPLETED):
+                raise RuntimeError(f"Qdrant 中间批写入未确认: status={receipt.status}")
 
     async def verify_build(
         self,
@@ -291,69 +332,90 @@ class QdrantHybridVectorStore:
         expected_chunks: Mapping[str, int],
         non_empty_sparse_ids: Collection[str],
     ) -> bool:
-        """按确定性点 ID 回读核验数量、归属作用域、稠密维度、稀疏非空及精确查询可见性。"""
+        """全量精确计数 + 批量回读标量作用域 + 单点抽检稠密维度 + 稀疏非空校验 + 全量精确可见性核验。"""
         if not expected_chunks:
             return False
         client = self._get_client()
-        if not await client.collection_exists(target.collection):
-            return False
-        count_resp = await client.count(
-            collection_name=target.collection,
-            count_filter=_scope_filter(target, build_uid=build_uid),
-            exact=True,
-        )
-        if int(count_resp.count) != len(expected_chunks):
-            return False
-
-        non_empty_set = set(non_empty_sparse_ids)
-        point_ids = list(expected_chunks.keys())
-        for offset in range(0, len(point_ids), _UPSERT_BATCH_SIZE):
-            batch_ids = point_ids[offset : offset + _UPSERT_BATCH_SIZE]
-            rows = await client.retrieve(
+        try:
+            count_resp = await client.count(
                 collection_name=target.collection,
-                ids=batch_ids,
+                count_filter=_scope_filter(target, build_uid=build_uid),
+                exact=True,
+            )
+            if int(count_resp.count) != len(expected_chunks):
+                return False
+
+            point_ids = list(expected_chunks.keys())
+            for offset in range(0, len(point_ids), _UPSERT_BATCH_SIZE):
+                batch_ids = point_ids[offset : offset + _UPSERT_BATCH_SIZE]
+                rows = await client.retrieve(
+                    collection_name=target.collection,
+                    ids=batch_ids,
+                    with_vectors=False,
+                    with_payload=True,
+                    consistency=models.ReadConsistencyType.ALL,
+                )
+                if len(rows) != len(batch_ids):
+                    return False
+                for row in rows:
+                    point_key = str(row.id)
+                    if point_key not in expected_chunks:
+                        return False
+                    data = row.payload or {}
+                    expected_scope = (
+                        target.tenant_id,
+                        target.kb_id,
+                        target.generation,
+                        doc_uid,
+                        int(doc_version),
+                        build_uid,
+                        int(expected_chunks[point_key]),
+                    )
+                    actual_scope = tuple(data.get(key) for key in ("tenant_id", "kb_id", "generation", "doc_uid", "doc_version", "build_uid", "chunk_index"))
+                    if actual_scope != expected_scope:
+                        return False
+
+            non_empty_list = [pid for pid in point_ids if pid in set(non_empty_sparse_ids)]
+            sample_id = non_empty_list[0] if non_empty_list else point_ids[0]
+            sample_rows = await client.retrieve(
+                collection_name=target.collection,
+                ids=[sample_id],
                 with_vectors=True,
-                with_payload=True,
+                with_payload=False,
                 consistency=models.ReadConsistencyType.ALL,
             )
-            if len(rows) != len(batch_ids):
+            if len(sample_rows) != 1 or not isinstance(sample_rows[0].vector, Mapping):
                 return False
-            probe_dense: list[float] | None = None
-            for row in rows:
-                point_key = str(row.id)
-                if point_key not in expected_chunks:
-                    return False
-                data = row.payload or {}
-                expected_scope = (
-                    target.tenant_id,
-                    target.kb_id,
-                    target.generation,
-                    doc_uid,
-                    int(doc_version),
-                    build_uid,
-                    int(expected_chunks[point_key]),
-                )
-                actual_scope = tuple(data.get(key) for key in ("tenant_id", "kb_id", "generation", "doc_uid", "doc_version", "build_uid", "chunk_index"))
-                if actual_scope != expected_scope:
-                    return False
-                if not isinstance(row.vector, Mapping):
-                    return False
-                dense_vec = row.vector.get(DENSE_VECTOR_NAME)
-                if not isinstance(dense_vec, list) or len(dense_vec) != target.dimensions:
-                    return False
-                if not all(isinstance(item, (int, float)) for item in dense_vec):
-                    return False
-                if probe_dense is None:
-                    probe_dense = [float(x) for x in dense_vec if isinstance(x, (int, float))]
-                if point_key in non_empty_set and not _sparse_is_non_empty(row.vector.get(SPARSE_VECTOR_NAME)):
-                    return False
+            sample_vector = sample_rows[0].vector
+            dense_vec = sample_vector.get(DENSE_VECTOR_NAME)
+            if not isinstance(dense_vec, list) or len(dense_vec) != target.dimensions:
+                return False
+            if not all(isinstance(item, (int, float)) for item in dense_vec):
+                return False
+            probe_dense = [float(x) for x in dense_vec if isinstance(x, (int, float))]
+            if sample_id in non_empty_list and not _sparse_is_non_empty(sample_vector.get(SPARSE_VECTOR_NAME)):
+                return False
 
-            if probe_dense is None:
-                return False
+            remaining_sparse_ids = [pid for pid in non_empty_list if pid != sample_id]
+            for offset in range(0, len(remaining_sparse_ids), _UPSERT_BATCH_SIZE):
+                sparse_batch = remaining_sparse_ids[offset : offset + _UPSERT_BATCH_SIZE]
+                sparse_rows = await client.retrieve(
+                    collection_name=target.collection,
+                    ids=sparse_batch,
+                    with_vectors=[SPARSE_VECTOR_NAME],
+                    with_payload=False,
+                    consistency=models.ReadConsistencyType.ALL,
+                )
+                if len(sparse_rows) != len(sparse_batch):
+                    return False
+                for row in sparse_rows:
+                    if not isinstance(row.vector, Mapping) or not _sparse_is_non_empty(row.vector.get(SPARSE_VECTOR_NAME)):
+                        return False
+
             condition = models.Filter(
                 must=[
                     _scope_filter(target, build_uid=build_uid, doc_uid=doc_uid, doc_version=int(doc_version)),
-                    models.HasIdCondition(has_id=list(batch_ids)),
+                    models.HasIdCondition(has_id=list(point_ids)),
                 ],
             )
             visible = await client.query_points(
@@ -361,15 +423,17 @@ class QdrantHybridVectorStore:
                 query=probe_dense,
                 using=DENSE_VECTOR_NAME,
                 query_filter=condition,
-                limit=len(batch_ids),
+                limit=len(point_ids),
                 consistency=models.ReadConsistencyType.ALL,
                 search_params=models.SearchParams(exact=True),
                 with_payload=False,
                 with_vectors=False,
             )
-            if {str(pt.id) for pt in visible.points} != set(batch_ids):
+            return {str(pt.id) for pt in visible.points} == set(point_ids)
+        except Exception as exc:
+            if _is_collection_not_found(exc):
                 return False
-        return True
+            raise
 
     async def search_hybrid(
         self,
@@ -437,14 +501,16 @@ class QdrantHybridVectorStore:
             return HybridSearchBatchResult()
 
         client = self._get_client()
-        if not await client.collection_exists(target.collection):
-            return HybridSearchBatchResult()
-
-        replies = await client.query_batch_points(
-            collection_name=target.collection,
-            requests=requests,
-            consistency=models.ReadConsistencyType.ALL,
-        )
+        try:
+            replies = await client.query_batch_points(
+                collection_name=target.collection,
+                requests=requests,
+                consistency=models.ReadConsistencyType.ALL,
+            )
+        except Exception as exc:
+            if _is_collection_not_found(exc):
+                return HybridSearchBatchResult()
+            raise
         dense_hits: list[tuple[str, float]] = []
         sparse_hits: list[tuple[str, float]] = []
         for channel, reply in zip(channels, replies, strict=True):

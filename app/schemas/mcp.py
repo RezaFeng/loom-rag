@@ -4,6 +4,7 @@
 # @File    : mcp.py
 """无状态 MCP（Streamable HTTP）JSON-RPC 2.0 协议与五项正交防爆工具契约。"""
 
+import copy
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -205,381 +206,389 @@ class McpVerifyProcessArgs(BaseModel):
     facts: dict[str, Any] = Field(default_factory=dict, description="业务事实槽位字典")
 
 
+_FROZEN_MCP_TOOL_DESCRIPTORS: tuple[dict[str, Any], ...] = (
+    {
+        "name": "kb_search",
+        "description": (
+            "Hybrid knowledge-base search with facet distribution, [ref:cN] citations, "
+            "and automatic pinned AMENDS notices. Hard-capped at <= 3500 tokens and <= 10 hits."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 2000,
+                    "description": "Search query text.",
+                },
+                "kb_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "maxItems": 16,
+                    "description": "Optional list of authorized knowledge base IDs to search.",
+                },
+                "filters": {
+                    "type": "object",
+                    "description": (
+                        "Optional filter object supporting tags/tag_filters (同维度多值 OR、跨维度 AND 布尔分面过滤，"
+                        "如 ['doc_type:安全规范', 'doc_type:技术标准', 'org_domain:工程部']；传入不存在标签严格返回 0 命中), "
+                        "doc_year, and std_code."
+                    ),
+                    "properties": {
+                        "tags": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": (
+                                "同维度多值 OR、跨维度 AND 布尔分面过滤"
+                                "（如 ['doc_type:安全规范', 'doc_type:技术标准', 'org_domain:工程部']）；"
+                                "传入不存在标签严格返回 0 命中"
+                            ),
+                        },
+                        "tag_filters": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": (
+                                "同维度多值 OR、跨维度 AND 布尔分面过滤"
+                                "（如 ['doc_type:安全规范', 'doc_type:技术标准', 'org_domain:工程部']）；"
+                                "传入不存在标签严格返回 0 命中"
+                            ),
+                        },
+                        "doc_year": {"type": "integer"},
+                        "year": {"type": "integer"},
+                        "std_code": {"type": "string"},
+                    },
+                },
+                "tag_filters": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "maxItems": 32,
+                    "description": (
+                        "同维度多值 OR、跨维度 AND 布尔分面过滤"
+                        "（如 ['doc_type:安全规范', 'doc_type:技术标准', 'org_domain:工程部']）；"
+                        "传入不存在标签严格返回 0 命中"
+                    ),
+                },
+                "top_k": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": KB_SEARCH_MAX_TOP_K,
+                    "default": KB_SEARCH_DEFAULT_TOP_K,
+                    "description": "Maximum number of hits to return (hard-capped at 10).",
+                },
+                "max_tokens": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": KB_SEARCH_MAX_TOKENS_CAP,
+                    "default": KB_SEARCH_MAX_TOKENS_CAP,
+                    "description": "Maximum token budget for returned context (hard-capped at 3500).",
+                },
+                "include_abolished": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Include abolished historical documents (requires historical authorization).",
+                },
+                "profile": {
+                    "type": "string",
+                    "default": "default",
+                    "description": "Retrieval pipeline profile name.",
+                },
+            },
+            "required": ["query"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "kb_inspect_doc",
+        "description": (
+            "Inspect an active document's metadata, hierarchical outline, and structured table summaries. "
+            "Automatically returns inline_content with fast_path=true when total_tokens <= 2000."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "doc_uid": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "description": "Target document UID (alias: doc_id).",
+                },
+                "doc_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "description": "Alias for doc_uid.",
+                },
+                "kb_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "description": "Optional authorized knowledge base ID.",
+                },
+                "part": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "default": 1,
+                    "description": "Outline slice page number for long documents.",
+                },
+                "include_abolished": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Allow inspecting an abolished document (requires historical authorization).",
+                },
+            },
+            "anyOf": [
+                {"required": ["doc_uid"]},
+                {"required": ["doc_id"]},
+            ],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "kb_read",
+        "description": (
+            "Read document clauses, DOM nodes, or page ranges with parent_preamble, pinned AMENDS co-recall, "
+            "outgoing refs_out, stateless HMAC-SHA256 next_cursor pagination, and STOP_IF_SUFFICIENT stop hints. "
+            "Hard-capped at <= 6000 tokens per call."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "doc_uid": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "description": "Target document UID (alias: doc_id).",
+                },
+                "doc_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "description": "Alias for doc_uid.",
+                },
+                "kb_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "description": "Optional authorized knowledge base ID.",
+                },
+                "node_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "description": "Optional DOM node ID to read its subtree.",
+                },
+                "page_range": {
+                    "description": "Optional inclusive page range ([start, end], 'start-end', or {start, end}).",
+                    "oneOf": [
+                        {
+                            "type": "array",
+                            "items": {"type": "integer", "minimum": 1},
+                            "minItems": 1,
+                            "maxItems": 2,
+                        },
+                        {"type": "string"},
+                        {
+                            "type": "object",
+                            "properties": {
+                                "start": {"type": "integer", "minimum": 1},
+                                "end": {"type": "integer", "minimum": 1},
+                            },
+                            "required": ["start", "end"],
+                        },
+                    ],
+                },
+                "cursor": {
+                    "type": "string",
+                    "description": "Stateless HMAC-SHA256 signed continuation cursor from a previous kb_read call.",
+                },
+                "max_tokens": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": KB_READ_MAX_TOKENS_CAP,
+                    "default": KB_READ_DEFAULT_MAX_TOKENS,
+                    "description": "Maximum token budget per read call (default 4000, hard-capped at 6000).",
+                },
+                "include_abolished": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Allow reading an abolished document (requires historical authorization).",
+                },
+            },
+            "anyOf": [
+                {"required": ["doc_uid"]},
+                {"required": ["doc_id"]},
+                {"required": ["cursor"]},
+            ],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "kb_query_table",
+        "description": (
+            "Query structured tables with filter, group_by, aggregation, and sort operations in a read-only sandbox. "
+            "Hard-capped at <= 50 rows with full-match summary_stats."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "table_uid": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "description": "Target structured table UID (alias: table_id).",
+                },
+                "table_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "description": "Alias for table_uid.",
+                },
+                "kb_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "description": "Optional authorized knowledge base ID.",
+                },
+                "filters": {
+                    "type": "array",
+                    "items": {"type": "object"},
+                    "maxItems": 32,
+                    "description": "Optional list of column filter predicates.",
+                },
+                "group_by": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "maxItems": 16,
+                    "description": "Optional columns to group by.",
+                },
+                "aggregations": {
+                    "type": "array",
+                    "items": {"type": "object"},
+                    "maxItems": 16,
+                    "description": "Optional aggregation specifications (e.g. count/min/max/avg/sum).",
+                },
+                "order_by": {
+                    "description": "Optional sort order specification.",
+                    "oneOf": [
+                        {"type": "array", "items": {"type": "object"}},
+                        {"type": "object"},
+                        {"type": "string"},
+                    ],
+                },
+                "select": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "maxItems": 64,
+                    "description": "Optional column projection list.",
+                },
+                "auto_correct_columns": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Enable fuzzy column name auto-correction.",
+                },
+                "join": {
+                    "type": "object",
+                    "description": "Optional cross-table join specification validated against active ontology links.",
+                },
+                "expected_units": {
+                    "type": "object",
+                    "description": "Optional column unit assertions validated against active ontology concepts.",
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": KB_QUERY_TABLE_MAX_LIMIT,
+                    "default": KB_QUERY_TABLE_MAX_LIMIT,
+                    "description": "Maximum rows to return (hard-capped at 50).",
+                },
+            },
+            "anyOf": [
+                {"required": ["table_uid"]},
+                {"required": ["table_id"]},
+            ],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "kb_list_kbs",
+        "description": (
+            "List authorized knowledge bases available to this MCP connection, including kb_id, name, "
+            "document/chunk/table counts, active_release_code, is_default, and bounded taxonomy_summary "
+            "(configured tag dimensions and top active-document facet counts). "
+            "Use this before routing to select target kb_id / kb_ids and boolean tag_filters "
+            "for kb_search, kb_inspect_doc, kb_read, or kb_query_table."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "keyword": {
+                    "type": "string",
+                    "maxLength": 128,
+                    "description": "Optional keyword to filter knowledge bases by kb_id or name.",
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "kb_verify_process",
+        "description": (
+            "Deterministic pure-Python executable ontology process and rule verification (zero LLM calls). "
+            "Evaluates current_stage, proposed_action, actor_role, and facts against ENFORCED/ADVISORY rules "
+            "and returns VERIFIED/BLOCKED/NEEDS_INPUT/REQUIRES_APPROVAL with explain trace, citations, and audit_id."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "kb_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "maxItems": 16,
+                    "description": "Optional authorized knowledge base IDs to verify against.",
+                },
+                "process_code": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128,
+                    "description": "Process code discovered from kb_search matched_processes contract card.",
+                },
+                "current_stage": {
+                    "type": "string",
+                    "maxLength": 128,
+                    "description": "Current workflow stage.",
+                },
+                "proposed_action": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128,
+                    "description": "Proposed business action to verify.",
+                },
+                "actor_role": {
+                    "type": "string",
+                    "maxLength": 128,
+                    "description": "Role of the acting user or agent.",
+                },
+                "facts": {
+                    "type": "object",
+                    "description": "Structured business facts dictionary for deterministic AST evaluation.",
+                },
+            },
+            "required": ["process_code", "proposed_action"],
+            "additionalProperties": False,
+        },
+    },
+)
+
+
 def get_mcp_tool_descriptors() -> list[dict[str, Any]]:
     """返回六项正交防爆 MCP 工具的完整 JSON Schema 描述符列表（严禁 kb_list_docs）。"""
-    return [
-        {
-            "name": "kb_search",
-            "description": (
-                "Hybrid knowledge-base search with facet distribution, [ref:cN] citations, "
-                "and automatic pinned AMENDS notices. Hard-capped at <= 3500 tokens and <= 10 hits."
-            ),
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "query": {
-                        "type": "string",
-                        "minLength": 1,
-                        "maxLength": 2000,
-                        "description": "Search query text.",
-                    },
-                    "kb_ids": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "maxItems": 16,
-                        "description": "Optional list of authorized knowledge base IDs to search.",
-                    },
-                    "filters": {
-                        "type": "object",
-                        "description": (
-                            "Optional filter object supporting tags/tag_filters (同维度多值 OR、跨维度 AND 布尔分面过滤，"
-                            "如 ['doc_type:安全规范', 'doc_type:技术标准', 'org_domain:工程部']；传入不存在标签严格返回 0 命中), "
-                            "doc_year, and std_code."
-                        ),
-                        "properties": {
-                            "tags": {
-                                "type": "array",
-                                "items": {"type": "string"},
-                                "description": (
-                                    "同维度多值 OR、跨维度 AND 布尔分面过滤"
-                                    "（如 ['doc_type:安全规范', 'doc_type:技术标准', 'org_domain:工程部']）；"
-                                    "传入不存在标签严格返回 0 命中"
-                                ),
-                            },
-                            "tag_filters": {
-                                "type": "array",
-                                "items": {"type": "string"},
-                                "description": (
-                                    "同维度多值 OR、跨维度 AND 布尔分面过滤"
-                                    "（如 ['doc_type:安全规范', 'doc_type:技术标准', 'org_domain:工程部']）；"
-                                    "传入不存在标签严格返回 0 命中"
-                                ),
-                            },
-                            "doc_year": {"type": "integer"},
-                            "year": {"type": "integer"},
-                            "std_code": {"type": "string"},
-                        },
-                    },
-                    "tag_filters": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "maxItems": 32,
-                        "description": (
-                            "同维度多值 OR、跨维度 AND 布尔分面过滤"
-                            "（如 ['doc_type:安全规范', 'doc_type:技术标准', 'org_domain:工程部']）；"
-                            "传入不存在标签严格返回 0 命中"
-                        ),
-                    },
-                    "top_k": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": KB_SEARCH_MAX_TOP_K,
-                        "default": KB_SEARCH_DEFAULT_TOP_K,
-                        "description": "Maximum number of hits to return (hard-capped at 10).",
-                    },
-                    "max_tokens": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": KB_SEARCH_MAX_TOKENS_CAP,
-                        "default": KB_SEARCH_MAX_TOKENS_CAP,
-                        "description": "Maximum token budget for returned context (hard-capped at 3500).",
-                    },
-                    "include_abolished": {
-                        "type": "boolean",
-                        "default": False,
-                        "description": "Include abolished historical documents (requires historical authorization).",
-                    },
-                    "profile": {
-                        "type": "string",
-                        "default": "default",
-                        "description": "Retrieval pipeline profile name.",
-                    },
-                },
-                "required": ["query"],
-                "additionalProperties": False,
-            },
-        },
-        {
-            "name": "kb_inspect_doc",
-            "description": (
-                "Inspect an active document's metadata, hierarchical outline, and structured table summaries. "
-                "Automatically returns inline_content with fast_path=true when total_tokens <= 2000."
-            ),
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "doc_uid": {
-                        "type": "string",
-                        "minLength": 1,
-                        "maxLength": 64,
-                        "description": "Target document UID (alias: doc_id).",
-                    },
-                    "doc_id": {
-                        "type": "string",
-                        "minLength": 1,
-                        "maxLength": 64,
-                        "description": "Alias for doc_uid.",
-                    },
-                    "kb_id": {
-                        "type": "string",
-                        "minLength": 1,
-                        "maxLength": 64,
-                        "description": "Optional authorized knowledge base ID.",
-                    },
-                    "part": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "default": 1,
-                        "description": "Outline slice page number for long documents.",
-                    },
-                    "include_abolished": {
-                        "type": "boolean",
-                        "default": False,
-                        "description": "Allow inspecting an abolished document (requires historical authorization).",
-                    },
-                },
-                "anyOf": [
-                    {"required": ["doc_uid"]},
-                    {"required": ["doc_id"]},
-                ],
-                "additionalProperties": False,
-            },
-        },
-        {
-            "name": "kb_read",
-            "description": (
-                "Read document clauses, DOM nodes, or page ranges with parent_preamble, pinned AMENDS co-recall, "
-                "outgoing refs_out, stateless HMAC-SHA256 next_cursor pagination, and STOP_IF_SUFFICIENT stop hints. "
-                "Hard-capped at <= 6000 tokens per call."
-            ),
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "doc_uid": {
-                        "type": "string",
-                        "minLength": 1,
-                        "maxLength": 64,
-                        "description": "Target document UID (alias: doc_id).",
-                    },
-                    "doc_id": {
-                        "type": "string",
-                        "minLength": 1,
-                        "maxLength": 64,
-                        "description": "Alias for doc_uid.",
-                    },
-                    "kb_id": {
-                        "type": "string",
-                        "minLength": 1,
-                        "maxLength": 64,
-                        "description": "Optional authorized knowledge base ID.",
-                    },
-                    "node_id": {
-                        "type": "string",
-                        "minLength": 1,
-                        "maxLength": 64,
-                        "description": "Optional DOM node ID to read its subtree.",
-                    },
-                    "page_range": {
-                        "description": "Optional inclusive page range ([start, end], 'start-end', or {start, end}).",
-                        "oneOf": [
-                            {
-                                "type": "array",
-                                "items": {"type": "integer", "minimum": 1},
-                                "minItems": 1,
-                                "maxItems": 2,
-                            },
-                            {"type": "string"},
-                            {
-                                "type": "object",
-                                "properties": {
-                                    "start": {"type": "integer", "minimum": 1},
-                                    "end": {"type": "integer", "minimum": 1},
-                                },
-                                "required": ["start", "end"],
-                            },
-                        ],
-                    },
-                    "cursor": {
-                        "type": "string",
-                        "description": "Stateless HMAC-SHA256 signed continuation cursor from a previous kb_read call.",
-                    },
-                    "max_tokens": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": KB_READ_MAX_TOKENS_CAP,
-                        "default": KB_READ_DEFAULT_MAX_TOKENS,
-                        "description": "Maximum token budget per read call (default 4000, hard-capped at 6000).",
-                    },
-                    "include_abolished": {
-                        "type": "boolean",
-                        "default": False,
-                        "description": "Allow reading an abolished document (requires historical authorization).",
-                    },
-                },
-                "anyOf": [
-                    {"required": ["doc_uid"]},
-                    {"required": ["doc_id"]},
-                    {"required": ["cursor"]},
-                ],
-                "additionalProperties": False,
-            },
-        },
-        {
-            "name": "kb_query_table",
-            "description": (
-                "Query structured tables with filter, group_by, aggregation, and sort operations in a read-only sandbox. "
-                "Hard-capped at <= 50 rows with full-match summary_stats."
-            ),
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "table_uid": {
-                        "type": "string",
-                        "minLength": 1,
-                        "maxLength": 64,
-                        "description": "Target structured table UID (alias: table_id).",
-                    },
-                    "table_id": {
-                        "type": "string",
-                        "minLength": 1,
-                        "maxLength": 64,
-                        "description": "Alias for table_uid.",
-                    },
-                    "kb_id": {
-                        "type": "string",
-                        "minLength": 1,
-                        "maxLength": 64,
-                        "description": "Optional authorized knowledge base ID.",
-                    },
-                    "filters": {
-                        "type": "array",
-                        "items": {"type": "object"},
-                        "maxItems": 32,
-                        "description": "Optional list of column filter predicates.",
-                    },
-                    "group_by": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "maxItems": 16,
-                        "description": "Optional columns to group by.",
-                    },
-                    "aggregations": {
-                        "type": "array",
-                        "items": {"type": "object"},
-                        "maxItems": 16,
-                        "description": "Optional aggregation specifications (e.g. count/min/max/avg/sum).",
-                    },
-                    "order_by": {
-                        "description": "Optional sort order specification.",
-                        "oneOf": [
-                            {"type": "array", "items": {"type": "object"}},
-                            {"type": "object"},
-                            {"type": "string"},
-                        ],
-                    },
-                    "select": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "maxItems": 64,
-                        "description": "Optional column projection list.",
-                    },
-                    "auto_correct_columns": {
-                        "type": "boolean",
-                        "default": True,
-                        "description": "Enable fuzzy column name auto-correction.",
-                    },
-                    "join": {
-                        "type": "object",
-                        "description": "Optional cross-table join specification validated against active ontology links.",
-                    },
-                    "expected_units": {
-                        "type": "object",
-                        "description": "Optional column unit assertions validated against active ontology concepts.",
-                    },
-                    "limit": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": KB_QUERY_TABLE_MAX_LIMIT,
-                        "default": KB_QUERY_TABLE_MAX_LIMIT,
-                        "description": "Maximum rows to return (hard-capped at 50).",
-                    },
-                },
-                "anyOf": [
-                    {"required": ["table_uid"]},
-                    {"required": ["table_id"]},
-                ],
-                "additionalProperties": False,
-            },
-        },
-        {
-            "name": "kb_list_kbs",
-            "description": (
-                "List authorized knowledge bases available to this MCP connection, including kb_id, name, "
-                "document/chunk/table counts, active_release_code, is_default, and bounded taxonomy_summary "
-                "(configured tag dimensions and top active-document facet counts). "
-                "Use this before routing to select target kb_id / kb_ids and boolean tag_filters "
-                "for kb_search, kb_inspect_doc, kb_read, or kb_query_table."
-            ),
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "keyword": {
-                        "type": "string",
-                        "maxLength": 128,
-                        "description": "Optional keyword to filter knowledge bases by kb_id or name.",
-                    },
-                },
-                "additionalProperties": False,
-            },
-        },
-        {
-            "name": "kb_verify_process",
-            "description": (
-                "Deterministic pure-Python executable ontology process and rule verification (zero LLM calls). "
-                "Evaluates current_stage, proposed_action, actor_role, and facts against ENFORCED/ADVISORY rules "
-                "and returns VERIFIED/BLOCKED/NEEDS_INPUT/REQUIRES_APPROVAL with explain trace, citations, and audit_id."
-            ),
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "kb_ids": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "maxItems": 16,
-                        "description": "Optional authorized knowledge base IDs to verify against.",
-                    },
-                    "process_code": {
-                        "type": "string",
-                        "minLength": 1,
-                        "maxLength": 128,
-                        "description": "Process code discovered from kb_search matched_processes contract card.",
-                    },
-                    "current_stage": {
-                        "type": "string",
-                        "maxLength": 128,
-                        "description": "Current workflow stage.",
-                    },
-                    "proposed_action": {
-                        "type": "string",
-                        "minLength": 1,
-                        "maxLength": 128,
-                        "description": "Proposed business action to verify.",
-                    },
-                    "actor_role": {
-                        "type": "string",
-                        "maxLength": 128,
-                        "description": "Role of the acting user or agent.",
-                    },
-                    "facts": {
-                        "type": "object",
-                        "description": "Structured business facts dictionary for deterministic AST evaluation.",
-                    },
-                },
-                "required": ["process_code", "proposed_action"],
-                "additionalProperties": False,
-            },
-        },
-    ]
+    return [copy.deepcopy(item) for item in _FROZEN_MCP_TOOL_DESCRIPTORS]
+
+
+def get_frozen_mcp_tool_descriptors() -> tuple[dict[str, Any], ...]:
+    """返回模块级冻结的六项正交防爆 MCP 工具描述符元组（零每请求重建开销）。"""
+    return _FROZEN_MCP_TOOL_DESCRIPTORS
 
 
 __all__ = [
@@ -602,5 +611,6 @@ __all__ = [
     "McpSearchArgs",
     "McpToolCallParams",
     "McpVerifyProcessArgs",
+    "get_frozen_mcp_tool_descriptors",
     "get_mcp_tool_descriptors",
 ]

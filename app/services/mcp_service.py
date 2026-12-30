@@ -4,6 +4,7 @@
 # @File    : mcp_service.py
 """无状态 MCP（Streamable HTTP）工具调度与五项防爆核心工具实现。"""
 
+import asyncio
 import base64
 import binascii
 import contextlib
@@ -17,8 +18,8 @@ from collections.abc import AsyncIterator, Mapping
 from typing import Any
 
 from pydantic import ValidationError
-from sqlalchemy import or_, select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import func, or_, select
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from app.core.config import BaseConfig, get_config
 from app.core.custom_exception import CustomException
@@ -29,14 +30,14 @@ from app.integrations.mcp_server import (
     McpHttpResponse,
     build_mcp_call_tool_result,
     build_mcp_protocol_error,
-    create_loom_mcp_server,
-    handle_mcp_streamable_http_request,
+    freeze_mcp_tools,
+    handle_mcp_stateless_http_request,
 )
 from app.integrations.model_gateway import ModelGatewayClient
 from app.integrations.storage import RustFSClient
-from app.integrations.vector_store import HybridVectorStore
+from app.integrations.vector_store import DEFAULT_DENSE_VECTOR_DIM, HybridVectorStore
 from app.models.base import shanghai_now
-from app.models.document import KbDocTree, KbDocument
+from app.models.document import KbChunkEvidence, KbDocTree, KbDocument
 from app.models.lineage import KbDocReference
 from app.models.taxonomy import KbTableMeta
 from app.pipelines.contracts import ChunkRecord
@@ -58,10 +59,10 @@ from app.schemas.mcp import (
     McpReadArgs,
     McpSearchArgs,
     McpVerifyProcessArgs,
-    get_mcp_tool_descriptors,
+    get_frozen_mcp_tool_descriptors,
 )
 from app.services.catalog import list_knowledge_bases
-from app.services.evidence.search import execute_retrieval
+from app.services.evidence.search import execute_retrieval, resolve_query_dense_vectors_batch
 from app.services.evidence.tables import query_structured_table
 from app.services.evidence.visibility import (
     VisibleDocumentRef,
@@ -83,6 +84,11 @@ _DEFAULT_CURSOR_TTL_SECONDS = 3600
 _KB_LIST_KBS_MAX_TOKENS_BUDGET = 3000
 _KB_LIST_KBS_MAX_CHARS_BUDGET = 12000
 _VISIBLE_BODY_LAYERS = frozenset({ContentLayer.BODY.value, "BODY", ""})
+_MCP_MULTI_KB_CONCURRENCY = 8
+_MCP_READ_PG_WINDOW_SIZE = 64
+
+_FROZEN_MCP_TOOLS = freeze_mcp_tools(get_frozen_mcp_tool_descriptors())
+_FROZEN_MCP_TOOLS_JSON = tuple(tool.model_dump(by_alias=True, mode="json", exclude_none=True) for tool in _FROZEN_MCP_TOOLS)
 
 
 class McpInvalidParamsError(Exception):
@@ -886,23 +892,99 @@ async def execute_mcp_search(
     merged_facets: dict[str, int] = {}
     any_degraded = False
 
-    for kb_id in target_kb_ids:
-        retrieval_result = await execute_retrieval(
-            db,
-            tenant_id=tenant_id,
-            kb_id=kb_id,
-            query=args.query,
-            profile=args.profile,
-            top_k=fetch_top_k,
-            include_abolished=args.include_abolished,
-            allow_historical=allow_historical,
-            tag_filters=merged_tag_filters,
-            debug_trace=False,
-            storage_client=storage_client,
-            vector_store=vector_store,
-            model_gateway=model_gateway,
-            settings=settings,
+    cfg = settings or get_config()
+    precomputed_vec: list[float] | None = None
+    precomputed_deg: str | None = None
+    owns_gateway = False
+    shared_gateway: ModelGatewayClient | None = model_gateway
+    if len(target_kb_ids) > 1:
+        if shared_gateway is None and cfg.MODEL_GATEWAY_BASE_URL:
+            shared_gateway = ModelGatewayClient.from_settings(cfg)
+            owns_gateway = True
+        if shared_gateway is not None and shared_gateway.base_url.strip():
+            embedding_model = str(getattr(cfg, "MODEL_EMBEDDING_NAME", "") or "").strip() or "embedding-default"
+            embedding_dim = max(
+                1,
+                int(getattr(cfg, "MODEL_EMBEDDING_DIMENSIONS", DEFAULT_DENSE_VECTOR_DIM) or DEFAULT_DENSE_VECTOR_DIM),
+            )
+            query_instruction = str(getattr(cfg, "MODEL_EMBEDDING_QUERY_INSTRUCTION", "") or "")
+            vec_map = await resolve_query_dense_vectors_batch(
+                queries=[args.query],
+                model_gateway=shared_gateway,
+                embedding_model=embedding_model,
+                query_instruction=query_instruction,
+                expected_dim=embedding_dim,
+                max_concurrency=1,
+            )
+            vec_entry = vec_map.get(args.query.strip())
+            if vec_entry is not None:
+                precomputed_vec, precomputed_deg = vec_entry
+
+    try:
+        raw_bind = db.bind
+        session_factory: async_sessionmaker[AsyncSession] | None = (
+            async_sessionmaker(raw_bind, expire_on_commit=False, class_=AsyncSession) if len(target_kb_ids) > 1 and isinstance(raw_bind, AsyncEngine) else None
         )
+
+        if session_factory is not None:
+            if db.in_transaction():
+                await db.rollback()
+            sem = asyncio.Semaphore(_MCP_MULTI_KB_CONCURRENCY)
+
+            async def _search_one_kb(target_kb: str) -> tuple[str, dict[str, Any]]:
+                async with sem, session_factory() as task_session:
+                    try:
+                        res = await execute_retrieval(
+                            task_session,
+                            tenant_id=tenant_id,
+                            kb_id=target_kb,
+                            query=args.query,
+                            profile=args.profile,
+                            top_k=fetch_top_k,
+                            include_abolished=args.include_abolished,
+                            allow_historical=allow_historical,
+                            tag_filters=merged_tag_filters,
+                            debug_trace=False,
+                            storage_client=storage_client,
+                            vector_store=vector_store,
+                            model_gateway=shared_gateway,
+                            settings=cfg,
+                            precomputed_query_vector=precomputed_vec,
+                            precomputed_embedding_degradation=precomputed_deg,
+                        )
+                    finally:
+                        if task_session.in_transaction():
+                            await task_session.rollback()
+                return (target_kb, res)
+
+            per_kb_results = await asyncio.gather(*(_search_one_kb(kid) for kid in target_kb_ids))
+        else:
+            per_kb_results = []
+            for kb_id in target_kb_ids:
+                res = await execute_retrieval(
+                    db,
+                    tenant_id=tenant_id,
+                    kb_id=kb_id,
+                    query=args.query,
+                    profile=args.profile,
+                    top_k=fetch_top_k,
+                    include_abolished=args.include_abolished,
+                    allow_historical=allow_historical,
+                    tag_filters=merged_tag_filters,
+                    debug_trace=False,
+                    storage_client=storage_client,
+                    vector_store=vector_store,
+                    model_gateway=shared_gateway if len(target_kb_ids) > 1 else model_gateway,
+                    settings=cfg,
+                    precomputed_query_vector=precomputed_vec,
+                    precomputed_embedding_degradation=precomputed_deg,
+                )
+                per_kb_results.append((kb_id, res))
+    finally:
+        if owns_gateway and shared_gateway is not None:
+            await shared_gateway.close()
+
+    for kb_id, retrieval_result in per_kb_results:
         meta = retrieval_result.get("_meta") or {}
         if bool(meta.get("degraded", False)):
             any_degraded = True
@@ -1407,70 +1489,153 @@ async def execute_mcp_read(
     root_nodes = raw_roots if isinstance(raw_roots, list) else []
     dom_node_map, dom_ancestors_map = _index_dom_nodes(root_nodes)
 
-    async with _borrow_storage_client(storage_client, cfg) as storage:
-        chunk_rows = await load_build_chunks(
-            db,
-            storage=storage,
-            tenant_id=tenant_id,
-            kb_id=target_kb_id,
-            doc_uid=doc.doc_uid,
-            build_uid=active_build_uid,
-        )
-
-    all_units: list[dict[str, Any]]
-    if chunk_rows:
-        all_units = [
-            {
-                "chunk_uid": row.chunk_uid,
-                "chunk_index": int(row.chunk_index),
-                "node_id": row.node_id,
-                "parent_node_id": row.parent_node_id,
-                "heading_path": ([part.strip() for part in row.heading_path.split(" > ") if part.strip()] if row.heading_path else [doc.title]),
-                "page_no": int(row.page_start),
-                "content": str(row.chunk_text or ""),
-                "token_count": int(row.token_count) if int(row.token_count) > 0 else _estimate_tokens(str(row.chunk_text or "")),
-            }
-            for row in chunk_rows
-        ]
-    else:
-        all_units = _flatten_dom_body_units(root_nodes, doc_uid=doc.doc_uid, doc_title=doc.title)
-
-    scoped_units = all_units
-    if effective_node_id:
-        target_node = dom_node_map.get(str(effective_node_id))
-        subtree_ids = _collect_subtree_node_ids(target_node) if target_node is not None else {str(effective_node_id)}
-        chunk_start = target_node.get("chunk_start") if isinstance(target_node, dict) else None
-        chunk_end = target_node.get("chunk_end") if isinstance(target_node, dict) else None
-        matched = [
-            unit
-            for unit in all_units
-            if unit["node_id"] in subtree_ids
-            or unit.get("parent_node_id") in subtree_ids
-            or (isinstance(chunk_start, int) and isinstance(chunk_end, int) and chunk_start <= int(unit["chunk_index"]) < chunk_end)
-        ]
-        if matched:
-            scoped_units = matched
-        elif target_node is not None:
-            scoped_units = _flatten_dom_body_units([target_node], doc_uid=doc.doc_uid, doc_title=doc.title)
-        else:
-            raise CustomException(
-                status_code=404,
-                detail=f"文档节点不存在: node_id={effective_node_id}",
-                custom_code=40405,
-            )
-    elif parsed_page_range is not None:
-        start_page, end_page = parsed_page_range
-        scoped_units = [unit for unit in all_units if start_page <= int(unit["page_no"]) <= end_page]
-
     offset = int(cursor_payload["offset"]) if cursor_payload is not None else 0
     char_offset = int(cursor_payload.get("char_offset", 0)) if cursor_payload is not None else 0
-    if offset > len(scoped_units):
+
+    def _evidence_row_to_unit(row: KbChunkEvidence) -> dict[str, Any]:
+        return {
+            "chunk_uid": row.chunk_uid,
+            "chunk_index": int(row.chunk_index),
+            "node_id": row.node_id,
+            "parent_node_id": row.parent_node_id,
+            "heading_path": ([part.strip() for part in row.heading_path.split(" > ") if part.strip()] if row.heading_path else [doc.title]),
+            "page_no": int(row.page_start),
+            "content": str(row.chunk_text or ""),
+            "token_count": int(row.token_count) if int(row.token_count) > 0 else _estimate_tokens(str(row.chunk_text or "")),
+        }
+
+    # 优先从 PG kb_chunk_evidences 游标分页读取，仅当 PG 无记录时回退 DocPack / DOM。
+    pg_base_where: list[Any] = [
+        KbChunkEvidence.tenant_id == tenant_id,
+        KbChunkEvidence.kb_id == target_kb_id,
+        KbChunkEvidence.doc_uid == doc.doc_uid,
+        KbChunkEvidence.build_uid == active_build_uid,
+    ]
+    pg_doc_total = int((await db.execute(select(func.count(KbChunkEvidence.id)).where(*pg_base_where))).scalar_one() or 0)
+
+    use_pg_cursor = False
+    pg_scoped_where: list[Any] = list(pg_base_where)
+    total_scoped_units = 0
+    all_units: list[dict[str, Any]] = []
+    scoped_units: list[dict[str, Any]] = []
+    pg_window_units: list[dict[str, Any]] = []
+
+    if pg_doc_total > 0:
+        if effective_node_id:
+            target_node = dom_node_map.get(str(effective_node_id))
+            subtree_ids = sorted(_collect_subtree_node_ids(target_node) if target_node is not None else {str(effective_node_id)})
+            chunk_start = target_node.get("chunk_start") if isinstance(target_node, dict) else None
+            chunk_end = target_node.get("chunk_end") if isinstance(target_node, dict) else None
+            node_conds: list[Any] = [
+                KbChunkEvidence.node_id.in_(subtree_ids),
+                KbChunkEvidence.parent_node_id.in_(subtree_ids),
+            ]
+            if isinstance(chunk_start, int) and isinstance(chunk_end, int):
+                node_conds.append((KbChunkEvidence.chunk_index >= chunk_start) & (KbChunkEvidence.chunk_index < chunk_end))
+            pg_scoped_where.append(or_(*node_conds))
+            node_scoped_total = int((await db.execute(select(func.count(KbChunkEvidence.id)).where(*pg_scoped_where))).scalar_one() or 0)
+            if node_scoped_total > 0:
+                use_pg_cursor = True
+                total_scoped_units = node_scoped_total
+            elif target_node is not None:
+                scoped_units = _flatten_dom_body_units([target_node], doc_uid=doc.doc_uid, doc_title=doc.title)
+                total_scoped_units = len(scoped_units)
+            else:
+                raise CustomException(
+                    status_code=404,
+                    detail=f"文档节点不存在: node_id={effective_node_id}",
+                    custom_code=40405,
+                )
+        elif parsed_page_range is not None:
+            start_page, end_page = parsed_page_range
+            pg_scoped_where.append(KbChunkEvidence.page_start.between(start_page, end_page))
+            use_pg_cursor = True
+            total_scoped_units = int((await db.execute(select(func.count(KbChunkEvidence.id)).where(*pg_scoped_where))).scalar_one() or 0)
+        else:
+            use_pg_cursor = True
+            total_scoped_units = pg_doc_total
+    else:
+        async with _borrow_storage_client(storage_client, cfg) as storage:
+            chunk_rows = await load_build_chunks(
+                db,
+                storage=storage,
+                tenant_id=tenant_id,
+                kb_id=target_kb_id,
+                doc_uid=doc.doc_uid,
+                build_uid=active_build_uid,
+            )
+
+        if chunk_rows:
+            all_units = [
+                {
+                    "chunk_uid": row.chunk_uid,
+                    "chunk_index": int(row.chunk_index),
+                    "node_id": row.node_id,
+                    "parent_node_id": row.parent_node_id,
+                    "heading_path": ([part.strip() for part in row.heading_path.split(" > ") if part.strip()] if row.heading_path else [doc.title]),
+                    "page_no": int(row.page_start),
+                    "content": str(row.chunk_text or ""),
+                    "token_count": int(row.token_count) if int(row.token_count) > 0 else _estimate_tokens(str(row.chunk_text or "")),
+                }
+                for row in chunk_rows
+            ]
+        else:
+            all_units = _flatten_dom_body_units(root_nodes, doc_uid=doc.doc_uid, doc_title=doc.title)
+
+        scoped_units = all_units
+        if effective_node_id:
+            target_node = dom_node_map.get(str(effective_node_id))
+            subtree_ids_set = _collect_subtree_node_ids(target_node) if target_node is not None else {str(effective_node_id)}
+            chunk_start = target_node.get("chunk_start") if isinstance(target_node, dict) else None
+            chunk_end = target_node.get("chunk_end") if isinstance(target_node, dict) else None
+            matched = [
+                unit
+                for unit in all_units
+                if unit["node_id"] in subtree_ids_set
+                or unit.get("parent_node_id") in subtree_ids_set
+                or (isinstance(chunk_start, int) and isinstance(chunk_end, int) and chunk_start <= int(unit["chunk_index"]) < chunk_end)
+            ]
+            if matched:
+                scoped_units = matched
+            elif target_node is not None:
+                scoped_units = _flatten_dom_body_units([target_node], doc_uid=doc.doc_uid, doc_title=doc.title)
+            else:
+                raise CustomException(
+                    status_code=404,
+                    detail=f"文档节点不存在: node_id={effective_node_id}",
+                    custom_code=40405,
+                )
+        elif parsed_page_range is not None:
+            start_page, end_page = parsed_page_range
+            scoped_units = [unit for unit in all_units if start_page <= int(unit["page_no"]) <= end_page]
+        total_scoped_units = len(scoped_units)
+
+    if offset > total_scoped_units:
         raise McpInvalidParamsError("翻页游标偏移量超出文档范围", error_code="CURSOR_OFFSET_OUT_OF_RANGE")
-    if offset == len(scoped_units):
-        if char_offset > 0:
-            raise McpInvalidParamsError("翻页游标字符偏移量超出文档范围", error_code="CURSOR_OFFSET_OUT_OF_RANGE")
-    elif char_offset > 0 and char_offset >= len(str(scoped_units[offset]["content"])):
-        raise McpInvalidParamsError("翻页游标字符偏移量超出当前分片长度", error_code="CURSOR_OFFSET_OUT_OF_RANGE")
+    if offset == total_scoped_units and char_offset > 0:
+        raise McpInvalidParamsError("翻页游标字符偏移量超出文档范围", error_code="CURSOR_OFFSET_OUT_OF_RANGE")
+
+    async def _fetch_pg_window(win_offset: int, win_limit: int) -> list[dict[str, Any]]:
+        rows = list(
+            (
+                await db.execute(
+                    select(KbChunkEvidence).where(*pg_scoped_where).order_by(KbChunkEvidence.chunk_index.asc()).offset(win_offset).limit(win_limit),
+                )
+            )
+            .scalars()
+            .all(),
+        )
+        return [_evidence_row_to_unit(row) for row in rows]
+
+    first_unit: dict[str, Any] | None = None
+    if offset < total_scoped_units:
+        if use_pg_cursor:
+            pg_window_units = await _fetch_pg_window(offset, _MCP_READ_PG_WINDOW_SIZE)
+            first_unit = pg_window_units[0] if pg_window_units else None
+        else:
+            first_unit = scoped_units[offset]
+        if first_unit is not None and char_offset > 0 and char_offset >= len(str(first_unit["content"])):
+            raise McpInvalidParamsError("翻页游标字符偏移量超出当前分片长度", error_code="CURSOR_OFFSET_OUT_OF_RANGE")
 
     # 预分配 AMENDS 与父章导言预算，保证整体返回严格 <= effective_max_tokens <= 6000。
     amends_budget = min(600, max(32, effective_max_tokens // 4)) if effective_max_tokens >= 120 else 0
@@ -1494,12 +1659,26 @@ async def execute_mcp_read(
         "preamble_text": "",
     }
     preamble_tokens = 0
-    if offset < len(scoped_units) and preamble_budget > 0:
+    if first_unit is not None and preamble_budget > 0:
+        preamble_lookup_units = all_units
+        if use_pg_cursor and first_unit.get("parent_node_id"):
+            parent_row = (
+                await db.execute(
+                    select(KbChunkEvidence)
+                    .where(
+                        *pg_base_where,
+                        KbChunkEvidence.node_id == str(first_unit["parent_node_id"]),
+                    )
+                    .order_by(KbChunkEvidence.chunk_index.asc())
+                    .limit(1),
+                )
+            ).scalar_one_or_none()
+            preamble_lookup_units = [_evidence_row_to_unit(parent_row)] if parent_row is not None else []
         parent_preamble, preamble_tokens = _build_parent_preamble(
             doc_title=doc.title,
-            first_unit=scoped_units[offset],
-            all_units=all_units,
-            returned_chunk_uids={scoped_units[offset]["chunk_uid"]},
+            first_unit=first_unit,
+            all_units=preamble_lookup_units,
+            returned_chunk_uids={first_unit["chunk_uid"]},
             dom_node_map=dom_node_map,
             dom_ancestors_map=dom_ancestors_map,
             max_tokens_budget=preamble_budget,
@@ -1511,9 +1690,20 @@ async def execute_mcp_read(
     next_offset = offset
     next_char_offset = char_offset
     truncated_item = False
+    pg_window_start = offset
 
-    while next_offset < len(scoped_units):
-        unit = scoped_units[next_offset]
+    while next_offset < total_scoped_units:
+        if use_pg_cursor:
+            rel_idx = next_offset - pg_window_start
+            if rel_idx >= len(pg_window_units):
+                pg_window_start = next_offset
+                pg_window_units = await _fetch_pg_window(pg_window_start, _MCP_READ_PG_WINDOW_SIZE)
+                if not pg_window_units:
+                    break
+                rel_idx = 0
+            unit = pg_window_units[rel_idx]
+        else:
+            unit = scoped_units[next_offset]
         full_unit_text = str(unit["content"])
         active_char_offset = next_char_offset if next_offset == offset else 0
         unit_text = full_unit_text[active_char_offset:] if active_char_offset > 0 else full_unit_text
@@ -1579,7 +1769,7 @@ async def execute_mcp_read(
         slice_node_ids=slice_node_ids,
     )
 
-    has_more = next_offset < len(scoped_units)
+    has_more = next_offset < total_scoped_units
     next_cursor: str | None = None
     next_section_title: str | None = None
     if has_more:
@@ -1596,9 +1786,19 @@ async def execute_mcp_read(
             page_range=parsed_page_range,
             settings=cfg,
         )
-        upcoming = scoped_units[next_offset]
-        upcoming_path = upcoming.get("heading_path") or []
-        next_section_title = str(upcoming_path[-1]) if upcoming_path else str(upcoming.get("node_id") or "")
+        upcoming: dict[str, Any] | None = None
+        if use_pg_cursor:
+            rel_next = next_offset - pg_window_start
+            if 0 <= rel_next < len(pg_window_units):
+                upcoming = pg_window_units[rel_next]
+            else:
+                extra_rows = await _fetch_pg_window(next_offset, 1)
+                upcoming = extra_rows[0] if extra_rows else None
+        else:
+            upcoming = scoped_units[next_offset]
+        if upcoming is not None:
+            upcoming_path = upcoming.get("heading_path") or []
+            next_section_title = str(upcoming_path[-1]) if upcoming_path else str(upcoming.get("node_id") or "")
 
     stop_hint = "STOP_IF_SUFFICIENT" if has_more else "END_OF_DOCUMENT"
     total_tokens = preamble_tokens + items_tokens + amends_tokens
@@ -1619,7 +1819,7 @@ async def execute_mcp_read(
         "char_offset": char_offset,
         "next_offset": next_offset,
         "next_char_offset": next_char_offset,
-        "total_items": len(scoped_units),
+        "total_items": total_scoped_units,
         "has_more": has_more,
         "next_cursor": next_cursor,
         "next_section_title": next_section_title,
@@ -1916,18 +2116,48 @@ async def execute_mcp_list_kbs(
     per_dim_limit = 5 if len(filtered_rows) > 8 else 8
     max_dims = 6 if len(filtered_rows) > 8 else 10
 
+    raw_bind = db.bind
+    session_factory: async_sessionmaker[AsyncSession] | None = (
+        async_sessionmaker(raw_bind, expire_on_commit=False, class_=AsyncSession) if len(filtered_rows) > 1 and isinstance(raw_bind, AsyncEngine) else None
+    )
+
+    if session_factory is not None:
+        if db.in_transaction():
+            await db.rollback()
+        sem = asyncio.Semaphore(_MCP_MULTI_KB_CONCURRENCY)
+
+        async def _build_summary_one(target_kid: str) -> dict[str, Any]:
+            async with sem, session_factory() as task_session:
+                try:
+                    return await build_kb_taxonomy_summary(
+                        task_session,
+                        tenant_id=tenant_id,
+                        kb_id=target_kid,
+                        top_values_per_dim=per_dim_limit,
+                        max_dimensions=max_dims,
+                    )
+                finally:
+                    if task_session.in_transaction():
+                        await task_session.rollback()
+
+        summaries = await asyncio.gather(*(_build_summary_one(str(row.get("kb_id") or "")) for row in filtered_rows))
+    else:
+        summaries = [
+            await build_kb_taxonomy_summary(
+                db,
+                tenant_id=tenant_id,
+                kb_id=str(row.get("kb_id") or ""),
+                top_values_per_dim=per_dim_limit,
+                max_dimensions=max_dims,
+            )
+            for row in filtered_rows
+        ]
+
     items: list[dict[str, Any]] = []
-    for row in filtered_rows:
+    for row, taxonomy_summary in zip(filtered_rows, summaries, strict=True):
         kid = str(row.get("kb_id") or "")
         name = str(row.get("name") or kid)
         template_name = str(row.get("template_name") or "")
-        taxonomy_summary = await build_kb_taxonomy_summary(
-            db,
-            tenant_id=tenant_id,
-            kb_id=kid,
-            top_values_per_dim=per_dim_limit,
-            max_dimensions=max_dims,
-        )
         items.append(
             {
                 "kb_id": kid,
@@ -2132,16 +2362,14 @@ async def handle_mcp_http_request(
             is_error=False,
         )
 
-    server = create_loom_mcp_server(
-        get_mcp_tool_descriptors(),
-        _tool_executor,
-        server_name=MCP_SERVER_NAME,
-        server_version=MCP_SERVER_VERSION,
-    )
-    return await handle_mcp_streamable_http_request(
-        server,
+    return await handle_mcp_stateless_http_request(
         scope=scope,
         raw_body=raw_body,
+        tools=_FROZEN_MCP_TOOLS,
+        tools_json=_FROZEN_MCP_TOOLS_JSON,
+        tool_executor=_tool_executor,
+        server_name=MCP_SERVER_NAME,
+        server_version=MCP_SERVER_VERSION,
     )
 
 

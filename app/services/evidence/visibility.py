@@ -9,11 +9,12 @@ from __future__ import annotations
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import date
-from typing import NoReturn
+from typing import Any, NoReturn
 
-from sqlalchemy import select
+from sqlalchemy import and_, case, exists, or_, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from app.core.custom_exception import CustomException
 from app.core.enums import DocumentLifecycleStatus
@@ -243,113 +244,136 @@ async def query_visible_documents_batch(
         if not doc_uid_list:
             return {}
 
+    allowed_statuses = [DocumentLifecycleStatus.ACTIVE.value]
+    if include_abolished:
+        allowed_statuses.append(DocumentLifecycleStatus.ABOLISHED.value)
+        allowed_statuses.append(DocumentLifecycleStatus.SUPERSEDED_CASCADE.value)
+
+    ptr_gen = aliased(KbActivePointer)
+    base_where: list[Any] = [
+        KbDocument.tenant_id == tenant_id,
+        KbDocument.kb_id == kb_id,
+        KbDocument.lifecycle_status.in_(allowed_statuses),
+    ]
+    if not include_abolished:
+        base_where.append(or_(KbDocument.effective_date.is_(None), KbDocument.effective_date <= resolved_today))
+
+    eff_build_uid: Any
+    eff_version: Any
+    if active_generation == 1:
+        has_any_ptr = exists(
+            select(1).where(
+                KbActivePointer.tenant_id == KbDocument.tenant_id,
+                KbActivePointer.kb_id == KbDocument.kb_id,
+                KbActivePointer.doc_uid == KbDocument.doc_uid,
+            ),
+        )
+        eff_build_uid = case(
+            (ptr_gen.id.is_not(None), ptr_gen.active_build_uid),
+            (~has_any_ptr, KbDocument.active_build_uid),
+            else_=None,
+        )
+        eff_version = case(
+            (ptr_gen.id.is_not(None), ptr_gen.active_doc_version),
+            (~has_any_ptr, KbDocument.active_version),
+            else_=0,
+        )
+        base_stmt = (
+            select(
+                KbDocument,
+                eff_version.label("eff_version"),
+                eff_build_uid.label("eff_build_uid"),
+                KbDocBuild.docpack_object_key,
+                KbDocBuild.raw_object_key,
+            )
+            .select_from(KbDocument)
+            .outerjoin(
+                ptr_gen,
+                and_(
+                    ptr_gen.tenant_id == KbDocument.tenant_id,
+                    ptr_gen.kb_id == KbDocument.kb_id,
+                    ptr_gen.doc_uid == KbDocument.doc_uid,
+                    ptr_gen.generation == active_generation,
+                ),
+            )
+            .outerjoin(
+                KbDocBuild,
+                and_(
+                    KbDocBuild.tenant_id == KbDocument.tenant_id,
+                    KbDocBuild.kb_id == KbDocument.kb_id,
+                    KbDocBuild.build_uid == eff_build_uid,
+                ),
+            )
+            .where(
+                *base_where,
+                eff_build_uid.is_not(None),
+                eff_build_uid != "",
+                eff_version > 0,
+            )
+        )
+    else:
+        eff_build_uid = ptr_gen.active_build_uid
+        eff_version = ptr_gen.active_doc_version
+        base_stmt = (
+            select(
+                KbDocument,
+                eff_version.label("eff_version"),
+                eff_build_uid.label("eff_build_uid"),
+                KbDocBuild.docpack_object_key,
+                KbDocBuild.raw_object_key,
+            )
+            .select_from(KbDocument)
+            .join(
+                ptr_gen,
+                and_(
+                    ptr_gen.tenant_id == KbDocument.tenant_id,
+                    ptr_gen.kb_id == KbDocument.kb_id,
+                    ptr_gen.doc_uid == KbDocument.doc_uid,
+                    ptr_gen.generation == active_generation,
+                ),
+            )
+            .outerjoin(
+                KbDocBuild,
+                and_(
+                    KbDocBuild.tenant_id == KbDocument.tenant_id,
+                    KbDocBuild.kb_id == KbDocument.kb_id,
+                    KbDocBuild.build_uid == eff_build_uid,
+                ),
+            )
+            .where(
+                *base_where,
+                eff_build_uid.is_not(None),
+                eff_build_uid != "",
+                eff_version > 0,
+            )
+        )
+
+    visible: dict[str, VisibleDocumentRef] = {}
     try:
-        docs: list[KbDocument] = []
+        joined_rows: list[Any] = []
         if doc_uid_list is not None:
             for uid_batch in _iter_id_batches(doc_uid_list):
-                batch_rows = (
-                    (
-                        await db.execute(
-                            select(KbDocument).where(
-                                KbDocument.tenant_id == tenant_id,
-                                KbDocument.kb_id == kb_id,
-                                KbDocument.lifecycle_status != DocumentLifecycleStatus.DELETED.value,
-                                KbDocument.doc_uid.in_(uid_batch),
-                            ),
-                        )
-                    )
-                    .scalars()
-                    .all()
-                )
-                docs.extend(batch_rows)
+                joined_rows.extend((await db.execute(base_stmt.where(KbDocument.doc_uid.in_(uid_batch)))).all())
         else:
-            docs = list(
-                (
-                    await db.execute(
-                        select(KbDocument).where(
-                            KbDocument.tenant_id == tenant_id,
-                            KbDocument.kb_id == kb_id,
-                            KbDocument.lifecycle_status != DocumentLifecycleStatus.DELETED.value,
-                        ),
-                    )
-                )
-                .scalars()
-                .all(),
-            )
-        if not docs:
-            return {}
-
-        candidate_uids = [doc.doc_uid for doc in docs]
-        ptr_rows: list[KbActivePointer] = []
-        for uid_batch in _iter_id_batches(candidate_uids):
-            batch_ptrs = (
-                (
-                    await db.execute(
-                        select(KbActivePointer).where(
-                            KbActivePointer.tenant_id == tenant_id,
-                            KbActivePointer.kb_id == kb_id,
-                            KbActivePointer.doc_uid.in_(uid_batch),
-                        ),
-                    )
-                )
-                .scalars()
-                .all()
-            )
-            ptr_rows.extend(batch_ptrs)
-        pointers_for_gen: dict[str, KbActivePointer] = {}
-        docs_with_any_pointer: set[str] = set()
-        for ptr_row in ptr_rows:
-            docs_with_any_pointer.add(ptr_row.doc_uid)
-            if int(ptr_row.generation) == active_generation:
-                pointers_for_gen[ptr_row.doc_uid] = ptr_row
-
-        resolved_builds: dict[str, tuple[KbDocument, int, str]] = {}
-        for doc in docs:
-            if not is_lifecycle_visible(doc, include_abolished=include_abolished, today=resolved_today):
-                continue
-            ptr_match = pointers_for_gen.get(doc.doc_uid)
-            if ptr_match is not None and ptr_match.active_build_uid and int(ptr_match.active_doc_version or 0) > 0:
-                resolved_builds[doc.doc_uid] = (doc, int(ptr_match.active_doc_version), str(ptr_match.active_build_uid))
-            elif doc.doc_uid not in docs_with_any_pointer and active_generation == 1 and doc.active_build_uid and int(doc.active_version or 0) > 0:
-                resolved_builds[doc.doc_uid] = (doc, int(doc.active_version), str(doc.active_build_uid))
-
-        if not resolved_builds:
-            return {}
-
-        build_uids = sorted({build_uid for _, _, build_uid in resolved_builds.values()})
-        build_rows: list[KbDocBuild] = []
-        for build_batch in _iter_id_batches(build_uids):
-            batch_builds = (
-                (
-                    await db.execute(
-                        select(KbDocBuild).where(
-                            KbDocBuild.tenant_id == tenant_id,
-                            KbDocBuild.kb_id == kb_id,
-                            KbDocBuild.build_uid.in_(build_batch),
-                        ),
-                    )
-                )
-                .scalars()
-                .all()
-            )
-            build_rows.extend(batch_builds)
-        build_by_uid = {row.build_uid: row for row in build_rows}
+            joined_rows = list((await db.execute(base_stmt)).all())
     except (SQLAlchemyError, OSError) as exc:
         raise_pg_unavailable(exc, stage="query_visible_documents_batch", trace_id=trace_id)
 
-    visible: dict[str, VisibleDocumentRef] = {}
-    for doc_uid, (doc, active_version, active_build_uid) in resolved_builds.items():
-        build = build_by_uid.get(active_build_uid)
-        docpack_key = (build.docpack_object_key if build is not None and build.docpack_object_key else None) or doc.docpack_object_key
-        raw_key = (build.raw_object_key if build is not None and build.raw_object_key else None) or doc.raw_object_key
-        visible[doc_uid] = VisibleDocumentRef(
+    for doc, active_version, active_build_uid, build_docpack_key, build_raw_key in joined_rows:
+        if not active_build_uid or int(active_version or 0) <= 0:
+            continue
+        if not is_lifecycle_visible(doc, include_abolished=include_abolished, today=resolved_today):
+            continue
+        docpack_key = (build_docpack_key or None) or doc.docpack_object_key
+        raw_key = (build_raw_key or None) or doc.raw_object_key
+        visible[doc.doc_uid] = VisibleDocumentRef(
             doc=doc,
             tenant_id=tenant_id,
             kb_id=kb_id,
-            doc_uid=doc_uid,
+            doc_uid=doc.doc_uid,
             active_generation=active_generation,
-            active_version=active_version,
-            active_build_uid=active_build_uid,
+            active_version=int(active_version),
+            active_build_uid=str(active_build_uid),
             lifecycle_status=str(doc.lifecycle_status),
             docpack_object_key=docpack_key,
             raw_object_key=raw_key,
