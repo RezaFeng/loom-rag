@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from app.core.enums import OntologyReviewStatus, OntologyVerifyVerdict
-from app.ontology.ast_evaluator import evaluate_ast_expression, extract_expression_slots
+from app.ontology.ast_evaluator import UNKNOWN, compare_unit_values, evaluate_ast_expression, extract_expression_slots
 
 # 仅允许已上线生效档位参与求值：DRAFT / CANDIDATE / REJECTED / SUPERSEDED 严禁生效。
 _ENFORCED_STATUSES = frozenset({OntologyReviewStatus.ENFORCED.value, OntologyReviewStatus.APPROVED.value})
@@ -105,22 +105,15 @@ def _eval_condition_list(
                 missing.append(slot)
             saw_unknown = True
             continue
-        actual = facts[slot]
-        expr_op = {
-            "eq": "==",
-            "ne": "!=",
-            "gt": ">",
-            "gte": ">=",
-            "lt": "<",
-            "lte": "<=",
-            "in": "in",
-            "not_in": "not in",
-        }.get(op, "==")
-        res = evaluate_ast_expression(f"lhs_val {expr_op} rhs_val", {"lhs_val": actual, "rhs_val": expected})
-        if res.is_false:
-            return (False, missing)
-        if res.is_unknown:
+        if expected is None:
             saw_unknown = True
+            continue
+        actual = facts[slot]
+        cmp_res = compare_unit_values(op, actual, expected)
+        if cmp_res is UNKNOWN:
+            saw_unknown = True
+        elif not bool(cmp_res):
+            return (False, missing)
     return (None if saw_unknown else True, missing)
 
 
@@ -440,19 +433,40 @@ def evaluate_process_verification(
         status, rule_missing, expr_display = _eval_single_rule(rule, facts)
         evaluated_items.append((rule, status, rule_missing, expr_display))
 
-    def _rule_slots(r: ExecutableRuleSpec) -> set[str]:
+    def _compute_rule_slots(r: ExecutableRuleSpec) -> frozenset[str]:
         slots = set(extract_expression_slots(r.expression or ""))
         for cond in r.all_of:
             field_name = str(cond.get("field") or cond.get("slot") or "").strip()
             if field_name:
                 slots.add(field_name)
-        return slots
+        return frozenset(slots)
 
     # 检测同级矛盾（相同 precedence 且一方 PASSED 一方 VIOLATED，均属 ENFORCED）与跨级细则覆盖总则
     enforced_evals = [(r, st, ms, ex) for r, st, ms, ex in evaluated_items if r.review_status in _ENFORCED_STATUSES]
-    passed_enforced_rules = [(r, _rule_slots(r)) for r, st, _, _ in enforced_evals if st == "PASSED"]
+    slots_by_rule_uid: dict[str, frozenset[str]] = {r.rule_uid: _compute_rule_slots(r) for r, _st, _ms, _ex in enforced_evals}
 
-    # 按 precedence 分组检测同级冲突（同一动作下同级规则同时出现 PASSED 与 VIOLATED）
+    # 预建已通过强制规则的最高优先级索引（O(1) 判定高优先级专项细则覆盖低优先级总则）
+    max_prec_by_override_uid: dict[str, int] = {}
+    max_prec_by_subject_ref: dict[str, int] = {}
+    max_prec_by_slot: dict[str, int] = {}
+    for r, st, _, _ in enforced_evals:
+        if st != "PASSED":
+            continue
+        r_prec = int(r.precedence)
+        if r.overrides_rule_uid:
+            prev = max_prec_by_override_uid.get(r.overrides_rule_uid)
+            if prev is None or r_prec > prev:
+                max_prec_by_override_uid[r.overrides_rule_uid] = r_prec
+        if r.subject_ref:
+            prev = max_prec_by_subject_ref.get(r.subject_ref)
+            if prev is None or r_prec > prev:
+                max_prec_by_subject_ref[r.subject_ref] = r_prec
+        for slot in slots_by_rule_uid[r.rule_uid]:
+            prev = max_prec_by_slot.get(slot)
+            if prev is None or r_prec > prev:
+                max_prec_by_slot[slot] = r_prec
+
+    # 按 precedence 分组并使用槽位倒排索引检测同级冲突（同一动作下同级规则同时出现 PASSED 与 VIOLATED）
     by_prec: dict[int, list[tuple[ExecutableRuleSpec, str]]] = {}
     for r, st, _, _ in enforced_evals:
         if st in {"PASSED", "VIOLATED"}:
@@ -462,34 +476,54 @@ def evaluate_process_verification(
         passed_rules = [r for r, st in group if st == "PASSED"]
         violated_rules = [r for r, st in group if st == "VIOLATED"]
         if passed_rules and violated_rules:
-            # 若存在共享变量槽位才视为同主题矛盾
+            violated_by_slot: dict[str, list[int]] = {}
+            wildcard_violated: list[int] = []
+            for vr_idx, vr in enumerate(violated_rules):
+                vr_slots = slots_by_rule_uid[vr.rule_uid]
+                if not vr_slots:
+                    wildcard_violated.append(vr_idx)
+                else:
+                    for slot in vr_slots:
+                        violated_by_slot.setdefault(slot, []).append(vr_idx)
+
             for pr in passed_rules:
-                pr_slots = _rule_slots(pr)
-                for vr in violated_rules:
-                    vr_slots = _rule_slots(vr)
-                    if not pr_slots or not vr_slots or (pr_slots & vr_slots):
-                        conflicts.append(
-                            {
-                                "conflict_kind": "SAME_LEVEL_CONTRADICTION",
-                                "precedence": prec_level,
-                                "rules": [
-                                    {
-                                        "rule_uid": pr.rule_uid,
-                                        "rule_code": pr.rule_code,
-                                        "result": "PASSED",
-                                        "doc_uid": pr.doc_uid,
-                                        "evidence_refs": list(pr.evidence_refs),
-                                    },
-                                    {
-                                        "rule_uid": vr.rule_uid,
-                                        "rule_code": vr.rule_code,
-                                        "result": "VIOLATED",
-                                        "doc_uid": vr.doc_uid,
-                                        "evidence_refs": list(vr.evidence_refs),
-                                    },
-                                ],
-                            },
-                        )
+                pr_slots = slots_by_rule_uid[pr.rule_uid]
+                if not pr_slots:
+                    matched_vr_indices: Sequence[int] = range(len(violated_rules))
+                else:
+                    matched_set: set[int] = set(wildcard_violated)
+                    for slot in pr_slots:
+                        slot_hits = violated_by_slot.get(slot)
+                        if slot_hits:
+                            matched_set.update(slot_hits)
+                    if not matched_set:
+                        continue
+                    matched_vr_indices = sorted(matched_set)
+
+                for vr_idx in matched_vr_indices:
+                    vr = violated_rules[vr_idx]
+                    conflicts.append(
+                        {
+                            "conflict_kind": "SAME_LEVEL_CONTRADICTION",
+                            "precedence": prec_level,
+                            "rules": [
+                                {
+                                    "rule_uid": pr.rule_uid,
+                                    "rule_code": pr.rule_code,
+                                    "result": "PASSED",
+                                    "doc_uid": pr.doc_uid,
+                                    "evidence_refs": list(pr.evidence_refs),
+                                },
+                                {
+                                    "rule_uid": vr.rule_uid,
+                                    "rule_code": vr.rule_code,
+                                    "result": "VIOLATED",
+                                    "doc_uid": vr.doc_uid,
+                                    "evidence_refs": list(vr.evidence_refs),
+                                },
+                            ],
+                        },
+                    )
 
     # 汇总规则解释轨迹与最终裁决
     any_enforced_active = process_is_enforced
@@ -500,11 +534,12 @@ def evaluate_process_verification(
 
         # 专项细则（更高 precedence 且 PASSED，且共享槽位/同主题/显式 overrides_rule_uid）覆盖低优先级总则
         if is_enforced and status == "VIOLATED":
-            cur_slots = _rule_slots(rule)
-            is_overridden_by_higher = any(
-                int(pr.precedence) > int(rule.precedence)
-                and (pr.overrides_rule_uid == rule.rule_uid or (bool(pr.subject_ref) and pr.subject_ref == rule.subject_ref) or bool(pr_slots & cur_slots))
-                for pr, pr_slots in passed_enforced_rules
+            cur_slots = slots_by_rule_uid[rule.rule_uid]
+            rule_prec = int(rule.precedence)
+            is_overridden_by_higher = (
+                max_prec_by_override_uid.get(rule.rule_uid, rule_prec) > rule_prec
+                or (bool(rule.subject_ref) and max_prec_by_subject_ref.get(rule.subject_ref, rule_prec) > rule_prec)
+                or any(max_prec_by_slot.get(slot, rule_prec) > rule_prec for slot in cur_slots)
             )
             if is_overridden_by_higher:
                 explain.append(

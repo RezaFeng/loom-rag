@@ -43,6 +43,7 @@ from app.pipelines.haystack_runtime import (
     build_haystack_pipeline,
     chunk_record_to_haystack_document,
     haystack_document_to_chunk_record,
+    unwrap_stage_payload,
 )
 from app.pipelines.registry import OperatorRegistry, OperatorResourceBudget, OperatorSpec
 from app.pipelines.templates import DEFAULT_HYBRID_RETRIEVE_PIPELINE
@@ -123,7 +124,7 @@ def test_build_haystack_async_and_sync_pipelines_wire_all_nodes_and_edges() -> N
         data={PIPELINE_INPUT_NODE_ID: {"payload": "archive-search"}},
         include_outputs_from={"lexical"},
     )
-    assert sync_result["lexical"]["payload"] == ["hit:plan:archive-search"]
+    assert unwrap_stage_payload(sync_result["lexical"]["payload"]) == ["hit:plan:archive-search"]
 
 
 def test_chunk_record_haystack_document_round_trip_preserves_all_fields() -> None:

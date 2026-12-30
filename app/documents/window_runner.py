@@ -273,11 +273,10 @@ class CrossWindowState:
 
 
 def _estimate_node_bytes(node: DOMNode) -> int:
-    """估算单个原始 DOMNode 的 UTF-8 文本与表格单元格字节体积。"""
+    """估算单个原始 DOMNode 的 UTF-8 文本字节体积（避免展开整张 TableGrid 矩阵）。"""
     total = len(node.title.encode("utf-8")) + len(node.text.encode("utf-8"))
-    if node.table_grid is not None:
-        for row in node.table_grid.to_expanded_rows():
-            total += sum(len(cell.encode("utf-8")) for cell in row)
+    if not node.text and node.table_grid is not None:
+        total += sum(len(cell.text.encode("utf-8")) for cell in node.table_grid.cells)
     return total
 
 
@@ -634,8 +633,68 @@ def _extract_kv_pair_from_row(
     return None
 
 
-def split_kv_header_and_detail_grid(grid: TableGrid) -> tuple[dict[str, str] | None, TableGrid]:
-    """基于显式 TableGrid 检测表单 KV 表头与多列明细表变点并解耦。"""
+def _serialize_dom_node_compact(
+    node: DOMNode,
+    *,
+    cache: dict[str, dict[str, Any]],
+    dirty_ids: set[str],
+) -> dict[str, Any]:
+    """将 DOMNode 增量序列化为紧凑检查点字典（省略默认值字段并复用未变更子树缓存）。"""
+    if node.node_id not in dirty_ids:
+        cached = cache.get(node.node_id)
+        if cached is not None:
+            return cached
+
+    payload: dict[str, Any] = {
+        "node_id": node.node_id,
+        "kind": node.kind,
+    }
+    if node.parent_id is not None:
+        payload["parent_id"] = node.parent_id
+    if node.title:
+        payload["title"] = node.title
+    if node.text:
+        payload["text"] = node.text
+    if node.level:
+        payload["level"] = node.level
+    if node.layer != ContentLayer.BODY:
+        payload["layer"] = str(node.layer)
+    if node.page_no != 1:
+        payload["page_no"] = node.page_no
+    eff_bbox = node.body_bbox if node.body_bbox is not None else node.bbox
+    if eff_bbox != [0, 0, 1000, 1000]:
+        payload["bbox"] = list(eff_bbox)
+    if node.body_bbox is not None:
+        payload["body_bbox"] = list(node.body_bbox)
+    if node.group_bbox is not None:
+        payload["group_bbox"] = list(node.group_bbox)
+    if node.polygon is not None:
+        payload["polygon"] = [list(pt) for pt in node.polygon]
+    if node.precision != BBoxPrecision.EXACT_ELEMENT:
+        payload["precision"] = str(node.precision)
+    if node.table_grid is not None:
+        payload["table_grid"] = node.table_grid.to_dict()
+    if node.kv_header is not None:
+        payload["kv_header"] = dict(node.kv_header)
+    if node.asset_ref:
+        payload["asset_ref"] = node.asset_ref
+    if node.style_name:
+        payload["style_name"] = node.style_name
+    if node.font_size_pt is not None:
+        payload["font_size_pt"] = float(node.font_size_pt)
+    if node.is_bold:
+        payload["is_bold"] = True
+    if node.meta:
+        payload["meta"] = dict(node.meta)
+    if node.children:
+        payload["children"] = [_serialize_dom_node_compact(child, cache=cache, dirty_ids=dirty_ids) for child in node.children]
+
+    cache[node.node_id] = payload
+    return payload
+
+
+def _split_kv_header_full_fallback(grid: TableGrid) -> tuple[dict[str, str] | None, TableGrid]:
+    """对单元格无序的 TableGrid 回退全量展开方式检测 KV 表头与明细表变点。"""
     rows = grid.to_expanded_rows()
     grouped: dict[int, list[dict[str, Any]]] = {}
     for cell in grid.cells:
@@ -662,6 +721,99 @@ def split_kv_header_and_detail_grid(grid: TableGrid) -> tuple[dict[str, str] | N
     remaining_rows = rows[kv_end:]
     if kv_end >= 1 and len(remaining_rows) >= 2 and all(len(row) >= 3 for row in remaining_rows):
         header_distinct = {cell.strip() for cell in remaining_rows[0] if cell.strip()}
+        if len(header_distinct) >= 3:
+            kv_header: dict[str, str] = {clean_key: value for clean_key, value in kv_pairs if clean_key}
+            remaining_grid = grid.slice_rows(kv_end)
+            if remaining_grid is not None:
+                return kv_header, remaining_grid
+    return None, grid
+
+
+def split_kv_header_and_detail_grid(grid: TableGrid) -> tuple[dict[str, str] | None, TableGrid]:
+    """基于显式 TableGrid 从第 0 行起惰性检测表单 KV 表头与多列明细表变点并解耦（非 KV 大表 O(C) 早停）。"""
+    if grid.num_rows < 3 or grid.num_cols < 3:
+        return None, grid
+
+    num_cols = grid.num_cols
+    cells = grid.cells
+    total_cells = len(cells)
+
+    # 先惰性展开第 0 行（O(C) 早停），若第 0 行非 KV 立即返回
+    row0 = [""] * num_cols
+    row0_seen = [False] * num_cols
+    row0_covered = 0
+    row0_specs: list[TableCellSpec] = []
+    for cell in cells:
+        if cell.row != 0:
+            if row0_covered >= num_cols:
+                break
+            continue
+        row0_specs.append(cell)
+        for c in range(cell.col, min(num_cols, cell.col + cell.col_span)):
+            if not row0_seen[c]:
+                row0_seen[c] = True
+                row0_covered += 1
+            if not row0[c]:
+                row0[c] = cell.text
+        if row0_covered >= num_cols:
+            break
+
+    row0_span_map = {
+        0: [{"row": c.row, "col": c.col, "text": c.text, "colspan": c.col_span, "rowspan": c.row_span} for c in sorted(row0_specs, key=lambda item: item.col)],
+    }
+    first_pair = _extract_kv_pair_from_row(row0, row_index=0, span_cells_by_row=row0_span_map)
+    if first_pair is None:
+        return None, grid
+
+    # 第 0 行为 KV 时按行游标惰性扫描至变点行（不展开剩余数万明细行）
+    active_vspans: list[TableCellSpec] = []
+    cell_cursor = 0
+    kv_pairs: list[tuple[str, str]] = []
+    kv_end = 0
+    header_row_at_break: list[str] | None = None
+
+    for r_idx in range(grid.num_rows):
+        row_vals = [""] * num_cols
+        still_active: list[TableCellSpec] = []
+        for span_cell in active_vspans:
+            if span_cell.row + span_cell.row_span > r_idx:
+                for c in range(span_cell.col, min(num_cols, span_cell.col + span_cell.col_span)):
+                    if not row_vals[c]:
+                        row_vals[c] = span_cell.text
+                if span_cell.row + span_cell.row_span > r_idx + 1:
+                    still_active.append(span_cell)
+        active_vspans = still_active
+
+        row_specs: list[TableCellSpec] = []
+        while cell_cursor < total_cells and cells[cell_cursor].row <= r_idx:
+            cur_cell = cells[cell_cursor]
+            if cur_cell.row < r_idx:
+                return _split_kv_header_full_fallback(grid)
+            row_specs.append(cur_cell)
+            for c in range(cur_cell.col, min(num_cols, cur_cell.col + cur_cell.col_span)):
+                if not row_vals[c]:
+                    row_vals[c] = cur_cell.text
+            if cur_cell.row + cur_cell.row_span > r_idx + 1:
+                active_vspans.append(cur_cell)
+            cell_cursor += 1
+
+        if cell_cursor < total_cells and cells[cell_cursor].row < r_idx:
+            return _split_kv_header_full_fallback(grid)
+
+        row_span_map = {
+            r_idx: [
+                {"row": c.row, "col": c.col, "text": c.text, "colspan": c.col_span, "rowspan": c.row_span} for c in sorted(row_specs, key=lambda item: item.col)
+            ],
+        }
+        pair = _extract_kv_pair_from_row(row_vals, row_index=r_idx, span_cells_by_row=row_span_map)
+        if pair is None:
+            header_row_at_break = row_vals
+            break
+        kv_pairs.append(pair)
+        kv_end += 1
+
+    if kv_end >= 1 and (grid.num_rows - kv_end) >= 2 and header_row_at_break is not None:
+        header_distinct = {cell.strip() for cell in header_row_at_break if cell.strip()}
         if len(header_distinct) >= 3:
             kv_header: dict[str, str] = {clean_key: value for clean_key, value in kv_pairs if clean_key}
             remaining_grid = grid.slice_rows(kv_end)
@@ -774,6 +926,9 @@ class _WindowedDOMAccumulator:
         self.inferred_title: str | None = doc_title if doc_title is not None else (raw_dom.doc_title or None)
         self.vision_applied = False
         self._window_emitted_nodes: list[dict[str, Any]] = []
+        self._dirty_open_table: DOMNode | None = None
+        self._serialized_cache: dict[str, dict[str, Any]] = {}
+        self._dirty_node_ids: set[str] = set()
         self._nodes_by_page: dict[int, list[DOMNode]] = {}
         for raw_node in raw_dom.root_nodes:
             self._nodes_by_page.setdefault(raw_node.page_no, []).append(raw_node)
@@ -804,6 +959,20 @@ class _WindowedDOMAccumulator:
             },
         )
 
+    def _mark_node_dirty(self, node: DOMNode) -> None:
+        """标记节点及当前标题栈上的全部祖先为脏节点，以支持增量检查点子树缓存复用。"""
+        self._dirty_node_ids.add(node.node_id)
+        for ancestor in self.state.heading_stack:
+            self._dirty_node_ids.add(ancestor.node_id)
+
+    def _flush_open_table_text(self) -> None:
+        """延迟刷新已拼接续表的展示文本（避免每拼接一页重渲染整表）。"""
+        table_node = self._dirty_open_table
+        if table_node is not None and table_node.table_grid is not None:
+            table_node.text = "\n".join(" | ".join(row) for row in table_node.table_grid.to_expanded_rows())
+            self._mark_node_dirty(table_node)
+        self._dirty_open_table = None
+
     def _attach_node(self, node: DOMNode) -> None:
         """将新节点挂载至当前活动标题栈顶或根节点列表。"""
         if self.state.heading_stack:
@@ -813,16 +982,19 @@ class _WindowedDOMAccumulator:
         else:
             node.parent_id = None
             self.root_nodes.append(node)
+        self._mark_node_dirty(node)
         self._record_emitted(node)
 
     def _append_isolated_node(self, node: DOMNode) -> None:
         """将隔离层节点直接挂载至根节点列表并记录增量摘要。"""
         node.parent_id = None
         self.root_nodes.append(node)
+        self._dirty_node_ids.add(node.node_id)
         self._record_emitted(node)
 
     def _clear_open_table(self) -> None:
-        """关闭当前跨页开放表格上下文。"""
+        """关闭当前跨页开放表格上下文并按需刷新延迟渲染的表文本。"""
+        self._flush_open_table_text()
         self.state.open_table = None
 
     def _push_heading(
@@ -931,27 +1103,25 @@ class _WindowedDOMAccumulator:
             return False
 
         prev_grid = open_table.table_grid
-        prev_rows = prev_grid.to_expanded_rows()
-        detail_rows = detail_grid.to_expanded_rows()
-        if not prev_rows or not detail_rows:
-            return False
-        prev_header = prev_rows[0]
-        if not prev_header:
+        prev_header = prev_grid.header_row_expanded()
+        detail_header = detail_grid.header_row_expanded()
+        if not prev_header or not detail_header:
             return False
 
         explicit_continuation = is_continuation_hint or _is_continuation_caption(explicit_title)
-        first_row_repeats_header = len(detail_rows[0]) == len(prev_header) and _rows_equal(detail_rows[0], prev_header)
-        incoming_vmerge = _grid_vmerge_coords(detail_grid)
-        first_row_continues_vmerge = len(detail_rows[0]) == len(prev_header) and (
-            (bool(detail_rows[0]) and detail_rows[0][0].strip() == "^") or any(r_idx == 0 for r_idx, _c_idx in incoming_vmerge)
+        first_row_repeats_header = len(detail_header) == len(prev_header) and _rows_equal(detail_header, prev_header)
+        has_row0_caret = (bool(detail_header) and detail_header[0].strip() == "^") or (
+            not detail_grid.explicit_vmerge_only and any(val.strip() == "^" for val in detail_header)
         )
+        first_row_continues_vmerge = len(detail_header) == len(prev_header) and has_row0_caret
         if not explicit_continuation and not first_row_repeats_header and not first_row_continues_vmerge:
             return False
 
         start_idx = 1 if first_row_repeats_header else 0
         if start_idx < detail_grid.num_rows:
             open_table.table_grid = _ensure_grid_row_pages(prev_grid.append_grid(detail_grid, skip_leading_rows=start_idx, page_no=page_no), page_no)
-            open_table.text = "\n".join(" | ".join(row) for row in open_table.table_grid.to_expanded_rows())
+            self._dirty_open_table = open_table
+            self._mark_node_dirty(open_table)
         self.state.open_table_last_page = page_no
         return True
 
@@ -1698,7 +1868,14 @@ class _WindowedDOMAccumulator:
                     )
         else:
             page_text = page.raw_text
-            is_garbled, bad_ratio, cjk_cov = probe_text_garbled(page_text)
+            if page.probe is not None:
+                is_garbled = page.probe.is_garbled
+                bad_ratio = page.probe.bad_char_ratio
+                cjk_cov = page.probe.cjk_coverage
+                cached_visible_chars: int | None = page.probe.visible_chars
+            else:
+                is_garbled, bad_ratio, cjk_cov = probe_text_garbled(page_text)
+                cached_visible_chars = None
             if is_garbled and resolved_vision is not None and resolved_vision.nodes and self._apply_vision_resolution(page, resolved_vision):
                 pass
             elif is_garbled and ocr_text:
@@ -1721,7 +1898,7 @@ class _WindowedDOMAccumulator:
             elif is_garbled and resolved_vision is not None and self._apply_vision_resolution(page, resolved_vision):
                 pass
             else:
-                visible_chars = len(re.sub(r"\s+", "", page_text))
+                visible_chars = cached_visible_chars if cached_visible_chars is not None else len(re.sub(r"\s+", "", page_text))
                 self.page_probes.append(
                     PageProbeReport(
                         page_no=page_index,
@@ -1784,7 +1961,8 @@ class _WindowedDOMAccumulator:
         checkpoints: Sequence[dict[str, Any]],
         nodes_before: int,
     ) -> dict[str, Any]:
-        """导出完整可续跑的窗口检查点快照（含跨窗状态、节点树与本窗增量节点/页）。"""
+        """导出完整可续跑的紧凑增量窗口检查点快照（复用未变更子树缓存并省略默认值字段）。"""
+        self._flush_open_table_text()
         window_page_set = set(plan.page_nos)
         emitted_window_nodes = list(self._window_emitted_nodes)
         if not emitted_window_nodes and self.state.node_counter > nodes_before:
@@ -1801,6 +1979,8 @@ class _WindowedDOMAccumulator:
                 if node.page_no in window_page_set
             )
         emitted_pages = [asdict(probe) for probe in self.page_probes if probe.page_no in window_page_set]
+        compact_roots = [_serialize_dom_node_compact(node, cache=self._serialized_cache, dirty_ids=self._dirty_node_ids) for node in self.root_nodes]
+        self._dirty_node_ids.clear()
         return {
             "schema_version": "window_checkpoint/v1",
             "window_idx": plan.window_index,
@@ -1809,7 +1989,7 @@ class _WindowedDOMAccumulator:
             "page_nos": list(plan.page_nos),
             "cross_window_state": self.state.to_dict(),
             "inferred_title": self.inferred_title,
-            "root_nodes": [node.to_tree_dict() for node in self.root_nodes],
+            "root_nodes": compact_roots,
             "page_probes": [asdict(probe) for probe in self.page_probes],
             "warnings": list(self.warnings),
             "body_text_parts": list(self.body_text_parts),
@@ -1822,6 +2002,9 @@ class _WindowedDOMAccumulator:
 
     def restore_checkpoint_state(self, payload: dict[str, Any]) -> list[dict[str, Any]]:
         """从持久化的窗口检查点快照完整恢复累积器状态与历史窗口摘要列表。"""
+        self._dirty_open_table = None
+        self._serialized_cache.clear()
+        self._dirty_node_ids.clear()
         raw_root_nodes = payload.get("root_nodes")
         if isinstance(raw_root_nodes, list):
             self.root_nodes = [_deserialize_dom_node(item) for item in raw_root_nodes if isinstance(item, dict)]
@@ -1869,6 +2052,7 @@ class _WindowedDOMAccumulator:
 
     def finalize(self) -> UnifiedDOM:
         """汇总全文通用结构元数据、跨文档血缘关系并输出最终 ``UnifiedDOM``（零硬编码业务标签）。"""
+        self._flush_open_table_text()
         body_full_text = "\n".join(part for part in self.body_text_parts if part)
         final_title = self.inferred_title or self.source.filename or "未命名文档"
         metadata_text = f"{final_title}\n{body_full_text}"
@@ -1908,8 +2092,12 @@ class _WindowedDOMAccumulator:
 
 
 def _find_window_vision_pages(window_pages: Sequence[DocumentPage]) -> list[int]:
-    """筛选窗口内需要视觉解析（扫描页或乱码页）的页码列表。"""
-    return [page.page_no for page in window_pages if page.is_scan_page or probe_text_garbled(page.raw_text)[0]]
+    """筛选窗口内需要视觉解析（扫描页或乱码页）的页码列表（优先复用 ``page.probe`` 结果）。"""
+    return [
+        page.page_no
+        for page in window_pages
+        if page.is_scan_page or (page.probe.is_garbled if page.probe is not None else probe_text_garbled(page.raw_text)[0])
+    ]
 
 
 class WindowedPassRunner:
@@ -1990,6 +2178,7 @@ class WindowedPassRunner:
                         resolved = await vision_resolver(page_no, page_bytes, page_mime)
                         if resolved is not None:
                             resolved_by_page[page_no] = resolved
+                        page_obj.image_bytes = None
 
             for page in window_pages:
                 accumulator.process_page(

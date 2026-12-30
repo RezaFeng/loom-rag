@@ -8,9 +8,10 @@ from __future__ import annotations
 
 import json
 import re
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Any, Protocol
 
 import xxhash
@@ -35,6 +36,7 @@ _HEADING_PREFIX_PATTERN = re.compile(
 )
 _WHITESPACE_PATTERN = re.compile(r"\s+")
 _CODE_FENCE_PATTERN = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
+_ASCII_ALNUM_LOWER: frozenset[str] = frozenset("abcdefghijklmnopqrstuvwxyz0123456789")
 
 
 @dataclass(frozen=True, slots=True)
@@ -173,14 +175,111 @@ def flatten_tag_facets(tags: Mapping[str, Sequence[str]]) -> list[str]:
     return facets
 
 
-def _phrase_matches_text(phrase: str, lowered_text: str) -> bool:
-    """判断单个规范名、别名或提示词是否在目标文本中大小写不敏感命中。"""
-    needle = phrase.strip().lower()
-    if not needle:
-        return False
-    if needle.isascii() and needle.isalnum():
-        return bool(re.search(rf"(?<![a-z0-9]){re.escape(needle)}(?![a-z0-9])", lowered_text))
-    return needle in lowered_text
+class _TaxonomyAhoCorasick:
+    """面向受控标签池的纯 Python Aho-Corasick 多模式自动机（支持 O(1) 英文词边界判定）。"""
+
+    __slots__ = ("_fail", "_goto", "_out", "_specs")
+
+    def __init__(self, normalized_pool: tuple[TaxonomyTagSpec, ...]) -> None:
+        """从已规范化排序的标签池编译确定性 Trie 与失败指针。"""
+        self._specs = normalized_pool
+        goto: list[dict[str, int]] = [{}]
+        raw_out: list[list[tuple[int, int, bool]]] = [[]]
+
+        for spec_idx, spec in enumerate(normalized_pool):
+            phrases = (spec.canonical_name, *spec.aliases, *spec.match_hints)
+            seen_needles: set[str] = set()
+            for phrase in phrases:
+                needle = phrase.strip().lower()
+                if not needle or needle in seen_needles:
+                    continue
+                seen_needles.add(needle)
+                needs_boundary = needle.isascii() and needle.isalnum()
+                state = 0
+                for ch in needle:
+                    nxt = goto[state].get(ch)
+                    if nxt is None:
+                        nxt = len(goto)
+                        goto[state][ch] = nxt
+                        goto.append({})
+                        raw_out.append([])
+                    state = nxt
+                raw_out[state].append((spec_idx, len(needle), needs_boundary))
+
+        fail: list[int] = [0] * len(goto)
+        queue: deque[int] = deque()
+        for nxt in goto[0].values():
+            fail[nxt] = 0
+            queue.append(nxt)
+
+        while queue:
+            r = queue.popleft()
+            for ch, u in goto[r].items():
+                queue.append(u)
+                state = fail[r]
+                while state != 0 and ch not in goto[state]:
+                    state = fail[state]
+                fail_state = goto[state].get(ch, 0)
+                fail[u] = fail_state
+                if raw_out[fail_state]:
+                    raw_out[u].extend(raw_out[fail_state])
+
+        self._goto = goto
+        self._fail = fail
+        self._out: list[tuple[tuple[int, int, bool], ...] | None] = [tuple(entries) if entries else None for entries in raw_out]
+
+    def match(self, lowered_text: str, *, max_per_dim: int = 3) -> dict[str, list[str]]:
+        """单次线性扫描文本，按标签池原始排序输出各维度命中规范名（语义与逐词边界正则完全一致）。"""
+        if not self._specs or not lowered_text:
+            return {}
+        goto = self._goto
+        fail = self._fail
+        out = self._out
+        alnum = _ASCII_ALNUM_LOWER
+        text_len = len(lowered_text)
+        state = 0
+        matched_spec_indices: set[int] = set()
+
+        for pos, ch in enumerate(lowered_text):
+            nxt = goto[state].get(ch)
+            if nxt is None:
+                while state != 0:
+                    state = fail[state]
+                    nxt = goto[state].get(ch)
+                    if nxt is not None:
+                        break
+                if nxt is None:
+                    state = 0
+                    continue
+            state = nxt
+            outputs = out[state]
+            if outputs is not None:
+                for spec_idx, needle_len, needs_boundary in outputs:
+                    if spec_idx in matched_spec_indices:
+                        continue
+                    if needs_boundary:
+                        start = pos - needle_len + 1
+                        if start > 0 and lowered_text[start - 1] in alnum:
+                            continue
+                        end = pos + 1
+                        if end < text_len and lowered_text[end] in alnum:
+                            continue
+                    matched_spec_indices.add(spec_idx)
+
+        if not matched_spec_indices:
+            return {}
+
+        matched: dict[str, list[str]] = {}
+        specs = self._specs
+        for spec_idx in sorted(matched_spec_indices):
+            spec = specs[spec_idx]
+            bucket = matched.get(spec.dimension)
+            if bucket is not None and len(bucket) >= max_per_dim:
+                continue
+            dim_list = matched.setdefault(spec.dimension, [])
+            if spec.canonical_name not in dim_list:
+                dim_list.append(spec.canonical_name)
+        return {dim: matched[dim] for dim in sorted(matched.keys()) if matched[dim]}
 
 
 def _normalize_taxonomy_pool(taxonomy_pool: Sequence[TaxonomyTagSpec]) -> list[TaxonomyTagSpec]:
@@ -203,9 +302,8 @@ def _normalize_taxonomy_pool(taxonomy_pool: Sequence[TaxonomyTagSpec]) -> list[T
     return [deduped[key] for key in sorted(deduped.keys())]
 
 
-def _compute_taxonomy_pool_digest(taxonomy_pool: Sequence[TaxonomyTagSpec]) -> str:
-    """对排序后的标签池定义计算确定性 xxhash64 摘要，用于缓存隔离。"""
-    normalized = _normalize_taxonomy_pool(taxonomy_pool)
+def _compute_normalized_pool_digest(normalized_pool: Sequence[TaxonomyTagSpec]) -> str:
+    """对已规范化排序的标签池计算确定性 xxhash64 摘要。"""
     payload = [
         {
             "d": spec.dimension,
@@ -213,10 +311,22 @@ def _compute_taxonomy_pool_digest(taxonomy_pool: Sequence[TaxonomyTagSpec]) -> s
             "a": list(spec.aliases),
             "h": list(spec.match_hints),
         }
-        for spec in normalized
+        for spec in normalized_pool
     ]
     serialized = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return str(xxhash.xxh64(serialized.encode("utf-8")).hexdigest())
+
+
+def _compute_taxonomy_pool_digest(taxonomy_pool: Sequence[TaxonomyTagSpec]) -> str:
+    """对排序后的标签池定义计算确定性 xxhash64 摘要，用于缓存隔离。"""
+    return _compute_normalized_pool_digest(_normalize_taxonomy_pool(taxonomy_pool))
+
+
+@lru_cache(maxsize=256)
+def _compile_taxonomy_automaton(pool_digest: str, normalized_pool: tuple[TaxonomyTagSpec, ...]) -> _TaxonomyAhoCorasick:
+    """按标签池摘要缓存已编译的 Aho-Corasick 多模式自动机。"""
+    del pool_digest
+    return _TaxonomyAhoCorasick(normalized_pool)
 
 
 def _match_taxonomy_pool(
@@ -224,22 +334,17 @@ def _match_taxonomy_pool(
     normalized_pool: Sequence[TaxonomyTagSpec],
     *,
     max_per_dim: int = 3,
+    automaton: _TaxonomyAhoCorasick | None = None,
 ) -> dict[str, list[str]]:
     """按配置标签池的规范名、别名与提示词在文本中执行确定性匹配。"""
     if not text.strip() or not normalized_pool:
         return {}
-    lowered = text.lower()
-    matched: dict[str, list[str]] = {}
-    for spec in normalized_pool:
-        bucket = matched.get(spec.dimension)
-        if bucket is not None and len(bucket) >= max_per_dim:
-            continue
-        phrases = (spec.canonical_name, *spec.aliases, *spec.match_hints)
-        if any(_phrase_matches_text(phrase, lowered) for phrase in phrases):
-            dim_list = matched.setdefault(spec.dimension, [])
-            if spec.canonical_name not in dim_list:
-                dim_list.append(spec.canonical_name)
-    return {dim: matched[dim] for dim in sorted(matched.keys()) if matched[dim]}
+    active_automaton = automaton
+    if active_automaton is None:
+        pool_tuple = tuple(normalized_pool)
+        pool_digest = _compute_normalized_pool_digest(pool_tuple)
+        active_automaton = _compile_taxonomy_automaton(pool_digest, pool_tuple)
+    return active_automaton.match(text.lower(), max_per_dim=max_per_dim)
 
 
 def _collect_node_subtree_text(node: DOMNode) -> str:
@@ -360,10 +465,14 @@ def tag_h1_sections(
             fallback_reason=None,
         )
 
+    pool_tuple = tuple(normalized_pool)
+    pool_digest = _compute_normalized_pool_digest(pool_tuple)
+    automaton = _compile_taxonomy_automaton(pool_digest, pool_tuple)
+
     section_results: list[SectionTagResult] = []
     merged_doc_tags: dict[str, list[str]] = {}
 
-    title_matches = _match_taxonomy_pool(title, normalized_pool, max_per_dim=5)
+    title_matches = _match_taxonomy_pool(title, pool_tuple, max_per_dim=5, automaton=automaton)
     title_section_defaults = {dim: vals[:3] for dim, vals in title_matches.items() if vals}
     for dim, vals in title_matches.items():
         bucket = merged_doc_tags.setdefault(dim, [])
@@ -373,7 +482,7 @@ def tag_h1_sections(
 
     for sec in coerced:
         sec_blob = f"{sec.heading}\n{sec.body}".strip()
-        sec_tags = _match_taxonomy_pool(sec_blob, normalized_pool, max_per_dim=3)
+        sec_tags = _match_taxonomy_pool(sec_blob, pool_tuple, max_per_dim=3, automaton=automaton)
         section_results.append(
             SectionTagResult(
                 heading=sec.heading,
@@ -429,8 +538,15 @@ def tag_dom_by_h1_sections(
 
 def _truncate_text_to_token_budget(text: str, token_budget: int) -> str:
     """按字符二分裁剪文本，确保估算 Token 数不超过给定预算。"""
-    cleaned = _WHITESPACE_PATTERN.sub(" ", text.strip())
-    if token_budget <= 0 or not cleaned:
+    if token_budget <= 0 or not text:
+        return ""
+    slice_limit = token_budget * 12
+    if len(text) > slice_limit:
+        pre_cleaned = _WHITESPACE_PATTERN.sub(" ", text[:slice_limit].strip())
+        cleaned = pre_cleaned if estimate_token_count(pre_cleaned) > token_budget + 1 else _WHITESPACE_PATTERN.sub(" ", text.strip())
+    else:
+        cleaned = _WHITESPACE_PATTERN.sub(" ", text.strip())
+    if not cleaned:
         return ""
     if estimate_token_count(cleaned) <= token_budget:
         return cleaned

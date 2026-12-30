@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import bisect
 import re
 import statistics
 from collections.abc import Sequence
@@ -981,36 +982,41 @@ def _bigram_dice_similarity(a: str, b: str) -> float:
     return (2.0 * overlap) / (len(grams_a) + len(grams_b))
 
 
-def _match_outline_entry(
+def _match_outline_entry_indexed(
     node_norm: str,
     node_prefix: str,
     outline_entries: Sequence[OutlineEntry],
     cursor: int,
+    indices_by_norm: dict[str, list[int]],
+    indices_by_prefix: dict[str, list[int]],
 ) -> int | None:
-    """在单调递增游标窗口内匹配正文节点与目录条目索引。"""
+    """使用哈希倒排表与 ``bisect_left`` 在单调递增游标窗口内匹配正文节点与目录条目索引。"""
     if not node_norm:
         return None
     total = len(outline_entries)
-    # 优先在前向窗口查找精确匹配，兼容极少数目录顺序微调回看 2 项
-    search_end = min(total, cursor + 25)
-    for idx in range(cursor, search_end):
-        if outline_entries[idx].norm_key == node_norm:
-            return idx
-    for idx in range(search_end, total):
-        if outline_entries[idx].norm_key == node_norm:
-            return idx
-    for idx in range(max(0, cursor - 2), cursor):
-        if outline_entries[idx].norm_key == node_norm:
-            return idx
+    norm_positions = indices_by_norm.get(node_norm)
+    if norm_positions is not None:
+        pos = bisect.bisect_left(norm_positions, cursor)
+        if pos < len(norm_positions):
+            return norm_positions[pos]
+        if cursor > 0:
+            back_start = max(0, cursor - 2)
+            back_pos = bisect.bisect_left(norm_positions, back_start)
+            if back_pos < len(norm_positions) and norm_positions[back_pos] < cursor:
+                return norm_positions[back_pos]
 
-    # 编号前缀完全一致且去前缀后二元组相似度 >= 0.85 时允许近似对齐
     if node_prefix:
-        for idx in range(cursor, search_end):
-            entry = outline_entries[idx]
-            if entry.num_prefix and entry.num_prefix == node_prefix:
-                sim = _bigram_dice_similarity(node_norm, entry.norm_key)
-                if sim >= 0.85:
+        pref_positions = indices_by_prefix.get(node_prefix)
+        if pref_positions is not None:
+            search_end = min(total, cursor + 25)
+            pos = bisect.bisect_left(pref_positions, cursor)
+            while pos < len(pref_positions):
+                idx = pref_positions[pos]
+                if idx >= search_end:
+                    break
+                if _bigram_dice_similarity(node_norm, outline_entries[idx].norm_key) >= 0.85:
                     return idx
+                pos += 1
     return None
 
 
@@ -1023,9 +1029,15 @@ def _calibrate_stream_with_outline(
     if len(outline_entries) < 3:
         return 0, matched_node_ids
 
-    # 预扫描计算目录在正文中的锚点命中率，判定 FULL / SKELETON / IGNORE
-    probe_cursor = 0
-    probe_hits = 0
+    indices_by_norm: dict[str, list[int]] = {}
+    indices_by_prefix: dict[str, list[int]] = {}
+    for idx, entry in enumerate(outline_entries):
+        if entry.norm_key:
+            indices_by_norm.setdefault(entry.norm_key, []).append(idx)
+        if entry.num_prefix:
+            indices_by_prefix.setdefault(entry.num_prefix, []).append(idx)
+
+    candidates: list[tuple[DOMNode, str, str, str, str]] = []
     for node in stream_nodes:
         if node.layer != ContentLayer.BODY or node.kind not in ("heading", "paragraph"):
             continue
@@ -1033,8 +1045,14 @@ def _calibrate_stream_with_outline(
         if not disp or "\n" in disp or _visible_char_len(disp) > 68 or _ends_with_sentence_punctuation(disp):
             continue
         norm = _build_norm_key(disp)
-        prefix, _, _ = _infer_prefix_and_level(disp)
-        hit_idx = _match_outline_entry(norm, prefix, outline_entries, probe_cursor)
+        prefix, _, family = _infer_prefix_and_level(disp)
+        candidates.append((node, disp, norm, prefix, family))
+
+    # 预扫描计算目录在正文中的锚点命中率，判定 FULL / SKELETON / IGNORE
+    probe_cursor = 0
+    probe_hits = 0
+    for _node, _disp, norm, prefix, _family in candidates:
+        hit_idx = _match_outline_entry_indexed(norm, prefix, outline_entries, probe_cursor, indices_by_norm, indices_by_prefix)
         if hit_idx is not None:
             probe_hits += 1
             if hit_idx >= probe_cursor:
@@ -1049,16 +1067,8 @@ def _calibrate_stream_with_outline(
 
     calibrated_count = 0
     cursor = 0
-    for node in stream_nodes:
-        if node.layer != ContentLayer.BODY or node.kind not in ("heading", "paragraph"):
-            continue
-        disp = _node_display_text(node)
-        if not disp or "\n" in disp or _visible_char_len(disp) > 68 or _ends_with_sentence_punctuation(disp):
-            continue
-
-        norm = _build_norm_key(disp)
-        prefix, _, family = _infer_prefix_and_level(disp)
-        hit_idx = _match_outline_entry(norm, prefix, outline_entries, cursor)
+    for node, disp, norm, prefix, family in candidates:
+        hit_idx = _match_outline_entry_indexed(norm, prefix, outline_entries, cursor, indices_by_norm, indices_by_prefix)
         if hit_idx is not None:
             entry = outline_entries[hit_idx]
             matched_node_ids.add(node.node_id)

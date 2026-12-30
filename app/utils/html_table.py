@@ -13,7 +13,12 @@ from dataclasses import dataclass
 from typing import Any
 
 from lxml import html as lxml_html
-from PIL import Image
+from PIL import Image, ImageChops
+
+_SEAL_R_MASK_LUT: tuple[int, ...] = tuple(255 if v >= 140 else 0 for v in range(256))
+_SEAL_DIFF_MASK_LUT: tuple[int, ...] = tuple(255 if v >= 55 else 0 for v in range(256))
+_SEAL_MAXGB_MASK_LUT: tuple[int, ...] = tuple(255 if v < 175 else 0 for v in range(256))
+_SEAL_LIFT_LUT: tuple[int, ...] = tuple(min(255, int(v * 0.92 + 20)) for v in range(256))
 
 
 def _parse_positive_span(raw_val: Any) -> int:
@@ -222,6 +227,29 @@ class TableGrid:
             explicit_vmerge_only=kept.explicit_vmerge_only,
         )
 
+    def header_row_expanded(self) -> list[str]:
+        """以 O(C) 复杂度返回表格第 0 行展开后的单元格文本列表，避免整表矩阵分配。"""
+        if self.num_rows <= 0 or self.num_cols <= 0:
+            return []
+        row0 = [""] * self.num_cols
+        seen_cols = [False] * self.num_cols
+        covered = 0
+        for cell in self.cells:
+            if cell.row != 0:
+                if covered >= self.num_cols:
+                    break
+                continue
+            end_col = min(self.num_cols, cell.col + cell.col_span)
+            for c in range(cell.col, end_col):
+                if not seen_cols[c]:
+                    seen_cols[c] = True
+                    covered += 1
+                if not row0[c]:
+                    row0[c] = cell.text
+            if covered >= self.num_cols:
+                break
+        return row0
+
     def append_grid(self, other: TableGrid, *, skip_leading_rows: int = 0, page_no: int = 1) -> TableGrid:
         """将后续续表网格拼接至当前网格并保留合并拓扑与逐行页码。
 
@@ -230,17 +258,15 @@ class TableGrid:
         """
         skip = max(0, min(skip_leading_rows, other.num_rows))
         base_cells: list[TableCellSpec] = list(self.cells)
-        pos_to_idx: dict[tuple[int, int], int] = {}
-        for idx, cell in enumerate(base_cells):
-            for r in range(cell.row, min(self.num_rows, cell.row + cell.row_span)):
-                for c in range(cell.col, min(self.num_cols, cell.col + cell.col_span)):
-                    pos_to_idx[(r, c)] = idx
         incoming: list[TableCellSpec] = []
+        has_caret = False
         for cell in other.cells:
             if cell.row + cell.row_span <= skip:
                 continue
             new_row = self.num_rows + max(cell.row, skip) - skip
             row_span = cell.row_span - max(0, skip - cell.row)
+            if cell.text.strip() == "^":
+                has_caret = True
             incoming.append(
                 TableCellSpec(
                     row=new_row,
@@ -252,42 +278,58 @@ class TableGrid:
                 ),
             )
         incoming.sort(key=lambda item: (item.row, item.col))
-        for cell in incoming:
-            if cell.text.strip() == "^":
-                anchor_idx: int | None = None
-                for c in range(cell.col, cell.col + cell.col_span):
-                    candidate = pos_to_idx.get((cell.row - 1, c))
-                    if candidate is None:
-                        anchor_idx = None
-                        break
-                    candidate_cell = base_cells[candidate]
-                    if candidate_cell.text.strip() == "^" or candidate_cell.row + candidate_cell.row_span != cell.row:
-                        anchor_idx = None
-                        break
-                    if anchor_idx is not None and anchor_idx != candidate:
-                        anchor_idx = None
-                        break
-                    anchor_idx = candidate
-                if anchor_idx is not None:
-                    anchor = base_cells[anchor_idx]
-                    extended = TableCellSpec(
-                        row=anchor.row,
-                        col=anchor.col,
-                        row_span=anchor.row_span + 1,
-                        col_span=anchor.col_span,
-                        text=anchor.text,
-                        is_header=anchor.is_header,
-                    )
-                    base_cells[anchor_idx] = extended
-                    new_bottom = extended.row + extended.row_span - 1
-                    for c in range(extended.col, extended.col + extended.col_span):
-                        pos_to_idx[(new_bottom, c)] = anchor_idx
-                    continue
-            new_idx = len(base_cells)
-            base_cells.append(cell)
-            for r in range(cell.row, cell.row + cell.row_span):
-                for c in range(cell.col, cell.col + cell.col_span):
-                    pos_to_idx[(r, c)] = new_idx
+        if not has_caret:
+            base_cells.extend(incoming)
+        else:
+            pos_to_idx: dict[tuple[int, int], int] = {}
+            seam_row = self.num_rows - 1
+            if seam_row >= 0:
+                covered_seam = 0
+                for idx in range(len(base_cells) - 1, -1, -1):
+                    cell = base_cells[idx]
+                    if cell.row <= seam_row < cell.row + cell.row_span:
+                        for c in range(cell.col, min(self.num_cols, cell.col + cell.col_span)):
+                            if (seam_row, c) not in pos_to_idx:
+                                pos_to_idx[(seam_row, c)] = idx
+                                covered_seam += 1
+                        if covered_seam >= self.num_cols:
+                            break
+            for cell in incoming:
+                if cell.text.strip() == "^":
+                    anchor_idx: int | None = None
+                    for c in range(cell.col, cell.col + cell.col_span):
+                        candidate = pos_to_idx.get((cell.row - 1, c))
+                        if candidate is None:
+                            anchor_idx = None
+                            break
+                        candidate_cell = base_cells[candidate]
+                        if candidate_cell.text.strip() == "^" or candidate_cell.row + candidate_cell.row_span != cell.row:
+                            anchor_idx = None
+                            break
+                        if anchor_idx is not None and anchor_idx != candidate:
+                            anchor_idx = None
+                            break
+                        anchor_idx = candidate
+                    if anchor_idx is not None:
+                        anchor = base_cells[anchor_idx]
+                        extended = TableCellSpec(
+                            row=anchor.row,
+                            col=anchor.col,
+                            row_span=anchor.row_span + 1,
+                            col_span=anchor.col_span,
+                            text=anchor.text,
+                            is_header=anchor.is_header,
+                        )
+                        base_cells[anchor_idx] = extended
+                        new_bottom = extended.row + extended.row_span - 1
+                        for c in range(extended.col, extended.col + extended.col_span):
+                            pos_to_idx[(new_bottom, c)] = anchor_idx
+                        continue
+                new_idx = len(base_cells)
+                base_cells.append(cell)
+                for r in range(cell.row, cell.row + cell.row_span):
+                    for c in range(cell.col, cell.col + cell.col_span):
+                        pos_to_idx[(r, c)] = new_idx
         base_pages = list(self.row_pages) if len(self.row_pages) >= self.num_rows else [page_no] * self.num_rows
         other_pages = list(other.row_pages) if len(other.row_pages) >= other.num_rows else [page_no] * other.num_rows
         merged_pages = tuple(base_pages[: self.num_rows] + other_pages[skip : other.num_rows])
@@ -503,6 +545,78 @@ def parse_html_table_to_grid(html_fragment: str, *, title: str = "") -> TableGri
     )
 
 
+def parse_bs4_table_to_grid(table_tag: Any, *, title: str = "", page_no: int = 1, explicit_vmerge_only: bool = True) -> TableGrid | None:
+    """直接遍历 BeautifulSoup ``<table>`` 节点生成 ``TableGrid``，避免 ``str(table_tag)`` 序列化回环与二次解析。"""
+    if table_tag is None:
+        return None
+
+    extracted_title = title.strip()
+    tr_entries: list[tuple[Any, bool]] = []
+    for child in getattr(table_tag, "children", ()):
+        child_name = getattr(child, "name", None)
+        if not isinstance(child_name, str):
+            continue
+        lower_name = child_name.lower()
+        if lower_name == "caption" and not extracted_title:
+            extracted_title = " ".join(child.get_text().split()).strip()
+        elif lower_name == "tr":
+            tr_entries.append((child, False))
+        elif lower_name in ("thead", "tbody", "tfoot"):
+            in_thead = lower_name == "thead"
+            for sub in getattr(child, "children", ()):
+                sub_name = getattr(sub, "name", None)
+                if isinstance(sub_name, str) and sub_name.lower() == "tr":
+                    tr_entries.append((sub, in_thead))
+
+    if not tr_entries:
+        return None
+
+    occupied: dict[tuple[int, int], bool] = {}
+    cells: list[TableCellSpec] = []
+    max_cols = 0
+    max_rows = 0
+
+    for row_idx, (tr, in_thead) in enumerate(tr_entries):
+        cell_elements = [cell for cell in getattr(tr, "children", ()) if isinstance(getattr(cell, "name", None), str) and cell.name.lower() in ("th", "td")]
+        if not cell_elements:
+            continue
+        col_idx = 0
+        for cell_el in cell_elements:
+            while occupied.get((row_idx, col_idx), False):
+                col_idx += 1
+            row_span = _parse_positive_span(cell_el.get("rowspan"))
+            col_span = _parse_positive_span(cell_el.get("colspan"))
+            raw_text = " ".join(cell_el.get_text().split()).strip()
+            is_header = cell_el.name.lower() == "th" or in_thead
+            cells.append(
+                TableCellSpec(
+                    row=row_idx,
+                    col=col_idx,
+                    row_span=row_span,
+                    col_span=col_span,
+                    text=raw_text,
+                    is_header=is_header,
+                ),
+            )
+            for dr in range(row_span):
+                for dc in range(col_span):
+                    occupied[(row_idx + dr, col_idx + dc)] = True
+            max_cols = max(max_cols, col_idx + col_span)
+            max_rows = max(max_rows, row_idx + row_span)
+            col_idx += col_span
+
+    if not cells or max_rows <= 0 or max_cols <= 0:
+        return None
+    return TableGrid(
+        num_rows=max_rows,
+        num_cols=max_cols,
+        cells=tuple(cells),
+        title=extracted_title,
+        row_pages=tuple([page_no] * max_rows),
+        explicit_vmerge_only=explicit_vmerge_only,
+    )
+
+
 def table_grid_from_rows_and_meta(
     rows: Sequence[Sequence[str]] | None,
     span_meta: Mapping[str, Any] | None = None,
@@ -569,7 +683,7 @@ def table_grid_from_rows_and_meta(
 
 
 def fade_red_seal_for_ocr(image_bytes: bytes) -> bytes:
-    """轻量白底浅红印泥淡化掩码（纯 Pillow RGB 通道分离，零 OpenCV/NumPy 依赖）。
+    """轻量白底浅红印泥淡化掩码（Pillow C 层 ImageChops + 256-LUT + Image.composite，零逐像素 Python 循环）。
 
     在红章压盖黑字/表线的纯 OCR 场景下，将强红色像素（高 R、低 G/B）替换为接近纸底的浅灰白，
     同时完整保留黑色印刷文字与表格线框。
@@ -580,32 +694,16 @@ def fade_red_seal_for_ocr(image_bytes: bytes) -> bytes:
         with Image.open(io.BytesIO(image_bytes)) as img:
             rgb = img.convert("RGB")
             r_band, g_band, b_band = rgb.split()
-            r_data = bytearray(r_band.tobytes())
-            g_data = bytearray(g_band.tobytes())
-            b_data = bytearray(b_band.tobytes())
-            changed = False
-            for idx in range(len(r_data)):
-                rv = r_data[idx]
-                gv = g_data[idx]
-                bv = b_data[idx]
-                # 判定高饱和红印泥像素：红色显著高于绿蓝通道，且非深黑印刷文字
-                if rv >= 140 and (rv - gv) >= 55 and (rv - bv) >= 55 and max(gv, bv) < 175:
-                    # 用接近背景的亮通道回填，淡化红章同时避免破坏邻近笔画
-                    lifted = min(255, int(rv * 0.92 + 20))
-                    r_data[idx] = lifted
-                    g_data[idx] = lifted
-                    b_data[idx] = lifted
-                    changed = True
-            if not changed:
+            max_gb = ImageChops.lighter(g_band, b_band)
+            mask_r = r_band.point(_SEAL_R_MASK_LUT)
+            mask_diff = ImageChops.subtract(r_band, max_gb).point(_SEAL_DIFF_MASK_LUT)
+            mask_gb = max_gb.point(_SEAL_MAXGB_MASK_LUT)
+            mask = ImageChops.darker(ImageChops.darker(mask_r, mask_diff), mask_gb)
+            if mask.getbbox() is None:
                 return image_bytes
-            merged = Image.merge(
-                "RGB",
-                (
-                    Image.frombytes("L", rgb.size, bytes(r_data)),
-                    Image.frombytes("L", rgb.size, bytes(g_data)),
-                    Image.frombytes("L", rgb.size, bytes(b_data)),
-                ),
-            )
+            lifted_l = r_band.point(_SEAL_LIFT_LUT)
+            lifted_rgb = Image.merge("RGB", (lifted_l, lifted_l, lifted_l))
+            merged = Image.composite(lifted_rgb, rgb, mask)
             out = io.BytesIO()
             merged.save(out, format="PNG")
             return out.getvalue()
@@ -617,6 +715,7 @@ __all__ = [
     "TableCellSpec",
     "TableGrid",
     "fade_red_seal_for_ocr",
+    "parse_bs4_table_to_grid",
     "parse_html_table_to_grid",
     "table_grid_from_rows_and_meta",
 ]

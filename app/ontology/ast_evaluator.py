@@ -10,6 +10,7 @@ import ast
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any
 
 # 允许的 AST 节点白名单：严格禁止 Call / Attribute / Lambda / Comprehension / Import 等危险节点。
@@ -136,19 +137,19 @@ def normalize_unit_value(value: Any) -> tuple[str | None, Any]:
     return (None, value)
 
 
-def validate_ast_expression(expression: str) -> tuple[bool, str | None]:
-    """静态校验表达式是否严格落在安全 AST 白名单与复杂度边界内，拒绝函数调用、属性访问及深层嵌套 DoS。"""
-    cleaned = expression.strip()
+@lru_cache(maxsize=4096)
+def _compile_validated_ast(cleaned: str) -> tuple[ast.Expression | None, tuple[str, ...], str | None]:
+    """一次解析并静态校验安全 AST 表达式并提取保序槽位元组，结果按表达式文本 LRU 缓存。"""
     if not cleaned:
-        return (False, "表达式不能为空")
+        return (None, (), "表达式不能为空")
     if len(cleaned) > 2000:
-        return (False, "表达式长度超过 2000 字符上限")
+        return (None, (), "表达式长度超过 2000 字符上限")
     try:
         tree = ast.parse(cleaned, mode="eval")
     except SyntaxError as exc:
-        return (False, f"表达式语法错误: {exc.msg}")
+        return (None, (), f"表达式语法错误: {exc.msg}")
     except (RecursionError, MemoryError):
-        return (False, "表达式嵌套层级过深或复杂度超限")
+        return (None, (), "表达式嵌套层级过深或复杂度超限")
 
     stack: list[tuple[ast.AST, int]] = [(tree, 0)]
     node_count = 0
@@ -156,38 +157,80 @@ def validate_ast_expression(expression: str) -> tuple[bool, str | None]:
         node, depth = stack.pop()
         node_count += 1
         if node_count > _MAX_AST_NODES:
-            return (False, f"表达式 AST 节点数超过 {_MAX_AST_NODES} 上限")
+            return (None, (), f"表达式 AST 节点数超过 {_MAX_AST_NODES} 上限")
         if depth > _MAX_AST_DEPTH:
-            return (False, f"表达式嵌套深度超过 {_MAX_AST_DEPTH} 上限")
+            return (None, (), f"表达式嵌套深度超过 {_MAX_AST_DEPTH} 上限")
         if not isinstance(node, _ALLOWED_AST_NODES):
-            return (False, f"表达式包含白名单之外的非法语法节点: {type(node).__name__}")
+            return (None, (), f"表达式包含白名单之外的非法语法节点: {type(node).__name__}")
         if isinstance(node, ast.Name) and node.id.startswith("__"):
-            return (False, f"表达式禁止引用双下划线保留标识符: {node.id}")
+            return (None, (), f"表达式禁止引用双下划线保留标识符: {node.id}")
         if isinstance(node, ast.Constant) and isinstance(node.value, str) and len(node.value) > _MAX_STRING_LEN:
-            return (False, f"表达式字符串常量长度超过 {_MAX_STRING_LEN} 上限")
+            return (None, (), f"表达式字符串常量长度超过 {_MAX_STRING_LEN} 上限")
         if isinstance(node, (ast.List, ast.Tuple, ast.Set)) and len(node.elts) > _MAX_COLLECTION_LEN:
-            return (False, f"表达式字面量容器元素数超过 {_MAX_COLLECTION_LEN} 上限")
+            return (None, (), f"表达式字面量容器元素数超过 {_MAX_COLLECTION_LEN} 上限")
         stack.extend((child, depth + 1) for child in ast.iter_child_nodes(node))
-    return (True, None)
+
+    slots: list[str] = []
+    seen: set[str] = set()
+    slot_stack: list[ast.AST] = [tree]
+    while slot_stack:
+        cur = slot_stack.pop()
+        if isinstance(cur, ast.Name) and cur.id not in seen:
+            seen.add(cur.id)
+            slots.append(cur.id)
+        children = list(ast.iter_child_nodes(cur))
+        slot_stack.extend(reversed(children))
+    return (tree, tuple(slots), None)
+
+
+def validate_ast_expression(expression: str) -> tuple[bool, str | None]:
+    """静态校验表达式是否严格落在安全 AST 白名单与复杂度边界内，拒绝函数调用、属性访问及深层嵌套 DoS。"""
+    tree, _slots, err = _compile_validated_ast(expression.strip())
+    return (tree is not None, err)
 
 
 def extract_expression_slots(expression: str) -> list[str]:
     """按源码从左到右顺序提取安全 AST 表达式中引用的全部事实变量槽位名（保序去重）。"""
-    ok, _ = validate_ast_expression(expression)
-    if not ok:
+    tree, slots, _err = _compile_validated_ast(expression.strip())
+    if tree is None:
         return []
-    tree = ast.parse(expression.strip(), mode="eval")
-    slots: list[str] = []
-    seen: set[str] = set()
-    stack: list[ast.AST] = [tree]
-    while stack:
-        node = stack.pop()
-        if isinstance(node, ast.Name) and node.id not in seen:
-            seen.add(node.id)
-            slots.append(node.id)
-        children = list(ast.iter_child_nodes(node))
-        stack.extend(reversed(children))
-    return slots
+    return list(slots)
+
+
+def compare_unit_values(op_name: str, left: Any, right: Any) -> Any:
+    """在支持单位归一的前提下直接执行 Python 比较运算（免字符串格式化与 AST 解析）。"""
+    if left is UNKNOWN or right is UNKNOWN:
+        return UNKNOWN
+
+    left_dim, left_norm = normalize_unit_value(left)
+    right_dim, right_norm = normalize_unit_value(right)
+    if left_dim is not None and right_dim is not None and left_dim == right_dim:
+        lhs, rhs = left_norm, right_norm
+    else:
+        lhs, rhs = left, right
+
+    if op_name == "ne":
+        return lhs != rhs
+    if op_name == "in":
+        if isinstance(rhs, (list, tuple, set, frozenset, str)):
+            return lhs in rhs
+        return False
+    if op_name == "not_in":
+        if isinstance(rhs, (list, tuple, set, frozenset, str)):
+            return lhs not in rhs
+        return True
+    if op_name in ("lt", "lte", "gt", "gte"):
+        try:
+            if op_name == "lt":
+                return bool(lhs < rhs)
+            if op_name == "lte":
+                return bool(lhs <= rhs)
+            if op_name == "gt":
+                return bool(lhs > rhs)
+            return bool(lhs >= rhs)
+        except TypeError:
+            return False
+    return lhs == rhs
 
 
 def _compare_pair(op: ast.cmpop, left: Any, right: Any) -> Any:
@@ -368,11 +411,10 @@ def evaluate_ast_expression(
 ) -> AstEvalResult:
     """在零 eval 沙箱中执行安全 AST 三值求值，返回 True / False / None(UNKNOWN) 及缺失槽位。"""
     cleaned = expression.strip()
-    ok, err = validate_ast_expression(cleaned)
-    if not ok:
+    tree, _slots, err = _compile_validated_ast(cleaned)
+    if tree is None:
         return AstEvalResult(value=None, missing_slots=(), expression=cleaned, error=err)
 
-    tree = ast.parse(cleaned, mode="eval")
     missing: list[str] = []
     try:
         raw_value = _eval_node(tree, facts, missing)
@@ -388,6 +430,7 @@ def evaluate_ast_expression(
 __all__ = [
     "UNKNOWN",
     "AstEvalResult",
+    "compare_unit_values",
     "evaluate_ast_expression",
     "extract_expression_slots",
     "normalize_unit_value",

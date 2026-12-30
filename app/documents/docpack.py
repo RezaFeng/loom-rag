@@ -485,8 +485,8 @@ def build_indexed_zip64_docpack(
     Returns:
         可通过 ``DocPackRangeReader`` 按 Range 随机访问的标准 ZIP64 字节流。
     """
-    dom_bytes = json.dumps(dom_payload, ensure_ascii=False, indent=2).encode("utf-8")
-    chunks_bytes = json.dumps(chunks_payload, ensure_ascii=False, indent=2).encode("utf-8")
+    dom_bytes = json.dumps(dom_payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    chunks_bytes = json.dumps(chunks_payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
     normalized_extras: list[tuple[str, bytes]] = []
     seen_names: set[str] = {
@@ -503,20 +503,28 @@ def build_indexed_zip64_docpack(
             seen_names.add(norm_name)
             normalized_extras.append((norm_name, bytes(raw_data)))
 
+    dom_sha = hashlib.sha256(dom_bytes).hexdigest()
+    chunks_sha = hashlib.sha256(chunks_bytes).hexdigest()
+    sha_by_name: dict[str, str] = {
+        "dom.json": dom_sha,
+        "chunks.json": chunks_sha,
+    }
     files_summary: dict[str, dict[str, Any]] = {
         "dom.json": {
             "size_bytes": len(dom_bytes),
-            "sha256": hashlib.sha256(dom_bytes).hexdigest(),
+            "sha256": dom_sha,
         },
         "chunks.json": {
             "size_bytes": len(chunks_bytes),
-            "sha256": hashlib.sha256(chunks_bytes).hexdigest(),
+            "sha256": chunks_sha,
         },
     }
     for extra_name, extra_data in normalized_extras:
+        extra_sha = hashlib.sha256(extra_data).hexdigest()
+        sha_by_name[extra_name] = extra_sha
         files_summary[extra_name] = {
             "size_bytes": len(extra_data),
-            "sha256": hashlib.sha256(extra_data).hexdigest(),
+            "sha256": extra_sha,
         }
 
     indexed_manifest = {
@@ -524,7 +532,7 @@ def build_indexed_zip64_docpack(
         "schema_version": DOCPACK_SCHEMA_VERSION,
         "files": files_summary,
     }
-    manifest_bytes = json.dumps(indexed_manifest, ensure_ascii=False, indent=2).encode("utf-8")
+    manifest_bytes = json.dumps(indexed_manifest, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
     ordered_payloads: list[tuple[str, bytes]] = [
         ("manifest.json", manifest_bytes),
@@ -543,7 +551,7 @@ def build_indexed_zip64_docpack(
             preferred_compression=preferred_compression,
         )
         crc_val = zlib.crc32(raw_bytes) & _ZIP_UINT32_MAX
-        sha_val = hashlib.sha256(raw_bytes).hexdigest()
+        sha_val = sha_by_name.get(entry_name) or hashlib.sha256(raw_bytes).hexdigest()
         name_bytes = entry_name.encode("utf-8")
 
         local_header_offset = len(output)

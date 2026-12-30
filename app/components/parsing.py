@@ -1020,11 +1020,11 @@ def _decode_sheet_to_dom(
         )
     try:
         if doc_format in (DocumentFormat.XLSX, DocumentFormat.XLS):
-            dom = decode_office(source.raw_bytes, doc_format)
+            dom = decode_office(source.raw_bytes, doc_format, max_rows_per_sheet=max_rows_per_sheet)
         elif doc_format in (DocumentFormat.XLSB, DocumentFormat.ODS):
-            dom = decode_spreadsheet(source.raw_bytes, doc_format)
+            dom = decode_spreadsheet(source.raw_bytes, doc_format, max_rows_per_sheet=max_rows_per_sheet)
         else:
-            dom = decode_csv(source.raw_bytes)
+            dom = decode_csv(source.raw_bytes, max_rows_per_sheet=max_rows_per_sheet)
     except CustomException:
         raise
     except Exception as exc:
@@ -1581,6 +1581,13 @@ def _stitch_cross_page_tables(dom: UnifiedDOM) -> int:
         result: list[DOMNode] = []
         active_table: DOMNode | None = None
         active_last_page = 0
+        active_dirty = False
+
+        def _flush_active_table() -> None:
+            nonlocal active_dirty
+            if active_dirty and active_table is not None and active_table.table_grid is not None:
+                active_table.text = "\n".join(" | ".join(row) for row in active_table.table_grid.to_expanded_rows())
+            active_dirty = False
 
         for node in nodes:
             if node.children:
@@ -1593,28 +1600,31 @@ def _stitch_cross_page_tables(dom: UnifiedDOM) -> int:
             if node.kind == "table" and node.table_grid is not None:
                 active_grid = active_table.table_grid if active_table is not None else None
                 if active_table is not None and active_grid is not None and active_last_page <= node.page_no <= active_last_page + 1:
-                    prev_rows = active_grid.to_expanded_rows()
-                    next_rows = node.table_grid.to_expanded_rows()
-                    repeats_header = bool(prev_rows and next_rows and _rows_equal(prev_rows[0], next_rows[0]))
+                    prev_header = active_grid.header_row_expanded()
+                    next_header = node.table_grid.header_row_expanded()
+                    repeats_header = bool(prev_header and next_header and _rows_equal(prev_header, next_header))
                     is_continuation_title = node.title.strip().startswith("续表")
-                    if prev_rows and next_rows and (is_continuation_title or repeats_header):
+                    if prev_header and next_header and (is_continuation_title or repeats_header):
                         active_table.table_grid = active_grid.append_grid(
                             node.table_grid,
                             skip_leading_rows=1 if repeats_header else 0,
                             page_no=node.page_no,
                         )
-                        active_table.text = "\n".join(" | ".join(row) for row in active_table.table_grid.to_expanded_rows())
+                        active_dirty = True
                         active_last_page = node.page_no
                         stitched_count += 1
                         continue
 
+                _flush_active_table()
                 active_table = node
                 active_last_page = node.page_no
                 result.append(node)
             else:
+                _flush_active_table()
                 active_table = None
                 result.append(node)
 
+        _flush_active_table()
         return result
 
     dom.root_nodes = _stitch_list(dom.root_nodes)
@@ -2189,6 +2199,7 @@ def build_ingest_handlers(
                                 page.vision_confidence = getattr(resolved, "confidence", None)
                                 page.vision_degraded = resolved.degraded
                                 page.vision_cached = resolved.cached
+                                page.image_bytes = None
                                 resolved_pages += 1
                                 if resolved.cached:
                                     cache_hits += 1
@@ -2209,6 +2220,7 @@ def build_ingest_handlers(
                                     )
                             elif allow_partial:
                                 page.vision_skipped = True
+                                page.image_bytes = None
                                 skipped_pages += 1
                                 skipped_page_nos.append(page_no)
                             elif is_pure_scan:
@@ -2339,7 +2351,8 @@ def build_ingest_handlers(
             max_vis_elems = int(context.get("max_vision_elements", params.get("max_vision_elements", 48)))
             max_vlm_elems = int(context.get("max_vlm_elements", params.get("max_vlm_elements", 24)))
             is_bulk_mode = bool(context.get("is_bulk", False))
-            decisions_by_asset, triage_stats = plan_document_figure_budget(
+            decisions_by_asset, triage_stats = await asyncio.to_thread(
+                plan_document_figure_budget,
                 element_candidates,
                 max_vision_elements=max_vis_elems,
                 max_vlm_elements=max_vlm_elems,

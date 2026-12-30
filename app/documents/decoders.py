@@ -37,7 +37,7 @@ from python_calamine import CalamineWorkbook, SheetVisibleEnum
 from app.core.custom_exception import CustomException
 from app.core.enums import BBoxPrecision, ContentLayer
 from app.pipelines.contracts import DocumentPage, DOMNode, MediaAsset, SourceRef, UnifiedDOM
-from app.utils.html_table import TableCellSpec, TableGrid, parse_html_table_to_grid
+from app.utils.html_table import TableCellSpec, TableGrid, parse_bs4_table_to_grid
 
 DEFAULT_MAX_IMAGE_PIXELS = 64_000_000
 Image.MAX_IMAGE_PIXELS = DEFAULT_MAX_IMAGE_PIXELS
@@ -46,6 +46,10 @@ SKEW_ANGLE_THRESHOLD_DEGREES = 0.8
 _PDF_VECTOR_PATH_OPS: frozenset[str] = frozenset(
     {"m", "l", "c", "v", "y", "re", "S", "s", "f", "F", "f*", "B", "B*", "b", "b*"},
 )
+_PDF_LINE_OR_RECT_OPS: frozenset[str] = frozenset(
+    {"m", "l", "re", "S", "s", "f", "F", "f*", "B", "B*", "b", "b*"},
+)
+_SKEW_INK_LUT: tuple[int, ...] = tuple(255 if p < 200 else 0 for p in range(256))
 _MD_PARSER = MarkdownIt("commonmark").enable("table")
 
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
@@ -281,11 +285,13 @@ def probe_image_red_seal(image_bytes: bytes) -> tuple[bool, float]:
 
 
 def probe_image_skew_angle(image_bytes: bytes, *, angle_threshold: float = SKEW_ANGLE_THRESHOLD_DEGREES) -> tuple[float, bool]:
-    """执行 L2 探针：水平投影方差歪斜角检测（``|θ| >= 0.8°``）。"""
+    """执行 L2 探针：水平投影方差歪斜角检测（粗 3° + 细搜，``|θ| >= 0.8°``）。"""
     if not image_bytes:
         return 0.0, False
     try:
         with _open_pillow_image_bounded(image_bytes) as img:
+            with contextlib.suppress(Exception):
+                img.draft("L", (400, 400))
             gray = img.convert("L")
     except CustomException:
         raise
@@ -293,23 +299,33 @@ def probe_image_skew_angle(image_bytes: bytes, *, angle_threshold: float = SKEW_
         return 0.0, False
 
     gray.thumbnail((400, 400), Image.Resampling.BILINEAR)
-    ink = gray.point(lambda p: 255 if p < 200 else 0)
+    ink = gray.point(_SKEW_INK_LUT)
     total_pixels = max(1, ink.width * ink.height)
     ink_pixels = int(ink.histogram()[255])
     if ink_pixels < 50 or ink_pixels > int(total_pixels * 0.9):
         return 0.0, False
 
+    var_cache: dict[float, float] = {}
+
     def _projection_variance(angle: float) -> float:
+        cached = var_cache.get(angle)
+        if cached is not None:
+            return cached
         rotated = ink.rotate(angle, resample=Image.Resampling.BILINEAR, fillcolor=0)
         row_means = rotated.resize((1, rotated.height), resample=Image.Resampling.BOX).tobytes()
         n = len(row_means)
         if n == 0:
+            var_cache[angle] = 0.0
             return 0.0
         mean_val = sum(row_means) / n
-        return sum((val - mean_val) ** 2 for val in row_means) / n
+        variance = sum((val - mean_val) ** 2 for val in row_means) / n
+        var_cache[angle] = variance
+        return variance
 
-    coarse_best = max(range(-15, 16), key=lambda deg: _projection_variance(float(deg)))
-    fine_candidates = [round(coarse_best + step * 0.2, 2) for step in range(-6, 7)]
+    coarse_best = max(range(-15, 16, 3), key=lambda deg: _projection_variance(float(deg)))
+    mid_candidates = list(range(max(-15, coarse_best - 2), min(15, coarse_best + 2) + 1))
+    mid_best = max(mid_candidates, key=lambda deg: _projection_variance(float(deg)))
+    fine_candidates = [round(mid_best + step * 0.2, 2) for step in range(-4, 5)]
     best_correction = max(fine_candidates, key=_projection_variance)
 
     var_zero = _projection_variance(0.0)
@@ -797,6 +813,7 @@ class _RawDOMBuilder:
         self.has_signatures = False
         self._node_counter = 0
         self._filtered_micro_images = 0
+        self._filtered_micro_digests: set[str] = set()
         self._warned_vector_assets: set[str] = set()
 
     def next_node_id(self) -> str:
@@ -823,9 +840,22 @@ class _RawDOMBuilder:
         page_no: int = 1,
         filename_hint: str = "",
     ) -> MediaAsset | None:
-        """登记去重内嵌图片资产（过滤 <32×32 装饰性微图，WMF/EMF 记录明确告警且保留字节）。"""
+        """登记去重内嵌图片资产（先哈希去重再调用 Pillow，过滤 <32×32 装饰性微图，保留 WMF/EMF 原始字节）。"""
         if not image_bytes:
             return None
+
+        digest = hashlib.sha256(image_bytes).hexdigest()
+        asset_id = f"img_{digest[:16]}"
+        existing = self.assets.get(asset_id)
+        if existing is not None:
+            existing.occurrence_count += 1
+            if layer == ContentLayer.FURNITURE:
+                existing.in_furniture_layer = True
+            return existing
+        if asset_id in self._filtered_micro_digests:
+            self._filtered_micro_images += 1
+            return None
+
         vector_mime = _detect_vector_metafile_mime(image_bytes)
         if vector_mime:
             mime_type = vector_mime
@@ -846,17 +876,9 @@ class _RawDOMBuilder:
                 except Exception:  # noqa: BLE001
                     width, height = 0, 0
                 if 0 < width < 32 or 0 < height < 32:
+                    self._filtered_micro_digests.add(asset_id)
                     self._filtered_micro_images += 1
                     return None
-
-        digest = hashlib.sha256(image_bytes).hexdigest()
-        asset_id = f"img_{digest[:16]}"
-        existing = self.assets.get(asset_id)
-        if existing is not None:
-            existing.occurrence_count += 1
-            if layer == ContentLayer.FURNITURE:
-                existing.in_furniture_layer = True
-            return existing
 
         ext = _EXT_BY_IMAGE_MIME.get(mime_type, "bin")
         asset = MediaAsset(
@@ -1060,8 +1082,12 @@ def extract_pdf_outline(raw_bytes: bytes) -> list[dict[str, Any]]:
         return _extract_outline_from_pdf(pdf)
 
 
-def _inspect_pikepdf_page_stream(page: pikepdf.Page) -> tuple[str, str, bool, int]:
-    """利用 ``pikepdf.parse_content_stream`` 分离 3 Tr / 7 Tr 隐形层、图像算子及矢量路径计数。"""
+def _inspect_pikepdf_page_stream(
+    page: pikepdf.Page,
+    *,
+    decode_visible_text: bool = True,
+) -> tuple[str, str, bool, int, int]:
+    """利用 ``pikepdf.parse_content_stream`` 分离 3 Tr / 7 Tr 隐形层、图像算子、矢量路径与线条/矩形绘制算子计数。"""
     instructions = pikepdf.parse_content_stream(page)
     state_stack: list[int] = []
     current_tr = 0
@@ -1069,6 +1095,7 @@ def _inspect_pikepdf_page_stream(page: pikepdf.Page) -> tuple[str, str, bool, in
     invisible_parts: list[str] = []
     has_image_op = False
     vector_path_count = 0
+    line_or_rect_op_count = 0
 
     def _record_text(fragment: str) -> None:
         cleaned = fragment.strip()
@@ -1095,11 +1122,15 @@ def _inspect_pikepdf_page_stream(page: pikepdf.Page) -> tuple[str, str, bool, in
                 with contextlib.suppress(TypeError, ValueError):
                     current_tr = int(operands[-1])
         elif op_name in ("Tj", "'", '"'):
+            if current_tr not in (3, 7) and not decode_visible_text:
+                continue
             for operand in reversed(operands):
                 if isinstance(operand, pikepdf.String):
                     _record_text(_decode_pdf_bytes_to_str(bytes(operand)))
                     break
         elif op_name == "TJ":
+            if current_tr not in (3, 7) and not decode_visible_text:
+                continue
             for operand in reversed(operands):
                 if isinstance(operand, pikepdf.Array):
                     joined = "".join(_decode_pdf_bytes_to_str(bytes(elem)) for elem in operand if isinstance(elem, pikepdf.String))
@@ -1109,7 +1140,32 @@ def _inspect_pikepdf_page_stream(page: pikepdf.Page) -> tuple[str, str, bool, in
             has_image_op = True
         elif op_name in _PDF_VECTOR_PATH_OPS:
             vector_path_count += 1
-    return "\n".join(body_parts), "\n".join(invisible_parts), has_image_op, vector_path_count
+            if op_name in _PDF_LINE_OR_RECT_OPS:
+                line_or_rect_op_count += 1
+    return "\n".join(body_parts), "\n".join(invisible_parts), has_image_op, vector_path_count, line_or_rect_op_count
+
+
+def _extract_text_and_bboxes_from_textpage(textpage: Any, page_w: float, page_h: float) -> tuple[str, list[dict[str, Any]]]:
+    """从已打开的 ``pypdfium2`` 文本页提取全文及归一化 ``[0, 1000]`` 行级 BBox 列表。"""
+    full_text = str(textpage.get_text_range() or "")
+    raw_items: list[dict[str, Any]] = []
+    rect_count = int(textpage.count_rects())
+    has_size = page_w > 0 and page_h > 0
+    for r_idx in range(rect_count):
+        left, bottom, right, top = textpage.get_rect(r_idx)
+        rect_text = str(textpage.get_text_bounded(left=left, bottom=bottom, right=right, top=top) or "").strip()
+        if not rect_text:
+            continue
+        if has_size:
+            nx0 = max(0, min(1000, round((left / page_w) * 1000.0)))
+            nx1 = max(0, min(1000, round((right / page_w) * 1000.0)))
+            ny0 = max(0, min(1000, round(((page_h - top) / page_h) * 1000.0)))
+            ny1 = max(0, min(1000, round(((page_h - bottom) / page_h) * 1000.0)))
+            bbox = [min(nx0, nx1), min(ny0, ny1), max(nx0, nx1), max(ny0, ny1)]
+        else:
+            bbox = [0, 0, 1000, 1000]
+        raw_items.append({"text": rect_text, "bbox": bbox})
+    return full_text, _coalesce_pdfium_line_items(raw_items)
 
 
 def _coalesce_pdfium_line_items(raw_items: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1147,24 +1203,7 @@ def _extract_pdfium_page_text_and_bboxes(pdfium_doc: pypdfium2.PdfDocument, page
         page_w, page_h = page.get_size()
         textpage = page.get_textpage()
         try:
-            full_text = str(textpage.get_text_range() or "")
-            raw_items: list[dict[str, Any]] = []
-            rect_count = int(textpage.count_rects())
-            for r_idx in range(rect_count):
-                left, bottom, right, top = textpage.get_rect(r_idx)
-                rect_text = str(textpage.get_text_bounded(left=left, bottom=bottom, right=right, top=top) or "").strip()
-                if not rect_text:
-                    continue
-                if page_w > 0 and page_h > 0:
-                    nx0 = max(0, min(1000, round((left / page_w) * 1000.0)))
-                    nx1 = max(0, min(1000, round((right / page_w) * 1000.0)))
-                    ny0 = max(0, min(1000, round(((page_h - top) / page_h) * 1000.0)))
-                    ny1 = max(0, min(1000, round(((page_h - bottom) / page_h) * 1000.0)))
-                    bbox = [min(nx0, nx1), min(ny0, ny1), max(nx0, nx1), max(ny0, ny1)]
-                else:
-                    bbox = [0, 0, 1000, 1000]
-                raw_items.append({"text": rect_text, "bbox": bbox})
-            return full_text, _coalesce_pdfium_line_items(raw_items)
+            return _extract_text_and_bboxes_from_textpage(textpage, float(page_w), float(page_h))
         finally:
             textpage.close()
     finally:
@@ -1355,14 +1394,14 @@ def decode_pdf(raw_bytes: bytes) -> UnifiedDOM:
         except Exception:  # noqa: BLE001
             pdfium_doc = None
         plumber_pdf: Any | None = None
-        try:
-            plumber_pdf = pdfplumber.open(io.BytesIO(raw_bytes))
-        except Exception:  # noqa: BLE001
-            plumber_pdf = None
+        plumber_open_attempted = False
         try:
             for page_idx in range(total_pages):
                 page_no = page_idx + 1
-                pike_body, pike_inv, has_image_op, vec_count = _inspect_pikepdf_page_stream(pdf.pages[page_idx])
+                pike_body, pike_inv, has_image_op, vec_count, line_or_rect_op_count = _inspect_pikepdf_page_stream(
+                    pdf.pages[page_idx],
+                    decode_visible_text=(pdfium_doc is None),
+                )
                 oom_guard = vec_count > PDF_VECTOR_PATH_OOM_THRESHOLD
 
                 if pike_inv.strip():
@@ -1421,139 +1460,141 @@ def decode_pdf(raw_bytes: bytes) -> UnifiedDOM:
                 pdfium_text = ""
                 textpage: Any | None = None
                 pdfium_page: Any | None = None
-                if pdfium_doc is not None and page_idx < len(pdfium_doc):
-                    try:
-                        pdfium_text, pdfium_items = _extract_pdfium_page_text_and_bboxes(pdfium_doc, page_idx)
-                        pdfium_page = pdfium_doc[page_idx]
-                        textpage = pdfium_page.get_textpage()
-                    except Exception:  # noqa: BLE001
-                        pdfium_items = []
-                        pdfium_text = ""
-                else:
-                    pdfium_text = _strip_invisible_lines_from_visible(pike_body, pike_inv)
-
                 page_width = 0.0
                 page_height = 0.0
-                if pdfium_page is not None:
-                    try:
-                        size_pair = pdfium_page.get_size()
-                        page_width = float(size_pair[0])
-                        page_height = float(size_pair[1])
-                    except Exception:  # noqa: BLE001
-                        page_width = 0.0
-                        page_height = 0.0
-                plumber_page = None
-                if plumber_pdf is not None:
-                    try:
-                        if page_idx < len(plumber_pdf.pages):
-                            plumber_page = plumber_pdf.pages[page_idx]
-                    except Exception as exc:  # noqa: BLE001
-                        logger.debug("pdfplumber 读取第 {} 页失败，跳过矢量表提取: {}", page_no, exc)
+                try:
+                    if pdfium_doc is not None and page_idx < len(pdfium_doc):
+                        try:
+                            pdfium_page = pdfium_doc[page_idx]
+                            size_pair = pdfium_page.get_size()
+                            page_width = float(size_pair[0])
+                            page_height = float(size_pair[1])
+                            textpage = pdfium_page.get_textpage()
+                            pdfium_text, pdfium_items = _extract_text_and_bboxes_from_textpage(textpage, page_width, page_height)
+                        except Exception:  # noqa: BLE001
+                            pdfium_items = []
+                            pdfium_text = ""
+                    else:
+                        pdfium_text = _strip_invisible_lines_from_visible(pike_body, pike_inv)
+
+                    table_records: list[tuple[TableGrid, list[int]]] = []
+                    if line_or_rect_op_count >= 4 and textpage is not None:
+                        if not plumber_open_attempted:
+                            plumber_open_attempted = True
+                            try:
+                                plumber_pdf = pdfplumber.open(io.BytesIO(raw_bytes))
+                            except Exception:  # noqa: BLE001
+                                plumber_pdf = None
                         plumber_page = None
-                    if plumber_page is not None and (page_width <= 0 or page_height <= 0):
-                        page_width = float(getattr(plumber_page, "width", 0.0) or 0.0)
-                        page_height = float(getattr(plumber_page, "height", 0.0) or 0.0)
+                        if plumber_pdf is not None:
+                            try:
+                                if page_idx < len(plumber_pdf.pages):
+                                    plumber_page = plumber_pdf.pages[page_idx]
+                            except Exception as exc:  # noqa: BLE001
+                                logger.debug("pdfplumber 读取第 {} 页失败，跳过矢量表提取: {}", page_no, exc)
+                                plumber_page = None
+                            if plumber_page is not None and (page_width <= 0 or page_height <= 0):
+                                page_width = float(getattr(plumber_page, "width", 0.0) or 0.0)
+                                page_height = float(getattr(plumber_page, "height", 0.0) or 0.0)
+                        if plumber_page is not None and page_width > 0 and page_height > 0:
+                            try:
+                                raw_tables = plumber_page.find_tables()
+                            except Exception as exc:  # noqa: BLE001
+                                logger.debug("pdfplumber.find_tables 解析第 {} 页失败: {}", page_no, exc)
+                                raw_tables = []
+                            for table_obj in raw_tables:
+                                built = _build_pdf_table_grid_from_plumber(
+                                    table_obj,
+                                    textpage=textpage,
+                                    page_width=page_width,
+                                    page_height=page_height,
+                                    page_no=page_no,
+                                )
+                                if built is not None:
+                                    table_records.append(built)
 
-                table_records: list[tuple[TableGrid, list[int]]] = []
-                if plumber_page is not None and textpage is not None and page_width > 0 and page_height > 0:
-                    try:
-                        raw_tables = plumber_page.find_tables()
-                    except Exception as exc:  # noqa: BLE001
-                        logger.debug("pdfplumber.find_tables 解析第 {} 页失败: {}", page_no, exc)
-                        raw_tables = []
-                    for table_obj in raw_tables:
-                        built = _build_pdf_table_grid_from_plumber(
-                            table_obj,
-                            textpage=textpage,
-                            page_width=page_width,
-                            page_height=page_height,
+                    inv_tokens = {line.strip() for line in pike_inv.splitlines() if line.strip()}
+                    filtered_pdfium = _strip_invisible_lines_from_visible(pdfium_text, pike_inv)
+                    if not pdfium_items and filtered_pdfium.strip():
+                        for line in filtered_pdfium.splitlines():
+                            cleaned_line = line.strip()
+                            if cleaned_line:
+                                pdfium_items.append({"text": cleaned_line, "bbox": [0, 0, 1000, 1000]})
+
+                    body_entries: list[tuple[int, int, int, DOMNode]] = []
+                    for grid, bbox_norm in table_records:
+                        expanded = grid.to_expanded_rows()
+                        table_text = "\n".join(" | ".join(row) for row in expanded)
+                        table_node = DOMNode(
+                            node_id=builder.next_node_id(),
+                            parent_id=None,
+                            kind="table",
+                            title="",
+                            text=table_text,
+                            level=0,
+                            layer=ContentLayer.BODY,
                             page_no=page_no,
+                            bbox=list(bbox_norm),
+                            body_bbox=list(bbox_norm),
+                            precision=BBoxPrecision.EXACT_ELEMENT,
+                            table_grid=grid,
                         )
-                        if built is not None:
-                            table_records.append(built)
+                        body_entries.append((int(bbox_norm[1]), int(bbox_norm[0]), 1, table_node))
 
-                inv_tokens = {line.strip() for line in pike_inv.splitlines() if line.strip()}
-                filtered_pdfium = _strip_invisible_lines_from_visible(pdfium_text, pike_inv)
-                if not pdfium_items and filtered_pdfium.strip():
-                    for line in filtered_pdfium.splitlines():
-                        cleaned_line = line.strip()
-                        if cleaned_line:
-                            pdfium_items.append({"text": cleaned_line, "bbox": [0, 0, 1000, 1000]})
+                    for item in pdfium_items:
+                        cleaned = str(item["text"]).strip()
+                        if not cleaned or cleaned in inv_tokens:
+                            continue
+                        for inv_tok in inv_tokens:
+                            if inv_tok in cleaned:
+                                cleaned = cleaned.replace(inv_tok, "").strip()
+                        if not cleaned:
+                            continue
+                        raw_item_bbox = item.get("bbox")
+                        item_bbox = [int(v) for v in raw_item_bbox] if raw_item_bbox is not None else [0, 0, 1000, 1000]
+                        if any(_bbox_center_inside(item_bbox, rec[1]) for rec in table_records):
+                            continue
+                        has_box = raw_item_bbox is not None
+                        para_node = DOMNode(
+                            node_id=builder.next_node_id(),
+                            parent_id=None,
+                            kind="paragraph",
+                            title="",
+                            text=cleaned,
+                            level=0,
+                            layer=ContentLayer.BODY,
+                            page_no=page_no,
+                            bbox=item_bbox,
+                            body_bbox=item_bbox if has_box else None,
+                            precision=BBoxPrecision.EXACT_ELEMENT if has_box else BBoxPrecision.PAGE_ANCHOR,
+                        )
+                        body_entries.append((int(item_bbox[1]), int(item_bbox[0]), 0, para_node))
 
-                body_entries: list[tuple[int, int, int, DOMNode]] = []
-                for grid, bbox_norm in table_records:
-                    expanded = grid.to_expanded_rows()
-                    table_text = "\n".join(" | ".join(row) for row in expanded)
-                    table_node = DOMNode(
-                        node_id=builder.next_node_id(),
-                        parent_id=None,
-                        kind="table",
-                        title="",
-                        text=table_text,
-                        level=0,
-                        layer=ContentLayer.BODY,
-                        page_no=page_no,
-                        bbox=list(bbox_norm),
-                        body_bbox=list(bbox_norm),
-                        precision=BBoxPrecision.EXACT_ELEMENT,
-                        table_grid=grid,
+                    body_entries.sort(key=lambda entry: (entry[0], entry[1], entry[2]))
+                    for _y, _x, _order, node in body_entries:
+                        builder.add_node(node)
+
+                    body_text = "\n".join(node.text for _y, _x, _order, node in body_entries if node.text.strip())
+                    visible_chars = _count_visible_chars(body_text)
+                    is_scan = visible_chars == 0 or (has_image_op and visible_chars < _MIN_PDF_IMAGE_PAGE_CHARS)
+
+                    builder.add_page(
+                        DocumentPage(
+                            page_no=page_no,
+                            raw_text=body_text,
+                            is_scan_page=is_scan,
+                            visible_char_count=visible_chars,
+                            width=int(page_width),
+                            height=int(page_height),
+                            vector_path_count=vec_count,
+                            vector_oom_guard_triggered=False,
+                        ),
                     )
-                    body_entries.append((int(bbox_norm[1]), int(bbox_norm[0]), 1, table_node))
-
-                for item in pdfium_items:
-                    cleaned = str(item["text"]).strip()
-                    if not cleaned or cleaned in inv_tokens:
-                        continue
-                    for inv_tok in inv_tokens:
-                        if inv_tok in cleaned:
-                            cleaned = cleaned.replace(inv_tok, "").strip()
-                    if not cleaned:
-                        continue
-                    raw_item_bbox = item.get("bbox")
-                    item_bbox = [int(v) for v in raw_item_bbox] if raw_item_bbox is not None else [0, 0, 1000, 1000]
-                    if any(_bbox_center_inside(item_bbox, rec[1]) for rec in table_records):
-                        continue
-                    has_box = raw_item_bbox is not None
-                    para_node = DOMNode(
-                        node_id=builder.next_node_id(),
-                        parent_id=None,
-                        kind="paragraph",
-                        title="",
-                        text=cleaned,
-                        level=0,
-                        layer=ContentLayer.BODY,
-                        page_no=page_no,
-                        bbox=item_bbox,
-                        body_bbox=item_bbox if has_box else None,
-                        precision=BBoxPrecision.EXACT_ELEMENT if has_box else BBoxPrecision.PAGE_ANCHOR,
-                    )
-                    body_entries.append((int(item_bbox[1]), int(item_bbox[0]), 0, para_node))
-
-                body_entries.sort(key=lambda entry: (entry[0], entry[1], entry[2]))
-                for _y, _x, _order, node in body_entries:
-                    builder.add_node(node)
-
-                body_text = "\n".join(node.text for _y, _x, _order, node in body_entries if node.text.strip())
-                visible_chars = _count_visible_chars(body_text)
-                is_scan = visible_chars == 0 or (has_image_op and visible_chars < _MIN_PDF_IMAGE_PAGE_CHARS)
-
-                if textpage is not None:
-                    textpage.close()
-                if pdfium_page is not None:
-                    pdfium_page.close()
-
-                builder.add_page(
-                    DocumentPage(
-                        page_no=page_no,
-                        raw_text=body_text,
-                        is_scan_page=is_scan,
-                        visible_char_count=visible_chars,
-                        width=int(page_width),
-                        height=int(page_height),
-                        vector_path_count=vec_count,
-                        vector_oom_guard_triggered=False,
-                    ),
-                )
+                finally:
+                    if textpage is not None:
+                        textpage.close()
+                    if pdfium_page is not None:
+                        pdfium_page.close()
         finally:
             if plumber_pdf is not None:
                 with contextlib.suppress(Exception):
@@ -1582,7 +1623,10 @@ def sample_pdf_pages(raw_bytes: bytes, max_samples: int = 16) -> PDFSampleResult
                 digital_pages = 0
                 scan_pages = 0
                 for idx in indices:
-                    pike_body, pike_inv, has_image_op, vec_count = _inspect_pikepdf_page_stream(pdf.pages[idx])
+                    pike_body, pike_inv, has_image_op, vec_count, _line_ops = _inspect_pikepdf_page_stream(
+                        pdf.pages[idx],
+                        decode_visible_text=(pdfium_doc is None),
+                    )
                     oom_guard = vec_count > PDF_VECTOR_PATH_OOM_THRESHOLD
                     visible_text = pike_body
                     if pdfium_doc is not None and idx < len(pdfium_doc) and not oom_guard:
@@ -1760,11 +1804,18 @@ def _office_content_font_names(content: Any) -> list[str]:
     return names
 
 
-def _office_table_grid(table_elem: dict[str, Any], *, page_no: int) -> TableGrid | None:
-    """将 office-oxide table 元素转换为保留显式 col_span/row_span 的无损 TableGrid（单元格内标题不进入目录树）。"""
+def _office_table_grid(
+    table_elem: dict[str, Any],
+    *,
+    page_no: int,
+    max_rows: int | None = None,
+) -> tuple[TableGrid | None, int]:
+    """将 office-oxide table 元素转换为保留显式 col_span/row_span 的无损 TableGrid（支持行数预算前置截断）。"""
     raw_rows = table_elem.get("rows")
     if not isinstance(raw_rows, list) or not raw_rows:
-        return None
+        return None, 0
+    original_rows = sum(1 for row in raw_rows if isinstance(row, dict))
+    row_limit = max(1, int(max_rows)) if max_rows is not None else None
     specs: list[TableCellSpec] = []
     occupied: set[tuple[int, int]] = set()
     max_cols = 0
@@ -1772,6 +1823,8 @@ def _office_table_grid(table_elem: dict[str, Any], *, page_no: int) -> TableGrid
     for raw_row in raw_rows:
         if not isinstance(raw_row, dict):
             continue
+        if row_limit is not None and row_idx >= row_limit:
+            break
         raw_cells = raw_row.get("cells")
         if not isinstance(raw_cells, list) or not raw_cells:
             row_idx += 1
@@ -1784,6 +1837,8 @@ def _office_table_grid(table_elem: dict[str, Any], *, page_no: int) -> TableGrid
             while (row_idx, col_idx) in occupied:
                 col_idx += 1
             row_span = max(1, int(raw_cell.get("row_span", raw_cell.get("rowspan", 1)) or 1))
+            if row_limit is not None:
+                row_span = min(row_span, row_limit - row_idx)
             col_span = max(1, int(raw_cell.get("col_span", raw_cell.get("colspan", 1)) or 1))
             cell_content = raw_cell.get("content")
             text = _office_block_text(cell_content)
@@ -1807,15 +1862,18 @@ def _office_table_grid(table_elem: dict[str, Any], *, page_no: int) -> TableGrid
             col_idx += col_span
         row_idx += 1
     if not specs or max_cols <= 0:
-        return None
+        return None, original_rows
     num_rows = max(row_idx, max(cell.row + cell.row_span for cell in specs))
-    return TableGrid(
+    if row_limit is not None:
+        num_rows = min(num_rows, row_limit)
+    grid = TableGrid(
         num_rows=num_rows,
         num_cols=max_cols,
         cells=tuple(specs),
         title=str(table_elem.get("title") or "").strip(),
         row_pages=tuple([page_no] * num_rows),
     )
+    return grid, original_rows
 
 
 def _decode_base64_image(item: dict[str, Any]) -> bytes:
@@ -1953,6 +2011,8 @@ def _emit_office_elements(
     layer: ContentLayer,
     page_width_emu: float,
     page_height_emu: float,
+    max_rows_per_sheet: int | None = None,
+    sheet_label: str = "",
 ) -> None:
     """将 office-oxide 章节顶层元素映射为扁平 2D DOMNode（仅顶层正文流 heading 进入标题节点）。"""
     if not isinstance(elements, list):
@@ -1992,9 +2052,21 @@ def _emit_office_elements(
             continue
 
         if elem_type == "table":
-            grid = _office_table_grid(elem, page_no=page_no)
+            grid, original_rows = _office_table_grid(elem, page_no=page_no, max_rows=max_rows_per_sheet)
             if grid is None:
                 continue
+            if max_rows_per_sheet is not None and original_rows > max_rows_per_sheet:
+                effective_label = grid.title or sheet_label or f"Sheet{page_no}"
+                builder.warnings.append(
+                    {
+                        "code": "SHEET_ROW_BUDGET_TRUNCATED",
+                        "page_no": page_no,
+                        "sheet": effective_label,
+                        "original_rows": original_rows,
+                        "kept_rows": max_rows_per_sheet,
+                        "message": f"工作表 {effective_label} 共 {original_rows} 行，超出预算 {max_rows_per_sheet} 行并已截断",
+                    },
+                )
             table_text = "\n".join(" | ".join(row) for row in grid.to_expanded_rows())
             bbox = _office_element_bbox(elem, page_width_emu=page_width_emu, page_height_emu=page_height_emu)
             table_node = _make_text_node(
@@ -2146,7 +2218,12 @@ def _emit_office_notes(notes: Any, *, builder: _RawDOMBuilder, page_no: int) -> 
         builder.add_node(fig_node)
 
 
-def decode_office(raw_bytes: bytes, doc_format: DocumentFormat) -> UnifiedDOM:
+def decode_office(
+    raw_bytes: bytes,
+    doc_format: DocumentFormat,
+    *,
+    max_rows_per_sheet: int | None = None,
+) -> UnifiedDOM:
     """使用 ``office_oxide.Document.from_bytes(raw, fmt).to_ir()`` 单轨解析 6 种微软 Office 文档。"""
     if doc_format not in _OFFICE_OXIDE_FORMATS:
         raise ValueError(f"office-oxide 不支持格式: {doc_format}")
@@ -2246,6 +2323,8 @@ def decode_office(raw_bytes: bytes, doc_format: DocumentFormat) -> UnifiedDOM:
             layer=layer,
             page_width_emu=page_width_emu,
             page_height_emu=page_height_emu,
+            max_rows_per_sheet=max_rows_per_sheet if is_spreadsheet else None,
+            sheet_label=sheet_title or f"Sheet{page_no}",
         )
 
         if not hidden:
@@ -2400,7 +2479,12 @@ def _build_calamine_table_grid(rows: list[list[str]], merged_ranges: list[tuple[
     return TableGrid(num_rows=num_rows, num_cols=num_cols, cells=tuple(specs), row_pages=tuple([page_no] * num_rows))
 
 
-def decode_spreadsheet(raw_bytes: bytes, doc_format: DocumentFormat) -> UnifiedDOM:
+def decode_spreadsheet(
+    raw_bytes: bytes,
+    doc_format: DocumentFormat,
+    *,
+    max_rows_per_sheet: int | None = None,
+) -> UnifiedDOM:
     """使用 ``python-calamine`` 解析 ``.xlsb`` / ``.ods`` 电子表格并输出统一原始 IR。"""
     if doc_format not in _CALAMINE_FORMATS:
         raise ValueError(f"python-calamine 仅用于 .xlsb/.ods，收到: {doc_format}")
@@ -2454,16 +2538,31 @@ def decode_spreadsheet(raw_bytes: bytes, doc_format: DocumentFormat) -> UnifiedD
                     custom_code=42204,
                 ) from exc
 
-            string_rows = [[_stringify_sheet_cell(cell) for cell in row] for row in raw_rows if isinstance(row, (list, tuple))]
-            while string_rows and not any(cell.strip() for cell in string_rows[-1]):
-                string_rows.pop()
+            valid_raw_rows = [row for row in raw_rows if isinstance(row, (list, tuple))]
+            while valid_raw_rows and not any(_stringify_sheet_cell(cell).strip() for cell in valid_raw_rows[-1]):
+                valid_raw_rows.pop()
+            original_rows = len(valid_raw_rows)
+            sheet_title = str(sheet_name or "").strip()
+            if max_rows_per_sheet is not None and original_rows > max_rows_per_sheet:
+                valid_raw_rows = valid_raw_rows[:max_rows_per_sheet]
+                effective_label = sheet_title or f"Sheet{page_no}"
+                builder.warnings.append(
+                    {
+                        "code": "SHEET_ROW_BUDGET_TRUNCATED",
+                        "page_no": page_no,
+                        "sheet": effective_label,
+                        "original_rows": original_rows,
+                        "kept_rows": max_rows_per_sheet,
+                        "message": f"工作表 {effective_label} 共 {original_rows} 行，超出预算 {max_rows_per_sheet} 行并已截断",
+                    },
+                )
+            string_rows = [[_stringify_sheet_cell(cell) for cell in row] for row in valid_raw_rows]
             max_existing_cols = max((len(row) for row in string_rows), default=0)
             for _r0, _c0, _r1, c1 in merged:
                 max_existing_cols = max(max_existing_cols, c1 + 1)
             if max_existing_cols > 0:
                 string_rows = [row + [""] * (max_existing_cols - len(row)) for row in string_rows]
 
-            sheet_title = str(sheet_name or "").strip()
             if sheet_title:
                 builder.add_node(
                     _make_text_node(
@@ -2694,18 +2793,8 @@ def _safe_span_int(raw_val: str | None) -> int:
 
 
 def _table_grid_from_html_tag(table_tag: Tag) -> TableGrid | None:
-    """将 BeautifulSoup ``<table>`` 标签转换为保留 ``rowspan``/``colspan`` 的 TableGrid。"""
-    grid = parse_html_table_to_grid(str(table_tag))
-    if grid is not None:
-        return TableGrid(
-            num_rows=grid.num_rows,
-            num_cols=grid.num_cols,
-            cells=grid.cells,
-            title=grid.title,
-            row_pages=tuple([1] * grid.num_rows),
-            explicit_vmerge_only=True,
-        )
-    return None
+    """直接遍历 BeautifulSoup ``<table>`` 标签转换为保留 ``rowspan``/``colspan`` 的 TableGrid（零 ``str()`` 序列化回环）。"""
+    return parse_bs4_table_to_grid(table_tag, page_no=1, explicit_vmerge_only=True)
 
 
 def _parse_bs4_table_with_spans(table_tag: Tag) -> tuple[list[list[str]], list[tuple[int, int]]]:
@@ -2901,16 +2990,33 @@ def decode_html(raw_bytes: bytes) -> UnifiedDOM:
     return builder.build_dom()
 
 
-def decode_csv(raw_bytes: bytes) -> UnifiedDOM:
-    """按 UTF-8 / GB18030 解码 CSV 为显式 TableGrid（保留普通字符 ``^`` 原样）。"""
+def decode_csv(raw_bytes: bytes, *, max_rows_per_sheet: int | None = None) -> UnifiedDOM:
+    """按 UTF-8 / GB18030 解码 CSV 为显式 TableGrid（支持行数预算前置截断，保留普通字符 ``^`` 原样）。"""
     text = decode_text_bytes(raw_bytes)
     reader = csv.reader(io.StringIO(text))
     rows: list[list[str]] = []
+    original_rows = 0
     for raw_row in reader:
+        if max_rows_per_sheet is not None and len(rows) >= max_rows_per_sheet:
+            if any(cell.strip() for cell in raw_row):
+                original_rows += 1
+            continue
         cleaned = [" ".join(cell.split()) for cell in raw_row]
         if any(cell for cell in cleaned):
+            original_rows += 1
             rows.append(cleaned)
     builder = _RawDOMBuilder(DocumentFormat.CSV)
+    if max_rows_per_sheet is not None and original_rows > max_rows_per_sheet:
+        builder.warnings.append(
+            {
+                "code": "SHEET_ROW_BUDGET_TRUNCATED",
+                "page_no": 1,
+                "sheet": "Sheet1",
+                "original_rows": original_rows,
+                "kept_rows": max_rows_per_sheet,
+                "message": f"工作表 Sheet1 共 {original_rows} 行，超出预算 {max_rows_per_sheet} 行并已截断",
+            },
+        )
     full_text = ""
     if rows:
         num_cols = max(len(row) for row in rows)
@@ -3129,11 +3235,12 @@ def decode_image(raw_bytes: bytes, doc_format: DocumentFormat, filename: str = "
                     frame_mime = img_mime
                 else:
                     frame_buf = io.BytesIO()
-                    frame.convert("RGB").save(frame_buf, format="PNG")
+                    save_frame = frame if frame.mode in ("1", "L", "RGB") else frame.convert("RGB")
+                    save_frame.save(frame_buf, format="PNG")
                     frame_bytes = frame_buf.getvalue()
                     frame_mime = "image/png"
                 frame_w, frame_h = frame.size
-                has_red_seal, _ = probe_image_red_seal(frame_bytes)
+                has_red_seal = False if frame.mode in ("1", "L") else probe_image_red_seal(frame_bytes)[0]
                 skew_angle, needs_deskew = probe_image_skew_angle(frame_bytes)
                 builder.add_page(
                     DocumentPage(

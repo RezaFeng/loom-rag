@@ -6,8 +6,11 @@
 
 from __future__ import annotations
 
+import bisect
 import re
 from collections.abc import Collection
+
+_WHITESPACE_PATTERN = re.compile(r"\s+")
 
 _SLASH_CODE_PATTERN = re.compile(
     r"(?<![A-Za-z0-9/])"
@@ -40,14 +43,14 @@ _CN_LEADING_NOISE_PATTERN = re.compile(
 )
 
 _TRAILING_UNIT_OR_MODEL_PATTERN = re.compile(
-    r"^(?:"
+    r"(?:"
     r"\s*(?:kV|MVA|MW|kW|MHz|GHz|Hz|GB|MB|TB|KB|mm|cm|kg|ms|V|A)(?![A-Za-z0-9])"
     r"|\s*[-—–]\s*[A-Za-z][A-Za-z0-9]*"
     r")",
 )
 
 _IMMEDIATE_UNIT_LETTERS_PATTERN = re.compile(
-    r"^(?:kV|MVA|MW|kW|MHz|GHz|Hz|GB|MB|TB|KB|mm|cm|kg|ms|V|A|s|m)(?![A-Za-z])",
+    r"(?:kV|MVA|MW|kW|MHz|GHz|Hz|GB|MB|TB|KB|mm|cm|kg|ms|V|A|s|m)(?![A-Za-z])",
     re.IGNORECASE,
 )
 
@@ -62,19 +65,19 @@ def normalize_doc_series_code(prefix: str, number: str) -> str:
     Returns:
         规范化后的系列编号键（如 ``GB/T_50001``、``NB/T_47013.2``、``国网运检_18``）。
     """
-    clean_prefix = re.sub(r"\s+", "", prefix).upper()
-    clean_number = re.sub(r"\s+", "", number).strip(".")
+    clean_prefix = (_WHITESPACE_PATTERN.sub("", prefix) if (" " in prefix or "\t" in prefix or "\n" in prefix) else prefix).upper()
+    clean_number = (_WHITESPACE_PATTERN.sub("", number) if (" " in number or "\t" in number or "\n" in number) else number).strip(".")
     return f"{clean_prefix}_{clean_number}"
 
 
 def _has_equipment_or_unit_suffix(text: str, end_pos: int, *, has_year: bool) -> bool:
     """检查编号紧随其后是否为物理量纲单位或设备型号后缀（如 ``kV``、``GB``、``-LW30``）。"""
-    tail = text[end_pos:]
-    if not tail:
+    if end_pos >= len(text):
         return False
-    if _IMMEDIATE_UNIT_LETTERS_PATTERN.match(tail):
+    end_limit = end_pos + 48
+    if _IMMEDIATE_UNIT_LETTERS_PATTERN.match(text, end_pos, end_limit):
         return True
-    return bool(not has_year and _TRAILING_UNIT_OR_MODEL_PATTERN.match(tail))
+    return bool(not has_year and _TRAILING_UNIT_OR_MODEL_PATTERN.match(text, end_pos, end_limit))
 
 
 def _clean_cn_issuance_prefix(prefix: str, start_pos: int) -> tuple[str, int]:
@@ -111,7 +114,9 @@ def iter_universal_doc_series(
     if not text:
         return []
 
-    upper_extra: frozenset[str] = frozenset(re.sub(r"\s+", "", item).upper() for item in extra_prefixes if str(item).strip())
+    upper_extra: frozenset[str] = (
+        frozenset(_WHITESPACE_PATTERN.sub("", str(item)).upper() for item in extra_prefixes if str(item).strip()) if extra_prefixes else frozenset()
+    )
     # tuple: (priority, start, end, series_key, year) — priority 2 = slash, 1 = cn/alpha
     candidates: list[tuple[int, int, int, str, int | None]] = []
 
@@ -130,12 +135,12 @@ def iter_universal_doc_series(
         number = match.group("number")
         year_str = match.group("year")
         has_year = year_str is not None
-        if _has_equipment_or_unit_suffix(text, match.end(), has_year=has_year):
-            continue
         upper_prefix = prefix.upper()
         lead_num = number.split(".", 1)[0]
         is_valid = has_year or ("-" in prefix) or (upper_prefix in upper_extra) or (prefix == upper_prefix and len(lead_num) >= 3)
         if not is_valid:
+            continue
+        if _has_equipment_or_unit_suffix(text, match.end(), has_year=has_year):
             continue
         series_key = normalize_doc_series_code(prefix, number)
         year_val = int(year_str) if year_str is not None else None
@@ -152,14 +157,19 @@ def iter_universal_doc_series(
     if not candidates:
         return []
 
-    # 优先保留高优先级（斜杠限定型）与更长跨度，剔除重叠低优先级命中
+    # 优先保留高优先级（斜杠限定型）与更长跨度，使用有序不交区间二分剔除重叠低优先级命中
     candidates.sort(key=lambda item: (-item[0], -(item[2] - item[1]), item[1]))
     selected: list[tuple[int, int, str, int | None]] = []
-    occupied: list[tuple[int, int]] = []
+    occ_starts: list[int] = []
+    occ_ends: list[int] = []
     for _prio, start, end, series_key, year_val in candidates:
-        if any(not (end <= occ_start or start >= occ_end) for occ_start, occ_end in occupied):
+        idx = bisect.bisect_right(occ_starts, start)
+        if idx > 0 and occ_ends[idx - 1] > start:
             continue
-        occupied.append((start, end))
+        if idx < len(occ_starts) and occ_starts[idx] < end:
+            continue
+        occ_starts.insert(idx, start)
+        occ_ends.insert(idx, end)
         selected.append((start, end, series_key, year_val))
 
     selected.sort(key=lambda item: item[0])
