@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -47,6 +48,7 @@ _EMBEDDING_BATCH_CHAR_BUDGET = 65536
 _EMBEDDING_MAX_TEXT_CHARS = 4000
 _UPSERT_CHUNK_BATCH_SIZE = 128
 _SPARSE_ENCODE_OFFLOAD_THRESHOLD = 64
+_LEASE_RENEW_MIN_INTERVAL_SECONDS = 5.0
 
 
 def _l2_normalize_vector(vector: Sequence[float]) -> list[float]:
@@ -412,14 +414,21 @@ async def index_and_verify_build(
             error_detail="构建切块为空，拒绝推进 VERIFIED",
         )
 
-    async def _renew(stage: str, pct: int) -> None:
+    last_renew_at: float | None = None
+
+    async def _renew(stage: str, pct: int, *, force: bool = False) -> None:
+        nonlocal last_renew_at
         if lease_renew_callback is None:
+            return
+        now = time.monotonic()
+        if not force and last_renew_at is not None and (now - last_renew_at) < _LEASE_RENEW_MIN_INTERVAL_SECONDS:
             return
         ok = await lease_renew_callback(stage, pct)
         if not ok:
             raise IndexLeaseFencedError(f"lease_renew_fenced_during_{stage}")
+        last_renew_at = now
 
-    await _renew("indexing", 86)
+    await _renew("indexing", 86, force=True)
 
     if len(chunk_list) >= _SPARSE_ENCODE_OFFLOAD_THRESHOLD:
         prepared_entries = await asyncio.to_thread(_prepare_chunk_sparse_entries, build_uid, chunk_list)

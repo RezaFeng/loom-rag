@@ -5,7 +5,7 @@ from __future__ import annotations
 import sqlalchemy as sa
 from alembic import op
 
-revision = "0016_pr25_ten_x_performance_indexes"
+revision = "0016_pr25_perf_indexes"
 down_revision = "0015_dedup_evidence_raw_text"
 branch_labels = None
 depends_on = None
