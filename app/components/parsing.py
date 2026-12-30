@@ -58,10 +58,12 @@ from app.documents.window_runner import (
     split_kv_header_and_detail_grid,
 )
 from app.integrations.vision_spi import (
+    MinerUProvider,
     PaddleOCRProvider,
     VisionPageResult,
     VisionProviderError,
     VisionProviderRegistry,
+    compute_image_sha256,
 )
 from app.pipelines.contracts import (
     ChunkRecord,
@@ -2059,6 +2061,9 @@ def build_ingest_handlers(
                 skipped_page_nos: list[int] = []
                 outage_page_nos: list[int] = []
                 budget_exhausted_pages: list[int] = []
+                precomputed_source_sha256: str | None = None
+                if dom.source is not None and dom.source.raw_bytes:
+                    precomputed_source_sha256 = (dom.source.sha256 or "").strip().lower() or compute_image_sha256(dom.source.raw_bytes)
                 for plan in plans:
                     await check_run_cancelled(
                         effective_is_cancelled,
@@ -2080,15 +2085,14 @@ def build_ingest_handlers(
                         and dom.source is not None
                         and bool(dom.source.raw_bytes)
                         and b"%PDF-" in ((dom.source.raw_bytes if dom.source is not None else b"")[:1024])
-                        and not prefer_layout
-                        and any(isinstance(effective_registry.get(k), PaddleOCRProvider) for k in effective_registry.list_kinds())
+                        and any(isinstance(effective_registry.get(k), (PaddleOCRProvider, MinerUProvider)) for k in effective_registry.list_kinds())
                     )
                     for range_start, range_end in coalesced_ranges:
                         range_pages = list(range(range_start, range_end + 1))
                         batch_resolved: dict[int, VisionResolvedPage] = {}
 
                         if can_use_pdf_batch and effective_registry is not None:
-                            # 仅在预算内执行子 PDF 微批切片（<= 8 页/批）
+                            # 仅在预算内执行子 PDF 微批切片（<= 8 页/批）或 MinerU 批提取
                             if max_vision_pages is not None:
                                 remaining_budget = max(0, max_vision_pages - provider_calls)
                                 batch_target_pages = range_pages[:remaining_budget]
@@ -2107,6 +2111,7 @@ def build_ingest_handlers(
                                         model_ver=model_ver,
                                         red_seal_pages=red_seal_set or None,
                                         deskew_pages=deskew_set or None,
+                                        content_sha256=precomputed_source_sha256,
                                     )
                                     for pno, vres in raw_batch.items():
                                         batch_resolved[pno] = _vision_page_result_to_resolved(vres)
@@ -2138,6 +2143,43 @@ def build_ingest_handlers(
                                             custom_code=50201,
                                         ) from exc
 
+                        # 对预算内且尚未批解析的页采用有界并发 Semaphore(8) 预解析，保持确定性页序
+                        if max_vision_pages is not None:
+                            remaining_for_range = max(0, max_vision_pages - provider_calls)
+                            eligible_for_concurrent = [pno for pno in range_pages[:remaining_for_range] if pno not in batch_resolved]
+                        else:
+                            eligible_for_concurrent = [pno for pno in range_pages if pno not in batch_resolved]
+
+                        concurrent_outcomes: dict[int, tuple[VisionResolvedPage | None, Exception | None]] = {}
+                        if vision_resolver is None and len(eligible_for_concurrent) > 1:
+                            page_sem = asyncio.Semaphore(8)
+
+                            async def _resolve_single_page(
+                                target_pno: int,
+                                *,
+                                sem: asyncio.Semaphore = page_sem,
+                            ) -> tuple[int, VisionResolvedPage | None, Exception | None]:
+                                async with sem:
+                                    target_page = pages_by_no[target_pno]
+                                    p_bytes, p_mime = await asyncio.to_thread(_build_page_vision_payload, target_page, dom)
+                                    p_kwargs = _build_vision_resolver_kwargs(
+                                        active_resolver,
+                                        prefer_layout=prefer_layout,
+                                        model_ver=model_ver,
+                                        has_red_seal=target_page.has_red_seal,
+                                        needs_deskew=target_page.needs_deskew,
+                                    )
+                                    try:
+                                        res = await active_resolver(target_pno, p_bytes, p_mime, **p_kwargs)
+                                    except (RunCancelledError, QoSDeferred, QoSWeightError):
+                                        raise
+                                    except (CustomException, VisionProviderError, TimeoutError, ConnectionError, OSError, RuntimeError) as exc:
+                                        return target_pno, None, exc
+                                    return target_pno, res, None
+
+                            raw_outcomes = await asyncio.gather(*(_resolve_single_page(pno) for pno in eligible_for_concurrent))
+                            concurrent_outcomes.update({target_pno: (res, err) for target_pno, res, err in raw_outcomes})
+
                         for page_no in range_pages:
                             page = pages_by_no[page_no]
                             if max_vision_pages is not None and provider_calls >= max_vision_pages:
@@ -2154,6 +2196,28 @@ def build_ingest_handlers(
 
                             if page_no in batch_resolved:
                                 resolved: VisionResolvedPage | None = batch_resolved[page_no]
+                            elif page_no in concurrent_outcomes:
+                                resolved, err = concurrent_outcomes[page_no]
+                                if err is not None:
+                                    provider_calls += 1
+                                    if allow_partial:
+                                        page.vision_skipped = True
+                                        skipped_pages += 1
+                                        outage_page_nos.append(page_no)
+                                        dom.warnings.append(
+                                            {
+                                                "code": "VISION_OUTAGE_PAGE_SKIPPED",
+                                                "page_no": page_no,
+                                                "reason": str(err)[:300],
+                                                "message": f"第 {page_no} 页视觉服务中断，已按 allow_partial 策略跳过并标出缺页",
+                                            },
+                                        )
+                                        continue
+                                    raise CustomException(
+                                        status_code=502,
+                                        detail=f"ERR_VISION_OUTAGE_STRICT: 第 {page_no} 页视觉服务中断，严格模式阻止缺页发布: {err}",
+                                        custom_code=50201,
+                                    ) from err
                             else:
                                 page_bytes, page_mime = _build_page_vision_payload(page, dom)
                                 page_resolver_kwargs = _build_vision_resolver_kwargs(

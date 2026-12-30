@@ -25,6 +25,8 @@ from app.models.taxonomy import KbTableMeta
 from app.pipelines.contracts import ChunkRecord, UnifiedDOM
 from app.utils.uuid_tools import deterministic_uuid5
 
+_PARQUET_UPLOAD_CONCURRENCY = 16
+
 
 async def extract_and_upload_structured_tables(
     *,
@@ -37,15 +39,18 @@ async def extract_and_upload_structured_tables(
     storage: RustFSClient,
     min_rows: int = DEFAULT_MIN_STRUCTURED_TABLE_ROWS,
 ) -> tuple[list[dict[str, Any]], list[str]]:
-    """在事务外抽取达标结构化大表并上传列存 Parquet 对象至 RustFS，返回元数据载荷与已写入对象键清单。"""
+    """在事务外抽取达标结构化大表并并发上传列存 Parquet 对象至 RustFS，返回元数据载荷与已写入对象键清单。"""
     extracted_tables = extract_structured_tables(
         dom,
         chunks=chunks,
         min_rows=min_rows,
     )
-    table_payloads: list[dict[str, Any]] = []
-    parquet_keys: list[str] = []
-    for table in extracted_tables:
+    if not extracted_tables:
+        return [], []
+
+    upload_sem = asyncio.Semaphore(_PARQUET_UPLOAD_CONCURRENCY)
+
+    async def _upload_one(table: Any) -> tuple[dict[str, Any], str]:
         table_uid = deterministic_uuid5(
             "table",
             tenant_id,
@@ -62,31 +67,34 @@ async def extract_and_upload_structured_tables(
             table_uid=table_uid,
         )
         columnar_payload = table.to_columnar_payload(table_uid=table_uid)
-        parquet_blob = await asyncio.to_thread(serialize_columnar_table, columnar_payload)
-        await storage.put_object(
-            storage.bucket_parquet,
-            object_key,
-            parquet_blob,
-            content_type="application/vnd.apache.parquet",
-            metadata={
-                "tenant_id": tenant_id,
-                "kb_id": kb_id,
-                "doc_uid": doc_uid,
-                "build_uid": build_uid,
-                "table_uid": table_uid,
-            },
-        )
-        parquet_keys.append(object_key)
-        table_payloads.append(
-            {
-                "table_uid": table_uid,
-                "table_title": table.table_title,
-                "kv_context_json": table.kv_context,
-                "schema_json": table.schema_json,
-                "row_count": table.row_count,
-                "parquet_object_key": object_key,
-            },
-        )
+        async with upload_sem:
+            parquet_blob = await asyncio.to_thread(serialize_columnar_table, columnar_payload)
+            await storage.put_object(
+                storage.bucket_parquet,
+                object_key,
+                parquet_blob,
+                content_type="application/vnd.apache.parquet",
+                metadata={
+                    "tenant_id": tenant_id,
+                    "kb_id": kb_id,
+                    "doc_uid": doc_uid,
+                    "build_uid": build_uid,
+                    "table_uid": table_uid,
+                },
+            )
+        payload = {
+            "table_uid": table_uid,
+            "table_title": table.table_title,
+            "kv_context_json": table.kv_context,
+            "schema_json": table.schema_json,
+            "row_count": table.row_count,
+            "parquet_object_key": object_key,
+        }
+        return payload, object_key
+
+    results = await asyncio.gather(*(_upload_one(table) for table in extracted_tables))
+    table_payloads = [payload for payload, _ in results]
+    parquet_keys = [obj_key for _, obj_key in results]
     return table_payloads, parquet_keys
 
 
@@ -190,12 +198,13 @@ async def delete_structured_tables_for_document(
     if auto_commit:
         await session.commit()
 
-    if storage is not None:
-        for key in object_keys:
-            try:
-                await storage.delete_object(storage.bucket_parquet, key)
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(f"清理已删除文档的结构化表格列存对象失败（忽略继续）: key={key}, err={exc}")
+    if storage is not None and object_keys:
+        try:
+            _, failed_batch = await storage.delete_objects(storage.bucket_parquet, object_keys)
+            for key, err_msg in failed_batch:
+                logger.warning(f"清理已删除文档的结构化表格列存对象失败（忽略继续）: key={key}, err={err_msg}")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"批量清理已删除文档的结构化表格列存对象失败（忽略继续）: count={len(object_keys)}, err={exc}")
 
     return len(rows)
 

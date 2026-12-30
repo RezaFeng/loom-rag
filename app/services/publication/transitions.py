@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from datetime import date
 from typing import Any, cast
 
-from sqlalchemy import select, update
+from sqlalchemy import select, text, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -1096,6 +1096,14 @@ async def activate_due_pending_effective_documents(
     candidate_stmt = select(KbDocBuild).where(
         KbDocBuild.build_status == BuildStatus.VERIFIED.value,
     )
+    if is_pg:
+        candidate_stmt = candidate_stmt.where(
+            text("COALESCE((kb_doc_builds.manifest_json::jsonb ->> 'pending_effective')::boolean, false) = true"),
+        )
+    else:
+        candidate_stmt = candidate_stmt.where(
+            text("COALESCE(json_extract(kb_doc_builds.manifest_json, '$.pending_effective'), 0) IN (1, 'true', 'True')"),
+        )
     if tenant_id is not None:
         candidate_stmt = candidate_stmt.where(KbDocBuild.tenant_id == tenant_id)
     if kb_id is not None:

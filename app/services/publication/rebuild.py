@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 from dataclasses import dataclass
 from typing import Any
 
@@ -173,35 +175,49 @@ async def rebuild_index_from_published_manifests(
     verified_builds: list[str] = []
     total_chunks = 0
 
-    for snapshot in snapshots:
-        manifest, chunks = await _load_chunks_from_docpack(storage, snapshot)
-        if snapshot.expected_chunk_count > 0 and len(chunks) != snapshot.expected_chunk_count:
-            raise ValueError(
-                f"重建清单块数不匹配: build_uid={snapshot.build_uid}, expected={snapshot.expected_chunk_count}, actual={len(chunks)}",
-            )
+    prefetch_task: asyncio.Task[tuple[dict[str, Any], list[ChunkRecord]]] | None = None
+    try:
+        if snapshots:
+            prefetch_task = asyncio.create_task(_load_chunks_from_docpack(storage, snapshots[0]))
 
-        batch_res = await index_and_verify_build(
-            vector_store,
-            tenant_id=snapshot.tenant_id,
-            kb_id=snapshot.kb_id,
-            doc_uid=snapshot.doc_uid,
-            doc_version=snapshot.doc_version,
-            generation=snapshot.generation,
-            build_uid=snapshot.build_uid,
-            chunks=chunks,
-            target=target,
-            db=db,
-            model_gateway=model_gateway,
-            embedding_model=embedding_model or target.model,
-            embedding_dim=target.dimensions or embedding_dim,
-            manifest_digest=str(manifest.get("doc_sha256") or "") or None,
-        )
-        if not batch_res.verified:
-            raise RuntimeError(
-                f"重建构建核验失败: build_uid={snapshot.build_uid}, code={batch_res.error_code}, detail={batch_res.error_detail}",
+        for idx, snapshot in enumerate(snapshots):
+            if prefetch_task is None:
+                manifest, chunks = await _load_chunks_from_docpack(storage, snapshot)
+            else:
+                manifest, chunks = await prefetch_task
+            prefetch_task = asyncio.create_task(_load_chunks_from_docpack(storage, snapshots[idx + 1])) if idx + 1 < len(snapshots) else None
+            if snapshot.expected_chunk_count > 0 and len(chunks) != snapshot.expected_chunk_count:
+                raise ValueError(
+                    f"重建清单块数不匹配: build_uid={snapshot.build_uid}, expected={snapshot.expected_chunk_count}, actual={len(chunks)}",
+                )
+
+            batch_res = await index_and_verify_build(
+                vector_store,
+                tenant_id=snapshot.tenant_id,
+                kb_id=snapshot.kb_id,
+                doc_uid=snapshot.doc_uid,
+                doc_version=snapshot.doc_version,
+                generation=snapshot.generation,
+                build_uid=snapshot.build_uid,
+                chunks=chunks,
+                target=target,
+                db=db,
+                model_gateway=model_gateway,
+                embedding_model=embedding_model or target.model,
+                embedding_dim=target.dimensions or embedding_dim,
+                manifest_digest=str(manifest.get("doc_sha256") or "") or None,
             )
-        verified_builds.append(snapshot.build_uid)
-        total_chunks += len(chunks)
+            if not batch_res.verified:
+                raise RuntimeError(
+                    f"重建构建核验失败: build_uid={snapshot.build_uid}, code={batch_res.error_code}, detail={batch_res.error_detail}",
+                )
+            verified_builds.append(snapshot.build_uid)
+            total_chunks += len(chunks)
+    finally:
+        if prefetch_task is not None and not prefetch_task.done():
+            prefetch_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await prefetch_task
 
     indexed_count = await vector_store.count_points(target)
     pg_evidence_count = await count_generation_chunk_evidences(

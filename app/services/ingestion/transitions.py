@@ -11,11 +11,14 @@ from datetime import date, timedelta
 from typing import Any, cast
 
 from loguru import logger
-from sqlalchemy import select, update
+from sqlalchemy import cast as sa_cast
+from sqlalchemy import func, literal, literal_column, select, update
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import get_config
 from app.core.domain_contracts import (
     derive_legacy_document_ingest_status,
     evaluate_due_retry_enqueue_contract,
@@ -35,6 +38,7 @@ from app.core.transitions import (
     default_clock,
     normalize_clock_time,
 )
+from app.db import redis_client as db_redis
 from app.models.document import (
     KbActivePointer,
     KbDocBuild,
@@ -67,6 +71,35 @@ _MANUAL_RETRYABLE_STATUSES: frozenset[str] = frozenset(
         IngestRunStatus.CANCELLED.value,
     },
 )
+INGEST_DONE_CHANNEL_PREFIX = "ingest:done:"
+
+
+async def publish_ingest_run_terminal_notification(
+    run_uid: str,
+    run_status: str,
+    *,
+    redis_client: Any | None = None,
+) -> bool:
+    """在终态事务提交后尽力发布 Redis `ingest:done:{run_uid}` 通知，唤醒同步等待中的提交请求。"""
+    client = redis_client
+    if client is None:
+        cfg = get_config()
+        if not getattr(cfg, "REDIS_ENABLED", False):
+            return False
+        client = db_redis.redis_pool
+        if client is None:
+            try:
+                client = await db_redis.get_redis_pool()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug(f"跳过入库终态 Redis 通知（连接池不可用）: run_uid={run_uid}, err={exc}")
+                return False
+    channel = f"{INGEST_DONE_CHANNEL_PREFIX}{run_uid}"
+    try:
+        await client.publish(channel, str(run_status))
+        return True
+    except Exception as exc:  # noqa: BLE001
+        logger.debug(f"发布入库终态 Redis 通知失败（已忽略）: channel={channel}, err={exc}")
+        return False
 
 
 _SQLITE_ACCEPT_LOCK = asyncio.Lock()
@@ -798,22 +831,29 @@ async def renew_lease_and_progress(
     now = normalize_clock_time(clock())
     now_ts = int(now.timestamp())
     next_expiry = now + timedelta(seconds=lease_ttl_seconds)
+    is_pg = await _is_postgresql(db)
 
-    merged_checkpoint: dict[str, Any] | None = dict(checkpoint_json) if checkpoint_json is not None else None
-    if progress_pct is not None:
+    checkpoint_expr: Any = KbIngestRun.checkpoint_json
+    if checkpoint_json is not None:
+        merged_checkpoint: dict[str, Any] = dict(checkpoint_json)
+        if progress_pct is not None:
+            merged_checkpoint["progress_pct"] = max(0, min(100, int(progress_pct)))
+        checkpoint_expr = merged_checkpoint
+    elif progress_pct is not None:
         clamped_pct = max(0, min(100, int(progress_pct)))
-        if merged_checkpoint is None:
-            existing_cp = (
-                await db.execute(
-                    select(KbIngestRun.checkpoint_json).where(
-                        KbIngestRun.tenant_id == tenant_id,
-                        KbIngestRun.kb_id == kb_id,
-                        KbIngestRun.run_uid == run_uid,
-                    ),
-                )
-            ).scalar_one_or_none()
-            merged_checkpoint = dict(existing_cp) if isinstance(existing_cp, dict) else {}
-        merged_checkpoint["progress_pct"] = clamped_pct
+        if is_pg:
+            checkpoint_expr = func.jsonb_set(
+                func.coalesce(KbIngestRun.checkpoint_json, sa_cast(literal("{}"), JSONB)),
+                literal_column("'{progress_pct}'::text[]"),
+                func.to_jsonb(clamped_pct),
+                True,
+            )
+        else:
+            checkpoint_expr = func.json_set(
+                func.coalesce(KbIngestRun.checkpoint_json, literal("{}")),
+                literal("$.progress_pct"),
+                clamped_pct,
+            )
 
     cas_stmt = (
         update(KbIngestRun)
@@ -831,11 +871,11 @@ async def renew_lease_and_progress(
             heartbeat_time=now,
             lease_expires_at=next_expiry,
             current_stage=current_stage if current_stage is not None else KbIngestRun.current_stage,
-            checkpoint_json=merged_checkpoint if merged_checkpoint is not None else KbIngestRun.checkpoint_json,
+            checkpoint_json=checkpoint_expr,
             update_time=now,
             update_timestamp=now_ts,
         )
-        .execution_options(synchronize_session="fetch")
+        .execution_options(synchronize_session=False)
     )
     cas_result = cast(CursorResult[Any], await db.execute(cas_stmt))
     if (cas_result.rowcount or 0) != 1:
@@ -849,23 +889,13 @@ async def renew_lease_and_progress(
             trace_id=trace_id,
         )
 
-    await db.flush()
     if auto_commit:
         await db.commit()
-    updated = (
-        await db.execute(
-            select(KbIngestRun).where(
-                KbIngestRun.tenant_id == tenant_id,
-                KbIngestRun.kb_id == kb_id,
-                KbIngestRun.run_uid == run_uid,
-            ),
-        )
-    ).scalar_one()
     return TransitionResult(
         applied=True,
         reason="lease_renewed",
         trace_id=trace_id,
-        data=updated,
+        data=None,
     )
 
 
@@ -965,6 +995,7 @@ async def fail_run_permanently(
 
     if auto_commit:
         await db.commit()
+        await publish_ingest_run_terminal_notification(run_uid, IngestRunStatus.FAILED.value)
     updated = (
         await db.execute(
             select(KbIngestRun).where(
@@ -1279,6 +1310,8 @@ async def reclaim_expired_attempt(
 
     if auto_commit:
         await db.commit()
+        if is_poisoned:
+            await publish_ingest_run_terminal_notification(run_uid, IngestRunStatus.POISONED.value)
 
     return TransitionResult(
         applied=True,
@@ -1449,6 +1482,8 @@ async def record_worker_crash_attempt(
 
     if auto_commit:
         await db.commit()
+        if is_poisoned:
+            await publish_ingest_run_terminal_notification(run_uid, IngestRunStatus.POISONED.value)
 
     return TransitionResult(
         applied=True,
@@ -1836,6 +1871,7 @@ async def cancel_or_supersede_run(
 
     if auto_commit:
         await db.commit()
+        await publish_ingest_run_terminal_notification(run_uid, target_value)
     updated = (
         await db.execute(
             select(KbIngestRun).where(
@@ -2194,6 +2230,7 @@ async def get_run_and_document_view(
 
 
 __all__ = [
+    "INGEST_DONE_CHANNEL_PREFIX",
     "AcceptSubmissionResult",
     "ClaimRunResult",
     "EnqueueRetryResult",
@@ -2206,6 +2243,7 @@ __all__ = [
     "enqueue_due_retry",
     "fail_run_permanently",
     "get_run_and_document_view",
+    "publish_ingest_run_terminal_notification",
     "reclaim_expired_attempt",
     "renew_lease_and_progress",
     "report_transient_failure",

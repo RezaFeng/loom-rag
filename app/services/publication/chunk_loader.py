@@ -6,18 +6,79 @@
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import json
 from collections.abc import Sequence
 from typing import Any
 
+from loguru import logger
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import BaseConfig, get_config
-from app.documents.docpack import DocPackRangeReader
+from app.documents.docpack import (
+    DocPackIndex,
+    DocPackRangeReader,
+    _extract_eocd_comment,
+    _parse_index_pointer_comment,
+)
 from app.integrations.storage import RustFSClient
 from app.models.document import KbDocBuild, KbDocument
 from app.pipelines.contracts import ChunkRecord
+
+_CHUNK_LOADER_CONCURRENCY = 16
+_DOCPACK_SUFFIX_BYTES = 4096
+
+
+async def _read_docpack_index_once(
+    storage: RustFSClient,
+    bucket: str,
+    key: str,
+    *,
+    tail_bytes: int = _DOCPACK_SUFFIX_BYTES,
+) -> DocPackIndex:
+    """单次读取 DocPack 尾部索引；存储支持后缀 Range 时单次 ``bytes=-4096`` 完成，否则回退标准 ``read_index``。"""
+    suffix_fn = getattr(storage, "get_object_suffix", None)
+    if callable(suffix_fn):
+        try:
+            tail_buf, total_size = await suffix_fn(bucket, key, tail_bytes)
+            if total_size > 0 and tail_buf:
+                tail_start = max(0, total_size - len(tail_buf))
+                comment = _extract_eocd_comment(tail_buf)
+                index_offset, index_length, expected_sha16 = _parse_index_pointer_comment(comment)
+                if index_offset + index_length > total_size:
+                    raise ValueError(f"DocPack 索引区间 [{index_offset}, {index_offset + index_length}) 超出对象大小 {total_size}")
+                if index_offset >= tail_start and index_offset + index_length <= tail_start + len(tail_buf):
+                    rel_start = index_offset - tail_start
+                    index_bytes = tail_buf[rel_start : rel_start + index_length]
+                else:
+                    index_bytes = await storage.get_object_range(
+                        bucket,
+                        key,
+                        start=index_offset,
+                        end=index_offset + index_length - 1,
+                    )
+                if len(index_bytes) != index_length:
+                    raise ValueError(f"读取 DocPack 索引长度不匹配: 期望 {index_length}，实际 {len(index_bytes)}")
+                actual_sha256 = hashlib.sha256(index_bytes).hexdigest()
+                if actual_sha256[:16] != expected_sha16:
+                    raise ValueError(f"DocPack 索引 SHA-256 校验失败: 期望前缀 {expected_sha16}，实际 {actual_sha256[:16]}")
+                parsed = json.loads(index_bytes.decode("utf-8"))
+                if not isinstance(parsed, dict):
+                    raise ValueError("DocPack _index.json 顶层结构必须为 JSON 对象")
+                return DocPackIndex.from_dict(
+                    parsed,
+                    index_data_offset=index_offset,
+                    index_length=index_length,
+                    index_sha256=actual_sha256,
+                    total_size=total_size,
+                )
+        except FileNotFoundError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"DocPack 后缀 Range 读取失败，回退标准 read_index: key={key}, err={exc}")
+    return await DocPackRangeReader.read_index(storage, bucket, key, tail_bytes=tail_bytes)
 
 
 def extract_manifest_tag_facets(manifest_json: dict[str, Any] | None) -> list[str] | None:
@@ -102,10 +163,14 @@ async def load_chunks_from_docpack_key(
     verify_manifest: bool = False,
     allowed_manifest_build_uids: set[str] | None = None,
 ) -> tuple[dict[str, Any] | None, list[ChunkRecord]]:
-    """通过 HTTP Range 读取器从 RustFS DocPack 对象加载切块列表（及可选 manifest.json 校验）。"""
+    """通过单次尾部索引读取与 HTTP Range 读取器从 RustFS DocPack 对象加载切块列表（及可选 manifest.json 校验）。"""
+    docpack_index = await _read_docpack_index_once(storage, storage.bucket_docpack, docpack_object_key)
     manifest: dict[str, Any] | None = None
     if verify_manifest:
-        manifest_bytes = await DocPackRangeReader.read_entry(storage, storage.bucket_docpack, docpack_object_key, "manifest.json")
+        manifest_bytes, chunks_bytes = await asyncio.gather(
+            DocPackRangeReader.read_entry(storage, storage.bucket_docpack, docpack_object_key, "manifest.json", index=docpack_index),
+            DocPackRangeReader.read_entry(storage, storage.bucket_docpack, docpack_object_key, "chunks.json", index=docpack_index),
+        )
         parsed_manifest = json.loads(manifest_bytes.decode("utf-8"))
         if not isinstance(parsed_manifest, dict):
             raise ValueError(f"DocPack manifest.json 格式非法: build_uid={build_uid}")
@@ -114,8 +179,9 @@ async def load_chunks_from_docpack_key(
         if manifest_build_uid and manifest_build_uid not in expected_set:
             raise ValueError(f"DocPack manifest build_uid 不匹配: expected={build_uid}, actual={manifest_build_uid}")
         manifest = parsed_manifest
+    else:
+        chunks_bytes = await DocPackRangeReader.read_entry(storage, storage.bucket_docpack, docpack_object_key, "chunks.json", index=docpack_index)
 
-    chunks_bytes = await DocPackRangeReader.read_entry(storage, storage.bucket_docpack, docpack_object_key, "chunks.json")
     raw_chunks = json.loads(chunks_bytes.decode("utf-8"))
     if not isinstance(raw_chunks, list):
         raise ValueError(f"DocPack chunks.json 格式非法: build_uid={build_uid}")
@@ -239,28 +305,31 @@ async def load_builds_chunks_map(
     title_map = {str(d_uid): str(title or "") for d_uid, title in title_rows}
 
     client = storage or RustFSClient.from_settings(settings or get_config())
-    result: dict[str, list[ChunkRecord]] = {}
-    for build in builds:
+    load_sem = asyncio.Semaphore(_CHUNK_LOADER_CONCURRENCY)
+
+    async def _load_one(build: KbDocBuild) -> tuple[str, list[ChunkRecord]]:
         if not build.docpack_object_key:
-            result[build.build_uid] = []
-            continue
+            return build.build_uid, []
         override_tags = extract_manifest_tag_facets(build.manifest_json)
-        try:
-            _, chunks = await load_chunks_from_docpack_key(
-                client,
-                docpack_object_key=build.docpack_object_key,
-                tenant_id=tenant_id,
-                kb_id=kb_id,
-                doc_uid=build.doc_uid,
-                doc_version=int(build.doc_version),
-                build_uid=build.build_uid,
-                fallback_doc_title=title_map.get(build.doc_uid, ""),
-                override_tag_facets=override_tags,
-            )
-            result[build.build_uid] = chunks
-        except Exception:  # noqa: BLE001
-            result[build.build_uid] = []
-    return result
+        async with load_sem:
+            try:
+                _, chunks = await load_chunks_from_docpack_key(
+                    client,
+                    docpack_object_key=build.docpack_object_key,
+                    tenant_id=tenant_id,
+                    kb_id=kb_id,
+                    doc_uid=build.doc_uid,
+                    doc_version=int(build.doc_version),
+                    build_uid=build.build_uid,
+                    fallback_doc_title=title_map.get(build.doc_uid, ""),
+                    override_tag_facets=override_tags,
+                )
+                return build.build_uid, chunks
+            except Exception:  # noqa: BLE001
+                return build.build_uid, []
+
+    loaded_pairs = await asyncio.gather(*(_load_one(build) for build in builds))
+    return dict(loaded_pairs)
 
 
 __all__ = [

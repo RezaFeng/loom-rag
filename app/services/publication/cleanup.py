@@ -17,7 +17,7 @@ from app.core.enums import BuildStatus, IngestRunStatus
 from app.core.transitions import Clock, default_clock, normalize_clock_time
 from app.integrations.storage import RustFSClient
 from app.integrations.vector_store import HybridVectorStore
-from app.models.document import KbActivePointer, KbDocBuild, KbDocVersion, KbIngestRun
+from app.models.document import KbActivePointer, KbDocBuild, KbIngestRun
 from app.models.taxonomy import KbTableMeta
 from app.services.publication.mutations import delete_build_chunk_evidences_in_tx
 from app.services.publication.targets import try_build_vector_target
@@ -201,28 +201,26 @@ async def cleanup_build_artifacts(
             else:
                 docpack_object_key = candidate_docpack
 
-        for pq_key in candidate_parquets:
-            other_pq_ref = (
-                await db.execute(
-                    select(KbTableMeta.table_uid)
-                    .where(
-                        KbTableMeta.parquet_object_key == pq_key,
-                        KbTableMeta.build_uid != clean_build_uid,
+        if candidate_parquets:
+            shared_parquets = {
+                str(k).strip()
+                for k in (
+                    await db.execute(
+                        select(KbTableMeta.parquet_object_key).where(
+                            KbTableMeta.parquet_object_key.in_(candidate_parquets),
+                            KbTableMeta.build_uid != clean_build_uid,
+                        ),
                     )
-                    .limit(1),
                 )
-            ).scalar_one_or_none()
-            if other_pq_ref is not None:
-                preserved_shared.append(pq_key)
-            else:
-                parquet_keys.append(pq_key)
-
-        if raw_object_key:
-            _ = (
-                await db.execute(
-                    select(KbDocVersion.id).where(KbDocVersion.raw_object_key == raw_object_key).limit(1),
-                )
-            ).scalar_one_or_none()
+                .scalars()
+                .all()
+                if k and str(k).strip()
+            }
+            for pq_key in candidate_parquets:
+                if pq_key in shared_parquets:
+                    preserved_shared.append(pq_key)
+                else:
+                    parquet_keys.append(pq_key)
 
     target = await try_build_vector_target(db, build) if build is not None else None
 
@@ -282,19 +280,25 @@ async def cleanup_build_artifacts(
     failed_objects: list[str] = []
     last_error: str | None = None
     if storage is not None:
-        targets: list[tuple[str, str]] = []
+        targets_by_bucket: dict[str, list[str]] = {}
         if docpack_object_key:
-            targets.append((storage.bucket_docpack, docpack_object_key))
-        targets.extend((storage.bucket_parquet, pq_key) for pq_key in parquet_keys)
+            targets_by_bucket.setdefault(storage.bucket_docpack, []).append(docpack_object_key)
+        if parquet_keys:
+            targets_by_bucket.setdefault(storage.bucket_parquet, []).extend(parquet_keys)
 
-        for bucket, obj_key in targets:
+        for bucket, bucket_keys in targets_by_bucket.items():
             try:
-                await storage.delete_object(bucket, obj_key)
-                deleted_objects.append(f"{bucket}/{obj_key}")
+                deleted_batch, failed_batch = await storage.delete_objects(bucket, bucket_keys)
             except Exception as exc:  # noqa: BLE001
-                logger.warning(f"构建清理 RustFS 对象删除失败（保留事件待重试）: build_uid={clean_build_uid}, target={bucket}/{obj_key}, err={exc}")
-                failed_objects.append(f"{bucket}/{obj_key}")
+                logger.warning(f"构建清理 RustFS 批量对象删除失败（保留事件待重试）: build_uid={clean_build_uid}, bucket={bucket}, err={exc}")
+                failed_objects.extend(f"{bucket}/{obj_key}" for obj_key in bucket_keys)
                 last_error = str(exc)
+                continue
+            deleted_objects.extend(f"{bucket}/{obj_key}" for obj_key in deleted_batch)
+            for obj_key, err_msg in failed_batch:
+                logger.warning(f"构建清理 RustFS 对象删除失败（保留事件待重试）: build_uid={clean_build_uid}, target={bucket}/{obj_key}, err={err_msg}")
+                failed_objects.append(f"{bucket}/{obj_key}")
+                last_error = err_msg
 
     if failed_objects:
         return BuildCleanupReport(

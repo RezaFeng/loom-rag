@@ -308,9 +308,11 @@ def on_worker_process_init(**kwargs: Any) -> None:
     del kwargs
     # 延迟导入：避免 Celery 应用初始化阶段与数据库/Redis 模块形成循环依赖。
     from app.db import redis_client, session
+    from app.services.ingestion.worker_runner import reset_worker_client_pool_after_fork
 
     settings = get_config()
     get_worker_loop()
+    reset_worker_client_pool_after_fork()
     if settings.QDRANT_URL and _WORKER_RESOURCES is not None:
         run_in_worker_loop(_WORKER_RESOURCES.enter_async_context(qdrant_session(settings)))
     session.engine.sync_engine.dispose(close=False)
@@ -330,9 +332,14 @@ def on_worker_process_shutdown(**kwargs: Any) -> None:
     del kwargs
     # 延迟导入：按需加载数据库与 Redis 客户端以执行子进程收尾清理。
     from app.db import redis_client, session
+    from app.services.ingestion.worker_runner import close_worker_client_pool
 
     async def _cleanup() -> None:
-        """异步释放当前 Worker 子进程的 Redis 与数据库连接池。"""
+        """异步释放当前 Worker 子进程的池化客户端、Redis 与数据库连接池。"""
+        try:
+            await close_worker_client_pool()
+        except Exception:  # noqa: BLE001
+            logger.exception(f"Celery Worker 子进程关闭池化客户端失败: pid={os.getpid()}")
         try:
             await redis_client.close_redis_connection_pool()
         except Exception:  # noqa: BLE001
