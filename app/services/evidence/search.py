@@ -254,6 +254,7 @@ def _row_to_chunk_record(row: KbChunkEvidence) -> ChunkRecord | None:
             "heading_path": row.heading_path,
             "chunk_text": row.chunk_text,
             "raw_text": row.raw_text,
+            "raw_text_offset": row.raw_text_offset,
             "page_start": row.page_start,
             "std_code": row.std_code,
             "doc_year": row.doc_year,

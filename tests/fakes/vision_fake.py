@@ -69,6 +69,30 @@ def paddle_layout_response(
     }
 
 
+def paddle_single_image_layout_response(
+    blocks: list[dict[str, Any]],
+    *,
+    width: int = 1000,
+    height: int = 1000,
+    include_data_info: bool = True,
+) -> dict[str, Any]:
+    """构造 PaddleOCR ``fileType=1`` 单图真实信封（无 ``dataInfo.pages`` 且 ``prunedResult`` 不含宽高）。"""
+    ordered = [{**blk, "block_order": blk.get("block_order", idx + 1)} for idx, blk in enumerate(blocks)]
+    result_body: dict[str, Any] = {
+        "layoutParsingResults": [
+            {
+                "prunedResult": {
+                    "parsing_res_list": ordered,
+                },
+                "markdown": {"text": ""},
+            },
+        ],
+    }
+    if include_data_info:
+        result_body["dataInfo"] = {"type": "image", "width": width, "height": height}
+    return {"result": result_body}
+
+
 def decode_paddle_payload_page_count(payload: dict[str, Any]) -> int:
     """从 PaddleOCR ``/layout-parsing`` 请求体反解析页数（单图 ``fileType=1`` 为 1 页，PDF 用 pikepdf 统计）。"""
     raw = base64.b64decode(payload["file"])
@@ -138,11 +162,15 @@ class FakeMineruClient:
     def __init__(
         self,
         blocks_factory: Callable[[int, Image.Image], list[dict[str, Any]]],
+        *,
+        content_extract_factory: Callable[[str, Image.Image], str | None] | None = None,
     ) -> None:
         """初始化替身，``blocks_factory(call_index, pil_image)`` 生成每次提取的块字典列表（call_index 从 1 开始）。"""
         self._blocks_factory = blocks_factory
+        self._content_extract_factory = content_extract_factory
         self.calls: list[tuple[int, tuple[int, int]]] = []
         self.batch_calls: list[list[tuple[int, int]]] = []
+        self.content_extract_calls: list[tuple[str, tuple[int, int]]] = []
 
     async def aio_two_step_extract(self, pil_image: Image.Image) -> list[dict[str, Any]]:
         """单页两阶段提取替身。"""
@@ -159,6 +187,20 @@ class FakeMineruClient:
             self.calls.append((call_index, img.size))
             results.append(self._blocks_factory(call_index, img))
         return results
+
+    async def aio_content_extract(
+        self,
+        pil_image: Image.Image,
+        type: str = "text",
+        **_kwargs: Any,
+    ) -> str | None:
+        """单步裁切元素识别替身。"""
+        self.content_extract_calls.append((type, pil_image.size))
+        if self._content_extract_factory is not None:
+            return self._content_extract_factory(type, pil_image)
+        blocks = self._blocks_factory(len(self.content_extract_calls), pil_image)
+        parts = [str(blk.get("content") or "").strip() for blk in blocks if blk.get("content")]
+        return "\n".join(parts) or None
 
     async def aclose(self) -> None:
         """关闭替身客户端。"""

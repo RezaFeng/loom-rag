@@ -62,8 +62,11 @@ VisionBlockKind = Literal[
     "chart",
     "figure",
     "caption",
+    "toc",
     "furniture",
 ]
+
+_VISUAL_FOOTNOTE_LABELS: frozenset[str] = frozenset({"vision_footnote", "table_footnote", "image_footnote"})
 
 
 class VisionRoutingState(StrEnum):
@@ -444,7 +447,7 @@ def _link_captions_to_group_bboxes(blocks: list[VisionBlock]) -> list[VisionBloc
         target_idx: int | None = None
         if idx + 1 < len(updated) and updated[idx + 1].kind in {"table", "figure", "chart"}:
             target_idx = idx + 1
-        elif idx - 1 >= 0 and updated[idx - 1].kind in {"table", "figure", "chart"} and not updated[idx - 1].title:
+        elif idx - 1 >= 0 and updated[idx - 1].kind in {"table", "figure", "chart"}:
             target_idx = idx - 1
         if target_idx is not None:
             target = updated[target_idx]
@@ -456,6 +459,45 @@ def _link_captions_to_group_bboxes(blocks: list[VisionBlock]) -> list[VisionBloc
                 },
             )
     return updated
+
+
+def _merge_footnote_bboxes_into_visual_groups(
+    blocks: list[VisionBlock],
+    footnote_indices: set[int],
+) -> list[VisionBlock]:
+    """将紧随表格/图表/图片之后的表注/图注边框并入主体 ``group_bbox``，保留原题注 ``title``。"""
+    if not footnote_indices or len(blocks) < 2:
+        return blocks
+    updated = list(blocks)
+    for idx in sorted(footnote_indices):
+        if idx < 1 or idx >= len(updated):
+            continue
+        target = updated[idx - 1]
+        if target.kind not in {"table", "figure", "chart"}:
+            continue
+        merged_box = _union_bboxes(target.group_bbox or target.bbox, updated[idx].bbox)
+        if merged_box is not None:
+            updated[idx - 1] = target.model_copy(update={"group_bbox": merged_box})
+    return updated
+
+
+def _apply_paddle_optional_flags(
+    payload: dict[str, Any],
+    *,
+    use_seal_recognition: bool = False,
+    needs_deskew: bool = False,
+    element_tier: str | None = None,
+) -> None:
+    """按 CPU 探针或元素级分诊向 PaddleOCR ``/layout-parsing`` 载荷按需附加官方参数。"""
+    if element_tier == "layout_formula":
+        payload["useLayoutDetection"] = False
+        payload["promptLabel"] = "formula"
+        return
+    if use_seal_recognition:
+        payload["useSealRecognition"] = True
+    if needs_deskew:
+        payload["useDocUnwarping"] = True
+        payload["useLayoutDeform"] = True
 
 
 def _map_paddle_label(raw_label: str) -> tuple[VisionBlockKind, int]:
@@ -475,7 +517,11 @@ def _map_paddle_label(raw_label: str) -> tuple[VisionBlockKind, int]:
         return ("chart", 0)
     if label in {"table_title", "figure_title", "chart_title", "caption"}:
         return ("caption", 0)
-    if label in {"header", "footer", "header_image", "footer_image", "page_number", "footnote", "aside_text"}:
+    if label == "content":
+        return ("toc", 0)
+    if label in _VISUAL_FOOTNOTE_LABELS:
+        return ("paragraph", 0)
+    if label in {"header", "footer", "header_image", "footer_image", "page_number", "number", "footnote", "page_footnote", "aside_text"}:
         return ("furniture", 0)
     if label in {"image", "figure"}:
         return ("figure", 0)
@@ -487,12 +533,14 @@ def _parse_paddle_layout_page(
     *,
     page_no: int,
     page_info: dict[str, Any] | None = None,
+    fallback_page_size: tuple[int, int] | None = None,
+    default_block_kind: VisionBlockKind = "paragraph",
 ) -> VisionPageResult:
     """将 PaddleOCR ``POST /layout-parsing`` 单页结果转换为带精确坐标与合并单元格的 ``VisionPageResult``。"""
     pruned = page_result.get("prunedResult")
     pruned_dict = pruned if isinstance(pruned, dict) else {}
 
-    # 严格优先使用 dataInfo.pages[i].{width, height}，仅在缺省时回退 prunedResult 尺寸
+    # 严格优先使用 dataInfo 真实宽高，其次回退 prunedResult，最后兜底图像头像素尺寸
     raw_w = (page_info or {}).get("width") if isinstance(page_info, dict) else None
     raw_h = (page_info or {}).get("height") if isinstance(page_info, dict) else None
     if raw_w is None:
@@ -504,6 +552,10 @@ def _parse_paddle_layout_page(
         page_h = float(raw_h) if raw_h is not None else 0.0
     except (TypeError, ValueError):
         page_w, page_h = 0.0, 0.0
+    if (page_w <= 0 or page_h <= 0) and fallback_page_size is not None:
+        fb_w, fb_h = fallback_page_size
+        if fb_w > 0 and fb_h > 0:
+            page_w, page_h = float(fb_w), float(fb_h)
 
     raw_list = pruned_dict.get("parsing_res_list")
     if not isinstance(raw_list, list):
@@ -512,8 +564,10 @@ def _parse_paddle_layout_page(
     items.sort(key=lambda it: int(it.get("block_order", 10**9)) if it.get("block_order") is not None else 10**9)
 
     blocks: list[VisionBlock] = []
+    footnote_indices: set[int] = set()
     for item in items:
         label = str(item.get("block_label") or "text")
+        norm_label = label.strip().lower()
         kind, level = _map_paddle_label(label)
         content = str(item.get("block_content") or "").strip()
         bbox = _normalize_pixel_bbox(item.get("block_bbox"), page_w, page_h)
@@ -546,6 +600,8 @@ def _parse_paddle_layout_page(
 
         if not content and kind not in {"figure", "chart"}:
             continue
+        if norm_label in _VISUAL_FOOTNOTE_LABELS:
+            footnote_indices.add(len(blocks))
         blocks.append(
             VisionBlock(
                 kind=kind,
@@ -558,14 +614,15 @@ def _parse_paddle_layout_page(
             ),
         )
 
-    # 兜底：若服务端仅返回 markdown.text 而无 parsing_res_list（极简响应），仍按单块保留
+    # 兜底：若服务端仅返回 markdown.text 而无 parsing_res_list（极简响应或无检测直出），仍按单块保留
     if not blocks:
         md_obj = page_result.get("markdown")
         md_text = str(md_obj.get("text") or "").strip() if isinstance(md_obj, dict) else ""
         if md_text:
-            blocks.append(VisionBlock(kind="paragraph", text=md_text, bbox=None, confidence=0.8))
+            blocks.append(VisionBlock(kind=default_block_kind, text=md_text, bbox=None, confidence=0.8))
 
     blocks = _link_captions_to_group_bboxes(blocks)
+    blocks = _merge_footnote_bboxes_into_visual_groups(blocks, footnote_indices)
     has_element_boxes = any(b.bbox is not None for b in blocks if not b.failed)
     precision = BBoxPrecision.EXACT_ELEMENT if has_element_boxes else BBoxPrecision.PAGE_ANCHOR
     confidence = 0.94 if blocks else 0.0
@@ -583,14 +640,20 @@ def _parse_paddle_layout_page(
 def _map_mineru_block_type(raw_type: str) -> tuple[VisionBlockKind, int]:
     """将 MinerU ``ContentBlock.type`` 映射为统一 2D 块类型与标题层级。"""
     t = raw_type.strip().lower()
-    if t in {"title", "section_title", "doc_title"}:
+    if t == "doc_title":
+        return ("heading", 1)
+    if t in {"title", "section_title", "paragraph_title"}:
         return ("heading", 2)
     if t == "table":
         return ("table", 0)
     if t in {"equation", "interline_equation", "inline_equation"}:
         return ("formula", 0)
-    if t in {"table_caption", "image_caption", "chart_caption", "table_footnote", "image_footnote"}:
+    if t in {"table_caption", "image_caption", "chart_caption", "code_caption", "caption"}:
         return ("caption", 0)
+    if t == "index":
+        return ("toc", 0)
+    if t in {"table_footnote", "image_footnote"}:
+        return ("paragraph", 0)
     if t in {"header", "footer", "page_number", "page_footnote", "aside_text"}:
         return ("furniture", 0)
     if t == "chart":
@@ -609,6 +672,7 @@ def _convert_mineru_blocks_to_page_result(
 ) -> VisionPageResult:
     """将 ``mineru-vl-utils`` 两阶段提取的 ``ContentBlock`` 列表转换为统一 2D ``VisionPageResult``。"""
     blocks: list[VisionBlock] = []
+    footnote_indices: set[int] = set()
     any_block_failed = False
 
     for raw_blk in raw_blocks:
@@ -625,6 +689,7 @@ def _convert_mineru_blocks_to_page_result(
             raw_content = getattr(raw_blk, "content", None)
             block_error = getattr(raw_blk, "error", None)
 
+        norm_type = btype.strip().lower()
         kind, level = _map_mineru_block_type(btype)
         bbox = _normalize_unit_bbox(raw_bbox)
         angle = int(raw_angle) if isinstance(raw_angle, (int, float)) else None
@@ -671,6 +736,8 @@ def _convert_mineru_blocks_to_page_result(
 
         if not content and kind not in {"figure", "chart"}:
             continue
+        if norm_type in _VISUAL_FOOTNOTE_LABELS:
+            footnote_indices.add(len(blocks))
         blocks.append(
             VisionBlock(
                 kind=kind,
@@ -684,6 +751,7 @@ def _convert_mineru_blocks_to_page_result(
         )
 
     blocks = _link_captions_to_group_bboxes(blocks)
+    blocks = _merge_footnote_bboxes_into_visual_groups(blocks, footnote_indices)
     valid_blocks = [b for b in blocks if not b.failed]
     has_element_boxes = any(b.bbox is not None for b in valid_blocks)
     precision = BBoxPrecision.EXACT_ELEMENT if has_element_boxes else BBoxPrecision.PAGE_ANCHOR
@@ -768,7 +836,7 @@ class PaddleOCRProvider:
 
     @staticmethod
     def _unwrap_layout_response(response: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-        """解包 PaddleOCR ``/layout-parsing`` 标准外层信封并提取 ``layoutParsingResults`` 与 ``dataInfo.pages``。"""
+        """解包 PaddleOCR ``/layout-parsing`` 标准外层信封并提取 ``layoutParsingResults`` 与页面像素尺寸。"""
         inner = response.get("result")
         body = inner if isinstance(inner, dict) else response
         raw_results = body.get("layoutParsingResults")
@@ -777,9 +845,27 @@ class PaddleOCRProvider:
         layout_results = [item for item in raw_results if isinstance(item, dict)]
 
         data_info = body.get("dataInfo")
-        raw_pages = data_info.get("pages") if isinstance(data_info, dict) else None
-        page_infos = [item for item in raw_pages if isinstance(item, dict)] if isinstance(raw_pages, list) else []
+        if isinstance(data_info, dict):
+            raw_pages = data_info.get("pages")
+            if isinstance(raw_pages, list):
+                page_infos = [item for item in raw_pages if isinstance(item, dict)]
+            elif data_info.get("width") is not None and data_info.get("height") is not None:
+                page_infos = [{"width": data_info["width"], "height": data_info["height"]}]
+            else:
+                page_infos = []
+        else:
+            page_infos = []
         return layout_results, page_infos
+
+    @staticmethod
+    def _probe_image_pixel_size(image_bytes: bytes) -> tuple[int, int] | None:
+        """从单图像素头信息读取真实 ``(width, height)``，用于响应缺失尺寸时的坐标归一化兜底。"""
+        try:
+            with Image.open(io.BytesIO(image_bytes)) as img:
+                width, height = int(img.width), int(img.height)
+            return (width, height) if width > 0 and height > 0 else None
+        except Exception:  # noqa: BLE001
+            return None
 
     async def parse_pdf_batch(
         self,
@@ -787,6 +873,8 @@ class PaddleOCRProvider:
         *,
         page_nos: Sequence[int],
         slice_fn: PdfSliceFn,
+        red_seal_pages: set[int] | None = None,
+        deskew_pages: set[int] | None = None,
         bypass_qos: bool = False,
     ) -> list[VisionPageResult]:
         """按 ``<= 8`` 页微批切片调用 ``POST /layout-parsing``，严格校验返回页数防静默截断。"""
@@ -818,6 +906,11 @@ class PaddleOCRProvider:
                     "visualize": False,
                     "restructurePages": False,
                 }
+                _apply_paddle_optional_flags(
+                    payload,
+                    use_seal_recognition=bool(red_seal_pages and any(pno in red_seal_pages for pno in batch_pages)),
+                    needs_deskew=bool(deskew_pages and any(pno in deskew_pages for pno in batch_pages)),
+                )
                 response = await self._post_layout_parsing(payload, bypass_qos=bypass_qos)
                 layout_results, page_infos = self._unwrap_layout_response(response)
                 if len(layout_results) != len(batch_pages):
@@ -846,9 +939,12 @@ class PaddleOCRProvider:
         prompt: str | None = None,
         max_tokens: int | None = None,
         fade_red_seal: bool = False,
+        has_red_seal: bool = False,
+        needs_deskew: bool = False,
+        element_tier: str | None = None,
         bypass_qos: bool = False,
     ) -> VisionPageResult:
-        """单图调用 ``POST /layout-parsing``（``fileType=1``, ``visualize=false``），支持按需红章淡化。"""
+        """单图调用 ``POST /layout-parsing``（``fileType=1``, ``visualize=false``），支持探针联动与公式直出。"""
         del mime_type, prefer_layout, prompt, max_tokens
         if page_no < 1:
             raise ValueError("page_no 必须大于等于 1")
@@ -862,12 +958,26 @@ class PaddleOCRProvider:
             "visualize": False,
             "restructurePages": False,
         }
+        _apply_paddle_optional_flags(
+            payload,
+            use_seal_recognition=bool(has_red_seal and not fade_red_seal),
+            needs_deskew=needs_deskew,
+            element_tier=element_tier,
+        )
         response = await self._post_layout_parsing(payload, bypass_qos=bypass_qos)
         layout_results, page_infos = self._unwrap_layout_response(response)
         if len(layout_results) != 1:
             raise VisionProviderError(f"PaddleOCR /layout-parsing 单图返回页数异常: expected=1, actual={len(layout_results)}")
         pinfo = page_infos[0] if page_infos else None
-        return _parse_paddle_layout_page(layout_results[0], page_no=page_no, page_info=pinfo)
+        fallback_size = self._probe_image_pixel_size(effective_bytes)
+        default_kind: VisionBlockKind = "formula" if element_tier == "layout_formula" else "paragraph"
+        return _parse_paddle_layout_page(
+            layout_results[0],
+            page_no=page_no,
+            page_info=pinfo,
+            fallback_page_size=fallback_size,
+            default_block_kind=default_kind,
+        )
 
 
 class MinerUProvider:
@@ -940,9 +1050,10 @@ class MinerUProvider:
         prefer_layout: bool = True,
         prompt: str | None = None,
         max_tokens: int | None = None,
+        element_tier: str | None = None,
         bypass_qos: bool = False,
     ) -> VisionPageResult:
-        """通过 ``MinerUClient.aio_two_step_extract`` 执行两阶段高清裁块并发提取。"""
+        """执行 ``MinerUClient`` 提取：整页走两阶段高清裁块，裁切公式条带直调单步提取并支持空结果救援。"""
         del mime_type, prefer_layout, prompt, max_tokens, bypass_qos
         if page_no < 1:
             raise ValueError("page_no 必须大于等于 1")
@@ -951,8 +1062,36 @@ class MinerUProvider:
 
         client = self._get_client()
         pil_image = await asyncio.to_thread(self._decode_pil_image, image_bytes)
+        content_extract_fn = getattr(client, "aio_content_extract", None)
+        if element_tier == "layout_formula" and callable(content_extract_fn):
+            extracted = await content_extract_fn(pil_image, type="equation")
+            text = str(extracted).strip() if extracted is not None else ""
+            if not text:
+                return VisionPageResult(
+                    page_no=page_no,
+                    blocks=[],
+                    bbox_precision=BBoxPrecision.PAGE_ANCHOR,
+                    confidence=0.0,
+                    degraded=False,
+                    provider_kind=VisionProviderKind.MINERU,
+                    cached=False,
+                )
+            return _convert_mineru_blocks_to_page_result(
+                [{"type": "equation", "bbox": [0.0, 0.0, 1.0, 1.0], "angle": 0, "content": text}],
+                page_no=page_no,
+            )
+
         raw_blocks = await client.aio_two_step_extract(pil_image)
-        return _convert_mineru_blocks_to_page_result(raw_blocks, page_no=page_no)
+        page_res = _convert_mineru_blocks_to_page_result(raw_blocks, page_no=page_no)
+        if element_tier and not page_res.has_content() and callable(content_extract_fn):
+            extracted = await content_extract_fn(pil_image, type="text")
+            text = str(extracted).strip() if extracted is not None else ""
+            if text:
+                return _convert_mineru_blocks_to_page_result(
+                    [{"type": "text", "bbox": [0.0, 0.0, 1.0, 1.0], "angle": 0, "content": text}],
+                    page_no=page_no,
+                )
+        return page_res
 
     async def parse_pages_batch(
         self,
@@ -1496,6 +1635,9 @@ class VisionProviderRegistry:
         prompt: str | None = None,
         max_tokens: int | None = None,
         fade_red_seal: bool = False,
+        has_red_seal: bool = False,
+        needs_deskew: bool = False,
+        element_tier: str | None = None,
         weight_override: int | None = None,
     ) -> VisionPageResult:
         """在提供方专属分舱熔断与 QoS 租约保护下调用单个视觉解析提供方。"""
@@ -1521,6 +1663,12 @@ class VisionProviderRegistry:
                 parse_kwargs["max_tokens"] = max_tokens
             if fade_red_seal and ("fade_red_seal" in sig.parameters or has_var_kw):
                 parse_kwargs["fade_red_seal"] = True
+            if has_red_seal and ("has_red_seal" in sig.parameters or has_var_kw):
+                parse_kwargs["has_red_seal"] = True
+            if needs_deskew and ("needs_deskew" in sig.parameters or has_var_kw):
+                parse_kwargs["needs_deskew"] = True
+            if element_tier is not None and ("element_tier" in sig.parameters or has_var_kw):
+                parse_kwargs["element_tier"] = element_tier
             if governor is not None and ("bypass_qos" in sig.parameters or has_var_kw):
                 parse_kwargs["bypass_qos"] = True
         except (TypeError, ValueError):
@@ -1554,6 +1702,7 @@ class VisionProviderRegistry:
         model_ver: str = "",
         priority: QoSPriority | str | None = None,
         red_seal_pages: set[int] | None = None,
+        deskew_pages: set[int] | None = None,
     ) -> dict[int, VisionPageResult]:
         """对连续 PDF 视觉页区间优先使用 PaddleOCR ``<=8`` 页子 PDF 微批或 MinerU 批提取，失败逐页回退链。"""
         if not self.is_available():
@@ -1612,6 +1761,8 @@ class VisionProviderRegistry:
                                 pdf_bytes,
                                 page_nos=pending_pages,
                                 slice_fn=slice_fn,
+                                red_seal_pages=red_seal_pages,
+                                deskew_pages=deskew_pages,
                                 bypass_qos=governor is not None,
                             )
                             if governor is not None:
@@ -1652,6 +1803,8 @@ class VisionProviderRegistry:
         for pno in missing_pages:
             img_bytes = render_page_fn(pdf_bytes, pno) or pdf_bytes
             mime = "image/png" if img_bytes.startswith(b"\x89PNG") else "application/pdf"
+            page_has_seal = bool(red_seal_pages and pno in red_seal_pages)
+            page_needs_deskew = bool(deskew_pages and pno in deskew_pages)
             results_by_page[pno] = await self.parse_page_with_fallback(
                 img_bytes,
                 page_no=pno,
@@ -1660,7 +1813,9 @@ class VisionProviderRegistry:
                 use_cache=use_cache,
                 model_ver=model_ver,
                 priority=effective_priority,
-                fade_red_seal=bool(red_seal_pages and pno in red_seal_pages),
+                fade_red_seal=page_has_seal,
+                has_red_seal=page_has_seal,
+                needs_deskew=page_needs_deskew,
             )
         return results_by_page
 
@@ -1692,7 +1847,7 @@ class VisionProviderRegistry:
             self.default_qos_priority if priority is None else (priority if isinstance(priority, QoSPriority) else QoSPriority(str(priority).strip().lower()))
         )
         chain = self._resolve_element_chain(preferred_provider)
-        context_key = json.dumps([tenant_id, kb_id, prompt, max_tokens, mime_type], ensure_ascii=False)
+        context_key = json.dumps([tenant_id, kb_id, tier, prompt, max_tokens, mime_type], ensure_ascii=False)
         best_result: VisionPageResult | None = None
         best_model_ver = ""
         last_error: Exception | None = None
@@ -1725,6 +1880,7 @@ class VisionProviderRegistry:
                     priority=effective_priority,
                     prompt=prompt,
                     max_tokens=max_tokens,
+                    element_tier=tier,
                     weight_override=element_weight,
                 )
             except (QoSDeferred, QoSWeightError):
@@ -1781,6 +1937,8 @@ class VisionProviderRegistry:
         model_ver: str = "",
         priority: QoSPriority | str | None = None,
         fade_red_seal: bool = False,
+        has_red_seal: bool = False,
+        needs_deskew: bool = False,
     ) -> VisionPageResult:
         """按四态路由与页面缓存识别单页图像（``parse_page_with_fallback`` 的语义入口）。"""
         return await self.parse_page_with_fallback(
@@ -1792,6 +1950,8 @@ class VisionProviderRegistry:
             model_ver=model_ver,
             priority=priority,
             fade_red_seal=fade_red_seal,
+            has_red_seal=has_red_seal,
+            needs_deskew=needs_deskew,
         )
 
     async def parse_page_with_fallback(
@@ -1805,6 +1965,8 @@ class VisionProviderRegistry:
         model_ver: str = "",
         priority: QoSPriority | str | None = None,
         fade_red_seal: bool = False,
+        has_red_seal: bool = False,
+        needs_deskew: bool = False,
     ) -> VisionPageResult:
         """按四态路由链与独立分舱 QoS 依次解析单页图像，支持缓存命中与低置信度/异常降级回退。"""
         if not self.is_available():
@@ -1846,6 +2008,8 @@ class VisionProviderRegistry:
                     prefer_layout=prefer_layout,
                     priority=effective_priority,
                     fade_red_seal=fade_red_seal and provider.kind == VisionProviderKind.PADDLEOCR,
+                    has_red_seal=has_red_seal and provider.kind == VisionProviderKind.PADDLEOCR,
+                    needs_deskew=needs_deskew and provider.kind == VisionProviderKind.PADDLEOCR,
                 )
             except (QoSDeferred, QoSWeightError):
                 raise

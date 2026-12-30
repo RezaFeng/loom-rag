@@ -813,7 +813,7 @@ async def extract_document_synonym_candidates(
     ev_rows = list((await db.execute(ev_stmt.order_by(KbChunkEvidence.chunk_index.asc()))).scalars().all())
 
     chunk_items: list[tuple[str, str, str]] = [
-        (str(row.doc_title or ""), str(row.heading_path or ""), str(row.raw_text or row.chunk_text or "")) for row in ev_rows
+        (str(row.doc_title or ""), str(row.heading_path or ""), str(row.resolved_raw_text or row.chunk_text or "")) for row in ev_rows
     ]
     if not chunk_items and eff_build_uid:
         owns_storage = storage_client is None

@@ -726,6 +726,9 @@ def _detect_and_demote_toc_zones(
                     if not first_entry_norm_key:
                         first_entry_norm_key = entry.norm_key
                     extracted_entries.append(entry)
+            if node.layer != ContentLayer.FURNITURE:
+                _demote_node_to_toc(node)
+                demoted_count += 1
             idx += 1
             continue
 

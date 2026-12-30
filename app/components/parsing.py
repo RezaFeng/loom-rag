@@ -1241,8 +1241,10 @@ def _build_vision_resolver_kwargs(
     *,
     prefer_layout: bool,
     model_ver: str,
+    has_red_seal: bool = False,
+    needs_deskew: bool = False,
 ) -> dict[str, Any]:
-    """按视觉回调签名构造可选的 ``prefer_layout`` 与 ``model_ver`` 关键字参数。"""
+    """按视觉回调签名构造可选的 ``prefer_layout``、``model_ver`` 与探针提示关键字参数。"""
     kwargs: dict[str, Any] = {}
     try:
         sig = inspect.signature(resolver)
@@ -1253,6 +1255,10 @@ def _build_vision_resolver_kwargs(
         kwargs["prefer_layout"] = prefer_layout
     if has_var_kw or "model_ver" in sig.parameters:
         kwargs["model_ver"] = model_ver
+    if has_red_seal and (has_var_kw or "has_red_seal" in sig.parameters):
+        kwargs["has_red_seal"] = True
+    if needs_deskew and (has_var_kw or "needs_deskew" in sig.parameters):
+        kwargs["needs_deskew"] = True
     return kwargs
 
 
@@ -1957,6 +1963,8 @@ def build_ingest_handlers(
                     prefer_layout: bool = False,
                     model_ver: str = "",
                     fade_red_seal: bool = False,
+                    has_red_seal: bool = False,
+                    needs_deskew: bool = False,
                 ) -> VisionResolvedPage | None:
                     vision_result = await active_registry.parse_page_with_fallback(
                         target_page_bytes,
@@ -1965,6 +1973,8 @@ def build_ingest_handlers(
                         prefer_layout=prefer_layout,
                         model_ver=model_ver,
                         fade_red_seal=fade_red_seal,
+                        has_red_seal=has_red_seal,
+                        needs_deskew=needs_deskew,
                     )
                     return _vision_page_result_to_resolved(vision_result)
 
@@ -2039,11 +2049,6 @@ def build_ingest_handlers(
                 skipped_page_nos: list[int] = []
                 outage_page_nos: list[int] = []
                 budget_exhausted_pages: list[int] = []
-                resolver_kwargs = _build_vision_resolver_kwargs(
-                    active_resolver,
-                    prefer_layout=prefer_layout,
-                    model_ver=model_ver,
-                )
                 for plan in plans:
                     await check_run_cancelled(
                         effective_is_cancelled,
@@ -2082,6 +2087,7 @@ def build_ingest_handlers(
                             if batch_target_pages:
                                 try:
                                     red_seal_set = {pno for pno in batch_target_pages if pages_by_no[pno].has_red_seal}
+                                    deskew_set = {pno for pno in batch_target_pages if pages_by_no[pno].needs_deskew}
                                     raw_batch = await effective_registry.parse_pdf_batch_with_fallback(
                                         (dom.source.raw_bytes if dom.source is not None else b""),
                                         page_nos=batch_target_pages,
@@ -2090,6 +2096,7 @@ def build_ingest_handlers(
                                         prefer_layout=prefer_layout,
                                         model_ver=model_ver,
                                         red_seal_pages=red_seal_set or None,
+                                        deskew_pages=deskew_set or None,
                                     )
                                     for pno, vres in raw_batch.items():
                                         batch_resolved[pno] = _vision_page_result_to_resolved(vres)
@@ -2139,8 +2146,15 @@ def build_ingest_handlers(
                                 resolved: VisionResolvedPage | None = batch_resolved[page_no]
                             else:
                                 page_bytes, page_mime = _build_page_vision_payload(page, dom)
+                                page_resolver_kwargs = _build_vision_resolver_kwargs(
+                                    active_resolver,
+                                    prefer_layout=prefer_layout,
+                                    model_ver=model_ver,
+                                    has_red_seal=page.has_red_seal,
+                                    needs_deskew=page.needs_deskew,
+                                )
                                 try:
-                                    resolved = await active_resolver(page_no, page_bytes, page_mime, **resolver_kwargs)
+                                    resolved = await active_resolver(page_no, page_bytes, page_mime, **page_resolver_kwargs)
                                 except (RunCancelledError, QoSDeferred, QoSWeightError):
                                     raise
                                 except (CustomException, VisionProviderError, TimeoutError, ConnectionError, OSError, RuntimeError) as exc:

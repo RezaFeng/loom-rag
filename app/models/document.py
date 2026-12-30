@@ -20,6 +20,7 @@ from app.core.enums import (
     QoSPriority,
 )
 from app.models.base import CustomBaseModel, ShanghaiDateTime
+from app.utils.evidence_text import resolve_evidence_raw_text
 
 JSON_VARIANT = JSON().with_variant(JSONB(), "postgresql")
 
@@ -343,7 +344,19 @@ class KbChunkEvidence(CustomBaseModel):
     doc_title: Mapped[str] = mapped_column(Text, nullable=False, default="", comment="文档标题")
     heading_path: Mapped[str] = mapped_column(Text, nullable=False, default="", comment="章节标题层级路径")
     chunk_text: Mapped[str] = mapped_column(Text, nullable=False, default="", comment="用于展示与重排的切块正文")
-    raw_text: Mapped[str] = mapped_column(Text, nullable=False, default="", comment="原始未加工切块文本")
+    raw_text: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+        default=None,
+        comment="仅当无法由 chunk_text 偏移还原时的独立原始切块文本",
+    )
+    raw_text_offset: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default="0",
+        comment="原始切块正文在 chunk_text 中的起始字符偏移",
+    )
     page_start: Mapped[int] = mapped_column(Integer, nullable=False, default=1, comment="起始页码")
     std_code: Mapped[str | None] = mapped_column(String(128), nullable=True, comment="规范化标准文号锚点")
     clause_no: Mapped[str | None] = mapped_column(String(128), nullable=True, comment="规范化条款号锚点")
@@ -351,6 +364,11 @@ class KbChunkEvidence(CustomBaseModel):
     tag_facets_json: Mapped[list[str]] = mapped_column(JSON_VARIANT, nullable=False, default=list, comment="受控标签分面列表")
     prov_boxes_json: Mapped[list[dict[str, Any]]] = mapped_column(JSON_VARIANT, nullable=False, default=list, comment="版面精确出处坐标框列表")
     token_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, comment="切块估算 Token 数")
+
+    @property
+    def resolved_raw_text(self) -> str:
+        """从在线证据行无损还原原始未加标题前缀的切块正文。"""
+        return resolve_evidence_raw_text(self.chunk_text, self.raw_text, self.raw_text_offset)
 
 
 __all__ = [

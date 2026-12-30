@@ -42,6 +42,7 @@ from app.models.operations import KbQosPolicy
 from app.models.outbox import KbOutboxEvent
 from app.models.taxonomy import KbTableMeta
 from app.pipelines.contracts import ChunkRecord
+from app.utils.evidence_text import encode_evidence_raw_text
 from app.utils.uuid_tools import deterministic_uuid5, generate_uuid7
 
 _CLAUSE_ARTICLE_RE = re.compile(r"第\s*(\d+(?:\.\d+)*)\s*条")
@@ -99,6 +100,8 @@ async def upsert_build_chunk_evidences_in_tx(
         point_id = deterministic_uuid5("chunk", build_uid, int(chunk.chunk_index))
         if only_point_ids is not None and point_id not in only_point_ids:
             continue
+        c_text = str(chunk.chunk_text or "")
+        dedup_raw, raw_offset = encode_evidence_raw_text(c_text, str(chunk.raw_text or ""))
         rows.append(
             {
                 "tenant_id": tenant_id,
@@ -114,8 +117,9 @@ async def upsert_build_chunk_evidences_in_tx(
                 "parent_node_id": str(chunk.parent_node_id) if chunk.parent_node_id is not None else None,
                 "doc_title": str(chunk.doc_title or ""),
                 "heading_path": str(chunk.heading_path or ""),
-                "chunk_text": str(chunk.chunk_text or ""),
-                "raw_text": str(chunk.raw_text or ""),
+                "chunk_text": c_text,
+                "raw_text": dedup_raw,
+                "raw_text_offset": raw_offset,
                 "page_start": max(1, int(chunk.page_start or 1)),
                 "std_code": str(chunk.std_code).strip().upper() if chunk.std_code and str(chunk.std_code).strip() else None,
                 "clause_no": _extract_chunk_clause_no(chunk),

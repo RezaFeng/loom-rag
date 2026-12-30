@@ -2013,6 +2013,7 @@ async def recall_chunks_by_concepts(
                             "heading_path": ev_row.heading_path,
                             "chunk_text": ev_row.chunk_text,
                             "raw_text": ev_row.raw_text,
+                            "raw_text_offset": ev_row.raw_text_offset,
                             "page_start": ev_row.page_start,
                             "std_code": ev_row.std_code,
                             "doc_year": ev_row.doc_year,

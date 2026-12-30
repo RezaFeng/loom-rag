@@ -1455,6 +1455,9 @@ class _WindowedDOMAccumulator:
                 block_title = node.title.strip()
 
                 if node.kind == "heading":
+                    if pending_caption:
+                        self._attach_paragraph(pending_caption, page_index, precision=block_precision, bbox=block_bbox)
+                        pending_caption = ""
                     heading_title = (block_title or block_text).lstrip("#").strip()
                     if heading_title:
                         self._push_heading(
@@ -1471,7 +1474,6 @@ class _WindowedDOMAccumulator:
                             is_bold=node.is_bold,
                             meta=node.meta,
                         )
-                        pending_caption = ""
                     continue
 
                 if node.kind == "caption":

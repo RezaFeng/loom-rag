@@ -13,6 +13,7 @@ from app.integrations.vector_store import (
     VectorCollectionTarget,
 )
 from app.pipelines.contracts import ChunkRecord, QueryPlan, RecallHit
+from app.utils.evidence_text import resolve_evidence_raw_text
 from app.utils.sparse_encoder import encode_query_sparse_terms
 
 EvidenceHydrateCallback = Callable[[Sequence[str]], Awaitable[dict[str, ChunkRecord]]]
@@ -55,6 +56,16 @@ def hydrate_chunk_from_mapping(
     raw_std = source.get("std_code")
     std_code = str(raw_std).strip().upper() if raw_std and str(raw_std).strip() else None
 
+    c_text = str(source.get("chunk_text") or "")
+    raw_val = source.get("raw_text")
+    raw_offset_val = source.get("raw_text_offset")
+    resolved_offset = int(raw_offset_val) if isinstance(raw_offset_val, int) and not isinstance(raw_offset_val, bool) else 0
+    resolved_raw = resolve_evidence_raw_text(
+        c_text,
+        str(raw_val) if raw_val is not None else None,
+        resolved_offset,
+    )
+
     return ChunkRecord(
         chunk_uid=chunk_uid,
         tenant_id=str(source.get("tenant_id") or fallback_tenant_id),
@@ -67,8 +78,8 @@ def hydrate_chunk_from_mapping(
         parent_node_id=parent_node_id,
         doc_title=str(source.get("doc_title") or ""),
         heading_path=str(source.get("heading_path") or ""),
-        chunk_text=str(source.get("chunk_text") or ""),
-        raw_text=str(source.get("raw_text") or ""),
+        chunk_text=c_text,
+        raw_text=resolved_raw,
         page_start=max(1, int(source.get("page_start") or 1)),
         std_code=std_code,
         doc_year=doc_year,
