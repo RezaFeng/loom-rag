@@ -9,7 +9,7 @@ import binascii
 from datetime import date
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, PrivateAttr, model_validator
 
 
 class DocumentCreateIn(BaseModel):
@@ -89,10 +89,11 @@ class DocumentCreateIn(BaseModel):
         ge=1,
         description="显式换版期望当前最新版本号（不匹配返回 409/40914）",
     )
+    _decoded_raw_bytes: bytes | None = PrivateAttr(default=None)
 
     @model_validator(mode="after")
     def validate_content_source(self) -> "DocumentCreateIn":
-        """校验文档至少提供文本内容或合法的非空 Base64 原始字节。"""
+        """校验文档至少提供文本内容或合法的非空 Base64 原始字节并缓存解码结果。"""
         if self.content is None and self.content_base64 is None:
             raise ValueError("content 与 content_base64 至少需提供一项")
         if self.content_base64 is not None:
@@ -105,13 +106,18 @@ class DocumentCreateIn(BaseModel):
                 raise ValueError("content_base64 不是合法的 Base64 编码") from exc
             if not decoded:
                 raise ValueError("content_base64 解码后的内容不能为空")
+            self._decoded_raw_bytes = decoded
         return self
 
     def decode_raw_bytes(self) -> bytes:
-        """将请求中的 Base64 或 UTF-8 文本解码为原始字节流。"""
+        """将请求中的 Base64 或 UTF-8 文本解码为原始字节流（复用校验阶段已缓存结果）。"""
+        if self._decoded_raw_bytes is not None:
+            return self._decoded_raw_bytes
         if self.content_base64 is not None:
             compact = "".join(self.content_base64.split())
-            return base64.b64decode(compact, validate=True)
+            decoded = base64.b64decode(compact, validate=True)
+            self._decoded_raw_bytes = decoded
+            return decoded
         if self.content is not None:
             return self.content.encode("utf-8")
         raise ValueError("content 与 content_base64 至少需提供一项")

@@ -2,18 +2,16 @@
 # @Time    : 2026-12-24 16:40:00
 # @Author  : yangyuexiong
 # @File    : middleware.py
-"""请求上下文、链路追踪标识透传与敏感信息脱敏中间件。"""
+"""请求上下文、链路追踪标识透传与敏感信息脱敏中间件（纯 ASGI 实现）。"""
 
-import fnmatch
 import json
 import time
 import uuid
 from typing import Any
 from urllib.parse import parse_qsl
 
-from fastapi import Request, Response
 from loguru import logger
-from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.core.config import get_config
 from app.core.response import api_response
@@ -25,6 +23,7 @@ from app.core.telemetry import (
     Status,
     StatusCode,
     bind_trace_context,
+    has_active_span_processor,
     mask_mapping,
     mask_presigned_url,
     reset_trace_context,
@@ -56,135 +55,232 @@ def _is_skipped_body_content_type(content_type: str) -> bool:
     return media_type.startswith(SKIPPED_BODY_CONTENT_TYPE_PREFIXES)
 
 
-class RequestContextMiddleware(BaseHTTPMiddleware):
-    """注入请求与链路追踪标识并在日志中对敏感头、查询与请求体脱敏。"""
+def _compile_exclude_paths(patterns: list[str] | None) -> tuple[frozenset[str], tuple[str, ...]]:
+    """将排除路径列表预编译为精确匹配集合与前缀元组，消除每请求 fnmatch 扫描开销。"""
+    exact: set[str] = set()
+    prefixes: list[str] = []
+    for raw_pattern in patterns or ():
+        pattern = raw_pattern.strip()
+        if not pattern:
+            continue
+        if pattern.endswith("*"):
+            prefix = pattern.rstrip("*")
+            if prefix:
+                prefixes.append(prefix)
+        else:
+            exact.add(pattern)
+    return frozenset(exact), tuple(dict.fromkeys(prefixes))
+
+
+class RequestContextMiddleware:
+    """纯 ASGI 请求上下文中间件：注入追踪标识、按需产出 Span 并在调试模式下脱敏记录日志。"""
 
     def __init__(
         self,
-        app: Any,
+        app: ASGIApp,
         log_headers: bool = False,
         log_body: bool = False,
         exclude_paths: list[str] | None = None,
         sensitive_headers: str = "authorization,cookie,set-cookie,x-api-key",
         mask_sensitive_headers: bool = True,
         max_log_body_bytes: int = MAX_LOG_BODY_BYTES,
+        log_requests: bool | None = None,
     ) -> None:
         """初始化中间件日志脱敏、请求体字节上限与路径忽略规则。"""
-        super().__init__(app)
-        self.log_headers = log_headers
-        self.log_body = log_body
-        self.exclude_paths = exclude_paths or []
+        self.app = app
+        self.log_headers = bool(log_headers)
+        self.log_body = bool(log_body)
+        self.log_requests = bool(self.log_headers or self.log_body) if log_requests is None else bool(log_requests)
+        self.exclude_paths = list(exclude_paths or ())
+        self._exclude_exact, self._exclude_prefixes = _compile_exclude_paths(self.exclude_paths)
         self.sensitive_headers = {item.strip().lower() for item in sensitive_headers.split(",") if item.strip()}
-        self.mask_sensitive_headers = mask_sensitive_headers
+        self.mask_sensitive_headers = bool(mask_sensitive_headers)
         self.max_log_body_bytes = min(MAX_LOG_BODY_BYTES, max(0, int(max_log_body_bytes)))
 
     def _is_excluded(self, path: str) -> bool:
-        """检查当前路径是否跳过详细请求日志。"""
-        return any(fnmatch.fnmatch(path, pattern) for pattern in self.exclude_paths)
+        """检查当前路径是否跳过详细请求日志（O(1) 集合匹配 + 前缀元组匹配）。"""
+        return path in self._exclude_exact or (bool(self._exclude_prefixes) and path.startswith(self._exclude_prefixes))
 
-    async def _attach_bounded_body_log(self, request: Request, log_payload: dict[str, Any]) -> None:
-        """在不缓存超大或二进制上传体的前提下，记录上限 4096 字节的脱敏请求体摘要。"""
+    async def _read_bounded_body_for_log(
+        self,
+        receive: Receive,
+        *,
+        content_type: str,
+        content_length_raw: str | None,
+        log_payload: dict[str, Any],
+    ) -> Receive:
+        """在不缓存超大或二进制上传体的前提下读取上限 4096 字节并构造下游重放 receive。"""
         if self.max_log_body_bytes <= 0:
-            return
-        if _is_skipped_body_content_type(request.headers.get("content-type", "")):
+            return receive
+        if _is_skipped_body_content_type(content_type):
             log_payload["body_skipped"] = "binary_or_multipart"
-            return
-
-        content_length_raw = request.headers.get("content-length")
+            return receive
         if content_length_raw is None:
             log_payload["body_skipped"] = "missing_content_length"
-            return
-
-        if content_length_raw is not None:
-            try:
-                content_length = int(content_length_raw)
-            except ValueError:
-                log_payload["body_skipped"] = "invalid_content_length"
-                return
-            if content_length <= 0:
-                return
-            if content_length > self.max_log_body_bytes:
-                log_payload["body_truncated"] = True
-                log_payload["body_size"] = content_length
-                return
-
-        body_bytes = await request.body()
-        if not body_bytes:
-            return
-        if len(body_bytes) > self.max_log_body_bytes:
-            log_payload["body_truncated"] = True
-            log_payload["body_size"] = len(body_bytes)
-            return
-
+            return receive
         try:
-            parsed_body = json.loads(body_bytes.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            log_payload["body_size"] = len(body_bytes)
+            content_length = int(content_length_raw)
+        except ValueError:
+            log_payload["body_skipped"] = "invalid_content_length"
+            return receive
+        if content_length <= 0:
+            return receive
+        if content_length > self.max_log_body_bytes:
+            log_payload["body_truncated"] = True
+            log_payload["body_size"] = content_length
+            return receive
+
+        buffered_messages: list[Message] = []
+        chunks: list[bytes] = []
+        total_read = 0
+        while True:
+            message = await receive()
+            buffered_messages.append(message)
+            if message.get("type") != "http.request":
+                break
+            chunk = message.get("body") or b""
+            if chunk:
+                chunks.append(chunk)
+                total_read += len(chunk)
+            if not message.get("more_body", False) or total_read > self.max_log_body_bytes:
+                break
+
+        body_bytes = b"".join(chunks)
+        if body_bytes:
+            if len(body_bytes) > self.max_log_body_bytes:
+                log_payload["body_truncated"] = True
+                log_payload["body_size"] = len(body_bytes)
+            else:
+                try:
+                    parsed_body = json.loads(body_bytes.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    log_payload["body_size"] = len(body_bytes)
+                else:
+                    extra_keys = self.sensitive_headers if self.mask_sensitive_headers else set()
+                    log_payload["body"] = mask_mapping(parsed_body, extra_keys)
+
+        msg_iter = iter(buffered_messages)
+
+        async def _replay_receive() -> Message:
+            next_msg = next(msg_iter, None)
+            if next_msg is not None:
+                return next_msg
+            return await receive()
+
+        return _replay_receive
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        """执行纯 ASGI 请求上下文透传、条件追踪与脱敏日志记录。"""
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
             return
 
-        extra_keys = self.sensitive_headers if self.mask_sensitive_headers else set()
-        log_payload["body"] = mask_mapping(parsed_body, extra_keys)
+        raw_headers = scope.get("headers") or ()
+        request_id: str | None = None
+        trace_id: str | None = None
+        content_type = ""
+        content_length_raw: str | None = None
+        for raw_key, raw_val in raw_headers:
+            key_lower = raw_key.lower()
+            if key_lower == b"x-request-id":
+                decoded = raw_val.decode("latin-1").strip()
+                if decoded:
+                    request_id = decoded
+            elif key_lower == b"x-trace-id":
+                decoded = raw_val.decode("latin-1").strip()
+                if decoded:
+                    trace_id = decoded
+            elif key_lower == b"content-type":
+                content_type = raw_val.decode("latin-1")
+            elif key_lower == b"content-length":
+                content_length_raw = raw_val.decode("latin-1").strip()
 
-    async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
-        """记录请求耗时、透传 X-Request-ID 与 X-Trace-ID 并按配置输出脱敏日志。"""
-        request_id = request.headers.get("x-request-id") or uuid.uuid4().hex
-        trace_id = request.headers.get("x-trace-id") or uuid.uuid4().hex
-        request.state.request_id = request_id
-        request.state.trace_id = trace_id
-        start_time = time.perf_counter()
+        if request_id is None:
+            request_id = uuid.uuid4().hex
+        if trace_id is None:
+            trace_id = uuid.uuid4().hex
 
-        bound_logger = logger.bind(request_id=request_id, trace_id=trace_id)
-        path = request.url.path
-        span_name = f"HTTP {request.method} {path}"
+        state = scope.setdefault("state", {})
+        state["request_id"] = request_id
+        state["trace_id"] = trace_id
+
+        method = str(scope.get("method") or "GET")
+        path = str(scope.get("path") or "/")
+        should_log = self.log_requests and not self._is_excluded(path)
+        start_time = time.perf_counter() if should_log else 0.0
+        bound_logger = logger.bind(request_id=request_id, trace_id=trace_id) if should_log else None
+
+        req_id_header = (b"x-request-id", request_id.encode("latin-1"))
+        trace_id_header = (b"x-trace-id", trace_id.encode("latin-1"))
+        status_code = 500
+
+        async def _send_wrapper(message: Message) -> None:
+            nonlocal status_code
+            if message["type"] == "http.response.start":
+                status_code = int(message["status"])
+                existing_headers = list(message.get("headers") or ())
+                filtered = [pair for pair in existing_headers if pair[0].lower() not in (b"x-request-id", b"x-trace-id")]
+                filtered.append(req_id_header)
+                filtered.append(trace_id_header)
+                message = {**message, "headers": filtered}
+            await send(message)
+
         tokens = bind_trace_context(trace_id=trace_id, request_id=request_id)
         try:
-            with start_span(
-                span_name,
-                tracer_name="app.core.middleware",
-                kind=SpanKind.SERVER,
-                attributes={
-                    "http.method": request.method,
-                    "http.route": path,
-                    "loom.trace_id": trace_id,
-                    "loom.request_id": request_id,
-                },
-            ) as span:
-                if not self._is_excluded(path):
-                    log_payload: dict[str, Any] = {
-                        "method": request.method,
-                        "path": path,
-                    }
-                    if request.url.query:
-                        query_dict = dict(parse_qsl(request.url.query, keep_blank_values=True))
-                        log_payload["query"] = mask_mapping(query_dict, self.sensitive_headers) if self.mask_sensitive_headers else query_dict
-                    if self.log_headers:
-                        raw_headers = dict(request.headers.items())
-                        log_payload["headers"] = mask_mapping(raw_headers, self.sensitive_headers) if self.mask_sensitive_headers else raw_headers
-                    if self.log_body and request.method in ("POST", "PUT", "PATCH"):
-                        await self._attach_bounded_body_log(request, log_payload)
-                    bound_logger.info(f"HTTP 请求开始: {json.dumps(log_payload, ensure_ascii=False)}")
-
-                response = await call_next(request)
-                matched_route = request.scope.get("route")
-                matched_route_path = getattr(matched_route, "path", None)
-                if isinstance(matched_route_path, str) and matched_route_path:
-                    span.set_attribute("http.route", matched_route_path)
-                    span.update_name(f"HTTP {request.method} {matched_route_path}")
-                span.set_attribute("http.status_code", response.status_code)
-                if response.status_code >= 500:
-                    span.set_status(Status(StatusCode.ERROR, f"HTTP {response.status_code}"))
-                else:
-                    span.set_status(Status(StatusCode.OK))
-
-                elapsed_ms = round((time.perf_counter() - start_time) * 1000, 2)
-                response.headers["X-Request-ID"] = request_id
-                response.headers["X-Trace-ID"] = trace_id
-
-                if not self._is_excluded(path):
-                    bound_logger.info(
-                        f"HTTP 请求完成: method={request.method} path={path} status={response.status_code} elapsed_ms={elapsed_ms}",
+            effective_receive = receive
+            if should_log and bound_logger is not None:
+                log_payload: dict[str, Any] = {
+                    "method": method,
+                    "path": path,
+                }
+                query_bytes = scope.get("query_string") or b""
+                if query_bytes:
+                    query_str = query_bytes.decode("latin-1")
+                    query_dict = dict(parse_qsl(query_str, keep_blank_values=True))
+                    log_payload["query"] = mask_mapping(query_dict, self.sensitive_headers) if self.mask_sensitive_headers else query_dict
+                if self.log_headers:
+                    headers_dict = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in raw_headers}
+                    log_payload["headers"] = mask_mapping(headers_dict, self.sensitive_headers) if self.mask_sensitive_headers else headers_dict
+                if self.log_body and method in ("POST", "PUT", "PATCH"):
+                    effective_receive = await self._read_bounded_body_for_log(
+                        receive,
+                        content_type=content_type,
+                        content_length_raw=content_length_raw,
+                        log_payload=log_payload,
                     )
-                return response
+                bound_logger.info(f"HTTP 请求开始: {json.dumps(log_payload, ensure_ascii=False)}")
+
+            if has_active_span_processor():
+                with start_span(
+                    f"HTTP {method} {path}",
+                    tracer_name="app.core.middleware",
+                    kind=SpanKind.SERVER,
+                    attributes={
+                        "http.method": method,
+                        "http.route": path,
+                        "loom.trace_id": trace_id,
+                        "loom.request_id": request_id,
+                    },
+                ) as span:
+                    await self.app(scope, effective_receive, _send_wrapper)
+                    matched_route = scope.get("route")
+                    matched_route_path = getattr(matched_route, "path", None)
+                    if isinstance(matched_route_path, str) and matched_route_path:
+                        span.set_attribute("http.route", matched_route_path)
+                        span.update_name(f"HTTP {method} {matched_route_path}")
+                    span.set_attribute("http.status_code", status_code)
+                    if status_code >= 500:
+                        span.set_status(Status(StatusCode.ERROR, f"HTTP {status_code}"))
+                    else:
+                        span.set_status(Status(StatusCode.OK))
+            else:
+                await self.app(scope, effective_receive, _send_wrapper)
+
+            if should_log and bound_logger is not None:
+                elapsed_ms = round((time.perf_counter() - start_time) * 1000, 2)
+                bound_logger.info(
+                    f"HTTP 请求完成: method={method} path={path} status={status_code} elapsed_ms={elapsed_ms}",
+                )
         finally:
             reset_trace_context(tokens)
 

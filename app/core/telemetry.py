@@ -16,7 +16,7 @@ from opentelemetry import trace
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor, SpanExporter, SpanProcessor
-from opentelemetry.trace import ProxyTracerProvider, Span, SpanKind, Status, StatusCode, Tracer
+from opentelemetry.trace import INVALID_SPAN, ProxyTracerProvider, Span, SpanKind, Status, StatusCode, Tracer
 from opentelemetry.util.types import AttributeValue
 
 DEFAULT_SERVICE_NAME = "loom-rag"
@@ -261,6 +261,18 @@ def register_span_exporter(exporter: SpanExporter) -> SimpleSpanProcessor | None
     return None
 
 
+def has_active_span_processor() -> bool:
+    """判断当前全局 TracerProvider 是否已挂载活动的 SpanProcessor（无处理器时跳过 Span 分配）。"""
+    provider = trace.get_tracer_provider()
+    if isinstance(provider, ProxyTracerProvider):
+        return False
+    if isinstance(provider, TracerProvider):
+        active_processor = getattr(provider, "_active_span_processor", None)
+        span_processors = getattr(active_processor, "_span_processors", ())
+        return bool(span_processors)
+    return True
+
+
 def get_current_span() -> Span:
     """返回当前上下文中活跃的 OpenTelemetry Span。"""
     return trace.get_current_span()
@@ -295,6 +307,9 @@ def start_span(
     Yields:
         当前激活的 ``Span`` 实例。
     """
+    if not has_active_span_processor():
+        yield INVALID_SPAN
+        return
     tracer = get_tracer(tracer_name)
     safe_attributes = _normalize_attributes(attributes)
     with tracer.start_as_current_span(
@@ -324,6 +339,7 @@ __all__ = [
     "get_current_span",
     "get_current_trace_id",
     "get_tracer",
+    "has_active_span_processor",
     "init_telemetry",
     "is_sensitive_key",
     "mask_mapping",

@@ -6,7 +6,10 @@
 
 import hashlib
 import secrets
+import threading
+import time
 from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Any
 
 from sqlalchemy import or_, select
@@ -24,6 +27,113 @@ _SCOPE_LABELS: dict[str, str] = {
     "admin": "全量管理",
 }
 _VALID_CREDENTIAL_SCOPES: frozenset[str] = frozenset(_SCOPE_LABELS.keys())
+_CREDENTIAL_CACHE_TTL_SECONDS: float = 3.0
+_CREDENTIAL_CACHE_MAX_SIZE: int = 4096
+
+
+@dataclass(frozen=True, slots=True)
+class CachedCredentialScope:
+    """数据库接入凭证的不可变授权范围元数据快照，用于短 TTL 鉴权缓存。"""
+
+    credential_uid: str
+    tenant_id: str
+    kb_id: str | None
+    authorized_kb_ids: tuple[str, ...]
+    allow_historical: bool
+    scope: str
+
+
+_CREDENTIAL_CACHE_LOCK = threading.Lock()
+_CREDENTIAL_CACHE: dict[tuple[str, str], tuple[float, CachedCredentialScope]] = {}
+_CREDENTIAL_UID_INDEX: dict[str, set[tuple[str, str]]] = {}
+_TOKEN_HASH_INDEX: dict[str, set[tuple[str, str]]] = {}
+
+
+def _drop_cache_key_locked(cache_key: tuple[str, str]) -> None:
+    """在持有缓存锁的前提下移除单个缓存键并同步维护辅助索引。"""
+    entry = _CREDENTIAL_CACHE.pop(cache_key, None)
+    _, token_sha256 = cache_key
+    token_keys = _TOKEN_HASH_INDEX.get(token_sha256)
+    if token_keys is not None:
+        token_keys.discard(cache_key)
+        if not token_keys:
+            _TOKEN_HASH_INDEX.pop(token_sha256, None)
+    if entry is not None:
+        cred_uid = entry[1].credential_uid
+        uid_keys = _CREDENTIAL_UID_INDEX.get(cred_uid)
+        if uid_keys is not None:
+            uid_keys.discard(cache_key)
+            if not uid_keys:
+                _CREDENTIAL_UID_INDEX.pop(cred_uid, None)
+
+
+def get_cached_credential_scope(
+    token_sha256: str,
+    *,
+    namespace: str = "default",
+) -> CachedCredentialScope | None:
+    """按令牌摘要读取未过期的不可变凭证范围快照，命中时免数据库查询。"""
+    cache_key = (namespace, token_sha256)
+    now = time.monotonic()
+    with _CREDENTIAL_CACHE_LOCK:
+        entry = _CREDENTIAL_CACHE.get(cache_key)
+        if entry is None:
+            return None
+        expires_at, scope_meta = entry
+        if expires_at <= now:
+            _drop_cache_key_locked(cache_key)
+            return None
+        return scope_meta
+
+
+def cache_credential_scope(
+    token_sha256: str,
+    scope_meta: CachedCredentialScope,
+    *,
+    namespace: str = "default",
+    ttl_seconds: float = _CREDENTIAL_CACHE_TTL_SECONDS,
+) -> None:
+    """将数据库凭证的不可变授权元数据写入短 TTL 内存缓存。"""
+    ttl = max(0.0, float(ttl_seconds))
+    if ttl <= 0.0:
+        return
+    cache_key = (namespace, token_sha256)
+    now = time.monotonic()
+    expires_at = now + ttl
+    with _CREDENTIAL_CACHE_LOCK:
+        if len(_CREDENTIAL_CACHE) >= _CREDENTIAL_CACHE_MAX_SIZE and cache_key not in _CREDENTIAL_CACHE:
+            expired_keys = [key for key, (exp, _) in _CREDENTIAL_CACHE.items() if exp <= now]
+            for key in expired_keys:
+                _drop_cache_key_locked(key)
+            if len(_CREDENTIAL_CACHE) >= _CREDENTIAL_CACHE_MAX_SIZE:
+                oldest_key = next(iter(_CREDENTIAL_CACHE))
+                _drop_cache_key_locked(oldest_key)
+        if cache_key in _CREDENTIAL_CACHE:
+            _drop_cache_key_locked(cache_key)
+        _CREDENTIAL_CACHE[cache_key] = (expires_at, scope_meta)
+        _CREDENTIAL_UID_INDEX.setdefault(scope_meta.credential_uid, set()).add(cache_key)
+        _TOKEN_HASH_INDEX.setdefault(token_sha256, set()).add(cache_key)
+
+
+def evict_credential_cache(
+    *,
+    cred_id: str | None = None,
+    token_sha256: str | None = None,
+) -> None:
+    """立即驱逐指定凭证或令牌摘要的鉴权缓存（全省略时清空全部缓存）。"""
+    with _CREDENTIAL_CACHE_LOCK:
+        if cred_id is None and token_sha256 is None:
+            _CREDENTIAL_CACHE.clear()
+            _CREDENTIAL_UID_INDEX.clear()
+            _TOKEN_HASH_INDEX.clear()
+            return
+        keys_to_drop: set[tuple[str, str]] = set()
+        if cred_id is not None:
+            keys_to_drop.update(_CREDENTIAL_UID_INDEX.get(cred_id, ()))
+        if token_sha256 is not None:
+            keys_to_drop.update(_TOKEN_HASH_INDEX.get(token_sha256, ()))
+        for cache_key in keys_to_drop:
+            _drop_cache_key_locked(cache_key)
 
 
 def hash_credential_token(raw_token: str) -> str:
@@ -251,6 +361,7 @@ async def revoke_api_credential(
         await db.commit()
         await db.refresh(row)
 
+    evict_credential_cache(cred_id=row.credential_uid, token_sha256=row.token_sha256)
     return _serialize_credential(row)
 
 

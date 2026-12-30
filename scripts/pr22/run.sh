@@ -59,6 +59,7 @@ sample() {
   while true; do
     docker stats --no-stream --format '{{json .}}' "$container" >> "$stage/$engine.stats.jsonl" || break
     docker exec "$container" sh -c 'test -d "$1" || exit 0; date +%s; cat /sys/fs/cgroup/memory.peak; du -sk "$1"' sh "$data_dir" >> "$stage/$engine.usage.log" || break
+    sleep 5
   done
 }
 sample &

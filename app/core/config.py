@@ -13,6 +13,7 @@ from functools import lru_cache
 from pathlib import Path
 from urllib.parse import quote
 
+from pydantic import PrivateAttr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.core.enums import AuthMode, Environment
@@ -172,7 +173,7 @@ class BaseConfig(BaseSettings):
     QDRANT_API_KEY: str = ""
     QDRANT_TIMEOUT_SECONDS: int = 10
     QDRANT_GRPC_PORT: int = 6334
-    QDRANT_PREFER_GRPC: bool = False
+    QDRANT_PREFER_GRPC: bool = True
 
     RUSTFS_ENDPOINT_URL: str = "http://127.0.0.1:9000"
     RUSTFS_ACCESS_KEY: str = ""
@@ -227,7 +228,8 @@ class BaseConfig(BaseSettings):
     QOS_CIRCUIT_FAILURE_THRESHOLD: int = 5
     QOS_CIRCUIT_RECOVERY_SECONDS: float = 30.0
 
-    EXECUTOR_SYNC_MAX_WORKERS: int = 16
+    EXECUTOR_SYNC_MAX_WORKERS: int = 32
+    EXECUTOR_BULK_SYNC_MAX_WORKERS: int = 16
 
     AUTH_MODE: AuthMode = AuthMode.DEV_PASSTHROUGH
     AUTH_GATEWAY_TOKEN: str = ""
@@ -237,6 +239,8 @@ class BaseConfig(BaseSettings):
 
     WEBHOOK_HMAC_SECRET: str = ""
     MCP_CURSOR_SECRET: str = ""
+
+    _service_credentials_cache: tuple[str, dict[str, ServiceCredential], dict[str, tuple[str, ServiceCredential]]] | None = PrivateAttr(default=None)
 
     @property
     def ENV_NAME(self) -> str:
@@ -338,18 +342,19 @@ class BaseConfig(BaseSettings):
             return self.sqlite_async_url
         raise ValueError(f"不支持的数据库后端 DB_BACKEND: {backend}")
 
-    def parse_service_credentials(self) -> dict[str, ServiceCredential]:
-        """解析 AUTH_SERVICE_CREDENTIALS_JSON 为强类型服务凭据映射。
+    def _load_service_credentials_cache(self) -> tuple[dict[str, ServiceCredential], dict[str, tuple[str, ServiceCredential]]]:
+        """按当前 AUTH_SERVICE_CREDENTIALS_JSON 解析并缓存明文映射与 SHA-256 索引。"""
+        raw_source = self.AUTH_SERVICE_CREDENTIALS_JSON
+        cached = self._service_credentials_cache
+        if cached is not None and cached[0] == raw_source:
+            return cached[1], cached[2]
 
-        Returns:
-            以服务令牌为键、ServiceCredential 为值的字典；配置为空时返回空字典。
-
-        Raises:
-            ValueError: 当 JSON 格式非法或凭据字段不满足契约时抛出。
-        """
-        raw = self.AUTH_SERVICE_CREDENTIALS_JSON.strip()
+        raw = raw_source.strip()
         if not raw:
-            return {}
+            empty_creds: dict[str, ServiceCredential] = {}
+            empty_index: dict[str, tuple[str, ServiceCredential]] = {}
+            self._service_credentials_cache = (raw_source, empty_creds, empty_index)
+            return empty_creds, empty_index
         try:
             payload = json.loads(raw)
         except json.JSONDecodeError as exc:
@@ -359,6 +364,7 @@ class BaseConfig(BaseSettings):
             raise ValueError("AUTH_SERVICE_CREDENTIALS_JSON 必须是 JSON 对象映射")
 
         credentials: dict[str, ServiceCredential] = {}
+        sha256_index: dict[str, tuple[str, ServiceCredential]] = {}
         for token_key, entry in payload.items():
             if not isinstance(token_key, str) or not token_key.strip():
                 raise ValueError("AUTH_SERVICE_CREDENTIALS_JSON 中的服务令牌键必须为非空字符串")
@@ -396,20 +402,23 @@ class BaseConfig(BaseSettings):
                 if kb_id not in seen_kbs:
                     raise ValueError("服务凭据 kb_id 必须包含在 authorized_kb_ids 中")
 
+            cleaned_token = token_key.strip()
+            token_digest = hashlib.sha256(cleaned_token.encode("utf-8")).hexdigest()
+
             raw_principal_id = entry.get("principal_id")
             if raw_principal_id is not None:
                 if not isinstance(raw_principal_id, str) or not raw_principal_id.strip() or len(raw_principal_id.strip()) > 64:
                     raise ValueError("服务凭据 principal_id 必须为 1~64 字符的非空字符串")
                 principal_id = raw_principal_id.strip()
             else:
-                principal_id = f"svc-{hashlib.sha256(token_key.strip().encode('utf-8')).hexdigest()[:12]}"
+                principal_id = f"svc-{token_digest[:12]}"
 
             raw_role = entry.get("role", entry.get("scope", "admin"))
             if not isinstance(raw_role, str) or not raw_role.strip() or len(raw_role.strip()) > 32:
                 raise ValueError("服务凭据 role/scope 必须为 1~32 字符的非空字符串")
             role = raw_role.strip().lower()
 
-            credentials[token_key.strip()] = ServiceCredential(
+            cred = ServiceCredential(
                 tenant_id=tenant_id,
                 authorized_kb_ids=tuple(deduped_kbs),
                 allow_historical=raw_allow_historical,
@@ -417,8 +426,28 @@ class BaseConfig(BaseSettings):
                 principal_id=principal_id,
                 role=role,
             )
+            credentials[cleaned_token] = cred
+            sha256_index[token_digest] = (cleaned_token, cred)
 
+        self._service_credentials_cache = (raw_source, credentials, sha256_index)
+        return credentials, sha256_index
+
+    def parse_service_credentials(self) -> dict[str, ServiceCredential]:
+        """解析 AUTH_SERVICE_CREDENTIALS_JSON 为强类型服务凭据映射。
+
+        Returns:
+            以服务令牌为键、ServiceCredential 为值的字典；配置为空时返回空字典。
+
+        Raises:
+            ValueError: 当 JSON 格式非法或凭据字段不满足契约时抛出。
+        """
+        credentials, _ = self._load_service_credentials_cache()
         return credentials
+
+    def get_service_credentials_sha256_index(self) -> dict[str, tuple[str, ServiceCredential]]:
+        """返回预计算的静态服务凭据 SHA-256 索引（token_sha256 -> (明文令牌, 凭据)）。"""
+        _, sha256_index = self._load_service_credentials_cache()
+        return sha256_index
 
 
 @lru_cache

@@ -46,6 +46,7 @@ from app.schemas.pipeline import (
 )
 from app.services.access import (
     create_api_credential,
+    evict_credential_cache,
     list_api_credentials,
     revoke_api_credential,
 )
@@ -464,6 +465,7 @@ async def remove_credential(
         actor=scope.principal_id,
         trace_id=getattr(request.state, "trace_id", None),
     )
+    evict_credential_cache(cred_id=cred_id)
     return api_response(data=revoked)
 
 

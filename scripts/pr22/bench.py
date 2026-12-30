@@ -106,8 +106,14 @@ def _generate() -> tuple:
                 eligible = ids[(tenant == scope["tenant"]) & (kb == scope["kb"])]
             elif "cohort" in scope:
                 eligible = ids[cohort < scope["cohort"]]
-            ordered = np.argsort(-scores[i, eligible], kind="stable")
-            top[mode].append(eligible[ordered[:K]].tolist())
+            row_scores = scores[i, eligible]
+            if len(eligible) > K:
+                part_idx = np.argpartition(-row_scores, K - 1)[:K]
+                ordered_part = part_idx[np.lexsort((part_idx, -row_scores[part_idx]))]
+                top[mode].append(eligible[ordered_part].tolist())
+            else:
+                ordered = np.argsort(-row_scores, kind="stable")
+                top[mode].append(eligible[ordered[:K]].tolist())
     if vec.dtype != np.float32 or queries.dtype != np.float32 or np.any(np.all(queries == vec[anchors], axis=1)):
         raise ValueError("invalid independent float32 queries")
     hashes = {
@@ -359,9 +365,8 @@ def _main() -> None:
         version = _wait("REST ready", lambda: _request("GET", "/"), ignore_errors=True)
     _save("version", version)
     _create()
-    batch_times = []
-    write_start = time.perf_counter()
-    for start in range(0, n, BATCH):
+
+    def _insert_slice(start: int) -> float:
         end = min(start + BATCH, n)
         batch = [
             {"id": i, "vector": v, "tenant": int(tenant[i]), "kb": int(kb[i]), "cohort": int(cohort[i])}
@@ -369,7 +374,11 @@ def _main() -> None:
         ]
         begin = time.perf_counter()
         _insert(batch)
-        batch_times.append(time.perf_counter() - begin)
+        return time.perf_counter() - begin
+
+    write_start = time.perf_counter()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=WORKERS) as pool:
+        batch_times = list(pool.map(_insert_slice, range(0, n, BATCH)))
     done = time.perf_counter()
     _save("batches", batch_times)
     logger.info("write complete %.3fs", done - write_start)

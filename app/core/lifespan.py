@@ -19,7 +19,13 @@ from loguru import logger
 from app.components.builtin import ensure_builtin_operators_registered
 from app.core.config import BaseConfig, get_config, normalize_env
 from app.core.enums import AuthMode, Environment, ServiceStatus
-from app.core.executor import init_sync_executor, run_in_sync_executor, shutdown_sync_executor
+from app.core.executor import (
+    init_bulk_sync_executor,
+    init_sync_executor,
+    run_in_sync_executor,
+    shutdown_bulk_sync_executor,
+    shutdown_sync_executor,
+)
 from app.db.redis_client import close_redis_connection_pool, create_redis_connection_pool
 from app.db.session import close_db, init_db
 from app.integrations.model_gateway import ModelGatewayClient
@@ -44,14 +50,27 @@ def _log_startup_info(config: BaseConfig) -> None:
 
 
 def _init_executor(config: BaseConfig) -> ThreadPoolExecutor:
-    """初始化全局有界同步线程池。"""
+    """初始化全局有界 P0 同步线程池。"""
     executor = init_sync_executor(config.EXECUTOR_SYNC_MAX_WORKERS)
     logger.info(f">>> 同步线程池初始化完成: max_workers={config.EXECUTOR_SYNC_MAX_WORKERS}")
     return executor
 
 
+def _init_bulk_executor(config: BaseConfig) -> ThreadPoolExecutor:
+    """初始化隔离批量/后台有界同步线程池。"""
+    executor = init_bulk_sync_executor(config.EXECUTOR_BULK_SYNC_MAX_WORKERS)
+    logger.info(f">>> 批量同步线程池初始化完成: max_workers={config.EXECUTOR_BULK_SYNC_MAX_WORKERS}")
+    return executor
+
+
 async def _shutdown_executor(app: FastAPI) -> None:
-    """关闭全局有界同步线程池并清理应用状态引用。"""
+    """关闭隔离批量线程池与全局 P0 同步线程池并清理应用状态引用。"""
+    try:
+        shutdown_bulk_sync_executor(wait=True)
+    except Exception:  # noqa: BLE001
+        logger.exception(">>> 批量同步线程池关闭失败")
+    finally:
+        app.state.bulk_sync_executor = None
     try:
         shutdown_sync_executor(wait=True)
     except Exception:  # noqa: BLE001
@@ -343,6 +362,7 @@ async def startup_event(app: FastAPI) -> None:
 
     app.state.project_config = config.model_dump()
     app.state.sync_executor = None
+    app.state.bulk_sync_executor = None
     app.state.redis_client = None
     app.state.vector_store = None
     app.state.rustfs_client = None
@@ -356,9 +376,10 @@ async def startup_event(app: FastAPI) -> None:
         # 0. 幂等注册内置版本化流水线算子
         ensure_builtin_operators_registered()
 
-        # 1. 有界同步线程池
+        # 1. 有界同步线程池（P0 在线隔离舱 + 独立批量隔离舱）
         cleanups.append(lambda: _shutdown_executor(app))
         app.state.sync_executor = _init_executor(config)
+        app.state.bulk_sync_executor = _init_bulk_executor(config)
 
         # 2. 异步数据库连接池
         cleanups.append(_shutdown_db)

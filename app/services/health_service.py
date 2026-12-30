@@ -6,6 +6,9 @@
 
 import asyncio
 import os
+import threading
+import time
+import weakref
 from collections.abc import Sequence
 from typing import Any, Protocol
 
@@ -14,6 +17,60 @@ from app.core.enums import ServiceStatus, SystemCapability
 from app.db import session as db_session
 from app.integrations.model_gateway import ModelGatewayProbeResult
 from app.schemas.system import ComponentHealthOut, HealthStatusOut, LivenessStatusOut
+
+HEALTH_SNAPSHOT_TTL_SECONDS: float = 3.0
+
+_HealthCacheKey = tuple[int, int, int, int, int, int, int]
+_HEALTH_SNAPSHOT_LOCK = threading.Lock()
+_HEALTH_SNAPSHOT_CACHE: dict[_HealthCacheKey, tuple[float, HealthStatusOut]] = {}
+_LOOP_SINGLEFLIGHT_LOCKS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[_HealthCacheKey, asyncio.Lock]] = weakref.WeakKeyDictionary()
+_LOOP_INFLIGHT_TASKS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[_HealthCacheKey, asyncio.Task[HealthStatusOut]]] = weakref.WeakKeyDictionary()
+
+_EMBEDDING_PARITY_LOCK = threading.Lock()
+_VERIFIED_EMBEDDING_PARITY: weakref.WeakKeyDictionary[Any, set[tuple[str, str, int]]] = weakref.WeakKeyDictionary()
+_VERIFIED_EMBEDDING_PARITY_FALLBACK: dict[int, set[tuple[str, str, int]]] = {}
+
+
+def _is_embedding_parity_verified(model_gateway: Any, parity_key: tuple[str, str, int]) -> bool:
+    """检查当前模型网关实例是否已完成指定 (base_url, model, dim) 维度一致性校验。"""
+    with _EMBEDDING_PARITY_LOCK:
+        try:
+            verified = _VERIFIED_EMBEDDING_PARITY.get(model_gateway)
+            return verified is not None and parity_key in verified
+        except TypeError:
+            verified = _VERIFIED_EMBEDDING_PARITY_FALLBACK.get(id(model_gateway))
+            return verified is not None and parity_key in verified
+
+
+def _mark_embedding_parity_verified(model_gateway: Any, parity_key: tuple[str, str, int]) -> None:
+    """记忆当前模型网关实例已通过维度一致性校验，避免后续健康探针重复触发实跑前向。"""
+    with _EMBEDDING_PARITY_LOCK:
+        try:
+            verified = _VERIFIED_EMBEDDING_PARITY.get(model_gateway)
+            if verified is None:
+                verified = set()
+                _VERIFIED_EMBEDDING_PARITY[model_gateway] = verified
+            verified.add(parity_key)
+        except TypeError:
+            _VERIFIED_EMBEDDING_PARITY_FALLBACK.setdefault(id(model_gateway), set()).add(parity_key)
+
+
+def _clear_embedding_parity(model_gateway: Any) -> None:
+    """当模型网关探活失败时清除其维度一致性记忆，确保恢复后重新核对。"""
+    with _EMBEDDING_PARITY_LOCK:
+        try:
+            _VERIFIED_EMBEDDING_PARITY.pop(model_gateway, None)
+        except TypeError:
+            _VERIFIED_EMBEDDING_PARITY_FALLBACK.pop(id(model_gateway), None)
+
+
+def clear_health_caches() -> None:
+    """清空进程内健康快照与维度一致性记忆缓存。"""
+    with _HEALTH_SNAPSHOT_LOCK:
+        _HEALTH_SNAPSHOT_CACHE.clear()
+    with _EMBEDDING_PARITY_LOCK:
+        _VERIFIED_EMBEDDING_PARITY.clear()
+        _VERIFIED_EMBEDDING_PARITY_FALLBACK.clear()
 
 
 class ModelGatewayHealthProbe(Protocol):
@@ -211,6 +268,7 @@ async def _probe_model_gateway(
             timeout=timeout_seconds + 0.5,
         )
     except Exception as exc:  # noqa: BLE001
+        _clear_embedding_parity(model_gateway)
         return ComponentHealthOut(
             status=ServiceStatus.DEGRADED,
             enabled=True,
@@ -220,6 +278,7 @@ async def _probe_model_gateway(
         )
 
     if not probe_result.is_healthy:
+        _clear_embedding_parity(model_gateway)
         return ComponentHealthOut(
             status=ServiceStatus.DEGRADED,
             enabled=True,
@@ -228,38 +287,41 @@ async def _probe_model_gateway(
             impacted_capabilities=list(MODEL_GATEWAY_CAPABILITIES),
         )
 
-    # PR14: 若已配置 Embedding 模型且网关暴露 embeddings() 接口，主动校验返回向量维度与 MODEL_EMBEDDING_DIMENSIONS 一致
+    # PR14/PR25: 已配置 Embedding 模型时在首次成功前校验维度一致性，成功后按 (base_url, model, expected_dim) 记忆
     embedding_model = (settings.MODEL_EMBEDDING_NAME or "").strip()
     embed_fn = getattr(model_gateway, "embeddings", None)
     if embedding_model and callable(embed_fn):
         expected_dim = max(1, int(settings.MODEL_EMBEDDING_DIMENSIONS))
-        try:
-            emb_payload = await asyncio.wait_for(
-                embed_fn(
-                    {"model": embedding_model, "input": ["healthcheck"]},
-                    timeout_seconds=timeout_seconds,
-                ),
-                timeout=timeout_seconds + 0.5,
-            )
-        except Exception as exc:  # noqa: BLE001
-            return ComponentHealthOut(
-                status=ServiceStatus.DEGRADED,
-                enabled=True,
-                required=False,
-                detail=f"Embedding 维度探针调用失败: {type(exc).__name__}",
-                impacted_capabilities=[SystemCapability.SEMANTIC_EMBEDDING],
-            )
-        raw_items = emb_payload.get("data") if isinstance(emb_payload, dict) else None
-        first_vec = raw_items[0].get("embedding") if isinstance(raw_items, list) and raw_items and isinstance(raw_items[0], dict) else None
-        if not isinstance(first_vec, list) or len(first_vec) != expected_dim:
-            actual_dim = len(first_vec) if isinstance(first_vec, list) else 0
-            return ComponentHealthOut(
-                status=ServiceStatus.UNAVAILABLE,
-                enabled=True,
-                required=True,
-                detail=f"Embedding 维度不匹配: 网关返回 {actual_dim}，索引契约要求 {expected_dim}",
-                impacted_capabilities=[SystemCapability.SEMANTIC_EMBEDDING, SystemCapability.INDEX_PUBLISH],
-            )
+        parity_key = (settings.MODEL_GATEWAY_BASE_URL.strip().rstrip("/"), embedding_model, expected_dim)
+        if not _is_embedding_parity_verified(model_gateway, parity_key):
+            try:
+                emb_payload = await asyncio.wait_for(
+                    embed_fn(
+                        {"model": embedding_model, "input": ["healthcheck"]},
+                        timeout_seconds=timeout_seconds,
+                    ),
+                    timeout=timeout_seconds + 0.5,
+                )
+            except Exception as exc:  # noqa: BLE001
+                return ComponentHealthOut(
+                    status=ServiceStatus.DEGRADED,
+                    enabled=True,
+                    required=False,
+                    detail=f"Embedding 维度探针调用失败: {type(exc).__name__}",
+                    impacted_capabilities=[SystemCapability.SEMANTIC_EMBEDDING],
+                )
+            raw_items = emb_payload.get("data") if isinstance(emb_payload, dict) else None
+            first_vec = raw_items[0].get("embedding") if isinstance(raw_items, list) and raw_items and isinstance(raw_items[0], dict) else None
+            if not isinstance(first_vec, list) or len(first_vec) != expected_dim:
+                actual_dim = len(first_vec) if isinstance(first_vec, list) else 0
+                return ComponentHealthOut(
+                    status=ServiceStatus.UNAVAILABLE,
+                    enabled=True,
+                    required=True,
+                    detail=f"Embedding 维度不匹配: 网关返回 {actual_dim}，索引契约要求 {expected_dim}",
+                    impacted_capabilities=[SystemCapability.SEMANTIC_EMBEDDING, SystemCapability.INDEX_PUBLISH],
+                )
+            _mark_embedding_parity_verified(model_gateway, parity_key)
 
     return ComponentHealthOut(
         status=ServiceStatus.OK,
@@ -334,7 +396,7 @@ def _dedupe_capabilities(items: Sequence[SystemCapability]) -> list[SystemCapabi
     return result
 
 
-async def evaluate_runtime_health(
+async def _run_runtime_health_probes(
     *,
     settings: BaseConfig,
     sync_executor: Any,
@@ -342,7 +404,7 @@ async def evaluate_runtime_health(
     vector_store: Any,
     rustfs_client: Any,
     model_gateway: Any,
-    probe_timeout_seconds: float = 1.5,
+    probe_timeout_seconds: float,
 ) -> HealthStatusOut:
     """并发主动探测全部运行态基础设施与可选模型组件，输出就绪结论及受损能力清单。"""
     timeout = max(0.1, float(probe_timeout_seconds))
@@ -447,3 +509,89 @@ async def evaluate_runtime_health(
         degraded_capabilities=_dedupe_capabilities(degraded_raw),
         components=components,
     )
+
+
+async def evaluate_runtime_health(
+    *,
+    settings: BaseConfig,
+    sync_executor: Any,
+    redis_client: Any,
+    vector_store: Any,
+    rustfs_client: Any,
+    model_gateway: Any,
+    probe_timeout_seconds: float = 1.5,
+    cache_ttl_seconds: float = 0.0,
+) -> HealthStatusOut:
+    """带单飞并发合并与可选短 TTL 快照缓存的运行态健康探测入口。"""
+    cache_key: _HealthCacheKey = (
+        id(settings),
+        id(sync_executor),
+        id(redis_client),
+        id(vector_store),
+        id(rustfs_client),
+        id(model_gateway),
+        id(db_session.engine),
+    )
+    ttl = max(0.0, float(cache_ttl_seconds))
+    if ttl > 0.0:
+        now = time.monotonic()
+        with _HEALTH_SNAPSHOT_LOCK:
+            cached = _HEALTH_SNAPSHOT_CACHE.get(cache_key)
+            if cached is not None and cached[0] > now:
+                return cached[1]
+
+        loop = asyncio.get_running_loop()
+        loop_locks = _LOOP_SINGLEFLIGHT_LOCKS.setdefault(loop, {})
+        lock = loop_locks.get(cache_key)
+        if lock is None:
+            lock = asyncio.Lock()
+            loop_locks[cache_key] = lock
+
+        async with lock:
+            now = time.monotonic()
+            with _HEALTH_SNAPSHOT_LOCK:
+                cached = _HEALTH_SNAPSHOT_CACHE.get(cache_key)
+                if cached is not None and cached[0] > now:
+                    return cached[1]
+            result = await _run_runtime_health_probes(
+                settings=settings,
+                sync_executor=sync_executor,
+                redis_client=redis_client,
+                vector_store=vector_store,
+                rustfs_client=rustfs_client,
+                model_gateway=model_gateway,
+                probe_timeout_seconds=probe_timeout_seconds,
+            )
+            with _HEALTH_SNAPSHOT_LOCK:
+                if len(_HEALTH_SNAPSHOT_CACHE) >= 256:
+                    expired = [k for k, (exp, _) in _HEALTH_SNAPSHOT_CACHE.items() if exp <= now]
+                    for k in expired:
+                        _HEALTH_SNAPSHOT_CACHE.pop(k, None)
+                    if len(_HEALTH_SNAPSHOT_CACHE) >= 256:
+                        _HEALTH_SNAPSHOT_CACHE.clear()
+                _HEALTH_SNAPSHOT_CACHE[cache_key] = (time.monotonic() + ttl, result)
+            return result
+
+    loop = asyncio.get_running_loop()
+    inflight_map = _LOOP_INFLIGHT_TASKS.setdefault(loop, {})
+    existing_task = inflight_map.get(cache_key)
+    if existing_task is not None and not existing_task.done():
+        return await asyncio.shield(existing_task)
+
+    task = asyncio.create_task(
+        _run_runtime_health_probes(
+            settings=settings,
+            sync_executor=sync_executor,
+            redis_client=redis_client,
+            vector_store=vector_store,
+            rustfs_client=rustfs_client,
+            model_gateway=model_gateway,
+            probe_timeout_seconds=probe_timeout_seconds,
+        ),
+    )
+    inflight_map[cache_key] = task
+    try:
+        return await asyncio.shield(task)
+    finally:
+        if inflight_map.get(cache_key) is task:
+            inflight_map.pop(cache_key, None)
