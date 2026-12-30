@@ -33,6 +33,7 @@
 | [PR22 企业容量与故障演练](PR22-enterprise-capacity.md) | 20，独立向量模式另依赖 21 | 在同等召回质量和资源预算下验证持续发布、检索、扩缩容及恢复 |
 | [PR23 Qdrant 单引擎收口与 OpenSearch 彻底退役](PR23-qdrant-single-engine-cutover.md) | 21、22 | 收口为 Qdrant `v1.21.0` 稠密+稀疏单引擎与 PG 在线证据表，抽象 `HybridVectorStore`，彻底清理 OpenSearch |
 | [PR24 零硬编码业务标签分类、受控词库闭环与智能体分面发现](PR24-configurable-taxonomy-agent-facets.md) | 11、23 | 清除源码行业硬编码，落地数据库驱动标签/同义词包闭环，向上游智能体暴露标签地图与布尔分面过滤 |
+| [PR25 全仓 10x+ 性能收口与高吞吐底座硬化](PR25-ten-x-whole-repo-performance.md) | 19、22、23、24 | 在不改变业务契约与授权隔离的前提下，经新增索引、集合式聚合、零拷贝解析、批量入库、向量化检索、短会话网关与按需控制台获得 10x 以上实测收益 |
 
 各项初始状态为 UNVERIFIED。单机探针、替身故障回放和容量验收分别记录。用 [PR 证据表](TEMPLATE.md) 绑定提交、版本、命令、原始记录与缺口。PR22 的支持矩阵按实际通过的部署组合发布。
 
