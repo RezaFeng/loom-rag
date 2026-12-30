@@ -1317,6 +1317,59 @@ class QoSGovernor:
                 raise QoSDeferred("pool_capacity")
             await asyncio.sleep(min(0.05, remaining))
 
+    def dynamic_concurrency_limit(self, priority: QoSPriority | str, weight: int = WEIGHT_TEXT_UNIT) -> int:
+        """按当前优先级权重上限与 AIMD 实时窗口计算本进程动态并发槽位数（无硬编码魔法常量）。"""
+        tier = priority if isinstance(priority, QoSPriority) else QoSPriority(str(priority).strip().lower())
+        unit_weight = max(1, int(weight))
+        max_slots = max(1, self._maximum_weight(tier) // unit_weight)
+        aimd_slots = max(1, int(self.aimd.current_window))
+        return max(1, min(max_slots, aimd_slots))
+
+    async def acquire_for_batch_work(
+        self,
+        compartment: CircuitCompartment | str,
+        priority: QoSPriority | str,
+        weight: int,
+        *,
+        max_wait_seconds: float | None = None,
+    ) -> LeaseToken:
+        """面向单文档内批处理扇出的背压式租约申请：池级阻塞立即拒绝，仅对短暂容量排队平滑等待。"""
+        tier = priority if isinstance(priority, QoSPriority) else QoSPriority(str(priority).strip().lower())
+        maximum = self._maximum_weight(tier)
+        if weight > maximum:
+            raise QoSWeightError(f"pool={self.redis_prefix}, priority={tier}, weight={weight}, maximum={maximum}")
+        wait_budget = max(
+            self._short_wait_seconds,
+            float(self.semaphore.lease_ttl_seconds) if max_wait_seconds is None else float(max_wait_seconds),
+        )
+        deadline = time.monotonic() + wait_budget
+        sleep_seconds = 0.02
+        while True:
+            if self.circuit_breaker.get_state(compartment) == CircuitState.OPEN:
+                raise QoSDeferred("pool_circuit_open", math.ceil(self.circuit_breaker.recovery_timeout_seconds))
+            if tier == QoSPriority.P2_BULK and self._redis is not None:
+                token, deferred = await self._acquire_bulk_atomic_redis(weight=weight)
+                if deferred is not None:
+                    raise deferred
+                if token is not None:
+                    if not self.circuit_breaker.allow_request(compartment):
+                        await self.release(token)
+                    else:
+                        return token
+            else:
+                if tier == QoSPriority.P2_BULK:
+                    deferred = await self.bulk_deferral()
+                    if deferred is not None:
+                        raise deferred
+                token = await self.acquire(compartment, tier, weight)
+                if token is not None:
+                    return token
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise QoSDeferred("pool_capacity")
+            await asyncio.sleep(min(sleep_seconds, remaining))
+            sleep_seconds = min(0.1, sleep_seconds * 1.25)
+
     async def _release_and_record_window_redis(self, member: str) -> bool:
         """单次 EVALSHA 原子释放租约并按当前 AIMD 膨胀态更新共享窗口。"""
         inflated = bool(self.aimd.base_rtt and self.aimd.ewma_rtt and self.aimd.ewma_rtt > self.aimd.inflation_factor * self.aimd.base_rtt)
@@ -1440,3 +1493,36 @@ class QoSGovernor:
             "circuits": self.circuit_breaker.snapshot(),
             "runtime_policy": self.runtime_policy_snapshot(),
         }
+
+
+class AdaptiveConcurrencyGate:
+    """基于实时 AIMD/QoS 窗口的动态背压并发闸门（随 RTT 膨胀自动收缩、空闲自动扩张，禁止硬编码常量信号量）。"""
+
+    def __init__(self, limit_fn: Callable[[], int]) -> None:
+        """绑定实时并发上限回调并初始化条件变量。"""
+        self._limit_fn = limit_fn
+        self._inflight = 0
+        self._cond = asyncio.Condition()
+
+    @property
+    def inflight(self) -> int:
+        """返回当前在途并发数。"""
+        return self._inflight
+
+    def current_limit(self) -> int:
+        """实时读取当前动态并发上限（最小为 1）。"""
+        return max(1, int(self._limit_fn()))
+
+    @asynccontextmanager
+    async def slot(self) -> AsyncIterator[None]:
+        """按实时动态窗口等待并占用一个在途槽位，释放时唤醒等待者重新评估窗口。"""
+        async with self._cond:
+            while self._inflight >= self.current_limit():
+                await self._cond.wait()
+            self._inflight += 1
+        try:
+            yield
+        finally:
+            async with self._cond:
+                self._inflight = max(0, self._inflight - 1)
+                self._cond.notify_all()

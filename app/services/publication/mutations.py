@@ -12,6 +12,7 @@ from datetime import datetime, timedelta
 from typing import Any, cast
 
 from sqlalchemy import Boolean, DateTime, Integer, String, Text, case, column, delete, func, insert, or_, select, text, update, values
+from sqlalchemy import cast as sa_cast
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -1088,9 +1089,12 @@ async def settle_ingest_dispatch_claims_batch(
                 target_status=val_table.c.target_status,
                 done_mask=case((val_table.c.is_delivered, KbOutboxEvent.target_mask), else_=KbOutboxEvent.done_mask),
                 retry_count=val_table.c.retry_count,
-                next_retry_at=val_table.c.next_retry_at,
+                next_retry_at=sa_cast(val_table.c.next_retry_at, DateTime(timezone=True)),
                 locked_until=None,
-                last_error=case((val_table.c.last_error.is_not(None), val_table.c.last_error), else_=KbOutboxEvent.last_error),
+                last_error=case(
+                    (sa_cast(val_table.c.last_error, Text).is_not(None), sa_cast(val_table.c.last_error, Text)),
+                    else_=KbOutboxEvent.last_error,
+                ),
                 update_time=now,
                 update_timestamp=now_ts,
             )

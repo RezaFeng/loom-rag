@@ -2778,3 +2778,188 @@ def test_index_and_verify_build_debounces_lease_renewal(
         await engine.dispose()
 
     asyncio.run(_run())
+
+
+def test_qwen_vlm_disables_thinking_and_element_chain_prefers_mineru_over_vlm() -> None:
+    """验证 Qwen-VL 默认关闭思考模式、OCR 元素链优先 MinerU 轻引擎、MinerU ocr_only 走单步抽取。"""
+    from app.integrations.vision_spi import QwenVlmFallbackProvider
+    from tests.fakes.vision_fake import FakeMineruClient
+
+    captured_payloads: list[dict[str, Any]] = []
+
+    def _qwen_transport(payload: dict[str, Any]) -> dict[str, Any]:
+        captured_payloads.append(dict(payload))
+        return {"choices": [{"message": {"content": "vlm diagram ok"}}]}
+
+    mineru_client = FakeMineruClient(
+        lambda _idx, _img: [{"type": "text", "bbox": [0.0, 0.0, 1.0, 1.0], "angle": 0, "content": "two-step"}],
+        content_extract_factory=lambda kind, _img: f"one-step-{kind}",
+    )
+    qwen = QwenVlmFallbackProvider(transport=_qwen_transport)
+    mineru = MinerUProvider(mineru_client=mineru_client)
+    reg = VisionProviderRegistry(providers=[mineru, qwen])
+    img_bytes = _make_png_bytes()
+
+    async def _run() -> None:
+        # 1. ocr_only (preferred_provider="paddleocr") 无 PaddleOCR 时优先走 MinerU 1.2B 单步抽取，绝不先走 35B Qwen-VL
+        ocr_res = await reg.parse_element_with_fallback(
+            img_bytes,
+            tier="ocr_only",
+            preferred_provider="paddleocr",
+            use_cache=False,
+        )
+        assert ocr_res.provider_kind == VisionProviderKind.MINERU
+        assert ocr_res.plain_text() == "one-step-text"
+        assert len(mineru_client.content_extract_calls) == 1
+        assert mineru_client.content_extract_calls[0][0] == "text"
+        assert len(mineru_client.calls) == 0
+        assert len(captured_payloads) == 0
+
+        # 2. vlm_diagram 走 Qwen-VL 且显式携带 chat_template_kwargs.enable_thinking = False
+        vlm_res = await reg.parse_element_with_fallback(
+            img_bytes,
+            tier="vlm_diagram",
+            preferred_provider="qwen_vlm",
+            use_cache=False,
+        )
+        assert vlm_res.provider_kind == VisionProviderKind.QWEN_VLM
+        assert vlm_res.plain_text() == "vlm diagram ok"
+        assert len(captured_payloads) == 1
+        assert captured_payloads[0]["chat_template_kwargs"] == {"enable_thinking": False}
+
+    asyncio.run(_run())
+
+
+def test_vision_dynamic_aimd_backpressure_replaces_hardcoded_semaphore() -> None:
+    """验证元素级批扇出完全由 QoSGovernor + AIMD 动态背压驱动，无硬编码 4 路瓶颈且不自我触发 QoSDeferred。"""
+    from app.integrations.vision_spi import QwenVlmFallbackProvider
+
+    inflight = 0
+    peak_inflight = 0
+
+    async def _slow_transport(_payload: dict[str, Any]) -> dict[str, Any]:
+        nonlocal inflight, peak_inflight
+        inflight += 1
+        peak_inflight = max(peak_inflight, inflight)
+        await asyncio.sleep(0.03)
+        inflight -= 1
+        return {"choices": [{"message": {"content": "ok"}}]}
+
+    cfg = BaseConfig(
+        ENV="test",
+        REDIS_ENABLED=False,
+        QOS_TOTAL_WEIGHT_CAPACITY=24,
+        QOS_RESERVED_P0_WEIGHT=4,
+        QOS_RESERVED_P1_WEIGHT=4,
+        QOS_SHORT_WAIT_SECONDS=0.02,
+    )
+    gov = QoSGovernor.from_settings(cfg)
+    # 初始 AIMD 窗口 16，单元素 VLM 权重 2 -> P1 上限 (24-4)//2 = 10，应高于原硬编码 4 且不越界
+    reg = VisionProviderRegistry(
+        providers=[QwenVlmFallbackProvider(transport=_slow_transport)],
+        qos_governor=gov,
+        default_qos_priority=QoSPriority.P1_FASTTRACK,
+    )
+    img_bytes = _make_png_bytes()
+
+    async def _run() -> None:
+        nonlocal peak_inflight
+        results = await asyncio.gather(
+            *(
+                reg.parse_element_with_fallback(
+                    img_bytes,
+                    page_no=idx + 1,
+                    tier="vlm_diagram",
+                    preferred_provider="qwen_vlm",
+                    use_cache=False,
+                    batch_backpressure=True,
+                )
+                for idx in range(20)
+            ),
+        )
+        assert len(results) == 20
+        assert all(r.plain_text() == "ok" for r in results)
+        # 突破旧硬编码 4 且严格不超过动态上限 10
+        assert 5 <= peak_inflight <= 10
+
+        # 模拟 RTT 膨胀（基准 1ms -> 当前 30ms）触发 AIMD 收缩窗口至 2，动态闸门立即收敛到 <= 2
+        gov.aimd._samples.append(0.001)
+        gov.aimd.base_rtt = 0.001
+        gov.aimd.ewma_rtt = 0.05
+        gov.aimd.current_window = 2
+        peak_inflight = 0
+        results2 = await asyncio.gather(
+            *(
+                reg.parse_element_with_fallback(
+                    img_bytes,
+                    page_no=idx + 1,
+                    tier="vlm_diagram",
+                    preferred_provider="qwen_vlm",
+                    use_cache=False,
+                    batch_backpressure=True,
+                )
+                for idx in range(6)
+            ),
+        )
+        assert len(results2) == 6
+        assert peak_inflight <= 2
+
+    asyncio.run(_run())
+
+
+def test_settle_ingest_dispatch_claims_batch_pg_casts_null_next_retry_at() -> None:
+    """验证 PG 批量结算 SQL 对 next_retry_at 与 last_error 显式 CAST，防止全 NULL VALUES 触发 text 类型不匹配。"""
+    from sqlalchemy.dialects import postgresql
+
+    from app.services.publication.mutations import ClaimedDispatchEvent, settle_ingest_dispatch_claims_batch
+
+    captured_sql: list[str] = []
+
+    class _FakeScalarResult:
+        def all(self) -> list[int]:
+            return [1]
+
+    class _FakeExecResult:
+        def scalars(self) -> _FakeScalarResult:
+            return _FakeScalarResult()
+
+    class _FakePgBind:
+        dialect = postgresql.dialect()
+
+    class _FakePgSession:
+        def get_bind(self) -> _FakePgBind:
+            return _FakePgBind()
+
+        async def execute(self, stmt: Any) -> _FakeExecResult:
+            compiled = str(stmt.compile(dialect=postgresql.dialect()))
+            captured_sql.append(compiled)
+            return _FakeExecResult()
+
+        async def commit(self) -> None:
+            return None
+
+    async def _run() -> None:
+        ev = ClaimedDispatchEvent(
+            event_id=1,
+            dispatch_token="tok-1",
+            tenant_id="t1",
+            kb_id="kb1",
+            doc_uid="doc1",
+            doc_version=1,
+            run_uid="run1",
+            dedup_key="dedup-1",
+            generation=1,
+            priority=QoSPriority.P1_FASTTRACK,
+            retry_count=0,
+        )
+        settled = await settle_ingest_dispatch_claims_batch(
+            _FakePgSession(),  # type: ignore[arg-type]
+            settlements=[(ev, None)],
+        )
+        assert settled == {1}
+        assert len(captured_sql) == 1
+        sql_text = captured_sql[0]
+        assert "CAST(v.next_retry_at AS TIMESTAMP WITH TIME ZONE)" in sql_text
+        assert "CAST(v.last_error AS TEXT)" in sql_text
+
+    asyncio.run(_run())

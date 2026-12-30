@@ -30,7 +30,15 @@ from pydantic import BaseModel, Field, ValidationError
 from app.core.custom_exception import CustomException, QoSDeferred, QoSWeightError
 from app.core.enums import BBoxPrecision, CircuitCompartment, CircuitState, QoSPriority, VisionProviderKind
 from app.integrations.model_gateway import ModelGatewayClient, ModelGatewayError
-from app.integrations.qos import WEIGHT_TEXT_UNIT, WEIGHT_VLM_ELEMENT, WEIGHT_VLM_PAGE, LeaseToken, QoSGovernor
+from app.integrations.qos import (
+    WEIGHT_TEXT_UNIT,
+    WEIGHT_VLM_ELEMENT,
+    WEIGHT_VLM_PAGE,
+    AdaptiveConcurrencyGate,
+    LeaseToken,
+    QoSGovernor,
+    WindowedMinRttAimd,
+)
 from app.integrations.storage import RustFSClient
 from app.utils.html_table import (
     fade_red_seal_for_ocr,
@@ -1125,6 +1133,14 @@ class MinerUProvider:
                 [{"type": "equation", "bbox": [0.0, 0.0, 1.0, 1.0], "angle": 0, "content": text}],
                 page_no=page_no,
             )
+        if element_tier == "ocr_only" and callable(content_extract_fn):
+            extracted = await content_extract_fn(pil_image, type="text")
+            text = str(extracted).strip() if extracted is not None else ""
+            if text:
+                return _convert_mineru_blocks_to_page_result(
+                    [{"type": "text", "bbox": [0.0, 0.0, 1.0, 1.0], "angle": 0, "content": text}],
+                    page_no=page_no,
+                )
 
         raw_blocks = await client.aio_two_step_extract(pil_image)
         page_res = _convert_mineru_blocks_to_page_result(raw_blocks, page_no=page_no)
@@ -1196,8 +1212,9 @@ class QwenVlmFallbackProvider:
         max_tokens: int = DEFAULT_QWEN_MAX_TOKENS,
         ngram_size: int = DEFAULT_NGRAM_SIZE,
         max_ngram_repeats: int = DEFAULT_NGRAM_MAX_REPEATS,
+        enable_thinking: bool = False,
     ) -> None:
-        """初始化 Qwen-VL 单图元素级算子，锁定 ``temperature=0.0`` 与 ``repetition_penalty=1.02``。"""
+        """初始化 Qwen-VL 单图元素级算子，锁定 ``temperature=0.0``、``repetition_penalty=1.02`` 与默认关闭思考模式。"""
         self.base_url = base_url.strip().rstrip("/")
         self.api_key = api_key.strip()
         self.model_name = str(model_name or self.default_model_name).strip()
@@ -1209,6 +1226,7 @@ class QwenVlmFallbackProvider:
         self.max_tokens = max(1, int(max_tokens))
         self.ngram_size = max(1, int(ngram_size))
         self.max_ngram_repeats = max(1, int(max_ngram_repeats))
+        self.enable_thinking = bool(enable_thinking)
         if gateway is not None:
             self.gateway: ModelGatewayClient | None = gateway
             self._owns_gateway = False
@@ -1245,6 +1263,7 @@ class QwenVlmFallbackProvider:
             "temperature": self.temperature,
             "repetition_penalty": self.repetition_penalty,
             "max_tokens": max(1, int(max_tokens if max_tokens is not None else self.max_tokens)),
+            "chat_template_kwargs": {"enable_thinking": self.enable_thinking},
             "messages": [
                 {
                     "role": "user",
@@ -1484,6 +1503,8 @@ class VisionProviderRegistry:
         self.low_confidence_threshold = max(0.0, min(1.0, float(low_confidence_threshold)))
         self.qos_governor = qos_governor
         self.default_qos_priority = default_qos_priority
+        self._local_aimd: dict[CircuitCompartment, WindowedMinRttAimd] = {}
+        self._dynamic_gates: dict[tuple[CircuitCompartment, str, int], AdaptiveConcurrencyGate] = {}
         if providers:
             for provider in providers:
                 self.register(provider)
@@ -1656,14 +1677,14 @@ class VisionProviderRegistry:
         return [self._providers[kind] for kind in order if kind in self._providers]
 
     def _resolve_element_chain(self, preferred_provider: str | None) -> list[VisionProvider]:
-        """按元素级算力分级偏好构造视觉提供方执行链（高难图表/手写体默认优先 Qwen-VL）。"""
+        """按元素级算力分级偏好构造视觉提供方执行链（OCR/公式优先轻量引擎，Qwen-VL 仅做复杂图或末级兜底）。"""
         pref = str(preferred_provider or "").strip().lower()
         if pref == VisionProviderKind.QWEN_VLM.value:
             order = (VisionProviderKind.QWEN_VLM, VisionProviderKind.MINERU, VisionProviderKind.PADDLEOCR)
         elif pref == VisionProviderKind.MINERU.value:
-            order = (VisionProviderKind.MINERU, VisionProviderKind.QWEN_VLM, VisionProviderKind.PADDLEOCR)
+            order = (VisionProviderKind.MINERU, VisionProviderKind.PADDLEOCR, VisionProviderKind.QWEN_VLM)
         else:
-            order = (VisionProviderKind.PADDLEOCR, VisionProviderKind.QWEN_VLM, VisionProviderKind.MINERU)
+            order = (VisionProviderKind.PADDLEOCR, VisionProviderKind.MINERU, VisionProviderKind.QWEN_VLM)
         return [self._providers[kind] for kind in order if kind in self._providers]
 
     @staticmethod
@@ -1679,6 +1700,44 @@ class VisionProviderRegistry:
         if provider.kind == VisionProviderKind.QWEN_VLM:
             return WEIGHT_VLM_PAGE
         return WEIGHT_TEXT_UNIT
+
+    def _get_local_aimd(self, compartment: CircuitCompartment) -> WindowedMinRttAimd:
+        """无外部 QoSGovernor 时返回按分舱隔离的本地 Min-RTT AIMD 动态窗口控制器。"""
+        aimd = self._local_aimd.get(compartment)
+        if aimd is None:
+            aimd = WindowedMinRttAimd(initial_window=8, min_window=1, max_window=16)
+            self._local_aimd[compartment] = aimd
+        return aimd
+
+    def _get_dynamic_gate(
+        self,
+        compartment: CircuitCompartment,
+        governor: QoSGovernor | None,
+        priority: QoSPriority,
+        weight: int,
+    ) -> AdaptiveConcurrencyGate:
+        """返回与 QoSGovernor / AIMD 实时窗口绑定的动态背压闸门（零硬编码静态并发数）。"""
+        key = (compartment, priority.value, max(1, int(weight)))
+        gate = self._dynamic_gates.get(key)
+        if gate is None:
+            if governor is not None:
+                bound_governor = governor
+                bound_priority = priority
+                bound_weight = weight
+
+                def _gov_limit() -> int:
+                    return bound_governor.dynamic_concurrency_limit(bound_priority, bound_weight)
+
+                gate = AdaptiveConcurrencyGate(_gov_limit)
+            else:
+                local_aimd = self._get_local_aimd(compartment)
+
+                def _local_limit() -> int:
+                    return local_aimd.current_window
+
+                gate = AdaptiveConcurrencyGate(_local_limit)
+            self._dynamic_gates[key] = gate
+        return gate
 
     async def _invoke_provider(
         self,
@@ -1696,8 +1755,9 @@ class VisionProviderRegistry:
         needs_deskew: bool = False,
         element_tier: str | None = None,
         weight_override: int | None = None,
+        batch_backpressure: bool = False,
     ) -> VisionPageResult:
-        """在提供方专属分舱熔断与 QoS 租约保护下调用单个视觉解析提供方。"""
+        """在提供方专属分舱熔断、动态 AIMD 背压与 QoS 租约保护下调用单个视觉解析提供方。"""
         governor = self.qos_governor
         compartment = provider_compartment(provider.kind)
         lease_token: LeaseToken | None = None
@@ -1706,46 +1766,58 @@ class VisionProviderRegistry:
             governor = governor.for_compartment(compartment)
             if governor.circuit_breaker.get_state(compartment) == CircuitState.OPEN:
                 raise VisionProviderUnavailableError(f"视觉提供方 {provider.kind.value} 熔断")
-            lease_token = await governor.acquire_for_request(compartment, priority, effective_weight)
 
-        parse_kwargs: dict[str, Any] = {"page_no": page_no, "mime_type": mime_type}
-        try:
-            sig = inspect.signature(provider.parse_page)
-            has_var_kw = any(param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values())
-            if "prefer_layout" in sig.parameters or has_var_kw:
-                parse_kwargs["prefer_layout"] = prefer_layout
-            if prompt is not None and ("prompt" in sig.parameters or has_var_kw):
-                parse_kwargs["prompt"] = prompt
-            if max_tokens is not None and ("max_tokens" in sig.parameters or has_var_kw):
-                parse_kwargs["max_tokens"] = max_tokens
-            if fade_red_seal and ("fade_red_seal" in sig.parameters or has_var_kw):
-                parse_kwargs["fade_red_seal"] = True
-            if has_red_seal and ("has_red_seal" in sig.parameters or has_var_kw):
-                parse_kwargs["has_red_seal"] = True
-            if needs_deskew and ("needs_deskew" in sig.parameters or has_var_kw):
-                parse_kwargs["needs_deskew"] = True
-            if element_tier is not None and ("element_tier" in sig.parameters or has_var_kw):
-                parse_kwargs["element_tier"] = element_tier
-            if governor is not None and ("bypass_qos" in sig.parameters or has_var_kw):
-                parse_kwargs["bypass_qos"] = True
-        except (TypeError, ValueError):
-            pass
+        gate = self._get_dynamic_gate(compartment, governor, priority, effective_weight) if batch_backpressure else None
+        async with gate.slot() if gate is not None else nullcontext():
+            if governor is not None:
+                if batch_backpressure:
+                    lease_token = await governor.acquire_for_batch_work(compartment, priority, effective_weight)
+                else:
+                    lease_token = await governor.acquire_for_request(compartment, priority, effective_weight)
 
-        started = time.perf_counter()
-        async with governor.active_request(lease_token) if governor is not None and lease_token is not None else nullcontext():
+            parse_kwargs: dict[str, Any] = {"page_no": page_no, "mime_type": mime_type}
             try:
-                result = await provider.parse_page(image_bytes, **parse_kwargs)
-                if governor is not None:
-                    await governor.record_success_async(compartment, rtt_seconds=max(0.0, time.perf_counter() - started))
-                return result
-            except Exception as exc:
-                if governor is not None:
+                sig = inspect.signature(provider.parse_page)
+                has_var_kw = any(param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values())
+                if "prefer_layout" in sig.parameters or has_var_kw:
+                    parse_kwargs["prefer_layout"] = prefer_layout
+                if prompt is not None and ("prompt" in sig.parameters or has_var_kw):
+                    parse_kwargs["prompt"] = prompt
+                if max_tokens is not None and ("max_tokens" in sig.parameters or has_var_kw):
+                    parse_kwargs["max_tokens"] = max_tokens
+                if fade_red_seal and ("fade_red_seal" in sig.parameters or has_var_kw):
+                    parse_kwargs["fade_red_seal"] = True
+                if has_red_seal and ("has_red_seal" in sig.parameters or has_var_kw):
+                    parse_kwargs["has_red_seal"] = True
+                if needs_deskew and ("needs_deskew" in sig.parameters or has_var_kw):
+                    parse_kwargs["needs_deskew"] = True
+                if element_tier is not None and ("element_tier" in sig.parameters or has_var_kw):
+                    parse_kwargs["element_tier"] = element_tier
+                if governor is not None and ("bypass_qos" in sig.parameters or has_var_kw):
+                    parse_kwargs["bypass_qos"] = True
+            except (TypeError, ValueError):
+                pass
+
+            started = time.perf_counter()
+            async with governor.active_request(lease_token) if governor is not None and lease_token is not None else nullcontext():
+                try:
+                    result = await provider.parse_page(image_bytes, **parse_kwargs)
+                    elapsed = max(0.0, time.perf_counter() - started)
+                    if governor is not None:
+                        await governor.record_success_async(compartment, rtt_seconds=elapsed)
+                    elif batch_backpressure:
+                        self._get_local_aimd(compartment).record_success(elapsed)
+                    return result
+                except Exception as exc:
                     raw_status = getattr(exc, "status_code", None)
                     status_code = int(raw_status) if isinstance(raw_status, int) else None
-                    await governor.record_failure_async(compartment, status_code=status_code)
-                    if status_code in (429, 503):
-                        raise await governor.bulk_deferral() or QoSDeferred("upstream_throttle") from exc
-                raise
+                    if governor is not None:
+                        await governor.record_failure_async(compartment, status_code=status_code)
+                        if status_code in (429, 503):
+                            raise await governor.bulk_deferral() or QoSDeferred("upstream_throttle") from exc
+                    elif batch_backpressure and status_code in (429, 503):
+                        self._get_local_aimd(compartment).record_throttle(status_code=status_code)
+                    raise
 
     async def parse_pdf_batch_with_fallback(
         self,
@@ -2024,6 +2096,7 @@ class VisionProviderRegistry:
         use_cache: bool = True,
         model_ver: str = "",
         priority: QoSPriority | str | None = None,
+        batch_backpressure: bool = False,
     ) -> VisionPageResult:
         """按元素级算力路由与跨页 SHA-256 缓存解析裁切后的内嵌图表/手写体/公式。"""
         if not self.is_available():
@@ -2072,6 +2145,7 @@ class VisionProviderRegistry:
                     max_tokens=max_tokens,
                     element_tier=tier,
                     weight_override=element_weight,
+                    batch_backpressure=batch_backpressure,
                 )
             except (QoSDeferred, QoSWeightError):
                 raise

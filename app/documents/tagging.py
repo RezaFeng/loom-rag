@@ -852,6 +852,7 @@ async def tag_document_with_llm_skeleton(
             payload={
                 "model": model_name,
                 "temperature": 0.0,
+                "chat_template_kwargs": {"enable_thinking": False},
                 "messages": [
                     {
                         "role": "system",

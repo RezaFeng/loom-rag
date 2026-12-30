@@ -2467,7 +2467,6 @@ def build_ingest_handlers(
                 unique_tasks.append((cand.asset_id, cand, decision))
 
             if unique_tasks and has_elem_vision and elem_registry is not None:
-                elem_sem = asyncio.Semaphore(4)
 
                 async def _resolve_one_element(
                     asset_id: str,
@@ -2475,50 +2474,50 @@ def build_ingest_handlers(
                     decision: Any,
                 ) -> None:
                     nonlocal element_resolved_total, element_cache_hits, element_provider_calls, element_degraded_placeholders
-                    async with elem_sem:
-                        await check_run_cancelled(effective_is_cancelled, stage="vision.resolve.element")
-                        img_bytes = cand.image_bytes
-                        img_mime = cand.mime_type
-                        if decision.tier in (FigureTier.VLM_DIAGRAM, FigureTier.PHOTO_CAPTION):
-                            img_bytes, img_mime = await asyncio.to_thread(prepare_vlm_image_bytes, img_bytes)
-                        prompt = build_figure_prompt(
-                            decision.tier,
-                            caption=cand.caption,
-                            heading_path=cand.heading_path,
-                            surrounding_text=cand.surrounding_text,
+                    await check_run_cancelled(effective_is_cancelled, stage="vision.resolve.element")
+                    img_bytes = cand.image_bytes
+                    img_mime = cand.mime_type
+                    if decision.tier in (FigureTier.VLM_DIAGRAM, FigureTier.PHOTO_CAPTION):
+                        img_bytes, img_mime = await asyncio.to_thread(prepare_vlm_image_bytes, img_bytes)
+                    prompt = build_figure_prompt(
+                        decision.tier,
+                        caption=cand.caption,
+                        heading_path=cand.heading_path,
+                        surrounding_text=cand.surrounding_text,
+                    )
+                    try:
+                        res = await elem_registry.parse_element_with_fallback(
+                            img_bytes,
+                            page_no=cand.page_no,
+                            mime_type=img_mime,
+                            tenant_id=tenant_id,
+                            kb_id=kb_id,
+                            tier=decision.tier.value,
+                            preferred_provider=decision.preferred_provider,
+                            prompt=prompt,
+                            max_tokens=decision.max_tokens,
+                            model_ver=model_ver,
+                            batch_backpressure=True,
                         )
-                        try:
-                            res = await elem_registry.parse_element_with_fallback(
-                                img_bytes,
-                                page_no=cand.page_no,
-                                mime_type=img_mime,
-                                tenant_id=tenant_id,
-                                kb_id=kb_id,
-                                tier=decision.tier.value,
-                                preferred_provider=decision.preferred_provider,
-                                prompt=prompt,
-                                max_tokens=decision.max_tokens,
-                                model_ver=model_ver,
-                            )
-                            element_provider_calls += 1
-                            if res.cached:
-                                element_cache_hits += 1
-                            rendered = res.to_markdown().strip()
-                            if rendered:
-                                cap_prefix = f"【图注】{cand.caption}\n" if cand.caption and cand.caption not in rendered else ""
-                                resolved_text_by_asset[asset_id] = f"{cap_prefix}{rendered}"
-                                element_resolved_total += 1
-                            else:
-                                placeholder_label = cand.caption or f"内嵌图示 {asset_id}"
-                                resolved_text_by_asset[asset_id] = f"[附图占位: {placeholder_label}（视觉返回为空）]"
-                                element_degraded_placeholders += 1
-                        except (QoSDeferred, QoSWeightError):
-                            raise
-                        except Exception:  # noqa: BLE001
-                            failed_assets.add(asset_id)
+                        element_provider_calls += 1
+                        if res.cached:
+                            element_cache_hits += 1
+                        rendered = res.to_markdown().strip()
+                        if rendered:
+                            cap_prefix = f"【图注】{cand.caption}\n" if cand.caption and cand.caption not in rendered else ""
+                            resolved_text_by_asset[asset_id] = f"{cap_prefix}{rendered}"
+                            element_resolved_total += 1
+                        else:
                             placeholder_label = cand.caption or f"内嵌图示 {asset_id}"
-                            resolved_text_by_asset[asset_id] = f"[附图占位: {placeholder_label}（视觉解析降级）]"
+                            resolved_text_by_asset[asset_id] = f"[附图占位: {placeholder_label}（视觉返回为空）]"
                             element_degraded_placeholders += 1
+                    except (QoSDeferred, QoSWeightError):
+                        raise
+                    except Exception:  # noqa: BLE001
+                        failed_assets.add(asset_id)
+                        placeholder_label = cand.caption or f"内嵌图示 {asset_id}"
+                        resolved_text_by_asset[asset_id] = f"[附图占位: {placeholder_label}（视觉解析降级）]"
+                        element_degraded_placeholders += 1
 
                 await asyncio.gather(*(_resolve_one_element(aid, c, d) for aid, c, d in unique_tasks))
             elif unique_tasks:
