@@ -36,6 +36,14 @@ from python_calamine import CalamineWorkbook, SheetVisibleEnum
 
 from app.core.custom_exception import CustomException
 from app.core.enums import BBoxPrecision, ContentLayer
+from app.documents.ooxml_enrich import extract_ooxml_chart_tables, extract_ooxml_omath_latex
+from app.documents.pdf_layout import (
+    extract_pdf_page_embedded_images,
+    extract_pdf_three_line_tables,
+    extract_pdfium_char_style_buckets,
+    order_pdf_entries_xycut,
+    resolve_line_font_style,
+)
 from app.pipelines.contracts import DocumentPage, DOMNode, MediaAsset, SourceRef, UnifiedDOM
 from app.utils.html_table import TableCellSpec, TableGrid, parse_bs4_table_to_grid
 
@@ -1165,7 +1173,15 @@ def _extract_text_and_bboxes_from_textpage(textpage: Any, page_w: float, page_h:
         else:
             bbox = [0, 0, 1000, 1000]
         raw_items.append({"text": rect_text, "bbox": bbox})
-    return full_text, _coalesce_pdfium_line_items(raw_items)
+    merged_items = _coalesce_pdfium_line_items(raw_items)
+    if merged_items and has_size:
+        char_buckets = extract_pdfium_char_style_buckets(textpage, page_w, page_h)
+        if char_buckets:
+            for item in merged_items:
+                font_size_pt, is_bold = resolve_line_font_style(item["bbox"], char_buckets)
+                item["font_size_pt"] = font_size_pt
+                item["is_bold"] = is_bold
+    return full_text, merged_items
 
 
 def _coalesce_pdfium_line_items(raw_items: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1186,8 +1202,8 @@ def _coalesce_pdfium_line_items(raw_items: list[dict[str, Any]]) -> list[dict[st
         prev_cy = (pb[1] + pb[3]) / 2.0
         cur_cy = (bbox[1] + bbox[3]) / 2.0
         same_line = abs(cur_cy - prev_cy) <= max(prev_h, cur_h) * 0.65
-        if same_line and bbox[0] >= pb[0] - 15:
-            gap = bbox[0] - pb[2]
+        gap = bbox[0] - pb[2]
+        if same_line and bbox[0] >= pb[0] - 15 and gap < 35:
             sep = " " if gap > 14 else ""
             prev["text"] = f"{prev['text']}{sep}{txt}"
             prev["bbox"] = [min(pb[0], bbox[0]), min(pb[1], bbox[1]), max(pb[2], bbox[2]), max(pb[3], bbox[3])]
@@ -1477,31 +1493,40 @@ def decode_pdf(raw_bytes: bytes) -> UnifiedDOM:
                     else:
                         pdfium_text = _strip_invisible_lines_from_visible(pike_body, pike_inv)
 
-                    table_records: list[tuple[TableGrid, list[int]]] = []
-                    if line_or_rect_op_count >= 4 and textpage is not None:
+                    plumber_page: Any | None = None
+
+                    def _ensure_plumber_page(target_idx: int = page_idx, target_page_no: int = page_no) -> Any | None:
+                        nonlocal plumber_pdf, plumber_open_attempted, plumber_page, page_width, page_height
+                        if plumber_page is not None:
+                            return plumber_page
                         if not plumber_open_attempted:
                             plumber_open_attempted = True
                             try:
                                 plumber_pdf = pdfplumber.open(io.BytesIO(raw_bytes))
                             except Exception:  # noqa: BLE001
                                 plumber_pdf = None
-                        plumber_page = None
                         if plumber_pdf is not None:
                             try:
-                                if page_idx < len(plumber_pdf.pages):
-                                    plumber_page = plumber_pdf.pages[page_idx]
+                                if target_idx < len(plumber_pdf.pages):
+                                    plumber_page = plumber_pdf.pages[target_idx]
                             except Exception as exc:  # noqa: BLE001
-                                logger.debug("pdfplumber 读取第 {} 页失败，跳过矢量表提取: {}", page_no, exc)
+                                logger.debug("pdfplumber 读取第 {} 页失败，跳过矢量增强: {}", target_page_no, exc)
                                 plumber_page = None
                             if plumber_page is not None and (page_width <= 0 or page_height <= 0):
                                 page_width = float(getattr(plumber_page, "width", 0.0) or 0.0)
                                 page_height = float(getattr(plumber_page, "height", 0.0) or 0.0)
-                        if plumber_page is not None and page_width > 0 and page_height > 0:
+                        return plumber_page
+
+                    table_records: list[tuple[TableGrid, list[int]]] = []
+                    if line_or_rect_op_count >= 2 and textpage is not None:
+                        active_plumber_page = _ensure_plumber_page()
+                        if active_plumber_page is not None and page_width > 0 and page_height > 0:
                             try:
-                                raw_tables = plumber_page.find_tables()
+                                raw_tables = active_plumber_page.find_tables()
                             except Exception as exc:  # noqa: BLE001
                                 logger.debug("pdfplumber.find_tables 解析第 {} 页失败: {}", page_no, exc)
                                 raw_tables = []
+                            existing_table_bboxes_pts: list[tuple[float, float, float, float]] = []
                             for table_obj in raw_tables:
                                 built = _build_pdf_table_grid_from_plumber(
                                     table_obj,
@@ -1512,6 +1537,20 @@ def decode_pdf(raw_bytes: bytes) -> UnifiedDOM:
                                 )
                                 if built is not None:
                                     table_records.append(built)
+                                    raw_tb = getattr(table_obj, "bbox", None)
+                                    if isinstance(raw_tb, (tuple, list)) and len(raw_tb) == 4:
+                                        existing_table_bboxes_pts.append(
+                                            (float(raw_tb[0]), float(raw_tb[1]), float(raw_tb[2]), float(raw_tb[3])),
+                                        )
+                            three_line_tables = extract_pdf_three_line_tables(
+                                active_plumber_page,
+                                existing_table_bboxes_pts=existing_table_bboxes_pts,
+                                textpage=textpage,
+                                page_width=page_width,
+                                page_height=page_height,
+                                page_no=page_no,
+                            )
+                            table_records.extend(three_line_tables)
 
                     inv_tokens = {line.strip() for line in pike_inv.splitlines() if line.strip()}
                     filtered_pdfium = _strip_invisible_lines_from_visible(pdfium_text, pike_inv)
@@ -1521,7 +1560,7 @@ def decode_pdf(raw_bytes: bytes) -> UnifiedDOM:
                             if cleaned_line:
                                 pdfium_items.append({"text": cleaned_line, "bbox": [0, 0, 1000, 1000]})
 
-                    body_entries: list[tuple[int, int, int, DOMNode]] = []
+                    body_entries: list[tuple[list[int], int, DOMNode]] = []
                     for grid, bbox_norm in table_records:
                         expanded = grid.to_expanded_rows()
                         table_text = "\n".join(" | ".join(row) for row in expanded)
@@ -1539,7 +1578,7 @@ def decode_pdf(raw_bytes: bytes) -> UnifiedDOM:
                             precision=BBoxPrecision.EXACT_ELEMENT,
                             table_grid=grid,
                         )
-                        body_entries.append((int(bbox_norm[1]), int(bbox_norm[0]), 1, table_node))
+                        body_entries.append((list(bbox_norm), 1, table_node))
 
                     for item in pdfium_items:
                         cleaned = str(item["text"]).strip()
@@ -1555,6 +1594,9 @@ def decode_pdf(raw_bytes: bytes) -> UnifiedDOM:
                         if any(_bbox_center_inside(item_bbox, rec[1]) for rec in table_records):
                             continue
                         has_box = raw_item_bbox is not None
+                        raw_font_size = item.get("font_size_pt")
+                        font_size_pt = float(raw_font_size) if isinstance(raw_font_size, (int, float)) and raw_font_size > 0 else None
+                        is_bold = bool(item.get("is_bold", False))
                         para_node = DOMNode(
                             node_id=builder.next_node_id(),
                             parent_id=None,
@@ -1567,16 +1609,48 @@ def decode_pdf(raw_bytes: bytes) -> UnifiedDOM:
                             bbox=item_bbox,
                             body_bbox=item_bbox if has_box else None,
                             precision=BBoxPrecision.EXACT_ELEMENT if has_box else BBoxPrecision.PAGE_ANCHOR,
+                            font_size_pt=font_size_pt,
+                            is_bold=is_bold,
                         )
-                        body_entries.append((int(item_bbox[1]), int(item_bbox[0]), 0, para_node))
+                        body_entries.append((item_bbox, 0, para_node))
 
-                    body_entries.sort(key=lambda entry: (entry[0], entry[1], entry[2]))
-                    for _y, _x, _order, node in body_entries:
+                    prelim_text = "\n".join(node.text for _bbox, _order, node in body_entries if node.text.strip())
+                    visible_chars = _count_visible_chars(prelim_text)
+                    is_scan = visible_chars == 0 or (has_image_op and visible_chars < _MIN_PDF_IMAGE_PAGE_CHARS)
+
+                    if not is_scan and has_image_op:
+                        active_plumber_page = _ensure_plumber_page()
+                        plumber_images = list(getattr(active_plumber_page, "images", None) or ()) if active_plumber_page is not None else None
+                        embedded_images = extract_pdf_page_embedded_images(
+                            pdf.pages[page_idx],
+                            plumber_images=plumber_images,
+                            page_width=page_width,
+                            page_height=page_height,
+                        )
+                        for png_bytes, img_bbox, img_precision, img_meta in embedded_images:
+                            asset = builder.register_image(
+                                png_bytes,
+                                format_hint="png",
+                                layer=ContentLayer.BODY,
+                                page_no=page_no,
+                            )
+                            if asset is None:
+                                continue
+                            fig_node = builder.make_figure_node(
+                                asset=asset,
+                                page_no=page_no,
+                                layer=ContentLayer.BODY,
+                                bbox=img_bbox,
+                                precision=img_precision,
+                                meta=img_meta,
+                            )
+                            body_entries.append((list(fig_node.bbox), 2, fig_node))
+
+                    ordered_nodes = order_pdf_entries_xycut(body_entries)
+                    for node in ordered_nodes:
                         builder.add_node(node)
 
-                    body_text = "\n".join(node.text for _y, _x, _order, node in body_entries if node.text.strip())
-                    visible_chars = _count_visible_chars(body_text)
-                    is_scan = visible_chars == 0 or (has_image_op and visible_chars < _MIN_PDF_IMAGE_PAGE_CHARS)
+                    body_text = "\n".join(node.text for node in ordered_nodes if node.text.strip())
 
                     builder.add_page(
                         DocumentPage(
@@ -1721,8 +1795,50 @@ def _office_inline_text(content: Any) -> str:
     return "".join(parts)
 
 
+def _office_list_lines(list_elem: dict[str, Any], *, depth: int = 0) -> list[str]:
+    """递归展开 office-oxide list 元素（含嵌套子 list 与 nested 字段）为带编号/项目符号前缀的行文本。"""
+    items = list_elem.get("items")
+    if not isinstance(items, list) or not items:
+        return []
+    ordered = bool(list_elem.get("ordered"))
+    raw_start = list_elem.get("start")
+    start_num = int(raw_start) if isinstance(raw_start, (int, float)) and int(raw_start) >= 1 else 1
+    raw_level = list_elem.get("level")
+    base_level = int(raw_level) if isinstance(raw_level, (int, float)) and int(raw_level) >= 0 else 0
+    effective_depth = max(depth, base_level)
+    indent = "  " * effective_depth
+    lines: list[str] = []
+
+    for idx, item in enumerate(items, start=start_num):
+        if not isinstance(item, dict):
+            continue
+        prefix = f"{indent}{idx}. " if ordered else f"{indent}- "
+        content = item.get("content")
+        non_list_blocks: list[Any] = []
+        nested_lists: list[dict[str, Any]] = []
+        if isinstance(content, list):
+            for sub in content:
+                if isinstance(sub, dict) and str(sub.get("type") or "") == "list":
+                    nested_lists.append(sub)
+                else:
+                    non_list_blocks.append(sub)
+        item_text = _office_block_text(non_list_blocks).strip() if non_list_blocks else ""
+        if not item_text and non_list_blocks:
+            item_text = _office_inline_text(non_list_blocks).strip()
+        if not item_text and isinstance(item.get("text"), str):
+            item_text = str(item["text"]).strip()
+        if item_text:
+            lines.append(f"{prefix}{item_text}")
+        for nested_elem in nested_lists:
+            lines.extend(_office_list_lines(nested_elem, depth=effective_depth + 1))
+        nested_obj = item.get("nested")
+        if isinstance(nested_obj, dict):
+            lines.extend(_office_list_lines(nested_obj, depth=effective_depth + 1))
+    return lines
+
+
 def _office_block_text(elements: Any) -> str:
-    """提取 office-oxide 块级元素列表的文本（段落间以换行连接，表格/文本盒递归展开）。"""
+    """提取 office-oxide 块级元素列表的文本（段落间以换行连接，列表/表格/文本盒递归展开）。"""
     if not isinstance(elements, list):
         return ""
     pieces: list[str] = []
@@ -1730,7 +1846,11 @@ def _office_block_text(elements: Any) -> str:
         if not isinstance(elem, dict):
             continue
         elem_type = str(elem.get("type") or "")
-        if elem_type in ("paragraph", "heading", "text_box", "shape", "quote", "list_item", "list"):
+        if elem_type == "list":
+            list_lines = _office_list_lines(elem)
+            if list_lines:
+                pieces.extend(list_lines)
+        elif elem_type in ("paragraph", "heading", "text_box", "shape", "quote", "list_item"):
             text = _office_inline_text(elem.get("content")) if elem.get("content") is not None else str(elem.get("text") or "")
             if text.strip():
                 pieces.append(text.strip())
@@ -1818,6 +1938,7 @@ def _office_table_grid(
     row_limit = max(1, int(max_rows)) if max_rows is not None else None
     specs: list[TableCellSpec] = []
     occupied: set[tuple[int, int]] = set()
+    row_is_header_map: dict[int, bool] = {}
     max_cols = 0
     row_idx = 0
     for raw_row in raw_rows:
@@ -1826,10 +1947,11 @@ def _office_table_grid(
         if row_limit is not None and row_idx >= row_limit:
             break
         raw_cells = raw_row.get("cells")
+        row_is_header = bool(raw_row.get("is_header"))
+        row_is_header_map[row_idx] = row_is_header
         if not isinstance(raw_cells, list) or not raw_cells:
             row_idx += 1
             continue
-        row_is_header = bool(raw_row.get("is_header"))
         col_idx = 0
         for raw_cell in raw_cells:
             if not isinstance(raw_cell, dict):
@@ -1866,6 +1988,21 @@ def _office_table_grid(
     num_rows = max(row_idx, max(cell.row + cell.row_span for cell in specs))
     if row_limit is not None:
         num_rows = min(num_rows, row_limit)
+    for r in range(num_rows):
+        row_hdr = row_is_header_map.get(r, False)
+        for c in range(max_cols):
+            if (r, c) not in occupied:
+                specs.append(
+                    TableCellSpec(
+                        row=r,
+                        col=c,
+                        row_span=1,
+                        col_span=1,
+                        text="",
+                        is_header=row_hdr,
+                    ),
+                )
+                occupied.add((r, c))
     grid = TableGrid(
         num_rows=num_rows,
         num_cols=max_cols,
@@ -1957,6 +2094,53 @@ def _emit_office_content_images(
                     meta=fig_meta,
                 ),
             )
+        elif item_type == "list":
+            for sub_item in item.get("items") or []:
+                if not isinstance(sub_item, dict):
+                    continue
+                if isinstance(sub_item.get("content"), list):
+                    nodes.extend(
+                        _emit_office_content_images(
+                            sub_item.get("content"),
+                            builder=builder,
+                            page_no=page_no,
+                            layer=layer,
+                            bbox=bbox,
+                            precision=precision,
+                        ),
+                    )
+                nested_obj = sub_item.get("nested")
+                if isinstance(nested_obj, dict):
+                    nested_list = dict(nested_obj)
+                    nested_list.setdefault("type", "list")
+                    nodes.extend(
+                        _emit_office_content_images(
+                            [nested_list],
+                            builder=builder,
+                            page_no=page_no,
+                            layer=layer,
+                            bbox=bbox,
+                            precision=precision,
+                        ),
+                    )
+        elif item_type == "table":
+            for raw_row in item.get("rows") or []:
+                if not isinstance(raw_row, dict):
+                    continue
+                for raw_cell in raw_row.get("cells") or []:
+                    if not isinstance(raw_cell, dict):
+                        continue
+                    if isinstance(raw_cell.get("content"), list):
+                        nodes.extend(
+                            _emit_office_content_images(
+                                raw_cell.get("content"),
+                                builder=builder,
+                                page_no=page_no,
+                                layer=layer,
+                                bbox=bbox,
+                                precision=precision,
+                            ),
+                        )
         elif item_type in ("text_box", "shape", "paragraph", "heading") and isinstance(item.get("content"), list):
             nodes.extend(
                 _emit_office_content_images(item.get("content"), builder=builder, page_no=page_no, layer=layer, bbox=bbox, precision=precision),
@@ -2003,6 +2187,101 @@ def _make_text_node(
     )
 
 
+def _emit_office_list_nodes(
+    list_elem: dict[str, Any],
+    *,
+    builder: _RawDOMBuilder,
+    page_no: int,
+    layer: ContentLayer,
+    bbox: list[int] | None,
+    precision: BBoxPrecision,
+    depth: int = 0,
+) -> None:
+    """递归将 office-oxide list 元素发射为带序号/项目符号前缀的段落 DOMNode 并抽取列表项内嵌图。"""
+    items = list_elem.get("items")
+    if not isinstance(items, list) or not items:
+        return
+    ordered = bool(list_elem.get("ordered"))
+    raw_start = list_elem.get("start")
+    start_num = int(raw_start) if isinstance(raw_start, (int, float)) and int(raw_start) >= 1 else 1
+    raw_level = list_elem.get("level")
+    base_level = int(raw_level) if isinstance(raw_level, (int, float)) and int(raw_level) >= 0 else 0
+    effective_depth = max(depth, base_level)
+    indent = "  " * effective_depth
+
+    for idx, item in enumerate(items, start=start_num):
+        if not isinstance(item, dict):
+            continue
+        content = item.get("content")
+        non_list_blocks: list[Any] = []
+        nested_lists: list[dict[str, Any]] = []
+        if isinstance(content, list):
+            for sub in content:
+                if isinstance(sub, dict) and str(sub.get("type") or "") == "list":
+                    nested_lists.append(sub)
+                else:
+                    non_list_blocks.append(sub)
+            for fig_node in _emit_office_content_images(
+                non_list_blocks,
+                builder=builder,
+                page_no=page_no,
+                layer=layer,
+                bbox=bbox,
+                precision=precision,
+            ):
+                builder.add_node(fig_node)
+
+        item_text = _office_block_text(non_list_blocks).strip() if non_list_blocks else ""
+        if not item_text and non_list_blocks:
+            item_text = _office_inline_text(non_list_blocks).strip()
+        if not item_text and isinstance(item.get("text"), str):
+            item_text = str(item["text"]).strip()
+        if item_text:
+            prefix = f"{indent}{idx}. " if ordered else f"{indent}- "
+            font_size_pt, is_bold = _office_content_formatting(non_list_blocks)
+            font_names = _office_content_font_names(non_list_blocks)
+            extra_meta: dict[str, Any] = {"list_ordered": ordered, "list_level": effective_depth}
+            if font_names:
+                extra_meta["font_names"] = font_names
+            builder.add_node(
+                _make_text_node(
+                    builder=builder,
+                    page_no=page_no,
+                    layer=layer,
+                    kind="paragraph",
+                    text=f"{prefix}{item_text}",
+                    bbox=bbox,
+                    precision=precision,
+                    style_name=str(item.get("style") or list_elem.get("style") or "").strip(),
+                    font_size_pt=font_size_pt,
+                    is_bold=is_bold,
+                    extra_meta=extra_meta,
+                ),
+            )
+
+        for nested_elem in nested_lists:
+            _emit_office_list_nodes(
+                nested_elem,
+                builder=builder,
+                page_no=page_no,
+                layer=layer,
+                bbox=bbox,
+                precision=precision,
+                depth=effective_depth + 1,
+            )
+        nested_obj = item.get("nested")
+        if isinstance(nested_obj, dict):
+            _emit_office_list_nodes(
+                nested_obj,
+                builder=builder,
+                page_no=page_no,
+                layer=layer,
+                bbox=bbox,
+                precision=precision,
+                depth=effective_depth + 1,
+            )
+
+
 def _emit_office_elements(
     elements: Any,
     *,
@@ -2013,14 +2292,25 @@ def _emit_office_elements(
     page_height_emu: float,
     max_rows_per_sheet: int | None = None,
     sheet_label: str = "",
+    page_state: list[int] | None = None,
 ) -> None:
     """将 office-oxide 章节顶层元素映射为扁平 2D DOMNode（仅顶层正文流 heading 进入标题节点）。"""
     if not isinstance(elements, list):
         return
+    active_page = page_state if page_state is not None else [page_no]
+    page_start_node_idx = len(builder.nodes)
+
     for elem in elements:
         if not isinstance(elem, dict):
             continue
         elem_type = str(elem.get("type") or "")
+        current_page_no = active_page[0]
+
+        if elem_type == "page_break":
+            if len(builder.nodes) > page_start_node_idx:
+                active_page[0] += 1
+                page_start_node_idx = len(builder.nodes)
+            continue
 
         if elem_type == "heading":
             heading_text = _office_block_text([elem]).strip()
@@ -2035,7 +2325,7 @@ def _emit_office_elements(
             builder.add_node(
                 _make_text_node(
                     builder=builder,
-                    page_no=page_no,
+                    page_no=current_page_no,
                     layer=layer,
                     kind="heading",
                     text="",
@@ -2051,41 +2341,76 @@ def _emit_office_elements(
             )
             continue
 
-        if elem_type == "table":
-            grid, original_rows = _office_table_grid(elem, page_no=page_no, max_rows=max_rows_per_sheet)
-            if grid is None:
-                continue
-            if max_rows_per_sheet is not None and original_rows > max_rows_per_sheet:
-                effective_label = grid.title or sheet_label or f"Sheet{page_no}"
-                builder.warnings.append(
-                    {
-                        "code": "SHEET_ROW_BUDGET_TRUNCATED",
-                        "page_no": page_no,
-                        "sheet": effective_label,
-                        "original_rows": original_rows,
-                        "kept_rows": max_rows_per_sheet,
-                        "message": f"工作表 {effective_label} 共 {original_rows} 行，超出预算 {max_rows_per_sheet} 行并已截断",
-                    },
-                )
-            table_text = "\n".join(" | ".join(row) for row in grid.to_expanded_rows())
+        if elem_type == "list":
             bbox = _office_element_bbox(elem, page_width_emu=page_width_emu, page_height_emu=page_height_emu)
-            table_node = _make_text_node(
+            precision = BBoxPrecision.EXACT_ELEMENT if bbox else BBoxPrecision.PAGE_ANCHOR
+            _emit_office_list_nodes(
+                elem,
                 builder=builder,
-                page_no=page_no,
+                page_no=current_page_no,
                 layer=layer,
-                kind="table",
-                text=table_text,
-                title=grid.title,
                 bbox=bbox,
-                precision=BBoxPrecision.EXACT_ELEMENT,
-                style_name=str(elem.get("style") or "").strip(),
+                precision=precision,
             )
-            table_node.table_grid = grid
-            builder.add_node(table_node)
+            continue
+
+        if elem_type == "table":
+            grid, original_rows = _office_table_grid(elem, page_no=current_page_no, max_rows=max_rows_per_sheet)
+            bbox = _office_element_bbox(elem, page_width_emu=page_width_emu, page_height_emu=page_height_emu)
+            table_precision = BBoxPrecision.EXACT_ELEMENT if bbox else BBoxPrecision.PAGE_ANCHOR
+            if grid is not None:
+                if max_rows_per_sheet is not None and original_rows > max_rows_per_sheet:
+                    effective_label = grid.title or sheet_label or f"Sheet{current_page_no}"
+                    builder.warnings.append(
+                        {
+                            "code": "SHEET_ROW_BUDGET_TRUNCATED",
+                            "page_no": current_page_no,
+                            "sheet": effective_label,
+                            "original_rows": original_rows,
+                            "kept_rows": max_rows_per_sheet,
+                            "message": f"工作表 {effective_label} 共 {original_rows} 行，超出预算 {max_rows_per_sheet} 行并已截断",
+                        },
+                    )
+                table_text = "\n".join(" | ".join(row) for row in grid.to_expanded_rows())
+                table_node = _make_text_node(
+                    builder=builder,
+                    page_no=current_page_no,
+                    layer=layer,
+                    kind="table",
+                    text=table_text,
+                    title=grid.title,
+                    bbox=bbox,
+                    precision=BBoxPrecision.EXACT_ELEMENT,
+                    style_name=str(elem.get("style") or "").strip(),
+                )
+                table_node.table_grid = grid
+                builder.add_node(table_node)
+            for raw_row in elem.get("rows") or []:
+                if not isinstance(raw_row, dict):
+                    continue
+                for raw_cell in raw_row.get("cells") or []:
+                    if not isinstance(raw_cell, dict):
+                        continue
+                    for fig_node in _emit_office_content_images(
+                        raw_cell.get("content"),
+                        builder=builder,
+                        page_no=current_page_no,
+                        layer=layer,
+                        bbox=bbox,
+                        precision=table_precision,
+                    ):
+                        builder.add_node(fig_node)
             continue
 
         if elem_type == "image":
-            for fig_node in _emit_office_content_images([elem], builder=builder, page_no=page_no, layer=layer, bbox=None, precision=BBoxPrecision.PAGE_ANCHOR):
+            for fig_node in _emit_office_content_images(
+                [elem],
+                builder=builder,
+                page_no=current_page_no,
+                layer=layer,
+                bbox=None,
+                precision=BBoxPrecision.PAGE_ANCHOR,
+            ):
                 builder.add_node(fig_node)
             continue
 
@@ -2094,12 +2419,22 @@ def _emit_office_elements(
             precision = BBoxPrecision.EXACT_ELEMENT if bbox else BBoxPrecision.PAGE_ANCHOR
             content = elem.get("content")
             if isinstance(content, list):
-                for fig_node in _emit_office_content_images(content, builder=builder, page_no=page_no, layer=layer, bbox=bbox, precision=precision):
+                for fig_node in _emit_office_content_images(content, builder=builder, page_no=current_page_no, layer=layer, bbox=bbox, precision=precision):
                     builder.add_node(fig_node)
                 for sub in content:
                     if not isinstance(sub, dict):
                         continue
-                    if str(sub.get("type") or "") in ("paragraph", "heading"):
+                    sub_type = str(sub.get("type") or "")
+                    if sub_type == "list":
+                        _emit_office_list_nodes(
+                            sub,
+                            builder=builder,
+                            page_no=current_page_no,
+                            layer=layer,
+                            bbox=bbox,
+                            precision=precision,
+                        )
+                    elif sub_type in ("paragraph", "heading"):
                         sub_text = _office_inline_text(sub.get("content")).strip()
                         if not sub_text:
                             continue
@@ -2109,7 +2444,7 @@ def _emit_office_elements(
                         builder.add_node(
                             _make_text_node(
                                 builder=builder,
-                                page_no=page_no,
+                                page_no=current_page_no,
                                 layer=layer,
                                 kind="paragraph",
                                 text=sub_text,
@@ -2125,11 +2460,11 @@ def _emit_office_elements(
                 text = _office_block_text([elem]).strip()
                 if text:
                     builder.add_node(
-                        _make_text_node(builder=builder, page_no=page_no, layer=layer, kind="paragraph", text=text, bbox=bbox, precision=precision),
+                        _make_text_node(builder=builder, page_no=current_page_no, layer=layer, kind="paragraph", text=text, bbox=bbox, precision=precision),
                     )
             continue
 
-        if elem_type in ("thematic_break", "page_break", "column_break", "section_break"):
+        if elem_type in ("thematic_break", "column_break", "section_break"):
             continue
 
         if elem_type == "paragraph" or elem.get("content") is not None or isinstance(elem.get("text"), str):
@@ -2137,7 +2472,7 @@ def _emit_office_elements(
             precision = BBoxPrecision.EXACT_ELEMENT if bbox else BBoxPrecision.PAGE_ANCHOR
             content = elem.get("content")
             if isinstance(content, list):
-                for fig_node in _emit_office_content_images(content, builder=builder, page_no=page_no, layer=layer, bbox=bbox, precision=precision):
+                for fig_node in _emit_office_content_images(content, builder=builder, page_no=current_page_no, layer=layer, bbox=bbox, precision=precision):
                     builder.add_node(fig_node)
             text = _office_inline_text(content).strip() if content is not None else str(elem.get("text") or "").strip()
             if not text:
@@ -2147,7 +2482,7 @@ def _emit_office_elements(
             builder.add_node(
                 _make_text_node(
                     builder=builder,
-                    page_no=page_no,
+                    page_no=current_page_no,
                     layer=layer,
                     kind="paragraph",
                     text=text,
@@ -2287,8 +2622,11 @@ def decode_office(
     default_page_width_emu = 12192000.0 if is_presentation else 0.0
     default_page_height_emu = 6858000.0 if is_presentation else 0.0
 
-    for page_no, section in enumerate(sections, start=1):
+    next_page_no = 1
+    for section in sections:
         sec: dict[str, Any] = section if isinstance(section, dict) else {}
+        section_start_page = next_page_no
+        page_state = [section_start_page]
         hidden = bool(sec.get("hidden"))
         layer = ContentLayer.INVISIBLE if hidden else ContentLayer.BODY
         raw_page_setup = sec.get("page_setup")
@@ -2304,7 +2642,7 @@ def decode_office(
             builder.add_node(
                 _make_text_node(
                     builder=builder,
-                    page_no=page_no,
+                    page_no=section_start_page,
                     layer=layer,
                     kind="heading",
                     text="",
@@ -2319,43 +2657,142 @@ def decode_office(
         _emit_office_elements(
             sec.get("elements"),
             builder=builder,
-            page_no=page_no,
+            page_no=section_start_page,
             layer=layer,
             page_width_emu=page_width_emu,
             page_height_emu=page_height_emu,
             max_rows_per_sheet=max_rows_per_sheet if is_spreadsheet else None,
-            sheet_label=sheet_title or f"Sheet{page_no}",
+            sheet_label=sheet_title or f"Sheet{section_start_page}",
+            page_state=page_state,
         )
 
+        section_end_page = max(section_start_page, page_state[0])
         if not hidden:
-            _emit_office_header_footer(sec.get("header"), builder=builder, page_no=page_no, title="页眉")
-            _emit_office_header_footer(sec.get("footer"), builder=builder, page_no=page_no, title="页脚")
+            _emit_office_header_footer(sec.get("header"), builder=builder, page_no=section_start_page, title="页眉")
+            _emit_office_header_footer(sec.get("footer"), builder=builder, page_no=section_start_page, title="页脚")
         if is_presentation and sec.get("speaker_notes"):
-            _emit_office_notes(sec.get("speaker_notes"), builder=builder, page_no=page_no)
+            _emit_office_notes(sec.get("speaker_notes"), builder=builder, page_no=section_start_page)
 
-        body_text_parts: list[str] = []
-        for node in builder.nodes[nodes_before:]:
-            if node.page_no != page_no or node.layer == ContentLayer.INVISIBLE:
-                continue
-            if node.kind == "heading" and node.title.strip():
-                body_text_parts.append(node.title.strip())
-            elif node.layer == ContentLayer.BODY and node.text.strip():
-                body_text_parts.append(node.text.strip())
-        page_text = "\n".join(body_text_parts)
         page_meta: dict[str, Any] = {}
         if is_spreadsheet:
             page_meta["sheet_name"] = sheet_title
         if hidden:
             page_meta["hidden"] = True
-        builder.add_page(
-            DocumentPage(
-                page_no=page_no,
-                raw_text=page_text,
-                is_scan_page=False,
-                visible_char_count=_count_visible_chars(page_text),
-                meta=page_meta,
-            ),
-        )
+
+        for pno in range(section_start_page, section_end_page + 1):
+            body_text_parts: list[str] = []
+            for node in builder.nodes[nodes_before:]:
+                if node.page_no != pno or node.layer == ContentLayer.INVISIBLE:
+                    continue
+                if node.kind == "heading" and node.title.strip():
+                    body_text_parts.append(node.title.strip())
+                elif node.layer == ContentLayer.BODY and node.text.strip():
+                    body_text_parts.append(node.text.strip())
+            page_text = "\n".join(body_text_parts)
+            builder.add_page(
+                DocumentPage(
+                    page_no=pno,
+                    raw_text=page_text,
+                    is_scan_page=False,
+                    visible_char_count=_count_visible_chars(page_text),
+                    meta=dict(page_meta),
+                ),
+            )
+        next_page_no = section_end_page + 1
+
+    if doc_format in (DocumentFormat.DOCX, DocumentFormat.XLSX, DocumentFormat.PPTX):
+        target_page = builder.pages[0] if builder.pages else None
+        target_page_no = target_page.page_no if target_page is not None else 1
+        enriched_texts: list[str] = []
+        try:
+            for chart_idx, (chart_title, chart_rows) in enumerate(extract_ooxml_chart_tables(raw_bytes), start=1):
+                if not chart_rows:
+                    continue
+                payload_sig = f"chart:{chart_idx}:{chart_title}:{'|'.join(','.join(r) for r in chart_rows)}".encode()
+                digest = hashlib.sha256(payload_sig).hexdigest()
+                asset_id = f"chart_{digest[:16]}"
+                if asset_id not in builder.assets:
+                    builder.assets[asset_id] = MediaAsset(
+                        asset_id=asset_id,
+                        sha256=digest,
+                        mime_type="application/vnd.openxmlformats-officedocument.drawingml.chart+xml",
+                        image_bytes=b"",
+                        filename=f"{asset_id}.xml",
+                        native_chart_rows=chart_rows,
+                    )
+                chart_asset = builder.assets[asset_id]
+                num_cols = max(len(r) for r in chart_rows)
+                chart_specs: list[TableCellSpec] = []
+                for r_idx, row in enumerate(chart_rows):
+                    for c_idx in range(num_cols):
+                        val = row[c_idx] if c_idx < len(row) else ""
+                        chart_specs.append(
+                            TableCellSpec(
+                                row=r_idx,
+                                col=c_idx,
+                                row_span=1,
+                                col_span=1,
+                                text=val,
+                                is_header=(r_idx == 0),
+                            ),
+                        )
+                chart_grid = TableGrid(
+                    num_rows=len(chart_rows),
+                    num_cols=num_cols,
+                    cells=tuple(chart_specs),
+                    title=chart_title,
+                    row_pages=tuple([target_page_no] * len(chart_rows)),
+                )
+                table_text = "\n".join(" | ".join(r) for r in chart_rows)
+                chart_node = builder.make_figure_node(
+                    asset=chart_asset,
+                    page_no=target_page_no,
+                    layer=ContentLayer.BODY,
+                    bbox=None,
+                    precision=BBoxPrecision.PAGE_ANCHOR,
+                    title=chart_title,
+                    meta={"source": "ooxml_chart", "zero_cost_xml": True},
+                )
+                chart_node.text = f"图表《{chart_title}》\n{table_text}" if chart_title else table_text
+                chart_node.table_grid = chart_grid
+                builder.add_node(chart_node)
+                enriched_texts.append(chart_node.text)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("OOXML 图表补充提取失败: {}", exc)
+
+        try:
+            for latex in extract_ooxml_omath_latex(raw_bytes):
+                digest = hashlib.sha256(f"math:{latex}".encode()).hexdigest()
+                asset_id = f"math_{digest[:16]}"
+                if asset_id not in builder.assets:
+                    builder.assets[asset_id] = MediaAsset(
+                        asset_id=asset_id,
+                        sha256=digest,
+                        mime_type="application/x-tex",
+                        image_bytes=b"",
+                        filename=f"{asset_id}.tex",
+                        math_latex=latex,
+                    )
+                math_asset = builder.assets[asset_id]
+                math_node = builder.make_figure_node(
+                    asset=math_asset,
+                    page_no=target_page_no,
+                    layer=ContentLayer.BODY,
+                    bbox=None,
+                    precision=BBoxPrecision.PAGE_ANCHOR,
+                    title="",
+                    meta={"source": "ooxml_omath", "math_latex": latex, "zero_cost_xml": True},
+                )
+                math_node.text = f"公式: {latex}"
+                builder.add_node(math_node)
+                enriched_texts.append(math_node.text)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("OOXML 公式补充提取失败: {}", exc)
+
+        if enriched_texts and target_page is not None:
+            merged_text = "\n".join(part for part in (target_page.raw_text, *enriched_texts) if part.strip())
+            target_page.raw_text = merged_text
+            target_page.visible_char_count = _count_visible_chars(merged_text)
 
     if not doc_title:
         for node in builder.nodes:

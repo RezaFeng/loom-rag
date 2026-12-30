@@ -352,12 +352,43 @@ def _build_prov_boxes(
     return prov_boxes
 
 
+def _hard_split_text_by_tokens(text: str, cap: int) -> list[str]:
+    """按实际估算 Token 预算精确硬切无标点超长片段，保证每片 Token 数不超过 ``cap``。"""
+    budget = max(16, int(cap))
+    if _estimate_token_count(text) <= budget:
+        return [text]
+    pieces: list[str] = []
+    start = 0
+    total_len = len(text)
+    while start < total_len:
+        lo = start + 1
+        hi = min(total_len, start + budget * 4)
+        while hi < total_len and _estimate_token_count(text[start:hi]) <= budget:
+            lo = hi
+            hi = min(total_len, hi + budget * 2)
+        if _estimate_token_count(text[start:hi]) <= budget:
+            end = hi
+        else:
+            best = lo
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                if _estimate_token_count(text[start:mid]) <= budget:
+                    best = mid
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+            end = max(start + 1, best)
+        pieces.append(text[start:end])
+        start = end
+    return pieces
+
+
 def _decompose_unit_to_atoms(
     node: DOMNode,
     text: str,
     max_atom_tokens: int,
 ) -> list[_SentenceAtom]:
-    """将单个段落按句号/分号/换行（超长句回退至逗号及定长字符窗口）拆解为带节点归属的句子原子。"""
+    """将单个段落按句号/分号/换行（超长句回退至逗号及按 Token 受控硬切）拆解为带节点归属的句子原子。"""
     cleaned = text.strip()
     if not cleaned:
         return []
@@ -384,27 +415,23 @@ def _decompose_unit_to_atoms(
                 if sub_tok <= cap:
                     atoms.append(_SentenceAtom(node=node, text=sub, tokens=sub_tok, separator=sub_sep))
                 else:
-                    max_chars = max(cap * 2, 120)
-                    for offset in range(0, len(sub), max_chars):
-                        piece = sub[offset : offset + max_chars]
+                    for piece_idx, piece in enumerate(_hard_split_text_by_tokens(sub, cap)):
                         atoms.append(
                             _SentenceAtom(
                                 node=node,
                                 text=piece,
                                 tokens=_estimate_token_count(piece),
-                                separator=sub_sep if offset == 0 else "",
+                                separator=sub_sep if piece_idx == 0 else "",
                             ),
                         )
         else:
-            max_chars = max(cap * 2, 120)
-            for offset in range(0, len(sent), max_chars):
-                piece = sent[offset : offset + max_chars]
+            for piece_idx, piece in enumerate(_hard_split_text_by_tokens(sent, cap)):
                 atoms.append(
                     _SentenceAtom(
                         node=node,
                         text=piece,
                         tokens=_estimate_token_count(piece),
-                        separator=sep if offset == 0 else "",
+                        separator=sep if piece_idx == 0 else "",
                     ),
                 )
     return atoms
@@ -574,6 +601,7 @@ def _coalesce_drafts(
     profile: _ProfileParams,
     target_tokens: int,
     max_heading_tokens: int,
+    heading_by_id: Mapping[str, DOMNode] | None = None,
 ) -> list[_ChunkDraft]:
     """执行第二遍同级碎片与短子节受控合并（绝对隔离表格与扫描占位块，且不跨独立法条合并）。"""
     if len(drafts) <= 1 or profile.min_chunk_tokens <= 0:
@@ -641,9 +669,22 @@ def _coalesce_drafts(
                     prev.override_bbox = None
                     prev.inline_labelled = True
                     prev.extra_asset_refs.extend(draft.extra_asset_refs)
-                    if prev.section_heading is not None and prev_rel and prev.section_heading.parent_id:
-                        # 标题栈已上卷至父节，保持节点父引用与上卷后章节一致
-                        pass
+                    if prev.section_heading is not None and prev_rel and heading_by_id:
+                        target_title = common_stack[-1].strip() if common_stack else ""
+                        cursor_node: DOMNode | None = prev.section_heading
+                        resolved_parent: DOMNode | None = None
+                        visited_ids: set[str] = set()
+                        while cursor_node is not None and cursor_node.parent_id and cursor_node.parent_id not in visited_ids:
+                            visited_ids.add(cursor_node.parent_id)
+                            parent_node = heading_by_id.get(cursor_node.parent_id)
+                            if parent_node is None:
+                                break
+                            if not target_title or parent_node.title.strip() == target_title:
+                                resolved_parent = parent_node
+                                break
+                            cursor_node = parent_node
+                        if resolved_parent is not None:
+                            prev.section_heading = resolved_parent
                     continue
 
         merged.append(draft)
@@ -734,11 +775,13 @@ def chunk_unified_dom(
         if compiled is None:
             return
 
+        effective_banner = compiled.banner_title if (compiled.banner_title and compiled.banner_title != node.title.strip()) else ""
         if not compiled.logical_rows:
             formatted_empty = format_table_markdown(
                 compiled.header_row,
                 [],
                 kv_header=node.kv_header,
+                banner_title=effective_banner,
                 include_str_lines=False,
                 allow_caret_sentinel=allow_caret,
             )
@@ -760,7 +803,23 @@ def chunk_unified_dom(
             else []
         )
 
-        batches = partition_table_rows_safecut(compiled, max_rows_per_chunk=max_table_rows_per_chunk)
+        body_budget = _effective_body_budget(heading_stack)
+        header_preview = format_table_markdown(
+            compiled.header_row,
+            [],
+            kv_header=node.kv_header,
+            banner_title=effective_banner,
+            include_str_lines=False,
+            allow_caret_sentinel=allow_caret,
+        )
+        header_tok = _estimate_token_count(header_preview)
+        table_token_budget = body_budget if not table_str_augment else max(32, (body_budget + header_tok) // 2)
+        batches = partition_table_rows_safecut(
+            compiled,
+            max_rows_per_chunk=max_table_rows_per_chunk,
+            max_tokens_per_chunk=table_token_budget,
+            header_tokens=header_tok,
+        )
         row_cursor = 1
         data_offset = 0
         for batch_rows in batches:
@@ -768,6 +827,7 @@ def chunk_unified_dom(
                 compiled.header_row,
                 batch_rows,
                 kv_header=node.kv_header,
+                banner_title=effective_banner,
                 include_str_lines=table_str_augment,
                 row_offset=row_cursor,
                 allow_caret_sentinel=allow_caret,
@@ -1048,11 +1108,23 @@ def chunk_unified_dom(
             ),
         )
 
+    heading_by_id: dict[str, DOMNode] = {}
+
+    def _collect_headings(nodes: Sequence[DOMNode]) -> None:
+        for item in nodes:
+            if item.kind == "heading":
+                heading_by_id[item.node_id] = item
+            if item.children:
+                _collect_headings(item.children)
+
+    _collect_headings(dom.root_nodes)
+
     coalesced_drafts = _coalesce_drafts(
         drafts,
         profile=profile_cfg,
         target_tokens=eff_target_tokens,
         max_heading_tokens=max_heading_tokens,
+        heading_by_id=heading_by_id,
     )
 
     # 统计每个章节标题下的直接切块数与被子标题引用的情况，构建 section_anchor 父子回溯拓扑
@@ -1088,7 +1160,7 @@ def chunk_unified_dom(
                 emit_node_id = sec_id
                 emit_parent_node_id = sec_heading.parent_id
                 anchored_sec_ids.add(sec_id)
-            elif sec_id in anchored_sec_ids and emit_node_id != sec_id:
+            elif (sec_id in anchored_sec_ids or draft.inline_labelled) and emit_node_id != sec_id:
                 emit_parent_node_id = sec_id
 
         full_heading_path = " > ".join(seg for seg in draft.heading_stack if seg)

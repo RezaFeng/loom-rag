@@ -17,6 +17,20 @@ _PURE_NUMERIC_LIKE_PATTERN = re.compile(
     r"^[+-]?(?:US\$|HK\$|CNY|RMB|USD|EUR|GBP|￥|¥|\$|€|£)?\s*(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:\s*[%％‰A-Za-z℃℉°/²³]+)?$",
 )
 _INLINE_WHITESPACE_PATTERN = re.compile(r"[\r\n\t]+")
+_TABLE_ASCII_TOKEN_PATTERN = re.compile(r"#?\d+(?:\.\d+)*[A-Za-z]*|[A-Za-z][A-Za-z0-9_./-]*")
+_TABLE_CJK_RUN_PATTERN = re.compile(r"[\u4e00-\u9fff]+")
+
+
+def _estimate_table_token_count(text: str) -> int:
+    """估算表格文本片段 Token 数（与切块器保持同口径）。"""
+    cjk_count = sum(len(m.group(0)) for m in _TABLE_CJK_RUN_PATTERN.finditer(text))
+    ascii_count = len(_TABLE_ASCII_TOKEN_PATTERN.findall(text))
+    return max(cjk_count + ascii_count, 1)
+
+
+def _estimate_table_row_tokens(row: Sequence[str]) -> int:
+    """估算单行逻辑表格渲染为 Markdown 行后的 Token 成本。"""
+    return _estimate_table_token_count(" ".join(str(cell) for cell in row))
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,6 +54,7 @@ class LogicalTableGrid:
     span_through: tuple[int, ...]
     rowspan_groups: tuple[RowspanGroup, ...]
     merged_col_indices: tuple[int, ...]
+    banner_title: str = ""
 
 
 def is_markdown_separator_row(row: Sequence[str]) -> bool:
@@ -92,18 +107,22 @@ def _detect_header_row_count(
     header_count = 1
     accumulated_hspan_cols = _has_horizontal_colspan(rows[0])
 
-    while header_count < capped_max and accumulated_hspan_cols:
+    while header_count < capped_max:
         candidate = rows[header_count]
         width = len(candidate)
+        row_has_explicit_vmerge = coord_set is not None and any((header_count, col_idx) in coord_set for col_idx in range(width))
+        if not accumulated_hspan_cols and not row_has_explicit_vmerge:
+            break
+
         has_sub_header_label = False
         outside_all_merged = True
 
         for col_idx in range(width):
             cell_val = candidate[col_idx].strip()
             is_vmerge = (coord_set is not None and (header_count, col_idx) in coord_set) or (allow_caret_sentinel and cell_val == CARET_ROWSPAN_SENTINEL)
-            if col_idx in accumulated_hspan_cols:
+            if col_idx in accumulated_hspan_cols or row_has_explicit_vmerge:
                 if cell_val and not is_vmerge:
-                    if _PURE_NUMERIC_LIKE_PATTERN.match(cell_val):
+                    if not row_has_explicit_vmerge and _PURE_NUMERIC_LIKE_PATTERN.match(cell_val):
                         outside_all_merged = False
                         break
                     has_sub_header_label = True
@@ -120,19 +139,41 @@ def _detect_header_row_count(
     return header_count
 
 
+def _extract_leading_banner_title(header_rows: Sequence[Sequence[str]], num_cols: int) -> tuple[str, int]:
+    """检测并剥离前导全宽单值横幅行（避免数十字符横幅重复拼接到每一列列名）。"""
+    if len(header_rows) < 2 or num_cols < 2:
+        return "", 0
+    first_cells = [sanitize_table_cell(header_rows[0][c]) if c < len(header_rows[0]) else "" for c in range(num_cols)]
+    if not all(first_cells):
+        return "", 0
+    distinct_first = set(first_cells)
+    if len(distinct_first) != 1:
+        return "", 0
+    second_distinct = {
+        sanitize_table_cell(header_rows[1][c])
+        for c in range(num_cols)
+        if c < len(header_rows[1]) and sanitize_table_cell(header_rows[1][c]) and sanitize_table_cell(header_rows[1][c]) != CARET_ROWSPAN_SENTINEL
+    }
+    if len(second_distinct) < 2:
+        return "", 0
+    return first_cells[0], 1
+
+
 def _flatten_header_rows(
     header_rows: Sequence[Sequence[str]],
     num_cols: int,
     *,
     vmerge_coords: Collection[tuple[int, int]] | None,
     allow_caret_sentinel: bool = True,
+    start_row_idx: int = 0,
 ) -> list[str]:
     """将单行或多行复合表头展平为单行规范列名（如 ``允许偏差(mm)/立杆``），彻底剔除合并占位符。"""
     coord_set = set(vmerge_coords) if vmerge_coords is not None else None
     flattened: list[str] = []
     for col_idx in range(num_cols):
         segments: list[str] = []
-        for row_idx, row in enumerate(header_rows):
+        for row_idx in range(start_row_idx, len(header_rows)):
+            row = header_rows[row_idx]
             raw_val = sanitize_table_cell(row[col_idx]) if col_idx < len(row) else ""
             is_vmerge = (coord_set is not None and (row_idx, col_idx) in coord_set) or (allow_caret_sentinel and raw_val == CARET_ROWSPAN_SENTINEL)
             if not raw_val or is_vmerge:
@@ -188,11 +229,14 @@ def compile_logical_table(
         vmerge_coords=remapped_coords,
         allow_caret_sentinel=use_caret_sentinel,
     )
+    header_rows_slice = padded_rows[:header_row_count]
+    banner_title, banner_offset = _extract_leading_banner_title(header_rows_slice, num_cols)
     header_row = _flatten_header_rows(
-        padded_rows[:header_row_count],
+        header_rows_slice,
         num_cols,
         vmerge_coords=remapped_coords,
         allow_caret_sentinel=use_caret_sentinel,
+        start_row_idx=banner_offset,
     )
     raw_data_rows = [list(row) for row in padded_rows[header_row_count:]]
     data_count = len(raw_data_rows)
@@ -207,6 +251,7 @@ def compile_logical_table(
             span_through=(),
             rowspan_groups=(),
             merged_col_indices=(),
+            banner_title=banner_title,
         )
 
     def _is_data_vmerge(data_row_idx: int, col_idx: int) -> bool:
@@ -269,6 +314,7 @@ def compile_logical_table(
         span_through=tuple(span_through_list),
         rowspan_groups=tuple(groups),
         merged_col_indices=tuple(sorted(merged_cols_set)),
+        banner_title=banner_title,
     )
 
 
@@ -276,29 +322,60 @@ def _slice_oversized_rowspan_group(
     grid: LogicalTableGrid,
     group: RowspanGroup,
     max_rows_per_chunk: int,
+    *,
+    max_tokens_per_chunk: int | None = None,
+    row_tokens: Sequence[int] | None = None,
 ) -> list[list[list[str]]]:
-    """当单个顶层合并行组超出 ``max_rows_per_chunk`` 时，优先沿次级内列边界安全切分前向填充行。"""
+    """当单个顶层合并行组超出 ``max_rows_per_chunk`` 或 Token 预算时，优先沿次级内列边界安全切分前向填充行。"""
     cap = max(1, int(max_rows_per_chunk))
     boundaries = [group.start_row, *group.inner_cut_offsets, group.end_row]
-    sub_units: list[list[list[str]]] = []
+    sub_units: list[tuple[list[list[str]], int]] = []
+
+    def _row_tok(idx: int) -> int:
+        if row_tokens is not None and 0 <= idx < len(row_tokens):
+            return row_tokens[idx]
+        return _estimate_table_row_tokens(grid.logical_rows[idx])
 
     for idx in range(len(boundaries) - 1):
         seg_start = boundaries[idx]
         seg_end = boundaries[idx + 1]
         seg_rows = grid.logical_rows[seg_start:seg_end]
-        if len(seg_rows) <= cap:
-            sub_units.append(seg_rows)
-        else:
-            sub_units.extend(seg_rows[offset : offset + cap] for offset in range(0, len(seg_rows), cap))
+        seg_toks = [_row_tok(r_i) for r_i in range(seg_start, seg_end)]
+        seg_total_tok = sum(seg_toks)
+        fits_rows = len(seg_rows) <= cap
+        fits_tokens = max_tokens_per_chunk is None or seg_total_tok <= max_tokens_per_chunk
+        if fits_rows and fits_tokens:
+            sub_units.append((seg_rows, seg_total_tok))
+            continue
+
+        unit_rows: list[list[str]] = []
+        unit_tok = 0
+        for row, r_tok in zip(seg_rows, seg_toks, strict=True):
+            exceeds_rows = len(unit_rows) >= cap
+            exceeds_tok = max_tokens_per_chunk is not None and unit_rows and (unit_tok + r_tok > max_tokens_per_chunk)
+            if exceeds_rows or exceeds_tok:
+                sub_units.append((unit_rows, unit_tok))
+                unit_rows = [row]
+                unit_tok = r_tok
+            else:
+                unit_rows.append(row)
+                unit_tok += r_tok
+        if unit_rows:
+            sub_units.append((unit_rows, unit_tok))
 
     batches: list[list[list[str]]] = []
     current: list[list[str]] = []
-    for unit in sub_units:
-        if current and len(current) + len(unit) > cap:
+    current_tok = 0
+    for unit_rows, unit_tok in sub_units:
+        exceeds_rows = bool(current) and (len(current) + len(unit_rows) > cap)
+        exceeds_tok = bool(current) and max_tokens_per_chunk is not None and (current_tok + unit_tok > max_tokens_per_chunk)
+        if exceeds_rows or exceeds_tok:
             batches.append(current)
-            current = list(unit)
+            current = list(unit_rows)
+            current_tok = unit_tok
         else:
-            current.extend(unit)
+            current.extend(unit_rows)
+            current_tok += unit_tok
     if current:
         batches.append(current)
     return batches
@@ -307,30 +384,55 @@ def _slice_oversized_rowspan_group(
 def partition_table_rows_safecut(
     grid: LogicalTableGrid,
     max_rows_per_chunk: int = 12,
+    *,
+    max_tokens_per_chunk: int | None = None,
+    header_tokens: int = 0,
 ) -> list[list[list[str]]]:
-    """按 ``safeCut`` 合并组边界切分前向填充后的逻辑数据行，防止 ``rowspan`` 跨块断裂或巨型行组撑爆窗口。"""
+    """按 ``safeCut`` 合并组边界及行数+Token 双预算切分前向填充后的逻辑数据行，防止跨块断裂或巨型宽表撑爆窗口。"""
     if not grid.logical_rows:
         return []
 
     cap = max(1, int(max_rows_per_chunk))
+    row_token_budget: int | None = None
+    if max_tokens_per_chunk is not None:
+        row_token_budget = max(16, int(max_tokens_per_chunk) - max(0, int(header_tokens)))
+    row_tokens = [_estimate_table_row_tokens(row) for row in grid.logical_rows] if row_token_budget is not None else None
+
     batches: list[list[list[str]]] = []
     current_rows: list[list[str]] = []
+    current_tokens = 0
 
     for group in grid.rowspan_groups:
         group_len = group.end_row - group.start_row
         group_rows = grid.logical_rows[group.start_row : group.end_row]
-        if group_len > cap:
+        group_tokens = sum(row_tokens[group.start_row : group.end_row]) if row_tokens is not None else 0
+
+        exceeds_single_group = group_len > cap or (row_token_budget is not None and group_len > 1 and group_tokens > row_token_budget)
+        if exceeds_single_group:
             if current_rows:
                 batches.append(current_rows)
                 current_rows = []
-            batches.extend(_slice_oversized_rowspan_group(grid, group, cap))
+                current_tokens = 0
+            batches.extend(
+                _slice_oversized_rowspan_group(
+                    grid,
+                    group,
+                    cap,
+                    max_tokens_per_chunk=row_token_budget,
+                    row_tokens=row_tokens,
+                ),
+            )
             continue
 
-        if current_rows and len(current_rows) + group_len > cap:
+        exceeds_batch_rows = bool(current_rows) and (len(current_rows) + group_len > cap)
+        exceeds_batch_tokens = bool(current_rows) and row_token_budget is not None and (current_tokens + group_tokens > row_token_budget)
+        if exceeds_batch_rows or exceeds_batch_tokens:
             batches.append(current_rows)
             current_rows = list(group_rows)
+            current_tokens = group_tokens
         else:
             current_rows.extend(group_rows)
+            current_tokens += group_tokens
 
     if current_rows:
         batches.append(current_rows)
@@ -368,6 +470,7 @@ def format_table_markdown(
     rows: Sequence[Sequence[str]],
     *,
     kv_header: Mapping[str, str] | None = None,
+    banner_title: str = "",
     include_str_lines: bool = False,
     row_offset: int = 1,
     allow_caret_sentinel: bool = True,
@@ -382,6 +485,7 @@ def format_table_markdown(
     cleaned_header = ["" if (allow_caret_sentinel and val == CARET_ROWSPAN_SENTINEL) else val for val in padded_header]
 
     lines: list[str] = []
+    kv_line = ""
     if kv_header:
         kv_pairs = [
             f"{sanitize_table_cell(key, escape_pipes=True)}: {sanitize_table_cell(val, escape_pipes=True)}"
@@ -389,7 +493,12 @@ def format_table_markdown(
             if str(key).strip()
         ]
         if kv_pairs:
-            lines.append("表格上下文: " + " | ".join(kv_pairs))
+            kv_line = "表格上下文: " + " | ".join(kv_pairs)
+            lines.append(kv_line)
+
+    cleaned_banner = sanitize_table_cell(banner_title, escape_pipes=True) if banner_title else ""
+    if cleaned_banner and cleaned_banner not in kv_line:
+        lines.append(f"表格标题: {cleaned_banner}")
 
     lines.append("| " + " | ".join(cleaned_header) + " |")
     lines.append("| " + " | ".join("---" for _ in range(width)) + " |")
