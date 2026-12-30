@@ -290,7 +290,7 @@ python-calamine = "python_calamine"
 
 [tool.deptry.per_rule_ignores]
 DEP002 = ["aiosqlite", "alembic", "asyncpg", "pyyaml", "uvicorn"]
-DEP003 = ["anyio", "botocore", "kombu", "starlette"]
+DEP003 = ["anyio", "botocore", "kombu", "numpy", "starlette"]
 
 [tool.mypy]
 python_version = "3.12"

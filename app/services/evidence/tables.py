@@ -7,14 +7,19 @@
 from __future__ import annotations
 
 import asyncio
+import threading
+from collections import OrderedDict
 from typing import Any
 
-from sqlalchemy import select
+import pyarrow as pa
+from sqlalchemy import and_, case, exists, or_, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from app.core.config import BaseConfig, get_config
 from app.core.custom_exception import CustomException
+from app.core.enums import DocumentLifecycleStatus
 from app.documents.table_store import (
     PARQUET_MAGIC,
     deserialize_columnar_table,
@@ -23,14 +28,75 @@ from app.documents.table_store import (
     execute_table_query,
 )
 from app.integrations.storage import RustFSClient
+from app.models.base import shanghai_now
+from app.models.document import KbActivePointer, KbDocument
 from app.models.taxonomy import KbTableMeta
 from app.services.evidence.visibility import (
-    VisibleDocumentRef,
-    query_visible_documents_batch,
+    intersect_authorized_kbs,
     raise_pg_unavailable,
+    resolve_active_generation,
     resolve_visible_document,
 )
 from app.services.vocabulary.governance import validate_table_query_against_ontology
+
+_ARROW_TABLE_CACHE_MAX_BYTES = 128 * 1024 * 1024
+_ARROW_TABLE_CACHE: OrderedDict[tuple[str, str, str, str, str, str], tuple[pa.Table, dict[str, Any], int]] = OrderedDict()
+_ARROW_TABLE_CACHE_BYTES = 0
+_ARROW_TABLE_CACHE_LOCK = threading.Lock()
+
+
+def _storage_cache_scope(storage: RustFSClient) -> str:
+    """为对象存储实例构造稳定的缓存作用域键，避免不同测试存储实例间串读。"""
+    local_root = getattr(storage, "_local_root", None)
+    endpoint = getattr(storage, "_endpoint", None) or getattr(storage, "endpoint_url", None)
+    bucket = str(getattr(storage, "bucket_parquet", "parquet"))
+    if local_root:
+        return f"local:{local_root}:{bucket}"
+    if endpoint:
+        return f"s3:{endpoint}:{bucket}"
+    return f"obj:{id(storage)}:{bucket}"
+
+
+def _arrow_cache_get(
+    key: tuple[str, str, str, str, str, str],
+) -> tuple[pa.Table, dict[str, Any]] | None:
+    """从 128 MB 字节上限 LRU 缓存读取已反序列化的 PyArrow 表（仅允许在可见性校验通过后调用）。"""
+    with _ARROW_TABLE_CACHE_LOCK:
+        entry = _ARROW_TABLE_CACHE.get(key)
+        if entry is None:
+            return None
+        _ARROW_TABLE_CACHE.move_to_end(key)
+        arrow_table, table_meta, _size = entry
+        return (arrow_table, table_meta)
+
+
+def _arrow_cache_put(
+    key: tuple[str, str, str, str, str, str],
+    arrow_table: pa.Table,
+    table_meta: dict[str, Any],
+) -> None:
+    """将反序列化后的 PyArrow 表写入 128 MB 字节上限 LRU 缓存，超限时按 LRU 驱逐。"""
+    global _ARROW_TABLE_CACHE_BYTES
+    entry_bytes = max(1, int(getattr(arrow_table, "nbytes", 0) or 0))
+    if entry_bytes > _ARROW_TABLE_CACHE_MAX_BYTES:
+        return
+    with _ARROW_TABLE_CACHE_LOCK:
+        existing = _ARROW_TABLE_CACHE.pop(key, None)
+        if existing is not None:
+            _ARROW_TABLE_CACHE_BYTES = max(0, _ARROW_TABLE_CACHE_BYTES - existing[2])
+        while _ARROW_TABLE_CACHE and _ARROW_TABLE_CACHE_BYTES + entry_bytes > _ARROW_TABLE_CACHE_MAX_BYTES:
+            _evicted_key, evicted_val = _ARROW_TABLE_CACHE.popitem(last=False)
+            _ARROW_TABLE_CACHE_BYTES = max(0, _ARROW_TABLE_CACHE_BYTES - evicted_val[2])
+        _ARROW_TABLE_CACHE[key] = (arrow_table, table_meta, entry_bytes)
+        _ARROW_TABLE_CACHE_BYTES += entry_bytes
+
+
+def clear_arrow_table_cache() -> None:
+    """清空结构化表格 PyArrow LRU 缓存。"""
+    global _ARROW_TABLE_CACHE_BYTES
+    with _ARROW_TABLE_CACHE_LOCK:
+        _ARROW_TABLE_CACHE.clear()
+        _ARROW_TABLE_CACHE_BYTES = 0
 
 
 def _resolve_storage_client(
@@ -43,8 +109,14 @@ def _resolve_storage_client(
     return RustFSClient.from_settings(settings)
 
 
-def _serialize_table_meta(table: KbTableMeta, visible: VisibleDocumentRef) -> dict[str, Any]:
-    """将已通过三重门控校验的 KbTableMeta 与可见文档快照组装为标准响应字典。"""
+def _serialize_table_meta_fields(
+    table: KbTableMeta,
+    *,
+    doc_title: str,
+    active_version: int,
+    active_build_uid: str,
+) -> dict[str, Any]:
+    """将已通过三重门控校验的 KbTableMeta 与标量文档字段组装为标准响应字典。"""
     schema_dict = dict(table.schema_json or {})
     raw_column_names = schema_dict.get("column_names")
     column_names = [str(col) for col in raw_column_names] if isinstance(raw_column_names, list) else []
@@ -53,10 +125,10 @@ def _serialize_table_meta(table: KbTableMeta, visible: VisibleDocumentRef) -> di
         "tenant_id": table.tenant_id,
         "kb_id": table.kb_id,
         "doc_uid": table.doc_uid,
-        "doc_title": visible.doc.title,
-        "doc_version": int(visible.active_version),
-        "build_uid": visible.active_build_uid,
-        "active_build_uid": visible.active_build_uid,
+        "doc_title": doc_title,
+        "doc_version": int(active_version),
+        "build_uid": active_build_uid,
+        "active_build_uid": active_build_uid,
         "table_title": table.table_title,
         "kv_context": dict(table.kv_context_json) if isinstance(table.kv_context_json, dict) else None,
         "table_schema": schema_dict,
@@ -77,44 +149,150 @@ async def list_structured_tables(
     include_abolished: bool = False,
     allow_historical: bool = False,
 ) -> list[dict[str, Any]]:
-    """按三重门控（授权范围、生效代际指针、生命周期与生效期）列出可用结构化表格。"""
+    """按三重门控（授权范围、生效代际指针、生命周期与生效期）以单次 JOIN 列出可用结构化表格（无文档 IN 列表上限）。"""
+    if authorized_kb_ids is not None:
+        intersect_authorized_kbs(authorized_kb_ids=authorized_kb_ids, default_kb_id=kb_id)
+
+    if include_abolished and not allow_historical:
+        raise CustomException(
+            status_code=403,
+            detail="查询历史废止文档需要历史模式授权",
+            custom_code=40302,
+        )
+
     capped_limit = max(1, min(int(limit), 200))
-    filter_uids = [doc_uid.strip()] if doc_uid is not None and doc_uid.strip() else None
-    visible_docs = await query_visible_documents_batch(
+    cleaned_doc_uid = doc_uid.strip() if doc_uid is not None and doc_uid.strip() else None
+    active_generation = await resolve_active_generation(
         session,
         tenant_id=tenant_id,
         kb_id=kb_id,
-        authorized_kb_ids=authorized_kb_ids,
-        include_abolished=include_abolished,
-        allow_historical=allow_historical,
-        doc_uids=filter_uids,
     )
-    if not visible_docs:
-        return []
+    resolved_today = shanghai_now().date()
+    allowed_statuses = [DocumentLifecycleStatus.ACTIVE.value]
+    if include_abolished:
+        allowed_statuses.append(DocumentLifecycleStatus.ABOLISHED.value)
+        allowed_statuses.append(DocumentLifecycleStatus.SUPERSEDED_CASCADE.value)
 
-    active_build_uids = sorted({ref.active_build_uid for ref in visible_docs.values()})
-    try:
+    ptr_gen = aliased(KbActivePointer)
+    doc_where: list[Any] = [
+        KbTableMeta.tenant_id == tenant_id,
+        KbTableMeta.kb_id == kb_id,
+        KbDocument.lifecycle_status.in_(allowed_statuses),
+    ]
+    if not include_abolished:
+        doc_where.append(or_(KbDocument.effective_date.is_(None), KbDocument.effective_date <= resolved_today))
+    if cleaned_doc_uid is not None:
+        doc_where.append(KbTableMeta.doc_uid == cleaned_doc_uid)
+
+    if active_generation == 1:
+        has_any_ptr = exists(
+            select(1).where(
+                KbActivePointer.tenant_id == KbDocument.tenant_id,
+                KbActivePointer.kb_id == KbDocument.kb_id,
+                KbActivePointer.doc_uid == KbDocument.doc_uid,
+            ),
+        )
+        active_build_uid_expr: Any = case(
+            (ptr_gen.id.is_not(None), ptr_gen.active_build_uid),
+            (~has_any_ptr, KbDocument.active_build_uid),
+            else_=None,
+        )
+        active_version_expr: Any = case(
+            (ptr_gen.id.is_not(None), ptr_gen.active_doc_version),
+            (~has_any_ptr, KbDocument.active_version),
+            else_=0,
+        )
         stmt = (
-            select(KbTableMeta)
+            select(
+                KbTableMeta,
+                KbDocument.title,
+                active_version_expr.label("active_version"),
+                active_build_uid_expr.label("active_build_uid"),
+            )
+            .select_from(KbTableMeta)
+            .join(
+                KbDocument,
+                and_(
+                    KbDocument.tenant_id == KbTableMeta.tenant_id,
+                    KbDocument.kb_id == KbTableMeta.kb_id,
+                    KbDocument.doc_uid == KbTableMeta.doc_uid,
+                ),
+            )
+            .outerjoin(
+                ptr_gen,
+                and_(
+                    ptr_gen.tenant_id == KbDocument.tenant_id,
+                    ptr_gen.kb_id == KbDocument.kb_id,
+                    ptr_gen.doc_uid == KbDocument.doc_uid,
+                    ptr_gen.generation == active_generation,
+                ),
+            )
             .where(
-                KbTableMeta.tenant_id == tenant_id,
-                KbTableMeta.kb_id == kb_id,
-                KbTableMeta.doc_uid.in_(sorted(visible_docs.keys())),
-                KbTableMeta.build_uid.in_(active_build_uids),
+                *doc_where,
+                active_build_uid_expr.is_not(None),
+                active_build_uid_expr != "",
+                active_version_expr > 0,
+                KbTableMeta.build_uid == active_build_uid_expr,
             )
             .order_by(KbTableMeta.id.asc())
             .limit(capped_limit)
         )
-        rows = list((await session.execute(stmt)).scalars().all())
+    else:
+        active_build_uid_expr = ptr_gen.active_build_uid
+        active_version_expr = ptr_gen.active_doc_version
+        stmt = (
+            select(
+                KbTableMeta,
+                KbDocument.title,
+                active_version_expr.label("active_version"),
+                active_build_uid_expr.label("active_build_uid"),
+            )
+            .select_from(KbTableMeta)
+            .join(
+                KbDocument,
+                and_(
+                    KbDocument.tenant_id == KbTableMeta.tenant_id,
+                    KbDocument.kb_id == KbTableMeta.kb_id,
+                    KbDocument.doc_uid == KbTableMeta.doc_uid,
+                ),
+            )
+            .join(
+                ptr_gen,
+                and_(
+                    ptr_gen.tenant_id == KbDocument.tenant_id,
+                    ptr_gen.kb_id == KbDocument.kb_id,
+                    ptr_gen.doc_uid == KbDocument.doc_uid,
+                    ptr_gen.generation == active_generation,
+                ),
+            )
+            .where(
+                *doc_where,
+                active_build_uid_expr.is_not(None),
+                active_build_uid_expr != "",
+                active_version_expr > 0,
+                KbTableMeta.build_uid == active_build_uid_expr,
+            )
+            .order_by(KbTableMeta.id.asc())
+            .limit(capped_limit)
+        )
+
+    try:
+        rows = list((await session.execute(stmt)).all())
     except (SQLAlchemyError, OSError) as exc:
         raise_pg_unavailable(exc, stage="list_structured_tables")
 
     results: list[dict[str, Any]] = []
-    for table in rows:
-        visible = visible_docs.get(table.doc_uid)
-        if visible is None or table.build_uid != visible.active_build_uid:
+    for table, doc_title, active_version, active_build_uid in rows:
+        if not active_build_uid or table.build_uid != active_build_uid:
             continue
-        results.append(_serialize_table_meta(table, visible))
+        results.append(
+            _serialize_table_meta_fields(
+                table,
+                doc_title=str(doc_title),
+                active_version=int(active_version),
+                active_build_uid=str(active_build_uid),
+            ),
+        )
     return results
 
 
@@ -205,25 +383,41 @@ async def query_structured_table(
     cfg = settings or get_config()
     owns_storage = storage_client is None
     storage = _resolve_storage_client(storage_client, cfg)
-    try:
-        try:
-            blob = await storage.get_object(storage.bucket_parquet, parquet_object_key)
-        except FileNotFoundError as exc:
-            raise CustomException(
-                status_code=404,
-                detail=f"结构化表格列存对象缺失: table_uid={table_uid}",
-                custom_code=40441,
-            ) from exc
-    finally:
+    cache_key = (
+        _storage_cache_scope(storage),
+        tenant_id,
+        kb_id,
+        table_uid_str,
+        active_build_uid,
+        parquet_object_key,
+    )
+    cached_arrow = _arrow_cache_get(cache_key)
+    if cached_arrow is not None:
         if owns_storage:
             await storage.close()
-
-    if blob[:4] == PARQUET_MAGIC:
-        arrow_table, table_meta = await asyncio.to_thread(deserialize_parquet_arrow_table, blob)
+        arrow_table, table_meta = cached_arrow
         query_result = await asyncio.to_thread(execute_arrow_table_query, arrow_table, table_meta, query_spec)
     else:
-        columnar_payload = await asyncio.to_thread(deserialize_columnar_table, blob)
-        query_result = await asyncio.to_thread(execute_table_query, columnar_payload, query_spec)
+        try:
+            try:
+                blob = await storage.get_object(storage.bucket_parquet, parquet_object_key)
+            except FileNotFoundError as exc:
+                raise CustomException(
+                    status_code=404,
+                    detail=f"结构化表格列存对象缺失: table_uid={table_uid}",
+                    custom_code=40441,
+                ) from exc
+        finally:
+            if owns_storage:
+                await storage.close()
+
+        if blob[:4] == PARQUET_MAGIC:
+            arrow_table, table_meta = await asyncio.to_thread(deserialize_parquet_arrow_table, blob)
+            _arrow_cache_put(cache_key, arrow_table, table_meta)
+            query_result = await asyncio.to_thread(execute_arrow_table_query, arrow_table, table_meta, query_spec)
+        else:
+            columnar_payload = await asyncio.to_thread(deserialize_columnar_table, blob)
+            query_result = await asyncio.to_thread(execute_table_query, columnar_payload, query_spec)
 
     return {
         "table_uid": table_uid_str,
@@ -238,6 +432,7 @@ async def query_structured_table(
 
 
 __all__ = [
+    "clear_arrow_table_cache",
     "list_structured_tables",
     "query_structured_table",
 ]

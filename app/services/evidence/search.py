@@ -5,13 +5,16 @@
 """证据域纯只读在线混合检索、三重可见性门控、策略驱动 AMENDS 置顶与双层引用打包服务。"""
 
 import asyncio
+import hashlib
+import json
 import time
+from collections import OrderedDict
 from collections.abc import Sequence
 from datetime import date
 from typing import Any
 
 from loguru import logger
-from sqlalchemy import or_, select
+from sqlalchemy import or_, select, tuple_
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -32,7 +35,7 @@ from app.models.document import KbActivePointer, KbChunkEvidence, KbDocument
 from app.models.lineage import KbDocReference
 from app.models.release import KbBinding, KbRelease
 from app.ontology.applicability import ClauseApplicabilityRule
-from app.pipelines.compiler import compile_pipeline
+from app.pipelines.compiler import CompiledPipeline, compile_pipeline
 from app.pipelines.contracts import (
     ChunkRecord,
     DocVisibilitySnapshot,
@@ -65,16 +68,72 @@ from app.services.evidence.visibility import (
     raise_pg_unavailable,
 )
 from app.services.publication.chunk_loader import load_build_chunks
-from app.services.vocabulary import (
-    load_kb_synonyms,
-    match_certified_terms_for_query,
-)
 from app.services.vocabulary.concepts import (
     load_applicability_rules_for_hits,
     load_concept_nodes_and_seeds,
     recall_chunks_by_concepts,
 )
+from app.services.vocabulary.packages import CompiledVocabulary, get_compiled_vocabulary
 from app.utils.tag_filter_ops import matches_boolean_tag_filters
+
+_PIPELINE_CACHE_MAX_SIZE = 128
+_COMPILED_RETRIEVE_PIPELINE_CACHE: OrderedDict[tuple[str, str, str], CompiledPipeline] = OrderedDict()
+
+
+def _get_compiled_retrieve_pipeline(
+    *,
+    release_code: str,
+    release_version_key: str,
+    profile_name: str,
+    profile_definition: Any,
+) -> CompiledPipeline:
+    """按 (release_code, version_key, profile) LRU 缓存编译后的检索 DAG，避免每请求重复校验与编译。"""
+    cache_key = (release_code, release_version_key, profile_name)
+    cached = _COMPILED_RETRIEVE_PIPELINE_CACHE.get(cache_key)
+    if cached is not None:
+        _COMPILED_RETRIEVE_PIPELINE_CACHE.move_to_end(cache_key)
+        return cached
+    ensure_builtin_operators_registered()
+    compiled = compile_pipeline(resolve_pipeline_reference(profile_definition, expected_kind="retrieve"))
+    _COMPILED_RETRIEVE_PIPELINE_CACHE[cache_key] = compiled
+    while len(_COMPILED_RETRIEVE_PIPELINE_CACHE) > _PIPELINE_CACHE_MAX_SIZE:
+        _COMPILED_RETRIEVE_PIPELINE_CACHE.popitem(last=False)
+    return compiled
+
+
+def _match_certified_terms_from_compiled(
+    compiled: CompiledVocabulary,
+    query_text: str,
+) -> list[dict[str, Any]]:
+    """基于已编译词库的 Aho-Corasick 自动机单遍匹配查询中的已转正受控术语。"""
+    if not query_text or not query_text.strip() or not compiled.certified_terms:
+        return []
+    query_lower = query_text.lower()
+    first_hit_by_idx: dict[int, str] = {}
+    for _start, _end, _needle, (term_idx, orig_token) in compiled.certified_term_automaton.iter_matches(
+        query_lower,
+        ascii_word_boundary=True,
+    ):
+        prev = first_hit_by_idx.get(term_idx)
+        if prev is None or len(orig_token) > len(prev):
+            first_hit_by_idx[term_idx] = orig_token
+
+    matched_items: list[dict[str, Any]] = []
+    for term_idx, hit_token in first_hit_by_idx.items():
+        base = compiled.certified_terms[term_idx]
+        matched_items.append(
+            {
+                "concept_uid": base["concept_uid"],
+                "canonical_name": base["canonical_name"],
+                "matched_text": hit_token,
+                "aliases": list(base["aliases"]),
+                "dimension": base["dimension"],
+                "definition": base["definition"],
+                "source_kb_id": base["source_kb_id"],
+            },
+        )
+    matched_items.sort(key=lambda item: (-len(str(item["matched_text"])), str(item["canonical_name"])))
+    return matched_items
 
 
 def _merge_synonym_maps(*sources: dict[str, list[str]] | None) -> dict[str, list[str]]:
@@ -275,37 +334,58 @@ async def _hydrate_evidences_from_pg(
     kb_id: str,
     point_ids: Sequence[str],
 ) -> dict[str, ChunkRecord]:
-    """按 Qdrant 候选点 ID 批量从 PG kb_chunk_evidences 回读切块正文与出处坐标。"""
-    clean_ids = [str(pid).strip() for pid in point_ids if str(pid).strip()]
+    """按 Qdrant 候选点 ID 两步回读（先走 point_id 唯一索引，未命中者再走 chunk_uid 复合索引）。"""
+    clean_ids = list(dict.fromkeys(str(pid).strip() for pid in point_ids if str(pid).strip()))
     if not clean_ids:
         return {}
+    hydrated: dict[str, ChunkRecord] = {}
     try:
+        # Step 1: 走 uq_kb_chunk_evidences_point_id 唯一索引
         rows = list(
             (
                 await db.execute(
                     select(KbChunkEvidence).where(
                         KbChunkEvidence.tenant_id == tenant_id,
                         KbChunkEvidence.kb_id == kb_id,
-                        or_(
-                            KbChunkEvidence.point_id.in_(clean_ids),
-                            KbChunkEvidence.chunk_uid.in_(clean_ids),
-                        ),
+                        KbChunkEvidence.point_id.in_(clean_ids),
                     ),
                 )
             )
             .scalars()
             .all(),
         )
+        for row in rows:
+            chunk = _row_to_chunk_record(row)
+            if chunk is None:
+                continue
+            hydrated[str(row.point_id)] = chunk
+            hydrated[str(row.chunk_uid)] = chunk
+
+        # Step 2: 仅对未命中 point_id 的标识回退查询 idx_kb_chunk_evidences_scope_chunk_uid
+        missing_ids = [pid for pid in clean_ids if pid not in hydrated]
+        if missing_ids:
+            fallback_rows = list(
+                (
+                    await db.execute(
+                        select(KbChunkEvidence).where(
+                            KbChunkEvidence.tenant_id == tenant_id,
+                            KbChunkEvidence.kb_id == kb_id,
+                            KbChunkEvidence.chunk_uid.in_(missing_ids),
+                        ),
+                    )
+                )
+                .scalars()
+                .all(),
+            )
+            for row in fallback_rows:
+                chunk = _row_to_chunk_record(row)
+                if chunk is None:
+                    continue
+                hydrated[str(row.point_id)] = chunk
+                hydrated[str(row.chunk_uid)] = chunk
     except SQLAlchemyError as exc:
         raise_pg_unavailable(exc, stage="evidence_hydrate")
 
-    hydrated: dict[str, ChunkRecord] = {}
-    for row in rows:
-        chunk = _row_to_chunk_record(row)
-        if chunk is None:
-            continue
-        hydrated[str(row.point_id)] = chunk
-        hydrated[str(row.chunk_uid)] = chunk
     return hydrated
 
 
@@ -320,28 +400,59 @@ async def _recall_anchors_from_pg(
     tag_filters: Sequence[str],
     exclude_build_uids: Sequence[str],
 ) -> list[RecallHit]:
-    """基于 PG kb_chunk_evidences 与 kb_active_pointers 联查精确标准文号/条款号锚点（Protected Pool）。"""
+    """基于 PG kb_chunk_evidences 与 kb_active_pointers 联查精确锚点（先走 B-Tree 精确索引，零命中时回退 ILIKE）。"""
     if not query_plan.std_code and not query_plan.clause_no:
         return []
 
-    conditions: list[Any] = [
+    base_conditions: list[Any] = [
         KbChunkEvidence.tenant_id == tenant_id,
         KbChunkEvidence.kb_id == kb_id,
         KbChunkEvidence.generation == int(generation),
     ]
     clean_excludes = [str(uid).strip() for uid in exclude_build_uids if str(uid).strip()]
     if clean_excludes:
-        conditions.append(KbChunkEvidence.build_uid.not_in(clean_excludes))
+        base_conditions.append(KbChunkEvidence.build_uid.not_in(clean_excludes))
 
-    anchor_or: list[Any] = []
+    fetch_limit = max(int(limit) * 4, 80)
+    normalized_tags = [str(tag).strip() for tag in tag_filters if str(tag).strip()]
+
+    def _build_anchor_stmt(extra_conds: Sequence[Any]) -> Any:
+        return (
+            select(KbChunkEvidence)
+            .join(
+                KbActivePointer,
+                (KbActivePointer.tenant_id == KbChunkEvidence.tenant_id)
+                & (KbActivePointer.kb_id == KbChunkEvidence.kb_id)
+                & (KbActivePointer.doc_uid == KbChunkEvidence.doc_uid)
+                & (KbActivePointer.generation == KbChunkEvidence.generation)
+                & (KbActivePointer.active_build_uid == KbChunkEvidence.build_uid),
+            )
+            .where(*base_conditions, *extra_conds)
+            .limit(fetch_limit)
+        )
+
+    def _filter_rows(raw_rows: Sequence[KbChunkEvidence]) -> list[ChunkRecord]:
+        matched: list[ChunkRecord] = []
+        for row in raw_rows:
+            chunk = _row_to_chunk_record(row)
+            if chunk is None:
+                continue
+            if normalized_tags and not _matches_tag_filters(chunk.tag_facets, normalized_tags):
+                continue
+            matched.append(chunk)
+        return matched
+
+    exact_conds: list[Any] = []
+    fallback_or: list[Any] = []
     if query_plan.std_code:
         raw_std = query_plan.std_code.strip()
         std_upper = raw_std.upper()
         spaced_std = std_upper.replace("_", " ")
         hyphen_std = std_upper.replace("_", "-")
         std_variants = list(dict.fromkeys(v for v in (raw_std, std_upper) if v))
-        anchor_or.extend(KbChunkEvidence.std_code == variant for variant in std_variants)
-        anchor_or.extend(
+        if std_variants:
+            exact_conds.append(KbChunkEvidence.std_code.in_(std_variants))
+        fallback_or.extend(
             [
                 KbChunkEvidence.doc_title.ilike(f"%{spaced_std}%"),
                 KbChunkEvidence.doc_title.ilike(f"%{hyphen_std}%"),
@@ -353,54 +464,105 @@ async def _recall_anchors_from_pg(
         parts = [part for part in std_upper.split("_") if part]
         if len(parts) >= 2:
             fuzzy_pattern = "%" + "%".join(parts) + "%"
-            anchor_or.append(KbChunkEvidence.doc_title.ilike(fuzzy_pattern))
-            anchor_or.append(KbChunkEvidence.chunk_text.ilike(fuzzy_pattern))
+            fallback_or.append(KbChunkEvidence.doc_title.ilike(fuzzy_pattern))
+            fallback_or.append(KbChunkEvidence.chunk_text.ilike(fuzzy_pattern))
     elif query_plan.clause_no:
         clause = query_plan.clause_no.strip()
-        anchor_or.extend(
+        exact_conds.append(KbChunkEvidence.clause_no == clause)
+        fallback_or.extend(
             [
-                KbChunkEvidence.clause_no == clause,
                 KbChunkEvidence.heading_path.ilike(f"%{clause}%"),
                 KbChunkEvidence.chunk_text.ilike(f"%第{clause}条%"),
                 KbChunkEvidence.chunk_text.ilike(f"%{clause}%"),
             ],
         )
-    if anchor_or:
-        conditions.append(or_(*anchor_or))
 
+    candidates: list[ChunkRecord] = []
     try:
+        # 阶段 1：优先走 idx_kb_chunk_evidences_scope_anchor B-Tree 精确索引
+        if exact_conds:
+            exact_rows = list((await db.execute(_build_anchor_stmt(exact_conds))).scalars().all())
+            candidates = _filter_rows(exact_rows)
+        # 阶段 2：仅当 B-Tree 精确召回为空时回退至 ILIKE 兜底扫描
+        if not candidates and fallback_or:
+            fallback_rows = list((await db.execute(_build_anchor_stmt([or_(*fallback_or)]))).scalars().all())
+            candidates = _filter_rows(fallback_rows)
+    except SQLAlchemyError as exc:
+        raise_pg_unavailable(exc, stage="evidence_anchor")
+
+    return score_anchor_candidates(candidates, query_plan, limit=limit)
+
+
+async def _batch_load_chunks_by_build_node_pairs(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    pairs: Sequence[tuple[str, str]],
+) -> dict[tuple[str, str], list[ChunkRecord]]:
+    """按 (build_uid, node_id) 元组集合单次批量查询 PG 切块（复用 idx_kb_chunk_evidences_scope_build_node）。"""
+    unique_pairs = list(dict.fromkeys((b, n) for b, n in pairs if b and n))
+    if not unique_pairs:
+        return {}
+    grouped: dict[tuple[str, str], list[ChunkRecord]] = {}
+    for start in range(0, len(unique_pairs), 1000):
+        batch = unique_pairs[start : start + 1000]
         rows = list(
             (
                 await db.execute(
                     select(KbChunkEvidence)
-                    .join(
-                        KbActivePointer,
-                        (KbActivePointer.tenant_id == KbChunkEvidence.tenant_id)
-                        & (KbActivePointer.kb_id == KbChunkEvidence.kb_id)
-                        & (KbActivePointer.doc_uid == KbChunkEvidence.doc_uid)
-                        & (KbActivePointer.generation == KbChunkEvidence.generation)
-                        & (KbActivePointer.active_build_uid == KbChunkEvidence.build_uid),
+                    .where(
+                        KbChunkEvidence.tenant_id == tenant_id,
+                        KbChunkEvidence.kb_id == kb_id,
+                        tuple_(KbChunkEvidence.build_uid, KbChunkEvidence.node_id).in_(batch),
                     )
-                    .where(*conditions)
-                    .limit(max(int(limit) * 4, 80)),
+                    .order_by(KbChunkEvidence.chunk_index.asc()),
                 )
             )
             .scalars()
             .all(),
         )
-    except SQLAlchemyError as exc:
-        raise_pg_unavailable(exc, stage="evidence_anchor")
+        for row in rows:
+            chunk = _row_to_chunk_record(row)
+            if chunk is not None:
+                grouped.setdefault((str(row.build_uid), str(row.node_id)), []).append(chunk)
+    return grouped
 
-    normalized_tags = [str(tag).strip() for tag in tag_filters if str(tag).strip()]
-    candidates: list[ChunkRecord] = []
-    for row in rows:
-        chunk = _row_to_chunk_record(row)
-        if chunk is None:
-            continue
-        if normalized_tags and not _matches_tag_filters(chunk.tag_facets, normalized_tags):
-            continue
-        candidates.append(chunk)
-    return score_anchor_candidates(candidates, query_plan, limit=limit)
+
+async def _batch_load_chunks_by_builds(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    build_uids: Sequence[str],
+) -> dict[str, list[ChunkRecord]]:
+    """按 build_uid 集合单次批量查询 PG 切块并按 chunk_index 排序分组。"""
+    unique_builds = list(dict.fromkeys(str(b).strip() for b in build_uids if str(b).strip()))
+    if not unique_builds:
+        return {}
+    grouped: dict[str, list[ChunkRecord]] = {}
+    for start in range(0, len(unique_builds), _IN_CLAUSE_BATCH_SIZE):
+        batch = unique_builds[start : start + _IN_CLAUSE_BATCH_SIZE]
+        rows = list(
+            (
+                await db.execute(
+                    select(KbChunkEvidence)
+                    .where(
+                        KbChunkEvidence.tenant_id == tenant_id,
+                        KbChunkEvidence.kb_id == kb_id,
+                        KbChunkEvidence.build_uid.in_(batch),
+                    )
+                    .order_by(KbChunkEvidence.build_uid.asc(), KbChunkEvidence.chunk_index.asc()),
+                )
+            )
+            .scalars()
+            .all(),
+        )
+        for row in rows:
+            chunk = _row_to_chunk_record(row)
+            if chunk is not None:
+                grouped.setdefault(str(row.build_uid), []).append(chunk)
+    return grouped
 
 
 async def _load_build_chunks_cold(
@@ -529,6 +691,30 @@ async def _collect_amends_pins(
     seen_amend_keys: set[tuple[str, str]] = set()
     doc_chunks_cache: dict[tuple[str, str], list[ChunkRecord]] = {}
 
+    # 预批量加载所有需要回表的修订切块（一次 tuple_(build_uid, node_id).in_ + 一次 build_uid.in_）
+    needed_node_pairs: list[tuple[str, str]] = []
+    needed_build_uids: list[str] = []
+    for ref in amend_refs:
+        amend_doc = amend_doc_map.get(ref.src_doc_uid)
+        amend_build_uid = (amend_pointer_map.get(amend_doc.doc_uid) or amend_doc.active_build_uid) if amend_doc is not None else None
+        if amend_doc is None or not amend_build_uid:
+            continue
+        if ref.src_node_id:
+            needed_node_pairs.append((amend_build_uid, str(ref.src_node_id)))
+        needed_build_uids.append(amend_build_uid)
+    batched_amend_node_chunks = await _batch_load_chunks_by_build_node_pairs(
+        db,
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        pairs=needed_node_pairs,
+    )
+    batched_amend_build_chunks = await _batch_load_chunks_by_builds(
+        db,
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        build_uids=needed_build_uids,
+    )
+
     for ref in amend_refs:
         amend_doc = amend_doc_map.get(ref.src_doc_uid)
         amend_build_uid = (amend_pointer_map.get(amend_doc.doc_uid) or amend_doc.active_build_uid) if amend_doc is not None else None
@@ -549,25 +735,32 @@ async def _collect_amends_pins(
                     break
 
         if chosen_chunk is None:
-            cache_key = (amend_doc.doc_uid, amend_build_uid)
-            if cache_key not in doc_chunks_cache:
-                doc_chunks_cache[cache_key] = await _load_build_chunks_cold(
-                    db,
-                    storage=storage,
-                    tenant_id=tenant_id,
-                    kb_id=kb_id,
-                    doc_uid=amend_doc.doc_uid,
-                    build_uid=amend_build_uid,
-                )
-            doc_chunks = doc_chunks_cache[cache_key]
-            if not doc_chunks:
-                continue
             if ref.src_node_id:
-                node_chunks = [chunk for chunk in doc_chunks if chunk.node_id == ref.src_node_id]
+                node_chunks = batched_amend_node_chunks.get((amend_build_uid, str(ref.src_node_id)), [])
                 if node_chunks:
                     chosen_chunk = _select_chunk_for_clause(node_chunks, dst_clause)
             if chosen_chunk is None:
-                chosen_chunk = _select_chunk_for_clause(doc_chunks, dst_clause)
+                doc_chunks = batched_amend_build_chunks.get(amend_build_uid)
+                if not doc_chunks:
+                    cache_key = (amend_doc.doc_uid, amend_build_uid)
+                    if cache_key not in doc_chunks_cache:
+                        doc_chunks_cache[cache_key] = await _load_build_chunks_cold(
+                            db,
+                            storage=storage,
+                            tenant_id=tenant_id,
+                            kb_id=kb_id,
+                            doc_uid=amend_doc.doc_uid,
+                            build_uid=amend_build_uid,
+                        )
+                    doc_chunks = doc_chunks_cache[cache_key]
+                if not doc_chunks:
+                    continue
+                if ref.src_node_id:
+                    node_chunks = [chunk for chunk in doc_chunks if chunk.node_id == ref.src_node_id]
+                    if node_chunks:
+                        chosen_chunk = _select_chunk_for_clause(node_chunks, dst_clause)
+                if chosen_chunk is None:
+                    chosen_chunk = _select_chunk_for_clause(doc_chunks, dst_clause)
 
         amend_dedup_key = (amend_doc.doc_uid, chosen_chunk.chunk_uid)
         if amend_dedup_key in seen_amend_keys:
@@ -618,44 +811,60 @@ async def _collect_parent_preamble_hits(
     existing_chunk_uids: set[str],
     max_extra: int,
 ) -> list[RecallHit]:
-    """按父节点标识回溯同文档生效构建内的上级章节前导切块。"""
+    """按父节点标识一次批量 tuple_(build_uid, node_id).in_(...) 回溯上级章节前导切块。"""
     if max_extra <= 0 or not hits:
         return []
 
-    parent_hits: list[RecallHit] = []
+    candidate_requests: list[tuple[RecallHit, str]] = []
     seen_parent_nodes: set[tuple[str, str, str]] = set()
-    chunks_cache: dict[tuple[str, str], list[ChunkRecord]] = {}
-
     for hit in hits:
-        if len(parent_hits) >= max_extra:
-            break
         parent_node_id = hit.chunk.parent_node_id
         if not parent_node_id:
             continue
         snap = visibility_map.get(hit.chunk.doc_uid)
         if snap is not None and snap.active_build_uid != hit.chunk.build_uid:
             continue
-
         parent_key = (hit.chunk.doc_uid, hit.chunk.build_uid, parent_node_id)
         if parent_key in seen_parent_nodes:
             continue
         seen_parent_nodes.add(parent_key)
+        candidate_requests.append((hit, parent_node_id))
 
-        doc_key = (hit.chunk.doc_uid, hit.chunk.build_uid)
-        if doc_key not in chunks_cache:
-            chunks_cache[doc_key] = await _load_build_chunks_cold(
-                db,
-                storage=storage,
-                tenant_id=tenant_id,
-                kb_id=kb_id,
-                doc_uid=hit.chunk.doc_uid,
-                build_uid=hit.chunk.build_uid,
+    if not candidate_requests:
+        return []
+
+    batched_parent_chunks = await _batch_load_chunks_by_build_node_pairs(
+        db,
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        pairs=[(hit.chunk.build_uid, parent_node_id) for hit, parent_node_id in candidate_requests],
+    )
+
+    parent_hits: list[RecallHit] = []
+    chunks_cache: dict[tuple[str, str], list[ChunkRecord]] = {}
+
+    for hit, parent_node_id in candidate_requests:
+        if len(parent_hits) >= max_extra:
+            break
+        pair_chunks = batched_parent_chunks.get((hit.chunk.build_uid, parent_node_id))
+        parent_chunk: ChunkRecord | None = None
+        if pair_chunks is not None:
+            parent_chunk = next((chunk for chunk in pair_chunks if chunk.chunk_uid not in existing_chunk_uids), None)
+        else:
+            doc_key = (hit.chunk.doc_uid, hit.chunk.build_uid)
+            if doc_key not in chunks_cache:
+                chunks_cache[doc_key] = await _load_build_chunks_cold(
+                    db,
+                    storage=storage,
+                    tenant_id=tenant_id,
+                    kb_id=kb_id,
+                    doc_uid=hit.chunk.doc_uid,
+                    build_uid=hit.chunk.build_uid,
+                )
+            parent_chunk = next(
+                (chunk for chunk in chunks_cache[doc_key] if chunk.node_id == parent_node_id and chunk.chunk_uid not in existing_chunk_uids),
+                None,
             )
-
-        parent_chunk = next(
-            (chunk for chunk in chunks_cache[doc_key] if chunk.node_id == parent_node_id and chunk.chunk_uid not in existing_chunk_uids),
-            None,
-        )
         if parent_chunk is None:
             continue
 
@@ -795,27 +1004,42 @@ async def _collect_cites_closure_hits(
 
         next_frontier: set[str] = set()
         hop_score = round(0.25 / hop, 6)
+        eligible_hop_docs: list[tuple[KbDocument, str]] = []
         for doc in target_docs:
-            if len(cites_hits) >= max_extra:
-                break
             if doc.doc_uid in visited_doc_uids:
                 continue
             eff_build = target_pointer_map.get(doc.doc_uid) or doc.active_build_uid
             if not eff_build or not _is_doc_visible(doc, include_abolished=False, today=today, resolved_build_uid=eff_build):
+                continue
+            eligible_hop_docs.append((doc, eff_build))
+
+        batched_cites_chunks = await _batch_load_chunks_by_builds(
+            db,
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            build_uids=[eff_build for _, eff_build in eligible_hop_docs],
+        )
+
+        for doc, eff_build in eligible_hop_docs:
+            if len(cites_hits) >= max_extra:
+                break
+            if doc.doc_uid in visited_doc_uids:
                 continue
 
             visited_doc_uids.add(doc.doc_uid)
             next_frontier.add(doc.doc_uid)
             visibility_map[doc.doc_uid] = _doc_to_visibility_snapshot(doc, resolved_build_uid=eff_build)
 
-            chunks = await _load_build_chunks_cold(
-                db,
-                storage=storage,
-                tenant_id=tenant_id,
-                kb_id=kb_id,
-                doc_uid=doc.doc_uid,
-                build_uid=eff_build,
-            )
+            chunks = batched_cites_chunks.get(eff_build)
+            if not chunks:
+                chunks = await _load_build_chunks_cold(
+                    db,
+                    storage=storage,
+                    tenant_id=tenant_id,
+                    kb_id=kb_id,
+                    doc_uid=doc.doc_uid,
+                    build_uid=eff_build,
+                )
             if not chunks:
                 continue
 
@@ -998,6 +1222,36 @@ async def _resolve_online_query_dense_vector(
         return (None, f"query_embedding_fallback:{type(exc).__name__}")
 
 
+async def resolve_query_dense_vectors_batch(
+    *,
+    queries: Sequence[str],
+    model_gateway: ModelGatewayClient | None,
+    embedding_model: str,
+    query_instruction: str = "",
+    expected_dim: int = DEFAULT_DENSE_VECTOR_DIM,
+    max_concurrency: int = 8,
+) -> dict[str, tuple[list[float] | None, str | None]]:
+    """通过 asyncio.gather 有界并发生成去重查询集合的稠密向量映射。"""
+    unique_queries = list(dict.fromkeys(q.strip() for q in queries if q and q.strip()))
+    if not unique_queries or model_gateway is None or not model_gateway.base_url.strip():
+        return {}
+    sem = asyncio.Semaphore(max(1, int(max_concurrency)))
+
+    async def _embed_one(text: str) -> tuple[str, tuple[list[float] | None, str | None]]:
+        async with sem:
+            res = await _resolve_online_query_dense_vector(
+                query=text,
+                model_gateway=model_gateway,
+                embedding_model=embedding_model,
+                query_instruction=query_instruction,
+                expected_dim=expected_dim,
+            )
+            return (text, res)
+
+    pairs = await asyncio.gather(*(_embed_one(q) for q in unique_queries))
+    return dict(pairs)
+
+
 def _collect_degradation_signals(
     traces: list[PipelineStageTrace],
     exec_context: dict[str, Any],
@@ -1048,6 +1302,8 @@ async def execute_retrieval(
     vector_store: HybridVectorStore | None = None,
     model_gateway: ModelGatewayClient | None = None,
     settings: BaseConfig | None = None,
+    precomputed_query_vector: Sequence[float] | None = None,
+    precomputed_embedding_degradation: str | None = None,
 ) -> dict[str, Any]:
     """执行 Qdrant 单引擎双路检索、PG kb_chunk_evidences 锚点/回读与 O(K) 可见性门控、策略驱动修订置顶与双层引用打包。"""
     if authorized_kb_ids is not None:
@@ -1164,8 +1420,17 @@ async def execute_retrieval(
         enforce_current_version = POLICY_CURRENT_VERSION in active_policies
         enforce_source_required = POLICY_SOURCE_REQUIRED in active_policies
 
-        ensure_builtin_operators_registered()
-        compiled = compile_pipeline(resolve_pipeline_reference(profile_definition, expected_kind="retrieve"))
+        release_version_key = (
+            f"id:{release_row.id}:{release_row.update_time.isoformat() if release_row.update_time else ''}"
+            if release_row is not None
+            else f"default:{hashlib.sha256(json.dumps(profile_definition, sort_keys=True, ensure_ascii=False, default=str).encode('utf-8')).hexdigest()[:16]}"
+        )
+        compiled = _get_compiled_retrieve_pipeline(
+            release_code=release_code,
+            release_version_key=release_version_key,
+            profile_name=resolved_profile,
+            profile_definition=profile_definition,
+        )
 
         normalized_tag_filters = list(tag_filters or [])
         db_lock = asyncio.Lock()
@@ -1339,19 +1604,25 @@ async def execute_retrieval(
 
         reranker_model = str(getattr(cfg, "MODEL_RERANKER_NAME", "") or "")
         embedding_model = explicit_embedding_model or "embedding-default"
-        db_synonyms = await load_kb_synonyms(
-            db,
-            tenant_id,
-            kb_id,
-            include_advisory=include_advisory_synonyms,
-            inherited_kb_ids=None,
-        )
-        certified_terms = await match_certified_terms_for_query(
+        compiled_vocab = await get_compiled_vocabulary(
             db,
             tenant_id=tenant_id,
             kb_id=kb_id,
-            query_text=query,
+            inherited_kb_ids=None,
+            include_advisory=include_advisory_synonyms,
         )
+        db_synonyms = {src: list(dsts) for src, dsts in compiled_vocab.synonym_map.items()}
+        if include_advisory_synonyms:
+            certified_vocab = await get_compiled_vocabulary(
+                db,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                inherited_kb_ids=None,
+                include_advisory=False,
+            )
+            certified_terms = _match_certified_terms_from_compiled(certified_vocab, query)
+        else:
+            certified_terms = _match_certified_terms_from_compiled(compiled_vocab, query)
         release_synonyms = release_definition.get("synonyms") if isinstance(release_definition, dict) else None
         config_synonyms = getattr(cfg, "KB_STATIC_SYNONYMS", None)
         merged_synonyms = _merge_synonym_maps(
@@ -1365,16 +1636,25 @@ async def execute_retrieval(
             await db.rollback()
         has_dense_recall = any(node.op.startswith("recall.dense@") for node in compiled.nodes.values())
         has_sparse_recall = any(node.op.startswith("recall.bm25@") for node in compiled.nodes.values())
-        query_dense_vector = None
-        embedding_degradation = None
+        query_dense_vector: list[float] | None = None
+        embedding_degradation: str | None = None
         if has_dense_recall:
-            query_dense_vector, embedding_degradation = await _resolve_online_query_dense_vector(
-                query=query,
-                model_gateway=active_model_gateway,
-                embedding_model=embedding_model,
-                query_instruction=query_instruction,
-                expected_dim=embedding_dim,
-            )
+            if precomputed_query_vector is not None:
+                vec_list = [float(v) for v in precomputed_query_vector]
+                if embedding_dim > 0 and len(vec_list) != embedding_dim:
+                    embedding_degradation = f"query_embedding_dimension_mismatch:expected={embedding_dim},actual={len(vec_list)}"
+                else:
+                    query_dense_vector = vec_list
+            elif precomputed_embedding_degradation is not None:
+                embedding_degradation = precomputed_embedding_degradation
+            else:
+                query_dense_vector, embedding_degradation = await _resolve_online_query_dense_vector(
+                    query=query,
+                    model_gateway=active_model_gateway,
+                    embedding_model=embedding_model,
+                    query_instruction=query_instruction,
+                    expected_dim=embedding_dim,
+                )
             if query_dense_vector is None and not vector_target.allow_lexical_fallback:
                 raise CustomException(
                     status_code=503,
