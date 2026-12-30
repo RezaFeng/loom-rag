@@ -107,22 +107,21 @@ def _detect_header_row_count(
     header_count = 1
     accumulated_hspan_cols = _has_horizontal_colspan(rows[0])
 
-    while header_count < capped_max:
+    while header_count < capped_max and accumulated_hspan_cols:
         candidate = rows[header_count]
         width = len(candidate)
-        row_has_explicit_vmerge = coord_set is not None and any((header_count, col_idx) in coord_set for col_idx in range(width))
-        if not accumulated_hspan_cols and not row_has_explicit_vmerge:
-            break
-
+        non_hspan_has_explicit_vmerge = coord_set is not None and any(
+            col_idx not in accumulated_hspan_cols and (header_count, col_idx) in coord_set for col_idx in range(width)
+        )
         has_sub_header_label = False
         outside_all_merged = True
 
         for col_idx in range(width):
             cell_val = candidate[col_idx].strip()
             is_vmerge = (coord_set is not None and (header_count, col_idx) in coord_set) or (allow_caret_sentinel and cell_val == CARET_ROWSPAN_SENTINEL)
-            if col_idx in accumulated_hspan_cols or row_has_explicit_vmerge:
+            if col_idx in accumulated_hspan_cols:
                 if cell_val and not is_vmerge:
-                    if not row_has_explicit_vmerge and _PURE_NUMERIC_LIKE_PATTERN.match(cell_val):
+                    if not non_hspan_has_explicit_vmerge and _PURE_NUMERIC_LIKE_PATTERN.match(cell_val):
                         outside_all_merged = False
                         break
                     has_sub_header_label = True

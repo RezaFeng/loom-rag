@@ -509,3 +509,32 @@ def test_pr30_ac05_scan_pdf_vision_crop_to_figure_parse_e2e() -> None:
     assert fig_node.asset_ref == f"assets/{cropped_asset.filename}"
     assert "系统数据流向图：采集节点经消息队列流向解析服务并写入检索索引" in fig_node.text
     assert any("采集节点经消息队列流向解析服务" in chunk.chunk_text for chunk in bundle.chunks)
+
+
+def test_generality_scale_invariant_pdf_line_merge_and_medium_font_not_bold() -> None:
+    """通用性回归：24pt 宽字距单栏标题合并为一行、10pt 双栏保持分栏、Medium(500) 字体不误判加粗。"""
+    from app.documents.decoders import _coalesce_pdfium_line_items
+    from app.documents.pdf_layout import _BOLD_FONT_NAME_RE
+
+    # 1) 24pt 单栏标题（高 34，两段间距 60 < 34*2.4=82）：应合并为完整标题
+    title_items = [
+        {"text": "第一章", "bbox": [120, 80, 260, 114]},
+        {"text": "总则", "bbox": [320, 80, 410, 114]},
+    ]
+    merged_title = _coalesce_pdfium_line_items(title_items)
+    assert len(merged_title) == 1
+    assert merged_title[0]["text"] == "第一章 总则"
+
+    # 2) 10pt 双栏正文（高 14，栏间距 45 > max(34, 14*2.4)=34）：不得跨栏合并
+    two_col_items = [
+        {"text": "Left column sentence", "bbox": [80, 200, 460, 214]},
+        {"text": "Right column sentence", "bbox": [505, 200, 890, 214]},
+    ]
+    kept_two_col = _coalesce_pdfium_line_items(two_col_items)
+    assert len(kept_two_col) == 2
+
+    # 3) 正文常用的 Medium(500) 字体不得误判为粗体，真正 Bold/SimHei 应命中
+    assert _BOLD_FONT_NAME_RE.search("NotoSansCJK-Medium") is None
+    assert _BOLD_FONT_NAME_RE.search("PingFangSC-Medium") is None
+    assert _BOLD_FONT_NAME_RE.search("NotoSansCJK-Bold") is not None
+    assert _BOLD_FONT_NAME_RE.search("SimHei") is not None

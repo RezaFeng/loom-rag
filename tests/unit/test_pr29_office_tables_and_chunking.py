@@ -704,3 +704,161 @@ def test_emf_vector_text_extraction_and_uncaptioned_photo_budget_fallback() -> N
     decisions, _ = plan_document_figure_budget([cand_photo], max_vision_elements=4, max_vlm_elements=0)
     assert decisions["photo-1"].tier == FigureTier.OCR_ONLY
     assert decisions["photo-1"].preferred_provider != "none"
+
+
+def test_generality_table_headers_ooxml_page_anchor_and_spatial_emf_wmf_dib() -> None:
+    """通用性回归：无横跨表头绝不误吞纵向合并数据行、OOXML 图表公式按真实页码锚定、Visio 空间 EMF / WMF / GDI DIB 通用提取。"""
+    import struct
+
+    from app.documents.figure_triage import extract_emf_embedded_png, extract_vector_metafile_text, is_attachment_filename_text
+    from app.documents.ooxml_enrich import extract_ooxml_chart_items, extract_ooxml_omath_items
+
+    # 1) 无横向 colspan 的数据表（col 0 从 row 0 起纵向合并 3 行）：不得误吞数据行为表头
+    headless_grid = TableGrid(
+        num_rows=3,
+        num_cols=3,
+        cells=(
+            TableCellSpec(row=0, col=0, row_span=3, col_span=1, text="准备阶段", is_header=False),
+            TableCellSpec(row=0, col=1, row_span=1, col_span=1, text="检查项A", is_header=False),
+            TableCellSpec(row=0, col=2, row_span=1, col_span=1, text="合格", is_header=False),
+            TableCellSpec(row=1, col=1, row_span=1, col_span=1, text="检查项B", is_header=False),
+            TableCellSpec(row=1, col=2, row_span=1, col_span=1, text="合格", is_header=False),
+            TableCellSpec(row=2, col=1, row_span=1, col_span=1, text="检查项C", is_header=False),
+            TableCellSpec(row=2, col=2, row_span=1, col_span=1, text="待复检", is_header=False),
+        ),
+    )
+    raw_h, exp_h, vm_h, caret_h = headless_grid.compile_inputs()
+    compiled_h = compile_logical_table(raw_h, explicit_header_rows=exp_h, vmerge_coords=vm_h, allow_caret_sentinel=caret_h)
+    assert compiled_h is not None
+    assert compiled_h.header_row_count == 1
+    assert len(compiled_h.logical_rows) == 2
+
+    # 2) 全宽单值横幅后紧跟纯数字数据行：不得把纯数字数据行吞进表头
+    banner_num_grid = TableGrid(
+        num_rows=3,
+        num_cols=3,
+        cells=(
+            TableCellSpec(row=0, col=0, row_span=1, col_span=3, text="季度指标汇总", is_header=False),
+            TableCellSpec(row=1, col=0, row_span=1, col_span=1, text="100", is_header=False),
+            TableCellSpec(row=1, col=1, row_span=1, col_span=1, text="200", is_header=False),
+            TableCellSpec(row=1, col=2, row_span=1, col_span=1, text="300", is_header=False),
+            TableCellSpec(row=2, col=0, row_span=1, col_span=1, text="400", is_header=False),
+            TableCellSpec(row=2, col=1, row_span=1, col_span=1, text="500", is_header=False),
+            TableCellSpec(row=2, col=2, row_span=1, col_span=1, text="600", is_header=False),
+        ),
+    )
+    raw_bn, exp_bn, vm_bn, caret_bn = banner_num_grid.compile_inputs()
+    compiled_bn = compile_logical_table(raw_bn, explicit_header_rows=exp_bn, vmerge_coords=vm_bn, allow_caret_sentinel=caret_bn)
+    assert compiled_bn is not None
+    assert compiled_bn.header_row_count == 1
+    assert len(compiled_bn.logical_rows) == 2
+
+    # 3) 多页 DOCX：第 2 页图与公式按 OPC 关系与分页符落到 page_no=2，而非硬塞 page_no=1
+    doc_rels = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rIdChart2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart" Target="charts/chart1.xml"/>
+    </Relationships>"""
+    doc_xml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+                xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+                xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"
+                xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">
+      <w:body>
+        <w:p><w:r><w:t>第一页概述</w:t></w:r></w:p>
+        <w:p><w:r><w:br w:type="page"/></w:r></w:p>
+        <w:p><w:r><w:t>第二页性能指标分析</w:t></w:r></w:p>
+        <w:p><w:r><w:drawing><c:chart r:id="rIdChart2"/></w:drawing></w:r></w:p>
+        <w:p><m:oMath><m:f><m:num><m:r><m:t>U</m:t></m:r></m:num><m:den><m:r><m:t>R</m:t></m:r></m:den></m:f></m:oMath></w:p>
+      </w:body>
+    </w:document>"""
+    chart_xml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"
+                  xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+      <c:chart>
+        <c:title><c:tx><c:rich><a:p><a:r><a:t>吞吐对比</a:t></a:r></a:p></c:rich></c:tx></c:title>
+        <c:plotArea><c:barChart><c:ser>
+          <c:tx><c:v>QPS</c:v></c:tx>
+          <c:cat><c:strRef><c:strCache><c:pt idx="0"><c:v>V1</c:v></c:pt><c:pt idx="1"><c:v>V2</c:v></c:pt></c:strCache></c:strRef></c:cat>
+          <c:val><c:numRef><c:numCache><c:pt idx="0"><c:v>100</c:v></c:pt><c:pt idx="1"><c:v>500</c:v></c:pt></c:numCache></c:numRef></c:val>
+        </c:ser></c:barChart></c:plotArea>
+      </c:chart>
+    </c:chartSpace>"""
+    multi_docx = _build_docx_bytes(doc_xml, doc_rels_xml=doc_rels, extra_parts={"word/charts/chart1.xml": chart_xml.encode("utf-8")}, include_numbering=False)
+    chart_items = extract_ooxml_chart_items(multi_docx)
+    math_items = extract_ooxml_omath_items(multi_docx)
+    assert len(chart_items) == 1
+    assert chart_items[0].page_no == 2
+    assert "第二页性能指标分析" in chart_items[0].anchor_text
+    assert len(math_items) == 1
+    assert math_items[0].page_no == 2
+    decoded_multi = decode_office(multi_docx, DocumentFormat.DOCX)
+    chart_nodes = [n for n in decoded_multi.root_nodes if n.meta.get("source") == "ooxml_chart"]
+    math_nodes = [n for n in decoded_multi.root_nodes if n.meta.get("source") == "ooxml_omath"]
+    assert len(chart_nodes) == 1
+    assert chart_nodes[0].page_no == 2
+    assert len(math_nodes) == 1
+    assert math_nodes[0].page_no == 2
+
+    # 4) 多框 Visio 空间 EMF（按 rclBounds 保留 | 与换行，不粘连成一串，也不误判为附件）
+    hdr = bytearray(88)
+    struct.pack_into("<II", hdr, 0, 1, 88)
+    struct.pack_into("<iiii", hdr, 8, 0, 0, 600, 300)
+    hdr[40:44] = b" EMF"
+    visio_emf = bytearray(hdr)
+    for left, top, right, bottom, label in [
+        (300, 20, 420, 44, "审核通过"),
+        (20, 20, 120, 44, "提交申请"),
+        (20, 140, 120, 164, "现场实施"),
+        (300, 140, 420, 164, "验收归档"),
+    ]:
+        enc = label.encode("utf-16-le")
+        padded = enc + b"\x00" * ((4 - (len(enc) % 4)) % 4)
+        rsize = 76 + len(padded)
+        rec = bytearray(rsize)
+        struct.pack_into("<II", rec, 0, 84, rsize)
+        struct.pack_into("<iiii", rec, 8, left, top, right, bottom)
+        struct.pack_into("<II", rec, 44, len(label), 76)
+        rec[76 : 76 + len(enc)] = enc
+        visio_emf.extend(rec)
+    visio_emf.extend(struct.pack("<IIIII", 14, 20, 0, 16, 20))
+    spatial_text = extract_vector_metafile_text(bytes(visio_emf), "image/x-emf")
+    assert spatial_text == "提交申请 | 审核通过\n现场实施 | 验收归档"
+    assert not is_attachment_filename_text(spatial_text)
+
+    # 5) 传统 WMF（META_EXTTEXTOUT 0x0A32，标准 18 字节 WMF 头）零成本文本抽取
+    wmf_hdr = struct.pack("<HHHIHIH", 1, 9, 0x0300, 30, 0, 16, 0)
+    txt_b = "流程步骤A".encode("gb18030")
+    txt_pad = txt_b + (b"\x00" if len(txt_b) % 2 else b"")
+    rec_bytes = 14 + len(txt_pad)
+    wmf_rec = struct.pack("<IHhhHH", rec_bytes // 2, 0x0A32, 20, 10, len(txt_b), 0) + txt_pad
+    wmf_eof = struct.pack("<IH", 3, 0)
+    wmf_raw = wmf_hdr + wmf_rec + wmf_eof
+    assert extract_vector_metafile_text(wmf_raw, "image/x-wmf") == "流程步骤A"
+
+    # 6) 经典 GDI EMF 内嵌 24-bit DIB（EMR_STRETCHDIBITS = 81）无损解包为 PNG
+    from PIL import Image
+
+    dib_buf = io.BytesIO()
+    Image.new("RGB", (64, 56), (12, 128, 220)).save(dib_buf, format="BMP")
+    bmp_full = dib_buf.getvalue()
+    pixel_off = struct.unpack_from("<I", bmp_full, 10)[0]
+    bmi_part = bmp_full[14:pixel_off]
+    bits_part = bmp_full[pixel_off:]
+    dib_hdr = bytearray(88)
+    struct.pack_into("<II", dib_hdr, 0, 1, 88)
+    struct.pack_into("<iiii", dib_hdr, 8, 0, 0, 64, 56)
+    dib_hdr[40:44] = b" EMF"
+    off_bmi = 80
+    off_bits = off_bmi + len(bmi_part)
+    dib_payload_len = off_bits + len(bits_part)
+    dib_rsize = (dib_payload_len + 3) & ~3
+    dib_rec = bytearray(dib_rsize)
+    struct.pack_into("<II", dib_rec, 0, 81, dib_rsize)
+    struct.pack_into("<IIII", dib_rec, 48, off_bmi, len(bmi_part), off_bits, len(bits_part))
+    dib_rec[off_bmi : off_bmi + len(bmi_part)] = bmi_part
+    dib_rec[off_bits : off_bits + len(bits_part)] = bits_part
+    gdi_emf = bytes(dib_hdr) + bytes(dib_rec) + struct.pack("<IIIII", 14, 20, 0, 16, 20)
+    unwrapped_dib = extract_emf_embedded_png(gdi_emf)
+    assert unwrapped_dib.startswith(b"\x89PNG\r\n\x1a\n")
+    with Image.open(io.BytesIO(unwrapped_dib)) as decoded_img:
+        assert decoded_img.size == (64, 56)

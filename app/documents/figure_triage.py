@@ -85,12 +85,21 @@ _PHOTO_CUE_PATTERN = re.compile(
 _WHITESPACE_COLLAPSE_PATTERN = re.compile(r"\s+")
 _SVG_TEXT_TAG_PATTERN = re.compile(r"<(?:text|tspan)\b[^>]*>(.*?)</(?:text|tspan)>", re.IGNORECASE | re.DOTALL)
 _HTML_TAG_STRIP_PATTERN = re.compile(r"<[^>]+>")
+_ATTACHMENT_FILENAME_PATTERN = re.compile(
+    r"^[^\r\n/\\]{1,160}\.(?:pdf|docx?|xlsx?|xlsb|pptx?|ods|csv|txt|zip|rar|7z|png|jpe?g|tiff?|webp)$",
+    re.IGNORECASE,
+)
 _PNG_SIG = b"\x89PNG\r\n\x1a\n"
 _PNG_IEND = b"IEND\xaeB`\x82"
 _EMF_MAX_RECORDS = 4_096
 _EMF_REC_GDICOMMENT = 70
+_EMF_REC_BITBLT = 76
+_EMF_REC_STRETCHBLT = 77
+_EMF_REC_STRETCHDIBITS = 81
 _EMF_REC_EXTTEXTOUTA = 83
 _EMF_REC_EXTTEXTOUTW = 84
+_WMF_META_TEXTOUT = 0x0521
+_WMF_META_EXTTEXTOUT = 0x0A32
 
 
 class FigureTier(StrEnum):
@@ -193,8 +202,19 @@ def _sniff_vector_metafile(image_bytes: bytes, mime_type: str) -> tuple[bool, in
     return False, 0, 0
 
 
+def _join_adjacent_text(left: str, right: str) -> str:
+    """将同行紧邻片段无缝拼接（英文词间补空格，中文直接相连）。"""
+    if not left:
+        return right
+    if not right:
+        return left
+    prev_ch = left[-1]
+    curr_ch = right[0]
+    return f"{left} {right}" if prev_ch.isascii() and prev_ch.isalnum() and curr_ch.isascii() and curr_ch.isalnum() else f"{left}{right}"
+
+
 def _join_vector_text_fragments(fragments: list[str]) -> str:
-    """合并 EMF/SVG 断行文本片段：去除相邻重复重影，中文直接拼接、英文保留空格。"""
+    """合并无坐标文本片段（如 SVG 标签）：去除相邻重复重影，中文直接拼接、英文保留空格。"""
     cleaned: list[str] = []
     for raw in fragments:
         item = _WHITESPACE_COLLAPSE_PATTERN.sub(" ", raw.replace("\x00", "")).strip()
@@ -207,20 +227,143 @@ def _join_vector_text_fragments(fragments: list[str]) -> str:
         return ""
     out = cleaned[0]
     for nxt in cleaned[1:]:
-        prev_ch = out[-1]
-        curr_ch = nxt[0]
-        out = f"{out} {nxt}" if prev_ch.isascii() and prev_ch.isalnum() and curr_ch.isascii() and curr_ch.isalnum() else f"{out}{nxt}"
+        out = _join_adjacent_text(out, nxt)
     return out.strip()
 
 
+def _assemble_spatial_vector_text(
+    runs: list[tuple[int, int, int, int, str]],
+    *,
+    metafile_width: int = 0,
+) -> str:
+    """按二维坐标 ``(left, top, right, bottom, text)`` 重排矢量图文字：同行紧邻拼接、同排分框 ``|`` 分隔、换行保行。"""
+    normalized: list[tuple[int, int, int, int, str]] = []
+    for left, top, right, bottom, raw in runs:
+        txt = _WHITESPACE_COLLAPSE_PATTERN.sub(" ", raw.replace("\x00", "")).strip()
+        if not txt:
+            continue
+        x0, x1 = (left, right) if right >= left else (right, left)
+        y0, y1 = (top, bottom) if bottom >= top else (bottom, top)
+        normalized.append((x0, y0, x1, y1, txt))
+    if not normalized:
+        return ""
+
+    # 无有效空间框时退化为顺序去重拼接
+    has_geometry = any((x1 > x0 or y1 > y0 or x0 != 0 or y0 != 0) for x0, y0, x1, y1, _t in normalized)
+    if not has_geometry:
+        return _join_vector_text_fragments([item[4] for item in normalized])
+
+    normalized.sort(key=lambda item: (item[1], item[0]))
+    rows: list[list[tuple[int, int, int, int, str]]] = []
+    for item in normalized:
+        x0, y0, x1, y1, txt = item
+        item_h = max(10, y1 - y0)
+        item_cy = (y0 + y1) * 0.5
+        placed = False
+        for row in rows:
+            # 去除同一位置的重影描边重复绘制
+            if any(abs(x0 - rx0) <= 4 and abs(y0 - ry0) <= 4 and rtxt == txt for rx0, ry0, _rx1, _ry1, rtxt in row):
+                placed = True
+                break
+            row_h = max(max(10, ry1 - ry0) for _rx0, ry0, _rx1, ry1, _rt in row)
+            row_cy = sum((ry0 + ry1) * 0.5 for _rx0, ry0, _rx1, ry1, _rt in row) / len(row)
+            if abs(item_cy - row_cy) <= max(row_h, item_h) * 0.65:
+                row.append(item)
+                placed = True
+                break
+        if not placed:
+            rows.append([item])
+
+    row_lines: list[str] = []
+    for row in rows:
+        row.sort(key=lambda item: item[0])
+        line_text = row[0][4]
+        prev_x1 = row[0][2]
+        prev_h = max(12, row[0][3] - row[0][1])
+        for x0, y0, x1, y1, txt in row[1:]:
+            if txt == line_text:
+                continue
+            gap = x0 - prev_x1
+            curr_h = max(12, y1 - y0)
+            box_sep_threshold = max(prev_h, curr_h) * 1.6
+            line_text = f"{line_text} | {txt}" if prev_x1 > 0 and x0 > prev_x1 and gap > box_sep_threshold else _join_adjacent_text(line_text, txt)
+            prev_x1 = max(prev_x1, x1)
+            prev_h = max(prev_h, curr_h)
+        if line_text.strip():
+            row_lines.append(line_text.strip())
+
+    if not row_lines:
+        return ""
+    if len(row_lines) == 1:
+        return row_lines[0]
+
+    # 窄图标附件名断行（如 2~3 行折行成单个带扩展名文件名）无缝还原为单行文件名；其余多行矢量图保留换行结构
+    if len(row_lines) <= 3 and (metafile_width <= 0 or metafile_width < 260) and all(" | " not in ln for ln in row_lines):
+        candidate_joined = row_lines[0]
+        for ln in row_lines[1:]:
+            candidate_joined = _join_adjacent_text(candidate_joined, ln)
+        if _ATTACHMENT_FILENAME_PATTERN.fullmatch(candidate_joined):
+            return candidate_joined
+
+    return "\n".join(row_lines)
+
+
+def _extract_wmf_text_runs(image_bytes: bytes) -> list[tuple[int, int, int, int, str]]:
+    """从传统 Windows Metafile（WMF）的 ``META_EXTTEXTOUT`` / ``META_TEXTOUT`` 记录提取带坐标文字。"""
+    offset = 0
+    if image_bytes.startswith(_WMF_PLACEABLE_MAGIC) and len(image_bytes) >= 40:
+        offset = 22
+    if offset + 18 > len(image_bytes):
+        return []
+    file_type, hdr_words = struct.unpack_from("<HH", image_bytes, offset)
+    if file_type not in (1, 2) or hdr_words != 9:
+        return []
+    offset += 18
+
+    runs: list[tuple[int, int, int, int, str]] = []
+    total = len(image_bytes)
+    records_seen = 0
+    while offset + 6 <= total and records_seen < _EMF_MAX_RECORDS:
+        size_words, func = struct.unpack_from("<IH", image_bytes, offset)
+        rec_bytes = size_words * 2
+        if rec_bytes < 6 or offset + rec_bytes > total:
+            break
+        records_seen += 1
+        if func == 0:
+            break
+        if func == _WMF_META_EXTTEXTOUT and rec_bytes >= 14:
+            y_pos, x_pos, byte_len, fw_opts = struct.unpack_from("<hhHH", image_bytes, offset + 6)
+            str_off = offset + 14 + (8 if (fw_opts & 0x0006) else 0)
+            if 0 < byte_len <= 2_000 and str_off + byte_len <= offset + rec_bytes:
+                txt = image_bytes[str_off : str_off + byte_len].decode("gb18030", errors="ignore")
+                runs.append((x_pos, y_pos, x_pos + max(12, byte_len * 8), y_pos + 16, txt))
+        elif func == _WMF_META_TEXTOUT and rec_bytes >= 12:
+            byte_len = struct.unpack_from("<H", image_bytes, offset + 6)[0]
+            padded_len = byte_len + (byte_len & 1)
+            str_off = offset + 8
+            if 0 < byte_len <= 2_000 and str_off + padded_len + 4 <= offset + rec_bytes:
+                txt = image_bytes[str_off : str_off + byte_len].decode("gb18030", errors="ignore")
+                y_pos, x_pos = struct.unpack_from("<hh", image_bytes, str_off + padded_len)
+                runs.append((x_pos, y_pos, x_pos + max(12, byte_len * 8), y_pos + 16, txt))
+        offset += rec_bytes
+    return runs
+
+
+def is_attachment_filename_text(text: str) -> bool:
+    """判断提取出的单行矢量图文字是否为标准内嵌附件文件名。"""
+    cleaned = text.strip()
+    return bool(cleaned and "\n" not in cleaned and _ATTACHMENT_FILENAME_PATTERN.fullmatch(cleaned))
+
+
 def extract_vector_metafile_text(image_bytes: bytes, mime_type: str = "") -> str:
-    """零成本提取 EMF（``EMR_EXTTEXTOUTW/A``）与 SVG（``<text>``）矢量图元内嵌文字或附件名。"""
+    """零成本提取 EMF（``EMR_EXTTEXTOUTW/A``）、WMF（``META_EXTTEXTOUT/TEXTOUT``）与 SVG（``<text>``）内嵌文字。"""
     if not image_bytes:
         return ""
     norm_mime = mime_type.lower().strip()
     is_emf = (len(image_bytes) >= 44 and image_bytes[:4] == b"\x01\x00\x00\x00" and image_bytes[40:44] == b" EMF") or "emf" in norm_mime
     if is_emf and len(image_bytes) >= 44 and image_bytes[:4] == b"\x01\x00\x00\x00":
-        fragments: list[str] = []
+        _, mf_w, _mf_h = _sniff_vector_metafile(image_bytes, mime_type)
+        runs: list[tuple[int, int, int, int, str]] = []
         offset = 0
         total = len(image_bytes)
         records_seen = 0
@@ -230,18 +373,27 @@ def extract_vector_metafile_text(image_bytes: bytes, mime_type: str = "") -> str
                 break
             records_seen += 1
             if rtype == _EMF_REC_EXTTEXTOUTW and rsize >= 76:
+                b_left, b_top, b_right, b_bottom = struct.unpack_from("<iiii", image_bytes, offset + 8)
                 nchars, off_str = struct.unpack_from("<II", image_bytes, offset + 44)
                 byte_len = nchars * 2
                 if 0 < nchars <= 2_000 and 44 <= off_str and off_str + byte_len <= rsize:
                     raw_text = image_bytes[offset + off_str : offset + off_str + byte_len].decode("utf-16-le", errors="ignore")
-                    fragments.append(raw_text)
+                    runs.append((b_left, b_top, b_right, b_bottom, raw_text))
             elif rtype == _EMF_REC_EXTTEXTOUTA and rsize >= 76:
+                b_left, b_top, b_right, b_bottom = struct.unpack_from("<iiii", image_bytes, offset + 8)
                 nchars, off_str = struct.unpack_from("<II", image_bytes, offset + 44)
                 if 0 < nchars <= 2_000 and 44 <= off_str and off_str + nchars <= rsize:
                     raw_text = image_bytes[offset + off_str : offset + off_str + nchars].decode("gb18030", errors="ignore")
-                    fragments.append(raw_text)
+                    runs.append((b_left, b_top, b_right, b_bottom, raw_text))
             offset += rsize
-        return _join_vector_text_fragments(fragments)
+        return _assemble_spatial_vector_text(runs, metafile_width=mf_w)
+
+    is_wmf = image_bytes.startswith(_WMF_PLACEABLE_MAGIC) or image_bytes.startswith(_WMF_STD_HEADERS) or "wmf" in norm_mime
+    if is_wmf:
+        _, mf_w, _mf_h = _sniff_vector_metafile(image_bytes, mime_type)
+        wmf_runs = _extract_wmf_text_runs(image_bytes)
+        if wmf_runs:
+            return _assemble_spatial_vector_text(wmf_runs, metafile_width=mf_w)
 
     head = image_bytes[:1024].lstrip()
     is_svg = "svg" in norm_mime or head.startswith(b"<svg") or (head.startswith(b"<?xml") and b"<svg" in head)
@@ -252,8 +404,24 @@ def extract_vector_metafile_text(image_bytes: bytes, mime_type: str = "") -> str
     return ""
 
 
+def _decode_gdi_dib_to_png(bmi_bytes: bytes, bits_bytes: bytes, *, min_side_px: int) -> bytes:
+    """将 EMF 内嵌的经典 GDI DIB（BITMAPINFO + 像素位）封装为 BMP 并由 Pillow 转为 PNG。"""
+    if len(bmi_bytes) < 40 or not bits_bytes:
+        return b""
+    file_size = 14 + len(bmi_bytes) + len(bits_bytes)
+    pixel_offset = 14 + len(bmi_bytes)
+    bmp_bytes = b"BM" + struct.pack("<IHHI", file_size, 0, 0, pixel_offset) + bmi_bytes + bits_bytes
+    with contextlib.suppress(Exception), Image.open(io.BytesIO(bmp_bytes)) as img:
+        if img.width >= min_side_px and img.height >= min_side_px and (img.width * img.height) <= DEFAULT_MAX_FIGURE_PIXELS:
+            out_buf = io.BytesIO()
+            rgb = _composite_to_rgb_white(img)
+            rgb.save(out_buf, format="PNG")
+            return out_buf.getvalue()
+    return b""
+
+
 def extract_emf_embedded_png(image_bytes: bytes, *, min_side_px: int = DEFAULT_MIN_SIDE_PX) -> bytes:
-    """从 EMF+ 双模态图元（``EMR_GDICOMMENT``）中解包内嵌 PNG 光栅流，供视觉模型直接识别。"""
+    """从 EMF+（``EMR_GDICOMMENT`` PNG）或经典 GDI EMF（``EMR_STRETCHDIBITS``/``BITBLT`` DIB）解包光栅图。"""
     if len(image_bytes) < 44 or image_bytes[:4] != b"\x01\x00\x00\x00" or image_bytes[40:44] != b" EMF":
         return b""
     offset = 0
@@ -274,6 +442,16 @@ def extract_emf_embedded_png(image_bytes: bytes, *, min_side_px: int = DEFAULT_M
                     with contextlib.suppress(Exception), Image.open(io.BytesIO(png_bytes)) as img:
                         if img.width >= min_side_px and img.height >= min_side_px:
                             return png_bytes
+        elif rtype in (_EMF_REC_STRETCHDIBITS, _EMF_REC_BITBLT, _EMF_REC_STRETCHBLT):
+            dib_hdr_offset = 48 if rtype == _EMF_REC_STRETCHDIBITS else (84 if rtype == _EMF_REC_BITBLT else 92)
+            if rsize >= dib_hdr_offset + 16:
+                off_bmi, cb_bmi, off_bits, cb_bits = struct.unpack_from("<IIII", image_bytes, offset + dib_hdr_offset)
+                if cb_bmi >= 40 and cb_bits > 0 and off_bmi + cb_bmi <= rsize and off_bits + cb_bits <= rsize:
+                    bmi_bytes = image_bytes[offset + off_bmi : offset + off_bmi + cb_bmi]
+                    bits_bytes = image_bytes[offset + off_bits : offset + off_bits + cb_bits]
+                    png_bytes = _decode_gdi_dib_to_png(bmi_bytes, bits_bytes, min_side_px=min_side_px)
+                    if png_bytes:
+                        return png_bytes
         offset += rsize
     return b""
 
@@ -1104,6 +1282,7 @@ __all__ = [
     "classify_figure_tier",
     "extract_emf_embedded_png",
     "extract_vector_metafile_text",
+    "is_attachment_filename_text",
     "plan_document_figure_budget",
     "prepare_vlm_image_bytes",
 ]

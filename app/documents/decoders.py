@@ -36,7 +36,7 @@ from python_calamine import CalamineWorkbook, SheetVisibleEnum
 
 from app.core.custom_exception import CustomException
 from app.core.enums import BBoxPrecision, ContentLayer
-from app.documents.ooxml_enrich import extract_ooxml_chart_tables, extract_ooxml_omath_latex
+from app.documents.ooxml_enrich import extract_ooxml_chart_items, extract_ooxml_omath_items
 from app.documents.pdf_layout import (
     extract_pdf_page_embedded_images,
     extract_pdf_three_line_tables,
@@ -1203,7 +1203,8 @@ def _coalesce_pdfium_line_items(raw_items: list[dict[str, Any]]) -> list[dict[st
         cur_cy = (bbox[1] + bbox[3]) / 2.0
         same_line = abs(cur_cy - prev_cy) <= max(prev_h, cur_h) * 0.65
         gap = bbox[0] - pb[2]
-        if same_line and bbox[0] >= pb[0] - 15 and gap < 35:
+        max_merge_gap = max(34, min(115, round(max(prev_h, cur_h) * 2.4)))
+        if same_line and bbox[0] >= pb[0] - 15 and gap < max_merge_gap:
             sep = " " if gap > 14 else ""
             prev["text"] = f"{prev['text']}{sep}{txt}"
             prev["bbox"] = [min(pb[0], bbox[0]), min(pb[1], bbox[1]), max(pb[2], bbox[2]), max(pb[3], bbox[3])]
@@ -2701,14 +2702,40 @@ def decode_office(
         next_page_no = section_end_page + 1
 
     if doc_format in (DocumentFormat.DOCX, DocumentFormat.XLSX, DocumentFormat.PPTX):
-        target_page = builder.pages[0] if builder.pages else None
-        target_page_no = target_page.page_no if target_page is not None else 1
-        enriched_texts: list[str] = []
+        pages_by_no: dict[int, DocumentPage] = {pg.page_no: pg for pg in builder.pages}
+        max_page_no = max(pages_by_no.keys(), default=1)
+        enriched_by_page: dict[int, list[str]] = {}
+
+        def _insert_enriched_node(node: DOMNode, anchor_text: str) -> None:
+            clean_anchor = re.sub(r"\s+", " ", anchor_text).strip()
+            insert_idx: int | None = None
+            if clean_anchor:
+                for idx in range(len(builder.nodes) - 1, -1, -1):
+                    existing = builder.nodes[idx]
+                    if existing.page_no != node.page_no or existing.layer != ContentLayer.BODY:
+                        continue
+                    existing_txt = re.sub(r"\s+", " ", existing.title or existing.text).strip()
+                    if existing_txt and (clean_anchor in existing_txt or existing_txt in clean_anchor):
+                        insert_idx = idx + 1
+                        break
+            if insert_idx is None:
+                for idx in range(len(builder.nodes) - 1, -1, -1):
+                    if builder.nodes[idx].page_no == node.page_no and builder.nodes[idx].layer == ContentLayer.BODY:
+                        insert_idx = idx + 1
+                        break
+            if insert_idx is not None:
+                builder.nodes.insert(insert_idx, node)
+            else:
+                builder.add_node(node)
+
         try:
-            for chart_idx, (chart_title, chart_rows) in enumerate(extract_ooxml_chart_tables(raw_bytes), start=1):
+            for chart_idx, chart_item in enumerate(extract_ooxml_chart_items(raw_bytes), start=1):
+                chart_title = chart_item.title
+                chart_rows = chart_item.rows
                 if not chart_rows:
                     continue
-                payload_sig = f"chart:{chart_idx}:{chart_title}:{'|'.join(','.join(r) for r in chart_rows)}".encode()
+                target_page_no = max(1, min(max_page_no, int(chart_item.page_no)))
+                payload_sig = f"chart:{chart_idx}:{target_page_no}:{chart_title}:{'|'.join(','.join(r) for r in chart_rows)}".encode()
                 digest = hashlib.sha256(payload_sig).hexdigest()
                 asset_id = f"chart_{digest[:16]}"
                 if asset_id not in builder.assets:
@@ -2755,13 +2782,15 @@ def decode_office(
                 )
                 chart_node.text = f"图表《{chart_title}》\n{table_text}" if chart_title else table_text
                 chart_node.table_grid = chart_grid
-                builder.add_node(chart_node)
-                enriched_texts.append(chart_node.text)
+                _insert_enriched_node(chart_node, chart_item.anchor_text)
+                enriched_by_page.setdefault(target_page_no, []).append(chart_node.text)
         except Exception as exc:  # noqa: BLE001
             logger.debug("OOXML 图表补充提取失败: {}", exc)
 
         try:
-            for latex in extract_ooxml_omath_latex(raw_bytes):
+            for math_item in extract_ooxml_omath_items(raw_bytes):
+                latex = math_item.latex
+                target_page_no = max(1, min(max_page_no, int(math_item.page_no)))
                 digest = hashlib.sha256(f"math:{latex}".encode()).hexdigest()
                 asset_id = f"math_{digest[:16]}"
                 if asset_id not in builder.assets:
@@ -2784,15 +2813,17 @@ def decode_office(
                     meta={"source": "ooxml_omath", "math_latex": latex, "zero_cost_xml": True},
                 )
                 math_node.text = f"公式: {latex}"
-                builder.add_node(math_node)
-                enriched_texts.append(math_node.text)
+                _insert_enriched_node(math_node, math_item.anchor_text)
+                enriched_by_page.setdefault(target_page_no, []).append(math_node.text)
         except Exception as exc:  # noqa: BLE001
             logger.debug("OOXML 公式补充提取失败: {}", exc)
 
-        if enriched_texts and target_page is not None:
-            merged_text = "\n".join(part for part in (target_page.raw_text, *enriched_texts) if part.strip())
-            target_page.raw_text = merged_text
-            target_page.visible_char_count = _count_visible_chars(merged_text)
+        for pno, parts in enriched_by_page.items():
+            page_obj = pages_by_no.get(pno)
+            if page_obj is not None and parts:
+                merged_text = "\n".join(part for part in (page_obj.raw_text, *parts) if part.strip())
+                page_obj.raw_text = merged_text
+                page_obj.visible_char_count = _count_visible_chars(merged_text)
 
     if not doc_title:
         for node in builder.nodes:

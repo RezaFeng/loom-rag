@@ -34,7 +34,7 @@ GUTTER_MAX_CROSSING_RATIO = 0.05
 
 _FORCE_BOLD_FLAG = 0x40000
 _BOLD_FONT_NAME_RE = re.compile(
-    r"(?:bold|heavy|black|demi|semibold|simhei|heiti|medium)",
+    r"(?:bold|heavy|black|demi|semibold|extrabold|ultrabold|simhei|heiti|fzhei)",
     re.IGNORECASE,
 )
 _SENTENCE_PUNCT_TOKENS: tuple[str, ...] = ("。", "！", "？", ". ", "! ", "? ")

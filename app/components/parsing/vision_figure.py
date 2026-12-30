@@ -18,6 +18,7 @@ from app.documents.figure_triage import (
     build_figure_prompt,
     extract_emf_embedded_png,
     extract_vector_metafile_text,
+    is_attachment_filename_text,
     plan_document_figure_budget,
     prepare_vlm_image_bytes,
 )
@@ -204,7 +205,12 @@ async def run_vision_figure_parse(
                 else:
                     vec_text = extract_vector_metafile_text(cand.image_bytes, cand.mime_type)
                     if vec_text:
-                        resolved_text_by_asset[cand.asset_id] = f"[内嵌矢量图/附件: {vec_text}]"
+                        if is_attachment_filename_text(vec_text):
+                            resolved_text_by_asset[cand.asset_id] = f"[内嵌附件: {vec_text}]"
+                        elif "\n" in vec_text:
+                            resolved_text_by_asset[cand.asset_id] = f"[矢量图文字]\n{vec_text}"
+                        else:
+                            resolved_text_by_asset[cand.asset_id] = f"[矢量图文字] {vec_text}"
                 element_resolved_total += 1
                 continue
             if decision.preferred_provider in (None, "none"):

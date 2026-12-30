@@ -7,15 +7,17 @@
 from __future__ import annotations
 
 import io
+import posixpath
 import re
 import zipfile
+from dataclasses import dataclass
 from typing import Any
 
 from loguru import logger
 from lxml import etree as lxml_etree
 
 _CHART_MEMBER_PATTERN = re.compile(r"^(?:word|xl|ppt)/charts/chart\d*\.xml$", re.IGNORECASE)
-_SLIDE_MEMBER_PATTERN = re.compile(r"^ppt/slides/slide\d+\.xml$", re.IGNORECASE)
+_SLIDE_MEMBER_PATTERN = re.compile(r"^ppt/slides/slide(\d+)\.xml$", re.IGNORECASE)
 _NATURAL_NUM_PATTERN = re.compile(r"(\d+)")
 _UNSAFE_XML_DECL_PATTERN = re.compile(rb"<!(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
 
@@ -25,9 +27,32 @@ _ZIP_CHUNK_SIZE = 65536
 _NS_CHART = "http://schemas.openxmlformats.org/drawingml/2006/chart"
 _NS_DRAWING = "http://schemas.openxmlformats.org/drawingml/2006/main"
 _NS_MATH = "http://schemas.openxmlformats.org/officeDocument/2006/math"
+_NS_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+_NS_WORD = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+_NS_SPREADSHEET = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 
-_CHART_NS_MAP: dict[str, str] = {"c": _NS_CHART, "a": _NS_DRAWING}
+_CHART_NS_MAP: dict[str, str] = {"c": _NS_CHART, "a": _NS_DRAWING, "r": _NS_REL}
 _MATH_NS_MAP: dict[str, str] = {"m": _NS_MATH}
+
+
+@dataclass(frozen=True, slots=True)
+class EnrichedChartItem:
+    """带精确页码与前文锚点的 OOXML 原生图表直提结果。"""
+
+    title: str
+    rows: list[list[str]]
+    page_no: int = 1
+    anchor_text: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class EnrichedMathItem:
+    """带精确页码与前文锚点的 OOXML 复杂 OMML 公式直提结果。"""
+
+    latex: str
+    page_no: int = 1
+    anchor_text: str = ""
+
 
 _COMPLEX_OMATH_TAGS: frozenset[str] = frozenset({"f", "sSup", "sSub", "sSubSup", "rad", "nary"})
 _NARY_LATEX_MAP: dict[str, str] = {
@@ -167,26 +192,153 @@ def _parse_chart_xml(root: Any) -> tuple[str, list[list[str]]] | None:
     return title, rows
 
 
-def extract_ooxml_chart_tables(raw_bytes: bytes) -> list[tuple[str, list[list[str]]]]:
-    """扫描 OOXML 容器内 ``(word|xl|ppt)/charts/chart*.xml`` 并提取图表标题与数值二维表。"""
+def _parse_rels_map(zf: zipfile.ZipFile, info_by_name: dict[str, zipfile.ZipInfo], rels_path: str) -> dict[str, str]:
+    """解析 OPC ``*.rels`` 文件并返回 ``{rId: 规范化 ZIP 内路径}`` 映射。"""
+    info = info_by_name.get(rels_path)
+    if info is None:
+        return {}
+    root = _parse_xml_safe(_read_zip_member_bounded(zf, info))
+    if root is None:
+        return {}
+    rels_dir = posixpath.dirname(rels_path)
+    owner_dir = posixpath.dirname(rels_dir) if posixpath.basename(rels_dir) == "_rels" else rels_dir
+    mapping: dict[str, str] = {}
+    for elem in root:
+        if _local_tag(elem) != "Relationship":
+            continue
+        rid = str(elem.get("Id") or "").strip()
+        target = str(elem.get("Target") or "").strip()
+        target_mode = str(elem.get("TargetMode") or "").strip().lower()
+        if not rid or not target or target_mode == "external":
+            continue
+        resolved = target.lstrip("/") if target.startswith("/") else posixpath.normpath(posixpath.join(owner_dir, target))
+        mapping[rid] = resolved
+    return mapping
+
+
+def _rels_path_for(member_path: str) -> str:
+    """返回指定 OPC 成员对应的 ``_rels/<name>.rels`` 路径。"""
+    folder = posixpath.dirname(member_path)
+    base = posixpath.basename(member_path)
+    return posixpath.join(folder, "_rels", f"{base}.rels") if folder else posixpath.join("_rels", f"{base}.rels")
+
+
+def _paragraph_plain_text(elem: Any) -> str:
+    """提取 Word/PPT XML 段落内的可见文本，用于定位相邻节点锚点。"""
+    parts = [node.text for node in elem.iter() if _local_tag(node) == "t" and node.text]
+    return re.sub(r"\s+", " ", "".join(parts)).strip()
+
+
+def _resolve_chart_locations_from_zip(
+    zf: zipfile.ZipFile,
+    info_by_name: dict[str, zipfile.ZipInfo],
+) -> dict[str, tuple[int, str]]:
+    """基于 OPC 关系图将 ``chart*.xml`` 路径映射到精确 ``(page_no, anchor_text)``。"""
+    locations: dict[str, tuple[int, str]] = {}
+
+    # 1) DOCX: 沿 word/document.xml 正文顺序追踪分页符、分节符与前导锚点文本
+    if "word/document.xml" in info_by_name:
+        doc_rels = _parse_rels_map(zf, info_by_name, "word/_rels/document.xml.rels")
+        doc_root = _parse_xml_safe(_read_zip_member_bounded(zf, info_by_name["word/document.xml"]))
+        body = next((c for c in doc_root if _local_tag(c) == "body"), None) if doc_root is not None else None
+        if body is not None:
+            current_page = 1
+            has_content_on_page = False
+            last_anchor = ""
+            for child in body:
+                tag = _local_tag(child)
+                if tag == "p":
+                    has_page_break = any(_local_tag(br) == "br" and (br.get(f"{{{_NS_WORD}}}type") or br.get("type")) == "page" for br in child.iter())
+                    if has_page_break and has_content_on_page:
+                        current_page += 1
+                        has_content_on_page = False
+                    for chart_ref in child.xpath(".//c:chart", namespaces=_CHART_NS_MAP):
+                        rid = str(chart_ref.get(f"{{{_NS_REL}}}id") or chart_ref.get("id") or "").strip()
+                        target = doc_rels.get(rid)
+                        if target and target not in locations:
+                            locations[target] = (current_page, last_anchor)
+                    txt = _paragraph_plain_text(child)
+                    if txt:
+                        last_anchor = txt
+                        has_content_on_page = True
+                    p_pr = next((sub for sub in child if _local_tag(sub) == "pPr"), None)
+                    if p_pr is not None and any(_local_tag(sub) == "sectPr" for sub in p_pr):
+                        current_page += 1
+                        has_content_on_page = False
+                elif tag == "tbl":
+                    for chart_ref in child.xpath(".//c:chart", namespaces=_CHART_NS_MAP):
+                        rid = str(chart_ref.get(f"{{{_NS_REL}}}id") or chart_ref.get("id") or "").strip()
+                        target = doc_rels.get(rid)
+                        if target and target not in locations:
+                            locations[target] = (current_page, last_anchor)
+                    has_content_on_page = True
+
+    # 2) PPTX: slide{N}.xml -> _rels/slide{N}.xml.rels -> chart*.xml
+    for name in sorted(info_by_name.keys(), key=_natural_sort_key):
+        m_slide = _SLIDE_MEMBER_PATTERN.match(name)
+        if not m_slide:
+            continue
+        slide_no = max(1, int(m_slide.group(1)))
+        slide_rels = _parse_rels_map(zf, info_by_name, _rels_path_for(name))
+        for target in slide_rels.values():
+            if _CHART_MEMBER_PATTERN.match(target) and target not in locations:
+                locations[target] = (slide_no, "")
+
+    # 3) XLSX: workbook.xml 顺序 -> worksheet._rels -> drawing._rels -> chart*.xml
+    if "xl/workbook.xml" in info_by_name:
+        wb_rels = _parse_rels_map(zf, info_by_name, "xl/_rels/workbook.xml.rels")
+        wb_root = _parse_xml_safe(_read_zip_member_bounded(zf, info_by_name["xl/workbook.xml"]))
+        if wb_root is not None:
+            sheet_elems = wb_root.xpath(".//*[local-name()='sheets']/*[local-name()='sheet']")
+            for sheet_idx, sheet_el in enumerate(sheet_elems, start=1):
+                rid = str(sheet_el.get(f"{{{_NS_REL}}}id") or sheet_el.get("id") or "").strip()
+                sheet_name = str(sheet_el.get("name") or "").strip()
+                sheet_path = wb_rels.get(rid)
+                if not sheet_path:
+                    continue
+                sheet_rels = _parse_rels_map(zf, info_by_name, _rels_path_for(sheet_path))
+                for rel_target in sheet_rels.values():
+                    if _CHART_MEMBER_PATTERN.match(rel_target) and rel_target not in locations:
+                        locations[rel_target] = (sheet_idx, sheet_name)
+                    elif rel_target.lower().endswith(".xml") and "/drawings/" in rel_target.lower():
+                        draw_rels = _parse_rels_map(zf, info_by_name, _rels_path_for(rel_target))
+                        for draw_target in draw_rels.values():
+                            if _CHART_MEMBER_PATTERN.match(draw_target) and draw_target not in locations:
+                                locations[draw_target] = (sheet_idx, sheet_name)
+
+    return locations
+
+
+def extract_ooxml_chart_items(raw_bytes: bytes) -> list[EnrichedChartItem]:
+    """扫描 OOXML 容器内图表并按 OPC 关系图解析精确页码（幻灯片/工作表/Word 逻辑页）与前文锚点。"""
     if not raw_bytes:
         return []
-    results: list[tuple[str, list[list[str]]]] = []
+    results: list[EnrichedChartItem] = []
     try:
         with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
-            chart_infos = [info for info in zf.infolist() if _CHART_MEMBER_PATTERN.match(info.filename)]
-            chart_infos.sort(key=lambda info: _natural_sort_key(info.filename))
+            info_by_name = {info.filename: info for info in zf.infolist() if not info.is_dir()}
+            locations = _resolve_chart_locations_from_zip(zf, info_by_name)
+            chart_infos = [info for name, info in info_by_name.items() if _CHART_MEMBER_PATTERN.match(name)]
+            chart_infos.sort(key=lambda info: (locations.get(info.filename, (1, ""))[0], _natural_sort_key(info.filename)))
             for info in chart_infos:
                 xml_bytes = _read_zip_member_bounded(zf, info)
                 root = _parse_xml_safe(xml_bytes)
                 if root is None:
                     continue
                 parsed = _parse_chart_xml(root)
-                if parsed is not None:
-                    results.append(parsed)
+                if parsed is None:
+                    continue
+                chart_title, chart_rows = parsed
+                page_no, anchor_text = locations.get(info.filename, (1, ""))
+                results.append(EnrichedChartItem(title=chart_title, rows=chart_rows, page_no=page_no, anchor_text=anchor_text))
     except Exception as exc:  # noqa: BLE001
         logger.debug("OOXML 图表直提跳过: {}", exc)
     return results
+
+
+def extract_ooxml_chart_tables(raw_bytes: bytes) -> list[tuple[str, list[list[str]]]]:
+    """扫描 OOXML 容器内 ``(word|xl|ppt)/charts/chart*.xml`` 并提取图表标题与数值二维表。"""
+    return [(item.title, item.rows) for item in extract_ooxml_chart_items(raw_bytes)]
 
 
 def _find_math_child(elem: Any, local_name: str) -> Any | None:
@@ -331,33 +483,91 @@ def _extract_omath_from_root(root: Any) -> list[str]:
     return formulas
 
 
-def extract_ooxml_omath_latex(raw_bytes: bytes) -> list[str]:
-    """扫描 OOXML 文档内含复杂结构的 ``<m:oMath>`` 公式并转写为去重保序的 LaTeX 列表。"""
+def extract_ooxml_omath_items(raw_bytes: bytes) -> list[EnrichedMathItem]:
+    """扫描 OOXML 复杂 ``<m:oMath>`` 公式并附带精确逻辑页码（Word 分页/PPT 幻灯片）与前文锚点。"""
     if not raw_bytes:
         return []
-    formulas: list[str] = []
-    seen: set[str] = set()
+    items: list[EnrichedMathItem] = []
+    seen: set[tuple[int, str]] = set()
     try:
         with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
-            target_infos = [info for info in zf.infolist() if info.filename == "word/document.xml" or _SLIDE_MEMBER_PATTERN.match(info.filename)]
-            target_infos.sort(key=lambda info: _natural_sort_key(info.filename))
-            for info in target_infos:
+            info_by_name = {info.filename: info for info in zf.infolist() if not info.is_dir()}
+            if "word/document.xml" in info_by_name:
+                xml_bytes = _read_zip_member_bounded(zf, info_by_name["word/document.xml"])
+                if b"oMath" in xml_bytes:
+                    root = _parse_xml_safe(xml_bytes)
+                    body = next((c for c in root if _local_tag(c) == "body"), None) if root is not None else None
+                    if body is not None:
+                        current_page = 1
+                        has_content_on_page = False
+                        last_anchor = ""
+                        for child in body:
+                            tag = _local_tag(child)
+                            if tag == "p":
+                                has_page_break = any(
+                                    _local_tag(br) == "br" and (br.get(f"{{{_NS_WORD}}}type") or br.get("type")) == "page" for br in child.iter()
+                                )
+                                if has_page_break and has_content_on_page:
+                                    current_page += 1
+                                    has_content_on_page = False
+                                for latex in _extract_omath_from_root(child):
+                                    key = (current_page, latex)
+                                    if key not in seen:
+                                        seen.add(key)
+                                        items.append(EnrichedMathItem(latex=latex, page_no=current_page, anchor_text=last_anchor))
+                                txt = _paragraph_plain_text(child)
+                                if txt:
+                                    last_anchor = txt
+                                    has_content_on_page = True
+                                p_pr = next((sub for sub in child if _local_tag(sub) == "pPr"), None)
+                                if p_pr is not None and any(_local_tag(sub) == "sectPr" for sub in p_pr):
+                                    current_page += 1
+                                    has_content_on_page = False
+                            elif tag == "tbl":
+                                for latex in _extract_omath_from_root(child):
+                                    key = (current_page, latex)
+                                    if key not in seen:
+                                        seen.add(key)
+                                        items.append(EnrichedMathItem(latex=latex, page_no=current_page, anchor_text=last_anchor))
+                                has_content_on_page = True
+
+            slide_infos = [info for name, info in info_by_name.items() if _SLIDE_MEMBER_PATTERN.match(name)]
+            slide_infos.sort(key=lambda info: _natural_sort_key(info.filename))
+            for info in slide_infos:
                 xml_bytes = _read_zip_member_bounded(zf, info)
                 if b"oMath" not in xml_bytes:
                     continue
                 root = _parse_xml_safe(xml_bytes)
                 if root is None:
                     continue
+                m_slide = _SLIDE_MEMBER_PATTERN.match(info.filename)
+                slide_no = max(1, int(m_slide.group(1))) if m_slide else 1
                 for latex in _extract_omath_from_root(root):
-                    if latex not in seen:
-                        seen.add(latex)
-                        formulas.append(latex)
+                    key = (slide_no, latex)
+                    if key not in seen:
+                        seen.add(key)
+                        items.append(EnrichedMathItem(latex=latex, page_no=slide_no, anchor_text=""))
     except Exception as exc:  # noqa: BLE001
         logger.debug("OOXML 公式直提跳过: {}", exc)
+    return items
+
+
+def extract_ooxml_omath_latex(raw_bytes: bytes) -> list[str]:
+    """扫描 OOXML 文档内含复杂结构的 ``<m:oMath>`` 公式并转写为去重保序的 LaTeX 列表。"""
+    formulas: list[str] = []
+    seen: set[str] = set()
+    for item in extract_ooxml_omath_items(raw_bytes):
+        if item.latex not in seen:
+            seen.add(item.latex)
+            formulas.append(item.latex)
     return formulas
 
 
 __all__ = [
+    "EnrichedChartItem",
+    "EnrichedMathItem",
+    "extract_ooxml_chart_items",
     "extract_ooxml_chart_tables",
+    "extract_ooxml_omath_items",
     "extract_ooxml_omath_latex",
 ]
