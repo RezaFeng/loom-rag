@@ -22,6 +22,9 @@ class KbTableMeta(CustomBaseModel):
     __table_args__ = (
         UniqueConstraint("table_uid", name="uq_kb_tables_meta_table_uid"),
         Index("idx_kb_tables_meta_scope_doc_ver", "tenant_id", "kb_id", "doc_uid", "doc_version"),
+        Index("idx_kb_tables_meta_build_uid", "build_uid"),
+        Index("idx_kb_tables_meta_scope_build", "tenant_id", "kb_id", "build_uid"),
+        Index("idx_kb_tables_meta_parquet_key", "parquet_object_key"),
         {
             "comment": "结构化表格目录与 Parquet 索引元数据表",
         },

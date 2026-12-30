@@ -8,17 +8,19 @@ import hashlib
 import json
 import uuid
 from collections.abc import Collection, Mapping
+from datetime import datetime
 from typing import Any, cast
 
-from sqlalchemy import delete, func, or_, select, update
+from sqlalchemy import and_, case, delete, exists, func, or_, select, tuple_, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from app.core.config import get_config
 from app.core.custom_exception import CustomException
 from app.core.enums import DocumentIngestStatus, DocumentLifecycleStatus, IngestRunStatus
-from app.models.base import shanghai_now
+from app.models.base import shanghai_datetime, shanghai_now
 from app.models.catalog import KbCatalog, KbDirectory
 from app.models.document import KbActivePointer, KbDocBuild, KbDocTree, KbDocument, KbIngestRun
 from app.models.ontology import KbConcept, KbOntologyRule
@@ -141,6 +143,24 @@ def _build_nested_directory_tree(rows: list[KbDirectory]) -> list[dict[str, Any]
     return roots
 
 
+def _coerce_naive_shanghai(value: Any) -> datetime | None:
+    """将数据库聚合返回的 datetime 或 ISO 字符串统一转换为无时区上海时间。"""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return shanghai_datetime(value, naive=True)
+    if isinstance(value, str):
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        try:
+            parsed = datetime.fromisoformat(cleaned)
+        except ValueError:
+            return None
+        return shanghai_datetime(parsed, naive=True)
+    return None
+
+
 async def list_knowledge_bases(
     db: AsyncSession,
     *,
@@ -162,38 +182,57 @@ async def list_knowledge_bases(
     )
     catalog_by_kb = {row.kb_id: row for row in catalog_rows}
 
-    binding_kbs = set(
-        (await db.execute(select(KbBinding.kb_id).where(KbBinding.tenant_id == tenant_id))).scalars().all(),
+    binding_rows = list(
+        (
+            await db.execute(
+                select(KbBinding).where(KbBinding.tenant_id == tenant_id),
+            )
+        )
+        .scalars()
+        .all(),
     )
+    binding_by_kb = {row.kb_id: row for row in binding_rows}
+
     release_kbs = set(
-        (await db.execute(select(KbRelease.kb_id).where(KbRelease.tenant_id == tenant_id))).scalars().all(),
-    )
-    doc_kbs = set(
-        (
-            await db.execute(
-                select(KbDocument.kb_id).where(
-                    KbDocument.tenant_id == tenant_id,
-                    KbDocument.lifecycle_status != DocumentLifecycleStatus.DELETED.value,
-                ),
-            )
-        )
-        .scalars()
-        .all(),
-    )
-    concept_kbs = set(
-        (
-            await db.execute(
-                select(KbConcept.kb_id).where(
-                    KbConcept.tenant_id == tenant_id,
-                    or_(KbConcept.is_deleted.is_(None), KbConcept.is_deleted == 0),
-                ),
-            )
-        )
-        .scalars()
-        .all(),
+        (await db.execute(select(KbRelease.kb_id).where(KbRelease.tenant_id == tenant_id).distinct())).scalars().all(),
     )
 
-    all_kb_ids = set(catalog_by_kb.keys()) | binding_kbs | release_kbs | doc_kbs | concept_kbs
+    doc_agg_rows = (
+        await db.execute(
+            select(
+                KbDocument.kb_id,
+                func.count(KbDocument.id),
+                func.max(func.coalesce(KbDocument.update_time, KbDocument.create_time)),
+            )
+            .where(
+                KbDocument.tenant_id == tenant_id,
+                KbDocument.lifecycle_status != DocumentLifecycleStatus.DELETED.value,
+            )
+            .group_by(KbDocument.kb_id),
+        )
+    ).all()
+    doc_count_by_kb: dict[str, int] = {}
+    doc_latest_ts_by_kb: dict[str, datetime] = {}
+    for row_kb_id, row_cnt, row_max_ts in doc_agg_rows:
+        kb_key = str(row_kb_id)
+        doc_count_by_kb[kb_key] = int(row_cnt or 0)
+        parsed_ts = _coerce_naive_shanghai(row_max_ts)
+        if parsed_ts is not None:
+            doc_latest_ts_by_kb[kb_key] = parsed_ts
+
+    concept_agg_rows = (
+        await db.execute(
+            select(KbConcept.kb_id, func.count(KbConcept.id))
+            .where(
+                KbConcept.tenant_id == tenant_id,
+                or_(KbConcept.is_deleted.is_(None), KbConcept.is_deleted == 0),
+            )
+            .group_by(KbConcept.kb_id),
+        )
+    ).all()
+    concept_count_by_kb = {str(row_kb_id): int(row_cnt or 0) for row_kb_id, row_cnt in concept_agg_rows}
+
+    all_kb_ids = set(catalog_by_kb.keys()) | set(binding_by_kb.keys()) | release_kbs | set(doc_count_by_kb.keys()) | set(concept_count_by_kb.keys())
     if not all_kb_ids:
         all_kb_ids = {"default-kb"}
 
@@ -201,176 +240,239 @@ async def list_knowledge_bases(
         allowed = set(authorized_kb_ids)
         all_kb_ids = {kid for kid in all_kb_ids if kid in allowed}
 
-    results: list[dict[str, Any]] = []
-    for kb_id in sorted(all_kb_ids):
-        # 严格只读查询绑定与发布快照，禁止在 GET 列表路径隐式 INSERT/COMMIT
-        binding = (
-            await db.execute(
-                select(KbBinding).where(
-                    KbBinding.tenant_id == tenant_id,
-                    KbBinding.kb_id == kb_id,
-                ),
+    if not all_kb_ids:
+        return []
+
+    sorted_kb_ids = sorted(all_kb_ids)
+
+    rule_agg_rows = (
+        await db.execute(
+            select(KbOntologyRule.kb_id, func.count(KbOntologyRule.id))
+            .where(
+                KbOntologyRule.tenant_id == tenant_id,
+                KbOntologyRule.kb_id.in_(sorted_kb_ids),
+                or_(KbOntologyRule.is_deleted.is_(None), KbOntologyRule.is_deleted == 0),
             )
-        ).scalar_one_or_none()
-        release: KbRelease | None = None
-        if binding is not None:
-            release = (
+            .group_by(KbOntologyRule.kb_id),
+        )
+    ).all()
+    rule_count_by_kb = {str(row_kb_id): int(row_cnt or 0) for row_kb_id, row_cnt in rule_agg_rows}
+
+    release_by_kb: dict[str, KbRelease] = {}
+    release_pairs = [(kid, binding_by_kb[kid].active_release_code) for kid in sorted_kb_ids if kid in binding_by_kb]
+    if release_pairs:
+        rel_rows = list(
+            (
                 await db.execute(
                     select(KbRelease).where(
                         KbRelease.tenant_id == tenant_id,
-                        KbRelease.kb_id == kb_id,
-                        KbRelease.release_code == binding.active_release_code,
-                    ),
-                )
-            ).scalar_one_or_none()
-        active_generation = int(binding.active_generation) if binding is not None else 1
-        active_release_code = str(binding.active_release_code) if binding is not None else DEFAULT_RELEASE_CODE
-        binding_revision = int(binding.revision) if binding is not None else 1
-        release_version = int(release.release_version) if release is not None else 1
-
-        docs = list(
-            (
-                await db.execute(
-                    select(KbDocument).where(
-                        KbDocument.tenant_id == tenant_id,
-                        KbDocument.kb_id == kb_id,
-                        KbDocument.lifecycle_status != DocumentLifecycleStatus.DELETED.value,
+                        tuple_(KbRelease.kb_id, KbRelease.release_code).in_(release_pairs),
                     ),
                 )
             )
             .scalars()
             .all(),
         )
-        doc_count = len(docs)
-        doc_uids = [doc.doc_uid for doc in docs]
+        release_by_kb = {str(rel.kb_id): rel for rel in rel_rows}
 
-        # 从权威 KbActivePointer 派生当前生效代际的 active_build_uids（无指针的旧夹具按 gen-1 兜底）
-        active_build_uids: list[str] = []
-        parsing_count = 0
-        if doc_uids:
-            pointer_rows = list(
-                (
-                    await db.execute(
-                        select(KbActivePointer).where(
-                            KbActivePointer.tenant_id == tenant_id,
-                            KbActivePointer.kb_id == kb_id,
-                            KbActivePointer.doc_uid.in_(doc_uids),
+    parsing_count_by_kb: dict[str, int] = {}
+    chunk_count_by_kb: dict[str, int] = {}
+    total_tokens_by_kb: dict[str, int] = {}
+    table_count_by_kb: dict[str, int] = {}
+
+    kbs_with_docs = [kid for kid in sorted_kb_ids if doc_count_by_kb.get(kid, 0) > 0]
+    if kbs_with_docs:
+        active_run_statuses = (
+            IngestRunStatus.QUEUED.value,
+            IngestRunStatus.RUNNING.value,
+            IngestRunStatus.RETRY_WAIT.value,
+        )
+        latest_run_sq = (
+            select(
+                KbIngestRun.kb_id.label("kb_id"),
+                KbIngestRun.doc_uid.label("doc_uid"),
+                func.max(KbIngestRun.id).label("max_run_id"),
+            )
+            .where(
+                KbIngestRun.tenant_id == tenant_id,
+                KbIngestRun.kb_id.in_(kbs_with_docs),
+            )
+            .group_by(KbIngestRun.kb_id, KbIngestRun.doc_uid)
+            .subquery()
+        )
+        parsing_rows = (
+            await db.execute(
+                select(KbDocument.kb_id, func.count(KbDocument.id))
+                .select_from(KbDocument)
+                .outerjoin(
+                    latest_run_sq,
+                    and_(
+                        latest_run_sq.c.kb_id == KbDocument.kb_id,
+                        latest_run_sq.c.doc_uid == KbDocument.doc_uid,
+                    ),
+                )
+                .outerjoin(KbIngestRun, KbIngestRun.id == latest_run_sq.c.max_run_id)
+                .where(
+                    KbDocument.tenant_id == tenant_id,
+                    KbDocument.kb_id.in_(kbs_with_docs),
+                    KbDocument.lifecycle_status != DocumentLifecycleStatus.DELETED.value,
+                    or_(
+                        KbIngestRun.run_status.in_(active_run_statuses),
+                        and_(
+                            KbIngestRun.id.is_(None),
+                            KbDocument.ingest_status.in_(
+                                (DocumentIngestStatus.PROCESSING.value, DocumentIngestStatus.QUEUED.value),
+                            ),
                         ),
-                    )
+                    ),
                 )
-                .scalars()
-                .all(),
+                .group_by(KbDocument.kb_id),
             )
-            pointers_by_doc: dict[str, dict[int, str]] = {}
-            for ptr in pointer_rows:
-                pointers_by_doc.setdefault(str(ptr.doc_uid), {})[int(ptr.generation)] = str(ptr.active_build_uid)
-            for doc in docs:
-                doc_ptrs = pointers_by_doc.get(doc.doc_uid)
-                if doc_ptrs:
-                    resolved_buid = doc_ptrs.get(active_generation)
-                    if resolved_buid:
-                        active_build_uids.append(resolved_buid)
-                elif active_generation == 1 and doc.active_build_uid:
-                    active_build_uids.append(str(doc.active_build_uid))
+        ).all()
+        parsing_count_by_kb = {str(row_kb_id): int(row_cnt or 0) for row_kb_id, row_cnt in parsing_rows}
 
-            # 从权威 KbIngestRun 派生最新入库解析中计数（无 run 记录的遗留文档回退旧列）
-            run_rows = list(
-                (
-                    await db.execute(
-                        select(KbIngestRun)
-                        .where(
-                            KbIngestRun.tenant_id == tenant_id,
-                            KbIngestRun.kb_id == kb_id,
-                            KbIngestRun.doc_uid.in_(doc_uids),
-                        )
-                        .order_by(KbIngestRun.id.desc()),
-                    )
-                )
-                .scalars()
-                .all(),
+        ptr_any = aliased(KbActivePointer)
+        any_ptr_exists = exists(
+            select(1)
+            .select_from(ptr_any)
+            .where(
+                ptr_any.tenant_id == KbDocument.tenant_id,
+                ptr_any.kb_id == KbDocument.kb_id,
+                ptr_any.doc_uid == KbDocument.doc_uid,
+            ),
+        )
+        active_gen_expr = func.coalesce(KbBinding.active_generation, 1)
+        resolved_build_expr = case(
+            (KbActivePointer.active_build_uid.is_not(None), KbActivePointer.active_build_uid),
+            (
+                and_(
+                    active_gen_expr == 1,
+                    KbDocument.active_build_uid.is_not(None),
+                    ~any_ptr_exists,
+                ),
+                KbDocument.active_build_uid,
+            ),
+            else_=None,
+        )
+        active_builds_raw = (
+            select(
+                KbDocument.kb_id.label("kb_id"),
+                resolved_build_expr.label("build_uid"),
             )
-            latest_run_by_doc: dict[str, KbIngestRun] = {}
-            for run in run_rows:
-                latest_run_by_doc.setdefault(str(run.doc_uid), run)
-            active_run_statuses = {
-                IngestRunStatus.QUEUED.value,
-                IngestRunStatus.RUNNING.value,
-                IngestRunStatus.RETRY_WAIT.value,
-            }
-            for doc in docs:
-                latest_run = latest_run_by_doc.get(doc.doc_uid)
-                if latest_run is not None:
-                    if str(latest_run.run_status) in active_run_statuses:
-                        parsing_count += 1
-                elif doc.ingest_status in (DocumentIngestStatus.PROCESSING.value, DocumentIngestStatus.QUEUED.value):
-                    parsing_count += 1
-        chunk_count = 0
-        total_tokens = 0
-        table_count = 0
-        if active_build_uids:
-            chunk_sum = (
-                await db.execute(
-                    select(func.coalesce(func.sum(KbDocBuild.chunk_count), 0)).where(
+            .select_from(KbDocument)
+            .outerjoin(
+                KbBinding,
+                and_(
+                    KbBinding.tenant_id == KbDocument.tenant_id,
+                    KbBinding.kb_id == KbDocument.kb_id,
+                ),
+            )
+            .outerjoin(
+                KbActivePointer,
+                and_(
+                    KbActivePointer.tenant_id == KbDocument.tenant_id,
+                    KbActivePointer.kb_id == KbDocument.kb_id,
+                    KbActivePointer.doc_uid == KbDocument.doc_uid,
+                    KbActivePointer.generation == active_gen_expr,
+                ),
+            )
+            .where(
+                KbDocument.tenant_id == tenant_id,
+                KbDocument.kb_id.in_(kbs_with_docs),
+                KbDocument.lifecycle_status != DocumentLifecycleStatus.DELETED.value,
+            )
+            .subquery()
+        )
+        active_builds_sq = (
+            select(active_builds_raw.c.kb_id, active_builds_raw.c.build_uid).where(active_builds_raw.c.build_uid.is_not(None)).distinct().subquery()
+        )
+
+        chunk_rows = (
+            await db.execute(
+                select(
+                    active_builds_sq.c.kb_id,
+                    func.coalesce(func.sum(KbDocBuild.chunk_count), 0),
+                )
+                .select_from(active_builds_sq)
+                .join(
+                    KbDocBuild,
+                    and_(
                         KbDocBuild.tenant_id == tenant_id,
-                        KbDocBuild.kb_id == kb_id,
-                        KbDocBuild.build_uid.in_(active_build_uids),
+                        KbDocBuild.kb_id == active_builds_sq.c.kb_id,
+                        KbDocBuild.build_uid == active_builds_sq.c.build_uid,
                     ),
                 )
-            ).scalar_one()
-            chunk_count = int(chunk_sum or 0)
-            token_sum = (
-                await db.execute(
-                    select(func.coalesce(func.sum(KbDocTree.total_tokens), 0)).where(
-                        KbDocTree.tenant_id == tenant_id,
-                        KbDocTree.kb_id == kb_id,
-                        KbDocTree.build_uid.in_(active_build_uids),
-                    ),
-                )
-            ).scalar_one()
-            total_tokens = int(token_sum or 0)
-            table_cnt = (
-                await db.execute(
-                    select(func.count(KbTableMeta.id)).where(
-                        KbTableMeta.tenant_id == tenant_id,
-                        KbTableMeta.kb_id == kb_id,
-                        KbTableMeta.build_uid.in_(active_build_uids),
-                    ),
-                )
-            ).scalar_one()
-            table_count = int(table_cnt or 0)
+                .group_by(active_builds_sq.c.kb_id),
+            )
+        ).all()
+        chunk_count_by_kb = {str(row_kb_id): int(row_sum or 0) for row_kb_id, row_sum in chunk_rows}
 
-        concept_count = int(
-            (
-                await db.execute(
-                    select(func.count(KbConcept.id)).where(
-                        KbConcept.tenant_id == tenant_id,
-                        KbConcept.kb_id == kb_id,
-                        or_(KbConcept.is_deleted.is_(None), KbConcept.is_deleted == 0),
+        token_rows = (
+            await db.execute(
+                select(
+                    active_builds_sq.c.kb_id,
+                    func.coalesce(func.sum(KbDocTree.total_tokens), 0),
+                )
+                .select_from(active_builds_sq)
+                .join(
+                    KbDocTree,
+                    and_(
+                        KbDocTree.tenant_id == tenant_id,
+                        KbDocTree.kb_id == active_builds_sq.c.kb_id,
+                        KbDocTree.build_uid == active_builds_sq.c.build_uid,
                     ),
                 )
-            ).scalar_one()
-            or 0,
-        )
-        rule_count = int(
-            (
-                await db.execute(
-                    select(func.count(KbOntologyRule.id)).where(
-                        KbOntologyRule.tenant_id == tenant_id,
-                        KbOntologyRule.kb_id == kb_id,
-                        or_(KbOntologyRule.is_deleted.is_(None), KbOntologyRule.is_deleted == 0),
+                .group_by(active_builds_sq.c.kb_id),
+            )
+        ).all()
+        total_tokens_by_kb = {str(row_kb_id): int(row_sum or 0) for row_kb_id, row_sum in token_rows}
+
+        table_rows = (
+            await db.execute(
+                select(
+                    active_builds_sq.c.kb_id,
+                    func.count(KbTableMeta.id),
+                )
+                .select_from(active_builds_sq)
+                .join(
+                    KbTableMeta,
+                    and_(
+                        KbTableMeta.tenant_id == tenant_id,
+                        KbTableMeta.kb_id == active_builds_sq.c.kb_id,
+                        KbTableMeta.build_uid == active_builds_sq.c.build_uid,
                     ),
                 )
-            ).scalar_one()
-            or 0,
-        )
+                .group_by(active_builds_sq.c.kb_id),
+            )
+        ).all()
+        table_count_by_kb = {str(row_kb_id): int(row_cnt or 0) for row_kb_id, row_cnt in table_rows}
+
+    configured_emb = str(getattr(get_config(), "MODEL_EMBEDDING_NAME", "") or "").strip()
+    fallback_index_contract = dict(DEFAULT_RELEASE_DEFINITION.get("index_contract", {}))
+
+    results: list[dict[str, Any]] = []
+    for kb_id in sorted_kb_ids:
+        binding = binding_by_kb.get(kb_id)
+        release = release_by_kb.get(kb_id)
+        active_generation = int(binding.active_generation) if binding is not None else 1
+        active_release_code = str(binding.active_release_code) if binding is not None else DEFAULT_RELEASE_CODE
+        binding_revision = int(binding.revision) if binding is not None else 1
+        release_version = int(release.release_version) if release is not None else 1
+
+        doc_count = doc_count_by_kb.get(kb_id, 0)
+        parsing_count = parsing_count_by_kb.get(kb_id, 0)
+        chunk_count = chunk_count_by_kb.get(kb_id, 0)
+        total_tokens = total_tokens_by_kb.get(kb_id, 0)
+        table_count = table_count_by_kb.get(kb_id, 0)
+        concept_count = concept_count_by_kb.get(kb_id, 0)
+        rule_count = rule_count_by_kb.get(kb_id, 0)
 
         dep_lock = dict(release.dependency_lock_json or {}) if release is not None else {}
         console_meta = dict(dep_lock.get("console_meta") or {})
-        index_contract = dict(release.index_contract_json or {}) if release is not None else dict(DEFAULT_RELEASE_DEFINITION.get("index_contract", {}))
+        index_contract = dict(release.index_contract_json or {}) if release is not None else fallback_index_contract
         embedding_raw = index_contract.get("embedding")
         embedding_cfg: dict[str, Any] = embedding_raw if isinstance(embedding_raw, dict) else {}
         default_emb = str(embedding_cfg.get("model") or "sparse_local_v1")
-        configured_emb = str(getattr(get_config(), "MODEL_EMBEDDING_NAME", "") or "").strip()
         if default_emb == "sparse_local_v1" and configured_emb:
             default_emb = configured_emb
 
@@ -382,10 +484,9 @@ async def list_knowledge_bases(
             and (latest_ts is None or catalog.update_time.replace(tzinfo=None) > latest_ts.replace(tzinfo=None))
         ):
             latest_ts = catalog.update_time
-        for doc in docs:
-            candidate_ts = doc.update_time or doc.create_time
-            if candidate_ts is not None and (latest_ts is None or candidate_ts.replace(tzinfo=None) > latest_ts.replace(tzinfo=None)):
-                latest_ts = candidate_ts
+        doc_max_ts = doc_latest_ts_by_kb.get(kb_id)
+        if doc_max_ts is not None and (latest_ts is None or doc_max_ts.replace(tzinfo=None) > latest_ts.replace(tzinfo=None)):
+            latest_ts = doc_max_ts
         if latest_ts is None:
             latest_ts = shanghai_now()
 

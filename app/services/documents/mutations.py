@@ -9,7 +9,7 @@ from datetime import date
 from typing import Any, cast
 
 from loguru import logger
-from sqlalchemy import or_, select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -765,17 +765,57 @@ async def sync_document_relations_in_tx(
             ),
         )
 
-    for rel in relations:
-        target_stmt = select(KbDocument).where(
-            KbDocument.tenant_id == tenant_id,
-            KbDocument.kb_id == kb_id,
-            KbDocument.std_series_key == rel.dst_std_key,
-            KbDocument.doc_uid != doc_uid,
-            KbDocument.lifecycle_status != DocumentLifecycleStatus.DELETED.value,
+    all_dst_keys = sorted({str(rel.dst_std_key) for rel in relations if getattr(rel, "dst_std_key", None)})
+    targets_by_key: dict[str, list[KbDocument]] = {}
+    if all_dst_keys:
+        preloaded_targets = list(
+            (
+                await db.execute(
+                    select(KbDocument).where(
+                        KbDocument.tenant_id == tenant_id,
+                        KbDocument.kb_id == kb_id,
+                        KbDocument.std_series_key.in_(all_dst_keys),
+                        KbDocument.doc_uid != doc_uid,
+                        KbDocument.lifecycle_status != DocumentLifecycleStatus.DELETED.value,
+                    ),
+                )
+            )
+            .scalars()
+            .all(),
         )
-        if rel.dst_year is not None:
-            target_stmt = target_stmt.where(KbDocument.std_year == rel.dst_year)
-        matched_targets = list((await db.execute(target_stmt)).scalars().all())
+        for target_doc in preloaded_targets:
+            if target_doc.std_series_key:
+                targets_by_key.setdefault(str(target_doc.std_series_key), []).append(target_doc)
+
+    supersedes_keys = sorted(
+        {str(rel.dst_std_key) for rel in relations if rel.rel_type == DocRelationType.SUPERSEDES and not is_draft and getattr(rel, "dst_std_key", None)},
+    )
+    tombstone_by_key: dict[str, KbDocReference] = {}
+    if supersedes_keys:
+        preloaded_tombstones = list(
+            (
+                await db.execute(
+                    select(KbDocReference).where(
+                        KbDocReference.tenant_id == tenant_id,
+                        KbDocReference.kb_id == kb_id,
+                        KbDocReference.dst_std_key.in_(supersedes_keys),
+                        KbDocReference.src_doc_uid == doc_uid,
+                        KbDocReference.rel_type == DocRelationType.SUPERSEDES.value,
+                        KbDocReference.ref_status == DocReferenceStatus.ACTIVE.value,
+                    ),
+                )
+            )
+            .scalars()
+            .all(),
+        )
+        for tomb_row in preloaded_tombstones:
+            if tomb_row.dst_std_key and str(tomb_row.dst_std_key) not in tombstone_by_key:
+                tombstone_by_key[str(tomb_row.dst_std_key)] = tomb_row
+
+    abolished_host_uids: set[str] = set()
+    for rel in relations:
+        key_targets = targets_by_key.get(str(rel.dst_std_key), [])
+        matched_targets = [doc for doc in key_targets if rel.dst_year is None or doc.std_year == rel.dst_year]
         dst_doc_uid = matched_targets[0].doc_uid if matched_targets else None
 
         db.add(
@@ -808,59 +848,37 @@ async def sync_document_relations_in_tx(
             else:
                 target_max_year = None
 
-            existing_tombstone = (
-                await db.execute(
-                    select(KbDocReference).where(
-                        KbDocReference.tenant_id == tenant_id,
-                        KbDocReference.kb_id == kb_id,
-                        KbDocReference.dst_std_key == rel.dst_std_key,
-                        KbDocReference.src_doc_uid == doc_uid,
-                        KbDocReference.rel_type == DocRelationType.SUPERSEDES.value,
-                        KbDocReference.ref_status == DocReferenceStatus.ACTIVE.value,
-                    ),
-                )
-            ).scalar_one_or_none()
+            existing_tombstone = tombstone_by_key.get(str(rel.dst_std_key))
             if existing_tombstone is None:
-                db.add(
-                    KbDocReference(
-                        tenant_id=tenant_id,
-                        kb_id=kb_id,
-                        src_doc_uid=doc_uid,
-                        rel_type=DocRelationType.SUPERSEDES.value,
-                        dst_doc_uid=None,
-                        dst_std_key=rel.dst_std_key,
-                        target_max_year=target_max_year,
-                        effective_date=effective_date,
-                        ref_status=DocReferenceStatus.ACTIVE.value,
-                        create_time=now,
-                        update_time=now,
-                        create_timestamp=now_ts,
-                        update_timestamp=now_ts,
-                        is_deleted=0,
-                        status=1,
-                    ),
+                new_tombstone = KbDocReference(
+                    tenant_id=tenant_id,
+                    kb_id=kb_id,
+                    src_doc_uid=doc_uid,
+                    rel_type=DocRelationType.SUPERSEDES.value,
+                    dst_doc_uid=None,
+                    dst_std_key=rel.dst_std_key,
+                    target_max_year=target_max_year,
+                    effective_date=effective_date,
+                    ref_status=DocReferenceStatus.ACTIVE.value,
+                    create_time=now,
+                    update_time=now,
+                    create_timestamp=now_ts,
+                    update_timestamp=now_ts,
+                    is_deleted=0,
+                    status=1,
                 )
+                db.add(new_tombstone)
+                if rel.dst_std_key:
+                    tombstone_by_key[str(rel.dst_std_key)] = new_tombstone
             else:
                 if target_max_year is not None:
                     existing_tombstone.target_max_year = target_max_year
                 if effective_date is not None:
                     existing_tombstone.effective_date = effective_date
 
-            candidate_hosts = list(
-                (
-                    await db.execute(
-                        select(KbDocument).where(
-                            KbDocument.tenant_id == tenant_id,
-                            KbDocument.kb_id == kb_id,
-                            KbDocument.std_series_key == rel.dst_std_key,
-                            KbDocument.doc_uid != doc_uid,
-                            KbDocument.lifecycle_status == DocumentLifecycleStatus.ACTIVE.value,
-                        ),
-                    )
-                )
-                .scalars()
-                .all(),
-            )
+            candidate_hosts = [
+                host for host in key_targets if host.lifecycle_status == DocumentLifecycleStatus.ACTIVE.value and host.doc_uid not in abolished_host_uids
+            ]
             for host in candidate_hosts:
                 should_abolish = (
                     (rel.dst_year is not None and host.std_year == rel.dst_year)
@@ -868,6 +886,7 @@ async def sync_document_relations_in_tx(
                     or (rel.dst_year is None and target_max_year is None)
                 )
                 if should_abolish:
+                    abolished_host_uids.add(host.doc_uid)
                     await db.execute(
                         update(KbDocument)
                         .where(
@@ -934,49 +953,54 @@ async def create_lineage_tombstone(
 
     abolished_uids: list[str] = []
     if rel_type == DocRelationType.SUPERSEDES.value and abolish_matching_docs:
-        candidates = list(
+        lowered = cleaned_key.lower()
+        escaped_like = lowered.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        like_pattern = f"%{escaped_like}%"
+        matched_doc_uids = list(
             (
                 await db.execute(
-                    select(KbDocument).where(
+                    select(KbDocument.doc_uid).where(
                         KbDocument.tenant_id == tenant_id,
                         KbDocument.kb_id == kb_id,
                         KbDocument.doc_uid != declared_by_doc_uid,
                         KbDocument.lifecycle_status != DocumentLifecycleStatus.DELETED.value,
+                        or_(
+                            func.lower(KbDocument.std_series_key) == lowered,
+                            KbDocument.title.ilike(like_pattern, escape="\\"),
+                        ),
                     ),
                 )
             )
             .scalars()
             .all(),
         )
-        lowered = cleaned_key.lower()
-        for doc in candidates:
-            if (doc.std_series_key and doc.std_series_key.lower() == lowered) or lowered in doc.title.lower():
-                await db.execute(
-                    update(KbDocument)
-                    .where(
-                        KbDocument.tenant_id == tenant_id,
-                        KbDocument.kb_id == kb_id,
-                        KbDocument.doc_uid == doc.doc_uid,
-                    )
-                    .values(
-                        lifecycle_status=DocumentLifecycleStatus.ABOLISHED.value,
-                        superseded_by_doc_uid=declared_by_doc_uid,
-                        revision=KbDocument.revision + 1,
-                        update_time=now,
-                        update_timestamp=now_ts,
-                    )
-                    .execution_options(synchronize_session="fetch"),
+        for matched_uid in matched_doc_uids:
+            await db.execute(
+                update(KbDocument)
+                .where(
+                    KbDocument.tenant_id == tenant_id,
+                    KbDocument.kb_id == kb_id,
+                    KbDocument.doc_uid == matched_uid,
                 )
-                abolished_uids.append(doc.doc_uid)
-                await record_supersession_and_cascade_amends_in_tx(
-                    db,
-                    tenant_id=tenant_id,
-                    kb_id=kb_id,
-                    doc_uid=doc.doc_uid,
+                .values(
+                    lifecycle_status=DocumentLifecycleStatus.ABOLISHED.value,
                     superseded_by_doc_uid=declared_by_doc_uid,
-                    effective_date=effective_date,
-                    clock=clock,
+                    revision=KbDocument.revision + 1,
+                    update_time=now,
+                    update_timestamp=now_ts,
                 )
+                .execution_options(synchronize_session="fetch"),
+            )
+            abolished_uids.append(str(matched_uid))
+            await record_supersession_and_cascade_amends_in_tx(
+                db,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                doc_uid=str(matched_uid),
+                superseded_by_doc_uid=declared_by_doc_uid,
+                effective_date=effective_date,
+                clock=clock,
+            )
 
     await db.commit()
     await db.refresh(tombstone)

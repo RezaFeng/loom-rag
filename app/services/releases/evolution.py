@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import re
@@ -42,7 +43,7 @@ from app.integrations.vector_store import (
     resolve_vector_target,
 )
 from app.models.base import shanghai_now
-from app.models.document import KbActivePointer, KbDocBuild, KbDocTree, KbDocument, KbIngestRun
+from app.models.document import KbActivePointer, KbChunkEvidence, KbDocBuild, KbDocTree, KbDocument, KbIngestRun
 from app.models.release import KbBinding, KbRelease
 from app.pipelines.compiler import CompiledPipeline, compile_pipeline
 from app.pipelines.contracts import ChunkRecord, DOMNode, UnifiedDOM
@@ -56,7 +57,6 @@ from app.services.publication.chunk_loader import (
 )
 from app.services.publication.indexer import build_chunk_doc_id, index_and_verify_build
 from app.services.publication.mutations import (
-    count_build_chunk_evidences,
     count_generation_chunk_evidences,
     delete_active_pointer_for_generation_in_tx,
     delete_build_chunk_evidences_in_tx,
@@ -1006,24 +1006,99 @@ async def _process_backfill_page(
         .scalars()
         .all(),
     )
-    target_pointers = {
-        str(ptr.doc_uid): ptr
-        for ptr in (
-            await db.execute(
-                select(KbActivePointer).where(
-                    KbActivePointer.tenant_id == tenant_id,
-                    KbActivePointer.kb_id == kb_id,
-                    KbActivePointer.doc_uid.in_([doc.doc_uid for doc in page_docs]),
-                    KbActivePointer.generation == int(target_generation),
-                ),
-            )
-        )
-        .scalars()
-        .all()
-    }
+    page_doc_uids = [str(doc.doc_uid) for doc in page_docs]
+    target_pointers: dict[str, KbActivePointer] = {}
+    source_builds_by_doc_ver: dict[tuple[str, int], KbDocBuild] = {}
+    existing_builds_by_uid: dict[str, KbDocBuild] = {}
+    pg_counts_by_build: dict[str, int] = {}
 
-    # 释放初始只读事务，避免在外部 Qdrant ensure_target I/O 期间持有 idle in transaction。
-    if db.in_transaction():
+    if page_doc_uids:
+        target_pointers = {
+            str(ptr.doc_uid): ptr
+            for ptr in (
+                await db.execute(
+                    select(KbActivePointer).where(
+                        KbActivePointer.tenant_id == tenant_id,
+                        KbActivePointer.kb_id == kb_id,
+                        KbActivePointer.doc_uid.in_(page_doc_uids),
+                        KbActivePointer.generation == int(target_generation),
+                    ),
+                )
+            )
+            .scalars()
+            .all()
+        }
+
+        active_page_doc_uids = [
+            str(doc.doc_uid) for doc in page_docs if str(doc.lifecycle_status) == DocumentLifecycleStatus.ACTIVE.value and int(doc.active_version or 0) > 0
+        ]
+        if active_page_doc_uids:
+            source_build_rows = list(
+                (
+                    await db.execute(
+                        select(KbDocBuild)
+                        .join(
+                            KbActivePointer,
+                            and_(
+                                KbActivePointer.tenant_id == KbDocBuild.tenant_id,
+                                KbActivePointer.kb_id == KbDocBuild.kb_id,
+                                KbActivePointer.doc_uid == KbDocBuild.doc_uid,
+                                KbActivePointer.generation == KbDocBuild.generation,
+                                KbActivePointer.active_build_uid == KbDocBuild.build_uid,
+                            ),
+                        )
+                        .where(
+                            KbDocBuild.tenant_id == tenant_id,
+                            KbDocBuild.kb_id == kb_id,
+                            KbDocBuild.doc_uid.in_(active_page_doc_uids),
+                            KbDocBuild.generation == progress["source_generation"],
+                            KbDocBuild.build_status == BuildStatus.PUBLISHED.value,
+                        )
+                        .execution_options(populate_existing=True),
+                    )
+                )
+                .scalars()
+                .all(),
+            )
+            for sb in source_build_rows:
+                source_builds_by_doc_ver[(str(sb.doc_uid), int(sb.doc_version))] = sb
+
+        existing_target_build_uids = sorted({str(ptr.active_build_uid) for ptr in target_pointers.values() if ptr.active_build_uid})
+        if existing_target_build_uids:
+            existing_build_rows = list(
+                (
+                    await db.execute(
+                        select(KbDocBuild).where(
+                            KbDocBuild.tenant_id == tenant_id,
+                            KbDocBuild.kb_id == kb_id,
+                            KbDocBuild.build_uid.in_(existing_target_build_uids),
+                        ),
+                    )
+                )
+                .scalars()
+                .all(),
+            )
+            existing_builds_by_uid = {str(b.build_uid): b for b in existing_build_rows}
+
+            pg_count_rows = (
+                await db.execute(
+                    select(KbChunkEvidence.build_uid, func.count(KbChunkEvidence.id))
+                    .where(
+                        KbChunkEvidence.tenant_id == tenant_id,
+                        KbChunkEvidence.kb_id == kb_id,
+                        KbChunkEvidence.build_uid.in_(existing_target_build_uids),
+                    )
+                    .group_by(KbChunkEvidence.build_uid),
+                )
+            ).all()
+            pg_counts_by_build = {str(b_uid): int(cnt or 0) for b_uid, cnt in pg_count_rows}
+
+        # 每页仅续租一次 KbBinding 认领租约，避免逐文档锁行与提交放大
+        locked = await _lock_claim(db, binding.id, claim)
+        locked.backfill_watermark_json = {**progress, "current_doc_uid": page_doc_uids[0], "lease_until": time() + 900}
+        await db.commit()
+    elif db.in_transaction():
+        # 释放初始只读事务，避免在外部 Qdrant ensure_target I/O 期间持有 idle in transaction。
         await db.commit()
 
     await vector_store.ensure_target(target)
@@ -1034,14 +1109,14 @@ async def _process_backfill_page(
 
     for doc in page_docs:
         doc_uid = str(doc.doc_uid)
-        locked = await _lock_claim(db, binding.id, claim)
-        locked.backfill_watermark_json = {**progress, "current_doc_uid": doc_uid, "lease_until": time() + 900}
-        await db.commit()
         existing_ptr = target_pointers.get(doc_uid)
         is_active = str(doc.lifecycle_status) == DocumentLifecycleStatus.ACTIVE.value and int(doc.active_version or 0) > 0
 
         if not is_active:
+            if existing_ptr is None:
+                continue
             # 已删除/废止/级联替代文档：清理目标代际指针、PG 证据行与 Qdrant 向量点，确保零复活。
+            await _lock_claim(db, binding.id, claim)
             old_build_uid = await delete_active_pointer_for_generation_in_tx(
                 db,
                 tenant_id=tenant_id,
@@ -1063,33 +1138,8 @@ async def _process_backfill_page(
                 removed_doc_uids.append(doc_uid)
             continue
 
-        # 查找该文档当前权威 active_version 对应的已发布源构建。
-        source_build = (
-            await db.execute(
-                select(KbDocBuild)
-                .join(
-                    KbActivePointer,
-                    and_(
-                        KbActivePointer.tenant_id == KbDocBuild.tenant_id,
-                        KbActivePointer.kb_id == KbDocBuild.kb_id,
-                        KbActivePointer.doc_uid == KbDocBuild.doc_uid,
-                        KbActivePointer.generation == KbDocBuild.generation,
-                        KbActivePointer.active_build_uid == KbDocBuild.build_uid,
-                    ),
-                )
-                .where(
-                    KbDocBuild.tenant_id == tenant_id,
-                    KbDocBuild.kb_id == kb_id,
-                    KbDocBuild.doc_uid == doc_uid,
-                    KbDocBuild.doc_version == int(doc.active_version),
-                    KbDocBuild.generation == progress["source_generation"],
-                    KbDocBuild.build_status == BuildStatus.PUBLISHED.value,
-                )
-                .execution_options(populate_existing=True),
-            )
-        ).scalar_one_or_none()
-        if db.in_transaction():
-            await db.commit()
+        # 从本页批量预加载结果获取该文档当前权威 active_version 对应的已发布源构建。
+        source_build = source_builds_by_doc_ver.get((doc_uid, int(doc.active_version)))
         if source_build is None:
             raise CustomException(status_code=409, detail="生效源构建缺失", custom_code=40913)
 
@@ -1102,19 +1152,9 @@ async def _process_backfill_page(
             need_sync = True
             is_replacement = True
         else:
-            existing_build = (
-                await db.execute(
-                    select(KbDocBuild).where(
-                        KbDocBuild.tenant_id == tenant_id,
-                        KbDocBuild.kb_id == kb_id,
-                        KbDocBuild.build_uid == existing_ptr.active_build_uid,
-                    ),
-                )
-            ).scalar_one_or_none()
+            existing_build = existing_builds_by_uid.get(str(existing_ptr.active_build_uid))
             expected_chunk_count = int(existing_build.chunk_count or 0) if existing_build is not None else -1
             existing_build_published = existing_build is not None and existing_build.build_status == BuildStatus.PUBLISHED.value
-            if db.in_transaction():
-                await db.commit()
             if (
                 not existing_build_published
                 or existing_build is None
@@ -1122,14 +1162,7 @@ async def _process_backfill_page(
             ):
                 need_sync = True
             else:
-                pg_count = await count_build_chunk_evidences(
-                    db,
-                    tenant_id=tenant_id,
-                    kb_id=kb_id,
-                    build_uid=str(existing_ptr.active_build_uid),
-                )
-                if db.in_transaction():
-                    await db.commit()
+                pg_count = pg_counts_by_build.get(str(existing_ptr.active_build_uid), 0)
                 if pg_count != expected_chunk_count:
                     need_sync = True
                 else:
@@ -1447,37 +1480,68 @@ async def check_generation_readiness(
     if vector_store is None:
         reasons.append("vector_store_unavailable")
     else:
-        cursor = 0
-        while True:
-            rows = (
-                await db.execute(
-                    select(KbDocBuild.id, KbDocBuild.build_uid, KbDocBuild.doc_uid, KbDocBuild.doc_version, KbDocBuild.chunk_count)
-                    .select_from(KbDocument)
-                    .join(KbActivePointer, pointer)
-                    .join(KbDocBuild, published)
-                    .where(*scope, active, KbDocBuild.id > cursor)
-                    .order_by(KbDocBuild.id)
-                    .limit(32)
-                )
-            ).all()
-            await db.commit()
-            if not rows:
-                break
-            for row in rows:
-                expected_ids = {build_chunk_doc_id(row.build_uid, i): i for i in range(row.chunk_count)}
-                if not await vector_store.verify_build(
+        expected_targets = list(target.verified_targets)
+        verify_sem = asyncio.Semaphore(16)
+
+        async def _verify_single_build(row: Any) -> str | None:
+            expected_ids = {build_chunk_doc_id(row.build_uid, i): i for i in range(row.chunk_count)}
+            async with verify_sem:
+                ok = await vector_store.verify_build(
                     target,
                     build_uid=row.build_uid,
                     doc_uid=row.doc_uid,
                     doc_version=row.doc_version,
                     expected_chunks=expected_ids,
                     non_empty_sparse_ids=(),
-                ):
-                    missing_docs.append(row.doc_uid)
+                )
+            return None if ok else str(row.doc_uid)
+
+        cursor = 0
+        while True:
+            rows = (
+                await db.execute(
+                    select(
+                        KbDocBuild.id,
+                        KbDocBuild.build_uid,
+                        KbDocBuild.doc_uid,
+                        KbDocBuild.doc_version,
+                        KbDocBuild.chunk_count,
+                        KbDocBuild.manifest_json,
+                    )
+                    .select_from(KbDocument)
+                    .join(KbActivePointer, pointer)
+                    .join(KbDocBuild, published)
+                    .where(*scope, active, KbDocBuild.id > cursor)
+                    .order_by(KbDocBuild.id)
+                    .limit(128)
+                )
+            ).all()
+            await db.commit()
+            if not rows:
+                break
+
+            needs_verify: list[Any] = []
+            for row in rows:
+                manifest = row.manifest_json if isinstance(row.manifest_json, dict) else {}
+                verification = manifest.get("index_verification")
+                stamped_valid = (
+                    isinstance(verification, dict)
+                    and verification.get("verified_targets") == expected_targets
+                    and verification.get("build_uid") == row.build_uid
+                    and verification.get("vector_dim") == target.dimensions
+                    and verification.get("generation") == int(target_generation)
+                    and verification.get("chunk_count") == int(row.chunk_count)
+                    and bool(verification.get("refresh_visible"))
+                )
+                if not stamped_valid:
+                    needs_verify.append(row)
+
+            if needs_verify:
+                failed_docs = [doc_uid for doc_uid in await asyncio.gather(*(_verify_single_build(row) for row in needs_verify)) if doc_uid is not None]
+                if failed_docs:
+                    missing_docs.append(failed_docs[0])
                     reasons.append("qdrant_build_unverified")
                     break
-            if missing_docs:
-                break
             cursor = rows[-1].id
 
         actual_indexed_chunks = await vector_store.count_points(target)

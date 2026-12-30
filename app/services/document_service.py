@@ -7,6 +7,7 @@
 import asyncio
 import base64
 import binascii
+import contextlib
 import hashlib
 import json
 from datetime import UTC, date, datetime, timedelta
@@ -29,6 +30,7 @@ from app.core.enums import (
     LineageRelType,
 )
 from app.db import session as db_session
+from app.db.redis_client import get_redis_pool
 from app.documents.precheck import precheck_upload, precheck_upload_file
 from app.integrations.storage import RustFSClient
 from app.integrations.vector_store import HybridVectorStore
@@ -38,6 +40,7 @@ from app.models.document import (
     KbDocBuild,
     KbDocTree,
     KbDocument,
+    KbDocVersion,
     KbIngestRun,
     KbIngestSubmission,
 )
@@ -432,7 +435,8 @@ async def submit_document(
                 return hasher.hexdigest()
 
             doc_sha256 = await asyncio.to_thread(_hash_file)
-        precheck_warnings = precheck_upload_file(
+        precheck_warnings = await asyncio.to_thread(
+            precheck_upload_file,
             raw_file_path,
             byte_size=resolved_byte_size,
             mime_type=mime_type,
@@ -454,7 +458,8 @@ async def submit_document(
                 detail=f"内联文档大小 {resolved_byte_size} 字节超过上限 {int(cfg.KB_MAX_INLINE_JSON_BYTES)} 字节，请改用 multipart 流式上传",
                 custom_code=41301,
             )
-        precheck_warnings = precheck_upload(
+        precheck_warnings = await asyncio.to_thread(
+            precheck_upload,
             raw_bytes=resolved_raw_bytes,
             mime_type=mime_type,
             max_upload_bytes=int(cfg.KB_MAX_UPLOAD_BYTES),
@@ -484,29 +489,23 @@ async def submit_document(
         batch_uid=batch_uid,
     )
 
-    # 显式传入 Idempotency-Key 时在写 RustFS 之前先做快速幂等与冲突核验，避免无谓对象写入
+    # 显式传入 Idempotency-Key 时在写 RustFS 之前先做单次 (tenant_id, submission_key) 幂等与跨库冲突核验
     if cleaned_submission_key is not None:
-        existing_sub = (
-            await db.execute(
-                select(KbIngestSubmission).where(
-                    KbIngestSubmission.tenant_id == tenant_id,
-                    KbIngestSubmission.kb_id == kb_id,
-                    KbIngestSubmission.submission_key == cleaned_submission_key,
-                ),
-            )
-        ).scalar_one_or_none()
-        if existing_sub is None:
-            cross_kb_sub = (
+        matched_subs = list(
+            (
                 await db.execute(
-                    select(KbIngestSubmission.kb_id)
-                    .where(
+                    select(KbIngestSubmission).where(
                         KbIngestSubmission.tenant_id == tenant_id,
                         KbIngestSubmission.submission_key == cleaned_submission_key,
-                    )
-                    .limit(1),
+                    ),
                 )
-            ).scalar_one_or_none()
-            if cross_kb_sub is not None and str(cross_kb_sub) != kb_id:
+            )
+            .scalars()
+            .all(),
+        )
+        existing_sub = next((sub for sub in matched_subs if str(sub.kb_id) == kb_id), None)
+        if existing_sub is None:
+            if any(str(sub.kb_id) != kb_id for sub in matched_subs):
                 raise CustomException(
                     status_code=409,
                     detail=f"提交幂等键跨知识库复用冲突: submission_key={cleaned_submission_key}",
@@ -815,6 +814,32 @@ async def submit_document(
     if wait_timeout_ms == 0:
         return receipt
 
+    return await _wait_for_ingest_run(
+        db,
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        doc_uid=accept_data.doc_uid,
+        run_uid=run_uid,
+        receipt=receipt,
+        precheck_warnings=precheck_warnings,
+        wait_timeout_ms=wait_timeout_ms,
+        settings=cfg,
+    )
+
+
+async def _wait_for_ingest_run(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    doc_uid: str,
+    run_uid: str,
+    receipt: dict[str, Any],
+    precheck_warnings: list[dict[str, Any]],
+    wait_timeout_ms: int,
+    settings: BaseConfig,
+) -> dict[str, Any]:
+    """只读观察等待入库任务终态：轮询仅投影标量列，成功时一次性读取告警；启用 Redis 时优先 pubsub 唤醒并保留有界轮询兜底。"""
     loop = asyncio.get_running_loop()
     deadline = loop.time() + wait_timeout_ms / 1000
     # 释放请求级会话持有的池化连接，轮询阶段仅按独立短会话只读观察，超时直接返回 202 不取消任务。
@@ -834,7 +859,6 @@ async def submit_document(
             KbIngestRun.error_code,
             KbIngestRun.error_detail,
             KbDocBuild.chunk_count,
-            KbDocTree.warnings_json,
         )
         .select_from(KbIngestRun)
         .join(KbDocument, KbDocument.doc_uid == KbIngestRun.doc_uid)
@@ -846,7 +870,6 @@ async def submit_document(
             & (KbActivePointer.generation == KbIngestRun.generation),
         )
         .outerjoin(KbDocBuild, KbDocBuild.build_uid == KbIngestRun.build_uid)
-        .outerjoin(KbDocTree, KbDocTree.build_uid == KbIngestRun.build_uid)
         .where(
             KbIngestRun.run_uid == run_uid,
             KbIngestRun.tenant_id == tenant_id,
@@ -855,68 +878,126 @@ async def submit_document(
             KbDocument.kb_id == kb_id,
         )
     )
-    delay = 0.05
-    while True:
-        async with db_session.AsyncSessionLocal() as poll_db:
-            snapshot = (await poll_db.execute(query)).one_or_none()
-        if snapshot is None:
-            raise CustomException(
-                status_code=404,
-                detail=f"入库任务不存在: run_uid={run_uid}",
-                custom_code=40401,
-            )
-        pointer_build_uid = snapshot.pointer_build_uid
-        pointer_doc_version = snapshot.pointer_doc_version
-        active_version = int(pointer_doc_version or snapshot.active_version or 0)
-        active_build_uid = pointer_build_uid or snapshot.active_build_uid
-        lifecycle_status = snapshot.lifecycle_status
-        run_build_uid = snapshot.build_uid
-        run_status = snapshot.run_status
-        run_outcome = snapshot.outcome
-        error_code = snapshot.error_code
-        error_detail = snapshot.error_detail
-        chunk_count = int(snapshot.chunk_count or 0)
-        warnings_json = list(snapshot.warnings_json) if snapshot.warnings_json else precheck_warnings
-        if run_status == IngestRunStatus.SUCCEEDED.value:
-            ingest_status = DocumentIngestStatus.COMPLETED_WITH_DEGRADATION.value if run_outcome == "DEGRADED" else DocumentIngestStatus.COMPLETED.value
-        else:
-            ingest_status = snapshot.ingest_status
 
-        receipt.update(
-            build_uid=run_build_uid,
-            active_version=active_version,
-            lifecycle_status=lifecycle_status,
-            ingest_status=ingest_status,
-        )
-        if run_status in {IngestRunStatus.FAILED.value, IngestRunStatus.POISONED.value}:
-            raw_code = str(error_code or "")
-            code = int(raw_code) if raw_code.isdigit() else 50020
-            raise CustomException(
-                status_code=code // 100 if 400 <= code // 100 <= 599 else 500,
-                detail=error_detail or f"文档异步入库执行失败: run_uid={run_uid}",
-                custom_code=code,
+    pubsub: Any = None
+    channel_name = f"ingest:done:{run_uid}"
+    if settings.REDIS_ENABLED:
+        try:
+            redis_client = await get_redis_pool()
+            pubsub = redis_client.pubsub()
+            await pubsub.subscribe(channel_name)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("入库完成通知 pubsub 不可用，自动回退有界轮询: run_uid={}, err={}", run_uid, exc)
+            if pubsub is not None:
+                with contextlib.suppress(Exception):
+                    await pubsub.aclose()
+                pubsub = None
+
+    delay = 0.05
+    try:
+        while True:
+            succeeded_warnings: list[dict[str, Any]] | None = None
+            async with db_session.AsyncSessionLocal() as poll_db:
+                snapshot = (await poll_db.execute(query)).one_or_none()
+                if snapshot is None:
+                    raise CustomException(
+                        status_code=404,
+                        detail=f"入库任务不存在: run_uid={run_uid}",
+                        custom_code=40401,
+                    )
+                pointer_build_uid = snapshot.pointer_build_uid
+                pointer_doc_version = snapshot.pointer_doc_version
+                active_version = int(pointer_doc_version or snapshot.active_version or 0)
+                active_build_uid = pointer_build_uid or snapshot.active_build_uid
+                lifecycle_status = snapshot.lifecycle_status
+                run_build_uid = snapshot.build_uid
+                run_status = snapshot.run_status
+                run_outcome = snapshot.outcome
+                error_code = snapshot.error_code
+                error_detail = snapshot.error_detail
+                chunk_count = int(snapshot.chunk_count or 0)
+
+                is_ready_succeeded = (
+                    run_status == IngestRunStatus.SUCCEEDED.value
+                    and run_build_uid is not None
+                    and (active_build_uid == run_build_uid or lifecycle_status == DocumentLifecycleStatus.PENDING_EFFECTIVE.value)
+                )
+                if is_ready_succeeded:
+                    raw_warnings = (
+                        await poll_db.execute(
+                            select(KbDocTree.warnings_json)
+                            .where(
+                                KbDocTree.doc_uid == doc_uid,
+                                KbDocTree.build_uid == run_build_uid,
+                            )
+                            .limit(1),
+                        )
+                    ).scalar_one_or_none()
+                    succeeded_warnings = list(raw_warnings) if isinstance(raw_warnings, list) else precheck_warnings
+
+            if run_status == IngestRunStatus.SUCCEEDED.value:
+                ingest_status = DocumentIngestStatus.COMPLETED_WITH_DEGRADATION.value if run_outcome == "DEGRADED" else DocumentIngestStatus.COMPLETED.value
+            else:
+                ingest_status = snapshot.ingest_status
+
+            receipt.update(
+                build_uid=run_build_uid,
+                active_version=active_version,
+                lifecycle_status=lifecycle_status,
+                ingest_status=ingest_status,
             )
-        if run_status in {IngestRunStatus.CANCELLED.value, IngestRunStatus.SUPERSEDED.value}:
-            return {
-                **receipt,
-                "http_status": 200,
-            }
-        if (
-            run_status == IngestRunStatus.SUCCEEDED.value
-            and run_build_uid is not None
-            and (active_build_uid == run_build_uid or lifecycle_status == DocumentLifecycleStatus.PENDING_EFFECTIVE.value)
-        ):
-            return {
-                **receipt,
-                "http_status": 200,
-                "chunk_count": chunk_count,
-                "warnings": warnings_json,
-            }
-        remaining = deadline - loop.time()
-        if remaining <= 0:
-            return receipt
-        await asyncio.sleep(min(delay, remaining))
-        delay = min(0.5, delay * 2)
+            if run_status in {IngestRunStatus.FAILED.value, IngestRunStatus.POISONED.value}:
+                raw_code = str(error_code or "")
+                code = int(raw_code) if raw_code.isdigit() else 50020
+                raise CustomException(
+                    status_code=code // 100 if 400 <= code // 100 <= 599 else 500,
+                    detail=error_detail or f"文档异步入库执行失败: run_uid={run_uid}",
+                    custom_code=code,
+                )
+            if run_status in {IngestRunStatus.CANCELLED.value, IngestRunStatus.SUPERSEDED.value}:
+                return {
+                    **receipt,
+                    "http_status": 200,
+                }
+            if is_ready_succeeded:
+                return {
+                    **receipt,
+                    "http_status": 200,
+                    "chunk_count": chunk_count,
+                    "warnings": succeeded_warnings if succeeded_warnings is not None else precheck_warnings,
+                }
+
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return receipt
+            wait_sec = min(delay, remaining)
+            if pubsub is not None:
+                try:
+                    msg = await asyncio.wait_for(
+                        pubsub.get_message(ignore_subscribe_messages=True, timeout=wait_sec),
+                        timeout=wait_sec + 0.05,
+                    )
+                    if msg is not None:
+                        continue
+                except TimeoutError:
+                    pass
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("入库完成通知 pubsub 读取异常，切换有界轮询: run_uid={}, err={}", run_uid, exc)
+                    with contextlib.suppress(Exception):
+                        await pubsub.aclose()
+                    pubsub = None
+                    await asyncio.sleep(wait_sec)
+            else:
+                await asyncio.sleep(wait_sec)
+            delay = min(0.5, delay * 2)
+    finally:
+        if pubsub is not None:
+            with contextlib.suppress(Exception):
+                await pubsub.unsubscribe(channel_name)
+            with contextlib.suppress(Exception):
+                close_fn = getattr(pubsub, "aclose", None) or getattr(pubsub, "close", None)
+                if close_fn is not None:
+                    await close_fn()
 
 
 async def delete_document(
@@ -1242,7 +1323,8 @@ async def reparse_document(
     storage_client: RustFSClient | None = None,
     vision_registry: VisionProviderRegistry | None = None,
 ) -> dict[str, Any]:
-    """从对象存储读取原件并强制触发新一版蓝绿解析构建。"""
+    """零原件下载重解析：通过 head_object 核验原件并复用既有源版本元数据直接受理新一版蓝绿构建。"""
+    del vision_registry
     doc = (
         await db.execute(
             select(KbDocument).where(
@@ -1254,6 +1336,12 @@ async def reparse_document(
     ).scalar_one_or_none()
     if doc is None:
         raise CustomException(status_code=404, detail=f"文档不存在: doc_uid={doc_uid}", custom_code=40401)
+    if doc.lifecycle_status == DocumentLifecycleStatus.DELETED.value:
+        raise CustomException(
+            status_code=409,
+            detail=f"已删除文档禁止换版: doc_uid={doc.doc_uid}",
+            custom_code=40911,
+        )
 
     doc_uid_val = str(doc.doc_uid)
     doc_title = str(doc.title)
@@ -1262,9 +1350,40 @@ async def reparse_document(
     doc_effective_date = doc.effective_date
     doc_raw_key = str(doc.raw_object_key)
     doc_sha256_val = str(doc.doc_sha256)
+    doc_active_version = int(doc.active_version or 0)
+    doc_lifecycle_status = str(doc.lifecycle_status)
+
+    latest_ver = (
+        await db.execute(
+            select(KbDocVersion)
+            .where(
+                KbDocVersion.tenant_id == tenant_id,
+                KbDocVersion.kb_id == kb_id,
+                KbDocVersion.doc_uid == doc_uid_val,
+            )
+            .order_by(KbDocVersion.doc_version.desc())
+            .limit(1),
+        )
+    ).scalar_one_or_none()
 
     caller_tags: list[str] = []
-    directory_id: str | None = None
+    directory_id: str | None = doc.directory_uid
+    directory_snapshot: dict[str, Any] | None = None
+    source_meta: dict[str, Any] = {}
+    version_byte_size = 0
+    if latest_ver is not None:
+        version_byte_size = int(latest_ver.byte_size or 0)
+        if latest_ver.raw_sha256:
+            doc_sha256_val = str(latest_ver.raw_sha256)
+        if latest_ver.raw_object_key:
+            doc_raw_key = str(latest_ver.raw_object_key)
+        if isinstance(latest_ver.caller_tags_json, list):
+            caller_tags = [str(t) for t in latest_ver.caller_tags_json if str(t).strip()]
+        if isinstance(latest_ver.directory_snapshot_json, dict):
+            directory_snapshot = dict(latest_ver.directory_snapshot_json)
+        if isinstance(latest_ver.source_meta_json, dict):
+            source_meta = dict(latest_ver.source_meta_json)
+
     binding_row = (
         await db.execute(
             select(KbBinding).where(
@@ -1273,7 +1392,9 @@ async def reparse_document(
             ),
         )
     ).scalar_one_or_none()
-    active_gen = int(binding_row.active_generation) if binding_row is not None else 1
+    binding_release_code = str(binding_row.active_release_code) if binding_row is not None else None
+    binding_generation = int(binding_row.active_generation) if binding_row is not None else None
+    active_gen = binding_generation if binding_generation is not None else 1
     active_ptr = (
         await db.execute(
             select(KbActivePointer).where(
@@ -1299,18 +1420,76 @@ async def reparse_document(
             if isinstance(raw_dir, str) and raw_dir:
                 directory_id = raw_dir
 
-    # 在执行远端 RustFS 下载前彻底结束前置只读事务，严禁跨存储 I/O 持有数据库连接/事务锁
+    cleaned_submission_key = (submission_key or "").strip() or None
+    effective_submission_key = cleaned_submission_key or f"srv-{generate_uuid7()}"
+    request_digest = _build_submission_request_digest(
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        raw_sha256=doc_sha256_val,
+        mode="replace",
+        target_doc_uid=doc_uid_val,
+        expected_version=None,
+        client_doc_id=doc_client_id,
+        title=doc_title,
+        mime_type=doc_mime,
+        directory_id=directory_id,
+        vision_policy="strict",
+        effective_date=doc_effective_date,
+        caller_tags=caller_tags,
+        force_reparse=True,
+        batch_uid=None,
+    )
+
+    precheck_warnings: list[dict[str, Any]] = []
+    if cleaned_submission_key is not None:
+        matched_subs = list(
+            (
+                await db.execute(
+                    select(KbIngestSubmission).where(
+                        KbIngestSubmission.tenant_id == tenant_id,
+                        KbIngestSubmission.submission_key == cleaned_submission_key,
+                    ),
+                )
+            )
+            .scalars()
+            .all(),
+        )
+        existing_sub = next((sub for sub in matched_subs if str(sub.kb_id) == kb_id), None)
+        if existing_sub is None:
+            if any(str(sub.kb_id) != kb_id for sub in matched_subs):
+                raise CustomException(
+                    status_code=409,
+                    detail=f"提交幂等键跨知识库复用冲突: submission_key={cleaned_submission_key}",
+                    custom_code=40930,
+                )
+        else:
+            if existing_sub.request_digest != request_digest:
+                raise CustomException(
+                    status_code=409,
+                    detail=f"提交幂等键冲突（同键异摘要）: submission_key={cleaned_submission_key}",
+                    custom_code=40930,
+                )
+            return await _build_replay_receipt(
+                db,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                submission_key=existing_sub.submission_key,
+                doc_uid=existing_sub.doc_uid,
+                doc_version=int(existing_sub.doc_version),
+                run_uid=existing_sub.run_uid,
+                precheck_warnings=precheck_warnings,
+            )
+
+    # 在执行远端 RustFS head_object 前结束前置只读事务，严禁跨存储 I/O 持有数据库连接/事务锁
     if db.in_transaction():
         await db.rollback()
 
     cfg = settings or get_config()
+    owns_storage = storage_client is None
     storage = _resolve_storage_client(storage_client, cfg)
-    temp_dir = Path(cfg.KB_UPLOAD_TEMP_DIR)
-    await asyncio.to_thread(temp_dir.mkdir, parents=True, exist_ok=True)
-    tmp_path = temp_dir / f"reparse_{generate_uuid7()}.tmp"
     try:
         try:
-            byte_size = await storage.get_object_to_file(storage.bucket_raw, doc_raw_key, tmp_path)
+            head_meta = await storage.head_object(storage.bucket_raw, doc_raw_key)
         except FileNotFoundError as exc:
             raise CustomException(
                 status_code=404,
@@ -1318,32 +1497,100 @@ async def reparse_document(
                 custom_code=40404,
             ) from exc
 
-        return await submit_document(
+        resolved_byte_size = int(head_meta.get("ContentLength") or version_byte_size or 0)
+        if binding_release_code is None or binding_generation is None:
+            ensured_binding, _release = await ensure_default_binding(db, tenant_id, kb_id)
+            binding_release_code = str(ensured_binding.active_release_code)
+            binding_generation = int(ensured_binding.active_generation)
+
+        if db.in_transaction():
+            await db.rollback()
+        async with db.begin():
+            accept_res = await accept_submission(
+                db,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                submission_key=effective_submission_key,
+                request_digest=request_digest,
+                title=doc_title,
+                mime_type=doc_mime,
+                raw_sha256=doc_sha256_val,
+                raw_object_key=doc_raw_key,
+                release_code=binding_release_code,
+                generation=binding_generation,
+                byte_size=resolved_byte_size,
+                batch_uid=None,
+                intent="reparse",
+                client_doc_id=doc_client_id,
+                doc_uid=doc_uid_val,
+                expected_version=None,
+                forbid_existing=False,
+                require_existing=True,
+                directory_uid=directory_id,
+                effective_date=doc_effective_date,
+                caller_tags=list(caller_tags),
+                directory_snapshot=directory_snapshot,
+                source_meta=source_meta,
+                checkpoint_json={
+                    "wait_timeout_ms": wait_timeout_ms,
+                    "vision_policy": "strict",
+                    "caller_tags": list(caller_tags),
+                    "directory_id": directory_id or "",
+                    "precheck_warnings": precheck_warnings,
+                },
+                actor=actor,
+                trace_id=trace_id,
+                auto_commit=False,
+            )
+    finally:
+        if owns_storage:
+            await storage.close()
+
+    accept_data = accept_res.data
+    if accept_data is None:
+        raise RuntimeError("accept_submission 未返回有效受理结果")
+
+    if accept_data.idempotent_replay:
+        return await _build_replay_receipt(
             db,
             tenant_id=tenant_id,
             kb_id=kb_id,
-            title=doc_title,
-            raw_file_path=tmp_path,
-            raw_byte_size=byte_size,
-            raw_sha256=doc_sha256_val,
-            mime_type=doc_mime,
-            client_doc_id=doc_client_id,
-            mode="replace",
-            target_doc_uid=doc_uid_val,
-            submission_key=submission_key,
-            effective_date=doc_effective_date,
-            caller_tags=caller_tags,
-            directory_id=directory_id,
-            force_reparse=True,
-            wait_timeout_ms=wait_timeout_ms,
-            actor=actor,
-            trace_id=trace_id,
-            settings=cfg,
-            storage_client=storage,
-            vision_registry=vision_registry,
+            submission_key=accept_data.submission_key,
+            doc_uid=accept_data.doc_uid,
+            doc_version=accept_data.doc_version,
+            run_uid=accept_data.run_uid,
+            precheck_warnings=precheck_warnings,
         )
-    finally:
-        await asyncio.to_thread(tmp_path.unlink, missing_ok=True)
+
+    receipt: dict[str, Any] = {
+        "http_status": 202,
+        "submission_key": accept_data.submission_key,
+        "doc_uid": accept_data.doc_uid,
+        "run_uid": accept_data.run_uid,
+        "build_uid": accept_data.build_uid,
+        "release_code": binding_release_code,
+        "doc_version": accept_data.doc_version,
+        "active_version": doc_active_version,
+        "lifecycle_status": doc_lifecycle_status,
+        "ingest_status": DocumentIngestStatus.QUEUED.value,
+        "chunk_count": 0,
+        "warnings": precheck_warnings,
+        "idempotent_hit": False,
+    }
+    if wait_timeout_ms == 0:
+        return receipt
+
+    return await _wait_for_ingest_run(
+        db,
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        doc_uid=accept_data.doc_uid,
+        run_uid=accept_data.run_uid,
+        receipt=receipt,
+        precheck_warnings=precheck_warnings,
+        wait_timeout_ms=wait_timeout_ms,
+        settings=cfg,
+    )
 
 
 async def update_canonical_tag(
@@ -1650,6 +1897,66 @@ async def reconcile_orphan_objects(
                         if deleted:
                             deleted_keys.append(key)
 
+            referenced_raw_keys: set[str] = set()
+            if label == "raw" and raw_available:
+                raw_candidate_keys: list[str] = []
+                for obj in objects:
+                    obj_key = str(obj.get("key") or "")
+                    if not obj_key or obj_key in handled_raw_keys:
+                        continue
+                    last_modified = obj.get("last_modified")
+                    if not isinstance(last_modified, datetime):
+                        continue
+                    mod_utc = last_modified.astimezone(UTC) if last_modified.tzinfo is not None else last_modified.replace(tzinfo=UTC)
+                    if mod_utc <= cutoff_utc:
+                        raw_candidate_keys.append(obj_key)
+                if raw_candidate_keys:
+                    for start in range(0, len(raw_candidate_keys), 1000):
+                        key_batch = raw_candidate_keys[start : start + 1000]
+                        doc_refs = (
+                            (
+                                await db.execute(
+                                    select(KbDocument.raw_object_key).where(
+                                        KbDocument.raw_object_key.in_(key_batch),
+                                        KbDocument.lifecycle_status != DocumentLifecycleStatus.DELETED.value,
+                                    ),
+                                )
+                            )
+                            .scalars()
+                            .all()
+                        )
+                        referenced_raw_keys.update(str(k) for k in doc_refs if k)
+                        unresolved = [k for k in key_batch if k not in referenced_raw_keys]
+                        if unresolved:
+                            ver_refs = (
+                                (
+                                    await db.execute(
+                                        select(KbDocVersion.raw_object_key).where(
+                                            KbDocVersion.raw_object_key.in_(unresolved),
+                                        ),
+                                    )
+                                )
+                                .scalars()
+                                .all()
+                            )
+                            referenced_raw_keys.update(str(k) for k in ver_refs if k)
+                            unresolved = [k for k in unresolved if k not in referenced_raw_keys]
+                        if unresolved:
+                            build_refs = (
+                                (
+                                    await db.execute(
+                                        select(KbDocBuild.raw_object_key).where(
+                                            KbDocBuild.raw_object_key.in_(unresolved),
+                                        ),
+                                    )
+                                )
+                                .scalars()
+                                .all()
+                            )
+                            referenced_raw_keys.update(str(k) for k in build_refs if k)
+                    if db.in_transaction():
+                        await db.rollback()
+
             for obj in objects:
                 key = str(obj.get("key") or "")
                 if not key or key in referenced_keys:
@@ -1668,7 +1975,7 @@ async def reconcile_orphan_objects(
                         continue
 
                 if label == "raw":
-                    if not raw_available or key in handled_raw_keys or not isinstance(last_modified, datetime):
+                    if not raw_available or key in handled_raw_keys or key in referenced_raw_keys or not isinstance(last_modified, datetime):
                         continue
                     content_key = "/".join(key.split("/")[:3])
                     result = await reclaim_raw_object(db, storage, content_key, observed_key=key, cutoff=cutoff_utc, dry_run=dry_run)

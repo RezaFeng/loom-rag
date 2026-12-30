@@ -7,7 +7,7 @@
 from collections.abc import Collection
 from typing import Any, cast
 
-from sqlalchemy import or_, select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -307,9 +307,31 @@ async def get_monitor_overview(
     ]
     online_count = sum(1 for item in engines if item["status"] == "online")
 
-    runs_stmt = select(KbIngestRun).where(KbIngestRun.tenant_id == tenant_id)
-    events_stmt = select(KbOutboxEvent).where(KbOutboxEvent.tenant_id == tenant_id)
-    abnormal_runs_stmt = select(KbIngestRun).where(
+    runs_stmt = select(
+        KbIngestRun.id,
+        KbIngestRun.run_uid,
+        KbIngestRun.kb_id,
+        KbIngestRun.doc_uid,
+        KbIngestRun.doc_version,
+        KbIngestRun.current_stage,
+        KbIngestRun.run_status,
+        KbIngestRun.error_detail,
+        KbIngestRun.update_time,
+        KbIngestRun.create_time,
+    ).where(KbIngestRun.tenant_id == tenant_id)
+    events_stmt = select(
+        KbOutboxEvent.id,
+        KbOutboxEvent.kb_id,
+        KbOutboxEvent.doc_uid,
+        KbOutboxEvent.event_type,
+        KbOutboxEvent.done_mask,
+        KbOutboxEvent.target_mask,
+        KbOutboxEvent.target_status,
+        KbOutboxEvent.last_error,
+        KbOutboxEvent.update_time,
+        KbOutboxEvent.create_time,
+    ).where(KbOutboxEvent.tenant_id == tenant_id)
+    abnormal_runs_stmt = select(KbIngestRun.doc_uid).where(
         KbIngestRun.tenant_id == tenant_id,
         or_(
             KbIngestRun.run_status.in_(
@@ -318,7 +340,7 @@ async def get_monitor_overview(
             KbIngestRun.crash_count > 0,
         ),
     )
-    legacy_abnormal_stmt = select(KbDocument).where(
+    legacy_abnormal_stmt = select(KbDocument.doc_uid).where(
         KbDocument.tenant_id == tenant_id,
         KbDocument.lifecycle_status != DocumentLifecycleStatus.DELETED.value,
         or_(
@@ -335,47 +357,64 @@ async def get_monitor_overview(
         abnormal_runs_stmt = abnormal_runs_stmt.where(KbIngestRun.kb_id.in_(allowed_list))
         legacy_abnormal_stmt = legacy_abnormal_stmt.where(KbDocument.kb_id.in_(allowed_list))
 
-    recent_runs = list((await db.execute(runs_stmt.order_by(KbIngestRun.id.desc()).limit(20))).scalars().all())
-    recent_events = list((await db.execute(events_stmt.order_by(KbOutboxEvent.id.desc()).limit(20))).scalars().all())
-    abnormal_run_rows = list((await db.execute(abnormal_runs_stmt.order_by(KbIngestRun.id.desc()).limit(100))).scalars().all())
-    legacy_abnormal_docs = list((await db.execute(legacy_abnormal_stmt.order_by(KbDocument.id.desc()).limit(20))).scalars().all())
+    recent_runs = list((await db.execute(runs_stmt.order_by(KbIngestRun.id.desc()).limit(20))).all())
+    recent_events = list((await db.execute(events_stmt.order_by(KbOutboxEvent.id.desc()).limit(20))).all())
+    abnormal_run_doc_uids = list((await db.execute(abnormal_runs_stmt.order_by(KbIngestRun.id.desc()).limit(100))).scalars().all())
+    legacy_abnormal_doc_uids = list((await db.execute(legacy_abnormal_stmt.order_by(KbDocument.id.desc()).limit(20))).scalars().all())
 
     # 权威派生异常文档：仅当文档最新一次 KbIngestRun 处于 FAILED/POISONED 或 crash_count > 0 时标记异常
-    candidate_doc_uids = {str(run.doc_uid) for run in abnormal_run_rows} | {str(doc.doc_uid) for doc in legacy_abnormal_docs}
+    candidate_doc_uids = {str(uid) for uid in abnormal_run_doc_uids} | {str(uid) for uid in legacy_abnormal_doc_uids}
     abnormal_items: list[dict[str, Any]] = []
     if candidate_doc_uids:
         live_docs = list(
             (
                 await db.execute(
-                    select(KbDocument).where(
+                    select(
+                        KbDocument.doc_uid,
+                        KbDocument.kb_id,
+                        KbDocument.title,
+                        KbDocument.ingest_status,
+                        KbDocument.crash_count,
+                        KbDocument.update_time,
+                        KbDocument.create_time,
+                    ).where(
                         KbDocument.tenant_id == tenant_id,
                         KbDocument.doc_uid.in_(list(candidate_doc_uids)),
                         KbDocument.lifecycle_status != DocumentLifecycleStatus.DELETED.value,
                     ),
                 )
-            )
-            .scalars()
-            .all(),
+            ).all(),
         )
-        live_docs_by_uid = {str(doc.doc_uid): doc for doc in live_docs}
-        latest_run_by_doc: dict[str, KbIngestRun] = {}
-        if live_docs_by_uid:
-            all_candidate_runs = list(
-                (
-                    await db.execute(
-                        select(KbIngestRun)
-                        .where(
-                            KbIngestRun.tenant_id == tenant_id,
-                            KbIngestRun.doc_uid.in_(list(live_docs_by_uid.keys())),
-                        )
-                        .order_by(KbIngestRun.id.desc()),
-                    )
+        live_doc_uids = [str(doc.doc_uid) for doc in live_docs]
+        latest_run_by_doc: dict[str, Any] = {}
+        if live_doc_uids:
+            latest_run_id_sq = (
+                select(
+                    KbIngestRun.doc_uid.label("doc_uid"),
+                    func.max(KbIngestRun.id).label("max_id"),
                 )
-                .scalars()
-                .all(),
+                .where(
+                    KbIngestRun.tenant_id == tenant_id,
+                    KbIngestRun.doc_uid.in_(live_doc_uids),
+                )
+                .group_by(KbIngestRun.doc_uid)
+                .subquery()
             )
-            for run in all_candidate_runs:
-                latest_run_by_doc.setdefault(str(run.doc_uid), run)
+            latest_run_rows = (
+                await db.execute(
+                    select(
+                        KbIngestRun.doc_uid,
+                        KbIngestRun.run_uid,
+                        KbIngestRun.run_status,
+                        KbIngestRun.crash_count,
+                        KbIngestRun.error_detail,
+                        KbIngestRun.update_time,
+                        KbIngestRun.create_time,
+                    ).join(latest_run_id_sq, KbIngestRun.id == latest_run_id_sq.c.max_id),
+                )
+            ).all()
+            for latest_run_row in latest_run_rows:
+                latest_run_by_doc[str(latest_run_row.doc_uid)] = latest_run_row
 
         abnormal_run_statuses = {IngestRunStatus.FAILED.value, IngestRunStatus.POISONED.value}
         for doc in live_docs:
@@ -448,7 +487,7 @@ async def get_monitor_overview(
     for ev in recent_events:
         ts = ev.update_time or ev.create_time or shanghai_now()
         done = int(ev.done_mask) >= int(ev.target_mask)
-        raw_target_status = str(getattr(ev, "target_status", "") or "").upper()
+        raw_target_status = str(ev.target_status or "").upper()
         if raw_target_status == "DEAD":
             ev_status = "DEAD"
         elif done or raw_target_status == "DELIVERED":

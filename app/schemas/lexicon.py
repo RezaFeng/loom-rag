@@ -76,7 +76,7 @@ class LexiconPackageImportIn(BaseModel):
     """YAML 或 CSV 分类标签与同义词词包原子导入请求契约。"""
 
     format: str = Field(default="yaml", description="词包格式（yaml / csv）", examples=["yaml"])
-    content: str = Field(min_length=1, description="YAML 或 CSV 原始文本内容")
+    content: str = Field(min_length=1, max_length=10_485_760, description="YAML 或 CSV 原始文本内容")
     inherited_kb_ids: list[str] | None = Field(default=None, description="可选覆盖设置的同租户只读继承模板库标识列表")
 
 

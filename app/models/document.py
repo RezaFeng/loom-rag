@@ -36,6 +36,8 @@ class KbDocument(CustomBaseModel):
         Index("idx_kb_documents_reconcile", "ingest_status", "heartbeat_time"),
         Index("idx_kb_documents_series", "tenant_id", "kb_id", "std_series_key", "std_year"),
         Index("idx_kb_documents_scope_lifecycle", "tenant_id", "kb_id", "lifecycle_status"),
+        Index("idx_kb_documents_scope_doc_uid", "tenant_id", "kb_id", "doc_uid"),
+        Index("idx_kb_documents_scope_id", "tenant_id", "kb_id", "id"),
         {
             "comment": "文档热状态与版本围栏主表",
             "postgresql_with": {
@@ -123,6 +125,7 @@ class KbIngestSubmission(CustomBaseModel):
     __table_args__ = (
         UniqueConstraint("tenant_id", "kb_id", "submission_key", name="uq_kb_ingest_submissions_scope_key"),
         Index("idx_kb_ingest_submissions_run_uid", "run_uid"),
+        Index("idx_kb_ingest_submissions_tenant_key", "tenant_id", "submission_key"),
         {
             "comment": "入库提交幂等键与请求摘要表",
         },
@@ -172,6 +175,15 @@ class KbIngestRun(CustomBaseModel):
         Index("idx_kb_ingest_runs_recover_lease", "run_status", "lease_expires_at", "id"),
         Index("idx_kb_ingest_runs_recover_retry", "run_status", "next_retry_at", "id"),
         Index("idx_kb_ingest_runs_recover_queued", "run_status", "update_time", "id"),
+        Index(
+            "idx_kb_ingest_runs_scope_parent",
+            "tenant_id",
+            "kb_id",
+            "parent_run_uid",
+            postgresql_where=sa.text("parent_run_uid IS NOT NULL"),
+        ),
+        Index("idx_kb_ingest_runs_tenant_id", "tenant_id", "id"),
+        Index("idx_kb_ingest_runs_tenant_doc_id", "tenant_id", "doc_uid", "id"),
         Index(
             "uq_kb_ingest_runs_active_target",
             "tenant_id",
@@ -240,6 +252,12 @@ class KbDocBuild(CustomBaseModel):
         UniqueConstraint("build_uid", name="uq_kb_doc_builds_build_uid"),
         UniqueConstraint("run_uid", "run_epoch", name="uq_kb_doc_builds_run_epoch"),
         Index("idx_kb_doc_builds_scope_doc_ver_gen", "tenant_id", "kb_id", "doc_uid", "doc_version", "generation"),
+        Index(
+            "idx_kb_doc_builds_docpack_key",
+            "docpack_object_key",
+            postgresql_where=sa.text("docpack_object_key IS NOT NULL"),
+        ),
+        Index("idx_kb_doc_builds_status", "build_status"),
         {
             "comment": "文档多代际构建产物清单表",
         },
@@ -300,6 +318,7 @@ class KbDocTree(CustomBaseModel):
     __table_args__ = (
         UniqueConstraint("doc_uid", "doc_version", "build_uid", name="uq_kb_doc_trees_doc_ver_build"),
         Index("idx_kb_doc_trees_scope_doc", "tenant_id", "kb_id", "doc_uid"),
+        Index("idx_kb_doc_trees_build_uid", "build_uid"),
         {
             "comment": "文档冷表：导航 DOM 目录树与解析告警表",
         },
@@ -325,6 +344,23 @@ class KbChunkEvidence(CustomBaseModel):
         UniqueConstraint("point_id", name="uq_kb_chunk_evidences_point_id"),
         Index("idx_kb_chunk_evidences_scope_anchor", "tenant_id", "kb_id", "generation", "std_code", "clause_no"),
         Index("idx_kb_chunk_evidences_scope_doc_build", "tenant_id", "kb_id", "doc_uid", "build_uid"),
+        Index("idx_kb_chunk_evidences_scope_chunk_uid", "tenant_id", "kb_id", "chunk_uid"),
+        Index(
+            "idx_kb_chunk_evidences_scope_gen_clause",
+            "tenant_id",
+            "kb_id",
+            "generation",
+            "clause_no",
+            postgresql_where=sa.text("clause_no IS NOT NULL"),
+        ),
+        Index("idx_kb_chunk_evidences_scope_build_node", "tenant_id", "kb_id", "build_uid", "node_id"),
+        Index("idx_kb_chunk_evidences_scope_build_page", "tenant_id", "kb_id", "build_uid", "page_start"),
+        Index(
+            "idx_kb_chunk_evidences_tag_facets_gin",
+            "tag_facets_json",
+            postgresql_using="gin",
+            postgresql_ops={"tag_facets_json": "jsonb_path_ops"},
+        ),
         {
             "comment": "构建隔离在线切块证据与标准文号锚点表",
         },

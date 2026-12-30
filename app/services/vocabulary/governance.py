@@ -1399,39 +1399,56 @@ async def bootstrap_document_ontology_advisory(
         blacklisted_fingerprints=blacklisted,
     )
 
-    # 持久化通过 QualityGate 的 ADVISORY 条目
+    # 批量预加载已存在概念编码，避免逐条 SELECT
+    fallback_code = f"doc_scope_{doc_uid[:8]}"
+    candidate_codes = {str(c_item["concept_code"]) for c_item in report.accepted_concepts if c_item.get("concept_code")}
+    if report.accepted_rules:
+        candidate_codes.add(fallback_code)
+
+    existing_concepts_by_code: dict[str, KbConcept] = {}
+    if candidate_codes:
+        existing_rows = list(
+            (
+                await db.execute(
+                    select(KbConcept).where(
+                        KbConcept.tenant_id == tenant_id,
+                        KbConcept.kb_id == kb_id,
+                        KbConcept.concept_code.in_(sorted(candidate_codes)),
+                    ),
+                )
+            )
+            .scalars()
+            .all(),
+        )
+        existing_concepts_by_code = {str(row.concept_code): row for row in existing_rows}
+
+    # 持久化通过 QualityGate 的 ADVISORY 条目（批量追加，单次 flush）
     default_concept_uid: str | None = None
     persisted_concepts = 0
+    new_concepts: list[KbConcept] = []
     for c_item in report.accepted_concepts:
-        existing_c = (
-            await db.execute(
-                select(KbConcept).where(
-                    KbConcept.tenant_id == tenant_id,
-                    KbConcept.kb_id == kb_id,
-                    KbConcept.concept_code == c_item["concept_code"],
-                ),
-            )
-        ).scalar_one_or_none()
+        code_key = str(c_item["concept_code"])
+        existing_c = existing_concepts_by_code.get(code_key)
         if existing_c is None:
             c_uid = generate_uuid7()
-            db.add(
-                KbConcept(
-                    concept_uid=c_uid,
-                    tenant_id=tenant_id,
-                    kb_id=kb_id,
-                    concept_code=c_item["concept_code"],
-                    canonical_label=c_item["canonical_label"],
-                    aliases_json=list(c_item.get("aliases") or []),
-                    module_code="bootstrap",
-                    source_doc_uid=doc_uid,
-                    source_clause_fingerprint=c_item.get("source_clause_fingerprint"),
-                    relation_kind=ConceptRelationType.IS_A.value,
-                    attributes_schema_json=dict(c_item.get("attributes_schema_json") or {}),
-                    review_status=OntologyReviewStatus.ADVISORY.value,
-                    is_deleted=0,
-                    status=1,
-                ),
+            new_row = KbConcept(
+                concept_uid=c_uid,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                concept_code=code_key,
+                canonical_label=c_item["canonical_label"],
+                aliases_json=list(c_item.get("aliases") or []),
+                module_code="bootstrap",
+                source_doc_uid=doc_uid,
+                source_clause_fingerprint=c_item.get("source_clause_fingerprint"),
+                relation_kind=ConceptRelationType.IS_A.value,
+                attributes_schema_json=dict(c_item.get("attributes_schema_json") or {}),
+                review_status=OntologyReviewStatus.ADVISORY.value,
+                is_deleted=0,
+                status=1,
             )
+            new_concepts.append(new_row)
+            existing_concepts_by_code[code_key] = new_row
             persisted_concepts += 1
             if default_concept_uid is None:
                 default_concept_uid = c_uid
@@ -1439,21 +1456,12 @@ async def bootstrap_document_ontology_advisory(
             default_concept_uid = existing_c.concept_uid
 
     if default_concept_uid is None and report.accepted_rules:
-        fallback_code = f"doc_scope_{doc_uid[:8]}"
-        existing_fb = (
-            await db.execute(
-                select(KbConcept).where(
-                    KbConcept.tenant_id == tenant_id,
-                    KbConcept.kb_id == kb_id,
-                    KbConcept.concept_code == fallback_code,
-                ),
-            )
-        ).scalar_one_or_none()
+        existing_fb = existing_concepts_by_code.get(fallback_code)
         if existing_fb is not None:
             default_concept_uid = existing_fb.concept_uid
         else:
             default_concept_uid = generate_uuid7()
-            db.add(
+            new_concepts.append(
                 KbConcept(
                     concept_uid=default_concept_uid,
                     tenant_id=tenant_id,
@@ -1470,12 +1478,15 @@ async def bootstrap_document_ontology_advisory(
                 ),
             )
 
-    persisted_rules = 0
+    if new_concepts:
+        db.add_all(new_concepts)
+
+    new_rules: list[KbOntologyRule] = []
     now_dt = shanghai_now(naive=True)
     for r_item in report.accepted_rules:
         if not default_concept_uid:
             continue
-        db.add(
+        new_rules.append(
             KbOntologyRule(
                 rule_uid=generate_uuid7(),
                 tenant_id=tenant_id,
@@ -1504,7 +1515,9 @@ async def bootstrap_document_ontology_advisory(
                 status=1,
             ),
         )
-        persisted_rules += 1
+    if new_rules:
+        db.add_all(new_rules)
+    persisted_rules = len(new_rules)
 
     await db.flush()
     if auto_commit:
@@ -2262,58 +2275,119 @@ async def rollback_ontology_snapshot(
         raise CustomException(status_code=404, detail=f"本体快照不存在: snapshot_id={snapshot_id}", custom_code=40447)
 
     detail = snap_log.before_state_json
-    restored_rules = 0
-    for r_snap in detail.get("rules") or []:
-        rule_row = (
-            await db.execute(
-                select(KbOntologyRule).where(
-                    KbOntologyRule.tenant_id == tenant_id,
-                    KbOntologyRule.kb_id == kb_id,
-                    KbOntologyRule.rule_uid == r_snap["rule_uid"],
-                ),
+    rule_snaps = list(detail.get("rules") or [])
+    proc_snaps = list(detail.get("processes") or [])
+    concept_snaps = list(detail.get("concepts") or [])
+
+    rule_uids = [str(r["rule_uid"]) for r in rule_snaps if r.get("rule_uid")]
+    rules_by_uid: dict[str, KbOntologyRule] = {}
+    if rule_uids:
+        rules_by_uid = {
+            str(row.rule_uid): row
+            for row in (
+                await db.execute(
+                    select(KbOntologyRule).where(
+                        KbOntologyRule.tenant_id == tenant_id,
+                        KbOntologyRule.kb_id == kb_id,
+                        KbOntologyRule.rule_uid.in_(rule_uids),
+                    ),
+                )
             )
-        ).scalar_one_or_none()
-        if rule_row is not None:
-            rule_row.review_status = r_snap["review_status"]
-            rule_row.expression_ast_json = r_snap["expression_ast_json"]
-            rule_row.except_if_json = list(r_snap.get("except_if_json") or [])
-            rule_row.precedence = int(r_snap.get("precedence") or 0)
-            rule_row.verdict_on_violation = r_snap.get("verdict_on_violation") or OntologyVerifyVerdict.BLOCKED.value
+            .scalars()
+            .all()
+        }
+
+    restored_rules = 0
+    for r_snap in rule_snaps:
+        rule_row = rules_by_uid.get(str(r_snap.get("rule_uid") or ""))
+        if rule_row is None:
+            continue
+        target_status = r_snap["review_status"]
+        target_ast = r_snap["expression_ast_json"]
+        target_except = list(r_snap.get("except_if_json") or [])
+        target_prec = int(r_snap.get("precedence") or 0)
+        target_verdict = r_snap.get("verdict_on_violation") or OntologyVerifyVerdict.BLOCKED.value
+        dirty = (
+            rule_row.review_status != target_status
+            or rule_row.expression_ast_json != target_ast
+            or list(rule_row.except_if_json or []) != target_except
+            or int(rule_row.precedence or 0) != target_prec
+            or rule_row.verdict_on_violation != target_verdict
+        )
+        if dirty:
+            rule_row.review_status = target_status
+            rule_row.expression_ast_json = target_ast
+            rule_row.except_if_json = target_except
+            rule_row.precedence = target_prec
+            rule_row.verdict_on_violation = target_verdict
             rule_row.touch()
             restored_rules += 1
 
-    restored_procs = 0
-    for p_snap in detail.get("processes") or []:
-        proc_row: KbOntologyProcess | None = (
-            await db.execute(
-                select(KbOntologyProcess).where(
-                    KbOntologyProcess.tenant_id == tenant_id,
-                    KbOntologyProcess.kb_id == kb_id,
-                    KbOntologyProcess.process_uid == p_snap["process_uid"],
-                ),
+    proc_uids = [str(p["process_uid"]) for p in proc_snaps if p.get("process_uid")]
+    procs_by_uid: dict[str, KbOntologyProcess] = {}
+    if proc_uids:
+        procs_by_uid = {
+            str(row.process_uid): row
+            for row in (
+                await db.execute(
+                    select(KbOntologyProcess).where(
+                        KbOntologyProcess.tenant_id == tenant_id,
+                        KbOntologyProcess.kb_id == kb_id,
+                        KbOntologyProcess.process_uid.in_(proc_uids),
+                    ),
+                )
             )
-        ).scalar_one_or_none()
-        if proc_row is not None:
-            proc_row.review_status = p_snap["review_status"]
-            proc_row.transitions_json = list(p_snap.get("transitions_json") or [])
-            proc_row.revision = int(p_snap.get("revision") or 1)
+            .scalars()
+            .all()
+        }
+
+    restored_procs = 0
+    for p_snap in proc_snaps:
+        proc_row: KbOntologyProcess | None = procs_by_uid.get(str(p_snap.get("process_uid") or ""))
+        if proc_row is None:
+            continue
+        target_status = p_snap["review_status"]
+        target_transitions = list(p_snap.get("transitions_json") or [])
+        target_rev = int(p_snap.get("revision") or 1)
+        dirty = (
+            proc_row.review_status != target_status or list(proc_row.transitions_json or []) != target_transitions or int(proc_row.revision or 1) != target_rev
+        )
+        if dirty:
+            proc_row.review_status = target_status
+            proc_row.transitions_json = target_transitions
+            proc_row.revision = target_rev
             proc_row.touch()
             restored_procs += 1
 
-    restored_concepts = 0
-    for c_snap in detail.get("concepts") or []:
-        concept_row: KbConcept | None = (
-            await db.execute(
-                select(KbConcept).where(
-                    KbConcept.tenant_id == tenant_id,
-                    KbConcept.kb_id == kb_id,
-                    KbConcept.concept_uid == c_snap["concept_uid"],
-                ),
+    concept_uids = [str(c["concept_uid"]) for c in concept_snaps if c.get("concept_uid")]
+    concepts_by_uid: dict[str, KbConcept] = {}
+    if concept_uids:
+        concepts_by_uid = {
+            str(row.concept_uid): row
+            for row in (
+                await db.execute(
+                    select(KbConcept).where(
+                        KbConcept.tenant_id == tenant_id,
+                        KbConcept.kb_id == kb_id,
+                        KbConcept.concept_uid.in_(concept_uids),
+                    ),
+                )
             )
-        ).scalar_one_or_none()
-        if concept_row is not None:
-            concept_row.aliases_json = list(c_snap.get("aliases_json") or [])
-            concept_row.review_status = c_snap["review_status"]
+            .scalars()
+            .all()
+        }
+
+    restored_concepts = 0
+    for c_snap in concept_snaps:
+        concept_row = concepts_by_uid.get(str(c_snap.get("concept_uid") or ""))
+        if concept_row is None:
+            continue
+        target_aliases = list(c_snap.get("aliases_json") or [])
+        target_status = c_snap["review_status"]
+        dirty = list(concept_row.aliases_json or []) != target_aliases or concept_row.review_status != target_status
+        if dirty:
+            concept_row.aliases_json = target_aliases
+            concept_row.review_status = target_status
             concept_row.touch()
             restored_concepts += 1
 

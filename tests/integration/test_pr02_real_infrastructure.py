@@ -152,7 +152,7 @@ def test_pr02_real_pg_alembic_version_and_kb_tables() -> None:
             await engine.dispose()
 
     alembic_version, actual_kb_tables = asyncio.run(_inspect_pg())
-    assert alembic_version == "0014_pr23_qdrant_chunk_evidences"
+    assert alembic_version == "0016_pr25_ten_x_performance_indexes"
     assert "kb_chunk_evidences" in actual_kb_tables
     missing_tables = expected_kb_tables - actual_kb_tables
     assert not missing_tables, f"真实 PostgreSQL 缺少 kb_* 表: {sorted(missing_tables)}"

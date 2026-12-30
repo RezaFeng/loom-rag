@@ -6,14 +6,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import time
+from collections import OrderedDict, defaultdict, deque
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, is_dataclass
+from dataclasses import asdict, dataclass, is_dataclass
 from datetime import date, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import or_, select, text
+from sqlalchemy import and_, func, or_, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -35,9 +37,11 @@ from app.models.base import shanghai_datetime, shanghai_now
 from app.models.document import KbActivePointer, KbChunkEvidence, KbDocument
 from app.models.lineage import KbDocReference
 from app.models.ontology import KbConcept, KbEntity, KbOntologyRule
+from app.models.release import KbBinding
 from app.ontology.applicability import ClauseApplicabilityRule, evaluate_clauses_with_isolation
 from app.ontology.bitemporal import compute_supersession_window, is_bitemporal_visible
 from app.ontology.hierarchy import (
+    VALID_HIERARCHY_RELATIONS,
     ConceptNode,
     get_ancestor_uids,
     get_descendant_uids,
@@ -51,12 +55,14 @@ from app.retrieval.hybrid_recall import (
     materialize_channel_hits,
     run_hybrid_vector_batch_search,
 )
-from app.services.publication.chunk_loader import load_build_chunks, load_builds_chunks_map
+from app.services.publication.chunk_loader import load_builds_chunks_map
+from app.services.vocabulary.packages import AhoCorasickAutomaton
 from app.services.vocabulary.rules import (
     close_open_approved_rules,
     create_ontology_rule,
     transition_rule_review_status,
 )
+from app.utils.evidence_text import resolve_evidence_raw_text
 from app.utils.uuid_tools import generate_uuid7
 
 _META_SENTINEL_KEY = "__meta__"
@@ -183,8 +189,66 @@ def _build_concept_nodes(concepts: Sequence[KbConcept]) -> list[ConceptNode]:
     ]
 
 
-def _serialize_concept(concept: KbConcept, nodes: Sequence[ConceptNode]) -> dict[str, Any]:
-    """将概念 ORM 记录与层级闭包信息序列化为接口响应字典。"""
+def _build_hierarchy_maps(nodes: Sequence[ConceptNode]) -> tuple[dict[str, str | None], dict[str, list[str]]]:
+    """O(N) 单遍构建概念层级的 parent_map 与 children_map。"""
+    parent_map: dict[str, str | None] = {}
+    children_map: dict[str, list[str]] = defaultdict(list)
+    seen_edges: set[tuple[str, str]] = set()
+    for node in nodes:
+        if node.relation_kind in VALID_HIERARCHY_RELATIONS:
+            parent_map[node.concept_uid] = node.parent_concept_uid
+            if node.parent_concept_uid is not None:
+                edge = (node.parent_concept_uid, node.concept_uid)
+                if edge not in seen_edges:
+                    seen_edges.add(edge)
+                    children_map[node.parent_concept_uid].append(node.concept_uid)
+        else:
+            parent_map.setdefault(node.concept_uid, None)
+    return (parent_map, children_map)
+
+
+def _ancestors_from_map(parent_map: Mapping[str, str | None], concept_uid: str) -> list[str]:
+    """基于预建 parent_map 按自底向上顺序返回不含自身的全部祖先标识。"""
+    ancestors: list[str] = []
+    visited: set[str] = {concept_uid}
+    current = parent_map.get(concept_uid)
+    while current is not None and current not in visited:
+        visited.add(current)
+        ancestors.append(current)
+        current = parent_map.get(current)
+    return ancestors
+
+
+def _descendants_from_map(children_map: Mapping[str, Sequence[str]], concept_uid: str) -> list[str]:
+    """基于预建 children_map 按 BFS 顺序返回不含自身的全部后代标识。"""
+    descendants: list[str] = []
+    visited: set[str] = {concept_uid}
+    queue: deque[str] = deque([concept_uid])
+    while queue:
+        current = queue.popleft()
+        for child_uid in children_map.get(current, ()):
+            if child_uid in visited:
+                continue
+            visited.add(child_uid)
+            descendants.append(child_uid)
+            queue.append(child_uid)
+    return descendants
+
+
+def _serialize_concept(
+    concept: KbConcept,
+    nodes: Sequence[ConceptNode],
+    *,
+    parent_map: Mapping[str, str | None] | None = None,
+    children_map: Mapping[str, Sequence[str]] | None = None,
+) -> dict[str, Any]:
+    """将概念 ORM 记录与层级闭包信息序列化为接口响应字典（支持复用 O(N) 预建父子映射）。"""
+    if parent_map is not None and children_map is not None:
+        ancestor_uids = _ancestors_from_map(parent_map, concept.concept_uid)
+        descendant_uids = _descendants_from_map(children_map, concept.concept_uid)
+    else:
+        ancestor_uids = get_ancestor_uids(nodes, concept.concept_uid, include_self=False)
+        descendant_uids = get_descendant_uids(nodes, concept.concept_uid, include_self=False)
     return {
         "concept_uid": concept.concept_uid,
         "tenant_id": concept.tenant_id,
@@ -195,8 +259,8 @@ def _serialize_concept(concept: KbConcept, nodes: Sequence[ConceptNode]) -> dict
         "relation_kind": concept.relation_kind,
         "attributes_schema_json": dict(concept.attributes_schema_json or {}),
         "review_status": concept.review_status,
-        "ancestor_uids": get_ancestor_uids(nodes, concept.concept_uid, include_self=False),
-        "descendant_uids": get_descendant_uids(nodes, concept.concept_uid, include_self=False),
+        "ancestor_uids": ancestor_uids,
+        "descendant_uids": descendant_uids,
     }
 
 
@@ -546,7 +610,8 @@ async def list_concepts(
 
     selected_set = set(selected_uids)
     filtered_rows = [row for row in all_concepts if row.concept_uid in selected_set and (review_status is None or row.review_status == review_status)]
-    items = [_serialize_concept(row, nodes) for row in filtered_rows]
+    parent_map, children_map = _build_hierarchy_maps(nodes)
+    items = [_serialize_concept(row, nodes, parent_map=parent_map, children_map=children_map) for row in filtered_rows]
     return {
         "total": len(items),
         "items": items,
@@ -1536,7 +1601,12 @@ async def analyze_document_ontology_impact(
 
     closure_concept_uids = resolve_concept_closure(concept_nodes, direct_concept_uids, direction="both") if direct_concept_uids else []
     closure_set = set(closure_concept_uids)
-    linked_concepts = [_serialize_concept(concept_by_uid[uid], concept_nodes) for uid in closure_concept_uids if uid in concept_by_uid]
+    parent_map, children_map = _build_hierarchy_maps(concept_nodes)
+    linked_concepts = [
+        _serialize_concept(concept_by_uid[uid], concept_nodes, parent_map=parent_map, children_map=children_map)
+        for uid in closure_concept_uids
+        if uid in concept_by_uid
+    ]
 
     all_entities = list(
         (
@@ -1709,53 +1779,162 @@ async def analyze_document_ontology_impact(
 # ---------------------------------------------------------------------------
 
 
+@dataclass(frozen=True, slots=True)
+class _CompiledOntologyLinker:
+    """按 (tenant_id, kb_id) 水位校验缓存的概念+实体多模式自动机快照。"""
+
+    watermark: tuple[int, str | None, int, int, str | None, int]
+    concept_nodes: tuple[ConceptNode, ...]
+    link_automaton: AhoCorasickAutomaton[tuple[bool, int, str, str]]
+    seed_automaton: AhoCorasickAutomaton[tuple[int, str]]
+    has_patterns: bool
+
+
+_ONTOLOGY_LINKER_CACHE: OrderedDict[tuple[int, str, str], _CompiledOntologyLinker] = OrderedDict()
+_ONTOLOGY_LINKER_CACHE_MAX_SIZE = 256
+
+
+def _wm_ts_str(value: Any) -> str | None:
+    if value is None:
+        return None
+    if hasattr(value, "isoformat"):
+        return str(value.isoformat())
+    return str(value)
+
+
+async def _get_compiled_ontology_linker(
+    session: AsyncSession,
+    *,
+    tenant_id: str,
+    kb_id: str,
+) -> _CompiledOntologyLinker:
+    """按概念表与实体表的 (COUNT(*), MAX(update_time), MAX(id)) 水位缓存构建统一 Aho-Corasick 自动机。"""
+    c_wm = (
+        await session.execute(
+            select(
+                func.count(KbConcept.id),
+                func.max(KbConcept.update_time),
+                func.coalesce(func.max(KbConcept.id), 0),
+            ).where(
+                KbConcept.tenant_id == tenant_id,
+                KbConcept.kb_id == kb_id,
+            ),
+        )
+    ).one()
+    e_wm = (
+        await session.execute(
+            select(
+                func.count(KbEntity.id),
+                func.max(KbEntity.update_time),
+                func.coalesce(func.max(KbEntity.id), 0),
+            ).where(
+                KbEntity.tenant_id == tenant_id,
+                KbEntity.kb_id == kb_id,
+            ),
+        )
+    ).one()
+    watermark = (
+        int(c_wm[0] or 0),
+        _wm_ts_str(c_wm[1]),
+        int(c_wm[2] or 0),
+        int(e_wm[0] or 0),
+        _wm_ts_str(e_wm[1]),
+        int(e_wm[2] or 0),
+    )
+
+    bind = session.get_bind()
+    engine = getattr(bind, "engine", bind)
+    cache_key = (id(engine), tenant_id, kb_id)
+    cached = _ONTOLOGY_LINKER_CACHE.get(cache_key)
+    if cached is not None and cached.watermark == watermark:
+        _ONTOLOGY_LINKER_CACHE.move_to_end(cache_key)
+        return cached
+
+    concepts = await _load_kb_concepts(session, tenant_id, kb_id)
+    entities = list(
+        (
+            await session.execute(
+                select(KbEntity)
+                .where(
+                    KbEntity.tenant_id == tenant_id,
+                    KbEntity.kb_id == kb_id,
+                    or_(KbEntity.is_deleted.is_(None), KbEntity.is_deleted == 0),
+                )
+                .order_by(KbEntity.id.asc()),
+            )
+        )
+        .scalars()
+        .all(),
+    )
+
+    nodes = tuple(_build_concept_nodes(concepts))
+    link_auto: AhoCorasickAutomaton[tuple[bool, int, str, str]] = AhoCorasickAutomaton()
+    seed_auto: AhoCorasickAutomaton[tuple[int, str]] = AhoCorasickAutomaton()
+    has_patterns = False
+
+    ordinal = 0
+    for concept in concepts:
+        c_uid = concept.concept_uid
+        for token in (concept.canonical_label, concept.concept_code):
+            if token:
+                seed_auto.add_pattern(token, (ordinal, c_uid))
+                if len(token) >= 2:
+                    link_auto.add_pattern(token, (False, ordinal, c_uid, ""))
+                    has_patterns = True
+        ordinal += 1
+
+    for entity in entities:
+        e_uid = entity.entity_uid
+        e_cuid = entity.concept_uid or ""
+        aliases = _extract_entity_aliases(entity.attributes_json)
+        for token in (entity.entity_name, entity.external_asset_code, *aliases):
+            if token:
+                if e_cuid:
+                    seed_auto.add_pattern(token, (ordinal, e_cuid))
+                if len(token) >= 2:
+                    link_auto.add_pattern(token, (True, ordinal, e_uid, e_cuid))
+                    has_patterns = True
+        ordinal += 1
+
+    link_auto.build()
+    seed_auto.build()
+
+    compiled = _CompiledOntologyLinker(
+        watermark=watermark,
+        concept_nodes=nodes,
+        link_automaton=link_auto,
+        seed_automaton=seed_auto,
+        has_patterns=has_patterns,
+    )
+    _ONTOLOGY_LINKER_CACHE[cache_key] = compiled
+    _ONTOLOGY_LINKER_CACHE.move_to_end(cache_key)
+    while len(_ONTOLOGY_LINKER_CACHE) > _ONTOLOGY_LINKER_CACHE_MAX_SIZE:
+        _ONTOLOGY_LINKER_CACHE.popitem(last=False)
+    return compiled
+
+
 async def load_concept_nodes_and_seeds(
     session: AsyncSession,
     tenant_id: str,
     kb_id: str,
     query: str,
 ) -> tuple[list[ConceptNode], list[str]]:
-    """加载当前知识库受控概念图并依据问句文本匹配初始种子概念标识。"""
-    concepts = await _load_kb_concepts(session, tenant_id, kb_id)
-    if not concepts:
+    """加载当前知识库受控概念图并依据问句文本单遍自动机匹配初始种子概念标识。"""
+    linker = await _get_compiled_ontology_linker(session, tenant_id=tenant_id, kb_id=kb_id)
+    if not linker.concept_nodes:
         return ([], [])
 
-    nodes = _build_concept_nodes(concepts)
     lowered_query = query.lower()
-    seed_uids: list[str] = []
+    if not lowered_query:
+        return (list(linker.concept_nodes), [])
 
-    def _add_seed(uid: str) -> None:
-        if uid and uid not in seed_uids:
-            seed_uids.append(uid)
+    matched_by_uid: dict[str, int] = {}
+    for _start, _end, _needle, (ordinal, c_uid) in linker.seed_automaton.iter_matches(lowered_query):
+        if c_uid and (c_uid not in matched_by_uid or ordinal < matched_by_uid[c_uid]):
+            matched_by_uid[c_uid] = ordinal
 
-    for concept in concepts:
-        if concept.canonical_label.lower() in lowered_query or concept.concept_code.lower() in lowered_query:
-            _add_seed(concept.concept_uid)
-
-    entities = list(
-        (
-            await session.execute(
-                select(KbEntity).where(
-                    KbEntity.tenant_id == tenant_id,
-                    KbEntity.kb_id == kb_id,
-                    or_(KbEntity.is_deleted.is_(None), KbEntity.is_deleted == 0),
-                ),
-            )
-        )
-        .scalars()
-        .all(),
-    )
-    for entity in entities:
-        aliases = _extract_entity_aliases(entity.attributes_json)
-        matched = (
-            entity.entity_name.lower() in lowered_query
-            or entity.external_asset_code.lower() in lowered_query
-            or any(alias.lower() in lowered_query for alias in aliases)
-        )
-        if matched:
-            _add_seed(entity.concept_uid)
-
-    return (nodes, seed_uids)
+    seed_uids = [uid for uid, _ord in sorted(matched_by_uid.items(), key=lambda pair: pair[1])]
+    return (list(linker.concept_nodes), seed_uids)
 
 
 async def recall_chunks_by_concepts(
@@ -1878,22 +2057,74 @@ async def recall_chunks_by_concepts(
     hits: list[RecallHit] = []
     seen_chunk_uids: set[str] = set()
 
-    if doc_priority:
-        for doc in docs_ordered:
-            if doc.doc_uid not in doc_priority:
-                continue
-            build_uid = effective_build_by_doc.get(doc.doc_uid)
-            if not build_uid:
-                continue
+    def _ev_row_to_chunk(ev_row: KbChunkEvidence) -> ChunkRecord | None:
+        return hydrate_chunk_from_mapping(
+            {
+                "tenant_id": ev_row.tenant_id,
+                "kb_id": ev_row.kb_id,
+                "doc_uid": ev_row.doc_uid,
+                "doc_version": ev_row.doc_version,
+                "build_uid": ev_row.build_uid,
+                "chunk_uid": ev_row.chunk_uid,
+                "chunk_index": ev_row.chunk_index,
+                "node_id": ev_row.node_id,
+                "parent_node_id": ev_row.parent_node_id,
+                "doc_title": ev_row.doc_title,
+                "heading_path": ev_row.heading_path,
+                "chunk_text": ev_row.chunk_text,
+                "raw_text": ev_row.raw_text,
+                "raw_text_offset": ev_row.raw_text_offset,
+                "page_start": ev_row.page_start,
+                "std_code": ev_row.std_code,
+                "doc_year": ev_row.doc_year,
+                "tag_facets_json": list(ev_row.tag_facets_json or []),
+                "prov_boxes_json": list(ev_row.prov_boxes_json or []),
+                "token_count": ev_row.token_count,
+            },
+            fallback_tenant_id=ev_row.tenant_id,
+            fallback_kb_id=ev_row.kb_id,
+            fallback_chunk_uid=ev_row.chunk_uid,
+        )
 
-            doc_chunks = await load_build_chunks(
-                session,
-                storage=storage,
-                tenant_id=tenant_id,
-                kb_id=kb_id,
-                doc_uid=doc.doc_uid,
-                build_uid=build_uid,
+    if doc_priority:
+        ordered_target_docs = [doc for doc in docs_ordered if doc.doc_uid in doc_priority and doc.doc_uid in effective_build_by_doc]
+        target_build_uids = list(dict.fromkeys(effective_build_by_doc[doc.doc_uid] for doc in ordered_target_docs))
+        chunks_by_build: dict[str, list[ChunkRecord]] = {}
+        if target_build_uids:
+            batch_ev_rows = list(
+                (
+                    await session.execute(
+                        select(KbChunkEvidence)
+                        .where(
+                            KbChunkEvidence.tenant_id == tenant_id,
+                            KbChunkEvidence.kb_id == kb_id,
+                            KbChunkEvidence.build_uid.in_(target_build_uids),
+                        )
+                        .order_by(KbChunkEvidence.build_uid.asc(), KbChunkEvidence.chunk_index.asc()),
+                    )
+                )
+                .scalars()
+                .all(),
             )
+            for ev_row in batch_ev_rows:
+                chunk_obj = _ev_row_to_chunk(ev_row)
+                if chunk_obj is not None:
+                    chunks_by_build.setdefault(str(ev_row.build_uid), []).append(chunk_obj)
+
+            missing_builds = [b_uid for b_uid in target_build_uids if b_uid not in chunks_by_build]
+            if missing_builds:
+                fallback_map = await load_builds_chunks_map(
+                    session,
+                    storage=storage,
+                    tenant_id=tenant_id,
+                    kb_id=kb_id,
+                    build_uids=missing_builds,
+                )
+                chunks_by_build.update(fallback_map)
+
+        for doc in ordered_target_docs:
+            build_uid = effective_build_by_doc[doc.doc_uid]
+            doc_chunks = chunks_by_build.get(build_uid, [])
 
             preferred_nodes = preferred_nodes_by_doc.get(doc.doc_uid, set())
             matched_chunks = [c for c in doc_chunks if c.node_id in preferred_nodes] if preferred_nodes else doc_chunks
@@ -1987,10 +2218,7 @@ async def recall_chunks_by_concepts(
                             select(KbChunkEvidence).where(
                                 KbChunkEvidence.tenant_id == tenant_id,
                                 KbChunkEvidence.kb_id == kb_id,
-                                or_(
-                                    KbChunkEvidence.point_id.in_(point_ids),
-                                    KbChunkEvidence.chunk_uid.in_(point_ids),
-                                ),
+                                KbChunkEvidence.point_id.in_(point_ids),
                             ),
                         )
                     )
@@ -1998,36 +2226,30 @@ async def recall_chunks_by_concepts(
                     .all(),
                 )
                 for ev_row in ev_rows:
-                    chunk_obj = hydrate_chunk_from_mapping(
-                        {
-                            "tenant_id": ev_row.tenant_id,
-                            "kb_id": ev_row.kb_id,
-                            "doc_uid": ev_row.doc_uid,
-                            "doc_version": ev_row.doc_version,
-                            "build_uid": ev_row.build_uid,
-                            "chunk_uid": ev_row.chunk_uid,
-                            "chunk_index": ev_row.chunk_index,
-                            "node_id": ev_row.node_id,
-                            "parent_node_id": ev_row.parent_node_id,
-                            "doc_title": ev_row.doc_title,
-                            "heading_path": ev_row.heading_path,
-                            "chunk_text": ev_row.chunk_text,
-                            "raw_text": ev_row.raw_text,
-                            "raw_text_offset": ev_row.raw_text_offset,
-                            "page_start": ev_row.page_start,
-                            "std_code": ev_row.std_code,
-                            "doc_year": ev_row.doc_year,
-                            "tag_facets_json": list(ev_row.tag_facets_json or []),
-                            "prov_boxes_json": list(ev_row.prov_boxes_json or []),
-                            "token_count": ev_row.token_count,
-                        },
-                        fallback_tenant_id=ev_row.tenant_id,
-                        fallback_kb_id=ev_row.kb_id,
-                        fallback_chunk_uid=ev_row.chunk_uid,
-                    )
+                    chunk_obj = _ev_row_to_chunk(ev_row)
                     if chunk_obj is not None:
                         hydrated[str(ev_row.point_id)] = chunk_obj
                         hydrated[str(ev_row.chunk_uid)] = chunk_obj
+                unresolved_ids = [pid for pid in point_ids if pid not in hydrated]
+                if unresolved_ids:
+                    fallback_ev_rows = list(
+                        (
+                            await session.execute(
+                                select(KbChunkEvidence).where(
+                                    KbChunkEvidence.tenant_id == tenant_id,
+                                    KbChunkEvidence.kb_id == kb_id,
+                                    KbChunkEvidence.chunk_uid.in_(unresolved_ids),
+                                ),
+                            )
+                        )
+                        .scalars()
+                        .all(),
+                    )
+                    for ev_row in fallback_ev_rows:
+                        chunk_obj = _ev_row_to_chunk(ev_row)
+                        if chunk_obj is not None:
+                            hydrated[str(ev_row.point_id)] = chunk_obj
+                            hydrated[str(ev_row.chunk_uid)] = chunk_obj
             sparse_hits = materialize_channel_hits(sparse_batch.sparse_hits, hydrated, channel="bm25", limit=max(1, limit))
             for sparse_hit in sparse_hits:
                 if sparse_hit.chunk.chunk_uid in seen_chunk_uids:
@@ -2160,6 +2382,34 @@ async def load_applicability_rules_for_hits(
     return mapped
 
 
+def _scan_chunks_with_automaton(
+    automaton: AhoCorasickAutomaton[tuple[bool, int, str, str]],
+    chunk_pairs: list[tuple[str, str]],
+) -> dict[str, dict[str, list[str]]]:
+    """使用单遍 Aho-Corasick 自动机批量扫描切块文本并按原始注册序产出概念/实体链接。"""
+    links: dict[str, dict[str, list[str]]] = {}
+    for chunk_uid, text_val in chunk_pairs:
+        if not text_val:
+            continue
+        lowered = text_val.lower()
+        concept_ord: dict[str, int] = {}
+        entity_ord: dict[str, int] = {}
+        for _start, _end, _needle, (is_entity, ordinal, uid, entity_concept_uid) in automaton.iter_matches(lowered):
+            if is_entity:
+                if uid not in entity_ord or ordinal < entity_ord[uid]:
+                    entity_ord[uid] = ordinal
+                if entity_concept_uid and (entity_concept_uid not in concept_ord or ordinal < concept_ord[entity_concept_uid]):
+                    concept_ord[entity_concept_uid] = ordinal
+            elif uid not in concept_ord or ordinal < concept_ord[uid]:
+                concept_ord[uid] = ordinal
+        if concept_ord or entity_ord:
+            links[chunk_uid] = {
+                "concept_uids": [uid for uid, _ord in sorted(concept_ord.items(), key=lambda pair: pair[1])],
+                "entity_uids": [uid for uid, _ord in sorted(entity_ord.items(), key=lambda pair: pair[1])],
+            }
+    return links
+
+
 async def link_chunks_to_ontology(
     session: AsyncSession,
     *,
@@ -2167,59 +2417,19 @@ async def link_chunks_to_ontology(
     kb_id: str,
     chunks: Sequence[ChunkRecord],
 ) -> dict[str, dict[str, list[str]]]:
-    """入库阶段将切块文本提及链接到当前知识库已注册的受控概念与资产实体。"""
+    """入库阶段基于水位缓存 Aho-Corasick 自动机单遍将切块链接到已注册受控概念与资产实体。"""
     if not chunks:
         return {}
 
-    concepts = await _load_kb_concepts(session, tenant_id, kb_id)
-    entities = list(
-        (
-            await session.execute(
-                select(KbEntity).where(
-                    KbEntity.tenant_id == tenant_id,
-                    KbEntity.kb_id == kb_id,
-                    or_(KbEntity.is_deleted.is_(None), KbEntity.is_deleted == 0),
-                ),
-            )
-        )
-        .scalars()
-        .all(),
-    )
-    if not concepts and not entities:
+    linker = await _get_compiled_ontology_linker(session, tenant_id=tenant_id, kb_id=kb_id)
+    if not linker.has_patterns:
         return {}
 
-    links: dict[str, dict[str, list[str]]] = {}
-    for chunk in chunks:
-        lowered = chunk.chunk_text.lower()
-        concept_uids: list[str] = []
-        entity_uids: list[str] = []
-
-        for concept in concepts:
-            label_match = len(concept.canonical_label) >= 2 and concept.canonical_label.lower() in lowered
-            code_match = len(concept.concept_code) >= 2 and concept.concept_code.lower() in lowered
-            if (label_match or code_match) and concept.concept_uid not in concept_uids:
-                concept_uids.append(concept.concept_uid)
-
-        for entity in entities:
-            aliases = _extract_entity_aliases(entity.attributes_json)
-            matched = (
-                (len(entity.entity_name) >= 2 and entity.entity_name.lower() in lowered)
-                or (len(entity.external_asset_code) >= 2 and entity.external_asset_code.lower() in lowered)
-                or any(len(alias) >= 2 and alias.lower() in lowered for alias in aliases)
-            )
-            if matched:
-                if entity.entity_uid not in entity_uids:
-                    entity_uids.append(entity.entity_uid)
-                if entity.concept_uid and entity.concept_uid not in concept_uids:
-                    concept_uids.append(entity.concept_uid)
-
-        if concept_uids or entity_uids:
-            links[chunk.chunk_uid] = {
-                "concept_uids": concept_uids,
-                "entity_uids": entity_uids,
-            }
-
-    return links
+    chunk_pairs = [(chunk.chunk_uid, chunk.chunk_text) for chunk in chunks]
+    total_chars = sum(len(text_val) for _, text_val in chunk_pairs)
+    if len(chunk_pairs) >= 32 or total_chars >= 16_384:
+        return await asyncio.to_thread(_scan_chunks_with_automaton, linker.link_automaton, chunk_pairs)
+    return _scan_chunks_with_automaton(linker.link_automaton, chunk_pairs)
 
 
 _RULE_TRIGGER_KEYWORDS: tuple[str, ...] = (
@@ -2247,62 +2457,145 @@ async def extract_candidate_assertions_from_kb(
     storage_client: RustFSClient | None = None,
     settings: BaseConfig | None = None,
 ) -> dict[str, Any]:
-    """扫描当前知识库生效文档 DocPack 切块中的规范性条款，自动抽取候选本体概念与待审核规则断言。"""
-    docs = list(
-        (
-            await session.execute(
-                select(KbDocument).where(
-                    KbDocument.tenant_id == tenant_id,
-                    KbDocument.kb_id == kb_id,
-                    KbDocument.lifecycle_status == DocumentLifecycleStatus.ACTIVE.value,
+    """扫描当前知识库生效文档切块中的规范性条款（优先 PG KbChunkEvidence JOIN KbActivePointer LIMIT 300），自动抽取候选规则断言。"""
+    active_gen = (
+        await session.execute(
+            select(KbBinding.active_generation).where(
+                KbBinding.tenant_id == tenant_id,
+                KbBinding.kb_id == kb_id,
+            ),
+        )
+    ).scalar_one_or_none()
+
+    ev_stmt = (
+        select(
+            KbChunkEvidence.doc_uid,
+            KbChunkEvidence.doc_version,
+            KbChunkEvidence.build_uid,
+            KbChunkEvidence.node_id,
+            KbChunkEvidence.doc_title,
+            KbChunkEvidence.heading_path,
+            KbChunkEvidence.chunk_text,
+            KbChunkEvidence.raw_text,
+            KbChunkEvidence.raw_text_offset,
+            KbChunkEvidence.page_start,
+        )
+        .select_from(KbChunkEvidence)
+        .join(
+            KbActivePointer,
+            and_(
+                KbActivePointer.tenant_id == KbChunkEvidence.tenant_id,
+                KbActivePointer.kb_id == KbChunkEvidence.kb_id,
+                KbActivePointer.doc_uid == KbChunkEvidence.doc_uid,
+                KbActivePointer.active_build_uid == KbChunkEvidence.build_uid,
+            ),
+        )
+        .join(
+            KbDocument,
+            and_(
+                KbDocument.tenant_id == KbActivePointer.tenant_id,
+                KbDocument.kb_id == KbActivePointer.kb_id,
+                KbDocument.doc_uid == KbActivePointer.doc_uid,
+            ),
+        )
+        .where(
+            KbChunkEvidence.tenant_id == tenant_id,
+            KbChunkEvidence.kb_id == kb_id,
+            KbDocument.lifecycle_status == DocumentLifecycleStatus.ACTIVE.value,
+        )
+    )
+    if active_gen is not None:
+        ev_stmt = ev_stmt.where(KbActivePointer.generation == int(active_gen))
+
+    pg_rows = (
+        await session.execute(
+            ev_stmt.order_by(KbChunkEvidence.id.asc()).limit(300),
+        )
+    ).all()
+
+    candidate_chunks: list[tuple[str, int, str, str, str, str, str, int]] = []
+    if pg_rows:
+        for row in pg_rows:
+            resolved_raw = resolve_evidence_raw_text(row.chunk_text, row.raw_text, row.raw_text_offset)
+            candidate_chunks.append(
+                (
+                    str(row.doc_uid),
+                    int(row.doc_version),
+                    str(row.build_uid),
+                    str(row.node_id or ""),
+                    str(row.doc_title or ""),
+                    str(row.heading_path or ""),
+                    (resolved_raw or row.chunk_text or "").strip(),
+                    int(row.page_start or 1),
                 ),
             )
-        )
-        .scalars()
-        .all(),
-    )
-    doc_uids = [doc.doc_uid for doc in docs]
-    pointer_map: dict[str, str] = {}
-    if doc_uids:
-        for p_uid, p_bld in (
-            await session.execute(
-                select(KbActivePointer.doc_uid, KbActivePointer.active_build_uid)
-                .where(
-                    KbActivePointer.tenant_id == tenant_id,
-                    KbActivePointer.kb_id == kb_id,
-                    KbActivePointer.doc_uid.in_(doc_uids),
+    else:
+        docs = list(
+            (
+                await session.execute(
+                    select(KbDocument.doc_uid, KbDocument.active_build_uid).where(
+                        KbDocument.tenant_id == tenant_id,
+                        KbDocument.kb_id == kb_id,
+                        KbDocument.lifecycle_status == DocumentLifecycleStatus.ACTIVE.value,
+                    ),
                 )
-                .order_by(KbActivePointer.generation.desc(), KbActivePointer.id.desc()),
-            )
-        ).all():
-            if p_uid not in pointer_map and p_bld:
-                pointer_map[str(p_uid)] = str(p_bld)
-
-    active_build_uids = [eff for doc in docs if (eff := (pointer_map.get(doc.doc_uid) or doc.active_build_uid))]
-    if not active_build_uids:
-        return {"scanned_chunks": 0, "created_concepts": 0, "created_assertions": 0, "items": []}
-
-    owns_storage = storage_client is None
-    storage = storage_client or RustFSClient.from_settings(settings or get_config())
-    chunks: list[ChunkRecord] = []
-    try:
-        chunks_by_build = await load_builds_chunks_map(
-            session,
-            storage=storage,
-            tenant_id=tenant_id,
-            kb_id=kb_id,
-            build_uids=active_build_uids,
+            ).all(),
         )
-        for b_uid in active_build_uids:
-            for item in chunks_by_build.get(b_uid, []):
-                chunks.append(item)
-                if len(chunks) >= 300:
+        doc_uids = [str(doc_uid) for doc_uid, _ in docs]
+        pointer_map: dict[str, str] = {}
+        if doc_uids:
+            for p_uid, p_bld in (
+                await session.execute(
+                    select(KbActivePointer.doc_uid, KbActivePointer.active_build_uid)
+                    .where(
+                        KbActivePointer.tenant_id == tenant_id,
+                        KbActivePointer.kb_id == kb_id,
+                        KbActivePointer.doc_uid.in_(doc_uids),
+                    )
+                    .order_by(KbActivePointer.generation.desc(), KbActivePointer.id.desc()),
+                )
+            ).all():
+                if p_uid not in pointer_map and p_bld:
+                    pointer_map[str(p_uid)] = str(p_bld)
+
+        active_build_uids = [str(eff) for doc_uid, legacy_bld in docs if (eff := (pointer_map.get(str(doc_uid)) or legacy_bld))]
+        if not active_build_uids:
+            return {"scanned_chunks": 0, "created_concepts": 0, "created_assertions": 0, "items": []}
+
+        owns_storage = storage_client is None
+        storage = storage_client or RustFSClient.from_settings(settings or get_config())
+        try:
+            chunks_by_build = await load_builds_chunks_map(
+                session,
+                storage=storage,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                build_uids=active_build_uids,
+            )
+            for b_uid in active_build_uids:
+                for item in chunks_by_build.get(b_uid, []):
+                    candidate_chunks.append(
+                        (
+                            item.doc_uid,
+                            int(item.doc_version),
+                            item.build_uid,
+                            item.node_id,
+                            item.doc_title,
+                            item.heading_path,
+                            (item.raw_text or item.chunk_text or "").strip(),
+                            int(item.page_start),
+                        ),
+                    )
+                    if len(candidate_chunks) >= 300:
+                        break
+                if len(candidate_chunks) >= 300:
                     break
-            if len(chunks) >= 300:
-                break
-    finally:
-        if owns_storage:
-            await storage.close()
+        finally:
+            if owns_storage:
+                await storage.close()
+
+    if not candidate_chunks:
+        return {"scanned_chunks": 0, "created_concepts": 0, "created_assertions": 0, "items": []}
 
     existing_concepts = list(
         (
@@ -2331,7 +2624,6 @@ async def extract_candidate_assertions_from_kb(
             review_status=OntologyReviewStatus.APPROVED.value,
         )
         session.add(default_concept)
-        await session.flush()
         existing_concepts.append(default_concept)
         created_concepts += 1
 
@@ -2349,43 +2641,42 @@ async def extract_candidate_assertions_from_kb(
         .all(),
     )
 
-    created_items: list[dict[str, Any]] = []
+    created_rules: list[KbOntologyRule] = []
     target_concept = existing_concepts[0]
+    concept_match_pairs = [(c, c.canonical_label.lower(), c.concept_code.lower()) for c in existing_concepts]
     now_naive = shanghai_now(naive=True)
 
-    for chunk in chunks:
-        if len(created_items) >= max_rules:
+    for c_doc_uid, c_doc_ver, c_build_uid, c_node_id, c_doc_title, c_heading_path, raw_text, c_page_start in candidate_chunks:
+        if len(created_rules) >= max_rules:
             break
-        raw_text = (chunk.raw_text or chunk.chunk_text or "").strip()
         if len(raw_text) < 12:
             continue
         lowered = raw_text.lower()
         if not any(kw in lowered for kw in _RULE_TRIGGER_KEYWORDS):
             continue
 
-        heading = chunk.heading_path.strip() or chunk.doc_title
-        subject_ref = f"{chunk.doc_title}#{chunk.node_id}"[:180]
+        heading = c_heading_path.strip() or c_doc_title
+        subject_ref = f"{c_doc_title}#{c_node_id}"[:180]
         if subject_ref in existing_refs:
             continue
 
         matched_concept = target_concept
-        for concept in existing_concepts:
-            if concept.canonical_label.lower() in lowered or concept.concept_code.lower() in lowered:
+        for concept, c_label_low, c_code_low in concept_match_pairs:
+            if c_label_low in lowered or c_code_low in lowered:
                 matched_concept = concept
                 break
 
         predicate = "EXCLUDES" if ("禁止" in raw_text or "不得" in raw_text) else "APPLIES_TO"
         summary_text = raw_text.replace("\n", " ").strip()[:180]
-        assertion = await create_ontology_rule(
-            session,
+        rule = KbOntologyRule(
             rule_uid=generate_uuid7(),
             tenant_id=tenant_id,
             kb_id=kb_id,
             module_code="default",
-            doc_uid=chunk.doc_uid,
-            doc_version=int(chunk.doc_version),
-            build_uid=chunk.build_uid,
-            node_id=chunk.node_id,
+            doc_uid=c_doc_uid,
+            doc_version=c_doc_ver,
+            build_uid=c_build_uid,
+            node_id=c_node_id,
             subject_ref=subject_ref,
             predicate=predicate,
             target_concept_uid=matched_concept.concept_uid,
@@ -2394,20 +2685,22 @@ async def extract_candidate_assertions_from_kb(
                 {"__meta__": True, "conclusion": summary_text},
             ],
             except_if_json=[],
-            evidence_refs_json=[f"{chunk.doc_title} 第 {int(chunk.page_start)} 页"],
+            evidence_refs_json=[f"{c_doc_title} 第 {c_page_start} 页"],
             review_status=OntologyReviewStatus.CANDIDATE.value,
             valid_from=now_naive,
             valid_to=None,
             system_from=now_naive,
             system_to=None,
-            auto_commit=False,
         )
+        session.add(rule)
         existing_refs.add(subject_ref)
-        created_items.append(_serialize_assertion(assertion))
+        created_rules.append(rule)
 
+    await session.flush()
+    created_items = [_serialize_assertion(rule) for rule in created_rules]
     await session.commit()
     return {
-        "scanned_chunks": len(chunks),
+        "scanned_chunks": len(candidate_chunks),
         "created_concepts": created_concepts,
         "created_assertions": len(created_items),
         "items": created_items,
