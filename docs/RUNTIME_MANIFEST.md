@@ -173,6 +173,6 @@ docker compose -p ragpro_pr02 down -v
 ## PR23 升级、回填切换与恢复
 
 1. **升级前冻结与备份**：升级前停止旧 Worker 与 Beat，使用 `pg_dump -Fc` 备份 PostgreSQL，保留 RustFS 对象与存量卷快照。
-2. **数据库迁移**：执行 `alembic upgrade head` 与 `alembic check`，生成按构建隔离的在线证据表 `kb_chunk_evidences`（revision `0014_pr23_qdrant_chunk_evidences`）。
+2. **数据库迁移**：执行 `alembic upgrade head` 与 `alembic check`，生成按构建隔离的在线证据表 `kb_chunk_evidences` 及热路径性能索引（当前迁移头 `0016_pr25_ten_x_performance_indexes`）。
 3. **代际切换与回填**：新知识库默认绑定 `vector_provider=qdrant`；存量历史方案通过 `POST /v1/admin/kbs/{kb_id}/releases` 提交 `vector_provider=qdrant` 新方案，`POST /v1/releases/backfill` 从 RustFS DocPack 离线重建并双写 Qdrant + `kb_chunk_evidences`，全部构建通过双目标核验且 `GET /v1/releases/backfill` 就绪后，调用 `POST /v1/releases/switch` 完成代际切换。
 4. **严格语义模式与回滚**：仅在允许语义模型故障时自动降级到稀疏召回的场景设置 `index_contract.allow_lexical_fallback=true`；若设为 `false`，嵌入模型不可用时在线检索严格返回 `503` 拒绝静默降级。回退上一版本应用时须同时恢复升级前匹配的 PG 与索引快照。

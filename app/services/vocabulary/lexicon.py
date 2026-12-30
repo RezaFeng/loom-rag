@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import re
 from collections import Counter
@@ -26,7 +27,10 @@ from app.models.ontology import KbConcept
 from app.models.taxonomy import KbTableMeta
 from app.services.access import record_audit_log
 from app.services.publication.chunk_loader import load_build_chunks, load_builds_chunks_map
-from app.services.vocabulary.packages import resolve_kb_inherited_ids
+from app.services.vocabulary.packages import (
+    CompiledVocabulary,
+    get_compiled_vocabulary,
+)
 from app.services.vocabulary.tags import (
     bulk_upsert_lexicon_concepts,
     make_tag_concept_code,
@@ -135,6 +139,7 @@ _TABLE_UNIT_LABELS: frozenset[str] = frozenset(
 _CJK_BOUNDARY_STOP_CHARS: frozenset[str] = frozenset(
     "的一是在不了和与及或有将应可按由从到以等中内下上并其该本此不被把于各所第条款项章节篇对为之而也且即若则因故但只已未曾正很更最都全每任何某些",
 )
+_CJK_BOUNDARY_SPLIT_PATTERN = re.compile(f"[{re.escape(''.join(sorted(_CJK_BOUNDARY_STOP_CHARS)))}]")
 _CJK_COMMON_STOP_WORDS: frozenset[str] = frozenset(
     {
         "以上",
@@ -267,16 +272,6 @@ def _is_valid_english_term(token: str) -> bool:
     return any(ch.isupper() for ch in cleaned[1:])
 
 
-def _term_appears_in_query(term: str, query_lower: str) -> bool:
-    """判断单个词条是否在查询语句中命中（对纯英文短词施加词边界保护）。"""
-    needle = term.strip().lower()
-    if not needle:
-        return False
-    if needle.isascii() and needle.isalnum():
-        return bool(re.search(rf"(?<![a-z0-9]){re.escape(needle)}(?![a-z0-9])", query_lower))
-    return needle in query_lower
-
-
 def _extract_corpus_terms_and_synonyms(
     chunk_texts: list[tuple[str, str]],
     *,
@@ -313,7 +308,7 @@ def _extract_corpus_terms_and_synonyms(
                 synonym_pairs.setdefault(full_term, set()).add(alias)
 
         for run_match in _CJK_RUN_PATTERN.finditer(raw_text):
-            for segment in re.split(f"[{re.escape(''.join(_CJK_BOUNDARY_STOP_CHARS))}]", run_match.group(0)):
+            for segment in _CJK_BOUNDARY_SPLIT_PATTERN.split(run_match.group(0)):
                 seg_len = len(segment)
                 if seg_len < effective_min_len:
                     continue
@@ -339,15 +334,20 @@ def _extract_corpus_terms_and_synonyms(
     qualified_cjk = {term: freq for term, freq in cjk_tf.items() if freq >= min_freq}
     cjk_by_len_desc = sorted(qualified_cjk.keys(), key=lambda item: (-len(item), -qualified_cjk[item], item))
     kept_cjk: dict[str, int] = {}
+    max_super_freq: dict[str, int] = {}
     for candidate in cjk_by_len_desc:
         cand_freq = qualified_cjk[candidate]
-        subsumed = False
-        for longer_term, longer_freq in kept_cjk.items():
-            if len(longer_term) > len(candidate) and candidate in longer_term and cand_freq <= int(longer_freq * 1.05):
-                subsumed = True
-                break
-        if not subsumed:
-            kept_cjk[candidate] = cand_freq
+        best_super = max_super_freq.get(candidate, 0)
+        if best_super > 0 and cand_freq <= int(best_super * 1.05):
+            continue
+        kept_cjk[candidate] = cand_freq
+        cand_len = len(candidate)
+        if cand_len > effective_min_len:
+            for sub_len in range(effective_min_len, cand_len):
+                for pos in range(cand_len - sub_len + 1):
+                    sub = candidate[pos : pos + sub_len]
+                    if cand_freq > max_super_freq.get(sub, 0):
+                        max_super_freq[sub] = cand_freq
 
     combined: dict[str, int] = {}
     for term, freq in kept_cjk.items():
@@ -448,27 +448,57 @@ async def bootstrap_corpus_lexicon(
 
     chunk_texts: list[tuple[str, str]] = []
     if active_build_uids:
-        owns_storage = storage_client is None
-        storage = storage_client or RustFSClient.from_settings(settings or get_config())
-        try:
-            chunks_by_build = await load_builds_chunks_map(
-                db,
-                storage=storage,
-                tenant_id=tenant_id,
-                kb_id=kb_id,
-                build_uids=active_build_uids,
+        # 优先直接读取 PG KbChunkEvidence，缺失的构建再回退 DocPack
+        pg_ev_rows = (
+            await db.execute(
+                select(
+                    KbChunkEvidence.build_uid,
+                    KbChunkEvidence.doc_uid,
+                    KbChunkEvidence.doc_title,
+                    KbChunkEvidence.chunk_text,
+                )
+                .where(
+                    KbChunkEvidence.tenant_id == tenant_id,
+                    KbChunkEvidence.kb_id == kb_id,
+                    KbChunkEvidence.build_uid.in_(active_build_uids),
+                )
+                .order_by(KbChunkEvidence.build_uid.asc(), KbChunkEvidence.chunk_index.asc()),
             )
-        finally:
-            if owns_storage:
-                await storage.close()
+        ).all()
+        pg_texts_by_build: dict[str, list[tuple[str, str]]] = {}
+        for ev_build_uid, ev_doc_uid, ev_title, ev_chunk_text in pg_ev_rows:
+            combined_text = f"{ev_title or ''}\n{ev_chunk_text or ''}".strip()
+            if combined_text:
+                pg_texts_by_build.setdefault(str(ev_build_uid), []).append((str(ev_doc_uid), combined_text))
+
+        missing_build_uids = [b_uid for b_uid in active_build_uids if b_uid not in pg_texts_by_build]
+        chunks_by_build: dict[str, list[Any]] = {}
+        if missing_build_uids:
+            owns_storage = storage_client is None
+            storage = storage_client or RustFSClient.from_settings(settings or get_config())
+            try:
+                chunks_by_build = await load_builds_chunks_map(
+                    db,
+                    storage=storage,
+                    tenant_id=tenant_id,
+                    kb_id=kb_id,
+                    build_uids=missing_build_uids,
+                )
+            finally:
+                if owns_storage:
+                    await storage.close()
 
         for doc_uid, build_uid in sorted(active_build_pairs):
-            for chunk in chunks_by_build.get(build_uid, []):
-                combined_text = f"{chunk.doc_title or ''}\n{chunk.chunk_text or ''}".strip()
-                if combined_text:
-                    chunk_texts.append((doc_uid, combined_text))
+            if build_uid in pg_texts_by_build:
+                chunk_texts.extend(pg_texts_by_build[build_uid])
+            else:
+                for chunk in chunks_by_build.get(build_uid, []):
+                    combined_text = f"{chunk.doc_title or ''}\n{chunk.chunk_text or ''}".strip()
+                    if combined_text:
+                        chunk_texts.append((doc_uid, combined_text))
 
-    extracted_terms, extracted_synonyms = _extract_corpus_terms_and_synonyms(
+    extracted_terms, extracted_synonyms = await asyncio.to_thread(
+        _extract_corpus_terms_and_synonyms,
         chunk_texts,
         min_freq=min_freq,
         max_terms=max_terms,
@@ -501,49 +531,6 @@ async def bootstrap_corpus_lexicon(
     }
 
 
-def _add_synonym_edge(mapping: dict[str, list[str]], source: str, target: str) -> None:
-    """向同义词映射表安全追加一条去重且通过 ``spec_diff_veto`` 的展开边。"""
-    src = source.strip()
-    dst = target.strip()
-    if not src or not dst or src == dst:
-        return
-    if spec_diff_veto(src, dst):
-        return
-    bucket = mapping.setdefault(src, [])
-    if dst not in bucket:
-        bucket.append(dst)
-
-
-async def _load_merged_lexicon_rows(
-    db: AsyncSession,
-    *,
-    tenant_id: str,
-    kb_id: str,
-    inherited_kb_ids: Sequence[str] | None = None,
-    include_advisory: bool = False,
-) -> list[KbConcept]:
-    """按 base -> local 顺序加载并合并受控词库记录（同维度同规范词本库覆盖公共模板库）。"""
-    resolved_inherited = (
-        list(await resolve_kb_inherited_ids(db, tenant_id=tenant_id, kb_id=kb_id))
-        if inherited_kb_ids is None
-        else [str(kid).strip() for kid in inherited_kb_ids if str(kid).strip() and str(kid).strip() != kb_id]
-    )
-    target_kbs = list(dict.fromkeys([*resolved_inherited, kb_id]))
-    merged: dict[tuple[str, str], KbConcept] = {}
-    for target_kb in target_kbs:
-        rows = await query_active_lexicon_concepts(
-            db,
-            tenant_id=tenant_id,
-            kb_id=target_kb,
-            include_advisory=include_advisory,
-        )
-        for row in rows:
-            key = (str(row.dimension or ""), str(row.canonical_label or "").strip())
-            if key[1]:
-                merged[key] = row
-    return list(merged.values())
-
-
 async def load_kb_synonyms(
     db: AsyncSession,
     tenant_id: str,
@@ -552,47 +539,15 @@ async def load_kb_synonyms(
     inherited_kb_ids: Sequence[str] | None = None,
     include_advisory: bool = False,
 ) -> dict[str, list[str]]:
-    """加载当前知识库及继承模板库的生效同义词映射（默认仅含 ENFORCED/APPROVED，本库覆盖公共库）。"""
-    merged_rows = await _load_merged_lexicon_rows(
+    """加载当前知识库及继承模板库的生效同义词映射（基于水位缓存的预否决映射表，本库覆盖公共库）。"""
+    compiled = await get_compiled_vocabulary(
         db,
         tenant_id=tenant_id,
         kb_id=kb_id,
         inherited_kb_ids=inherited_kb_ids,
         include_advisory=include_advisory,
     )
-    if not merged_rows:
-        return {}
-
-    by_uid: dict[str, KbConcept] = {row.concept_uid: row for row in merged_rows}
-    synonyms: dict[str, list[str]] = {}
-
-    for row in merged_rows:
-        canonical = str(row.canonical_label or "").strip()
-        if not canonical:
-            continue
-
-        group_terms: list[str] = [canonical]
-        for raw_alias in row.aliases_json or []:
-            cleaned = str(raw_alias).strip()
-            if cleaned and cleaned not in group_terms and not spec_diff_veto(canonical, cleaned):
-                group_terms.append(cleaned)
-
-        if row.merged_into_concept_uid is not None:
-            target_row = by_uid.get(row.merged_into_concept_uid)
-            if target_row is not None:
-                target_name = str(target_row.canonical_label or "").strip()
-                if target_name and target_name not in group_terms and not spec_diff_veto(canonical, target_name):
-                    group_terms.append(target_name)
-
-        if len(group_terms) < 2:
-            continue
-
-        for src in group_terms:
-            for dst in group_terms:
-                if src != dst:
-                    _add_synonym_edge(synonyms, src, dst)
-
-    return synonyms
+    return {src: list(dsts) for src, dsts in compiled.synonym_map.items()}
 
 
 async def match_certified_terms_for_query(
@@ -603,48 +558,41 @@ async def match_certified_terms_for_query(
     query_text: str,
     inherited_kb_ids: Sequence[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """匹配查询文本中出现的已转正（ENFORCED/APPROVED）受控术语及其权威释义。"""
+    """基于编译期 Aho-Corasick 自动机单遍匹配查询文本中出现的已转正（ENFORCED/APPROVED）受控术语。"""
     if not query_text or not query_text.strip():
         return []
-    query_lower = query_text.lower()
-    merged_rows = await _load_merged_lexicon_rows(
+    compiled = await get_compiled_vocabulary(
         db,
         tenant_id=tenant_id,
         kb_id=kb_id,
         inherited_kb_ids=inherited_kb_ids,
         include_advisory=False,
     )
+    if not compiled.certified_terms:
+        return []
+
+    query_lower = query_text.lower()
+    first_hit_by_idx: dict[int, str] = {}
+    for _start, _end, _needle, (term_idx, orig_token) in compiled.certified_term_automaton.iter_matches(
+        query_lower,
+        ascii_word_boundary=True,
+    ):
+        prev = first_hit_by_idx.get(term_idx)
+        if prev is None or len(orig_token) > len(prev):
+            first_hit_by_idx[term_idx] = orig_token
+
     matched_items: list[dict[str, Any]] = []
-    seen_canonical: set[str] = set()
-
-    for row in merged_rows:
-        canonical = str(row.canonical_label or "").strip()
-        if not canonical or canonical in seen_canonical:
-            continue
-        aliases = [str(a).strip() for a in (row.aliases_json or []) if str(a).strip() and str(a).strip() != canonical]
-        attrs = row.attributes_schema_json if isinstance(row.attributes_schema_json, dict) else {}
-        definition = str(attrs.get("description") or attrs.get("definition") or "").strip()
-        if not aliases and not definition and row.dimension == LEXICON_TERM_DIMENSION:
-            continue
-
-        hit_token: str | None = None
-        for token in (canonical, *aliases):
-            if _term_appears_in_query(token, query_lower):
-                hit_token = token
-                break
-        if hit_token is None:
-            continue
-
-        seen_canonical.add(canonical)
+    for term_idx, hit_token in first_hit_by_idx.items():
+        base = compiled.certified_terms[term_idx]
         matched_items.append(
             {
-                "concept_uid": row.concept_uid,
-                "canonical_name": canonical,
+                "concept_uid": base["concept_uid"],
+                "canonical_name": base["canonical_name"],
                 "matched_text": hit_token,
-                "aliases": aliases,
-                "dimension": str(row.dimension or ""),
-                "definition": definition,
-                "source_kb_id": row.kb_id,
+                "aliases": list(base["aliases"]),
+                "dimension": base["dimension"],
+                "definition": base["definition"],
+                "source_kb_id": base["source_kb_id"],
             },
         )
 
@@ -1251,9 +1199,11 @@ async def list_kb_synonyms(
 __all__ = [
     "LEXICON_SYNONYM_DIMENSION",
     "LEXICON_TERM_DIMENSION",
+    "CompiledVocabulary",
     "bootstrap_corpus_lexicon",
     "compute_synonym_pair_fingerprint",
     "extract_document_synonym_candidates",
+    "get_compiled_vocabulary",
     "list_kb_synonyms",
     "list_lexicon_candidates",
     "load_kb_synonyms",

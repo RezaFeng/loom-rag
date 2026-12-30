@@ -7,6 +7,7 @@
 from datetime import datetime
 from typing import Any
 
+import sqlalchemy as sa
 from sqlalchemy import JSON, Index, Integer, SmallInteger, String, Text, UniqueConstraint
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
@@ -27,6 +28,15 @@ class KbOutboxEvent(CustomBaseModel):
         Index("idx_kb_outbox_pending", "done_mask", "target_mask", "id"),
         Index("idx_kb_outbox_scope_doc", "tenant_id", "kb_id", "doc_uid"),
         Index("idx_kb_outbox_target_status_retry", "target_status", "next_retry_at", "id"),
+        Index("idx_kb_outbox_scope_id", "tenant_id", "kb_id", "id"),
+        Index("idx_kb_outbox_tenant_id", "tenant_id", "id"),
+        Index(
+            "idx_kb_outbox_update_tenant_dispatch",
+            "update_time",
+            "tenant_id",
+            "dispatch_run_uid",
+            postgresql_where=sa.text("dispatch_run_uid IS NOT NULL"),
+        ),
         {
             "comment": "跨存储一致性事务发件箱表",
         },
