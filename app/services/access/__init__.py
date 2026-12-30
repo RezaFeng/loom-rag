@@ -5,7 +5,11 @@
 """access 业务域公开能力入口：服务凭证持久化、实时吊销鉴权与受审计日志。"""
 
 from app.services.access.service import (
+    CachedCredentialScope,
+    cache_credential_scope,
     create_api_credential,
+    evict_credential_cache,
+    get_cached_credential_scope,
     hash_credential_token,
     list_api_credentials,
     record_audit_log,
@@ -14,7 +18,11 @@ from app.services.access.service import (
 )
 
 __all__ = [
+    "CachedCredentialScope",
+    "cache_credential_scope",
     "create_api_credential",
+    "evict_credential_cache",
+    "get_cached_credential_scope",
     "hash_credential_token",
     "list_api_credentials",
     "record_audit_log",

@@ -12,6 +12,9 @@ from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.openapi.docs import get_swagger_ui_html
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.datastructures import Headers
+from starlette.middleware.gzip import GZipResponder
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.api import api_router
 from app.api.v1.routes.mcp import router as mcp_router
@@ -24,6 +27,53 @@ from app.core.middleware import RequestBodyBudgetMiddleware, RequestContextMiddl
 from app.core.response import api_response
 from app.schemas.common import ApiResponseOut
 from app.schemas.system import RootHealthOut
+
+_GZIP_SKIP_CONTENT_TYPE_PREFIXES: tuple[str, ...] = (
+    "application/pdf",
+    "application/octet-stream",
+    "application/vnd.",
+    "application/msword",
+    "application/zip",
+    "image/",
+)
+
+
+class _SelectiveGZipResponder(GZipResponder):
+    """跳过二进制媒体类型的 GZip 响应器，避免对不可压缩二进制响应做无效 CPU 压缩。"""
+
+    async def send_with_compression(self, message: Message) -> None:
+        """在响应头阶段按前缀判定是否跳过 GZip 压缩。"""
+        if message["type"] == "http.response.start":
+            headers = Headers(raw=message.get("headers", []))
+            media_type = headers.get("content-type", "").partition(";")[0].strip().lower()
+            if media_type.startswith(_GZIP_SKIP_CONTENT_TYPE_PREFIXES):
+                self.initial_message = message
+                self.content_type_is_excluded = True
+                await self.send(message)
+                return
+        await super().send_with_compression(message)
+
+
+class SelectiveGZipMiddleware(GZipMiddleware):
+    """带二进制媒体类型跳过能力的纯 ASGI GZip 中间件。"""
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        """仅对支持 gzip 且非二进制媒体类型的 HTTP 响应执行压缩。"""
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        headers = Headers(scope=scope)
+        if "gzip" in headers.get("Accept-Encoding", ""):
+            responder: ASGIApp = _SelectiveGZipResponder(
+                self.app,
+                self.minimum_size,
+                compresslevel=self.compresslevel,
+                thread_minimum_size=self.thread_minimum_size,
+                exclude_content_types=self.exclude_content_types,
+            )
+            await responder(scope, receive, send)
+            return
+        await super().__call__(scope, receive, send)
 
 
 def _resolve_console_dist_dir(config: BaseConfig) -> Path:
@@ -110,15 +160,19 @@ def create_app(settings: BaseConfig | None = None) -> FastAPI:
     )
     application.state.settings = config
 
-    application.add_middleware(GZipMiddleware, minimum_size=1000)
+    application.add_middleware(SelectiveGZipMiddleware, minimum_size=1000, compresslevel=5)
     application.add_middleware(
         RequestContextMiddleware,
         log_headers=debug,
         log_body=debug,
+        log_requests=debug,
         exclude_paths=[
             "/docs",
             "/openapi.json",
             "/redoc",
+            "/v1/health",
+            "/v1/health/live",
+            "/v1/health/ready",
             "/static*",
             "/console/assets*",
             "/console/file-viewer*",

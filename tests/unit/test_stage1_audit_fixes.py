@@ -202,6 +202,7 @@ def test_db_and_redis_modules_do_not_cache_project_config_at_import(monkeypatch:
     assert not hasattr(redis_client, "project_config")
 
     captured_urls: list[str] = []
+    captured_kwargs: list[dict[str, Any]] = []
 
     class _DummyRedis:
         """用于记录创建 URL 与关闭行为的假 Redis 客户端。"""
@@ -210,9 +211,10 @@ def test_db_and_redis_modules_do_not_cache_project_config_at_import(monkeypatch:
             """模拟异步关闭连接池。"""
             return None
 
-    def _fake_from_url(url: str) -> _DummyRedis:
-        """记录 Redis.from_url 收到的动态连接串。"""
+    def _fake_from_url(url: str, **kwargs: Any) -> _DummyRedis:
+        """记录 Redis.from_url 收到的动态连接串与有界超时连接池参数。"""
         captured_urls.append(url)
+        captured_kwargs.append(kwargs)
         return _DummyRedis()
 
     dynamic_cfg = BaseConfig(
@@ -242,6 +244,10 @@ def test_db_and_redis_modules_do_not_cache_project_config_at_import(monkeypatch:
             assert captured_urls == [
                 dynamic_cfg.redis_url,
                 second_cfg.redis_url,
+            ]
+            assert captured_kwargs == [
+                {"socket_connect_timeout": 0.5, "socket_timeout": 1.0, "max_connections": 64},
+                {"socket_connect_timeout": 0.5, "socket_timeout": 1.0, "max_connections": 64},
             ]
         finally:
             await redis_client.close_redis_connection_pool()

@@ -71,9 +71,13 @@ def _encode(lang: str, docs: list[str], queries: list[str]) -> np.ndarray:
     return out
 
 
+_TOKEN_RE = re.compile(r"[a-z0-9]+|[\u3400-\u9fff]+")
+_QUERY_BATCH_SIZE = 32
+
+
 def _tokens(text: str) -> Counter[str]:
-    terms = []
-    for part in re.findall(r"[a-z0-9]+|[\u3400-\u9fff]+", text.lower()):
+    terms: list[str] = []
+    for part in _TOKEN_RE.findall(text.lower()):
         if part.isascii():
             terms.append(part)
         else:
@@ -96,7 +100,9 @@ def _evaluate(lang: str) -> None:
             optimizers_config=models.OptimizersConfigDiff(indexing_threshold=0),
         )
         vocab: dict[str, int] = {}
-        avg = sum(sum(_tokens(d).values()) for d in docs) / len(docs)
+        doc_tokens = [_tokens(d) for d in docs]
+        doc_lengths = [sum(counts.values()) for counts in doc_tokens]
+        avg = sum(doc_lengths) / len(docs)
         for pos in range(0, len(docs), 256):
             req = grpc.UpsertPoints(collection_name=lang, wait=True)
             for i in range(pos, min(pos + 256, len(docs))):
@@ -104,8 +110,8 @@ def _evaluate(lang: str) -> None:
                 p.id.num = i
                 v = p.vectors.vectors.vectors
                 v["dense"].data.extend(vectors[i].tolist())
-                counts = _tokens(docs[i])
-                length = sum(counts.values())
+                counts = doc_tokens[i]
+                length = doc_lengths[i]
                 if counts:
                     v["sparse"].indices.data.extend([vocab.setdefault(t, len(vocab)) for t in counts])
                     v["sparse"].data.extend([2.2 * f / (f + 1.2 * (0.25 + 0.75 * length / avg)) for f in counts.values()])
@@ -113,33 +119,45 @@ def _evaluate(lang: str) -> None:
                 raise RuntimeError(pos)
             if pos % 12800 == 0:
                 _log("loaded", pos)
+        doc_tokens.clear()
         if client.count(lang, exact=True).count != len(docs):
             raise RuntimeError(lang)
         rows = []
-        for i, q in enumerate(queries):
-            indices = [vocab[t] for t in _tokens(q) if t in vocab]
-            requests = [models.QueryRequest(query=vectors[len(docs) + i].tolist(), using="dense", limit=30, with_payload=False)]
-            if indices:
-                requests.append(
-                    models.QueryRequest(
-                        query=models.SparseVector(indices=indices, values=[1.0] * len(indices)),
-                        using="sparse",
-                        limit=30,
-                        with_payload=False,
-                    )
+        for batch_start in range(0, len(queries), _QUERY_BATCH_SIZE):
+            batch_end = min(batch_start + _QUERY_BATCH_SIZE, len(queries))
+            batch_requests: list[models.QueryRequest] = []
+            query_slices: list[tuple[int, int, bool]] = []
+            for i in range(batch_start, batch_end):
+                req_offset = len(batch_requests)
+                batch_requests.append(
+                    models.QueryRequest(query=vectors[len(docs) + i].tolist(), using="dense", limit=30, with_payload=False),
                 )
-            result = client.query_batch_points(lang, requests=requests)
-            ranks = [[int(p.id) for p in reply.points] for reply in result]
-            if not indices:
-                ranks.append([])
-            scores: dict[int, float] = defaultdict(float)
-            for hits in ranks:
-                for rank, key in enumerate(hits, 1):
-                    scores[key] += 1 / (60 + rank)
-            ranks.append(sorted(scores, key=scores.__getitem__, reverse=True)[:30])
-            rows.append([i, sorted(labels.get(i, [])), ranks])
-            if i % 500 == 0:
-                _log("queries", i)
+                indices = [vocab[t] for t in _tokens(queries[i]) if t in vocab]
+                has_sparse = bool(indices)
+                if has_sparse:
+                    batch_requests.append(
+                        models.QueryRequest(
+                            query=models.SparseVector(indices=indices, values=[1.0] * len(indices)),
+                            using="sparse",
+                            limit=30,
+                            with_payload=False,
+                        ),
+                    )
+                query_slices.append((i, req_offset, has_sparse))
+
+            batch_results = client.query_batch_points(lang, requests=batch_requests)
+            for i, req_offset, has_sparse in query_slices:
+                dense_hits = [int(p.id) for p in batch_results[req_offset].points]
+                sparse_hits = [int(p.id) for p in batch_results[req_offset + 1].points] if has_sparse else []
+                ranks = [dense_hits, sparse_hits]
+                scores: dict[int, float] = defaultdict(float)
+                for hits in ranks:
+                    for rank, key in enumerate(hits, 1):
+                        scores[key] += 1 / (60 + rank)
+                ranks.append(sorted(scores, key=scores.__getitem__, reverse=True)[:30])
+                rows.append([i, sorted(labels.get(i, [])), ranks])
+                if i % 500 == 0:
+                    _log("queries", i)
         Path(lang + "-ranks.json").write_text(json.dumps(rows), encoding="utf-8")
     finally:
         client.close()

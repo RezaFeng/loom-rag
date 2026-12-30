@@ -4,20 +4,23 @@
 # @File    : documents.py
 """文档双态入库、详情、DOM 目录树、切块分页、执行状态与增量事件路由。"""
 
+import hashlib
 import json
+from collections.abc import Iterator
 from datetime import date
 from typing import Annotated, Literal
 from urllib.parse import quote
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, File, Form, Header, Path, Query, Request, UploadFile
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import (
     TenantScope,
     get_db_session,
     get_tenant_scope,
+    open_db_session,
     require_admin_scope,
     require_write_scope,
 )
@@ -101,6 +104,78 @@ _SAFE_INLINE_RAW_MIME_TYPES: frozenset[str] = frozenset(
         "image/gif",
     },
 )
+_RAW_STREAM_CHUNK_BYTES = 65_536
+
+
+def _normalize_etag_token(token: str) -> str:
+    """去除可选弱 ETag 前缀 W/ 与首尾空白，便于按 RFC 9110 执行强/弱等价比对。"""
+    cleaned = token.strip()
+    if cleaned.startswith(("W/", "w/")):
+        cleaned = cleaned[2:].strip()
+    return cleaned
+
+
+def _etag_matches(if_none_match: str | None, current_etag: str) -> bool:
+    """判断请求头 If-None-Match 是否命中当前资源 ETag。"""
+    if not if_none_match or not if_none_match.strip():
+        return False
+    target = _normalize_etag_token(current_etag)
+    for raw_item in if_none_match.split(","):
+        candidate = raw_item.strip()
+        if not candidate:
+            continue
+        if candidate == "*" or _normalize_etag_token(candidate) == target:
+            return True
+    return False
+
+
+def _parse_single_byte_range(range_header: str, total_size: int) -> tuple[int, int] | None:
+    """解析单个 RFC 9110 HTTP Range 头（bytes=a-b / bytes=a- / bytes=-n），非法或越界返回 None。"""
+    if total_size <= 0:
+        return None
+    cleaned = range_header.strip()
+    if not cleaned.lower().startswith("bytes="):
+        return None
+    spec = cleaned[6:].strip()
+    if not spec or "," in spec or "-" not in spec:
+        return None
+    start_str, sep, end_str = spec.partition("-")
+    if not sep:
+        return None
+    start_str = start_str.strip()
+    end_str = end_str.strip()
+    if not start_str and not end_str:
+        return None
+    try:
+        if not start_str:
+            suffix_len = int(end_str)
+            if suffix_len <= 0:
+                return None
+            start = max(0, total_size - suffix_len)
+            end = total_size - 1
+            return start, end
+        start = int(start_str)
+        if start < 0 or start >= total_size:
+            return None
+        if not end_str:
+            return start, total_size - 1
+        end = int(end_str)
+        if end < start:
+            return None
+        return start, min(end, total_size - 1)
+    except ValueError:
+        return None
+
+
+def _iter_bytes_slice(data: bytes, start: int, end: int, chunk_size: int = _RAW_STREAM_CHUNK_BYTES) -> Iterator[bytes]:
+    """按固定块大小流式切片输出字节区间，避免单次大响应拷贝。"""
+    view = memoryview(data)
+    cursor = start
+    limit = end + 1
+    while cursor < limit:
+        next_cursor = min(cursor + chunk_size, limit)
+        yield bytes(view[cursor:next_cursor])
+        cursor = next_cursor
 
 
 def _build_submission_response(result: dict[str, object]) -> JSONResponse:
@@ -175,13 +250,14 @@ async def create_document(
     storage_client = getattr(request.app.state, "rustfs_client", None)
     vision_registry = getattr(request.app.state, "vision_registry", None)
     bounded_wait = min(int(wait_timeout_ms), int(settings.KB_MAX_WAIT_TIMEOUT_MS))
+    decoded_raw_bytes = payload.decode_raw_bytes() if payload.content_base64 is not None else None
     result = await submit_document(
         db,
         tenant_id=scope.tenant_id,
         kb_id=scope.kb_id,
         title=payload.title,
-        content=payload.content,
-        content_base64=payload.content_base64,
+        content=payload.content if decoded_raw_bytes is None else None,
+        raw_bytes=decoded_raw_bytes,
         mime_type=payload.mime_type,
         client_doc_id=payload.client_doc_id,
         mode=payload.mode,
@@ -209,7 +285,6 @@ async def create_document(
 async def upload_document_multipart(
     request: Request,
     scope: Annotated[TenantScope, Depends(require_write_scope)],
-    db: Annotated[AsyncSession, Depends(get_db_session)],
     file: Annotated[UploadFile, File(description="上传的原始文档文件")],
     batch_uid: Annotated[UUID | None, Form(description="多选上传批次标识")] = None,
     title: Annotated[str | None, Form(description="可选自定义文档标题，默认取上传文件名")] = None,
@@ -266,14 +341,17 @@ async def upload_document_multipart(
     bounded_wait = min(int(wait_timeout_ms), int(settings.KB_MAX_WAIT_TIMEOUT_MS))
 
     try:
-        async with stream_reader_to_bounded_temp_file(
-            file.read,
-            max_upload_bytes=int(settings.KB_MAX_UPLOAD_BYTES),
-            temp_dir=settings.KB_UPLOAD_TEMP_DIR,
-            temp_disk_budget_bytes=int(settings.KB_TEMP_DISK_BUDGET_BYTES),
-            chunk_size=UPLOAD_STREAM_CHUNK_BYTES,
-            stall_timeout_seconds=float(settings.KB_UPLOAD_STALL_TIMEOUT_SECONDS),
-        ) as streamed:
+        async with (
+            stream_reader_to_bounded_temp_file(
+                file.read,
+                max_upload_bytes=int(settings.KB_MAX_UPLOAD_BYTES),
+                temp_dir=settings.KB_UPLOAD_TEMP_DIR,
+                temp_disk_budget_bytes=int(settings.KB_TEMP_DISK_BUDGET_BYTES),
+                chunk_size=UPLOAD_STREAM_CHUNK_BYTES,
+                stall_timeout_seconds=float(settings.KB_UPLOAD_STALL_TIMEOUT_SECONDS),
+            ) as streamed,
+            open_db_session(request) as db,
+        ):
             result = await submit_document(
                 db,
                 tenant_id=scope.tenant_id,
@@ -500,16 +578,20 @@ async def read_document_page_preview(
         storage_client=storage_client,
         settings=settings,
     )
+    etag = f'"{preview["etag"]}"'
+    headers = {
+        "Cache-Control": "private, max-age=300",
+        "ETag": etag,
+        "X-Preview-Renderer": preview["renderer"],
+        "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": "sandbox; default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'",
+    }
+    if _etag_matches(request.headers.get("if-none-match"), etag):
+        return Response(status_code=304, headers=headers)
     return Response(
         content=preview["content"],
         media_type=preview["media_type"],
-        headers={
-            "Cache-Control": "private, max-age=300",
-            "ETag": f'"{preview["etag"]}"',
-            "X-Preview-Renderer": preview["renderer"],
-            "X-Content-Type-Options": "nosniff",
-            "Content-Security-Policy": "sandbox; default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'",
-        },
+        headers=headers,
     )
 
 
@@ -523,7 +605,7 @@ async def read_document_raw(
     scope: Annotated[TenantScope, Depends(get_tenant_scope)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> Response:
-    """按租户与知识库隔离范围返回上传时的原始二进制文档（对 HTML/SVG 等主动脚本类型强制下载并加沙箱头防同源 XSS）。"""
+    """按租户与知识库隔离范围流式返回上传时的原始二进制文档（支持 ETag/304、Range/206/416 与沙箱防 XSS 头）。"""
     settings: BaseConfig = getattr(request.app.state, "settings", None) or get_config()
     storage_client = getattr(request.app.state, "rustfs_client", None)
     raw = await get_document_raw_file(
@@ -539,14 +621,51 @@ async def read_document_raw(
     raw_media_type = str(raw["media_type"])
     normalized_media = raw_media_type.split(";", 1)[0].strip().lower()
     disposition = "inline" if normalized_media in _SAFE_INLINE_RAW_MIME_TYPES else "attachment"
-    return Response(
-        content=raw["content"],
+    content_bytes = bytes(raw["content"])
+    total_size = len(content_bytes)
+    etag = f'"{hashlib.sha256(content_bytes).hexdigest()}"'
+    base_headers = {
+        "Content-Disposition": f"{disposition}; filename*=UTF-8''{encoded_name}",
+        "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": "sandbox; default-src 'none'",
+        "Cache-Control": "private, max-age=300",
+        "Accept-Ranges": "bytes",
+        "ETag": etag,
+    }
+    if _etag_matches(request.headers.get("if-none-match"), etag):
+        return Response(status_code=304, headers=base_headers)
+
+    range_header = request.headers.get("range")
+    if range_header is not None:
+        parsed_range = _parse_single_byte_range(range_header, total_size)
+        if parsed_range is None:
+            return Response(
+                status_code=416,
+                headers={
+                    **base_headers,
+                    "Content-Range": f"bytes */{total_size}",
+                },
+            )
+        start, end = parsed_range
+        content_len = end - start + 1
+        return StreamingResponse(
+            _iter_bytes_slice(content_bytes, start, end),
+            status_code=206,
+            media_type=raw_media_type,
+            headers={
+                **base_headers,
+                "Content-Range": f"bytes {start}-{end}/{total_size}",
+                "Content-Length": str(content_len),
+            },
+        )
+
+    return StreamingResponse(
+        _iter_bytes_slice(content_bytes, 0, total_size - 1) if total_size > 0 else iter(()),
+        status_code=200,
         media_type=raw_media_type,
         headers={
-            "Content-Disposition": f"{disposition}; filename*=UTF-8''{encoded_name}",
-            "X-Content-Type-Options": "nosniff",
-            "Content-Security-Policy": "sandbox; default-src 'none'",
-            "Cache-Control": "private, max-age=300",
+            **base_headers,
+            "Content-Length": str(total_size),
         },
     )
 

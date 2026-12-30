@@ -7,8 +7,10 @@
 import contextlib
 import hashlib
 import hmac
+import inspect
 import time
-from collections.abc import Iterable
+from collections.abc import AsyncGenerator, AsyncIterator, Generator, Iterable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Annotated
 
@@ -19,11 +21,72 @@ from app.core.config import BaseConfig, ServiceCredential, get_config
 from app.core.custom_exception import CustomException
 from app.core.enums import AuthMode
 from app.core.telemetry import get_bound_trace_id
+from app.db import session as db_session
 from app.db.session import get_db_session
-from app.services.access import record_audit_log, resolve_credential_by_token
+from app.services.access import (
+    CachedCredentialScope,
+    cache_credential_scope,
+    get_cached_credential_scope,
+    hash_credential_token,
+    record_audit_log,
+    resolve_credential_by_token,
+)
 
 _ADMIN_ROLES: frozenset[str] = frozenset({"admin", "operator"})
 _WRITE_ROLES: frozenset[str] = frozenset({"admin", "operator", "read_write"})
+
+
+def _no_db_session() -> AsyncSession | None:
+    """FastAPI 占位依赖：避免鉴权依赖在整个请求期间持有数据库连接。"""
+    return None
+
+
+def _resolve_db_override(request: Request | None) -> object | None:
+    """读取 FastAPI 应用上注册的 get_db_session 依赖覆盖（若存在）。"""
+    if request is None:
+        return None
+    app_obj = getattr(request, "app", None)
+    overrides = getattr(app_obj, "dependency_overrides", None)
+    if isinstance(overrides, dict):
+        return overrides.get(get_db_session)
+    return None
+
+
+def _credential_cache_namespace(request: Request | None) -> str:
+    """按当前数据库引擎或依赖覆盖实例隔离鉴权缓存命名空间，防止跨隔离库误命中。"""
+    override = _resolve_db_override(request)
+    if override is not None:
+        return f"override:{id(override)}"
+    return f"engine:{id(db_session.engine)}"
+
+
+@asynccontextmanager
+async def open_db_session(request: Request | None = None) -> AsyncIterator[AsyncSession]:
+    """按需开启短生命周期异步数据库会话并在退出时立即归还连接池。"""
+    override = _resolve_db_override(request)
+    if callable(override):
+        resource = override()
+        if isinstance(resource, AsyncGenerator):
+            try:
+                session = await resource.__anext__()
+                yield session
+            finally:
+                await resource.aclose()
+            return
+        if isinstance(resource, Generator):
+            try:
+                session = next(resource)
+                yield session
+            finally:
+                resource.close()
+            return
+        if inspect.isawaitable(resource):
+            yield await resource
+            return
+        yield resource
+        return
+    async with db_session.AsyncSessionLocal() as session:
+        yield session
 
 
 @dataclass(frozen=True)
@@ -202,8 +265,9 @@ def _build_scope_from_credential(
 
 async def _authenticate_service_token(
     *,
+    request: Request | None,
     settings: BaseConfig,
-    db: AsyncSession,
+    db: AsyncSession | None,
     x_tenant_id: str | None,
     x_kb_id: str | None,
     x_authorized_kb_ids: str | None,
@@ -219,21 +283,20 @@ async def _authenticate_service_token(
         raise CustomException(status_code=401, detail="缺少有效的服务鉴权令牌", custom_code=40101)
 
     try:
-        credentials = settings.parse_service_credentials()
+        sha256_index = settings.get_service_credentials_sha256_index()
     except ValueError as exc:
         raise CustomException(status_code=500, detail="服务端鉴权凭据配置异常", custom_code=50001) from exc
 
-    matched_credential: ServiceCredential | None = None
-    for configured_token, credential in credentials.items():
+    token_sha256 = hash_credential_token(presented_token)
+    indexed_entry = sha256_index.get(token_sha256)
+    if indexed_entry is not None:
+        configured_token, matched_credential = indexed_entry
         if hmac.compare_digest(presented_token, configured_token):
-            matched_credential = credential
-
-    if matched_credential is not None:
-        return _build_scope_from_credential(
-            settings=settings,
-            credential=matched_credential,
-            x_kb_id=x_kb_id,
-        )
+            return _build_scope_from_credential(
+                settings=settings,
+                credential=matched_credential,
+                x_kb_id=x_kb_id,
+            )
 
     gateway_token = settings.AUTH_GATEWAY_TOKEN.strip()
     if gateway_token and hmac.compare_digest(presented_token, gateway_token):
@@ -247,24 +310,42 @@ async def _authenticate_service_token(
             role=x_principal_role or "admin",
         )
 
-    db_cred = await resolve_credential_by_token(db, raw_token=presented_token)
-    if db_cred is not None:
-        raw_kbs = [str(item).strip() for item in (db_cred.authorized_kb_ids_json or []) if str(item).strip()]
-        if not raw_kbs and db_cred.kb_id and db_cred.kb_id.strip():
-            raw_kbs = [db_cred.kb_id.strip()]
-        if not raw_kbs:
-            raise CustomException(
-                status_code=403,
-                detail="当前接入凭证未绑定任何授权知识库",
-                custom_code=40301,
+    cache_ns = _credential_cache_namespace(request)
+    cached_scope = get_cached_credential_scope(token_sha256, namespace=cache_ns)
+    if cached_scope is None:
+        if db is not None:
+            db_cred = await resolve_credential_by_token(db, raw_token=presented_token)
+        else:
+            async with open_db_session(request) as auth_db:
+                db_cred = await resolve_credential_by_token(auth_db, raw_token=presented_token)
+        if db_cred is not None:
+            raw_kbs = [str(item).strip() for item in (db_cred.authorized_kb_ids_json or []) if str(item).strip()]
+            if not raw_kbs and db_cred.kb_id and db_cred.kb_id.strip():
+                raw_kbs = [db_cred.kb_id.strip()]
+            if not raw_kbs:
+                raise CustomException(
+                    status_code=403,
+                    detail="当前接入凭证未绑定任何授权知识库",
+                    custom_code=40301,
+                )
+            cached_scope = CachedCredentialScope(
+                credential_uid=db_cred.credential_uid,
+                tenant_id=db_cred.tenant_id,
+                kb_id=db_cred.kb_id,
+                authorized_kb_ids=tuple(raw_kbs),
+                allow_historical=bool(db_cred.allow_historical),
+                scope=(db_cred.scope or "retrieve_only").strip().lower(),
             )
+            cache_credential_scope(token_sha256, cached_scope, namespace=cache_ns)
+
+    if cached_scope is not None:
         bound_cred = ServiceCredential(
-            tenant_id=db_cred.tenant_id,
-            authorized_kb_ids=tuple(raw_kbs),
-            kb_id=db_cred.kb_id,
-            allow_historical=bool(db_cred.allow_historical),
-            principal_id=db_cred.credential_uid,
-            role=(db_cred.scope or "retrieve_only").strip().lower(),
+            tenant_id=cached_scope.tenant_id,
+            authorized_kb_ids=cached_scope.authorized_kb_ids,
+            kb_id=cached_scope.kb_id,
+            allow_historical=cached_scope.allow_historical,
+            principal_id=cached_scope.credential_uid,
+            role=cached_scope.scope,
         )
         return _build_scope_from_credential(
             settings=settings,
@@ -327,7 +408,7 @@ def _verify_gateway_hmac(
 
 async def get_tenant_scope(
     request: Request,
-    db: Annotated[AsyncSession, Depends(get_db_session)],
+    db: Annotated[AsyncSession | None, Depends(_no_db_session)] = None,
     x_tenant_id: str | None = Header(default=None, alias="X-Tenant-ID"),
     x_kb_id: str | None = Header(default=None, alias="X-KB-ID"),
     x_authorized_kb_ids: str | None = Header(default=None, alias="X-Authorized-KB-IDs"),
@@ -345,6 +426,7 @@ async def get_tenant_scope(
     try:
         if settings.AUTH_MODE == AuthMode.SERVICE_TOKEN:
             return await _authenticate_service_token(
+                request=request,
                 settings=settings,
                 db=db,
                 x_tenant_id=x_tenant_id,
@@ -392,8 +474,8 @@ async def get_tenant_scope(
         )
     except CustomException as exc:
         if exc.status_code == 403 and exc.custom_code == 40301:
-            await _record_access_denied_audit(
-                db,
+            await _record_access_denied_audit_short_lived(
+                db=db,
                 request=request,
                 tenant_id=(x_tenant_id or settings.KB_DEFAULT_TENANT_ID).strip() or settings.KB_DEFAULT_TENANT_ID,
                 kb_id=(x_kb_id or settings.KB_DEFAULT_KB_ID).strip() or settings.KB_DEFAULT_KB_ID,
@@ -433,6 +515,44 @@ async def _record_access_denied_audit(
         )
 
 
+async def _record_access_denied_audit_short_lived(
+    *,
+    db: AsyncSession | None,
+    request: Request,
+    tenant_id: str,
+    kb_id: str | None,
+    actor: str,
+    resource_type: str,
+    resource_uid: str,
+    reason: str,
+) -> None:
+    """使用已有会话或按需开启短会话落盘 403 越权审计，避免长持连接。"""
+    if db is not None:
+        await _record_access_denied_audit(
+            db,
+            request=request,
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            actor=actor,
+            resource_type=resource_type,
+            resource_uid=resource_uid,
+            reason=reason,
+        )
+        return
+    with contextlib.suppress(Exception):
+        async with open_db_session(request) as audit_db:
+            await _record_access_denied_audit(
+                audit_db,
+                request=request,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                actor=actor,
+                resource_type=resource_type,
+                resource_uid=resource_uid,
+                reason=reason,
+            )
+
+
 async def ensure_kb_authorized(
     db: AsyncSession,
     *,
@@ -465,12 +585,11 @@ async def ensure_kb_authorized(
 async def require_write_scope(
     request: Request,
     scope: Annotated[TenantScope, Depends(get_tenant_scope)],
-    db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> TenantScope:
     """校验当前调用主体具备写入权限（read_write / operator / admin），普通只读检索凭证拒绝 403 并落审计。"""
     if not scope.can_write:
-        await _record_access_denied_audit(
-            db,
+        await _record_access_denied_audit_short_lived(
+            db=None,
             request=request,
             tenant_id=scope.tenant_id,
             kb_id=scope.kb_id,
@@ -490,12 +609,11 @@ async def require_write_scope(
 async def require_admin_scope(
     request: Request,
     scope: Annotated[TenantScope, Depends(get_tenant_scope)],
-    db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> TenantScope:
     """校验当前调用主体具备管理员或运维角色（admin / operator），普通检索凭证拒绝 403 并落审计。"""
     if not scope.is_admin:
-        await _record_access_denied_audit(
-            db,
+        await _record_access_denied_audit_short_lived(
+            db=None,
             request=request,
             tenant_id=scope.tenant_id,
             kb_id=scope.kb_id,
@@ -519,6 +637,7 @@ __all__ = [
     "ensure_kb_authorized",
     "get_db_session",
     "get_tenant_scope",
+    "open_db_session",
     "require_admin_scope",
     "require_write_scope",
 ]

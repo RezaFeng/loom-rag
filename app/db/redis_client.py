@@ -20,7 +20,12 @@ async def create_redis_connection_pool(force: bool = False) -> Redis:
     if redis_pool and force:
         await close_redis_connection_pool()
     config = get_config()
-    redis_pool = Redis.from_url(config.redis_url)
+    redis_pool = Redis.from_url(
+        config.redis_url,
+        socket_connect_timeout=0.5,
+        socket_timeout=1.0,
+        max_connections=64,
+    )
     logger.info("Redis 连接池已创建")
     return redis_pool
 

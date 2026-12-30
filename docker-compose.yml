@@ -52,7 +52,7 @@ x-app-common: &app-common
     QDRANT_ENABLED: ${QDRANT_ENABLED:-true}
     QDRANT_URL: ${QDRANT_URL:-http://qdrant:6333}
     QDRANT_GRPC_PORT: ${QDRANT_GRPC_PORT:-6334}
-    QDRANT_PREFER_GRPC: ${QDRANT_PREFER_GRPC:-false}
+    QDRANT_PREFER_GRPC: ${QDRANT_PREFER_GRPC:-true}
     QDRANT_API_KEY: ${QDRANT_API_KEY:-}
     QDRANT_TIMEOUT_SECONDS: ${QDRANT_TIMEOUT_SECONDS:-10}
     KB_MAX_CONCURRENT_UPLOADS: ${KB_MAX_CONCURRENT_UPLOADS:-4}
@@ -212,7 +212,7 @@ services:
     <<: *app-common
     stop_grace_period: 120s
     restart: unless-stopped
-    command: ["celery", "-A", "app.tasks.celery_app:celery_app", "worker", "-Q", "p1_fasttrack", "--autoscale=${CELERY_P1_AUTOSCALE:-2,1}", "-l", "info", "-n", "worker-p1@%h"]
+    command: ["celery", "-A", "app.tasks.celery_app:celery_app", "worker", "-Q", "p1_fasttrack", "--autoscale=${CELERY_P1_AUTOSCALE:-16,2}", "-Ofair", "--prefetch-multiplier=1", "-l", "info", "-n", "worker-p1@%h"]
     depends_on:
       init:
         condition: service_completed_successfully
@@ -229,7 +229,7 @@ services:
     <<: *app-common
     stop_grace_period: 120s
     restart: unless-stopped
-    command: ["celery", "-A", "app.tasks.celery_app:celery_app", "worker", "-Q", "p2_bulk", "--autoscale=${CELERY_P2_AUTOSCALE:-2,1}", "-l", "info", "-n", "worker-p2@%h"]
+    command: ["celery", "-A", "app.tasks.celery_app:celery_app", "worker", "-Q", "p2_bulk", "--autoscale=${CELERY_P2_AUTOSCALE:-16,2}", "-Ofair", "--prefetch-multiplier=1", "-l", "info", "-n", "worker-p2@%h"]
     depends_on:
       init:
         condition: service_completed_successfully
