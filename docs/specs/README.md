@@ -34,6 +34,12 @@
 | [PR23 Qdrant 单引擎收口与 OpenSearch 彻底退役](PR23-qdrant-single-engine-cutover.md) | 21、22 | 收口为 Qdrant `v1.21.0` 稠密+稀疏单引擎与 PG 在线证据表，抽象 `HybridVectorStore`，彻底清理 OpenSearch |
 | [PR24 零硬编码业务标签分类、受控词库闭环与智能体分面发现](PR24-configurable-taxonomy-agent-facets.md) | 11、23 | 清除源码行业硬编码，落地数据库驱动标签/同义词包闭环，向上游智能体暴露标签地图与布尔分面过滤 |
 | [PR25 全仓 10x+ 性能收口与高吞吐底座硬化](PR25-ten-x-whole-repo-performance.md) | 19、22、23、24 | 在不改变业务契约与授权隔离的前提下，经新增索引、集合式聚合、零拷贝解析、批量入库、向量化检索、短会话网关与按需控制台获得 10x 以上实测收益 |
+| [PR26 解耦式文档解析评测与回放工具](PR26-decoupled-parsing-eval-harness.md) | 15、16、25 | 搭建与 `app/` 完全解耦的轻量解析评测与分段回放盒，接入 OmniDocBench/HRDoc/READoc 学术真值集与用户实测集基线快照，支持四维确定性算分与 2D 画框 HTML 诊断 |
+| [PR27 解析算子模块化拆解与契约收口](PR27-parsing-operator-modularization-and-contracts.md) | 15、16、26 | 将 2,875 行 `app/components/parsing.py` 拆分为 13 个单一职责子模块，补齐 `vision.page_parse`/`vision.figure_parse`/`table.normalize`/`tag.skeleton` 与全部缺失算子参数契约，退役 `page.resolve`/`index.write` 并保持基线快照零差异 |
+| [PR28 分族入库流水线定型、视觉算子拆分与目录树瘦身](PR28-family-pipeline-topologies-and-tree-slimming.md) | 27 | 落地 6 套分族入库 YAML（含纯 CPU `native-pdf` 与带插图识别的 `spreadsheet-table`），彻底退役 `vision.resolve`、清理 `structure.repair` 重复表格参数、将骨架打标纳入 DAG 并裁剪 `tree_json` 段落叶子膨胀 |
+| [PR29 Office 列表与表格合并修复、OOXML 零成本直提与切块预算加固](PR29-office-decoding-tables-and-chunk-budgets.md) | 27、28 | 修复 Office `list` 静默丢失、表内图与分页符、`.doc` 缺列/多级数字表头/全宽横幅，恢复 OOXML 图表公式零成本直提，并落地表格行数+Token 双预算与中文切块修复 |
+| [PR30 数字 PDF 版面阅读顺序、字号信号、三线表与多模态插图裁切贯通](PR30-pdf-layout-figures-and-vision-cropping.md) | 28、29 | 落地数字 PDF XY-Cut 多栏排序、字号/加粗提取、无竖线三线表检出、XObject 内嵌图抽取，以及扫描页 `figure`/`chart` 按框裁图贯通至 `vision.figure_parse` |
+| [PR31 在线检索证据打包邻块窗口与章节导言附着](PR31-retrieval-neighbor-window-and-context-attach.md) | 14、23、25 | 在 `evidence.pack@1.0.0` 精排与可见性门控之后通过单次批量点查附着同章节 `chunk_index ± 1` 邻块与章节导言，消除 2,000 块上限与精排淘汰问题 |
 
 各项初始状态为 UNVERIFIED。单机探针、替身故障回放和容量验收分别记录。用 [PR 证据表](TEMPLATE.md) 绑定提交、版本、命令、原始记录与缺口。PR22 的支持矩阵按实际通过的部署组合发布。
 

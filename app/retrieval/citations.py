@@ -5,11 +5,12 @@
 """双通道证据与溯源引用装配器（可见性门控、出处完整性、Token 预算与短锚点打包）。"""
 
 import re
+from collections.abc import Mapping
 from dataclasses import replace
 from typing import Any
 
 from app.core.enums import BBoxPrecision, DocumentLifecycleStatus
-from app.pipelines.contracts import DocVisibilitySnapshot, EvidenceSet, RecallHit
+from app.pipelines.contracts import ChunkRecord, DocVisibilitySnapshot, EvidenceSet, RecallHit
 
 _CJK_RUN_PATTERN = re.compile(r"[\u4e00-\u9fff]+")
 _ASCII_TOKEN_PATTERN = re.compile(r"[A-Za-z0-9_./-]+")
@@ -409,6 +410,195 @@ def validate_and_pack_evidence(
     )
 
 
+def _is_same_section_neighbor(hit_chunk: ChunkRecord, candidate: ChunkRecord) -> bool:
+    """校验候选邻块是否与命中块同文档、同构建且归属同一章节边界。"""
+    if candidate.doc_uid != hit_chunk.doc_uid or candidate.build_uid != hit_chunk.build_uid:
+        return False
+    hit_heading = (hit_chunk.heading_path or "").strip()
+    cand_heading = (candidate.heading_path or "").strip()
+    if hit_heading and cand_heading == hit_heading:
+        return True
+    hit_parent = (hit_chunk.parent_node_id or "").strip()
+    cand_parent = (candidate.parent_node_id or "").strip()
+    hit_node = (hit_chunk.node_id or "").strip()
+    cand_node = (candidate.node_id or "").strip()
+    if hit_parent and cand_parent == hit_parent:
+        return True
+    if hit_parent and cand_node == hit_parent:
+        return True
+    if hit_node and cand_parent == hit_node:
+        return True
+    return bool(hit_node and cand_node == hit_node)
+
+
+def _resolve_context_chunk_text(chunk: ChunkRecord) -> str:
+    """提取用于邻块或章节导言附着的纯文本内容（优先使用还原后的原始文本）。"""
+    return (chunk.raw_text or chunk.chunk_text or "").strip()
+
+
+def _trim_context_triple(
+    context_before: str,
+    context_after: str,
+    section_preamble: str,
+    max_tokens: int,
+) -> tuple[str, str, str]:
+    """将前邻、后邻与章节导言三段上下文总 Token 数严格裁剪在预算上限内。"""
+    budget = max(0, int(max_tokens))
+    if budget <= 0:
+        return ("", "", "")
+
+    t_before = _estimate_text_tokens(context_before)
+    t_after = _estimate_text_tokens(context_after)
+    t_preamble = _estimate_text_tokens(section_preamble)
+    if (t_before + t_after + t_preamble) <= budget:
+        return (context_before, context_after, section_preamble)
+
+    alloc_before = 0
+    alloc_after = 0
+    alloc_preamble = 0
+
+    has_before = t_before > 0
+    has_after = t_after > 0
+    has_preamble = t_preamble > 0
+
+    if has_preamble:
+        if not has_before and not has_after:
+            alloc_preamble = min(t_preamble, budget)
+        elif has_before and has_after:
+            alloc_preamble = min(t_preamble, budget // 4)
+        else:
+            alloc_preamble = min(t_preamble, budget // 3)
+
+    remaining = budget - alloc_preamble
+    if has_before and has_after:
+        half = remaining // 2
+        alloc_before = min(t_before, half)
+        alloc_after = min(t_after, remaining - half)
+        spare = remaining - alloc_before - alloc_after
+        if spare > 0 and alloc_before < t_before:
+            extra_b = min(spare, t_before - alloc_before)
+            alloc_before += extra_b
+            spare -= extra_b
+        if spare > 0 and alloc_after < t_after:
+            extra_a = min(spare, t_after - alloc_after)
+            alloc_after += extra_a
+            spare -= extra_a
+    elif has_before:
+        alloc_before = min(t_before, remaining)
+        spare = remaining - alloc_before
+    elif has_after:
+        alloc_after = min(t_after, remaining)
+        spare = remaining - alloc_after
+    else:
+        spare = remaining
+
+    if spare > 0 and has_preamble and alloc_preamble < t_preamble:
+        extra_p = min(spare, t_preamble - alloc_preamble)
+        alloc_preamble += extra_p
+
+    def _fit(text: str, raw_tokens: int, alloc: int) -> str:
+        if not text or alloc <= 0:
+            return ""
+        if raw_tokens <= alloc:
+            return text
+        trimmed, _ = _truncate_text_to_token_budget(text, alloc)
+        return trimmed
+
+    return (
+        _fit(context_before, t_before, alloc_before),
+        _fit(context_after, t_after, alloc_after),
+        _fit(section_preamble, t_preamble, alloc_preamble),
+    )
+
+
+def attach_neighbor_context_to_evidence_set(
+    evidence_set: EvidenceSet,
+    *,
+    neighbor_chunks_by_build: Mapping[str, Mapping[int, ChunkRecord]],
+    preamble_chunks_by_build_node: Mapping[tuple[str, str], ChunkRecord],
+    attach_neighbors: bool = True,
+    neighbor_window: int = 1,
+    attach_section_preamble: bool = True,
+    max_context_tokens_per_hit: int = 240,
+) -> EvidenceSet:
+    """为已入选证据按同章节边界、去重与 Token 预算附着前后邻块与章节导言。"""
+    window = max(0, int(neighbor_window))
+    token_budget = max(0, int(max_context_tokens_per_hit))
+    if not evidence_set.evidences or not evidence_set.hits or token_budget <= 0:
+        return evidence_set
+    if not attach_neighbors and not attach_section_preamble:
+        return evidence_set
+
+    selected_chunk_uids = {hit.chunk.chunk_uid for hit in evidence_set.hits}
+
+    for ev, hit in zip(evidence_set.evidences, evidence_set.hits, strict=False):
+        chunk = hit.chunk
+        used_neighbor_uids: set[str] = set()
+        raw_before = ""
+        raw_after = ""
+        raw_preamble = ""
+
+        if attach_neighbors and window > 0:
+            build_neighbors = neighbor_chunks_by_build.get(chunk.build_uid, {})
+            before_parts: list[str] = []
+            for idx in range(max(0, chunk.chunk_index - window), chunk.chunk_index):
+                cand = build_neighbors.get(idx)
+                if (
+                    cand is not None
+                    and cand.chunk_uid != chunk.chunk_uid
+                    and cand.chunk_uid not in selected_chunk_uids
+                    and _is_same_section_neighbor(chunk, cand)
+                ):
+                    text = _resolve_context_chunk_text(cand)
+                    if text:
+                        before_parts.append(text)
+                        used_neighbor_uids.add(cand.chunk_uid)
+
+            after_parts: list[str] = []
+            for idx in range(chunk.chunk_index + 1, chunk.chunk_index + window + 1):
+                cand = build_neighbors.get(idx)
+                if (
+                    cand is not None
+                    and cand.chunk_uid != chunk.chunk_uid
+                    and cand.chunk_uid not in selected_chunk_uids
+                    and _is_same_section_neighbor(chunk, cand)
+                ):
+                    text = _resolve_context_chunk_text(cand)
+                    if text:
+                        after_parts.append(text)
+                        used_neighbor_uids.add(cand.chunk_uid)
+
+            raw_before = "\n".join(before_parts).strip()
+            raw_after = "\n".join(after_parts).strip()
+
+        if attach_section_preamble and chunk.parent_node_id:
+            preamble_cand = preamble_chunks_by_build_node.get((chunk.build_uid, chunk.parent_node_id))
+            if (
+                preamble_cand is not None
+                and preamble_cand.doc_uid == chunk.doc_uid
+                and preamble_cand.build_uid == chunk.build_uid
+                and preamble_cand.chunk_uid != chunk.chunk_uid
+                and preamble_cand.chunk_uid not in selected_chunk_uids
+                and preamble_cand.chunk_uid not in used_neighbor_uids
+            ):
+                raw_preamble = _resolve_context_chunk_text(preamble_cand)
+
+        ctx_before, ctx_after, ctx_preamble = _trim_context_triple(
+            raw_before,
+            raw_after,
+            raw_preamble,
+            token_budget,
+        )
+        if ctx_before:
+            ev["context_before"] = ctx_before
+        if ctx_after:
+            ev["context_after"] = ctx_after
+        if ctx_preamble:
+            ev["section_preamble"] = ctx_preamble
+
+    return evidence_set
+
+
 def index_citations_by_ref_id(
     raw_citations: Any,
     *,
@@ -429,6 +619,7 @@ def index_citations_by_ref_id(
 
 
 __all__ = [
+    "attach_neighbor_context_to_evidence_set",
     "index_citations_by_ref_id",
     "pack_dual_citations",
     "validate_and_pack_evidence",

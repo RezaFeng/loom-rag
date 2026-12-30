@@ -14,11 +14,12 @@ from datetime import date
 from typing import Any
 
 from loguru import logger
-from sqlalchemy import or_, select, tuple_
+from sqlalchemy import and_, or_, select, tuple_
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.components.builtin import build_retrieve_handlers, ensure_builtin_operators_registered
+from app.components.builtin import build_ontology_retrieve_handlers, ensure_builtin_operators_registered
+from app.components.retrieval import build_retrieve_handlers
 from app.core.config import BaseConfig, get_config
 from app.core.custom_exception import CustomException
 from app.core.enums import DocReferenceStatus, DocRelationType, DocumentLifecycleStatus, QoSPriority
@@ -57,7 +58,11 @@ from app.profiles.policies import (
     POLICY_CURRENT_VERSION,
     POLICY_SOURCE_REQUIRED,
 )
-from app.retrieval.citations import index_citations_by_ref_id, validate_and_pack_evidence
+from app.retrieval.citations import (
+    attach_neighbor_context_to_evidence_set,
+    index_citations_by_ref_id,
+    validate_and_pack_evidence,
+)
 from app.retrieval.hybrid_recall import (
     hydrate_chunk_from_mapping,
     score_anchor_candidates,
@@ -1153,6 +1158,104 @@ async def _collect_hierarchy_and_ref_walk(
     return _merge_balanced_expansions(parent_hits, cites_hits, max_extra=max_extra)
 
 
+async def _attach_neighbor_and_preamble_context(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    evidence_set: EvidenceSet,
+    attach_neighbors: bool = True,
+    neighbor_window: int = 1,
+    attach_section_preamble: bool = True,
+    max_context_tokens_per_hit: int = 240,
+) -> EvidenceSet:
+    """对最终入选证据执行单次 SQL 批量点查，附着同章节前后邻块与章节导言。"""
+    window = max(0, min(int(neighbor_window), 3))
+    token_budget = max(0, min(int(max_context_tokens_per_hit), 1024))
+    if not evidence_set.hits or not evidence_set.evidences or token_budget <= 0:
+        return evidence_set
+    if not attach_section_preamble and (not attach_neighbors or window <= 0):
+        return evidence_set
+
+    indexes_by_build: dict[str, set[int]] = {}
+    nodes_by_build: dict[str, set[str]] = {}
+    for hit in evidence_set.hits:
+        chunk = hit.chunk
+        if not chunk.build_uid:
+            continue
+        if attach_neighbors and window > 0:
+            idx_bucket = indexes_by_build.setdefault(chunk.build_uid, set())
+            for delta in range(1, window + 1):
+                prev_idx = chunk.chunk_index - delta
+                if prev_idx >= 0:
+                    idx_bucket.add(prev_idx)
+                idx_bucket.add(chunk.chunk_index + delta)
+        if attach_section_preamble and chunk.parent_node_id:
+            nodes_by_build.setdefault(chunk.build_uid, set()).add(str(chunk.parent_node_id))
+
+    all_builds = sorted(set(indexes_by_build) | set(nodes_by_build))
+    build_clauses: list[Any] = []
+    for build_uid in all_builds:
+        sub_conds: list[Any] = []
+        idxs = sorted(indexes_by_build.get(build_uid) or ())
+        if idxs:
+            sub_conds.append(KbChunkEvidence.chunk_index.in_(idxs))
+        nids = sorted(nodes_by_build.get(build_uid) or ())
+        if nids:
+            sub_conds.append(KbChunkEvidence.node_id.in_(nids))
+        if not sub_conds:
+            continue
+        if len(sub_conds) == 1:
+            build_clauses.append(and_(KbChunkEvidence.build_uid == build_uid, sub_conds[0]))
+        else:
+            build_clauses.append(and_(KbChunkEvidence.build_uid == build_uid, or_(*sub_conds)))
+
+    if not build_clauses:
+        return evidence_set
+
+    stmt = (
+        select(KbChunkEvidence)
+        .where(
+            KbChunkEvidence.tenant_id == tenant_id,
+            KbChunkEvidence.kb_id == kb_id,
+            or_(*build_clauses),
+        )
+        .order_by(KbChunkEvidence.build_uid.asc(), KbChunkEvidence.chunk_index.asc())
+    )
+    try:
+        rows = list((await db.execute(stmt)).scalars().all())
+    except (SQLAlchemyError, OSError) as exc:
+        logger.warning(
+            f"在线检索邻块与章节导言批量点查失败，优雅降级返回原始证据: {type(exc).__name__}: {exc}",
+        )
+        return evidence_set
+
+    if not rows:
+        return evidence_set
+
+    neighbor_chunks_by_build: dict[str, dict[int, ChunkRecord]] = {}
+    preamble_chunks_by_build_node: dict[tuple[str, str], ChunkRecord] = {}
+    for row in rows:
+        row_chunk = _row_to_chunk_record(row)
+        if row_chunk is None:
+            continue
+        b_uid = row_chunk.build_uid
+        if b_uid in indexes_by_build and row_chunk.chunk_index in indexes_by_build[b_uid]:
+            neighbor_chunks_by_build.setdefault(b_uid, {}).setdefault(row_chunk.chunk_index, row_chunk)
+        if row_chunk.node_id and b_uid in nodes_by_build and row_chunk.node_id in nodes_by_build[b_uid]:
+            preamble_chunks_by_build_node.setdefault((b_uid, row_chunk.node_id), row_chunk)
+
+    return attach_neighbor_context_to_evidence_set(
+        evidence_set,
+        neighbor_chunks_by_build=neighbor_chunks_by_build,
+        preamble_chunks_by_build_node=preamble_chunks_by_build_node,
+        attach_neighbors=attach_neighbors,
+        neighbor_window=window,
+        attach_section_preamble=attach_section_preamble,
+        max_context_tokens_per_hit=token_budget,
+    )
+
+
 def _extract_candidate_hits(raw_output: Any) -> list[RecallHit]:
     """从流水线原始输出中提取候选 RecallHit 列表。"""
     if isinstance(raw_output, EvidenceSet):
@@ -1667,6 +1770,28 @@ async def execute_retrieval(
                     },
                 )
 
+        async def _neighbor_context_callback(
+            evidence_set: EvidenceSet,
+            params: dict[str, Any],
+            context: dict[str, Any],
+        ) -> EvidenceSet:
+            del context
+            async with db_lock:
+                try:
+                    return await _attach_neighbor_and_preamble_context(
+                        db,
+                        tenant_id=tenant_id,
+                        kb_id=kb_id,
+                        evidence_set=evidence_set,
+                        attach_neighbors=bool(params.get("attach_neighbors", True)),
+                        neighbor_window=int(params.get("neighbor_window", 1)),
+                        attach_section_preamble=bool(params.get("attach_section_preamble", True)),
+                        max_context_tokens_per_hit=int(params.get("max_context_tokens_per_hit", 240)),
+                    )
+                finally:
+                    if db.in_transaction():
+                        await db.rollback()
+
         handlers = build_retrieve_handlers(
             vector_store=store,
             model_gateway=active_model_gateway,
@@ -1676,8 +1801,10 @@ async def execute_retrieval(
             visibility_gate_callback=_visibility_gate_callback,
             amends_callback=_amends_callback,
             hierarchy_ref_walk_callback=_hierarchy_ref_walk_callback,
+            neighbor_context_callback=_neighbor_context_callback,
             active_policies=active_policies,
         )
+        handlers.update(build_ontology_retrieve_handlers())
 
         async def _execute_once(exclude_builds: list[str] | None = None) -> tuple[EvidenceSet, list[PipelineStageTrace], dict[str, Any]]:
             ctx: dict[str, Any] = {
@@ -1799,6 +1926,7 @@ async def execute_retrieval(
                 include_abolished=include_abolished,
                 allow_historical=allow_historical,
             )
+            packed_set = await _neighbor_context_callback(packed_set, {}, ctx)
             return (packed_set, stage_traces, ctx)
 
         evidence_set, traces, exec_context = await _execute_once(exclude_builds=None)

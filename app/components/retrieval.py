@@ -52,6 +52,10 @@ HierarchyRefWalkCallback = Callable[
     [list[RecallHit], dict[str, DocVisibilitySnapshot], int, int, bool],
     Awaitable[list[RecallHit]],
 ]
+NeighborContextCallback = Callable[
+    [EvidenceSet, dict[str, Any], dict[str, Any]],
+    Awaitable[EvidenceSet],
+]
 
 _DEFAULT_ACTIVE_POLICIES: frozenset[str] = frozenset(
     {
@@ -484,14 +488,22 @@ RETRIEVAL_OPERATOR_SPECS: tuple[OperatorSpec, ...] = (
         kind="retrieve",
         input_types=("ranked_list/v1",),
         output_type="evidence_set/v1",
-        description="双通道短锚点证据、现行版本与溯源策略复核及 Token 预算装配",
+        description="双通道短锚点证据、现行版本与溯源策略复核、邻块与章节导言附着及 Token 预算装配",
         default_params={
             "top_k": 8,
             "max_tokens": 3_500,
+            "attach_neighbors": True,
+            "neighbor_window": 1,
+            "attach_section_preamble": True,
+            "max_context_tokens_per_hit": 240,
         },
         allowed_params=(
             "top_k",
             "max_tokens",
+            "attach_neighbors",
+            "neighbor_window",
+            "attach_section_preamble",
+            "max_context_tokens_per_hit",
         ),
         param_schema={
             "top_k": {
@@ -503,6 +515,22 @@ RETRIEVAL_OPERATOR_SPECS: tuple[OperatorSpec, ...] = (
                 "type": "int",
                 "min": 128,
                 "max": 32_000,
+            },
+            "attach_neighbors": {
+                "type": "bool",
+            },
+            "neighbor_window": {
+                "type": "int",
+                "min": 0,
+                "max": 3,
+            },
+            "attach_section_preamble": {
+                "type": "bool",
+            },
+            "max_context_tokens_per_hit": {
+                "type": "int",
+                "min": 0,
+                "max": 1024,
             },
         },
         failure_semantics="fail_fast",
@@ -646,6 +674,7 @@ def build_retrieve_handlers(
     visibility_gate_callback: VisibilityGateCallback | None = None,
     amends_callback: AmendsCoRecallCallback | None = None,
     hierarchy_ref_walk_callback: HierarchyRefWalkCallback | None = None,
+    neighbor_context_callback: NeighborContextCallback | None = None,
     active_policies: Collection[str] | None = None,
 ) -> dict[str, Callable[..., Any]]:
     """构造在线检索流水线全部 15 个内置算子的可执行处理函数映射表（Qdrant 单引擎 + PG 在线证据）。"""
@@ -1257,6 +1286,19 @@ def build_retrieve_handlers(
 
         return evidence_set
 
+    async def _handle_evidence_pack_async(
+        node_input: Any,
+        params: dict[str, Any],
+        context: dict[str, Any],
+    ) -> EvidenceSet:
+        """执行证据打包并在启用邻块或章节导言时异步附着结构化上下文。"""
+        evidence_set = _handle_evidence_pack(node_input, params, context)
+        attach_neighbors = bool(params.get("attach_neighbors", True))
+        attach_section_preamble = bool(params.get("attach_section_preamble", True))
+        if neighbor_context_callback is not None and evidence_set.evidences and (attach_neighbors or attach_section_preamble):
+            return await neighbor_context_callback(evidence_set, params, context)
+        return evidence_set
+
     return {
         "query.analyze@1.0.0": _handle_query_analyze,
         "query.route@1.0.0": _handle_query_route,
@@ -1272,7 +1314,7 @@ def build_retrieve_handlers(
         "rank.cross_encoder@1.0.0": _handle_rank_cross_encoder,
         "rank.dpp@1.0.0": _handle_rank_dpp,
         "rank.mmr@1.0.0": _handle_rank_mmr,
-        "evidence.pack@1.0.0": _handle_evidence_pack,
+        "evidence.pack@1.0.0": _handle_evidence_pack_async if neighbor_context_callback is not None else _handle_evidence_pack,
     }
 
 
@@ -1282,6 +1324,7 @@ __all__ = [
     "AnchorRecallCallback",
     "EvidenceHydrateCallback",
     "HierarchyRefWalkCallback",
+    "NeighborContextCallback",
     "VisibilityGateCallback",
     "build_retrieve_handlers",
 ]
