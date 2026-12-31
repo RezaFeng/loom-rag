@@ -1527,7 +1527,7 @@ def test_pr33_real_pg_side_task_duplicate_token_executes_once_and_late_settle_fe
     from app.db import session as db_session
     from app.services.publication.mutations import (
         _epoch_to_shanghai_naive,
-        claim_periodic_cadence_in_pg,
+        claim_orphan_gc_periodic_dispatch_in_pg,
         claim_side_task_execution_lease,
         release_side_task_lease,
         try_acquire_side_task_lease,
@@ -1568,6 +1568,7 @@ def test_pr33_real_pg_side_task_duplicate_token_executes_once_and_late_settle_fe
             return await ingest_tasks_mod._run_with_side_task_lease_fence(
                 lease_key=lease_key,
                 dispatch_token=dispatch_tok,
+                expected_task_name="loom_rag.lexicon.extract_document_candidates",
                 lease_seconds=120,
                 requeue_on_failure=True,
                 work_fn=_work,
@@ -1611,6 +1612,7 @@ def test_pr33_real_pg_side_task_duplicate_token_executes_once_and_late_settle_fe
         res_loss = await ingest_tasks_mod._run_with_side_task_lease_fence(
             lease_key=loss_key,
             dispatch_token=loss_tok,
+            expected_task_name="loom_rag.lexicon.extract_document_candidates",
             lease_seconds=120,
             requeue_on_failure=True,
             work_fn=_slow_pg_work,
@@ -1633,7 +1635,13 @@ def test_pr33_real_pg_side_task_duplicate_token_executes_once_and_late_settle_fe
             )
         assert exp_dispatch_tok is not None
         async with session_factory() as db:
-            exec_tok = await claim_side_task_execution_lease(db, lease_key=exp_key, dispatch_token=exp_dispatch_tok, lease_seconds=120)
+            exec_tok = await claim_side_task_execution_lease(
+                db,
+                lease_key=exp_key,
+                dispatch_token=exp_dispatch_tok,
+                expected_task_name="loom_rag.lexicon.extract_document_candidates",
+                lease_seconds=120,
+            )
         assert exec_tok is not None
         assert exec_tok.startswith("ex:")
         async with session_factory() as db:
@@ -1661,29 +1669,20 @@ def test_pr33_real_pg_side_task_duplicate_token_executes_once_and_late_settle_fe
             )
             await db.commit()
         async with session_factory() as s_sched1:
-            cad_tok = await claim_periodic_cadence_in_pg(
+            cad_tok, gc_slot, _, _, gc_st = await claim_orphan_gc_periodic_dispatch_in_pg(
                 s_sched1,
-                cadence_key="reconcile-orphan-objects-3600s",
-                send_lease_seconds=15.0,
-                now_epoch=t0,
-            )
-        assert cad_tok is not None
-        async with session_factory() as s_sched1_slot:
-            gc_slot, _, _ = await try_acquire_side_task_lease(
-                s_sched1_slot,
-                lease_key="side_lease:orphan_gc",
                 task_name="loom_rag.reconcile_orphan_objects",
-                payload={
-                    "queue": "maintenance",
-                    "cadence_key": "reconcile-orphan-objects-3600s",
-                    "cycle_id": cad_tok,
-                    "interval_seconds": 3600.0,
-                },
+                queue_name="maintenance",
+                interval_seconds=3600.0,
+                send_lease_seconds=15.0,
                 total_slots=4,
                 reserved_p1_slots=1,
                 lease_seconds=300,
+                now_epoch=t0,
                 clock=lambda: t0_naive,
             )
+        assert gc_st == "claimed"
+        assert cad_tok is not None
         assert gc_slot is not None
 
         sent_pg: list[dict[str, Any]] = []
@@ -1703,7 +1702,12 @@ def test_pr33_real_pg_side_task_duplicate_token_executes_once_and_late_settle_fe
         assert rec_pg["dispatched"] == 1
         assert len(sent_pg) == 1
         async with session_factory() as s_worker:
-            gc_exec = await claim_side_task_execution_lease(s_worker, **sent_pg[0], clock=lambda: t315_naive)
+            gc_exec = await claim_side_task_execution_lease(
+                s_worker,
+                **sent_pg[0],
+                expected_task_name="loom_rag.reconcile_orphan_objects",
+                clock=lambda: t315_naive,
+            )
             assert gc_exec is not None
             assert gc_exec.startswith("ex:")
             assert (

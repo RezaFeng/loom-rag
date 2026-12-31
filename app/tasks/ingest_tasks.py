@@ -8,6 +8,7 @@ import asyncio
 import contextlib
 import json
 import os
+import time
 from collections.abc import Awaitable, Callable, Coroutine, Mapping
 from typing import Any
 
@@ -312,77 +313,143 @@ def dispatch_queue_probe(
     return str(async_result.id)
 
 
+_ORPHAN_GC_LEASE_KEY = "side_lease:orphan_gc"
+
+
 async def _run_with_side_task_lease_fence(
     *,
     lease_key: str,
     dispatch_token: str | None,
-    lease_seconds: int,
+    expected_task_name: str,
+    lease_seconds: float,
     requeue_on_failure: bool,
     work_fn: Callable[[Callable[[], Awaitable[None]]], Coroutine[Any, Any, dict[str, Any]]],
+    expected_identity: Mapping[str, str] | None = None,
     renew_interval_seconds: float | None = None,
 ) -> dict[str, Any]:
-    """执行受一次性独占 SIDE_TASK_LEASE 凭证保护的旁路任务：拒绝无凭证、一次性兑换 exec 令牌、失租立即取消、有效期内结算。"""
+    """执行受一次性独占 SIDE_TASK_LEASE 凭证保护的旁路任务：校验任务归属、一次性兑换 ex: 令牌、硬截止超时/失租立即取消、有效期内结算。"""
     cleaned_key = str(lease_key or "").strip()
     cleaned_token = str(dispatch_token or "").strip()
-    if not cleaned_key or not cleaned_token:
-        raise ValueError("旁路任务缺少有效 lease_key 或 dispatch_token，拒绝无凭证执行")
+    cleaned_task = str(expected_task_name or "").strip()
+    if not cleaned_key or not cleaned_token or not cleaned_task:
+        raise ValueError("旁路任务缺少有效 lease_key、dispatch_token 或 expected_task_name，拒绝无凭证执行")
 
+    effective_lease_s = max(0.2, float(lease_seconds))
+    claim_start_mono = time.monotonic()
     async with db_session.AsyncSessionLocal() as verify_db:
         exec_token = await claim_side_task_execution_lease(
             verify_db,
             lease_key=cleaned_key,
             dispatch_token=cleaned_token,
-            lease_seconds=lease_seconds,
+            expected_task_name=cleaned_task,
+            expected_identity=expected_identity,
+            lease_seconds=effective_lease_s,
         )
     if exec_token is None:
-        logger.warning(f"旁路任务因派发凭证已过期、失效或已被其他 Worker 认领而被围栏拦截: lease_key={cleaned_key}")
+        logger.warning(f"旁路任务因派发凭证已过期、任务/对象不匹配或已被其他 Worker 认领而被围栏拦截: lease_key={cleaned_key}")
         return {"status": "fenced_expired_lease", "lease_key": cleaned_key}
 
     stop_renew = asyncio.Event()
     lease_lost = False
-    renew_interval = max(0.05, float(renew_interval_seconds)) if renew_interval_seconds is not None else max(5.0, float(lease_seconds) / 3.0)
+    lease_deadline_mono = claim_start_mono + effective_lease_s
+    renew_interval = (
+        max(0.05, float(renew_interval_seconds))
+        if renew_interval_seconds is not None
+        else max(0.05, min(5.0 if effective_lease_s >= 15.0 else effective_lease_s / 3.0, effective_lease_s / 3.0))
+    )
+
+    work_task: asyncio.Task[dict[str, Any]] | None = None
+
+    def _abort_on_lease_loss(reason: str) -> None:
+        nonlocal lease_lost
+        if not lease_lost:
+            lease_lost = True
+            logger.warning(f"旁路任务失租或续租超期，立即取消业务协程中止后续写入: lease_key={cleaned_key}, reason={reason}")
+        stop_renew.set()
+        if work_task is not None and not work_task.done():
+            work_task.cancel()
 
     async def _assert_lease_active() -> None:
-        nonlocal lease_lost
-        if lease_lost:
+        nonlocal lease_deadline_mono
+        remaining = lease_deadline_mono - time.monotonic()
+        if lease_lost or remaining <= 0:
+            _abort_on_lease_loss("assert_active_expired")
             raise RuntimeError("side_task_lease_lost")
-        async with db_session.AsyncSessionLocal() as check_db:
-            still_valid = await renew_side_task_execution_lease(
-                check_db,
-                lease_key=cleaned_key,
-                exec_token=exec_token,
-                lease_seconds=lease_seconds,
-            )
-        if not still_valid:
-            lease_lost = True
-            raise RuntimeError("side_task_lease_lost")
-
-    work_task: asyncio.Task[dict[str, Any]] = asyncio.create_task(work_fn(_assert_lease_active))
-
-    async def _renew_loop() -> None:
-        nonlocal lease_lost
-        while not stop_renew.is_set():
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(stop_renew.wait(), timeout=renew_interval)
-            if stop_renew.is_set():
-                break
-            try:
-                async with db_session.AsyncSessionLocal() as renew_db:
-                    still_valid = await renew_side_task_execution_lease(
-                        renew_db,
+        attempt_start = time.monotonic()
+        try:
+            async with db_session.AsyncSessionLocal() as check_db:
+                still_valid = await asyncio.wait_for(
+                    renew_side_task_execution_lease(
+                        check_db,
                         lease_key=cleaned_key,
                         exec_token=exec_token,
-                        lease_seconds=lease_seconds,
+                        lease_seconds=effective_lease_s,
+                    ),
+                    timeout=max(0.05, remaining),
+                )
+        except BaseException as exc:
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            _abort_on_lease_loss(f"assert_active_error:{type(exc).__name__}")
+            raise RuntimeError("side_task_lease_lost") from exc
+        if not still_valid:
+            _abort_on_lease_loss("assert_active_rejected")
+            raise RuntimeError("side_task_lease_lost")
+        lease_deadline_mono = attempt_start + effective_lease_s
+
+    work_task = asyncio.create_task(work_fn(_assert_lease_active))
+
+    async def _watchdog_loop() -> None:
+        while not stop_renew.is_set():
+            remaining = lease_deadline_mono - time.monotonic()
+            if remaining <= 0:
+                _abort_on_lease_loss("lease_ttl_deadline_reached")
+                return
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(stop_renew.wait(), timeout=min(remaining, 0.25))
+
+    async def _renew_loop() -> None:
+        nonlocal lease_deadline_mono
+        while not stop_renew.is_set():
+            remaining_before_sleep = lease_deadline_mono - time.monotonic()
+            if remaining_before_sleep <= 0:
+                _abort_on_lease_loss("lease_ttl_expired_before_renew")
+                return
+            sleep_for = min(renew_interval, max(0.01, remaining_before_sleep * 0.5))
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(stop_renew.wait(), timeout=sleep_for)
+            if stop_renew.is_set():
+                return
+            remaining = lease_deadline_mono - time.monotonic()
+            if remaining <= 0:
+                _abort_on_lease_loss("lease_ttl_expired_at_renew")
+                return
+            attempt_start = time.monotonic()
+            try:
+                async with db_session.AsyncSessionLocal() as renew_db:
+                    still_valid = await asyncio.wait_for(
+                        renew_side_task_execution_lease(
+                            renew_db,
+                            lease_key=cleaned_key,
+                            exec_token=exec_token,
+                            lease_seconds=effective_lease_s,
+                        ),
+                        timeout=max(0.05, remaining),
                     )
                 if not still_valid:
-                    lease_lost = True
-                    logger.warning(f"旁路任务续租失效，立即取消业务协程中止后续写入: lease_key={cleaned_key}")
-                    if not work_task.done():
-                        work_task.cancel()
-                    break
+                    _abort_on_lease_loss("renew_rejected_by_db")
+                    return
+                lease_deadline_mono = attempt_start + effective_lease_s
+            except TimeoutError:
+                _abort_on_lease_loss("renew_timed_out_past_ttl")
+                return
             except Exception as exc:  # noqa: BLE001
-                logger.warning(f"旁路任务租约续租异常（将继续重试）: lease_key={cleaned_key}, err={exc}")
+                if time.monotonic() >= lease_deadline_mono:
+                    _abort_on_lease_loss(f"renew_error_past_ttl:{type(exc).__name__}")
+                    return
+                logger.warning(f"旁路任务租约续租异常（剩余有效期内重试）: lease_key={cleaned_key}, err={exc}")
 
+    watchdog_task = asyncio.create_task(_watchdog_loop())
     renew_task = asyncio.create_task(_renew_loop())
     succeeded = False
     try:
@@ -392,7 +459,8 @@ async def _run_with_side_task_lease_fence(
             if lease_lost:
                 return {"status": "aborted_lease_lost", "lease_key": cleaned_key}
             raise
-        if lease_lost:
+        if lease_lost or time.monotonic() >= lease_deadline_mono:
+            _abort_on_lease_loss("completed_after_deadline")
             return {"status": "aborted_lease_lost", "lease_key": cleaned_key}
         succeeded = True
         return result
@@ -402,7 +470,10 @@ async def _run_with_side_task_lease_fence(
             work_task.cancel()
             with contextlib.suppress(BaseException):
                 await work_task
+        watchdog_task.cancel()
         renew_task.cancel()
+        with contextlib.suppress(BaseException):
+            await watchdog_task
         with contextlib.suppress(BaseException):
             await renew_task
         if not lease_lost:
@@ -424,7 +495,9 @@ async def _reconcile_orphan_objects_job(
     lease_key: str,
     dispatch_token: str,
 ) -> dict[str, Any]:
-    """异步扫描并回收超过宽限期且无数据库引用的对象存储孤儿文件。"""
+    """异步扫描并回收超过宽限期且无数据库引用的对象存储孤儿文件（固定校验 side_lease:orphan_gc）。"""
+    if str(lease_key or "").strip() != _ORPHAN_GC_LEASE_KEY:
+        raise ValueError(f"孤儿清理任务 lease_key 非法，必须固定为 {_ORPHAN_GC_LEASE_KEY}")
     cfg = get_config()
     storage = _resolve_worker_pool(cfg).get_storage_client()
 
@@ -440,9 +513,10 @@ async def _reconcile_orphan_objects_job(
             )
 
     return await _run_with_side_task_lease_fence(
-        lease_key=lease_key,
+        lease_key=_ORPHAN_GC_LEASE_KEY,
         dispatch_token=dispatch_token,
-        lease_seconds=300,
+        expected_task_name=BEAT_TASK_RECONCILE_ORPHAN_OBJECTS,
+        lease_seconds=300.0,
         requeue_on_failure=False,
         work_fn=_work,
     )
@@ -516,22 +590,35 @@ async def _extract_document_lexicon_candidates_job(
     lease_token: str,
 ) -> dict[str, Any]:
     """异步扫描已发布文档切块的通用结构并写入受控 ADVISORY 待审同义词候选池。"""
+    cleaned_tenant = str(tenant_id or "").strip()
+    cleaned_kb = str(kb_id or "").strip()
+    cleaned_doc = str(doc_uid or "").strip()
+    cleaned_build = str(build_uid or "").strip()
+    if not all((cleaned_tenant, cleaned_kb, cleaned_doc, cleaned_build)):
+        raise ValueError("词库候选抽取任务缺少有效 tenant_id/kb_id/doc_uid/build_uid")
 
     async def _work(assert_active: Callable[[], Awaitable[None]]) -> dict[str, Any]:
         await assert_active()
         async with db_session.AsyncSessionLocal() as db:
             return await extract_document_synonym_candidates(
                 db,
-                tenant_id=tenant_id,
-                kb_id=kb_id,
-                doc_uid=doc_uid,
-                build_uid=build_uid,
+                tenant_id=cleaned_tenant,
+                kb_id=cleaned_kb,
+                doc_uid=cleaned_doc,
+                build_uid=cleaned_build,
             )
 
     return await _run_with_side_task_lease_fence(
-        lease_key=f"side_lease:lexicon:{build_uid}",
+        lease_key=f"side_lease:lexicon:{cleaned_build}",
         dispatch_token=lease_token,
-        lease_seconds=_LEXICON_SIDE_LEASE_SECONDS,
+        expected_task_name=TASK_EXTRACT_LEXICON_CANDIDATES,
+        expected_identity={
+            "tenant_id": cleaned_tenant,
+            "kb_id": cleaned_kb,
+            "doc_uid": cleaned_doc,
+            "build_uid": cleaned_build,
+        },
+        lease_seconds=float(_LEXICON_SIDE_LEASE_SECONDS),
         requeue_on_failure=True,
         work_fn=_work,
     )

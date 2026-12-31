@@ -47,22 +47,20 @@ from app.services.publication.delivery import (
     dispatch_single_outbox_event,
 )
 from app.services.publication.mutations import (
+    claim_orphan_gc_periodic_dispatch_in_pg,
     claim_pending_side_task_leases,
-    claim_periodic_cadence_in_pg,
     commit_periodic_cadence_in_pg,
     complete_recovered_periodic_cycle_in_pg,
     get_ingest_slot_occupancy,
     is_periodic_cadence_due_in_pg,
     record_periodic_defer_since_in_pg,
-    release_periodic_cadence_in_pg,
     release_side_task_lease,
     rollback_orphan_gc_periodic_dispatch_in_pg,
     rollback_unsent_side_task_leases_batch,
-    try_acquire_side_task_lease,
 )
 from app.services.publication.transitions import activate_due_pending_effective_documents
 from app.services.releases.backfill_lease import (
-    reserve_backfill_dispatch_slot,
+    claim_backfill_periodic_dispatch_in_pg,
     rollback_backfill_periodic_dispatch_in_pg,
 )
 from app.services.releases.queries import has_claimable_backfill_binding
@@ -503,99 +501,79 @@ async def run_periodic_scheduler_tick(
         if pool_has_shared_slot or force_after_defer:
             send_lease_s = min(_PERIODIC_SEND_LEASE_MAX_SECONDS, orphan_interval)
             async with db_session.AsyncSessionLocal() as db:
-                gc_cadence_token = await claim_periodic_cadence_in_pg(
+                gc_cadence_token, gc_slot_token, active_p1, active_p2, gc_claim_status = await claim_orphan_gc_periodic_dispatch_in_pg(
                     db,
-                    cadence_key="reconcile-orphan-objects-3600s",
+                    task_name=gc_spec["task"],
+                    queue_name=gc_spec["queue"],
+                    interval_seconds=orphan_interval,
                     send_lease_seconds=send_lease_s,
+                    total_slots=total_slots,
+                    reserved_p1_slots=effective_reserved_p1,
+                    lease_seconds=300,
+                    allow_p1_slot_when_deferred=force_after_defer,
                     now_epoch=explicit_epoch,
+                    clock=tick_clock,
                 )
-            if gc_cadence_token is None:
+            active_total = active_p1 + active_p2
+            free_total = max(0, total_slots - active_total)
+            free_p2 = max(0, max_p2_slots - active_p2)
+            if gc_claim_status == "cooldown":
                 orphan_result = {"status": "cooldown"}
+            elif gc_cadence_token is None or gc_slot_token is None:
+                orphan_result = {
+                    "status": "deferred_pool_busy",
+                    "active_total": active_total,
+                    "active_p2": active_p2,
+                }
             else:
-                async with db_session.AsyncSessionLocal() as db:
-                    gc_slot_token, active_p1, active_p2 = await try_acquire_side_task_lease(
-                        db,
-                        lease_key="side_lease:orphan_gc",
-                        task_name=gc_spec["task"],
-                        payload={
-                            "queue": gc_spec["queue"],
-                            "cadence_key": "reconcile-orphan-objects-3600s",
-                            "cycle_id": gc_cadence_token,
-                            "interval_seconds": orphan_interval,
+                try:
+                    task_id = await send_task_fn(
+                        gc_spec["task"],
+                        kwargs={
+                            "lease_key": "side_lease:orphan_gc",
+                            "dispatch_token": gc_slot_token,
                         },
-                        total_slots=total_slots,
-                        reserved_p1_slots=effective_reserved_p1,
-                        lease_seconds=300,
-                        allow_p1_slot_when_deferred=force_after_defer,
-                        enqueue_if_busy=force_after_defer,
-                        clock=tick_clock,
+                        queue=gc_spec["queue"],
+                        expires=max(60, int(orphan_interval)),
                     )
-                active_total = active_p1 + active_p2
-                free_total = max(0, total_slots - active_total)
-                free_p2 = max(0, max_p2_slots - active_p2)
-                if gc_slot_token is None:
+                except BaseException as exc:
                     with contextlib.suppress(BaseException):
                         async with db_session.AsyncSessionLocal() as rel_db:
-                            await release_periodic_cadence_in_pg(
+                            await rollback_orphan_gc_periodic_dispatch_in_pg(
                                 rel_db,
-                                cadence_key="reconcile-orphan-objects-3600s",
-                                token=gc_cadence_token,
-                                now_epoch=explicit_epoch,
+                                slot_token=gc_slot_token,
+                                cadence_token=gc_cadence_token,
+                                is_cancel=isinstance(exc, asyncio.CancelledError),
+                                clock=tick_clock,
                             )
-                    orphan_result = {
-                        "status": "deferred_pool_busy",
-                        "active_total": active_total,
-                        "active_p2": active_p2,
-                    }
+                    if isinstance(exc, asyncio.CancelledError):
+                        raise
+                    logger.warning(f"周期孤儿清理任务投递失败（已单事务原子撤销 PG 防重与槽位租约）: err={exc}")
+                    orphan_result = {"status": "dispatch_failed", "error": str(exc) or type(exc).__name__}
                 else:
-                    try:
-                        task_id = await send_task_fn(
-                            gc_spec["task"],
-                            kwargs={
-                                "lease_key": "side_lease:orphan_gc",
-                                "dispatch_token": gc_slot_token,
-                            },
-                            queue=gc_spec["queue"],
-                            expires=max(60, int(orphan_interval)),
+                    async with db_session.AsyncSessionLocal() as db:
+                        committed = await commit_periodic_cadence_in_pg(
+                            db,
+                            cadence_key="reconcile-orphan-objects-3600s",
+                            token=gc_cadence_token,
+                            interval_seconds=orphan_interval,
+                            now_epoch=explicit_epoch,
                         )
-                    except BaseException as exc:
-                        with contextlib.suppress(BaseException):
-                            async with db_session.AsyncSessionLocal() as rel_db:
-                                await rollback_orphan_gc_periodic_dispatch_in_pg(
-                                    rel_db,
-                                    slot_token=gc_slot_token,
-                                    cadence_token=gc_cadence_token,
-                                    is_cancel=isinstance(exc, asyncio.CancelledError),
-                                    clock=tick_clock,
-                                )
-                        if isinstance(exc, asyncio.CancelledError):
-                            raise
-                        logger.warning(f"周期孤儿清理任务投递失败（已单事务原子撤销 PG 防重与槽位租约）: err={exc}")
-                        orphan_result = {"status": "dispatch_failed", "error": str(exc) or type(exc).__name__}
+                    if not committed:
+                        logger.warning("孤儿清理发送短租约已过期导致冷却提交被围栏拒绝，将由任务完成或恢复路径封闭周期")
+                        orphan_result = {
+                            "status": "cadence_commit_expired",
+                            "task_id": task_id,
+                            "queue": gc_spec["queue"],
+                        }
                     else:
-                        async with db_session.AsyncSessionLocal() as db:
-                            committed = await commit_periodic_cadence_in_pg(
-                                db,
-                                cadence_key="reconcile-orphan-objects-3600s",
-                                token=gc_cadence_token,
-                                interval_seconds=orphan_interval,
-                                now_epoch=explicit_epoch,
-                            )
-                        if not committed:
-                            logger.warning("孤儿清理发送短租约已过期导致冷却提交被围栏拒绝，将由任务完成或恢复路径封闭周期")
-                            orphan_result = {
-                                "status": "cadence_commit_expired",
-                                "task_id": task_id,
-                                "queue": gc_spec["queue"],
-                            }
-                        else:
-                            orphan_result = {
-                                "status": "dispatched_after_defer" if force_after_defer else "dispatched",
-                                "task_id": task_id,
-                                "queue": gc_spec["queue"],
-                            }
+                        orphan_result = {
+                            "status": "dispatched_after_defer" if force_after_defer else "dispatched",
+                            "task_id": task_id,
+                            "queue": gc_spec["queue"],
+                        }
 
-    # 2. generation-backfill-10s：在 PG 单权威节拍与全局单锁下原子预留 1 条回填绑定并计入 active_p2，绝不侵占 P1 保留槽。
+    # 2. generation-backfill-10s：在单事务 `(1802, 1) -> (1802, 2)` 内原子完成周期短租约与绑定预留，绝不侵占 P1 保留槽。
     backfill_result: dict[str, Any] = {"status": "idle"}
     if not has_backfill_work:
         backfill_result = {"status": "idle_no_binding"}
@@ -608,75 +586,60 @@ async def run_periodic_scheduler_tick(
         else:
             send_lease_s = min(_PERIODIC_SEND_LEASE_MAX_SECONDS, backfill_interval)
             async with db_session.AsyncSessionLocal() as db:
-                cadence_token = await claim_periodic_cadence_in_pg(
+                cadence_token, reserved, active_p1, active_p2, bf_claim_status = await claim_backfill_periodic_dispatch_in_pg(
                     db,
-                    cadence_key="generation-backfill-10s",
                     send_lease_seconds=send_lease_s,
+                    total_slots=total_slots,
+                    reserved_p1_slots=effective_reserved_p1,
+                    dispatch_lease_seconds=max(15.0, backfill_interval),
                     now_epoch=explicit_epoch,
+                    clock=tick_clock,
                 )
-            if cadence_token is None:
-                backfill_result = {"status": "cooldown"}
+            if bf_claim_status in ("cooldown", "idle_no_binding"):
+                backfill_result = {"status": bf_claim_status}
+            elif cadence_token is None or reserved is None:
+                backfill_result = {"status": "deferred_pool_busy", "active_p1": active_p1, "active_p2": active_p2}
             else:
-                async with db_session.AsyncSessionLocal() as db:
-                    reserved, active_p1, active_p2 = await reserve_backfill_dispatch_slot(
-                        db,
-                        total_slots=total_slots,
-                        reserved_p1_slots=effective_reserved_p1,
-                        dispatch_lease_seconds=max(15.0, backfill_interval),
-                        now_epoch=explicit_epoch,
-                        clock=tick_clock,
+                binding_id, binding_token = reserved
+                active_total = active_p1 + active_p2
+                free_total = max(0, total_slots - active_total)
+                free_p2 = max(0, max_p2_slots - active_p2)
+                try:
+                    task_id = await send_task_fn(
+                        bf_spec["task"],
+                        kwargs={"binding_id": binding_id, "dispatch_token": binding_token},
+                        queue=bf_spec["queue"],
+                        expires=max(1, int(backfill_interval)),
                     )
-                if reserved is None:
+                except BaseException as exc:
                     with contextlib.suppress(BaseException):
                         async with db_session.AsyncSessionLocal() as rel_db:
-                            await release_periodic_cadence_in_pg(
+                            await rollback_backfill_periodic_dispatch_in_pg(
                                 rel_db,
-                                cadence_key="generation-backfill-10s",
-                                token=cadence_token,
+                                binding_id=binding_id,
+                                binding_token=binding_token,
+                                cadence_token=cadence_token,
                                 now_epoch=explicit_epoch,
+                                clock=tick_clock,
                             )
-                    backfill_result = {"status": "deferred_pool_busy", "active_p1": active_p1, "active_p2": active_p2}
+                    if isinstance(exc, asyncio.CancelledError):
+                        raise
+                    logger.warning(f"周期回填任务投递失败（已单事务原子撤销 PG 防重与槽位租约）: err={exc}")
+                    backfill_result = {"status": "dispatch_failed", "error": str(exc) or type(exc).__name__}
                 else:
-                    binding_id, binding_token = reserved
-                    active_total = active_p1 + active_p2
-                    free_total = max(0, total_slots - active_total)
-                    free_p2 = max(0, max_p2_slots - active_p2)
-                    try:
-                        task_id = await send_task_fn(
-                            bf_spec["task"],
-                            kwargs={"binding_id": binding_id, "dispatch_token": binding_token},
-                            queue=bf_spec["queue"],
-                            expires=max(1, int(backfill_interval)),
+                    async with db_session.AsyncSessionLocal() as db:
+                        bf_committed = await commit_periodic_cadence_in_pg(
+                            db,
+                            cadence_key="generation-backfill-10s",
+                            token=cadence_token,
+                            interval_seconds=backfill_interval,
+                            now_epoch=explicit_epoch,
                         )
-                    except BaseException as exc:
-                        with contextlib.suppress(BaseException):
-                            async with db_session.AsyncSessionLocal() as rel_db:
-                                await rollback_backfill_periodic_dispatch_in_pg(
-                                    rel_db,
-                                    binding_id=binding_id,
-                                    binding_token=binding_token,
-                                    cadence_token=cadence_token,
-                                    now_epoch=explicit_epoch,
-                                    clock=tick_clock,
-                                )
-                        if isinstance(exc, asyncio.CancelledError):
-                            raise
-                        logger.warning(f"周期回填任务投递失败（已单事务原子撤销 PG 防重与槽位租约）: err={exc}")
-                        backfill_result = {"status": "dispatch_failed", "error": str(exc) or type(exc).__name__}
+                    if not bf_committed:
+                        logger.warning("周期回填发送短租约已过期导致冷却提交被围栏拒绝")
+                        backfill_result = {"status": "cadence_commit_expired", "task_id": task_id, "queue": bf_spec["queue"]}
                     else:
-                        async with db_session.AsyncSessionLocal() as db:
-                            bf_committed = await commit_periodic_cadence_in_pg(
-                                db,
-                                cadence_key="generation-backfill-10s",
-                                token=cadence_token,
-                                interval_seconds=backfill_interval,
-                                now_epoch=explicit_epoch,
-                            )
-                        if not bf_committed:
-                            logger.warning("周期回填发送短租约已过期导致冷却提交被围栏拒绝")
-                            backfill_result = {"status": "cadence_commit_expired", "task_id": task_id, "queue": bf_spec["queue"]}
-                        else:
-                            backfill_result = {"status": "dispatched", "task_id": task_id, "queue": bf_spec["queue"]}
+                        backfill_result = {"status": "dispatched", "task_id": task_id, "queue": bf_spec["queue"]}
 
     return {
         "active_p1": active_p1,

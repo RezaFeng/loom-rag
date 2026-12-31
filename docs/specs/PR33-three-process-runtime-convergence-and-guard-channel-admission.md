@@ -32,7 +32,7 @@
   - [mutations.py](../../app/services/publication/mutations.py)：统一准入锁 `pg_advisory_xact_lock(1802, 1)`、`get_ingest_slot_occupancy`、`claim_pending_ingest_outbox_unified` 与 `notify_ingest_slot_freed_in_tx`。
   - [dispatcher.py](../../app/services/ingestion/dispatcher.py)：应用用例 `dispatch_pending_ingest_outbox` 负责单事务认领 + 事务外并发投递 + 令牌围栏批结算。
   - [queries.py](../../app/services/releases/queries.py)：保持纯只读，仅提供轻量探测 `has_claimable_backfill_binding`，避免空转派发且不引入解析栈。
-  - [backfill_lease.py](../../app/services/releases/backfill_lease.py)：承接写侧回填槽位租约 `reserve_backfill_dispatch_slot` 与 `release_backfill_dispatch_slot`，保持读写职责清晰分离。
+  - [backfill_lease.py](../../app/services/releases/backfill_lease.py)：承接写侧单事务周期认领与回滚 `claim_backfill_periodic_dispatch_in_pg`、`rollback_backfill_periodic_dispatch_in_pg` 及槽位预留 `reserve_backfill_dispatch_slot`，保持读写职责清晰分离。
   - [delivery.py](../../app/services/publication/delivery.py)：所有投递/确认/失败入口统一排除内部控制面事件（`DISPATCH_INGEST`、`SIDE_TASK_LEASE`），严禁误删或误死信租约记录。
   - [celery_app.py](../../app/tasks/celery_app.py)：保留三队列与 5 个任务名，清空 `beat_schedule`，新增 `PERIODIC_SCHEDULER_SPECS` 供拓扑校验。
   - [pg_dispatcher.py](../../app/tasks/pg_dispatcher.py)：独立轻量异步控制面，统一承担 `LISTEN/NOTIFY` 入库派发、非入库 Outbox 投递、对账与 PG 单权威周期调度，所有 Broker 投递/连接关闭/停机等待均施加有界超时，严禁加载解析栈。
@@ -44,7 +44,7 @@
   - 单 SQL `UNION ALL` 快照统计所有活跃槽位（`kb_ingest_runs` + 活跃/在途 `kb_bindings` 回填 + 活跃 `side_lease:*` 旁路租约）；过期或 `lease_expires_at IS NULL` 的 `RUNNING` 记录不占槽位并由 `reclaim_expired_attempt` / `reclaim_corrupted_unbuilt_run` 回收。
   - `IngestDispatchMessage` 固定 `ingest_dispatch/v3` 9 字段强制携带 `dispatch_token`；`claim_run` 在 `pg_advisory_xact_lock(1802, 1)` 与行锁**之后**取锁后实时时间，委派 `publication` 域校验最新有效凭证，迟到/过期 `IN_FLIGHT` 消息回退 `PENDING` 等待重排，有效 `IN_FLIGHT` 抢先认领则原子提升为 `DELIVERED`。
   - `p2_starvation_age_seconds == 0` 表示有等待 P2 且共享槽空闲时立即公平让渡 1 槽（不侵占 `R` 保留槽）；多租户公平按全历史 `last_dispatch` 轮转，不受 5 分钟窗口截断。
-  - 周期调度以 PostgreSQL `(1802, 2)` 为唯一权威协调器（短发送租约 + 锁后取时 `IN_FLIGHT` 与 `locked_until > now` 围栏提交 + 持久化 `due_since_epoch` + `cycle_id` 关联恢复冷却封闭），无 Redis/PG 双后端脑裂；任何异常或 `CancelledError` 均通过单事务回滚原语（`rollback_unsent_side_task_leases_batch`、`rollback_orphan_gc_periodic_dispatch_in_pg`、`rollback_backfill_periodic_dispatch_in_pg`）原子释放租约并保持未发送项 `retry_count` 不变；同步 Broker 调用使用 `threading.BoundedSemaphore(16)` 按存活线程数硬封顶，进程停机共享统一单调截止时间。
+  - 周期调度以 PostgreSQL `(1802, 2)` 为唯一权威协调器：孤儿清理与回填均通过单事务认领原语（`claim_orphan_gc_periodic_dispatch_in_pg`、`claim_backfill_periodic_dispatch_in_pg`，固定锁序 `(1802, 1) -> (1802, 2)`）原子完成周期短租约与槽位预留，彻底消除两步跨事务窗口；提交冷却执行锁后 `IN_FLIGHT` 与 `locked_until > now` 围栏并按 `cycle_id` 联动恢复封口；非退让满上限的 `orphan_gc` 重试严守共享 P2 预算，绝不提前借用 P1 保留槽；旁路任务兑换 `ex:<32hex>` 执行凭证时强制校验固定键、任务名与业务对象归属，续租循环与独立看门狗在异常或阻塞跨 TTL 时于硬截止处强制取消业务协程；任何异常或 `CancelledError` 均通过单事务回滚原语原子释放租约并保持未发送项 `retry_count` 不变；同步 Broker 调用使用 `threading.BoundedSemaphore(16)` 按存活线程数硬封顶，进程停机共享统一单调截止时间。
 
 ## 删除与切换清单
 
