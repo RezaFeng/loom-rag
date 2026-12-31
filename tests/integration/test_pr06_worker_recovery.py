@@ -1705,3 +1705,200 @@ def test_pr33_real_pg_renew_cross_ttl_gc_session_lock_and_backfill_clock_fencing
         asyncio.run(_run())
     finally:
         asyncio.run(engine.dispose())
+
+
+def test_pr33_real_pg_row_lock_wait_across_ttl_fences_renew_and_batch_settle(
+    pr06_infra: tuple[BaseConfig, RustFSClient],
+) -> None:
+    """PR33 Codex P1-01/P1-02 真实 PG19 回归：仅持目标行锁（不持 (1802, 1)）跨 TTL 时，续租与同令牌批结算均被围栏拦截。"""
+    from app.services.publication.mutations import settle_ingest_dispatch_claims_batch
+
+    _, storage = pr06_infra
+    engine, session_factory = _make_pg_session_factory(PG_TEST_DB)
+
+    async def _run() -> None:
+        # 清理前序非终态数据，避免干扰本用例精确认领
+        async with session_factory() as db:
+            await db.execute(
+                update(KbIngestRun)
+                .where(KbIngestRun.run_status.in_((IngestRunStatus.QUEUED.value, IngestRunStatus.RUNNING.value)))
+                .values(run_status=IngestRunStatus.CANCELLED.value, lease_expires_at=None),
+            )
+            await db.execute(
+                update(KbOutboxEvent)
+                .where(KbOutboxEvent.target_status.in_((OutboxTargetStatus.PENDING.value, OutboxTargetStatus.IN_FLIGHT.value)))
+                .values(target_status=OutboxTargetStatus.DELIVERED.value, locked_until=None),
+            )
+            await db.commit()
+
+        # 1) P1-01: renew_lease_and_progress 等 KbIngestRun 行锁跨 TTL（Session A 仅持目标行锁，不持 (1802, 1)）
+        _, run_uid, _ = await _seed_raw_and_accept(
+            session_factory,
+            storage,
+            tenant_id="tenant-pr33-rowlock",
+            kb_id="kb-pr33-rowlock",
+            client_doc_id="doc-renew-rowlock",
+            title="renew-rowlock.md",
+            mime_type="text/markdown",
+            raw_bytes=b"# Renew Row Lock\n\nRow-lock TTL fence.\n",
+        )
+        async with session_factory() as db:
+            claimed = await claim_run(
+                db,
+                tenant_id="tenant-pr33-rowlock",
+                kb_id="kb-pr33-rowlock",
+                run_uid=run_uid,
+                worker_owner="worker@rowlock-1",
+                lease_ttl_seconds=1,
+                auto_commit=True,
+            )
+        assert claimed.applied is True
+        assert claimed.data is not None
+        run_epoch = int(claimed.data.run_epoch)
+
+        async with session_factory() as db:
+            before_run = (await db.execute(select(KbIngestRun).where(KbIngestRun.run_uid == run_uid))).scalar_one()
+            orig_lease = before_run.lease_expires_at
+            orig_hb = before_run.heartbeat_time
+            orig_stage = before_run.current_stage
+            orig_cp = before_run.checkpoint_json
+
+        renew_started = asyncio.Event()
+
+        async def _session_b_renew() -> Any:
+            async with session_factory() as s_b:
+                renew_started.set()
+                return await renew_lease_and_progress(
+                    s_b,
+                    tenant_id="tenant-pr33-rowlock",
+                    kb_id="kb-pr33-rowlock",
+                    run_uid=run_uid,
+                    worker_owner="worker@rowlock-1",
+                    expected_epoch=run_epoch,
+                    lease_ttl_seconds=60,
+                    current_stage="parsing",
+                    progress_pct=55,
+                    auto_commit=True,
+                )
+
+        async with session_factory() as s_a:
+            await s_a.execute(
+                select(KbIngestRun.id).where(KbIngestRun.run_uid == run_uid).with_for_update(),
+            )
+            renew_task = asyncio.create_task(_session_b_renew())
+            await renew_started.wait()
+            await asyncio.sleep(1.5)
+            await s_a.commit()
+
+        renew_res = await renew_task
+        assert renew_res.applied is False
+        assert renew_res.conflict_kind == TransitionConflictKind.STALE_EPOCH_FENCED
+
+        async with session_factory() as db:
+            after_run = (await db.execute(select(KbIngestRun).where(KbIngestRun.run_uid == run_uid))).scalar_one()
+            assert after_run.lease_expires_at == orig_lease
+            assert after_run.heartbeat_time == orig_hb
+            assert after_run.current_stage == orig_stage
+            assert after_run.checkpoint_json == orig_cp
+
+        # 2) P1-02: settle_ingest_dispatch_claims_batch 等 KbOutboxEvent 行锁跨 TTL（同 token 成功/失败回执均拒收，同批合法项正常结算）
+        _, run_valid, _ = await _seed_raw_and_accept(
+            session_factory,
+            storage,
+            tenant_id="tenant-pr33-rowlock",
+            kb_id="kb-pr33-rowlock",
+            client_doc_id="doc-settle-valid",
+            title="settle-valid.md",
+            mime_type="text/markdown",
+            raw_bytes=b"# Settle Valid Peer\n\nStill within TTL.\n",
+        )
+        async with session_factory() as db:
+            valid_claims, _, _, _ = await claim_pending_ingest_outbox_unified(
+                db,
+                total_slots=16,
+                reserved_p1_slots=1,
+                batch_size=10,
+                lease_seconds=30,
+            )
+        claim_valid = next(c for c in valid_claims if c.run_uid == run_valid)
+
+        _, run_ok_late, _ = await _seed_raw_and_accept(
+            session_factory,
+            storage,
+            tenant_id="tenant-pr33-rowlock",
+            kb_id="kb-pr33-rowlock",
+            client_doc_id="doc-settle-ok-late",
+            title="settle-ok-late.md",
+            mime_type="text/markdown",
+            raw_bytes=b"# Settle Ok Late\n\nExpires under row lock.\n",
+        )
+        _, run_fail_late, _ = await _seed_raw_and_accept(
+            session_factory,
+            storage,
+            tenant_id="tenant-pr33-rowlock",
+            kb_id="kb-pr33-rowlock",
+            client_doc_id="doc-settle-fail-late",
+            title="settle-fail-late.md",
+            mime_type="text/markdown",
+            raw_bytes=b"# Settle Fail Late\n\nExpires under row lock.\n",
+        )
+        async with session_factory() as db:
+            late_claims, _, _, _ = await claim_pending_ingest_outbox_unified(
+                db,
+                total_slots=16,
+                reserved_p1_slots=1,
+                batch_size=10,
+                lease_seconds=1,
+            )
+        claim_ok_late = next(c for c in late_claims if c.run_uid == run_ok_late)
+        claim_fail_late = next(c for c in late_claims if c.run_uid == run_fail_late)
+        locked_ids = sorted([int(claim_ok_late.event_id), int(claim_fail_late.event_id)])
+
+        settle_started = asyncio.Event()
+
+        async def _session_b_settle() -> set[int]:
+            async with session_factory() as s_b:
+                settle_started.set()
+                return await settle_ingest_dispatch_claims_batch(
+                    s_b,
+                    settlements=[
+                        (claim_ok_late, None),
+                        (claim_fail_late, "late broker failure"),
+                        (claim_valid, None),
+                    ],
+                )
+
+        async with session_factory() as s_a:
+            await s_a.execute(
+                select(KbOutboxEvent.id).where(KbOutboxEvent.id.in_(locked_ids)).order_by(KbOutboxEvent.id.asc()).with_for_update(),
+            )
+            settle_task = asyncio.create_task(_session_b_settle())
+            await settle_started.wait()
+            await asyncio.sleep(1.5)
+            await s_a.commit()
+
+        settled_ids = await settle_task
+        assert settled_ids == {int(claim_valid.event_id)}
+
+        async with session_factory() as db:
+            ev_ok = await db.get(KbOutboxEvent, claim_ok_late.event_id)
+            ev_fail = await db.get(KbOutboxEvent, claim_fail_late.event_id)
+            ev_peer = await db.get(KbOutboxEvent, claim_valid.event_id)
+            assert ev_ok is not None
+            assert ev_fail is not None
+            assert ev_peer is not None
+            assert ev_ok.target_status == OutboxTargetStatus.IN_FLIGHT.value
+            assert ev_ok.dispatch_token == claim_ok_late.dispatch_token
+            assert ev_ok.retry_count == 0
+            assert ev_ok.done_mask == 0
+            assert ev_fail.target_status == OutboxTargetStatus.IN_FLIGHT.value
+            assert ev_fail.dispatch_token == claim_fail_late.dispatch_token
+            assert ev_fail.retry_count == 0
+            assert ev_fail.done_mask == 0
+            assert ev_peer.target_status == OutboxTargetStatus.DELIVERED.value
+            assert ev_peer.done_mask == 1
+
+    try:
+        asyncio.run(_run())
+    finally:
+        asyncio.run(engine.dispose())

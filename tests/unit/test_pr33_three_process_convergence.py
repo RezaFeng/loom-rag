@@ -723,7 +723,8 @@ def test_pr33_ac04_periodic_hints_backfill_idle_cooldown_and_hourly_gc_bucket(
     """PR33-AC04: 验证轻量背景提示（空闲零回填消息、有目标发无参提示+10s 冷却、pause_bulk 过滤、整点桶尽力触发 GC）。"""
 
     async def _run() -> None:
-        pg_dispatcher_mod.reset_periodic_hint_state()
+        monkeypatch.setattr(pg_dispatcher_mod, "_last_backfill_hint_epoch", 0.0)
+        monkeypatch.setattr(pg_dispatcher_mod, "_last_orphan_gc_bucket", None)
         eng, fac = await _make_sqlite_session_factory(tmp_path, "periodic_hints")
         monkeypatch.setattr(db_session, "AsyncSessionLocal", fac)
         fake_redis = _FakeRedis()
@@ -848,7 +849,6 @@ def test_pr33_ac04_periodic_hints_backfill_idle_cooldown_and_hourly_gc_bucket(
             assert r_next_hr["orphan_gc"]["status"] == "dispatched"
             assert sent[-1] == (celery_module.BEAT_TASK_RECONCILE_ORPHAN_OBJECTS, celery_module.QUEUE_MAINTENANCE, {})
         finally:
-            pg_dispatcher_mod.reset_periodic_hint_state()
             await eng.dispose()
 
     asyncio.run(_run())

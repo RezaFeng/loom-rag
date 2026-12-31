@@ -108,13 +108,6 @@ _last_backfill_hint_epoch: float = 0.0
 _last_orphan_gc_bucket: int | None = None
 
 
-def reset_periodic_hint_state() -> None:
-    """重置进程内回填提示与整点 GC 节流状态（仅用于隔离测试）。"""
-    global _last_backfill_hint_epoch, _last_orphan_gc_bucket
-    _last_backfill_hint_epoch = 0.0
-    _last_orphan_gc_bucket = None
-
-
 def _resolve_dispatcher_pool(cfg: BaseConfig) -> WorkerClientPool:
     """解析当前控制面进程的轻量池化客户端容器。"""
     redis_pool = db_redis.redis_pool if getattr(cfg, "REDIS_ENABLED", False) else None
@@ -980,7 +973,6 @@ __all__ = [
     "periodic_hints_loop",
     "reconcile_loop",
     "reconcile_stale_documents_async",
-    "reset_periodic_hint_state",
     "run_dispatcher_cycle",
     "run_periodic_hints_tick",
     "send_celery_task",

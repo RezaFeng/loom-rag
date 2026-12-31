@@ -53,7 +53,7 @@ from app.services.documents.mutations import (
     register_source_version,
 )
 from app.services.ingestion.admission import (
-    acquire_heavy_capacity_lock_and_clock,
+    is_postgresql_session,
     read_pg_clock_after_lock,
     shanghai_naive_to_epoch,
 )
@@ -873,11 +873,23 @@ async def renew_lease_and_progress(
     clock: Clock = default_clock,
     auto_commit: bool = True,
 ) -> TransitionResult[KbIngestRun]:
-    """在全局单锁 `(1802, 1)` + 锁后 PG 时钟下执行严格四重 CAS（RUNNING + owner + epoch + 未过期租约）续租并推进执行阶段与检查点。"""
+    """在全局单锁 `(1802, 1)` + 目标行锁 + 锁后 PG 时钟下执行严格四重 CAS（RUNNING + owner + epoch + 未过期租约）续租并推进执行阶段与检查点。"""
     if lease_ttl_seconds < 1:
         raise ValueError("lease_ttl_seconds 必须大于等于 1")
 
-    now, now_epoch, is_pg = await acquire_heavy_capacity_lock_and_clock(db, clock=clock)
+    is_pg = is_postgresql_session(db)
+    if is_pg:
+        await db.execute(text("SELECT pg_advisory_xact_lock(1802, 1)"))
+        await db.execute(
+            select(KbIngestRun.id)
+            .where(
+                KbIngestRun.tenant_id == tenant_id,
+                KbIngestRun.kb_id == kb_id,
+                KbIngestRun.run_uid == run_uid,
+            )
+            .with_for_update(),
+        )
+    now, now_epoch, _ = await read_pg_clock_after_lock(db, clock=clock)
     now_ts = int(now_epoch)
     next_expiry = now + timedelta(seconds=lease_ttl_seconds)
 
@@ -937,6 +949,8 @@ async def renew_lease_and_progress(
     )
     cas_result = cast(CursorResult[Any], await db.execute(cas_stmt))
     if (cas_result.rowcount or 0) != 1:
+        if auto_commit:
+            await db.rollback()
         return TransitionResult(
             applied=False,
             conflict_kind=TransitionConflictKind.STALE_EPOCH_FENCED,
@@ -1007,6 +1021,8 @@ async def fail_run_permanently(
     )
     cas_result = cast(CursorResult[Any], await db.execute(cas_stmt))
     if (cas_result.rowcount or 0) != 1:
+        if auto_commit:
+            await db.rollback()
         return TransitionResult(
             applied=False,
             conflict_kind=TransitionConflictKind.STALE_EPOCH_FENCED,
@@ -1130,6 +1146,8 @@ async def report_transient_failure(
     )
     cas_result = cast(CursorResult[Any], await db.execute(cas_stmt))
     if (cas_result.rowcount or 0) != 1:
+        if auto_commit:
+            await db.rollback()
         return TransitionResult(
             applied=False,
             conflict_kind=TransitionConflictKind.STALE_EPOCH_FENCED,

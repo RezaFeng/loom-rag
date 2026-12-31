@@ -2965,8 +2965,9 @@ def test_settle_ingest_dispatch_claims_batch_pg_casts_null_next_retry_at() -> No
             settlements=[(ev, None)],
         )
         assert settled == {1}
-        assert len(captured_sql) == 2
+        assert len(captured_sql) == 3
         assert "pg_advisory_xact_lock(1802, 1)" in captured_sql[0]
+        assert "FOR UPDATE" in captured_sql[1]
         sql_text = captured_sql[-1]
         assert "CAST(v.next_retry_at AS TIMESTAMP WITH TIME ZONE)" in sql_text
         assert "CAST(v.last_error AS TEXT)" in sql_text

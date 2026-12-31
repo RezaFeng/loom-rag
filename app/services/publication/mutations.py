@@ -67,6 +67,7 @@ from app.services.ingestion.admission import (
     compute_heavy_slot_budgets,
     get_earliest_claimable_backfill_update_time,
     get_heavy_slot_occupancy,
+    is_postgresql_session,
     read_pg_clock_after_lock,
     shanghai_naive_to_epoch,
 )
@@ -1234,11 +1235,18 @@ async def settle_ingest_dispatch_claims_batch(
     max_retries: int = 5,
     clock: Clock = default_clock,
 ) -> set[int]:
-    """在全局单锁 `(1802, 1)` + 锁后 PG 时钟下批量提交派发回执（按 event_id + dispatch_token + locked_until 围栏保护）。"""
+    """在全局单锁 `(1802, 1)` + 目标行排序 `FOR UPDATE` + 锁后 PG 时钟下批量提交派发回执（按 event_id + dispatch_token + locked_until 围栏保护）。"""
     if not settlements:
         return set()
 
-    now, now_epoch, is_pg = await acquire_heavy_capacity_lock_and_clock(db, clock=clock)
+    is_pg = is_postgresql_session(db)
+    if is_pg:
+        target_event_ids = sorted({int(event.event_id) for event, _ in settlements})
+        await db.execute(text("SELECT pg_advisory_xact_lock(1802, 1)"))
+        await db.execute(
+            select(KbOutboxEvent.id).where(KbOutboxEvent.id.in_(target_event_ids)).order_by(KbOutboxEvent.id.asc()).with_for_update(),
+        )
+    now, now_epoch, _ = await read_pg_clock_after_lock(db, clock=clock)
     now_ts = int(now_epoch)
 
     if is_pg:
