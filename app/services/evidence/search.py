@@ -5,6 +5,7 @@
 """证据域纯只读在线混合检索、三重可见性门控、策略驱动 AMENDS 置顶与双层引用打包服务。"""
 
 import asyncio
+import re
 import time
 from collections.abc import Sequence
 from datetime import date
@@ -55,10 +56,7 @@ from app.profiles.policies import (
     POLICY_SOURCE_REQUIRED,
 )
 from app.retrieval.citations import index_citations_by_ref_id, validate_and_pack_evidence
-from app.retrieval.hybrid_recall import (
-    hydrate_chunk_from_mapping,
-    score_anchor_candidates,
-)
+from app.retrieval.hybrid_recall import hydrate_chunk_from_mapping
 from app.services.evidence.visibility import (
     intersect_authorized_kbs,
     query_visible_documents_batch,
@@ -309,100 +307,6 @@ async def _hydrate_evidences_from_pg(
     return hydrated
 
 
-async def _recall_anchors_from_pg(
-    db: AsyncSession,
-    *,
-    tenant_id: str,
-    kb_id: str,
-    generation: int,
-    query_plan: QueryPlan,
-    limit: int,
-    tag_filters: Sequence[str],
-    exclude_build_uids: Sequence[str],
-) -> list[RecallHit]:
-    """基于 PG kb_chunk_evidences 与 kb_active_pointers 联查精确标准文号/条款号锚点（Protected Pool）。"""
-    if not query_plan.std_code and not query_plan.clause_no:
-        return []
-
-    conditions: list[Any] = [
-        KbChunkEvidence.tenant_id == tenant_id,
-        KbChunkEvidence.kb_id == kb_id,
-        KbChunkEvidence.generation == int(generation),
-    ]
-    clean_excludes = [str(uid).strip() for uid in exclude_build_uids if str(uid).strip()]
-    if clean_excludes:
-        conditions.append(KbChunkEvidence.build_uid.not_in(clean_excludes))
-
-    anchor_or: list[Any] = []
-    if query_plan.std_code:
-        raw_std = query_plan.std_code.strip()
-        std_upper = raw_std.upper()
-        spaced_std = std_upper.replace("_", " ")
-        hyphen_std = std_upper.replace("_", "-")
-        std_variants = list(dict.fromkeys(v for v in (raw_std, std_upper) if v))
-        anchor_or.extend(KbChunkEvidence.std_code == variant for variant in std_variants)
-        anchor_or.extend(
-            [
-                KbChunkEvidence.doc_title.ilike(f"%{spaced_std}%"),
-                KbChunkEvidence.doc_title.ilike(f"%{hyphen_std}%"),
-                KbChunkEvidence.chunk_text.ilike(f"%{spaced_std}%"),
-                KbChunkEvidence.chunk_text.ilike(f"%{hyphen_std}%"),
-            ],
-        )
-        # 兼容中文红头发文字号（如 国网运检_18 -> %国网运检%18%）及多段标准系列
-        parts = [part for part in std_upper.split("_") if part]
-        if len(parts) >= 2:
-            fuzzy_pattern = "%" + "%".join(parts) + "%"
-            anchor_or.append(KbChunkEvidence.doc_title.ilike(fuzzy_pattern))
-            anchor_or.append(KbChunkEvidence.chunk_text.ilike(fuzzy_pattern))
-    elif query_plan.clause_no:
-        clause = query_plan.clause_no.strip()
-        anchor_or.extend(
-            [
-                KbChunkEvidence.clause_no == clause,
-                KbChunkEvidence.heading_path.ilike(f"%{clause}%"),
-                KbChunkEvidence.chunk_text.ilike(f"%第{clause}条%"),
-                KbChunkEvidence.chunk_text.ilike(f"%{clause}%"),
-            ],
-        )
-    if anchor_or:
-        conditions.append(or_(*anchor_or))
-
-    try:
-        rows = list(
-            (
-                await db.execute(
-                    select(KbChunkEvidence)
-                    .join(
-                        KbActivePointer,
-                        (KbActivePointer.tenant_id == KbChunkEvidence.tenant_id)
-                        & (KbActivePointer.kb_id == KbChunkEvidence.kb_id)
-                        & (KbActivePointer.doc_uid == KbChunkEvidence.doc_uid)
-                        & (KbActivePointer.generation == KbChunkEvidence.generation)
-                        & (KbActivePointer.active_build_uid == KbChunkEvidence.build_uid),
-                    )
-                    .where(*conditions)
-                    .limit(max(int(limit) * 4, 80)),
-                )
-            )
-            .scalars()
-            .all(),
-        )
-    except SQLAlchemyError as exc:
-        raise_pg_unavailable(exc, stage="evidence_anchor")
-
-    normalized_tags = [str(tag).strip() for tag in tag_filters if str(tag).strip()]
-    candidates: list[ChunkRecord] = []
-    for row in rows:
-        chunk = _row_to_chunk_record(row)
-        if chunk is None:
-            continue
-        if normalized_tags and not _matches_tag_filters(chunk.tag_facets, normalized_tags):
-            continue
-        candidates.append(chunk)
-    return score_anchor_candidates(candidates, query_plan, limit=limit)
-
-
 async def _load_build_chunks_cold(
     db: AsyncSession,
     *,
@@ -618,44 +522,100 @@ async def _collect_parent_preamble_hits(
     existing_chunk_uids: set[str],
     max_extra: int,
 ) -> list[RecallHit]:
-    """按父节点标识回溯同文档生效构建内的上级章节前导切块。"""
+    """按父节点标识单次批量 SQL 回溯同文档生效构建内的上级章节前导切块（仅对 PG 无记录的冷构建回退 DocPack）。"""
     if max_extra <= 0 or not hits:
         return []
 
-    parent_hits: list[RecallHit] = []
+    target_entries: list[tuple[RecallHit, str, str, str]] = []
     seen_parent_nodes: set[tuple[str, str, str]] = set()
-    chunks_cache: dict[tuple[str, str], list[ChunkRecord]] = {}
-
     for hit in hits:
-        if len(parent_hits) >= max_extra:
-            break
         parent_node_id = hit.chunk.parent_node_id
         if not parent_node_id:
             continue
         snap = visibility_map.get(hit.chunk.doc_uid)
         if snap is not None and snap.active_build_uid != hit.chunk.build_uid:
             continue
-
         parent_key = (hit.chunk.doc_uid, hit.chunk.build_uid, parent_node_id)
         if parent_key in seen_parent_nodes:
             continue
         seen_parent_nodes.add(parent_key)
+        target_entries.append((hit, hit.chunk.doc_uid, hit.chunk.build_uid, parent_node_id))
 
-        doc_key = (hit.chunk.doc_uid, hit.chunk.build_uid)
-        if doc_key not in chunks_cache:
-            chunks_cache[doc_key] = await _load_build_chunks_cold(
-                db,
-                storage=storage,
-                tenant_id=tenant_id,
-                kb_id=kb_id,
-                doc_uid=hit.chunk.doc_uid,
-                build_uid=hit.chunk.build_uid,
+    if not target_entries:
+        return []
+
+    pair_conditions = [
+        (KbChunkEvidence.build_uid == build_uid) & (KbChunkEvidence.node_id == parent_node_id) for _hit, _doc_uid, build_uid, parent_node_id in target_entries
+    ]
+    pg_parent_map: dict[tuple[str, str], list[ChunkRecord]] = {}
+    try:
+        rows = list(
+            (
+                await db.execute(
+                    select(KbChunkEvidence)
+                    .where(
+                        KbChunkEvidence.tenant_id == tenant_id,
+                        KbChunkEvidence.kb_id == kb_id,
+                        or_(*pair_conditions),
+                    )
+                    .order_by(KbChunkEvidence.chunk_index.asc()),
+                )
             )
-
-        parent_chunk = next(
-            (chunk for chunk in chunks_cache[doc_key] if chunk.node_id == parent_node_id and chunk.chunk_uid not in existing_chunk_uids),
-            None,
+            .scalars()
+            .all(),
         )
+        for row in rows:
+            chunk = _row_to_chunk_record(row)
+            if chunk is not None:
+                pg_parent_map.setdefault((str(row.build_uid), str(row.node_id)), []).append(chunk)
+    except SQLAlchemyError as exc:
+        raise_pg_unavailable(exc, stage="hierarchy_parent_batch")
+
+    missing_build_uids = sorted({b_uid for _h, _d, b_uid, p_nid in target_entries if (b_uid, p_nid) not in pg_parent_map})
+    warm_build_uids: set[str] = set()
+    if missing_build_uids:
+        try:
+            present_rows = (
+                (
+                    await db.execute(
+                        select(KbChunkEvidence.build_uid)
+                        .where(
+                            KbChunkEvidence.tenant_id == tenant_id,
+                            KbChunkEvidence.kb_id == kb_id,
+                            KbChunkEvidence.build_uid.in_(missing_build_uids),
+                        )
+                        .distinct(),
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            warm_build_uids = {str(uid) for uid in present_rows}
+        except SQLAlchemyError as exc:
+            raise_pg_unavailable(exc, stage="hierarchy_parent_warm_check")
+
+    cold_chunks_cache: dict[tuple[str, str], list[ChunkRecord]] = {}
+    parent_hits: list[RecallHit] = []
+    for hit, doc_uid, build_uid, parent_node_id in target_entries:
+        if len(parent_hits) >= max_extra:
+            break
+        candidates = pg_parent_map.get((build_uid, parent_node_id))
+        parent_chunk = next((chunk for chunk in (candidates or ()) if chunk.chunk_uid not in existing_chunk_uids), None)
+        if parent_chunk is None and build_uid not in warm_build_uids and (build_uid, parent_node_id) not in pg_parent_map:
+            doc_key = (doc_uid, build_uid)
+            if doc_key not in cold_chunks_cache:
+                cold_chunks_cache[doc_key] = await _load_build_chunks_cold(
+                    db,
+                    storage=storage,
+                    tenant_id=tenant_id,
+                    kb_id=kb_id,
+                    doc_uid=doc_uid,
+                    build_uid=build_uid,
+                )
+            parent_chunk = next(
+                (chunk for chunk in cold_chunks_cache[doc_key] if chunk.node_id == parent_node_id and chunk.chunk_uid not in existing_chunk_uids),
+                None,
+            )
         if parent_chunk is None:
             continue
 
@@ -681,13 +641,23 @@ async def _collect_parent_preamble_hits(
 
 
 def _chunk_matches_clause(chunk: ChunkRecord, dst_clause: str | None) -> bool:
-    """判断单个切块标题路径或正文是否命中目标条款号。"""
+    """判断单个切块标题路径或正文是否精确命中目标条款号（强制数字点号边界，杜绝 ``1.1`` 误配 ``11.1``/``1.10``）。"""
     if not dst_clause:
         return False
     needle = dst_clause.strip()
     if not needle:
         return False
-    return needle in chunk.heading_path or f"第{needle}条" in chunk.chunk_text or needle in chunk.chunk_text
+    heading = chunk.heading_path or ""
+    body = chunk.chunk_text or ""
+    escaped = re.escape(needle)
+    if needle.isdigit():
+        clause_re = re.compile(rf"第\s*{escaped}\s*条")
+        if clause_re.search(heading) or clause_re.search(body):
+            return True
+        heading_exact_re = re.compile(rf"(?:^|[\s>第]){escaped}(?:[\s条.、]|$)")
+        return bool(heading_exact_re.search(heading))
+    boundary_re = re.compile(rf"(?<![0-9.]){escaped}(?![0-9.])")
+    return bool(boundary_re.search(heading) or boundary_re.search(body))
 
 
 def _select_chunk_for_clause(chunks: list[ChunkRecord], dst_clause: str | None) -> ChunkRecord:
@@ -1259,28 +1229,6 @@ async def execute_retrieval(
                     if db.in_transaction():
                         await db.rollback()
 
-        async def _anchor_recall_callback(
-            query_plan: QueryPlan,
-            limit: int,
-            filter_tags: Sequence[str],
-            exclude_builds: Sequence[str],
-        ) -> list[RecallHit]:
-            async with db_lock:
-                try:
-                    return await _recall_anchors_from_pg(
-                        db,
-                        tenant_id=tenant_id,
-                        kb_id=kb_id,
-                        generation=active_generation,
-                        query_plan=query_plan,
-                        limit=limit,
-                        tag_filters=filter_tags,
-                        exclude_build_uids=exclude_builds,
-                    )
-                finally:
-                    if db.in_transaction():
-                        await db.rollback()
-
         async def _concept_recall_port(
             query_plan: QueryPlan,
             expanded_concept_uids: list[str],
@@ -1392,7 +1340,6 @@ async def execute_retrieval(
             model_gateway=active_model_gateway,
             reranker_model=reranker_model,
             evidence_hydrate_callback=_evidence_hydrate_callback,
-            anchor_recall_callback=_anchor_recall_callback,
             visibility_gate_callback=_visibility_gate_callback,
             amends_callback=_amends_callback,
             hierarchy_ref_walk_callback=_hierarchy_ref_walk_callback,

@@ -33,6 +33,7 @@ from app.services.vocabulary.tags import (
     query_active_lexicon_concepts,
     upsert_kb_synonym_concept,
 )
+from app.utils.term_match import term_appears_in_query
 from app.utils.uuid_tools import generate_uuid7
 
 LEXICON_TERM_DIMENSION = "lexicon_term"
@@ -265,16 +266,6 @@ def _is_valid_english_term(token: str) -> bool:
     if any(ch in cleaned for ch in ("-", "_")) or any(ch.isdigit() for ch in cleaned):
         return True
     return any(ch.isupper() for ch in cleaned[1:])
-
-
-def _term_appears_in_query(term: str, query_lower: str) -> bool:
-    """判断单个词条是否在查询语句中命中（对纯英文短词施加词边界保护）。"""
-    needle = term.strip().lower()
-    if not needle:
-        return False
-    if needle.isascii() and needle.isalnum():
-        return bool(re.search(rf"(?<![a-z0-9]){re.escape(needle)}(?![a-z0-9])", query_lower))
-    return needle in query_lower
 
 
 def _extract_corpus_terms_and_synonyms(
@@ -629,7 +620,7 @@ async def match_certified_terms_for_query(
 
         hit_token: str | None = None
         for token in (canonical, *aliases):
-            if _term_appears_in_query(token, query_lower):
+            if term_appears_in_query(token, query_lower):
                 hit_token = token
                 break
         if hit_token is None:

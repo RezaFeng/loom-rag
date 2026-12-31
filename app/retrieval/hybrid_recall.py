@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""引擎中立的 Qdrant 混合召回、稀疏编码查询与标准文号锚点判定模块（PR23）。"""
+"""引擎中立的 Qdrant 混合召回与稀疏编码查询模块（PR23/PR25）。"""
 
 from __future__ import annotations
 
@@ -17,10 +17,6 @@ from app.utils.evidence_text import resolve_evidence_raw_text
 from app.utils.sparse_encoder import encode_query_sparse_terms
 
 EvidenceHydrateCallback = Callable[[Sequence[str]], Awaitable[dict[str, ChunkRecord]]]
-AnchorRecallCallback = Callable[
-    [QueryPlan, int, Sequence[str], Sequence[str]],
-    Awaitable[list[RecallHit]],
-]
 
 
 def l2_normalize_query_vector(vector: Sequence[float]) -> list[float]:
@@ -89,92 +85,6 @@ def hydrate_chunk_from_mapping(
     )
 
 
-def evaluate_anchor_match(chunk: ChunkRecord, query_plan: QueryPlan) -> tuple[bool, bool, bool]:
-    """判定单条切块对标准文号、条款号与年份的精确锚点命中状态。"""
-    std_matched = False
-    if query_plan.std_code:
-        target_std = query_plan.std_code.strip().upper()
-        spaced_std = target_std.replace("_", " ")
-        hyphen_std = target_std.replace("_", "-")
-        chunk_std = (chunk.std_code or "").strip().upper()
-        upper_title = (chunk.doc_title or "").upper()
-        upper_body = (chunk.chunk_text or "").upper()
-        if (
-            chunk_std == target_std
-            or target_std in upper_title
-            or spaced_std in upper_title
-            or hyphen_std in upper_title
-            or target_std in upper_body
-            or spaced_std in upper_body
-            or hyphen_std in upper_body
-        ):
-            std_matched = True
-
-    clause_matched = False
-    if query_plan.clause_no:
-        target_clause = query_plan.clause_no.strip()
-        heading = chunk.heading_path or ""
-        body = chunk.chunk_text or ""
-        if target_clause in heading or f"第{target_clause}条" in body or f"第 {target_clause} 条" in body or target_clause in body:
-            clause_matched = True
-
-    year_matched = query_plan.year is not None and chunk.doc_year == query_plan.year
-    return (std_matched, clause_matched, year_matched)
-
-
-def score_anchor_candidates(
-    chunks: Sequence[ChunkRecord],
-    query_plan: QueryPlan,
-    *,
-    limit: int = 20,
-) -> list[RecallHit]:
-    """按 Protected Pool 规则对精确文号/条款号候选进行打分、保护标记与排序。"""
-    if not query_plan.std_code and not query_plan.clause_no:
-        return []
-
-    scored: list[RecallHit] = []
-    for chunk in chunks:
-        std_matched, clause_matched, year_matched = evaluate_anchor_match(chunk, query_plan)
-        protected = False
-        score = 0.0
-        if query_plan.std_code and query_plan.clause_no:
-            if std_matched and clause_matched:
-                protected = True
-                score = 1.0 if (query_plan.year is None or year_matched) else 0.92
-            elif std_matched:
-                score = 0.75
-            else:
-                continue
-        elif query_plan.std_code:
-            if std_matched:
-                protected = True
-                score = 0.95 if (query_plan.year is None or year_matched) else 0.85
-            else:
-                continue
-        elif query_plan.clause_no:
-            if clause_matched:
-                protected = True
-                score = 0.88
-            else:
-                continue
-        scored.append(
-            RecallHit(
-                chunk=chunk,
-                score=score,
-                channel="anchor",
-                rank=0,
-                protected=protected,
-                channel_scores={"anchor": score},
-            ),
-        )
-
-    scored.sort(key=lambda item: (not item.protected, -item.score, item.chunk.chunk_index, item.chunk.chunk_uid))
-    capped = scored[: max(1, int(limit))]
-    for rank_idx, hit in enumerate(capped, start=1):
-        hit.rank = rank_idx
-    return capped
-
-
 def materialize_channel_hits(
     scored_ids: Sequence[tuple[str, float]],
     hydrated_map: Mapping[str, ChunkRecord],
@@ -237,12 +147,9 @@ async def run_hybrid_vector_batch_search(
 
 
 __all__ = [
-    "AnchorRecallCallback",
     "EvidenceHydrateCallback",
-    "evaluate_anchor_match",
     "hydrate_chunk_from_mapping",
     "l2_normalize_query_vector",
     "materialize_channel_hits",
     "run_hybrid_vector_batch_search",
-    "score_anchor_candidates",
 ]

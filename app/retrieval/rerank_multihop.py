@@ -2,7 +2,7 @@
 # @Time    : 2026-12-24 23:10:00
 # @Author  : yangyuexiong
 # @File    : rerank_multihop.py
-"""统计多跳扩展（高 IDF 实体短语抽取）、交叉编码器精排与 MMR 多样性重排。"""
+"""统计多跳扩展（高区分度 ASCII 标识与书名/引号实体抽取）、40 窗口 3 段配额精排与 MMR 多样性重排。"""
 
 import math
 import re
@@ -14,10 +14,10 @@ from app.pipelines.contracts import QueryPlan, RecallHit
 from app.retrieval.text_tokens import compute_lexical_tf, tokenize_text
 
 _DEFAULT_RERANKER_MODEL = "cross-encoder-default"
-_MAX_REMOTE_RERANK_CANDIDATES = 32
+_HARD_MAX_REMOTE_RERANK_CANDIDATES = 64
 _MAX_REMOTE_RERANK_DOC_CHARS = 1200
 _ASCII_PHRASE_PATTERN = re.compile(r"[A-Za-z][A-Za-z0-9_./-]{2,}")
-_CJK_SPAN_PATTERN = re.compile(r"[\u4e00-\u9fff]{2,}")
+_QUOTED_ENTITY_PATTERN = re.compile(r"《([^《》\n]{2,32})》|“([^“”\n]{2,24})”|\"([^\"\n]{2,24})\"")
 
 _STOP_TERMS: frozenset[str] = frozenset(
     {
@@ -80,51 +80,6 @@ _STOP_TERMS: frozenset[str] = frozenset(
         "总则",
     },
 )
-_CJK_EDGE_STOP_CHARS: frozenset[str] = frozenset(
-    {
-        "的",
-        "了",
-        "和",
-        "与",
-        "或",
-        "在",
-        "为",
-        "是",
-        "对",
-        "应",
-        "可",
-        "及",
-        "等",
-        "中",
-        "按",
-        "由",
-        "向",
-        "将",
-        "被",
-        "于",
-        "以",
-        "其",
-        "该",
-        "本",
-        "第",
-        "条",
-        "款",
-        "项",
-        "之",
-        "并",
-        "且",
-        "但",
-        "而",
-        "若",
-        "当",
-        "如",
-        "各",
-        "每",
-        "不",
-        "无",
-        "有",
-    },
-)
 
 
 def _clone_hit(hit: RecallHit, *, score: float | None = None, rank: int | None = None) -> RecallHit:
@@ -157,7 +112,7 @@ def _sparse_cosine(vec_a: dict[str, float], vec_b: dict[str, float]) -> float:
 
 
 def _extract_candidate_phrases(text: str) -> list[str]:
-    """从文本中抽取候选英文术语与中文 2-4 字短语。"""
+    """仅抽取高区分度 ASCII 标识符与书名/引号实体，弃用盲目中文 2-4 字滑窗。"""
     phrases: list[str] = []
     for match in _ASCII_PHRASE_PATTERN.finditer(text):
         token = match.group(0).strip("._/-")
@@ -165,21 +120,10 @@ def _extract_candidate_phrases(text: str) -> list[str]:
         if len(lower) >= 3 and lower not in _STOP_TERMS and not lower.isdigit():
             phrases.append(token)
 
-    for match in _CJK_SPAN_PATTERN.finditer(text):
-        span = match.group(0)
-        if 2 <= len(span) <= 4:
-            if span not in _STOP_TERMS and span[0] not in _CJK_EDGE_STOP_CHARS and span[-1] not in _CJK_EDGE_STOP_CHARS:
-                phrases.append(span)
-            continue
-        max_n = min(4, len(span))
-        for n_len in range(2, max_n + 1):
-            for start in range(len(span) - n_len + 1):
-                gram = span[start : start + n_len]
-                if gram in _STOP_TERMS:
-                    continue
-                if gram[0] in _CJK_EDGE_STOP_CHARS or gram[-1] in _CJK_EDGE_STOP_CHARS:
-                    continue
-                phrases.append(gram)
+    for match in _QUOTED_ENTITY_PATTERN.finditer(text):
+        entity = (match.group(1) or match.group(2) or match.group(3) or "").strip()
+        if len(entity) >= 2 and entity.lower() not in _STOP_TERMS:
+            phrases.append(entity)
     return phrases
 
 
@@ -189,7 +133,7 @@ def extract_high_idf_expansion_terms(
     *,
     max_terms: int = 4,
 ) -> list[str]:
-    """零 LLM 统计多跳扩展：从首轮高分种子命中中抽取高区分度 IDF 实体短语。
+    """零 LLM 统计多跳扩展：从首轮高分种子命中中抽取高区分度 ASCII 标识与书名/引号实体。
 
     Args:
         query_plan: 当前查询解析计划。
@@ -213,7 +157,7 @@ def extract_high_idf_expansion_terms(
     for seed_idx, hit in enumerate(seeds):
         rank_weight = 1.0 / math.log2(seed_idx + 2.0)
         heading_phrases = _extract_candidate_phrases(hit.chunk.heading_path)
-        body_phrases = _extract_candidate_phrases(hit.chunk.chunk_text)
+        body_phrases = _extract_candidate_phrases(hit.chunk.raw_text or hit.chunk.chunk_text)
 
         seen_in_seed: set[str] = set()
         for phrase in heading_phrases:
@@ -268,19 +212,10 @@ def should_trigger_stat_multihop(
     confidence_threshold: float = 0.55,
     force: bool = False,
 ) -> bool:
-    """判断是否应触发第二轮零 LLM 统计多跳补查。
+    """判断是否应触发第二轮零 LLM 统计多跳补查（兼容 DBSF 与 RRF 分数尺度）。
 
     仅在存在种子候选时评估：``force=True`` 时强制触发；常规模式下仅针对
-    ``DeepMultiHop`` 意图且首轮最高分低于置信阈值时触发。
-
-    Args:
-        query_plan: 当前查询解析计划。
-        hits: 首轮检索候选命中序列。
-        confidence_threshold: 触发补查的置信度上限阈值，默认 ``0.55``。
-        force: 是否强制触发（忽略意图与阈值判断）。
-
-    Returns:
-        需要执行第二轮统计多跳补查时返回 ``True``，否则返回 ``False``。
+    ``DeepMultiHop`` 意图且首轮融合置信度不足时触发。
     """
     if not hits:
         return False
@@ -288,7 +223,13 @@ def should_trigger_stat_multihop(
         return True
     if query_plan.intent != "DeepMultiHop":
         return False
+
     top_score = max(hit.score for hit in hits)
+    is_rrf = all(hit.channel == "rrf" for hit in hits)
+    if is_rrf:
+        # RRF 尺度下 2 路 top-1 最大约 2/61 ≈ 0.0328，避免被 DBSF 阈值 0.55 恒真触发
+        rrf_threshold = confidence_threshold if confidence_threshold < 0.1 else 0.022
+        return top_score < rrf_threshold
     return top_score < confidence_threshold
 
 
@@ -354,7 +295,7 @@ def _ordered_bigram_proximity_ratio(query_tokens: list[str], doc_tokens: list[st
 
 
 def _compute_local_cross_interaction_score(query_plan: QueryPlan, hit: RecallHit) -> float:
-    """计算离线确定性交叉交互精排分数（短语匹配 + 有序近邻二元组 + 文号/条款/标题对齐）。"""
+    """计算离线确定性交叉交互精排分数（短语匹配 + 通用词元覆盖率 + 有序近邻二元组 + 标题对齐）。"""
     chunk = hit.chunk
     base_score = max(hit.score, 0.0)
     interaction_bonus = 0.0
@@ -388,52 +329,71 @@ def _compute_local_cross_interaction_score(query_plan: QueryPlan, hit: RecallHit
             heading_overlap = len(unique_q & heading_tokens) / len(unique_q)
             interaction_bonus += 0.15 * heading_overlap
 
-    if query_plan.std_code is not None:
-        target_std = query_plan.std_code.upper()
-        compact_std = target_std.replace("_", " ")
-        if (
-            (chunk.std_code is not None and chunk.std_code.upper() == target_std)
-            or target_std in chunk.doc_title.upper()
-            or compact_std in chunk.doc_title.upper()
-            or target_std in chunk.chunk_text.upper()
-            or compact_std in chunk.chunk_text.upper()
-        ):
-            interaction_bonus += 0.30
-
-    if query_plan.clause_no is not None:
-        clause = query_plan.clause_no
-        if clause in chunk.heading_path:
-            interaction_bonus += 0.35
-        elif f"第{clause}条" in chunk.chunk_text:
-            interaction_bonus += 0.25
-        elif clause in chunk.chunk_text:
-            interaction_bonus += 0.15
-
     return round(base_score + interaction_bonus, 6)
+
+
+def _select_rerank_window(candidates: Sequence[RecallHit], window_size: int) -> tuple[list[RecallHit], list[RecallHit]]:
+    """按 3 段不重项保底配额组装精排窗口 ``W``。
+
+    1) ``is_amendment`` 全保 + ``protected`` 最多占 ``W // 2``；
+    2) ``is_ref_walk`` / ``channel == 'stat_multihop'`` 扩展项保底 ``min(len(expanded), max(4, W // 4))``；
+    3) 主召回高分项补满 ``W``。
+    """
+    if window_size <= 0 or not candidates:
+        return [], list(candidates)
+    if len(candidates) <= window_size:
+        return list(candidates), []
+
+    selected_indices: list[int] = []
+    selected_set: set[int] = set()
+
+    def _take(idx: int) -> None:
+        if idx not in selected_set and len(selected_indices) < window_size:
+            selected_set.add(idx)
+            selected_indices.append(idx)
+
+    # 1) is_amendment 全保 + protected 最多占 W // 2
+    for idx, hit in enumerate(candidates):
+        if hit.is_amendment:
+            _take(idx)
+    protected_cap = window_size // 2
+    protected_taken = 0
+    for idx, hit in enumerate(candidates):
+        if protected_taken >= protected_cap or len(selected_indices) >= window_size:
+            break
+        if hit.protected and idx not in selected_set:
+            _take(idx)
+            protected_taken += 1
+
+    # 2) is_ref_walk / stat_multihop 扩展项保底 min(len(expanded), max(4, W // 4))
+    expanded_indices = [idx for idx, hit in enumerate(candidates) if idx not in selected_set and (hit.is_ref_walk or hit.channel == "stat_multihop")]
+    expanded_quota = min(len(expanded_indices), max(4, window_size // 4))
+    for idx in expanded_indices[:expanded_quota]:
+        _take(idx)
+
+    # 3) 主召回高分项补满 W
+    for idx in range(len(candidates)):
+        if len(selected_indices) >= window_size:
+            break
+        _take(idx)
+
+    remote_candidates = [candidates[idx] for idx in selected_indices]
+    tail_candidates = [candidates[idx] for idx in range(len(candidates)) if idx not in selected_set]
+    return remote_candidates, tail_candidates
 
 
 async def rerank_cross_encoder(
     query_plan: QueryPlan | None,
     hits: list[RecallHit],
     *,
-    limit: int = 50,
+    limit: int = 40,
     model_gateway: ModelGatewayClient | None = None,
     reranker_model: str = "",
 ) -> list[RecallHit]:
-    """执行交叉编码器精排：配置远端模型网关时调用 ``/v1/rerank``，否则使用离线交叉交互打分。
+    """执行交叉编码器精排：尊重 ``limit``（硬上限 ``64``）并按 3 段配额保底送审扩展证据。
 
     当远端模型网关调用发生超时或异常时直接向上抛出，交由流水线执行器的
     ``timeout_ms`` 与 ``on_unavailable`` 降级策略接管。
-
-    Args:
-        query_plan: 查询解析计划（为空时仅保留优先级并截断）。
-        hits: 待精排候选命中列表。
-        limit: 精排后保留的最大候选数。
-        model_gateway: 可选内网模型网关客户端。
-        reranker_model: 可选精排模型标识。
-
-    Returns:
-        保持 ``is_amendment`` 与 ``protected`` 优先的精排命中列表。
     """
     if limit <= 0 or not hits:
         return []
@@ -444,9 +404,8 @@ async def rerank_cross_encoder(
 
     if use_remote and model_gateway is not None and query_plan is not None:
         effective_model = reranker_model.strip() or _DEFAULT_RERANKER_MODEL
-        remote_batch_size = min(len(candidates), max(limit, 1), _MAX_REMOTE_RERANK_CANDIDATES)
-        remote_candidates = candidates[:remote_batch_size]
-        tail_candidates = candidates[remote_batch_size:]
+        window_size = min(len(candidates), max(limit, 1), _HARD_MAX_REMOTE_RERANK_CANDIDATES)
+        remote_candidates, tail_candidates = _select_rerank_window(candidates, window_size)
         payload: dict[str, Any] = {
             "model": effective_model,
             "query": query_plan.raw_query,
@@ -500,16 +459,7 @@ def rerank_mmr(
     top_k: int = 8,
     lambda_mult: float = 0.75,
 ) -> list[RecallHit]:
-    """执行最大边际相关性（MMR）多样性重排，同时强制保送修订与精确锚点命中。
-
-    Args:
-        hits: 融合或精排后的候选命中列表。
-        top_k: 最终保留的候选上限。
-        lambda_mult: 相关性与多样性权衡系数（取值范围 ``[0.0, 1.0]``，越大越偏重相关性）。
-
-    Returns:
-        按保送优先与 MMR 边际增益排序后的候选命中列表。
-    """
+    """执行最大边际相关性（MMR）多样性重排，同时强制保送修订与保护项。"""
     if top_k <= 0 or not hits:
         return []
 
@@ -530,8 +480,8 @@ def rerank_mmr(
     span = max_score - min_score
     rel_norms = [(s - min_score) / span if span > 1e-12 else 1.0 for s in scores]
 
-    pinned_vecs = [compute_lexical_tf(hit.chunk.chunk_text) for hit in pinned]
-    cand_vecs = [compute_lexical_tf(hit.chunk.chunk_text) for hit in candidates]
+    pinned_vecs = [compute_lexical_tf(hit.chunk.raw_text or hit.chunk.chunk_text) for hit in pinned]
+    cand_vecs = [compute_lexical_tf(hit.chunk.raw_text or hit.chunk.chunk_text) for hit in candidates]
 
     selected_vecs: list[dict[str, float]] = list(pinned_vecs)
     selected_candidates: list[RecallHit] = []

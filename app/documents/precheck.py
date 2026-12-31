@@ -875,10 +875,10 @@ def _is_gb2312_level1_char(ch: str) -> bool:
 
 
 def probe_text_garbled(text: str) -> tuple[bool, float, float]:
-    """执行中文 CMap 乱码探针检测。
+    """执行中文与非 CJK CMap 乱码探针检测。
 
-    统计坏字符（``U+FFFD``、PUA 私用区 ``U+E000..U+F8FF`` 及 ``(cid:...)``）占比，
-    并对中文为主的文本计算 GB2312 一级常用字覆盖率。
+    统计坏字符（``U+FFFD``、PUA 私用区 ``U+E000..U+F8FF``、``(cid:...)`` 及非空白 C0/C1 控制字符）占比，
+    对中文为主的文本计算 GB2312 一级常用字覆盖率，并对非 CJK 文本检测高密度 Latin-1/Extended 变音符乱码。
 
     Args:
         text: 待检测的页面或段落文本。
@@ -886,7 +886,7 @@ def probe_text_garbled(text: str) -> tuple[bool, float, float]:
     Returns:
         三元组 ``(is_garbled, bad_char_ratio, cjk_coverage)``。
     """
-    stripped = re.sub(r"\s+", "", text)
+    stripped = re.sub(r"[ \t\n\r]+", "", text)
     if not stripped:
         return False, 0.0, 1.0
 
@@ -897,21 +897,35 @@ def probe_text_garbled(text: str) -> tuple[bool, float, float]:
     bad_char_count = cid_count
     cjk_count = 0
     common_cjk_count = 0
+    latin_ext_count = 0
+    ascii_letter_count = 0
 
     for ch in without_cid:
         code = ord(ch)
-        if ch == "\ufffd" or 0xE000 <= code <= 0xF8FF:
+        if ch == "\ufffd" or 0xE000 <= code <= 0xF8FF or (0x00 <= code <= 0x1F and ch not in ("\t", "\n", "\r")) or 0x7F <= code <= 0x9F:
             bad_char_count += 1
         elif 0x4E00 <= code <= 0x9FFF:
             cjk_count += 1
             if _is_gb2312_level1_char(ch):
                 common_cjk_count += 1
+        elif 0x00C0 <= code <= 0x024F:
+            latin_ext_count += 1
+        elif ("A" <= ch <= "Z") or ("a" <= ch <= "z"):
+            ascii_letter_count += 1
 
     total_units = len(without_cid) + cid_count
     bad_char_ratio = round(bad_char_count / total_units, 4) if total_units > 0 else 0.0
     cjk_coverage = round(common_cjk_count / cjk_count, 4) if cjk_count >= 6 else 1.0
 
-    is_garbled = bad_char_ratio >= 0.03 or (cjk_count >= 6 and cjk_coverage < 0.55)
+    is_latin_garbled = False
+    if cjk_count < 6 and total_units >= 8:
+        latin_ext_ratio = latin_ext_count / total_units
+        ascii_words = re.findall(r"[A-Za-z]{3,}", text)
+        has_english_structure = len(ascii_words) >= 2 and (ascii_letter_count / total_units) >= 0.45
+        if latin_ext_ratio >= 0.30 and not has_english_structure:
+            is_latin_garbled = True
+
+    is_garbled = bad_char_ratio >= 0.03 or (cjk_count >= 6 and cjk_coverage < 0.55) or is_latin_garbled
     return is_garbled, bad_char_ratio, cjk_coverage
 
 

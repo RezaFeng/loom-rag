@@ -43,13 +43,12 @@ def test_compile_yaml_templates_and_default_release() -> None:
     compiled_hybrid_dict = compile_pipeline(DEFAULT_HYBRID_RETRIEVE_PIPELINE, registry=registry)
     assert compiled_hybrid_yaml.compiled_digest == compiled_hybrid_dict.compiled_digest
 
-    # 验证 BM25、Dense、Anchor 三路召回落入同一并发拓扑层
+    # 验证 BM25、Dense 双路召回落入同一并发拓扑层
     parallel_layer = next(
         (layer for layer in compiled_hybrid_yaml.layers if "lexical" in layer),
         (),
     )
     assert set(parallel_layer) == {
-        "anchor",
         "lexical",
         "semantic",
     }

@@ -21,18 +21,11 @@ nodes:
       limit: 60
     timeout_ms: 800
     on_unavailable: skip
-  - id: anchor
-    op: recall.anchor@1.0.0
-    from: routed
-    with:
-      limit: 20
-    on_unavailable: skip
   - id: fused
     op: fusion.dbsf@1.0.0
     from:
       - lexical
       - semantic
-      - anchor
     with:
       k: 60
   - id: visible
@@ -45,40 +38,22 @@ nodes:
       max_hops: 1
       max_extra: 4
       expand_parent: true
-  - id: multihop
-    op: recall.stat_multihop@1.0.0
-    from: expanded
-    with:
-      max_terms: 4
-      limit: 20
-      confidence_threshold: 0.55
-    on_unavailable:
-      use: expanded
   - id: amended
     op: policy.amends_co_recall@1.0.0
-    from: multihop
+    from: expanded
   - id: reranked
     op: rank.cross_encoder@1.0.0
     from:
       - routed
       - amended
     with:
-      limit: 50
+      limit: 40
     timeout_ms: 450
     on_unavailable:
       use: amended
-  - id: ranked
-    op: rank.dpp@1.0.0
-    from: reranked
-    with:
-      top_k: 16
-      relevance_weight: 0.75
-    timeout_ms: 450
-    on_unavailable:
-      use: reranked
   - id: evidence
     op: evidence.pack@1.0.0
-    from: ranked
+    from: reranked
     with:
       top_k: 8
       max_tokens: 3500

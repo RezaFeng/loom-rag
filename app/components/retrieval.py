@@ -27,7 +27,6 @@ from app.profiles.policies import (
 from app.retrieval.citations import validate_and_pack_evidence
 from app.retrieval.fusion_dpp import fuse_adaptive_dbsf, fuse_rrf, rerank_cholesky_dpp
 from app.retrieval.hybrid_recall import (
-    AnchorRecallCallback,
     EvidenceHydrateCallback,
     materialize_channel_hits,
     run_hybrid_vector_batch_search,
@@ -61,7 +60,6 @@ _DEFAULT_ACTIVE_POLICIES: frozenset[str] = frozenset(
     },
 )
 _VALID_INTENTS: list[str] = [
-    "ExactAnchor",
     "TabularQuery",
     "DeepMultiHop",
     "StandardHybrid",
@@ -74,7 +72,7 @@ RETRIEVAL_OPERATOR_SPECS: tuple[OperatorSpec, ...] = (
         kind="retrieve",
         input_types=("query/v1",),
         output_type="query_plan/v1",
-        description="解析查询文号、条款、年份与受控同义词扩展",
+        description="执行受控同义词扩展与查询规格词提取",
         default_params={},
         allowed_params=(),
         param_schema={},
@@ -91,7 +89,7 @@ RETRIEVAL_OPERATOR_SPECS: tuple[OperatorSpec, ...] = (
         kind="retrieve",
         input_types=("query_plan/v1",),
         output_type="query_plan/v1",
-        description="零 LLM 四级查询意图路由（支持显式意图覆盖）",
+        description="零 LLM 三级查询意图路由（支持显式意图覆盖）",
         default_params={},
         allowed_params=("override_intent",),
         param_schema={
@@ -167,31 +165,6 @@ RETRIEVAL_OPERATOR_SPECS: tuple[OperatorSpec, ...] = (
         resource_budget=OperatorResourceBudget(
             default_timeout_ms=3_000,
             max_timeout_ms=15_000,
-            max_concurrency=8,
-        ),
-    ),
-    OperatorSpec(
-        op_id="recall.anchor@1.0.0",
-        kind="retrieve",
-        input_types=("query_plan/v1",),
-        output_type="ranked_list/v1",
-        description="基于 PostgreSQL kb_chunk_evidences 索引的精确文号与条款号锚点保送召回",
-        default_params={
-            "limit": 20,
-        },
-        allowed_params=("limit",),
-        param_schema={
-            "limit": {
-                "type": "int",
-                "min": 1,
-                "max": 100,
-            },
-        },
-        failure_semantics="degrade_or_skip",
-        required_capabilities=("pg_visibility",),
-        resource_budget=OperatorResourceBudget(
-            default_timeout_ms=2_000,
-            max_timeout_ms=10_000,
             max_concurrency=8,
         ),
     ),
@@ -386,7 +359,7 @@ RETRIEVAL_OPERATOR_SPECS: tuple[OperatorSpec, ...] = (
         output_type="ranked_list/v1",
         description="交叉编码精排算子（450ms 默认预算，支持模型网关精排与超时回退）",
         default_params={
-            "limit": 50,
+            "limit": 40,
             "model": "",
         },
         allowed_params=(
@@ -642,13 +615,12 @@ def build_retrieve_handlers(
     model_gateway: ModelGatewayClient | None = None,
     reranker_model: str = "",
     evidence_hydrate_callback: EvidenceHydrateCallback | None = None,
-    anchor_recall_callback: AnchorRecallCallback | None = None,
     visibility_gate_callback: VisibilityGateCallback | None = None,
     amends_callback: AmendsCoRecallCallback | None = None,
     hierarchy_ref_walk_callback: HierarchyRefWalkCallback | None = None,
     active_policies: Collection[str] | None = None,
 ) -> dict[str, Callable[..., Any]]:
-    """构造在线检索流水线全部 15 个内置算子的可执行处理函数映射表（Qdrant 单引擎 + PG 在线证据）。"""
+    """构造在线检索流水线全部 14 个内置算子的可执行处理函数映射表（Qdrant 单引擎 + PG 在线证据）。"""
 
     def _require_vector_store() -> HybridVectorStore:
         if vector_store is None:
@@ -831,35 +803,6 @@ def build_retrieve_handlers(
         )
         context.setdefault("_retrieval_backend", "qdrant")
         return dense_hits[:limit]
-
-    async def _handle_recall_anchor(
-        node_input: QueryPlan,
-        params: dict[str, Any],
-        context: dict[str, Any],
-    ) -> list[RecallHit]:
-        """基于 PostgreSQL kb_chunk_evidences 索引执行精确文号与条款号锚点召回。"""
-        if not node_input.std_code and not node_input.clause_no:
-            return []
-        limit = _resolve_overfetch_limit(params, context, default_limit=20, max_limit=100)
-        tag_filters = list(context.get("tag_filters") or [])
-        exclude_build_uids = list(context.get("_exclude_build_uids") or [])
-        callback = anchor_recall_callback or context.get("_anchor_recall_callback")
-        if callback is None:
-            return []
-        try:
-            hits = await callback(node_input, limit, tag_filters, exclude_build_uids)
-        except CustomException:
-            raise
-        except Exception as exc:
-            raise CustomException(
-                status_code=503,
-                detail=f"PG 精确文号锚点召回不可用: {type(exc).__name__}",
-                custom_code=50310,
-                data={"fail_closed": True, "error_code": "PG_ANCHOR_UNAVAILABLE"},
-            ) from exc
-
-        context.setdefault("_retrieval_backend", "qdrant")
-        return hits
 
     async def _handle_gate_pg_visibility(
         node_input: Any,
@@ -1086,13 +1029,11 @@ def build_retrieve_handlers(
         context["_multihop_terms"] = list(expansion_terms)
         tag_filters = context.get("tag_filters")
         hop_plan = QueryPlan(
-            raw_query=" ".join(expansion_terms),
+            raw_query=plan.raw_query,
             expanded_terms=list(expansion_terms),
-            std_code=None,
-            clause_no=None,
-            year=plan.year,
             intent=plan.intent,
             detected_tags=list(plan.detected_tags),
+            synonym_weights=dict.fromkeys(expansion_terms, 0.4),
         )
 
         store = _require_vector_store()
@@ -1175,7 +1116,7 @@ def build_retrieve_handlers(
         context: dict[str, Any],
     ) -> list[RecallHit]:
         """执行交叉编码精排，支持双端口输入 (QueryPlan, list[RecallHit]) 与外部模型网关。"""
-        limit = int(params.get("limit", 50))
+        limit = int(params.get("limit", 40))
         requested_model = str(params.get("model") or "").strip() or reranker_model
 
         if isinstance(node_input, list) and len(node_input) == 2 and isinstance(node_input[0], QueryPlan):
@@ -1262,7 +1203,6 @@ def build_retrieve_handlers(
         "query.route@1.0.0": _handle_query_route,
         "recall.bm25@1.0.0": _handle_recall_bm25,
         "recall.dense@1.0.0": _handle_recall_dense,
-        "recall.anchor@1.0.0": _handle_recall_anchor,
         "gate.pg_visibility@1.0.0": _handle_gate_pg_visibility,
         "fusion.rrf@1.0.0": _handle_fusion_rrf,
         "fusion.dbsf@1.0.0": _handle_fusion_dbsf,
@@ -1279,7 +1219,6 @@ def build_retrieve_handlers(
 __all__ = [
     "RETRIEVAL_OPERATOR_SPECS",
     "AmendsCoRecallCallback",
-    "AnchorRecallCallback",
     "EvidenceHydrateCallback",
     "HierarchyRefWalkCallback",
     "VisibilityGateCallback",

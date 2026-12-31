@@ -310,9 +310,6 @@ class QueryPlan:
 
     raw_query: str
     expanded_terms: list[str]
-    std_code: str | None = None
-    clause_no: str | None = None
-    year: int | None = None
     intent: str = "StandardHybrid"
     detected_tags: list[str] = field(default_factory=list)
     synonym_weights: dict[str, float] = field(default_factory=dict)

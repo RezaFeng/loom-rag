@@ -199,13 +199,14 @@ def test_fuse_adaptive_dbsf_and_cholesky_dpp() -> None:
     assert metrics["soft_boosted_count"] == 1
     assert fused_hits[0].chunk.chunk_uid == "c1"
 
-    # 验证单样本通道触发 RRF 平滑回退
+    # 验证单样本通道走局部容错（赋 0.85，不再全局连坐回退 RRF）
     small_hits, small_metrics = fuse_adaptive_dbsf(
         [[_make_hit("solo", "单条候选内容", 5.0, "bm25")]],
     )
-    assert small_metrics["fallback_rrf"] is True
-    assert small_metrics["method"] == "rrf"
+    assert small_metrics["fallback_rrf"] is False
+    assert small_metrics["method"] == "dbsf"
     assert [hit.chunk.chunk_uid for hit in small_hits] == ["solo"]
+    assert abs(small_hits[0].score - 0.85) < 1e-6
 
     # 验证 Cholesky DPP 惩罚高度雷同切块，同时保留 protected / is_amendment 置顶
     pinned_amend = _make_hit(

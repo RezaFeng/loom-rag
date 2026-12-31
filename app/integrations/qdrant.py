@@ -437,14 +437,17 @@ class QdrantHybridVectorStore:
             return HybridSearchBatchResult()
 
         client = self._get_client()
-        if not await client.collection_exists(target.collection):
-            return HybridSearchBatchResult()
-
-        replies = await client.query_batch_points(
-            collection_name=target.collection,
-            requests=requests,
-            consistency=models.ReadConsistencyType.ALL,
-        )
+        try:
+            replies = await client.query_batch_points(
+                collection_name=target.collection,
+                requests=requests,
+            )
+        except UnexpectedResponse as exc:
+            status_code = getattr(exc, "status_code", None)
+            err_lower = str(exc).lower()
+            if status_code == 404 or "not found" in err_lower or "doesn't exist" in err_lower:
+                return HybridSearchBatchResult()
+            raise
         dense_hits: list[tuple[str, float]] = []
         sparse_hits: list[tuple[str, float]] = []
         for channel, reply in zip(channels, replies, strict=True):

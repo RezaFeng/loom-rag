@@ -70,7 +70,7 @@ PR20–PR22 基线为 PostgreSQL 19、OpenSearch 3.10.1 与分离式 Qdrant；�
 ### 3.2 格式解码
 
 1. 检查文件签名、加密、ZIP 路径穿越和解压预算。
-2. 现代与旧版微软 Office（`.doc`/`.docx`/`.xls`/`.xlsx`/`.ppt`/`.pptx`）统一经 `office-oxide` 的 `from_bytes().to_ir()` 解码；`.xlsb`/`.ods` 由 `python-calamine` 解码。数字 PDF 由 `pypdfium2` 唯一取字与渲染，结合 `pdfplumber.find_tables()` 恢复矢量线框合并表并回填单元格文本；`pikepdf` 负责隐形层、加密与容器结构。HTML、Markdown、CSV、OFD 按格式选择轻量解析组件。
+2. 现代与旧版微软 Office（`.doc`/`.docx`/`.xls`/`.xlsx`/`.ppt`/`.pptx`）统一经 `office-oxide` 的 `from_bytes().to_ir()` 解码；`.xlsb`/`.ods` 由 `python-calamine` 解码。数字 PDF 由 `pypdfium2` 唯一取字与渲染，结合 `pdfplumber.find_tables()`（及针对 `>= 3` 条宽水平线带状区的受控三线表局部 `lines+text` 提取）恢复表格，随后剔除表内 rects 并在 `[0, 1000]` 坐标上运行优先贯通 X-Cut 的递归 XY-Cut 与三道行合并护栏（纵向对齐/上下标投影重叠、行高比 `<= 2.5` 拦截 45° 斜向水印、水平间隙上限）还原双栏阅读顺序；`pikepdf` 负责隐形层、加密与容器结构。HTML、Markdown、CSV、OFD 按格式选择轻量解析组件。
 3. OFD 专用适配器提取版面、图像和签章元数据，扫描页送内网视觉服务。
 
 4. **PDF 与图片零分支统一分页流**：
@@ -81,15 +81,15 @@ PR20–PR22 基线为 PostgreSQL 19、OpenSearch 3.10.1 与分离式 Qdrant；�
 
 1. **L2 页面级五维体检（单本 PDF 内按页微观分流）**：
    - **探针 1（隐形层与转曲检测）**：严格剥离 PDF 渲染模式 `Tr=3/7` 的陈旧不可见 OCR 层（存入 `LayerInvisible`）；统计长宽比 `< 12.0` 的非线框矢量闭合路径（`>= 150` 且可见字符 `< 20` 判为文字转曲页送 OCR）；单页路径 `> 50,000`（如嵌入 CAD 接线图）触发 OOM 熔断直接按 150 DPI 光栅化。
-   - **探针 2（4 层级联中文 CMap 乱码探针，`< 0.5ms/页`）**：① 查字体字典 `Type0 + Identity-H` 缺失 `/ToUnicode`；② 显式坏字符 `U+FFFD`/PUA/`(cid:)` 占比 `>= 3%`；③ **补齐中文盲区**：GB2312 一级常用字（3,755 字）覆盖率 `< 55%` 直接判乱码；④ 边界区间 `[55%, 78%]` 用 随包分发的 **2MB 静态 CJK Bigram 哈希表**测二元组命中率，`< 18%` 判为方正/WPS 汉字偏移乱码，按页丢弃原生层升级全页 OCR。
-   - **探针 3（斜向水印零损剥离）**：数字页按 OCG 水印图层 / Form XObject 复用 / 倾斜角 `[15°,75°]` + 半透明 + 跨页重复直接打标 `LayerBackground` 剔除；扫描页按浅灰中峰阈值定向抑制。
-   - **探针 4（投影方差歪斜角检测，8–15ms）**：仅对 `|θ| >= 0.8°` 且高信噪比页向外部 PaddleOCR 按需开启 `use_layout_deform / useDocOrientationClassify`，端正页关闭以省 20%–35% 外部延迟。
-   - **探针 5（红头/红章像素探针，3–5ms）**：在 600px 缩略图执行双空间掩膜 `(H∈[0,12]∪[166,179] ∧ S≥55 ∧ V≥50) ∧ (R-max(G,B)≥45)`，**仅对有红章页开启 `useSealRecognition: true`**，压黑字时并行 R 通道去红校验。
+   - **探针 2（中文与非 CJK CMap 乱码探针，`< 0.5ms/页`）**：① 显式坏字符 `U+FFFD`/PUA/`(cid:)` 及非空白 C0/C1 控制字符占比超阈判乱码；② GB2312 一级常用字（3,755 字）覆盖率 `< 55%` 直接判乱码；③ `cjk_count < 6` 且有效字符 `>= 8` 时，若 Latin-1/Extended 变音符占比 `>= 30%` 且缺乏正常 ASCII 英文词结构，直接判乱码按页升级视觉识别（纯 ASCII 英文段落零误报）。
+   - **探针 3（斜向水印隔离与跨页重复降级）**：行高比上限（`<= 2.5`）阻断 45° 斜向水印大框吞噬正文，独立水印文本跨页重复由既有 `_demote_running_furniture` 自动降级至 `LayerFurniture`；扫描页按视觉引擎策略处理。
+   - **探针 4（投影方差歪斜角检测，8–15ms）**：对普通扫描页（`decode_pdf` `render(scale=1.0).to_pil()` 即算即释，零 `page.image_bytes` 驻留）与乱码页（`vision.resolve` 光栅化时顺手探针）计算歪斜角，仅对 `|θ| >= 0.8°` 页按需开启外部 PaddleOCR 纠偏参数。
+   - **探针 5（红头/红章像素探针，3–5ms）**：直接消费内存 PIL 缩略图执行双空间掩膜，**仅对有红章页开启 `useSealRecognition: true`**，压黑字时并行 R 通道去红校验。
 2. **L3 元素/块级自触发精修 Pass（4 阶段线性 `PassRunner`，零重型 DAG）**：
    - `Stage 1 Normalize`：编码 NFC 归一、页眉页脚（Y 坐标带 + 跨页 SimHash）归入 `LayerFurniture`、水印归入 `LayerBackground`。
-   - `Stage 2 VisionEnrich`：连续扫描页区间合并（Range Coalescing），调度热插拔 `VisionProvider`（见第 4 章）并将结果无感写回 DOM。
+   - `Stage 2 VisionEnrich`：连续扫描页区间合并（Range Coalescing），调度热插拔 `VisionProvider`（见第 4 章）并将结果无感写回 DOM（临时光栅化 PNG 用完即释，不持久化至 `page.image_bytes`）。
    - `Stage 3 StructureRepair`：
-     - **跨页续表缝合**：5 重判据（显式 `续表` 标 / 首尾贴边无间隔 / 列宽对齐 / 表头兼容）拼接跨页表，自动剔除续页重复表头并修复跨页腰斩残行；
+     - **跨页续表缝合**：`window_runner` 专责显式 `续表`/`^`/`vmerge`，`structure.repair` 在页眉页脚降级后专责相邻跨页（`page_no == active_last_page + 1`，跳过孤立页码行）多级重复表头动态剥离（最长公共前导表头 `k in 0..3`）与贴边 X 对齐无表头几何续表，并按页记录 `page_bboxes` 供 `HybridChunker` 生成精确跨页 `prov_boxes`；
      - **定值单/试验表 KV+明细变点切分**：计算每行结构指纹（列数、奇偶列长度比、冒号键特征、数值列占比），在突变变点处将单一大表自动解耦为 `TitleBanner + KVHeader + MultiHeaderDetailGrid + KVFooter`，并将 `KVHeader`（变电站/主变号/保护型号）作为元数据作用域注入下部明细块；
      - **零 LLM 统一标题层级归一与自然退化树**：融合容器大纲/PDF 书签三级校验（`FULL/SKELETON/IGNORE`）+ 多族中英文条款正则投票（`第X章/节/条`、`1.1.1`、`（一）`）+ 排版字号聚类 + 伪层级退化守卫 + 代价最优折叠留存 `key_items`。**取消“建树 vs 不建树”业务开关**：300 页安规自然长成 4–5 层深树，3 页通知自然退化为 1 层浅树，Excel/PPT 自然形成 `Workbook→Sheet→Table` / `Deck→Slide` 树。
    - `Stage 4 SemanticEnrich`：提取跨条款/跨标准显式引用边（`CITES`/`AMENDS`/`SUPERSEDES`）与零内置词表动态骨架打标（见第 5 章）。
@@ -179,26 +179,22 @@ PR21–PR22 基线暂存 OpenSearch 映射，**[PR23](specs/PR23-qdrant-single-e
 
 词法、向量、补召回和跨库检索逐库固定获授权的租户、知识库、代际与过滤条件。向量命中按稳定 ID 批量取回正文并核验构建。沿用有限候选集的 PG 门控，最终证据再次复核版本和授权。跨引擎按同一问集校准融合策略，历史模式单独授权。
 
-### 7.2 Haystack AsyncPipeline 十步检索模板
+### 7.2 Haystack AsyncPipeline 无特权混合检索模板（PR25 收口）
 
-1. **`QueryAnalyzeOp`（`< 5ms` 零 LLM）**：以跨行业通用正则提取文号、条款号、年份；按 `(tenant_id, kb_id)` 从 PG `kb_concepts` 加载受控同义词表执行带衰减权重扩展并注入查询侧稀疏向量（PR23 同步退役原 OpenSearch IK 热更遗留的 `legacy_subtokens` 碎词补丁）。
-2. **`LightweightRouterOp`（零 LLM 四级分流）**：分为 `ExactAnchor`（点名文号/条款）、`StandardHybrid`（常规）、`TabularQuery`（表格过滤/统计）、`DeepMultiHop`（跨文档归因）。
-3. **`ParallelRecallOp`（`AsyncPipeline` 并行扇出）**：单次 `HybridVectorStore.search_hybrid`（Qdrant `query_batch_points`）并发拉取 `dense` 语义与 `sparse`（中文单双字 + 扩展同义词 + 标题拼音）IDF 词法候选（严格下推租户、代际与显式 `tag_filters` 同维度 OR / 跨维度 AND 过滤），点名文号/条款时同步从 PG `kb_chunk_evidences` 拉取精确锚点保送池（`Protected Pool`）。
-4. **`PGPrimaryKeyGateOp`（`~2.6ms` 门控与延迟回读合一）**：按融合前后的有限候选 ID 集合单次联查 PG `kb_active_pointers`、`kb_documents` 与 `kb_chunk_evidences`，同步剔除已删/旧版/废止幽灵块并延迟回读 Top-K 正文、页码与 BBox 坐标。
-5. **`AdaptiveHybridFusionOp`（锚点保送 + DBSF 归一化 + Margin 动态加权）**：
-   - 精确匹配用户指定文号+条款号的现行块进入 `Protected` 保送集；
-   - 各路分数经 **DBSF 3-Sigma 分布归一化**统一映射至 `[0, 1]`：
+1. **`QueryAnalyzeOp`（`< 5ms` 零 LLM）**：按 `(tenant_id, kb_id)` 从 PG `kb_concepts` 加载受控同义词表（大小写不敏感 + 英文词边界统一复用 `app/utils/` 匹配器）执行带衰减权重扩展并注入查询侧稀疏向量（PR25 彻底退役 `recall.anchor@1.0.0` 与 `ExactAnchor` 规则特权通道，改由无状态稀疏编码器的 NFKC/破折号归一、两级 ASCII 子词派生与汉字↔数字跨界词项在双路混合检索中自然稳拿跨行业文号与红头文件 Top-1）。
+2. **`LightweightRouterOp`（零 LLM 三级分流）**：分为 `StandardHybrid`（常规与文号/条款混合查询）、`TabularQuery`（表格过滤/统计）、`DeepMultiHop`（跨文档归因）。
+3. **`ParallelRecallOp`（`AsyncPipeline` 并行扇出）**：单次 `HybridVectorStore.search_hybrid`（Qdrant `query_batch_points`，省去前置 `collection_exists` RPC 且在线读不强制 `ReadConsistencyType.ALL`）并发拉取 `dense` 语义与 `sparse`（中文单双字 + 两级 ASCII 子词 + 汉字↔数字跨界词 + 扩展同义词 + 标题拼音）IDF 词法候选（严格下推租户、代际与显式 `tag_filters` 同维度 OR / 跨维度 AND 过滤）。
+4. **`PureEqualDBSFOp`（纯净等权 3-Sigma DBSF 融合）**：
+   - 各非空连续召回通道经 **3-Sigma 分布归一化**统一映射至 `[0, 1]` 并等权平均（PR25 删除 QuDAR 动态权重补丁，单路局部容错互不连坐：单命中且分 `> 0` 赋 `0.85`，零方差保序衰减 `max(0.30, 0.60 - 0.005 * rank_idx)`）：
      $$\hat{s}_k(d) = \text{clamp}\left(\frac{s_k(d) - (\mu_k - 3\sigma_k)}{6\sigma_k},\ 0,\ 1\right)$$
-   - 基于头部置信度陡峭度 $\Delta_k = \hat{s}_{k,(1)} - \hat{s}_{k,(10)}$（借鉴 ACL'26 `QuDAR`）动态调整 $w_{\text{sparse}}$ 与 $w_{\text{dense}}$；
    - **中立排序纪律（[PR24](specs/PR24-configurable-taxonomy-agent-facets.md)）**：严禁在底座融合层对特定文档类别（如规程 vs 周报）写死固定提权或降权偏置；业务文档范围定位由上游智能体依据 `kb_list_kbs` 标签地图与检索响应 `facets` 分面分布，通过显式 `tag_filters` 完成。
+5. **`PGPrimaryKeyGateOp`（`~2.6ms` 门控与延迟回读合一）**：按融合后的有限候选 ID 集合单次联查 PG `kb_active_pointers`、`kb_documents` 与 `kb_chunk_evidences`，同步剔除已删/旧版/废止幽灵块并延迟回读正文、页码与 BBox 坐标。
 6. **`HierarchyAndRefWalkOp`（上下文重构与合规安全防线）**：
-   - 同父子块命中超阈值自动上卷父条款，深层条款自动补全父章总则导言；
-   - 沿 `kb_doc_references` 执行 1–2 跳 **`RefWalk` 引用闭包**拉取被引用的条款/附表；
+   - 同父子块命中超阈值自动上卷父条款，深层条款通过单次批量 `(build_uid, node_id)` SQL 补全父章总则导言（消除 N+1 查询）；
+   - 沿 `kb_doc_references` 执行 1–2 跳 **`RefWalk` 引用闭包**拉取被引用的条款/附表（条款匹配强制数字点号边界，杜绝 `1.1` 误配 `11.1`）；
    - **安全生产强保障**：只要命中条款挂有有效的 `AMENDS` 局部修订通知，**强制置顶共召回**，绝不把生产安全寄托于大模型自觉追查！
-7. **`StatMultiHopOp`（仅 `DeepMultiHop` 首轮置信度低时触发）**：借鉴 SAG2 零 LLM 统计扩展，从高分种子抽取高 IDF 实体短语并发补查一轮 `AND` 交错召回。
-8. **`CrossEncoderRerankOp`**：调用内网 Reranker 对 Top-50 精排，**硬卡 `450ms` 超时**，超时/熔断无缝回退至融合排序。
-9. **`CholeskyDPPOp`（`< 1ms` 矩阵运算）**：对 Top-K 执行局部贪心 Cholesky DPP 多样性重排，防止同一文档雷同段落霸榜。
-10. **`DualCitationPackOp`**：组装精简文本给 LLM（仅带 3-token `[ref:c1]` 短锚点），将完整 `doc_id`、现行/废止标识、`page_no`、`prov_boxes` 高亮坐标与 RustFS 预签名原页截图 URL 放入独立旁路结构 `_meta.citations` 直达前端 UI。
+7. **`CrossEncoderRerankOp`（40 窗口 3 段保底配额）**：调用内网 Reranker 对 Top-40 精排（硬上限 `64`，**硬卡 `450ms` 超时**），送审窗口按“修订/保护（最多占半窗）→ `is_ref_walk` 等扩展证据保底（`>= max(4, W // 4)`）→ 主召回高分补满”三段组装，超时/熔断无缝回退至融合排序。
+8. **`DualCitationPackOp`**：组装精简文本给 LLM（仅带 3-token `[ref:c1]` 短锚点），将完整 `doc_id`、现行/废止标识、`page_no`、`prov_boxes` 高亮坐标与 RustFS 预签名原页截图 URL 放入独立旁路结构 `_meta.citations` 直达前端 UI。（注：`recall.stat_multihop@1.0.0` 与 `rank.dpp@1.0.0` 已从默认模板移出，修复后保留为自定义方案可选注册算子。）
 
 ---
 
@@ -252,7 +248,7 @@ PR21–PR22 基线暂存 OpenSearch 映射，**[PR23](specs/PR23-qdrant-single-e
 | **`kb_verify_process`**（PR 11 目标） | 确定性业务流程与合规规则校验 | `process_code`, `current_stage`, `proposed_action`, `actor_role`, `facts`, `kb_ids[]` | 纯 Python 确定性代码求值（零 LLM、毫秒级）；校验多前置会签条件、跨文档子流程挂接与“细则覆盖总则”规则，返回 `VERIFIED`/`BLOCKED`/`NEEDS_INPUT`/`REQUIRES_APPROVAL` + `explain` + 原文引用 + `audit_id`（`ADVISORY` 规则仅告警不硬拦）。 |
 
 ### 10.3 白盒诊断与测试控制台专用 REST 接口（仅 `KB_ENABLE_CONSOLE=true` 或内网管理鉴权放行）
-- **`POST /v1/retrieve` 扩展参数 `debug_trace: true`**：在响应中附带 `trace.stages[]`，逐算子返回 `stage_name`、`duration_ms`、词法/同义词扩展词、各路原始分与 DBSF 归一化分、QuDAR 动态权重 $(w_{\text{bm25}}, w_{\text{dense}})$、标签 Soft Boost 乘数、`RefWalk` 与 `AMENDS` 补召回列表、Rerank 前后名次位移及 Cholesky DPP 剔除明细。
+- **`POST /v1/retrieve` 扩展参数 `debug_trace: true`**：在响应中附带 `trace.stages[]`，逐算子返回 `stage_name`、`duration_ms`、词法/同义词扩展词、各路原始分与纯净等权 DBSF 归一化分、标签 Soft Boost 乘数、`RefWalk` 与 `AMENDS` 补召回列表、Rerank 前后名次位移及可选算子诊断明细。
 - **`GET /v1/documents/{doc_id}/dom`**：读取统一 DOM 目录树、5 级 `ContentLayer` 节点分布、表格 KV+明细拆解结构及 `Warnings` / 页级微观探针路由轨迹。
 - **`GET /v1/documents/{doc_id}/chunks`**：分页拉取该文档经 `HybridChunker` 生成的全部检索块（含 `heading_path`、`tag_facets`、`prov_boxes`、Token 数）。
 - **`GET /v1/documents/{doc_id}/pages/{page_no}/preview`**：按需从 RustFS Indexed ZIP64 `DocPack`（或流式 `pdfium-cli`）返回单页预览图，供前端叠加绘制 BBox 高亮框。
@@ -302,7 +298,7 @@ PR21–PR22 基线暂存 OpenSearch 映射，**[PR23](specs/PR23-qdrant-single-e
 3. **10 算子混合检索白盒瀑布流沙盘（Retrieval Pipeline Debugger）**：
    - 支持切换 `/v1/retrieve`（开启 `debug_trace: true`）与 `/v1/dify/retrieval` 协议，配置 `top_k`、`include_abolished` 与显式 `tag_facets` 过滤；
    - 左侧输出带 `[ref:c1]` 锚点的最终结果与 `facets` 分面分布（悬浮/点击 `[ref:c1]` 由 Base UI `PreviewCard` / `Sheet` 丝滑弹出原页截图并高亮对应 `BBox`，并醒目展示置顶注入的 **`AMENDS` 局部修订警示卡**）；
-   - 右侧以 `@animate-ui/react/primitives/base-ui/accordion` 展开 **10 算子耗时与中间态瀑布流**：对比 BM25/Dense 原始分 → DBSF 归一化分 → QuDAR Margin 动态权重 → 标签 Soft Boost → `RefWalk` 引用补召回 → Rerank 名次位移 → Cholesky DPP 剔除项。
+   - 右侧以 `@animate-ui/react/primitives/base-ui/accordion` 展开 **检索算子耗时与中间态瀑布流**：对比 BM25/Dense 原始分 → 纯净等权 DBSF 归一化分 → 标签 Soft Boost → `RefWalk` 引用补召回 → `AMENDS` 共召回 → Rerank 名次位移。
 4. **原生 MCP 工具交互调测台（MCP Tool Playground）**：
    - **单工具协议调测模式**：内置无状态 MCP `Streamable HTTP` 客户端，提供表单化调用 `kb_list_kbs`、`kb_search`、`kb_inspect_doc`、`kb_read`（一键沿 HMAC `next_cursor` 翻页并校验版本失效提示）与 `kb_query_table`（可视化拼装 JSON 过滤聚合 DSL，校验模糊列名纠偏与 `summary_stats`），双栏对比“送给上游智能体的精简正文 Token 数”与“旁路 `_meta.citations` 坐标 JSON（基于 Animate UI `CodeBlock` + `CopyButton`）”。
    - **产品边界说明**：多轮对话、智能体 ReAct 编排与最终答案生成由上游智能体平台（如 Loom / Dify）承担，本控制台不内置聊天问答模块。

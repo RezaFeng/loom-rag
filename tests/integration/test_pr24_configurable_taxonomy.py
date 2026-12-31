@@ -321,7 +321,7 @@ tags:
                     model_gateway=embed,
                     settings=cfg,
                 )
-                assert red_ret["intent"] == "ExactAnchor"
+                assert red_ret["intent"] == "StandardHybrid"
                 assert red_ret["evidences"][0]["doc_uid"] == doc_safety_uid
 
                 dlt_ret = await execute_retrieval(
@@ -335,7 +335,7 @@ tags:
                     model_gateway=embed,
                     settings=cfg,
                 )
-                assert dlt_ret["intent"] == "ExactAnchor"
+                assert dlt_ret["intent"] == "StandardHybrid"
                 assert dlt_ret["evidences"][0]["doc_uid"] == doc_std_uid
 
                 # 抽取候选并转正“全封闭组合电器 <-> GIS”，不重建索引在真实 Qdrant 上经稀疏向量命中 doc_std_uid（正文仅含“全封闭组合电器”不含“GIS”）

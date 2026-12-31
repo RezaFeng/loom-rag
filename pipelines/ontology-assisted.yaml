@@ -59,18 +59,9 @@ nodes:
     timeout_ms: 1000
     on_unavailable:
       use: amended
-  - id: ranked
-    op: rank.dpp@1.0.0
-    from: applicable
-    with:
-      top_k: 16
-      relevance_weight: 0.75
-    timeout_ms: 450
-    on_unavailable:
-      use: applicable
   - id: evidence
     op: evidence.pack@1.0.0
-    from: ranked
+    from: applicable
     with:
       top_k: 8
       max_tokens: 3500

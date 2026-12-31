@@ -41,7 +41,6 @@ from app.profiles.policies import (
     POLICY_CURRENT_VERSION,
     POLICY_SOURCE_REQUIRED,
 )
-from app.retrieval.hybrid_recall import score_anchor_candidates
 from app.services.publication.indexer import build_chunk_doc_id
 from tests.fakes import InMemoryHybridVectorStore
 from tests.fakes.docpack_helper import index_test_chunks
@@ -54,7 +53,6 @@ _EXPECTED_RETRIEVAL_OP_IDS: tuple[str, ...] = (
     "query.route@1.0.0",
     "recall.bm25@1.0.0",
     "recall.dense@1.0.0",
-    "recall.anchor@1.0.0",
     "gate.pg_visibility@1.0.0",
     "fusion.rrf@1.0.0",
     "fusion.dbsf@1.0.0",
@@ -184,10 +182,10 @@ def _build_hydrate_cb(chunks: Sequence[ChunkRecord]) -> Any:
 # ---------------------------------------------------------------------------
 
 
-def test_admin_operators_endpoint_exposes_all_15_retrieval_operators(isolated_db: Path) -> None:
-    """验证 GET /v1/admin/operators?kind=retrieve 完整返回 15 个检索算子及契约、预算与失败语义。"""
+def test_admin_operators_endpoint_exposes_all_14_retrieval_operators(isolated_db: Path) -> None:
+    """验证 GET /v1/admin/operators?kind=retrieve 完整返回 14 个检索算子及契约、预算与失败语义。"""
     del isolated_db
-    assert len(RETRIEVAL_OPERATOR_SPECS) == 15
+    assert len(RETRIEVAL_OPERATOR_SPECS) == 14
     assert {spec.op_id for spec in RETRIEVAL_OPERATOR_SPECS} == set(_EXPECTED_RETRIEVAL_OP_IDS)
 
     app = create_app(BaseConfig(ENV="test"))
@@ -196,7 +194,7 @@ def test_admin_operators_endpoint_exposes_all_15_retrieval_operators(isolated_db
         assert resp.status_code == 200
         payload = resp.json()["data"]
 
-    assert len(payload) >= 15
+    assert len(payload) >= 14
     by_id = {item["op_id"]: item for item in payload}
     assert set(_EXPECTED_RETRIEVAL_OP_IDS).issubset(set(by_id.keys()))
 
@@ -225,8 +223,8 @@ def test_compiler_validation_40031_40032_and_yaml_digest_parity() -> None:
 
     # 1. YAML 与 Python 模板编译摘要严格一致
     template_pairs = (
-        ("enterprise-hybrid.yaml", DEFAULT_HYBRID_RETRIEVE_PIPELINE, 13),
-        ("lexical-fast.yaml", DEFAULT_LEXICAL_RETRIEVE_PIPELINE, 8),
+        ("enterprise-hybrid.yaml", DEFAULT_HYBRID_RETRIEVE_PIPELINE, 10),
+        ("lexical-fast.yaml", DEFAULT_LEXICAL_RETRIEVE_PIPELINE, 6),
     )
     for filename, py_template, expected_nodes in template_pairs:
         yaml_text = (_PIPELINES_DIR / filename).read_text(encoding="utf-8")
@@ -337,7 +335,7 @@ def test_compiler_validation_40031_40032_and_yaml_digest_parity() -> None:
 
 
 def test_query_analyze_and_query_route_operators() -> None:
-    """验证 query.analyze@1.0.0 与 query.route@1.0.0 的文号/条款/同义词解析、四级路由及显式覆写。"""
+    """验证 query.analyze@1.0.0 与 query.route@1.0.0 的同义词解析、三级路由及显式覆写。"""
     handlers = build_retrieve_handlers()
     analyze = handlers["query.analyze@1.0.0"]
     route = handlers["query.route@1.0.0"]
@@ -347,15 +345,12 @@ def test_query_analyze_and_query_route_operators() -> None:
     }
     plan = analyze("ISO/IEC 27001-2025 第4.2条 认证与审计日志要求", {}, ctx)
     assert isinstance(plan, QueryPlan)
-    assert plan.std_code == "ISO/IEC_27001"
-    assert plan.clause_no == "4.2"
-    assert plan.year == 2025
     assert "双因素鉴权" in plan.expanded_terms
     assert plan.synonym_weights["双因素鉴权"] == pytest.approx(0.75)
     assert ctx["_query_plan"] is plan
 
-    routed_exact = route(plan, {}, ctx)
-    assert routed_exact.intent == "ExactAnchor"
+    routed_std = route(plan, {}, ctx)
+    assert routed_std.intent == "StandardHybrid"
 
     routed_override = route(plan, {"override_intent": "DeepMultiHop"}, ctx)
     assert routed_override.intent == "DeepMultiHop"
@@ -370,8 +365,8 @@ def test_query_analyze_and_query_route_operators() -> None:
     assert std_plan.intent == "StandardHybrid"
 
 
-def test_recall_bm25_dense_and_anchor_handlers() -> None:
-    """PR23: 验证 recall.bm25 / recall.dense / recall.anchor 单引擎 Qdrant + PG 证据召回与无引擎 fail-closed。"""
+def test_recall_bm25_and_dense_handlers() -> None:
+    """PR23/PR25: 验证 recall.bm25 / recall.dense 单引擎 Qdrant + PG 证据召回（含文号自然 Top-1）与无引擎 fail-closed。"""
     fake_vs = InMemoryHybridVectorStore()
     c_active_title = _make_chunk(
         "chk-title",
@@ -406,22 +401,10 @@ def test_recall_bm25_dense_and_anchor_handlers() -> None:
     all_chunks = [c_active_title, c_active_body, c_stale_v1]
     asyncio.run(index_test_chunks(fake_vs, tenant_id="t-unit", kb_id="kb-unit", chunks=all_chunks))
 
-    async def _anchor_cb(
-        plan: QueryPlan,
-        limit: int,
-        tag_filters: Sequence[str],
-        exclude_build_uids: Sequence[str],
-    ) -> list[RecallHit]:
-        del tag_filters
-        excluded = set(exclude_build_uids)
-        candidates = [c for c in all_chunks if c.build_uid not in excluded]
-        return score_anchor_candidates(candidates, plan, limit=limit)
-
-    # 1. Qdrant 稀疏 BM25 / 稠密 Dense / PG Anchor + exclude_build_uids(must_not)
+    # 1. Qdrant 稀疏 BM25 / 稠密 Dense + exclude_build_uids(must_not)
     vs_handlers = build_retrieve_handlers(
         vector_store=fake_vs,
         evidence_hydrate_callback=_build_hydrate_cb(all_chunks),
-        anchor_recall_callback=_anchor_cb,
     )
     ctx_base: dict[str, Any] = {
         "tenant_id": "t-unit",
@@ -442,11 +425,12 @@ def test_recall_bm25_dense_and_anchor_handlers() -> None:
     assert dense_hits
     assert all(h.chunk.build_uid in {"build-v2", "build-b-v2"} for h in dense_hits)
 
-    plan_anchor = vs_handlers["query.analyze@1.0.0"]("ISO/IEC 27001-2025 第4.2条", {}, ctx_base)
-    anchor_hits = asyncio.run(vs_handlers["recall.anchor@1.0.0"](plan_anchor, {"limit": 10}, ctx_base))
-    assert len(anchor_hits) == 1
-    assert anchor_hits[0].chunk.chunk_uid == "chk-body"
-    assert anchor_hits[0].protected is True
+    # 无特权锚点通道，直接经语言级稀疏召回稳拿标准文号+条款号 Top-1
+    ctx_code = dict(ctx_base)
+    plan_code = vs_handlers["query.analyze@1.0.0"]("ISO/IEC 27001-2025 第4.2条", {}, ctx_code)
+    code_hits = asyncio.run(vs_handlers["recall.bm25@1.0.0"](plan_code, {"limit": 10}, ctx_code))
+    assert code_hits
+    assert code_hits[0].chunk.chunk_uid == "chk-body"
 
     # 2. 无向量引擎时强制 fail-closed 抛 503/50310（零本地兜底）
     no_gw_handlers = build_retrieve_handlers(vector_store=None)

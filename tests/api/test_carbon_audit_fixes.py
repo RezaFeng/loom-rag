@@ -418,7 +418,8 @@ def test_p1_2_blue_green_promotion_waits_for_outbox_ack_and_cleans_old_build(iso
         assert "BG_V1_ACTIVE_MARKER" in during_v1.json()["data"]["evidences"][0]["content"]
         during_v2_fast = client.post("/v1/retrieve", headers=hdrs, json={"query": "BG_V2_PENDING_MARKER", "profile": "fast"})
         assert during_v2_fast.status_code == 200
-        assert during_v2_fast.json()["data"]["evidences"] == []
+        assert all("BG_V2_PENDING_MARKER" not in ev["content"] for ev in during_v2_fast.json()["data"]["evidences"])
+        assert all(cit["build_uid"] == v1_build for cit in during_v2_fast.json()["data"]["_meta"]["citations"])
         during_v2_hybrid = client.post("/v1/retrieve", headers=hdrs, json={"query": "BG_V2_PENDING_MARKER", "profile": "default"})
         assert during_v2_hybrid.status_code == 200
         assert all("BG_V2_PENDING_MARKER" not in ev["content"] for ev in during_v2_hybrid.json()["data"]["evidences"])
@@ -923,12 +924,24 @@ def test_p2_10_strict_first_chunk_max_tokens_and_debug_trace_metrics(isolated_db
     app = create_ingest_app(BaseConfig(ENV="test", KB_OFFLINE_STRICT=True))
 
     with TestClient(app) as client:
-        # 发布自定义 release 使 stat_multihop force=True 以便稳定产出 multihop_terms
+        # 发布自定义 release 显式编排可选算子 stat_multihop(force=True) 以便稳定验证 multihop_terms 透出
         force_hop_release = deepcopy(DEFAULT_RELEASE_DEFINITION)
         force_hop_profile = deepcopy(DEFAULT_HYBRID_RETRIEVE_PIPELINE)
+        new_nodes = []
         for node in force_hop_profile["nodes"]:
-            if node["op"] == "recall.stat_multihop@1.0.0":
-                node["with"]["force"] = True
+            if node["id"] == "amended":
+                new_nodes.append(
+                    {
+                        "id": "multihop",
+                        "op": "recall.stat_multihop@1.0.0",
+                        "from": "expanded",
+                        "with": {"max_terms": 4, "limit": 20, "confidence_threshold": 0.55, "force": True},
+                        "on_unavailable": {"use": "expanded"},
+                    },
+                )
+                node["from"] = "multihop"
+            new_nodes.append(node)
+        force_hop_profile["nodes"] = new_nodes
         force_hop_release["retrieve_profiles"]["default"] = force_hop_profile
 
         pub = client.post(

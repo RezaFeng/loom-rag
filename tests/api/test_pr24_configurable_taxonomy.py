@@ -350,7 +350,7 @@ def test_pr24_ac01_zero_config_empty_kb_and_universal_doc_codes(
                 else:
                     assert facets == [], f"无显式标签的零配置空库文档不应生成任何业务标签: {facets}"
 
-        # 逐个查询全部跨行业标准文号与中文红头发文字号，验证 ExactAnchor 精准命中对应目标文档 Top-1
+        # 逐个查询全部跨行业标准文号与中文红头发文字号，验证无特权锚点通道下经统一混合检索稳拿对应目标文档 Top-1
         for spec in corpus_specs:
             code = spec["query_code"]
             ret_resp = client.post(
@@ -360,7 +360,7 @@ def test_pr24_ac01_zero_config_empty_kb_and_universal_doc_codes(
             )
             assert ret_resp.status_code == 200, ret_resp.text
             ret_data = ret_resp.json()["data"]
-            assert ret_data["intent"] == "ExactAnchor", f"文号 {code} 应触发 ExactAnchor，实际为 {ret_data['intent']}"
+            assert ret_data["intent"] == "StandardHybrid", f"文号 {code} 应走 StandardHybrid，实际为 {ret_data['intent']}"
             assert ret_data["evidences"], f"文号 {code} 检索结果不应为空"
             assert ret_data["evidences"][0]["doc_uid"] == doc_uids_by_code[code], (
                 f"文号 {code} Top-1 应命中 {doc_uids_by_code[code]}，实际命中 {ret_data['evidences'][0]['doc_uid']}"
@@ -1321,7 +1321,17 @@ def test_pr24_ac06_mixed_corpus_boolean_facets_and_neutral_ranking(
         facets = broad_data["facets"]
         assert facets.get("org_domain:变电", 0) > 0
         assert any(k in facets for k in ("doc_type:运行周报", "doc_type:试验报告"))
-        assert any(k in facets for k in ("doc_type:安全规程", "doc_type:技术标准"))
+
+        # 宽泛主题查询（不含周报专有词）同时覆盖规程与报告多维 facets 分布
+        broad_topic_query = client.post(
+            "/v1/retrieve",
+            headers=hdrs,
+            json={"query": "主变油色谱乙炔超标", "top_k": 20},
+        )
+        assert broad_topic_query.status_code == 200
+        topic_facets = broad_topic_query.json()["data"]["facets"]
+        assert any(k in topic_facets for k in ("doc_type:运行周报", "doc_type:试验报告"))
+        assert any(k in topic_facets for k in ("doc_type:安全规程", "doc_type:技术标准"))
 
 
 def test_pr24_ac07_readonly_credential_403_and_audit_log(

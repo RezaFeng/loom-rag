@@ -775,6 +775,15 @@ def chunk_unified_dom(
             batch_len = len(batch_rows)
             batch_page_slice = data_row_pages[data_offset : data_offset + batch_len] if data_row_pages else []
             distinct_pages = sorted(set(batch_page_slice))
+            page_bboxes = node.meta.get("page_bboxes") if isinstance(node.meta, dict) else None
+
+            def _bbox_for_page(pno: int, _page_bboxes: Any = page_bboxes, _default_bbox: Sequence[int] = node.bbox) -> list[int]:
+                if isinstance(_page_bboxes, dict):
+                    raw_box = _page_bboxes.get(str(pno))
+                    if isinstance(raw_box, (list, tuple)) and len(raw_box) == 4:
+                        return [int(raw_box[0]), int(raw_box[1]), int(raw_box[2]), int(raw_box[3])]
+                return list(_default_bbox)
+
             if len(distinct_pages) > 1:
                 batch_nodes = [
                     DOMNode(
@@ -786,7 +795,7 @@ def chunk_unified_dom(
                         level=node.level,
                         layer=node.layer,
                         page_no=pno,
-                        bbox=list(node.bbox),
+                        bbox=_bbox_for_page(pno),
                         precision=node.precision,
                     )
                     for pno in distinct_pages
@@ -802,7 +811,7 @@ def chunk_unified_dom(
                         level=node.level,
                         layer=node.layer,
                         page_no=distinct_pages[0],
-                        bbox=list(node.bbox),
+                        bbox=_bbox_for_page(distinct_pages[0]),
                         precision=node.precision,
                     ),
                 ]

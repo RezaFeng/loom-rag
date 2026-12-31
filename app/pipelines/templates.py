@@ -324,21 +324,11 @@ DEFAULT_HYBRID_RETRIEVE_PIPELINE: dict[str, Any] = {
             "on_unavailable": "skip",
         },
         {
-            "id": "anchor",
-            "op": "recall.anchor@1.0.0",
-            "from": "routed",
-            "with": {
-                "limit": 20,
-            },
-            "on_unavailable": "skip",
-        },
-        {
             "id": "fused",
             "op": "fusion.dbsf@1.0.0",
             "from": [
                 "lexical",
                 "semantic",
-                "anchor",
             ],
             "with": {
                 "k": 60,
@@ -360,22 +350,9 @@ DEFAULT_HYBRID_RETRIEVE_PIPELINE: dict[str, Any] = {
             },
         },
         {
-            "id": "multihop",
-            "op": "recall.stat_multihop@1.0.0",
-            "from": "expanded",
-            "with": {
-                "max_terms": 4,
-                "limit": 20,
-                "confidence_threshold": 0.55,
-            },
-            "on_unavailable": {
-                "use": "expanded",
-            },
-        },
-        {
             "id": "amended",
             "op": "policy.amends_co_recall@1.0.0",
-            "from": "multihop",
+            "from": "expanded",
         },
         {
             "id": "reranked",
@@ -385,7 +362,7 @@ DEFAULT_HYBRID_RETRIEVE_PIPELINE: dict[str, Any] = {
                 "amended",
             ],
             "with": {
-                "limit": 50,
+                "limit": 40,
             },
             "timeout_ms": 450,
             "on_unavailable": {
@@ -393,22 +370,9 @@ DEFAULT_HYBRID_RETRIEVE_PIPELINE: dict[str, Any] = {
             },
         },
         {
-            "id": "ranked",
-            "op": "rank.dpp@1.0.0",
-            "from": "reranked",
-            "with": {
-                "top_k": 16,
-                "relevance_weight": 0.75,
-            },
-            "timeout_ms": 450,
-            "on_unavailable": {
-                "use": "reranked",
-            },
-        },
-        {
             "id": "evidence",
             "op": "evidence.pack@1.0.0",
-            "from": "ranked",
+            "from": "reranked",
             "with": {
                 "top_k": 8,
                 "max_tokens": 3500,
@@ -443,29 +407,9 @@ DEFAULT_LEXICAL_RETRIEVE_PIPELINE: dict[str, Any] = {
             },
         },
         {
-            "id": "anchor",
-            "op": "recall.anchor@1.0.0",
-            "from": "routed",
-            "with": {
-                "limit": 20,
-            },
-            "on_unavailable": "skip",
-        },
-        {
-            "id": "fused",
-            "op": "fusion.rrf@1.0.0",
-            "from": [
-                "lexical",
-                "anchor",
-            ],
-            "with": {
-                "k": 60,
-            },
-        },
-        {
             "id": "visible",
             "op": "gate.pg_visibility@1.0.0",
-            "from": "fused",
+            "from": "lexical",
         },
         {
             "id": "amended",
@@ -576,22 +520,9 @@ DEFAULT_ONTOLOGY_RETRIEVE_PIPELINE: dict[str, Any] = {
             },
         },
         {
-            "id": "ranked",
-            "op": "rank.dpp@1.0.0",
-            "from": "applicable",
-            "with": {
-                "top_k": 16,
-                "relevance_weight": 0.75,
-            },
-            "timeout_ms": 450,
-            "on_unavailable": {
-                "use": "applicable",
-            },
-        },
-        {
             "id": "evidence",
             "op": "evidence.pack@1.0.0",
-            "from": "ranked",
+            "from": "applicable",
             "with": {
                 "top_k": 8,
                 "max_tokens": 3500,

@@ -274,7 +274,7 @@ def build_hybrid_vector_point(
     """将 ChunkRecord 转换为严格零正文的 HybridVectorPoint（稠密 + 中文稀疏 + 标量过滤）。"""
     point_id = build_chunk_doc_id(chunk.build_uid, chunk.chunk_index)
     sparse_vec = encode_document_sparse_terms(
-        chunk.chunk_text,
+        chunk.raw_text or chunk.chunk_text,
         doc_title=chunk.doc_title,
         heading_path=chunk.heading_path,
         enable_title_pinyin=enable_title_pinyin,
@@ -374,7 +374,7 @@ async def index_and_verify_build(
     for chunk in chunk_list:
         pid = build_chunk_doc_id(build_uid, chunk.chunk_index)
         expected[pid] = int(chunk.chunk_index)
-        if encode_document_sparse_terms(chunk.chunk_text, doc_title=chunk.doc_title, heading_path=chunk.heading_path):
+        if encode_document_sparse_terms(chunk.raw_text or chunk.chunk_text, doc_title=chunk.doc_title, heading_path=chunk.heading_path):
             non_empty_sparse_ids.add(pid)
     if len(expected) != len(chunk_list):
         raise ValueError("构建包含重复块序号")
@@ -502,8 +502,8 @@ async def index_and_verify_build(
             doc_version=int(doc_version),
             generation=int(generation),
             build_uid=build_uid,
-            chunks=selected_chunks,
-            only_point_ids=selected_set if only_doc_ids is not None else None,
+            chunks=chunk_list,
+            only_point_ids=None,
         )
         await db.commit()
     else:
@@ -516,8 +516,8 @@ async def index_and_verify_build(
                 doc_version=int(doc_version),
                 generation=int(generation),
                 build_uid=build_uid,
-                chunks=selected_chunks,
-                only_point_ids=selected_set if only_doc_ids is not None else None,
+                chunks=chunk_list,
+                only_point_ids=None,
             )
             await write_db.commit()
 

@@ -14,22 +14,9 @@ nodes:
     from: routed
     with:
       limit: 60
-  - id: anchor
-    op: recall.anchor@1.0.0
-    from: routed
-    with:
-      limit: 20
-    on_unavailable: skip
-  - id: fused
-    op: fusion.rrf@1.0.0
-    from:
-      - lexical
-      - anchor
-    with:
-      k: 60
   - id: visible
     op: gate.pg_visibility@1.0.0
-    from: fused
+    from: lexical
   - id: amended
     op: policy.amends_co_recall@1.0.0
     from: visible

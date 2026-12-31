@@ -251,15 +251,10 @@ def _open_pillow_image_bounded(image_bytes: bytes, *, max_pixels: int = DEFAULT_
         Image.MAX_IMAGE_PIXELS = prev_limit
 
 
-def probe_image_red_seal(image_bytes: bytes) -> tuple[bool, float]:
-    """执行 L2 探针：缩略图 HSV + RGB 双空间红章像素检测，返回 ``(has_red_seal, red_pixel_ratio)``。"""
-    if not image_bytes:
-        return False, 0.0
+def probe_pil_red_seal(img: Image.Image) -> tuple[bool, float]:
+    """基于内存 ``PIL.Image`` 执行缩略图 HSV + RGB 双空间红章像素检测。"""
     try:
-        with _open_pillow_image_bounded(image_bytes) as img:
-            thumb = img.convert("RGB")
-    except CustomException:
-        raise
+        thumb = img.convert("RGB")
     except Exception:  # noqa: BLE001
         return False, 0.0
 
@@ -280,15 +275,23 @@ def probe_image_red_seal(image_bytes: bytes) -> tuple[bool, float]:
     return bool(red_pixels >= 30 and red_ratio >= 0.0005), red_ratio
 
 
-def probe_image_skew_angle(image_bytes: bytes, *, angle_threshold: float = SKEW_ANGLE_THRESHOLD_DEGREES) -> tuple[float, bool]:
-    """执行 L2 探针：水平投影方差歪斜角检测（``|θ| >= 0.8°``）。"""
+def probe_image_red_seal(image_bytes: bytes) -> tuple[bool, float]:
+    """执行 L2 探针：缩略图 HSV + RGB 双空间红章像素检测，返回 ``(has_red_seal, red_pixel_ratio)``。"""
     if not image_bytes:
-        return 0.0, False
+        return False, 0.0
     try:
         with _open_pillow_image_bounded(image_bytes) as img:
-            gray = img.convert("L")
+            return probe_pil_red_seal(img)
     except CustomException:
         raise
+    except Exception:  # noqa: BLE001
+        return False, 0.0
+
+
+def probe_pil_skew_angle(img: Image.Image, *, angle_threshold: float = SKEW_ANGLE_THRESHOLD_DEGREES) -> tuple[float, bool]:
+    """基于内存 ``PIL.Image`` 执行水平投影方差歪斜角检测（``|θ| >= 0.8°``）。"""
+    try:
+        gray = img.convert("L")
     except Exception:  # noqa: BLE001
         return 0.0, False
 
@@ -319,6 +322,19 @@ def probe_image_skew_angle(image_bytes: bytes, *, angle_threshold: float = SKEW_
         estimated = 0.0
     needs_deskew = abs(estimated) >= angle_threshold and var_best > var_zero * 1.03
     return estimated, needs_deskew
+
+
+def probe_image_skew_angle(image_bytes: bytes, *, angle_threshold: float = SKEW_ANGLE_THRESHOLD_DEGREES) -> tuple[float, bool]:
+    """执行 L2 探针：水平投影方差歪斜角检测（``|θ| >= 0.8°``）。"""
+    if not image_bytes:
+        return 0.0, False
+    try:
+        with _open_pillow_image_bounded(image_bytes) as img:
+            return probe_pil_skew_angle(img, angle_threshold=angle_threshold)
+    except CustomException:
+        raise
+    except Exception:  # noqa: BLE001
+        return 0.0, False
 
 
 def count_tiff_pages(raw_bytes: bytes) -> int:
@@ -1113,7 +1129,13 @@ def _inspect_pikepdf_page_stream(page: pikepdf.Page) -> tuple[str, str, bool, in
 
 
 def _coalesce_pdfium_line_items(raw_items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """将 pypdfium2 字符级/词级矩形框按视觉行合并为完整文本行及外接 BBox。"""
+    """将 pypdfium2 字符级/词级矩形框按视觉行合并为完整文本行及外接 BBox。
+
+    施加三道护栏：
+    1) 纵向对齐：中心距 ``<= min(prev_h, cur_h) * 0.6`` 或纵向投影重叠 ``>= 0.4 * min(prev_h, cur_h)``（保住 ``m²``/``10³`` 上下标）；
+    2) 行高比上限：``max(prev_h, cur_h) / max(1, min(prev_h, cur_h)) <= 2.5``（阻断 45° 斜向水印大框吞噬正文）；
+    3) 水平间隙上限：``gap <= max(28, round(min(prev_h, cur_h) * 1.8))``（防跨栏粘连）。
+    """
     if not raw_items:
         return []
     merged: list[dict[str, Any]] = []
@@ -1121,27 +1143,157 @@ def _coalesce_pdfium_line_items(raw_items: list[dict[str, Any]]) -> list[dict[st
         txt = str(item["text"])
         bbox = list(item["bbox"])
         if not merged:
-            merged.append({"text": txt, "bbox": bbox})
+            merged.append({"text": txt, "bbox": bbox, "has_box": item.get("has_box", True)})
             continue
         prev = merged[-1]
         pb = prev["bbox"]
-        prev_h = max(8, pb[3] - pb[1])
-        cur_h = max(8, bbox[3] - bbox[1])
+        prev_h_raw = max(1, pb[3] - pb[1])
+        cur_h_raw = max(1, bbox[3] - bbox[1])
+        min_h_raw = min(prev_h_raw, cur_h_raw)
+        max_h_raw = max(prev_h_raw, cur_h_raw)
+        height_ratio_ok = (max_h_raw / max(1, min_h_raw)) <= 2.5
         prev_cy = (pb[1] + pb[3]) / 2.0
         cur_cy = (bbox[1] + bbox[3]) / 2.0
-        same_line = abs(cur_cy - prev_cy) <= max(prev_h, cur_h) * 0.65
-        if same_line and bbox[0] >= pb[0] - 15:
-            gap = bbox[0] - pb[2]
+        v_overlap = max(0, min(pb[3], bbox[3]) - max(pb[1], bbox[1]))
+        vert_aligned = abs(cur_cy - prev_cy) <= min_h_raw * 0.6 or v_overlap >= 0.4 * min_h_raw
+        gap = bbox[0] - pb[2]
+        gap_ok = bbox[0] >= pb[0] - 15 and gap <= max(28, round(min_h_raw * 1.8))
+        if height_ratio_ok and vert_aligned and gap_ok:
             sep = " " if gap > 14 else ""
             prev["text"] = f"{prev['text']}{sep}{txt}"
             prev["bbox"] = [min(pb[0], bbox[0]), min(pb[1], bbox[1]), max(pb[2], bbox[2]), max(pb[3], bbox[3])]
         else:
-            merged.append({"text": txt, "bbox": bbox})
+            merged.append({"text": txt, "bbox": bbox, "has_box": item.get("has_box", True)})
     return merged
 
 
-def _extract_pdfium_page_text_and_bboxes(pdfium_doc: pypdfium2.PdfDocument, page_idx: int) -> tuple[str, list[dict[str, Any]]]:
-    """从已打开的 ``pypdfium2.PdfDocument`` 单页提取文本与归一化 ``[0, 1000]`` 行级 BBox 列表。"""
+def _sort_leaf_text_rects(rects: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """在 XY-Cut 叶块内按视觉行序整理文本 rects（保住上下标与行内左到右顺序）。"""
+    if len(rects) <= 1:
+        return list(rects)
+    by_cy = sorted(rects, key=lambda it: ((it["bbox"][1] + it["bbox"][3]) / 2.0, it["bbox"][0]))
+    lines: list[list[dict[str, Any]]] = []
+    for item in by_cy:
+        bbox = item["bbox"]
+        cur_h = max(1, bbox[3] - bbox[1])
+        cur_cy = (bbox[1] + bbox[3]) / 2.0
+        placed = False
+        if lines:
+            ref = lines[-1][0]["bbox"]
+            ref_h = max(1, ref[3] - ref[1])
+            ref_cy = (ref[1] + ref[3]) / 2.0
+            min_h = min(ref_h, cur_h)
+            max_h = max(ref_h, cur_h)
+            v_overlap = max(0, min(ref[3], bbox[3]) - max(ref[1], bbox[1]))
+            if (max_h / max(1, min_h)) <= 2.5 and (abs(cur_cy - ref_cy) <= min_h * 0.6 or v_overlap >= 0.4 * min_h):
+                lines[-1].append(item)
+                placed = True
+        if not placed:
+            lines.append([item])
+    ordered: list[dict[str, Any]] = []
+    for line in lines:
+        line.sort(key=lambda it: (it["bbox"][0], it["bbox"][1]))
+        ordered.extend(line)
+    return ordered
+
+
+def _count_visual_line_bands(items: list[dict[str, Any]]) -> int:
+    """按 ``cy`` 聚类统计区域内独立视觉行带数，避免单行碎框误触发双栏切分。"""
+    if not items:
+        return 0
+    ordered = sorted(items, key=lambda it: (it["bbox"][1] + it["bbox"][3]) / 2.0)
+    bands = 1
+    ref_b = ordered[0]["bbox"]
+    ref_cy = (ref_b[1] + ref_b[3]) / 2.0
+    ref_h = max(8, ref_b[3] - ref_b[1])
+    for item in ordered[1:]:
+        b = item["bbox"]
+        cy = (b[1] + b[3]) / 2.0
+        h = max(8, b[3] - b[1])
+        if abs(cy - ref_cy) > min(ref_h, h) * 0.65:
+            bands += 1
+            ref_cy = cy
+            ref_h = h
+    return bands
+
+
+def _merge_intervals(intervals: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    if not intervals:
+        return []
+    ordered = sorted(intervals)
+    merged = [ordered[0]]
+    for start, end in ordered[1:]:
+        prev_s, prev_e = merged[-1]
+        if start <= prev_e:
+            merged[-1] = (prev_s, max(prev_e, end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _xy_cut_layout_order(items: list[dict[str, Any]], *, depth: int = 0) -> list[list[dict[str, Any]]]:
+    """在 ``[0, 1000]`` 归一化坐标上执行轻量递归 XY-Cut 版面分块。
+
+    优先尝试贯通 X-Cut（防双栏基线对齐被 Y-Cut 横切回左右串行），仅当贯通 X-Cut
+    被通栏元素阻断时才沿通栏边界或显著大段间距执行 Y-Cut。
+    """
+    if len(items) <= 1 or depth >= 12:
+        return [items] if items else []
+
+    # 1. 优先尝试贯通 X-Cut
+    x_merged = _merge_intervals([(int(it["bbox"][0]), int(it["bbox"][2])) for it in items])
+    best_x_cut: tuple[int, list[dict[str, Any]], list[dict[str, Any]]] | None = None
+    for idx in range(len(x_merged) - 1):
+        gutter = x_merged[idx + 1][0] - x_merged[idx][1]
+        if gutter < 25:
+            continue
+        split_x = (x_merged[idx][1] + x_merged[idx + 1][0]) / 2.0
+        left = [it for it in items if it["bbox"][2] <= split_x]
+        right = [it for it in items if it["bbox"][0] >= split_x]
+        if not left or not right:
+            continue
+        left_w = max(it["bbox"][2] for it in left) - min(it["bbox"][0] for it in left)
+        right_w = max(it["bbox"][2] for it in right) - min(it["bbox"][0] for it in right)
+        if left_w < 180 or right_w < 180:
+            continue
+        left_lines = _count_visual_line_bands(left)
+        right_lines = _count_visual_line_bands(right)
+        if min(left_lines, right_lines) >= 2 and max(left_lines, right_lines) >= 3 and (best_x_cut is None or gutter > best_x_cut[0]):
+            best_x_cut = (gutter, left, right)
+    if best_x_cut is not None:
+        _, left, right = best_x_cut
+        return _xy_cut_layout_order(left, depth=depth + 1) + _xy_cut_layout_order(right, depth=depth + 1)
+
+    # 2. 贯通 X-Cut 受阻时，沿通栏元素上下边界或显著大段间距执行 Y-Cut
+    full_width_items = [it for it in items if (it["bbox"][2] - it["bbox"][0]) >= 520 or (it["bbox"][0] <= 460 and it["bbox"][2] >= 540)]
+    fw_y0s = {int(it["bbox"][1]) for it in full_width_items}
+    fw_y1s = {int(it["bbox"][3]) for it in full_width_items}
+    y_merged = _merge_intervals([(int(it["bbox"][1]), int(it["bbox"][3])) for it in items])
+    best_y_cut: tuple[tuple[int, int], list[dict[str, Any]], list[dict[str, Any]]] | None = None
+    for idx in range(len(y_merged) - 1):
+        prev_y1 = y_merged[idx][1]
+        next_y0 = y_merged[idx + 1][0]
+        y_gap = next_y0 - prev_y1
+        touches_fw = prev_y1 in fw_y1s or next_y0 in fw_y0s
+        if not touches_fw and y_gap < 40:
+            continue
+        split_y = (prev_y1 + next_y0) / 2.0
+        top = [it for it in items if it["bbox"][3] <= split_y]
+        bottom = [it for it in items if it["bbox"][1] >= split_y]
+        if not top or not bottom:
+            continue
+        rank_key = (1 if touches_fw else 0, y_gap)
+        if best_y_cut is None or rank_key > best_y_cut[0]:
+            best_y_cut = (rank_key, top, bottom)
+    if best_y_cut is not None:
+        _, top, bottom = best_y_cut
+        return _xy_cut_layout_order(top, depth=depth + 1) + _xy_cut_layout_order(bottom, depth=depth + 1)
+
+    return [items]
+
+
+def _extract_pdfium_page_raw_text_and_rects(pdfium_doc: pypdfium2.PdfDocument, page_idx: int) -> tuple[str, list[dict[str, Any]]]:
+    """从已打开的 ``pypdfium2.PdfDocument`` 单页提取原始文本与未合并的归一化 ``[0, 1000]`` rects。"""
     page = pdfium_doc[page_idx]
     try:
         page_w, page_h = page.get_size()
@@ -1163,12 +1315,18 @@ def _extract_pdfium_page_text_and_bboxes(pdfium_doc: pypdfium2.PdfDocument, page
                     bbox = [min(nx0, nx1), min(ny0, ny1), max(nx0, nx1), max(ny0, ny1)]
                 else:
                     bbox = [0, 0, 1000, 1000]
-                raw_items.append({"text": rect_text, "bbox": bbox})
-            return full_text, _coalesce_pdfium_line_items(raw_items)
+                raw_items.append({"text": rect_text, "bbox": bbox, "has_box": page_w > 0 and page_h > 0})
+            return full_text, raw_items
         finally:
             textpage.close()
     finally:
         page.close()
+
+
+def _extract_pdfium_page_text_and_bboxes(pdfium_doc: pypdfium2.PdfDocument, page_idx: int) -> tuple[str, list[dict[str, Any]]]:
+    """从已打开的 ``pypdfium2.PdfDocument`` 单页提取文本与归一化 ``[0, 1000]`` 行级 BBox 列表。"""
+    full_text, raw_items = _extract_pdfium_page_raw_text_and_rects(pdfium_doc, page_idx)
+    return full_text, _coalesce_pdfium_line_items(raw_items)
 
 
 def extract_pdf_page_text_and_bboxes(raw_bytes: bytes, page_no: int) -> tuple[str, list[dict[str, Any]]]:
@@ -1341,6 +1499,109 @@ def _bbox_center_inside(inner: Sequence[int], outer: Sequence[int], *, tolerance
     return (outer[0] - tolerance) <= cx <= (outer[2] + tolerance) and (outer[1] - tolerance) <= cy <= (outer[3] + tolerance)
 
 
+def _extract_controlled_three_line_tables(
+    plumber_page: Any,
+    *,
+    textpage: Any,
+    page_width: float,
+    page_height: float,
+    page_no: int,
+    existing_table_records: list[tuple[TableGrid, list[int]]],
+) -> list[tuple[TableGrid, list[int]]]:
+    """受控三线表局部提取：仅在未被常规表格覆盖且含 ``>= 3`` 条宽水平线的带状区局部启用 ``lines+text``。"""
+    if page_width <= 0 or page_height <= 0:
+        return []
+    raw_edges = getattr(plumber_page, "horizontal_edges", None) or []
+    min_edge_width = page_width * 0.35
+    wide_edges: list[tuple[float, float, float, float]] = []
+    for edge in raw_edges:
+        try:
+            x0 = float(edge.get("x0", 0.0))
+            x1 = float(edge.get("x1", 0.0))
+            top = float(edge.get("top", edge.get("y0", 0.0)))
+            bottom = float(edge.get("bottom", top))
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if (x1 - x0) < min_edge_width:
+            continue
+        norm_edge_box = [
+            max(0, min(1000, round(x0 / page_width * 1000.0))),
+            max(0, min(1000, round(top / page_height * 1000.0))),
+            max(0, min(1000, round(x1 / page_width * 1000.0))),
+            max(0, min(1000, round(bottom / page_height * 1000.0))),
+        ]
+        if any(_bbox_center_inside(norm_edge_box, rec[1], tolerance=4) for rec in existing_table_records):
+            continue
+        wide_edges.append((x0, top, x1, max(top, bottom)))
+    if len(wide_edges) < 3:
+        return []
+
+    wide_edges.sort(key=lambda item: (item[1], item[0]))
+    # 去重极近的双线（如 1~2pt 粗线双边）
+    dedup_edges: list[tuple[float, float, float, float]] = []
+    for edge in wide_edges:
+        if dedup_edges and abs(edge[1] - dedup_edges[-1][1]) <= 2.0 and abs(edge[0] - dedup_edges[-1][0]) <= 15.0:
+            prev = dedup_edges[-1]
+            dedup_edges[-1] = (min(prev[0], edge[0]), min(prev[1], edge[1]), max(prev[2], edge[2]), max(prev[3], edge[3]))
+        else:
+            dedup_edges.append(edge)
+    if len(dedup_edges) < 3:
+        return []
+
+    # 按纵向邻近和水平重叠聚类为带状区
+    bands: list[list[tuple[float, float, float, float]]] = [[dedup_edges[0]]]
+    for edge in dedup_edges[1:]:
+        band = bands[-1]
+        band_x0 = min(e[0] for e in band)
+        band_x1 = max(e[2] for e in band)
+        last_y = band[-1][3]
+        h_overlap = min(band_x1, edge[2]) - max(band_x0, edge[0])
+        if (edge[1] - last_y) <= page_height * 0.45 and h_overlap >= page_width * 0.25:
+            band.append(edge)
+        else:
+            bands.append([edge])
+
+    extracted: list[tuple[TableGrid, list[int]]] = []
+    for band in bands:
+        if len(band) < 3:
+            continue
+        bx0 = max(0.0, min(e[0] for e in band) - 2.0)
+        btop = max(0.0, min(e[1] for e in band) - 2.0)
+        bx1 = min(page_width, max(e[2] for e in band) + 2.0)
+        bbottom = min(page_height, max(e[3] for e in band) + 2.0)
+        if bx1 <= bx0 or bbottom <= btop:
+            continue
+        try:
+            cropped = plumber_page.crop((bx0, btop, bx1, bbottom))
+            found = cropped.find_tables(
+                {
+                    "horizontal_strategy": "lines",
+                    "vertical_strategy": "text",
+                    "intersection_y_tolerance": 15,
+                },
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("pdfplumber 受控三线表提取第 {} 页失败: {}", page_no, exc)
+            continue
+        for table_obj in found:
+            built = _build_pdf_table_grid_from_plumber(
+                table_obj,
+                textpage=textpage,
+                page_width=page_width,
+                page_height=page_height,
+                page_no=page_no,
+            )
+            if built is None:
+                continue
+            grid, bbox_norm = built
+            if grid.num_rows < 2 or grid.num_cols < 2:
+                continue
+            if any(_bbox_center_inside(bbox_norm, rec[1], tolerance=4) for rec in existing_table_records + extracted):
+                continue
+            extracted.append((grid, bbox_norm))
+    return extracted
+
+
 def decode_pdf(raw_bytes: bytes) -> UnifiedDOM:
     """使用 ``pikepdf`` + ``pypdfium2`` + ``pdfplumber.find_tables`` 解析数字/扫描 PDF 并输出扁平 2D 原始 IR。"""
     if not raw_bytes:
@@ -1417,17 +1678,17 @@ def decode_pdf(raw_bytes: bytes) -> UnifiedDOM:
                     )
                     continue
 
-                pdfium_items: list[dict[str, Any]] = []
+                raw_pdfium_rects: list[dict[str, Any]] = []
                 pdfium_text = ""
                 textpage: Any | None = None
                 pdfium_page: Any | None = None
                 if pdfium_doc is not None and page_idx < len(pdfium_doc):
                     try:
-                        pdfium_text, pdfium_items = _extract_pdfium_page_text_and_bboxes(pdfium_doc, page_idx)
+                        pdfium_text, raw_pdfium_rects = _extract_pdfium_page_raw_text_and_rects(pdfium_doc, page_idx)
                         pdfium_page = pdfium_doc[page_idx]
                         textpage = pdfium_page.get_textpage()
                     except Exception:  # noqa: BLE001
-                        pdfium_items = []
+                        raw_pdfium_rects = []
                         pdfium_text = ""
                 else:
                     pdfium_text = _strip_invisible_lines_from_visible(pike_body, pike_inv)
@@ -1471,36 +1732,36 @@ def decode_pdf(raw_bytes: bytes) -> UnifiedDOM:
                         )
                         if built is not None:
                             table_records.append(built)
+                    three_line_tables = _extract_controlled_three_line_tables(
+                        plumber_page,
+                        textpage=textpage,
+                        page_width=page_width,
+                        page_height=page_height,
+                        page_no=page_no,
+                        existing_table_records=table_records,
+                    )
+                    if three_line_tables:
+                        table_records.extend(three_line_tables)
 
                 inv_tokens = {line.strip() for line in pike_inv.splitlines() if line.strip()}
                 filtered_pdfium = _strip_invisible_lines_from_visible(pdfium_text, pike_inv)
-                if not pdfium_items and filtered_pdfium.strip():
+                if not raw_pdfium_rects and filtered_pdfium.strip():
                     for line in filtered_pdfium.splitlines():
                         cleaned_line = line.strip()
                         if cleaned_line:
-                            pdfium_items.append({"text": cleaned_line, "bbox": [0, 0, 1000, 1000]})
+                            raw_pdfium_rects.append({"text": cleaned_line, "bbox": [0, 0, 1000, 1000], "has_box": False})
 
-                body_entries: list[tuple[int, int, int, DOMNode]] = []
+                # 先剔表内原始文本 rects，再将剩余文本 rects + 表格送入递归 XY-Cut 排布局
+                layout_items: list[dict[str, Any]] = []
                 for grid, bbox_norm in table_records:
-                    expanded = grid.to_expanded_rows()
-                    table_text = "\n".join(" | ".join(row) for row in expanded)
-                    table_node = DOMNode(
-                        node_id=builder.next_node_id(),
-                        parent_id=None,
-                        kind="table",
-                        title="",
-                        text=table_text,
-                        level=0,
-                        layer=ContentLayer.BODY,
-                        page_no=page_no,
-                        bbox=list(bbox_norm),
-                        body_bbox=list(bbox_norm),
-                        precision=BBoxPrecision.EXACT_ELEMENT,
-                        table_grid=grid,
+                    layout_items.append(
+                        {
+                            "kind": "table",
+                            "bbox": list(bbox_norm),
+                            "grid": grid,
+                        },
                     )
-                    body_entries.append((int(bbox_norm[1]), int(bbox_norm[0]), 1, table_node))
-
-                for item in pdfium_items:
+                for item in raw_pdfium_rects:
                     cleaned = str(item["text"]).strip()
                     if not cleaned or cleaned in inv_tokens:
                         continue
@@ -1513,29 +1774,87 @@ def decode_pdf(raw_bytes: bytes) -> UnifiedDOM:
                     item_bbox = [int(v) for v in raw_item_bbox] if raw_item_bbox is not None else [0, 0, 1000, 1000]
                     if any(_bbox_center_inside(item_bbox, rec[1]) for rec in table_records):
                         continue
-                    has_box = raw_item_bbox is not None
-                    para_node = DOMNode(
-                        node_id=builder.next_node_id(),
-                        parent_id=None,
-                        kind="paragraph",
-                        title="",
-                        text=cleaned,
-                        level=0,
-                        layer=ContentLayer.BODY,
-                        page_no=page_no,
-                        bbox=item_bbox,
-                        body_bbox=item_bbox if has_box else None,
-                        precision=BBoxPrecision.EXACT_ELEMENT if has_box else BBoxPrecision.PAGE_ANCHOR,
+                    has_box = bool(item.get("has_box", raw_item_bbox is not None))
+                    layout_items.append(
+                        {
+                            "kind": "text",
+                            "text": cleaned,
+                            "bbox": item_bbox,
+                            "has_box": has_box,
+                        },
                     )
-                    body_entries.append((int(item_bbox[1]), int(item_bbox[0]), 0, para_node))
 
-                body_entries.sort(key=lambda entry: (entry[0], entry[1], entry[2]))
-                for _y, _x, _order, node in body_entries:
-                    builder.add_node(node)
+                leaf_blocks = _xy_cut_layout_order(layout_items)
+                ordered_nodes: list[DOMNode] = []
+                for leaf in leaf_blocks:
+                    leaf_tables = [it for it in leaf if it["kind"] == "table"]
+                    leaf_texts = [it for it in leaf if it["kind"] == "text"]
+                    coalesced_texts = _coalesce_pdfium_line_items(_sort_leaf_text_rects(leaf_texts))
+                    leaf_entries: list[tuple[int, int, int, DOMNode]] = []
+                    for tbl_item in leaf_tables:
+                        grid = tbl_item["grid"]
+                        bbox_norm = list(tbl_item["bbox"])
+                        expanded = grid.to_expanded_rows()
+                        table_text = "\n".join(" | ".join(row) for row in expanded)
+                        table_node = DOMNode(
+                            node_id=builder.next_node_id(),
+                            parent_id=None,
+                            kind="table",
+                            title="",
+                            text=table_text,
+                            level=0,
+                            layer=ContentLayer.BODY,
+                            page_no=page_no,
+                            bbox=bbox_norm,
+                            body_bbox=bbox_norm,
+                            precision=BBoxPrecision.EXACT_ELEMENT,
+                            table_grid=grid,
+                        )
+                        leaf_entries.append((int(bbox_norm[1]), int(bbox_norm[0]), 1, table_node))
+                    for txt_item in coalesced_texts:
+                        item_bbox = [int(v) for v in txt_item["bbox"]]
+                        has_box = bool(txt_item.get("has_box", True))
+                        para_node = DOMNode(
+                            node_id=builder.next_node_id(),
+                            parent_id=None,
+                            kind="paragraph",
+                            title="",
+                            text=str(txt_item["text"]),
+                            level=0,
+                            layer=ContentLayer.BODY,
+                            page_no=page_no,
+                            bbox=item_bbox,
+                            body_bbox=item_bbox if has_box else None,
+                            precision=BBoxPrecision.EXACT_ELEMENT if has_box else BBoxPrecision.PAGE_ANCHOR,
+                        )
+                        leaf_entries.append((int(item_bbox[1]), int(item_bbox[0]), 0, para_node))
+                    leaf_entries.sort(key=lambda entry: (entry[0], entry[1], entry[2]))
+                    for _y, _x, _order, node in leaf_entries:
+                        builder.add_node(node)
+                        ordered_nodes.append(node)
 
-                body_text = "\n".join(node.text for _y, _x, _order, node in body_entries if node.text.strip())
+                body_text = "\n".join(node.text for node in ordered_nodes if node.text.strip())
                 visible_chars = _count_visible_chars(body_text)
                 is_scan = visible_chars == 0 or (has_image_op and visible_chars < _MIN_PDF_IMAGE_PAGE_CHARS)
+
+                has_red_seal = False
+                skew_angle = 0.0
+                needs_deskew = False
+                if is_scan and pdfium_page is not None:
+                    try:
+                        bitmap = pdfium_page.render(scale=1.0)
+                        pil_img = bitmap.to_pil()
+                        try:
+                            has_red_seal, _ = probe_pil_red_seal(pil_img)
+                            skew_angle, needs_deskew = probe_pil_skew_angle(pil_img)
+                        finally:
+                            pil_img.close()
+                            if hasattr(bitmap, "close"):
+                                bitmap.close()
+                    except Exception:  # noqa: BLE001
+                        has_red_seal = False
+                        skew_angle = 0.0
+                        needs_deskew = False
 
                 if textpage is not None:
                     textpage.close()
@@ -1547,6 +1866,9 @@ def decode_pdf(raw_bytes: bytes) -> UnifiedDOM:
                         page_no=page_no,
                         raw_text=body_text,
                         is_scan_page=is_scan,
+                        has_red_seal=has_red_seal,
+                        skew_angle=skew_angle,
+                        needs_deskew=needs_deskew,
                         visible_char_count=visible_chars,
                         width=int(page_width),
                         height=int(page_height),

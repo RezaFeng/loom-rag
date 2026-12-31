@@ -84,6 +84,13 @@ RETIRED = {
     "_KNOWN_SERIES_PREFIXES",
     "_DOC_TYPE_CUES",
     "_extract_rule_tags",
+    "AnchorRecallCallback",
+    "evaluate_anchor_match",
+    "score_anchor_candidates",
+    "_recall_anchors_from_pg",
+    "_anchor_recall_callback",
+    "_handle_recall_anchor",
+    "_MAX_REMOTE_RERANK_CANDIDATES",
 }
 WORKER_ENTRIES = {"execute_claimed_ingest_run", "execute_ingest_job", "run_ingest_task"}
 
@@ -145,7 +152,18 @@ def cutover_errors(path: str, tree: ast.Module, stage: int = 0) -> list[str]:
             and isinstance(node, ast.Constant)
             and isinstance(node.value, str)
             and (
-                node.value in {"api-inline", "PYTEST_CURRENT_TEST", "KB_REHEARSAL_BYPASS", "BYPASS_FENCING", "SKIP_AUTH_FOR_REHEARSAL"}
+                node.value
+                in {
+                    "api-inline",
+                    "PYTEST_CURRENT_TEST",
+                    "KB_REHEARSAL_BYPASS",
+                    "BYPASS_FENCING",
+                    "SKIP_AUTH_FOR_REHEARSAL",
+                    "recall.anchor@1.0.0",
+                    "recall.anchor",
+                    "ExactAnchor",
+                    "channel_deltas",
+                }
                 or node.value.startswith("local-queued:")
                 or "directories.json" in node.value
                 or "credentials.json" in node.value

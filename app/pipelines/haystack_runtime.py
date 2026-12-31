@@ -172,9 +172,6 @@ def summarize_stage_output(output: Any) -> dict[str, Any]:
     if isinstance(output, QueryPlan):
         return {
             "intent": output.intent,
-            "std_code": output.std_code,
-            "clause_no": output.clause_no,
-            "year": output.year,
             "expanded_term_count": len(output.expanded_terms),
             "detected_tags": list(output.detected_tags),
         }

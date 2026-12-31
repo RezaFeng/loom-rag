@@ -58,6 +58,52 @@ def sanitize_table_cell(text: str, *, escape_pipes: bool = False) -> str:
     return cleaned
 
 
+def count_common_leading_header_rows(
+    prev_rows: Sequence[Sequence[str]],
+    next_rows: Sequence[Sequence[str]],
+    *,
+    max_rows: int = 3,
+) -> int:
+    """计算两张表格的最长公共前导表头行数 ``k in 0..max_rows``（逐行规范化比较）。"""
+    if not prev_rows or not next_rows or max_rows <= 0:
+        return 0
+    limit = min(int(max_rows), len(prev_rows), len(next_rows))
+    matched = 0
+    for idx in range(limit):
+        left = prev_rows[idx]
+        right = next_rows[idx]
+        if not left or len(left) != len(right):
+            break
+        norm_left = [re.sub(r"\s+", " ", sanitize_table_cell(cell)).lower() for cell in left]
+        norm_right = [re.sub(r"\s+", " ", sanitize_table_cell(cell)).lower() for cell in right]
+        if not any(norm_left) or norm_left != norm_right:
+            break
+        matched += 1
+    return matched
+
+
+def record_table_page_bbox(meta: dict[str, object], page_no: int, bbox: Sequence[int] | None) -> None:
+    """将某页真实表框写入 ``meta['page_bboxes'][str(page_no)]``（同页多段取外接并集框）。"""
+    if bbox is None or len(bbox) != 4:
+        return
+    box = [int(bbox[0]), int(bbox[1]), int(bbox[2]), int(bbox[3])]
+    raw_map = meta.get("page_bboxes")
+    if not isinstance(raw_map, dict):
+        raw_map = {}
+        meta["page_bboxes"] = raw_map
+    key = str(int(page_no))
+    existing = raw_map.get(key)
+    if isinstance(existing, (list, tuple)) and len(existing) == 4:
+        raw_map[key] = [
+            min(int(existing[0]), box[0]),
+            min(int(existing[1]), box[1]),
+            max(int(existing[2]), box[2]),
+            max(int(existing[3]), box[3]),
+        ]
+    else:
+        raw_map[key] = box
+
+
 def _has_horizontal_colspan(row: Sequence[str]) -> set[int]:
     """检测表头行中因横向合并展开产生的相邻重复非空列名列索引集合。"""
     spanned_cols: set[int] = set()

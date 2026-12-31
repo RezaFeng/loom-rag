@@ -2,7 +2,7 @@
 # @Time    : 2026-12-24 17:28:00
 # @Author  : yangyuexiong
 # @File    : fusion_dpp.py
-"""多路融合（RRF / 自适应 DBSF 3-Sigma + QuDAR）与贪心 Cholesky DPP 多样性重排。"""
+"""多路融合（RRF / 纯净等权 DBSF 3-Sigma）与贪心 Cholesky DPP 多样性重排。"""
 
 import math
 from typing import Any
@@ -11,7 +11,6 @@ from app.pipelines.contracts import ChunkRecord, RecallHit
 from app.retrieval.text_tokens import compute_lexical_tf
 
 _SOFT_BOOST_FACTOR = 1.2
-_MIN_MARGIN_FLOOR = 0.05
 
 
 def _hit_dedup_key(hit: RecallHit) -> tuple[str, str, int, str, str]:
@@ -93,20 +92,43 @@ def fuse_rrf(ranked_lists: list[list[RecallHit]], k: int = 60) -> list[RecallHit
     return results
 
 
+def _normalize_dbsf_channel(channel_hits: list[RecallHit]) -> list[tuple[RecallHit, float]]:
+    """对单路连续召回结果执行 3-Sigma 归一化及单路局部容错（绝不连坐其他通道）。
+
+    1) ``len >= 2`` 且 ``std > 1e-12``：标准 3-Sigma 截断至 ``[0, 1]``；
+    2) ``len == 1`` 且 ``score > 0``：赋 ``0.85``（高选择度唯一命中）；
+    3) ``len >= 2`` 且 ``std <= 1e-12``：按排名赋 ``max(0.30, 0.60 - 0.005 * rank_idx)``。
+    """
+    if len(channel_hits) == 1:
+        single = channel_hits[0]
+        return [(single, 0.85 if single.score > 0.0 else 0.0)]
+
+    raw_scores = [hit.score for hit in channel_hits]
+    mean_val = sum(raw_scores) / len(raw_scores)
+    variance = sum((val - mean_val) ** 2 for val in raw_scores) / len(raw_scores)
+    std_val = math.sqrt(variance)
+    if std_val <= 1e-12:
+        return [(hit, max(0.30, 0.60 - 0.005 * rank_idx)) for rank_idx, hit in enumerate(channel_hits)]
+
+    low_bound = mean_val - 3.0 * std_val
+    span = 6.0 * std_val
+    return [(hit, min(1.0, max(0.0, (hit.score - low_bound) / span))) for hit in channel_hits]
+
+
 def fuse_adaptive_dbsf(
     ranked_lists: list[list[RecallHit]],
     detected_tags: list[str] | None = None,
     k: int = 60,
 ) -> tuple[list[RecallHit], dict[str, Any]]:
-    """执行自适应 DBSF 3-Sigma 归一化 + QuDAR 头部陡峭度动态加权融合。
+    """执行纯净等权 3-Sigma DBSF 融合（无 QuDAR，单路局部容错互不连坐）。
 
-    当任意非空召回通道候选数少于 2 条或分数方差为零时，自动平滑回退至 RRF，
-    同时保留精确锚点 ``protected`` 保送与标签软提权（``× 1.2``）。
+    全部非空连续通道等权平均（``1.0 / len(non_empty)``），保留标签软提权（``× 1.2``）
+    与 ``protected`` 保送排序。
 
     Args:
         ranked_lists: 多路召回结果列表。
         detected_tags: 查询侧自动识别出的领域/规格标签。
-        k: 回退至 RRF 时的平滑常数。
+        k: 保留参数位。
 
     Returns:
         二元组 ``(fused_hits, fusion_metrics)``。
@@ -122,69 +144,19 @@ def fuse_adaptive_dbsf(
             },
         )
 
-    channel_stats: list[tuple[str, list[RecallHit], float, float]] = []
-    should_fallback = False
-
-    for idx, channel_hits in enumerate(non_empty):
-        channel_name = channel_hits[0].channel or f"channel_{idx}"
-        if len(channel_hits) < 2:
-            should_fallback = True
-            break
-        raw_scores = [hit.score for hit in channel_hits]
-        mean_val = sum(raw_scores) / len(raw_scores)
-        variance = sum((val - mean_val) ** 2 for val in raw_scores) / len(raw_scores)
-        std_val = math.sqrt(variance)
-        if std_val <= 1e-12:
-            should_fallback = True
-            break
-        channel_stats.append((channel_name, channel_hits, mean_val, std_val))
-
-    if should_fallback:
-        rrf_hits = fuse_rrf(non_empty, k=k)
-        if detected_tags:
-            for hit in rrf_hits:
-                if _has_tag_overlap(hit.chunk, detected_tags):
-                    hit.score = round(hit.score * _SOFT_BOOST_FACTOR, 6)
-            rrf_hits.sort(key=lambda item: (not item.protected, -item.score, item.chunk.chunk_uid))
-            for idx, hit in enumerate(rrf_hits, start=1):
-                hit.rank = idx
-        return (
-            rrf_hits,
-            {
-                "method": "rrf",
-                "fallback_rrf": True,
-                "reason": "insufficient_samples_or_zero_variance",
-                "channel_weights": {},
-            },
-        )
-
-    normalized_channels: list[tuple[str, list[tuple[RecallHit, float]], float]] = []
-    for channel_name, channel_hits, mean_val, std_val in channel_stats:
-        low_bound = mean_val - 3.0 * std_val
-        span = 6.0 * std_val
-        norm_pairs: list[tuple[RecallHit, float]] = []
-        for hit in channel_hits:
-            norm_score = min(1.0, max(0.0, (hit.score - low_bound) / span))
-            norm_pairs.append((hit, norm_score))
-        sorted_norm = sorted((val for _, val in norm_pairs), reverse=True)
-        tail_idx = min(9, len(sorted_norm) - 1)
-        delta = max(sorted_norm[0] - sorted_norm[tail_idx], _MIN_MARGIN_FLOOR)
-        normalized_channels.append((channel_name, norm_pairs, delta))
-
-    total_delta = sum(delta for _, _, delta in normalized_channels)
+    equal_weight = 1.0 / len(non_empty)
     channel_weights: dict[str, float] = {}
-    channel_deltas: dict[str, float] = {}
     merged: dict[tuple[str, str, int, str, str], RecallHit] = {}
     fused_scores: dict[tuple[str, str, int, str, str], float] = {}
 
-    for channel_name, norm_pairs, delta in normalized_channels:
-        weight = delta / total_delta if total_delta > 0.0 else (1.0 / len(normalized_channels))
-        channel_weights[channel_name] = round(weight, 6)
-        channel_deltas[channel_name] = round(delta, 6)
+    for idx, channel_hits in enumerate(non_empty):
+        channel_name = channel_hits[0].channel or f"channel_{idx}"
+        channel_weights[channel_name] = round(equal_weight, 6)
+        norm_pairs = _normalize_dbsf_channel(channel_hits)
 
         for hit, norm_score in norm_pairs:
             key = _hit_dedup_key(hit)
-            fused_scores[key] = fused_scores.get(key, 0.0) + weight * norm_score
+            fused_scores[key] = fused_scores.get(key, 0.0) + equal_weight * norm_score
 
             existing = merged.get(key)
             if existing is None:
@@ -228,7 +200,6 @@ def fuse_adaptive_dbsf(
         "method": "dbsf",
         "fallback_rrf": False,
         "channel_weights": channel_weights,
-        "channel_deltas": channel_deltas,
         "soft_boosted_count": boosted_count,
     }
     return results, metrics
@@ -253,12 +224,15 @@ def rerank_cholesky_dpp(
     top_k: int = 8,
     relevance_weight: float = 0.75,
 ) -> list[RecallHit]:
-    """纯 Python 贪心 Cholesky DPP 多样性重排，抑制雷同段落同时保护锚点与修订项。
+    """纯 Python 贪心 Cholesky DPP 多样性重排，抑制雷同段落同时保护修订与保护项。
+
+    质量项采用对负 logit 平移不变的单调正映射（线性归一至 ``[0, 1]`` 后 ``exp(alpha * norm)``），
+    字面相似度基于 ``raw_text or chunk_text`` 计算，避免标题前缀共线性干扰。
 
     Args:
         hits: 融合或精排后的候选命中列表。
         top_k: 最终保留的候选上限。
-        relevance_weight: 相关性质量项指数权重（取值范围 ``(0, 1]``）。
+        relevance_weight: 相关性质量项权重（取值范围 ``(0, 1]``）。
 
     Returns:
         多样性重排后的候选命中列表。
@@ -282,8 +256,12 @@ def rerank_cholesky_dpp(
     remaining_slots = min(top_k - len(pinned), len(candidates))
     n = len(candidates)
     clamped_alpha = min(1.0, max(0.1, relevance_weight))
-    qualities = [max(hit.score, 1e-6) ** clamped_alpha for hit in candidates]
-    vectors = [compute_lexical_tf(hit.chunk.chunk_text) for hit in candidates]
+    raw_scores = [float(hit.score) for hit in candidates]
+    min_score = min(raw_scores)
+    max_score = max(raw_scores)
+    span = max_score - min_score
+    qualities = [math.exp(clamped_alpha * ((score - min_score) / span)) for score in raw_scores] if span > 1e-12 else [1.0 for _ in raw_scores]
+    vectors = [compute_lexical_tf(hit.chunk.raw_text or hit.chunk.chunk_text) for hit in candidates]
 
     # 贪心 Cholesky 因子维护（Chen et al., Fast Greedy MAP Inference for DPP）
     cholesky_rows: list[list[float]] = [[] for _ in range(n)]

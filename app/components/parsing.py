@@ -12,6 +12,7 @@ import json
 import re
 import zipfile
 from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import replace
 from typing import Any, cast
 
 from app.core.custom_exception import CustomException, QoSDeferred, QoSWeightError
@@ -30,6 +31,8 @@ from app.documents.decoders import (
     decode_spreadsheet,
     decode_text_or_markdown,
     detect_document_format,
+    probe_image_red_seal,
+    probe_image_skew_angle,
     render_pdf_page_png,
     slice_sub_pdf,
 )
@@ -42,6 +45,7 @@ from app.documents.figure_triage import (
 )
 from app.documents.precheck import probe_text_garbled
 from app.documents.structure_analyzer import repair_dom_structure
+from app.documents.table_span import count_common_leading_header_rows, record_table_page_bbox
 from app.documents.window_runner import (
     CancelCheckCallback,
     PageVisionResolver,
@@ -1134,7 +1138,7 @@ def _rasterize_pdf_page_png(raw_pdf_bytes: bytes, page_no: int, *, dpi: int = 15
 
 
 def _build_page_vision_payload(page: DocumentPage, dom: UnifiedDOM) -> tuple[bytes, str]:
-    """构造传入视觉解析提供方的单页图像字节流与 MIME 类型（PDF 缺失页图时惰性光栅化为 PNG）。"""
+    """构造传入视觉解析提供方的单页图像字节流与 MIME 类型（PDF 缺失页图时惰性光栅化为 PNG，绝不跨窗口驻留）。"""
     if isinstance(page.image_bytes, (bytes, bytearray)) and len(page.image_bytes) > 0:
         raw_image = bytes(page.image_bytes)
         page_mime = page.image_mime_type.strip() if page.image_mime_type.strip() else _sniff_image_mime(raw_image)
@@ -1145,8 +1149,15 @@ def _build_page_vision_payload(page: DocumentPage, dom: UnifiedDOM) -> tuple[byt
     if doc_format == DocumentFormat.PDF and source is not None and source.raw_bytes:
         rendered_png = _rasterize_pdf_page_png(source.raw_bytes, page.page_no, dpi=150)
         if rendered_png:
-            page.image_bytes = rendered_png
-            page.image_mime_type = "image/png"
+            is_garbled_page = page.probe is not None and page.probe.is_garbled
+            if is_garbled_page and not page.has_red_seal and not page.needs_deskew:
+                has_red_seal, _ = probe_image_red_seal(rendered_png)
+                skew_angle, needs_deskew = probe_image_skew_angle(rendered_png)
+                page.has_red_seal = has_red_seal
+                page.skew_angle = skew_angle
+                page.needs_deskew = needs_deskew
+                if page.probe is not None:
+                    page.probe = replace(page.probe, has_red_seal=has_red_seal)
             return rendered_png, "image/png"
 
     page_mime = _IMAGE_MIME_BY_FORMAT.get(doc_format) or (source.mime_type if source is not None else "") or "image/png"
@@ -1306,9 +1317,9 @@ def _probe_document_dom(
     for page in dom.pages:
         visible_chars = len(_WHITESPACE_PATTERN.sub("", page.raw_text))
         page.visible_char_count = visible_chars
-        _, bad_ratio, cjk_cov = probe_text_garbled(page.raw_text)
+        probed_garbled, bad_ratio, cjk_cov = probe_text_garbled(page.raw_text)
         cjk_count = sum(1 for ch in page.raw_text if 0x4E00 <= ord(ch) <= 0x9FFF)
-        is_garbled = bad_ratio >= bad_char_threshold or (cjk_count >= 6 and cjk_cov < min_cjk_coverage)
+        is_garbled = probed_garbled or bad_ratio >= bad_char_threshold or (cjk_count >= 6 and cjk_cov < min_cjk_coverage)
 
         # 数字 Office 文档中的纯附图页（已拆出独立 figure 节点）由 Level B 元素级视觉逐图解析，避免把整份 DOCX ZIP 当页面图送入视觉网关。
         has_extracted_figures = page.page_no in pages_with_figures
@@ -1572,8 +1583,14 @@ def _table_grid_from_rows(rows: Sequence[Sequence[str]], *, page_no: int, title:
     )
 
 
+_ISOLATED_PAGE_NUM_PATTERN = re.compile(
+    r"^\s*(?:[-—–]?\s*)?(?:第\s*\d{1,4}\s*页(?:\s*共\s*\d{1,4}\s*页)?|page\s*\d{1,4}(?:\s*of\s*\d{1,4})?|\d{1,4}(?:\s*/\s*\d{1,4})?)(?:\s*[-—–])?\s*$",
+    re.IGNORECASE,
+)
+
+
 def _stitch_cross_page_tables(dom: UnifiedDOM) -> int:
-    """在相邻连续页间基于 ``TableGrid.append_grid`` 拼接续表并剥离重复表头。"""
+    """在相邻连续页间基于 ``TableGrid.append_grid`` 拼接续表、动态剥离多级表头并记录各页真实表框。"""
     stitched_count = 0
 
     def _stitch_list(nodes: list[DOMNode]) -> list[DOMNode]:
@@ -1581,6 +1598,7 @@ def _stitch_cross_page_tables(dom: UnifiedDOM) -> int:
         result: list[DOMNode] = []
         active_table: DOMNode | None = None
         active_last_page = 0
+        active_last_bbox: list[int] = [0, 0, 1000, 1000]
 
         for node in nodes:
             if node.children:
@@ -1590,26 +1608,58 @@ def _stitch_cross_page_tables(dom: UnifiedDOM) -> int:
                 result.append(node)
                 continue
 
-            if node.kind == "table" and node.table_grid is not None:
+            if node.kind != "table":
+                if active_table is not None and not node.children and _ISOLATED_PAGE_NUM_PATTERN.match(node.text.strip()):
+                    result.append(node)
+                    continue
+                active_table = None
+                result.append(node)
+                continue
+
+            if node.table_grid is not None:
                 active_grid = active_table.table_grid if active_table is not None else None
-                if active_table is not None and active_grid is not None and active_last_page <= node.page_no <= active_last_page + 1:
-                    prev_rows = active_grid.to_expanded_rows()
-                    next_rows = node.table_grid.to_expanded_rows()
-                    repeats_header = bool(prev_rows and next_rows and _rows_equal(prev_rows[0], next_rows[0]))
+                if active_table is not None and active_grid is not None:
                     is_continuation_title = node.title.strip().startswith("续表")
-                    if prev_rows and next_rows and (is_continuation_title or repeats_header):
-                        active_table.table_grid = active_grid.append_grid(
-                            node.table_grid,
-                            skip_leading_rows=1 if repeats_header else 0,
-                            page_no=node.page_no,
+                    is_next_page = node.page_no == active_last_page + 1
+                    is_same_page_explicit = node.page_no == active_last_page and is_continuation_title
+                    if is_next_page or is_same_page_explicit:
+                        prev_rows = active_grid.to_expanded_rows()
+                        next_rows = node.table_grid.to_expanded_rows()
+                        common_k = count_common_leading_header_rows(prev_rows, next_rows, max_rows=3)
+                        is_edge_aligned = (
+                            is_next_page
+                            and common_k == 0
+                            and active_grid.num_cols == node.table_grid.num_cols
+                            and active_table.precision == BBoxPrecision.EXACT_ELEMENT
+                            and node.precision == BBoxPrecision.EXACT_ELEMENT
+                            and len(active_last_bbox) == 4
+                            and len(node.bbox) == 4
+                            and active_last_bbox != [0, 0, 1000, 1000]
+                            and node.bbox != [0, 0, 1000, 1000]
+                            and active_last_bbox[3] >= 750
+                            and node.bbox[1] <= 250
+                            and abs(active_last_bbox[0] - node.bbox[0]) <= 25
+                            and abs(active_last_bbox[2] - node.bbox[2]) <= 25
                         )
-                        active_table.text = "\n".join(" | ".join(row) for row in active_table.table_grid.to_expanded_rows())
-                        active_last_page = node.page_no
-                        stitched_count += 1
-                        continue
+                        if prev_rows and next_rows and (is_continuation_title or common_k > 0 or is_edge_aligned):
+                            if "page_bboxes" not in active_table.meta:
+                                record_table_page_bbox(active_table.meta, active_table.page_no, active_table.bbox)
+                            record_table_page_bbox(active_table.meta, node.page_no, node.bbox)
+                            skip_rows = common_k if common_k > 0 else 0
+                            active_table.table_grid = active_grid.append_grid(
+                                node.table_grid,
+                                skip_leading_rows=skip_rows,
+                                page_no=node.page_no,
+                            )
+                            active_table.text = "\n".join(" | ".join(row) for row in active_table.table_grid.to_expanded_rows())
+                            active_last_page = node.page_no
+                            active_last_bbox = list(node.bbox)
+                            stitched_count += 1
+                            continue
 
                 active_table = node
                 active_last_page = node.page_no
+                active_last_bbox = list(node.bbox)
                 result.append(node)
             else:
                 active_table = None
@@ -2086,10 +2136,21 @@ def build_ingest_handlers(
                                 batch_target_pages = list(range_pages)
                             if batch_target_pages:
                                 try:
+                                    raw_pdf_bytes = dom.source.raw_bytes if dom.source is not None else b""
+                                    for pno in batch_target_pages:
+                                        p_obj = pages_by_no[pno]
+                                        p_is_garbled = p_obj.probe is not None and p_obj.probe.is_garbled
+                                        if p_is_garbled and not p_obj.is_scan_page and not p_obj.has_red_seal and not p_obj.needs_deskew:
+                                            probe_png = _rasterize_pdf_page_png(raw_pdf_bytes, pno, dpi=72)
+                                            if probe_png:
+                                                p_obj.has_red_seal, _ = probe_image_red_seal(probe_png)
+                                                p_obj.skew_angle, p_obj.needs_deskew = probe_image_skew_angle(probe_png)
+                                                if p_obj.probe is not None:
+                                                    p_obj.probe = replace(p_obj.probe, has_red_seal=p_obj.has_red_seal)
                                     red_seal_set = {pno for pno in batch_target_pages if pages_by_no[pno].has_red_seal}
                                     deskew_set = {pno for pno in batch_target_pages if pages_by_no[pno].needs_deskew}
                                     raw_batch = await effective_registry.parse_pdf_batch_with_fallback(
-                                        (dom.source.raw_bytes if dom.source is not None else b""),
+                                        raw_pdf_bytes,
                                         page_nos=batch_target_pages,
                                         slice_fn=slice_sub_pdf,
                                         render_page_fn=lambda raw_b, pno: _rasterize_pdf_page_png(raw_b, pno, dpi=150),

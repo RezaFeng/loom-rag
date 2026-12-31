@@ -17,6 +17,7 @@ from app.core.enums import BBoxPrecision, ContentLayer
 from app.documents.decoders import DocumentFormat
 from app.documents.precheck import probe_text_garbled
 from app.documents.structure_analyzer import detect_heading_multisignal
+from app.documents.table_span import count_common_leading_header_rows, record_table_page_bbox
 from app.pipelines.contracts import DocumentPage, DOMNode, PageProbeReport, SourceRef, UnifiedDOM
 from app.profiles.policies import extract_doc_series_metadata, extract_document_relations
 from app.utils.html_table import TableCellSpec, TableGrid
@@ -921,8 +922,9 @@ class _WindowedDOMAccumulator:
         *,
         explicit_title: str = "",
         is_continuation_hint: bool = False,
+        bbox: list[int] | None = None,
     ) -> bool:
-        """当当前表格为上一页/上一窗口开放表格的续表时使用 TableGrid 拓扑拼接并剥离重复表头。"""
+        """当当前表格为上一页/上一窗口开放表格的显式续表（续表/``^``/``vmerge``）时拼接并动态剥离多级重复表头。"""
         open_table = self.state.open_table
         if open_table is None or open_table.table_grid is None or open_table.table_grid.num_rows <= 0:
             return False
@@ -940,17 +942,20 @@ class _WindowedDOMAccumulator:
             return False
 
         explicit_continuation = is_continuation_hint or _is_continuation_caption(explicit_title)
-        first_row_repeats_header = len(detail_rows[0]) == len(prev_header) and _rows_equal(detail_rows[0], prev_header)
         incoming_vmerge = _grid_vmerge_coords(detail_grid)
         first_row_continues_vmerge = len(detail_rows[0]) == len(prev_header) and (
             (bool(detail_rows[0]) and detail_rows[0][0].strip() == "^") or any(r_idx == 0 for r_idx, _c_idx in incoming_vmerge)
         )
-        if not explicit_continuation and not first_row_repeats_header and not first_row_continues_vmerge:
+        if not explicit_continuation and not first_row_continues_vmerge:
             return False
 
-        start_idx = 1 if first_row_repeats_header else 0
-        if start_idx < detail_grid.num_rows:
-            open_table.table_grid = _ensure_grid_row_pages(prev_grid.append_grid(detail_grid, skip_leading_rows=start_idx, page_no=page_no), page_no)
+        skip_k = count_common_leading_header_rows(prev_rows, detail_rows, max_rows=3)
+        if "page_bboxes" not in open_table.meta:
+            record_table_page_bbox(open_table.meta, open_table.page_no, open_table.bbox)
+        record_table_page_bbox(open_table.meta, page_no, bbox)
+
+        if skip_k < detail_grid.num_rows:
+            open_table.table_grid = _ensure_grid_row_pages(prev_grid.append_grid(detail_grid, skip_leading_rows=skip_k, page_no=page_no), page_no)
             open_table.text = "\n".join(" | ".join(row) for row in open_table.table_grid.to_expanded_rows())
         self.state.open_table_last_page = page_no
         return True
@@ -982,6 +987,7 @@ class _WindowedDOMAccumulator:
             page_no,
             explicit_title=explicit_title,
             is_continuation_hint=is_continuation_hint,
+            bbox=bbox,
         ):
             return
 

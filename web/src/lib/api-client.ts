@@ -1486,7 +1486,6 @@ const OP_LABEL_MAP: Record<string, string> = {
   'query.route': '查询意图识别',
   'recall.bm25': '稀疏关键词召回',
   'recall.dense': '语义向量召回',
-  'recall.anchor': '精确文号召回',
   'recall.stat_multihop': '跨文档关联补查',
   'recall.concept': '本体概念扩展召回',
   'gate.pg_visibility': '版本与有效性校验',
@@ -1716,7 +1715,6 @@ export function formatChunkDisplayTags(rawFacets: string[], maxTags = 4): string
 }
 
 const INTENT_LABEL_MAP: Record<string, string> = {
-  ExactAnchor: '精确文号与条款',
   StandardHybrid: '常规混合检索',
   TabularQuery: '结构化表格查询',
   DeepMultiHop: '跨文档综合分析',
