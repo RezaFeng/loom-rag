@@ -62,6 +62,10 @@ MAX_OUTBOX_RETRIES = 5
 OUTBOX_STATUS_FAILED = "FAILED"
 OUTBOX_STATUS_RETRYING = "RETRYING"
 OUTBOX_STATUS_COMPLETED = "COMPLETED"
+_INTERNAL_CONTROL_OUTBOX_TYPES: tuple[str, ...] = (
+    OutboxEventType.DISPATCH_INGEST.value,
+    OutboxEventType.SIDE_TASK_LEASE.value,
+)
 
 DEFAULT_WEBHOOK_TIMEOUT_SECONDS = 5.0
 MAX_WEBHOOK_TIMEOUT_SECONDS = 30.0
@@ -378,12 +382,7 @@ async def claim_pending_outbox_batch(
     stmt = (
         select(KbOutboxEvent)
         .where(
-            KbOutboxEvent.event_type.notin_(
-                (
-                    OutboxEventType.DISPATCH_INGEST.value,
-                    OutboxEventType.SIDE_TASK_LEASE.value,
-                ),
-            ),
+            KbOutboxEvent.event_type.notin_(_INTERNAL_CONTROL_OUTBOX_TYPES),
             KbOutboxEvent.done_mask.bitwise_and(KbOutboxEvent.target_mask) != KbOutboxEvent.target_mask,
             KbOutboxEvent.target_status.in_(
                 (
@@ -438,7 +437,10 @@ async def ack_outbox_target(
 
     event = (
         await db.execute(
-            select(KbOutboxEvent).where(KbOutboxEvent.id == event_id, KbOutboxEvent.event_type != OutboxEventType.DISPATCH_INGEST.value),
+            select(KbOutboxEvent).where(
+                KbOutboxEvent.id == event_id,
+                KbOutboxEvent.event_type.notin_(_INTERNAL_CONTROL_OUTBOX_TYPES),
+            ),
         )
     ).scalar_one_or_none()
     if event is None:
@@ -470,7 +472,7 @@ async def ack_outbox_target(
             update(KbOutboxEvent)
             .where(
                 KbOutboxEvent.id == event_id,
-                KbOutboxEvent.event_type != OutboxEventType.DISPATCH_INGEST.value,
+                KbOutboxEvent.event_type.notin_(_INTERNAL_CONTROL_OUTBOX_TYPES),
                 KbOutboxEvent.target_status.in_(allowed_statuses),
             )
             .values(
@@ -490,7 +492,7 @@ async def ack_outbox_target(
             update(KbOutboxEvent)
             .where(
                 KbOutboxEvent.id == event_id,
-                KbOutboxEvent.event_type != OutboxEventType.DISPATCH_INGEST.value,
+                KbOutboxEvent.event_type.notin_(_INTERNAL_CONTROL_OUTBOX_TYPES),
             )
             .values(
                 done_mask=updated_mask,
@@ -523,7 +525,10 @@ async def fail_outbox_attempt(
 
     event = (
         await db.execute(
-            select(KbOutboxEvent).where(KbOutboxEvent.id == event_id, KbOutboxEvent.event_type != OutboxEventType.DISPATCH_INGEST.value),
+            select(KbOutboxEvent).where(
+                KbOutboxEvent.id == event_id,
+                KbOutboxEvent.event_type.notin_(_INTERNAL_CONTROL_OUTBOX_TYPES),
+            ),
         )
     ).scalar_one_or_none()
     if event is None:
@@ -820,6 +825,15 @@ async def dispatch_single_outbox_event(
     event_id = int(event.id)
     target_mask = int(event.target_mask)
     payload = dict(event.payload_json or {})
+
+    if str(event.event_type) in _INTERNAL_CONTROL_OUTBOX_TYPES:
+        return {
+            "event_id": event_id,
+            "event_type": event.event_type,
+            "acked": False,
+            "skipped": True,
+            "reason": "internal_control_event",
+        }
 
     if str(event.target_status) == OutboxTargetStatus.DEAD.value or payload.get("status") == OUTBOX_STATUS_FAILED or int(event.retry_count) >= max_retries:
         return {
@@ -1286,7 +1300,10 @@ async def dispatch_outbox_events_by_ids_async(
             events = list(
                 (
                     await bg_db.execute(
-                        select(KbOutboxEvent).where(KbOutboxEvent.id.in_(clean_ids)),
+                        select(KbOutboxEvent).where(
+                            KbOutboxEvent.id.in_(clean_ids),
+                            KbOutboxEvent.event_type.notin_(_INTERNAL_CONTROL_OUTBOX_TYPES),
+                        ),
                     )
                 )
                 .scalars()

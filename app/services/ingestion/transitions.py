@@ -610,9 +610,6 @@ async def claim_run(
     if lease_ttl_seconds < 1:
         raise ValueError("lease_ttl_seconds 必须大于等于 1")
 
-    now = normalize_clock_time(clock())
-    now_ts = int(now.timestamp())
-    lease_expires_at = now + timedelta(seconds=lease_ttl_seconds)
     is_pg = await _is_postgresql(db)
     if is_pg:
         # PR33: 与 Guard-Channel 派发器保持一致的先全局锁 `(1802, 1)` 后行锁顺序，消除并发转换窗口并避免死锁。
@@ -636,6 +633,11 @@ async def claim_run(
             retryable=False,
             trace_id=trace_id,
         )
+
+    # 在获取全局锁 `(1802, 1)` 与行锁之后再读取当前时钟，彻底杜绝等锁跨 TTL 后仍用过期快照放行旧派发凭证。
+    now = normalize_clock_time(clock())
+    now_ts = int(now.timestamp())
+    lease_expires_at = now + timedelta(seconds=lease_ttl_seconds)
 
     if (
         (expected_doc_uid is not None and run.doc_uid != expected_doc_uid)
@@ -686,13 +688,16 @@ async def claim_run(
 
     promote_inflight_outbox = False
     if expected_dispatch_token is not None:
-        admitted_active, flag = await verify_ingest_dispatch_admission_in_tx(
+        admitted_active, flag, verified_now = await verify_ingest_dispatch_admission_in_tx(
             db,
             run_uid=run_uid,
             expected_dispatch_token=expected_dispatch_token,
-            now=now,
             is_pg=is_pg,
+            clock=clock,
         )
+        now = verified_now
+        now_ts = int(now.timestamp())
+        lease_expires_at = now + timedelta(seconds=lease_ttl_seconds)
         if not admitted_active:
             if flag and auto_commit:
                 await db.commit()
@@ -1383,6 +1388,82 @@ async def reclaim_expired_attempt(
             next_retry_at=next_retry_at.isoformat() if next_retry_at is not None else None,
         ),
     )
+
+
+async def reclaim_corrupted_unbuilt_run(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    run_uid: str,
+    retry_delay_seconds: int = 10,
+    actor: str = "reconciler",
+    trace_id: str | None = None,
+    clock: Clock = default_clock,
+    auto_commit: bool = True,
+) -> bool:
+    """回收异常缺少 build_uid 且租约已过期或为空的 RUNNING 任务，释放 Guard-Channel 槽位。"""
+    if retry_delay_seconds < 0:
+        raise ValueError("retry_delay_seconds 不能为负数")
+
+    now = normalize_clock_time(clock())
+    now_ts = int(now.timestamp())
+    next_retry_at = now + timedelta(seconds=retry_delay_seconds)
+    cas_stmt = (
+        update(KbIngestRun)
+        .where(
+            KbIngestRun.tenant_id == tenant_id,
+            KbIngestRun.kb_id == kb_id,
+            KbIngestRun.run_uid == run_uid,
+            KbIngestRun.run_status == IngestRunStatus.RUNNING.value,
+            KbIngestRun.build_uid.is_(None),
+            or_(
+                KbIngestRun.lease_expires_at.is_(None),
+                KbIngestRun.lease_expires_at <= now,
+            ),
+        )
+        .values(
+            run_status=IngestRunStatus.RETRY_WAIT.value,
+            worker_owner=None,
+            heartbeat_time=None,
+            lease_expires_at=None,
+            next_retry_at=next_retry_at,
+            error_code="CORRUPTED_RUNNING_LEASE_RECLAIMED",
+            error_detail="运行态任务缺少有效 build_uid 且租约已过期被对账器回收",
+            revision=KbIngestRun.revision + 1,
+            update_time=now,
+            update_timestamp=now_ts,
+        )
+        .execution_options(synchronize_session="fetch")
+    )
+    cas_result = cast(CursorResult[Any], await db.execute(cas_stmt))
+    if (cas_result.rowcount or 0) != 1:
+        if auto_commit:
+            await db.rollback()
+        return False
+
+    await record_audit_log(
+        db,
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        domain="ingestion",
+        command="reclaim_corrupted_unbuilt_run",
+        actor=actor,
+        resource_type="ingest_run",
+        resource_uid=run_uid,
+        before_state={"run_status": IngestRunStatus.RUNNING.value, "build_uid": None},
+        after_state={
+            "run_status": IngestRunStatus.RETRY_WAIT.value,
+            "next_retry_at": next_retry_at.isoformat(),
+        },
+        reason="对账器回收缺少 build_uid 的过期运行态任务",
+        trace_id=trace_id,
+        auto_commit=False,
+    )
+    await notify_ingest_slot_freed_in_tx(db, run_uid)
+    if auto_commit:
+        await db.commit()
+    return True
 
 
 async def record_worker_crash_attempt(
@@ -2301,6 +2382,7 @@ __all__ = [
     "fail_run_permanently",
     "get_run_and_document_view",
     "publish_ingest_run_terminal_notification",
+    "reclaim_corrupted_unbuilt_run",
     "reclaim_expired_attempt",
     "renew_lease_and_progress",
     "report_transient_failure",

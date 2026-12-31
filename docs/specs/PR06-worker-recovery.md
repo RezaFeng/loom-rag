@@ -17,7 +17,7 @@
 
 ## 实现决策与架构约束
 
-- 派发器短租约认领目标，事务外投递标识与版本引用。对账器补扫长期无人认领任务，Beat 负责周期维护，共享同一套恢复命令。
+- 派发器短租约认领目标，事务外投递标识与版本引用。对账器补扫长期无人认领任务；PR33 收敛后周期维护已由独立 `pg-dispatcher` 进程接管（Beat 已退役，见 [PR33](PR33-three-process-runtime-convergence-and-guard-channel-admission.md)），共享同一套恢复命令。
 - P1 即时上传、P2 批量与维护有独立消费者，保护 P0。以 20 秒心跳、15 秒巡检为起点，按测得调度抖动记录租约长度与失联判据。
 - 固定 SourceRef、UnifiedDOM（`document_ir/v1`）、切片和 IndexBundle 的 schema 版本。检查点绑定摘要、方案、代际与清单。窗口最多 32 页，按像素和内存收缩。
 

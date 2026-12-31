@@ -18,7 +18,9 @@ import json
 import os
 import signal
 import sys
+import threading
 import time
+import weakref
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
@@ -30,7 +32,6 @@ from redis.exceptions import RedisError
 
 from app.core.config import BaseConfig, get_config
 from app.core.enums import OutboxEventType, QoSPriority
-from app.core.executor import run_in_sync_executor
 from app.core.telemetry import get_bound_request_id, get_bound_trace_id
 from app.core.transitions import default_clock
 from app.db import redis_client as db_redis
@@ -52,30 +53,31 @@ from app.services.publication.mutations import (
     commit_periodic_cadence_in_pg,
     get_ingest_slot_occupancy,
     is_periodic_cadence_due_in_pg,
+    record_periodic_defer_since_in_pg,
     release_periodic_cadence_in_pg,
     release_side_task_lease,
-    sync_periodic_cadence_cooldown_in_pg,
     try_acquire_side_task_lease,
 )
 from app.services.publication.transitions import activate_due_pending_effective_documents
-from app.services.releases.queries import (
-    has_claimable_backfill_binding,
+from app.services.releases.backfill_lease import (
     release_backfill_dispatch_slot,
     reserve_backfill_dispatch_slot,
 )
+from app.services.releases.queries import has_claimable_backfill_binding
 from app.services.runtime_clients import (
     WorkerClientPool,
     close_worker_client_pool,
     get_worker_client_pool,
 )
 from app.tasks.celery_app import (
+    BEAT_TASK_RECONCILE_ORPHAN_OBJECTS,
+    QUEUE_MAINTENANCE,
     QUEUE_P2_BULK,
     TASK_EXTRACT_LEXICON_CANDIDATES,
     TASK_INGEST_DOCUMENT,
     celery_app,
     resolve_periodic_scheduler_specs,
 )
-from app.utils.uuid_tools import generate_uuid7
 
 if TYPE_CHECKING:
     # 延迟导入：仅类型检查阶段引用模型网关类型。
@@ -96,17 +98,8 @@ DEFAULT_PERIODIC_TICK_SECONDS = 5.0
 DEFAULT_ORPHAN_GC_MAX_DEFER_SECONDS = 300.0
 DEFAULT_LISTEN_HEALTH_PING_SECONDS = 30.0
 DEFAULT_SHUTDOWN_GRACE_SECONDS = 10.0
+DEFAULT_BROKER_SEND_TIMEOUT_SECONDS = 10.0
 _PERIODIC_SEND_LEASE_MAX_SECONDS = 15.0
-
-REDIS_PERIODIC_BACKFILL_KEY = "loom_rag:scheduler:periodic:generation-backfill-10s"
-REDIS_PERIODIC_ORPHAN_KEY = "loom_rag:scheduler:periodic:reconcile-orphan-objects-3600s"
-REDIS_PERIODIC_ORPHAN_DUE_KEY = "loom_rag:scheduler:periodic:reconcile-orphan-due-since"
-
-_REDIS_COMPARE_AND_DELETE_LUA = "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) else return 0 end"
-_REDIS_COMPARE_AND_COMMIT_LUA = (
-    "local cur = redis.call('GET', KEYS[1]) "
-    "if cur == ARGV[1] or not cur then redis.call('PSETEX', KEYS[1], tonumber(ARGV[2]), ARGV[3]); return 1 else return 0 end"
-)
 
 _OUTBOX_VECTOR_EVENTS: frozenset[str] = frozenset(
     {
@@ -121,50 +114,6 @@ _OUTBOX_STORAGE_EVENTS: frozenset[str] = frozenset(
         OutboxEventType.DELETE_VERSION.value,
     },
 )
-
-
-def _decode_redis_str(raw: Any) -> str | None:
-    if raw is None:
-        return None
-    return raw.decode() if isinstance(raw, bytes) else str(raw)
-
-
-async def _redis_compare_and_delete(redis_client: Any, key: str, expected_value: str) -> bool:
-    """按唯一持有者值原子删除 Redis 键，避免跨 TTL 慢失败误删其他副本的新键。"""
-    eval_fn = getattr(redis_client, "eval", None)
-    if callable(eval_fn):
-        res = await eval_fn(_REDIS_COMPARE_AND_DELETE_LUA, 1, key, expected_value)
-        return bool(int(res or 0))
-    if _decode_redis_str(await redis_client.get(key)) == expected_value:
-        await redis_client.delete(key)
-        return True
-    return False
-
-
-async def _redis_compare_and_commit(
-    redis_client: Any,
-    key: str,
-    expected_inflight: str,
-    committed_value: str,
-    ttl_ms: int,
-) -> bool:
-    """发送成功后按持有者令牌原子升级为完整周期冷却键。"""
-    eval_fn = getattr(redis_client, "eval", None)
-    if callable(eval_fn):
-        res = await eval_fn(
-            _REDIS_COMPARE_AND_COMMIT_LUA,
-            1,
-            key,
-            expected_inflight,
-            str(max(1000, int(ttl_ms))),
-            committed_value,
-        )
-        return bool(int(res or 0))
-    cur = _decode_redis_str(await redis_client.get(key))
-    if cur is None or cur == expected_inflight:
-        await redis_client.set(key, committed_value, px=max(1000, int(ttl_ms)))
-        return True
-    return False
 
 
 def _resolve_dispatcher_pool(cfg: BaseConfig) -> WorkerClientPool:
@@ -183,6 +132,47 @@ def _resolve_dispatcher_qos_governor(
     return _resolve_dispatcher_pool(cfg).get_qos_governor()
 
 
+_BROKER_THREAD_LIMIT = 16
+_BROKER_THREAD_SEMS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = weakref.WeakKeyDictionary()
+
+
+async def _run_in_bounded_daemon_thread[R](
+    timeout_seconds: float,
+    func: Callable[..., R],
+    /,
+    *args: Any,
+    **kwargs: Any,
+) -> R:
+    """在有界守护线程中执行同步 Broker I/O 并施加严格超时，确保 SIGTERM 停机绝不被非守护线程池阻塞。"""
+    loop = asyncio.get_running_loop()
+    sem = _BROKER_THREAD_SEMS.get(loop)
+    if sem is None:
+        sem = asyncio.Semaphore(_BROKER_THREAD_LIMIT)
+        _BROKER_THREAD_SEMS[loop] = sem
+
+    async def _invoke() -> R:
+        async with sem:
+            fut: asyncio.Future[R] = loop.create_future()
+
+            def _worker() -> None:
+                try:
+                    res = func(*args, **kwargs)
+                except BaseException as exc:  # noqa: BLE001
+                    if not fut.done() and not loop.is_closed():
+                        with contextlib.suppress(RuntimeError):
+                            loop.call_soon_threadsafe(fut.set_exception, exc)
+                else:
+                    if not fut.done() and not loop.is_closed():
+                        with contextlib.suppress(RuntimeError):
+                            loop.call_soon_threadsafe(fut.set_result, res)
+
+            thread = threading.Thread(target=_worker, name="loom-broker-daemon", daemon=True)
+            thread.start()
+            return await fut
+
+    return await asyncio.wait_for(_invoke(), timeout=max(0.5, float(timeout_seconds)))
+
+
 async def send_celery_task(
     task_name: str,
     *,
@@ -190,8 +180,9 @@ async def send_celery_task(
     queue: str,
     headers: dict[str, str] | None = None,
     expires: int | float | None = None,
+    timeout_seconds: float = DEFAULT_BROKER_SEND_TIMEOUT_SECONDS,
 ) -> str:
-    """通过 ``celery_app.send_task`` 在线程池中异步投递任务，避免触发任务模块导入或阻塞事件循环。"""
+    """通过 ``celery_app.send_task`` 在有界守护线程中异步投递任务并施加超时，避免阻塞事件循环或停机。"""
     send_kwargs: dict[str, Any] = {
         "kwargs": kwargs or {},
         "queue": queue,
@@ -201,7 +192,12 @@ async def send_celery_task(
     if expires is not None:
         send_kwargs["expires"] = expires
     try:
-        result = await run_in_sync_executor(celery_app.send_task, task_name, **send_kwargs)
+        result = await _run_in_bounded_daemon_thread(
+            timeout_seconds,
+            celery_app.send_task,
+            task_name,
+            **send_kwargs,
+        )
     except (OperationalError, RedisError, OSError, TimeoutError) as exc:
         raise ConnectionError("Celery Broker 投递失败") from exc
     return str(result.id)
@@ -240,37 +236,50 @@ async def dispatch_pending_side_tasks_async(
         )
     dispatched = 0
     failed = 0
-    for item in claimed:
+    for idx, item in enumerate(claimed):
         lease_key = str(item["lease_key"])
         dispatch_token = str(item["dispatch_token"])
         payload = dict(item["payload"])
-        task_name = str(payload.get("task") or TASK_EXTRACT_LEXICON_CANDIDATES)
-        kwargs: dict[str, Any] = {
-            "tenant_id": payload.get("tenant_id"),
-            "kb_id": payload.get("kb_id"),
-            "doc_uid": payload.get("doc_uid"),
-            "build_uid": payload.get("build_uid"),
-            "lease_token": dispatch_token,
-        }
+        if lease_key == "side_lease:orphan_gc":
+            task_name = str(payload.get("task") or BEAT_TASK_RECONCILE_ORPHAN_OBJECTS)
+            target_queue = str(payload.get("queue") or QUEUE_MAINTENANCE)
+            kwargs: dict[str, Any] = {
+                "lease_key": lease_key,
+                "dispatch_token": dispatch_token,
+            }
+            task_expires = 3600
+        else:
+            task_name = str(payload.get("task") or TASK_EXTRACT_LEXICON_CANDIDATES)
+            target_queue = QUEUE_P2_BULK
+            kwargs = {
+                "tenant_id": payload.get("tenant_id"),
+                "kb_id": payload.get("kb_id"),
+                "doc_uid": payload.get("doc_uid"),
+                "build_uid": payload.get("build_uid"),
+                "lease_token": dispatch_token,
+            }
+            task_expires = 300
         try:
             await send_task_fn(
                 task_name,
                 kwargs=kwargs,
-                queue=QUEUE_P2_BULK,
-                expires=300,
+                queue=target_queue,
+                expires=task_expires,
             )
             dispatched += 1
         except BaseException as exc:
             failed += 1
-            with contextlib.suppress(BaseException):
-                async with db_session.AsyncSessionLocal() as release_db:
-                    await release_side_task_lease(
-                        release_db,
-                        lease_key=lease_key,
-                        dispatch_token=dispatch_token,
-                        completed=False,
-                        requeue=True,
-                    )
+            rollback_items = claimed[idx:] if isinstance(exc, asyncio.CancelledError) else [item]
+            for rb in rollback_items:
+                with contextlib.suppress(BaseException):
+                    async with db_session.AsyncSessionLocal() as release_db:
+                        await release_side_task_lease(
+                            release_db,
+                            lease_key=str(rb["lease_key"]),
+                            dispatch_token=str(rb["dispatch_token"]),
+                            completed=False,
+                            requeue=str(rb["lease_key"]) != "side_lease:orphan_gc",
+                        )
             if isinstance(exc, asyncio.CancelledError):
                 raise
             logger.warning(f"延迟旁路任务补发失败（已回退待重试）: lease_key={lease_key}, err={exc}")
@@ -325,7 +334,10 @@ async def reconcile_stale_documents_async(
 ) -> dict[str, Any]:
     """委派至 ingestion.dispatcher 执行统一对账循环（过期租约回收、到期重试与滞留 QUEUED 补投）。"""
     try:
-        idle_priorities = await run_in_sync_executor(_idle_ingest_priorities)
+        idle_priorities = await _run_in_bounded_daemon_thread(
+            DEFAULT_BROKER_SEND_TIMEOUT_SECONDS,
+            _idle_ingest_priorities,
+        )
     except (ChannelError, OperationalError, RedisError, OSError, TimeoutError) as exc:
         logger.warning("无法确认入库队列深度，暂缓已投递任务的补投: {}", type(exc).__name__)
         idle_priorities = frozenset()
@@ -401,119 +413,21 @@ async def dispatch_outbox_batch_async(
     }
 
 
-async def _acquire_periodic_send_lease(
-    *,
-    cadence_key: str,
-    redis_key: str,
-    send_lease_seconds: float,
-    effective_redis: Any | None,
-    now_epoch: float,
-) -> tuple[str | None, str]:
-    """两阶段周期防重第 1 步：获取短期发送租约（优先 Redis，Redis 不可用或异常时自动切至 PG 跨副本锁）。"""
-    token = generate_uuid7()
-    inflight_val = f"inflight:{token}"
-    lease_ms = max(1000, int(send_lease_seconds * 1000))
-    if effective_redis is not None:
-        try:
-            acquired = bool(await effective_redis.set(redis_key, inflight_val, nx=True, px=lease_ms))
-            return (token if acquired else None), "redis"
-        except RedisError as exc:
-            logger.warning(f"周期调度 Redis 发送租约异常，切至 PG 跨副本协调: key={cadence_key}, err={exc}")
-
-    async with db_session.AsyncSessionLocal() as db:
-        pg_token = await claim_periodic_cadence_in_pg(
-            db,
-            cadence_key=cadence_key,
-            send_lease_seconds=send_lease_seconds,
-            now_epoch=now_epoch,
-        )
-    return pg_token, "pg"
-
-
-async def _commit_periodic_cadence(
-    *,
-    cadence_key: str,
-    redis_key: str,
-    backend: str,
-    token: str,
-    interval_seconds: float,
-    effective_redis: Any | None,
-    now_epoch: float,
-) -> None:
-    """两阶段周期防重第 2 步：发送成功后原子提交完整周期冷却键，并双写 PG 冷却截止时间以抗 Redis 故障切换。"""
-    if backend == "redis" and effective_redis is not None:
-        try:
-            await _redis_compare_and_commit(
-                effective_redis,
-                redis_key,
-                f"inflight:{token}",
-                f"committed:{token}",
-                max(1000, int(interval_seconds * 1000)),
-            )
-        except RedisError as exc:
-            logger.warning(f"周期调度 Redis 提交冷却失败，同步记录至 PG: key={cadence_key}, err={exc}")
-        with contextlib.suppress(Exception):
-            async with db_session.AsyncSessionLocal() as db:
-                await sync_periodic_cadence_cooldown_in_pg(
-                    db,
-                    cadence_key=cadence_key,
-                    token=token,
-                    interval_seconds=interval_seconds,
-                    now_epoch=now_epoch,
-                )
-        return
-    async with db_session.AsyncSessionLocal() as db:
-        await commit_periodic_cadence_in_pg(
-            db,
-            cadence_key=cadence_key,
-            token=token,
-            interval_seconds=interval_seconds,
-            now_epoch=now_epoch,
-        )
-
-
-async def _release_periodic_send_lease(
-    *,
-    cadence_key: str,
-    redis_key: str,
-    backend: str,
-    token: str,
-    effective_redis: Any | None,
-    now_epoch: float,
-) -> None:
-    """发送失败、池满或任务被取消时，按持有者 token 原子撤销短期发送租约，绝不误删新副本的键。"""
-    if backend == "redis" and effective_redis is not None:
-        with contextlib.suppress(BaseException):
-            await _redis_compare_and_delete(effective_redis, redis_key, f"inflight:{token}")
-        return
-    with contextlib.suppress(BaseException):
-        async with db_session.AsyncSessionLocal() as db:
-            await release_periodic_cadence_in_pg(
-                db,
-                cadence_key=cadence_key,
-                token=token,
-                now_epoch=now_epoch,
-            )
-
-
 async def run_periodic_scheduler_tick(
     *,
     state: dict[str, Any] | None = None,
     settings: BaseConfig | None = None,
-    redis_client: Any | None = None,
     qos_governor: QoSGovernor | None = None,
     send_task_fn: Callable[..., Awaitable[str]] = send_celery_task,
     max_orphan_defer_seconds: float = DEFAULT_ORPHAN_GC_MAX_DEFER_SECONDS,
     now_monotonic: float | None = None,
     now_epoch: float | None = None,
 ) -> dict[str, Any]:
-    """执行单次周期调度检查（替代 Celery Beat）：消费唯一事实源规格、共享 Guard-Channel P2 预算与两阶段防重。"""
-    del now_monotonic
+    """执行单次周期调度检查（替代 Celery Beat）：PostgreSQL `(1802, 2)` 单权威节拍防重 + Guard-Channel 共享槽。"""
+    del state, now_monotonic
     cfg = settings or get_config()
-    sched_state = state if state is not None else {}
     epoch_now = time.time() if now_epoch is None else float(now_epoch)
     tick_clock = (lambda: datetime.fromtimestamp(epoch_now, tz=UTC)) if now_epoch is not None else default_clock
-    effective_redis = redis_client if redis_client is not None else (db_redis.redis_pool if getattr(cfg, "REDIS_ENABLED", False) else None)
     governor = _resolve_dispatcher_qos_governor(cfg, qos_governor=qos_governor)
 
     specs = resolve_periodic_scheduler_specs(cfg)
@@ -534,132 +448,26 @@ async def run_periodic_scheduler_tick(
     free_total = max(0, total_slots - active_total)
     free_p2 = max(0, max_p2_slots - active_p2)
 
-    # 1. generation-backfill-10s：在全局单锁下原子预留 1 条回填绑定并计入 active_p2，绝不侵占 P1 保留槽。
-    backfill_result: dict[str, Any] = {"status": "idle"}
-    if not has_backfill_work:
-        backfill_result = {"status": "idle_no_binding"}
-    else:
-        deferred = await governor.bulk_deferral()
-        if deferred is not None:
-            backfill_result = {"status": "deferred_qos", "reason": deferred.reason}
-        elif free_total <= 0 or free_p2 <= 0:
-            backfill_result = {"status": "deferred_pool_busy", "active_p1": active_p1, "active_p2": active_p2}
-        else:
-            send_lease_s = min(_PERIODIC_SEND_LEASE_MAX_SECONDS, backfill_interval)
-            cadence_token, cadence_backend = await _acquire_periodic_send_lease(
-                cadence_key="generation-backfill-10s",
-                redis_key=REDIS_PERIODIC_BACKFILL_KEY,
-                send_lease_seconds=send_lease_s,
-                effective_redis=effective_redis,
-                now_epoch=epoch_now,
-            )
-            if cadence_token is None:
-                backfill_result = {"status": "cooldown"}
-            else:
-                async with db_session.AsyncSessionLocal() as db:
-                    reserved, active_p1, active_p2 = await reserve_backfill_dispatch_slot(
-                        db,
-                        total_slots=total_slots,
-                        reserved_p1_slots=effective_reserved_p1,
-                        dispatch_lease_seconds=max(15.0, backfill_interval),
-                        now_epoch=epoch_now,
-                        clock=tick_clock,
-                    )
-                if reserved is None:
-                    await _release_periodic_send_lease(
-                        cadence_key="generation-backfill-10s",
-                        redis_key=REDIS_PERIODIC_BACKFILL_KEY,
-                        backend=cadence_backend,
-                        token=cadence_token,
-                        effective_redis=effective_redis,
-                        now_epoch=epoch_now,
-                    )
-                    backfill_result = {"status": "deferred_pool_busy", "active_p1": active_p1, "active_p2": active_p2}
-                else:
-                    binding_id, binding_token = reserved
-                    active_total = active_p1 + active_p2
-                    free_total = max(0, total_slots - active_total)
-                    free_p2 = max(0, max_p2_slots - active_p2)
-                    try:
-                        task_id = await send_task_fn(
-                            bf_spec["task"],
-                            kwargs={},
-                            queue=bf_spec["queue"],
-                            expires=max(1, int(backfill_interval)),
-                        )
-                    except BaseException as exc:
-                        with contextlib.suppress(BaseException):
-                            async with db_session.AsyncSessionLocal() as rel_db:
-                                await release_backfill_dispatch_slot(
-                                    rel_db,
-                                    binding_id=binding_id,
-                                    dispatch_token=binding_token,
-                                )
-                        await _release_periodic_send_lease(
-                            cadence_key="generation-backfill-10s",
-                            redis_key=REDIS_PERIODIC_BACKFILL_KEY,
-                            backend=cadence_backend,
-                            token=cadence_token,
-                            effective_redis=effective_redis,
-                            now_epoch=epoch_now,
-                        )
-                        if isinstance(exc, asyncio.CancelledError):
-                            raise
-                        logger.warning(f"周期回填任务投递失败（已原子撤销防重与槽位租约）: err={exc}")
-                        backfill_result = {"status": "dispatch_failed", "error": str(exc) or type(exc).__name__}
-                    else:
-                        await _commit_periodic_cadence(
-                            cadence_key="generation-backfill-10s",
-                            redis_key=REDIS_PERIODIC_BACKFILL_KEY,
-                            backend=cadence_backend,
-                            token=cadence_token,
-                            interval_seconds=backfill_interval,
-                            effective_redis=effective_redis,
-                            now_epoch=epoch_now,
-                        )
-                        backfill_result = {"status": "dispatched", "task_id": task_id, "queue": bf_spec["queue"]}
-
-    # 2. reconcile-orphan-objects-3600s：常规需共享 P2 槽空闲，持续满载超退让上限后保底投递；两阶段租约防丢周期。
+    # 1. reconcile-orphan-objects-3600s 优先评估（每小时一次维护，避免 10s 回填抢走刚释放的唯一槽位）：
+    # PG 单权威节拍；常规使用空闲共享 P2 槽，退让超限时可借空闲 P1 槽但严格遵守 N1+N2 <= C。
     orphan_result: dict[str, Any] = {"status": "cooldown"}
-    orphan_due = False
-    orphan_used_redis = False
-    if effective_redis is not None:
-        try:
-            orphan_used_redis = True
-            orphan_due = not bool(await effective_redis.exists(REDIS_PERIODIC_ORPHAN_KEY))
-        except RedisError as exc:
-            logger.warning(f"孤儿清理 Redis 状态查询异常，切至 PG 跨副本查询: err={exc}")
-            orphan_used_redis = False
-    if not orphan_used_redis:
-        async with db_session.AsyncSessionLocal() as db:
-            orphan_due = await is_periodic_cadence_due_in_pg(
-                db,
-                cadence_key="reconcile-orphan-objects-3600s",
-                now_epoch=epoch_now,
-            )
+    async with db_session.AsyncSessionLocal() as db:
+        orphan_due = await is_periodic_cadence_due_in_pg(
+            db,
+            cadence_key="reconcile-orphan-objects-3600s",
+            now_epoch=epoch_now,
+        )
 
     if orphan_due:
         force_after_defer = False
         pool_has_shared_slot = free_total > 0 and free_p2 > 0
         if not pool_has_shared_slot:
-            due_since_epoch: float | None = None
-            if orphan_used_redis and effective_redis is not None:
-                try:
-                    raw_due = await effective_redis.get(REDIS_PERIODIC_ORPHAN_DUE_KEY)
-                    if raw_due is None:
-                        await effective_redis.set(
-                            REDIS_PERIODIC_ORPHAN_DUE_KEY,
-                            str(epoch_now),
-                            nx=True,
-                            ex=max(600, int(orphan_interval)),
-                        )
-                        raw_due = await effective_redis.get(REDIS_PERIODIC_ORPHAN_DUE_KEY)
-                    if raw_due is not None:
-                        due_since_epoch = float(_decode_redis_str(raw_due) or epoch_now)
-                except (RedisError, ValueError):
-                    due_since_epoch = None
-            if due_since_epoch is None:
-                due_since_epoch = float(sched_state.setdefault("orphan_due_since_epoch", epoch_now))
+            async with db_session.AsyncSessionLocal() as db:
+                due_since_epoch = await record_periodic_defer_since_in_pg(
+                    db,
+                    cadence_key="reconcile-orphan-objects-3600s",
+                    now_epoch=epoch_now,
+                )
             waited = max(0.0, epoch_now - due_since_epoch)
             if waited >= max(0.0, float(max_orphan_defer_seconds)):
                 force_after_defer = True
@@ -673,13 +481,13 @@ async def run_periodic_scheduler_tick(
 
         if pool_has_shared_slot or force_after_defer:
             send_lease_s = min(_PERIODIC_SEND_LEASE_MAX_SECONDS, orphan_interval)
-            gc_cadence_token, gc_cadence_backend = await _acquire_periodic_send_lease(
-                cadence_key="reconcile-orphan-objects-3600s",
-                redis_key=REDIS_PERIODIC_ORPHAN_KEY,
-                send_lease_seconds=send_lease_s,
-                effective_redis=effective_redis if orphan_used_redis else None,
-                now_epoch=epoch_now,
-            )
+            async with db_session.AsyncSessionLocal() as db:
+                gc_cadence_token = await claim_periodic_cadence_in_pg(
+                    db,
+                    cadence_key="reconcile-orphan-objects-3600s",
+                    send_lease_seconds=send_lease_s,
+                    now_epoch=epoch_now,
+                )
             if gc_cadence_token is None:
                 orphan_result = {"status": "cooldown"}
             else:
@@ -692,22 +500,25 @@ async def run_periodic_scheduler_tick(
                         total_slots=total_slots,
                         reserved_p1_slots=effective_reserved_p1,
                         lease_seconds=300,
-                        allow_reserved_override=force_after_defer,
-                        enqueue_if_busy=False,
+                        allow_p1_slot_when_deferred=force_after_defer,
+                        enqueue_if_busy=force_after_defer,
                         clock=tick_clock,
                     )
+                active_total = active_p1 + active_p2
+                free_total = max(0, total_slots - active_total)
+                free_p2 = max(0, max_p2_slots - active_p2)
                 if gc_slot_token is None:
-                    await _release_periodic_send_lease(
-                        cadence_key="reconcile-orphan-objects-3600s",
-                        redis_key=REDIS_PERIODIC_ORPHAN_KEY,
-                        backend=gc_cadence_backend,
-                        token=gc_cadence_token,
-                        effective_redis=effective_redis if orphan_used_redis else None,
-                        now_epoch=epoch_now,
-                    )
+                    with contextlib.suppress(BaseException):
+                        async with db_session.AsyncSessionLocal() as rel_db:
+                            await release_periodic_cadence_in_pg(
+                                rel_db,
+                                cadence_key="reconcile-orphan-objects-3600s",
+                                token=gc_cadence_token,
+                                now_epoch=epoch_now,
+                            )
                     orphan_result = {
                         "status": "deferred_pool_busy",
-                        "active_total": active_p1 + active_p2,
+                        "active_total": active_total,
                         "active_p2": active_p2,
                     }
                 else:
@@ -729,38 +540,118 @@ async def run_periodic_scheduler_tick(
                                     lease_key="side_lease:orphan_gc",
                                     dispatch_token=gc_slot_token,
                                     completed=False,
+                                    requeue=False,
                                 )
-                        await _release_periodic_send_lease(
-                            cadence_key="reconcile-orphan-objects-3600s",
-                            redis_key=REDIS_PERIODIC_ORPHAN_KEY,
-                            backend=gc_cadence_backend,
-                            token=gc_cadence_token,
-                            effective_redis=effective_redis if orphan_used_redis else None,
-                            now_epoch=epoch_now,
-                        )
+                        with contextlib.suppress(BaseException):
+                            async with db_session.AsyncSessionLocal() as rel_db:
+                                await release_periodic_cadence_in_pg(
+                                    rel_db,
+                                    cadence_key="reconcile-orphan-objects-3600s",
+                                    token=gc_cadence_token,
+                                    now_epoch=epoch_now,
+                                )
                         if isinstance(exc, asyncio.CancelledError):
                             raise
-                        logger.warning(f"周期孤儿清理任务投递失败（已原子撤销防重与槽位租约）: err={exc}")
+                        logger.warning(f"周期孤儿清理任务投递失败（已原子撤销 PG 防重与槽位租约）: err={exc}")
                         orphan_result = {"status": "dispatch_failed", "error": str(exc) or type(exc).__name__}
                     else:
-                        await _commit_periodic_cadence(
-                            cadence_key="reconcile-orphan-objects-3600s",
-                            redis_key=REDIS_PERIODIC_ORPHAN_KEY,
-                            backend=gc_cadence_backend,
-                            token=gc_cadence_token,
-                            interval_seconds=orphan_interval,
-                            effective_redis=effective_redis if orphan_used_redis else None,
-                            now_epoch=epoch_now,
-                        )
-                        sched_state.pop("orphan_due_since_epoch", None)
-                        if orphan_used_redis and effective_redis is not None:
-                            with contextlib.suppress(Exception):
-                                await effective_redis.delete(REDIS_PERIODIC_ORPHAN_DUE_KEY)
+                        async with db_session.AsyncSessionLocal() as db:
+                            await commit_periodic_cadence_in_pg(
+                                db,
+                                cadence_key="reconcile-orphan-objects-3600s",
+                                token=gc_cadence_token,
+                                interval_seconds=orphan_interval,
+                                now_epoch=epoch_now,
+                            )
                         orphan_result = {
                             "status": "dispatched_after_defer" if force_after_defer else "dispatched",
                             "task_id": task_id,
                             "queue": gc_spec["queue"],
                         }
+
+    # 2. generation-backfill-10s：在 PG 单权威节拍与全局单锁下原子预留 1 条回填绑定并计入 active_p2，绝不侵占 P1 保留槽。
+    backfill_result: dict[str, Any] = {"status": "idle"}
+    if not has_backfill_work:
+        backfill_result = {"status": "idle_no_binding"}
+    else:
+        deferred = await governor.bulk_deferral()
+        if deferred is not None:
+            backfill_result = {"status": "deferred_qos", "reason": deferred.reason}
+        elif free_total <= 0 or free_p2 <= 0:
+            backfill_result = {"status": "deferred_pool_busy", "active_p1": active_p1, "active_p2": active_p2}
+        else:
+            send_lease_s = min(_PERIODIC_SEND_LEASE_MAX_SECONDS, backfill_interval)
+            async with db_session.AsyncSessionLocal() as db:
+                cadence_token = await claim_periodic_cadence_in_pg(
+                    db,
+                    cadence_key="generation-backfill-10s",
+                    send_lease_seconds=send_lease_s,
+                    now_epoch=epoch_now,
+                )
+            if cadence_token is None:
+                backfill_result = {"status": "cooldown"}
+            else:
+                async with db_session.AsyncSessionLocal() as db:
+                    reserved, active_p1, active_p2 = await reserve_backfill_dispatch_slot(
+                        db,
+                        total_slots=total_slots,
+                        reserved_p1_slots=effective_reserved_p1,
+                        dispatch_lease_seconds=max(15.0, backfill_interval),
+                        now_epoch=epoch_now,
+                        clock=tick_clock,
+                    )
+                if reserved is None:
+                    with contextlib.suppress(BaseException):
+                        async with db_session.AsyncSessionLocal() as rel_db:
+                            await release_periodic_cadence_in_pg(
+                                rel_db,
+                                cadence_key="generation-backfill-10s",
+                                token=cadence_token,
+                                now_epoch=epoch_now,
+                            )
+                    backfill_result = {"status": "deferred_pool_busy", "active_p1": active_p1, "active_p2": active_p2}
+                else:
+                    binding_id, binding_token = reserved
+                    active_total = active_p1 + active_p2
+                    free_total = max(0, total_slots - active_total)
+                    free_p2 = max(0, max_p2_slots - active_p2)
+                    try:
+                        task_id = await send_task_fn(
+                            bf_spec["task"],
+                            kwargs={"binding_id": binding_id, "dispatch_token": binding_token},
+                            queue=bf_spec["queue"],
+                            expires=max(1, int(backfill_interval)),
+                        )
+                    except BaseException as exc:
+                        with contextlib.suppress(BaseException):
+                            async with db_session.AsyncSessionLocal() as rel_db:
+                                await release_backfill_dispatch_slot(
+                                    rel_db,
+                                    binding_id=binding_id,
+                                    dispatch_token=binding_token,
+                                )
+                        with contextlib.suppress(BaseException):
+                            async with db_session.AsyncSessionLocal() as rel_db:
+                                await release_periodic_cadence_in_pg(
+                                    rel_db,
+                                    cadence_key="generation-backfill-10s",
+                                    token=cadence_token,
+                                    now_epoch=epoch_now,
+                                )
+                        if isinstance(exc, asyncio.CancelledError):
+                            raise
+                        logger.warning(f"周期回填任务投递失败（已原子撤销 PG 防重与槽位租约）: err={exc}")
+                        backfill_result = {"status": "dispatch_failed", "error": str(exc) or type(exc).__name__}
+                    else:
+                        async with db_session.AsyncSessionLocal() as db:
+                            await commit_periodic_cadence_in_pg(
+                                db,
+                                cadence_key="generation-backfill-10s",
+                                token=cadence_token,
+                                interval_seconds=backfill_interval,
+                                now_epoch=epoch_now,
+                            )
+                        backfill_result = {"status": "dispatched", "task_id": task_id, "queue": bf_spec["queue"]}
 
     return {
         "active_p1": active_p1,
@@ -822,7 +713,7 @@ async def listen_ingest_outbox_notifications(
     while not stop_event.is_set():
         conn: Any = None
         try:
-            conn = await asyncpg.connect(dsn)
+            conn = await asyncpg.connect(dsn, timeout=5.0)
             conn_closed = asyncio.Event()
 
             def _on_notify(_conn: Any, _pid: int, _ch: str, _payload: str) -> None:
@@ -870,7 +761,7 @@ async def listen_ingest_outbox_notifications(
         finally:
             if conn is not None:
                 with contextlib.suppress(Exception):
-                    await conn.close()
+                    await asyncio.wait_for(conn.close(), timeout=2.0)
 
 
 async def ingest_dispatch_loop(
@@ -1064,16 +955,40 @@ async def _run_dispatcher_process(
 
     try:
         if once:
-            summary = await run_dispatcher_cycle(
-                run_ingest_dispatch=True,
-                run_outbox=True,
-                run_reconcile=True,
-                run_periodic=True,
-                batch_size=batch_size,
-                lease_seconds=lease_seconds,
-                stale_timeout_seconds=stale_timeout_seconds,
-                stop_event=stop_event,
+            cycle_task = asyncio.create_task(
+                run_dispatcher_cycle(
+                    run_ingest_dispatch=True,
+                    run_outbox=True,
+                    run_reconcile=True,
+                    run_periodic=True,
+                    batch_size=batch_size,
+                    lease_seconds=lease_seconds,
+                    stale_timeout_seconds=stale_timeout_seconds,
+                    stop_event=stop_event,
+                ),
             )
+            stop_wait_task = asyncio.create_task(stop_event.wait())
+            try:
+                done, _ = await asyncio.wait(
+                    {cycle_task, stop_wait_task},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if cycle_task not in done:
+                    _, pending_once = await asyncio.wait(
+                        {cycle_task},
+                        timeout=max(0.5, float(shutdown_grace_seconds)),
+                    )
+                    if pending_once:
+                        cycle_task.cancel()
+                        with contextlib.suppress(BaseException):
+                            await asyncio.wait_for(cycle_task, timeout=2.0)
+                    return 0
+                summary = cycle_task.result()
+            finally:
+                if not stop_wait_task.done():
+                    stop_wait_task.cancel()
+                    with contextlib.suppress(BaseException):
+                        await stop_wait_task
             sys.stdout.write(json.dumps(summary, ensure_ascii=False) + "\n")
             sys.stdout.flush()
             return 0
@@ -1130,22 +1045,23 @@ async def _run_dispatcher_process(
         _, pending = await asyncio.wait(tasks, timeout=max(0.5, float(shutdown_grace_seconds)))
         for task in pending:
             task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=2.0)
 
         logger.info(f"PG 控制面常驻进程已优雅退出: pid={os.getpid()}")
         return 0
     finally:
         try:
-            await close_worker_client_pool()
+            await asyncio.wait_for(close_worker_client_pool(), timeout=3.0)
         except Exception:  # noqa: BLE001
             logger.exception(f"PG 控制面进程关闭池化客户端失败: pid={os.getpid()}")
         if settings.REDIS_ENABLED:
             try:
-                await close_redis_connection_pool()
+                await asyncio.wait_for(close_redis_connection_pool(), timeout=3.0)
             except Exception:  # noqa: BLE001
                 logger.exception(f"PG 控制面进程关闭 Redis 连接池失败: pid={os.getpid()}")
         try:
-            await close_db()
+            await asyncio.wait_for(close_db(), timeout=3.0)
         except Exception:  # noqa: BLE001
             logger.exception(f"PG 控制面进程关闭数据库连接池失败: pid={os.getpid()}")
 
@@ -1221,15 +1137,13 @@ if __name__ == "__main__":
     raise SystemExit(main())
 
 __all__ = [
+    "DEFAULT_BROKER_SEND_TIMEOUT_SECONDS",
     "DEFAULT_LISTEN_HEALTH_PING_SECONDS",
     "DEFAULT_ORPHAN_GC_MAX_DEFER_SECONDS",
     "DEFAULT_OUTBOX_DELIVERY_CONCURRENCY",
     "DEFAULT_PERIODIC_TICK_SECONDS",
     "DEFAULT_SHUTDOWN_GRACE_SECONDS",
     "INGEST_OUTBOX_NOTIFY_CHANNEL",
-    "REDIS_PERIODIC_BACKFILL_KEY",
-    "REDIS_PERIODIC_ORPHAN_DUE_KEY",
-    "REDIS_PERIODIC_ORPHAN_KEY",
     "build_arg_parser",
     "dispatch_ingest_message",
     "dispatch_ingest_outbox_async",

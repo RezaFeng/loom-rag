@@ -8,7 +8,7 @@ import asyncio
 import contextlib
 import json
 import os
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 
 from celery.app.task import Task as CeleryTask
@@ -42,6 +42,7 @@ from app.services.operations.service import apply_persisted_qos_policy_readonly
 from app.services.publication.mutations import (
     release_side_task_lease,
     try_acquire_side_task_lease,
+    verify_and_renew_side_task_lease,
 )
 from app.services.releases import run_backfill_batch
 from app.services.runtime_clients import WorkerClientPool, get_worker_client_pool
@@ -310,6 +311,73 @@ def dispatch_queue_probe(
     return str(async_result.id)
 
 
+async def _run_with_side_task_lease_fence(
+    *,
+    lease_key: str,
+    dispatch_token: str | None,
+    lease_seconds: int,
+    requeue_on_failure: bool,
+    work_fn: Callable[[], Awaitable[dict[str, Any]]],
+) -> dict[str, Any]:
+    """执行受 SIDE_TASK_LEASE 凭证围栏保护的旁路任务：先验活续租、后台定时续租、结束按成败精确结算。"""
+    if not dispatch_token:
+        return await work_fn()
+
+    async with db_session.AsyncSessionLocal() as verify_db:
+        valid = await verify_and_renew_side_task_lease(
+            verify_db,
+            lease_key=lease_key,
+            dispatch_token=dispatch_token,
+            lease_seconds=lease_seconds,
+        )
+    if not valid:
+        logger.warning(f"旁路任务因租约已过期或被替代而被围栏拦截跳过: lease_key={lease_key}")
+        return {"status": "fenced_expired_lease", "lease_key": lease_key}
+
+    stop_renew = asyncio.Event()
+    renew_interval = max(5.0, float(lease_seconds) / 3.0)
+
+    async def _renew_loop() -> None:
+        while not stop_renew.is_set():
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(stop_renew.wait(), timeout=renew_interval)
+            if stop_renew.is_set():
+                break
+            try:
+                async with db_session.AsyncSessionLocal() as renew_db:
+                    still_valid = await verify_and_renew_side_task_lease(
+                        renew_db,
+                        lease_key=lease_key,
+                        dispatch_token=dispatch_token,
+                        lease_seconds=lease_seconds,
+                    )
+                if not still_valid:
+                    break
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"旁路任务租约续租异常（将继续重试）: lease_key={lease_key}, err={exc}")
+
+    renew_task = asyncio.create_task(_renew_loop())
+    succeeded = False
+    try:
+        result = await work_fn()
+        succeeded = True
+        return result
+    finally:
+        stop_renew.set()
+        renew_task.cancel()
+        with contextlib.suppress(BaseException):
+            await renew_task
+        with contextlib.suppress(BaseException):
+            async with db_session.AsyncSessionLocal() as release_db:
+                await release_side_task_lease(
+                    release_db,
+                    lease_key=lease_key,
+                    dispatch_token=dispatch_token,
+                    completed=succeeded,
+                    requeue=requeue_on_failure and not succeeded,
+                )
+
+
 async def _reconcile_orphan_objects_job(
     grace_period_seconds: int = 3600,
     dry_run: bool = False,
@@ -320,7 +388,8 @@ async def _reconcile_orphan_objects_job(
     """异步扫描并回收超过宽限期且无数据库引用的对象存储孤儿文件。"""
     cfg = get_config()
     storage = _resolve_worker_pool(cfg).get_storage_client()
-    try:
+
+    async def _work() -> dict[str, Any]:
         async with db_session.AsyncSessionLocal() as db:
             return await reconcile_orphan_objects(
                 db,
@@ -329,15 +398,14 @@ async def _reconcile_orphan_objects_job(
                 grace_period_seconds=grace_period_seconds,
                 dry_run=dry_run,
             )
-    finally:
-        with contextlib.suppress(Exception):
-            async with db_session.AsyncSessionLocal() as release_db:
-                await release_side_task_lease(
-                    release_db,
-                    lease_key=lease_key or "side_lease:orphan_gc",
-                    dispatch_token=dispatch_token,
-                    completed=True,
-                )
+
+    return await _run_with_side_task_lease_fence(
+        lease_key=lease_key or "side_lease:orphan_gc",
+        dispatch_token=dispatch_token,
+        lease_seconds=300,
+        requeue_on_failure=False,
+        work_fn=_work,
+    )
 
 
 @celery_app.task(
@@ -360,7 +428,11 @@ def reconcile_orphan_objects_task(
     )
 
 
-async def _backfill_job() -> dict[str, Any]:
+async def _backfill_job(
+    *,
+    binding_id: int | None = None,
+    dispatch_token: str | None = None,
+) -> dict[str, Any]:
     cfg = get_config()
     pool = _resolve_worker_pool(cfg)
     governor = pool.get_qos_governor()
@@ -370,16 +442,27 @@ async def _backfill_job() -> dict[str, Any]:
     if store is None or model is None:
         return {"status": "idle"}
     async with db_session.AsyncSessionLocal() as db:
-        result = await run_backfill_batch(db, storage=storage, vector_store=store, model_gateway=model, qos_governor=governor)
+        result = await run_backfill_batch(
+            db,
+            storage=storage,
+            vector_store=store,
+            model_gateway=model,
+            qos_governor=governor,
+            binding_id=binding_id,
+            dispatch_token=dispatch_token,
+        )
         if result is None:
             return {"status": "idle"}
         return {"kb_id": result.kb_id, "generation": result.target_generation, "synced": len(result.synced_doc_uids)}
 
 
 @celery_app.task(name=TASK_BACKFILL)
-def backfill_generation_task() -> dict[str, Any]:
+def backfill_generation_task(
+    binding_id: int | None = None,
+    dispatch_token: str | None = None,
+) -> dict[str, Any]:
     """按 P2 配额消费一页已登记的回填工作。"""
-    return _run_async(_backfill_job())
+    return _run_async(_backfill_job(binding_id=binding_id, dispatch_token=dispatch_token))
 
 
 async def _extract_document_lexicon_candidates_job(
@@ -391,7 +474,8 @@ async def _extract_document_lexicon_candidates_job(
     lease_token: str | None = None,
 ) -> dict[str, Any]:
     """异步扫描已发布文档切块的通用结构并写入受控 ADVISORY 待审同义词候选池。"""
-    try:
+
+    async def _work() -> dict[str, Any]:
         async with db_session.AsyncSessionLocal() as db:
             return await extract_document_synonym_candidates(
                 db,
@@ -400,15 +484,14 @@ async def _extract_document_lexicon_candidates_job(
                 doc_uid=doc_uid,
                 build_uid=build_uid,
             )
-    finally:
-        with contextlib.suppress(Exception):
-            async with db_session.AsyncSessionLocal() as release_db:
-                await release_side_task_lease(
-                    release_db,
-                    lease_key=f"side_lease:lexicon:{build_uid}",
-                    dispatch_token=lease_token,
-                    completed=True,
-                )
+
+    return await _run_with_side_task_lease_fence(
+        lease_key=f"side_lease:lexicon:{build_uid}",
+        dispatch_token=lease_token,
+        lease_seconds=_LEXICON_SIDE_LEASE_SECONDS,
+        requeue_on_failure=True,
+        work_fn=_work,
+    )
 
 
 @celery_app.task(name=TASK_EXTRACT_LEXICON_CANDIDATES, ignore_result=True)

@@ -13,7 +13,7 @@ from datetime import timedelta
 from typing import Any
 
 from loguru import logger
-from sqlalchemy import or_, select, update
+from sqlalchemy import or_, select
 
 from app.core.enums import (
     DocumentLifecycleStatus,
@@ -29,17 +29,17 @@ from app.services.access.service import record_audit_log
 from app.services.ingestion.transitions import (
     enqueue_due_retry,
     publish_ingest_run_terminal_notification,
+    reclaim_corrupted_unbuilt_run,
     reclaim_expired_attempt,
 )
 from app.services.publication.mutations import (
     ClaimedDispatchEvent,
     claim_pending_ingest_outbox_unified,
     enqueue_outbox_event_in_tx,
-    notify_ingest_slot_freed_in_tx,
     settle_ingest_dispatch_claims_batch,
 )
 
-INGEST_DISPATCH_SCHEMA_VERSION = "ingest_dispatch/v2"
+INGEST_DISPATCH_SCHEMA_VERSION = "ingest_dispatch/v3"
 QUEUE_P1_FASTTRACK = QoSPriority.P1_FASTTRACK.value
 QUEUE_P2_BULK = QoSPriority.P2_BULK.value
 ALLOWED_INGEST_QUEUES: frozenset[str] = frozenset({QUEUE_P1_FASTTRACK, QUEUE_P2_BULK})
@@ -298,31 +298,18 @@ async def reconcile_ingest_runs(
         )
         for run in expired:
             if run.build_uid is None:
-                # 异常遗留 RUNNING 但缺少 build_uid/租约的脏记录：通过显式 update(KbIngestRun) 回收至 RETRY_WAIT 并唤醒派发器。
-                await db.execute(
-                    update(KbIngestRun)
-                    .where(
-                        KbIngestRun.id == run.id,
-                        KbIngestRun.run_status == IngestRunStatus.RUNNING.value,
-                        KbIngestRun.build_uid.is_(None),
-                    )
-                    .values(
-                        run_status=IngestRunStatus.RETRY_WAIT.value,
-                        worker_owner=None,
-                        heartbeat_time=None,
-                        lease_expires_at=None,
-                        next_retry_at=now + timedelta(seconds=max(0, int(retry_delay_seconds))),
-                        error_code="LEASE_EXPIRED_RECLAIMED",
-                        error_detail="异常无租约或无构建的 RUNNING 记录已由对账器回收",
-                        revision=KbIngestRun.revision + 1,
-                        update_time=now,
-                        update_timestamp=int(now.timestamp()),
-                    )
-                    .execution_options(synchronize_session=False),
+                recovered = await reclaim_corrupted_unbuilt_run(
+                    db,
+                    tenant_id=run.tenant_id,
+                    kb_id=run.kb_id,
+                    run_uid=run.run_uid,
+                    retry_delay_seconds=retry_delay_seconds,
+                    clock=lambda: now,
+                    auto_commit=False,
                 )
-                await notify_ingest_slot_freed_in_tx(db, run.run_uid)
-                reclaimed_run_uids.append(run.run_uid)
-                reconciled_doc_uids.add(run.doc_uid)
+                if recovered:
+                    reclaimed_run_uids.append(run.run_uid)
+                    reconciled_doc_uids.add(run.doc_uid)
                 continue
             reclaimed = await reclaim_expired_attempt(
                 db,

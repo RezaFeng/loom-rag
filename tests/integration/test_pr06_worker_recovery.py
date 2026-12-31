@@ -1384,3 +1384,134 @@ def test_pr17_ac02_expired_dispatch_claim_cannot_settle(pr06_infra: tuple[BaseCo
             await engine.dispose()
 
     asyncio.run(check())
+
+
+def test_pr33_claim_run_advisory_lock_wait_across_dispatch_ttl_fences_stale_token(
+    pr06_infra: tuple[BaseConfig, RustFSClient],
+) -> None:
+    """PR33 R2-P1-01 真实 PG 回归：Worker 等锁 (1802, 1) 期间派发凭证过期且槽位转授高优任务，获锁后必须拒绝旧凭证。"""
+    from sqlalchemy import text as sa_text
+
+    _, storage = pr06_infra
+    engine, session_factory = _make_pg_session_factory(PG_TEST_DB)
+
+    async def _run() -> None:
+        # 清理前序测试残留的非终态任务与待派发事件，确保 C=1 竞争隔离干净
+        async with session_factory() as db:
+            await db.execute(
+                update(KbIngestRun)
+                .where(KbIngestRun.run_status.in_((IngestRunStatus.QUEUED.value, IngestRunStatus.RUNNING.value)))
+                .values(run_status=IngestRunStatus.CANCELLED.value, lease_expires_at=None),
+            )
+            await db.execute(
+                update(KbOutboxEvent)
+                .where(KbOutboxEvent.target_status.in_((OutboxTargetStatus.PENDING.value, OutboxTargetStatus.IN_FLIGHT.value)))
+                .values(target_status=OutboxTargetStatus.DELIVERED.value, locked_until=None),
+            )
+            await db.commit()
+
+        # 1. 仅写入 P2 任务 A 并以短租约 (2s) 认领得到 tok_a
+        _, run_a, _ = await _seed_raw_and_accept(
+            session_factory,
+            storage,
+            tenant_id="tenant-pr33-r2-p1-01",
+            kb_id="kb-pr33-ttl",
+            client_doc_id="doc-ttl-a",
+            batch_uid=generate_uuid7(),
+            title="ttl-a.md",
+            mime_type="text/markdown",
+            raw_bytes=b"# TTL A\n\nP2 doc.\n",
+        )
+        async with session_factory() as db:
+            claims_a, act_p1, act_p2 = await claim_pending_ingest_outbox_unified(
+                db,
+                total_slots=1,
+                reserved_p1_slots=0,
+                batch_size=10,
+                lease_seconds=2,
+            )
+        assert len(claims_a) == 1
+        assert claims_a[0].run_uid == run_a
+        assert (act_p1, act_p2) == (0, 1)
+        tok_a = claims_a[0].dispatch_token
+
+        # 2. 写入高优 P1 任务 B（当前因 A 占满唯一槽位而等待）
+        _, run_b, _ = await _seed_raw_and_accept(
+            session_factory,
+            storage,
+            tenant_id="tenant-pr33-r2-p1-01",
+            kb_id="kb-pr33-ttl",
+            client_doc_id="doc-ttl-b",
+            title="ttl-b.md",
+            mime_type="text/markdown",
+            raw_bytes=b"# TTL B\n\nP1 doc.\n",
+        )
+
+        # 3. Session 1 在 tok_a 仍有效时先持有 pg_advisory_xact_lock(1802, 1)；
+        #    Session 2 (Worker A) 立即发起 claim_run 并在锁上阻塞，随后跨过 2s 租约截止时间
+        worker_a_started = asyncio.Event()
+
+        async def _worker_a_claim() -> Any:
+            async with session_factory() as s2:
+                worker_a_started.set()
+                return await claim_run(
+                    s2,
+                    tenant_id="tenant-pr33-r2-p1-01",
+                    kb_id="kb-pr33-ttl",
+                    run_uid=run_a,
+                    worker_owner="worker@slow-wait",
+                    expected_dispatch_token=tok_a,
+                    lease_ttl_seconds=60,
+                    auto_commit=True,
+                )
+
+        async with session_factory() as s1:
+            await s1.execute(sa_text("SELECT pg_advisory_xact_lock(1802, 1)"))
+            worker_a_task = asyncio.create_task(_worker_a_claim())
+            await worker_a_started.wait()
+            # 等锁超过 tok_a 的 2s 过期时间，模拟 Worker 等锁跨 TTL
+            await asyncio.sleep(2.4)
+            # Dispatcher 在同事务（重入 (1802, 1)）看到 tok_a 已过期，将唯一 C=1 槽位分配给 P1 任务 B 并提交放锁
+            claims_b, act_p1_b, act_p2_b = await claim_pending_ingest_outbox_unified(
+                s1,
+                total_slots=1,
+                reserved_p1_slots=0,
+                batch_size=10,
+                lease_seconds=15,
+            )
+
+        assert len(claims_b) == 1
+        assert claims_b[0].run_uid == run_b
+        assert (act_p1_b, act_p2_b) == (1, 0)
+        tok_b = claims_b[0].dispatch_token
+
+        # 4. Worker A 获锁唤醒后必须按锁后实时时间拒收过期凭证 tok_a
+        res_a = await worker_a_task
+        assert res_a.applied is False
+        assert res_a.conflict_kind == TransitionConflictKind.STALE_EPOCH_FENCED
+        assert res_a.reason == "expired_or_revoked_dispatch_admission"
+
+        # 5. Worker B 持有效凭证 tok_b 认领成功，且任意时刻 RUNNING 严格 <= C=1
+        async with session_factory() as s3:
+            res_b = await claim_run(
+                s3,
+                tenant_id="tenant-pr33-r2-p1-01",
+                kb_id="kb-pr33-ttl",
+                run_uid=run_b,
+                worker_owner="worker@b",
+                expected_dispatch_token=tok_b,
+                lease_ttl_seconds=60,
+                auto_commit=True,
+            )
+        assert res_b.applied is True
+
+        async with session_factory() as db:
+            row_a = (await db.execute(select(KbIngestRun).where(KbIngestRun.run_uid == run_a))).scalar_one()
+            row_b = (await db.execute(select(KbIngestRun).where(KbIngestRun.run_uid == run_b))).scalar_one()
+            assert row_a.run_status == IngestRunStatus.QUEUED.value
+            assert row_b.run_status == IngestRunStatus.RUNNING.value
+
+    try:
+        asyncio.run(_run())
+    finally:
+        asyncio.run(engine.dispose())

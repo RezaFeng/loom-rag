@@ -893,6 +893,8 @@ async def run_backfill_batch(
     model_gateway: ModelGatewayClient,
     batch_size: int = 16,
     qos_governor: QoSGovernor | None = None,
+    binding_id: int | None = None,
+    dispatch_token: str | None = None,
 ) -> WatermarkCatchUpResult | None:
     """从绑定表认领一页，进程退出后由下一轮重新认领过期工作。"""
     if not 1 <= batch_size <= 100:
@@ -924,7 +926,14 @@ async def run_backfill_batch(
             and_(state["status"].as_string() == "running", state["lease_until"].as_float() <= now_epoch),
         ),
     )
-    if not has_free_p2:
+    if binding_id is not None and dispatch_token is not None:
+        # 派发器已为指定 binding 签发短期预留令牌：仅认领匹配且尚未过期的绑定，防止迟到/重复消息越界。
+        claim_stmt = claim_stmt.where(
+            KbBinding.id == int(binding_id),
+            state["dispatch_token"].as_string() == dispatch_token,
+            func.coalesce(state["dispatch_until"].as_float(), 0.0) > now_epoch,
+        )
+    elif not has_free_p2:
         # 共享 P2 槽已满时，仅允许认领已由 pg-dispatcher 预留 dispatch_until 的绑定，防止迟到/手工消息侵占 P1 保留槽。
         claim_stmt = claim_stmt.where(func.coalesce(state["dispatch_until"].as_float(), 0.0) > now_epoch)
     binding = await db.scalar(
@@ -933,7 +942,7 @@ async def run_backfill_batch(
     if binding is None:
         return None
     claim = generate_uuid7()
-    binding_id = binding.id
+    claimed_binding_id = binding.id
     progress = dict(binding.backfill_watermark_json or {})
     for field in ("retry_at", "error", "current_doc_uid", "dispatch_token", "dispatch_until"):
         progress.pop(field, None)
@@ -946,16 +955,15 @@ async def run_backfill_batch(
             deferred = await qos_governor.bulk_deferral()
             if deferred:
                 raise deferred
-        result = await _process_backfill_page(
+        return await _process_backfill_page(
             db, binding=binding, claim=claim, storage=storage, vector_store=vector_store, model_gateway=model_gateway, batch_size=batch_size
         )
-        await notify_ingest_slot_freed_in_tx(db, f"backfill:{binding_id}")
-        await db.commit()
-        return result
     except Exception as exc:
         await db.rollback()
         failed = await db.scalar(
-            select(KbBinding).where(KbBinding.id == binding_id, state["claim"].as_string() == claim, state["lease_until"].as_float() > time()).with_for_update()
+            select(KbBinding)
+            .where(KbBinding.id == claimed_binding_id, state["claim"].as_string() == claim, state["lease_until"].as_float() > time())
+            .with_for_update()
         )
         if failed is not None:
             progress = dict(failed.backfill_watermark_json or {})
@@ -966,7 +974,7 @@ async def run_backfill_batch(
             else:
                 progress.update(status="failed", error=type(exc).__name__)
             failed.backfill_watermark_json = progress
-            await notify_ingest_slot_freed_in_tx(db, f"backfill:{binding_id}")
+            await notify_ingest_slot_freed_in_tx(db, f"backfill:{claimed_binding_id}")
             await db.commit()
         if isinstance(exc, QoSDeferred):
             return None
@@ -1381,6 +1389,10 @@ async def _process_backfill_page(
         reason=f"backfill generation {target_generation}",
         auto_commit=False,
     )
+    # 延迟导入：在回填页完成提交的同一事务内发送槽位释放通知，避免提交后崩溃丢失唤醒。
+    from app.services.publication.mutations import notify_ingest_slot_freed_in_tx
+
+    await notify_ingest_slot_freed_in_tx(db, f"backfill:{locked.id}")
     await db.commit()
 
     return WatermarkCatchUpResult(
