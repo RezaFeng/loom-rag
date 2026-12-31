@@ -1,7 +1,8 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
 import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { AppToastProvider } from '@/components/ui/toast';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { ConfirmDialogHost } from '@/components/ConfirmDialog';
+import { TooltipProvider } from '@/components/ui/tooltip';
 import { getDimensionMeta } from '@/data/demo-data';
 import { OntologyPage } from '@/features/ontology/OntologyPage';
 import { RetrievalPage } from '@/features/retrieval/RetrievalPage';
@@ -58,201 +59,242 @@ describe('PR24 零硬编码动态标签维度、词包导入导出与多维布�
     const origRevokeObjectURL = URL.revokeObjectURL;
     const createObjectURLMock = vi.fn(() => 'blob:mock-lexicon');
     const revokeObjectURLMock = vi.fn();
-    Object.defineProperty(URL, 'createObjectURL', { configurable: true, writable: true, value: createObjectURLMock });
-    Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, writable: true, value: revokeObjectURLMock });
-    const anchorClickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    Object.defineProperty(URL, 'createObjectURL', {
+      configurable: true,
+      writable: true,
+      value: createObjectURLMock,
+    });
+    Object.defineProperty(URL, 'revokeObjectURL', {
+      configurable: true,
+      writable: true,
+      value: revokeObjectURLMock,
+    });
+    const anchorClickSpy = vi
+      .spyOn(HTMLAnchorElement.prototype, 'click')
+      .mockImplementation(() => {});
 
     try {
+      let importCalls = 0;
+      const reviewRequests: Array<{ url: string; body: Record<string, unknown> }> = [];
+      let exportRequestUrl = '';
 
-    let importCalls = 0;
-    const reviewRequests: Array<{ url: string; body: Record<string, unknown> }> = [];
-    let exportRequestUrl = '';
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+        const url =
+          typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        const method = (init?.method ?? 'GET').toUpperCase();
 
-    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-      const method = (init?.method ?? 'GET').toUpperCase();
+        if (url.includes('/v1/admin/tags/pool')) {
+          return jsonResponse({
+            tenant_id: 'default-tenant',
+            kb_id: 'kb-grid-ops',
+            tags: [
+              {
+                id: 101,
+                dimension: 'voltage_level',
+                canonical_name: '220kV',
+                aliases: ['220千伏'],
+                doc_freq: 9,
+                merged_into_id: null,
+              },
+              {
+                id: 102,
+                dimension: 'equipment',
+                canonical_name: '主变压器',
+                aliases: ['主变'],
+                doc_freq: 12,
+                merged_into_id: null,
+              },
+            ],
+            tombstones: [],
+          });
+        }
 
-      if (url.includes('/v1/admin/tags/pool')) {
+        if (url.includes('/v1/lexicon/candidates') && method === 'GET') {
+          return jsonResponse({
+            total: 2,
+            items: [
+              {
+                concept_uid: 'cand-gis-01',
+                dimension: 'equipment',
+                canonical_name: '气体绝缘开关设备',
+                aliases: ['GIS', '组合电器'],
+                description: '高压配电装置术语',
+                review_status: 'ADVISORY',
+                doc_freq: 5,
+              },
+              {
+                concept_uid: 'cand-bad-02',
+                dimension: 'voltage_level',
+                canonical_name: '110kV线路',
+                aliases: ['110线路'],
+                description: null,
+                review_status: 'ADVISORY',
+                doc_freq: 2,
+              },
+            ],
+          });
+        }
+
+        if (
+          url.includes('/v1/lexicon/candidates/') &&
+          url.includes('/review') &&
+          method === 'POST'
+        ) {
+          const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+          reviewRequests.push({ url, body });
+          return jsonResponse({
+            concept_uid: url.includes('cand-gis-01') ? 'cand-gis-01' : 'cand-bad-02',
+            review_status: body.action === 'APPROVE' ? 'ENFORCED' : 'REJECTED',
+          });
+        }
+
+        if (url.includes('/v1/lexicon/packages/import') && method === 'POST') {
+          importCalls += 1;
+          if (importCalls === 1) {
+            return jsonResponse(
+              {
+                errors: [
+                  {
+                    line: 4,
+                    field: 'aliases',
+                    reason: 'Spec-Diff Veto 拦截：110kV 与 220kV 电压等级冲突',
+                  },
+                ],
+              },
+              422,
+              '词包校验失败',
+            );
+          }
+          return jsonResponse({
+            created: 2,
+            updated: 1,
+            unchanged: 0,
+            total: 3,
+            inherited_kb_ids: ['tenant-public-template'],
+          });
+        }
+
+        if (url.includes('/v1/lexicon/packages/export') && method === 'GET') {
+          exportRequestUrl = url;
+          return jsonResponse({
+            format: 'csv',
+            content: 'dimension,canonical_name,aliases\nvoltage_level,220kV,220千伏\n',
+            tag_count: 2,
+            synonym_count: 2,
+          });
+        }
+
         return jsonResponse({
-          tenant_id: 'default-tenant',
-          kb_id: 'kb-grid-ops',
-          tags: [
-            {
-              id: 101,
-              dimension: 'voltage_level',
-              canonical_name: '220kV',
-              aliases: ['220千伏'],
-              doc_freq: 9,
-              merged_into_id: null,
-            },
-            {
-              id: 102,
-              dimension: 'equipment',
-              canonical_name: '主变压器',
-              aliases: ['主变'],
-              doc_freq: 12,
-              merged_into_id: null,
-            },
-          ],
+          items: [],
+          total: 0,
+          version_groups: [],
+          relations: [],
           tombstones: [],
         });
-      }
+      });
 
-      if (url.includes('/v1/lexicon/candidates') && method === 'GET') {
-        return jsonResponse({
-          total: 2,
-          items: [
-            {
-              concept_uid: 'cand-gis-01',
-              dimension: 'equipment',
-              canonical_name: '气体绝缘开关设备',
-              aliases: ['GIS', '组合电器'],
-              description: '高压配电装置术语',
-              review_status: 'ADVISORY',
-              doc_freq: 5,
-            },
-            {
-              concept_uid: 'cand-bad-02',
-              dimension: 'voltage_level',
-              canonical_name: '110kV线路',
-              aliases: ['110线路'],
-              description: null,
-              review_status: 'ADVISORY',
-              doc_freq: 2,
-            },
-          ],
+      render(
+        <TooltipProvider>
+          <OntologyPage
+            kbId="kb-grid-ops"
+            isLiveMode={true}
+            documents={[]}
+            activeTab="lexicon"
+            createRelationOpen={false}
+            onCreateRelationOpenChange={() => {}}
+            registerSupersedeOpen={false}
+            onRegisterSupersedeOpenChange={() => {}}
+          />
+          <ConfirmDialogHost />
+        </TooltipProvider>,
+      );
+
+      // 1. 验证自定义维度 voltage_level 与 equipment 正常渲染，不被强转为 subject ("对象类型")
+      expect(await screen.findByText('220kV')).toBeInTheDocument();
+      expect(screen.getByText('主变压器')).toBeInTheDocument();
+      expect(screen.getAllByText('voltage_level').length).toBeGreaterThanOrEqual(2);
+      expect(screen.getAllByText('equipment').length).toBeGreaterThanOrEqual(2);
+
+      // 2. 点击动态生成的自定义维度筛选按钮，仅保留对应维度标签
+      const voltageTabBtn = screen.getAllByRole('button', { name: /voltage_level\s*\(?1\)?/ })[0];
+      await user.click(voltageTabBtn);
+      expect(screen.getByText('220kV')).toBeInTheDocument();
+      expect(screen.queryByText('主变压器')).not.toBeInTheDocument();
+
+      // 切回全部维度
+      await user.click(screen.getByRole('button', { name: /全部维度/ }));
+      expect(screen.getByText('主变压器')).toBeInTheDocument();
+
+      // 3. 测试待审候选同义词展示与 通过 / 驳回 审批流
+      const candSection = screen.getByRole('region', { name: '待审候选同义词' });
+      expect(within(candSection).getByText('气体绝缘开关设备')).toBeInTheDocument();
+      expect(within(candSection).getByText('110kV线路')).toBeInTheDocument();
+
+      const approveBtns = within(candSection).getAllByRole('button', { name: '通过' });
+      await user.click(approveBtns[0]);
+      expect(reviewRequests[0]).toEqual({
+        url: '/v1/lexicon/candidates/cand-gis-01/review',
+        body: { action: 'APPROVE' },
+      });
+
+      const rejectBtns = within(candSection).getAllByRole('button', { name: '驳回' });
+      await user.click(rejectBtns[0]);
+      const rejectDialog = await screen.findByRole('alertdialog');
+      await user.click(within(rejectDialog).getByRole('button', { name: '确认驳回' }));
+      await vi.waitFor(() => {
+        expect(reviewRequests[1]).toEqual({
+          url: '/v1/lexicon/candidates/cand-bad-02/review',
+          body: { action: 'REJECT' },
         });
-      }
+      });
 
-      if (url.includes('/v1/lexicon/candidates/') && url.includes('/review') && method === 'POST') {
-        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
-        reviewRequests.push({ url, body });
-        return jsonResponse({
-          concept_uid: url.includes('cand-gis-01') ? 'cand-gis-01' : 'cand-bad-02',
-          review_status: body.action === 'APPROVE' ? 'ENFORCED' : 'REJECTED',
-        });
-      }
+      // 4. 测试词包导入：首次提交触发 422 逐行报错，修正后再次提交成功
+      await user.click(screen.getByRole('button', { name: '导入词包' }));
+      const importDialog = await screen.findByRole('dialog');
+      const textarea = within(importDialog).getByLabelText(/词包内容/);
+      await user.type(textarea, 'dimensions:\n  - dimension: voltage_level');
+      const inheritedInput = within(importDialog).getByLabelText(/只读继承公共模板库 ID/);
+      await user.type(inheritedInput, 'tenant-public-template');
+      await user.click(within(importDialog).getByRole('button', { name: '确认导入' }));
 
-      if (url.includes('/v1/lexicon/packages/import') && method === 'POST') {
-        importCalls += 1;
-        if (importCalls === 1) {
-          return jsonResponse(
-            {
-              errors: [
-                { line: 4, field: 'aliases', reason: 'Spec-Diff Veto 拦截：110kV 与 220kV 电压等级冲突' },
-              ],
-            },
-            422,
-            '词包校验失败',
-          );
-        }
-        return jsonResponse({
-          created: 2,
-          updated: 1,
-          unchanged: 0,
-          total: 3,
-          inherited_kb_ids: ['tenant-public-template'],
-        });
-      }
+      const alertBox = await within(importDialog).findByRole('alert');
+      expect(alertBox).toHaveTextContent('第 4 行');
+      expect(alertBox).toHaveTextContent('aliases');
+      expect(alertBox).toHaveTextContent('Spec-Diff Veto 拦截：110kV 与 220kV 电压等级冲突');
 
-      if (url.includes('/v1/lexicon/packages/export') && method === 'GET') {
-        exportRequestUrl = url;
-        return jsonResponse({
-          format: 'csv',
-          content: 'dimension,canonical_name,aliases\nvoltage_level,220kV,220千伏\n',
-          tag_count: 2,
-          synonym_count: 2,
-        });
-      }
+      // 第二次提交返回 200 并关闭弹窗
+      await user.click(within(importDialog).getByRole('button', { name: '确认导入' }));
+      await vi.waitFor(() => {
+        expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      });
 
-      return jsonResponse({ items: [], total: 0, version_groups: [], relations: [], tombstones: [] });
-    });
+      // 5. 测试词包导出
+      await user.click(screen.getByRole('button', { name: '导出词包' }));
+      const exportDialog = await screen.findByRole('dialog');
+      await user.click(
+        within(exportDialog).getByRole('switch', { name: '包含继承的公共模板词条' }),
+      );
+      await user.click(within(exportDialog).getByRole('button', { name: '导出并下载' }));
 
-    render(
-      <AppToastProvider>
-        <OntologyPage
-          kbId="kb-grid-ops"
-          isLiveMode={true}
-          documents={[]}
-          activeTab="lexicon"
-          createRelationOpen={false}
-          onCreateRelationOpenChange={() => {}}
-          registerSupersedeOpen={false}
-          onRegisterSupersedeOpenChange={() => {}}
-        />
-      </AppToastProvider>,
-    );
-
-    // 1. 验证自定义维度 voltage_level 与 equipment 正常渲染，不被强转为 subject ("对象类型")
-    expect(await screen.findByText('220kV')).toBeInTheDocument();
-    expect(screen.getByText('主变压器')).toBeInTheDocument();
-    expect(screen.getAllByText('voltage_level').length).toBeGreaterThanOrEqual(2);
-    expect(screen.getAllByText('equipment').length).toBeGreaterThanOrEqual(2);
-
-    // 2. 点击动态生成的自定义维度筛选按钮，仅保留对应维度标签
-    const voltageTabBtn = screen.getAllByRole('button', { name: /voltage_level\s*\(?1\)?/ })[0];
-    await user.click(voltageTabBtn);
-    expect(screen.getByText('220kV')).toBeInTheDocument();
-    expect(screen.queryByText('主变压器')).not.toBeInTheDocument();
-
-    // 切回全部维度
-    await user.click(screen.getByRole('button', { name: /全部维度/ }));
-    expect(screen.getByText('主变压器')).toBeInTheDocument();
-
-    // 3. 测试待审候选同义词展示与 通过 / 驳回 审批流
-    const candSection = screen.getByRole('region', { name: '待审候选同义词' });
-    expect(within(candSection).getByText('气体绝缘开关设备')).toBeInTheDocument();
-    expect(within(candSection).getByText('110kV线路')).toBeInTheDocument();
-
-    const approveBtns = within(candSection).getAllByRole('button', { name: '通过' });
-    await user.click(approveBtns[0]);
-    expect(reviewRequests[0]).toEqual({
-      url: '/v1/lexicon/candidates/cand-gis-01/review',
-      body: { action: 'APPROVE' },
-    });
-
-    const rejectBtns = within(candSection).getAllByRole('button', { name: '驳回' });
-    await user.click(rejectBtns[0]);
-    expect(reviewRequests[1]).toEqual({
-      url: '/v1/lexicon/candidates/cand-bad-02/review',
-      body: { action: 'REJECT' },
-    });
-
-    // 4. 测试词包导入：首次提交触发 422 逐行报错，修正后再次提交成功
-    await user.click(screen.getByRole('button', { name: '导入词包' }));
-    const importDialog = await screen.findByRole('dialog');
-    const textarea = within(importDialog).getByLabelText(/词包内容/);
-    await user.type(textarea, 'dimensions:\n  - dimension: voltage_level');
-    const inheritedInput = within(importDialog).getByLabelText(/只读继承公共模板库 ID/);
-    await user.type(inheritedInput, 'tenant-public-template');
-    await user.click(within(importDialog).getByRole('button', { name: '确认导入' }));
-
-    const alertBox = await within(importDialog).findByRole('alert');
-    expect(alertBox).toHaveTextContent('第 4 行');
-    expect(alertBox).toHaveTextContent('aliases');
-    expect(alertBox).toHaveTextContent('Spec-Diff Veto 拦截：110kV 与 220kV 电压等级冲突');
-
-    // 第二次提交返回 200 并关闭弹窗
-    await user.click(within(importDialog).getByRole('button', { name: '确认导入' }));
-    await vi.waitFor(() => {
-      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
-    });
-
-    // 5. 测试词包导出
-    await user.click(screen.getByRole('button', { name: '导出词包' }));
-    const exportDialog = await screen.findByRole('dialog');
-    await user.click(within(exportDialog).getByRole('switch', { name: '包含继承的公共模板词条' }));
-    await user.click(within(exportDialog).getByRole('button', { name: '导出并下载' }));
-
-    await vi.waitFor(() => {
-      expect(exportRequestUrl).toContain('/v1/lexicon/packages/export?format=yaml&include_inherited=true');
-    });
-    expect(createObjectURLMock).toHaveBeenCalled();
-    expect(anchorClickSpy).toHaveBeenCalled();
-    expect(revokeObjectURLMock).toHaveBeenCalled();
+      await vi.waitFor(() => {
+        expect(exportRequestUrl).toContain(
+          '/v1/lexicon/packages/export?format=yaml&include_inherited=true',
+        );
+      });
+      expect(createObjectURLMock).toHaveBeenCalled();
+      expect(anchorClickSpy).toHaveBeenCalled();
+      expect(revokeObjectURLMock).toHaveBeenCalled();
     } finally {
-      Object.defineProperty(URL, 'createObjectURL', { configurable: true, writable: true, value: origCreateObjectURL });
-      Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, writable: true, value: origRevokeObjectURL });
+      Object.defineProperty(URL, 'createObjectURL', {
+        configurable: true,
+        writable: true,
+        value: origCreateObjectURL,
+      });
+      Object.defineProperty(URL, 'revokeObjectURL', {
+        configurable: true,
+        writable: true,
+        value: origRevokeObjectURL,
+      });
     }
   });
 
@@ -260,7 +302,7 @@ describe('PR24 零硬编码动态标签维度、词包导入导出与多维布�
     const fetchSpy = vi.spyOn(globalThis, 'fetch');
 
     render(
-      <AppToastProvider>
+      <TooltipProvider>
         <OntologyPage
           kbId="default-kb"
           isLiveMode={false}
@@ -271,7 +313,7 @@ describe('PR24 零硬编码动态标签维度、词包导入导出与多维布�
           registerSupersedeOpen={false}
           onRegisterSupersedeOpenChange={() => {}}
         />
-      </AppToastProvider>,
+      </TooltipProvider>,
     );
 
     expect(screen.getByRole('button', { name: '导入词包' })).toBeDisabled();
@@ -285,7 +327,8 @@ describe('PR24 零硬编码动态标签维度、词包导入导出与多维布�
     const retrieveBodies: Array<Record<string, unknown>> = [];
 
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const url =
+        typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
       if (url.includes('/v1/lexicon/taxonomy')) {
         return jsonResponse({
           kb_id: 'kb-grid-ops',
@@ -330,7 +373,7 @@ describe('PR24 零硬编码动态标签维度、词包导入导出与多维布�
     });
 
     render(
-      <AppToastProvider>
+      <TooltipProvider>
         <RetrievalPage
           kbs={TEST_KBS}
           activeKbId="kb-grid-ops"
@@ -341,15 +384,15 @@ describe('PR24 零硬编码动态标签维度、词包导入导出与多维布�
           onCompareOpenChange={() => {}}
           onOpenDocumentPreview={() => {}}
         />
-      </AppToastProvider>,
+      </TooltipProvider>,
     );
 
     // 确认无硬编码 IT 标签泄露
     expect(screen.queryByRole('button', { name: /信息安全/ })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /数据治理/ })).not.toBeInTheDocument();
 
-    // 确认展示布尔语义中文提示与动态加载的行业分面
-    expect(screen.getByText('同维度多选为 OR，跨维度为 AND')).toBeInTheDocument();
+    // 确认展示通俗中文筛选提示与动态加载的行业标签
+    expect(screen.getByText('同分类任选其一，跨分类同时满足')).toBeInTheDocument();
     const safetyRulePill = await screen.findByRole('button', { name: /安全规程/ });
     const techStdPill = screen.getByRole('button', { name: /技术标准/ });
     const kv220Pill = screen.getByRole('button', { name: /220kV/ });
@@ -386,7 +429,7 @@ describe('PR24 零硬编码动态标签维度、词包导入导出与多维布�
     const fetchSpy = vi.spyOn(globalThis, 'fetch');
 
     render(
-      <AppToastProvider>
+      <TooltipProvider>
         <RetrievalPage
           kbs={TEST_KBS}
           activeKbId="default-kb"
@@ -397,10 +440,10 @@ describe('PR24 零硬编码动态标签维度、词包导入导出与多维布�
           onCompareOpenChange={() => {}}
           onOpenDocumentPreview={() => {}}
         />
-      </AppToastProvider>,
+      </TooltipProvider>,
     );
 
-    const filterGroup = screen.getByLabelText('多维布尔标签筛选');
+    const filterGroup = screen.getByLabelText('按标签筛选');
     expect(within(filterGroup).getByText('演示标签')).toBeInTheDocument();
     expect(within(filterGroup).getByRole('button', { name: /信息安全/ })).toBeInTheDocument();
     expect(within(filterGroup).getByRole('button', { name: /数据治理/ })).toBeInTheDocument();

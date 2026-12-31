@@ -1,25 +1,17 @@
-import { StrictMode } from 'react';
-import { afterEach, describe, expect, it, vi } from 'vitest';
 import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { Tooltip } from '@base-ui/react/tooltip';
-import { AppToastProvider } from '@/components/ui/toast';
-import { App } from '@/App';
-import { callMcpTool } from '@/lib/mcp-client';
+import { StrictMode } from 'react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { callMcpTool } from '@/api/mcp-client';
+import { App } from '@/app/App';
+import { queryClient } from '@/app/queryClient';
 
 function renderLiveConsole() {
+  queryClient.clear();
   window.localStorage.removeItem('loom_rag_demo_mode');
-  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <StrictMode>
-      <QueryClientProvider client={qc}>
-        <Tooltip.Provider>
-          <AppToastProvider>
-            <App />
-          </AppToastProvider>
-        </Tooltip.Provider>
-      </QueryClientProvider>
+      <App />
     </StrictMode>,
   );
 }
@@ -98,7 +90,8 @@ describe('PR08 实时控制台双态展示与 Fail-Closed 错误处理', () => {
     };
 
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const url =
+        typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
       const ok = (data: unknown) =>
         new Response(JSON.stringify({ code: 200, message: 'ok', data }), {
           status: 200,
@@ -131,7 +124,13 @@ describe('PR08 实时控制台双态展示与 Fail-Closed 错误处理', () => {
         return ok({ records: [dualDoc], now_page: 1, total: 1 });
       }
       if (url.includes('/v1/admin/monitor/overview')) {
-        return ok({ online_engine_count: 2, total_engine_count: 2, engines: [], activity: [], abnormal_documents: [] });
+        return ok({
+          online_engine_count: 2,
+          total_engine_count: 2,
+          engines: [],
+          activity: [],
+          abnormal_documents: [],
+        });
       }
       return ok({});
     });
@@ -139,18 +138,18 @@ describe('PR08 实时控制台双态展示与 Fail-Closed 错误处理', () => {
     const user = userEvent.setup();
     renderLiveConsole();
 
-    // 首页最近解析动态：严禁折叠成“已完成”，同时展示 v1 可读 与 v2 失败 + 错误码
+    // 首页最近解析动态：严禁折叠成“已完成”，同时展示 可检索 与 新版解析失败 + 错误码
     expect(await screen.findByText('ISO-27001-安全规范.md')).toBeInTheDocument();
-    expect(screen.getByText('v1 可读')).toBeInTheDocument();
-    expect(screen.getByText('v2 失败')).toBeInTheDocument();
+    expect(screen.getByText('可检索')).toBeInTheDocument();
+    expect(screen.getByText('新版解析失败')).toBeInTheDocument();
     expect(screen.getByText('INJECTED_V2_FAILURE')).toBeInTheDocument();
 
-    // 进入知识库页：同时展示 v1 现行 · 可读、短构建号与 v2 失败
+    // 进入知识库页：同时展示 可检索 与 新版解析失败（原版可用）+ 错误码
     const nav = screen.getByRole('navigation', { name: '一级菜单' });
     await user.click(within(nav).getByRole('button', { name: '知识库' }));
-    expect(await screen.findByText('v1 现行 · 可读')).toBeInTheDocument();
-    expect(screen.getByText('构建 bld11111')).toBeInTheDocument();
-    expect(screen.getByText('v2 失败')).toBeInTheDocument();
+    expect(await screen.findByText('可检索')).toBeInTheDocument();
+    expect(screen.getByText(/新版解析失败/)).toBeInTheDocument();
+    expect(screen.getByText(/INJECTED_V2_FAILURE/)).toBeInTheDocument();
   });
 
   it('实时模式下 503 故障且知识库列表为空时切换至知识库页面不崩溃，展示可重试占位态', async () => {
@@ -158,7 +157,10 @@ describe('PR08 实时控制台双态展示与 Fail-Closed 错误处理', () => {
       async () =>
         new Response(
           JSON.stringify({ code: 50310, message: '服务暂不可用', trace_id: 'trace-kb-empty-503' }),
-          { status: 503, headers: { 'Content-Type': 'application/json', 'X-Trace-ID': 'trace-kb-empty-503' } },
+          {
+            status: 503,
+            headers: { 'Content-Type': 'application/json', 'X-Trace-ID': 'trace-kb-empty-503' },
+          },
         ),
     );
     const user = userEvent.setup();
@@ -175,7 +177,12 @@ describe('PR08 实时控制台双态展示与 Fail-Closed 错误处理', () => {
   it('callMcpTool 在实时模式网络故障时返回真实 503 错误而非伪造离线演示数据', async () => {
     vi.spyOn(globalThis, 'fetch').mockRejectedValue(new TypeError('Failed to fetch'));
 
-    const liveRes = await callMcpTool('kb-alpha', 'kb_search', { query: '风险评估' }, { allowOfflineFallback: false });
+    const liveRes = await callMcpTool(
+      'kb-alpha',
+      'kb_search',
+      { query: '风险评估' },
+      { allowOfflineFallback: false },
+    );
     expect(liveRes.isLive).toBe(true);
     expect(liveRes.status).toBe(503);
     expect(liveRes.result).toBeNull();

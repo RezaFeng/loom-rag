@@ -537,6 +537,10 @@ async def read_docpack_resource(
             description="可选归档包条目路径（如 dom.json、chunks.json、tables/n2.html）；省略时返回目录索引",
         ),
     ] = None,
+    preview: Annotated[
+        bool,
+        Query(description="是否将 EMF/WMF 矢量图元转换为 PNG 返回以便浏览器直接预览"),
+    ] = False,
 ) -> JSONResponse:
     """通过 HTTP Range 随机访问读取文档归档包索引或指定单条目，避免整包下载。"""
     settings: BaseConfig = getattr(request.app.state, "settings", None) or get_config()
@@ -547,6 +551,7 @@ async def read_docpack_resource(
         kb_id=scope.kb_id,
         doc_uid=doc_uid,
         entry_name=entry,
+        render_preview=preview,
         authorized_kb_ids=scope.authorized_kb_ids,
         storage_client=storage_client,
         settings=settings,

@@ -1,0 +1,44 @@
+diff --git a/dist/features/document/dom/anchors.js b/dist/features/document/dom/anchors.js
+index 715fb74..e9b3735 100644
+--- a/dist/features/document/dom/anchors.js
++++ b/dist/features/document/dom/anchors.js
+@@ -92,6 +92,39 @@ export const collectFileViewerDocumentAnchors = (root) => {
+     if (!root) {
+         return [];
+     }
++    if (root.classList?.contains("docx-fit-viewer") || root.querySelector?.(".docx-wrapper")) {
++        const sections = Array.from(root.querySelectorAll(".docx-wrapper section.docx"));
++        const fastAnchors = [];
++        let runningTop = 24;
++        for (let i = 0; i < sections.length; i++) {
++            const sec = sections[i];
++            const frame = sec.parentElement?.dataset?.docxResponsiveFrame === "true" ? sec.parentElement : sec;
++            const id = sec.dataset.viewerAnchorId || `docx-section-${i + 1}`;
++            if (!sec.dataset.viewerAnchorId)
++                sec.dataset.viewerAnchorId = id;
++            const lineStr = String(i + 1);
++            if (sec.dataset.viewerLine !== lineStr)
++                sec.dataset.viewerLine = lineStr;
++            const w = parseFloat(frame.style?.width || "") || 794;
++            const h = parseFloat(frame.style?.height || "") || 1123;
++            const pageNum = sec.dataset.docxPageNumber ? Number.parseInt(sec.dataset.docxPageNumber, 10) : i + 1;
++            fastAnchors.push({
++                id,
++                index: i,
++                line: i + 1,
++                type: "page",
++                label: `第 ${Number.isFinite(pageNum) ? pageNum : i + 1} 节`,
++                text: "",
++                page: Number.isFinite(pageNum) ? pageNum : i + 1,
++                top: runningTop,
++                left: 0,
++                width: w,
++                height: h,
++            });
++            runningTop += h + 28;
++        }
++        return fastAnchors;
++    }
+     const rootRect = root.getBoundingClientRect();
+     const acceptedElements = new Set();
+     const anchors = [];

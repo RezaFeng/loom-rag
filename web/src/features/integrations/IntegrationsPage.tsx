@@ -1,23 +1,66 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Play, Plus, RefreshCw } from 'lucide-react';
-import { AppButton } from '@/components/ui/button';
-import { AppBadge } from '@/components/ui/badge';
-import { AppSheet } from '@/components/ui/overlays';
-import { AppCopyButton, AppInput, AppSelect } from '@/components/ui/controls';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { toast } from 'sonner';
+import {
+  formatApiError,
+  formatEventTypeLabel,
+  getSavedApiKey,
+  kbApi,
+  mapCredentialRow,
+  mapTableMeta,
+  setSavedApiKey,
+} from '@/api/client';
+import { callMcpTool, type McpCallResponse, type McpToolName } from '@/api/mcp-client';
+import { confirmDialog } from '@/components/ConfirmDialog';
+import { CopyActionButton } from '@/components/CopyActionButton';
+import { EmptyState } from '@/components/EmptyState';
+import { FormField, IDENTIFIER_INPUT_PROPS } from '@/components/FieldLabel';
+import { PageShell } from '@/components/PageShell';
+import { SegmentedControl } from '@/components/SegmentedControl';
+import { StatusBadge } from '@/components/StatusBadge';
+import { Alert, AlertDescription } from '@/components/ui/alert';
+import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select';
+import {
+  Sheet,
+  SheetContent,
+  SheetDescription,
+  SheetFooter,
+  SheetHeader,
+  SheetTitle,
+} from '@/components/ui/sheet';
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from '@/components/ui/table';
 import { INITIAL_CREDENTIALS, INITIAL_EVENTS, INITIAL_STRUCTURED_TABLES } from '@/data/demo-data';
-import { formatEventTypeLabel, getSavedApiKey, kbApi, mapCredentialRow, mapTableMeta, setSavedApiKey } from '@/lib/api-client';
-import { callMcpTool, type McpCallResponse, type McpToolName } from '@/lib/mcp-client';
-import { useToast } from '@/components/ui/toast';
 import { cn } from '@/lib/utils';
-import type { ApiCredentialRow, DocumentRecord, KnowledgeBaseSummary, StructuredTableMeta, SystemEventRow } from '@/types/console';
+import type {
+  ApiCredentialRow,
+  DocumentRecord,
+  KnowledgeBaseSummary,
+  StructuredTableMeta,
+  SystemEventRow,
+} from '@/types/console';
 
-const TOOL_CARDS: Array<{ name: McpToolName; desc: string }> = [
-  { name: 'kb_list_kbs', desc: '列出授权知识库' },
-  { name: 'kb_search', desc: '多路混合检索' },
-  { name: 'kb_inspect_doc', desc: '查看文档目录树' },
-  { name: 'kb_read', desc: '精读条款正文' },
-  { name: 'kb_query_table', desc: '结构化表格查询' },
-  { name: 'kb_verify_process', desc: '确定性流程校验' },
+const TOOL_CARDS: Array<{ name: McpToolName; title: string; desc: string }> = [
+  { name: 'kb_list_kbs', title: '列出知识库', desc: '查看已授权知识库' },
+  { name: 'kb_search', title: '检索文档', desc: '关键词与语义混合检索' },
+  { name: 'kb_inspect_doc', title: '查看目录', desc: '获取文档章节结构' },
+  { name: 'kb_read', title: '精读正文', desc: '读取指定条款原文' },
+  { name: 'kb_query_table', title: '查询表格', desc: '按条件筛选表格行' },
+  { name: 'kb_verify_process', title: '校验流程', desc: '按规则检查操作合规' },
 ];
 
 export interface IntegrationsPageProps {
@@ -41,33 +84,54 @@ export function IntegrationsPage({
   keysOpen,
   onKeysOpenChange,
 }: IntegrationsPageProps) {
-  const { pushToast } = useToast();
   const [mcpScopeMode, setMcpScopeMode] = useState<'single' | 'all'>('single');
   const [selectedTool, setSelectedTool] = useState<McpToolName>('kb_search');
   const [kbKeywordInput, setKbKeywordInput] = useState('');
-  const [tables, setTables] = useState<StructuredTableMeta[]>(isLiveMode ? [] : INITIAL_STRUCTURED_TABLES);
-  const [selectedTableUid, setSelectedTableUid] = useState(isLiveMode ? '' : INITIAL_STRUCTURED_TABLES[0].tableUid);
+  const [tables, setTables] = useState<StructuredTableMeta[]>(
+    isLiveMode ? [] : INITIAL_STRUCTURED_TABLES,
+  );
+  const [selectedTableUid, setSelectedTableUid] = useState(
+    isLiveMode ? '' : INITIAL_STRUCTURED_TABLES[0].tableUid,
+  );
   const [searchQuery, setSearchQuery] = useState(isLiveMode ? '' : 'L3 核心系统权限复核周期');
-  const [docUidInput, setDocUidInput] = useState(isLiveMode ? (documents[0]?.docUid ?? '') : 'doc-access-policy-2025');
+  const [docUidInput, setDocUidInput] = useState(
+    isLiveMode ? (documents[0]?.docUid ?? '') : 'doc-access-policy-2025',
+  );
   const [nodeIdInput, setNodeIdInput] = useState(isLiveMode ? '' : 'n-2-2');
-  const [filtersJson, setFiltersJson] = useState(isLiveMode ? '[]' : '[{"column":"权限级别","op":"contains","value":"L3"}]');
+  const [filtersJson, setFiltersJson] = useState(
+    isLiveMode ? '[]' : '[{"column":"权限级别","op":"contains","value":"L3"}]',
+  );
   const [limitInput, setLimitInput] = useState('20');
-  const [processCodeInput, setProcessCodeInput] = useState(isLiveMode ? '' : 'proc_data_export_approval');
-  const [proposedActionInput, setProposedActionInput] = useState(isLiveMode ? 'approve' : 'export_batch');
+  const [processCodeInput, setProcessCodeInput] = useState(
+    isLiveMode ? '' : 'proc_data_export_approval',
+  );
+  const [proposedActionInput, setProposedActionInput] = useState(
+    isLiveMode ? 'approve' : 'export_batch',
+  );
   const [currentStageInput, setCurrentStageInput] = useState(isLiveMode ? '' : 'department_review');
   const [actorRoleInput, setActorRoleInput] = useState('');
-  const [factsJsonInput, setFactsJsonInput] = useState(isLiveMode ? '{}' : '{"export_rows":1200,"cross_department":true}');
+  const [factsJsonInput, setFactsJsonInput] = useState(
+    isLiveMode ? '{}' : '{"export_rows":1200,"cross_department":true}',
+  );
 
   const [calling, setCalling] = useState(false);
   const [response, setResponse] = useState<McpCallResponse | null>(null);
   const [events, setEvents] = useState<SystemEventRow[]>(isLiveMode ? [] : INITIAL_EVENTS);
+  const [eventsLoading, setEventsLoading] = useState(false);
+  const [eventsError, setEventsError] = useState<string | null>(null);
 
-  const [credentials, setCredentials] = useState<ApiCredentialRow[]>(isLiveMode ? [] : INITIAL_CREDENTIALS);
+  const [credentials, setCredentials] = useState<ApiCredentialRow[]>(
+    isLiveMode ? [] : INITIAL_CREDENTIALS,
+  );
   const [newKeyName, setNewKeyName] = useState('');
   const [localTokenInput, setLocalTokenInput] = useState(getSavedApiKey());
-  const [revealedSecret, setRevealedSecret] = useState<{ name: string; secret: string } | null>(null);
+  const [revealedSecret, setRevealedSecret] = useState<{ name: string; secret: string } | null>(
+    null,
+  );
+  const [secretCopied, setSecretCopied] = useState(false);
 
-  const originBase = typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:8080';
+  const originBase =
+    typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:8080';
   const mcpScopeValue = mcpScopeMode === 'all' ? '*' : kbId;
   const boundMcpUrl =
     mcpScopeMode === 'all'
@@ -76,6 +140,8 @@ export function IntegrationsPage({
   const activeKbName = kbs.find((item) => item.kbId === kbId)?.name ?? kbId;
 
   const loadEvents = useCallback(() => {
+    setEventsLoading(true);
+    setEventsError(null);
     kbApi
       .getEvents(kbId, 0, 50)
       .then((res) => {
@@ -83,23 +149,32 @@ export function IntegrationsPage({
         setEvents(
           list.map((ev, idx) => ({
             seq: Number(ev.seq ?? idx + 1),
-            time: `序号 ${Number(ev.seq ?? idx + 1)}`,
+            time: ev.created_at ? String(ev.created_at) : `—`,
             queueLabel: formatEventTypeLabel(String(ev.event_type ?? '变更事件')),
             title: `文档 ${String(ev.doc_uid ?? '')} 版本 ${String(ev.doc_version ?? 1)}`,
-            statusLabel: Number(ev.done_mask ?? 0) >= Number(ev.target_mask ?? 1) ? '已完成' : '待投递',
+            statusLabel:
+              Number(ev.done_mask ?? 0) >= Number(ev.target_mask ?? 1) ? '已完成' : '待投递',
             tone: Number(ev.done_mask ?? 0) >= Number(ev.target_mask ?? 1) ? 'success' : 'info',
             durationLabel: '实时',
           })),
         );
       })
-      .catch(() => {
-        if (isLiveMode) setEvents([]);
+      .catch((err) => {
+        if (isLiveMode) {
+          setEvents([]);
+          setEventsError(formatApiError(err, '加载变更事件失败'));
+        }
+      })
+      .finally(() => {
+        setEventsLoading(false);
       });
   }, [kbId, isLiveMode]);
 
-  const effectiveDocUid = docUidInput || (isLiveMode ? (documents[0]?.docUid ?? '') : 'doc-access-policy-2025');
+  const effectiveDocUid =
+    docUidInput || (isLiveMode ? (documents[0]?.docUid ?? '') : 'doc-access-policy-2025');
   const effectiveSearchQuery =
-    searchQuery || (isLiveMode ? (documents[0]?.title.replace(/\.[^.]+$/, '') ?? '') : 'L3 核心系统权限复核周期');
+    searchQuery ||
+    (isLiveMode ? (documents[0]?.title.replace(/\.[^.]+$/, '') ?? '') : 'L3 核心系统权限复核周期');
 
   useEffect(() => {
     let active = true;
@@ -133,21 +208,26 @@ export function IntegrationsPage({
         .getEvents(kbId, 0, 50)
         .then((res) => {
           if (!active) return;
+          setEventsError(null);
           const list = (res.events ?? []) as Array<Record<string, unknown>>;
           setEvents(
             list.map((ev, idx) => ({
               seq: Number(ev.seq ?? idx + 1),
-              time: `序号 ${Number(ev.seq ?? idx + 1)}`,
+              time: ev.created_at ? String(ev.created_at) : `—`,
               queueLabel: formatEventTypeLabel(String(ev.event_type ?? '变更事件')),
               title: `文档 ${String(ev.doc_uid ?? '')} 版本 ${String(ev.doc_version ?? 1)}`,
-              statusLabel: Number(ev.done_mask ?? 0) >= Number(ev.target_mask ?? 1) ? '已完成' : '待投递',
+              statusLabel:
+                Number(ev.done_mask ?? 0) >= Number(ev.target_mask ?? 1) ? '已完成' : '待投递',
               tone: Number(ev.done_mask ?? 0) >= Number(ev.target_mask ?? 1) ? 'success' : 'info',
               durationLabel: '实时',
             })),
           );
         })
-        .catch(() => {
-          if (active && isLiveMode) setEvents([]);
+        .catch((err) => {
+          if (active && isLiveMode) {
+            setEvents([]);
+            setEventsError(formatApiError(err, '加载变更事件失败'));
+          }
         });
     }
     return () => {
@@ -174,7 +254,7 @@ export function IntegrationsPage({
           parsedFacts = candidate as Record<string, unknown>;
         }
       } catch {
-        pushToast('事实上下文 JSON 格式不正确，已按空对象执行', 'warning');
+        toast.warning('事实上下文 JSON 格式不正确，已按空对象执行');
       }
       args = {
         process_code: processCodeInput.trim(),
@@ -188,7 +268,7 @@ export function IntegrationsPage({
       try {
         parsedFilters = JSON.parse(filtersJson);
       } catch {
-        pushToast('过滤条件 JSON 格式不正确，已按空筛选执行', 'warning');
+        toast.warning('过滤条件 JSON 格式不正确，已按空筛选执行');
       }
       args = {
         table_uid: selectedTableUid,
@@ -211,15 +291,17 @@ export function IntegrationsPage({
         const created = await kbApi.createCredential({ name: label, scope: 'retrieve_only' });
         setCredentials((prev) => [mapCredentialRow(created), ...prev]);
         setNewKeyName('');
-        const secretOnce = typeof created.secret_once === 'string' ? created.secret_once.trim() : '';
+        const secretOnce =
+          typeof created.secret_once === 'string' ? created.secret_once.trim() : '';
         if (secretOnce) {
           setRevealedSecret({ name: label, secret: secretOnce });
-          pushToast('凭证已创建，请立即复制保存一次性明文密钥', 'warning');
+          setSecretCopied(false);
+          toast.warning('凭证已创建，请立即复制保存一次性明文密钥');
         } else {
-          pushToast('已创建并持久化开放接入凭证', 'success');
+          toast.success('已创建并持久化开放接入凭证');
         }
       } catch (err) {
-        pushToast(`创建凭证失败：${err instanceof Error ? err.message : '请求异常'}`, 'danger');
+        toast.error(`创建凭证失败：${err instanceof Error ? err.message : '请求异常'}`);
       }
       return;
     }
@@ -239,28 +321,52 @@ export function IntegrationsPage({
       ...prev,
     ]);
     setRevealedSecret({ name: label, secret: demoSecret });
+    setSecretCopied(false);
     setNewKeyName('');
-    pushToast('已生成本地测试凭证，请及时复制保存', 'success');
+    toast.success('已生成本地测试凭证，请及时复制保存');
   };
 
-  const handleRevokeCredential = async (credId: string) => {
+  const handleCloseKeysSheet = async () => {
+    if (revealedSecret && !secretCopied) {
+      const ok = await confirmDialog({
+        title: '确认关闭密钥窗口',
+        description: '一次性明文密钥尚未标记保存，关闭后将无法再次查看完整密钥。',
+        confirmText: '确认关闭',
+        cancelText: '返回复制',
+        destructive: true,
+      });
+      if (!ok) return;
+    }
+    setRevealedSecret(null);
+    setSecretCopied(false);
+    onKeysOpenChange(false);
+  };
+
+  const handleRevokeCredential = async (cred: ApiCredentialRow) => {
+    const ok = await confirmDialog({
+      title: '吊销接入凭证',
+      description: `吊销后“${cred.name}”将立即失效，使用该密钥的外部应用将无法继续检索。`,
+      confirmText: '确认吊销',
+      destructive: true,
+    });
+    if (!ok) return;
     if (isLiveMode) {
       try {
-        await kbApi.revokeCredential(credId);
-        setCredentials((prev) => prev.map((c) => (c.id === credId ? { ...c, revoked: true } : c)));
-        pushToast('已吊销该凭证', 'warning');
+        await kbApi.revokeCredential(cred.id);
+        setCredentials((prev) => prev.map((c) => (c.id === cred.id ? { ...c, revoked: true } : c)));
+        toast.warning('已吊销该凭证');
       } catch (err) {
-        pushToast(`吊销失败：${err instanceof Error ? err.message : '请求异常'}`, 'danger');
+        toast.error(`吊销失败：${formatApiError(err, '请求异常')}`);
       }
       return;
     }
-    setCredentials((prev) => prev.map((c) => (c.id === credId ? { ...c, revoked: true } : c)));
-    pushToast('已吊销该凭证', 'warning');
+    setCredentials((prev) => prev.map((c) => (c.id === cred.id ? { ...c, revoked: true } : c)));
+    toast.warning('已吊销该凭证');
   };
 
   const difySnippet = useMemo(
     () =>
-      JSON.stringify(
+      `Authorization: Bearer <API_KEY>\nContent-Type: application/json\n\n${JSON.stringify(
         {
           knowledge_id: kbId,
           query: 'L3 核心系统权限复核周期',
@@ -268,7 +374,7 @@ export function IntegrationsPage({
         },
         null,
         2,
-      ),
+      )}`,
     [kbId],
   );
   const metaJson = useMemo(
@@ -280,482 +386,620 @@ export function IntegrationsPage({
     [response],
   );
 
-  if (activeTab === 'rest') {
-    return (
-      <div className="flex-1 overflow-y-auto scrollbar-thin px-3.5 py-4 sm:px-6 sm:py-5 flex flex-col gap-4 max-w-[960px]">
-        {[
-          { label: 'MCP 服务地址（当前目标知识库）', tag: 'Streamable HTTP', url: boundMcpUrl },
-          { label: 'MCP 服务地址（授权全部知识库）', tag: 'Streamable HTTP', url: `${originBase}/mcp?kb_id=*` },
-          { label: 'Dify 外部知识库接口', tag: 'REST JSON', url: `${originBase}/v1/dify/retrieval` },
-          { label: '标准混合检索接口', tag: 'REST JSON', url: `${originBase}/v1/retrieve` },
-        ].map((ep) => (
-          <div key={ep.label} className="bg-canvas border border-nw-line rounded-[12px] p-4 flex flex-col gap-2">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[13px] font-semibold text-nw-ink">{ep.label}</span>
-              <AppBadge tone="info">{ep.tag}</AppBadge>
-            </div>
-            <div className="flex items-center justify-between gap-3 bg-surface-subtle border border-nw-line rounded-[8px] px-3 py-2">
-              <code className="font-mono text-[12px] text-nw-ink truncate">{ep.url}</code>
-              <AppCopyButton content={ep.url} label="复制" />
-            </div>
-          </div>
-        ))}
-
-        <div className="bg-canvas border border-nw-line rounded-[12px] p-4 flex flex-col gap-2.5">
-          <div className="flex items-center justify-between">
-            <span className="text-[13px] font-semibold text-nw-ink">Dify 检索请求示例</span>
-            <AppCopyButton content={difySnippet} label="复制示例" />
-          </div>
-          <pre className="font-mono text-[12px] bg-surface-subtle border border-nw-line rounded-[8px] p-3.5 overflow-x-auto text-nw-ink leading-[1.6]">
-            {difySnippet}
-          </pre>
-        </div>
-      </div>
-    );
-  }
-
-  if (activeTab === 'events') {
-    return (
-      <div className="flex-1 overflow-y-auto scrollbar-thin px-3.5 py-4 sm:px-6 sm:py-5 flex flex-col gap-4">
-        <div className="bg-canvas border border-nw-line rounded-[12px] overflow-x-auto">
-          <div className="px-4 sm:px-5 py-3.5 border-b border-nw-line flex flex-wrap items-center justify-between gap-2">
-            <h2 className="text-[14px] font-semibold text-nw-ink">增量事件流游标</h2>
-            <div className="flex items-center gap-2">
-              <AppBadge tone="info">支持单向网络拉取同步</AppBadge>
-              <AppButton variant="outline" size="sm" onClick={loadEvents}>
-                <RefreshCw className="w-3.5 h-3.5" strokeWidth={1.75} />
-                刷新
-              </AppButton>
-            </div>
-          </div>
-          <table className="w-full min-w-[540px] border-collapse">
-            <thead>
-              <tr className="h-10 bg-surface-subtle border-b border-nw-line text-left">
-                <th scope="col" className="px-4 text-[12px] font-semibold text-nw-muted">序号</th>
-                <th scope="col" className="px-4 text-[12px] font-semibold text-nw-muted">时间</th>
-                <th scope="col" className="px-4 text-[12px] font-semibold text-nw-muted">事件类型</th>
-                <th scope="col" className="px-4 text-[12px] font-semibold text-nw-muted">变更摘要</th>
-                <th scope="col" className="px-4 text-[12px] font-semibold text-nw-muted">状态</th>
-              </tr>
-            </thead>
-            <tbody>
-              {events.length === 0 ? (
-                <tr>
-                  <td colSpan={5} className="py-12 text-center text-[13px] text-nw-muted">
-                    当前知识库暂无增量变更事件记录。
-                  </td>
-                </tr>
-              ) : (
-                events.map((ev) => (
-                  <tr key={ev.seq} className="h-11 border-b border-border-row last:border-b-0">
-                    <td className="px-4 font-mono text-[12px] text-nw-muted tabular-nums">{ev.seq}</td>
-                    <td className="px-4 text-[12px] text-nw-muted tabular-nums whitespace-nowrap">{ev.time}</td>
-                    <td className="px-4 whitespace-nowrap"><AppBadge tone="neutral">{ev.queueLabel}</AppBadge></td>
-                    <td className="px-4 text-[13px] text-nw-ink">{ev.title}</td>
-                    <td className="px-4 whitespace-nowrap"><AppBadge tone={ev.tone === 'success' ? 'success' : 'info'}>{ev.statusLabel}</AppBadge></td>
-                  </tr>
-                ))
-              )}
-            </tbody>
-          </table>
-        </div>
-      </div>
-    );
-  }
-
   return (
-    <div className="flex-1 min-h-0 flex flex-col overflow-y-auto lg:overflow-hidden p-3.5 sm:p-5 gap-4 bg-page-bg">
-      <section className="shrink-0 bg-canvas border border-nw-line rounded-[12px] p-4 flex flex-col gap-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex flex-wrap items-center gap-2">
-            <h2 className="text-[14px] font-semibold text-nw-ink">Loom MCP 接入与目标知识库绑定</h2>
-            <AppBadge tone="info">Streamable HTTP</AppBadge>
-            <AppBadge tone={mcpScopeMode === 'all' ? 'violet' : 'success'}>
-              {mcpScopeMode === 'all' ? '全部授权知识库' : `锁定：${activeKbName}`}
-            </AppBadge>
-          </div>
-          <span className="text-[12px] text-nw-muted">
-            将下方地址直接粘贴至 Loom MCP 连接器，即可由 Loom 调用知识库工具
-          </span>
-        </div>
+    <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+      {activeTab === 'rest' ? (
+        <div className="flex-1 overflow-y-auto overscroll-contain">
+          <PageShell className="max-w-[960px] gap-4">
+            {[
+              { label: 'MCP 服务地址（当前目标知识库）', tag: 'Streamable HTTP', url: boundMcpUrl },
+              {
+                label: 'MCP 服务地址（授权全部知识库）',
+                tag: 'Streamable HTTP',
+                url: `${originBase}/mcp?kb_id=*`,
+              },
+              {
+                label: 'Dify 外部知识库接口',
+                tag: 'REST JSON',
+                url: `${originBase}/v1/dify/retrieval`,
+              },
+              { label: '标准混合检索接口', tag: 'REST JSON', url: `${originBase}/v1/retrieve` },
+            ].map((ep) => (
+              <div
+                key={ep.label}
+                className="flex flex-col gap-2 rounded-xl border border-border bg-card p-4"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-ui font-semibold text-foreground">{ep.label}</span>
+                  <StatusBadge tone="info">{ep.tag}</StatusBadge>
+                </div>
+                <div className="flex items-center justify-between gap-3 rounded-lg border border-border bg-[var(--nw-surface-muted)] px-3 py-2">
+                  <code className="truncate font-mono text-xs text-foreground">{ep.url}</code>
+                  <CopyActionButton text={ep.url} buttonText="复制" label={`复制 ${ep.label}`} />
+                </div>
+              </div>
+            ))}
 
-        <div className="flex flex-wrap items-center gap-2.5">
-          <div className="inline-flex items-center rounded-[8px] border border-nw-line bg-surface-subtle p-0.5">
-            <button
-              type="button"
-              onClick={() => setMcpScopeMode('single')}
-              className={cn(
-                'px-3 py-1.5 rounded-[6px] text-[12px] font-medium transition-colors',
-                mcpScopeMode === 'single' ? 'bg-canvas text-nw-ink shadow-xs' : 'text-nw-muted hover:text-nw-ink',
-              )}
-            >
-              锁定单个目标知识库
-            </button>
-            <button
-              type="button"
-              onClick={() => setMcpScopeMode('all')}
-              className={cn(
-                'px-3 py-1.5 rounded-[6px] text-[12px] font-medium transition-colors',
-                mcpScopeMode === 'all' ? 'bg-canvas text-nw-ink shadow-xs' : 'text-nw-muted hover:text-nw-ink',
-              )}
-            >
-              授权全部知识库（Loom 自动选库）
-            </button>
-          </div>
-
-          {mcpScopeMode === 'single' && kbs.length > 0 && onChangeKb && (
-            <div className="flex items-center gap-2">
-              <span className="text-[12px] text-nw-body">目标知识库</span>
-              <AppSelect
-                compact
-                value={kbId}
-                onValueChange={onChangeKb}
-                options={kbs.map((item) => ({ value: item.kbId, label: `${item.name} (${item.kbId})` }))}
-                ariaLabel="MCP 目标知识库"
-              />
+            <div className="flex flex-col gap-2.5 rounded-xl border border-border bg-card p-4">
+              <div className="flex items-center justify-between">
+                <span className="text-ui font-semibold text-foreground">
+                  Dify 检索请求示例（需携带 Bearer 密钥）
+                </span>
+                <CopyActionButton text={difySnippet} buttonText="复制示例" label="复制示例" />
+              </div>
+              <pre className="overflow-x-auto rounded-lg border border-border bg-[var(--nw-surface-muted)] p-3.5 font-mono text-xs leading-relaxed text-foreground">
+                {difySnippet}
+              </pre>
             </div>
-          )}
+          </PageShell>
         </div>
-
-        <div className="flex flex-wrap sm:flex-nowrap items-center justify-between gap-2.5 bg-surface-subtle border border-nw-line rounded-[8px] px-3 py-2">
-          <code className="font-mono text-[12px] text-nw-ink truncate">{boundMcpUrl}</code>
-          <AppCopyButton content={boundMcpUrl} label="复制 MCP 地址" />
-        </div>
-      </section>
-
-      <div className="flex-1 min-h-0 flex flex-col lg:flex-row gap-4 lg:overflow-hidden">
-      <section className="w-full lg:w-[380px] shrink-0 bg-canvas border border-nw-line rounded-[12px] p-4 flex flex-col gap-4 lg:overflow-y-auto scrollbar-thin">
-        <div className="flex flex-col gap-2">
-          <span className="text-[13px] font-semibold text-nw-ink">MCP 工具</span>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-            {TOOL_CARDS.map((card) => {
-              const active = selectedTool === card.name;
-              return (
-                <button
-                  key={card.name}
-                  type="button"
-                  onClick={() => setSelectedTool(card.name)}
-                  className={cn(
-                    'p-3 rounded-[10px] border text-left flex flex-col gap-0.5 transition-colors',
-                    active ? 'bg-nw-accent border-nw-accent text-white' : 'bg-canvas border-nw-line text-nw-ink [@media(hover:hover)_and_(pointer:fine)]:hover:bg-surface-subtle',
+      ) : activeTab === 'events' ? (
+        <div className="flex-1 overflow-y-auto overscroll-contain">
+          <PageShell className="gap-4">
+            {eventsError && (
+              <Alert variant="destructive">
+                <AlertDescription>{eventsError}</AlertDescription>
+              </Alert>
+            )}
+            <div className="overflow-hidden rounded-xl border border-border bg-card">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-4 py-3.5 sm:px-5">
+                <h2 className="text-sm font-semibold text-foreground">变更事件记录</h2>
+                <div className="flex items-center gap-2">
+                  <StatusBadge tone="info">支持按序号增量拉取</StatusBadge>
+                  <Button variant="outline" size="sm" loading={eventsLoading} onClick={loadEvents}>
+                    {!eventsLoading && <RefreshCw className="size-3.5" />}
+                    刷新
+                  </Button>
+                </div>
+              </div>
+              <Table className="min-w-[540px]">
+                <TableHeader className="bg-[var(--nw-surface-muted)]">
+                  <TableRow className="hover:bg-transparent">
+                    <TableHead className="px-4">序号</TableHead>
+                    <TableHead className="px-4">事件类型</TableHead>
+                    <TableHead className="px-4">变更摘要</TableHead>
+                    <TableHead className="px-4">时间</TableHead>
+                    <TableHead className="px-4">状态</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {events.length === 0 ? (
+                    <TableRow className="hover:bg-transparent">
+                      <TableCell colSpan={5} className="p-0">
+                        <EmptyState compact title="暂无变更事件记录" />
+                      </TableCell>
+                    </TableRow>
+                  ) : (
+                    events.map((ev) => (
+                      <TableRow key={ev.seq}>
+                        <TableCell className="px-4 font-mono text-xs text-muted-foreground tabular-nums">
+                          {ev.seq}
+                        </TableCell>
+                        <TableCell className="px-4">
+                          <StatusBadge tone="neutral">{ev.queueLabel}</StatusBadge>
+                        </TableCell>
+                        <TableCell className="px-4 text-ui text-foreground">{ev.title}</TableCell>
+                        <TableCell className="px-4 text-xs text-muted-foreground tabular-nums">
+                          {ev.time}
+                        </TableCell>
+                        <TableCell className="px-4">
+                          <StatusBadge tone={ev.tone === 'success' ? 'success' : 'info'}>
+                            {ev.statusLabel}
+                          </StatusBadge>
+                        </TableCell>
+                      </TableRow>
+                    ))
                   )}
-                >
-                  <span className="font-mono text-[12px] font-semibold">{card.name}</span>
-                  <span className={cn('text-[11px]', active ? 'text-white' : 'text-nw-muted')}>{card.desc}</span>
-                </button>
-              );
-            })}
-          </div>
+                </TableBody>
+              </Table>
+            </div>
+          </PageShell>
         </div>
+      ) : (
+        <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto overscroll-contain bg-[var(--nw-page-bg)] p-3.5 sm:p-5 lg:overflow-hidden">
+          <section className="flex shrink-0 flex-col gap-3 rounded-xl border border-border bg-card p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-sm font-semibold text-foreground">
+                  MCP 服务接入与目标知识库绑定
+                </h2>
+                <StatusBadge tone="info">Streamable HTTP</StatusBadge>
+                <StatusBadge tone={mcpScopeMode === 'all' ? 'violet' : 'success'}>
+                  {mcpScopeMode === 'all' ? '全部授权知识库' : `锁定：${activeKbName}`}
+                </StatusBadge>
+              </div>
+              <span className="text-xs text-muted-foreground">
+                将下方地址粘贴到外部应用或智能体平台的 MCP 配置中，即可调用知识库工具
+              </span>
+            </div>
 
-        <div className="flex flex-col gap-3 pt-2 border-t border-nw-line">
-          <span className="text-[12px] font-semibold text-nw-muted">工具入参配置</span>
-          {selectedTool === 'kb_list_kbs' && (
-            <div className="flex flex-col gap-1.5">
-              <label htmlFor="mcp-kb-keyword" className="text-[12px] text-nw-body">知识库名称或 ID 过滤（可选）</label>
-              <AppInput
-                id="mcp-kb-keyword"
-                value={kbKeywordInput}
-                onChange={(e) => setKbKeywordInput(e.target.value)}
-                placeholder="留空返回当前授权范围内的全部知识库"
+            <div className="flex flex-wrap items-center gap-2.5">
+              <SegmentedControl
+                value={mcpScopeMode}
+                onChange={setMcpScopeMode}
+                size="sm"
+                aria-label="MCP 授权范围"
+                options={[
+                  { value: 'single', label: '锁定单个目标知识库' },
+                  { value: 'all', label: '授权全部知识库（自动选库）' },
+                ]}
+              />
+
+              {mcpScopeMode === 'single' && kbs.length > 0 && onChangeKb && (
+                <div className="flex items-center gap-2">
+                  <span className="text-xs text-muted-foreground">目标知识库</span>
+                  <Select
+                    value={kbId}
+                    items={kbs.map((item) => ({
+                      value: item.kbId,
+                      label: `${item.name} (${item.kbId})`,
+                    }))}
+                    onValueChange={(next) => {
+                      if (typeof next === 'string') onChangeKb(next);
+                    }}
+                  >
+                    <SelectTrigger size="sm" aria-label="MCP 目标知识库" className="min-w-48">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {kbs.map((item) => (
+                        <SelectItem key={item.kbId} value={item.kbId}>
+                          {item.name} ({item.kbId})
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-lg border border-border bg-[var(--nw-surface-muted)] px-3 py-2 sm:flex-nowrap">
+              <code className="truncate font-mono text-xs text-foreground">{boundMcpUrl}</code>
+              <CopyActionButton
+                text={boundMcpUrl}
+                buttonText="复制 MCP 地址"
+                label="复制 MCP 地址"
               />
             </div>
-          )}
+          </section>
 
-          {selectedTool === 'kb_search' && (
-            <div className="flex flex-col gap-1.5">
-              <label htmlFor="mcp-query" className="text-[12px] text-nw-body">检索问句</label>
-              <AppInput id="mcp-query" value={effectiveSearchQuery} onChange={(e) => setSearchQuery(e.target.value)} />
-            </div>
-          )}
+          <div className="flex min-h-0 flex-1 flex-col gap-4 lg:flex-row lg:overflow-hidden">
+            <section className="flex w-full shrink-0 flex-col gap-4 rounded-xl border border-border bg-card p-4 lg:w-[380px] lg:overflow-y-auto lg:overscroll-contain">
+              <div className="flex flex-col gap-2">
+                <span className="text-ui font-semibold text-foreground">可用工具</span>
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                  {TOOL_CARDS.map((card) => {
+                    const active = selectedTool === card.name;
+                    return (
+                      <button
+                        key={card.name}
+                        type="button"
+                        onClick={() => setSelectedTool(card.name)}
+                        className={cn(
+                          'flex cursor-pointer flex-col gap-0.5 rounded-xl border p-3 text-left transition-colors',
+                          active
+                            ? 'border-primary bg-primary text-primary-foreground'
+                            : 'border-border bg-card text-foreground hover:bg-[var(--nw-surface-muted)]',
+                        )}
+                      >
+                        <span className="text-xs font-semibold">{card.title}</span>
+                        <span
+                          className={cn(
+                            'text-[11px]',
+                            active ? 'text-primary-foreground/90' : 'text-muted-foreground',
+                          )}
+                        >
+                          {card.desc}
+                        </span>
+                        <span
+                          className={cn(
+                            'font-mono text-[10px] opacity-75',
+                            active ? 'text-primary-foreground' : 'text-muted-foreground',
+                          )}
+                        >
+                          {card.name}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
 
-          {(selectedTool === 'kb_inspect_doc' || selectedTool === 'kb_read') && (
-            <div className="flex flex-col gap-1.5">
-              <label htmlFor="mcp-doc-uid" className="text-[12px] text-nw-body">目标文档标识</label>
-              <AppInput id="mcp-doc-uid" value={effectiveDocUid} onChange={(e) => setDocUidInput(e.target.value)} className="font-mono text-[12px]" />
-            </div>
-          )}
+              <div className="flex flex-col gap-3 border-t border-border pt-3">
+                <span className="text-xs font-semibold text-muted-foreground">调用参数</span>
+                {selectedTool === 'kb_list_kbs' && (
+                  <FormField id="mcp-kb-keyword" label="名称或编号过滤（可选）">
+                    <Input
+                      id="mcp-kb-keyword"
+                      value={kbKeywordInput}
+                      onChange={(e) => setKbKeywordInput(e.target.value)}
+                      placeholder="留空返回当前授权范围内的全部知识库"
+                    />
+                  </FormField>
+                )}
 
-          {selectedTool === 'kb_read' && (
-            <div className="flex flex-col gap-1.5">
-              <label htmlFor="mcp-node-id" className="text-[12px] text-nw-body">章节节点标识</label>
-              <AppInput id="mcp-node-id" value={nodeIdInput} onChange={(e) => setNodeIdInput(e.target.value)} className="font-mono text-[12px]" />
-            </div>
-          )}
+                {selectedTool === 'kb_search' && (
+                  <FormField id="mcp-query" label="检索问题" required>
+                    <Input
+                      id="mcp-query"
+                      value={effectiveSearchQuery}
+                      onChange={(e) => setSearchQuery(e.target.value)}
+                    />
+                  </FormField>
+                )}
 
-          {selectedTool === 'kb_query_table' && (
-            <>
-              <div className="flex flex-col gap-1.5">
-                <span className="text-[12px] text-nw-body">目标表格</span>
-                <AppSelect
-                  value={selectedTableUid}
-                  onValueChange={setSelectedTableUid}
-                  options={tables.map((t) => ({ value: t.tableUid, label: t.tableTitle }))}
-                  ariaLabel="目标表格"
-                />
-              </div>
-              <div className="flex flex-col gap-1.5">
-                <label htmlFor="mcp-filters" className="text-[12px] text-nw-body">过滤条件 JSON</label>
-                <AppInput id="mcp-filters" value={filtersJson} onChange={(e) => setFiltersJson(e.target.value)} className="font-mono text-[12px]" />
-              </div>
-              <div className="flex flex-col gap-1.5">
-                <label htmlFor="mcp-limit" className="text-[12px] text-nw-body">返回条数上限（最高 50）</label>
-                <AppInput id="mcp-limit" value={limitInput} onChange={(e) => setLimitInput(e.target.value)} />
-              </div>
-            </>
-          )}
+                {(selectedTool === 'kb_inspect_doc' || selectedTool === 'kb_read') && (
+                  <div className="flex flex-col gap-1.5">
+                    <span className="text-xs font-medium text-muted-foreground">目标文档</span>
+                    {documents.length > 0 ? (
+                      <Select
+                        value={effectiveDocUid}
+                        items={documents.map((d) => ({ value: d.docUid, label: d.title }))}
+                        onValueChange={(next) => {
+                          if (typeof next === 'string') setDocUidInput(next);
+                        }}
+                      >
+                        <SelectTrigger aria-label="目标文档" className="w-full">
+                          <SelectValue placeholder="请选择目标文档" />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {documents.map((d) => (
+                            <SelectItem key={d.docUid} value={d.docUid}>
+                              {d.title}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    ) : (
+                      <Input
+                        id="mcp-doc-uid"
+                        value={effectiveDocUid}
+                        onChange={(e) => setDocUidInput(e.target.value)}
+                        placeholder="输入文档编号"
+                        className="font-mono text-xs md:text-xs"
+                        {...IDENTIFIER_INPUT_PROPS}
+                      />
+                    )}
+                  </div>
+                )}
 
-          {selectedTool === 'kb_verify_process' && (
-            <>
-              <div className="flex flex-col gap-1.5">
-                <label htmlFor="mcp-process-code" className="text-[12px] text-nw-body">流程编码（process_code）</label>
-                <AppInput
-                  id="mcp-process-code"
-                  value={processCodeInput}
-                  onChange={(e) => setProcessCodeInput(e.target.value)}
-                  placeholder="例如 proc_data_export_approval"
-                  className="font-mono text-[12px]"
-                />
-              </div>
-              <div className="flex flex-col gap-1.5">
-                <label htmlFor="mcp-proposed-action" className="text-[12px] text-nw-body">拟执行动作（proposed_action）</label>
-                <AppInput
-                  id="mcp-proposed-action"
-                  value={proposedActionInput}
-                  onChange={(e) => setProposedActionInput(e.target.value)}
-                  placeholder="例如 export_batch / approve"
-                  className="font-mono text-[12px]"
-                />
-              </div>
-              <div className="flex flex-col gap-1.5">
-                <label htmlFor="mcp-current-stage" className="text-[12px] text-nw-body">当前阶段（可选）</label>
-                <AppInput
-                  id="mcp-current-stage"
-                  value={currentStageInput}
-                  onChange={(e) => setCurrentStageInput(e.target.value)}
-                  placeholder="例如 department_review"
-                  className="font-mono text-[12px]"
-                />
-              </div>
-              <div className="flex flex-col gap-1.5">
-                <label htmlFor="mcp-actor-role" className="text-[12px] text-nw-body">执行角色（可选）</label>
-                <AppInput
-                  id="mcp-actor-role"
-                  value={actorRoleInput}
-                  onChange={(e) => setActorRoleInput(e.target.value)}
-                  placeholder="例如 部门主管"
-                />
-              </div>
-              <div className="flex flex-col gap-1.5">
-                <label htmlFor="mcp-facts-json" className="text-[12px] text-nw-body">事实上下文 JSON（facts）</label>
-                <AppInput
-                  id="mcp-facts-json"
-                  value={factsJsonInput}
-                  onChange={(e) => setFactsJsonInput(e.target.value)}
-                  className="font-mono text-[12px]"
-                />
-              </div>
-            </>
-          )}
-        </div>
+                {selectedTool === 'kb_read' && (
+                  <FormField id="mcp-node-id" label="章节节点编号（可选）">
+                    <Input
+                      id="mcp-node-id"
+                      value={nodeIdInput}
+                      onChange={(e) => setNodeIdInput(e.target.value)}
+                      placeholder="留空读取文档开头"
+                      className="font-mono text-xs md:text-xs"
+                      {...IDENTIFIER_INPUT_PROPS}
+                    />
+                  </FormField>
+                )}
 
-        <AppButton variant="primary" size="md" disabled={calling} onClick={() => void handleInvoke()} className="mt-auto w-full">
-          <Play className="w-3.5 h-3.5" strokeWidth={1.75} />
-          {calling ? '调用中...' : '发送调用'}
-        </AppButton>
-      </section>
+                {selectedTool === 'kb_query_table' && (
+                  <>
+                    <div className="flex flex-col gap-1.5">
+                      <span className="text-xs font-medium text-muted-foreground">目标表格</span>
+                      <Select
+                        value={selectedTableUid}
+                        items={tables.map((t) => ({ value: t.tableUid, label: t.tableTitle }))}
+                        onValueChange={(next) => {
+                          if (typeof next === 'string') setSelectedTableUid(next);
+                        }}
+                      >
+                        <SelectTrigger aria-label="目标表格" className="w-full">
+                          <SelectValue placeholder="请选择目标表格" />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {tables.map((t) => (
+                            <SelectItem key={t.tableUid} value={t.tableUid}>
+                              {t.tableTitle}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </div>
+                    <FormField id="mcp-filters" label="筛选条件 JSON">
+                      <Input
+                        id="mcp-filters"
+                        value={filtersJson}
+                        onChange={(e) => setFiltersJson(e.target.value)}
+                        placeholder='例如 [{"column":"等级","op":"contains","value":"L3"}]'
+                        className="font-mono text-xs md:text-xs"
+                        {...IDENTIFIER_INPUT_PROPS}
+                      />
+                    </FormField>
+                    <FormField id="mcp-limit" label="返回条数上限（最高 50）">
+                      <Input
+                        id="mcp-limit"
+                        type="text"
+                        inputMode="numeric"
+                        value={limitInput}
+                        onChange={(e) => setLimitInput(e.target.value)}
+                      />
+                    </FormField>
+                  </>
+                )}
 
-      <section className="flex-1 min-w-0 flex flex-col gap-4 overflow-y-auto scrollbar-thin">
-        <div className="bg-canvas border border-nw-line rounded-[12px] p-4 flex flex-col gap-3">
-          <div className="flex items-center justify-between gap-2 flex-wrap">
-            <div className="flex items-center gap-2">
-              <span className="text-[14px] font-semibold text-nw-ink">工具返回</span>
-              {response && (
-                <AppBadge tone={response.error ? 'danger' : 'success'} className="tabular-nums">
-                  {response.status} {response.durationMs} ms {response.tokenEstimate} tokens
-                </AppBadge>
-              )}
-              {response && !response.isLive && <AppBadge tone="warning">离线演示响应</AppBadge>}
-            </div>
-            {selectedTool === 'kb_query_table' &&
-              response?.columnCorrections &&
-              Object.keys(response.columnCorrections).length > 0 && (
-                <AppBadge tone="warning">
-                  列名自动纠偏：
-                  {Object.entries(response.columnCorrections)
-                    .map(([from, to]) => `${from} 映射为 ${to}`)
-                    .join('，')}
-                </AppBadge>
-              )}
+                {selectedTool === 'kb_verify_process' && (
+                  <>
+                    <FormField id="mcp-process-code" label="流程编码" required>
+                      <Input
+                        id="mcp-process-code"
+                        value={processCodeInput}
+                        onChange={(e) => setProcessCodeInput(e.target.value)}
+                        placeholder="例如 proc_data_export_approval"
+                        className="font-mono text-xs md:text-xs"
+                        {...IDENTIFIER_INPUT_PROPS}
+                      />
+                    </FormField>
+                    <FormField id="mcp-proposed-action" label="待检查动作" required>
+                      <Input
+                        id="mcp-proposed-action"
+                        value={proposedActionInput}
+                        onChange={(e) => setProposedActionInput(e.target.value)}
+                        placeholder="例如 export_batch / approve"
+                        className="font-mono text-xs md:text-xs"
+                        {...IDENTIFIER_INPUT_PROPS}
+                      />
+                    </FormField>
+                    <FormField id="mcp-current-stage" label="当前阶段（可选）">
+                      <Input
+                        id="mcp-current-stage"
+                        value={currentStageInput}
+                        onChange={(e) => setCurrentStageInput(e.target.value)}
+                        placeholder="例如 department_review"
+                        className="font-mono text-xs md:text-xs"
+                        {...IDENTIFIER_INPUT_PROPS}
+                      />
+                    </FormField>
+                    <FormField id="mcp-actor-role" label="执行角色（可选）">
+                      <Input
+                        id="mcp-actor-role"
+                        value={actorRoleInput}
+                        onChange={(e) => setActorRoleInput(e.target.value)}
+                        placeholder="例如 部门主管"
+                      />
+                    </FormField>
+                    <FormField id="mcp-facts-json" label="业务数据 JSON">
+                      <Input
+                        id="mcp-facts-json"
+                        value={factsJsonInput}
+                        onChange={(e) => setFactsJsonInput(e.target.value)}
+                        placeholder='例如 {"amount": 1200}'
+                        className="font-mono text-xs md:text-xs"
+                        {...IDENTIFIER_INPUT_PROPS}
+                      />
+                    </FormField>
+                  </>
+                )}
+              </div>
+
+              <Button
+                loading={calling}
+                onClick={() => void handleInvoke()}
+                className="mt-auto w-full"
+              >
+                {!calling && <Play className="size-3.5" />}
+                {calling ? '调用中...' : '发送调用'}
+              </Button>
+            </section>
+
+            <section className="flex min-w-0 flex-1 flex-col gap-4 overflow-y-auto overscroll-contain">
+              <div className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-sm font-semibold text-foreground">工具返回</span>
+                    {response && (
+                      <StatusBadge
+                        tone={response.error ? 'danger' : 'success'}
+                        className="tabular-nums"
+                      >
+                        HTTP {response.status} · {response.durationMs} ms · 约{' '}
+                        {response.tokenEstimate} tokens
+                      </StatusBadge>
+                    )}
+                    {response && !response.isLive && (
+                      <StatusBadge tone="warning">离线演示响应</StatusBadge>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-2">
+                    {selectedTool === 'kb_query_table' &&
+                      response?.columnCorrections &&
+                      Object.keys(response.columnCorrections).length > 0 && (
+                        <StatusBadge tone="warning">
+                          列名自动纠偏：
+                          {Object.entries(response.columnCorrections)
+                            .map(([from, to]) => `${from} 映射为 ${to}`)
+                            .join('，')}
+                        </StatusBadge>
+                      )}
+                    {responseResultJson && (
+                      <CopyActionButton
+                        text={responseResultJson}
+                        buttonText="复制"
+                        label="复制工具返回"
+                      />
+                    )}
+                  </div>
+                </div>
+
+                <pre className="max-h-[260px] overflow-x-auto rounded-lg border border-border bg-[var(--nw-surface-muted)] p-3.5 font-mono text-xs leading-relaxed text-foreground">
+                  {responseResultJson ?? '点击左侧「发送调用」，查看工具返回结果。'}
+                </pre>
+              </div>
+
+              <div className="flex flex-1 flex-col gap-2.5 rounded-xl border border-border bg-card p-4">
+                <div className="flex items-center justify-between">
+                  <span className="text-ui font-semibold text-foreground">来源引用详情</span>
+                  <CopyActionButton text={metaJson} buttonText="复制" label="复制引用详情" />
+                </div>
+                <pre className="flex-1 overflow-x-auto rounded-lg border border-border bg-[var(--nw-surface-muted)] p-3.5 font-mono text-xs leading-relaxed text-foreground">
+                  {metaJson}
+                </pre>
+              </div>
+            </section>
           </div>
-
-          <pre className="font-mono text-[12px] bg-surface-subtle border border-nw-line rounded-[8px] p-3.5 overflow-x-auto max-h-[260px] text-nw-ink leading-[1.55]">
-            {responseResultJson ?? '点击左侧发送调用按钮，实时检视 MCP JSON-RPC 2.0 响应结果。'}
-          </pre>
         </div>
+      )}
 
-        <div className="bg-canvas border border-nw-line rounded-[12px] p-4 flex flex-col gap-2.5 flex-1">
-          <div className="flex items-center justify-between">
-            <span className="font-mono text-[13px] font-semibold text-nw-ink">_meta.citations</span>
-            <AppCopyButton content={metaJson} label="复制" />
-          </div>
-          <pre className="font-mono text-[12px] bg-surface-subtle border border-nw-line rounded-[8px] p-3.5 overflow-x-auto flex-1 text-nw-ink leading-[1.55]">
-            {metaJson}
-          </pre>
-        </div>
-      </section>
-      </div>
-
-      {/* 04.02 API 密钥管理抽屉 */}
-      <AppSheet
+      <Sheet
         open={keysOpen}
         onOpenChange={(nextOpen) => {
-          if (!nextOpen) setRevealedSecret(null);
-          onKeysOpenChange(nextOpen);
+          if (!nextOpen) {
+            void handleCloseKeysSheet();
+            return;
+          }
+          onKeysOpenChange(true);
         }}
-        title="API 密钥与接入凭证"
-        description="用于外部智能体平台、Dify 与 MCP 客户端鉴权"
-        width="sm"
-        footer={
-          <div className="w-full flex justify-end">
-            <AppButton
-              variant="outline"
-              size="sm"
-              onClick={() => {
-                setRevealedSecret(null);
-                onKeysOpenChange(false);
-              }}
-            >
-              关闭
-            </AppButton>
-          </div>
-        }
       >
-        <div className="flex items-center gap-2">
-          <AppInput
-            compact
-            value={newKeyName}
-            onChange={(e) => setNewKeyName(e.target.value)}
-            placeholder="输入凭证用途名称..."
-            className="flex-1"
-          />
-          <AppButton variant="primary" size="sm" onClick={() => void handleCreateCredential()}>
-            <Plus className="w-3.5 h-3.5" strokeWidth={1.75} />
-            生成新凭证
-          </AppButton>
-        </div>
+        <SheetContent className="sm:max-w-[520px]">
+          <SheetHeader>
+            <SheetTitle>API 密钥与接入凭证</SheetTitle>
+            <SheetDescription>
+              用于外部应用、Dify 与 MCP 客户端鉴权，默认仅授予只读检索权限。
+            </SheetDescription>
+          </SheetHeader>
+          <div className="flex flex-1 flex-col gap-4 overflow-y-auto overscroll-contain px-6 py-5">
+            <div className="flex items-center gap-2">
+              <Input
+                value={newKeyName}
+                onChange={(e) => setNewKeyName(e.target.value)}
+                placeholder="输入凭证用途名称..."
+                className="h-8 flex-1 text-ui"
+              />
+              <Button size="sm" onClick={() => void handleCreateCredential()}>
+                <Plus className="size-3.5" />
+                生成新凭证
+              </Button>
+            </div>
 
-        {revealedSecret && (
-          <div
-            role="status"
-            data-testid="credential-secret-once-banner"
-            className="p-3 rounded-[10px] border border-semantic-warning-border bg-semantic-warning-bg flex flex-col gap-2"
-          >
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[12px] font-semibold text-semantic-warning-ink">
-                一次性明文密钥（{revealedSecret.name}）
-              </span>
-              <AppBadge tone="warning">仅展示一次</AppBadge>
-            </div>
-            <p className="text-[11px] text-semantic-warning-ink/90">
-              服务端仅保存不可逆哈希，关闭此提示后将无法再次查看完整密钥，请立即复制并妥善保管。
-            </p>
-            <div className="flex items-center gap-2 bg-canvas border border-nw-line rounded-[8px] px-2.5 py-2">
-              <code className="flex-1 min-w-0 font-mono text-[11px] text-nw-ink break-all select-all">
-                {revealedSecret.secret}
-              </code>
-              <AppCopyButton content={revealedSecret.secret} label="复制密钥" />
-            </div>
-            <div className="flex items-center justify-end gap-2">
-              <AppButton
-                variant="outline"
-                size="sm"
-                onClick={() => {
-                  setLocalTokenInput(revealedSecret.secret);
-                  setSavedApiKey(revealedSecret.secret);
-                  pushToast('已将新生成密钥设为当前浏览器请求凭证', 'success');
-                }}
+            {revealedSecret && (
+              <div
+                role="status"
+                data-testid="credential-secret-once-banner"
+                className="flex flex-col gap-2 rounded-xl border border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] p-3"
               >
-                设为当前控制台凭证
-              </AppButton>
-              <AppButton variant="ghost" size="sm" onClick={() => setRevealedSecret(null)}>
-                我已保存，隐藏明文
-              </AppButton>
-            </div>
-          </div>
-        )}
-
-        <div className="border border-nw-line rounded-[10px] overflow-hidden">
-          {credentials.length === 0 ? (
-            <div className="p-6 text-center text-[12px] text-nw-muted">暂无已创建的接入凭证，点击上方按钮生成。</div>
-          ) : (
-            credentials.map((cred) => (
-              <div key={cred.id} className="p-3 border-b border-border-row last:border-b-0 flex items-center justify-between gap-2">
-                <div className="min-w-0 flex flex-col">
-                  <span className="text-[13px] font-medium text-nw-ink truncate">{cred.name}</span>
-                  <span className="text-[11px] font-mono text-nw-muted">{cred.prefix}</span>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-[var(--nw-warning-strong)]">
+                    一次性明文密钥（{revealedSecret.name}）
+                  </span>
+                  <StatusBadge tone="warning">仅展示一次</StatusBadge>
                 </div>
-                <div className="flex items-center gap-2 shrink-0">
-                  <AppBadge tone={cred.revoked ? 'neutral' : 'info'}>{cred.revoked ? '已吊销' : cred.scopeLabel}</AppBadge>
-                  {!cred.revoked && (
-                    <AppButton
-                      variant="link"
-                      className="text-[12px] text-semantic-danger-ink"
-                      onClick={() => void handleRevokeCredential(cred.id)}
-                    >
-                      吊销
-                    </AppButton>
-                  )}
+                <p className="text-[11px] text-[var(--nw-warning-strong)]">
+                  服务端仅保存不可逆哈希，关闭此提示后将无法再次查看完整密钥，请立即复制并妥善保管。
+                </p>
+                <div className="flex items-center gap-2 rounded-lg border border-border bg-card px-2.5 py-2">
+                  <code className="min-w-0 flex-1 font-mono text-[11px] break-all text-foreground select-all">
+                    {revealedSecret.secret}
+                  </code>
+                  <CopyActionButton
+                    text={revealedSecret.secret}
+                    buttonText="复制密钥"
+                    label="复制密钥"
+                  />
+                </div>
+                <div className="flex items-center justify-end gap-2">
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => {
+                      setLocalTokenInput(revealedSecret.secret);
+                      setSavedApiKey(revealedSecret.secret);
+                      setSecretCopied(true);
+                      toast.success('已将新生成密钥设为当前浏览器请求凭证');
+                    }}
+                  >
+                    设为当前控制台凭证
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => {
+                      setRevealedSecret(null);
+                      setSecretCopied(true);
+                    }}
+                  >
+                    我已保存，隐藏明文
+                  </Button>
                 </div>
               </div>
-            ))
-          )}
-        </div>
+            )}
 
-        <div className="flex flex-col gap-2 pt-2 border-t border-nw-line">
-          <span className="text-[12px] font-semibold text-nw-ink">接入端点</span>
-          {[
-            ['MCP 服务（当前目标库）', boundMcpUrl],
-            ['MCP 服务（全部授权库）', `${originBase}/mcp?kb_id=*`],
-            ['Dify 外部知识库', `${originBase}/v1/dify/retrieval`],
-            ['标准混合检索', `${originBase}/v1/retrieve`],
-          ].map(([label, url]) => (
-            <div key={label} className="flex items-center justify-between gap-2 bg-surface-subtle border border-nw-line rounded-[8px] px-3 py-2">
-              <div className="min-w-0 flex flex-col">
-                <span className="text-[11px] text-nw-muted">{label}</span>
-                <code className="text-[12px] font-mono text-nw-ink truncate">{url}</code>
-              </div>
-              <AppCopyButton content={url} label="复制" />
+            <div className="overflow-hidden rounded-xl border border-border">
+              {credentials.length === 0 ? (
+                <EmptyState
+                  compact
+                  title="暂无接入凭证"
+                  description="输入用途名称后点击「生成新凭证」。"
+                />
+              ) : (
+                credentials.map((cred) => (
+                  <div
+                    key={cred.id}
+                    className="flex items-center justify-between gap-2 border-b border-[var(--nw-border-subtle)] p-3 last:border-b-0"
+                  >
+                    <div className="flex min-w-0 flex-col">
+                      <span className="truncate text-ui font-medium text-foreground">
+                        {cred.name}
+                      </span>
+                      <span className="font-mono text-[11px] text-muted-foreground">
+                        {cred.prefix}
+                      </span>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-2">
+                      <StatusBadge tone={cred.revoked ? 'neutral' : 'info'}>
+                        {cred.revoked ? '已吊销' : cred.scopeLabel}
+                      </StatusBadge>
+                      {!cred.revoked && (
+                        <Button
+                          variant="link"
+                          size="xs"
+                          className="h-auto p-0 text-destructive"
+                          onClick={() => void handleRevokeCredential(cred)}
+                        >
+                          吊销
+                        </Button>
+                      )}
+                    </div>
+                  </div>
+                ))
+              )}
             </div>
-          ))}
-        </div>
 
-        <div className="flex flex-col gap-1.5 pt-2 border-t border-nw-line">
-          <label htmlFor="local-bearer-token" className="text-[12px] font-medium text-nw-body">
-            控制台请求附带凭证（可选）
-          </label>
-          <div className="flex items-center gap-2">
-            <AppInput
-              id="local-bearer-token"
-              compact
-              type="password"
-              value={localTokenInput}
-              onChange={(e) => setLocalTokenInput(e.target.value)}
-              placeholder="输入 Bearer 令牌用于受保护服务"
-            />
-            <AppButton
-              variant="outline"
-              size="sm"
-              onClick={() => {
-                setSavedApiKey(localTokenInput);
-                pushToast('已保存当前浏览器请求凭证', 'success');
-              }}
-            >
-              保存
-            </AppButton>
+            <div className="flex flex-col gap-1.5 border-t border-border pt-3">
+              <FormField id="local-bearer-token" label="控制台请求附带凭证（可选）">
+                <div className="flex items-center gap-2">
+                  <Input
+                    id="local-bearer-token"
+                    type="password"
+                    value={localTokenInput}
+                    onChange={(e) => setLocalTokenInput(e.target.value)}
+                    placeholder="输入访问密钥用于受保护服务"
+                    className="h-8 text-ui"
+                    {...IDENTIFIER_INPUT_PROPS}
+                  />
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => {
+                      setSavedApiKey(localTokenInput);
+                      toast.success('已保存当前浏览器请求凭证');
+                    }}
+                  >
+                    保存
+                  </Button>
+                </div>
+              </FormField>
+            </div>
           </div>
-        </div>
-      </AppSheet>
+          <SheetFooter>
+            <Button variant="outline" size="sm" onClick={() => void handleCloseKeysSheet()}>
+              关闭
+            </Button>
+          </SheetFooter>
+        </SheetContent>
+      </Sheet>
     </div>
   );
 }

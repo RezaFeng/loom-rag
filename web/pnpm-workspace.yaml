@@ -1,2 +1,4 @@
 patchedDependencies:
+  '@file-viewer/core@3.4.2': patches/@file-viewer__core@3.4.2.patch
   '@file-viewer/docx@0.3.45': patches/@file-viewer__docx@0.3.45.patch
+  '@file-viewer/renderer-word@3.4.2': patches/@file-viewer__renderer-word@3.4.2.patch

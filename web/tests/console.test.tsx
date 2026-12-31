@@ -1,28 +1,20 @@
+import { render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { StrictMode } from 'react';
 import { describe, expect, it, vi } from 'vitest';
-import { render, screen, within } from '@testing-library/react';
-import userEvent from '@testing-library/user-event';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { Tooltip } from '@base-ui/react/tooltip';
-import { AppToastProvider } from '@/components/ui/toast';
-import { App } from '@/App';
+import { App } from '@/app/App';
+import { queryClient } from '@/app/queryClient';
 
 function renderConsole(demo = false) {
+  queryClient.clear();
   if (demo) {
     window.localStorage.setItem('loom_rag_demo_mode', '1');
   } else {
     window.localStorage.removeItem('loom_rag_demo_mode');
   }
-  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <StrictMode>
-      <QueryClientProvider client={qc}>
-        <Tooltip.Provider>
-          <AppToastProvider>
-            <App />
-          </AppToastProvider>
-        </Tooltip.Provider>
-      </QueryClientProvider>
+      <App />
     </StrictMode>,
   );
 }
@@ -64,9 +56,9 @@ describe('企业知识库服务控制台', () => {
     const user = userEvent.setup();
     renderConsole(true);
 
-    await user.click(screen.getByRole('button', { name: '新建知识库' }));
+    await user.click(screen.getAllByRole('button', { name: '新建知识库' })[0]);
     const dialog = await screen.findByRole('dialog');
-    const input = within(dialog).getByLabelText('知识库名称');
+    const input = within(dialog).getByLabelText(/知识库名称/);
     await user.type(input, '客户支持手册库');
     await user.click(within(dialog).getByRole('button', { name: '创建知识库' }));
 
@@ -137,14 +129,20 @@ describe('企业知识库服务控制台', () => {
 
   it('在线模式下加载真实后端知识库与文档数据且不残留静态演示条目', async () => {
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const url =
+        typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
       const jsonResp = (data: unknown) =>
         new Response(JSON.stringify({ code: 200, message: 'ok', data }), {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
         });
       if (url.includes('/v1/health')) {
-        return jsonResp({ status: 'ok', app_name: 'loom-rag', env: 'dev', components: { database: { enabled: true, status: 'ok' } } });
+        return jsonResp({
+          status: 'ok',
+          app_name: 'loom-rag',
+          env: 'dev',
+          components: { database: { enabled: true, status: 'ok' } },
+        });
       }
       if (url.includes('/v1/admin/kbs/') && url.includes('/directories')) {
         return jsonResp([]);
@@ -157,7 +155,17 @@ describe('企业知识库服务控制台', () => {
           active_generation: 1,
           revision: 1,
           previous_release_code: null,
-          items: [{ release_code: 'console-init@1', release_version: 1, index_version: '第 1 版', compiled_digest: 'abc', summary: '初始版本', status: 'active', published_at: '2026-12-25 10:00' }],
+          items: [
+            {
+              release_code: 'console-init@1',
+              release_version: 1,
+              index_version: '第 1 版',
+              compiled_digest: 'abc',
+              summary: '初始版本',
+              status: 'active',
+              published_at: '2026-12-25 10:00',
+            },
+          ],
         });
       }
       if (url.includes('/v1/admin/kbs')) {
@@ -224,7 +232,9 @@ describe('企业知识库服务控制台', () => {
     renderConsole();
     expect((await screen.findAllByText('真实在线生产库')).length).toBeGreaterThanOrEqual(1);
     expect(await screen.findByText('真实在线入库规范.pdf')).toBeInTheDocument();
-    expect(screen.queryByText('ISO/IEC 27001-2022 信息安全管理体系要求.pdf')).not.toBeInTheDocument();
+    expect(
+      screen.queryByText('ISO/IEC 27001-2022 信息安全管理体系要求.pdf'),
+    ).not.toBeInTheDocument();
     expect(screen.queryByText('离线演示模式')).not.toBeInTheDocument();
   });
 
@@ -233,17 +243,21 @@ describe('企业知识库服务控制台', () => {
     const user = userEvent.setup();
     renderConsole();
 
-    await user.click(screen.getByRole('button', { name: '新建知识库' }));
+    await user.click(screen.getAllByRole('button', { name: '新建知识库' })[0]);
     const dialog = await screen.findByRole('dialog');
     await user.click(within(dialog).getByRole('button', { name: '取消' }));
-    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
 
     const nav = screen.getByRole('navigation', { name: '一级菜单' });
     await user.click(within(nav).getByRole('button', { name: '系统监控' }));
     await user.click(screen.getByRole('button', { name: '降级策略' }));
     const sheet = await screen.findByRole('dialog');
     await user.click(within(sheet).getByRole('button', { name: '关闭抽屉' }));
-    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
 
     await user.click(within(nav).getByRole('button', { name: '首页' }));
     expect(await screen.findByText('我的知识库')).toBeInTheDocument();
@@ -272,7 +286,8 @@ describe('企业知识库服务控制台', () => {
       },
     ];
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const url =
+        typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
       const method = (init?.method ?? 'GET').toUpperCase();
       const jsonResp = (data: unknown) =>
         new Response(JSON.stringify({ code: 200, message: 'ok', data }), {
@@ -280,7 +295,12 @@ describe('企业知识库服务控制台', () => {
           headers: { 'Content-Type': 'application/json' },
         });
       if (url.includes('/v1/health')) {
-        return jsonResp({ status: 'ok', app_name: 'loom-rag', env: 'dev', components: { database: { enabled: true, status: 'ok' } } });
+        return jsonResp({
+          status: 'ok',
+          app_name: 'loom-rag',
+          env: 'dev',
+          components: { database: { enabled: true, status: 'ok' } },
+        });
       }
       if (url.includes('/v1/admin/kbs/') && url.includes('/directories')) {
         return jsonResp([]);
@@ -357,7 +377,14 @@ describe('企业知识库服务控制台', () => {
         });
       }
       if (url.includes('/v1/admin/monitor/overview')) {
-        return jsonResp({ engines: [], online_engine_count: 2, total_engine_count: 4, qos: {}, activity: [], abnormal_documents: [] });
+        return jsonResp({
+          engines: [],
+          online_engine_count: 2,
+          total_engine_count: 4,
+          qos: {},
+          activity: [],
+          abnormal_documents: [],
+        });
       }
       return jsonResp({});
     });
@@ -380,7 +407,7 @@ describe('企业知识库服务控制台', () => {
     fileInput!.addEventListener('click', () => {
       inputClickCount += 1;
     });
-    await user.click(within(dialog).getByText('点击选择文件加入解析队列'));
+    await user.click(within(dialog).getByText('点击或拖拽文件到此处加入队列'));
     expect(inputClickCount).toBe(1);
 
     const pdfBytes = new Uint8Array([37, 80, 68, 70, 45, 49, 46, 52]);
@@ -393,7 +420,9 @@ describe('企业知识库服务控制台', () => {
     expect(uploadedFormData).not.toBeNull();
     expect(uploadedFormData!.get('file')).toBeInstanceOf(File);
     expect(uploadedFormData!.get('title')).toBe('新上传制度.pdf');
-    expect(String(uploadedFormData!.get('client_doc_id') ?? '')).toContain('console:kb-live-upload:');
+    expect(String(uploadedFormData!.get('client_doc_id') ?? '')).toContain(
+      'console:kb-live-upload:',
+    );
 
     await user.click(screen.getByRole('button', { name: '已就绪' }));
     expect(screen.getByText('已有规范.pdf')).toBeInTheDocument();
@@ -407,52 +436,62 @@ describe('企业知识库服务控制台', () => {
       });
 
     let uploadAttempt = 0;
-    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-      const method = (init?.method ?? 'GET').toUpperCase();
-      if (url.includes('/v1/health')) {
-        return jsonResp({ status: 'ok', app_name: 'loom-rag', env: 'test', components: {} });
-      }
-      if (url.includes('/v1/admin/kbs') && url.includes('/directories')) return jsonResp([]);
-      if (url.includes('/v1/admin/kbs') && url.includes('/releases')) {
-        return jsonResp({ active_release_code: 'default@1', items: [] });
-      }
-      if (url.includes('/v1/admin/kbs')) {
-        return jsonResp([
-          {
-            kb_id: 'kb-net-fail',
-            name: '网络异常回归库',
-            template_name: '制度标准解析模板',
-            embedding_model: 'sparse_local_v1',
-            doc_count: 0,
-            chunk_count: 0,
-            table_count: 0,
-            total_tokens: 0,
-            active_generation: 1,
-            config_version: '配置 v1',
-            ontology_enabled: true,
-            status: 'normal',
-            updated_at: '2026-12-25T10:00:00Z',
-          },
-        ]);
-      }
-      if (url.includes('/v1/documents/upload') && method === 'POST') {
-        uploadAttempt += 1;
-        if (uploadAttempt === 1) {
-          throw new TypeError('Failed to fetch');
+    vi.spyOn(globalThis, 'fetch').mockImplementation(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url =
+          typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        const method = (init?.method ?? 'GET').toUpperCase();
+        if (url.includes('/v1/health')) {
+          return jsonResp({ status: 'ok', app_name: 'loom-rag', env: 'test', components: {} });
         }
-        const abortErr = new Error('The operation was aborted');
-        abortErr.name = 'AbortError';
-        throw abortErr;
-      }
-      if (url.includes('/v1/documents')) {
-        return jsonResp({ records: [], now_page: 1, total: 0 });
-      }
-      if (url.includes('/v1/admin/monitor/overview')) {
-        return jsonResp({ engines: [], online_engine_count: 2, total_engine_count: 4, qos: {}, activity: [], abnormal_documents: [] });
-      }
-      return jsonResp({});
-    });
+        if (url.includes('/v1/admin/kbs') && url.includes('/directories')) return jsonResp([]);
+        if (url.includes('/v1/admin/kbs') && url.includes('/releases')) {
+          return jsonResp({ active_release_code: 'default@1', items: [] });
+        }
+        if (url.includes('/v1/admin/kbs')) {
+          return jsonResp([
+            {
+              kb_id: 'kb-net-fail',
+              name: '网络异常回归库',
+              template_name: '制度标准解析模板',
+              embedding_model: 'sparse_local_v1',
+              doc_count: 0,
+              chunk_count: 0,
+              table_count: 0,
+              total_tokens: 0,
+              active_generation: 1,
+              config_version: '配置 v1',
+              ontology_enabled: true,
+              status: 'normal',
+              updated_at: '2026-12-25T10:00:00Z',
+            },
+          ]);
+        }
+        if (url.includes('/v1/documents/upload') && method === 'POST') {
+          uploadAttempt += 1;
+          if (uploadAttempt === 1) {
+            throw new TypeError('Failed to fetch');
+          }
+          const abortErr = new Error('The operation was aborted');
+          abortErr.name = 'AbortError';
+          throw abortErr;
+        }
+        if (url.includes('/v1/documents')) {
+          return jsonResp({ records: [], now_page: 1, total: 0 });
+        }
+        if (url.includes('/v1/admin/monitor/overview')) {
+          return jsonResp({
+            engines: [],
+            online_engine_count: 2,
+            total_engine_count: 4,
+            qos: {},
+            activity: [],
+            abnormal_documents: [],
+          });
+        }
+        return jsonResp({});
+      },
+    );
 
     const user = userEvent.setup();
     renderConsole();
@@ -464,7 +503,9 @@ describe('企业知识库服务控制台', () => {
     const dialog = await screen.findByRole('dialog');
     const fileInput = dialog.querySelector('input[type="file"]') as HTMLInputElement;
 
-    const sampleFile = new File([new Uint8Array([37, 80, 68, 70])], '网络故障测试.pdf', { type: 'application/pdf' });
+    const sampleFile = new File([new Uint8Array([37, 80, 68, 70])], '网络故障测试.pdf', {
+      type: 'application/pdf',
+    });
     await user.upload(fileInput, sampleFile);
     await user.click(within(dialog).getByRole('button', { name: '开始上传与预检' }));
 
@@ -489,131 +530,141 @@ describe('企业知识库服务控制台', () => {
     let runPollCount = 0;
     const liveRecords: Array<Record<string, unknown>> = [];
 
-    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-      const method = (init?.method ?? 'GET').toUpperCase();
-      if (url.includes('/v1/health')) {
-        return jsonResp({ status: 'ok', app_name: 'loom-rag', env: 'test', components: {} });
-      }
-      if (url.includes('/v1/admin/kbs') && url.includes('/directories')) return jsonResp([]);
-      if (url.includes('/v1/admin/kbs') && url.includes('/releases')) {
-        return jsonResp({ active_release_code: 'default@1', items: [] });
-      }
-      if (url.includes('/v1/admin/kbs')) {
-        return jsonResp([
-          {
-            kb_id: 'kb-run-poll',
-            name: '异步轮询回归库',
-            template_name: '制度标准解析模板',
-            embedding_model: 'sparse_local_v1',
-            doc_count: liveRecords.length,
-            chunk_count: 0,
-            table_count: 0,
-            total_tokens: 0,
-            active_generation: 1,
-            config_version: '配置 v1',
-            ontology_enabled: true,
-            status: 'normal',
-            updated_at: '2026-12-25T10:00:00Z',
-          },
-        ]);
-      }
-      if (url.includes('/v1/documents/upload') && method === 'POST') {
-        liveRecords.splice(0, liveRecords.length, {
-          doc_uid: 'doc-async-001',
-          kb_id: 'kb-run-poll',
-          title: '长文档扫描件.pdf',
-          mime_type: 'application/pdf',
-          std_series_key: 'DOC-v1',
-          active_version: 0,
-          latest_version: 1,
-          lifecycle_status: 'DRAFT',
-          ingest_status: 'QUEUED',
-          run_uid: 'run-async-001',
-          run_status: 'QUEUED',
-          current_stage: 'queued',
-          ingest_progress: 10,
-          chunk_count: 0,
-          table_count: 0,
-          page_count: 1,
-          total_tokens: 0,
-          tags: [],
-          directory_id: '',
-          updated_at: '2026-12-25T10:05:00Z',
-        });
-        return jsonResp(
-          {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url =
+          typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        const method = (init?.method ?? 'GET').toUpperCase();
+        if (url.includes('/v1/health')) {
+          return jsonResp({ status: 'ok', app_name: 'loom-rag', env: 'test', components: {} });
+        }
+        if (url.includes('/v1/admin/kbs') && url.includes('/directories')) return jsonResp([]);
+        if (url.includes('/v1/admin/kbs') && url.includes('/releases')) {
+          return jsonResp({ active_release_code: 'default@1', items: [] });
+        }
+        if (url.includes('/v1/admin/kbs')) {
+          return jsonResp([
+            {
+              kb_id: 'kb-run-poll',
+              name: '异步轮询回归库',
+              template_name: '制度标准解析模板',
+              embedding_model: 'sparse_local_v1',
+              doc_count: liveRecords.length,
+              chunk_count: 0,
+              table_count: 0,
+              total_tokens: 0,
+              active_generation: 1,
+              config_version: '配置 v1',
+              ontology_enabled: true,
+              status: 'normal',
+              updated_at: '2026-12-25T10:00:00Z',
+            },
+          ]);
+        }
+        if (url.includes('/v1/documents/upload') && method === 'POST') {
+          liveRecords.splice(0, liveRecords.length, {
             doc_uid: 'doc-async-001',
-            run_uid: 'run-async-001',
-            build_uid: null,
-            release_code: 'default@1',
-            doc_version: 1,
+            kb_id: 'kb-run-poll',
+            title: '长文档扫描件.pdf',
+            mime_type: 'application/pdf',
+            std_series_key: 'DOC-v1',
             active_version: 0,
+            latest_version: 1,
             lifecycle_status: 'DRAFT',
             ingest_status: 'QUEUED',
+            run_uid: 'run-async-001',
+            run_status: 'QUEUED',
+            current_stage: 'queued',
+            ingest_progress: 10,
             chunk_count: 0,
+            table_count: 0,
+            page_count: 1,
+            total_tokens: 0,
+            tags: [],
+            directory_id: '',
+            updated_at: '2026-12-25T10:05:00Z',
+          });
+          return jsonResp(
+            {
+              doc_uid: 'doc-async-001',
+              run_uid: 'run-async-001',
+              build_uid: null,
+              release_code: 'default@1',
+              doc_version: 1,
+              active_version: 0,
+              lifecycle_status: 'DRAFT',
+              ingest_status: 'QUEUED',
+              chunk_count: 0,
+              warnings: [],
+              idempotent_hit: false,
+            },
+            202,
+          );
+        }
+        if (url.includes('/v1/runs/run-async-001')) {
+          runPollCount += 1;
+          liveRecords.splice(0, liveRecords.length, {
+            doc_uid: 'doc-async-001',
+            kb_id: 'kb-run-poll',
+            title: '长文档扫描件.pdf',
+            mime_type: 'application/pdf',
+            std_series_key: 'DOC-v1',
+            active_version: 0,
+            latest_version: 1,
+            lifecycle_status: 'DRAFT',
+            ingest_status: 'FAILED',
+            run_uid: 'run-async-001',
+            run_status: 'FAILED',
+            current_stage: 'executing_pipeline',
+            ingest_progress: 0,
+            error_code: 'ERR_NO_VISION_PROVIDER',
+            error_detail: '未配置视觉模型，无法解析纯扫描页',
+            retryable: true,
+            chunk_count: 0,
+            table_count: 0,
+            page_count: 1,
+            total_tokens: 0,
+            tags: [],
+            directory_id: '',
+            updated_at: '2026-12-25T10:06:00Z',
+          });
+          return jsonResp({
+            run_uid: 'run-async-001',
+            tenant_id: 'default-tenant',
+            kb_id: 'kb-run-poll',
+            doc_uid: 'doc-async-001',
+            doc_version: 1,
+            generation: 1,
+            release_code: 'default@1',
+            build_uid: 'build-async-001',
+            run_epoch: 1,
+            run_status: 'FAILED',
+            current_stage: 'executing_pipeline',
+            checkpoint: null,
+            error_code: 'ERR_NO_VISION_PROVIDER',
+            error_detail: '未配置视觉模型，无法解析纯扫描页',
+            progress_pct: 0,
             warnings: [],
-            idempotent_hit: false,
-          },
-          202,
-        );
-      }
-      if (url.includes('/v1/runs/run-async-001')) {
-        runPollCount += 1;
-        liveRecords.splice(0, liveRecords.length, {
-          doc_uid: 'doc-async-001',
-          kb_id: 'kb-run-poll',
-          title: '长文档扫描件.pdf',
-          mime_type: 'application/pdf',
-          std_series_key: 'DOC-v1',
-          active_version: 0,
-          latest_version: 1,
-          lifecycle_status: 'DRAFT',
-          ingest_status: 'FAILED',
-          run_uid: 'run-async-001',
-          run_status: 'FAILED',
-          current_stage: 'executing_pipeline',
-          ingest_progress: 0,
-          error_code: 'ERR_NO_VISION_PROVIDER',
-          error_detail: '未配置视觉模型，无法解析纯扫描页',
-          retryable: true,
-          chunk_count: 0,
-          table_count: 0,
-          page_count: 1,
-          total_tokens: 0,
-          tags: [],
-          directory_id: '',
-          updated_at: '2026-12-25T10:06:00Z',
-        });
-        return jsonResp({
-          run_uid: 'run-async-001',
-          tenant_id: 'default-tenant',
-          kb_id: 'kb-run-poll',
-          doc_uid: 'doc-async-001',
-          doc_version: 1,
-          generation: 1,
-          release_code: 'default@1',
-          build_uid: 'build-async-001',
-          run_epoch: 1,
-          run_status: 'FAILED',
-          current_stage: 'executing_pipeline',
-          checkpoint: null,
-          error_code: 'ERR_NO_VISION_PROVIDER',
-          error_detail: '未配置视觉模型，无法解析纯扫描页',
-          progress_pct: 0,
-          warnings: [],
-          retryable: true,
-          ingest_status: 'FAILED',
-        });
-      }
-      if (url.includes('/v1/documents')) {
-        return jsonResp({ records: liveRecords, now_page: 1, total: liveRecords.length });
-      }
-      if (url.includes('/v1/admin/monitor/overview')) {
-        return jsonResp({ engines: [], online_engine_count: 2, total_engine_count: 4, qos: {}, activity: [], abnormal_documents: [] });
-      }
-      return jsonResp({});
-    });
+            retryable: true,
+            ingest_status: 'FAILED',
+          });
+        }
+        if (url.includes('/v1/documents')) {
+          return jsonResp({ records: liveRecords, now_page: 1, total: liveRecords.length });
+        }
+        if (url.includes('/v1/admin/monitor/overview')) {
+          return jsonResp({
+            engines: [],
+            online_engine_count: 2,
+            total_engine_count: 4,
+            qos: {},
+            activity: [],
+            abnormal_documents: [],
+          });
+        }
+        return jsonResp({});
+      },
+    );
 
     const user = userEvent.setup();
     renderConsole();
@@ -625,12 +676,16 @@ describe('企业知识库服务控制台', () => {
     const dialog = await screen.findByRole('dialog');
     const fileInput = dialog.querySelector('input[type="file"]') as HTMLInputElement;
 
-    const samplePdf = new File([new Uint8Array([37, 80, 68, 70])], '长文档扫描件.pdf', { type: 'application/pdf' });
+    const samplePdf = new File([new Uint8Array([37, 80, 68, 70])], '长文档扫描件.pdf', {
+      type: 'application/pdf',
+    });
     await user.upload(fileInput, samplePdf);
     await user.click(within(dialog).getByRole('button', { name: '开始上传与预检' }));
 
     // 轮询 GET /v1/runs/run-async-001 后自动更新出真实失败原因与“重试解析”操作按钮
-    expect(await screen.findByText('未配置视觉模型，无法解析纯扫描页', {}, { timeout: 6000 })).toBeInTheDocument();
+    expect(
+      await screen.findByText(/未配置视觉模型，无法解析纯扫描页/, {}, { timeout: 6000 }),
+    ).toBeInTheDocument();
     expect(runPollCount).toBeGreaterThanOrEqual(1);
     expect(screen.getByRole('button', { name: '重试解析' })).toBeInTheDocument();
   }, 15000);

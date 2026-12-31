@@ -1,23 +1,15 @@
-import { StrictMode } from 'react';
-import { afterEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { Tooltip } from '@base-ui/react/tooltip';
-import { AppToastProvider } from '@/components/ui/toast';
-import { App } from '@/App';
+import { StrictMode } from 'react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { App } from '@/app/App';
+import { queryClient } from '@/app/queryClient';
 
 function renderConsole() {
-  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  queryClient.clear();
   return render(
     <StrictMode>
-      <QueryClientProvider client={qc}>
-        <Tooltip.Provider>
-          <AppToastProvider>
-            <App />
-          </AppToastProvider>
-        </Tooltip.Provider>
-      </QueryClientProvider>
+      <App />
     </StrictMode>,
   );
 }
@@ -41,9 +33,15 @@ describe('PR05 控制台流式上传、动态能力、幂等重连与刷新恢�
     let uploadAttempt = 0;
 
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const url =
+        typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
       if (url.includes('/v1/health')) {
-        return jsonResponse({ status: 'ok', app_name: 'loom-rag', env: 'dev', components: { database: { enabled: true, status: 'ok' } } });
+        return jsonResponse({
+          status: 'ok',
+          app_name: 'loom-rag',
+          env: 'dev',
+          components: { database: { enabled: true, status: 'ok' } },
+        });
       }
       if (url.includes('/v1/documents/upload-capabilities')) {
         return jsonResponse({
@@ -85,7 +83,10 @@ describe('PR05 控制台流式上传、动态能力、幂等重连与刷新恢�
             idempotent_hit: true,
           },
           202,
-          { 'Idempotency-Key': headers.get('Idempotency-Key') || '', Location: '/v1/runs/run-pr05-001' },
+          {
+            'Idempotency-Key': headers.get('Idempotency-Key') || '',
+            Location: '/v1/runs/run-pr05-001',
+          },
         );
       }
       if (url.includes('/v1/runs/run-pr05-001/cancel')) {
@@ -237,6 +238,8 @@ describe('PR05 控制台流式上传、动态能力、幂等重连与刷新恢�
 
     const cancelBtn = await screen.findByRole('button', { name: /取消解析|中止/ });
     await user.click(cancelBtn);
+    const confirmModal = await screen.findByRole('alertdialog');
+    await user.click(within(confirmModal).getByRole('button', { name: '取消解析' }));
     await waitFor(() => {
       expect(cancelCalls).toHaveLength(1);
     });
@@ -260,7 +263,11 @@ describe('PR05 控制台流式上传、动态能力、幂等重连与刷新恢�
       if (url.includes('/documents/upload?')) {
         const form = init?.body as FormData;
         const name = String(form.get('title'));
-        calls.push({ name, batch: form.get('batch_uid'), key: new Headers(init?.headers).get('Idempotency-Key') });
+        calls.push({
+          name,
+          batch: form.get('batch_uid'),
+          key: new Headers(init?.headers).get('Idempotency-Key'),
+        });
         active += 1;
         peak = Math.max(peak, active);
         await new Promise((resolve) => setTimeout(resolve, 15));
@@ -269,16 +276,24 @@ describe('PR05 控制台流式上传、动态能力、幂等重连与刷新恢�
           overloaded = false;
           return jsonResponse({}, 429);
         }
-        return jsonResponse({ doc_uid: name, run_uid: 'run-' + name, ingest_status: 'QUEUED', doc_version: 1 }, 202);
+        return jsonResponse(
+          { doc_uid: name, run_uid: 'run-' + name, ingest_status: 'QUEUED', doc_version: 1 },
+          202,
+        );
       }
       if (url.includes('/directories')) return jsonResponse([]);
       if (url.includes('/releases')) return jsonResponse({ items: [] });
-      if (url.includes('/admin/kbs')) return jsonResponse([{ kb_id: 'kb-pr18', name: '批量库', doc_count: 0 }]);
+      if (url.includes('/admin/kbs'))
+        return jsonResponse([{ kb_id: 'kb-pr18', name: '批量库', doc_count: 0 }]);
       return jsonResponse({ records: [], total: 0 });
     });
     const user = userEvent.setup();
     renderConsole();
-    await user.click(within(screen.getByRole('navigation', { name: '一级菜单' })).getByRole('button', { name: '知识库' }));
+    await user.click(
+      within(screen.getByRole('navigation', { name: '一级菜单' })).getByRole('button', {
+        name: '知识库',
+      }),
+    );
     await user.click(await screen.findByRole('button', { name: '上传文档' }));
     const dialog = within(await screen.findByRole('dialog'));
     await dialog.findByText(/单文件上限 2.0 MB/);
@@ -294,7 +309,9 @@ describe('PR05 控制台流式上传、动态能力、幂等重连与刷新恢�
     await user.click(dialog.getByRole('button', { name: '开始上传与预检' }));
     await waitFor(() => expect(calls).toHaveLength(4));
     expect(calls[3]).toEqual(calls[1]);
-    await waitFor(() => expect(window.localStorage.getItem('loom_rag_active_runs_v1')).toContain('run-b.md'));
+    await waitFor(() =>
+      expect(window.localStorage.getItem('loom_rag_active_runs_v1')).toContain('run-b.md'),
+    );
   });
 
   it('页面刷新后从 localStorage 恢复活跃 run_uid 并立即查询服务端真实进度', async () => {
@@ -313,9 +330,15 @@ describe('PR05 控制台流式上传、动态能力、幂等重连与刷新恢�
 
     const polledRuns: string[] = [];
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const url =
+        typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
       if (url.includes('/v1/health')) {
-        return jsonResponse({ status: 'ok', app_name: 'loom-rag', env: 'dev', components: { database: { enabled: true, status: 'ok' } } });
+        return jsonResponse({
+          status: 'ok',
+          app_name: 'loom-rag',
+          env: 'dev',
+          components: { database: { enabled: true, status: 'ok' } },
+        });
       }
       if (url.includes('/v1/runs/run-refresh-001')) {
         polledRuns.push(url);
@@ -342,7 +365,15 @@ describe('PR05 控制台流式上传、动态能力、幂等重连与刷新恢�
       }
       if (url.includes('/v1/admin/kbs/') && url.includes('/directories')) return jsonResponse([]);
       if (url.includes('/v1/admin/kbs/') && url.includes('/releases')) {
-        return jsonResponse({ tenant_id: 'default-tenant', kb_id: 'kb-refresh', active_release_code: 'default@1', active_generation: 1, revision: 1, previous_release_code: null, items: [] });
+        return jsonResponse({
+          tenant_id: 'default-tenant',
+          kb_id: 'kb-refresh',
+          active_release_code: 'default@1',
+          active_generation: 1,
+          revision: 1,
+          previous_release_code: null,
+          items: [],
+        });
       }
       if (url.includes('/v1/admin/kbs')) {
         return jsonResponse([

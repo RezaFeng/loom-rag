@@ -1,12 +1,12 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
 import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { AppShell } from '@/components/layout/AppShell';
-import { AppToastProvider } from '@/components/ui/toast';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { TooltipProvider } from '@/components/ui/tooltip';
+import { INITIAL_DIRECTORIES, INITIAL_DOCUMENTS, INITIAL_KBS } from '@/data/demo-data';
 import { IntegrationsPage } from '@/features/integrations/IntegrationsPage';
 import { DocumentCompareView } from '@/features/knowledge/DocumentCompareView';
 import { KnowledgeBasePage } from '@/features/knowledge/KnowledgeBasePage';
-import { INITIAL_DIRECTORIES, INITIAL_DOCUMENTS, INITIAL_KBS } from '@/data/demo-data';
+import { ConsoleLayout } from '@/layouts/ConsoleLayout';
 
 function mockViewportWidth(width: number) {
   Object.defineProperty(window, 'innerWidth', {
@@ -18,10 +18,18 @@ function mockViewportWidth(width: number) {
     writable: true,
     configurable: true,
     value: vi.fn((query: string) => {
-      const m = query.match(/min-width:\s*(\d+)px/);
-      const minPx = m ? Number(m[1]) : 0;
+      const minMatch = query.match(/min-width:\s*(\d+)px/);
+      const maxMatch = query.match(/max-width:\s*(\d+)px/);
+      let matches = false;
+      if (minMatch && maxMatch) {
+        matches = width >= Number(minMatch[1]) && width <= Number(maxMatch[1]);
+      } else if (minMatch) {
+        matches = width >= Number(minMatch[1]);
+      } else if (maxMatch) {
+        matches = width <= Number(maxMatch[1]);
+      }
       return {
-        matches: width >= minPx,
+        matches,
         media: query,
         onchange: null,
         addListener: vi.fn(),
@@ -40,22 +48,28 @@ describe('移动端与平板自适应布局行为', () => {
     vi.restoreAllMocks();
   });
 
-  it('AppShell 在移动端提供汉堡菜单抽屉并支持点击切换一级导航', async () => {
+  it('ConsoleLayout 在移动端提供汉堡菜单抽屉并支持点击切换一级导航', async () => {
     mockViewportWidth(375);
     const user = userEvent.setup();
     const onSelectNav = vi.fn();
 
     render(
-      <AppShell
-        activeNav="home"
-        onSelectNav={onSelectNav}
-        sidebarExpanded={true}
-        onToggleSidebar={() => {}}
-        breadcrumbs={[{ label: '首页' }]}
-        runtimeStatus={{ mode: 'offline-demo', backendHealthy: false, lastCheckedAt: new Date().toISOString() }}
-      >
-        <div>内容区</div>
-      </AppShell>,
+      <TooltipProvider>
+        <ConsoleLayout
+          activeNav="home"
+          onSelectNav={onSelectNav}
+          sidebarExpanded={true}
+          onToggleSidebar={() => {}}
+          breadcrumbs={[{ label: '首页' }]}
+          runtimeStatus={{
+            mode: 'offline-demo',
+            backendHealthy: false,
+            lastCheckedAt: new Date().toISOString(),
+          }}
+        >
+          <div>内容区</div>
+        </ConsoleLayout>
+      </TooltipProvider>,
     );
 
     const menuBtn = screen.getByRole('button', { name: '打开主导航菜单' });
@@ -73,7 +87,7 @@ describe('移动端与平板自适应布局行为', () => {
     const user = userEvent.setup();
 
     render(
-      <AppToastProvider>
+      <TooltipProvider>
         <IntegrationsPage
           kbId={INITIAL_KBS[0].kbId}
           kbs={INITIAL_KBS}
@@ -84,11 +98,11 @@ describe('移动端与平板自适应布局行为', () => {
           keysOpen={false}
           onKeysOpenChange={() => {}}
         />
-      </AppToastProvider>,
+      </TooltipProvider>,
     );
 
-    expect(screen.getByText('Loom MCP 接入与目标知识库绑定')).toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: '授权全部知识库（Loom 自动选库）' }));
+    expect(screen.getByText('MCP 服务接入与目标知识库绑定')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '授权全部知识库（自动选库）' }));
     expect(screen.getByText(/\/mcp\?kb_id=\*$/)).toBeInTheDocument();
   });
 
@@ -97,7 +111,7 @@ describe('移动端与平板自适应布局行为', () => {
     const user = userEvent.setup();
 
     render(
-      <AppToastProvider>
+      <TooltipProvider>
         <KnowledgeBasePage
           kb={INITIAL_KBS[0]}
           isLiveMode={false}
@@ -117,7 +131,7 @@ describe('移动端与平板自适应布局行为', () => {
           onPublishRelease={() => {}}
           onRollbackRelease={() => {}}
         />
-      </AppToastProvider>,
+      </TooltipProvider>,
     );
 
     const dirTrigger = screen.getByRole('button', { name: '打开知识库目录筛选' });
@@ -130,12 +144,16 @@ describe('移动端与平板自适应布局行为', () => {
     const user = userEvent.setup();
 
     render(
-      <AppToastProvider>
-        <DocumentCompareView doc={INITIAL_DOCUMENTS[0]} kbId={INITIAL_KBS[0].kbId} isLiveMode={false} />
-      </AppToastProvider>,
+      <TooltipProvider>
+        <DocumentCompareView
+          doc={INITIAL_DOCUMENTS[0]}
+          kbId={INITIAL_KBS[0].kbId}
+          isLiveMode={false}
+        />
+      </TooltipProvider>,
     );
 
-    const analysisSwitchBtn = screen.getByRole('tab', { name: /解析结果/ });
+    const analysisSwitchBtn = screen.getByRole('button', { name: /解析结果/ });
     await user.click(analysisSwitchBtn);
     expect(screen.getByRole('tab', { name: /解析切片/ })).toBeInTheDocument();
   });

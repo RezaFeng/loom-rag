@@ -1,6 +1,14 @@
 import { describe, expect, it, vi } from 'vitest';
-import { mapDomOutlineNodes, formatTraceDetail, translateOpName, formatEventTypeLabel, formatFacetLabel } from '@/lib/api-client';
-import { callMcpTool } from '@/lib/mcp-client';
+import {
+  formatEventTypeLabel,
+  formatFacetLabel,
+  formatTraceDetail,
+  mapChunkRecords,
+  mapDomOutlineNodes,
+  parseMarkdownTableChunk,
+  translateOpName,
+} from '@/api/client';
+import { callMcpTool } from '@/api/mcp-client';
 
 describe('前后端契约映射与 MCP 协议回归测试', () => {
   it('mapDomOutlineNodes 正确映射后端 DOMNode.to_tree_dict 字段', () => {
@@ -98,5 +106,82 @@ describe('前后端契约映射与 MCP 协议回归测试', () => {
     expect(okRes.error).toBeUndefined();
     expect(okRes.metaCitations).toEqual({ citations: [{ ref_id: 'c1', page_start: 2 }] });
     expect(okRes.columnCorrections).toEqual({ 旧列: '新列' });
+  });
+
+  it('mapChunkRecords 自动识别 Markdown 表格切片并产出 tableSummary（含重复表头与表格标题前缀）', () => {
+    const chunkText = [
+      '方案模板.docx > 4.1.3.5 参数',
+      '表格标题: 一、面板参数',
+      '| 参数项 | 参数值 | 参数项 | 参数值 |',
+      '| --- | --- | --- | --- |',
+      '| 面板类型 | 覆面木胶合板 | 面板厚度(mm) | 15 |',
+    ].join('\n');
+
+    const parsed = parseMarkdownTableChunk(chunkText.split('\n').slice(1).join('\n'));
+    expect(parsed).not.toBeNull();
+    expect(parsed?.prefixText).toBe('表格标题: 一、面板参数');
+    expect(parsed?.headers).toEqual(['参数项', '参数值', '参数项', '参数值']);
+    expect(parsed?.rows).toEqual([['面板类型', '覆面木胶合板', '面板厚度(mm)', '15']]);
+
+    const mapped = mapChunkRecords([
+      {
+        chunk_uid: 'chk-table-1',
+        chunk_index: 0,
+        node_id: 'n1',
+        heading_path: '方案模板.docx > 4.1.3.5 参数',
+        doc_title: '方案模板.docx',
+        chunk_text: chunkText,
+        page_start: 7,
+        token_count: 64,
+        tag_facets: [],
+        prov_boxes: [],
+      },
+    ]);
+    expect(mapped[0].kind).toBe('table');
+    expect(mapped[0].tableSummary?.headers).toEqual(['参数项', '参数值', '参数项', '参数值']);
+    expect(mapped[0].tableSummary?.rows).toHaveLength(1);
+  });
+
+  it('mapChunkRecords 正确映射 prov_boxes 的原生 targets、sheet_range 与 hasRealBbox', () => {
+    const mapped = mapChunkRecords([
+      {
+        chunk_uid: 'chk-anchor-1',
+        chunk_index: 0,
+        node_id: 'n1',
+        heading_path: '规范.docx',
+        chunk_text: '正文',
+        page_start: 2,
+        token_count: 10,
+        tag_facets: [],
+        prov_boxes: [
+          {
+            page_no: 2,
+            bbox: [0, 0, 1000, 1000],
+            precision: 'PrecPageAnchor',
+            targets: ['word/document.xml#/w:document/w:body/w:p[12]'],
+            sheet_range: { sheet_id: 1, start_row: 0, start_col: 0, end_row: 5, end_col: 3 },
+          },
+          {
+            page_no: 3,
+            bbox: [100, 200, 900, 500],
+            precision: 'PrecExactElement',
+          },
+        ],
+      },
+    ]);
+
+    expect(mapped[0].provBoxes[0].hasRealBbox).toBe(false);
+    expect(mapped[0].provBoxes[0].targets).toEqual([
+      'word/document.xml#/w:document/w:body/w:p[12]',
+    ]);
+    expect(mapped[0].provBoxes[0].sheetRange).toEqual({
+      sheetId: 1,
+      startRow: 0,
+      startCol: 0,
+      endRow: 5,
+      endCol: 3,
+    });
+    expect(mapped[0].provBoxes[1].hasRealBbox).toBe(true);
+    expect(mapped[0].provBoxes[1].targets).toBeUndefined();
   });
 });

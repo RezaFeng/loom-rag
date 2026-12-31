@@ -18,9 +18,13 @@ async function flushMicrotasks(ticks: number) {
 describe('自托管公文字体映射与按需注入', () => {
   afterEach(() => {
     vi.restoreAllMocks();
-    document.head.querySelectorAll('link[data-nw-office-font], style[data-file-viewer-pdf-cjk-fallback-family]').forEach((el) => {
-      el.remove();
-    });
+    document.head
+      .querySelectorAll(
+        'link[data-nw-office-font], style[data-file-viewer-pdf-cjk-fallback-family]',
+      )
+      .forEach((el) => {
+        el.remove();
+      });
   });
 
   it('正确识别常见中文公文字体、方正族与 Times New Roman', () => {
@@ -48,7 +52,9 @@ describe('自托管公文字体映射与按需注入', () => {
     ensureOfficeFontsForDocxNames(['仿宋_GB2312', '宋体']);
     ensureOfficeFontsForDocxNames(['仿宋_GB2312', '宋体']);
 
-    const links = Array.from(document.head.querySelectorAll<HTMLLinkElement>('link[data-nw-office-font]'));
+    const links = Array.from(
+      document.head.querySelectorAll<HTMLLinkElement>('link[data-nw-office-font]'),
+    );
     const injectedSlugs = links.map((l) => l.getAttribute('data-nw-office-font'));
     expect(injectedSlugs).toEqual(['fangsong-gb2312', 'simsun', 'times-new-roman']);
     expect(links[0].getAttribute('href')).toMatch(/office-fonts\/fangsong-gb2312\.css$/);
@@ -65,9 +71,13 @@ describe('自托管公文字体映射与按需注入', () => {
 
     await flushMicrotasks(5);
 
-    const links = Array.from(document.head.querySelectorAll<HTMLLinkElement>('link[data-nw-office-font]'));
+    const links = Array.from(
+      document.head.querySelectorAll<HTMLLinkElement>('link[data-nw-office-font]'),
+    );
     expect(links.map((l) => l.getAttribute('data-nw-office-font'))).toEqual(['simsun']);
-    expect(fallbackStyle.compareDocumentPosition(links[0]) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(
+      fallbackStyle.compareDocumentPosition(links[0]) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
 
     ensureOfficeFontsForNames(['UnknownCustomFont']);
     expect(document.head.querySelectorAll('link[data-nw-office-font]').length).toBe(1);
@@ -93,7 +103,9 @@ describe('自托管公文字体映射与按需注入', () => {
       // 初始 2 个微任务完成一次前移与自检
       await flushMicrotasks(3);
       expect(firstFontLink!.isConnected).toBe(true);
-      expect(fallbackStyle.compareDocumentPosition(firstFontLink!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(
+        fallbackStyle.compareDocumentPosition(firstFontLink!) & Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
       expect(insertBeforeSpy).toHaveBeenCalledTimes(1);
 
       // 清零计数器，在 firstFontLink 持续挂载的前提下推进 15 个微任务周期，断言彻底稳定归零

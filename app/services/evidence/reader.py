@@ -34,6 +34,11 @@ from app.core.enums import (
     IngestRunStatus,
 )
 from app.documents.docpack import DocPackRangeReader
+from app.documents.figure_triage import (
+    extract_emf_embedded_png,
+    is_wmf_or_emf_asset,
+    render_metafile_to_png,
+)
 from app.documents.preview import (
     ExternalPngRenderer,
     extract_page_excerpt_from_tree,
@@ -694,6 +699,7 @@ async def read_document_docpack(
     kb_id: str,
     doc_uid: str,
     entry_name: str | None = None,
+    render_preview: bool = False,
     authorized_kb_ids: frozenset[str] | None = None,
     include_abolished: bool = False,
     allow_historical: bool = False,
@@ -789,6 +795,21 @@ async def read_document_docpack(
     default_content_type = "application/json" if entry_name.lower().endswith(".json") else "application/octet-stream"
     resolved_content_type = meta.content_type if meta is not None else default_content_type
     resolved_sha256 = meta.sha256 if meta is not None else hashlib.sha256(entry_bytes).hexdigest()
+
+    if render_preview and is_wmf_or_emf_asset(entry_bytes, resolved_content_type, entry_name):
+        rendered_png = b""
+        try:
+            rendered_png = await asyncio.to_thread(render_metafile_to_png, entry_bytes)
+        except CustomException as exc:
+            if exc.status_code == 413 or exc.custom_code == 41302:
+                raise
+            rendered_png = extract_emf_embedded_png(entry_bytes)
+        except Exception:  # noqa: BLE001
+            rendered_png = extract_emf_embedded_png(entry_bytes)
+        if rendered_png:
+            entry_bytes = rendered_png
+            resolved_content_type = "image/png"
+            resolved_sha256 = hashlib.sha256(rendered_png).hexdigest()
 
     decoded_content: Any
     content_encoding: str

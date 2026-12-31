@@ -2,8 +2,10 @@ export type NavSection = 'home' | 'kb' | 'retrieval' | 'ontology' | 'integration
 
 export type FileExtKind = 'pdf' | 'ofd' | 'xlsx' | 'docx' | 'md' | 'txt';
 
-export type DocLifecycleState = 'DRAFT' | 'ACTIVE' | 'PENDING_EFFECTIVE' | 'ABOLISHED' | 'SUPERSEDED_CASCADE' | 'DELETED';
-export type DocIngestState = 'QUEUED' | 'PROCESSING' | 'COMPLETED' | 'COMPLETED_WITH_DEGRADATION' | 'FAILED' | 'POISONED';
+export type DocLifecycleState =
+  'DRAFT' | 'ACTIVE' | 'PENDING_EFFECTIVE' | 'ABOLISHED' | 'SUPERSEDED_CASCADE' | 'DELETED';
+export type DocIngestState =
+  'QUEUED' | 'PROCESSING' | 'COMPLETED' | 'COMPLETED_WITH_DEGRADATION' | 'FAILED' | 'POISONED';
 
 export interface KnowledgeBaseSummary {
   kbId: string;
@@ -105,7 +107,11 @@ export interface TrackedActiveRun {
 export interface UploadQueueItem {
   id: string;
   batchUid?: string;
-  submission?: { directoryId: string; callerTags: string[]; visionPolicy: 'strict' | 'allow_partial' };
+  submission?: {
+    directoryId: string;
+    callerTags: string[];
+    visionPolicy: 'strict' | 'allow_partial';
+  };
   clientDocId?: string;
   fileName: string;
   sizeBytes: number;
@@ -131,13 +137,24 @@ export interface ContentLayerFlags {
   NOTES: boolean;
 }
 
+export interface SheetCellRange {
+  sheetId: number;
+  startRow: number;
+  startCol: number;
+  endRow: number;
+  endCol: number;
+}
+
 export interface ProvBox {
   bbox: [number, number, number, number];
+  hasRealBbox?: boolean;
   pageNo: number;
   layer: keyof ContentLayerFlags;
   precision: 'PrecExactElement' | 'PrecRegionBand' | 'PrecPageAnchor';
   label: string;
   chunkUid?: string;
+  targets?: string[];
+  sheetRange?: SheetCellRange;
 }
 
 export interface DomOutlineNode {
@@ -223,7 +240,17 @@ export interface StructuredTableQueryResult {
   columnCorrections: Record<string, string>;
   summaryStats: {
     totalMatchedRows: number;
-    columns: Record<string, { count: number; min: number | null; max: number | null; sum: number | null; avg: number | null; unit: string | null }>;
+    columns: Record<
+      string,
+      {
+        count: number;
+        min: number | null;
+        max: number | null;
+        sum: number | null;
+        avg: number | null;
+        unit: string | null;
+      }
+    >;
   };
 }
 

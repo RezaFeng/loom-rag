@@ -1,16 +1,17 @@
-import { createRef, useEffect } from 'react';
-import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { Tooltip } from '@base-ui/react/tooltip';
-import { AppToastProvider } from '@/components/ui/toast';
-import { AppDialog, AppSheet } from '@/components/ui/overlays';
+import { createRef, useEffect } from 'react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { App } from '@/app/App';
+import { queryClient } from '@/app/queryClient';
+import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog';
+import { Sheet, SheetContent, SheetHeader, SheetTitle } from '@/components/ui/sheet';
+import { TooltipProvider } from '@/components/ui/tooltip';
 import { DocumentCompareView } from '@/features/knowledge/DocumentCompareView';
 import FileViewerPane, { type FileViewerPaneControls } from '@/features/knowledge/FileViewerPane';
 import { KnowledgeBasePage } from '@/features/knowledge/KnowledgeBasePage';
 import { OntologyPage } from '@/features/ontology/OntologyPage';
 import { RetrievalPage } from '@/features/retrieval/RetrievalPage';
-import { App } from '@/App';
 import type { DirectoryNode, DocumentRecord, KnowledgeBaseSummary } from '@/types/console';
 
 function jsonResp(data: unknown, status = 200): Response {
@@ -61,7 +62,7 @@ afterEach(() => {
 });
 
 describe('PR25 控制台性能优化与回归验证', () => {
-  it('AppDialog 与 AppSheet 在 open=false 时惰性不挂载子内容，打开后立即挂载', () => {
+  it('Dialog 与 Sheet 在 open=false 时惰性不挂载子内容，打开后立即挂载', () => {
     let dialogChildMounts = 0;
     let sheetChildMounts = 0;
 
@@ -81,12 +82,22 @@ describe('PR25 控制台性能优化与回归验证', () => {
 
     const { rerender } = render(
       <>
-        <AppDialog open={false} onOpenChange={() => {}} title="测试弹窗">
-          <DialogChild />
-        </AppDialog>
-        <AppSheet open={false} onOpenChange={() => {}} title="测试抽屉">
-          <SheetChild />
-        </AppSheet>
+        <Dialog open={false} onOpenChange={() => {}}>
+          <DialogContent>
+            <DialogHeader>
+              <DialogTitle>测试弹窗</DialogTitle>
+            </DialogHeader>
+            <DialogChild />
+          </DialogContent>
+        </Dialog>
+        <Sheet open={false} onOpenChange={() => {}}>
+          <SheetContent>
+            <SheetHeader>
+              <SheetTitle>测试抽屉</SheetTitle>
+            </SheetHeader>
+            <SheetChild />
+          </SheetContent>
+        </Sheet>
       </>,
     );
 
@@ -97,12 +108,22 @@ describe('PR25 控制台性能优化与回归验证', () => {
 
     rerender(
       <>
-        <AppDialog open={true} onOpenChange={() => {}} title="测试弹窗">
-          <DialogChild />
-        </AppDialog>
-        <AppSheet open={true} onOpenChange={() => {}} title="测试抽屉">
-          <SheetChild />
-        </AppSheet>
+        <Dialog open={true} onOpenChange={() => {}}>
+          <DialogContent>
+            <DialogHeader>
+              <DialogTitle>测试弹窗</DialogTitle>
+            </DialogHeader>
+            <DialogChild />
+          </DialogContent>
+        </Dialog>
+        <Sheet open={true} onOpenChange={() => {}}>
+          <SheetContent>
+            <SheetHeader>
+              <SheetTitle>测试抽屉</SheetTitle>
+            </SheetHeader>
+            <SheetChild />
+          </SheetContent>
+        </Sheet>
       </>,
     );
 
@@ -168,7 +189,8 @@ describe('PR25 控制台性能优化与回归验证', () => {
     }));
 
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const url =
+        typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
       fetchedUrls.push(url);
       if (url.includes('/chunks')) {
         return jsonResp({ records: manyChunks, now_page: 1, total: manyChunks.length });
@@ -182,7 +204,18 @@ describe('PR25 控制台性能优化与回归验证', () => {
       if (url.includes('/dom')) {
         return jsonResp({
           doc_uid: SAMPLE_DOC.docUid,
-          tree: { root_nodes: [{ node_id: 'n-0', kind: 'heading', title: '第一章 总则', level: 1, page_no: 1, children: [] }] },
+          tree: {
+            root_nodes: [
+              {
+                node_id: 'n-0',
+                kind: 'heading',
+                title: '第一章 总则',
+                level: 1,
+                page_no: 1,
+                children: [],
+              },
+            ],
+          },
           warnings: [],
         });
       }
@@ -199,20 +232,32 @@ describe('PR25 控制台性能优化与回归验证', () => {
 
     const origCreateObjectURL = URL.createObjectURL;
     const origRevokeObjectURL = URL.revokeObjectURL;
-    Object.defineProperty(URL, 'createObjectURL', { configurable: true, writable: true, value: vi.fn(() => 'blob:reused-raw') });
-    Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, writable: true, value: vi.fn() });
-    const anchorClickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    Object.defineProperty(URL, 'createObjectURL', {
+      configurable: true,
+      writable: true,
+      value: vi.fn(() => 'blob:reused-raw'),
+    });
+    Object.defineProperty(URL, 'revokeObjectURL', {
+      configurable: true,
+      writable: true,
+      value: vi.fn(),
+    });
+    const anchorClickSpy = vi
+      .spyOn(HTMLAnchorElement.prototype, 'click')
+      .mockImplementation(() => {});
 
     try {
       render(
-        <AppToastProvider>
+        <TooltipProvider>
           <DocumentCompareView doc={SAMPLE_DOC} kbId="kb-pr25" isLiveMode={true} />
-        </AppToastProvider>,
+        </TooltipProvider>,
       );
 
       expect(await screen.findByText('切片内容正文编号 1')).toBeInTheDocument();
       // 1. 虚拟化：300 条切片只渲染视口及 overscan 窗口，不一次性挂载全部 300 个 DOM 节点
-      const renderedArticles = screen.getAllByRole('button').filter((el) => el.tagName === 'ARTICLE');
+      const renderedArticles = screen
+        .getAllByRole('button')
+        .filter((el) => el.tagName === 'ARTICLE');
       expect(renderedArticles.length).toBeGreaterThan(0);
       expect(renderedArticles.length).toBeLessThan(40);
 
@@ -234,11 +279,20 @@ describe('PR25 控制台性能优化与回归验证', () => {
       expect(fetchedUrls.some((u) => u.includes('/docpack'))).toBe(false);
 
       await user.click(screen.getByRole('tab', { name: '解析诊断' }));
+      await user.click(await screen.findByRole('button', { name: /归档产物/ }));
       expect(await screen.findByText('dom.json')).toBeInTheDocument();
       expect(fetchedUrls.filter((u) => u.includes('/docpack')).length).toBe(1);
     } finally {
-      Object.defineProperty(URL, 'createObjectURL', { configurable: true, writable: true, value: origCreateObjectURL });
-      Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, writable: true, value: origRevokeObjectURL });
+      Object.defineProperty(URL, 'createObjectURL', {
+        configurable: true,
+        writable: true,
+        value: origCreateObjectURL,
+      });
+      Object.defineProperty(URL, 'revokeObjectURL', {
+        configurable: true,
+        writable: true,
+        value: origRevokeObjectURL,
+      });
     }
   });
 
@@ -252,8 +306,20 @@ describe('PR25 控制台性能优化与回归验证', () => {
         name: '总制度',
         defaultTags: [],
         children: [
-          { id: 'd-child-a', kbId: 'kb-pr25', parentId: 'd-parent', name: '子目录A', defaultTags: [] },
-          { id: 'd-child-b', kbId: 'kb-pr25', parentId: 'd-parent', name: '子目录B', defaultTags: [] },
+          {
+            id: 'd-child-a',
+            kbId: 'kb-pr25',
+            parentId: 'd-parent',
+            name: '子目录A',
+            defaultTags: [],
+          },
+          {
+            id: 'd-child-b',
+            kbId: 'kb-pr25',
+            parentId: 'd-parent',
+            name: '子目录B',
+            defaultTags: [],
+          },
         ],
       },
     ];
@@ -265,7 +331,7 @@ describe('PR25 控制台性能优化与回归验证', () => {
     ];
 
     render(
-      <AppToastProvider>
+      <TooltipProvider>
         <KnowledgeBasePage
           kb={SAMPLE_KB}
           isLiveMode={false}
@@ -285,7 +351,7 @@ describe('PR25 控制台性能优化与回归验证', () => {
           onPublishRelease={() => {}}
           onRollbackRelease={() => {}}
         />
-      </AppToastProvider>,
+      </TooltipProvider>,
     );
 
     await user.click(screen.getByRole('button', { name: '子目录A' }));
@@ -307,7 +373,8 @@ describe('PR25 控制台性能优化与回归验证', () => {
     }));
 
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const url =
+        typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
       fetchedUrls.push(url);
       if (url.includes('/v1/admin/tags/pool')) {
         return jsonResp({ tenant_id: 't1', kb_id: 'kb-pr25', tags: manyTags, tombstones: [] });
@@ -319,7 +386,7 @@ describe('PR25 控制台性能优化与回归验证', () => {
     });
 
     const { rerender } = render(
-      <AppToastProvider>
+      <TooltipProvider>
         <OntologyPage
           kbId="kb-pr25"
           isLiveMode={true}
@@ -330,7 +397,7 @@ describe('PR25 控制台性能优化与回归验证', () => {
           registerSupersedeOpen={false}
           onRegisterSupersedeOpenChange={() => {}}
         />
-      </AppToastProvider>,
+      </TooltipProvider>,
     );
 
     await waitFor(() => {
@@ -342,7 +409,7 @@ describe('PR25 控制台性能优化与回归验证', () => {
     expect(fetchedUrls.some((u) => u.includes('/v1/lexicon/candidates'))).toBe(false);
 
     rerender(
-      <AppToastProvider>
+      <TooltipProvider>
         <OntologyPage
           kbId="kb-pr25"
           isLiveMode={true}
@@ -353,7 +420,7 @@ describe('PR25 控制台性能优化与回归验证', () => {
           registerSupersedeOpen={false}
           onRegisterSupersedeOpenChange={() => {}}
         />
-      </AppToastProvider>,
+      </TooltipProvider>,
     );
 
     expect(await screen.findByText('标准术语-1')).toBeInTheDocument();
@@ -366,19 +433,34 @@ describe('PR25 控制台性能优化与回归验证', () => {
   it('RetrievalPage 挂载时不自动发起未请求的 retrieve()，并对相同 planA/planB 对比请求去重', async () => {
     const retrieveCalls: Array<Record<string, unknown>> = [];
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const url =
+        typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
       if (url.includes('/v1/lexicon/taxonomy')) {
-        return jsonResp({ kb_id: 'kb-pr25', active_doc_count: 1, total_dimensions: 0, overflow_dimension_count: 0, dimensions: [] });
+        return jsonResp({
+          kb_id: 'kb-pr25',
+          active_doc_count: 1,
+          total_dimensions: 0,
+          overflow_dimension_count: 0,
+          dimensions: [],
+        });
       }
       if (url.includes('/v1/retrieve')) {
         retrieveCalls.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
-        return jsonResp({ query: '安全规范说明', profile: 'default', release_code: 'r1', intent: 'StandardHybrid', evidences: [], facets: {}, _meta: {} });
+        return jsonResp({
+          query: '安全规范说明',
+          profile: 'default',
+          release_code: 'r1',
+          intent: 'StandardHybrid',
+          evidences: [],
+          facets: {},
+          _meta: {},
+        });
       }
       return jsonResp({});
     });
 
     const { rerender } = render(
-      <AppToastProvider>
+      <TooltipProvider>
         <RetrievalPage
           kbs={[SAMPLE_KB]}
           activeKbId="kb-pr25"
@@ -389,7 +471,7 @@ describe('PR25 控制台性能优化与回归验证', () => {
           onCompareOpenChange={() => {}}
           onOpenDocumentPreview={() => {}}
         />
-      </AppToastProvider>,
+      </TooltipProvider>,
     );
 
     // 即使传入了 documents 种子标题，也不应主动发起 /v1/retrieve
@@ -402,7 +484,7 @@ describe('PR25 控制台性能优化与回归验证', () => {
     // 打开方案对比且将 planB 设为与 planA 相同（default === default）时只发 1 次请求
     const user = userEvent.setup();
     rerender(
-      <AppToastProvider>
+      <TooltipProvider>
         <RetrievalPage
           kbs={[SAMPLE_KB]}
           activeKbId="kb-pr25"
@@ -413,7 +495,7 @@ describe('PR25 控制台性能优化与回归验证', () => {
           onCompareOpenChange={() => {}}
           onOpenDocumentPreview={() => {}}
         />
-      </AppToastProvider>,
+      </TooltipProvider>,
     );
 
     await waitFor(() => {
@@ -440,18 +522,33 @@ describe('PR25 控制台性能优化与回归验证', () => {
     window.localStorage.setItem(
       'loom_rag_active_runs_v1',
       JSON.stringify([
-        { kbId: 'kb-pr25', docUid: 'doc-poll-1', runUid: 'run-poll-1', title: '轮询文档.pdf', updatedAt: '2026-12-30T00:00:00Z' },
+        {
+          kbId: 'kb-pr25',
+          docUid: 'doc-poll-1',
+          runUid: 'run-poll-1',
+          title: '轮询文档.pdf',
+          updatedAt: '2026-12-30T00:00:00Z',
+        },
       ]),
     );
 
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const url =
+        typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
       if (url.includes('/v1/health')) return jsonResp({ status: 'ok', components: {} });
       if (url.includes('/v1/admin/kbs/') && url.includes('/directories')) return jsonResp([]);
-      if (url.includes('/v1/admin/kbs/') && url.includes('/releases')) return jsonResp({ items: [] });
-      if (url.includes('/v1/admin/kbs')) return jsonResp([{ kb_id: 'kb-pr25', name: 'PR25 性能验证库', doc_count: 1 }]);
+      if (url.includes('/v1/admin/kbs/') && url.includes('/releases'))
+        return jsonResp({ items: [] });
+      if (url.includes('/v1/admin/kbs'))
+        return jsonResp([{ kb_id: 'kb-pr25', name: 'PR25 性能验证库', doc_count: 1 }]);
       if (url.includes('/v1/admin/monitor/overview')) {
-        return jsonResp({ online_engine_count: 2, total_engine_count: 2, engines: [], activity: [], abnormal_documents: [] });
+        return jsonResp({
+          online_engine_count: 2,
+          total_engine_count: 2,
+          engines: [],
+          activity: [],
+          abnormal_documents: [],
+        });
       }
       if (url.includes('/v1/runs/run-poll-1')) {
         runPollCount += 1;
@@ -508,13 +605,8 @@ describe('PR25 控制台性能优化与回归验证', () => {
       return jsonResp({});
     });
 
-    render(
-      <Tooltip.Provider>
-        <AppToastProvider>
-          <App />
-        </AppToastProvider>
-      </Tooltip.Provider>,
-    );
+    queryClient.clear();
+    render(<App />);
 
     await waitFor(() => {
       expect(runPollCount).toBeGreaterThanOrEqual(1);
