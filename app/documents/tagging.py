@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from collections import OrderedDict, deque
@@ -14,15 +15,28 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Any, Protocol
 
+import httpx
 import xxhash
 from loguru import logger
 
-from app.core.custom_exception import QoSDeferred, QoSWeightError
+from app.core.custom_exception import CustomException, QoSDeferred, QoSWeightError
 from app.core.enums import ContentLayer, QoSPriority
+from app.documents.window_runner import RunCancelledError
 from app.pipelines.contracts import DOMNode, UnifiedDOM
 
 MAX_SKELETON_PROMPT_TOKENS = 900
 DEFAULT_SKELETON_CACHE_SIZE = 1024
+
+TRANSIENT_TAGGING_QOS_REASONS: frozenset[str] = frozenset(
+    {
+        "pool_capacity",
+        "upstream_throttle",
+        "pool_cooldown",
+        "pool_circuit_open",
+    },
+)
+TRANSIENT_TAGGING_HTTP_STATUSES: frozenset[int] = frozenset({408, 429, 500, 502, 503, 504})
+PERMANENT_TAGGING_HTTP_STATUSES: frozenset[int] = frozenset({400, 401, 403, 404, 422})
 
 _TOKEN_ESTIMATE_PATTERN = re.compile(r"[\u4e00-\u9fff]|[A-Za-z0-9_./-]+|[^\s\w]")
 _HEADING_PREFIX_PATTERN = re.compile(
@@ -142,6 +156,7 @@ class DocumentTaggingResult:
     prompt_tokens: int = 0
     degraded: bool = False
     fallback_reason: str | None = None
+    model_name: str | None = None
 
     @property
     def tag_facets(self) -> list[str]:
@@ -765,6 +780,109 @@ def _propagate_document_tags_to_sections(
     return propagated
 
 
+def _build_skeleton_cache_key(
+    *,
+    tenant_id: str,
+    kb_id: str,
+    gateway_base_url: str,
+    model_name: str,
+    pool_digest: str,
+    template_hash: str,
+) -> str:
+    """构造按租户、知识库、网关地址、模型名、标签池摘要与模板哈希严格隔离的缓存键。"""
+    return json.dumps(
+        [tenant_id, kb_id, gateway_base_url, model_name, pool_digest, template_hash],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+
+
+def _is_tagging_timeout_boundary(exc: BaseException) -> bool:
+    """判断异常是否为超时边界（其 __context__ 中的 asyncio.CancelledError 为 wait_for/timeout 内部产物）。"""
+    if isinstance(exc, (TimeoutError, httpx.TimeoutException)):
+        return True
+    return isinstance(exc, CustomException) and (exc.status_code == 504 or exc.custom_code == 50401)
+
+
+def _iter_tagging_exception_chain_with_context(exc: BaseException) -> list[tuple[BaseException, bool]]:
+    """遍历异常及其 __cause__/__context__ 完整链路（带环路保护与超时上下文标记）。"""
+    chain: list[tuple[BaseException, bool]] = []
+    seen: set[int] = set()
+    stack: list[tuple[BaseException, bool]] = [(exc, _is_tagging_timeout_boundary(exc))]
+    while stack:
+        current, under_timeout = stack.pop()
+        obj_id = id(current)
+        if obj_id in seen:
+            continue
+        seen.add(obj_id)
+        chain.append((current, under_timeout))
+        child_under_timeout = under_timeout or _is_tagging_timeout_boundary(current)
+        ctx = getattr(current, "__context__", None)
+        if isinstance(ctx, BaseException) and id(ctx) not in seen:
+            stack.append((ctx, child_under_timeout))
+        cause = getattr(current, "__cause__", None)
+        if isinstance(cause, BaseException) and id(cause) not in seen:
+            stack.append((cause, child_under_timeout))
+    return chain
+
+
+def _iter_tagging_exception_chain(exc: BaseException) -> list[BaseException]:
+    """遍历异常及其 __cause__/__context__ 完整链路（带环路保护）。"""
+    return [item for item, _ in _iter_tagging_exception_chain_with_context(exc)]
+
+
+def _extract_tagging_http_status(exc: BaseException) -> int | None:
+    """从上游 HTTP 异常中提取状态码（排除内部 CustomException 包装器）。"""
+    if isinstance(exc, CustomException):
+        return None
+    if isinstance(exc, httpx.HTTPStatusError):
+        resp = getattr(exc, "response", None)
+        code = getattr(resp, "status_code", None)
+        return int(code) if isinstance(code, int) else None
+    code = getattr(exc, "status_code", None)
+    if isinstance(code, int) and 100 <= code <= 599:
+        return code
+    return None
+
+
+def _classify_tagging_llm_exception(exc: BaseException) -> str | None:
+    """判定可选 LLM 骨架打标异常是否允许降级至规则匹配；返回降级原因或 None（必须重抛）。"""
+    chain = _iter_tagging_exception_chain_with_context(exc)
+
+    # 1. 严禁吞并的治理/取消/围栏/配额错误/永久配置错误，必须原样重抛
+    for item, under_timeout in chain:
+        if isinstance(item, RunCancelledError):
+            return None
+        if isinstance(item, asyncio.CancelledError) and not under_timeout:
+            return None
+        if any(cls.__name__ == "WorkerFencedError" for cls in type(item).__mro__):
+            return None
+        if isinstance(item, QoSWeightError):
+            return None
+        if isinstance(item, QoSDeferred) and str(item.reason or "").strip() not in TRANSIENT_TAGGING_QOS_REASONS:
+            return None
+        http_status = _extract_tagging_http_status(item)
+        if http_status in PERMANENT_TAGGING_HTTP_STATUSES:
+            return None
+
+    # 2. 仅允许在短暂容量/上游临时故障/LLM 输出解析异常时降级至规则打标
+    for item, _ in chain:
+        if isinstance(item, QoSDeferred) and str(item.reason or "").strip() in TRANSIENT_TAGGING_QOS_REASONS:
+            return f"qos_deferred:{item.reason}"
+    for item, _ in chain:
+        if isinstance(item, (TimeoutError, httpx.TimeoutException, httpx.TransportError, ConnectionError)):
+            return f"llm_error:{type(item).__name__}"
+        if isinstance(item, CustomException) and (item.status_code == 504 or item.custom_code == 50401):
+            return "llm_error:TimeoutError"
+        http_status = _extract_tagging_http_status(item)
+        if http_status in TRANSIENT_TAGGING_HTTP_STATUSES:
+            return f"llm_error:{type(item).__name__}"
+        if isinstance(item, (json.JSONDecodeError, ValueError)):
+            return f"llm_error:{type(item).__name__}"
+
+    return None
+
+
 async def tag_document_with_llm_skeleton(
     title: str,
     headings: Sequence[str],
@@ -785,8 +903,9 @@ async def tag_document_with_llm_skeleton(
     """结合知识库受控标签池确定性基线与可选 <900 Token LLM 骨架打标（P2_BULK + 标签池摘要隔离缓存）。
 
     当 ``taxonomy_pool`` 为空时直接返回空结果，不调用 LLM 且不编造任何硬编码标签；
-    当相同租户/知识库/标签池摘要/H1 骨架命中缓存时直接复用缓存结果；
-    当模型网关未配置或调用失败时，优雅回退至受控标签池确定性匹配结果。
+    当网关或模型未配置时直接返回受控标签池确定性结果且绝不命中历史 LLM 缓存；
+    当相同租户/知识库/网关/模型/标签池摘要/H1 骨架命中缓存时直接复用缓存结果；
+    仅在短暂容量/上游临时故障/LLM 输出解析失败时回退至确定性匹配，治理冻结与永久错误严格重抛。
     """
     effective_sections: Sequence[H1SectionInput | DOMNode | tuple[str, str] | Mapping[str, Any]]
     if sections is not None:
@@ -808,8 +927,44 @@ async def tag_document_with_llm_skeleton(
 
     resolved_headings = list(headings) if headings else [sec.heading for sec in rule_result.sections if sec.heading]
     template_hash = compute_skeleton_template_hash(resolved_headings, fallback_title=title)
+
+    # 先校验网关与模型名配置，禁用或未配置时严禁读取/返回历史 LLM 缓存。
+    gateway_base_url = str(getattr(model_gateway, "base_url", "") or "").strip().rstrip("/") if model_gateway is not None else ""
+    effective_model_name = str(model_name or "").strip()
+    if model_gateway is None or not gateway_base_url:
+        return DocumentTaggingResult(
+            document_tags=rule_result.document_tags,
+            sections=rule_result.sections,
+            template_hash=template_hash,
+            source="rule_fallback",
+            cache_hit=False,
+            prompt_tokens=0,
+            degraded=False,
+            fallback_reason="model_gateway_unconfigured",
+            model_name=None,
+        )
+    if not effective_model_name:
+        return DocumentTaggingResult(
+            document_tags=rule_result.document_tags,
+            sections=rule_result.sections,
+            template_hash=template_hash,
+            source="rule_fallback",
+            cache_hit=False,
+            prompt_tokens=0,
+            degraded=False,
+            fallback_reason="model_name_unconfigured",
+            model_name=None,
+        )
+
     pool_digest = _compute_taxonomy_pool_digest(normalized_pool)
-    cache_key = f"{tenant_id}:{kb_id}:{pool_digest}:{template_hash}"
+    cache_key = _build_skeleton_cache_key(
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        gateway_base_url=gateway_base_url,
+        model_name=effective_model_name,
+        pool_digest=pool_digest,
+        template_hash=template_hash,
+    )
     active_cache = cache if cache is not None else default_skeleton_tag_cache
 
     cached_tags = active_cache.get(cache_key)
@@ -823,19 +978,7 @@ async def tag_document_with_llm_skeleton(
             prompt_tokens=0,
             degraded=False,
             fallback_reason=None,
-        )
-
-    gateway_base_url = str(getattr(model_gateway, "base_url", "") or "").strip() if model_gateway is not None else ""
-    if model_gateway is None or not gateway_base_url:
-        return DocumentTaggingResult(
-            document_tags=rule_result.document_tags,
-            sections=rule_result.sections,
-            template_hash=template_hash,
-            source="rule_fallback",
-            cache_hit=False,
-            prompt_tokens=0,
-            degraded=False,
-            fallback_reason="model_gateway_unconfigured",
+            model_name=effective_model_name,
         )
 
     prompt = build_skeleton_prompt(
@@ -850,7 +993,7 @@ async def tag_document_with_llm_skeleton(
     try:
         response = await model_gateway.chat_completions(
             payload={
-                "model": model_name,
+                "model": effective_model_name,
                 "temperature": 0.0,
                 "chat_template_kwargs": {"enable_thinking": False},
                 "messages": [
@@ -879,11 +1022,13 @@ async def tag_document_with_llm_skeleton(
             prompt_tokens=prompt_tokens,
             degraded=False,
             fallback_reason=None,
+            model_name=effective_model_name,
         )
-    except (QoSDeferred, QoSWeightError):
-        raise
-    except Exception as exc:  # noqa: BLE001
-        logger.warning(f"LLM 骨架打标失败，回退受控标签池确定性匹配: {type(exc).__name__}: {exc}")
+    except Exception as exc:
+        fallback_reason = _classify_tagging_llm_exception(exc)
+        if fallback_reason is None:
+            raise
+        logger.warning(f"LLM 骨架打标临时故障，回退受控标签池确定性匹配: reason={fallback_reason}, err={exc}")
         return DocumentTaggingResult(
             document_tags=rule_result.document_tags,
             sections=rule_result.sections,
@@ -892,13 +1037,17 @@ async def tag_document_with_llm_skeleton(
             cache_hit=False,
             prompt_tokens=prompt_tokens,
             degraded=True,
-            fallback_reason=f"llm_error:{type(exc).__name__}",
+            fallback_reason=fallback_reason,
+            model_name=None,
         )
 
 
 __all__ = [
     "DEFAULT_SKELETON_CACHE_SIZE",
     "MAX_SKELETON_PROMPT_TOKENS",
+    "PERMANENT_TAGGING_HTTP_STATUSES",
+    "TRANSIENT_TAGGING_HTTP_STATUSES",
+    "TRANSIENT_TAGGING_QOS_REASONS",
     "ChatCompletionsGateway",
     "DocumentTaggingResult",
     "H1SectionInput",

@@ -167,6 +167,7 @@ class ModelGatewayClient:
         compartment: CircuitCompartment | str | None = None,
         weight: int = WEIGHT_TEXT_UNIT,
         bypass_qos: bool = False,
+        batch_backpressure: bool = False,
     ) -> dict[str, Any]:
         """向内网模型网关发送 JSON POST 请求并解析 JSON 响应。
 
@@ -179,6 +180,7 @@ class ModelGatewayClient:
             compartment: 可选熔断隔离舱，未指定时按路径自动推断。
             weight: 可选加权租约权重（默认文本权重 1）。
             bypass_qos: 若调用方已在外层持有 QoS 租约则置 True 以避免重复扣减。
+            batch_backpressure: 批处理扇出请求开启平滑容量背压等待（仅对非 P0_ONLINE 生效）。
 
         Returns:
             解析后的 JSON 字典响应。
@@ -190,14 +192,18 @@ class ModelGatewayClient:
         """
         governor = None if bypass_qos else self.qos_governor
         resolved_compartment: CircuitCompartment | str = compartment if compartment is not None else self._infer_compartment(path)
+        tier = priority if isinstance(priority, QoSPriority) else QoSPriority(str(priority).strip().lower())
         lease_token: LeaseToken | None = None
 
         if governor is not None:
             governor = governor.for_compartment(resolved_compartment)
             try:
-                lease_token = await governor.acquire_for_request(resolved_compartment, priority, weight)
+                if batch_backpressure and tier != QoSPriority.P0_ONLINE:
+                    lease_token = await governor.acquire_for_batch_work(resolved_compartment, tier, weight)
+                else:
+                    lease_token = await governor.acquire_for_request(resolved_compartment, tier, weight)
             except QoSDeferred as exc:
-                if priority == QoSPriority.P0_ONLINE:
+                if tier == QoSPriority.P0_ONLINE:
                     raise ModelGatewayQoSRejectedError(str(exc)) from exc
                 raise
 
@@ -362,6 +368,7 @@ class ModelGatewayClient:
         compartment: CircuitCompartment | str = CircuitCompartment.EMBEDDING,
         weight: int = WEIGHT_TEXT_UNIT,
         path: str = "/v1/embeddings",
+        batch_backpressure: bool = False,
     ) -> dict[str, Any]:
         """调用内网向量化接口并按指定优先级接入 QoS 治理。"""
         return await self.post_json(
@@ -372,6 +379,7 @@ class ModelGatewayClient:
             priority=priority,
             compartment=compartment,
             weight=weight,
+            batch_backpressure=batch_backpressure,
         )
 
     async def rerank(

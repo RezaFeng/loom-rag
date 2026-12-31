@@ -4,11 +4,16 @@
 # @File    : text_tokens.py
 """在线 Top-K 多样性重排（Cholesky DPP / MMR）与高 IDF 多跳统计共用的轻量中英双语分词与词频向量工具。"""
 
+import functools
 import math
 import operator
 from collections import Counter
+from collections.abc import Mapping
+from types import MappingProxyType
 
 from app.utils.sparse_encoder import _ASCII_TOKEN_PATTERN, _CJK_RUN_PATTERN, tokenize_bilingual_terms
+
+_EMPTY_LEXICAL_TF: Mapping[str, float] = MappingProxyType({})
 
 
 def tokenize_text(text: str) -> list[str]:
@@ -16,10 +21,11 @@ def tokenize_text(text: str) -> list[str]:
     return tokenize_bilingual_terms(text)
 
 
-def compute_lexical_tf(text: str) -> dict[str, float]:
-    """对在线 Top-K 候选片段现场计算 L2 归一化词频稀疏向量（仅供 DPP/MMR 多样性去重使用）。"""
+@functools.lru_cache(maxsize=4096)
+def compute_lexical_tf_cached(text: str) -> Mapping[str, float]:
+    """按原文 LRU 缓存计算 L2 归一化只读词频稀疏向量（供高频在线 DPP/MMR 多样性去重复用）。"""
     if not text:
-        return {}
+        return _EMPTY_LEXICAL_TF
     counts: Counter[str] = Counter(_ASCII_TOKEN_PATTERN.findall(text.lower()))
     cjk_runs = _CJK_RUN_PATTERN.findall(text)
     if cjk_runs:
@@ -33,15 +39,21 @@ def compute_lexical_tf(text: str) -> dict[str, float]:
                 for bigram in map(operator.add, run, run[1:]):
                     counts[bigram] += rcnt
     if not counts:
-        return {}
+        return _EMPTY_LEXICAL_TF
     norm = math.sqrt(sum(val * val for val in counts.values()))
     if norm <= 0.0:
-        return {}
+        return _EMPTY_LEXICAL_TF
     inv_norm = 1.0 / norm
-    return {token: round(val * inv_norm, 6) for token, val in counts.items()}
+    return MappingProxyType({token: round(val * inv_norm, 6) for token, val in counts.items()})
+
+
+def compute_lexical_tf(text: str) -> dict[str, float]:
+    """对在线 Top-K 候选片段计算 L2 归一化词频稀疏向量并返回独立可变字典副本。"""
+    return dict(compute_lexical_tf_cached(text))
 
 
 __all__ = [
     "compute_lexical_tf",
+    "compute_lexical_tf_cached",
     "tokenize_text",
 ]

@@ -4,9 +4,13 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import io
 import re
 from collections.abc import Callable
 from typing import Any
+
+from PIL import Image
 
 from app.components.parsing.context import IngestRuntimeDeps
 from app.components.parsing.vision_common import table_grid_from_rows
@@ -19,8 +23,10 @@ from app.documents.figure_triage import (
     extract_emf_embedded_png,
     extract_vector_metafile_text,
     is_attachment_filename_text,
+    is_wmf_or_emf_asset,
     plan_document_figure_budget,
     prepare_vlm_image_bytes,
+    render_metafile_to_png,
 )
 from app.documents.window_runner import check_run_cancelled
 from app.integrations.vision_spi import VisionProviderRegistry
@@ -89,6 +95,15 @@ async def run_vision_figure_parse(
     active_heading = deps.doc_title or dom.doc_title
     body_nodes_by_page = _flatten_body_nodes_by_page(dom.root_nodes)
 
+    vector_asset_ids: set[str] = set()
+    wmf_emf_rasterized_ids: set[str] = set()
+    wmf_emf_failed_ids: set[str] = set()
+    processed_vector_assets: set[str] = set()
+    wmf_converted_count = 0
+    wmf_failed_count = 0
+    wmf_vision_resolved_count = 0
+    wmf_vision_unresolved_count = 0
+
     page_nos = [page.page_no for page in dom.pages] if dom.pages else sorted(body_nodes_by_page.keys())
     for page_no in page_nos:
         page_nodes = body_nodes_by_page.get(page_no, [])
@@ -121,13 +136,57 @@ async def run_vision_figure_parse(
                         next_caption = nxt_txt[:160]
             if next_caption:
                 figure_caption_by_node[id(node)] = next_caption
+
+            is_wmf_emf = is_wmf_or_emf_asset(asset.image_bytes, asset.mime_type, asset.filename)
+            if asset.is_vector_metafile or is_wmf_emf:
+                vector_asset_ids.add(asset_id)
+
+            if is_wmf_emf and asset_id not in processed_vector_assets:
+                processed_vector_assets.add(asset_id)
+                vec_text = extract_vector_metafile_text(asset.image_bytes, asset.mime_type)
+                # 保留零成本 OLE 附件图标文件名直提，不对其做光栅化
+                if not is_attachment_filename_text(vec_text):
+                    rendered_png: bytes = b""
+                    try:
+                        rendered_png = await asyncio.to_thread(render_metafile_to_png, asset.image_bytes)
+                    except CustomException as exc:
+                        if exc.status_code == 413 or exc.custom_code == 41302:
+                            raise
+                        rendered_png = extract_emf_embedded_png(asset.image_bytes)
+                    except Exception:  # noqa: BLE001
+                        rendered_png = extract_emf_embedded_png(asset.image_bytes)
+
+                    if rendered_png:
+                        png_w, png_h = 0, 0
+                        with contextlib.suppress(Exception), Image.open(io.BytesIO(rendered_png)) as png_img:
+                            png_w, png_h = png_img.size
+                        asset.image_bytes = rendered_png
+                        asset.mime_type = "image/png"
+                        asset.width = png_w
+                        asset.height = png_h
+                        asset.is_vector_metafile = False
+                        if asset.filename.lower().endswith((".wmf", ".emf")):
+                            asset.filename = f"{asset.filename[:-4]}.png"
+                        elif not asset.filename:
+                            asset.filename = f"{asset.asset_id}.png"
+                        wmf_emf_rasterized_ids.add(asset_id)
+                        wmf_converted_count += 1
+                    else:
+                        wmf_emf_failed_ids.add(asset_id)
+                        wmf_failed_count += 1
+
+            if asset_id in wmf_emf_rasterized_ids:
+                asset_ref = f"assets/{asset.filename}" if asset.filename else node.asset_ref
+                if asset_ref:
+                    node.asset_ref = asset_ref
+                    node.meta["asset_path"] = asset_ref
+                node.meta["is_vector_metafile"] = False
+                node.meta["mime_type"] = "image/png"
+                node.meta["content_type"] = "image/png"
+                node.meta["rasterized_from_metafile"] = True
+
             cand_bytes = asset.image_bytes
             cand_mime = asset.mime_type
-            if (asset.is_vector_metafile or "emf" in cand_mime.lower()) and not extract_vector_metafile_text(cand_bytes, cand_mime):
-                embedded_png = extract_emf_embedded_png(cand_bytes)
-                if embedded_png:
-                    cand_bytes = embedded_png
-                    cand_mime = "image/png"
             element_candidates.append(
                 FigureCandidate(
                     asset_id=asset.asset_id,
@@ -153,6 +212,7 @@ async def run_vision_figure_parse(
     element_zero_cost_xml = 0
     element_degraded_placeholders = 0
     element_tier_breakdown: dict[str, int] = {}
+    truly_resolved_vector_asset_ids: set[str] = set()
 
     if element_candidates:
         max_vis_elems = int(context.get("max_vision_elements", params.get("max_vision_elements", 48)))
@@ -184,15 +244,24 @@ async def run_vision_figure_parse(
             if cand.asset_id in seen_asset_ids:
                 continue
             seen_asset_ids.add(cand.asset_id)
+            if cand.asset_id in wmf_emf_failed_ids:
+                placeholder_label = cand.caption or f"内嵌图示 {cand.asset_id}"
+                resolved_text_by_asset[cand.asset_id] = f"[附图占位: {placeholder_label}（矢量图元光栅化失败）]"
+                element_degraded_placeholders += 1
+                continue
             decision = decisions_by_asset.get(cand.asset_id)
             if decision is None:
                 continue
             if decision.tier == FigureTier.SKIP_DECORATIVE:
                 if skip_decorative:
+                    if cand.asset_id in vector_asset_ids:
+                        truly_resolved_vector_asset_ids.add(cand.asset_id)
                     continue
                 placeholder_label = cand.caption or f"内嵌图示 {cand.asset_id}"
                 resolved_text_by_asset[cand.asset_id] = f"[附图: {placeholder_label}]"
                 element_degraded_placeholders += 1
+                if cand.asset_id in wmf_emf_rasterized_ids:
+                    wmf_vision_unresolved_count += 1
                 continue
             if decision.tier == FigureTier.ZERO_COST_XML:
                 if cand.native_chart_rows:
@@ -211,12 +280,21 @@ async def run_vision_figure_parse(
                             resolved_text_by_asset[cand.asset_id] = f"[矢量图文字]\n{vec_text}"
                         else:
                             resolved_text_by_asset[cand.asset_id] = f"[矢量图文字] {vec_text}"
-                element_resolved_total += 1
+                if resolved_text_by_asset.get(cand.asset_id, "").strip():
+                    element_resolved_total += 1
+                    if cand.asset_id in vector_asset_ids:
+                        truly_resolved_vector_asset_ids.add(cand.asset_id)
+                else:
+                    placeholder_label = cand.caption or f"内嵌图示 {cand.asset_id}"
+                    resolved_text_by_asset[cand.asset_id] = f"[附图: {placeholder_label}]"
+                    element_degraded_placeholders += 1
                 continue
             if decision.preferred_provider in (None, "none"):
                 placeholder_label = cand.caption or f"内嵌图示 {cand.asset_id}"
                 resolved_text_by_asset[cand.asset_id] = f"[附图: {placeholder_label}]"
                 element_degraded_placeholders += 1
+                if cand.asset_id in wmf_emf_rasterized_ids:
+                    wmf_vision_unresolved_count += 1
                 continue
             unique_tasks.append((cand.asset_id, cand, decision))
 
@@ -228,6 +306,7 @@ async def run_vision_figure_parse(
                 decision: Any,
             ) -> None:
                 nonlocal element_resolved_total, element_cache_hits, element_provider_calls, element_degraded_placeholders
+                nonlocal wmf_vision_resolved_count, wmf_vision_unresolved_count
                 await check_run_cancelled(effective_is_cancelled, stage="vision.figure_parse.element")
                 img_bytes = cand.image_bytes
                 img_mime = cand.mime_type
@@ -261,16 +340,23 @@ async def run_vision_figure_parse(
                         cap_prefix = f"【图注】{cand.caption}\n" if cand.caption and cand.caption not in rendered else ""
                         resolved_text_by_asset[asset_id] = f"{cap_prefix}{rendered}"
                         element_resolved_total += 1
+                        if asset_id in wmf_emf_rasterized_ids:
+                            truly_resolved_vector_asset_ids.add(asset_id)
+                            wmf_vision_resolved_count += 1
                     else:
                         placeholder_label = cand.caption or f"内嵌图示 {asset_id}"
                         resolved_text_by_asset[asset_id] = f"[附图占位: {placeholder_label}（视觉返回为空）]"
                         element_degraded_placeholders += 1
+                        if asset_id in wmf_emf_rasterized_ids:
+                            wmf_vision_unresolved_count += 1
                 except (QoSDeferred, QoSWeightError):
                     raise
                 except Exception:  # noqa: BLE001
                     placeholder_label = cand.caption or f"内嵌图示 {asset_id}"
                     resolved_text_by_asset[asset_id] = f"[附图占位: {placeholder_label}（视觉解析降级）]"
                     element_degraded_placeholders += 1
+                    if asset_id in wmf_emf_rasterized_ids:
+                        wmf_vision_unresolved_count += 1
 
             await asyncio.gather(*(_resolve_one_element(aid, c, d) for aid, c, d in unique_tasks))
         elif unique_tasks:
@@ -278,6 +364,8 @@ async def run_vision_figure_parse(
                 placeholder_label = cand.caption or f"内嵌图示 {aid}"
                 resolved_text_by_asset[aid] = f"[附图占位: {placeholder_label}（未配置视觉模型）]"
                 element_degraded_placeholders += 1
+                if aid in wmf_emf_rasterized_ids:
+                    wmf_vision_unresolved_count += 1
 
         removed_figure_ids: set[int] = set()
         for node in _iter_all_nodes(dom.root_nodes):
@@ -287,7 +375,7 @@ async def run_vision_figure_parse(
             if not asset_id or asset_id not in dom.assets:
                 continue
             decision = decisions_by_asset.get(asset_id)
-            if skip_decorative and decision is not None and decision.tier == FigureTier.SKIP_DECORATIVE:
+            if skip_decorative and asset_id not in wmf_emf_failed_ids and decision is not None and decision.tier == FigureTier.SKIP_DECORATIVE:
                 removed_figure_ids.add(id(node))
                 continue
             node.text = resolved_text_by_asset.get(asset_id, node.text)
@@ -304,6 +392,31 @@ async def run_vision_figure_parse(
                     node.meta["caption"] = caption
         if removed_figure_ids:
             dom.root_nodes = _prune_nodes_by_id(dom.root_nodes, removed_figure_ids)
+
+        if dom.warnings:
+            remaining_warnings: list[dict[str, Any]] = []
+            has_unresolved_vector_warning = False
+            for warning in dom.warnings:
+                if warning.get("code") == "OFFICE_VECTOR_METAFILE":
+                    warn_asset_id = str(warning.get("asset_id") or "").strip()
+                    if warn_asset_id:
+                        if warn_asset_id in truly_resolved_vector_asset_ids:
+                            continue
+                        has_unresolved_vector_warning = True
+                        remaining_warnings.append(warning)
+                    else:
+                        remaining_warnings.append(warning)
+                else:
+                    remaining_warnings.append(warning)
+            any_unresolved_vector = has_unresolved_vector_warning or bool(vector_asset_ids - truly_resolved_vector_asset_ids)
+            if not any_unresolved_vector:
+                remaining_warnings = [
+                    w for w in remaining_warnings if not (w.get("code") == "OFFICE_VECTOR_METAFILE" and not str(w.get("asset_id") or "").strip())
+                ]
+                degraded_reasons = getattr(dom, "degraded_reasons", None)
+                if isinstance(degraded_reasons, list):
+                    degraded_reasons[:] = [r for r in degraded_reasons if r != "OFFICE_VECTOR_METAFILE"]
+            dom.warnings = remaining_warnings
 
         if element_degraded_placeholders > 0 and not has_elem_vision:
             dom.warnings.append(
@@ -324,6 +437,10 @@ async def run_vision_figure_parse(
         "element_zero_cost_xml": element_zero_cost_xml,
         "element_degraded_placeholders": element_degraded_placeholders,
         "element_tier_breakdown": element_tier_breakdown,
+        "wmf_converted_count": wmf_converted_count,
+        "wmf_failed_count": wmf_failed_count,
+        "wmf_vision_resolved_count": wmf_vision_resolved_count,
+        "wmf_vision_unresolved_count": wmf_vision_unresolved_count,
     }
     dom.metrics["vision_figure"] = dict(figure_metrics)
     return figure_metrics

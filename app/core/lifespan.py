@@ -404,6 +404,7 @@ async def startup_event(app: FastAPI) -> None:
         # 6. QoS 治理器、共享模型网关与视觉注册中心
         cleanups.append(lambda: _shutdown_model_gateway(app))
         app.state.qos_governor = _init_qos_governor(config, redis_client)
+        await app.state.qos_governor.prime_recovery_windows()
         app.state.model_gateway = _init_model_gateway(config, app.state.qos_governor)
         app.state.vision_registry = _init_vision_registry(
             config,

@@ -5,12 +5,13 @@
 """多路融合（RRF / 自适应 DBSF 3-Sigma + QuDAR）与贪心 Cholesky DPP 多样性重排。"""
 
 import math
+from collections.abc import Mapping
 from typing import Any
 
 import numpy as np
 
 from app.pipelines.contracts import ChunkRecord, RecallHit
-from app.retrieval.text_tokens import compute_lexical_tf
+from app.retrieval.text_tokens import compute_lexical_tf_cached
 
 _SOFT_BOOST_FACTOR = 1.2
 _MIN_MARGIN_FLOOR = 0.05
@@ -236,7 +237,7 @@ def fuse_adaptive_dbsf(
     return results, metrics
 
 
-def _sparse_cosine(vec_a: dict[str, float], vec_b: dict[str, float]) -> float:
+def _sparse_cosine(vec_a: Mapping[str, float], vec_b: Mapping[str, float]) -> float:
     """计算两个归一化稀疏向量的余弦相似度，结果截断至 [0, 1]。"""
     if not vec_a or not vec_b:
         return 0.0
@@ -287,13 +288,13 @@ def rerank_cholesky_dpp(
     q_arr = np.asarray([max(hit.score, 1e-6) ** clamped_alpha for hit in candidates], dtype=np.float64)
 
     # 单次调用内按原文去重词频计算，再批量构造特征矩阵 X 并用 BLAS 计算 S = clip(X @ X.T, 0, 1)
-    tf_memo: dict[str, dict[str, float]] = {}
-    vectors: list[dict[str, float]] = []
+    tf_memo: dict[str, Mapping[str, float]] = {}
+    vectors: list[Mapping[str, float]] = []
     for hit in candidates:
         text = hit.chunk.chunk_text
         vec = tf_memo.get(text)
         if vec is None:
-            vec = compute_lexical_tf(text)
+            vec = compute_lexical_tf_cached(text)
             tf_memo[text] = vec
         vectors.append(vec)
 

@@ -15,6 +15,14 @@ from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import Any
 
+import metafile_render
+from metafile_render._native_points import get_native
+from metafile_render.commands import Brush, DrawPathCommand
+from metafile_render.gdi.playback import _Playback
+from metafile_render.geometry import flatten_path
+from metafile_render.parser import _handle_wmf_record, _play_emf, prepare_metafile
+from metafile_render.records import iter_records
+from metafile_render.render import encode_document, validate_encoder
 from PIL import Image, ImageChops
 
 from app.core.custom_exception import CustomException
@@ -47,6 +55,25 @@ _WMF_PLACEABLE_MAGIC = b"\xd7\xcd\xc6\x9a"
 _WMF_STD_HEADERS: tuple[bytes, ...] = (
     b"\x01\x00\t\x00",
     b"\x02\x00\t\x00",
+)
+_WMF_EMF_MIME_TYPES: frozenset[str] = frozenset(
+    {
+        "image/x-wmf",
+        "image/wmf",
+        "image/x-emf",
+        "image/emf",
+    }
+)
+_CLIPPER_SCALE = 1024
+_UNSUPPORTED_WMF_OBJECT_RECORDS: frozenset[int] = frozenset(
+    {
+        0x00F7,  # META_CREATEPALETTE
+        0x0142,  # META_DIBCREATEPATTERNBRUSH
+        0x01F9,  # META_CREATEPATTERNBRUSH
+        0x02FD,  # META_CREATEBITMAPINDIRECT
+        0x06FE,  # META_CREATEBITMAP
+        0x06FF,  # META_CREATEREGION
+    }
 )
 
 _SVG_WIDTH_PATTERN = re.compile(r'\bwidth\s*=\s*["\']\s*(\d+(?:\.\d+)?)', re.IGNORECASE)
@@ -456,6 +483,164 @@ def extract_emf_embedded_png(image_bytes: bytes, *, min_side_px: int = DEFAULT_M
     return b""
 
 
+def is_wmf_or_emf_asset(image_bytes: bytes, mime_type: str = "", filename: str = "") -> bool:
+    """判断图形资产是否为 16-bit WMF 或 32-bit EMF 矢量图元（不含 SVG）。"""
+    norm_mime = mime_type.lower().strip()
+    if norm_mime in _WMF_EMF_MIME_TYPES or "wmf" in norm_mime or "emf" in norm_mime:
+        return True
+    norm_name = filename.lower().strip()
+    if norm_name.endswith((".wmf", ".emf")):
+        return True
+    if not image_bytes:
+        return False
+    is_emf_magic = len(image_bytes) >= 44 and image_bytes[:4] == b"\x01\x00\x00\x00" and image_bytes[40:44] == b" EMF"
+    if is_emf_magic:
+        return True
+    return image_bytes.startswith(_WMF_PLACEABLE_MAGIC) or image_bytes.startswith(_WMF_STD_HEADERS)
+
+
+def _has_nonzero_quantized_area(path: Any) -> bool:
+    """检查路径展平并按 Clipper 精度量化后是否至少包含一个非零面积子多边形。"""
+    for raw_subpath, _closed in flatten_path(path):
+        pts: list[tuple[int, int]] = []
+        for x, y in raw_subpath:
+            qpt = (round(x * _CLIPPER_SCALE), round(y * _CLIPPER_SCALE))
+            if not pts or pts[-1] != qpt:
+                pts.append(qpt)
+        if len(pts) >= 2 and pts[0] == pts[-1]:
+            pts.pop()
+        if len(pts) < 3:
+            continue
+        area2 = sum(x0 * y1 - x1 * y0 for (x0, y0), (x1, y1) in zip(pts, pts[1:] + pts[:1], strict=True))
+        if area2 != 0:
+            return True
+    return False
+
+
+def render_metafile_to_png(
+    image_bytes: bytes,
+    *,
+    dpi: int = 200,
+    max_pixels: int = DEFAULT_MAX_FIGURE_PIXELS,
+    size_hint: tuple[int, int] | None = None,
+) -> bytes:
+    """使用 ``metafile-render`` 将 16-bit/Placeable WMF 或 32-bit EMF 内存光栅化为白底不透明 PNG 字节流。
+
+    Args:
+        image_bytes: 原始 WMF/EMF 字节流。
+        dpi: 目标渲染 DPI（默认 200）。
+        max_pixels: 最大允许像素面积上限（默认 ``DEFAULT_MAX_FIGURE_PIXELS``）。
+        size_hint: 可选目标画布尺寸提示 ``(width, height)``。
+
+    Returns:
+        合法的白底不透明 RGB PNG 字节流。
+
+    Raises:
+        CustomException: 目标或输出画布像素数超过 ``max_pixels`` 或触发资源上限（413/41302）时抛出。
+        metafile_render.MetafileError: 输入图元损坏或不受支持时抛出。
+        ValueError: 输入为空或渲染参数/结果非法时抛出。
+    """
+    if not image_bytes:
+        raise ValueError("metafile image_bytes is empty")
+    safe_max_pixels = max(1, int(max_pixels))
+    if size_hint is not None:
+        hint_w, hint_h = size_hint
+        if hint_w > 0 and hint_h > 0 and hint_w * hint_h > safe_max_pixels:
+            raise CustomException(
+                status_code=413,
+                detail=f"ERR_DOC_TOO_LARGE: 矢量图元目标像素数 {hint_w * hint_h} 超出上限 {safe_max_pixels}",
+                custom_code=41302,
+            )
+
+    try:
+        header = prepare_metafile(image_bytes, dpi=dpi, size_hint=size_hint)
+        if header.pixel_size is not None:
+            est_w, est_h = header.pixel_size
+            if est_w > 0 and est_h > 0 and est_w * est_h > safe_max_pixels:
+                raise CustomException(
+                    status_code=413,
+                    detail=f"ERR_DOC_TOO_LARGE: 矢量图元声明像素数 {est_w * est_h} 超出上限 {safe_max_pixels}",
+                    custom_code=41302,
+                )
+        get_native()
+        validate_encoder("png")
+        playback = _Playback(header)
+        if header.source_format == "wmf" and header.bounds is not None and abs(header.bounds.width) > 0 and abs(header.bounds.height) > 0:
+            b_origin = (float(header.bounds.left), float(header.bounds.top))
+            b_extent = (float(header.bounds.width), float(header.bounds.height))
+            playback.state.window_origin = b_origin
+            playback.state.window_extent = b_extent
+            playback.state.viewport_origin = b_origin
+            playback.state.viewport_extent = b_extent
+
+        if header.source_format == "emf":
+            _play_emf(image_bytes, header, playback)
+        else:
+            for item in iter_records(image_bytes, header.record_start, header.record_end, "wmf"):
+                playback.set_record_context(item.kind, item.index, item.offset)
+                if item.kind in _UNSUPPORTED_WMF_OBJECT_RECORDS:
+                    playback.create_wmf_object(Brush(kind="null"))
+                else:
+                    _handle_wmf_record(item.kind, item.data.subreader(6, len(item.data) - 6), playback)
+
+        doc = playback.finalize(size_hint)
+        if doc.width <= 0 or doc.height <= 0:
+            raise ValueError(f"metafile_render produced invalid dimensions: {doc.width}x{doc.height}")
+        if doc.width * doc.height > safe_max_pixels:
+            raise CustomException(
+                status_code=413,
+                detail=f"ERR_DOC_TOO_LARGE: 矢量图元渲染像素数 {doc.width * doc.height} 超出上限 {safe_max_pixels}",
+                custom_code=41302,
+            )
+        sanitized_commands = tuple(
+            replace(cmd, fill=False)
+            if isinstance(cmd, DrawPathCommand) and cmd.fill and cmd.brush.kind != "null" and not _has_nonzero_quantized_area(cmd.path)
+            else cmd
+            for cmd in doc.commands
+        )
+        doc = replace(doc, commands=sanitized_commands)
+        raw_png, _media_type = encode_document(doc, "png", dpi=dpi, context=playback.context)
+    except CustomException:
+        raise
+    except metafile_render.MetafileResourceLimitError as exc:
+        raise CustomException(
+            status_code=413,
+            detail=f"ERR_DOC_TOO_LARGE: 矢量图元触发渲染资源上限（{exc}）",
+            custom_code=41302,
+        ) from exc
+
+    if not raw_png or not raw_png.startswith(_PNG_SIG):
+        raise ValueError("metafile_render returned invalid PNG payload")
+
+    # 透明底光栅输出统一合成白底不透明 RGB，避免下游 PaddleOCR/MinerU (IMREAD_COLOR) 丢弃 Alpha 变全黑
+    try:
+        with Image.open(io.BytesIO(raw_png)) as decoded_img:
+            dec_w, dec_h = decoded_img.size
+            if dec_w * dec_h > safe_max_pixels:
+                raise CustomException(
+                    status_code=413,
+                    detail=f"ERR_DOC_TOO_LARGE: 矢量图元渲染结果像素数 {dec_w * dec_h} 超出上限 {safe_max_pixels}",
+                    custom_code=41302,
+                )
+            if decoded_img.mode in ("RGBA", "LA") or (decoded_img.mode == "P" and "transparency" in decoded_img.info):
+                rgb = _composite_to_rgb_white(decoded_img)
+                try:
+                    out_buf = io.BytesIO()
+                    rgb.save(out_buf, format="PNG")
+                    return out_buf.getvalue()
+                finally:
+                    rgb.close()
+    except CustomException:
+        raise
+    except Image.DecompressionBombError as exc:
+        raise CustomException(
+            status_code=413,
+            detail=f"ERR_DOC_TOO_LARGE: 矢量图元渲染结果超出 {safe_max_pixels} 像素上限",
+            custom_code=41302,
+        ) from exc
+    return raw_png
+
+
 def _sniff_raster_mime(image_bytes: bytes, fallback: str = "image/png") -> str:
     """根据常见位图魔数推断标准 MIME 类型。"""
     if image_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
@@ -566,8 +751,6 @@ def analyze_image_metrics(
 
     is_vec, vec_w, vec_h = _sniff_vector_metafile(image_bytes, mime_type)
 
-    prev_limit = Image.MAX_IMAGE_PIXELS
-    Image.MAX_IMAGE_PIXELS = max_pixels
     try:
         with Image.open(io.BytesIO(image_bytes)) as raw_img:
             width, height = raw_img.size
@@ -617,8 +800,6 @@ def analyze_image_metrics(
             edge_density=0.0,
             is_vector_metafile=False,
         )
-    finally:
-        Image.MAX_IMAGE_PIXELS = prev_limit
 
     try:
         if rgb.width > _THUMB_ANALYZE_MAX_SIDE or rgb.height > _THUMB_ANALYZE_MAX_SIDE:
@@ -668,8 +849,6 @@ def prepare_vlm_image_bytes(
     aligned_cap = max(safe_align, (safe_max_side // safe_align) * safe_align)
     safe_quality = max(1, min(95, int(jpeg_quality)))
 
-    prev_limit = Image.MAX_IMAGE_PIXELS
-    Image.MAX_IMAGE_PIXELS = DEFAULT_MAX_FIGURE_PIXELS
     try:
         with Image.open(io.BytesIO(image_bytes)) as raw_img:
             orig_w, orig_h = raw_img.size
@@ -692,8 +871,6 @@ def prepare_vlm_image_bytes(
         ) from exc
     except Exception:  # noqa: BLE001
         return image_bytes, _sniff_raster_mime(image_bytes)
-    finally:
-        Image.MAX_IMAGE_PIXELS = prev_limit
 
     try:
         scale = min(1.0, aligned_cap / float(max(orig_w, orig_h)))
@@ -1283,6 +1460,8 @@ __all__ = [
     "extract_emf_embedded_png",
     "extract_vector_metafile_text",
     "is_attachment_filename_text",
+    "is_wmf_or_emf_asset",
     "plan_document_figure_budget",
     "prepare_vlm_image_bytes",
+    "render_metafile_to_png",
 ]

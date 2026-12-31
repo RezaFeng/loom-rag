@@ -929,6 +929,7 @@ dependencies = [
     { name = "lxml" },
     { name = "markdown-it-py" },
     { name = "mcp" },
+    { name = "metafile-render" },
     { name = "mineru-vl-utils" },
     { name = "office-oxide" },
     { name = "opentelemetry-api" },
@@ -981,6 +982,7 @@ requires-dist = [
     { name = "lxml", specifier = ">=5.3,<6" },
     { name = "markdown-it-py", specifier = ">=3.0,<5" },
     { name = "mcp", specifier = ">=1.6,<2" },
+    { name = "metafile-render", specifier = ">=0.4.2,<1" },
     { name = "mineru-vl-utils", specifier = ">=2.1.1,<3" },
     { name = "office-oxide", specifier = ">=0.1.17,<0.2" },
     { name = "opentelemetry-api", specifier = ">=1.28,<2" },
@@ -1121,6 +1123,22 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/d6/54/cfe61301667036ec958cb99bd3efefba235e65cdeb9c84d24a8293ba1d90/mdurl-0.1.2.tar.gz", hash = "sha256:bb413d29f5eea38f31dd4754dd7377d4465116fb207585f97bf925588687c1ba", size = 8729, upload-time = "2022-08-14T12:40:10.846Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/b3/38/89ba8ad64ae25be8de66a6d463314cf1eb366222074cfda9ee839c56a4b4/mdurl-0.1.2-py3-none-any.whl", hash = "sha256:84008a41e51615a49fc9966191ff91509e3c40b939176e643fd50a5c2196b8f8", size = 9979, upload-time = "2022-08-14T12:40:09.779Z" },
+]
+
+[[package]]
+name = "metafile-render"
+version = "0.4.2"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "pillow" },
+    { name = "pyclipper" },
+]
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/88/e7/5f4b78e9f2e335a98ac9aa0c73f4ff3fd97a437dd1a28c553ee04b43b7c3/metafile_render-0.4.2-cp311-abi3-macosx_14_0_arm64.whl", hash = "sha256:3ef55d600a0970d8f8cbb0c2cc2d8295e3118dbfe783226b2085d876077389ea", size = 314167, upload-time = "2026-11-02T09:13:06.773Z" },
+    { url = "https://files.pythonhosted.org/packages/91/cd/78e5734df4e733c7c6efa58d0266ba129d9e3c02d9d1e939a9248dadb1e2/metafile_render-0.4.2-cp311-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:a52b5100c253f59d5effdf9cdcd9d95c95b7db84775e767ad1ad3aee293b6115", size = 341568, upload-time = "2026-11-02T09:13:08.221Z" },
+    { url = "https://files.pythonhosted.org/packages/b5/0f/1fcbd5b7aade208ee7908f9c8a5e8ad7d501fc724ab236697457d02f28ec/metafile_render-0.4.2-cp311-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:269faeba770cfd16b0ac43012a67c13a587e7976e0b22661d93a2dd828745e00", size = 350129, upload-time = "2026-11-02T09:13:09.49Z" },
+    { url = "https://files.pythonhosted.org/packages/95/8b/a5856037d565e7f6563c96450d5b39e5014895c9e39ca6e75c7666287aaa/metafile_render-0.4.2-cp311-abi3-win_amd64.whl", hash = "sha256:9c49f054650310e6aa01369663c5a8c5d5967914a11c572e789200b2e4fb1298", size = 214457, upload-time = "2026-11-02T09:13:10.739Z" },
+    { url = "https://files.pythonhosted.org/packages/c6/1b/30ed24689a528c5189be6e59392a12de9cf96126884710d534338b009574/metafile_render-0.4.2-cp311-abi3-win_arm64.whl", hash = "sha256:f2b5bf91e4a995b357da308f09fa838efe4aaf856fa95af18aaab4d089cc4593", size = 213450, upload-time = "2026-11-02T09:13:11.967Z" },
 ]
 
 [[package]]
@@ -1478,6 +1496,20 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/33/27/1a93a25c92717f6aa0fca06eb4700860577d016cd3ae51aad0e0488ac899/pyarrow-21.0.0-cp312-cp312-musllinux_1_2_aarch64.whl", hash = "sha256:58c30a1729f82d201627c173d91bd431db88ea74dcaa3885855bc6203e433b82", size = 43367883, upload-time = "2025-07-18T00:55:53.069Z" },
     { url = "https://files.pythonhosted.org/packages/05/d9/4d09d919f35d599bc05c6950095e358c3e15148ead26292dfca1fb659b0c/pyarrow-21.0.0-cp312-cp312-musllinux_1_2_x86_64.whl", hash = "sha256:072116f65604b822a7f22945a7a6e581cfa28e3454fdcc6939d4ff6090126623", size = 45133802, upload-time = "2025-07-18T00:55:57.714Z" },
     { url = "https://files.pythonhosted.org/packages/71/30/f3795b6e192c3ab881325ffe172e526499eb3780e306a15103a2764916a2/pyarrow-21.0.0-cp312-cp312-win_amd64.whl", hash = "sha256:cf56ec8b0a5c8c9d7021d6fd754e688104f9ebebf1bf4449613c9531f5346a18", size = 26203175, upload-time = "2025-07-18T00:56:01.364Z" },
+]
+
+[[package]]
+name = "pyclipper"
+version = "1.4.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/f6/21/3c06205bb407e1f79b73b7b4dfb3950bd9537c4f625a68ab5cc41177f5bc/pyclipper-1.4.0.tar.gz", hash = "sha256:9882bd889f27da78add4dd6f881d25697efc740bf840274e749988d25496c8e1", size = 54489, upload-time = "2025-12-01T13:15:35.015Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/90/1b/7a07b68e0842324d46c03e512d8eefa9cb92ba2a792b3b4ebf939dafcac3/pyclipper-1.4.0-cp312-cp312-macosx_10_13_universal2.whl", hash = "sha256:222ac96c8b8281b53d695b9c4fedc674f56d6d4320ad23f1bdbd168f4e316140", size = 265676, upload-time = "2025-12-01T13:15:04.15Z" },
+    { url = "https://files.pythonhosted.org/packages/6b/dd/8bd622521c05d04963420ae6664093f154343ed044c53ea260a310c8bb4d/pyclipper-1.4.0-cp312-cp312-macosx_10_13_x86_64.whl", hash = "sha256:f3672dbafbb458f1b96e1ee3e610d174acb5ace5bd2ed5d1252603bb797f2fc6", size = 140458, upload-time = "2025-12-01T13:15:05.76Z" },
+    { url = "https://files.pythonhosted.org/packages/7a/06/6e3e241882bf7d6ab23d9c69ba4e85f1ec47397cbbeee948a16cf75e21ed/pyclipper-1.4.0-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:d1f807e2b4760a8e5c6d6b4e8c1d71ef52b7fe1946ff088f4fa41e16a881a5ca", size = 978235, upload-time = "2025-12-01T13:15:06.993Z" },
+    { url = "https://files.pythonhosted.org/packages/cf/f4/3418c1cd5eea640a9fa2501d4bc0b3655fa8d40145d1a4f484b987990a75/pyclipper-1.4.0-cp312-cp312-manylinux_2_24_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:ce1f83c9a4e10ea3de1959f0ae79e9a5bd41346dff648fee6228ba9eaf8b3872", size = 961388, upload-time = "2025-12-01T13:15:08.467Z" },
+    { url = "https://files.pythonhosted.org/packages/ac/94/c85401d24be634af529c962dd5d781f3cb62a67cd769534df2cb3feee97a/pyclipper-1.4.0-cp312-cp312-win32.whl", hash = "sha256:3ef44b64666ebf1cb521a08a60c3e639d21b8c50bfbe846ba7c52a0415e936f4", size = 95169, upload-time = "2025-12-01T13:15:10.098Z" },
+    { url = "https://files.pythonhosted.org/packages/97/77/dfea08e3b230b82ee22543c30c35d33d42f846a77f96caf7c504dd54fab1/pyclipper-1.4.0-cp312-cp312-win_amd64.whl", hash = "sha256:d1e5498d883b706a4ce636247f0d830c6eb34a25b843a1b78e2c969754ca9037", size = 104619, upload-time = "2025-12-01T13:15:11.592Z" },
 ]
 
 [[package]]

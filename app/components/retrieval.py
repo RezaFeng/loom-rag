@@ -5,12 +5,15 @@
 """版本化在线检索算子规格与可执行处理句柄集合（15 个标准检索算子，Qdrant 单引擎 + PG 在线证据）。"""
 
 import asyncio
+import contextlib
+import threading
 from collections.abc import Awaitable, Callable, Collection
 from typing import Any
 
 from loguru import logger
 
 from app.core.custom_exception import CustomException
+from app.core.executor import run_in_sync_executor
 from app.integrations.model_gateway import ModelGatewayClient
 from app.integrations.vector_store import (
     DEFAULT_DENSE_VECTOR_DIM,
@@ -39,6 +42,8 @@ from app.retrieval.rerank_multihop import (
     rerank_mmr,
     should_trigger_stat_multihop,
 )
+
+_DIVERSITY_CPU_LOCK = threading.Lock()
 
 VisibilityGateCallback = Callable[
     [list[RecallHit]],
@@ -134,7 +139,7 @@ RETRIEVAL_OPERATOR_SPECS: tuple[OperatorSpec, ...] = (
         resource_budget=OperatorResourceBudget(
             default_timeout_ms=3_000,
             max_timeout_ms=15_000,
-            max_concurrency=8,
+            max_concurrency=16,
         ),
     ),
     OperatorSpec(
@@ -171,7 +176,7 @@ RETRIEVAL_OPERATOR_SPECS: tuple[OperatorSpec, ...] = (
         resource_budget=OperatorResourceBudget(
             default_timeout_ms=3_000,
             max_timeout_ms=15_000,
-            max_concurrency=8,
+            max_concurrency=16,
         ),
     ),
     OperatorSpec(
@@ -196,7 +201,7 @@ RETRIEVAL_OPERATOR_SPECS: tuple[OperatorSpec, ...] = (
         resource_budget=OperatorResourceBudget(
             default_timeout_ms=2_000,
             max_timeout_ms=10_000,
-            max_concurrency=8,
+            max_concurrency=16,
         ),
     ),
     OperatorSpec(
@@ -331,7 +336,7 @@ RETRIEVAL_OPERATOR_SPECS: tuple[OperatorSpec, ...] = (
         resource_budget=OperatorResourceBudget(
             default_timeout_ms=2_000,
             max_timeout_ms=10_000,
-            max_concurrency=8,
+            max_concurrency=16,
         ),
     ),
     OperatorSpec(
@@ -377,7 +382,7 @@ RETRIEVAL_OPERATOR_SPECS: tuple[OperatorSpec, ...] = (
         resource_budget=OperatorResourceBudget(
             default_timeout_ms=2_000,
             max_timeout_ms=10_000,
-            max_concurrency=8,
+            max_concurrency=16,
         ),
     ),
     OperatorSpec(
@@ -412,7 +417,7 @@ RETRIEVAL_OPERATOR_SPECS: tuple[OperatorSpec, ...] = (
         resource_budget=OperatorResourceBudget(
             default_timeout_ms=450,
             max_timeout_ms=5_000,
-            max_concurrency=8,
+            max_concurrency=16,
         ),
     ),
     OperatorSpec(
@@ -446,7 +451,7 @@ RETRIEVAL_OPERATOR_SPECS: tuple[OperatorSpec, ...] = (
         resource_budget=OperatorResourceBudget(
             default_timeout_ms=450,
             max_timeout_ms=5_000,
-            max_concurrency=8,
+            max_concurrency=16,
         ),
     ),
     OperatorSpec(
@@ -480,7 +485,7 @@ RETRIEVAL_OPERATOR_SPECS: tuple[OperatorSpec, ...] = (
         resource_budget=OperatorResourceBudget(
             default_timeout_ms=450,
             max_timeout_ms=5_000,
-            max_concurrency=8,
+            max_concurrency=16,
         ),
     ),
     OperatorSpec(
@@ -769,18 +774,41 @@ def build_retrieve_handlers(
             return (sparse_hits, dense_hits)
 
         if coalesce_enabled:
-            task = context.get(batch_key)
-            if not isinstance(task, asyncio.Task):
+            entry = context.get(batch_key)
+            if not isinstance(entry, dict) or not isinstance(entry.get("task"), asyncio.Task) or entry["task"].cancelled():
                 shared_limit = max(limit, int(context.get("_coalesce_hybrid_limit") or limit))
-                task = asyncio.create_task(
+                task: asyncio.Task[tuple[list[RecallHit], list[RecallHit]]] = asyncio.create_task(
                     _run_batch(
                         run_dense=bool(context.get("_has_dense_recall", True)),
                         run_sparse=bool(context.get("_has_sparse_recall", True)),
                         batch_limit=shared_limit,
                     ),
                 )
-                context[batch_key] = task
-            return await task
+                entry = {"task": task, "waiters": 0}
+                context[batch_key] = entry
+            else:
+                task = entry["task"]
+
+            entry["waiters"] = int(entry.get("waiters", 0)) + 1
+            decremented = False
+            try:
+                result = await asyncio.shield(task)
+                entry["waiters"] = int(entry.get("waiters", 0)) - 1
+                decremented = True
+                return result
+            except asyncio.CancelledError:
+                entry["waiters"] = int(entry.get("waiters", 0)) - 1
+                decremented = True
+                if entry["waiters"] <= 0 and not task.done():
+                    task.cancel()
+                    with contextlib.suppress(BaseException):
+                        await task
+                    if context.get(batch_key) is entry:
+                        context.pop(batch_key, None)
+                raise
+            finally:
+                if not decremented:
+                    entry["waiters"] = int(entry.get("waiters", 0)) - 1
 
         return await _run_batch(run_dense=need_dense, run_sparse=need_sparse, batch_limit=limit)
 
@@ -1228,28 +1256,32 @@ def build_retrieve_handlers(
         params: dict[str, Any],
         context: dict[str, Any],
     ) -> list[RecallHit]:
-        """执行贪心 Cholesky DPP 多样性重排。"""
+        """执行贪心 Cholesky DPP 多样性重排（通过 C 锁串行化纯 Python CPU 段，避免高并发 GIL 护航饥饿事件循环）。"""
         top_k = int(context.get("dpp_top_k", params.get("top_k", 16)))
         relevance_weight = float(params.get("relevance_weight", 0.75))
-        return rerank_cholesky_dpp(
-            _flatten_ranked_hits(node_input),
-            top_k=top_k,
-            relevance_weight=relevance_weight,
-        )
+        hits = _flatten_ranked_hits(node_input)
+        with _DIVERSITY_CPU_LOCK:
+            return rerank_cholesky_dpp(
+                hits,
+                top_k=top_k,
+                relevance_weight=relevance_weight,
+            )
 
     def _handle_rank_mmr(
         node_input: Any,
         params: dict[str, Any],
         context: dict[str, Any],
     ) -> list[RecallHit]:
-        """执行最大边际相关性（MMR）多样性重排。"""
+        """执行最大边际相关性（MMR）多样性重排（通过 C 锁串行化纯 Python CPU 段，避免高并发 GIL 护航饥饿事件循环）。"""
         top_k = int(context.get("mmr_top_k", params.get("top_k", 16)))
         lambda_mult = float(params.get("lambda_mult", 0.75))
-        return rerank_mmr(
-            _flatten_ranked_hits(node_input),
-            top_k=top_k,
-            lambda_mult=lambda_mult,
-        )
+        hits = _flatten_ranked_hits(node_input)
+        with _DIVERSITY_CPU_LOCK:
+            return rerank_mmr(
+                hits,
+                top_k=top_k,
+                lambda_mult=lambda_mult,
+            )
 
     def _handle_evidence_pack(
         node_input: Any,
@@ -1291,8 +1323,37 @@ def build_retrieve_handlers(
         params: dict[str, Any],
         context: dict[str, Any],
     ) -> EvidenceSet:
-        """执行证据打包并在启用邻块或章节导言时异步附着结构化上下文。"""
-        evidence_set = _handle_evidence_pack(node_input, params, context)
+        """将同步证据打包卸载到 P0 同步线程池，并在事件循环侧合并降级原因与邻块上下文。"""
+        hits = _flatten_ranked_hits(node_input)
+        top_k = int(context.get("top_k", params.get("top_k", 8)))
+        max_tokens = int(context.get("max_tokens", params.get("max_tokens", 3_500)))
+        resolved_policies = _resolve_active_policies(active_policies, context)
+        raw_visibility_map = context.get("_visibility_map")
+        visibility_map = raw_visibility_map if isinstance(raw_visibility_map, dict) else None
+        include_abolished = bool(context.get("include_abolished", False))
+        allow_historical = bool(context.get("allow_historical", False))
+
+        evidence_set = await run_in_sync_executor(
+            validate_and_pack_evidence,
+            hits,
+            top_k=top_k,
+            max_tokens=max_tokens,
+            visibility_map=visibility_map,
+            enforce_current_version=POLICY_CURRENT_VERSION in resolved_policies,
+            enforce_source_required=POLICY_SOURCE_REQUIRED in resolved_policies,
+            include_abolished=include_abolished,
+            allow_historical=allow_historical,
+        )
+
+        context_degradations = context.get("_degradation_reasons")
+        if isinstance(context_degradations, list):
+            for reason in context_degradations:
+                reason_str = str(reason)
+                if reason_str and reason_str not in evidence_set.degradation_reasons:
+                    evidence_set.degradation_reasons.append(reason_str)
+            if evidence_set.degradation_reasons:
+                evidence_set.degraded = True
+
         attach_neighbors = bool(params.get("attach_neighbors", True))
         attach_section_preamble = bool(params.get("attach_section_preamble", True))
         if neighbor_context_callback is not None and evidence_set.evidences and (attach_neighbors or attach_section_preamble):

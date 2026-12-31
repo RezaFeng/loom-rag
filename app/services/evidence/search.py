@@ -5,13 +5,15 @@
 """证据域纯只读在线混合检索、三重可见性门控、策略驱动 AMENDS 置顶与双层引用打包服务。"""
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import time
 from collections import OrderedDict
-from collections.abc import Sequence
+from collections.abc import Callable, Coroutine, Sequence
 from datetime import date
 from typing import Any
+from weakref import WeakKeyDictionary
 
 from loguru import logger
 from sqlalchemy import and_, or_, select, tuple_
@@ -167,6 +169,236 @@ def _matches_tag_filters(chunk_facets: list[str], tag_filters: list[str]) -> boo
 _IN_CLAUSE_BATCH_SIZE = 5000
 _MAX_FALLBACK_DOC_CHUNKS = 2000
 _MAX_RETRY_EXCLUDE_BUILDS = 64
+_SHIELDED_DB_CANCEL_GRACE_SECONDS = 2.0
+_MAX_POISONED_FALLBACK_SESSIONS = 256
+_POISONED_DB_SESSIONS: WeakKeyDictionary[Any, str] = WeakKeyDictionary()
+_POISONED_FALLBACK_SESSIONS: OrderedDict[int, tuple[Any, str]] = OrderedDict()
+
+
+def _mark_db_session_poisoned(db: Any, reason: str, *, overwrite: bool = False) -> None:
+    """标记发生未排空操作或失效清理失败的 DB 会话不可再复用（仅按会话隔离，不污染独立新会话）。"""
+    try:
+        if overwrite or db not in _POISONED_DB_SESSIONS:
+            _POISONED_DB_SESSIONS[db] = reason
+        return
+    except TypeError:
+        pass
+
+    key = id(db)
+    existing = _POISONED_FALLBACK_SESSIONS.get(key)
+    if existing is not None and existing[0] is db and not overwrite:
+        _POISONED_FALLBACK_SESSIONS.move_to_end(key)
+        return
+    _POISONED_FALLBACK_SESSIONS[key] = (db, reason)
+    _POISONED_FALLBACK_SESSIONS.move_to_end(key)
+    while len(_POISONED_FALLBACK_SESSIONS) > _MAX_POISONED_FALLBACK_SESSIONS:
+        _POISONED_FALLBACK_SESSIONS.popitem(last=False)
+
+
+def _get_db_session_poison_reason(db: Any) -> str | None:
+    """查询指定 DB 会话是否已因未排空任务或连接作废失败被隔离。"""
+    try:
+        reason = _POISONED_DB_SESSIONS.get(db)
+        if reason is not None:
+            return reason
+    except TypeError:
+        pass
+
+    entry = _POISONED_FALLBACK_SESSIONS.get(id(db))
+    if entry is not None and entry[0] is db:
+        return entry[1]
+    return None
+
+
+async def _run_shielded_db_query[T](
+    db: AsyncSession,
+    db_lock: asyncio.Lock,
+    coro_factory: Callable[[], Coroutine[Any, Any, T]],
+    *,
+    cancel_grace_seconds: float | None = None,
+) -> T:
+    """在 db_lock 保护下串行执行异步 DB 查询，保证全生命周期护盾、有界清理、事务收敛与失败隔离。
+
+    锁内保证：校验会话未中毒 -> acquire db_lock -> SQL 执行 -> 完成或有界收敛（超时取消并作废底层连接）
+    -> 仅在 SQL 已终止且清理安全时执行有界护盾 rollback()（失败则作废连接；若任务未排空或作废失败则标记会话中毒，
+       严禁并发 rollback 且拒绝后续回调复用该会话）
+    -> release db_lock -> 按优先级重抛外层取消 / 主查询异常 / 清理异常。
+    """
+    grace_seconds = _SHIELDED_DB_CANCEL_GRACE_SECONDS if cancel_grace_seconds is None else max(0.0, float(cancel_grace_seconds))
+    cleanup_timeout = max(0.2, grace_seconds)
+    curr_task = asyncio.current_task()
+    entry_cancelling = curr_task.cancelling() if curr_task is not None else 0
+    outer_cancel: asyncio.CancelledError | None = None
+    query_exc: BaseException | None = None
+    cleanup_exc: BaseException | None = None
+    result_box: list[T] = []
+
+    def _consume_task_later(done_task: asyncio.Task[Any]) -> None:
+        if not done_task.cancelled():
+            with contextlib.suppress(BaseException):
+                done_task.exception()
+
+    async def _wait_bounded_shielded(
+        task: asyncio.Task[Any],
+        *,
+        timeout_s: float,
+        cancel_on_timeout: bool = True,
+    ) -> None:
+        nonlocal outer_cancel
+        deadline = time.monotonic() + max(0.0, timeout_s)
+        while not task.done():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                await asyncio.wait_for(asyncio.shield(task), timeout=remaining)
+            except asyncio.CancelledError as repeat_cancel:
+                if not task.cancelled():
+                    outer_cancel = repeat_cancel
+                else:
+                    break
+            except TimeoutError:
+                break
+            except BaseException:  # noqa: BLE001
+                break
+
+        if not task.done():
+            if not cancel_on_timeout:
+                return
+            task.cancel()
+            drain_deadline = time.monotonic() + min(0.5, max(0.05, timeout_s))
+            while not task.done():
+                rem = drain_deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                try:
+                    await asyncio.wait_for(asyncio.shield(task), timeout=rem)
+                except asyncio.CancelledError as repeat_cancel:
+                    if not task.cancelled():
+                        outer_cancel = repeat_cancel
+                    else:
+                        break
+                except TimeoutError:
+                    break
+                except BaseException:  # noqa: BLE001
+                    break
+            if not task.done():
+                task.add_done_callback(_consume_task_later)
+                raise TimeoutError("shielded DB cleanup timed out")
+            _consume_task_later(task)
+            raise TimeoutError("shielded DB cleanup timed out")
+
+        if task.cancelled():
+            raise asyncio.CancelledError
+        exc = task.exception()
+        if exc is not None:
+            raise exc
+
+    async def _invalidate_connection() -> bool:
+        conn_getter = getattr(db, "connection", None)
+        if callable(conn_getter):
+            conn = await conn_getter()
+            inv_fn = getattr(conn, "invalidate", None)
+            if callable(inv_fn):
+                maybe_awaitable = inv_fn()
+                if asyncio.iscoroutine(maybe_awaitable) or isinstance(maybe_awaitable, asyncio.Future):
+                    await maybe_awaitable
+                return True
+        direct_inv = getattr(db, "invalidate", None)
+        if callable(direct_inv):
+            maybe_awaitable = direct_inv()
+            if asyncio.iscoroutine(maybe_awaitable) or isinstance(maybe_awaitable, asyncio.Future):
+                await maybe_awaitable
+            return True
+        return False
+
+    async def _run_bounded_invalidate() -> tuple[bool, BaseException | None]:
+        nonlocal outer_cancel
+        inv_task: asyncio.Task[bool] = asyncio.create_task(_invalidate_connection())
+        try:
+            await _wait_bounded_shielded(inv_task, timeout_s=cleanup_timeout, cancel_on_timeout=True)
+        except BaseException as inv_err:  # noqa: BLE001
+            if not inv_task.done():
+                _mark_db_session_poisoned(db, "undrained_invalidate_operation")
+            if isinstance(inv_err, asyncio.CancelledError) and not inv_task.cancelled():
+                outer_cancel = inv_err
+            return (False, inv_err)
+        if bool(inv_task.result()):
+            return (True, None)
+        return (False, RuntimeError("DB session connection invalidation unavailable"))
+
+    async with db_lock:
+        poison_reason = _get_db_session_poison_reason(db)
+        if poison_reason is not None:
+            raise RuntimeError(f"DB session poisoned after unsafe cleanup ({poison_reason}); refusing reuse")
+
+        skip_rollback = False
+        db_task: asyncio.Task[T] = asyncio.create_task(coro_factory())
+        try:
+            result_box.append(await asyncio.shield(db_task))
+        except asyncio.CancelledError as cancel_exc:
+            if db_task.cancelled() and (curr_task is None or curr_task.cancelling() <= entry_cancelling):
+                query_exc = cancel_exc
+            else:
+                outer_cancel = cancel_exc
+                if not db_task.done():
+                    with contextlib.suppress(BaseException):
+                        await _wait_bounded_shielded(db_task, timeout_s=grace_seconds, cancel_on_timeout=False)
+                    if not db_task.done():
+                        with contextlib.suppress(BaseException):
+                            await _wait_bounded_shielded(db_task, timeout_s=0.0, cancel_on_timeout=True)
+                        if not db_task.done():
+                            # 底层 SQL 无视取消仍在活动：严禁并发 rollback，立刻隔离该会话防止后续回调复用。
+                            _mark_db_session_poisoned(db, "undrained_cancelled_sql")
+                            skip_rollback = True
+                            inv_ok, inv_err = await _run_bounded_invalidate()
+                            if not inv_ok and inv_err is not None:
+                                _mark_db_session_poisoned(
+                                    db,
+                                    f"undrained_cancelled_sql_and_invalidate_failed:{type(inv_err).__name__}",
+                                    overwrite=True,
+                                )
+                        else:
+                            _consume_task_later(db_task)
+                            inv_ok, inv_err = await _run_bounded_invalidate()
+                            if not inv_ok:
+                                _mark_db_session_poisoned(
+                                    db,
+                                    f"post_cancel_invalidate_failed:{type(inv_err).__name__ if inv_err else 'unavailable'}",
+                                )
+                                skip_rollback = True
+                    else:
+                        _consume_task_later(db_task)
+        except BaseException as exc:  # noqa: BLE001
+            query_exc = exc
+        finally:
+            if not skip_rollback and db_task.done() and db.in_transaction():
+                rb_task: asyncio.Task[None] = asyncio.create_task(db.rollback())
+                try:
+                    await _wait_bounded_shielded(rb_task, timeout_s=cleanup_timeout, cancel_on_timeout=True)
+                except BaseException as rb_err:  # noqa: BLE001
+                    if not rb_task.done():
+                        _mark_db_session_poisoned(db, "undrained_rollback_operation")
+                    if isinstance(rb_err, asyncio.CancelledError) and not rb_task.cancelled():
+                        outer_cancel = rb_err
+                    else:
+                        cleanup_exc = rb_err
+                        inv_ok, inv_err = await _run_bounded_invalidate()
+                        if not inv_ok:
+                            _mark_db_session_poisoned(
+                                db,
+                                f"rollback_and_invalidate_failed:{type(rb_err).__name__}:{type(inv_err).__name__ if inv_err else 'unavailable'}",
+                            )
+
+    if outer_cancel is not None:
+        raise outer_cancel
+    if curr_task is not None and curr_task.cancelling() > entry_cancelling:
+        await asyncio.sleep(0)
+    if query_exc is not None:
+        raise query_exc
+    if cleanup_exc is not None:
+        raise cleanup_exc
+    return result_box[0]
 
 
 async def _load_active_build_pointer_map(
@@ -845,6 +1077,35 @@ async def _collect_parent_preamble_hits(
         pairs=[(hit.chunk.build_uid, parent_node_id) for hit, parent_node_id in candidate_requests],
     )
 
+    online_populated_builds: set[str] = {build_uid for (build_uid, _node_id) in batched_parent_chunks}
+    unresolved_builds = list(
+        dict.fromkeys(
+            hit.chunk.build_uid
+            for hit, parent_node_id in candidate_requests
+            if (hit.chunk.build_uid, parent_node_id) not in batched_parent_chunks and hit.chunk.build_uid and hit.chunk.build_uid not in online_populated_builds
+        ),
+    )
+    for start in range(0, len(unresolved_builds), _IN_CLAUSE_BATCH_SIZE):
+        batch_builds = unresolved_builds[start : start + _IN_CLAUSE_BATCH_SIZE]
+        rows = (
+            (
+                await db.execute(
+                    select(KbChunkEvidence.build_uid)
+                    .where(
+                        KbChunkEvidence.tenant_id == tenant_id,
+                        KbChunkEvidence.kb_id == kb_id,
+                        KbChunkEvidence.build_uid.in_(batch_builds),
+                    )
+                    .distinct(),
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for existing_build_uid in rows:
+            if existing_build_uid:
+                online_populated_builds.add(str(existing_build_uid))
+
     parent_hits: list[RecallHit] = []
     chunks_cache: dict[tuple[str, str], list[ChunkRecord]] = {}
 
@@ -855,16 +1116,20 @@ async def _collect_parent_preamble_hits(
         parent_chunk: ChunkRecord | None = None
         if pair_chunks is not None:
             parent_chunk = next((chunk for chunk in pair_chunks if chunk.chunk_uid not in existing_chunk_uids), None)
+        elif hit.chunk.build_uid in online_populated_builds:
+            # 该构建已在 PG kb_chunk_evidences 在线落库；精确 (build_uid, node_id) 未命中说明不存在对应父块，无需回退全表扫描 2000 行
+            continue
         else:
             doc_key = (hit.chunk.doc_uid, hit.chunk.build_uid)
             if doc_key not in chunks_cache:
-                chunks_cache[doc_key] = await _load_build_chunks_cold(
+                chunks_cache[doc_key] = await load_build_chunks(
                     db,
                     storage=storage,
                     tenant_id=tenant_id,
                     kb_id=kb_id,
                     doc_uid=hit.chunk.doc_uid,
                     build_uid=hit.chunk.build_uid,
+                    max_chunks=_MAX_FALLBACK_DOC_CHUNKS,
                 )
             parent_chunk = next(
                 (chunk for chunk in chunks_cache[doc_key] if chunk.node_id == parent_node_id and chunk.chunk_uid not in existing_chunk_uids),
@@ -1540,23 +1805,25 @@ async def execute_retrieval(
         known_visibility_map: dict[str, DocVisibilitySnapshot] = {}
         rejected_build_uids: set[str] = set()
 
+        async def _run_db_query[T](
+            coro_factory: Callable[[], Coroutine[Any, Any, T]],
+        ) -> T:
+            return await _run_shielded_db_query(db, db_lock, coro_factory)
+
         async def _visibility_gate_callback(
             hits: list[RecallHit],
         ) -> tuple[list[RecallHit], dict[str, DocVisibilitySnapshot]]:
-            async with db_lock:
-                try:
-                    verified_hits, verified_snapshots = await _apply_pg_visibility_gate(
-                        db,
-                        tenant_id=tenant_id,
-                        kb_id=kb_id,
-                        hits=hits,
-                        include_abolished=include_abolished,
-                        tag_filters=normalized_tag_filters,
-                        today=today,
-                    )
-                finally:
-                    if db.in_transaction():
-                        await db.rollback()
+            verified_hits, verified_snapshots = await _run_db_query(
+                lambda: _apply_pg_visibility_gate(
+                    db,
+                    tenant_id=tenant_id,
+                    kb_id=kb_id,
+                    hits=hits,
+                    include_abolished=include_abolished,
+                    tag_filters=normalized_tag_filters,
+                    today=today,
+                ),
+            )
             kept_chunk_uids = {hit.chunk.chunk_uid for hit in verified_hits}
             for hit in hits:
                 if hit.chunk.chunk_uid not in kept_chunk_uids and hit.chunk.build_uid:
@@ -1568,20 +1835,17 @@ async def execute_retrieval(
             verified_hits: list[RecallHit],
             visibility_map: dict[str, DocVisibilitySnapshot],
         ) -> list[RecallHit]:
-            async with db_lock:
-                try:
-                    pinned_hits = await _collect_amends_pins(
-                        db,
-                        storage=_get_storage(),
-                        tenant_id=tenant_id,
-                        kb_id=kb_id,
-                        verified_hits=verified_hits,
-                        visibility_map=visibility_map,
-                        today=today,
-                    )
-                finally:
-                    if db.in_transaction():
-                        await db.rollback()
+            pinned_hits = await _run_db_query(
+                lambda: _collect_amends_pins(
+                    db,
+                    storage=_get_storage(),
+                    tenant_id=tenant_id,
+                    kb_id=kb_id,
+                    verified_hits=verified_hits,
+                    visibility_map=visibility_map,
+                    today=today,
+                ),
+            )
             known_visibility_map.update(visibility_map)
             return pinned_hits
 
@@ -1592,40 +1856,34 @@ async def execute_retrieval(
             max_extra: int,
             expand_parent: bool,
         ) -> list[RecallHit]:
-            async with db_lock:
-                try:
-                    extra_hits = await _collect_hierarchy_and_ref_walk(
-                        db,
-                        storage=_get_storage(),
-                        tenant_id=tenant_id,
-                        kb_id=kb_id,
-                        hits=hits,
-                        visibility_map=visibility_map,
-                        max_hops=max_hops,
-                        max_extra=max_extra,
-                        expand_parent=expand_parent,
-                        today=today,
-                    )
-                finally:
-                    if db.in_transaction():
-                        await db.rollback()
+            extra_hits = await _run_db_query(
+                lambda: _collect_hierarchy_and_ref_walk(
+                    db,
+                    storage=_get_storage(),
+                    tenant_id=tenant_id,
+                    kb_id=kb_id,
+                    hits=hits,
+                    visibility_map=visibility_map,
+                    max_hops=max_hops,
+                    max_extra=max_extra,
+                    expand_parent=expand_parent,
+                    today=today,
+                ),
+            )
             known_visibility_map.update(visibility_map)
             return extra_hits
 
         async def _evidence_hydrate_callback(
             point_ids: Sequence[str],
         ) -> dict[str, ChunkRecord]:
-            async with db_lock:
-                try:
-                    return await _hydrate_evidences_from_pg(
-                        db,
-                        tenant_id=tenant_id,
-                        kb_id=kb_id,
-                        point_ids=point_ids,
-                    )
-                finally:
-                    if db.in_transaction():
-                        await db.rollback()
+            return await _run_db_query(
+                lambda: _hydrate_evidences_from_pg(
+                    db,
+                    tenant_id=tenant_id,
+                    kb_id=kb_id,
+                    point_ids=point_ids,
+                ),
+            )
 
         async def _anchor_recall_callback(
             query_plan: QueryPlan,
@@ -1633,44 +1891,38 @@ async def execute_retrieval(
             filter_tags: Sequence[str],
             exclude_builds: Sequence[str],
         ) -> list[RecallHit]:
-            async with db_lock:
-                try:
-                    return await _recall_anchors_from_pg(
-                        db,
-                        tenant_id=tenant_id,
-                        kb_id=kb_id,
-                        generation=active_generation,
-                        query_plan=query_plan,
-                        limit=limit,
-                        tag_filters=filter_tags,
-                        exclude_build_uids=exclude_builds,
-                    )
-                finally:
-                    if db.in_transaction():
-                        await db.rollback()
+            return await _run_db_query(
+                lambda: _recall_anchors_from_pg(
+                    db,
+                    tenant_id=tenant_id,
+                    kb_id=kb_id,
+                    generation=active_generation,
+                    query_plan=query_plan,
+                    limit=limit,
+                    tag_filters=filter_tags,
+                    exclude_build_uids=exclude_builds,
+                ),
+            )
 
         async def _concept_recall_port(
             query_plan: QueryPlan,
             expanded_concept_uids: list[str],
             context: dict[str, Any],
         ) -> list[RecallHit]:
-            async with db_lock:
-                try:
-                    return await recall_chunks_by_concepts(
-                        db,
-                        tenant_id=tenant_id,
-                        kb_id=kb_id,
-                        query_plan=query_plan,
-                        expanded_concept_uids=expanded_concept_uids,
-                        storage=_get_storage(),
-                        vector_store=store,
-                        vector_target=vector_target,
-                        active_generation=active_generation,
-                        limit=max(int(context.get("top_k", top_k)) * 4, 20),
-                    )
-                finally:
-                    if db.in_transaction():
-                        await db.rollback()
+            return await _run_db_query(
+                lambda: recall_chunks_by_concepts(
+                    db,
+                    tenant_id=tenant_id,
+                    kb_id=kb_id,
+                    query_plan=query_plan,
+                    expanded_concept_uids=expanded_concept_uids,
+                    storage=_get_storage(),
+                    vector_store=store,
+                    vector_target=vector_target,
+                    active_generation=active_generation,
+                    limit=max(int(context.get("top_k", top_k)) * 4, 20),
+                ),
+            )
 
         applicability_annotated_hits: list[RecallHit] = []
 
@@ -1681,18 +1933,15 @@ async def execute_retrieval(
             del context
             applicability_annotated_hits.clear()
             applicability_annotated_hits.extend(hits)
-            async with db_lock:
-                try:
-                    return await load_applicability_rules_for_hits(
-                        db,
-                        tenant_id=tenant_id,
-                        kb_id=kb_id,
-                        hits=hits,
-                        include_abolished=include_abolished,
-                    )
-                finally:
-                    if db.in_transaction():
-                        await db.rollback()
+            return await _run_db_query(
+                lambda: load_applicability_rules_for_hits(
+                    db,
+                    tenant_id=tenant_id,
+                    kb_id=kb_id,
+                    hits=hits,
+                    include_abolished=include_abolished,
+                ),
+            )
 
         uses_ontology_ops = any(node.op.startswith(("recall.concept@", "evidence.applicability@", "ontology.")) for node in compiled.nodes.values())
         concept_nodes: list[Any] = []
@@ -1776,21 +2025,18 @@ async def execute_retrieval(
             context: dict[str, Any],
         ) -> EvidenceSet:
             del context
-            async with db_lock:
-                try:
-                    return await _attach_neighbor_and_preamble_context(
-                        db,
-                        tenant_id=tenant_id,
-                        kb_id=kb_id,
-                        evidence_set=evidence_set,
-                        attach_neighbors=bool(params.get("attach_neighbors", True)),
-                        neighbor_window=int(params.get("neighbor_window", 1)),
-                        attach_section_preamble=bool(params.get("attach_section_preamble", True)),
-                        max_context_tokens_per_hit=int(params.get("max_context_tokens_per_hit", 240)),
-                    )
-                finally:
-                    if db.in_transaction():
-                        await db.rollback()
+            return await _run_db_query(
+                lambda: _attach_neighbor_and_preamble_context(
+                    db,
+                    tenant_id=tenant_id,
+                    kb_id=kb_id,
+                    evidence_set=evidence_set,
+                    attach_neighbors=bool(params.get("attach_neighbors", True)),
+                    neighbor_window=int(params.get("neighbor_window", 1)),
+                    attach_section_preamble=bool(params.get("attach_section_preamble", True)),
+                    max_context_tokens_per_hit=int(params.get("max_context_tokens_per_hit", 240)),
+                ),
+            )
 
         handlers = build_retrieve_handlers(
             vector_store=store,

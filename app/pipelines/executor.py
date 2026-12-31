@@ -78,7 +78,12 @@ async def execute_pipeline(
         except PipelineRuntimeError as exc:
             original_exc = unwrap_haystack_runtime_error(exc)
             span.set_status(Status(StatusCode.ERROR, str(original_exc) or type(original_exc).__name__))
-            raise original_exc from None
+            preserved_cause: BaseException | None = original_exc.__cause__
+            if preserved_cause is None and original_exc.__context__ is not exc:
+                preserved_cause = original_exc.__context__
+            if preserved_cause is original_exc:
+                preserved_cause = None
+            raise original_exc from preserved_cause
         finally:
             if context is not None:
                 for key, value in exec_context.items():

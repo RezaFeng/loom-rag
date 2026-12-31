@@ -189,6 +189,7 @@ class BaseConfig(BaseSettings):
     MODEL_GATEWAY_BASE_URL: str = ""
     MODEL_GATEWAY_API_KEY: str = ""
     MODEL_LLM_NAME: str = ""
+    MODEL_LLM_TAGGING_NAME: str = ""
     MODEL_CHAT_CANDIDATES: list[str] = []
     VISION_PADDLEOCR_BASE_URL: str = ""
     VISION_PADDLEOCR_API_KEY: str = ""

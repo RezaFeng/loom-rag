@@ -982,6 +982,7 @@ def test_kb_llm_tagging_enabled_live_ingest_path_and_gateway_lifecycle(
         KB_OFFLINE_STRICT=True,
         KB_LLM_TAGGING_ENABLED=True,
         MODEL_GATEWAY_BASE_URL="http://intranet-llm.internal",
+        MODEL_LLM_TAGGING_NAME="qwen-tagging-test",
         QDRANT_ENABLED=False,
         REDIS_ENABLED=False,
         RUSTFS_LOCAL_DIR=str(tmp_path / "rustfs_llm_tag"),

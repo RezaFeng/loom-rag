@@ -52,6 +52,7 @@ def make_tag_skeleton_handler(deps: IngestRuntimeDeps) -> Callable[..., Any]:
             metrics = {
                 "applied": False,
                 "reason": "no_taxonomy_pool",
+                "model_name": None,
                 "document_tag_count": 0,
                 "tagged_sections": 0,
             }
@@ -60,12 +61,16 @@ def make_tag_skeleton_handler(deps: IngestRuntimeDeps) -> Callable[..., Any]:
             return chunks
 
         enable_llm = bool(params.get("enable_llm", False)) or bool(context.get("llm_tagging_enabled", False))
-        raw_model_name = str(params.get("model_name") or "llm-tagging-default")
+        raw_model_name = str(params.get("model_name") or "").strip()
+        if raw_model_name == "llm-tagging-default":
+            raw_model_name = ""
         ctx_model_name = str(context.get("llm_tagging_model_name") or "").strip()
-        model_name = ctx_model_name if raw_model_name == "llm-tagging-default" and ctx_model_name else raw_model_name
+        if ctx_model_name == "llm-tagging-default":
+            ctx_model_name = ""
+        model_name = raw_model_name or ctx_model_name
         sample_chunks = max(1, int(params.get("sample_chunks", 3)))
         max_excerpt_chars = max(100, int(params.get("max_excerpt_chars", 1_200)))
-        gateway = (deps.tag_gateway or context.get("tag_gateway")) if enable_llm else None
+        gateway = (deps.tag_gateway or context.get("tag_gateway")) if (enable_llm and model_name) else None
 
         headings = [node.title for node in dom.root_nodes if node.title]
         sample_excerpt = "\n".join(c.raw_text for c in chunks[:sample_chunks] if c.raw_text)[:max_excerpt_chars]
@@ -107,7 +112,13 @@ def make_tag_skeleton_handler(deps: IngestRuntimeDeps) -> Callable[..., Any]:
 
         metrics = {
             "applied": True,
-            "llm_used": bool(gateway is not None),
+            "llm_used": tag_res.source in {"llm_skeleton", "llm_skeleton_cache"},
+            "source": tag_res.source,
+            "cache_hit": tag_res.cache_hit,
+            "degraded": tag_res.degraded,
+            "fallback_reason": tag_res.fallback_reason,
+            "model_name": tag_res.model_name,
+            "prompt_tokens": tag_res.prompt_tokens,
             "document_tag_count": len(doc_facets),
             "tagged_sections": len(section_tags_by_id),
         }

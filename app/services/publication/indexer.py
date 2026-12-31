@@ -15,10 +15,11 @@ from typing import Any
 
 import httpx
 from loguru import logger
+from redis.exceptions import RedisError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import QoSDeferred, QoSWeightError
-from app.core.enums import QoSPriority
+from app.core.enums import CircuitCompartment, QoSPriority
 from app.core.transitions import IndexVerificationProof
 from app.db import session as db_session
 from app.integrations.model_gateway import (
@@ -28,6 +29,7 @@ from app.integrations.model_gateway import (
     ModelGatewayQoSRejectedError,
     ModelGatewayTimeoutError,
 )
+from app.integrations.qos import WEIGHT_TEXT_UNIT
 from app.integrations.vector_store import (
     DEFAULT_DENSE_VECTOR_DIM,
     HybridVectorPoint,
@@ -252,42 +254,104 @@ async def resolve_chunk_dense_vectors(
     expected_dim = int(dimensions)
     batches = _partition_embedding_batches(texts)
     model_name = embedding_model or "embedding-default"
-    semaphore = asyncio.Semaphore(_EMBEDDING_MAX_CONCURRENCY)
+    max_conc = _EMBEDDING_MAX_CONCURRENCY
+    if isinstance(model_gateway, ModelGatewayClient) and model_gateway.qos_governor is not None and priority != QoSPriority.P0_ONLINE:
+        emb_gov = model_gateway.qos_governor.for_compartment(CircuitCompartment.EMBEDDING)
+        try:
+            shared_win = await emb_gov.aimd.shared_window()
+        except (RedisError, OSError):
+            shared_win = emb_gov.aimd.current_window
+        max_conc = max(1, min(_EMBEDDING_MAX_CONCURRENCY, emb_gov.dynamic_concurrency_limit(priority, WEIGHT_TEXT_UNIT), shared_win))
+    semaphore = asyncio.Semaphore(max_conc)
+    abort_event = asyncio.Event()
 
     async def _embed_batch(batch_texts: list[str]) -> list[list[float]]:
-        async with semaphore:
-            try:
-                response = await model_gateway.embeddings(
-                    payload={
-                        "model": model_name,
-                        "input": batch_texts,
-                    },
-                    priority=priority,
-                )
-            except (QoSDeferred, QoSWeightError):
-                raise
-            except Exception as exc:
-                raise _classify_embedding_gateway_exception(exc) from exc
-        parsed = _parse_embeddings_response(response, len(batch_texts))
-        if parsed is None:
-            raise EmbeddingIndexError(
-                error_code="EMBEDDING_INVALID_RESPONSE",
-                detail="Embedding 响应格式非法或向量条数不匹配",
-                retryable=True,
-            )
-        for vec in parsed:
-            if expected_dim > 0 and len(vec) != expected_dim:
+        if abort_event.is_set():
+            raise asyncio.CancelledError
+        try:
+            async with semaphore:
+                if abort_event.is_set():
+                    raise asyncio.CancelledError
+                try:
+                    if isinstance(model_gateway, ModelGatewayClient):
+                        response = await model_gateway.embeddings(
+                            payload={
+                                "model": model_name,
+                                "input": batch_texts,
+                            },
+                            priority=priority,
+                            batch_backpressure=(priority != QoSPriority.P0_ONLINE),
+                        )
+                    else:
+                        response = await model_gateway.embeddings(
+                            payload={
+                                "model": model_name,
+                                "input": batch_texts,
+                            },
+                            priority=priority,
+                        )
+                except (QoSDeferred, QoSWeightError):
+                    raise
+                except Exception as exc:
+                    raise _classify_embedding_gateway_exception(exc) from exc
+            parsed = _parse_embeddings_response(response, len(batch_texts))
+            if parsed is None:
                 raise EmbeddingIndexError(
-                    error_code="EMBEDDING_DIMENSION_MISMATCH",
-                    detail=f"Embedding 向量维度不匹配: expected={expected_dim}, actual={len(vec)}",
-                    retryable=False,
+                    error_code="EMBEDDING_INVALID_RESPONSE",
+                    detail="Embedding 响应格式非法或向量条数不匹配",
+                    retryable=True,
                 )
-        return parsed
+            for vec in parsed:
+                if expected_dim > 0 and len(vec) != expected_dim:
+                    raise EmbeddingIndexError(
+                        error_code="EMBEDDING_DIMENSION_MISMATCH",
+                        detail=f"Embedding 向量维度不匹配: expected={expected_dim}, actual={len(vec)}",
+                        retryable=False,
+                    )
+            return parsed
+        except BaseException:
+            abort_event.set()
+            raise
 
-    batch_results = await asyncio.gather(*(_embed_batch(batch) for batch in batches))
+    tasks: list[asyncio.Task[list[list[float]]]] = [asyncio.create_task(_embed_batch(batch)) for batch in batches]
+    pending: set[asyncio.Task[list[list[float]]]] = set(tasks)
+    first_error: BaseException | None = None
+    try:
+        while pending:
+            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_EXCEPTION)
+            domain_error: BaseException | None = None
+            cancelled_error: asyncio.CancelledError | None = None
+            for task in done:
+                if task.cancelled():
+                    if cancelled_error is None:
+                        cancelled_error = asyncio.CancelledError()
+                    continue
+                task_exc = task.exception()
+                if task_exc is not None:
+                    if isinstance(task_exc, asyncio.CancelledError):
+                        if cancelled_error is None:
+                            cancelled_error = task_exc
+                    elif domain_error is None:
+                        domain_error = task_exc
+            first_error = domain_error if domain_error is not None else cancelled_error
+            if first_error is not None:
+                abort_event.set()
+                for rem in pending:
+                    rem.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
+                raise first_error
+    except BaseException:
+        abort_event.set()
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+
     all_vectors: list[list[float]] = []
-    for batch_vecs in batch_results:
-        all_vectors.extend(batch_vecs)
+    for task in tasks:
+        all_vectors.extend(task.result())
     return all_vectors
 
 

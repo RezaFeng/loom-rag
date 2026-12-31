@@ -164,7 +164,7 @@ local cooldown = math.min(tonumber(ARGV[2]), tonumber(ARGV[1]) * 2 ^ (level - 1)
 redis.call('SET', KEYS[2], '1', 'PX', cooldown)
 redis.call('PEXPIRE', KEYS[3], math.max(120000, cooldown * 2))
 local window = tonumber(redis.call('GET', KEYS[4]) or ARGV[3])
-redis.call('SET', KEYS[4], math.max(tonumber(ARGV[4]), math.floor(window * tonumber(ARGV[5]))))
+redis.call('SET', KEYS[4], math.max(tonumber(ARGV[4]), math.floor(window * tonumber(ARGV[5]))), 'EX', tonumber(ARGV[6]) or 300)
 return cooldown
 """
 
@@ -176,7 +176,7 @@ if redis.call('EXISTS', KEYS[2]) == 0 then
     else
         window = math.min(tonumber(ARGV[1]), window + tonumber(ARGV[5]))
     end
-    redis.call('SET', KEYS[1], window)
+    redis.call('SET', KEYS[1], window, 'EX', tonumber(ARGV[6]) or 300)
 end
 return window
 """
@@ -283,7 +283,7 @@ if redis.call('EXISTS', KEYS[3]) == 0 then
     else
         window = math.min(tonumber(ARGV[2]), window + tonumber(ARGV[6]))
     end
-    redis.call('SET', KEYS[2], window)
+    redis.call('SET', KEYS[2], window, 'EX', tonumber(ARGV[7]) or 300)
 end
 return {removed, window}
 """
@@ -515,15 +515,20 @@ class WeightedLeaseSemaphore:
         )
 
     async def release(self, token: LeaseToken | str) -> bool:
-        """主动释放已持有的加权租约。"""
+        """主动释放已持有的加权租约；Redis 瞬态异常时执行有限退避重试以防租约悬空。"""
         member = token.member if isinstance(token, LeaseToken) else str(token)
         if self._redis is not None:
-            try:
-                removed = await _eval_lua(self._redis, self._lua_shas, LUA_RELEASE_LEASE, 1, self.redis_key, member)
-            except (RedisError, OSError):
-                logger.warning("模型租约释放失败，将等待过期: {}", self.redis_key)
-                return False
-            return int(removed) > 0
+            last_exc: Exception | None = None
+            for attempt in range(3):
+                try:
+                    removed = await _eval_lua(self._redis, self._lua_shas, LUA_RELEASE_LEASE, 1, self.redis_key, member)
+                    return int(removed) > 0
+                except (RedisError, OSError) as exc:
+                    last_exc = exc
+                    if attempt < 2:
+                        await asyncio.sleep(0.05 * (attempt + 1))
+            logger.warning("模型租约释放重试耗尽，将等待过期: key={}, err={}", self.redis_key, last_exc)
+            return False
         return self._memory_leases.pop(member, None) is not None
 
     async def recovery_wait(self) -> int:
@@ -655,6 +660,7 @@ class WindowedMinRttAimd:
         clock: Callable[[], float] = time.monotonic,
         redis_client: Any | None = None,
         redis_prefix: str = "loom_rag:qos",
+        window_idle_ttl_seconds: int = 300,
     ) -> None:
         """初始化滑动窗口 RTT 追踪、指数退避参数与可选的跨实例 Redis 协调客户端。"""
         self.min_window = max(1, int(min_window))
@@ -670,12 +676,43 @@ class WindowedMinRttAimd:
         self._clock = clock
         self._redis = redis_client
         self.redis_prefix = redis_prefix
+        self.window_idle_ttl_seconds = max(1, int(window_idle_ttl_seconds))
         self.base_rtt: float | None = None
         self.ewma_rtt: float | None = None
+        self._compartment_samples: dict[str, deque[float]] = {}
+        self._compartment_base_rtt: dict[str, float] = {}
+        self._compartment_ewma_rtt: dict[str, float] = {}
+        self._last_inflated: bool = False
+        self._last_inflated_by_compartment: dict[str, bool] = {}
         self._backoff_level: int = 0
         self._cooldown_until: float = 0.0
         self._throttle_lock_until: float = 0.0
+        self._last_activity_at: float | None = None
         self._lua_shas: dict[str, str] = {}
+
+    def _reset_idle_state(self) -> None:
+        """重置空闲过期后的本地窗口与陈旧延迟样本。"""
+        self.current_window = self.max_window
+        self._samples.clear()
+        self.base_rtt = None
+        self.ewma_rtt = None
+        self._compartment_samples.clear()
+        self._compartment_base_rtt.clear()
+        self._compartment_ewma_rtt.clear()
+        self._last_inflated_by_compartment.clear()
+        self._last_inflated = False
+        self._backoff_level = 0
+
+    def _maybe_recover_after_idle(self, now_ts: float | None = None) -> bool:
+        """若本地窗口已连续空闲超过 window_idle_ttl_seconds，则恢复至 max_window 并清空陈旧 RTT 样本。"""
+        if self._last_activity_at is None:
+            return False
+        current_ts = float(self._clock()) if now_ts is None else float(now_ts)
+        if (current_ts - self._last_activity_at) >= self.window_idle_ttl_seconds:
+            self._reset_idle_state()
+            self._last_activity_at = None
+            return True
+        return False
 
     def is_in_cooldown(self) -> bool:
         """判断离线批量通道当前是否处于 429/503 冷却退避期。"""
@@ -704,40 +741,78 @@ class WindowedMinRttAimd:
     async def shared_window(self) -> int:
         """Return the AIMD window shared by pool clients."""
         if self._redis is None:
+            self._maybe_recover_after_idle()
             return self.current_window
         raw = await self._redis.get(self.window_key)
-        return min(self.max_window, int(raw)) if raw is not None else self.max_window
+        if raw is None:
+            self._reset_idle_state()
+            self._last_activity_at = None
+            return self.max_window
+        self._maybe_recover_after_idle()
+        return min(self.max_window, int(raw))
 
     def effective_bulk_limit(self) -> int:
         """返回当前允许 P2_BULK 使用的动态并发窗口上限。"""
+        self._maybe_recover_after_idle()
         if self.is_in_cooldown():
             return 0
         return self.current_window
 
-    def record_success(self, rtt_seconds: float) -> int:
-        """记录一次成功请求延迟并按 Min-RTT AIMD 规则调节离线并发窗口。"""
+    @staticmethod
+    def _normalize_compartment_key(compartment: CircuitCompartment | str | None) -> str:
+        """将隔离舱参数规范化为内部追踪键。"""
+        if isinstance(compartment, CircuitCompartment):
+            return compartment.value
+        if compartment is not None:
+            return str(compartment).strip().lower()
+        return "__default__"
+
+    def is_compartment_inflated(self, compartment: CircuitCompartment | str | None = None) -> bool:
+        """返回指定隔离舱最近一次 RTT 观测是否处于延迟膨胀态。"""
+        if compartment is None:
+            return self._last_inflated
+        comp_key = self._normalize_compartment_key(compartment)
+        return self._last_inflated_by_compartment.get(comp_key, False)
+
+    def record_success(self, rtt_seconds: float, compartment: CircuitCompartment | str | None = None) -> int:
+        """记录一次成功请求延迟并按隔离舱独立的 Min-RTT AIMD 规则调节离线并发窗口。"""
+        now_ts = float(self._clock())
+        self._maybe_recover_after_idle(now_ts)
         sample = max(0.0001, float(rtt_seconds))
+        comp_key = self._normalize_compartment_key(compartment)
+        comp_samples = self._compartment_samples.setdefault(comp_key, deque(maxlen=self._samples.maxlen))
+        comp_samples.append(sample)
         self._samples.append(sample)
-        self.base_rtt = min(self._samples)
-        if self.ewma_rtt is None:
-            self.ewma_rtt = sample
-        else:
-            self.ewma_rtt = self.ewma_alpha * sample + (1.0 - self.ewma_alpha) * self.ewma_rtt
+
+        comp_base = min(comp_samples)
+        prev_ewma = self._compartment_ewma_rtt.get(comp_key)
+        comp_ewma = sample if prev_ewma is None else self.ewma_alpha * sample + (1.0 - self.ewma_alpha) * prev_ewma
+        self._compartment_base_rtt[comp_key] = comp_base
+        self._compartment_ewma_rtt[comp_key] = comp_ewma
+        self.base_rtt = comp_base
+        self.ewma_rtt = comp_ewma
 
         if not self.is_in_cooldown():
             self._backoff_level = 0
 
-        if self.base_rtt > 0 and self.ewma_rtt > self.inflation_factor * self.base_rtt:
+        inflated = bool(comp_base > 0 and comp_ewma > self.inflation_factor * comp_base)
+        self._last_inflated = inflated
+        self._last_inflated_by_compartment[comp_key] = inflated
+
+        if inflated:
             shrunk = int(self.current_window * self.multiplicative_decrease)
             self.current_window = max(self.min_window, shrunk)
         elif not self.is_in_cooldown():
             self.current_window = min(self.max_window, self.current_window + self.additive_increase)
+        self._last_activity_at = now_ts
         return self.current_window
 
     def record_throttle(self, status_code: int = 429) -> float:
         """记录 429/503 限流事件，在 3 秒节流锁保护下触发指数退避冷却。"""
         now_ts = float(self._clock())
+        self._maybe_recover_after_idle(now_ts)
         if now_ts < self._throttle_lock_until:
+            self._last_activity_at = now_ts
             return max(0.0, self._cooldown_until - now_ts)
 
         self._backoff_level += 1
@@ -748,6 +823,7 @@ class WindowedMinRttAimd:
         self._throttle_lock_until = now_ts + self.throttle_lock_seconds
         self._cooldown_until = now_ts + cooldown
         self.current_window = max(self.min_window, int(self.current_window * self.multiplicative_decrease))
+        self._last_activity_at = now_ts
         logger.warning(
             f"触发模型池限流退避: status_code={status_code}, backoff_level={self._backoff_level}, cooldown={cooldown:.1f}s, window={self.current_window}",
         )
@@ -776,16 +852,17 @@ class WindowedMinRttAimd:
             self.max_window,
             self.min_window,
             self.multiplicative_decrease,
+            self.window_idle_ttl_seconds,
         )
         if cooldown_ms:
             logger.warning("模型池限流冷却: pool={}, status={}, seconds={}", self.redis_prefix, status_code, cooldown_ms / 1000)
         return bool(cooldown_ms)
 
-    async def record_success_async(self, rtt_seconds: float) -> None:
+    async def record_success_async(self, rtt_seconds: float, compartment: CircuitCompartment | str | None = None) -> None:
         """Apply the measured RTT to the shared window."""
-        self.record_success(rtt_seconds)
+        self.record_success(rtt_seconds, compartment=compartment)
         if self._redis is not None:
-            inflated = bool(self.base_rtt and self.ewma_rtt and self.ewma_rtt > self.inflation_factor * self.base_rtt)
+            inflated = self.is_compartment_inflated(compartment)
             await _eval_lua(
                 self._redis,
                 self._lua_shas,
@@ -798,11 +875,13 @@ class WindowedMinRttAimd:
                 self.min_window,
                 self.multiplicative_decrease,
                 self.additive_increase,
+                self.window_idle_ttl_seconds,
             )
 
     def snapshot(self) -> dict[str, Any]:
         """返回当前 RTT 与 AIMD 窗口观测快照。"""
         now_ts = float(self._clock())
+        self._maybe_recover_after_idle(now_ts)
         return {
             "current_window": self.current_window,
             "effective_bulk_limit": self.effective_bulk_limit(),
@@ -814,6 +893,14 @@ class WindowedMinRttAimd:
             "in_cooldown": now_ts < self._cooldown_until,
             "cooldown_remaining_seconds": round(max(0.0, self._cooldown_until - now_ts), 3),
             "backoff_level": self._backoff_level,
+            "compartments": {
+                comp_key: {
+                    "base_rtt_seconds": round(self._compartment_base_rtt[comp_key], 6),
+                    "ewma_rtt_seconds": round(self._compartment_ewma_rtt[comp_key], 6),
+                    "inflated": self._last_inflated_by_compartment.get(comp_key, False),
+                }
+                for comp_key in self._compartment_base_rtt
+            },
         }
 
 
@@ -1322,6 +1409,7 @@ class QoSGovernor:
         tier = priority if isinstance(priority, QoSPriority) else QoSPriority(str(priority).strip().lower())
         unit_weight = max(1, int(weight))
         max_slots = max(1, self._maximum_weight(tier) // unit_weight)
+        self.aimd._maybe_recover_after_idle()  # noqa: SLF001
         aimd_slots = max(1, int(self.aimd.current_window))
         return max(1, min(max_slots, aimd_slots))
 
@@ -1370,9 +1458,28 @@ class QoSGovernor:
             await asyncio.sleep(min(sleep_seconds, remaining))
             sleep_seconds = min(0.1, sleep_seconds * 1.25)
 
-    async def _release_and_record_window_redis(self, member: str) -> bool:
+    async def prime_recovery_windows(self) -> None:
+        """在应用启动期预热所有模型池的 Redis 恢复窗口键，避免首个真实请求触发冷启动延迟。"""
+        if self._redis is None:
+            return
+        seen: set[int] = set()
+        pools: list[QoSGovernor] = []
+        for pool in (self, *self._compartment_pools.values()):
+            pool_id = id(pool)
+            if pool_id not in seen:
+                seen.add(pool_id)
+                pools.append(pool)
+        for pool in pools:
+            if pool._redis is None:  # noqa: SLF001
+                continue
+            try:
+                await pool.semaphore.recovery_wait()
+            except (QoSDeferred, RedisError, OSError) as exc:
+                logger.warning("模型池恢复窗口预热失败（已降级跳过）: pool={}, err={}", pool.redis_prefix, exc)
+
+    async def _release_and_record_window_redis(self, member: str, *, inflated: bool | None = None) -> bool:
         """单次 EVALSHA 原子释放租约并按当前 AIMD 膨胀态更新共享窗口。"""
-        inflated = bool(self.aimd.base_rtt and self.aimd.ewma_rtt and self.aimd.ewma_rtt > self.aimd.inflation_factor * self.aimd.base_rtt)
+        inflated_flag = self.aimd.is_compartment_inflated() if inflated is None else bool(inflated)
         try:
             raw_res = await _eval_lua(
                 self._redis,
@@ -1384,15 +1491,20 @@ class QoSGovernor:
                 self.aimd.cooldown_key,
                 member,
                 self.aimd.max_window,
-                int(inflated),
+                int(inflated_flag),
                 self.aimd.min_window,
                 self.aimd.multiplicative_decrease,
                 self.aimd.additive_increase,
+                self.aimd.window_idle_ttl_seconds,
             )
             return int(raw_res[0]) > 0
-        except (RedisError, OSError):
-            logger.warning("模型租约释放与 AIMD 更新失败: {}", self.redis_prefix)
-            return False
+        except (RedisError, OSError) as exc:
+            logger.warning(
+                "模型租约释放与 AIMD 更新失败，回退纯租约释放: pool={}, err={}",
+                self.redis_prefix,
+                exc,
+            )
+            return await self.semaphore.release(member)
 
     async def release_and_record_success(
         self,
@@ -1402,29 +1514,71 @@ class QoSGovernor:
     ) -> bool:
         """单次 EVALSHA 原子释放租约并记录成功 RTT 窗口（Redis 关闭时等价走内存路径）。"""
         self.circuit_breaker.record_success(compartment)
-        self.aimd.record_success(rtt_seconds)
+        self.aimd.record_success(rtt_seconds, compartment=compartment)
         member = token.member if isinstance(token, LeaseToken) else str(token)
         if self._redis is None:
             return await self.semaphore.release(member)
-        return await self._release_and_record_window_redis(member)
+        return await self._release_and_record_window_redis(
+            member,
+            inflated=self.aimd.is_compartment_inflated(compartment),
+        )
 
     @asynccontextmanager
     async def active_request(self, token: LeaseToken) -> AsyncIterator[None]:
         """Keep the lease renewed until the request exits; coalesces release + record_success into 1 EVALSHA."""
+        curr_task = asyncio.current_task()
+        entry_cancelling = curr_task.cancelling() if curr_task is not None else 0
         heartbeat = asyncio.create_task(self.semaphore.renew_while_active(token))
-        ctx_state: dict[str, Any] = {"governor": self, "recorded": False}
+        ctx_state: dict[str, Any] = {"governor": self, "recorded": False, "inflated": False}
         ctx_token = _ACTIVE_REQUEST_SUCCESS.set(ctx_state)
         try:
             yield
         finally:
             _ACTIVE_REQUEST_SUCCESS.reset(ctx_token)
-            heartbeat.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await heartbeat
+            cleanup_cancelled: asyncio.CancelledError | None = None
+
+            async def _stop_heartbeat() -> None:
+                heartbeat.cancel()
+                with contextlib.suppress(BaseException):
+                    await heartbeat
+
+            hb_stop = asyncio.create_task(_stop_heartbeat())
+            while not hb_stop.done():
+                try:
+                    await asyncio.shield(hb_stop)
+                except asyncio.CancelledError as cancel_exc:
+                    cleanup_cancelled = cancel_exc
+                except Exception:  # noqa: BLE001
+                    break
+            if not hb_stop.cancelled():
+                with contextlib.suppress(Exception):
+                    hb_stop.result()
+
             if ctx_state["recorded"] and self._redis is not None:
-                await self._release_and_record_window_redis(token.member)
+                release_task = asyncio.create_task(
+                    self._release_and_record_window_redis(
+                        token.member,
+                        inflated=ctx_state.get("inflated"),
+                    ),
+                )
             else:
-                await self.release(token)
+                release_task = asyncio.create_task(self.release(token))
+
+            while not release_task.done():
+                try:
+                    await asyncio.shield(release_task)
+                except asyncio.CancelledError as cancel_exc:
+                    cleanup_cancelled = cancel_exc
+                except Exception:  # noqa: BLE001
+                    break
+            if not release_task.cancelled():
+                with contextlib.suppress(Exception):
+                    release_task.result()
+
+            if cleanup_cancelled is not None:
+                raise cleanup_cancelled
+            if curr_task is not None and curr_task.cancelling() > entry_cancelling:
+                await asyncio.sleep(0)
 
     async def release(self, token: LeaseToken | str) -> bool:
         """释放由本治理器签发的算力租约。"""
@@ -1434,18 +1588,19 @@ class QoSGovernor:
         """记录成功调用并更新熔断状态与 RTT AIMD 窗口。"""
         self.circuit_breaker.record_success(compartment)
         if rtt_seconds is not None:
-            self.aimd.record_success(rtt_seconds)
+            self.aimd.record_success(rtt_seconds, compartment=compartment)
 
     async def record_success_async(self, compartment: CircuitCompartment | str, rtt_seconds: float) -> None:
         """Record successful model execution and update pool capacity."""
         self.circuit_breaker.record_success(compartment)
         ctx_state = _ACTIVE_REQUEST_SUCCESS.get()
         if self._redis is not None and ctx_state is not None and ctx_state.get("governor") is self:
-            self.aimd.record_success(rtt_seconds)
+            self.aimd.record_success(rtt_seconds, compartment=compartment)
             ctx_state["recorded"] = True
+            ctx_state["inflated"] = self.aimd.is_compartment_inflated(compartment)
             return
         try:
-            await self.aimd.record_success_async(rtt_seconds)
+            await self.aimd.record_success_async(rtt_seconds, compartment=compartment)
         except (RedisError, OSError):
             logger.warning("模型池 AIMD 更新失败: {}", self.redis_prefix)
 

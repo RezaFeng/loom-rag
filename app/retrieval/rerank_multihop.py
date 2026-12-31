@@ -14,7 +14,7 @@ import numpy as np
 
 from app.integrations.model_gateway import ModelGatewayClient
 from app.pipelines.contracts import QueryPlan, RecallHit
-from app.retrieval.text_tokens import compute_lexical_tf, tokenize_text
+from app.retrieval.text_tokens import compute_lexical_tf_cached, tokenize_text
 
 _DEFAULT_RERANKER_MODEL = "cross-encoder-default"
 _MAX_REMOTE_RERANK_CANDIDATES = 32
@@ -590,8 +590,8 @@ def rerank_mmr(
     span = max_score - min_score
     rel_arr = np.asarray([(s - min_score) / span if span > 1e-12 else 1.0 for s in scores], dtype=np.float64)
 
-    pinned_vecs = [compute_lexical_tf(hit.chunk.chunk_text) for hit in pinned]
-    cand_vecs = [compute_lexical_tf(hit.chunk.chunk_text) for hit in candidates]
+    pinned_vecs = [compute_lexical_tf_cached(hit.chunk.chunk_text) for hit in pinned]
+    cand_vecs = [compute_lexical_tf_cached(hit.chunk.chunk_text) for hit in candidates]
 
     vocab: dict[str, int] = {}
     for vec in cand_vecs:

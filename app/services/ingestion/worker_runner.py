@@ -12,9 +12,10 @@ import hashlib
 import inspect
 import json
 import os
+import socket
 import threading
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
@@ -40,7 +41,7 @@ from app.documents.window_runner import (
     RunCancelledError,
     WindowBudgetConfig,
 )
-from app.integrations.model_gateway import ModelGatewayClient
+from app.integrations.model_gateway import ModelGatewayClient, ModelGatewayHTTPError
 from app.integrations.qdrant import QdrantHybridVectorStore
 from app.integrations.qos import QoSGovernor
 from app.integrations.storage import RustFSClient
@@ -293,6 +294,217 @@ class PermanentIngestError(RuntimeError):
         super().__init__(detail)
         self.error_code = error_code
         self.detail = detail
+
+
+TRANSIENT_UPSTREAM_HTTP_STATUSES: frozenset[int] = frozenset({408, 429, 500, 502, 503, 504})
+PERMANENT_UPSTREAM_HTTP_STATUSES: frozenset[int] = frozenset({400, 401, 403, 404, 422})
+
+
+@dataclass(frozen=True, slots=True)
+class WorkerExceptionRoute:
+    """Worker 异常链按严格优先级分类后的路由结论。"""
+
+    kind: str
+    error_code: str = ""
+    detail: str = ""
+    retry_delay_seconds: int = 30
+    reason: str = ""
+
+
+def _is_timeout_boundary(exc: BaseException) -> bool:
+    """判断异常是否为超时边界（其 __context__ 中的 asyncio.CancelledError 为 wait_for/timeout 内部产物）。"""
+    if isinstance(exc, (TimeoutError, httpx.TimeoutException)):
+        return True
+    return isinstance(exc, CustomException) and (exc.status_code == 504 or exc.custom_code == 50401)
+
+
+def _iter_exception_chain_with_context(exc: BaseException) -> list[tuple[BaseException, bool]]:
+    """遍历异常及其 __cause__/__context__ 完整链路（带环路保护与超时上下文标记）。"""
+    chain: list[tuple[BaseException, bool]] = []
+    seen: set[int] = set()
+    stack: list[tuple[BaseException, bool]] = [(exc, _is_timeout_boundary(exc))]
+    while stack:
+        current, under_timeout = stack.pop()
+        obj_id = id(current)
+        if obj_id in seen:
+            continue
+        seen.add(obj_id)
+        chain.append((current, under_timeout))
+        child_under_timeout = under_timeout or _is_timeout_boundary(current)
+        ctx = getattr(current, "__context__", None)
+        if isinstance(ctx, BaseException) and id(ctx) not in seen:
+            stack.append((ctx, child_under_timeout))
+        cause = getattr(current, "__cause__", None)
+        if isinstance(cause, BaseException) and id(cause) not in seen:
+            stack.append((cause, child_under_timeout))
+    return chain
+
+
+def _iter_exception_chain(exc: BaseException) -> list[BaseException]:
+    """遍历异常及其 __cause__/__context__ 完整链路（带环路保护）。"""
+    return [item for item, _ in _iter_exception_chain_with_context(exc)]
+
+
+def _extract_upstream_http_status(exc: BaseException) -> int | None:
+    """提取上游 HTTP 异常状态码（忽略内部 CustomException 包装器）。"""
+    if isinstance(exc, CustomException):
+        return None
+    if isinstance(exc, httpx.HTTPStatusError):
+        resp = getattr(exc, "response", None)
+        code = getattr(resp, "status_code", None)
+        return int(code) if isinstance(code, int) else None
+    if isinstance(exc, ModelGatewayHTTPError):
+        return int(exc.status_code)
+    code = getattr(exc, "status_code", None)
+    if isinstance(code, int) and 100 <= code <= 599:
+        return code
+    return None
+
+
+def classify_worker_exception(exc: BaseException) -> WorkerExceptionRoute:
+    """按严格优先级遍历完整异常链，确定 Worker 路由策略。
+
+    优先级：
+    1. RunCancelledError -> cancelled
+    2. 非超时上下文的 asyncio.CancelledError -> coro_cancelled
+    3. WorkerFencedError -> fenced
+    4. QoSWeightError -> qos_weight (FAILED)
+    5. QoSDeferred -> qos_deferred (RETRY_WAIT，保留原始 reason 与 retry_after_seconds)
+    6. 上游永久 HTTP 400,401,403,404,422 -> permanent_http (FAILED，优先于 TransientIngestError 包装)
+    7. TransientIngestError / 超时 / 传输 / 连接 / 上游 408,429,500,502,503,504 / Haystack 504 节点超时 -> transient (RETRY_WAIT)
+    """
+    chain = _iter_exception_chain_with_context(exc)
+
+    # (1) 显式业务取消信号最高优先级，绝不作为临时故障重试
+    for item, _ in chain:
+        if isinstance(item, RunCancelledError):
+            return WorkerExceptionRoute(kind="cancelled", detail=item.detail)
+
+    # (2) 非超时上下文的协程取消 -> coro_cancelled（由调用方按 PG 真实状态判定或原样重抛）
+    #     under_timeout=True 的 CancelledError 为 asyncio.wait_for/asyncio.timeout 内部产物，绝不误判为取消
+    for item, under_timeout in chain:
+        if isinstance(item, asyncio.CancelledError) and not under_timeout:
+            return WorkerExceptionRoute(kind="coro_cancelled", detail=str(item) or "asyncio.CancelledError")
+
+    # (3) 围栏失效优先于一切写库行为，绝不覆盖运行状态
+    for item, _ in chain:
+        if isinstance(item, WorkerFencedError):
+            return WorkerExceptionRoute(kind="fenced", reason=item.reason, detail=str(item))
+
+    # (4) 权重超池上限不可重试，直接永久失败
+    for item, _ in chain:
+        if isinstance(item, QoSWeightError):
+            return WorkerExceptionRoute(
+                kind="qos_weight",
+                error_code="QOS_WEIGHT_EXCEEDS_CAPACITY",
+                detail=str(item),
+            )
+
+    # (5) QoSDeferred 严格保留原始 reason 与 retry_after_seconds
+    for item, _ in chain:
+        if isinstance(item, QoSDeferred):
+            reason = str(item.reason or "deferred").strip()
+            return WorkerExceptionRoute(
+                kind="qos_deferred",
+                error_code=f"QOS_{reason.upper()}",
+                detail=str(item),
+                retry_delay_seconds=max(1, int(item.retry_after_seconds)),
+                reason=reason,
+            )
+
+    # (6) 上游永久 HTTP 400/401/403/404/422 必须高于 TransientIngestError，防止包装后误入 RETRY_WAIT
+    for item, _ in chain:
+        http_status = _extract_upstream_http_status(item)
+        if http_status in PERMANENT_UPSTREAM_HTTP_STATUSES:
+            return WorkerExceptionRoute(
+                kind="permanent_http",
+                error_code=f"UPSTREAM_HTTP_{http_status}",
+                detail=str(item) or f"upstream HTTP {http_status}",
+            )
+
+    # (7) 临时可重试异常与上游 408/429/500/502/503/504 及 Haystack 504 节点超时
+    for item, _ in chain:
+        if isinstance(item, TransientIngestError):
+            return WorkerExceptionRoute(
+                kind="transient",
+                error_code=item.error_code,
+                detail=item.detail,
+                retry_delay_seconds=item.retry_delay_seconds,
+            )
+    for item, _ in chain:
+        if isinstance(item, (TimeoutError, httpx.TimeoutException)):
+            return WorkerExceptionRoute(
+                kind="transient",
+                error_code="UPSTREAM_TIMEOUT",
+                detail=str(item) or type(item).__name__,
+                retry_delay_seconds=30,
+            )
+        if isinstance(item, (httpx.TransportError, ConnectionError)):
+            return WorkerExceptionRoute(
+                kind="transient",
+                error_code="UPSTREAM_TRANSPORT_ERROR",
+                detail=str(item) or type(item).__name__,
+                retry_delay_seconds=30,
+            )
+        http_status = _extract_upstream_http_status(item)
+        if http_status in TRANSIENT_UPSTREAM_HTTP_STATUSES:
+            return WorkerExceptionRoute(
+                kind="transient",
+                error_code=f"UPSTREAM_HTTP_{http_status}",
+                detail=str(item) or f"upstream HTTP {http_status}",
+                retry_delay_seconds=30,
+            )
+        if isinstance(item, CustomException) and (item.status_code == 504 or item.custom_code == 50401):
+            return WorkerExceptionRoute(
+                kind="transient",
+                error_code="UPSTREAM_TIMEOUT",
+                detail=item.detail or str(item),
+                retry_delay_seconds=30,
+            )
+
+    # 常规业务永久失败或 CustomException
+    if isinstance(exc, PermanentIngestError):
+        return WorkerExceptionRoute(kind="permanent", error_code=exc.error_code, detail=exc.detail)
+    if isinstance(exc, CustomException):
+        return WorkerExceptionRoute(kind="permanent", error_code=f"HTTP_{exc.status_code}", detail=exc.detail)
+
+    return WorkerExceptionRoute(kind="unhandled", detail=str(exc))
+
+
+def resolve_llm_tagging_model_name(cfg: BaseConfig) -> str:
+    """严格解析 LLM 骨架打标模型名称（MODEL_LLM_TAGGING_NAME 优先，回退 MODEL_LLM_NAME，禁止占位符）。"""
+    tagging_model = str(getattr(cfg, "MODEL_LLM_TAGGING_NAME", "") or "").strip()
+    if tagging_model:
+        return tagging_model
+    return str(getattr(cfg, "MODEL_LLM_NAME", "") or "").strip()
+
+
+def merge_checkpoint_vision_metrics(dom: UnifiedDOM, exec_context: Mapping[str, Any]) -> dict[str, Any]:
+    """合并页面级与元素/图表级视觉指标，保留已有 vision_page 字段并合入 dom.metrics['vision_figure']。"""
+    merged: dict[str, Any] = dict(exec_context.get("_vision_metrics") or {})
+    raw_page = dom.metrics.get("vision") or dom.metrics.get("vision_page")
+    if isinstance(raw_page, Mapping):
+        for key, value in raw_page.items():
+            merged.setdefault(str(key), value)
+    raw_figure = dom.metrics.get("vision_figure")
+    if not isinstance(raw_figure, Mapping):
+        raw_figure = exec_context.get("_vision_figure_metrics")
+    if isinstance(raw_figure, Mapping):
+        for key, value in raw_figure.items():
+            k = str(key)
+            if k in merged and isinstance(merged[k], dict) and isinstance(value, Mapping):
+                merged[k] = {**merged[k], **dict(value)}
+            else:
+                merged[k] = value
+    return merged
+
+
+def extract_checkpoint_tagging_metrics(dom: UnifiedDOM, exec_context: Mapping[str, Any]) -> dict[str, Any]:
+    """提取持久化到 checkpoint_json['tagging_metrics'] 的骨架打标指标（含 model_name）。"""
+    raw = dom.metrics.get("tagging")
+    if not isinstance(raw, Mapping):
+        raw = exec_context.get("_tagging_metrics")
+    return dict(raw) if isinstance(raw, Mapping) else {}
 
 
 def build_isolated_checkpoint_key(build_uid: str, window_idx: int) -> str:
@@ -683,6 +895,7 @@ class _CachedCancelChecker:
         expected_epoch: int,
         worker_owner: str,
         fenced_event: asyncio.Event,
+        cancel_event: asyncio.Event | None = None,
         is_cancelled_callback: Callable[[], Awaitable[bool] | bool] | None = None,
         ttl_seconds: float = DEFAULT_CANCEL_CHECK_CACHE_TTL_SECONDS,
         monotonic_fn: Callable[[], float] = time.monotonic,
@@ -694,21 +907,24 @@ class _CachedCancelChecker:
         self._expected_epoch = expected_epoch
         self._worker_owner = worker_owner
         self._fenced_event = fenced_event
+        self._cancel_event = cancel_event
         self._is_cancelled_callback = is_cancelled_callback
         self._ttl_seconds = max(0.0, float(ttl_seconds))
         self._monotonic = monotonic_fn
         self._last_checked_at: float | None = None
         self._last_cancelled = False
 
-    async def is_cancelled_or_fenced(self) -> bool:
+    async def is_cancelled_or_fenced(self, *, force: bool = False) -> bool:
         if self._fenced_event.is_set() or self._last_cancelled:
             return True
         if self._is_cancelled_callback is not None:
             cb_val = self._is_cancelled_callback()
             if bool(await cb_val) if inspect.isawaitable(cb_val) else bool(cb_val):
+                if self._cancel_event is not None:
+                    self._cancel_event.set()
                 return True
         now = self._monotonic()
-        if self._last_checked_at is not None and (now - self._last_checked_at) < self._ttl_seconds:
+        if not force and self._last_checked_at is not None and (now - self._last_checked_at) < self._ttl_seconds:
             return False
         async with self._session_factory() as check_db:
             row = (
@@ -727,6 +943,8 @@ class _CachedCancelChecker:
             return True
         status_val, db_epoch, db_owner = row
         if status_val in {IngestRunStatus.CANCELLED.value, IngestRunStatus.SUPERSEDED.value}:
+            if self._cancel_event is not None:
+                self._cancel_event.set()
             self._last_cancelled = True
             return True
         if int(db_epoch or 0) != self._expected_epoch or db_owner != self._worker_owner:
@@ -764,7 +982,7 @@ async def run_ingest_worker_job(
     clock: Clock = default_clock,
 ) -> dict[str, Any]:
     """独立 Worker 单次入库执行完整编排入口（认领、周期心跳、有界窗口、隔离检查点、落盘与发布）。"""
-    resolved_worker_id = worker_id or f"celery-worker-{os.getpid()}"
+    resolved_worker_id = worker_id or f"celery-worker-{socket.gethostname()}-{os.getpid()}"
     cfg = settings or get_config()
     effective_budget = _clamp_window_budget(window_budget)
 
@@ -822,6 +1040,7 @@ async def run_ingest_worker_job(
 
     progress_state = _ProgressState(stage="loading_source", progress_pct=15)
     fenced_event = asyncio.Event()
+    cancel_event = asyncio.Event()
     fenced_reason: str = ""
     heartbeat_count = 0
     written_docpack_key: str | None = None
@@ -886,13 +1105,14 @@ async def run_ingest_worker_job(
         expected_epoch=epoch,
         worker_owner=resolved_worker_id,
         fenced_event=fenced_event,
+        cancel_event=cancel_event,
         is_cancelled_callback=is_cancelled_callback,
         ttl_seconds=DEFAULT_CANCEL_CHECK_CACHE_TTL_SECONDS,
     )
 
-    async def _is_cancelled_or_fenced() -> bool:
+    async def _is_cancelled_or_fenced(*, force: bool = False) -> bool:
         """检测外部取消回调、后台心跳围栏信号或带 1.5s 缓存的数据库 CANCELLED/SUPERSEDED 状态。"""
-        return await cancel_checker.is_cancelled_or_fenced()
+        return await cancel_checker.is_cancelled_or_fenced(force=force)
 
     async def _compensate_uncommitted_objects() -> None:
         """在未落盘构建中止或失栏时补偿删除本次写入的隔离 RustFS 对象。"""
@@ -1072,8 +1292,8 @@ async def run_ingest_worker_job(
             return cached_taxonomy_pool
 
         llm_tagging_enabled = bool(getattr(cfg, "KB_LLM_TAGGING_ENABLED", False))
-        tag_gateway = effective_gateway if llm_tagging_enabled else None
-        llm_tagging_model_name = str(getattr(cfg, "MODEL_LLM_TAGGING_NAME", "llm-tagging-default") or "llm-tagging-default")
+        llm_tagging_model_name = resolve_llm_tagging_model_name(cfg)
+        tag_gateway = effective_gateway if (llm_tagging_enabled and llm_tagging_model_name) else None
 
         ingest_handlers = build_ingest_handlers(
             doc_title=doc_title,
@@ -1127,20 +1347,12 @@ async def run_ingest_worker_job(
             "ontology_link_port": _ontology_link_port,
         }
 
-        try:
-            bundle, traces = await execute_pipeline(
-                compiled=compiled,
-                initial_input=source,
-                handlers=ingest_handlers,
-                context=exec_context,
-            )
-        except Exception as exc:
-            cause = exc.__cause__
-            while cause is not None:
-                if isinstance(cause, (QoSDeferred, QoSWeightError)):
-                    raise cause from None
-                cause = cause.__cause__
-            raise
+        bundle, traces = await execute_pipeline(
+            compiled=compiled,
+            initial_input=source,
+            handlers=ingest_handlers,
+            context=exec_context,
+        )
 
         if fenced_event.is_set():
             raise WorkerFencedError(fenced_reason or "fenced_after_pipeline")
@@ -1382,7 +1594,7 @@ async def run_ingest_worker_job(
                 )
             except IndexLeaseFencedError as exc:
                 raise WorkerFencedError(fenced_reason or str(exc)) from exc
-            except (QoSDeferred, QoSWeightError):
+            except (WorkerFencedError, RunCancelledError, QoSDeferred, QoSWeightError):
                 raise
             except EmbeddingIndexError as exc:
                 if exc.retryable:
@@ -1427,7 +1639,8 @@ async def run_ingest_worker_job(
             "docpack_object_key": docpack_object_key,
             "operator_traces": operator_traces,
             "window_checkpoints": list(window_checkpoints),
-            "vision_metrics": dict(exec_context.get("_vision_metrics") or {}),
+            "vision_metrics": merge_checkpoint_vision_metrics(dom, exec_context),
+            "tagging_metrics": extract_checkpoint_tagging_metrics(dom, exec_context),
             "repair_metrics": dict(exec_context.get("_repair_metrics") or {}),
             "ontology_metrics": dict(exec_context.get("_ontology_metrics") or {}),
         }
@@ -1525,70 +1738,11 @@ async def run_ingest_worker_job(
             "heartbeat_count": heartbeat_count,
             "checkpoint_metrics": checkpoint_store.metrics(),
         }
-    except WorkerFencedError as exc:
-        await _compensate_uncommitted_objects()
-        logger.warning(f"Worker 围栏中止执行: run_uid={run_uid}, epoch={epoch}, reason={exc.reason}")
-        return {
-            "status": "fenced",
-            "reason": exc.reason,
-            "doc_uid": doc_uid,
-            "run_uid": run_uid,
-            "build_uid": build_uid,
-            "epoch": epoch,
-            "heartbeat_count": heartbeat_count,
-        }
-    except RunCancelledError as exc:
-        await _compensate_uncommitted_objects()
-        logger.info(f"Worker 检测到协作取消信号并停止写入: run_uid={run_uid}, epoch={epoch}, detail={exc.detail}")
-        return {
-            "status": "cancelled",
-            "doc_uid": doc_uid,
-            "run_uid": run_uid,
-            "build_uid": build_uid,
-            "epoch": epoch,
-            "run_status": IngestRunStatus.CANCELLED.value,
-            "heartbeat_count": heartbeat_count,
-        }
-    except (TransientIngestError, QoSDeferred) as exc:
-        error_code = exc.error_code if isinstance(exc, TransientIngestError) else f"QOS_{exc.reason.upper()}"
-        detail = exc.detail if isinstance(exc, TransientIngestError) else str(exc)
-        await _compensate_uncommitted_objects()
-        async with session_factory() as fail_db:
-            await report_transient_failure(
-                fail_db,
-                tenant_id=tenant_id,
-                kb_id=kb_id,
-                run_uid=run_uid,
-                worker_owner=resolved_worker_id,
-                expected_epoch=epoch,
-                expected_build_uid=build_uid,
-                error_code=error_code,
-                error_detail=detail,
-                retry_delay_seconds=exc.retry_delay_seconds if isinstance(exc, TransientIngestError) else exc.retry_after_seconds,
-                actor=resolved_worker_id,
-                clock=clock,
-                auto_commit=True,
-            )
-        return {
-            "status": "retry_wait",
-            "doc_uid": doc_uid,
-            "run_uid": run_uid,
-            "build_uid": build_uid,
-            "epoch": epoch,
-            "run_status": IngestRunStatus.RETRY_WAIT.value,
-            "error_code": error_code,
-        }
-    except (PermanentIngestError, QoSWeightError, CustomException) as exc:
-        if isinstance(exc.__cause__, RunCancelledError) or isinstance(exc.__context__, RunCancelledError) or await _is_cancelled_or_fenced():
+    except (Exception, asyncio.CancelledError) as exc:
+        route = classify_worker_exception(exc)
+        if route.kind == "cancelled":
             await _compensate_uncommitted_objects()
-            detail_msg = (
-                exc.__cause__.detail
-                if isinstance(exc.__cause__, RunCancelledError)
-                else exc.__context__.detail
-                if isinstance(exc.__context__, RunCancelledError)
-                else str(exc)
-            )
-            logger.info(f"Worker 检测到协作取消信号并停止写入: run_uid={run_uid}, epoch={epoch}, detail={detail_msg}")
+            logger.info(f"Worker 检测到协作取消信号并停止写入: run_uid={run_uid}, epoch={epoch}, detail={route.detail}")
             return {
                 "status": "cancelled",
                 "doc_uid": doc_uid,
@@ -1598,40 +1752,175 @@ async def run_ingest_worker_job(
                 "run_status": IngestRunStatus.CANCELLED.value,
                 "heartbeat_count": heartbeat_count,
             }
-        await _compensate_uncommitted_objects()
-        if isinstance(exc, PermanentIngestError):
-            err_code = exc.error_code
-        elif isinstance(exc, QoSWeightError):
-            err_code = "QOS_WEIGHT_EXCEEDS_CAPACITY"
-        else:
-            err_code = f"HTTP_{exc.status_code}"
-        err_detail = exc.detail if isinstance(exc, (PermanentIngestError, CustomException)) else str(exc)
-        async with session_factory() as fail_db:
-            await fail_run_permanently(
-                fail_db,
-                tenant_id=tenant_id,
-                kb_id=kb_id,
-                run_uid=run_uid,
-                worker_owner=resolved_worker_id,
-                expected_epoch=epoch,
-                expected_build_uid=build_uid,
-                error_code=err_code,
-                error_detail=str(err_detail)[:2000],
-                stage=progress_state.stage,
-                actor=resolved_worker_id,
-                clock=clock,
-                auto_commit=True,
-            )
-        return {
-            "status": "failed",
-            "doc_uid": doc_uid,
-            "run_uid": run_uid,
-            "build_uid": build_uid,
-            "epoch": epoch,
-            "run_status": IngestRunStatus.FAILED.value,
-            "error_code": err_code,
-        }
-    except Exception:
+        if route.kind == "coro_cancelled":
+            await _compensate_uncommitted_objects()
+            await _is_cancelled_or_fenced(force=True)
+            if fenced_event.is_set():
+                logger.warning(f"Worker 围栏中止执行: run_uid={run_uid}, epoch={epoch}, reason={fenced_reason}")
+                return {
+                    "status": "fenced",
+                    "reason": fenced_reason or "fenced",
+                    "doc_uid": doc_uid,
+                    "run_uid": run_uid,
+                    "build_uid": build_uid,
+                    "epoch": epoch,
+                    "heartbeat_count": heartbeat_count,
+                }
+            if cancel_event.is_set():
+                logger.info(f"Worker 检测到协作取消信号并停止写入: run_uid={run_uid}, epoch={epoch}, detail={route.detail}")
+                return {
+                    "status": "cancelled",
+                    "doc_uid": doc_uid,
+                    "run_uid": run_uid,
+                    "build_uid": build_uid,
+                    "epoch": epoch,
+                    "run_status": IngestRunStatus.CANCELLED.value,
+                    "heartbeat_count": heartbeat_count,
+                }
+            raise
+        if route.kind == "fenced":
+            await _compensate_uncommitted_objects()
+            logger.warning(f"Worker 围栏中止执行: run_uid={run_uid}, epoch={epoch}, reason={route.reason}")
+            return {
+                "status": "fenced",
+                "reason": route.reason,
+                "doc_uid": doc_uid,
+                "run_uid": run_uid,
+                "build_uid": build_uid,
+                "epoch": epoch,
+                "heartbeat_count": heartbeat_count,
+            }
+        if route.kind in {"qos_deferred", "transient"}:
+            await _compensate_uncommitted_objects()
+            async with session_factory() as fail_db:
+                tr = await report_transient_failure(
+                    fail_db,
+                    tenant_id=tenant_id,
+                    kb_id=kb_id,
+                    run_uid=run_uid,
+                    worker_owner=resolved_worker_id,
+                    expected_epoch=epoch,
+                    expected_build_uid=build_uid,
+                    error_code=route.error_code,
+                    error_detail=str(route.detail)[:2000],
+                    retry_delay_seconds=route.retry_delay_seconds,
+                    actor=resolved_worker_id,
+                    clock=clock,
+                    auto_commit=True,
+                )
+                if not tr.applied:
+                    await _is_cancelled_or_fenced(force=True)
+                    db_status: str | None = None
+                    if not fenced_event.is_set() and not cancel_event.is_set():
+                        db_status = (
+                            await fail_db.execute(
+                                select(KbIngestRun.run_status).where(
+                                    KbIngestRun.tenant_id == tenant_id,
+                                    KbIngestRun.kb_id == kb_id,
+                                    KbIngestRun.run_uid == run_uid,
+                                ),
+                            )
+                        ).scalar_one_or_none()
+                    if not fenced_event.is_set() and (cancel_event.is_set() or db_status == IngestRunStatus.CANCELLED.value):
+                        logger.info(
+                            f"Worker 上报临时故障时检测到任务已取消: run_uid={run_uid}, epoch={epoch}, reason={tr.reason}",
+                        )
+                        return {
+                            "status": "cancelled",
+                            "doc_uid": doc_uid,
+                            "run_uid": run_uid,
+                            "build_uid": build_uid,
+                            "epoch": epoch,
+                            "run_status": IngestRunStatus.CANCELLED.value,
+                            "heartbeat_count": heartbeat_count,
+                        }
+                    fenced_msg = tr.reason or fenced_reason or "stale_owner_epoch_or_expired_lease"
+                    logger.warning(
+                        f"Worker 上报临时故障被 CAS 拒绝，转为围栏中止: run_uid={run_uid}, epoch={epoch}, reason={fenced_msg}",
+                    )
+                    return {
+                        "status": "fenced",
+                        "reason": fenced_msg,
+                        "doc_uid": doc_uid,
+                        "run_uid": run_uid,
+                        "build_uid": build_uid,
+                        "epoch": epoch,
+                        "heartbeat_count": heartbeat_count,
+                    }
+            res_payload: dict[str, Any] = {
+                "status": "retry_wait",
+                "doc_uid": doc_uid,
+                "run_uid": run_uid,
+                "build_uid": build_uid,
+                "epoch": epoch,
+                "run_status": IngestRunStatus.RETRY_WAIT.value,
+                "error_code": route.error_code,
+                "retry_delay_seconds": route.retry_delay_seconds,
+            }
+            if route.reason:
+                res_payload["reason"] = route.reason
+            return res_payload
+        if route.kind in {"qos_weight", "permanent_http", "permanent"}:
+            if fenced_event.is_set():
+                await _compensate_uncommitted_objects()
+                logger.warning(f"Worker 围栏中止执行: run_uid={run_uid}, epoch={epoch}, reason={fenced_reason}")
+                return {
+                    "status": "fenced",
+                    "reason": fenced_reason or "fenced",
+                    "doc_uid": doc_uid,
+                    "run_uid": run_uid,
+                    "build_uid": build_uid,
+                    "epoch": epoch,
+                    "heartbeat_count": heartbeat_count,
+                }
+            if route.kind == "permanent" and await _is_cancelled_or_fenced():
+                await _compensate_uncommitted_objects()
+                if fenced_event.is_set():
+                    return {
+                        "status": "fenced",
+                        "reason": fenced_reason or "fenced",
+                        "doc_uid": doc_uid,
+                        "run_uid": run_uid,
+                        "build_uid": build_uid,
+                        "epoch": epoch,
+                        "heartbeat_count": heartbeat_count,
+                    }
+                logger.info(f"Worker 检测到协作取消信号并停止写入: run_uid={run_uid}, epoch={epoch}, detail={route.detail}")
+                return {
+                    "status": "cancelled",
+                    "doc_uid": doc_uid,
+                    "run_uid": run_uid,
+                    "build_uid": build_uid,
+                    "epoch": epoch,
+                    "run_status": IngestRunStatus.CANCELLED.value,
+                    "heartbeat_count": heartbeat_count,
+                }
+            await _compensate_uncommitted_objects()
+            async with session_factory() as fail_db:
+                await fail_run_permanently(
+                    fail_db,
+                    tenant_id=tenant_id,
+                    kb_id=kb_id,
+                    run_uid=run_uid,
+                    worker_owner=resolved_worker_id,
+                    expected_epoch=epoch,
+                    expected_build_uid=build_uid,
+                    error_code=route.error_code,
+                    error_detail=str(route.detail)[:2000],
+                    stage=progress_state.stage,
+                    actor=resolved_worker_id,
+                    clock=clock,
+                    auto_commit=True,
+                )
+            return {
+                "status": "failed",
+                "doc_uid": doc_uid,
+                "run_uid": run_uid,
+                "build_uid": build_uid,
+                "epoch": epoch,
+                "run_status": IngestRunStatus.FAILED.value,
+                "error_code": route.error_code,
+            }
         await _compensate_uncommitted_objects()
         await record_unhandled_worker_crash(
             session_factory,
@@ -1660,17 +1949,24 @@ __all__ = [
     "DEFAULT_HEARTBEAT_INTERVAL_SECONDS",
     "DEFAULT_LEASE_TTL_SECONDS",
     "MAX_WINDOW_PAGES_HARD_LIMIT",
+    "PERMANENT_UPSTREAM_HTTP_STATUSES",
+    "TRANSIENT_UPSTREAM_HTTP_STATUSES",
     "BuildCheckpointStore",
     "CheckpointBinding",
     "PermanentIngestError",
     "PostPublishLexiconHook",
     "TransientIngestError",
     "WorkerClientPool",
+    "WorkerExceptionRoute",
     "WorkerFencedError",
     "build_isolated_checkpoint_key",
+    "classify_worker_exception",
     "close_worker_client_pool",
+    "extract_checkpoint_tagging_metrics",
     "get_worker_client_pool",
+    "merge_checkpoint_vision_metrics",
     "record_unhandled_worker_crash",
     "reset_worker_client_pool_after_fork",
+    "resolve_llm_tagging_model_name",
     "run_ingest_worker_job",
 ]
