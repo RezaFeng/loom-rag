@@ -1085,3 +1085,117 @@ def test_pr33_r2_p2_05_lexicon_broker_failure_releases_dedup_key(
             await eng.dispose()
 
     asyncio.run(_run())
+
+
+def test_pr33_r3_utc_tz_backfill_occupancy_redis_to_pg_failover_and_stale_supersede_notify(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PR33 R3: 验证 TZ=UTC 下回填占槽精确、Redis->PG 故障切换不双发、以及旧代际 QUEUED 取代发出槽位释放通知。"""
+    import os
+
+    from app.services.ingestion import mutations as ingestion_mutations_mod
+    from app.services.publication.mutations import release_side_task_lease
+
+    # 1) TZ=UTC 子进程实测：运行中的 KbBinding (lease_until = time.time() + 900) 必须准确计入 active_p2 == 1
+    tz_script = (
+        "import asyncio, json, tempfile, time\n"
+        "from pathlib import Path\n"
+        "from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine\n"
+        "from app.core.transitions import default_clock\n"
+        "from app.models.base import Base\n"
+        "from app.models.release import KbBinding\n"
+        "from app.services.publication.mutations import get_ingest_slot_occupancy\n"
+        "async def _run():\n"
+        "    with tempfile.TemporaryDirectory() as td:\n"
+        "        eng = create_async_engine(f'sqlite+aiosqlite:///{Path(td)/\"tz.db\"}', future=True)\n"
+        "        async with eng.begin() as c: await c.run_sync(Base.metadata.create_all)\n"
+        "        fac = async_sessionmaker(eng, expire_on_commit=False)\n"
+        "        now = default_clock()\n"
+        "        async with fac() as db:\n"
+        "            db.add(KbBinding(\n"
+        "                tenant_id='t', kb_id='k', active_release_code='v1', active_generation=1,\n"
+        "                backfill_generation=2, backfill_watermark_json={'status': 'running', 'lease_until': time.time() + 900},\n"
+        "                create_time=now, update_time=now, create_timestamp=1, update_timestamp=1, is_deleted=0, status=1,\n"
+        "            ))\n"
+        "            await db.commit()\n"
+        "            occ = await get_ingest_slot_occupancy(db)\n"
+        "        await eng.dispose()\n"
+        "        return list(occ)\n"
+        "print(json.dumps(asyncio.run(_run())))\n"
+    )
+    env_utc = {**os.environ, "TZ": "UTC"}
+    proc = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", tz_script],
+        cwd=str(REPO_ROOT),
+        env=env_utc,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+    assert json.loads(proc.stdout.strip().splitlines()[-1]) == [0, 1]
+
+    # 2) Redis 提交后切至 PG (redis_client=None) 不重复派发 + 3) reschedule_stale_generation_runs_in_tx 发出释放通知
+    async def _run() -> None:
+        eng, fac = await _make_sqlite_session_factory(tmp_path, "r3_failover_and_notify")
+        monkeypatch.setattr(db_session, "AsyncSessionLocal", fac)
+        cfg = BaseConfig(ENV="test", REDIS_ENABLED=False)
+        fake_redis = _FakeRedis()
+        sent_kwargs: list[dict[str, Any]] = []
+
+        async def _spy_send(task_name: str, *, kwargs: dict[str, Any] | None = None, queue: str, expires: Any = None, headers: Any = None) -> str:
+            del task_name, queue, expires, headers
+            sent_kwargs.append(dict(kwargs or {}))
+            return f"t-{len(sent_kwargs)}"
+
+        try:
+            r1 = await pg_dispatcher_mod.run_periodic_scheduler_tick(
+                state={},
+                settings=cfg,
+                redis_client=fake_redis,
+                send_task_fn=_spy_send,
+                now_epoch=fake_redis.now_epoch,
+            )
+            assert r1["orphan_gc"]["status"] == "dispatched"
+            assert len(sent_kwargs) == 1
+            async with fac() as db:
+                await release_side_task_lease(db, **sent_kwargs[-1])
+
+            # 模拟 1 秒后 Redis 不可用回退至 PG：PG 已同步双写冷却时间，必须保持 cooldown 绝不双发
+            r2 = await pg_dispatcher_mod.run_periodic_scheduler_tick(
+                state={},
+                settings=cfg,
+                redis_client=None,
+                send_task_fn=_spy_send,
+                now_epoch=fake_redis.now_epoch + 1.0,
+            )
+            assert r2["orphan_gc"]["status"] == "cooldown"
+            assert len(sent_kwargs) == 1
+
+            # 3) reschedule_stale_generation_runs_in_tx 取代 QUEUED 任务必须触发 notify_ingest_slot_freed_in_tx
+            notified: list[str] = []
+
+            async def _spy_notify(_db: Any, run_uid: str) -> None:
+                notified.append(run_uid)
+
+            monkeypatch.setattr(ingestion_mutations_mod, "notify_ingest_slot_freed_in_tx", _spy_notify)
+            async with fac() as db:
+                stale_uid, _ = await _seed_ingest_run_and_outbox(db, tenant_id="t-stale", priority=QoSPriority.P2_BULK)
+                await db.commit()
+            async with fac() as db:
+                rescheduled = await ingestion_mutations_mod.reschedule_stale_generation_runs_in_tx(
+                    db,
+                    tenant_id="t-stale",
+                    kb_id="kb-pr33",
+                    target_generation=2,
+                    target_release_code="rel-v2",
+                    limit=10,
+                )
+                await db.commit()
+            assert len(rescheduled) == 1
+            assert stale_uid in notified
+        finally:
+            await eng.dispose()
+
+    asyncio.run(_run())

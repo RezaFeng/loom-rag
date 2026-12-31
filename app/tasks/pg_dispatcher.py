@@ -54,6 +54,7 @@ from app.services.publication.mutations import (
     is_periodic_cadence_due_in_pg,
     release_periodic_cadence_in_pg,
     release_side_task_lease,
+    sync_periodic_cadence_cooldown_in_pg,
     try_acquire_side_task_lease,
 )
 from app.services.publication.transitions import activate_due_pending_effective_documents
@@ -439,7 +440,7 @@ async def _commit_periodic_cadence(
     effective_redis: Any | None,
     now_epoch: float,
 ) -> None:
-    """两阶段周期防重第 2 步：发送成功后原子提交完整周期冷却键，避免发送前崩溃导致丢失整周期。"""
+    """两阶段周期防重第 2 步：发送成功后原子提交完整周期冷却键，并双写 PG 冷却截止时间以抗 Redis 故障切换。"""
     if backend == "redis" and effective_redis is not None:
         try:
             await _redis_compare_and_commit(
@@ -449,9 +450,18 @@ async def _commit_periodic_cadence(
                 f"committed:{token}",
                 max(1000, int(interval_seconds * 1000)),
             )
-            return
         except RedisError as exc:
             logger.warning(f"周期调度 Redis 提交冷却失败，同步记录至 PG: key={cadence_key}, err={exc}")
+        with contextlib.suppress(Exception):
+            async with db_session.AsyncSessionLocal() as db:
+                await sync_periodic_cadence_cooldown_in_pg(
+                    db,
+                    cadence_key=cadence_key,
+                    token=token,
+                    interval_seconds=interval_seconds,
+                    now_epoch=now_epoch,
+                )
+        return
     async with db_session.AsyncSessionLocal() as db:
         await commit_periodic_cadence_in_pg(
             db,

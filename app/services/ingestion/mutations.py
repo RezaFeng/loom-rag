@@ -111,6 +111,7 @@ async def reschedule_stale_generation_runs_in_tx(
 
     rescheduled: list[tuple[str, str]] = []
     for stale in stale_runs:
+        was_queued = stale.run_status == IngestRunStatus.QUEUED.value
         new_run_uid = generate_uuid7()
         cas_res = cast(
             CursorResult[Any],
@@ -134,12 +135,13 @@ async def reschedule_stale_generation_runs_in_tx(
                     revision=KbIngestRun.revision + 1,
                     update_time=now,
                     update_timestamp=now_ts,
-                ),
+                )
+                .execution_options(synchronize_session=False),
             ),
         )
         if (cas_res.rowcount or 0) != 1:
             continue
-        if stale.run_status == IngestRunStatus.QUEUED.value:
+        if was_queued:
             await notify_ingest_slot_freed_in_tx(db, stale.run_uid)
 
         existing_target = (

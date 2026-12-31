@@ -10,6 +10,7 @@ from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, cast
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import (
     Boolean,
@@ -71,6 +72,19 @@ _CLAUSE_ARTICLE_RE = re.compile(r"第\s*(\d+(?:\.\d+)*)\s*条")
 _CLAUSE_SECTION_RE = re.compile(r"(?:^|>\s*|第\s*)(\d+\.\d+(?:\.\d+)*)")
 _EVIDENCE_INSERT_BATCH_SIZE = 1000
 _MAX_BIND_PARAMS_PER_STATEMENT = 32000
+_SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
+
+
+def _shanghai_naive_to_epoch(dt: datetime) -> float:
+    """将无时区上海本地时间转为真实 Unix UTC 秒，避免 TZ=UTC 容器中偏移 +8 小时。"""
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=_SHANGHAI_TZ).timestamp()
+    return dt.timestamp()
+
+
+def _epoch_to_shanghai_naive(epoch_seconds: float) -> datetime:
+    """将真实 Unix UTC 秒转为无时区上海本地时间。"""
+    return datetime.fromtimestamp(float(epoch_seconds), tz=_SHANGHAI_TZ).replace(tzinfo=None)
 
 
 def _session_dialect_name(db: AsyncSession) -> str:
@@ -893,7 +907,7 @@ async def get_ingest_slot_occupancy(
 ) -> tuple[int, int]:
     """以单条 SQL 语句快照统计当前活跃槽位 `(active_p1, active_p2)`（入库 RUNNING/已派发 QUEUED + 活跃回填 + 旁路任务租约）。"""
     now = normalize_clock_time(clock())
-    now_epoch = now.timestamp()
+    now_epoch = _shanghai_naive_to_epoch(now)
 
     newer = aliased(KbOutboxEvent)
     latest = (
@@ -1225,8 +1239,8 @@ async def claim_periodic_cadence_in_pg(
     if is_pg:
         await db.execute(text("SELECT pg_advisory_xact_lock(1802, 2)"))
 
-    now = normalize_clock_time(clock()) if now_epoch is None else normalize_clock_time(datetime.fromtimestamp(float(now_epoch), tz=now_tz()))
-    now_ts = int(now.timestamp())
+    now = normalize_clock_time(clock()) if now_epoch is None else _epoch_to_shanghai_naive(now_epoch)
+    now_ts = int(_shanghai_naive_to_epoch(now))
     dedup_key = f"periodic_cadence:{cadence_key}"
 
     row_stmt = select(KbOutboxEvent).where(KbOutboxEvent.dedup_key == dedup_key)
@@ -1296,8 +1310,8 @@ async def commit_periodic_cadence_in_pg(
     if is_pg:
         await db.execute(text("SELECT pg_advisory_xact_lock(1802, 2)"))
 
-    now = normalize_clock_time(clock()) if now_epoch is None else normalize_clock_time(datetime.fromtimestamp(float(now_epoch), tz=now_tz()))
-    now_ts = int(now.timestamp())
+    now = normalize_clock_time(clock()) if now_epoch is None else _epoch_to_shanghai_naive(now_epoch)
+    now_ts = int(_shanghai_naive_to_epoch(now))
     dedup_key = f"periodic_cadence:{cadence_key}"
     next_due = now + timedelta(seconds=max(1.0, float(interval_seconds)))
 
@@ -1337,8 +1351,8 @@ async def release_periodic_cadence_in_pg(
     if is_pg:
         await db.execute(text("SELECT pg_advisory_xact_lock(1802, 2)"))
 
-    now = normalize_clock_time(clock()) if now_epoch is None else normalize_clock_time(datetime.fromtimestamp(float(now_epoch), tz=now_tz()))
-    now_ts = int(now.timestamp())
+    now = normalize_clock_time(clock()) if now_epoch is None else _epoch_to_shanghai_naive(now_epoch)
+    now_ts = int(_shanghai_naive_to_epoch(now))
     dedup_key = f"periodic_cadence:{cadence_key}"
 
     result = cast(
@@ -1364,6 +1378,69 @@ async def release_periodic_cadence_in_pg(
     return (result.rowcount or 0) == 1
 
 
+async def sync_periodic_cadence_cooldown_in_pg(
+    db: AsyncSession,
+    *,
+    cadence_key: str,
+    token: str,
+    interval_seconds: float,
+    now_epoch: float | None = None,
+    clock: Clock = default_clock,
+) -> None:
+    """Redis 周期提交成功后同步双写 PG 冷却截止时间，确保 Redis 故障切换至 PG 时不重复派发。"""
+    is_pg = await _is_postgresql(db)
+    if is_pg:
+        await db.execute(text("SELECT pg_advisory_xact_lock(1802, 2)"))
+
+    now = normalize_clock_time(clock()) if now_epoch is None else _epoch_to_shanghai_naive(now_epoch)
+    now_ts = int(_shanghai_naive_to_epoch(now))
+    dedup_key = f"periodic_cadence:{cadence_key}"
+    next_due = now + timedelta(seconds=max(1.0, float(interval_seconds)))
+
+    row_stmt = select(KbOutboxEvent).where(KbOutboxEvent.dedup_key == dedup_key)
+    if is_pg:
+        row_stmt = row_stmt.with_for_update()
+    row = (await db.execute(row_stmt)).scalar_one_or_none()
+    if row is None:
+        db.add(
+            KbOutboxEvent(
+                tenant_id="_system",
+                kb_id="_scheduler",
+                doc_uid="00000000-0000-0000-0000-000000000000",
+                doc_version=1,
+                build_uid=None,
+                dispatch_run_uid=None,
+                dispatch_token=token,
+                dedup_key=dedup_key,
+                event_type=OutboxEventType.SIDE_TASK_LEASE.value,
+                payload_json={"cadence_key": cadence_key, "phase": "committed"},
+                target_mask=0,
+                done_mask=0,
+                target_status=OutboxTargetStatus.DELIVERED.value,
+                locked_until=None,
+                next_retry_at=next_due,
+                retry_count=0,
+                create_time=now,
+                update_time=now,
+                create_timestamp=now_ts,
+                update_timestamp=now_ts,
+                is_deleted=0,
+                status=1,
+            ),
+        )
+    else:
+        existing_due = normalize_clock_time(row.next_retry_at) if row.next_retry_at is not None else None
+        if existing_due is None or next_due > existing_due:
+            row.dispatch_token = token
+            row.target_status = OutboxTargetStatus.DELIVERED.value
+            row.locked_until = None
+            row.next_retry_at = next_due
+            row.payload_json = {"cadence_key": cadence_key, "phase": "committed"}
+            row.update_time = now
+            row.update_timestamp = now_ts
+    await db.commit()
+
+
 async def is_periodic_cadence_due_in_pg(
     db: AsyncSession,
     *,
@@ -1372,7 +1449,7 @@ async def is_periodic_cadence_due_in_pg(
     clock: Clock = default_clock,
 ) -> bool:
     """只读检查 PG 周期调度记录是否已过冷却期。"""
-    now = normalize_clock_time(clock()) if now_epoch is None else normalize_clock_time(datetime.fromtimestamp(float(now_epoch), tz=now_tz()))
+    now = normalize_clock_time(clock()) if now_epoch is None else _epoch_to_shanghai_naive(now_epoch)
     row = (
         await db.execute(
             select(KbOutboxEvent.locked_until, KbOutboxEvent.next_retry_at).where(
@@ -1386,13 +1463,6 @@ async def is_periodic_cadence_due_in_pg(
     if locked_until is not None and normalize_clock_time(locked_until) > now:
         return False
     return not (next_retry_at is not None and normalize_clock_time(next_retry_at) > now)
-
-
-def now_tz() -> Any:
-    """返回标准 UTC 时区对象，避免函数内重复导入。"""
-    from datetime import UTC
-
-    return UTC
 
 
 async def claim_pending_ingest_outbox_unified(
@@ -2677,6 +2747,7 @@ __all__ = [
     "settle_ingest_dispatch_claim",
     "settle_ingest_dispatch_claims_batch",
     "stage_build_artifacts_in_tx",
+    "sync_periodic_cadence_cooldown_in_pg",
     "try_acquire_side_task_lease",
     "update_build_chunk_evidence_tags_in_tx",
     "update_build_metadata_in_tx",
