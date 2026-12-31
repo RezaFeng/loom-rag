@@ -6,7 +6,7 @@
 
 ## 1. 镜像与进程拓扑（全部锁定 `sha256` 摘要，禁止 `:latest`）
 
-应用侧使用单一镜像 `loom-rag:pr20-local`（由仓库根目录 [Dockerfile](../Dockerfile) 构建，基础镜像锁定为 `python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64` 与 `ghcr.io/astral-sh/uv:0.11.16@sha256:88bc6eb1ccd4b82efd0e1b530caffabddf50dc2bf612e66c14ea25b8ee8a4d3d`；构建期执行 `scripts/pr02_runtime.py verify-lockfile` 强校验已安装依赖与 `uv.lock` 一致并写入 `/app/BUILD_METADATA.json`），通过 [docker-compose.yml](../docker-compose.yml) 启动 4 个基础服务与 7 个独立应用进程角色。
+应用侧使用单一镜像 `loom-rag:pr20-local`（由仓库根目录 [Dockerfile](../Dockerfile) 构建，基础镜像锁定为 `python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64` 与 `ghcr.io/astral-sh/uv:0.11.16@sha256:88bc6eb1ccd4b82efd0e1b530caffabddf50dc2bf612e66c14ea25b8ee8a4d3d`；构建期执行 `scripts/pr02_runtime.py verify-lockfile` 强校验已安装依赖与 `uv.lock` 一致并写入 `/app/BUILD_METADATA.json`），通过 [docker-compose.yml](../docker-compose.yml) 启动 4 个基础服务、1 个一次性初始化任务与 3 个常驻 Python 应用容器（总计 7 个常驻容器）。
 
 ### 1.1 基础设施服务
 
@@ -25,11 +25,8 @@
 | --- | --- | --- | --- |
 | `init` | `python scripts/pr02_runtime.py bootstrap` | 一次性初始化：配置预检、Alembic 升级、创建 RustFS 三桶、校验 Qdrant/Redis | 无 |
 | `api` | `uvicorn app.main:app --host 0.0.0.0 --port 8080` | 在线 HTTP/MCP/Dify 接口与 `/console/` 静态托管；禁止后台接管解析 | `28080 -> 8080` |
-| `worker-p1` | `celery -A app.tasks.celery_app:celery_app worker -Q p1_fasttrack --autoscale=2,1 -l info -n worker-p1@%h` | P1 交互式实时入库队列消费者 | 无 |
-| `worker-p2` | `celery -A app.tasks.celery_app:celery_app worker -Q p2_bulk --autoscale=2,1 -l info -n worker-p2@%h` | P2 批量导入与回填队列消费者 | 无 |
-| `worker-maintenance` | `celery -A app.tasks.celery_app:celery_app worker -Q maintenance -c 1 -l info -n worker-maint@%h` | 运维巡检、对账、孤儿清理与队列探针消费者 | 无 |
-| `beat` | `celery -A app.tasks.celery_app:celery_app beat -l info` | 周期性调度对象巡检至 `maintenance` 队列 | 无 |
-| `pg-dispatcher` | `python -m app.tasks.pg_dispatcher` | 独立 PG 事务发件箱与对账轮询守护进程 | 无 |
+| `worker` | `celery -A app.tasks.celery_app:celery_app worker -Q p1_fasttrack,p2_bulk,maintenance --autoscale=${CELERY_WORKER_AUTOSCALE:-4,1} -Ofair --prefetch-multiplier=1 -l info -n worker@%h` | 统一 Celery prefork 执行池，消费全部 3 条逻辑队列，原生支持 `--scale worker=N` | 无 |
+| `pg-dispatcher` | `python -m app.tasks.pg_dispatcher` | 独立轻量 PG 控制面守护进程：Guard-Channel 统一准入派发（`N1+N2<=C, N2<=C-R`）、发件箱投递、对账与周期调度（10s 回填、3600s 孤儿清理），零解析栈导入 | 无 |
 
 ---
 
@@ -138,7 +135,16 @@ uv run --no-sync --offline python scripts/pr02_runtime.py verify-console-browser
   --url http://127.0.0.1:28080/console/
 ```
 
-### 4.4 重启（保留数据）、停止与隔离清理
+### 4.4 本地联调叠加层（`docker-compose.dev.yml`）与生产构建区分
+
+| 场景 | Compose 文件与环境变量 | 何时需重建镜像 | 日常重启命令 |
+| --- | --- | --- | --- |
+| **本地开发联调** | `-f docker-compose.yml -f docker-compose.dev.yml --env-file .env.compose.local`（`.env.compose.local` 已加入 `.gitignore`） | 仅首次启动、修改 `pyproject.toml`/`uv.lock` 依赖或新增迁移时构建（可用 `--build-context prebuilt_venv=./.venv` 离线打包） | 改了 `app/`、`pipelines/` 或 `web/dist/` 直接 `restart api worker pg-dispatcher`（2 秒生效，不重建镜像、不重启数据卷） |
+| **生产与离线交付** | 仅 `-f docker-compose.yml --env-file .env.compose`（**禁止叠加 `docker-compose.dev.yml`**） | 每次代码、流水线或前端发布均须重新构建并导出锁定镜像 | `docker compose --env-file .env.compose -f docker-compose.yml up -d --no-build --remove-orphans` |
+
+> 宿主机配置了 `HTTP_PROXY` 时，本地验活命令需加 `--noproxy '*'`，例如：`curl -fsS --noproxy '*' http://127.0.0.1:28080/v1/health/ready`。
+
+### 4.5 重启（保留数据）、停止与隔离清理
 
 ```bash
 # 仅重启应用或全栈（保留 pg19_data / redis_data / rustfs_data / qdrant_data）
@@ -158,7 +164,7 @@ docker compose -p ragpro_pr02 down -v
 
 | 注入场景 | 注入命令 | 预期表现 | 恢复命令与验收 |
 | --- | --- | --- | --- |
-| 停止 Beat 与三队列 Worker 验证无 API 接管（PR02-AC03） | `docker compose -p ragpro_pr02 stop beat worker-p1 worker-p2 worker-maintenance` | 停止 `beat` 隔离周期噪声后，派发探针或上传文档返回 `202`，`queue-depth` 深度精确锁定；重启 `api` 或启动第二实例后三队列深度完全不变、无 `api-inline` 执行 | `docker compose -p ragpro_pr02 start worker-p1 worker-p2 worker-maintenance beat`，三队列深度回落至 `0` |
+| 停止 Worker 与控制面验证无 API 接管（PR02-AC03） | `docker compose -p ragpro_pr02 stop pg-dispatcher worker` | 停止 `pg-dispatcher` 与统一 `worker` 隔离周期噪声后，派发探针或上传文档返回 `202`，`queue-depth` 深度精确锁定；重启 `api` 或启动第二实例后三队列深度完全不变、无 `api-inline` 执行 | `docker compose -p ragpro_pr02 start worker pg-dispatcher`，三队列深度回落至 `0` |
 | 停止 PostgreSQL | `docker compose -p ragpro_pr02 stop postgres` | `/v1/health/live` 保持 `200`；`/v1/health/ready` 返回 `503`（`code=50310`），标注 `database` 不可用及受损能力 | `docker compose -p ragpro_pr02 start postgres`，恢复后 `/v1/health/ready` 返回 `200` |
 | 停止 Redis | `docker compose -p ragpro_pr02 stop redis` | `/v1/health/live` 为 `200`；`/v1/health/ready` 返回 `503`（`code=50310`），标注 `redis` 不可用 | `docker compose -p ragpro_pr02 start redis`，恢复后 `/v1/health/ready` 返回 `200` |
 | 停止 RustFS | `docker compose -p ragpro_pr02 stop rustfs` | `/v1/health/live` 为 `200`；`/v1/health/ready` 返回 `503`（`code=50310`），标注 `rustfs` 不可用 | `docker compose -p ragpro_pr02 start rustfs`，恢复后 `/v1/health/ready` 返回 `200` |
@@ -172,7 +178,7 @@ docker compose -p ragpro_pr02 down -v
 
 ## PR23 升级、回填切换与恢复
 
-1. **升级前冻结与备份**：升级前停止旧 Worker 与 Beat，使用 `pg_dump -Fc` 备份 PostgreSQL，保留 RustFS 对象与存量卷快照。
+1. **升级前冻结与备份**：升级前停止旧 Worker 与 `pg-dispatcher`，使用 `pg_dump -Fc` 备份 PostgreSQL，保留 RustFS 对象与存量卷快照。
 2. **数据库迁移**：执行 `alembic upgrade head` 与 `alembic check`，生成按构建隔离的在线证据表 `kb_chunk_evidences` 及热路径性能索引（当前迁移头 `0016_pr25_perf_indexes`）。
 3. **代际切换与回填**：新知识库默认绑定 `vector_provider=qdrant`；存量历史方案通过 `POST /v1/admin/kbs/{kb_id}/releases` 提交 `vector_provider=qdrant` 新方案，`POST /v1/releases/backfill` 从 RustFS DocPack 离线重建并双写 Qdrant + `kb_chunk_evidences`，全部构建通过双目标核验且 `GET /v1/releases/backfill` 就绪后，调用 `POST /v1/releases/switch` 完成代际切换。
 4. **严格语义模式与回滚**：仅在允许语义模型故障时自动降级到稀疏召回的场景设置 `index_contract.allow_lexical_fallback=true`；若设为 `false`，嵌入模型不可用时在线检索严格返回 `503` 拒绝静默降级。回退上一版本应用时须同时恢复升级前匹配的 PG 与索引快照。

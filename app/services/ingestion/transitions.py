@@ -56,6 +56,7 @@ from app.services.publication.mutations import (
     allocate_staging_build,
     discard_unreleased_build,
     enqueue_outbox_event_in_tx,
+    notify_ingest_slot_freed_in_tx,
 )
 from app.utils.uuid_tools import generate_uuid7
 
@@ -992,6 +993,7 @@ async def fail_run_permanently(
         trace_id=trace_id,
         auto_commit=False,
     )
+    await notify_ingest_slot_freed_in_tx(db, run_uid)
 
     if auto_commit:
         await db.commit()
@@ -1113,6 +1115,7 @@ async def report_transient_failure(
         trace_id=trace_id,
         auto_commit=False,
     )
+    await notify_ingest_slot_freed_in_tx(db, run_uid)
 
     if auto_commit:
         await db.commit()
@@ -1307,6 +1310,7 @@ async def reclaim_expired_attempt(
         trace_id=trace_id,
         auto_commit=False,
     )
+    await notify_ingest_slot_freed_in_tx(db, run_uid)
 
     if auto_commit:
         await db.commit()
@@ -1479,6 +1483,7 @@ async def record_worker_crash_attempt(
         trace_id=trace_id,
         auto_commit=False,
     )
+    await notify_ingest_slot_freed_in_tx(db, run_uid)
 
     if auto_commit:
         await db.commit()
@@ -1868,6 +1873,8 @@ async def cancel_or_supersede_run(
         trace_id=trace_id,
         auto_commit=False,
     )
+    if current_status == IngestRunStatus.RUNNING.value:
+        await notify_ingest_slot_freed_in_tx(db, run_uid)
 
     if auto_commit:
         await db.commit()

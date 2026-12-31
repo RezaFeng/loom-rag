@@ -2,21 +2,18 @@
 # @Time    : 2026-12-24 17:25:00
 # @Author  : yangyuexiong
 # @File    : ingest_tasks.py
-"""薄 Celery 任务入口：严格 ID-only 协议反序列化与领域用例委派（严禁直接写 ORM 或操作事务）。"""
+"""薄 Celery Worker 任务执行入口：严格 ID-only 协议反序列化与领域用例委派（严禁直接写 ORM 或操作事务）。"""
 
-import asyncio
 import json
 import os
 from collections.abc import Mapping
 from typing import Any
 
 from celery.app.task import Task as CeleryTask
-from kombu.exceptions import ChannelError, OperationalError
 from loguru import logger
 from redis.exceptions import RedisError
 
 from app.core.config import BaseConfig, get_config
-from app.core.enums import QoSPriority
 from app.core.executor import run_in_sync_executor
 from app.core.telemetry import (
     bind_trace_context,
@@ -34,24 +31,14 @@ from app.integrations.storage import RustFSClient
 from app.integrations.vector_store import HybridVectorStore
 from app.integrations.vision_spi import VisionProviderRegistry
 from app.services.document_service import reconcile_orphan_objects
-from app.services.ingestion.dispatcher import (
-    IngestDispatchMessage,
-    dispatch_pending_ingest_outbox,
-    reconcile_ingest_runs,
-)
+from app.services.ingestion.dispatcher import IngestDispatchMessage
 from app.services.ingestion.worker_runner import (
     PostPublishLexiconHook,
-    WorkerClientPool,
-    get_worker_client_pool,
     run_ingest_worker_job,
 )
 from app.services.operations.service import apply_persisted_qos_policy_readonly
-from app.services.publication.delivery import (
-    claim_pending_outbox_batch,
-    dispatch_single_outbox_event,
-)
-from app.services.publication.transitions import activate_due_pending_effective_documents
 from app.services.releases import run_backfill_batch
+from app.services.runtime_clients import WorkerClientPool, get_worker_client_pool
 from app.services.vocabulary import extract_document_synonym_candidates
 from app.tasks.celery_app import (
     BEAT_TASK_RECONCILE_ORPHAN_OBJECTS,
@@ -64,6 +51,8 @@ from app.tasks.celery_app import (
     celery_app,
     run_in_worker_loop,
 )
+
+_LEXICON_DEDUP_TTL_SECONDS = 300
 
 
 def _run_async(coro: Any) -> Any:
@@ -295,138 +284,6 @@ def dispatch_queue_probe(
     return str(async_result.id)
 
 
-async def dispatch_ingest_message(message: IngestDispatchMessage) -> str:
-    """将已校验的 ID-only IngestDispatchMessage 投递到对应优先级 Celery 队列。"""
-    trace_headers = {
-        "trace_id": get_bound_trace_id() or "",
-        "request_id": get_bound_request_id() or "",
-    }
-    try:
-        result = await run_in_sync_executor(
-            run_ingest_task.apply_async,
-            kwargs={"payload": message.to_payload()},
-            queue=message.queue,
-            headers=trace_headers,
-            retry=False,
-        )
-    except (OperationalError, RedisError, OSError, TimeoutError) as exc:
-        raise ConnectionError("Celery Broker 投递失败") from exc
-    return str(result.id)
-
-
-async def dispatch_ingest_outbox_async(
-    batch_size: int = 50,
-    lease_seconds: int = 15,
-) -> dict[str, Any]:
-    """委派至 ingestion.dispatcher 认领 DISPATCH_INGEST 发件箱并在事务外投递 ID-only 消息。"""
-    cfg = get_config()
-    governor = _resolve_worker_qos_governor(cfg)
-    deferred = await governor.bulk_deferral()
-    return await dispatch_pending_ingest_outbox(
-        db_session.AsyncSessionLocal,
-        dispatch_fn=dispatch_ingest_message,
-        batch_size=batch_size,
-        lease_seconds=lease_seconds,
-        p1_in_flight=max(1, cfg.KB_DISPATCH_P1_IN_FLIGHT),
-        p2_in_flight=max(1, cfg.KB_DISPATCH_P2_IN_FLIGHT),
-        allow_bulk=deferred is None,
-    )
-
-
-def _idle_ingest_priorities() -> frozenset[QoSPriority]:
-    """Inspect each Redis queue, including the transport's priority shards."""
-    idle: set[QoSPriority] = set()
-    with celery_app.connection_for_read() as connection:
-        for priority in (QoSPriority.P1_FASTTRACK, QoSPriority.P2_BULK):
-            with connection.channel() as channel:
-                try:
-                    if channel.queue_declare(queue=priority.value, passive=True)[1] == 0:
-                        idle.add(priority)
-                except ChannelError as exc:
-                    if str(exc.reply_code) != "404":
-                        raise
-                    idle.add(priority)
-    return frozenset(idle)
-
-
-async def reconcile_stale_documents_async(
-    stale_timeout_seconds: int = 60,
-    batch_size: int = 50,
-) -> dict[str, Any]:
-    """委派至 ingestion.dispatcher 执行统一对账循环（过期租约回收、到期重试与滞留 QUEUED 补投）。"""
-    try:
-        idle_priorities = await run_in_sync_executor(_idle_ingest_priorities)
-    except (ChannelError, OperationalError, RedisError, OSError, TimeoutError) as exc:
-        logger.warning("无法确认入库队列深度，暂缓已投递任务的补投: {}", type(exc).__name__)
-        idle_priorities = frozenset()
-
-    reconcile_summary = await reconcile_ingest_runs(
-        db_session.AsyncSessionLocal,
-        batch_size=batch_size,
-        stale_queued_seconds=stale_timeout_seconds,
-        idle_priorities=idle_priorities,
-    )
-    async with db_session.AsyncSessionLocal() as db:
-        activation_summary = await activate_due_pending_effective_documents(db)
-    reconcile_summary["activated_pending_effective"] = len(activation_summary.activated)
-    return reconcile_summary
-
-
-async def dispatch_outbox_batch_async(
-    batch_size: int = 50,
-    lease_seconds: int = 30,
-    *,
-    max_concurrency: int = 16,
-    vector_store: HybridVectorStore | None = None,
-    storage_client: RustFSClient | None = None,
-    model_gateway: ModelGatewayClient | None = None,
-    settings: BaseConfig | None = None,
-) -> dict[str, Any]:
-    """异步批量认领并以有界并发派发非 DISPATCH_INGEST 事务发件箱事件（每项独立会话，复用进程池客户端）。"""
-    cfg = settings or get_config()
-    pool = _resolve_worker_pool(cfg)
-    effective_store = vector_store if vector_store is not None else pool.get_vector_store()
-    effective_storage = storage_client if storage_client is not None else pool.get_storage_client()
-    effective_gateway = model_gateway if model_gateway is not None else pool.get_model_gateway()
-    http_client = pool.get_webhook_http_client()
-
-    async with db_session.AsyncSessionLocal() as db:
-        events = await claim_pending_outbox_batch(
-            db,
-            batch_size=batch_size,
-            lease_seconds=lease_seconds,
-        )
-    if not events:
-        return {"claimed": 0, "acked": 0, "failed": 0}
-
-    # 认领会话关闭后按有界并发逐项使用独立会话派发，避免慢 Webhook 相互阻塞或共享会话冲突。
-    sem = asyncio.Semaphore(max(1, int(max_concurrency)))
-
-    async def _deliver_one(event: Any) -> bool:
-        async with sem, db_session.AsyncSessionLocal() as event_db:
-            result = await dispatch_single_outbox_event(
-                event_db,
-                event,
-                vector_store=effective_store,
-                storage_client=effective_storage,
-                model_gateway=effective_gateway,
-                http_client=http_client,
-                settings=cfg,
-            )
-            return bool(result.get("acked"))
-
-    outcomes = await asyncio.gather(*(_deliver_one(event) for event in events), return_exceptions=True)
-    acked = sum(1 for item in outcomes if item is True)
-    for item in outcomes:
-        if isinstance(item, BaseException):
-            logger.warning(f"发件箱并发派发单条异常: err={item}")
-    return {
-        "claimed": len(events),
-        "acked": acked,
-        "failed": len(events) - acked,
-    }
-
-
 async def _reconcile_orphan_objects_job(
     grace_period_seconds: int = 3600,
     dry_run: bool = False,
@@ -519,7 +376,17 @@ async def _enqueue_lexicon_candidate_extraction(
     doc_uid: str,
     build_uid: str,
 ) -> None:
-    """非阻塞投递 P2 候选词库抽取任务；Broker 异常仅记录告警而不影响文档 ACTIVE 发布。"""
+    """非阻塞投递 P2 候选词库抽取任务（带 Redis 去重与过期保护），Broker 异常仅记录告警而不影响文档 ACTIVE 发布。"""
+    cfg = get_config()
+    dedup_key = f"loom_rag:lexicon:dedup:{build_uid}"
+    if getattr(cfg, "REDIS_ENABLED", False) and db_redis.redis_pool is not None:
+        try:
+            acquired = await db_redis.redis_pool.set(dedup_key, "1", nx=True, ex=_LEXICON_DEDUP_TTL_SECONDS)
+            if not acquired:
+                return
+        except RedisError as exc:
+            logger.debug(f"候选词库抽取去重键读取异常（继续投递）: build_uid={build_uid}, err={exc}")
+
     trace_headers = {
         "trace_id": get_bound_trace_id() or "",
         "request_id": get_bound_request_id() or "",
@@ -535,6 +402,7 @@ async def _enqueue_lexicon_candidate_extraction(
             },
             queue=QUEUE_P2_BULK,
             headers=trace_headers,
+            expires=_LEXICON_DEDUP_TTL_SECONDS,
             retry=False,
         )
     except Exception as exc:  # noqa: BLE001

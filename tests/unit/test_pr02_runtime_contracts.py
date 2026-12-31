@@ -150,7 +150,7 @@ def test_pr02_ac02_celery_topology_queues_routes_and_zero_deprecation() -> None:
     retired_task = "loom_rag.reconcile_stale_documents"
     assert retired_task not in celery_app.tasks
     assert retired_task not in configured_routes
-    assert all(entry["task"] != retired_task for entry in celery_app.conf.beat_schedule.values())
+    assert not dict(celery_app.conf.beat_schedule or {}), "PR33 已退役 Celery Beat，beat_schedule 必须为空"
     declared_queue_names = {queue.name for queue in (celery_app.conf.task_queues or ())}
     assert set(EXPECTED_TASK_QUEUES).issubset(declared_queue_names)
 
@@ -160,13 +160,15 @@ def test_pr02_ac02_celery_topology_queues_routes_and_zero_deprecation() -> None:
         assert isinstance(route_entry, dict)
         assert route_entry.get("queue") == expected_queue
 
-    beat_schedule = dict(celery_app.conf.beat_schedule or {})
-    assert beat_schedule["generation-backfill-10s"]["task"] == TASK_BACKFILL
-    assert beat_schedule["generation-backfill-10s"]["options"]["queue"] == QUEUE_P2_BULK
-    for entry_name, entry in beat_schedule.items():
-        assert entry.get("task") in EXPECTED_REGISTERED_TASKS, f"Beat 调度 {entry_name} 指向未注册任务"
-        options = entry.get("options") or {}
-        assert options.get("queue") in declared_queue_names, f"Beat 调度 {entry_name} 指向未声明队列"
+    from app.tasks.celery_app import PERIODIC_SCHEDULER_SPECS
+
+    assert PERIODIC_SCHEDULER_SPECS["generation-backfill-10s"]["task"] == TASK_BACKFILL
+    assert PERIODIC_SCHEDULER_SPECS["generation-backfill-10s"]["queue"] == QUEUE_P2_BULK
+    assert PERIODIC_SCHEDULER_SPECS["reconcile-orphan-objects-3600s"]["task"] == BEAT_TASK_RECONCILE_ORPHAN_OBJECTS
+    assert PERIODIC_SCHEDULER_SPECS["reconcile-orphan-objects-3600s"]["queue"] == QUEUE_MAINTENANCE
+    for entry_name, entry in PERIODIC_SCHEDULER_SPECS.items():
+        assert entry.get("task") in EXPECTED_REGISTERED_TASKS, f"周期调度 {entry_name} 指向未注册任务"
+        assert entry.get("queue") in declared_queue_names, f"周期调度 {entry_name} 指向未声明队列"
 
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
@@ -175,11 +177,15 @@ def test_pr02_ac02_celery_topology_queues_routes_and_zero_deprecation() -> None:
     assert not deprecation_warnings, f"创建 Celery 应用不应触发 CDeprecationWarning: {deprecation_warnings}"
 
     healthy_active_queues = {
-        "worker-p1@node1": [QUEUE_P1_FASTTRACK],
-        "worker-p2@node1": [QUEUE_P2_BULK],
-        "worker-maint@node1": [QUEUE_MAINTENANCE],
+        "worker@node1": [QUEUE_P1_FASTTRACK, QUEUE_P2_BULK, QUEUE_MAINTENANCE],
     }
     assert validate_celery_topology(app_instance=celery_app, active_queues_by_worker=healthy_active_queues) == []
+
+    # (0) 尝试恢复非空 beat_schedule 时必须被拓扑校验拦截
+    beat_regressed_app = create_celery_app()
+    beat_regressed_app.conf.beat_schedule = {"legacy-beat": {"task": TASK_BACKFILL, "schedule": 10.0}}
+    beat_errors = validate_celery_topology(app_instance=beat_regressed_app)
+    assert any("beat_schedule" in msg for msg in beat_errors)
 
     # (a) 缺失已注册任务时可精准定位
     fresh_app.tasks.pop(TASK_QUEUE_PROBE, None)
@@ -1132,7 +1138,9 @@ def test_p1_04_slow_sync_broker_publish_does_not_block_event_loop(
         publish_timing["finished_at"] = time.perf_counter()
         return SimpleNamespace(id="slow-broker-task-p104")
 
-    monkeypatch.setattr(ingest_tasks.run_ingest_task, "apply_async", _slow_sync_apply_async)
+    from app.tasks import pg_dispatcher as pg_dispatcher_mod
+
+    monkeypatch.setattr(pg_dispatcher_mod.celery_app, "send_task", _slow_sync_apply_async)
 
     app = create_app(
         BaseConfig(
@@ -1149,8 +1157,8 @@ def test_p1_04_slow_sync_broker_publish_does_not_block_event_loop(
             async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
 
                 async def _dispatch_job() -> str:
-                    return await ingest_tasks.dispatch_ingest_message(
-                        ingest_tasks.IngestDispatchMessage(
+                    return await pg_dispatcher_mod.dispatch_ingest_message(
+                        pg_dispatcher_mod.IngestDispatchMessage(
                             tenant_id="default-tenant",
                             kb_id="kb-p104",
                             doc_uid="doc-p104",

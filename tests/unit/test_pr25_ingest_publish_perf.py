@@ -2056,6 +2056,8 @@ async def _test_batched_dispatch_equivalence_stale_token_and_replay_idempotency(
             session_factory,
             dispatch_fn=_dispatch_fn,
             batch_size=20,
+            total_slots=20,
+            reserved_p1_slots=1,
             lease_seconds=30,
             max_retries=5,
             clock=lambda: t0,

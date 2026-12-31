@@ -768,15 +768,21 @@ def test_pr25_ac05_isolated_bulk_executor_config_defaults_and_compose(isolated_d
     assert app.state.sync_executor is None
     assert app.state.bulk_sync_executor is None
 
-    # 2. 验证 docker-compose.yml 默认 QDRANT_PREFER_GRPC=true 及 Celery P1/P2 调度参数
+    # 2. 验证 docker-compose.yml 默认 QDRANT_PREFER_GRPC=true 及 PR33 统一三容器 Worker 调度参数
     compose = yaml.safe_load((REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
     env_cfg = compose["x-app-common"]["environment"]
     assert env_cfg["QDRANT_PREFER_GRPC"] == "${QDRANT_PREFER_GRPC:-true}"
-    for svc_name, var_name in (("worker-p1", "CELERY_P1_AUTOSCALE"), ("worker-p2", "CELERY_P2_AUTOSCALE")):
-        cmd = compose["services"][svc_name]["command"]
-        assert f"--autoscale=${{{var_name}:-16,2}}" in cmd
-        assert "-Ofair" in cmd
-        assert "--prefetch-multiplier=1" in cmd
+    assert env_cfg["KB_INGEST_TOTAL_SLOTS"] == "${KB_INGEST_TOTAL_SLOTS:-4}"
+    assert env_cfg["KB_INGEST_RESERVED_P1_SLOTS"] == "${KB_INGEST_RESERVED_P1_SLOTS:-1}"
+    services = compose["services"]
+    for retired_svc in ("worker-p1", "worker-p2", "worker-maintenance", "beat"):
+        assert retired_svc not in services
+    cmd = services["worker"]["command"]
+    assert "-Q" in cmd
+    assert "p1_fasttrack,p2_bulk,maintenance" in cmd
+    assert "--autoscale=${CELERY_WORKER_AUTOSCALE:-4,1}" in cmd
+    assert "-Ofair" in cmd
+    assert "--prefetch-multiplier=1" in cmd
 
     # 3. 验证 PR22 bench.py 的 argpartition + lexsort 与全量稳定 argsort 输出完全等价
     rng = np.random.default_rng(2026)

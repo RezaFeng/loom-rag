@@ -18,7 +18,6 @@ from loguru import logger
 
 from app.core.config import get_config
 from app.core.enums import QoSPriority
-from app.integrations.qdrant import qdrant_session
 
 QUEUE_P1_FASTTRACK = QoSPriority.P1_FASTTRACK.value
 QUEUE_P2_BULK = QoSPriority.P2_BULK.value
@@ -74,6 +73,20 @@ EXPECTED_QUEUE_REQUIRED_TASKS: dict[str, frozenset[str]] = {
             TASK_QUEUE_PROBE,
         },
     ),
+}
+
+# PR33: 退役独立 Celery Beat 容器，由 pg-dispatcher 统一承担周期任务投递与多副本防重。
+PERIODIC_SCHEDULER_SPECS: dict[str, dict[str, Any]] = {
+    "generation-backfill-10s": {
+        "task": TASK_BACKFILL,
+        "queue": QUEUE_P2_BULK,
+        "interval_seconds": 10.0,
+    },
+    "reconcile-orphan-objects-3600s": {
+        "task": BEAT_TASK_RECONCILE_ORPHAN_OBJECTS,
+        "queue": QUEUE_MAINTENANCE,
+        "interval_seconds": 3600.0,
+    },
 }
 
 _WORKER_LOOP_LOCK = threading.Lock()
@@ -177,21 +190,8 @@ def create_celery_app() -> Celery:
         worker_prefetch_multiplier=1,
         timezone="Asia/Shanghai",
         enable_utc=False,
-        beat_schedule={
-            # DOMAIN-006: pg-dispatcher 独占 DISPATCH_INGEST、发件箱与对账轮询；Beat 仅负责周期维护任务。
-            "generation-backfill-10s": {
-                "task": TASK_BACKFILL,
-                "schedule": 10.0,
-                "options": {"queue": QUEUE_P2_BULK, "expires": 10},
-            },
-            "reconcile-orphan-objects-3600s": {
-                "task": BEAT_TASK_RECONCILE_ORPHAN_OBJECTS,
-                "schedule": 3600.0,
-                "options": {
-                    "queue": QUEUE_MAINTENANCE,
-                },
-            },
-        },
+        # PR33: 退役 Celery Beat；周期调度统一归口至 pg-dispatcher（见 PERIODIC_SCHEDULER_SPECS）。
+        beat_schedule={},
     )
     return instance
 
@@ -258,19 +258,19 @@ def validate_celery_topology(
             errors.append(f"Celery task_routes 目标队列未在 task_queues 中声明: {task_name} -> {actual_queue}")
 
     beat_schedule = target_app.conf.beat_schedule or {}
+    if beat_schedule:
+        errors.append(
+            f"PR33 已退役 Celery Beat，beat_schedule 必须为空，实际包含: {', '.join(sorted(str(k) for k in beat_schedule))}",
+        )
+
     default_queue = str(target_app.conf.task_default_queue or "").strip()
-    for schedule_name, entry in sorted(beat_schedule.items()):
-        if not isinstance(entry, Mapping):
-            errors.append(f"Beat 调度项配置格式无效: {schedule_name}")
-            continue
+    for schedule_name, entry in sorted(PERIODIC_SCHEDULER_SPECS.items()):
         task_name = str(entry.get("task") or "").strip()
         if not task_name or task_name not in registered_tasks:
-            errors.append(f"Beat 调度 {schedule_name} 指向未注册任务: {task_name or '<empty>'}")
-        options = entry.get("options")
-        beat_queue = str(options.get("queue") or "").strip() if isinstance(options, Mapping) else ""
-        resolved_beat_queue = beat_queue or default_queue
-        if resolved_beat_queue not in declared_queues:
-            errors.append(f"Beat 调度 {schedule_name} 目标队列未声明: {resolved_beat_queue or '<empty>'}")
+            errors.append(f"周期调度 {schedule_name} 指向未注册任务: {task_name or '<empty>'}")
+        sched_queue = str(entry.get("queue") or "").strip() or default_queue
+        if sched_queue not in declared_queues:
+            errors.append(f"周期调度 {schedule_name} 目标队列未声明: {sched_queue or '<empty>'}")
 
     if active_queues_by_worker is not None:
         consumed_queues: set[str] = set()
@@ -306,9 +306,14 @@ def validate_celery_topology(
 def on_worker_process_init(**kwargs: Any) -> None:
     """Worker 子进程启动时丢弃继承的父进程连接池并重建独立事件循环与 DB/Redis 连接。"""
     del kwargs
-    # 延迟导入：避免 Celery 应用初始化阶段与数据库/Redis 模块形成循环依赖。
+    # 延迟导入：避免 Celery 应用初始化阶段加载重型向量与解析栈，同时防止与数据库/Redis 循环依赖。
     from app.db import redis_client, session
-    from app.services.ingestion.worker_runner import reset_worker_client_pool_after_fork
+
+    # 延迟导入：仅在 Worker 子进程初始化时加载 Qdrant 会话上下文。
+    from app.integrations.qdrant import qdrant_session
+
+    # 延迟导入：仅在 Worker 子进程初始化时重置进程池化客户端。
+    from app.services.runtime_clients import reset_worker_client_pool_after_fork
 
     settings = get_config()
     get_worker_loop()
@@ -332,7 +337,7 @@ def on_worker_process_shutdown(**kwargs: Any) -> None:
     del kwargs
     # 延迟导入：按需加载数据库与 Redis 客户端以执行子进程收尾清理。
     from app.db import redis_client, session
-    from app.services.ingestion.worker_runner import close_worker_client_pool
+    from app.services.runtime_clients import close_worker_client_pool
 
     async def _cleanup() -> None:
         """异步释放当前 Worker 子进程的池化客户端、Redis 与数据库连接池。"""
@@ -364,6 +369,7 @@ __all__ = [
     "EXPECTED_REGISTERED_TASKS",
     "EXPECTED_TASK_QUEUES",
     "EXPECTED_TASK_ROUTES",
+    "PERIODIC_SCHEDULER_SPECS",
     "QUEUE_MAINTENANCE",
     "QUEUE_P1_FASTTRACK",
     "QUEUE_P2_BULK",

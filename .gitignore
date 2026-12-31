@@ -11,6 +11,8 @@ __pycache__/
 /*.db-wal
 /*.db-shm
 .env.development.local
+.env.compose
+.env.compose.local
 .impeccable/
 .loom_storage/
 /dist/

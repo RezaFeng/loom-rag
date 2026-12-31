@@ -1,0 +1,93 @@
+# PR33 单机三容器运行时收敛、轻量控制面与统一 Guard-Channel 准入控制
+
+[规格索引](README.md) · [重构计划](../REFACTOR_PLAN.md) §5 · 依赖 PR02、PR06、PR17、PR18、PR25、PR32。
+
+设计依据：[PR18 批量受理与弹性调度](PR18-bulk-scheduling.md)（要求“比较共享消费与保留 P1 消费者”）、[多进程运行清单](../RUNTIME_MANIFEST.md) 与 Codex 独立架构复盘（`scratch/codex_process_topology_review.md`、`scratch/codex_fast_slow_and_beat_review.md`）。保持 `alembic current == 0016_pr25_perf_indexes`、`kb_qos_policies` 表、三条逻辑队列（`p1_fasttrack`、`p2_bulk`、`maintenance`）与现有 5 个 Celery 任务名不变；不引入新的调度基础设施或数据库迁移。
+
+## 问题与方案
+
+当前默认部署运行 6 个同镜像 Python 容器（`api`、`worker-p1`、`worker-p2`、`worker-maintenance`、`beat`、`pg-dispatcher`），存在四类已实证的资源与排队缺陷：
+
+1. **静态分池浪费与双倍常驻内存**：6 个 Python 容器空闲合计占用 **2,103.7 MiB**（约为 PG + Redis + Qdrant + RustFS 合计 315 MiB 的 6.7 倍），且 `worker-p1`/`worker-p2` 均配置 `--autoscale=16,2`，空闲即常驻 11 个 Python 进程。当前 P1/P2 仅按 `batch_uid is not None` 区分业务优先级（非按任务耗时的 SITA），静态拆分两个 Worker 容器在纯 P1 或纯 P2 突发时造成 50% 槽位闲置。
+2. **低频后台进程重复且加载重型解析栈**：`worker-maintenance`（295.4 MiB）仅执行每小时 1 次的孤儿清理与探针；`beat`（250.9 MiB）仅配置 2 个定时项（10s 回填、3600s 孤儿清理），带本地 `celerybeat-schedule` 状态文件无法多副本高可用；且 `celery_app.py` 与 `pg_dispatcher.py` 顶层导入了 `qdrant_session`、`worker_runner` 与 `ingest_tasks`，导致非解析进程加载整套 `haystack`、`polars`、`numpy`、`decoders`（实测 `pg_dispatcher` 单独导入即占 ~328.7 MiB）。
+3. **PG 派发准入仅统计 Broker 积压且按优先级分锁**：`claim_pending_dispatch_ingest_outbox_batch` 按 `priority` 分别加锁、仅统计 `run_status == QUEUED`（任务转为 `RUNNING` 即退出计数），无法约束统一执行池的真实并发上限，且未对连续 P1 下的 P2 提供防饥饿老化机制。
+4. **空闲回填噪声与槽位释放补投空窗**：旧 `beat` 每 10 秒盲发 `loom_rag.releases.backfill`（即使 `kb_bindings.backfill_generation` 全为空）；任务完成释放槽位时未通过 `pg_notify` 立即唤醒 `pg-dispatcher`，易引入轮询空窗。
+
+**收敛方案（干净切口，零兼容补丁）**：
+- **3 个 Python 容器默认拓扑**：`api`（纯无状态在线检索与管理）+ `worker`（单一统一 Celery prefork Worker，消费 `p1_fasttrack,p2_bulk,maintenance`，默认 `--autoscale=4,1`，原生支持 `--scale worker=N`）+ `pg-dispatcher`（轻量异步控制面，吸收周期调度并彻底退役 `beat`、`worker-p1`、`worker-p2`、`worker-maintenance`）。多节点集群如需异构物理隔离，仍可通过覆盖 `-Q` 独立部署专属 Worker 容器。
+- **控制面零解析依赖**：将 `WorkerClientPool` 抽离至轻量懒加载模块 [runtime_clients.py](../../app/services/runtime_clients.py)，移除 `celery_app.py` 顶层 `qdrant_session` 导入，让 [pg_dispatcher.py](../../app/tasks/pg_dispatcher.py) 直接通过 `celery_app.send_task(...)` 投递任务、严禁导入 `ingest_tasks` 或 `worker_runner`。
+- **统一 Guard-Channel 准入与防饥饿**：在 [mutations.py](../../app/services/publication/mutations.py) 以全局单锁 `pg_advisory_xact_lock(1802, 1)` 统计 `RUNNING(未过期租约) + QUEUED(已投递/未过期派发中)` 真实占用 `(active_p1, active_p2)`，执行 `N1 + N2 <= C`、`N2 <= C - R`（默认 `C=4, R=1`，且 `R` 自动钳制在 `[0, max(0, C-1)]` 防 `C=1` 时 P2 死锁），并结合 `p2_starvation_age_seconds`（默认 60s）老化防饥饿；在任务终态/重试/取消/回收事务中发送 `pg_notify('loom_ingest_outbox', ...)` 实现 <1ms 槽位补投唤醒。
+- **周期任务与旁路预算纳管**：退役 `celery_app.conf.beat_schedule`，以声明式 `PERIODIC_SCHEDULER_SPECS` 交由 `pg-dispatcher` 执行：回填任务先查 `has_claimable_backfill_binding(db)` 且仅在存在空闲 P2 槽位时投递；孤儿清理经 Redis `SET NX EX` 实现重启不重复、多副本不双发与满载有界退让（默认最长延迟 300s 后保底投递）；词库候选提取加 `expires=300` 与按 `build_uid` 的 Redis 去重。
+
+## 用户故事
+
+1. 单机离线内网部署操作员执行 `docker compose up -d` 后，常驻容器从 10 个降至 7 个（4 个底座 + `api`/`worker`/`pg-dispatcher` 3 个 Python 容器），空闲内存降低 ~1 GiB，且 `probe-queues` 三条队列全部就绪。
+2. 知识管理员同时批量导入 6 篇大文档并单独上传 1 篇紧急文档时，`pg-dispatcher` 将 `P2` 在途限制在 `C - R = 3` 槽，第 4 个 Guard-Channel 保留槽立即承接 `P1` 文档；而在无 `P2` 任务时连续点击 4 篇重解析可瞬间吃满全部 4 槽（100% 利用率）。
+3. 运维人员重启或多副本运行 `pg-dispatcher` 时，周期回填与每小时孤儿清理不丢失、不重复风暴，且当系统无待回填代际时不产生空闲 Celery 消息噪声。
+
+## 实现决策与架构约束
+
+- **领域与分层归属**：
+  - [runtime_clients.py](../../app/services/runtime_clients.py)：纯懒加载客户端池单写点，供 `worker_runner`、`ingest_tasks` 与 `pg_dispatcher` 共享，遵守全部 8 条 `import-linter` 契约。
+  - [mutations.py](../../app/services/publication/mutations.py)：统一准入锁 `pg_advisory_xact_lock(1802, 1)`、`get_ingest_slot_occupancy`、`claim_pending_ingest_outbox_unified` 与 `notify_ingest_slot_freed_in_tx`。
+  - [dispatcher.py](../../app/services/ingestion/dispatcher.py)：应用用例 `dispatch_pending_ingest_outbox` 负责单事务认领 + 事务外并发投递 + 令牌围栏批结算。
+  - [queries.py](../../app/services/releases/queries.py)：提供轻量只读探测 `has_claimable_backfill_binding`，避免空转派发且不引入解析栈。
+  - [celery_app.py](../../app/tasks/celery_app.py)：保留三队列与 5 个任务名，清空 `beat_schedule`，新增 `PERIODIC_SCHEDULER_SPECS` 供拓扑校验。
+  - [pg_dispatcher.py](../../app/tasks/pg_dispatcher.py)：独立轻量异步控制面，统一承担 `LISTEN/NOTIFY` 入库派发、非入库 Outbox 投递、对账与周期调度，严禁加载解析栈。
+- **不变量**：
+  - `effective_reserved_p1 = min(max(0, reserved_p1_slots), max(0, total_slots - 1))`，保证 `max_p2_slots = total_slots - effective_reserved_p1 >= 1`。
+  - 过期 `RUNNING` 租约（`lease_expires_at <= now`）不永久占用准入槽位，避免 Worker 异常崩溃造成槽位死锁。
+  - `send_task` 投递失败时立即回滚 Redis 周期声明键，保证下个周期自动重试，零静默丢失。
+
+## 删除与切换清单
+
+| 退役对象 | 正式替代入口 | 生产、测试及外部调用方 | 唯一退出 PR | 删除验证 |
+| --- | --- | --- | --- | --- |
+| Compose 服务 `worker-p1`、`worker-p2`、`worker-maintenance`、`beat` | Compose 服务 `worker` + `pg-dispatcher` | `docker-compose.yml`、`docker-compose.dev.yml`、`docs/RUNTIME_MANIFEST.md`、`scripts/benchmarks/pr32_stage2_eval.py`、`tests/api/test_pr25_gateway_runtime_perf.py` | PR33 | `rg` 零残留 + Compose YAML 断言 + 实盘 7 容器验活 |
+| 配置项 `CELERY_P1_AUTOSCALE`、`CELERY_P2_AUTOSCALE`、`KB_DISPATCH_P1_IN_FLIGHT`、`KB_DISPATCH_P2_IN_FLIGHT` | `CELERY_WORKER_AUTOSCALE`、`KB_INGEST_TOTAL_SLOTS`、`KB_INGEST_RESERVED_P1_SLOTS`、`KB_INGEST_P2_STARVATION_AGE_SECONDS`、`KB_SCHEDULER_*` | `app/core/config.py`、`docker-compose.yml`、`.env.compose.example`、`app/services/ingestion/dispatcher.py`、`app/tasks/ingest_tasks.py`、`tests/` | PR33 | `rg` 零残留 + `test_pr33_three_process_convergence.py` 静态校验 |
+| `celery_app.conf.beat_schedule` 非空调度项 | `PERIODIC_SCHEDULER_SPECS` + `pg_dispatcher.run_periodic_scheduler_tick` | `app/tasks/celery_app.py`、`app/tasks/pg_dispatcher.py`、`tests/unit/test_pr02_runtime_contracts.py`、`tests/unit/test_stage1_audit_fixes.py`、`tests/unit/test_stage3_runtime_fixes.py`、`tests/api/test_document_upload_architecture.py` | PR33 | `validate_celery_topology` 强制拒绝非空 `beat_schedule` + 单测反例 |
+| 按优先级分锁的 `claim_pending_dispatch_ingest_outbox_batch` | 全局单锁统一准入 `claim_pending_ingest_outbox_unified` | `app/services/publication/mutations.py`、`app/services/ingestion/dispatcher.py`、`tests/integration/test_pr06_worker_recovery.py` | PR33 | 旧函数删除零引用 + 并发/过期租约/防饥饿单测 |
+| `pg_dispatcher.py` 与 `celery_app.py` 顶层重依赖导入（`ingest_tasks`、`worker_runner`、`qdrant_session`） | `app/services/runtime_clients.py` + `celery_app.send_task(...)` | `app/tasks/pg_dispatcher.py`、`app/tasks/celery_app.py` | PR33 | 独立子进程导入断言零解析模块 + `VmRSS < 150 MiB` |
+
+## 验收矩阵
+
+| 编号 | 输入或操作 | 预期结果与禁止的副作用 | 复核证据 |
+| --- | --- | --- | --- |
+| PR33-AC01 | 独立 Python 子进程执行 `import app.tasks.pg_dispatcher` | `sys.modules` 不含 `app.tasks.ingest_tasks`、`app.services.ingestion.worker_runner`、`haystack`、`polars`、`numpy`、`app.documents.decoders`，且进程 `VmRSS < 150 MiB` | `tests/unit/test_pr33_three_process_convergence.py` 子进程实测 |
+| PR33-AC02 | Guard-Channel 准入矩阵（`C=4, R=1` 与 `C=1, R=1`） | 纯 P1 突发认领 4/4；纯 P2 最多认领 3/4、新 P1 立即获第 4 槽；未过期 `RUNNING` 占槽、过期 `RUNNING` 不死锁；`C=1, R=1` 自动钳制 `effective_R=0` 放行 1 个 P2 | `tests/unit/test_pr33_three_process_convergence.py` 与 `test_pr06_worker_recovery.py` |
+| PR33-AC03 | P1 持续饱和且 P2 队龄超过 `p2_starvation_age_seconds` | 在不突破 `N2 <= C - R` 前提下，老化 P2 优先获得 1 个共享槽，避免永久饥饿；终态/重试事务发出 `pg_notify` | `tests/unit/test_pr33_three_process_convergence.py` |
+| PR33-AC04 | 周期调度器（空闲/有待回填/满载退让/重启不重发/Broker 异常回滚） | 无回填目标时零派发；有目标且有 P2 槽时派发 1 次；多副本/重启后孤儿清理在 TTL 内不重复；持续满载超过退让上限后保底派发；`send_task` 抛错自动撤销 Redis 占用键 | `tests/unit/test_pr33_three_process_convergence.py` |
+| PR33-AC05 | 静态门禁与定向回归测试 | `ruff check`/`format`、`lint-imports` 8/8、`deptry` 0、`mypy app` 0，全量受影响定向单测与集成契约测试全绿 | 静态与单测执行日志 |
+| PR33-AC06 | 实盘 `ragpro_pr25` 切换至 3 容器拓扑并跑混合负载对照 | 常驻容器 7 个（4 底座 + `api`/`worker`/`pg-dispatcher`），`probe-queues` 三队列全 `ok`，`pg_dispatcher --once` 退出 0，实测空闲内存与进程数对照显著下降，6 篇 P2 并发期间新 P1 立即获得执行槽且全部 `SUCCEEDED` | `ragpro_pr25` 实测数据与日志 |
+| PR33-AC07 | 切换清单零引用核查与反例验证 | 生产代码与 Compose 零残留已退役服务/配置/旧函数；恢复非空 `beat_schedule` 时 `validate_celery_topology` 立即报错拦截 | `rg` 检查输出与拓扑反例测试 |
+
+## 验证入口
+
+- 静态门禁：`uv run --no-sync ruff check ...`、`ruff format --check ...`、`uv run --no-sync lint-imports`、`uv run --no-sync deptry .`、`uv run --no-sync mypy app`。
+- 定向测试：`tests/unit/test_pr33_three_process_convergence.py`、`tests/unit/test_pr02_runtime_contracts.py`、`tests/unit/test_cutover.py`、`tests/unit/test_architecture_constraints.py`、`tests/unit/test_stage1_audit_fixes.py`、`tests/unit/test_stage3_runtime_fixes.py`、`tests/api/test_document_upload_architecture.py`、`tests/api/test_pr25_gateway_runtime_perf.py`、`tests/unit/test_pr25_ingest_publish_perf.py`、`tests/integration/test_pr06_worker_recovery.py`。
+- 实盘验证：`ragpro_pr25` 三容器切换、`docker stats --no-stream`、cgroup working-set、`scripts/pr02_runtime.py probe-queues`、`python -m app.tasks.pg_dispatcher --once` 与 6 P2 + 1 P1 混合负载实测。
+
+## 失败恢复与兼容
+
+- 无数据库 schema 迁移（保持 `0016_pr25_perf_indexes`），无存量数据格式变更。
+- 生产升级切换：`docker compose up -d --remove-orphans` 自动移除旧 `worker-p1`/`worker-p2`/`worker-maintenance`/`beat` 并启动统一 `worker` 与更新后的 `pg-dispatcher`；若需回退，切回前提交并以相同命令重建即可。
+- 多副本扩缩容：横向扩容执行 `docker compose up -d --scale worker=N`，并按需调大 `KB_INGEST_TOTAL_SLOTS`（`N * 单容器并发`）；企业多节点集群如需物理隔离，可按队列覆盖 `-Q p1_fasttrack` / `-Q p2_bulk,maintenance` 独立启动同镜像 Worker 容器。
+
+## 范围边界与后续
+
+- 本 PR 聚焦单机默认三容器收敛与 PG 统一 Guard-Channel 准入，不引入基于文档页数/OCR 成本预测的动态 SITA 调度器。
+- 多副本 `--scale worker=N` 场景下的自动槽位发现（免手动同步 `KB_INGEST_TOTAL_SLOTS`）留待后续多节点容量演进按需评估。
+
+---
+
+## PR 证据表（复制到实际 PR）
+
+| 编号及场景 | 实现位置 | 环境、入口与命令 | 实际结果及证据 | 状态 | 缺口、影响及复验 |
+| --- | --- | --- | --- | --- | --- |
+| PR33-AC01 | `app/services/runtime_clients.py`、`app/tasks/celery_app.py`、`app/tasks/pg_dispatcher.py`、`app/{integrations,pipelines,services/releases,services/vocabulary}/__init__.py` | `uv run --no-sync pytest -q tests/unit/test_pr33_three_process_convergence.py` 与实盘 `ragpro_pr25-pg-dispatcher-1` `/proc/1/status` | 独立子进程 `import app.tasks.pg_dispatcher` 零重型模块污染（`present=[]`）、`VmRSS=99.0 MiB < 150 MiB`；实盘 `pg-dispatcher` 容器常驻 `91.05 MiB`（`VmRSS=99.9 MiB`，较旧 `342.5 MiB` 降 70.8%） | PASS | 无 |
+| PR33-AC02 | `app/services/publication/mutations.py`、`app/services/ingestion/dispatcher.py` | `test_pr33_three_process_convergence.py`、`test_pr06_ac01`（真 PG19）与真 PG19 双派发器并发实测（`loom_rag_pr06_test`） | 单测覆盖 `C=4,R=1` 与 `C=1,R=1` 钳制及过期租约不死锁；真 PG19 双并发派发器争抢 `pg_advisory_xact_lock(1802,1)` 仅认领 `[4,0]` 零重复（`1 P1 + 3 P2`） | PASS | `test_pr06_worker_recovery.py` 其余 7 用例命中 PR33 前已有 `transitions.py:881` `jsonb_set` 标量问题（与 PR33 无关，`ac01/ac04/last` 3 项通过） |
+| PR33-AC03 | `app/services/publication/mutations.py`、`app/services/ingestion/{mutations,transitions}.py` | `test_pr33_three_process_convergence.py` 与真 PG19 `LISTEN loom_ingest_outbox` 实测 | P2 队龄超 60s 老化优先占共享槽且不突破 `N2<=C-R`；真 PG19 事务提交发出 `loom_ingest_outbox:slot_freed:<run_uid>`，监听唤醒耗时 `14.08 ms` | PASS | 无 |
+| PR33-AC04 | `app/tasks/pg_dispatcher.py`、`app/services/releases/queries.py`、`app/tasks/ingest_tasks.py` | `test_pr33_three_process_convergence.py` 与 `docker exec ragpro_pr25-pg-dispatcher-1 python -m app.tasks.pg_dispatcher --once` | 单测全覆盖空闲零派发、有待回填单次派发、Redis `SET NX EX` 多副本/重启防重、满载有界退让保底与 `send_task` 异常自动回滚键；实盘 `--once` 退出 0（`backfill=idle_no_binding`, `orphan_gc=cooldown`） | PASS | 无 |
+| PR33-AC05 | 全量受影响模块与测试（27 个 Python 文件） | `ruff check` / `ruff format --check` / `lint-imports` / `deptry .` / `mypy app` + 定向 pytest 2 批 | `ruff` 0 错、`lint-imports` 8/8、`deptry` 0、`mypy app` 182 文件 0 错；定向单测 `142 + 4 = 146 passed` | PASS | 未运行全量 `pytest`（按 `AGENTS.md` 风险定向验证） |
+| PR33-AC06 | `docker-compose.yml`、`docker-compose.dev.yml`、`ragpro_pr25` | `docker compose -p ragpro_pr25 up -d --no-build --remove-orphans`、`docker stats`、`probe-queues` 与 6 P2 + 1 P1 + 8 并发 `/v1/retrieve` 混合负载 | 实盘 7 容器（`api` 326.6 + `worker` 320.1 + `pg-dispatcher` 91.05 = `737.75 MiB`，较旧 6 容器 `2,103.7 MiB` 降 `1,365.95 MiB / -64.9%`，Python 进程 `11 -> 4`）；`probe-queues` 三队列全 `ok`；混合负载 83 次采样 `max_active_p2=3`、`max_active_p1=1`、`max_active_total=4`，P1 `6.309s` 先于 5 篇 P2 完成，7/7 `SUCCEEDED`，8/8 `/v1/retrieve` HTTP 200 有效证据 | PASS | 无 |
+| PR33-AC07 | 删除与切换清单 | `rg` 生产/Compose/脚本核查 + `test_pr33_three_process_convergence.py` 拓扑反例测试 | 旧服务/旧配置/旧按优先级分锁函数零引用；恢复非空 `beat_schedule` 时 `validate_celery_topology` 立即报错拦截 | PASS | 无 |

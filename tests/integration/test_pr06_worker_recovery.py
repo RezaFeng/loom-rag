@@ -71,7 +71,7 @@ from app.services.ingestion.worker_runner import (
     run_ingest_worker_job,
 )
 from app.services.publication.mutations import (
-    claim_pending_dispatch_ingest_outbox_batch,
+    claim_pending_ingest_outbox_unified,
     stage_build_artifacts_in_tx,
 )
 from app.services.releases.service import ensure_default_binding
@@ -365,11 +365,11 @@ def test_pr06_ac01_dispatcher_crash_broker_outage_and_lost_message_reconcile(
             clock=lambda: t_stale,
         )
         async with session_factory() as db:
-            claimed_inflight = await claim_pending_dispatch_ingest_outbox_batch(
+            claimed_inflight, _, _ = await claim_pending_ingest_outbox_unified(
                 db,
                 batch_size=10,
-                priority=QoSPriority.P1_FASTTRACK,
-                max_in_flight=32,
+                total_slots=32,
+                reserved_p1_slots=1,
                 lease_seconds=15,
                 clock=lambda: t_stale,
             )
@@ -1342,19 +1342,19 @@ def test_pr17_ac02_expired_dispatch_claim_cannot_settle(pr06_infra: tuple[BaseCo
             async with factory() as a, factory() as b:
                 clock_a = lambda: now  # noqa: E731
                 clock_b = lambda: now + timedelta(seconds=2)  # noqa: E731
-                claims_a = await claim_pending_dispatch_ingest_outbox_batch(
+                claims_a, _, _ = await claim_pending_ingest_outbox_unified(
                     a,
-                    priority=QoSPriority.P1_FASTTRACK,
-                    max_in_flight=100,
+                    total_slots=100,
+                    reserved_p1_slots=1,
                     batch_size=100,
                     lease_seconds=1,
                     clock=clock_a,
                 )
                 claim_a = next(claim for claim in claims_a if claim.event_id == event_id)
-                claims_b = await claim_pending_dispatch_ingest_outbox_batch(
+                claims_b, _, _ = await claim_pending_ingest_outbox_unified(
                     b,
-                    priority=QoSPriority.P1_FASTTRACK,
-                    max_in_flight=100,
+                    total_slots=100,
+                    reserved_p1_slots=1,
                     batch_size=100,
                     lease_seconds=30,
                     clock=clock_b,

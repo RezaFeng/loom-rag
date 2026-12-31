@@ -59,8 +59,11 @@ x-app-common: &app-common
     KB_BULK_MAX_PENDING_PER_TENANT: ${KB_BULK_MAX_PENDING_PER_TENANT:-10000}
     KB_BULK_ADMISSION_LEASE_SECONDS: ${KB_BULK_ADMISSION_LEASE_SECONDS:-300}
     KB_BULK_ADMISSION_RETRY_SECONDS: ${KB_BULK_ADMISSION_RETRY_SECONDS:-5}
-    KB_DISPATCH_P1_IN_FLIGHT: ${KB_DISPATCH_P1_IN_FLIGHT:-32}
-    KB_DISPATCH_P2_IN_FLIGHT: ${KB_DISPATCH_P2_IN_FLIGHT:-64}
+    KB_INGEST_TOTAL_SLOTS: ${KB_INGEST_TOTAL_SLOTS:-4}
+    KB_INGEST_RESERVED_P1_SLOTS: ${KB_INGEST_RESERVED_P1_SLOTS:-1}
+    KB_INGEST_P2_STARVATION_AGE_SECONDS: ${KB_INGEST_P2_STARVATION_AGE_SECONDS:-60}
+    KB_SCHEDULER_BACKFILL_INTERVAL_SECONDS: ${KB_SCHEDULER_BACKFILL_INTERVAL_SECONDS:-10.0}
+    KB_SCHEDULER_ORPHAN_GC_INTERVAL_SECONDS: ${KB_SCHEDULER_ORPHAN_GC_INTERVAL_SECONDS:-3600.0}
     QOS_MODEL_POOL: ${QOS_MODEL_POOL:-default}
     QOS_TOTAL_WEIGHT_CAPACITY: ${QOS_TOTAL_WEIGHT_CAPACITY:-32}
     QOS_RESERVED_P0_WEIGHT: ${QOS_RESERVED_P0_WEIGHT:-8}
@@ -208,11 +211,11 @@ services:
       retries: 20
       start_period: 10s
 
-  worker-p1:
+  worker:
     <<: *app-common
     stop_grace_period: 120s
     restart: unless-stopped
-    command: ["celery", "-A", "app.tasks.celery_app:celery_app", "worker", "-Q", "p1_fasttrack", "--autoscale=${CELERY_P1_AUTOSCALE:-16,2}", "-Ofair", "--prefetch-multiplier=1", "-l", "info", "-n", "worker-p1@%h"]
+    command: ["celery", "-A", "app.tasks.celery_app:celery_app", "worker", "-Q", "p1_fasttrack,p2_bulk,maintenance", "--autoscale=${CELERY_WORKER_AUTOSCALE:-4,1}", "-Ofair", "--prefetch-multiplier=1", "-l", "info", "-n", "worker@%h"]
     depends_on:
       init:
         condition: service_completed_successfully
@@ -223,49 +226,6 @@ services:
       rustfs:
         condition: service_healthy
       qdrant:
-        condition: service_healthy
-
-  worker-p2:
-    <<: *app-common
-    stop_grace_period: 120s
-    restart: unless-stopped
-    command: ["celery", "-A", "app.tasks.celery_app:celery_app", "worker", "-Q", "p2_bulk", "--autoscale=${CELERY_P2_AUTOSCALE:-16,2}", "-Ofair", "--prefetch-multiplier=1", "-l", "info", "-n", "worker-p2@%h"]
-    depends_on:
-      init:
-        condition: service_completed_successfully
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-      rustfs:
-        condition: service_healthy
-      qdrant:
-        condition: service_healthy
-
-  worker-maintenance:
-    <<: *app-common
-    restart: unless-stopped
-    command: ["celery", "-A", "app.tasks.celery_app:celery_app", "worker", "-Q", "maintenance", "-c", "1", "-l", "info", "-n", "worker-maint@%h"]
-    depends_on:
-      init:
-        condition: service_completed_successfully
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-      rustfs:
-        condition: service_healthy
-      qdrant:
-        condition: service_healthy
-
-  beat:
-    <<: *app-common
-    restart: unless-stopped
-    command: ["celery", "-A", "app.tasks.celery_app:celery_app", "beat", "-l", "info"]
-    depends_on:
-      init:
-        condition: service_completed_successfully
-      redis:
         condition: service_healthy
 
   pg-dispatcher:

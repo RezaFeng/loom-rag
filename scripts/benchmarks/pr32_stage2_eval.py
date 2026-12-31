@@ -14,7 +14,7 @@ Covers:
   - e03: concurrent multi-doc P2 drain + Redis QoS active ZSET & Celery queue sampling.
   - e04: P1 fasttrack queue age while P2 bulk is actively draining.
   - e05: >=60 concurrent online retrieval requests during active P2 ingestion load.
-  - e06: horizontal scaling of worker-p2 (1 -> 2 -> 1 in finally) with cross-instance
+  - e06: horizontal scaling of unified worker (1 -> 2 -> 1 in finally) with cross-instance
     Redis QoS in-flight & per-container cgroup peak memory sampling.
   - e07_e08: controlled QoSDeferred -> RETRY_WAIT duplicate-work & VisionPageCache /
     element cache hit-rate measurement (restores QoS policy in finally).
@@ -933,7 +933,7 @@ async def run_precheck(ctx: EvalContext) -> dict[str, Any]:
 
     containers = _docker_ps_project(ctx.compose_project)
     app_checks: dict[str, Any] = {}
-    for svc in ("api", "worker-p1", "worker-p2"):
+    for svc in ("api", "worker", "pg-dispatcher"):
         names = [str(c["name"]) for c in containers if c.get("service") == svc and c.get("running")]
         if not names:
             app_checks[svc] = {"present": False}
@@ -1545,7 +1545,7 @@ async def run_e01(ctx: EvalContext) -> dict[str, Any]:
         ctx.compose_project,
         cold_reset_qos_window=ctx.cold_reset_qos_window,
     )
-    workers = _find_service_containers(ctx.compose_project, "worker-p1") + _find_service_containers(ctx.compose_project, "worker-p2")
+    workers = _find_service_containers(ctx.compose_project, "worker")
     sampler = BackgroundSampler(ctx.compose_project, workers, interval_seconds=0.3)
     async with httpx.AsyncClient(trust_env=False, timeout=30.0) as client:
         await _ensure_bench_kb(client, ctx)
@@ -1594,11 +1594,7 @@ async def run_e02(ctx: EvalContext) -> dict[str, Any]:
         ctx.compose_project,
         cold_reset_qos_window=ctx.cold_reset_qos_window,
     )
-    targets = (
-        _find_service_containers(ctx.compose_project, "worker-p2")
-        + _find_service_containers(ctx.compose_project, "worker-p1")
-        + _find_service_containers(ctx.compose_project, "api")
-    )
+    targets = _find_service_containers(ctx.compose_project, "worker") + _find_service_containers(ctx.compose_project, "api")
     sampler = BackgroundSampler(ctx.compose_project, targets, interval_seconds=0.25)
     async with httpx.AsyncClient(trust_env=False, timeout=60.0) as client:
         await _ensure_bench_kb(client, ctx)
@@ -1649,7 +1645,7 @@ async def run_e03(ctx: EvalContext) -> dict[str, Any]:
         ctx.compose_project,
         cold_reset_qos_window=ctx.cold_reset_qos_window,
     )
-    workers = _find_service_containers(ctx.compose_project, "worker-p2")
+    workers = _find_service_containers(ctx.compose_project, "worker")
     sampler = BackgroundSampler(ctx.compose_project, workers, interval_seconds=0.25)
     batch_uid = str(uuid.uuid4())
     async with httpx.AsyncClient(trust_env=False, timeout=60.0) as client:
@@ -1711,7 +1707,7 @@ async def run_e04(ctx: EvalContext) -> dict[str, Any]:
         ctx.compose_project,
         cold_reset_qos_window=ctx.cold_reset_qos_window,
     )
-    workers = _find_service_containers(ctx.compose_project, "worker-p1") + _find_service_containers(ctx.compose_project, "worker-p2")
+    workers = _find_service_containers(ctx.compose_project, "worker")
     sampler = BackgroundSampler(ctx.compose_project, workers, interval_seconds=0.2)
     batch_uid = str(uuid.uuid4())
     async with httpx.AsyncClient(trust_env=False, timeout=60.0) as client:
@@ -1792,7 +1788,7 @@ async def run_e05(ctx: EvalContext) -> dict[str, Any]:
         ctx.compose_project,
         cold_reset_qos_window=ctx.cold_reset_qos_window,
     )
-    workers = _find_service_containers(ctx.compose_project, "worker-p2") + _find_service_containers(ctx.compose_project, "api")
+    workers = _find_service_containers(ctx.compose_project, "worker") + _find_service_containers(ctx.compose_project, "api")
     sampler = BackgroundSampler(ctx.compose_project, workers, interval_seconds=0.25)
     batch_uid = str(uuid.uuid4())
     req_count = max(60, ctx.e05_requests)
@@ -1966,10 +1962,10 @@ async def run_e05(ctx: EvalContext) -> dict[str, Any]:
 
 
 def _probe_celery_queues(project: str) -> dict[str, Any]:
-    """Run pr02_runtime.py probe-queues inside the api container and extract worker-p2@* hostnames."""
+    """Run pr02_runtime.py probe-queues inside the api container and extract worker@* hostnames."""
     api_containers = _find_service_containers(project, "api")
     if not api_containers:
-        return {"ok": False, "error": "api container not found", "worker_p2_hostnames": []}
+        return {"ok": False, "error": "api container not found", "worker_hostnames": []}
     proc = _run_cmd(
         ["docker", "exec", api_containers[0], "python", "scripts/pr02_runtime.py", "probe-queues"],
         timeout=30.0,
@@ -1979,18 +1975,18 @@ def _probe_celery_queues(project: str) -> dict[str, Any]:
             "ok": False,
             "rc": proc.returncode,
             "stderr": proc.stderr.strip()[:300],
-            "worker_p2_hostnames": [],
+            "worker_hostnames": [],
         }
     try:
         parsed = json.loads(proc.stdout.strip())
     except json.JSONDecodeError:
-        return {"ok": False, "rc": proc.returncode, "stdout": proc.stdout.strip()[:300], "worker_p2_hostnames": []}
+        return {"ok": False, "rc": proc.returncode, "stdout": proc.stdout.strip()[:300], "worker_hostnames": []}
     active_by_worker = parsed.get("active_queues_by_worker") or {}
-    p2_hosts = sorted(str(h) for h in active_by_worker if str(h).startswith("worker-p2@"))
+    worker_hosts = sorted(str(h) for h in active_by_worker if str(h).startswith("worker@"))
     return {
         "ok": parsed.get("status") == "ok",
         "active_queues_by_worker": active_by_worker,
-        "worker_p2_hostnames": p2_hosts,
+        "worker_hostnames": worker_hosts,
     }
 
 
@@ -2015,7 +2011,7 @@ def _fetch_worker_claim_distribution_pg(project: str, run_uids: list[str]) -> di
     return {}
 
 
-def _scale_worker_p2(project: str, replicas: int) -> dict[str, Any]:
+def _scale_worker(project: str, replicas: int) -> dict[str, Any]:
     cmd = [
         "docker",
         "compose",
@@ -2034,8 +2030,8 @@ def _scale_worker_p2(project: str, replicas: int) -> dict[str, Any]:
             "--no-recreate",
             "--no-deps",
             "--scale",
-            f"worker-p2={replicas}",
-            "worker-p2",
+            f"worker={replicas}",
+            "worker",
         ],
     )
     proc = _run_cmd(cmd, timeout=60.0)
@@ -2047,12 +2043,12 @@ def _scale_worker_p2(project: str, replicas: int) -> dict[str, Any]:
 
 
 async def run_e06(ctx: EvalContext) -> dict[str, Any]:
-    """E06: Horizontal scaling of worker-p2 (verified 1 -> 2 -> restored initial replicas in finally)."""
-    initial_p2 = _find_service_containers(ctx.compose_project, "worker-p2")
-    initial_replicas = len(initial_p2)
+    """E06: Horizontal scaling of unified worker (verified 1 -> 2 -> restored initial replicas in finally)."""
+    initial_workers = _find_service_containers(ctx.compose_project, "worker")
+    initial_replicas = len(initial_workers)
     if initial_replicas != 1:
         raise RuntimeError(
-            f"E06 requires a 1-replica worker-p2 baseline before 1->2->1 scaling, found {initial_replicas}: {initial_p2}",
+            f"E06 requires a 1-replica worker baseline before 1->2->1 scaling, found {initial_replicas}: {initial_workers}",
         )
     qos_prep = await asyncio.to_thread(
         _reset_and_snapshot_redis_qos,
@@ -2062,35 +2058,35 @@ async def run_e06(ctx: EvalContext) -> dict[str, Any]:
     scale_up_res: dict[str, Any] = {}
     scale_down_res: dict[str, Any] = {}
     batch_uid = str(uuid.uuid4())
-    p2_containers: list[str] = []
-    ready_worker_p2_hostnames: list[str] = []
+    worker_containers: list[str] = []
+    ready_worker_hostnames: list[str] = []
     run_uids: list[str] = []
     polled: dict[str, dict[str, Any]] = {}
     wall_ms = 0.0
     telemetry: dict[str, Any] = {}
     worker_owners: dict[str, int] = {}
     try:
-        scale_up_res = await asyncio.to_thread(_scale_worker_p2, ctx.compose_project, 2)
+        scale_up_res = await asyncio.to_thread(_scale_worker, ctx.compose_project, 2)
         if int(scale_up_res.get("rc", 1)) != 0:
             raise RuntimeError(f"E06 scale_up to 2 replicas failed: {scale_up_res}")
 
-        # Wait up to 20s for 2 worker-p2 containers to be running
+        # Wait up to 20s for 2 worker containers to be running
         for _ in range(20):
-            p2_containers = _find_service_containers(ctx.compose_project, "worker-p2")
-            if len(p2_containers) >= 2:
+            worker_containers = _find_service_containers(ctx.compose_project, "worker")
+            if len(worker_containers) >= 2:
                 break
             await asyncio.sleep(1.0)
 
-        # Poll pr02_runtime.py probe-queues (up to 30s) until >= 2 distinct worker-p2@* hostnames are registered
+        # Poll pr02_runtime.py probe-queues (up to 30s) until >= 2 distinct worker@* hostnames are registered
         ready_deadline = time.perf_counter() + 30.0
         while time.perf_counter() < ready_deadline:
             probe = await asyncio.to_thread(_probe_celery_queues, ctx.compose_project)
-            ready_worker_p2_hostnames = list(probe.get("worker_p2_hostnames") or [])
-            if len(ready_worker_p2_hostnames) >= 2:
+            ready_worker_hostnames = list(probe.get("worker_hostnames") or [])
+            if len(ready_worker_hostnames) >= 2:
                 break
             await asyncio.sleep(2.0)
 
-        sampler = BackgroundSampler(ctx.compose_project, p2_containers, interval_seconds=0.25)
+        sampler = BackgroundSampler(ctx.compose_project, worker_containers, interval_seconds=0.25)
         async with httpx.AsyncClient(trust_env=False, timeout=60.0) as client:
             await _ensure_bench_kb(client, ctx)
             await sampler.start()
@@ -2117,7 +2113,7 @@ async def run_e06(ctx: EvalContext) -> dict[str, Any]:
 
         worker_owners = _fetch_worker_claim_distribution_pg(ctx.compose_project, run_uids)
     finally:
-        scale_down_res = await asyncio.to_thread(_scale_worker_p2, ctx.compose_project, initial_replicas)
+        scale_down_res = await asyncio.to_thread(_scale_worker, ctx.compose_project, initial_replicas)
 
     worker_host_distribution: dict[str, int] = {}
     for actor, cnt in worker_owners.items():
@@ -2128,11 +2124,11 @@ async def run_e06(ctx: EvalContext) -> dict[str, Any]:
             host = actor
         worker_host_distribution[host] = worker_host_distribution.get(host, 0) + int(cnt)
 
-    # Verify scale_down restored exact initial worker-p2 replica count and probe-queues OK
-    remaining_p2: list[str] = []
+    # Verify scale_down restored exact initial worker replica count and probe-queues OK
+    remaining_workers: list[str] = []
     for _ in range(15):
-        remaining_p2 = _find_service_containers(ctx.compose_project, "worker-p2")
-        if len(remaining_p2) == initial_replicas:
+        remaining_workers = _find_service_containers(ctx.compose_project, "worker")
+        if len(remaining_workers) == initial_replicas:
             break
         await asyncio.sleep(1.0)
     post_scale_probe = await asyncio.to_thread(_probe_celery_queues, ctx.compose_project)
@@ -2148,15 +2144,15 @@ async def run_e06(ctx: EvalContext) -> dict[str, Any]:
         "qos_after": qos_after,
         "scale_up": scale_up_res,
         "scale_down": scale_down_res,
-        "scaled_worker_p2_containers": p2_containers,
-        "ready_worker_p2_hostnames": ready_worker_p2_hostnames,
-        "restored_worker_p2_containers": remaining_p2,
+        "scaled_worker_containers": worker_containers,
+        "ready_worker_hostnames": ready_worker_hostnames,
+        "restored_worker_containers": remaining_workers,
         "scale_down_verified": {
             "scale_down_rc_zero": int(scale_down_res.get("rc", 1)) == 0,
-            "restored_initial_replica_count": len(remaining_p2) == initial_replicas,
-            "exact_one_worker_p2_container": len(remaining_p2) == 1,
+            "restored_initial_replica_count": len(remaining_workers) == initial_replicas,
+            "exact_one_worker_container": len(remaining_workers) == 1,
             "probe_queues_ok": bool(post_scale_probe.get("ok")),
-            "post_scale_worker_p2_hostnames": list(post_scale_probe.get("worker_p2_hostnames") or []),
+            "post_scale_worker_hostnames": list(post_scale_probe.get("worker_hostnames") or []),
         },
         "doc_count": len(run_uids),
         "wall_time_ms": round(wall_ms, 2),
@@ -2303,7 +2299,7 @@ async def run_e07_e08(ctx: EvalContext) -> dict[str, Any]:
 
 
 def _recreate_app_services_with_override(project: str, override_file: Path | None) -> dict[str, Any]:
-    """Recreate ONLY api, worker-p1, worker-p2 in the target compose project."""
+    """Recreate ONLY api, worker, pg-dispatcher in the target compose project."""
     cmd = [
         "docker",
         "compose",
@@ -2318,7 +2314,7 @@ def _recreate_app_services_with_override(project: str, override_file: Path | Non
     ]
     if override_file is not None:
         cmd.extend(["-f", str(override_file)])
-    cmd.extend(["up", "-d", "--no-deps", "--force-recreate", "api", "worker-p1", "worker-p2"])
+    cmd.extend(["up", "-d", "--no-deps", "--force-recreate", "api", "worker", "pg-dispatcher"])
     proc = _run_cmd(cmd, timeout=90.0)
     return {"rc": proc.returncode, "stderr_tail": proc.stderr.strip()[-300:]}
 
@@ -2337,12 +2333,12 @@ async def _wait_api_healthy(ctx: EvalContext, *, timeout_seconds: float = 45.0) 
     return False
 
 
-def _read_worker_p2_qos_pools(project: str) -> dict[str, Any]:
-    p2_containers = _find_service_containers(project, "worker-p2")
-    if not p2_containers:
-        return {"error": "worker-p2 container not found"}
+def _read_worker_qos_pools(project: str) -> dict[str, Any]:
+    worker_containers = _find_service_containers(project, "worker")
+    if not worker_containers:
+        return {"error": "worker container not found"}
     pool_py = "import json; from app.core.config import BaseConfig; c = BaseConfig(); print(json.dumps({'pool': c.QOS_MODEL_POOL, 'pools': c.QOS_MODEL_POOLS}))"
-    proc = _run_cmd(["docker", "exec", p2_containers[0], "python", "-c", pool_py], timeout=15.0)
+    proc = _run_cmd(["docker", "exec", worker_containers[0], "python", "-c", pool_py], timeout=15.0)
     if proc.returncode == 0 and proc.stdout.strip():
         return json.loads(proc.stdout.strip())
     return {"error": proc.stderr.strip()[:200]}
@@ -2356,7 +2352,7 @@ async def run_e09(ctx: EvalContext) -> dict[str, Any]:
             "mode": "e09",
             "timestamp_utc": _utc_now_iso(),
             "status": "SKIPPED_RESTART_NOT_ALLOWED",
-            "reason": "Pass --e09-allow-restart to explicitly authorize api/worker-p1/worker-p2 container recreation.",
+            "reason": "Pass --e09-allow-restart to explicitly authorize api/worker/pg-dispatcher container recreation.",
             "gpustack_topology": gpustack,
         }
 
@@ -2369,19 +2365,19 @@ async def run_e09(ctx: EvalContext) -> dict[str, Any]:
             "gpustack_topology": gpustack,
         }
 
-    before_worker_p2_containers = _find_service_containers(ctx.compose_project, "worker-p2")
-    before_worker_p2_count = len(before_worker_p2_containers)
-    before_worker_p2_pools = await asyncio.to_thread(_read_worker_p2_qos_pools, ctx.compose_project)
+    before_worker_containers = _find_service_containers(ctx.compose_project, "worker")
+    before_worker_count = len(before_worker_containers)
+    before_worker_pools = await asyncio.to_thread(_read_worker_qos_pools, ctx.compose_project)
 
     override_yaml = (
         "services:\n"
         "  api:\n"
         "    environment:\n"
         f"      QOS_MODEL_POOLS: '{E09_ISOLATED_POOLS_JSON}'\n"
-        "  worker-p1:\n"
+        "  worker:\n"
         "    environment:\n"
         f"      QOS_MODEL_POOLS: '{E09_ISOLATED_POOLS_JSON}'\n"
-        "  worker-p2:\n"
+        "  pg-dispatcher:\n"
         "    environment:\n"
         f"      QOS_MODEL_POOLS: '{E09_ISOLATED_POOLS_JSON}'\n"
     )
@@ -2390,7 +2386,7 @@ async def run_e09(ctx: EvalContext) -> dict[str, Any]:
     restore_res: dict[str, Any] = {}
     active_pools: dict[str, Any] = {}
     restored_pools: dict[str, Any] = {}
-    restored_worker_p2_containers: list[str] = []
+    restored_worker_containers: list[str] = []
     e03_like_result: dict[str, Any] = {}
 
     with tempfile.TemporaryDirectory(prefix="pr32_e09_") as tmpdir:
@@ -2400,7 +2396,7 @@ async def run_e09(ctx: EvalContext) -> dict[str, Any]:
             apply_res = await asyncio.to_thread(_recreate_app_services_with_override, ctx.compose_project, override_path)
             api_ready = await _wait_api_healthy(ctx)
             await asyncio.sleep(3.0)
-            active_pools = await asyncio.to_thread(_read_worker_p2_qos_pools, ctx.compose_project)
+            active_pools = await asyncio.to_thread(_read_worker_qos_pools, ctx.compose_project)
             if not api_ready:
                 raise RuntimeError("API did not become healthy after applying E09 QOS_MODEL_POOLS override")
             # Run the EXACT SAME multi-doc P2 batch workload as E03
@@ -2409,15 +2405,12 @@ async def run_e09(ctx: EvalContext) -> dict[str, Any]:
             restore_res = await asyncio.to_thread(_recreate_app_services_with_override, ctx.compose_project, None)
             await _wait_api_healthy(ctx)
             await asyncio.sleep(2.0)
-            restored_worker_p2_containers = _find_service_containers(ctx.compose_project, "worker-p2")
-            restored_pools = await asyncio.to_thread(_read_worker_p2_qos_pools, ctx.compose_project)
+            restored_worker_containers = _find_service_containers(ctx.compose_project, "worker")
+            restored_pools = await asyncio.to_thread(_read_worker_qos_pools, ctx.compose_project)
 
-    restored_worker_p2_count = len(restored_worker_p2_containers)
+    restored_worker_count = len(restored_worker_containers)
     restored_matches_before = (
-        restore_res.get("rc") == 0
-        and restored_worker_p2_count == before_worker_p2_count
-        and restored_pools == before_worker_p2_pools
-        and "error" not in restored_pools
+        restore_res.get("rc") == 0 and restored_worker_count == before_worker_count and restored_pools == before_worker_pools and "error" not in restored_pools
     )
 
     return {
@@ -2426,13 +2419,13 @@ async def run_e09(ctx: EvalContext) -> dict[str, Any]:
         "status": "MEASURED_ISOLATED_POOLS",
         "gpustack_topology": gpustack,
         "configured_pools": E09_ISOLATED_POOLS,
-        "before_worker_p2_count": before_worker_p2_count,
-        "before_worker_p2_pools": before_worker_p2_pools,
+        "before_worker_count": before_worker_count,
+        "before_worker_pools": before_worker_pools,
         "apply_recreate": apply_res,
-        "verified_worker_p2_pools": active_pools,
+        "verified_worker_pools": active_pools,
         "restore_recreate": restore_res,
-        "restored_worker_p2_count": restored_worker_p2_count,
-        "restored_worker_p2_pools": restored_pools,
+        "restored_worker_count": restored_worker_count,
+        "restored_worker_pools": restored_pools,
         "restored_matches_before": restored_matches_before,
         "workload_result": e03_like_result,
     }
@@ -2467,7 +2460,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--e09-allow-restart",
         action="store_true",
-        help="Explicit opt-in flag authorizing api/worker-p1/worker-p2 container recreation in E09.",
+        help="Explicit opt-in flag authorizing api/worker/pg-dispatcher container recreation in E09.",
     )
     parser.add_argument(
         "--cold-reset-qos-window",

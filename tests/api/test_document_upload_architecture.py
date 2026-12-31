@@ -312,11 +312,11 @@ def test_submit_document_storage_compensation_on_db_commit_failure(isolated_db: 
 
 
 def test_reconcile_orphan_objects_respects_references_and_grace_period(isolated_db: Path) -> None:
-    """验证孤儿对象回收仅清理超宽限期的无引用文件，保护活文档、在途宽限期对象并注册 Beat 任务。"""
+    """验证孤儿对象回收仅清理超宽限期的无引用文件，保护活文档、在途宽限期对象并纳入周期调度规格。"""
     del isolated_db
 
-    beat_tasks = {entry["task"] for entry in celery_module.celery_app.conf.beat_schedule.values()}
-    assert celery_module.BEAT_TASK_RECONCILE_ORPHAN_OBJECTS in beat_tasks
+    periodic_tasks = {entry["task"] for entry in celery_module.PERIODIC_SCHEDULER_SPECS.values()}
+    assert celery_module.BEAT_TASK_RECONCILE_ORPHAN_OBJECTS in periodic_tasks
     assert ingest_tasks.reconcile_orphan_objects_task.name == celery_module.BEAT_TASK_RECONCILE_ORPHAN_OBJECTS
     assert celery_module.BEAT_TASK_RECONCILE_ORPHAN_OBJECTS in celery_module.celery_app.tasks
 

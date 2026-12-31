@@ -14,10 +14,18 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
 from app.core.enums import ConceptRelationType, OntologyReviewStatus
-from app.documents.precheck import spec_diff_veto
 from app.models.ontology import KbConcept
 from app.services.access import record_audit_log
 from app.utils.uuid_tools import generate_uuid7
+
+
+def _check_spec_diff_veto(tag_a: str, tag_b: str) -> bool:
+    """按需加载 spec_diff_veto，避免控制面导入标签服务时拉起整个文档解码栈。"""
+    # 延迟导入：仅在实际执行标签规格冲突校验时加载 precheck，避免控制面拉起解码器依赖。
+    from app.documents.precheck import spec_diff_veto
+
+    return spec_diff_veto(tag_a, tag_b)
+
 
 _CERTIFIED_REVIEW_STATUSES: tuple[str, ...] = (
     OntologyReviewStatus.ENFORCED.value,
@@ -47,7 +55,7 @@ def _merge_aliases_safely(canonical_name: str, existing: list[str] | None, incom
         cleaned = str(raw).strip()
         if not cleaned or cleaned in seen or len(cleaned) > 128:
             continue
-        if spec_diff_veto(canonical_name, cleaned):
+        if _check_spec_diff_veto(canonical_name, cleaned):
             continue
         seen.add(cleaned)
         merged.append(cleaned)
@@ -68,7 +76,7 @@ def _validate_aliases_or_raise(canonical_name: str, aliases: list[str]) -> list[
                 detail=f"别名长度超过 128 字符限制: {cleaned[:32]}...",
                 custom_code=42215,
             )
-        if spec_diff_veto(canonical_name, cleaned):
+        if _check_spec_diff_veto(canonical_name, cleaned):
             raise CustomException(
                 status_code=422,
                 detail=f"Spec-Diff Veto 拒绝冲突别名归并: '{canonical_name}' 与 '{cleaned}' 存在规格、编号或反义词差异",
@@ -140,7 +148,7 @@ async def upsert_canonical_tags(
             merged_target: KbConcept | None = None
             for row in existing_rows:
                 aliases = list(row.aliases_json or [])
-                if cleaned in aliases and not spec_diff_veto(row.canonical_label, cleaned):
+                if cleaned in aliases and not _check_spec_diff_veto(row.canonical_label, cleaned):
                     merged_target = row
                     break
 

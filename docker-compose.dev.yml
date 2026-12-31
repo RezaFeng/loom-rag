@@ -1,0 +1,23 @@
+# 本地开发联调叠加层（配合 docker-compose.yml 与 .env.compose.local 使用）
+# 挂载宿主机 app/、pipelines/、web/dist/ 只读目录，改代码或流水线后直接 restart 秒级生效，无需重新打包镜像。
+x-dev-override: &dev-override
+  volumes:
+    - ./app:/app/app:ro
+    - ./pipelines:/app/pipelines:ro
+    - ./web/dist:/app/web/dist:ro
+  environment:
+    MODEL_EMBEDDING_DIMENSIONS: ${MODEL_EMBEDDING_DIMENSIONS:-1024}
+    MODEL_VISION_MAX_ELEMENTS_PER_DOC: ${MODEL_VISION_MAX_ELEMENTS_PER_DOC:-48}
+    MODEL_VISION_MAX_VLM_ELEMENTS_PER_DOC: ${MODEL_VISION_MAX_VLM_ELEMENTS_PER_DOC:-24}
+    MODEL_READ_TIMEOUT_SECONDS: ${MODEL_READ_TIMEOUT_SECONDS:-60.0}
+    KB_LLM_TAGGING_ENABLED: ${KB_LLM_TAGGING_ENABLED:-true}
+
+services:
+  init:
+    <<: *dev-override
+  api:
+    <<: *dev-override
+  worker:
+    <<: *dev-override
+  pg-dispatcher:
+    <<: *dev-override

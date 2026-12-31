@@ -20,7 +20,7 @@ import re
 import socket
 from collections.abc import Sequence
 from datetime import timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse, urlunparse
 
 import httpx
@@ -33,9 +33,6 @@ from app.core.custom_exception import CustomException
 from app.core.enums import Environment, OutboxEventType, OutboxTargetStatus, QoSPriority
 from app.core.transitions import Clock, default_clock, normalize_clock_time
 from app.db import session as db_session
-from app.integrations.model_gateway import ModelGatewayClient
-from app.integrations.qdrant import QdrantHybridVectorStore
-from app.integrations.storage import RustFSClient
 from app.integrations.vector_store import (
     DEFAULT_DENSE_VECTOR_DIM,
     HybridVectorStore,
@@ -43,16 +40,14 @@ from app.integrations.vector_store import (
 )
 from app.models.document import KbDocBuild
 from app.models.outbox import KbOutboxEvent
-from app.services.publication.chunk_loader import load_build_chunks
-from app.services.publication.cleanup import (
-    DEFAULT_BUILD_RETENTION_SECONDS,
-    cleanup_build_artifacts,
-)
-from app.services.publication.indexer import (
-    build_chunk_doc_id,
-    build_hybrid_vector_point,
-    resolve_chunk_dense_vectors,
-)
+from app.services.publication.cleanup import DEFAULT_BUILD_RETENTION_SECONDS
+
+if TYPE_CHECKING:
+    # 延迟导入：仅类型检查阶段引用模型网关类型，避免控制面拉起额外依赖。
+    from app.integrations.model_gateway import ModelGatewayClient
+
+    # 延迟导入：仅类型检查阶段引用对象存储类型。
+    from app.integrations.storage import RustFSClient
 from app.services.publication.mutations import (
     advance_outbox_target_delivery,
     enqueue_outbox_event_in_tx,
@@ -795,6 +790,9 @@ async def dispatch_single_outbox_event(
     owns_store = False
     store: HybridVectorStore | None = vector_store
     if store is None and (getattr(cfg, "QDRANT_ENABLED", False) or str(getattr(cfg, "QDRANT_URL", "")).strip()):
+        # 延迟导入：仅在需要创建向量客户端时加载 Qdrant，避免控制面启动拉起 qdrant_client/numpy。
+        from app.integrations.qdrant import QdrantHybridVectorStore
+
         store = QdrantHybridVectorStore.from_settings(cfg)
         owns_store = True
 
@@ -835,6 +833,16 @@ async def dispatch_single_outbox_event(
             ev_build_uid = event.build_uid
             ev_generation = target.generation if target else int(payload.get("generation") or 1)
             ev_type = str(event.event_type)
+
+            # 延迟导入：仅在 UPSERT_INDEX 发件箱重试路径按需加载切块读取器。
+            from app.services.publication.chunk_loader import load_build_chunks
+
+            # 延迟导入：仅在 UPSERT_INDEX 发件箱重试路径按需加载索引构造器。
+            from app.services.publication.indexer import (
+                build_chunk_doc_id,
+                build_hybrid_vector_point,
+                resolve_chunk_dense_vectors,
+            )
 
             all_chunks = (
                 await load_build_chunks(
@@ -1084,6 +1092,9 @@ async def dispatch_single_outbox_event(
                     cleanup_storage = RustFSClient.from_settings(cfg)
                     owns_cleanup_storage = True
                 try:
+                    # 延迟导入：仅在 DELETE_VERSION 回收路径按需加载构建清理器。
+                    from app.services.publication.cleanup import cleanup_build_artifacts
+
                     report = await cleanup_build_artifacts(
                         session,
                         tenant_id=ev_tenant_id,

@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.enums import IngestOutcome, IngestRunStatus
 from app.core.transitions import Clock, default_clock, normalize_clock_time
 from app.models.document import KbIngestRun
+from app.services.publication.mutations import notify_ingest_slot_freed_in_tx
 from app.utils.uuid_tools import generate_uuid7
 
 
@@ -64,9 +65,12 @@ async def complete_run_in_tx(
     )
     result = cast(CursorResult[Any], await db.execute(cas_stmt))
     await db.flush()
+    applied = (result.rowcount or 0) == 1
+    if applied:
+        await notify_ingest_slot_freed_in_tx(db, run_uid)
     if auto_commit:
         await db.commit()
-    return (result.rowcount or 0) == 1
+    return applied
 
 
 async def reschedule_stale_generation_runs_in_tx(

@@ -338,9 +338,10 @@ def test_ingest_tasks_worker_loop_beat_names_reconcile_redispatch_crash_and_p2_c
     """验证 run_in_worker_loop、beat_schedule 任务名一致、自愈重派发、崩溃计数记录与 p2_bulk 冷却退避。"""
     del isolated_db
 
-    # 1. DOMAIN-006：Beat 仅调度周期维护任务，不重复 pg-dispatcher；任务名仍与注册表完全一致
-    beat_tasks = {entry["task"] for entry in celery_module.celery_app.conf.beat_schedule.values()}
-    assert celery_module.BEAT_TASK_RECONCILE_ORPHAN_OBJECTS in beat_tasks
+    # 1. PR33/DOMAIN-006：退役 Beat，由 pg-dispatcher 周期规格管理周期维护任务，不注册旧对账/发件箱 Celery 任务
+    assert not dict(celery_module.celery_app.conf.beat_schedule or {})
+    periodic_tasks = {entry["task"] for entry in celery_module.PERIODIC_SCHEDULER_SPECS.values()}
+    assert celery_module.BEAT_TASK_RECONCILE_ORPHAN_OBJECTS in periodic_tasks
     assert "loom_rag.dispatch_outbox_batch" not in celery_module.celery_app.tasks
 
     # 2. _run_async 必须经由 run_in_worker_loop 执行，而非每次 asyncio.run
@@ -481,8 +482,10 @@ def test_ingest_tasks_worker_loop_beat_names_reconcile_redispatch_crash_and_p2_c
             dispatched_calls.append(msg.to_payload())
             return f"task-{msg.run_uid}"
 
-        monkeypatch.setattr(ingest_tasks, "dispatch_ingest_message", _spy_dispatch_msg)
-        reconcile_summary = await ingest_tasks.reconcile_stale_documents_async(
+        from app.tasks import pg_dispatcher as pg_dispatcher_mod
+
+        monkeypatch.setattr(pg_dispatcher_mod, "dispatch_ingest_message", _spy_dispatch_msg)
+        reconcile_summary = await pg_dispatcher_mod.reconcile_stale_documents_async(
             stale_timeout_seconds=60,
         )
         assert reconcile_summary["requeued_doc_uids"] == [doc_requeue_uid]
@@ -490,7 +493,7 @@ def test_ingest_tasks_worker_loop_beat_names_reconcile_redispatch_crash_and_p2_c
         # PR06-DOM-004: enqueue_due_retry 已写入 DISPATCH_INGEST 发件箱，对账器不重复直投；由 dispatch_ingest_outbox_async 单次投递
         assert dispatched_calls == []
 
-        dispatch_summary = await ingest_tasks.dispatch_ingest_outbox_async()
+        dispatch_summary = await pg_dispatcher_mod.dispatch_ingest_outbox_async()
         assert dispatch_summary["dispatched"] == 1
         assert len(dispatched_calls) == 1
         assert dispatched_calls[0]["doc_uid"] == doc_requeue_uid

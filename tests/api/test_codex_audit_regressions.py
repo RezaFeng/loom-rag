@@ -393,9 +393,11 @@ def test_finding_3_outbox_bulk_failure_retry_and_db_index_hydration(
 
         event_id = asyncio.run(_reset_outbox_for_dispatch())
 
+        from app.tasks import pg_dispatcher as pg_dispatcher_mod
+
         # 首次派发命中 429/503：必须调用 fail_outbox_attempt 且严禁 ack done_mask
         first_dispatch = asyncio.run(
-            ingest_tasks.dispatch_outbox_batch_async(
+            pg_dispatcher_mod.dispatch_outbox_batch_async(
                 vector_store=flaky_store,
                 storage_client=app.state.rustfs_client,
                 model_gateway=app.state.model_gateway,
@@ -415,7 +417,7 @@ def test_finding_3_outbox_bulk_failure_retry_and_db_index_hydration(
         # 退避到期后第二次干净重试：必须 ack done_mask 并释放重试退避时间
         asyncio.run(_release_outbox_backoff(event_id))
         second_dispatch = asyncio.run(
-            ingest_tasks.dispatch_outbox_batch_async(
+            pg_dispatcher_mod.dispatch_outbox_batch_async(
                 vector_store=flaky_store,
                 storage_client=app.state.rustfs_client,
                 model_gateway=app.state.model_gateway,

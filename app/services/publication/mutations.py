@@ -550,6 +550,16 @@ async def enqueue_outbox_event_in_tx(
     return event, True
 
 
+async def notify_ingest_slot_freed_in_tx(db: AsyncSession, run_uid: str) -> None:
+    """在 PostgreSQL 事务内发出槽位释放 NOTIFY，唤醒 pg-dispatcher 在毫秒级补投下一条待执行任务。"""
+    if _session_dialect_name(db) != "postgresql":
+        return
+    await db.execute(
+        text("SELECT pg_notify('loom_ingest_outbox', :payload)"),
+        {"payload": f"slot_freed:{run_uid}"},
+    )
+
+
 async def revoke_active_pointers_for_document(
     db: AsyncSession,
     *,
@@ -856,127 +866,247 @@ class ClaimedDispatchEvent:
     retry_count: int
 
 
-async def claim_pending_dispatch_ingest_outbox_batch(
+async def get_ingest_slot_occupancy(
     db: AsyncSession,
     *,
-    priority: QoSPriority,
-    max_in_flight: int,
-    batch_size: int = 50,
-    lease_seconds: int = 15,
-    max_retries: int = 5,
     clock: Clock = default_clock,
-) -> list[ClaimedDispatchEvent]:
-    """Reserve bounded broker slots and claim events fairly across tenants in one transaction."""
-    if min(batch_size, max_in_flight, lease_seconds, max_retries) < 1:
-        raise ValueError("派发上限和租约必须大于等于 1")
-
-    is_pg = await _is_postgresql(db)
-    if is_pg:
-        # Outstanding deliveries and short claims share one budget across dispatcher processes.
-        await db.execute(text("SELECT pg_advisory_xact_lock(1802, hashtext(:priority))"), {"priority": priority.value})
-
+) -> tuple[int, int]:
+    """统计当前仍占槽位的活跃入库任务数 `(active_p1, active_p2)`（含未过期 RUNNING 租约与已投递/派发中 QUEUED）。"""
     now = normalize_clock_time(clock())
-    queued = (
-        KbIngestRun.priority == priority.value,
-        KbIngestRun.run_status == IngestRunStatus.QUEUED.value,
-    )
+    running_rows = (
+        await db.execute(
+            select(KbIngestRun.priority, func.count())
+            .where(
+                KbIngestRun.is_deleted == 0,
+                KbIngestRun.run_status == IngestRunStatus.RUNNING.value,
+                or_(
+                    KbIngestRun.lease_expires_at.is_(None),
+                    KbIngestRun.lease_expires_at > now,
+                ),
+            )
+            .group_by(KbIngestRun.priority),
+        )
+    ).all()
+
     newer = aliased(KbOutboxEvent)
-    latest = ~select(newer.id).where(newer.dispatch_run_uid == KbOutboxEvent.dispatch_run_uid, newer.id > KbOutboxEvent.id).exists()
-    occupied = (
-        await db.scalar(
-            select(func.count())
+    latest = (
+        ~select(newer.id)
+        .where(
+            newer.dispatch_run_uid == KbOutboxEvent.dispatch_run_uid,
+            newer.event_type == OutboxEventType.DISPATCH_INGEST.value,
+            newer.id > KbOutboxEvent.id,
+        )
+        .exists()
+    )
+    queued_dispatched_rows = (
+        await db.execute(
+            select(KbIngestRun.priority, func.count())
             .select_from(KbOutboxEvent)
             .join(KbIngestRun, KbIngestRun.run_uid == KbOutboxEvent.dispatch_run_uid)
             .where(
-                *queued,
+                KbIngestRun.is_deleted == 0,
+                KbIngestRun.run_status == IngestRunStatus.QUEUED.value,
+                KbOutboxEvent.event_type == OutboxEventType.DISPATCH_INGEST.value,
                 latest,
                 or_(
                     KbOutboxEvent.target_status == OutboxTargetStatus.DELIVERED.value,
                     (KbOutboxEvent.target_status == OutboxTargetStatus.IN_FLIGHT.value) & (KbOutboxEvent.locked_until > now),
                 ),
-            ),
+            )
+            .group_by(KbIngestRun.priority),
         )
-        or 0
-    )
-    limit = min(batch_size, max_in_flight - occupied)
-    if limit <= 0:
-        await db.commit()
-        return []
+    ).all()
 
-    recent = (
-        select(KbOutboxEvent.tenant_id, func.max(KbOutboxEvent.update_time).label("last_dispatch"))
-        .join(KbIngestRun, KbIngestRun.run_uid == KbOutboxEvent.dispatch_run_uid)
+    counts: dict[str, int] = {
+        QoSPriority.P1_FASTTRACK.value: 0,
+        QoSPriority.P2_BULK.value: 0,
+    }
+    for priority_val, cnt in (*running_rows, *queued_dispatched_rows):
+        key = str(priority_val or "")
+        if key in counts:
+            counts[key] += int(cnt or 0)
+    return counts[QoSPriority.P1_FASTTRACK.value], counts[QoSPriority.P2_BULK.value]
+
+
+async def claim_pending_ingest_outbox_unified(
+    db: AsyncSession,
+    *,
+    total_slots: int = 4,
+    reserved_p1_slots: int = 1,
+    batch_size: int = 50,
+    lease_seconds: int = 15,
+    max_retries: int = 5,
+    allow_bulk: bool = True,
+    p2_starvation_age_seconds: int = 60,
+    clock: Clock = default_clock,
+) -> tuple[list[ClaimedDispatchEvent], int, int]:
+    """在全局单锁下按 Guard-Channel 预留（N1+N2<=C, N2<=C-R）与 P2 老化防饥饿统一认领待派发入库事件。"""
+    if min(batch_size, total_slots, lease_seconds, max_retries) < 1:
+        raise ValueError("总槽位、批次、租约和重试上限必须大于等于 1")
+    if reserved_p1_slots < 0 or p2_starvation_age_seconds < 0:
+        raise ValueError("P1 预留槽位与防饥饿阈值不得为负数")
+
+    is_pg = await _is_postgresql(db)
+    if is_pg:
+        # PR33: 全局统一执行池单锁，杜绝 P1/P2 并发派发各自看到同一空闲槽位导致超发。
+        await db.execute(text("SELECT pg_advisory_xact_lock(1802, 1)"))
+
+    now = normalize_clock_time(clock())
+    effective_total = max(1, int(total_slots))
+    effective_reserved_p1 = min(max(0, int(reserved_p1_slots)), max(0, effective_total - 1))
+    max_p2_slots = effective_total - effective_reserved_p1
+
+    active_p1, active_p2 = await get_ingest_slot_occupancy(db, clock=clock)
+    free_total = max(0, effective_total - (active_p1 + active_p2))
+    free_p2 = max(0, max_p2_slots - active_p2) if allow_bulk else 0
+    if free_total <= 0:
+        await db.commit()
+        return [], active_p1, active_p2
+
+    newer = aliased(KbOutboxEvent)
+    latest = (
+        ~select(newer.id)
         .where(
-            KbIngestRun.priority == priority.value,
-            KbOutboxEvent.update_time >= now - timedelta(minutes=5),
-            KbOutboxEvent.target_status.in_((OutboxTargetStatus.IN_FLIGHT.value, OutboxTargetStatus.DELIVERED.value)),
+            newer.dispatch_run_uid == KbOutboxEvent.dispatch_run_uid,
+            newer.event_type == OutboxEventType.DISPATCH_INGEST.value,
+            newer.id > KbOutboxEvent.id,
         )
-        .group_by(KbOutboxEvent.tenant_id)
-        .subquery()
+        .exists()
     )
-    candidates = (
-        select(
-            KbOutboxEvent.id,
-            KbIngestRun.generation,
-            func.row_number().over(partition_by=KbOutboxEvent.tenant_id, order_by=KbOutboxEvent.id).label("tenant_rank"),
-            recent.c.last_dispatch,
+
+    claimed: list[ClaimedDispatchEvent] = []
+    claimed_ids: set[int] = set()
+
+    async def _claim_for_priority(
+        priority: QoSPriority,
+        limit: int,
+        *,
+        aged_before: datetime | None = None,
+    ) -> list[ClaimedDispatchEvent]:
+        if limit <= 0:
+            return []
+        recent = (
+            select(KbOutboxEvent.tenant_id, func.max(KbOutboxEvent.update_time).label("last_dispatch"))
+            .join(KbIngestRun, KbIngestRun.run_uid == KbOutboxEvent.dispatch_run_uid)
+            .where(
+                KbIngestRun.priority == priority.value,
+                KbOutboxEvent.event_type == OutboxEventType.DISPATCH_INGEST.value,
+                KbOutboxEvent.update_time >= now - timedelta(minutes=5),
+                KbOutboxEvent.target_status.in_((OutboxTargetStatus.IN_FLIGHT.value, OutboxTargetStatus.DELIVERED.value)),
+            )
+            .group_by(KbOutboxEvent.tenant_id)
+            .subquery()
         )
-        .join(KbIngestRun, KbIngestRun.run_uid == KbOutboxEvent.dispatch_run_uid)
-        .outerjoin(recent, KbOutboxEvent.tenant_id == recent.c.tenant_id)
-        .where(
-            *queued,
+        where_clauses: list[Any] = [
+            KbIngestRun.is_deleted == 0,
+            KbIngestRun.priority == priority.value,
+            KbIngestRun.run_status == IngestRunStatus.QUEUED.value,
+            KbOutboxEvent.event_type == OutboxEventType.DISPATCH_INGEST.value,
             latest,
-            KbOutboxEvent.target_status.in_((OutboxTargetStatus.PENDING.value, OutboxTargetStatus.RETRY_WAIT.value, OutboxTargetStatus.IN_FLIGHT.value)),
+            KbOutboxEvent.target_status.in_(
+                (
+                    OutboxTargetStatus.PENDING.value,
+                    OutboxTargetStatus.RETRY_WAIT.value,
+                    OutboxTargetStatus.IN_FLIGHT.value,
+                ),
+            ),
             KbOutboxEvent.retry_count < max_retries,
             or_(KbOutboxEvent.locked_until.is_(None), KbOutboxEvent.locked_until <= now),
             or_(KbOutboxEvent.next_retry_at.is_(None), KbOutboxEvent.next_retry_at <= now),
-        )
-    )
-    if priority == QoSPriority.P2_BULK:
-        candidates = candidates.where(
-            ~select(KbQosPolicy.id)
-            .where(
-                KbQosPolicy.tenant_id == KbIngestRun.tenant_id,
-                KbQosPolicy.policy_scope == "default",
-                KbQosPolicy.pause_bulk.is_(True),
-            )
-            .exists()
-        )
-    ranked = candidates.subquery()
-    stmt = (
-        select(KbOutboxEvent, ranked.c.generation)
-        .join(ranked, ranked.c.id == KbOutboxEvent.id)
-        .order_by(ranked.c.tenant_rank, ranked.c.last_dispatch.asc().nulls_first(), KbOutboxEvent.id)
-        .limit(limit)
-    )
-    if is_pg:
-        stmt = stmt.with_for_update(of=KbOutboxEvent, skip_locked=True)
+        ]
+        if claimed_ids:
+            where_clauses.append(KbOutboxEvent.id.notin_(sorted(claimed_ids)))
+        if aged_before is not None:
+            where_clauses.append(KbOutboxEvent.create_time <= aged_before)
 
-    claimed: list[ClaimedDispatchEvent] = []
-    for row, generation in (await db.execute(stmt)).all():
-        row.target_status = OutboxTargetStatus.IN_FLIGHT.value
-        row.locked_until = now + timedelta(seconds=lease_seconds)
-        token = generate_uuid7()
-        row.dispatch_token = token
-        row.update_time = now
-        row.update_timestamp = int(now.timestamp())
-        claimed.append(
-            ClaimedDispatchEvent(
-                event_id=row.id,
-                dispatch_token=token,
-                tenant_id=row.tenant_id,
-                kb_id=row.kb_id,
-                doc_uid=row.doc_uid,
-                doc_version=row.doc_version,
-                dedup_key=row.dedup_key,
-                run_uid=str(row.dispatch_run_uid or ""),
-                generation=generation,
-                priority=priority,
-                retry_count=row.retry_count,
+        candidates = (
+            select(
+                KbOutboxEvent.id,
+                KbIngestRun.generation,
+                func.row_number().over(partition_by=KbOutboxEvent.tenant_id, order_by=KbOutboxEvent.id).label("tenant_rank"),
+                recent.c.last_dispatch,
             )
+            .join(KbIngestRun, KbIngestRun.run_uid == KbOutboxEvent.dispatch_run_uid)
+            .outerjoin(recent, KbOutboxEvent.tenant_id == recent.c.tenant_id)
+            .where(*where_clauses)
         )
+        if priority == QoSPriority.P2_BULK:
+            candidates = candidates.where(
+                ~select(KbQosPolicy.id)
+                .where(
+                    KbQosPolicy.tenant_id == KbIngestRun.tenant_id,
+                    KbQosPolicy.policy_scope == "default",
+                    KbQosPolicy.pause_bulk.is_(True),
+                )
+                .exists()
+            )
+        ranked = candidates.subquery()
+        stmt = (
+            select(KbOutboxEvent, ranked.c.generation)
+            .join(ranked, ranked.c.id == KbOutboxEvent.id)
+            .order_by(ranked.c.tenant_rank, ranked.c.last_dispatch.asc().nulls_first(), KbOutboxEvent.id)
+            .limit(limit)
+        )
+        if is_pg:
+            stmt = stmt.with_for_update(of=KbOutboxEvent, skip_locked=True)
+
+        batch_claimed: list[ClaimedDispatchEvent] = []
+        for row, generation in (await db.execute(stmt)).all():
+            row.target_status = OutboxTargetStatus.IN_FLIGHT.value
+            row.locked_until = now + timedelta(seconds=lease_seconds)
+            token = generate_uuid7()
+            row.dispatch_token = token
+            row.update_time = now
+            row.update_timestamp = int(now.timestamp())
+            claimed_ids.add(int(row.id))
+            batch_claimed.append(
+                ClaimedDispatchEvent(
+                    event_id=row.id,
+                    dispatch_token=token,
+                    tenant_id=row.tenant_id,
+                    kb_id=row.kb_id,
+                    doc_uid=row.doc_uid,
+                    doc_version=row.doc_version,
+                    dedup_key=row.dedup_key,
+                    run_uid=str(row.dispatch_run_uid or ""),
+                    generation=generation,
+                    priority=priority,
+                    retry_count=row.retry_count,
+                )
+            )
+        if batch_claimed:
+            await db.flush()
+        return batch_claimed
+
+    # 1. P2 防饥饿老化保底：连续 P1 洪峰导致 active_p2 == 0 且存在等待超阈值的 P2 事件时，先放行 1 条共享槽位（不侵占 R 保留槽）。
+    if allow_bulk and free_total > 0 and free_p2 > 0 and active_p2 == 0 and p2_starvation_age_seconds > 0:
+        aged_cutoff = now - timedelta(seconds=int(p2_starvation_age_seconds))
+        aged_p2 = await _claim_for_priority(QoSPriority.P2_BULK, 1, aged_before=aged_cutoff)
+        if aged_p2:
+            claimed.extend(aged_p2)
+            active_p2 += len(aged_p2)
+            free_total -= len(aged_p2)
+            free_p2 -= len(aged_p2)
+
+    # 2. P1 优先认领：可突破共享池突发至总容量 C（100% 利用率）。
+    p1_limit = min(batch_size - len(claimed), free_total)
+    if p1_limit > 0:
+        p1_rows = await _claim_for_priority(QoSPriority.P1_FASTTRACK, p1_limit)
+        if p1_rows:
+            claimed.extend(p1_rows)
+            active_p1 += len(p1_rows)
+            free_total -= len(p1_rows)
+
+    # 3. P2 填充剩余共享槽位：严格遵守 N2 <= C - R，永不侵占 P1 保留槽。
+    p2_limit = min(batch_size - len(claimed), free_total, free_p2)
+    if p2_limit > 0:
+        p2_rows = await _claim_for_priority(QoSPriority.P2_BULK, p2_limit)
+        if p2_rows:
+            claimed.extend(p2_rows)
+            active_p2 += len(p2_rows)
+
     await db.commit()
-    return claimed
+    return claimed, active_p1, active_p2
 
 
 async def settle_ingest_dispatch_claim(
@@ -1973,7 +2103,7 @@ __all__ = [
     "ClaimedDispatchEvent",
     "advance_outbox_target_delivery",
     "allocate_staging_build",
-    "claim_pending_dispatch_ingest_outbox_batch",
+    "claim_pending_ingest_outbox_unified",
     "count_build_chunk_evidences",
     "count_generation_chunk_evidences",
     "delete_active_pointer_for_generation_in_tx",
@@ -1981,7 +2111,9 @@ __all__ = [
     "delete_generation_chunk_evidences_in_tx",
     "discard_unreleased_build",
     "enqueue_outbox_event_in_tx",
+    "get_ingest_slot_occupancy",
     "mark_build_indexing",
+    "notify_ingest_slot_freed_in_tx",
     "persist_backfill_artifacts_in_tx",
     "prune_page_chunk_evidences_in_tx",
     "register_backfill_published_build_in_tx",

@@ -33,7 +33,7 @@ from app.services.ingestion.transitions import (
 )
 from app.services.publication.mutations import (
     ClaimedDispatchEvent,
-    claim_pending_dispatch_ingest_outbox_batch,
+    claim_pending_ingest_outbox_unified,
     enqueue_outbox_event_in_tx,
     settle_ingest_dispatch_claims_batch,
 )
@@ -139,31 +139,27 @@ async def dispatch_pending_ingest_outbox(
     lease_seconds: int = 15,
     retry_delay_seconds: int = 5,
     max_retries: int = 5,
-    p1_in_flight: int = 32,
-    p2_in_flight: int = 64,
+    total_slots: int = 4,
+    reserved_p1_slots: int = 1,
+    p2_starvation_age_seconds: int = 60,
     allow_bulk: bool = True,
     publish_concurrency: int = _DISPATCH_PUBLISH_CONCURRENCY,
     clock: Clock = default_clock,
 ) -> dict[str, Any]:
-    """短租约认领 DISPATCH_INGEST 发件箱，并发投递 Broker 后以单次令牌围栏批更新结算。"""
-    limits = [(QoSPriority.P1_FASTTRACK, p1_in_flight)]
-    if allow_bulk:
-        limits.append((QoSPriority.P2_BULK, p2_in_flight))
-    claimed_events: list[ClaimedDispatchEvent] = []
-    saturated_batch = False
-    for priority, limit in limits:
-        async with session_factory() as claim_db:
-            batch = await claim_pending_dispatch_ingest_outbox_batch(
-                claim_db,
-                priority=priority,
-                max_in_flight=limit,
-                batch_size=batch_size,
-                lease_seconds=lease_seconds,
-                max_retries=max_retries,
-                clock=clock,
-            )
-        claimed_events.extend(batch)
-        saturated_batch |= len(batch) == batch_size
+    """全局单锁 Guard-Channel 认领 DISPATCH_INGEST 发件箱，并发投递 Broker 后以令牌围栏批更新结算。"""
+    async with session_factory() as claim_db:
+        claimed_events, active_p1, active_p2 = await claim_pending_ingest_outbox_unified(
+            claim_db,
+            total_slots=total_slots,
+            reserved_p1_slots=reserved_p1_slots,
+            batch_size=batch_size,
+            lease_seconds=lease_seconds,
+            max_retries=max_retries,
+            allow_bulk=allow_bulk,
+            p2_starvation_age_seconds=p2_starvation_age_seconds,
+            clock=clock,
+        )
+    saturated_batch = len(claimed_events) == batch_size
 
     dispatched_tasks: list[dict[str, Any]] = []
     failed_dispatches: list[dict[str, Any]] = []
@@ -226,6 +222,10 @@ async def dispatch_pending_ingest_outbox(
         "failed": len(failed_dispatches),
         "stale_receipts": stale_receipts,
         "saturated_batch": saturated_batch,
+        "active_p1": active_p1,
+        "active_p2": active_p2,
+        "total_slots": max(1, int(total_slots)),
+        "reserved_p1_slots": min(max(0, int(reserved_p1_slots)), max(0, max(1, int(total_slots)) - 1)),
         "dispatched_tasks": dispatched_tasks,
         "failed_dispatches": failed_dispatches,
     }
