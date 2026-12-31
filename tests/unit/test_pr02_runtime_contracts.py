@@ -160,10 +160,15 @@ def test_pr02_ac02_celery_topology_queues_routes_and_zero_deprecation() -> None:
         assert isinstance(route_entry, dict)
         assert route_entry.get("queue") == expected_queue
 
-    from app.tasks.celery_app import PERIODIC_SCHEDULER_SPECS
+    from app.tasks.celery_app import (
+        BACKFILL_HINT_COOLDOWN_SECONDS,
+        ORPHAN_GC_INTERVAL_SECONDS,
+        PERIODIC_SCHEDULER_SPECS,
+    )
 
-    assert PERIODIC_SCHEDULER_SPECS["generation-backfill-10s"]["task"] == TASK_BACKFILL
-    assert PERIODIC_SCHEDULER_SPECS["generation-backfill-10s"]["queue"] == QUEUE_P2_BULK
+    assert BACKFILL_HINT_COOLDOWN_SECONDS == 10
+    assert ORPHAN_GC_INTERVAL_SECONDS == 3600
+    assert list(PERIODIC_SCHEDULER_SPECS.keys()) == ["reconcile-orphan-objects-3600s"]
     assert PERIODIC_SCHEDULER_SPECS["reconcile-orphan-objects-3600s"]["task"] == BEAT_TASK_RECONCILE_ORPHAN_OBJECTS
     assert PERIODIC_SCHEDULER_SPECS["reconcile-orphan-objects-3600s"]["queue"] == QUEUE_MAINTENANCE
     for entry_name, entry in PERIODIC_SCHEDULER_SPECS.items():

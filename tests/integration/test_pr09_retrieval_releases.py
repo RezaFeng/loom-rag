@@ -65,7 +65,6 @@ from app.services.releases import (
     switch_binding_generation,
     validate_and_preview_release,
 )
-from app.services.releases.backfill_lease import reserve_backfill_dispatch_slot
 from app.utils.uuid_tools import generate_uuid7
 from tests.fakes import DeterministicEmbeddingGateway
 
@@ -683,16 +682,9 @@ async def _run_pr09_ac04_ac05_ac06_ac08() -> None:
             assert bf["active_generation"] == 1
             rev_after_bf = int(bf["revision"])
 
-        async def _reserve_and_backfill(db: Any, **kwargs: Any) -> Any:
-            reserved, _, _ = await reserve_backfill_dispatch_slot(db)
-            if reserved is None:
-                return None
-            bid, tok = reserved
-            return await run_backfill_batch(db, binding_id=bid, dispatch_token=tok, **kwargs)
-
         # 第一页只写入 A，模拟认领第二页时进程退出。新会话必须等待过期并从游标继续。
         async with session_factory() as db:
-            first = await _reserve_and_backfill(db, model_gateway=DeterministicEmbeddingGateway(), storage=storage, vector_store=vector_store, batch_size=1)
+            first = await run_backfill_batch(db, model_gateway=DeterministicEmbeddingGateway(), storage=storage, vector_store=vector_store, batch_size=1)
             assert first is not None
             assert first.synced_doc_uids == (doc_a_v1["doc_uid"],)
             task = (await db.execute(select(KbBinding).where(KbBinding.kb_id == kb_id))).scalar_one()
@@ -702,7 +694,7 @@ async def _run_pr09_ac04_ac05_ac06_ac08() -> None:
             task.backfill_watermark_json = {**progress, "status": "running", "lease_until": 4102444800, "claim": "lost"}
             await db.commit()
         async with session_factory() as db:
-            assert await _reserve_and_backfill(db, model_gateway=DeterministicEmbeddingGateway(), storage=storage, vector_store=vector_store) is None
+            assert await run_backfill_batch(db, model_gateway=DeterministicEmbeddingGateway(), storage=storage, vector_store=vector_store) is None
             task = (await db.execute(select(KbBinding).where(KbBinding.kb_id == kb_id))).scalar_one()
             task.backfill_watermark_json = {**task.backfill_watermark_json, "lease_until": 0}
             await db.commit()
@@ -798,18 +790,18 @@ async def _run_pr09_ac04_ac05_ac06_ac08() -> None:
 
         # PR09-AC04: Catch up watermark to generation 2
         async with session_factory() as db:
-            resumed = await _reserve_and_backfill(db, model_gateway=DeterministicEmbeddingGateway(), storage=storage, vector_store=vector_store)
+            resumed = await run_backfill_batch(db, model_gateway=DeterministicEmbeddingGateway(), storage=storage, vector_store=vector_store)
             assert resumed is not None
             assert not resumed.manifest_parity
             assert doc_c["doc_uid"] in resumed.synced_doc_uids
             assert doc_a_v1["doc_uid"] not in resumed.synced_doc_uids
         async with session_factory() as db:
-            catch_up = await _reserve_and_backfill(db, model_gateway=DeterministicEmbeddingGateway(), storage=storage, vector_store=vector_store)
+            catch_up = await run_backfill_batch(db, model_gateway=DeterministicEmbeddingGateway(), storage=storage, vector_store=vector_store)
             assert catch_up is not None
             assert catch_up.manifest_parity
             assert doc_a_v1["doc_uid"] in catch_up.synced_doc_uids
             assert doc_c["doc_uid"] not in catch_up.synced_doc_uids
-            assert await _reserve_and_backfill(db, model_gateway=DeterministicEmbeddingGateway(), storage=storage, vector_store=vector_store) is None
+            assert await run_backfill_batch(db, model_gateway=DeterministicEmbeddingGateway(), storage=storage, vector_store=vector_store) is None
             assert any(old_id == stale_run_uid for old_id, _ in catch_up.rescheduled_runs)
 
             # Verify stale gen-1 run was superseded and new run targets gen 2 (complete it so cutover backlog is clear)
@@ -880,7 +872,7 @@ async def _run_pr09_ac04_ac05_ac06_ac08() -> None:
                 db, tenant_id=tenant_id, kb_id=kb_id, target_generation=2, target_release_code="rel-gen2@2", expected_revision=rev_after_bf
             )
             rev_after_bf = int(resume["revision"])
-            await _reserve_and_backfill(db, model_gateway=DeterministicEmbeddingGateway(), storage=storage, vector_store=vector_store)
+            await run_backfill_batch(db, model_gateway=DeterministicEmbeddingGateway(), storage=storage, vector_store=vector_store)
 
         # PR09-AC05: Concurrent CAS cutover with asyncio.Barrier(2) on same expected_revision
         barrier = asyncio.Barrier(2)
@@ -984,7 +976,7 @@ async def _run_pr09_ac04_ac05_ac06_ac08() -> None:
                 db, tenant_id=tenant_id, kb_id=kb_id, target_generation=1, target_release_code=initial_release_code, expected_revision=rev_gen2
             )
             rev_gen2 = int(resume["revision"])
-            await _reserve_and_backfill(db, model_gateway=DeterministicEmbeddingGateway(), storage=storage, vector_store=vector_store)
+            await run_backfill_batch(db, model_gateway=DeterministicEmbeddingGateway(), storage=storage, vector_store=vector_store)
 
             # Now rollback to gen 1 succeeds cleanly
             rb = await rollback_binding_generation(

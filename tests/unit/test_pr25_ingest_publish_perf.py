@@ -2934,6 +2934,10 @@ def test_settle_ingest_dispatch_claims_batch_pg_casts_null_next_retry_at() -> No
         def get_bind(self) -> _FakePgBind:
             return _FakePgBind()
 
+        async def scalar(self, stmt: Any) -> Any:
+            del stmt
+            return shanghai_now(naive=True)
+
         async def execute(self, stmt: Any) -> _FakeExecResult:
             compiled = str(stmt.compile(dialect=postgresql.dialect()))
             captured_sql.append(compiled)
@@ -2961,8 +2965,9 @@ def test_settle_ingest_dispatch_claims_batch_pg_casts_null_next_retry_at() -> No
             settlements=[(ev, None)],
         )
         assert settled == {1}
-        assert len(captured_sql) == 1
-        sql_text = captured_sql[0]
+        assert len(captured_sql) == 2
+        assert "pg_advisory_xact_lock(1802, 1)" in captured_sql[0]
+        sql_text = captured_sql[-1]
         assert "CAST(v.next_retry_at AS TIMESTAMP WITH TIME ZONE)" in sql_text
         assert "CAST(v.last_error AS TEXT)" in sql_text
 

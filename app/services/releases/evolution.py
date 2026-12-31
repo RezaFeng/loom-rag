@@ -11,17 +11,16 @@ import hashlib
 import json
 import re
 from dataclasses import dataclass
-from time import time
 from typing import Any, cast
 
 from loguru import logger
-from sqlalchemy import and_, func, or_, select, text, update
+from sqlalchemy import and_, func, select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
 from app.components.builtin import ensure_builtin_operators_registered
-from app.core.config import BaseConfig
+from app.core.config import BaseConfig, get_config
 from app.core.custom_exception import CustomException, QoSDeferred
 from app.core.enums import (
     BBoxPrecision,
@@ -31,6 +30,7 @@ from app.core.enums import (
     IngestRunStatus,
     ReleaseStatus,
 )
+from app.core.transitions import Clock, default_clock
 from app.documents.chunker import chunk_unified_dom
 from app.documents.docpack import DocPackRangeReader
 from app.integrations.model_gateway import ModelGatewayClient
@@ -49,6 +49,14 @@ from app.pipelines.compiler import CompiledPipeline, compile_pipeline
 from app.pipelines.contracts import ChunkRecord, DOMNode, UnifiedDOM
 from app.pipelines.templates import DEFAULT_RELEASE_DEFINITION, resolve_pipeline_reference
 from app.services.access.service import record_audit_log
+from app.services.ingestion.admission import (
+    acquire_heavy_capacity_lock_and_clock,
+    build_claimable_backfill_conditions,
+    compute_heavy_slot_budgets,
+    epoch_to_shanghai_naive,
+    get_heavy_slot_occupancy,
+    read_pg_clock_after_lock,
+)
 from app.services.ingestion.mutations import reschedule_stale_generation_runs_in_tx
 from app.services.operations.service import apply_persisted_qos_policy_readonly
 from app.services.publication.chunk_loader import (
@@ -60,6 +68,7 @@ from app.services.publication.mutations import (
     count_generation_chunk_evidences,
     delete_active_pointer_for_generation_in_tx,
     delete_build_chunk_evidences_in_tx,
+    notify_ingest_slot_freed_in_tx,
     persist_backfill_artifacts_in_tx,
     prune_page_chunk_evidences_in_tx,
     register_backfill_published_build_in_tx,
@@ -633,6 +642,7 @@ async def start_generation_backfill(
         trace_id=trace_id,
         auto_commit=False,
     )
+    await notify_ingest_slot_freed_in_tx(db, f"backfill:start:{tenant_id}:{kb_id}")
     if auto_commit:
         await db.commit()
     else:
@@ -873,16 +883,28 @@ async def _load_chunks_for_build(
     return rebound
 
 
-async def _lock_claim(db: AsyncSession, binding_id: int, claim: str) -> KbBinding:
+async def _lock_claim(
+    db: AsyncSession,
+    binding_id: int,
+    claim: str,
+    *,
+    acquire_capacity_lock: bool = False,
+    clock: Clock = default_clock,
+) -> tuple[KbBinding, float]:
+    """锁定当前回填认领并按锁后权威 PG 时钟校验租约有效性（页首续租前先取全局锁 `(1802, 1)`）。"""
+    if acquire_capacity_lock:
+        await acquire_heavy_capacity_lock_and_clock(db, clock=clock)
     binding = await db.scalar(
         select(KbBinding)
         .where(KbBinding.id == binding_id, KbBinding.backfill_watermark_json["claim"].as_string() == claim)
         .with_for_update()
-        .execution_options(populate_existing=True)
+        .execution_options(populate_existing=True),
     )
-    if binding is None or binding.backfill_watermark_json is None or float(binding.backfill_watermark_json["lease_until"]) <= time():
+    _, now_epoch, _ = await read_pg_clock_after_lock(db, clock=clock)
+    raw_lease = (binding.backfill_watermark_json or {}).get("lease_until") if binding is not None else None
+    if binding is None or raw_lease is None or float(raw_lease) <= now_epoch:
         raise CustomException(status_code=409, detail="回填认领已失效", custom_code=40913)
-    return binding
+    return binding, now_epoch
 
 
 async def run_backfill_batch(
@@ -891,59 +913,58 @@ async def run_backfill_batch(
     storage: RustFSClient,
     vector_store: HybridVectorStore,
     model_gateway: ModelGatewayClient,
-    binding_id: int,
-    dispatch_token: str,
     batch_size: int = 16,
     qos_governor: QoSGovernor | None = None,
+    settings: BaseConfig | None = None,
+    clock: Clock = default_clock,
 ) -> WatermarkCatchUpResult | None:
-    """按派发器预留的 (binding_id, dispatch_token) 原子认领一页回填工作，严禁无凭证或跨绑定认领。"""
+    """在全局单锁 `(1802, 1)` + 锁后 PG 时钟下按 Guard-Channel 共享 P2 预算原子认领并执行一页代际回填。"""
     if not 1 <= batch_size <= 100:
         raise ValueError("回填批次必须在 1..100 之间")
-    if isinstance(binding_id, bool) or not isinstance(binding_id, int) or binding_id <= 0 or not isinstance(dispatch_token, str) or not dispatch_token.strip():
-        raise ValueError("run_backfill_batch 必须提供有效 binding_id 与非空 dispatch_token")
-    cleaned_token = dispatch_token.strip()
 
-    # 延迟导入：按需读取统一容量配置与单锁槽位占用，避免模块顶层耦合。
-    from app.core.config import get_config
+    if qos_governor is not None:
+        global_deferred = await qos_governor.bulk_deferral()
+        if global_deferred is not None:
+            return None
 
-    # 延迟导入：仅在认领回填批次时复用统一槽位统计与释放通知。
-    from app.services.publication.mutations import get_ingest_slot_occupancy, notify_ingest_slot_freed_in_tx
-
-    is_pg = str(getattr(getattr(db.get_bind(), "dialect", None), "name", "") or "").lower() == "postgresql"
-    if is_pg:
-        await db.execute(text("SELECT pg_advisory_xact_lock(1802, 1)"))
-
-    now_epoch = time()
-    cfg = get_config()
-    total_slots = max(1, int(cfg.KB_INGEST_TOTAL_SLOTS))
-    effective_reserved_p1 = min(max(0, int(cfg.KB_INGEST_RESERVED_P1_SLOTS)), max(0, total_slots - 1))
-    max_p2_slots = total_slots - effective_reserved_p1
-    active_p1, active_p2 = await get_ingest_slot_occupancy(db)
-    if (active_p1 + active_p2) > total_slots or active_p2 > max_p2_slots:
+    cfg = settings or get_config()
+    now_sh, now_epoch, _ = await acquire_heavy_capacity_lock_and_clock(db, clock=clock)
+    active_p1, active_p2 = await get_heavy_slot_occupancy(db, now_sh=now_sh, now_epoch=now_epoch, clock=clock)
+    _, _, _, free_p2 = compute_heavy_slot_budgets(
+        total_slots=int(cfg.KB_INGEST_TOTAL_SLOTS),
+        reserved_p1_slots=int(cfg.KB_INGEST_RESERVED_P1_SLOTS),
+        active_p1=active_p1,
+        active_p2=active_p2,
+        allow_bulk=True,
+    )
+    if free_p2 <= 0:
+        await db.commit()
         return None
 
-    state = KbBinding.backfill_watermark_json
-    claim_stmt = select(KbBinding).where(
-        KbBinding.id == int(binding_id),
-        KbBinding.backfill_generation.is_not(None),
-        state["dispatch_token"].as_string() == cleaned_token,
-        func.coalesce(state["dispatch_until"].as_float(), 0.0) > now_epoch,
-        or_(
-            and_(state["status"].as_string() == "queued", func.coalesce(state["retry_at"].as_float(), 0) <= now_epoch),
-            and_(state["status"].as_string() == "running", state["lease_until"].as_float() <= now_epoch),
-        ),
-    )
     binding = await db.scalar(
-        claim_stmt.limit(1).with_for_update(skip_locked=True).execution_options(populate_existing=True),
+        select(KbBinding)
+        .where(*build_claimable_backfill_conditions(now_epoch))
+        .order_by(KbBinding.update_time.asc(), KbBinding.id.asc())
+        .limit(1)
+        .with_for_update(skip_locked=True)
+        .execution_options(populate_existing=True),
     )
     if binding is None:
+        await db.commit()
         return None
+
     claim = generate_uuid7()
     claimed_binding_id = binding.id
     progress = dict(binding.backfill_watermark_json or {})
     for field in ("retry_at", "error", "current_doc_uid", "dispatch_token", "dispatch_until"):
         progress.pop(field, None)
-    binding.backfill_watermark_json = {**progress, "status": "running", "claim": claim, "lease_until": time() + 900}
+    binding.backfill_watermark_json = {
+        **progress,
+        "status": "running",
+        "claim": claim,
+        "lease_until": now_epoch + 900.0,
+    }
+    binding.update_time = now_sh
     await db.commit()
     try:
         if qos_governor is not None:
@@ -953,24 +974,36 @@ async def run_backfill_batch(
             if deferred:
                 raise deferred
         return await _process_backfill_page(
-            db, binding=binding, claim=claim, storage=storage, vector_store=vector_store, model_gateway=model_gateway, batch_size=batch_size
+            db,
+            binding=binding,
+            claim=claim,
+            storage=storage,
+            vector_store=vector_store,
+            model_gateway=model_gateway,
+            batch_size=batch_size,
+            clock=clock,
         )
     except Exception as exc:
         await db.rollback()
+        state = KbBinding.backfill_watermark_json
         failed = await db.scalar(
             select(KbBinding)
-            .where(KbBinding.id == claimed_binding_id, state["claim"].as_string() == claim, state["lease_until"].as_float() > time())
+            .where(KbBinding.id == claimed_binding_id, state["claim"].as_string() == claim)
             .with_for_update()
+            .execution_options(populate_existing=True),
         )
-        if failed is not None:
+        err_now_sh, err_now_epoch, _ = await read_pg_clock_after_lock(db, clock=clock)
+        raw_lease = (failed.backfill_watermark_json or {}).get("lease_until") if failed is not None else None
+        if failed is not None and raw_lease is not None and float(raw_lease) > err_now_epoch:
             progress = dict(failed.backfill_watermark_json or {})
-            progress.pop("claim")
-            progress.pop("lease_until")
+            progress.pop("claim", None)
+            progress.pop("lease_until", None)
             if isinstance(exc, QoSDeferred):
-                progress.update(status="queued", error=exc.reason, retry_at=time() + max(1, exc.retry_after_seconds))
+                progress.update(status="queued", error=exc.reason, retry_at=err_now_epoch + max(1, exc.retry_after_seconds))
             else:
                 progress.update(status="failed", error=type(exc).__name__)
             failed.backfill_watermark_json = progress
+            failed.update_time = err_now_sh
             await notify_ingest_slot_freed_in_tx(db, f"backfill:{claimed_binding_id}")
             await db.commit()
         if isinstance(exc, QoSDeferred):
@@ -987,6 +1020,7 @@ async def _process_backfill_page(
     vector_store: HybridVectorStore,
     model_gateway: ModelGatewayClient,
     batch_size: int,
+    clock: Clock = default_clock,
 ) -> WatermarkCatchUpResult:
     tenant_id, kb_id = binding.tenant_id, binding.kb_id
     target_generation = int(binding.backfill_generation or 0)
@@ -1120,9 +1154,14 @@ async def _process_backfill_page(
             ).all()
             pg_counts_by_build = {str(b_uid): int(cnt or 0) for b_uid, cnt in pg_count_rows}
 
-        # 每页仅续租一次 KbBinding 认领租约，避免逐文档锁行与提交放大
-        locked = await _lock_claim(db, binding.id, claim)
-        locked.backfill_watermark_json = {**progress, "current_doc_uid": page_doc_uids[0], "lease_until": time() + 900}
+        # 每页仅续租一次 KbBinding 认领租约（取 `(1802, 1)` + 锁后 PG 时钟，防跨 TTL 续租复活），避免逐文档锁行与提交放大
+        locked, renew_epoch = await _lock_claim(db, binding.id, claim, acquire_capacity_lock=True, clock=clock)
+        locked.backfill_watermark_json = {
+            **progress,
+            "current_doc_uid": page_doc_uids[0],
+            "lease_until": renew_epoch + 900.0,
+        }
+        locked.update_time = epoch_to_shanghai_naive(renew_epoch)
         await db.commit()
     elif db.in_transaction():
         # 释放初始只读事务，避免在外部 Qdrant ensure_target I/O 期间持有 idle in transaction。
@@ -1143,7 +1182,7 @@ async def _process_backfill_page(
             if existing_ptr is None:
                 continue
             # 已删除/废止/级联替代文档：清理目标代际指针、PG 证据行与 Qdrant 向量点，确保零复活。
-            await _lock_claim(db, binding.id, claim)
+            await _lock_claim(db, binding.id, claim, clock=clock)
             old_build_uid = await delete_active_pointer_for_generation_in_tx(
                 db,
                 tenant_id=tenant_id,
@@ -1244,7 +1283,7 @@ async def _process_backfill_page(
                 custom_code=50310,
             )
 
-        await _lock_claim(db, binding.id, claim)
+        await _lock_claim(db, binding.id, claim, clock=clock)
         current = await db.scalar(select(KbDocument).where(KbDocument.id == doc.id).with_for_update().execution_options(populate_existing=True))
         if current is None or current.lifecycle_status != DocumentLifecycleStatus.ACTIVE.value or current.active_version != source_build.doc_version:
             await delete_build_chunk_evidences_in_tx(db, tenant_id=tenant_id, kb_id=kb_id, build_uid=new_build_uid)
@@ -1317,7 +1356,7 @@ async def _process_backfill_page(
             replaced_doc_uids.append(doc_uid)
 
     # 仅清理本页已处理文档的退役构建，避免按全库指针生成无界排除列表。
-    await _lock_claim(db, binding.id, claim)
+    await _lock_claim(db, binding.id, claim, clock=clock)
     page_ids = [doc.doc_uid for doc in page_docs]
     retained = list(
         await db.scalars(
@@ -1354,7 +1393,7 @@ async def _process_backfill_page(
             and indexed_chunk_count == details["expected_chunk_count"]
             and int(details.get("pg_evidence_count") or 0) == details["expected_chunk_count"]
         )
-    locked = await _lock_claim(db, binding.id, claim)
+    locked, end_epoch = await _lock_claim(db, binding.id, claim, clock=clock)
     if parity:
         rescheduled_runs = await reschedule_stale_generation_runs_in_tx(
             db, tenant_id=tenant_id, kb_id=kb_id, target_generation=target_generation, target_release_code=resolved_release_code, limit=batch_size
@@ -1371,8 +1410,9 @@ async def _process_backfill_page(
     progress["caught_up"] = finished
     progress["status"] = "ready" if finished else "queued"
     if finished:
-        progress["caught_up_at"] = shanghai_now().isoformat()
+        progress["caught_up_at"] = epoch_to_shanghai_naive(end_epoch).isoformat()
     locked.backfill_watermark_json = progress
+    locked.update_time = epoch_to_shanghai_naive(end_epoch)
     await record_audit_log(
         db,
         tenant_id=tenant_id,
@@ -1386,9 +1426,6 @@ async def _process_backfill_page(
         reason=f"backfill generation {target_generation}",
         auto_commit=False,
     )
-    # 延迟导入：在回填页完成提交的同一事务内发送槽位释放通知，避免提交后崩溃丢失唤醒。
-    from app.services.publication.mutations import notify_ingest_slot_freed_in_tx
-
     await notify_ingest_slot_freed_in_tx(db, f"backfill:{locked.id}")
     await db.commit()
 

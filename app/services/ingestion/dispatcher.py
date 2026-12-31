@@ -153,7 +153,7 @@ async def dispatch_pending_ingest_outbox(
 ) -> dict[str, Any]:
     """全局单锁 Guard-Channel 认领 DISPATCH_INGEST 发件箱，并发投递 Broker 后以令牌围栏批更新结算。"""
     async with session_factory() as claim_db:
-        claimed_events, active_p1, active_p2 = await claim_pending_ingest_outbox_unified(
+        claimed_events, active_p1, active_p2, yielded_to_backfill = await claim_pending_ingest_outbox_unified(
             claim_db,
             total_slots=total_slots,
             reserved_p1_slots=reserved_p1_slots,
@@ -230,6 +230,7 @@ async def dispatch_pending_ingest_outbox(
         "saturated_batch": saturated_batch,
         "active_p1": active_p1,
         "active_p2": active_p2,
+        "yielded_to_backfill": yielded_to_backfill,
         "total_slots": max(1, int(total_slots)),
         "reserved_p1_slots": min(max(0, int(reserved_p1_slots)), max(0, max(1, int(total_slots)) - 1)),
         "dispatched_tasks": dispatched_tasks,

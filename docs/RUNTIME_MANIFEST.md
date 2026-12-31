@@ -26,7 +26,7 @@
 | `init` | `python scripts/pr02_runtime.py bootstrap` | 一次性初始化：配置预检、Alembic 升级、创建 RustFS 三桶、校验 Qdrant/Redis | 无 |
 | `api` | `uvicorn app.main:app --host 0.0.0.0 --port 8080` | 在线 HTTP/MCP/Dify 接口与 `/console/` 静态托管；禁止后台接管解析 | `28080 -> 8080` |
 | `worker` | `celery -A app.tasks.celery_app:celery_app worker -Q p1_fasttrack,p2_bulk,maintenance --autoscale=${CELERY_WORKER_AUTOSCALE:-4,1} -Ofair --prefetch-multiplier=1 -l info -n worker@%h` | 统一 Celery prefork 执行池，消费全部 3 条逻辑队列，原生支持 `--scale worker=N` | 无 |
-| `pg-dispatcher` | `python -m app.tasks.pg_dispatcher` | 独立轻量 PG 控制面守护进程：Guard-Channel 统一准入派发（`N1+N2<=C, N2<=C-R`）、发件箱投递、对账与周期调度（10s 回填、3600s 孤儿清理），零解析栈导入 | 无 |
+| `pg-dispatcher` | `python -m app.tasks.pg_dispatcher` | 独立轻量 PG 控制面守护进程：Guard-Channel 统一准入派发（`N1+N2<=C, N2<=C-R`）、发件箱投递、对账与轻量背景提示（10s 冷却无参回填提示、每小时孤儿清理），零解析栈导入 | 无 |
 
 ---
 

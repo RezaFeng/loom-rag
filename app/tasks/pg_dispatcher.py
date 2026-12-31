@@ -2,7 +2,7 @@
 # @Time    : 2026-12-26 21:30:00
 # @Author  : yangyuexiong
 # @File    : pg_dispatcher.py
-"""独立轻量 PostgreSQL 控制面进程：Guard-Channel 统一入库派发、发件箱投递、对账与周期调度（PR33）。
+"""独立轻量 PostgreSQL 控制面进程：Guard-Channel 统一入库派发、发件箱投递、对账与轻量背景提示（PR33）。
 
 严格遵守零解析栈导入约束：本模块通过 ``celery_app.send_task(...)`` 与 ``app.services.runtime_clients``
 投递消息与复用轻量客户端，严禁导入 ``app.tasks.ingest_tasks``、``worker_runner``、``haystack``、
@@ -21,7 +21,6 @@ import sys
 import threading
 import time
 from collections.abc import Awaitable, Callable, Sequence
-from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 import asyncpg  # type: ignore[import-untyped]
@@ -37,6 +36,11 @@ from app.db import redis_client as db_redis
 from app.db import session as db_session
 from app.db.redis_client import close_redis_connection_pool, create_redis_connection_pool
 from app.db.session import close_db, init_db
+from app.services.ingestion.admission import (
+    compute_heavy_slot_budgets,
+    get_heavy_slot_occupancy,
+    read_pg_clock_after_lock,
+)
 from app.services.ingestion.dispatcher import (
     IngestDispatchMessage,
     dispatch_pending_ingest_outbox,
@@ -46,23 +50,7 @@ from app.services.publication.delivery import (
     claim_pending_outbox_batch,
     dispatch_single_outbox_event,
 )
-from app.services.publication.mutations import (
-    claim_orphan_gc_periodic_dispatch_in_pg,
-    claim_pending_side_task_leases,
-    commit_periodic_cadence_in_pg,
-    complete_recovered_periodic_cycle_in_pg,
-    get_ingest_slot_occupancy,
-    is_periodic_cadence_due_in_pg,
-    record_periodic_defer_since_in_pg,
-    release_side_task_lease,
-    rollback_orphan_gc_periodic_dispatch_in_pg,
-    rollback_unsent_side_task_leases_batch,
-)
 from app.services.publication.transitions import activate_due_pending_effective_documents
-from app.services.releases.backfill_lease import (
-    claim_backfill_periodic_dispatch_in_pg,
-    rollback_backfill_periodic_dispatch_in_pg,
-)
 from app.services.releases.queries import has_claimable_backfill_binding
 from app.services.runtime_clients import (
     WorkerClientPool,
@@ -70,13 +58,13 @@ from app.services.runtime_clients import (
     get_worker_client_pool,
 )
 from app.tasks.celery_app import (
-    BEAT_TASK_RECONCILE_ORPHAN_OBJECTS,
-    QUEUE_MAINTENANCE,
+    BACKFILL_HINT_COOLDOWN_SECONDS,
+    ORPHAN_GC_INTERVAL_SECONDS,
+    PERIODIC_SCHEDULER_SPECS,
     QUEUE_P2_BULK,
-    TASK_EXTRACT_LEXICON_CANDIDATES,
+    TASK_BACKFILL,
     TASK_INGEST_DOCUMENT,
     celery_app,
-    resolve_periodic_scheduler_specs,
 )
 
 if TYPE_CHECKING:
@@ -95,11 +83,9 @@ if TYPE_CHECKING:
 INGEST_OUTBOX_NOTIFY_CHANNEL = "loom_ingest_outbox"
 DEFAULT_OUTBOX_DELIVERY_CONCURRENCY = 16
 DEFAULT_PERIODIC_TICK_SECONDS = 5.0
-DEFAULT_ORPHAN_GC_MAX_DEFER_SECONDS = 300.0
 DEFAULT_LISTEN_HEALTH_PING_SECONDS = 30.0
 DEFAULT_SHUTDOWN_GRACE_SECONDS = 10.0
 DEFAULT_BROKER_SEND_TIMEOUT_SECONDS = 10.0
-_PERIODIC_SEND_LEASE_MAX_SECONDS = 15.0
 
 _OUTBOX_VECTOR_EVENTS: frozenset[str] = frozenset(
     {
@@ -114,6 +100,19 @@ _OUTBOX_STORAGE_EVENTS: frozenset[str] = frozenset(
         OutboxEventType.DELETE_VERSION.value,
     },
 )
+
+_BACKFILL_HINT_REDIS_KEY = "loom:sched:backfill_hint"
+_ORPHAN_GC_BUCKET_REDIS_PREFIX = "loom:sched:orphan_gc:"
+
+_last_backfill_hint_epoch: float = 0.0
+_last_orphan_gc_bucket: int | None = None
+
+
+def reset_periodic_hint_state() -> None:
+    """重置进程内回填提示与整点 GC 节流状态（仅用于隔离测试）。"""
+    global _last_backfill_hint_epoch, _last_orphan_gc_bucket
+    _last_backfill_hint_epoch = 0.0
+    _last_orphan_gc_bucket = None
 
 
 def _resolve_dispatcher_pool(cfg: BaseConfig) -> WorkerClientPool:
@@ -218,106 +217,17 @@ async def dispatch_ingest_message(message: IngestDispatchMessage) -> str:
     )
 
 
-async def dispatch_pending_side_tasks_async(
-    *,
-    batch_size: int = 16,
-    lease_seconds: int = 120,
-    settings: BaseConfig | None = None,
-    send_task_fn: Callable[..., Awaitable[str]] = send_celery_task,
-    clock: Clock = default_clock,
-) -> dict[str, Any]:
-    """按共享 P2 Guard-Channel 预算补发因池满而延后排队的旁路任务（如词库候选抽取）。"""
-    cfg = settings or get_config()
-    async with db_session.AsyncSessionLocal() as db:
-        claimed = await claim_pending_side_task_leases(
-            db,
-            total_slots=max(1, int(cfg.KB_INGEST_TOTAL_SLOTS)),
-            reserved_p1_slots=max(0, int(cfg.KB_INGEST_RESERVED_P1_SLOTS)),
-            lease_seconds=lease_seconds,
-            batch_size=batch_size,
-            clock=clock,
-        )
-    dispatched = 0
-    failed = 0
-    for idx, item in enumerate(claimed):
-        lease_key = str(item["lease_key"])
-        dispatch_token = str(item["dispatch_token"])
-        payload = dict(item["payload"])
-        if lease_key == "side_lease:orphan_gc":
-            task_name = str(payload.get("task") or BEAT_TASK_RECONCILE_ORPHAN_OBJECTS)
-            target_queue = str(payload.get("queue") or QUEUE_MAINTENANCE)
-            kwargs: dict[str, Any] = {
-                "lease_key": lease_key,
-                "dispatch_token": dispatch_token,
-            }
-            task_expires = 3600
-        else:
-            task_name = str(payload.get("task") or TASK_EXTRACT_LEXICON_CANDIDATES)
-            target_queue = QUEUE_P2_BULK
-            kwargs = {
-                "tenant_id": payload.get("tenant_id"),
-                "kb_id": payload.get("kb_id"),
-                "doc_uid": payload.get("doc_uid"),
-                "build_uid": payload.get("build_uid"),
-                "lease_token": dispatch_token,
-            }
-            task_expires = 300
-        try:
-            await send_task_fn(
-                task_name,
-                kwargs=kwargs,
-                queue=target_queue,
-                expires=task_expires,
-            )
-            dispatched += 1
-            if lease_key == "side_lease:orphan_gc":
-                cadence_key = str(payload.get("cadence_key") or "").strip()
-                cycle_id = str(payload.get("cycle_id") or "").strip()
-                raw_interval = payload.get("interval_seconds")
-                if cadence_key and cycle_id and isinstance(raw_interval, (int, float)) and float(raw_interval) > 0:
-                    with contextlib.suppress(Exception):
-                        async with db_session.AsyncSessionLocal() as seal_db:
-                            await complete_recovered_periodic_cycle_in_pg(
-                                seal_db,
-                                cadence_key=cadence_key,
-                                cycle_id=cycle_id,
-                                interval_seconds=float(raw_interval),
-                                clock=clock,
-                            )
-        except asyncio.CancelledError:
-            failed += 1
-            rollback_pairs = [(str(rb["lease_key"]), str(rb["dispatch_token"])) for rb in claimed[idx:]]
-            with contextlib.suppress(BaseException):
-                async with db_session.AsyncSessionLocal() as release_db:
-                    await rollback_unsent_side_task_leases_batch(release_db, items=rollback_pairs, clock=clock)
-            raise
-        except Exception as exc:  # noqa: BLE001
-            failed += 1
-            with contextlib.suppress(BaseException):
-                async with db_session.AsyncSessionLocal() as release_db:
-                    await release_side_task_lease(
-                        release_db,
-                        lease_key=lease_key,
-                        dispatch_token=dispatch_token,
-                        completed=False,
-                        requeue=lease_key != "side_lease:orphan_gc",
-                        clock=clock,
-                    )
-            logger.warning(f"延迟旁路任务补发失败（已回退待重试）: lease_key={lease_key}, err={exc}")
-    return {"claimed": len(claimed), "dispatched": dispatched, "failed": failed}
-
-
 async def dispatch_ingest_outbox_async(
     batch_size: int = 50,
     lease_seconds: int = 15,
     *,
     settings: BaseConfig | None = None,
 ) -> dict[str, Any]:
-    """委派至 ingestion.dispatcher 执行 Guard-Channel 统一准入认领与并发投递，并顺带补发空闲共享槽旁路任务。"""
+    """委派至 ingestion.dispatcher 执行 Guard-Channel 统一准入认领与并发投递。"""
     cfg = settings or get_config()
     governor = _resolve_dispatcher_qos_governor(cfg)
     deferred = await governor.bulk_deferral()
-    summary = await dispatch_pending_ingest_outbox(
+    return await dispatch_pending_ingest_outbox(
         db_session.AsyncSessionLocal,
         dispatch_fn=dispatch_ingest_message,
         batch_size=batch_size,
@@ -327,10 +237,6 @@ async def dispatch_ingest_outbox_async(
         p2_starvation_age_seconds=max(0, int(cfg.KB_INGEST_P2_STARVATION_AGE_SECONDS)),
         allow_bulk=deferred is None,
     )
-    if deferred is None:
-        side_summary = await dispatch_pending_side_tasks_async(settings=cfg)
-        summary["side_tasks_dispatched"] = side_summary["dispatched"]
-    return summary
 
 
 def _idle_ingest_priorities() -> frozenset[QoSPriority]:
@@ -434,212 +340,123 @@ async def dispatch_outbox_batch_async(
     }
 
 
-async def run_periodic_scheduler_tick(
+async def _try_redis_set_nx(redis_client: Any | None, key: str, ttl_seconds: int) -> bool | None:
+    """尽力执行 Redis `SET key 1 NX EX ttl`；未启用或异常返回 None 以便回退进程内节流。"""
+    if redis_client is None:
+        return None
+    try:
+        return bool(await redis_client.set(key, "1", nx=True, ex=max(1, int(ttl_seconds))))
+    except RedisError as exc:
+        logger.debug(f"轻量提示 Redis 节流不可用（回退进程内节流）: key={key}, err={exc}")
+        return None
+
+
+async def run_periodic_hints_tick(
     *,
     settings: BaseConfig | None = None,
     qos_governor: QoSGovernor | None = None,
     send_task_fn: Callable[..., Awaitable[str]] = send_celery_task,
-    max_orphan_defer_seconds: float = DEFAULT_ORPHAN_GC_MAX_DEFER_SECONDS,
-    now_epoch: float | None = None,
+    redis_client: Any | None = None,
+    include_orphan_gc: bool = True,
+    clock: Clock = default_clock,
 ) -> dict[str, Any]:
-    """执行单次周期调度检查（替代 Celery Beat）：PostgreSQL `(1802, 2)` 单权威节拍防重 + Guard-Channel 共享槽。"""
+    """轻量背景提示检查（替代 Celery Beat）：空闲零回填消息，有目标且 `F2 > 0` 发无参提示，整点桶尽力触发 GC。"""
+    global _last_backfill_hint_epoch, _last_orphan_gc_bucket
+
     cfg = settings or get_config()
-    explicit_epoch = None if now_epoch is None else float(now_epoch)
-    tick_clock = (lambda: datetime.fromtimestamp(explicit_epoch, tz=UTC)) if explicit_epoch is not None else default_clock
     governor = _resolve_dispatcher_qos_governor(cfg, qos_governor=qos_governor)
+    effective_redis = redis_client if redis_client is not None else (db_redis.redis_pool if getattr(cfg, "REDIS_ENABLED", False) else None)
 
-    specs = resolve_periodic_scheduler_specs(cfg)
-    bf_spec = specs["generation-backfill-10s"]
-    gc_spec = specs["reconcile-orphan-objects-3600s"]
-
-    total_slots = max(1, int(cfg.KB_INGEST_TOTAL_SLOTS))
-    effective_reserved_p1 = min(max(0, int(cfg.KB_INGEST_RESERVED_P1_SLOTS)), max(0, total_slots - 1))
-    max_p2_slots = total_slots - effective_reserved_p1
-    backfill_interval = float(bf_spec["interval_seconds"])
-    orphan_interval = float(gc_spec["interval_seconds"])
+    deferred = await governor.bulk_deferral()
+    allow_bulk = deferred is None
 
     async with db_session.AsyncSessionLocal() as db:
-        active_p1, active_p2 = await get_ingest_slot_occupancy(db, clock=tick_clock)
-        has_backfill_work = await has_claimable_backfill_binding(db, now_epoch=explicit_epoch)
-
-    active_total = active_p1 + active_p2
-    free_total = max(0, total_slots - active_total)
-    free_p2 = max(0, max_p2_slots - active_p2)
-
-    # 1. reconcile-orphan-objects-3600s 优先评估（每小时一次维护，避免 10s 回填抢走刚释放的唯一槽位）：
-    # PG 单权威节拍；常规使用空闲共享 P2 槽，退让超限时可借空闲 P1 槽但严格遵守 N1+N2 <= C。
-    orphan_result: dict[str, Any] = {"status": "cooldown"}
-    async with db_session.AsyncSessionLocal() as db:
-        orphan_due = await is_periodic_cadence_due_in_pg(
-            db,
-            cadence_key="reconcile-orphan-objects-3600s",
-            now_epoch=explicit_epoch,
+        now_sh, now_epoch, _ = await read_pg_clock_after_lock(db, clock=clock)
+        active_p1, active_p2 = await get_heavy_slot_occupancy(db, now_sh=now_sh, now_epoch=now_epoch, clock=clock)
+        total_slots, effective_reserved_p1, _, free_p2 = compute_heavy_slot_budgets(
+            total_slots=int(cfg.KB_INGEST_TOTAL_SLOTS),
+            reserved_p1_slots=int(cfg.KB_INGEST_RESERVED_P1_SLOTS),
+            active_p1=active_p1,
+            active_p2=active_p2,
+            allow_bulk=allow_bulk,
         )
+        has_backfill_work = await has_claimable_backfill_binding(db, allow_bulk=allow_bulk, clock=clock) if (allow_bulk and free_p2 > 0) else False
 
-    if orphan_due:
-        force_after_defer = False
-        pool_has_shared_slot = free_total > 0 and free_p2 > 0
-        if not pool_has_shared_slot:
-            async with db_session.AsyncSessionLocal() as db:
-                due_since_epoch = await record_periodic_defer_since_in_pg(
-                    db,
-                    cadence_key="reconcile-orphan-objects-3600s",
-                    now_epoch=explicit_epoch,
-                )
-            current_epoch = time.time() if explicit_epoch is None else explicit_epoch
-            waited = max(0.0, current_epoch - due_since_epoch)
-            if waited >= max(0.0, float(max_orphan_defer_seconds)):
-                force_after_defer = True
-            else:
-                orphan_result = {
-                    "status": "deferred_pool_busy",
-                    "waited_seconds": round(waited, 2),
-                    "active_total": active_total,
-                    "active_p2": active_p2,
-                }
-
-        if pool_has_shared_slot or force_after_defer:
-            send_lease_s = min(_PERIODIC_SEND_LEASE_MAX_SECONDS, orphan_interval)
-            async with db_session.AsyncSessionLocal() as db:
-                gc_cadence_token, gc_slot_token, active_p1, active_p2, gc_claim_status = await claim_orphan_gc_periodic_dispatch_in_pg(
-                    db,
-                    task_name=gc_spec["task"],
-                    queue_name=gc_spec["queue"],
-                    interval_seconds=orphan_interval,
-                    send_lease_seconds=send_lease_s,
-                    total_slots=total_slots,
-                    reserved_p1_slots=effective_reserved_p1,
-                    lease_seconds=300,
-                    allow_p1_slot_when_deferred=force_after_defer,
-                    now_epoch=explicit_epoch,
-                    clock=tick_clock,
-                )
-            active_total = active_p1 + active_p2
-            free_total = max(0, total_slots - active_total)
-            free_p2 = max(0, max_p2_slots - active_p2)
-            if gc_claim_status == "cooldown":
-                orphan_result = {"status": "cooldown"}
-            elif gc_cadence_token is None or gc_slot_token is None:
-                orphan_result = {
-                    "status": "deferred_pool_busy",
-                    "active_total": active_total,
-                    "active_p2": active_p2,
-                }
-            else:
-                try:
-                    task_id = await send_task_fn(
-                        gc_spec["task"],
-                        kwargs={
-                            "lease_key": "side_lease:orphan_gc",
-                            "dispatch_token": gc_slot_token,
-                        },
-                        queue=gc_spec["queue"],
-                        expires=max(60, int(orphan_interval)),
-                    )
-                except BaseException as exc:
-                    with contextlib.suppress(BaseException):
-                        async with db_session.AsyncSessionLocal() as rel_db:
-                            await rollback_orphan_gc_periodic_dispatch_in_pg(
-                                rel_db,
-                                slot_token=gc_slot_token,
-                                cadence_token=gc_cadence_token,
-                                is_cancel=isinstance(exc, asyncio.CancelledError),
-                                clock=tick_clock,
-                            )
-                    if isinstance(exc, asyncio.CancelledError):
-                        raise
-                    logger.warning(f"周期孤儿清理任务投递失败（已单事务原子撤销 PG 防重与槽位租约）: err={exc}")
-                    orphan_result = {"status": "dispatch_failed", "error": str(exc) or type(exc).__name__}
-                else:
-                    async with db_session.AsyncSessionLocal() as db:
-                        committed = await commit_periodic_cadence_in_pg(
-                            db,
-                            cadence_key="reconcile-orphan-objects-3600s",
-                            token=gc_cadence_token,
-                            interval_seconds=orphan_interval,
-                            now_epoch=explicit_epoch,
-                        )
-                    if not committed:
-                        logger.warning("孤儿清理发送短租约已过期导致冷却提交被围栏拒绝，将由任务完成或恢复路径封闭周期")
-                        orphan_result = {
-                            "status": "cadence_commit_expired",
-                            "task_id": task_id,
-                            "queue": gc_spec["queue"],
-                        }
-                    else:
-                        orphan_result = {
-                            "status": "dispatched_after_defer" if force_after_defer else "dispatched",
-                            "task_id": task_id,
-                            "queue": gc_spec["queue"],
-                        }
-
-    # 2. generation-backfill-10s：在单事务 `(1802, 1) -> (1802, 2)` 内原子完成周期短租约与绑定预留，绝不侵占 P1 保留槽。
-    backfill_result: dict[str, Any] = {"status": "idle"}
-    if not has_backfill_work:
+    # 1. 代际回填无参提示：空闲零投递；有可认领目标且共享 P2 槽空闲时按 10s 轻量冷却发送无参提示。
+    if not allow_bulk:
+        backfill_result: dict[str, Any] = {
+            "status": "deferred_qos",
+            "reason": deferred.reason if deferred is not None else "bulk_deferred",
+        }
+    elif free_p2 <= 0:
+        backfill_result = {
+            "status": "deferred_pool_busy",
+            "active_p1": active_p1,
+            "active_p2": active_p2,
+        }
+    elif not has_backfill_work:
         backfill_result = {"status": "idle_no_binding"}
     else:
-        deferred = await governor.bulk_deferral()
-        if deferred is not None:
-            backfill_result = {"status": "deferred_qos", "reason": deferred.reason}
-        elif free_total <= 0 or free_p2 <= 0:
-            backfill_result = {"status": "deferred_pool_busy", "active_p1": active_p1, "active_p2": active_p2}
+        bf_redis_ok = await _try_redis_set_nx(effective_redis, _BACKFILL_HINT_REDIS_KEY, BACKFILL_HINT_COOLDOWN_SECONDS)
+        if bf_redis_ok is False or (bf_redis_ok is None and (now_epoch - _last_backfill_hint_epoch) < float(BACKFILL_HINT_COOLDOWN_SECONDS)):
+            backfill_result = {"status": "cooldown"}
         else:
-            send_lease_s = min(_PERIODIC_SEND_LEASE_MAX_SECONDS, backfill_interval)
-            async with db_session.AsyncSessionLocal() as db:
-                cadence_token, reserved, active_p1, active_p2, bf_claim_status = await claim_backfill_periodic_dispatch_in_pg(
-                    db,
-                    send_lease_seconds=send_lease_s,
-                    total_slots=total_slots,
-                    reserved_p1_slots=effective_reserved_p1,
-                    dispatch_lease_seconds=max(15.0, backfill_interval),
-                    now_epoch=explicit_epoch,
-                    clock=tick_clock,
+            _last_backfill_hint_epoch = now_epoch
+            try:
+                task_id = await send_task_fn(
+                    TASK_BACKFILL,
+                    kwargs={},
+                    queue=QUEUE_P2_BULK,
+                    expires=BACKFILL_HINT_COOLDOWN_SECONDS,
                 )
-            if bf_claim_status in ("cooldown", "idle_no_binding"):
-                backfill_result = {"status": bf_claim_status}
-            elif cadence_token is None or reserved is None:
-                backfill_result = {"status": "deferred_pool_busy", "active_p1": active_p1, "active_p2": active_p2}
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"回填无参提示投递失败（下个周期重试）: err={exc}")
+                backfill_result = {
+                    "status": "dispatch_failed",
+                    "error": str(exc) or type(exc).__name__,
+                }
             else:
-                binding_id, binding_token = reserved
-                active_total = active_p1 + active_p2
-                free_total = max(0, total_slots - active_total)
-                free_p2 = max(0, max_p2_slots - active_p2)
-                try:
-                    task_id = await send_task_fn(
-                        bf_spec["task"],
-                        kwargs={"binding_id": binding_id, "dispatch_token": binding_token},
-                        queue=bf_spec["queue"],
-                        expires=max(1, int(backfill_interval)),
-                    )
-                except BaseException as exc:
-                    with contextlib.suppress(BaseException):
-                        async with db_session.AsyncSessionLocal() as rel_db:
-                            await rollback_backfill_periodic_dispatch_in_pg(
-                                rel_db,
-                                binding_id=binding_id,
-                                binding_token=binding_token,
-                                cadence_token=cadence_token,
-                                now_epoch=explicit_epoch,
-                                clock=tick_clock,
-                            )
-                    if isinstance(exc, asyncio.CancelledError):
-                        raise
-                    logger.warning(f"周期回填任务投递失败（已单事务原子撤销 PG 防重与槽位租约）: err={exc}")
-                    backfill_result = {"status": "dispatch_failed", "error": str(exc) or type(exc).__name__}
-                else:
-                    async with db_session.AsyncSessionLocal() as db:
-                        bf_committed = await commit_periodic_cadence_in_pg(
-                            db,
-                            cadence_key="generation-backfill-10s",
-                            token=cadence_token,
-                            interval_seconds=backfill_interval,
-                            now_epoch=explicit_epoch,
-                        )
-                    if not bf_committed:
-                        logger.warning("周期回填发送短租约已过期导致冷却提交被围栏拒绝")
-                        backfill_result = {"status": "cadence_commit_expired", "task_id": task_id, "queue": bf_spec["queue"]}
-                    else:
-                        backfill_result = {"status": "dispatched", "task_id": task_id, "queue": bf_spec["queue"]}
+                backfill_result = {
+                    "status": "dispatched",
+                    "task_id": task_id,
+                    "queue": QUEUE_P2_BULK,
+                }
+
+    # 2. 每小时孤儿清理（UTC 整点桶尽力触发，Worker 侧以原生 PG 会话锁 (1802, 3) 保证并发互斥）。
+    orphan_result: dict[str, Any] = {"status": "skipped"}
+    if include_orphan_gc:
+        gc_spec = PERIODIC_SCHEDULER_SPECS["reconcile-orphan-objects-3600s"]
+        hour_bucket = int(now_epoch // float(ORPHAN_GC_INTERVAL_SECONDS))
+        gc_redis_key = f"{_ORPHAN_GC_BUCKET_REDIS_PREFIX}{hour_bucket}"
+        gc_redis_ok = await _try_redis_set_nx(effective_redis, gc_redis_key, ORPHAN_GC_INTERVAL_SECONDS * 2)
+        if gc_redis_ok is False or (gc_redis_ok is None and _last_orphan_gc_bucket == hour_bucket):
+            orphan_result = {
+                "status": "cooldown",
+                "hour_bucket": hour_bucket,
+            }
+        else:
+            _last_orphan_gc_bucket = hour_bucket
+            try:
+                task_id = await send_task_fn(
+                    gc_spec["task"],
+                    kwargs={},
+                    queue=gc_spec["queue"],
+                    expires=ORPHAN_GC_INTERVAL_SECONDS,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"每小时孤儿清理尽力投递失败（下一小时幂等恢复）: hour_bucket={hour_bucket}, err={exc}")
+                orphan_result = {
+                    "status": "dispatch_failed",
+                    "hour_bucket": hour_bucket,
+                    "error": str(exc) or type(exc).__name__,
+                }
+            else:
+                orphan_result = {
+                    "status": "dispatched",
+                    "hour_bucket": hour_bucket,
+                    "task_id": task_id,
+                    "queue": gc_spec["queue"],
+                }
 
     return {
         "active_p1": active_p1,
@@ -760,8 +577,9 @@ async def ingest_dispatch_loop(
     batch_size: int,
     lease_seconds: int,
     dispatch_fn: Callable[..., Awaitable[dict[str, Any]]] = dispatch_ingest_outbox_async,
+    backfill_hint_fn: Callable[[], Awaitable[dict[str, Any]]] | None = None,
 ) -> None:
-    """独立入库派发循环：由 LISTEN/NOTIFY 即时唤醒，并保留有界轮询兜底，绝不被慢 Webhook 阻塞。"""
+    """独立入库派发循环：由 LISTEN/NOTIFY 即时唤醒，老化回填让行时立即触发回填无参提示，并保留有界轮询兜底。"""
     while not stop_event.is_set():
         wakeup_event.clear()
         more_ingest = False
@@ -770,6 +588,11 @@ async def ingest_dispatch_loop(
                 batch_size=batch_size,
                 lease_seconds=lease_seconds,
             )
+            if summary and summary.get("yielded_to_backfill"):
+                if backfill_hint_fn is not None:
+                    await backfill_hint_fn()
+                else:
+                    await run_periodic_hints_tick(include_orphan_gc=False)
             more_ingest = bool(summary and summary.get("saturated_batch") and not summary.get("failed"))
         except asyncio.CancelledError:
             return
@@ -829,20 +652,20 @@ async def reconcile_loop(
             await asyncio.wait_for(stop_event.wait(), timeout=max(0.1, float(poll_interval)))
 
 
-async def periodic_scheduler_loop(
+async def periodic_hints_loop(
     stop_event: asyncio.Event,
     *,
     tick_interval: float = DEFAULT_PERIODIC_TICK_SECONDS,
-    tick_fn: Callable[..., Awaitable[dict[str, Any]]] = run_periodic_scheduler_tick,
+    tick_fn: Callable[..., Awaitable[dict[str, Any]]] = run_periodic_hints_tick,
 ) -> None:
-    """独立周期调度循环（替代 Celery Beat）：按槽位预算与 PG 单权威防重触发回填与孤儿清理。"""
+    """独立轻量背景提示循环（替代 Celery Beat）：空闲零回填消息，整点桶尽力触发每小时孤儿清理。"""
     while not stop_event.is_set():
         try:
             await tick_fn()
         except asyncio.CancelledError:
             return
         except Exception:  # noqa: BLE001
-            logger.exception(f"PG 周期调度循环执行异常，将在下个周期重试: pid={os.getpid()}")
+            logger.exception(f"PG 轻量背景提示循环执行异常，将在下个周期重试: pid={os.getpid()}")
         with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(stop_event.wait(), timeout=max(0.2, float(tick_interval)))
 
@@ -858,7 +681,7 @@ async def run_dispatcher_cycle(
     stale_timeout_seconds: int = 60,
     stop_event: asyncio.Event | None = None,
 ) -> dict[str, Any]:
-    """执行单轮 PostgreSQL 入库派发、其余发件箱、统一对账与周期调度（每阶段前检查 stop_event）。"""
+    """执行单轮 PostgreSQL 入库派发、其余发件箱、统一对账与轻量背景提示（每阶段前检查 stop_event）。"""
     ingest_dispatch_summary: dict[str, Any] | None = None
     outbox_summary: dict[str, Any] | None = None
     reconcile_summary: dict[str, Any] | None = None
@@ -883,7 +706,7 @@ async def run_dispatcher_cycle(
             lease_seconds=max(lease_seconds, 30),
         )
     if run_periodic and not _stopped():
-        periodic_summary = await run_periodic_scheduler_tick()
+        periodic_summary = await run_periodic_hints_tick()
 
     summary: dict[str, Any] = {
         "pid": os.getpid(),
@@ -912,7 +735,7 @@ async def _run_dispatcher_process(
     stale_timeout_seconds: int,
     shutdown_grace_seconds: float = DEFAULT_SHUTDOWN_GRACE_SECONDS,
 ) -> int:
-    """初始化独立控制面进程数据库连接并在单次或常驻循环模式下运行派发、对账与周期调度。"""
+    """初始化独立控制面进程数据库连接并在单次或常驻循环模式下运行派发、对账与轻量背景提示。"""
     settings = get_config()
     await init_db()
     if settings.REDIS_ENABLED:
@@ -994,7 +817,7 @@ async def _run_dispatcher_process(
             return 0
 
         logger.info(
-            f"PG 控制面常驻进程已启动（四循环解耦 + LISTEN/NOTIFY + 周期调度）: pid={os.getpid()}, "
+            f"PG 控制面常驻进程已启动（四循环解耦 + LISTEN/NOTIFY + 轻量背景提示）: pid={os.getpid()}, "
             f"outbox_interval={outbox_interval}s, reconcile_interval={reconcile_interval}s, "
             f"periodic_interval={periodic_interval}s, total_slots={settings.KB_INGEST_TOTAL_SLOTS}, "
             f"reserved_p1_slots={settings.KB_INGEST_RESERVED_P1_SLOTS}",
@@ -1035,7 +858,7 @@ async def _run_dispatcher_process(
                 ),
             ),
             asyncio.create_task(
-                periodic_scheduler_loop(
+                periodic_hints_loop(
                     stop_event,
                     tick_interval=periodic_interval,
                 ),
@@ -1073,12 +896,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     """构建 PG 独立控制面进程命令行参数解析器。"""
     parser = argparse.ArgumentParser(
         prog="python -m app.tasks.pg_dispatcher",
-        description="独立轻量 PostgreSQL 控制面进程（Guard-Channel 派发、发件箱、对账与周期调度）",
+        description="独立轻量 PostgreSQL 控制面进程（Guard-Channel 派发、发件箱、对账与轻量背景提示）",
     )
     parser.add_argument(
         "--once",
         action="store_true",
-        help="仅执行一轮派发、对账与周期调度并输出 JSON 摘要后退出",
+        help="仅执行一轮派发、对账与轻量背景提示并输出 JSON 摘要后退出",
     )
     parser.add_argument(
         "--outbox-interval",
@@ -1096,7 +919,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--periodic-interval",
         type=float,
         default=DEFAULT_PERIODIC_TICK_SECONDS,
-        help="周期任务调度节拍间隔（秒，默认 5.0）",
+        help="轻量背景提示节拍间隔（秒，默认 5.0）",
     )
     parser.add_argument(
         "--batch-size",
@@ -1142,7 +965,6 @@ if __name__ == "__main__":
 __all__ = [
     "DEFAULT_BROKER_SEND_TIMEOUT_SECONDS",
     "DEFAULT_LISTEN_HEALTH_PING_SECONDS",
-    "DEFAULT_ORPHAN_GC_MAX_DEFER_SECONDS",
     "DEFAULT_OUTBOX_DELIVERY_CONCURRENCY",
     "DEFAULT_PERIODIC_TICK_SECONDS",
     "DEFAULT_SHUTDOWN_GRACE_SECONDS",
@@ -1151,15 +973,15 @@ __all__ = [
     "dispatch_ingest_message",
     "dispatch_ingest_outbox_async",
     "dispatch_outbox_batch_async",
-    "dispatch_pending_side_tasks_async",
     "ingest_dispatch_loop",
     "listen_ingest_outbox_notifications",
     "main",
     "outbox_delivery_loop",
-    "periodic_scheduler_loop",
+    "periodic_hints_loop",
     "reconcile_loop",
     "reconcile_stale_documents_async",
+    "reset_periodic_hint_state",
     "run_dispatcher_cycle",
-    "run_periodic_scheduler_tick",
+    "run_periodic_hints_tick",
     "send_celery_task",
 ]

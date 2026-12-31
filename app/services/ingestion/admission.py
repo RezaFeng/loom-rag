@@ -3,20 +3,231 @@
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
 from uuid import UUID
+from zoneinfo import ZoneInfo
 
-from sqlalchemy import delete, false, func, insert, literal, select, text, true
+from sqlalchemy import and_, delete, false, func, insert, literal, or_, select, text, true, union_all
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from app.core.config import BaseConfig
 from app.core.custom_exception import CustomException
-from app.core.enums import IngestRunStatus, QoSPriority
-from app.core.transitions import default_clock
+from app.core.enums import IngestRunStatus, OutboxEventType, OutboxTargetStatus, QoSPriority
+from app.core.transitions import Clock, default_clock, normalize_clock_time
 from app.models.base import ShanghaiDateTime
 from app.models.document import KbBulkAdmission, KbIngestRun
+from app.models.operations import KbQosPolicy
+from app.models.outbox import KbOutboxEvent
+from app.models.release import KbBinding
 from app.utils.uuid_tools import generate_uuid7
+
+_SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
+
+
+def shanghai_naive_to_epoch(dt: datetime) -> float:
+    """将无时区上海本地时间转为真实 Unix UTC 秒，避免 TZ=UTC 容器产生 +8 小时偏移。"""
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=_SHANGHAI_TZ).timestamp()
+    return dt.timestamp()
+
+
+def epoch_to_shanghai_naive(epoch_seconds: float) -> datetime:
+    """将真实 Unix UTC 秒转为无时区上海本地时间。"""
+    return datetime.fromtimestamp(float(epoch_seconds), tz=_SHANGHAI_TZ).replace(tzinfo=None)
+
+
+def is_postgresql_session(db: AsyncSession) -> bool:
+    """判断当前异步数据库会话是否绑定 PostgreSQL 方言。"""
+    try:
+        bind = db.get_bind()
+    except Exception:  # noqa: BLE001
+        bind = None
+    return str(getattr(getattr(bind, "dialect", None), "name", "") or "").lower() == "postgresql"
+
+
+async def read_pg_clock_after_lock(
+    db: AsyncSession,
+    *,
+    clock: Clock = default_clock,
+) -> tuple[datetime, float, bool]:
+    """在已持锁上下文中读取权威时钟，返回 (上海无时区时间, UTC 纪元秒, 是否 PostgreSQL)。"""
+    is_pg = is_postgresql_session(db)
+    if is_pg and clock is default_clock:
+        pg_now = await db.scalar(select(func.clock_timestamp()))
+        if isinstance(pg_now, datetime):
+            now_epoch = pg_now.timestamp() if pg_now.tzinfo is not None else shanghai_naive_to_epoch(pg_now)
+            now_sh = pg_now.astimezone(_SHANGHAI_TZ).replace(tzinfo=None) if pg_now.tzinfo is not None else pg_now
+            return now_sh, float(now_epoch), True
+    now_sh = normalize_clock_time(clock())
+    return now_sh, float(shanghai_naive_to_epoch(now_sh)), is_pg
+
+
+async def acquire_heavy_capacity_lock_and_clock(
+    db: AsyncSession,
+    *,
+    clock: Clock = default_clock,
+) -> tuple[datetime, float, bool]:
+    """获取重任务全局唯一容量协调锁 `(1802, 1)` 后读取单次 PG 时钟。"""
+    if is_postgresql_session(db):
+        await db.execute(text("SELECT pg_advisory_xact_lock(1802, 1)"))
+    return await read_pg_clock_after_lock(db, clock=clock)
+
+
+def compute_heavy_slot_budgets(
+    *,
+    total_slots: int,
+    reserved_p1_slots: int,
+    active_p1: int,
+    active_p2: int,
+    allow_bulk: bool = True,
+) -> tuple[int, int, int, int]:
+    """计算重任务 Guard-Channel 容量参数 `(C, R, F, F2)`，保证 `R <= C - 1` 与 `N2 <= C - R`。"""
+    effective_total = max(1, int(total_slots))
+    effective_reserved_p1 = min(max(0, int(reserved_p1_slots)), effective_total - 1)
+    max_p2_slots = effective_total - effective_reserved_p1
+    free_total = max(0, effective_total - int(active_p1) - int(active_p2))
+    free_p2 = min(free_total, max(0, max_p2_slots - int(active_p2))) if allow_bulk else 0
+    return effective_total, effective_reserved_p1, free_total, free_p2
+
+
+def build_claimable_backfill_conditions(now_epoch: float) -> tuple[Any, ...]:
+    """构建控制面探测、老化让行与 Worker 认领共用的统一回填可认领 SQL 谓词（含异常空租约恢复）。"""
+    bf_state = KbBinding.backfill_watermark_json
+    paused_tenant = (
+        select(KbQosPolicy.id)
+        .where(
+            KbQosPolicy.tenant_id == KbBinding.tenant_id,
+            KbQosPolicy.policy_scope == "default",
+            KbQosPolicy.pause_bulk.is_(True),
+        )
+        .exists()
+    )
+    return (
+        KbBinding.is_deleted == 0,
+        KbBinding.backfill_generation.is_not(None),
+        ~paused_tenant,
+        or_(
+            and_(
+                bf_state["status"].as_string() == "queued",
+                func.coalesce(bf_state["retry_at"].as_float(), 0.0) <= float(now_epoch),
+            ),
+            and_(
+                bf_state["status"].as_string() == "running",
+                or_(
+                    bf_state["lease_until"].as_float().is_(None),
+                    bf_state["lease_until"].as_float() <= float(now_epoch),
+                ),
+            ),
+        ),
+    )
+
+
+async def get_earliest_claimable_backfill_update_time(
+    db: AsyncSession,
+    *,
+    now_epoch: float,
+    allow_bulk: bool = True,
+) -> datetime | None:
+    """只读查询最早可认领回填绑定的 `update_time`；全局退避或无目标时返回 `None`。"""
+    if not allow_bulk:
+        return None
+    earliest = await db.scalar(
+        select(func.min(KbBinding.update_time)).where(*build_claimable_backfill_conditions(now_epoch)),
+    )
+    return earliest if isinstance(earliest, datetime) else None
+
+
+async def get_heavy_slot_occupancy(
+    db: AsyncSession,
+    *,
+    now_sh: datetime | None = None,
+    now_epoch: float | None = None,
+    clock: Clock = default_clock,
+) -> tuple[int, int]:
+    """以单条 SQL `UNION ALL` 快照统计当前重任务有效占槽 `(active_p1, active_p2)`（入库 + 运行中回填）。"""
+    if now_sh is None or now_epoch is None:
+        resolved_sh, resolved_epoch, _ = await read_pg_clock_after_lock(db, clock=clock)
+        eff_sh = resolved_sh if now_sh is None else normalize_clock_time(now_sh)
+        eff_epoch = resolved_epoch if now_epoch is None else float(now_epoch)
+    else:
+        eff_sh = normalize_clock_time(now_sh)
+        eff_epoch = float(now_epoch)
+
+    newer = aliased(KbOutboxEvent)
+    latest = (
+        ~select(newer.id)
+        .where(
+            newer.dispatch_run_uid == KbOutboxEvent.dispatch_run_uid,
+            newer.event_type == OutboxEventType.DISPATCH_INGEST.value,
+            newer.id > KbOutboxEvent.id,
+        )
+        .exists()
+    )
+    dispatched_queued = (
+        select(KbOutboxEvent.id)
+        .where(
+            KbOutboxEvent.dispatch_run_uid == KbIngestRun.run_uid,
+            KbOutboxEvent.event_type == OutboxEventType.DISPATCH_INGEST.value,
+            latest,
+            or_(
+                KbOutboxEvent.target_status == OutboxTargetStatus.DELIVERED.value,
+                and_(
+                    KbOutboxEvent.target_status == OutboxTargetStatus.IN_FLIGHT.value,
+                    KbOutboxEvent.locked_until.is_not(None),
+                    KbOutboxEvent.locked_until > eff_sh,
+                ),
+            ),
+        )
+        .exists()
+    )
+    run_slots = select(
+        KbIngestRun.priority.label("priority"),
+        literal(1).label("slot_unit"),
+    ).where(
+        KbIngestRun.is_deleted == 0,
+        or_(
+            and_(
+                KbIngestRun.run_status == IngestRunStatus.RUNNING.value,
+                KbIngestRun.lease_expires_at.is_not(None),
+                KbIngestRun.lease_expires_at > eff_sh,
+            ),
+            and_(
+                KbIngestRun.run_status == IngestRunStatus.QUEUED.value,
+                dispatched_queued,
+            ),
+        ),
+    )
+
+    bf_state = KbBinding.backfill_watermark_json
+    backfill_slots = select(
+        literal(QoSPriority.P2_BULK.value).label("priority"),
+        literal(1).label("slot_unit"),
+    ).where(
+        KbBinding.is_deleted == 0,
+        KbBinding.backfill_generation.is_not(None),
+        bf_state["status"].as_string() == "running",
+        bf_state["lease_until"].as_float().is_not(None),
+        bf_state["lease_until"].as_float() > eff_epoch,
+    )
+
+    combined = union_all(run_slots, backfill_slots).subquery("active_heavy_slots")
+    rows = (
+        await db.execute(
+            select(combined.c.priority, func.count()).group_by(combined.c.priority),
+        )
+    ).all()
+
+    counts: dict[str, int] = {
+        QoSPriority.P1_FASTTRACK.value: 0,
+        QoSPriority.P2_BULK.value: 0,
+    }
+    for priority_val, cnt in rows:
+        key = str(priority_val or "")
+        if key in counts:
+            counts[key] += int(cnt or 0)
+    return counts[QoSPriority.P1_FASTTRACK.value], counts[QoSPriority.P2_BULK.value]
 
 
 def _build_pg_reserve_bulk_admission_stmt(

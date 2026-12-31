@@ -2,40 +2,35 @@
 # @Time    : 2026-12-31 12:00:00
 # @Author  : yangyuexiong
 # @File    : queries.py
-"""releases 域纯 SQL 轻量只读查询（零解析/向量栈依赖，供控制面周期调度探测待回填目标）。"""
+"""releases 域纯 SQL 轻量只读查询（零解析/向量栈依赖，供控制面周期提示探测待回填目标）。"""
 
 from __future__ import annotations
 
-from time import time
-
-from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.release import KbBinding
+from app.core.transitions import Clock, default_clock
+from app.services.ingestion.admission import (
+    get_earliest_claimable_backfill_update_time,
+    read_pg_clock_after_lock,
+)
 
 
 async def has_claimable_backfill_binding(
     db: AsyncSession,
     *,
-    now_epoch: float | None = None,
+    allow_bulk: bool = True,
+    clock: Clock = default_clock,
 ) -> bool:
-    """只读判断是否存在可认领且未被在途派发预留的代际回填绑定，无工作时返回 False。"""
-    current_ts = time() if now_epoch is None else float(now_epoch)
-    state = KbBinding.backfill_watermark_json
-    binding_id = await db.scalar(
-        select(KbBinding.id)
-        .where(
-            KbBinding.is_deleted == 0,
-            KbBinding.backfill_generation.is_not(None),
-            func.coalesce(state["dispatch_until"].as_float(), 0.0) <= current_ts,
-            or_(
-                and_(state["status"].as_string() == "queued", func.coalesce(state["retry_at"].as_float(), 0) <= current_ts),
-                and_(state["status"].as_string() == "running", state["lease_until"].as_float() <= current_ts),
-            ),
-        )
-        .limit(1),
+    """只读判断是否存在可认领代际回填绑定（复用 admission 统一可认领谓词与 PG 时钟），无工作时返回 False。"""
+    if not allow_bulk:
+        return False
+    _, now_epoch, _ = await read_pg_clock_after_lock(db, clock=clock)
+    earliest = await get_earliest_claimable_backfill_update_time(
+        db,
+        now_epoch=now_epoch,
+        allow_bulk=allow_bulk,
     )
-    return binding_id is not None
+    return earliest is not None
 
 
 __all__ = [

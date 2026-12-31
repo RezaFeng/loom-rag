@@ -74,7 +74,6 @@ from app.services.releases import (
     start_generation_backfill,
     switch_binding_generation,
 )
-from app.services.releases.backfill_lease import reserve_backfill_dispatch_slot
 from app.utils.uuid_tools import deterministic_uuid5, generate_uuid7
 from tests.fakes import DeterministicEmbeddingGateway
 from tests.fixtures.pr01_baseline.samples import (
@@ -1577,16 +1576,7 @@ def test_pr13_ac09_ac10_upgrade_0004_to_head_rollback_and_old_process_isolation(
                     )
                     gen2 = int(bf["backfill_generation"])
                     rev_bf = int(bf["revision"])
-                    reserved_bf, _, _ = await reserve_backfill_dispatch_slot(db)
-                    assert reserved_bf is not None
-                    await run_backfill_batch(
-                        db,
-                        model_gateway=DeterministicEmbeddingGateway(),
-                        storage=storage,
-                        vector_store=vector_store,
-                        binding_id=reserved_bf[0],
-                        dispatch_token=reserved_bf[1],
-                    )
+                    await run_backfill_batch(db, model_gateway=DeterministicEmbeddingGateway(), storage=storage, vector_store=vector_store)
                     sw = await switch_binding_generation(
                         db,
                         vector_store=vector_store,
@@ -1652,16 +1642,7 @@ def test_pr13_ac09_ac10_upgrade_0004_to_head_rollback_and_old_process_isolation(
                         db, tenant_id=tenant_id, kb_id=kb_id, target_generation=1, target_release_code=gen1_release_code, expected_revision=rev_gen2
                     )
                     rev_gen2 = int(resume["revision"])
-                    reserved_rb, _, _ = await reserve_backfill_dispatch_slot(db)
-                    assert reserved_rb is not None
-                    await run_backfill_batch(
-                        db,
-                        model_gateway=DeterministicEmbeddingGateway(),
-                        storage=storage,
-                        vector_store=vector_store,
-                        binding_id=reserved_rb[0],
-                        dispatch_token=reserved_rb[1],
-                    )
+                    await run_backfill_batch(db, model_gateway=DeterministicEmbeddingGateway(), storage=storage, vector_store=vector_store)
                     rb = await rollback_binding_generation(
                         db,
                         vector_store=vector_store,

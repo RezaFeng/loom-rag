@@ -52,6 +52,11 @@ from app.services.documents.mutations import (
     evaluate_supersession_and_lineage,
     register_source_version,
 )
+from app.services.ingestion.admission import (
+    acquire_heavy_capacity_lock_and_clock,
+    read_pg_clock_after_lock,
+    shanghai_naive_to_epoch,
+)
 from app.services.publication.mutations import (
     allocate_staging_build,
     discard_unreleased_build,
@@ -634,9 +639,9 @@ async def claim_run(
             trace_id=trace_id,
         )
 
-    # 在获取全局锁 `(1802, 1)` 与行锁之后再读取当前时钟，彻底杜绝等锁跨 TTL 后仍用过期快照放行旧派发凭证。
-    now = normalize_clock_time(clock())
-    now_ts = int(now.timestamp())
+    # 在获取全局锁 `(1802, 1)` 与行锁之后读取权威 PG 时钟，杜绝等锁跨 TTL 后仍用过期快照放行旧派发凭证。
+    now, now_epoch, _ = await read_pg_clock_after_lock(db, clock=clock)
+    now_ts = int(now_epoch)
     lease_expires_at = now + timedelta(seconds=lease_ttl_seconds)
 
     if (
@@ -696,7 +701,7 @@ async def claim_run(
             clock=clock,
         )
         now = verified_now
-        now_ts = int(now.timestamp())
+        now_ts = int(shanghai_naive_to_epoch(now))
         lease_expires_at = now + timedelta(seconds=lease_ttl_seconds)
         if not admitted_active:
             if flag and auto_commit:
@@ -868,14 +873,13 @@ async def renew_lease_and_progress(
     clock: Clock = default_clock,
     auto_commit: bool = True,
 ) -> TransitionResult[KbIngestRun]:
-    """严格四重 CAS（RUNNING + owner + epoch + 未过期租约）续租并推进执行阶段与检查点。"""
+    """在全局单锁 `(1802, 1)` + 锁后 PG 时钟下执行严格四重 CAS（RUNNING + owner + epoch + 未过期租约）续租并推进执行阶段与检查点。"""
     if lease_ttl_seconds < 1:
         raise ValueError("lease_ttl_seconds 必须大于等于 1")
 
-    now = normalize_clock_time(clock())
-    now_ts = int(now.timestamp())
+    now, now_epoch, is_pg = await acquire_heavy_capacity_lock_and_clock(db, clock=clock)
+    now_ts = int(now_epoch)
     next_expiry = now + timedelta(seconds=lease_ttl_seconds)
-    is_pg = await _is_postgresql(db)
 
     checkpoint_expr: Any = KbIngestRun.checkpoint_json
     if checkpoint_json is not None:

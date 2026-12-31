@@ -76,15 +76,15 @@ def test_run_in_worker_loop_reuses_loop_and_resets_on_shutdown(monkeypatch: pyte
 
 
 def test_celery_beat_schedule_contains_reconciler_and_outbox_entries() -> None:
-    """验证 PR33/DOMAIN-006：退役 Celery Beat，由 pg-dispatcher 声明式周期规格管理回填与孤儿清理。"""
+    """验证 PR33/DOMAIN-006：退役 Celery Beat，由 pg-dispatcher 声明式周期规格管理每小时孤儿清理与回填提示冷却。"""
     app = celery_module.create_celery_app()
     assert not dict(app.conf.beat_schedule or {})
 
     entries_by_task = {entry["task"]: entry for entry in celery_module.PERIODIC_SCHEDULER_SPECS.values()}
-    assert "loom_rag.reconcile_orphan_objects" in entries_by_task
+    assert list(entries_by_task.keys()) == ["loom_rag.reconcile_orphan_objects"]
     assert entries_by_task["loom_rag.reconcile_orphan_objects"]["interval_seconds"] == pytest.approx(3600.0)
-    assert "loom_rag.releases.backfill" in entries_by_task
-    assert entries_by_task["loom_rag.releases.backfill"]["interval_seconds"] == pytest.approx(10.0)
+    assert celery_module.ORPHAN_GC_INTERVAL_SECONDS == 3600
+    assert celery_module.BACKFILL_HINT_COOLDOWN_SECONDS == 10
     assert "loom_rag.reconcile_stale_documents" not in entries_by_task
     assert "loom_rag.dispatch_outbox_batch" not in entries_by_task
 
