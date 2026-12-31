@@ -64,10 +64,27 @@ def count_common_leading_header_rows(
     *,
     max_rows: int = 3,
 ) -> int:
-    """计算两张表格的最长公共前导表头行数 ``k in 0..max_rows``（逐行规范化比较）。"""
+    """计算两张表格的最长公共前导表头行数 ``k in 0..detected_header_rows``（防误吞首行相同数据行）。"""
     if not prev_rows or not next_rows or max_rows <= 0:
         return 0
-    limit = min(int(max_rows), len(prev_rows), len(next_rows))
+    # TableGrid.to_expanded_rows() 会将纵向合并表头展开为上下同值单元格，先识别同列重复作为 vmerge_coords
+    inferred_vmerge: set[tuple[int, int]] = set()
+    scan_rows = min(int(max_rows), len(prev_rows))
+    for r_idx in range(1, scan_rows):
+        cur_row = prev_rows[r_idx]
+        above_row = prev_rows[r_idx - 1]
+        for c_idx in range(min(len(cur_row), len(above_row))):
+            cur_val = sanitize_table_cell(cur_row[c_idx])
+            above_val = sanitize_table_cell(above_row[c_idx])
+            if not cur_val or cur_val == CARET_ROWSPAN_SENTINEL or (above_val and cur_val == above_val):
+                inferred_vmerge.add((r_idx, c_idx))
+    detected_max = _detect_header_row_count(
+        prev_rows,
+        max_header_rows=int(max_rows),
+        explicit_header_rows=None,
+        vmerge_coords=inferred_vmerge,
+    )
+    limit = min(int(max_rows), detected_max, len(prev_rows), len(next_rows))
     matched = 0
     for idx in range(limit):
         left = prev_rows[idx]
@@ -77,6 +94,9 @@ def count_common_leading_header_rows(
         norm_left = [re.sub(r"\s+", " ", sanitize_table_cell(cell)).lower() for cell in left]
         norm_right = [re.sub(r"\s+", " ", sanitize_table_cell(cell)).lower() for cell in right]
         if not any(norm_left) or norm_left != norm_right:
+            break
+        non_empty = [cell for cell in norm_left if cell]
+        if non_empty and all(_PURE_NUMERIC_LIKE_PATTERN.match(cell) for cell in non_empty):
             break
         matched += 1
     return matched

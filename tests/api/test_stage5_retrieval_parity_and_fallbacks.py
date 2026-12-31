@@ -318,12 +318,14 @@ def test_qdrant_single_track_retrieval_across_intents_and_profiles(isolated_db: 
         finally:
             app.state.model_gateway = orig_mg
 
-        # 直接检索旧构建、已废止与跨租户专有词条：词法快轨与混合轨均严格零脏数据泄露
+        # 直接检索旧构建、已废止与跨租户专有词条：无子词重叠的隔离金丝雀词法快轨严格 0 命中，混合轨与词法轨均严格零脏数据泄露
         for forbidden_query in ("LEGACY_V1_MARKER99", "ABOLISHED_V2018_ONLY", "OTHER_TENANT_SECRET77"):
             for prof in ("fast", "default"):
                 res_prof = client.post("/v1/retrieve", headers=hdrs, json={"query": forbidden_query, "profile": prof})
                 assert res_prof.status_code == 200
                 p_data = res_prof.json()["data"]
+                if prof == "fast" and forbidden_query == "OTHER_TENANT_SECRET77":
+                    assert p_data["evidences"] == []
                 for ev, cit in zip(p_data["evidences"], p_data["_meta"]["citations"], strict=True):
                     assert ev["doc_uid"] not in {ids["doc_2018_uid"], ids["other_doc_uid"]}
                     assert cit["build_uid"] != ids["bg_v1_build"]

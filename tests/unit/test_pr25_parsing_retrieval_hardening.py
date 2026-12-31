@@ -262,27 +262,31 @@ def test_pr25_ac01_xy_cut_two_column_hanging_indent_watermark_and_superscript() 
     assert len(sup_merged) == 1
     assert "10³m²" in sup_merged[0]["text"]
 
-    # 5) 真实双栏 PDF 经 decode_pdf 端到端验证顺序
+    # 5) 真实双栏 PDF（含通栏标题 + 顶部短居中作者行 + 双栏正文 + 底部短居中页码 '- 1 -'，间距 < 40）经 decode_pdf 端到端验证顺序
     pdf_bytes = _make_pdf_bytes(
         [
             "\n".join(
                 [
                     "BT /F1 14 Tf 100 740 Td (MAIN_HEADER_BANNER_ACROSS_COLUMNS) Tj ET",
+                    "BT /F1 10 Tf 275 712 Td (Author Name) Tj ET",
                     "BT /F1 11 Tf 40 660 Td (LEFT_COL_LINE_ONE_TEXT) Tj ET",
                     "BT /F1 11 Tf 340 660 Td (RIGHT_COL_LINE_ONE_TEXT) Tj ET",
                     "BT /F1 11 Tf 40 630 Td (LEFT_COL_LINE_TWO_TEXT) Tj ET",
                     "BT /F1 11 Tf 340 630 Td (RIGHT_COL_LINE_TWO_TEXT) Tj ET",
                     "BT /F1 11 Tf 40 600 Td (LEFT_COL_LINE_THREE_TEXT) Tj ET",
                     "BT /F1 11 Tf 340 600 Td (RIGHT_COL_LINE_THREE_TEXT) Tj ET",
+                    "BT /F1 10 Tf 290 578 Td (- 1 -) Tj ET",
                 ],
             ),
         ],
     )
     decoded = decode_pdf(pdf_bytes)
     para_texts = [n.text for n in decoded.root_nodes if n.kind == "paragraph"]
+    idx_l1 = next(i for i, t in enumerate(para_texts) if "LEFT_COL_LINE_ONE_TEXT" in t)
     idx_l3 = next(i for i, t in enumerate(para_texts) if "LEFT_COL_LINE_THREE_TEXT" in t)
     idx_r1 = next(i for i, t in enumerate(para_texts) if "RIGHT_COL_LINE_ONE_TEXT" in t)
-    assert idx_l3 < idx_r1, f"双栏 PDF 应先左栏后右栏，实际顺序: {para_texts}"
+    idx_r3 = next(i for i, t in enumerate(para_texts) if "RIGHT_COL_LINE_THREE_TEXT" in t)
+    assert idx_l1 < idx_l3 < idx_r1 < idx_r3, f"带居中作者/页码的双栏 PDF 应先左栏后右栏，实际顺序: {para_texts}"
 
 
 # ---------------------------------------------------------------------------
@@ -292,8 +296,22 @@ def test_pr25_ac01_xy_cut_two_column_hanging_indent_watermark_and_superscript() 
 
 def test_pr25_ac02_cross_page_table_stitching_prov_boxes_and_three_line_table() -> None:
     """PR25-AC02: 多级表头剥离、2 页孤立页码不打断、贴边无表头续表、同页不误拼、跨页 prov_boxes 与三线表。"""
-    # 1) 共享最长公共表头行数计算
-    assert count_common_leading_header_rows([["项目", "上限"], ["项目", "A相"], ["温度", "85"]], [["项目", "上限"], ["项目", "A相"], ["压力", "0.5"]]) == 2
+    # 1) 共享最长公共表头行数计算（含 2 级复合表头识别 + 防吞跨页相同首条数据行）
+    assert (
+        count_common_leading_header_rows(
+            [["项目", "上限", "上限"], ["项目", "A相", "B相"], ["温度", "85", "85"]],
+            [["项目", "上限", "上限"], ["项目", "A相", "B相"], ["压力", "0.5", "0.5"]],
+        )
+        == 2
+    )
+    assert (
+        count_common_leading_header_rows(
+            [["项目", "结论"], ["巡视检查", "合格"]],
+            [["项目", "结论"], ["巡视检查", "合格"], ["接地检查", "合格"]],
+        )
+        == 1
+    )
+    assert count_common_leading_header_rows([["1", "100"], ["2", "200"]], [["1", "100"], ["3", "300"]]) == 0
     assert count_common_leading_header_rows([["A", "B"], ["1", "2"]], [["X", "Y"], ["3", "4"]]) == 0
 
     # 2) 2 页 2 级复合表头续表 + 夹杂孤立页码短行 -> 正确拼接且子表头零残留，记录 page_bboxes
@@ -473,6 +491,11 @@ def test_pr25_ac03_garbled_probe_c0_c1_latin1_and_clean_english() -> None:
     assert is_g_eng is False
     assert ratio_eng == 0.0
 
+    # 算术乘号 × (U+00D7) 与除号 ÷ (U+00F7) 绝不能误判为 Latin-1 乱码
+    is_g_math, ratio_math, _ = probe_text_garbled("10×20×30×40÷5")
+    assert is_g_math is False
+    assert ratio_math == 0.0
+
     # page.probe 算子必须同步采纳非 CJK 乱码判定
     handlers = build_ingest_handlers(
         doc_title="garbled",
@@ -591,6 +614,30 @@ def test_pr25_ac05_templates_rerank_quota_pure_dbsf_dpp_and_sparse_encoder() -> 
     assert len(reranked) == 40
     assert sum(1 for d in observed_docs if "扩展证据" in d) == 6
 
+    # 2b) 精排同分时严格保持上游融合名次 orig_idx，严禁按随机 UUID 洗牌
+    tie_hits = [
+        RecallHit(chunk=_make_chunk("zzzz-first", "上游第一"), score=0.95, channel="dbsf"),
+        RecallHit(chunk=_make_chunk("aaaa-second", "上游第二"), score=0.60, channel="dbsf"),
+    ]
+
+    class _TieRerankGateway(ModelGatewayClient):
+        def __init__(self) -> None:
+            super().__init__(base_url="http://fake-rerank-tie.local")
+
+        async def post_json(self, path: str, *, payload: dict[str, Any], timeout_seconds: float | None = None) -> dict[str, Any]:
+            del path, timeout_seconds
+            return {"results": [{"index": idx, "relevance_score": 1.0} for idx in range(len(payload["documents"]))]}
+
+    tie_out = asyncio.run(
+        rerank_cross_encoder(
+            QueryPlan(raw_query="查询测试", expanded_terms=[]),
+            tie_hits,
+            limit=2,
+            model_gateway=_TieRerankGateway(),
+        ),
+    )
+    assert [h.chunk.chunk_uid for h in tie_out] == ["zzzz-first", "aaaa-second"]
+
     # 3) 纯净等权 3-Sigma DBSF：单命中 0.85、零方差局部容错、抗 QuDAR 反例
     single_sparse = [RecallHit(chunk=_make_chunk("rare-1", "ERR_QUORUM_9981"), score=4.2, channel="bm25")]
     dense_many = [RecallHit(chunk=_make_chunk(f"d-{i}", f"密集块 {i}"), score=0.92 - i * 0.003, channel="dense") for i in range(12)]
@@ -632,13 +679,19 @@ def test_pr25_ac05_templates_rerank_quota_pure_dbsf_dpp_and_sparse_encoder() -> 
     mmr_out = rerank_mmr(dpp_hits, top_k=2, lambda_mult=0.75)
     assert mmr_out[0].chunk.chunk_uid == "rel-1"
 
-    # 5) stat_multihop 仅抽高区分度 ASCII 标识与书名/引号实体，且 RRF 高分不盲触
+    # 5) stat_multihop 仅抽高区分度 ASCII 标识与书名/引号实体，且串联 ref_walk 时 RRF 高分不盲触
     mh_plan = QueryPlan(raw_query="为什么鉴权失败", expanded_terms=[], intent="DeepMultiHop")
     mh_seed = [
         RecallHit(
             chunk=_make_chunk("s1", "请参考《配电自动化规范》与 QUORUM_LEASE_EXPIRED 错误码说明。"),
             score=0.031,
             channel="rrf",
+        ),
+        RecallHit(
+            chunk=_make_chunk("s2-ref", "引用条款扩展块"),
+            score=0.25,
+            channel="ref_walk",
+            is_ref_walk=True,
         ),
     ]
     assert should_trigger_stat_multihop(mh_plan, mh_seed, confidence_threshold=0.55) is False
@@ -847,6 +900,19 @@ def test_pr25_ac07_batch_parent_sql_qdrant_search_rpc_and_partial_retry_pg_write
     res_404 = asyncio.run(store.search_hybrid(target, dense_vector=[0.5, 0.5, 0.5, 0.5], sparse_vector=None, limit=10))
     assert res_404.dense_hits == []
     assert res_404.sparse_hits == []
+
+    # gRPC NOT_FOUND 异常平滑返回空结果（不抛 50310）
+    class _FakeGrpcStatus:
+        name = "NOT_FOUND"
+
+    class _FakeGrpcNotFoundError(Exception):
+        def code(self) -> _FakeGrpcStatus:
+            return _FakeGrpcStatus()
+
+    mock_client.query_batch_points = AsyncMock(side_effect=_FakeGrpcNotFoundError("Collection not found"))
+    res_grpc_404 = asyncio.run(store.search_hybrid(target, dense_vector=[0.5, 0.5, 0.5, 0.5], sparse_vector=None, limit=10))
+    assert res_grpc_404.dense_hits == []
+    assert res_grpc_404.sparse_hits == []
 
     # 3) index_and_verify_build 在 only_doc_ids 局部重试时仍全量写 PG kb_chunk_evidences 通过双目标核验
     from app.db.session import AsyncSessionLocal

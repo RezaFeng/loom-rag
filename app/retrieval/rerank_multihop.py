@@ -224,8 +224,9 @@ def should_trigger_stat_multihop(
     if query_plan.intent != "DeepMultiHop":
         return False
 
-    top_score = max(hit.score for hit in hits)
-    is_rrf = all(hit.channel == "rrf" for hit in hits)
+    primary = [h for h in hits if not h.is_ref_walk and not h.is_amendment and h.channel != "stat_multihop"] or list(hits)
+    top_score = max(hit.score for hit in primary)
+    is_rrf = any(hit.channel == "rrf" for hit in primary)
     if is_rrf:
         # RRF 尺度下 2 路 top-1 最大约 2/61 ≈ 0.0328，避免被 DBSF 阈值 0.55 恒真触发
         rrf_threshold = confidence_threshold if confidence_threshold < 0.1 else 0.022
@@ -332,17 +333,17 @@ def _compute_local_cross_interaction_score(query_plan: QueryPlan, hit: RecallHit
     return round(base_score + interaction_bonus, 6)
 
 
-def _select_rerank_window(candidates: Sequence[RecallHit], window_size: int) -> tuple[list[RecallHit], list[RecallHit]]:
-    """按 3 段不重项保底配额组装精排窗口 ``W``。
+def _select_rerank_window(candidates: Sequence[RecallHit], window_size: int) -> tuple[list[tuple[int, RecallHit]], list[tuple[int, RecallHit]]]:
+    """按 3 段不重项保底配额组装精排窗口 ``W``，并保留各候选原始上游索引 ``orig_idx``。
 
     1) ``is_amendment`` 全保 + ``protected`` 最多占 ``W // 2``；
     2) ``is_ref_walk`` / ``channel == 'stat_multihop'`` 扩展项保底 ``min(len(expanded), max(4, W // 4))``；
     3) 主召回高分项补满 ``W``。
     """
     if window_size <= 0 or not candidates:
-        return [], list(candidates)
+        return [], list(enumerate(candidates))
     if len(candidates) <= window_size:
-        return list(candidates), []
+        return list(enumerate(candidates)), []
 
     selected_indices: list[int] = []
     selected_set: set[int] = set()
@@ -377,8 +378,8 @@ def _select_rerank_window(candidates: Sequence[RecallHit], window_size: int) -> 
             break
         _take(idx)
 
-    remote_candidates = [candidates[idx] for idx in selected_indices]
-    tail_candidates = [candidates[idx] for idx in range(len(candidates)) if idx not in selected_set]
+    remote_candidates = [(idx, candidates[idx]) for idx in selected_indices]
+    tail_candidates = [(idx, candidates[idx]) for idx in range(len(candidates)) if idx not in selected_set]
     return remote_candidates, tail_candidates
 
 
@@ -402,6 +403,7 @@ async def rerank_cross_encoder(
     has_query = query_plan is not None and bool(query_plan.raw_query.strip())
     use_remote = model_gateway is not None and bool(model_gateway.base_url.strip()) and has_query
 
+    reranked_pairs: list[tuple[int, RecallHit]] = []
     if use_remote and model_gateway is not None and query_plan is not None:
         effective_model = reranker_model.strip() or _DEFAULT_RERANKER_MODEL
         window_size = min(len(candidates), max(limit, 1), _HARD_MAX_REMOTE_RERANK_CANDIDATES)
@@ -410,7 +412,8 @@ async def rerank_cross_encoder(
             "model": effective_model,
             "query": query_plan.raw_query,
             "documents": [
-                f"{hit.chunk.doc_title} {hit.chunk.heading_path} {hit.chunk.chunk_text}".strip()[:_MAX_REMOTE_RERANK_DOC_CHARS] for hit in remote_candidates
+                f"{hit.chunk.doc_title} {hit.chunk.heading_path} {hit.chunk.chunk_text}".strip()[:_MAX_REMOTE_RERANK_DOC_CHARS]
+                for _orig_idx, hit in remote_candidates
             ],
             "top_n": min(limit, len(remote_candidates)),
         }
@@ -424,30 +427,28 @@ async def rerank_cross_encoder(
             raise RuntimeError(f"rerank_gateway_failed:{type(exc).__name__}") from exc
         remote_scores = _parse_remote_rerank_scores(response, len(remote_candidates))
 
-        reranked: list[RecallHit] = []
-        for idx, hit in enumerate(remote_candidates):
+        for pos, (orig_idx, hit) in enumerate(remote_candidates):
             updated = _clone_hit(hit)
-            new_score = round(remote_scores[idx], 6) if idx in remote_scores else round(hit.score, 6)
+            new_score = round(remote_scores[pos], 6) if pos in remote_scores else round(hit.score, 6)
             updated.score = new_score
             updated.channel_scores["cross_encoder"] = new_score
-            reranked.append(updated)
-        min_remote_score = min((item.score for item in reranked), default=0.0)
-        for idx, hit in enumerate(tail_candidates, start=1):
+            reranked_pairs.append((orig_idx, updated))
+        min_remote_score = min((item.score for _idx, item in reranked_pairs), default=0.0)
+        for tail_offset, (orig_idx, hit) in enumerate(tail_candidates, start=1):
             updated = _clone_hit(hit)
-            updated.score = round(min_remote_score - 1e-4 * idx, 6)
-            reranked.append(updated)
+            updated.score = round(min_remote_score - 1e-4 * tail_offset, 6)
+            reranked_pairs.append((orig_idx, updated))
     else:
-        reranked = []
-        for hit in candidates:
+        for orig_idx, hit in enumerate(candidates):
             updated = _clone_hit(hit)
             if query_plan is not None and has_query:
                 new_score = _compute_local_cross_interaction_score(query_plan, hit)
                 updated.score = new_score
                 updated.channel_scores["cross_encoder"] = new_score
-            reranked.append(updated)
+            reranked_pairs.append((orig_idx, updated))
 
-    reranked.sort(key=lambda item: (not item.is_amendment, not item.protected, -item.score, item.chunk.chunk_uid))
-    trimmed = reranked[:limit]
+    reranked_pairs.sort(key=lambda pair: (not pair[1].is_amendment, not pair[1].protected, -pair[1].score, pair[0], pair[1].chunk.chunk_uid))
+    trimmed = [hit for _orig_idx, hit in reranked_pairs[:limit]]
     for rank_idx, hit in enumerate(trimmed, start=1):
         hit.rank = rank_idx
     return trimmed

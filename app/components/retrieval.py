@@ -221,7 +221,7 @@ RETRIEVAL_OPERATOR_SPECS: tuple[OperatorSpec, ...] = (
         kind="retrieve",
         input_types=("ranked_list/v1",),
         output_type="ranked_list/v1",
-        description="自适应 DBSF 3-Sigma 归一化 + QuDAR 动态加权融合",
+        description="纯净等权 3-Sigma DBSF 融合（单路局部容错互不连坐）",
         default_params={
             "k": 60,
         },
@@ -869,7 +869,7 @@ def build_retrieve_handlers(
         params: dict[str, Any],
         context: dict[str, Any],
     ) -> list[RecallHit]:
-        """执行自适应 DBSF 3-Sigma 归一化 + QuDAR 动态加权融合。"""
+        """执行纯净等权 3-Sigma DBSF 融合（单路局部容错互不连坐）。"""
         k_val = int(params.get("k", 60))
         ranked_lists = _normalize_ranked_lists(node_input)
         plan = context.get("_query_plan")

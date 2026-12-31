@@ -448,6 +448,11 @@ class QdrantHybridVectorStore:
             if status_code == 404 or "not found" in err_lower or "doesn't exist" in err_lower:
                 return HybridSearchBatchResult()
             raise
+        except Exception as exc:
+            code_fn = getattr(exc, "code", None)
+            if callable(code_fn) and getattr(code_fn(), "name", "") == "NOT_FOUND":
+                return HybridSearchBatchResult()
+            raise
         dense_hits: list[tuple[str, float]] = []
         sparse_hits: list[tuple[str, float]] = []
         for channel, reply in zip(channels, replies, strict=True):

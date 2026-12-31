@@ -9,8 +9,8 @@ import numpy as np
 import onnxruntime as ort
 from tokenizers import Tokenizer
 
-from app.retrieval.query_ops import analyze_query
 from app.services.evidence.evaluation import FROZEN_EVAL_CORPUS, FROZEN_EVAL_QUERIES
+from app.utils.doc_code_parser import extract_primary_doc_series
 
 
 def _prepare(folder: Path) -> None:
@@ -30,16 +30,17 @@ def _prepare(folder: Path) -> None:
     cases = rng.sample(cases, 256)
     for doc in FROZEN_EVAL_CORPUS:
         case = next(q for q in FROZEN_EVAL_QUERIES if doc.doc_key in q.relevant_doc_grades)
-        plan = analyze_query(case.query)
+        std_code, _ = extract_primary_doc_series(case.query)
         cases.append([case.query, len(docs), "pr09"])
-        docs.append([doc.title, doc.content, plan.std_code, plan.clause_no])
+        docs.append([doc.title, doc.content, std_code, None])
     for standard in range(10):
         for clause in range(1, 7):
             code = f"CORP {7300 + standard}-2025"
-            question = f"{code} 第4.{clause}.1条 断路器试验时限"
-            plan = analyze_query(question)
+            clause_no = f"4.{clause}.1"
+            question = f"{code} 第{clause_no}条 断路器试验时限"
+            std_code, _ = extract_primary_doc_series(question)
             cases.append([question, len(docs), "clause"])
-            docs.append([code, f"{code} 第4.{clause}.1条 断路器试验时限为{clause + standard * 10}毫秒。", plan.std_code, plan.clause_no])
+            docs.append([code, f"{code} 第{clause_no}条 断路器试验时限为{clause + standard * 10}毫秒。", std_code, clause_no])
     rng.shuffle(cases)
     (folder / "dataset.json").write_text(json.dumps([docs, cases], ensure_ascii=False))
     tokenizer = Tokenizer.from_file(str(folder / "tokenizer.json"))

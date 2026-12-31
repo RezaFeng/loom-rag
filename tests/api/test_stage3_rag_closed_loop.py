@@ -433,7 +433,7 @@ def test_precheck_mixed_pdf_isolation_dify_and_admin_endpoints(isolated_db: Path
         )
         assert validate_resp.status_code == 200
         assert validate_resp.json()["data"]["valid"] is True
-        assert validate_resp.json()["data"]["node_count"] == 13
+        assert validate_resp.json()["data"]["node_count"] == len(DEFAULT_HYBRID_RETRIEVE_PIPELINE["nodes"])
 
         qos_resp = client.get("/v1/admin/qos/metrics", headers=hdrs)
         assert qos_resp.status_code == 200

@@ -1157,7 +1157,8 @@ def _coalesce_pdfium_line_items(raw_items: list[dict[str, Any]]) -> list[dict[st
         v_overlap = max(0, min(pb[3], bbox[3]) - max(pb[1], bbox[1]))
         vert_aligned = abs(cur_cy - prev_cy) <= min_h_raw * 0.6 or v_overlap >= 0.4 * min_h_raw
         gap = bbox[0] - pb[2]
-        gap_ok = bbox[0] >= pb[0] - 15 and gap <= max(28, round(min_h_raw * 1.8))
+        crosses_center_gutter = pb[2] <= 475 and bbox[0] >= 525 and gap >= 45
+        gap_ok = bbox[0] >= pb[0] - 15 and gap <= max(110, round(min_h_raw * 4.5)) and not crosses_center_gutter
         if height_ratio_ok and vert_aligned and gap_ok:
             sep = " " if gap > 14 else ""
             prev["text"] = f"{prev['text']}{sep}{txt}"
@@ -1231,16 +1232,10 @@ def _merge_intervals(intervals: list[tuple[int, int]]) -> list[tuple[int, int]]:
     return merged
 
 
-def _xy_cut_layout_order(items: list[dict[str, Any]], *, depth: int = 0) -> list[list[dict[str, Any]]]:
-    """在 ``[0, 1000]`` 归一化坐标上执行轻量递归 XY-Cut 版面分块。
-
-    优先尝试贯通 X-Cut（防双栏基线对齐被 Y-Cut 横切回左右串行），仅当贯通 X-Cut
-    被通栏元素阻断时才沿通栏边界或显著大段间距执行 Y-Cut。
-    """
-    if len(items) <= 1 or depth >= 12:
-        return [items] if items else []
-
-    # 1. 优先尝试贯通 X-Cut
+def _find_best_x_cut(items: list[dict[str, Any]]) -> tuple[int, list[dict[str, Any]], list[dict[str, Any]]] | None:
+    """在当前区域查找最优贯通垂直空白带 X-Cut（防悬挂缩进与单行碎框误切）。"""
+    if len(items) <= 1:
+        return None
     x_merged = _merge_intervals([(int(it["bbox"][0]), int(it["bbox"][2])) for it in items])
     best_x_cut: tuple[int, list[dict[str, Any]], list[dict[str, Any]]] | None = None
     for idx in range(len(x_merged) - 1):
@@ -1260,12 +1255,27 @@ def _xy_cut_layout_order(items: list[dict[str, Any]], *, depth: int = 0) -> list
         right_lines = _count_visual_line_bands(right)
         if min(left_lines, right_lines) >= 2 and max(left_lines, right_lines) >= 3 and (best_x_cut is None or gutter > best_x_cut[0]):
             best_x_cut = (gutter, left, right)
+    return best_x_cut
+
+
+def _xy_cut_layout_order(items: list[dict[str, Any]], *, depth: int = 0) -> list[list[dict[str, Any]]]:
+    """在 ``[0, 1000]`` 归一化坐标上执行轻量递归 XY-Cut 版面分块。
+
+    优先尝试贯通 X-Cut（防双栏基线对齐被 Y-Cut 横切回左右串行）；当贯通 X-Cut
+    被通栏元素或居中短元素（如页码、短副标题）阻断时，优先选择可立即解锁任一侧
+    有效双栏 X-Cut 的水平间隙，其次沿通栏/中缝重叠元素边界或显著大段间距执行 Y-Cut。
+    """
+    if len(items) <= 1 or depth >= 12:
+        return [items] if items else []
+
+    # 1. 优先尝试贯通 X-Cut
+    best_x_cut = _find_best_x_cut(items)
     if best_x_cut is not None:
         _, left, right = best_x_cut
         return _xy_cut_layout_order(left, depth=depth + 1) + _xy_cut_layout_order(right, depth=depth + 1)
 
-    # 2. 贯通 X-Cut 受阻时，沿通栏元素上下边界或显著大段间距执行 Y-Cut
-    full_width_items = [it for it in items if (it["bbox"][2] - it["bbox"][0]) >= 520 or (it["bbox"][0] <= 460 and it["bbox"][2] >= 540)]
+    # 2. 贯通 X-Cut 受阻时，执行 Y-Cut（最高优先级：能立即解锁任一侧有效 X-Cut 的水平间隙）
+    full_width_items = [it for it in items if (it["bbox"][2] - it["bbox"][0]) >= 520 or (it["bbox"][0] < 540 and it["bbox"][2] > 460)]
     fw_y0s = {int(it["bbox"][1]) for it in full_width_items}
     fw_y1s = {int(it["bbox"][3]) for it in full_width_items}
     y_merged = _merge_intervals([(int(it["bbox"][1]), int(it["bbox"][3])) for it in items])
@@ -1274,15 +1284,22 @@ def _xy_cut_layout_order(items: list[dict[str, Any]], *, depth: int = 0) -> list
         prev_y1 = y_merged[idx][1]
         next_y0 = y_merged[idx + 1][0]
         y_gap = next_y0 - prev_y1
-        touches_fw = prev_y1 in fw_y1s or next_y0 in fw_y0s
-        if not touches_fw and y_gap < 40:
-            continue
         split_y = (prev_y1 + next_y0) / 2.0
         top = [it for it in items if it["bbox"][3] <= split_y]
         bottom = [it for it in items if it["bbox"][1] >= split_y]
         if not top or not bottom:
             continue
-        rank_key = (1 if touches_fw else 0, y_gap)
+        unlocks_x_cut = _find_best_x_cut(top) is not None or _find_best_x_cut(bottom) is not None
+        touches_fw = prev_y1 in fw_y1s or next_y0 in fw_y0s
+        if unlocks_x_cut:
+            priority = 2
+        elif touches_fw:
+            priority = 1
+        elif y_gap >= 40:
+            priority = 0
+        else:
+            continue
+        rank_key = (priority, y_gap)
         if best_y_cut is None or rank_key > best_y_cut[0]:
             best_y_cut = (rank_key, top, bottom)
     if best_y_cut is not None:

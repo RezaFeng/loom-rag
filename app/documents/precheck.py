@@ -908,7 +908,7 @@ def probe_text_garbled(text: str) -> tuple[bool, float, float]:
             cjk_count += 1
             if _is_gb2312_level1_char(ch):
                 common_cjk_count += 1
-        elif 0x00C0 <= code <= 0x024F:
+        elif 0x00C0 <= code <= 0x024F and code not in (0x00D7, 0x00F7):
             latin_ext_count += 1
         elif ("A" <= ch <= "Z") or ("a" <= ch <= "z"):
             ascii_letter_count += 1

@@ -178,7 +178,7 @@ def test_spec_diff_veto_and_doc_series_metadata() -> None:
 
 
 def test_fuse_adaptive_dbsf_and_cholesky_dpp() -> None:
-    """验证 QuDAR 陡峭度加权、标签软提权、小样本 RRF 回退及 Cholesky DPP 去冗保序。"""
+    """验证纯净等权 DBSF 融合、标签软提权、单样本局部容错及 Cholesky DPP 去冗保序。"""
     # 构造两个通道：bm25 头部陡峭度更大（9.5 vs 1.0），dense 分布平缓（0.82 vs 0.78）
     bm25_hits = [
         _make_hit("c1", "信息安全访问控制基线要求", 9.5, "bm25", tag_facets=["信息安全"]),

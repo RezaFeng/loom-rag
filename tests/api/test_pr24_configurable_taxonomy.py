@@ -244,7 +244,7 @@ def test_pr24_ac01_zero_config_empty_kb_and_universal_doc_codes(
     isolated_db: Path,
     isolated_rustfs_local_dir: Path,
 ) -> None:
-    """PR24-AC01: 零配置空库上传多行业文档零臆造 IT 标签，保留显式标签与结构文号/年份，跨行业标准与红头发文字号均经 ExactAnchor 精准命中。"""
+    """PR24-AC01: 零配置空库上传多行业文档零臆造 IT 标签，保留显式标签与结构文号/年份，跨行业标准与红头发文字号均经统一混合检索精准命中 Top-1。"""
     del isolated_db
     store = InMemoryHybridVectorStore()
     embed = DeterministicEmbeddingGateway(dimensions=1024)
