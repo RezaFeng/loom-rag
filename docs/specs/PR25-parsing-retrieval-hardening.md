@@ -122,3 +122,73 @@
 | PR25-AC06 | `app/documents/decoders.py`（`probe_pil_red_seal`、`probe_pil_skew_angle`、`decode_pdf`）、`app/components/parsing.py`（`_build_page_vision_payload`、`vision.resolve`） | `uv run pytest -q --tb=short tests/unit/test_pr25_parsing_retrieval_hardening.py -k ac06` | 普通扫描 PDF 页与乱码 PDF 页均真实产出 `has_red_seal=True` 且 `page.image_bytes is None`（零跨窗口 PNG 驻留） | PASS | 无缺口 |
 | PR25-AC07 | `app/services/evidence/search.py`（`_collect_parent_preamble_hits`）、`app/integrations/qdrant.py`（`search_hybrid`）、`app/services/publication/indexer.py`（`index_and_verify_build`） | `uv run pytest -q --tb=short tests/unit/test_pr25_parsing_retrieval_hardening.py -k ac07 tests/api/test_pr23_qdrant_single_engine.py` | 3 文档父块预取仅 1 次批量 SQL（按 `(build_uid, node_id)` 元组精确匹配无笛卡尔积）；`search_hybrid` 零 `collection_exists` RPC、无在线 `ReadConsistencyType.ALL` 且 HTTP 404 与 gRPC `NOT_FOUND` 均平滑返空；`only_doc_ids` 局部重试仍全量幂等写 PG `kb_chunk_evidences` 通过双目标核验 | PASS | 无缺口 |
 | PR25-AC08 | `tests/unit/test_cutover.py`、`tests/unit/test_architecture_constraints.py`、`web/src/lib/api-client.ts` | `uv run ruff format --check app tests scripts/pr22/prepare.py && uv run ruff check app tests scripts/pr22/prepare.py && uv run lint-imports && uv run deptry . && uv run mypy app`；核心单元套件 `113 passed`；6 个受影响 API 套件连跑 3 轮均 `30 passed`（90/90 零随机波动）；`pnpm --dir web test/typecheck/lint/build` 全绿 | 5 项后端静态门禁全绿（252 files formatted、8/8 import-linter contracts kept、deptry 0 issues、mypy 167 files 0 issues）；`test_cutover.py` 登记全部 PR25 退役符号并零引用通过；前端 49 tests + build 全绿 | PASS | 1) 全仓离线套件中既有基线 `dev@be6592f` 存在 6 个 PR17/PR23 历史遗留失败用例（`test_pr01`、`test_stage1`、`test_stage2`、`test_document_upload_architecture` 及 `test_stage3_rag_closed_loop.py` 历史上传用例），PR25 未触及；2) 真实容器集成测试（`tests/integration/test_pr24_configurable_taxonomy.py`）待带 PG/Qdrant 集成环境复验 |
+
+## 公开评测集 A/B 实测报告（`dev@be6592f` vs `PR25@ee4b2c8`）
+
+### 评测环境与严格控制变量
+
+- **对照源码**：`dev@be6592f`（隔离 `git worktree` 真实加载原版 `sparse_encoder.py`、`fusion_dpp.py`、`decoders.py`） vs `PR25@ee4b2c8`（当前分支真实代码）。
+- **向量引擎**：真实容器 `mirror.gcr.io/qdrant/qdrant:v1.21.0@sha256:2cbc4543e574deb7df55e41eea0acfe577765ed5c3eebd850e9b6000466aeb23`（Cosine Dense + Native IDF Sparse，同输入、同 Dense 向量）。
+- **编码与精排模型**：中文 `Xenova/bge-small-zh-v1.5`（ONNX quantized）、英文 `Xenova/bge-small-en-v1.5`（ONNX quantized）、精排 `Xenova/bge-reranker-base`（ONNX quantized, `max_length=256`, raw logit）。
+- **可复跑脚本**：[`scripts/pr25_public_benchmark.py`](../../scripts/pr25_public_benchmark.py)（临时依赖经 `uv run --with datasets --with huggingface_hub --with onnxruntime --with "tokenizers<1"` 运行，零修改 `pyproject.toml` / `uv.lock`）。
+
+### 1. `mteb/LeCaRDv2`（revision `566865fc50a5`，3,795 篇中文长篇判决书 / 159 道官方题；ONNX 精排前 40 题）
+
+| 对照组 | nDCG@10 | MRR@10 | Recall@10 | Recall@40 |
+| --- | ---: | ---: | ---: | ---: |
+| Dense Only | 0.5707 | 0.7840 | 0.2132 | 0.5121 |
+| dev Sparse (`dev@be6592f`) | 0.7140 | 0.9139 | 0.2804 | 0.6665 |
+| PR25 Sparse (`PR25@ee4b2c8`) | 0.7100 | 0.8935 | 0.2827 | 0.6682 |
+| RRF (k=60, PR25 sparse + dense) | 0.6906 | 0.8540 | 0.2722 | 0.6662 |
+| **dev Default (QuDAR DBSF + Old DPP)** | **0.6587** | 0.8734 | 0.2586 | 0.3637 |
+| **PR25 Default (Clean DBSF, no DPP)** | **0.6974 (+0.0387)** | 0.8640 | **0.2739 (+0.0153)** | **0.6672 (+0.3035)** |
+| PR25 Clean DBSF + Fixed DPP | 0.6575 | 0.8680 | 0.2586 | 0.3571 |
+| dev Rerank (32-win + Old DPP, 40 题, `max_len=256`) | 0.5787 | 0.8058 | 0.2426 | 0.3536 |
+| PR25 Rerank (40-win, no DPP, 40 题, `max_len=256`) | 0.5471 | 0.7971 | 0.2226 | 0.6604 |
+| PR25 Rerank (40-win + Fixed DPP, 40 题, `max_len=256`) | 0.5333 | 0.8050 | 0.2210 | 0.3158 |
+
+- **Qdrant 检索延迟（159 题，长文高维稀疏）**：`dev` P50/P95/P99 = `113.47 / 391.51 / 650.12 ms` vs `PR25` P50/P95/P99 = `106.55 / 415.46 / 633.40 ms`（P50 `-6.1%`，P99 `-2.6%`）。
+- **如实说明**：`LeCaRDv2` 判决书长达 5,000–15,000 字，受 4 vCPU 耗时约束将 ONNX `bge-reranker-base` 截断在 `max_length=256`（仅覆盖文首法院/原被告模板段），因此在整文档口径下 256-token 精排显著低于融合前分（`0.5471` vs `0.6974`），此项如实记录不隐藏；生产链路为切块后（~600 token）精排。默认主链路（`dev Default` → `PR25 Default`）`nDCG@10` 实测提升 **`+0.0387`**。
+
+### 2. `hfl/cmrc2018` dev（848 篇唯一段落 / 全量 3,219 道官方题）
+
+| 对照组 | nDCG@10 | MRR@10 | Recall@10 | Recall@40 |
+| --- | ---: | ---: | ---: | ---: |
+| Dense Only | 0.9541 | 0.9460 | 0.9792 | 0.9885 |
+| dev Sparse (`dev@be6592f`) | 0.9809 | 0.9753 | 0.9975 | 0.9994 |
+| **PR25 Sparse (`PR25@ee4b2c8`)** | **0.9882 (+0.0073)** | **0.9847 (+0.0094)** | **0.9984** | 0.9994 |
+| RRF (k=60, PR25 sparse + dense) | 0.9749 | 0.9695 | 0.9913 | 0.9997 |
+| **dev Default (QuDAR DBSF + Old DPP)** | **0.9728** | 0.9657 | 0.9944 | 0.9988 |
+| **PR25 Default (Clean DBSF, no DPP)** | **0.9761 (+0.0033)** | **0.9693 (+0.0036)** | **0.9966** | **0.9997** |
+| PR25 Clean DBSF + Fixed DPP | 0.9738 | 0.9673 | 0.9938 | 0.9978 |
+
+- **Qdrant 检索延迟（3,219 题）**：`dev` P50/P95/P99 = `9.74 / 11.55 / 13.03 ms` → **`PR25` P50/P95/P99 = `6.26 / 7.41 / 8.93 ms`（P50 `-35.7%`，P95 `-35.8%`，P99 `-31.5%`）**。
+
+### 3. `yixuantt/MultiHopRAG`（revision `71ac0d0bd1f951d2d6b70311f7d2ae404e1ffa82`，609 篇英文新闻 / 全量 2,255 道官方多跳证据题）
+
+| 对照组 | nDCG@10 | MRR@10 | Recall@10 | Recall@40 |
+| --- | ---: | ---: | ---: | ---: |
+| Dense Only | 0.5812 | 0.6758 | 0.6983 | 0.9186 |
+| dev Sparse (`dev@be6592f`) | 0.7498 | 0.8358 | 0.8538 | 0.9763 |
+| PR25 Sparse (`PR25@ee4b2c8`) | 0.7477 (-0.0021) | 0.8266 | 0.8567 (+0.0029) | 0.9786 (+0.0023) |
+| RRF (k=60, PR25 sparse + dense) | 0.6965 | 0.7829 | 0.8173 | 0.9843 |
+| **dev Default (QuDAR DBSF + Old DPP)** | **0.6992** | 0.7906 | 0.8120 | 0.9011 |
+| **PR25 Default (Clean DBSF, no DPP)** | **0.7122 (+0.0130)** | **0.7916** | **0.8289 (+0.0169)** | **0.9852 (+0.0841)** |
+| PR25 Clean DBSF + Fixed DPP | 0.6870 | 0.7817 | 0.8004 | 0.8889 |
+
+- **Qdrant 检索延迟（2,255 题）**：`dev` P50/P95/P99 = `9.89 / 11.38 / 13.02 ms` → **`PR25` P50/P95/P99 = `6.17 / 7.22 / 8.62 ms`（P50 `-37.6%`，P95 `-36.6%`，P99 `-33.8%`）**。
+
+### 4. 公开 arXiv 真实 PDF 解析对照（`dev@be6592f` vs `PR25@ee4b2c8`）
+
+| 公开 PDF 样本 | 页数 | 版本 | 检出表格数 | 双栏左右交错切跳次数（`R→L`） | 解析耗时 (ms) |
+| --- | ---: | --- | ---: | ---: | ---: |
+| `bert_1810_04805.pdf`（ACL 双栏 + booktabs 三线表） | 16 | `dev@be6592f` | 21 | 609 | 2692.9 |
+| `bert_1810_04805.pdf`（ACL 双栏 + booktabs 三线表） | 16 | **`PR25@ee4b2c8`** | **23 (+2)** | **6 (-99.0%)** | 3025.0 |
+| `rag_2005_11401.pdf`（NeurIPS 单栏 + booktabs 三线表） | 19 | `dev@be6592f` | 6 | 41（单栏内窄公式/图注） | 2422.3 |
+| `rag_2005_11401.pdf`（NeurIPS 单栏 + booktabs 三线表） | 19 | **`PR25@ee4b2c8`** | **8 (+2)** | 48 | 2794.8 |
+
+### 核心实测结论
+
+1. **默认混合检索主链路（`dev Default` → `PR25 Default`）全三套公开数据集一致正增益**：`LeCaRDv2` `nDCG@10` **`+0.0387`**、`MultiHopRAG` `nDCG@10` **`+0.0130`**（`Recall@40` **`+0.0841`**）、`CMRC2018 dev` `nDCG@10` **`+0.0033`**；三套数据集均证实移除默认 DPP 后 `nDCG@10` 优于开启 Fixed DPP（`+0.0399` / `+0.0252` / `+0.0023`），且纯净等权 DBSF 在三套数据集上全部优于 `RRF (k=60)`（`+0.0068` / `+0.0157` / `+0.0012`）。
+2. **Qdrant 在线检索低延迟收益显著**：去掉每查询前置 `collection_exists` RPC 与在线 `ReadConsistencyType.ALL` 后，`CMRC2018` 与 `MultiHopRAG` 实测 **P50/P95 延迟直降 `35.7%–37.6%`**。
+3. **真实公开双栏 PDF 解析质变**：ACL 双栏论文 `bert_1810_04805.pdf` 的跨栏交错切跳次数由 **`609` 骤降至 `6`（下降 `99.0%`）**，且两篇论文各自多检出 `+2` 张 booktabs 三线表。
