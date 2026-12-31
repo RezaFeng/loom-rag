@@ -14,6 +14,8 @@ import {
   AlertTriangle,
   ChevronDown,
   ChevronUp,
+  Loader2,
+  Minimize2,
   RefreshCw,
   Search,
   X,
@@ -27,7 +29,8 @@ import {
   useState,
   type Ref,
 } from 'react';
-import { AppButton } from '@/components/ui/button';
+import { toast } from 'sonner';
+import { Button } from '@/components/ui/button';
 import {
   ensureOfficeFonts,
   ensureOfficeFontsForDocxNames,
@@ -35,8 +38,10 @@ import {
   observeOfficeFontFallbacks,
   supportsOnDemandOfficeFonts,
 } from '@/lib/office-fonts';
+import type { ProvBox } from '@/types/console';
 import {
   anchorChunkInStage,
+  anchorOfficeTargetsInStage,
   clearChunkDomHighlight,
   detectViewerFormat,
   queryAllAcrossShadow,
@@ -114,6 +119,7 @@ export interface FileViewerJumpRequest {
   tick: number;
   pageNo: number;
   pageNumbers?: number[];
+  provBoxes?: ProvBox[];
   target: ChunkDomTarget;
 }
 
@@ -146,6 +152,7 @@ export interface FileViewerPaneProps {
   jumpRequest: FileViewerJumpRequest | null;
   onMetaChange?: (meta: FileViewerMeta) => void;
   onRetry?: () => void;
+  onFallbackStructure?: () => void;
   controlRef?: Ref<FileViewerPaneControls>;
 }
 
@@ -182,6 +189,7 @@ export default function FileViewerPane({
   jumpRequest,
   onMetaChange,
   onRetry,
+  onFallbackStructure,
   controlRef,
 }: FileViewerPaneProps) {
   const stageRef = useRef<HTMLDivElement>(null);
@@ -225,8 +233,10 @@ export default function FileViewerPane({
     error: null,
   });
 
-  const activeRenderer = !useNativePreview && rendererState.format === format ? rendererState.plugin : null;
-  const rendererError = !useNativePreview && rendererState.format === format ? rendererState.error : null;
+  const activeRenderer =
+    !useNativePreview && rendererState.format === format ? rendererState.plugin : null;
+  const rendererError =
+    !useNativePreview && rendererState.format === format ? rendererState.error : null;
 
   useEffect(() => {
     if (useNativePreview) return;
@@ -280,7 +290,10 @@ export default function FileViewerPane({
   const nativeError = useNativePreview && nativeState.file === file ? nativeState.error : null;
 
   const nativeMatches = useMemo(
-    () => (nativeReady && debouncedNativeQuery ? findTextMatchIndices(nativeState.text, debouncedNativeQuery) : []),
+    () =>
+      nativeReady && debouncedNativeQuery
+        ? findTextMatchIndices(nativeState.text, debouncedNativeQuery)
+        : [],
     [nativeReady, nativeState.text, debouncedNativeQuery],
   );
 
@@ -294,8 +307,10 @@ export default function FileViewerPane({
       toolbar: false,
       search: true,
       docx: {
+        exposeDisplayTargets: true,
         worker: true,
         awaitLayout: false,
+        visualPagination: false,
         reviewMode: 'final',
         progressive: true,
         renderYieldEveryMs: 16,
@@ -360,9 +375,13 @@ export default function FileViewerPane({
   // PDF/XLSX/PPTX/OFD 等不再预注入全量 12 套字体，仅在缺失回退族触发时按需注入
   useEffect(() => {
     const el = stageRef.current;
-    if (isDocxFile(file.name)) {
+    const isDocxExt = isDocxFile(file.name);
+    if (isDocxExt) {
       ensureOfficeFonts(['times-new-roman']);
-      if (!el) return;
+    } else if (supportsOnDemandOfficeFonts(file.name)) {
+      observeOfficeFontFallbacks();
+    }
+    if (format === 'docx' && el) {
       const onDocxFonts = (event: Event) => {
         const detail = (event as CustomEvent<{ fonts?: string[] }>).detail;
         if (Array.isArray(detail?.fonts)) {
@@ -372,11 +391,22 @@ export default function FileViewerPane({
       el.addEventListener('nw-docx-fonts', onDocxFonts);
       return () => el.removeEventListener('nw-docx-fonts', onDocxFonts);
     }
-    if (supportsOnDemandOfficeFonts(file.name)) {
-      observeOfficeFontFallbacks();
-    }
     return undefined;
-  }, [file.name]);
+  }, [file.name, format]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
+        const stage = stageRef.current;
+        if (!stage) return;
+        e.preventDefault();
+        setSearching(true);
+        window.requestAnimationFrame(() => searchInputRef.current?.focus());
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
   useEffect(() => {
     if (searching) {
@@ -385,14 +415,23 @@ export default function FileViewerPane({
   }, [searching]);
 
   const effectiveReady = useNativePreview ? nativeReady : state.ready;
-  const effectiveLoading = useNativePreview ? nativeLoading : (!activeRenderer && !rendererError) || state.loading;
+  const effectiveLoading = useNativePreview
+    ? nativeLoading
+    : (!activeRenderer && !rendererError) || state.loading;
   const effectiveError = useNativePreview
     ? nativeError
-    : rendererError ?? (state.error ? (state.error instanceof Error ? state.error.message : String(state.error)) : null);
+    : (rendererError ??
+      (state.error
+        ? state.error instanceof Error
+          ? state.error.message
+          : String(state.error)
+        : null));
 
   const searchTotal = useNativePreview ? nativeMatches.length : (state.search?.total ?? 0);
   const searchIndex = useNativePreview
-    ? (nativeMatches.length > 0 ? Math.min(Math.max(0, nativeSearchIndex), nativeMatches.length - 1) : -1)
+    ? nativeMatches.length > 0
+      ? Math.min(Math.max(0, nativeSearchIndex), nativeMatches.length - 1)
+      : -1
     : (state.search?.currentIndex ?? -1);
 
   useEffect(() => {
@@ -414,7 +453,10 @@ export default function FileViewerPane({
       return;
     }
     const rawPage = state.viewState?.page;
-    const page = typeof rawPage === 'number' && Number.isInteger(rawPage) && rawPage >= 1 ? rawPage : undefined;
+    const page =
+      typeof rawPage === 'number' && Number.isInteger(rawPage) && rawPage >= 1
+        ? rawPage
+        : undefined;
     const zoomPercent = state.zoom ? Math.round(state.zoom.scale * 100) : 100;
     onMetaChange({
       ready: state.ready,
@@ -457,7 +499,9 @@ export default function FileViewerPane({
 
   useEffect(() => {
     if (!useNativePreview || searchIndex < 0) return;
-    const mark = stageRef.current?.querySelector<HTMLElement>(`[data-native-match-index="${searchIndex}"]`);
+    const mark = stageRef.current?.querySelector<HTMLElement>(
+      `[data-native-match-index="${searchIndex}"]`,
+    );
     if (mark && typeof mark.scrollIntoView === 'function') {
       mark.scrollIntoView({ behavior: 'smooth', block: 'center' });
     }
@@ -536,7 +580,7 @@ export default function FileViewerPane({
     [useNativePreview, clearPendingSearchTimer],
   );
 
-  // 响应右侧切片 / 大纲点击：跳转页码 + Shadow DOM / 原生文本全量切片精确高亮
+  // 响应右侧切片 / 大纲点击：优先走 @file-viewer 原生能力（PDF bbox / XLSX range / DOCX data-office-target），再回退结构化 DOM 匹配
   useEffect(() => {
     if (!effectiveReady || !jumpRequest || jumpRequest.tick <= 0) return;
     const stage = stageRef.current;
@@ -547,12 +591,85 @@ export default function FileViewerPane({
 
     const runJump = async () => {
       const targetPage = Math.max(1, jumpRequest.pageNo);
+      const provBoxes = jumpRequest.provBoxes ?? [];
       const pageNumbers =
         jumpRequest.pageNumbers && jumpRequest.pageNumbers.length > 0
           ? jumpRequest.pageNumbers
           : [targetPage];
 
-      if ((format === 'pdf' || format === 'ofd' || format === 'pptx') && viewerRef.current) {
+      // 1) PDF 原生 bbox 高亮框（自动翻页、支持多页多框与页面旋转）
+      if (format === 'pdf' && viewerRef.current) {
+        const pdfBoxes = provBoxes
+          .filter((b) => {
+            if (!b.hasRealBbox) return false;
+            const [x0, y0, x1, y1] = b.bbox;
+            return (
+              Number.isFinite(x0) &&
+              Number.isFinite(y0) &&
+              Number.isFinite(x1) &&
+              Number.isFinite(y1) &&
+              x1 > x0 &&
+              y1 > y0
+            );
+          })
+          .map((b, idx) => {
+            const [x0, y0, x1, y1] = b.bbox;
+            return {
+              id: `${b.chunkUid ?? 'chunk'}-${b.pageNo}-${idx}`,
+              page: Math.max(1, b.pageNo),
+              x: Math.max(0, Math.min(1, x0 / 1000)),
+              y: Math.max(0, Math.min(1, y0 / 1000)),
+              width: Math.max(0.001, Math.min(1, (x1 - x0) / 1000)),
+              height: Math.max(0.001, Math.min(1, (y1 - y0) / 1000)),
+              unit: 'ratio' as const,
+              origin: 'top-left' as const,
+              color: '#2264e5',
+            };
+          });
+
+        if (pdfBoxes.length > 0) {
+          clearChunkDomHighlight();
+          try {
+            await viewerRef.current.applyViewState({
+              page: Math.max(1, pdfBoxes[0].page),
+              extra: { bbox: pdfBoxes },
+            });
+            return;
+          } catch {
+            // 若渲染器状态接口异常，回退至翻页 + 文本定位
+          }
+        } else {
+          try {
+            await viewerRef.current.applyViewState({
+              page: targetPage,
+              extra: { bbox: [] },
+            });
+          } catch {
+            const pageEl = queryAllAcrossShadow<HTMLElement>(
+              stage,
+              `.pdfViewer .page[data-page-number="${targetPage}"]`,
+            )[0];
+            pageEl?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          }
+        }
+      } else if (format === 'spreadsheet' && viewerRef.current) {
+        // 2) XLSX/CSV 原生单元格矩形选区高亮
+        const sheetRange = provBoxes.find((b) => b.sheetRange)?.sheetRange;
+        if (sheetRange) {
+          clearChunkDomHighlight();
+          try {
+            await viewerRef.current.applyViewState({
+              spreadsheet: {
+                sheetId: sheetRange.sheetId,
+                range: sheetRange,
+              },
+            });
+            return;
+          } catch {
+            // 回退至文本兜底搜索
+          }
+        }
+      } else if ((format === 'ofd' || format === 'pptx') && viewerRef.current) {
         try {
           await viewerRef.current.applyViewState({ page: targetPage });
         } catch {
@@ -566,11 +683,26 @@ export default function FileViewerPane({
 
       if (cancelled) return;
 
+      const officeTargets = Array.from(
+        new Set(provBoxes.flatMap((b) => b.targets ?? []).filter(Boolean)),
+      );
+
       let hasScrolled = false;
       let hasMatched = false;
 
       const tryAnchor = (attempt: number) => {
         if (cancelled) return;
+
+        // 3) DOCX 原生 data-office-target 精确元素定位
+        if (format === 'docx' && officeTargets.length > 0) {
+          const nativeRes = anchorOfficeTargetsInStage(stage, officeTargets, !hasScrolled);
+          if (nativeRes.matched) {
+            hasMatched = true;
+            hasScrolled = true;
+            return;
+          }
+        }
+
         const result = anchorChunkInStage(
           stage,
           format,
@@ -588,10 +720,14 @@ export default function FileViewerPane({
           timers.push(window.setTimeout(() => tryAnchor(1), 160));
         } else if (attempt === 1) {
           timers.push(window.setTimeout(() => tryAnchor(2), 380));
-        } else if (!hasMatched && !useNativePreview && viewerRef.current) {
+        } else if (!hasMatched) {
           const fallbackQuery = jumpRequest.target.fallbackSearchQuery;
-          if (fallbackQuery.length >= 2) {
-            void viewerRef.current.searchDocument(fallbackQuery).catch(() => undefined);
+          if (!useNativePreview && viewerRef.current && fallbackQuery.length >= 2) {
+            void viewerRef.current.searchDocument(fallbackQuery).catch(() => {
+              toast.info(`已跳转至第 ${targetPage} 页，未能精确高亮对应段落`);
+            });
+          } else {
+            toast.info(`已跳转至第 ${targetPage} 页，未能精确高亮对应段落`);
           }
         }
       };
@@ -634,7 +770,11 @@ export default function FileViewerPane({
         <mark
           key={idx}
           data-native-match-index={part.key}
-          className={part.active ? 'bg-nw-accent/30 text-nw-ink rounded-[2px]' : 'bg-semantic-warning-bg text-nw-ink rounded-[2px]'}
+          className={
+            part.active
+              ? 'rounded-sm bg-primary/25 text-foreground'
+              : 'rounded-sm bg-[var(--nw-warning-bg)] text-foreground'
+          }
         >
           {part.value}
         </mark>
@@ -655,17 +795,20 @@ export default function FileViewerPane({
   };
 
   return (
-    <div ref={stageRef} className="relative flex-1 min-h-0 w-full h-full bg-page-bg overflow-hidden">
+    <div
+      ref={stageRef}
+      className="relative h-full min-h-0 w-full flex-1 overflow-hidden bg-[var(--nw-page-bg)]"
+    >
       {useNativePreview ? (
         <div
           ref={nativeScrollRef}
-          className="w-full h-full overflow-auto scrollbar-thin p-4 sm:p-6 flex justify-center"
+          className="flex h-full w-full justify-center overflow-auto overscroll-contain p-4 sm:p-6"
         >
           <div
             style={{ fontSize: `${Math.round((13 * nativeZoom) / 100)}px` }}
-            className="w-full max-w-[820px] min-h-full bg-canvas border border-border-control rounded-[8px] shadow-[0_6px_24px_rgba(16,31,69,0.06)] p-5 sm:p-8"
+            className="min-h-full w-full max-w-[820px] rounded-lg border border-[var(--nw-border-strong)] bg-card p-5 shadow-[var(--nw-floating-shadow)] sm:p-8"
           >
-            <pre className="m-0 font-sans leading-[1.75] text-nw-ink whitespace-pre-wrap break-words">
+            <pre className="m-0 font-sans leading-[1.75] whitespace-pre-wrap break-words text-foreground">
               {renderedNativeContent}
             </pre>
           </div>
@@ -673,7 +816,7 @@ export default function FileViewerPane({
       ) : viewerOptions ? (
         <FileViewer
           ref={viewerRef}
-          className="w-full h-full"
+          className="h-full w-full"
           file={file}
           options={viewerOptions}
           onStateChange={onStateChange}
@@ -683,29 +826,30 @@ export default function FileViewerPane({
       {effectiveLoading && !effectiveReady && effectiveError === null && (
         <div
           data-viewer-overlay="true"
-          className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-2 bg-page-bg/85 backdrop-blur-[1px]"
+          className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-2 bg-[var(--nw-page-bg)]/95"
         >
-          <span className="text-[13px] font-medium text-nw-ink">
-            {useNativePreview ? '正在读取纯文本/Markdown 原件...' : '正在使用 File Viewer 渲染原件 DOM...'}
+          <Loader2 className="size-5 animate-spin text-primary" />
+          <span className="text-ui font-medium text-foreground">
+            {useNativePreview ? '正在读取文本原件...' : '正在加载原件预览...'}
           </span>
-          <span className="text-[11px] text-nw-muted">{file.name}</span>
+          <span className="text-[11px] text-muted-foreground">{file.name}</span>
         </div>
       )}
 
       {effectiveError !== null && (
         <div
           data-viewer-overlay="true"
-          className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-3 bg-page-bg p-6 text-center"
+          className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-3 bg-[var(--nw-page-bg)] p-6 text-center"
         >
-          <AlertTriangle className="w-7 h-7 text-semantic-warning-ink" strokeWidth={1.75} />
+          <AlertTriangle className="size-7 text-[var(--nw-warning)]" />
           <div className="flex flex-col gap-1">
-            <span className="text-[14px] font-semibold text-nw-ink">原件渲染失败</span>
-            <span className="text-[12px] text-nw-muted max-w-[360px]">
+            <span className="text-sm font-semibold text-foreground">原件渲染失败</span>
+            <span className="max-w-[360px] text-xs text-muted-foreground">
               {effectiveError || '可点击重试，或切换至「解析结构」查看正文与切片'}
             </span>
           </div>
           <div className="flex items-center gap-2">
-            <AppButton
+            <Button
               variant="outline"
               size="sm"
               onClick={() => {
@@ -714,19 +858,51 @@ export default function FileViewerPane({
                 else void viewerRef.current?.reload();
               }}
             >
-              <RefreshCw className="w-3.5 h-3.5 mr-1" />
+              <RefreshCw className="size-3.5" />
               重新加载
-            </AppButton>
+            </Button>
+            {onFallbackStructure && (
+              <Button variant="outline" size="sm" onClick={onFallbackStructure}>
+                切换至解析结构
+              </Button>
+            )}
           </div>
+        </div>
+      )}
+
+      {fullscreen && effectiveReady && (
+        <div
+          data-viewer-overlay="true"
+          className="absolute top-3 left-3 z-20 flex h-9 items-center gap-2 rounded-lg border border-[var(--nw-border-strong)] bg-card/95 px-2.5 text-xs shadow-[var(--nw-floating-shadow)]"
+        >
+          <span className="tabular-nums text-muted-foreground">
+            {typeof state.viewState?.page === 'number'
+              ? `第 ${state.viewState.page} 页`
+              : file.name}
+          </span>
+          <span className="tabular-nums text-foreground">
+            {useNativePreview
+              ? `${nativeZoom}%`
+              : `${state.zoom ? Math.round(state.zoom.scale * 100) : 100}%`}
+          </span>
+          <Button
+            variant="outline"
+            size="xs"
+            className="h-6"
+            onClick={() => void document.exitFullscreen()}
+          >
+            <Minimize2 className="size-3" />
+            退出全屏
+          </Button>
         </div>
       )}
 
       {searching && effectiveReady && (
         <div
           data-viewer-overlay="true"
-          className="absolute top-3 right-3 z-20 flex h-10 w-[min(320px,calc(100%-24px))] items-center gap-1 rounded-[10px] border border-border-control bg-canvas/95 px-2.5 shadow-[0_6px_20px_rgba(16,31,69,0.12)] backdrop-blur-sm"
+          className="absolute top-3 right-3 z-20 flex h-10 w-[min(320px,calc(100%-24px))] items-center gap-1 rounded-xl border border-[var(--nw-border-strong)] bg-card/95 px-2.5 shadow-[var(--nw-floating-shadow)]"
         >
-          <Search className="w-3.5 h-3.5 shrink-0 text-nw-muted" strokeWidth={1.75} />
+          <Search className="size-3.5 shrink-0 text-muted-foreground" />
           <input
             ref={searchInputRef}
             type="text"
@@ -754,7 +930,7 @@ export default function FileViewerPane({
               scheduleDebouncedSearch(q);
             }}
             onKeyDown={(e) => {
-              if (isComposingRef.current || e.nativeEvent.isComposing) return;
+              if (isComposingRef.current || e.nativeEvent.isComposing || e.keyCode === 229) return;
               if (e.key === 'Enter') {
                 if (useNativePreview) {
                   stepNativeSearch(e.shiftKey ? -1 : 1);
@@ -767,11 +943,34 @@ export default function FileViewerPane({
                 closeSearch();
               }
             }}
-            className="h-7 min-w-0 flex-1 bg-transparent px-1 text-[12px] text-nw-ink outline-none placeholder:text-nw-muted"
+            className="h-7 min-w-0 flex-1 bg-transparent px-1 text-xs text-foreground outline-none placeholder:text-muted-foreground"
           />
-          <span className="min-w-9 shrink-0 text-center text-[11px] text-nw-muted tabular-nums">
-            {searchTotal ? `${searchIndex + 1}/${searchTotal}` : '0/0'}
+          <span
+            aria-live="polite"
+            className="min-w-12 shrink-0 text-center text-[11px] text-muted-foreground tabular-nums"
+          >
+            {(useNativePreview ? debouncedNativeQuery.trim() : Boolean(state.search?.query)) &&
+            !searchTotal
+              ? '未找到'
+              : searchTotal
+                ? `${searchIndex + 1}/${useNativePreview && searchTotal >= 1000 ? '1000+' : searchTotal}`
+                : '0/0'}
           </span>
+          {searchQuery && (
+            <button
+              type="button"
+              onClick={() => {
+                clearPendingSearchTimer();
+                setSearchQuery('');
+                executeSearch('');
+                searchInputRef.current?.focus();
+              }}
+              aria-label="清空搜索词"
+              className="inline-flex size-5 cursor-pointer items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+            >
+              <X className="size-3" />
+            </button>
+          )}
           <button
             type="button"
             disabled={!searchTotal}
@@ -780,9 +979,9 @@ export default function FileViewerPane({
               else void viewerRef.current?.previousSearchResult();
             }}
             aria-label="上一个匹配"
-            className="w-6 h-6 inline-flex items-center justify-center rounded-[5px] text-nw-body disabled:opacity-40 [@media(hover:hover)_and_(pointer:fine)]:hover:bg-surface-subtle"
+            className="inline-flex size-6 cursor-pointer items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-40"
           >
-            <ChevronUp className="w-3.5 h-3.5" strokeWidth={1.75} />
+            <ChevronUp className="size-3.5" />
           </button>
           <button
             type="button"
@@ -792,17 +991,17 @@ export default function FileViewerPane({
               else void viewerRef.current?.nextSearchResult();
             }}
             aria-label="下一个匹配"
-            className="w-6 h-6 inline-flex items-center justify-center rounded-[5px] text-nw-body disabled:opacity-40 [@media(hover:hover)_and_(pointer:fine)]:hover:bg-surface-subtle"
+            className="inline-flex size-6 cursor-pointer items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-40"
           >
-            <ChevronDown className="w-3.5 h-3.5" strokeWidth={1.75} />
+            <ChevronDown className="size-3.5" />
           </button>
           <button
             type="button"
             onClick={closeSearch}
             aria-label="关闭原件搜索"
-            className="w-6 h-6 inline-flex items-center justify-center rounded-[5px] text-nw-body [@media(hover:hover)_and_(pointer:fine)]:hover:bg-surface-subtle"
+            className="inline-flex size-6 cursor-pointer items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
           >
-            <X className="w-3.5 h-3.5" strokeWidth={1.75} />
+            <X className="size-3.5" />
           </button>
         </div>
       )}

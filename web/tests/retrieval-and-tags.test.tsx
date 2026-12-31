@@ -1,16 +1,16 @@
-import { describe, expect, it, vi } from 'vitest';
 import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { AppToastProvider } from '@/components/ui/toast';
-import { IntegrationsPage } from '@/features/integrations/IntegrationsPage';
-import { RetrievalPage } from '@/features/retrieval/RetrievalPage';
+import { describe, expect, it, vi } from 'vitest';
 import {
   formatChunkDisplayTags,
   formatChunkDisplayText,
   formatRelativeHeadingPath,
   isNoisyAutoFacet,
   mapDomOutlineNodes,
-} from '@/lib/api-client';
+} from '@/api/client';
+import { TooltipProvider } from '@/components/ui/tooltip';
+import { IntegrationsPage } from '@/features/integrations/IntegrationsPage';
+import { RetrievalPage } from '@/features/retrieval/RetrievalPage';
 import type { DocumentRecord, KnowledgeBaseSummary } from '@/types/console';
 
 describe('切片标签去噪格式化与召回检索输入框清空行为', () => {
@@ -104,7 +104,7 @@ describe('切片标签去噪格式化与召回检索输入框清空行为', () =
     ];
 
     render(
-      <AppToastProvider>
+      <TooltipProvider>
         <RetrievalPage
           kbs={kbs}
           activeKbId="kb-enterprise-reg"
@@ -115,7 +115,7 @@ describe('切片标签去噪格式化与召回检索输入框清空行为', () =
           onCompareOpenChange={() => {}}
           onOpenDocumentPreview={() => {}}
         />
-      </AppToastProvider>,
+      </TooltipProvider>,
     );
 
     const input = screen.getByPlaceholderText('输入业务问题、规范名称或条款编号...');
@@ -134,8 +134,26 @@ describe('切片标签去噪格式化与召回检索输入框清空行为', () =
 
   it('mapDomOutlineNodes 过滤空白 paragraph 与伪标题，并支持 1~8 层嵌套目录重建', () => {
     const rawTree: Array<Record<string, unknown>> = [
-      { node_id: 'p0', kind: 'paragraph', title: '', text: '封面正文段落', level: 1, layer: 'BODY', page_no: 1, children: [] },
-      { node_id: 'toc0', kind: 'heading', title: '目 录', text: '', level: 1, layer: 'BODY', page_no: 1, children: [] },
+      {
+        node_id: 'p0',
+        kind: 'paragraph',
+        title: '',
+        text: '封面正文段落',
+        level: 1,
+        layer: 'BODY',
+        page_no: 1,
+        children: [],
+      },
+      {
+        node_id: 'toc0',
+        kind: 'heading',
+        title: '目 录',
+        text: '',
+        level: 1,
+        layer: 'BODY',
+        page_no: 1,
+        children: [],
+      },
       {
         node_id: 'h1',
         kind: 'heading',
@@ -145,9 +163,36 @@ describe('切片标签去噪格式化与召回检索输入框清空行为', () =
         layer: 'BODY',
         page_no: 1,
         children: [
-          { node_id: 'h2-broken', kind: 'heading', title: '1.1 工程基本情', text: '', level: 2, layer: 'BODY', page_no: 1, children: [] },
-          { node_id: 'p-tail', kind: 'paragraph', title: '', text: '况', level: 2, layer: 'BODY', page_no: 1, children: [] },
-          { node_id: 'p-pseudo', kind: 'heading', title: '质量等级：合格。', text: '', level: 2, layer: 'BODY', page_no: 1, children: [] },
+          {
+            node_id: 'h2-broken',
+            kind: 'heading',
+            title: '1.1 工程基本情',
+            text: '',
+            level: 2,
+            layer: 'BODY',
+            page_no: 1,
+            children: [],
+          },
+          {
+            node_id: 'p-tail',
+            kind: 'paragraph',
+            title: '',
+            text: '况',
+            level: 2,
+            layer: 'BODY',
+            page_no: 1,
+            children: [],
+          },
+          {
+            node_id: 'p-pseudo',
+            kind: 'heading',
+            title: '质量等级：合格。',
+            text: '',
+            level: 2,
+            layer: 'BODY',
+            page_no: 1,
+            children: [],
+          },
           {
             node_id: 'h2',
             kind: 'heading',
@@ -166,12 +211,66 @@ describe('切片标签去噪格式化与召回检索输入框清空行为', () =
                 layer: 'BODY',
                 page_no: 2,
                 children: [
-                  { node_id: 'p-num4', kind: 'paragraph', title: '', text: '1.2.1.1', level: 4, layer: 'BODY', page_no: 2, children: [] },
-                  { node_id: 'p-title4', kind: 'paragraph', title: '', text: '集中线荷载大于 20kN/m 的梁', level: 4, layer: 'BODY', page_no: 2, children: [] },
-                  { node_id: 'h5', kind: 'heading', title: '1.2.1.1.1 五级子节', text: '', level: 5, layer: 'BODY', page_no: 2, children: [] },
-                  { node_id: 'h6', kind: 'heading', title: '1.2.1.1.1.1 六级子节', text: '', level: 6, layer: 'BODY', page_no: 2, children: [] },
-                  { node_id: 'h7', kind: 'heading', title: '1.2.1.1.1.1.1 七级子节', text: '', level: 7, layer: 'BODY', page_no: 2, children: [] },
-                  { node_id: 'h8', kind: 'heading', title: '1.2.1.1.1.1.1.1 八级子节', text: '', level: 8, layer: 'BODY', page_no: 2, children: [] },
+                  {
+                    node_id: 'p-num4',
+                    kind: 'paragraph',
+                    title: '',
+                    text: '1.2.1.1',
+                    level: 4,
+                    layer: 'BODY',
+                    page_no: 2,
+                    children: [],
+                  },
+                  {
+                    node_id: 'p-title4',
+                    kind: 'paragraph',
+                    title: '',
+                    text: '集中线荷载大于 20kN/m 的梁',
+                    level: 4,
+                    layer: 'BODY',
+                    page_no: 2,
+                    children: [],
+                  },
+                  {
+                    node_id: 'h5',
+                    kind: 'heading',
+                    title: '1.2.1.1.1 五级子节',
+                    text: '',
+                    level: 5,
+                    layer: 'BODY',
+                    page_no: 2,
+                    children: [],
+                  },
+                  {
+                    node_id: 'h6',
+                    kind: 'heading',
+                    title: '1.2.1.1.1.1 六级子节',
+                    text: '',
+                    level: 6,
+                    layer: 'BODY',
+                    page_no: 2,
+                    children: [],
+                  },
+                  {
+                    node_id: 'h7',
+                    kind: 'heading',
+                    title: '1.2.1.1.1.1.1 七级子节',
+                    text: '',
+                    level: 7,
+                    layer: 'BODY',
+                    page_no: 2,
+                    children: [],
+                  },
+                  {
+                    node_id: 'h8',
+                    kind: 'heading',
+                    title: '1.2.1.1.1.1.1.1 八级子节',
+                    text: '',
+                    level: 8,
+                    layer: 'BODY',
+                    page_no: 2,
+                    children: [],
+                  },
                 ],
               },
             ],
@@ -183,7 +282,10 @@ describe('切片标签去噪格式化与召回检索输入框清空行为', () =
     const outline = mapDomOutlineNodes(rawTree);
     expect(outline.length).toBe(1);
     expect(outline[0].title).toBe('第1章 工程概况');
-    expect(outline[0].children?.map((c) => c.title)).toEqual(['1.1 工程基本情况', '1.2 高大模板工程概况']);
+    expect(outline[0].children?.map((c) => c.title)).toEqual([
+      '1.1 工程基本情况',
+      '1.2 高大模板工程概况',
+    ]);
 
     const l3 = outline[0].children?.[1].children?.[0];
     expect(l3?.title).toBe('1.2.1 高大模板确定原则');
@@ -203,7 +305,11 @@ describe('切片标签去噪格式化与召回检索输入框清空行为', () =
 
     expect(formatRelativeHeadingPath(docTitle, docTitle)).toBe('');
     expect(
-      formatChunkDisplayText(`${docTitle}\n高大支模专项施工方案\n（盘扣式钢管支撑架）`, docTitle, docTitle),
+      formatChunkDisplayText(
+        `${docTitle}\n高大支模专项施工方案\n（盘扣式钢管支撑架）`,
+        docTitle,
+        docTitle,
+      ),
     ).toBe('高大支模专项施工方案\n（盘扣式钢管支撑架）');
 
     const chHeading = `${docTitle} > 第1章 工程概况 > 1.2 高大模板工程概况 > 1.2.1 高大模板确定原则`;
@@ -225,7 +331,8 @@ describe('切片标签去噪格式化与召回检索输入框清空行为', () =
 
   it('开放接入 MCP 面板支持目标知识库绑定模式切换并调用 kb_list_kbs', async () => {
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
-      const url = typeof input === 'string' ? input : input instanceof Request ? input.url : String(input);
+      const url =
+        typeof input === 'string' ? input : input instanceof Request ? input.url : String(input);
       if (url.includes('/mcp?kb_id=*')) {
         return new Response(
           JSON.stringify({
@@ -288,7 +395,7 @@ describe('切片标签去噪格式化与召回检索输入框清空行为', () =
     ];
 
     render(
-      <AppToastProvider>
+      <TooltipProvider>
         <IntegrationsPage
           kbId="kb-enterprise-reg"
           kbs={kbs}
@@ -299,13 +406,13 @@ describe('切片标签去噪格式化与召回检索输入框清空行为', () =
           keysOpen={false}
           onKeysOpenChange={() => {}}
         />
-      </AppToastProvider>,
+      </TooltipProvider>,
     );
 
-    expect(screen.getByText('Loom MCP 接入与目标知识库绑定')).toBeInTheDocument();
+    expect(screen.getByText('MCP 服务接入与目标知识库绑定')).toBeInTheDocument();
     expect(screen.getByText(/\/mcp\?kb_id=kb-enterprise-reg$/)).toBeInTheDocument();
 
-    await user.click(screen.getByRole('button', { name: '授权全部知识库（Loom 自动选库）' }));
+    await user.click(screen.getByRole('button', { name: '授权全部知识库（自动选库）' }));
     expect(screen.getByText(/\/mcp\?kb_id=\*$/)).toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: /kb_list_kbs/ }));

@@ -1,6 +1,7 @@
 import type { DocumentChunkView } from '@/types/console';
 
-export type ViewerFormat = 'pdf' | 'ofd' | 'docx' | 'pptx' | 'spreadsheet' | 'markdown' | 'image' | 'text';
+export type ViewerFormat =
+  'pdf' | 'ofd' | 'docx' | 'pptx' | 'spreadsheet' | 'markdown' | 'image' | 'text';
 
 const HIGHLIGHT_NAME = 'kb-chunk-active';
 const TABLE_DIVIDER_RE = /^\s*\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?\s*$/;
@@ -8,6 +9,12 @@ const INLINE_SUBSECTION_RE = /^【(.+)】$/;
 const SYNTHETIC_META_LINE_RE = /^\[(?:表头上下文|图表占位|视觉跳过|续表)[^\]]*\]/;
 const TOC_DOT_LEADER_RE = /\.{4,}/;
 const SENTENCE_SPLIT_RE = /(?<=[。！？；!?;])/;
+const LIST_MARKER_PREFIX_RE =
+  /^(?:(?:\d+[.、．)）](?!\d))|(?:[a-zA-Z][.、．)）](?!\w))|(?:[一二三四五六七八九十百千万]+[、.．)）])|(?:[（(](?:\d+|[a-zA-Z]|[一二三四五六七八九十]+)[)）])|(?:[-*+]\s+)|(?:[•▪●◦]\s*))\s*/;
+
+function stripListMarkerPrefix(raw: string): string {
+  return raw.replace(LIST_MARKER_PREFIX_RE, '').trim();
+}
 
 export interface ChunkDomTarget {
   /** 剥离首行面包屑后的完整正文（用于单 Range 全量精确匹配） */
@@ -111,10 +118,7 @@ function getNormalizedTextNode(node: Text): CachedNormalizedTextNode {
     if (!hasWhitespace && isJsWhitespaceCode(code)) {
       hasWhitespace = true;
     }
-    if (
-      !needsNfkc &&
-      (code === 0x00a0 || code === 0x3000 || (code >= 0xff01 && code <= 0xff5e))
-    ) {
+    if (!needsNfkc && (code === 0x00a0 || code === 0x3000 || (code >= 0xff01 && code <= 0xff5e))) {
       needsNfkc = true;
     }
   }
@@ -157,7 +161,7 @@ function getNormalizedTextNode(node: Text): CachedNormalizedTextNode {
     const parts: string[] = [];
     const startList: number[] = [];
     const endList: number[] = [];
-    for (let i = 0; i < data.length; ) {
+    for (let i = 0; i < data.length;) {
       const cp = data.codePointAt(i)!;
       const len = cp > 0xffff ? 2 : 1;
       const rawCh = data.slice(i, i + len);
@@ -199,7 +203,8 @@ export function detectViewerFormat(filename: string, mediaType?: string): Viewer
   if (/\.(pptx|pptm|ppt|odp)$/i.test(filename)) return 'pptx';
   if (/\.(xlsx?|xlsm|csv|tsv|ods)$/i.test(filename)) return 'spreadsheet';
   if (/\.(md|markdown)$/i.test(filename)) return 'markdown';
-  if (/\.(png|jpe?g|gif|webp|bmp|svg|tiff?)$/i.test(filename) || mediaType?.startsWith('image/')) return 'image';
+  if (/\.(png|jpe?g|gif|webp|bmp|svg|tiff?)$/i.test(filename) || mediaType?.startsWith('image/'))
+    return 'image';
   return 'text';
 }
 
@@ -283,7 +288,8 @@ export function buildChunkDomTarget(
     .filter((l) => l.length > 0 && !TABLE_DIVIDER_RE.test(l) && !SYNTHETIC_META_LINE_RE.test(l));
 
   const pipeLines = rawLines.filter(isPipeTableLine);
-  const isTableChunk = pipeLines.length >= 2 || (pipeLines.length >= 1 && Boolean(chunk.tableSummary));
+  const isTableChunk =
+    pipeLines.length >= 2 || (pipeLines.length >= 1 && Boolean(chunk.tableSummary));
 
   const tableHeaderCells: string[] = [];
   const tableDataRows: string[][] = [];
@@ -331,8 +337,12 @@ export function buildChunkDomTarget(
     const firstRowCell = tableDataRows.flat().find((c) => c.length >= 3);
     fallbackSearchQuery = (firstRowCell ?? tableHeaderCells[0] ?? headingLeaf).slice(0, 32);
   } else {
-    const firstSubstantive = segments.find((s) => toNfkcCompact(s).length >= 4) ?? segments[0] ?? headingLeaf;
-    fallbackSearchQuery = normalizeInline(firstSubstantive.replace(TOC_DOT_LEADER_RE, ' ')).slice(0, 32);
+    const firstSubstantive =
+      segments.find((s) => toNfkcCompact(s).length >= 4) ?? segments[0] ?? headingLeaf;
+    fallbackSearchQuery = normalizeInline(firstSubstantive.replace(TOC_DOT_LEADER_RE, ' ')).slice(
+      0,
+      32,
+    );
   }
 
   return {
@@ -550,7 +560,11 @@ function locateCharPosition(
   return { node, startOffset, endOffset };
 }
 
-function buildRangeFromInterval(map: CompactCharMap, startIdx: number, endIdxExclusive: number): Range | null {
+function buildRangeFromInterval(
+  map: CompactCharMap,
+  startIdx: number,
+  endIdxExclusive: number,
+): Range | null {
   if (startIdx < 0 || endIdxExclusive <= startIdx || endIdxExclusive > map.text.length) {
     return null;
   }
@@ -575,7 +589,8 @@ function indexOfInWindow(
   maxIdxExclusive?: number,
 ): number {
   if (!needle) return -1;
-  const limit = maxIdxExclusive !== undefined ? Math.min(maxIdxExclusive, map.text.length) : map.text.length;
+  const limit =
+    maxIdxExclusive !== undefined ? Math.min(maxIdxExclusive, map.text.length) : map.text.length;
   if (fromIdx < 0 || fromIdx >= limit) return -1;
 
   const exact = map.text.indexOf(needle, fromIdx);
@@ -593,7 +608,7 @@ function indexOfInWindow(
 
 function mergeIntervals(intervals: CharInterval[]): CharInterval[] {
   if (intervals.length <= 1) return intervals;
-  const sorted = [...intervals].sort((a, b) => a.start - b.start);
+  const sorted = intervals.toSorted((a, b) => a.start - b.start);
   const merged: CharInterval[] = [{ ...sorted[0] }];
   for (let i = 1; i < sorted.length; i += 1) {
     const cur = sorted[i];
@@ -637,14 +652,20 @@ function expandSegmentIntoUnits(segment: string): string[] {
   return units;
 }
 
-function findTableIntervals(map: CompactCharMap, target: ChunkDomTarget): { intervals: CharInterval[]; matchedChars: number; totalChars: number } {
+function findTableIntervals(
+  map: CompactCharMap,
+  target: ChunkDomTarget,
+): { intervals: CharInterval[]; matchedChars: number; totalChars: number } {
   const allRows: string[][] = [];
   if (target.tableHeaderCells.length > 0) allRows.push(target.tableHeaderCells);
   allRows.push(...target.tableDataRows);
 
   const allCellsCompact = allRows.flat().map(toNfkcCompact).filter(Boolean);
   const dataCellsCompact = target.tableDataRows.flat().map(toNfkcCompact).filter(Boolean);
-  const totalChars = Math.max(1, allCellsCompact.reduce((s, c) => s + c.length, 0));
+  const totalChars = Math.max(
+    1,
+    allCellsCompact.reduce((s, c) => s + c.length, 0),
+  );
 
   // 1) 整表全量连续匹配（表头 + 数据行）
   const fullTableConcat = allCellsCompact.join('');
@@ -691,7 +712,7 @@ function findTableIntervals(map: CompactCharMap, target: ChunkDomTarget): { inte
         break;
       }
     }
-    const longestCell = [...rowStrings[r]].sort((a, b) => b.length - a.length)[0];
+    const longestCell = rowStrings[r].toSorted((a, b) => b.length - a.length)[0];
     if (longestCell && longestCell.length >= 4) {
       const idx = indexOfInWindow(map, longestCell, 0);
       if (idx >= 0) {
@@ -746,7 +767,10 @@ function findTableIntervals(map: CompactCharMap, target: ChunkDomTarget): { inte
   return { intervals, matchedChars, totalChars };
 }
 
-function findProseIntervals(map: CompactCharMap, target: ChunkDomTarget): { intervals: CharInterval[]; matchedChars: number; totalChars: number } {
+function findProseIntervals(
+  map: CompactCharMap,
+  target: ChunkDomTarget,
+): { intervals: CharInterval[]; matchedChars: number; totalChars: number } {
   const normFull = toNfkcCompact(target.fullBodyText);
   const totalChars = Math.max(1, normFull.length);
 
@@ -762,9 +786,21 @@ function findProseIntervals(map: CompactCharMap, target: ChunkDomTarget): { inte
     }
   }
 
-  // Pass 2: 按段落/句子顺序前向匹配（兼容跨页页眉页脚打断、TOC 点线与轻微字符差异）
+  // Pass 2: 按段落/句子顺序前向匹配（兼容跨页页眉页脚打断、TOC 点线、Word 自动编号与轻微字符差异）
   const segmentCompacts = target.segments
-    .map((seg) => ({ raw: seg, compact: toNfkcCompact(seg) }))
+    .map((seg) => {
+      const compact = toNfkcCompact(seg);
+      const strippedRaw = stripListMarkerPrefix(seg);
+      const candidateStripped = strippedRaw !== seg ? toNfkcCompact(strippedRaw) : '';
+      const strippedCompact =
+        candidateStripped.length >= 2 && candidateStripped !== compact ? candidateStripped : '';
+      return {
+        raw: seg,
+        compact,
+        strippedRaw,
+        strippedCompact,
+      };
+    })
     .filter((s) => s.compact.length > 0);
 
   if (segmentCompacts.length === 0) {
@@ -784,18 +820,29 @@ function findProseIntervals(map: CompactCharMap, target: ChunkDomTarget): { inte
         anchorSegIdx = i;
         break;
       }
-      // 尝试拆分 TOC 点线或句子首句作为锚点
-      const subUnits = expandSegmentIntoUnits(seg.raw)
-        .map(toNfkcCompact)
-        .filter((u) => u.length >= 4);
-      if (subUnits.length > 0) {
-        const subIdx = indexOfInWindow(map, subUnits[0], 0);
-        if (subIdx >= 0) {
-          anchorPos = subIdx;
+      if (seg.strippedCompact.length >= 4) {
+        const strippedIdx = indexOfInWindow(map, seg.strippedCompact, 0);
+        if (strippedIdx >= 0) {
+          anchorPos = strippedIdx;
           anchorSegIdx = i;
           break;
         }
       }
+      // 尝试拆分 TOC 点线或句子，依次检查全部长度 >= 4 的子句作为锚点
+      const subUnits = expandSegmentIntoUnits(seg.strippedCompact ? seg.strippedRaw : seg.raw)
+        .map(toNfkcCompact)
+        .filter((u) => u.length >= 4);
+      let foundSub = false;
+      for (const subUnit of subUnits) {
+        const subIdx = indexOfInWindow(map, subUnit, 0);
+        if (subIdx >= 0) {
+          anchorPos = subIdx;
+          anchorSegIdx = i;
+          foundSub = true;
+          break;
+        }
+      }
+      if (foundSub) break;
     } else if (i + 1 < segmentCompacts.length) {
       const pair = seg.compact + segmentCompacts[i + 1].compact;
       if (pair.length >= 4) {
@@ -855,7 +902,12 @@ function findProseIntervals(map: CompactCharMap, target: ChunkDomTarget): { inte
 
   for (let i = anchorSegIdx; i < segmentCompacts.length; i += 1) {
     const seg = segmentCompacts[i];
-    const directHit = indexOfInWindow(map, seg.compact, cursor, cursor + maxGap + seg.compact.length);
+    const directHit = indexOfInWindow(
+      map,
+      seg.compact,
+      cursor,
+      cursor + maxGap + seg.compact.length,
+    );
     if (directHit >= 0) {
       intervals.push({ start: directHit, end: directHit + seg.compact.length });
       matchedChars += seg.compact.length;
@@ -863,8 +915,23 @@ function findProseIntervals(map: CompactCharMap, target: ChunkDomTarget): { inte
       continue;
     }
 
+    if (seg.strippedCompact.length > 0) {
+      const strippedHit = indexOfInWindow(
+        map,
+        seg.strippedCompact,
+        cursor,
+        cursor + maxGap + seg.strippedCompact.length,
+      );
+      if (strippedHit >= 0) {
+        intervals.push({ start: strippedHit, end: strippedHit + seg.strippedCompact.length });
+        matchedChars += seg.strippedCompact.length;
+        cursor = strippedHit + seg.strippedCompact.length;
+        continue;
+      }
+    }
+
     // 段落未能整体命中时，按 TOC 点线 / 句子拆分逐句前向匹配
-    const subUnits = expandSegmentIntoUnits(seg.raw)
+    const subUnits = expandSegmentIntoUnits(seg.strippedCompact ? seg.strippedRaw : seg.raw)
       .map(toNfkcCompact)
       .filter((u) => u.length >= 1);
     for (const unit of subUnits) {
@@ -940,7 +1007,10 @@ const styledShadowRoots = new WeakSet<ShadowRoot>();
 let sharedShadowHighlightSheet: CSSStyleSheet | null = null;
 let documentStyleInjected = false;
 
-const HIGHLIGHT_CSS = `::highlight(${HIGHLIGHT_NAME}) { background-color: rgba(34, 100, 229, 0.24); color: inherit; }`;
+const HIGHLIGHT_CSS = [
+  `::highlight(${HIGHLIGHT_NAME}) { background-color: rgba(34, 100, 229, 0.24); color: inherit; }`,
+  `[data-kb-anchor-active="true"] { background-color: rgba(34, 100, 229, 0.16) !important; outline: 1px solid rgba(34, 100, 229, 0.35); outline-offset: -1px; border-radius: 2px; }`,
+].join('\n');
 
 function ensureHighlightStyles(stage: HTMLElement): void {
   if (!documentStyleInjected && typeof document !== 'undefined' && document.head) {
@@ -999,6 +1069,346 @@ function getCssHighlightRuntime(): {
 
 let activeFallbackRestore: (() => void) | null = null;
 let activeFallbackTimer: number | null = null;
+const activeAnchorElements = new Set<HTMLElement>();
+
+function clearActiveAnchorElements(): void {
+  for (const el of activeAnchorElements) {
+    el.removeAttribute('data-kb-anchor-active');
+  }
+  activeAnchorElements.clear();
+}
+
+function highlightElementsInStage(
+  stage: HTMLElement,
+  elements: HTMLElement[],
+  shouldScroll = true,
+): void {
+  const connected = elements.filter((el) => el.isConnected);
+  if (connected.length === 0) return;
+
+  ensureHighlightStyles(stage);
+  clearChunkDomHighlight();
+
+  for (const el of connected) {
+    el.setAttribute('data-kb-anchor-active', 'true');
+    activeAnchorElements.add(el);
+  }
+
+  if (shouldScroll) {
+    const first = connected[0];
+    if (typeof first.scrollIntoView === 'function') {
+      first.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  }
+}
+
+const CONTAINER_TARGET_SUFFIX_RE = /\/w:(?:tr|tbl)(?:\[\d+\])?$/;
+
+/**
+ * 原生 DOCX 结构锚点定位：直接命中 @file-viewer/docx (exposeDisplayTargets: true)
+ * 输出的 `data-office-target` 属性，彻底消除自动编号 / 合并单元格 / 重复正文文本失配。
+ */
+export function anchorOfficeTargetsInStage(
+  stage: HTMLElement,
+  targets: string[],
+  shouldScroll = true,
+): ChunkAnchorResult {
+  const cleanTargets = Array.from(new Set(targets.map((t) => t.trim()).filter(Boolean)));
+  if (cleanTargets.length === 0) {
+    return { matched: false, coverage: 0, rangeCount: 0 };
+  }
+
+  const exactSet = new Set<string>();
+  const prefixList: string[] = [];
+  for (const t of cleanTargets) {
+    if (CONTAINER_TARGET_SUFFIX_RE.test(t)) {
+      prefixList.push(t);
+    } else {
+      exactSet.add(t);
+    }
+  }
+
+  const targetEls = queryAllAcrossShadow<HTMLElement>(stage, '[data-office-target]');
+  if (targetEls.length === 0) {
+    return { matched: false, coverage: 0, rangeCount: 0 };
+  }
+
+  const matched = new Set<HTMLElement>();
+  for (const el of targetEls) {
+    const attr = el.getAttribute('data-office-target') ?? '';
+    if (!attr) continue;
+    if (exactSet.has(attr)) {
+      matched.add(el);
+      continue;
+    }
+    if (prefixList.some((prefix) => attr === prefix || attr.startsWith(`${prefix}/`))) {
+      const cell = el.closest('td, th') as HTMLElement | null;
+      if (cell && cell.closest('table')) {
+        matched.add(cell);
+      } else {
+        matched.add(el);
+      }
+    }
+  }
+
+  if (matched.size === 0) {
+    return { matched: false, coverage: 0, rangeCount: 0 };
+  }
+
+  const ordered = Array.from(matched);
+  highlightElementsInStage(stage, ordered, shouldScroll);
+  return { matched: true, coverage: 1, rangeCount: ordered.length };
+}
+
+function getDirectTableRows(table: HTMLTableElement): HTMLTableRowElement[] {
+  const rows: HTMLTableRowElement[] = [];
+  for (const child of Array.from(table.children)) {
+    if (child.tagName === 'TR') {
+      rows.push(child as HTMLTableRowElement);
+    } else if (
+      child.tagName === 'THEAD' ||
+      child.tagName === 'TBODY' ||
+      child.tagName === 'TFOOT'
+    ) {
+      for (const grand of Array.from(child.children)) {
+        if (grand.tagName === 'TR') rows.push(grand as HTMLTableRowElement);
+      }
+    }
+  }
+  return rows;
+}
+
+function getDirectRowCells(row: HTMLTableRowElement): HTMLTableCellElement[] {
+  return Array.from(row.children).filter(
+    (c): c is HTMLTableCellElement => c.tagName === 'TD' || c.tagName === 'TH',
+  );
+}
+
+/**
+ * 存量无 `targets` 表格切片的结构级 `<table>/<tr>` 回退定位：
+ * - 跨页拆分表格聚合（按文档序收集所有命中候选表）
+ * - TF-IDF 词频加权 + 高区分度单元格门控，杜绝「坍塌」「C/黄色」等高频重复值误配导致游标漂移
+ * - 兼容跨页截断单行（如下一页首行续接上页尾行）与 rowspan 前向填充
+ */
+function anchorTableElementFallback(
+  stage: HTMLElement,
+  target: ChunkDomTarget,
+  shouldScroll: boolean,
+): ChunkAnchorResult {
+  const tables = queryAllAcrossShadow<HTMLTableElement>(stage, 'table');
+  if (tables.length === 0) {
+    return { matched: false, coverage: 0, rangeCount: 0 };
+  }
+
+  const allChunkCells = Array.from(
+    new Set(
+      [...target.tableHeaderCells, ...target.tableDataRows.flat()]
+        .map(toNfkcCompact)
+        .filter((c) => c.length >= 2),
+    ),
+  );
+  if (allChunkCells.length === 0) {
+    return { matched: false, coverage: 0, rangeCount: 0 };
+  }
+
+  // 按文档阅读序收集所有包含当前切片内容的表格分片（应对长表跨页拆分为多个 <table>）
+  const candidateTables: HTMLTableElement[] = [];
+  for (const tbl of tables) {
+    const tblCompact = toNfkcCompact(tbl.textContent ?? '');
+    if (!tblCompact) continue;
+    let score = 0;
+    let longHit = false;
+    for (const cell of allChunkCells) {
+      if (tblCompact.includes(cell)) {
+        score += 1;
+        if (cell.length >= 6) longHit = true;
+      }
+    }
+    if (score >= 2 || longHit) {
+      candidateTables.push(tbl);
+    }
+  }
+
+  if (candidateTables.length === 0) {
+    return { matched: false, coverage: 0, rangeCount: 0 };
+  }
+
+  interface TrEntry {
+    table: HTMLTableElement;
+    localRowIdx: number;
+    tr: HTMLTableRowElement;
+    cells: HTMLTableCellElement[];
+    compacts: string[];
+    compactSet: Set<string>;
+    spanningCells: HTMLTableCellElement[];
+  }
+
+  const trEntries: TrEntry[] = [];
+  for (const tbl of candidateTables) {
+    const trList = getDirectTableRows(tbl);
+    const localCells = trList.map((tr) => getDirectRowCells(tr));
+    const spanningByRow: HTMLTableCellElement[][] = trList.map(() => []);
+    for (let rIdx = 0; rIdx < localCells.length; rIdx += 1) {
+      for (const cell of localCells[rIdx]) {
+        const rSpan = Math.max(1, Number(cell.rowSpan) || 1);
+        for (let k = 0; k < rSpan && rIdx + k < trList.length; k += 1) {
+          spanningByRow[rIdx + k].push(cell);
+        }
+      }
+    }
+    for (let rIdx = 0; rIdx < trList.length; rIdx += 1) {
+      const cells = localCells[rIdx];
+      const compacts = cells.map((c) => toNfkcCompact(c.textContent ?? ''));
+      trEntries.push({
+        table: tbl,
+        localRowIdx: rIdx,
+        tr: trList[rIdx],
+        cells,
+        compacts,
+        compactSet: new Set(compacts.filter(Boolean)),
+        spanningCells: spanningByRow[rIdx],
+      });
+    }
+  }
+
+  if (trEntries.length === 0) {
+    return { matched: false, coverage: 0, rangeCount: 0 };
+  }
+
+  // 统计候选行内每个单元格文本的文档频率（DF），抑制跨行高频重复值对打分的干扰
+  const cellFreq = new Map<string, number>();
+  for (const entry of trEntries) {
+    for (const c of entry.compactSet) {
+      cellFreq.set(c, (cellFreq.get(c) ?? 0) + 1);
+    }
+  }
+
+  const scoreRowMatch = (
+    trIdx: number,
+    chunkRowCells: string[],
+  ): { score: number; distinctiveHit: boolean; matchedChars: number } => {
+    const entry = trEntries[trIdx];
+    let score = 0;
+    let distinctiveHit = false;
+    let matchedChars = 0;
+    for (const c of chunkRowCells) {
+      if (!c) continue;
+      if (entry.compactSet.has(c)) {
+        const df = cellFreq.get(c) ?? 1;
+        score += (c.length >= 4 ? c.length * 2 : c.length) / df;
+        matchedChars += c.length;
+        if ((c.length >= 4 && df <= 2) || (c.length >= 1 && df === 1)) {
+          distinctiveHit = true;
+        }
+        continue;
+      }
+      if (c.length >= 4) {
+        let bestPartial: { overlap: number; df: number } | null = null;
+        for (const d of entry.compacts) {
+          if (d.length >= 3 && (c.includes(d) || d.includes(c))) {
+            const overlap = Math.min(c.length, d.length);
+            if (!bestPartial || overlap > bestPartial.overlap) {
+              bestPartial = { overlap, df: cellFreq.get(d) ?? 1 };
+            }
+          }
+        }
+        if (bestPartial) {
+          score += (bestPartial.overlap * 1.5) / bestPartial.df;
+          matchedChars += bestPartial.overlap;
+          if (bestPartial.overlap >= 4 && bestPartial.df <= 2) {
+            distinctiveHit = true;
+          }
+        }
+      }
+    }
+    return { score, distinctiveHit, matchedChars };
+  };
+
+  const passesRowGate = (res: { score: number; distinctiveHit: boolean; matchedChars: number }) =>
+    res.distinctiveHit || (res.matchedChars >= 8 && res.score >= 6);
+
+  const dataRowCompactsList = target.tableDataRows.map((row) =>
+    row.map(toNfkcCompact).filter(Boolean),
+  );
+  const matchedTrIndices: number[] = [];
+  let rowCursor = 0;
+
+  for (let dIdx = 0; dIdx < dataRowCompactsList.length; dIdx += 1) {
+    const rowCompacts = dataRowCompactsList[dIdx];
+    if (rowCompacts.length === 0) continue;
+
+    let chosenIdx = -1;
+    let chosenScore = 0;
+    for (let rIdx = rowCursor; rIdx < trEntries.length; rIdx += 1) {
+      const res = scoreRowMatch(rIdx, rowCompacts);
+      if (passesRowGate(res) && res.score > chosenScore) {
+        chosenScore = res.score;
+        chosenIdx = rIdx;
+      }
+    }
+    if (chosenIdx < 0) continue;
+
+    matchedTrIndices.push(chosenIdx);
+    rowCursor = chosenIdx + 1;
+
+    // 跨页截断单行续接：若紧邻的下一条 <tr> 是另一张 <table> 的首行且同样属于当前数据行，一并高亮
+    const nextIdx = chosenIdx + 1;
+    if (
+      nextIdx < trEntries.length &&
+      trEntries[nextIdx].table !== trEntries[chosenIdx].table &&
+      trEntries[nextIdx].localRowIdx === 0
+    ) {
+      const contRes = scoreRowMatch(nextIdx, rowCompacts);
+      if (passesRowGate(contRes)) {
+        const nextRowRes =
+          dIdx + 1 < dataRowCompactsList.length
+            ? scoreRowMatch(nextIdx, dataRowCompactsList[dIdx + 1])
+            : { score: 0, distinctiveHit: false, matchedChars: 0 };
+        if (contRes.score >= nextRowRes.score) {
+          matchedTrIndices.push(nextIdx);
+          rowCursor = nextIdx + 1;
+        }
+      }
+    }
+  }
+
+  if (matchedTrIndices.length === 0) {
+    return { matched: false, coverage: 0, rangeCount: 0 };
+  }
+
+  const highlightedCells = new Set<HTMLElement>();
+  // 若表头行紧邻首条命中行且在同一张 <table> 内匹配表头单元格，一并纳入高亮
+  const headerCompacts = target.tableHeaderCells.map(toNfkcCompact).filter(Boolean);
+  if (headerCompacts.length > 0 && matchedTrIndices[0] > 0) {
+    const candidateHdrIdx = matchedTrIndices[0] - 1;
+    if (trEntries[candidateHdrIdx].table === trEntries[matchedTrIndices[0]].table) {
+      if (scoreRowMatch(candidateHdrIdx, headerCompacts).matchedChars >= 4) {
+        for (const cell of trEntries[candidateHdrIdx].cells) {
+          highlightedCells.add(cell);
+        }
+      }
+    }
+  }
+
+  for (const rIdx of matchedTrIndices) {
+    const entry = trEntries[rIdx];
+    for (const cell of entry.cells) {
+      highlightedCells.add(cell);
+    }
+    for (const spanCell of entry.spanningCells) {
+      highlightedCells.add(spanCell);
+    }
+  }
+
+  const cellsArr = Array.from(highlightedCells);
+  if (cellsArr.length === 0) {
+    return { matched: false, coverage: 0, rangeCount: 0 };
+  }
+
+  highlightElementsInStage(stage, cellsArr, shouldScroll);
+  const coverage = Math.min(1, matchedTrIndices.length / Math.max(1, target.tableDataRows.length));
+  return { matched: true, coverage, rangeCount: cellsArr.length };
+}
 
 function restoreFallbackHighlight(): void {
   if (activeFallbackRestore) {
@@ -1026,6 +1436,7 @@ export function highlightRangesInShadowDom(
   if (connectedRanges.length === 0) return;
 
   ensureHighlightStyles(stage);
+  clearActiveAnchorElements();
   restoreFallbackHighlight();
 
   const runtime = getCssHighlightRuntime();
@@ -1036,12 +1447,11 @@ export function highlightRangesInShadowDom(
     const touchedBlocks = new Set<HTMLElement>();
     for (const r of connectedRanges) {
       const el =
-        r.startContainer instanceof Element
-          ? r.startContainer
-          : r.startContainer.parentElement;
+        r.startContainer instanceof Element ? r.startContainer : r.startContainer.parentElement;
       const block =
-        (el?.closest('p, tr, td, li, h1, h2, h3, h4, h5, h6, pre, blockquote') as HTMLElement | null) ??
-        (el as HTMLElement | null);
+        (el?.closest(
+          'p, tr, td, li, h1, h2, h3, h4, h5, h6, pre, blockquote',
+        ) as HTMLElement | null) ?? (el as HTMLElement | null);
       if (block) touchedBlocks.add(block);
     }
     const prevStyles = Array.from(touchedBlocks).map((el) => ({
@@ -1083,6 +1493,7 @@ export function highlightRangeInShadowDom(stage: HTMLElement, range: Range): voi
 export function clearChunkDomHighlight(): void {
   const runtime = getCssHighlightRuntime();
   runtime?.registry.delete(HIGHLIGHT_NAME);
+  clearActiveAnchorElements();
   restoreFallbackHighlight();
 }
 
@@ -1122,6 +1533,14 @@ export function anchorChunkInStage(
 ): ChunkAnchorResult {
   if (!target.fullBodyText && !target.headingLeaf) {
     return { matched: false, coverage: 0, rangeCount: 0 };
+  }
+
+  // 存量无 targets 表格优先走结构级 <table>/<tr> 匹配，兼容合并单元格与前向填充值
+  if (target.isTableChunk) {
+    const tblRes = anchorTableElementFallback(stage, target, shouldScroll);
+    if (tblRes.matched) {
+      return tblRes;
+    }
   }
 
   let bestRanges: Range[] = [];

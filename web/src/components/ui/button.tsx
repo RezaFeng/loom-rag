@@ -1,56 +1,77 @@
-import type { ButtonHTMLAttributes } from 'react';
+import { cva, type VariantProps } from 'class-variance-authority';
+import { LoaderCircle } from 'lucide-react';
+import * as React from 'react';
 import { cn } from '@/lib/utils';
 
-export type ButtonVariant = 'primary' | 'outline' | 'ghost' | 'danger' | 'danger-solid' | 'link';
-export type ButtonSize = 'sm' | 'md' | 'icon';
+const buttonVariants = cva(
+  "inline-flex shrink-0 cursor-pointer items-center justify-center gap-2 rounded-lg text-sm font-medium whitespace-nowrap transition-[color,background-color,border-color,transform] duration-100 outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 enabled:active:scale-[0.97] motion-reduce:enabled:active:scale-100 disabled:pointer-events-none disabled:opacity-50 aria-invalid:border-destructive aria-invalid:ring-destructive/20 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4",
+  {
+    variants: {
+      variant: {
+        default: 'bg-primary text-primary-foreground hover:bg-primary/90',
+        destructive:
+          'bg-destructive text-white hover:bg-destructive/90 focus-visible:ring-destructive/20',
+        outline:
+          'border border-[var(--nw-border-strong)] bg-card hover:bg-accent hover:text-accent-foreground',
+        secondary: 'bg-secondary text-secondary-foreground hover:bg-secondary/80',
+        ghost: 'hover:bg-accent hover:text-accent-foreground',
+        link: 'text-primary underline-offset-4 hover:underline',
+      },
+      size: {
+        default: 'h-9 px-4 py-2 has-[>svg]:px-3',
+        xs: "h-6 gap-1 rounded-md px-2 text-xs has-[>svg]:px-1.5 [&_svg:not([class*='size-'])]:size-3",
+        sm: 'h-8 gap-1.5 rounded-lg px-3 has-[>svg]:px-2.5',
+        lg: 'h-11 rounded-lg px-6 has-[>svg]:px-4',
+        icon: 'size-9 rounded-lg',
+        'icon-xs': "size-6 rounded-md [&_svg:not([class*='size-'])]:size-3",
+        'icon-sm': 'size-8 rounded-lg',
+        'icon-lg': 'size-10 rounded-lg',
+      },
+    },
+    defaultVariants: {
+      variant: 'default',
+      size: 'default',
+    },
+  },
+);
 
-export interface AppButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
-  variant?: ButtonVariant;
-  size?: ButtonSize;
-  asChild?: false;
-}
+type ButtonProps = React.ComponentProps<'button'> &
+  VariantProps<typeof buttonVariants> & {
+    loading?: boolean;
+  };
 
-const variantClasses: Record<ButtonVariant, string> = {
-  primary:
-    'bg-nw-accent text-white border border-nw-accent [@media(hover:hover)_and_(pointer:fine)]:hover:bg-nw-accent-hover [@media(hover:hover)_and_(pointer:fine)]:hover:border-nw-accent-hover active:bg-nw-accent-active disabled:bg-nw-accent-disabled disabled:border-nw-accent-disabled disabled:opacity-65 font-medium',
-  outline:
-    'bg-canvas text-nw-ink border border-border-control [@media(hover:hover)_and_(pointer:fine)]:hover:bg-surface-subtle [@media(hover:hover)_and_(pointer:fine)]:hover:border-border-control-hover active:bg-[#EEF2F7] disabled:bg-surface-readonly disabled:text-nw-placeholder disabled:border-nw-line font-medium',
-  ghost:
-    'bg-transparent text-nw-type-muted border border-transparent [@media(hover:hover)_and_(pointer:fine)]:hover:bg-surface-muted [@media(hover:hover)_and_(pointer:fine)]:hover:text-nw-ink active:bg-nav-active-bg active:text-nw-type-accent disabled:text-nw-placeholder disabled:opacity-50 font-medium',
-  danger:
-    'bg-transparent text-semantic-danger-ink border border-transparent [@media(hover:hover)_and_(pointer:fine)]:hover:bg-semantic-danger-bg active:bg-[#FECACA] disabled:opacity-50 font-medium',
-  'danger-solid':
-    'bg-semantic-danger-ink text-white border border-semantic-danger-ink [@media(hover:hover)_and_(pointer:fine)]:hover:bg-semantic-danger-hover disabled:opacity-50 font-medium',
-  link:
-    'bg-transparent text-nw-type-accent border border-transparent p-0 h-auto [@media(hover:hover)_and_(pointer:fine)]:hover:underline disabled:text-nw-placeholder font-medium',
-};
-
-const sizeClasses: Record<ButtonSize, string> = {
-  sm: 'h-8 px-3 text-[13px] rounded-[8px] gap-1.5',
-  md: 'h-9 px-3.5 text-[13px] rounded-[8px] gap-1.5',
-  icon: 'h-8 w-8 p-0 rounded-[8px] justify-center',
-};
-
-export function AppButton({
+/** 平台统一按钮原语：采用原生 button + Tailwind 轻量化按压缩放（0.97），避免百级按钮实例化 Motion 引擎。 */
+function Button({
   className,
-  variant = 'outline',
-  size = 'sm',
+  variant = 'default',
+  size = 'default',
   type = 'button',
-  asChild: _asChild,
+  loading = false,
+  disabled,
+  children,
   ...props
-}: AppButtonProps) {
-  void _asChild;
+}: ButtonProps) {
+  const isDisabled = Boolean(disabled || loading);
+
   return (
     <button
       type={type}
-      className={cn(
-        'inline-flex items-center justify-center whitespace-nowrap shrink-0 select-none transition-[color,background-color,border-color,transform] duration-100',
-        variant !== 'link' && 'active:scale-[0.98] disabled:active:scale-100',
-        variant === 'link' ? 'rounded-[4px] text-[13px]' : sizeClasses[size],
-        variantClasses[variant],
-        className,
-      )}
+      data-slot="button"
+      data-variant={variant}
+      data-size={size}
+      disabled={isDisabled}
+      className={cn(buttonVariants({ variant, size, className }))}
       {...props}
-    />
+    >
+      {loading && (
+        <LoaderCircle
+          className="size-4 animate-spin motion-reduce:animate-pulse"
+          aria-hidden="true"
+        />
+      )}
+      {children}
+    </button>
   );
 }
+
+export { Button, buttonVariants, type ButtonProps };

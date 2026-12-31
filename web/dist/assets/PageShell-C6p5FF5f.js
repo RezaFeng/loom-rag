@@ -1,0 +1,1 @@
+import{j as x}from"./vendor-react-BqQX-2Je.js";import{a as e}from"./index-5HADS7z4.js";function r({children:a,className:m,...o}){return x.jsx("div",{className:e("mx-auto flex w-full max-w-[1440px] flex-col gap-5 p-4 md:p-6",m),...o,children:a})}export{r as P};

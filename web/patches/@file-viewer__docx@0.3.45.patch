@@ -1,8 +1,342 @@
 diff --git a/dist/docx-preview.js b/dist/docx-preview.js
-index c90cbb7bedbd76f3e4767265c8c2052752f40047..029f81da514448cb1005ebeda839a7467aa10100 100644
+index c90cbb7..2850c1e 100644
 --- a/dist/docx-preview.js
 +++ b/dist/docx-preview.js
-@@ -11584,7 +11584,7 @@ section.${c}>footer { z-index: 1; }
+@@ -60,10 +60,14 @@
+     async function waitForRenderedResources(container, tasks = [], generation = getLayoutGeneration(container)) {
+         assertLayoutGeneration(container, generation);
+         const doc = container.ownerDocument;
+-        container.getBoundingClientRect?.();
++        const images = Array.from(container.querySelectorAll("img"));
++        if (!images.length && !tasks.length) {
++            await (doc.fonts?.ready ?? Promise.resolve());
++            assertLayoutGeneration(container, generation);
++            return;
++        }
+         const cleanup = [];
+         let observer;
+-        const images = Array.from(container.querySelectorAll("img"));
+         const roots = Array.from(container.querySelectorAll("[data-docx-layout-root]"));
+         const children = Array.from(container.childNodes ?? []);
+         const readScope = roots.length ? () => Array.from(container.querySelectorAll("[data-docx-layout-root]"))
+@@ -7921,12 +7925,22 @@
+             const scale = width > 0 ? pageRect.width / width : 0;
+             if (!Number.isFinite(scale) || scale <= 0)
+                 continue;
++            const anchorMeasurements = [];
+             for (const paragraph of Array.from(page.querySelectorAll('[data-docx-anchor-context="paragraph"]'))) {
+                 if (!ownsElement(paragraph))
+                     continue;
+                 const rect = paragraph.getBoundingClientRect();
+-                paragraph.style.setProperty('--docx-paragraph-page-offset-top', `${(rect.top - pageRect.top) / scale}px`);
+-                paragraph.style.setProperty('--docx-paragraph-page-offset-left', `${(rect.left - pageRect.left) / scale}px`);
++                anchorMeasurements.push({
++                    paragraph,
++                    top: `${(rect.top - pageRect.top) / scale}px`,
++                    left: `${(rect.left - pageRect.left) / scale}px`
++                });
++            }
++            for (const item of anchorMeasurements) {
++                if (item.paragraph.style.getPropertyValue('--docx-paragraph-page-offset-top') !== item.top)
++                    item.paragraph.style.setProperty('--docx-paragraph-page-offset-top', item.top);
++                if (item.paragraph.style.getPropertyValue('--docx-paragraph-page-offset-left') !== item.left)
++                    item.paragraph.style.setProperty('--docx-paragraph-page-offset-left', item.left);
+             }
+             layoutMixedDrawingAnchors(page, ownsElement);
+             layoutVmlDrawingAnchors(page, ownsElement);
+@@ -8970,6 +8984,8 @@
+             this.postRenderTasks = [];
+             this.compatibleTextBoxSpacing = false;
+             this.paragraphSpacingStates = new WeakMap();
++            this.numberingByKey = new Map();
++            this.parentFlowBounds = new WeakMap();
+             this.h = h;
+             this.darkModeVarNames = new Map();
+             this.darkModePrintReset = {};
+@@ -9016,14 +9032,22 @@
+             if (document.themePart) {
+                 result.push(...this.renderTheme(document.themePart));
+             }
++            const { activeStyles, activeNumberings } = this.collectActiveStylesAndNumberings(document);
+             if (document.stylesPart != null) {
+-                const styles = this.cloneRenderData(document.stylesPart.styles);
++                const styles = this.cloneRenderData(activeStyles);
+                 this.styleMap = this.processStyles(styles);
+                 result.push(...this.renderStyles(styles));
+             }
++            this.numberingByKey = new Map();
++            this.parentFlowBounds = new WeakMap();
+             if (document.numberingPart) {
+-                this.prodessNumberings(document.numberingPart.domNumberings);
+-                result.push(...await this.renderNumbering(document.numberingPart.domNumberings));
++                for (const num of document.numberingPart.domNumberings ?? []) {
++                    const key = `${num.id}:${num.level}`;
++                    if (!this.numberingByKey.has(key))
++                        this.numberingByKey.set(key, num);
++                }
++                this.prodessNumberings(activeNumberings);
++                result.push(...await this.renderNumbering(activeNumberings));
+             }
+             if (document.footnotesPart) {
+                 const notes = this.cloneRenderData(document.footnotesPart.notes);
+@@ -9191,6 +9215,116 @@
+         processStyleName(className) {
+             return className ? `${this.className}_${escapeClassName(className)}` : this.className;
+         }
++        collectActiveStylesAndNumberings(document) {
++            const allStyles = document.stylesPart?.styles ?? [];
++            const allNumberings = document.numberingPart?.domNumberings ?? [];
++            const usedStyleIds = new Set();
++            const maxLevelByNumId = new Map();
++            const markNum = (rawId, rawLevel) => {
++                if (rawId == null || rawId === "")
++                    return;
++                const id = String(rawId);
++                const level = Number(rawLevel ?? 0);
++                if (!Number.isFinite(level))
++                    return;
++                const prev = maxLevelByNumId.get(id);
++                if (prev === undefined || level > prev)
++                    maxLevelByNumId.set(id, level);
++            };
++            const stack = [];
++            if (document.documentPart?.body)
++                stack.push(document.documentPart.body);
++            for (const part of document.parts ?? []) {
++                if (part?.rootElement)
++                    stack.push(part.rootElement);
++            }
++            for (const note of document.footnotesPart?.notes ?? [])
++                stack.push(note);
++            for (const note of document.endnotesPart?.notes ?? [])
++                stack.push(note);
++            for (const comment of document.commentsPart?.comments ?? [])
++                stack.push(comment);
++            while (stack.length > 0) {
++                const node = stack.pop();
++                if (!node || typeof node !== "object")
++                    continue;
++                if (node.styleName)
++                    usedStyleIds.add(node.styleName);
++                if (node.numbering?.id != null)
++                    markNum(node.numbering.id, node.numbering.level);
++                if (Array.isArray(node.children)) {
++                    for (let i = node.children.length - 1; i >= 0; i--)
++                        stack.push(node.children[i]);
++                }
++            }
++            const styleById = new Map();
++            for (const style of allStyles) {
++                if (style?.id != null)
++                    styleById.set(style.id, style);
++                if (style?.isDefault && style.id != null)
++                    usedStyleIds.add(style.id);
++            }
++            const closeStyleGraph = () => {
++                const queue = Array.from(usedStyleIds);
++                while (queue.length > 0) {
++                    const style = styleById.get(queue.pop());
++                    if (!style)
++                        continue;
++                    if (style.basedOn && !usedStyleIds.has(style.basedOn)) {
++                        usedStyleIds.add(style.basedOn);
++                        queue.push(style.basedOn);
++                    }
++                    if (style.linked && !usedStyleIds.has(style.linked)) {
++                        usedStyleIds.add(style.linked);
++                        queue.push(style.linked);
++                    }
++                    if (style.paragraphProps?.numbering?.id != null)
++                        markNum(style.paragraphProps.numbering.id, style.paragraphProps.numbering.level);
++                }
++            };
++            let changed = true;
++            while (changed) {
++                changed = false;
++                const styleCountBefore = usedStyleIds.size;
++                closeStyleGraph();
++                if (usedStyleIds.size !== styleCountBefore)
++                    changed = true;
++                for (const num of allNumberings) {
++                    if (num.pStyleName && usedStyleIds.has(num.pStyleName)) {
++                        const id = String(num.id);
++                        const prev = maxLevelByNumId.get(id);
++                        const level = Number(num.level ?? 0);
++                        if (prev === undefined || level > prev) {
++                            maxLevelByNumId.set(id, level);
++                            changed = true;
++                        }
++                    }
++                    const maxL = maxLevelByNumId.get(String(num.id));
++                    if (maxL !== undefined && Number(num.level ?? 0) <= maxL) {
++                        if (num.pStyleName && !usedStyleIds.has(num.pStyleName)) {
++                            usedStyleIds.add(num.pStyleName);
++                            changed = true;
++                        }
++                        if (typeof num.levelText === "string" && num.levelText.includes("%")) {
++                            const matches = num.levelText.matchAll(/%(\d+)/g);
++                            for (const m of matches) {
++                                const refLevel = Number(m[1]) - 1;
++                                if (refLevel >= 0 && refLevel > (maxLevelByNumId.get(String(num.id)) ?? -1)) {
++                                    maxLevelByNumId.set(String(num.id), refLevel);
++                                    changed = true;
++                                }
++                            }
++                        }
++                    }
++                }
++            }
++            const activeStyles = allStyles.filter(s => s.id == null || s.isDefault || usedStyleIds.has(s.id));
++            const activeNumberings = allNumberings.filter(n => {
++                const maxL = maxLevelByNumId.get(String(n.id));
++                return maxL !== undefined && Number(n.level ?? 0) <= maxL;
++            });
++            return { activeStyles, activeNumberings };
++        }
+         processStyles(styles) {
+             const stylesMap = keyBy(styles.filter(x => x.id != null), x => x.id);
+             this.defaultParagraphStyle = styles.find(style => style.isDefault && style.target == "p");
+@@ -9595,12 +9729,32 @@
+                 if (newSection && props?.pageNumber?.start != null)
+                     pageElement.dataset.docxPageStart = `${props.pageNumber.start}`;
+                 this.options.renderHeaders && this.renderHeaderFooter(props.headerRefs, props, displayPageNumber, newSection, pageElement);
++                const nowFn = () => (typeof performance != "undefined" && typeof performance.now == "function" ? performance.now() : Date.now());
++                let sliceStartedAt = nowFn();
+                 for (const sect of pages[i]) {
+                     this.currentSectionProps = sect.sectProps;
+                     var contentElement = this.createSectionContent(sect.sectProps);
+                     if (sect.columnBreak)
+                         contentElement.style.breakBefore = "column";
+-                    this.renderElements(sect.elements, contentElement);
++                    const els = sect.elements ?? [];
++                    if (els.length > 32 && (this.options.renderYieldEveryMs ?? 0) > 0) {
++                        const batchNodes = [];
++                        for (let idx = 0; idx < els.length; idx += 24) {
++                            const batch = els.slice(idx, idx + 24);
++                            const rendered = this.renderElements(batch, contentElement);
++                            if (rendered?.length)
++                                batchNodes.push(...rendered);
++                            if (nowFn() - sliceStartedAt >= 12) {
++                                await this.yieldToBrowser();
++                                sliceStartedAt = nowFn();
++                            }
++                        }
++                        if (batchNodes.length)
++                            this.applyFlowParagraphSpacing(batchNodes);
++                    }
++                    else {
++                        this.renderElements(els, contentElement);
++                    }
+                     pageElement.appendChild(contentElement);
+                     props = sect.sectProps;
+                 }
+@@ -9897,12 +10051,12 @@
+                 result.push({ paragraph: currentParagraph, breakAfter: false });
+             }
+             const last = result[result.length - 1]?.paragraph;
+-            const siblings = paragraph.parent?.children?.filter(child => ![DomType.BookmarkStart, DomType.BookmarkEnd].includes(child.type));
++            const bounds = this.getFlowBounds(paragraph.parent);
+             for (const item of result) {
+                 item.paragraph.sectionProps = item.paragraph === last ? paragraph.sectionProps : null;
+                 item.paragraph.props = { ...item.paragraph.props,
+-                    spacingFirstInFlow: siblings?.[0] === paragraph && item === result[0],
+-                    spacingLastInFlow: siblings?.[siblings.length - 1] === paragraph && item.paragraph === last };
++                    spacingFirstInFlow: bounds.first === paragraph && item === result[0],
++                    spacingLastInFlow: bounds.last === paragraph && item.paragraph === last };
+             }
+             if (result.length > 1) {
+                 const owner = result.find(part => this.hasPageModelContent(part.paragraph)) ?? result[0];
+@@ -9942,18 +10096,54 @@
+             }
+             return numbering && !/^0+$/.test(String(numbering.id ?? "").trim()) ? numbering : null;
+         }
++        getFlowBounds(parent) {
++            if (!parent?.children?.length)
++                return { first: null, last: null };
++            let cached = this.parentFlowBounds.get(parent);
++            if (cached)
++                return cached;
++            const list = parent.children;
++            let first = null;
++            let last = null;
++            for (let i = 0; i < list.length; i++) {
++                const t = list[i]?.type;
++                if (t !== DomType.BookmarkStart && t !== DomType.BookmarkEnd) {
++                    first = list[i];
++                    break;
++                }
++            }
++            for (let i = list.length - 1; i >= 0; i--) {
++                const t = list[i]?.type;
++                if (t !== DomType.BookmarkStart && t !== DomType.BookmarkEnd) {
++                    last = list[i];
++                    break;
++                }
++            }
++            cached = { first, last };
++            this.parentFlowBounds.set(parent, cached);
++            return cached;
++        }
++        lookupNumbering(id, level) {
++            if (id == null)
++                return null;
++            const key = `${id}:${level}`;
++            const hit = this.numberingByKey.get(key);
++            if (hit !== undefined)
++                return hit;
++            return this.document?.numberingPart?.domNumberings?.find(num => num.id == id && num.level == level) ?? null;
++        }
+         applyParagraphAutoSpacing(elem, style, result) {
+             const paragraphStyle = elem.styleName ? style : this.defaultParagraphStyle;
+             const numbering = this.effectiveParagraphNumbering(elem, style);
+-            const numberingStyle = numbering && this.document?.numberingPart?.domNumberings
+-                ?.find(num => num.id == numbering.id && num.level == numbering.level)?.pStyle;
++            const numberingStyle = numbering && this.lookupNumbering(numbering.id, numbering.level)?.pStyle;
+             const levels = [elem.cssStyle, ...this.styleValueLevels(paragraphStyle, "p"), numberingStyle,
+                 this.styleValuesForTarget(this.defaultRunStyle, "p")];
+             const fixed = this.document?.settingsPart?.settings?.doNotUseHTMLParagraphAutoSpacing;
+             const state = effectiveParagraphSpacing(levels, fixed, elem.styleName ?? paragraphStyle?.id ?? "");
+-            const siblings = elem.parent?.children?.filter(child => ![DomType.BookmarkStart, DomType.BookmarkEnd].includes(child.type));
+-            const first = elem.props?.spacingFirstInFlow ?? siblings?.[0] === elem;
+-            const last = elem.props?.spacingLastInFlow ?? siblings?.[siblings.length - 1] === elem;
++            const bounds = (elem.props?.spacingFirstInFlow === undefined || elem.props?.spacingLastInFlow === undefined)
++                ? this.getFlowBounds(elem.parent) : null;
++            const first = elem.props?.spacingFirstInFlow ?? bounds?.first === elem;
++            const last = elem.props?.spacingLastInFlow ?? bounds?.last === elem;
+             if (state.beforeAuto && first && [DomType.Document, DomType.Cell].includes(elem.parent?.type))
+                 state.before = "0pt";
+             if (state.afterAuto && last && elem.parent?.type === DomType.Cell)
+@@ -10086,8 +10276,7 @@
+                     return value;
+                 current = this.findStyle(current.basedOn);
+             }
+-            const numberingStyle = numbering && this.document?.numberingPart?.domNumberings
+-                ?.find(num => num.id == numbering.id && num.level == numbering.level)?.pStyle;
++            const numberingStyle = numbering && this.lookupNumbering(numbering.id, numbering.level)?.pStyle;
+             return numberingStyle?.[key] ?? this.styleValue(this.defaultRunStyle, "p", key);
+         }
+         paragraphUsesDocumentGrid(elem, style) {
+@@ -10216,18 +10405,7 @@
+         async yieldToBrowser() {
+             if ((this.options.renderYieldEveryMs ?? 0) <= 0)
+                 return;
+-            await new Promise(resolve => {
+-                const g = globalThis;
+-                if (typeof g.requestIdleCallback == "function") {
+-                    g.requestIdleCallback(() => resolve(), { timeout: Math.max(1, this.options.renderYieldEveryMs ?? 16) });
+-                }
+-                else if (typeof g.requestAnimationFrame == "function") {
+-                    g.requestAnimationFrame(() => resolve());
+-                }
+-                else {
+-                    setTimeout(resolve, 0);
+-                }
+-            });
++            await new Promise(resolve => setTimeout(resolve, 0));
+         }
+         renderWrapper(children) {
+             const wrapper = this.h({ tagName: "div", className: this.className + "-wrapper", children });
+@@ -11584,7 +11762,7 @@ section.${c}>footer { z-index: 1; }
  .${c} li[data-docx-note-label]::marker { content: attr(data-docx-note-label) " "; }
  .${c} li[data-docx-note-custom="true"]::marker, .${c} li[data-docx-note-label=""]::marker,
  .${c} li[data-docx-note-fragment]:not([data-docx-note-fragment="0"])::marker { content: ""; }
@@ -11,7 +345,7 @@ index c90cbb7bedbd76f3e4767265c8c2052752f40047..029f81da514448cb1005ebeda839a746
  .${c} table td, .${c} table th { vertical-align: top; overflow-wrap: anywhere; }
  .${c} p { margin: 0pt; min-height: 1em; }
  .${c} .${c}-paragraph-frame > p { margin: 0; }
-@@ -11751,7 +11751,8 @@ section.${c}>footer { z-index: 1; }
+@@ -11751,7 +11929,8 @@ section.${c}>footer { z-index: 1; }
                      selector = this.scopeDocumentStyleSelector(selector);
                      if (defautStyles[style.target] == style)
                          selector = `.${this.className} ${style.target}, ` + selector;
@@ -21,7 +355,327 @@ index c90cbb7bedbd76f3e4767265c8c2052752f40047..029f81da514448cb1005ebeda839a746
                  }
              }
              return [
-@@ -14807,6 +14808,43 @@ section.${c}>footer { z-index: 1; }
+@@ -12289,6 +12468,63 @@ section.${c}>footer { z-index: 1; }
+             };
+             visit(root, new Map());
+         }
++        resolveFirstVisibleRunStyle(elem, paragraphStyle) {
++            const findRun = (node) => {
++                if (!node)
++                    return null;
++                const t = node.type;
++                if (t === DomType.BookmarkStart || t === DomType.BookmarkEnd || t === DomType.DeletedText)
++                    return null;
++                const st = node.cssStyle;
++                if (st && (st.display === "none" || st.visibility === "hidden"))
++                    return null;
++                if (t === DomType.Run && Array.isArray(node.children)) {
++                    for (const c of node.children) {
++                        if (c?.type === DomType.Text && typeof c.text === "string" && c.text.trim())
++                            return node;
++                        const nested = findRun(c);
++                        if (nested)
++                            return nested;
++                    }
++                    return null;
++                }
++                if (Array.isArray(node.children)) {
++                    for (const c of node.children) {
++                        const found = findRun(c);
++                        if (found)
++                            return found;
++                    }
++                }
++                return null;
++            };
++            const run = findRun(elem);
++            if (!run)
++                return null;
++            const runStyle = run.styleName ? this.findStyle(run.styleName) : null;
++            const pStyle = elem.styleName ? paragraphStyle : this.defaultParagraphStyle;
++            const sources = [
++                run.cssStyle,
++                ...this.styleValueLevels(runStyle, "span"),
++                ...this.styleValueLevels(pStyle, "span"),
++                elem.cssStyle,
++                ...this.styleValueLevels(pStyle, "p"),
++                this.styleValuesForTarget(this.defaultRunStyle, "span"),
++                this.styleValuesForTarget(this.defaultRunStyle, "p"),
++            ];
++            const pick = (prop) => {
++                for (const s of sources) {
++                    if (s && s[prop])
++                        return s[prop];
++                }
++                return "";
++            };
++            return {
++                fontFamily: pick("font-family"),
++                fontSize: pick("font-size"),
++                fontStyle: pick("font-style"),
++                fontWeight: pick("font-weight"),
++            };
++        }
+         renderParagraph(elem) {
+             const style = this.findStyle(elem.styleName);
+             elem.tabs = this.effectiveParagraphTabs(elem.tabs, style?.paragraphProps?.tabs);
+@@ -12338,6 +12574,18 @@ section.${c}>footer { z-index: 1; }
+                 this.setCssStyle(result, "--docx-numbering-marker-content", elem.props?.numberingMarkerContent ?? "initial");
+                 if (elem.props?.numberingMarkerCounters)
+                     this.setCssStyle(result, "counter-reset", elem.props.numberingMarkerCounters);
++                const markerFont = this.resolveFirstVisibleRunStyle(elem, style);
++                if (markerFont) {
++                    if (markerFont.fontFamily)
++                        this.setCssStyle(result, "--docx-marker-font-family", markerFont.fontFamily);
++                    if (markerFont.fontSize)
++                        this.setCssStyle(result, "--docx-marker-font-size", markerFont.fontSize);
++                    if (markerFont.fontStyle)
++                        this.setCssStyle(result, "--docx-marker-font-style", markerFont.fontStyle);
++                    if (markerFont.fontWeight)
++                        this.setCssStyle(result, "--docx-marker-font-weight", markerFont.fontWeight);
++                }
++                result.dataset.docxMarkerSynced = "true";
+             }
+             const paragraphProps = style?.paragraphProps;
+             if (elem.pageBreakBefore ?? paragraphProps?.pageBreakBefore) {
+@@ -12552,61 +12800,117 @@ section.${c}>footer { z-index: 1; }
+                 .filter(paragraph => this.ownsLayoutElement(paragraph));
+             if (!view || !paragraphs.length)
+                 return;
++            const fontDescs = new Map();
++            const uniquePitches = new Set();
++            const readFontKey = (style) => {
++                const font = { fontFamily: style.fontFamily, fontSize: style.fontSize, fontWeight: style.fontWeight,
++                    fontStyle: style.fontStyle, fontStretch: style.fontStretch, lineHeight: "normal", height: "auto" };
++                const key = JSON.stringify(font);
++                if (!fontDescs.has(key))
++                    fontDescs.set(key, font);
++                return key;
++            };
++            // Pass 1 (只读): 收集所有待更新段落与子行内元素样式，避免读写交替强制同步重排
++            const plans = [];
++            for (const paragraph of paragraphs) {
++                const pitchValue = paragraph.dataset.docxParagraphGridPitch;
++                if (!pitchValue)
++                    continue;
++                uniquePitches.add(pitchValue);
++                const style = view.getComputedStyle(paragraph);
++                const size = parseFloat(style.fontSize);
++                const fontKey = readFontKey(style);
++                const children = [];
++                const visit = (parent, script = false) => {
++                    for (const child of Array.from(parent.children)) {
++                        if (child.namespaceURI !== ns.html || !/^(span|a|sub|sup|b|i|u|s|strike|strong|em)$/.test(child.localName))
++                            continue;
++                        const own = child.dataset.docxGridOwnedHeight === "true";
++                        if ((!own && child.style.lineHeight && child.style.lineHeight !== "normal")
++                            || (child.style.display && child.style.display !== "inline" && !child.dataset.docxTextScale)
++                            || /^(absolute|fixed)$/.test(child.style.position) || (child.style.cssFloat && child.style.cssFloat !== "none"))
++                            continue;
++                        const childStyle = view.getComputedStyle(child);
++                        const raised = script || /^(super|sub)$/.test(childStyle.verticalAlign);
++                        const breakOnly = !child.textContent && !!child.querySelector("br") && !child.querySelector("img,svg,math");
++                        children.push({
++                            node: child,
++                            raised,
++                            breakOnly,
++                            fontSize: parseFloat(childStyle.fontSize),
++                            fontKey: readFontKey(childStyle)
++                        });
++                        visit(child, raised);
++                    }
++                };
++                visit(paragraph);
++                plans.push({
++                    paragraph,
++                    pitchValue,
++                    size,
++                    fontKey,
++                    multiplier: Number(paragraph.dataset.docxParagraphGridMultiple),
++                    atLeast: paragraph.dataset.docxParagraphGridAtLeast === "true",
++                    baseLineHeight: parseFloat(style.lineHeight) || 0,
++                    children
++                });
++            }
++            if (!plans.length)
++                return;
++            // Pass 2 (离线探测): 挂在 body 避免触发容器 MutationObserver，仅测量去重后的 pitch 与字体组合
+             const probe = root.ownerDocument.createElement("span");
+             Object.assign(probe.style, { position: "absolute", visibility: "hidden", pointerEvents: "none",
+-                display: "inline-block", whiteSpace: "pre", width: "max-content", margin: "0", padding: "0", border: "0" });
++                display: "inline-block", whiteSpace: "pre", width: "max-content", margin: "0", padding: "0", border: "0",
++                top: "-9999px", left: "-9999px" });
+             probe.setAttribute("aria-hidden", "true");
+             probe.textContent = "Mg";
+-            const scope = root.getRootNode();
+-            (scope.nodeType == 11 && "host" in scope ? scope : root.ownerDocument.body).appendChild(probe);
++            root.ownerDocument.body.appendChild(probe);
++            const pitchCache = new Map();
+             const cache = new Map();
+-            const natural = (style) => {
+-                const font = { fontFamily: style.fontFamily, fontSize: style.fontSize, fontWeight: style.fontWeight,
+-                    fontStyle: style.fontStyle, fontStretch: style.fontStretch, lineHeight: "normal", height: "auto" };
+-                const key = JSON.stringify(font);
+-                if (!cache.has(key)) {
++            try {
++                for (const pitchValue of uniquePitches) {
++                    probe.style.height = pitchValue;
++                    pitchCache.set(pitchValue, parseFloat(view.getComputedStyle(probe).height));
++                }
++                for (const [key, font] of fontDescs) {
+                     Object.assign(probe.style, font);
+                     cache.set(key, probe.getBoundingClientRect().height);
+                 }
+-                return cache.get(key);
+-            };
+-            try {
+-                for (const paragraph of paragraphs) {
+-                    const style = view.getComputedStyle(paragraph), size = parseFloat(style.fontSize);
+-                    probe.style.height = paragraph.dataset.docxParagraphGridPitch;
+-                    const pitch = parseFloat(view.getComputedStyle(probe).height);
+-                    const multiplier = Number(paragraph.dataset.docxParagraphGridMultiple);
+-                    let height = gridFontLineHeight(natural(style), pitch, multiplier);
+-                    if (height == null)
+-                        continue;
+-                    if (paragraph.dataset.docxParagraphGridAtLeast === "true")
+-                        height = Math.max(height, parseFloat(style.lineHeight) || 0);
+-                    paragraph.style.lineHeight = `${height}px`;
+-                    const visit = (parent, script = false) => {
+-                        for (const child of Array.from(parent.children)) {
+-                            if (child.namespaceURI !== ns.html || !/^(span|a|sub|sup|b|i|u|s|strike|strong|em)$/.test(child.localName))
+-                                continue;
+-                            const own = child.dataset.docxGridOwnedHeight === "true";
+-                            if ((!own && child.style.lineHeight && child.style.lineHeight !== "normal")
+-                                || (child.style.display && child.style.display !== "inline" && !child.dataset.docxTextScale)
+-                                || /^(absolute|fixed)$/.test(child.style.position) || (child.style.cssFloat && child.style.cssFloat !== "none"))
+-                                continue;
+-                            const childStyle = view.getComputedStyle(child);
+-                            const raised = script || /^(super|sub)$/.test(childStyle.verticalAlign);
+-                            const breakOnly = !child.textContent && !!child.querySelector("br") && !child.querySelector("img,svg,math");
+-                            const childHeight = breakOnly || (raised && parseFloat(childStyle.fontSize) <= size) ? 0
+-                                : Math.max(height, gridFontLineHeight(natural(childStyle), pitch) ?? height);
+-                            child.style.lineHeight = `${childHeight}px`;
+-                            child.dataset.docxGridOwnedHeight = "true";
+-                            visit(child, raised);
+-                        }
+-                    };
+-                    visit(paragraph);
+-                }
+             }
+             finally {
+                 probe.remove();
+             }
++            // Pass 3 (只写): 批量写入发生变化的行高样式
++            for (const plan of plans) {
++                const pitch = pitchCache.get(plan.pitchValue);
++                let height = gridFontLineHeight(cache.get(plan.fontKey), pitch, plan.multiplier);
++                if (height == null)
++                    continue;
++                if (plan.atLeast)
++                    height = Math.max(height, plan.baseLineHeight);
++                const pHeightCss = `${height}px`;
++                if (plan.paragraph.style.lineHeight !== pHeightCss)
++                    plan.paragraph.style.lineHeight = pHeightCss;
++                for (const childPlan of plan.children) {
++                    const childHeight = childPlan.breakOnly || (childPlan.raised && childPlan.fontSize <= plan.size) ? 0
++                        : Math.max(height, gridFontLineHeight(cache.get(childPlan.fontKey), pitch) ?? height);
++                    const cHeightCss = `${childHeight}px`;
++                    if (childPlan.node.style.lineHeight !== cHeightCss)
++                        childPlan.node.style.lineHeight = cHeightCss;
++                    if (childPlan.node.dataset.docxGridOwnedHeight !== "true")
++                        childPlan.node.dataset.docxGridOwnedHeight = "true";
++                }
++            }
++        }
++        layoutSingleSection(section) {
++            if (!section?.isConnected || section.dataset.docxSectionLayoutDone === "true")
++                return;
++            section.dataset.docxSectionLayoutDone = "true";
++            this.visibleSections?.add(section);
++            this.refreshParagraphLineGrid(section);
++            this.refreshTextBoxLineGrid(section);
++            this.refreshTabStops(section);
++            this.refreshAnchors(section);
+         }
+         async prepareLayout(root, generation = getLayoutGeneration(root)) {
+             if (!root.isConnected || !generation.isCurrent())
+@@ -12628,13 +12932,71 @@ section.${c}>footer { z-index: 1; }
+                     (owner ?? root).appendChild(this.commentLayer.root);
+                 }
+             }
+-            this.refreshParagraphLineGrid(root);
+-            this.refreshTextBoxLineGrid(root);
+-            this.refreshTabStops(root);
+-            this.refreshAnchors(root);
++            const view = root.ownerDocument?.defaultView;
++            const sections = Array.from(root.querySelectorAll(`section.${this.className}`))
++                .filter(section => this.ownsLayoutElement(section));
++            if (sections.length > 3 && typeof view?.IntersectionObserver === "function") {
++                if (!this.visibleSections)
++                    this.visibleSections = new Set();
++                if (this.sectionLayoutObserver) {
++                    for (const section of this.visibleSections) {
++                        if (section.isConnected)
++                            delete section.dataset.docxSectionLayoutDone;
++                    }
++                    for (const section of this.visibleSections) {
++                        if (!generation.isCurrent())
++                            return;
++                        this.layoutSingleSection(section);
++                    }
++                }
++                else {
++                    for (let idx = 0; idx < Math.min(2, sections.length); idx++) {
++                        if (!generation.isCurrent())
++                            return;
++                        this.layoutSingleSection(sections[idx]);
++                    }
++                    const scrollRoot = root.classList?.contains("docx-fit-viewer") ? root : root.closest?.(".docx-fit-viewer") ?? null;
++                    const obs = new view.IntersectionObserver((entries) => {
++                        if (!generation.isCurrent()) {
++                            obs.disconnect();
++                            return;
++                        }
++                        for (const entry of entries) {
++                            if (!entry.isIntersecting)
++                                continue;
++                            const target = entry.target;
++                            const section = target.matches?.(`section.${this.className}`) ? target : target.querySelector?.(`section.${this.className}`);
++                            if (section) {
++                                obs.unobserve(target);
++                                this.layoutSingleSection(section);
++                            }
++                        }
++                    }, { root: scrollRoot, rootMargin: "1200px 0px" });
++                    this.sectionLayoutObserver = obs;
++                    for (let idx = 2; idx < sections.length; idx++) {
++                        const sec = sections[idx];
++                        const target = sec.parentElement?.dataset?.docxResponsiveFrame === "true" ? sec.parentElement : sec;
++                        obs.observe(target);
++                    }
++                    generation.signal.addEventListener("abort", () => {
++                        obs.disconnect();
++                        if (this.sectionLayoutObserver === obs)
++                            this.sectionLayoutObserver = null;
++                    }, { once: true });
++                }
++            }
++            else {
++                this.refreshParagraphLineGrid(root);
++                this.refreshTextBoxLineGrid(root);
++                this.refreshTabStops(root);
++                this.refreshAnchors(root);
++            }
+             await this.commentLayer?.bind(root, generation);
+         }
+         disposeLayout() {
++            this.sectionLayoutObserver?.disconnect();
++            this.sectionLayoutObserver = null;
++            this.visibleSections?.clear();
+             for (const generation of Array.from(this.layoutGenerations.values()))
+                 generation.cancel();
+             this.layoutGenerations.clear();
+@@ -14807,6 +15169,43 @@ section.${c}>footer { z-index: 1; }
                  elem.cssStyle ?? (elem.cssStyle = {});
                  elem.cssStyle["table-layout"] = "fixed";
              }
@@ -65,7 +719,7 @@ index c90cbb7bedbd76f3e4767265c8c2052752f40047..029f81da514448cb1005ebeda839a746
              this.tableCellPositions.push(this.currentCellPosition);
              this.tableVerticalMerges.push(this.currentVerticalMerge);
              this.currentVerticalMerge = {};
-@@ -15818,21 +15856,127 @@ section.${c}>footer { z-index: 1; }
+@@ -15818,21 +16217,127 @@ section.${c}>footer { z-index: 1; }
              options.renderComments = state.enabled;
          return options;
      }
@@ -204,7 +858,7 @@ index c90cbb7bedbd76f3e4767265c8c2052752f40047..029f81da514448cb1005ebeda839a746
      }
      function parseAsyncMainThread(data, ops) {
          assertNonEmptyDocxInput(data);
-@@ -15852,6 +15996,13 @@ section.${c}>footer { z-index: 1; }
+@@ -15852,6 +16357,13 @@ section.${c}>footer { z-index: 1; }
          const generation = beginLayoutGeneration(bodyContainer);
          const doc = await parseAsync(data, ops);
          assertLayoutGeneration(bodyContainer, generation, false);
@@ -218,11 +872,468 @@ index c90cbb7bedbd76f3e4767265c8c2052752f40047..029f81da514448cb1005ebeda839a746
          resolveAutomaticReviewOptions(doc, ops, userOptions);
          const nodes = await renderDocument(doc, ops);
          assertLayoutGeneration(bodyContainer, generation, false);
+@@ -15894,7 +16406,8 @@ section.${c}>footer { z-index: 1; }
+         }
+         else {
+             const layout = captureLayoutGeneration(bodyContainer, generation);
+-            void waitForRenderedResources(bodyContainer, [], layout)
++            void yieldToBrowser()
++                .then(() => waitForRenderedResources(bodyContainer, [], layout))
+                 .then(() => layoutRenderedDocument(bodyContainer, layout)).catch(() => { });
+         }
+         installRenderedLayout(bodyContainer, ops, generation);
+@@ -16099,28 +16612,42 @@ section.${c}>footer { z-index: 1; }
+             if (!frame)
+                 frame = view.requestAnimationFrame(() => { void update(); });
+         };
+-        const resize = view.ResizeObserver ? new view.ResizeObserver(schedule) : null;
++        let debounceTimer = 0;
++        const scheduleDebounced = () => {
++            if (disposed || !generation.isCurrent())
++                return;
++            if (debounceTimer)
++                view.clearTimeout(debounceTimer);
++            debounceTimer = view.setTimeout(() => {
++                debounceTimer = 0;
++                schedule();
++            }, 120);
++        };
++        const resize = view.ResizeObserver ? new view.ResizeObserver(scheduleDebounced) : null;
++        const isFrameWrapperNode = (node) => !!(node?.nodeType === 1 && (node.dataset?.docxResponsiveFrame === "true" || node.classList?.contains(options.className)));
+         const scheduleMutations = (records) => {
+             const added = new Set(records.flatMap(record => Array.from(record.addedNodes)));
+             const removed = new Set(records.flatMap(record => Array.from(record.removedNodes)));
+-            const changed = [...added, ...removed].some(node => node.isConnected || !added.has(node) || !removed.has(node));
++            const changed = [...added, ...removed].some(node => !isFrameWrapperNode(node) && (node.isConnected || !added.has(node) || !removed.has(node)));
+             if (changed)
+-                schedule();
++                scheduleDebounced();
+         };
+         const mutation = typeof view.MutationObserver === "function" ? new view.MutationObserver(scheduleMutations) : null;
+         resize?.observe(container);
+         mutation?.observe(container, { childList: true, subtree: true });
+-        view.addEventListener("resize", schedule);
+-        container.ownerDocument.fonts?.addEventListener?.("loadingdone", schedule);
++        view.addEventListener("resize", scheduleDebounced);
++        container.ownerDocument.fonts?.addEventListener?.("loadingdone", scheduleDebounced);
+         const dispose = () => {
+             if (disposed)
+                 return;
+             disposed = true;
++            if (debounceTimer)
++                view.clearTimeout(debounceTimer);
+             view.cancelAnimationFrame(frame);
+             resize?.disconnect();
+             mutation?.disconnect();
+-            view.removeEventListener("resize", schedule);
+-            container.ownerDocument.fonts?.removeEventListener?.("loadingdone", schedule);
++            view.removeEventListener("resize", scheduleDebounced);
++            container.ownerDocument.fonts?.removeEventListener?.("loadingdone", scheduleDebounced);
+             generation.signal.removeEventListener("abort", dispose);
+         };
+         generation.signal.addEventListener("abort", dispose, { once: true });
+@@ -16163,8 +16690,11 @@ section.${c}>footer { z-index: 1; }
+     function syncNumberingMarkerStyles(container, className = "docx") {
+         if (!container || typeof getComputedStyle != "function")
+             return;
+-        const numberedParagraphs = Array.from(container.querySelectorAll("p"));
+         const numberingClassToken = `${className}-num-`;
++        const numberedParagraphs = Array.from(container.querySelectorAll(`p[class*="${numberingClassToken}"]:not([data-docx-marker-synced="true"])`));
++        if (!numberedParagraphs.length)
++            return;
++        const updates = [];
+         for (const paragraph of numberedParagraphs) {
+             if (!paragraph.className?.includes(numberingClassToken))
+                 continue;
+@@ -16175,10 +16705,19 @@ section.${c}>footer { z-index: 1; }
+             if (!source || source == paragraph)
+                 continue;
+             const sourceStyle = getComputedStyle(source);
+-            applyMarkerStyleVar(paragraph, "--docx-marker-font-family", sourceStyle.fontFamily);
+-            applyMarkerStyleVar(paragraph, "--docx-marker-font-size", sourceStyle.fontSize);
+-            applyMarkerStyleVar(paragraph, "--docx-marker-font-style", sourceStyle.fontStyle);
+-            applyMarkerStyleVar(paragraph, "--docx-marker-font-weight", sourceStyle.fontWeight);
++            updates.push({
++                paragraph,
++                fontFamily: sourceStyle.fontFamily,
++                fontSize: sourceStyle.fontSize,
++                fontStyle: sourceStyle.fontStyle,
++                fontWeight: sourceStyle.fontWeight
++            });
++        }
++        for (const item of updates) {
++            applyMarkerStyleVar(item.paragraph, "--docx-marker-font-family", item.fontFamily);
++            applyMarkerStyleVar(item.paragraph, "--docx-marker-font-size", item.fontSize);
++            applyMarkerStyleVar(item.paragraph, "--docx-marker-font-style", item.fontStyle);
++            applyMarkerStyleVar(item.paragraph, "--docx-marker-font-weight", item.fontWeight);
+         }
+     }
+     function firstVisibleTextRun(paragraph) {
+@@ -16198,23 +16737,12 @@ section.${c}>footer { z-index: 1; }
+         return null;
+     }
+     function applyMarkerStyleVar(paragraph, name, value) {
+-        if (!value)
++        if (!value || paragraph.style.getPropertyValue(name) === value)
+             return;
+         paragraph.style.setProperty(name, value);
+     }
+     function yieldToBrowser() {
+-        return new Promise(resolve => {
+-            const g = globalThis;
+-            if (typeof g.requestIdleCallback == "function") {
+-                g.requestIdleCallback(() => resolve(), { timeout: 32 });
+-            }
+-            else if (typeof g.requestAnimationFrame == "function") {
+-                g.requestAnimationFrame(() => resolve());
+-            }
+-            else {
+-                setTimeout(resolve, 0);
+-            }
+-        });
++        return new Promise(resolve => setTimeout(resolve, 0));
+     }
+ 
+     exports.awaitRenderedLayout = awaitRenderedLayout;
 diff --git a/dist/docx-preview.mjs b/dist/docx-preview.mjs
-index dda8c5fed79affed00b2db2f88668b9dad6356e6..291b557d57e407e71c5f15b4a2a8824600c5a4e7 100644
+index dda8c5f..3bf3abf 100644
 --- a/dist/docx-preview.mjs
 +++ b/dist/docx-preview.mjs
-@@ -11580,7 +11580,7 @@ section.${c}>footer { z-index: 1; }
+@@ -56,10 +56,14 @@ function captureLayoutGeneration(container, generation = getLayoutGeneration(con
+ async function waitForRenderedResources(container, tasks = [], generation = getLayoutGeneration(container)) {
+     assertLayoutGeneration(container, generation);
+     const doc = container.ownerDocument;
+-    container.getBoundingClientRect?.();
++    const images = Array.from(container.querySelectorAll("img"));
++    if (!images.length && !tasks.length) {
++        await (doc.fonts?.ready ?? Promise.resolve());
++        assertLayoutGeneration(container, generation);
++        return;
++    }
+     const cleanup = [];
+     let observer;
+-    const images = Array.from(container.querySelectorAll("img"));
+     const roots = Array.from(container.querySelectorAll("[data-docx-layout-root]"));
+     const children = Array.from(container.childNodes ?? []);
+     const readScope = roots.length ? () => Array.from(container.querySelectorAll("[data-docx-layout-root]"))
+@@ -7917,12 +7921,22 @@ function layoutDocumentCoordinates(container, className, ownsElement = () => tru
+         const scale = width > 0 ? pageRect.width / width : 0;
+         if (!Number.isFinite(scale) || scale <= 0)
+             continue;
++        const anchorMeasurements = [];
+         for (const paragraph of Array.from(page.querySelectorAll('[data-docx-anchor-context="paragraph"]'))) {
+             if (!ownsElement(paragraph))
+                 continue;
+             const rect = paragraph.getBoundingClientRect();
+-            paragraph.style.setProperty('--docx-paragraph-page-offset-top', `${(rect.top - pageRect.top) / scale}px`);
+-            paragraph.style.setProperty('--docx-paragraph-page-offset-left', `${(rect.left - pageRect.left) / scale}px`);
++            anchorMeasurements.push({
++                paragraph,
++                top: `${(rect.top - pageRect.top) / scale}px`,
++                left: `${(rect.left - pageRect.left) / scale}px`
++            });
++        }
++        for (const item of anchorMeasurements) {
++            if (item.paragraph.style.getPropertyValue('--docx-paragraph-page-offset-top') !== item.top)
++                item.paragraph.style.setProperty('--docx-paragraph-page-offset-top', item.top);
++            if (item.paragraph.style.getPropertyValue('--docx-paragraph-page-offset-left') !== item.left)
++                item.paragraph.style.setProperty('--docx-paragraph-page-offset-left', item.left);
+         }
+         layoutMixedDrawingAnchors(page, ownsElement);
+         layoutVmlDrawingAnchors(page, ownsElement);
+@@ -8966,6 +8980,8 @@ class HtmlRenderer {
+         this.postRenderTasks = [];
+         this.compatibleTextBoxSpacing = false;
+         this.paragraphSpacingStates = new WeakMap();
++        this.numberingByKey = new Map();
++        this.parentFlowBounds = new WeakMap();
+         this.h = h;
+         this.darkModeVarNames = new Map();
+         this.darkModePrintReset = {};
+@@ -9012,14 +9028,22 @@ class HtmlRenderer {
+         if (document.themePart) {
+             result.push(...this.renderTheme(document.themePart));
+         }
++        const { activeStyles, activeNumberings } = this.collectActiveStylesAndNumberings(document);
+         if (document.stylesPart != null) {
+-            const styles = this.cloneRenderData(document.stylesPart.styles);
++            const styles = this.cloneRenderData(activeStyles);
+             this.styleMap = this.processStyles(styles);
+             result.push(...this.renderStyles(styles));
+         }
++        this.numberingByKey = new Map();
++        this.parentFlowBounds = new WeakMap();
+         if (document.numberingPart) {
+-            this.prodessNumberings(document.numberingPart.domNumberings);
+-            result.push(...await this.renderNumbering(document.numberingPart.domNumberings));
++            for (const num of document.numberingPart.domNumberings ?? []) {
++                const key = `${num.id}:${num.level}`;
++                if (!this.numberingByKey.has(key))
++                    this.numberingByKey.set(key, num);
++            }
++            this.prodessNumberings(activeNumberings);
++            result.push(...await this.renderNumbering(activeNumberings));
+         }
+         if (document.footnotesPart) {
+             const notes = this.cloneRenderData(document.footnotesPart.notes);
+@@ -9187,6 +9211,116 @@ class HtmlRenderer {
+     processStyleName(className) {
+         return className ? `${this.className}_${escapeClassName(className)}` : this.className;
+     }
++    collectActiveStylesAndNumberings(document) {
++        const allStyles = document.stylesPart?.styles ?? [];
++        const allNumberings = document.numberingPart?.domNumberings ?? [];
++        const usedStyleIds = new Set();
++        const maxLevelByNumId = new Map();
++        const markNum = (rawId, rawLevel) => {
++            if (rawId == null || rawId === "")
++                return;
++            const id = String(rawId);
++            const level = Number(rawLevel ?? 0);
++            if (!Number.isFinite(level))
++                return;
++            const prev = maxLevelByNumId.get(id);
++            if (prev === undefined || level > prev)
++                maxLevelByNumId.set(id, level);
++        };
++        const stack = [];
++        if (document.documentPart?.body)
++            stack.push(document.documentPart.body);
++        for (const part of document.parts ?? []) {
++            if (part?.rootElement)
++                stack.push(part.rootElement);
++        }
++        for (const note of document.footnotesPart?.notes ?? [])
++            stack.push(note);
++        for (const note of document.endnotesPart?.notes ?? [])
++            stack.push(note);
++        for (const comment of document.commentsPart?.comments ?? [])
++            stack.push(comment);
++        while (stack.length > 0) {
++            const node = stack.pop();
++            if (!node || typeof node !== "object")
++                continue;
++            if (node.styleName)
++                usedStyleIds.add(node.styleName);
++            if (node.numbering?.id != null)
++                markNum(node.numbering.id, node.numbering.level);
++            if (Array.isArray(node.children)) {
++                for (let i = node.children.length - 1; i >= 0; i--)
++                    stack.push(node.children[i]);
++            }
++        }
++        const styleById = new Map();
++        for (const style of allStyles) {
++            if (style?.id != null)
++                styleById.set(style.id, style);
++            if (style?.isDefault && style.id != null)
++                usedStyleIds.add(style.id);
++        }
++        const closeStyleGraph = () => {
++            const queue = Array.from(usedStyleIds);
++            while (queue.length > 0) {
++                const style = styleById.get(queue.pop());
++                if (!style)
++                    continue;
++                if (style.basedOn && !usedStyleIds.has(style.basedOn)) {
++                    usedStyleIds.add(style.basedOn);
++                    queue.push(style.basedOn);
++                }
++                if (style.linked && !usedStyleIds.has(style.linked)) {
++                    usedStyleIds.add(style.linked);
++                    queue.push(style.linked);
++                }
++                if (style.paragraphProps?.numbering?.id != null)
++                    markNum(style.paragraphProps.numbering.id, style.paragraphProps.numbering.level);
++            }
++        };
++        let changed = true;
++        while (changed) {
++            changed = false;
++            const styleCountBefore = usedStyleIds.size;
++            closeStyleGraph();
++            if (usedStyleIds.size !== styleCountBefore)
++                changed = true;
++            for (const num of allNumberings) {
++                if (num.pStyleName && usedStyleIds.has(num.pStyleName)) {
++                    const id = String(num.id);
++                    const prev = maxLevelByNumId.get(id);
++                    const level = Number(num.level ?? 0);
++                    if (prev === undefined || level > prev) {
++                        maxLevelByNumId.set(id, level);
++                        changed = true;
++                    }
++                }
++                const maxL = maxLevelByNumId.get(String(num.id));
++                if (maxL !== undefined && Number(num.level ?? 0) <= maxL) {
++                    if (num.pStyleName && !usedStyleIds.has(num.pStyleName)) {
++                        usedStyleIds.add(num.pStyleName);
++                        changed = true;
++                    }
++                    if (typeof num.levelText === "string" && num.levelText.includes("%")) {
++                        const matches = num.levelText.matchAll(/%(\d+)/g);
++                        for (const m of matches) {
++                            const refLevel = Number(m[1]) - 1;
++                            if (refLevel >= 0 && refLevel > (maxLevelByNumId.get(String(num.id)) ?? -1)) {
++                                maxLevelByNumId.set(String(num.id), refLevel);
++                                changed = true;
++                            }
++                        }
++                    }
++                }
++            }
++        }
++        const activeStyles = allStyles.filter(s => s.id == null || s.isDefault || usedStyleIds.has(s.id));
++        const activeNumberings = allNumberings.filter(n => {
++            const maxL = maxLevelByNumId.get(String(n.id));
++            return maxL !== undefined && Number(n.level ?? 0) <= maxL;
++        });
++        return { activeStyles, activeNumberings };
++    }
+     processStyles(styles) {
+         const stylesMap = keyBy(styles.filter(x => x.id != null), x => x.id);
+         this.defaultParagraphStyle = styles.find(style => style.isDefault && style.target == "p");
+@@ -9591,12 +9725,32 @@ class HtmlRenderer {
+             if (newSection && props?.pageNumber?.start != null)
+                 pageElement.dataset.docxPageStart = `${props.pageNumber.start}`;
+             this.options.renderHeaders && this.renderHeaderFooter(props.headerRefs, props, displayPageNumber, newSection, pageElement);
++            const nowFn = () => (typeof performance != "undefined" && typeof performance.now == "function" ? performance.now() : Date.now());
++            let sliceStartedAt = nowFn();
+             for (const sect of pages[i]) {
+                 this.currentSectionProps = sect.sectProps;
+                 var contentElement = this.createSectionContent(sect.sectProps);
+                 if (sect.columnBreak)
+                     contentElement.style.breakBefore = "column";
+-                this.renderElements(sect.elements, contentElement);
++                const els = sect.elements ?? [];
++                if (els.length > 32 && (this.options.renderYieldEveryMs ?? 0) > 0) {
++                    const batchNodes = [];
++                    for (let idx = 0; idx < els.length; idx += 24) {
++                        const batch = els.slice(idx, idx + 24);
++                        const rendered = this.renderElements(batch, contentElement);
++                        if (rendered?.length)
++                            batchNodes.push(...rendered);
++                        if (nowFn() - sliceStartedAt >= 12) {
++                            await this.yieldToBrowser();
++                            sliceStartedAt = nowFn();
++                        }
++                    }
++                    if (batchNodes.length)
++                        this.applyFlowParagraphSpacing(batchNodes);
++                }
++                else {
++                    this.renderElements(els, contentElement);
++                }
+                 pageElement.appendChild(contentElement);
+                 props = sect.sectProps;
+             }
+@@ -9893,12 +10047,12 @@ class HtmlRenderer {
+             result.push({ paragraph: currentParagraph, breakAfter: false });
+         }
+         const last = result[result.length - 1]?.paragraph;
+-        const siblings = paragraph.parent?.children?.filter(child => ![DomType.BookmarkStart, DomType.BookmarkEnd].includes(child.type));
++        const bounds = this.getFlowBounds(paragraph.parent);
+         for (const item of result) {
+             item.paragraph.sectionProps = item.paragraph === last ? paragraph.sectionProps : null;
+             item.paragraph.props = { ...item.paragraph.props,
+-                spacingFirstInFlow: siblings?.[0] === paragraph && item === result[0],
+-                spacingLastInFlow: siblings?.[siblings.length - 1] === paragraph && item.paragraph === last };
++                spacingFirstInFlow: bounds.first === paragraph && item === result[0],
++                spacingLastInFlow: bounds.last === paragraph && item.paragraph === last };
+         }
+         if (result.length > 1) {
+             const owner = result.find(part => this.hasPageModelContent(part.paragraph)) ?? result[0];
+@@ -9938,18 +10092,54 @@ class HtmlRenderer {
+         }
+         return numbering && !/^0+$/.test(String(numbering.id ?? "").trim()) ? numbering : null;
+     }
++    getFlowBounds(parent) {
++        if (!parent?.children?.length)
++            return { first: null, last: null };
++        let cached = this.parentFlowBounds.get(parent);
++        if (cached)
++            return cached;
++        const list = parent.children;
++        let first = null;
++        let last = null;
++        for (let i = 0; i < list.length; i++) {
++            const t = list[i]?.type;
++            if (t !== DomType.BookmarkStart && t !== DomType.BookmarkEnd) {
++                first = list[i];
++                break;
++            }
++        }
++        for (let i = list.length - 1; i >= 0; i--) {
++            const t = list[i]?.type;
++            if (t !== DomType.BookmarkStart && t !== DomType.BookmarkEnd) {
++                last = list[i];
++                break;
++            }
++        }
++        cached = { first, last };
++        this.parentFlowBounds.set(parent, cached);
++        return cached;
++    }
++    lookupNumbering(id, level) {
++        if (id == null)
++            return null;
++        const key = `${id}:${level}`;
++        const hit = this.numberingByKey.get(key);
++        if (hit !== undefined)
++            return hit;
++        return this.document?.numberingPart?.domNumberings?.find(num => num.id == id && num.level == level) ?? null;
++    }
+     applyParagraphAutoSpacing(elem, style, result) {
+         const paragraphStyle = elem.styleName ? style : this.defaultParagraphStyle;
+         const numbering = this.effectiveParagraphNumbering(elem, style);
+-        const numberingStyle = numbering && this.document?.numberingPart?.domNumberings
+-            ?.find(num => num.id == numbering.id && num.level == numbering.level)?.pStyle;
++        const numberingStyle = numbering && this.lookupNumbering(numbering.id, numbering.level)?.pStyle;
+         const levels = [elem.cssStyle, ...this.styleValueLevels(paragraphStyle, "p"), numberingStyle,
+             this.styleValuesForTarget(this.defaultRunStyle, "p")];
+         const fixed = this.document?.settingsPart?.settings?.doNotUseHTMLParagraphAutoSpacing;
+         const state = effectiveParagraphSpacing(levels, fixed, elem.styleName ?? paragraphStyle?.id ?? "");
+-        const siblings = elem.parent?.children?.filter(child => ![DomType.BookmarkStart, DomType.BookmarkEnd].includes(child.type));
+-        const first = elem.props?.spacingFirstInFlow ?? siblings?.[0] === elem;
+-        const last = elem.props?.spacingLastInFlow ?? siblings?.[siblings.length - 1] === elem;
++        const bounds = (elem.props?.spacingFirstInFlow === undefined || elem.props?.spacingLastInFlow === undefined)
++            ? this.getFlowBounds(elem.parent) : null;
++        const first = elem.props?.spacingFirstInFlow ?? bounds?.first === elem;
++        const last = elem.props?.spacingLastInFlow ?? bounds?.last === elem;
+         if (state.beforeAuto && first && [DomType.Document, DomType.Cell].includes(elem.parent?.type))
+             state.before = "0pt";
+         if (state.afterAuto && last && elem.parent?.type === DomType.Cell)
+@@ -10082,8 +10272,7 @@ class HtmlRenderer {
+                 return value;
+             current = this.findStyle(current.basedOn);
+         }
+-        const numberingStyle = numbering && this.document?.numberingPart?.domNumberings
+-            ?.find(num => num.id == numbering.id && num.level == numbering.level)?.pStyle;
++        const numberingStyle = numbering && this.lookupNumbering(numbering.id, numbering.level)?.pStyle;
+         return numberingStyle?.[key] ?? this.styleValue(this.defaultRunStyle, "p", key);
+     }
+     paragraphUsesDocumentGrid(elem, style) {
+@@ -10212,18 +10401,7 @@ class HtmlRenderer {
+     async yieldToBrowser() {
+         if ((this.options.renderYieldEveryMs ?? 0) <= 0)
+             return;
+-        await new Promise(resolve => {
+-            const g = globalThis;
+-            if (typeof g.requestIdleCallback == "function") {
+-                g.requestIdleCallback(() => resolve(), { timeout: Math.max(1, this.options.renderYieldEveryMs ?? 16) });
+-            }
+-            else if (typeof g.requestAnimationFrame == "function") {
+-                g.requestAnimationFrame(() => resolve());
+-            }
+-            else {
+-                setTimeout(resolve, 0);
+-            }
+-        });
++        await new Promise(resolve => setTimeout(resolve, 0));
+     }
+     renderWrapper(children) {
+         const wrapper = this.h({ tagName: "div", className: this.className + "-wrapper", children });
+@@ -11580,7 +11758,7 @@ section.${c}>footer { z-index: 1; }
  .${c} li[data-docx-note-label]::marker { content: attr(data-docx-note-label) " "; }
  .${c} li[data-docx-note-custom="true"]::marker, .${c} li[data-docx-note-label=""]::marker,
  .${c} li[data-docx-note-fragment]:not([data-docx-note-fragment="0"])::marker { content: ""; }
@@ -231,7 +1342,7 @@ index dda8c5fed79affed00b2db2f88668b9dad6356e6..291b557d57e407e71c5f15b4a2a88246
  .${c} table td, .${c} table th { vertical-align: top; overflow-wrap: anywhere; }
  .${c} p { margin: 0pt; min-height: 1em; }
  .${c} .${c}-paragraph-frame > p { margin: 0; }
-@@ -11747,7 +11747,8 @@ section.${c}>footer { z-index: 1; }
+@@ -11747,7 +11925,8 @@ section.${c}>footer { z-index: 1; }
                  selector = this.scopeDocumentStyleSelector(selector);
                  if (defautStyles[style.target] == style)
                      selector = `.${this.className} ${style.target}, ` + selector;
@@ -241,7 +1352,327 @@ index dda8c5fed79affed00b2db2f88668b9dad6356e6..291b557d57e407e71c5f15b4a2a88246
              }
          }
          return [
-@@ -14803,6 +14804,43 @@ section.${c}>footer { z-index: 1; }
+@@ -12285,6 +12464,63 @@ section.${c}>footer { z-index: 1; }
+         };
+         visit(root, new Map());
+     }
++    resolveFirstVisibleRunStyle(elem, paragraphStyle) {
++        const findRun = (node) => {
++            if (!node)
++                return null;
++            const t = node.type;
++            if (t === DomType.BookmarkStart || t === DomType.BookmarkEnd || t === DomType.DeletedText)
++                return null;
++            const st = node.cssStyle;
++            if (st && (st.display === "none" || st.visibility === "hidden"))
++                return null;
++            if (t === DomType.Run && Array.isArray(node.children)) {
++                for (const c of node.children) {
++                    if (c?.type === DomType.Text && typeof c.text === "string" && c.text.trim())
++                        return node;
++                    const nested = findRun(c);
++                    if (nested)
++                        return nested;
++                }
++                return null;
++            }
++            if (Array.isArray(node.children)) {
++                for (const c of node.children) {
++                    const found = findRun(c);
++                    if (found)
++                        return found;
++                }
++            }
++            return null;
++        };
++        const run = findRun(elem);
++        if (!run)
++            return null;
++        const runStyle = run.styleName ? this.findStyle(run.styleName) : null;
++        const pStyle = elem.styleName ? paragraphStyle : this.defaultParagraphStyle;
++        const sources = [
++            run.cssStyle,
++            ...this.styleValueLevels(runStyle, "span"),
++            ...this.styleValueLevels(pStyle, "span"),
++            elem.cssStyle,
++            ...this.styleValueLevels(pStyle, "p"),
++            this.styleValuesForTarget(this.defaultRunStyle, "span"),
++            this.styleValuesForTarget(this.defaultRunStyle, "p"),
++        ];
++        const pick = (prop) => {
++            for (const s of sources) {
++                if (s && s[prop])
++                    return s[prop];
++            }
++            return "";
++        };
++        return {
++            fontFamily: pick("font-family"),
++            fontSize: pick("font-size"),
++            fontStyle: pick("font-style"),
++            fontWeight: pick("font-weight"),
++        };
++    }
+     renderParagraph(elem) {
+         const style = this.findStyle(elem.styleName);
+         elem.tabs = this.effectiveParagraphTabs(elem.tabs, style?.paragraphProps?.tabs);
+@@ -12334,6 +12570,18 @@ section.${c}>footer { z-index: 1; }
+             this.setCssStyle(result, "--docx-numbering-marker-content", elem.props?.numberingMarkerContent ?? "initial");
+             if (elem.props?.numberingMarkerCounters)
+                 this.setCssStyle(result, "counter-reset", elem.props.numberingMarkerCounters);
++            const markerFont = this.resolveFirstVisibleRunStyle(elem, style);
++            if (markerFont) {
++                if (markerFont.fontFamily)
++                    this.setCssStyle(result, "--docx-marker-font-family", markerFont.fontFamily);
++                if (markerFont.fontSize)
++                    this.setCssStyle(result, "--docx-marker-font-size", markerFont.fontSize);
++                if (markerFont.fontStyle)
++                    this.setCssStyle(result, "--docx-marker-font-style", markerFont.fontStyle);
++                if (markerFont.fontWeight)
++                    this.setCssStyle(result, "--docx-marker-font-weight", markerFont.fontWeight);
++            }
++            result.dataset.docxMarkerSynced = "true";
+         }
+         const paragraphProps = style?.paragraphProps;
+         if (elem.pageBreakBefore ?? paragraphProps?.pageBreakBefore) {
+@@ -12548,61 +12796,117 @@ section.${c}>footer { z-index: 1; }
+             .filter(paragraph => this.ownsLayoutElement(paragraph));
+         if (!view || !paragraphs.length)
+             return;
++        const fontDescs = new Map();
++        const uniquePitches = new Set();
++        const readFontKey = (style) => {
++            const font = { fontFamily: style.fontFamily, fontSize: style.fontSize, fontWeight: style.fontWeight,
++                fontStyle: style.fontStyle, fontStretch: style.fontStretch, lineHeight: "normal", height: "auto" };
++            const key = JSON.stringify(font);
++            if (!fontDescs.has(key))
++                fontDescs.set(key, font);
++            return key;
++        };
++        // Pass 1 (只读): 收集所有待更新段落与子行内元素样式，避免读写交替强制同步重排
++        const plans = [];
++        for (const paragraph of paragraphs) {
++            const pitchValue = paragraph.dataset.docxParagraphGridPitch;
++            if (!pitchValue)
++                continue;
++            uniquePitches.add(pitchValue);
++            const style = view.getComputedStyle(paragraph);
++            const size = parseFloat(style.fontSize);
++            const fontKey = readFontKey(style);
++            const children = [];
++            const visit = (parent, script = false) => {
++                for (const child of Array.from(parent.children)) {
++                    if (child.namespaceURI !== ns.html || !/^(span|a|sub|sup|b|i|u|s|strike|strong|em)$/.test(child.localName))
++                        continue;
++                    const own = child.dataset.docxGridOwnedHeight === "true";
++                    if ((!own && child.style.lineHeight && child.style.lineHeight !== "normal")
++                        || (child.style.display && child.style.display !== "inline" && !child.dataset.docxTextScale)
++                        || /^(absolute|fixed)$/.test(child.style.position) || (child.style.cssFloat && child.style.cssFloat !== "none"))
++                        continue;
++                    const childStyle = view.getComputedStyle(child);
++                    const raised = script || /^(super|sub)$/.test(childStyle.verticalAlign);
++                    const breakOnly = !child.textContent && !!child.querySelector("br") && !child.querySelector("img,svg,math");
++                    children.push({
++                        node: child,
++                        raised,
++                        breakOnly,
++                        fontSize: parseFloat(childStyle.fontSize),
++                        fontKey: readFontKey(childStyle)
++                    });
++                    visit(child, raised);
++                }
++            };
++            visit(paragraph);
++            plans.push({
++                paragraph,
++                pitchValue,
++                size,
++                fontKey,
++                multiplier: Number(paragraph.dataset.docxParagraphGridMultiple),
++                atLeast: paragraph.dataset.docxParagraphGridAtLeast === "true",
++                baseLineHeight: parseFloat(style.lineHeight) || 0,
++                children
++            });
++        }
++        if (!plans.length)
++            return;
++        // Pass 2 (离线探测): 挂在 body 避免触发容器 MutationObserver，仅测量去重后的 pitch 与字体组合
+         const probe = root.ownerDocument.createElement("span");
+         Object.assign(probe.style, { position: "absolute", visibility: "hidden", pointerEvents: "none",
+-            display: "inline-block", whiteSpace: "pre", width: "max-content", margin: "0", padding: "0", border: "0" });
++            display: "inline-block", whiteSpace: "pre", width: "max-content", margin: "0", padding: "0", border: "0",
++            top: "-9999px", left: "-9999px" });
+         probe.setAttribute("aria-hidden", "true");
+         probe.textContent = "Mg";
+-        const scope = root.getRootNode();
+-        (scope.nodeType == 11 && "host" in scope ? scope : root.ownerDocument.body).appendChild(probe);
++        root.ownerDocument.body.appendChild(probe);
++        const pitchCache = new Map();
+         const cache = new Map();
+-        const natural = (style) => {
+-            const font = { fontFamily: style.fontFamily, fontSize: style.fontSize, fontWeight: style.fontWeight,
+-                fontStyle: style.fontStyle, fontStretch: style.fontStretch, lineHeight: "normal", height: "auto" };
+-            const key = JSON.stringify(font);
+-            if (!cache.has(key)) {
++        try {
++            for (const pitchValue of uniquePitches) {
++                probe.style.height = pitchValue;
++                pitchCache.set(pitchValue, parseFloat(view.getComputedStyle(probe).height));
++            }
++            for (const [key, font] of fontDescs) {
+                 Object.assign(probe.style, font);
+                 cache.set(key, probe.getBoundingClientRect().height);
+             }
+-            return cache.get(key);
+-        };
+-        try {
+-            for (const paragraph of paragraphs) {
+-                const style = view.getComputedStyle(paragraph), size = parseFloat(style.fontSize);
+-                probe.style.height = paragraph.dataset.docxParagraphGridPitch;
+-                const pitch = parseFloat(view.getComputedStyle(probe).height);
+-                const multiplier = Number(paragraph.dataset.docxParagraphGridMultiple);
+-                let height = gridFontLineHeight(natural(style), pitch, multiplier);
+-                if (height == null)
+-                    continue;
+-                if (paragraph.dataset.docxParagraphGridAtLeast === "true")
+-                    height = Math.max(height, parseFloat(style.lineHeight) || 0);
+-                paragraph.style.lineHeight = `${height}px`;
+-                const visit = (parent, script = false) => {
+-                    for (const child of Array.from(parent.children)) {
+-                        if (child.namespaceURI !== ns.html || !/^(span|a|sub|sup|b|i|u|s|strike|strong|em)$/.test(child.localName))
+-                            continue;
+-                        const own = child.dataset.docxGridOwnedHeight === "true";
+-                        if ((!own && child.style.lineHeight && child.style.lineHeight !== "normal")
+-                            || (child.style.display && child.style.display !== "inline" && !child.dataset.docxTextScale)
+-                            || /^(absolute|fixed)$/.test(child.style.position) || (child.style.cssFloat && child.style.cssFloat !== "none"))
+-                            continue;
+-                        const childStyle = view.getComputedStyle(child);
+-                        const raised = script || /^(super|sub)$/.test(childStyle.verticalAlign);
+-                        const breakOnly = !child.textContent && !!child.querySelector("br") && !child.querySelector("img,svg,math");
+-                        const childHeight = breakOnly || (raised && parseFloat(childStyle.fontSize) <= size) ? 0
+-                            : Math.max(height, gridFontLineHeight(natural(childStyle), pitch) ?? height);
+-                        child.style.lineHeight = `${childHeight}px`;
+-                        child.dataset.docxGridOwnedHeight = "true";
+-                        visit(child, raised);
+-                    }
+-                };
+-                visit(paragraph);
+-            }
+         }
+         finally {
+             probe.remove();
+         }
++        // Pass 3 (只写): 批量写入发生变化的行高样式
++        for (const plan of plans) {
++            const pitch = pitchCache.get(plan.pitchValue);
++            let height = gridFontLineHeight(cache.get(plan.fontKey), pitch, plan.multiplier);
++            if (height == null)
++                continue;
++            if (plan.atLeast)
++                height = Math.max(height, plan.baseLineHeight);
++            const pHeightCss = `${height}px`;
++            if (plan.paragraph.style.lineHeight !== pHeightCss)
++                plan.paragraph.style.lineHeight = pHeightCss;
++            for (const childPlan of plan.children) {
++                const childHeight = childPlan.breakOnly || (childPlan.raised && childPlan.fontSize <= plan.size) ? 0
++                    : Math.max(height, gridFontLineHeight(cache.get(childPlan.fontKey), pitch) ?? height);
++                const cHeightCss = `${childHeight}px`;
++                if (childPlan.node.style.lineHeight !== cHeightCss)
++                    childPlan.node.style.lineHeight = cHeightCss;
++                if (childPlan.node.dataset.docxGridOwnedHeight !== "true")
++                    childPlan.node.dataset.docxGridOwnedHeight = "true";
++            }
++        }
++    }
++    layoutSingleSection(section) {
++        if (!section?.isConnected || section.dataset.docxSectionLayoutDone === "true")
++            return;
++        section.dataset.docxSectionLayoutDone = "true";
++        this.visibleSections?.add(section);
++        this.refreshParagraphLineGrid(section);
++        this.refreshTextBoxLineGrid(section);
++        this.refreshTabStops(section);
++        this.refreshAnchors(section);
+     }
+     async prepareLayout(root, generation = getLayoutGeneration(root)) {
+         if (!root.isConnected || !generation.isCurrent())
+@@ -12624,13 +12928,71 @@ section.${c}>footer { z-index: 1; }
+                 (owner ?? root).appendChild(this.commentLayer.root);
+             }
+         }
+-        this.refreshParagraphLineGrid(root);
+-        this.refreshTextBoxLineGrid(root);
+-        this.refreshTabStops(root);
+-        this.refreshAnchors(root);
++        const view = root.ownerDocument?.defaultView;
++        const sections = Array.from(root.querySelectorAll(`section.${this.className}`))
++            .filter(section => this.ownsLayoutElement(section));
++        if (sections.length > 3 && typeof view?.IntersectionObserver === "function") {
++            if (!this.visibleSections)
++                this.visibleSections = new Set();
++            if (this.sectionLayoutObserver) {
++                for (const section of this.visibleSections) {
++                    if (section.isConnected)
++                        delete section.dataset.docxSectionLayoutDone;
++                }
++                for (const section of this.visibleSections) {
++                    if (!generation.isCurrent())
++                        return;
++                    this.layoutSingleSection(section);
++                }
++            }
++            else {
++                for (let idx = 0; idx < Math.min(2, sections.length); idx++) {
++                    if (!generation.isCurrent())
++                        return;
++                    this.layoutSingleSection(sections[idx]);
++                }
++                const scrollRoot = root.classList?.contains("docx-fit-viewer") ? root : root.closest?.(".docx-fit-viewer") ?? null;
++                const obs = new view.IntersectionObserver((entries) => {
++                    if (!generation.isCurrent()) {
++                        obs.disconnect();
++                        return;
++                    }
++                    for (const entry of entries) {
++                        if (!entry.isIntersecting)
++                            continue;
++                        const target = entry.target;
++                        const section = target.matches?.(`section.${this.className}`) ? target : target.querySelector?.(`section.${this.className}`);
++                        if (section) {
++                            obs.unobserve(target);
++                            this.layoutSingleSection(section);
++                        }
++                    }
++                }, { root: scrollRoot, rootMargin: "1200px 0px" });
++                this.sectionLayoutObserver = obs;
++                for (let idx = 2; idx < sections.length; idx++) {
++                    const sec = sections[idx];
++                    const target = sec.parentElement?.dataset?.docxResponsiveFrame === "true" ? sec.parentElement : sec;
++                    obs.observe(target);
++                }
++                generation.signal.addEventListener("abort", () => {
++                    obs.disconnect();
++                    if (this.sectionLayoutObserver === obs)
++                        this.sectionLayoutObserver = null;
++                }, { once: true });
++            }
++        }
++        else {
++            this.refreshParagraphLineGrid(root);
++            this.refreshTextBoxLineGrid(root);
++            this.refreshTabStops(root);
++            this.refreshAnchors(root);
++        }
+         await this.commentLayer?.bind(root, generation);
+     }
+     disposeLayout() {
++        this.sectionLayoutObserver?.disconnect();
++        this.sectionLayoutObserver = null;
++        this.visibleSections?.clear();
+         for (const generation of Array.from(this.layoutGenerations.values()))
+             generation.cancel();
+         this.layoutGenerations.clear();
+@@ -14803,6 +15165,43 @@ section.${c}>footer { z-index: 1; }
              elem.cssStyle ?? (elem.cssStyle = {});
              elem.cssStyle["table-layout"] = "fixed";
          }
@@ -285,7 +1716,7 @@ index dda8c5fed79affed00b2db2f88668b9dad6356e6..291b557d57e407e71c5f15b4a2a88246
          this.tableCellPositions.push(this.currentCellPosition);
          this.tableVerticalMerges.push(this.currentVerticalMerge);
          this.currentVerticalMerge = {};
-@@ -15814,21 +15852,127 @@ function resolveAutomaticReviewOptions(document, options, userOptions) {
+@@ -15814,21 +16213,127 @@ function resolveAutomaticReviewOptions(document, options, userOptions) {
          options.renderComments = state.enabled;
      return options;
  }
@@ -424,7 +1855,7 @@ index dda8c5fed79affed00b2db2f88668b9dad6356e6..291b557d57e407e71c5f15b4a2a88246
  }
  function parseAsyncMainThread(data, ops) {
      assertNonEmptyDocxInput(data);
-@@ -15848,6 +15992,13 @@ async function renderAsync(data, bodyContainer, styleContainer, userOptions) {
+@@ -15848,6 +16353,13 @@ async function renderAsync(data, bodyContainer, styleContainer, userOptions) {
      const generation = beginLayoutGeneration(bodyContainer);
      const doc = await parseAsync(data, ops);
      assertLayoutGeneration(bodyContainer, generation, false);
@@ -438,3 +1869,126 @@ index dda8c5fed79affed00b2db2f88668b9dad6356e6..291b557d57e407e71c5f15b4a2a88246
      resolveAutomaticReviewOptions(doc, ops, userOptions);
      const nodes = await renderDocument(doc, ops);
      assertLayoutGeneration(bodyContainer, generation, false);
+@@ -15890,7 +16402,8 @@ async function renderAsync(data, bodyContainer, styleContainer, userOptions) {
+     }
+     else {
+         const layout = captureLayoutGeneration(bodyContainer, generation);
+-        void waitForRenderedResources(bodyContainer, [], layout)
++        void yieldToBrowser()
++            .then(() => waitForRenderedResources(bodyContainer, [], layout))
+             .then(() => layoutRenderedDocument(bodyContainer, layout)).catch(() => { });
+     }
+     installRenderedLayout(bodyContainer, ops, generation);
+@@ -16095,28 +16608,42 @@ function installRenderedLayout(container, options, generation) {
+         if (!frame)
+             frame = view.requestAnimationFrame(() => { void update(); });
+     };
+-    const resize = view.ResizeObserver ? new view.ResizeObserver(schedule) : null;
++    let debounceTimer = 0;
++    const scheduleDebounced = () => {
++        if (disposed || !generation.isCurrent())
++            return;
++        if (debounceTimer)
++            view.clearTimeout(debounceTimer);
++        debounceTimer = view.setTimeout(() => {
++            debounceTimer = 0;
++            schedule();
++        }, 120);
++    };
++    const resize = view.ResizeObserver ? new view.ResizeObserver(scheduleDebounced) : null;
++    const isFrameWrapperNode = (node) => !!(node?.nodeType === 1 && (node.dataset?.docxResponsiveFrame === "true" || node.classList?.contains(options.className)));
+     const scheduleMutations = (records) => {
+         const added = new Set(records.flatMap(record => Array.from(record.addedNodes)));
+         const removed = new Set(records.flatMap(record => Array.from(record.removedNodes)));
+-        const changed = [...added, ...removed].some(node => node.isConnected || !added.has(node) || !removed.has(node));
++        const changed = [...added, ...removed].some(node => !isFrameWrapperNode(node) && (node.isConnected || !added.has(node) || !removed.has(node)));
+         if (changed)
+-            schedule();
++            scheduleDebounced();
+     };
+     const mutation = typeof view.MutationObserver === "function" ? new view.MutationObserver(scheduleMutations) : null;
+     resize?.observe(container);
+     mutation?.observe(container, { childList: true, subtree: true });
+-    view.addEventListener("resize", schedule);
+-    container.ownerDocument.fonts?.addEventListener?.("loadingdone", schedule);
++    view.addEventListener("resize", scheduleDebounced);
++    container.ownerDocument.fonts?.addEventListener?.("loadingdone", scheduleDebounced);
+     const dispose = () => {
+         if (disposed)
+             return;
+         disposed = true;
++        if (debounceTimer)
++            view.clearTimeout(debounceTimer);
+         view.cancelAnimationFrame(frame);
+         resize?.disconnect();
+         mutation?.disconnect();
+-        view.removeEventListener("resize", schedule);
+-        container.ownerDocument.fonts?.removeEventListener?.("loadingdone", schedule);
++        view.removeEventListener("resize", scheduleDebounced);
++        container.ownerDocument.fonts?.removeEventListener?.("loadingdone", scheduleDebounced);
+         generation.signal.removeEventListener("abort", dispose);
+     };
+     generation.signal.addEventListener("abort", dispose, { once: true });
+@@ -16159,8 +16686,11 @@ function collectLayoutSnapshot(container, userOptions) {
+ function syncNumberingMarkerStyles(container, className = "docx") {
+     if (!container || typeof getComputedStyle != "function")
+         return;
+-    const numberedParagraphs = Array.from(container.querySelectorAll("p"));
+     const numberingClassToken = `${className}-num-`;
++    const numberedParagraphs = Array.from(container.querySelectorAll(`p[class*="${numberingClassToken}"]:not([data-docx-marker-synced="true"])`));
++    if (!numberedParagraphs.length)
++        return;
++    const updates = [];
+     for (const paragraph of numberedParagraphs) {
+         if (!paragraph.className?.includes(numberingClassToken))
+             continue;
+@@ -16171,10 +16701,19 @@ function syncNumberingMarkerStyles(container, className = "docx") {
+         if (!source || source == paragraph)
+             continue;
+         const sourceStyle = getComputedStyle(source);
+-        applyMarkerStyleVar(paragraph, "--docx-marker-font-family", sourceStyle.fontFamily);
+-        applyMarkerStyleVar(paragraph, "--docx-marker-font-size", sourceStyle.fontSize);
+-        applyMarkerStyleVar(paragraph, "--docx-marker-font-style", sourceStyle.fontStyle);
+-        applyMarkerStyleVar(paragraph, "--docx-marker-font-weight", sourceStyle.fontWeight);
++        updates.push({
++            paragraph,
++            fontFamily: sourceStyle.fontFamily,
++            fontSize: sourceStyle.fontSize,
++            fontStyle: sourceStyle.fontStyle,
++            fontWeight: sourceStyle.fontWeight
++        });
++    }
++    for (const item of updates) {
++        applyMarkerStyleVar(item.paragraph, "--docx-marker-font-family", item.fontFamily);
++        applyMarkerStyleVar(item.paragraph, "--docx-marker-font-size", item.fontSize);
++        applyMarkerStyleVar(item.paragraph, "--docx-marker-font-style", item.fontStyle);
++        applyMarkerStyleVar(item.paragraph, "--docx-marker-font-weight", item.fontWeight);
+     }
+ }
+ function firstVisibleTextRun(paragraph) {
+@@ -16194,23 +16733,12 @@ function firstVisibleTextRun(paragraph) {
+     return null;
+ }
+ function applyMarkerStyleVar(paragraph, name, value) {
+-    if (!value)
++    if (!value || paragraph.style.getPropertyValue(name) === value)
+         return;
+     paragraph.style.setProperty(name, value);
+ }
+ function yieldToBrowser() {
+-    return new Promise(resolve => {
+-        const g = globalThis;
+-        if (typeof g.requestIdleCallback == "function") {
+-            g.requestIdleCallback(() => resolve(), { timeout: 32 });
+-        }
+-        else if (typeof g.requestAnimationFrame == "function") {
+-            g.requestAnimationFrame(() => resolve());
+-        }
+-        else {
+-            setTimeout(resolve, 0);
+-        }
+-    });
++    return new Promise(resolve => setTimeout(resolve, 0));
+ }
+ 
+ var docx = /*#__PURE__*/Object.freeze({

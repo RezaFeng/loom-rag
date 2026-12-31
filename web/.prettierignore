@@ -1,0 +1,7 @@
+dist
+node_modules
+coverage
+.vite
+public/file-viewer
+public/office-fonts
+pnpm-lock.yaml

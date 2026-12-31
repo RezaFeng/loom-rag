@@ -1,9 +1,9 @@
-import { defineConfig } from 'vitest/config';
-import type { Plugin } from 'vite';
-import react from '@vitejs/plugin-react';
-import tailwindcss from '@tailwindcss/vite';
 import fs from 'node:fs';
 import path from 'node:path';
+import tailwindcss from '@tailwindcss/vite';
+import react from '@vitejs/plugin-react';
+import type { Plugin } from 'vite';
+import { defineConfig } from 'vitest/config';
 
 function resolveTransitiveRenderer(presetPkg: string, rendererDir: string): string | null {
   try {
@@ -53,7 +53,9 @@ const transitiveRendererAliases = [
 ]
   .map(([pkg, preset, dir]) => {
     const resolved = resolveTransitiveRenderer(preset, dir);
-    return resolved ? { find: new RegExp(`^${pkg.replace('/', '\\/')}$`), replacement: resolved } : null;
+    return resolved
+      ? { find: new RegExp(`^${pkg.replace('/', '\\/')}$`), replacement: resolved }
+      : null;
   })
   .filter((entry): entry is { find: RegExp; replacement: string } => entry !== null);
 
@@ -97,7 +99,11 @@ export default defineConfig({
     rollupOptions: {
       output: {
         manualChunks(id) {
-          if (id.includes('node_modules/react/') || id.includes('node_modules/react-dom/') || id.includes('node_modules/scheduler/')) {
+          if (
+            id.includes('node_modules/react/') ||
+            id.includes('node_modules/react-dom/') ||
+            id.includes('node_modules/scheduler/')
+          ) {
             return 'vendor-react';
           }
           if (id.includes('node_modules/@base-ui/') || id.includes('node_modules/@floating-ui/')) {
