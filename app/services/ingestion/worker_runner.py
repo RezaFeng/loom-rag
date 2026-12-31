@@ -80,12 +80,6 @@ from app.services.publication.transitions import (
     publish_verified_build,
     verify_build_index,
 )
-from app.services.runtime_clients import (
-    WorkerClientPool,
-    close_worker_client_pool,
-    get_worker_client_pool,
-    reset_worker_client_pool_after_fork,
-)
 from app.services.vocabulary import load_effective_taxonomy_pool
 from app.services.vocabulary.concepts import link_chunks_to_ontology
 from app.services.vocabulary.tags import upsert_canonical_tags
@@ -832,6 +826,7 @@ async def run_ingest_worker_job(
     min_table_rows: int = DEFAULT_MIN_STRUCTURED_TABLE_ROWS,
     expected_doc_version: int | None = None,
     expected_generation: int | None = None,
+    expected_dispatch_token: str | None = None,
     stage_only: bool = False,
     keep_checkpoints: bool = False,
     is_cancelled_callback: Callable[[], Awaitable[bool] | bool] | None = None,
@@ -855,6 +850,7 @@ async def run_ingest_worker_job(
             expected_doc_uid=doc_uid,
             expected_doc_version=expected_doc_version,
             expected_generation=expected_generation,
+            expected_dispatch_token=expected_dispatch_token,
             lease_ttl_seconds=lease_ttl_seconds,
             actor=resolved_worker_id,
             clock=clock,
@@ -1814,17 +1810,13 @@ __all__ = [
     "PermanentIngestError",
     "PostPublishLexiconHook",
     "TransientIngestError",
-    "WorkerClientPool",
     "WorkerExceptionRoute",
     "WorkerFencedError",
     "build_isolated_checkpoint_key",
     "classify_worker_exception",
-    "close_worker_client_pool",
     "extract_checkpoint_tagging_metrics",
-    "get_worker_client_pool",
     "merge_checkpoint_vision_metrics",
     "record_unhandled_worker_crash",
-    "reset_worker_client_pool_after_fork",
     "resolve_llm_tagging_model_name",
     "run_ingest_worker_job",
 ]

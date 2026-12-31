@@ -89,6 +89,28 @@ class _FakeRedis:
         self._evict_expired()
         return 1 if self._store.pop(key, None) is not None else 0
 
+    async def eval(self, script: str, numkeys: int, *args: Any) -> int:
+        self._evict_expired()
+        assert numkeys == 1
+        key = str(args[0])
+        if "DEL" in script:
+            expected = str(args[1])
+            entry = self._store.get(key)
+            if entry is not None and entry[0] == expected:
+                self._store.pop(key, None)
+                return 1
+            return 0
+        if "PSETEX" in script:
+            expected = str(args[1])
+            ttl_ms = int(args[2])
+            new_val = str(args[3])
+            entry = self._store.get(key)
+            if entry is None or entry[0] == expected:
+                self._store[key] = (new_val, self.now_epoch + ttl_ms / 1000.0)
+                return 1
+            return 0
+        raise NotImplementedError(f"Unsupported Lua in _FakeRedis: {script}")
+
 
 async def _make_sqlite_session_factory(tmp_path: Path, name: str) -> tuple[Any, async_sessionmaker[AsyncSession]]:
     db_file = tmp_path / f"{name}.db"
@@ -582,3 +604,484 @@ def test_pr33_ac07_compose_and_config_zero_legacy_cutover() -> None:
     for retired_var in ("CELERY_P1_AUTOSCALE", "CELERY_P2_AUTOSCALE", "KB_DISPATCH_P1_IN_FLIGHT", "KB_DISPATCH_P2_IN_FLIGHT"):
         assert retired_var not in env_example
         assert retired_var not in (REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+
+
+def test_pr33_r2_p1_01_and_p2_04_outbox_delivery_zero_nameerror_and_lazy_runtime() -> None:
+    """PR33 R2 (P1-01/P2-04): 验证启用 MODEL_GATEWAY/QDRANT 时纯 WEBHOOK_NOTIFY/STATUS_SWITCH 无 NameError 且不加载 qdrant/numpy。"""
+    probe_script = (
+        "import asyncio, json, sys, tempfile\n"
+        "from pathlib import Path\n"
+        "from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine\n"
+        "from app.core.config import BaseConfig\n"
+        "from app.core.enums import OutboxEventType, OutboxTargetStatus\n"
+        "from app.core.transitions import default_clock\n"
+        "from app.models.base import Base\n"
+        "from app.models.outbox import KbOutboxEvent\n"
+        "from app.services.publication.delivery import dispatch_single_outbox_event\n"
+        "async def _run():\n"
+        "    with tempfile.TemporaryDirectory() as td:\n"
+        "        eng = create_async_engine(f'sqlite+aiosqlite:///{Path(td)/\"d.db\"}', future=True)\n"
+        "        async with eng.begin() as c: await c.run_sync(Base.metadata.create_all)\n"
+        "        fac = async_sessionmaker(eng, expire_on_commit=False)\n"
+        "        now = default_clock()\n"
+        "        cfg = BaseConfig(ENV='test', MODEL_GATEWAY_BASE_URL='http://127.0.0.1:9/v1', QDRANT_ENABLED=True, QDRANT_URL='http://127.0.0.1:6333')\n"
+        "        async with fac() as db:\n"
+        "            ev = KbOutboxEvent(\n"
+        "                tenant_id='t1', kb_id='kb1', doc_uid='doc-1', doc_version=1,\n"
+        "                dedup_key='status-switch-1', event_type=OutboxEventType.STATUS_SWITCH.value,\n"
+        "                payload_json={'status': 'ACTIVE'}, target_mask=1, done_mask=0,\n"
+        "                target_status=OutboxTargetStatus.PENDING.value, retry_count=0,\n"
+        "                create_time=now, update_time=now, create_timestamp=int(now.timestamp()),\n"
+        "                update_timestamp=int(now.timestamp()), is_deleted=0, status=1,\n"
+        "            )\n"
+        "            db.add(ev); await db.commit(); await db.refresh(ev)\n"
+        "            res = await dispatch_single_outbox_event(db, ev, settings=cfg)\n"
+        "        await eng.dispose()\n"
+        "        return res\n"
+        "res = asyncio.run(_run())\n"
+        "mods = ('qdrant_client', 'numpy', 'app.integrations.qdrant', 'app.integrations.model_gateway')\n"
+        "loaded = [m for m in mods if any(k == m or k.startswith(m + '.') for k in sys.modules)]\n"
+        "print(json.dumps({'acked': res.get('acked'), 'loaded': loaded}))\n"
+    )
+    proc = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", probe_script],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+    payload = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert payload["acked"] is True
+    assert payload["loaded"] == [], f"STATUS_SWITCH 投递不应加载重型客户端: {payload['loaded']}"
+
+
+def test_pr33_r2_p1_03_stale_broker_dispatch_token_fenced_and_fast_inflight_promoted(tmp_path: Path) -> None:
+    """PR33 R2 (P1-03): 验证 IN_FLIGHT 过期后迟到消息无法绕过准入，而有效期内先到 Worker 可安全提升为 DELIVERED。"""
+    from app.core.enums import TransitionConflictKind
+    from app.services.ingestion.transitions import claim_run
+
+    async def _run() -> None:
+        eng, fac = await _make_sqlite_session_factory(tmp_path, "dispatch_fence")
+        now = shanghai_now(naive=True)
+        try:
+            async with fac() as db:
+                run_a, _ = await _seed_ingest_run_and_outbox(db, tenant_id="t1", priority=QoSPriority.P2_BULK, created_at=now)
+                run_b, _ = await _seed_ingest_run_and_outbox(db, tenant_id="t1", priority=QoSPriority.P1_FASTTRACK, created_at=now + timedelta(seconds=1))
+                await db.commit()
+
+            # 1) C=1，派发 A 获得 token_a（IN_FLIGHT 租约 15s），模拟派发器崩溃未提交 DELIVERED
+            async with fac() as db:
+                claimed_a, _, _ = await claim_pending_ingest_outbox_unified(
+                    db,
+                    total_slots=1,
+                    reserved_p1_slots=0,
+                    lease_seconds=15,
+                    clock=lambda: now + timedelta(seconds=2),
+                )
+            assert len(claimed_a) == 1
+            tok_a = claimed_a[0].dispatch_token
+
+            # 2) 16s 后 A 的 IN_FLIGHT 过期，高优 B 抢到唯一槽位（token_b）
+            t_expired = now + timedelta(seconds=18)
+            async with fac() as db:
+                claimed_b, _, _ = await claim_pending_ingest_outbox_unified(
+                    db,
+                    total_slots=1,
+                    reserved_p1_slots=0,
+                    lease_seconds=15,
+                    clock=lambda: t_expired,
+                )
+            assert len(claimed_b) == 1
+            assert claimed_b[0].run_uid == run_b
+            tok_b = claimed_b[0].dispatch_token
+
+            # 3) 迟到消息 A 抵达 Worker -> 必须被 token_a 过期围栏拒绝，且回退为 PENDING 等待后续重排
+            async with fac() as db:
+                res_a = await claim_run(
+                    db,
+                    tenant_id="t1",
+                    kb_id="kb-pr33",
+                    run_uid=run_a,
+                    worker_owner="worker@late",
+                    expected_dispatch_token=tok_a,
+                    clock=lambda: t_expired,
+                    auto_commit=True,
+                )
+            assert res_a.applied is False
+            assert res_a.conflict_kind == TransitionConflictKind.STALE_EPOCH_FENCED
+            assert res_a.reason == "expired_or_revoked_dispatch_admission"
+
+            # 4) 有效期内先到 Worker 消费 B（此时 B 仍为 IN_FLIGHT 未提交 DELIVERED）-> 认领成功并同步提升 outbox 为 DELIVERED
+            async with fac() as db:
+                res_b = await claim_run(
+                    db,
+                    tenant_id="t1",
+                    kb_id="kb-pr33",
+                    run_uid=run_b,
+                    worker_owner="worker@fast",
+                    expected_dispatch_token=tok_b,
+                    clock=lambda: t_expired + timedelta(seconds=1),
+                    auto_commit=True,
+                )
+            assert res_b.applied is True
+            async with fac() as db:
+                ev_b = (await db.execute(select(KbOutboxEvent).where(KbOutboxEvent.dispatch_run_uid == run_b))).scalar_one()
+                assert ev_b.target_status == OutboxTargetStatus.DELIVERED.value
+        finally:
+            await eng.dispose()
+
+    asyncio.run(_run())
+
+
+def test_pr33_r2_p1_04_side_tasks_share_p2_budget_and_protect_p1_slot(tmp_path: Path) -> None:
+    """PR33 R2 (P1-04): 验证回填与词库旁路任务共享 P2 容量（N2<=C-R），绝不侵占第 4 个 P1 保留槽。"""
+    from app.services.publication.mutations import release_side_task_lease, try_acquire_side_task_lease
+    from app.services.releases.queries import reserve_backfill_dispatch_slot
+
+    async def _run() -> None:
+        eng, fac = await _make_sqlite_session_factory(tmp_path, "side_budget")
+        now = shanghai_now(naive=True)
+        try:
+            async with fac() as db:
+                # 2 个活跃 P2 入库任务 + 1 个待派发 P2 + 1 个紧急 P1 + 1 个可回填绑定
+                for _ in range(2):
+                    await _seed_ingest_run_and_outbox(
+                        db,
+                        tenant_id="t1",
+                        priority=QoSPriority.P2_BULK,
+                        run_status=IngestRunStatus.RUNNING,
+                        outbox_status=OutboxTargetStatus.DELIVERED,
+                        lease_expires_at=now + timedelta(seconds=120),
+                        created_at=now,
+                    )
+                await _seed_ingest_run_and_outbox(db, tenant_id="t1", priority=QoSPriority.P2_BULK, created_at=now)
+                p1_uid, _ = await _seed_ingest_run_and_outbox(db, tenant_id="t1", priority=QoSPriority.P1_FASTTRACK, created_at=now)
+                db.add(
+                    KbBinding(
+                        tenant_id="t-bf",
+                        kb_id="kb-bf",
+                        active_release_code="rel-v1",
+                        active_generation=1,
+                        backfill_generation=2,
+                        backfill_watermark_json={"status": "queued", "retry_at": 0},
+                        create_time=now,
+                        update_time=now,
+                        create_timestamp=int(now.timestamp()),
+                        update_timestamp=int(now.timestamp()),
+                        is_deleted=0,
+                        status=1,
+                    ),
+                )
+                await db.commit()
+
+            # 预留 1 个回填槽位 -> active_p2 升至 3（已达 C-R=3 上限）
+            async with fac() as db:
+                reserved, act_p1, act_p2 = await reserve_backfill_dispatch_slot(
+                    db,
+                    total_slots=4,
+                    reserved_p1_slots=1,
+                    dispatch_lease_seconds=30.0,
+                    now_epoch=now.timestamp(),
+                    clock=lambda: now,
+                )
+            assert reserved is not None
+            assert (act_p1, act_p2) == (0, 3)
+
+            # 词库旁路此时申请槽位被阻塞并入 PG 排队，不会挤占第 4 槽
+            async with fac() as db:
+                lex_tok, _, _ = await try_acquire_side_task_lease(
+                    db,
+                    lease_key="side_lease:lexicon:b-1",
+                    task_name=celery_module.TASK_EXTRACT_LEXICON_CANDIDATES,
+                    payload={"tenant_id": "t1", "kb_id": "kb1", "doc_uid": "d1", "build_uid": "b-1"},
+                    total_slots=4,
+                    reserved_p1_slots=1,
+                    enqueue_if_busy=True,
+                    clock=lambda: now,
+                )
+            assert lex_tok is None
+
+            # 统一入库派发器此时只能放行第 4 槽给 P1，绝不能放行第 3 个 P2 入库任务
+            async with fac() as db:
+                claimed, act_p1, act_p2 = await claim_pending_ingest_outbox_unified(
+                    db,
+                    total_slots=4,
+                    reserved_p1_slots=1,
+                    clock=lambda: now,
+                )
+            assert len(claimed) == 1
+            assert claimed[0].run_uid == p1_uid
+            assert (act_p1, act_p2) == (1, 3)
+
+            # 模拟释放旁路租约验证辅助函数正常
+            async with fac() as db:
+                assert await release_side_task_lease(db, lease_key="side_lease:lexicon:b-1", completed=True, clock=lambda: now) is True
+        finally:
+            await eng.dispose()
+
+    asyncio.run(_run())
+
+
+def test_pr33_r2_p1_05_periodic_two_phase_cross_ttl_crash_pg_fallback_and_cancel(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PR33 R2 (P1-05/P3-02): 验证两阶段租约跨 TTL 不误删、发送前崩溃短租约恢复、Redis 故障 PG 跨副本防重及规格单一来源。"""
+    from redis.exceptions import RedisError
+
+    async def _run() -> None:
+        eng, fac = await _make_sqlite_session_factory(tmp_path, "periodic_r2")
+        monkeypatch.setattr(db_session, "AsyncSessionLocal", fac)
+        cfg = BaseConfig(
+            ENV="test",
+            REDIS_ENABLED=False,
+            KB_INGEST_TOTAL_SLOTS=4,
+            KB_INGEST_RESERVED_P1_SLOTS=1,
+            KB_SCHEDULER_BACKFILL_INTERVAL_SECONDS=10.0,
+            KB_SCHEDULER_ORPHAN_GC_INTERVAL_SECONDS=3600.0,
+        )
+        try:
+            # 1) 跨 TTL 慢失败不误删其他副本新键
+            fake_redis = _FakeRedis()
+            t0 = fake_redis.now_epoch
+            tok_a, _ = await pg_dispatcher_mod._acquire_periodic_send_lease(
+                cadence_key="generation-backfill-10s",
+                redis_key=pg_dispatcher_mod.REDIS_PERIODIC_BACKFILL_KEY,
+                send_lease_seconds=10.0,
+                effective_redis=fake_redis,
+                now_epoch=t0,
+            )
+            assert tok_a is not None
+            fake_redis.now_epoch += 11.0
+            tok_b, _ = await pg_dispatcher_mod._acquire_periodic_send_lease(
+                cadence_key="generation-backfill-10s",
+                redis_key=pg_dispatcher_mod.REDIS_PERIODIC_BACKFILL_KEY,
+                send_lease_seconds=10.0,
+                effective_redis=fake_redis,
+                now_epoch=fake_redis.now_epoch,
+            )
+            assert tok_b is not None
+            await pg_dispatcher_mod._commit_periodic_cadence(
+                cadence_key="generation-backfill-10s",
+                redis_key=pg_dispatcher_mod.REDIS_PERIODIC_BACKFILL_KEY,
+                backend="redis",
+                token=tok_b,
+                interval_seconds=10.0,
+                effective_redis=fake_redis,
+                now_epoch=fake_redis.now_epoch,
+            )
+            # 迟到失败的 A 尝试释放自己的键 -> 严禁删除 B 的已提交键
+            await pg_dispatcher_mod._release_periodic_send_lease(
+                cadence_key="generation-backfill-10s",
+                redis_key=pg_dispatcher_mod.REDIS_PERIODIC_BACKFILL_KEY,
+                backend="redis",
+                token=tok_a,
+                effective_redis=fake_redis,
+                now_epoch=fake_redis.now_epoch,
+            )
+            assert await fake_redis.get(pg_dispatcher_mod.REDIS_PERIODIC_BACKFILL_KEY) == f"committed:{tok_b}"
+
+            # 2) 孤儿清理发送前崩溃：Phase-1 仅持 <=15s 短租约，16s 后重启立即恢复而非丢失 3600s 周期
+            tok_crash, _ = await pg_dispatcher_mod._acquire_periodic_send_lease(
+                cadence_key="reconcile-orphan-objects-3600s",
+                redis_key=pg_dispatcher_mod.REDIS_PERIODIC_ORPHAN_KEY,
+                send_lease_seconds=15.0,
+                effective_redis=fake_redis,
+                now_epoch=fake_redis.now_epoch,
+            )
+            assert tok_crash is not None
+            fake_redis.now_epoch += 16.0
+            assert await fake_redis.exists(pg_dispatcher_mod.REDIS_PERIODIC_ORPHAN_KEY) == 0
+
+            # 3) Redis 异常时双副本通过 PG 跨实例防重，绝不双发；且遵守单一来源 PERIODIC_SCHEDULER_SPECS
+            class _BrokenRedis:
+                async def exists(self, _k: str) -> int:
+                    raise RedisError("redis down")
+
+                async def set(self, *_a: Any, **_kw: Any) -> bool:
+                    raise RedisError("redis down")
+
+            sent: list[tuple[str, str]] = []
+
+            async def _spy_send(task_name: str, *, kwargs: dict[str, Any] | None = None, queue: str, expires: Any = None, headers: Any = None) -> str:
+                del kwargs, expires, headers
+                sent.append((task_name, queue))
+                return f"t-{len(sent)}"
+
+            r1 = await pg_dispatcher_mod.run_periodic_scheduler_tick(
+                state={},
+                settings=cfg,
+                redis_client=_BrokenRedis(),
+                send_task_fn=_spy_send,
+                now_epoch=fake_redis.now_epoch,
+            )
+            r2 = await pg_dispatcher_mod.run_periodic_scheduler_tick(
+                state={},
+                settings=cfg,
+                redis_client=_BrokenRedis(),
+                send_task_fn=_spy_send,
+                now_epoch=fake_redis.now_epoch + 1.0,
+            )
+            assert r1["orphan_gc"]["status"] == "dispatched"
+            assert r2["orphan_gc"]["status"] == "cooldown"
+            assert len(sent) == 1
+        finally:
+            await eng.dispose()
+
+    asyncio.run(_run())
+
+
+def test_pr33_r2_p2_02_and_p2_03_aging_with_active_p2_long_task_fairness_and_null_lease(tmp_path: Path) -> None:
+    """PR33 R2 (P2-02/P2-03): 验证已有活跃 P2 仍触发老化、长任务跨租户公平轮转、NULL 租约不死锁并被对账回收。"""
+    from app.services.ingestion.dispatcher import reconcile_ingest_runs
+
+    async def _run() -> None:
+        eng, fac = await _make_sqlite_session_factory(tmp_path, "aging_and_null")
+        now = shanghai_now(naive=True)
+        try:
+            # 1) 已有 1 个运行中的 P2 + 连续 P1 洪峰 + 1 个老化超 60s 的 P2 -> 仍为老化 P2 保留 1 个共享槽（active_p2=2<=3）
+            async with fac() as db:
+                await _seed_ingest_run_and_outbox(
+                    db,
+                    tenant_id="t-long",
+                    priority=QoSPriority.P2_BULK,
+                    run_status=IngestRunStatus.RUNNING,
+                    outbox_status=OutboxTargetStatus.DELIVERED,
+                    lease_expires_at=now + timedelta(hours=2),
+                    created_at=now - timedelta(minutes=30),
+                )
+                aged_p2, _ = await _seed_ingest_run_and_outbox(
+                    db,
+                    tenant_id="t-wait",
+                    priority=QoSPriority.P2_BULK,
+                    created_at=now - timedelta(seconds=90),
+                )
+                for _ in range(4):
+                    await _seed_ingest_run_and_outbox(
+                        db,
+                        tenant_id="t-p1",
+                        priority=QoSPriority.P1_FASTTRACK,
+                        created_at=now,
+                    )
+                await db.commit()
+
+            async with fac() as db:
+                claimed, act_p1, act_p2 = await claim_pending_ingest_outbox_unified(
+                    db,
+                    total_slots=4,
+                    reserved_p1_slots=1,
+                    p2_starvation_age_seconds=60,
+                    clock=lambda: now,
+                )
+            assert len(claimed) == 3
+            assert any(ev.run_uid == aged_p2 for ev in claimed)
+            assert (act_p1, act_p2) == (2, 2)
+
+            # 2) C=1 长任务跨 10 分钟后，租户公平仍按历史 last_dispatch 轮转到租户 B（不因 5 分钟窗退化）
+            eng_f, fac_f = await _make_sqlite_session_factory(tmp_path, "tenant_fair")
+            try:
+                async with fac_f() as db:
+                    # 租户 A 10 分钟前派发过（已 DELIVERED 且非 QUEUED，仅作历史 last_dispatch）
+                    await _seed_ingest_run_and_outbox(
+                        db,
+                        tenant_id="tenant-a",
+                        priority=QoSPriority.P1_FASTTRACK,
+                        run_status=IngestRunStatus.SUCCEEDED,
+                        outbox_status=OutboxTargetStatus.DELIVERED,
+                        created_at=now - timedelta(minutes=10),
+                    )
+                    await _seed_ingest_run_and_outbox(
+                        db,
+                        tenant_id="tenant-a",
+                        priority=QoSPriority.P1_FASTTRACK,
+                        created_at=now - timedelta(minutes=9),
+                    )
+                    run_b, _ = await _seed_ingest_run_and_outbox(
+                        db,
+                        tenant_id="tenant-b",
+                        priority=QoSPriority.P1_FASTTRACK,
+                        created_at=now - timedelta(minutes=1),
+                    )
+                    await db.commit()
+                async with fac_f() as db:
+                    claimed_f, _, _ = await claim_pending_ingest_outbox_unified(
+                        db,
+                        total_slots=1,
+                        reserved_p1_slots=0,
+                        clock=lambda: now,
+                    )
+                assert len(claimed_f) == 1
+                assert claimed_f[0].run_uid == run_b
+            finally:
+                await eng_f.dispose()
+
+            # 3) P2-03: 异常 RUNNING + lease_expires_at=NULL 不占槽且被对账回收
+            eng_n, fac_n = await _make_sqlite_session_factory(tmp_path, "null_lease")
+            try:
+                async with fac_n() as db:
+                    null_uid, _ = await _seed_ingest_run_and_outbox(
+                        db,
+                        tenant_id="t-null",
+                        priority=QoSPriority.P1_FASTTRACK,
+                        run_status=IngestRunStatus.RUNNING,
+                        outbox_status=OutboxTargetStatus.DELIVERED,
+                        lease_expires_at=None,
+                        created_at=now - timedelta(minutes=5),
+                    )
+                    await db.commit()
+                async with fac_n() as db:
+                    assert await get_ingest_slot_occupancy(db, clock=lambda: now) == (0, 0)
+                rec = await reconcile_ingest_runs(
+                    fac_n,
+                    idle_priorities=frozenset(),
+                    clock=lambda: now,
+                )
+                assert null_uid in rec["reclaimed_run_uids"]
+            finally:
+                await eng_n.dispose()
+        finally:
+            await eng.dispose()
+
+    asyncio.run(_run())
+
+
+def test_pr33_r2_p2_05_lexicon_broker_failure_releases_dedup_key(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PR33 R2 (P2-05): 验证词库候选投递失败后原子释放 Redis 去重键，同一 build_uid 可立即重试。"""
+    from app.db import redis_client as db_redis_mod
+    from app.tasks import ingest_tasks as ingest_tasks_mod
+
+    async def _run() -> None:
+        eng, fac = await _make_sqlite_session_factory(tmp_path, "lexicon_fail")
+        fake_redis = _FakeRedis()
+        monkeypatch.setattr(db_session, "AsyncSessionLocal", fac)
+        monkeypatch.setattr(db_redis_mod, "redis_pool", fake_redis)
+        monkeypatch.setattr(
+            ingest_tasks_mod,
+            "get_config",
+            lambda: BaseConfig(ENV="test", REDIS_ENABLED=True, KB_INGEST_TOTAL_SLOTS=4, KB_INGEST_RESERVED_P1_SLOTS=1),
+        )
+        attempts = {"count": 0}
+
+        def _flaky_apply_async(*_a: Any, **_kw: Any) -> Any:
+            attempts["count"] += 1
+            if attempts["count"] == 1:
+                raise ConnectionError("broker down")
+            return type("_Res", (), {"id": "lex-ok"})()
+
+        monkeypatch.setattr(ingest_tasks_mod.extract_lexicon_candidates_task, "apply_async", _flaky_apply_async)
+        try:
+            await ingest_tasks_mod._enqueue_lexicon_candidate_extraction("t1", "kb1", "doc1", "build-lex-1")
+            assert await fake_redis.exists("loom_rag:lexicon:dedup:build-lex-1") == 0
+
+            # 立即重试必须成功，不被失败残留键误拦
+            await ingest_tasks_mod._enqueue_lexicon_candidate_extraction("t1", "kb1", "doc1", "build-lex-1")
+            assert attempts["count"] == 2
+            assert await fake_redis.exists("loom_rag:lexicon:dedup:build-lex-1") == 1
+        finally:
+            await eng.dispose()
+
+    asyncio.run(_run())

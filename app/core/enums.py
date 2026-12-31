@@ -270,6 +270,7 @@ class OutboxEventType(StrEnum):
     DELETE_VERSION = "DELETE_VERSION"
     STATUS_SWITCH = "STATUS_SWITCH"
     WEBHOOK_NOTIFY = "WEBHOOK_NOTIFY"
+    SIDE_TASK_LEASE = "SIDE_TASK_LEASE"
 
 
 class OutboxTargetStatus(StrEnum):

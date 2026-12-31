@@ -17,7 +17,7 @@
 
 ## 实现决策与架构约束
 
-- API、Celery Worker、Beat、PG 派发与对账进程分别启动。Redis 7 承载 Broker 和资源租约，PG 16 持有任务事实，RustFS 与 OpenSearch 使用独立桶和索引。
+- API、Celery Worker、Beat、PG 派发与对账进程分别启动（历史阶段基线；PR33 起默认拓扑收敛为 `api` + 统一 `worker` + `pg-dispatcher` 三进程，独立 Beat 退役）。Redis 7 承载 Broker 和资源租约，PG 16 持有任务事实，RustFS 与 OpenSearch 使用独立桶和索引。
 - 显式注册任务、路由和消费队列，区分 P1、P2 与维护任务。P0 在线查询直接执行。启动清单标明必须依赖、可选模型和显式测试配置。
 
 ## 删除与切换清单

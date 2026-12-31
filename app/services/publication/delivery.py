@@ -378,7 +378,12 @@ async def claim_pending_outbox_batch(
     stmt = (
         select(KbOutboxEvent)
         .where(
-            KbOutboxEvent.event_type != OutboxEventType.DISPATCH_INGEST.value,
+            KbOutboxEvent.event_type.notin_(
+                (
+                    OutboxEventType.DISPATCH_INGEST.value,
+                    OutboxEventType.SIDE_TASK_LEASE.value,
+                ),
+            ),
             KbOutboxEvent.done_mask.bitwise_and(KbOutboxEvent.target_mask) != KbOutboxEvent.target_mask,
             KbOutboxEvent.target_status.in_(
                 (
@@ -789,18 +794,28 @@ async def dispatch_single_outbox_event(
     cfg = settings or get_config()
     owns_store = False
     store: HybridVectorStore | None = vector_store
-    if store is None and (getattr(cfg, "QDRANT_ENABLED", False) or str(getattr(cfg, "QDRANT_URL", "")).strip()):
-        # 延迟导入：仅在需要创建向量客户端时加载 Qdrant，避免控制面启动拉起 qdrant_client/numpy。
-        from app.integrations.qdrant import QdrantHybridVectorStore
-
-        store = QdrantHybridVectorStore.from_settings(cfg)
-        owns_store = True
-
     owns_model_gateway = False
     active_model_gateway: ModelGatewayClient | None = model_gateway
-    if active_model_gateway is None and cfg.MODEL_GATEWAY_BASE_URL:
-        active_model_gateway = ModelGatewayClient.from_settings(cfg)
-        owns_model_gateway = True
+
+    def _ensure_vector_store() -> HybridVectorStore | None:
+        nonlocal store, owns_store
+        if store is None and (getattr(cfg, "QDRANT_ENABLED", False) or str(getattr(cfg, "QDRANT_URL", "")).strip()):
+            # 延迟导入：仅在需要创建向量客户端时加载 Qdrant，避免控制面启动及 Webhook/状态切换拉起 qdrant_client/numpy。
+            from app.integrations.qdrant import QdrantHybridVectorStore
+
+            store = QdrantHybridVectorStore.from_settings(cfg)
+            owns_store = True
+        return store
+
+    def _ensure_model_gateway() -> ModelGatewayClient | None:
+        nonlocal active_model_gateway, owns_model_gateway
+        if active_model_gateway is None and cfg.MODEL_GATEWAY_BASE_URL:
+            # 延迟导入：仅在 UPSERT_INDEX 需要向量化时按需加载模型网关客户端，避免纯 Webhook 路径提前初始化。
+            from app.integrations.model_gateway import ModelGatewayClient
+
+            active_model_gateway = ModelGatewayClient.from_settings(cfg)
+            owns_model_gateway = True
+        return active_model_gateway
 
     event_id = int(event.id)
     target_mask = int(event.target_mask)
@@ -878,7 +893,8 @@ async def dispatch_single_outbox_event(
                 int(getattr(cfg, "MODEL_EMBEDDING_DIMENSIONS", DEFAULT_DENSE_VECTOR_DIM) or DEFAULT_DENSE_VECTOR_DIM),
             )
 
-            if store is not None and chunks_to_send:
+            resolved_store = _ensure_vector_store()
+            if resolved_store is not None and chunks_to_send:
                 embedding_model = target.model if target else explicit_embedding_model or "embedding-default"
                 if target:
                     embedding_dim = target.dimensions
@@ -893,7 +909,7 @@ async def dispatch_single_outbox_event(
                 try:
                     dense_vectors = await resolve_chunk_dense_vectors(
                         chunks_to_send,
-                        model_gateway=active_model_gateway,
+                        model_gateway=_ensure_model_gateway(),
                         embedding_model=embedding_model,
                         priority=QoSPriority.P2_BULK,
                         dimensions=embedding_dim,
@@ -924,8 +940,8 @@ async def dispatch_single_outbox_event(
                     for chunk, dense_vec in zip(chunks_to_send, dense_vectors, strict=True)
                 ]
                 try:
-                    await store.ensure_target(resolved_target)
-                    await store.upsert_points(resolved_target, points)
+                    await resolved_store.ensure_target(resolved_target)
+                    await resolved_store.upsert_points(resolved_target, points)
                     if ev_build_uid is not None:
                         only_pids = {pt.point_id for pt in points} if isinstance(raw_retryable_ids, list) and raw_retryable_ids else None
                         await upsert_build_chunk_evidences_in_tx(
@@ -1040,9 +1056,10 @@ async def dispatch_single_outbox_event(
             if session.in_transaction():
                 await session.commit()
 
-            if store is not None and target is not None and ev_build_uid:
+            resolved_store = _ensure_vector_store() if target is not None and ev_build_uid else store
+            if resolved_store is not None and target is not None and ev_build_uid:
                 try:
-                    await store.update_tags(target, build_uid=ev_build_uid, tag_facets=normalized_facets)
+                    await resolved_store.update_tags(target, build_uid=ev_build_uid, tag_facets=normalized_facets)
                 except Exception as exc:  # noqa: BLE001
                     logger.warning(f"Outbox UPDATE_TAGS Qdrant 更新失败（待重试）: event_id={event_id}, err={exc}")
                     retry_count = await fail_outbox_attempt(
@@ -1089,6 +1106,9 @@ async def dispatch_single_outbox_event(
                 owns_cleanup_storage = False
                 cleanup_storage: RustFSClient | None = storage_client
                 if cleanup_storage is None and getattr(cfg, "RUSTFS_ENABLED", False):
+                    # 延迟导入：仅在 DELETE_VERSION 回收路径按需加载对象存储客户端。
+                    from app.integrations.storage import RustFSClient
+
                     cleanup_storage = RustFSClient.from_settings(cfg)
                     owns_cleanup_storage = True
                 try:
@@ -1102,7 +1122,7 @@ async def dispatch_single_outbox_event(
                         doc_uid=ev_doc_uid,
                         build_uid=ev_build_uid,
                         storage=cleanup_storage,
-                        vector_store=store,
+                        vector_store=_ensure_vector_store(),
                         retention_seconds=retention_seconds,
                         clock=clock,
                     )

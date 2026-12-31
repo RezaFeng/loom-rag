@@ -41,7 +41,7 @@
 | [PR30 数字 PDF 版面阅读顺序、字号信号、三线表与多模态插图裁切贯通](PR30-pdf-layout-figures-and-vision-cropping.md) | 28、29 | 落地数字 PDF XY-Cut 多栏排序、字号/加粗提取、无竖线三线表检出、XObject 内嵌图抽取，以及扫描页 `figure`/`chart` 按框裁图贯通至 `vision.figure_parse` |
 | [PR31 在线检索证据打包邻块窗口与章节导言附着](PR31-retrieval-neighbor-window-and-context-attach.md) | 14、23、25 | 在 `evidence.pack@1.0.0` 精排与可见性门控之后通过单次批量点查附着同章节 `chunk_index ± 1` 邻块与章节导言，消除 2,000 块上限与精排淘汰问题 |
 | [PR32 入库正确性修复、矢量图元光栅化、受控评测与调度检索定向加固](PR32-zero-config-adaptive-scheduling-and-metafile-rendering.md) | 02、06、15、18、25、28、29 | 保持 `0016` 基线与现有调度拓扑，分阶段完成异常链与 8 类 `QoSDeferred` 重试、LLM 打标隔离、`metafile-render` WMF/EMF（含 AutoCAD Placeable WMF）光栅化与按资产证据消警、`E01..E09` 受控实测，以及分舱 AIMD RTT、Embedding 批处理背压和高并发检索防取消 500/504 加固 |
-| [PR33 单机三容器运行时收敛、轻量控制面与统一 Guard-Channel 准入控制](PR33-three-process-runtime-convergence-and-guard-channel-admission.md) | 02、06、17、18、25、32 | 收敛默认 6 Python 容器为 3 容器（`api`、`worker`、`pg-dispatcher`），退役 `beat`/`worker-p1`/`worker-p2`/`worker-maintenance`，剥离控制面重型解析栈导入，落地全局单锁 Guard-Channel 准入（`RUNNING+QUEUED` 计数、P2 防饥饿老化、`<1ms` 槽位释放唤醒）与重启安全的周期调度 |
+| [PR33 单机三容器运行时收敛、轻量控制面与统一 Guard-Channel 准入控制](PR33-three-process-runtime-convergence-and-guard-channel-admission.md) | 02、06、17、18、25、32 | 收敛默认 6 Python 容器为 3 容器（`api`、`worker`、`pg-dispatcher`），退役 `beat`/`worker-p1`/`worker-p2`/`worker-maintenance`，剥离控制面重型解析栈导入，落地全局单锁 Guard-Channel 准入（单 SQL 快照、派发令牌围栏、旁路容量纳管、P2 防饥饿老化与 `pg_notify` 槽位释放唤醒）与两阶段防重周期调度 |
 
 各项初始状态为 UNVERIFIED。单机探针、替身故障回放和容量验收分别记录。用 [PR 证据表](TEMPLATE.md) 绑定提交、版本、命令、原始记录与缺口。PR22 的支持矩阵按实际通过的部署组合发布。
 

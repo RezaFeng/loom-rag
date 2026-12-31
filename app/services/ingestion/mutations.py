@@ -139,6 +139,8 @@ async def reschedule_stale_generation_runs_in_tx(
         )
         if (cas_res.rowcount or 0) != 1:
             continue
+        if stale.run_status == IngestRunStatus.QUEUED.value:
+            await notify_ingest_slot_freed_in_tx(db, stale.run_uid)
 
         existing_target = (
             await db.execute(

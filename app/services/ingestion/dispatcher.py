@@ -13,7 +13,7 @@ from datetime import timedelta
 from typing import Any
 
 from loguru import logger
-from sqlalchemy import or_, select
+from sqlalchemy import or_, select, update
 
 from app.core.enums import (
     DocumentLifecycleStatus,
@@ -35,6 +35,7 @@ from app.services.publication.mutations import (
     ClaimedDispatchEvent,
     claim_pending_ingest_outbox_unified,
     enqueue_outbox_event_in_tx,
+    notify_ingest_slot_freed_in_tx,
     settle_ingest_dispatch_claims_batch,
 )
 
@@ -52,6 +53,7 @@ ALLOWED_DISPATCH_PAYLOAD_KEYS: frozenset[str] = frozenset(
         "doc_version",
         "generation",
         "queue",
+        "dispatch_token",
     },
 )
 
@@ -66,11 +68,12 @@ class IngestDispatchMessage:
     doc_uid: str
     doc_version: int
     generation: int
+    dispatch_token: str
     queue: str = QUEUE_P1_FASTTRACK
     schema_version: str = INGEST_DISPATCH_SCHEMA_VERSION
 
     def __post_init__(self) -> None:
-        """校验受控标识字段、版本号与目标队列合法性。"""
+        """校验受控标识字段、版本号、派发凭证与目标队列合法性。"""
         if self.schema_version != INGEST_DISPATCH_SCHEMA_VERSION:
             raise ValueError(f"不支持的派发消息 schema_version: {self.schema_version!r}")
         for field_name, value in (
@@ -78,6 +81,7 @@ class IngestDispatchMessage:
             ("tenant_id", self.tenant_id),
             ("kb_id", self.kb_id),
             ("doc_uid", self.doc_uid),
+            ("dispatch_token", self.dispatch_token),
         ):
             if not isinstance(value, str) or not value.strip() or len(value) > 128:
                 raise ValueError(f"派发消息字段 {field_name} 非法: {value!r}")
@@ -89,7 +93,7 @@ class IngestDispatchMessage:
             raise ValueError(f"派发消息目标队列不在受控范围内: {self.queue!r}")
 
     def to_payload(self) -> dict[str, Any]:
-        """序列化为严格受控 8 字段 JSON 字典。"""
+        """序列化为严格受控 9 字段 JSON 字典。"""
         return {
             "schema_version": self.schema_version,
             "run_uid": self.run_uid,
@@ -99,6 +103,7 @@ class IngestDispatchMessage:
             "doc_version": self.doc_version,
             "generation": self.generation,
             "queue": self.queue,
+            "dispatch_token": self.dispatch_token,
         }
 
     @classmethod
@@ -181,6 +186,7 @@ async def dispatch_pending_ingest_outbox(
                         doc_uid=event.doc_uid,
                         doc_version=event.doc_version,
                         generation=event.generation,
+                        dispatch_token=event.dispatch_token,
                         queue=queue,
                     )
                     task_id = await dispatch_fn(message)
@@ -282,13 +288,41 @@ async def reconcile_ingest_runs(
     async with session_factory() as db, db.begin():
         expired = await db.scalars(
             select(KbIngestRun)
-            .where(KbIngestRun.run_status == IngestRunStatus.RUNNING.value, KbIngestRun.lease_expires_at <= now, KbIngestRun.build_uid.is_not(None))
-            .order_by(KbIngestRun.lease_expires_at, KbIngestRun.id)
+            .where(
+                KbIngestRun.run_status == IngestRunStatus.RUNNING.value,
+                or_(KbIngestRun.lease_expires_at.is_(None), KbIngestRun.lease_expires_at <= now),
+            )
+            .order_by(KbIngestRun.lease_expires_at.asc().nulls_first(), KbIngestRun.id)
             .limit(batch_size)
             .with_for_update(skip_locked=True),
         )
         for run in expired:
             if run.build_uid is None:
+                # 异常遗留 RUNNING 但缺少 build_uid/租约的脏记录：通过显式 update(KbIngestRun) 回收至 RETRY_WAIT 并唤醒派发器。
+                await db.execute(
+                    update(KbIngestRun)
+                    .where(
+                        KbIngestRun.id == run.id,
+                        KbIngestRun.run_status == IngestRunStatus.RUNNING.value,
+                        KbIngestRun.build_uid.is_(None),
+                    )
+                    .values(
+                        run_status=IngestRunStatus.RETRY_WAIT.value,
+                        worker_owner=None,
+                        heartbeat_time=None,
+                        lease_expires_at=None,
+                        next_retry_at=now + timedelta(seconds=max(0, int(retry_delay_seconds))),
+                        error_code="LEASE_EXPIRED_RECLAIMED",
+                        error_detail="异常无租约或无构建的 RUNNING 记录已由对账器回收",
+                        revision=KbIngestRun.revision + 1,
+                        update_time=now,
+                        update_timestamp=int(now.timestamp()),
+                    )
+                    .execution_options(synchronize_session=False),
+                )
+                await notify_ingest_slot_freed_in_tx(db, run.run_uid)
+                reclaimed_run_uids.append(run.run_uid)
+                reconciled_doc_uids.add(run.doc_uid)
                 continue
             reclaimed = await reclaim_expired_attempt(
                 db,

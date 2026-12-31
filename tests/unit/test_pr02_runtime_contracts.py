@@ -204,8 +204,8 @@ def test_pr02_ac02_celery_topology_queues_routes_and_zero_deprecation() -> None:
 
     # (c) 声明队列缺少活跃消费者时可精准定位
     incomplete_active_queues = {
-        "worker-p1@node1": [QUEUE_P1_FASTTRACK],
-        "worker-p2@node1": [QUEUE_P2_BULK],
+        "worker-fast@node1": [QUEUE_P1_FASTTRACK],
+        "worker-bulk@node1": [QUEUE_P2_BULK],
     }
     missing_consumer_errors = validate_celery_topology(
         app_instance=celery_app,
@@ -1165,6 +1165,7 @@ def test_p1_04_slow_sync_broker_publish_does_not_block_event_loop(
                             run_uid="run-p104",
                             doc_version=1,
                             generation=1,
+                            dispatch_token="tok-p104",
                         ),
                     )
 
@@ -1187,13 +1188,13 @@ def test_p1_04_slow_sync_broker_publish_does_not_block_event_loop(
 def test_pr02_ac02_p2_5_remote_worker_registered_tasks_mismatch_detection() -> None:
     """PR02-AC02 / P2-5: 验证 validate_celery_topology 对远端 Worker registered() 与队列必需任务的联动校验。"""
     active_queues = {
-        "worker-p1@node1": [QUEUE_P1_FASTTRACK],
-        "worker-p2@node1": [QUEUE_P2_BULK],
+        "worker-fast@node1": [QUEUE_P1_FASTTRACK],
+        "worker-bulk@node1": [QUEUE_P2_BULK],
         "worker-maint@node1": [QUEUE_MAINTENANCE],
     }
     complete_registered = {
-        "worker-p1@node1": sorted(EXPECTED_QUEUE_REQUIRED_TASKS[QUEUE_P1_FASTTRACK]),
-        "worker-p2@node1": sorted(EXPECTED_QUEUE_REQUIRED_TASKS[QUEUE_P2_BULK]),
+        "worker-fast@node1": sorted(EXPECTED_QUEUE_REQUIRED_TASKS[QUEUE_P1_FASTTRACK]),
+        "worker-bulk@node1": sorted(EXPECTED_QUEUE_REQUIRED_TASKS[QUEUE_P2_BULK]),
         "worker-maint@node1": sorted(EXPECTED_QUEUE_REQUIRED_TASKS[QUEUE_MAINTENANCE]),
     }
     assert (
@@ -1208,7 +1209,7 @@ def test_pr02_ac02_p2_5_remote_worker_registered_tasks_mismatch_detection() -> N
     # 反例 1：p1_fasttrack Worker 仅注册了探针任务，缺少入库执行任务 TASK_INGEST_DOCUMENT
     partial_registered = {
         **complete_registered,
-        "worker-p1@node1": [TASK_QUEUE_PROBE],
+        "worker-fast@node1": [TASK_QUEUE_PROBE],
     }
     mismatch_errors = validate_celery_topology(
         app_instance=celery_app,
@@ -1216,12 +1217,12 @@ def test_pr02_ac02_p2_5_remote_worker_registered_tasks_mismatch_detection() -> N
         registered_tasks_by_worker=partial_registered,
     )
     assert mismatch_errors, "缺少远端必需注册任务时应返回拓扑错误"
-    assert any("worker-p1@node1" in msg and TASK_INGEST_DOCUMENT in msg for msg in mismatch_errors)
+    assert any("worker-fast@node1" in msg and TASK_INGEST_DOCUMENT in msg for msg in mismatch_errors)
 
     # 反例 2：活跃 Worker 未出现在 registered_tasks_by_worker 清单中
     missing_worker_registered = {
-        "worker-p1@node1": complete_registered["worker-p1@node1"],
-        "worker-p2@node1": complete_registered["worker-p2@node1"],
+        "worker-fast@node1": complete_registered["worker-fast@node1"],
+        "worker-bulk@node1": complete_registered["worker-bulk@node1"],
     }
     missing_worker_errors = validate_celery_topology(
         app_instance=celery_app,

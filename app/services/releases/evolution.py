@@ -15,7 +15,7 @@ from time import time
 from typing import Any, cast
 
 from loguru import logger
-from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy import and_, func, or_, select, text, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
@@ -897,27 +897,45 @@ async def run_backfill_batch(
     """从绑定表认领一页，进程退出后由下一轮重新认领过期工作。"""
     if not 1 <= batch_size <= 100:
         raise ValueError("回填批次必须在 1..100 之间")
+
+    # 延迟导入：按需读取统一容量配置与单锁槽位占用，避免模块顶层耦合。
+    from app.core.config import get_config
+
+    # 延迟导入：仅在认领回填批次时复用统一槽位统计与释放通知。
+    from app.services.publication.mutations import get_ingest_slot_occupancy, notify_ingest_slot_freed_in_tx
+
+    is_pg = str(getattr(getattr(db.get_bind(), "dialect", None), "name", "") or "").lower() == "postgresql"
+    if is_pg:
+        await db.execute(text("SELECT pg_advisory_xact_lock(1802, 1)"))
+
+    now_epoch = time()
+    cfg = get_config()
+    total_slots = max(1, int(cfg.KB_INGEST_TOTAL_SLOTS))
+    effective_reserved_p1 = min(max(0, int(cfg.KB_INGEST_RESERVED_P1_SLOTS)), max(0, total_slots - 1))
+    max_p2_slots = total_slots - effective_reserved_p1
+    active_p1, active_p2 = await get_ingest_slot_occupancy(db)
+    has_free_p2 = (active_p1 + active_p2 < total_slots) and (active_p2 < max_p2_slots)
+
     state = KbBinding.backfill_watermark_json
+    claim_stmt = select(KbBinding).where(
+        KbBinding.backfill_generation.is_not(None),
+        or_(
+            and_(state["status"].as_string() == "queued", func.coalesce(state["retry_at"].as_float(), 0) <= now_epoch),
+            and_(state["status"].as_string() == "running", state["lease_until"].as_float() <= now_epoch),
+        ),
+    )
+    if not has_free_p2:
+        # 共享 P2 槽已满时，仅允许认领已由 pg-dispatcher 预留 dispatch_until 的绑定，防止迟到/手工消息侵占 P1 保留槽。
+        claim_stmt = claim_stmt.where(func.coalesce(state["dispatch_until"].as_float(), 0.0) > now_epoch)
     binding = await db.scalar(
-        select(KbBinding)
-        .where(
-            KbBinding.backfill_generation.is_not(None),
-            or_(
-                and_(state["status"].as_string() == "queued", func.coalesce(state["retry_at"].as_float(), 0) <= time()),
-                and_(state["status"].as_string() == "running", state["lease_until"].as_float() <= time()),
-            ),
-        )
-        .order_by(KbBinding.update_time, KbBinding.id)
-        .limit(1)
-        .with_for_update(skip_locked=True)
-        .execution_options(populate_existing=True)
+        claim_stmt.order_by(KbBinding.update_time, KbBinding.id).limit(1).with_for_update(skip_locked=True).execution_options(populate_existing=True),
     )
     if binding is None:
         return None
     claim = generate_uuid7()
     binding_id = binding.id
     progress = dict(binding.backfill_watermark_json or {})
-    for field in ("retry_at", "error", "current_doc_uid"):
+    for field in ("retry_at", "error", "current_doc_uid", "dispatch_token", "dispatch_until"):
         progress.pop(field, None)
     binding.backfill_watermark_json = {**progress, "status": "running", "claim": claim, "lease_until": time() + 900}
     await db.commit()
@@ -928,9 +946,12 @@ async def run_backfill_batch(
             deferred = await qos_governor.bulk_deferral()
             if deferred:
                 raise deferred
-        return await _process_backfill_page(
+        result = await _process_backfill_page(
             db, binding=binding, claim=claim, storage=storage, vector_store=vector_store, model_gateway=model_gateway, batch_size=batch_size
         )
+        await notify_ingest_slot_freed_in_tx(db, f"backfill:{binding_id}")
+        await db.commit()
+        return result
     except Exception as exc:
         await db.rollback()
         failed = await db.scalar(
@@ -945,6 +966,7 @@ async def run_backfill_batch(
             else:
                 progress.update(status="failed", error=type(exc).__name__)
             failed.backfill_watermark_json = progress
+            await notify_ingest_slot_freed_in_tx(db, f"backfill:{binding_id}")
             await db.commit()
         if isinstance(exc, QoSDeferred):
             return None

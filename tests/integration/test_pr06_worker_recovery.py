@@ -414,7 +414,7 @@ def test_pr06_ac02_duplicate_delivery_concurrent_workers_and_id_only_payload(
     cfg, storage = pr06_infra
     engine, session_factory = _make_pg_session_factory(PG_TEST_DB)
 
-    # 1. ID-only 消息契约校验：仅允许 8 个受控字段，拒绝原件字节或文本字段
+    # 1. ID-only 消息契约校验：仅允许 9 个受控字段（含 dispatch_token 准入围栏），拒绝原件字节或文本字段
     valid_msg = IngestDispatchMessage(
         schema_version=INGEST_DISPATCH_SCHEMA_VERSION,
         run_uid="run-1",
@@ -423,6 +423,7 @@ def test_pr06_ac02_duplicate_delivery_concurrent_workers_and_id_only_payload(
         doc_uid="doc-1",
         doc_version=1,
         generation=1,
+        dispatch_token="tok-pr06-1",
         queue=QUEUE_P1_FASTTRACK,
     )
     payload = valid_msg.to_payload()
@@ -435,6 +436,7 @@ def test_pr06_ac02_duplicate_delivery_concurrent_workers_and_id_only_payload(
         "doc_version",
         "generation",
         "queue",
+        "dispatch_token",
     }
     assert IngestDispatchMessage.from_payload(payload) == valid_msg
     with pytest.raises(ValueError, match="禁止的扩展字段"):

@@ -2509,11 +2509,13 @@ def test_worker_client_pool_reuse_and_shutdown() -> None:
 
 
 async def _test_worker_client_pool_reuse_and_shutdown() -> None:
+    from app.services import runtime_clients as runtime_clients_mod
+
     cfg = get_config()
-    await worker_runner_mod.close_worker_client_pool()
+    await runtime_clients_mod.close_worker_client_pool()
     try:
-        pool1 = worker_runner_mod.get_worker_client_pool(cfg)
-        pool2 = worker_runner_mod.get_worker_client_pool(cfg)
+        pool1 = runtime_clients_mod.get_worker_client_pool(cfg)
+        pool2 = runtime_clients_mod.get_worker_client_pool(cfg)
         assert pool1 is pool2
         storage1 = pool1.get_storage_client()
         storage2 = pool2.get_storage_client()
@@ -2522,11 +2524,11 @@ async def _test_worker_client_pool_reuse_and_shutdown() -> None:
         http2 = pool2.get_webhook_http_client()
         assert http1 is http2
     finally:
-        await worker_runner_mod.close_worker_client_pool()
+        await runtime_clients_mod.close_worker_client_pool()
 
-    pool3 = worker_runner_mod.get_worker_client_pool(cfg)
+    pool3 = runtime_clients_mod.get_worker_client_pool(cfg)
     assert pool3 is not pool1
-    await worker_runner_mod.close_worker_client_pool()
+    await runtime_clients_mod.close_worker_client_pool()
 
 
 def test_pr25_dispatch_micro_benchmarks(tmp_path: Path) -> None:

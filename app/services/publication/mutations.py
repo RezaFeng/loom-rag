@@ -11,7 +11,26 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, cast
 
-from sqlalchemy import Boolean, DateTime, Integer, String, Text, case, column, delete, func, insert, or_, select, text, update, values
+from sqlalchemy import (
+    Boolean,
+    DateTime,
+    Integer,
+    String,
+    Text,
+    and_,
+    case,
+    column,
+    delete,
+    func,
+    insert,
+    literal,
+    or_,
+    select,
+    text,
+    union_all,
+    update,
+    values,
+)
 from sqlalchemy import cast as sa_cast
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError
@@ -42,6 +61,7 @@ from app.models.document import (
 )
 from app.models.operations import KbQosPolicy
 from app.models.outbox import KbOutboxEvent
+from app.models.release import KbBinding
 from app.models.taxonomy import KbTableMeta
 from app.pipelines.contracts import ChunkRecord
 from app.utils.evidence_text import encode_evidence_raw_text
@@ -871,22 +891,9 @@ async def get_ingest_slot_occupancy(
     *,
     clock: Clock = default_clock,
 ) -> tuple[int, int]:
-    """统计当前仍占槽位的活跃入库任务数 `(active_p1, active_p2)`（含未过期 RUNNING 租约与已投递/派发中 QUEUED）。"""
+    """以单条 SQL 语句快照统计当前活跃槽位 `(active_p1, active_p2)`（入库 RUNNING/已派发 QUEUED + 活跃回填 + 旁路任务租约）。"""
     now = normalize_clock_time(clock())
-    running_rows = (
-        await db.execute(
-            select(KbIngestRun.priority, func.count())
-            .where(
-                KbIngestRun.is_deleted == 0,
-                KbIngestRun.run_status == IngestRunStatus.RUNNING.value,
-                or_(
-                    KbIngestRun.lease_expires_at.is_(None),
-                    KbIngestRun.lease_expires_at > now,
-                ),
-            )
-            .group_by(KbIngestRun.priority),
-        )
-    ).all()
+    now_epoch = now.timestamp()
 
     newer = aliased(KbOutboxEvent)
     latest = (
@@ -898,22 +905,72 @@ async def get_ingest_slot_occupancy(
         )
         .exists()
     )
-    queued_dispatched_rows = (
-        await db.execute(
-            select(KbIngestRun.priority, func.count())
-            .select_from(KbOutboxEvent)
-            .join(KbIngestRun, KbIngestRun.run_uid == KbOutboxEvent.dispatch_run_uid)
-            .where(
-                KbIngestRun.is_deleted == 0,
-                KbIngestRun.run_status == IngestRunStatus.QUEUED.value,
-                KbOutboxEvent.event_type == OutboxEventType.DISPATCH_INGEST.value,
-                latest,
-                or_(
-                    KbOutboxEvent.target_status == OutboxTargetStatus.DELIVERED.value,
-                    (KbOutboxEvent.target_status == OutboxTargetStatus.IN_FLIGHT.value) & (KbOutboxEvent.locked_until > now),
+    dispatched_queued = (
+        select(KbOutboxEvent.id)
+        .where(
+            KbOutboxEvent.dispatch_run_uid == KbIngestRun.run_uid,
+            KbOutboxEvent.event_type == OutboxEventType.DISPATCH_INGEST.value,
+            latest,
+            or_(
+                KbOutboxEvent.target_status == OutboxTargetStatus.DELIVERED.value,
+                and_(
+                    KbOutboxEvent.target_status == OutboxTargetStatus.IN_FLIGHT.value,
+                    KbOutboxEvent.locked_until.is_not(None),
+                    KbOutboxEvent.locked_until > now,
                 ),
-            )
-            .group_by(KbIngestRun.priority),
+            ),
+        )
+        .exists()
+    )
+    run_slots = select(
+        KbIngestRun.priority.label("priority"),
+        literal(1).label("slot_unit"),
+    ).where(
+        KbIngestRun.is_deleted == 0,
+        or_(
+            and_(
+                KbIngestRun.run_status == IngestRunStatus.RUNNING.value,
+                KbIngestRun.lease_expires_at.is_not(None),
+                KbIngestRun.lease_expires_at > now,
+            ),
+            and_(
+                KbIngestRun.run_status == IngestRunStatus.QUEUED.value,
+                dispatched_queued,
+            ),
+        ),
+    )
+
+    bf_state = KbBinding.backfill_watermark_json
+    backfill_slots = select(
+        literal(QoSPriority.P2_BULK.value).label("priority"),
+        literal(1).label("slot_unit"),
+    ).where(
+        KbBinding.is_deleted == 0,
+        KbBinding.backfill_generation.is_not(None),
+        or_(
+            and_(
+                bf_state["status"].as_string() == "running",
+                func.coalesce(bf_state["lease_until"].as_float(), 0.0) > now_epoch,
+            ),
+            func.coalesce(bf_state["dispatch_until"].as_float(), 0.0) > now_epoch,
+        ),
+    )
+
+    side_lease_slots = select(
+        literal(QoSPriority.P2_BULK.value).label("priority"),
+        literal(1).label("slot_unit"),
+    ).where(
+        KbOutboxEvent.event_type == OutboxEventType.SIDE_TASK_LEASE.value,
+        KbOutboxEvent.dedup_key.like("side_lease:%"),
+        KbOutboxEvent.target_status == OutboxTargetStatus.IN_FLIGHT.value,
+        KbOutboxEvent.locked_until.is_not(None),
+        KbOutboxEvent.locked_until > now,
+    )
+
+    combined = union_all(run_slots, backfill_slots, side_lease_slots).subquery("active_ingest_slots")
+    rows = (
+        await db.execute(
+            select(combined.c.priority, func.count()).group_by(combined.c.priority),
         )
     ).all()
 
@@ -921,11 +978,421 @@ async def get_ingest_slot_occupancy(
         QoSPriority.P1_FASTTRACK.value: 0,
         QoSPriority.P2_BULK.value: 0,
     }
-    for priority_val, cnt in (*running_rows, *queued_dispatched_rows):
+    for priority_val, cnt in rows:
         key = str(priority_val or "")
         if key in counts:
             counts[key] += int(cnt or 0)
     return counts[QoSPriority.P1_FASTTRACK.value], counts[QoSPriority.P2_BULK.value]
+
+
+async def try_acquire_side_task_lease(
+    db: AsyncSession,
+    *,
+    lease_key: str,
+    task_name: str,
+    payload: dict[str, Any],
+    total_slots: int = 4,
+    reserved_p1_slots: int = 1,
+    lease_seconds: int = 120,
+    allow_reserved_override: bool = False,
+    enqueue_if_busy: bool = False,
+    tenant_id: str = "_system",
+    kb_id: str = "_scheduler",
+    doc_uid: str = "00000000-0000-0000-0000-000000000000",
+    build_uid: str | None = None,
+    clock: Clock = default_clock,
+) -> tuple[str | None, int, int]:
+    """在全局单锁 `(1802, 1)` 下为旁路后台任务预留共享 P2 槽位，避免侵占 P1 保留执行槽。"""
+    is_pg = await _is_postgresql(db)
+    if is_pg:
+        await db.execute(text("SELECT pg_advisory_xact_lock(1802, 1)"))
+
+    now = normalize_clock_time(clock())
+    now_ts = int(now.timestamp())
+    effective_total = max(1, int(total_slots))
+    effective_reserved_p1 = min(max(0, int(reserved_p1_slots)), max(0, effective_total - 1))
+    max_p2_slots = effective_total - effective_reserved_p1
+
+    active_p1, active_p2 = await get_ingest_slot_occupancy(db, clock=clock)
+    has_slot = allow_reserved_override or ((active_p1 + active_p2 < effective_total) and (active_p2 < max_p2_slots))
+
+    row_stmt = select(KbOutboxEvent).where(KbOutboxEvent.dedup_key == lease_key)
+    if is_pg:
+        row_stmt = row_stmt.with_for_update()
+    existing = (await db.execute(row_stmt)).scalar_one_or_none()
+
+    if (
+        existing is not None
+        and existing.target_status == OutboxTargetStatus.IN_FLIGHT.value
+        and existing.locked_until is not None
+        and normalize_clock_time(existing.locked_until) > now
+    ):
+        await db.commit()
+        return None, active_p1, active_p2
+
+    stored_payload = {"task": task_name, **payload}
+    if not has_slot:
+        if enqueue_if_busy:
+            if existing is None:
+                db.add(
+                    KbOutboxEvent(
+                        tenant_id=tenant_id,
+                        kb_id=kb_id,
+                        doc_uid=doc_uid,
+                        doc_version=1,
+                        build_uid=build_uid,
+                        dispatch_run_uid=None,
+                        dispatch_token=None,
+                        dedup_key=lease_key,
+                        event_type=OutboxEventType.SIDE_TASK_LEASE.value,
+                        payload_json=stored_payload,
+                        target_mask=0,
+                        done_mask=0,
+                        target_status=OutboxTargetStatus.PENDING.value,
+                        locked_until=None,
+                        next_retry_at=None,
+                        retry_count=0,
+                        create_time=now,
+                        update_time=now,
+                        create_timestamp=now_ts,
+                        update_timestamp=now_ts,
+                        is_deleted=0,
+                        status=1,
+                    ),
+                )
+            elif existing.target_status != OutboxTargetStatus.DELIVERED.value:
+                existing.target_status = OutboxTargetStatus.PENDING.value
+                existing.locked_until = None
+                existing.payload_json = stored_payload
+                existing.update_time = now
+                existing.update_timestamp = now_ts
+        await db.commit()
+        return None, active_p1, active_p2
+
+    token = generate_uuid7()
+    lease_until = now + timedelta(seconds=max(5, int(lease_seconds)))
+    if existing is None:
+        db.add(
+            KbOutboxEvent(
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                doc_uid=doc_uid,
+                doc_version=1,
+                build_uid=build_uid,
+                dispatch_run_uid=None,
+                dispatch_token=token,
+                dedup_key=lease_key,
+                event_type=OutboxEventType.SIDE_TASK_LEASE.value,
+                payload_json=stored_payload,
+                target_mask=0,
+                done_mask=0,
+                target_status=OutboxTargetStatus.IN_FLIGHT.value,
+                locked_until=lease_until,
+                next_retry_at=None,
+                retry_count=0,
+                create_time=now,
+                update_time=now,
+                create_timestamp=now_ts,
+                update_timestamp=now_ts,
+                is_deleted=0,
+                status=1,
+            ),
+        )
+    else:
+        existing.target_status = OutboxTargetStatus.IN_FLIGHT.value
+        existing.dispatch_token = token
+        existing.locked_until = lease_until
+        existing.payload_json = stored_payload
+        existing.update_time = now
+        existing.update_timestamp = now_ts
+    await db.commit()
+    return token, active_p1, active_p2 + 1
+
+
+async def claim_pending_side_task_leases(
+    db: AsyncSession,
+    *,
+    total_slots: int = 4,
+    reserved_p1_slots: int = 1,
+    lease_seconds: int = 120,
+    batch_size: int = 16,
+    clock: Clock = default_clock,
+) -> list[dict[str, Any]]:
+    """在全局单锁 `(1802, 1)` 下按空闲共享 P2 槽位认领延迟排队的旁路任务（如词库候选抽取）。"""
+    is_pg = await _is_postgresql(db)
+    if is_pg:
+        await db.execute(text("SELECT pg_advisory_xact_lock(1802, 1)"))
+
+    now = normalize_clock_time(clock())
+    now_ts = int(now.timestamp())
+    effective_total = max(1, int(total_slots))
+    effective_reserved_p1 = min(max(0, int(reserved_p1_slots)), max(0, effective_total - 1))
+    max_p2_slots = effective_total - effective_reserved_p1
+
+    active_p1, active_p2 = await get_ingest_slot_occupancy(db, clock=clock)
+    free_total = max(0, effective_total - (active_p1 + active_p2))
+    free_p2 = max(0, max_p2_slots - active_p2)
+    claim_limit = min(max(1, int(batch_size)), free_total, free_p2)
+    if claim_limit <= 0:
+        await db.commit()
+        return []
+
+    stmt = (
+        select(KbOutboxEvent)
+        .where(
+            KbOutboxEvent.event_type == OutboxEventType.SIDE_TASK_LEASE.value,
+            KbOutboxEvent.dedup_key.like("side_lease:%"),
+            KbOutboxEvent.target_status == OutboxTargetStatus.PENDING.value,
+            or_(KbOutboxEvent.next_retry_at.is_(None), KbOutboxEvent.next_retry_at <= now),
+        )
+        .order_by(KbOutboxEvent.id.asc())
+        .limit(claim_limit)
+    )
+    if is_pg:
+        stmt = stmt.with_for_update(skip_locked=True)
+
+    claimed_items: list[dict[str, Any]] = []
+    lease_until = now + timedelta(seconds=max(5, int(lease_seconds)))
+    for row in (await db.execute(stmt)).scalars().all():
+        token = generate_uuid7()
+        row.target_status = OutboxTargetStatus.IN_FLIGHT.value
+        row.dispatch_token = token
+        row.locked_until = lease_until
+        row.update_time = now
+        row.update_timestamp = now_ts
+        claimed_items.append(
+            {
+                "lease_key": str(row.dedup_key),
+                "dispatch_token": token,
+                "payload": dict(row.payload_json or {}),
+            },
+        )
+    await db.commit()
+    return claimed_items
+
+
+async def release_side_task_lease(
+    db: AsyncSession,
+    *,
+    lease_key: str,
+    dispatch_token: str | None = None,
+    completed: bool = True,
+    requeue: bool = False,
+    clock: Clock = default_clock,
+) -> bool:
+    """释放旁路任务共享槽位租约并触发事务内 pg_notify 即时唤醒派发器。"""
+    now = normalize_clock_time(clock())
+    now_ts = int(now.timestamp())
+    next_status = OutboxTargetStatus.DELIVERED.value if completed else (OutboxTargetStatus.PENDING.value if requeue else OutboxTargetStatus.RETRY_WAIT.value)
+    where_clauses: list[Any] = [
+        KbOutboxEvent.event_type == OutboxEventType.SIDE_TASK_LEASE.value,
+        KbOutboxEvent.dedup_key == lease_key,
+    ]
+    if dispatch_token is not None:
+        where_clauses.append(KbOutboxEvent.dispatch_token == dispatch_token)
+
+    result = cast(
+        CursorResult[Any],
+        await db.execute(
+            update(KbOutboxEvent)
+            .where(*where_clauses)
+            .values(
+                target_status=next_status,
+                locked_until=None,
+                update_time=now,
+                update_timestamp=now_ts,
+            )
+            .execution_options(synchronize_session=False),
+        ),
+    )
+    updated = (result.rowcount or 0) >= 1
+    if updated:
+        await notify_ingest_slot_freed_in_tx(db, lease_key)
+    await db.commit()
+    return updated
+
+
+async def claim_periodic_cadence_in_pg(
+    db: AsyncSession,
+    *,
+    cadence_key: str,
+    send_lease_seconds: float,
+    now_epoch: float | None = None,
+    clock: Clock = default_clock,
+) -> str | None:
+    """Redis 不可用或异常时的 PostgreSQL 跨副本周期调度短租约协调（防多副本双发与崩溃丢周期）。"""
+    is_pg = await _is_postgresql(db)
+    if is_pg:
+        await db.execute(text("SELECT pg_advisory_xact_lock(1802, 2)"))
+
+    now = normalize_clock_time(clock()) if now_epoch is None else normalize_clock_time(datetime.fromtimestamp(float(now_epoch), tz=now_tz()))
+    now_ts = int(now.timestamp())
+    dedup_key = f"periodic_cadence:{cadence_key}"
+
+    row_stmt = select(KbOutboxEvent).where(KbOutboxEvent.dedup_key == dedup_key)
+    if is_pg:
+        row_stmt = row_stmt.with_for_update()
+    row = (await db.execute(row_stmt)).scalar_one_or_none()
+
+    if row is not None:
+        if row.locked_until is not None and normalize_clock_time(row.locked_until) > now:
+            await db.commit()
+            return None
+        if row.next_retry_at is not None and normalize_clock_time(row.next_retry_at) > now:
+            await db.commit()
+            return None
+
+    token = generate_uuid7()
+    lease_until = now + timedelta(seconds=max(1.0, float(send_lease_seconds)))
+    if row is None:
+        db.add(
+            KbOutboxEvent(
+                tenant_id="_system",
+                kb_id="_scheduler",
+                doc_uid="00000000-0000-0000-0000-000000000000",
+                doc_version=1,
+                build_uid=None,
+                dispatch_run_uid=None,
+                dispatch_token=token,
+                dedup_key=dedup_key,
+                event_type=OutboxEventType.SIDE_TASK_LEASE.value,
+                payload_json={"cadence_key": cadence_key, "phase": "inflight"},
+                target_mask=0,
+                done_mask=0,
+                target_status=OutboxTargetStatus.IN_FLIGHT.value,
+                locked_until=lease_until,
+                next_retry_at=None,
+                retry_count=0,
+                create_time=now,
+                update_time=now,
+                create_timestamp=now_ts,
+                update_timestamp=now_ts,
+                is_deleted=0,
+                status=1,
+            ),
+        )
+    else:
+        row.dispatch_token = token
+        row.target_status = OutboxTargetStatus.IN_FLIGHT.value
+        row.locked_until = lease_until
+        row.payload_json = {"cadence_key": cadence_key, "phase": "inflight"}
+        row.update_time = now
+        row.update_timestamp = now_ts
+    await db.commit()
+    return token
+
+
+async def commit_periodic_cadence_in_pg(
+    db: AsyncSession,
+    *,
+    cadence_key: str,
+    token: str,
+    interval_seconds: float,
+    now_epoch: float | None = None,
+    clock: Clock = default_clock,
+) -> bool:
+    """周期任务发送成功后在 PG 提交完整周期冷却时间（按 token 围栏保护，绝不覆盖新持有者）。"""
+    is_pg = await _is_postgresql(db)
+    if is_pg:
+        await db.execute(text("SELECT pg_advisory_xact_lock(1802, 2)"))
+
+    now = normalize_clock_time(clock()) if now_epoch is None else normalize_clock_time(datetime.fromtimestamp(float(now_epoch), tz=now_tz()))
+    now_ts = int(now.timestamp())
+    dedup_key = f"periodic_cadence:{cadence_key}"
+    next_due = now + timedelta(seconds=max(1.0, float(interval_seconds)))
+
+    result = cast(
+        CursorResult[Any],
+        await db.execute(
+            update(KbOutboxEvent)
+            .where(
+                KbOutboxEvent.dedup_key == dedup_key,
+                KbOutboxEvent.dispatch_token == token,
+            )
+            .values(
+                target_status=OutboxTargetStatus.DELIVERED.value,
+                locked_until=None,
+                next_retry_at=next_due,
+                payload_json={"cadence_key": cadence_key, "phase": "committed"},
+                update_time=now,
+                update_timestamp=now_ts,
+            )
+            .execution_options(synchronize_session=False),
+        ),
+    )
+    await db.commit()
+    return (result.rowcount or 0) == 1
+
+
+async def release_periodic_cadence_in_pg(
+    db: AsyncSession,
+    *,
+    cadence_key: str,
+    token: str,
+    now_epoch: float | None = None,
+    clock: Clock = default_clock,
+) -> bool:
+    """周期任务发送失败或取消时按 token 原子撤销 PG 发送短租约。"""
+    is_pg = await _is_postgresql(db)
+    if is_pg:
+        await db.execute(text("SELECT pg_advisory_xact_lock(1802, 2)"))
+
+    now = normalize_clock_time(clock()) if now_epoch is None else normalize_clock_time(datetime.fromtimestamp(float(now_epoch), tz=now_tz()))
+    now_ts = int(now.timestamp())
+    dedup_key = f"periodic_cadence:{cadence_key}"
+
+    result = cast(
+        CursorResult[Any],
+        await db.execute(
+            update(KbOutboxEvent)
+            .where(
+                KbOutboxEvent.dedup_key == dedup_key,
+                KbOutboxEvent.dispatch_token == token,
+                KbOutboxEvent.target_status == OutboxTargetStatus.IN_FLIGHT.value,
+            )
+            .values(
+                target_status=OutboxTargetStatus.PENDING.value,
+                locked_until=None,
+                payload_json={"cadence_key": cadence_key, "phase": "released"},
+                update_time=now,
+                update_timestamp=now_ts,
+            )
+            .execution_options(synchronize_session=False),
+        ),
+    )
+    await db.commit()
+    return (result.rowcount or 0) == 1
+
+
+async def is_periodic_cadence_due_in_pg(
+    db: AsyncSession,
+    *,
+    cadence_key: str,
+    now_epoch: float | None = None,
+    clock: Clock = default_clock,
+) -> bool:
+    """只读检查 PG 周期调度记录是否已过冷却期。"""
+    now = normalize_clock_time(clock()) if now_epoch is None else normalize_clock_time(datetime.fromtimestamp(float(now_epoch), tz=now_tz()))
+    row = (
+        await db.execute(
+            select(KbOutboxEvent.locked_until, KbOutboxEvent.next_retry_at).where(
+                KbOutboxEvent.dedup_key == f"periodic_cadence:{cadence_key}",
+            ),
+        )
+    ).first()
+    if row is None:
+        return True
+    locked_until, next_retry_at = row
+    if locked_until is not None and normalize_clock_time(locked_until) > now:
+        return False
+    return not (next_retry_at is not None and normalize_clock_time(next_retry_at) > now)
+
+
+def now_tz() -> Any:
+    """返回标准 UTC 时区对象，避免函数内重复导入。"""
+    from datetime import UTC
+
+    return UTC
 
 
 async def claim_pending_ingest_outbox_unified(
@@ -991,7 +1458,6 @@ async def claim_pending_ingest_outbox_unified(
             .where(
                 KbIngestRun.priority == priority.value,
                 KbOutboxEvent.event_type == OutboxEventType.DISPATCH_INGEST.value,
-                KbOutboxEvent.update_time >= now - timedelta(minutes=5),
                 KbOutboxEvent.target_status.in_((OutboxTargetStatus.IN_FLIGHT.value, OutboxTargetStatus.DELIVERED.value)),
             )
             .group_by(KbOutboxEvent.tenant_id)
@@ -1078,8 +1544,8 @@ async def claim_pending_ingest_outbox_unified(
             await db.flush()
         return batch_claimed
 
-    # 1. P2 防饥饿老化保底：连续 P1 洪峰导致 active_p2 == 0 且存在等待超阈值的 P2 事件时，先放行 1 条共享槽位（不侵占 R 保留槽）。
-    if allow_bulk and free_total > 0 and free_p2 > 0 and active_p2 == 0 and p2_starvation_age_seconds > 0:
+    # 1. P2 防饥饿老化保底：存在空闲共享槽（free_p2 > 0）且有等待超阈值的 P2 事件时，先放行 1 条共享槽位（绝不侵占 R 保留槽；阈值=0 表示立即公平轮转 1 槽）。
+    if allow_bulk and free_total > 0 and free_p2 > 0:
         aged_cutoff = now - timedelta(seconds=int(p2_starvation_age_seconds))
         aged_p2 = await _claim_for_priority(QoSPriority.P2_BULK, 1, aged_before=aged_cutoff)
         if aged_p2:
@@ -1107,6 +1573,77 @@ async def claim_pending_ingest_outbox_unified(
 
     await db.commit()
     return claimed, active_p1, active_p2
+
+
+async def verify_ingest_dispatch_admission_in_tx(
+    db: AsyncSession,
+    *,
+    run_uid: str,
+    expected_dispatch_token: str,
+    now: datetime,
+    is_pg: bool,
+) -> tuple[bool, bool]:
+    """在 publication 域校验最新 DISPATCH_INGEST 派发凭证是否有效；若 IN_FLIGHT 已过期则回退 PENDING 并通知重排。"""
+    now_ts = int(now.timestamp())
+    outbox_stmt = (
+        select(KbOutboxEvent)
+        .where(
+            KbOutboxEvent.dispatch_run_uid == run_uid,
+            KbOutboxEvent.event_type == OutboxEventType.DISPATCH_INGEST.value,
+        )
+        .order_by(KbOutboxEvent.id.desc())
+        .limit(1)
+    )
+    if is_pg:
+        outbox_stmt = outbox_stmt.with_for_update()
+    latest = (await db.execute(outbox_stmt)).scalar_one_or_none()
+    token_matches = latest is not None and latest.dispatch_token == expected_dispatch_token
+    if not token_matches or latest is None:
+        return False, False
+
+    if latest.target_status == OutboxTargetStatus.DELIVERED.value:
+        return True, False
+
+    if latest.target_status == OutboxTargetStatus.IN_FLIGHT.value and latest.locked_until is not None and normalize_clock_time(latest.locked_until) > now:
+        return True, True
+
+    if latest.target_status == OutboxTargetStatus.IN_FLIGHT.value:
+        # 派发器发送后崩溃导致 IN_FLIGHT 过期且迟到消息到达：回退为 PENDING 等待 Guard-Channel 重新准入，严禁绕过容量上限。
+        latest.target_status = OutboxTargetStatus.PENDING.value
+        latest.locked_until = None
+        latest.update_time = now
+        latest.update_timestamp = now_ts
+        await notify_ingest_slot_freed_in_tx(db, run_uid)
+        return False, True
+    return False, False
+
+
+async def promote_inflight_ingest_dispatch_in_tx(
+    db: AsyncSession,
+    *,
+    run_uid: str,
+    expected_dispatch_token: str,
+    now: datetime,
+) -> None:
+    """在 publication 域将已被 Worker 抢先认领的有效 IN_FLIGHT 派发事件原子提升为 DELIVERED。"""
+    now_ts = int(now.timestamp())
+    await db.execute(
+        update(KbOutboxEvent)
+        .where(
+            KbOutboxEvent.dispatch_run_uid == run_uid,
+            KbOutboxEvent.event_type == OutboxEventType.DISPATCH_INGEST.value,
+            KbOutboxEvent.dispatch_token == expected_dispatch_token,
+            KbOutboxEvent.target_status == OutboxTargetStatus.IN_FLIGHT.value,
+        )
+        .values(
+            target_status=OutboxTargetStatus.DELIVERED.value,
+            done_mask=KbOutboxEvent.target_mask,
+            locked_until=None,
+            update_time=now,
+            update_timestamp=now_ts,
+        )
+        .execution_options(synchronize_session=False),
+    )
 
 
 async def settle_ingest_dispatch_claim(
@@ -1153,8 +1690,11 @@ async def settle_ingest_dispatch_claim(
             .execution_options(synchronize_session=False),
         ),
     )
+    updated = result.rowcount == 1
+    if updated and error_message is not None:
+        await notify_ingest_slot_freed_in_tx(db, event.run_uid)
     await db.commit()
-    return result.rowcount == 1
+    return updated
 
 
 async def settle_ingest_dispatch_claims_batch(
@@ -1232,8 +1772,12 @@ async def settle_ingest_dispatch_claims_batch(
             .execution_options(synchronize_session=False)
         )
         updated_ids = (await db.execute(stmt)).scalars().all()
+        updated_set = {int(eid) for eid in updated_ids}
+        for event, error_message in settlements:
+            if error_message is not None and int(event.event_id) in updated_set:
+                await notify_ingest_slot_freed_in_tx(db, event.run_uid)
         await db.commit()
-        return {int(eid) for eid in updated_ids}
+        return updated_set
 
     applied_ids: set[int] = set()
     for event, error_message in settlements:
@@ -1270,6 +1814,8 @@ async def settle_ingest_dispatch_claims_batch(
         )
         if (result.rowcount or 0) == 1:
             applied_ids.add(int(event.event_id))
+            if error_message is not None:
+                await notify_ingest_slot_freed_in_tx(db, event.run_uid)
     await db.commit()
     return applied_ids
 
@@ -2104,6 +2650,9 @@ __all__ = [
     "advance_outbox_target_delivery",
     "allocate_staging_build",
     "claim_pending_ingest_outbox_unified",
+    "claim_pending_side_task_leases",
+    "claim_periodic_cadence_in_pg",
+    "commit_periodic_cadence_in_pg",
     "count_build_chunk_evidences",
     "count_generation_chunk_evidences",
     "delete_active_pointer_for_generation_in_tx",
@@ -2112,11 +2661,15 @@ __all__ = [
     "discard_unreleased_build",
     "enqueue_outbox_event_in_tx",
     "get_ingest_slot_occupancy",
+    "is_periodic_cadence_due_in_pg",
     "mark_build_indexing",
     "notify_ingest_slot_freed_in_tx",
     "persist_backfill_artifacts_in_tx",
+    "promote_inflight_ingest_dispatch_in_tx",
     "prune_page_chunk_evidences_in_tx",
     "register_backfill_published_build_in_tx",
+    "release_periodic_cadence_in_pg",
+    "release_side_task_lease",
     "reopen_dead_outbox_target_in_tx",
     "replace_tag_facet_across_active_builds_in_tx",
     "replace_tag_facets_across_active_builds_in_tx",
@@ -2124,8 +2677,10 @@ __all__ = [
     "settle_ingest_dispatch_claim",
     "settle_ingest_dispatch_claims_batch",
     "stage_build_artifacts_in_tx",
+    "try_acquire_side_task_lease",
     "update_build_chunk_evidence_tags_in_tx",
     "update_build_metadata_in_tx",
     "upsert_active_pointer_for_generation_in_tx",
     "upsert_build_chunk_evidences_in_tx",
+    "verify_ingest_dispatch_admission_in_tx",
 ]

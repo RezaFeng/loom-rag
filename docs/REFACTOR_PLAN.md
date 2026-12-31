@@ -16,7 +16,7 @@
 
 | 决策 | 落地要求 | 首次证明 |
 | --- | --- | --- |
-| 模块化单体 | 共用代码库、镜像和发布版本。API、Celery Worker、Beat、PG 派发与对账进程独立启动。单机可以同机部署 | PR 02 从空环境启动，逐个重启进程 |
+| 模块化单体 | 共用代码库、镜像和发布版本。API、统一 Celery Worker 与轻量 PG 控制面进程（PR33 起吸收周期调度并退役独立 Beat）独立启动。单机可以同机部署 | PR 02 从空环境启动，PR 33 三容器收敛复验 |
 | 单一权威源 | PostgreSQL 管理业务状态、发布指针、事件、受控词库本体与（PR23 起）按 `build_uid` 隔离的在线切块证据表 `kb_chunk_evidences`。RustFS 管原件与不可变 `DocPack`/Parquet 冷产物。PR23 退役 OpenSearch 后由 Qdrant `v1.21.0` 单引擎承载稠密+稀疏双路召回与标量过滤，亿级规模通过 `HybridVectorStore` 按代际扩展分布式 Milvus。Redis 负责 Broker 与资源租约 | PR 03 并发写与 PR 07 索引重建，阶段 D 及 PR23 复验 |
 | 单一执行路径 | 所有上传、重解析、批量回填走相同的受理、认领与发布用例。HTTP 只限时观察结果。在线检索直接执行 | PR 05、06 的超时及重试实验 |
 | 两级执行职责 | Celery 管任务投递与进程调度。版本化配置经静态校验后由 Haystack 2.x 执行图内算子。PG 保存认领、恢复点和终态 | PR 06 杀 Worker 后恢复 |

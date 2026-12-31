@@ -11,8 +11,8 @@ from datetime import date, timedelta
 from typing import Any, cast
 
 from loguru import logger
+from sqlalchemy import and_, case, func, literal, literal_column, or_, select, text, update
 from sqlalchemy import cast as sa_cast
-from sqlalchemy import func, literal, literal_column, select, update
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError
@@ -57,6 +57,8 @@ from app.services.publication.mutations import (
     discard_unreleased_build,
     enqueue_outbox_event_in_tx,
     notify_ingest_slot_freed_in_tx,
+    promote_inflight_ingest_dispatch_in_tx,
+    verify_ingest_dispatch_admission_in_tx,
 )
 from app.utils.uuid_tools import generate_uuid7
 
@@ -597,6 +599,7 @@ async def claim_run(
     expected_doc_uid: str | None = None,
     expected_doc_version: int | None = None,
     expected_generation: int | None = None,
+    expected_dispatch_token: str | None = None,
     lease_ttl_seconds: int = 60,
     actor: str | None = None,
     trace_id: str | None = None,
@@ -611,6 +614,9 @@ async def claim_run(
     now_ts = int(now.timestamp())
     lease_expires_at = now + timedelta(seconds=lease_ttl_seconds)
     is_pg = await _is_postgresql(db)
+    if is_pg:
+        # PR33: 与 Guard-Channel 派发器保持一致的先全局锁 `(1802, 1)` 后行锁顺序，消除并发转换窗口并避免死锁。
+        await db.execute(text("SELECT pg_advisory_xact_lock(1802, 1)"))
 
     run_stmt = select(KbIngestRun).where(
         KbIngestRun.tenant_id == tenant_id,
@@ -677,6 +683,29 @@ async def claim_run(
             retryable=False,
             trace_id=trace_id,
         )
+
+    promote_inflight_outbox = False
+    if expected_dispatch_token is not None:
+        admitted_active, flag = await verify_ingest_dispatch_admission_in_tx(
+            db,
+            run_uid=run_uid,
+            expected_dispatch_token=expected_dispatch_token,
+            now=now,
+            is_pg=is_pg,
+        )
+        if not admitted_active:
+            if flag and auto_commit:
+                await db.commit()
+            return TransitionResult(
+                applied=False,
+                conflict_kind=TransitionConflictKind.STALE_EPOCH_FENCED,
+                reason="expired_or_revoked_dispatch_admission",
+                error_code="DISPATCH_ADMISSION_EXPIRED",
+                stage="claim_run",
+                retryable=False,
+                trace_id=trace_id,
+            )
+        promote_inflight_outbox = flag
 
     lineage = await evaluate_supersession_and_lineage(
         db,
@@ -745,6 +774,15 @@ async def claim_run(
             stage="claim_run",
             retryable=False,
             trace_id=trace_id,
+        )
+
+    if promote_inflight_outbox and expected_dispatch_token is not None:
+        # Worker 先于派发器回执提交到达时，委派 publication 域将有效 IN_FLIGHT 提升为 DELIVERED。
+        await promote_inflight_ingest_dispatch_in_tx(
+            db,
+            run_uid=run_uid,
+            expected_dispatch_token=expected_dispatch_token,
+            now=now,
         )
 
     build = await allocate_staging_build(
@@ -843,8 +881,18 @@ async def renew_lease_and_progress(
     elif progress_pct is not None:
         clamped_pct = max(0, min(100, int(progress_pct)))
         if is_pg:
+            safe_checkpoint_base = case(
+                (
+                    and_(
+                        KbIngestRun.checkpoint_json.is_not(None),
+                        func.jsonb_typeof(KbIngestRun.checkpoint_json) == "object",
+                    ),
+                    KbIngestRun.checkpoint_json,
+                ),
+                else_=sa_cast(literal("{}"), JSONB),
+            )
             checkpoint_expr = func.jsonb_set(
-                func.coalesce(KbIngestRun.checkpoint_json, sa_cast(literal("{}"), JSONB)),
+                safe_checkpoint_base,
                 literal_column("'{progress_pct}'::text[]"),
                 func.to_jsonb(clamped_pct),
                 True,
@@ -1192,7 +1240,7 @@ async def reclaim_expired_attempt(
             )
         ).scalar_one_or_none()
 
-    lease_expired = run.lease_expires_at is not None and normalize_clock_time(run.lease_expires_at) <= now
+    lease_expired = run.lease_expires_at is None or normalize_clock_time(run.lease_expires_at) <= now
     observed_crash_count = int(run.crash_count or 0)
 
     decision = evaluate_reclaim_attempt_contract(
@@ -1230,8 +1278,10 @@ async def reclaim_expired_attempt(
             KbIngestRun.run_epoch == expected_epoch,
             KbIngestRun.build_uid == expected_build_uid,
             KbIngestRun.crash_count == observed_crash_count,
-            KbIngestRun.lease_expires_at.is_not(None),
-            KbIngestRun.lease_expires_at <= now,
+            or_(
+                KbIngestRun.lease_expires_at.is_(None),
+                KbIngestRun.lease_expires_at <= now,
+            ),
         )
         .values(
             run_status=decision.next_run_status,
@@ -1873,7 +1923,7 @@ async def cancel_or_supersede_run(
         trace_id=trace_id,
         auto_commit=False,
     )
-    if current_status == IngestRunStatus.RUNNING.value:
+    if current_status in (IngestRunStatus.RUNNING.value, IngestRunStatus.QUEUED.value):
         await notify_ingest_slot_freed_in_tx(db, run_uid)
 
     if auto_commit:

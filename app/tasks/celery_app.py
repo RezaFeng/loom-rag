@@ -75,19 +75,41 @@ EXPECTED_QUEUE_REQUIRED_TASKS: dict[str, frozenset[str]] = {
     ),
 }
 
-# PR33: 退役独立 Celery Beat 容器，由 pg-dispatcher 统一承担周期任务投递与多副本防重。
+# PR33: 退役独立 Celery Beat 容器，由 pg-dispatcher 统一承担周期任务投递与多副本防重（校验器与调度器共用此唯一事实源）。
 PERIODIC_SCHEDULER_SPECS: dict[str, dict[str, Any]] = {
     "generation-backfill-10s": {
         "task": TASK_BACKFILL,
         "queue": QUEUE_P2_BULK,
         "interval_seconds": 10.0,
+        "interval_config_field": "KB_SCHEDULER_BACKFILL_INTERVAL_SECONDS",
+        "min_interval_seconds": 1.0,
     },
     "reconcile-orphan-objects-3600s": {
         "task": BEAT_TASK_RECONCILE_ORPHAN_OBJECTS,
         "queue": QUEUE_MAINTENANCE,
         "interval_seconds": 3600.0,
+        "interval_config_field": "KB_SCHEDULER_ORPHAN_GC_INTERVAL_SECONDS",
+        "min_interval_seconds": 60.0,
     },
 }
+
+
+def resolve_periodic_scheduler_specs(settings: Any | None = None) -> dict[str, dict[str, Any]]:
+    """从唯一事实源 PERIODIC_SCHEDULER_SPECS 解析当前生效的周期任务、目标队列与间隔秒数。"""
+    cfg = settings if settings is not None else get_config()
+    resolved: dict[str, dict[str, Any]] = {}
+    for name, spec in PERIODIC_SCHEDULER_SPECS.items():
+        default_interval = float(spec.get("interval_seconds") or 10.0)
+        min_interval = float(spec.get("min_interval_seconds") or 1.0)
+        cfg_field = str(spec.get("interval_config_field") or "").strip()
+        raw_interval = getattr(cfg, cfg_field, default_interval) if cfg_field else default_interval
+        resolved[name] = {
+            "task": str(spec.get("task") or "").strip(),
+            "queue": str(spec.get("queue") or "").strip(),
+            "interval_seconds": max(min_interval, float(raw_interval)),
+        }
+    return resolved
+
 
 _WORKER_LOOP_LOCK = threading.Lock()
 _WORKER_LOOP: asyncio.AbstractEventLoop | None = None
@@ -156,7 +178,7 @@ def build_task_queues(default_queue: str = QUEUE_MAINTENANCE) -> tuple[Queue, ..
 
 
 def create_celery_app() -> Celery:
-    """按应用配置创建并返回支持三级显式队列、显式任务路由、Beat 巡检调度与 JSON ID-only 序列化的 Celery 实例。"""
+    """按应用配置创建并返回支持三级显式队列、显式任务路由与 JSON ID-only 序列化的 Celery 实例（周期调度由 pg-dispatcher 承载）。"""
     settings = get_config()
     raw_default_queue = str(getattr(settings, "CELERY_TASK_QUEUE", QUEUE_MAINTENANCE) or "").strip()
     default_queue = raw_default_queue or QUEUE_MAINTENANCE
@@ -219,7 +241,7 @@ def validate_celery_topology(
     active_queues_by_worker: Mapping[str, Sequence[str]] | None = None,
     registered_tasks_by_worker: Mapping[str, Sequence[str]] | None = None,
 ) -> list[str]:
-    """校验 Celery 任务注册、显式路由、Beat 调度及在线 Worker 队列与远端任务覆盖一致性。
+    """校验 Celery 任务注册、显式路由、空 beat_schedule 与 PERIODIC_SCHEDULER_SPECS 及在线 Worker 覆盖一致性。
 
     Args:
         app_instance: 待校验的 Celery 实例；缺省使用模块全局 ``celery_app``。
@@ -264,7 +286,7 @@ def validate_celery_topology(
         )
 
     default_queue = str(target_app.conf.task_default_queue or "").strip()
-    for schedule_name, entry in sorted(PERIODIC_SCHEDULER_SPECS.items()):
+    for schedule_name, entry in sorted(resolve_periodic_scheduler_specs().items()):
         task_name = str(entry.get("task") or "").strip()
         if not task_name or task_name not in registered_tasks:
             errors.append(f"周期调度 {schedule_name} 指向未注册任务: {task_name or '<empty>'}")
@@ -384,6 +406,7 @@ __all__ = [
     "get_worker_loop",
     "on_worker_process_init",
     "on_worker_process_shutdown",
+    "resolve_periodic_scheduler_specs",
     "run_in_worker_loop",
     "validate_celery_topology",
 ]
