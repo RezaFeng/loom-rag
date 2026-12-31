@@ -891,14 +891,17 @@ async def run_backfill_batch(
     storage: RustFSClient,
     vector_store: HybridVectorStore,
     model_gateway: ModelGatewayClient,
+    binding_id: int,
+    dispatch_token: str,
     batch_size: int = 16,
     qos_governor: QoSGovernor | None = None,
-    binding_id: int | None = None,
-    dispatch_token: str | None = None,
 ) -> WatermarkCatchUpResult | None:
-    """从绑定表认领一页，进程退出后由下一轮重新认领过期工作。"""
+    """按派发器预留的 (binding_id, dispatch_token) 原子认领一页回填工作，严禁无凭证或跨绑定认领。"""
     if not 1 <= batch_size <= 100:
         raise ValueError("回填批次必须在 1..100 之间")
+    if isinstance(binding_id, bool) or not isinstance(binding_id, int) or binding_id <= 0 or not isinstance(dispatch_token, str) or not dispatch_token.strip():
+        raise ValueError("run_backfill_batch 必须提供有效 binding_id 与非空 dispatch_token")
+    cleaned_token = dispatch_token.strip()
 
     # 延迟导入：按需读取统一容量配置与单锁槽位占用，避免模块顶层耦合。
     from app.core.config import get_config
@@ -916,28 +919,22 @@ async def run_backfill_batch(
     effective_reserved_p1 = min(max(0, int(cfg.KB_INGEST_RESERVED_P1_SLOTS)), max(0, total_slots - 1))
     max_p2_slots = total_slots - effective_reserved_p1
     active_p1, active_p2 = await get_ingest_slot_occupancy(db)
-    has_free_p2 = (active_p1 + active_p2 < total_slots) and (active_p2 < max_p2_slots)
+    if (active_p1 + active_p2) > total_slots or active_p2 > max_p2_slots:
+        return None
 
     state = KbBinding.backfill_watermark_json
     claim_stmt = select(KbBinding).where(
+        KbBinding.id == int(binding_id),
         KbBinding.backfill_generation.is_not(None),
+        state["dispatch_token"].as_string() == cleaned_token,
+        func.coalesce(state["dispatch_until"].as_float(), 0.0) > now_epoch,
         or_(
             and_(state["status"].as_string() == "queued", func.coalesce(state["retry_at"].as_float(), 0) <= now_epoch),
             and_(state["status"].as_string() == "running", state["lease_until"].as_float() <= now_epoch),
         ),
     )
-    if binding_id is not None and dispatch_token is not None:
-        # 派发器已为指定 binding 签发短期预留令牌：仅认领匹配且尚未过期的绑定，防止迟到/重复消息越界。
-        claim_stmt = claim_stmt.where(
-            KbBinding.id == int(binding_id),
-            state["dispatch_token"].as_string() == dispatch_token,
-            func.coalesce(state["dispatch_until"].as_float(), 0.0) > now_epoch,
-        )
-    elif not has_free_p2:
-        # 共享 P2 槽已满时，仅允许认领已由 pg-dispatcher 预留 dispatch_until 的绑定，防止迟到/手工消息侵占 P1 保留槽。
-        claim_stmt = claim_stmt.where(func.coalesce(state["dispatch_until"].as_float(), 0.0) > now_epoch)
     binding = await db.scalar(
-        claim_stmt.order_by(KbBinding.update_time, KbBinding.id).limit(1).with_for_update(skip_locked=True).execution_options(populate_existing=True),
+        claim_stmt.limit(1).with_for_update(skip_locked=True).execution_options(populate_existing=True),
     )
     if binding is None:
         return None

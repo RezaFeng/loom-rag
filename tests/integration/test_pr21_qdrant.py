@@ -32,6 +32,7 @@ from app.services.catalog.service import create_knowledge_base
 from app.services.evidence.search import execute_retrieval
 from app.services.publication.indexer import build_chunk_doc_id
 from app.services.releases import run_backfill_batch
+from app.services.releases.backfill_lease import reserve_backfill_dispatch_slot
 from app.utils.sparse_encoder import encode_document_sparse_terms
 from app.utils.uuid_tools import generate_uuid7
 from tests.fakes import DeterministicEmbeddingGateway, InMemoryHybridVectorStore
@@ -196,11 +197,15 @@ def test_pr23_qdrant_single_engine_contract_and_evolution_in_memory(
                 )
                 assert resp.status_code == 200, resp.text
                 async with db_session.AsyncSessionLocal() as db:
+                    reserved, _, _ = await reserve_backfill_dispatch_slot(db)
+                    assert reserved is not None
                     batch = await run_backfill_batch(
                         db,
                         storage=storage,
                         vector_store=fake_vector_store,
                         model_gateway=fake_embedding,
+                        binding_id=reserved[0],
+                        dispatch_token=reserved[1],
                     )
                     assert batch is not None
                     assert batch.manifest_parity
@@ -446,16 +451,38 @@ async def _migrate() -> None:
                     if rev == 1:
                         async with factory() as db:
                             deferred = DeterministicEmbeddingGateway(fail_with=QoSDeferred("pool_recovery", retry_after_seconds=1))
-                            assert await run_backfill_batch(db, storage=storage, vector_store=vector_store, model_gateway=deferred) is None
+                            res1, _, _ = await reserve_backfill_dispatch_slot(db)
+                            assert res1 is not None
+                            assert (
+                                await run_backfill_batch(
+                                    db,
+                                    storage=storage,
+                                    vector_store=vector_store,
+                                    model_gateway=deferred,
+                                    binding_id=res1[0],
+                                    dispatch_token=res1[1],
+                                )
+                                is None
+                            )
                             watermark = (await api.get("/v1/releases/backfill")).json()["data"]["watermark"]
                             assert watermark["status"] == "queued"
                             assert watermark["error"] == "pool_recovery"
                             assert watermark["cursor"] == ""
                             assert "lease_until" not in watermark
-                            assert await run_backfill_batch(db, storage=storage, vector_store=vector_store, model_gateway=deferred) is None
+                            res2, _, _ = await reserve_backfill_dispatch_slot(db)
+                            assert res2 is None
                         await asyncio.sleep(1)
                     async with factory() as db:
-                        batch = await run_backfill_batch(db, storage=storage, vector_store=vector_store, model_gateway=DeterministicEmbeddingGateway())
+                        res3, _, _ = await reserve_backfill_dispatch_slot(db)
+                        assert res3 is not None
+                        batch = await run_backfill_batch(
+                            db,
+                            storage=storage,
+                            vector_store=vector_store,
+                            model_gateway=DeterministicEmbeddingGateway(),
+                            binding_id=res3[0],
+                            dispatch_token=res3[1],
+                        )
                         assert batch is not None
                         assert batch.manifest_parity
                     progress = (await api.get("/v1/releases/backfill")).json()["data"]

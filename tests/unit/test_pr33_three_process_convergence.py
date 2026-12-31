@@ -463,7 +463,6 @@ def test_pr33_ac04_periodic_scheduler_backfill_orphan_restart_defer_and_rollback
         try:
             # 1. 空库无待回填绑定 -> 回填静默 idle_no_binding；孤儿清理首次到点投递 1 次
             res1 = await pg_dispatcher_mod.run_periodic_scheduler_tick(
-                state={},
                 settings=cfg,
                 send_task_fn=_spy_send,
                 now_epoch=epoch_now,
@@ -472,16 +471,22 @@ def test_pr33_ac04_periodic_scheduler_backfill_orphan_restart_defer_and_rollback
             assert res1["orphan_gc"]["status"] == "dispatched"
             assert [(t, q) for t, q, _ in sent] == [(celery_module.BEAT_TASK_RECONCILE_ORPHAN_OBJECTS, celery_module.QUEUE_MAINTENANCE)]
 
-            # 释放第一次孤儿清理占用的槽位租约
-            from app.services.publication.mutations import release_side_task_lease
+            # Worker 兑换一次性 exec 凭证并释放第一次孤儿清理占用的槽位租约
+            from app.services.publication.mutations import (
+                _epoch_to_shanghai_naive,
+                claim_side_task_execution_lease,
+                release_side_task_lease,
+            )
 
+            t1_naive = _epoch_to_shanghai_naive(epoch_now + 1.0)
             async with fac() as db:
-                assert await release_side_task_lease(db, **sent[-1][2]) is True
+                gc_exec_tok = await claim_side_task_execution_lease(db, **sent[-1][2], clock=lambda: t1_naive)
+                assert gc_exec_tok is not None
+                assert await release_side_task_lease(db, lease_key=sent[-1][2]["lease_key"], dispatch_token=gc_exec_tok, clock=lambda: t1_naive) is True
 
-            # 2. 模拟 pg-dispatcher 重启（全新空 state={}）或第二副本并发 tick -> PG 单权威冷却下绝不重复投递孤儿清理
+            # 2. 模拟 pg-dispatcher 重启或第二副本并发 tick -> PG 单权威冷却下绝不重复投递孤儿清理
             epoch_now += 60.0
             res2 = await pg_dispatcher_mod.run_periodic_scheduler_tick(
-                state={},
                 settings=cfg,
                 send_task_fn=_spy_send,
                 now_epoch=epoch_now,
@@ -512,7 +517,6 @@ def test_pr33_ac04_periodic_scheduler_backfill_orphan_restart_defer_and_rollback
 
             fail_next["flag"] = True
             res_fail = await pg_dispatcher_mod.run_periodic_scheduler_tick(
-                state={},
                 settings=cfg,
                 send_task_fn=_spy_send,
                 now_epoch=epoch_now,
@@ -521,7 +525,6 @@ def test_pr33_ac04_periodic_scheduler_backfill_orphan_restart_defer_and_rollback
 
             fail_next["flag"] = False
             res_retry = await pg_dispatcher_mod.run_periodic_scheduler_tick(
-                state={},
                 settings=cfg,
                 send_task_fn=_spy_send,
                 now_epoch=epoch_now,
@@ -532,8 +535,6 @@ def test_pr33_ac04_periodic_scheduler_backfill_orphan_restart_defer_and_rollback
             assert bool(sent[-1][2].get("dispatch_token"))
 
             # 4. 4 个活跃任务打满池子 + 孤儿清理冷却到期 -> 退让满 300s 仍严格遵守 N1+N2 <= C 不超发；释放 1 槽后立即可借用空闲 P1 槽投递
-            from app.services.publication.mutations import _epoch_to_shanghai_naive
-
             epoch_now += 3601.0
             tick_now = _epoch_to_shanghai_naive(epoch_now)
             seeded_runs: list[str] = []
@@ -554,7 +555,6 @@ def test_pr33_ac04_periodic_scheduler_backfill_orphan_restart_defer_and_rollback
                 await db.commit()
 
             res_defer = await pg_dispatcher_mod.run_periodic_scheduler_tick(
-                state={},
                 settings=cfg,
                 send_task_fn=_spy_send,
                 max_orphan_defer_seconds=300.0,
@@ -566,7 +566,6 @@ def test_pr33_ac04_periodic_scheduler_backfill_orphan_restart_defer_and_rollback
             # 满载 4/4 超时后仍绝不突破 N1+N2<=4（仅登记 PENDING 让入库派发让渡 1 槽）
             epoch_now += 305.0
             res_still_full = await pg_dispatcher_mod.run_periodic_scheduler_tick(
-                state={},
                 settings=cfg,
                 send_task_fn=_spy_send,
                 max_orphan_defer_seconds=300.0,
@@ -582,7 +581,6 @@ def test_pr33_ac04_periodic_scheduler_backfill_orphan_restart_defer_and_rollback
                 await db.commit()
 
             res_force = await pg_dispatcher_mod.run_periodic_scheduler_tick(
-                state={},
                 settings=cfg,
                 send_task_fn=_spy_send,
                 max_orphan_defer_seconds=300.0,
@@ -924,8 +922,10 @@ def test_pr33_r2_p1_05_periodic_two_phase_cross_ttl_crash_pg_fallback_and_cancel
             async def _cancel_on_first(*_a: Any, **_kw: Any) -> str:
                 raise asyncio.CancelledError
 
-            with pytest.raises(asyncio.CancelledError):
-                await pg_dispatcher_mod.dispatch_pending_side_tasks_async(settings=cfg, send_task_fn=_cancel_on_first)
+            # 连续 6 次取消：未发送项绝不消耗 retry_count、绝不进入 DEAD，第 7 次全部正常补发
+            for _ in range(6):
+                with pytest.raises(asyncio.CancelledError):
+                    await pg_dispatcher_mod.dispatch_pending_side_tasks_async(settings=cfg, send_task_fn=_cancel_on_first)
 
             async with fac() as db:
                 rows = list(
@@ -939,7 +939,85 @@ def test_pr33_r2_p1_05_periodic_two_phase_cross_ttl_crash_pg_fallback_and_cancel
                 )
                 assert len(rows) == 2
                 assert all(r.target_status == OutboxTargetStatus.PENDING.value for r in rows)
+                assert all(int(r.retry_count) == 0 for r in rows)
                 assert await get_ingest_slot_occupancy(db, clock=lambda: now) == (0, 0)
+
+            dispatched_after_cancels: list[str] = []
+
+            async def _ok_send(task_name: str, *, kwargs: dict[str, Any] | None = None, queue: str, expires: Any = None, headers: Any = None) -> str:
+                del task_name, queue, expires, headers
+                dispatched_after_cancels.append(str((kwargs or {}).get("build_uid")))
+                return f"ok-{len(dispatched_after_cancels)}"
+
+            res_after = await pg_dispatcher_mod.dispatch_pending_side_tasks_async(settings=cfg, send_task_fn=_ok_send)
+            assert res_after["dispatched"] == 2
+            assert sorted(dispatched_after_cancels) == ["cancel-0", "cancel-1"]
+
+            # 4) 批次补偿中途第 2 条更新失败必须整体回滚（第 1 条不得部分提交至 PENDING）
+            from app.services.publication.mutations import rollback_unsent_side_task_leases_batch
+
+            async with fac() as db:
+                atom_tok_0, _, _ = await try_acquire_side_task_lease(
+                    db,
+                    lease_key="side_lease:lexicon:atom-0",
+                    task_name=celery_module.TASK_EXTRACT_LEXICON_CANDIDATES,
+                    payload={"build_uid": "atom-0"},
+                    total_slots=6,
+                    reserved_p1_slots=1,
+                    clock=lambda: now,
+                )
+                atom_tok_1, _, _ = await try_acquire_side_task_lease(
+                    db,
+                    lease_key="side_lease:lexicon:atom-1",
+                    task_name=celery_module.TASK_EXTRACT_LEXICON_CANDIDATES,
+                    payload={"build_uid": "atom-1"},
+                    total_slots=6,
+                    reserved_p1_slots=1,
+                    clock=lambda: now,
+                )
+            assert atom_tok_0 is not None
+            assert atom_tok_1 is not None
+
+            async with fac() as fail_db:
+                orig_execute = fail_db.execute
+                call_count = {"n": 0}
+
+                async def _fail_on_second(stmt: Any, *args: Any, **kwargs: Any) -> Any:
+                    call_count["n"] += 1
+                    if call_count["n"] == 2:
+                        raise RuntimeError("mid_batch_fail")
+                    return await orig_execute(stmt, *args, **kwargs)
+
+                monkeypatch.setattr(fail_db, "execute", _fail_on_second)
+                with pytest.raises(RuntimeError, match="mid_batch_fail"):
+                    await rollback_unsent_side_task_leases_batch(
+                        fail_db,
+                        items=[
+                            ("side_lease:lexicon:atom-0", atom_tok_0),
+                            ("side_lease:lexicon:atom-1", atom_tok_1),
+                        ],
+                        clock=lambda: now,
+                    )
+                await fail_db.rollback()
+
+            async with fac() as verify_db:
+                atom_rows = list(
+                    (
+                        await verify_db.execute(
+                            select(KbOutboxEvent)
+                            .where(KbOutboxEvent.dedup_key.in_(("side_lease:lexicon:atom-0", "side_lease:lexicon:atom-1")))
+                            .order_by(KbOutboxEvent.dedup_key.asc()),
+                        )
+                    )
+                    .scalars()
+                    .all(),
+                )
+                assert len(atom_rows) == 2
+                assert atom_rows[0].target_status == OutboxTargetStatus.IN_FLIGHT.value
+                assert atom_rows[0].dispatch_token == atom_tok_0
+                assert atom_rows[1].target_status == OutboxTargetStatus.IN_FLIGHT.value
+                assert atom_rows[1].dispatch_token == atom_tok_1
+                assert all(int(r.retry_count) == 0 for r in atom_rows)
         finally:
             await eng.dispose()
 
@@ -1109,7 +1187,11 @@ def test_pr33_r3_utc_tz_backfill_occupancy_redis_to_pg_failover_and_stale_supers
     import os
 
     from app.services.ingestion import mutations as ingestion_mutations_mod
-    from app.services.publication.mutations import release_side_task_lease
+    from app.services.publication.mutations import (
+        _epoch_to_shanghai_naive,
+        claim_side_task_execution_lease,
+        release_side_task_lease,
+    )
 
     # 1) TZ=UTC 子进程实测：运行中的 KbBinding (lease_until = time.time() + 900) 必须准确计入 active_p2 == 1
     tz_script = (
@@ -1165,19 +1247,20 @@ def test_pr33_r3_utc_tz_backfill_occupancy_redis_to_pg_failover_and_stale_supers
 
         try:
             r1 = await pg_dispatcher_mod.run_periodic_scheduler_tick(
-                state={},
                 settings=cfg,
                 send_task_fn=_spy_send,
                 now_epoch=t0,
             )
             assert r1["orphan_gc"]["status"] == "dispatched"
             assert len(sent_kwargs) == 1
+            t0_plus = _epoch_to_shanghai_naive(t0 + 0.5)
             async with fac() as db:
-                await release_side_task_lease(db, **sent_kwargs[-1])
+                exec_tok = await claim_side_task_execution_lease(db, **sent_kwargs[-1], clock=lambda: t0_plus)
+                assert exec_tok is not None
+                assert await release_side_task_lease(db, lease_key=sent_kwargs[-1]["lease_key"], dispatch_token=exec_tok, clock=lambda: t0_plus) is True
 
             # 1 秒后第二副本（无状态）tick：PG 单权威保持 cooldown，彻底消除双后端脑裂
             r2 = await pg_dispatcher_mod.run_periodic_scheduler_tick(
-                state={},
                 settings=cfg,
                 send_task_fn=_spy_send,
                 now_epoch=t0 + 1.0,
@@ -1246,7 +1329,7 @@ def test_pr33_r4_side_task_fencing_failure_requeue_c1_no_overadmit_and_delivery_
             assert tok1 is not None
             ran = {"count": 0}
 
-            async def _should_not_run() -> dict[str, Any]:
+            async def _should_not_run(_assert_active: Any) -> dict[str, Any]:
                 ran["count"] += 1
                 return {"ok": True}
 
@@ -1260,7 +1343,7 @@ def test_pr33_r4_side_task_fencing_failure_requeue_c1_no_overadmit_and_delivery_
             assert fenced_res["status"] == "fenced_expired_lease"
             assert ran["count"] == 0
 
-            async def _boom() -> dict[str, Any]:
+            async def _boom(_assert_active: Any) -> dict[str, Any]:
                 raise RuntimeError("transient lexicon error")
 
             with pytest.raises(RuntimeError, match="transient lexicon error"):
@@ -1578,3 +1661,423 @@ def test_pr33_r4_v2_rejection_v3_redrive_delete_version_rss_and_sigterm_bounded_
     elapsed = time_mod.monotonic() - t_start
     assert sig_proc.returncode == 0, f"stderr={sig_proc.stderr}"
     assert elapsed < 3.5, f"SIGTERM 有界退出耗时过长: {elapsed:.2f}s"
+
+
+def test_pr33_r5_side_task_mandatory_token_one_time_exec_lease_loss_cancel_and_expired_settle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PR33 R5 (R3-P1-01): 验证旁路任务强制凭证、一次性 exec 令牌杜绝重复执行、失租取消写入及过期结算拒收。"""
+    from app.services.publication.mutations import (
+        claim_side_task_execution_lease,
+        release_side_task_lease,
+        try_acquire_side_task_lease,
+    )
+    from app.tasks import ingest_tasks as ingest_tasks_mod
+
+    async def _run() -> None:
+        eng, fac = await _make_sqlite_session_factory(tmp_path, "r5_side_once")
+        monkeypatch.setattr(db_session, "AsyncSessionLocal", fac)
+        now = shanghai_now(naive=True)
+        try:
+            executed = {"count": 0}
+
+            async def _work_marker(_assert_active: Any) -> dict[str, Any]:
+                executed["count"] += 1
+                return {"executed": True}
+
+            # 1) 缺失或空凭证必须直接抛错且业务零执行
+            for bad_tok in (None, "", "   "):
+                with pytest.raises(ValueError, match="dispatch_token"):
+                    await ingest_tasks_mod._run_with_side_task_lease_fence(
+                        lease_key="side_lease:orphan_gc",
+                        dispatch_token=bad_tok,
+                        lease_seconds=300,
+                        requeue_on_failure=False,
+                        work_fn=_work_marker,
+                    )
+            assert executed["count"] == 0
+
+            # 2) 同一 dispatch_token 重复送达两个 Worker -> 仅 1 个兑换成功并执行业务
+            async with fac() as db:
+                tok, _, _ = await try_acquire_side_task_lease(
+                    db,
+                    lease_key="side_lease:lexicon:dup-1",
+                    task_name=celery_module.TASK_EXTRACT_LEXICON_CANDIDATES,
+                    payload={"build_uid": "dup-1"},
+                    total_slots=4,
+                    reserved_p1_slots=1,
+                    lease_seconds=120,
+                    clock=lambda: now,
+                )
+            assert tok is not None
+            r_first = await ingest_tasks_mod._run_with_side_task_lease_fence(
+                lease_key="side_lease:lexicon:dup-1",
+                dispatch_token=tok,
+                lease_seconds=120,
+                requeue_on_failure=True,
+                work_fn=_work_marker,
+            )
+            r_dup = await ingest_tasks_mod._run_with_side_task_lease_fence(
+                lease_key="side_lease:lexicon:dup-1",
+                dispatch_token=tok,
+                lease_seconds=120,
+                requeue_on_failure=True,
+                work_fn=_work_marker,
+            )
+            assert r_first == {"executed": True}
+            assert r_dup["status"] == "fenced_expired_lease"
+            assert executed["count"] == 1
+
+            # 3) 续租失效必须立即取消业务协程，中止后续写入且不标记 DELIVERED
+            async with fac() as db:
+                tok_lost, _, _ = await try_acquire_side_task_lease(
+                    db,
+                    lease_key="side_lease:lexicon:loss-1",
+                    task_name=celery_module.TASK_EXTRACT_LEXICON_CANDIDATES,
+                    payload={"build_uid": "loss-1"},
+                    total_slots=4,
+                    reserved_p1_slots=1,
+                    lease_seconds=120,
+                    clock=lambda: now,
+                )
+            assert tok_lost is not None
+            wrote_after_loss = {"flag": False}
+
+            async def _slow_work(_assert_active: Any) -> dict[str, Any]:
+                # 模拟执行途中租约被其他持有者替换
+                async with fac() as db2:
+                    ev_row = (await db2.execute(select(KbOutboxEvent).where(KbOutboxEvent.dedup_key == "side_lease:lexicon:loss-1"))).scalar_one()
+                    ev_row.dispatch_token = "ex:other-owner"
+                    await db2.commit()
+                await asyncio.sleep(5.0)
+                wrote_after_loss["flag"] = True
+                return {"ok": True}
+
+            res_lost = await ingest_tasks_mod._run_with_side_task_lease_fence(
+                lease_key="side_lease:lexicon:loss-1",
+                dispatch_token=tok_lost,
+                lease_seconds=120,
+                requeue_on_failure=True,
+                work_fn=_slow_work,
+                renew_interval_seconds=0.05,
+            )
+            assert res_lost["status"] == "aborted_lease_lost"
+            assert wrote_after_loss["flag"] is False
+            async with fac() as db:
+                ev_after = (await db.execute(select(KbOutboxEvent).where(KbOutboxEvent.dedup_key == "side_lease:lexicon:loss-1"))).scalar_one()
+                assert ev_after.dispatch_token == "ex:other-owner"
+                assert ev_after.target_status == OutboxTargetStatus.IN_FLIGHT.value
+
+            # 4) 过期凭证结算必须被拒收（locked_until <= now 返回 False）
+            async with fac() as db:
+                tok_exp, _, _ = await try_acquire_side_task_lease(
+                    db,
+                    lease_key="side_lease:lexicon:exp-1",
+                    task_name=celery_module.TASK_EXTRACT_LEXICON_CANDIDATES,
+                    payload={"build_uid": "exp-1"},
+                    total_slots=4,
+                    reserved_p1_slots=1,
+                    lease_seconds=30,
+                    clock=lambda: now,
+                )
+            assert tok_exp is not None
+            async with fac() as db:
+                exec_exp = await claim_side_task_execution_lease(
+                    db,
+                    lease_key="side_lease:lexicon:exp-1",
+                    dispatch_token=tok_exp,
+                    lease_seconds=30,
+                    clock=lambda: now + timedelta(seconds=1),
+                )
+            assert exec_exp is not None
+            async with fac() as db:
+                assert (
+                    await release_side_task_lease(
+                        db,
+                        lease_key="side_lease:lexicon:exp-1",
+                        dispatch_token=exec_exp,
+                        completed=True,
+                        clock=lambda: now + timedelta(seconds=60),
+                    )
+                    is False
+                )
+        finally:
+            await eng.dispose()
+
+    asyncio.run(_run())
+
+
+def test_pr33_r5_periodic_crash_before_cooldown_and_expired_short_lease_fencing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PR33 R5 (R3-P1-02/R3-P2-04): 验证取得槽位后周期提交前崩溃恢复绝不双发，以及无新持有者时过期短租约提交被拒。"""
+    from app.services.publication.mutations import (
+        _epoch_to_shanghai_naive,
+        claim_periodic_cadence_in_pg,
+        claim_side_task_execution_lease,
+        commit_periodic_cadence_in_pg,
+        release_side_task_lease,
+        try_acquire_side_task_lease,
+    )
+
+    async def _run() -> None:
+        eng, fac = await _make_sqlite_session_factory(tmp_path, "r5_periodic_crash")
+        monkeypatch.setattr(db_session, "AsyncSessionLocal", fac)
+        cfg = BaseConfig(
+            ENV="test",
+            REDIS_ENABLED=False,
+            KB_INGEST_TOTAL_SLOTS=4,
+            KB_INGEST_RESERVED_P1_SLOTS=1,
+            KB_SCHEDULER_ORPHAN_GC_INTERVAL_SECONDS=3600.0,
+        )
+        t0 = 1_700_000_000.0
+        t0_naive = _epoch_to_shanghai_naive(t0)
+        try:
+            # 1) 模拟调度器取得 15s 周期短租约 + 300s side_lease:orphan_gc，但在 commit_periodic_cadence_in_pg 前崩溃
+            async with fac() as db:
+                cadence_tok = await claim_periodic_cadence_in_pg(
+                    db,
+                    cadence_key="reconcile-orphan-objects-3600s",
+                    send_lease_seconds=15.0,
+                    now_epoch=t0,
+                )
+            assert cadence_tok is not None
+            async with fac() as db:
+                slot_tok, _, _ = await try_acquire_side_task_lease(
+                    db,
+                    lease_key="side_lease:orphan_gc",
+                    task_name=celery_module.BEAT_TASK_RECONCILE_ORPHAN_OBJECTS,
+                    payload={
+                        "queue": celery_module.QUEUE_MAINTENANCE,
+                        "cadence_key": "reconcile-orphan-objects-3600s",
+                        "cycle_id": cadence_tok,
+                        "interval_seconds": 3600.0,
+                    },
+                    total_slots=4,
+                    reserved_p1_slots=1,
+                    lease_seconds=300,
+                    clock=lambda: t0_naive,
+                )
+            assert slot_tok is not None
+
+            # T0 + 310s：15s 短租约与 300s 旁路租约均过期，但尚未完成；周期调度器绝不能重复开启第二个周期
+            sent_sends: list[dict[str, Any]] = []
+
+            async def _spy_send(task_name: str, *, kwargs: dict[str, Any] | None = None, queue: str, expires: Any = None, headers: Any = None) -> str:
+                del task_name, queue, expires, headers
+                sent_sends.append(dict(kwargs or {}))
+                return f"s-{len(sent_sends)}"
+
+            res_during_recovery = await pg_dispatcher_mod.run_periodic_scheduler_tick(
+                settings=cfg,
+                send_task_fn=_spy_send,
+                now_epoch=t0 + 310.0,
+            )
+            assert res_during_recovery["orphan_gc"]["status"] == "cooldown"
+            assert len(sent_sends) == 0
+
+            # 旁路补投器在 t0+310s 回收过期的 side_lease:orphan_gc 并投递 1 次，同时封闭本周期 3600s 冷却
+            t310_naive = _epoch_to_shanghai_naive(t0 + 310.0)
+            t315_naive = _epoch_to_shanghai_naive(t0 + 315.0)
+            rec_res = await pg_dispatcher_mod.dispatch_pending_side_tasks_async(
+                settings=cfg,
+                send_task_fn=_spy_send,
+                clock=lambda: t310_naive,
+            )
+            assert rec_res["dispatched"] == 1
+            assert len(sent_sends) == 1
+
+            # 模拟 Worker 兑换 ex: 凭证并在 t0+315s 完成结算
+            async with fac() as db:
+                exec_tok = await claim_side_task_execution_lease(db, **sent_sends[0], clock=lambda: t315_naive)
+                assert exec_tok is not None
+                assert exec_tok.startswith("ex:")
+                assert len(exec_tok) <= 36
+                assert (
+                    await release_side_task_lease(
+                        db,
+                        lease_key="side_lease:orphan_gc",
+                        dispatch_token=exec_tok,
+                        completed=True,
+                        clock=lambda: t315_naive,
+                    )
+                    is True
+                )
+
+            # 冷却期内（t0+3500s < t0+310+3600s）周期调度必须保持 cooldown，整个恢复周期严格仅发送 1 次
+            res_after_done = await pg_dispatcher_mod.run_periodic_scheduler_tick(
+                settings=cfg,
+                send_task_fn=_spy_send,
+                now_epoch=t0 + 3500.0,
+            )
+            assert res_after_done["orphan_gc"]["status"] == "cooldown"
+            assert len(sent_sends) == 1
+
+            # 超过下一次合法到期时间（t0+310+3601s）后应恢复正常派发下一周期
+            res_next_cycle = await pg_dispatcher_mod.run_periodic_scheduler_tick(
+                settings=cfg,
+                send_task_fn=_spy_send,
+                now_epoch=t0 + 310.0 + 3601.0,
+            )
+            assert res_next_cycle["orphan_gc"]["status"] == "dispatched"
+            assert len(sent_sends) == 2
+
+            # 2) R3-P2-04: 无新持有者时，过期发送短租约（>10s）仍必须被 commit_periodic_cadence_in_pg 拒绝
+            async with fac() as db:
+                bf_tok = await claim_periodic_cadence_in_pg(
+                    db,
+                    cadence_key="generation-backfill-10s",
+                    send_lease_seconds=10.0,
+                    now_epoch=t0,
+                )
+            assert bf_tok is not None
+            async with fac() as db:
+                committed_late = await commit_periodic_cadence_in_pg(
+                    db,
+                    cadence_key="generation-backfill-10s",
+                    token=bf_tok,
+                    interval_seconds=10.0,
+                    now_epoch=t0 + 11.0,
+                )
+            assert committed_late is False
+        finally:
+            await eng.dispose()
+
+    asyncio.run(_run())
+
+
+def test_pr33_r5_mandatory_backfill_credentials_and_broker_thread_budget(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PR33 R5 (R3-P2-02/R3-P2-03): 验证回填强制完整凭证拒绝劫持，以及持续阻塞时 Broker 守护线程数严守 <=16 上界。"""
+    import threading
+    import time as time_mod
+
+    from app.services.releases.backfill_lease import reserve_backfill_dispatch_slot
+    from app.services.releases.evolution import run_backfill_batch
+    from app.tasks import ingest_tasks as ingest_tasks_mod
+
+    async def _run() -> None:
+        eng, fac = await _make_sqlite_session_factory(tmp_path, "r5_bf_and_threads")
+        now = shanghai_now(naive=True)
+        try:
+            # 1) 两个绑定 A 与 B（C=1 下预留 B）：缺字段/空 token/错绑定/错 token/过期 token 均不得修改 B 的预留
+            async with fac() as db:
+                b_a = KbBinding(
+                    tenant_id="t-bf",
+                    kb_id="kb-a",
+                    active_release_code="rel-v1",
+                    active_generation=1,
+                    backfill_generation=2,
+                    backfill_watermark_json={"status": "queued", "retry_at": 0},
+                    create_time=now,
+                    update_time=now,
+                    create_timestamp=int(now.timestamp()),
+                    update_timestamp=int(now.timestamp()),
+                    is_deleted=0,
+                    status=1,
+                )
+                b_b = KbBinding(
+                    tenant_id="t-bf",
+                    kb_id="kb-b",
+                    active_release_code="rel-v1",
+                    active_generation=1,
+                    backfill_generation=2,
+                    backfill_watermark_json={"status": "queued", "retry_at": 0},
+                    create_time=now,
+                    update_time=now,
+                    create_timestamp=int(now.timestamp()),
+                    update_timestamp=int(now.timestamp()),
+                    is_deleted=0,
+                    status=1,
+                )
+                db.add_all([b_a, b_b])
+                await db.commit()
+                await db.refresh(b_a)
+                await db.refresh(b_b)
+                id_a, id_b = int(b_a.id), int(b_b.id)
+
+            async with fac() as db:
+                reserved, _, _ = await reserve_backfill_dispatch_slot(
+                    db,
+                    total_slots=1,
+                    reserved_p1_slots=0,
+                    dispatch_lease_seconds=30.0,
+                )
+            assert reserved is not None
+            res_id, res_tok = reserved
+            other_id = id_b if res_id == id_a else id_a
+
+            # 缺字段 / 空凭证直接抛 ValueError
+            with pytest.raises(ValueError, match="dispatch_token"):
+                await ingest_tasks_mod._backfill_job(binding_id=res_id, dispatch_token="")
+            with pytest.raises(ValueError, match="binding_id"):
+                await ingest_tasks_mod._backfill_job(binding_id=0, dispatch_token=res_tok)
+
+            dummy: Any = object()
+            # 错绑定 ID / 错 token 均返回 None 且不篡改原预留
+            async with fac() as db:
+                assert await run_backfill_batch(db, storage=dummy, vector_store=dummy, model_gateway=dummy, binding_id=other_id, dispatch_token=res_tok) is None
+                assert (
+                    await run_backfill_batch(db, storage=dummy, vector_store=dummy, model_gateway=dummy, binding_id=res_id, dispatch_token="wrong-tok") is None
+                )
+                row = (await db.execute(select(KbBinding).where(KbBinding.id == res_id))).scalar_one()
+                assert (row.backfill_watermark_json or {}).get("dispatch_token") == res_tok
+
+            # 过期 dispatch_until 返回 None
+            async with fac() as db:
+                row = (await db.execute(select(KbBinding).where(KbBinding.id == res_id))).scalar_one()
+                row.backfill_watermark_json = {**(row.backfill_watermark_json or {}), "dispatch_until": time_mod.time() - 5.0}
+                await db.commit()
+            async with fac() as db:
+                assert await run_backfill_batch(db, storage=dummy, vector_store=dummy, model_gateway=dummy, binding_id=res_id, dispatch_token=res_tok) is None
+
+            # 同一 (binding_id, dispatch_token) 被合法消费 1 次后，重复消息必须返回 None
+            from app.services.releases import evolution as evolution_mod
+
+            async with fac() as db:
+                row = (await db.execute(select(KbBinding).where(KbBinding.id == res_id))).scalar_one()
+                row.backfill_watermark_json = {**(row.backfill_watermark_json or {}), "dispatch_until": time_mod.time() + 60.0}
+                await db.commit()
+
+            async def _stub_page(*_a: Any, **_kw: Any) -> Any:
+                return {"stub_ok": True}
+
+            monkeypatch.setattr(evolution_mod, "_process_backfill_page", _stub_page)
+            async with fac() as db:
+                first_claim = await run_backfill_batch(db, storage=dummy, vector_store=dummy, model_gateway=dummy, binding_id=res_id, dispatch_token=res_tok)
+            assert first_claim == {"stub_ok": True}
+            async with fac() as db:
+                dup_claim = await run_backfill_batch(db, storage=dummy, vector_store=dummy, model_gateway=dummy, binding_id=res_id, dispatch_token=res_tok)
+            assert dup_claim is None
+
+            # 2) R3-P2-03: 连续两轮各 16 个无限阻塞的 Broker 调用超时后，存活 loom-broker-daemon 线程数严守 <=16
+            gate = threading.Event()
+            try:
+                monkeypatch.setattr(pg_dispatcher_mod.celery_app, "send_task", lambda *_a, **_kw: gate.wait())
+                for _round in range(2):
+                    results = await asyncio.gather(
+                        *(
+                            pg_dispatcher_mod.send_celery_task(
+                                "loom_rag.ingest.run_document",
+                                kwargs={},
+                                queue="p1_fasttrack",
+                                timeout_seconds=0.15,
+                            )
+                            for _ in range(pg_dispatcher_mod._BROKER_THREAD_LIMIT)
+                        ),
+                        return_exceptions=True,
+                    )
+                    assert all(isinstance(r, ConnectionError) for r in results)
+                    live_broker_threads = [t for t in threading.enumerate() if t.name == "loom-broker-daemon" and t.is_alive()]
+                    assert len(live_broker_threads) <= pg_dispatcher_mod._BROKER_THREAD_LIMIT
+            finally:
+                gate.set()
+                await asyncio.sleep(0.05)
+        finally:
+            await eng.dispose()
+
+    asyncio.run(_run())

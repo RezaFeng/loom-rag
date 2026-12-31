@@ -22,6 +22,7 @@ from app.pipelines.templates import DEFAULT_RELEASE_DEFINITION
 from app.services.publication.cleanup import cleanup_build_artifacts
 from app.services.publication.indexer import build_chunk_doc_id, index_and_verify_build
 from app.services.publication.transitions import publish_verified_build, verify_build_index
+from app.services.releases.backfill_lease import reserve_backfill_dispatch_slot
 from app.services.releases.evolution import run_backfill_batch
 from tests.fakes import DeterministicEmbeddingGateway, InMemoryHybridVectorStore, deterministic_unit_vector
 from tests.fixtures.pr01_baseline import load_baseline_markdown_v1, load_baseline_native_chinese_pdf_bytes
@@ -739,11 +740,17 @@ def test_pr23_ac04_docpack_backfill_resume_concurrent_writes_and_cas_switch(isol
         # 4. 模拟中途执行一轮（batch_size=1）后中断，再并发上传 v2、修改标签、删除 d2
         async def _tick(limit: int = 1) -> Any:
             async with db_session.AsyncSessionLocal() as db:
+                reserved, _, _ = await reserve_backfill_dispatch_slot(db)
+                if reserved is None:
+                    return None
+                bid, tok = reserved
                 return await run_backfill_batch(
                     db,
                     storage=app.state.rustfs_client,
                     vector_store=store,
                     model_gateway=embed,
+                    binding_id=bid,
+                    dispatch_token=tok,
                     batch_size=limit,
                 )
 

@@ -18,6 +18,7 @@ from app.models.release import KbBinding
 from app.services.publication.mutations import (
     get_ingest_slot_occupancy,
     notify_ingest_slot_freed_in_tx,
+    release_periodic_cadence_in_tx,
 )
 from app.utils.uuid_tools import generate_uuid7
 
@@ -132,7 +133,46 @@ async def release_backfill_dispatch_slot(
     return True
 
 
+async def rollback_backfill_periodic_dispatch_in_pg(
+    db: AsyncSession,
+    *,
+    binding_id: int,
+    binding_token: str,
+    cadence_token: str,
+    now_epoch: float | None = None,
+    clock: Clock = default_clock,
+) -> None:
+    """在单事务（固定锁序 1802,1 -> 1802,2）内原子撤销回填槽位预留与周期发送短租约，避免跨会话部分回滚。"""
+    is_pg = _is_pg(db)
+    if is_pg:
+        await db.execute(text("SELECT pg_advisory_xact_lock(1802, 1)"))
+
+    stmt = select(KbBinding).where(KbBinding.id == int(binding_id))
+    if is_pg:
+        stmt = stmt.with_for_update()
+    binding = await db.scalar(stmt)
+    if binding is not None:
+        progress = dict(binding.backfill_watermark_json or {})
+        if progress.get("dispatch_token") == binding_token:
+            progress.pop("dispatch_token", None)
+            progress.pop("dispatch_until", None)
+            binding.backfill_watermark_json = progress
+            await notify_ingest_slot_freed_in_tx(db, f"backfill:{binding_id}")
+
+    if str(cadence_token or "").strip():
+        await release_periodic_cadence_in_tx(
+            db,
+            cadence_key="generation-backfill-10s",
+            token=str(cadence_token).strip(),
+            now_epoch=now_epoch,
+            clock=clock,
+        )
+
+    await db.commit()
+
+
 __all__ = [
     "release_backfill_dispatch_slot",
     "reserve_backfill_dispatch_slot",
+    "rollback_backfill_periodic_dispatch_in_pg",
 ]

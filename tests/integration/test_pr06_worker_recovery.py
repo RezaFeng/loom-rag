@@ -1515,3 +1515,211 @@ def test_pr33_claim_run_advisory_lock_wait_across_dispatch_ttl_fences_stale_toke
         asyncio.run(_run())
     finally:
         asyncio.run(engine.dispose())
+
+
+def test_pr33_real_pg_side_task_duplicate_token_executes_once_and_late_settle_fenced(
+    pr06_infra: tuple[BaseConfig, RustFSClient],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PR33 R3-P1-01/R3-P1-02 真实 PG 回归：同凭证双 Worker 仅执行 1 次、失租取消、过期结算拒收与周期崩溃恢复单执行。"""
+    from sqlalchemy import text as sa_text
+
+    from app.db import session as db_session
+    from app.services.publication.mutations import (
+        _epoch_to_shanghai_naive,
+        claim_periodic_cadence_in_pg,
+        claim_side_task_execution_lease,
+        release_side_task_lease,
+        try_acquire_side_task_lease,
+    )
+    from app.tasks import ingest_tasks as ingest_tasks_mod
+    from app.tasks import pg_dispatcher as pg_dispatcher_mod
+
+    del pr06_infra
+    engine, session_factory = _make_pg_session_factory(PG_TEST_DB)
+    monkeypatch.setattr(db_session, "AsyncSessionLocal", session_factory)
+
+    async def _run() -> None:
+        # 1) 同 dispatch_token 双 Worker 并发进入 _run_with_side_task_lease_fence -> 业务严格执行 1 次，exec 令牌符合 VARCHAR(36)
+        lease_key = f"side_lease:lexicon:pg-dup-{generate_uuid7()}"
+        async with session_factory() as db:
+            dispatch_tok, _, _ = await try_acquire_side_task_lease(
+                db,
+                lease_key=lease_key,
+                task_name="loom_rag.lexicon.extract_document_candidates",
+                payload={"build_uid": lease_key},
+                total_slots=4,
+                reserved_p1_slots=1,
+                lease_seconds=120,
+            )
+        assert dispatch_tok is not None
+
+        barrier = asyncio.Barrier(2)
+        executed = {"count": 0}
+
+        async def _worker_fence() -> dict[str, Any]:
+            await barrier.wait()
+
+            async def _work(_assert_active: Any) -> dict[str, Any]:
+                executed["count"] += 1
+                await asyncio.sleep(0.05)
+                return {"executed": True}
+
+            return await ingest_tasks_mod._run_with_side_task_lease_fence(
+                lease_key=lease_key,
+                dispatch_token=dispatch_tok,
+                lease_seconds=120,
+                requeue_on_failure=True,
+                work_fn=_work,
+            )
+
+        r1, r2 = await asyncio.gather(_worker_fence(), _worker_fence())
+        assert executed["count"] == 1, f"同派发凭证并发双 Worker 仅允许执行 1 次: {(r1, r2)}"
+        assert sorted(str(r.get("status", "ok")) for r in (r1, r2)) == ["fenced_expired_lease", "ok"]
+
+        async with session_factory() as db:
+            row_done = (await db.execute(select(KbOutboxEvent).where(KbOutboxEvent.dedup_key == lease_key))).scalar_one()
+            assert row_done.target_status == OutboxTargetStatus.DELIVERED.value
+            assert row_done.dispatch_token is not None
+            assert row_done.dispatch_token.startswith("ex:")
+            assert len(row_done.dispatch_token) == 35
+
+        # 2) 真 PG 失租取消：续租发现租约被替换后立即中止业务，禁止执行失租后写入
+        loss_key = f"side_lease:lexicon:pg-loss-{generate_uuid7()}"
+        async with session_factory() as db:
+            loss_tok, _, _ = await try_acquire_side_task_lease(
+                db,
+                lease_key=loss_key,
+                task_name="loom_rag.lexicon.extract_document_candidates",
+                payload={"build_uid": loss_key},
+                total_slots=4,
+                reserved_p1_slots=1,
+                lease_seconds=120,
+            )
+        assert loss_tok is not None
+        post_loss_write = {"happened": False}
+
+        async def _slow_pg_work(_assert_active: Any) -> dict[str, Any]:
+            async with session_factory() as steal_db:
+                row = (await steal_db.execute(select(KbOutboxEvent).where(KbOutboxEvent.dedup_key == loss_key))).scalar_one()
+                row.dispatch_token = "ex:00000000000000000000000000000001"
+                await steal_db.commit()
+            await asyncio.sleep(3.0)
+            post_loss_write["happened"] = True
+            return {"ok": True}
+
+        res_loss = await ingest_tasks_mod._run_with_side_task_lease_fence(
+            lease_key=loss_key,
+            dispatch_token=loss_tok,
+            lease_seconds=120,
+            requeue_on_failure=True,
+            work_fn=_slow_pg_work,
+            renew_interval_seconds=0.05,
+        )
+        assert res_loss["status"] == "aborted_lease_lost"
+        assert post_loss_write["happened"] is False
+
+        # 3) 真 PG 过期 ex: 凭证结算必须被拒收，有效期内仅允许结算 1 次
+        exp_key = f"side_lease:lexicon:pg-exp-{generate_uuid7()}"
+        async with session_factory() as db:
+            exp_dispatch_tok, _, _ = await try_acquire_side_task_lease(
+                db,
+                lease_key=exp_key,
+                task_name="loom_rag.lexicon.extract_document_candidates",
+                payload={"build_uid": exp_key},
+                total_slots=4,
+                reserved_p1_slots=1,
+                lease_seconds=120,
+            )
+        assert exp_dispatch_tok is not None
+        async with session_factory() as db:
+            exec_tok = await claim_side_task_execution_lease(db, lease_key=exp_key, dispatch_token=exp_dispatch_tok, lease_seconds=120)
+        assert exec_tok is not None
+        assert exec_tok.startswith("ex:")
+        async with session_factory() as db:
+            assert await release_side_task_lease(db, lease_key=exp_key, dispatch_token=exp_dispatch_tok, completed=True) is False
+            future_expired = normalize_clock_time(default_clock()) + timedelta(seconds=300)
+            assert await release_side_task_lease(db, lease_key=exp_key, dispatch_token=exec_tok, completed=True, clock=lambda: future_expired) is False
+            assert await release_side_task_lease(db, lease_key=exp_key, dispatch_token=exec_tok, completed=True) is True
+            assert await release_side_task_lease(db, lease_key=exp_key, dispatch_token=exec_tok, completed=True) is False
+
+        # 4) 真 PG 周期提交前崩溃恢复：两独立会话验证仅恢复执行 1 次，且仅在满 3600s 冷却后进入下个周期
+        cfg_pg = BaseConfig(
+            ENV="test",
+            REDIS_ENABLED=False,
+            KB_INGEST_TOTAL_SLOTS=4,
+            KB_INGEST_RESERVED_P1_SLOTS=1,
+            KB_SCHEDULER_ORPHAN_GC_INTERVAL_SECONDS=3600.0,
+        )
+        t0 = 1_750_000_000.0
+        t0_naive = _epoch_to_shanghai_naive(t0)
+        t310_naive = _epoch_to_shanghai_naive(t0 + 310.0)
+        t315_naive = _epoch_to_shanghai_naive(t0 + 315.0)
+        async with session_factory() as db:
+            await db.execute(
+                sa_text("DELETE FROM kb_outbox_events WHERE dedup_key IN ('side_lease:orphan_gc', 'periodic_cadence:reconcile-orphan-objects-3600s')"),
+            )
+            await db.commit()
+        async with session_factory() as s_sched1:
+            cad_tok = await claim_periodic_cadence_in_pg(
+                s_sched1,
+                cadence_key="reconcile-orphan-objects-3600s",
+                send_lease_seconds=15.0,
+                now_epoch=t0,
+            )
+        assert cad_tok is not None
+        async with session_factory() as s_sched1_slot:
+            gc_slot, _, _ = await try_acquire_side_task_lease(
+                s_sched1_slot,
+                lease_key="side_lease:orphan_gc",
+                task_name="loom_rag.reconcile_orphan_objects",
+                payload={
+                    "queue": "maintenance",
+                    "cadence_key": "reconcile-orphan-objects-3600s",
+                    "cycle_id": cad_tok,
+                    "interval_seconds": 3600.0,
+                },
+                total_slots=4,
+                reserved_p1_slots=1,
+                lease_seconds=300,
+                clock=lambda: t0_naive,
+            )
+        assert gc_slot is not None
+
+        sent_pg: list[dict[str, Any]] = []
+
+        async def _spy_pg_send(task_name: str, *, kwargs: dict[str, Any] | None = None, queue: str, expires: Any = None, headers: Any = None) -> str:
+            del task_name, queue, expires, headers
+            sent_pg.append(dict(kwargs or {}))
+            return f"pg-send-{len(sent_pg)}"
+
+        # Scheduler 2 在恢复前巡检：仍为 cooldown，不开启重复周期
+        tick_before = await pg_dispatcher_mod.run_periodic_scheduler_tick(settings=cfg_pg, send_task_fn=_spy_pg_send, now_epoch=t0 + 310.0)
+        assert tick_before["orphan_gc"]["status"] == "cooldown"
+        assert len(sent_pg) == 0
+
+        # 旁路补投器在 t0+310s 恢复投递 1 次并由 Worker 在 t0+315s 结算
+        rec_pg = await pg_dispatcher_mod.dispatch_pending_side_tasks_async(settings=cfg_pg, send_task_fn=_spy_pg_send, clock=lambda: t310_naive)
+        assert rec_pg["dispatched"] == 1
+        assert len(sent_pg) == 1
+        async with session_factory() as s_worker:
+            gc_exec = await claim_side_task_execution_lease(s_worker, **sent_pg[0], clock=lambda: t315_naive)
+            assert gc_exec is not None
+            assert gc_exec.startswith("ex:")
+            assert (
+                await release_side_task_lease(s_worker, lease_key="side_lease:orphan_gc", dispatch_token=gc_exec, completed=True, clock=lambda: t315_naive)
+                is True
+            )
+
+        # 冷却期内保持 cooldown，超过 t0+310+3600s 后恢复派发下一合法周期
+        tick_mid = await pg_dispatcher_mod.run_periodic_scheduler_tick(settings=cfg_pg, send_task_fn=_spy_pg_send, now_epoch=t0 + 3500.0)
+        assert tick_mid["orphan_gc"]["status"] == "cooldown"
+        assert len(sent_pg) == 1
+        tick_next = await pg_dispatcher_mod.run_periodic_scheduler_tick(settings=cfg_pg, send_task_fn=_spy_pg_send, now_epoch=t0 + 310.0 + 3601.0)
+        assert tick_next["orphan_gc"]["status"] == "dispatched"
+        assert len(sent_pg) == 2
+
+    try:
+        asyncio.run(_run())
+    finally:
+        asyncio.run(engine.dispose())
