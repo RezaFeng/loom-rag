@@ -142,6 +142,7 @@ def pr05_pg_and_rustfs(tmp_path_factory: pytest.TempPathFactory) -> Generator[tu
         QDRANT_URL=QDRANT_URL,
         KB_UPLOAD_TEMP_DIR=str(upload_tmp_dir),
         KB_VISION_PROVIDERS=[],
+        VISION_LOCAL_OCR_ENABLED=False,
     )
     storage = RustFSClient.from_settings(settings)
     asyncio.run(_ensure_rustfs_buckets(storage))

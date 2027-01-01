@@ -132,6 +132,7 @@ def _make_settings(*, vision_providers: list[str] | None = None, max_vision_page
         QDRANT_URL=QDRANT_URL,
         REDIS_ENABLED=False,
         KB_VISION_PROVIDERS=list(vision_providers or []),
+        VISION_LOCAL_OCR_ENABLED=False,
         MODEL_VISION_MAX_PAGES_PER_DOC=max_vision_pages,
         MODEL_GATEWAY_BASE_URL="",
         KB_LLM_TAGGING_ENABLED=False,

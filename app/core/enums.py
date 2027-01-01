@@ -69,6 +69,7 @@ class CircuitCompartment(StrEnum):
     VISION_PADDLEOCR = "vision_paddleocr"
     VISION_MINERU = "vision_mineru"
     VISION_QWEN_VLM = "vision_qwen_vlm"
+    VISION_LOCAL_OCR = "vision_local_ocr"
     LLM_TAGGING = "llm_tagging"
     EMBEDDING = "embedding"
     RERANKER = "reranker"
@@ -89,6 +90,7 @@ class VisionProviderKind(StrEnum):
     PADDLEOCR = "paddleocr"
     MINERU = "mineru"
     QWEN_VLM = "qwen_vlm"
+    LOCAL_OCR = "local_ocr"
 
 
 # --- 业务域标识与状态机通用枚举 ---

@@ -34,6 +34,7 @@
 | [PR23 Qdrant 单引擎收口与 OpenSearch 彻底退役](PR23-qdrant-single-engine-cutover.md) | 21、22 | 收口为 Qdrant `v1.21.0` 稠密+稀疏单引擎与 PG 在线证据表，抽象 `HybridVectorStore`，彻底清理 OpenSearch |
 | [PR24 零硬编码业务标签分类、受控词库闭环与智能体分面发现](PR24-configurable-taxonomy-agent-facets.md) | 11、23 | 清除源码行业硬编码，落地数据库驱动标签/同义词包闭环，向上游智能体暴露标签地图与布尔分面过滤 |
 | [PR25 原生 PDF 解析加固、无特权检索主链路收口与在线检索低延迟优化](PR25-parsing-retrieval-hardening.md) | 16、19、23、24 | 双栏 XY-Cut/三线表/续表加固、乱码与低内存探针、退役 `recall.anchor`/`ExactAnchor`、默认链路减法、纯净等权 DBSF、语言级稀疏编码与低延迟优化 |
+| [PR27 免费开源纯 CPU ONNX PDF 解析管线与默认开启本地 RapidOCR 兜底（无 OpenVINO）](PR27-cpu-onnx-pdf-and-local-ocr.md) | 15、16、25、26 | `pypdfium2 + PP_DOC_LAYOUTV2 + SLANet_plus` 零 OCR 数字 PDF 解析、退役 `_extract_controlled_three_line_tables`、默认开启 `LocalRapidOCRProvider`（纯 ONNX Runtime、严格 GPU 互斥、复用队列治理） |
 
 各项初始状态为 UNVERIFIED。单机探针、替身故障回放和容量验收分别记录。用 [PR 证据表](TEMPLATE.md) 绑定提交、版本、命令、原始记录与缺口。PR22 的支持矩阵按实际通过的部署组合发布。
 

@@ -235,6 +235,7 @@ def _make_settings(
         QDRANT_ENABLED=True,
         QDRANT_URL=QDRANT_URL,
         KB_VISION_PROVIDERS=list(vision_providers or []),
+        VISION_LOCAL_OCR_ENABLED=False,
     )
 
 

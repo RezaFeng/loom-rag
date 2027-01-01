@@ -202,6 +202,16 @@ class BaseConfig(BaseSettings):
     VISION_QWEN_VLM_API_KEY: str = ""
     VISION_QWEN_VLM_MODEL: str = ""
     VISION_QWEN_VLM_TIMEOUT_SECONDS: float = 60.0
+    VISION_LOCAL_OCR_ENABLED: bool = True
+    VISION_LOCAL_OCR_MODEL_DIR: str = ""
+    VISION_LOCAL_OCR_INTRA_THREADS: int = 2
+    VISION_LOCAL_OCR_INTER_THREADS: int = 1
+    VISION_LOCAL_OCR_MAX_CONCURRENCY: int = 1
+    PDF_ONNX_LAYOUT_ENABLED: bool = True
+    PDF_ONNX_LAYOUT_MODEL_PATH: str = ""
+    PDF_ONNX_TABLE_MODEL_PATH: str = ""
+    PDF_ONNX_INTRA_THREADS: int = 2
+    PDF_ONNX_INTER_THREADS: int = 1
     MODEL_VISION_MAX_PAGES_PER_DOC: int = 500
     MODEL_VISION_MAX_ELEMENTS_PER_DOC: int = 48
     MODEL_VISION_MAX_VLM_ELEMENTS_PER_DOC: int = 24
@@ -244,19 +254,29 @@ class BaseConfig(BaseSettings):
         return normalize_env(self.ENV)
 
     def configured_vision_providers(self) -> list[str]:
-        """根据独立视觉算子配置与 KB_VISION_PROVIDERS 汇总当前启用的视觉提供方名称列表。"""
-        names: list[str] = []
+        """根据独立视觉算子配置与 KB_VISION_PROVIDERS 汇总当前启用的视觉提供方名称列表（远端 GPU 存在时严格排除 local_ocr）。"""
+        remote_names: list[str] = []
         if self.VISION_PADDLEOCR_BASE_URL.strip():
-            names.append("paddleocr")
+            remote_names.append("paddleocr")
         if self.VISION_MINERU_BASE_URL.strip():
-            names.append("mineru")
+            remote_names.append("mineru")
         if self.VISION_QWEN_VLM_BASE_URL.strip():
-            names.append("qwen_vlm")
+            remote_names.append("qwen_vlm")
+        explicit_local = False
         for item in self.KB_VISION_PROVIDERS:
             name = str(item).strip().lower()
-            if name and name not in names:
-                names.append(name)
-        return names
+            if not name:
+                continue
+            if name == "local_ocr":
+                explicit_local = True
+                continue
+            if name not in remote_names:
+                remote_names.append(name)
+        if remote_names:
+            return remote_names
+        if self.VISION_LOCAL_OCR_ENABLED or explicit_local:
+            return ["local_ocr"]
+        return []
 
     @property
     def IS_DEV(self) -> bool:

@@ -775,7 +775,7 @@ def test_qdrant_online_retrieval_amends_pg_gate_and_dify(isolated_db: Path) -> N
 def test_legacy_office_and_xlsb_api_ingest_retrieve_and_precheck_guards(isolated_db: Path) -> None:
     """验证 .doc/.xls/.ppt/.xlsb 经由 POST /v1/documents 完整入库、DOM 解析、检索召回及加密/壳套图拦截。"""
     del isolated_db
-    app = create_ingest_app(BaseConfig(ENV="test", KB_OFFLINE_STRICT=True))
+    app = create_ingest_app(BaseConfig(ENV="test", KB_OFFLINE_STRICT=True, VISION_LOCAL_OCR_ENABLED=False))
 
     doc_bytes = build_legacy_doc_bytes(
         "第1章 传统文档治理规范\r本规范明确历史二进制 Word 文档必须通过纯标准库解析并保留业务正文内容。\r"

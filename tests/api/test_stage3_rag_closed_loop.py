@@ -347,7 +347,7 @@ def test_tombstone_draft_exemption_and_amends_policy_cascade(isolated_db: Path) 
 def test_precheck_mixed_pdf_isolation_dify_and_admin_endpoints(isolated_db: Path) -> None:
     """验证上传预检（纯图/混合 PDF）、多租户授权隔离、Dify 协议与全部 /v1/admin 接口。"""
     del isolated_db
-    app = create_ingest_app(BaseConfig(ENV="test"))
+    app = create_ingest_app(BaseConfig(ENV="test", VISION_LOCAL_OCR_ENABLED=False))
     hdrs = _headers(kb_id="kb-ops")
 
     with TestClient(app) as client:

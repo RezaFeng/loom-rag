@@ -149,8 +149,8 @@ def test_pr15_ac01_decoupled_vision_registration_and_compartment_isolation() -> 
     assert provider_compartment(VisionProviderKind.QWEN_VLM) == CircuitCompartment.VISION_QWEN_VLM
     assert len({CircuitCompartment.VISION_PADDLEOCR, CircuitCompartment.VISION_MINERU, CircuitCompartment.VISION_QWEN_VLM}) == 3
 
-    # 缺失独立地址且未显式启用时不得隐式注册任何算子
-    assert VisionProviderRegistry.from_settings(BaseConfig(ENV="test")).state == VisionRoutingState.NO_VISION
+    # 缺失独立地址且关闭本地 CPU OCR 时不得隐式注册任何算子
+    assert VisionProviderRegistry.from_settings(BaseConfig(ENV="test", VISION_LOCAL_OCR_ENABLED=False)).state == VisionRoutingState.NO_VISION
     only_mineru = VisionProviderRegistry.from_settings(BaseConfig(ENV="test", VISION_MINERU_BASE_URL="http://mineru.internal/v1"))
     assert only_mineru.list_kinds() == [VisionProviderKind.MINERU]
     assert only_mineru.state == VisionRoutingState.SINGLE_OCR

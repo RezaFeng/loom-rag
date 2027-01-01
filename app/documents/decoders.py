@@ -13,6 +13,7 @@ import csv
 import hashlib
 import importlib.metadata
 import io
+import math
 import re
 import struct
 import zipfile
@@ -34,8 +35,15 @@ from markdown_it import MarkdownIt
 from PIL import Image, ImageChops, ImageSequence
 from python_calamine import CalamineWorkbook, SheetVisibleEnum
 
+from app.core.config import get_config
 from app.core.custom_exception import CustomException
 from app.core.enums import BBoxPrecision, ContentLayer
+from app.documents.pdf_onnx import (
+    LayoutRegion,
+    detect_pdf_page_layout,
+    extract_native_table_spans_from_pdfium,
+    extract_table_grid_with_slanet,
+)
 from app.pipelines.contracts import DocumentPage, DOMNode, MediaAsset, SourceRef, UnifiedDOM
 from app.utils.html_table import TableCellSpec, TableGrid, parse_html_table_to_grid
 
@@ -1516,113 +1524,37 @@ def _bbox_center_inside(inner: Sequence[int], outer: Sequence[int], *, tolerance
     return (outer[0] - tolerance) <= cx <= (outer[2] + tolerance) and (outer[1] - tolerance) <= cy <= (outer[3] + tolerance)
 
 
-def _extract_controlled_three_line_tables(
-    plumber_page: Any,
-    *,
-    textpage: Any,
-    page_width: float,
-    page_height: float,
-    page_no: int,
-    existing_table_records: list[tuple[TableGrid, list[int]]],
-) -> list[tuple[TableGrid, list[int]]]:
-    """受控三线表局部提取：仅在未被常规表格覆盖且含 ``>= 3`` 条宽水平线的带状区局部启用 ``lines+text``。"""
-    if page_width <= 0 or page_height <= 0:
-        return []
-    raw_edges = getattr(plumber_page, "horizontal_edges", None) or []
-    min_edge_width = page_width * 0.35
-    wide_edges: list[tuple[float, float, float, float]] = []
-    for edge in raw_edges:
-        try:
-            x0 = float(edge.get("x0", 0.0))
-            x1 = float(edge.get("x1", 0.0))
-            top = float(edge.get("top", edge.get("y0", 0.0)))
-            bottom = float(edge.get("bottom", top))
-        except (TypeError, ValueError, AttributeError):
-            continue
-        if (x1 - x0) < min_edge_width:
-            continue
-        norm_edge_box = [
-            max(0, min(1000, round(x0 / page_width * 1000.0))),
-            max(0, min(1000, round(top / page_height * 1000.0))),
-            max(0, min(1000, round(x1 / page_width * 1000.0))),
-            max(0, min(1000, round(bottom / page_height * 1000.0))),
-        ]
-        if any(_bbox_center_inside(norm_edge_box, rec[1], tolerance=4) for rec in existing_table_records):
-            continue
-        wide_edges.append((x0, top, x1, max(top, bottom)))
-    if len(wide_edges) < 3:
-        return []
+def _bbox_area_norm(box: Sequence[int]) -> int:
+    """计算归一化 ``[0, 1000]`` 框的面积（满页面积为 ``1_000_000``）。"""
+    if len(box) != 4:
+        return 0
+    return max(0, int(box[2]) - int(box[0])) * max(0, int(box[3]) - int(box[1]))
 
-    wide_edges.sort(key=lambda item: (item[1], item[0]))
-    # 去重极近的双线（如 1~2pt 粗线双边）
-    dedup_edges: list[tuple[float, float, float, float]] = []
-    for edge in wide_edges:
-        if dedup_edges and abs(edge[1] - dedup_edges[-1][1]) <= 2.0 and abs(edge[0] - dedup_edges[-1][0]) <= 15.0:
-            prev = dedup_edges[-1]
-            dedup_edges[-1] = (min(prev[0], edge[0]), min(prev[1], edge[1]), max(prev[2], edge[2]), max(prev[3], edge[3]))
-        else:
-            dedup_edges.append(edge)
-    if len(dedup_edges) < 3:
-        return []
 
-    # 按纵向邻近和水平重叠聚类为带状区
-    bands: list[list[tuple[float, float, float, float]]] = [[dedup_edges[0]]]
-    for edge in dedup_edges[1:]:
-        band = bands[-1]
-        band_x0 = min(e[0] for e in band)
-        band_x1 = max(e[2] for e in band)
-        last_y = band[-1][3]
-        h_overlap = min(band_x1, edge[2]) - max(band_x0, edge[0])
-        if (edge[1] - last_y) <= page_height * 0.45 and h_overlap >= page_width * 0.25:
-            band.append(edge)
-        else:
-            bands.append([edge])
-
-    extracted: list[tuple[TableGrid, list[int]]] = []
-    for band in bands:
-        if len(band) < 3:
-            continue
-        bx0 = max(0.0, min(e[0] for e in band) - 2.0)
-        btop = max(0.0, min(e[1] for e in band) - 2.0)
-        bx1 = min(page_width, max(e[2] for e in band) + 2.0)
-        bbottom = min(page_height, max(e[3] for e in band) + 2.0)
-        if bx1 <= bx0 or bbottom <= btop:
-            continue
-        try:
-            cropped = plumber_page.crop((bx0, btop, bx1, bbottom))
-            found = cropped.find_tables(
-                {
-                    "horizontal_strategy": "lines",
-                    "vertical_strategy": "text",
-                    "intersection_y_tolerance": 15,
-                },
-            )
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("pdfplumber 受控三线表提取第 {} 页失败: {}", page_no, exc)
-            continue
-        for table_obj in found:
-            built = _build_pdf_table_grid_from_plumber(
-                table_obj,
-                textpage=textpage,
-                page_width=page_width,
-                page_height=page_height,
-                page_no=page_no,
-            )
-            if built is None:
-                continue
-            grid, bbox_norm = built
-            if grid.num_rows < 2 or grid.num_cols < 2:
-                continue
-            if any(_bbox_center_inside(bbox_norm, rec[1], tolerance=4) for rec in existing_table_records + extracted):
-                continue
-            extracted.append((grid, bbox_norm))
-    return extracted
+def _bbox_iou_and_cover(a: Sequence[int], b: Sequence[int]) -> tuple[float, float]:
+    """返回 ``(IoU(a, b), intersection / area(b))``，用于判断有线表对版面 ``table`` 框的覆盖度。"""
+    if len(a) != 4 or len(b) != 4:
+        return 0.0, 0.0
+    ix0 = max(int(a[0]), int(b[0]))
+    iy0 = max(int(a[1]), int(b[1]))
+    ix1 = min(int(a[2]), int(b[2]))
+    iy1 = min(int(a[3]), int(b[3]))
+    if ix1 <= ix0 or iy1 <= iy0:
+        return 0.0, 0.0
+    inter = float((ix1 - ix0) * (iy1 - iy0))
+    area_a = float(_bbox_area_norm(a))
+    area_b = float(_bbox_area_norm(b))
+    union = area_a + area_b - inter
+    iou = inter / union if union > 0.0 else 0.0
+    cover_b = inter / area_b if area_b > 0.0 else 0.0
+    return iou, cover_b
 
 
 def decode_pdf(raw_bytes: bytes) -> UnifiedDOM:
-    """使用 ``pikepdf`` + ``pypdfium2`` + ``pdfplumber.find_tables`` 解析数字/扫描 PDF 并输出扁平 2D 原始 IR。"""
+    """使用 ``pikepdf`` + ``pypdfium2`` + ``pdfplumber.find_tables`` + 纯 CPU ONNX 版面/无线表栈解析 PDF。"""
     if not raw_bytes:
         raise CustomException(status_code=422, detail="ERR_CORRUPT_PDF: PDF 字节流为空", custom_code=42204)
+    cfg = get_config()
     builder = _RawDOMBuilder(DocumentFormat.PDF)
     with _open_pikepdf(raw_bytes) as pdf:
         total_pages = len(pdf.pages)
@@ -1710,173 +1642,303 @@ def decode_pdf(raw_bytes: bytes) -> UnifiedDOM:
                 else:
                     pdfium_text = _strip_invisible_lines_from_visible(pike_body, pike_inv)
 
-                page_width = 0.0
-                page_height = 0.0
-                if pdfium_page is not None:
-                    try:
-                        size_pair = pdfium_page.get_size()
-                        page_width = float(size_pair[0])
-                        page_height = float(size_pair[1])
-                    except Exception:  # noqa: BLE001
-                        page_width = 0.0
-                        page_height = 0.0
-                plumber_page = None
-                if plumber_pdf is not None:
-                    try:
-                        if page_idx < len(plumber_pdf.pages):
-                            plumber_page = plumber_pdf.pages[page_idx]
-                    except Exception as exc:  # noqa: BLE001
-                        logger.debug("pdfplumber 读取第 {} 页失败，跳过矢量表提取: {}", page_no, exc)
-                        plumber_page = None
-                    if plumber_page is not None and (page_width <= 0 or page_height <= 0):
-                        page_width = float(getattr(plumber_page, "width", 0.0) or 0.0)
-                        page_height = float(getattr(plumber_page, "height", 0.0) or 0.0)
+                try:
+                    page_width = 0.0
+                    page_height = 0.0
+                    if pdfium_page is not None:
+                        try:
+                            size_pair = pdfium_page.get_size()
+                            page_width = float(size_pair[0])
+                            page_height = float(size_pair[1])
+                        except Exception:  # noqa: BLE001
+                            page_width = 0.0
+                            page_height = 0.0
+                    plumber_page = None
+                    if plumber_pdf is not None:
+                        try:
+                            if page_idx < len(plumber_pdf.pages):
+                                plumber_page = plumber_pdf.pages[page_idx]
+                        except Exception as exc:  # noqa: BLE001
+                            logger.debug("pdfplumber 读取第 {} 页失败，跳过矢量表提取: {}", page_no, exc)
+                            plumber_page = None
+                        if plumber_page is not None and (page_width <= 0 or page_height <= 0):
+                            page_width = float(getattr(plumber_page, "width", 0.0) or 0.0)
+                            page_height = float(getattr(plumber_page, "height", 0.0) or 0.0)
 
-                table_records: list[tuple[TableGrid, list[int]]] = []
-                if plumber_page is not None and textpage is not None and page_width > 0 and page_height > 0:
-                    try:
-                        raw_tables = plumber_page.find_tables()
-                    except Exception as exc:  # noqa: BLE001
-                        logger.debug("pdfplumber.find_tables 解析第 {} 页失败: {}", page_no, exc)
-                        raw_tables = []
-                    for table_obj in raw_tables:
-                        built = _build_pdf_table_grid_from_plumber(
-                            table_obj,
-                            textpage=textpage,
-                            page_width=page_width,
-                            page_height=page_height,
-                            page_no=page_no,
-                        )
-                        if built is not None:
+                    inv_tokens = {line.strip() for line in pike_inv.splitlines() if line.strip()}
+                    filtered_pdfium = _strip_invisible_lines_from_visible(pdfium_text, pike_inv)
+                    if not raw_pdfium_rects and filtered_pdfium.strip():
+                        for line in filtered_pdfium.splitlines():
+                            cleaned_line = line.strip()
+                            if cleaned_line:
+                                raw_pdfium_rects.append({"text": cleaned_line, "bbox": [0, 0, 1000, 1000], "has_box": False})
+
+                    visible_chars_pre = _count_visible_chars(filtered_pdfium)
+                    is_scan_pre = visible_chars_pre == 0 or (has_image_op and visible_chars_pre < _MIN_PDF_IMAGE_PAGE_CHARS)
+
+                    table_regions: list[LayoutRegion] = []
+                    figure_regions: list[LayoutRegion] = []
+                    text_regions: list[LayoutRegion] = []
+                    furniture_regions: list[LayoutRegion] = []
+                    caption_or_table_regions: list[LayoutRegion] = []
+                    if not is_scan_pre and visible_chars_pre > 0 and pdfium_page is not None and cfg.PDF_ONNX_LAYOUT_ENABLED:
+                        bitmap_120 = pdfium_page.render(scale=120.0 / 72.0)
+                        pil_120: Image.Image | None = None
+                        try:
+                            pil_120 = bitmap_120.to_pil()
+                            layout_regions = detect_pdf_page_layout(
+                                pil_120,
+                                model_path=cfg.PDF_ONNX_LAYOUT_MODEL_PATH,
+                                intra_threads=cfg.PDF_ONNX_INTRA_THREADS,
+                                inter_threads=cfg.PDF_ONNX_INTER_THREADS,
+                                offline_strict=cfg.KB_OFFLINE_STRICT,
+                            )
+                        finally:
+                            if pil_120 is not None:
+                                pil_120.close()
+                            if hasattr(bitmap_120, "close"):
+                                bitmap_120.close()
+                        table_regions = [r for r in layout_regions if r.label == "table" and r.score >= 0.45]
+                        figure_regions = [
+                            r for r in layout_regions if r.label in {"image", "chart"} and r.score >= 0.50 and _bbox_area_norm(r.bbox_norm) < 850_000
+                        ]
+                        text_regions = [r for r in layout_regions if r.label == "text" and r.score >= 0.80]
+                        furniture_regions = [
+                            r
+                            for r in layout_regions
+                            if r.label in {"header", "footer", "header_image", "footer_image", "number"}
+                            and r.score >= 0.50
+                            and (r.bbox_norm[3] <= 150 or r.bbox_norm[1] >= 850)
+                        ]
+                        caption_or_table_regions = [r for r in layout_regions if r.label in {"table", "figure_title"}]
+
+                    table_records: list[tuple[TableGrid, list[int]]] = []
+                    if plumber_page is not None and textpage is not None and page_width > 0 and page_height > 0:
+                        try:
+                            raw_tables = plumber_page.find_tables()
+                        except Exception as exc:  # noqa: BLE001
+                            logger.debug("pdfplumber.find_tables 解析第 {} 页失败: {}", page_no, exc)
+                            raw_tables = []
+                        for table_obj in raw_tables:
+                            built = _build_pdf_table_grid_from_plumber(
+                                table_obj,
+                                textpage=textpage,
+                                page_width=page_width,
+                                page_height=page_height,
+                                page_no=page_no,
+                            )
+                            if built is None:
+                                continue
+                            grid, pbox = built
+                            if not any(cell.text.strip() for cell in grid.cells):
+                                continue
+                            in_figure = any(_bbox_center_inside(pbox, fig.bbox_norm) for fig in figure_regions)
+                            in_text = any(_bbox_center_inside(pbox, txt.bbox_norm) for txt in text_regions)
+                            covered_by_table_region = any(
+                                _bbox_center_inside(pbox, tbl.bbox_norm) or _bbox_iou_and_cover(pbox, tbl.bbox_norm)[0] >= 0.45 for tbl in table_regions
+                            )
+                            if (in_figure or in_text) and not covered_by_table_region:
+                                continue
                             table_records.append(built)
-                    three_line_tables = _extract_controlled_three_line_tables(
-                        plumber_page,
-                        textpage=textpage,
-                        page_width=page_width,
-                        page_height=page_height,
-                        page_no=page_no,
-                        existing_table_records=table_records,
-                    )
-                    if three_line_tables:
-                        table_records.extend(three_line_tables)
 
-                inv_tokens = {line.strip() for line in pike_inv.splitlines() if line.strip()}
-                filtered_pdfium = _strip_invisible_lines_from_visible(pdfium_text, pike_inv)
-                if not raw_pdfium_rects and filtered_pdfium.strip():
-                    for line in filtered_pdfium.splitlines():
-                        cleaned_line = line.strip()
-                        if cleaned_line:
-                            raw_pdfium_rects.append({"text": cleaned_line, "bbox": [0, 0, 1000, 1000], "has_box": False})
+                    pending_slanet_regions: list[LayoutRegion] = []
+                    for tbl_region in table_regions:
+                        covered = False
+                        for _pgrid, pbox in table_records:
+                            iou, cover = _bbox_iou_and_cover(pbox, tbl_region.bbox_norm)
+                            if iou >= 0.45 or cover >= 0.50:
+                                covered = True
+                                break
+                        if not covered:
+                            pending_slanet_regions.append(tbl_region)
 
-                # 先剔表内原始文本 rects，再将剩余文本 rects + 表格送入递归 XY-Cut 排布局
-                layout_items: list[dict[str, Any]] = []
-                for grid, bbox_norm in table_records:
-                    layout_items.append(
-                        {
-                            "kind": "table",
-                            "bbox": list(bbox_norm),
-                            "grid": grid,
-                        },
-                    )
-                for item in raw_pdfium_rects:
-                    cleaned = str(item["text"]).strip()
-                    if not cleaned or cleaned in inv_tokens:
-                        continue
-                    for inv_tok in inv_tokens:
-                        if inv_tok in cleaned:
-                            cleaned = cleaned.replace(inv_tok, "").strip()
-                    if not cleaned:
-                        continue
-                    raw_item_bbox = item.get("bbox")
-                    item_bbox = [int(v) for v in raw_item_bbox] if raw_item_bbox is not None else [0, 0, 1000, 1000]
-                    if any(_bbox_center_inside(item_bbox, rec[1]) for rec in table_records):
-                        continue
-                    has_box = bool(item.get("has_box", raw_item_bbox is not None))
-                    layout_items.append(
-                        {
-                            "kind": "text",
-                            "text": cleaned,
-                            "bbox": item_bbox,
-                            "has_box": has_box,
-                        },
-                    )
+                    if pending_slanet_regions and pdfium_page is not None and textpage is not None and page_width > 0 and page_height > 0:
+                        bitmap_150 = pdfium_page.render(scale=150.0 / 72.0)
+                        pil_150: Image.Image | None = None
+                        try:
+                            pil_150 = bitmap_150.to_pil()
+                            full_w, full_h = pil_150.size
+                            for tbl_region in pending_slanet_regions:
+                                crop_bbox_norm = [
+                                    max(0, int(tbl_region.bbox_norm[0]) - 6),
+                                    max(0, int(tbl_region.bbox_norm[1]) - 6),
+                                    min(1000, int(tbl_region.bbox_norm[2]) + 6),
+                                    min(1000, int(tbl_region.bbox_norm[3]) + 6),
+                                ]
+                                px0 = max(0, min(full_w - 1, math.floor(crop_bbox_norm[0] / 1000.0 * full_w)))
+                                py0 = max(0, min(full_h - 1, math.floor(crop_bbox_norm[1] / 1000.0 * full_h)))
+                                px1 = max(px0 + 1, min(full_w, math.ceil(crop_bbox_norm[2] / 1000.0 * full_w)))
+                                py1 = max(py0 + 1, min(full_h, math.ceil(crop_bbox_norm[3] / 1000.0 * full_h)))
+                                crop_img = pil_150.crop((px0, py0, px1, py1))
+                                try:
+                                    dt_boxes, span_texts = extract_native_table_spans_from_pdfium(
+                                        textpage,
+                                        page_width=page_width,
+                                        page_height=page_height,
+                                        crop_bbox_norm=crop_bbox_norm,
+                                        table_bbox_norm=tbl_region.bbox_norm,
+                                        crop_width=crop_img.width,
+                                        crop_height=crop_img.height,
+                                        padding_norm=4,
+                                    )
+                                    slanet_grid = extract_table_grid_with_slanet(
+                                        crop_img,
+                                        dt_boxes=dt_boxes,
+                                        texts=span_texts,
+                                        page_no=page_no,
+                                        model_path=cfg.PDF_ONNX_TABLE_MODEL_PATH,
+                                        intra_threads=cfg.PDF_ONNX_INTRA_THREADS,
+                                        inter_threads=cfg.PDF_ONNX_INTER_THREADS,
+                                        offline_strict=cfg.KB_OFFLINE_STRICT,
+                                    )
+                                finally:
+                                    crop_img.close()
+                                if slanet_grid is not None:
+                                    table_records.append((slanet_grid, list(tbl_region.bbox_norm)))
+                        finally:
+                            if pil_150 is not None:
+                                pil_150.close()
+                            if hasattr(bitmap_150, "close"):
+                                bitmap_150.close()
 
-                leaf_blocks = _xy_cut_layout_order(layout_items)
-                ordered_nodes: list[DOMNode] = []
-                for leaf in leaf_blocks:
-                    leaf_tables = [it for it in leaf if it["kind"] == "table"]
-                    leaf_texts = [it for it in leaf if it["kind"] == "text"]
-                    coalesced_texts = _coalesce_pdfium_line_items(_sort_leaf_text_rects(leaf_texts))
-                    leaf_entries: list[tuple[int, int, int, DOMNode]] = []
-                    for tbl_item in leaf_tables:
-                        grid = tbl_item["grid"]
-                        bbox_norm = list(tbl_item["bbox"])
-                        expanded = grid.to_expanded_rows()
-                        table_text = "\n".join(" | ".join(row) for row in expanded)
-                        table_node = DOMNode(
-                            node_id=builder.next_node_id(),
-                            parent_id=None,
-                            kind="table",
-                            title="",
-                            text=table_text,
-                            level=0,
-                            layer=ContentLayer.BODY,
-                            page_no=page_no,
-                            bbox=bbox_norm,
-                            body_bbox=bbox_norm,
-                            precision=BBoxPrecision.EXACT_ELEMENT,
-                            table_grid=grid,
+                    # 先剔表内与图内杂字，再将页眉页脚单独归入 FURNITURE，剩余文本 rects + 表格送入递归 XY-Cut 排布局
+                    layout_items: list[dict[str, Any]] = []
+                    furniture_rects: list[dict[str, Any]] = []
+                    for grid, bbox_norm in table_records:
+                        layout_items.append(
+                            {
+                                "kind": "table",
+                                "bbox": list(bbox_norm),
+                                "grid": grid,
+                            },
                         )
-                        leaf_entries.append((int(bbox_norm[1]), int(bbox_norm[0]), 1, table_node))
-                    for txt_item in coalesced_texts:
+                    for item in raw_pdfium_rects:
+                        cleaned = str(item["text"]).strip()
+                        if not cleaned or cleaned in inv_tokens:
+                            continue
+                        for inv_tok in inv_tokens:
+                            if inv_tok in cleaned:
+                                cleaned = cleaned.replace(inv_tok, "").strip()
+                        if not cleaned:
+                            continue
+                        raw_item_bbox = item.get("bbox")
+                        item_bbox = [int(v) for v in raw_item_bbox] if raw_item_bbox is not None else [0, 0, 1000, 1000]
+                        if any(_bbox_center_inside(item_bbox, rec[1]) for rec in table_records):
+                            continue
+                        if any(_bbox_center_inside(item_bbox, fig.bbox_norm) for fig in figure_regions) and not any(
+                            _bbox_center_inside(item_bbox, cap.bbox_norm) for cap in caption_or_table_regions
+                        ):
+                            continue
+                        has_box = bool(item.get("has_box", raw_item_bbox is not None))
+                        if any(_bbox_center_inside(item_bbox, furn.bbox_norm) for furn in furniture_regions):
+                            furniture_rects.append({"text": cleaned, "bbox": item_bbox, "has_box": has_box})
+                            continue
+                        layout_items.append(
+                            {
+                                "kind": "text",
+                                "text": cleaned,
+                                "bbox": item_bbox,
+                                "has_box": has_box,
+                            },
+                        )
+
+                    for txt_item in _coalesce_pdfium_line_items(_sort_leaf_text_rects(furniture_rects)):
                         item_bbox = [int(v) for v in txt_item["bbox"]]
                         has_box = bool(txt_item.get("has_box", True))
-                        para_node = DOMNode(
-                            node_id=builder.next_node_id(),
-                            parent_id=None,
-                            kind="paragraph",
-                            title="",
-                            text=str(txt_item["text"]),
-                            level=0,
-                            layer=ContentLayer.BODY,
-                            page_no=page_no,
-                            bbox=item_bbox,
-                            body_bbox=item_bbox if has_box else None,
-                            precision=BBoxPrecision.EXACT_ELEMENT if has_box else BBoxPrecision.PAGE_ANCHOR,
+                        builder.add_node(
+                            DOMNode(
+                                node_id=builder.next_node_id(),
+                                parent_id=None,
+                                kind="paragraph",
+                                title="",
+                                text=str(txt_item["text"]),
+                                level=0,
+                                layer=ContentLayer.FURNITURE,
+                                page_no=page_no,
+                                bbox=item_bbox,
+                                body_bbox=item_bbox if has_box else None,
+                                precision=BBoxPrecision.EXACT_ELEMENT if has_box else BBoxPrecision.PAGE_ANCHOR,
+                            ),
                         )
-                        leaf_entries.append((int(item_bbox[1]), int(item_bbox[0]), 0, para_node))
-                    leaf_entries.sort(key=lambda entry: (entry[0], entry[1], entry[2]))
-                    for _y, _x, _order, node in leaf_entries:
-                        builder.add_node(node)
-                        ordered_nodes.append(node)
 
-                body_text = "\n".join(node.text for node in ordered_nodes if node.text.strip())
-                visible_chars = _count_visible_chars(body_text)
-                is_scan = visible_chars == 0 or (has_image_op and visible_chars < _MIN_PDF_IMAGE_PAGE_CHARS)
+                    leaf_blocks = _xy_cut_layout_order(layout_items)
+                    ordered_nodes: list[DOMNode] = []
+                    for leaf in leaf_blocks:
+                        leaf_tables = [it for it in leaf if it["kind"] == "table"]
+                        leaf_texts = [it for it in leaf if it["kind"] == "text"]
+                        coalesced_texts = _coalesce_pdfium_line_items(_sort_leaf_text_rects(leaf_texts))
+                        leaf_entries: list[tuple[int, int, int, DOMNode]] = []
+                        for tbl_item in leaf_tables:
+                            grid = tbl_item["grid"]
+                            bbox_norm = list(tbl_item["bbox"])
+                            expanded = grid.to_expanded_rows()
+                            table_text = "\n".join(" | ".join(row) for row in expanded)
+                            table_node = DOMNode(
+                                node_id=builder.next_node_id(),
+                                parent_id=None,
+                                kind="table",
+                                title="",
+                                text=table_text,
+                                level=0,
+                                layer=ContentLayer.BODY,
+                                page_no=page_no,
+                                bbox=bbox_norm,
+                                body_bbox=bbox_norm,
+                                precision=BBoxPrecision.EXACT_ELEMENT,
+                                table_grid=grid,
+                            )
+                            leaf_entries.append((int(bbox_norm[1]), int(bbox_norm[0]), 1, table_node))
+                        for txt_item in coalesced_texts:
+                            item_bbox = [int(v) for v in txt_item["bbox"]]
+                            has_box = bool(txt_item.get("has_box", True))
+                            para_node = DOMNode(
+                                node_id=builder.next_node_id(),
+                                parent_id=None,
+                                kind="paragraph",
+                                title="",
+                                text=str(txt_item["text"]),
+                                level=0,
+                                layer=ContentLayer.BODY,
+                                page_no=page_no,
+                                bbox=item_bbox,
+                                body_bbox=item_bbox if has_box else None,
+                                precision=BBoxPrecision.EXACT_ELEMENT if has_box else BBoxPrecision.PAGE_ANCHOR,
+                            )
+                            leaf_entries.append((int(item_bbox[1]), int(item_bbox[0]), 0, para_node))
+                        leaf_entries.sort(key=lambda entry: (entry[0], entry[1], entry[2]))
+                        for _y, _x, _order, node in leaf_entries:
+                            builder.add_node(node)
+                            ordered_nodes.append(node)
 
-                has_red_seal = False
-                skew_angle = 0.0
-                needs_deskew = False
-                if is_scan and pdfium_page is not None:
-                    try:
-                        bitmap = pdfium_page.render(scale=1.0)
-                        pil_img = bitmap.to_pil()
+                    body_text = "\n".join(node.text for node in ordered_nodes if node.text.strip())
+                    visible_chars = _count_visible_chars(body_text)
+                    is_scan = visible_chars == 0 or (has_image_op and visible_chars < _MIN_PDF_IMAGE_PAGE_CHARS)
+
+                    has_red_seal = False
+                    skew_angle = 0.0
+                    needs_deskew = False
+                    if is_scan and pdfium_page is not None:
                         try:
-                            has_red_seal, _ = probe_pil_red_seal(pil_img)
-                            skew_angle, needs_deskew = probe_pil_skew_angle(pil_img)
-                        finally:
-                            pil_img.close()
-                            if hasattr(bitmap, "close"):
-                                bitmap.close()
-                    except Exception:  # noqa: BLE001
-                        has_red_seal = False
-                        skew_angle = 0.0
-                        needs_deskew = False
-
-                if textpage is not None:
-                    textpage.close()
-                if pdfium_page is not None:
-                    pdfium_page.close()
+                            bitmap = pdfium_page.render(scale=1.0)
+                            pil_img: Image.Image | None = None
+                            try:
+                                pil_img = bitmap.to_pil()
+                                has_red_seal, _ = probe_pil_red_seal(pil_img)
+                                skew_angle, needs_deskew = probe_pil_skew_angle(pil_img)
+                            finally:
+                                if pil_img is not None:
+                                    pil_img.close()
+                                if hasattr(bitmap, "close"):
+                                    bitmap.close()
+                        except Exception:  # noqa: BLE001
+                            has_red_seal = False
+                            skew_angle = 0.0
+                            needs_deskew = False
+                finally:
+                    if textpage is not None:
+                        textpage.close()
+                    if pdfium_page is not None:
+                        pdfium_page.close()
 
                 builder.add_page(
                     DocumentPage(

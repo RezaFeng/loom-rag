@@ -670,7 +670,7 @@ def test_finding_5_multimodal_binary_decoders_precheck_and_vision_spi(
     assert any("INVISIBLE_3TR_SHADOW_LAYER_999" in n.text for n in invisible_nodes)
 
     # 8. 通过 HTTP API 端到端验证多格式上传与 DOCX 壳套图 42201 拦截
-    app = create_ingest_app(BaseConfig(ENV="test", RUSTFS_LOCAL_DIR=str(isolated_rustfs_local_dir)))
+    app = create_ingest_app(BaseConfig(ENV="test", RUSTFS_LOCAL_DIR=str(isolated_rustfs_local_dir), VISION_LOCAL_OCR_ENABLED=False))
     hdrs = _headers(tenant_id="tenant-mm", kb_id="kb-mm")
     with TestClient(app) as client:
         for fname, mime, payload_bytes in [

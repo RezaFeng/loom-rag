@@ -144,6 +144,7 @@ def _make_baseline_settings() -> BaseConfig:
         RUSTFS_ENABLED=False,
         MODEL_GATEWAY_BASE_URL="",
         KB_VISION_PROVIDERS=[],
+        VISION_LOCAL_OCR_ENABLED=False,
     )
 
 

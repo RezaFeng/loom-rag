@@ -405,11 +405,9 @@ async def submit_document(
             custom_code=40012,
         )
 
-    effective_vision_providers: list[str] = list(cfg.KB_VISION_PROVIDERS)
-    if vision_registry is not None and vision_registry.is_available():
-        for kind in vision_registry.list_kinds():
-            if kind.value not in effective_vision_providers:
-                effective_vision_providers.append(kind.value)
+    effective_vision_providers = (
+        [kind.value for kind in vision_registry.list_kinds()] if vision_registry is not None else list(cfg.configured_vision_providers())
+    )
 
     resolved_raw_bytes: bytes | None = None
     if raw_file_path is not None:

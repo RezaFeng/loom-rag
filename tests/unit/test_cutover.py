@@ -91,6 +91,7 @@ RETIRED = {
     "_anchor_recall_callback",
     "_handle_recall_anchor",
     "_MAX_REMOTE_RERANK_CANDIDATES",
+    "_extract_controlled_three_line_tables",
 }
 WORKER_ENTRIES = {"execute_claimed_ingest_run", "execute_ingest_job", "run_ingest_task"}
 
@@ -454,6 +455,7 @@ def test_no_retired_paths() -> None:
         ("app/retrieval/query_ops.py", "_KNOWN_SERIES_PREFIXES = ('GB/T', 'ISO')"),
         ("app/retrieval/query_ops.py", "_DOC_TYPE_CUES = {'安全规程': ('安规',)}"),
         ("app/documents/chunker.py", "def _extract_rule_tags(text): return []"),
+        ("app/documents/decoders.py", "def _extract_controlled_three_line_tables(plumber_page): return []"),
         ("app/services/vocabulary/packages.py", 'pkg = Path("examples/lexicon_packages/power_grid_om.yaml")'),
     ],
 )

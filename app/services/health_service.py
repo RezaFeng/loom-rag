@@ -12,6 +12,7 @@ from typing import Any, Protocol
 from app.core.config import BaseConfig
 from app.core.enums import ServiceStatus, SystemCapability
 from app.db import session as db_session
+from app.integrations.local_ocr import resolve_local_ocr_model_dir
 from app.integrations.model_gateway import ModelGatewayProbeResult
 from app.schemas.system import ComponentHealthOut, HealthStatusOut, LivenessStatusOut
 
@@ -288,8 +289,24 @@ def _evaluate_vision(
 
     if all_providers:
         providers = ",".join(all_providers)
-        # 仅当所有视觉算子均依赖共享模型网关且网关不可达时标记降级；独立算子端点不受通用模型网关拖累
-        if not dedicated_providers and model_gateway_health.status == ServiceStatus.DEGRADED:
+        has_local = "local_ocr" in all_providers
+        has_independent = bool(dedicated_providers) or has_local
+        if has_local and not dedicated_providers and (settings.VISION_LOCAL_OCR_MODEL_DIR.strip() or settings.KB_OFFLINE_STRICT):
+            try:
+                resolve_local_ocr_model_dir(
+                    settings.VISION_LOCAL_OCR_MODEL_DIR,
+                    offline_strict=settings.KB_OFFLINE_STRICT,
+                )
+            except FileNotFoundError as exc:
+                return ComponentHealthOut(
+                    status=ServiceStatus.DEGRADED,
+                    enabled=True,
+                    required=False,
+                    detail=f"local_ocr（模型不可用: {exc}）",
+                    impacted_capabilities=list(VISION_CAPABILITIES),
+                )
+        # 仅当所有视觉算子均依赖共享模型网关且网关不可达时标记降级；独立算子端点与本地 CPU OCR 不受通用模型网关拖累
+        if not has_independent and model_gateway_health.status == ServiceStatus.DEGRADED:
             return ComponentHealthOut(
                 status=ServiceStatus.DEGRADED,
                 enabled=True,

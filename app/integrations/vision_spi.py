@@ -13,6 +13,7 @@ import inspect
 import io
 import json
 import re
+import threading
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import nullcontext
@@ -29,6 +30,7 @@ from pydantic import BaseModel, Field, ValidationError
 
 from app.core.custom_exception import CustomException, QoSDeferred, QoSWeightError
 from app.core.enums import BBoxPrecision, CircuitCompartment, CircuitState, QoSPriority, VisionProviderKind
+from app.integrations.local_ocr import DEFAULT_LOCAL_OCR_MODEL_VER, LocalOcrResult, run_local_ocr
 from app.integrations.model_gateway import ModelGatewayClient, ModelGatewayError
 from app.integrations.qos import WEIGHT_TEXT_UNIT, WEIGHT_VLM_ELEMENT, WEIGHT_VLM_PAGE, LeaseToken, QoSGovernor
 from app.integrations.storage import RustFSClient
@@ -41,6 +43,7 @@ from app.utils.html_table import (
 VisionTransport = Callable[[dict[str, Any]], dict[str, Any] | Awaitable[dict[str, Any]]]
 PdfSliceFn = Callable[[bytes, int, int], bytes]
 PdfRenderPageFn = Callable[[bytes, int], bytes | None]
+LocalOcrRunner = Callable[..., LocalOcrResult]
 
 _MODEL_VER_SANITIZE_PATTERN = re.compile(r"[^a-zA-Z0-9._-]+")
 _OTSL_TOKENS = ("<fcel>", "<lcel>", "<ucel>", "<xcel>", "<ecel>", "<nl>")
@@ -70,9 +73,10 @@ _VISUAL_FOOTNOTE_LABELS: frozenset[str] = frozenset({"vision_footnote", "table_f
 
 
 class VisionRoutingState(StrEnum):
-    """视觉解析提供方四态路由状态枚举。"""
+    """视觉解析提供方五态路由状态枚举（含纯 CPU 本地 RapidOCR 兜底态）。"""
 
     NO_VISION = "NO_VISION"
+    LOCAL_CPU_OCR = "LOCAL_CPU_OCR"
     SINGLE_OCR = "SINGLE_OCR"
     OCR_PLUS_VLM = "OCR_PLUS_VLM"
     FULL_TRIAD = "FULL_TRIAD"
@@ -210,6 +214,8 @@ def provider_compartment(kind: VisionProviderKind) -> CircuitCompartment:
         return CircuitCompartment.VISION_PADDLEOCR
     if kind == VisionProviderKind.MINERU:
         return CircuitCompartment.VISION_MINERU
+    if kind == VisionProviderKind.LOCAL_OCR:
+        return CircuitCompartment.VISION_LOCAL_OCR
     return CircuitCompartment.VISION_QWEN_VLM
 
 
@@ -1282,6 +1288,122 @@ class QwenVlmFallbackProvider:
         )
 
 
+class LocalRapidOCRProvider:
+    """本地纯 ONNX Runtime CPU RapidOCR 兜底算子（严格 GPU 互斥、无 OpenVINO、独立分舱与有界并发）。"""
+
+    kind = VisionProviderKind.LOCAL_OCR
+    compartment = CircuitCompartment.VISION_LOCAL_OCR
+    default_model_ver = DEFAULT_LOCAL_OCR_MODEL_VER
+
+    def __init__(
+        self,
+        *,
+        model_dir: str = "",
+        model_ver: str = "",
+        intra_threads: int = 2,
+        inter_threads: int = 1,
+        max_concurrency: int = 1,
+        offline_strict: bool = True,
+        ocr_runner: LocalOcrRunner | None = None,
+    ) -> None:
+        """初始化本地 CPU RapidOCR 提供方，使用 ``threading.BoundedSemaphore`` 避免跨事件循环绑定。"""
+        self.model_dir = model_dir.strip()
+        self.model_ver = str(model_ver or self.default_model_ver).strip()
+        self.intra_threads = max(1, int(intra_threads))
+        self.inter_threads = max(1, int(inter_threads))
+        self.max_concurrency = max(1, int(max_concurrency))
+        self.offline_strict = bool(offline_strict)
+        self._ocr_runner = ocr_runner
+        self._semaphore = threading.BoundedSemaphore(self.max_concurrency)
+
+    def _run_sync(
+        self,
+        image_bytes: bytes,
+        *,
+        fade_red_seal: bool = False,
+        has_red_seal: bool = False,
+        needs_deskew: bool = False,
+    ) -> LocalOcrResult:
+        """在进程内有界信号量保护下同步执行本地 OCR 推理。"""
+        with self._semaphore:
+            if self._ocr_runner is not None:
+                return self._ocr_runner(
+                    image_bytes,
+                    fade_red_seal=fade_red_seal,
+                    has_red_seal=has_red_seal,
+                    needs_deskew=needs_deskew,
+                )
+            return run_local_ocr(
+                image_bytes,
+                model_dir=self.model_dir,
+                intra_threads=self.intra_threads,
+                inter_threads=self.inter_threads,
+                offline_strict=self.offline_strict,
+                fade_red_seal=fade_red_seal,
+                has_red_seal=has_red_seal,
+                needs_deskew=needs_deskew,
+            )
+
+    async def parse_page(
+        self,
+        image_bytes: bytes,
+        *,
+        page_no: int = 1,
+        mime_type: str = "image/png",
+        prefer_layout: bool = False,
+        prompt: str | None = None,
+        max_tokens: int | None = None,
+        fade_red_seal: bool = False,
+        has_red_seal: bool = False,
+        needs_deskew: bool = False,
+        element_tier: str | None = None,
+        bypass_qos: bool = False,
+    ) -> VisionPageResult:
+        """通过 ``asyncio.to_thread`` 异步调度本地 CPU RapidOCR 并返回归一化 ``[0, 1000]`` 结构化块。"""
+        del mime_type, prefer_layout, prompt, max_tokens, element_tier, bypass_qos
+        if page_no < 1:
+            raise ValueError("page_no 必须大于等于 1")
+        if not image_bytes:
+            raise ValueError("image_bytes 不能为空")
+
+        try:
+            ocr_result = await asyncio.to_thread(
+                self._run_sync,
+                image_bytes,
+                fade_red_seal=fade_red_seal,
+                has_red_seal=has_red_seal,
+                needs_deskew=needs_deskew,
+            )
+        except FileNotFoundError as exc:
+            raise VisionProviderUnavailableError(f"本地 CPU RapidOCR 模型文件缺失或不可用: {exc}") from exc
+        except VisionProviderError:
+            raise
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise VisionProviderError(f"本地 CPU RapidOCR 推理失败: {exc}") from exc
+
+        blocks = [
+            VisionBlock(
+                kind="paragraph",
+                text=line.text,
+                bbox=list(line.bbox),
+                polygon=[list(pt) for pt in line.polygon],
+                confidence=max(0.0, min(1.0, float(line.confidence))),
+            )
+            for line in ocr_result.lines
+            if line.text.strip()
+        ]
+        confidence = max(0.0, min(1.0, float(ocr_result.confidence))) if blocks else 0.0
+        return VisionPageResult(
+            page_no=page_no,
+            blocks=blocks,
+            bbox_precision=BBoxPrecision.EXACT_ELEMENT,
+            confidence=confidence,
+            degraded=False,
+            provider_kind=VisionProviderKind.LOCAL_OCR,
+            cached=False,
+        )
+
+
 class VisionPageCache:
     """基于 RustFS 的单页与元素级视觉解析 SHA-256 持久化缓存。"""
 
@@ -1531,6 +1653,22 @@ class VisionProviderRegistry:
                 ),
             )
 
+        has_remote_config = bool(paddle_url or mineru_url or vlm_url) or bool(explicit_names - {VisionProviderKind.LOCAL_OCR.value})
+        if (
+            not providers
+            and not has_remote_config
+            and (bool(getattr(settings, "VISION_LOCAL_OCR_ENABLED", True)) or VisionProviderKind.LOCAL_OCR.value in explicit_names)
+        ):
+            providers.append(
+                LocalRapidOCRProvider(
+                    model_dir=str(getattr(settings, "VISION_LOCAL_OCR_MODEL_DIR", "") or ""),
+                    intra_threads=int(getattr(settings, "VISION_LOCAL_OCR_INTRA_THREADS", 2) or 2),
+                    inter_threads=int(getattr(settings, "VISION_LOCAL_OCR_INTER_THREADS", 1) or 1),
+                    max_concurrency=int(getattr(settings, "VISION_LOCAL_OCR_MAX_CONCURRENCY", 1) or 1),
+                    offline_strict=bool(getattr(settings, "KB_OFFLINE_STRICT", False)),
+                ),
+            )
+
         return cls(
             providers=providers,
             storage=storage,
@@ -1572,7 +1710,7 @@ class VisionProviderRegistry:
 
     @property
     def state(self) -> VisionRoutingState:
-        """根据当前已注册提供方组合计算四态路由模式。"""
+        """根据当前已注册提供方组合计算五态路由模式（远端 GPU 存在时严格优先于本地 CPU OCR）。"""
         registered = set(self._providers.keys())
         if not registered:
             return VisionRoutingState.NO_VISION
@@ -1583,23 +1721,31 @@ class VisionProviderRegistry:
             return VisionRoutingState.FULL_TRIAD
         if has_vlm and (has_paddle or has_mineru):
             return VisionRoutingState.OCR_PLUS_VLM
-        return VisionRoutingState.SINGLE_OCR
+        if has_paddle or has_mineru or has_vlm:
+            return VisionRoutingState.SINGLE_OCR
+        if VisionProviderKind.LOCAL_OCR in registered:
+            return VisionRoutingState.LOCAL_CPU_OCR
+        return VisionRoutingState.NO_VISION
 
     def is_available(self) -> bool:
         """判断当前是否存在至少一个可用视觉解析提供方。"""
         return self.state != VisionRoutingState.NO_VISION
 
     def _resolve_chain(self, *, prefer_layout: bool) -> list[VisionProvider]:
-        """按整页路由优先级生成当前可用的提供方执行链（Qwen-VL 仅做无版面引擎时的末级兜底）。"""
+        """按整页路由优先级生成执行链（远端 GPU 存在时严格排除 LOCAL_OCR，禁止静默回退）。"""
         order = (
             (VisionProviderKind.MINERU, VisionProviderKind.PADDLEOCR, VisionProviderKind.QWEN_VLM)
             if prefer_layout
             else (VisionProviderKind.PADDLEOCR, VisionProviderKind.MINERU, VisionProviderKind.QWEN_VLM)
         )
-        return [self._providers[kind] for kind in order if kind in self._providers]
+        remote = [self._providers[kind] for kind in order if kind in self._providers]
+        if remote:
+            return remote
+        local = self._providers.get(VisionProviderKind.LOCAL_OCR)
+        return [local] if local is not None else []
 
     def _resolve_element_chain(self, preferred_provider: str | None) -> list[VisionProvider]:
-        """按元素级算力分级偏好构造视觉提供方执行链（高难图表/手写体默认优先 Qwen-VL）。"""
+        """按元素级算力分级偏好构造执行链（远端 GPU 存在时严格排除 LOCAL_OCR，禁止静默回退）。"""
         pref = str(preferred_provider or "").strip().lower()
         if pref == VisionProviderKind.QWEN_VLM.value:
             order = (VisionProviderKind.QWEN_VLM, VisionProviderKind.MINERU, VisionProviderKind.PADDLEOCR)
@@ -1607,7 +1753,11 @@ class VisionProviderRegistry:
             order = (VisionProviderKind.MINERU, VisionProviderKind.QWEN_VLM, VisionProviderKind.PADDLEOCR)
         else:
             order = (VisionProviderKind.PADDLEOCR, VisionProviderKind.QWEN_VLM, VisionProviderKind.MINERU)
-        return [self._providers[kind] for kind in order if kind in self._providers]
+        remote = [self._providers[kind] for kind in order if kind in self._providers]
+        if remote:
+            return remote
+        local = self._providers.get(VisionProviderKind.LOCAL_OCR)
+        return [local] if local is not None else []
 
     @staticmethod
     def _provider_cache_model_ver(provider: VisionProvider, explicit_model_ver: str) -> str:
@@ -1801,7 +1951,13 @@ class VisionProviderRegistry:
         # 对尚未产出的页码逐页光栅化并走标准降级链
         missing_pages = [pno for pno in ordered_pages if pno not in results_by_page]
         for pno in missing_pages:
-            img_bytes = render_page_fn(pdf_bytes, pno) or pdf_bytes
+            rendered = render_page_fn(pdf_bytes, pno)
+            if not rendered:
+                if any(p.kind == VisionProviderKind.LOCAL_OCR for p in chain):
+                    raise VisionProviderError(f"本地 OCR 需要光栅化图像，第 {pno} 页渲染失败")
+                img_bytes = pdf_bytes
+            else:
+                img_bytes = rendered
             mime = "image/png" if img_bytes.startswith(b"\x89PNG") else "application/pdf"
             page_has_seal = bool(red_seal_pages and pno in red_seal_pages)
             page_needs_deskew = bool(deskew_pages and pno in deskew_pages)
@@ -2007,9 +2163,9 @@ class VisionProviderRegistry:
                     mime_type=mime_type,
                     prefer_layout=prefer_layout,
                     priority=effective_priority,
-                    fade_red_seal=fade_red_seal and provider.kind == VisionProviderKind.PADDLEOCR,
-                    has_red_seal=has_red_seal and provider.kind == VisionProviderKind.PADDLEOCR,
-                    needs_deskew=needs_deskew and provider.kind == VisionProviderKind.PADDLEOCR,
+                    fade_red_seal=fade_red_seal and provider.kind in (VisionProviderKind.PADDLEOCR, VisionProviderKind.LOCAL_OCR),
+                    has_red_seal=has_red_seal and provider.kind in (VisionProviderKind.PADDLEOCR, VisionProviderKind.LOCAL_OCR),
+                    needs_deskew=needs_deskew and provider.kind in (VisionProviderKind.PADDLEOCR, VisionProviderKind.LOCAL_OCR),
                 )
             except (QoSDeferred, QoSWeightError):
                 raise
@@ -2067,6 +2223,8 @@ __all__ = [
     "DEFAULT_QWEN_REPETITION_PENALTY",
     "DEFAULT_QWEN_TEMPERATURE",
     "MAX_PADDLEOCR_BATCH_PAGES",
+    "LocalOcrRunner",
+    "LocalRapidOCRProvider",
     "MinerUProvider",
     "PaddleOCRProvider",
     "PdfRenderPageFn",
