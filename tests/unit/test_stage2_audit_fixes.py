@@ -307,7 +307,10 @@ def test_atomic_release_and_binding_switch_rollback_on_40911_conflict(isolated_d
                 release_version=1,
                 compiled_digest="digest-v1",
                 definition_json={"stage": "v1"},
-                index_contract_json={"dims": 1024},
+                index_contract_json={
+                    "vector_provider": "qdrant",
+                    "embedding": {"model": "bge-m3", "dimensions": 1024, "metric": "cosine"},
+                },
                 auto_commit=False,
             )
             binding_v1 = await switch_binding_cas(
@@ -332,7 +335,10 @@ def test_atomic_release_and_binding_switch_rollback_on_40911_conflict(isolated_d
                 release_version=2,
                 compiled_digest="digest-v2",
                 definition_json={"stage": "v2"},
-                index_contract_json={"dims": 1024},
+                index_contract_json={
+                    "vector_provider": "qdrant",
+                    "embedding": {"model": "bge-m3", "dimensions": 1024, "metric": "cosine"},
+                },
                 auto_commit=False,
             )
             with pytest.raises(CustomException) as exc_info:
@@ -383,7 +389,10 @@ def test_atomic_release_and_binding_switch_rollback_on_40911_conflict(isolated_d
                 release_version=2,
                 compiled_digest="digest-v2",
                 definition_json={"stage": "v2"},
-                index_contract_json={"dims": 1024},
+                index_contract_json={
+                    "vector_provider": "qdrant",
+                    "embedding": {"model": "bge-m3", "dimensions": 1024, "metric": "cosine"},
+                },
                 auto_commit=False,
             )
             binding_v2 = await switch_binding_cas(

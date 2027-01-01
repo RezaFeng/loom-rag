@@ -10,7 +10,7 @@ from collections.abc import Sequence
 from typing import Any
 
 from app.integrations.model_gateway import ModelGatewayClient
-from app.pipelines.contracts import QueryPlan, RecallHit
+from app.pipelines.contracts import ChunkRecord, QueryPlan, RecallHit
 from app.retrieval.text_tokens import compute_lexical_tf, tokenize_text
 
 _DEFAULT_RERANKER_MODEL = "cross-encoder-default"
@@ -295,6 +295,33 @@ def _ordered_bigram_proximity_ratio(query_tokens: list[str], doc_tokens: list[st
     return matched / len(bigrams)
 
 
+def _build_rerank_document_text(chunk: ChunkRecord) -> str:
+    """构建去重后的精排输入文本：优先使用纯正文 raw_text，仅拼接一次标题与路径前缀。"""
+    raw_body = (chunk.raw_text or "").strip()
+    body = raw_body or (chunk.chunk_text or "").strip()
+    title = (chunk.doc_title or "").strip()
+    heading = (chunk.heading_path or "").strip()
+
+    prefix_parts: list[str] = []
+    if title and (not heading or not heading.lower().startswith(title.lower())):
+        prefix_parts.append(title)
+    if heading:
+        prefix_parts.append(heading)
+
+    if not raw_body and body:
+        body_lower = body.lower()
+        joined_prefix = " ".join(prefix_parts).strip()
+        if joined_prefix and body_lower.startswith(joined_prefix.lower()):
+            prefix_parts = []
+        else:
+            prefix_parts = [part for part in prefix_parts if not body_lower.startswith(part.lower())]
+
+    prefix = " ".join(prefix_parts).strip()
+    if prefix and body:
+        return f"{prefix}\n{body}"
+    return prefix or body
+
+
 def _compute_local_cross_interaction_score(query_plan: QueryPlan, hit: RecallHit) -> float:
     """计算离线确定性交叉交互精排分数（短语匹配 + 通用词元覆盖率 + 有序近邻二元组 + 标题对齐）。"""
     chunk = hit.chunk
@@ -316,7 +343,7 @@ def _compute_local_cross_interaction_score(query_plan: QueryPlan, hit: RecallHit
 
     query_tokens = tokenize_text(query_plan.raw_query)
     if query_tokens:
-        doc_tokens = tokenize_text(f"{chunk.doc_title} {chunk.heading_path} {chunk.chunk_text}")
+        doc_tokens = tokenize_text(_build_rerank_document_text(chunk))
         doc_token_set = set(doc_tokens)
         unique_q = set(query_tokens)
         overlap_ratio = len(unique_q & doc_token_set) / len(unique_q)
@@ -411,10 +438,7 @@ async def rerank_cross_encoder(
         payload: dict[str, Any] = {
             "model": effective_model,
             "query": query_plan.raw_query,
-            "documents": [
-                f"{hit.chunk.doc_title} {hit.chunk.heading_path} {hit.chunk.chunk_text}".strip()[:_MAX_REMOTE_RERANK_DOC_CHARS]
-                for _orig_idx, hit in remote_candidates
-            ],
+            "documents": [_build_rerank_document_text(hit.chunk)[:_MAX_REMOTE_RERANK_DOC_CHARS] for _orig_idx, hit in remote_candidates],
             "top_n": min(limit, len(remote_candidates)),
         }
         try:

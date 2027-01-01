@@ -18,6 +18,7 @@ from fastapi.testclient import TestClient
 from loguru import logger
 
 from app.core.config import BaseConfig
+from app.core.custom_exception import QoSDeferred
 from app.core.enums import CircuitCompartment, QoSPriority
 from app.core.middleware import MAX_LOG_BODY_BYTES, mask_mapping
 from app.core.response import api_response
@@ -119,6 +120,11 @@ def test_model_gateway_invokes_qos_governor_lifecycle_on_success_and_failure() -
             events.append(("record_success", compartment, rtt_seconds))
             super().record_success(compartment, rtt_seconds=rtt_seconds)
 
+        async def record_success_async(self, compartment: CircuitCompartment | str, rtt_seconds: float) -> None:
+            """代理异步成功回报并记录调用参数。"""
+            events.append(("record_success_async", compartment, rtt_seconds))
+            await super().record_success_async(compartment, rtt_seconds=rtt_seconds)
+
         async def record_failure_async(self, compartment: CircuitCompartment | str, status_code: int | None = None) -> bool:
             """代理异步失败回报并记录状态码。"""
             events.append(("record_failure_async", compartment, status_code))
@@ -177,10 +183,18 @@ def test_model_gateway_invokes_qos_governor_lifecycle_on_success_and_failure() -
             with pytest.raises(ModelGatewayTimeoutError):
                 await gateway.post_json("/v1/timeout", {"x": 1}, priority=QoSPriority.P0_ONLINE, timeout_seconds=0.1)
 
-            # 429 触发冷却后，P2_BULK 应被 QoS 治理直接拒绝且不发生租约泄漏
-            with pytest.raises(ModelGatewayQoSRejectedError):
+            # 429 触发冷却后，P2_BULK 应被 QoS 治理延后（QoSDeferred）且不发生租约泄漏
+            with pytest.raises(QoSDeferred) as defer_exc:
                 await gateway.embeddings({"input": ["bulk"]}, priority=QoSPriority.P2_BULK)
+            assert defer_exc.value.reason == "pool_cooldown"
 
+            assert governor.semaphore.snapshot()["active_leases"] == 0
+
+            # P0_ONLINE 无视 pool_cooldown，但熔断器开启（OPEN）时必须直接抛出 ModelGatewayQoSRejectedError 且不发生租约泄漏
+            for _ in range(5):
+                governor.circuit_breaker.record_failure(CircuitCompartment.EMBEDDING)
+            with pytest.raises(ModelGatewayQoSRejectedError):
+                await gateway.embeddings({"input": ["online"]}, priority=QoSPriority.P0_ONLINE)
             assert governor.semaphore.snapshot()["active_leases"] == 0
         finally:
             await gateway.close()
@@ -190,7 +204,7 @@ def test_model_gateway_invokes_qos_governor_lifecycle_on_success_and_failure() -
     assert ("acquire", CircuitCompartment.LLM_TAGGING, QoSPriority.P0_ONLINE, True) in events
     assert ("acquire", CircuitCompartment.EMBEDDING, QoSPriority.P1_FASTTRACK, True) in events
     assert ("acquire", CircuitCompartment.RERANKER, QoSPriority.P0_ONLINE, True) in events
-    assert any(item[0] == "record_success" and item[1] == CircuitCompartment.LLM_TAGGING and item[2] >= 0.0 for item in events)
+    assert any(item[0] == "record_success_async" and item[1] == CircuitCompartment.LLM_TAGGING and item[2] >= 0.0 for item in events)
     assert ("record_failure_async", CircuitCompartment.LLM_TAGGING, 429) in events
     assert ("record_failure_async", CircuitCompartment.LLM_TAGGING, None) in events
     assert events.count(("release", True)) == 5

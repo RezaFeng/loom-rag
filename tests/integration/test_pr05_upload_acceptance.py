@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import os
 import subprocess
@@ -26,12 +27,15 @@ from sqlalchemy.pool import NullPool
 from app.core.config import BaseConfig
 from app.core.enums import IngestRunStatus
 from app.db import session as db_session
+from app.integrations.qdrant import QdrantHybridVectorStore
 from app.integrations.storage import RustFSClient
+from app.integrations.vector_store import VectorCollectionTarget
 from app.main import create_app
 from app.models.document import KbDocument, KbIngestRun
 from app.models.outbox import KbOutboxEvent
 from app.services.document_service import submit_document
 from app.services.ingestion.worker_runner import run_ingest_worker_job
+from tests.fakes import DeterministicEmbeddingGateway
 
 pytestmark = pytest.mark.skipif(
     os.getenv("KB_RUN_REAL_INTEGRATION") != "1",
@@ -49,6 +53,7 @@ RUSTFS_ENDPOINT = os.getenv("RUSTFS_ENDPOINT_URL") or "http://127.0.0.1:29000"
 RUSTFS_ACCESS_KEY = os.getenv("RUSTFS_ACCESS_KEY") or "ragpro_access_key"
 RUSTFS_SECRET_KEY = os.getenv("RUSTFS_SECRET_KEY") or "ragpro_secret_key_change_me"
 RUSTFS_REGION = os.getenv("RUSTFS_REGION") or "cn-north-1"
+QDRANT_URL = os.getenv("PR05_QDRANT_URL") or os.getenv("QDRANT_URL") or "http://127.0.0.1:26333"
 
 
 def _pg_env(db_name: str) -> dict[str, str]:
@@ -133,6 +138,8 @@ def pr05_pg_and_rustfs(tmp_path_factory: pytest.TempPathFactory) -> Generator[tu
         RUSTFS_ACCESS_KEY=RUSTFS_ACCESS_KEY,
         RUSTFS_SECRET_KEY=RUSTFS_SECRET_KEY,
         RUSTFS_REGION=RUSTFS_REGION,
+        QDRANT_ENABLED=True,
+        QDRANT_URL=QDRANT_URL,
         KB_UPLOAD_TEMP_DIR=str(upload_tmp_dir),
         KB_VISION_PROVIDERS=[],
     )
@@ -485,163 +492,184 @@ def test_pr05_ac05_ac06_ac07_ac09_zero_wait_idempotency_cancel_and_broker_down(
     headers = {"X-Tenant-ID": "tenant-pr05", "X-KB-ID": kb_id}
 
     async def _run() -> None:
-        transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-            # 1. AC05 & AC09: Broker 不可达（127.0.0.1:1），wait_timeout_ms=0 照常返回 202 + Location + Idempotency-Key + build_uid=null
-            idem_key = "pr05-ac06-idem-key-001"
-            r1 = await client.post(
-                "/v1/documents/upload",
-                headers={**headers, "Idempotency-Key": idem_key},
-                files={"file": ("durable.md", b"# Durable Acceptance\nContent A", "text/markdown")},
-            )
-            assert r1.status_code == 202, r1.text
-            d1 = r1.json()["data"]
-            assert d1["build_uid"] is None
-            assert d1["idempotent_hit"] is False
-            assert r1.headers.get("idempotency-key") == idem_key
-            assert r1.headers.get("location") == f"/v1/runs/{d1['run_uid']}"
+        vector_store = QdrantHybridVectorStore.from_settings(base_settings)
+        model_gateway = DeterministicEmbeddingGateway()
+        try:
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                # 1. AC05 & AC09: Broker 不可达（127.0.0.1:1），wait_timeout_ms=0 照常返回 202 + Location + Idempotency-Key + build_uid=null
+                idem_key = "pr05-ac06-idem-key-001"
+                r1 = await client.post(
+                    "/v1/documents/upload",
+                    headers={**headers, "Idempotency-Key": idem_key},
+                    files={"file": ("durable.md", b"# Durable Acceptance\nContent A", "text/markdown")},
+                )
+                assert r1.status_code == 202, r1.text
+                d1 = r1.json()["data"]
+                assert d1["build_uid"] is None
+                assert d1["idempotent_hit"] is False
+                assert r1.headers.get("idempotency-key") == idem_key
+                assert r1.headers.get("location") == f"/v1/runs/{d1['run_uid']}"
 
-            # 2. AC06: 同键同摘要重放 -> 返回原 run_uid（idempotent_hit=true），Outbox 仍只有 1 条
-            r_replay = await client.post(
-                "/v1/documents/upload",
-                headers={**headers, "Idempotency-Key": idem_key},
-                files={"file": ("durable.md", b"# Durable Acceptance\nContent A", "text/markdown")},
-            )
-            assert r_replay.status_code == 202, r_replay.text
-            d_replay = r_replay.json()["data"]
-            assert d_replay["run_uid"] == d1["run_uid"]
-            assert d_replay["doc_uid"] == d1["doc_uid"]
-            assert d_replay["idempotent_hit"] is True
-            runs_cnt, outbox_cnt = await _count_runs_and_outbox("tenant-pr05", kb_id)
-            assert runs_cnt == 1
-            assert outbox_cnt == 1
+                # 2. AC06: 同键同摘要重放 -> 返回原 run_uid（idempotent_hit=true），Outbox 仍只有 1 条
+                r_replay = await client.post(
+                    "/v1/documents/upload",
+                    headers={**headers, "Idempotency-Key": idem_key},
+                    files={"file": ("durable.md", b"# Durable Acceptance\nContent A", "text/markdown")},
+                )
+                assert r_replay.status_code == 202, r_replay.text
+                d_replay = r_replay.json()["data"]
+                assert d_replay["run_uid"] == d1["run_uid"]
+                assert d_replay["doc_uid"] == d1["doc_uid"]
+                assert d_replay["idempotent_hit"] is True
+                runs_cnt, outbox_cnt = await _count_runs_and_outbox("tenant-pr05", kb_id)
+                assert runs_cnt == 1
+                assert outbox_cnt == 1
 
-            # 3. AC06: 同键异摘要 -> 409/40930
-            r_diff = await client.post(
-                "/v1/documents/upload",
-                headers={**headers, "Idempotency-Key": idem_key},
-                files={"file": ("durable.md", b"# DIFFERENT CONTENT", "text/markdown")},
-            )
-            assert r_diff.status_code == 409, r_diff.text
-            assert r_diff.json()["code"] == 40930
+                # 3. AC06: 同键异摘要 -> 409/40930
+                r_diff = await client.post(
+                    "/v1/documents/upload",
+                    headers={**headers, "Idempotency-Key": idem_key},
+                    files={"file": ("durable.md", b"# DIFFERENT CONTENT", "text/markdown")},
+                )
+                assert r_diff.status_code == 409, r_diff.text
+                assert r_diff.json()["code"] == 40930
 
-            # 4. AC05: GET /v1/runs/{run_uid} 与 POST /v1/runs/{run_uid}/cancel（含重复取消幂等）
-            r_run = await client.get(f"/v1/runs/{d1['run_uid']}", headers=headers)
-            assert r_run.status_code == 200
-            assert r_run.json()["data"]["run_status"] == IngestRunStatus.QUEUED.value
-            assert r_run.json()["data"]["build_uid"] is None
+                # 4. AC05: GET /v1/runs/{run_uid} 与 POST /v1/runs/{run_uid}/cancel（含重复取消幂等）
+                r_run = await client.get(f"/v1/runs/{d1['run_uid']}", headers=headers)
+                assert r_run.status_code == 200
+                assert r_run.json()["data"]["run_status"] == IngestRunStatus.QUEUED.value
+                assert r_run.json()["data"]["build_uid"] is None
 
-            r_cancel_1 = await client.post(f"/v1/runs/{d1['run_uid']}/cancel", headers=headers)
-            assert r_cancel_1.status_code == 200, r_cancel_1.text
-            assert r_cancel_1.json()["data"]["run_status"] == IngestRunStatus.CANCELLED.value
-            assert r_cancel_1.json()["data"]["already_terminal"] is False
+                r_cancel_1 = await client.post(f"/v1/runs/{d1['run_uid']}/cancel", headers=headers)
+                assert r_cancel_1.status_code == 200, r_cancel_1.text
+                assert r_cancel_1.json()["data"]["run_status"] == IngestRunStatus.CANCELLED.value
+                assert r_cancel_1.json()["data"]["already_terminal"] is False
 
-            r_cancel_2 = await client.post(f"/v1/runs/{d1['run_uid']}/cancel", headers=headers)
-            assert r_cancel_2.status_code == 200, r_cancel_2.text
-            assert r_cancel_2.json()["data"]["already_terminal"] is True
+                r_cancel_2 = await client.post(f"/v1/runs/{d1['run_uid']}/cancel", headers=headers)
+                assert r_cancel_2.status_code == 200, r_cancel_2.text
+                assert r_cancel_2.json()["data"]["already_terminal"] is True
 
-            # 5. AC07: 短等待超时（120ms）返回 202 且绝不取消任务；随后 Worker 仍可执行成功，成功后再取消返回 409/40921
-            t0 = time.perf_counter()
-            r_wait = await client.post(
-                "/v1/documents/upload?wait_timeout_ms=120",
-                headers={**headers, "Idempotency-Key": "pr05-ac07-short-wait"},
-                files={"file": ("short-wait.md", b"# Short Wait\nShould stay queued after timeout", "text/markdown")},
-            )
-            elapsed = time.perf_counter() - t0
-            assert r_wait.status_code == 202, r_wait.text
-            assert elapsed >= 0.1
-            wait_run_uid = r_wait.json()["data"]["run_uid"]
-            wait_doc_uid = r_wait.json()["data"]["doc_uid"]
+                # 5. AC07: 短等待超时（120ms）返回 202 且绝不取消任务；随后 Worker 仍可执行成功，成功后再取消返回 409/40921
+                t0 = time.perf_counter()
+                r_wait = await client.post(
+                    "/v1/documents/upload?wait_timeout_ms=120",
+                    headers={**headers, "Idempotency-Key": "pr05-ac07-short-wait"},
+                    files={"file": ("short-wait.md", b"# Short Wait\nShould stay queued after timeout", "text/markdown")},
+                )
+                elapsed = time.perf_counter() - t0
+                assert r_wait.status_code == 202, r_wait.text
+                assert elapsed >= 0.1
+                wait_run_uid = r_wait.json()["data"]["run_uid"]
+                wait_doc_uid = r_wait.json()["data"]["doc_uid"]
 
-            r_after_timeout = await client.get(f"/v1/runs/{wait_run_uid}", headers=headers)
-            assert r_after_timeout.json()["data"]["run_status"] == IngestRunStatus.QUEUED.value
+                r_after_timeout = await client.get(f"/v1/runs/{wait_run_uid}", headers=headers)
+                assert r_after_timeout.json()["data"]["run_status"] == IngestRunStatus.QUEUED.value
 
-            # 模拟独立 Worker 认领执行完成
-            worker_res = await run_ingest_worker_job(
-                db_session.AsyncSessionLocal,
+                # 模拟独立 Worker 认领执行完成
+                worker_res = await run_ingest_worker_job(
+                    db_session.AsyncSessionLocal,
+                    tenant_id="tenant-pr05",
+                    kb_id=kb_id,
+                    doc_uid=wait_doc_uid,
+                    run_uid=wait_run_uid,
+                    worker_id="pr05-integration-worker",
+                    settings=base_settings,
+                    storage_client=storage,
+                    vector_store=vector_store,
+                    model_gateway=model_gateway,
+                )
+                assert worker_res["status"] == "completed"
+
+                # 已成功任务禁止迟到取消 -> 409/40921
+                r_late_cancel = await client.post(f"/v1/runs/{wait_run_uid}/cancel", headers=headers)
+                assert r_late_cancel.status_code == 409, r_late_cancel.text
+                assert r_late_cancel.json()["code"] == 40921
+
+                # 6. AC07 (PR05-SPEC-03): 短等待期间 Worker 在超时前完成 -> 返回 HTTP 200 COMPLETED
+                async def _drive_worker_short_wait() -> None:
+                    for _ in range(50):
+                        await asyncio.sleep(0.05)
+                        async with db_session.AsyncSessionLocal() as probe_db:
+                            queued_row = (
+                                await probe_db.execute(
+                                    select(KbIngestRun)
+                                    .where(
+                                        KbIngestRun.tenant_id == "tenant-pr05",
+                                        KbIngestRun.kb_id == kb_id,
+                                        KbIngestRun.run_status == IngestRunStatus.QUEUED.value,
+                                    )
+                                    .order_by(KbIngestRun.id.desc())
+                                    .limit(1),
+                                )
+                            ).scalar_one_or_none()
+                        if queued_row is not None:
+                            await run_ingest_worker_job(
+                                db_session.AsyncSessionLocal,
+                                tenant_id="tenant-pr05",
+                                kb_id=kb_id,
+                                doc_uid=str(queued_row.doc_uid),
+                                run_uid=str(queued_row.run_uid),
+                                worker_id="pr05-short-wait-worker",
+                                settings=base_settings,
+                                storage_client=storage,
+                                vector_store=vector_store,
+                                model_gateway=model_gateway,
+                            )
+                            return
+
+                worker_bg = asyncio.create_task(_drive_worker_short_wait())
+                try:
+                    r_sync_ok = await client.post(
+                        "/v1/documents/upload?wait_timeout_ms=5000",
+                        headers={**headers, "Idempotency-Key": "pr05-ac07-short-wait-200"},
+                        files={"file": ("short-wait-200.md", b"# Short Wait 200\nCompleted before timeout.", "text/markdown")},
+                    )
+                finally:
+                    await worker_bg
+                assert r_sync_ok.status_code == 200, r_sync_ok.text
+                assert r_sync_ok.json()["data"]["ingest_status"] == "COMPLETED"
+                assert r_sync_ok.json()["data"]["build_uid"] is not None
+
+                # 7. AC07 (PR05-SPEC-03): 上传流中途取消/断开时彻底清理临时文件并归零临时盘预算
+                from app.services.ingestion.upload_streaming import (
+                    stream_reader_to_bounded_temp_file,
+                    temp_disk_budget_tracker,
+                )
+
+                chunks_emitted = 0
+
+                async def _aborting_reader(_size: int) -> bytes:
+                    nonlocal chunks_emitted
+                    chunks_emitted += 1
+                    if chunks_emitted == 1:
+                        return b"X" * 2048
+                    raise asyncio.CancelledError("client disconnected mid-upload")
+
+                budget_before = temp_disk_budget_tracker.used_bytes
+                with pytest.raises(asyncio.CancelledError):
+                    async with stream_reader_to_bounded_temp_file(
+                        _aborting_reader,
+                        max_upload_bytes=1024 * 1024,
+                        temp_dir=base_settings.KB_UPLOAD_TEMP_DIR,
+                        temp_disk_budget_bytes=1024 * 1024,
+                    ):
+                        pass
+                assert temp_disk_budget_tracker.used_bytes == budget_before
+        finally:
+            target = VectorCollectionTarget(
                 tenant_id="tenant-pr05",
                 kb_id=kb_id,
-                doc_uid=wait_doc_uid,
-                run_uid=wait_run_uid,
-                worker_id="pr05-integration-worker",
-                settings=base_settings,
-                storage_client=storage,
+                generation=1,
+                dimensions=1024,
+                model="sparse_local_v1",
+                allow_lexical_fallback=True,
             )
-            assert worker_res["status"] == "completed"
-
-            # 已成功任务禁止迟到取消 -> 409/40921
-            r_late_cancel = await client.post(f"/v1/runs/{wait_run_uid}/cancel", headers=headers)
-            assert r_late_cancel.status_code == 409, r_late_cancel.text
-            assert r_late_cancel.json()["code"] == 40921
-
-            # 6. AC07 (PR05-SPEC-03): 短等待期间 Worker 在超时前完成 -> 返回 HTTP 200 COMPLETED
-            async def _drive_worker_short_wait() -> None:
-                for _ in range(50):
-                    await asyncio.sleep(0.05)
-                    async with db_session.AsyncSessionLocal() as probe_db:
-                        queued_row = (
-                            await probe_db.execute(
-                                select(KbIngestRun)
-                                .where(
-                                    KbIngestRun.tenant_id == "tenant-pr05",
-                                    KbIngestRun.kb_id == kb_id,
-                                    KbIngestRun.run_status == IngestRunStatus.QUEUED.value,
-                                )
-                                .order_by(KbIngestRun.id.desc())
-                                .limit(1),
-                            )
-                        ).scalar_one_or_none()
-                    if queued_row is not None:
-                        await run_ingest_worker_job(
-                            db_session.AsyncSessionLocal,
-                            tenant_id="tenant-pr05",
-                            kb_id=kb_id,
-                            doc_uid=str(queued_row.doc_uid),
-                            run_uid=str(queued_row.run_uid),
-                            worker_id="pr05-short-wait-worker",
-                            settings=base_settings,
-                            storage_client=storage,
-                        )
-                        return
-
-            worker_bg = asyncio.create_task(_drive_worker_short_wait())
-            try:
-                r_sync_ok = await client.post(
-                    "/v1/documents/upload?wait_timeout_ms=5000",
-                    headers={**headers, "Idempotency-Key": "pr05-ac07-short-wait-200"},
-                    files={"file": ("short-wait-200.md", b"# Short Wait 200\nCompleted before timeout.", "text/markdown")},
-                )
-            finally:
-                await worker_bg
-            assert r_sync_ok.status_code == 200, r_sync_ok.text
-            assert r_sync_ok.json()["data"]["ingest_status"] == "COMPLETED"
-            assert r_sync_ok.json()["data"]["build_uid"] is not None
-
-            # 7. AC07 (PR05-SPEC-03): 上传流中途取消/断开时彻底清理临时文件并归零临时盘预算
-            from app.services.ingestion.upload_streaming import (
-                stream_reader_to_bounded_temp_file,
-                temp_disk_budget_tracker,
-            )
-
-            chunks_emitted = 0
-
-            async def _aborting_reader(_size: int) -> bytes:
-                nonlocal chunks_emitted
-                chunks_emitted += 1
-                if chunks_emitted == 1:
-                    return b"X" * 2048
-                raise asyncio.CancelledError("client disconnected mid-upload")
-
-            budget_before = temp_disk_budget_tracker.used_bytes
-            with pytest.raises(asyncio.CancelledError):
-                async with stream_reader_to_bounded_temp_file(
-                    _aborting_reader,
-                    max_upload_bytes=1024 * 1024,
-                    temp_dir=base_settings.KB_UPLOAD_TEMP_DIR,
-                    temp_disk_budget_bytes=1024 * 1024,
-                ):
-                    pass
-            assert temp_disk_budget_tracker.used_bytes == budget_before
+            with contextlib.suppress(Exception):
+                q_client = vector_store._get_client()
+                if await q_client.collection_exists(target.collection):
+                    await q_client.delete_collection(collection_name=target.collection)
+            await vector_store.close()
 
     asyncio.run(_run())
     assert list(Path(base_settings.KB_UPLOAD_TEMP_DIR).glob("upload_*.tmp")) == []

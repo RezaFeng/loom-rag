@@ -461,7 +461,8 @@ def test_immutable_release_and_binding_cas_conflict(isolated_db: Path) -> None:
                     "pipeline": "v1",
                 },
                 index_contract_json={
-                    "dims": 1024,
+                    "vector_provider": "qdrant",
+                    "embedding": {"model": "bge-m3", "dimensions": 1024, "metric": "cosine"},
                 },
                 creator="tester",
             )
@@ -479,7 +480,8 @@ def test_immutable_release_and_binding_cas_conflict(isolated_db: Path) -> None:
                         "pipeline": "v1",
                     },
                     index_contract_json={
-                        "dims": 1024,
+                        "vector_provider": "qdrant",
+                        "embedding": {"model": "bge-m3", "dimensions": 1024, "metric": "cosine"},
                     },
                 )
             assert dup_exc.value.status_code == 409
@@ -495,7 +497,8 @@ def test_immutable_release_and_binding_cas_conflict(isolated_db: Path) -> None:
                     "pipeline": "v2",
                 },
                 index_contract_json={
-                    "dims": 1024,
+                    "vector_provider": "qdrant",
+                    "embedding": {"model": "bge-m3", "dimensions": 1024, "metric": "cosine"},
                 },
             )
 

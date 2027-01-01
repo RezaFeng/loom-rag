@@ -249,6 +249,7 @@ def test_pr08_ac01_ac02_upload_publish_and_cross_protocol_provenance(pr08_pg_db:
                     tenant_id=tenant_id,
                     kb_id=kb_alpha,
                     name="alpha-reader",
+                    scope="read_write",
                     authorized_kb_ids=[kb_alpha],
                 )
             token_alpha = cred_alpha["secret_once"]
@@ -471,6 +472,7 @@ def test_pr08_ac03_ac07_replace_v2_failure_recovery_cursor_and_revocation(pr08_p
                     tenant_id=tenant_id,
                     kb_id=kb_alpha,
                     name="alpha-v2",
+                    scope="read_write",
                     authorized_kb_ids=[kb_alpha],
                 )
             hdrs = {"Authorization": f"Bearer {cred['secret_once']}", "X-KB-ID": kb_alpha}
@@ -775,6 +777,7 @@ def test_pr08_ac04_ac05_dual_principal_isolation_and_delete_all_endpoints(pr08_p
                     tenant_id=tenant_id,
                     kb_id=kb_alpha,
                     name="principal-a",
+                    scope="read_write",
                     authorized_kb_ids=[kb_alpha],
                 )
                 cred_b = await create_api_credential(
@@ -782,6 +785,7 @@ def test_pr08_ac04_ac05_dual_principal_isolation_and_delete_all_endpoints(pr08_p
                     tenant_id=tenant_id,
                     kb_id=kb_bravo,
                     name="principal-b",
+                    scope="admin",
                     authorized_kb_ids=[kb_bravo],
                 )
             hdrs_a = {"Authorization": f"Bearer {cred_a['secret_once']}", "X-KB-ID": kb_alpha}
@@ -934,6 +938,7 @@ def test_pr08_ac06_fail_closed_pg_opensearch_empty_and_degraded(pr08_pg_db: str)
                     tenant_id=tenant_id,
                     kb_id=kb_alpha,
                     name="alpha-ac06",
+                    scope="read_write",
                     authorized_kb_ids=[kb_alpha],
                 )
             hdrs = {"Authorization": f"Bearer {cred['secret_once']}", "X-KB-ID": kb_alpha}

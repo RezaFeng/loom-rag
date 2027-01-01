@@ -119,15 +119,28 @@ def test_document_closed_loop_blue_green_and_delete(isolated_db: Path) -> None:
         assert v2_resp.json()["data"]["doc_version"] == 2
         assert v2_resp.json()["data"]["active_version"] == 2
 
-        old_query = client.post(
+        old_query_lex = client.post(
+            "/v1/retrieve",
+            headers=hdrs,
+            json={
+                "query": "ALPHA99",
+                "profile": "lexical-fast",
+            },
+        )
+        assert old_query_lex.status_code == 200
+        assert old_query_lex.json()["data"]["evidences"] == []
+
+        old_query_hybrid = client.post(
             "/v1/retrieve",
             headers=hdrs,
             json={
                 "query": "ALPHA99",
             },
         )
-        assert old_query.status_code == 200
-        assert old_query.json()["data"]["evidences"] == []
+        assert old_query_hybrid.status_code == 200
+        hybrid_old_data = old_query_hybrid.json()["data"]
+        assert all(c["doc_version"] != 1 for c in hybrid_old_data["_meta"]["citations"])
+        assert all("ALPHA99" not in ev["content"] for ev in hybrid_old_data["evidences"])
 
         new_query = client.post(
             "/v1/retrieve",
@@ -190,16 +203,31 @@ def test_tombstone_draft_exemption_and_amends_policy_cascade(isolated_db: Path) 
         uid_2018 = resp_2018.json()["data"]["doc_uid"]
         assert resp_2018.json()["data"]["lifecycle_status"] == "ABOLISHED"
 
-        # 默认隐藏已废止文档
-        hidden_ret = client.post(
+        # 默认隐藏已废止文档：独有词条 OLDTOKEN 在词法快路径下必须空结果，OLDTOKEN2018 双模式均不得返回已废止 uid_2018
+        hidden_ret_exclusive = client.post(
             "/v1/retrieve",
             headers=hdrs,
             json={
-                "query": "OLDTOKEN2018",
+                "query": "OLDTOKEN",
+                "profile": "lexical-fast",
             },
         )
-        assert hidden_ret.status_code == 200
-        assert hidden_ret.json()["data"]["evidences"] == []
+        assert hidden_ret_exclusive.status_code == 200
+        assert hidden_ret_exclusive.json()["data"]["evidences"] == []
+
+        for retrieve_body in (
+            {"query": "OLDTOKEN2018", "profile": "lexical-fast"},
+            {"query": "OLDTOKEN2018"},
+        ):
+            hidden_ret = client.post(
+                "/v1/retrieve",
+                headers=hdrs,
+                json=retrieve_body,
+            )
+            assert hidden_ret.status_code == 200
+            hidden_data = hidden_ret.json()["data"]
+            assert all(c["doc_uid"] != uid_2018 for c in hidden_data["_meta"]["citations"])
+            assert all("OLDTOKEN2018" not in ev["content"] for ev in hidden_data["evidences"])
 
         # 未携带 X-Allow-Historical: true 时请求 include_abolished=True 返回 403
         forbidden_hist = client.post(

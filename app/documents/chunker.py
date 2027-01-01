@@ -22,8 +22,62 @@ from app.utils.uuid_tools import deterministic_uuid5
 
 _ASCII_TOKEN_PATTERN = re.compile(r"#?\d+(?:\.\d+)*[A-Za-z]*|[A-Za-z][A-Za-z0-9_./-]*")
 _CJK_RUN_PATTERN = re.compile(r"[\u4e00-\u9fff]+")
-_SENTENCE_BREAK_PATTERN = re.compile(r"(?<=[。！？；!?;])\s*|\n+")
-_SUBCLAUSE_BREAK_PATTERN = re.compile(r"(?<=[，、：:,])\s*")
+_EN_ABBREVIATIONS: frozenset[str] = frozenset(
+    {
+        "mr",
+        "mrs",
+        "ms",
+        "dr",
+        "prof",
+        "sr",
+        "jr",
+        "st",
+        "vs",
+        "etc",
+        "fig",
+        "figs",
+        "tab",
+        "eq",
+        "eqs",
+        "sec",
+        "ch",
+        "vol",
+        "no",
+        "nos",
+        "al",
+        "inc",
+        "ltd",
+        "corp",
+        "co",
+        "dept",
+        "gov",
+        "est",
+        "approx",
+        "min",
+        "max",
+        "ref",
+        "refs",
+        "pp",
+        "ed",
+        "eds",
+        "jan",
+        "feb",
+        "mar",
+        "apr",
+        "jun",
+        "jul",
+        "aug",
+        "sep",
+        "sept",
+        "oct",
+        "nov",
+        "dec",
+    },
+)
+_SENTENCE_CANDIDATE_PATTERN = re.compile(
+    r"(?:(?P<cjk_p>[。！？；])(?P<cjk_q>[”’\"」』）)\]]*)(?P<cjk_ws>\s*)|(?P<asc_p>[!?;]|\.)(?P<asc_q>[”’\"」』）)\]]*)(?P<asc_ws>\s+|(?=[\u4e00-\u9fff])))",
+)
+_SUBCLAUSE_CANDIDATE_PATTERN = re.compile(r"([，、：:,])(\s*)")
 _WHITESPACE_STRIP_PATTERN = re.compile(r"\s+")
 
 _LEAD_IN_PATTERN = re.compile(
@@ -352,12 +406,128 @@ def _build_prov_boxes(
     return prov_boxes
 
 
+_CLOSING_BEFORE_DOT_CHARS: frozenset[str] = frozenset(')]}”’"」』')
+_OPENING_AFTER_DOT_CHARS: frozenset[str] = frozenset("\"'(\u201c\u2018\uff08\u3010\u300c\u300e[")
+
+
+def _is_english_sentence_dot(line: str, dot_start: int, next_idx: int) -> bool:
+    """判断 ASCII 句点是否为真实句末边界（排除小数、版本号、编号、缩写及小写续写）。"""
+    if next_idx >= len(line):
+        return False
+    next_ch = line[next_idx]
+    is_cjk_next = "\u4e00" <= next_ch <= "\u9fff"
+    is_upper_next = next_ch.isascii() and next_ch.isupper()
+    is_digit_next = next_ch.isascii() and next_ch.isdigit()
+    is_open_next = next_ch in _OPENING_AFTER_DOT_CHARS
+    if not (is_upper_next or is_cjk_next or is_digit_next or is_open_next):
+        return False
+
+    # 省略号（.. / ...）仅在后续为大写或中文时断句
+    if dot_start > 0 and line[dot_start - 1] == ".":
+        return is_upper_next or is_cjk_next
+
+    if dot_start > 0 and line[dot_start - 1] in _CLOSING_BEFORE_DOT_CHARS:
+        return True
+
+    tok_start = dot_start
+    while tok_start > 0 and line[tok_start - 1].isascii() and line[tok_start - 1].isalnum():
+        tok_start -= 1
+    prev_token = line[tok_start:dot_start]
+    if not prev_token:
+        return False
+    if prev_token.isdigit():
+        return len(prev_token) > 3 and not (tok_start > 0 and line[tok_start - 1] == ".")
+    if len(prev_token) == 1 and prev_token.isalpha():
+        return False
+    return prev_token.lower() not in _EN_ABBREVIATIONS
+
+
+def _split_sentences_with_sep(text: str) -> list[tuple[str, str]]:
+    """按中英文句末标点与换行切分句子，并为每句记录与前一句的安全连接分隔符。"""
+    results: list[tuple[str, str]] = []
+    for raw_line in text.split("\n"):
+        line = raw_line.strip()
+        if not line:
+            continue
+        cursor = 0
+        next_sep = "\n"
+        for match in _SENTENCE_CANDIDATE_PATTERN.finditer(line):
+            cjk_p = match.group("cjk_p")
+            punct = cjk_p or match.group("asc_p")
+            ws = match.group("cjk_ws") if cjk_p else match.group("asc_ws")
+            seg_end = match.end("cjk_q") if cjk_p else match.end("asc_q")
+            punct_start = match.start("cjk_p") if cjk_p else match.start("asc_p")
+            after_idx = match.end()
+            if punct == "." and not _is_english_sentence_dot(line, punct_start, after_idx):
+                continue
+            seg = line[cursor:seg_end].strip()
+            if seg:
+                results.append((seg, next_sep))
+                next_char = line[after_idx] if after_idx < len(line) else ""
+                needs_space = bool(ws) and (punct in {"!", "?", ";", "."} or (bool(next_char) and next_char.isascii() and next_char.isalnum()))
+                next_sep = " " if needs_space else ""
+            cursor = after_idx
+        tail = line[cursor:].strip()
+        if tail:
+            results.append((tail, next_sep))
+    return results
+
+
+def _split_subclauses_with_sep(sentence: str, first_sep: str) -> list[tuple[str, str]]:
+    """按中英文子句标点切分超长句，保留英文逗号/冒号后的空格分隔符。"""
+    results: list[tuple[str, str]] = []
+    cursor = 0
+    next_sep = first_sep
+    for match in _SUBCLAUSE_CANDIDATE_PATTERN.finditer(sentence):
+        punct = match.group(1)
+        ws = match.group(2)
+        seg = sentence[cursor : match.end(1)].strip()
+        if seg:
+            results.append((seg, next_sep))
+            next_sep = " " if (punct in {",", ":"} and bool(ws)) else ""
+        cursor = match.end()
+    tail = sentence[cursor:].strip()
+    if tail:
+        results.append((tail, next_sep))
+    return results
+
+
+def _slice_long_text_with_sep(text: str, max_chars: int, first_sep: str) -> list[tuple[str, str]]:
+    """对无标点超长文本执行定长切窗，并在英文单词边界优先回退空格切分。"""
+    pieces: list[tuple[str, str]] = []
+    length = len(text)
+    offset = 0
+    next_sep = first_sep
+    step = max(1, max_chars)
+    while offset < length:
+        end = min(offset + step, length)
+        used_space_break = False
+        if end < length and text[end].isascii() and text[end].isalnum():
+            space_idx = text.rfind(" ", offset + step // 2, end)
+            if space_idx > offset:
+                end = space_idx
+                used_space_break = True
+        piece = text[offset:end].rstrip() if used_space_break else text[offset:end]
+        if piece:
+            pieces.append((piece, next_sep))
+        if used_space_break:
+            while end < length and text[end] == " ":
+                end += 1
+            next_sep = " "
+        else:
+            next_sep = ""
+        if end <= offset:
+            end = min(offset + step, length)
+        offset = end
+    return pieces
+
+
 def _decompose_unit_to_atoms(
     node: DOMNode,
     text: str,
     max_atom_tokens: int,
 ) -> list[_SentenceAtom]:
-    """将单个段落按句号/分号/换行（超长句回退至逗号及定长字符窗口）拆解为带节点归属的句子原子。"""
+    """将单个段落按中英文句号/分号/换行（超长句回退至子句及词边界窗口）拆解为带节点归属的句子原子。"""
     cleaned = text.strip()
     if not cleaned:
         return []
@@ -365,46 +535,42 @@ def _decompose_unit_to_atoms(
     if tok <= max_atom_tokens:
         return [_SentenceAtom(node=node, text=cleaned, tokens=tok, separator="\n")]
 
-    raw_sentences = [seg.strip() for seg in _SENTENCE_BREAK_PATTERN.split(cleaned) if seg and seg.strip()]
+    raw_sentences = _split_sentences_with_sep(cleaned)
     atoms: list[_SentenceAtom] = []
     cap = max(24, int(max_atom_tokens))
 
-    for sent_idx, sent in enumerate(raw_sentences):
-        sep = "\n" if sent_idx == 0 else ""
+    for sent, sep in raw_sentences:
         sent_tok = _estimate_token_count(sent)
         if sent_tok <= cap:
             atoms.append(_SentenceAtom(node=node, text=sent, tokens=sent_tok, separator=sep))
             continue
 
-        sub_clauses = [sub.strip() for sub in _SUBCLAUSE_BREAK_PATTERN.split(sent) if sub and sub.strip()]
+        sub_clauses = _split_subclauses_with_sep(sent, sep)
         if len(sub_clauses) > 1:
-            for sub_idx, sub in enumerate(sub_clauses):
-                sub_sep = sep if sub_idx == 0 else ""
+            for sub, sub_sep in sub_clauses:
                 sub_tok = _estimate_token_count(sub)
                 if sub_tok <= cap:
                     atoms.append(_SentenceAtom(node=node, text=sub, tokens=sub_tok, separator=sub_sep))
                 else:
                     max_chars = max(cap * 2, 120)
-                    for offset in range(0, len(sub), max_chars):
-                        piece = sub[offset : offset + max_chars]
+                    for piece, piece_sep in _slice_long_text_with_sep(sub, max_chars, sub_sep):
                         atoms.append(
                             _SentenceAtom(
                                 node=node,
                                 text=piece,
                                 tokens=_estimate_token_count(piece),
-                                separator=sub_sep if offset == 0 else "",
+                                separator=piece_sep,
                             ),
                         )
         else:
             max_chars = max(cap * 2, 120)
-            for offset in range(0, len(sent), max_chars):
-                piece = sent[offset : offset + max_chars]
+            for piece, piece_sep in _slice_long_text_with_sep(sent, max_chars, sep):
                 atoms.append(
                     _SentenceAtom(
                         node=node,
                         text=piece,
                         tokens=_estimate_token_count(piece),
-                        separator=sep if offset == 0 else "",
+                        separator=piece_sep,
                     ),
                 )
     return atoms

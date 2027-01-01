@@ -8,6 +8,7 @@ import asyncio
 import hashlib
 import os
 import time
+from datetime import timedelta
 from pathlib import Path
 
 import httpx
@@ -21,7 +22,9 @@ from app.integrations.storage import RustFSClient
 from app.models.document import KbDocBuild, KbDocument, KbIngestRun
 from app.models.outbox import KbOutboxEvent
 from app.models.raw_object import KbRawObject
+from app.services import document_service
 from app.services.document_service import reconcile_orphan_objects
+from app.services.documents import raw_objects
 from app.tasks import celery_app as celery_module
 from app.tasks import ingest_tasks
 from tests.ingest_support import create_ingest_app, submit_with_test_worker
@@ -229,43 +232,59 @@ def test_run_status_and_document_list_progress_warnings_error_retryable(isolated
     asyncio.run(_run())
 
 
-def test_submit_document_storage_compensation_on_db_commit_failure(isolated_db: Path) -> None:
-    """验证数据库提交失败时自动补偿删除新写孤儿原件，同时绝不误删被既有文档共享的同哈希原件。"""
+def test_submit_document_storage_compensation_on_db_commit_failure(
+    isolated_db: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """验证 PR17 契约：数据库受理失败时先保留原件并登记回收意图，宽限期后仅回收无引用孤儿，绝不误删共享原件。"""
     del isolated_db
 
     async def _run() -> None:
         cfg = config_module.get_config()
         storage = RustFSClient.from_settings(cfg)
+        now = raw_objects.default_clock()
+        monkeypatch.setattr(raw_objects, "default_clock", lambda: now)
+
+        async def _failing_accept(*_args: object, **_kwargs: object) -> object:
+            raise RuntimeError("simulated db commit failure")
+
         try:
-            # 场景 1：全新原件写入后数据库 commit 失败 -> 必须补偿删除，不残留孤儿对象
-            orphan_bytes = "# 孤儿原件补偿测试\n数据库提交失败时必须清理原件。".encode()
+            # 场景 1：全新原件写入后数据库受理失败 -> 立即保留原件并登记回收意图；宽限期后安全回收
+            orphan_bytes = "# 孤儿原件补偿测试\n数据库提交失败时必须登记回收意图。".encode()
             orphan_sha = hashlib.sha256(orphan_bytes).hexdigest()
             orphan_raw_key = RustFSClient.build_raw_key(orphan_sha)
 
+            with monkeypatch.context() as fault:
+                fault.setattr(document_service, "accept_submission", _failing_accept)
+                async with db_session.AsyncSessionLocal() as db:
+                    with pytest.raises(RuntimeError, match="simulated db commit failure"):
+                        await submit_with_test_worker(
+                            db,
+                            tenant_id="default-tenant",
+                            kb_id="kb-comp",
+                            title="orphan-fail.md",
+                            raw_bytes=orphan_bytes,
+                            mime_type="text/markdown",
+                            wait_timeout_ms=0,
+                            settings=cfg,
+                            storage_client=storage,
+                        )
+
+            assert await storage.exists(storage.bucket_raw, orphan_raw_key)
             async with db_session.AsyncSessionLocal() as db:
-                original_commit = db.commit
+                coord = (await db.execute(select(KbRawObject).where(KbRawObject.content_key == orphan_raw_key))).scalar_one()
+                assert coord.writer_token is None
+                assert coord.reclaim_after is not None
+            async with db_session.AsyncSessionLocal() as db:
+                assert await raw_objects.reclaim_raw_object(db, storage, orphan_raw_key, observed_key=orphan_raw_key) is None
 
-                async def _failing_commit() -> None:
-                    raise RuntimeError("simulated db commit failure")
-
-                db.commit = _failing_commit  # type: ignore[method-assign]
-                with pytest.raises(RuntimeError, match="simulated db commit failure"):
-                    await submit_with_test_worker(
-                        db,
-                        tenant_id="default-tenant",
-                        kb_id="kb-comp",
-                        title="orphan-fail.md",
-                        raw_bytes=orphan_bytes,
-                        mime_type="text/markdown",
-                        wait_timeout_ms=0,
-                        settings=cfg,
-                        storage_client=storage,
-                    )
-                db.commit = original_commit  # type: ignore[method-assign]
-
+            now += timedelta(seconds=cfg.KB_RAW_OBJECT_LEASE_GRACE_SECONDS + 1)
+            async with db_session.AsyncSessionLocal() as db:
+                reclaimed = await raw_objects.reclaim_raw_object(db, storage, orphan_raw_key, observed_key=orphan_raw_key)
+                assert reclaimed == (orphan_raw_key, True)
             assert not await storage.exists(storage.bucket_raw, orphan_raw_key)
 
-            # 场景 2：已有文档引用同一 SHA-256 原件，第二份文档 commit 失败 -> 绝不能误删共享原件
+            # 场景 2：已有文档引用同一 SHA-256 原件，第二份文档受理失败 -> 宽限期后也绝不能误删共享原件
             shared_bytes = "# 共享内容原件\n多份文档共享相同 SHA-256 原件键。".encode()
             shared_sha = hashlib.sha256(shared_bytes).hexdigest()
             shared_raw_key = RustFSClient.build_raw_key(shared_sha)
@@ -285,25 +304,25 @@ def test_submit_document_storage_compensation_on_db_commit_failure(isolated_db: 
                 assert first_res["ingest_status"] == DocumentIngestStatus.COMPLETED.value
             assert await storage.exists(storage.bucket_raw, shared_raw_key)
 
+            with monkeypatch.context() as fault:
+                fault.setattr(document_service, "accept_submission", _failing_accept)
+                async with db_session.AsyncSessionLocal() as db:
+                    with pytest.raises(RuntimeError, match="simulated db commit failure"):
+                        await submit_with_test_worker(
+                            db,
+                            tenant_id="default-tenant",
+                            kb_id="kb-comp",
+                            title="shared-2.md",
+                            raw_bytes=shared_bytes,
+                            mime_type="text/markdown",
+                            wait_timeout_ms=0,
+                            settings=cfg,
+                            storage_client=storage,
+                        )
+
+            now += timedelta(seconds=cfg.KB_RAW_OBJECT_LEASE_GRACE_SECONDS + 1)
             async with db_session.AsyncSessionLocal() as db:
-
-                async def _failing_commit_2() -> None:
-                    raise RuntimeError("simulated second db commit failure")
-
-                db.commit = _failing_commit_2  # type: ignore[method-assign]
-                with pytest.raises(RuntimeError, match="simulated second db commit failure"):
-                    await submit_with_test_worker(
-                        db,
-                        tenant_id="default-tenant",
-                        kb_id="kb-comp",
-                        title="shared-2.md",
-                        raw_bytes=shared_bytes,
-                        mime_type="text/markdown",
-                        wait_timeout_ms=0,
-                        settings=cfg,
-                        storage_client=storage,
-                    )
-
+                assert await raw_objects.reclaim_raw_object(db, storage, shared_raw_key, observed_key=shared_raw_key) is None
             assert await storage.exists(storage.bucket_raw, shared_raw_key)
         finally:
             await storage.close()

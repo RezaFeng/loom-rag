@@ -233,6 +233,7 @@ async def delete_or_abolish_document(
         doc_uid=doc_uid,
         superseded_by_doc_uid=superseded_by_doc_uid if target_status == DocumentLifecycleStatus.ABOLISHED else None,
         effective_date=effective_date,
+        deactivate_rules=False,
         clock=clock,
     )
 

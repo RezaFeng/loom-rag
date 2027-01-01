@@ -1203,17 +1203,39 @@ def test_pr04_ac06_index_verification_proof_and_outbox_ack_cannot_publish(pg_hea
                 assert unverified_pub.applied is False
                 assert unverified_pub.error_code == "BUILD_NOT_VERIFIED"
 
-                # 5. Outbox 投递确认（PENDING -> IN_FLIGHT -> DELIVERED）绝不能单独激活生效指针
-                ev = (await db.execute(select(KbOutboxEvent).where(KbOutboxEvent.doc_uid == doc_uid))).scalar_one()
+                # 5. PR17: DISPATCH_INGEST 归属派发器管理，通用 Outbox 回写拒绝；UPSERT_INDEX 投递确认也绝不能单独激活生效指针
+                dispatch_ev = (await db.execute(select(KbOutboxEvent).where(KbOutboxEvent.doc_uid == doc_uid))).scalar_one()
+                guard_res = await advance_outbox_target_delivery(
+                    db,
+                    event_id=int(dispatch_ev.id),
+                    target_status=OutboxTargetStatus.IN_FLIGHT,
+                    clock=lambda: BASE_CLOCK_TIME + timedelta(seconds=10),
+                )
+                assert guard_res.applied is False
+                assert guard_res.error_code == "OUTBOX_NOT_FOUND"
+
+                upsert_ev, _created = await enqueue_outbox_event_in_tx(
+                    db,
+                    tenant_id="t-ac06",
+                    kb_id="kb-ac06",
+                    doc_uid=doc_uid,
+                    doc_version=1,
+                    build_uid=build_uid,
+                    event_type=OutboxEventType.UPSERT_INDEX,
+                    dedup_key=f"ac06-upsert-{build_uid}",
+                    payload_json={"build_uid": build_uid},
+                    clock=lambda: BASE_CLOCK_TIME + timedelta(seconds=10),
+                    auto_commit=True,
+                )
                 step1 = await advance_outbox_target_delivery(
                     db,
-                    event_id=int(ev.id),
+                    event_id=int(upsert_ev.id),
                     target_status=OutboxTargetStatus.IN_FLIGHT,
                     clock=lambda: BASE_CLOCK_TIME + timedelta(seconds=11),
                 )
                 step2 = await advance_outbox_target_delivery(
                     db,
-                    event_id=int(ev.id),
+                    event_id=int(upsert_ev.id),
                     target_status=OutboxTargetStatus.DELIVERED,
                     clock=lambda: BASE_CLOCK_TIME + timedelta(seconds=12),
                 )

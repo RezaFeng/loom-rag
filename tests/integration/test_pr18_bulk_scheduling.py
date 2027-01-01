@@ -100,7 +100,13 @@ def test_pr18_shanghai_boundaries_and_bounded_wait() -> None:
     """Verify inclusive opening, exclusive closing and distinct transient/configuration errors."""
     now = [datetime(2026, 12, 29, tzinfo=UTC).timestamp() - 1]
     governor = QoSGovernor.from_settings(
-        BaseConfig(QOS_TOTAL_WEIGHT_CAPACITY=12, QOS_RESERVED_P0_WEIGHT=3, QOS_RESERVED_P1_WEIGHT=3, QOS_SHORT_WAIT_SECONDS=0.05),
+        BaseConfig(
+            REDIS_ENABLED=False,
+            QOS_TOTAL_WEIGHT_CAPACITY=12,
+            QOS_RESERVED_P0_WEIGHT=3,
+            QOS_RESERVED_P1_WEIGHT=3,
+            QOS_SHORT_WAIT_SECONDS=0.05,
+        ),
         clock=lambda: now[0],
     )
     governor.update_runtime_policy(day_bulk_quota=2, night_bulk_quota=5)

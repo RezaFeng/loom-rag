@@ -544,6 +544,7 @@ async def record_supersession_and_cascade_amends_in_tx(
     doc_uid: str,
     superseded_by_doc_uid: str | None = None,
     effective_date: date | None = None,
+    deactivate_rules: bool = True,
     clock: Clock = default_clock,
 ) -> list[str]:
     """在 documents 域内写入 SUPERSEDES 血缘边并将依赖该文档的 ACTIVE 修订单级联置为 SUPERSEDED_CASCADE。"""
@@ -638,16 +639,17 @@ async def record_supersession_and_cascade_amends_in_tx(
             cascaded_doc_uids.append(str(ref.src_doc_uid))
 
     # 废止主文档及全部级联失活 AMENDS 修订单的衍生本体规则与流程（防幽灵规则继续拦截）
-    for deactivated_uid in [doc_uid, *cascaded_doc_uids]:
-        await deactivate_rules_for_document(
-            db,
-            tenant_id=tenant_id,
-            kb_id=kb_id,
-            doc_uid=deactivated_uid,
-            now_audit=now,
-            now_epoch_ts=now_ts,
-            auto_commit=False,
-        )
+    if deactivate_rules:
+        for deactivated_uid in [doc_uid, *cascaded_doc_uids]:
+            await deactivate_rules_for_document(
+                db,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                doc_uid=deactivated_uid,
+                now_audit=now,
+                now_epoch_ts=now_ts,
+                auto_commit=False,
+            )
 
     await db.flush()
     return cascaded_doc_uids
