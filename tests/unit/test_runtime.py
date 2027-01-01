@@ -22,19 +22,27 @@ from app.models.base import Base
 
 
 def test_local_config_precedence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """验证开发者本地配置覆盖共享环境文件，且进程环境变量优先级最高。"""
+    """验证配置覆盖优先级：进程环境变量 > ENV_FILE > .env.local > .env，并拒绝非法环境名。"""
     monkeypatch.setattr(config, "BASE_DIR", tmp_path)
     monkeypatch.delenv("ENV_FILE", raising=False)
     monkeypatch.delenv("SECRET_KEY", raising=False)
 
-    (tmp_path / ".env.development").write_text("SECRET_KEY=shared-dev-secret\n", encoding="utf-8")
-    (tmp_path / ".env.development.local").write_text("SECRET_KEY=local-override-secret\n", encoding="utf-8")
-
+    (tmp_path / ".env").write_text("SECRET_KEY=shared-env-secret\n", encoding="utf-8")
+    (tmp_path / ".env.local").write_text("SECRET_KEY=local-override-secret\n", encoding="utf-8")
     files = config.resolve_env_files("development")
     assert config.BaseConfig(_env_file=files).SECRET_KEY == "local-override-secret"
 
+    explicit_file = tmp_path / "custom.env"
+    explicit_file.write_text("SECRET_KEY=explicit-file-secret\n", encoding="utf-8")
+    monkeypatch.setenv("ENV_FILE", str(explicit_file))
+    explicit_files = config.resolve_env_files("development")
+    assert config.BaseConfig(_env_file=explicit_files).SECRET_KEY == "explicit-file-secret"
+
     monkeypatch.setenv("SECRET_KEY", "process-env-secret")
-    assert config.BaseConfig(_env_file=files).SECRET_KEY == "process-env-secret"
+    assert config.BaseConfig(_env_file=explicit_files).SECRET_KEY == "process-env-secret"
+
+    with pytest.raises(ValueError, match="不支持的运行环境"):
+        config.resolve_env_files("invalid-env")
 
 
 @pytest.mark.parametrize(
@@ -183,26 +191,56 @@ def test_auth_startup_guard_rejects_dev_passthrough_and_missing_secrets(
 
 
 def test_env_files_declare_rustfs_local_dir_and_protected_auth_mode(monkeypatch: pytest.MonkeyPatch) -> None:
-    """验证各环境配置文件声明 RUSTFS_LOCAL_DIR 且预发布/生产默认使用 service_token。"""
-    monkeypatch.delenv("AUTH_MODE", raising=False)
-    monkeypatch.delenv("RUSTFS_LOCAL_DIR", raising=False)
-    monkeypatch.delenv("AUTH_SERVICE_CREDENTIALS_JSON", raising=False)
+    """验证内置环境预设声明 RUSTFS_LOCAL_DIR 与受保护默认鉴权模式，且仅保留两份样例模板。"""
+    for env_key in (
+        "AUTH_MODE",
+        "RUSTFS_LOCAL_DIR",
+        "AUTH_SERVICE_CREDENTIALS_JSON",
+        "DB_BACKEND",
+        "KB_ENABLE_CONSOLE",
+        "ENV",
+        "FAST_API_ENV",
+        "DEBUG",
+    ):
+        monkeypatch.delenv(env_key, raising=False)
 
-    dev_cfg = config.BaseConfig(_env_file=config.BASE_DIR / ".env.development")
-    test_cfg = config.BaseConfig(_env_file=config.BASE_DIR / ".env.test")
-    staging_cfg = config.BaseConfig(_env_file=config.BASE_DIR / ".env.staging")
-    prod_cfg = config.BaseConfig(_env_file=config.BASE_DIR / ".env.production")
+    dev_cfg = config.BaseConfig(ENV="development")
+    test_cfg = config.BaseConfig(ENV="test")
+    staging_cfg = config.BaseConfig(ENV="staging")
+    prod_cfg = config.BaseConfig(ENV="production")
 
     assert dev_cfg.RUSTFS_LOCAL_DIR == ".loom_storage"
     assert test_cfg.RUSTFS_LOCAL_DIR == ".loom_storage"
     assert staging_cfg.RUSTFS_LOCAL_DIR == ".loom_storage"
     assert prod_cfg.RUSTFS_LOCAL_DIR == ".loom_storage"
 
+    assert dev_cfg.DEBUG is False
     assert dev_cfg.AUTH_MODE == AuthMode.DEV_PASSTHROUGH
+    assert dev_cfg.DB_BACKEND == "sqlite"
+    assert test_cfg.DEBUG is False
     assert test_cfg.AUTH_MODE == AuthMode.DEV_PASSTHROUGH
+    assert test_cfg.DB_BACKEND == "sqlite"
+    assert test_cfg.SQLITE_DATABASE == "loom_rag_test.db"
+    assert test_cfg.RUN_PORT == 8081
+
     assert staging_cfg.AUTH_MODE == AuthMode.SERVICE_TOKEN
+    assert staging_cfg.DB_BACKEND == "postgresql"
+    assert staging_cfg.KB_ENABLE_CONSOLE is False
+    assert staging_cfg.ALLOW_ORIGINS == []
     assert prod_cfg.AUTH_MODE == AuthMode.SERVICE_TOKEN
+    assert prod_cfg.DB_BACKEND == "postgresql"
+    assert prod_cfg.KB_ENABLE_CONSOLE is False
+    assert prod_cfg.ALLOW_ORIGINS == []
     assert prod_cfg.parse_service_credentials() == {}
+
+    for retired in (".env.development", ".env.test", ".env.staging", ".env.production"):
+        assert not (config.BASE_DIR / retired).exists()
+
+    for template in (".env.example", ".env.compose.example"):
+        template_path = config.BASE_DIR / template
+        assert template_path.is_file()
+        parsed = config.BaseConfig(_env_file=template_path)
+        assert parsed.RUSTFS_LOCAL_DIR == ".loom_storage"
 
 
 def test_partial_startup_reverse_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:

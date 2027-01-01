@@ -117,6 +117,22 @@ PDF_ONNX_TABLE_MODEL_DIR=/opt/loom-rag-models/lynxtsr
 VISION_LOCAL_OCR_MODEL_DIR=/opt/loom-rag-models/rapidocr
 ```
 
+#### 纯 CPU 线程与并发调优建议（不同核数机器）
+
+- `*_INTRA_THREADS`：单个模型推理**内部**可使用的并行线程数，启动时会自动按 `[1, 机器核数]` 封顶。
+- `*_INTER_THREADS`：模型不同分支之间的并行度，当前顺序结构轻量视觉模型保持 `1` 即可。
+- `VISION_LOCAL_OCR_MAX_CONCURRENCY`：**单个进程**内同一时刻最多允许跑几页本地 OCR（通过信号量控制，防止并发请求打满 CPU 与内存）。
+
+| 机器规格 | `VISION_LOCAL_OCR_INTRA_THREADS` / `PDF_ONNX_INTRA_THREADS` | `VISION_LOCAL_OCR_MAX_CONCURRENCY` | `CELERY_P1_AUTOSCALE` / `CELERY_P2_AUTOSCALE` | 说明 |
+| --- | --- | --- | --- | --- |
+| 1–2 核小机器 | `1` | `1` | `1,1` / `1,1` | 避免多进程抢核，内存与延迟更稳 |
+| 4 核机器（默认推荐） | `2` | `1` | `2,1` / `2,1` | 开箱即用默认配比，兼顾单页速度与稳态 |
+| 8–16 核及以上大机器 | `2`–`4` | `1`–`2` | `4,2` 或 `8,2` | 优先增加 Worker 并发数提升总吞吐 |
+
+两条实用提醒：
+1. 轻量 ONNX 模型（30–200 MB）单会话开 **2–4 个线程**性价比最高；大机器想吃满算力请优先增加 Celery Worker 并发（`CELERY_P1_AUTOSCALE` / `CELERY_P2_AUTOSCALE`），**不要**把单模型 `INTRA_THREADS` 直接拉到 `8` 或 `16`（同步开销会抵消并行收益）。
+2. Docker / K8s **容器限核**部署时，`os.cpu_count()` 可能仍显示宿主机总核数，请按容器实际 CPU 配额填写线程数，勿超配。`docker-compose.yml` 已透传上述全部 10 项 `VISION_LOCAL_OCR_*` / `PDF_ONNX_*` 环境变量，在 `.env` 或 `.env.compose` 中覆盖即可生效。
+
 ### 本地验证与全量自检
 
 日常修改按 [AGENTS.md 的按风险验证规则](AGENTS.md#按风险验证)选择检查项。需要全量验证时，在隔离测试环境执行以下命令。

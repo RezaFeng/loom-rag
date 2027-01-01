@@ -10,7 +10,9 @@ __pycache__/
 /*.db-journal
 /*.db-wal
 /*.db-shm
-.env.development.local
+.env
+.env.local
+.env.compose
 .impeccable/
 .loom_storage/
 /dist/

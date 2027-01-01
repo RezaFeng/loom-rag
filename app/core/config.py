@@ -11,20 +11,44 @@ import tempfile
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
+from typing import Any
 from urllib.parse import quote
 
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic.fields import FieldInfo
+from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, SettingsConfigDict
 
 from app.core.enums import AuthMode, Environment
 
 BASE_DIR = Path(__file__).resolve().parents[2]
 DEFAULT_ENV = Environment.DEVELOPMENT.value
 ENV_FILE_ENV_VAR = "ENV_FILE"
-ENV_FILE_MAP = {
-    Environment.DEVELOPMENT.value: ".env.development",
-    Environment.TEST.value: ".env.test",
-    Environment.STAGING.value: ".env.staging",
-    Environment.PRODUCTION.value: ".env.production",
+SUPPORTED_ENVS: frozenset[str] = frozenset(env.value for env in Environment)
+
+_PROTECTED_ENV_PRESET: dict[str, Any] = {
+    "RUN_HOST": "0.0.0.0",  # noqa: S104
+    "ALLOW_ORIGINS": [],
+    "ALLOW_METHODS": ["GET", "POST", "PUT", "DELETE"],
+    "DB_BACKEND": "postgresql",
+    "POSTGRESQL_HOSTNAME": "postgres",
+    "REDIS_HOST": "redis",
+    "KB_ENABLE_CONSOLE": False,
+    "QDRANT_URL": "http://qdrant:6333",
+    "RUSTFS_ENDPOINT_URL": "http://rustfs:9000",
+    "AUTH_MODE": AuthMode.SERVICE_TOKEN,
+}
+
+ENV_PRESETS: dict[str, dict[str, Any]] = {
+    Environment.DEVELOPMENT.value: {
+        "SECRET_KEY": "dev-only-secret-key",
+    },
+    Environment.TEST.value: {
+        "SECRET_KEY": "test-only-secret-key",
+        "RUN_PORT": 8081,
+        "SQLITE_DATABASE": "loom_rag_test.db",
+        "POSTGRESQL_DATABASE": "loom_rag_test",
+    },
+    Environment.STAGING.value: dict(_PROTECTED_ENV_PRESET),
+    Environment.PRODUCTION.value: dict(_PROTECTED_ENV_PRESET),
 }
 
 
@@ -45,11 +69,20 @@ def normalize_env(env: str | None) -> str:
 
 
 def resolve_env_files(env_name: str) -> list[Path]:
-    """按优先级装载环境配置，开发者本地配置最后覆盖。"""
-    if env_name not in ENV_FILE_MAP:
+    """按优先级装载环境配置，开发者本地配置与显式 ENV_FILE 依次覆盖。"""
+    normalized = normalize_env(env_name)
+    if normalized not in SUPPORTED_ENVS:
         raise ValueError(f"不支持的运行环境 ENV: {env_name}")
 
     paths: list[Path] = []
+
+    base_env = BASE_DIR / ".env"
+    if base_env.exists():
+        paths.append(base_env)
+
+    local_env = BASE_DIR / ".env.local"
+    if local_env.exists():
+        paths.append(local_env)
 
     explicit = os.getenv(ENV_FILE_ENV_VAR)
     if explicit:
@@ -60,19 +93,57 @@ def resolve_env_files(env_name: str) -> list[Path]:
             raise FileNotFoundError(f"{ENV_FILE_ENV_VAR} 指定的文件不存在: {explicit_path}")
         paths.append(explicit_path)
 
-    base_env = BASE_DIR / ".env"
-    if base_env.exists():
-        paths.append(base_env)
-
-    env_specific = BASE_DIR / ENV_FILE_MAP[env_name]
-    if env_specific.exists():
-        paths.append(env_specific)
-
-    local_env = BASE_DIR / ".env.development.local"
-    if env_name == Environment.DEVELOPMENT.value and local_env.exists():
-        paths.append(local_env)
-
     return paths
+
+
+class _EnvPresetSettingsSource(PydanticBaseSettingsSource):
+    """按当前解析出的运行环境提供内置默认预设（优先级低于 .env 文件、高于字段默认值）。"""
+
+    def __init__(
+        self,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+    ) -> None:
+        """初始化环境预设配置源并记录上游高优先级配置源。"""
+        super().__init__(settings_cls)
+        self._init_settings = init_settings
+        self._env_settings = env_settings
+        self._dotenv_settings = dotenv_settings
+
+    def _resolve_env(self) -> str:
+        """按 显式入参 > 进程环境变量（含 FAST_API_ENV）> .env 文件 > 默认环境 顺序解析 ENV。"""
+        init_data = self._init_settings()
+        raw_init = init_data.get("ENV") or init_data.get("env")
+        if raw_init:
+            return normalize_env(str(raw_init))
+
+        env_data = self._env_settings()
+        raw_env = os.getenv("FAST_API_ENV") or env_data.get("ENV") or env_data.get("env")
+        if raw_env:
+            return normalize_env(str(raw_env))
+
+        dotenv_data = self._dotenv_settings()
+        raw_dotenv = dotenv_data.get("ENV") or dotenv_data.get("env")
+        if raw_dotenv:
+            return normalize_env(str(raw_dotenv))
+
+        return DEFAULT_ENV
+
+    def get_field_value(self, field: FieldInfo, field_name: str) -> tuple[Any, str, bool]:
+        """读取指定字段在当前运行环境预设中的默认值。"""
+        del field
+        preset = ENV_PRESETS.get(self._resolve_env(), {})
+        if field_name in preset:
+            value = preset[field_name]
+            return (list(value) if isinstance(value, list) else value), field_name, False
+        return None, field_name, False
+
+    def __call__(self) -> dict[str, Any]:
+        """返回当前运行环境对应的全部预设键值对副本。"""
+        preset = ENV_PRESETS.get(self._resolve_env(), {})
+        return {k: (list(v) if isinstance(v, list) else v) for k, v in preset.items()}
 
 
 @dataclass(frozen=True)
@@ -94,6 +165,24 @@ class BaseConfig(BaseSettings):
         env_file_encoding="utf-8",
         extra="ignore",
     )
+
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        """自定义配置源优先级：显式入参 > 进程环境变量 > .env 文件 > 内置环境预设 > 字段默认值。"""
+        return (
+            init_settings,
+            env_settings,
+            dotenv_settings,
+            _EnvPresetSettingsSource(settings_cls, init_settings, env_settings, dotenv_settings),
+            file_secret_settings,
+        )
 
     DOCS_TITLE: str = "Loom RAG 企业知识库服务"
     DOCS_DESCRIPTION: str = "企业级外部多模态知识库引擎 API"
