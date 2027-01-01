@@ -121,7 +121,7 @@
 | PR25-AC05 | `app/pipelines/templates.py`、`pipelines/{enterprise-hybrid,lexical-fast,ontology-assisted}.yaml`、`app/retrieval/{rerank_multihop,fusion_dpp}.py`、`app/utils/sparse_encoder.py`、`app/services/publication/indexer.py` | `uv run pytest -q --tb=short tests/unit/test_pr25_parsing_retrieval_hardening.py tests/unit/test_stage5_retrieval_operators.py tests/unit/test_dom_chunker_fusion_dpp.py tests/api/test_carbon_audit_fixes.py` | 默认模板精简（`enterprise-hybrid` 10 节点、`lexical-fast` 6 节点、`ontology-assisted` 11 节点，YAML/Python 摘要一致）；`rerank_cross_encoder` 40 窗口 3 段配额保底送审 6 条队尾 `is_ref_walk` 且同分按上游 `orig_idx` 稳定保序；纯净等权 DBSF 单命中 `0.85` 且抗 QuDAR 反例；DPP 负 logit 保序且用 `raw_text`；`should_trigger_stat_multihop` 串联 `ref_walk` 不盲目触发；稀疏编码全绿 | PASS | 无缺口 |
 | PR25-AC06 | `app/documents/decoders.py`（`probe_pil_red_seal`、`probe_pil_skew_angle`、`decode_pdf`）、`app/components/parsing.py`（`_build_page_vision_payload`、`vision.resolve`） | `uv run pytest -q --tb=short tests/unit/test_pr25_parsing_retrieval_hardening.py -k ac06` | 普通扫描 PDF 页与乱码 PDF 页均真实产出 `has_red_seal=True` 且 `page.image_bytes is None`（零跨窗口 PNG 驻留） | PASS | 无缺口 |
 | PR25-AC07 | `app/services/evidence/search.py`（`_collect_parent_preamble_hits`）、`app/integrations/qdrant.py`（`search_hybrid`）、`app/services/publication/indexer.py`（`index_and_verify_build`） | `uv run pytest -q --tb=short tests/unit/test_pr25_parsing_retrieval_hardening.py -k ac07 tests/api/test_pr23_qdrant_single_engine.py` | 3 文档父块预取仅 1 次批量 SQL（按 `(build_uid, node_id)` 元组精确匹配无笛卡尔积）；`search_hybrid` 零 `collection_exists` RPC、无在线 `ReadConsistencyType.ALL` 且 HTTP 404 与 gRPC `NOT_FOUND` 均平滑返空；`only_doc_ids` 局部重试仍全量幂等写 PG `kb_chunk_evidences` 通过双目标核验 | PASS | 无缺口 |
-| PR25-AC08 | `tests/unit/test_cutover.py`、`tests/unit/test_architecture_constraints.py`、`web/src/lib/api-client.ts` | `uv run ruff format --check app tests scripts/pr22/prepare.py && uv run ruff check app tests scripts/pr22/prepare.py && uv run lint-imports && uv run deptry . && uv run mypy app`；核心单元套件 `113 passed`；6 个受影响 API 套件连跑 3 轮均 `30 passed`（90/90 零随机波动）；`pnpm --dir web test/typecheck/lint/build` 全绿 | 5 项后端静态门禁全绿（252 files formatted、8/8 import-linter contracts kept、deptry 0 issues、mypy 167 files 0 issues）；`test_cutover.py` 登记全部 PR25 退役符号并零引用通过；前端 49 tests + build 全绿 | PASS | 1) 全仓离线套件中既有基线 `dev@be6592f` 存在 6 个 PR17/PR23 历史遗留失败用例（`test_pr01`、`test_stage1`、`test_stage2`、`test_document_upload_architecture` 及 `test_stage3_rag_closed_loop.py` 历史上传用例），PR25 未触及；2) 真实容器集成测试（`tests/integration/test_pr24_configurable_taxonomy.py`）待带 PG/Qdrant 集成环境复验 |
+| PR25-AC08 | `tests/unit/test_cutover.py`、`tests/unit/test_architecture_constraints.py`、`web/src/lib/api-client.ts` | `uv run ruff format --check app tests scripts/pr22/prepare.py && uv run ruff check app tests scripts/pr22/prepare.py && uv run lint-imports && uv run deptry . && uv run mypy app`；全量离线 `tests/unit tests/api`（`460/466` 通过，6 项证实为 `dev@be6592f` 既有基线失败）；本地真实四件套集成 15 文件（`56 passed` + `alembic check` PASS，7 项证实为 `dev@be6592f` 既有基线失败）；`pnpm --dir web test/typecheck/lint/build` 全绿 | 5 项后端静态门禁全绿（8/8 import-linter contracts、deptry 0 issues、mypy 0 issues）；`test_cutover.py` 登记全部 PR25 退役符号并零引用通过；前端 49 tests + build 全绿；全量真实四件套验证捕获并修复了 `sparse_encoder.py` 下划线拆分假阳性回归（`test_pr07_ac06` 转绿） | PASS | 1) `dev@be6592f` 基线既有 6 项离线失败（`test_pr01`、`test_stage1`、`test_stage2`、`test_document_upload_architecture` 及 `test_stage3_rag_closed_loop.py`×2）与 7 项集成失败（`test_pr04_ac06/ac08`、`test_pr05_ac05`、`test_pr08`×4），均已在隔离 worktree 复跑证实与 PR25 无关；2) `test_pr02_real_infrastructure.py`、`test_pr13_release_rehearsal.py`、`test_multi_instance_ha.py` 需额外起 Compose 应用集群容器（api/worker），本轮未起 |
 
 ## 公开评测集 A/B 实测报告（`dev@be6592f` vs `PR25@ee4b2c8`）
 
@@ -192,3 +192,71 @@
 1. **默认混合检索主链路（`dev Default` → `PR25 Default`）全三套公开数据集一致正增益**：`LeCaRDv2` `nDCG@10` **`+0.0387`**、`MultiHopRAG` `nDCG@10` **`+0.0130`**（`Recall@40` **`+0.0841`**）、`CMRC2018 dev` `nDCG@10` **`+0.0033`**；三套数据集均证实移除默认 DPP 后 `nDCG@10` 优于开启 Fixed DPP（`+0.0399` / `+0.0252` / `+0.0023`），且纯净等权 DBSF 在三套数据集上全部优于 `RRF (k=60)`（`+0.0068` / `+0.0157` / `+0.0012`）。
 2. **Qdrant 在线检索低延迟收益显著**：去掉每查询前置 `collection_exists` RPC 与在线 `ReadConsistencyType.ALL` 后，`CMRC2018` 与 `MultiHopRAG` 实测 **P50/P95 延迟直降 `35.7%–37.6%`**。
 3. **真实公开双栏 PDF 解析质变**：ACL 双栏论文 `bert_1810_04805.pdf` 的跨栏交错切跳次数由 **`609` 骤降至 `6`（下降 `99.0%`）**，且两篇论文各自多检出 `+2` 张 booktabs 三线表。
+
+## 本地全量离线与真实四件套集成补验（2027-01-01）
+
+### 捕获并修复的真实回归
+
+- 在本地真实四件套容器（`PG19 + Redis 7.4 + RustFS + Qdrant v1.21.0`）上运行 `tests/integration/test_pr07_publication.py::test_pr07_ac06_rechunk_fewer_chunks_and_rebuild_from_published_manifests` 时，捕获 **1 处 PR25 新引入回归**：`app/utils/sparse_encoder.py` 误将下划线 `_` 放入 `_ASCII_PRIMARY_SPLIT_PATTERN` 并对含 `_` 的词项执行字母数字拆分，导致搜 `AC06_V1_TAIL_MARKER` 误撞到无关文档 `AC06_V2_EXACT_CLAUSE`（交集 3 个子词哈希）。
+- **修复**：按 Unicode UAX #29 / Lucene StandardTokenizer 标准，从 `_ASCII_PRIMARY_SPLIT_PATTERN` 移除 `_`（保留 `-` 和 `/`），并在 `_derive_ascii_subtokens` 中对含 `_` 的分段/词项跳过字母数字拆分；在 `tests/unit/test_pr25_parsing_retrieval_hardening.py` 补充原子 snake_case 标识符零碰撞回归断言。
+- **复验**：`ruff check` / `ruff format --check` / `mypy app/utils/sparse_encoder.py` 零问题，`test_pr25_parsing_retrieval_hardening.py` + `test_cutover.py` + `test_dom_chunker_fusion_dpp.py` 共 `89 passed`，完整 `test_pr07_publication.py`、`test_pr11_governance_ontology.py`、`test_pr23_qdrant_single_engine.py`、`test_pr24_configurable_taxonomy.py` 在真实四件套上全部通过。
+
+### 全量测试账单（隔离 `dev@be6592f` worktree 复核）
+
+- **全量离线套件（`tests/unit tests/api`，466 项）**：首跑 `459 passed, 7 failed`；其中 `test_stage8_ontology_api.py::test_live_ontology_assisted_retrieval_and_ingest_link_port` 系并发跑 Docker 集成测试时的 CPU 争抢超时（单跑 `6.18s passed`），实际 **`460/466 passed`**。其余 6 项在 `dev@be6592f` 隔离 worktree 复跑全部失败（`6 failed in 14.40s`），确认 **PR25 新回归 = `0`**。
+- **本地真实四件套集成（15 个文件，`alembic upgrade head` 到 `0015_dedup_evidence_raw_text` + `alembic check` 无漂移）**：补齐 `RUSTFS_ENABLED=true REDIS_ENABLED=true` 并修复 `sparse_encoder.py` 后，`test_alembic_and_lifespan`、`test_pr03`、`test_pr07`、`test_pr09`、`test_pr10`、`test_pr11`、`test_pr12`、`test_pr18`、`test_pr21_qdrant`、`test_pr23_qdrant_single_engine`、`test_pr24_configurable_taxonomy` 均通过，总计 **`56 passed, 7 failed, 1 skipped`**。剩余 7 项（`test_pr04_ac06`、`test_pr04_ac08`、`test_pr05_ac05` 及 `test_pr08` 4 项 `create_api_credential` 默认 `retrieve_only` 导致 `40302`）在 `dev@be6592f` 复跑全部失败（`4 failed in 14.01s`），确认 **PR25 新回归 = `0`**。
+- **未运行项**：`test_pr02_real_infrastructure.py`、`test_pr13_release_rehearsal.py`、`test_multi_instance_ha.py`（需要额外启动 Compose 全套 `api`/`worker` 应用容器，本轮仅起了四件套基础设施）。
+
+## 与真实 RAGFlow (`v0.27.3`) 同公开评测集 A/B 实测报告
+
+### 控制变量与公平性说明
+
+- **RAGFlow 真实源码**：浅克隆 `infiniflow/ragflow` tag **`v0.27.3`**（最后一个纯 Python 完整版；已核实最新 Go 版 `v1.1.0` 的 `internal/service/nlp/{retrieval.go,reranker.go}` 为 `v0.27.3` `rag/nlp/{search,query}.py` float64 逐行等价移植，默认参数一致：`DOC_ENGINE=elasticsearch`、`vector_similarity_weight=0.3`、`similarity_threshold=0.2`、`rerank_candidates_count=64`、`knn_top_k=1024`、`knn_num_candidates=2048`）。
+- **双引擎真实容器**：`loom-rag PR25` 跑真实 **Qdrant `v1.21.0`**；`RAGFlow v0.27.3` 跑真实 **Elasticsearch `8.11.3`**（加载 RAGFlow 原版 `conf/mapping.json`，单节点统一 `number_of_shards=1` 避免小语料 IDF 分片失真，为 384 维英文向量按其运行时行为补 `*_384_vec` 动态模板）。
+- **严格同输入**：同语料、同 `Xenova/bge-small-{zh,en}-v1.5` ONNX 向量、同 `Xenova/bge-reranker-base` ONNX 精排 raw logits（并集打分一次确保同 `(q, doc)` 绝对同分）、同指标函数。三套检索均 **`es_errors = 0`**。
+- **可复跑脚本**：[`scripts/pr25_ragflow_benchmark.py`](../../scripts/pr25_ragflow_benchmark.py)（不修改 `pyproject.toml` / `uv.lock`；因 `v0.27.3` 为 Python 版，`ragflow_total` 含 Python `token_similarity` 计算开销，故同时单独汇报 **`ragflow_es_2rtt`** 纯 ES 双往返耗时以便公平参照 Go 版 `v1.1.0`）。
+
+### 1. 三套公开检索集 + 精排全量对比
+
+| 数据集 | 方案 | nDCG@10 | MRR@10 | Recall@10 | Recall@40 | 建库 (s) | 检索 P50/P95 (ms) | 容器内存 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **CMRC2018 dev**<br>(848 篇 / 3,219 题) | `loom-rag PR25 Sparse` | **0.9882** | **0.9847** | **0.9984** | 0.9994 | 1.87 | — | Qdrant `282.1 MiB` |
+| | **`loom-rag PR25 Default`** | **0.9761** | **0.9693** | **0.9966** | **0.9997** | 1.87 | **`8.85 / 13.90`**<br>(Qdrant `8.02 / 12.82`) | Qdrant `282.1 MiB` |
+| | `RAGFlow ES Lexical Only` | 0.9673 | 0.9615 | 0.9845 | 0.9882 | 6.17 | — | ES `2.593 GiB` |
+| | `RAGFlow Default (v_w=0.3, thr=0.2)` | 0.9331 | 0.9219 | 0.9674 | 0.9885 | 6.17 | ES 2-RTT `20.16 / 32.39`<br>Python 总 `191.02 / 324.62` | ES `2.593 GiB` |
+| | `RAGFlow Tuned (v_w=0.7, thr=0.0)` | **0.9808** | **0.9769** | 0.9925 | 0.9935 | 6.17 | 同上 | ES `2.593 GiB` |
+| **MultiHopRAG**<br>(609 篇 / 2,255 题) | `loom-rag PR25 Sparse` | 0.7477 | 0.8266 | **0.8566** | **0.9786** | 7.18 | — | Qdrant `267.9 MiB` |
+| | **`loom-rag PR25 Default`** | **0.7121** | **0.7912** | **0.8289** | **0.9852** | 7.18 | **`9.04 / 10.94`**<br>(Qdrant `7.89 / 9.75`) | Qdrant `267.9 MiB` |
+| | `RAGFlow ES Lexical Only` | **0.7483** | **0.8299** | 0.8516 | 0.9782 | 27.20 | — | ES `2.667 GiB` |
+| | `RAGFlow Default (v_w=0.3, thr=0.2)` | 0.5771 | 0.6442 | 0.7269 | 0.9421 | 27.20 | ES 2-RTT `45.79 / 55.64`<br>Python 总 `370.36 / 423.83` | ES `2.667 GiB` |
+| | `RAGFlow Tuned (v_w=0.7, thr=0.0)` | 0.6518 | 0.7490 | 0.7659 | 0.9440 | 27.20 | 同上 | ES `2.667 GiB` |
+| *精排 100 题*<br>(`max_len=384`) | `loom-rag PR25 Rerank (40-win, raw logit)` | 0.6297 | 0.7362 | 0.7350 | **0.9775** | — | — | — |
+| | **`RAGFlow RerankByModel (64-win, 0.7tk+0.3rk)`** | **0.6758** | **0.7754** | **0.7800** | 0.9525 | — | — | — |
+| | `RAGFlow RerankByModel (64-win, 0.3tk+0.7rk)` | 0.6314 | 0.7399 | 0.7317 | 0.9492 | — | — | — |
+| **LeCaRDv2**<br>(3,795 篇 / 159 题) | `loom-rag PR25 Sparse` | **0.7100** | **0.8935** | **0.2827** | **0.6682** | 42.95 | — | Qdrant `250.0 MiB` |
+| | **`loom-rag PR25 Default`** | **0.6974** | **0.8640** | **0.2739** | **0.6672** | 42.95 | **`113.53 / 404.00`**<br>(Qdrant `109.90 / 379.68`) | Qdrant `250.0 MiB` |
+| | `RAGFlow ES Lexical Only` | 0.2178 | 0.4534 | 0.0661 | 0.1034 | 192.27 | — | ES `2.699 GiB` |
+| | `RAGFlow Default (v_w=0.3, thr=0.2)` | 0.3553 | 0.6722 | 0.1170 | 0.2514 | 192.27 | ES 2-RTT `609.60 / 1329.70`<br>Python 总 `2356.05 / 4572.44` | ES `2.699 GiB` |
+| | `RAGFlow Tuned (v_w=0.7, thr=0.0)` | 0.3837 | 0.7077 | 0.1298 | 0.2639 | 192.27 | 同上 | ES `2.699 GiB` |
+| *精排 40 题*<br>(`max_len=256`) | **`loom-rag PR25 Rerank (40-win, raw logit)`** | **0.5560** | **0.8344** | **0.2198** | **0.6604** | — | — | — |
+| | `RAGFlow RerankByModel (64-win, 0.7tk+0.3rk)` | 0.3308 | 0.7336 | 0.1014 | 0.2385 | — | — | — |
+| | `RAGFlow RerankByModel (64-win, 0.3tk+0.7rk)` | 0.3197 | 0.7186 | 0.1029 | 0.2353 | — | — | — |
+
+- **RAGFlow 回退诊断（全部 `es_errors = 0`）**：`CMRC2018` `15/3,219` 触发一轮空召回回退；`MultiHopRAG` `0/2,255`；`LeCaRDv2` **`126/159`（79.2%）** 触发一轮空召回降 `min_match=0.1`、**`47/159`（29.6%）** 最终丢掉词法回退纯向量。根因：`es_conn.py` 将 `query_string(minimum_should_match=30%)` 同时放入 `knn.filter`，长查询在严格词面比例门槛下大面积被拦。
+
+### 2. 两篇公开 arXiv PDF 全量解析对比（同 4 vCPU 无 GPU，独立子进程测真实峰值 RSS）
+
+| 公开 PDF 样本 | 解析器 | 页数 | 总耗时 (s) | 单页耗时 (s) | 峰值内存 RSS (MB) | 检出表格数 | 左右栏切跳 (`R→L`) | 跨栏粘连行 | 关键表格核验 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `bert_1810_04805.pdf`<br>(ACL 双栏 + booktabs) | **`loom-rag PR25`** | 16 | **`4.02`** | **`0.251`** | **`244.1`** | 23 | **`6`** | 0 | 3/3 ✅ |
+| | `RAGFlow PlainParser` | 16 | `3.29` | `0.206` | `506.4` | 0 | N/A（无坐标） | N/A | 3/3 ✅ |
+| | `RAGFlow DeepDoc` | 16 | `149.14` | `9.321` | `6250.6` | 8 | `465` | 0 | 3/3 ✅ |
+| `rag_2005_11401.pdf`<br>(NeurIPS 单栏 + booktabs) | **`loom-rag PR25`** | 19 | **`3.31`** | **`0.174`** | **`241.0`** | 8 | 48（窄公式/图注） | 0 | 2/2 ✅ |
+| | `RAGFlow PlainParser` | 19 | `3.10` | `0.163` | `503.9` | 0 | N/A（无坐标） | N/A | 2/2 ✅ |
+| | `RAGFlow DeepDoc` | 19 | `150.76` | `7.935` | `3634.9` | 8 | **`3`** | 4 | 2/2 ✅ |
+
+- **源码级核实说明**：`RAGFlow v0.27.3` `deepdoc/parser/pdf_parser.py` 在 `1131–1133` 行 `_concat_downward` 首段直接 `return` 且在 `1028–1034` 行注释掉了 `_assign_column`，导致双栏论文 `bert_1810_04805.pdf` 产出 `465` 次左右栏交错切跳（`loom-rag PR25` 仅 `6` 次）；同时 `DeepDoc` 在 `bert` 论文将部分小表/子表合并为 8 个 `layout_type="table"` 框，`loom-rag` 检出 23 个表框。
+- **诚实的优劣势总结**：
+  - **我们赢在哪**：1) 默认混合检索在全部三套公开数据集上大幅领先 RAGFlow 默认值（`+0.0430` / `+0.1350` / `+0.3421`），`Recall@40` 全部更高，且长查询不会因硬门槛大面积漏召回；2) Qdrant 单容器内存仅 `250–282 MiB`（ES 的 **`1/9`–`1/11`**），线上检索延迟快 **`2.5×`–`5.8×`**（对比 Python 总耗时快 `20×`–`41×`），建库快 `3.3×`–`4.5×`；3) 原生 PDF 解析在 4 核 CPU 上快 **`37×`–`46×`**、内存省 **`15×`–`26×`**，且双栏栏序远优于 `DeepDoc v0.27.3`。
+  - **RAGFlow 赢在哪（值得吸收）**：1) **精排混算词面分**：当整篇文档超过 Cross-Encoder 截断窗口（`MultiHopRAG` `max_len=384`）时，RAGFlow 的 `0.7*词面 + 0.3*精排` 得分 `0.6758`，明显高于我们纯看精排 raw logit 的 `0.6297`（`+0.0461`），说明超长表格/长条款场景下保留一点词面兜底非常有用；2) **调高向量权重后的短文本精度**：`CMRC2018` 手动调到 `v_w=0.7` 后 `nDCG@10` 达 `0.9808`（比我们默认 `0.9761` 高 `+0.0047`，但 `Recall@40` 仍低 `0.0062`），`MultiHopRAG` 纯词法也与我们基本打平（`0.7483` vs `0.7477`）；3) 单栏论文 `rag_2005_11401.pdf` 上 DeepDoc 的视觉版面框对窄公式/图注的栏序切分更干净（`3` vs `48`）。
+

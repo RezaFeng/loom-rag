@@ -714,6 +714,11 @@ def test_pr25_ac05_templates_rerank_quota_pure_dbsf_dpp_and_sparse_encoder() -> 
     assert "lw30" in toks_nospace
     assert "252kv" in toks_nospace
 
+    # 下划线非词边界（UAX #29）：原子 snake_case 标识符不得因前缀拆词产生假阳性碰撞
+    snake_q = encode_query_sparse_terms("AC06_V1_TAIL_MARKER")
+    snake_doc = encode_document_sparse_terms("AC06_V2_EXACT_CLAUSE", doc_title="ac06-doc-a.md")
+    assert set(snake_q).isdisjoint(snake_doc)
+
     toks_cross = set(tokenize_bilingual_terms("国网运检〔2025〕18号 第4.2条"))
     assert "18号" in toks_cross
     assert "第4.2" in toks_cross

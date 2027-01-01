@@ -12,7 +12,7 @@ from pypinyin import Style, lazy_pinyin
 
 _UNICODE_DASH_TRANS = str.maketrans({"\u2014": "-", "\u2013": "-", "\u2015": "-", "\u2212": "-"})
 _ASCII_TOKEN_PATTERN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9_./-]*[A-Za-z0-9])?")
-_ASCII_PRIMARY_SPLIT_PATTERN = re.compile(r"[-_/]+")
+_ASCII_PRIMARY_SPLIT_PATTERN = re.compile(r"[-/]+")
 _ALPHA_DIGIT_SUBTOKEN_PATTERN = re.compile(r"[a-z]{2,}|\d{2,}")
 _CJK_PREFIX_DIGIT_PATTERN = re.compile(r"[\u4e00-\u9fff]\d+(?:\.\d+)*")
 _DIGIT_SUFFIX_CJK_PATTERN = re.compile(r"\d+(?:\.\d+)*[\u4e00-\u9fff]")
@@ -93,7 +93,7 @@ def _normalize_sparse_text(text: str) -> str:
 
 
 def _derive_ascii_subtokens(token: str) -> list[str]:
-    """对完整 ASCII 词项执行两级子词派生（先 ``[-_/]`` 保分册号，再 ``.`` 拆长段，再拆字母数字交界）。"""
+    """对完整 ASCII 词项执行两级子词派生（先 ``[-/]`` 保分册号，再 ``.`` 拆长段，非下划线词项再拆字母数字交界）。"""
     derived: list[str] = []
     seen: set[str] = {token}
 
@@ -108,10 +108,10 @@ def _derive_ascii_subtokens(token: str) -> list[str]:
         if "." in seg:
             for dot_part in seg.split("."):
                 _add(dot_part)
-        if any(ch.isalpha() for ch in seg) and any(ch.isdigit() for ch in seg):
+        if "_" not in seg and any(ch.isalpha() for ch in seg) and any(ch.isdigit() for ch in seg):
             for ad_part in _ALPHA_DIGIT_SUBTOKEN_PATTERN.findall(seg):
                 _add(ad_part)
-    if len(segments) <= 1 and any(ch.isalpha() for ch in token) and any(ch.isdigit() for ch in token):
+    if len(segments) <= 1 and "_" not in token and any(ch.isalpha() for ch in token) and any(ch.isdigit() for ch in token):
         for ad_part in _ALPHA_DIGIT_SUBTOKEN_PATTERN.findall(token):
             _add(ad_part)
     return derived
