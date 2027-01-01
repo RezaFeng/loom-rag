@@ -702,3 +702,252 @@ def test_pr27_audit_regressions_local_ocr_and_routing() -> None:
     # P2-7: 同时存在远端与 local_ocr 时 list_kinds() 排除 LOCAL_OCR
     mixed_reg = VisionProviderRegistry([PaddleOCRProvider(base_url="http://paddle.internal"), LocalRapidOCRProvider()])
     assert mixed_reg.list_kinds() == [VisionProviderKind.PADDLEOCR]
+
+
+def test_pr27_deskew_inverse_mapping_and_upright_reading_order() -> None:
+    """核心1: 纠偏后识别框逆映射回原图坐标，且阅读序仍在旋正坐标系中排序。"""
+    import numpy as np
+
+    from app.utils.image_ops import map_rotated_point_to_original
+
+    # 1. 直接对照 Pillow Image.rotate(-angle, expand=True) 校验逆映射往返误差 < 1.0px
+    orig_w, orig_h = 800, 1000
+    pts = [(120, 180), (680, 180), (680, 820), (120, 820), (400, 500)]
+    for angle in (-6.5, -4.0, 0.0, 5.25, 11.75):
+        for ox, oy in pts:
+            canvas = Image.new("L", (orig_w, orig_h), 0)
+            canvas.putpixel((ox, oy), 255)
+            rot = canvas.rotate(-angle, resample=Image.Resampling.NEAREST, expand=True, fillcolor=0)
+            ys, xs = np.nonzero(np.asarray(rot) > 128)
+            rx, ry = float(xs.mean()), float(ys.mean())
+            est_ox, est_oy = map_rotated_point_to_original(
+                rx,
+                ry,
+                orig_size=(orig_w, orig_h),
+                rotated_size=rot.size,
+                skew_angle_deg=angle,
+            )
+            assert abs(est_ox - ox) < 1.0
+            assert abs(est_oy - oy) < 1.0
+
+    # 2. 真实 RapidOCR 端到端校验 +6.0° 倾斜中文扫描页的原图尺寸与证据框中心对齐
+    base_w, base_h = 1000, 620
+    base_img = Image.new("RGB", (base_w, base_h), (255, 255, 255))
+    draw = ImageDraw.Draw(base_img)
+    font = _load_cjk_font(34)
+    sample_lines = [
+        "第一行坐标对齐核验文本",
+        "第二行合同编号 2027-088",
+        "第三行检索证据框不漂移",
+        "第四行企业知识库扫描件",
+    ]
+    target_idx = 0
+    target_bbox: tuple[int, int, int, int] | None = None
+    for idx, text in enumerate(sample_lines):
+        pos = (100, 90 + idx * 120)
+        draw.text(pos, text, fill=(15, 15, 15), font=font)
+        if idx == target_idx:
+            tb = draw.textbbox(pos, text, font=font)
+            target_bbox = (int(tb[0]), int(tb[1]), int(tb[2]), int(tb[3]))
+    assert target_bbox is not None
+
+    tilt_deg = 6.0
+    tilted_img = base_img.rotate(tilt_deg, resample=Image.Resampling.BICUBIC, expand=True, fillcolor=(255, 255, 255))
+    tilted_buf = io.BytesIO()
+    tilted_img.save(tilted_buf, format="PNG")
+    tilted_png = tilted_buf.getvalue()
+
+    # 独立前向旋转目标行掩码以获得倾斜原图中的真实像素中心
+    mask_canvas = Image.new("L", (base_w, base_h), 0)
+    ImageDraw.Draw(mask_canvas).rectangle(target_bbox, fill=255)
+    tilted_mask = mask_canvas.rotate(tilt_deg, resample=Image.Resampling.NEAREST, expand=True, fillcolor=0)
+    mys, mxs = np.nonzero(np.asarray(tilted_mask) > 128)
+    tw, th = tilted_img.size
+    true_cx_1000 = float(mxs.mean()) / float(tw) * 1000.0
+    true_cy_1000 = float(mys.mean()) / float(th) * 1000.0
+
+    ocr_res = run_local_ocr(tilted_png, needs_deskew=True, offline_strict=True)
+    assert ocr_res.image_size == tilted_img.size
+    assert abs(ocr_res.skew_angle_deg - tilt_deg) <= 1.0
+    matched = [ln for ln in ocr_res.lines if "坐标对齐" in ln.text]
+    assert matched, f"未识别到目标文本，实际结果: {[ln.text for ln in ocr_res.lines]}"
+    ln = matched[0]
+    assert all(0 <= v <= 1000 for v in ln.bbox)
+    assert all(0 <= pt[0] <= 1000 and 0 <= pt[1] <= 1000 for pt in ln.polygon)
+    got_cx = (ln.bbox[0] + ln.bbox[2]) / 2.0
+    got_cy = (ln.bbox[1] + ln.bbox[3]) / 2.0
+    assert abs(got_cx - true_cx_1000) <= 30.0
+    assert abs(got_cy - true_cy_1000) <= 30.0
+
+    # 3. 桩引擎校验：双栏文本在旋正坐标系中保持左栏先于右栏，同时输出逆映射后的原图坐标
+    stub_img = Image.new("RGB", (800, 600), (255, 255, 255))
+    stub_buf = io.BytesIO()
+    stub_img.save(stub_buf, format="PNG")
+    stub_png = stub_buf.getvalue()
+    forced_angle = 8.0
+    rotated_ref = stub_img.rotate(-forced_angle, resample=Image.Resampling.BICUBIC, expand=True, fillcolor=(255, 255, 255))
+    rw, rh = rotated_ref.size
+    # 在旋正画布坐标系内构造规范双栏（故意把右栏放在前面传入）
+    up_boxes = [
+        [[rw * 0.56, rh * 0.20], [rw * 0.88, rh * 0.20], [rw * 0.88, rh * 0.26], [rw * 0.56, rh * 0.26]],
+        [[rw * 0.56, rh * 0.34], [rw * 0.88, rh * 0.34], [rw * 0.88, rh * 0.40], [rw * 0.56, rh * 0.40]],
+        [[rw * 0.10, rh * 0.20], [rw * 0.42, rh * 0.20], [rw * 0.42, rh * 0.26], [rw * 0.10, rh * 0.26]],
+        [[rw * 0.10, rh * 0.34], [rw * 0.42, rh * 0.34], [rw * 0.42, rh * 0.40], [rw * 0.10, rh * 0.40]],
+    ]
+    up_txts = ["右一", "右二", "左一", "左二"]
+    up_scores = [0.98, 0.98, 0.98, 0.98]
+
+    class _TwoColStubEngine:
+        def __call__(self, _img_bytes: bytes) -> Any:
+            return type("_Out", (), {"boxes": up_boxes, "txts": up_txts, "scores": up_scores})()
+
+    with (
+        patch("app.integrations.local_ocr.estimate_skew_angle", return_value=forced_angle),
+        patch("app.integrations.local_ocr.get_local_ocr_engine", return_value=_TwoColStubEngine()),
+    ):
+        stub_res = run_local_ocr(stub_png, needs_deskew=True)
+
+    assert stub_res.image_size == stub_img.size
+    assert [line.text for line in stub_res.lines] == ["左一", "左二", "右一", "右二"]
+    # 验证“左一”左上角顶点已逆映射回原图坐标系，而非停留在旋正画布归一化坐标
+    expected_pt0 = map_rotated_point_to_original(
+        up_boxes[2][0][0],
+        up_boxes[2][0][1],
+        orig_size=stub_img.size,
+        rotated_size=rotated_ref.size,
+        skew_angle_deg=forced_angle,
+    )
+    assert abs(stub_res.lines[0].polygon[0][0] - round(expected_pt0[0] / stub_img.size[0] * 1000.0)) <= 1
+    assert abs(stub_res.lines[0].polygon[0][1] - round(expected_pt0[1] / stub_img.size[1] * 1000.0)) <= 1
+    naive_y0 = round(up_boxes[2][0][1] / rh * 1000.0)
+    assert abs(stub_res.lines[0].polygon[0][1] - naive_y0) >= 20
+
+
+def test_pr27_antishadow_sparse_skew_detection() -> None:
+    """核心2: 强光照渐变阴影页仍可准确测出倾斜角（+5°/-5°），纯白空白页短路返回 0°。"""
+    import numpy as np
+
+    from app.documents.decoders import probe_pil_skew_angle
+    from app.utils.image_ops import estimate_pil_skew_angle
+
+    font = _load_cjk_font(34)
+    w, h = 900, 1000
+    grad_x = np.linspace(85, 245, w, dtype=np.float32)[None, :]
+    bg_grad = np.repeat(grad_x, h, axis=0)
+    shadow_base = Image.fromarray(np.stack([bg_grad] * 3, axis=-1).astype(np.uint8), mode="RGB")
+    d = ImageDraw.Draw(shadow_base)
+    for y in range(100, 860, 65):
+        d.text((70, y), "企业内网知识库翻拍阴影扫描页测试文本内容", fill=(20, 20, 20), font=font)
+
+    for target_deg in (5.0, -5.0):
+        tilted = shadow_base.rotate(target_deg, resample=Image.Resampling.BICUBIC, expand=True, fillcolor=(160, 160, 160))
+        est_angle, est_needs = estimate_pil_skew_angle(tilted, max_angle=15.0)
+        probe_angle, probe_needs = probe_pil_skew_angle(tilted)
+        assert est_needs is True
+        assert abs(est_angle - target_deg) <= 1.0
+        assert probe_needs is True
+        assert abs(probe_angle - target_deg) <= 1.0
+
+    blank = Image.new("RGB", (800, 1000), (255, 255, 255))
+    assert estimate_pil_skew_angle(blank, max_angle=15.0) == (0.0, False)
+    assert probe_pil_skew_angle(blank) == (0.0, False)
+
+
+def test_pr27_on_demand_illumination_flattening_retry() -> None:
+    """加餐A: 极淡/暗拍漏检扫描件自动触发去阴影重试并恢复识别，清晰图/空白图/劣化重试不触发替换。"""
+    import numpy as np
+
+    font = _load_cjk_font(34)
+    w, h = 1000, 420
+    lines = [
+        "合同编号：HT-2027-0891 采购框架协议",
+        "甲方确认交付日期为 2027 年 3 月 15 日",
+        "验收标准：全文检索召回率不低于 98.5%",
+    ]
+    txt_mask = Image.new("L", (w, h), 0)
+    td = ImageDraw.Draw(txt_mask)
+    for idx, text in enumerate(lines):
+        td.text((50, 60 + idx * 100), text, fill=255, font=font)
+    mask = np.asarray(txt_mask, dtype=np.float32) / 255.0
+
+    # 1. 真实 RapidOCR：极淡扫描件 (bg=245, ink=238) 与极暗扫描件 (bg=26, ink=19)
+    engine = get_local_ocr_engine(offline_strict=True)
+    for bg_val, ink_delta in ((245.0, 7.0), (26.0, 7.0)):
+        arr = np.clip(bg_val - ink_delta * mask, 0.0, 255.0).astype(np.uint8)
+        buf = io.BytesIO()
+        Image.fromarray(arr, mode="L").convert("RGB").save(buf, format="PNG")
+        raw_png = buf.getvalue()
+
+        raw_direct = engine(raw_png)
+        assert not getattr(raw_direct, "txts", None)
+
+        recovered = run_local_ocr(raw_png, offline_strict=True)
+        assert recovered.illumination_flattened is True
+        assert recovered.confidence >= 0.8
+        joined = "".join(ln.text for ln in recovered.lines)
+        assert "合同编号" in joined
+        assert "2027" in joined
+        assert "98.5%" in joined
+
+    # 2. 清晰正常图：引擎仅调用一次，不触发去阴影重试
+    crisp_png = _render_chinese_scan_png(["清晰正常文档"])
+    crisp_calls = 0
+
+    class _CrispSpy:
+        def __call__(self, _img_bytes: bytes) -> Any:
+            nonlocal crisp_calls
+            crisp_calls += 1
+            return type(
+                "_Out",
+                (),
+                {"boxes": [[[20, 20], [200, 20], [200, 60], [20, 60]]], "txts": ["清晰正常文档"], "scores": [0.96]},
+            )()
+
+    with patch("app.integrations.local_ocr.get_local_ocr_engine", return_value=_CrispSpy()):
+        crisp_res = run_local_ocr(crisp_png)
+    assert crisp_calls == 1
+    assert crisp_res.illumination_flattened is False
+
+    # 3. 纯白空白图：flatten_illumination_for_ocr 返回原字节，引擎仅调用一次
+    blank_buf = io.BytesIO()
+    Image.new("RGB", (400, 300), (255, 255, 255)).save(blank_buf, format="PNG")
+    blank_png = blank_buf.getvalue()
+    blank_calls = 0
+
+    class _BlankSpy:
+        def __call__(self, _img_bytes: bytes) -> Any:
+            nonlocal blank_calls
+            blank_calls += 1
+            return type("_Out", (), {"boxes": None, "txts": None, "scores": None})()
+
+    with patch("app.integrations.local_ocr.get_local_ocr_engine", return_value=_BlankSpy()):
+        blank_res = run_local_ocr(blank_png)
+    assert blank_calls == 1
+    assert blank_res.illumination_flattened is False
+    assert blank_res.lines == ()
+
+    # 4. 首轮低置信度但重试更差（字数更少/分数更低）：保留首轮结果，不接受替换
+    degraded_calls = 0
+
+    class _WorseRetrySpy:
+        def __call__(self, _img_bytes: bytes) -> Any:
+            nonlocal degraded_calls
+            degraded_calls += 1
+            if degraded_calls == 1:
+                return type(
+                    "_Out",
+                    (),
+                    {"boxes": [[[20, 20], [400, 20], [400, 60], [20, 60]]], "txts": ["首轮识别完整文本"], "scores": [0.60]},
+                )()
+            return type(
+                "_Out",
+                (),
+                {"boxes": [[[20, 20], [180, 20], [180, 60], [20, 60]]], "txts": ["残缺"], "scores": [0.55]},
+            )()
+
+    with patch("app.integrations.local_ocr.get_local_ocr_engine", return_value=_WorseRetrySpy()):
+        kept_res = run_local_ocr(crisp_png)
+    assert degraded_calls == 2
+    assert kept_res.illumination_flattened is False
+    assert [ln.text for ln in kept_res.lines] == ["首轮识别完整文本"]
+    assert kept_res.confidence == 0.6

@@ -18,7 +18,12 @@ from rapidocr import RapidOCR
 from rapidocr.utils.typings import EngineType, ModelType, OCRVersion
 
 from app.utils.html_table import fade_red_seal_for_ocr
-from app.utils.image_ops import clamp_thread_count, estimate_pil_skew_angle
+from app.utils.image_ops import (
+    clamp_thread_count,
+    estimate_pil_skew_angle,
+    flatten_illumination_for_ocr,
+    map_rotated_point_to_original,
+)
 
 DEFAULT_LOCAL_OCR_MODEL_VER = "rapidocr-ppocrv6-onnx"
 _DET_MODEL_FILE = "PP-OCRv6_det_small.onnx"
@@ -32,9 +37,22 @@ REQUIRED_LOCAL_OCR_MODELS: tuple[str, str, str] = (
 
 _DESKEW_MIN_ANGLE_DEG = 0.8
 _DESKEW_MAX_ANGLE_DEG = 10.0
+_ILLUMINATION_RETRY_CONF_THRESHOLD = 0.72
+_ILLUMINATION_RETRY_MIN_EMPTY_CONF = 0.55
 
 _ENGINE_CACHE_LOCK = threading.Lock()
 _ENGINE_CACHE: dict[tuple[str, int, int], Any] = {}
+
+
+@dataclass(frozen=True, slots=True)
+class _DeskewGeometry:
+    """内部纠偏结果与坐标逆变换所需的几何信息。"""
+
+    image_bytes: bytes
+    skew_angle_deg: float
+    orig_size: tuple[int, int]
+    rotated_size: tuple[int, int]
+    did_rotate: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,6 +74,7 @@ class LocalOcrResult:
     skew_angle_deg: float = 0.0
     red_seal_faded: bool = False
     image_size: tuple[int, int] = (0, 0)
+    illumination_flattened: bool = False
 
 
 def default_rapidocr_model_dir() -> Path:
@@ -158,27 +177,59 @@ def estimate_skew_angle(image: Image.Image, *, max_angle: float = _DESKEW_MAX_AN
     return estimated if needs_deskew else 0.0
 
 
-def deskew_image_bytes(image_bytes: bytes) -> tuple[bytes, float]:
-    """对存在明显倾斜（``|angle| >= 0.8°``）的图像先做 EXIF 纠偏再白底旋正，并返回 ``(字节流, 估计角度)``。"""
+def _deskew_image_with_geometry(image_bytes: bytes) -> _DeskewGeometry:
+    """对明显倾斜图像做 EXIF 纠偏与白底旋正，并返回逆变换所需的完整几何信息。"""
     if not image_bytes:
-        return image_bytes, 0.0
+        return _DeskewGeometry(
+            image_bytes=image_bytes,
+            skew_angle_deg=0.0,
+            orig_size=(0, 0),
+            rotated_size=(0, 0),
+            did_rotate=False,
+        )
     try:
         with Image.open(io.BytesIO(image_bytes)) as img:
             transposed = ImageOps.exif_transpose(img)
+            orig_size = (int(transposed.width), int(transposed.height))
             angle = estimate_skew_angle(transposed)
             if abs(angle) < _DESKEW_MIN_ANGLE_DEG:
-                return image_bytes, angle
+                return _DeskewGeometry(
+                    image_bytes=image_bytes,
+                    skew_angle_deg=angle,
+                    orig_size=orig_size,
+                    rotated_size=orig_size,
+                    did_rotate=False,
+                )
             rotated = transposed.convert("RGB").rotate(
                 -angle,
                 resample=Image.Resampling.BICUBIC,
                 expand=True,
                 fillcolor=(255, 255, 255),
             )
+            rotated_size = (int(rotated.width), int(rotated.height))
             out = io.BytesIO()
             rotated.save(out, format="PNG")
-            return out.getvalue(), angle
+            return _DeskewGeometry(
+                image_bytes=out.getvalue(),
+                skew_angle_deg=angle,
+                orig_size=orig_size,
+                rotated_size=rotated_size,
+                did_rotate=True,
+            )
     except Exception:  # noqa: BLE001
-        return image_bytes, 0.0
+        return _DeskewGeometry(
+            image_bytes=image_bytes,
+            skew_angle_deg=0.0,
+            orig_size=(0, 0),
+            rotated_size=(0, 0),
+            did_rotate=False,
+        )
+
+
+def deskew_image_bytes(image_bytes: bytes) -> tuple[bytes, float]:
+    """对存在明显倾斜（``|angle| >= 0.8°``）的图像先做 EXIF 纠偏再白底旋正，并返回 ``(字节流, 估计角度)``。"""
+    geom = _deskew_image_with_geometry(image_bytes)
+    return geom.image_bytes, geom.skew_angle_deg
 
 
 def _clamp_1000(value: float) -> int:
@@ -186,13 +237,9 @@ def _clamp_1000(value: float) -> int:
     return max(0, min(1000, round(value)))
 
 
-def _normalize_box_to_1000(
-    raw_box: Any,
-    page_w: float,
-    page_h: float,
-) -> tuple[list[int], list[list[int]]] | None:
-    """将 RapidOCR 四点像素框转换为归一化 ``[0, 1000]`` ``(bbox, polygon)``。"""
-    if page_w <= 0 or page_h <= 0 or raw_box is None:
+def _extract_box_points(raw_box: Any) -> list[tuple[float, float]] | None:
+    """提取 RapidOCR 四点像素框的二维浮点顶点列表（至少 3 个有效顶点）。"""
+    if raw_box is None:
         return None
     try:
         pts_raw = raw_box.tolist() if hasattr(raw_box, "tolist") else raw_box
@@ -201,7 +248,7 @@ def _normalize_box_to_1000(
     if not isinstance(pts_raw, (list, tuple)) or len(pts_raw) < 3:
         return None
 
-    polygon: list[list[int]] = []
+    points: list[tuple[float, float]] = []
     for pt in pts_raw:
         if not isinstance(pt, (list, tuple)) or len(pt) != 2:
             continue
@@ -209,10 +256,20 @@ def _normalize_box_to_1000(
             px, py = float(pt[0]), float(pt[1])
         except (TypeError, ValueError):
             continue
-        polygon.append([_clamp_1000((px / page_w) * 1000.0), _clamp_1000((py / page_h) * 1000.0)])
+        points.append((px, py))
 
-    if len(polygon) < 3:
+    return points if len(points) >= 3 else None
+
+
+def _normalize_points_to_1000(
+    points: list[tuple[float, float]],
+    page_w: float,
+    page_h: float,
+) -> tuple[list[int], list[list[int]]] | None:
+    """将像素坐标顶点列表归一化到 ``[0, 1000]`` 的 ``(bbox, polygon)``。"""
+    if page_w <= 0 or page_h <= 0 or len(points) < 3:
         return None
+    polygon = [[_clamp_1000((px / page_w) * 1000.0), _clamp_1000((py / page_h) * 1000.0)] for px, py in points]
     xs = [p[0] for p in polygon]
     ys = [p[1] for p in polygon]
     bbox = [min(xs), min(ys), max(xs), max(ys)]
@@ -336,6 +393,113 @@ def _sort_lines_reading_order(lines: list[LocalOcrLine]) -> list[LocalOcrLine]:
     return ordered
 
 
+def _normalize_box_with_optional_inverse(
+    raw_box: Any,
+    *,
+    orig_size: tuple[int, int],
+    rotated_size: tuple[int, int],
+    skew_angle_deg: float,
+    did_rotate: bool,
+) -> tuple[tuple[list[int], list[list[int]]], tuple[list[int], list[list[int]]]] | None:
+    """将检测框同时归一化到原图（供证据定位）与旋正图（供阅读序排序）。"""
+    orig_w, orig_h = float(orig_size[0]), float(orig_size[1])
+    rot_w, rot_h = float(rotated_size[0]), float(rotated_size[1])
+    if orig_w <= 0 or orig_h <= 0 or rot_w <= 0 or rot_h <= 0:
+        return None
+    points = _extract_box_points(raw_box)
+    if points is None:
+        return None
+    upright_norm = _normalize_points_to_1000(points, rot_w, rot_h)
+    if upright_norm is None:
+        return None
+    if not did_rotate:
+        return upright_norm, upright_norm
+    orig_points = [
+        map_rotated_point_to_original(
+            px,
+            py,
+            orig_size=orig_size,
+            rotated_size=rotated_size,
+            skew_angle_deg=skew_angle_deg,
+        )
+        for px, py in points
+    ]
+    orig_norm = _normalize_points_to_1000(orig_points, orig_w, orig_h)
+    if orig_norm is None:
+        return None
+    return orig_norm, upright_norm
+
+
+def _parse_ocr_output(
+    raw_output: Any,
+    *,
+    orig_size: tuple[int, int],
+    rotated_size: tuple[int, int],
+    skew_angle_deg: float,
+    did_rotate: bool,
+) -> tuple[list[LocalOcrLine], float]:
+    """解析 RapidOCR 原始输出，在旋正坐标系内排序阅读序并将输出框逆映射回原图坐标。"""
+    boxes = getattr(raw_output, "boxes", None)
+    txts = getattr(raw_output, "txts", None)
+    scores = getattr(raw_output, "scores", None)
+    if boxes is None or txts is None or scores is None or len(txts) == 0:
+        return [], 0.0
+
+    orig_lines: list[LocalOcrLine] = []
+    upright_lines: list[LocalOcrLine] = []
+    for raw_box, raw_text, raw_score in zip(boxes, txts, scores, strict=False):
+        text = str(raw_text or "").strip()
+        if not text:
+            continue
+        normalized_pair = _normalize_box_with_optional_inverse(
+            raw_box,
+            orig_size=orig_size,
+            rotated_size=rotated_size,
+            skew_angle_deg=skew_angle_deg,
+            did_rotate=did_rotate,
+        )
+        if normalized_pair is None:
+            continue
+        (orig_bbox, orig_polygon), (up_bbox, up_polygon) = normalized_pair
+        try:
+            conf = max(0.0, min(1.0, float(raw_score)))
+        except (TypeError, ValueError):
+            conf = 0.0
+        orig_line = LocalOcrLine(text=text, bbox=orig_bbox, polygon=orig_polygon, confidence=conf)
+        orig_lines.append(orig_line)
+        if did_rotate:
+            upright_lines.append(LocalOcrLine(text=text, bbox=up_bbox, polygon=up_polygon, confidence=conf))
+
+    if did_rotate:
+        by_id = {id(up): orig for up, orig in zip(upright_lines, orig_lines, strict=True)}
+        ordered = [by_id[id(up)] for up in _sort_lines_reading_order(upright_lines)]
+    else:
+        ordered = _sort_lines_reading_order(orig_lines)
+    avg_conf = round(sum(ln.confidence for ln in ordered) / len(ordered), 4) if ordered else 0.0
+    return ordered, avg_conf
+
+
+def _should_accept_illumination_retry(
+    raw_lines: list[LocalOcrLine],
+    raw_conf: float,
+    retry_lines: list[LocalOcrLine],
+    retry_conf: float,
+) -> bool:
+    """仅当去阴影重试结果显著优于首轮识别时才接受替换。"""
+    if not retry_lines:
+        return False
+    if not raw_lines:
+        return retry_conf >= _ILLUMINATION_RETRY_MIN_EMPTY_CONF
+    raw_chars = sum(len("".join(ln.text.split())) for ln in raw_lines)
+    retry_chars = sum(len("".join(ln.text.split())) for ln in retry_lines)
+    if retry_chars >= raw_chars and retry_conf >= raw_conf + 0.03:
+        return True
+    return retry_chars >= max(raw_chars + 4, int(raw_chars * 1.25)) and retry_conf >= max(
+        _ILLUMINATION_RETRY_MIN_EMPTY_CONF,
+        raw_conf - 0.05,
+    )
+
+
 def run_local_ocr(
     image_bytes: bytes,
     *,
@@ -347,7 +511,7 @@ def run_local_ocr(
     has_red_seal: bool = False,
     needs_deskew: bool = False,
 ) -> LocalOcrResult:
-    """使用纯 ONNX Runtime CPU RapidOCR 执行单页识别，支持 EXIF 纠偏、去红章与轻量歪斜纠偏预处理。"""
+    """使用纯 ONNX Runtime CPU RapidOCR 执行单页识别，支持 EXIF 纠偏、去红章、歪斜逆映射与按需去阴影重试。"""
     if not image_bytes:
         raise ValueError("image_bytes 不能为空")
 
@@ -358,6 +522,10 @@ def run_local_ocr(
         offline_strict=offline_strict,
     )
 
+    with Image.open(io.BytesIO(image_bytes)) as img:
+        transposed = ImageOps.exif_transpose(img)
+        orig_size = (int(transposed.width), int(transposed.height))
+
     effective_bytes = image_bytes
     red_seal_faded = False
     if fade_red_seal or has_red_seal:
@@ -366,50 +534,50 @@ def run_local_ocr(
         effective_bytes = faded
 
     skew_angle = 0.0
+    rotated_size = orig_size
+    did_rotate = False
     if needs_deskew:
-        effective_bytes, skew_angle = deskew_image_bytes(effective_bytes)
-
-    with Image.open(io.BytesIO(effective_bytes)) as img:
-        transposed = ImageOps.exif_transpose(img)
-        page_w, page_h = int(transposed.width), int(transposed.height)
+        geom = _deskew_image_with_geometry(effective_bytes)
+        effective_bytes = geom.image_bytes
+        skew_angle = geom.skew_angle_deg
+        if geom.orig_size[0] > 0 and geom.orig_size[1] > 0:
+            orig_size = geom.orig_size
+        rotated_size = geom.rotated_size if geom.did_rotate else orig_size
+        did_rotate = geom.did_rotate
 
     raw_output = engine(effective_bytes)
+    ordered, avg_conf = _parse_ocr_output(
+        raw_output,
+        orig_size=orig_size,
+        rotated_size=rotated_size,
+        skew_angle_deg=skew_angle,
+        did_rotate=did_rotate,
+    )
 
-    boxes = getattr(raw_output, "boxes", None)
-    txts = getattr(raw_output, "txts", None)
-    scores = getattr(raw_output, "scores", None)
-    if boxes is None or txts is None or scores is None or len(txts) == 0:
-        return LocalOcrResult(
-            lines=(),
-            confidence=0.0,
-            skew_angle_deg=skew_angle,
-            red_seal_faded=red_seal_faded,
-            image_size=(page_w, page_h),
-        )
+    illumination_flattened = False
+    if not ordered or avg_conf < _ILLUMINATION_RETRY_CONF_THRESHOLD:
+        flattened_bytes = flatten_illumination_for_ocr(effective_bytes)
+        if flattened_bytes != effective_bytes:
+            retry_output = engine(flattened_bytes)
+            retry_ordered, retry_conf = _parse_ocr_output(
+                retry_output,
+                orig_size=orig_size,
+                rotated_size=rotated_size,
+                skew_angle_deg=skew_angle,
+                did_rotate=did_rotate,
+            )
+            if _should_accept_illumination_retry(ordered, avg_conf, retry_ordered, retry_conf):
+                ordered = retry_ordered
+                avg_conf = retry_conf
+                illumination_flattened = True
 
-    parsed_lines: list[LocalOcrLine] = []
-    for raw_box, raw_text, raw_score in zip(boxes, txts, scores, strict=False):
-        text = str(raw_text or "").strip()
-        if not text:
-            continue
-        normalized = _normalize_box_to_1000(raw_box, float(page_w), float(page_h))
-        if normalized is None:
-            continue
-        bbox, polygon = normalized
-        try:
-            conf = max(0.0, min(1.0, float(raw_score)))
-        except (TypeError, ValueError):
-            conf = 0.0
-        parsed_lines.append(LocalOcrLine(text=text, bbox=bbox, polygon=polygon, confidence=conf))
-
-    ordered = _sort_lines_reading_order(parsed_lines)
-    avg_conf = round(sum(ln.confidence for ln in ordered) / len(ordered), 4) if ordered else 0.0
     return LocalOcrResult(
         lines=tuple(ordered),
         confidence=avg_conf,
         skew_angle_deg=skew_angle,
         red_seal_faded=red_seal_faded,
-        image_size=(page_w, page_h),
+        image_size=orig_size,
+        illumination_flattened=illumination_flattened,
     )
 
 

@@ -3,10 +3,12 @@
 
 from __future__ import annotations
 
+import io
+import math
 import os
 
 import numpy as np
-from PIL import Image, ImageOps
+from PIL import Image, ImageFilter, ImageOps
 
 
 def clamp_thread_count(requested: int) -> int:
@@ -48,7 +50,7 @@ def estimate_pil_skew_angle(
     min_gain_ratio: float = 1.05,
     max_probe_side: int = 480,
 ) -> tuple[float, bool]:
-    """基于 EXIF 纠偏 + Otsu 自适应阈值 + 展开画布水平投影 L2 能量估计文档歪斜角。
+    """基于 EXIF 纠偏 + 局部背景减除抗阴影阈值 + 稀疏坐标向量化投影估计文档歪斜角。
 
     返回值 ``(angle_deg, needs_deskew)`` 中正角度表示逆时针倾斜，调用方以 ``rotate(-angle_deg)`` 旋正。
     """
@@ -70,43 +72,53 @@ def estimate_pil_skew_angle(
         )
 
     gray_arr = np.asarray(gray, dtype=np.uint8)
-    threshold, separation = otsu_threshold(gray_arr)
-    if separation < 25.0:
+    if int(gray_arr.max()) - int(gray_arr.min()) < 16:
         return 0.0, False
 
-    ink_mask = (gray_arr <= threshold).astype(np.uint8)
+    blur_radius = max(7, min(25, round(min(gray.size) / 24)))
+    bg_arr = np.asarray(gray.filter(ImageFilter.BoxBlur(blur_radius)), dtype=np.int16)
+    diff = np.clip(bg_arr - gray_arr.astype(np.int16), 0, 255).astype(np.uint8)
+    diff_thresh, diff_sep = otsu_threshold(diff)
+    if diff_sep >= 12.0 and diff_thresh >= 10:
+        ink_mask = diff >= max(12, diff_thresh)
+    else:
+        threshold, separation = otsu_threshold(gray_arr)
+        if separation < 25.0:
+            return 0.0, False
+        ink_mask = gray_arr <= threshold
+
     ink_ratio = float(ink_mask.mean())
-    if ink_ratio < 0.003 or ink_ratio > 0.75:
+    if ink_ratio < 0.002 or ink_ratio > 0.75:
         return 0.0, False
 
-    mask_img = Image.fromarray(ink_mask * 255, mode="L")
+    ys, xs = np.nonzero(ink_mask)
+    if len(xs) < 64:
+        return 0.0, False
+    if len(xs) > 32000:
+        stride = max(1, len(xs) // 32000)
+        ys = ys[::stride]
+        xs = xs[::stride]
+
+    y_f = ys.astype(np.float64)
+    x_f = xs.astype(np.float64)
 
     def _projection_energy(angle_deg: float) -> float:
-        rotated = (
-            mask_img
-            if angle_deg == 0.0
-            else mask_img.rotate(
-                -angle_deg,
-                resample=Image.Resampling.BILINEAR,
-                expand=True,
-                fillcolor=0,
-            )
-        )
-        row_sums = (np.asarray(rotated, dtype=np.float64) / 255.0).sum(axis=1)
-        return float(np.dot(row_sums, row_sums))
+        rad = math.radians(angle_deg)
+        proj = np.rint(y_f * math.cos(rad) + x_f * math.sin(rad)).astype(np.int64)
+        counts = np.bincount(proj - int(proj.min()))
+        return float(np.dot(counts, counts))
 
     bound = max(1.0, float(max_angle))
     zero_energy = _projection_energy(0.0)
-    coarse_angles = [float(deg) for deg in range(-int(bound), int(bound) + 1)]
     best_angle = 0.0
     best_energy = zero_energy
-    for angle in coarse_angles:
-        if abs(angle) <= 1e-6:
+    for deg in range(-int(bound), int(bound) + 1):
+        if deg == 0:
             continue
-        energy = _projection_energy(angle)
+        energy = _projection_energy(float(deg))
         if energy > best_energy:
             best_energy = energy
-            best_angle = angle
+            best_angle = float(deg)
 
     fine_start = max(-bound, best_angle - 1.0)
     fine_end = min(bound, best_angle + 1.0)
@@ -127,8 +139,66 @@ def estimate_pil_skew_angle(
     return estimated, abs(estimated) >= angle_threshold
 
 
+def map_rotated_point_to_original(
+    rx: float,
+    ry: float,
+    *,
+    orig_size: tuple[int, int],
+    rotated_size: tuple[int, int],
+    skew_angle_deg: float,
+) -> tuple[float, float]:
+    """将经 ``Image.rotate(-skew_angle_deg, expand=True)`` 旋正后的像素坐标逆变换回原图坐标。"""
+    orig_w, orig_h = float(orig_size[0]), float(orig_size[1])
+    rot_w, rot_h = float(rotated_size[0]), float(rotated_size[1])
+    if abs(skew_angle_deg) < 1e-6 and orig_size == rotated_size:
+        return max(0.0, min(orig_w, rx)), max(0.0, min(orig_h, ry))
+    rad = math.radians(skew_angle_deg)
+    cos_a = math.cos(rad)
+    sin_a = math.sin(rad)
+    dx = rx - rot_w / 2.0
+    dy = ry - rot_h / 2.0
+    ox = orig_w / 2.0 + dx * cos_a + dy * sin_a
+    oy = orig_h / 2.0 - dx * sin_a + dy * cos_a
+    return max(0.0, min(orig_w, ox)), max(0.0, min(orig_h, oy))
+
+
+def flatten_illumination_for_ocr(image_bytes: bytes) -> bytes:
+    """使用形态学亮包络与除法光照归一化消除阴影与低对比度，输出高对比白底黑字 PNG。"""
+    if not image_bytes:
+        return image_bytes
+    try:
+        with Image.open(io.BytesIO(image_bytes)) as img:
+            transposed = ImageOps.exif_transpose(img)
+            gray = transposed.convert("L")
+            w, h = gray.size
+            if w < 8 or h < 8:
+                return image_bytes
+            arr = np.asarray(gray, dtype=np.float32)
+            if float(arr.max() - arr.min()) < 4.0:
+                return image_bytes
+            ds = max(1.0, min(4.0, max(w, h) / 360.0))
+            sw, sh = max(8, round(w / ds)), max(8, round(h / ds))
+            small = gray.resize((sw, sh), resample=Image.Resampling.BILINEAR)
+            k = max(5, min(15, round(max(sw, sh) / 36) | 1))
+            bg_small = small.filter(ImageFilter.MaxFilter(k)).filter(ImageFilter.BoxBlur(max(2, k // 3)))
+            bg = np.asarray(bg_small.resize((w, h), resample=Image.Resampling.BILINEAR), dtype=np.float32)
+            norm = np.clip((arr / np.maximum(bg, 12.0)) * 255.0, 0.0, 255.0)
+            lo = float(np.percentile(norm, 1))
+            hi = float(np.percentile(norm, 95))
+            if hi - lo < 4.0:
+                return image_bytes
+            stretched = np.clip((norm - lo) * (255.0 / (hi - lo)), 0.0, 255.0).astype(np.uint8)
+            out = io.BytesIO()
+            Image.fromarray(stretched, mode="L").convert("RGB").save(out, format="PNG")
+            return out.getvalue()
+    except Exception:  # noqa: BLE001
+        return image_bytes
+
+
 __all__ = [
     "clamp_thread_count",
     "estimate_pil_skew_angle",
+    "flatten_illumination_for_ocr",
+    "map_rotated_point_to_original",
     "otsu_threshold",
 ]
