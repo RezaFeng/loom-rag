@@ -42,8 +42,7 @@ from app.documents.pdf_onnx import (
     LayoutRegion,
     detect_pdf_page_layout,
     extract_native_table_spans_from_pdfium,
-    extract_table_grid_with_slanet,
-    reconstruct_native_digital_table_grid,
+    extract_table_grid_with_lynxtsr,
 )
 from app.pipelines.contracts import DocumentPage, DOMNode, MediaAsset, SourceRef, UnifiedDOM
 from app.utils.html_table import TableCellSpec, TableGrid, parse_html_table_to_grid
@@ -1745,7 +1744,7 @@ def decode_pdf(raw_bytes: bytes) -> UnifiedDOM:
                                 continue
                             table_records.append(built)
 
-                    pending_slanet_regions: list[LayoutRegion] = []
+                    pending_table_regions: list[LayoutRegion] = []
                     for tbl_region in table_regions:
                         covered = False
                         for _pgrid, pbox in table_records:
@@ -1755,26 +1754,15 @@ def decode_pdf(raw_bytes: bytes) -> UnifiedDOM:
                                 break
                         if covered:
                             continue
-                        if textpage is not None and page_width > 0 and page_height > 0:
-                            native_grid = reconstruct_native_digital_table_grid(
-                                textpage,
-                                page_width=page_width,
-                                page_height=page_height,
-                                table_bbox_norm=tbl_region.bbox_norm,
-                                page_no=page_no,
-                            )
-                            if native_grid is not None:
-                                table_records.append((native_grid, list(tbl_region.bbox_norm)))
-                                continue
-                        pending_slanet_regions.append(tbl_region)
+                        pending_table_regions.append(tbl_region)
 
-                    if pending_slanet_regions and pdfium_page is not None and textpage is not None and page_width > 0 and page_height > 0:
+                    if pending_table_regions and pdfium_page is not None and textpage is not None and page_width > 0 and page_height > 0:
                         bitmap_150 = pdfium_page.render(scale=150.0 / 72.0)
                         pil_150: Image.Image | None = None
                         try:
                             pil_150 = bitmap_150.to_pil()
                             full_w, full_h = pil_150.size
-                            for tbl_region in pending_slanet_regions:
+                            for tbl_region in pending_table_regions:
                                 crop_bbox_norm = [
                                     max(0, int(tbl_region.bbox_norm[0]) - 6),
                                     max(0, int(tbl_region.bbox_norm[1]) - 6),
@@ -1797,20 +1785,19 @@ def decode_pdf(raw_bytes: bytes) -> UnifiedDOM:
                                         crop_height=crop_img.height,
                                         padding_norm=4,
                                     )
-                                    slanet_grid = extract_table_grid_with_slanet(
+                                    lynx_grid = extract_table_grid_with_lynxtsr(
                                         crop_img,
                                         dt_boxes=dt_boxes,
                                         texts=span_texts,
                                         page_no=page_no,
-                                        model_path=cfg.PDF_ONNX_TABLE_MODEL_PATH,
+                                        model_dir=cfg.PDF_ONNX_TABLE_MODEL_DIR,
                                         intra_threads=cfg.PDF_ONNX_INTRA_THREADS,
-                                        inter_threads=cfg.PDF_ONNX_INTER_THREADS,
                                         offline_strict=cfg.KB_OFFLINE_STRICT,
                                     )
                                 finally:
                                     crop_img.close()
-                                if slanet_grid is not None:
-                                    table_records.append((slanet_grid, list(tbl_region.bbox_norm)))
+                                if lynx_grid is not None:
+                                    table_records.append((lynx_grid, list(tbl_region.bbox_norm)))
                         finally:
                             if pil_150 is not None:
                                 pil_150.close()

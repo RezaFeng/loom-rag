@@ -43,9 +43,9 @@ dependencies = [
     "zstandard>=0.23,<1",
     "qdrant-client==1.21.0",
     "numpy>=2.0,<3",
-    "onnxruntime>=1.20,<2",
+    "onnxruntime>=1.22,<2",
     "rapid-layout>=1.2.0,<2",
-    "rapid-table>=3.0.0,<4",
+    "lynxtsr>=0.2.0,<1",
     "rapidocr>=3.10.0,<4",
 ]
 
@@ -293,7 +293,6 @@ opentelemetry-sdk = "opentelemetry"
 pillow = "PIL"
 python-calamine = "python_calamine"
 rapid-layout = "rapid_layout"
-rapid-table = "rapid_table"
 
 [tool.deptry.per_rule_ignores]
 DEP002 = ["aiosqlite", "alembic", "asyncpg", "onnxruntime", "pyyaml", "uvicorn"]
@@ -339,8 +338,8 @@ module = [
     "pypdfium2.*",
     "pypinyin.*",
     "python_calamine.*",
+    "lynxtsr.*",
     "rapid_layout.*",
-    "rapid_table.*",
     "rapidocr.*",
     "sqlglot.*",
     "xxhash.*",

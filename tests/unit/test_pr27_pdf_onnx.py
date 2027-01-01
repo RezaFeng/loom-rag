@@ -1,15 +1,17 @@
 # -*- coding: utf-8 -*-
-"""PR27 数字 PDF 纯 CPU ONNX 管线（PP_DOC_LAYOUTV2 + SLANet_plus 零 OCR）验收测试（PR27-AC01/AC04/AC06）。"""
+"""PR27 数字 PDF 纯 CPU ONNX 管线（PP_DOC_LAYOUTV2 + LynxTSR 零 OCR）验收测试（PR27-AC01/AC04/AC06）。"""
 
 from __future__ import annotations
 
 import ast
 import io
 import os
+import threading
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
+import numpy as np
 import pikepdf
 import pytest
 
@@ -19,12 +21,13 @@ from app.documents import decoders, pdf_onnx
 from app.documents.decoders import decode_pdf
 from app.documents.pdf_onnx import (
     LayoutRegion,
+    _snap_col_edges_to_pdf_gutters,
     extract_native_table_spans_from_pdfium,
+    extract_table_grid_with_lynxtsr,
     get_layout_engine,
     get_table_engine,
-    reconstruct_native_digital_table_grid,
     resolve_layout_model_path,
-    resolve_table_model_path,
+    resolve_table_model_dir,
 )
 from tests.fixtures.pdf_builders import build_pdf_with_vector_table
 
@@ -64,7 +67,7 @@ def _make_pdf_bytes(page_streams: list[str], *, width: int = 600, height: int = 
 
 
 def test_pr27_ac01_synthetic_three_line_and_borderless_decimal_tables() -> None:
-    """PR27-AC01: 三线表与无线小数表经 PP_DOC_LAYOUTV2 + SLANet_plus 零 OCR 还原且小数点零丢失。"""
+    """PR27-AC01: 三线表与无线小数表经 PP_DOC_LAYOUTV2 + LynxTSR 零 OCR 还原且小数点零丢失。"""
     three_line_pdf = _make_pdf_bytes(
         [
             "\n".join(
@@ -166,8 +169,8 @@ def test_pr27_ac01_chinese_merged_ruled_table_preserved_via_pdfplumber() -> None
     assert any(n.layer == ContentLayer.BODY and n.kind == "paragraph" and "中文6x4合并表" in n.text for n in dom.root_nodes)
 
 
-def test_pr27_ac01_figure_suppression_giant_guard_furniture_and_slanet_fallback() -> None:
-    """PR27-AC01: 抑制图内杂字与图内假表、保护题注与 >85% 超大误检图框、页眉页脚归入 FURNITURE、SLANet 失败不丢字。"""
+def test_pr27_ac01_figure_suppression_giant_guard_furniture_and_table_fallback() -> None:
+    """PR27-AC01: 抑制图内杂字与图内假表、保护题注与 >85% 超大误检图框、页眉页脚归入 FURNITURE、LynxTSR 失败不丢字。"""
     pdf_bytes = _make_pdf_bytes(
         [
             "\n".join(
@@ -184,7 +187,7 @@ def test_pr27_ac01_figure_suppression_giant_guard_furniture_and_slanet_fallback(
                     "BT /F1 9 Tf 225 450 Td (FlowNoise) Tj ET",
                     # 题注落在 figure bbox 内，但被 figure_title 保护
                     "BT /F1 10 Tf 100 390 Td (Figure 1 Architecture caption kept.) Tj ET",
-                    # 无线表区域：当 SLANet 返回 None 时正文必须完整保留
+                    # 无线表区域：当 LynxTSR 返回 None 时正文必须完整保留
                     "BT /F1 10 Tf 60 260 Td (FallbackAlpha) Tj ET",
                     "BT /F1 10 Tf 260 260 Td (88.75) Tj ET",
                     # 底部页脚
@@ -202,7 +205,7 @@ def test_pr27_ac01_figure_suppression_giant_guard_furniture_and_slanet_fallback(
     ]
     with (
         patch.object(decoders, "detect_pdf_page_layout", return_value=fake_regions),
-        patch.object(decoders, "extract_table_grid_with_slanet", return_value=None),
+        patch.object(decoders, "extract_table_grid_with_lynxtsr", return_value=None),
     ):
         dom = decode_pdf(pdf_bytes)
 
@@ -218,7 +221,7 @@ def test_pr27_ac01_figure_suppression_giant_guard_furniture_and_slanet_fallback(
     assert "FlowNoise" not in body_text
     assert "NodeA" not in body_text
     assert [n for n in dom.root_nodes if n.kind == "table"] == []
-    # SLANet 返回 None 时原生文本不丢失
+    # LynxTSR 返回 None 时原生文本不丢失
     assert "FallbackAlpha" in body_text
     assert "88.75" in body_text
 
@@ -254,47 +257,67 @@ def test_pr27_ac01_figure_suppression_giant_guard_furniture_and_slanet_fallback(
 
 
 def test_pr27_ac04_thread_caps_singleton_cache_and_offline_strict_fail_fast(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """PR27-AC04: 验证线程上限收口、单例缓存键与离线缺模型快速抛 FileNotFoundError。"""
+    """PR27-AC04: 验证线程上限收口、单例缓存键与离线缺 LynxTSR 权重目录快速抛 FileNotFoundError。"""
+    monkeypatch.delenv("LYNXTSR_WEIGHTS", raising=False)
     missing_layout = tmp_path / "missing_layout.onnx"
-    missing_table = tmp_path / "missing_table.onnx"
+    missing_table_dir = tmp_path / "missing_lynx_dir"
 
     with pytest.raises(FileNotFoundError):
         resolve_layout_model_path(str(missing_layout), offline_strict=True)
-    with pytest.raises(FileNotFoundError):
-        resolve_table_model_path(str(missing_table), offline_strict=True)
+    with pytest.raises(FileNotFoundError, match="LynxTSR"):
+        resolve_table_model_dir(str(missing_table_dir), offline_strict=True)
     with pytest.raises(FileNotFoundError):
         resolve_layout_model_path(str(missing_layout), offline_strict=False)
-    with pytest.raises(FileNotFoundError):
-        resolve_table_model_path(str(missing_table), offline_strict=False)
+    with pytest.raises(FileNotFoundError, match="LynxTSR"):
+        resolve_table_model_dir(str(missing_table_dir), offline_strict=False)
 
-    monkeypatch.setattr(pdf_onnx, "_default_layout_model_path", lambda: missing_layout)
-    monkeypatch.setattr(pdf_onnx, "_default_table_model_path", lambda: missing_table)
-    with pytest.raises(FileNotFoundError, match="PP_DOC_LAYOUTV2"):
-        resolve_layout_model_path("", offline_strict=True)
-    with pytest.raises(FileNotFoundError, match="SLANet_plus"):
-        resolve_table_model_path("", offline_strict=True)
+    # 仅含 eyes_splitter.onnx、缺少 head.onnx 的残缺目录必须快速失败
+    partial_dir = tmp_path / "partial_lynx"
+    partial_dir.mkdir()
+    (partial_dir / "eyes_splitter.onnx").write_bytes(b"stub")
+    with pytest.raises(FileNotFoundError, match="LynxTSR"):
+        resolve_table_model_dir(str(partial_dir), offline_strict=True)
 
-    # P2-1: 0 字节损坏权重在显式路径与默认路径下均快速失败
+    # 0 字节损坏权重在显式路径与默认路径下均快速失败
     zero_layout = tmp_path / "zero_layout.onnx"
-    zero_table = tmp_path / "zero_table.onnx"
     zero_layout.write_bytes(b"")
-    zero_table.write_bytes(b"")
+    zero_lynx_dir = tmp_path / "zero_lynx"
+    zero_lynx_dir.mkdir()
+    (zero_lynx_dir / "eyes_splitter.onnx").write_bytes(b"")
+    (zero_lynx_dir / "head.onnx").write_bytes(b"stub")
     with pytest.raises(FileNotFoundError, match="为空"):
         resolve_layout_model_path(str(zero_layout), offline_strict=True)
     with pytest.raises(FileNotFoundError, match="为空"):
-        resolve_table_model_path(str(zero_table), offline_strict=True)
-    with pytest.raises(FileNotFoundError, match="为空"):
         resolve_layout_model_path(str(zero_layout), offline_strict=False)
-    with pytest.raises(FileNotFoundError, match="为空"):
-        resolve_table_model_path(str(zero_table), offline_strict=False)
-    monkeypatch.setattr(pdf_onnx, "_default_layout_model_path", lambda: zero_layout)
-    monkeypatch.setattr(pdf_onnx, "_default_table_model_path", lambda: zero_table)
+    with pytest.raises(FileNotFoundError, match="LynxTSR"):
+        resolve_table_model_dir(str(zero_lynx_dir), offline_strict=True)
+    with pytest.raises(FileNotFoundError, match="LynxTSR"):
+        resolve_table_model_dir(str(zero_lynx_dir), offline_strict=False)
+
+    # LYNXTSR_WEIGHTS 环境变量支持有效目录与无效目录快速失败
+    valid_lynx_dir = tmp_path / "valid_lynx"
+    valid_lynx_dir.mkdir()
+    (valid_lynx_dir / "eyes_splitter.onnx").write_bytes(b"splitter")
+    (valid_lynx_dir / "head.onnx").write_bytes(b"head")
+    monkeypatch.setenv("LYNXTSR_WEIGHTS", str(valid_lynx_dir))
+    assert resolve_table_model_dir("", offline_strict=True) == valid_lynx_dir
+    monkeypatch.setenv("LYNXTSR_WEIGHTS", str(partial_dir))
+    with pytest.raises(FileNotFoundError, match="LYNXTSR_WEIGHTS"):
+        resolve_table_model_dir("", offline_strict=True)
+    monkeypatch.delenv("LYNXTSR_WEIGHTS", raising=False)
+
+    # 默认缓存缺失时 offline_strict=True 抛错，False 返 None
+    monkeypatch.setattr(pdf_onnx, "_default_layout_model_path", lambda: missing_layout)
+    monkeypatch.setattr(pdf_onnx, "_default_table_model_dir", lambda: None)
     with pytest.raises(FileNotFoundError, match="PP_DOC_LAYOUTV2"):
         resolve_layout_model_path("", offline_strict=True)
-    with pytest.raises(FileNotFoundError, match="SLANet_plus"):
-        resolve_table_model_path("", offline_strict=True)
+    with pytest.raises(FileNotFoundError, match="LynxTSR"):
+        resolve_table_model_dir("", offline_strict=True)
+    monkeypatch.setattr(pdf_onnx, "_default_layout_model_path", lambda: zero_layout)
+    with pytest.raises(FileNotFoundError, match="PP_DOC_LAYOUTV2"):
+        resolve_layout_model_path("", offline_strict=True)
     assert resolve_layout_model_path("", offline_strict=False) is None
-    assert resolve_table_model_path("", offline_strict=False) is None
+    assert resolve_table_model_dir("", offline_strict=False) is None
 
     # 通过 decode_pdf 正常入口触发显式缺失路径时快速失败
     pdf_bytes = _make_pdf_bytes(["BT /F1 12 Tf 60 700 Td (Offline fail fast test) Tj ET"])
@@ -321,19 +344,19 @@ def test_pr27_ac04_thread_caps_singleton_cache_and_offline_strict_fail_fast(tmp_
         mock_layout_scan.assert_not_called()
         assert scan_dom.pages[0].is_scan_page is True
 
-    # 验证线程配置传入 RapidLayout / RapidTable 并按 (path, intra, inter) 复用单例
+    # 验证线程配置传入 RapidLayout / TableReader 并按缓存键复用单例（TableReader 返回 (reader, lock)）
     dummy_model = tmp_path / "dummy.onnx"
     dummy_model.write_bytes(b"stub")
     created_layout_cfgs: list[Any] = []
-    created_table_cfgs: list[Any] = []
+    created_table_kwargs: list[dict[str, Any]] = []
 
     class _FakeLayout:
         def __init__(self, cfg: Any) -> None:
             created_layout_cfgs.append(cfg)
 
-    class _FakeTable:
-        def __init__(self, cfg: Any) -> None:
-            created_table_cfgs.append(cfg)
+    class _FakeTableReader:
+        def __init__(self, **kwargs: Any) -> None:
+            created_table_kwargs.append(kwargs)
 
     saved_layouts = dict(pdf_onnx._LAYOUT_ENGINES)
     saved_tables = dict(pdf_onnx._TABLE_ENGINES)
@@ -341,7 +364,7 @@ def test_pr27_ac04_thread_caps_singleton_cache_and_offline_strict_fail_fast(tmp_
     pdf_onnx._TABLE_ENGINES.clear()
     try:
         monkeypatch.setattr(pdf_onnx, "RapidLayout", _FakeLayout)
-        monkeypatch.setattr(pdf_onnx, "RapidTable", _FakeTable)
+        monkeypatch.setattr(pdf_onnx, "TableReader", _FakeTableReader)
         cpu_cap = max(1, os.cpu_count() or 1)
         eng1 = get_layout_engine(model_path=str(dummy_model), intra_threads=99, inter_threads=2, offline_strict=True)
         eng2 = get_layout_engine(model_path=str(dummy_model), intra_threads=99, inter_threads=2, offline_strict=True)
@@ -353,15 +376,17 @@ def test_pr27_ac04_thread_caps_singleton_cache_and_offline_strict_fail_fast(tmp_
             "enable_cpu_mem_arena": False,
         }
 
-        t1 = get_table_engine(model_path=str(dummy_model), intra_threads=1, inter_threads=1, offline_strict=True)
-        t2 = get_table_engine(model_path=str(dummy_model), intra_threads=1, inter_threads=1, offline_strict=True)
+        t1, lock1 = get_table_engine(model_dir=str(valid_lynx_dir), intra_threads=99, offline_strict=True)
+        t2, lock2 = get_table_engine(model_dir=str(valid_lynx_dir), intra_threads=99, offline_strict=True)
         assert t1 is t2
-        assert len(created_table_cfgs) == 1
-        assert created_table_cfgs[0].use_ocr is False
-        assert created_table_cfgs[0].engine_cfg == {
-            "intra_op_num_threads": 1,
-            "inter_op_num_threads": 1,
-            "enable_cpu_mem_arena": False,
+        assert lock1 is lock2
+        assert isinstance(lock1, type(threading.Lock()))
+        assert len(created_table_kwargs) == 1
+        assert created_table_kwargs[0] == {
+            "weights": str(valid_lynx_dir),
+            "device": "cpu",
+            "build": "fp32",
+            "threads": cpu_cap,
         }
     finally:
         pdf_onnx._LAYOUT_ENGINES.clear()
@@ -409,14 +434,21 @@ def test_pr27_ac01_native_span_extraction_splits_columns_and_keeps_decimals() ->
 
 
 def test_pr27_ac06_retirement_zero_openvino_and_zero_ocr_in_digital_pdf_pipeline() -> None:
-    """PR27-AC06: 确认退役函数彻底删除，数字 PDF ONNX 模块零 OpenVINO、零 RapidOCR、零 pytest 旁路。"""
+    """PR27-AC06: 确认退役函数彻底删除，数字 PDF ONNX 模块零 rapid_table、零 OpenVINO、零 RapidOCR、零 pytest 旁路。"""
     pdf_onnx_src = (_REPO_ROOT / "app/documents/pdf_onnx.py").read_text(encoding="utf-8")
     decoders_src = (_REPO_ROOT / "app/documents/decoders.py").read_text(encoding="utf-8")
 
-    assert "_extract_controlled_three_line_tables" not in decoders_src
-    for forbidden in ("openvino", "rapidocr", "RapidOCR", "PYTEST_CURRENT_TEST"):
+    for retired in (
+        "_extract_controlled_three_line_tables",
+        "extract_table_grid_with_slanet",
+        "reconstruct_native_digital_table_grid",
+    ):
+        assert retired not in decoders_src
+        assert retired not in pdf_onnx_src
+    for forbidden in ("rapid_table", "openvino", "rapidocr", "RapidOCR", "PYTEST_CURRENT_TEST"):
         assert forbidden not in pdf_onnx_src, f"pdf_onnx.py 禁止出现 {forbidden}"
     assert "openvino" not in decoders_src.lower()
+    assert "rapid_table" not in decoders_src
     assert "PYTEST_CURRENT_TEST" not in decoders_src
 
     tree = ast.parse(pdf_onnx_src)
@@ -568,83 +600,92 @@ def test_pr27_rotated_table_text_ccw_and_cw_intact() -> None:
     assert "R" not in texts
 
 
-def test_pr27_native_column_track_grid_multirow_and_slanet_fallback() -> None:
-    r"""PR27 P2-3: 原生列轨道重建精准对齐多词标签、多列数值、跨列标题与 \\multirow{2}，失败时回退 SLANet_plus。"""
-    import pypdfium2
+def test_pr27_lynxtsr_single_col_gate_and_gutter_snap() -> None:
+    """PR27: 验证 LynxTSR 单列/单行门禁拦截、内列切线空白列缝微吸附与推理锁保护。"""
+    from lynxtsr import Table as LynxTable
+    from PIL import Image
 
-    pdf_bytes = _make_pdf_bytes(
-        [
-            "\n".join(
-                [
-                    "BT /F1 10 Tf 70 680 Td (Model) Tj ET",
-                    "BT /F1 10 Tf 230 680 Td (Jeopardy) Tj ET",
-                    "BT /F1 10 Tf 360 680 Td (Label Acc.) Tj ET",
-                    "BT /F1 9 Tf 205 664 Td (B-1) Tj ET",
-                    "BT /F1 9 Tf 265 664 Td (QB-1) Tj ET",
-                    "BT /F1 9 Tf 345 664 Td (FVR3) Tj ET",
-                    "BT /F1 9 Tf 410 664 Td (FVR2) Tj ET",
-                    "BT /F1 9 Tf 70 644 Td (OpenAI GPT) Tj ET",
-                    "BT /F1 9 Tf 205 644 Td (15.1) Tj ET",
-                    "BT /F1 9 Tf 265 644 Td (19.7) Tj ET",
-                    "BT /F1 9 Tf 345 644 Td (64.0) Tj ET",
-                    "BT /F1 9 Tf 410 644 Td (81.1) Tj ET",
-                    "BT /F1 9 Tf 70 624 Td (RAG better) Tj ET",
-                    "BT /F1 9 Tf 205 624 Td (17.3) Tj ET",
-                    "BT /F1 9 Tf 265 624 Td (22.2) Tj ET",
-                    # 骑缝中间行（multirow=2）
-                    "BT /F1 9 Tf 345 614 Td (72.5) Tj ET",
-                    "BT /F1 9 Tf 410 614 Td (89.5) Tj ET",
-                    "BT /F1 9 Tf 70 604 Td (RAG-Seq.) Tj ET",
-                    "BT /F1 9 Tf 205 604 Td (14.7) Tj ET",
-                    "BT /F1 9 Tf 265 604 Td (21.4) Tj ET",
-                ],
-            ),
-        ],
+    # (a) 空白列缝吸附：仅在普通词框被切线刺穿时 ±8px 微调，宽跨列表头与干净切线不动
+    dt_boxes = [
+        (10.0, 10.0, 140.0, 22.0),  # 宽跨列表头，不应阻止或参与切线判定
+        (10.0, 30.0, 48.0, 42.0),  # 左列词框
+        (54.0, 30.0, 92.0, 42.0),  # 右列词框（空白列缝中点 = 51.0）
+        (102.0, 30.0, 140.0, 42.0),  # 第三列词框（空白列缝中点 = 97.0）
+    ]
+    # 第 1 条内切线 45.0 刺穿 (10, 48) -> 吸附到 51.0（偏移 +6px <= 8px）
+    # 第 2 条内切线 97.0 已在空白列缝 -> 保持 97.0 不动
+    snapped = _snap_col_edges_to_pdf_gutters([0.0, 45.0, 97.0, 150.0], dt_boxes, max_shift_px=8.0)
+    assert snapped == [0.0, 51.0, 97.0, 150.0]
+
+    # 偏移超过 max_shift_px 时保持原切线不动
+    unchanged = _snap_col_edges_to_pdf_gutters([0.0, 30.0, 97.0, 150.0], dt_boxes, max_shift_px=8.0)
+    assert unchanged == [0.0, 30.0, 97.0, 150.0]
+
+    # (b) 单列（Prompt 框）与单行输出必须返回 None；多行多列必须持有锁并按吸附后切线填字
+    class _SpyLock:
+        def __init__(self) -> None:
+            self.enter_count = 0
+            self.exit_count = 0
+            self.held = False
+
+        def __enter__(self) -> _SpyLock:
+            self.enter_count += 1
+            self.held = True
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            self.held = False
+            self.exit_count += 1
+
+    class _FakeReader:
+        def __init__(self, table: LynxTable, spy_lock: _SpyLock) -> None:
+            self._table = table
+            self._lock = spy_lock
+            self.lock_held_on_read = False
+
+        def read(self, image: Image.Image) -> LynxTable:
+            del image
+            self.lock_held_on_read = self._lock.held
+            return self._table
+
+    crop = Image.new("RGB", (160, 60), color=(255, 255, 255))
+    one_col_table = LynxTable(
+        grid=np.zeros((3, 1), dtype=np.int64),
+        row_edges=[0.0, 20.0, 40.0, 60.0],
+        col_edges=[0.0, 160.0],
     )
-    doc = pypdfium2.PdfDocument(pdf_bytes)
-    try:
-        page = doc[0]
-        pw, ph = page.get_size()
-        tp = page.get_textpage()
-        try:
-            grid = reconstruct_native_digital_table_grid(
-                tp,
-                page_width=pw,
-                page_height=ph,
-                table_bbox_norm=[80, 120, 800, 280],
-                page_no=1,
-            )
-        finally:
-            tp.close()
-            page.close()
-    finally:
-        doc.close()
+    one_row_table = LynxTable(
+        grid=np.zeros((1, 3), dtype=np.int64),
+        row_edges=[0.0, 60.0],
+        col_edges=[0.0, 50.0, 100.0, 160.0],
+    )
+    spy = _SpyLock()
+    for rejected in (one_col_table, one_row_table):
+        with patch.object(pdf_onnx, "get_table_engine", return_value=(_FakeReader(rejected, spy), spy)):
+            assert extract_table_grid_with_lynxtsr(crop, dt_boxes=dt_boxes, texts=["H", "A", "B", "C"]) is None
+    assert spy.enter_count == 2
+    assert spy.exit_count == 2
 
+    # 正常 2x3 表格：切线 45.0 刺穿 Val0 (x=42..48) 并被吸附到空白列缝 51.0 后，Val0（中心 x=45.0）正确落入第 0 列
+    good_table = LynxTable(
+        grid=np.zeros((2, 3), dtype=np.int64),
+        row_edges=[0.0, 26.0, 60.0],
+        col_edges=[0.0, 45.0, 97.0, 150.0],
+    )
+    edge_boxes = [
+        (10.0, 6.0, 44.0, 20.0),
+        (56.0, 6.0, 90.0, 20.0),
+        (104.0, 6.0, 138.0, 20.0),
+        (42.0, 32.0, 48.0, 44.0),  # 刺穿 45.0；吸附到 51.0 后中心 45.0 < 51.0 -> 列 0
+        (54.0, 32.0, 92.0, 44.0),  # 与左侧词框构成空白列缝 [48, 54]，中点 51.0
+        (102.0, 32.0, 140.0, 44.0),
+    ]
+    edge_texts = ["H0", "H1", "H2", "Val0", "Val1", "Val2"]
+    reader = _FakeReader(good_table, spy)
+    with patch.object(pdf_onnx, "get_table_engine", return_value=(reader, spy)):
+        grid = extract_table_grid_with_lynxtsr(crop, dt_boxes=edge_boxes, texts=edge_texts, page_no=3)
+    assert reader.lock_held_on_read is True
     assert grid is not None
-    assert (grid.num_rows, grid.num_cols) == (5, 5)
-    rows = grid.to_expanded_rows()
-    assert rows[2] == ["OpenAI GPT", "15.1", "19.7", "64.0", "81.1"]
-    assert rows[3] == ["RAG better", "17.3", "22.2", "72.5", "89.5"]
-    assert rows[4] == ["RAG-Seq.", "14.7", "21.4", "72.5", "89.5"]
-    cell_map = {(c.row, c.col): c for c in grid.cells}
-    assert cell_map[(3, 3)].row_span == 2
-    assert cell_map[(3, 4)].row_span == 2
-    assert cell_map[(0, 1)].col_span == 2
-    assert cell_map[(0, 3)].col_span == 2
-
-    # 当原生列轨道重建返回 None 时，decode_pdf 仍必须回退调用 SLANet_plus
-    regions = [LayoutRegion(label="table", bbox_norm=[80, 120, 800, 280], bbox_px=(0, 0, 100, 100), score=0.90)]
-    slanet_called = 0
-
-    def _fake_slanet(*args: Any, **kwargs: Any) -> Any:
-        nonlocal slanet_called
-        slanet_called += 1
-        return None
-
-    with (
-        patch.object(decoders, "detect_pdf_page_layout", return_value=regions),
-        patch.object(decoders, "reconstruct_native_digital_table_grid", return_value=None),
-        patch.object(decoders, "extract_table_grid_with_slanet", side_effect=_fake_slanet),
-    ):
-        decode_pdf(pdf_bytes)
-    assert slanet_called == 1
+    assert (grid.num_rows, grid.num_cols) == (2, 3)
+    assert grid.row_pages == (3, 3)
+    assert grid.to_expanded_rows() == [["H0", "H1", "H2"], ["Val0", "Val1", "Val2"]]

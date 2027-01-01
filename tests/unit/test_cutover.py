@@ -92,6 +92,8 @@ RETIRED = {
     "_handle_recall_anchor",
     "_MAX_REMOTE_RERANK_CANDIDATES",
     "_extract_controlled_three_line_tables",
+    "extract_table_grid_with_slanet",
+    "reconstruct_native_digital_table_grid",
 }
 WORKER_ENTRIES = {"execute_claimed_ingest_run", "execute_ingest_job", "run_ingest_task"}
 

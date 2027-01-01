@@ -70,7 +70,7 @@ PR20–PR22 基线为 PostgreSQL 19、OpenSearch 3.10.1 与分离式 Qdrant；�
 ### 3.2 格式解码
 
 1. 检查文件签名、加密、ZIP 路径穿越和解压预算。
-2. 现代与旧版微软 Office（`.doc`/`.docx`/`.xls`/`.xlsx`/`.ppt`/`.pptx`）统一经 `office-oxide` 的 `from_bytes().to_ir()` 解码；`.xlsb`/`.ods` 由 `python-calamine` 解码。数字 PDF（PR27 起）采用免费开源纯 CPU ONNX Runtime 管线（无 PyMuPDF、无 OpenVINO）：`pypdfium2` 唯一取字与渲染，`pikepdf` 负责隐形层、加密与容器结构；在非扫描且有可见字符的数字化页面按 120 DPI 运行 `PP_DOC_LAYOUTV2`（`rapid-layout`）识别版面（剔除面积 `< 0.85` 页面比例的 `image`/`chart` 图内杂字并保留题注、将页眉页脚/页码及页边 `aside_text` 标为 `ContentLayer.FURNITURE`）；有线闭合网格表由 `pdfplumber.find_tables()` 精确保留 `rowspan`/`colspan`（剔除落入图框与高置信正文框的假表），无线/三线表优先基于原生 PDFium 字符坐标投影做列轨道重建（含散文标签列合并、跨列标题、`\multirow{2}` 骑缝跨行及 `FPDFText_GetCharAngle` 90°/270° 旋转竖排标签），仅在原生重建返回 `None` 时回退 150 DPI 裁切小图跑 `SLANet_plus`（`rapid-table`，`use_ocr=False`，零 OCR；原启发式 `_extract_controlled_three_line_tables` 已退役）；随后剔除表内 rects 并在 `[0, 1000]` 坐标上运行优先贯通 X-Cut 的递归 XY-Cut 与三道行合并护栏（纵向对齐/上下标投影重叠、行高比 `<= 2.5` 拦截 45° 斜向水印、水平间隙上限）还原双栏阅读顺序。HTML、Markdown、CSV、OFD 按格式选择轻量解析组件。
+2. 现代与旧版微软 Office（`.doc`/`.docx`/`.xls`/`.xlsx`/`.ppt`/`.pptx`）统一经 `office-oxide` 的 `from_bytes().to_ir()` 解码；`.xlsb`/`.ods` 由 `python-calamine` 解码。数字 PDF（PR27 起）采用免费开源纯 CPU ONNX Runtime 管线（无 PyMuPDF、无 OpenVINO）：`pypdfium2` 唯一取字与渲染，`pikepdf` 负责隐形层、加密与容器结构；在非扫描且有可见字符的数字化页面按 120 DPI 运行 `PP_DOC_LAYOUTV2`（`rapid-layout`）识别版面（剔除面积 `< 0.85` 页面比例的 `image`/`chart` 图内杂字并保留题注、将页眉页脚/页码及页边 `aside_text` 标为 `ContentLayer.FURNITURE`）；有线闭合网格表由 `pdfplumber.find_tables()` 精确保留 `rowspan`/`colspan`（剔除落入图框与高置信正文框的假表），无线/三线表在 150 DPI 裁切小图上统一交由 `LynxTSR`（46 MB FP32 ONNX，Apache-2.0，零 OCR，经线程锁串行调用 `TableReader`）一次性切分行列与合并格，叠加 `num_cols >= 2` 门禁过滤单列提示框与 `±8px` 空白列缝微吸附后回填 `pypdfium2` 原子词元（含 `FPDFText_GetCharAngle` 90°/270° 旋转竖排标签；原启发式 `_extract_controlled_three_line_tables`、`SLANet_plus` 及手写列轨道规则均已退役）；随后剔除表内 rects 并在 `[0, 1000]` 坐标上运行优先贯通 X-Cut 的递归 XY-Cut 与三道行合并护栏（纵向对齐/上下标投影重叠、行高比 `<= 2.5` 拦截 45° 斜向水印、水平间隙上限）还原双栏阅读顺序。HTML、Markdown、CSV、OFD 按格式选择轻量解析组件。
 3. OFD 专用适配器提取版面、图像和签章元数据，扫描页送内网视觉服务。
 
 4. **PDF 与图片零分支统一分页流**：
@@ -109,12 +109,12 @@ PR20–PR22 基线为 PostgreSQL 19、OpenSearch 3.10.1 与分离式 Qdrant；�
 
 | 外部接入形态 | Office / OFD / 纯数字 PDF | 数字 PDF 内嵌表格 | 扫描 PDF / 纯图片 / 乱码页 / 嵌图 |
 | :--- | :--- | :--- | :--- |
-| **① 双接（PaddleOCR + MinerU）** | 100% 本地零成本无损直提 | 矢量线框优先本地；无线/复杂表走 `SLANet_plus` / `PaddleOCR` | 常规扫描/红章页走 `PaddleOCR`（开启 `Serving.return_urls: true` 防 Base64 OOM）；多栏密集公式/超难扫描表及低置信度升级页用 `SliceSubPDF` 打包走 `MinerU`（互为热备，严禁跨引擎混比置信度分数，**严格排除本地 CPU OCR**） |
-| **② 仅接 PaddleOCR** | 100% 本地无损直提 | 本地矢量/`SLANet_plus` + `PaddleOCR (SLANeXt)` | 全量路由 `PaddleOCR` 分片并发（**严格排除本地 CPU OCR**） |
-| **③ 仅接 MinerU** | 100% 本地无损直提 | 本地矢量/`SLANet_plus` + `MinerU` | 全量 `SliceSubPDF` 批量路由 `MinerU`（红章像素探针仅打标“含章”，**严格排除本地 CPU OCR**） |
-| **④ 两者均未接 → `Qwen 3.5+` 兜底** | 100% 本地无损直提 | 本地矢量闭合网格 + `SLANet_plus` 零 OCR 重建 | 自动路由至内网 **`Qwen 3.5+` 多模态接口**（受下方防幻觉铁笼约束，**严格排除本地 CPU OCR**） |
-| **⑤ 未配任何远端 GPU/VLM（默认 `VISION_LOCAL_OCR_ENABLED=true`）** | 100% 本地无损直提 | 本地矢量闭合网格 + `SLANet_plus` 零 OCR 重建 | 自动由内置 **`LocalRapidOCRProvider`（`PP-OCRv6` small，纯 ONNX Runtime CPU，无 OpenVINO）** 接管，支持红章淡化、纠偏与 SHA-256 缓存；独立分舱 `CircuitCompartment.VISION_LOCAL_OCR`、线程数与 `BoundedSemaphore` 封顶，直接复用 `MODEL_VISION_MAX_PAGES_PER_DOC` 与 `QoSGovernor` 队列治理 |
-| **⑥ 未配远端且 `VISION_LOCAL_OCR_ENABLED=false`** | 100% 本地无损直提 | 本地矢量闭合网格 + `SLANet_plus` 零 OCR 重建 | **上传入口 `< 15ms` 同步拦截返回 `HTTP 422 ERR_NO_VISION_PROVIDER`** |
+| **① 双接（PaddleOCR + MinerU）** | 100% 本地零成本无损直提 | 矢量线框优先本地；无线/复杂表走 `LynxTSR` / `PaddleOCR` | 常规扫描/红章页走 `PaddleOCR`（开启 `Serving.return_urls: true` 防 Base64 OOM）；多栏密集公式/超难扫描表及低置信度升级页用 `SliceSubPDF` 打包走 `MinerU`（互为热备，严禁跨引擎混比置信度分数，**严格排除本地 CPU OCR**） |
+| **② 仅接 PaddleOCR** | 100% 本地无损直提 | 本地矢量/`LynxTSR` + `PaddleOCR (SLANeXt)` | 全量路由 `PaddleOCR` 分片并发（**严格排除本地 CPU OCR**） |
+| **③ 仅接 MinerU** | 100% 本地无损直提 | 本地矢量/`LynxTSR` + `MinerU` | 全量 `SliceSubPDF` 批量路由 `MinerU`（红章像素探针仅打标“含章”，**严格排除本地 CPU OCR**） |
+| **④ 两者均未接 → `Qwen 3.5+` 兜底** | 100% 本地无损直提 | 本地矢量闭合网格 + `LynxTSR` 零 OCR 重建 | 自动路由至内网 **`Qwen 3.5+` 多模态接口**（受下方防幻觉铁笼约束，**严格排除本地 CPU OCR**） |
+| **⑤ 未配任何远端 GPU/VLM（默认 `VISION_LOCAL_OCR_ENABLED=true`）** | 100% 本地无损直提 | 本地矢量闭合网格 + `LynxTSR` 零 OCR 重建 | 自动由内置 **`LocalRapidOCRProvider`（`PP-OCRv6` small，纯 ONNX Runtime CPU，无 OpenVINO）** 接管，支持红章淡化、纠偏与 SHA-256 缓存；独立分舱 `CircuitCompartment.VISION_LOCAL_OCR`、线程数与 `BoundedSemaphore` 封顶，直接复用 `MODEL_VISION_MAX_PAGES_PER_DOC` 与 `QoSGovernor` 队列治理 |
+| **⑥ 未配远端且 `VISION_LOCAL_OCR_ENABLED=false`** | 100% 本地无损直提 | 本地矢量闭合网格 + `LynxTSR` 零 OCR 重建 | **上传入口 `< 15ms` 同步拦截返回 `HTTP 422 ERR_NO_VISION_PROVIDER`** |
 
 ### 4.2 `Qwen 3.5+` 多模态兜底防幻觉铁笼与无视觉同步拦截
 1. **三级 `BBoxPrecision` 溯源降级**：严禁要求 VLM 输出单元格级 BBox（防 Output Token 暴涨 5 倍截断与漂移）；正文与表块降级为 `PrecPageAnchor`（或通过 CPU 形态学 6ms 粗提表框 `PrecRegionBand`），跨页续表缝合在 `PrecPageAnchor` 下自动切换为纯 DOM 序列拓扑判据。

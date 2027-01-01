@@ -3,40 +3,35 @@
 
 from __future__ import annotations
 
-import html
 import math
 import os
-import re
 import threading
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-import numpy as np
+import lynxtsr
 import pypdfium2.raw as pdfium_c
 import rapid_layout
-import rapid_table
 from loguru import logger
+from lynxtsr import Table as LynxTable
+from lynxtsr import TableReader
 from PIL import Image
 from rapid_layout import EngineType as LayoutEngineType
 from rapid_layout import ModelType as LayoutModelType
 from rapid_layout import RapidLayout, RapidLayoutInput
-from rapid_table import EngineType as TableEngineType
-from rapid_table import ModelType as TableModelType
-from rapid_table import RapidTable, RapidTableInput
 
-from app.utils.html_table import TableCellSpec, TableGrid, parse_html_table_to_grid
+from app.utils.html_table import TableCellSpec, TableGrid
 
 _DEFAULT_LAYOUT_MODEL_NAME = "pp_doc_layoutv2.onnx"
-_DEFAULT_TABLE_MODEL_NAME = "slanet-plus.onnx"
-
-_NUMERIC_TOKEN_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d+)?%?|\.\d+%?)(?:[/\-]\d*(?:\.\d+)?%?)*[*†‡]?[kKmMbB]?$|^-+(?:/[\d.*-]+)?$|^[\d.,]+/?$")
-_METRIC_CODE_RE = re.compile(r"^[A-Z0-9./*†‡+-]{1,5}$")
+_LYNXTSR_SPLITTER_FILE = "eyes_splitter.onnx"
+_LYNXTSR_HEAD_FILE = "head.onnx"
+_LYNXTSR_HF_CACHE_DIRNAME = "models--torvexlabs--lynxtsr"
 
 _SINGLETON_LOCK = threading.Lock()
 _LAYOUT_ENGINES: dict[tuple[str, int, int], RapidLayout] = {}
-_TABLE_ENGINES: dict[tuple[str, int, int], RapidTable] = {}
+_TABLE_ENGINES: dict[tuple[str, int], tuple[TableReader, threading.Lock]] = {}
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,11 +88,6 @@ def _default_layout_model_path() -> Path:
     return Path(rapid_layout.__file__).resolve().parent / "models" / _DEFAULT_LAYOUT_MODEL_NAME
 
 
-def _default_table_model_path() -> Path:
-    """返回 ``rapid_table`` 包内默认缓存的 ``slanet-plus.onnx`` 路径。"""
-    return Path(rapid_table.__file__).resolve().parent / "models" / _DEFAULT_TABLE_MODEL_NAME
-
-
 def resolve_layout_model_path(model_path: str = "", *, offline_strict: bool = True) -> Path | None:
     """解析并校验 ``PP_DOC_LAYOUTV2`` ONNX 模型路径，缺失或为空文件时立即抛出 ``FileNotFoundError``。"""
     cleaned = model_path.strip()
@@ -116,20 +106,78 @@ def resolve_layout_model_path(model_path: str = "", *, offline_strict: bool = Tr
     return None
 
 
-def resolve_table_model_path(model_path: str = "", *, offline_strict: bool = True) -> Path | None:
-    """解析并校验 ``SLANet_plus`` ONNX 模型路径，缺失或为空文件时立即抛出 ``FileNotFoundError``。"""
-    cleaned = model_path.strip()
+def _has_valid_lynxtsr_dir(directory: Path) -> bool:
+    """校验目录内同时存在非空的 ``eyes_splitter.onnx`` 与 ``head.onnx``。"""
+    if not directory.is_dir():
+        return False
+    for filename in (_LYNXTSR_SPLITTER_FILE, _LYNXTSR_HEAD_FILE):
+        file_path = directory / filename
+        if not file_path.is_file() or file_path.stat().st_size <= 0:
+            return False
+    return True
+
+
+def _default_table_model_dir() -> Path | None:
+    """按包内 ``models/``、本地 HuggingFace Hub 缓存顺序查找有效的 LynxTSR FP32 权重目录。"""
+    pkg_models = Path(lynxtsr.__file__).resolve().parent / "models"
+    if _has_valid_lynxtsr_dir(pkg_models):
+        return pkg_models
+
+    cache_roots: list[Path] = []
+    hf_hub_cache = os.environ.get("HF_HUB_CACHE", "").strip()
+    if hf_hub_cache:
+        cache_roots.append(Path(hf_hub_cache))
+    hf_home = os.environ.get("HF_HOME", "").strip()
+    if hf_home:
+        cache_roots.append(Path(hf_home) / "hub")
+    cache_roots.append(Path.home() / ".cache" / "huggingface" / "hub")
+
+    seen: set[Path] = set()
+    for root in cache_roots:
+        resolved_root = root.expanduser()
+        if resolved_root in seen:
+            continue
+        seen.add(resolved_root)
+        snapshots_dir = resolved_root / _LYNXTSR_HF_CACHE_DIRNAME / "snapshots"
+        if not snapshots_dir.is_dir():
+            continue
+        candidates = sorted(
+            (child for child in snapshots_dir.iterdir() if child.is_dir()),
+            key=lambda child: child.stat().st_mtime,
+            reverse=True,
+        )
+        for snap in candidates:
+            if _has_valid_lynxtsr_dir(snap):
+                return snap
+    return None
+
+
+def resolve_table_model_dir(model_dir: str = "", *, offline_strict: bool = True) -> Path | None:
+    """解析并校验 LynxTSR 权重目录（含 ``eyes_splitter.onnx`` 与 ``head.onnx``），缺失或空文件时立即抛出 ``FileNotFoundError``。"""
+    cleaned = model_dir.strip()
     if cleaned:
         explicit = Path(cleaned)
-        if not explicit.is_file() or explicit.stat().st_size <= 0:
-            raise FileNotFoundError(f"SLANet_plus ONNX 模型文件不存在或为空: {explicit}")
+        if not _has_valid_lynxtsr_dir(explicit):
+            raise FileNotFoundError(
+                f"LynxTSR 权重目录不存在或缺少有效 {_LYNXTSR_SPLITTER_FILE} / {_LYNXTSR_HEAD_FILE}: {explicit}",
+            )
         return explicit
-    default_path = _default_table_model_path()
-    if default_path.is_file() and default_path.stat().st_size > 0:
-        return default_path
+    env_dir = os.environ.get("LYNXTSR_WEIGHTS", "").strip()
+    if env_dir:
+        explicit_env = Path(env_dir)
+        if not _has_valid_lynxtsr_dir(explicit_env):
+            raise FileNotFoundError(
+                f"LYNXTSR_WEIGHTS 指向的 LynxTSR 权重目录不存在或缺少有效 {_LYNXTSR_SPLITTER_FILE} / {_LYNXTSR_HEAD_FILE}: {explicit_env}",
+            )
+        return explicit_env
+    default_dir = _default_table_model_dir()
+    if default_dir is not None:
+        return default_dir
     if offline_strict:
         raise FileNotFoundError(
-            f"KB_OFFLINE_STRICT=true 且缺少有效的本地缓存 SLANet_plus 模型: {default_path}。请预置缓存或设置 PDF_ONNX_TABLE_MODEL_PATH。",
+            "KB_OFFLINE_STRICT=true 且缺少有效的本地缓存 LynxTSR 权重目录"
+            f"（需同时包含非空 {_LYNXTSR_SPLITTER_FILE} 与 {_LYNXTSR_HEAD_FILE}）。"
+            "请预置缓存或设置 PDF_ONNX_TABLE_MODEL_DIR / LYNXTSR_WEIGHTS。",
         )
     return None
 
@@ -174,30 +222,30 @@ def get_layout_engine(
 
 def get_table_engine(
     *,
-    model_path: str = "",
+    model_dir: str = "",
     intra_threads: int = 2,
-    inter_threads: int = 1,
     offline_strict: bool = True,
-) -> RapidTable:
-    """按 ``(model_path, intra_threads, inter_threads)`` 懒加载并返回 ``SLANet_plus``（零 OCR）单例。"""
-    resolved = resolve_table_model_path(model_path, offline_strict=offline_strict)
+) -> tuple[TableReader, threading.Lock]:
+    """按 ``(model_dir, intra_threads)`` 懒加载并返回 ``(TableReader, Lock)`` 单例。
+
+    ``TableReader`` 在单图推理间复用可变 ``488x488x3`` 缓冲区，调用方必须在持有返回锁时执行 ``read()``。
+    """
+    resolved = resolve_table_model_dir(model_dir, offline_strict=offline_strict)
     safe_intra = _safe_thread_count(intra_threads)
-    safe_inter = _safe_thread_count(inter_threads)
-    cache_key = (str(resolved) if resolved is not None else "", safe_intra, safe_inter)
+    cache_key = (str(resolved) if resolved is not None else "", safe_intra)
     with _SINGLETON_LOCK:
-        engine = _TABLE_ENGINES.get(cache_key)
-        if engine is not None:
-            return engine
-        cfg = RapidTableInput(
-            model_type=TableModelType.SLANETPLUS,
-            model_dir_or_path=str(resolved) if resolved is not None else None,
-            engine_type=TableEngineType.ONNXRUNTIME,
-            engine_cfg=_build_ort_engine_cfg(safe_intra, safe_inter),
-            use_ocr=False,
+        cached = _TABLE_ENGINES.get(cache_key)
+        if cached is not None:
+            return cached
+        reader = TableReader(
+            weights=str(resolved) if resolved is not None else None,
+            device="cpu",
+            build="fp32",
+            threads=safe_intra,
         )
-        engine = RapidTable(cfg=cfg)
-        _TABLE_ENGINES[cache_key] = engine
-        return engine
+        entry = (reader, threading.Lock())
+        _TABLE_ENGINES[cache_key] = entry
+        return entry
 
 
 def detect_pdf_page_layout(
@@ -608,10 +656,11 @@ def extract_native_table_spans_from_pdfium(
     crop_height: int,
     table_bbox_norm: Sequence[int] | None = None,
     padding_norm: int = 4,
+    atomic_words: bool = True,
 ) -> tuple[list[tuple[float, float, float, float]], list[str]]:
-    """逐字符从 ``pypdfium2`` 提取表格区域内的单元格级文本跨度（含 90°/270° 旋转文字）并映射至裁切像素坐标。
+    """逐字符从 ``pypdfium2`` 提取表格区域内的文本跨度（含 90°/270° 旋转文字）并映射至裁切像素坐标。
 
-    不调用跨列整行 ``get_rect()``，避免 booktabs 三线表与无线表的多列文字粘连。
+    不调用跨列整行 ``get_rect()``；默认 ``atomic_words=True`` 防止紧邻数字列粘连，同一单元格内词元由 ``LynxTSR.assign()`` 重聚。
     """
     if page_width <= 0 or page_height <= 0 or crop_width <= 0 or crop_height <= 0 or len(crop_bbox_norm) != 4:
         return [], []
@@ -625,7 +674,7 @@ def extract_native_table_spans_from_pdfium(
     )
     all_spans: list[_SpanItem] = []
     for line_items in _cluster_chars_into_lines(horiz_chars):
-        all_spans.extend(_split_line_chars_into_spans(line_items, atomic_words=False))
+        all_spans.extend(_split_line_chars_into_spans(line_items, atomic_words=atomic_words))
     all_spans.extend(_cluster_vertical_chars_into_spans(vert_ccw_chars, bottom_to_top=True))
     all_spans.extend(_cluster_vertical_chars_into_spans(vert_cw_chars, bottom_to_top=False))
     if not all_spans:
@@ -654,445 +703,107 @@ def extract_native_table_spans_from_pdfium(
     return dt_boxes, texts
 
 
-def _is_numeric_like(text: str) -> bool:
-    """判定词元是否为数值、百分比、分数、置信度或缺失占位符 ``-``。"""
-    cleaned = text.strip()
-    if not cleaned:
-        return False
-    return bool(_NUMERIC_TOKEN_RE.match(cleaned))
-
-
-def _is_metric_or_numeric_token(text: str) -> bool:
-    """判定词元是否为数值或短指标缩写（如 ``EM``、``F1``、``B-1``、``QB-1``、``R-L``）。"""
-    cleaned = text.strip()
-    if not cleaned:
-        return False
-    if _is_numeric_like(cleaned):
-        return True
-    return bool(_METRIC_CODE_RE.match(cleaned) and (any(ch.isdigit() for ch in cleaned) or "-" in cleaned or len(cleaned) <= 3))
-
-
-def _merge_intervals(intervals: Sequence[tuple[float, float]], *, min_overlap: float = 0.5) -> list[list[float]]:
-    """合并水平重叠超过 ``min_overlap`` 的区间（严格隔离紧邻数字列）。"""
-    ordered = sorted(intervals, key=lambda pair: (pair[0], pair[1]))
-    merged: list[list[float]] = []
-    for x0, x1 in ordered:
-        if not merged or x0 >= merged[-1][1] - min_overlap:
-            merged.append([x0, x1])
-        else:
-            merged[-1][1] = max(merged[-1][1], x1)
-    return merged
-
-
-def _merge_prose_column_tracks(
-    tracks: list[list[float]],
-    rows: list[dict[str, Any]],
-    median_char_h: float,
-) -> list[list[float]]:
-    """将仅被正常单空格隔开的相邻散文文本列（如 ``BART better``、``OpenAI GPT``）合并为单列。"""
-    if len(tracks) < 2:
-        return tracks
-
-    def _track_for_span(sp: _SpanItem, cur_tracks: list[list[float]]) -> int:
-        bx0, bx1 = sp.box[0], sp.box[2]
-        best_idx = 0
-        best_ov = -1.0
-        for ci, (tx0, tx1) in enumerate(cur_tracks):
-            ov = min(bx1, tx1) - max(bx0, tx0)
-            if ov > best_ov:
-                best_ov = ov
-                best_idx = ci
-        if best_ov > 0:
-            return best_idx
-        bc = (bx0 + bx1) / 2.0
-        return min(range(len(cur_tracks)), key=lambda i: abs(bc - (cur_tracks[i][0] + cur_tracks[i][1]) / 2.0))
-
-    changed = True
-    cur = [list(t) for t in tracks]
-    while changed and len(cur) >= 2:
-        changed = False
-        track_tokens: list[list[str]] = [[] for _ in cur]
-        pair_gaps: dict[int, list[tuple[float, float, int]]] = {}
-        for row in rows:
-            toks: list[_SpanItem] = row["tokens"]
-            assigned = [_track_for_span(sp, cur) for sp in toks]
-            for sp, ci in zip(toks, assigned, strict=True):
-                track_tokens[ci].append(sp.text)
-            for idx in range(len(toks) - 1):
-                ci = assigned[idx]
-                cj = assigned[idx + 1]
-                if cj == ci + 1:
-                    sp_a, sp_b = toks[idx], toks[idx + 1]
-                    gap = sp_b.box[0] - sp_a.box[2]
-                    eff_h = max(sp_a.char_h, sp_b.char_h, median_char_h)
-                    adj_spaces = sp_b.pending_spaces if sp_b.prev_included_idx == sp_a.last_idx else 0
-                    pair_gaps.setdefault(ci, []).append((gap, eff_h, adj_spaces))
-
-        for i in range(len(cur) - 1):
-            t_gap = cur[i + 1][0] - cur[i][1]
-            if t_gap > max(median_char_h * 0.72, 3.6):
-                continue
-            obs = pair_gaps.get(i, [])
-            if not obs:
-                continue
-            left_toks = track_tokens[i]
-            right_toks = track_tokens[i + 1]
-            left_metric_ratio = sum(1 for t in left_toks if _is_metric_or_numeric_token(t)) / max(1, len(left_toks))
-            right_metric_ratio = sum(1 for t in right_toks if _is_metric_or_numeric_token(t)) / max(1, len(right_toks))
-            if left_metric_ratio >= 0.55 and right_metric_ratio >= 0.55:
-                continue
-            # 保护纯指标右列不并入左侧模型名，同时允许 'OpenAI GPT' / 'RAG better' / 'Pre-OpenAI SOTA' 等短文本列合并
-            if right_metric_ratio >= 0.75:
-                continue
-            max_prose_gap = all(gap <= max(eff_h * 0.62, 3.2) and spaces <= 1 for gap, eff_h, spaces in obs)
-            if max_prose_gap:
-                cur[i] = [cur[i][0], cur[i + 1][1]]
-                del cur[i + 1]
-                changed = True
-                break
-    return cur
-
-
-def _group_row_tokens_for_spanning(
-    tokens: list[_SpanItem],
-    tracks: list[list[float]],
-    median_char_h: float,
-) -> list[_SpanItem]:
-    """在稀疏行（标题行/小节行）中将连续纯散文短语聚合成跨列短语，保留数字与指标分列。"""
-    if len(tokens) < 2 or len(tokens) >= len(tracks):
-        return tokens
-    grouped: list[_SpanItem] = []
-    buf: list[_SpanItem] = [tokens[0]]
-    for tok in tokens[1:]:
-        prev = buf[-1]
-        gap = tok.box[0] - prev.box[2]
-        eff_h = max(prev.char_h, tok.char_h, median_char_h)
-        adj_spaces = tok.pending_spaces if tok.prev_included_idx == prev.last_idx else 0
-        # 相邻词间距小且两侧均非纯数值/占位符时合并为一个连续短语（如 Top Leaderboard Systems (Dev) / Exact Match）
-        can_join = (
-            gap <= max(eff_h * 0.68, 3.6)
-            and adj_spaces <= 1
-            and not _is_numeric_like(prev.text)
-            and not _is_numeric_like(tok.text)
-            and not (_is_metric_or_numeric_token(prev.text) and _is_metric_or_numeric_token(tok.text))
-        )
-        if can_join:
-            buf.append(tok)
-        else:
-            grouped.append(_merge_span_group(buf))
-            buf = [tok]
-    grouped.append(_merge_span_group(buf))
-    return grouped
-
-
-def _merge_span_group(items: list[_SpanItem]) -> _SpanItem:
-    """将连续的 ``_SpanItem`` 合并为单个跨度。"""
-    if len(items) == 1:
-        return items[0]
-    return _SpanItem(
-        box=(
-            min(sp.box[0] for sp in items),
-            min(sp.box[1] for sp in items),
-            max(sp.box[2] for sp in items),
-            max(sp.box[3] for sp in items),
-        ),
-        text=" ".join(sp.text for sp in items),
-        char_h=max(sp.char_h for sp in items),
-        first_idx=items[0].first_idx,
-        last_idx=items[-1].last_idx,
-    )
-
-
-def _match_span_track_range(
-    span: _SpanItem,
-    tracks: list[list[float]],
+def _snap_col_edges_to_pdf_gutters(
+    col_edges: Sequence[float],
+    dt_boxes: Sequence[tuple[float, float, float, float]],
     *,
-    allow_span: bool,
-    min_col: int = 0,
-    max_col: int | None = None,
-) -> tuple[int, int]:
-    """将单个文本跨度映射至 ``[c_start, c_end]`` 列轨道闭区间。"""
-    limit_hi = (len(tracks) - 1) if max_col is None else max_col
-    bx0, bx1 = span.box[0], span.box[2]
-    bw = max(0.5, bx1 - bx0)
-    overlaps: list[tuple[int, float, float, float]] = []
-    for ci in range(min_col, limit_hi + 1):
-        tx0, tx1 = tracks[ci]
-        ov = min(bx1, tx1) - max(bx0, tx0)
-        if ov > 0:
-            tw = max(0.5, tx1 - tx0)
-            overlaps.append((ci, ov, ov / tw, ov / bw))
-    if not overlaps:
-        bc = (bx0 + bx1) / 2.0
-        if allow_span:
-            padded_hits = [ci for ci in range(min_col, limit_hi + 1) if min(bx1 + 3.5, tracks[ci][1]) - max(bx0 - 3.5, tracks[ci][0]) > 0]
-            if len(padded_hits) >= 2:
-                return min(padded_hits), max(padded_hits)
-        nearest = min(range(min_col, limit_hi + 1), key=lambda i: abs(bc - (tracks[i][0] + tracks[i][1]) / 2.0))
-        return nearest, nearest
-    if allow_span:
-        sig = [ci for ci, _ov, r_t, r_b in overlaps if r_t >= 0.15 or r_b >= 0.22]
-        if len(sig) == 1:
-            # 居中跨双列表头（如 Dev / Test / Jeopardy）可能仅略微碰到邻列或落在列间空白带，按中心距对称判定跨列
-            c = sig[0]
-            bc = (bx0 + bx1) / 2.0
-            own_c = (tracks[c][0] + tracks[c][1]) / 2.0
-            if c - 1 >= min_col and bx0 < tracks[c][0] - 4.0:
-                left_gap = tracks[c][0] - tracks[c - 1][1]
-                pair_mid = (tracks[c - 1][0] + tracks[c][1]) / 2.0
-                if abs(bc - pair_mid) + 1.0 < abs(bc - own_c) and bx0 <= tracks[c - 1][1] + left_gap * 0.65:
-                    return c - 1, c
-            if c + 1 <= limit_hi and bx1 > tracks[c][1] + 4.0:
-                right_gap = tracks[c + 1][0] - tracks[c][1]
-                pair_mid = (tracks[c][0] + tracks[c + 1][1]) / 2.0
-                if abs(bc - pair_mid) + 1.0 < abs(bc - own_c) and bx1 >= tracks[c][1] + right_gap * 0.35:
-                    return c, c + 1
-        if len(sig) >= 2:
-            return min(sig), max(sig)
-    best_ci = max(overlaps, key=lambda item: item[1])[0]
-    return best_ci, best_ci
+    max_shift_px: float = 8.0,
+) -> list[float]:
+    """仅当预测内列切线刺穿普通词框时，将其在 ``±max_shift_px`` 内微吸附到最近的零墨空白列缝。
 
+    外边界 ``col_edges[0]`` 与 ``col_edges[-1]`` 保持不变，绝不增删列数；宽跨列表头框不参与切线判定。
+    """
+    snapped = [float(edge) for edge in col_edges]
+    if len(snapped) < 3 or not dt_boxes:
+        return snapped
 
-def reconstruct_native_digital_table_grid(
-    textpage: Any,
-    *,
-    page_width: float,
-    page_height: float,
-    table_bbox_norm: Sequence[int],
-    page_no: int = 1,
-    padding_norm: int = 4,
-) -> TableGrid | None:
-    r"""基于原生 PDFium 字符坐标投影重建数字 PDF 无线/三线表 ``TableGrid``（含 ``col_span`` 与 ``\\multirow{2}``）。"""
-    if page_width <= 0 or page_height <= 0 or len(table_bbox_norm) != 4:
-        return None
-    horiz_chars, vert_ccw_chars, vert_cw_chars = _extract_pdf_char_items(
-        textpage,
-        page_width=page_width,
-        page_height=page_height,
-        filter_box=table_bbox_norm,
-        padding_norm=padding_norm,
-    )
-    if not horiz_chars:
-        return None
-    char_heights = sorted(c.height for c in horiz_chars if c.height >= 3.0)
-    median_char_h = char_heights[len(char_heights) // 2] if char_heights else 8.0
-
-    rows: list[dict[str, Any]] = []
-    for line_items in _cluster_chars_into_lines(horiz_chars):
-        toks = _split_line_chars_into_spans(line_items, atomic_words=True)
-        if not toks:
+    for idx in range(1, len(snapped) - 1):
+        cut_x = snapped[idx]
+        left_edge = snapped[idx - 1]
+        right_edge = snapped[idx + 1]
+        span_limit = 0.7 * max(0.0, right_edge - left_edge)
+        normal_boxes = [(float(bx0), float(bx1)) for bx0, _by0, bx1, _by1 in dt_boxes if (float(bx1) - float(bx0)) <= span_limit]
+        if not any(bx0 + 1.5 < cut_x < bx1 - 1.5 for bx0, bx1 in normal_boxes):
             continue
-        y0 = min(sp.box[1] for sp in toks)
-        y1 = max(sp.box[3] for sp in toks)
-        rows.append({"tokens": toks, "y0": y0, "y1": y1, "cy": (y0 + y1) / 2.0})
-    if len(rows) < 2:
-        return None
-    rows.sort(key=lambda r: -float(r["cy"]))
 
-    multi_counts = sorted(len(r["tokens"]) for r in rows if len(r["tokens"]) >= 2)
-    if not multi_counts:
-        return None
-    median_multi = multi_counts[len(multi_counts) // 2]
-    anchor_min = max(2, median_multi - 1)
-    body_candidates = [r for idx, r in enumerate(rows) if (idx >= 1 or len(rows) < 4) and len(r["tokens"]) >= anchor_min]
-    anchor_rows = body_candidates if len(body_candidates) >= 2 else [r for r in rows if len(r["tokens"]) >= anchor_min]
-    if not anchor_rows:
-        anchor_rows = [r for r in rows if len(r["tokens"]) >= 2]
-
-    anchor_intervals = [(sp.box[0], sp.box[2]) for r in anchor_rows for sp in r["tokens"]]
-    tracks = _merge_intervals(anchor_intervals, min_overlap=0.5)
-    # 仅补充严格落在左右外侧边界之外的稀疏正文列（如 RAG 表 1 最左 Closed/Book/Open 列），避免居中跨列表头造出空列
-    outer_lo, outer_hi = tracks[0][0], tracks[-1][1]
-    extra_intervals: list[tuple[float, float]] = [
-        (sp.box[0], sp.box[2])
-        for r_idx, r in enumerate(rows)
-        if (r_idx >= 1 or len(rows) < 4) and len(r["tokens"]) >= 2
-        for sp in r["tokens"]
-        if sp.box[2] < outer_lo - 0.5 or sp.box[0] > outer_hi + 0.5
-    ]
-    if extra_intervals:
-        tracks = _merge_intervals([(t[0], t[1]) for t in tracks] + extra_intervals, min_overlap=0.5)
-    tracks = _merge_prose_column_tracks(tracks, rows, median_char_h)
-    num_cols = len(tracks)
-    if num_cols < 2 or num_cols > 20:
-        return None
-
-    mapped_rows: list[dict[str, Any]] = []
-    for row in rows:
-        row_spans = _group_row_tokens_for_spanning(row["tokens"], tracks, median_char_h)
-        allow_span = len(row_spans) < num_cols
-        placed: dict[int, tuple[int, int, str]] = {}  # col -> (col_span, row_span, text)
-        raw_ranges = [_match_span_track_range(sp, tracks, allow_span=allow_span) for sp in row_spans]
-        # 仅在跨度彼此重叠时裁切右边界，避免多词标签（如 Pre-OpenAI SOTA / T5-11B [52] / BART better）被迫向右顺延
-        span_ranges: list[tuple[int, int, _SpanItem]] = []
-        for idx, (sp, (c0, c1)) in enumerate(zip(row_spans, raw_ranges, strict=True)):
-            if c1 > c0 and idx + 1 < len(raw_ranges):
-                next_c0 = raw_ranges[idx + 1][0]
-                if c1 >= next_c0:
-                    c1 = max(c0, next_c0 - 1)
-            span_ranges.append((c0, c1, sp))
-        for c0, c1, sp in span_ranges:
-            if c0 in placed:
-                old_cs, old_rs, old_txt = placed[c0]
-                placed[c0] = (max(old_cs, c1 - c0 + 1), old_rs, f"{old_txt} {sp.text}".strip())
+        ordered = sorted(normal_boxes, key=lambda pair: (pair[0], pair[1]))
+        merged: list[list[float]] = []
+        for bx0, bx1 in ordered:
+            if not merged or bx0 > merged[-1][1]:
+                merged.append([bx0, bx1])
             else:
-                placed[c0] = (c1 - c0 + 1, 1, sp.text)
-        mapped_rows.append({"y0": float(row["y0"]), "y1": float(row["y1"]), "cy": float(row["cy"]), "cells": placed})
+                merged[-1][1] = max(merged[-1][1], bx1)
 
-    # 检测 LaTeX \multirow{2} 骑缝中间行（如 RAG T2 的 72.5/89.5、T6 的 75.1/91.6）
-    compact_rows: list[dict[str, Any]] = []
-    idx = 0
-    while idx < len(mapped_rows):
-        if 0 < idx < len(mapped_rows) - 1 and compact_rows:
-            prev_r = compact_rows[-1]
-            cur_r = mapped_rows[idx]
-            nxt_r = mapped_rows[idx + 1]
-            cur_cols = {c for c, (_cs, _rs, txt) in cur_r["cells"].items() if txt.strip()}
-            prev_cols = set(prev_r["cells"].keys())
-            nxt_cols = set(nxt_r["cells"].keys())
-            prev_covered = {cc for c, (cs, _rs, _t) in prev_r["cells"].items() for cc in range(c, c + cs)}
-            nxt_covered = {cc for c, (cs, _rs, _t) in nxt_r["cells"].items() for cc in range(c, c + cs)}
-            d_up = prev_r["cy"] - cur_r["cy"]
-            d_dn = cur_r["cy"] - nxt_r["cy"]
-            prev_h = max(1.0, prev_r["y1"] - prev_r["y0"])
-            if (
-                cur_cols
-                and cur_cols.isdisjoint(prev_covered)
-                and cur_cols.isdisjoint(nxt_covered)
-                and len(prev_cols & nxt_cols) >= 2
-                and d_up > 0
-                and d_dn > 0
-                and min(d_up, d_dn) / max(d_up, d_dn) >= 0.45
-                and (d_up + d_dn) <= max(18.0, prev_h * 3.2)
-            ):
-                for c, (cs, _rs, txt) in cur_r["cells"].items():
-                    if not txt.strip():
-                        continue
-                    safe_cs = 1
-                    for dc in range(1, cs):
-                        if (c + dc) not in prev_covered and (c + dc) not in nxt_covered:
-                            safe_cs += 1
-                        else:
-                            break
-                    prev_r["cells"][c] = (safe_cs, 2, txt)
-                    for dc in range(safe_cs):
-                        prev_covered.add(c + dc)
-                        nxt_covered.add(c + dc)
-                idx += 1
-                continue
-        compact_rows.append(mapped_rows[idx])
-        idx += 1
+        lo = max(left_edge + 2.0, cut_x - max_shift_px)
+        hi = min(right_edge - 2.0, cut_x + max_shift_px)
+        if lo > hi:
+            continue
 
-    num_rows = len(compact_rows)
-    if num_rows < 2:
-        return None
+        candidates = [
+            (merged[gap_idx][1] + merged[gap_idx + 1][0]) / 2.0
+            for gap_idx in range(len(merged) - 1)
+            if lo <= (merged[gap_idx][1] + merged[gap_idx + 1][0]) / 2.0 <= hi
+        ]
+        if candidates:
+            snapped[idx] = min(candidates, key=lambda mid: abs(mid - cut_x))
 
-    # 将 90°/270° 旋转竖排标签挂接至对应列轨道及跨行区间
-    vertical_spans = _cluster_vertical_chars_into_spans(vert_ccw_chars, bottom_to_top=True) + _cluster_vertical_chars_into_spans(
-        vert_cw_chars,
-        bottom_to_top=False,
-    )
-    for vsp in vertical_spans:
-        vc, _ = _match_span_track_range(vsp, tracks, allow_span=False)
-        vb, vt = vsp.box[1], vsp.box[3]
-        hit_rows = [ri for ri, rr in enumerate(compact_rows) if min(vt, rr["y1"]) - max(vb, rr["y0"]) > 0]
-        if not hit_rows:
-            vcy = (vb + vt) / 2.0
-            hit_rows = [min(range(num_rows), key=lambda ri: abs(vcy - compact_rows[ri]["cy"]))]
-        r_start, r_end = min(hit_rows), max(hit_rows)
-        rs = r_end - r_start + 1
-        target_row = compact_rows[r_start]
-        if vc in target_row["cells"]:
-            old_cs, old_rs, old_txt = target_row["cells"][vc]
-            target_row["cells"][vc] = (old_cs, max(old_rs, rs), f"{old_txt} {vsp.text}".strip())
-        else:
-            target_row["cells"][vc] = (1, rs, vsp.text)
-
-    # 输出无碰撞覆盖完整 num_rows × num_cols 的 TableGrid
-    covered: set[tuple[int, int]] = set()
-    final_cells: list[TableCellSpec] = []
-    for ri, rr in enumerate(compact_rows):
-        for ci in sorted(rr["cells"].keys()):
-            if ci < 0 or ci >= num_cols or (ri, ci) in covered:
-                continue
-            cs, rs, txt = rr["cells"][ci]
-            safe_cs = 1
-            for dc in range(1, min(cs, num_cols - ci)):
-                if (ri, ci + dc) in covered:
-                    break
-                safe_cs += 1
-            safe_rs = 1
-            for dr in range(1, min(rs, num_rows - ri)):
-                if any((ri + dr, ci + dc) in covered for dc in range(safe_cs)):
-                    break
-                safe_rs += 1
-            for dr in range(safe_rs):
-                for dc in range(safe_cs):
-                    covered.add((ri + dr, ci + dc))
-            final_cells.append(TableCellSpec(row=ri, col=ci, row_span=safe_rs, col_span=safe_cs, text=txt, is_header=(ri == 0)))
-    final_cells.extend(
-        TableCellSpec(row=ri, col=ci, text="", is_header=(ri == 0)) for ri in range(num_rows) for ci in range(num_cols) if (ri, ci) not in covered
-    )
-    if not any(cell.text.strip() for cell in final_cells):
-        return None
-    final_cells.sort(key=lambda cell: (cell.row, cell.col))
-    return TableGrid(
-        num_rows=num_rows,
-        num_cols=num_cols,
-        cells=tuple(final_cells),
-        row_pages=(page_no,) * num_rows,
-    )
+    return snapped
 
 
-def extract_table_grid_with_slanet(
+def extract_table_grid_with_lynxtsr(
     crop_image: Image.Image,
     *,
     dt_boxes: Sequence[tuple[float, float, float, float]],
     texts: Sequence[str],
     page_no: int = 1,
-    model_path: str = "",
+    model_dir: str = "",
     intra_threads: int = 2,
-    inter_threads: int = 1,
     offline_strict: bool = True,
 ) -> TableGrid | None:
-    """使用 ``SLANet_plus``（``use_ocr=False``）识别表结构并回填原生 PDF 跨度为 ``TableGrid``。
-
-    直接调用 ``table_structure`` 与 ``table_matcher``，规避 ``RapidTable.__call__()`` 在
-    ``use_ocr=False`` 时跳过匹配并返回空 ``pred_htmls`` 的行为。
-    """
-    if crop_image.width <= 0 or crop_image.height <= 0 or not dt_boxes or len(dt_boxes) != len(texts):
+    """使用 ``LynxTSR``（纯 ONNX Runtime CPU，零 OCR）切分行列与合并格，并回填原生 PDF 词元为 ``TableGrid``。"""
+    if crop_image.width <= 0 or crop_image.height <= 0 or not dt_boxes or not texts or len(dt_boxes) != len(texts):
         return None
-    engine = get_table_engine(
-        model_path=model_path,
+    reader, lock = get_table_engine(
+        model_dir=model_dir,
         intra_threads=intra_threads,
-        inter_threads=inter_threads,
         offline_strict=offline_strict,
     )
-    img_bgr = np.asarray(crop_image.convert("RGB"))[:, :, ::-1].copy()
     try:
-        pred_structures, cell_bboxes = engine.table_structure([img_bgr])
-        if not pred_structures or not cell_bboxes or len(cell_bboxes[0]) == 0:
-            return None
-        box_arr = np.asarray(dt_boxes, dtype=np.float32).reshape(-1, 4)
-        rec_res = [(html.escape(text, quote=False), 1.0) for text in texts]
-        pred_htmls = engine.table_matcher(pred_structures, cell_bboxes, [box_arr], [rec_res])
+        with lock:
+            raw_table = reader.read(crop_image)
     except Exception as exc:  # noqa: BLE001
-        logger.debug("SLANet_plus 表格结构匹配第 {} 页失败: {}", page_no, exc)
+        logger.debug("LynxTSR 表格结构识别第 {} 页失败: {}", page_no, exc)
         return None
-    if not pred_htmls or not pred_htmls[0]:
+    if raw_table is None or raw_table.n_rows < 2 or raw_table.n_cols < 2:
         return None
-    grid = parse_html_table_to_grid(str(pred_htmls[0]))
-    if grid is None or grid.num_rows < 2 or grid.num_cols < 2:
-        return None
-    if not any(cell.text.strip() for cell in grid.cells):
+
+    snapped_cols = _snap_col_edges_to_pdf_gutters(raw_table.col_edges, dt_boxes)
+    snapped_table = LynxTable(
+        grid=raw_table.grid,
+        row_edges=list(raw_table.row_edges),
+        col_edges=snapped_cols,
+        merged=raw_table.merged,
+    )
+    words = list(zip(texts, dt_boxes, strict=True))
+    text_map = snapped_table.assign(words)
+    cells = tuple(
+        TableCellSpec(
+            row=cell.row,
+            col=cell.col,
+            row_span=cell.row_span,
+            col_span=cell.col_span,
+            text=text_map.get((cell.row, cell.col), ""),
+            is_header=(cell.row == 0),
+        )
+        for cell in snapped_table.cells
+    )
+    if not any(cell.text.strip() for cell in cells):
         return None
     return TableGrid(
-        num_rows=grid.num_rows,
-        num_cols=grid.num_cols,
-        cells=grid.cells,
-        title=grid.title,
-        row_pages=(page_no,) * grid.num_rows,
-        explicit_vmerge_only=grid.explicit_vmerge_only,
+        num_rows=snapped_table.n_rows,
+        num_cols=snapped_table.n_cols,
+        cells=cells,
+        row_pages=(page_no,) * snapped_table.n_rows,
     )
 
 
@@ -1100,10 +811,9 @@ __all__ = [
     "LayoutRegion",
     "detect_pdf_page_layout",
     "extract_native_table_spans_from_pdfium",
-    "extract_table_grid_with_slanet",
+    "extract_table_grid_with_lynxtsr",
     "get_layout_engine",
     "get_table_engine",
-    "reconstruct_native_digital_table_grid",
     "resolve_layout_model_path",
-    "resolve_table_model_path",
+    "resolve_table_model_dir",
 ]
