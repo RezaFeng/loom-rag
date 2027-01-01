@@ -7,19 +7,18 @@
 from __future__ import annotations
 
 import io
-import os
 import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-import numpy as np
 import rapidocr
-from PIL import Image
+from PIL import Image, ImageOps
 from rapidocr import RapidOCR
 from rapidocr.utils.typings import EngineType, ModelType, OCRVersion
 
 from app.utils.html_table import fade_red_seal_for_ocr
+from app.utils.image_ops import clamp_thread_count, estimate_pil_skew_angle
 
 DEFAULT_LOCAL_OCR_MODEL_VER = "rapidocr-ppocrv6-onnx"
 _DET_MODEL_FILE = "PP-OCRv6_det_small.onnx"
@@ -33,17 +32,9 @@ REQUIRED_LOCAL_OCR_MODELS: tuple[str, str, str] = (
 
 _DESKEW_MIN_ANGLE_DEG = 0.8
 _DESKEW_MAX_ANGLE_DEG = 10.0
-_DESKEW_PROBE_MAX_SIDE = 640
-_DESKEW_MIN_GAIN_RATIO = 1.02
 
 _ENGINE_CACHE_LOCK = threading.Lock()
 _ENGINE_CACHE: dict[tuple[str, int, int], Any] = {}
-
-
-def _clamp_threads(value: int) -> int:
-    """将 ONNX Runtime 线程数限制在 ``[1, cpu_count]`` 安全区间。"""
-    cpu_cap = max(1, os.cpu_count() or 1)
-    return max(1, min(int(value), cpu_cap))
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,8 +89,8 @@ def build_rapidocr_params(
     inter_threads: int = 1,
 ) -> dict[str, Any]:
     """构造强制走 ONNX Runtime CPU 的 RapidOCR 参数（禁用内存 arena、限制线程数、禁止 OpenVINO）。"""
-    safe_intra = _clamp_threads(intra_threads)
-    safe_inter = _clamp_threads(inter_threads)
+    safe_intra = clamp_thread_count(intra_threads)
+    safe_inter = clamp_thread_count(inter_threads)
     params: dict[str, Any] = {
         "Global.log_level": "warning",
         "Global.model_root_dir": str(model_dir),
@@ -117,7 +108,7 @@ def build_rapidocr_params(
     det_path = model_dir / _DET_MODEL_FILE
     cls_path = model_dir / _CLS_MODEL_FILE
     rec_path = model_dir / _REC_MODEL_FILE
-    if det_path.is_file() and cls_path.is_file() and rec_path.is_file():
+    if all(p.is_file() and p.stat().st_size > 0 for p in (det_path, cls_path, rec_path)):
         params["Det.model_path"] = str(det_path)
         params["Cls.model_path"] = str(cls_path)
         params["Rec.model_path"] = str(rec_path)
@@ -133,8 +124,8 @@ def get_local_ocr_engine(
 ) -> Any:
     """按 ``(resolved_model_dir, intra_threads, inter_threads)`` 懒加载并缓存进程内 RapidOCR 单例。"""
     resolved_dir = resolve_local_ocr_model_dir(model_dir, offline_strict=offline_strict)
-    safe_intra = _clamp_threads(intra_threads)
-    safe_inter = _clamp_threads(inter_threads)
+    safe_intra = clamp_thread_count(intra_threads)
+    safe_inter = clamp_thread_count(inter_threads)
     cache_key = (str(resolved_dir), safe_intra, safe_inter)
 
     with _ENGINE_CACHE_LOCK:
@@ -157,78 +148,27 @@ def clear_local_ocr_engine_cache() -> None:
         _ENGINE_CACHE.clear()
 
 
-def _projection_variance(mask_img: Image.Image, angle_deg: float) -> float:
-    """计算图像按 ``-angle_deg`` 旋正后的水平投影方差，方差越大说明文本行越水平。"""
-    rotated = mask_img if angle_deg == 0.0 else mask_img.rotate(-angle_deg, resample=Image.Resampling.NEAREST, expand=False, fillcolor=0)
-    arr = np.asarray(rotated, dtype=np.uint8)
-    row_sums = arr.sum(axis=1, dtype=np.float64)
-    return float(np.var(row_sums))
-
-
 def estimate_skew_angle(image: Image.Image, *, max_angle: float = _DESKEW_MAX_ANGLE_DEG) -> float:
-    """基于轻量 Pillow 水平投影方差估计文本页歪斜角度（单位：度，供 ``rotate(-angle)`` 旋正）。"""
-    gray = image.convert("L")
-    width, height = gray.size
-    if width < 16 or height < 16:
-        return 0.0
-
-    longest = max(width, height)
-    if longest > _DESKEW_PROBE_MAX_SIDE:
-        scale = _DESKEW_PROBE_MAX_SIDE / float(longest)
-        gray = gray.resize(
-            (max(1, round(width * scale)), max(1, round(height * scale))),
-            resample=Image.Resampling.BILINEAR,
-        )
-
-    gray_arr = np.asarray(gray, dtype=np.uint8)
-    ink_mask = (gray_arr < 200).astype(np.uint8)
-    ink_ratio = float(ink_mask.mean())
-    if ink_ratio < 0.003 or ink_ratio > 0.95:
-        return 0.0
-
-    mask_img = Image.fromarray(ink_mask * 255, mode="L")
-    bound = max(1.0, float(max_angle))
-    zero_var = _projection_variance(mask_img, 0.0)
-    best_angle = 0.0
-    best_var = zero_var
-
-    # 粗搜：1.0 度步长
-    step = 1.0
-    angle = -bound
-    while angle <= bound + 1e-9:
-        if abs(angle) > 1e-6:
-            var = _projection_variance(mask_img, angle)
-            if var > best_var:
-                best_var = var
-                best_angle = angle
-        angle += step
-
-    # 细搜：围绕最优角 ±1.0 度按 0.25 度步长收敛
-    fine_start = max(-bound, best_angle - 1.0)
-    fine_end = min(bound, best_angle + 1.0)
-    angle = fine_start
-    while angle <= fine_end + 1e-9:
-        var = _projection_variance(mask_img, angle)
-        if var > best_var:
-            best_var = var
-            best_angle = angle
-        angle += 0.25
-
-    if best_var <= zero_var * _DESKEW_MIN_GAIN_RATIO:
-        return 0.0
-    return round(best_angle, 2)
+    """基于统一 Otsu + 展开画布 L2 投影能量估计文本页歪斜角度（单位：度，供 ``rotate(-angle)`` 旋正）。"""
+    estimated, needs_deskew = estimate_pil_skew_angle(
+        image,
+        max_angle=max_angle,
+        angle_threshold=_DESKEW_MIN_ANGLE_DEG,
+    )
+    return estimated if needs_deskew else 0.0
 
 
 def deskew_image_bytes(image_bytes: bytes) -> tuple[bytes, float]:
-    """对存在明显倾斜（``|angle| >= 0.8°``）的图像执行白底旋正，并返回 ``(字节流, 估计角度)``。"""
+    """对存在明显倾斜（``|angle| >= 0.8°``）的图像先做 EXIF 纠偏再白底旋正，并返回 ``(字节流, 估计角度)``。"""
     if not image_bytes:
         return image_bytes, 0.0
     try:
         with Image.open(io.BytesIO(image_bytes)) as img:
-            angle = estimate_skew_angle(img)
+            transposed = ImageOps.exif_transpose(img)
+            angle = estimate_skew_angle(transposed)
             if abs(angle) < _DESKEW_MIN_ANGLE_DEG:
                 return image_bytes, angle
-            rotated = img.convert("RGB").rotate(
+            rotated = transposed.convert("RGB").rotate(
                 -angle,
                 resample=Image.Resampling.BICUBIC,
                 expand=True,
@@ -279,76 +219,121 @@ def _normalize_box_to_1000(
     return bbox, polygon
 
 
+def _group_visual_bands(lines: list[LocalOcrLine]) -> list[list[LocalOcrLine]]:
+    """按垂直中心距（容忍 ``<= 0.5 * min(h_a, h_b)`` 像素抖动）将 OCR 行聚为水平视觉行带。"""
+    if not lines:
+        return []
+    ordered = sorted(lines, key=lambda ln: ((ln.bbox[1] + ln.bbox[3]) / 2.0, ln.bbox[0]))
+    bands: list[dict[str, Any]] = []
+    for ln in ordered:
+        h = max(1.0, float(ln.bbox[3] - ln.bbox[1]))
+        cy = (ln.bbox[1] + ln.bbox[3]) / 2.0
+        if bands:
+            cur = bands[-1]
+            min_h = min(float(cur["ref_h"]), h)
+            if abs(cy - float(cur["ref_cy"])) <= min_h * 0.5:
+                cur_lines: list[LocalOcrLine] = cur["lines"]
+                cur_lines.append(ln)
+                cnt = len(cur_lines)
+                cur["sum_cy"] = float(cur["sum_cy"]) + cy
+                cur["sum_h"] = float(cur["sum_h"]) + h
+                cur["ref_cy"] = float(cur["sum_cy"]) / cnt
+                cur["ref_h"] = float(cur["sum_h"]) / cnt
+                continue
+        bands.append({"lines": [ln], "sum_cy": cy, "sum_h": h, "ref_cy": cy, "ref_h": h})
+    bands.sort(key=lambda b: float(b["ref_cy"]))
+    result: list[list[LocalOcrLine]] = []
+    for band in bands:
+        b_lines: list[LocalOcrLine] = band["lines"]
+        b_lines.sort(key=lambda ln: (ln.bbox[0], ln.bbox[1]))
+        result.append(b_lines)
+    return result
+
+
+def _sort_visual_lines(lines: list[LocalOcrLine]) -> list[LocalOcrLine]:
+    """按容忍轻微 Y 抖动的视觉行顺序展平（行内从左到右）。"""
+    ordered: list[LocalOcrLine] = []
+    for band in _group_visual_bands(lines):
+        ordered.extend(band)
+    return ordered
+
+
 def _find_vertical_gutter(lines: list[LocalOcrLine]) -> int | None:
-    """检测双栏扫描页中部 ``[400, 600]`` 区间内是否存在无窄行跨越的垂直空白分栏线。"""
+    """检测双栏正文区块内真实垂直空白分栏线（排除键值表单与过窄左标签列）。"""
     narrow_lines = [ln for ln in lines if (ln.bbox[2] - ln.bbox[0]) <= 550]
-    if len(narrow_lines) < 4:
+    if len(narrow_lines) < 4 or len(narrow_lines) < len(lines) * 0.7:
         return None
 
     best_split: int | None = None
-    best_balance = -1
-    for split_x in range(400, 601, 20):
-        left_count = 0
-        right_count = 0
+    best_rank: tuple[int, int] = (-1, -1)
+    for split_x in range(380, 621, 10):
+        left: list[LocalOcrLine] = []
+        right: list[LocalOcrLine] = []
         crossed = False
         for ln in narrow_lines:
             x0, _, x1, _ = ln.bbox
             if x1 <= split_x:
-                left_count += 1
+                left.append(ln)
             elif x0 >= split_x:
-                right_count += 1
+                right.append(ln)
             else:
                 crossed = True
                 break
-        if crossed or left_count < 2 or right_count < 2:
+        if crossed or len(left) < 2 or len(right) < 2:
             continue
-        balance = min(left_count, right_count)
-        if balance > best_balance:
-            best_balance = balance
+        gutter_width = min(ln.bbox[0] for ln in right) - max(ln.bbox[2] for ln in left)
+        if gutter_width < 25:
+            continue
+        left_w = max(ln.bbox[2] for ln in left) - min(ln.bbox[0] for ln in left)
+        right_w = max(ln.bbox[2] for ln in right) - min(ln.bbox[0] for ln in right)
+        if left_w < 220 or right_w < 220:
+            continue
+        kv_label_count = sum(1 for ln in left if ln.text.strip().endswith((":", "：")))
+        if kv_label_count / len(left) >= 0.6:
+            continue
+        rank = (min(len(left), len(right)), gutter_width)
+        if rank > best_rank:
+            best_rank = rank
             best_split = split_x
     return best_split
 
 
 def _sort_lines_reading_order(lines: list[LocalOcrLine]) -> list[LocalOcrLine]:
-    """按双栏垂直分栏检测 + 从上到下 ``(y0, x0)`` 排序本地 OCR 文本行。"""
+    """按全宽通栏水平带分段 + 段内双栏检测 + 行带 Y 容差排序本地 OCR 文本行。"""
     if len(lines) <= 1:
         return list(lines)
 
-    split_x = _find_vertical_gutter(lines)
-    if split_x is None:
-        return sorted(lines, key=lambda ln: (ln.bbox[1], ln.bbox[0]))
+    bands = _group_visual_bands(lines)
+    ordered: list[LocalOcrLine] = []
+    block_buffer: list[LocalOcrLine] = []
 
-    left_col: list[LocalOcrLine] = []
-    right_col: list[LocalOcrLine] = []
-    spanning: list[LocalOcrLine] = []
-    for ln in lines:
-        x0, _, x1, _ = ln.bbox
-        if x1 <= split_x:
-            left_col.append(ln)
-        elif x0 >= split_x:
-            right_col.append(ln)
+    def _flush_block() -> None:
+        if not block_buffer:
+            return
+        split_x = _find_vertical_gutter(block_buffer)
+        if split_x is None:
+            ordered.extend(_sort_visual_lines(block_buffer))
         else:
-            spanning.append(ln)
+            left_col = [ln for ln in block_buffer if ln.bbox[2] <= split_x]
+            right_col = [ln for ln in block_buffer if ln.bbox[0] >= split_x]
+            straddlers = [ln for ln in block_buffer if ln.bbox[0] < split_x < ln.bbox[2]]
+            if straddlers:
+                # 兜底：若块内仍混有跨中缝窄行，则保留逐行顺序，避免错位到页尾
+                ordered.extend(_sort_visual_lines(block_buffer))
+            else:
+                ordered.extend(_sort_visual_lines(left_col))
+                ordered.extend(_sort_visual_lines(right_col))
+        block_buffer.clear()
 
-    left_col.sort(key=lambda ln: (ln.bbox[1], ln.bbox[0]))
-    right_col.sort(key=lambda ln: (ln.bbox[1], ln.bbox[0]))
-    col_min_y = min(left_col[0].bbox[1], right_col[0].bbox[1])
-    col_max_y = max(left_col[-1].bbox[3], right_col[-1].bbox[3])
-
-    top_spanning: list[LocalOcrLine] = []
-    mid_spanning: list[LocalOcrLine] = []
-    bottom_spanning: list[LocalOcrLine] = []
-    for ln in spanning:
-        if ln.bbox[3] <= col_min_y + 10:
-            top_spanning.append(ln)
-        elif ln.bbox[1] >= col_max_y - 10:
-            bottom_spanning.append(ln)
+    for band in bands:
+        is_spanning_band = any((ln.bbox[2] - ln.bbox[0]) > 550 for ln in band)
+        if is_spanning_band:
+            _flush_block()
+            ordered.extend(band)
         else:
-            mid_spanning.append(ln)
-    top_spanning.sort(key=lambda ln: (ln.bbox[1], ln.bbox[0]))
-    mid_spanning.sort(key=lambda ln: (ln.bbox[1], ln.bbox[0]))
-    bottom_spanning.sort(key=lambda ln: (ln.bbox[1], ln.bbox[0]))
-    return [*top_spanning, *left_col, *right_col, *mid_spanning, *bottom_spanning]
+            block_buffer.extend(band)
+    _flush_block()
+    return ordered
 
 
 def run_local_ocr(
@@ -362,7 +347,7 @@ def run_local_ocr(
     has_red_seal: bool = False,
     needs_deskew: bool = False,
 ) -> LocalOcrResult:
-    """使用纯 ONNX Runtime CPU RapidOCR 执行单页识别，支持去红章与轻量歪斜纠偏预处理。"""
+    """使用纯 ONNX Runtime CPU RapidOCR 执行单页识别，支持 EXIF 纠偏、去红章与轻量歪斜纠偏预处理。"""
     if not image_bytes:
         raise ValueError("image_bytes 不能为空")
 
@@ -385,7 +370,8 @@ def run_local_ocr(
         effective_bytes, skew_angle = deskew_image_bytes(effective_bytes)
 
     with Image.open(io.BytesIO(effective_bytes)) as img:
-        page_w, page_h = int(img.width), int(img.height)
+        transposed = ImageOps.exif_transpose(img)
+        page_w, page_h = int(transposed.width), int(transposed.height)
 
     raw_output = engine(effective_bytes)
 

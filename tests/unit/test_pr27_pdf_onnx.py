@@ -22,6 +22,7 @@ from app.documents.decoders import decode_pdf
 from app.documents.pdf_onnx import (
     LayoutRegion,
     _snap_col_edges_to_pdf_gutters,
+    clear_pdf_onnx_engine_cache,
     extract_native_table_spans_from_pdfium,
     extract_table_grid_with_lynxtsr,
     get_layout_engine,
@@ -197,11 +198,11 @@ def test_pr27_ac01_figure_suppression_giant_guard_furniture_and_table_fallback()
         ],
     )
     fake_regions = [
-        LayoutRegion(label="header", bbox_norm=[50, 20, 950, 90], bbox_px=(0, 0, 100, 100), score=0.92),
-        LayoutRegion(label="image", bbox_norm=[120, 280, 620, 560], bbox_px=(0, 0, 100, 100), score=0.90),
-        LayoutRegion(label="figure_title", bbox_norm=[120, 495, 760, 540], bbox_px=(0, 0, 100, 100), score=0.88),
-        LayoutRegion(label="table", bbox_norm=[80, 630, 800, 720], bbox_px=(0, 0, 100, 100), score=0.85),
-        LayoutRegion(label="number", bbox_norm=[350, 920, 650, 980], bbox_px=(0, 0, 100, 100), score=0.91),
+        LayoutRegion(label="header", bbox_norm=[50, 20, 950, 90], score=0.92),
+        LayoutRegion(label="image", bbox_norm=[120, 280, 620, 560], score=0.90),
+        LayoutRegion(label="figure_title", bbox_norm=[120, 495, 760, 540], score=0.88),
+        LayoutRegion(label="table", bbox_norm=[80, 630, 800, 720], score=0.85),
+        LayoutRegion(label="number", bbox_norm=[350, 920, 650, 980], score=0.91),
     ]
     with (
         patch.object(decoders, "detect_pdf_page_layout", return_value=fake_regions),
@@ -227,7 +228,7 @@ def test_pr27_ac01_figure_suppression_giant_guard_furniture_and_table_fallback()
 
     # >85% 页面面积的超大误检 image 框不得误删整页正文
     giant_regions = [
-        LayoutRegion(label="image", bbox_norm=[20, 20, 980, 980], bbox_px=(0, 0, 100, 100), score=0.99),
+        LayoutRegion(label="image", bbox_norm=[20, 20, 980, 980], score=0.99),
     ]
     with patch.object(decoders, "detect_pdf_page_layout", return_value=giant_regions):
         giant_dom = decode_pdf(pdf_bytes)
@@ -238,7 +239,7 @@ def test_pr27_ac01_figure_suppression_giant_guard_furniture_and_table_fallback()
 
     # 位于页面中部的 header/footer 标签不满足 y1<=150 或 y0>=850 约束，留在 BODY
     mid_header_regions = [
-        LayoutRegion(label="header", bbox_norm=[50, 160, 950, 210], bbox_px=(0, 0, 100, 100), score=0.95),
+        LayoutRegion(label="header", bbox_norm=[50, 160, 950, 210], score=0.95),
     ]
     with patch.object(decoders, "detect_pdf_page_layout", return_value=mid_header_regions):
         mid_dom = decode_pdf(pdf_bytes)
@@ -246,7 +247,7 @@ def test_pr27_ac01_figure_suppression_giant_guard_furniture_and_table_fallback()
 
     # 高置信 text 区域内的 pdfplumber 闭合框（如着色高亮文本块）不得误判为表格，且正文必须保留
     text_highlight_regions = [
-        LayoutRegion(label="text", bbox_norm=[120, 280, 620, 560], bbox_px=(0, 0, 100, 100), score=0.95),
+        LayoutRegion(label="text", bbox_norm=[120, 280, 620, 560], score=0.95),
     ]
     with patch.object(decoders, "detect_pdf_page_layout", return_value=text_highlight_regions):
         text_dom = decode_pdf(pdf_bytes)
@@ -358,10 +359,7 @@ def test_pr27_ac04_thread_caps_singleton_cache_and_offline_strict_fail_fast(tmp_
         def __init__(self, **kwargs: Any) -> None:
             created_table_kwargs.append(kwargs)
 
-    saved_layouts = dict(pdf_onnx._LAYOUT_ENGINES)
-    saved_tables = dict(pdf_onnx._TABLE_ENGINES)
-    pdf_onnx._LAYOUT_ENGINES.clear()
-    pdf_onnx._TABLE_ENGINES.clear()
+    clear_pdf_onnx_engine_cache()
     try:
         monkeypatch.setattr(pdf_onnx, "RapidLayout", _FakeLayout)
         monkeypatch.setattr(pdf_onnx, "TableReader", _FakeTableReader)
@@ -389,10 +387,7 @@ def test_pr27_ac04_thread_caps_singleton_cache_and_offline_strict_fail_fast(tmp_
             "threads": cpu_cap,
         }
     finally:
-        pdf_onnx._LAYOUT_ENGINES.clear()
-        pdf_onnx._LAYOUT_ENGINES.update(saved_layouts)
-        pdf_onnx._TABLE_ENGINES.clear()
-        pdf_onnx._TABLE_ENGINES.update(saved_tables)
+        clear_pdf_onnx_engine_cache()
 
 
 def test_pr27_ac01_native_span_extraction_splits_columns_and_keeps_decimals() -> None:
@@ -516,8 +511,8 @@ def test_pr27_p2_decode_pdf_closes_handles_on_render_exception(monkeypatch: pyte
         decode_pdf(pdf_bytes)
 
     assert events.count("bitmap.close") == 1
-    assert events.count("textpage.close") == 2
-    assert events.count("page.close") == 2
+    assert events.count("textpage.close") == 1
+    assert events.count("page.close") == 1
     assert events.count("doc.close") == 1
 
 
@@ -528,7 +523,7 @@ def test_pr27_default_pdf_onnx_enabled_when_env_unset(monkeypatch: pytest.Monkey
 
 
 def test_pr27_aside_text_margin_demotion_and_mid_page_protection() -> None:
-    """页边 aside_text（x1<=150 或 x0>=850）归入 FURNITURE，页面中部 aside_text 保留在 BODY。"""
+    """页边 aside_text（x1<=120 或 x0>=880）归入 FURNITURE，页面中部 aside_text 保留在 BODY。"""
     pdf_bytes = _make_pdf_bytes(
         [
             "\n".join(
@@ -542,9 +537,9 @@ def test_pr27_aside_text_margin_demotion_and_mid_page_protection() -> None:
         ],
     )
     regions = [
-        LayoutRegion(label="aside_text", bbox_norm=[20, 400, 90, 680], bbox_px=(0, 0, 100, 100), score=0.94),
-        LayoutRegion(label="aside_text", bbox_norm=[300, 400, 700, 470], bbox_px=(0, 0, 100, 100), score=0.92),
-        LayoutRegion(label="aside_text", bbox_norm=[900, 400, 960, 660], bbox_px=(0, 0, 100, 100), score=0.91),
+        LayoutRegion(label="aside_text", bbox_norm=[20, 400, 90, 680], score=0.94),
+        LayoutRegion(label="aside_text", bbox_norm=[300, 400, 700, 470], score=0.92),
+        LayoutRegion(label="aside_text", bbox_norm=[900, 400, 960, 660], score=0.91),
     ]
     with patch.object(decoders, "detect_pdf_page_layout", return_value=regions):
         dom = decode_pdf(pdf_bytes)
@@ -689,3 +684,263 @@ def test_pr27_lynxtsr_single_col_gate_and_gutter_snap() -> None:
     assert (grid.num_rows, grid.num_cols) == (2, 3)
     assert grid.row_pages == (3, 3)
     assert grid.to_expanded_rows() == [["H0", "H1", "H2"], ["Val0", "Val1", "Val2"]]
+
+
+def test_pr27_audit_regressions_pdf_onnx_and_decoders() -> None:
+    """独立审计回归：P1-1 中文 CID/全角标点、P1-6 合并感知吸附、P1-7 图表/has_box/扫描保护、P1-8 聚类与旋转页、P1-9 50310、P1-11 多级表头。"""
+    import pypdfium2
+    from lynxtsr import Table as LynxTable
+    from PIL import Image
+
+    from app.components.parsing import _decode_pdf_ofd_to_dom
+    from app.core.custom_exception import CustomException
+    from app.documents.table_span import compile_logical_table
+    from app.pipelines.contracts import SourceRef
+
+    # P1-1: 真实中文 CID PDF 不得把 GB/T 35273-2020 劈成单字；CJK 感知重聚去除中文/全角标点间多余空格
+    cn_pdf = (_REPO_ROOT / "tests/fixtures/pr01_baseline/native_chinese.pdf").read_bytes()
+    cn_doc = pypdfium2.PdfDocument(cn_pdf)
+    try:
+        cn_page = cn_doc[0]
+        pw, ph = cn_page.get_size()
+        cn_tp = cn_page.get_textpage()
+        try:
+            _boxes, cn_spans = extract_native_table_spans_from_pdfium(
+                cn_tp,
+                page_width=pw,
+                page_height=ph,
+                crop_bbox_norm=[0, 0, 1000, 1000],
+                crop_width=600,
+                crop_height=800,
+            )
+        finally:
+            cn_tp.close()
+            cn_page.close()
+    finally:
+        cn_doc.close()
+    joined_cn = " ".join(cn_spans)
+    assert "GB/T" in joined_cn
+    assert "35273-2020" in joined_cn
+    assert "G B/" not in joined_cn
+
+    class _StaticReader:
+        def __init__(self, tbl: LynxTable) -> None:
+            self._tbl = tbl
+
+        def read(self, _img: Image.Image) -> LynxTable:
+            return self._tbl
+
+    crop = Image.new("RGB", (200, 90), color=(255, 255, 255))
+    cjk_tbl = LynxTable(
+        grid=np.zeros((2, 2), dtype=np.int64),
+        row_edges=[0.0, 45.0, 90.0],
+        col_edges=[0.0, 120.0, 200.0],
+    )
+    cjk_boxes = [
+        (8.0, 12.0, 50.0, 28.0),
+        (52.0, 12.0, 62.0, 28.0),
+        (64.0, 12.0, 110.0, 28.0),
+        (130.0, 12.0, 155.0, 28.0),
+        (158.0, 12.0, 185.0, 28.0),
+        (10.0, 58.0, 40.0, 74.0),
+        (130.0, 58.0, 160.0, 74.0),
+    ]
+    cjk_texts = ["（合并报表）", "，", "单位：万元", "BERT", "base", "指标", "72.5"]
+    with patch.object(pdf_onnx, "get_table_engine", return_value=(_StaticReader(cjk_tbl), threading.Lock())):
+        cjk_grid = extract_table_grid_with_lynxtsr(crop, dt_boxes=cjk_boxes, texts=cjk_texts)
+    assert cjk_grid is not None
+    assert cjk_grid.to_expanded_rows() == [["（合并报表），单位：万元", "BERT base"], ["指标", "72.5"]]
+
+    # P1-6: 合并单元格 Y 带内短跨列标题不参与吸附；<2.0px 细缝忽略；不严格降低刺穿数时不移动
+    merge_tbl = LynxTable(
+        grid=np.array([[0, 0], [1, 2]], dtype=np.int64),
+        row_edges=[0.0, 25.0, 60.0],
+        col_edges=[0.0, 50.0, 120.0],
+        merged=[(0, 0, 1, 2)],
+    )
+    merge_boxes = [
+        (40.0, 8.0, 62.0, 20.0),  # 位于 row 0 跨列合并带内，应被忽略
+        (10.0, 34.0, 48.0, 48.0),  # 正常左列，未被 50.0 刺穿
+        (54.0, 34.0, 110.0, 48.0),  # 正常右列
+    ]
+    assert _snap_col_edges_to_pdf_gutters(
+        [0.0, 50.0, 120.0],
+        merge_boxes,
+        row_edges=merge_tbl.row_edges,
+        cells=merge_tbl.cells,
+        max_shift_px=8.0,
+    ) == [0.0, 50.0, 120.0]
+    sliver_boxes = [
+        (10.0, 30.0, 48.0, 42.0),  # 被 45.0 刺穿
+        (49.0, 30.0, 90.0, 42.0),  # 间隙仅 1.0px < 2.0px
+    ]
+    assert _snap_col_edges_to_pdf_gutters([0.0, 45.0, 100.0], sliver_boxes, max_shift_px=8.0, min_gutter_px=2.0) == [0.0, 45.0, 100.0]
+
+    # P1-7: chart 框阻止假表但保留图表原文；image 内叠加 text 框保留；has_box=False 不被抹除；抑噪后不误翻 is_scan_page=True
+    chart_pdf = _make_pdf_bytes(
+        [
+            "\n".join(
+                [
+                    "0.5 w 100 420 220 120 re S",
+                    "100 480 m 320 480 l S",
+                    "210 420 m 210 540 l S",
+                    "BT /F1 10 Tf 120 500 Td (ChartSeriesAlpha) Tj ET",
+                    "BT /F1 10 Tf 120 450 Td (OverlaidBodyKept) Tj ET",
+                    "BT /F1 10 Tf 360 450 Td (ImageNoiseDropped) Tj ET",
+                ],
+            ),
+        ],
+    )
+    mixed_regions = [
+        LayoutRegion(label="chart", bbox_norm=[120, 280, 560, 520], score=0.92),
+        LayoutRegion(label="image", bbox_norm=[150, 380, 820, 520], score=0.90),
+        LayoutRegion(label="text", bbox_norm=[150, 400, 460, 480], score=0.93),
+    ]
+    with patch.object(decoders, "detect_pdf_page_layout", return_value=mixed_regions):
+        chart_dom = decode_pdf(chart_pdf)
+    chart_body = "\n".join(n.text for n in chart_dom.root_nodes if n.layer == ContentLayer.BODY)
+    assert [n for n in chart_dom.root_nodes if n.kind == "table"] == []
+    assert "ChartSeriesAlpha" in chart_body
+    assert "OverlaidBodyKept" in chart_body
+    assert "ImageNoiseDropped" not in chart_body
+    assert chart_dom.pages[0].is_scan_page is False
+
+    # has_box=False 回退行不得因覆盖中心点 (500, 500) 而被 image/table/furniture 抹除
+    no_box_pdf = _make_pdf_bytes(["BT /F1 12 Tf 60 700 Td (FallbackNoBoxText) Tj ET"])
+    with (
+        patch.object(
+            decoders,
+            "_extract_pdfium_raw_text_and_rects_from_handles",
+            return_value=("FallbackNoBoxText", []),
+        ),
+        patch.object(
+            decoders,
+            "detect_pdf_page_layout",
+            return_value=[LayoutRegion(label="image", bbox_norm=[100, 100, 900, 900], score=0.95)],
+        ),
+    ):
+        no_box_dom = decode_pdf(no_box_pdf)
+    assert any("FallbackNoBoxText" in n.text and n.layer == ContentLayer.BODY for n in no_box_dom.root_nodes)
+
+    # P1-8: 25°C 同行不拆；18pt 跨行标签不吞并两条 8pt 子行；/Rotate 90 页面横排文字显示坐标正确
+    temp_pdf = _make_pdf_bytes(["BT /F1 11 Tf 100 600 Td (25\\260C) Tj ET"])
+    t_doc = pypdfium2.PdfDocument(temp_pdf)
+    try:
+        t_page = t_doc[0]
+        tp_w, tp_h = t_page.get_size()
+        t_tp = t_page.get_textpage()
+        try:
+            _tb, t_texts = extract_native_table_spans_from_pdfium(
+                t_tp,
+                page_width=tp_w,
+                page_height=tp_h,
+                crop_bbox_norm=[0, 0, 1000, 1000],
+                crop_width=600,
+                crop_height=800,
+            )
+        finally:
+            t_tp.close()
+            t_page.close()
+    finally:
+        t_doc.close()
+    assert t_texts == ["25°C"]
+
+    tall_label = pdf_onnx._PdfCharItem(0, "增", 10, 40, 28, 58, 18, 18, 19, 49, False, 0, -1)
+    sub_top = pdf_onnx._PdfCharItem(1, "同", 40, 50, 48, 58, 8, 8, 44, 54, False, 0, 0)
+    sub_bot = pdf_onnx._PdfCharItem(2, "比", 40, 40, 48, 48, 8, 8, 44, 44, False, 0, 1)
+    clustered = pdf_onnx._cluster_chars_1d([tall_label, sub_top, sub_bot], axis="y")
+    assert ["".join(c.ch for c in ln) for ln in clustered] == ["同", "增", "比"]
+
+    rot_pdf = pikepdf.Pdf.new()
+    font = rot_pdf.make_indirect(
+        pikepdf.Dictionary(Type=pikepdf.Name.Font, Subtype=pikepdf.Name.Type1, BaseFont=pikepdf.Name.Helvetica),
+    )
+    rot_page = pikepdf.Dictionary(
+        Type=pikepdf.Name.Page,
+        MediaBox=pikepdf.Array([0, 0, 600, 800]),
+        Rotate=90,
+        Resources=pikepdf.Dictionary(Font=pikepdf.Dictionary(F1=font)),
+        Contents=rot_pdf.make_stream(b"BT /F1 12 Tf 0 1 -1 0 100 500 Tm (LandscapeCell) Tj ET"),
+    )
+    rot_pdf.pages.append(pikepdf.Page(rot_page))
+    rot_buf = io.BytesIO()
+    rot_pdf.save(rot_buf)
+    rot_pdf.close()
+    r_doc = pypdfium2.PdfDocument(rot_buf.getvalue())
+    try:
+        r_page = r_doc[0]
+        r_w, r_h = r_page.get_size()
+        r_rot = r_page.get_rotation()
+        r_tp = r_page.get_textpage()
+        try:
+            r_boxes, r_texts = extract_native_table_spans_from_pdfium(
+                r_tp,
+                page_width=r_w,
+                page_height=r_h,
+                page_rotation=r_rot,
+                crop_bbox_norm=[0, 0, 1000, 1000],
+                crop_width=int(r_w),
+                crop_height=int(r_h),
+            )
+        finally:
+            r_tp.close()
+            r_page.close()
+    finally:
+        r_doc.close()
+    assert r_texts == ["LandscapeCell"]
+    assert len(r_boxes) == 1
+    assert r_boxes[0][2] - r_boxes[0][0] > r_boxes[0][3] - r_boxes[0][1]
+
+    # P1-9: parsing.py 对 FileNotFoundError 抛 503/50310 而非 422/42204；decoders.py 对非 FileNotFoundError 布局异常优雅降级
+    import hashlib
+
+    sample_pdf = _make_pdf_bytes(["BT /F1 12 Tf 60 700 Td (Graceful degradation test) Tj ET"])
+    with (
+        patch("app.components.parsing.decode_pdf", side_effect=FileNotFoundError("missing pp_doc_layoutv2.onnx")),
+        pytest.raises(CustomException) as exc_503,
+    ):
+        _decode_pdf_ofd_to_dom(
+            SourceRef(
+                filename="demo.pdf",
+                mime_type="application/pdf",
+                raw_bytes=sample_pdf,
+                sha256=hashlib.sha256(sample_pdf).hexdigest(),
+                size_bytes=len(sample_pdf),
+                object_key="raw/demo.pdf",
+            ),
+            max_input_bytes=1024 * 1024,
+            max_pages=10,
+        )
+    assert exc_503.value.status_code == 503
+    assert exc_503.value.custom_code == 50310
+
+    with patch.object(decoders, "detect_pdf_page_layout", side_effect=RuntimeError("ort session failure")):
+        degraded_dom = decode_pdf(sample_pdf)
+    assert any("Graceful degradation test" in n.text and n.layer == ContentLayer.BODY for n in degraded_dom.root_nodes)
+
+    # P1-11: LynxTSR 多级复合表头不硬编码 is_header=(row==0)，交由 compile_logical_table 正确识别 2 行表头
+    multi_hdr_tbl = LynxTable(
+        grid=np.array([[0, 1, 1], [0, 2, 3], [4, 5, 6]], dtype=np.int64),
+        row_edges=[0.0, 25.0, 50.0, 75.0],
+        col_edges=[0.0, 60.0, 120.0, 180.0],
+        merged=[(0, 0, 2, 1), (0, 1, 1, 2)],
+    )
+    multi_hdr_boxes = [
+        (10.0, 18.0, 50.0, 32.0),  # (0,0) row_span=2: Model
+        (90.0, 6.0, 145.0, 18.0),  # (0,1) col_span=2: Metrics
+        (75.0, 32.0, 105.0, 44.0),  # (1,1): EM
+        (135.0, 32.0, 165.0, 44.0),  # (1,2): F1
+        (10.0, 56.0, 50.0, 68.0),  # (2,0): Alpha
+        (75.0, 56.0, 105.0, 68.0),  # (2,1): 89.5
+        (135.0, 56.0, 165.0, 68.0),  # (2,2): 92.1
+    ]
+    multi_hdr_texts = ["Model", "Metrics", "EM", "F1", "Alpha", "89.5", "92.1"]
+    with patch.object(pdf_onnx, "get_table_engine", return_value=(_StaticReader(multi_hdr_tbl), threading.Lock())):
+        mh_grid = extract_table_grid_with_lynxtsr(crop, dt_boxes=multi_hdr_boxes, texts=multi_hdr_texts)
+    assert mh_grid is not None
+    rows, explicit_hdr, vmerge, allow_caret = mh_grid.compile_inputs()
+    assert explicit_hdr is None
+    compiled = compile_logical_table(rows, explicit_header_rows=explicit_hdr, vmerge_coords=vmerge, allow_caret_sentinel=allow_caret)
+    assert compiled is not None
+    assert compiled.header_row_count == 2
+    assert compiled.logical_rows == [["Alpha", "89.5", "92.1"]]

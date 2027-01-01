@@ -66,6 +66,7 @@ from app.integrations.vision_spi import (
     VisionPageResult,
     VisionProviderError,
     VisionProviderRegistry,
+    VisionRoutingState,
 )
 from app.pipelines.contracts import (
     ChunkRecord,
@@ -852,6 +853,12 @@ def _decode_pdf_ofd_to_dom(
             dom = decode_pdf(source.raw_bytes)
         except CustomException:
             raise
+        except FileNotFoundError as exc:
+            raise CustomException(
+                status_code=503,
+                detail=f"ERR_PDF_RUNTIME_ASSET_MISSING: PDF 解析本地 ONNX 模型资产缺失: {exc}",
+                custom_code=50310,
+            ) from exc
         except Exception as exc:
             raise CustomException(
                 status_code=422,
@@ -2442,8 +2449,10 @@ def build_ingest_handlers(
                         resolved_text_by_asset[cand.asset_id] = f"公式: {cand.math_latex}"
                     element_resolved_total += 1
                     continue
-                if decision.preferred_provider in (None, "none"):
-                    # 预算降级或纯题注保留
+                if decision.preferred_provider in (None, "none") or (
+                    elem_registry is not None and elem_registry.state == VisionRoutingState.LOCAL_CPU_OCR and decision.tier == FigureTier.PHOTO_CAPTION
+                ):
+                    # 预算降级、纯题注保留或纯 CPU OCR 场景跳过自然照片描述
                     placeholder_label = cand.caption or f"内嵌图示 {cand.asset_id}"
                     resolved_text_by_asset[cand.asset_id] = f"[附图: {placeholder_label}]"
                     element_degraded_placeholders += 1

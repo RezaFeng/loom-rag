@@ -35,7 +35,7 @@ from markdown_it import MarkdownIt
 from PIL import Image, ImageChops, ImageSequence
 from python_calamine import CalamineWorkbook, SheetVisibleEnum
 
-from app.core.config import get_config
+from app.core.config import BaseConfig, get_config
 from app.core.custom_exception import CustomException
 from app.core.enums import BBoxPrecision, ContentLayer
 from app.documents.pdf_onnx import (
@@ -43,9 +43,11 @@ from app.documents.pdf_onnx import (
     detect_pdf_page_layout,
     extract_native_table_spans_from_pdfium,
     extract_table_grid_with_lynxtsr,
+    rotate_pdf_box_to_display,
 )
 from app.pipelines.contracts import DocumentPage, DOMNode, MediaAsset, SourceRef, UnifiedDOM
 from app.utils.html_table import TableCellSpec, TableGrid, parse_html_table_to_grid
+from app.utils.image_ops import estimate_pil_skew_angle
 
 DEFAULT_MAX_IMAGE_PIXELS = 64_000_000
 Image.MAX_IMAGE_PIXELS = DEFAULT_MAX_IMAGE_PIXELS
@@ -297,39 +299,11 @@ def probe_image_red_seal(image_bytes: bytes) -> tuple[bool, float]:
 
 
 def probe_pil_skew_angle(img: Image.Image, *, angle_threshold: float = SKEW_ANGLE_THRESHOLD_DEGREES) -> tuple[float, bool]:
-    """基于内存 ``PIL.Image`` 执行水平投影方差歪斜角检测（``|θ| >= 0.8°``）。"""
+    """基于内存 ``PIL.Image`` 执行统一 Otsu + 展开画布 L2 投影歪斜角检测（``|θ| >= 0.8°``）。"""
     try:
-        gray = img.convert("L")
+        return estimate_pil_skew_angle(img, max_angle=15.0, angle_threshold=angle_threshold)
     except Exception:  # noqa: BLE001
         return 0.0, False
-
-    gray.thumbnail((400, 400), Image.Resampling.BILINEAR)
-    ink = gray.point(lambda p: 255 if p < 200 else 0)
-    total_pixels = max(1, ink.width * ink.height)
-    ink_pixels = int(ink.histogram()[255])
-    if ink_pixels < 50 or ink_pixels > int(total_pixels * 0.9):
-        return 0.0, False
-
-    def _projection_variance(angle: float) -> float:
-        rotated = ink.rotate(angle, resample=Image.Resampling.BILINEAR, fillcolor=0)
-        row_means = rotated.resize((1, rotated.height), resample=Image.Resampling.BOX).tobytes()
-        n = len(row_means)
-        if n == 0:
-            return 0.0
-        mean_val = sum(row_means) / n
-        return sum((val - mean_val) ** 2 for val in row_means) / n
-
-    coarse_best = max(range(-15, 16), key=lambda deg: _projection_variance(float(deg)))
-    fine_candidates = [round(coarse_best + step * 0.2, 2) for step in range(-6, 7)]
-    best_correction = max(fine_candidates, key=_projection_variance)
-
-    var_zero = _projection_variance(0.0)
-    var_best = _projection_variance(best_correction)
-    estimated = round(-best_correction, 2)
-    if abs(estimated) < 1e-6:
-        estimated = 0.0
-    needs_deskew = abs(estimated) >= angle_threshold and var_best > var_zero * 1.03
-    return estimated, needs_deskew
 
 
 def probe_image_skew_angle(image_bytes: bytes, *, angle_threshold: float = SKEW_ANGLE_THRESHOLD_DEGREES) -> tuple[float, bool]:
@@ -1317,31 +1291,46 @@ def _xy_cut_layout_order(items: list[dict[str, Any]], *, depth: int = 0) -> list
     return [items]
 
 
+def _extract_pdfium_raw_text_and_rects_from_handles(page: Any, textpage: Any) -> tuple[str, list[dict[str, Any]]]:
+    """从已打开的 ``page`` 与 ``textpage`` 句柄提取原始文本与显示空间归一化 ``[0, 1000]`` rects。"""
+    page_w, page_h = page.get_size()
+    page_rotation = int(page.get_rotation()) % 360 if hasattr(page, "get_rotation") else 0
+    full_text = str(textpage.get_text_range() or "")
+    raw_items: list[dict[str, Any]] = []
+    rect_count = int(textpage.count_rects())
+    for r_idx in range(rect_count):
+        left, bottom, right, top = textpage.get_rect(r_idx)
+        rect_text = str(textpage.get_text_bounded(left=left, bottom=bottom, right=right, top=top) or "").strip()
+        if not rect_text:
+            continue
+        if page_w > 0 and page_h > 0:
+            dleft, dbottom, dright, dtop = rotate_pdf_box_to_display(
+                float(left),
+                float(bottom),
+                float(right),
+                float(top),
+                page_width=float(page_w),
+                page_height=float(page_h),
+                page_rotation=page_rotation,
+            )
+            nx0 = max(0, min(1000, round((dleft / page_w) * 1000.0)))
+            nx1 = max(0, min(1000, round((dright / page_w) * 1000.0)))
+            ny0 = max(0, min(1000, round(((page_h - dtop) / page_h) * 1000.0)))
+            ny1 = max(0, min(1000, round(((page_h - dbottom) / page_h) * 1000.0)))
+            bbox = [min(nx0, nx1), min(ny0, ny1), max(nx0, nx1), max(ny0, ny1)]
+        else:
+            bbox = [0, 0, 1000, 1000]
+        raw_items.append({"text": rect_text, "bbox": bbox, "has_box": page_w > 0 and page_h > 0})
+    return full_text, raw_items
+
+
 def _extract_pdfium_page_raw_text_and_rects(pdfium_doc: pypdfium2.PdfDocument, page_idx: int) -> tuple[str, list[dict[str, Any]]]:
     """从已打开的 ``pypdfium2.PdfDocument`` 单页提取原始文本与未合并的归一化 ``[0, 1000]`` rects。"""
     page = pdfium_doc[page_idx]
     try:
-        page_w, page_h = page.get_size()
         textpage = page.get_textpage()
         try:
-            full_text = str(textpage.get_text_range() or "")
-            raw_items: list[dict[str, Any]] = []
-            rect_count = int(textpage.count_rects())
-            for r_idx in range(rect_count):
-                left, bottom, right, top = textpage.get_rect(r_idx)
-                rect_text = str(textpage.get_text_bounded(left=left, bottom=bottom, right=right, top=top) or "").strip()
-                if not rect_text:
-                    continue
-                if page_w > 0 and page_h > 0:
-                    nx0 = max(0, min(1000, round((left / page_w) * 1000.0)))
-                    nx1 = max(0, min(1000, round((right / page_w) * 1000.0)))
-                    ny0 = max(0, min(1000, round(((page_h - top) / page_h) * 1000.0)))
-                    ny1 = max(0, min(1000, round(((page_h - bottom) / page_h) * 1000.0)))
-                    bbox = [min(nx0, nx1), min(ny0, ny1), max(nx0, nx1), max(ny0, ny1)]
-                else:
-                    bbox = [0, 0, 1000, 1000]
-                raw_items.append({"text": rect_text, "bbox": bbox, "has_box": page_w > 0 and page_h > 0})
-            return full_text, raw_items
+            return _extract_pdfium_raw_text_and_rects_from_handles(page, textpage)
         finally:
             textpage.close()
     finally:
@@ -1550,11 +1539,114 @@ def _bbox_iou_and_cover(a: Sequence[int], b: Sequence[int]) -> tuple[float, floa
     return iou, cover_b
 
 
-def decode_pdf(raw_bytes: bytes) -> UnifiedDOM:
+def _bounded_pdf_render_scale(
+    target_dpi: float,
+    page_width: float,
+    page_height: float,
+    *,
+    max_pixels: int = DEFAULT_MAX_IMAGE_PIXELS,
+) -> float:
+    """按目标 DPI 计算 PDF 渲染缩放系数，并在超大 CAD/海报页上按 ``max_pixels`` 封顶。"""
+    base_scale = max(1.0, float(target_dpi)) / 72.0
+    if page_width <= 0.0 or page_height <= 0.0 or max_pixels <= 0:
+        return base_scale
+    area = page_width * page_height
+    if area <= 0.0:
+        return base_scale
+    max_scale = math.sqrt(float(max_pixels) / area)
+    return min(base_scale, max_scale)
+
+
+def _deduplicate_layout_table_regions(regions: list[LayoutRegion]) -> list[LayoutRegion]:
+    """按置信度降序去重高度重叠的 ``table`` 版面检测框，避免重复触发 LynxTSR。"""
+    kept: list[LayoutRegion] = []
+    for cand in sorted(regions, key=lambda r: r.score, reverse=True):
+        overlapped = False
+        for prev in kept:
+            iou, cover = _bbox_iou_and_cover(prev.bbox_norm, cand.bbox_norm)
+            if iou >= 0.50 or cover >= 0.70:
+                overlapped = True
+                break
+        if not overlapped:
+            kept.append(cand)
+    return kept
+
+
+def _analyze_pdf_page_onnx_layout(
+    pdfium_page: Any,
+    *,
+    page_no: int,
+    page_width: float,
+    page_height: float,
+    cfg: BaseConfig,
+) -> tuple[
+    list[LayoutRegion],
+    list[LayoutRegion],
+    list[LayoutRegion],
+    list[LayoutRegion],
+    list[LayoutRegion],
+    list[LayoutRegion],
+]:
+    """在 120 DPI 上执行 ``PP_DOC_LAYOUTV2`` 版面检测并拆分表格/图/图表/正文/页眉页脚与保护区域。"""
+    scale_120 = _bounded_pdf_render_scale(120.0, page_width, page_height)
+    bitmap_120 = pdfium_page.render(scale=scale_120)
+    pil_120: Image.Image | None = None
+    try:
+        pil_120 = bitmap_120.to_pil()
+        try:
+            layout_regions = detect_pdf_page_layout(
+                pil_120,
+                model_path=cfg.PDF_ONNX_LAYOUT_MODEL_PATH,
+                intra_threads=cfg.PDF_ONNX_INTRA_THREADS,
+                inter_threads=cfg.PDF_ONNX_INTER_THREADS,
+                offline_strict=cfg.KB_OFFLINE_STRICT,
+            )
+        except FileNotFoundError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("PDF 版面 ONNX 检测第 {} 页异常，降级为纯文本与有线表解析: {}", page_no, exc)
+            layout_regions = []
+    finally:
+        if pil_120 is not None:
+            pil_120.close()
+        if hasattr(bitmap_120, "close"):
+            bitmap_120.close()
+
+    table_regions = _deduplicate_layout_table_regions([r for r in layout_regions if r.label == "table"])
+    visual_non_table_regions = [r for r in layout_regions if r.label in {"image", "chart"} and r.score >= 0.50 and _bbox_area_norm(r.bbox_norm) < 850_000]
+    image_suppress_regions = [r for r in visual_non_table_regions if r.label == "image"]
+    text_regions = [r for r in layout_regions if r.label == "text" and r.score >= 0.80]
+    furniture_regions = [
+        r
+        for r in layout_regions
+        if (r.label in {"header", "footer", "header_image", "footer_image", "number"} and r.score >= 0.50 and (r.bbox_norm[3] <= 120 or r.bbox_norm[1] >= 880))
+        or (r.label == "aside_text" and r.score >= 0.50 and (r.bbox_norm[2] <= 120 or r.bbox_norm[0] >= 880))
+    ]
+    protected_text_regions = [
+        r
+        for r in layout_regions
+        if r.label
+        in {
+            "table",
+            "figure_title",
+            "text",
+            "paragraph_title",
+            "doc_title",
+            "abstract",
+            "content",
+            "vision_footnote",
+            "formula",
+            "reference_content",
+        }
+    ]
+    return table_regions, visual_non_table_regions, image_suppress_regions, text_regions, furniture_regions, protected_text_regions
+
+
+def decode_pdf(raw_bytes: bytes, *, settings: BaseConfig | None = None) -> UnifiedDOM:
     """使用 ``pikepdf`` + ``pypdfium2`` + ``pdfplumber.find_tables`` + 纯 CPU ONNX 版面/无线表栈解析 PDF。"""
     if not raw_bytes:
         raise CustomException(status_code=422, detail="ERR_CORRUPT_PDF: PDF 字节流为空", custom_code=42204)
-    cfg = get_config()
+    cfg = settings if settings is not None else get_config()
     builder = _RawDOMBuilder(DocumentFormat.PDF)
     with _open_pikepdf(raw_bytes) as pdf:
         total_pages = len(pdf.pages)
@@ -1631,11 +1723,14 @@ def decode_pdf(raw_bytes: bytes) -> UnifiedDOM:
                 pdfium_text = ""
                 textpage: Any | None = None
                 pdfium_page: Any | None = None
+                page_width = 0.0
+                page_height = 0.0
+                page_rotation = 0
                 if pdfium_doc is not None and page_idx < len(pdfium_doc):
                     try:
-                        pdfium_text, raw_pdfium_rects = _extract_pdfium_page_raw_text_and_rects(pdfium_doc, page_idx)
                         pdfium_page = pdfium_doc[page_idx]
                         textpage = pdfium_page.get_textpage()
+                        pdfium_text, raw_pdfium_rects = _extract_pdfium_raw_text_and_rects_from_handles(pdfium_page, textpage)
                     except Exception:  # noqa: BLE001
                         raw_pdfium_rects = []
                         pdfium_text = ""
@@ -1643,8 +1738,6 @@ def decode_pdf(raw_bytes: bytes) -> UnifiedDOM:
                     pdfium_text = _strip_invisible_lines_from_visible(pike_body, pike_inv)
 
                 try:
-                    page_width = 0.0
-                    page_height = 0.0
                     if pdfium_page is not None:
                         try:
                             size_pair = pdfium_page.get_size()
@@ -1653,6 +1746,11 @@ def decode_pdf(raw_bytes: bytes) -> UnifiedDOM:
                         except Exception:  # noqa: BLE001
                             page_width = 0.0
                             page_height = 0.0
+                        if hasattr(pdfium_page, "get_rotation"):
+                            try:
+                                page_rotation = int(pdfium_page.get_rotation()) % 360
+                            except Exception:  # noqa: BLE001
+                                page_rotation = 0
                     plumber_page = None
                     if plumber_pdf is not None:
                         try:
@@ -1677,43 +1775,26 @@ def decode_pdf(raw_bytes: bytes) -> UnifiedDOM:
                     is_scan_pre = visible_chars_pre == 0 or (has_image_op and visible_chars_pre < _MIN_PDF_IMAGE_PAGE_CHARS)
 
                     table_regions: list[LayoutRegion] = []
-                    figure_regions: list[LayoutRegion] = []
+                    visual_non_table_regions: list[LayoutRegion] = []
+                    image_suppress_regions: list[LayoutRegion] = []
                     text_regions: list[LayoutRegion] = []
                     furniture_regions: list[LayoutRegion] = []
-                    caption_or_table_regions: list[LayoutRegion] = []
+                    protected_text_regions: list[LayoutRegion] = []
                     if not is_scan_pre and visible_chars_pre > 0 and pdfium_page is not None and cfg.PDF_ONNX_LAYOUT_ENABLED:
-                        bitmap_120 = pdfium_page.render(scale=120.0 / 72.0)
-                        pil_120: Image.Image | None = None
-                        try:
-                            pil_120 = bitmap_120.to_pil()
-                            layout_regions = detect_pdf_page_layout(
-                                pil_120,
-                                model_path=cfg.PDF_ONNX_LAYOUT_MODEL_PATH,
-                                intra_threads=cfg.PDF_ONNX_INTRA_THREADS,
-                                inter_threads=cfg.PDF_ONNX_INTER_THREADS,
-                                offline_strict=cfg.KB_OFFLINE_STRICT,
-                            )
-                        finally:
-                            if pil_120 is not None:
-                                pil_120.close()
-                            if hasattr(bitmap_120, "close"):
-                                bitmap_120.close()
-                        table_regions = [r for r in layout_regions if r.label == "table" and r.score >= 0.45]
-                        figure_regions = [
-                            r for r in layout_regions if r.label in {"image", "chart"} and r.score >= 0.50 and _bbox_area_norm(r.bbox_norm) < 850_000
-                        ]
-                        text_regions = [r for r in layout_regions if r.label == "text" and r.score >= 0.80]
-                        furniture_regions = [
-                            r
-                            for r in layout_regions
-                            if (
-                                r.label in {"header", "footer", "header_image", "footer_image", "number"}
-                                and r.score >= 0.50
-                                and (r.bbox_norm[3] <= 150 or r.bbox_norm[1] >= 850)
-                            )
-                            or (r.label == "aside_text" and r.score >= 0.50 and (r.bbox_norm[2] <= 150 or r.bbox_norm[0] >= 850))
-                        ]
-                        caption_or_table_regions = [r for r in layout_regions if r.label in {"table", "figure_title"}]
+                        (
+                            table_regions,
+                            visual_non_table_regions,
+                            image_suppress_regions,
+                            text_regions,
+                            furniture_regions,
+                            protected_text_regions,
+                        ) = _analyze_pdf_page_onnx_layout(
+                            pdfium_page,
+                            page_no=page_no,
+                            page_width=page_width,
+                            page_height=page_height,
+                            cfg=cfg,
+                        )
 
                     table_records: list[tuple[TableGrid, list[int]]] = []
                     if plumber_page is not None and textpage is not None and page_width > 0 and page_height > 0:
@@ -1735,7 +1816,7 @@ def decode_pdf(raw_bytes: bytes) -> UnifiedDOM:
                             grid, pbox = built
                             if not any(cell.text.strip() for cell in grid.cells):
                                 continue
-                            in_figure = any(_bbox_center_inside(pbox, fig.bbox_norm) for fig in figure_regions)
+                            in_figure = any(_bbox_center_inside(pbox, fig.bbox_norm) for fig in visual_non_table_regions)
                             in_text = any(_bbox_center_inside(pbox, txt.bbox_norm) for txt in text_regions)
                             covered_by_table_region = any(
                                 _bbox_center_inside(pbox, tbl.bbox_norm) or _bbox_iou_and_cover(pbox, tbl.bbox_norm)[0] >= 0.45 for tbl in table_regions
@@ -1757,7 +1838,8 @@ def decode_pdf(raw_bytes: bytes) -> UnifiedDOM:
                         pending_table_regions.append(tbl_region)
 
                     if pending_table_regions and pdfium_page is not None and textpage is not None and page_width > 0 and page_height > 0:
-                        bitmap_150 = pdfium_page.render(scale=150.0 / 72.0)
+                        scale_150 = _bounded_pdf_render_scale(150.0, page_width, page_height)
+                        bitmap_150 = pdfium_page.render(scale=scale_150)
                         pil_150: Image.Image | None = None
                         try:
                             pil_150 = bitmap_150.to_pil()
@@ -1779,6 +1861,7 @@ def decode_pdf(raw_bytes: bytes) -> UnifiedDOM:
                                         textpage,
                                         page_width=page_width,
                                         page_height=page_height,
+                                        page_rotation=page_rotation,
                                         crop_bbox_norm=crop_bbox_norm,
                                         table_bbox_norm=tbl_region.bbox_norm,
                                         crop_width=crop_img.width,
@@ -1825,15 +1908,17 @@ def decode_pdf(raw_bytes: bytes) -> UnifiedDOM:
                         if not cleaned:
                             continue
                         raw_item_bbox = item.get("bbox")
+                        has_box = bool(item.get("has_box", raw_item_bbox is not None))
                         item_bbox = [int(v) for v in raw_item_bbox] if raw_item_bbox is not None else [0, 0, 1000, 1000]
-                        if any(_bbox_center_inside(item_bbox, rec[1]) for rec in table_records):
+                        if has_box and any(_bbox_center_inside(item_bbox, rec[1], tolerance=4) for rec in table_records):
                             continue
-                        if any(_bbox_center_inside(item_bbox, fig.bbox_norm) for fig in figure_regions) and not any(
-                            _bbox_center_inside(item_bbox, cap.bbox_norm) for cap in caption_or_table_regions
+                        if (
+                            has_box
+                            and any(_bbox_center_inside(item_bbox, fig.bbox_norm) for fig in image_suppress_regions)
+                            and not any(_bbox_center_inside(item_bbox, prot.bbox_norm) for prot in protected_text_regions)
                         ):
                             continue
-                        has_box = bool(item.get("has_box", raw_item_bbox is not None))
-                        if any(_bbox_center_inside(item_bbox, furn.bbox_norm) for furn in furniture_regions):
+                        if has_box and any(_bbox_center_inside(item_bbox, furn.bbox_norm) for furn in furniture_regions):
                             furniture_rects.append({"text": cleaned, "bbox": item_bbox, "has_box": has_box})
                             continue
                         layout_items.append(
@@ -1915,7 +2000,8 @@ def decode_pdf(raw_bytes: bytes) -> UnifiedDOM:
 
                     body_text = "\n".join(node.text for node in ordered_nodes if node.text.strip())
                     visible_chars = _count_visible_chars(body_text)
-                    is_scan = visible_chars == 0 or (has_image_op and visible_chars < _MIN_PDF_IMAGE_PAGE_CHARS)
+                    scan_check_chars = max(visible_chars, visible_chars_pre)
+                    is_scan = scan_check_chars == 0 or (has_image_op and scan_check_chars < _MIN_PDF_IMAGE_PAGE_CHARS)
 
                     has_red_seal = False
                     skew_angle = 0.0

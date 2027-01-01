@@ -129,7 +129,7 @@ async def read_upload_capabilities(
     del scope
     settings: BaseConfig = getattr(request.app.state, "settings", None) or get_config()
     vision_registry = getattr(request.app.state, "vision_registry", None)
-    vision_available = bool(settings.configured_vision_providers()) or (vision_registry is not None and bool(vision_registry.is_available()))
+    vision_available = bool(vision_registry.is_available()) if vision_registry is not None else bool(settings.configured_vision_providers())
     max_upload = int(settings.KB_MAX_UPLOAD_BYTES)
     overhead = int(settings.KB_MULTIPART_OVERHEAD_BYTES)
     return api_response(

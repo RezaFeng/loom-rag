@@ -69,6 +69,54 @@ uv run local_run.py
 
 需要精确还原 Office 字体时，在构建前使用本地授权字体库执行 `node scripts/build-office-fonts.mjs <字体库目录>`。生成脚本需要 cn-font-split、uvx、fonttools 和 brotli，字体名称和目录见 [生成脚本](web/scripts/build-office-fonts.mjs)。生成的 office-fonts 目录由部署环境提供，按授权范围随离线包分发。
 
+### 纯 CPU ONNX 模型离线下载清单（PR27）
+
+纯 CPU 环境下数字 PDF 版面/表格识别（零 OCR）与扫描件本地 OCR（无 OpenVINO）共需 6 个免费开源 ONNX 文件（合计约 280 MB）：
+
+| 用途 | 文件名 | 大小 | 官方下载地址 | SHA-256 | 对应环境变量 |
+| --- | --- | --- | --- | --- | --- |
+| 数字 PDF 版面检测（`PP_DOC_LAYOUTV2`） | `pp_doc_layoutv2.onnx` | 204.1 MB | `https://www.modelscope.cn/models/RapidAI/RapidLayout/resolve/v1.2.0/onnx/pp_doc_layout/pp_doc_layoutv2.onnx` | `0bd2ea0997fe0789f0300292291f8bbf897d890b44a9a3bd5be72afd6198aa90` | `PDF_ONNX_LAYOUT_MODEL_PATH` |
+| 数字 PDF 无线/三线表（`LynxTSR`） | `eyes_splitter.onnx` | 41.8 MB | `https://huggingface.co/torvexlabs/lynxtsr/resolve/main/eyes_splitter.onnx` | `49fce9ac7aed286352c6590e5e3fd954039b309ada764f92d6a0c49566402198` | `PDF_ONNX_TABLE_MODEL_DIR`（或 `LYNXTSR_WEIGHTS`） |
+| 数字 PDF 无线/三线表（`LynxTSR`） | `head.onnx` | 4.0 MB | `https://huggingface.co/torvexlabs/lynxtsr/resolve/main/head.onnx` | `f1e88cd6255c7083ce0a49fbd0210949686a0be921984e21e5507d9b114103bb` | `PDF_ONNX_TABLE_MODEL_DIR`（或 `LYNXTSR_WEIGHTS`） |
+| 扫描件本地 CPU OCR 检测（`PP-OCRv6 small`） | `PP-OCRv6_det_small.onnx` | 9.5 MB | `https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv6/det/PP-OCRv6_det_small.onnx` | `090f04abcd9d9a7498bc4ebf677e4cb9bdce1fe4197ddb7e529f1ef44e1ff94f` | `VISION_LOCAL_OCR_MODEL_DIR` |
+| 扫描件本地 CPU OCR 识别（`PP-OCRv6 small`） | `PP-OCRv6_rec_small.onnx` | 20.3 MB | `https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv6/rec/PP-OCRv6_rec_small.onnx` | `6f327246b50388f3c176ae304bd95767ea6dc0c9ae92153ef8cbe210b3c14884` | `VISION_LOCAL_OCR_MODEL_DIR` |
+| 扫描件本地 CPU OCR 方向分类（`PP-OCRv4 cls`） | `ch_ppocr_mobile_v2.0_cls_mobile.onnx` | 0.6 MB | `https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv4/cls/ch_ppocr_mobile_v2.0_cls_mobile.onnx` | `e47acedf663230f8863ff1ab0e64dd2d82b838fceb5957146dab185a89d6215c` | `VISION_LOCAL_OCR_MODEL_DIR` |
+
+在联网准备机下载并校验后，将目录拷入离线内网挂载路径（默认启用 `KB_OFFLINE_STRICT=true` 时缺文件会快速报错而不联网）：
+
+```bash
+mkdir -p /opt/loom-rag-models/{layout,lynxtsr,rapidocr}
+curl -fL -o /opt/loom-rag-models/layout/pp_doc_layoutv2.onnx \
+  https://www.modelscope.cn/models/RapidAI/RapidLayout/resolve/v1.2.0/onnx/pp_doc_layout/pp_doc_layoutv2.onnx
+curl -fL -o /opt/loom-rag-models/lynxtsr/eyes_splitter.onnx \
+  https://huggingface.co/torvexlabs/lynxtsr/resolve/main/eyes_splitter.onnx
+curl -fL -o /opt/loom-rag-models/lynxtsr/head.onnx \
+  https://huggingface.co/torvexlabs/lynxtsr/resolve/main/head.onnx
+curl -fL -o /opt/loom-rag-models/rapidocr/PP-OCRv6_det_small.onnx \
+  https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv6/det/PP-OCRv6_det_small.onnx
+curl -fL -o /opt/loom-rag-models/rapidocr/PP-OCRv6_rec_small.onnx \
+  https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv6/rec/PP-OCRv6_rec_small.onnx
+curl -fL -o /opt/loom-rag-models/rapidocr/ch_ppocr_mobile_v2.0_cls_mobile.onnx \
+  https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv4/cls/ch_ppocr_mobile_v2.0_cls_mobile.onnx
+
+sha256sum -c <<'EOF'
+0bd2ea0997fe0789f0300292291f8bbf897d890b44a9a3bd5be72afd6198aa90  /opt/loom-rag-models/layout/pp_doc_layoutv2.onnx
+49fce9ac7aed286352c6590e5e3fd954039b309ada764f92d6a0c49566402198  /opt/loom-rag-models/lynxtsr/eyes_splitter.onnx
+f1e88cd6255c7083ce0a49fbd0210949686a0be921984e21e5507d9b114103bb  /opt/loom-rag-models/lynxtsr/head.onnx
+090f04abcd9d9a7498bc4ebf677e4cb9bdce1fe4197ddb7e529f1ef44e1ff94f  /opt/loom-rag-models/rapidocr/PP-OCRv6_det_small.onnx
+6f327246b50388f3c176ae304bd95767ea6dc0c9ae92153ef8cbe210b3c14884  /opt/loom-rag-models/rapidocr/PP-OCRv6_rec_small.onnx
+e47acedf663230f8863ff1ab0e64dd2d82b838fceb5957146dab185a89d6215c  /opt/loom-rag-models/rapidocr/ch_ppocr_mobile_v2.0_cls_mobile.onnx
+EOF
+```
+
+在 `.env` 或 Compose 环境变量中指向对应离线目录：
+
+```bash
+PDF_ONNX_LAYOUT_MODEL_PATH=/opt/loom-rag-models/layout/pp_doc_layoutv2.onnx
+PDF_ONNX_TABLE_MODEL_DIR=/opt/loom-rag-models/lynxtsr
+VISION_LOCAL_OCR_MODEL_DIR=/opt/loom-rag-models/rapidocr
+```
+
 ### 本地验证与全量自检
 
 日常修改按 [AGENTS.md 的按风险验证规则](AGENTS.md#按风险验证)选择检查项。需要全量验证时，在隔离测试环境执行以下命令。

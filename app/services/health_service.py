@@ -291,7 +291,7 @@ def _evaluate_vision(
         providers = ",".join(all_providers)
         has_local = "local_ocr" in all_providers
         has_independent = bool(dedicated_providers) or has_local
-        if has_local and not dedicated_providers and (settings.VISION_LOCAL_OCR_MODEL_DIR.strip() or settings.KB_OFFLINE_STRICT):
+        if has_local and (settings.VISION_LOCAL_OCR_MODEL_DIR.strip() or settings.KB_OFFLINE_STRICT):
             try:
                 resolve_local_ocr_model_dir(
                     settings.VISION_LOCAL_OCR_MODEL_DIR,

@@ -560,3 +560,145 @@ def test_pr27_document_service_respects_injected_empty_vision_registry(tmp_path:
     assert hit is not None
     assert hit.cached is True
     assert hit.plain_text() == "缓存测试"
+
+
+def test_pr27_audit_regressions_local_ocr_and_routing() -> None:
+    """独立审计回归：P1-2 异常包装、P1-3 EXIF、P1-4 阅读序、P1-5 歪斜检测、P1-10 能力接口、P2-7 list_kinds。"""
+    from fastapi import Request
+
+    from app.api.deps import TenantScope
+    from app.api.v1.routes.documents import read_upload_capabilities
+    from app.documents.decoders import probe_pil_skew_angle
+    from app.utils.html_table import fade_red_seal_for_ocr
+
+    # P1-2: 模拟 RapidOCR 自定义 Exception 子类（非 OSError/RuntimeError/ValueError）被包装为 VisionProviderError
+    class _FakeLoadImageError(Exception):
+        pass
+
+    def _raise_custom(_img: bytes, **_kwargs: Any) -> LocalOcrResult:
+        raise _FakeLoadImageError("bad image bytes")
+
+    bad_provider = LocalRapidOCRProvider(ocr_runner=_raise_custom)
+    with pytest.raises(VisionProviderError, match="bad image bytes"):
+        asyncio.run(bad_provider.parse_page(b"bytes", page_no=1))
+
+    # P1-3: EXIF Orientation=6（90° CW，存储为 400x200，显示为 200x400）在 run_local_ocr / deskew / fade_red_seal 中尺寸一致
+    raw_img = Image.new("RGB", (400, 200), (255, 255, 255))
+    draw = ImageDraw.Draw(raw_img)
+    draw.rectangle([10, 10, 60, 60], fill=(220, 20, 20))
+    exif = Image.Exif()
+    exif[274] = 6  # Rotate 90 CW
+    exif_buf = io.BytesIO()
+    raw_img.save(exif_buf, format="JPEG", exif=exif.tobytes())
+    exif_jpeg = exif_buf.getvalue()
+
+    class _FakeSpyEngine:
+        def __call__(self, img_bytes: bytes) -> Any:
+            with Image.open(io.BytesIO(img_bytes)) as opened:
+                from PIL import ImageOps
+
+                upright = ImageOps.exif_transpose(opened)
+                assert upright.size == (200, 400)
+            return type(
+                "_Out",
+                (),
+                {
+                    "boxes": [[[20, 40], [180, 40], [180, 80], [20, 80]]],
+                    "txts": ["竖排拍照测试"],
+                    "scores": [0.95],
+                },
+            )()
+
+    with patch("app.integrations.local_ocr.get_local_ocr_engine", return_value=_FakeSpyEngine()):
+        ocr_res = run_local_ocr(exif_jpeg, fade_red_seal=True, has_red_seal=True, needs_deskew=True)
+    assert ocr_res.image_size == (200, 400)
+    assert ocr_res.lines[0].bbox == [100, 100, 900, 200]
+    faded_exif = fade_red_seal_for_ocr(exif_jpeg)
+    with Image.open(io.BytesIO(faded_exif)) as faded_opened:
+        assert faded_opened.size == (200, 400)
+    deskew_bytes_same, _ = deskew_image_bytes(exif_jpeg)
+    assert deskew_bytes_same == exif_jpeg  # 无明显歪斜
+
+    # P1-4: 扫描 2 列 KV 表单、页中全宽段落与 Y 抖动同行排序
+    kv_lines = [
+        LocalOcrLine("合同编号：", [60, 100, 220, 130], [[60, 100], [220, 100], [220, 130], [60, 130]], 0.99),
+        LocalOcrLine("HT-2027-01", [560, 102, 760, 132], [[560, 102], [760, 102], [760, 132], [560, 132]], 0.99),
+        LocalOcrLine("甲方名称：", [60, 160, 220, 190], [[60, 160], [220, 160], [220, 190], [60, 190]], 0.99),
+        LocalOcrLine("示例有限公司", [560, 158, 780, 188], [[560, 158], [780, 158], [780, 188], [560, 188]], 0.99),
+    ]
+    assert [ln.text for ln in _sort_lines_reading_order(list(reversed(kv_lines)))] == [
+        "合同编号：",
+        "HT-2027-01",
+        "甲方名称：",
+        "示例有限公司",
+    ]
+
+    mixed_blocks = [
+        LocalOcrLine("上左1", [60, 100, 400, 130], [[60, 100], [400, 100], [400, 130], [60, 130]], 0.99),
+        LocalOcrLine("上左2", [60, 150, 400, 180], [[60, 150], [400, 150], [400, 180], [60, 180]], 0.99),
+        LocalOcrLine("上右1", [580, 100, 920, 130], [[580, 100], [920, 100], [920, 130], [580, 130]], 0.99),
+        LocalOcrLine("上右2", [580, 150, 920, 180], [[580, 150], [920, 150], [920, 180], [580, 180]], 0.99),
+        LocalOcrLine("页中全宽段落", [60, 240, 900, 270], [[60, 240], [900, 240], [900, 270], [60, 270]], 0.99),
+        LocalOcrLine("下左1", [60, 320, 400, 350], [[60, 320], [400, 320], [400, 350], [60, 350]], 0.99),
+        LocalOcrLine("下左2", [60, 370, 400, 400], [[60, 370], [400, 370], [400, 400], [60, 400]], 0.99),
+        LocalOcrLine("下右1", [580, 320, 920, 350], [[580, 320], [920, 320], [920, 350], [580, 350]], 0.99),
+        LocalOcrLine("下右2", [580, 370, 920, 400], [[580, 370], [920, 370], [920, 400], [580, 400]], 0.99),
+    ]
+    assert [ln.text for ln in _sort_lines_reading_order(mixed_blocks)] == [
+        "上左1",
+        "上左2",
+        "上右1",
+        "上右2",
+        "页中全宽段落",
+        "下左1",
+        "下左2",
+        "下右1",
+        "下右2",
+    ]
+
+    # Y 抖动同行排序（右半句 y0 比左半句高 2px）
+    jitter_left = LocalOcrLine("左侧文本", [60, 102, 260, 132], [[60, 102], [260, 102], [260, 132], [60, 132]], 0.99)
+    jitter_right = LocalOcrLine("右侧文本", [310, 100, 500, 130], [[310, 100], [500, 100], [500, 130], [310, 130]], 0.99)
+    assert [ln.text for ln in _sort_lines_reading_order([jitter_right, jitter_left])] == ["左侧文本", "右侧文本"]
+
+    # P1-5: 0° 含表线+暗边直页不误旋到 ±10°；灰底老化纸（bg=185）倾斜 -6.5° 可准确检出
+    straight_table = Image.new("RGB", (800, 1000), (255, 255, 255))
+    st_draw = ImageDraw.Draw(straight_table)
+    st_draw.rectangle([0, 0, 25, 1000], fill=(120, 120, 120))
+    for y in range(100, 850, 55):
+        st_draw.line([80, y, 720, y], fill=(30, 30, 30), width=2)
+        st_draw.text((100, y + 10), "Row content 12345.67 table cell data", fill=(20, 20, 20))
+    assert estimate_skew_angle(straight_table) == 0.0
+    assert probe_pil_skew_angle(straight_table) == (0.0, False)
+
+    gray_aged = Image.new("RGB", (800, 900), (185, 185, 185))
+    ga_draw = ImageDraw.Draw(gray_aged)
+    cjk_font = _load_cjk_font(34)
+    for y in range(100, 800, 60):
+        ga_draw.text((80, y), "中文测试老化灰度纸张扫描文档第一行内容", fill=(35, 35, 35), font=cjk_font)
+    gray_tilted = gray_aged.rotate(6.5, resample=Image.Resampling.BICUBIC, expand=True, fillcolor=(185, 185, 185))
+    est_local = estimate_skew_angle(gray_tilted)
+    est_probe, probe_needs = probe_pil_skew_angle(gray_tilted)
+    assert abs(est_local - 6.5) <= 1.0
+    assert probe_needs is True
+    assert abs(est_probe - 6.5) <= 1.0
+
+    # P1-10: app.state.vision_registry 显式为空时 /v1/documents/upload-capabilities 返 vision_available=False
+    class _FakeState:
+        settings = BaseConfig(ENV="test", VISION_LOCAL_OCR_ENABLED=True)
+        vision_registry = VisionProviderRegistry([])
+
+    class _FakeApp:
+        state = _FakeState()
+
+    fake_req = Request({"type": "http", "method": "GET", "path": "/v1/documents/upload-capabilities", "headers": [], "app": _FakeApp()})
+    scope = TenantScope(tenant_id="t1", kb_id="kb1", authorized_kb_ids=frozenset({"kb1"}))
+    resp = asyncio.run(read_upload_capabilities(fake_req, scope))
+    import json as _json
+
+    payload = _json.loads(bytes(resp.body).decode("utf-8"))
+    assert payload["data"]["vision_available"] is False
+
+    # P2-7: 同时存在远端与 local_ocr 时 list_kinds() 排除 LOCAL_OCR
+    mixed_reg = VisionProviderRegistry([PaddleOCRProvider(base_url="http://paddle.internal"), LocalRapidOCRProvider()])
+    assert mixed_reg.list_kinds() == [VisionProviderKind.PADDLEOCR]

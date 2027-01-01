@@ -1378,7 +1378,7 @@ class LocalRapidOCRProvider:
             raise VisionProviderUnavailableError(f"本地 CPU RapidOCR 模型文件缺失或不可用: {exc}") from exc
         except VisionProviderError:
             raise
-        except (OSError, RuntimeError, ValueError) as exc:
+        except Exception as exc:
             raise VisionProviderError(f"本地 CPU RapidOCR 推理失败: {exc}") from exc
 
         blocks = [
@@ -1705,7 +1705,10 @@ class VisionProviderRegistry:
         return self._providers.get(kind)
 
     def list_kinds(self) -> list[VisionProviderKind]:
-        """返回已注册的视觉解析提供方类型列表。"""
+        """返回生效的视觉解析提供方类型列表（存在任意远端 GPU 提供方时排除 ``LOCAL_OCR``）。"""
+        has_remote = any(kind in self._providers for kind in (VisionProviderKind.PADDLEOCR, VisionProviderKind.MINERU, VisionProviderKind.QWEN_VLM))
+        if has_remote:
+            return [kind for kind in self._providers if kind != VisionProviderKind.LOCAL_OCR]
         return list(self._providers.keys())
 
     @property
@@ -2096,7 +2099,7 @@ class VisionProviderRegistry:
         has_red_seal: bool = False,
         needs_deskew: bool = False,
     ) -> VisionPageResult:
-        """按四态路由与页面缓存识别单页图像（``parse_page_with_fallback`` 的语义入口）。"""
+        """按五态路由与页面缓存识别单页图像（``parse_page_with_fallback`` 的语义入口）。"""
         return await self.parse_page_with_fallback(
             image_bytes,
             page_no=page_no,
@@ -2124,7 +2127,7 @@ class VisionProviderRegistry:
         has_red_seal: bool = False,
         needs_deskew: bool = False,
     ) -> VisionPageResult:
-        """按四态路由链与独立分舱 QoS 依次解析单页图像，支持缓存命中与低置信度/异常降级回退。"""
+        """按五态路由链与独立分舱 QoS 依次解析单页图像，支持缓存命中与低置信度/异常降级回退。"""
         if not self.is_available():
             raise CustomException(
                 status_code=422,

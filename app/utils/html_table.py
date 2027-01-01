@@ -12,8 +12,9 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+import numpy as np
 from lxml import html as lxml_html
-from PIL import Image
+from PIL import Image, ImageOps
 
 
 def _parse_positive_span(raw_val: Any) -> int:
@@ -569,7 +570,7 @@ def table_grid_from_rows_and_meta(
 
 
 def fade_red_seal_for_ocr(image_bytes: bytes) -> bytes:
-    """轻量白底浅红印泥淡化掩码（纯 Pillow RGB 通道分离，零 OpenCV/NumPy 依赖）。
+    """轻量白底浅红印泥淡化掩码（EXIF 纠偏 + NumPy 向量化 RGB 通道分离）。
 
     在红章压盖黑字/表线的纯 OCR 场景下，将强红色像素（高 R、低 G/B）替换为接近纸底的浅灰白，
     同时完整保留黑色印刷文字与表格线框。
@@ -578,34 +579,23 @@ def fade_red_seal_for_ocr(image_bytes: bytes) -> bytes:
         return image_bytes
     try:
         with Image.open(io.BytesIO(image_bytes)) as img:
-            rgb = img.convert("RGB")
-            r_band, g_band, b_band = rgb.split()
-            r_data = bytearray(r_band.tobytes())
-            g_data = bytearray(g_band.tobytes())
-            b_data = bytearray(b_band.tobytes())
-            changed = False
-            for idx in range(len(r_data)):
-                rv = r_data[idx]
-                gv = g_data[idx]
-                bv = b_data[idx]
-                # 判定高饱和红印泥像素：红色显著高于绿蓝通道，且非深黑印刷文字
-                if rv >= 140 and (rv - gv) >= 55 and (rv - bv) >= 55 and max(gv, bv) < 175:
-                    # 用接近背景的亮通道回填，淡化红章同时避免破坏邻近笔画
-                    lifted = min(255, int(rv * 0.92 + 20))
-                    r_data[idx] = lifted
-                    g_data[idx] = lifted
-                    b_data[idx] = lifted
-                    changed = True
-            if not changed:
+            transposed = ImageOps.exif_transpose(img)
+            rgb = transposed.convert("RGB")
+            arr = np.asarray(rgb, dtype=np.uint8)
+            r = arr[:, :, 0].astype(np.int16)
+            g = arr[:, :, 1].astype(np.int16)
+            b = arr[:, :, 2].astype(np.int16)
+            # 判定高饱和红印泥像素：红色显著高于绿蓝通道，且非深黑印刷文字
+            mask = (r >= 140) & ((r - g) >= 55) & ((r - b) >= 55) & (np.maximum(g, b) < 175)
+            if not bool(mask.any()):
                 return image_bytes
-            merged = Image.merge(
-                "RGB",
-                (
-                    Image.frombytes("L", rgb.size, bytes(r_data)),
-                    Image.frombytes("L", rgb.size, bytes(g_data)),
-                    Image.frombytes("L", rgb.size, bytes(b_data)),
-                ),
-            )
+            out_arr = arr.copy()
+            # 用接近背景的亮通道回填，淡化红章同时避免破坏邻近笔画
+            lifted = np.minimum(255, (r[mask].astype(np.float32) * 0.92 + 20.0).astype(np.int32)).astype(np.uint8)
+            out_arr[mask, 0] = lifted
+            out_arr[mask, 1] = lifted
+            out_arr[mask, 2] = lifted
+            merged = Image.fromarray(out_arr, mode="RGB")
             out = io.BytesIO()
             merged.save(out, format="PNG")
             return out.getvalue()
