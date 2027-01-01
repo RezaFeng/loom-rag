@@ -13,7 +13,7 @@ from unittest.mock import patch
 import pikepdf
 import pytest
 
-from app.core.config import BaseConfig
+from app.core.config import BaseConfig, get_config
 from app.core.enums import ContentLayer
 from app.documents import decoders, pdf_onnx
 from app.documents.decoders import decode_pdf
@@ -22,12 +22,20 @@ from app.documents.pdf_onnx import (
     extract_native_table_spans_from_pdfium,
     get_layout_engine,
     get_table_engine,
+    reconstruct_native_digital_table_grid,
     resolve_layout_model_path,
     resolve_table_model_path,
 )
 from tests.fixtures.pdf_builders import build_pdf_with_vector_table
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+@pytest.fixture(autouse=True)
+def _enable_pdf_onnx_for_module(monkeypatch: pytest.MonkeyPatch) -> None:
+    """本文件专测 ONNX PDF 解析管线，显式开启 PDF_ONNX_LAYOUT_ENABLED。"""
+    monkeypatch.setenv("PDF_ONNX_LAYOUT_ENABLED", "true")
+    get_config.cache_clear()
 
 
 def _make_pdf_bytes(page_streams: list[str], *, width: int = 600, height: int = 800) -> bytes:
@@ -479,3 +487,164 @@ def test_pr27_p2_decode_pdf_closes_handles_on_render_exception(monkeypatch: pyte
     assert events.count("textpage.close") == 2
     assert events.count("page.close") == 2
     assert events.count("doc.close") == 1
+
+
+def test_pr27_default_pdf_onnx_enabled_when_env_unset(monkeypatch: pytest.MonkeyPatch) -> None:
+    """生产默认配置（未设环境变量时）必须保持 PDF_ONNX_LAYOUT_ENABLED=True。"""
+    monkeypatch.delenv("PDF_ONNX_LAYOUT_ENABLED", raising=False)
+    assert BaseConfig(_env_file=None).PDF_ONNX_LAYOUT_ENABLED is True
+
+
+def test_pr27_aside_text_margin_demotion_and_mid_page_protection() -> None:
+    """页边 aside_text（x1<=150 或 x0>=850）归入 FURNITURE，页面中部 aside_text 保留在 BODY。"""
+    pdf_bytes = _make_pdf_bytes(
+        [
+            "\n".join(
+                [
+                    "0 1 -1 0 36 300 Tm /F1 10 Tf (arXiv:1810.04805v2) Tj",
+                    "BT /F1 11 Tf 180 650 Td (Abstract body text remains clean.) Tj ET",
+                    "BT /F1 10 Tf 200 450 Td (Mid-page callout note stays in body.) Tj ET",
+                    "0 1 -1 0 560 320 Tm /F1 10 Tf (BindingMarginStamp) Tj",
+                ],
+            ),
+        ],
+    )
+    regions = [
+        LayoutRegion(label="aside_text", bbox_norm=[20, 400, 90, 680], bbox_px=(0, 0, 100, 100), score=0.94),
+        LayoutRegion(label="aside_text", bbox_norm=[300, 400, 700, 470], bbox_px=(0, 0, 100, 100), score=0.92),
+        LayoutRegion(label="aside_text", bbox_norm=[900, 400, 960, 660], bbox_px=(0, 0, 100, 100), score=0.91),
+    ]
+    with patch.object(decoders, "detect_pdf_page_layout", return_value=regions):
+        dom = decode_pdf(pdf_bytes)
+    body_text = "\n".join(n.text for n in dom.root_nodes if n.layer == ContentLayer.BODY)
+    furn_text = "\n".join(n.text for n in dom.root_nodes if n.layer == ContentLayer.FURNITURE)
+    assert "arXiv:1810.04805v2" in furn_text
+    assert "BindingMarginStamp" in furn_text
+    assert "arXiv:1810.04805v2" not in body_text
+    assert "BindingMarginStamp" not in body_text
+    assert "Abstract body text remains clean." in body_text
+    assert "Mid-page callout note stays in body." in body_text
+
+
+def test_pr27_rotated_table_text_ccw_and_cw_intact() -> None:
+    """PR27 P2-5: 90°/270° 旋转表内标签按阅读方向完整聚合成词，不拆成逆序单字。"""
+    import pypdfium2
+
+    pdf_bytes = _make_pdf_bytes(
+        [
+            "\n".join(
+                [
+                    "BT /F1 10 Tf 1 0 0 1 120 600 Tm (NormalValue) Tj ET",
+                    "BT /F1 10 Tf 0 1 -1 0 60 520 Tm (RotatedLabel) Tj ET",
+                    "BT /F1 10 Tf 0 -1 1 0 500 620 Tm (DownLabel) Tj ET",
+                ],
+            ),
+        ],
+    )
+    doc = pypdfium2.PdfDocument(pdf_bytes)
+    try:
+        page = doc[0]
+        pw, ph = page.get_size()
+        tp = page.get_textpage()
+        try:
+            _boxes, texts = extract_native_table_spans_from_pdfium(
+                tp,
+                page_width=pw,
+                page_height=ph,
+                crop_bbox_norm=[0, 0, 1000, 1000],
+                crop_width=600,
+                crop_height=800,
+            )
+        finally:
+            tp.close()
+            page.close()
+    finally:
+        doc.close()
+
+    assert "NormalValue" in texts
+    assert "RotatedLabel" in texts
+    assert "DownLabel" in texts
+    assert "l" not in texts
+    assert "R" not in texts
+
+
+def test_pr27_native_column_track_grid_multirow_and_slanet_fallback() -> None:
+    r"""PR27 P2-3: 原生列轨道重建精准对齐多词标签、多列数值、跨列标题与 \\multirow{2}，失败时回退 SLANet_plus。"""
+    import pypdfium2
+
+    pdf_bytes = _make_pdf_bytes(
+        [
+            "\n".join(
+                [
+                    "BT /F1 10 Tf 70 680 Td (Model) Tj ET",
+                    "BT /F1 10 Tf 230 680 Td (Jeopardy) Tj ET",
+                    "BT /F1 10 Tf 360 680 Td (Label Acc.) Tj ET",
+                    "BT /F1 9 Tf 205 664 Td (B-1) Tj ET",
+                    "BT /F1 9 Tf 265 664 Td (QB-1) Tj ET",
+                    "BT /F1 9 Tf 345 664 Td (FVR3) Tj ET",
+                    "BT /F1 9 Tf 410 664 Td (FVR2) Tj ET",
+                    "BT /F1 9 Tf 70 644 Td (OpenAI GPT) Tj ET",
+                    "BT /F1 9 Tf 205 644 Td (15.1) Tj ET",
+                    "BT /F1 9 Tf 265 644 Td (19.7) Tj ET",
+                    "BT /F1 9 Tf 345 644 Td (64.0) Tj ET",
+                    "BT /F1 9 Tf 410 644 Td (81.1) Tj ET",
+                    "BT /F1 9 Tf 70 624 Td (RAG better) Tj ET",
+                    "BT /F1 9 Tf 205 624 Td (17.3) Tj ET",
+                    "BT /F1 9 Tf 265 624 Td (22.2) Tj ET",
+                    # 骑缝中间行（multirow=2）
+                    "BT /F1 9 Tf 345 614 Td (72.5) Tj ET",
+                    "BT /F1 9 Tf 410 614 Td (89.5) Tj ET",
+                    "BT /F1 9 Tf 70 604 Td (RAG-Seq.) Tj ET",
+                    "BT /F1 9 Tf 205 604 Td (14.7) Tj ET",
+                    "BT /F1 9 Tf 265 604 Td (21.4) Tj ET",
+                ],
+            ),
+        ],
+    )
+    doc = pypdfium2.PdfDocument(pdf_bytes)
+    try:
+        page = doc[0]
+        pw, ph = page.get_size()
+        tp = page.get_textpage()
+        try:
+            grid = reconstruct_native_digital_table_grid(
+                tp,
+                page_width=pw,
+                page_height=ph,
+                table_bbox_norm=[80, 120, 800, 280],
+                page_no=1,
+            )
+        finally:
+            tp.close()
+            page.close()
+    finally:
+        doc.close()
+
+    assert grid is not None
+    assert (grid.num_rows, grid.num_cols) == (5, 5)
+    rows = grid.to_expanded_rows()
+    assert rows[2] == ["OpenAI GPT", "15.1", "19.7", "64.0", "81.1"]
+    assert rows[3] == ["RAG better", "17.3", "22.2", "72.5", "89.5"]
+    assert rows[4] == ["RAG-Seq.", "14.7", "21.4", "72.5", "89.5"]
+    cell_map = {(c.row, c.col): c for c in grid.cells}
+    assert cell_map[(3, 3)].row_span == 2
+    assert cell_map[(3, 4)].row_span == 2
+    assert cell_map[(0, 1)].col_span == 2
+    assert cell_map[(0, 3)].col_span == 2
+
+    # 当原生列轨道重建返回 None 时，decode_pdf 仍必须回退调用 SLANet_plus
+    regions = [LayoutRegion(label="table", bbox_norm=[80, 120, 800, 280], bbox_px=(0, 0, 100, 100), score=0.90)]
+    slanet_called = 0
+
+    def _fake_slanet(*args: Any, **kwargs: Any) -> Any:
+        nonlocal slanet_called
+        slanet_called += 1
+        return None
+
+    with (
+        patch.object(decoders, "detect_pdf_page_layout", return_value=regions),
+        patch.object(decoders, "reconstruct_native_digital_table_grid", return_value=None),
+        patch.object(decoders, "extract_table_grid_with_slanet", side_effect=_fake_slanet),
+    ):
+        decode_pdf(pdf_bytes)
+    assert slanet_called == 1

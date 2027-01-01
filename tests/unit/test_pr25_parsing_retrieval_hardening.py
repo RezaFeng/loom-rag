@@ -19,6 +19,7 @@ from app.components.parsing import (
     _stitch_cross_page_tables,
     build_ingest_handlers,
 )
+from app.core.config import get_config
 from app.core.enums import BBoxPrecision, ContentLayer
 from app.documents.chunker import chunk_unified_dom
 from app.documents.decoders import (
@@ -294,8 +295,10 @@ def test_pr25_ac01_xy_cut_two_column_hanging_indent_watermark_and_superscript() 
 # ---------------------------------------------------------------------------
 
 
-def test_pr25_ac02_cross_page_table_stitching_prov_boxes_and_three_line_table() -> None:
+def test_pr25_ac02_cross_page_table_stitching_prov_boxes_and_three_line_table(monkeypatch: pytest.MonkeyPatch) -> None:
     """PR25-AC02: 多级表头剥离、2 页孤立页码不打断、贴边无表头续表、同页不误拼、跨页 prov_boxes 与三线表。"""
+    monkeypatch.setenv("PDF_ONNX_LAYOUT_ENABLED", "true")
+    get_config.cache_clear()
     # 1) 共享最长公共表头行数计算（含 2 级复合表头识别 + 防吞跨页相同首条数据行）
     assert (
         count_common_leading_header_rows(

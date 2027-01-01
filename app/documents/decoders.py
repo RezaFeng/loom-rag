@@ -43,6 +43,7 @@ from app.documents.pdf_onnx import (
     detect_pdf_page_layout,
     extract_native_table_spans_from_pdfium,
     extract_table_grid_with_slanet,
+    reconstruct_native_digital_table_grid,
 )
 from app.pipelines.contracts import DocumentPage, DOMNode, MediaAsset, SourceRef, UnifiedDOM
 from app.utils.html_table import TableCellSpec, TableGrid, parse_html_table_to_grid
@@ -1706,9 +1707,12 @@ def decode_pdf(raw_bytes: bytes) -> UnifiedDOM:
                         furniture_regions = [
                             r
                             for r in layout_regions
-                            if r.label in {"header", "footer", "header_image", "footer_image", "number"}
-                            and r.score >= 0.50
-                            and (r.bbox_norm[3] <= 150 or r.bbox_norm[1] >= 850)
+                            if (
+                                r.label in {"header", "footer", "header_image", "footer_image", "number"}
+                                and r.score >= 0.50
+                                and (r.bbox_norm[3] <= 150 or r.bbox_norm[1] >= 850)
+                            )
+                            or (r.label == "aside_text" and r.score >= 0.50 and (r.bbox_norm[2] <= 150 or r.bbox_norm[0] >= 850))
                         ]
                         caption_or_table_regions = [r for r in layout_regions if r.label in {"table", "figure_title"}]
 
@@ -1749,8 +1753,20 @@ def decode_pdf(raw_bytes: bytes) -> UnifiedDOM:
                             if iou >= 0.45 or cover >= 0.50:
                                 covered = True
                                 break
-                        if not covered:
-                            pending_slanet_regions.append(tbl_region)
+                        if covered:
+                            continue
+                        if textpage is not None and page_width > 0 and page_height > 0:
+                            native_grid = reconstruct_native_digital_table_grid(
+                                textpage,
+                                page_width=page_width,
+                                page_height=page_height,
+                                table_bbox_norm=tbl_region.bbox_norm,
+                                page_no=page_no,
+                            )
+                            if native_grid is not None:
+                                table_records.append((native_grid, list(tbl_region.bbox_norm)))
+                                continue
+                        pending_slanet_regions.append(tbl_region)
 
                     if pending_slanet_regions and pdfium_page is not None and textpage is not None and page_width > 0 and page_height > 0:
                         bitmap_150 = pdfium_page.render(scale=150.0 / 72.0)

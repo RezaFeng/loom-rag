@@ -19,9 +19,10 @@ from tests.fakes import DeterministicEmbeddingGateway, InMemoryHybridVectorStore
 
 @pytest.fixture(autouse=True)
 def isolated_rustfs_local_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
-    """为每个测试隔离 RUSTFS_LOCAL_DIR 临时目录，避免污染仓库根目录 .loom_storage/。"""
+    """为每个测试隔离 RUSTFS_LOCAL_DIR 并默认关闭 ONNX PDF 版面推理（解析测试按需显式开启）。"""
     storage_dir = tmp_path / "loom_storage"
     monkeypatch.setenv("RUSTFS_LOCAL_DIR", str(storage_dir))
+    monkeypatch.setenv("PDF_ONNX_LAYOUT_ENABLED", "false")
     config_module.get_config.cache_clear()
     try:
         yield storage_dir
