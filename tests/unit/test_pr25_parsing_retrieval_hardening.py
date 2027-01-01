@@ -19,7 +19,6 @@ from app.components.parsing import (
     _stitch_cross_page_tables,
     build_ingest_handlers,
 )
-from app.core.config import get_config
 from app.core.enums import BBoxPrecision, ContentLayer
 from app.documents.chunker import chunk_unified_dom
 from app.documents.decoders import (
@@ -295,10 +294,8 @@ def test_pr25_ac01_xy_cut_two_column_hanging_indent_watermark_and_superscript() 
 # ---------------------------------------------------------------------------
 
 
-def test_pr25_ac02_cross_page_table_stitching_prov_boxes_and_three_line_table(monkeypatch: pytest.MonkeyPatch) -> None:
-    """PR25-AC02: 多级表头剥离、2 页孤立页码不打断、贴边无表头续表、同页不误拼、跨页 prov_boxes 与三线表。"""
-    monkeypatch.setenv("PDF_ONNX_LAYOUT_ENABLED", "true")
-    get_config.cache_clear()
+def test_pr25_ac02_cross_page_table_stitching_prov_boxes_and_three_line_table() -> None:
+    """PR25-AC02: 多级表头剥离、2 页孤立页码不打断、贴边无表头续表、同页不误拼与跨页 prov_boxes（三线表由 test_pr27_pdf_onnx.py 覆盖）。"""
     # 1) 共享最长公共表头行数计算（含 2 级复合表头识别 + 防吞跨页相同首条数据行）
     assert (
         count_common_leading_header_rows(
@@ -443,35 +440,6 @@ def test_pr25_ac02_cross_page_table_stitching_prov_boxes_and_three_line_table(mo
     edge_tables = [n for n in edge_dom.root_nodes if n.kind == "table"]
     assert len(edge_tables) == 2
     assert len(edge_tables[0].table_grid.to_expanded_rows()) == 4  # type: ignore[union-attr]
-
-    # 5) 受控三线表（仅 3 条宽水平线、零竖线）局部提取成功，且表外段落不被误判为表
-    three_line_pdf = _make_pdf_bytes(
-        [
-            "\n".join(
-                [
-                    "BT /F1 11 Tf 60 720 Td (Introductory prose paragraph outside table.) Tj ET",
-                    "1 w",
-                    "60 640 m 540 640 l S",
-                    "BT /F1 11 Tf 80 622 Td (Metric) Tj ET",
-                    "BT /F1 11 Tf 320 622 Td (Limit) Tj ET",
-                    "60 612 m 540 612 l S",
-                    "BT /F1 11 Tf 80 594 Td (Voltage) Tj ET",
-                    "BT /F1 11 Tf 320 594 Td (220kV) Tj ET",
-                    "BT /F1 11 Tf 80 576 Td (Current) Tj ET",
-                    "BT /F1 11 Tf 320 576 Td (1250A) Tj ET",
-                    "60 566 m 540 566 l S",
-                ],
-            ),
-        ],
-    )
-    decoded_3line = decode_pdf(three_line_pdf)
-    extracted_tables = [n for n in decoded_3line.root_nodes if n.kind == "table"]
-    extracted_paras = [n for n in decoded_3line.root_nodes if n.kind == "paragraph"]
-    assert len(extracted_tables) == 1
-    assert extracted_tables[0].table_grid is not None
-    assert extracted_tables[0].table_grid.num_rows >= 2
-    assert extracted_tables[0].table_grid.num_cols >= 2
-    assert any("Introductory prose paragraph" in p.text for p in extracted_paras)
 
 
 # ---------------------------------------------------------------------------

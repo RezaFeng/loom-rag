@@ -14,19 +14,37 @@ import pikepdf
 import pytest
 from alembic import command
 from alembic.config import Config
+from fastapi.testclient import TestClient
 from PIL import Image
 from sqlalchemy import select
 
 from app.components.parsing import _vision_page_result_to_resolved
-from app.core.enums import BBoxPrecision, ContentLayer
+from app.core.config import BaseConfig
+from app.core.custom_exception import CustomException, QoSDeferred
+from app.core.enums import BBoxPrecision, CircuitCompartment, CircuitState, ContentLayer, QoSPriority, VisionProviderKind
 from app.db import session as db_session
 from app.documents.decoders import slice_sub_pdf
 from app.documents.structure_analyzer import repair_dom_structure
 from app.documents.window_runner import _WindowedDOMAccumulator
+from app.integrations.model_gateway import ModelGatewayHTTPError
+from app.integrations.qos import (
+    CompartmentCircuitBreaker,
+    QoSGovernor,
+    WeightedLeaseSemaphore,
+    WindowedMinRttAimd,
+)
+from app.integrations.storage import RustFSClient
 from app.integrations.vision_spi import (
     MinerUProvider,
     PaddleOCRProvider,
+    QwenVlmFallbackProvider,
+    VisionBlock,
+    VisionPageResult,
     VisionProviderRegistry,
+    build_vision_cache_key,
+    compute_image_sha256,
+    escape_markdown_table_cell,
+    render_vision_table_markdown,
 )
 from app.models.document import KbChunkEvidence
 from app.pipelines.contracts import ChunkRecord, DocumentPage, DOMNode, SourceRef, UnifiedDOM
@@ -42,6 +60,7 @@ from tests.fakes.vision_fake import (
     paddle_layout_response,
     paddle_single_image_layout_response,
 )
+from tests.ingest_support import create_ingest_app
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -571,3 +590,264 @@ def test_alembic_0015_upgrade_backfill_and_downgrade_lossless(tmp_path: Path, mo
         ]
     finally:
         get_config.cache_clear()
+
+
+def _build_test_governor(*, failure_threshold: int = 2) -> QoSGovernor:
+    """构造用于单元测试的内存态 QoSGovernor 实例。"""
+    return QoSGovernor(
+        semaphore=WeightedLeaseSemaphore(total_capacity=12, reserved_p0=4, reserved_p1=4),
+        aimd=WindowedMinRttAimd(initial_window=4, min_window=1, max_window=4, throttle_lock_seconds=5.0),
+        circuit_breaker=CompartmentCircuitBreaker(failure_threshold=failure_threshold, recovery_timeout_seconds=30.0),
+    )
+
+
+def test_vision_registry_qos_acquire_success_failure_release_and_lifespan_wiring(
+    isolated_db: Path,
+    isolated_rustfs_local_dir: Path,
+) -> None:
+    """验证 VisionProviderRegistry 接入 QoSGovernor 的租约申请/释放、成功与失败记账，以及 lifespan 装配。"""
+    del isolated_db
+
+    async def _run() -> None:
+        governor = _build_test_governor(failure_threshold=2)
+        observed_active_leases: list[int] = []
+
+        def _ok_transport(_payload: dict[str, Any]) -> dict[str, Any]:
+            # 调用进行中应持有 PADDLEOCR 分舱租约，退出后必须释放
+            observed_active_leases.append(governor.semaphore.snapshot()["active_leases"])
+            return paddle_layout_response(
+                [[paddle_block("text", "Clean vision parsed content", [20, 20, 500, 100])]],
+            )
+
+        registry = VisionProviderRegistry(
+            providers=[PaddleOCRProvider(transport=_ok_transport)],
+            qos_governor=governor,
+        )
+
+        res = await registry.recognize_page(
+            b"\x89PNG\r\n\x1a\nQOS_OK_PAGE",
+            page_no=1,
+            priority=QoSPriority.P1_FASTTRACK,
+            use_cache=False,
+        )
+        assert res.plain_text() == "Clean vision parsed content"
+        assert observed_active_leases == [1]
+        assert governor.semaphore.snapshot()["active_leases"] == 0
+        assert governor.aimd.base_rtt is not None
+        assert governor.circuit_breaker.get_state(CircuitCompartment.VISION_PADDLEOCR) == CircuitState.CLOSED
+
+        # 1. 首次 P2_BULK 命中 429：记录失败、触发离线冷却，且不泄漏租约
+        throttle_calls = 0
+
+        def _throttle_transport(_payload: dict[str, Any]) -> dict[str, Any]:
+            nonlocal throttle_calls
+            throttle_calls += 1
+            raise ModelGatewayHTTPError(status_code=429, message="rate limited")
+
+        failing_registry = VisionProviderRegistry(
+            providers=[PaddleOCRProvider(transport=_throttle_transport)],
+            qos_governor=governor,
+        )
+        with pytest.raises(QoSDeferred, match="pool_cooldown"):
+            await failing_registry.recognize_page(
+                b"\x89PNG\r\n\x1a\nQOS_FAIL_PAGE",
+                page_no=1,
+                priority=QoSPriority.P2_BULK,
+                use_cache=False,
+            )
+        assert throttle_calls == 1
+        assert governor.semaphore.snapshot()["active_leases"] == 0
+        assert governor.aimd.is_in_cooldown() is True
+
+        # 冷却期内后续 P2_BULK 请求直接被 QoS 拒绝，不再触发底层调用
+        with pytest.raises(QoSDeferred, match="pool_cooldown"):
+            await failing_registry.recognize_page(
+                b"\x89PNG\r\n\x1a\nQOS_FAIL_PAGE_2",
+                page_no=1,
+                priority=QoSPriority.P2_BULK,
+                use_cache=False,
+            )
+        assert throttle_calls == 1
+
+        # 2. P1_FASTTRACK 不受批量冷却阻塞，服务限流单独计入 AIMD
+        with pytest.raises(QoSDeferred, match="pool_cooldown"):
+            await failing_registry.recognize_page(
+                b"\x89PNG\r\n\x1a\nQOS_FAIL_P1",
+                page_no=1,
+                priority=QoSPriority.P1_FASTTRACK,
+                use_cache=False,
+            )
+        assert throttle_calls == 2
+        assert governor.semaphore.snapshot()["active_leases"] == 0
+        assert governor.circuit_breaker.get_state(CircuitCompartment.VISION_PADDLEOCR) == CircuitState.CLOSED
+        for _ in range(2):
+            await governor.record_failure_async(CircuitCompartment.VISION_PADDLEOCR)
+        assert governor.circuit_breaker.get_state(CircuitCompartment.VISION_PADDLEOCR) == CircuitState.OPEN
+
+        # 熔断打开后即使提供方恢复正常，QoS 也应直接拒绝（不再调用底层传输）
+        called_while_open = 0
+
+        def _never_called(_payload: dict[str, Any]) -> dict[str, Any]:
+            nonlocal called_while_open
+            called_while_open += 1
+            return paddle_layout_response([[paddle_block("text", "should not run")]])
+
+        blocked_registry = VisionProviderRegistry(
+            providers=[PaddleOCRProvider(transport=_never_called)],
+            qos_governor=governor,
+        )
+        with pytest.raises(CustomException) as blocked_exc:
+            await blocked_registry.recognize_page(
+                b"\x89PNG\r\n\x1a\nQOS_BLOCKED_PAGE",
+                page_no=1,
+                priority=QoSPriority.P1_FASTTRACK,
+                use_cache=False,
+            )
+        assert blocked_exc.value.custom_code == 50201
+        assert called_while_open == 0
+
+    asyncio.run(_run())
+
+    # 验证 lifespan 启动时将同一 app.state.qos_governor 注入 ModelGatewayClient 与 VisionProviderRegistry
+    app = create_ingest_app(
+        BaseConfig(
+            ENV="test",
+            RUSTFS_LOCAL_DIR=str(isolated_rustfs_local_dir),
+            KB_VISION_PROVIDERS=["paddleocr"],
+        ),
+        inject_fakes=False,
+    )
+    with TestClient(app):
+        assert app.state.qos_governor is not None
+        assert app.state.model_gateway is not None
+        assert app.state.vision_registry is not None
+        assert app.state.model_gateway.qos_governor is app.state.qos_governor
+        assert app.state.vision_registry.qos_governor is app.state.qos_governor
+
+
+def test_vision_cache_key_isolation_prefer_layout_and_markdown_table_rendering(
+    isolated_rustfs_local_dir: Path,
+) -> None:
+    """验证 (provider_kind, model_ver, sha256, page_no) 缓存隔离、prefer_layout 透传与表格 Markdown 渲染转义。"""
+
+    async def _run() -> None:
+        storage = RustFSClient(enabled=False, local_dir=isolated_rustfs_local_dir)
+        png_buf = io.BytesIO()
+        Image.new("RGB", (64, 48), (245, 245, 245)).save(png_buf, format="PNG")
+        same_raw_bytes = png_buf.getvalue()
+        digest = compute_image_sha256(same_raw_bytes)
+
+        # 缓存键包含 provider_kind / model_ver / sha256 / page_no，且彼此严格隔离
+        k_p1_v1 = build_vision_cache_key(VisionProviderKind.PADDLEOCR, digest, page_no=1, model_ver="ocr-v1")
+        k_p2_v1 = build_vision_cache_key(VisionProviderKind.PADDLEOCR, digest, page_no=2, model_ver="ocr-v1")
+        k_p1_v2 = build_vision_cache_key(VisionProviderKind.PADDLEOCR, digest, page_no=1, model_ver="ocr-v2")
+        k_mineru_p1_v1 = build_vision_cache_key(VisionProviderKind.MINERU, digest, page_no=1, model_ver="ocr-v1")
+        assert len({k_p1_v1, k_p2_v1, k_p1_v2, k_mineru_p1_v1}) == 4
+        assert "ocr-v1" in k_p1_v1
+        assert "_p1.json" in k_p1_v1
+        assert "_p2.json" in k_p2_v1
+
+        calls: list[dict[str, Any]] = []
+
+        def _paddle_transport(payload: dict[str, Any]) -> dict[str, Any]:
+            calls.append(payload)
+            call_idx = len(calls)
+            return paddle_layout_response(
+                [[paddle_block("text", f"paddle-call{call_idx}", [30, 30, 600, 150])]],
+            )
+
+        mineru_client = FakeMineruClient(
+            lambda call_idx, _img: [
+                {
+                    "type": "text",
+                    "bbox": [0.1, 0.1, 0.9, 0.2],
+                    "angle": 0,
+                    "content": f"mineru-layout=True-call{call_idx}",
+                },
+            ],
+        )
+
+        def _vlm_transport(_payload: dict[str, Any]) -> dict[str, Any]:
+            return {"choices": [{"message": {"content": "fallback"}}]}
+
+        registry = VisionProviderRegistry(
+            providers=[
+                PaddleOCRProvider(transport=_paddle_transport, model_ver="ocr-v1"),
+                MinerUProvider(mineru_client=mineru_client, model_ver="mineru-v2"),
+                QwenVlmFallbackProvider(transport=_vlm_transport),
+            ],
+            storage=storage,
+        )
+
+        # 相同原始字节（不拼接 #page=N 破坏字节流），page_no=1 与 page_no=2 必须隔离缓存
+        r_p1 = await registry.recognize_page(same_raw_bytes, page_no=1, use_cache=True)
+        r_p2 = await registry.recognize_page(same_raw_bytes, page_no=2, use_cache=True)
+        assert r_p1.cached is False
+        assert r_p2.cached is False
+        assert r_p1.plain_text() != r_p2.plain_text()
+        assert base64.b64decode(calls[0]["file"]) == same_raw_bytes
+        assert base64.b64decode(calls[1]["file"]) == same_raw_bytes
+        assert calls[0]["fileType"] == 1
+        assert calls[0]["visualize"] is False
+
+        # 再次读取 page_no=1 命中缓存，且指定不同 model_ver 时必须未命中并重新解析
+        r_p1_hit = await registry.recognize_page(same_raw_bytes, page_no=1, use_cache=True)
+        assert r_p1_hit.cached is True
+        assert r_p1_hit.plain_text() == r_p1.plain_text()
+        assert len(calls) == 2
+
+        r_p1_new_ver = await registry.recognize_page(same_raw_bytes, page_no=1, model_ver="ocr-v2", use_cache=True)
+        assert r_p1_new_ver.cached is False
+        assert len(calls) == 3
+
+        # prefer_layout=True 路由至 MinerU（mineru-vl-utils）并返回真实块级 bbox
+        layout_res = await registry.recognize_page(
+            same_raw_bytes,
+            page_no=1,
+            prefer_layout=True,
+            use_cache=False,
+        )
+        assert layout_res.provider_kind == VisionProviderKind.MINERU
+        assert "mineru-layout=True" in layout_res.plain_text()
+        assert layout_res.blocks[0].bbox == [100, 100, 900, 200]
+        assert len(mineru_client.calls) == 1
+
+    asyncio.run(_run())
+
+    # 验证视觉表格 Markdown 渲染保留 title 且转义单元格中的管道符 | -> \|
+    assert escape_markdown_table_cell("A | B\nC") == r"A \| B C"
+    table_dict = {
+        "title": "表 3-1 参数对照表",
+        "headers": ["指标名称", "取值范围 | 单位"],
+        "rows": [
+            ["吞吐量", "100 | 200 req/s"],
+            ["延迟", "P99 <= 50ms"],
+        ],
+    }
+    rendered_table = render_vision_table_markdown(table_dict)
+    assert "表 3-1 参数对照表" in rendered_table
+    assert r"取值范围 \| 单位" in rendered_table
+    assert r"100 \| 200 req/s" in rendered_table
+
+    page_res = VisionPageResult(
+        page_no=1,
+        blocks=[
+            VisionBlock(kind="paragraph", text="性能指标摘要", bbox=[20, 20, 800, 80]),
+            VisionBlock(
+                kind="table",
+                title="表 3-1 参数对照表",
+                table_rows=[
+                    ["指标名称", "取值范围 | 单位"],
+                    ["吞吐量", "100 | 200 req/s"],
+                    ["延迟", "P99 <= 50ms"],
+                ],
+                text=render_vision_table_markdown(table_dict),
+                bbox=[20, 100, 900, 400],
+            ),
+        ],
+        provider_kind=VisionProviderKind.MINERU,
+    )
+    rendered_md = page_res.to_markdown()
+    assert rendered_md.startswith("性能指标摘要")
+    assert "### 表 3-1 参数对照表" in rendered_md
+    assert r"| 吞吐量 | 100 \| 200 req/s |" in rendered_md

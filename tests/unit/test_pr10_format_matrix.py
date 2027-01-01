@@ -7,7 +7,9 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import io
+import struct
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -23,13 +25,17 @@ from app.core.custom_exception import CustomException
 from app.core.enums import BBoxPrecision, ContentLayer, VisionProviderKind
 from app.documents.chunker import chunk_unified_dom
 from app.documents.decoders import (
+    BoundedZipReader,
     DocumentFormat,
     decode_csv,
     decode_document,
     decode_html,
     decode_ofd,
+    decode_pdf,
     decode_text_or_markdown,
+    is_encrypted_ooxml_ole2,
     resolve_decoder_provenance,
+    sample_pdf_pages,
     validate_zip_archive_bounded,
 )
 from app.documents.precheck import precheck_upload, precheck_upload_file
@@ -927,3 +933,252 @@ def test_extract_structured_tables_preserves_literal_caret_in_parquet() -> None:
     res = execute_table_query(payload, {"filters": [{"column": "符号", "op": "eq", "value": "^"}], "limit": 5})
     assert res["total_matched_rows"] == 20
     assert all(row["符号"] == "^" for row in res["rows"])
+
+
+def _build_minimal_docx(body_text: str) -> bytes:
+    """构造最小合法 DOCX 压缩包字节流。"""
+    from tests.fixtures.office_builders import build_minimal_docx
+
+    return build_minimal_docx(body_text)
+
+
+def _build_zip_with_encrypted_flag(entry_name: str = "word/document.xml") -> bytes:
+    """构造带加密标记位（flag_bits & 0x1）的 ZIP 容器字节流。"""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr(entry_name, b"ciphertext-payload")
+    raw = bytearray(buf.getvalue())
+
+    # 置位本地文件头 (PK\x03\x04) offset +6 的 general purpose bit flag bit 0
+    lfh = raw.find(b"PK\x03\x04")
+    assert lfh != -1
+    lfh_flags = struct.unpack_from("<H", raw, lfh + 6)[0]
+    struct.pack_into("<H", raw, lfh + 6, lfh_flags | 0x0001)
+
+    # 置位中央目录头 (PK\x01\x02) offset +8 的 general purpose bit flag bit 0
+    cdh = raw.find(b"PK\x01\x02")
+    assert cdh != -1
+    cdh_flags = struct.unpack_from("<H", raw, cdh + 8)[0]
+    struct.pack_into("<H", raw, cdh + 8, cdh_flags | 0x0001)
+    return bytes(raw)
+
+
+def _build_incompressible_bytes(size: int) -> bytes:
+    """生成不可压缩的确定性伪随机字节流，用于测试累计解压字节上限而非压缩比上限。"""
+    chunks: list[bytes] = []
+    produced = 0
+    counter = 0
+    while produced < size:
+        digest = hashlib.sha256(f"block-{counter}".encode()).digest()
+        chunks.append(digest)
+        produced += len(digest)
+        counter += 1
+    return b"".join(chunks)[:size]
+
+
+def _build_pdf_with_objstm_and_tounicode() -> bytes:
+    """构造 PDF 1.5 对象流（/ObjStm）+ /ToUnicode CMap 的中文样本。"""
+    from tests.fixtures.pdf_builders import build_text_and_scan_pdf
+
+    base = build_text_and_scan_pdf([("系统规范 ABC12",)])
+    with pikepdf.open(io.BytesIO(base)) as pdf:
+        out = io.BytesIO()
+        pdf.save(out, object_stream_mode=pikepdf.ObjectStreamMode.generate, compress_streams=True)
+        return out.getvalue()
+
+
+def test_zip_bomb_ratio_total_bytes_spoofed_header_and_entry_limit() -> None:
+    """验证高压缩比、累计超限、伪造 file_size 头及超条目数 ZIP 炸弹均抛出 413/41302。"""
+    # 1. 高压缩比炸弹（2MB 零字节压缩后仅数 KB，压缩比 > 100x）
+    ratio_buf = io.BytesIO()
+    with zipfile.ZipFile(ratio_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("word/document.xml", b"0" * (2 * 1024 * 1024))
+    ratio_bomb = ratio_buf.getvalue()
+
+    with pytest.raises(CustomException) as ratio_exc:
+        precheck_upload(
+            ratio_bomb,
+            mime_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            max_upload_bytes=10 * 1024 * 1024,
+            vision_providers=[],
+            filename="bomb.docx",
+        )
+    assert ratio_exc.value.status_code == 413
+    assert ratio_exc.value.custom_code == 41302
+
+    with pytest.raises(CustomException) as decode_ratio_exc:
+        decode_document("bomb.docx", ratio_bomb)
+    assert decode_ratio_exc.value.status_code == 413
+    assert decode_ratio_exc.value.custom_code == 41302
+
+    # 2. 不可压缩大文件触发累计解压字节上限（低压缩比 ~1.0，排除压缩比路径）
+    incompressible = _build_incompressible_bytes(100_000)
+    large_zip_buf = io.BytesIO()
+    with zipfile.ZipFile(large_zip_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("payload.bin", incompressible)
+
+    with pytest.raises(CustomException) as size_exc:
+        precheck_upload(
+            large_zip_buf.getvalue(),
+            mime_type="application/zip",
+            max_upload_bytes=10 * 1024 * 1024,
+            vision_providers=[],
+            filename="oversize.zip",
+            max_zip_uncompressed_bytes=64 * 1024,
+            max_zip_compression_ratio=100.0,
+        )
+    assert size_exc.value.status_code == 413
+    assert size_exc.value.custom_code == 41302
+
+    # 3. 验证分块流式读取在声明 file_size 偏小时仍实时累加并在越界块立即中止，不耗尽后续流
+    small_buf = io.BytesIO()
+    with zipfile.ZipFile(small_buf, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("stream.bin", b"x" * 16)
+    chunks_served = 0
+
+    class _OverproducingStream(io.RawIOBase):
+        """模拟声明体积偏小但持续吐出超出上限解压块的恶意流。"""
+
+        def read(self, size: int = -1) -> bytes:
+            nonlocal chunks_served
+            del size
+            chunks_served += 1
+            return b"A" * 32_768
+
+    with BoundedZipReader(small_buf.getvalue(), max_uncompressed_bytes=50_000, max_compression_ratio=100_000.0) as stream_reader:
+        stream_reader._archive.open = lambda *_args, **_kwargs: _OverproducingStream()  # type: ignore[method-assign]
+        with pytest.raises(CustomException) as stream_exc:
+            stream_reader.read("stream.bin")
+    assert stream_exc.value.status_code == 413
+    assert stream_exc.value.custom_code == 41302
+    assert chunks_served == 2  # 32KB + 32KB > 50KB，第二块立即中止
+
+    # 4. 多条目累计未压缩字节超限
+    multi_buf = io.BytesIO()
+    with zipfile.ZipFile(multi_buf, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("a.txt", b"a" * 40_000)
+        zf.writestr("b.txt", b"b" * 40_000)
+    with pytest.raises(CustomException) as cum_exc, BoundedZipReader(multi_buf.getvalue(), max_uncompressed_bytes=60_000) as reader:
+        reader.read("a.txt")
+    assert cum_exc.value.status_code == 413
+    assert cum_exc.value.custom_code == 41302
+
+    # 5. 超条目数限制
+    many_buf = io.BytesIO()
+    with zipfile.ZipFile(many_buf, "w", compression=zipfile.ZIP_STORED) as zf:
+        for idx in range(12):
+            zf.writestr(f"f_{idx}.txt", b"ok")
+    with pytest.raises(CustomException) as entries_exc:
+        precheck_upload(
+            many_buf.getvalue(),
+            mime_type="application/zip",
+            max_upload_bytes=10 * 1024 * 1024,
+            vision_providers=[],
+            filename="many.zip",
+            max_zip_entries=10,
+        )
+    assert entries_exc.value.status_code == 413
+    assert entries_exc.value.custom_code == 41302
+
+    # 6. 正常 DOCX 通过预检并成功解码
+    ok_docx = _build_minimal_docx("这是一段包含超过三十个字符的正常通用技术文档正文内容示例。")
+    assert (
+        precheck_upload(
+            ok_docx,
+            mime_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            max_upload_bytes=10 * 1024 * 1024,
+            vision_providers=[],
+            filename="normal.docx",
+        )
+        == []
+    )
+    decoded = decode_document("normal.docx", ok_docx)
+    assert "正常通用技术文档正文内容示例" in decoded.full_text
+
+
+def test_encrypted_zip_and_encrypted_ooxml_ole2_raise_42202() -> None:
+    """验证加密 ZIP 条目与密码加密 OOXML OLE2 容器均准确返回 422/42202（ERR_DOC_ENCRYPTED）。"""
+    # 1. 加密 ZIP 条目
+    enc_zip = _build_zip_with_encrypted_flag("word/document.xml")
+    with pytest.raises(CustomException) as zip_pre_exc:
+        precheck_upload(
+            enc_zip,
+            mime_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            max_upload_bytes=10 * 1024 * 1024,
+            vision_providers=[],
+            filename="locked.docx",
+        )
+    assert zip_pre_exc.value.status_code == 422
+    assert zip_pre_exc.value.custom_code == 42202
+
+    with pytest.raises(CustomException) as zip_dec_exc:
+        decode_document("locked.docx", enc_zip)
+    assert zip_dec_exc.value.status_code == 422
+    assert zip_dec_exc.value.custom_code == 42202
+
+    # 2. 完整 OLE2 加密 OOXML 容器（EncryptionInfo + EncryptedPackage）
+    from tests.fixtures.office_builders import build_ole2_compound
+
+    enc_ole2_full = build_ole2_compound(
+        {
+            "EncryptionInfo": b"\x04\x00\x04\x00\x40\x00\x00\x00" + b"<encryption/>" * 40,
+            "EncryptedPackage": b"\x00" * 600,
+        },
+    )
+    assert is_encrypted_ooxml_ole2(enc_ole2_full) is True
+
+    with pytest.raises(CustomException) as ole2_pre_exc:
+        precheck_upload(
+            enc_ole2_full,
+            mime_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            max_upload_bytes=10 * 1024 * 1024,
+            vision_providers=[],
+            filename="password_protected.docx",
+        )
+    assert ole2_pre_exc.value.status_code == 422
+    assert ole2_pre_exc.value.custom_code == 42202
+
+    with pytest.raises(CustomException) as ole2_dec_exc:
+        decode_document("password_protected.docx", enc_ole2_full)
+    assert ole2_dec_exc.value.status_code == 422
+    assert ole2_dec_exc.value.custom_code == 42202
+
+    with pytest.raises(CustomException) as ole2_docx_exc:
+        decode_document("password_protected.docx", enc_ole2_full)
+    assert ole2_docx_exc.value.status_code == 422
+    assert ole2_docx_exc.value.custom_code == 42202
+
+    # 3. 精简 OLE2 头 + UTF-16LE 目录名称标记
+    minimal_ole2_enc = (
+        b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\x00" * 64 + "EncryptionInfo".encode("utf-16-le") + b"\x00" * 16 + "EncryptedPackage".encode("utf-16-le")
+    )
+    assert is_encrypted_ooxml_ole2(minimal_ole2_enc) is True
+    with pytest.raises(CustomException) as min_exc:
+        precheck_upload(
+            minimal_ole2_enc,
+            mime_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            max_upload_bytes=10 * 1024 * 1024,
+            vision_providers=[],
+            filename="locked.xlsx",
+        )
+    assert min_exc.value.status_code == 422
+    assert min_exc.value.custom_code == 42202
+
+
+def test_pdf_decoder_parses_objstm_and_tounicode_cmap() -> None:
+    """验证标准库 PDF 解码器正确展开 PDF 1.5+ /ObjStm 并经由 /ToUnicode CMap 还原可读文本。"""
+    pdf_bytes = _build_pdf_with_objstm_and_tounicode()
+
+    decoded = decode_pdf(pdf_bytes)
+    assert decoded.is_encrypted is False
+    assert decoded.page_count == 1
+    assert "系统规范" in decoded.full_text
+    assert "ABC12" in decoded.full_text
+    assert decoded.pages[0].is_scan_page is False
+
+    sampled = sample_pdf_pages(pdf_bytes)
+    assert sampled.is_encrypted is False
+    assert sampled.total_pages == 1
+    assert sampled.digital_pages == 1
+    assert sampled.scan_pages == 0
+    assert sampled.sampled_pages[0].visible_chars >= 9

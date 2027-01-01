@@ -1,346 +1,446 @@
 # -*- coding: utf-8 -*-
-# @Time    : 2026-12-24 23:30:00
-# @Author  : yangyuexiong
-# @File    : test_stage3_runtime_fixes.py
-"""Stage 3 运行时、QoS、Outbox 局部重试死信、蓝绿零黑窗与发布事务原子性专项单元测试。"""
+# @File    : test_worker_and_outbox_runtime.py
+"""Worker 持久化事件循环、Beat 调度、原子 CAS 失联回收、Outbox 位掩码/局部重试死信与发布事务回滚单元测试。"""
+
+from __future__ import annotations
 
 import asyncio
-import base64
-import io
 from copy import deepcopy
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
-from fastapi.testclient import TestClient
-from PIL import Image
 from sqlalchemy import select, update
 
-from app.core.config import BaseConfig
-from app.core.custom_exception import CustomException, QoSDeferred
+from app.core.custom_exception import CustomException
 from app.core.enums import (
-    CircuitCompartment,
-    CircuitState,
     DocumentIngestStatus,
     IngestRunStatus,
     OutboxEventType,
-    QoSPriority,
-    VisionProviderKind,
+    TransitionConflictKind,
 )
+from app.db import redis_client
 from app.db import session as db_session
-from app.integrations.model_gateway import ModelGatewayHTTPError
-from app.integrations.qos import (
-    CompartmentCircuitBreaker,
-    QoSGovernor,
-    WeightedLeaseSemaphore,
-    WindowedMinRttAimd,
-)
 from app.integrations.storage import RustFSClient
-from app.integrations.vision_spi import (
-    MinerUProvider,
-    PaddleOCRProvider,
-    QwenVlmFallbackProvider,
-    VisionBlock,
-    VisionPageResult,
-    VisionProviderRegistry,
-    build_vision_cache_key,
-    compute_image_sha256,
-    escape_markdown_table_cell,
-    render_vision_table_markdown,
-)
 from app.models.base import shanghai_now
 from app.models.document import KbDocBuild, KbDocument, KbIngestRun
 from app.models.outbox import KbOutboxEvent
 from app.models.release import KbBinding, KbRelease
 from app.pipelines.contracts import ChunkRecord
 from app.pipelines.templates import DEFAULT_RELEASE_DEFINITION
+from app.services.ingestion.transitions import (
+    accept_submission,
+    claim_run,
+    enqueue_due_retry,
+    reclaim_expired_attempt,
+    renew_lease_and_progress,
+)
 from app.services.publication.delivery import (
     MAX_OUTBOX_RETRIES,
     OUTBOX_STATUS_FAILED,
+    ack_outbox_target,
     claim_pending_outbox_batch,
     dispatch_single_outbox_event,
     enqueue_outbox_event,
+    has_outbox_target_bit,
+    is_outbox_target_completed,
 )
 from app.services.releases import ensure_default_binding, publish_kb_release
 from app.tasks import celery_app as celery_module
 from app.tasks import ingest_tasks
 from app.utils.uuid_tools import deterministic_uuid5, generate_uuid7
-from tests.fakes import FakeMineruClient, InMemoryHybridVectorStore, paddle_block, paddle_layout_response
-from tests.ingest_support import create_ingest_app, submit_with_test_worker
+from tests.fakes import DeterministicEmbeddingGateway, InMemoryHybridVectorStore
+from tests.fakes.docpack_helper import write_test_docpack
 
 
-def _build_test_governor(*, failure_threshold: int = 2) -> QoSGovernor:
-    """构造用于单元测试的内存态 QoSGovernor 实例。"""
-    return QoSGovernor(
-        semaphore=WeightedLeaseSemaphore(total_capacity=12, reserved_p0=4, reserved_p1=4),
-        aimd=WindowedMinRttAimd(initial_window=4, min_window=1, max_window=4, throttle_lock_seconds=5.0),
-        circuit_breaker=CompartmentCircuitBreaker(failure_threshold=failure_threshold, recovery_timeout_seconds=30.0),
-    )
+def test_run_in_worker_loop_reuses_loop_and_resets_on_shutdown(monkeypatch: pytest.MonkeyPatch) -> None:
+    """验证 run_in_worker_loop 在同进程多次调用复用同一事件循环，并在 shutdown 后干净关闭重置。"""
+    celery_module.close_worker_loop()
+    try:
+
+        async def _current_loop_id() -> int:
+            """返回当前运行事件循环的对象标识。"""
+            return id(asyncio.get_running_loop())
+
+        first_loop_id = celery_module.run_in_worker_loop(_current_loop_id())
+        second_loop_id = celery_module.run_in_worker_loop(_current_loop_id())
+        assert first_loop_id == second_loop_id
+
+        active_loop = celery_module.get_worker_loop()
+        assert id(active_loop) == first_loop_id
+        assert not active_loop.is_closed()
+
+        close_redis_mock = AsyncMock()
+        close_db_mock = AsyncMock()
+        monkeypatch.setattr(redis_client, "close_redis_connection_pool", close_redis_mock)
+        monkeypatch.setattr(db_session, "close_db", close_db_mock)
+
+        celery_module.on_worker_process_shutdown()
+
+        close_redis_mock.assert_awaited_once()
+        close_db_mock.assert_awaited_once()
+        assert active_loop.is_closed()
+        assert celery_module._WORKER_LOOP is None
+
+        # shutdown 后再次调用应懒创建新的可用事件循环
+        recreated_loop_id = celery_module.run_in_worker_loop(_current_loop_id())
+        assert recreated_loop_id != first_loop_id
+    finally:
+        celery_module.close_worker_loop()
 
 
-def test_vision_registry_qos_acquire_success_failure_release_and_lifespan_wiring(
-    isolated_db: Path,
-    isolated_rustfs_local_dir: Path,
-) -> None:
-    """验证 VisionProviderRegistry 接入 QoSGovernor 的租约申请/释放、成功与失败记账，以及 lifespan 装配。"""
+async def _accept_test_run(
+    *,
+    tenant_id: str = "tenant-s2",
+    kb_id: str = "kb-s2",
+    client_doc_id: str | None = None,
+) -> tuple[str, str]:
+    """在测试隔离数据库中通过正式 accept_submission 命令创建待入库文档与 QUEUED 任务。"""
+    key = client_doc_id or f"sub-{generate_uuid7()}"
+    async with db_session.AsyncSessionLocal() as db:
+        res = await accept_submission(
+            db,
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            submission_key=key,
+            request_digest=f"digest-{key}",
+            title="通用技术文档样本",
+            mime_type="application/pdf",
+            raw_sha256="c" * 64,
+            raw_object_key=f"raw/{key}.pdf",
+            release_code="default@1",
+            client_doc_id=key,
+        )
+        assert res.applied is True
+        assert res.data is not None
+        return res.data.doc_uid, res.data.run_uid
+
+
+def test_reconcile_stale_documents_skips_when_concurrent_heartbeat_renews(isolated_db: Path) -> None:
+    """验证并发 Worker 续约延长租约后，reclaim_expired_attempt 原子守卫拒绝回收并保持 RUNNING 状态。"""
     del isolated_db
 
     async def _run() -> None:
-        governor = _build_test_governor(failure_threshold=2)
-        observed_active_leases: list[int] = []
+        """认领任务后由 Worker 续约，验证在租约未过期前 reclaim_expired_attempt 被安全拒绝且不递增崩溃计数。"""
+        base_now = shanghai_now(naive=True)
+        _, run_uid = await _accept_test_run(client_doc_id="race-hb-doc")
 
-        def _ok_transport(_payload: dict[str, Any]) -> dict[str, Any]:
-            # 调用进行中应持有 PADDLEOCR 分舱租约，退出后必须释放
-            observed_active_leases.append(governor.semaphore.snapshot()["active_leases"])
-            return paddle_layout_response(
-                [[paddle_block("text", "Clean vision parsed content", [20, 20, 500, 100])]],
+        async with db_session.AsyncSessionLocal() as db:
+            claimed = await claim_run(
+                db,
+                tenant_id="tenant-s2",
+                kb_id="kb-s2",
+                run_uid=run_uid,
+                worker_owner="worker-a",
+                lease_ttl_seconds=60,
+                clock=lambda: base_now,
             )
+            assert claimed.applied is True
+            assert claimed.data is not None
+            build_uid = claimed.data.build_uid
 
-        registry = VisionProviderRegistry(
-            providers=[PaddleOCRProvider(transport=_ok_transport)],
-            qos_governor=governor,
-        )
-
-        res = await registry.recognize_page(
-            b"\x89PNG\r\n\x1a\nQOS_OK_PAGE",
-            page_no=1,
-            priority=QoSPriority.P1_FASTTRACK,
-            use_cache=False,
-        )
-        assert res.plain_text() == "Clean vision parsed content"
-        assert observed_active_leases == [1]
-        assert governor.semaphore.snapshot()["active_leases"] == 0
-        assert governor.aimd.base_rtt is not None
-        assert governor.circuit_breaker.get_state(CircuitCompartment.VISION_PADDLEOCR) == CircuitState.CLOSED
-
-        # 1. 首次 P2_BULK 命中 429：记录失败、触发离线冷却，且不泄漏租约
-        throttle_calls = 0
-
-        def _throttle_transport(_payload: dict[str, Any]) -> dict[str, Any]:
-            nonlocal throttle_calls
-            throttle_calls += 1
-            raise ModelGatewayHTTPError(status_code=429, message="rate limited")
-
-        failing_registry = VisionProviderRegistry(
-            providers=[PaddleOCRProvider(transport=_throttle_transport)],
-            qos_governor=governor,
-        )
-        with pytest.raises(QoSDeferred, match="pool_cooldown"):
-            await failing_registry.recognize_page(
-                b"\x89PNG\r\n\x1a\nQOS_FAIL_PAGE",
-                page_no=1,
-                priority=QoSPriority.P2_BULK,
-                use_cache=False,
+        renew_time = base_now + timedelta(seconds=50)
+        async with db_session.AsyncSessionLocal() as worker_db:
+            renewed = await renew_lease_and_progress(
+                worker_db,
+                tenant_id="tenant-s2",
+                kb_id="kb-s2",
+                run_uid=run_uid,
+                worker_owner="worker-a",
+                expected_epoch=1,
+                lease_ttl_seconds=60,
+                clock=lambda: renew_time,
             )
-        assert throttle_calls == 1
-        assert governor.semaphore.snapshot()["active_leases"] == 0
-        assert governor.aimd.is_in_cooldown() is True
+            assert renewed.applied is True
 
-        # 冷却期内后续 P2_BULK 请求直接被 QoS 拒绝，不再触发底层调用
-        with pytest.raises(QoSDeferred, match="pool_cooldown"):
-            await failing_registry.recognize_page(
-                b"\x89PNG\r\n\x1a\nQOS_FAIL_PAGE_2",
-                page_no=1,
-                priority=QoSPriority.P2_BULK,
-                use_cache=False,
+        # 原定 60s 到期点（base_now + 65s）已被续约延长至 base_now + 110s，因此回收必须被拒绝。
+        reconcile_time = base_now + timedelta(seconds=65)
+        async with db_session.AsyncSessionLocal() as reconcile_db:
+            reclaimed = await reclaim_expired_attempt(
+                reconcile_db,
+                tenant_id="tenant-s2",
+                kb_id="kb-s2",
+                run_uid=run_uid,
+                expected_epoch=1,
+                expected_build_uid=build_uid,
+                clock=lambda: reconcile_time,
             )
-        assert throttle_calls == 1
+            assert reclaimed.applied is False
+            assert reclaimed.conflict_kind == TransitionConflictKind.STATE_CONFLICT
 
-        # 2. P1_FASTTRACK 不受批量冷却阻塞，服务限流单独计入 AIMD
-        with pytest.raises(QoSDeferred, match="pool_cooldown"):
-            await failing_registry.recognize_page(
-                b"\x89PNG\r\n\x1a\nQOS_FAIL_P1",
-                page_no=1,
-                priority=QoSPriority.P1_FASTTRACK,
-                use_cache=False,
-            )
-        assert throttle_calls == 2
-        assert governor.semaphore.snapshot()["active_leases"] == 0
-        assert governor.circuit_breaker.get_state(CircuitCompartment.VISION_PADDLEOCR) == CircuitState.CLOSED
-        for _ in range(2):
-            await governor.record_failure_async(CircuitCompartment.VISION_PADDLEOCR)
-        assert governor.circuit_breaker.get_state(CircuitCompartment.VISION_PADDLEOCR) == CircuitState.OPEN
-
-        # 熔断打开后即使提供方恢复正常，QoS 也应直接拒绝（不再调用底层传输）
-        called_while_open = 0
-
-        def _never_called(_payload: dict[str, Any]) -> dict[str, Any]:
-            nonlocal called_while_open
-            called_while_open += 1
-            return paddle_layout_response([[paddle_block("text", "should not run")]])
-
-        blocked_registry = VisionProviderRegistry(
-            providers=[PaddleOCRProvider(transport=_never_called)],
-            qos_governor=governor,
-        )
-        with pytest.raises(CustomException) as blocked_exc:
-            await blocked_registry.recognize_page(
-                b"\x89PNG\r\n\x1a\nQOS_BLOCKED_PAGE",
-                page_no=1,
-                priority=QoSPriority.P1_FASTTRACK,
-                use_cache=False,
-            )
-        assert blocked_exc.value.custom_code == 50201
-        assert called_while_open == 0
+        async with db_session.AsyncSessionLocal() as verify_db:
+            after = (await verify_db.execute(select(KbIngestRun).where(KbIngestRun.run_uid == run_uid))).scalar_one()
+            assert after.run_status == IngestRunStatus.RUNNING.value
+            assert after.run_epoch == 1
+            assert after.crash_count == 0
+            assert after.heartbeat_time is not None
 
     asyncio.run(_run())
 
-    # 验证 lifespan 启动时将同一 app.state.qos_governor 注入 ModelGatewayClient 与 VisionProviderRegistry
-    app = create_ingest_app(
-        BaseConfig(
-            ENV="test",
-            RUSTFS_LOCAL_DIR=str(isolated_rustfs_local_dir),
-            KB_VISION_PROVIDERS=["paddleocr"],
-        ),
-        inject_fakes=False,
-    )
-    with TestClient(app):
-        assert app.state.qos_governor is not None
-        assert app.state.model_gateway is not None
-        assert app.state.vision_registry is not None
-        assert app.state.model_gateway.qos_governor is app.state.qos_governor
-        assert app.state.vision_registry.qos_governor is app.state.qos_governor
 
-
-def test_vision_cache_key_isolation_prefer_layout_and_markdown_table_rendering(
-    isolated_rustfs_local_dir: Path,
-) -> None:
-    """验证 (provider_kind, model_ver, sha256, page_no) 缓存隔离、prefer_layout 透传与表格 Markdown 渲染转义。"""
+def test_reconcile_recovers_stuck_queued_and_separates_poisoned_and_fresh(isolated_db: Path) -> None:
+    """验证退避到期任务可重入队、第 4 次失联直接转 POISONED，且重复入队幂等不重复写状态。"""
+    del isolated_db
 
     async def _run() -> None:
-        storage = RustFSClient(enabled=False, local_dir=isolated_rustfs_local_dir)
-        png_buf = io.BytesIO()
-        Image.new("RGB", (64, 48), (245, 245, 245)).save(png_buf, format="PNG")
-        same_raw_bytes = png_buf.getvalue()
-        digest = compute_image_sha256(same_raw_bytes)
+        """分别验证 RETRY_WAIT 到期重入队幂等性与连续 4 次失联隔离为 POISONED。"""
+        t0 = shanghai_now(naive=True)
+        _, retry_run_uid = await _accept_test_run(client_doc_id="retry-run")
+        _, poison_run_uid = await _accept_test_run(client_doc_id="poison-run")
 
-        # 缓存键包含 provider_kind / model_ver / sha256 / page_no，且彼此严格隔离
-        k_p1_v1 = build_vision_cache_key(VisionProviderKind.PADDLEOCR, digest, page_no=1, model_ver="ocr-v1")
-        k_p2_v1 = build_vision_cache_key(VisionProviderKind.PADDLEOCR, digest, page_no=2, model_ver="ocr-v1")
-        k_p1_v2 = build_vision_cache_key(VisionProviderKind.PADDLEOCR, digest, page_no=1, model_ver="ocr-v2")
-        k_mineru_p1_v1 = build_vision_cache_key(VisionProviderKind.MINERU, digest, page_no=1, model_ver="ocr-v1")
-        assert len({k_p1_v1, k_p2_v1, k_p1_v2, k_mineru_p1_v1}) == 4
-        assert "ocr-v1" in k_p1_v1
-        assert "_p1.json" in k_p1_v1
-        assert "_p2.json" in k_p2_v1
-
-        calls: list[dict[str, Any]] = []
-
-        def _paddle_transport(payload: dict[str, Any]) -> dict[str, Any]:
-            calls.append(payload)
-            call_idx = len(calls)
-            return paddle_layout_response(
-                [[paddle_block("text", f"paddle-call{call_idx}", [30, 30, 600, 150])]],
+        # 1. retry_run 过期回收进入 RETRY_WAIT，到期后通过 enqueue_due_retry 回到 QUEUED，二次调用幂等
+        async with db_session.AsyncSessionLocal() as db:
+            c1 = await claim_run(
+                db,
+                tenant_id="tenant-s2",
+                kb_id="kb-s2",
+                run_uid=retry_run_uid,
+                worker_owner="worker-1",
+                lease_ttl_seconds=30,
+                clock=lambda: t0,
             )
+            assert c1.applied is True
+            assert c1.data is not None
+            r1 = await reclaim_expired_attempt(
+                db,
+                tenant_id="tenant-s2",
+                kb_id="kb-s2",
+                run_uid=retry_run_uid,
+                expected_epoch=1,
+                expected_build_uid=c1.data.build_uid,
+                retry_delay_seconds=20,
+                clock=lambda: t0 + timedelta(seconds=35),
+            )
+            assert r1.applied is True
+            assert r1.data is not None
+            assert r1.data.next_status == IngestRunStatus.RETRY_WAIT.value
+            assert r1.data.crash_count == 1
 
-        mineru_client = FakeMineruClient(
-            lambda call_idx, _img: [
-                {
-                    "type": "text",
-                    "bbox": [0.1, 0.1, 0.9, 0.2],
-                    "angle": 0,
-                    "content": f"mineru-layout=True-call{call_idx}",
-                },
-            ],
-        )
+            enq1 = await enqueue_due_retry(
+                db,
+                tenant_id="tenant-s2",
+                kb_id="kb-s2",
+                run_uid=retry_run_uid,
+                clock=lambda: t0 + timedelta(seconds=60),
+            )
+            assert enq1.applied is True
+            assert enq1.data is not None
+            assert enq1.data.outbox_created is True
 
-        def _vlm_transport(_payload: dict[str, Any]) -> dict[str, Any]:
-            return {"choices": [{"message": {"content": "fallback"}}]}
+            enq2 = await enqueue_due_retry(
+                db,
+                tenant_id="tenant-s2",
+                kb_id="kb-s2",
+                run_uid=retry_run_uid,
+                clock=lambda: t0 + timedelta(seconds=61),
+            )
+            assert enq2.applied is False
+            assert enq2.conflict_kind == TransitionConflictKind.REPLAY_IDEMPOTENT
 
-        registry = VisionProviderRegistry(
-            providers=[
-                PaddleOCRProvider(transport=_paddle_transport, model_ver="ocr-v1"),
-                MinerUProvider(mineru_client=mineru_client, model_ver="mineru-v2"),
-                QwenVlmFallbackProvider(transport=_vlm_transport),
-            ],
-            storage=storage,
-        )
+        # 2. poison_run 连续 4 次失联回收直接进入 POISONED
+        cur_t = t0
+        for crash_no in range(1, 5):
+            async with db_session.AsyncSessionLocal() as db:
+                claimed = await claim_run(
+                    db,
+                    tenant_id="tenant-s2",
+                    kb_id="kb-s2",
+                    run_uid=poison_run_uid,
+                    worker_owner=f"worker-p-{crash_no}",
+                    lease_ttl_seconds=30,
+                    clock=lambda t=cur_t: t,
+                )
+                assert claimed.applied is True
+                assert claimed.data is not None
+                cur_t = cur_t + timedelta(seconds=35)
+                rec = await reclaim_expired_attempt(
+                    db,
+                    tenant_id="tenant-s2",
+                    kb_id="kb-s2",
+                    run_uid=poison_run_uid,
+                    expected_epoch=crash_no,
+                    expected_build_uid=claimed.data.build_uid,
+                    retry_delay_seconds=10,
+                    clock=lambda t=cur_t: t,
+                )
+                assert rec.applied is True
+                assert rec.data is not None
+                assert rec.data.crash_count == crash_no
+                if crash_no < 4:
+                    assert rec.data.next_status == IngestRunStatus.RETRY_WAIT.value
+                    cur_t = cur_t + timedelta(seconds=15)
+                    enq = await enqueue_due_retry(
+                        db,
+                        tenant_id="tenant-s2",
+                        kb_id="kb-s2",
+                        run_uid=poison_run_uid,
+                        clock=lambda t=cur_t: t,
+                    )
+                    assert enq.applied is True
+                else:
+                    assert rec.data.next_status == IngestRunStatus.POISONED.value
 
-        # 相同原始字节（不拼接 #page=N 破坏字节流），page_no=1 与 page_no=2 必须隔离缓存
-        r_p1 = await registry.recognize_page(same_raw_bytes, page_no=1, use_cache=True)
-        r_p2 = await registry.recognize_page(same_raw_bytes, page_no=2, use_cache=True)
-        assert r_p1.cached is False
-        assert r_p2.cached is False
-        assert r_p1.plain_text() != r_p2.plain_text()
-        assert base64.b64decode(calls[0]["file"]) == same_raw_bytes
-        assert base64.b64decode(calls[1]["file"]) == same_raw_bytes
-        assert calls[0]["fileType"] == 1
-        assert calls[0]["visualize"] is False
-
-        # 再次读取 page_no=1 命中缓存，且指定不同 model_ver 时必须未命中并重新解析
-        r_p1_hit = await registry.recognize_page(same_raw_bytes, page_no=1, use_cache=True)
-        assert r_p1_hit.cached is True
-        assert r_p1_hit.plain_text() == r_p1.plain_text()
-        assert len(calls) == 2
-
-        r_p1_new_ver = await registry.recognize_page(same_raw_bytes, page_no=1, model_ver="ocr-v2", use_cache=True)
-        assert r_p1_new_ver.cached is False
-        assert len(calls) == 3
-
-        # prefer_layout=True 路由至 MinerU（mineru-vl-utils）并返回真实块级 bbox
-        layout_res = await registry.recognize_page(
-            same_raw_bytes,
-            page_no=1,
-            prefer_layout=True,
-            use_cache=False,
-        )
-        assert layout_res.provider_kind == VisionProviderKind.MINERU
-        assert "mineru-layout=True" in layout_res.plain_text()
-        assert layout_res.blocks[0].bbox == [100, 100, 900, 200]
-        assert len(mineru_client.calls) == 1
+        async with db_session.AsyncSessionLocal() as db:
+            poison_after = (await db.execute(select(KbIngestRun).where(KbIngestRun.run_uid == poison_run_uid))).scalar_one()
+            assert poison_after.run_status == IngestRunStatus.POISONED.value
+            assert poison_after.crash_count == 4
 
     asyncio.run(_run())
 
-    # 验证视觉表格 Markdown 渲染保留 title 且转义单元格中的管道符 | -> \|
-    assert escape_markdown_table_cell("A | B\nC") == r"A \| B C"
-    table_dict = {
-        "title": "表 3-1 参数对照表",
-        "headers": ["指标名称", "取值范围 | 单位"],
-        "rows": [
-            ["吞吐量", "100 | 200 req/s"],
-            ["延迟", "P99 <= 50ms"],
-        ],
-    }
-    rendered_table = render_vision_table_markdown(table_dict)
-    assert "表 3-1 参数对照表" in rendered_table
-    assert r"取值范围 \| 单位" in rendered_table
-    assert r"100 \| 200 req/s" in rendered_table
 
-    page_res = VisionPageResult(
-        page_no=1,
-        blocks=[
-            VisionBlock(kind="paragraph", text="性能指标摘要", bbox=[20, 20, 800, 80]),
-            VisionBlock(
-                kind="table",
-                title="表 3-1 参数对照表",
-                table_rows=[
-                    ["指标名称", "取值范围 | 单位"],
-                    ["吞吐量", "100 | 200 req/s"],
-                    ["延迟", "P99 <= 50ms"],
-                ],
-                text=render_vision_table_markdown(table_dict),
-                bbox=[20, 100, 900, 400],
-            ),
-        ],
-        provider_kind=VisionProviderKind.MINERU,
-    )
-    rendered_md = page_res.to_markdown()
-    assert rendered_md.startswith("性能指标摘要")
-    assert "### 表 3-1 参数对照表" in rendered_md
-    assert r"| 吞吐量 | 100 \| 200 req/s |" in rendered_md
+def test_reconcile_skips_stuck_queued_claimed_concurrently(isolated_db: Path) -> None:
+    """验证 QUEUED 任务被 Worker 认领后，二次认领与过期前回收均被原子 CAS 拒绝且不覆盖 RUNNING。"""
+    del isolated_db
+
+    async def _run() -> None:
+        """Worker A 认领成功后，Worker B 认领与提前回收均无法覆写 RUNNING 状态。"""
+        t0 = shanghai_now(naive=True)
+        _, run_uid = await _accept_test_run(client_doc_id="race-queued-claim")
+
+        async with db_session.AsyncSessionLocal() as db:
+            c1 = await claim_run(
+                db,
+                tenant_id="tenant-s2",
+                kb_id="kb-s2",
+                run_uid=run_uid,
+                worker_owner="worker-a",
+                lease_ttl_seconds=60,
+                clock=lambda: t0,
+            )
+            assert c1.applied is True
+            assert c1.data is not None
+            build_uid = c1.data.build_uid
+
+        async with db_session.AsyncSessionLocal() as db:
+            c2 = await claim_run(
+                db,
+                tenant_id="tenant-s2",
+                kb_id="kb-s2",
+                run_uid=run_uid,
+                worker_owner="worker-b",
+                lease_ttl_seconds=60,
+                clock=lambda: t0,
+            )
+            assert c2.applied is False
+            assert c2.conflict_kind == TransitionConflictKind.STALE_EPOCH_FENCED
+
+            early = await reclaim_expired_attempt(
+                db,
+                tenant_id="tenant-s2",
+                kb_id="kb-s2",
+                run_uid=run_uid,
+                expected_epoch=1,
+                expected_build_uid=build_uid,
+                clock=lambda: t0 + timedelta(seconds=10),
+            )
+            assert early.applied is False
+
+        async with db_session.AsyncSessionLocal() as verify_db:
+            after = (await verify_db.execute(select(KbIngestRun).where(KbIngestRun.run_uid == run_uid))).scalar_one()
+            assert after.run_status == IngestRunStatus.RUNNING.value
+            assert after.run_epoch == 1
+            assert after.worker_owner == "worker-a"
+
+    asyncio.run(_run())
+
+
+def test_outbox_bitwise_mask_checks_and_non_contiguous_targets(isolated_db: Path) -> None:
+    """验证 Outbox 按位掩码判定正确处理非连续目标位与高位杂位，不依赖数值大小比较。"""
+    del isolated_db
+
+    assert is_outbox_target_completed(done_mask=0b100, target_mask=0b011) is False
+    assert is_outbox_target_completed(done_mask=0b111, target_mask=0b011) is True
+    assert has_outbox_target_bit(target_mask=0b101, target_bit=0b010) is False
+    assert has_outbox_target_bit(target_mask=0b101, target_bit=0b100) is True
+
+    async def _run() -> None:
+        """验证高位杂位不会被误判完成，且非目标位确认会被拒绝。"""
+        doc_uid = generate_uuid7()
+
+        # 场景 1：target_mask=3 (0b011)，但 done_mask 已有无关高位 4 (0b100)，数值上 4 > 3 但目标位均未完成。
+        async with db_session.AsyncSessionLocal() as db:
+            event_extra_bit = await enqueue_outbox_event(
+                db,
+                tenant_id="tenant-mask",
+                kb_id="kb-mask",
+                doc_uid=doc_uid,
+                doc_version=1,
+                build_uid=generate_uuid7(),
+                dedup_key=deterministic_uuid5("outbox-mask", "extra-bit", doc_uid),
+                event_type=OutboxEventType.UPSERT_INDEX,
+                payload={"doc_uid": doc_uid},
+                target_mask=0b011,
+            )
+            await db.execute(
+                update(KbOutboxEvent).where(KbOutboxEvent.id == event_extra_bit.id).values(done_mask=0b100),
+            )
+            await db.commit()
+            extra_event_id = event_extra_bit.id
+
+        async with db_session.AsyncSessionLocal() as db:
+            claimed = await claim_pending_outbox_batch(db, batch_size=10, lease_seconds=60)
+            assert [item.id for item in claimed] == [extra_event_id]
+
+            # 仅确认 Bit0 (0b001) 后 done_mask=0b101 (> 0b011)，仍未完成 Bit1，不能释放租约锁。
+            mask_after_bit0 = await ack_outbox_target(db, event_id=extra_event_id, completed_bit=0b001)
+            assert mask_after_bit0 == 0b101
+            mid_row = (await db.execute(select(KbOutboxEvent).where(KbOutboxEvent.id == extra_event_id))).scalar_one()
+            assert mid_row.locked_until is not None
+
+            # 确认 Bit1 (0b010) 后 (0b111 & 0b011) == 0b011，所有目标位完成并释放租约锁。
+            mask_after_bit1 = await ack_outbox_target(db, event_id=extra_event_id, completed_bit=0b010)
+            assert mask_after_bit1 == 0b111
+            done_row = (await db.execute(select(KbOutboxEvent).where(KbOutboxEvent.id == extra_event_id))).scalar_one()
+            assert done_row.locked_until is None
+
+        async with db_session.AsyncSessionLocal() as db:
+            assert await claim_pending_outbox_batch(db, batch_size=10, lease_seconds=60) == []
+
+        # 场景 2：非连续目标位 target_mask=5 (0b101: Bit0 + Bit2)，拒绝无关位 Bit1 (0b010)。
+        async with db_session.AsyncSessionLocal() as db:
+            event_sparse = await enqueue_outbox_event(
+                db,
+                tenant_id="tenant-mask",
+                kb_id="kb-mask",
+                doc_uid=doc_uid,
+                doc_version=2,
+                build_uid=generate_uuid7(),
+                dedup_key=deterministic_uuid5("outbox-mask", "sparse", doc_uid),
+                event_type=OutboxEventType.WEBHOOK_NOTIFY,
+                payload={"doc_uid": doc_uid},
+                target_mask=0b101,
+            )
+            sparse_event_id = event_sparse.id
+
+        async with db_session.AsyncSessionLocal() as db:
+            with pytest.raises(ValueError, match="未命中事件目标位掩码"):
+                await ack_outbox_target(db, event_id=sparse_event_id, completed_bit=0b010)
+
+            assert await ack_outbox_target(db, event_id=sparse_event_id, completed_bit=0b100) == 0b100
+            claimed_again = await claim_pending_outbox_batch(db, batch_size=10, lease_seconds=60)
+            assert [item.id for item in claimed_again] == [sparse_event_id]
+
+            assert await ack_outbox_target(db, event_id=sparse_event_id, completed_bit=0b001) == 0b101
+            assert await claim_pending_outbox_batch(db, batch_size=10, lease_seconds=60) == []
+
+    asyncio.run(_run())
 
 
 def test_ingest_tasks_worker_loop_beat_names_reconcile_redispatch_crash_and_p2_cooldown(
     isolated_db: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """验证 run_in_worker_loop、beat_schedule 任务名一致、自愈重派发、崩溃计数记录与 p2_bulk 冷却退避。"""
+    """验证 run_in_worker_loop、beat_schedule 任务名一致与周期约束、自愈重派发、崩溃计数记录与 p2_bulk 冷却退避。"""
     del isolated_db
 
     # 1. DOMAIN-006：Beat 仅调度周期维护任务，不重复 pg-dispatcher；任务名仍与注册表完全一致
-    beat_tasks = {entry["task"] for entry in celery_module.celery_app.conf.beat_schedule.values()}
-    assert celery_module.BEAT_TASK_RECONCILE_ORPHAN_OBJECTS in beat_tasks
+    beat_entries = {entry["task"]: entry for entry in celery_module.celery_app.conf.beat_schedule.values()}
+    assert celery_module.BEAT_TASK_RECONCILE_ORPHAN_OBJECTS in beat_entries
+    assert beat_entries[celery_module.BEAT_TASK_RECONCILE_ORPHAN_OBJECTS]["schedule"] == pytest.approx(3600.0)
+    assert "loom_rag.reconcile_stale_documents" not in beat_entries
+    assert "loom_rag.dispatch_outbox_batch" not in beat_entries
     assert "loom_rag.dispatch_outbox_batch" not in celery_module.celery_app.tasks
 
     # 2. _run_async 必须经由 run_in_worker_loop 执行，而非每次 asyncio.run
@@ -586,8 +686,6 @@ def test_outbox_partial_retry_only_resends_retryable_chunks_and_dead_letters(
 ) -> None:
     """验证 Outbox 局部失败仅重发 retryable_chunk_ids，以及永久失败与超过 MAX_OUTBOX_RETRIES 时死信终态。"""
     del isolated_db
-    from tests.fakes import DeterministicEmbeddingGateway
-    from tests.fakes.docpack_helper import write_test_docpack
 
     async def _run() -> None:
         tenant_id = "tenant-ob"
@@ -803,146 +901,6 @@ def test_outbox_partial_retry_only_resends_retryable_chunks_and_dead_letters(
             assert dead_row.payload_json["status"] == OUTBOX_STATUS_FAILED
             assert dead_row.payload_json["dead_lettered"] is True
             assert await claim_pending_outbox_batch(db, batch_size=20) == []
-
-    asyncio.run(_run())
-
-
-def test_blue_green_staging_preserves_old_version_on_vector_store_failure_and_promotes_on_ack(
-    isolated_db: Path,
-    isolated_rustfs_local_dir: Path,
-) -> None:
-    """验证蓝绿发布在 Qdrant 写入故障时保留旧版零黑窗，确认后提升新版并为旧构建入队 DELETE_VERSION。"""
-    del isolated_db
-
-    class _ToggleHybridVectorStore(InMemoryHybridVectorStore):
-        """可切换成功与 503 故障的模拟 Qdrant 混合向量存储。"""
-
-        def __init__(self) -> None:
-            super().__init__()
-            self.fail_upsert = False
-
-        async def upsert_points(self, target: Any, points: Any) -> None:
-            if self.fail_upsert:
-                raise RuntimeError("qdrant cluster unavailable 503")
-            await super().upsert_points(target, points)
-
-    async def _run() -> None:
-        cfg = BaseConfig(ENV="test", RUSTFS_LOCAL_DIR=str(isolated_rustfs_local_dir))
-        storage = RustFSClient(enabled=False, local_dir=isolated_rustfs_local_dir)
-        store = _ToggleHybridVectorStore()
-
-        # 1. 提交 v1：Qdrant 正常 -> 立即提升为 active_version=1
-        async with db_session.AsyncSessionLocal() as db:
-            v1_res = await submit_with_test_worker(
-                db,
-                tenant_id="tenant-bg",
-                kb_id="kb-bg",
-                title="blue-green-policy.md",
-                client_doc_id="bg-doc-01",
-                content="# 蓝绿发布规范\n## 1.1 第一版\n旧版生效词条 BLUE_GREEN_V1_LIVE。",
-                settings=cfg,
-                storage_client=storage,
-                vector_store=store,
-            )
-            assert v1_res["active_version"] == 1
-            doc_uid = v1_res["doc_uid"]
-            b1_uid = v1_res["build_uid"]
-
-        # 2. 提交 v2：模拟 Qdrant 503 -> PG 与 Qdrant 向量索引必须维持 v1/b1 不变（零黑窗）
-        store.fail_upsert = True
-        async with db_session.AsyncSessionLocal() as db:
-            v2_res = await submit_with_test_worker(
-                db,
-                tenant_id="tenant-bg",
-                kb_id="kb-bg",
-                title="blue-green-policy.md",
-                client_doc_id="bg-doc-01",
-                content="# 蓝绿发布规范\n## 1.1 第二版\n新版待提升词条 BLUE_GREEN_V2_NEXT。",
-                settings=cfg,
-                storage_client=storage,
-                vector_store=store,
-            )
-            assert v2_res["doc_version"] == 2
-            assert v2_res["active_version"] == 1
-            b2_uid = v2_res["build_uid"]
-            assert b2_uid != b1_uid
-
-        async with db_session.AsyncSessionLocal() as db:
-            from app.models.document import KbActivePointer
-
-            doc_during_outage = (await db.execute(select(KbDocument).where(KbDocument.doc_uid == doc_uid))).scalar_one()
-            ptr_during_outage = (
-                await db.execute(
-                    select(KbActivePointer).where(
-                        KbActivePointer.tenant_id == "tenant-bg",
-                        KbActivePointer.kb_id == "kb-bg",
-                        KbActivePointer.doc_uid == doc_uid,
-                    ),
-                )
-            ).scalar_one()
-            assert doc_during_outage.active_version == 1
-            assert ptr_during_outage.active_build_uid == b1_uid
-
-            # Qdrant 向量点依然完整服务 v1，零黑窗
-            live_points = [pt for pt in store.all_points() if pt["payload"].get("doc_uid") == doc_uid]
-            assert len(live_points) >= 1
-            assert all(pt["payload"].get("build_uid") == b1_uid for pt in live_points)
-
-        # 3. Qdrant 恢复后完整提交新版 -> 正式切换生效版本并入队 DELETE_VERSION(b1)
-        store.fail_upsert = False
-        async with db_session.AsyncSessionLocal() as db:
-            v3_res = await submit_with_test_worker(
-                db,
-                tenant_id="tenant-bg",
-                kb_id="kb-bg",
-                title="blue-green-policy.md",
-                client_doc_id="bg-doc-01",
-                content="# 蓝绿发布规范\n## 1.1 第三版\n恢复后完整提升词条 BLUE_GREEN_V3_RECOVERED。",
-                settings=cfg,
-                storage_client=storage,
-                vector_store=store,
-            )
-            assert v3_res["doc_version"] == 3
-            assert v3_res["active_version"] == 3
-            b3_uid = v3_res["build_uid"]
-
-        async with db_session.AsyncSessionLocal() as db:
-            doc_promoted = (await db.execute(select(KbDocument).where(KbDocument.doc_uid == doc_uid))).scalar_one()
-            ptr_promoted = (
-                await db.execute(
-                    select(KbActivePointer).where(
-                        KbActivePointer.tenant_id == "tenant-bg",
-                        KbActivePointer.kb_id == "kb-bg",
-                        KbActivePointer.doc_uid == doc_uid,
-                    ),
-                )
-            ).scalar_one()
-            assert doc_promoted.active_version == 3
-            assert ptr_promoted.active_build_uid == b3_uid
-
-            del_event = (
-                await db.execute(
-                    select(KbOutboxEvent).where(
-                        KbOutboxEvent.doc_uid == doc_uid,
-                        KbOutboxEvent.build_uid == b1_uid,
-                        KbOutboxEvent.event_type == OutboxEventType.DELETE_VERSION.value,
-                    ),
-                )
-            ).scalar_one()
-            assert del_event.done_mask == 0
-            assert (del_event.payload_json.get("previous_build_uid") or del_event.payload_json.get("old_build_uid") or del_event.build_uid) == b1_uid
-
-            # 派发 DELETE_VERSION(b1) 后：Qdrant 向量点保留 b3 不被误清
-            del_res = await dispatch_single_outbox_event(
-                db,
-                del_event,
-                vector_store=store,
-                retention_seconds=0,
-            )
-            assert del_res["acked"] is True
-            post_del_points = [pt for pt in store.all_points() if pt["payload"].get("doc_uid") == doc_uid]
-            assert len(post_del_points) >= 1
-            assert all(pt["payload"].get("build_uid") == b3_uid for pt in post_del_points)
 
     asyncio.run(_run())
 

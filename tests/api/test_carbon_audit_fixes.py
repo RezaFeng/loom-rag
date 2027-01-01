@@ -85,21 +85,41 @@ def test_p0_1_admin_routes_auth_and_cross_kb_release_isolation(isolated_db: Path
     release_yaml = yaml.safe_load((_PIPELINES_DIR / "default-release.yaml").read_text(encoding="utf-8"))
 
     with TestClient(app) as client:
-        # 1. 未携带令牌访问任意 /v1/admin/* 路由均返回 401
-        assert client.get("/v1/admin/operators").status_code == 401
-        assert client.get("/v1/admin/qos/metrics").status_code == 401
-        assert client.get("/v1/admin/tags/pool").status_code == 401
-        assert client.post("/v1/admin/releases/validate", json={"definition": "enterprise-hybrid@1"}).status_code == 401
+        # 1. 未携带令牌访问任意 /v1/admin/* 路由均返回 401 (40101)
+        r_ops_unauth = client.get("/v1/admin/operators")
+        assert r_ops_unauth.status_code == 401
+        assert r_ops_unauth.json()["code"] == 40101
+        r_qos_unauth = client.get("/v1/admin/qos/metrics")
+        assert r_qos_unauth.status_code == 401
+        assert r_qos_unauth.json()["code"] == 40101
+        r_tags_unauth = client.get("/v1/admin/tags/pool")
+        assert r_tags_unauth.status_code == 401
+        assert r_tags_unauth.json()["code"] == 40101
+        r_val_unauth = client.post("/v1/admin/releases/validate", json={"definition": "enterprise-hybrid@1"})
+        assert r_val_unauth.status_code == 401
+        assert r_val_unauth.json()["code"] == 40101
+        r_pub_unauth = client.post(
+            "/v1/admin/kbs/kb-allowed/releases",
+            json={"release_code": "unauth-rel@1", "definition": release_yaml},
+        )
+        assert r_pub_unauth.status_code == 401
+        assert r_pub_unauth.json()["code"] == 40101
+
+        # 2. 携带合法令牌可访问管理只读与校验接口
+        auth_headers = {"Authorization": "Bearer tok-admin-alpha"}
+        assert client.get("/v1/admin/operators", headers=auth_headers).status_code == 200
         assert (
             client.post(
-                "/v1/admin/kbs/kb-allowed/releases",
-                json={"release_code": "unauth-rel@1", "definition": release_yaml},
+                "/v1/admin/releases/validate",
+                headers=auth_headers,
+                json={"definition": DEFAULT_HYBRID_RETRIEVE_PIPELINE},
             ).status_code
-            == 401
+            == 200
         )
+        assert client.get("/v1/admin/qos/metrics", headers=auth_headers).status_code == 200
+        assert client.get("/v1/admin/tags/pool", headers=auth_headers).status_code == 200
 
-        # 2. 持有效令牌向未授权知识库发布 -> 403 / 40301
-        auth_headers = {"Authorization": "Bearer tok-admin-alpha"}
+        # 3. 持有效令牌向未授权知识库发布 -> 403 / 40301
         cross_kb = client.post(
             "/v1/admin/kbs/kb-forbidden/releases",
             headers=auth_headers,
@@ -108,7 +128,7 @@ def test_p0_1_admin_routes_auth_and_cross_kb_release_isolation(isolated_db: Path
         assert cross_kb.status_code == 403
         assert cross_kb.json()["code"] == 40301
 
-        # 3. 持有效令牌访问已授权知识库发布 -> 200
+        # 4. 持有效令牌访问已授权知识库发布 -> 200
         ok_pub = client.post(
             "/v1/admin/kbs/kb-allowed/releases",
             headers=auth_headers,
@@ -477,6 +497,39 @@ def test_p1_2_blue_green_promotion_waits_for_outbox_ack_and_cleans_old_build(iso
         assert detail.status_code == 200
         assert detail.json()["data"]["active_version"] == 3
         assert detail.json()["data"]["active_build_uid"] == v3_build
+
+        async def _verify_old_build_deleted_and_v3_preserved() -> None:
+            from sqlalchemy import select
+
+            from app.core.enums import OutboxEventType
+            from app.models.outbox import KbOutboxEvent
+
+            async with db_session.AsyncSessionLocal() as session:
+                del_event = (
+                    await session.execute(
+                        select(KbOutboxEvent).where(
+                            KbOutboxEvent.doc_uid == doc_uid,
+                            KbOutboxEvent.build_uid == v1_build,
+                            KbOutboxEvent.event_type == OutboxEventType.DELETE_VERSION.value,
+                        ),
+                    )
+                ).scalar_one()
+                assert del_event.done_mask == 0
+                del_res = await dispatch_single_outbox_event(
+                    session,
+                    del_event,
+                    vector_store=fake_vs,
+                    storage_client=app.state.rustfs_client,
+                    model_gateway=app.state.model_gateway,
+                    retention_seconds=0,
+                )
+                assert del_res["acked"] is True
+
+            post_del_points = [pt for pt in fake_vs.all_points() if pt["payload"].get("doc_uid") == doc_uid]
+            assert len(post_del_points) >= 1
+            assert all(pt["payload"].get("build_uid") == v3_build for pt in post_del_points)
+
+        asyncio.run(_verify_old_build_deleted_and_v3_preserved())
 
 
 # ---------------------------------------------------------------------------

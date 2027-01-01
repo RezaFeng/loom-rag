@@ -4,7 +4,10 @@
 # @File    : test_dom_chunker_fusion_dpp.py
 """验证 CMap 乱码探针、Unified DOM 切块器、规格否决器、文档元数据解析、自适应 DBSF 融合与 Cholesky DPP。"""
 
+import copy
 import hashlib
+
+import pytest
 
 from app.documents.chunker import chunk_unified_dom
 from app.documents.dom_builder import build_unified_dom
@@ -12,6 +15,15 @@ from app.documents.precheck import probe_text_garbled, spec_diff_veto
 from app.pipelines.contracts import ChunkRecord, RecallHit, SourceRef
 from app.profiles.policies import extract_doc_series_metadata
 from app.retrieval.fusion_dpp import fuse_adaptive_dbsf, rerank_cholesky_dpp
+from app.services.evidence.evaluation import (
+    FROZEN_EVAL_CORPUS,
+    FROZEN_EVAL_QUERIES,
+    EvalOperatorConfig,
+    compute_eval_input_digest,
+    compute_ndcg_at_k,
+    compute_percentile,
+    compute_recall_at_k,
+)
 
 
 def _make_source(filename: str, text: str, mime_type: str = "text/markdown") -> SourceRef:
@@ -177,6 +189,44 @@ def test_spec_diff_veto_and_doc_series_metadata() -> None:
     assert draft_flag is True
 
 
+@pytest.mark.parametrize(
+    ("tag_a", "tag_b", "expected"),
+    [
+        ("110kV", "220kV", True),
+        ("110千伏", "220千伏", True),
+        ("50MVA", "100MVA", True),
+        ("10MW", "20MW", True),
+        ("500kW", "800kW", True),
+        ("2.5GW", "5GW", True),
+        ("10kA", "20kA", True),
+        ("100mA", "200mA", True),
+        ("10MPa", "20MPa", True),
+        ("100kPa", "200kPa", True),
+        ("1.6bar", "2.5bar", True),
+        ("100mm", "200mm", True),
+        ("100mm", "100m", True),
+        ("5km", "10km", True),
+        ("100μm", "200μm", True),
+        ("7nm", "5nm", True),
+        ("50Hz", "60Hz", True),
+        ("20kHz", "40kHz", True),
+        ("25℃", "30℃", True),
+        ("25°C", "30°C", True),
+        ("25摄氏度", "30摄氏度", True),
+        ("60dB", "80dB", True),
+        ("1500rpm", "3000rpm", True),
+        ("10mg", "20mg", True),
+        ("500ns", "800ns", True),
+        ("80%", "90%", True),
+        ("110kV设备", "110kV设备说明", False),
+        ("100mm标准件", "100mm标准件", False),
+    ],
+)
+def test_spec_diff_veto_standard_si_and_metric_units(tag_a: str, tag_b: str, expected: bool) -> None:
+    """验证扩展后的标准 SI/工程/公制量纲准确识别规格差异并保持同规格放行。"""
+    assert spec_diff_veto(tag_a, tag_b) is expected
+
+
 def test_fuse_adaptive_dbsf_and_cholesky_dpp() -> None:
     """验证纯净等权 DBSF 融合、标签软提权、单样本局部容错及 Cholesky DPP 去冗保序。"""
     # 构造两个通道：bm25 头部陡峭度更大（9.5 vs 1.0），dense 分布平缓（0.82 vs 0.78）
@@ -232,3 +282,25 @@ def test_fuse_adaptive_dbsf_and_cholesky_dpp() -> None:
     assert "dup-a" in selected_ids
     assert "div-c" in selected_ids
     assert "dup-b" not in selected_ids
+
+
+def test_eval_metrics_and_input_digest_determinism() -> None:
+    """校验 Recall@20、nDCG@10、百分位时延与冻结输入摘要的确定性计算。"""
+    grades = {"doc_a": 2, "doc_b": 1}
+    assert compute_recall_at_k(["doc_a", "doc_c", "doc_b"], grades, k=20) == 1.0
+    assert compute_recall_at_k(["doc_c", "doc_a"], grades, k=20) == 0.5
+    assert compute_ndcg_at_k(["doc_a", "doc_b"], grades, k=10) == 1.0
+    assert 0.0 < compute_ndcg_at_k(["doc_b", "doc_a"], grades, k=10) < 1.0
+
+    latencies = [10.0, 20.0, 30.0, 40.0, 100.0]
+    assert compute_percentile(latencies, 95.0) == pytest.approx(88.0, abs=0.01)
+    assert compute_percentile(latencies, 99.0) == pytest.approx(97.6, abs=0.01)
+
+    cfgs = (
+        EvalOperatorConfig(config_id="lexical-fast", profile="lexical-fast", description="BM25"),
+        EvalOperatorConfig(config_id="enterprise-hybrid", profile="enterprise-hybrid", description="Hybrid"),
+    )
+    d1 = compute_eval_input_digest(corpus=FROZEN_EVAL_CORPUS, queries=FROZEN_EVAL_QUERIES, configs=cfgs)
+    d2 = compute_eval_input_digest(corpus=copy.deepcopy(FROZEN_EVAL_CORPUS), queries=copy.deepcopy(FROZEN_EVAL_QUERIES), configs=cfgs)
+    assert d1 == d2
+    assert len(d1) == 64

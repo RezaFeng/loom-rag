@@ -14,7 +14,7 @@ import pytest
 from celery.signals import worker_process_init, worker_process_shutdown
 
 from app.core.config import BaseConfig
-from app.core.custom_exception import CustomException
+from app.core.custom_exception import CustomException, QoSDeferred
 from app.core.enums import (
     CircuitCompartment as CoreCircuitCompartment,
 )
@@ -36,6 +36,7 @@ from app.integrations import (
     HybridVectorPoint,
     ModelGatewayClient,
     ModelGatewayHTTPError,
+    ModelGatewayQoSRejectedError,
     ModelGatewayTimeoutError,
     QoSGovernor,
     QoSPriority,
@@ -402,3 +403,124 @@ def test_qdrant_session_ownership_and_isolation(monkeypatch: pytest.MonkeyPatch)
         assert closed == [other, owner, fresh]
 
     asyncio.run(run())
+
+
+def test_model_gateway_invokes_qos_governor_lifecycle_on_success_and_failure() -> None:
+    """验证 ModelGatewayClient 在成功、429/503、超时与拒绝时正确调用 QoSGovernor 的租约与反馈接口。"""
+    events: list[tuple[str, Any]] = []
+
+    class _SpyQoSGovernor(QoSGovernor):
+        """记录 acquire/record_success/record_failure_async/release 调用轨迹的治理器。"""
+
+        async def acquire(
+            self,
+            compartment: CircuitCompartment | str,
+            priority: QoSPriority | str,
+            weight: int = 1,
+            lease_id: str | None = None,
+            ttl_seconds: float | None = None,
+        ) -> Any:
+            """代理申请租约并记录调用参数。"""
+            token = await super().acquire(
+                compartment=compartment,
+                priority=priority,
+                weight=weight,
+                lease_id=lease_id,
+                ttl_seconds=ttl_seconds,
+            )
+            events.append(("acquire", compartment, priority, token is not None))
+            return token
+
+        def record_success(self, compartment: CircuitCompartment | str, rtt_seconds: float | None = None) -> None:
+            """代理成功回报并记录调用参数。"""
+            events.append(("record_success", compartment, rtt_seconds))
+            super().record_success(compartment, rtt_seconds=rtt_seconds)
+
+        async def record_success_async(self, compartment: CircuitCompartment | str, rtt_seconds: float) -> None:
+            """代理异步成功回报并记录调用参数。"""
+            events.append(("record_success_async", compartment, rtt_seconds))
+            await super().record_success_async(compartment, rtt_seconds=rtt_seconds)
+
+        async def record_failure_async(self, compartment: CircuitCompartment | str, status_code: int | None = None) -> bool:
+            """代理异步失败回报并记录状态码。"""
+            events.append(("record_failure_async", compartment, status_code))
+            return await super().record_failure_async(compartment, status_code=status_code)
+
+        async def release(self, token: Any) -> bool:
+            """代理租约释放并记录调用。"""
+            released = await super().release(token)
+            events.append(("release", released))
+            return released
+
+    governor = _SpyQoSGovernor(
+        semaphore=WeightedLeaseSemaphore(total_capacity=8, reserved_p0=2, reserved_p1=2),
+        aimd=WindowedMinRttAimd(initial_window=4, max_window=4),
+        circuit_breaker=CompartmentCircuitBreaker(failure_threshold=5, recovery_timeout_seconds=10.0),
+    )
+
+    seen_timeouts: list[float] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        """模拟 chat_completions、embeddings、rerank 成功与 429/超时失败。"""
+        timeout_ext = request.extensions.get("timeout", {})
+        if isinstance(timeout_ext, dict) and "read" in timeout_ext:
+            seen_timeouts.append(float(timeout_ext["read"]))
+
+        if request.url.path == "/v1/rate-limited":
+            return httpx.Response(429, json={"detail": "rate limited"})
+        if request.url.path == "/v1/timeout":
+            raise httpx.ReadTimeout("timed out")
+        return httpx.Response(200, json={"path": request.url.path, "ok": True})
+
+    gateway = ModelGatewayClient(
+        base_url="http://model-gateway.local",
+        rerank_timeout_ms=900,
+        transport=httpx.MockTransport(_handler),
+        qos_governor=governor,
+    )
+
+    async def _verify() -> None:
+        """验证成功调用、429 限流、超时与租约耗尽拒绝时的完整治理生命周期。"""
+        try:
+            chat_res = await gateway.chat_completions({"messages": []}, priority=QoSPriority.P0_ONLINE)
+            assert chat_res["ok"] is True
+
+            emb_res = await gateway.embeddings({"input": ["a"]}, priority=QoSPriority.P1_FASTTRACK)
+            assert emb_res["ok"] is True
+
+            rerank_res = await gateway.rerank({"query": "q", "documents": ["d"]}, priority=QoSPriority.P0_ONLINE, timeout_seconds=2.0)
+            assert rerank_res["ok"] is True
+            assert seen_timeouts[-1] == pytest.approx(HARD_RERANK_BUDGET_MS / 1000.0)
+
+            with pytest.raises(ModelGatewayHTTPError) as http_exc:
+                await gateway.post_json("/v1/rate-limited", {"x": 1}, priority=QoSPriority.P0_ONLINE)
+            assert http_exc.value.status_code == 429
+
+            with pytest.raises(ModelGatewayTimeoutError):
+                await gateway.post_json("/v1/timeout", {"x": 1}, priority=QoSPriority.P0_ONLINE, timeout_seconds=0.1)
+
+            # 429 触发冷却后，P2_BULK 应被 QoS 治理延后（QoSDeferred）且不发生租约泄漏
+            with pytest.raises(QoSDeferred) as defer_exc:
+                await gateway.embeddings({"input": ["bulk"]}, priority=QoSPriority.P2_BULK)
+            assert defer_exc.value.reason == "pool_cooldown"
+
+            assert governor.semaphore.snapshot()["active_leases"] == 0
+
+            # P0_ONLINE 无视 pool_cooldown，但熔断器开启（OPEN）时必须直接抛出 ModelGatewayQoSRejectedError 且不发生租约泄漏
+            for _ in range(5):
+                governor.circuit_breaker.record_failure(CircuitCompartment.EMBEDDING)
+            with pytest.raises(ModelGatewayQoSRejectedError):
+                await gateway.embeddings({"input": ["online"]}, priority=QoSPriority.P0_ONLINE)
+            assert governor.semaphore.snapshot()["active_leases"] == 0
+        finally:
+            await gateway.close()
+
+    asyncio.run(_verify())
+
+    assert ("acquire", CircuitCompartment.LLM_TAGGING, QoSPriority.P0_ONLINE, True) in events
+    assert ("acquire", CircuitCompartment.EMBEDDING, QoSPriority.P1_FASTTRACK, True) in events
+    assert ("acquire", CircuitCompartment.RERANKER, QoSPriority.P0_ONLINE, True) in events
+    assert any(item[0] == "record_success_async" and item[1] == CircuitCompartment.LLM_TAGGING and item[2] >= 0.0 for item in events)
+    assert ("record_failure_async", CircuitCompartment.LLM_TAGGING, 429) in events
+    assert ("record_failure_async", CircuitCompartment.LLM_TAGGING, None) in events
+    assert events.count(("release", True)) == 5

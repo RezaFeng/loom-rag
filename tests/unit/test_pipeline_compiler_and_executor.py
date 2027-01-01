@@ -5,6 +5,7 @@
 """验证声明式流水线编译器（YAML/字典、并发层、环检测、端口契约、在线写禁令）与异步执行器降级策略。"""
 
 import asyncio
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +16,7 @@ from app.components.builtin import ensure_builtin_operators_registered
 from app.core.custom_exception import CustomException
 from app.pipelines.compiler import compile_pipeline
 from app.pipelines.executor import execute_pipeline
+from app.pipelines.registry import OperatorRegistry, OperatorSpec
 from app.pipelines.templates import (
     DEFAULT_HYBRID_RETRIEVE_PIPELINE,
     DEFAULT_RELEASE_DEFINITION,
@@ -259,3 +261,186 @@ def test_executor_timeout_skip_and_use_fallback_traces() -> None:
     assert trace_by_node["ranked"].detail["fallback_node"] == "fused"
     assert trace_by_node["lexical"].status == "ok"
     assert trace_by_node["fused"].status == "ok"
+
+
+@dataclass(frozen=True)
+class _FailClosedOperatorSpec(OperatorSpec):
+    """带 fail_closed 属性的测试算子规格。"""
+
+    fail_closed: bool = True
+
+
+def test_compiler_rejects_fallback_port_mismatch_and_output_mismatch() -> None:
+    """验证 on_unavailable: {use: target} 降级目标与下游消费者或出口类型不兼容时拦截 40025。"""
+    registry = ensure_builtin_operators_registered()
+
+    # 1. ranked 降级到 plan(query_plan/v1)，下游 evidence 期望 ranked_list/v1 -> 40025
+    bad_fallback_downstream: dict[str, Any] = {
+        "kind": "retrieve",
+        "name": "bad-fallback-downstream",
+        "version": 1,
+        "input": "query/v1",
+        "nodes": [
+            {"id": "plan", "op": "query.analyze@1.0.0", "from": "input"},
+            {"id": "bm25", "op": "recall.bm25@1.0.0", "from": "plan"},
+            {
+                "id": "ranked",
+                "op": "rank.dpp@1.0.0",
+                "from": "bm25",
+                "on_unavailable": {"use": "plan"},
+            },
+            {"id": "evidence", "op": "evidence.pack@1.0.0", "from": "ranked"},
+        ],
+        "output": "evidence",
+    }
+    with pytest.raises(CustomException) as exc_down:
+        compile_pipeline(bad_fallback_downstream, registry=registry)
+    assert exc_down.value.status_code == 400
+    assert exc_down.value.custom_code == 40025
+
+    # 2. 出口节点 evidence(evidence_set/v1) 降级到 bm25(ranked_list/v1) -> 40025
+    bad_fallback_output: dict[str, Any] = {
+        "kind": "retrieve",
+        "name": "bad-fallback-output",
+        "version": 1,
+        "input": "query/v1",
+        "nodes": [
+            {"id": "plan", "op": "query.analyze@1.0.0", "from": "input"},
+            {"id": "bm25", "op": "recall.bm25@1.0.0", "from": "plan"},
+            {
+                "id": "evidence",
+                "op": "evidence.pack@1.0.0",
+                "from": "bm25",
+                "on_unavailable": {"use": "bm25"},
+            },
+        ],
+        "output": "evidence",
+    }
+    with pytest.raises(CustomException) as exc_out:
+        compile_pipeline(bad_fallback_output, registry=registry)
+    assert exc_out.value.status_code == 400
+    assert exc_out.value.custom_code == 40025
+
+
+def test_compiler_forbids_on_unavailable_on_fail_closed_operator() -> None:
+    """验证标记 fail_closed=True 的算子禁止配置 skip 或 use 降级策略（40025）。"""
+    registry = OperatorRegistry()
+    ensure_builtin_operators_registered(registry)
+    registry.register(
+        _FailClosedOperatorSpec(
+            op_id="security.gate@1.0.0",
+            kind="retrieve",
+            input_types=("ranked_list/v1",),
+            output_type="ranked_list/v1",
+            description="强制关闭失败门控测试算子",
+            fail_closed=True,
+        ),
+    )
+    registry.register(
+        OperatorSpec(
+            op_id="policy.guard@1.0.0",
+            kind="retrieve",
+            input_types=("ranked_list/v1",),
+            output_type="ranked_list/v1",
+            description="通过默认参数声明 fail_closed 的测试算子",
+            default_params={"fail_closed": True},
+        ),
+    )
+
+    for op_id, policy in [
+        ("security.gate@1.0.0", "skip"),
+        ("security.gate@1.0.0", {"use": "bm25"}),
+        ("policy.guard@1.0.0", "skip"),
+    ]:
+        pipeline_def: dict[str, Any] = {
+            "kind": "retrieve",
+            "name": "fail-closed-violation",
+            "version": 1,
+            "input": "query/v1",
+            "nodes": [
+                {"id": "plan", "op": "query.analyze@1.0.0", "from": "input"},
+                {"id": "bm25", "op": "recall.bm25@1.0.0", "from": "plan"},
+                {
+                    "id": "gate",
+                    "op": op_id,
+                    "from": "bm25",
+                    "on_unavailable": policy,
+                },
+                {"id": "evidence", "op": "evidence.pack@1.0.0", "from": "gate"},
+            ],
+            "output": "evidence",
+        }
+        with pytest.raises(CustomException) as exc:
+            compile_pipeline(pipeline_def, registry=registry)
+        assert exc.value.status_code == 400
+        assert exc.value.custom_code in (40021, 40025)
+
+
+def test_compiler_rejects_on_unavailable_skip_on_scalar_port() -> None:
+    """验证标量端口算子（query_plan/v1、evidence_set/v1 等）禁止配置 on_unavailable: skip（40025）。"""
+    registry = ensure_builtin_operators_registered()
+    scalar_skip_def: dict[str, Any] = {
+        "kind": "retrieve",
+        "name": "scalar-skip-violation",
+        "version": 1,
+        "input": "query/v1",
+        "nodes": [
+            {"id": "plan", "op": "query.analyze@1.0.0", "from": "input", "on_unavailable": "skip"},
+            {"id": "bm25", "op": "recall.bm25@1.0.0", "from": "plan"},
+            {"id": "evidence", "op": "evidence.pack@1.0.0", "from": "bm25"},
+        ],
+        "output": "evidence",
+    }
+    with pytest.raises(CustomException) as exc:
+        compile_pipeline(scalar_skip_def, registry=registry)
+    assert exc.value.status_code == 400
+    assert exc.value.custom_code == 40025
+
+
+def test_compiler_rejects_unrooted_fallback_node_and_omitted_from() -> None:
+    """验证未挂接入口的降级目标无法绕过 40029，且非入口算子省略 from 无法绕过 40025。"""
+    registry = ensure_builtin_operators_registered()
+
+    # 1. unrooted_fallback 显式声明 from: [] 且仅作为 ranked 的降级目标 -> 不应被 forward_adj 误放行，必须报 40029
+    unrooted_fallback_def: dict[str, Any] = {
+        "kind": "retrieve",
+        "name": "unrooted-fallback",
+        "version": 1,
+        "input": "query/v1",
+        "nodes": [
+            {"id": "plan", "op": "query.analyze@1.0.0", "from": "input"},
+            {"id": "dense", "op": "recall.dense@1.0.0", "from": "plan"},
+            {"id": "unrooted_fallback", "op": "recall.bm25@1.0.0", "from": []},
+            {
+                "id": "ranked",
+                "op": "rank.dpp@1.0.0",
+                "from": "dense",
+                "on_unavailable": {"use": "unrooted_fallback"},
+            },
+            {"id": "evidence", "op": "evidence.pack@1.0.0", "from": "ranked"},
+        ],
+        "output": "evidence",
+    }
+    with pytest.raises(CustomException) as exc_unrooted:
+        compile_pipeline(unrooted_fallback_def, registry=registry)
+    assert exc_unrooted.value.status_code == 400
+    assert exc_unrooted.value.custom_code == 40029
+
+    # 2. 非入口算子省略 from 字段 -> 必须拦截 40025，禁止跳过端口兼容性检查
+    omitted_from_def: dict[str, Any] = {
+        "kind": "retrieve",
+        "name": "omitted-from",
+        "version": 1,
+        "input": "query/v1",
+        "nodes": [
+            {"id": "plan", "op": "query.analyze@1.0.0", "from": "input"},
+            {"id": "missing_from_node", "op": "recall.bm25@1.0.0"},
+            {"id": "fused", "op": "fusion.rrf@1.0.0", "from": ["missing_from_node"]},
+            {"id": "evidence", "op": "evidence.pack@1.0.0", "from": "fused"},
+        ],
+        "output": "evidence",
+    }
+    with pytest.raises(CustomException) as exc_omitted:
+        compile_pipeline(omitted_from_def, registry=registry)
+    assert exc_omitted.value.status_code == 400
+    assert exc_omitted.value.custom_code == 40025

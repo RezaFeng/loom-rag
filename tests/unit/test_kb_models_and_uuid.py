@@ -13,10 +13,10 @@ from pathlib import Path
 from sqlalchemy import select
 
 import app.models  # noqa: F401 - 确保全部业务模型注册至 Base.metadata。
-from app.core.enums import OntologyReviewStatus
+from app.core.enums import ConceptRelationType, OntologyReviewStatus
 from app.db import session as db_session
 from app.models.base import Base
-from app.models.ontology import KbOntologyRule
+from app.models.ontology import KbConcept, KbOntologyRule
 from app.utils.uuid_tools import deterministic_uuid5, generate_uuid7
 
 EXPECTED_KB_TABLES = {
@@ -171,6 +171,30 @@ def test_bitemporal_kb_ontology_rule_persistence_and_shanghai_to_dict(isolated_d
     asyncio.run(_run())
 
 
-def test_kb_doc_chunks_table_retired_in_pr14() -> None:
-    """PR14: 确认关系库切块副本表已从 ORM 元数据彻底退役。"""
-    assert "kb_doc_chunks" not in Base.metadata.tables
+def test_kb_concept_relation_kind_uses_concept_relation_type_enum_default(isolated_db: Path) -> None:
+    """验证 KbConcept.relation_kind 列默认值为 ConceptRelationType.IS_A.value 并可持久化。"""
+    del isolated_db
+
+    relation_col = KbConcept.__table__.columns["relation_kind"]
+    assert relation_col.default is not None
+    assert relation_col.default.arg == ConceptRelationType.IS_A.value
+
+    async def _run() -> None:
+        """插入未显式指定 relation_kind 的概念记录，验证落库值为 is_a。"""
+        concept_uid = generate_uuid7()
+        async with db_session.AsyncSessionLocal() as db:
+            concept = KbConcept(
+                concept_uid=concept_uid,
+                tenant_id="tenant-ont",
+                kb_id="kb-ont",
+                concept_code="concept_root",
+                canonical_label="通用根概念",
+            )
+            db.add(concept)
+            await db.commit()
+
+        async with db_session.AsyncSessionLocal() as db:
+            loaded = (await db.execute(select(KbConcept).where(KbConcept.concept_uid == concept_uid))).scalar_one()
+            assert loaded.relation_kind == ConceptRelationType.IS_A.value
+
+    asyncio.run(_run())

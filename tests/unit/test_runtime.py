@@ -5,20 +5,29 @@
 """验证配置优先级、密钥守卫、启动失败逆序回收、表结构检查与有界同步线程池。"""
 
 import asyncio
+import io
 import threading
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
+from fastapi import Request
+from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
+from loguru import logger
 from sqlalchemy import Column, Integer, Table
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from app.core import config, executor, lifespan
 from app.core.enums import AuthMode
-from app.db import session
+from app.core.middleware import MAX_LOG_BODY_BYTES, mask_mapping
+from app.core.response import api_response
+from app.db import redis_client, session
 from app.main import create_app
 from app.models.base import Base
+from app.schemas.common import ApiResponseOut
+from app.schemas.system import RootHealthOut
 
 
 def test_local_config_precedence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -363,3 +372,158 @@ def test_build_async_engine_applies_pool_budget_for_postgresql_and_skips_for_sql
     finally:
         asyncio.run(pg_engine.dispose())
         asyncio.run(sqlite_engine.dispose())
+
+
+def test_db_and_redis_modules_do_not_cache_project_config_at_import(monkeypatch: pytest.MonkeyPatch) -> None:
+    """验证 app/db/session.py 与 app/db/redis_client.py 不在模块级缓存 project_config，动态读取 get_config()。"""
+    assert not hasattr(session, "project_config")
+    assert not hasattr(redis_client, "project_config")
+
+    captured_urls: list[str] = []
+
+    class _DummyRedis:
+        """用于记录创建 URL 与关闭行为的假 Redis 客户端。"""
+
+        async def aclose(self) -> None:
+            """模拟异步关闭连接池。"""
+            return None
+
+    def _fake_from_url(url: str) -> _DummyRedis:
+        """记录 Redis.from_url 收到的动态连接串。"""
+        captured_urls.append(url)
+        return _DummyRedis()
+
+    dynamic_cfg = config.BaseConfig(
+        ENV="test",
+        REDIS_HOST="10.99.0.1",
+        REDIS_PORT=6389,
+        REDIS_DB=5,
+        REDIS_PASSWORD="",
+    )
+    second_cfg = config.BaseConfig(
+        ENV="test",
+        REDIS_HOST="10.99.0.2",
+        REDIS_PORT=6390,
+        REDIS_DB=6,
+        REDIS_PASSWORD="",
+    )
+    active_cfg = [dynamic_cfg]
+    monkeypatch.setattr(redis_client, "get_config", lambda: active_cfg[0])
+    monkeypatch.setattr(redis_client.Redis, "from_url", staticmethod(_fake_from_url))
+
+    async def _verify() -> None:
+        """验证 create_redis_connection_pool 每次按需重建均动态读取最新 get_config()。"""
+        try:
+            await redis_client.create_redis_connection_pool(force=True)
+            active_cfg[0] = second_cfg
+            await redis_client.create_redis_connection_pool(force=True)
+            assert captured_urls == [
+                dynamic_cfg.redis_url,
+                second_cfg.redis_url,
+            ]
+        finally:
+            await redis_client.close_redis_connection_pool()
+
+    asyncio.run(_verify())
+
+
+def test_middleware_bounds_and_redacts_debug_body_logging_and_root_health_response_model(isolated_db: Path) -> None:
+    """验证 DEBUG 请求体日志受 4096 字节上限与跳过二进制上传约束、脱敏敏感与用户内容字段，以及 root_health 声明 response_model。"""
+    del isolated_db
+
+    # 1. 验证 mask_mapping 脱敏全部敏感与用户内容字段，同时保留非敏感 HTTP 头
+    redacted = mask_mapping(
+        {
+            "query": "sensitive user question",
+            "content": "sensitive document text",
+            "authorization": "Bearer abc",
+            "api_key": "key-123",
+            "password": "pw-456",
+            "token": "tok-789",
+            "content-type": "application/json",
+            "model": "qwen-test",
+        },
+        set(),
+    )
+    for key in ("query", "content", "authorization", "api_key", "password", "token"):
+        assert redacted[key] == "***"
+    assert redacted["content-type"] == "application/json"
+    assert redacted["model"] == "qwen-test"
+
+    # 2. 验证应用中间件行为与 root_health response_model
+    app = create_app(config.BaseConfig(ENV="test", DEBUG=True, DOCS_ENABLE=True))
+
+    root_routes = [route for route in app.routes if isinstance(route, APIRoute) and route.path == "/"]
+    assert len(root_routes) == 1
+    assert root_routes[0].response_model == ApiResponseOut[RootHealthOut]
+
+    @app.post("/v1/test-debug-body", summary="测试有界请求体日志")
+    async def _debug_body(request: Request) -> Any:
+        """返回收到的请求体长度。"""
+        raw = await request.body()
+        return api_response(data={"bytes": len(raw)})
+
+    log_stream = io.StringIO()
+    sink_id = logger.add(log_stream, format="{message}")
+    try:
+        with TestClient(app) as client:
+            # 2a. 小 JSON 请求体：记录日志并脱敏 query/content/token/api_key/password/authorization
+            small_resp = client.post(
+                "/v1/test-debug-body",
+                json={
+                    "query": "user-secret-query-text",
+                    "content": "user-secret-doc-content",
+                    "authorization": "Bearer secret-auth",
+                    "api_key": "secret-api-key",
+                    "password": "secret-password",
+                    "token": "secret-token",
+                    "safe_field": "visible-value",
+                },
+            )
+            assert small_resp.status_code == 200
+
+            # 2b. 超过 4096 字节的 JSON 请求体：不得记录完整请求体内容，仅记录截断标记与大小
+            oversized_marker = "OVERSIZED_BODY_SENTINEL_"
+            oversized_resp = client.post(
+                "/v1/test-debug-body",
+                json={"note": oversized_marker + ("x" * (MAX_LOG_BODY_BYTES + 256))},
+            )
+            assert oversized_resp.status_code == 200
+
+            # 2c. multipart 文件上传与二进制流：跳过请求体日志
+            multipart_resp = client.post(
+                "/v1/test-debug-body",
+                files={"file": ("sample.bin", b"MULTIPART_BINARY_SENTINEL", "application/octet-stream")},
+            )
+            assert multipart_resp.status_code == 200
+
+            binary_resp = client.post(
+                "/v1/test-debug-body",
+                content=b"RAW_BINARY_SENTINEL",
+                headers={"Content-Type": "application/octet-stream"},
+            )
+            assert binary_resp.status_code == 200
+
+            # 2d. 验证根路径接口正常返回且 OpenAPI Schema 注册了明确模型
+            root_resp = client.get("/")
+            assert root_resp.status_code == 200
+            assert root_resp.json()["data"]["status"] == "ok"
+            openapi = client.get("/openapi.json").json()
+            root_schema = openapi["paths"]["/"]["get"]["responses"]["200"]["content"]["application/json"]["schema"]
+            assert "$ref" in root_schema
+    finally:
+        logger.remove(sink_id)
+
+    output = log_stream.getvalue()
+    assert "visible-value" in output
+    assert "user-secret-query-text" not in output
+    assert "user-secret-doc-content" not in output
+    assert "secret-auth" not in output
+    assert "secret-api-key" not in output
+    assert "secret-password" not in output
+    assert "secret-token" not in output
+    assert oversized_marker not in output
+    assert '"body_truncated": true' in output
+    assert "MULTIPART_BINARY_SENTINEL" not in output
+    assert "RAW_BINARY_SENTINEL" not in output
+    assert '"body_skipped": "binary_or_multipart"' in output
