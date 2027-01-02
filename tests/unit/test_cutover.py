@@ -107,6 +107,10 @@ RETIRED = {
     "DifyRetrievalIn",
     "DifyRecordOut",
     "DifyRetrievalOut",
+    "_ILLUMINATION_RETRY_CONF_THRESHOLD",
+    "_should_accept_illumination_retry",
+    "_find_vertical_gutter",
+    "flatten_illumination_for_ocr",
 }
 WORKER_ENTRIES = {"execute_claimed_ingest_run", "execute_ingest_job", "run_ingest_task"}
 
@@ -486,6 +490,10 @@ def test_no_retired_paths() -> None:
         ("app/services/evidence/search.py", "def _tag_value_matches(tags, target): return False"),
         ("app/services/evidence/search.py", "def _evaluate_dify_field_operator(val, op, exp): return False"),
         ("app/services/evidence/search.py", "def _matches_dify_metadata_condition(fields, cond): return True"),
+        ("app/integrations/local_ocr.py", "_ILLUMINATION_RETRY_CONF_THRESHOLD = 0.72"),
+        ("app/integrations/local_ocr.py", "def _should_accept_illumination_retry(a, b, c, d): return False"),
+        ("app/integrations/local_ocr.py", "def _find_vertical_gutter(lines): return None"),
+        ("app/utils/image_ops.py", "def flatten_illumination_for_ocr(image_bytes): return image_bytes"),
     ],
 )
 def test_reintroduced_paths_are_detected(path: str, source: str) -> None:

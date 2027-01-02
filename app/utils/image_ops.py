@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import io
 import math
 import os
 from dataclasses import dataclass
@@ -369,44 +368,10 @@ def map_rotated_point_to_original(
     return max(0.0, min(orig_w, ox)), max(0.0, min(orig_h, oy))
 
 
-def flatten_illumination_for_ocr(image_bytes: bytes) -> bytes:
-    """使用形态学亮包络与除法光照归一化消除阴影与低对比度，输出高对比白底黑字 PNG。"""
-    if not image_bytes:
-        return image_bytes
-    try:
-        with Image.open(io.BytesIO(image_bytes)) as img:
-            transposed = ImageOps.exif_transpose(img)
-            gray = transposed.convert("L")
-            w, h = gray.size
-            if w < 8 or h < 8:
-                return image_bytes
-            arr = np.asarray(gray, dtype=np.float32)
-            if float(arr.max() - arr.min()) < 4.0:
-                return image_bytes
-            ds = max(1.0, min(4.0, max(w, h) / 360.0))
-            sw, sh = max(8, round(w / ds)), max(8, round(h / ds))
-            small = gray.resize((sw, sh), resample=Image.Resampling.BILINEAR)
-            k = max(5, min(15, round(max(sw, sh) / 36) | 1))
-            bg_small = small.filter(ImageFilter.MaxFilter(k)).filter(ImageFilter.BoxBlur(max(2, k // 3)))
-            bg = np.asarray(bg_small.resize((w, h), resample=Image.Resampling.BILINEAR), dtype=np.float32)
-            norm = np.clip((arr / np.maximum(bg, 12.0)) * 255.0, 0.0, 255.0)
-            lo = float(np.percentile(norm, 1))
-            hi = float(np.percentile(norm, 95))
-            if hi - lo < 4.0:
-                return image_bytes
-            stretched = np.clip((norm - lo) * (255.0 / (hi - lo)), 0.0, 255.0).astype(np.uint8)
-            out = io.BytesIO()
-            Image.fromarray(stretched, mode="L").convert("RGB").save(out, format="PNG")
-            return out.getvalue()
-    except Exception:  # noqa: BLE001
-        return image_bytes
-
-
 __all__ = [
     "SkewProbeResult",
     "clamp_thread_count",
     "estimate_pil_skew_angle",
-    "flatten_illumination_for_ocr",
     "label_connected_components_8",
     "map_rotated_point_to_original",
     "otsu_threshold",
