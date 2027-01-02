@@ -24,12 +24,13 @@
 | [`pull_oci_image.py`](../../scripts/benchmarks/colab_flagship/pull_oci_image.py) | 免 Docker 守护进程的 Docker Hub / GHCR `linux/amd64` OCI 镜像拉取与解包工具（含 SHA-256 校验与 whiteout 处理） | 纵向 |
 | [`bootstrap_ragflow.py`](../../scripts/benchmarks/colab_flagship/bootstrap_ragflow.py) | 注册 `RAGFlow v1.1.0` 测试账号、绑定共享 GPU `OpenAI-API-Compatible` Provider、解析并保存内部模型 UUID 至 `ragflow_auth.json` | 纵向 |
 | [`bootstrap_fastgpt.py`](../../scripts/benchmarks/colab_flagship/bootstrap_fastgpt.py) | 初始化 `FastGPT v4.18.4` MongoDB `ai_models`、`ai_default_models`（`catalogRevision: 3`）和 `personal` OpenAPI key 至 `fastgpt_auth.json` | 纵向 |
-| [`run_retrieval_3way.py`](../../scripts/benchmarks/colab_flagship/run_retrieval_3way.py) | Suites 1–6 文本检索评测；通过 `--systems loom`（横向）或 `--systems loom,ragflow,fastgpt`（纵向）切换；支持 `--skip-existing` 断点续跑 | 横向 + 纵向 |
-| [`run_ocr_vision_3way.py`](../../scripts/benchmarks/colab_flagship/run_ocr_vision_3way.py) | Suites 7、8a、8b、9（ViDoRe TAT-DQA、OmniDocBench v1.5、Real5-OmniDocBench 5 类真实退化扫描件、三栈资源快照）；同步导出 `vision_manifest.json` 与 `vidore_manifest.json` | 横向 + 纵向 |
-| [`run_loom_vlm_ablation.py`](../../scripts/benchmarks/colab_flagship/run_loom_vlm_ablation.py) | 在 `loom-rag` venv 内通过真实 `VisionProviderRegistry.from_settings(cfg).recognize_page(...)` 端到端测试 `PaddleOCR-VL-1.8`（`POST /layout-parsing`）与 `MinerU2.5-Pro`（OpenAI `/v1` `aio_two_step_extract`）；提取全部非失败/非 `furniture` 块（含表格）并增量落盘 `s78_loom_vlm_comparison.json` | 横向 |
+| [`run_retrieval_3way.py`](../../scripts/benchmarks/colab_flagship/run_retrieval_3way.py) | Suites 1–6 文本检索评测；SHA-256 指纹绑定 `.npz` 向量缓存、PR35 等价查询锚定连续选窗与 5 类精排状态计数；通过 `--systems loom`（横向）或 `--systems loom,ragflow,fastgpt`（纵向）切换；支持 `--skip-existing` 断点续跑 | 横向 + 纵向 |
+| [`run_ocr_vision_3way.py`](../../scripts/benchmarks/colab_flagship/run_ocr_vision_3way.py) | Suites 7、8a、8b、9（ViDoRe TAT-DQA、OmniDocBench v1.5、Real5-OmniDocBench 5 类真实退化扫描件、三栈资源快照）；接入生产歪斜/红章探针、三视图分离指标、同源页面分组与严格非零退出门禁；同步导出 `vision_manifest.json` 与 `vidore_manifest.json` | 横向 + 纵向 |
+| [`run_loom_vlm_ablation.py`](../../scripts/benchmarks/colab_flagship/run_loom_vlm_ablation.py) | 在 `loom-rag` venv 内通过真实 `VisionProviderRegistry.from_settings(cfg).recognize_page(...)` 接入生产歪斜/红章探针，端到端测试 `PaddleOCR-VL-1.8`（`POST /layout-parsing`）与 `MinerU2.5-Pro`（OpenAI `/v1` `aio_two_step_extract`）；输出三视图分离指标、同源页面分组并执行严格非零退出门禁 | 横向 |
+| [`ocr_error_attribution.py`](../../scripts/benchmarks/colab_flagship/ocr_error_attribution.py) | 数据集无关 6 类 OCR 错误归因器、规范 HTML 表格树编辑距离 `compute_html_table_teds`、三视图指标、同源页面分组 `group_by_source_page_id` 与严格完成门禁 `assert_complete_ocr_run`（提供纯函数与 CLI 入口） | 横向 + 诊断 |
 | [`mineru_openai_server.py`](../../scripts/benchmarks/colab_flagship/mineru_openai_server.py) | `opendatalab/MinerU2.5-Pro-2605-1.2B` 的 OpenAI 兼容 `/v1/chat/completions` 服务（FP16/BF16 CUDA，保留 MinerU 特殊 token，支持 `no_repeat_ngram_size` 与 `repetition_penalty`，免 Colab T4 上编译 vLLM） | 横向 |
-| [`eval_vidore_helper.py`](../../scripts/benchmarks/colab_flagship/eval_vidore_helper.py) | 在 `loom-rag` venv 内将任意解析器产出的 ViDoRe 页面文本写入 Qdrant 并统一执行混合检索 + 精排评分 | 横向 |
-| [`run_all_colab.sh`](../../scripts/benchmarks/colab_flagship/run_all_colab.sh) | 端到端编排器，通过 `MODE=horizontal` 或 `MODE=vertical` 一键跑完全部阶段 | 横向 + 纵向 |
+| [`eval_vidore_helper.py`](../../scripts/benchmarks/colab_flagship/eval_vidore_helper.py) | 在 `loom-rag` venv 内将任意解析器产出的 ViDoRe 页面文本写入 Qdrant 并统一执行混合检索 + 严格双射校验精排评分 | 横向 |
+| [`run_all_colab.sh`](../../scripts/benchmarks/colab_flagship/run_all_colab.sh) | 端到端编排器，通过 `MODE=horizontal` 或 `MODE=vertical` 一键跑完全部阶段；任一步骤失败时拒绝写 `DONE` 并以非零退出码终止 | 横向 + 纵向 |
 
 ### 0.2 权威公开测评集规格表（2024–2026，无自选 arXiv PDF）
 
@@ -60,6 +61,13 @@
    - 若直接用 `transformers 5.24.1` 加载 `PaddleOCR-VL-1.8`，须使用 `trust_remote_code=False`（原生内置 `PaddleOCRVLForConditionalGeneration` 才正确维护 KV-cache）。
 6. **`VisionPageResult` 评测取文口径**：`plain_text()` 默认跳过 `blk.kind == "table"`（正式入库时表格另存结构化表块）。在 OCR 质量与 ViDoRe 端到端检索对照中，VLM SPI 评测脚本统一提取全部非失败、非 `furniture` 块（含表格），确保表格内容参与评估且记录 `exact_bbox_pages`（匹配 `BBoxPrecision.EXACT_ELEMENT.value == "PrecExactElement"`）。
 7. **FastGPT `next-server` 进程名与 RSS 统计**：FastGPT `v4.18.4` standalone 在 `ps` 中的进程名为 `next-server (v16.4.6)` 而非 `projects/app/server.js`，早期快照 `s9_resources_3way.json` 将 `fastgpt_app` 计为 `0.0`，实测真实 RSS 为 `2,183.0 MiB`（全栈真实总计 `3,629.4 MiB`）。仓库 `run_ocr_vision_3way.py` 已修正匹配规则。
+8. **SHA-256 指纹绑定 `.npz` 向量缓存**：`run_retrieval_3way.py` 通过 `compute_embedding_cache_fingerprint(*, corpus_texts, model_name, dimensions, query_instruction, normalize)` 计算 64 位 SHA-256，将前 16 位写入文件名 `cache_emb_<suite>_<16hex>.npz`，并将完整 64 位指纹写入 `.npz` 的 `fingerprint` / `query_fingerprint` 元数据字段。加载时严格比对指纹与张量形状；变更模型名、维度、查询指令、归一化标志或任意语料切块文本均自动失效并重建，避免跨配置误命中旧缓存。
+9. **生产等价精排选窗与 5 类精排异常分桶**：`run_retrieval_3way.py` 按 PR35 等价逻辑构造查询锚定连续正文窗（保留标题/路径前缀 + 按查询词项 IDF/标识符权重滑动选窗 + 联合 Token 预算 `W_pair`，默认 `512` / 查询上限 `128`），请求完整 `top_n = len(window)` 并严格校验返回索引构成 `{0..W-1}` 双射且全为非布尔有限实数。所有精排结果精确分桶至 `rerank_ok`、`rerank_timeout`、`rerank_http_error`、`rerank_protocol_error`、`rerank_capacity_skipped`（不再折叠为单一 timeout），任一异常触发整批原子回退召回序。
+10. **OCR 生产探针等价、三视图分离指标、同源页面分组与严格完成门禁**：
+    - `run_ocr_vision_3way.py` 与 `run_loom_vlm_ablation.py` 统一调用生产 `app.utils.image_ops.estimate_pil_skew_angle` 与 `app.documents.decoders.probe_pil_red_seal`，向 `VisionProviderRegistry.recognize_page` 传递真实 `needs_deskew` 与 `has_red_seal`。
+    - 单页与聚合报告拆分为三视图指标：**`body_only_1_ned`**（排除页眉/页脚 `furniture` 与表格）、**`all_content_1_ned`**（正文 + 表格全内容视图）以及 **`table_teds` / `table_teds_struct`**（基于规范 HTML DOM 树编辑距离的内容与纯结构 TEDS）。
+    - 通过 `group_by_source_page_id` 按 `source_page_id` 聚合多退化样本，显式汇报有效独立源页数 `unique_source_pages`、组均值 `mean`、组最差值 `worst` 及 `paired_diagnostic` 标记，防止将同一源页的多张退化样本误读为独立泛化样本量。
+    - 通过 `assert_complete_ocr_run(expected_pages, processed_pages, error_count, done_marker_path, failure_manifest_path=...)` 执行严格完成门禁：任一页面报错或实测页数不足时清理旧 `DONE`、写出结构化 `*.failed.json` 失败清单并以非零退出码终止。
 
 ### 0.4 Colab GPU 环境与共享模型服务启动（横向与纵向共用）
 
@@ -137,7 +145,7 @@ python3 -m uvicorn mineru_openai_server:app --host 127.0.0.1 --port 8119 > /cont
 - `rerank_pure`：DBSF Top-40 纯精排重序（`BAAI/bge-reranker-v2-m3`，`max_length=2048`）
 - `rerank_blend_50_50`：50% DBSF 归一化分 + 50% 精排归一化分
 - `rerank_blend_30_70`：30% DBSF 归一化分 + 70% 精排归一化分
-- `rerank_450ms_budget`（仅 LeCaRDv2）：走生产函数 `rerank_cross_encoder` 检验 450ms 硬超时预算与超时回退数
+- `rerank_budget_parity`（仅 LeCaRDv2）：走生产函数 `rerank_cross_encoder`，并输出 5 桶 `budget_rerank_status_counts`（`rerank_ok` / `rerank_timeout` / `rerank_http_error` / `rerank_protocol_error` / `rerank_capacity_skipped`）
 
 一键横向复跑命令（全部 Suites 1–9 + GPU VLM 消融，跳过外部系统）：
 
@@ -156,9 +164,30 @@ MODE=horizontal nohup bash scripts/benchmarks/colab_flagship/run_all_colab.sh \
 
 ### 1.3 横向版本回归核对清单
 
-- 对比前后 commit 时固定同一份 `--cache-dir`（或确认向量模型未变更）与 seed `2026`。
-- 重点核查：`dbsf_hybrid` 相对 `dense_only` / `sparse_only` 的增益、`rerank_truncation_rate`、`rerank_450ms_timeouts`、Real5-OmniDocBench 5 类退化子项的 `avg_sim_1_minus_ned` 与 `avg_char_f1`。
-- 如修改了切块策略（`chunker.py`），须同时汇报 `num_chunks` 与 `ingest_sec` 变化，并清空旧 `.npz` 向量缓存重算。
+- 对比前后 commit 时固定同一份 `--cache-dir` 与 seed `2026`；如修改切块策略、模型名、维度或 `--query-instruction`，SHA-256 指纹会自动失效旧 `.npz` 缓存并重新编码，同时在结果 JSON 中记录 `embedding_cache_fingerprint` 与 `embedding_cache_hit`。
+- 重点核查：`dbsf_hybrid` 相对 `dense_only` / `sparse_only` 的增益、`rerank_truncation_rate`、5 类 `rerank_status_counts`（以及 LeCaRDv2 的 `budget_rerank_status_counts`）、三视图指标（`avg_body_only_1_ned`、`avg_all_content_1_ned`、`avg_table_teds`、`avg_table_teds_struct`）及 `source_page_grouped` 的 `unique_source_pages` / 组均值 / 组最差值。
+- 如修改了切块策略（`chunker.py`），须同时汇报 `num_chunks` 与 `ingest_sec` 变化。
+
+### 1.4 数据集无关 6 类 OCR 错误归因 CLI
+
+[`ocr_error_attribution.py`](../../scripts/benchmarks/colab_flagship/ocr_error_attribution.py) 提供纯函数与独立 CLI，将任意 OCR 评测样本的残差正交拆解为 6 类物理/结构误差（不依赖任何数据集名或样本 ID）：
+
+| 误差桶 | 字段名 | 物理/结构含义 |
+| --- | --- | --- |
+| 1. 页眉页脚泄露 | `furniture_leakage_chars` | 落入页眉/页脚/边栏带或匹配 `gt_furniture_text`、但被错误归入正文层（`kind != "furniture"`）的字符数 |
+| 2. 重复检测 | `duplicate_detection_chars` | 空间重叠框（IoU/IoMin）与相邻/框内滑窗 n-gram 重复引入的多余字符数 |
+| 3. 漏检 | `missed_detection_chars` | 参考正文 `gt_body_text` 中未在预测块集合里建立对齐的完全漏检字符数 |
+| 4. 字符识别误差 | `recognition_cer_chars` | 剥离排序与漏检后，在已对齐 `(gt, pred)` 段对内部计算的纯 Levenshtein 编辑距离总和 |
+| 5. 阅读顺序错位 | `reading_order_inversions` / `reading_order_delta_1_ned` / `reading_order_kendall_rate` | 对齐块相对规范参考序的逆序对数、Kendall 逆序率与理想重排带来的 `1-NED` 恢复幅度 $\Delta_{\text{order}}$ |
+| 6. 表格结构失真 | `table_structure_teds_loss` / `table_content_teds_loss` | 基于规范 HTML 表格树编辑距离的 $1 - \text{TEDS}_{\text{struct}}$ 结构损失与 $\max(0, \text{TEDS}_{\text{struct}} - \text{TEDS}_{\text{full}})$ 内容损失 |
+
+CLI 调用示例（输入为 JSON 列表或 JSONL，每条记录包含 `gt_body_text`、`pred_blocks`，可选 `gt_tables`、`pred_tables`、`gt_furniture_text`、`source_page_id`）：
+
+```bash
+python3 scripts/benchmarks/colab_flagship/ocr_error_attribution.py \
+  --input /content/results/ocr_samples.jsonl \
+  --output /content/results/ocr_attribution_report.json
+```
 
 ---
 

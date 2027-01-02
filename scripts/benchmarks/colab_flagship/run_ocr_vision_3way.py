@@ -15,26 +15,50 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import html
 import io
 import json
 import logging
-import math
 import os
-import re
 import subprocess
 import sys
 import time
 import urllib.request
 import uuid
 from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass
-from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 from PIL import Image
+
+try:
+    from scripts.benchmarks.colab_flagship.eval_vidore_helper import recall_metrics
+    from scripts.benchmarks.colab_flagship.ocr_error_attribution import (
+        FURNITURE_BLOCK_KINDS,
+        TABLE_BLOCK_KINDS,
+        assert_complete_ocr_run,
+        compute_three_view_ocr_metrics,
+        extract_html_tables,
+        group_by_source_page_id,
+        normalize_ocr_text,
+        strip_html_tables,
+    )
+    from scripts.benchmarks.colab_flagship.run_retrieval_3way import validate_rerank_response
+except ModuleNotFoundError:
+    from eval_vidore_helper import recall_metrics  # type: ignore[no-redef]
+    from ocr_error_attribution import (  # type: ignore[no-redef]
+        FURNITURE_BLOCK_KINDS,
+        TABLE_BLOCK_KINDS,
+        assert_complete_ocr_run,
+        compute_three_view_ocr_metrics,
+        extract_html_tables,
+        group_by_source_page_id,
+        normalize_ocr_text,
+        strip_html_tables,
+    )
+    from run_retrieval_3way import validate_rerank_response  # type: ignore[no-redef]
 
 logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(message)s", datefmt="%H:%M:%S")
 log = logging.getLogger("run_ocr_vision_3way")
@@ -51,31 +75,54 @@ class VisionCtx:
     mongo_uri: str
 
 
-def norm_text(s: str) -> str:
-    """Normalize HTML/whitespace/case for OCR comparison."""
-    cleaned = html.unescape(s or "")
-    cleaned = re.sub(r"<[^>]+>", " ", cleaned)
-    return re.sub(r"\s+", "", cleaned).lower()
+def probe_page_image_signals(image_bytes: bytes) -> tuple[float, bool, bool]:
+    """Run production skew and red-seal probes on raw page image bytes."""
+    from app.documents.decoders import probe_pil_red_seal
+    from app.utils.image_ops import estimate_pil_skew_angle
+
+    with Image.open(io.BytesIO(image_bytes)) as img:
+        skew_angle, needs_deskew = estimate_pil_skew_angle(img, max_angle=15.0, angle_threshold=0.8)
+        has_red_seal, _ = probe_pil_red_seal(img)
+    return float(skew_angle), bool(needs_deskew), bool(has_red_seal)
 
 
-def text_sim(gt: str, pred: str) -> float:
-    """Compute normalized edit similarity (1 - NED), preferring rapidfuzz when installed."""
-    a, b = norm_text(gt), norm_text(pred)
-    if not a and not b:
-        return 1.0
-    if not a or not b:
-        return 0.0
-    try:
-        from rapidfuzz.distance import Levenshtein
+async def recognize_page_with_production_probes(
+    reg: Any,
+    image_bytes: bytes,
+    *,
+    page_no: int = 1,
+    mime_type: str = "image/png",
+) -> tuple[Any, float, bool, bool]:
+    """Probe real skew/red-seal signals and invoke ``reg.recognize_page`` with production parity."""
+    skew_angle, needs_deskew, has_red_seal = probe_page_image_signals(image_bytes)
+    res = await reg.recognize_page(
+        image_bytes,
+        page_no=page_no,
+        mime_type=mime_type,
+        use_cache=False,
+        has_red_seal=has_red_seal,
+        needs_deskew=needs_deskew,
+    )
+    return res, skew_angle, needs_deskew, has_red_seal
 
-        return max(0.0, 1.0 - Levenshtein.distance(a, b) / max(len(a), len(b)))
-    except ImportError:
-        return SequenceMatcher(None, a[:6000], b[:6000]).ratio()
+
+def extract_vision_page_views(res: Any) -> tuple[str, str, list[str]]:
+    """Extract separated ``(body_only_text, all_content_text, table_htmls)`` from a VisionPageResult."""
+    body_text = str(res.plain_text())
+    all_parts: list[str] = []
+    for blk in res.blocks:
+        if blk.failed or str(blk.kind).lower() in FURNITURE_BLOCK_KINDS:
+            continue
+        piece = str(blk.text or blk.html or "").strip()
+        if piece:
+            all_parts.append(piece)
+    table_htmls = [str(blk.html).strip() for blk in res.table_blocks() if str(blk.html or "").strip()]
+    return body_text, "\n".join(all_parts), table_htmls
 
 
 def char_f1_rec(gt: str, pred: str) -> dict[str, float]:
     """Compute bag-of-characters precision, recall, and F1."""
-    a, b = norm_text(gt), norm_text(pred)
+    a, b = normalize_ocr_text(gt), normalize_ocr_text(pred)
     if not a:
         val = 1.0 if not b else 0.0
         return {"char_recall": val, "char_precision": val, "char_f1": val}
@@ -143,38 +190,16 @@ def gpu_embed(gpu_url: str, texts: list[str], batch_size: int = 32) -> np.ndarra
 
 
 def gpu_rerank(gpu_url: str, query: str, docs: list[str]) -> list[float]:
-    """Score candidate documents via the shared GPU reranker endpoint."""
+    """Score candidate documents via ``/v1/rerank`` with full ``top_n`` and strict bijection validation."""
     if not docs:
         return []
-    res = http_json("POST", f"{gpu_url}/v1/rerank", {"model": "BAAI/bge-reranker-v2-m3", "query": query, "documents": docs, "max_length": 2048}, timeout=120)
-    sc = [0.0] * len(docs)
-    for it in res.get("results", []):
-        sc[int(it["index"])] = float(it["relevance_score"])
-    return sc
-
-
-def _recall_metrics(ranks_list: list[list[str]], gold_list: list[str]) -> dict[str, float]:
-    """Compute Recall@1/5/10, MRR@10, and nDCG@10 for single-gold page retrieval."""
-    r1 = r5 = r10 = mrr = ndcg = 0.0
-    n = max(1, len(gold_list))
-    for ranked, gold in zip(ranks_list, gold_list, strict=True):
-        dedup = list(dict.fromkeys(ranked))
-        if gold in dedup[:1]:
-            r1 += 1.0
-        if gold in dedup[:5]:
-            r5 += 1.0
-        if gold in dedup[:10]:
-            r10 += 1.0
-            pos = dedup.index(gold) + 1
-            mrr += 1.0 / pos
-            ndcg += 1.0 / math.log2(pos + 1.0)
-    return {
-        "Recall@1": round(r1 / n, 4),
-        "Recall@5": round(r5 / n, 4),
-        "Recall@10": round(r10 / n, 4),
-        "MRR@10": round(mrr / n, 4),
-        "nDCG@10": round(ndcg / n, 4),
-    }
+    res = http_json(
+        "POST",
+        f"{gpu_url}/v1/rerank",
+        {"model": "BAAI/bge-reranker-v2-m3", "query": query, "documents": docs, "top_n": len(docs), "max_length": 2048},
+        timeout=120,
+    )
+    return validate_rerank_response(res, len(docs))
 
 
 def rf_parse_pdf(rf_auth: dict[str, Any], ds_id: str, fname: str, pdf_bytes: bytes, max_wait: int = 180) -> dict[str, Any]:
@@ -266,6 +291,12 @@ def fg_parse_pdf(ctx: VisionCtx, fg_auth: dict[str, Any], ds_id: str, fname: str
         return {"ok": False, "col_id": "", "s": round(time.perf_counter() - t0, 2), "text": "", "tables": 0, "error": str(exc)[:200]}
 
 
+def mean_optional(values: Sequence[float | None]) -> float | None:
+    """Average non-None finite floats rounded to 4 decimals, or return None when empty."""
+    valid = [float(v) for v in values if v is not None]
+    return round(sum(valid) / len(valid), 4) if valid else None
+
+
 def _score_gt_pages(
     ctx: VisionCtx,
     pages_info: list[dict[str, Any]],
@@ -275,7 +306,7 @@ def _score_gt_pages(
     label: str,
     systems: set[str],
 ) -> dict[str, Any]:
-    """Run all selected systems on ground-truth OCR pages and aggregate overall + per-category stats."""
+    """Run all selected systems on ground-truth OCR pages with separated 3-view and source-page metrics."""
     rf_ds = None
     fg_ds = None
     if "ragflow" in systems and rf_auth is not None:
@@ -294,13 +325,24 @@ def _score_gt_pages(
         )["data"]
     rows: list[dict[str, Any]] = []
 
-    async def _ocr_loom(img_b: bytes, mime: str) -> tuple[str, float, str | None, float]:
+    async def _ocr_loom(img_b: bytes, mime: str) -> tuple[str, str, list[str], float, str | None, float, float, bool, bool]:
         t0 = time.perf_counter()
         try:
-            res = await reg.recognize_page(img_b, page_no=1, mime_type=mime, use_cache=False)
-            return str(res.plain_text()), round(time.perf_counter() - t0, 2), None, round(float(res.confidence), 4)
+            res, skew_angle, needs_deskew, has_red_seal = await recognize_page_with_production_probes(reg, img_b, page_no=1, mime_type=mime)
+            pred_body, pred_all, pred_tables = extract_vision_page_views(res)
+            return (
+                pred_body,
+                pred_all,
+                pred_tables,
+                round(time.perf_counter() - t0, 2),
+                None,
+                round(float(res.confidence), 4),
+                skew_angle,
+                needs_deskew,
+                has_red_seal,
+            )
         except Exception as exc:  # noqa: BLE001
-            return "", round(time.perf_counter() - t0, 2), f"{type(exc).__name__}: {exc}", 0.0
+            return "", "", [], round(time.perf_counter() - t0, 2), f"{type(exc).__name__}: {exc}", 0.0, 0.0, False, False
 
     active_keys = [k for s, k in (("loom", "loom_pr27"), ("ragflow", "ragflow_deepdoc"), ("fastgpt", "fastgpt_pdf")) if s in systems]
     for i, pi in enumerate(pages_info, 1):
@@ -308,76 +350,138 @@ def _score_gt_pages(
         mime = "image/png" if str(pi["img_path"]).lower().endswith(".png") else "image/jpeg"
         pdf_bytes = img_to_pdf_bytes(img_bytes) if ("ragflow" in systems or "fastgpt" in systems) else b""
         fname = f"{label}_{i:02d}.pdf"
-        gt_text = str(pi["gt_text"])
+        gt_body = str(pi["gt_body_text"])
+        gt_all = str(pi["gt_all_content_text"])
+        gt_tables: list[str] = list(pi.get("gt_tables") or [])
+        source_page_id = str(pi.get("source_page_id") or Path(str(pi["img_path"])).stem)
 
         row: dict[str, Any] = {
             "idx": i,
+            "source_page_id": source_page_id,
             "category": pi.get("category"),
             "language": pi.get("language"),
-            "gt_chars": len(norm_text(gt_text)),
-            "gt_tables": pi.get("gt_tables", 0),
+            "gt_chars": len(normalize_ocr_text(gt_all)),
+            "gt_body_chars": len(normalize_ocr_text(gt_body)),
+            "gt_tables": len(gt_tables),
         }
         parts: list[str] = []
         if "loom" in systems and reg is not None:
-            l_txt, l_s, l_err, l_conf = asyncio.run(_ocr_loom(img_bytes, mime))
+            l_body, l_all, l_tbls, l_s, l_err, l_conf, skew_deg, deskew_flag, seal_flag = asyncio.run(_ocr_loom(img_bytes, mime))
+            views = compute_three_view_ocr_metrics(
+                gt_body_text=gt_body,
+                pred_body_text=l_body,
+                gt_all_content_text=gt_all,
+                pred_all_content_text=l_all,
+                gt_tables=gt_tables,
+                pred_tables=l_tbls,
+            )
             row["loom_pr27"] = {
                 "s": l_s,
-                "sim": round(text_sim(gt_text, l_txt), 4),
-                **char_f1_rec(gt_text, l_txt),
+                **views,
+                **char_f1_rec(gt_all, l_all),
                 "conf": l_conf,
-                "pred_chars": len(norm_text(l_txt)),
+                "pred_chars": len(normalize_ocr_text(l_all)),
+                "tables": len(l_tbls),
+                "skew_angle": skew_deg,
+                "needs_deskew": deskew_flag,
+                "has_red_seal": seal_flag,
                 "error": l_err,
             }
-            parts.append(f"loom:{l_s}s/F1={row['loom_pr27']['char_f1']}")
+            parts.append(f"loom:{l_s}s/body={views['body_only_1_ned']}/all={views['all_content_1_ned']}")
         if "ragflow" in systems and rf_auth is not None and rf_ds is not None:
             rf_r = rf_parse_pdf(rf_auth, rf_ds, fname, pdf_bytes)
+            rf_tables = extract_html_tables(rf_r["text"])
+            rf_body = strip_html_tables(rf_r["text"])
+            views = compute_three_view_ocr_metrics(
+                gt_body_text=gt_body,
+                pred_body_text=rf_body,
+                gt_all_content_text=gt_all,
+                pred_all_content_text=rf_r["text"],
+                gt_tables=gt_tables,
+                pred_tables=rf_tables,
+            )
             row["ragflow_deepdoc"] = {
                 "s": rf_r["s"],
-                "sim": round(text_sim(gt_text, rf_r["text"]), 4),
-                **char_f1_rec(gt_text, rf_r["text"]),
+                **views,
+                **char_f1_rec(gt_all, rf_r["text"]),
                 "tables": rf_r["tables"],
-                "pred_chars": len(norm_text(rf_r["text"])),
+                "pred_chars": len(normalize_ocr_text(rf_r["text"])),
                 "error": rf_r["error"],
             }
-            parts.append(f"RF:{rf_r['s']}s/F1={row['ragflow_deepdoc']['char_f1']}")
+            parts.append(f"RF:{rf_r['s']}s/body={views['body_only_1_ned']}")
         if "fastgpt" in systems and fg_auth is not None and fg_ds is not None:
             fg_r = fg_parse_pdf(ctx, fg_auth, fg_ds, fname, pdf_bytes)
+            fg_tables = extract_html_tables(fg_r["text"])
+            fg_body = strip_html_tables(fg_r["text"])
+            views = compute_three_view_ocr_metrics(
+                gt_body_text=gt_body,
+                pred_body_text=fg_body,
+                gt_all_content_text=gt_all,
+                pred_all_content_text=fg_r["text"],
+                gt_tables=gt_tables,
+                pred_tables=fg_tables,
+            )
             row["fastgpt_pdf"] = {
                 "s": fg_r["s"],
-                "sim": round(text_sim(gt_text, fg_r["text"]), 4),
-                **char_f1_rec(gt_text, fg_r["text"]),
+                **views,
+                **char_f1_rec(gt_all, fg_r["text"]),
                 "tables": fg_r["tables"],
-                "pred_chars": len(norm_text(fg_r["text"])),
+                "pred_chars": len(normalize_ocr_text(fg_r["text"])),
                 "error": fg_r["error"],
             }
-            parts.append(f"FG:{fg_r['s']}s/F1={row['fastgpt_pdf']['char_f1']}")
+            parts.append(f"FG:{fg_r['s']}s/body={views['body_only_1_ned']}")
         rows.append(row)
         log.info("  [%s %d/%d] %s gt=%d | %s", label, i, len(pages_info), pi.get("category"), row["gt_chars"], " | ".join(parts))
 
     def _agg_sys(k: str, subset: list[dict[str, Any]]) -> dict[str, Any]:
         n = max(1, len(subset))
+        err_cnt = sum(1 for r in subset if r[k]["error"])
+        teds_vals = [r[k]["table_teds"] for r in subset if r[k]["table_teds"] is not None]
+        teds_struct_vals = [r[k]["table_teds_struct"] for r in subset if r[k]["table_teds_struct"] is not None]
         return {
-            "ok": sum(1 for r in subset if not r[k]["error"]),
+            "ok": len(subset) - err_cnt,
+            "errors": err_cnt,
             "total": len(subset),
             "avg_s": round(sum(float(r[k]["s"]) for r in subset) / n, 2),
-            "avg_sim_1_minus_ned": round(sum(float(r[k]["sim"]) for r in subset) / n, 4),
+            "avg_body_only_1_ned": round(sum(float(r[k]["body_only_1_ned"]) for r in subset) / n, 4),
+            "avg_all_content_1_ned": round(sum(float(r[k]["all_content_1_ned"]) for r in subset) / n, 4),
+            "avg_table_teds": mean_optional(teds_vals),
+            "avg_table_teds_struct": mean_optional(teds_struct_vals),
+            "table_pages": len(teds_vals),
             "avg_char_recall": round(sum(float(r[k]["char_recall"]) for r in subset) / n, 4),
             "avg_char_f1": round(sum(float(r[k]["char_f1"]) for r in subset) / n, 4),
         }
 
     by_cat = {cat: {k: _agg_sys(k, [r for r in rows if str(r["category"]) == cat]) for k in active_keys} for cat in sorted({str(r["category"]) for r in rows})}
+    source_grouped = {
+        k: group_by_source_page_id(
+            [
+                {
+                    "source_page_id": r["source_page_id"],
+                    "category": r["category"],
+                    **r[k],
+                }
+                for r in rows
+            ],
+        )
+        for k in active_keys
+    }
     return {
         "n_pages": len(rows),
         "overall": {k: _agg_sys(k, rows) for k in active_keys},
         "by_category": by_cat,
+        "source_page_grouped": source_grouped,
         "pages": rows,
         "_manifest_pages": [
             {
                 "img_path": str(pi["img_path"]),
-                "gt_text": pi["gt_text"],
+                "source_page_id": str(pi.get("source_page_id") or Path(str(pi["img_path"])).stem),
+                "gt_body_text": pi["gt_body_text"],
+                "gt_all_content_text": pi["gt_all_content_text"],
+                "gt_furniture_text": pi.get("gt_furniture_text", ""),
+                "gt_tables": list(pi.get("gt_tables") or []),
                 "category": pi.get("category"),
                 "language": pi.get("language"),
-                "gt_tables": pi.get("gt_tables", 0),
             }
             for pi in pages_info
         ],
@@ -401,20 +505,39 @@ def _build_omnidoc_gt_index() -> tuple[list[dict[str, Any]], dict[str, dict[str,
     return items, by_name
 
 
-def _extract_gt(it: dict[str, Any]) -> tuple[str, int]:
-    """Extract reading-order text and table count from an OmniDocBench item."""
+def _extract_gt(it: dict[str, Any]) -> dict[str, Any]:
+    """Extract separated body, all-content, furniture, and HTML table views from a layout item."""
     dets = sorted(it.get("layout_dets") or [], key=lambda d: d.get("order") if isinstance(d.get("order"), (int, float)) else 9999)
-    parts: list[str] = []
-    tbls = 0
+    body_parts: list[str] = []
+    all_parts: list[str] = []
+    furniture_parts: list[str] = []
+    tables: list[str] = []
     for d in dets:
-        ct = str(d.get("category_type") or "")
-        if ct == "abandon":
+        ct = str(d.get("category_type") or "").strip().lower()
+        txt = str(d.get("text") or "").strip()
+        raw_html = str(d.get("html") or "").strip()
+        if ct in FURNITURE_BLOCK_KINDS:
+            if txt:
+                furniture_parts.append(txt)
             continue
-        if ct == "table":
-            tbls += 1
-        if d.get("text"):
-            parts.append(str(d["text"]))
-    return "\n".join(parts), tbls
+        if ct in TABLE_BLOCK_KINDS:
+            if raw_html and "<table" in raw_html.lower():
+                tables.append(raw_html)
+            elif txt and "<table" in txt.lower():
+                tables.append(txt)
+            piece = txt or raw_html
+            if piece:
+                all_parts.append(piece)
+            continue
+        if txt:
+            body_parts.append(txt)
+            all_parts.append(txt)
+    return {
+        "gt_body_text": "\n".join(body_parts),
+        "gt_all_content_text": "\n".join(all_parts),
+        "gt_furniture_text": "\n".join(furniture_parts),
+        "gt_tables": tables,
+    }
 
 
 def run_suite_8a_omnidoc(
@@ -463,12 +586,12 @@ def run_suite_8a_omnidoc(
             except Exception as exc:  # noqa: BLE001
                 log.debug("Skipping OmniDocBench image %s: %s", im, exc)
                 continue
-        gt_t, gt_tb = _extract_gt(it)
+        gt_views = _extract_gt(it)
         pages_info.append(
             {
                 "img_path": lp,
-                "gt_text": gt_t,
-                "gt_tables": gt_tb,
+                "source_page_id": Path(str(im)).stem,
+                **gt_views,
                 "category": pa.get("data_source", "other"),
                 "language": pa.get("language", "other"),
             },
@@ -508,13 +631,14 @@ def run_suite_8b_real5(
             if not it:
                 continue
             lp = hf_hub_download("PaddlePaddle/Real5-OmniDocBench", f, repo_type="dataset")
-            gt_t, gt_tb = _extract_gt(it)
+            gt_views = _extract_gt(it)
             pa = (it.get("page_info") or {}).get("page_attribute") or {}
+            source_id = Path(str((it.get("page_info") or {}).get("image_path") or Path(f).name)).stem
             pages_info.append(
                 {
                     "img_path": lp,
-                    "gt_text": gt_t,
-                    "gt_tables": gt_tb,
+                    "source_page_id": source_id,
+                    **gt_views,
                     "category": cat.replace("Real5-OmniDocBench-", ""),
                     "language": pa.get("language", "other"),
                 },
@@ -575,11 +699,17 @@ def run_suite_7_vidore_tatdqa(
     if "loom" in systems and reg is not None:
         t0 = time.perf_counter()
         loom_texts: dict[str, str] = {}
+        loom_errors: list[dict[str, Any]] = []
 
         async def _ocr_all() -> None:
             for fn in page_list:
-                res = await reg.recognize_page(page_bytes[fn], page_no=1, mime_type="image/png", use_cache=False)
-                loom_texts[fn] = str(res.plain_text())
+                try:
+                    res, _skew, _deskew, _seal = await recognize_page_with_production_probes(reg, page_bytes[fn], page_no=1, mime_type="image/png")
+                    _body, all_text, _tbls = extract_vision_page_views(res)
+                    loom_texts[fn] = all_text
+                except Exception as exc:  # noqa: BLE001
+                    loom_texts[fn] = ""
+                    loom_errors.append({"suite": "s7_vidore", "system": "loom_pr27", "page": fn, "error": f"{type(exc).__name__}: {exc}"})
 
         asyncio.run(_ocr_all())
         ocr_s = round(time.perf_counter() - t0, 2)
@@ -648,7 +778,14 @@ def run_suite_7_vidore_tatdqa(
                 await raw.close()
 
         asyncio.run(_qdrant_vidore())
-        out["loom_pr27"] = {"ocr_sec": ocr_s, "hybrid": _recall_metrics(loom_hybrid_ranks, gold_list), "rerank": _recall_metrics(loom_rr_ranks, gold_list)}
+        out["loom_pr27"] = {
+            "ocr_sec": ocr_s,
+            "processed_pages": len(loom_texts),
+            "error_pages": len(loom_errors),
+            "errors": loom_errors,
+            "hybrid": recall_metrics(loom_hybrid_ranks, gold_list),
+            "rerank": recall_metrics(loom_rr_ranks, gold_list),
+        }
 
     if "ragflow" in systems and rf_auth is not None:
         rf_ds = http_json(
@@ -658,11 +795,14 @@ def run_suite_7_vidore_tatdqa(
             headers={"Authorization": rf_auth["auth_header"]},
         )["data"]["id"]
         rf_doc_map: dict[str, str] = {}
+        rf_errors: list[dict[str, Any]] = []
         t_rf = time.perf_counter()
         for i, fn in enumerate(page_list):
             r = rf_parse_pdf(rf_auth, rf_ds, f"vd_{i:03d}.pdf", img_to_pdf_bytes(page_bytes[fn]))
             if r["doc_id"]:
                 rf_doc_map[r["doc_id"]] = fn
+            if not r.get("ok") or r.get("error"):
+                rf_errors.append({"suite": "s7_vidore", "system": "ragflow_v1_1_0", "page": fn, "error": str(r.get("error") or "parse_failed")})
         rf_ing_s = round(time.perf_counter() - t_rf, 2)
         rf_ranks: list[list[str]] = []
         rf_rr_ranks: list[list[str]] = []
@@ -689,7 +829,14 @@ def run_suite_7_vidore_tatdqa(
                 headers={"Authorization": rf_auth["auth_header"]},
             )
             rf_rr_ranks.append([rf_doc_map.get(str(c.get("document_id")), "") for c in ((s2.get("data") or {}).get("chunks") or [])])
-        out["ragflow_v1_1_0"] = {"ingest_sec": rf_ing_s, "hybrid": _recall_metrics(rf_ranks, gold_list), "rerank": _recall_metrics(rf_rr_ranks, gold_list)}
+        out["ragflow_v1_1_0"] = {
+            "ingest_sec": rf_ing_s,
+            "processed_pages": len(page_list),
+            "error_pages": len(rf_errors),
+            "errors": rf_errors,
+            "hybrid": recall_metrics(rf_ranks, gold_list),
+            "rerank": recall_metrics(rf_rr_ranks, gold_list),
+        }
 
     if "fastgpt" in systems and fg_auth is not None:
         fg_ds = http_json(
@@ -699,11 +846,14 @@ def run_suite_7_vidore_tatdqa(
             headers=fg_auth["auth_headers"],
         )["data"]
         fg_col_map: dict[str, str] = {}
+        fg_errors: list[dict[str, Any]] = []
         t_fg = time.perf_counter()
         for i, fn in enumerate(page_list):
             r = fg_parse_pdf(ctx, fg_auth, fg_ds, f"vd_{i:03d}.pdf", img_to_pdf_bytes(page_bytes[fn]))
             if r["col_id"]:
                 fg_col_map[r["col_id"]] = fn
+            if not r.get("ok") or r.get("error"):
+                fg_errors.append({"suite": "s7_vidore", "system": "fastgpt_v4_18_4", "page": fn, "error": str(r.get("error") or "parse_failed")})
         fg_ing_s = round(time.perf_counter() - t_fg, 2)
         fg_ranks: list[list[str]] = []
         fg_rr_ranks: list[list[str]] = []
@@ -732,7 +882,14 @@ def run_suite_7_vidore_tatdqa(
                 headers=fg_auth["auth_headers"],
             )
             fg_rr_ranks.append([fg_col_map.get(str(c.get("collectionId")), "") for c in ((s2.get("data") or {}).get("list") or [])])
-        out["fastgpt_v4_18_4"] = {"ingest_sec": fg_ing_s, "hybrid": _recall_metrics(fg_ranks, gold_list), "rerank": _recall_metrics(fg_rr_ranks, gold_list)}
+        out["fastgpt_v4_18_4"] = {
+            "ingest_sec": fg_ing_s,
+            "processed_pages": len(page_list),
+            "error_pages": len(fg_errors),
+            "errors": fg_errors,
+            "hybrid": recall_metrics(fg_ranks, gold_list),
+            "rerank": recall_metrics(fg_rr_ranks, gold_list),
+        }
 
     return out
 
@@ -854,6 +1011,40 @@ def main() -> None:
     s9 = collect_suite_9_resources()
     (ctx.results_dir / "s9_resources_3way.json").write_text(json.dumps(s9, indent=2, ensure_ascii=False), encoding="utf-8")
 
+    # Enforce strict completeness & zero-error gate across s8a, s8b, and s7 (all active stacks) before marking DONE.
+    active_keys = [k for s, k in (("loom", "loom_pr27"), ("ragflow", "ragflow_deepdoc"), ("fastgpt", "fastgpt_pdf")) if s in systems]
+    s7_sys_keys = [k for s, k in (("loom", "loom_pr27"), ("ragflow", "ragflow_v1_1_0"), ("fastgpt", "fastgpt_v4_18_4")) if s in systems]
+    expected_pages = (24 + 25) * len(active_keys) + int(s7.get("n_pages", 0)) * len(s7_sys_keys)
+    processed_pages = 0
+    error_count = 0
+    error_details: list[dict[str, Any]] = []
+    for suite_label, suite_res in (("s8a", s8a), ("s8b", s8b)):
+        for page_row in suite_res.get("pages", []):
+            for sys_key in active_keys:
+                sys_rec = page_row.get(sys_key)
+                if sys_rec is None:
+                    continue
+                processed_pages += 1
+                if sys_rec.get("error"):
+                    error_count += 1
+                    error_details.append({"suite": suite_label, "system": sys_key, "idx": page_row.get("idx"), "error": sys_rec["error"]})
+    for s7_key in s7_sys_keys:
+        s7_rec = s7.get(s7_key)
+        if not isinstance(s7_rec, dict):
+            continue
+        processed_pages += int(s7_rec.get("processed_pages", 0))
+        error_count += int(s7_rec.get("error_pages", 0))
+        error_details.extend(s7_rec.get("errors", []))
+
+    assert_complete_ocr_run(
+        expected_pages,
+        processed_pages,
+        error_count,
+        ctx.results_dir / "OCR_VISION_DONE",
+        failure_manifest_path=ctx.results_dir / "OCR_VISION_DONE.failed.json",
+        error_details=error_details,
+        suite_name="ocr_vision_3way",
+    )
     log.info("=== VISION / OCR / RESOURCE BENCHMARKS COMPLETE ===")
 
 

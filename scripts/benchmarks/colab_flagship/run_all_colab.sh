@@ -48,7 +48,15 @@ case "$MODE" in
 esac
 
 echo "[$(date -u +%H:%M:%S)] FLAGSHIP CHAIN STARTED (MODE=$MODE SYSTEMS=$SYSTEMS)" > "$LOG"
-rm -f "$RESULTS_DIR/FLAGSHIP_STATUS" "$RESULTS_DIR/FLAGSHIP_ALL_DONE" "$RESULTS_DIR/ALL_WITH_VLM_DONE"
+rm -f \
+  "$RESULTS_DIR/FLAGSHIP_STATUS" \
+  "$RESULTS_DIR/FLAGSHIP_ALL_DONE" \
+  "$RESULTS_DIR/FLAGSHIP_ALL_DONE.failed" \
+  "$RESULTS_DIR/ALL_WITH_VLM_DONE" \
+  "$RESULTS_DIR/ALL_WITH_VLM_DONE.failed"
+
+CORE_FAILED=0
+VLM_FAILED=0
 
 run_step() {
   local label="$1"
@@ -58,8 +66,13 @@ run_step() {
   "$@" > "$LOG_DIR/flagship_${label}.log" 2>&1
   local rc=$?
   set -e
-  echo "[$(date -u +%H:%M:%S)] <<< DONE $label exit=$rc" >> "$LOG"
+  if [ "$rc" -eq 0 ]; then
+    echo "[$(date -u +%H:%M:%S)] <<< DONE $label exit=0" >> "$LOG"
+  else
+    echo "[$(date -u +%H:%M:%S)] <<< FAILED $label exit=$rc" >> "$LOG"
+  fi
   echo "${label}_rc=$rc" >> "$RESULTS_DIR/FLAGSHIP_STATUS"
+  return "$rc"
 }
 
 COMMON_RET=(
@@ -77,22 +90,31 @@ if [ -n "$RF_MULTIHOP_DS" ]; then
   S1_EXTRA=(--rf-multihop-ds "$RF_MULTIHOP_DS")
 fi
 
-run_step s1_multihop "$LOOM_PYTHON" -u "$SCRIPT_DIR/run_retrieval_3way.py" --suites multihop "${COMMON_RET[@]}" "${S1_EXTRA[@]}"
-run_step s2_bright "$LOOM_PYTHON" -u "$SCRIPT_DIR/run_retrieval_3way.py" --suites bright "${COMMON_RET[@]}"
-run_step s3_lecard "$LOOM_PYTHON" -u "$SCRIPT_DIR/run_retrieval_3way.py" --suites lecard "${COMMON_RET[@]}"
-run_step s456_zh_ragbench "$LOOM_PYTHON" -u "$SCRIPT_DIR/run_retrieval_3way.py" --suites duretrieval,cmedqa,ragbench "${COMMON_RET[@]}"
+run_step s1_multihop "$LOOM_PYTHON" -u "$SCRIPT_DIR/run_retrieval_3way.py" --suites multihop "${COMMON_RET[@]}" "${S1_EXTRA[@]}" || CORE_FAILED=1
+run_step s2_bright "$LOOM_PYTHON" -u "$SCRIPT_DIR/run_retrieval_3way.py" --suites bright "${COMMON_RET[@]}" || CORE_FAILED=1
+run_step s3_lecard "$LOOM_PYTHON" -u "$SCRIPT_DIR/run_retrieval_3way.py" --suites lecard "${COMMON_RET[@]}" || CORE_FAILED=1
+run_step s456_zh_ragbench "$LOOM_PYTHON" -u "$SCRIPT_DIR/run_retrieval_3way.py" --suites duretrieval,cmedqa,ragbench "${COMMON_RET[@]}" || CORE_FAILED=1
 run_step s789_ocr_vision "$LOOM_PYTHON" -u "$SCRIPT_DIR/run_ocr_vision_3way.py" \
   --systems "$SYSTEMS" \
   --results-dir "$RESULTS_DIR" \
   --gpu-url "$GPU_URL" \
   --qdrant-url "$QDRANT_URL" \
-  --loom-root "$LOOM_ROOT"
+  --loom-root "$LOOM_ROOT" || CORE_FAILED=1
 
-{
-  echo "finished_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-  cat "$RESULTS_DIR/FLAGSHIP_STATUS"
-} > "$RESULTS_DIR/FLAGSHIP_ALL_DONE"
-echo "[$(date -u +%H:%M:%S)] FLAGSHIP ALL DONE" >> "$LOG"
+if [ "$CORE_FAILED" -eq 0 ]; then
+  {
+    echo "finished_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    cat "$RESULTS_DIR/FLAGSHIP_STATUS"
+  } > "$RESULTS_DIR/FLAGSHIP_ALL_DONE"
+  echo "[$(date -u +%H:%M:%S)] FLAGSHIP ALL DONE" >> "$LOG"
+else
+  rm -f "$RESULTS_DIR/FLAGSHIP_ALL_DONE"
+  {
+    echo "failed_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    cat "$RESULTS_DIR/FLAGSHIP_STATUS"
+  } > "$RESULTS_DIR/FLAGSHIP_ALL_DONE.failed"
+  echo "[$(date -u +%H:%M:%S)] FLAGSHIP CORE FAILED (no DONE written)" >> "$LOG"
+fi
 
 if [ "$SKIP_VLM" != "1" ]; then
   run_step vlm_ablation "$LOOM_PYTHON" -u "$SCRIPT_DIR/run_loom_vlm_ablation.py" \
@@ -103,9 +125,23 @@ if [ "$SKIP_VLM" != "1" ]; then
     --loom-root "$LOOM_ROOT" \
     --loom-python "$LOOM_PYTHON" \
     --gpu-url "$GPU_URL" \
-    --qdrant-url "$QDRANT_URL"
-  {
-    echo "finished_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-    cat "$RESULTS_DIR/FLAGSHIP_STATUS"
-  } > "$RESULTS_DIR/ALL_WITH_VLM_DONE"
+    --qdrant-url "$QDRANT_URL" || VLM_FAILED=1
+  if [ "$CORE_FAILED" -eq 0 ] && [ "$VLM_FAILED" -eq 0 ]; then
+    {
+      echo "finished_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+      cat "$RESULTS_DIR/FLAGSHIP_STATUS"
+    } > "$RESULTS_DIR/ALL_WITH_VLM_DONE"
+    echo "[$(date -u +%H:%M:%S)] ALL WITH VLM DONE" >> "$LOG"
+  else
+    rm -f "$RESULTS_DIR/ALL_WITH_VLM_DONE"
+    {
+      echo "failed_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+      cat "$RESULTS_DIR/FLAGSHIP_STATUS"
+    } > "$RESULTS_DIR/ALL_WITH_VLM_DONE.failed"
+    echo "[$(date -u +%H:%M:%S)] ALL WITH VLM FAILED (no DONE written)" >> "$LOG"
+  fi
+fi
+
+if [ "$CORE_FAILED" -ne 0 ] || [ "$VLM_FAILED" -ne 0 ]; then
+  exit 1
 fi
