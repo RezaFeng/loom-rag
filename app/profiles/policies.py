@@ -8,7 +8,7 @@ import re
 
 from app.core.enums import DocRelationType
 from app.pipelines.contracts import ExtractedRelation
-from app.utils.doc_code_parser import iter_universal_doc_series, normalize_doc_series_code
+from app.utils.doc_code_parser import iter_universal_doc_series
 
 POLICY_CURRENT_VERSION = "current-version@1"
 POLICY_SOURCE_REQUIRED = "source-required@1"
@@ -40,19 +40,6 @@ _RELATION_RULES: tuple[tuple[DocRelationType, re.Pattern[str]], ...] = (
         re.compile(r"(?:引用|依据|参照|详见|见|按|cites?|refer(?:s|ence)?\s+to)", re.IGNORECASE),
     ),
 )
-
-
-def normalize_doc_series(prefix: str, number: str) -> str:
-    """规范化文档系列编号键，委托跨行业通用文号解析器统一格式化。
-
-    Args:
-        prefix: 文档代号前缀（如 ``ISO/IEC``、``GB/T``、``SH/T``、``YY/T``、``CORP-SEC``）。
-        number: 文档主编号及可选分册号（如 ``27001.1``、``3005``、``001``）。
-
-    Returns:
-        规范化后的文档系列键（如 ``ISO/IEC_27001.1``、``SH/T_3005``、``CORP-SEC_001``）。
-    """
-    return normalize_doc_series_code(prefix, number)
 
 
 def _iter_series_matches(text: str) -> list[tuple[int, int, str, int | None]]:
@@ -171,5 +158,4 @@ __all__ = [
     "POLICY_SOURCE_REQUIRED",
     "extract_doc_series_metadata",
     "extract_document_relations",
-    "normalize_doc_series",
 ]

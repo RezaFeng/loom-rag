@@ -17,7 +17,7 @@ import httpx
 from loguru import logger
 
 from app.core.custom_exception import QoSDeferred
-from app.core.enums import CircuitCompartment, CircuitState, QoSPriority
+from app.core.enums import CircuitCompartment, QoSPriority
 from app.integrations.qos import (
     WEIGHT_TEXT_UNIT,
     LeaseToken,
@@ -477,12 +477,6 @@ class ModelGatewayClient:
         acquire_started = float(clock())
         if governor is not None:
             governor = governor.for_compartment(compartment)
-            if governor.circuit_breaker.get_state(compartment) == CircuitState.OPEN:
-                if diagnostics_sink is not None:
-                    diagnostics_sink["actual_ms"] = 0.0
-                    diagnostics_sink["skip_reason"] = "circuit_open"
-                raise ModelGatewayQoSRejectedError("circuit_open", reason="circuit_open")
-
             decision = await governor.evaluate_rerank_admission_async(
                 resolved_bucket,
                 workload_score=resolved_workload,

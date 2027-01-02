@@ -45,6 +45,20 @@ from typing import Any
 
 import numpy as np
 
+_REPO_ROOT = Path(__file__).resolve().parents[3] if len(Path(__file__).resolve().parents) > 3 else None
+if _REPO_ROOT is not None and (_REPO_ROOT / "app").is_dir() and str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from app.pipelines.contracts import ChunkRecord, QueryPlan  # noqa: E402
+from app.retrieval.rerank_multihop import (  # noqa: E402
+    RerankInvalidResponseError,
+    estimate_rerank_tokens,
+    parse_remote_rerank_scores,
+    select_query_anchored_rerank_window,
+    truncate_text_to_token_budget,
+)
+from app.retrieval.text_tokens import tokenize_text  # noqa: E402
+
 logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(message)s", datefmt="%H:%M:%S")
 log = logging.getLogger("run_retrieval_3way")
 
@@ -63,11 +77,6 @@ RERANK_STATUS_BUCKETS: tuple[str, ...] = (
     "rerank_protocol_error",
     "rerank_capacity_skipped",
 )
-
-_TOKEN_UNIT_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf]|[A-Za-z0-9_]+|[^\s]")
-_BODY_SPAN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_./-]*|[\u4e00-\u9fff\u3400-\u4dbf]|[^\sA-Za-z0-9\u4e00-\u9fff\u3400-\u4dbf]+|\s+")
-_ASCII_IDENT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_./-]*")
-_CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf]+")
 
 
 class RerankHTTPError(RuntimeError):
@@ -349,247 +358,29 @@ def load_or_build_embedding_cache(
     return chunk_vecs, q_vecs, fingerprint, False
 
 
-def estimate_rerank_tokens(text: str) -> int:
-    """Conservatively estimate subword tokens matching PR35 production rerank budget accounting."""
-    if not text:
-        return 0
-    total = 0
-    for match in _TOKEN_UNIT_RE.finditer(text):
-        tok = match.group(0)
-        if len(tok) == 1:
-            total += 1
-        elif tok.isascii():
-            total += math.ceil(len(tok) / 3.0)
-        else:
-            total += len(tok)
-    return total
-
-
-def truncate_text_to_token_budget(text: str, max_tokens: int) -> str:
-    """Truncate text along ``_TOKEN_UNIT_RE`` boundaries so ``estimate_rerank_tokens(out) <= max_tokens``."""
-    if max_tokens <= 0 or not text:
-        return ""
-    used = 0
-    cut_pos = 0
-    for match in _TOKEN_UNIT_RE.finditer(text):
-        tok = match.group(0)
-        tok_cost = 1 if len(tok) == 1 else (math.ceil(len(tok) / 3.0) if tok.isascii() else len(tok))
-        if used + tok_cost > max_tokens:
-            rem = max_tokens - used
-            if rem > 0 and len(tok) > 1 and tok.isascii():
-                cut_pos = match.start() + rem * 3
-            return text[:cut_pos].strip()
-        used += tok_cost
-        cut_pos = match.end()
-    return text.strip()
-
-
-def _is_identifier_term(term: str) -> bool:
-    """Return True when a term carries numeric or delimited identifier structure."""
-    return any(ch.isdigit() or ch in "-/_" for ch in term)
-
-
-def _extract_rerank_anchor_terms(text: str) -> list[str]:
-    """Extract normalized ASCII words/identifiers and CJK unigrams/bigrams for window anchoring."""
-    if not text:
-        return []
-    terms: list[str] = []
-    for m in _ASCII_IDENT_RE.finditer(text):
-        raw = m.group(0).strip("._/-").lower()
-        if len(raw) >= 2:
-            terms.append(raw)
-            if any(sep in raw for sep in ("-", "/", "_", ".")):
-                terms.extend(part for part in re.split(r"[-/_.]", raw) if len(part) >= 2)
-    for m in _CJK_RUN_RE.finditer(text):
-        run = m.group(0)
-        if len(run) == 1:
-            terms.append(run)
-        else:
-            for idx in range(len(run)):
-                terms.append(run[idx])
-                if idx + 1 < len(run):
-                    terms.append(run[idx : idx + 2])
-    return terms
-
-
-def _build_dedup_prefix_and_body(item: RerankInput) -> tuple[str, str]:
-    """Deduplicate title and heading prefix against body without mutating input."""
+def _rerank_input_to_chunk(item: RerankInput, idx: int) -> ChunkRecord:
+    """Adapt a benchmark ``RerankInput`` into a read-only production ``ChunkRecord``."""
     body = item.body.strip()
-    title = item.doc_title.strip()
-    heading = item.heading_path.strip()
-
-    prefix_parts: list[str] = []
-    if title and (not heading or not heading.lower().startswith(title.lower())):
-        prefix_parts.append(title)
-    if heading:
-        prefix_parts.append(heading)
-
-    if body and prefix_parts:
-        body_lower = body.lower()
-        joined_prefix = " ".join(prefix_parts).strip()
-        if joined_prefix and body_lower.startswith(joined_prefix.lower()):
-            prefix_parts = []
-        else:
-            prefix_parts = [part for part in prefix_parts if not body_lower.startswith(part.lower())]
-
-    return " ".join(prefix_parts).strip(), body
-
-
-def select_query_anchored_rerank_window(
-    item: RerankInput,
-    query: str,
-    *,
-    candidate_df: Mapping[str, int],
-    candidate_count: int,
-    doc_token_budget: int,
-) -> RerankWindowResult:
-    """Select a contiguous query-anchored body window respecting ``doc_token_budget`` (PR35 parity)."""
-    budget = max(0, int(doc_token_budget))
-    if budget == 0:
-        return RerankWindowResult(text="", window_start=0, window_end=0, prefix_tokens=0, body_tokens=0, total_doc_tokens=0)
-
-    prefix_raw, body = _build_dedup_prefix_and_body(item)
-    prefix_cap = budget // 4
-    prefix = truncate_text_to_token_budget(prefix_raw, prefix_cap) if prefix_raw and prefix_cap > 0 else ""
-    prefix_tokens = estimate_rerank_tokens(prefix)
-    body_budget = max(0, budget - prefix_tokens)
-
-    if not body or body_budget == 0:
-        return RerankWindowResult(
-            text=prefix,
-            window_start=0,
-            window_end=0,
-            prefix_tokens=prefix_tokens,
-            body_tokens=0,
-            total_doc_tokens=prefix_tokens,
-        )
-
-    full_body_tokens = estimate_rerank_tokens(body)
-    if full_body_tokens <= body_budget:
-        combined = f"{prefix}\n{body}" if prefix else body
-        return RerankWindowResult(
-            text=combined,
-            window_start=0,
-            window_end=len(body),
-            prefix_tokens=prefix_tokens,
-            body_tokens=full_body_tokens,
-            total_doc_tokens=prefix_tokens + full_body_tokens,
-        )
-
-    query_terms = set(_extract_rerank_anchor_terms(query))
-    n_cands = max(1, int(candidate_count))
-    term_weights: dict[str, float] = {
-        term: 1.0 + math.log((n_cands + 1.0) / (float(candidate_df.get(term, 0)) + 1.0)) + (1.0 if _is_identifier_term(term) else 0.0) for term in query_terms
-    }
-
-    spans: list[tuple[int, int, int, tuple[str, ...]]] = []
-    raw_matches = list(_BODY_SPAN_RE.finditer(body))
-    for idx, match in enumerate(raw_matches):
-        span_text = match.group(0)
-        if span_text.isspace():
-            spans.append((match.start(), match.end(), 0, ()))
-            continue
-        span_tokens = estimate_rerank_tokens(span_text)
-        matched: set[str] = set()
-        if query_terms:
-            for t in _extract_rerank_anchor_terms(span_text):
-                if t in query_terms:
-                    matched.add(t)
-            # Capture cross-span CJK bigram when consecutive single CJK chars form a query bigram
-            if len(span_text) == 1 and _CJK_RUN_RE.fullmatch(span_text) and idx + 1 < len(raw_matches):
-                nxt = raw_matches[idx + 1].group(0)
-                if len(nxt) == 1 and _CJK_RUN_RE.fullmatch(nxt):
-                    bg = span_text + nxt
-                    if bg in query_terms:
-                        matched.add(bg)
-        spans.append((match.start(), match.end(), span_tokens, tuple(sorted(matched))))
-
-    # Two-pointer sliding window maximizing deduplicated matched query term weight within body_budget
-    best_weight = 0.0
-    best_span_len = sys.maxsize
-    best_start = 0
-    best_end = 0
-    best_tokens = 0
-
-    left = 0
-    cur_tokens = 0
-    cur_weight = 0.0
-    term_counts: Counter[str] = Counter()
-
-    for right, (_r_start, r_end, r_toks, r_terms) in enumerate(spans):
-        if r_toks > body_budget:
-            left = right + 1
-            cur_tokens = 0
-            cur_weight = 0.0
-            term_counts.clear()
-            continue
-
-        cur_tokens += r_toks
-        for t in r_terms:
-            if term_counts[t] == 0:
-                cur_weight += term_weights[t]
-            term_counts[t] += 1
-
-        while cur_tokens > body_budget and left <= right:
-            _, _, l_toks, l_terms = spans[left]
-            cur_tokens -= l_toks
-            for t in l_terms:
-                term_counts[t] -= 1
-                if term_counts[t] == 0:
-                    cur_weight -= term_weights[t]
-            left += 1
-
-        # Trim leading whitespace spans without reducing weight
-        while left < right and spans[left][2] == 0 and not spans[left][3]:
-            left += 1
-
-        if left <= right and cur_weight > 0.0:
-            c_start = spans[left][0]
-            c_end = r_end
-            c_len = c_end - c_start
-            if (
-                cur_weight > best_weight + 1e-12
-                or (abs(cur_weight - best_weight) <= 1e-12 and c_len < best_span_len)
-                or (abs(cur_weight - best_weight) <= 1e-12 and c_len == best_span_len and c_start < best_start)
-            ):
-                best_weight = cur_weight
-                best_span_len = c_len
-                best_start = c_start
-                best_end = c_end
-                best_tokens = cur_tokens
-
-    if best_weight <= 0.0:
-        # Deterministic fallback to body prefix [0, c_end) when query has zero hits in body
-        used = 0
-        c_end = 0
-        for _s_start, s_end, s_toks, _s_terms in spans:
-            if used + s_toks > body_budget:
-                break
-            used += s_toks
-            c_end = s_end
-        if c_end == 0:
-            window_body = truncate_text_to_token_budget(body, body_budget)
-            best_start, best_end = 0, len(window_body)
-            best_tokens = estimate_rerank_tokens(window_body)
-        else:
-            window_body = body[:c_end].strip()
-            best_start, best_end = 0, len(window_body)
-            best_tokens = estimate_rerank_tokens(window_body)
-    else:
-        window_body = body[best_start:best_end].strip()
-        if estimate_rerank_tokens(window_body) > body_budget:
-            window_body = truncate_text_to_token_budget(window_body, body_budget)
-            best_end = best_start + len(window_body)
-        best_tokens = estimate_rerank_tokens(window_body)
-
-    combined = f"{prefix}\n{window_body}" if prefix and window_body else (prefix or window_body)
-    return RerankWindowResult(
-        text=combined,
-        window_start=best_start,
-        window_end=best_end,
-        prefix_tokens=prefix_tokens,
-        body_tokens=best_tokens,
-        total_doc_tokens=prefix_tokens + best_tokens,
+    return ChunkRecord(
+        chunk_uid=f"bench-{idx}",
+        tenant_id="bench",
+        kb_id="bench",
+        doc_uid=f"bench-doc-{idx}",
+        doc_version=1,
+        build_uid="bench-build",
+        chunk_index=idx,
+        node_id=f"bench-node-{idx}",
+        parent_node_id=None,
+        doc_title=item.doc_title,
+        heading_path=item.heading_path,
+        chunk_text=body,
+        raw_text=body,
+        page_start=1,
+        std_code=None,
+        doc_year=None,
+        tag_facets=[],
+        prov_boxes=[],
+        token_count=0,
     )
 
 
@@ -600,32 +391,37 @@ def build_rerank_window_inputs(
     max_pair_tokens: int = DEFAULT_RERANK_MAX_PAIR_TOKENS,
     max_query_tokens: int = DEFAULT_RERANK_MAX_QUERY_TOKENS,
 ) -> tuple[str, list[RerankWindowResult]]:
-    """Construct truncated rerank query copy and query-anchored document windows under joint token budget."""
+    """Construct truncated rerank query copy and production query-anchored document windows under joint token budget."""
     available_pair_tokens = max(0, int(max_pair_tokens) - RERANK_SPECIAL_TOKENS)
     effective_query_cap = min(max(0, int(max_query_tokens)), available_pair_tokens)
     q_rerank = truncate_text_to_token_budget(query, effective_query_cap)
     q_tokens = estimate_rerank_tokens(q_rerank)
     doc_budget = max(0, available_pair_tokens - q_tokens)
 
-    query_terms = set(_extract_rerank_anchor_terms(q_rerank))
+    query_plan = QueryPlan(raw_query=query, expanded_terms=[])
+    query_terms = set(tokenize_text(query))
+    chunks = [_rerank_input_to_chunk(cand, idx) for idx, cand in enumerate(candidates)]
     candidate_df: Counter[str] = Counter()
-    for cand in candidates:
-        _, body = _build_dedup_prefix_and_body(cand)
-        if not body or not query_terms:
-            continue
-        for term in set(_extract_rerank_anchor_terms(body)) & query_terms:
-            candidate_df[term] += 1
+    if query_terms:
+        for chunk in chunks:
+            if chunk.raw_text:
+                for term in set(tokenize_text(chunk.raw_text)) & query_terms:
+                    candidate_df[term] += 1
 
-    windows = [
-        select_query_anchored_rerank_window(
-            cand,
-            q_rerank,
-            candidate_df=candidate_df,
-            candidate_count=len(candidates),
-            doc_token_budget=doc_budget,
+    windows: list[RerankWindowResult] = []
+    for chunk in chunks:
+        sel = select_query_anchored_rerank_window(chunk, query_plan, candidate_df, len(chunks), doc_budget)
+        body_tokens = estimate_rerank_tokens(chunk.raw_text[sel.window_start : sel.window_end]) if sel.window_end > sel.window_start else 0
+        windows.append(
+            RerankWindowResult(
+                text=sel.text,
+                window_start=sel.window_start,
+                window_end=sel.window_end,
+                prefix_tokens=max(0, sel.estimated_tokens - body_tokens),
+                body_tokens=body_tokens,
+                total_doc_tokens=sel.estimated_tokens,
+            ),
         )
-        for cand in candidates
-    ]
     return q_rerank, windows
 
 
@@ -636,36 +432,14 @@ def make_rerank_status_counters() -> dict[str, int]:
 
 def validate_rerank_response(response: Any, expected_count: int) -> list[float]:
     """Strictly verify ``results`` bijection onto ``{0..expected_count-1}`` and finite non-bool scores."""
-    if not isinstance(response, Mapping):
-        raise RerankProtocolError(f"Expected JSON object from rerank endpoint, got {type(response).__name__}")
     if expected_count < 0:
         raise RerankProtocolError(f"Invalid expected_count: {expected_count}")
-
-    entries = response.get("results")
-    if not isinstance(entries, list):
+    if not isinstance(response, Mapping) or "results" not in response:
         raise RerankProtocolError("Rerank response missing 'results' list")
-    if len(entries) != expected_count:
-        raise RerankProtocolError(f"Rerank entry count mismatch: got {len(entries)}, expected {expected_count}")
-
-    scores_by_idx: dict[int, float] = {}
-    for pos, item in enumerate(entries):
-        if not isinstance(item, Mapping):
-            raise RerankProtocolError(f"Rerank entry at position {pos} is not an object")
-        raw_idx = item.get("index")
-        if isinstance(raw_idx, bool) or not isinstance(raw_idx, int):
-            raise RerankProtocolError(f"Rerank entry at position {pos} has non-integer index: {raw_idx!r}")
-        if raw_idx < 0 or raw_idx >= expected_count:
-            raise RerankProtocolError(f"Rerank index out of range [0, {expected_count}): {raw_idx}")
-        if raw_idx in scores_by_idx:
-            raise RerankProtocolError(f"Duplicate rerank index: {raw_idx}")
-        raw_score = item.get("relevance_score")
-        if isinstance(raw_score, bool) or not isinstance(raw_score, (int, float)):
-            raise RerankProtocolError(f"Rerank score for index {raw_idx} is not numeric: {raw_score!r}")
-        score_val = float(raw_score)
-        if not math.isfinite(score_val):
-            raise RerankProtocolError(f"Rerank score for index {raw_idx} is non-finite: {raw_score!r}")
-        scores_by_idx[raw_idx] = score_val
-
+    try:
+        scores_by_idx = parse_remote_rerank_scores(dict(response), expected_count)
+    except RerankInvalidResponseError as exc:
+        raise RerankProtocolError(str(exc)) from exc
     return [scores_by_idx[idx] for idx in range(expected_count)]
 
 

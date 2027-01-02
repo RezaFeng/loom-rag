@@ -8,7 +8,7 @@ import asyncio
 import math
 import re
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date
 from typing import Any
@@ -71,7 +71,6 @@ from app.retrieval.query_ops import analyze_query
 from app.retrieval.rerank_multihop import (
     compute_global_lexical_interaction_scores,
     rerank_cross_encoder,
-    select_global_rerank_window,
 )
 from app.services.evidence.visibility import (
     intersect_authorized_kbs,
@@ -1028,6 +1027,68 @@ def _collect_degradation_signals(
     return (degraded, reasons)
 
 
+@dataclass(slots=True)
+class _RetrievalClients:
+    """统一托管检索依赖客户端（Qdrant 必填、模型网关按配置启用、RustFS 懒初始化）与统一关闭。"""
+
+    store: HybridVectorStore
+    owns_store: bool
+    model_gateway: ModelGatewayClient | None
+    owns_model_gateway: bool
+    storage: RustFSClient | None
+    owns_storage: bool
+    cfg: BaseConfig
+
+    @classmethod
+    def open(
+        cls,
+        cfg: BaseConfig,
+        *,
+        vector_store: HybridVectorStore | None,
+        model_gateway: ModelGatewayClient | None,
+        storage_client: RustFSClient | None,
+    ) -> "_RetrievalClients":
+        """按请求注入优先、配置兜底规则初始化依赖客户端，未启用 Qdrant 时直接 50310 快速拒绝。"""
+        owns_store = False
+        store: HybridVectorStore | None = vector_store
+        if store is None and (getattr(cfg, "QDRANT_ENABLED", False) or str(getattr(cfg, "QDRANT_URL", "")).strip()):
+            store = QdrantHybridVectorStore.from_settings(cfg)
+            owns_store = True
+        if store is None:
+            raise CustomException(
+                status_code=503,
+                detail="Qdrant 混合检索引擎未启用或不可用，拒绝降级至本地内存检索",
+                custom_code=50310,
+            )
+        owns_gw = model_gateway is None and bool(cfg.MODEL_GATEWAY_BASE_URL)
+        active_gw = ModelGatewayClient.from_settings(cfg) if owns_gw else model_gateway
+        return cls(
+            store=store,
+            owns_store=owns_store,
+            model_gateway=active_gw,
+            owns_model_gateway=owns_gw,
+            storage=storage_client,
+            owns_storage=False,
+            cfg=cfg,
+        )
+
+    def get_storage(self) -> RustFSClient:
+        """按需懒初始化对象存储客户端。"""
+        if self.storage is None:
+            self.storage = RustFSClient.from_settings(self.cfg)
+            self.owns_storage = True
+        return self.storage
+
+    async def aclose(self) -> None:
+        """关闭本次请求自建的底层连接池。"""
+        if self.owns_store:
+            await self.store.close()
+        if self.owns_model_gateway and self.model_gateway is not None:
+            await self.model_gateway.close()
+        if self.owns_storage and self.storage is not None:
+            await self.storage.close()
+
+
 async def execute_retrieval(
     db: AsyncSession,
     *,
@@ -1066,35 +1127,10 @@ async def execute_retrieval(
         )
 
     cfg = settings or get_config()
-    owns_store = False
-    store: HybridVectorStore | None = vector_store
-    if store is None and (getattr(cfg, "QDRANT_ENABLED", False) or str(getattr(cfg, "QDRANT_URL", "")).strip()):
-        store = QdrantHybridVectorStore.from_settings(cfg)
-        owns_store = True
-
-    if store is None:
-        raise CustomException(
-            status_code=503,
-            detail="Qdrant 混合检索引擎未启用或不可用，拒绝降级至本地内存检索",
-            custom_code=50310,
-        )
-
-    owns_model_gateway = False
-    active_model_gateway: ModelGatewayClient | None = model_gateway
-    if active_model_gateway is None and cfg.MODEL_GATEWAY_BASE_URL:
-        active_model_gateway = ModelGatewayClient.from_settings(cfg)
-        owns_model_gateway = True
-
-    owns_storage = False
-    active_storage: RustFSClient | None = storage_client
-
-    def _get_storage() -> RustFSClient:
-        nonlocal active_storage, owns_storage
-        if active_storage is None:
-            active_storage = RustFSClient.from_settings(cfg)
-            owns_storage = True
-        return active_storage
-
+    clients = _RetrievalClients.open(cfg, vector_store=vector_store, model_gateway=model_gateway, storage_client=storage_client)
+    store = clients.store
+    active_model_gateway = clients.model_gateway
+    _get_storage = clients.get_storage
     try:
         today = shanghai_now().date()
         # 纯只读加载知识库绑定与发布定义；未初始化时回退内存默认定义，绝不写入数据库。
@@ -1118,72 +1154,31 @@ async def execute_retrieval(
                 ),
             )
         ).scalar_one_or_none()
-        release_definition: dict[str, Any] = (
-            dict(release_row.definition_json) if release_row is not None and isinstance(release_row.definition_json, dict) else dict(DEFAULT_RELEASE_DEFINITION)
-        )
-
-        effective_contract = (
-            dict(release_row.index_contract_json)
-            if release_row is not None and isinstance(release_row.index_contract_json, dict)
-            else dict(DEFAULT_RELEASE_DEFINITION["index_contract"])
-        )
-        vector_target = resolve_vector_target(
-            effective_contract,
+        plan = _compile_kb_retrieve_plan(
             tenant_id=tenant_id,
             kb_id=kb_id,
-            generation=active_generation,
-        )
-        explicit_embedding_model, embedding_dim, query_instruction = _resolve_kb_embedding_contract(
-            vector_target=vector_target,
-            index_contract=effective_contract,
+            active_generation=active_generation,
+            release_code=release_code,
+            raw_definition=release_row.definition_json if release_row is not None else None,
+            raw_index_contract=release_row.index_contract_json if release_row is not None else None,
+            explicit_profile=profile,
+            db_synonyms=None,
+            caller_synonyms=None,
             cfg=cfg,
         )
-
-        retrieve_profiles = release_definition.get("retrieve_profiles", {})
-        if profile is not None:
-            if isinstance(retrieve_profiles, dict) and profile in retrieve_profiles:
-                resolved_profile = profile
-                profile_definition = retrieve_profiles[profile]
-            elif profile in RETRIEVE_PIPELINE_TEMPLATES:
-                resolved_profile = profile
-                profile_definition = RETRIEVE_PIPELINE_TEMPLATES[profile]
-            elif profile == "default" and (not isinstance(retrieve_profiles, dict) or not retrieve_profiles):
-                resolved_profile = "default"
-                profile_definition = DEFAULT_HYBRID_RETRIEVE_PIPELINE
-            else:
-                raise CustomException(
-                    status_code=400,
-                    detail=f"知识库 {kb_id} 不存在请求的检索 Profile: {profile}",
-                    custom_code=40020,
-                    data={"error_code": "PROFILE_NOT_FOUND", "kb_id": kb_id, "profile": profile},
-                )
-        elif isinstance(retrieve_profiles, dict) and "default" in retrieve_profiles:
-            resolved_profile = "default"
-            profile_definition = retrieve_profiles["default"]
-        else:
-            resolved_profile = "default"
-            profile_definition = DEFAULT_HYBRID_RETRIEVE_PIPELINE
-
-        raw_policies = release_definition.get("policies")
-        if isinstance(raw_policies, list):
-            active_policies = tuple(str(item) for item in raw_policies if isinstance(item, str))
-        else:
-            active_policies = (
-                POLICY_CURRENT_VERSION,
-                POLICY_SOURCE_REQUIRED,
-            )
+        vector_target = plan.vector_target
+        explicit_embedding_model = plan.embedding_model
+        embedding_dim = plan.embedding_dim
+        query_instruction = plan.query_instruction
+        resolved_profile = plan.resolved_profile
+        active_policies = plan.active_policies
+        compiled = plan.compiled_pipeline
+        allow_remote_rerank = plan.allow_remote_rerank
+        require_remote_rerank = plan.require_remote_rerank
         amends_enabled = POLICY_AMENDS_CO_RECALL in active_policies
         enforce_current_version = POLICY_CURRENT_VERSION in active_policies
         enforce_source_required = POLICY_SOURCE_REQUIRED in active_policies
 
-        ensure_builtin_operators_registered()
-        compiled = compile_pipeline(resolve_pipeline_reference(profile_definition, expected_kind="retrieve"))
-
-        allow_remote_rerank, require_remote_rerank, has_ce_node, node_rerank_model, _ = _resolve_kb_rerank_flags(
-            release_definition=release_definition,
-            compiled=compiled,
-            active_policies=active_policies,
-        )
         if require_remote_rerank and not allow_remote_rerank:
             raise CustomException(
                 status_code=400,
@@ -1191,7 +1186,7 @@ async def execute_retrieval(
                 custom_code=40024,
                 data={"error_code": "INCOMPATIBLE_RERANK_POLICY", "kb_id": kb_id},
             )
-        if require_remote_rerank and not has_ce_node:
+        if require_remote_rerank and not plan.has_cross_encoder_node:
             raise CustomException(
                 status_code=400,
                 detail=f"知识库 {kb_id} 策略强制要求远端精排，与所选 Profile ({resolved_profile}) 不兼容",
@@ -1210,33 +1205,18 @@ async def execute_retrieval(
 
         service_budget_ms = max(1, int(getattr(cfg, "RETRIEVE_REQUEST_BUDGET_MS", 3000)))
         reserve_delivery_ms = max(0, int(getattr(cfg, "RETRIEVE_DELIVERY_RESERVE_MS", 120)))
-        cfg_rerank_timeout_ms = max(1, int(getattr(cfg, "MODEL_RERANK_TIMEOUT_MS", 1500)))
-        rerank_window_size = max(1, min(64, int(getattr(cfg, "MODEL_RERANK_WINDOW_SIZE", 24))))
-        rerank_max_pair_tokens = max(69, int(getattr(cfg, "MODEL_RERANK_MAX_PAIR_TOKENS", 512)))
-        rerank_max_query_tokens = max(1, int(getattr(cfg, "MODEL_RERANK_MAX_QUERY_TOKENS", 128)))
-        gw_rerank_timeout_ms = getattr(active_model_gateway, "rerank_timeout_ms", None)
-        effective_rerank_timeout_ms = (
-            min(cfg_rerank_timeout_ms, max(1, int(gw_rerank_timeout_ms)))
-            if isinstance(gw_rerank_timeout_ms, int) and not isinstance(gw_rerank_timeout_ms, bool) and gw_rerank_timeout_ms > 0
-            else cfg_rerank_timeout_ms
+        rerank_window_size, rerank_max_pair_tokens, rerank_max_query_tokens, effective_rerank_timeout_ms = _resolve_rerank_budget_params(
+            cfg,
+            active_model_gateway,
+            [plan.rerank_timeout_ms] if plan.rerank_timeout_ms is not None else (),
         )
-        rerank_node_timeouts = [node.timeout_ms for node in compiled.nodes.values() if node.op == "rank.cross_encoder@1.0.0" and node.timeout_ms is not None]
-        if rerank_node_timeouts:
-            effective_rerank_timeout_ms = min(effective_rerank_timeout_ms, min(rerank_node_timeouts))
-
-        if request_deadline is not None:
-            active_deadline = request_deadline.tighten(
-                service_budget_ms=float(service_budget_ms),
-                profile_budget_ms=float(compiled.timeout_ms) if compiled.timeout_ms is not None else None,
-                caller_timeout_ms=float(caller_timeout_ms) if caller_timeout_ms is not None else None,
-            )
-        else:
-            active_deadline = RequestDeadline.from_budgets(
-                service_budget_ms=float(service_budget_ms),
-                profile_budget_ms=float(compiled.timeout_ms) if compiled.timeout_ms is not None else None,
-                caller_timeout_ms=float(caller_timeout_ms) if caller_timeout_ms is not None else None,
-                started_at=request_started_at,
-            )
+        active_deadline = _resolve_request_deadline(
+            request_deadline=request_deadline,
+            service_budget_ms=service_budget_ms,
+            profile_budget_ms=float(compiled.timeout_ms) if compiled.timeout_ms is not None else None,
+            caller_timeout_ms=caller_timeout_ms,
+            started_at=request_started_at,
+        )
 
         normalized_tag_filters = list(tag_filters or [])
         db_lock = asyncio.Lock()
@@ -1386,7 +1366,7 @@ async def execute_retrieval(
                 query,
             )
 
-        reranker_model = node_rerank_model or str(getattr(cfg, "MODEL_RERANKER_NAME", "") or "")
+        reranker_model = plan.reranker_model or str(getattr(cfg, "MODEL_RERANKER_NAME", "") or "")
         embedding_model = explicit_embedding_model or "embedding-default"
         db_synonyms = await load_kb_synonyms(
             db,
@@ -1401,19 +1381,12 @@ async def execute_retrieval(
             kb_id=kb_id,
             query_text=query,
         )
-        release_synonyms = release_definition.get("synonyms") if isinstance(release_definition, dict) else None
-        config_synonyms = getattr(cfg, "KB_STATIC_SYNONYMS", None)
-        merged_synonyms = _merge_synonym_maps(
-            config_synonyms if isinstance(config_synonyms, dict) else None,
-            release_synonyms if isinstance(release_synonyms, dict) else None,
-            db_synonyms,
-            synonyms,
-        )
+        merged_synonyms = _merge_synonym_maps(plan.synonyms, db_synonyms, synonyms)
         # 在执行远端向量网关与 Qdrant 检索前释放前置只读事务，避免连接池长时间 idle in transaction
         if db.in_transaction():
             await db.rollback()
-        has_dense_recall = any(node.op.startswith("recall.dense@") for node in compiled.nodes.values())
-        has_sparse_recall = any(node.op.startswith("recall.bm25@") for node in compiled.nodes.values())
+        has_dense_recall = plan.has_dense_recall
+        has_sparse_recall = plan.has_sparse_recall
         query_dense_vector = None
         embedding_degradation = None
         if has_dense_recall:
@@ -1641,15 +1614,13 @@ async def execute_retrieval(
             evidence_set=evidence_set,
         )
         retrieval_backend = str(exec_context.get("_retrieval_backend") or "qdrant")
-        normalized_citations: list[dict[str, Any]] = []
-        for item in evidence_set.citations:
-            cit = dict(item)
-            if "active_build_uid" not in cit and cit.get("build_uid"):
-                cit["active_build_uid"] = cit["build_uid"]
-            if "page_end" not in cit and cit.get("page_start") is not None:
-                cit["page_end"] = cit["page_start"]
-            normalized_citations.append(cit)
-        citation_by_ref = {str(cit.get("ref_id")): cit for cit in normalized_citations if cit.get("ref_id")}
+        hit_applicability_by_chunk = {
+            hit.chunk.chunk_uid: dict(hit.applicability) for hit in (*applicability_annotated_hits, *evidence_set.hits) if isinstance(hit.applicability, dict)
+        }
+        normalized_citations, packed_evidences = _normalize_packed_delivery(
+            evidence_set,
+            hit_applicability_by_chunk=hit_applicability_by_chunk,
+        )
         stage_latencies_ms = {stage.node_id: float(stage.duration_ms) for stage in traces}
         meta_payload: dict[str, Any] = {
             "citations": normalized_citations,
@@ -1672,24 +1643,6 @@ async def execute_retrieval(
         raw_applicability_summary = exec_context.get("_applicability_summary")
         if isinstance(raw_applicability_summary, dict):
             meta_payload["applicability"] = dict(raw_applicability_summary)
-
-        hit_applicability_by_chunk = {
-            hit.chunk.chunk_uid: dict(hit.applicability) for hit in (*applicability_annotated_hits, *evidence_set.hits) if isinstance(hit.applicability, dict)
-        }
-        packed_evidences: list[dict[str, Any]] = []
-        for ev in evidence_set.evidences:
-            ev_copy = dict(ev)
-            ev_chunk_uid = str(ev_copy.get("chunk_uid") or "")
-            if ev_chunk_uid in hit_applicability_by_chunk and "applicability" not in ev_copy:
-                ev_copy["applicability"] = hit_applicability_by_chunk[ev_chunk_uid]
-            cit = citation_by_ref.get(str(ev_copy.get("ref_id") or ""), {})
-            if "doc_version" not in ev_copy and cit.get("doc_version") is not None:
-                ev_copy["doc_version"] = cit["doc_version"]
-            if "active_build_uid" not in ev_copy and cit.get("build_uid"):
-                ev_copy["active_build_uid"] = cit["build_uid"]
-            if "page_end" not in ev_copy and ev_copy.get("page_start") is not None:
-                ev_copy["page_end"] = ev_copy["page_start"]
-            packed_evidences.append(ev_copy)
 
         query_plan = exec_context.get("_query_plan")
         intent = query_plan.intent if isinstance(query_plan, QueryPlan) else "StandardHybrid"
@@ -1718,12 +1671,7 @@ async def execute_retrieval(
     except (SQLAlchemyError, OSError) as exc:
         raise_pg_unavailable(exc, stage="execute_retrieval")
     finally:
-        if owns_store and store is not None:
-            await store.close()
-        if owns_model_gateway and active_model_gateway is not None:
-            await active_model_gateway.close()
-        if owns_storage and active_storage is not None:
-            await active_storage.close()
+        await clients.aclose()
 
 
 _GENERIC_EMBEDDING_PLACEHOLDERS: frozenset[str] = frozenset({"", "sparse_local_v1", "embedding-default"})
@@ -2012,6 +1960,198 @@ def _filter_single_kb_retrieval_result(
     }
 
 
+def _resolve_request_deadline(
+    *,
+    request_deadline: RequestDeadline | None,
+    service_budget_ms: int,
+    profile_budget_ms: float | None,
+    caller_timeout_ms: int | float | None,
+    started_at: float,
+) -> RequestDeadline:
+    """按服务上限、Profile 上限与调用方超时单调收紧构造请求级截止时间。"""
+    caller_ms = float(caller_timeout_ms) if caller_timeout_ms is not None else None
+    if request_deadline is not None:
+        return request_deadline.tighten(
+            service_budget_ms=float(service_budget_ms),
+            profile_budget_ms=profile_budget_ms,
+            caller_timeout_ms=caller_ms,
+        )
+    return RequestDeadline.from_budgets(
+        service_budget_ms=float(service_budget_ms),
+        profile_budget_ms=profile_budget_ms,
+        caller_timeout_ms=caller_ms,
+        started_at=started_at,
+    )
+
+
+def _resolve_rerank_budget_params(
+    cfg: BaseConfig,
+    model_gateway: ModelGatewayClient | None,
+    node_timeouts: Sequence[int],
+) -> tuple[int, int, int, float]:
+    """统一解析精排送审窗口大小、联合 Token 预算上限与多级单调收紧超时。"""
+    window_size = max(1, min(64, int(getattr(cfg, "MODEL_RERANK_WINDOW_SIZE", 24))))
+    max_pair_tokens = max(69, int(getattr(cfg, "MODEL_RERANK_MAX_PAIR_TOKENS", 512)))
+    max_query_tokens = max(1, int(getattr(cfg, "MODEL_RERANK_MAX_QUERY_TOKENS", 128)))
+    timeout_caps_ms = [float(max(1, int(getattr(cfg, "MODEL_RERANK_TIMEOUT_MS", 1500))))]
+    gw_timeout_ms = getattr(model_gateway, "rerank_timeout_ms", None)
+    if isinstance(gw_timeout_ms, int) and not isinstance(gw_timeout_ms, bool) and gw_timeout_ms > 0:
+        timeout_caps_ms.append(float(gw_timeout_ms))
+    timeout_caps_ms.extend(float(max(1, int(t))) for t in node_timeouts)
+    return window_size, max_pair_tokens, max_query_tokens, min(timeout_caps_ms)
+
+
+def _normalize_packed_delivery(
+    evidence_set: EvidenceSet,
+    *,
+    hit_applicability_by_chunk: Mapping[str, dict[str, Any]] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """规范化打包交付的引用与证据扩展字段（补齐 active_build_uid、doc_version、page_end 与适用性标注）。"""
+    normalized_citations: list[dict[str, Any]] = []
+    for item in evidence_set.citations:
+        cit = dict(item)
+        if "active_build_uid" not in cit and cit.get("build_uid"):
+            cit["active_build_uid"] = cit["build_uid"]
+        if "page_end" not in cit and cit.get("page_start") is not None:
+            cit["page_end"] = cit["page_start"]
+        normalized_citations.append(cit)
+    citation_by_ref = {str(cit.get("ref_id")): cit for cit in normalized_citations if cit.get("ref_id")}
+
+    packed_evidences: list[dict[str, Any]] = []
+    for ev in evidence_set.evidences:
+        ev_copy = dict(ev)
+        if hit_applicability_by_chunk is not None:
+            ev_chunk_uid = str(ev_copy.get("chunk_uid") or "")
+            if ev_chunk_uid in hit_applicability_by_chunk and "applicability" not in ev_copy:
+                ev_copy["applicability"] = hit_applicability_by_chunk[ev_chunk_uid]
+        cit = citation_by_ref.get(str(ev_copy.get("ref_id") or ""), {})
+        if "doc_version" not in ev_copy and cit.get("doc_version") is not None:
+            ev_copy["doc_version"] = cit["doc_version"]
+        if "active_build_uid" not in ev_copy and cit.get("build_uid"):
+            ev_copy["active_build_uid"] = cit["build_uid"]
+        if "page_end" not in ev_copy and ev_copy.get("page_start") is not None:
+            ev_copy["page_end"] = ev_copy["page_start"]
+        packed_evidences.append(ev_copy)
+    return normalized_citations, packed_evidences
+
+
+def _compile_kb_retrieve_plan(
+    *,
+    tenant_id: str,
+    kb_id: str,
+    active_generation: int,
+    release_code: str,
+    raw_definition: dict[str, Any] | None,
+    raw_index_contract: dict[str, Any] | None,
+    explicit_profile: str | None,
+    db_synonyms: dict[str, list[str]] | None,
+    caller_synonyms: dict[str, list[str]] | None,
+    cfg: BaseConfig,
+) -> _KbRetrievalPlan:
+    """将单库 Release 定义、索引代际契约、Profile 流水线与策略编译为不可变检索计划（单库与多库共享）。"""
+    release_definition: dict[str, Any] = dict(raw_definition) if isinstance(raw_definition, dict) else dict(DEFAULT_RELEASE_DEFINITION)
+    effective_contract: dict[str, Any] = (
+        dict(raw_index_contract) if isinstance(raw_index_contract, dict) else dict(DEFAULT_RELEASE_DEFINITION["index_contract"])
+    )
+    vector_target = resolve_vector_target(
+        effective_contract,
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        generation=active_generation,
+    )
+    embedding_model, embedding_dim, query_instruction = _resolve_kb_embedding_contract(
+        vector_target=vector_target,
+        index_contract=effective_contract,
+        cfg=cfg,
+    )
+
+    retrieve_profiles = release_definition.get("retrieve_profiles", {})
+    if explicit_profile is not None:
+        if isinstance(retrieve_profiles, dict) and explicit_profile in retrieve_profiles:
+            resolved_profile = explicit_profile
+            profile_definition = retrieve_profiles[explicit_profile]
+        elif explicit_profile in RETRIEVE_PIPELINE_TEMPLATES:
+            resolved_profile = explicit_profile
+            profile_definition = RETRIEVE_PIPELINE_TEMPLATES[explicit_profile]
+        elif explicit_profile == "default" and (not isinstance(retrieve_profiles, dict) or not retrieve_profiles):
+            resolved_profile = "default"
+            profile_definition = DEFAULT_HYBRID_RETRIEVE_PIPELINE
+        else:
+            raise CustomException(
+                status_code=400,
+                detail=f"知识库 {kb_id} 不存在请求的检索 Profile: {explicit_profile}",
+                custom_code=40020,
+                data={"error_code": "PROFILE_NOT_FOUND", "kb_id": kb_id, "profile": explicit_profile},
+            )
+    elif isinstance(retrieve_profiles, dict) and "default" in retrieve_profiles:
+        resolved_profile = "default"
+        profile_definition = retrieve_profiles["default"]
+    else:
+        resolved_profile = "default"
+        profile_definition = DEFAULT_HYBRID_RETRIEVE_PIPELINE
+
+    raw_policies = release_definition.get("policies")
+    active_policies = (
+        tuple(str(item) for item in raw_policies if isinstance(item, str))
+        if isinstance(raw_policies, list)
+        else (POLICY_CURRENT_VERSION, POLICY_SOURCE_REQUIRED)
+    )
+
+    ensure_builtin_operators_registered()
+    compiled = compile_pipeline(resolve_pipeline_reference(profile_definition, expected_kind="retrieve"))
+    has_dense = any(node.op.startswith("recall.dense@") for node in compiled.nodes.values())
+    has_sparse = any(node.op.startswith("recall.bm25@") for node in compiled.nodes.values())
+    recall_limits = [int(node.params.get("limit", 60)) for node in compiled.nodes.values() if node.op.startswith(("recall.dense@", "recall.bm25@"))]
+    recall_limit = max(recall_limits) if recall_limits else 60
+
+    hierarchy_nodes = [node for node in compiled.nodes.values() if node.op == "graph.hierarchy_ref_walk@1.0.0"]
+    has_hierarchy = bool(hierarchy_nodes)
+    hierarchy_max_hops = int(hierarchy_nodes[0].params.get("max_hops", 1)) if hierarchy_nodes else 1
+    hierarchy_max_extra = int(hierarchy_nodes[0].params.get("max_extra", 4)) if hierarchy_nodes else 0
+    hierarchy_expand_parent = bool(hierarchy_nodes[0].params.get("expand_parent", True)) if hierarchy_nodes else False
+
+    allow_remote, require_remote, has_ce_node, node_rerank_model, node_rerank_timeout = _resolve_kb_rerank_flags(
+        release_definition=release_definition,
+        compiled=compiled,
+        active_policies=active_policies,
+    )
+
+    config_synonyms = getattr(cfg, "KB_STATIC_SYNONYMS", None)
+    release_synonyms = release_definition.get("synonyms") if isinstance(release_definition, dict) else None
+    merged_synonyms = _merge_synonym_maps(
+        config_synonyms if isinstance(config_synonyms, dict) else None,
+        release_synonyms if isinstance(release_synonyms, dict) else None,
+        db_synonyms,
+        caller_synonyms,
+    )
+
+    return _KbRetrievalPlan(
+        kb_id=kb_id,
+        active_generation=active_generation,
+        release_code=release_code,
+        vector_target=vector_target,
+        resolved_profile=resolved_profile,
+        compiled_pipeline=compiled,
+        active_policies=active_policies,
+        allow_remote_rerank=allow_remote,
+        require_remote_rerank=require_remote,
+        has_dense_recall=has_dense,
+        has_sparse_recall=has_sparse,
+        recall_limit=recall_limit,
+        has_hierarchy_ref_walk=has_hierarchy,
+        hierarchy_max_hops=hierarchy_max_hops,
+        hierarchy_max_extra=hierarchy_max_extra,
+        hierarchy_expand_parent=hierarchy_expand_parent,
+        has_cross_encoder_node=has_ce_node,
+        embedding_model=embedding_model,
+        embedding_dim=embedding_dim,
+        query_instruction=query_instruction,
+        reranker_model=node_rerank_model,
+        rerank_timeout_ms=node_rerank_timeout,
+        synonyms=merged_synonyms,
+    )
+
+
 async def _load_multi_kb_plans(
     db: AsyncSession,
     *,
@@ -2067,7 +2207,6 @@ async def _load_multi_kb_plans(
     }
 
     # 串行加载各库同义词（严禁并发共享 AsyncSession）
-    config_synonyms = getattr(cfg, "KB_STATIC_SYNONYMS", None)
     db_synonyms_by_kb: dict[str, dict[str, list[str]]] = {}
     for kb_id in target_kb_ids:
         db_synonyms_by_kb[kb_id] = await load_kb_synonyms(
@@ -2082,110 +2221,21 @@ async def _load_multi_kb_plans(
     if db.in_transaction():
         await db.rollback()
 
-    ensure_builtin_operators_registered()
-    plans: list[_KbRetrievalPlan] = []
-    for kb_id in target_kb_ids:
-        release_code = kb_release_codes[kb_id]
-        active_generation = kb_generations[kb_id]
-        raw_def, raw_contract = releases_by_key.get((kb_id, release_code), (None, None))
-        release_definition: dict[str, Any] = dict(raw_def) if raw_def is not None else dict(DEFAULT_RELEASE_DEFINITION)
-        effective_contract: dict[str, Any] = dict(raw_contract) if raw_contract is not None else dict(DEFAULT_RELEASE_DEFINITION["index_contract"])
-        vector_target = resolve_vector_target(
-            effective_contract,
+    plans = [
+        _compile_kb_retrieve_plan(
             tenant_id=tenant_id,
             kb_id=kb_id,
-            generation=active_generation,
-        )
-        embedding_model, embedding_dim, query_instruction = _resolve_kb_embedding_contract(
-            vector_target=vector_target,
-            index_contract=effective_contract,
+            active_generation=kb_generations[kb_id],
+            release_code=kb_release_codes[kb_id],
+            raw_definition=releases_by_key.get((kb_id, kb_release_codes[kb_id]), (None, None))[0],
+            raw_index_contract=releases_by_key.get((kb_id, kb_release_codes[kb_id]), (None, None))[1],
+            explicit_profile=explicit_profile,
+            db_synonyms=db_synonyms_by_kb.get(kb_id),
+            caller_synonyms=caller_synonyms,
             cfg=cfg,
         )
-
-        retrieve_profiles = release_definition.get("retrieve_profiles", {})
-        if explicit_profile is not None:
-            if isinstance(retrieve_profiles, dict) and explicit_profile in retrieve_profiles:
-                resolved_profile = explicit_profile
-                profile_definition = retrieve_profiles[explicit_profile]
-            elif explicit_profile in RETRIEVE_PIPELINE_TEMPLATES:
-                resolved_profile = explicit_profile
-                profile_definition = RETRIEVE_PIPELINE_TEMPLATES[explicit_profile]
-            elif explicit_profile == "default" and (not isinstance(retrieve_profiles, dict) or not retrieve_profiles):
-                resolved_profile = "default"
-                profile_definition = DEFAULT_HYBRID_RETRIEVE_PIPELINE
-            else:
-                raise CustomException(
-                    status_code=400,
-                    detail=f"知识库 {kb_id} 不存在请求的检索 Profile: {explicit_profile}",
-                    custom_code=40020,
-                    data={"error_code": "PROFILE_NOT_FOUND", "kb_id": kb_id, "profile": explicit_profile},
-                )
-        elif isinstance(retrieve_profiles, dict) and "default" in retrieve_profiles:
-            resolved_profile = "default"
-            profile_definition = retrieve_profiles["default"]
-        else:
-            resolved_profile = "default"
-            profile_definition = DEFAULT_HYBRID_RETRIEVE_PIPELINE
-
-        raw_policies = release_definition.get("policies")
-        if isinstance(raw_policies, list):
-            active_policies = tuple(str(item) for item in raw_policies if isinstance(item, str))
-        else:
-            active_policies = (POLICY_CURRENT_VERSION, POLICY_SOURCE_REQUIRED)
-
-        compiled = compile_pipeline(resolve_pipeline_reference(profile_definition, expected_kind="retrieve"))
-        has_dense = any(node.op.startswith("recall.dense@") for node in compiled.nodes.values())
-        has_sparse = any(node.op.startswith("recall.bm25@") for node in compiled.nodes.values())
-        recall_limits = [int(node.params.get("limit", 60)) for node in compiled.nodes.values() if node.op.startswith(("recall.dense@", "recall.bm25@"))]
-        recall_limit = max(recall_limits) if recall_limits else 60
-
-        hierarchy_nodes = [node for node in compiled.nodes.values() if node.op == "graph.hierarchy_ref_walk@1.0.0"]
-        has_hierarchy = bool(hierarchy_nodes)
-        hierarchy_max_hops = int(hierarchy_nodes[0].params.get("max_hops", 1)) if hierarchy_nodes else 1
-        hierarchy_max_extra = int(hierarchy_nodes[0].params.get("max_extra", 4)) if hierarchy_nodes else 0
-        hierarchy_expand_parent = bool(hierarchy_nodes[0].params.get("expand_parent", True)) if hierarchy_nodes else False
-
-        allow_remote, require_remote, has_ce_node, node_rerank_model, node_rerank_timeout = _resolve_kb_rerank_flags(
-            release_definition=release_definition,
-            compiled=compiled,
-            active_policies=active_policies,
-        )
-
-        release_synonyms = release_definition.get("synonyms") if isinstance(release_definition, dict) else None
-        merged_synonyms = _merge_synonym_maps(
-            config_synonyms if isinstance(config_synonyms, dict) else None,
-            release_synonyms if isinstance(release_synonyms, dict) else None,
-            db_synonyms_by_kb.get(kb_id),
-            caller_synonyms,
-        )
-
-        plans.append(
-            _KbRetrievalPlan(
-                kb_id=kb_id,
-                active_generation=active_generation,
-                release_code=release_code,
-                vector_target=vector_target,
-                resolved_profile=resolved_profile,
-                compiled_pipeline=compiled,
-                active_policies=active_policies,
-                allow_remote_rerank=allow_remote,
-                require_remote_rerank=require_remote,
-                has_dense_recall=has_dense,
-                has_sparse_recall=has_sparse,
-                recall_limit=recall_limit,
-                has_hierarchy_ref_walk=has_hierarchy,
-                hierarchy_max_hops=hierarchy_max_hops,
-                hierarchy_max_extra=hierarchy_max_extra,
-                hierarchy_expand_parent=hierarchy_expand_parent,
-                has_cross_encoder_node=has_ce_node,
-                embedding_model=embedding_model,
-                embedding_dim=embedding_dim,
-                query_instruction=query_instruction,
-                reranker_model=node_rerank_model,
-                rerank_timeout_ms=node_rerank_timeout,
-                synonyms=merged_synonyms,
-            ),
-        )
+        for kb_id in target_kb_ids
+    ]
 
     required_kbs = [p.kb_id for p in plans if p.require_remote_rerank]
     forbidden_kbs = [p.kb_id for p in plans if not p.allow_remote_rerank]
@@ -2334,35 +2384,10 @@ async def execute_multi_kb_retrieval(
         return single_result
 
     cfg = settings or get_config()
-    owns_store = False
-    store: HybridVectorStore | None = vector_store
-    if store is None and (getattr(cfg, "QDRANT_ENABLED", False) or str(getattr(cfg, "QDRANT_URL", "")).strip()):
-        store = QdrantHybridVectorStore.from_settings(cfg)
-        owns_store = True
-
-    if store is None:
-        raise CustomException(
-            status_code=503,
-            detail="Qdrant 混合检索引擎未启用或不可用，拒绝降级至本地内存检索",
-            custom_code=50310,
-        )
-
-    owns_model_gateway = False
-    active_model_gateway: ModelGatewayClient | None = model_gateway
-    if active_model_gateway is None and cfg.MODEL_GATEWAY_BASE_URL:
-        active_model_gateway = ModelGatewayClient.from_settings(cfg)
-        owns_model_gateway = True
-
-    owns_storage = False
-    active_storage: RustFSClient | None = storage_client
-
-    def _get_storage() -> RustFSClient:
-        nonlocal active_storage, owns_storage
-        if active_storage is None:
-            active_storage = RustFSClient.from_settings(cfg)
-            owns_storage = True
-        return active_storage
-
+    clients = _RetrievalClients.open(cfg, vector_store=vector_store, model_gateway=model_gateway, storage_client=storage_client)
+    store = clients.store
+    active_model_gateway = clients.model_gateway
+    _get_storage = clients.get_storage
     try:
         today = shanghai_now().date()
         # 阶段 1：短 PG 批量快照读 + 兼容性检查 + 立即释放只读事务
@@ -2379,20 +2404,13 @@ async def execute_multi_kb_retrieval(
         service_budget_ms = max(1, int(getattr(cfg, "RETRIEVE_REQUEST_BUDGET_MS", 3000)))
         reserve_delivery_ms = max(0, int(getattr(cfg, "RETRIEVE_DELIVERY_RESERVE_MS", 120)))
         profile_budgets = [float(p.compiled_pipeline.timeout_ms) for p in plans if p.compiled_pipeline.timeout_ms is not None]
-        profile_budget_ms = min(profile_budgets) if profile_budgets else None
-        if request_deadline is not None:
-            active_deadline = request_deadline.tighten(
-                service_budget_ms=float(service_budget_ms),
-                profile_budget_ms=profile_budget_ms,
-                caller_timeout_ms=float(caller_timeout_ms) if caller_timeout_ms is not None else None,
-            )
-        else:
-            active_deadline = RequestDeadline.from_budgets(
-                service_budget_ms=float(service_budget_ms),
-                profile_budget_ms=profile_budget_ms,
-                caller_timeout_ms=float(caller_timeout_ms) if caller_timeout_ms is not None else None,
-                started_at=request_started_at,
-            )
+        active_deadline = _resolve_request_deadline(
+            request_deadline=request_deadline,
+            service_budget_ms=service_budget_ms,
+            profile_budget_ms=min(profile_budgets) if profile_budgets else None,
+            caller_timeout_ms=caller_timeout_ms,
+            started_at=request_started_at,
+        )
 
         degradation_reasons: list[str] = []
 
@@ -2630,56 +2648,46 @@ async def execute_multi_kb_retrieval(
             if "raw_dense" in h.channel_scores and math.isfinite(float(h.channel_scores["raw_dense"]))
         ]
 
+        use_hybrid_base = bool(all_share_dense_space and raw_dense_values)
+        g_ceil = max(1.0, max(raw_dense_values)) if use_hybrid_base else 1.0
+        base_ranking_mode = "global_hybrid_base" if use_hybrid_base else "global_lexical_base"
         scored_non_amend: list[RecallHit] = []
-        if all_share_dense_space and raw_dense_values:
-            g_ceil = max(1.0, max(raw_dense_values))
-            base_ranking_mode = "global_hybrid_base"
-            for hit, lex_score in zip(non_amend_raw, lexical_scores, strict=True):
+        for hit, lex_score in zip(non_amend_raw, lexical_scores, strict=True):
+            extra_scores: dict[str, float] = {"global_lexical": lex_score}
+            if use_hybrid_base:
                 raw_d = hit.channel_scores.get("raw_dense")
                 d_global = min(1.0, max(0.0, float(raw_d)) / g_ceil) if (raw_d is not None and math.isfinite(float(raw_d))) else 0.0
                 s_base = round(0.60 * d_global + 0.40 * lex_score, 6)
-                scored_non_amend.append(
-                    RecallHit(
-                        chunk=hit.chunk,
-                        score=s_base,
-                        channel="global_hybrid_base",
-                        rank=0,
-                        protected=hit.protected,
-                        is_amendment=False,
-                        amendment_of_doc_uid=None,
-                        is_ref_walk=hit.is_ref_walk,
-                        channel_scores={**hit.channel_scores, "global_dense": round(d_global, 6), "global_lexical": lex_score},
-                    ),
-                )
-        else:
-            base_ranking_mode = "global_lexical_base"
-            for hit, lex_score in zip(non_amend_raw, lexical_scores, strict=True):
-                scored_non_amend.append(
-                    RecallHit(
-                        chunk=hit.chunk,
-                        score=lex_score,
-                        channel="global_lexical_base",
-                        rank=0,
-                        protected=hit.protected,
-                        is_amendment=False,
-                        amendment_of_doc_uid=None,
-                        is_ref_walk=hit.is_ref_walk,
-                        channel_scores={**hit.channel_scores, "global_lexical": lex_score},
-                    ),
-                )
+                extra_scores["global_dense"] = round(d_global, 6)
+            else:
+                s_base = lex_score
+            scored_non_amend.append(
+                RecallHit(
+                    chunk=hit.chunk,
+                    score=s_base,
+                    channel=base_ranking_mode,
+                    rank=0,
+                    protected=hit.protected,
+                    is_amendment=False,
+                    amendment_of_doc_uid=None,
+                    is_ref_walk=hit.is_ref_walk,
+                    channel_scores={**hit.channel_scores, **extra_scores},
+                ),
+            )
 
         max_non_amend = max((h.score for h in scored_non_amend), default=0.5)
+        amend_score = round(max_non_amend + 0.05, 6)
         scored_amend = [
             RecallHit(
                 chunk=hit.chunk,
-                score=round(max_non_amend + 0.05, 6),
+                score=amend_score,
                 channel="amends_pin",
                 rank=0,
                 protected=True,
                 is_amendment=True,
                 amendment_of_doc_uid=hit.amendment_of_doc_uid,
                 is_ref_walk=False,
-                channel_scores={**hit.channel_scores, "amends_pin": round(max_non_amend + 0.05, 6)},
+                channel_scores={**hit.channel_scores, "amends_pin": amend_score},
             )
             for hit in amend_raw
         ]
@@ -2695,32 +2703,15 @@ async def execute_multi_kb_retrieval(
                 item.chunk.chunk_uid,
             ),
         )
-        base_ranked_hits = [
-            RecallHit(
-                chunk=hit.chunk,
-                score=hit.score,
-                channel=hit.channel,
-                rank=idx,
-                protected=hit.protected,
-                is_amendment=hit.is_amendment,
-                amendment_of_doc_uid=hit.amendment_of_doc_uid,
-                is_ref_walk=hit.is_ref_walk,
-                channel_scores=dict(hit.channel_scores),
-            )
-            for idx, hit in enumerate(base_ranked_hits, start=1)
-        ]
+        for idx, hit in enumerate(base_ranked_hits, start=1):
+            hit.rank = idx
 
         # 阶段 6：0 或 1 次全局 Cross-Encoder 精排（RequestDeadline + 方案 B 事前准入；失败全池原子回退 S_base）
-        rerank_window_size = max(1, min(64, int(getattr(cfg, "MODEL_RERANK_WINDOW_SIZE", 24))))
-        rerank_max_pair_tokens = max(69, int(getattr(cfg, "MODEL_RERANK_MAX_PAIR_TOKENS", 512)))
-        rerank_max_query_tokens = max(1, int(getattr(cfg, "MODEL_RERANK_MAX_QUERY_TOKENS", 128)))
-        cfg_rerank_timeout_ms = max(1, int(getattr(cfg, "MODEL_RERANK_TIMEOUT_MS", 1500)))
-        gw_rerank_timeout_ms = getattr(active_model_gateway, "rerank_timeout_ms", None)
-        timeout_caps_ms = [float(cfg_rerank_timeout_ms)]
-        if isinstance(gw_rerank_timeout_ms, int) and not isinstance(gw_rerank_timeout_ms, bool) and gw_rerank_timeout_ms > 0:
-            timeout_caps_ms.append(float(gw_rerank_timeout_ms))
-        timeout_caps_ms.extend(float(p.rerank_timeout_ms) for p in plans if p.rerank_timeout_ms is not None)
-        effective_rerank_timeout_ms = min(timeout_caps_ms)
+        rerank_window_size, rerank_max_pair_tokens, rerank_max_query_tokens, effective_rerank_timeout_ms = _resolve_rerank_budget_params(
+            cfg,
+            active_model_gateway,
+            [p.rerank_timeout_ms for p in plans if p.rerank_timeout_ms is not None],
+        )
 
         rerank_diagnostics: dict[str, Any] = {}
         rerank_calls = 0
@@ -2739,70 +2730,24 @@ async def execute_multi_kb_retrieval(
                     )
             else:
                 effective_window = min(len(base_ranked_hits), rerank_window_size, 64)
-                window_entries, tail_entries = select_global_rerank_window(base_ranked_hits, effective_window)
-                window_hits = [hit for _orig_idx, hit in window_entries]
                 global_query_plan = QueryPlan(raw_query=normalized_query, expanded_terms=[])
                 try:
                     rerank_calls = 1
-                    reranked_window = await rerank_cross_encoder(
+                    final_ranked_hits = await rerank_cross_encoder(
                         global_query_plan,
-                        window_hits,
-                        limit=len(window_hits),
+                        base_ranked_hits,
+                        limit=len(base_ranked_hits),
                         model_gateway=active_model_gateway,
                         reranker_model=effective_reranker_model,
                         request_deadline=active_deadline,
-                        window_size=len(window_hits),
+                        window_size=effective_window,
                         max_pair_tokens=rerank_max_pair_tokens,
                         max_query_tokens=rerank_max_query_tokens,
                         reserve_delivery_ms=float(reserve_delivery_ms),
                         operator_timeout_ms=effective_rerank_timeout_ms,
                         diagnostics_sink=rerank_diagnostics,
+                        preserve_kb_diversity=True,
                     )
-                    min_remote_score = min((h.score for h in reranked_window), default=0.0)
-                    tail_repacked: list[RecallHit] = []
-                    for tail_offset, (_orig_idx, tail_hit) in enumerate(tail_entries, start=1):
-                        tail_repacked.append(
-                            RecallHit(
-                                chunk=tail_hit.chunk,
-                                score=round(min_remote_score - 1e-4 * tail_offset, 6),
-                                channel=tail_hit.channel,
-                                rank=0,
-                                protected=tail_hit.protected,
-                                is_amendment=tail_hit.is_amendment,
-                                amendment_of_doc_uid=tail_hit.amendment_of_doc_uid,
-                                is_ref_walk=tail_hit.is_ref_walk,
-                                channel_scores=dict(tail_hit.channel_scores),
-                            ),
-                        )
-                    merged_entries: list[tuple[bool, RecallHit]] = [
-                        *((False, h) for h in reranked_window),
-                        *((True, h) for h in tail_repacked),
-                    ]
-                    merged_entries.sort(
-                        key=lambda pair: (
-                            not pair[1].is_amendment,
-                            not pair[1].protected,
-                            pair[0],
-                            -pair[1].score,
-                            pair[1].chunk.kb_id,
-                            pair[1].chunk.doc_uid,
-                            pair[1].chunk.chunk_uid,
-                        ),
-                    )
-                    final_ranked_hits = [
-                        RecallHit(
-                            chunk=hit.chunk,
-                            score=hit.score,
-                            channel=hit.channel,
-                            rank=idx,
-                            protected=hit.protected,
-                            is_amendment=hit.is_amendment,
-                            amendment_of_doc_uid=hit.amendment_of_doc_uid,
-                            is_ref_walk=hit.is_ref_walk,
-                            channel_scores=dict(hit.channel_scores),
-                        )
-                        for idx, (_is_tail, hit) in enumerate(merged_entries, start=1)
-                    ]
                     ranking_mode = "global_cross_encoder"
                 except (ModelGatewayError, RuntimeError, TimeoutError) as exc:
                     if any_require_remote:
@@ -2896,27 +2841,7 @@ async def execute_multi_kb_retrieval(
             allow_historical=allow_historical,
         )
 
-        normalized_citations: list[dict[str, Any]] = []
-        for item in evidence_set.citations:
-            cit = dict(item)
-            if "active_build_uid" not in cit and cit.get("build_uid"):
-                cit["active_build_uid"] = cit["build_uid"]
-            if "page_end" not in cit and cit.get("page_start") is not None:
-                cit["page_end"] = cit["page_start"]
-            normalized_citations.append(cit)
-        citation_by_ref = {str(cit.get("ref_id")): cit for cit in normalized_citations if cit.get("ref_id")}
-
-        packed_evidences: list[dict[str, Any]] = []
-        for ev in evidence_set.evidences:
-            ev_copy = dict(ev)
-            cit = citation_by_ref.get(str(ev_copy.get("ref_id") or ""), {})
-            if "doc_version" not in ev_copy and cit.get("doc_version") is not None:
-                ev_copy["doc_version"] = cit["doc_version"]
-            if "active_build_uid" not in ev_copy and cit.get("build_uid"):
-                ev_copy["active_build_uid"] = cit["build_uid"]
-            if "page_end" not in ev_copy and ev_copy.get("page_start") is not None:
-                ev_copy["page_end"] = ev_copy["page_start"]
-            packed_evidences.append(ev_copy)
+        normalized_citations, packed_evidences = _normalize_packed_delivery(evidence_set)
 
         meta_payload: dict[str, Any] = {
             "citations": normalized_citations,
@@ -2947,9 +2872,4 @@ async def execute_multi_kb_retrieval(
     except (SQLAlchemyError, OSError) as exc:
         raise_pg_unavailable(exc, stage="execute_multi_kb_retrieval")
     finally:
-        if owns_store and store is not None:
-            await store.close()
-        if owns_model_gateway and active_model_gateway is not None:
-            await active_model_gateway.close()
-        if owns_storage and active_storage is not None:
-            await active_storage.close()
+        await clients.aclose()

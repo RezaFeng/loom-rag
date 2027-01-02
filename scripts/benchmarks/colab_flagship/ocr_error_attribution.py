@@ -818,27 +818,9 @@ def _filter_duplicate_detections(body_blocks: Sequence[_PredBlock], gt_body_norm
         if is_dup:
             continue
 
-        effective_norm = blk.norm_text
-        effective_text = blk.text
-        if kept and len(kept[-1].norm_text) >= 6 and len(effective_norm) >= 6:
-            prev_norm = kept[-1].norm_text
-            overlap_len = 0
-            for cand_len in range(min(len(prev_norm), len(effective_norm)), 5, -1):
-                if prev_norm.endswith(effective_norm[:cand_len]):
-                    frag = effective_norm[:cand_len]
-                    if (gt_body_norm.count(frag) if gt_body_norm else 0) < 2:
-                        overlap_len = cand_len
-                        break
-            if overlap_len > 0:
-                dup_chars += overlap_len
-                effective_norm = effective_norm[overlap_len:]
-                if not effective_norm:
-                    continue
-
-        cleaned_norm, intra_dup = _strip_intra_block_repeats(effective_norm, gt_body_norm)
+        cleaned_norm, intra_dup = _strip_intra_block_repeats(blk.norm_text, gt_body_norm)
         dup_chars += intra_dup
-        if cleaned_norm != blk.norm_text:
-            effective_text = cleaned_norm
+        effective_text = cleaned_norm if cleaned_norm != blk.norm_text else blk.text
 
         kept.append(_PredBlock(kind=blk.kind, text=effective_text, norm_text=cleaned_norm, bbox=blk.bbox))
         seen_text_counts[cleaned_norm] += 1

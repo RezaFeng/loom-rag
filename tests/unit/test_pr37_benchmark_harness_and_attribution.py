@@ -220,6 +220,19 @@ def test_query_anchored_rerank_window_preserves_tail_identifier_and_token_budget
     assert ret_mod.estimate_rerank_tokens("completely unmatched xyz_token_999") + fallback_wins[0].total_doc_tokens + ret_mod.RERANK_SPECIAL_TOKENS <= 512
     assert w1.total_doc_tokens > 0
 
+    # Right-side answer retention (P1-1): bilateral expansion must preserve value immediately following query anchor
+    zh_filler = "本规程适用于企业信息系统常规巡检与运维管理流程说明。" * 35
+    zh_body = f"{zh_filler}\n第五条 备份日志保存期限：不少于 180 天，关键审计日志须异地加密归档。"
+    q_zh, wins_zh = ret_mod.build_rerank_window_inputs(
+        "备份日志保存期限",
+        [ret_mod.RerankInput(body=zh_body, doc_title="运维安全规范", heading_path="第二章 日志管理")],
+        max_pair_tokens=256,
+        max_query_tokens=64,
+    )
+    assert "备份日志保存期限" in wins_zh[0].text
+    assert "180" in wins_zh[0].text
+    assert ret_mod.estimate_rerank_tokens(q_zh) + wins_zh[0].total_doc_tokens + ret_mod.RERANK_SPECIAL_TOKENS <= 256
+
 
 def test_rerank_protocol_bijection_and_five_bucket_accounting() -> None:
     """PR37-AC01: Full top_n=len(window) bijection check and exact 5-bucket error separation."""
@@ -817,6 +830,16 @@ def test_eval_vidore_helper_rerank_enforces_bijection(monkeypatch: pytest.Monkey
     with pytest.raises(ret_mod.RerankProtocolError):
         vd_mod._gpu_rerank("http://127.0.0.1:8090", "q", ["d0", "d1"])
     assert captured[0]["top_n"] == 2
+
+    # Long ViDoRe document is budgeted through build_rerank_window_inputs
+    long_page = ("Financial footnote filler paragraph. " * 120) + "Total operating income: 4280 million."
+    captured.clear()
+    with pytest.raises(ret_mod.RerankProtocolError):
+        vd_mod._gpu_rerank("http://127.0.0.1:8090", "operating income", [long_page, "short page"], doc_titles=["p1.png", "p2.png"])
+    sent_q = captured[0]["query"]
+    sent_doc0 = captured[0]["documents"][0]
+    assert "4280" in sent_doc0
+    assert ret_mod.estimate_rerank_tokens(sent_q) + ret_mod.estimate_rerank_tokens(sent_doc0) + ret_mod.RERANK_SPECIAL_TOKENS <= 512
 
 
 def test_attribution_handles_margin_only_furniture_adjacent_dups_and_merged_lines() -> None:

@@ -217,7 +217,7 @@ def test_pr38_ac01_identity_invariants_on_clean_straight_page() -> None:
     assert skew_probe.transposed_size == (960, 420)
     assert estimate_pil_skew_angle(img) == (0.0, False)
 
-    # 2. 光照前检与 Retinex 恒等：np.ndarray 与 bytes 均原样返回同一对象引用
+    # 2. 光照前检与 Retinex 恒等：RGB 与 2D 灰度 np.ndarray 均原样返回同一对象引用
     rgb_arr = np.asarray(img, dtype=np.uint8)
     illum_probe = probe_illumination_degradation(rgb_arr)
     assert isinstance(illum_probe, IlluminationProbe)
@@ -226,11 +226,8 @@ def test_pr38_ac01_identity_invariants_on_clean_straight_page() -> None:
     out_arr = enhance_dual_polarity_retinex(rgb_arr)
     assert out_arr is rgb_arr
 
-    png_buf = io.BytesIO()
-    img.save(png_buf, format="PNG")
-    raw_png = png_buf.getvalue()
-    out_bytes = enhance_dual_polarity_retinex(raw_png)
-    assert out_bytes is raw_png
+    gray_arr = np.asarray(img.convert("L"), dtype=np.uint8)
+    assert enhance_dual_polarity_retinex(gray_arr) is gray_arr
 
     # 均匀暗底高对比白字页同样不误触发 Retinex
     dark_uniform = Image.new("RGB", (800, 360), (28, 32, 40))
@@ -352,13 +349,12 @@ def test_pr38_ac02_skew_12_5_deg_with_vertical_interference_and_dual_polarity_re
     assert contrast_after >= 160.0
     assert contrast_after >= contrast_before * 2.5
 
-    # bytes 入口同样生效且返回合法 PNG
-    shadow_buf = io.BytesIO()
-    Image.fromarray(shadow_arr, mode="RGB").save(shadow_buf, format="PNG")
-    recovered_bytes = enhance_dual_polarity_retinex(shadow_buf.getvalue())
-    assert recovered_bytes != shadow_buf.getvalue()
-    with Image.open(io.BytesIO(recovered_bytes)) as opened_rec:
-        assert opened_rec.size == (sw, sh)
+    # 2D 灰度数组入口同样生效并返回二维 uint8 数组
+    shadow_gray = np.asarray(Image.fromarray(shadow_arr, mode="RGB").convert("L"), dtype=np.uint8)
+    recovered_gray = enhance_dual_polarity_retinex(shadow_gray)
+    assert recovered_gray is not shadow_gray
+    assert recovered_gray.shape == (sh, sw)
+    assert recovered_gray.dtype == np.uint8
 
     # 3. 混合页：深蓝底白字反白横幅 + 空白带微噪边栏 + 高色度红色印章 + 连续色调照片块 + 暗影正文
     mw, mh = 1000, 680

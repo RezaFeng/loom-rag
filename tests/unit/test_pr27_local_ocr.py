@@ -28,10 +28,10 @@ from app.integrations.local_ocr import (
     REQUIRED_LOCAL_OCR_MODELS,
     LocalOcrLine,
     LocalOcrResult,
+    _assemble_structured_blocks_and_lines,
+    _UprightOcrLine,
     build_rapidocr_params,
     clear_local_ocr_engine_cache,
-    deskew_image_bytes,
-    estimate_skew_angle,
     get_local_ocr_engine,
     resolve_local_ocr_model_dir,
     run_local_ocr,
@@ -53,6 +53,7 @@ from app.integrations.vision_spi import (
 from app.schemas.system import ComponentHealthOut
 from app.services.document_service import submit_document
 from app.services.health_service import _evaluate_vision
+from app.utils.image_ops import estimate_pil_skew_angle, probe_pil_skew_geometry
 from app.utils.reading_order import OrderableBlock, sort_blocks_topological_reading_order
 
 _CJK_FONT_CANDIDATES: tuple[str, ...] = (
@@ -227,17 +228,23 @@ def test_pr27_ac02_red_seal_fading_deskew_and_reading_order() -> None:
     assert sealed_res.red_seal_faded is True
     assert any("甲方签章" in ln.text or "98500" in ln.text for ln in sealed_res.lines)
 
-    # 2. 歪斜检测与旋正（先将水平文字顺时针旋转 -4°，即 Pillow rotate(-4.0) 造成右低左高倾斜）
+    # 2. 歪斜检测与旋正（先将水平文字顺时针旋转 -4°，经统一探针估角与 run_local_ocr 内存内旋正识别）
     tilted_png = _render_chinese_scan_png(["第一行测试文本用于歪斜检测", "第二行测试文本用于歪斜检测", "第三行测试文本用于歪斜检测"], rotate_deg=-4.0)
     with Image.open(io.BytesIO(tilted_png)) as tilted_img:
-        detected = estimate_skew_angle(tilted_img)
-    assert abs(detected) >= 0.8
-    deskewed_bytes, used_angle = deskew_image_bytes(tilted_png)
-    assert deskewed_bytes != tilted_png
-    assert abs(used_angle) >= 0.8
-    with Image.open(io.BytesIO(deskewed_bytes)) as fixed_img:
-        residual = estimate_skew_angle(fixed_img)
-    assert abs(residual) < abs(detected)
+        skew_probe = probe_pil_skew_geometry(tilted_img)
+        assert skew_probe.needs_deskew is True
+        assert abs(skew_probe.angle_deg) >= 0.8
+        fixed_img = tilted_img.convert("RGB").rotate(
+            -skew_probe.angle_deg,
+            resample=Image.Resampling.BICUBIC,
+            expand=True,
+            fillcolor=(255, 255, 255),
+        )
+        residual_probe = probe_pil_skew_geometry(fixed_img)
+    assert abs(residual_probe.angle_deg) < abs(skew_probe.angle_deg)
+    deskew_ocr = run_local_ocr(tilted_png, needs_deskew=True, offline_strict=True)
+    assert abs(deskew_ocr.skew_angle_deg) >= 0.8
+    assert any("歪斜检测" in ln.text for ln in deskew_ocr.lines)
 
     # 3. parse_page_with_fallback 对 LOCAL_OCR 透传 fade_red_seal / has_red_seal / needs_deskew
     seen_flags: list[dict[str, bool]] = []
@@ -590,42 +597,30 @@ def test_pr27_audit_regressions_local_ocr_and_routing() -> None:
     with pytest.raises(VisionProviderError, match="bad image bytes"):
         asyncio.run(bad_provider.parse_page(b"bytes", page_no=1))
 
-    # P1-3: EXIF Orientation=6（90° CW，存储为 400x200，显示为 200x400）在 run_local_ocr / deskew / fade_red_seal 中尺寸一致
-    raw_img = Image.new("RGB", (400, 200), (255, 255, 255))
-    draw = ImageDraw.Draw(raw_img)
-    draw.rectangle([10, 10, 60, 60], fill=(220, 20, 20))
+    # P1-3: EXIF Orientation=6（90° CW，存储为 480x320，显示为 320x480）在 run_local_ocr / fade_red_seal / 歪斜探针中尺寸一致
+    upright_img = Image.new("RGB", (320, 480), (255, 255, 255))
+    u_draw = ImageDraw.Draw(upright_img)
+    u_draw.rectangle([20, 20, 70, 70], fill=(220, 20, 20))
+    u_draw.text((30, 120), "竖排拍照测试", fill=(15, 15, 15), font=_load_cjk_font(32))
+    raw_img = upright_img.rotate(90, expand=True)  # 存储为 480x320，经 EXIF=6 顺时针 90° 后恢复 320x480
     exif = Image.Exif()
     exif[274] = 6  # Rotate 90 CW
     exif_buf = io.BytesIO()
     raw_img.save(exif_buf, format="JPEG", exif=exif.tobytes())
     exif_jpeg = exif_buf.getvalue()
 
-    class _FakeSpyEngine:
-        def __call__(self, img_bytes: bytes) -> Any:
-            with Image.open(io.BytesIO(img_bytes)) as opened:
-                from PIL import ImageOps
-
-                upright = ImageOps.exif_transpose(opened)
-                assert upright.size == (200, 400)
-            return type(
-                "_Out",
-                (),
-                {
-                    "boxes": [[[20, 40], [180, 40], [180, 80], [20, 80]]],
-                    "txts": ["竖排拍照测试"],
-                    "scores": [0.95],
-                },
-            )()
-
-    with patch("app.integrations.local_ocr.get_local_ocr_engine", return_value=_FakeSpyEngine()):
-        ocr_res = run_local_ocr(exif_jpeg, fade_red_seal=True, has_red_seal=True, needs_deskew=True)
-    assert ocr_res.image_size == (200, 400)
-    assert ocr_res.lines[0].bbox == [100, 100, 900, 200]
+    ocr_res = run_local_ocr(exif_jpeg, fade_red_seal=True, has_red_seal=True, needs_deskew=True, layout_enabled=False, offline_strict=True)
+    assert ocr_res.image_size == (320, 480)
+    assert ocr_res.red_seal_faded is True
+    assert any("拍照" in ln.text or "测试" in ln.text for ln in ocr_res.lines)
+    assert all(0 <= v <= 1000 for ln in ocr_res.lines for v in ln.bbox)
     faded_exif = fade_red_seal_for_ocr(exif_jpeg)
     with Image.open(io.BytesIO(faded_exif)) as faded_opened:
-        assert faded_opened.size == (200, 400)
-    deskew_bytes_same, _ = deskew_image_bytes(exif_jpeg)
-    assert deskew_bytes_same == exif_jpeg  # 无明显歪斜
+        assert faded_opened.size == (320, 480)
+    with Image.open(io.BytesIO(exif_jpeg)) as exif_opened:
+        exif_skew = probe_pil_skew_geometry(exif_opened)
+    assert exif_skew.transposed_size == (320, 480)
+    assert exif_skew.needs_deskew is False
 
     # P1-4: 扫描 2 列 KV 表单、页中全宽段落与 Y 抖动同行排序
     kv_lines = [
@@ -676,7 +671,7 @@ def test_pr27_audit_regressions_local_ocr_and_routing() -> None:
     for y in range(100, 850, 55):
         st_draw.line([80, y, 720, y], fill=(30, 30, 30), width=2)
         st_draw.text((100, y + 10), "Row content 12345.67 table cell data", fill=(20, 20, 20))
-    assert estimate_skew_angle(straight_table) == 0.0
+    assert estimate_pil_skew_angle(straight_table) == (0.0, False)
     assert probe_pil_skew_angle(straight_table) == (0.0, False)
 
     gray_aged = Image.new("RGB", (800, 900), (185, 185, 185))
@@ -685,9 +680,10 @@ def test_pr27_audit_regressions_local_ocr_and_routing() -> None:
     for y in range(100, 800, 60):
         ga_draw.text((80, y), "中文测试老化灰度纸张扫描文档第一行内容", fill=(35, 35, 35), font=cjk_font)
     gray_tilted = gray_aged.rotate(6.5, resample=Image.Resampling.BICUBIC, expand=True, fillcolor=(185, 185, 185))
-    est_local = estimate_skew_angle(gray_tilted)
+    est_local_probe = probe_pil_skew_geometry(gray_tilted)
     est_probe, probe_needs = probe_pil_skew_angle(gray_tilted)
-    assert abs(est_local - 6.5) <= 1.0
+    assert est_local_probe.needs_deskew is True
+    assert abs(est_local_probe.angle_deg - 6.5) <= 1.0
     assert probe_needs is True
     assert abs(est_probe - 6.5) <= 1.0
 
@@ -787,11 +783,8 @@ def test_pr27_deskew_inverse_mapping_and_upright_reading_order() -> None:
     assert abs(got_cx - true_cx_1000) <= 30.0
     assert abs(got_cy - true_cy_1000) <= 30.0
 
-    # 3. 桩引擎校验：双栏文本在旋正坐标系中保持左栏先于右栏，同时输出逆映射后的原图坐标
+    # 3. 直测正式组装入口：双栏文本在旋正坐标系中保持左栏先于右栏，同时输出逆映射后的原图坐标
     stub_img = Image.new("RGB", (800, 600), (255, 255, 255))
-    stub_buf = io.BytesIO()
-    stub_img.save(stub_buf, format="PNG")
-    stub_png = stub_buf.getvalue()
     forced_angle = 8.0
     rotated_ref = stub_img.rotate(-forced_angle, resample=Image.Resampling.BICUBIC, expand=True, fillcolor=(255, 255, 255))
     rw, rh = rotated_ref.size
@@ -803,20 +796,30 @@ def test_pr27_deskew_inverse_mapping_and_upright_reading_order() -> None:
         [[rw * 0.10, rh * 0.34], [rw * 0.42, rh * 0.34], [rw * 0.42, rh * 0.40], [rw * 0.10, rh * 0.40]],
     ]
     up_txts = ["右一", "右二", "左一", "左二"]
-    up_scores = [0.98, 0.98, 0.98, 0.98]
+    upright_items = [
+        _UprightOcrLine(
+            text=txt,
+            polygon_px=tuple((float(pt[0]), float(pt[1])) for pt in box),
+            bbox_px=(float(box[0][0]), float(box[0][1]), float(box[2][0]), float(box[2][1])),
+            confidence=0.98,
+        )
+        for box, txt in zip(up_boxes, up_txts, strict=True)
+    ]
+    _, assembled_lines = _assemble_structured_blocks_and_lines(
+        upright_items,
+        [],
+        ocr_rgb=np.asarray(rotated_ref, dtype=np.uint8),
+        orig_size=stub_img.size,
+        rotated_size=rotated_ref.size,
+        skew_angle_deg=forced_angle,
+        did_rotate=True,
+        table_model_dir="",
+        intra_threads=1,
+        offline_strict=True,
+        rec_fn=None,
+    )
 
-    class _TwoColStubEngine:
-        def __call__(self, _img_bytes: bytes) -> Any:
-            return type("_Out", (), {"boxes": up_boxes, "txts": up_txts, "scores": up_scores})()
-
-    with (
-        patch("app.integrations.local_ocr.estimate_skew_angle", return_value=forced_angle),
-        patch("app.integrations.local_ocr.get_local_ocr_engine", return_value=_TwoColStubEngine()),
-    ):
-        stub_res = run_local_ocr(stub_png, needs_deskew=True)
-
-    assert stub_res.image_size == stub_img.size
-    assert [line.text for line in stub_res.lines] == ["左一", "左二", "右一", "右二"]
+    assert [line.text for line in assembled_lines] == ["左一", "左二", "右一", "右二"]
     # 验证“左一”左上角顶点已逆映射回原图坐标系，而非停留在旋正画布归一化坐标
     expected_pt0 = map_rotated_point_to_original(
         up_boxes[2][0][0],
@@ -825,10 +828,10 @@ def test_pr27_deskew_inverse_mapping_and_upright_reading_order() -> None:
         rotated_size=rotated_ref.size,
         skew_angle_deg=forced_angle,
     )
-    assert abs(stub_res.lines[0].polygon[0][0] - round(expected_pt0[0] / stub_img.size[0] * 1000.0)) <= 1
-    assert abs(stub_res.lines[0].polygon[0][1] - round(expected_pt0[1] / stub_img.size[1] * 1000.0)) <= 1
+    assert abs(assembled_lines[0].polygon[0][0] - round(expected_pt0[0] / stub_img.size[0] * 1000.0)) <= 1
+    assert abs(assembled_lines[0].polygon[0][1] - round(expected_pt0[1] / stub_img.size[1] * 1000.0)) <= 1
     naive_y0 = round(up_boxes[2][0][1] / rh * 1000.0)
-    assert abs(stub_res.lines[0].polygon[0][1] - naive_y0) >= 20
+    assert abs(assembled_lines[0].polygon[0][1] - naive_y0) >= 20
 
 
 def test_pr27_antishadow_sparse_skew_detection() -> None:
@@ -900,39 +903,35 @@ def test_pr27_on_demand_illumination_flattening_retry() -> None:
         assert "2027" in joined
         assert "98.5%" in joined
 
-    # 2. 清晰正常图：物理前检不触发 Retinex，引擎仅调用一次
+    # 2. 清晰正常图：物理前检不触发 Retinex，真实 RapidOCR 仅执行一次检测识别
     crisp_png = _render_chinese_scan_png(["清晰正常文档"])
+    orig_crop_fn = local_ocr._run_det_ribbon_rec_on_crop
     crisp_calls = 0
 
-    class _CrispSpy:
-        def __call__(self, _img_bytes: bytes) -> Any:
-            nonlocal crisp_calls
-            crisp_calls += 1
-            return type(
-                "_Out",
-                (),
-                {"boxes": [[[20, 20], [200, 20], [200, 60], [20, 60]]], "txts": ["清晰正常文档"], "scores": [0.96]},
-            )()
+    def _spy_crisp(*args: Any, **kwargs: Any) -> Any:
+        nonlocal crisp_calls
+        crisp_calls += 1
+        return orig_crop_fn(*args, **kwargs)
 
-    with patch("app.integrations.local_ocr.get_local_ocr_engine", return_value=_CrispSpy()):
-        crisp_res = run_local_ocr(crisp_png)
+    with patch.object(local_ocr, "_run_det_ribbon_rec_on_crop", side_effect=_spy_crisp):
+        crisp_res = run_local_ocr(crisp_png, layout_enabled=False, offline_strict=True)
     assert crisp_calls == 1
     assert crisp_res.illumination_flattened is False
+    assert any("清晰正常" in ln.text for ln in crisp_res.lines)
 
-    # 3. 纯白空白图：物理前检恒等直通，引擎仅调用一次
+    # 3. 纯白空白图：物理前检恒等直通，真实 RapidOCR 仅调用一次且零文本行
     blank_buf = io.BytesIO()
     Image.new("RGB", (400, 300), (255, 255, 255)).save(blank_buf, format="PNG")
     blank_png = blank_buf.getvalue()
     blank_calls = 0
 
-    class _BlankSpy:
-        def __call__(self, _img_bytes: bytes) -> Any:
-            nonlocal blank_calls
-            blank_calls += 1
-            return type("_Out", (), {"boxes": None, "txts": None, "scores": None})()
+    def _spy_blank(*args: Any, **kwargs: Any) -> Any:
+        nonlocal blank_calls
+        blank_calls += 1
+        return orig_crop_fn(*args, **kwargs)
 
-    with patch("app.integrations.local_ocr.get_local_ocr_engine", return_value=_BlankSpy()):
-        blank_res = run_local_ocr(blank_png)
+    with patch.object(local_ocr, "_run_det_ribbon_rec_on_crop", side_effect=_spy_blank):
+        blank_res = run_local_ocr(blank_png, layout_enabled=False, offline_strict=True)
     assert blank_calls == 1
     assert blank_res.illumination_flattened is False
     assert blank_res.lines == ()
@@ -940,18 +939,23 @@ def test_pr27_on_demand_illumination_flattening_retry() -> None:
     # 4. 清晰图即使识别置信度仅 0.60，也不再触发已退役的 avg_conf < 0.72 幸存者偏差二次重试
     low_conf_calls = 0
 
-    class _LowConfCleanSpy:
-        def __call__(self, _img_bytes: bytes) -> Any:
-            nonlocal low_conf_calls
-            low_conf_calls += 1
-            return type(
-                "_Out",
-                (),
-                {"boxes": [[[20, 20], [400, 20], [400, 60], [20, 60]]], "txts": ["首轮识别完整文本"], "scores": [0.60]},
-            )()
+    def _low_conf_crop(*_args: Any, **_kwargs: Any) -> tuple[list[_UprightOcrLine], bool]:
+        nonlocal low_conf_calls
+        low_conf_calls += 1
+        return (
+            [
+                _UprightOcrLine(
+                    text="首轮识别完整文本",
+                    polygon_px=((20.0, 20.0), (400.0, 20.0), (400.0, 60.0), (20.0, 60.0)),
+                    bbox_px=(20.0, 20.0, 400.0, 60.0),
+                    confidence=0.60,
+                ),
+            ],
+            True,
+        )
 
-    with patch("app.integrations.local_ocr.get_local_ocr_engine", return_value=_LowConfCleanSpy()):
-        kept_res = run_local_ocr(crisp_png)
+    with patch.object(local_ocr, "_run_det_ribbon_rec_on_crop", side_effect=_low_conf_crop):
+        kept_res = run_local_ocr(crisp_png, layout_enabled=False, offline_strict=True)
     assert low_conf_calls == 1
     assert kept_res.illumination_flattened is False
     assert [ln.text for ln in kept_res.lines] == ["首轮识别完整文本"]

@@ -45,7 +45,11 @@ try:
         normalize_ocr_text,
         strip_html_tables,
     )
-    from scripts.benchmarks.colab_flagship.run_retrieval_3way import validate_rerank_response
+    from scripts.benchmarks.colab_flagship.run_retrieval_3way import (
+        RerankInput,
+        build_rerank_window_inputs,
+        validate_rerank_response,
+    )
 except ModuleNotFoundError:
     from eval_vidore_helper import recall_metrics  # type: ignore[no-redef]
     from ocr_error_attribution import (  # type: ignore[no-redef]
@@ -58,7 +62,11 @@ except ModuleNotFoundError:
         normalize_ocr_text,
         strip_html_tables,
     )
-    from run_retrieval_3way import validate_rerank_response  # type: ignore[no-redef]
+    from run_retrieval_3way import (  # type: ignore[no-redef]
+        RerankInput,
+        build_rerank_window_inputs,
+        validate_rerank_response,
+    )
 
 logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(message)s", datefmt="%H:%M:%S")
 log = logging.getLogger("run_ocr_vision_3way")
@@ -189,14 +197,19 @@ def gpu_embed(gpu_url: str, texts: list[str], batch_size: int = 32) -> np.ndarra
     return np.asarray(vecs, dtype=np.float32)
 
 
-def gpu_rerank(gpu_url: str, query: str, docs: list[str]) -> list[float]:
-    """Score candidate documents via ``/v1/rerank`` with full ``top_n`` and strict bijection validation."""
+def gpu_rerank(gpu_url: str, query: str, docs: list[str], *, doc_titles: list[str] | None = None) -> list[float]:
+    """Score candidate documents via ``/v1/rerank`` with query-anchored windowing, full ``top_n`` and strict bijection validation."""
     if not docs:
         return []
+    titles = doc_titles if doc_titles is not None else [""] * len(docs)
+    q_rerank, windows = build_rerank_window_inputs(
+        query,
+        [RerankInput(body=doc, doc_title=title) for doc, title in zip(docs, titles, strict=True)],
+    )
     res = http_json(
         "POST",
         f"{gpu_url}/v1/rerank",
-        {"model": "BAAI/bge-reranker-v2-m3", "query": query, "documents": docs, "top_n": len(docs), "max_length": 2048},
+        {"model": "BAAI/bge-reranker-v2-m3", "query": q_rerank, "documents": [w.text for w in windows], "top_n": len(docs), "max_length": 2048},
         timeout=120,
     )
     return validate_rerank_response(res, len(docs))
@@ -771,7 +784,7 @@ def run_suite_7_vidore_tatdqa(
                     ranked = [k for k, _ in sorted(sc.items(), key=lambda x: -x[1])]
                     loom_hybrid_ranks.append(ranked)
                     top = ranked[:20]
-                    r_sc = gpu_rerank(ctx.gpu_url, qt, [loom_texts[fn] for fn in top])
+                    r_sc = gpu_rerank(ctx.gpu_url, qt, [loom_texts[fn] for fn in top], doc_titles=top)
                     loom_rr_ranks.append([top[i] for i in sorted(range(len(top)), key=lambda i: -r_sc[i])])
             finally:
                 await store.close()

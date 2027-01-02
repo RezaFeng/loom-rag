@@ -35,8 +35,8 @@ from app.pipelines.contracts import ChunkRecord, QueryPlan, RecallHit
 from app.pipelines.executor import execute_pipeline
 from app.retrieval.rerank_multihop import (
     RerankInvalidResponseError,
-    _parse_remote_rerank_scores,
     estimate_rerank_tokens,
+    parse_remote_rerank_scores,
     rerank_cross_encoder,
     select_query_anchored_rerank_window,
 )
@@ -158,7 +158,7 @@ def test_pr35_ac01_parse_remote_rerank_scores_rejects_all_malformed_payloads(
 ) -> None:
     """PR35-AC01: 缺失索引、重复索引、越界索引、NaN/Inf/布尔值与空载荷均必须抛出 RerankInvalidResponseError。"""
     with pytest.raises(RerankInvalidResponseError) as exc_info:
-        _parse_remote_rerank_scores(bad_response, candidate_count=3)
+        parse_remote_rerank_scores(bad_response, candidate_count=3)
     assert exc_info.value.reason == "invalid_response"
     assert expected_fragment in str(exc_info.value)
 

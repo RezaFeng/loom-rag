@@ -8,15 +8,14 @@
 
 from __future__ import annotations
 
-import io
 import math
 from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, overload
+from typing import Any
 
 import numpy as np
-from PIL import Image, ImageFilter, ImageOps
+from PIL import Image, ImageFilter
 
 from app.utils.image_ops import label_connected_components_8
 
@@ -243,72 +242,34 @@ def _apply_dual_polarity_retinex_rgb(rgb_u8: np.ndarray) -> np.ndarray:
     return np.clip(np.rint(out_rgb), 0.0, 255.0).astype(np.uint8)
 
 
-@overload
-def enhance_dual_polarity_retinex(
-    image_input: bytes,
-    *,
-    probe: IlluminationProbe | None = None,
-) -> bytes: ...
-
-
-@overload
 def enhance_dual_polarity_retinex(
     image_input: np.ndarray,
     *,
     probe: IlluminationProbe | None = None,
-) -> np.ndarray: ...
-
-
-def enhance_dual_polarity_retinex(
-    image_input: bytes | np.ndarray,
-    *,
-    probe: IlluminationProbe | None = None,
-) -> bytes | np.ndarray:
-    """执行第一性原理双极性 Retinex 光照恢复，干净页严格触发恒等分支零重编码返回原对象。
+) -> np.ndarray:
+    """执行第一性原理双极性 Retinex 光照恢复，干净页严格触发恒等分支零拷贝返回原数组引用。
 
     Args:
-        image_input: 原始图像字节流或 ``np.ndarray``（灰度/RGB/RGBA）。
+        image_input: 原始图像 ``np.ndarray``（灰度/RGB/RGBA）。
         probe: 可选的预计算 ``IlluminationProbe``；为 ``None`` 时自动执行物理前检。
 
     Returns:
-        与输入同类型的恢复结果；当 ``not probe.needs_retinex`` 时原样返回 ``image_input`` 同一引用。
+        与输入同维度的恢复结果；当 ``not probe.needs_retinex`` 时原样返回 ``image_input`` 同一引用。
     """
-    if isinstance(image_input, bytes):
-        if not image_input:
-            return image_input
-        if probe is not None and not probe.needs_retinex:
-            return image_input
-        try:
-            with Image.open(io.BytesIO(image_input)) as opened:
-                transposed = ImageOps.exif_transpose(opened)
-                if transposed.width < 16 or transposed.height < 16:
-                    return image_input
-                rgb_u8 = np.asarray(transposed.convert("RGB"), dtype=np.uint8)
-        except Exception:  # noqa: BLE001
-            return image_input
-        eff_probe = probe if probe is not None else probe_illumination_degradation(rgb_u8)
-        if not eff_probe.needs_retinex:
-            return image_input
-        enhanced = _apply_dual_polarity_retinex_rgb(rgb_u8)
-        buf = io.BytesIO()
-        Image.fromarray(enhanced, mode="RGB").save(buf, format="PNG")
-        return buf.getvalue()
-
-    if isinstance(image_input, np.ndarray):
-        if image_input.size == 0 or image_input.ndim < 2 or min(image_input.shape[0], image_input.shape[1]) < 16:
-            return image_input
-        if probe is not None and not probe.needs_retinex:
-            return image_input
-        rgb_u8 = _ensure_rgb_uint8(image_input)
-        eff_probe = probe if probe is not None else probe_illumination_degradation(rgb_u8)
-        if not eff_probe.needs_retinex:
-            return image_input
-        enhanced = _apply_dual_polarity_retinex_rgb(rgb_u8)
-        if image_input.ndim == 2:
-            return np.clip(np.rint(_rgb_to_luma(enhanced.astype(np.float32))), 0.0, 255.0).astype(np.uint8)
-        return enhanced
-
-    raise TypeError(f"仅支持 bytes 或 np.ndarray 输入，收到: {type(image_input)!r}")
+    if not isinstance(image_input, np.ndarray):
+        raise TypeError(f"仅支持 np.ndarray 输入，收到: {type(image_input)!r}")
+    if image_input.size == 0 or image_input.ndim < 2 or min(image_input.shape[0], image_input.shape[1]) < 16:
+        return image_input
+    if probe is not None and not probe.needs_retinex:
+        return image_input
+    rgb_u8 = _ensure_rgb_uint8(image_input)
+    eff_probe = probe if probe is not None else probe_illumination_degradation(rgb_u8)
+    if not eff_probe.needs_retinex:
+        return image_input
+    enhanced = _apply_dual_polarity_retinex_rgb(rgb_u8)
+    if image_input.ndim == 2:
+        return np.clip(np.rint(_rgb_to_luma(enhanced.astype(np.float32))), 0.0, 255.0).astype(np.uint8)
+    return enhanced
 
 
 def verify_displacement_contraction(grad_u: np.ndarray, *, rho_max: float = 0.45) -> bool:
@@ -343,6 +304,25 @@ def verify_displacement_contraction(grad_u: np.ndarray, *, rho_max: float = 0.45
     return bool(float(np.max(sigma_max)) <= float(rho_max))
 
 
+def compute_dbnet_input_size(orig_h: int, orig_w: int, max_side_len: int) -> tuple[int, int]:
+    """精确计算 ``PP-OCRv6_det`` 32 对齐预处理张量尺寸 ``(resize_h, resize_w)``。"""
+    safe_max = max(32, int(max_side_len))
+    safe_min = max(32, min(736, safe_max))
+    longest = float(max(orig_h, orig_w))
+    shortest = float(min(orig_h, orig_w))
+
+    ratio = 1.0
+    if longest > float(safe_max):
+        ratio = float(safe_max) / longest
+    elif shortest < float(safe_min):
+        ratio = min(float(safe_min) / max(shortest, 1.0), float(safe_max) / max(longest, 1.0))
+
+    max_aligned = max(32, (safe_max // 32) * 32)
+    resize_h = min(max_aligned, max(32, round((orig_h * ratio) / 32.0) * 32))
+    resize_w = min(max_aligned, max(32, round((orig_w * ratio) / 32.0) * 32))
+    return resize_h, resize_w
+
+
 def run_dbnet_probability_map(
     det_session: Any,
     rgb_arr: np.ndarray,
@@ -365,20 +345,7 @@ def run_dbnet_probability_map(
     if orig_h <= 0 or orig_w <= 0:
         raise ValueError("输入图像尺寸必须为正整数")
 
-    safe_max = max(32, int(max_side_len))
-    safe_min = max(32, min(736, safe_max))
-    longest = float(max(orig_h, orig_w))
-    shortest = float(min(orig_h, orig_w))
-
-    ratio = 1.0
-    if longest > float(safe_max):
-        ratio = float(safe_max) / longest
-    elif shortest < float(safe_min):
-        ratio = min(float(safe_min) / max(shortest, 1.0), float(safe_max) / max(longest, 1.0))
-
-    max_aligned = max(32, (safe_max // 32) * 32)
-    resize_h = min(max_aligned, max(32, round((orig_h * ratio) / 32.0) * 32))
-    resize_w = min(max_aligned, max(32, round((orig_w * ratio) / 32.0) * 32))
+    resize_h, resize_w = compute_dbnet_input_size(orig_h, orig_w, max_side_len)
 
     resized_rgb = np.asarray(
         Image.fromarray(rgb_u8, mode="RGB").resize((resize_w, resize_h), resample=Image.Resampling.BILINEAR),
@@ -759,15 +726,13 @@ def _extract_centerline_and_thickness(
             if float(np.dot(geo_pts[-1] - geo_pts[0], e1)) < 0.0:
                 geo_pts = geo_pts[::-1].copy()
                 geo_r = geo_r[::-1].copy()
-            geo_pts[:, 0] = _savgol5_smooth(geo_pts[:, 0])
-            geo_pts[:, 1] = _savgol5_smooth(geo_pts[:, 1])
             return geo_pts, geo_r, True
 
     su = np.asarray(slice_u, dtype=np.float64)
-    sv = _savgol5_smooth(np.asarray(slice_v, dtype=np.float64))
+    sv = np.asarray(slice_v, dtype=np.float64)
     rv_arr = np.asarray(slice_rv, dtype=np.float64)
 
-    # 依据局部切向倾角 cos(phi) 将纵向切片半厚换算为真实法向半厚 r_perp
+    # 依据局部切向倾角 cos(phi) 将纵向切片半厚换算为真实法向半厚 r_perp（中心线仅在弧长重采样后单次平滑）
     dv_du = np.gradient(sv, su)
     cos_phi = 1.0 / np.sqrt(1.0 + dv_du * dv_du)
     r_perp = rv_arr * cos_phi
@@ -808,15 +773,6 @@ def _any_segment_pair_intersects(p1: np.ndarray, p2: np.ndarray, q1: np.ndarray,
     c3 = _cross(b1, b2, a1)
     c4 = _cross(b1, b2, a2)
     return bool(np.any(((c1 * c2) <= 0.0) & ((c3 * c4) <= 0.0)))
-
-
-def _check_segments_zero_intersection(u_pts: np.ndarray, d_pts: np.ndarray) -> bool:
-    """向量化校验全部法线段 ``[U_k, D_k]`` 两两零相交（含共线重叠）。"""
-    m = len(u_pts)
-    if m < 2:
-        return True
-    idx_i, idx_j = np.triu_indices(m, k=1)
-    return not _any_segment_pair_intersects(u_pts[idx_i], d_pts[idx_i], u_pts[idx_j], d_pts[idx_j])
 
 
 def _check_simple_closed_polygon(poly_pts: np.ndarray) -> bool:
@@ -1158,10 +1114,9 @@ def extract_text_ribbons_from_prob_map(
                 poly_count = max(12, min(28, num_knots))
                 poly_idx = np.linspace(0, num_knots - 1, poly_count, dtype=np.int64)
                 sampled_closed_poly = np.vstack((u_pts[poly_idx], d_pts[poly_idx[::-1]]))
-                # 守卫 2：微元四边形有向面积严格为正 + 法线段零自交 + 完整与降采样闭合多边形零非相邻边自交
+                # 守卫 2：微元四边形有向面积严格为正 + 完整与降采样闭合多边形零非相邻边自交
                 if (
                     not _check_micro_quads_positive(u_pts, d_pts)
-                    or not _check_segments_zero_intersection(u_pts, d_pts)
                     or not _check_simple_closed_polygon(full_closed_poly)
                     or not _check_simple_closed_polygon(sampled_closed_poly)
                 ):
@@ -1252,6 +1207,7 @@ def extract_text_ribbons_from_prob_map(
 __all__ = [
     "IlluminationProbe",
     "TextRibbonResult",
+    "compute_dbnet_input_size",
     "enhance_dual_polarity_retinex",
     "extract_text_ribbons_from_prob_map",
     "probe_illumination_degradation",

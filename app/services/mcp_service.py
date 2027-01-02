@@ -13,6 +13,7 @@ import json
 import re
 import secrets
 import time
+from collections import Counter
 from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -1102,7 +1103,6 @@ async def execute_mcp_search(
     meta = retrieval_result.get("_meta") or {}
     any_degraded = bool(meta.get("degraded", False))
     citation_map = index_citations_by_ref_id(meta.get("citations"), copy_items=True)
-    merged_facets = {str(k): int(v) for k, v in (retrieval_result.get("facets") or {}).items()}
     raw_evidences = [dict(ev) for ev in (retrieval_result.get("evidences") or []) if isinstance(ev, dict)]
 
     compact_hits: list[dict[str, Any]] = []
@@ -1119,14 +1119,13 @@ async def execute_mcp_search(
             truncated = True
             break
 
-        ref_id = str(ev.get("ref_id") or "")
+        ref_id = str(ev.get("ref_id") or f"c{idx}")
+        anchor = str(ev.get("anchor") or f"[ref:{ref_id}]")
         citation = dict(citation_map.get(ref_id, {}))
         kb_id = str(ev.get("kb_id") or citation.get("kb_id") or target_kb_ids[0])
-        raw_content = str(ev.get("content") or ev.get("text") or ev.get("chunk_text") or "").strip()
-        cleaned_content = re.sub(r"^\[ref:c\d+\]\s*", "", raw_content)
-        new_ref_id = f"c{len(compact_hits) + 1}"
-        new_anchor = f"[ref:{new_ref_id}]"
-        anchored_content = f"{new_anchor} {cleaned_content}".strip()
+        anchored_content = str(ev.get("content") or ev.get("text") or ev.get("chunk_text") or "").strip()
+        if anchored_content and not anchored_content.startswith(anchor):
+            anchored_content = f"{anchor} {anchored_content}"
 
         is_amendment = bool(ev.get("is_amendment", False))
         amendment_of = ev.get("amendment_of_doc_uid") or citation.get("amendment_of_doc_uid")
@@ -1139,120 +1138,98 @@ async def execute_mcp_search(
             truncated = True
             break
 
-        if is_amendment:
-            notice_key = (kb_id, doc_uid)
-            is_new_notice = notice_key not in seen_amend_notices
-            header_overhead = amends_header_tokens if (is_new_notice and not has_amends_header) else 0
-            notice_title = doc_title
-            notice_prefix = f"- {notice_title}: " if notice_title else "- "
-            prefix_overhead = _estimate_tokens(notice_prefix) if is_new_notice else 0
-            content_budget = remaining - header_overhead - prefix_overhead
-            if content_budget <= 0 and is_new_notice and notice_title:
-                notice_title = ""
-                notice_prefix = "- "
-                prefix_overhead = _estimate_tokens(notice_prefix)
-                content_budget = remaining - header_overhead - prefix_overhead
-            if content_budget <= 0:
+        notice_key = (kb_id, doc_uid)
+        is_new_notice = is_amendment and notice_key not in seen_amend_notices
+        header_overhead = amends_header_tokens if (is_new_notice and not has_amends_header) else 0
+        notice_title = doc_title if is_new_notice else ""
+        notice_prefix = (f"- {notice_title}: " if notice_title else "- ") if is_new_notice else ""
+        content_budget = remaining - header_overhead - (_estimate_tokens(notice_prefix) if is_new_notice else 0)
+        if is_new_notice and content_budget <= 0 and notice_title:
+            notice_title = ""
+            notice_prefix = "- "
+            content_budget = remaining - header_overhead - _estimate_tokens(notice_prefix)
+        if content_budget <= 0:
+            truncated = True
+            if compact_hits:
+                break
+            continue
+
+        hit_tokens = _estimate_tokens(anchored_content)
+        if hit_tokens > content_budget:
+            if not compact_hits or content_budget >= 24:
+                anchored_content, hit_tokens = _truncate_to_token_budget(anchored_content, content_budget)
                 truncated = True
-                if compact_hits:
-                    break
-                continue
-
-            raw_hit_tokens = _estimate_tokens(anchored_content)
-            if raw_hit_tokens > content_budget:
-                if not compact_hits or content_budget >= 24:
-                    anchored_content, _ = _truncate_to_token_budget(anchored_content, content_budget)
-                    truncated = True
-                else:
-                    truncated = True
-                    break
-
-            if is_new_notice:
-                rendered_line = f"{notice_prefix}{anchored_content}".strip()
-                line_tokens = _estimate_tokens(rendered_line)
-                if header_overhead + line_tokens > remaining:
-                    overflow = (header_overhead + line_tokens) - remaining
-                    shrunk_budget = max(1, _estimate_tokens(anchored_content) - overflow)
-                    anchored_content, _ = _truncate_to_token_budget(anchored_content, shrunk_budget)
-                    rendered_line = f"{notice_prefix}{anchored_content}".strip()
-                    line_tokens = _estimate_tokens(rendered_line)
-                    truncated = True
-                entry_tokens = header_overhead + line_tokens
-                if entry_tokens > remaining:
-                    truncated = True
-                    break
-                used_tokens += entry_tokens
-                has_amends_header = True
-                seen_amend_notices.add(notice_key)
-                amends_notices.append(
-                    {
-                        "ref_id": new_ref_id,
-                        "kb_id": kb_id,
-                        "doc_uid": doc_uid,
-                        "doc_title": notice_title,
-                        "amendment_of_doc_uid": amendment_of,
-                        "heading_path": heading_path,
-                        "excerpt": anchored_content,
-                        "token_count": line_tokens,
-                    },
-                )
-                hit_tokens = _estimate_tokens(anchored_content)
             else:
-                hit_tokens = _estimate_tokens(anchored_content)
-                if hit_tokens > remaining:
-                    truncated = True
-                    break
-                used_tokens += hit_tokens
+                truncated = True
+                break
+
+        if is_new_notice:
+            line_tokens = _estimate_tokens(f"{notice_prefix}{anchored_content}".strip())
+            if header_overhead + line_tokens > remaining:
+                shrunk_budget = max(1, _estimate_tokens(anchored_content) - ((header_overhead + line_tokens) - remaining))
+                anchored_content, hit_tokens = _truncate_to_token_budget(anchored_content, shrunk_budget)
+                line_tokens = _estimate_tokens(f"{notice_prefix}{anchored_content}".strip())
+                truncated = True
+            if header_overhead + line_tokens > remaining:
+                truncated = True
+                break
+            used_tokens += header_overhead + line_tokens
+            has_amends_header = True
+            seen_amend_notices.add(notice_key)
+            amends_notices.append(
+                {
+                    "ref_id": ref_id,
+                    "kb_id": kb_id,
+                    "doc_uid": doc_uid,
+                    "doc_title": notice_title,
+                    "amendment_of_doc_uid": amendment_of,
+                    "heading_path": heading_path,
+                    "excerpt": anchored_content,
+                    "token_count": line_tokens,
+                },
+            )
         else:
-            hit_tokens = _estimate_tokens(anchored_content)
-            if hit_tokens > remaining:
-                if not compact_hits or remaining >= 24:
-                    anchored_content, hit_tokens = _truncate_to_token_budget(anchored_content, remaining)
-                    truncated = True
-                else:
-                    truncated = True
-                    break
             used_tokens += hit_tokens
 
-        compact_hit = {
-            "ref_id": new_ref_id,
-            "anchor": new_anchor,
-            "kb_id": kb_id,
-            "doc_uid": doc_uid,
-            "doc_title": doc_title,
-            "heading_path": heading_path,
-            "content": anchored_content,
-            "score": round(float(ev.get("score", 0.0)), 6),
-            "rank": len(compact_hits) + 1,
-            "is_amendment": is_amendment,
-            "amendment_of_doc_uid": amendment_of,
-            "tag_facets": list(ev.get("tag_facets") or []),
-            "token_count": hit_tokens,
-        }
-        compact_hits.append(compact_hit)
-
-        aligned_citation = {
-            **citation,
-            "ref_id": new_ref_id,
-            "anchor": new_anchor,
-            "kb_id": kb_id,
-            "doc_uid": doc_uid,
-            "doc_title": doc_title,
-            "is_amendment": is_amendment,
-            "amendment_of_doc_uid": amendment_of,
-        }
-        aligned_citations.append(aligned_citation)
+        compact_hits.append(
+            {
+                "ref_id": ref_id,
+                "anchor": anchor,
+                "kb_id": kb_id,
+                "doc_uid": doc_uid,
+                "doc_title": doc_title,
+                "heading_path": heading_path,
+                "content": anchored_content,
+                "score": round(float(ev.get("score", 0.0)), 6),
+                "rank": len(compact_hits) + 1,
+                "is_amendment": is_amendment,
+                "amendment_of_doc_uid": amendment_of,
+                "tag_facets": list(ev.get("tag_facets") or []),
+                "token_count": hit_tokens,
+            },
+        )
+        aligned_citations.append(
+            {
+                **citation,
+                "ref_id": ref_id,
+                "anchor": anchor,
+                "kb_id": kb_id,
+                "doc_uid": doc_uid,
+                "doc_title": doc_title,
+                "is_amendment": is_amendment,
+                "amendment_of_doc_uid": amendment_of,
+            },
+        )
 
         if idx < len(raw_evidences) and used_tokens >= effective_max_tokens:
             truncated = True
             break
 
-    if len(compact_hits) < len(raw_evidences):
-        merged_facets = {}
-        for hit in compact_hits:
-            for facet in hit.get("tag_facets") or []:
-                facet_str = str(facet)
-                merged_facets[facet_str] = merged_facets.get(facet_str, 0) + 1
+    merged_facets = (
+        {str(k): int(v) for k, v in (retrieval_result.get("facets") or {}).items()}
+        if len(compact_hits) == len(raw_evidences)
+        else dict(Counter(str(facet) for hit in compact_hits for facet in (hit.get("tag_facets") or ())))
+    )
 
     hit_doc_uids = [str(h.get("doc_uid") or "") for h in compact_hits if h.get("doc_uid")]
     hit_texts = [str(h.get("content") or "") for h in compact_hits if h.get("content")]

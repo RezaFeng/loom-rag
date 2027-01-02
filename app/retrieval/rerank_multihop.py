@@ -298,7 +298,7 @@ def _validate_rerank_index(raw_idx: Any, candidate_count: int) -> int:
     return raw_idx
 
 
-def _parse_remote_rerank_scores(response: Any, candidate_count: int) -> dict[int, float]:
+def parse_remote_rerank_scores(response: Any, candidate_count: int) -> dict[int, float]:
     """按 A-05 完整性契约解析 /v1/rerank 响应，强制返回索引构成 ``{0..W-1}`` 精确双射且全为有限实数。"""
     if candidate_count <= 0:
         return {}
@@ -359,7 +359,7 @@ def estimate_rerank_tokens(text: str) -> int:
     return total
 
 
-def _truncate_text_to_token_budget(text: str, max_tokens: int) -> str:
+def truncate_text_to_token_budget(text: str, max_tokens: int) -> str:
     """在不突破 ``max_tokens`` 估算上限的前提下安全截断文本副本。"""
     cleaned = text.strip()
     if max_tokens <= 0 or not cleaned:
@@ -467,14 +467,22 @@ def select_query_anchored_rerank_window(
 
     不会修改 ``chunk.raw_text``、``chunk.chunk_text`` 或 ``query_plan.raw_query``。
     """
-    effective_doc_budget = max(1, int(doc_token_budget))
+    effective_doc_budget = max(0, int(doc_token_budget))
+    if effective_doc_budget == 0:
+        return RerankWindowSelection(
+            text="",
+            window_start=0,
+            window_end=0,
+            estimated_tokens=0,
+            matched_weight=0.0,
+        )
     prefix, body = _split_rerank_prefix_and_body(chunk)
     prefix_budget = effective_doc_budget // 4
-    trimmed_prefix = _truncate_text_to_token_budget(prefix, prefix_budget) if (prefix and prefix_budget > 0) else ""
+    trimmed_prefix = truncate_text_to_token_budget(prefix, prefix_budget) if (prefix and prefix_budget > 0) else ""
     prefix_tokens = estimate_rerank_tokens(trimmed_prefix)
-    body_budget = max(1, effective_doc_budget - prefix_tokens)
+    body_budget = max(0, effective_doc_budget - prefix_tokens)
 
-    if not body:
+    if not body or body_budget == 0:
         return RerankWindowSelection(
             text=trimmed_prefix,
             window_start=0,
@@ -881,6 +889,7 @@ async def rerank_cross_encoder(
     reserve_delivery_ms: float = 0.0,
     operator_timeout_ms: float | None = None,
     diagnostics_sink: dict[str, Any] | None = None,
+    preserve_kb_diversity: bool = False,
 ) -> list[RecallHit]:
     """执行纯净单调交叉编码器精排（查询锚定选窗、联合 Token 预算、A-05 完整双射校验与截止时间传播）。
 
@@ -899,14 +908,15 @@ async def rerank_cross_encoder(
         effective_model = reranker_model.strip() or _DEFAULT_RERANKER_MODEL
         requested_window = limit if window_size is None else int(window_size)
         effective_window = min(len(candidates), max(1, requested_window), _HARD_MAX_REMOTE_RERANK_CANDIDATES)
-        remote_candidates, tail_candidates = _select_rerank_window(candidates, effective_window)
+        window_selector = select_global_rerank_window if preserve_kb_diversity else _select_rerank_window
+        remote_candidates, tail_candidates = window_selector(candidates, effective_window)
 
         effective_pair_tokens = max(_MIN_RERANK_DOC_TOKENS + _SPECIAL_RERANK_TOKENS + 1, int(max_pair_tokens))
         query_token_cap = min(
             max(1, int(max_query_tokens)),
             max(1, effective_pair_tokens - _MIN_RERANK_DOC_TOKENS - _SPECIAL_RERANK_TOKENS),
         )
-        rerank_query = _truncate_text_to_token_budget(query_plan.raw_query, query_token_cap)
+        rerank_query = truncate_text_to_token_budget(query_plan.raw_query, query_token_cap)
         query_tokens = estimate_rerank_tokens(rerank_query)
         doc_token_budget = max(
             _MIN_RERANK_DOC_TOKENS,
@@ -986,7 +996,7 @@ async def rerank_cross_encoder(
             raise RuntimeError(f"rerank_gateway_failed:{type(exc).__name__}") from exc
 
         try:
-            remote_scores = _parse_remote_rerank_scores(response, len(remote_candidates))
+            remote_scores = parse_remote_rerank_scores(response, len(remote_candidates))
         except RerankInvalidResponseError:
             if diagnostics_sink is not None:
                 diagnostics_sink["skip_reason"] = "invalid_response"
@@ -1103,9 +1113,11 @@ __all__ = [
     "compute_global_lexical_interaction_scores",
     "estimate_rerank_tokens",
     "extract_high_idf_expansion_terms",
+    "parse_remote_rerank_scores",
     "rerank_cross_encoder",
     "rerank_mmr",
     "select_global_rerank_window",
     "select_query_anchored_rerank_window",
     "should_trigger_stat_multihop",
+    "truncate_text_to_token_budget",
 ]

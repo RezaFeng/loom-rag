@@ -38,18 +38,31 @@ def _gpu_embed(gpu_url: str, texts: list[str], batch_size: int = 32) -> np.ndarr
     return np.asarray(out, dtype=np.float32)
 
 
-def _gpu_rerank(gpu_url: str, query: str, docs: list[str]) -> list[float]:
-    """Score candidate documents via ``/v1/rerank`` with full ``top_n`` and strict bijection check."""
+def _gpu_rerank(gpu_url: str, query: str, docs: list[str], *, doc_titles: list[str] | None = None) -> list[float]:
+    """Score candidate documents via ``/v1/rerank`` with query-anchored windowing, full ``top_n`` and strict bijection check."""
     if not docs:
         return []
+    try:
+        from scripts.benchmarks.colab_flagship.run_retrieval_3way import (
+            RerankInput,
+            build_rerank_window_inputs,
+            validate_rerank_response,
+        )
+    except ModuleNotFoundError:
+        from run_retrieval_3way import (  # type: ignore[no-redef]
+            RerankInput,
+            build_rerank_window_inputs,
+            validate_rerank_response,
+        )
+    titles = doc_titles if doc_titles is not None else [""] * len(docs)
+    q_rerank, windows = build_rerank_window_inputs(
+        query,
+        [RerankInput(body=doc, doc_title=title) for doc, title in zip(docs, titles, strict=True)],
+    )
     res = _http_json(
         f"{gpu_url}/v1/rerank",
-        {"model": "BAAI/bge-reranker-v2-m3", "query": query, "documents": docs, "top_n": len(docs), "max_length": 2048},
+        {"model": "BAAI/bge-reranker-v2-m3", "query": q_rerank, "documents": [w.text for w in windows], "top_n": len(docs), "max_length": 2048},
     )
-    try:
-        from scripts.benchmarks.colab_flagship.run_retrieval_3way import validate_rerank_response
-    except ModuleNotFoundError:
-        from run_retrieval_3way import validate_rerank_response  # type: ignore[no-redef]
     return validate_rerank_response(res, len(docs))
 
 
@@ -156,7 +169,7 @@ async def _run(args: argparse.Namespace, inp: dict[str, Any]) -> dict[str, dict[
             ranked = [k for k, _ in sorted(sc.items(), key=lambda x: -x[1])]
             hyb_ranks.append(ranked)
             top = ranked[:20]
-            rsc = _gpu_rerank(args.gpu_url, qt, [text_by_fn.get(fn) or "" for fn in top])
+            rsc = _gpu_rerank(args.gpu_url, qt, [text_by_fn.get(fn) or "" for fn in top], doc_titles=top)
             rr_ranks.append([top[i] for i in sorted(range(len(top)), key=lambda i: -rsc[i])])
     finally:
         await store.close()

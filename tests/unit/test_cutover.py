@@ -119,6 +119,9 @@ RETIRED = {
     "flatten_illumination_for_ocr",
     "_resolve_target_kb_ids",
     "surviving_host_uids",
+    "_run_stub_ocr_engine",
+    "deskew_image_bytes",
+    "estimate_skew_angle",
 }
 WORKER_ENTRIES = {"execute_claimed_ingest_run", "execute_ingest_job", "run_ingest_task"}
 
@@ -511,6 +514,9 @@ def test_no_retired_paths() -> None:
         ("app/utils/image_ops.py", "def flatten_illumination_for_ocr(image_bytes): return image_bytes"),
         ("app/services/mcp_service.py", "def _resolve_target_kb_ids(requested_kb_ids): return []"),
         ("app/services/mcp_service.py", "surviving_host_uids: set[str] = set()"),
+        ("app/integrations/local_ocr.py", "def _run_stub_ocr_engine(engine, image_bytes): return []"),
+        ("app/integrations/local_ocr.py", "def deskew_image_bytes(image_bytes): return image_bytes, 0.0"),
+        ("app/integrations/local_ocr.py", "def estimate_skew_angle(image): return 0.0"),
     ],
 )
 def test_reintroduced_paths_are_detected(path: str, source: str) -> None:

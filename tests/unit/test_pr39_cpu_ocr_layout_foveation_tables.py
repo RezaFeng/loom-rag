@@ -744,22 +744,33 @@ def test_pr39_ac04_scanned_table_lynxtsr_single_assignment_fallback_and_offline_
     # 未归属表内附注守恒保留
     assert [txt for _, txt in notes] == ["注：数据统计口径为年度均值"]
 
-    # 端到端通过 LocalRapidOCRProvider.parse_page() 验证产出合法 VisionBlock(kind="table") 与附注块
-    class _StubOcrForTable:
-        def __call__(self, _raw: bytes) -> Any:
-            boxes = [[[bx0, by0], [bx1, by0], [bx1, by1], [bx0, by1]] for (bx0, by0, bx1, by1), _ in ocr_lines_local]
-            txts = [txt for _, txt in ocr_lines_local]
-            scores = [0.96] * len(ocr_lines_local)
-            return type("_Out", (), {"boxes": boxes, "txts": txts, "scores": scores})()
+    # 端到端通过 LocalRapidOCRProvider.parse_page()（真实 RapidOCR + 表格区 OCR 行注入）验证产出合法 VisionBlock(kind="table") 与附注块
+    table_upright_lines = [
+        _UprightOcrLine(
+            text=txt,
+            polygon_px=((bx0, by0), (bx1, by0), (bx1, by1), (bx0, by1)),
+            bbox_px=(bx0, by0, bx1, by1),
+            confidence=0.96,
+        )
+        for (bx0, by0, bx1, by1), txt in ocr_lines_local
+    ]
+
+    def _mock_table_crop_lines(*_args: Any, **_kwargs: Any) -> tuple[list[_UprightOcrLine], bool]:
+        return (list(table_upright_lines), True)
 
     full_table_region = [LayoutRegion(label="table", bbox_norm=[0, 0, 1000, 1000], score=0.95)]
     provider = LocalRapidOCRProvider(offline_strict=True)
     with (
-        patch.object(local_ocr, "get_local_ocr_engine", return_value=_StubOcrForTable()),
+        patch.object(local_ocr, "_run_det_ribbon_rec_on_crop", side_effect=_mock_table_crop_lines),
         patch.object(local_ocr, "detect_page_layout_regions", return_value=full_table_region),
         patch.object(local_ocr, "get_optional_table_engine", return_value=(_MockTableReader(merged_table), threading.Lock())),
     ):
         spi_page = asyncio.run(provider.parse_page(_pil_to_png_bytes(tbl_img), page_no=1))
+
+    # 纯白无墨迹空白图即使 LynxTSR 输出假网格也必须被视觉证据守卫拦截
+    white_rgb = np.full((th, tw, 3), 255, dtype=np.uint8)
+    with patch.object(local_ocr, "get_optional_table_engine", return_value=(_MockTableReader(merged_table), threading.Lock())):
+        assert extract_scanned_table_grid(white_rgb, ocr_lines_local, offline_strict=True) is None
 
     tbl_blocks = spi_page.table_blocks()
     assert len(tbl_blocks) == 1
@@ -828,7 +839,7 @@ def test_pr39_ac04_scanned_table_lynxtsr_single_assignment_fallback_and_offline_
     monkeypatch.setattr(onnx_layout_table, "_default_table_model_dir", lambda: None)
     assert get_optional_table_engine(model_dir="", offline_strict=True) is None
     with (
-        patch.object(local_ocr, "get_local_ocr_engine", return_value=_StubOcrForTable()),
+        patch.object(local_ocr, "_run_det_ribbon_rec_on_crop", side_effect=_mock_table_crop_lines),
         patch.object(local_ocr, "detect_page_layout_regions", return_value=full_table_region),
     ):
         fallback_page = asyncio.run(provider.parse_page(_pil_to_png_bytes(tbl_img), page_no=1))
@@ -874,7 +885,7 @@ def test_pr39_ac04_scanned_table_lynxtsr_single_assignment_fallback_and_offline_
     (broken_dir / "eyes_splitter.onnx").write_bytes(b"")  # 0 字节损坏文件
     broken_provider = LocalRapidOCRProvider(table_model_dir=str(broken_dir), offline_strict=True)
     with (
-        patch.object(local_ocr, "get_local_ocr_engine", return_value=_StubOcrForTable()),
+        patch.object(local_ocr, "_run_det_ribbon_rec_on_crop", side_effect=_mock_table_crop_lines),
         patch.object(local_ocr, "detect_page_layout_regions", return_value=full_table_region),
         pytest.raises(VisionProviderUnavailableError, match="LynxTSR"),
     ):
@@ -906,6 +917,13 @@ def test_pr39_ac05_settings_forwarding_and_strict_gpu_exclusivity(tmp_path: Path
     assert provider.page_deadline_ms == 15_000
     assert provider.layout_model_path == custom_layout
     assert provider.table_model_dir == custom_table_dir
+
+    # P1-2: VISION_LOCAL_OCR_MAX_CROPS=0 必须精确透传为 0，禁止被 `or DEFAULT_MAX_CROPS` 静默覆盖为 24
+    cfg_zero_crops = BaseConfig(ENV="test", VISION_LOCAL_OCR_MAX_CROPS=0)
+    reg_zero = VisionProviderRegistry.from_settings(cfg_zero_crops)
+    zero_provider = reg_zero.get(VisionProviderKind.LOCAL_OCR)
+    assert isinstance(zero_provider, LocalRapidOCRProvider)
+    assert zero_provider.max_crops == 0
 
     # 校验 PR38 弧长条带展开在 run_local_ocr 主链路中生效（弯曲圆弧行输出密集多边形并准确识别）
     import math

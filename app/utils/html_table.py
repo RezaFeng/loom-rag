@@ -569,6 +569,26 @@ def table_grid_from_rows_and_meta(
     )
 
 
+def fade_red_seal_rgb(rgb_arr: np.ndarray) -> tuple[np.ndarray, bool]:
+    """在内存 RGB ``uint8`` 数组上淡化高饱和红印泥像素，返回 ``(rgb_out, changed)``。"""
+    if rgb_arr.size == 0 or rgb_arr.ndim != 3 or rgb_arr.shape[2] < 3:
+        return rgb_arr, False
+    r = rgb_arr[:, :, 0].astype(np.int16)
+    g = rgb_arr[:, :, 1].astype(np.int16)
+    b = rgb_arr[:, :, 2].astype(np.int16)
+    # 判定高饱和红印泥像素：红色显著高于绿蓝通道，且非深黑印刷文字
+    mask = (r >= 140) & ((r - g) >= 55) & ((r - b) >= 55) & (np.maximum(g, b) < 175)
+    if not bool(mask.any()):
+        return rgb_arr, False
+    out_arr = rgb_arr.copy()
+    # 用接近背景的亮通道回填，淡化红章同时避免破坏邻近笔画
+    lifted = np.minimum(255, (r[mask].astype(np.float32) * 0.92 + 20.0).astype(np.int32)).astype(np.uint8)
+    out_arr[mask, 0] = lifted
+    out_arr[mask, 1] = lifted
+    out_arr[mask, 2] = lifted
+    return out_arr, True
+
+
 def fade_red_seal_for_ocr(image_bytes: bytes) -> bytes:
     """轻量白底浅红印泥淡化掩码（EXIF 纠偏 + NumPy 向量化 RGB 通道分离）。
 
@@ -579,25 +599,12 @@ def fade_red_seal_for_ocr(image_bytes: bytes) -> bytes:
         return image_bytes
     try:
         with Image.open(io.BytesIO(image_bytes)) as img:
-            transposed = ImageOps.exif_transpose(img)
-            rgb = transposed.convert("RGB")
-            arr = np.asarray(rgb, dtype=np.uint8)
-            r = arr[:, :, 0].astype(np.int16)
-            g = arr[:, :, 1].astype(np.int16)
-            b = arr[:, :, 2].astype(np.int16)
-            # 判定高饱和红印泥像素：红色显著高于绿蓝通道，且非深黑印刷文字
-            mask = (r >= 140) & ((r - g) >= 55) & ((r - b) >= 55) & (np.maximum(g, b) < 175)
-            if not bool(mask.any()):
+            rgb = ImageOps.exif_transpose(img).convert("RGB")
+            out_arr, changed = fade_red_seal_rgb(np.asarray(rgb, dtype=np.uint8))
+            if not changed:
                 return image_bytes
-            out_arr = arr.copy()
-            # 用接近背景的亮通道回填，淡化红章同时避免破坏邻近笔画
-            lifted = np.minimum(255, (r[mask].astype(np.float32) * 0.92 + 20.0).astype(np.int32)).astype(np.uint8)
-            out_arr[mask, 0] = lifted
-            out_arr[mask, 1] = lifted
-            out_arr[mask, 2] = lifted
-            merged = Image.fromarray(out_arr, mode="RGB")
             out = io.BytesIO()
-            merged.save(out, format="PNG")
+            Image.fromarray(out_arr, mode="RGB").save(out, format="PNG")
             return out.getvalue()
     except Exception:  # noqa: BLE001
         return image_bytes
@@ -607,6 +614,7 @@ __all__ = [
     "TableCellSpec",
     "TableGrid",
     "fade_red_seal_for_ocr",
+    "fade_red_seal_rgb",
     "parse_html_table_to_grid",
     "table_grid_from_rows_and_meta",
 ]

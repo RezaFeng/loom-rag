@@ -104,37 +104,22 @@ def _compute_visual_band_keys(nodes: Sequence[_NormNode]) -> list[tuple[int, int
     if n == 0:
         return []
     order = sorted(range(n), key=lambda i: (nodes[i].cy, nodes[i].x0, nodes[i].canon_key))
-    bands: list[dict[str, object]] = []
+    # [members, sum_cy, sum_h]
+    bands: list[tuple[list[int], float, float]] = []
     for idx in order:
         nd = nodes[idx]
         if bands:
-            cur = bands[-1]
-            ref_h = float(cur["ref_h"])  # type: ignore[arg-type]
-            ref_cy = float(cur["ref_cy"])  # type: ignore[arg-type]
-            if abs(nd.cy - ref_cy) <= 0.5 * min(ref_h, float(nd.h)):
-                members: list[int] = cur["members"]  # type: ignore[assignment]
+            members, sum_cy, sum_h = bands[-1]
+            cnt = len(members)
+            if abs(nd.cy - sum_cy / cnt) <= 0.5 * min(sum_h / cnt, float(nd.h)):
                 members.append(idx)
-                cnt = len(members)
-                sum_cy = float(cur["sum_cy"]) + nd.cy  # type: ignore[arg-type]
-                sum_h = float(cur["sum_h"]) + float(nd.h)  # type: ignore[arg-type]
-                cur["sum_cy"] = sum_cy
-                cur["sum_h"] = sum_h
-                cur["ref_cy"] = sum_cy / cnt
-                cur["ref_h"] = sum_h / cnt
+                bands[-1] = (members, sum_cy + nd.cy, sum_h + float(nd.h))
                 continue
-        bands.append(
-            {
-                "members": [idx],
-                "sum_cy": nd.cy,
-                "sum_h": float(nd.h),
-                "ref_cy": nd.cy,
-                "ref_h": float(nd.h),
-            },
-        )
-    bands.sort(key=lambda b: float(b["ref_cy"]))  # type: ignore[arg-type]
+        bands.append(([idx], nd.cy, float(nd.h)))
+    bands.sort(key=lambda b: b[1] / len(b[0]))
     band_keys: list[tuple[int, int, int, int, int, str, bool, str]] = [(0, 0, 0, 0, 0, "", False, "") for _ in range(n)]
-    for b_idx, band in enumerate(bands):
-        for idx in band["members"]:  # type: ignore[attr-defined]
+    for b_idx, (members, _, _) in enumerate(bands):
+        for idx in members:
             nd = nodes[idx]
             band_keys[idx] = (b_idx, nd.x0, nd.y0, nd.y1, nd.x1, nd.orig.kind, nd.orig.is_atomic, nd.orig.block_id)
     return band_keys
@@ -155,22 +140,6 @@ def _find_clean_gaps(intervals: list[tuple[int, int]]) -> list[tuple[int, int, i
     if len(merged) < 2:
         return []
     return [(merged[i + 1][0] - merged[i][1], merged[i][1], merged[i + 1][0]) for i in range(len(merged) - 1)]
-
-
-def _count_vertical_bands(nodes: Sequence[_NormNode]) -> int:
-    """估算子集合内的非重叠垂直行带数。"""
-    if not nodes:
-        return 0
-    intervals = sorted((nd.y0, nd.y1) for nd in nodes)
-    bands = 1
-    cur_end = intervals[0][1]
-    for y0, y1 in intervals[1:]:
-        if y0 >= cur_end:
-            bands += 1
-            cur_end = y1
-        elif y1 > cur_end:
-            cur_end = y1
-    return bands
 
 
 def _horizontal_cut_severs_multicolumn_flow(
@@ -262,37 +231,7 @@ def _select_xy_cut(nodes: list[_NormNode]) -> tuple[str, list[list[_NormNode]]] 
     best_h = max(safe_h_gaps, key=lambda g: (g[0], -g[1])) if safe_h_gaps else None
     best_v = max(v_gaps, key=lambda g: (g[0], -g[1])) if v_gaps else None
 
-    if best_h is None and best_v is None:
-        return None
-
-    chosen_axis: str
-    if best_h is not None and best_v is None:
-        chosen_axis = "h"
-    elif best_v is not None and best_h is None:
-        chosen_axis = "v"
-    else:
-        assert_h = best_h
-        assert_v = best_v
-        if assert_h is None or assert_v is None:
-            return None
-        h_gap = assert_h[0]
-        v_gap, v_start, v_end = assert_v
-        v_mid = (v_start + v_end) / 2.0
-        left_nodes = [nd for nd in nodes if nd.x1 <= v_mid]
-        right_nodes = [nd for nd in nodes if nd.x0 >= v_mid]
-        if left_nodes and right_nodes:
-            left_w = max(nd.x1 for nd in left_nodes) - min(nd.x0 for nd in left_nodes)
-            right_w = max(nd.x1 for nd in right_nodes) - min(nd.x0 for nd in right_nodes)
-            min_col_w = min(left_w, right_w)
-            multi_band = _count_vertical_bands(left_nodes) >= 2 or _count_vertical_bands(right_nodes) >= 2
-            is_genuine_multicolumn = multi_band and min_col_w >= _MIN_MULTICOLUMN_WIDTH and v_gap <= min_col_w
-            ref_h = min(median_h, 60.0)
-            is_major_h_break = h_gap >= max(60.0, 1.8 * ref_h) and h_gap >= v_gap
-            chosen_axis = "v" if (is_genuine_multicolumn and not is_major_h_break) else "h"
-        else:
-            chosen_axis = "h"
-
-    if chosen_axis == "h" and best_h is not None:
+    if best_h is not None:
         _, h_start, h_end = best_h
         cut_y = (h_start + h_end) / 2.0
         top_part: list[_NormNode] = []
@@ -309,7 +248,7 @@ def _select_xy_cut(nodes: list[_NormNode]) -> tuple[str, list[list[_NormNode]]] 
                 bot_part.append(nd)
         if top_part and bot_part and (len(top_part) + len(bot_part) == len(nodes)):
             return ("h", [top_part, bot_part])
-    if chosen_axis == "v" and best_v is not None:
+    if best_v is not None:
         _, v_start, v_end = best_v
         left_part = [nd for nd in nodes if nd.x1 <= v_start]
         right_part = [nd for nd in nodes if nd.x0 >= v_end]

@@ -24,7 +24,7 @@ from rapidocr import RapidOCR
 from rapidocr.ch_ppocr_rec.typings import TextRecInput
 from rapidocr.utils.typings import EngineType, ModelType, OCRVersion
 
-from app.utils.html_table import TableCellSpec, TableGrid, fade_red_seal_for_ocr
+from app.utils.html_table import TableCellSpec, TableGrid, fade_red_seal_rgb
 from app.utils.image_ops import (
     clamp_thread_count,
     map_rotated_point_to_original,
@@ -32,6 +32,7 @@ from app.utils.image_ops import (
     probe_pil_skew_geometry,
 )
 from app.utils.ocr_signal_ribbon import (
+    compute_dbnet_input_size,
     enhance_dual_polarity_retinex,
     extract_text_ribbons_from_prob_map,
     probe_illumination_degradation,
@@ -84,17 +85,6 @@ _REGION_KIND_PRIORITY: dict[str, int] = {
     "paragraph": 3,
     "figure": 4,
 }
-
-
-@dataclass(frozen=True, slots=True)
-class _DeskewGeometry:
-    """内部纠偏结果与坐标逆变换所需的几何信息。"""
-
-    image_bytes: bytes
-    skew_angle_deg: float
-    orig_size: tuple[int, int]
-    rotated_size: tuple[int, int]
-    did_rotate: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -327,95 +317,9 @@ def clear_local_ocr_engine_cache() -> None:
         _MEDIUM_REC_CACHE.clear()
 
 
-def estimate_skew_angle(image: Image.Image, *, max_angle: float = _DESKEW_MAX_ANGLE_DEG) -> float:
-    """调用 PR38 统一 15° 歪斜几何探针估计页面倾斜角度（单位：度，供 ``rotate(-angle)`` 旋正）。"""
-    probe = probe_pil_skew_geometry(
-        image,
-        max_angle=max_angle,
-        angle_threshold=_DESKEW_MIN_ANGLE_DEG,
-    )
-    return probe.angle_deg if probe.needs_deskew else 0.0
-
-
-def _deskew_image_with_geometry(image_bytes: bytes) -> _DeskewGeometry:
-    """对明显倾斜图像做 EXIF 纠偏与单次歪斜探针白底旋正，并返回逆变换所需的完整几何信息。"""
-    if not image_bytes:
-        return _DeskewGeometry(
-            image_bytes=image_bytes,
-            skew_angle_deg=0.0,
-            orig_size=(0, 0),
-            rotated_size=(0, 0),
-            did_rotate=False,
-        )
-    try:
-        with Image.open(io.BytesIO(image_bytes)) as img:
-            transposed = ImageOps.exif_transpose(img)
-            orig_size = (int(transposed.width), int(transposed.height))
-            angle = estimate_skew_angle(transposed)
-            if abs(angle) < _DESKEW_MIN_ANGLE_DEG:
-                return _DeskewGeometry(
-                    image_bytes=image_bytes,
-                    skew_angle_deg=angle,
-                    orig_size=orig_size,
-                    rotated_size=orig_size,
-                    did_rotate=False,
-                )
-            rotated = transposed.convert("RGB").rotate(
-                -angle,
-                resample=Image.Resampling.BICUBIC,
-                expand=True,
-                fillcolor=(255, 255, 255),
-            )
-            rotated_size = (int(rotated.width), int(rotated.height))
-            out = io.BytesIO()
-            rotated.save(out, format="PNG")
-            return _DeskewGeometry(
-                image_bytes=out.getvalue(),
-                skew_angle_deg=angle,
-                orig_size=orig_size,
-                rotated_size=rotated_size,
-                did_rotate=True,
-            )
-    except Exception:  # noqa: BLE001
-        return _DeskewGeometry(
-            image_bytes=image_bytes,
-            skew_angle_deg=0.0,
-            orig_size=(0, 0),
-            rotated_size=(0, 0),
-            did_rotate=False,
-        )
-
-
-def deskew_image_bytes(image_bytes: bytes) -> tuple[bytes, float]:
-    """对存在明显倾斜（``|angle| >= 0.8°``）的图像先做 EXIF 纠偏再白底旋正，并返回 ``(字节流, 估计角度)``。"""
-    geom = _deskew_image_with_geometry(image_bytes)
-    return geom.image_bytes, geom.skew_angle_deg
-
-
 def _clamp_1000(value: float) -> int:
     """将归一化坐标约束并取整到 ``[0, 1000]`` 区间。"""
     return max(0, min(1000, round(value)))
-
-
-def _extract_box_points(raw_box: Any) -> list[tuple[float, float]] | None:
-    """提取检测多边形的二维浮点顶点列表（至少 3 个有效顶点）。"""
-    if raw_box is None:
-        return None
-    try:
-        pts_raw = raw_box.tolist() if hasattr(raw_box, "tolist") else raw_box
-    except Exception:  # noqa: BLE001
-        return None
-    if not isinstance(pts_raw, (list, tuple)) or len(pts_raw) < 3:
-        return None
-    points: list[tuple[float, float]] = []
-    for pt in pts_raw:
-        if not isinstance(pt, (list, tuple)) or len(pt) != 2:
-            continue
-        try:
-            points.append((float(pt[0]), float(pt[1])))
-        except (TypeError, ValueError):
-            continue
-    return points if len(points) >= 3 else None
 
 
 def _map_upright_points_to_orig_1000(
@@ -488,23 +392,6 @@ def map_layout_region_kind(label: str, bbox_norm: Sequence[int]) -> tuple[str, i
     return ("paragraph", 0)
 
 
-def _compute_det_input_size(orig_h: int, orig_w: int, max_side_len: int) -> tuple[int, int]:
-    """精确计算 ``run_dbnet_probability_map`` 分配的 32 对齐 Det 预处理张量尺寸 ``(H_det, W_det)``。"""
-    safe_max = max(32, int(max_side_len))
-    safe_min = max(32, min(736, safe_max))
-    longest = float(max(orig_h, orig_w))
-    shortest = float(min(orig_h, orig_w))
-    ratio = 1.0
-    if longest > float(safe_max):
-        ratio = float(safe_max) / longest
-    elif shortest < float(safe_min):
-        ratio = min(float(safe_min) / max(shortest, 1.0), float(safe_max) / max(longest, 1.0))
-    max_aligned = max(32, (safe_max // 32) * 32)
-    resize_h = min(max_aligned, max(32, round((orig_h * ratio) / 32.0) * 32))
-    resize_w = min(max_aligned, max(32, round((orig_w * ratio) / 32.0) * 32))
-    return resize_h, resize_w
-
-
 def _fit_max_side_to_det_budget(
     orig_h: int,
     orig_w: int,
@@ -515,14 +402,14 @@ def _fit_max_side_to_det_budget(
     if remaining_area < 32 * 32:
         return None
     cand = max(32, min(int(desired_max_side), _BASELINE_MAX_SIDE_LEN))
-    rh, rw = _compute_det_input_size(orig_h, orig_w, cand)
+    rh, rw = compute_dbnet_input_size(orig_h, orig_w, cand)
     if rh * rw <= remaining_area:
         return (cand, rh, rw)
 
     est_scale = math.sqrt(float(remaining_area) / float(max(1, orig_h * orig_w)))
     cand = max(32, min(cand, (int(max(orig_h, orig_w) * est_scale) // 32) * 32))
     while cand >= 32:
-        rh, rw = _compute_det_input_size(orig_h, orig_w, cand)
+        rh, rw = compute_dbnet_input_size(orig_h, orig_w, cand)
         if rh * rw <= remaining_area:
             return (cand, rh, rw)
         cand -= 32
@@ -584,32 +471,6 @@ def _get_rec_model_batch_spec(rec_model: Any) -> tuple[int, int, int]:
     return img_h, min_img_w, batch_num
 
 
-def _compute_rapidocr_rec_tensor_area(
-    crops: Sequence[np.ndarray],
-    *,
-    img_h: int,
-    min_img_w: int,
-    batch_num: int,
-) -> int:
-    """严格复现 RapidOCR ``TextRecognizer`` 按宽高比排序与微批零填充的真实 ONNX 输入张量面积 ``sum(B * H * W)``。"""
-    if not crops:
-        return 0
-    wh_ratios = [float(img.shape[1]) / float(max(1, img.shape[0])) for img in crops]
-    indices = np.argsort(np.array(wh_ratios))
-    base_ratio = float(min_img_w) / float(max(1, img_h))
-    total_area = 0
-    for beg in range(0, len(crops), batch_num):
-        end = min(len(crops), beg + batch_num)
-        max_wh = base_ratio
-        for pos in range(beg, end):
-            ratio = wh_ratios[int(indices[pos])]
-            if ratio > max_wh:
-                max_wh = ratio
-        batch_w = int(img_h * max_wh)
-        total_area += (end - beg) * img_h * batch_w
-    return total_area
-
-
 def _run_det_ribbon_rec_on_crop(
     engine: Any,
     rgb_crop: np.ndarray,
@@ -638,7 +499,7 @@ def _run_det_ribbon_rec_on_crop(
             budget.degraded = True
     else:
         eff_max_side = max_side_len
-        det_h, det_w = _compute_det_input_size(ch, cw, eff_max_side)
+        det_h, det_w = compute_dbnet_input_size(ch, cw, eff_max_side)
 
     if not budget.try_spend_det(det_h * det_w, enforce_deadline=enforce_deadline):
         return [], False
@@ -661,32 +522,32 @@ def _run_det_ribbon_rec_on_crop(
 
     rec_model = engine._load_rec_model()  # noqa: SLF001
     img_h, min_img_w, batch_num = _get_rec_model_batch_spec(rec_model)
+    base_ratio = float(min_img_w) / float(max(1, img_h))
 
-    prepared_bgr: list[np.ndarray] = []
-    prepared_widths: list[int] = []
-    for rb in ribbons:
+    # 单次 O(K log K) 按宽高比升序排列并累加微批零填充张量面积，与 TextRecognizer 实际 ONNX 输入严格一致
+    prepared: list[tuple[float, int, Any, np.ndarray, int]] = []
+    for orig_idx, rb in enumerate(ribbons):
         bgr_crop, w_dyn = _prepare_bgr_rec_crop(rb.crop_rgb)
-        prepared_bgr.append(bgr_crop)
-        prepared_widths.append(w_dyn)
+        wh_ratio = float(bgr_crop.shape[1]) / float(max(1, bgr_crop.shape[0]))
+        prepared.append((wh_ratio, orig_idx, rb, bgr_crop, w_dyn))
+    prepared.sort(key=lambda item: (item[0], item[1]))
 
-    # 严格按 TextRecognizer 实际微批零填充张量面积预演截断，确保送入 ONNX 的真实面积 <= B_rec
     rem_rec = budget.rec_remaining
+    completed_batches_area = 0
     accepted_count = 0
     accepted_area = 0
-    for k in range(1, len(prepared_bgr) + 1):
-        cand_area = _compute_rapidocr_rec_tensor_area(
-            prepared_bgr[:k],
-            img_h=img_h,
-            min_img_w=min_img_w,
-            batch_num=batch_num,
-        )
-        if cand_area <= rem_rec:
-            accepted_count = k
-            accepted_area = cand_area
-        else:
+    for idx, (wh_ratio, _oi, _rb, _bgr, _wd) in enumerate(prepared):
+        batch_pos = idx % batch_num
+        batch_w = int(img_h * max(base_ratio, wh_ratio))
+        cand_area = completed_batches_area + (batch_pos + 1) * img_h * batch_w
+        if cand_area > rem_rec:
             break
+        accepted_count = idx + 1
+        accepted_area = cand_area
+        if batch_pos == batch_num - 1:
+            completed_batches_area = cand_area
 
-    completed_all_rec = accepted_count == len(ribbons)
+    completed_all_rec = accepted_count == len(prepared)
     if not completed_all_rec:
         budget.degraded = True
     if accepted_count == 0 or not budget.try_spend_rec(accepted_area, enforce_deadline=enforce_deadline):
@@ -694,9 +555,10 @@ def _run_det_ribbon_rec_on_crop(
             budget.is_expired()
         return [], False
 
-    accepted_ribbons = ribbons[:accepted_count]
-    bgr_crops = prepared_bgr[:accepted_count]
-    rec_widths = prepared_widths[:accepted_count]
+    accepted_items = prepared[:accepted_count]
+    accepted_ribbons = [item[2] for item in accepted_items]
+    bgr_crops = [item[3] for item in accepted_items]
+    rec_widths = [item[4] for item in accepted_items]
 
     rec_imgs = bgr_crops
     if getattr(engine, "use_cls", True):
@@ -750,40 +612,6 @@ def _run_det_ribbon_rec_on_crop(
     if not enforce_deadline:
         budget.is_expired()
     return lines, completed_all_rec
-
-
-def _run_stub_ocr_engine(engine: Any, image_bytes: bytes) -> list[_UprightOcrLine]:
-    """兼容仅实现可调用协议的测试替身 OCR 引擎，解析其像素框与识别文本。"""
-    raw_output = engine(image_bytes)
-    boxes = getattr(raw_output, "boxes", None)
-    txts = getattr(raw_output, "txts", None)
-    scores = getattr(raw_output, "scores", None)
-    if boxes is None or txts is None or scores is None or len(txts) == 0:
-        return []
-    lines: list[_UprightOcrLine] = []
-    for raw_box, raw_txt, raw_score in zip(boxes, txts, scores, strict=False):
-        text = str(raw_txt or "").strip()
-        if not text:
-            continue
-        points = _extract_box_points(raw_box)
-        if points is None:
-            continue
-        xs = [p[0] for p in points]
-        ys = [p[1] for p in points]
-        try:
-            conf = max(0.0, min(1.0, float(raw_score)))
-        except (TypeError, ValueError):
-            conf = 0.0
-        lines.append(
-            _UprightOcrLine(
-                text=text,
-                polygon_px=tuple(points),
-                bbox_px=(min(xs), min(ys), max(xs), max(ys)),
-                confidence=conf,
-                source_rank=0,
-            ),
-        )
-    return lines
 
 
 def _box_overlap_metrics(
@@ -884,24 +712,8 @@ def _build_foveation_core_tiles(
     if not raw_zones:
         raw_zones = [(0, 0, rot_w, rot_h, False)]
 
-    # 合并空间重叠的待对焦区域，保证后续核心裁片两两互不重叠（不重复对同一像素跑 Det）
-    merged: list[list[Any]] = []
-    for z in sorted(raw_zones, key=lambda item: (item[1], item[0])):
-        zx0, zy0, zx1, zy1, z_tbl = z
-        did_merge = False
-        for m in merged:
-            if zx0 < m[2] and zx1 > m[0] and zy0 < m[3] and zy1 > m[1]:
-                m[0] = min(m[0], zx0)
-                m[1] = min(m[1], zy0)
-                m[2] = max(m[2], zx1)
-                m[3] = max(m[3], zy1)
-                m[4] = bool(m[4] or z_tbl)
-                did_merge = True
-                break
-        if not did_merge:
-            merged.append([zx0, zy0, zx1, zy1, z_tbl])
-
-    # 若合并后仍因传递重叠存在交集，二次收口
+    # 传递闭包合并空间重叠的待对焦区域，保证后续核心裁片两两互不重叠（不重复对同一像素跑 Det）
+    merged: list[list[Any]] = [[x0, y0, x1, y1, is_tbl] for x0, y0, x1, y1, is_tbl in sorted(raw_zones, key=lambda item: (item[1], item[0]))]
     changed = True
     while changed and len(merged) > 1:
         changed = False
@@ -969,37 +781,32 @@ def _point_in_core(cx: float, cy: float, core: tuple[int, int, int, int], rot_w:
     return in_x and in_y
 
 
-def _line_touches_internal_cut(
-    ln: _UprightOcrLine,
-    axis: str,
-    cut_pos: float,
-    span_lo: float,
-    span_hi: float,
-) -> bool:
-    """判定检测行边界框是否跨过或落入指定内部切线的 ``±eps_edge`` 边界带内。"""
-    bx0, by0, bx1, by1 = ln.bbox_px
-    lh = max(8.0, by1 - by0)
-    eps_edge = max(8.0, 0.25 * lh)
-    if axis == "x":
-        return by1 >= span_lo and by0 <= span_hi and bx0 < (cut_pos + eps_edge) and bx1 > (cut_pos - eps_edge)
-    return bx1 >= span_lo and bx0 <= span_hi and by0 < (cut_pos + eps_edge) and by1 > (cut_pos - eps_edge)
+def _crop_max_side(w: int, h: int) -> int:
+    """计算对焦或边界补裁片的 Det 最长边上限（大裁片保持 1:1，小裁片封顶 1.5x）。"""
+    longest = max(w, h)
+    return min(_BASELINE_MAX_SIDE_LEN, longest) if longest >= 736 else min(_BASELINE_MAX_SIDE_LEN, max(32, round(longest * 1.5)))
 
 
-def _line_straddles_internal_cut(
+def _line_cut_relation(
     ln: _UprightOcrLine,
-    axis: str,
-    cut_pos: float,
-    span_lo: float,
-    span_hi: float,
+    cut: tuple[str, float, float, float],
+    *,
+    straddle: bool = False,
 ) -> bool:
-    """判定检测行是否真实横跨指定内部切线两侧。"""
+    """判定检测行是否触及（±eps 边界带）或横跨（双侧越过 ±eps）指定内部切线。"""
+    axis, cut_pos, span_lo, span_hi = cut
     bx0, by0, bx1, by1 = ln.bbox_px
     lh = max(8.0, by1 - by0)
     if axis == "x":
-        eps_x = max(8.0, 0.25 * lh)
-        return by1 >= span_lo and by0 <= span_hi and bx0 < (cut_pos - eps_x) and bx1 > (cut_pos + eps_x)
-    eps_y = min(max(2.0, 0.25 * lh), 0.45 * lh)
-    return bx1 >= span_lo and bx0 <= span_hi and by0 < (cut_pos - eps_y) and by1 > (cut_pos + eps_y)
+        if by1 < span_lo or by0 > span_hi:
+            return False
+        lo, hi, eps = bx0, bx1, max(8.0, 0.25 * lh)
+    else:
+        if bx1 < span_lo or bx0 > span_hi:
+            return False
+        lo, hi = by0, by1
+        eps = min(max(2.0, 0.25 * lh), 0.45 * lh) if straddle else max(8.0, 0.25 * lh)
+    return (lo < cut_pos - eps and hi > cut_pos + eps) if straddle else (lo < cut_pos + eps and hi > cut_pos - eps)
 
 
 def _run_foveated_ocr(
@@ -1016,27 +823,22 @@ def _run_foveated_ocr(
     tiles, internal_cuts = _build_foveation_core_tiles(rot_w, rot_h, layout_regions)
     delta = max(16, int(0.04 * min(rot_w, rot_h)))
 
-    foveated_lines: list[_UprightOcrLine] = []
-    # 保留落于核心边界 ±eps_edge 带内的未过滤原始检测行，避免亚像素质心抖动导致跨界行在双侧被同时丢弃
-    cut_probe_lines: list[_UprightOcrLine] = []
+    collected_lines: list[_UprightOcrLine] = []
+    # 按内部切线直接收集未过滤原始边界带检测行，防亚像素质心抖动导致跨界行双侧丢失
+    cut_candidates: list[list[_UprightOcrLine]] = [[] for _ in internal_cuts]
     covered_cores: list[tuple[int, int, int, int]] = []
 
     for cx0, cy0, cx1, cy1, _is_tbl in tiles:
         if budget.is_expired():
             break
-        ex0 = max(0, cx0 - delta)
-        ey0 = max(0, cy0 - delta)
-        ex1 = min(rot_w, cx1 + delta)
-        ey1 = min(rot_h, cy1 + delta)
-        cw = ex1 - ex0
-        ch = ey1 - ey0
+        ex0, ey0 = max(0, cx0 - delta), max(0, cy0 - delta)
+        ex1, ey1 = min(rot_w, cx1 + delta), min(rot_h, cy1 + delta)
+        cw, ch = ex1 - ex0, ey1 - ey0
         if cw < 8 or ch < 8:
             continue
 
-        # 控制小裁片缩放上限，避免 736/min_side 无谓放大数倍；大裁片保持 1:1 原生分辨率
-        longest_crop = max(cw, ch)
-        crop_max_side = min(_BASELINE_MAX_SIDE_LEN, longest_crop) if longest_crop >= 736 else min(_BASELINE_MAX_SIDE_LEN, max(32, round(longest_crop * 1.5)))
-        det_h, det_w = _compute_det_input_size(ch, cw, crop_max_side)
+        crop_max_side = _crop_max_side(cw, ch)
+        det_h, det_w = compute_dbnet_input_size(ch, cw, crop_max_side)
         if (det_h * det_w) > budget.det_remaining or not budget.try_spend_crop():
             budget.degraded = True
             break
@@ -1057,109 +859,84 @@ def _run_foveated_ocr(
             lx = (ln.bbox_px[0] + ln.bbox_px[2]) / 2.0
             ly = (ln.bbox_px[1] + ln.bbox_px[3]) / 2.0
             if _point_in_core(lx, ly, core, rot_w, rot_h):
-                foveated_lines.append(ln)
-            bx0, by0, bx1, by1 = ln.bbox_px
-            eps_edge = max(8.0, 0.25 * max(8.0, by1 - by0))
-            near_core_edge = (
-                (cx0 > 0 and bx0 < (cx0 + eps_edge) and bx1 > (cx0 - eps_edge))
-                or (cx1 < rot_w and bx0 < (cx1 + eps_edge) and bx1 > (cx1 - eps_edge))
-                or (cy0 > 0 and by0 < (cy0 + eps_edge) and by1 > (cy0 - eps_edge))
-                or (cy1 < rot_h and by0 < (cy1 + eps_edge) and by1 > (cy1 - eps_edge))
-            )
-            if near_core_edge:
-                cut_probe_lines.append(ln)
+                collected_lines.append(ln)
+            for ci, cut in enumerate(internal_cuts):
+                if _line_cut_relation(ln, cut):
+                    cut_candidates[ci].append(ln)
         if completed_rec:
             covered_cores.append(core)
         else:
             break
 
-    # 内部切分边界跨界行补裁重识（基于未过滤边界带候选探测，防亚像素质心抖动丢行与预算耗尽丢行）
-    boundary_lines: list[_UprightOcrLine] = []
-    uncut_fallback_lines: list[_UprightOcrLine] = []
+    # 内部切分边界跨界行补裁重识（预算耗尽时保留跨界候选与完整基线行平滑回退）
     unrecropped_cuts: list[tuple[str, float, float, float]] = []
+    for cut, near_lines in zip(internal_cuts, cut_candidates, strict=True):
+        if not near_lines:
+            continue
+        if budget.is_expired():
+            collected_lines.extend(near_lines)
+            unrecropped_cuts.append(cut)
+            continue
 
-    if internal_cuts and (cut_probe_lines or foveated_lines):
-        probe_pool = [*cut_probe_lines, *foveated_lines]
-        for axis, cut_pos, span_lo, span_hi in internal_cuts:
-            near_lines = [ln for ln in probe_pool if _line_touches_internal_cut(ln, axis, cut_pos, span_lo, span_hi)]
-            if not near_lines:
-                continue
-            if budget.is_expired():
-                uncut_fallback_lines.extend(near_lines)
-                unrecropped_cuts.append((axis, cut_pos, span_lo, span_hi))
-                continue
-
-            # 按行带聚合需要跨边界重裁的条带
-            near_lines.sort(key=lambda item: (item.bbox_px[1] + item.bbox_px[3]) / 2.0)
-            groups: list[list[_UprightOcrLine]] = []
-            for ln in near_lines:
-                cy = (ln.bbox_px[1] + ln.bbox_px[3]) / 2.0
-                lh = max(8.0, ln.bbox_px[3] - ln.bbox_px[1])
-                if groups:
-                    prev = groups[-1][-1]
-                    p_cy = (prev.bbox_px[1] + prev.bbox_px[3]) / 2.0
-                    p_h = max(8.0, prev.bbox_px[3] - prev.bbox_px[1])
-                    if abs(cy - p_cy) <= 0.75 * max(lh, p_h):
-                        groups[-1].append(ln)
-                        continue
-                groups.append([ln])
-
-            cut_had_fallback = False
-            for grp in groups:
-                lh_max = max(max(8.0, g.bbox_px[3] - g.bbox_px[1]) for g in grp)
-                pad_x = max(24, round(lh_max * 1.5))
-                pad_y = max(16, round(lh_max * 0.8))
-                sx0 = max(0, math.floor(min(g.bbox_px[0] for g in grp)) - pad_x)
-                sy0 = max(0, math.floor(min(g.bbox_px[1] for g in grp)) - pad_y)
-                sx1 = min(rot_w, math.ceil(max(g.bbox_px[2] for g in grp)) + pad_x)
-                sy1 = min(rot_h, math.ceil(max(g.bbox_px[3] for g in grp)) + pad_y)
-                sw, sh = sx1 - sx0, sy1 - sy0
-                if sw < 8 or sh < 8:
-                    uncut_fallback_lines.extend(grp)
-                    cut_had_fallback = True
+        near_lines.sort(key=lambda item: (item.bbox_px[1] + item.bbox_px[3]) / 2.0)
+        groups: list[list[_UprightOcrLine]] = []
+        for ln in near_lines:
+            cy = (ln.bbox_px[1] + ln.bbox_px[3]) / 2.0
+            lh = max(8.0, ln.bbox_px[3] - ln.bbox_px[1])
+            if groups:
+                prev = groups[-1][-1]
+                p_cy = (prev.bbox_px[1] + prev.bbox_px[3]) / 2.0
+                p_h = max(8.0, prev.bbox_px[3] - prev.bbox_px[1])
+                if abs(cy - p_cy) <= 0.75 * max(lh, p_h):
+                    groups[-1].append(ln)
                     continue
-                strip_longest = max(sw, sh)
-                strip_max_side = (
-                    min(_BASELINE_MAX_SIDE_LEN, strip_longest) if strip_longest >= 736 else min(_BASELINE_MAX_SIDE_LEN, max(32, round(strip_longest * 1.5)))
-                )
-                s_det_h, s_det_w = _compute_det_input_size(sh, sw, strip_max_side)
-                if (s_det_h * s_det_w) > budget.det_remaining or not budget.try_spend_crop():
-                    budget.degraded = True
-                    uncut_fallback_lines.extend(grp)
-                    cut_had_fallback = True
-                    continue
-                strip_lines, strip_completed = _run_det_ribbon_rec_on_crop(
-                    engine,
-                    ocr_rgb[sy0:sy1, sx0:sx1],
-                    offset_x=sx0,
-                    offset_y=sy0,
-                    max_side_len=strip_max_side,
-                    budget=budget,
-                    medium_rec=medium_rec,
-                    source_rank=2,
-                    allow_shrink_to_budget=False,
-                )
-                matched_strip = [sln for sln in strip_lines if _line_touches_internal_cut(sln, axis, cut_pos, span_lo, span_hi)]
-                if strip_completed and matched_strip:
-                    boundary_lines.extend(matched_strip)
-                else:
-                    uncut_fallback_lines.extend(grp)
-                    uncut_fallback_lines.extend(matched_strip)
-                    cut_had_fallback = True
-            if cut_had_fallback:
-                unrecropped_cuts.append((axis, cut_pos, span_lo, span_hi))
+            groups.append([ln])
 
-    # 未被完整对焦覆盖的区域，以及预算耗尽未能补裁的内部切线跨界基线行，均平滑保留参与联合去重；
-    # 对真实横跨未补裁切线两侧的完整基线行提升至 source_rank=2，确保去重阶段淘汰单侧截断残片（source_rank=1）
-    retained_baseline: list[_UprightOcrLine] = []
+        cut_had_fallback = False
+        for grp in groups:
+            lh_max = max(max(8.0, g.bbox_px[3] - g.bbox_px[1]) for g in grp)
+            pad_x, pad_y = max(24, round(lh_max * 1.5)), max(16, round(lh_max * 0.8))
+            sx0 = max(0, math.floor(min(g.bbox_px[0] for g in grp)) - pad_x)
+            sy0 = max(0, math.floor(min(g.bbox_px[1] for g in grp)) - pad_y)
+            sx1 = min(rot_w, math.ceil(max(g.bbox_px[2] for g in grp)) + pad_x)
+            sy1 = min(rot_h, math.ceil(max(g.bbox_px[3] for g in grp)) + pad_y)
+            sw, sh = sx1 - sx0, sy1 - sy0
+            if sw < 8 or sh < 8:
+                collected_lines.extend(grp)
+                cut_had_fallback = True
+                continue
+            strip_max_side = _crop_max_side(sw, sh)
+            s_det_h, s_det_w = compute_dbnet_input_size(sh, sw, strip_max_side)
+            if (s_det_h * s_det_w) > budget.det_remaining or not budget.try_spend_crop():
+                budget.degraded = True
+                collected_lines.extend(grp)
+                cut_had_fallback = True
+                continue
+            strip_lines, strip_completed = _run_det_ribbon_rec_on_crop(
+                engine,
+                ocr_rgb[sy0:sy1, sx0:sx1],
+                offset_x=sx0,
+                offset_y=sy0,
+                max_side_len=strip_max_side,
+                budget=budget,
+                medium_rec=medium_rec,
+                source_rank=2,
+                allow_shrink_to_budget=False,
+            )
+            matched_strip = [sln for sln in strip_lines if _line_cut_relation(sln, cut)]
+            collected_lines.extend(matched_strip)
+            if not (strip_completed and matched_strip):
+                collected_lines.extend(grp)
+                cut_had_fallback = True
+        if cut_had_fallback:
+            unrecropped_cuts.append(cut)
+
+    # 未覆盖区域及未补裁切线跨界基线行平滑保留；真实横跨未补裁切线两侧的完整基线行提升至 source_rank=2 淘汰单侧残片
     for bln in baseline_lines:
         bx = (bln.bbox_px[0] + bln.bbox_px[2]) / 2.0
         by = (bln.bbox_px[1] + bln.bbox_px[3]) / 2.0
-        in_covered = any(_point_in_core(bx, by, core, rot_w, rot_h) for core in covered_cores)
-        straddles_unrecropped = any(_line_straddles_internal_cut(bln, ax, cp, slo, shi) for ax, cp, slo, shi in unrecropped_cuts)
-        touches_unrecropped = straddles_unrecropped or any(_line_touches_internal_cut(bln, ax, cp, slo, shi) for ax, cp, slo, shi in unrecropped_cuts)
-        if straddles_unrecropped:
-            retained_baseline.append(
+        if any(_line_cut_relation(bln, cut, straddle=True) for cut in unrecropped_cuts):
+            collected_lines.append(
                 _UprightOcrLine(
                     text=bln.text,
                     polygon_px=bln.polygon_px,
@@ -1168,10 +945,10 @@ def _run_foveated_ocr(
                     source_rank=2,
                 ),
             )
-        elif not in_covered or touches_unrecropped:
-            retained_baseline.append(bln)
+        elif not any(_point_in_core(bx, by, core, rot_w, rot_h) for core in covered_cores) or any(_line_cut_relation(bln, cut) for cut in unrecropped_cuts):
+            collected_lines.append(bln)
 
-    return _deduplicate_ocr_lines([*boundary_lines, *foveated_lines, *uncut_fallback_lines, *retained_baseline])
+    return _deduplicate_ocr_lines(collected_lines)
 
 
 def _count_1d_ruling_bands(mask: np.ndarray, *, axis: int, min_run: int) -> int:
@@ -1251,52 +1028,45 @@ def _verify_table_visual_evidence(
         255.0,
     ).astype(np.uint8)
     has_ink_contrast = int(gray.max()) - int(gray.min()) >= 20
-    if has_ink_contrast:
-        thresh, sep = otsu_threshold(gray)
-        ink_mask = gray <= (thresh if sep >= 15.0 else 180)
-        h_lines = _count_1d_ruling_bands(ink_mask, axis=1, min_run=max(20, round(cw * 0.40)))
-        v_lines = _count_1d_ruling_bands(ink_mask, axis=0, min_run=max(16, round(ch * 0.35)))
-        if h_lines >= 2 or (h_lines >= 1 and v_lines >= 1):
-            return True
+    if not has_ink_contrast:
+        return False
 
-        # 无线表校验：至少一条内部列切线附近存在宽度 >= max(10, 0.45 * 行高) 的连续低墨水空白列缝（排除字符字距细缝）
-        col_edges = [float(x) for x in raw_table.col_edges]
-        row_y0 = max(0, math.floor(float(raw_table.row_edges[0])))
-        row_y1 = min(ch, math.ceil(float(raw_table.row_edges[-1])))
-        line_heights = [max(4.0, b[3] - b[1]) for b, _ in ocr_lines_local if (b[3] - b[1]) > 0.0]
-        med_line_h = float(statistics.median(line_heights)) if line_heights else 20.0
-        min_gutter_w = max(10, min(cw // 4, round(0.45 * med_line_h)))
-        if row_y1 > row_y0 and min_gutter_w >= 2:
-            col_density = ink_mask[row_y0:row_y1, :].mean(axis=0).astype(np.float64)
-            cs_dens = np.concatenate(([0.0], np.cumsum(col_density)))
-            win_means = (cs_dens[min_gutter_w:] - cs_dens[:-min_gutter_w]) / float(min_gutter_w)
-            search_pad = max(12, min_gutter_w)
-            for cut_x in col_edges[1:-1]:
-                lo = max(0, round(cut_x) - search_pad)
-                hi = min(len(win_means), round(cut_x) + search_pad - min_gutter_w + 1)
-                if hi > lo and float(np.min(win_means[lo:hi])) < 0.025:
-                    return True
+    thresh, sep = otsu_threshold(gray)
+    ink_mask = gray <= (thresh if sep >= 15.0 else 180)
+    h_lines = _count_1d_ruling_bands(ink_mask, axis=1, min_run=max(20, round(cw * 0.40)))
+    v_lines = _count_1d_ruling_bands(ink_mask, axis=0, min_run=max(16, round(ch * 0.35)))
+    if h_lines >= 2 or (h_lines >= 1 and v_lines >= 1):
+        return True
 
-    # 兜底：存在物理分离的多列 OCR 框（或纯白未渲染合成图含多词列布局），至少 2 行覆盖 >= 2 列
+    # 无线表校验：至少一条内部列切线附近存在宽度 >= max(10, 0.45 * 行高) 的连续低墨水空白列缝（排除字符字距细缝）
     col_edges = [float(x) for x in raw_table.col_edges]
     row_edges = [float(y) for y in raw_table.row_edges]
+    row_y0 = max(0, math.floor(row_edges[0]))
+    row_y1 = min(ch, math.ceil(row_edges[-1]))
+    line_heights = [max(4.0, b[3] - b[1]) for b, _ in ocr_lines_local if (b[3] - b[1]) > 0.0]
+    med_line_h = float(statistics.median(line_heights)) if line_heights else 20.0
+    min_gutter_w = max(10, min(cw // 4, round(0.45 * med_line_h)))
+    if row_y1 > row_y0 and min_gutter_w >= 2:
+        col_density = ink_mask[row_y0:row_y1, :].mean(axis=0).astype(np.float64)
+        cs_dens = np.concatenate(([0.0], np.cumsum(col_density)))
+        win_means = (cs_dens[min_gutter_w:] - cs_dens[:-min_gutter_w]) / float(min_gutter_w)
+        search_pad = max(12, min_gutter_w)
+        for cut_x in col_edges[1:-1]:
+            lo = max(0, round(cut_x) - search_pad)
+            hi = min(len(win_means), round(cut_x) + search_pad - min_gutter_w + 1)
+            if hi > lo and float(np.min(win_means[lo:hi])) < 0.025:
+                return True
+
+    # 兜底：存在物理分离的多列 OCR 框，至少 2 行覆盖 >= 2 列
     xa = np.asarray(col_edges[1:-1], dtype=np.float64)
     ya = np.asarray(row_edges[1:-1], dtype=np.float64)
     row_cols: dict[int, set[int]] = {}
-    for (bx0, by0, bx1, by1), text in ocr_lines_local:
+    for (bx0, by0, bx1, by1), _text in ocr_lines_local:
         cy = (by0 + by1) / 2.0
-        r = min(int(np.searchsorted(ya, cy, side="right")), raw_table.n_rows - 1)
-        cols_hit = row_cols.setdefault(r, set())
         cx = (bx0 + bx1) / 2.0
-        cols_hit.add(min(int(np.searchsorted(xa, cx, side="right")), raw_table.n_cols - 1))
-        if not has_ink_contrast and len(text.split()) >= 2:
-            min_col_ov = max(8.0, 0.35 * max(1.0, by1 - by0))
-            for c_idx in range(raw_table.n_cols):
-                ov = max(0.0, min(bx1, col_edges[c_idx + 1]) - max(bx0, col_edges[c_idx]))
-                if ov >= min_col_ov:
-                    cols_hit.add(c_idx)
-    multi_col_rows = sum(1 for cols in row_cols.values() if len(cols) >= 2)
-    return multi_col_rows >= 2
+        r = min(int(np.searchsorted(ya, cy, side="right")), raw_table.n_rows - 1)
+        row_cols.setdefault(r, set()).add(min(int(np.searchsorted(xa, cx, side="right")), raw_table.n_cols - 1))
+    return sum(1 for cols in row_cols.values() if len(cols) >= 2) >= 2
 
 
 def _visual_text_width(text: str) -> float:
@@ -1370,28 +1140,6 @@ def _split_cross_column_ocr_line(
         rec_len = sum(len("".join(t.split())) for _, t in rec_units)
         if len(rec_units) >= 2 and rec_len >= max(2, round(orig_len * 0.5)):
             return rec_units
-
-    # 策略 3：仅当跨段存在显著像素宽度且无法按空格/重识切分时，按视觉宽度比例单次切分（每字符归属唯一段）
-    stripped = text.strip()
-    if len(stripped) >= len(segments) and bh > 0.0:
-        total_w = max(1.0, _visual_text_width(stripped))
-        char_buckets: list[list[str]] = [[] for _ in segments]
-        cursor = 0.0
-        for ch_char in stripped:
-            cw_ch = _visual_text_width(ch_char)
-            cx = bx0 + ((cursor + cw_ch * 0.5) / total_w) * bw
-            cursor += cw_ch
-            seg_idx = 0
-            for idx, seg in enumerate(segments):
-                if seg[0] <= cx <= seg[2]:
-                    seg_idx = idx
-                    break
-                if cx > seg[2]:
-                    seg_idx = idx
-            char_buckets[seg_idx].append(ch_char)
-        split_out = [(seg, "".join(chars).strip()) for seg, chars in zip(segments, char_buckets, strict=True) if "".join(chars).strip()]
-        if len(split_out) >= 2:
-            return split_out
 
     return [(box, text)]
 
@@ -1656,7 +1404,7 @@ def _assemble_structured_blocks_and_lines(
     candidates: list[tuple[str, tuple[int, int, int, int], bool, LocalOcrBlock, list[LocalOcrLine]]] = []
     block_seq = 0
 
-    for r_idx, (reg, kind, level) in enumerate(layout_regions):
+    for r_idx, (_reg, kind, level) in enumerate(layout_regions):
         owned = assigned_by_region[r_idx]
         if not owned:
             continue
@@ -1698,7 +1446,10 @@ def _assemble_structured_blocks_and_lines(
             )
             if table_out is not None:
                 grid, note_items = table_out
-                tbl_corners = [(rx0, ry0), (rx1, ry0), (rx1, ry1), (rx0, ry1)]
+                note_set = set(note_items)
+                in_table_lines = [ln for ln, item in zip(ordered_owned, local_items, strict=True) if item not in note_set]
+                tbl_y1_px = min(ry1, max(ln.bbox_px[3] for ln in in_table_lines)) if (note_items and in_table_lines) else ry1
+                tbl_corners = [(rx0, ry0), (rx1, ry0), (rx1, tbl_y1_px), (rx0, tbl_y1_px)]
                 tbl_bbox_orig, tbl_poly_orig = _map_upright_points_to_orig_1000(
                     tbl_corners,
                     orig_size=orig_size,
@@ -1706,7 +1457,7 @@ def _assemble_structured_blocks_and_lines(
                     skew_angle_deg=skew_angle_deg,
                     did_rotate=did_rotate,
                 )
-                tbl_up_1000 = (reg.bbox_norm[0], reg.bbox_norm[1], reg.bbox_norm[2], reg.bbox_norm[3])
+                tbl_up_1000 = _upright_bbox_to_1000((rx0, ry0, rx1, tbl_y1_px), rot_w, rot_h)
                 tbl_block = LocalOcrBlock(
                     kind="table",
                     text=grid.to_markdown(),
@@ -1726,18 +1477,14 @@ def _assemble_structured_blocks_and_lines(
                     ny0 = min(b[1] for b in note_boxes)
                     nx1 = max(b[2] for b in note_boxes)
                     ny1 = max(b[3] for b in note_boxes)
-                    note_corners = [(nx0, ny0), (nx1, ny0), (nx1, ny1), (nx0, ny1)]
                     note_bbox_orig, note_poly_orig = _map_upright_points_to_orig_1000(
-                        note_corners,
+                        [(nx0, ny0), (nx1, ny0), (nx1, ny1), (nx0, ny1)],
                         orig_size=orig_size,
                         rotated_size=rotated_size,
                         skew_angle_deg=skew_angle_deg,
                         did_rotate=did_rotate,
                     )
                     note_up_1000 = _upright_bbox_to_1000((nx0, ny0, nx1, ny1), rot_w, rot_h)
-                    # 确保附注在页面阅读序中严格排在表格之后（内部排序纵坐标允许略大于 tbl_up_1000[3]，对外 bbox 仍在 [0,1000]）
-                    note_y0 = max(note_up_1000[1], tbl_up_1000[3] + 1)
-                    note_y1 = max(note_y0 + 1, note_up_1000[3])
                     note_block = LocalOcrBlock(
                         kind="paragraph",
                         text="\n".join(txt for _, txt in note_items),
@@ -1745,7 +1492,7 @@ def _assemble_structured_blocks_and_lines(
                         polygon=note_poly_orig,
                         confidence=avg_conf,
                     )
-                    candidates.append((f"blk_{block_seq}", (note_up_1000[0], note_y0, note_up_1000[2], note_y1), False, note_block, []))
+                    candidates.append((f"blk_{block_seq}", note_up_1000, False, note_block, []))
                     block_seq += 1
                 continue
             # LynxTSR 不可用或校验未通过：安全降级为有序 paragraph 块（严禁伪造假表）
@@ -1848,32 +1595,35 @@ def run_local_ocr(
     )
 
     with Image.open(io.BytesIO(image_bytes)) as img:
-        transposed = ImageOps.exif_transpose(img)
-        orig_size = (int(transposed.width), int(transposed.height))
+        working_pil = ImageOps.exif_transpose(img).convert("RGB")
+        orig_size = (int(working_pil.width), int(working_pil.height))
 
-    effective_bytes = image_bytes
     red_seal_faded = False
     if fade_red_seal or has_red_seal:
-        faded = fade_red_seal_for_ocr(effective_bytes)
-        red_seal_faded = faded != effective_bytes
-        effective_bytes = faded
+        faded_rgb, red_seal_faded = fade_red_seal_rgb(np.asarray(working_pil, dtype=np.uint8))
+        if red_seal_faded:
+            working_pil = Image.fromarray(faded_rgb, mode="RGB")
 
     skew_angle = 0.0
-    rotated_size = orig_size
     did_rotate = False
     if needs_deskew:
-        geom = _deskew_image_with_geometry(effective_bytes)
-        effective_bytes = geom.image_bytes
-        skew_angle = geom.skew_angle_deg
-        if geom.orig_size[0] > 0 and geom.orig_size[1] > 0:
-            orig_size = geom.orig_size
-        rotated_size = geom.rotated_size if geom.did_rotate else orig_size
-        did_rotate = geom.did_rotate
+        skew_probe = probe_pil_skew_geometry(
+            working_pil,
+            max_angle=_DESKEW_MAX_ANGLE_DEG,
+            angle_threshold=_DESKEW_MIN_ANGLE_DEG,
+        )
+        if skew_probe.needs_deskew:
+            skew_angle = skew_probe.angle_deg
+            working_pil = working_pil.rotate(
+                -skew_angle,
+                resample=Image.Resampling.BICUBIC,
+                expand=True,
+                fillcolor=(255, 255, 255),
+            )
+            did_rotate = True
 
-    with Image.open(io.BytesIO(effective_bytes)) as upright_opened:
-        upright_pil = ImageOps.exif_transpose(upright_opened).convert("RGB")
-        upright_rgb = np.asarray(upright_pil, dtype=np.uint8)
-        rotated_size = (int(upright_pil.width), int(upright_pil.height))
+    upright_rgb = np.asarray(working_pil, dtype=np.uint8)
+    rotated_size = (int(working_pil.width), int(working_pil.height))
 
     # 阶段 1：PR38 物理前检双极性 Retinex（干净页零开销恒等直通）
     illum_probe = probe_illumination_degradation(upright_rgb)
@@ -1913,65 +1663,50 @@ def run_local_ocr(
         deadline_monotonic=time.monotonic() + max(1, int(page_deadline_ms)) / 1000.0,
     )
 
-    rec_fn: Callable[[np.ndarray], str] | None = None
+    resolved_dir = resolve_local_ocr_model_dir(model_dir, offline_strict=offline_strict)
+    rec_model = engine._load_rec_model()  # noqa: SLF001
+    rec_img_h, rec_min_w, _rec_batch_num = _get_rec_model_batch_spec(rec_model)
+    rec_base_ratio = float(rec_min_w) / float(max(1, rec_img_h))
+    fallback_chars = list(getattr(getattr(rec_model, "postprocess_op", None), "character", ()) or ())
+    medium_rec = _get_optional_medium_rec_session(
+        resolved_dir,
+        intra_threads=intra_threads,
+        inter_threads=inter_threads,
+        fallback_chars=fallback_chars,
+    )
 
-    if isinstance(engine, RapidOCR):
-        resolved_dir = resolve_local_ocr_model_dir(model_dir, offline_strict=offline_strict)
-        rec_model = engine._load_rec_model()  # noqa: SLF001
-        rec_img_h, rec_min_w, rec_batch_num = _get_rec_model_batch_spec(rec_model)
-        fallback_chars = list(getattr(getattr(rec_model, "postprocess_op", None), "character", ()) or ())
-        medium_rec = _get_optional_medium_rec_session(
-            resolved_dir,
-            intra_threads=intra_threads,
-            inter_threads=inter_threads,
-            fallback_chars=fallback_chars,
-        )
+    def _rec_single_rgb(sub_rgb: np.ndarray) -> str:
+        bgr, _ = _prepare_bgr_rec_crop(sub_rgb)
+        wh_ratio = float(bgr.shape[1]) / float(max(1, bgr.shape[0]))
+        single_area = rec_img_h * int(rec_img_h * max(rec_base_ratio, wh_ratio))
+        if not budget.try_spend_rec(single_area):
+            return ""
+        out = rec_model(TextRecInput(img=[bgr], return_word_box=False))
+        txts = list(out.txts or [])
+        return str(txts[0]).strip() if txts else ""
 
-        def _rec_single_rgb(sub_rgb: np.ndarray) -> str:
-            bgr, _ = _prepare_bgr_rec_crop(sub_rgb)
-            single_area = _compute_rapidocr_rec_tensor_area(
-                [bgr],
-                img_h=rec_img_h,
-                min_img_w=rec_min_w,
-                batch_num=rec_batch_num,
-            )
-            if not budget.try_spend_rec(single_area):
-                return ""
-            out = rec_model(TextRecInput(img=[bgr], return_word_box=False))
-            txts = list(out.txts or [])
-            return str(txts[0]).strip() if txts else ""
-
-        rec_fn = _rec_single_rgb
-
-        baseline_lines, _ = _run_det_ribbon_rec_on_crop(
+    baseline_lines, _ = _run_det_ribbon_rec_on_crop(
+        engine,
+        ocr_rgb,
+        offset_x=0,
+        offset_y=0,
+        max_side_len=_BASELINE_MAX_SIDE_LEN,
+        budget=budget,
+        medium_rec=medium_rec,
+        source_rank=0,
+        allow_shrink_to_budget=True,
+    )
+    if _should_trigger_foveation(rot_w, rot_h, baseline_lines, mapped_regions):
+        upright_lines = _run_foveated_ocr(
             engine,
             ocr_rgb,
-            offset_x=0,
-            offset_y=0,
-            max_side_len=_BASELINE_MAX_SIDE_LEN,
+            baseline_lines,
+            mapped_regions,
             budget=budget,
             medium_rec=medium_rec,
-            source_rank=0,
-            allow_shrink_to_budget=True,
         )
-        if _should_trigger_foveation(rot_w, rot_h, baseline_lines, mapped_regions):
-            upright_lines = _run_foveated_ocr(
-                engine,
-                ocr_rgb,
-                baseline_lines,
-                mapped_regions,
-                budget=budget,
-                medium_rec=medium_rec,
-            )
-        else:
-            upright_lines = baseline_lines
     else:
-        stub_bytes = effective_bytes
-        if illumination_flattened:
-            buf = io.BytesIO()
-            Image.fromarray(ocr_rgb, mode="RGB").save(buf, format="PNG")
-            stub_bytes = buf.getvalue()
-        upright_lines = _run_stub_ocr_engine(engine, stub_bytes)
+        upright_lines = baseline_lines
 
     # 阶段 4 & 5：扫描表 LynxTSR 单次归属恢复、结构化块组装与非 Guillotine 拓扑阅读序
     ordered_blocks, ordered_lines = _assemble_structured_blocks_and_lines(
@@ -1985,7 +1720,7 @@ def run_local_ocr(
         table_model_dir=table_model_dir,
         intra_threads=intra_threads,
         offline_strict=offline_strict,
-        rec_fn=rec_fn,
+        rec_fn=_rec_single_rgb,
     )
     avg_conf = round(sum(ln.confidence for ln in ordered_lines) / len(ordered_lines), 4) if ordered_lines else 0.0
 
@@ -2017,8 +1752,6 @@ __all__ = [
     "build_rapidocr_params",
     "clear_local_ocr_engine_cache",
     "default_rapidocr_model_dir",
-    "deskew_image_bytes",
-    "estimate_skew_angle",
     "extract_scanned_table_grid",
     "get_local_ocr_engine",
     "map_layout_region_kind",

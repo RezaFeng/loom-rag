@@ -80,6 +80,12 @@ VisionBlockKind = Literal[
 _VISUAL_FOOTNOTE_LABELS: frozenset[str] = frozenset({"vision_footnote", "table_footnote", "image_footnote"})
 
 
+def _get_int_setting(settings: Any, key: str, default: int) -> int:
+    """读取整型配置项，仅在缺失或为 None 时回退默认值（保留合法 0 值）。"""
+    val = getattr(settings, key, None)
+    return int(default) if val is None else int(val)
+
+
 class VisionRoutingState(StrEnum):
     """视觉解析提供方五态路由状态枚举（含纯 CPU 本地 RapidOCR 兜底态）。"""
 
@@ -1723,17 +1729,17 @@ class VisionProviderRegistry:
             providers.append(
                 LocalRapidOCRProvider(
                     model_dir=str(getattr(settings, "VISION_LOCAL_OCR_MODEL_DIR", "") or ""),
-                    intra_threads=int(getattr(settings, "VISION_LOCAL_OCR_INTRA_THREADS", 2) or 2),
-                    inter_threads=int(getattr(settings, "VISION_LOCAL_OCR_INTER_THREADS", 1) or 1),
-                    max_concurrency=int(getattr(settings, "VISION_LOCAL_OCR_MAX_CONCURRENCY", 1) or 1),
+                    intra_threads=_get_int_setting(settings, "VISION_LOCAL_OCR_INTRA_THREADS", 2),
+                    inter_threads=_get_int_setting(settings, "VISION_LOCAL_OCR_INTER_THREADS", 1),
+                    max_concurrency=_get_int_setting(settings, "VISION_LOCAL_OCR_MAX_CONCURRENCY", 1),
                     offline_strict=bool(getattr(settings, "KB_OFFLINE_STRICT", False)),
                     layout_enabled=bool(getattr(settings, "VISION_LOCAL_OCR_LAYOUT_ENABLED", True)),
                     layout_model_path=str(getattr(settings, "PDF_ONNX_LAYOUT_MODEL_PATH", "") or ""),
                     table_model_dir=str(getattr(settings, "PDF_ONNX_TABLE_MODEL_DIR", "") or ""),
-                    det_area_budget=int(getattr(settings, "VISION_LOCAL_OCR_DET_AREA_BUDGET", DEFAULT_DET_AREA_BUDGET) or DEFAULT_DET_AREA_BUDGET),
-                    rec_area_budget=int(getattr(settings, "VISION_LOCAL_OCR_REC_AREA_BUDGET", DEFAULT_REC_AREA_BUDGET) or DEFAULT_REC_AREA_BUDGET),
-                    max_crops=int(getattr(settings, "VISION_LOCAL_OCR_MAX_CROPS", DEFAULT_MAX_CROPS) or DEFAULT_MAX_CROPS),
-                    page_deadline_ms=int(getattr(settings, "VISION_LOCAL_OCR_PAGE_DEADLINE_MS", DEFAULT_PAGE_DEADLINE_MS) or DEFAULT_PAGE_DEADLINE_MS),
+                    det_area_budget=_get_int_setting(settings, "VISION_LOCAL_OCR_DET_AREA_BUDGET", DEFAULT_DET_AREA_BUDGET),
+                    rec_area_budget=_get_int_setting(settings, "VISION_LOCAL_OCR_REC_AREA_BUDGET", DEFAULT_REC_AREA_BUDGET),
+                    max_crops=_get_int_setting(settings, "VISION_LOCAL_OCR_MAX_CROPS", DEFAULT_MAX_CROPS),
+                    page_deadline_ms=_get_int_setting(settings, "VISION_LOCAL_OCR_PAGE_DEADLINE_MS", DEFAULT_PAGE_DEADLINE_MS),
                 ),
             )
 
