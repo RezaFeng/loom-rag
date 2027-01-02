@@ -30,6 +30,7 @@ from app.documents.pdf_onnx import (
     resolve_layout_model_path,
     resolve_table_model_dir,
 )
+from app.utils import onnx_layout_table
 from tests.fixtures.pdf_builders import build_pdf_with_vector_table
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -308,13 +309,13 @@ def test_pr27_ac04_thread_caps_singleton_cache_and_offline_strict_fail_fast(tmp_
     monkeypatch.delenv("LYNXTSR_WEIGHTS", raising=False)
 
     # 默认缓存缺失时 offline_strict=True 抛错，False 返 None
-    monkeypatch.setattr(pdf_onnx, "_default_layout_model_path", lambda: missing_layout)
-    monkeypatch.setattr(pdf_onnx, "_default_table_model_dir", lambda: None)
+    monkeypatch.setattr(onnx_layout_table, "_default_layout_model_path", lambda: missing_layout)
+    monkeypatch.setattr(onnx_layout_table, "_default_table_model_dir", lambda: None)
     with pytest.raises(FileNotFoundError, match="PP_DOC_LAYOUTV2"):
         resolve_layout_model_path("", offline_strict=True)
     with pytest.raises(FileNotFoundError, match="LynxTSR"):
         resolve_table_model_dir("", offline_strict=True)
-    monkeypatch.setattr(pdf_onnx, "_default_layout_model_path", lambda: zero_layout)
+    monkeypatch.setattr(onnx_layout_table, "_default_layout_model_path", lambda: zero_layout)
     with pytest.raises(FileNotFoundError, match="PP_DOC_LAYOUTV2"):
         resolve_layout_model_path("", offline_strict=True)
     assert resolve_layout_model_path("", offline_strict=False) is None
@@ -361,8 +362,8 @@ def test_pr27_ac04_thread_caps_singleton_cache_and_offline_strict_fail_fast(tmp_
 
     clear_pdf_onnx_engine_cache()
     try:
-        monkeypatch.setattr(pdf_onnx, "RapidLayout", _FakeLayout)
-        monkeypatch.setattr(pdf_onnx, "TableReader", _FakeTableReader)
+        monkeypatch.setattr(onnx_layout_table, "RapidLayout", _FakeLayout)
+        monkeypatch.setattr(onnx_layout_table, "TableReader", _FakeTableReader)
         cpu_cap = max(1, os.cpu_count() or 1)
         eng1 = get_layout_engine(model_path=str(dummy_model), intra_threads=99, inter_threads=2, offline_strict=True)
         eng2 = get_layout_engine(model_path=str(dummy_model), intra_threads=99, inter_threads=2, offline_strict=True)

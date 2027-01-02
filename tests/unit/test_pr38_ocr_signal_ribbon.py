@@ -11,12 +11,11 @@ from pathlib import Path
 import numpy as np
 import onnxruntime as ort
 import rapidocr
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 from app.utils.image_ops import (
     SkewProbeResult,
     estimate_pil_skew_angle,
-    flatten_illumination_for_ocr,
     label_connected_components_8,
     probe_pil_skew_geometry,
 )
@@ -410,14 +409,23 @@ def test_pr38_ac02_skew_12_5_deg_with_vertical_interference_and_dual_polarity_re
     assert float(np.percentile(banner_luma, 97)) >= 215.0  # 白字高亮度保持
     assert float(np.percentile(banner_luma, 30)) <= 75.0  # 深蓝背景不被漂白
     assert float(np.percentile(banner_luma, 97) - np.percentile(banner_luma, 30)) >= 150.0
-    # 对照单极性除法 flatten_illumination_for_ocr：验证反白横幅不会被漂白成白块
-    raw_mixed_buf = io.BytesIO()
-    mixed_img.save(raw_mixed_buf, format="PNG")
-    legacy_flat_bytes = flatten_illumination_for_ocr(raw_mixed_buf.getvalue())
-    with Image.open(io.BytesIO(legacy_flat_bytes)) as legacy_img:
-        legacy_banner = np.asarray(legacy_img.convert("L"), dtype=np.float32)[15:105, 760:950]
+    # 对照经典单极性局部亮包络除法：验证反白横幅不会被双极性 Retinex 漂白成白块
+    gray_mixed = mixed_img.convert("L")
+    arr_mixed_g = np.asarray(gray_mixed, dtype=np.float32)
+    ds = max(1.0, min(4.0, max(mw, mh) / 360.0))
+    sw_d, sh_d = max(8, round(mw / ds)), max(8, round(mh / ds))
+    k_d = max(5, min(15, round(max(sw_d, sh_d) / 36) | 1))
+    bg_div = np.asarray(
+        gray_mixed.resize((sw_d, sh_d), resample=Image.Resampling.BILINEAR)
+        .filter(ImageFilter.MaxFilter(k_d))
+        .filter(ImageFilter.BoxBlur(max(2, k_d // 3)))
+        .resize((mw, mh), resample=Image.Resampling.BILINEAR),
+        dtype=np.float32,
+    )
+    single_polarity_div = np.clip((arr_mixed_g / np.maximum(bg_div, 12.0)) * 255.0, 0.0, 255.0)
+    legacy_banner = single_polarity_div[15:105, 760:950]
     dual_banner_plain = enhanced_mixed[15:105, 760:950]
-    # 远离文字的深蓝横幅纯色区：旧单极性除法会将其漂白到 >200，双极性 Retinex 严格保持深蓝
+    # 远离文字的深蓝横幅纯色区：单极性除法会将其漂白到 >180，双极性 Retinex 严格保持深蓝
     assert float(legacy_banner.mean()) > 180.0
     assert float(dual_banner_plain[:, :, 2].mean() - dual_banner_plain[:, :, 0].mean()) >= 75.0
     assert float(dual_banner_plain.mean()) < 90.0

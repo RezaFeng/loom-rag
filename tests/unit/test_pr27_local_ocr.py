@@ -28,7 +28,6 @@ from app.integrations.local_ocr import (
     REQUIRED_LOCAL_OCR_MODELS,
     LocalOcrLine,
     LocalOcrResult,
-    _sort_lines_reading_order,
     build_rapidocr_params,
     clear_local_ocr_engine_cache,
     deskew_image_bytes,
@@ -54,6 +53,7 @@ from app.integrations.vision_spi import (
 from app.schemas.system import ComponentHealthOut
 from app.services.document_service import submit_document
 from app.services.health_service import _evaluate_vision
+from app.utils.reading_order import OrderableBlock, sort_blocks_topological_reading_order
 
 _CJK_FONT_CANDIDATES: tuple[str, ...] = (
     "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
@@ -118,6 +118,14 @@ def _render_pdf_page_png(pdf_bytes: bytes, page_no: int) -> bytes | None:
         return buf.getvalue()
     finally:
         doc.close()
+
+
+def _order_lines_via_topological_sorter(lines: list[LocalOcrLine]) -> list[LocalOcrLine]:
+    """通过 PR39 正式拓扑阅读序入口对 LocalOcrLine 列表排序。"""
+    nodes = [OrderableBlock(block_id=f"line_{idx}", bbox=(ln.bbox[0], ln.bbox[1], ln.bbox[2], ln.bbox[3])) for idx, ln in enumerate(lines)]
+    ordered, _ = sort_blocks_topological_reading_order(nodes)
+    by_id = {f"line_{idx}": ln for idx, ln in enumerate(lines)}
+    return [by_id[nd.block_id] for nd in ordered]
 
 
 def _make_sample_ocr_result(text: str = "样本内容") -> LocalOcrResult:
@@ -259,7 +267,7 @@ def test_pr27_ac02_red_seal_fading_deskew_and_reading_order() -> None:
     right_1 = LocalOcrLine("右一", [560, 120, 920, 160], [[560, 120], [920, 120], [920, 160], [560, 160]], 0.98)
     right_2 = LocalOcrLine("右二", [560, 200, 920, 240], [[560, 200], [920, 200], [920, 240], [560, 240]], 0.98)
     footer = LocalOcrLine("页脚", [100, 900, 900, 940], [[100, 900], [900, 900], [900, 940], [100, 940]], 0.99)
-    ordered = _sort_lines_reading_order([footer, right_2, left_2, title_top_b, right_1, left_1, title_top_a])
+    ordered = _order_lines_via_topological_sorter([footer, right_2, left_2, title_top_b, right_1, left_1, title_top_a])
     assert [ln.text for ln in ordered] == ["页眉", "页眉", "左一", "左二", "右一", "右二", "页脚"]
 
 
@@ -626,7 +634,7 @@ def test_pr27_audit_regressions_local_ocr_and_routing() -> None:
         LocalOcrLine("甲方名称：", [60, 160, 220, 190], [[60, 160], [220, 160], [220, 190], [60, 190]], 0.99),
         LocalOcrLine("示例有限公司", [560, 158, 780, 188], [[560, 158], [780, 158], [780, 188], [560, 188]], 0.99),
     ]
-    assert [ln.text for ln in _sort_lines_reading_order(list(reversed(kv_lines)))] == [
+    assert [ln.text for ln in _order_lines_via_topological_sorter(list(reversed(kv_lines)))] == [
         "合同编号：",
         "HT-2027-01",
         "甲方名称：",
@@ -644,7 +652,7 @@ def test_pr27_audit_regressions_local_ocr_and_routing() -> None:
         LocalOcrLine("下右1", [580, 320, 920, 350], [[580, 320], [920, 320], [920, 350], [580, 350]], 0.99),
         LocalOcrLine("下右2", [580, 370, 920, 400], [[580, 370], [920, 370], [920, 400], [580, 400]], 0.99),
     ]
-    assert [ln.text for ln in _sort_lines_reading_order(mixed_blocks)] == [
+    assert [ln.text for ln in _order_lines_via_topological_sorter(mixed_blocks)] == [
         "上左1",
         "上左2",
         "上右1",
@@ -659,7 +667,7 @@ def test_pr27_audit_regressions_local_ocr_and_routing() -> None:
     # Y 抖动同行排序（右半句 y0 比左半句高 2px）
     jitter_left = LocalOcrLine("左侧文本", [60, 102, 260, 132], [[60, 102], [260, 102], [260, 132], [60, 132]], 0.99)
     jitter_right = LocalOcrLine("右侧文本", [310, 100, 500, 130], [[310, 100], [500, 100], [500, 130], [310, 130]], 0.99)
-    assert [ln.text for ln in _sort_lines_reading_order([jitter_right, jitter_left])] == ["左侧文本", "右侧文本"]
+    assert [ln.text for ln in _order_lines_via_topological_sorter([jitter_right, jitter_left])] == ["左侧文本", "右侧文本"]
 
     # P1-5: 0° 含表线+暗边直页不误旋到 ±10°；灰底老化纸（bg=185）倾斜 -6.5° 可准确检出
     straight_table = Image.new("RGB", (800, 1000), (255, 255, 255))
@@ -854,7 +862,7 @@ def test_pr27_antishadow_sparse_skew_detection() -> None:
 
 
 def test_pr27_on_demand_illumination_flattening_retry() -> None:
-    """加餐A: 极淡/暗拍漏检扫描件自动触发去阴影重试并恢复识别，清晰图/空白图/劣化重试不触发替换。"""
+    """PR39 物理前检双极性 Retinex：暗拍与强阴影页单次前检触发恢复识别，清晰图/空白图/低置信清晰图不触发多余增强或旧重试。"""
     import numpy as np
 
     font = _load_cjk_font(34)
@@ -870,18 +878,21 @@ def test_pr27_on_demand_illumination_flattening_retry() -> None:
         td.text((50, 60 + idx * 100), text, fill=255, font=font)
     mask = np.asarray(txt_mask, dtype=np.float32) / 255.0
 
-    # 1. 真实 RapidOCR：极淡扫描件 (bg=245, ink=238) 与极暗扫描件 (bg=26, ink=19)
-    engine = get_local_ocr_engine(offline_strict=True)
-    for bg_val, ink_delta in ((245.0, 7.0), (26.0, 7.0)):
-        arr = np.clip(bg_val - ink_delta * mask, 0.0, 255.0).astype(np.uint8)
-        buf = io.BytesIO()
-        Image.fromarray(arr, mode="L").convert("RGB").save(buf, format="PNG")
-        raw_png = buf.getvalue()
+    # 1. 真实 RapidOCR：暗拍低对比扫描件 (bg=55, ink=40) 与强对角阴影梯度扫描件 -> 物理前检直接触发双极性 Retinex 并完整恢复
+    dark_arr = np.clip(55.0 - 15.0 * mask, 0.0, 255.0).astype(np.uint8)
+    dark_buf = io.BytesIO()
+    Image.fromarray(dark_arr, mode="L").convert("RGB").save(dark_buf, format="PNG")
+    dark_png = dark_buf.getvalue()
 
-        raw_direct = engine(raw_png)
-        assert not getattr(raw_direct, "txts", None)
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    diag_bg = 245.0 - 175.0 * (0.5 * xx / float(w - 1) + 0.5 * yy / float(h - 1))
+    shadow_arr = np.clip(diag_bg - 35.0 * mask, 10.0, 255.0).astype(np.uint8)
+    shadow_buf = io.BytesIO()
+    Image.fromarray(shadow_arr, mode="L").convert("RGB").save(shadow_buf, format="PNG")
+    shadow_png = shadow_buf.getvalue()
 
-        recovered = run_local_ocr(raw_png, offline_strict=True)
+    for sample_png in (dark_png, shadow_png):
+        recovered = run_local_ocr(sample_png, offline_strict=True)
         assert recovered.illumination_flattened is True
         assert recovered.confidence >= 0.8
         joined = "".join(ln.text for ln in recovered.lines)
@@ -889,7 +900,7 @@ def test_pr27_on_demand_illumination_flattening_retry() -> None:
         assert "2027" in joined
         assert "98.5%" in joined
 
-    # 2. 清晰正常图：引擎仅调用一次，不触发去阴影重试
+    # 2. 清晰正常图：物理前检不触发 Retinex，引擎仅调用一次
     crisp_png = _render_chinese_scan_png(["清晰正常文档"])
     crisp_calls = 0
 
@@ -908,7 +919,7 @@ def test_pr27_on_demand_illumination_flattening_retry() -> None:
     assert crisp_calls == 1
     assert crisp_res.illumination_flattened is False
 
-    # 3. 纯白空白图：flatten_illumination_for_ocr 返回原字节，引擎仅调用一次
+    # 3. 纯白空白图：物理前检恒等直通，引擎仅调用一次
     blank_buf = io.BytesIO()
     Image.new("RGB", (400, 300), (255, 255, 255)).save(blank_buf, format="PNG")
     blank_png = blank_buf.getvalue()
@@ -926,28 +937,22 @@ def test_pr27_on_demand_illumination_flattening_retry() -> None:
     assert blank_res.illumination_flattened is False
     assert blank_res.lines == ()
 
-    # 4. 首轮低置信度但重试更差（字数更少/分数更低）：保留首轮结果，不接受替换
-    degraded_calls = 0
+    # 4. 清晰图即使识别置信度仅 0.60，也不再触发已退役的 avg_conf < 0.72 幸存者偏差二次重试
+    low_conf_calls = 0
 
-    class _WorseRetrySpy:
+    class _LowConfCleanSpy:
         def __call__(self, _img_bytes: bytes) -> Any:
-            nonlocal degraded_calls
-            degraded_calls += 1
-            if degraded_calls == 1:
-                return type(
-                    "_Out",
-                    (),
-                    {"boxes": [[[20, 20], [400, 20], [400, 60], [20, 60]]], "txts": ["首轮识别完整文本"], "scores": [0.60]},
-                )()
+            nonlocal low_conf_calls
+            low_conf_calls += 1
             return type(
                 "_Out",
                 (),
-                {"boxes": [[[20, 20], [180, 20], [180, 60], [20, 60]]], "txts": ["残缺"], "scores": [0.55]},
+                {"boxes": [[[20, 20], [400, 20], [400, 60], [20, 60]]], "txts": ["首轮识别完整文本"], "scores": [0.60]},
             )()
 
-    with patch("app.integrations.local_ocr.get_local_ocr_engine", return_value=_WorseRetrySpy()):
+    with patch("app.integrations.local_ocr.get_local_ocr_engine", return_value=_LowConfCleanSpy()):
         kept_res = run_local_ocr(crisp_png)
-    assert degraded_calls == 2
+    assert low_conf_calls == 1
     assert kept_res.illumination_flattened is False
     assert [ln.text for ln in kept_res.lines] == ["首轮识别完整文本"]
     assert kept_res.confidence == 0.6

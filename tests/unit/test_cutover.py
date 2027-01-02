@@ -109,6 +109,14 @@ RETIRED = {
     "DifyRetrievalIn",
     "DifyRecordOut",
     "DifyRetrievalOut",
+    "_ILLUMINATION_RETRY_CONF_THRESHOLD",
+    "_ILLUMINATION_RETRY_MIN_EMPTY_CONF",
+    "_should_accept_illumination_retry",
+    "_find_vertical_gutter",
+    "_sort_lines_reading_order",
+    "_group_visual_bands",
+    "_sort_visual_lines",
+    "flatten_illumination_for_ocr",
 }
 WORKER_ENTRIES = {"execute_claimed_ingest_run", "execute_ingest_job", "run_ingest_task"}
 
@@ -491,6 +499,14 @@ def test_no_retired_paths() -> None:
         ("app/integrations/model_gateway.py", "HARD_RERANK_BUDGET_MS = 450"),
         ("app/integrations/__init__.py", "from app.integrations.model_gateway import HARD_RERANK_BUDGET_MS"),
         ("app/retrieval/rerank_multihop.py", "_MAX_REMOTE_RERANK_DOC_CHARS = 1200"),
+        ("app/integrations/local_ocr.py", "_ILLUMINATION_RETRY_CONF_THRESHOLD = 0.72"),
+        ("app/integrations/local_ocr.py", "_ILLUMINATION_RETRY_MIN_EMPTY_CONF = 0.55"),
+        ("app/integrations/local_ocr.py", "def _should_accept_illumination_retry(a, b, c, d): return False"),
+        ("app/integrations/local_ocr.py", "def _find_vertical_gutter(lines): return None"),
+        ("app/integrations/local_ocr.py", "def _sort_lines_reading_order(lines): return lines"),
+        ("app/integrations/local_ocr.py", "def _group_visual_bands(lines): return []"),
+        ("app/integrations/local_ocr.py", "def _sort_visual_lines(lines): return lines"),
+        ("app/utils/image_ops.py", "def flatten_illumination_for_ocr(image_bytes): return image_bytes"),
     ],
 )
 def test_reintroduced_paths_are_detected(path: str, source: str) -> None:

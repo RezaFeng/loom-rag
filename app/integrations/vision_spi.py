@@ -30,7 +30,15 @@ from pydantic import BaseModel, Field, ValidationError
 
 from app.core.custom_exception import CustomException, QoSDeferred, QoSWeightError
 from app.core.enums import BBoxPrecision, CircuitCompartment, CircuitState, QoSPriority, VisionProviderKind
-from app.integrations.local_ocr import DEFAULT_LOCAL_OCR_MODEL_VER, LocalOcrResult, run_local_ocr
+from app.integrations.local_ocr import (
+    DEFAULT_DET_AREA_BUDGET,
+    DEFAULT_LOCAL_OCR_MODEL_VER,
+    DEFAULT_MAX_CROPS,
+    DEFAULT_PAGE_DEADLINE_MS,
+    DEFAULT_REC_AREA_BUDGET,
+    LocalOcrResult,
+    run_local_ocr,
+)
 from app.integrations.model_gateway import ModelGatewayClient, ModelGatewayError
 from app.integrations.qos import WEIGHT_TEXT_UNIT, WEIGHT_VLM_ELEMENT, WEIGHT_VLM_PAGE, LeaseToken, QoSGovernor
 from app.integrations.storage import RustFSClient
@@ -1288,6 +1296,19 @@ class QwenVlmFallbackProvider:
         )
 
 
+_LOCAL_OCR_BLOCK_KINDS: frozenset[str] = frozenset(
+    {"heading", "paragraph", "table", "formula", "seal", "chart", "figure", "caption", "toc", "furniture"},
+)
+
+
+def _normalize_local_ocr_block_kind(raw_kind: str) -> VisionBlockKind:
+    """将本地 OCR 版面块类型规整为合法的 ``VisionBlockKind`` 字面量。"""
+    cleaned = raw_kind.strip().lower()
+    if cleaned in _LOCAL_OCR_BLOCK_KINDS:
+        return cleaned  # type: ignore[return-value]
+    return "paragraph"
+
+
 class LocalRapidOCRProvider:
     """本地纯 ONNX Runtime CPU RapidOCR 兜底算子（严格 GPU 互斥、无 OpenVINO、独立分舱与有界并发）。"""
 
@@ -1304,6 +1325,13 @@ class LocalRapidOCRProvider:
         inter_threads: int = 1,
         max_concurrency: int = 1,
         offline_strict: bool = True,
+        layout_enabled: bool = True,
+        layout_model_path: str = "",
+        table_model_dir: str = "",
+        det_area_budget: int = DEFAULT_DET_AREA_BUDGET,
+        rec_area_budget: int = DEFAULT_REC_AREA_BUDGET,
+        max_crops: int = DEFAULT_MAX_CROPS,
+        page_deadline_ms: int = DEFAULT_PAGE_DEADLINE_MS,
         ocr_runner: LocalOcrRunner | None = None,
     ) -> None:
         """初始化本地 CPU RapidOCR 提供方，使用 ``threading.BoundedSemaphore`` 避免跨事件循环绑定。"""
@@ -1313,6 +1341,13 @@ class LocalRapidOCRProvider:
         self.inter_threads = max(1, int(inter_threads))
         self.max_concurrency = max(1, int(max_concurrency))
         self.offline_strict = bool(offline_strict)
+        self.layout_enabled = bool(layout_enabled)
+        self.layout_model_path = layout_model_path.strip()
+        self.table_model_dir = table_model_dir.strip()
+        self.det_area_budget = max(1024, int(det_area_budget))
+        self.rec_area_budget = max(48 * 32, int(rec_area_budget))
+        self.max_crops = max(0, int(max_crops))
+        self.page_deadline_ms = max(1, int(page_deadline_ms))
         self._ocr_runner = ocr_runner
         self._semaphore = threading.BoundedSemaphore(self.max_concurrency)
 
@@ -1342,6 +1377,13 @@ class LocalRapidOCRProvider:
                 fade_red_seal=fade_red_seal,
                 has_red_seal=has_red_seal,
                 needs_deskew=needs_deskew,
+                layout_enabled=self.layout_enabled,
+                layout_model_path=self.layout_model_path,
+                table_model_dir=self.table_model_dir,
+                det_area_budget=self.det_area_budget,
+                rec_area_budget=self.rec_area_budget,
+                max_crops=self.max_crops,
+                page_deadline_ms=self.page_deadline_ms,
             )
 
     async def parse_page(
@@ -1381,24 +1423,43 @@ class LocalRapidOCRProvider:
         except Exception as exc:
             raise VisionProviderError(f"本地 CPU RapidOCR 推理失败: {exc}") from exc
 
-        blocks = [
-            VisionBlock(
-                kind="paragraph",
-                text=line.text,
-                bbox=list(line.bbox),
-                polygon=[list(pt) for pt in line.polygon],
-                confidence=max(0.0, min(1.0, float(line.confidence))),
-            )
-            for line in ocr_result.lines
-            if line.text.strip()
-        ]
+        if ocr_result.blocks:
+            blocks = [
+                VisionBlock(
+                    kind=_normalize_local_ocr_block_kind(blk.kind),
+                    text=blk.text,
+                    html=blk.html,
+                    table_rows=[list(row) for row in blk.table_rows],
+                    table_span_meta=dict(blk.table_span_meta) if blk.table_span_meta is not None else None,
+                    bbox=list(blk.bbox),
+                    polygon=[list(pt) for pt in blk.polygon],
+                    level=max(0, min(6, int(blk.level))),
+                    title=blk.title,
+                    confidence=max(0.0, min(1.0, float(blk.confidence))),
+                )
+                for blk in ocr_result.blocks
+                if blk.text.strip() or blk.table_rows or blk.html.strip()
+            ]
+        else:
+            blocks = [
+                VisionBlock(
+                    kind="paragraph",
+                    text=line.text,
+                    bbox=list(line.bbox),
+                    polygon=[list(pt) for pt in line.polygon],
+                    confidence=max(0.0, min(1.0, float(line.confidence))),
+                )
+                for line in ocr_result.lines
+                if line.text.strip()
+            ]
+        blocks = _link_captions_to_group_bboxes(blocks)
         confidence = max(0.0, min(1.0, float(ocr_result.confidence))) if blocks else 0.0
         return VisionPageResult(
             page_no=page_no,
             blocks=blocks,
             bbox_precision=BBoxPrecision.EXACT_ELEMENT,
             confidence=confidence,
-            degraded=False,
+            degraded=bool(ocr_result.budget_degraded),
             provider_kind=VisionProviderKind.LOCAL_OCR,
             cached=False,
         )
@@ -1666,6 +1727,13 @@ class VisionProviderRegistry:
                     inter_threads=int(getattr(settings, "VISION_LOCAL_OCR_INTER_THREADS", 1) or 1),
                     max_concurrency=int(getattr(settings, "VISION_LOCAL_OCR_MAX_CONCURRENCY", 1) or 1),
                     offline_strict=bool(getattr(settings, "KB_OFFLINE_STRICT", False)),
+                    layout_enabled=bool(getattr(settings, "VISION_LOCAL_OCR_LAYOUT_ENABLED", True)),
+                    layout_model_path=str(getattr(settings, "PDF_ONNX_LAYOUT_MODEL_PATH", "") or ""),
+                    table_model_dir=str(getattr(settings, "PDF_ONNX_TABLE_MODEL_DIR", "") or ""),
+                    det_area_budget=int(getattr(settings, "VISION_LOCAL_OCR_DET_AREA_BUDGET", DEFAULT_DET_AREA_BUDGET) or DEFAULT_DET_AREA_BUDGET),
+                    rec_area_budget=int(getattr(settings, "VISION_LOCAL_OCR_REC_AREA_BUDGET", DEFAULT_REC_AREA_BUDGET) or DEFAULT_REC_AREA_BUDGET),
+                    max_crops=int(getattr(settings, "VISION_LOCAL_OCR_MAX_CROPS", DEFAULT_MAX_CROPS) or DEFAULT_MAX_CROPS),
+                    page_deadline_ms=int(getattr(settings, "VISION_LOCAL_OCR_PAGE_DEADLINE_MS", DEFAULT_PAGE_DEADLINE_MS) or DEFAULT_PAGE_DEADLINE_MS),
                 ),
             )
 
