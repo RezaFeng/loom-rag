@@ -117,6 +117,8 @@ RETIRED = {
     "_group_visual_bands",
     "_sort_visual_lines",
     "flatten_illumination_for_ocr",
+    "_resolve_target_kb_ids",
+    "surviving_host_uids",
 }
 WORKER_ENTRIES = {"execute_claimed_ingest_run", "execute_ingest_job", "run_ingest_task"}
 
@@ -507,6 +509,8 @@ def test_no_retired_paths() -> None:
         ("app/integrations/local_ocr.py", "def _group_visual_bands(lines): return []"),
         ("app/integrations/local_ocr.py", "def _sort_visual_lines(lines): return lines"),
         ("app/utils/image_ops.py", "def flatten_illumination_for_ocr(image_bytes): return image_bytes"),
+        ("app/services/mcp_service.py", "def _resolve_target_kb_ids(requested_kb_ids): return []"),
+        ("app/services/mcp_service.py", "surviving_host_uids: set[str] = set()"),
     ],
 )
 def test_reintroduced_paths_are_detected(path: str, source: str) -> None:

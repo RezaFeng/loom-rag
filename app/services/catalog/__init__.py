@@ -7,6 +7,7 @@
 from app.services.catalog.service import (
     create_directory_node,
     create_knowledge_base,
+    discover_tenant_kb_ids_bounded,
     get_kb_directories,
     list_knowledge_bases,
     save_kb_directories,
@@ -16,6 +17,7 @@ from app.services.catalog.service import (
 __all__ = [
     "create_directory_node",
     "create_knowledge_base",
+    "discover_tenant_kb_ids_bounded",
     "get_kb_directories",
     "list_knowledge_bases",
     "save_kb_directories",

@@ -14,6 +14,7 @@ import re
 import secrets
 import time
 from collections.abc import AsyncIterator, Mapping
+from dataclasses import dataclass
 from typing import Any
 
 from pydantic import ValidationError
@@ -60,8 +61,8 @@ from app.schemas.mcp import (
     McpVerifyProcessArgs,
     get_mcp_tool_descriptors,
 )
-from app.services.catalog import list_knowledge_bases
-from app.services.evidence.search import execute_retrieval
+from app.services.catalog import discover_tenant_kb_ids_bounded, list_knowledge_bases
+from app.services.evidence.search import execute_multi_kb_retrieval
 from app.services.evidence.tables import query_structured_table
 from app.services.evidence.visibility import (
     VisibleDocumentRef,
@@ -317,44 +318,117 @@ def decode_and_verify_read_cursor(
     return payload
 
 
+@dataclass(frozen=True, slots=True)
+class McpConnectionScope:
+    """MCP 连接层三集合授权代数中的连接作用域（显式区分授权集 A 与连接限定集 C）。"""
+
+    default_kb_id: str
+    scoped_kb_ids: tuple[str, ...] | None
+    authorized_kb_ids: frozenset[str]
+    is_wildcard: bool
+    has_explicit_single_kb: bool = False
+
+
 def resolve_mcp_request_kb_scope(
     *,
     default_kb_id: str,
     authorized_kb_ids: frozenset[str],
     auth_mode: AuthMode,
     has_explicit_authorized_header: bool,
+    has_explicit_single_kb: bool = False,
     query_kb_id: str | None = None,
     query_kb_ids: str | None = None,
-) -> tuple[str, frozenset[str]]:
-    """解析 MCP URL 查询参数（?kb_id= / ?kb_ids=）并在严格鉴权边界内收窄或绑定目标知识库。"""
-    raw_items: list[str] = []
-    if query_kb_ids is not None and query_kb_ids.strip():
-        raw_items = [item.strip() for item in query_kb_ids.split(",") if item.strip()]
-    elif query_kb_id is not None and query_kb_id.strip():
-        raw_items = [query_kb_id.strip()]
-
-    if not raw_items:
-        return (default_kb_id, authorized_kb_ids)
-
-    deduped: list[str] = []
-    seen: set[str] = set()
-    for item in raw_items:
-        if item != "*" and len(item) > 64:
+) -> McpConnectionScope:
+    """解析 MCP URL 查询参数（?kb_id= / ?kb_ids=），构造严格满足 ``C ⊆ A`` 的连接作用域。"""
+    single_items: list[str] | None = None
+    if query_kb_id is not None:
+        cleaned_single = query_kb_id.strip()
+        if not cleaned_single:
+            raise CustomException(
+                status_code=400,
+                detail="查询参数 kb_id 不能为空或全空白",
+                custom_code=40001,
+            )
+        if cleaned_single != "*" and len(cleaned_single) > 64:
             raise CustomException(
                 status_code=400,
                 detail="租户标识或知识库标识长度超过 64 字符限制",
                 custom_code=40002,
             )
-        if item not in seen:
-            seen.add(item)
-            deduped.append(item)
+        single_items = [cleaned_single]
 
+    multi_items: list[str] | None = None
+    if query_kb_ids is not None:
+        parsed_multi: list[str] = []
+        seen_multi: set[str] = set()
+        for raw_part in query_kb_ids.split(","):
+            cleaned_part = raw_part.strip()
+            if not cleaned_part:
+                continue
+            if cleaned_part != "*" and len(cleaned_part) > 64:
+                raise CustomException(
+                    status_code=400,
+                    detail="租户标识或知识库标识长度超过 64 字符限制",
+                    custom_code=40002,
+                )
+            if cleaned_part not in seen_multi:
+                seen_multi.add(cleaned_part)
+                parsed_multi.append(cleaned_part)
+        if not parsed_multi:
+            raise CustomException(
+                status_code=400,
+                detail="查询参数 kb_ids 不能为空或全空白",
+                custom_code=40001,
+            )
+        if "*" in seen_multi and len(seen_multi) > 1:
+            raise CustomException(
+                status_code=400,
+                detail="查询参数 kb_ids 禁止同时混传通配符 * 与具体知识库标识",
+                custom_code=40001,
+            )
+        multi_items = parsed_multi
+
+    if single_items is not None and multi_items is not None and set(single_items) != set(multi_items):
+        raise CustomException(
+            status_code=400,
+            detail="查询参数 kb_id 与 kb_ids 指定的知识库集合存在冲突",
+            custom_code=40001,
+        )
+
+    deduped = multi_items if multi_items is not None else (single_items or [])
     allow_dev_expand = auth_mode == AuthMode.DEV_PASSTHROUGH and not has_explicit_authorized_header
 
-    if "*" in deduped:
+    if not deduped:
+        return McpConnectionScope(
+            default_kb_id=default_kb_id,
+            scoped_kb_ids=None,
+            authorized_kb_ids=authorized_kb_ids,
+            is_wildcard=("*" in authorized_kb_ids),
+            has_explicit_single_kb=has_explicit_single_kb,
+        )
+
+    if deduped == ["*"]:
         if allow_dev_expand:
-            return (default_kb_id, frozenset({"*"}))
-        return (default_kb_id, authorized_kb_ids)
+            return McpConnectionScope(
+                default_kb_id=default_kb_id,
+                scoped_kb_ids=None,
+                authorized_kb_ids=frozenset({"*"}),
+                is_wildcard=True,
+                has_explicit_single_kb=False,
+            )
+        if "*" not in authorized_kb_ids:
+            raise CustomException(
+                status_code=403,
+                detail="当前连接未获通配知识库访问授权",
+                custom_code=40301,
+            )
+        return McpConnectionScope(
+            default_kb_id=default_kb_id,
+            scoped_kb_ids=None,
+            authorized_kb_ids=authorized_kb_ids,
+            is_wildcard=True,
+            has_explicit_single_kb=False,
+        )
 
     if not allow_dev_expand:
         for target in deduped:
@@ -365,7 +439,14 @@ def resolve_mcp_request_kb_scope(
                     custom_code=40301,
                 )
 
-    return (deduped[0], frozenset(deduped))
+    canonical_scoped = tuple(sorted(deduped))
+    return McpConnectionScope(
+        default_kb_id=deduped[0],
+        scoped_kb_ids=canonical_scoped,
+        authorized_kb_ids=frozenset(canonical_scoped),
+        is_wildcard=False,
+        has_explicit_single_kb=(len(canonical_scoped) == 1),
+    )
 
 
 def _resolve_target_kb_id(
@@ -385,35 +466,134 @@ def _resolve_target_kb_id(
     return target
 
 
-def _resolve_target_kb_ids(
+async def _resolve_search_target_kb_ids(
+    db: AsyncSession,
     *,
+    tenant_id: str,
     requested_kb_ids: list[str] | None,
-    default_kb_id: str,
-    authorized_kb_ids: frozenset[str],
-) -> list[str]:
-    """校验并返回去重后的目标知识库标识列表。"""
-    if not requested_kb_ids:
-        return [_resolve_target_kb_id(requested_kb_id=None, default_kb_id=default_kb_id, authorized_kb_ids=authorized_kb_ids)]
+    connection_scope: McpConnectionScope,
+    settings: BaseConfig,
+) -> tuple[str, ...]:
+    """按三集合授权代数 ``T ⊆ C ⊆ A`` 解析并按字典序规范化 ``kb_search`` 目标知识库元组。"""
+    effective_limit = min(16, max(1, int(getattr(settings, "MCP_WILDCARD_MAX_KBS", 16))))
 
-    resolved: list[str] = []
-    seen: set[str] = set()
-    for raw_kb in requested_kb_ids:
-        cleaned = str(raw_kb).strip()
-        if not cleaned:
-            continue
-        if "*" not in authorized_kb_ids and cleaned not in authorized_kb_ids:
-            raise CustomException(
-                status_code=403,
-                detail=f"当前请求未获目标知识库访问授权: kb_id={cleaned}",
-                custom_code=40301,
+    if requested_kb_ids is not None:
+        if len(requested_kb_ids) == 0:
+            raise McpInvalidParamsError(
+                "kb_ids 不能为空列表；省略 kb_ids 将继承当前连接作用域",
+                error_code="INVALID_KB_IDS",
             )
-        if cleaned not in seen:
-            seen.add(cleaned)
-            resolved.append(cleaned)
+        if len(requested_kb_ids) > 16:
+            raise McpInvalidParamsError(
+                "kb_ids 元素数量不能超过 16 个，请先调用 kb_list_kbs 收窄范围",
+                error_code="INVALID_KB_IDS",
+                data={"max_kbs": 16, "suggested_tool": "kb_list_kbs"},
+            )
 
-    if not resolved:
-        return [_resolve_target_kb_id(requested_kb_id=None, default_kb_id=default_kb_id, authorized_kb_ids=authorized_kb_ids)]
-    return resolved
+        cleaned_items: list[str] = []
+        seen: set[str] = set()
+        for raw_kb in requested_kb_ids:
+            cleaned = str(raw_kb).strip()
+            if not cleaned:
+                raise McpInvalidParamsError(
+                    "kb_ids 禁止包含空白知识库标识",
+                    error_code="INVALID_KB_IDS",
+                )
+            if cleaned != "*" and len(cleaned) > 64:
+                raise McpInvalidParamsError(
+                    "知识库标识长度不能超过 64 字符",
+                    error_code="INVALID_KB_IDS",
+                )
+            if cleaned not in seen:
+                seen.add(cleaned)
+                cleaned_items.append(cleaned)
+
+        if "*" in seen and len(seen) > 1:
+            raise McpInvalidParamsError(
+                "kb_ids 禁止同时混传通配符 * 与具体知识库标识",
+                error_code="INVALID_KB_IDS",
+            )
+
+        if seen == {"*"}:
+            if not connection_scope.is_wildcard:
+                raise CustomException(
+                    status_code=403,
+                    detail="当前连接未获通配知识库访问授权",
+                    custom_code=40301,
+                )
+            discovered_ids, has_more = await discover_tenant_kb_ids_bounded(
+                db,
+                tenant_id=tenant_id,
+                limit=effective_limit,
+            )
+            if has_more:
+                raise McpInvalidParamsError(
+                    f"当前租户知识库数量超过通配检索上限（{effective_limit}），请先调用 kb_list_kbs 查看可用知识库并显式传入 kb_ids",
+                    error_code="TOO_MANY_KBS",
+                    data={"max_kbs": effective_limit, "suggested_tool": "kb_list_kbs"},
+                )
+            return discovered_ids
+
+        allowed_c = frozenset(connection_scope.scoped_kb_ids) if connection_scope.scoped_kb_ids is not None else connection_scope.authorized_kb_ids
+        for kid in cleaned_items:
+            if "*" not in allowed_c and kid not in allowed_c:
+                raise CustomException(
+                    status_code=403,
+                    detail=f"当前请求未获目标知识库访问授权: kb_id={kid}",
+                    custom_code=40301,
+                )
+            if "*" not in connection_scope.authorized_kb_ids and kid not in connection_scope.authorized_kb_ids:
+                raise CustomException(
+                    status_code=403,
+                    detail=f"当前请求未获目标知识库访问授权: kb_id={kid}",
+                    custom_code=40301,
+                )
+        return tuple(sorted(seen))
+
+    # 省略 kb_ids：① 连接显式收窄为具体集合 C -> T = C
+    if connection_scope.scoped_kb_ids is not None:
+        canonical_c = tuple(sorted(set(connection_scope.scoped_kb_ids)))
+        if len(canonical_c) > effective_limit:
+            raise McpInvalidParamsError(
+                f"连接限定的知识库数量超过单次检索上限（{effective_limit}），请先调用 kb_list_kbs 并显式传入 kb_ids 子集",
+                error_code="TOO_MANY_KBS",
+                data={"max_kbs": effective_limit, "suggested_tool": "kb_list_kbs"},
+            )
+        return canonical_c
+
+    # 省略 kb_ids：② 通配 * -> LIMIT effective_limit + 1 有界发现（0 库返回空，超限引导 kb_list_kbs）
+    if connection_scope.is_wildcard or "*" in connection_scope.authorized_kb_ids:
+        discovered_ids, has_more = await discover_tenant_kb_ids_bounded(
+            db,
+            tenant_id=tenant_id,
+            limit=effective_limit,
+        )
+        if has_more:
+            raise McpInvalidParamsError(
+                f"当前租户知识库数量超过通配检索上限（{effective_limit}），请先调用 kb_list_kbs 查看可用知识库并显式传入 kb_ids",
+                error_code="TOO_MANY_KBS",
+                data={"max_kbs": effective_limit, "suggested_tool": "kb_list_kbs"},
+            )
+        return discovered_ids
+
+    # 省略 kb_ids：③ 无连接收窄且 A 为多具体库集合（且未绑定单库）-> T = A
+    if not connection_scope.has_explicit_single_kb and len(connection_scope.authorized_kb_ids) > 1:
+        canonical_a = tuple(sorted(connection_scope.authorized_kb_ids))
+        if len(canonical_a) > effective_limit:
+            raise McpInvalidParamsError(
+                f"已授权知识库数量超过单次检索上限（{effective_limit}），请先调用 kb_list_kbs 并显式传入 kb_ids 子集",
+                error_code="TOO_MANY_KBS",
+                data={"max_kbs": effective_limit, "suggested_tool": "kb_list_kbs"},
+            )
+        return canonical_a
+
+    # 省略 kb_ids：④ 单库凭据 / 单库头 / 单元素 A -> {default_kb_id}
+    single_kb = _resolve_target_kb_id(
+        requested_kb_id=None,
+        default_kb_id=connection_scope.default_kb_id,
+        authorized_kb_ids=connection_scope.authorized_kb_ids,
+    )
+    return (single_kb,)
 
 
 async def _load_accessible_document(
@@ -838,28 +1018,46 @@ async def execute_mcp_search(
     authorized_kb_ids: frozenset[str],
     allow_historical: bool,
     args: McpSearchArgs,
+    connection_scope: McpConnectionScope | None = None,
+    principal_id: str | None = None,
     storage_client: RustFSClient | None = None,
     vector_store: HybridVectorStore | None = None,
     model_gateway: ModelGatewayClient | None = None,
     settings: BaseConfig | None = None,
 ) -> dict[str, Any]:
-    """执行 MCP ``kb_search`` 工具：委托 ``execute_retrieval`` 并强制硬卡 ``<= 3500`` Token 预算。"""
-    if not args.kb_ids and "*" in authorized_kb_ids:
-        discovered_kbs = await list_knowledge_bases(
-            db,
-            tenant_id=tenant_id,
-            authorized_kb_ids=authorized_kb_ids,
-        )
-        discovered_ids = [str(item["kb_id"]) for item in discovered_kbs if item.get("kb_id")]
-        target_kb_ids = discovered_ids or [default_kb_id]
-    else:
-        target_kb_ids = _resolve_target_kb_ids(
-            requested_kb_ids=args.kb_ids,
-            default_kb_id=default_kb_id,
-            authorized_kb_ids=authorized_kb_ids,
-        )
+    """执行 MCP ``kb_search`` 工具：按 ``T ⊆ C ⊆ A`` 解析目标库并委托统一跨库检索用例，硬卡 ``<= 3500`` Token。"""
+    cfg = settings or get_config()
+    effective_scope = connection_scope or McpConnectionScope(
+        default_kb_id=default_kb_id,
+        scoped_kb_ids=None,
+        authorized_kb_ids=authorized_kb_ids,
+        is_wildcard=("*" in authorized_kb_ids),
+    )
+    target_kb_ids = await _resolve_search_target_kb_ids(
+        db,
+        tenant_id=tenant_id,
+        requested_kb_ids=args.kb_ids,
+        connection_scope=effective_scope,
+        settings=cfg,
+    )
     effective_top_k = min(max(1, int(args.top_k)), KB_SEARCH_MAX_TOP_K)
     effective_max_tokens = min(max(1, int(args.max_tokens)), KB_SEARCH_MAX_TOKENS_CAP)
+
+    if not target_kb_ids:
+        return {
+            "query": args.query,
+            "kb_ids": [],
+            "hits": [],
+            "amends_notices": [],
+            "facets": {},
+            "citations": [],
+            "certified_terms": [],
+            "matched_processes": [],
+            "total_tokens": 0,
+            "max_tokens": effective_max_tokens,
+            "truncated": False,
+            "degraded": False,
+        }
 
     merged_tag_filters = [item.strip() for item in args.tag_filters if item.strip()]
     filter_year: int | None = None
@@ -877,94 +1075,54 @@ async def execute_mcp_search(
             filter_year = raw_year
         raw_std = args.filters.get("std_code")
         if isinstance(raw_std, str) and raw_std.strip():
-            filter_std_code = raw_std.strip().lower()
+            filter_std_code = raw_std.strip()
 
-    has_post_filter = filter_year is not None or filter_std_code is not None
-    fetch_top_k = min(max(effective_top_k * 3, 20), 30) if has_post_filter else effective_top_k
-
-    combined_entries: list[tuple[dict[str, Any], dict[str, Any], str]] = []
-    merged_facets: dict[str, int] = {}
-    any_degraded = False
-
-    for kb_id in target_kb_ids:
-        retrieval_result = await execute_retrieval(
-            db,
-            tenant_id=tenant_id,
-            kb_id=kb_id,
-            query=args.query,
-            profile=args.profile,
-            top_k=fetch_top_k,
-            include_abolished=args.include_abolished,
-            allow_historical=allow_historical,
-            tag_filters=merged_tag_filters,
-            debug_trace=False,
-            storage_client=storage_client,
-            vector_store=vector_store,
-            model_gateway=model_gateway,
-            settings=settings,
-        )
-        meta = retrieval_result.get("_meta") or {}
-        if bool(meta.get("degraded", False)):
-            any_degraded = True
-        citation_map = index_citations_by_ref_id(meta.get("citations"), copy_items=True)
-
-        for facet_key, count in (retrieval_result.get("facets") or {}).items():
-            merged_facets[str(facet_key)] = merged_facets.get(str(facet_key), 0) + int(count)
-
-        for ev in retrieval_result.get("evidences") or []:
-            if not isinstance(ev, dict):
-                continue
-            ref_id = str(ev.get("ref_id") or "")
-            citation = dict(citation_map.get(ref_id, {}))
-            combined_entries.append((dict(ev), citation, kb_id))
-
-    if has_post_filter:
-        surviving_host_uids: set[str] = set()
-        non_amend_kept: list[tuple[dict[str, Any], dict[str, Any], str]] = []
-        amend_candidates: list[tuple[dict[str, Any], dict[str, Any], str]] = []
-        for ev, citation, kb_id in combined_entries:
-            if bool(ev.get("is_amendment", False)):
-                amend_candidates.append((ev, citation, kb_id))
-                continue
-            cand_year = citation.get("doc_year")
-            cand_std = str(citation.get("std_code") or "").strip().lower()
-            if filter_year is not None and cand_year != filter_year:
-                continue
-            if filter_std_code is not None and filter_std_code not in cand_std:
-                continue
-            non_amend_kept.append((ev, citation, kb_id))
-            doc_uid = str(ev.get("doc_uid") or citation.get("doc_uid") or "")
-            if doc_uid:
-                surviving_host_uids.add(doc_uid)
-
-        amend_kept = [
-            entry for entry in amend_candidates if not entry[0].get("amendment_of_doc_uid") or str(entry[0].get("amendment_of_doc_uid")) in surviving_host_uids
-        ]
-        combined_entries = [*amend_kept, *non_amend_kept]
-
-    # 置顶 AMENDS 修订命中，其余按得分降序排列。
-    combined_entries.sort(
-        key=lambda item: (
-            0 if bool(item[0].get("is_amendment", False)) else 1,
-            -float(item[0].get("score", 0.0)),
-        ),
+    explicit_profile = args.profile if "profile" in args.model_fields_set else None
+    retrieval_result = await execute_multi_kb_retrieval(
+        db,
+        tenant_id=tenant_id,
+        kb_ids=target_kb_ids,
+        query=args.query,
+        profile=explicit_profile,
+        top_k=effective_top_k,
+        max_tokens=effective_max_tokens,
+        include_abolished=args.include_abolished,
+        allow_historical=allow_historical,
+        authorized_kb_ids=effective_scope.authorized_kb_ids,
+        principal_id=principal_id,
+        tag_filters=merged_tag_filters,
+        doc_year=filter_year,
+        std_code=filter_std_code,
+        storage_client=storage_client,
+        vector_store=vector_store,
+        model_gateway=model_gateway,
+        settings=cfg,
     )
+
+    meta = retrieval_result.get("_meta") or {}
+    any_degraded = bool(meta.get("degraded", False))
+    citation_map = index_citations_by_ref_id(meta.get("citations"), copy_items=True)
+    merged_facets = {str(k): int(v) for k, v in (retrieval_result.get("facets") or {}).items()}
+    raw_evidences = [dict(ev) for ev in (retrieval_result.get("evidences") or []) if isinstance(ev, dict)]
 
     compact_hits: list[dict[str, Any]] = []
     aligned_citations: list[dict[str, Any]] = []
     amends_notices: list[dict[str, Any]] = []
+    seen_amend_notices: set[tuple[str, str]] = set()
     used_tokens = 0
     has_amends_header = False
     amends_header_tokens = _estimate_tokens("[AMENDS NOTICE]")
     truncated = False
 
-    for idx, (ev, citation, kb_id) in enumerate(combined_entries, start=1):
+    for idx, ev in enumerate(raw_evidences, start=1):
         if len(compact_hits) >= effective_top_k:
             truncated = True
             break
 
+        ref_id = str(ev.get("ref_id") or "")
+        citation = dict(citation_map.get(ref_id, {}))
+        kb_id = str(ev.get("kb_id") or citation.get("kb_id") or target_kb_ids[0])
         raw_content = str(ev.get("content") or ev.get("text") or ev.get("chunk_text") or "").strip()
-        # 去除旧 ref 锚点后再统一重编 [ref:cN]，确保多库合并后 1-to-1 对齐。
         cleaned_content = re.sub(r"^\[ref:c\d+\]\s*", "", raw_content)
         new_ref_id = f"c{len(compact_hits) + 1}"
         new_anchor = f"[ref:{new_ref_id}]"
@@ -982,13 +1140,14 @@ async def execute_mcp_search(
             break
 
         if is_amendment:
-            header_overhead = amends_header_tokens if not has_amends_header else 0
+            notice_key = (kb_id, doc_uid)
+            is_new_notice = notice_key not in seen_amend_notices
+            header_overhead = amends_header_tokens if (is_new_notice and not has_amends_header) else 0
             notice_title = doc_title
             notice_prefix = f"- {notice_title}: " if notice_title else "- "
-            prefix_overhead = _estimate_tokens(notice_prefix)
+            prefix_overhead = _estimate_tokens(notice_prefix) if is_new_notice else 0
             content_budget = remaining - header_overhead - prefix_overhead
-            if content_budget <= 0 and notice_title:
-                # 预算极小时缩减修订标题包装开销，优先保留锚点与核心修订摘录。
+            if content_budget <= 0 and is_new_notice and notice_title:
                 notice_title = ""
                 notice_prefix = "- "
                 prefix_overhead = _estimate_tokens(notice_prefix)
@@ -1008,35 +1167,42 @@ async def execute_mcp_search(
                     truncated = True
                     break
 
-            rendered_line = f"{notice_prefix}{anchored_content}".strip()
-            line_tokens = _estimate_tokens(rendered_line)
-            if header_overhead + line_tokens > remaining:
-                overflow = (header_overhead + line_tokens) - remaining
-                shrunk_budget = max(1, _estimate_tokens(anchored_content) - overflow)
-                anchored_content, _ = _truncate_to_token_budget(anchored_content, shrunk_budget)
+            if is_new_notice:
                 rendered_line = f"{notice_prefix}{anchored_content}".strip()
                 line_tokens = _estimate_tokens(rendered_line)
-                truncated = True
-
-            entry_tokens = header_overhead + line_tokens
-            if entry_tokens > remaining:
-                truncated = True
-                break
-
-            hit_tokens = _estimate_tokens(anchored_content)
-            used_tokens += entry_tokens
-            has_amends_header = True
-            amends_notices.append(
-                {
-                    "ref_id": new_ref_id,
-                    "doc_uid": doc_uid,
-                    "doc_title": notice_title,
-                    "amendment_of_doc_uid": amendment_of,
-                    "heading_path": heading_path,
-                    "excerpt": anchored_content,
-                    "token_count": line_tokens,
-                },
-            )
+                if header_overhead + line_tokens > remaining:
+                    overflow = (header_overhead + line_tokens) - remaining
+                    shrunk_budget = max(1, _estimate_tokens(anchored_content) - overflow)
+                    anchored_content, _ = _truncate_to_token_budget(anchored_content, shrunk_budget)
+                    rendered_line = f"{notice_prefix}{anchored_content}".strip()
+                    line_tokens = _estimate_tokens(rendered_line)
+                    truncated = True
+                entry_tokens = header_overhead + line_tokens
+                if entry_tokens > remaining:
+                    truncated = True
+                    break
+                used_tokens += entry_tokens
+                has_amends_header = True
+                seen_amend_notices.add(notice_key)
+                amends_notices.append(
+                    {
+                        "ref_id": new_ref_id,
+                        "kb_id": kb_id,
+                        "doc_uid": doc_uid,
+                        "doc_title": notice_title,
+                        "amendment_of_doc_uid": amendment_of,
+                        "heading_path": heading_path,
+                        "excerpt": anchored_content,
+                        "token_count": line_tokens,
+                    },
+                )
+                hit_tokens = _estimate_tokens(anchored_content)
+            else:
+                hit_tokens = _estimate_tokens(anchored_content)
+                if hit_tokens > remaining:
+                    truncated = True
+                    break
+                used_tokens += hit_tokens
         else:
             hit_tokens = _estimate_tokens(anchored_content)
             if hit_tokens > remaining:
@@ -1077,9 +1243,16 @@ async def execute_mcp_search(
         }
         aligned_citations.append(aligned_citation)
 
-        if idx < len(combined_entries) and used_tokens >= effective_max_tokens:
+        if idx < len(raw_evidences) and used_tokens >= effective_max_tokens:
             truncated = True
             break
+
+    if len(compact_hits) < len(raw_evidences):
+        merged_facets = {}
+        for hit in compact_hits:
+            for facet in hit.get("tag_facets") or []:
+                facet_str = str(facet)
+                merged_facets[facet_str] = merged_facets.get(facet_str, 0) + 1
 
     hit_doc_uids = [str(h.get("doc_uid") or "") for h in compact_hits if h.get("doc_uid")]
     hit_texts = [str(h.get("content") or "") for h in compact_hits if h.get("content")]
@@ -1087,7 +1260,7 @@ async def execute_mcp_search(
         db,
         tenant_id=tenant_id,
         kb_ids=target_kb_ids,
-        authorized_kb_ids=authorized_kb_ids,
+        authorized_kb_ids=effective_scope.authorized_kb_ids,
         query=args.query,
         hit_doc_uids=hit_doc_uids,
         hit_texts=hit_texts,
@@ -1095,7 +1268,7 @@ async def execute_mcp_search(
 
     return {
         "query": args.query,
-        "kb_ids": target_kb_ids,
+        "kb_ids": list(target_kb_ids),
         "hits": compact_hits,
         "amends_notices": amends_notices,
         "facets": merged_facets,
@@ -1984,6 +2157,7 @@ async def execute_mcp_tool_call(
     kb_id: str,
     authorized_kb_ids: frozenset[str],
     allow_historical: bool,
+    connection_scope: McpConnectionScope | None = None,
     principal_id: str | None = None,
     storage_client: RustFSClient | None = None,
     vector_store: HybridVectorStore | None = None,
@@ -2009,6 +2183,8 @@ async def execute_mcp_tool_call(
             authorized_kb_ids=authorized_kb_ids,
             allow_historical=allow_historical,
             args=parsed_search,
+            connection_scope=connection_scope,
+            principal_id=principal_id,
             storage_client=storage_client,
             vector_store=vector_store,
             model_gateway=model_gateway,
@@ -2071,6 +2247,7 @@ async def handle_mcp_http_request(
     kb_id: str,
     authorized_kb_ids: frozenset[str],
     allow_historical: bool,
+    connection_scope: McpConnectionScope | None = None,
     principal_id: str | None = None,
     storage_client: RustFSClient | None = None,
     vector_store: HybridVectorStore | None = None,
@@ -2089,6 +2266,7 @@ async def handle_mcp_http_request(
                 kb_id=kb_id,
                 authorized_kb_ids=authorized_kb_ids,
                 allow_historical=allow_historical,
+                connection_scope=connection_scope,
                 principal_id=principal_id,
                 storage_client=storage_client,
                 vector_store=vector_store,
@@ -2146,6 +2324,7 @@ async def handle_mcp_http_request(
 
 
 __all__ = [
+    "McpConnectionScope",
     "McpHttpResponse",
     "McpInvalidParamsError",
     "McpMethodNotFoundError",

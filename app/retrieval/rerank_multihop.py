@@ -754,6 +754,119 @@ def _select_rerank_window(candidates: Sequence[RecallHit], window_size: int) -> 
     return remote_candidates, tail_candidates
 
 
+def compute_global_lexical_interaction_scores(
+    query: str,
+    hits: Sequence[RecallHit],
+) -> list[float]:
+    """基于统一分词器在跨库全池范围内计算可比的确定性词法与交互打分（区间 ``[0, 1]``）。
+
+    融合全池文档频率加权词元覆盖率、有序二元组近邻、完整短语命中与标题/路径对齐，
+    绝不依赖任何单库局部均值或方差归一化。
+    """
+    if not hits:
+        return []
+    cleaned_query = query.strip()
+    if not cleaned_query:
+        return [0.0 for _ in hits]
+
+    query_lower = cleaned_query.lower()
+    query_tokens = tokenize_text(cleaned_query)
+    unique_q = list(dict.fromkeys(query_tokens))
+    unique_q_set = set(unique_q)
+
+    doc_texts = [_build_rerank_document_text(hit.chunk) for hit in hits]
+    doc_tokens_list = [tokenize_text(text) for text in doc_texts]
+    doc_token_sets = [set(tokens) for tokens in doc_tokens_list]
+
+    pool_size = len(hits)
+    term_weights: dict[str, float] = {}
+    if unique_q_set:
+        df_pool: dict[str, int] = {}
+        for token_set in doc_token_sets:
+            for term in unique_q_set & token_set:
+                df_pool[term] = df_pool.get(term, 0) + 1
+        for term in unique_q_set:
+            idf = 1.0 + math.log((pool_size + 1.0) / (df_pool.get(term, 0) + 1.0))
+            id_bonus = 0.5 if _is_identifier_term(term) else 0.0
+            term_weights[term] = idf + id_bonus
+    total_q_weight = sum(term_weights.values())
+
+    scores: list[float] = []
+    for hit, doc_text, doc_tokens, doc_token_set in zip(hits, doc_texts, doc_tokens_list, doc_token_sets, strict=True):
+        chunk = hit.chunk
+        text_lower = doc_text.lower()
+        heading_lower = chunk.heading_path.lower()
+        title_lower = chunk.doc_title.lower()
+
+        phrase_score = 0.0
+        if len(query_lower) >= 2 and (query_lower in text_lower or query_lower in heading_lower or query_lower in title_lower):
+            phrase_score = 1.0
+
+        cov_score = 0.0
+        if total_q_weight > 0.0:
+            matched_weight = sum(term_weights[term] for term in (unique_q_set & doc_token_set))
+            cov_score = matched_weight / total_q_weight
+
+        prox_score = _ordered_bigram_proximity_ratio(query_tokens, doc_tokens) if len(query_tokens) >= 2 else cov_score
+
+        title_score = 0.0
+        if unique_q_set:
+            header_tokens = set(tokenize_text(f"{chunk.doc_title} {chunk.heading_path}"))
+            if header_tokens:
+                title_score = len(unique_q_set & header_tokens) / len(unique_q_set)
+
+        combined = 0.45 * cov_score + 0.25 * prox_score + 0.15 * phrase_score + 0.15 * title_score
+        scores.append(round(min(1.0, max(0.0, combined)), 6))
+    return scores
+
+
+def select_global_rerank_window(
+    candidates: Sequence[RecallHit],
+    window_size: int,
+) -> tuple[list[tuple[int, RecallHit]], list[tuple[int, RecallHit]]]:
+    """构造跨库单一全局送审窗口 ``W``：保护修订与受保护项，并允许每个非空库至少 1 条最高分候选进入送审窗。
+
+    仅作用于送审窗口 ``W`` 以避免异库低分被完全遮蔽，严禁在最终 TopK 施加按库强制配额。
+    """
+    remote_candidates, tail_candidates = _select_rerank_window(candidates, window_size)
+    if not tail_candidates or len(remote_candidates) <= 1:
+        return remote_candidates, tail_candidates
+
+    kb_counts: dict[str, int] = {}
+    for _orig_idx, hit in remote_candidates:
+        kb_counts[hit.chunk.kb_id] = kb_counts.get(hit.chunk.kb_id, 0) + 1
+
+    missing_kbs = sorted({hit.chunk.kb_id for _idx, hit in tail_candidates if kb_counts.get(hit.chunk.kb_id, 0) == 0})
+    if not missing_kbs:
+        return remote_candidates, tail_candidates
+
+    remote_list = list(remote_candidates)
+    tail_list = list(tail_candidates)
+    for kb_id in missing_kbs:
+        tail_pos = next((pos for pos, (_idx, h) in enumerate(tail_list) if h.chunk.kb_id == kb_id), None)
+        if tail_pos is None:
+            continue
+        victim_pos = next(
+            (
+                pos
+                for pos in range(len(remote_list) - 1, -1, -1)
+                if not remote_list[pos][1].is_amendment and not remote_list[pos][1].protected and kb_counts.get(remote_list[pos][1].chunk.kb_id, 0) >= 2
+            ),
+            None,
+        )
+        if victim_pos is None:
+            break
+        promoted = tail_list.pop(tail_pos)
+        demoted = remote_list[victim_pos]
+        remote_list[victim_pos] = promoted
+        tail_list.append(demoted)
+        kb_counts[demoted[1].chunk.kb_id] -= 1
+        kb_counts[promoted[1].chunk.kb_id] = kb_counts.get(promoted[1].chunk.kb_id, 0) + 1
+
+    tail_list.sort(key=lambda item: item[0])
+    return remote_list, tail_list
+
+
 async def rerank_cross_encoder(
     query_plan: QueryPlan | None,
     hits: list[RecallHit],
@@ -987,10 +1100,12 @@ def rerank_mmr(
 __all__ = [
     "RerankInvalidResponseError",
     "RerankWindowSelection",
+    "compute_global_lexical_interaction_scores",
     "estimate_rerank_tokens",
     "extract_high_idf_expansion_terms",
     "rerank_cross_encoder",
     "rerank_mmr",
+    "select_global_rerank_window",
     "select_query_anchored_rerank_window",
     "should_trigger_stat_multihop",
 ]

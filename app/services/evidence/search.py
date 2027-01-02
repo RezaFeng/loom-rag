@@ -5,9 +5,11 @@
 """证据域纯只读在线混合检索、三重可见性门控、策略驱动 AMENDS 置顶与双层引用打包服务。"""
 
 import asyncio
+import math
 import re
 import time
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import date
 from typing import Any
 
@@ -20,20 +22,26 @@ from app.components.builtin import build_retrieve_handlers, ensure_builtin_opera
 from app.core.config import BaseConfig, get_config
 from app.core.custom_exception import CustomException
 from app.core.enums import DocReferenceStatus, DocRelationType, DocumentLifecycleStatus, QoSPriority
-from app.integrations.model_gateway import ModelGatewayClient
+from app.integrations.model_gateway import (
+    ModelGatewayClient,
+    ModelGatewayError,
+)
 from app.integrations.qdrant import QdrantHybridVectorStore
 from app.integrations.storage import RustFSClient
 from app.integrations.vector_store import (
     DEFAULT_DENSE_VECTOR_DIM,
+    HybridSearchBatchResult,
     HybridVectorStore,
+    VectorCollectionTarget,
     resolve_vector_target,
 )
+from app.models.access import KbCredential
 from app.models.base import shanghai_now
 from app.models.document import KbActivePointer, KbChunkEvidence, KbDocument
 from app.models.lineage import KbDocReference
 from app.models.release import KbBinding, KbRelease
 from app.ontology.applicability import ClauseApplicabilityRule
-from app.pipelines.compiler import compile_pipeline
+from app.pipelines.compiler import CompiledPipeline, compile_pipeline
 from app.pipelines.contracts import (
     ChunkRecord,
     DocVisibilitySnapshot,
@@ -53,10 +61,18 @@ from app.pipelines.templates import (
 from app.profiles.policies import (
     POLICY_AMENDS_CO_RECALL,
     POLICY_CURRENT_VERSION,
+    POLICY_FORBID_REMOTE_RERANK,
+    POLICY_REQUIRE_REMOTE_RERANK,
     POLICY_SOURCE_REQUIRED,
 )
-from app.retrieval.citations import validate_and_pack_evidence
-from app.retrieval.hybrid_recall import hydrate_chunk_from_mapping
+from app.retrieval.citations import index_citations_by_ref_id, validate_and_pack_evidence
+from app.retrieval.hybrid_recall import hydrate_chunk_from_mapping, run_hybrid_vector_batch_search
+from app.retrieval.query_ops import analyze_query
+from app.retrieval.rerank_multihop import (
+    compute_global_lexical_interaction_scores,
+    rerank_cross_encoder,
+    select_global_rerank_window,
+)
 from app.services.evidence.visibility import (
     intersect_authorized_kbs,
     query_visible_documents_batch,
@@ -1018,11 +1034,13 @@ async def execute_retrieval(
     tenant_id: str,
     kb_id: str,
     query: str,
-    profile: str = "default",
+    profile: str | None = None,
     top_k: int = 8,
+    max_tokens: int = 3500,
     include_abolished: bool = False,
     allow_historical: bool = False,
     authorized_kb_ids: frozenset[str] | None = None,
+    principal_id: str | None = None,
     tag_filters: list[str] | None = None,
     debug_trace: bool = False,
     synonyms: dict[str, list[str]] | None = None,
@@ -1091,13 +1109,6 @@ async def execute_retrieval(
         active_generation = int(binding_row.active_generation) if binding_row is not None and int(binding_row.active_generation) >= 1 else 1
         release_code = binding_row.active_release_code if binding_row is not None else DEFAULT_RELEASE_CODE
 
-        explicit_embedding_model = str(getattr(cfg, "MODEL_EMBEDDING_NAME", "") or "").strip()
-        embedding_dim = max(
-            1,
-            int(getattr(cfg, "MODEL_EMBEDDING_DIMENSIONS", DEFAULT_DENSE_VECTOR_DIM) or DEFAULT_DENSE_VECTOR_DIM),
-        )
-        query_instruction = str(getattr(cfg, "MODEL_EMBEDDING_QUERY_INSTRUCTION", "") or "")
-
         release_row = (
             await db.execute(
                 select(KbRelease).where(
@@ -1122,16 +1133,30 @@ async def execute_retrieval(
             kb_id=kb_id,
             generation=active_generation,
         )
-        explicit_embedding_model = explicit_embedding_model or vector_target.model
-        embedding_dim = vector_target.dimensions or embedding_dim
+        explicit_embedding_model, embedding_dim, query_instruction = _resolve_kb_embedding_contract(
+            vector_target=vector_target,
+            index_contract=effective_contract,
+            cfg=cfg,
+        )
 
         retrieve_profiles = release_definition.get("retrieve_profiles", {})
-        if isinstance(retrieve_profiles, dict) and profile in retrieve_profiles:
-            resolved_profile = profile
-            profile_definition = retrieve_profiles[profile]
-        elif profile in RETRIEVE_PIPELINE_TEMPLATES:
-            resolved_profile = profile
-            profile_definition = RETRIEVE_PIPELINE_TEMPLATES[profile]
+        if profile is not None:
+            if isinstance(retrieve_profiles, dict) and profile in retrieve_profiles:
+                resolved_profile = profile
+                profile_definition = retrieve_profiles[profile]
+            elif profile in RETRIEVE_PIPELINE_TEMPLATES:
+                resolved_profile = profile
+                profile_definition = RETRIEVE_PIPELINE_TEMPLATES[profile]
+            elif profile == "default" and (not isinstance(retrieve_profiles, dict) or not retrieve_profiles):
+                resolved_profile = "default"
+                profile_definition = DEFAULT_HYBRID_RETRIEVE_PIPELINE
+            else:
+                raise CustomException(
+                    status_code=400,
+                    detail=f"知识库 {kb_id} 不存在请求的检索 Profile: {profile}",
+                    custom_code=40020,
+                    data={"error_code": "PROFILE_NOT_FOUND", "kb_id": kb_id, "profile": profile},
+                )
         elif isinstance(retrieve_profiles, dict) and "default" in retrieve_profiles:
             resolved_profile = "default"
             profile_definition = retrieve_profiles["default"]
@@ -1153,6 +1178,35 @@ async def execute_retrieval(
 
         ensure_builtin_operators_registered()
         compiled = compile_pipeline(resolve_pipeline_reference(profile_definition, expected_kind="retrieve"))
+
+        allow_remote_rerank, require_remote_rerank, has_ce_node, node_rerank_model, _ = _resolve_kb_rerank_flags(
+            release_definition=release_definition,
+            compiled=compiled,
+            active_policies=active_policies,
+        )
+        if require_remote_rerank and not allow_remote_rerank:
+            raise CustomException(
+                status_code=400,
+                detail=f"知识库 {kb_id} 检索策略冲突：同时声明强制远端精排与禁止正文外发远端精排",
+                custom_code=40024,
+                data={"error_code": "INCOMPATIBLE_RERANK_POLICY", "kb_id": kb_id},
+            )
+        if require_remote_rerank and not has_ce_node:
+            raise CustomException(
+                status_code=400,
+                detail=f"知识库 {kb_id} 策略强制要求远端精排，与所选 Profile ({resolved_profile}) 不兼容",
+                custom_code=40024,
+                data={"error_code": "INCOMPATIBLE_RERANK_POLICY", "kb_id": kb_id, "profile": resolved_profile},
+            )
+        remote_gateway_ready = active_model_gateway is not None and bool(active_model_gateway.base_url.strip())
+        if require_remote_rerank and not remote_gateway_ready:
+            raise CustomException(
+                status_code=503,
+                detail=f"知识库 {kb_id} 策略强制要求远端精排，但模型网关未配置或不可用",
+                custom_code=50312,
+                data={"error_code": "REQUIRED_REMOTE_RERANK_UNAVAILABLE", "kb_id": kb_id},
+            )
+        effective_max_tokens = max(1, int(max_tokens))
 
         service_budget_ms = max(1, int(getattr(cfg, "RETRIEVE_REQUEST_BUDGET_MS", 3000)))
         reserve_delivery_ms = max(0, int(getattr(cfg, "RETRIEVE_DELIVERY_RESERVE_MS", 120)))
@@ -1332,7 +1386,7 @@ async def execute_retrieval(
                 query,
             )
 
-        reranker_model = str(getattr(cfg, "MODEL_RERANKER_NAME", "") or "")
+        reranker_model = node_rerank_model or str(getattr(cfg, "MODEL_RERANKER_NAME", "") or "")
         embedding_model = explicit_embedding_model or "embedding-default"
         db_synonyms = await load_kb_synonyms(
             db,
@@ -1386,7 +1440,7 @@ async def execute_retrieval(
 
         handlers = build_retrieve_handlers(
             vector_store=store,
-            model_gateway=active_model_gateway,
+            model_gateway=active_model_gateway if allow_remote_rerank else None,
             reranker_model=reranker_model,
             evidence_hydrate_callback=_evidence_hydrate_callback,
             visibility_gate_callback=_visibility_gate_callback,
@@ -1408,6 +1462,7 @@ async def execute_retrieval(
                 "_has_dense_recall": has_dense_recall,
                 "_has_sparse_recall": has_sparse_recall,
                 "top_k": top_k,
+                "max_tokens": effective_max_tokens,
                 "dpp_top_k": max(top_k * 2, 16),
                 "mmr_top_k": max(top_k * 2, 16),
                 "tag_filters": normalized_tag_filters,
@@ -1515,6 +1570,7 @@ async def execute_retrieval(
             packed_set = validate_and_pack_evidence(
                 verified_hits,
                 top_k=top_k,
+                max_tokens=effective_max_tokens,
                 visibility_map=visibility_map,
                 enforce_current_version=enforce_current_version,
                 enforce_source_required=enforce_source_required,
@@ -1523,7 +1579,17 @@ async def execute_retrieval(
             )
             return (packed_set, stage_traces, ctx)
 
-        evidence_set, traces, exec_context = await _execute_once(exclude_builds=None)
+        try:
+            evidence_set, traces, exec_context = await _execute_once(exclude_builds=None)
+        except (ModelGatewayError, RuntimeError, TimeoutError) as exc:
+            if require_remote_rerank:
+                raise CustomException(
+                    status_code=503,
+                    detail=f"知识库 {kb_id} 策略强制要求远端精排，但远端精排失败: {exc}",
+                    custom_code=50312,
+                    data={"error_code": "REQUIRED_REMOTE_RERANK_FAILED", "kb_id": kb_id, "reason": type(exc).__name__},
+                ) from exc
+            raise
 
         # PR14-AC04: 当 PG O(K) 可见性门控淘汰过期/废止构建导致结果不足 top_k 时，最多执行 1 次带小集合 must_not 的重试。
         visibility_gate_retried = False
@@ -1537,6 +1603,37 @@ async def execute_retrieval(
                 evidence_set = retry_evidence_set
                 traces = retry_traces
                 exec_context = retry_ctx
+
+        if require_remote_rerank:
+            failed_ce = next((st for st in traces if st.op == "rank.cross_encoder@1.0.0" and st.status in ("fallback", "skipped", "error")), None)
+            raw_ce_diag = exec_context.get("_rerank_diagnostics")
+            diag_skip_reason = str(raw_ce_diag.get("skip_reason") or "").strip() if isinstance(raw_ce_diag, dict) else ""
+            if failed_ce is not None or diag_skip_reason:
+                fail_reason = str(failed_ce.detail.get("reason") or failed_ce.status) if failed_ce is not None else diag_skip_reason
+                raise CustomException(
+                    status_code=503,
+                    detail=f"知识库 {kb_id} 策略强制要求远端精排，但远端精排失败或降级: {fail_reason}",
+                    custom_code=50312,
+                    data={
+                        "error_code": "REQUIRED_REMOTE_RERANK_FAILED",
+                        "kb_id": kb_id,
+                        "reason": fail_reason,
+                    },
+                )
+
+        # 交付前复核凭证吊销与单库实时授权边界，防止检索在途撤权泄漏结果
+        if principal_id and principal_id.strip():
+            if db.in_transaction():
+                await db.rollback()
+            db.expire_all()
+            await _verify_live_principal_authorization(
+                db,
+                tenant_id=tenant_id,
+                principal_id=principal_id,
+                target_kb_ids=(kb_id,),
+            )
+            if db.in_transaction():
+                await db.rollback()
 
         degraded, degradation_reasons = _collect_degradation_signals(
             traces=traces,
@@ -1560,6 +1657,7 @@ async def execute_retrieval(
             "retrieval_backend": retrieval_backend,
             "vector_provider": vector_target.provider,
             "active_generation": active_generation,
+            "remote_rerank_skipped_by_policy": not allow_remote_rerank,
             "degraded": degraded,
             "degradation_reasons": degradation_reasons,
             "stage_latencies_ms": stage_latencies_ms,
@@ -1619,6 +1717,1235 @@ async def execute_retrieval(
         return response
     except (SQLAlchemyError, OSError) as exc:
         raise_pg_unavailable(exc, stage="execute_retrieval")
+    finally:
+        if owns_store and store is not None:
+            await store.close()
+        if owns_model_gateway and active_model_gateway is not None:
+            await active_model_gateway.close()
+        if owns_storage and active_storage is not None:
+            await active_storage.close()
+
+
+_GENERIC_EMBEDDING_PLACEHOLDERS: frozenset[str] = frozenset({"", "sparse_local_v1", "embedding-default"})
+
+
+async def _verify_live_principal_authorization(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    principal_id: str | None,
+    target_kb_ids: Sequence[str],
+) -> None:
+    """交付前从数据库复核凭证未吊销且全部目标知识库仍在实时授权集合内（任一库被撤权整次 403/40301）。"""
+    if not principal_id or not principal_id.strip():
+        return
+    cred_row = (
+        await db.execute(
+            select(KbCredential).where(
+                KbCredential.tenant_id == tenant_id,
+                KbCredential.credential_uid == principal_id.strip(),
+            ),
+        )
+    ).scalar_one_or_none()
+    if cred_row is None:
+        return
+    if bool(cred_row.revoked) or int(cred_row.is_deleted or 0) != 0:
+        raise CustomException(
+            status_code=403,
+            detail="当前接入凭证在检索期间已被吊销，拒绝交付结果",
+            custom_code=40301,
+        )
+    raw_live_kbs = [str(item).strip() for item in (cred_row.authorized_kb_ids_json or []) if str(item).strip()]
+    if not raw_live_kbs and cred_row.kb_id and str(cred_row.kb_id).strip():
+        raw_live_kbs = [str(cred_row.kb_id).strip()]
+    if not raw_live_kbs:
+        raise CustomException(
+            status_code=403,
+            detail="当前接入凭证在检索期间已无有效授权知识库，拒绝交付结果",
+            custom_code=40301,
+        )
+    live_auth_kbs = frozenset(raw_live_kbs)
+    if "*" not in live_auth_kbs and not all(kid in live_auth_kbs for kid in target_kb_ids):
+        raise CustomException(
+            status_code=403,
+            detail="当前接入凭证的知识库授权范围在检索期间已被收回，拒绝交付结果",
+            custom_code=40301,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class _KbRetrievalPlan:
+    """跨库检索阶段 1 解析得到的单库不可变检索快照计划。"""
+
+    kb_id: str
+    active_generation: int
+    release_code: str
+    vector_target: VectorCollectionTarget
+    resolved_profile: str
+    compiled_pipeline: CompiledPipeline
+    active_policies: tuple[str, ...]
+    allow_remote_rerank: bool
+    require_remote_rerank: bool
+    has_dense_recall: bool
+    has_sparse_recall: bool
+    recall_limit: int
+    has_hierarchy_ref_walk: bool
+    hierarchy_max_hops: int
+    hierarchy_max_extra: int
+    hierarchy_expand_parent: bool
+    has_cross_encoder_node: bool
+    embedding_model: str
+    embedding_dim: int
+    query_instruction: str
+    reranker_model: str
+    rerank_timeout_ms: int | None
+    synonyms: dict[str, list[str]]
+
+
+def _resolve_kb_embedding_contract(
+    *,
+    vector_target: VectorCollectionTarget,
+    index_contract: dict[str, Any],
+    cfg: BaseConfig,
+) -> tuple[str, int, str]:
+    """按索引代际契约优先、全局默认兜底的规则解析单库有效 Embedding 模型、维度与查询指令。"""
+    raw_model = str(vector_target.model or "").strip()
+    configured_model = str(getattr(cfg, "MODEL_EMBEDDING_NAME", "") or "").strip()
+    if raw_model not in _GENERIC_EMBEDDING_PLACEHOLDERS:
+        effective_model = raw_model
+    elif configured_model:
+        effective_model = configured_model
+    else:
+        effective_model = raw_model or "embedding-default"
+
+    default_dim = max(
+        1,
+        int(getattr(cfg, "MODEL_EMBEDDING_DIMENSIONS", DEFAULT_DENSE_VECTOR_DIM) or DEFAULT_DENSE_VECTOR_DIM),
+    )
+    effective_dim = vector_target.dimensions or default_dim
+
+    embedding_cfg = index_contract.get("embedding")
+    contract_instruction = str(embedding_cfg.get("query_instruction") or "").strip() if isinstance(embedding_cfg, dict) else ""
+    effective_instruction = contract_instruction or str(getattr(cfg, "MODEL_EMBEDDING_QUERY_INSTRUCTION", "") or "")
+    return (effective_model, effective_dim, effective_instruction)
+
+
+def _resolve_kb_rerank_flags(
+    *,
+    release_definition: dict[str, Any],
+    compiled: CompiledPipeline,
+    active_policies: tuple[str, ...],
+) -> tuple[bool, bool, bool, str, int | None]:
+    """按顶层发布声明与正式策略常量单调组合解析单库远端精排边界与强制策略，返回 ``(allow, require, has_node, model, timeout_ms)``。"""
+    allow_remote = True
+    require_remote = False
+
+    if isinstance(release_definition.get("allow_remote_rerank"), bool):
+        allow_remote = allow_remote and bool(release_definition["allow_remote_rerank"])
+    if isinstance(release_definition.get("require_remote_rerank"), bool):
+        require_remote = require_remote or bool(release_definition["require_remote_rerank"])
+
+    if POLICY_FORBID_REMOTE_RERANK in active_policies:
+        allow_remote = False
+    if POLICY_REQUIRE_REMOTE_RERANK in active_policies:
+        require_remote = True
+
+    rerank_nodes = [node for node in compiled.nodes.values() if node.op == "rank.cross_encoder@1.0.0"]
+    has_node = bool(rerank_nodes)
+    if any(node.on_unavailable is None for node in rerank_nodes):
+        require_remote = True
+
+    explicit_model = next(
+        (str(node.params.get("model") or "").strip() for node in rerank_nodes if str(node.params.get("model") or "").strip()),
+        "",
+    )
+    node_timeouts = [int(node.timeout_ms) for node in rerank_nodes if node.timeout_ms is not None]
+    timeout_ms = min(node_timeouts) if node_timeouts else None
+    return (allow_remote, require_remote, has_node, explicit_model, timeout_ms)
+
+
+def _chunk_matches_meta_filters(
+    chunk: ChunkRecord,
+    *,
+    doc_year: int | None,
+    std_code: str | None,
+) -> bool:
+    """校验候选切块是否满足可选的 ``doc_year`` 与 ``std_code`` 过滤条件。"""
+    if doc_year is not None and chunk.doc_year != doc_year:
+        return False
+    if std_code is not None:
+        needle = std_code.strip().lower()
+        if needle and needle not in str(chunk.std_code or "").strip().lower():
+            return False
+    return True
+
+
+def _assemble_kb_raw_hits(
+    batch_res: HybridSearchBatchResult,
+    hydrated: dict[str, ChunkRecord],
+) -> list[RecallHit]:
+    """合并单库 Qdrant 原始稠密与稀疏候选并保留未归一化原始稠密分 ``raw_dense``。"""
+    dense_map: dict[str, float] = {}
+    for pid, raw_score in batch_res.dense_hits:
+        if pid not in dense_map:
+            dense_map[pid] = float(raw_score)
+    sparse_map: dict[str, float] = {}
+    for pid, raw_score in batch_res.sparse_hits:
+        if pid not in sparse_map:
+            sparse_map[pid] = float(raw_score)
+
+    ordered_ids: list[str] = []
+    seen_ids: set[str] = set()
+    for pid, _ in (*batch_res.dense_hits, *batch_res.sparse_hits):
+        if pid not in seen_ids:
+            seen_ids.add(pid)
+            ordered_ids.append(pid)
+
+    hits: list[RecallHit] = []
+    seen_chunk_keys: set[tuple[str, str]] = set()
+    for pid in ordered_ids:
+        chunk = hydrated.get(pid)
+        if chunk is None:
+            continue
+        ckey = (chunk.kb_id, chunk.chunk_uid)
+        if ckey in seen_chunk_keys:
+            continue
+        seen_chunk_keys.add(ckey)
+
+        c_scores: dict[str, float] = {}
+        raw_dense = dense_map.get(pid)
+        raw_sparse = sparse_map.get(pid)
+        if raw_dense is not None:
+            rounded_dense = round(raw_dense, 6)
+            c_scores["raw_dense"] = rounded_dense
+            c_scores["dense"] = rounded_dense
+        if raw_sparse is not None:
+            c_scores["bm25"] = round(raw_sparse, 6)
+
+        channel = "hybrid" if (raw_dense is not None and raw_sparse is not None) else ("dense" if raw_dense is not None else "bm25")
+        initial_score = round(raw_dense if raw_dense is not None else (raw_sparse or 0.0), 6)
+        hits.append(
+            RecallHit(
+                chunk=chunk,
+                score=initial_score,
+                channel=channel,
+                rank=len(hits) + 1,
+                protected=False,
+                is_amendment=False,
+                amendment_of_doc_uid=None,
+                is_ref_walk=False,
+                channel_scores=c_scores,
+            ),
+        )
+    return hits
+
+
+def _filter_single_kb_retrieval_result(
+    result: dict[str, Any],
+    *,
+    kb_id: str,
+    doc_year: int | None,
+    std_code: str | None,
+    top_k: int,
+) -> dict[str, Any]:
+    """在单库委托模式下按复合键 ``(kb_id, doc_uid)`` 执行 ``doc_year`` / ``std_code`` 过滤并重编短锚点。"""
+    meta = dict(result.get("_meta") or {})
+    citation_map = index_citations_by_ref_id(meta.get("citations"), copy_items=True)
+    raw_evidences = [dict(ev) for ev in (result.get("evidences") or []) if isinstance(ev, dict)]
+    std_needle = std_code.strip().lower() if isinstance(std_code, str) and std_code.strip() else None
+
+    surviving_host_keys: set[tuple[str, str]] = set()
+    non_amend_kept: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    amend_candidates: list[tuple[dict[str, Any], dict[str, Any]]] = []
+
+    for ev in raw_evidences:
+        ref_id = str(ev.get("ref_id") or "")
+        cit = dict(citation_map.get(ref_id, {}))
+        ev_kb = str(ev.get("kb_id") or cit.get("kb_id") or kb_id)
+        ev["kb_id"] = ev_kb
+        cit["kb_id"] = ev_kb
+        if bool(ev.get("is_amendment", False)):
+            amend_candidates.append((ev, cit))
+            continue
+        if doc_year is not None and cit.get("doc_year") != doc_year:
+            continue
+        if std_needle is not None and std_needle not in str(cit.get("std_code") or "").strip().lower():
+            continue
+        non_amend_kept.append((ev, cit))
+        doc_uid = str(ev.get("doc_uid") or cit.get("doc_uid") or "")
+        if doc_uid:
+            surviving_host_keys.add((ev_kb, doc_uid))
+
+    amend_kept = [
+        pair
+        for pair in amend_candidates
+        if not pair[0].get("amendment_of_doc_uid") or (str(pair[0].get("kb_id") or kb_id), str(pair[0].get("amendment_of_doc_uid"))) in surviving_host_keys
+    ]
+    kept_pairs = [*amend_kept, *non_amend_kept][: max(1, int(top_k))]
+
+    new_evidences: list[dict[str, Any]] = []
+    new_citations: list[dict[str, Any]] = []
+    new_facets: dict[str, int] = {}
+    for idx, (ev, cit) in enumerate(kept_pairs, start=1):
+        new_ref = f"c{idx}"
+        new_anchor = f"[ref:{new_ref}]"
+        raw_content = str(ev.get("content") or "")
+        cleaned = re.sub(r"^\[ref:c\d+\]\s*", "", raw_content)
+        ev["ref_id"] = new_ref
+        ev["anchor"] = new_anchor
+        ev["rank"] = idx
+        ev["content"] = f"{new_anchor} {cleaned}".strip()
+        cit["ref_id"] = new_ref
+        cit["anchor"] = new_anchor
+        new_evidences.append(ev)
+        new_citations.append(cit)
+        for facet in ev.get("tag_facets") or []:
+            facet_str = str(facet)
+            new_facets[facet_str] = new_facets.get(facet_str, 0) + 1
+
+    meta["citations"] = new_citations
+    return {
+        **result,
+        "evidences": new_evidences,
+        "facets": new_facets,
+        "_meta": meta,
+    }
+
+
+async def _load_multi_kb_plans(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    target_kb_ids: tuple[str, ...],
+    explicit_profile: str | None,
+    include_advisory_synonyms: bool,
+    caller_synonyms: dict[str, list[str]] | None,
+    cfg: BaseConfig,
+) -> tuple[list[_KbRetrievalPlan], bool, bool, str]:
+    """阶段 1：短只读 PG 批量读取各库绑定、发布与同义词，校验 Profile 存在性与远端精排兼容性。"""
+    binding_rows = list(
+        (
+            await db.execute(
+                select(KbBinding).where(
+                    KbBinding.tenant_id == tenant_id,
+                    KbBinding.kb_id.in_(list(target_kb_ids)),
+                ),
+            )
+        )
+        .scalars()
+        .all(),
+    )
+    bindings_by_kb = {str(row.kb_id): row for row in binding_rows}
+
+    kb_release_codes: dict[str, str] = {}
+    kb_generations: dict[str, int] = {}
+    for kb_id in target_kb_ids:
+        binding = bindings_by_kb.get(kb_id)
+        kb_generations[kb_id] = int(binding.active_generation) if binding is not None and int(binding.active_generation) >= 1 else 1
+        kb_release_codes[kb_id] = str(binding.active_release_code) if binding is not None else DEFAULT_RELEASE_CODE
+
+    distinct_release_codes = sorted(set(kb_release_codes.values()))
+    release_rows = list(
+        (
+            await db.execute(
+                select(KbRelease).where(
+                    KbRelease.tenant_id == tenant_id,
+                    KbRelease.kb_id.in_(list(target_kb_ids)),
+                    KbRelease.release_code.in_(distinct_release_codes),
+                ),
+            )
+        )
+        .scalars()
+        .all(),
+    )
+    releases_by_key: dict[tuple[str, str], tuple[dict[str, Any] | None, dict[str, Any] | None]] = {
+        (str(row.kb_id), str(row.release_code)): (
+            dict(row.definition_json) if isinstance(row.definition_json, dict) else None,
+            dict(row.index_contract_json) if isinstance(row.index_contract_json, dict) else None,
+        )
+        for row in release_rows
+    }
+
+    # 串行加载各库同义词（严禁并发共享 AsyncSession）
+    config_synonyms = getattr(cfg, "KB_STATIC_SYNONYMS", None)
+    db_synonyms_by_kb: dict[str, dict[str, list[str]]] = {}
+    for kb_id in target_kb_ids:
+        db_synonyms_by_kb[kb_id] = await load_kb_synonyms(
+            db,
+            tenant_id,
+            kb_id,
+            include_advisory=include_advisory_synonyms,
+            inherited_kb_ids=None,
+        )
+
+    # 读毕立即结束只读事务，禁止在后续远程 I/O 期间保持 idle in transaction
+    if db.in_transaction():
+        await db.rollback()
+
+    ensure_builtin_operators_registered()
+    plans: list[_KbRetrievalPlan] = []
+    for kb_id in target_kb_ids:
+        release_code = kb_release_codes[kb_id]
+        active_generation = kb_generations[kb_id]
+        raw_def, raw_contract = releases_by_key.get((kb_id, release_code), (None, None))
+        release_definition: dict[str, Any] = dict(raw_def) if raw_def is not None else dict(DEFAULT_RELEASE_DEFINITION)
+        effective_contract: dict[str, Any] = dict(raw_contract) if raw_contract is not None else dict(DEFAULT_RELEASE_DEFINITION["index_contract"])
+        vector_target = resolve_vector_target(
+            effective_contract,
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            generation=active_generation,
+        )
+        embedding_model, embedding_dim, query_instruction = _resolve_kb_embedding_contract(
+            vector_target=vector_target,
+            index_contract=effective_contract,
+            cfg=cfg,
+        )
+
+        retrieve_profiles = release_definition.get("retrieve_profiles", {})
+        if explicit_profile is not None:
+            if isinstance(retrieve_profiles, dict) and explicit_profile in retrieve_profiles:
+                resolved_profile = explicit_profile
+                profile_definition = retrieve_profiles[explicit_profile]
+            elif explicit_profile in RETRIEVE_PIPELINE_TEMPLATES:
+                resolved_profile = explicit_profile
+                profile_definition = RETRIEVE_PIPELINE_TEMPLATES[explicit_profile]
+            elif explicit_profile == "default" and (not isinstance(retrieve_profiles, dict) or not retrieve_profiles):
+                resolved_profile = "default"
+                profile_definition = DEFAULT_HYBRID_RETRIEVE_PIPELINE
+            else:
+                raise CustomException(
+                    status_code=400,
+                    detail=f"知识库 {kb_id} 不存在请求的检索 Profile: {explicit_profile}",
+                    custom_code=40020,
+                    data={"error_code": "PROFILE_NOT_FOUND", "kb_id": kb_id, "profile": explicit_profile},
+                )
+        elif isinstance(retrieve_profiles, dict) and "default" in retrieve_profiles:
+            resolved_profile = "default"
+            profile_definition = retrieve_profiles["default"]
+        else:
+            resolved_profile = "default"
+            profile_definition = DEFAULT_HYBRID_RETRIEVE_PIPELINE
+
+        raw_policies = release_definition.get("policies")
+        if isinstance(raw_policies, list):
+            active_policies = tuple(str(item) for item in raw_policies if isinstance(item, str))
+        else:
+            active_policies = (POLICY_CURRENT_VERSION, POLICY_SOURCE_REQUIRED)
+
+        compiled = compile_pipeline(resolve_pipeline_reference(profile_definition, expected_kind="retrieve"))
+        has_dense = any(node.op.startswith("recall.dense@") for node in compiled.nodes.values())
+        has_sparse = any(node.op.startswith("recall.bm25@") for node in compiled.nodes.values())
+        recall_limits = [int(node.params.get("limit", 60)) for node in compiled.nodes.values() if node.op.startswith(("recall.dense@", "recall.bm25@"))]
+        recall_limit = max(recall_limits) if recall_limits else 60
+
+        hierarchy_nodes = [node for node in compiled.nodes.values() if node.op == "graph.hierarchy_ref_walk@1.0.0"]
+        has_hierarchy = bool(hierarchy_nodes)
+        hierarchy_max_hops = int(hierarchy_nodes[0].params.get("max_hops", 1)) if hierarchy_nodes else 1
+        hierarchy_max_extra = int(hierarchy_nodes[0].params.get("max_extra", 4)) if hierarchy_nodes else 0
+        hierarchy_expand_parent = bool(hierarchy_nodes[0].params.get("expand_parent", True)) if hierarchy_nodes else False
+
+        allow_remote, require_remote, has_ce_node, node_rerank_model, node_rerank_timeout = _resolve_kb_rerank_flags(
+            release_definition=release_definition,
+            compiled=compiled,
+            active_policies=active_policies,
+        )
+
+        release_synonyms = release_definition.get("synonyms") if isinstance(release_definition, dict) else None
+        merged_synonyms = _merge_synonym_maps(
+            config_synonyms if isinstance(config_synonyms, dict) else None,
+            release_synonyms if isinstance(release_synonyms, dict) else None,
+            db_synonyms_by_kb.get(kb_id),
+            caller_synonyms,
+        )
+
+        plans.append(
+            _KbRetrievalPlan(
+                kb_id=kb_id,
+                active_generation=active_generation,
+                release_code=release_code,
+                vector_target=vector_target,
+                resolved_profile=resolved_profile,
+                compiled_pipeline=compiled,
+                active_policies=active_policies,
+                allow_remote_rerank=allow_remote,
+                require_remote_rerank=require_remote,
+                has_dense_recall=has_dense,
+                has_sparse_recall=has_sparse,
+                recall_limit=recall_limit,
+                has_hierarchy_ref_walk=has_hierarchy,
+                hierarchy_max_hops=hierarchy_max_hops,
+                hierarchy_max_extra=hierarchy_max_extra,
+                hierarchy_expand_parent=hierarchy_expand_parent,
+                has_cross_encoder_node=has_ce_node,
+                embedding_model=embedding_model,
+                embedding_dim=embedding_dim,
+                query_instruction=query_instruction,
+                reranker_model=node_rerank_model,
+                rerank_timeout_ms=node_rerank_timeout,
+                synonyms=merged_synonyms,
+            ),
+        )
+
+    required_kbs = [p.kb_id for p in plans if p.require_remote_rerank]
+    forbidden_kbs = [p.kb_id for p in plans if not p.allow_remote_rerank]
+    if required_kbs and forbidden_kbs:
+        raise CustomException(
+            status_code=400,
+            detail=f"跨库检索计划冲突：知识库 {required_kbs} 强制要求远端精排，但知识库 {forbidden_kbs} 禁止正文外发远端精排",
+            custom_code=40024,
+            data={
+                "error_code": "INCOMPATIBLE_MULTI_KB_RERANK_POLICY",
+                "required_kb_ids": required_kbs,
+                "forbidden_kb_ids": forbidden_kbs,
+            },
+        )
+    if required_kbs and not any(p.has_cross_encoder_node for p in plans):
+        raise CustomException(
+            status_code=400,
+            detail=f"跨库检索计划冲突：知识库 {required_kbs} 强制要求远端精排，与当前 Profile ({explicit_profile}) 不兼容",
+            custom_code=40024,
+            data={
+                "error_code": "INCOMPATIBLE_MULTI_KB_RERANK_POLICY",
+                "required_kb_ids": required_kbs,
+            },
+        )
+
+    explicit_rerank_models = sorted({p.reranker_model for p in plans if p.reranker_model})
+    if len(explicit_rerank_models) > 1 and required_kbs:
+        raise CustomException(
+            status_code=400,
+            detail=f"跨库检索计划冲突：多个强制精排知识库绑定了不兼容的精排模型 {explicit_rerank_models}",
+            custom_code=40024,
+            data={"error_code": "INCOMPATIBLE_MULTI_KB_RERANK_MODEL", "models": explicit_rerank_models},
+        )
+
+    any_require_remote = bool(required_kbs)
+    enable_global_remote_rerank = (not forbidden_kbs) and any(p.has_cross_encoder_node for p in plans)
+    effective_reranker_model = explicit_rerank_models[0] if explicit_rerank_models else str(getattr(cfg, "MODEL_RERANKER_NAME", "") or "")
+    return (plans, enable_global_remote_rerank, any_require_remote, effective_reranker_model)
+
+
+async def execute_multi_kb_retrieval(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    kb_ids: Sequence[str],
+    query: str,
+    profile: str | None = None,
+    top_k: int = 8,
+    max_tokens: int = 3500,
+    include_abolished: bool = False,
+    allow_historical: bool = False,
+    authorized_kb_ids: frozenset[str] | None = None,
+    principal_id: str | None = None,
+    tag_filters: list[str] | None = None,
+    doc_year: int | None = None,
+    std_code: str | None = None,
+    synonyms: dict[str, list[str]] | None = None,
+    include_advisory_synonyms: bool = False,
+    caller_timeout_ms: int | float | None = None,
+    request_deadline: RequestDeadline | None = None,
+    storage_client: RustFSClient | None = None,
+    vector_store: HybridVectorStore | None = None,
+    model_gateway: ModelGatewayClient | None = None,
+    settings: BaseConfig | None = None,
+) -> dict[str, Any]:
+    """统一跨库检索应用用例：单目标直达原生单库流水线，多目标执行七阶段自治召回 + 单次全局精排 + 单次全局打包。"""
+    request_started_at = time.monotonic()
+    cleaned_kbs = [str(item).strip() for item in kb_ids if str(item).strip()]
+    target_kb_ids = tuple(sorted(set(cleaned_kbs)))
+
+    if include_abolished and not allow_historical:
+        raise CustomException(
+            status_code=403,
+            detail="查询历史废止文档需要历史模式授权",
+            custom_code=40302,
+        )
+
+    if not target_kb_ids:
+        return {
+            "query": query,
+            "kb_ids": [],
+            "profile": profile or "default",
+            "evidences": [],
+            "facets": {},
+            "_meta": {
+                "citations": [],
+                "ranking_mode": "empty",
+                "embedding_groups": 0,
+                "rerank_calls": 0,
+                "pack_calls": 0,
+                "degraded": False,
+                "degradation_reasons": [],
+            },
+        }
+
+    if authorized_kb_ids is not None:
+        intersect_authorized_kbs(authorized_kb_ids=authorized_kb_ids, requested_kb_ids=target_kb_ids)
+
+    effective_top_k = max(1, int(top_k))
+    effective_max_tokens = max(1, int(max_tokens))
+    normalized_tag_filters = [str(tag).strip() for tag in (tag_filters or []) if str(tag).strip()]
+
+    # 单目标直达原生单库流水线
+    if len(target_kb_ids) == 1:
+        single_kb_id = target_kb_ids[0]
+        has_meta_filter = doc_year is not None or (isinstance(std_code, str) and bool(std_code.strip()))
+        single_fetch_k = min(max(effective_top_k * 3, 20), 30) if has_meta_filter else effective_top_k
+        single_result = await execute_retrieval(
+            db,
+            tenant_id=tenant_id,
+            kb_id=single_kb_id,
+            query=query,
+            profile=profile,
+            top_k=single_fetch_k,
+            max_tokens=effective_max_tokens,
+            include_abolished=include_abolished,
+            allow_historical=allow_historical,
+            authorized_kb_ids=authorized_kb_ids,
+            principal_id=principal_id,
+            tag_filters=normalized_tag_filters,
+            synonyms=synonyms,
+            include_advisory_synonyms=include_advisory_synonyms,
+            caller_timeout_ms=caller_timeout_ms,
+            request_deadline=request_deadline,
+            storage_client=storage_client,
+            vector_store=vector_store,
+            model_gateway=model_gateway,
+            settings=settings,
+        )
+        if has_meta_filter:
+            single_result = _filter_single_kb_retrieval_result(
+                single_result,
+                kb_id=single_kb_id,
+                doc_year=doc_year,
+                std_code=std_code,
+                top_k=effective_top_k,
+            )
+        else:
+            for ev in single_result.get("evidences") or []:
+                if isinstance(ev, dict) and not ev.get("kb_id"):
+                    ev["kb_id"] = single_kb_id
+            for cit in (single_result.get("_meta") or {}).get("citations") or []:
+                if isinstance(cit, dict) and not cit.get("kb_id"):
+                    cit["kb_id"] = single_kb_id
+        single_result["kb_ids"] = [single_kb_id]
+        return single_result
+
+    cfg = settings or get_config()
+    owns_store = False
+    store: HybridVectorStore | None = vector_store
+    if store is None and (getattr(cfg, "QDRANT_ENABLED", False) or str(getattr(cfg, "QDRANT_URL", "")).strip()):
+        store = QdrantHybridVectorStore.from_settings(cfg)
+        owns_store = True
+
+    if store is None:
+        raise CustomException(
+            status_code=503,
+            detail="Qdrant 混合检索引擎未启用或不可用，拒绝降级至本地内存检索",
+            custom_code=50310,
+        )
+
+    owns_model_gateway = False
+    active_model_gateway: ModelGatewayClient | None = model_gateway
+    if active_model_gateway is None and cfg.MODEL_GATEWAY_BASE_URL:
+        active_model_gateway = ModelGatewayClient.from_settings(cfg)
+        owns_model_gateway = True
+
+    owns_storage = False
+    active_storage: RustFSClient | None = storage_client
+
+    def _get_storage() -> RustFSClient:
+        nonlocal active_storage, owns_storage
+        if active_storage is None:
+            active_storage = RustFSClient.from_settings(cfg)
+            owns_storage = True
+        return active_storage
+
+    try:
+        today = shanghai_now().date()
+        # 阶段 1：短 PG 批量快照读 + 兼容性检查 + 立即释放只读事务
+        plans, enable_global_remote_rerank, any_require_remote, effective_reranker_model = await _load_multi_kb_plans(
+            db,
+            tenant_id=tenant_id,
+            target_kb_ids=target_kb_ids,
+            explicit_profile=profile,
+            include_advisory_synonyms=include_advisory_synonyms,
+            caller_synonyms=synonyms,
+            cfg=cfg,
+        )
+
+        service_budget_ms = max(1, int(getattr(cfg, "RETRIEVE_REQUEST_BUDGET_MS", 3000)))
+        reserve_delivery_ms = max(0, int(getattr(cfg, "RETRIEVE_DELIVERY_RESERVE_MS", 120)))
+        profile_budgets = [float(p.compiled_pipeline.timeout_ms) for p in plans if p.compiled_pipeline.timeout_ms is not None]
+        profile_budget_ms = min(profile_budgets) if profile_budgets else None
+        if request_deadline is not None:
+            active_deadline = request_deadline.tighten(
+                service_budget_ms=float(service_budget_ms),
+                profile_budget_ms=profile_budget_ms,
+                caller_timeout_ms=float(caller_timeout_ms) if caller_timeout_ms is not None else None,
+            )
+        else:
+            active_deadline = RequestDeadline.from_budgets(
+                service_budget_ms=float(service_budget_ms),
+                profile_budget_ms=profile_budget_ms,
+                caller_timeout_ms=float(caller_timeout_ms) if caller_timeout_ms is not None else None,
+                started_at=request_started_at,
+            )
+
+        degradation_reasons: list[str] = []
+
+        def _add_degradation(reason: str) -> None:
+            cleaned_r = reason.strip()
+            if cleaned_r and cleaned_r not in degradation_reasons:
+                degradation_reasons.append(cleaned_r)
+
+        # 阶段 2：按 (gateway_base_url, embedding_model, embedding_dim, query_instruction, normalized_query) 去重执行 G <= |T| 次查询编码
+        normalized_query = query.strip()
+        gateway_base = active_model_gateway.base_url.strip() if active_model_gateway is not None else ""
+        embed_keys_by_kb: dict[str, tuple[str, str, int, str, str]] = {}
+        unique_embed_keys: list[tuple[str, str, int, str, str]] = []
+        seen_embed_keys: set[tuple[str, str, int, str, str]] = set()
+
+        for plan in plans:
+            if not plan.has_dense_recall:
+                continue
+            ekey = (gateway_base, plan.embedding_model, plan.embedding_dim, plan.query_instruction, normalized_query)
+            embed_keys_by_kb[plan.kb_id] = ekey
+            if ekey not in seen_embed_keys:
+                seen_embed_keys.add(ekey)
+                unique_embed_keys.append(ekey)
+
+        async def _encode_group(ekey: tuple[str, str, int, str, str]) -> tuple[tuple[str, str, int, str, str], list[float] | None, str | None]:
+            _gw, emb_model, emb_dim, q_inst, norm_q = ekey
+            vec, err = await _resolve_online_query_dense_vector(
+                query=norm_q,
+                model_gateway=active_model_gateway,
+                embedding_model=emb_model,
+                query_instruction=q_inst,
+                expected_dim=emb_dim,
+                request_deadline=active_deadline,
+                reserve_delivery_ms=float(reserve_delivery_ms),
+            )
+            return (ekey, vec, err)
+
+        embed_results_list = await asyncio.gather(*(_encode_group(ekey) for ekey in unique_embed_keys)) if unique_embed_keys else []
+        embed_vectors_by_key: dict[tuple[str, str, int, str, str], list[float] | None] = {}
+        embed_errors_by_key: dict[tuple[str, str, int, str, str], str | None] = {}
+        for ekey, vec, err in embed_results_list:
+            embed_vectors_by_key[ekey] = vec
+            embed_errors_by_key[ekey] = err
+
+        for plan in plans:
+            if not plan.has_dense_recall:
+                continue
+            ekey = embed_keys_by_kb[plan.kb_id]
+            vec = embed_vectors_by_key.get(ekey)
+            err = embed_errors_by_key.get(ekey)
+            if vec is None and not plan.vector_target.allow_lexical_fallback:
+                raise CustomException(
+                    status_code=503,
+                    detail=f"知识库 {plan.kb_id} 方案要求语义召回且禁止词法降级，查询向量不可用",
+                    custom_code=50310,
+                    data={
+                        "error_code": "SEMANTIC_REQUIRED_EMBEDDING_UNAVAILABLE",
+                        "fail_closed": True,
+                        "kb_id": plan.kb_id,
+                        "reason": err or "embedding_unavailable",
+                    },
+                )
+            if err is not None:
+                _add_degradation(f"{plan.kb_id}:{err}")
+
+        # 阶段 3：有界并发库内自治 Qdrant 召回（零 PG 会话访问，保留原始稠密分与通道信号）
+        max_concurrency = max(1, int(getattr(cfg, "RETRIEVE_MULTI_KB_MAX_CONCURRENCY", 4)))
+        recall_semaphore = asyncio.Semaphore(max_concurrency)
+        kb_query_plans: dict[str, QueryPlan] = {plan.kb_id: analyze_query(raw_query=query, synonyms=plan.synonyms) for plan in plans}
+
+        async def _recall_single_kb(
+            plan: _KbRetrievalPlan,
+            exclude_builds: Sequence[str] = (),
+        ) -> tuple[str, HybridSearchBatchResult]:
+            async with recall_semaphore:
+                q_plan = kb_query_plans[plan.kb_id]
+                dense_vec = embed_vectors_by_key.get(embed_keys_by_kb[plan.kb_id]) if plan.has_dense_recall else None
+                kb_limit = min(max(plan.recall_limit, effective_top_k * 2), 500)
+                try:
+                    batch_res = await run_hybrid_vector_batch_search(
+                        store,
+                        target=plan.vector_target,
+                        query_plan=q_plan,
+                        dense_vector=dense_vec if plan.has_dense_recall else None,
+                        include_sparse=plan.has_sparse_recall,
+                        limit=kb_limit,
+                        tag_filters=normalized_tag_filters,
+                        exclude_build_uids=exclude_builds,
+                    )
+                except CustomException:
+                    raise
+                except Exception as exc:
+                    raise CustomException(
+                        status_code=503,
+                        detail=f"Qdrant 混合检索引擎不可用: {type(exc).__name__}",
+                        custom_code=50310,
+                        data={"fail_closed": True, "error_code": "VECTOR_STORE_UNAVAILABLE", "kb_id": plan.kb_id},
+                    ) from exc
+                return (plan.kb_id, batch_res)
+
+        recall_pairs = await asyncio.gather(*(_recall_single_kb(plan) for plan in plans))
+        recall_by_kb: dict[str, HybridSearchBatchResult] = dict(recall_pairs)
+
+        # 阶段 4：严格串行 PG 批量水合、可见性门控、精排前过期构建重试与复合键库内政策扩展
+        hits_by_kb: dict[str, list[RecallHit]] = {}
+        kb_visibility_maps: dict[str, dict[str, DocVisibilitySnapshot]] = {}
+        rejected_builds_by_kb: dict[str, set[str]] = {}
+        has_meta_filter = doc_year is not None or (isinstance(std_code, str) and bool(std_code.strip()))
+
+        async def _hydrate_and_gate_kb_serial(
+            plan: _KbRetrievalPlan,
+            batch_res: HybridSearchBatchResult,
+        ) -> tuple[list[RecallHit], dict[str, DocVisibilitySnapshot], set[str]]:
+            point_ids: list[str] = []
+            seen_pids: set[str] = set()
+            for pid, _ in (*batch_res.dense_hits, *batch_res.sparse_hits):
+                if pid not in seen_pids:
+                    seen_pids.add(pid)
+                    point_ids.append(pid)
+            if not point_ids:
+                return ([], {}, set())
+            hydrated = await _hydrate_evidences_from_pg(db, tenant_id=tenant_id, kb_id=plan.kb_id, point_ids=point_ids)
+            raw_hits = _assemble_kb_raw_hits(batch_res, hydrated)
+            verified_hits, verified_snaps = await _apply_pg_visibility_gate(
+                db,
+                tenant_id=tenant_id,
+                kb_id=plan.kb_id,
+                hits=raw_hits,
+                include_abolished=include_abolished,
+                tag_filters=normalized_tag_filters,
+                today=today,
+            )
+            kept_chunk_keys = {(h.chunk.kb_id, h.chunk.chunk_uid) for h in verified_hits}
+            rejected = {h.chunk.build_uid for h in raw_hits if (h.chunk.kb_id, h.chunk.chunk_uid) not in kept_chunk_keys and h.chunk.build_uid}
+            if has_meta_filter:
+                verified_hits = [h for h in verified_hits if _chunk_matches_meta_filters(h.chunk, doc_year=doc_year, std_code=std_code)]
+            return (verified_hits, verified_snaps, rejected)
+
+        for plan in plans:
+            v_hits, v_snaps, rejected = await _hydrate_and_gate_kb_serial(plan, recall_by_kb[plan.kb_id])
+            hits_by_kb[plan.kb_id] = v_hits
+            kb_visibility_maps[plan.kb_id] = dict(v_snaps)
+            if rejected:
+                rejected_builds_by_kb[plan.kb_id] = rejected
+
+        # 精排前单次小集合 must_not 过期构建重试（释放事务 -> 并发 Qdrant -> 串行 PG）
+        visibility_gate_retried = False
+        excluded_stale_builds_count = 0
+        retry_plans = [plan for plan in plans if rejected_builds_by_kb.get(plan.kb_id) and len(hits_by_kb.get(plan.kb_id, [])) < effective_top_k]
+        if retry_plans:
+            if db.in_transaction():
+                await db.rollback()
+            retry_exclusions = {p.kb_id: sorted(rejected_builds_by_kb[p.kb_id])[:_MAX_RETRY_EXCLUDE_BUILDS] for p in retry_plans}
+            excluded_stale_builds_count = sum(len(uids) for uids in retry_exclusions.values())
+            retry_pairs = await asyncio.gather(*(_recall_single_kb(p, exclude_builds=retry_exclusions[p.kb_id]) for p in retry_plans))
+            visibility_gate_retried = True
+            retry_by_kb = dict(retry_pairs)
+            for plan in retry_plans:
+                r_hits, r_snaps, _ = await _hydrate_and_gate_kb_serial(plan, retry_by_kb[plan.kb_id])
+                if len(r_hits) >= len(hits_by_kb.get(plan.kb_id, [])):
+                    hits_by_kb[plan.kb_id] = r_hits
+                kb_visibility_maps[plan.kb_id].update(r_snaps)
+
+        # 各库自治 hierarchy_ref_walk 与 amends_co_recall（严格串行使用 PG，复合键隔离）
+        expanded_pool: list[RecallHit] = []
+        seen_global_chunks: set[tuple[str, str]] = set()
+        for plan in plans:
+            kb_hits = list(hits_by_kb.get(plan.kb_id, []))
+            if not kb_hits:
+                continue
+            kb_vis_map = kb_visibility_maps[plan.kb_id]
+            kb_chunk_keys = {(h.chunk.kb_id, h.chunk.chunk_uid) for h in kb_hits}
+
+            if plan.has_hierarchy_ref_walk and plan.hierarchy_max_extra > 0:
+                extra_hits = await _collect_hierarchy_and_ref_walk(
+                    db,
+                    storage=_get_storage(),
+                    tenant_id=tenant_id,
+                    kb_id=plan.kb_id,
+                    hits=kb_hits,
+                    visibility_map=kb_vis_map,
+                    max_hops=plan.hierarchy_max_hops,
+                    max_extra=plan.hierarchy_max_extra,
+                    expand_parent=plan.hierarchy_expand_parent,
+                    today=today,
+                )
+                for extra in extra_hits:
+                    ekey_chunk = (extra.chunk.kb_id, extra.chunk.chunk_uid)
+                    if ekey_chunk not in kb_chunk_keys:
+                        kb_chunk_keys.add(ekey_chunk)
+                        kb_hits.append(extra)
+
+            pinned_hits: list[RecallHit] = []
+            if POLICY_AMENDS_CO_RECALL in plan.active_policies:
+                raw_pinned = await _collect_amends_pins(
+                    db,
+                    storage=_get_storage(),
+                    tenant_id=tenant_id,
+                    kb_id=plan.kb_id,
+                    verified_hits=kb_hits,
+                    visibility_map=kb_vis_map,
+                    today=today,
+                )
+                pinned_keys: set[tuple[str, str]] = set()
+                for pin in raw_pinned:
+                    pkey = (pin.chunk.kb_id, pin.chunk.chunk_uid)
+                    if pkey not in pinned_keys:
+                        pinned_keys.add(pkey)
+                        pinned_hits.append(pin)
+                if pinned_keys:
+                    kb_hits = [h for h in kb_hits if (h.chunk.kb_id, h.chunk.chunk_uid) not in pinned_keys]
+
+            for candidate in (*pinned_hits, *kb_hits):
+                gkey = (candidate.chunk.kb_id, candidate.chunk.chunk_uid)
+                if gkey not in seen_global_chunks:
+                    seen_global_chunks.add(gkey)
+                    expanded_pool.append(candidate)
+
+        # 结束阶段 4 只读事务并清空身份缓存，确保阶段 7 复核读取最新 PG 快照
+        if db.in_transaction():
+            await db.rollback()
+        db.expire_all()
+
+        # 阶段 5：全局可比基础预排序 S_base（零单库 DBSF 跨库比较）与单一全局送审选窗 W
+        non_amend_raw = [h for h in expanded_pool if not h.is_amendment]
+        amend_raw = [h for h in expanded_pool if h.is_amendment]
+        lexical_scores = compute_global_lexical_interaction_scores(query, non_amend_raw)
+
+        all_share_dense_space = (
+            len(unique_embed_keys) == 1 and all(p.has_dense_recall for p in plans) and embed_vectors_by_key.get(unique_embed_keys[0]) is not None
+        )
+        raw_dense_values = [
+            float(h.channel_scores["raw_dense"])
+            for h in non_amend_raw
+            if "raw_dense" in h.channel_scores and math.isfinite(float(h.channel_scores["raw_dense"]))
+        ]
+
+        scored_non_amend: list[RecallHit] = []
+        if all_share_dense_space and raw_dense_values:
+            g_ceil = max(1.0, max(raw_dense_values))
+            base_ranking_mode = "global_hybrid_base"
+            for hit, lex_score in zip(non_amend_raw, lexical_scores, strict=True):
+                raw_d = hit.channel_scores.get("raw_dense")
+                d_global = min(1.0, max(0.0, float(raw_d)) / g_ceil) if (raw_d is not None and math.isfinite(float(raw_d))) else 0.0
+                s_base = round(0.60 * d_global + 0.40 * lex_score, 6)
+                scored_non_amend.append(
+                    RecallHit(
+                        chunk=hit.chunk,
+                        score=s_base,
+                        channel="global_hybrid_base",
+                        rank=0,
+                        protected=hit.protected,
+                        is_amendment=False,
+                        amendment_of_doc_uid=None,
+                        is_ref_walk=hit.is_ref_walk,
+                        channel_scores={**hit.channel_scores, "global_dense": round(d_global, 6), "global_lexical": lex_score},
+                    ),
+                )
+        else:
+            base_ranking_mode = "global_lexical_base"
+            for hit, lex_score in zip(non_amend_raw, lexical_scores, strict=True):
+                scored_non_amend.append(
+                    RecallHit(
+                        chunk=hit.chunk,
+                        score=lex_score,
+                        channel="global_lexical_base",
+                        rank=0,
+                        protected=hit.protected,
+                        is_amendment=False,
+                        amendment_of_doc_uid=None,
+                        is_ref_walk=hit.is_ref_walk,
+                        channel_scores={**hit.channel_scores, "global_lexical": lex_score},
+                    ),
+                )
+
+        max_non_amend = max((h.score for h in scored_non_amend), default=0.5)
+        scored_amend = [
+            RecallHit(
+                chunk=hit.chunk,
+                score=round(max_non_amend + 0.05, 6),
+                channel="amends_pin",
+                rank=0,
+                protected=True,
+                is_amendment=True,
+                amendment_of_doc_uid=hit.amendment_of_doc_uid,
+                is_ref_walk=False,
+                channel_scores={**hit.channel_scores, "amends_pin": round(max_non_amend + 0.05, 6)},
+            )
+            for hit in amend_raw
+        ]
+
+        base_ranked_hits = [*scored_amend, *scored_non_amend]
+        base_ranked_hits.sort(
+            key=lambda item: (
+                not item.is_amendment,
+                not item.protected,
+                -item.score,
+                item.chunk.kb_id,
+                item.chunk.doc_uid,
+                item.chunk.chunk_uid,
+            ),
+        )
+        base_ranked_hits = [
+            RecallHit(
+                chunk=hit.chunk,
+                score=hit.score,
+                channel=hit.channel,
+                rank=idx,
+                protected=hit.protected,
+                is_amendment=hit.is_amendment,
+                amendment_of_doc_uid=hit.amendment_of_doc_uid,
+                is_ref_walk=hit.is_ref_walk,
+                channel_scores=dict(hit.channel_scores),
+            )
+            for idx, hit in enumerate(base_ranked_hits, start=1)
+        ]
+
+        # 阶段 6：0 或 1 次全局 Cross-Encoder 精排（RequestDeadline + 方案 B 事前准入；失败全池原子回退 S_base）
+        rerank_window_size = max(1, min(64, int(getattr(cfg, "MODEL_RERANK_WINDOW_SIZE", 24))))
+        rerank_max_pair_tokens = max(69, int(getattr(cfg, "MODEL_RERANK_MAX_PAIR_TOKENS", 512)))
+        rerank_max_query_tokens = max(1, int(getattr(cfg, "MODEL_RERANK_MAX_QUERY_TOKENS", 128)))
+        cfg_rerank_timeout_ms = max(1, int(getattr(cfg, "MODEL_RERANK_TIMEOUT_MS", 1500)))
+        gw_rerank_timeout_ms = getattr(active_model_gateway, "rerank_timeout_ms", None)
+        timeout_caps_ms = [float(cfg_rerank_timeout_ms)]
+        if isinstance(gw_rerank_timeout_ms, int) and not isinstance(gw_rerank_timeout_ms, bool) and gw_rerank_timeout_ms > 0:
+            timeout_caps_ms.append(float(gw_rerank_timeout_ms))
+        timeout_caps_ms.extend(float(p.rerank_timeout_ms) for p in plans if p.rerank_timeout_ms is not None)
+        effective_rerank_timeout_ms = min(timeout_caps_ms)
+
+        rerank_diagnostics: dict[str, Any] = {}
+        rerank_calls = 0
+        ranking_mode = base_ranking_mode if base_ranked_hits else "empty"
+        final_ranked_hits: list[RecallHit] = list(base_ranked_hits)
+        remote_gateway_ready = active_model_gateway is not None and bool(active_model_gateway.base_url.strip())
+
+        if enable_global_remote_rerank and base_ranked_hits:
+            if not remote_gateway_ready:
+                if any_require_remote:
+                    raise CustomException(
+                        status_code=503,
+                        detail="跨库策略强制要求远端精排，但模型网关未配置或不可用",
+                        custom_code=50312,
+                        data={"error_code": "REQUIRED_REMOTE_RERANK_UNAVAILABLE"},
+                    )
+            else:
+                effective_window = min(len(base_ranked_hits), rerank_window_size, 64)
+                window_entries, tail_entries = select_global_rerank_window(base_ranked_hits, effective_window)
+                window_hits = [hit for _orig_idx, hit in window_entries]
+                global_query_plan = QueryPlan(raw_query=normalized_query, expanded_terms=[])
+                try:
+                    rerank_calls = 1
+                    reranked_window = await rerank_cross_encoder(
+                        global_query_plan,
+                        window_hits,
+                        limit=len(window_hits),
+                        model_gateway=active_model_gateway,
+                        reranker_model=effective_reranker_model,
+                        request_deadline=active_deadline,
+                        window_size=len(window_hits),
+                        max_pair_tokens=rerank_max_pair_tokens,
+                        max_query_tokens=rerank_max_query_tokens,
+                        reserve_delivery_ms=float(reserve_delivery_ms),
+                        operator_timeout_ms=effective_rerank_timeout_ms,
+                        diagnostics_sink=rerank_diagnostics,
+                    )
+                    min_remote_score = min((h.score for h in reranked_window), default=0.0)
+                    tail_repacked: list[RecallHit] = []
+                    for tail_offset, (_orig_idx, tail_hit) in enumerate(tail_entries, start=1):
+                        tail_repacked.append(
+                            RecallHit(
+                                chunk=tail_hit.chunk,
+                                score=round(min_remote_score - 1e-4 * tail_offset, 6),
+                                channel=tail_hit.channel,
+                                rank=0,
+                                protected=tail_hit.protected,
+                                is_amendment=tail_hit.is_amendment,
+                                amendment_of_doc_uid=tail_hit.amendment_of_doc_uid,
+                                is_ref_walk=tail_hit.is_ref_walk,
+                                channel_scores=dict(tail_hit.channel_scores),
+                            ),
+                        )
+                    merged_entries: list[tuple[bool, RecallHit]] = [
+                        *((False, h) for h in reranked_window),
+                        *((True, h) for h in tail_repacked),
+                    ]
+                    merged_entries.sort(
+                        key=lambda pair: (
+                            not pair[1].is_amendment,
+                            not pair[1].protected,
+                            pair[0],
+                            -pair[1].score,
+                            pair[1].chunk.kb_id,
+                            pair[1].chunk.doc_uid,
+                            pair[1].chunk.chunk_uid,
+                        ),
+                    )
+                    final_ranked_hits = [
+                        RecallHit(
+                            chunk=hit.chunk,
+                            score=hit.score,
+                            channel=hit.channel,
+                            rank=idx,
+                            protected=hit.protected,
+                            is_amendment=hit.is_amendment,
+                            amendment_of_doc_uid=hit.amendment_of_doc_uid,
+                            is_ref_walk=hit.is_ref_walk,
+                            channel_scores=dict(hit.channel_scores),
+                        )
+                        for idx, (_is_tail, hit) in enumerate(merged_entries, start=1)
+                    ]
+                    ranking_mode = "global_cross_encoder"
+                except (ModelGatewayError, RuntimeError, TimeoutError) as exc:
+                    if any_require_remote:
+                        raise CustomException(
+                            status_code=503,
+                            detail=f"跨库策略强制要求远端精排，但全局精排失败: {exc}",
+                            custom_code=50312,
+                            data={"error_code": "REQUIRED_REMOTE_RERANK_FAILED", "reason": str(rerank_diagnostics.get("skip_reason") or type(exc).__name__)},
+                        ) from exc
+                    skip_reason = str(rerank_diagnostics.get("skip_reason") or getattr(exc, "reason", "") or type(exc).__name__)
+                    _add_degradation(f"global_rerank:fallback:{skip_reason}")
+                    # 若事前准入零 HTTP 拒入（actual_ms == 0.0 且 skip_reason 属于事前拒入），将远端调用计数记为 0
+                    if (
+                        skip_reason in {"capacity_rejected", "deadline_exhausted", "circuit_open", "qos_rejected"}
+                        and float(
+                            rerank_diagnostics.get("actual_ms", 0.0) or 0.0,
+                        )
+                        == 0.0
+                    ):
+                        rerank_calls = 0
+                    final_ranked_hits = list(base_ranked_hits)
+                    ranking_mode = base_ranking_mode
+
+        # 阶段 7：最终授权与版本/构建复核（串行 PG）+ 单次全局 evidence.pack
+        if db.in_transaction():
+            await db.rollback()
+        db.expire_all()
+
+        await _verify_live_principal_authorization(
+            db,
+            tenant_id=tenant_id,
+            principal_id=principal_id,
+            target_kb_ids=target_kb_ids,
+        )
+
+        doc_uids_by_kb: dict[str, set[str]] = {}
+        for hit in final_ranked_hits:
+            doc_uids_by_kb.setdefault(hit.chunk.kb_id, set()).add(hit.chunk.doc_uid)
+
+        final_composite_visibility_map: dict[tuple[str, str, str], DocVisibilitySnapshot] = {}
+        for kb_id in sorted(doc_uids_by_kb):
+            fresh_visible = await query_visible_documents_batch(
+                db,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                include_abolished=include_abolished,
+                allow_historical=allow_historical,
+                doc_uids=doc_uids_by_kb[kb_id],
+                today=today,
+            )
+            for uid, vis in fresh_visible.items():
+                final_composite_visibility_map[(tenant_id, kb_id, uid)] = DocVisibilitySnapshot(
+                    doc_uid=vis.doc_uid,
+                    active_version=int(vis.active_version),
+                    active_build_uid=vis.active_build_uid,
+                    lifecycle_status=vis.lifecycle_status,
+                    std_series_key=vis.doc.std_series_key,
+                    std_year=vis.doc.std_year,
+                    effective_date=vis.doc.effective_date.isoformat() if vis.doc.effective_date is not None else None,
+                    superseded_by=vis.doc.superseded_by_doc_uid,
+                )
+        if db.in_transaction():
+            await db.rollback()
+
+        surviving_non_amend: list[RecallHit] = []
+        surviving_host_keys: set[tuple[str, str]] = set()
+        amend_to_verify: list[RecallHit] = []
+        for hit in final_ranked_hits:
+            snap = final_composite_visibility_map.get((tenant_id, hit.chunk.kb_id, hit.chunk.doc_uid))
+            if snap is None or snap.active_version != hit.chunk.doc_version or snap.active_build_uid != hit.chunk.build_uid:
+                continue
+            if hit.is_amendment:
+                amend_to_verify.append(hit)
+            else:
+                surviving_non_amend.append(hit)
+                surviving_host_keys.add((hit.chunk.kb_id, hit.chunk.doc_uid))
+
+        surviving_amend = [hit for hit in amend_to_verify if not hit.amendment_of_doc_uid or (hit.chunk.kb_id, hit.amendment_of_doc_uid) in surviving_host_keys]
+        reverified_hits = [*surviving_amend, *surviving_non_amend]
+
+        enforce_current_version = any(POLICY_CURRENT_VERSION in p.active_policies for p in plans)
+        enforce_source_required = any(POLICY_SOURCE_REQUIRED in p.active_policies for p in plans)
+        evidence_set = validate_and_pack_evidence(
+            reverified_hits,
+            top_k=effective_top_k,
+            max_tokens=effective_max_tokens,
+            composite_visibility_map=final_composite_visibility_map,
+            enforce_current_version=enforce_current_version,
+            enforce_source_required=enforce_source_required,
+            include_abolished=include_abolished,
+            allow_historical=allow_historical,
+        )
+
+        normalized_citations: list[dict[str, Any]] = []
+        for item in evidence_set.citations:
+            cit = dict(item)
+            if "active_build_uid" not in cit and cit.get("build_uid"):
+                cit["active_build_uid"] = cit["build_uid"]
+            if "page_end" not in cit and cit.get("page_start") is not None:
+                cit["page_end"] = cit["page_start"]
+            normalized_citations.append(cit)
+        citation_by_ref = {str(cit.get("ref_id")): cit for cit in normalized_citations if cit.get("ref_id")}
+
+        packed_evidences: list[dict[str, Any]] = []
+        for ev in evidence_set.evidences:
+            ev_copy = dict(ev)
+            cit = citation_by_ref.get(str(ev_copy.get("ref_id") or ""), {})
+            if "doc_version" not in ev_copy and cit.get("doc_version") is not None:
+                ev_copy["doc_version"] = cit["doc_version"]
+            if "active_build_uid" not in ev_copy and cit.get("build_uid"):
+                ev_copy["active_build_uid"] = cit["build_uid"]
+            if "page_end" not in ev_copy and ev_copy.get("page_start") is not None:
+                ev_copy["page_end"] = ev_copy["page_start"]
+            packed_evidences.append(ev_copy)
+
+        meta_payload: dict[str, Any] = {
+            "citations": normalized_citations,
+            "retrieval_backend": "qdrant",
+            "ranking_mode": ranking_mode,
+            "embedding_groups": len(unique_embed_keys),
+            "rerank_calls": rerank_calls,
+            "pack_calls": 1,
+            "remote_rerank_skipped_by_policy": not enable_global_remote_rerank and any(not p.allow_remote_rerank for p in plans),
+            "degraded": bool(degradation_reasons) or bool(evidence_set.degraded),
+            "degradation_reasons": degradation_reasons,
+            "request_budget_ms": round(active_deadline.budget_ms, 3),
+            "validation": dict(evidence_set.validation_summary),
+            "visibility_gate_retried": visibility_gate_retried,
+            "excluded_stale_builds": excluded_stale_builds_count,
+        }
+        if rerank_diagnostics:
+            meta_payload["rerank"] = dict(rerank_diagnostics)
+
+        return {
+            "query": query,
+            "kb_ids": list(target_kb_ids),
+            "profile": profile or "default",
+            "evidences": packed_evidences,
+            "facets": dict(evidence_set.facets),
+            "_meta": meta_payload,
+        }
+    except (SQLAlchemyError, OSError) as exc:
+        raise_pg_unavailable(exc, stage="execute_multi_kb_retrieval")
     finally:
         if owns_store and store is not None:
             await store.close()

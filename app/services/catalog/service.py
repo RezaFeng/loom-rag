@@ -10,7 +10,7 @@ import uuid
 from collections.abc import Collection, Mapping
 from typing import Any, cast
 
-from sqlalchemy import delete, func, or_, select, update
+from sqlalchemy import delete, func, or_, select, union, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -139,6 +139,35 @@ def _build_nested_directory_tree(rows: list[KbDirectory]) -> list[dict[str, Any]
         else:
             roots.append(node)
     return roots
+
+
+async def discover_tenant_kb_ids_bounded(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    limit: int,
+) -> tuple[tuple[str, ...], bool]:
+    """按 ``LIMIT limit + 1`` 有界发现租户下真实存在的知识库标识（严禁空集隐式回退 default-kb）。"""
+    effective_limit = max(1, int(limit))
+    q_catalog = select(KbCatalog.kb_id.label("kb_id")).where(
+        KbCatalog.tenant_id == tenant_id,
+        or_(KbCatalog.is_deleted.is_(None), KbCatalog.is_deleted == 0),
+    )
+    q_binding = select(KbBinding.kb_id.label("kb_id")).where(KbBinding.tenant_id == tenant_id)
+    q_release = select(KbRelease.kb_id.label("kb_id")).where(KbRelease.tenant_id == tenant_id)
+    q_doc = select(KbDocument.kb_id.label("kb_id")).where(
+        KbDocument.tenant_id == tenant_id,
+        KbDocument.lifecycle_status != DocumentLifecycleStatus.DELETED.value,
+    )
+    q_concept = select(KbConcept.kb_id.label("kb_id")).where(
+        KbConcept.tenant_id == tenant_id,
+        or_(KbConcept.is_deleted.is_(None), KbConcept.is_deleted == 0),
+    )
+    unioned = union(q_catalog, q_binding, q_release, q_doc, q_concept).subquery()
+    stmt = select(unioned.c.kb_id).order_by(unioned.c.kb_id.asc()).limit(effective_limit + 1)
+    rows = [str(kid).strip() for kid in (await db.execute(stmt)).scalars().all() if str(kid or "").strip()]
+    has_more = len(rows) > effective_limit
+    return (tuple(rows[:effective_limit]), has_more)
 
 
 async def list_knowledge_bases(

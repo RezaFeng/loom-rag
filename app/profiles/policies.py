@@ -13,6 +13,8 @@ from app.utils.doc_code_parser import iter_universal_doc_series, normalize_doc_s
 POLICY_CURRENT_VERSION = "current-version@1"
 POLICY_SOURCE_REQUIRED = "source-required@1"
 POLICY_AMENDS_CO_RECALL = "amends-co-recall@1"
+POLICY_FORBID_REMOTE_RERANK = "forbid-remote-rerank@1"
+POLICY_REQUIRE_REMOTE_RERANK = "require-remote-rerank@1"
 
 _DRAFT_KEYWORDS: tuple[str, ...] = (
     "草案",
@@ -164,6 +166,8 @@ def extract_document_relations(
 __all__ = [
     "POLICY_AMENDS_CO_RECALL",
     "POLICY_CURRENT_VERSION",
+    "POLICY_FORBID_REMOTE_RERANK",
+    "POLICY_REQUIRE_REMOTE_RERANK",
     "POLICY_SOURCE_REQUIRED",
     "extract_doc_series_metadata",
     "extract_document_relations",

@@ -36,6 +36,7 @@ class TenantScope:
     allow_historical: bool = False
     principal_id: str = "dev-console"
     role: str = "admin"
+    explicit_single_kb: bool = False
 
     @property
     def is_admin(self) -> bool:
@@ -132,24 +133,57 @@ def _parse_forwarded_tenant_scope(
 ) -> TenantScope:
     """解析并校验可信网关或开发环境透传的租户、目标知识库与授权知识库交集。"""
     tenant_id = (x_tenant_id or settings.KB_DEFAULT_TENANT_ID).strip()
-    kb_id = (x_kb_id or settings.KB_DEFAULT_KB_ID).strip()
-    if not tenant_id or not kb_id:
+    if not tenant_id:
         raise CustomException(status_code=400, detail="租户标识或知识库标识不能为空", custom_code=40001)
-    if len(tenant_id) > 64 or len(kb_id) > 64:
+    if len(tenant_id) > 64:
+        raise CustomException(status_code=400, detail="租户标识或知识库标识长度超过 64 字符限制", custom_code=40002)
+
+    if x_kb_id is not None and x_kb_id != "" and not x_kb_id.strip():
+        raise CustomException(status_code=400, detail="租户标识或知识库标识不能为空", custom_code=40001)
+
+    explicit_kb_id = x_kb_id.strip() if (x_kb_id is not None and x_kb_id.strip()) else None
+    if explicit_kb_id is not None and len(explicit_kb_id) > 64:
         raise CustomException(status_code=400, detail="租户标识或知识库标识长度超过 64 字符限制", custom_code=40002)
 
     if x_authorized_kb_ids is not None:
-        parsed_authorized = {item.strip() for item in x_authorized_kb_ids.split(",") if item.strip()}
-        if any(len(item) > 64 for item in parsed_authorized):
-            raise CustomException(status_code=400, detail="授权知识库标识长度超过 64 字符限制", custom_code=40002)
-        if "*" not in parsed_authorized and kb_id not in parsed_authorized:
-            raise CustomException(
-                status_code=403,
-                detail="当前请求未获目标知识库访问授权",
-                custom_code=40301,
-            )
-        effective_kb_ids = frozenset(parsed_authorized)
+        ordered_authorized: list[str] = []
+        seen_authorized: set[str] = set()
+        for raw_item in x_authorized_kb_ids.split(","):
+            item = raw_item.strip()
+            if not item:
+                continue
+            if item != "*" and len(item) > 64:
+                raise CustomException(status_code=400, detail="授权知识库标识长度超过 64 字符限制", custom_code=40002)
+            if item not in seen_authorized:
+                seen_authorized.add(item)
+                ordered_authorized.append(item)
+
+        if explicit_kb_id is not None:
+            if "*" not in seen_authorized and explicit_kb_id not in seen_authorized:
+                raise CustomException(
+                    status_code=403,
+                    detail="当前请求未获目标知识库访问授权",
+                    custom_code=40301,
+                )
+            kb_id = explicit_kb_id
+            explicit_single_kb = True
+        else:
+            if not ordered_authorized:
+                raise CustomException(
+                    status_code=403,
+                    detail="当前请求未获目标知识库访问授权",
+                    custom_code=40301,
+                )
+            kb_id = settings.KB_DEFAULT_KB_ID if ("*" in seen_authorized or settings.KB_DEFAULT_KB_ID in seen_authorized) else ordered_authorized[0]
+            explicit_single_kb = False
+        effective_kb_ids = frozenset(seen_authorized)
     else:
+        kb_id = explicit_kb_id if explicit_kb_id is not None else settings.KB_DEFAULT_KB_ID.strip()
+        if not kb_id:
+            raise CustomException(status_code=400, detail="租户标识或知识库标识不能为空", custom_code=40001)
+        if len(kb_id) > 64:
+            raise CustomException(status_code=400, detail="租户标识或知识库标识长度超过 64 字符限制", custom_code=40002)
+        explicit_single_kb = explicit_kb_id is not None
         effective_kb_ids = frozenset({kb_id})
 
     cleaned_principal = (principal_id or "dev-console").strip() or "dev-console"
@@ -161,6 +195,7 @@ def _parse_forwarded_tenant_scope(
         allow_historical=x_allow_historical,
         principal_id=cleaned_principal,
         role=cleaned_role,
+        explicit_single_kb=explicit_single_kb,
     )
 
 
@@ -173,6 +208,7 @@ def _build_scope_from_credential(
     """严格根据服务端绑定凭据构建 TenantScope，防止客户端请求头越权篡改租户、知识库集合、主体身份与角色。"""
     authorized_kb_ids = frozenset(credential.authorized_kb_ids)
     has_wildcard = "*" in authorized_kb_ids
+    explicit_single_kb = False
     if x_kb_id is not None and x_kb_id.strip():
         kb_id = x_kb_id.strip()
         if len(kb_id) > 64:
@@ -183,8 +219,10 @@ def _build_scope_from_credential(
                 detail="当前请求未获目标知识库访问授权",
                 custom_code=40301,
             )
+        explicit_single_kb = True
     elif credential.kb_id:
         kb_id = credential.kb_id
+        explicit_single_kb = True
     elif has_wildcard or settings.KB_DEFAULT_KB_ID in authorized_kb_ids:
         kb_id = settings.KB_DEFAULT_KB_ID
     else:
@@ -197,6 +235,7 @@ def _build_scope_from_credential(
         allow_historical=credential.allow_historical,
         principal_id=(credential.principal_id or f"svc:{credential.tenant_id}").strip(),
         role=(credential.role or "retrieve_only").strip().lower(),
+        explicit_single_kb=explicit_single_kb,
     )
 
 
