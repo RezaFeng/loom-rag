@@ -35,6 +35,12 @@
 | [PR24 零硬编码业务标签分类、受控词库闭环与智能体分面发现](PR24-configurable-taxonomy-agent-facets.md) | 11、23 | 清除源码行业硬编码，落地数据库驱动标签/同义词包闭环，向上游智能体暴露标签地图与布尔分面过滤 |
 | [PR25 原生 PDF 解析加固、无特权检索主链路收口与在线检索低延迟优化](PR25-parsing-retrieval-hardening.md) | 16、19、23、24 | 双栏 XY-Cut/三线表/续表加固、乱码与低内存探针、退役 `recall.anchor`/`ExactAnchor`、默认链路减法、纯净等权 DBSF、语言级稀疏编码与低延迟优化 |
 | [PR27 免费开源纯 CPU ONNX PDF 解析管线与默认开启本地 RapidOCR 兜底（无 OpenVINO）](PR27-cpu-onnx-pdf-and-local-ocr.md) | 15、16、25、26 | `pypdfium2 + PP_DOC_LAYOUTV2 + LynxTSR`（46 MB FP32 ONNX，Apache-2.0）零 OCR 数字 PDF 解析、退役 `_extract_controlled_three_line_tables` / `SLANet_plus` / 手写原生列轨道规则、默认开启 `LocalRapidOCRProvider`（纯 ONNX Runtime、严格 GPU 互斥、复用队列治理） |
+| [PR34 Dify 兼容协议、控制台调试入口与测试夹具彻底退役](PR34-dify-retirement.md) | 08、12、23 | 彻底删除 `/v1/dify/retrieval`、Dify Schema/服务/前端入口及 `web/dist` 同步重编，安全与版本反例无损迁至 REST/MCP，`test_cutover.py` 防回流 |
+| [PR35 精排响应完整性门禁、查询锚定选窗与请求截止时间事前准入](PR35-rerank-integrity-window-and-deadline.md) | 14、25、34 | A-05 精排响应索引双射与有限值校验、查询锚定连续窗口与联合 Token 预算、彻底拔除 450ms 硬编码、单调时钟 `RequestDeadline` 传播与方案 B 工作量分桶事前准入 |
+| [PR36 MCP 三集合授权契约与跨库自治召回单次全局精排架构](PR36-mcp-scope-and-global-multi-kb-retrieval.md) | 08、12、34、35 | $T \subseteq C \subseteq A$ 三集合授权代数（修复省略头误 403 与静默丢库、有界通配发现），跨库 $G$ 次共享编码、复合身份可见性扩展、消除跨库 DBSF 噪声放大、`<= 1` 次全局精排与单次全局打包 |
+| [PR37 旗舰评测套件生产等价性对齐与 6 类数据集无关 OCR 错误归因](PR37-benchmark-parity-and-ocr-error-attribution.md) | 27 | 评测精排生产等价选窗与 5 类异常分桶、SHA-256 向量缓存指纹、真实歪斜/红章探针与严格非零退出门禁、三视图分离指标、同源分组与 6 类数据集无关 OCR 错误归因 |
+| [PR38 第一性原理双极性 Retinex 光照恢复与 DBNet 概率图弧长条带展开算子](PR38-ocr-signal-retinex-and-curved-ribbon.md) | 27 | 严格恒等不变量 $F(I)=I$、单次 $\pi$-周期 15° 歪斜探针、物理前检双极性 Retinex（保护反白/空白/红章）、`PP-OCRv6_det` 原始概率图弧长条带展开与局部/全局雅可比守卫 |
+| [PR39 纯 CPU 扫描页版面分区、非 Guillotine 拓扑阅读序、原生分辨率对焦与扫描表 LynxTSR](PR39-cpu-ocr-layout-foveation-and-tables.md) | 27、38 | `app/utils/onnx_layout_table.py` 共享单例、`XY-Cut + Tarjan SCC` 排列不变阅读序、原生分辨率区域对焦与张量面积硬预算、扫描表 `LynxTSR` 单次归属结构化与 `furniture` 隔离 |
 
 各项初始状态为 UNVERIFIED。单机探针、替身故障回放和容量验收分别记录。用 [PR 证据表](TEMPLATE.md) 绑定提交、版本、命令、原始记录与缺口。PR22 的支持矩阵按实际通过的部署组合发布。
 
