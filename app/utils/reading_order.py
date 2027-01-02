@@ -231,29 +231,46 @@ def _select_xy_cut(nodes: list[_NormNode]) -> tuple[str, list[list[_NormNode]]] 
     best_h = max(safe_h_gaps, key=lambda g: (g[0], -g[1])) if safe_h_gaps else None
     best_v = max(v_gaps, key=lambda g: (g[0], -g[1])) if v_gaps else None
 
-    if best_h is not None:
-        _, h_start, h_end = best_h
-        cut_y = (h_start + h_end) / 2.0
-        top_part: list[_NormNode] = []
-        bot_part: list[_NormNode] = []
-        for nd in nodes:
-            if h_end > h_start:
-                if nd.y1 <= h_start:
+    prefer_v = False
+    if best_h is not None and best_v is not None:
+        v_gap, v_start, v_end = best_v
+        left_nodes = [nd for nd in nodes if nd.x1 <= v_start]
+        right_nodes = [nd for nd in nodes if nd.x0 >= v_end]
+        if left_nodes and right_nodes:
+            min_col_w = min(
+                max(nd.x1 for nd in left_nodes) - min(nd.x0 for nd in left_nodes),
+                max(nd.x1 for nd in right_nodes) - min(nd.x0 for nd in right_nodes),
+            )
+            multi_band = bool(
+                _find_clean_gaps([(nd.y0, nd.y1) for nd in left_nodes]) or _find_clean_gaps([(nd.y0, nd.y1) for nd in right_nodes]),
+            )
+            is_major_h_break = best_h[0] >= max(60.0, 1.8 * min(median_h, 60.0)) and best_h[0] >= v_gap
+            prefer_v = multi_band and min_col_w >= _MIN_MULTICOLUMN_WIDTH and v_gap <= min_col_w and not is_major_h_break
+
+    for axis in ("v", "h") if prefer_v else ("h", "v"):
+        if axis == "v" and best_v is not None:
+            _, v_start, v_end = best_v
+            left_part = [nd for nd in nodes if nd.x1 <= v_start]
+            right_part = [nd for nd in nodes if nd.x0 >= v_end]
+            if left_part and right_part and (len(left_part) + len(right_part) == len(nodes)):
+                return ("v", [left_part, right_part])
+        elif axis == "h" and best_h is not None:
+            _, h_start, h_end = best_h
+            cut_y = (h_start + h_end) / 2.0
+            top_part: list[_NormNode] = []
+            bot_part: list[_NormNode] = []
+            for nd in nodes:
+                if h_end > h_start:
+                    if nd.y1 <= h_start:
+                        top_part.append(nd)
+                    elif nd.y0 >= h_end:
+                        bot_part.append(nd)
+                elif nd.y1 <= cut_y and not (nd.y0 == cut_y and nd.y1 == cut_y):
                     top_part.append(nd)
-                elif nd.y0 >= h_end:
+                elif nd.y0 >= cut_y:
                     bot_part.append(nd)
-            elif nd.y1 <= cut_y and not (nd.y0 == cut_y and nd.y1 == cut_y):
-                top_part.append(nd)
-            elif nd.y0 >= cut_y:
-                bot_part.append(nd)
-        if top_part and bot_part and (len(top_part) + len(bot_part) == len(nodes)):
-            return ("h", [top_part, bot_part])
-    if best_v is not None:
-        _, v_start, v_end = best_v
-        left_part = [nd for nd in nodes if nd.x1 <= v_start]
-        right_part = [nd for nd in nodes if nd.x0 >= v_end]
-        if left_part and right_part and (len(left_part) + len(right_part) == len(nodes)):
-            return ("v", [left_part, right_part])
+            if top_part and bot_part and (len(top_part) + len(bot_part) == len(nodes)):
+                return ("h", [top_part, bot_part])
     return None
 
 

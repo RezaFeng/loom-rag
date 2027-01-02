@@ -290,6 +290,32 @@ def test_pr39_ac01_non_guillotine_topological_reading_order_and_permutation_inva
         got, _ = sort_blocks_topological_reading_order(shuffled)
         assert [b.block_id for b in got] == expected_asym_lower
 
+    # 11. 不等高双栏尾页（右栏提前结束）与错位交错双栏：禁止跨栏横跳，保持 20 次排列不变性
+    unequal_tail_2col = [
+        OrderableBlock("L1", (50, 100, 450, 140), kind="paragraph"),
+        OrderableBlock("L2", (50, 160, 450, 200), kind="paragraph"),
+        OrderableBlock("L3", (50, 220, 450, 260), kind="paragraph"),
+        OrderableBlock("R1", (550, 100, 950, 140), kind="paragraph"),
+        OrderableBlock("R2", (550, 160, 950, 200), kind="paragraph"),
+    ]
+    staggered_2col = [
+        OrderableBlock("L1", (50, 100, 450, 140), kind="paragraph"),
+        OrderableBlock("L2", (50, 220, 450, 260), kind="paragraph"),
+        OrderableBlock("R1", (550, 160, 950, 200), kind="paragraph"),
+        OrderableBlock("R2", (550, 280, 950, 320), kind="paragraph"),
+    ]
+    for layout_blocks, expected_ids in (
+        (unequal_tail_2col, ["L1", "L2", "L3", "R1", "R2"]),
+        (staggered_2col, ["L1", "L2", "R1", "R2"]),
+    ):
+        res_col, _ = sort_blocks_topological_reading_order(layout_blocks)
+        assert [b.block_id for b in res_col] == expected_ids
+        for _ in range(20):
+            shuffled = list(layout_blocks)
+            rng.shuffle(shuffled)
+            got, _ = sort_blocks_topological_reading_order(shuffled)
+            assert [b.block_id for b in got] == expected_ids
+
 
 def test_pr39_ac02_real_cdla_layout_furniture_isolation_and_shared_singleton(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """PR39-AC02: 真实本地 layout_cdla.onnx + PP-OCRv6 处理页眉页脚与多栏正文，furniture 隔离且默认离线零报错。"""
