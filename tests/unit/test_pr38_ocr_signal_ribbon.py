@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import io
 import math
+import time
 from pathlib import Path
 
 import numpy as np
@@ -16,11 +17,14 @@ from app.utils.image_ops import (
     SkewProbeResult,
     estimate_pil_skew_angle,
     flatten_illumination_for_ocr,
+    label_connected_components_8,
     probe_pil_skew_geometry,
 )
 from app.utils.ocr_signal_ribbon import (
     IlluminationProbe,
     TextRibbonResult,
+    _bilinear_sample_rgb,
+    _check_simple_closed_polygon,
     enhance_dual_polarity_retinex,
     extract_text_ribbons_from_prob_map,
     probe_illumination_degradation,
@@ -508,6 +512,31 @@ def test_pr38_ac03_contraction_guard_curvature_self_intersection_and_neighbor_co
     assert omega_ribbons[0].is_curved is False
     assert omega_ribbons[0].ribbon_fallback_reason == "normal_self_intersection"
 
+    # 3c. P1-1 反例：2.18π (392°) 缓曲率紧螺距重叠螺旋（R=80->95px，线宽 9px），局部 |κ|w << 0.85 但纵向边界边自交
+    lap_w, lap_h = 420, 420
+    lap_rgb = np.full((lap_h, lap_w, 3), 255, dtype=np.uint8)
+    lap_img = Image.new("L", (lap_w, lap_h), 0)
+    lap_th = np.linspace(0.0, 2.18 * math.pi, 360)
+    lap_pts = [
+        (
+            210.0 + (80.0 + 15.0 * th / (2.18 * math.pi)) * math.cos(th),
+            210.0 + (80.0 + 15.0 * th / (2.18 * math.pi)) * math.sin(th),
+        )
+        for th in lap_th
+    ]
+    ImageDraw.Draw(lap_img).line(lap_pts, fill=255, width=9, joint="curve")
+    lap_prob = np.zeros((lap_h, lap_w), dtype=np.float32)
+    lap_prob[np.asarray(lap_img) > 128] = 0.92
+    lap_ribbons = extract_text_ribbons_from_prob_map(lap_prob, lap_rgb, unclip_ratio=1.6, min_jacobian=0.15)
+    assert len(lap_ribbons) == 1
+    assert lap_ribbons[0].is_curved is False
+    assert lap_ribbons[0].max_kappa_w <= 0.85
+    assert lap_ribbons[0].ribbon_fallback_reason == "normal_self_intersection"
+    assert len(lap_ribbons[0].polygon_px) == 4
+    # 独立校验简单闭合多边形判别器：正常凸四边形通过，8 字交叉退化多边形拒绝
+    assert _check_simple_closed_polygon(np.array([[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]])) is True
+    assert _check_simple_closed_polygon(np.array([[0.0, 0.0], [10.0, 10.0], [10.0, 0.0], [0.0, 10.0]])) is False
+
     # 4. 紧邻双弯行碰撞守卫：两条弯曲掩码仅隔 1px 缝隙，外扩 1.6x 条带侵入邻行 >= 15%，必须拦截回退
     cw, ch = 720, 320
     dual_rgb = np.full((ch, cw, 3), 255, dtype=np.uint8)
@@ -604,3 +633,104 @@ def test_pr38_ac04_real_ppocrv6_curved_arc_and_sine_ribbon_end_to_end() -> None:
         poly_area_ratio = float(np.sum(poly_mask)) / bbox_area
         assert ink_recall >= 0.85, f"{case_name} 密集多边形未充分覆盖弯曲笔画: recall={ink_recall:.3f}"
         assert poly_area_ratio < 0.70, f"{case_name} 多边形未紧贴弯曲轮廓: area_ratio={poly_area_ratio:.3f}"
+
+
+def test_pr38_audit_p1_pixel_center_orientation_and_linear_complexity() -> None:
+    """独立审计 P1-2/P1-3/P1-4 回归：像素中心对齐、上倾 -59°/马蹄拱形正向展开与 1024² 碎点线性耗时。"""
+    # 1. P1-2: 10x10 图像像素中心精确采样 (5.5, 5.5)、(9.5, 5.5)、(5.5, 9.5) 无 -0.5 偏移且右/下边缘不抹白
+    grid = np.zeros((10, 10, 3), dtype=np.float32)
+    for gy in range(10):
+        for gx in range(10):
+            grid[gy, gx] = [gx * 20.0 + 10.0, gy * 20.0 + 10.0, (gx + gy) * 10.0]
+    sx = np.array([[5.5, 9.5, 5.5, 0.5, -0.1, 10.1]])
+    sy = np.array([[5.5, 5.5, 9.5, 0.5, 5.5, 5.5]])
+    sampled = _bilinear_sample_rgb(grid, sx, sy, fill_value=255.0)[0]
+    assert np.array_equal(sampled[0], grid[5, 5].astype(np.uint8))
+    assert np.array_equal(sampled[1], grid[5, 9].astype(np.uint8))
+    assert np.array_equal(sampled[2], grid[9, 5].astype(np.uint8))
+    assert np.array_equal(sampled[3], grid[0, 0].astype(np.uint8))
+    assert np.array_equal(sampled[4], np.array([255, 255, 255], dtype=np.uint8))
+    assert np.array_equal(sampled[5], np.array([255, 255, 255], dtype=np.uint8))
+
+    # 2. P1-3a: 马蹄拱形测地中心线方向对齐（左红右蓝，严禁 180° 倒置）
+    hw, hh = 420, 340
+    h_rgb = np.full((hh, hw, 3), 255, dtype=np.uint8)
+    h_img = Image.new("L", (hw, hh), 0)
+    ht = np.linspace(math.pi * 1.15, -math.pi * 0.15, 200)
+    h_pts = [(210.0 + 110.0 * math.cos(th), 210.0 - 110.0 * math.sin(th)) for th in ht]
+    ImageDraw.Draw(h_img).line(h_pts, fill=255, width=16, joint="curve")
+    h_rgb[195:275, 65:145] = [230, 20, 20]
+    h_rgb[195:275, 275:355] = [20, 20, 230]
+    h_pm = np.where(np.asarray(h_img) > 128, 0.92, 0.0).astype(np.float32)
+    h_rbs = extract_text_ribbons_from_prob_map(h_pm, h_rgb, unclip_ratio=1.6)
+    assert len(h_rbs) == 1
+    assert h_rbs[0].is_curved is True
+    left_rgb = h_rbs[0].crop_rgb[:, :24].mean(axis=(0, 1))
+    right_rgb = h_rbs[0].crop_rgb[:, -24:].mean(axis=(0, 1))
+    assert float(left_rgb[0]) > 180.0
+    assert float(left_rgb[2]) < 60.0
+    assert float(right_rgb[2]) > 180.0
+    assert float(right_rgb[0]) < 60.0
+
+    # 3. P1-3b: 真实 PP-OCRv6 验证上倾 -59° 文本行与 210° 马蹄拱形印章文字正向可读
+    det_sess, rec_sess, chars = _load_real_ppocrv6_sessions()
+
+    font = _load_cjk_font(34)
+    tilt_expected = "HT-2027-5901 上倾测试"
+    tilt_base = Image.new("RGB", (620, 620), (255, 255, 255))
+    ImageDraw.Draw(tilt_base).text((120, 290), tilt_expected, fill=(15, 15, 15), font=font)
+    tilt_rgb = np.asarray(tilt_base.rotate(59.0, resample=Image.Resampling.BICUBIC, fillcolor=(255, 255, 255)), dtype=np.uint8)
+    pm_t, sxt, syt = run_dbnet_probability_map(det_sess, tilt_rgb)
+    tilt_rbs = extract_text_ribbons_from_prob_map(pm_t, tilt_rgb, scale_x=sxt, scale_y=syt)
+    assert len(tilt_rbs) == 1
+    tilt_txt, tilt_conf, _ = _run_real_ppocrv6_rec(rec_sess, chars, tilt_rbs[0].crop_rgb)
+    assert tilt_conf >= 0.90
+    assert _char_accuracy(tilt_txt, tilt_expected) >= 0.95
+
+    # 210° 马蹄拱形测地路径（触发 multi_branch + 方向对齐）真实 PP-OCRv6_rec 正向识别
+    hs_expected = "企业知识库文档系统专用核验印章 2027-0881 存档"
+    hs_w, hs_h, hs_r, hs_apex = 820, 640, 245.0, 90.0
+    hs_rgb = _render_arc_curved_text(hs_expected, width=hs_w, height=hs_h, radius=hs_r, apex_y=hs_apex, font_size=28)
+    hs_pm_img = Image.new("L", (hs_w, hs_h), 0)
+    hs_thetas = np.linspace(-math.radians(105.0), math.radians(105.0), 300)
+    hs_cx, hs_cy = hs_w / 2.0, hs_apex + hs_r
+    hs_arc_pts = [(hs_cx + hs_r * math.sin(th), hs_cy - hs_r * math.cos(th)) for th in hs_thetas]
+    ImageDraw.Draw(hs_pm_img).line(hs_arc_pts, fill=255, width=22, joint="curve")
+    hs_pm = np.where(np.asarray(hs_pm_img) > 128, 0.92, 0.0).astype(np.float32)
+    hs_rbs = extract_text_ribbons_from_prob_map(hs_pm, hs_rgb, unclip_ratio=1.6)
+    assert len(hs_rbs) == 1
+    assert hs_rbs[0].is_curved is True
+    hs_txt, hs_conf, _ = _run_real_ppocrv6_rec(rec_sess, chars, hs_rbs[0].crop_rgb)
+    assert hs_conf >= 0.90
+    assert _char_accuracy(hs_txt, hs_expected) >= 0.95
+
+    # 印章圆弧（R=300）经真实 PP-OCRv6_det + 弧长展开 + PP-OCRv6_rec 端到端正向可读
+    stamp_expected = "企业知识库专用印章 2027-088"
+    stamp_rgb = _render_arc_curved_text(stamp_expected, width=820, height=480, radius=300.0, apex_y=90.0, font_size=32)
+    pm_s, sxs, sys_s = run_dbnet_probability_map(det_sess, stamp_rgb)
+    stamp_rbs = extract_text_ribbons_from_prob_map(pm_s, stamp_rgb, scale_x=sxs, scale_y=sys_s)
+    assert len(stamp_rbs) == 1
+    assert stamp_rbs[0].is_curved is True
+    stamp_txt, stamp_conf, _ = _run_real_ppocrv6_rec(rec_sess, chars, stamp_rbs[0].crop_rgb)
+    assert stamp_conf >= 0.90
+    assert _char_accuracy(stamp_txt, stamp_expected) >= 0.95
+
+    # 4. P1-4: 统一连通域与 O(HW) 单遍过滤性能回归：1024x1024 含 600 个噪声碎点 + 2 条有效行，耗时 < 200ms
+    perf_pm = np.zeros((1024, 1024), dtype=np.float32)
+    perf_rgb = np.full((1024, 1024, 3), 255, dtype=np.uint8)
+    for idx in range(600):
+        ry = 20 + (idx // 30) * 44
+        rx = 20 + (idx % 30) * 32
+        perf_pm[ry : ry + 3, rx : rx + 3] = 0.85  # 面积 9 < min_component_area=12
+    perf_pm[940:960, 100:520] = 0.92
+    perf_pm[980:1000, 100:520] = 0.92
+
+    labels, num_raw = label_connected_components_8(perf_pm >= 0.3)
+    assert num_raw == 602
+    assert labels.shape == (1024, 1024)
+
+    t0 = time.perf_counter()
+    perf_rbs = extract_text_ribbons_from_prob_map(perf_pm, perf_rgb)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert len(perf_rbs) == 2
+    assert elapsed_ms < 200.0, f"1024x1024 碎点图过滤耗时超限: {elapsed_ms:.1f}ms >= 200ms"

@@ -18,6 +18,8 @@ from typing import Any, overload
 import numpy as np
 from PIL import Image, ImageFilter, ImageOps
 
+from app.utils.image_ops import label_connected_components_8
+
 _ILLUMINATION_GRID_N = 8
 _RETINEX_BG_SPAN_MIN = 32.0
 _RETINEX_MEDIAN_SPAN_MIN = 24.0
@@ -401,78 +403,6 @@ def run_dbnet_probability_map(
     return prob_map, scale_x, scale_y
 
 
-def _label_connected_components_8(mask: np.ndarray) -> tuple[np.ndarray, int]:
-    """使用行游程编码与并查集在纯 NumPy/Python 下计算 8-邻域连通分量标记图。"""
-    h, w = mask.shape
-    label_map = np.zeros((h, w), dtype=np.int32)
-    if not bool(np.any(mask)):
-        return label_map, 0
-
-    parent: list[int] = [0]
-    row_runs: list[list[tuple[int, int, int]]] = [[] for _ in range(h)]
-
-    def _find(x: int) -> int:
-        while parent[x] != x:
-            parent[x] = parent[parent[x]]
-            x = parent[x]
-        return x
-
-    def _union(a: int, b: int) -> None:
-        ra, rb = _find(a), _find(b)
-        if ra != rb:
-            if ra < rb:
-                parent[rb] = ra
-            else:
-                parent[ra] = rb
-
-    for y in range(h):
-        row = mask[y]
-        if not bool(np.any(row)):
-            continue
-        padded = np.concatenate(([False], row, [False]))
-        diff = np.diff(padded.astype(np.int8))
-        starts = np.nonzero(diff == 1)[0]
-        ends = np.nonzero(diff == -1)[0]
-        prev = row_runs[y - 1] if y > 0 else []
-        cur_runs: list[tuple[int, int, int]] = []
-        p_idx = 0
-        p_len = len(prev)
-
-        for s_val, e_val in zip(starts.tolist(), ends.tolist(), strict=True):
-            # 8-邻域相接条件：prev [ps, pe) 与 cur [s, e) 满足 ps <= e 且 pe >= s
-            while p_idx < p_len and prev[p_idx][1] < s_val:
-                p_idx += 1
-            matched_root = 0
-            scan = p_idx
-            while scan < p_len and prev[scan][0] <= e_val:
-                prev_label = prev[scan][2]
-                if matched_root == 0:
-                    matched_root = _find(prev_label)
-                else:
-                    _union(matched_root, prev_label)
-                scan += 1
-            if matched_root == 0:
-                new_id = len(parent)
-                parent.append(new_id)
-                matched_root = new_id
-            cur_runs.append((s_val, e_val, matched_root))
-        row_runs[y] = cur_runs
-
-    remap: dict[int, int] = {}
-    next_id = 1
-    for y, runs in enumerate(row_runs):
-        for s_val, e_val, raw_id in runs:
-            root = _find(raw_id)
-            mapped = remap.get(root)
-            if mapped is None:
-                mapped = next_id
-                remap[root] = mapped
-                next_id += 1
-            label_map[y, s_val:e_val] = mapped
-
-    return label_map, next_id - 1
-
-
 def _savgol5_smooth(values: np.ndarray) -> np.ndarray:
     """对一维序列执行 5 点二次 Savitzky-Golay 平滑，无偏保留二次弧线曲率与端点位置。"""
     n = len(values)
@@ -508,25 +438,21 @@ def _normalize_polygon_to_1000(
 
 
 def _bilinear_sample_rgb(rgb_f: np.ndarray, sx: np.ndarray, sy: np.ndarray, *, fill_value: float = 255.0) -> np.ndarray:
-    """对 ``(H, W, 3)`` 浮点图像按浮点采样坐标 ``(sx, sy)`` 执行向量化双线性插值。"""
+    """按连续像素中心对齐约定（像素 ``i`` 中心在 ``i + 0.5``）执行向量化双线性插值。"""
     h, w = rgb_f.shape[:2]
-    x0 = np.floor(sx).astype(np.int64)
-    y0 = np.floor(sy).astype(np.int64)
-    x1 = x0 + 1
-    y1 = y0 + 1
+    oob = (sx < 0.0) | (sx > float(w)) | (sy < 0.0) | (sy > float(h))
+    ax = np.clip(sx - 0.5, 0.0, float(w - 1))
+    ay = np.clip(sy - 0.5, 0.0, float(h - 1))
 
-    oob = (sx < 0.0) | (sx > float(w - 1)) | (sy < 0.0) | (sy > float(h - 1))
-    x0_c = np.clip(x0, 0, w - 1)
-    y0_c = np.clip(y0, 0, h - 1)
-    x1_c = np.clip(x1, 0, w - 1)
-    y1_c = np.clip(y1, 0, h - 1)
+    x0 = np.floor(ax).astype(np.int64)
+    y0 = np.floor(ay).astype(np.int64)
+    x1 = np.minimum(x0 + 1, w - 1)
+    y1 = np.minimum(y0 + 1, h - 1)
 
-    wx = np.clip(sx - x0, 0.0, 1.0)[..., None].astype(np.float32)
-    wy = np.clip(sy - y0, 0.0, 1.0)[..., None].astype(np.float32)
+    wx = (ax - x0)[..., None].astype(np.float32)
+    wy = (ay - y0)[..., None].astype(np.float32)
 
-    sampled = (
-        rgb_f[y0_c, x0_c] * (1.0 - wx) * (1.0 - wy) + rgb_f[y0_c, x1_c] * wx * (1.0 - wy) + rgb_f[y1_c, x0_c] * (1.0 - wx) * wy + rgb_f[y1_c, x1_c] * wx * wy
-    )
+    sampled = rgb_f[y0, x0] * (1.0 - wx) * (1.0 - wy) + rgb_f[y0, x1] * wx * (1.0 - wy) + rgb_f[y1, x0] * (1.0 - wx) * wy + rgb_f[y1, x1] * wx * wy
     if bool(np.any(oob)):
         sampled[oob] = fill_value
     return np.clip(np.rint(sampled), 0.0, 255.0).astype(np.uint8)
@@ -548,8 +474,8 @@ def _compute_pca_frame(px: np.ndarray, py: np.ndarray, weights: np.ndarray) -> t
     cov = np.array([[cxx, cxy], [cxy, cyy]], dtype=np.float64)
     eigvals, eigvecs = np.linalg.eigh(cov)
     e1 = eigvecs[:, int(np.argmax(eigvals))].astype(np.float64)
-    # 规范化阅读方向：水平为主时朝 +x，垂直为主时朝 +y
-    if abs(e1[0]) >= abs(e1[1]):
+    # 非近竖排（|angle| <= 75.5°，即 |e1[0]| >= 0.25）统一朝 +x 从左到右；仅近竖排朝 +y 自上而下
+    if abs(float(e1[0])) >= 0.25:
         if e1[0] < 0.0:
             e1 = -e1
     elif e1[1] < 0.0:
@@ -830,6 +756,9 @@ def _extract_centerline_and_thickness(
         geo = _extract_geodesic_centerline(comp_ys, comp_xs, scale_x, scale_y, num_samples=36)
         if geo is not None:
             geo_pts, geo_r = geo
+            if float(np.dot(geo_pts[-1] - geo_pts[0], e1)) < 0.0:
+                geo_pts = geo_pts[::-1].copy()
+                geo_r = geo_r[::-1].copy()
             geo_pts[:, 0] = _savgol5_smooth(geo_pts[:, 0])
             geo_pts[:, 1] = _savgol5_smooth(geo_pts[:, 1])
             return geo_pts, geo_r, True
@@ -846,16 +775,10 @@ def _extract_centerline_and_thickness(
     return pts, r_perp, is_multi_branch
 
 
-def _check_segments_zero_intersection(u_pts: np.ndarray, d_pts: np.ndarray) -> bool:
-    """向量化校验全部法线段 ``[U_k, D_k]`` 两两零相交（含共线重叠）。"""
-    m = len(u_pts)
-    if m < 2:
-        return True
-    idx_i, idx_j = np.triu_indices(m, k=1)
-    p1 = u_pts[idx_i]
-    p2 = d_pts[idx_i]
-    q1 = u_pts[idx_j]
-    q2 = d_pts[idx_j]
+def _any_segment_pair_intersects(p1: np.ndarray, p2: np.ndarray, q1: np.ndarray, q2: np.ndarray) -> bool:
+    """向量化判断成对闭合二维线段 ``[p1_k, p2_k]`` 与 ``[q1_k, q2_k]`` 是否存在任一相交（含共线重叠）。"""
+    if len(p1) == 0:
+        return False
 
     # 包围盒快速剪枝
     p_xmin = np.minimum(p1[:, 0], p2[:, 0])
@@ -870,7 +793,7 @@ def _check_segments_zero_intersection(u_pts: np.ndarray, d_pts: np.ndarray) -> b
 
     overlap = (p_xmin <= q_xmax) & (q_xmin <= p_xmax) & (p_ymin <= q_ymax) & (q_ymin <= p_ymax)
     if not bool(np.any(overlap)):
-        return True
+        return False
 
     a1 = p1[overlap]
     a2 = p2[overlap]
@@ -884,9 +807,31 @@ def _check_segments_zero_intersection(u_pts: np.ndarray, d_pts: np.ndarray) -> b
     c2 = _cross(a1, a2, b2)
     c3 = _cross(b1, b2, a1)
     c4 = _cross(b1, b2, a2)
+    return bool(np.any(((c1 * c2) <= 0.0) & ((c3 * c4) <= 0.0)))
 
-    intersects = ((c1 * c2) <= 0.0) & ((c3 * c4) <= 0.0)
-    return not bool(np.any(intersects))
+
+def _check_segments_zero_intersection(u_pts: np.ndarray, d_pts: np.ndarray) -> bool:
+    """向量化校验全部法线段 ``[U_k, D_k]`` 两两零相交（含共线重叠）。"""
+    m = len(u_pts)
+    if m < 2:
+        return True
+    idx_i, idx_j = np.triu_indices(m, k=1)
+    return not _any_segment_pair_intersects(u_pts[idx_i], d_pts[idx_i], u_pts[idx_j], d_pts[idx_j])
+
+
+def _check_simple_closed_polygon(poly_pts: np.ndarray) -> bool:
+    """向量化校验闭合多边形全部非相邻边对零相交（拦截纵向边界边与端盖自交）。"""
+    v_cnt = len(poly_pts)
+    if v_cnt < 3:
+        return False
+    edge_start = poly_pts
+    edge_end = np.roll(poly_pts, -1, axis=0)
+    idx_i, idx_j = np.triu_indices(v_cnt, k=2)
+    # 排除首尾共用顶点的相邻边对 (0, v_cnt - 1)
+    non_adjacent = ~((idx_i == 0) & (idx_j == (v_cnt - 1)))
+    idx_i = idx_i[non_adjacent]
+    idx_j = idx_j[non_adjacent]
+    return not _any_segment_pair_intersects(edge_start[idx_i], edge_end[idx_i], edge_start[idx_j], edge_end[idx_j])
 
 
 def _check_micro_quads_positive(u_pts: np.ndarray, d_pts: np.ndarray) -> bool:
@@ -1038,26 +983,41 @@ def extract_text_ribbons_from_prob_map(
         return []
 
     bin_mask = prob >= float(bin_thresh)
-    raw_labels, num_raw = _label_connected_components_8(bin_mask)
+    raw_labels, num_raw = label_connected_components_8(bin_mask)
     if num_raw <= 0:
         return []
 
-    # 筛选有效文本分量并构造仅含有效分量的洁净标记图（供邻行碰撞守卫查询）
-    valid_components: list[tuple[int, np.ndarray, np.ndarray, float]] = []
-    valid_label_map = np.zeros_like(raw_labels)
-    for comp_id in range(1, num_raw + 1):
-        ys, xs = np.nonzero(raw_labels == comp_id)
-        if len(xs) < min_component_area:
-            continue
-        mean_score = float(np.mean(prob[ys, xs]))
-        if mean_score < float(box_thresh):
-            continue
-        valid_id = len(valid_components) + 1
-        valid_label_map[ys, xs] = valid_id
-        valid_components.append((valid_id, ys, xs, mean_score))
-
-    if not valid_components:
+    # 单遍 O(HW) 向量化统计各连通域面积与平均概率，避免 O(N_raw * H * W) 全图重复扫描
+    flat_labels = raw_labels.ravel()
+    areas = np.bincount(flat_labels, minlength=num_raw + 1)
+    prob_sums = np.bincount(flat_labels, weights=prob.ravel().astype(np.float64), minlength=num_raw + 1)
+    valid_mask = np.zeros(num_raw + 1, dtype=bool)
+    non_empty = areas >= min_component_area
+    non_empty[0] = False
+    valid_mask[non_empty] = (prob_sums[non_empty] / areas[non_empty]) >= float(box_thresh)
+    if not bool(np.any(valid_mask)):
         return []
+
+    remap_lut = np.zeros(num_raw + 1, dtype=np.int32)
+    valid_old_ids = np.nonzero(valid_mask)[0]
+    remap_lut[valid_old_ids] = np.arange(1, len(valid_old_ids) + 1, dtype=np.int32)
+    valid_scores = prob_sums[valid_old_ids] / areas[valid_old_ids]
+    valid_label_map = remap_lut[raw_labels]
+
+    fg_ys, fg_xs = np.nonzero(valid_label_map > 0)
+    fg_ids = valid_label_map[fg_ys, fg_xs]
+    order = np.argsort(fg_ids, kind="mergesort")
+    sorted_ids = fg_ids[order]
+    sorted_ys = fg_ys[order]
+    sorted_xs = fg_xs[order]
+    split_pts = np.nonzero(np.diff(sorted_ids))[0] + 1
+    group_ys = np.split(sorted_ys, split_pts)
+    group_xs = np.split(sorted_xs, split_pts)
+    group_ids = sorted_ids[np.concatenate(([0], split_pts))]
+
+    valid_components: list[tuple[int, np.ndarray, np.ndarray, float]] = [
+        (int(gid), gy, gx, float(valid_scores[int(gid) - 1])) for gid, gy, gx in zip(group_ids.tolist(), group_ys, group_xs, strict=True)
+    ]
 
     results: list[TextRibbonResult] = []
     safe_rec_h = max(8, int(rec_height))
@@ -1194,8 +1154,17 @@ def extract_text_ribbons_from_prob_map(
             else:
                 u_pts = c_knots - w_knots[:, None] * normals
                 d_pts = c_knots + w_knots[:, None] * normals
-                # 守卫 2：微元四边形有向面积严格为正 + 全局法线段零自交
-                if not _check_micro_quads_positive(u_pts, d_pts) or not _check_segments_zero_intersection(u_pts, d_pts):
+                full_closed_poly = np.vstack((u_pts, d_pts[::-1]))
+                poly_count = max(12, min(28, num_knots))
+                poly_idx = np.linspace(0, num_knots - 1, poly_count, dtype=np.int64)
+                sampled_closed_poly = np.vstack((u_pts[poly_idx], d_pts[poly_idx[::-1]]))
+                # 守卫 2：微元四边形有向面积严格为正 + 法线段零自交 + 完整与降采样闭合多边形零非相邻边自交
+                if (
+                    not _check_micro_quads_positive(u_pts, d_pts)
+                    or not _check_segments_zero_intersection(u_pts, d_pts)
+                    or not _check_simple_closed_polygon(full_closed_poly)
+                    or not _check_simple_closed_polygon(sampled_closed_poly)
+                ):
                     fallback_reason = "normal_self_intersection"
                 else:
                     # 构造 [rec_height, W_dyn] 动态宽度弧长采样网格
@@ -1228,23 +1197,13 @@ def extract_text_ribbons_from_prob_map(
                         fallback_reason = "neighbor_collision"
                     else:
                         ribbon_rgb = _bilinear_sample_rgb(rgb_f, sample_x, sample_y)
-                        poly_count = max(12, min(28, num_knots))
-                        poly_idx = np.linspace(0, num_knots - 1, poly_count, dtype=np.int64)
-                        upper_poly = [
+                        poly_px = [
                             (
-                                float(max(0.0, min(float(orig_w), u_pts[i, 0]))),
-                                float(max(0.0, min(float(orig_h), u_pts[i, 1]))),
+                                float(max(0.0, min(float(orig_w), pt[0]))),
+                                float(max(0.0, min(float(orig_h), pt[1]))),
                             )
-                            for i in poly_idx.tolist()
+                            for pt in sampled_closed_poly
                         ]
-                        lower_poly = [
-                            (
-                                float(max(0.0, min(float(orig_w), d_pts[i, 0]))),
-                                float(max(0.0, min(float(orig_h), d_pts[i, 1]))),
-                            )
-                            for i in reversed(poly_idx.tolist())
-                        ]
-                        poly_px = upper_poly + lower_poly
                         px_xs = [pt[0] for pt in poly_px]
                         px_ys = [pt[1] for pt in poly_px]
                         bbox_px = (min(px_xs), min(px_ys), max(px_xs), max(px_ys))

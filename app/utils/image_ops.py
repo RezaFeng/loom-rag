@@ -95,6 +95,91 @@ def _square_opening(mask: np.ndarray, side: int) -> np.ndarray:
     return (e_int[y1, x1] - e_int[y0, x1] - e_int[y1, x0] + e_int[y0, x0]) > 0
 
 
+def label_connected_components_8(mask: np.ndarray) -> tuple[np.ndarray, int]:
+    """使用向量化行游程编码与并查集计算 8-邻域连通分量标记图 ``(label_map, num_components)``。"""
+    h, w = mask.shape
+    label_map = np.zeros((h, w), dtype=np.int32)
+    if h == 0 or w == 0 or not bool(np.any(mask)):
+        return label_map, 0
+
+    padded = np.zeros((h, w + 2), dtype=np.int8)
+    padded[:, 1:-1] = mask
+    diff = np.diff(padded, axis=1)
+    run_rows, run_starts = np.nonzero(diff == 1)
+    _, run_ends = np.nonzero(diff == -1)
+    if len(run_rows) == 0:
+        return label_map, 0
+
+    parent: list[int] = [0]
+
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    # 按行分组游程（利用 run_rows 非递减特性线性扫描）
+    row_breaks = np.nonzero(np.diff(run_rows))[0] + 1
+    row_starts_idx = np.concatenate(([0], row_breaks))
+    row_ends_idx = np.concatenate((row_breaks, [len(run_rows)]))
+
+    prev_y = -2
+    prev_runs: list[tuple[int, int, int]] = []
+    all_runs: list[tuple[int, int, int, int]] = []
+
+    rows_l = run_rows.tolist()
+    starts_l = run_starts.tolist()
+    ends_l = run_ends.tolist()
+
+    for r_i0, r_i1 in zip(row_starts_idx.tolist(), row_ends_idx.tolist(), strict=True):
+        y = rows_l[r_i0]
+        prev = prev_runs if y == prev_y + 1 else []
+        p_idx = 0
+        p_len = len(prev)
+        cur_runs: list[tuple[int, int, int]] = []
+
+        for k in range(r_i0, r_i1):
+            s_val = starts_l[k]
+            e_val = ends_l[k]
+            # 8-邻域相接条件：prev [ps, pe) 与 cur [s, e) 满足 ps <= e 且 pe >= s
+            while p_idx < p_len and prev[p_idx][1] < s_val:
+                p_idx += 1
+            matched_root = 0
+            scan = p_idx
+            while scan < p_len and prev[scan][0] <= e_val:
+                pr = _find(prev[scan][2])
+                if matched_root == 0:
+                    matched_root = pr
+                elif matched_root != pr:
+                    if matched_root < pr:
+                        parent[pr] = matched_root
+                    else:
+                        parent[matched_root] = pr
+                        matched_root = pr
+                scan += 1
+            if matched_root == 0:
+                matched_root = len(parent)
+                parent.append(matched_root)
+            cur_runs.append((s_val, e_val, matched_root))
+            all_runs.append((y, s_val, e_val, matched_root))
+
+        prev_y = y
+        prev_runs = cur_runs
+
+    remap: dict[int, int] = {}
+    next_id = 1
+    for y, s_val, e_val, raw_id in all_runs:
+        root = _find(raw_id)
+        mapped = remap.get(root)
+        if mapped is None:
+            mapped = next_id
+            remap[root] = mapped
+            next_id += 1
+        label_map[y, s_val:e_val] = mapped
+
+    return label_map, next_id - 1
+
+
 def _suppress_vertical_and_block_noise(ink_mask: np.ndarray) -> np.ndarray:
     """在歪斜投影前抑制强竖向长条、倾斜竖线与大块实心印章/暗边干扰。"""
     ph, pw = ink_mask.shape
@@ -105,88 +190,32 @@ def _suppress_vertical_and_block_noise(ink_mask: np.ndarray) -> np.ndarray:
     if not bool(np.any(cleaned)):
         return ink_mask
 
-    # 行游程并查集剔除倾斜竖向长条与超大实心块（避免倾斜页上的竖线劫持主文字方向）
-    parent: list[int] = [0]
-    row_runs: list[list[tuple[int, int, int]]] = [[] for _ in range(ph)]
+    # 向量化连通域包围盒统计与 1D LUT 过滤，剔除倾斜竖条与大块实心印章/暗边
+    labels, num_comps = label_connected_components_8(cleaned)
+    if num_comps > 0:
+        fg_ys, fg_xs = np.nonzero(labels > 0)
+        fg_ids = labels[fg_ys, fg_xs]
+        areas = np.bincount(fg_ids, minlength=num_comps + 1)
+        x_min = np.full(num_comps + 1, pw, dtype=np.int32)
+        x_max = np.full(num_comps + 1, -1, dtype=np.int32)
+        y_min = np.full(num_comps + 1, ph, dtype=np.int32)
+        y_max = np.full(num_comps + 1, -1, dtype=np.int32)
+        np.minimum.at(x_min, fg_ids, fg_xs)
+        np.maximum.at(x_max, fg_ids, fg_xs)
+        np.minimum.at(y_min, fg_ids, fg_ys)
+        np.maximum.at(y_max, fg_ids, fg_ys)
 
-    def _find(x: int) -> int:
-        while parent[x] != x:
-            parent[x] = parent[parent[x]]
-            x = parent[x]
-        return x
-
-    for y in range(ph):
-        row = cleaned[y]
-        if not bool(np.any(row)):
-            continue
-        padded = np.concatenate(([False], row, [False]))
-        diff = np.diff(padded.astype(np.int8))
-        starts = np.nonzero(diff == 1)[0]
-        ends = np.nonzero(diff == -1)[0]
-        prev = row_runs[y - 1] if y > 0 else []
-        p_idx = 0
-        p_len = len(prev)
-        cur_runs: list[tuple[int, int, int]] = []
-        for s_val, e_val in zip(starts.tolist(), ends.tolist(), strict=True):
-            while p_idx < p_len and prev[p_idx][1] < s_val:
-                p_idx += 1
-            root = 0
-            scan = p_idx
-            while scan < p_len and prev[scan][0] <= e_val:
-                pr = _find(prev[scan][2])
-                if root == 0:
-                    root = pr
-                elif root != pr:
-                    if root < pr:
-                        parent[pr] = root
-                    else:
-                        parent[root] = pr
-                        root = pr
-                scan += 1
-            if root == 0:
-                root = len(parent)
-                parent.append(root)
-            cur_runs.append((s_val, e_val, root))
-        row_runs[y] = cur_runs
-
-    # 汇总每个连通分量包围盒与像素面积
-    stats: dict[int, list[int]] = {}
-    for y, runs in enumerate(row_runs):
-        for s_val, e_val, raw_id in runs:
-            root = _find(raw_id)
-            rec = stats.get(root)
-            run_len = e_val - s_val
-            if rec is None:
-                stats[root] = [s_val, e_val, y, y, run_len]
-            else:
-                if s_val < rec[0]:
-                    rec[0] = s_val
-                if e_val > rec[1]:
-                    rec[1] = e_val
-                if y > rec[3]:
-                    rec[3] = y
-                rec[4] += run_len
-
-    tall_min_h = max(24, round(ph * 0.08))
-    blob_min_w = max(28, round(pw * 0.10))
-    blob_min_h = max(28, round(ph * 0.10))
-    drop_roots: set[int] = set()
-    for root, (x0, x1, y0, y1, area) in stats.items():
-        comp_w = max(1, x1 - x0)
-        comp_h = max(1, y1 - y0 + 1)
-        fill_ratio = float(area) / float(comp_w * comp_h)
-        is_vertical_bar = comp_h >= tall_min_h and float(comp_h) >= float(comp_w) * 2.2
-        is_large_blob = comp_w >= blob_min_w and comp_h >= blob_min_h and fill_ratio >= 0.40
-        if is_vertical_bar or is_large_blob:
-            drop_roots.add(root)
-
-    if drop_roots:
-        filtered = cleaned.copy()
-        for y, runs in enumerate(row_runs):
-            for s_val, e_val, raw_id in runs:
-                if _find(raw_id) in drop_roots:
-                    filtered[y, s_val:e_val] = False
-        cleaned = filtered
+        comp_w = np.maximum(1, x_max - x_min + 1)
+        comp_h = np.maximum(1, y_max - y_min + 1)
+        fill_ratio = areas.astype(np.float64) / (comp_w.astype(np.float64) * comp_h.astype(np.float64))
+        tall_min_h = max(24, round(ph * 0.08))
+        blob_min_w = max(28, round(pw * 0.10))
+        blob_min_h = max(28, round(ph * 0.10))
+        is_vertical_bar = (comp_h >= tall_min_h) & (comp_h.astype(np.float64) >= comp_w.astype(np.float64) * 2.2)
+        is_large_blob = (comp_w >= blob_min_w) & (comp_h >= blob_min_h) & (fill_ratio >= 0.40)
+        keep_lut = ~(is_vertical_bar | is_large_blob)
+        keep_lut[0] = False
+        cleaned = keep_lut[labels]
 
     if int(cleaned.sum()) >= 64 and float(cleaned.mean()) >= 0.001:
         return cleaned
@@ -378,6 +407,7 @@ __all__ = [
     "clamp_thread_count",
     "estimate_pil_skew_angle",
     "flatten_illumination_for_ocr",
+    "label_connected_components_8",
     "map_rotated_point_to_original",
     "otsu_threshold",
     "probe_pil_skew_geometry",
