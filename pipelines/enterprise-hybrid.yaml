@@ -48,7 +48,6 @@ nodes:
       - amended
     with:
       limit: 40
-    timeout_ms: 450
     on_unavailable:
       use: amended
   - id: evidence

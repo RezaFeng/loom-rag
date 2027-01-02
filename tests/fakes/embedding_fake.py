@@ -96,6 +96,30 @@ class DeterministicEmbeddingGateway:
             return {"results": results}
         raise ValueError(f"DeterministicEmbeddingGateway 未实现的路径: {path}")
 
+    async def rerank(
+        self,
+        payload: dict[str, Any],
+        priority: QoSPriority | str = QoSPriority.P0_ONLINE,
+        timeout_seconds: float | None = None,
+        headers: dict[str, str] | None = None,
+        compartment: CircuitCompartment | str = CircuitCompartment.RERANKER,
+        weight: int = 1,
+        path: str = "/v1/rerank",
+        *,
+        request_deadline: Any = None,
+        reserve_delivery_ms: float = 0.0,
+        workload_bucket: Any = None,
+        workload_score: float | None = None,
+        diagnostics_sink: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """支持 /v1/rerank 的确定性测试实现，与 ModelGatewayClient.rerank 契约对齐。"""
+        del priority, timeout_seconds, headers, compartment, weight, request_deadline, reserve_delivery_ms, workload_bucket
+        if diagnostics_sink is not None:
+            if workload_score is not None:
+                diagnostics_sink["workload_score"] = round(float(workload_score), 3)
+            diagnostics_sink["actual_ms"] = 0.1
+        return await self.post_json(path, payload=payload)
+
     async def embeddings(
         self,
         payload: dict[str, Any],

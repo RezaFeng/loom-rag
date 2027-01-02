@@ -38,6 +38,7 @@ from app.retrieval.rerank_multihop import (
     rerank_mmr,
     should_trigger_stat_multihop,
 )
+from app.utils.deadline import RequestDeadline
 
 VisibilityGateCallback = Callable[
     [list[RecallHit]],
@@ -357,7 +358,7 @@ RETRIEVAL_OPERATOR_SPECS: tuple[OperatorSpec, ...] = (
             "ranked_list/v1",
         ),
         output_type="ranked_list/v1",
-        description="交叉编码精排算子（450ms 默认预算，支持模型网关精排与超时回退）",
+        description="交叉编码精排算子（遵循请求截止时间与固定部署窗口预算，支持模型网关精排与整批原子回退）",
         default_params={
             "limit": 40,
             "model": "",
@@ -379,7 +380,7 @@ RETRIEVAL_OPERATOR_SPECS: tuple[OperatorSpec, ...] = (
         failure_semantics="degrade_or_fallback",
         required_capabilities=("reranker",),
         resource_budget=OperatorResourceBudget(
-            default_timeout_ms=450,
+            default_timeout_ms=None,
             max_timeout_ms=5_000,
             max_concurrency=8,
         ),
@@ -413,7 +414,7 @@ RETRIEVAL_OPERATOR_SPECS: tuple[OperatorSpec, ...] = (
         failure_semantics="degrade_or_fallback",
         required_capabilities=(),
         resource_budget=OperatorResourceBudget(
-            default_timeout_ms=450,
+            default_timeout_ms=200,
             max_timeout_ms=5_000,
             max_concurrency=8,
         ),
@@ -447,7 +448,7 @@ RETRIEVAL_OPERATOR_SPECS: tuple[OperatorSpec, ...] = (
         failure_semantics="degrade_or_fallback",
         required_capabilities=(),
         resource_budget=OperatorResourceBudget(
-            default_timeout_ms=450,
+            default_timeout_ms=200,
             max_timeout_ms=5_000,
             max_concurrency=8,
         ),
@@ -1115,7 +1116,7 @@ def build_retrieve_handlers(
         params: dict[str, Any],
         context: dict[str, Any],
     ) -> list[RecallHit]:
-        """执行交叉编码精排，支持双端口输入 (QueryPlan, list[RecallHit]) 与外部模型网关。"""
+        """执行交叉编码精排，透传请求截止时间、部署窗口与联合 Token 预算并记录结构化诊断。"""
         limit = int(params.get("limit", 40))
         requested_model = str(params.get("model") or "").strip() or reranker_model
 
@@ -1127,12 +1128,37 @@ def build_retrieve_handlers(
             plan = cached_plan if isinstance(cached_plan, QueryPlan) else None
             hits = _flatten_ranked_hits(node_input)
 
+        raw_deadline = context.get("request_deadline")
+        request_deadline = raw_deadline if isinstance(raw_deadline, RequestDeadline) else None
+        raw_window = context.get("rerank_window_size")
+        window_size = int(raw_window) if isinstance(raw_window, int) and not isinstance(raw_window, bool) and raw_window > 0 else None
+        raw_pair_tokens = context.get("rerank_max_pair_tokens")
+        max_pair_tokens = int(raw_pair_tokens) if isinstance(raw_pair_tokens, int) and not isinstance(raw_pair_tokens, bool) and raw_pair_tokens > 0 else 512
+        raw_query_tokens = context.get("rerank_max_query_tokens")
+        max_query_tokens = (
+            int(raw_query_tokens) if isinstance(raw_query_tokens, int) and not isinstance(raw_query_tokens, bool) and raw_query_tokens > 0 else 128
+        )
+        reserve_delivery_ms = float(context.get("retrieve_delivery_reserve_ms", 0.0) or 0.0)
+        raw_op_timeout = context.get("rerank_operator_timeout_ms")
+        operator_timeout_ms = (
+            float(raw_op_timeout) if isinstance(raw_op_timeout, (int, float)) and not isinstance(raw_op_timeout, bool) and raw_op_timeout > 0 else None
+        )
+
+        diagnostics_sink: dict[str, Any] = {}
+        context["_rerank_diagnostics"] = diagnostics_sink
         return await rerank_cross_encoder(
             plan,
             hits,
             limit=limit,
             model_gateway=model_gateway,
             reranker_model=requested_model,
+            request_deadline=request_deadline,
+            window_size=window_size,
+            max_pair_tokens=max_pair_tokens,
+            max_query_tokens=max_query_tokens,
+            reserve_delivery_ms=reserve_delivery_ms,
+            operator_timeout_ms=operator_timeout_ms,
+            diagnostics_sink=diagnostics_sink,
         )
 
     def _handle_rank_dpp(

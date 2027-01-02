@@ -207,14 +207,19 @@ def test_admin_operators_endpoint_exposes_all_14_retrieval_operators(isolated_db
         assert isinstance(meta["failure_semantics"], str)
         assert meta["failure_semantics"]
         assert isinstance(meta["resource_budget"], dict)
-        assert meta["resource_budget"]["default_timeout_ms"] is not None
+        if op_id == "rank.cross_encoder@1.0.0":
+            assert meta["resource_budget"]["default_timeout_ms"] is None
+        else:
+            assert meta["resource_budget"]["default_timeout_ms"] is not None
         assert meta["resource_budget"]["max_timeout_ms"] is not None
 
     assert by_id["gate.pg_visibility@1.0.0"]["failure_semantics"] == "fail_closed"
     assert by_id["rank.cross_encoder@1.0.0"]["input_types"] == ["query_plan/v1", "ranked_list/v1"]
-    for rank_op in ("rank.cross_encoder@1.0.0", "rank.dpp@1.0.0", "rank.mmr@1.0.0"):
-        assert by_id[rank_op]["resource_budget"]["default_timeout_ms"] == 450
-        assert by_id[rank_op]["resource_budget"]["max_timeout_ms"] == 5000
+    assert by_id["rank.cross_encoder@1.0.0"]["resource_budget"]["default_timeout_ms"] is None
+    assert by_id["rank.cross_encoder@1.0.0"]["resource_budget"]["max_timeout_ms"] == 5000
+    for local_rank_op in ("rank.dpp@1.0.0", "rank.mmr@1.0.0"):
+        assert by_id[local_rank_op]["resource_budget"]["default_timeout_ms"] == 200
+        assert by_id[local_rank_op]["resource_budget"]["max_timeout_ms"] == 5000
 
 
 def test_compiler_validation_40031_40032_and_yaml_digest_parity() -> None:
@@ -668,7 +673,7 @@ def test_recall_stat_multihop_operator() -> None:
 
 
 def test_rank_cross_encoder_remote_timeout_fallback_dpp_and_mmr() -> None:
-    """验证 rank.cross_encoder（本地交互、远端 /v1/rerank、450ms 超时降级）、rank.dpp 与 rank.mmr。"""
+    """验证 rank.cross_encoder（本地交互、远端 /v1/rerank、显式节点超时降级）、rank.dpp 与 rank.mmr。"""
     c_amend = _make_chunk("chk-amend", doc_uid="doc-amend", chunk_text="局部修订硬件密钥")
     c_exact = _make_chunk(
         "chk-exact",
@@ -730,11 +735,11 @@ def test_rank_cross_encoder_remote_timeout_fallback_dpp_and_mmr() -> None:
     assert reranked[1].chunk.chunk_uid == "chk-div"  # 远端最高分 0.96
     assert reranked[2].chunk.chunk_uid == "chk-exact"
 
-    # 2. 450ms 超时经 DAG on_unavailable: {use: ...} 平滑回退
+    # 2. 显式节点超时经 DAG on_unavailable: {use: ...} 平滑回退
     class _SlowAsyncTransport(httpx.AsyncBaseTransport):
         async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
             del request
-            await asyncio.sleep(0.75)
+            await asyncio.sleep(0.5)
             return httpx.Response(200, json={"results": []})
 
     slow_gw = ModelGatewayClient(
@@ -755,7 +760,7 @@ def test_rank_cross_encoder_remote_timeout_fallback_dpp_and_mmr() -> None:
                 "id": "reranked",
                 "op": "rank.cross_encoder@1.0.0",
                 "from": ["plan", "seed"],
-                "timeout_ms": 450,
+                "timeout_ms": 200,
                 "on_unavailable": {"use": "seed"},
             },
         ],

@@ -563,22 +563,24 @@ def test_pr25_ac05_templates_rerank_quota_pure_dbsf_dpp_and_sparse_encoder() -> 
 
     observed_docs: list[str] = []
 
-    class _FakeRerankGateway(ModelGatewayClient):
-        def __init__(self) -> None:
-            super().__init__(base_url="http://fake-rerank.local")
+    def _fake_rerank_handler(request: Any) -> Any:
+        import json
 
-        async def post_json(self, path: str, *, payload: dict[str, Any], timeout_seconds: float | None = None) -> dict[str, Any]:
-            del path, timeout_seconds
-            docs = list(payload["documents"])
-            observed_docs.extend(docs)
-            return {"results": [{"index": idx, "relevance_score": 1.0 - idx * 0.001} for idx in range(len(docs))]}
+        import httpx
+
+        payload = json.loads(request.content.decode("utf-8"))
+        docs = list(payload["documents"])
+        observed_docs.extend(docs)
+        return httpx.Response(200, json={"results": [{"index": idx, "relevance_score": 1.0 - idx * 0.001} for idx in range(len(docs))]})
+
+    import httpx
 
     reranked = asyncio.run(
         rerank_cross_encoder(
             QueryPlan(raw_query="查询测试", expanded_terms=[]),
             hits,
             limit=40,
-            model_gateway=_FakeRerankGateway(),
+            model_gateway=ModelGatewayClient(base_url="http://fake-rerank.local", transport=httpx.MockTransport(_fake_rerank_handler)),
         ),
     )
     assert len(observed_docs) == 40
@@ -591,20 +593,18 @@ def test_pr25_ac05_templates_rerank_quota_pure_dbsf_dpp_and_sparse_encoder() -> 
         RecallHit(chunk=_make_chunk("aaaa-second", "上游第二"), score=0.60, channel="dbsf"),
     ]
 
-    class _TieRerankGateway(ModelGatewayClient):
-        def __init__(self) -> None:
-            super().__init__(base_url="http://fake-rerank-tie.local")
+    def _tie_rerank_handler(request: Any) -> Any:
+        import json
 
-        async def post_json(self, path: str, *, payload: dict[str, Any], timeout_seconds: float | None = None) -> dict[str, Any]:
-            del path, timeout_seconds
-            return {"results": [{"index": idx, "relevance_score": 1.0} for idx in range(len(payload["documents"]))]}
+        payload = json.loads(request.content.decode("utf-8"))
+        return httpx.Response(200, json={"results": [{"index": idx, "relevance_score": 1.0} for idx in range(len(payload["documents"]))]})
 
     tie_out = asyncio.run(
         rerank_cross_encoder(
             QueryPlan(raw_query="查询测试", expanded_terms=[]),
             tie_hits,
             limit=2,
-            model_gateway=_TieRerankGateway(),
+            model_gateway=ModelGatewayClient(base_url="http://fake-rerank-tie.local", transport=httpx.MockTransport(_tie_rerank_handler)),
         ),
     )
     assert [h.chunk.chunk_uid for h in tie_out] == ["zzzz-first", "aaaa-second"]

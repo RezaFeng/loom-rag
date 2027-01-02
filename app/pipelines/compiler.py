@@ -44,6 +44,7 @@ class CompiledPipeline:
     layers: tuple[tuple[str, ...], ...]
     compiled_digest: str
     normalized_definition: dict[str, Any]
+    timeout_ms: int | None = None
 
 
 def _load_raw_mapping(raw_definition: str | dict[str, Any]) -> dict[str, Any]:
@@ -565,6 +566,17 @@ def compile_pipeline(
             custom_code=40021,
         )
 
+    raw_pipeline_timeout = definition.get("timeout_ms")
+    pipeline_timeout_ms: int | None = None
+    if raw_pipeline_timeout is not None:
+        if isinstance(raw_pipeline_timeout, bool) or not isinstance(raw_pipeline_timeout, int) or raw_pipeline_timeout <= 0:
+            raise CustomException(
+                status_code=400,
+                detail="流水线顶层 timeout_ms 必须为正整数",
+                custom_code=40021,
+            )
+        pipeline_timeout_ms = raw_pipeline_timeout
+
     compiled_nodes: dict[str, CompiledNode] = {}
     node_specs: dict[str, OperatorSpec] = {}
     ordered_node_ids: list[str] = []
@@ -715,6 +727,8 @@ def compile_pipeline(
         "nodes": normalized_nodes,
         "output": output_key,
     }
+    if pipeline_timeout_ms is not None:
+        normalized_definition["timeout_ms"] = pipeline_timeout_ms
     canonical_json = json.dumps(
         normalized_definition,
         ensure_ascii=False,
@@ -733,4 +747,5 @@ def compile_pipeline(
         layers=layers,
         compiled_digest=compiled_digest,
         normalized_definition=normalized_definition,
+        timeout_ms=pipeline_timeout_ms,
     )

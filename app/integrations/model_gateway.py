@@ -2,7 +2,7 @@
 # @Time    : 2026-12-24 16:39:00
 # @Author  : yangyuexiong
 # @File    : model_gateway.py
-"""内网模型网关异步 HTTP 客户端，支持显式超时、450ms Rerank 硬预算与可选 QoS 治理。"""
+"""内网模型网关异步 HTTP 客户端，支持单调请求截止时间、方案 B 精排事前准入与 QoS 治理。"""
 
 import asyncio
 import json
@@ -17,10 +17,16 @@ import httpx
 from loguru import logger
 
 from app.core.custom_exception import QoSDeferred
-from app.core.enums import CircuitCompartment, QoSPriority
-from app.integrations.qos import WEIGHT_TEXT_UNIT, LeaseToken, QoSGovernor
+from app.core.enums import CircuitCompartment, CircuitState, QoSPriority
+from app.integrations.qos import (
+    WEIGHT_TEXT_UNIT,
+    LeaseToken,
+    QoSGovernor,
+    compute_rerank_workload,
+)
+from app.utils.deadline import RequestDeadline
 
-HARD_RERANK_BUDGET_MS = 450
+DEFAULT_RERANK_TIMEOUT_MS = 1500
 _MODELS_CACHE_TTL_SECONDS = 30.0
 _MODELS_CACHE: dict[tuple[str, str], tuple[float, list[dict[str, Any]]]] = {}
 
@@ -28,13 +34,18 @@ _MODELS_CACHE: dict[tuple[str, str], tuple[float, list[dict[str, Any]]]] = {}
 class ModelGatewayError(RuntimeError):
     """模型网关调用异常基类。"""
 
+    def __init__(self, message: str, *, reason: str = "") -> None:
+        """保存脱敏错误描述与可选结构化原因码。"""
+        super().__init__(message)
+        self.reason = reason
+
 
 class ModelGatewayTimeoutError(ModelGatewayError, TimeoutError):
     """模型网关请求超时异常。"""
 
 
 class ModelGatewayQoSRejectedError(ModelGatewayError):
-    """模型网关请求被 QoS 租约信号量或熔断器拒绝异常。"""
+    """模型网关请求被 QoS 租约信号量、熔断器或方案 B 事前准入拒绝异常。"""
 
 
 class ModelGatewayHTTPError(ModelGatewayError):
@@ -42,7 +53,7 @@ class ModelGatewayHTTPError(ModelGatewayError):
 
     def __init__(self, status_code: int, message: str) -> None:
         """保存 HTTP 状态码与脱敏后的错误描述。"""
-        super().__init__(message)
+        super().__init__(message, reason=f"http_{status_code}")
         self.status_code = status_code
 
 
@@ -75,7 +86,7 @@ class ModelGatewayClient:
         api_key: str = "",
         connect_timeout_seconds: float = 3.0,
         read_timeout_seconds: float = 30.0,
-        rerank_timeout_ms: int = HARD_RERANK_BUDGET_MS,
+        rerank_timeout_ms: int = DEFAULT_RERANK_TIMEOUT_MS,
         client: httpx.AsyncClient | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
         qos_governor: QoSGovernor | None = None,
@@ -103,15 +114,14 @@ class ModelGatewayClient:
             api_key=getattr(settings, "MODEL_GATEWAY_API_KEY", ""),
             connect_timeout_seconds=getattr(settings, "MODEL_CONNECT_TIMEOUT_SECONDS", 3.0),
             read_timeout_seconds=getattr(settings, "MODEL_READ_TIMEOUT_SECONDS", 30.0),
-            rerank_timeout_ms=getattr(settings, "MODEL_RERANK_TIMEOUT_MS", HARD_RERANK_BUDGET_MS),
+            rerank_timeout_ms=getattr(settings, "MODEL_RERANK_TIMEOUT_MS", DEFAULT_RERANK_TIMEOUT_MS),
             qos_governor=qos_governor,
         )
 
     @property
     def rerank_timeout_seconds(self) -> float:
-        """返回受 450ms 硬预算封顶的 Rerank 超时时间（秒）。"""
-        capped_ms = min(self.rerank_timeout_ms, HARD_RERANK_BUDGET_MS)
-        return capped_ms / 1000.0
+        """返回配置的 Rerank 算子超时上限（秒）。"""
+        return self.rerank_timeout_ms / 1000.0
 
     @staticmethod
     def _infer_compartment(path: str) -> CircuitCompartment:
@@ -194,41 +204,35 @@ class ModelGatewayClient:
 
         if governor is not None:
             governor = governor.for_compartment(resolved_compartment)
+            wait_cap = timeout_seconds if priority == QoSPriority.P0_ONLINE and timeout_seconds is not None else None
             try:
-                lease_token = await governor.acquire_for_request(resolved_compartment, priority, weight)
+                lease_token = await governor.acquire_for_request(
+                    resolved_compartment,
+                    priority,
+                    weight,
+                    max_wait_seconds=wait_cap,
+                )
             except QoSDeferred as exc:
                 if priority == QoSPriority.P0_ONLINE:
-                    raise ModelGatewayQoSRejectedError(str(exc)) from exc
+                    raise ModelGatewayQoSRejectedError(str(exc), reason=exc.reason) from exc
                 raise
 
-        client = self._get_client()
         timeout = self._build_timeout(timeout_seconds)
         started = time.perf_counter()
         async with governor.active_request(lease_token) if governor is not None and lease_token is not None else nullcontext():
             try:
-                response = await client.post(
-                    path,
-                    json=payload,
-                    headers=headers,
-                    timeout=timeout,
-                )
-                response.raise_for_status()
-                data = response.json()
+                data = await self._send_json_post(path, payload=payload, headers=headers, request_timeout=timeout)
                 if governor is not None:
                     await governor.record_success_async(
                         resolved_compartment,
                         rtt_seconds=max(0.0, time.perf_counter() - started),
                     )
-                if isinstance(data, dict):
-                    return data
-                return {
-                    "data": data,
-                }
+                return data
             except httpx.TimeoutException as exc:
                 if governor is not None:
                     await governor.record_failure_async(resolved_compartment, status_code=None)
                 logger.warning(f"模型网关请求超时: path={path}, timeout={timeout.read}s")
-                raise ModelGatewayTimeoutError(f"模型网关请求超时: {path}") from exc
+                raise ModelGatewayTimeoutError(f"模型网关请求超时: {path}", reason="remote_timeout") from exc
             except httpx.HTTPStatusError as exc:
                 status_code = exc.response.status_code
                 if governor is not None and (status_code == 429 or status_code >= 500):
@@ -242,6 +246,40 @@ class ModelGatewayClient:
                 if governor is not None:
                     await governor.record_failure_async(resolved_compartment, status_code=None)
                 raise
+
+    async def _send_json_post(
+        self,
+        path: str,
+        *,
+        payload: dict[str, Any],
+        headers: dict[str, str] | None,
+        request_timeout: httpx.Timeout,
+    ) -> dict[str, Any]:
+        """执行单次 JSON POST 并解析字典响应体。"""
+        client = self._get_client()
+        response = await client.post(
+            path,
+            json=payload,
+            headers=headers,
+            timeout=request_timeout,
+        )
+        response.raise_for_status()
+        data = response.json()
+        if isinstance(data, dict):
+            return data
+        return {
+            "data": data,
+        }
+
+    @staticmethod
+    def _estimate_payload_workload(payload: dict[str, Any]) -> tuple[tuple[str, str, str], float]:
+        """当调用方未预计算工作量时，从 /v1/rerank 载荷估算分桶与工作量得分。"""
+        model_name = str(payload.get("model") or "default")
+        query_len = max(1, len(str(payload.get("query") or "")) // 2)
+        raw_docs = payload.get("documents")
+        docs = [str(item) for item in raw_docs] if isinstance(raw_docs, list) else []
+        pair_lengths = [query_len + max(1, len(doc) // 2) + 4 for doc in docs]
+        return compute_rerank_workload(model_name, pair_lengths)
 
     async def chat_completions(
         self,
@@ -383,19 +421,174 @@ class ModelGatewayClient:
         compartment: CircuitCompartment | str = CircuitCompartment.RERANKER,
         weight: int = WEIGHT_TEXT_UNIT,
         path: str = "/v1/rerank",
+        *,
+        request_deadline: RequestDeadline | None = None,
+        reserve_delivery_ms: float = 0.0,
+        workload_bucket: tuple[str, str, str] | str | None = None,
+        workload_score: float | None = None,
+        diagnostics_sink: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """调用内网精排接口，强制执行 450ms 硬超时预算并接入 QoS 治理。"""
-        hard_cap_seconds = HARD_RERANK_BUDGET_MS / 1000.0
-        effective_timeout = self.rerank_timeout_seconds if timeout_seconds is None else min(max(0.01, float(timeout_seconds)), hard_cap_seconds)
-        return await self.post_json(
-            path=path,
-            payload=payload,
-            timeout_seconds=effective_timeout,
-            headers=headers,
-            priority=priority,
-            compartment=compartment,
-            weight=weight,
-        )
+        """调用内网精排接口，执行请求截止时间传播、方案 B 工作量事前准入与外层绝对超时控制。"""
+        op_cap_ms = float(self.rerank_timeout_ms) if timeout_seconds is None else max(1.0, float(timeout_seconds) * 1000.0)
+        if request_deadline is not None:
+            effective_timeout = request_deadline.stage_timeout_seconds(
+                operator_cap_ms=op_cap_ms,
+                reserve_ms=reserve_delivery_ms,
+            )
+        else:
+            effective_timeout = op_cap_ms / 1000.0
+
+        resolved_bucket: tuple[str, str, str] | str
+        resolved_workload: float
+        if workload_bucket is not None and workload_score is not None:
+            resolved_bucket = workload_bucket
+            resolved_workload = float(workload_score)
+        else:
+            inferred_bucket, inferred_workload = self._estimate_payload_workload(payload)
+            resolved_bucket = workload_bucket if workload_bucket is not None else inferred_bucket
+            resolved_workload = float(workload_score) if workload_score is not None else inferred_workload
+
+        if diagnostics_sink is not None:
+            diagnostics_sink["workload_score"] = round(resolved_workload, 3)
+            diagnostics_sink["remaining_budget_ms"] = round(effective_timeout * 1000.0, 3)
+
+        if effective_timeout <= 0.0:
+            if diagnostics_sink is not None:
+                diagnostics_sink["actual_ms"] = 0.0
+                diagnostics_sink["skip_reason"] = "deadline_exhausted"
+            raise ModelGatewayQoSRejectedError("deadline_exhausted", reason="deadline_exhausted")
+
+        governor = self.qos_governor
+        lease_token: LeaseToken | None = None
+        decision_predicted_ms: float | None = None
+        decision_is_probe = False
+
+        if governor is not None:
+            governor = governor.for_compartment(compartment)
+            if governor.circuit_breaker.get_state(compartment) == CircuitState.OPEN:
+                if diagnostics_sink is not None:
+                    diagnostics_sink["actual_ms"] = 0.0
+                    diagnostics_sink["skip_reason"] = "circuit_open"
+                raise ModelGatewayQoSRejectedError("circuit_open", reason="circuit_open")
+
+            decision = await governor.evaluate_rerank_admission_async(
+                resolved_bucket,
+                workload_score=resolved_workload,
+                remaining_budget_ms=effective_timeout * 1000.0,
+            )
+            decision_predicted_ms = decision.predicted_ms
+            decision_is_probe = decision.is_probe
+            if diagnostics_sink is not None and decision.predicted_ms is not None:
+                diagnostics_sink["predicted_ms"] = decision.predicted_ms
+            if not decision.admitted:
+                reject_reason = decision.reason or "capacity_rejected"
+                if diagnostics_sink is not None:
+                    diagnostics_sink["actual_ms"] = 0.0
+                    diagnostics_sink["skip_reason"] = reject_reason
+                raise ModelGatewayQoSRejectedError(reject_reason, reason=reject_reason)
+
+            try:
+                lease_token = await governor.acquire_for_request(
+                    compartment,
+                    priority,
+                    weight,
+                    max_wait_seconds=effective_timeout,
+                    request_deadline=request_deadline,
+                    reserve_ms=reserve_delivery_ms,
+                )
+            except QoSDeferred as exc:
+                if exc.reason == "pool_circuit_open":
+                    mapped_reason = "circuit_open"
+                elif exc.reason == "deadline_exhausted":
+                    mapped_reason = "deadline_exhausted"
+                else:
+                    mapped_reason = "capacity_rejected"
+                if diagnostics_sink is not None:
+                    diagnostics_sink["actual_ms"] = 0.0
+                    diagnostics_sink["skip_reason"] = mapped_reason
+                if priority == QoSPriority.P0_ONLINE:
+                    raise ModelGatewayQoSRejectedError(mapped_reason, reason=mapped_reason) from exc
+                raise
+
+            if request_deadline is not None:
+                post_timeout = request_deadline.stage_timeout_seconds(
+                    operator_cap_ms=op_cap_ms,
+                    reserve_ms=reserve_delivery_ms,
+                )
+                if diagnostics_sink is not None:
+                    diagnostics_sink["remaining_budget_ms"] = round(post_timeout * 1000.0, 3)
+                if post_timeout <= 0.0:
+                    governor.circuit_breaker.release_half_open_probe(compartment)
+                    await governor.release(lease_token)
+                    if diagnostics_sink is not None:
+                        diagnostics_sink["actual_ms"] = 0.0
+                        diagnostics_sink["skip_reason"] = "deadline_exhausted"
+                    raise ModelGatewayQoSRejectedError("deadline_exhausted", reason="deadline_exhausted")
+                if decision_predicted_ms is not None and not decision_is_probe and decision_predicted_ms > post_timeout * 1000.0:
+                    governor.circuit_breaker.release_half_open_probe(compartment)
+                    await governor.release(lease_token)
+                    if diagnostics_sink is not None:
+                        diagnostics_sink["actual_ms"] = 0.0
+                        diagnostics_sink["skip_reason"] = "capacity_rejected"
+                    raise ModelGatewayQoSRejectedError("capacity_rejected", reason="capacity_rejected")
+                effective_timeout = post_timeout
+
+        timeout = self._build_timeout(effective_timeout)
+        clock = request_deadline.clock if request_deadline is not None else time.monotonic
+        started = float(clock())
+        async with governor.active_request(lease_token) if governor is not None and lease_token is not None else nullcontext():
+            try:
+                data = await asyncio.wait_for(
+                    self._send_json_post(path, payload=payload, headers=headers, request_timeout=timeout),
+                    timeout=effective_timeout,
+                )
+                actual_ms = max(0.0, (float(clock()) - started) * 1000.0)
+                if diagnostics_sink is not None:
+                    diagnostics_sink["actual_ms"] = round(actual_ms, 3)
+                if governor is not None:
+                    await governor.record_success_async(compartment, rtt_seconds=actual_ms / 1000.0)
+                    await governor.record_rerank_observation_async(
+                        resolved_bucket,
+                        latency_ms=actual_ms,
+                        is_timeout=False,
+                    )
+                return data
+            except (TimeoutError, httpx.TimeoutException) as exc:
+                actual_ms = max(0.0, (float(clock()) - started) * 1000.0)
+                if diagnostics_sink is not None:
+                    diagnostics_sink["actual_ms"] = round(actual_ms, 3)
+                    diagnostics_sink["skip_reason"] = "remote_timeout"
+                if governor is not None:
+                    await governor.record_failure_async(compartment, status_code=None)
+                    await governor.record_rerank_observation_async(
+                        resolved_bucket,
+                        latency_ms=actual_ms,
+                        is_timeout=True,
+                        timeout_budget_ms=effective_timeout * 1000.0,
+                    )
+                logger.warning(f"模型网关精排请求超时: path={path}, timeout={effective_timeout:.3f}s")
+                raise ModelGatewayTimeoutError(f"模型网关请求超时: {path}", reason="remote_timeout") from exc
+            except httpx.HTTPStatusError as exc:
+                status_code = exc.response.status_code
+                actual_ms = max(0.0, (float(clock()) - started) * 1000.0)
+                if diagnostics_sink is not None:
+                    diagnostics_sink["actual_ms"] = round(actual_ms, 3)
+                    diagnostics_sink["skip_reason"] = f"http_{status_code}"
+                if governor is not None and (status_code == 429 or status_code >= 500):
+                    await governor.record_failure_async(compartment, status_code=status_code)
+                    if priority != QoSPriority.P0_ONLINE and status_code in (429, 503):
+                        deferred = await governor.bulk_deferral()
+                        raise deferred or QoSDeferred("upstream_throttle") from exc
+                logger.warning(f"模型网关精排返回错误状态码: path={path}, status_code={status_code}")
+                raise ModelGatewayHTTPError(status_code=status_code, message=f"模型网关请求失败，状态码: {status_code}") from exc
+            except asyncio.CancelledError:
+                if governor is not None:
+                    governor.circuit_breaker.release_half_open_probe(compartment)
+                raise
+            except Exception:
+                if governor is not None:
+                    await governor.record_failure_async(compartment, status_code=None)
+                raise
 
     async def list_models(
         self,

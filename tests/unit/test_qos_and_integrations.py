@@ -27,7 +27,7 @@ from app.core.enums import (
 from app.core.executor import init_sync_executor, shutdown_sync_executor
 from app.integrations import (
     ALLOWED_PAYLOAD_SCALAR_KEYS,
-    HARD_RERANK_BUDGET_MS,
+    DEFAULT_RERANK_TIMEOUT_MS,
     PG_EVIDENCE_TARGET_NAME,
     WEIGHT_VLM_PAGE,
     CircuitCompartment,
@@ -304,7 +304,7 @@ def test_rustfs_key_builders_and_off_loop_execution() -> None:
 
 
 def test_model_gateway_rerank_cap_and_error_mapping() -> None:
-    """验证模型网关 450ms Rerank 硬预算封顶与 HTTP/超时异常映射。"""
+    """验证模型网关 Rerank 超时按配置真实生效（无 450ms 隐式封顶）及 HTTP/超时异常映射。"""
 
     def _handler(request: httpx.Request) -> httpx.Response:
         """根据路径模拟成功、503 与超时场景。"""
@@ -324,12 +324,16 @@ def test_model_gateway_rerank_cap_and_error_mapping() -> None:
             },
         )
 
+    default_gateway = ModelGatewayClient(base_url="http://model-gateway.local")
+    assert default_gateway.rerank_timeout_ms == DEFAULT_RERANK_TIMEOUT_MS == 1500
+    assert default_gateway.rerank_timeout_seconds == pytest.approx(1.5)
+
     gateway = ModelGatewayClient(
         base_url="http://model-gateway.local",
         rerank_timeout_ms=900,
         transport=httpx.MockTransport(_handler),
     )
-    assert gateway.rerank_timeout_seconds == pytest.approx(HARD_RERANK_BUDGET_MS / 1000.0)
+    assert gateway.rerank_timeout_seconds == pytest.approx(0.9)
 
     async def _verify() -> None:
         """验证正常调用、HTTP 状态异常与超时异常。"""
@@ -490,7 +494,7 @@ def test_model_gateway_invokes_qos_governor_lifecycle_on_success_and_failure() -
 
             rerank_res = await gateway.rerank({"query": "q", "documents": ["d"]}, priority=QoSPriority.P0_ONLINE, timeout_seconds=2.0)
             assert rerank_res["ok"] is True
-            assert seen_timeouts[-1] == pytest.approx(HARD_RERANK_BUDGET_MS / 1000.0)
+            assert seen_timeouts[-1] == pytest.approx(2.0)
 
             with pytest.raises(ModelGatewayHTTPError) as http_exc:
                 await gateway.post_json("/v1/rate-limited", {"x": 1}, priority=QoSPriority.P0_ONLINE)

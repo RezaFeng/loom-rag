@@ -194,7 +194,7 @@ PR21–PR22 基线暂存 OpenSearch 映射，**[PR23](specs/PR23-qdrant-single-e
    - 同父子块命中超阈值自动上卷父条款，深层条款通过单次批量 `(build_uid, node_id)` SQL 补全父章总则导言（消除 N+1 查询）；
    - 沿 `kb_doc_references` 执行 1–2 跳 **`RefWalk` 引用闭包**拉取被引用的条款/附表（条款匹配强制数字点号边界，杜绝 `1.1` 误配 `11.1`）；
    - **安全生产强保障**：只要命中条款挂有有效的 `AMENDS` 局部修订通知，**强制置顶共召回**，绝不把生产安全寄托于大模型自觉追查！
-7. **`CrossEncoderRerankOp`（40 窗口 3 段保底配额）**：调用内网 Reranker 对 Top-40 精排（硬上限 `64`，**硬卡 `450ms` 超时**），送审窗口按“修订/保护（最多占半窗）→ `is_ref_walk` 等扩展证据保底（`>= max(4, W // 4)`）→ 主召回高分补满”三段组装，超时/熔断无缝回退至融合排序。
+7. **`CrossEncoderRerankOp`（固定部署窗口 + 查询锚定选窗 + 方案 B 事前准入）**：调用内网 Reranker 对固定部署窗口（默认 `MODEL_RERANK_WINDOW_SIZE = 24`，硬上限 `64`）执行纯净单调精排，按“修订/保护（最多占半窗）→ `is_ref_walk` 等扩展证据保底（`>= max(4, W // 4)`）→ 主召回高分补满”三段组装；输入正文通过查询锚定连续选窗与联合 Token 预算（默认 `512`）避免盲截尾部关键条款，返回严格校验 `{0..W-1}` 精确双射与有限实数（A-05，违例整批原子回退，严禁混排 DBSF 分数）；端到端遵循单调时钟 `RequestDeadline`（`D = t0 + min(B_service, B_profile, B_caller)`、扣除 `RETRIEVE_DELIVERY_RESERVE_MS` 并受 `MODEL_RERANK_TIMEOUT_MS` 运维上限约束）与方案 B 工作量分桶 P90 尾延迟事前快拒（纳入右删失超时样本，冷启动允许有界探测），耗尽/超载/熔断/超时/异常响应均零污染无缝回退至融合排序。
 8. **`DualCitationPackOp`**：组装精简文本给 LLM（仅带 3-token `[ref:c1]` 短锚点），将完整 `doc_id`、现行/废止标识、`page_no`、`prov_boxes` 高亮坐标与 RustFS 预签名原页截图 URL 放入独立旁路结构 `_meta.citations` 直达前端 UI。（注：`recall.stat_multihop@1.0.0` 与 `rank.dpp@1.0.0` 已从默认模板移出，修复后保留为自定义方案可选注册算子。）
 
 ---

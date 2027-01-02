@@ -47,6 +47,7 @@ async def retrieve_knowledge(
         authorized_kb_ids=scope.authorized_kb_ids,
         tag_filters=payload.tag_filters,
         query_facts=payload.query_facts,
+        caller_timeout_ms=payload.timeout_ms,
         debug_trace=bool(payload.debug_trace and scope.is_admin),
         storage_client=storage_client,
         vector_store=vector_store,
