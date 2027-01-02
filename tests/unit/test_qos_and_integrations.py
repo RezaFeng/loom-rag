@@ -494,7 +494,8 @@ def test_model_gateway_invokes_qos_governor_lifecycle_on_success_and_failure() -
 
             rerank_res = await gateway.rerank({"query": "q", "documents": ["d"]}, priority=QoSPriority.P0_ONLINE, timeout_seconds=2.0)
             assert rerank_res["ok"] is True
-            assert seen_timeouts[-1] == pytest.approx(2.0)
+            assert seen_timeouts[-1] == pytest.approx(2.0, abs=0.05)
+            assert seen_timeouts[-1] <= 2.0
 
             with pytest.raises(ModelGatewayHTTPError) as http_exc:
                 await gateway.post_json("/v1/rate-limited", {"x": 1}, priority=QoSPriority.P0_ONLINE)

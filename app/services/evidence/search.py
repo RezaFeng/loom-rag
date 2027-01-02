@@ -1158,7 +1158,7 @@ async def execute_retrieval(
         reserve_delivery_ms = max(0, int(getattr(cfg, "RETRIEVE_DELIVERY_RESERVE_MS", 120)))
         cfg_rerank_timeout_ms = max(1, int(getattr(cfg, "MODEL_RERANK_TIMEOUT_MS", 1500)))
         rerank_window_size = max(1, min(64, int(getattr(cfg, "MODEL_RERANK_WINDOW_SIZE", 24))))
-        rerank_max_pair_tokens = max(68, int(getattr(cfg, "MODEL_RERANK_MAX_PAIR_TOKENS", 512)))
+        rerank_max_pair_tokens = max(69, int(getattr(cfg, "MODEL_RERANK_MAX_PAIR_TOKENS", 512)))
         rerank_max_query_tokens = max(1, int(getattr(cfg, "MODEL_RERANK_MAX_QUERY_TOKENS", 128)))
         gw_rerank_timeout_ms = getattr(active_model_gateway, "rerank_timeout_ms", None)
         effective_rerank_timeout_ms = (

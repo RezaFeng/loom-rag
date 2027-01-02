@@ -344,6 +344,9 @@ def _run_awaitable_sync(awaitable: Awaitable[Any], timeout_ms: int | None) -> An
     return asyncio.run(_driver())
 
 
+_RERANK_OUTER_GRACE_SECONDS = 0.05
+
+
 def _resolve_effective_node_timeout_seconds(
     node: CompiledNode,
     exec_context: dict[str, Any],
@@ -351,6 +354,23 @@ def _resolve_effective_node_timeout_seconds(
     """结合节点声明超时与请求级 ``RequestDeadline`` 计算有效超时秒数及是否已提前耗尽。"""
     node_timeout_s = node.timeout_ms / 1000.0 if node.timeout_ms is not None else None
     deadline = exec_context.get("request_deadline")
+
+    if node.op == "rank.cross_encoder@1.0.0":
+        # 精排算子内层已按 min(D - t_now - R_delivery, B_operator, B_node) 执行精确 wait_for；
+        # 外层安全兜底始终在内层有效上限之上保留固定宽限，确保内层先捕获超时并完成右删失与熔断记账。
+        inner_caps_s: list[float] = []
+        if node_timeout_s is not None:
+            inner_caps_s.append(node_timeout_s)
+        raw_op_timeout = exec_context.get("rerank_operator_timeout_ms")
+        if isinstance(raw_op_timeout, (int, float)) and not isinstance(raw_op_timeout, bool) and raw_op_timeout > 0:
+            inner_caps_s.append(float(raw_op_timeout) / 1000.0)
+        if isinstance(deadline, RequestDeadline):
+            reserve_ms = float(exec_context.get("retrieve_delivery_reserve_ms", 0.0) or 0.0)
+            inner_caps_s.append(deadline.remaining_seconds(reserve_ms=reserve_ms))
+        if not inner_caps_s:
+            return (None, False)
+        return (min(inner_caps_s) + _RERANK_OUTER_GRACE_SECONDS, False)
+
     if not isinstance(deadline, RequestDeadline):
         return (node_timeout_s, False)
 
@@ -365,13 +385,6 @@ def _resolve_effective_node_timeout_seconds(
         if remaining_total <= 0.0:
             return (0.0, True)
         return (min(node_timeout_s, remaining_total) if node_timeout_s is not None else remaining_total, False)
-
-    if node.op == "rank.cross_encoder@1.0.0":
-        # 精排算子内部已按 reserve_delivery_ms 精确判定 deadline_exhausted 并登记右删失超时；
-        # 外层以请求总剩余时间（保留极小缓冲以完成快拒诊断写回）防止突破整次请求截止时间。
-        remaining_total = deadline.remaining_seconds(reserve_ms=0.0)
-        outer_cap = max(0.05, remaining_total)
-        return (min(node_timeout_s, outer_cap) if node_timeout_s is not None else outer_cap, False)
 
     reserve_ms = float(exec_context.get("retrieve_delivery_reserve_ms", 0.0) or 0.0)
     remaining_before_reserve = deadline.remaining_seconds(reserve_ms=reserve_ms)
@@ -592,10 +605,16 @@ class CompiledOperatorComponent:
             semaphore = _get_operator_semaphore(self._node.op, _resolve_node_max_concurrency(self._node))
             is_async = _is_async_handler(handler)
 
+            node_params = (
+                {**self._node.params, "_node_timeout_ms": self._node.timeout_ms}
+                if self._node.op == "rank.cross_encoder@1.0.0" and self._node.timeout_ms is not None
+                else self._node.params
+            )
+
             async def _invoke_handler() -> Any:
                 if is_async:
-                    return await handler(node_input, self._node.params, self._exec_context)
-                raw_result = await asyncio.to_thread(handler, node_input, self._node.params, self._exec_context)
+                    return await handler(node_input, node_params, self._exec_context)
+                raw_result = await asyncio.to_thread(handler, node_input, node_params, self._exec_context)
                 if inspect.isawaitable(raw_result):
                     return await raw_result
                 return raw_result

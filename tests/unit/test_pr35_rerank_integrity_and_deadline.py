@@ -16,9 +16,10 @@ from fastapi.testclient import TestClient
 from app.components.builtin import build_retrieve_handlers, ensure_builtin_operators_registered
 from app.core.config import BaseConfig
 from app.core.custom_exception import QoSDeferred
-from app.core.enums import CircuitCompartment, QoSPriority
+from app.core.enums import CircuitCompartment, CircuitState, QoSPriority
 from app.integrations.model_gateway import (
     ModelGatewayClient,
+    ModelGatewayHTTPError,
     ModelGatewayQoSRejectedError,
     ModelGatewayTimeoutError,
 )
@@ -583,27 +584,50 @@ def test_pr35_ac04_workload_preadmission_right_censored_cold_start_and_reasons()
     now = [200.0]
 
     class _FakeAsyncRedis:
-        """最小内存异步 Redis 替身，验证分桶样本写入与共享读取。"""
+        """最小内存异步 Redis 替身，忠实模拟 LPUSH/LTRIM/DEL/EXPIRE/LRANGE/PTTL/SCAN_ITER。"""
 
-        def __init__(self) -> None:
+        def __init__(self, clock: Any) -> None:
+            self._clock = clock
             self.lists: dict[str, list[str]] = {}
+            self.expires_at: dict[str, float] = {}
+
+        def _is_expired(self, key: str) -> bool:
+            exp = self.expires_at.get(key)
+            if exp is not None and float(self._clock()) >= exp:
+                self.lists.pop(key, None)
+                self.expires_at.pop(key, None)
+                return True
+            return False
 
         async def eval(self, script: str, numkeys: int, *args: Any) -> Any:
-            del script
             assert numkeys == 1
             key = str(args[0])
+            if "PTTL" in script:
+                max_len = int(args[1])
+                if self._is_expired(key) or key not in self.lists:
+                    return [-2, []]
+                exp = self.expires_at.get(key)
+                pttl_ms = -1 if exp is None else max(1, int((exp - float(self._clock())) * 1000.0))
+                return [pttl_ms, list(self.lists[key][:max_len])]
             sample = str(args[1])
             max_len = int(args[2])
+            ttl_seconds = float(args[3])
+            reset_bucket = str(args[4]) if len(args) > 4 else "0"
+            if reset_bucket == "1":
+                self.lists.pop(key, None)
             bucket = self.lists.setdefault(key, [])
             bucket.insert(0, sample)
             del bucket[max_len:]
+            self.expires_at[key] = float(self._clock()) + ttl_seconds
             return list(bucket)
 
-        async def lrange(self, key: str, start: int, end: int) -> list[str]:
-            items = self.lists.get(key, [])
-            return list(items[start : end + 1])
+        async def scan_iter(self, match: str = "*") -> Any:
+            prefix = match[:-1] if match.endswith("*") else match
+            for key in list(self.lists.keys()):
+                if not self._is_expired(key) and key.startswith(prefix):
+                    yield key
 
-    fake_redis = _FakeAsyncRedis()
+    fake_redis = _FakeAsyncRedis(clock=lambda: now[0])
     governor = QoSGovernor(
         semaphore=WeightedLeaseSemaphore(total_capacity=8, reserved_p0=2, reserved_p1=2, clock=lambda: now[0]),
         aimd=WindowedMinRttAimd(initial_window=4, max_window=4, clock=lambda: now[0]),
@@ -788,3 +812,400 @@ def test_pr35_ac04_workload_preadmission_right_censored_cold_start_and_reasons()
     assert len(healed) == 3
     assert http_calls == http_before + 1
     assert math.isfinite(healed[0].score)
+
+
+# ---------------------------------------------------------------------------
+# Audit Remediation Adversarial Tests (P0-01, P1-01, P1-02, P1-03)
+# ---------------------------------------------------------------------------
+
+
+def test_pr35_p0_01_half_open_probe_slot_never_leaks_on_cancel_503_or_400() -> None:
+    """P0-01: HALF_OPEN 下外层取消 embeddings、/v1/rerank 返回 503 与返回 400 均不泄漏半开探测槽位，隔离舱可正常恢复。"""
+    now = [100.0]
+    governor = QoSGovernor(
+        semaphore=WeightedLeaseSemaphore(total_capacity=8, reserved_p0=2, reserved_p1=2, clock=lambda: now[0]),
+        aimd=WindowedMinRttAimd(initial_window=4, max_window=4, clock=lambda: now[0]),
+        circuit_breaker=CompartmentCircuitBreaker(failure_threshold=2, recovery_timeout_seconds=10.0, clock=lambda: now[0]),
+        clock=lambda: now[0],
+    )
+
+    embed_mode = ["slow"]
+    rerank_mode = ["503"]
+
+    class _HalfOpenTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/embeddings"):
+                if embed_mode[0] == "slow":
+                    await asyncio.sleep(0.5)
+                return httpx.Response(200, json={"data": [{"index": 0, "embedding": [0.1] * 8}]})
+            if rerank_mode[0] == "503":
+                return httpx.Response(503, json={"detail": "overloaded"})
+            if rerank_mode[0] == "400":
+                return httpx.Response(400, json={"detail": "bad request"})
+            body = json.loads(request.content.decode("utf-8"))
+            return httpx.Response(
+                200,
+                json={"results": [{"index": i, "relevance_score": 0.9 - i * 0.1} for i in range(len(body["documents"]))]},
+            )
+
+    gw = ModelGatewayClient(
+        base_url="http://half-open-audit.internal",
+        read_timeout_seconds=5.0,
+        rerank_timeout_ms=1500,
+        transport=_HalfOpenTransport(),
+        qos_governor=governor,
+    )
+
+    # 1. EMBEDDING 进入 HALF_OPEN 后被外层 wait_for 取消 -> 槽位必须立即归还，下一次成功探测即可恢复 CLOSED
+    governor.circuit_breaker.record_failure(CircuitCompartment.EMBEDDING)
+    governor.circuit_breaker.record_failure(CircuitCompartment.EMBEDDING)
+    assert governor.circuit_breaker.get_state(CircuitCompartment.EMBEDDING) == CircuitState.OPEN
+    now[0] += 11.0
+    assert governor.circuit_breaker.get_state(CircuitCompartment.EMBEDDING) == CircuitState.HALF_OPEN
+
+    d_cancel = RequestDeadline.from_budgets(service_budget_ms=80, clock=lambda: now[0])
+    vec_cancelled, err_cancelled = asyncio.run(
+        _resolve_online_query_dense_vector(
+            query="取消半开探测",
+            model_gateway=gw,
+            embedding_model="bge-m3",
+            expected_dim=8,
+            request_deadline=d_cancel,
+            reserve_delivery_ms=0.0,
+        ),
+    )
+    assert vec_cancelled is None
+    assert err_cancelled == "query_embedding_fallback:TimeoutError"
+    assert governor.circuit_breaker.get_state(CircuitCompartment.EMBEDDING) == CircuitState.HALF_OPEN
+    assert governor.semaphore.snapshot()["active_leases"] == 0
+
+    # 紧接着的新探测必须能拿到半开槽位并成功恢复 CLOSED（证明无死锁）
+    embed_mode[0] = "ok"
+    d_recover = RequestDeadline.from_budgets(service_budget_ms=1000, clock=lambda: now[0])
+    vec_ok, err_ok = asyncio.run(
+        _resolve_online_query_dense_vector(
+            query="恢复半开探测",
+            model_gateway=gw,
+            embedding_model="bge-m3",
+            expected_dim=8,
+            request_deadline=d_recover,
+            reserve_delivery_ms=0.0,
+        ),
+    )
+    assert err_ok is None
+    assert vec_ok is not None
+    assert governor.circuit_breaker.get_state(CircuitCompartment.EMBEDDING) == CircuitState.CLOSED
+
+    # 2. RERANKER 进入 HALF_OPEN 后返回 503 -> 必须立刻切回 OPEN 冷却（不挂死 HALF_OPEN），冷却后再次探测成功恢复 CLOSED
+    governor.circuit_breaker.record_failure(CircuitCompartment.RERANKER)
+    governor.circuit_breaker.record_failure(CircuitCompartment.RERANKER)
+    now[0] += 11.0
+    assert governor.circuit_breaker.get_state(CircuitCompartment.RERANKER) == CircuitState.HALF_OPEN
+
+    rerank_mode[0] = "503"
+    with pytest.raises(ModelGatewayHTTPError) as exc_503:
+        asyncio.run(gw.rerank({"model": "bge", "query": "q", "documents": ["d"]}))
+    assert exc_503.value.status_code == 503
+    assert governor.circuit_breaker.get_state(CircuitCompartment.RERANKER) == CircuitState.OPEN
+    assert governor.semaphore.snapshot()["active_leases"] == 0
+
+    # 冷却期满再次进入 HALF_OPEN，返回 400 -> 不应泄漏 half_open_in_flight，随后的成功探测应能直接恢复 CLOSED
+    now[0] += 11.0
+    assert governor.circuit_breaker.get_state(CircuitCompartment.RERANKER) == CircuitState.HALF_OPEN
+    rerank_mode[0] = "400"
+    with pytest.raises(ModelGatewayHTTPError) as exc_400:
+        asyncio.run(gw.rerank({"model": "bge", "query": "q", "documents": ["d"]}))
+    assert exc_400.value.status_code == 400
+    assert governor.circuit_breaker.get_state(CircuitCompartment.RERANKER) == CircuitState.HALF_OPEN
+    assert governor.semaphore.snapshot()["active_leases"] == 0
+
+    rerank_mode[0] = "ok"
+    recovered = asyncio.run(gw.rerank({"model": "bge", "query": "q", "documents": ["d"]}))
+    assert recovered["results"][0]["index"] == 0
+    assert governor.circuit_breaker.get_state(CircuitCompartment.RERANKER) == CircuitState.CLOSED
+
+
+def test_pr35_p1_01_outer_wait_for_never_preempts_inner_rerank_timeout_accounting() -> None:
+    """P1-01: node.timeout_ms=150 与 reserve_delivery_ms=0.0 下内层先捕获超时，完整登记右删失样本、熔断计数与 remote_timeout。"""
+    c0 = _make_chunk("chk-p101", doc_uid="doc-p101", build_uid="b-p101", chunk_index=0, raw_text="慢精排抢跑压测文档")
+    fake_vs = InMemoryHybridVectorStore()
+    asyncio.run(index_test_chunks(fake_vs, tenant_id="tenant-pr35", kb_id="kb-pr35", chunks=[c0]))
+
+    async def _hydrate(point_ids: list[str]) -> dict[str, ChunkRecord]:
+        by_point = {build_chunk_doc_id(c0.build_uid, c0.chunk_index): c0}
+        return {pid: by_point[pid] for pid in point_ids if pid in by_point}
+
+    class _Slow500msTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            del request
+            await asyncio.sleep(0.50)
+            return httpx.Response(200, json={"results": [{"index": 0, "relevance_score": 0.9}]})
+
+    registry = ensure_builtin_operators_registered()
+
+    # 场景 1: 直接调用 execute_pipeline，节点声明 timeout_ms=150（无 request_deadline），慢网关 500ms
+    gov_node = _build_governor(total_capacity=8)
+    gw_node = ModelGatewayClient(
+        base_url="http://slow-node.internal",
+        rerank_timeout_ms=1500,
+        transport=_Slow500msTransport(),
+        qos_governor=gov_node,
+    )
+    dag_node: dict[str, Any] = {
+        "kind": "retrieve",
+        "name": "p101-node-timeout",
+        "version": 1,
+        "input": "query/v1",
+        "nodes": [
+            {"id": "plan", "op": "query.analyze@1.0.0", "from": "input"},
+            {"id": "seed", "op": "recall.bm25@1.0.0", "from": "plan"},
+            {
+                "id": "reranked",
+                "op": "rank.cross_encoder@1.0.0",
+                "from": ["plan", "seed"],
+                "timeout_ms": 150,
+                "on_unavailable": {"use": "seed"},
+            },
+        ],
+        "output": "reranked",
+    }
+    compiled_node = compile_pipeline(dag_node, registry=registry)
+    handlers_node = build_retrieve_handlers(
+        vector_store=fake_vs,
+        model_gateway=gw_node,
+        reranker_model="bge-reranker-v2",
+        evidence_hydrate_callback=_hydrate,
+    )
+    ctx_node: dict[str, Any] = {"tenant_id": "tenant-pr35", "kb_id": "kb-pr35"}
+    out_node, traces_node = asyncio.run(execute_pipeline(compiled_node, "慢精排抢跑压测", handlers=handlers_node, context=ctx_node))
+    assert len(out_node) == 1
+    trace_node = next(t for t in traces_node if t.node_id == "reranked")
+    assert trace_node.status == "fallback"
+    assert trace_node.detail["reason"] == "remote_timeout"
+    assert ctx_node["_rerank_diagnostics"]["skip_reason"] == "remote_timeout"
+    assert sum(len(s) for s in gov_node.rerank_admission._local_samples.values()) >= 1
+    assert gov_node.circuit_breaker.snapshot()[CircuitCompartment.RERANKER.value]["failure_count"] >= 1
+
+    # 场景 2: reserve_delivery_ms=0.0 + RequestDeadline(150ms) 下，外层不得抢跑取消内层记账
+    gov_zero = _build_governor(total_capacity=8)
+    gw_zero = ModelGatewayClient(
+        base_url="http://slow-zero-reserve.internal",
+        rerank_timeout_ms=1500,
+        transport=_Slow500msTransport(),
+        qos_governor=gov_zero,
+    )
+    dag_zero: dict[str, Any] = {
+        "kind": "retrieve",
+        "name": "p101-zero-reserve",
+        "version": 1,
+        "input": "query/v1",
+        "nodes": [
+            {"id": "plan", "op": "query.analyze@1.0.0", "from": "input"},
+            {"id": "seed", "op": "recall.bm25@1.0.0", "from": "plan"},
+            {
+                "id": "reranked",
+                "op": "rank.cross_encoder@1.0.0",
+                "from": ["plan", "seed"],
+                "on_unavailable": {"use": "seed"},
+            },
+        ],
+        "output": "reranked",
+    }
+    compiled_zero = compile_pipeline(dag_zero, registry=registry)
+    handlers_zero = build_retrieve_handlers(
+        vector_store=fake_vs,
+        model_gateway=gw_zero,
+        reranker_model="bge-reranker-v2",
+        evidence_hydrate_callback=_hydrate,
+    )
+    ctx_zero: dict[str, Any] = {
+        "tenant_id": "tenant-pr35",
+        "kb_id": "kb-pr35",
+        "request_deadline": RequestDeadline.from_budgets(service_budget_ms=150),
+        "retrieve_delivery_reserve_ms": 0.0,
+    }
+    out_zero, traces_zero = asyncio.run(execute_pipeline(compiled_zero, "慢精排抢跑压测", handlers=handlers_zero, context=ctx_zero))
+    assert len(out_zero) == 1
+    trace_zero = next(t for t in traces_zero if t.node_id == "reranked")
+    assert trace_zero.status == "fallback"
+    assert trace_zero.detail["reason"] == "remote_timeout"
+    assert ctx_zero["_rerank_diagnostics"]["skip_reason"] == "remote_timeout"
+    assert sum(len(s) for s in gov_zero.rerank_admission._local_samples.values()) >= 1
+    assert gov_zero.circuit_breaker.snapshot()[CircuitCompartment.RERANKER.value]["failure_count"] >= 1
+
+
+def test_pr35_p1_02_fast_recovery_and_cross_worker_redis_pttl_age_and_snapshot() -> None:
+    """P1-02: 陈旧恢复探测成功后立即收敛放行；跨 Worker 首次读 Redis 由 PTTL 反推真实桶龄且快照可见共享桶。"""
+    now = [500.0]
+
+    class _SharedRedis:
+        def __init__(self) -> None:
+            self.lists: dict[str, list[str]] = {}
+            self.expires_at: dict[str, float] = {}
+
+        async def eval(self, script: str, numkeys: int, *args: Any) -> Any:
+            assert numkeys == 1
+            key = str(args[0])
+            if "PTTL" in script:
+                max_len = int(args[1])
+                if key not in self.lists:
+                    return [-2, []]
+                exp = self.expires_at[key]
+                pttl_ms = max(1, int((exp - now[0]) * 1000.0))
+                return [pttl_ms, list(self.lists[key][:max_len])]
+            sample = str(args[1])
+            max_len = int(args[2])
+            ttl_seconds = float(args[3])
+            reset_bucket = str(args[4]) if len(args) > 4 else "0"
+            if reset_bucket == "1":
+                self.lists.pop(key, None)
+            bucket = self.lists.setdefault(key, [])
+            bucket.insert(0, sample)
+            del bucket[max_len:]
+            self.expires_at[key] = now[0] + ttl_seconds
+            return list(bucket)
+
+        async def scan_iter(self, match: str = "*") -> Any:
+            prefix = match[:-1] if match.endswith("*") else match
+            for key in list(self.lists.keys()):
+                if key.startswith(prefix):
+                    yield key
+
+        async def time(self) -> tuple[int, int]:
+            return (int(now[0]), 0)
+
+    shared_redis = _SharedRedis()
+
+    def _new_worker_governor() -> QoSGovernor:
+        gov = QoSGovernor(
+            semaphore=WeightedLeaseSemaphore(total_capacity=8, reserved_p0=2, reserved_p1=2, clock=lambda: now[0]),
+            aimd=WindowedMinRttAimd(initial_window=4, max_window=4, clock=lambda: now[0]),
+            circuit_breaker=CompartmentCircuitBreaker(failure_threshold=10, recovery_timeout_seconds=10.0, clock=lambda: now[0]),
+            redis_client=shared_redis,
+            clock=lambda: now[0],
+        )
+        gov.semaphore._redis = None
+        gov.aimd._redis = None
+        return gov
+
+    # 1. Worker A 写入 5 条 1501.2ms 超时样本
+    worker_a = _new_worker_governor()
+    bucket = ("bge-reranker-v2", "c8", "l256")
+    for _ in range(5):
+        asyncio.run(worker_a.record_rerank_observation_async(bucket, latency_ms=1501.2, is_timeout=True, timeout_budget_ms=1501.2))
+
+    # 推进 60s（> stale_recovery_seconds=30s），模拟全新进程 Worker B 首次读取共享 Redis
+    now[0] += 60.0
+    worker_b = _new_worker_governor()
+
+    # Worker B 首次调用 snapshot_metrics_async 即可看见 Worker A 写入的共享分桶
+    async_snap = asyncio.run(worker_b.snapshot_metrics_async())
+    assert "bge-reranker-v2|c8|l256" in async_snap["rerank_admission"]["buckets"]
+    assert async_snap["rerank_admission"]["buckets"]["bge-reranker-v2|c8|l256"]["p90_ms"] == pytest.approx(1501.2)
+    assert "bge-reranker-v2|c8|l256" in worker_b.snapshot_metrics()["rerank_admission"]["buckets"]
+
+    # Worker B 通过 PTTL 反推真实桶龄为 60s >= 30s，必须立即放行 1 次恢复探测（而非误刷为 now 再封 30s）
+    http_calls = 0
+
+    class _Fast40msTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            nonlocal http_calls
+            http_calls += 1
+            now[0] += 0.04  # 模拟 40ms 健康响应
+            body = json.loads(request.content.decode("utf-8"))
+            return httpx.Response(
+                200,
+                json={"results": [{"index": i, "relevance_score": 0.9 - i * 0.1} for i in range(len(body["documents"]))]},
+            )
+
+    gw_b = ModelGatewayClient(
+        base_url="http://rerank-fast-recovery.internal",
+        rerank_timeout_ms=1500,
+        transport=_Fast40msTransport(),
+        qos_governor=worker_b,
+    )
+    probe_deadline = RequestDeadline.from_budgets(service_budget_ms=620, clock=lambda: now[0])
+    probe_res = asyncio.run(
+        gw_b.rerank(
+            {"model": "bge-reranker-v2", "query": "q", "documents": ["d"]},
+            request_deadline=probe_deadline,
+            reserve_delivery_ms=120.0,
+            workload_bucket=bucket,
+            workload_score=100.0,
+        ),
+    )
+    assert probe_res["results"][0]["index"] == 0
+    assert http_calls == 1
+
+    # 恢复探测成功后，陈旧超时样本已重置，紧接着的请求（无需再等 30s）必须立即放行
+    follow_deadline = RequestDeadline.from_budgets(service_budget_ms=620, clock=lambda: now[0])
+    follow_res = asyncio.run(
+        gw_b.rerank(
+            {"model": "bge-reranker-v2", "query": "q", "documents": ["d"]},
+            request_deadline=follow_deadline,
+            reserve_delivery_ms=120.0,
+            workload_bucket=bucket,
+            workload_score=100.0,
+        ),
+    )
+    assert follow_res["results"][0]["index"] == 0
+    assert http_calls == 2
+    assert worker_b.rerank_admission.snapshot()["buckets"]["bge-reranker-v2|c8|l256"]["p90_ms"] == pytest.approx(40.0)
+
+
+def test_pr35_p1_03_http_200_truncated_json_classified_as_invalid_response() -> None:
+    """P1-03: HTTP 200 返回截断非法 JSON 时抛 RerankInvalidResponseError、记录 invalid_response 并整批原子降级。"""
+
+    def _truncated_handler(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(200, content=b'{"results": [{"index": 0', headers={"content-type": "application/json"})
+
+    gw = ModelGatewayClient(base_url="http://rerank-truncated.internal", transport=httpx.MockTransport(_truncated_handler))
+    c0 = _make_chunk("chk-trunc-0", doc_uid="doc-t0", build_uid="b-t0", chunk_index=0, raw_text="截断测试条款零")
+    c1 = _make_chunk("chk-trunc-1", doc_uid="doc-t1", build_uid="b-t1", chunk_index=1, raw_text="截断测试条款一")
+    hits = [_make_hit(c0, score=0.9), _make_hit(c1, score=0.7)]
+    plan = QueryPlan(raw_query="截断测试条款", expanded_terms=[])
+
+    diag: dict[str, Any] = {}
+    with pytest.raises(RerankInvalidResponseError) as exc_info:
+        asyncio.run(rerank_cross_encoder(plan, hits, limit=2, model_gateway=gw, diagnostics_sink=diag))
+    assert exc_info.value.reason == "invalid_response"
+    assert diag["skip_reason"] == "invalid_response"
+    assert diag["actual_ms"] >= 0.0
+
+    # DAG 端到端整批降级验证
+    registry = ensure_builtin_operators_registered()
+    dag: dict[str, Any] = {
+        "kind": "retrieve",
+        "name": "p103-truncated-json-fallback",
+        "version": 1,
+        "input": "query/v1",
+        "nodes": [
+            {"id": "plan", "op": "query.analyze@1.0.0", "from": "input"},
+            {"id": "seed", "op": "recall.bm25@1.0.0", "from": "plan"},
+            {
+                "id": "reranked",
+                "op": "rank.cross_encoder@1.0.0",
+                "from": ["plan", "seed"],
+                "on_unavailable": {"use": "seed"},
+            },
+        ],
+        "output": "reranked",
+    }
+    compiled = compile_pipeline(dag, registry=registry)
+    fake_vs = InMemoryHybridVectorStore()
+    asyncio.run(index_test_chunks(fake_vs, tenant_id="tenant-pr35", kb_id="kb-pr35", chunks=[c0, c1]))
+
+    async def _hydrate(point_ids: list[str]) -> dict[str, ChunkRecord]:
+        by_point = {build_chunk_doc_id(c.build_uid, c.chunk_index): c for c in (c0, c1)}
+        return {pid: by_point[pid] for pid in point_ids if pid in by_point}
+
+    handlers = build_retrieve_handlers(vector_store=fake_vs, model_gateway=gw, evidence_hydrate_callback=_hydrate)
+    ctx: dict[str, Any] = {"tenant_id": "tenant-pr35", "kb_id": "kb-pr35"}
+    out_hits, traces = asyncio.run(execute_pipeline(compiled, "截断测试条款", handlers=handlers, context=ctx))
+    assert len(out_hits) == 2
+    assert all("cross_encoder" not in h.channel_scores for h in out_hits)
+    rerank_trace = next(t for t in traces if t.node_id == "reranked")
+    assert rerank_trace.status == "fallback"
+    assert rerank_trace.detail["reason"] == "invalid_response"
+    assert ctx["_rerank_diagnostics"]["skip_reason"] == "invalid_response"

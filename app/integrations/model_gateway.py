@@ -48,6 +48,14 @@ class ModelGatewayQoSRejectedError(ModelGatewayError):
     """模型网关请求被 QoS 租约信号量、熔断器或方案 B 事前准入拒绝异常。"""
 
 
+class ModelGatewayInvalidResponseError(ModelGatewayError):
+    """模型网关返回截断、非法 JSON 或违反响应协议契约载荷异常。"""
+
+    def __init__(self, message: str, *, reason: str = "invalid_response") -> None:
+        """保存非法响应描述与结构化原因码。"""
+        super().__init__(message, reason=reason)
+
+
 class ModelGatewayHTTPError(ModelGatewayError):
     """模型网关非 2xx HTTP 状态码异常。"""
 
@@ -202,6 +210,7 @@ class ModelGatewayClient:
         resolved_compartment: CircuitCompartment | str = compartment if compartment is not None else self._infer_compartment(path)
         lease_token: LeaseToken | None = None
 
+        timeout = self._build_timeout(timeout_seconds)
         if governor is not None:
             governor = governor.for_compartment(resolved_compartment)
             wait_cap = timeout_seconds if priority == QoSPriority.P0_ONLINE and timeout_seconds is not None else None
@@ -217,9 +226,8 @@ class ModelGatewayClient:
                     raise ModelGatewayQoSRejectedError(str(exc), reason=exc.reason) from exc
                 raise
 
-        timeout = self._build_timeout(timeout_seconds)
-        started = time.perf_counter()
-        async with governor.active_request(lease_token) if governor is not None and lease_token is not None else nullcontext():
+        async with governor.active_request(lease_token, resolved_compartment) if governor is not None and lease_token is not None else nullcontext():
+            started = time.perf_counter()
             try:
                 data = await self._send_json_post(path, payload=payload, headers=headers, request_timeout=timeout)
                 if governor is not None:
@@ -317,15 +325,6 @@ class ModelGatewayClient:
         resolved_compartment: CircuitCompartment | str = compartment
         lease_token: LeaseToken | None = None
 
-        if governor is not None:
-            governor = governor.for_compartment(resolved_compartment)
-            try:
-                lease_token = await governor.acquire_for_request(resolved_compartment, priority, weight)
-            except QoSDeferred as exc:
-                if priority == QoSPriority.P0_ONLINE:
-                    raise ModelGatewayQoSRejectedError(str(exc)) from exc
-                raise
-
         stream_payload = dict(payload)
         stream_payload["stream"] = True
         stream_payload.setdefault("stream_options", {"include_usage": True})
@@ -336,8 +335,18 @@ class ModelGatewayClient:
 
         client = self._get_client()
         timeout = self._build_timeout(timeout_seconds)
-        started = time.perf_counter()
-        async with governor.active_request(lease_token) if governor is not None and lease_token is not None else nullcontext():
+
+        if governor is not None:
+            governor = governor.for_compartment(resolved_compartment)
+            try:
+                lease_token = await governor.acquire_for_request(resolved_compartment, priority, weight)
+            except QoSDeferred as exc:
+                if priority == QoSPriority.P0_ONLINE:
+                    raise ModelGatewayQoSRejectedError(str(exc)) from exc
+                raise
+
+        async with governor.active_request(lease_token, resolved_compartment) if governor is not None and lease_token is not None else nullcontext():
+            started = time.perf_counter()
             try:
                 async with client.stream(
                     "POST",
@@ -462,7 +471,10 @@ class ModelGatewayClient:
         lease_token: LeaseToken | None = None
         decision_predicted_ms: float | None = None
         decision_is_probe = False
+        decision_is_stale_recovery = False
 
+        clock = request_deadline.clock if request_deadline is not None else time.monotonic
+        acquire_started = float(clock())
         if governor is not None:
             governor = governor.for_compartment(compartment)
             if governor.circuit_breaker.get_state(compartment) == CircuitState.OPEN:
@@ -478,6 +490,7 @@ class ModelGatewayClient:
             )
             decision_predicted_ms = decision.predicted_ms
             decision_is_probe = decision.is_probe
+            decision_is_stale_recovery = bool(decision.is_probe and not decision.is_cold_start)
             if diagnostics_sink is not None and decision.predicted_ms is not None:
                 diagnostics_sink["predicted_ms"] = decision.predicted_ms
             if not decision.admitted:
@@ -510,33 +523,31 @@ class ModelGatewayClient:
                     raise ModelGatewayQoSRejectedError(mapped_reason, reason=mapped_reason) from exc
                 raise
 
-            if request_deadline is not None:
-                post_timeout = request_deadline.stage_timeout_seconds(
-                    operator_cap_ms=op_cap_ms,
-                    reserve_ms=reserve_delivery_ms,
-                )
+        async with governor.active_request(lease_token, compartment) if governor is not None and lease_token is not None else nullcontext():
+            if governor is not None:
+                if request_deadline is not None:
+                    post_timeout = request_deadline.stage_timeout_seconds(
+                        operator_cap_ms=op_cap_ms,
+                        reserve_ms=reserve_delivery_ms,
+                    )
+                else:
+                    post_timeout = max(0.0, effective_timeout - max(0.0, float(clock()) - acquire_started))
                 if diagnostics_sink is not None:
                     diagnostics_sink["remaining_budget_ms"] = round(post_timeout * 1000.0, 3)
                 if post_timeout <= 0.0:
-                    governor.circuit_breaker.release_half_open_probe(compartment)
-                    await governor.release(lease_token)
                     if diagnostics_sink is not None:
                         diagnostics_sink["actual_ms"] = 0.0
                         diagnostics_sink["skip_reason"] = "deadline_exhausted"
                     raise ModelGatewayQoSRejectedError("deadline_exhausted", reason="deadline_exhausted")
                 if decision_predicted_ms is not None and not decision_is_probe and decision_predicted_ms > post_timeout * 1000.0:
-                    governor.circuit_breaker.release_half_open_probe(compartment)
-                    await governor.release(lease_token)
                     if diagnostics_sink is not None:
                         diagnostics_sink["actual_ms"] = 0.0
                         diagnostics_sink["skip_reason"] = "capacity_rejected"
                     raise ModelGatewayQoSRejectedError("capacity_rejected", reason="capacity_rejected")
                 effective_timeout = post_timeout
 
-        timeout = self._build_timeout(effective_timeout)
-        clock = request_deadline.clock if request_deadline is not None else time.monotonic
-        started = float(clock())
-        async with governor.active_request(lease_token) if governor is not None and lease_token is not None else nullcontext():
+            timeout = self._build_timeout(effective_timeout)
+            started = float(clock())
             try:
                 data = await asyncio.wait_for(
                     self._send_json_post(path, payload=payload, headers=headers, request_timeout=timeout),
@@ -551,6 +562,7 @@ class ModelGatewayClient:
                         resolved_bucket,
                         latency_ms=actual_ms,
                         is_timeout=False,
+                        reset_bucket=decision_is_stale_recovery,
                     )
                 return data
             except (TimeoutError, httpx.TimeoutException) as exc:
@@ -581,9 +593,19 @@ class ModelGatewayClient:
                         raise deferred or QoSDeferred("upstream_throttle") from exc
                 logger.warning(f"模型网关精排返回错误状态码: path={path}, status_code={status_code}")
                 raise ModelGatewayHTTPError(status_code=status_code, message=f"模型网关请求失败，状态码: {status_code}") from exc
-            except asyncio.CancelledError:
+            except ValueError as exc:
+                actual_ms = max(0.0, (float(clock()) - started) * 1000.0)
+                if diagnostics_sink is not None:
+                    diagnostics_sink["actual_ms"] = round(actual_ms, 3)
+                    diagnostics_sink["skip_reason"] = "invalid_response"
                 if governor is not None:
-                    governor.circuit_breaker.release_half_open_probe(compartment)
+                    await governor.record_failure_async(compartment, status_code=None)
+                logger.warning(f"模型网关精排返回非法 JSON 响应体: path={path}, err={exc}")
+                raise ModelGatewayInvalidResponseError(
+                    f"invalid_response:malformed_json:{type(exc).__name__}",
+                    reason="invalid_response",
+                ) from exc
+            except asyncio.CancelledError:
                 raise
             except Exception:
                 if governor is not None:

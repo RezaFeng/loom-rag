@@ -152,8 +152,7 @@ nodes:
   - id: ranked
     op: rank.cross_encoder@1.0.0
     from: [plan, merged]
-    with: {limit: 50}
-    timeout_ms: 450
+    with: {limit: 40}
     on_unavailable: {use: merged}
   - {id: evidence, op: evidence.select@1.0.0, from: ranked, with: {top_k: 8}}
 output: evidence
@@ -167,7 +166,7 @@ output: evidence
 | 3 并行召回、4 门控 | 编译器根据依赖并发调度。recall 统一下推范围，批量校验 PG 可见性，过滤后可限次补取 |
 | 5 融合 | 纯净等权 DBSF 或 RRF，标签可软提权（无特权锚点通道） |
 | 6 层级引用、7 补查 | 父子扩展（批量 SQL）、RefWalk、`AMENDS` 共召回默认开启；`recall.stat_multihop` 作为可选算子按需编排 |
-| 8 精排、9 多样性 | Cross Encoder 默认 40 窗口 3 段保底配额（超时沿用上一步排序）；`rank.dpp`/`rank.mmr` 保留为可选算子 |
+| 8 精排、9 多样性 | Cross Encoder 默认部署窗口 24（`MODEL_RERANK_WINDOW_SIZE`，硬上限 64）+ 3 段保底配额 + 查询锚定选窗 + A-05 完整双射校验与请求截止时间/方案 B 事前准入（异常/拒入/超时整批原子回退上一步排序）；`rank.dpp`/`rank.mmr` 保留为可选算子 |
 | 10 引用 | 服务端校验有效版本与出处，按 REST、MCP 格式输出，诊断信息按权限返回 |
 
 **强制规则**。从可信网关或服务凭证取得租户和授权库集合，请求库与之求交，空集直接拒绝。检索、分面、目录、表查询、精读、原件下载和缓存命中均使用同一范围。索引过滤后按 PG 当前版本、构建、有效期与生命周期复核。历史模式需专门授权。PG 校验失败时关闭本次读取。原始索引聚合可能包含废止文档，分面默认按已验证候选统计并标注口径。

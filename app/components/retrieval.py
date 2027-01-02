@@ -1139,10 +1139,14 @@ def build_retrieve_handlers(
             int(raw_query_tokens) if isinstance(raw_query_tokens, int) and not isinstance(raw_query_tokens, bool) and raw_query_tokens > 0 else 128
         )
         reserve_delivery_ms = float(context.get("retrieve_delivery_reserve_ms", 0.0) or 0.0)
+        caps_ms: list[float] = []
         raw_op_timeout = context.get("rerank_operator_timeout_ms")
-        operator_timeout_ms = (
-            float(raw_op_timeout) if isinstance(raw_op_timeout, (int, float)) and not isinstance(raw_op_timeout, bool) and raw_op_timeout > 0 else None
-        )
+        if isinstance(raw_op_timeout, (int, float)) and not isinstance(raw_op_timeout, bool) and raw_op_timeout > 0:
+            caps_ms.append(float(raw_op_timeout))
+        raw_node_timeout = params.get("_node_timeout_ms")
+        if isinstance(raw_node_timeout, (int, float)) and not isinstance(raw_node_timeout, bool) and raw_node_timeout > 0:
+            caps_ms.append(float(raw_node_timeout))
+        operator_timeout_ms = min(caps_ms) if caps_ms else None
 
         diagnostics_sink: dict[str, Any] = {}
         context["_rerank_diagnostics"] = diagnostics_sink

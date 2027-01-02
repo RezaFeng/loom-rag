@@ -14,6 +14,7 @@ from app.core.enums import QoSPriority
 from app.integrations.model_gateway import (
     ModelGatewayClient,
     ModelGatewayHTTPError,
+    ModelGatewayInvalidResponseError,
     ModelGatewayQoSRejectedError,
     ModelGatewayTimeoutError,
 )
@@ -34,13 +35,12 @@ _ASCII_PHRASE_PATTERN = re.compile(r"[A-Za-z][A-Za-z0-9_./-]{2,}")
 _QUOTED_ENTITY_PATTERN = re.compile(r"《([^《》\n]{2,32})》|“([^“”\n]{2,24})”|\"([^\"\n]{2,24})\"")
 
 
-class RerankInvalidResponseError(RuntimeError):
-    """远端 /v1/rerank 响应违反 A-05 完整性双射或有限实数契约异常。"""
+class RerankInvalidResponseError(ModelGatewayInvalidResponseError):
+    """远端 /v1/rerank 响应违反 A-05 完整性双射、截断 JSON 或有限实数契约异常。"""
 
     def __init__(self, message: str, *, reason: str = "invalid_response") -> None:
         """保存协议违规描述与结构化原因码。"""
-        super().__init__(message)
-        self.reason = reason
+        super().__init__(message, reason=reason)
 
 
 @dataclass(frozen=True, slots=True)
@@ -843,7 +843,13 @@ async def rerank_cross_encoder(
             "documents": [sel.text for sel in selections],
             "top_n": len(remote_candidates),
         }
-        timeout_override = operator_timeout_ms / 1000.0 if operator_timeout_ms is not None else None
+        gw_rerank_timeout_ms = getattr(model_gateway, "rerank_timeout_ms", None)
+        timeout_caps_ms: list[float] = []
+        if isinstance(gw_rerank_timeout_ms, int) and not isinstance(gw_rerank_timeout_ms, bool) and gw_rerank_timeout_ms > 0:
+            timeout_caps_ms.append(float(gw_rerank_timeout_ms))
+        if operator_timeout_ms is not None and operator_timeout_ms > 0:
+            timeout_caps_ms.append(float(operator_timeout_ms))
+        timeout_override = min(timeout_caps_ms) / 1000.0 if timeout_caps_ms else None
         try:
             response = await model_gateway.rerank(
                 payload=payload,
@@ -855,6 +861,10 @@ async def rerank_cross_encoder(
                 workload_score=workload_score,
                 diagnostics_sink=diagnostics_sink,
             )
+        except ModelGatewayInvalidResponseError as exc:
+            if diagnostics_sink is not None:
+                diagnostics_sink["skip_reason"] = "invalid_response"
+            raise RerankInvalidResponseError(str(exc), reason="invalid_response") from exc
         except (ModelGatewayTimeoutError, ModelGatewayQoSRejectedError, ModelGatewayHTTPError):
             raise
         except Exception as exc:

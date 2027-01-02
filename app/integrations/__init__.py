@@ -9,6 +9,7 @@ from app.integrations.model_gateway import (
     ModelGatewayClient,
     ModelGatewayError,
     ModelGatewayHTTPError,
+    ModelGatewayInvalidResponseError,
     ModelGatewayQoSRejectedError,
     ModelGatewayTimeoutError,
 )
@@ -76,6 +77,7 @@ __all__ = [
     "ModelGatewayClient",
     "ModelGatewayError",
     "ModelGatewayHTTPError",
+    "ModelGatewayInvalidResponseError",
     "ModelGatewayQoSRejectedError",
     "ModelGatewayTimeoutError",
     "QdrantHybridVectorStore",
