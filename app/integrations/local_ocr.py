@@ -133,6 +133,11 @@ class _PageOcrBudget:
         """返回剩余 Det 预处理张量面积预算。"""
         return max(0, self.det_area_budget - self.det_area_used)
 
+    @property
+    def rec_remaining(self) -> int:
+        """返回剩余 Rec 识别张量面积预算。"""
+        return max(0, self.rec_area_budget - self.rec_area_used)
+
     def try_spend_crop(self) -> bool:
         """尝试消耗 1 次原生分辨率高密裁片配额。"""
         if self.is_expired() or self.crops_used >= self.max_crops:
@@ -141,17 +146,17 @@ class _PageOcrBudget:
         self.crops_used += 1
         return True
 
-    def try_spend_det(self, area: int) -> bool:
+    def try_spend_det(self, area: int, *, enforce_deadline: bool = True) -> bool:
         """尝试消耗指定预处理张量面积 ``H_i * W_i``。"""
-        if self.is_expired() or (self.det_area_used + area) > self.det_area_budget:
+        if (enforce_deadline and self.is_expired()) or (self.det_area_used + area) > self.det_area_budget:
             self.degraded = True
             return False
         self.det_area_used += area
         return True
 
-    def try_spend_rec(self, area: int) -> bool:
-        """尝试消耗指定识别条带张量面积 ``48 * W_j``。"""
-        if self.is_expired() or (self.rec_area_used + area) > self.rec_area_budget:
+    def try_spend_rec(self, area: int, *, enforce_deadline: bool = True) -> bool:
+        """尝试消耗指定识别条带张量面积 ``B * H * W``。"""
+        if (enforce_deadline and self.is_expired()) or (self.rec_area_used + area) > self.rec_area_budget:
             self.degraded = True
             return False
         self.rec_area_used += area
@@ -570,6 +575,41 @@ def _prepare_bgr_rec_crop(crop_rgb: np.ndarray) -> tuple[np.ndarray, int]:
     return np.ascontiguousarray(crop_rgb[..., ::-1]), w_dyn
 
 
+def _get_rec_model_batch_spec(rec_model: Any) -> tuple[int, int, int]:
+    """读取 RapidOCR ``TextRecognizer`` 的真实 ``(img_h, min_img_w, batch_num)`` 批量填充规格。"""
+    rec_shape = getattr(rec_model, "rec_image_shape", (3, _REC_HEIGHT, 320))
+    img_h = max(8, int(rec_shape[1])) if len(rec_shape) >= 3 else _REC_HEIGHT
+    min_img_w = max(32, int(rec_shape[2])) if len(rec_shape) >= 3 else 320
+    batch_num = max(1, int(getattr(rec_model, "rec_batch_num", 6)))
+    return img_h, min_img_w, batch_num
+
+
+def _compute_rapidocr_rec_tensor_area(
+    crops: Sequence[np.ndarray],
+    *,
+    img_h: int,
+    min_img_w: int,
+    batch_num: int,
+) -> int:
+    """严格复现 RapidOCR ``TextRecognizer`` 按宽高比排序与微批零填充的真实 ONNX 输入张量面积 ``sum(B * H * W)``。"""
+    if not crops:
+        return 0
+    wh_ratios = [float(img.shape[1]) / float(max(1, img.shape[0])) for img in crops]
+    indices = np.argsort(np.array(wh_ratios))
+    base_ratio = float(min_img_w) / float(max(1, img_h))
+    total_area = 0
+    for beg in range(0, len(crops), batch_num):
+        end = min(len(crops), beg + batch_num)
+        max_wh = base_ratio
+        for pos in range(beg, end):
+            ratio = wh_ratios[int(indices[pos])]
+            if ratio > max_wh:
+                max_wh = ratio
+        batch_w = int(img_h * max_wh)
+        total_area += (end - beg) * img_h * batch_w
+    return total_area
+
+
 def _run_det_ribbon_rec_on_crop(
     engine: Any,
     rgb_crop: np.ndarray,
@@ -583,8 +623,9 @@ def _run_det_ribbon_rec_on_crop(
     allow_shrink_to_budget: bool = False,
 ) -> tuple[list[_UprightOcrLine], bool]:
     """在硬张量预算保护下对单个裁片执行 DBNet 概率图检测、PR38 弧长条带展开与 PP-OCRv6 识别。"""
+    enforce_deadline = source_rank > 0
     ch, cw = rgb_crop.shape[:2]
-    if ch < 4 or cw < 4 or budget.is_expired():
+    if ch < 4 or cw < 4 or (enforce_deadline and budget.is_expired()):
         return [], False
 
     if allow_shrink_to_budget:
@@ -599,7 +640,7 @@ def _run_det_ribbon_rec_on_crop(
         eff_max_side = max_side_len
         det_h, det_w = _compute_det_input_size(ch, cw, eff_max_side)
 
-    if not budget.try_spend_det(det_h * det_w):
+    if not budget.try_spend_det(det_h * det_w, enforce_deadline=enforce_deadline):
         return [], False
 
     det_model = engine._load_det_model()  # noqa: SLF001
@@ -614,23 +655,48 @@ def _run_det_ribbon_rec_on_crop(
         max_rec_width=_MAX_REC_WIDTH,
     )
     if not ribbons:
+        if not enforce_deadline:
+            budget.is_expired()
         return [], True
 
-    accepted_ribbons = []
-    bgr_crops: list[np.ndarray] = []
-    rec_widths: list[int] = []
-    completed_all_rec = True
+    rec_model = engine._load_rec_model()  # noqa: SLF001
+    img_h, min_img_w, batch_num = _get_rec_model_batch_spec(rec_model)
+
+    prepared_bgr: list[np.ndarray] = []
+    prepared_widths: list[int] = []
     for rb in ribbons:
         bgr_crop, w_dyn = _prepare_bgr_rec_crop(rb.crop_rgb)
-        if not budget.try_spend_rec(_REC_HEIGHT * w_dyn):
-            completed_all_rec = False
-            break
-        accepted_ribbons.append(rb)
-        bgr_crops.append(bgr_crop)
-        rec_widths.append(w_dyn)
+        prepared_bgr.append(bgr_crop)
+        prepared_widths.append(w_dyn)
 
-    if not bgr_crops:
+    # 严格按 TextRecognizer 实际微批零填充张量面积预演截断，确保送入 ONNX 的真实面积 <= B_rec
+    rem_rec = budget.rec_remaining
+    accepted_count = 0
+    accepted_area = 0
+    for k in range(1, len(prepared_bgr) + 1):
+        cand_area = _compute_rapidocr_rec_tensor_area(
+            prepared_bgr[:k],
+            img_h=img_h,
+            min_img_w=min_img_w,
+            batch_num=batch_num,
+        )
+        if cand_area <= rem_rec:
+            accepted_count = k
+            accepted_area = cand_area
+        else:
+            break
+
+    completed_all_rec = accepted_count == len(ribbons)
+    if not completed_all_rec:
+        budget.degraded = True
+    if accepted_count == 0 or not budget.try_spend_rec(accepted_area, enforce_deadline=enforce_deadline):
+        if not enforce_deadline:
+            budget.is_expired()
         return [], False
+
+    accepted_ribbons = ribbons[:accepted_count]
+    bgr_crops = prepared_bgr[:accepted_count]
+    rec_widths = prepared_widths[:accepted_count]
 
     rec_imgs = bgr_crops
     if getattr(engine, "use_cls", True):
@@ -639,7 +705,6 @@ def _run_det_ribbon_rec_on_crop(
         if cls_out is not None and getattr(cls_out, "img_list", None):
             rec_imgs = cls_out.img_list
 
-    rec_model = engine._load_rec_model()  # noqa: SLF001
     rec_out = rec_model(TextRecInput(img=rec_imgs, return_word_box=False))
     raw_txts = list(rec_out.txts or [])
     raw_scores = list(rec_out.scores or [])
@@ -653,8 +718,12 @@ def _run_det_ribbon_rec_on_crop(
         except (TypeError, ValueError):
             conf = 0.0
 
-        # 可选 Medium 单行级联重识：仅在模型目录预置 PP-OCRv6_rec_medium.onnx 时触发
-        if medium_rec is not None and (not text or conf < _MEDIUM_REC_CONF_THRESHOLD) and budget.try_spend_rec(_REC_HEIGHT * rec_widths[idx]):
+        # 可选 Medium 单行级联重识：仅在模型目录预置 PP-OCRv6_rec_medium.onnx 时触发（按其实际 48 * w_dyn 计扣）
+        if (
+            medium_rec is not None
+            and (not text or conf < _MEDIUM_REC_CONF_THRESHOLD)
+            and budget.try_spend_rec(_REC_HEIGHT * rec_widths[idx], enforce_deadline=True)
+        ):
             med_txt, med_conf = _run_medium_rec_single(medium_rec, rec_imgs[idx])
             if med_txt and (not text or med_conf > conf):
                 text = med_txt
@@ -678,6 +747,8 @@ def _run_det_ribbon_rec_on_crop(
                 source_rank=source_rank,
             ),
         )
+    if not enforce_deadline:
+        budget.is_expired()
     return lines, completed_all_rec
 
 
@@ -898,6 +969,22 @@ def _point_in_core(cx: float, cy: float, core: tuple[int, int, int, int], rot_w:
     return in_x and in_y
 
 
+def _line_touches_internal_cut(
+    ln: _UprightOcrLine,
+    axis: str,
+    cut_pos: float,
+    span_lo: float,
+    span_hi: float,
+) -> bool:
+    """判定检测行边界框是否跨过或落入指定内部切线的 ``±eps_edge`` 边界带内。"""
+    bx0, by0, bx1, by1 = ln.bbox_px
+    lh = max(8.0, by1 - by0)
+    eps_edge = max(8.0, 0.25 * lh)
+    if axis == "x":
+        return by1 >= span_lo and by0 <= span_hi and bx0 < (cut_pos + eps_edge) and bx1 > (cut_pos - eps_edge)
+    return bx1 >= span_lo and bx0 <= span_hi and by0 < (cut_pos + eps_edge) and by1 > (cut_pos - eps_edge)
+
+
 def _run_foveated_ocr(
     engine: Any,
     ocr_rgb: np.ndarray,
@@ -913,6 +1000,8 @@ def _run_foveated_ocr(
     delta = max(16, int(0.04 * min(rot_w, rot_h)))
 
     foveated_lines: list[_UprightOcrLine] = []
+    # 保留落于核心边界 ±eps_edge 带内的未过滤原始检测行，避免亚像素质心抖动导致跨界行在双侧被同时丢弃
+    cut_probe_lines: list[_UprightOcrLine] = []
     covered_cores: list[tuple[int, int, int, int]] = []
 
     for cx0, cy0, cx1, cy1, _is_tbl in tiles:
@@ -952,28 +1041,35 @@ def _run_foveated_ocr(
             ly = (ln.bbox_px[1] + ln.bbox_px[3]) / 2.0
             if _point_in_core(lx, ly, core, rot_w, rot_h):
                 foveated_lines.append(ln)
+            bx0, by0, bx1, by1 = ln.bbox_px
+            eps_edge = max(8.0, 0.25 * max(8.0, by1 - by0))
+            near_core_edge = (
+                (cx0 > 0 and bx0 < (cx0 + eps_edge) and bx1 > (cx0 - eps_edge))
+                or (cx1 < rot_w and bx0 < (cx1 + eps_edge) and bx1 > (cx1 - eps_edge))
+                or (cy0 > 0 and by0 < (cy0 + eps_edge) and by1 > (cy0 - eps_edge))
+                or (cy1 < rot_h and by0 < (cy1 + eps_edge) and by1 > (cy1 - eps_edge))
+            )
+            if near_core_edge:
+                cut_probe_lines.append(ln)
         if completed_rec:
             covered_cores.append(core)
         else:
             break
 
-    # 内部切分边界跨界行补裁重识（重点修复跨越垂直/水平内部切线的截断行）
+    # 内部切分边界跨界行补裁重识（基于未过滤边界带候选探测，防亚像素质心抖动丢行与预算耗尽丢行）
     boundary_lines: list[_UprightOcrLine] = []
-    if internal_cuts and foveated_lines and not budget.is_expired():
+    uncut_fallback_lines: list[_UprightOcrLine] = []
+    unrecropped_cuts: list[tuple[str, float, float, float]] = []
+
+    if internal_cuts and (cut_probe_lines or foveated_lines):
+        probe_pool = [*cut_probe_lines, *foveated_lines]
         for axis, cut_pos, span_lo, span_hi in internal_cuts:
-            if budget.is_expired():
-                break
-            near_lines: list[_UprightOcrLine] = []
-            for ln in foveated_lines:
-                bx0, by0, bx1, by1 = ln.bbox_px
-                lh = max(8.0, by1 - by0)
-                eps_edge = max(8.0, 0.25 * lh)
-                if axis == "x":
-                    if by1 >= span_lo and by0 <= span_hi and bx0 < (cut_pos + eps_edge) and bx1 > (cut_pos - eps_edge):
-                        near_lines.append(ln)
-                elif bx1 >= span_lo and bx0 <= span_hi and by0 < (cut_pos + eps_edge) and by1 > (cut_pos - eps_edge):
-                    near_lines.append(ln)
+            near_lines = [ln for ln in probe_pool if _line_touches_internal_cut(ln, axis, cut_pos, span_lo, span_hi)]
             if not near_lines:
+                continue
+            if budget.is_expired():
+                uncut_fallback_lines.extend(near_lines)
+                unrecropped_cuts.append((axis, cut_pos, span_lo, span_hi))
                 continue
 
             # 按行带聚合需要跨边界重裁的条带
@@ -991,6 +1087,7 @@ def _run_foveated_ocr(
                         continue
                 groups.append([ln])
 
+            cut_had_fallback = False
             for grp in groups:
                 lh_max = max(max(8.0, g.bbox_px[3] - g.bbox_px[1]) for g in grp)
                 pad_x = max(24, round(lh_max * 1.5))
@@ -1001,6 +1098,8 @@ def _run_foveated_ocr(
                 sy1 = min(rot_h, math.ceil(max(g.bbox_px[3] for g in grp)) + pad_y)
                 sw, sh = sx1 - sx0, sy1 - sy0
                 if sw < 8 or sh < 8:
+                    uncut_fallback_lines.extend(grp)
+                    cut_had_fallback = True
                     continue
                 strip_longest = max(sw, sh)
                 strip_max_side = (
@@ -1009,8 +1108,10 @@ def _run_foveated_ocr(
                 s_det_h, s_det_w = _compute_det_input_size(sh, sw, strip_max_side)
                 if (s_det_h * s_det_w) > budget.det_remaining or not budget.try_spend_crop():
                     budget.degraded = True
-                    break
-                strip_lines, _ = _run_det_ribbon_rec_on_crop(
+                    uncut_fallback_lines.extend(grp)
+                    cut_had_fallback = True
+                    continue
+                strip_lines, strip_completed = _run_det_ribbon_rec_on_crop(
                     engine,
                     ocr_rgb[sy0:sy1, sx0:sx1],
                     offset_x=sx0,
@@ -1021,23 +1122,27 @@ def _run_foveated_ocr(
                     source_rank=2,
                     allow_shrink_to_budget=False,
                 )
-                for sln in strip_lines:
-                    bx0, by0, bx1, by1 = sln.bbox_px
-                    eps_edge = max(8.0, 0.25 * max(8.0, by1 - by0))
-                    if (axis == "x" and bx0 < cut_pos + eps_edge and bx1 > cut_pos - eps_edge) or (
-                        axis == "y" and by0 < cut_pos + eps_edge and by1 > cut_pos - eps_edge
-                    ):
-                        boundary_lines.append(sln)
+                matched_strip = [sln for sln in strip_lines if _line_touches_internal_cut(sln, axis, cut_pos, span_lo, span_hi)]
+                if strip_completed and matched_strip:
+                    boundary_lines.extend(matched_strip)
+                else:
+                    uncut_fallback_lines.extend(grp)
+                    uncut_fallback_lines.extend(matched_strip)
+                    cut_had_fallback = True
+            if cut_had_fallback:
+                unrecropped_cuts.append((axis, cut_pos, span_lo, span_hi))
 
-    # 未被完整对焦覆盖的区域平滑回退至已验证的整页基线检测结果
+    # 未被完整对焦覆盖的区域，以及预算耗尽未能补裁的内部切线跨界基线行，均平滑保留参与联合去重
     retained_baseline: list[_UprightOcrLine] = []
     for bln in baseline_lines:
         bx = (bln.bbox_px[0] + bln.bbox_px[2]) / 2.0
         by = (bln.bbox_px[1] + bln.bbox_px[3]) / 2.0
-        if not any(_point_in_core(bx, by, core, rot_w, rot_h) for core in covered_cores):
+        in_covered = any(_point_in_core(bx, by, core, rot_w, rot_h) for core in covered_cores)
+        touches_unrecropped = any(_line_touches_internal_cut(bln, ax, cp, slo, shi) for ax, cp, slo, shi in unrecropped_cuts)
+        if not in_covered or touches_unrecropped:
             retained_baseline.append(bln)
 
-    return _deduplicate_ocr_lines([*boundary_lines, *foveated_lines, *retained_baseline])
+    return _deduplicate_ocr_lines([*boundary_lines, *foveated_lines, *uncut_fallback_lines, *retained_baseline])
 
 
 def _count_1d_ruling_bands(mask: np.ndarray, *, axis: int, min_run: int) -> int:
@@ -1156,9 +1261,10 @@ def _verify_table_visual_evidence(
         cx = (bx0 + bx1) / 2.0
         cols_hit.add(min(int(np.searchsorted(xa, cx, side="right")), raw_table.n_cols - 1))
         if not has_ink_contrast and len(text.split()) >= 2:
+            min_col_ov = max(8.0, 0.35 * max(1.0, by1 - by0))
             for c_idx in range(raw_table.n_cols):
                 ov = max(0.0, min(bx1, col_edges[c_idx + 1]) - max(bx0, col_edges[c_idx]))
-                if ov >= max(8.0, 0.15 * max(1.0, bx1 - bx0)):
+                if ov >= min_col_ov:
                     cols_hit.add(c_idx)
     multi_col_rows = sum(1 for cols in row_cols.values() if len(cols) >= 2)
     return multi_col_rows >= 2
@@ -1180,7 +1286,7 @@ def _split_cross_column_ocr_line(
     bx0, by0, bx1, by1 = box
     bw = max(1.0, bx1 - bx0)
     bh = max(1.0, by1 - by0)
-    min_seg_w = max(10.0, 0.15 * bw)
+    min_seg_w = max(8.0, 0.35 * bh)
 
     crossing_cuts = [cut for cut in active_col_cuts if (bx0 + min_seg_w) < cut < (bx1 - min_seg_w)]
     if not crossing_cuts:
@@ -1189,8 +1295,10 @@ def _split_cross_column_ocr_line(
     edges = [bx0, *crossing_cuts, bx1]
     segments = [(edges[i], by0, edges[i + 1], by1) for i in range(len(edges) - 1)]
 
-    # 策略 1：优先按行内空白词元中心相对位置单调分配至唯一列段（零复制）
+    # 策略 1：优先按行内空白词元单调分配至唯一列段（词元数与列段数一致时一一对应；否则按相对视觉位置归属，零复制）
     tokens = text.split()
+    if len(tokens) == len(segments):
+        return [(seg, tok) for seg, tok in zip(segments, tokens, strict=True)]
     if len(tokens) >= 2:
         total_w = max(1.0, _visual_text_width(text))
         buckets: list[list[str]] = [[] for _ in segments]
@@ -1773,7 +1881,7 @@ def run_local_ocr(
         det_area_budget=max(1024, int(det_area_budget)),
         rec_area_budget=max(48 * 32, int(rec_area_budget)),
         max_crops=max(0, int(max_crops)),
-        deadline_monotonic=time.monotonic() + max(100, int(page_deadline_ms)) / 1000.0,
+        deadline_monotonic=time.monotonic() + max(1, int(page_deadline_ms)) / 1000.0,
     )
 
     rec_fn: Callable[[np.ndarray], str] | None = None
@@ -1781,6 +1889,7 @@ def run_local_ocr(
     if isinstance(engine, RapidOCR):
         resolved_dir = resolve_local_ocr_model_dir(model_dir, offline_strict=offline_strict)
         rec_model = engine._load_rec_model()  # noqa: SLF001
+        rec_img_h, rec_min_w, rec_batch_num = _get_rec_model_batch_spec(rec_model)
         fallback_chars = list(getattr(getattr(rec_model, "postprocess_op", None), "character", ()) or ())
         medium_rec = _get_optional_medium_rec_session(
             resolved_dir,
@@ -1790,8 +1899,14 @@ def run_local_ocr(
         )
 
         def _rec_single_rgb(sub_rgb: np.ndarray) -> str:
-            bgr, w_dyn = _prepare_bgr_rec_crop(sub_rgb)
-            if not budget.try_spend_rec(_REC_HEIGHT * w_dyn):
+            bgr, _ = _prepare_bgr_rec_crop(sub_rgb)
+            single_area = _compute_rapidocr_rec_tensor_area(
+                [bgr],
+                img_h=rec_img_h,
+                min_img_w=rec_min_w,
+                batch_num=rec_batch_num,
+            )
+            if not budget.try_spend_rec(single_area):
                 return ""
             out = rec_model(TextRecInput(img=[bgr], return_word_box=False))
             txts = list(out.txts or [])

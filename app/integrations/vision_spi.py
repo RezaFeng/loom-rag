@@ -1347,7 +1347,7 @@ class LocalRapidOCRProvider:
         self.det_area_budget = max(1024, int(det_area_budget))
         self.rec_area_budget = max(48 * 32, int(rec_area_budget))
         self.max_crops = max(0, int(max_crops))
-        self.page_deadline_ms = max(100, int(page_deadline_ms))
+        self.page_deadline_ms = max(1, int(page_deadline_ms))
         self._ocr_runner = ocr_runner
         self._semaphore = threading.BoundedSemaphore(self.max_concurrency)
 

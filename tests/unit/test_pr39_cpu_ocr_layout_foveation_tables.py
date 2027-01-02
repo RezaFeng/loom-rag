@@ -25,8 +25,11 @@ from app.integrations.local_ocr import (
     DEFAULT_PAGE_DEADLINE_MS,
     DEFAULT_REC_AREA_BUDGET,
     _deduplicate_ocr_lines,
+    _PageOcrBudget,
+    _run_foveated_ocr,
     _UprightOcrLine,
     extract_scanned_table_grid,
+    get_local_ocr_engine,
     run_local_ocr,
 )
 from app.integrations.vision_spi import (
@@ -185,6 +188,71 @@ def test_pr39_ac01_non_guillotine_topological_reading_order_and_permutation_inva
         rng.shuffle(shuffled)
         got, _ = sort_blocks_topological_reading_order(shuffled)
         assert [b.block_id for b in got] == ["full_table", "zero_h_note_l", "zero_h_note_r"]
+
+    # 7. P1-1 反例①：3 栏报纸（标题下间距 25 < 栏内段距 30）不得腰斩 3 栏纵向列流
+    three_col_tight_title = [
+        OrderableBlock("title", (60, 40, 940, 110), kind="heading"),
+        OrderableBlock("c1_p1", (50, 135, 310, 430), kind="paragraph"),
+        OrderableBlock("c1_p2", (50, 460, 310, 780), kind="paragraph"),
+        OrderableBlock("c2_p1", (350, 135, 610, 430), kind="paragraph"),
+        OrderableBlock("c2_p2", (350, 460, 610, 780), kind="paragraph"),
+        OrderableBlock("c3_p1", (650, 135, 910, 430), kind="paragraph"),
+        OrderableBlock("c3_p2", (650, 460, 910, 780), kind="paragraph"),
+    ]
+    expected_tight_3col = ["title", "c1_p1", "c1_p2", "c2_p1", "c2_p2", "c3_p1", "c3_p2"]
+    res_t3, _ = sort_blocks_topological_reading_order(three_col_tight_title)
+    assert [b.block_id for b in res_t3] == expected_tight_3col
+    for _ in range(20):
+        shuffled = list(three_col_tight_title)
+        rng.shuffle(shuffled)
+        got, _ = sort_blocks_topological_reading_order(shuffled)
+        assert [b.block_id for b in got] == expected_tight_3col
+
+    # 8. P1-1 反例②：左下 1.5 栏 L 型环绕嵌图（齐平与错位双形态，均严禁跨栏横跳且错位形态进入 DAG 整体求解）
+    l_wrap_aligned = [
+        OrderableBlock("c1_p1", (40, 60, 460, 240), kind="paragraph"),
+        OrderableBlock("c1_p2", (40, 275, 460, 480), kind="paragraph"),
+        OrderableBlock("fig_bl", (40, 505, 700, 860), kind="figure", is_atomic=True),
+        OrderableBlock("c2_p1", (500, 60, 940, 240), kind="paragraph"),
+        OrderableBlock("c2_p2", (500, 275, 940, 480), kind="paragraph"),
+        OrderableBlock("c2_p3_narrow", (740, 505, 940, 860), kind="paragraph"),
+    ]
+    l_wrap_staggered = [
+        OrderableBlock("c1_p1", (40, 60, 460, 240), kind="paragraph"),
+        OrderableBlock("c1_p2", (40, 275, 460, 520), kind="paragraph"),
+        OrderableBlock("fig_bl", (40, 550, 700, 860), kind="figure", is_atomic=True),
+        OrderableBlock("c2_p1", (500, 60, 940, 240), kind="paragraph"),
+        OrderableBlock("c2_p2", (500, 275, 940, 460), kind="paragraph"),
+        OrderableBlock("c2_p3_narrow", (740, 490, 940, 860), kind="paragraph"),
+    ]
+    for is_staggered, lw_case in ((False, l_wrap_aligned), (True, l_wrap_staggered)):
+        res_lw, diag_lw = sort_blocks_topological_reading_order(lw_case)
+        lw_ids = [b.block_id for b in res_lw]
+        if is_staggered:
+            assert diag_lw.dag_subproblems >= 1
+        assert lw_ids == ["c1_p1", "c1_p2", "c2_p1", "c2_p2", "fig_bl", "c2_p3_narrow"]
+        for _ in range(20):
+            shuffled = list(lw_case)
+            rng.shuffle(shuffled)
+            got, _ = sort_blocks_topological_reading_order(shuffled)
+            assert [b.block_id for b in got] == lw_ids
+
+    # 9. P1-1 反例③：双栏 + 底部通栏表（栏内段距 25 > 表上间距 20）输出严格先读完双栏再读通栏表
+    two_col_bot_table = [
+        OrderableBlock("c1_p1", (50, 100, 460, 350), kind="paragraph"),
+        OrderableBlock("c1_p2", (50, 375, 460, 620), kind="paragraph"),
+        OrderableBlock("c2_p1", (520, 100, 940, 350), kind="paragraph"),
+        OrderableBlock("c2_p2", (520, 375, 940, 620), kind="paragraph"),
+        OrderableBlock("bot_tbl", (50, 640, 940, 900), kind="table", is_atomic=True),
+    ]
+    expected_bot_tbl = ["c1_p1", "c1_p2", "c2_p1", "c2_p2", "bot_tbl"]
+    res_bt, _ = sort_blocks_topological_reading_order(two_col_bot_table)
+    assert [b.block_id for b in res_bt] == expected_bot_tbl
+    for _ in range(20):
+        shuffled = list(two_col_bot_table)
+        rng.shuffle(shuffled)
+        got, _ = sort_blocks_topological_reading_order(shuffled)
+        assert [b.block_id for b in got] == expected_bot_tbl
 
 
 def test_pr39_ac02_real_cdla_layout_furniture_isolation_and_shared_singleton(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -374,18 +442,140 @@ def test_pr39_ac03_high_res_foveation_boundary_line_protection_and_tensor_budget
     assert crop_limited.crops_used <= 1
     assert crop_limited.lines  # 基线结果仍平滑交付
 
-    # 5. 压低 rec_area_budget：严格不超 Rec 张量面积预算并标记 budget_degraded=True
+    # 5. P1-2 反例：压低 rec_area_budget = 48 * 320 跑 5 行短文本，spy 实际 ONNX infer_argmax 张量面积严格不超预算
+    short5_img = Image.new("RGB", (600, 420), (255, 255, 255))
+    s5_draw = ImageDraw.Draw(short5_img)
+    s5_font = _load_cjk_font(28)
+    for row_i, word in enumerate(("甲一", "乙二", "丙三", "丁四", "戊五")):
+        s5_draw.text((40, 25 + row_i * 74), word, fill=(15, 15, 15), font=s5_font)
+    short5_png = _pil_to_png_bytes(short5_img)
+
     tight_rec_budget = 48 * 320
-    rec_limited = run_local_ocr(
+    real_engine = get_local_ocr_engine(offline_strict=True)
+    rec_model = real_engine._load_rec_model()
+    orig_infer = rec_model.session.infer_argmax
+    observed_rec_tensor_area = 0
+
+    def _spy_infer_argmax(batch_tensor: np.ndarray) -> Any:
+        nonlocal observed_rec_tensor_area
+        observed_rec_tensor_area += int(batch_tensor.shape[0]) * int(batch_tensor.shape[2]) * int(batch_tensor.shape[3])
+        return orig_infer(batch_tensor)
+
+    with patch.object(rec_model.session, "infer_argmax", side_effect=_spy_infer_argmax):
+        rec_limited = run_local_ocr(
+            short5_png,
+            offline_strict=True,
+            layout_enabled=False,
+            det_area_budget=DEFAULT_DET_AREA_BUDGET,
+            rec_area_budget=tight_rec_budget,
+            max_crops=DEFAULT_MAX_CROPS,
+        )
+    assert rec_limited.budget_degraded is True
+    assert observed_rec_tensor_area > 0
+    assert observed_rec_tensor_area <= tight_rec_budget
+    assert rec_limited.rec_area_used <= tight_rec_budget
+    assert rec_limited.rec_area_used == observed_rec_tensor_area
+
+    # 6. P1-3 反例：1000x3200（内部切线 y=1600）亚像素质心抖动（顶片 cy=1600.3、底片 cy=1599.7）必触发补裁且不丢行
+    jitter_rgb = np.full((3200, 1000, 3), 255, dtype=np.uint8)
+    baseline_jitter = [
+        _UprightOcrLine(
+            "跨切线亚像素抖动核验行",
+            ((120.0, 1588.0), (860.0, 1588.0), (860.0, 1612.0), (120.0, 1612.0)),
+            (120.0, 1588.0, 860.0, 1612.0),
+            0.91,
+            0,
+        ),
+    ]
+    strip_recrop_called = 0
+
+    def _fake_crop_runner(
+        _engine: Any,
+        _rgb_crop: np.ndarray,
+        *,
+        offset_x: int,
+        offset_y: int,
+        max_side_len: int,
+        budget: _PageOcrBudget,
+        medium_rec: Any,
+        source_rank: int,
+        allow_shrink_to_budget: bool = False,
+    ) -> tuple[list[_UprightOcrLine], bool]:
+        nonlocal strip_recrop_called
+        del _engine, _rgb_crop, offset_x, max_side_len, budget, medium_rec, allow_shrink_to_budget
+        if source_rank == 2:
+            strip_recrop_called += 1
+            return (
+                [
+                    _UprightOcrLine(
+                        "跨切线亚像素抖动核验行",
+                        ((120.0, 1588.0), (860.0, 1588.0), (860.0, 1612.0), (120.0, 1612.0)),
+                        (120.0, 1588.0, 860.0, 1612.0),
+                        0.98,
+                        2,
+                    ),
+                ],
+                True,
+            )
+        if offset_y == 0:
+            # 顶片核心 [0, 1600)：检测框下移 +0.3px -> cy=1600.3 >= 1600（落出顶片核心）
+            return (
+                [
+                    _UprightOcrLine(
+                        "跨切线亚像素抖动核验行",
+                        ((120.0, 1588.3), (860.0, 1588.3), (860.0, 1612.3), (120.0, 1612.3)),
+                        (120.0, 1588.3, 860.0, 1612.3),
+                        0.95,
+                        1,
+                    ),
+                ],
+                True,
+            )
+        # 底片核心 [1600, 3200]：检测框上移 -0.3px -> cy=1599.7 < 1600（落出底片核心）
+        return (
+            [
+                _UprightOcrLine(
+                    "跨切线亚像素抖动核验行",
+                    ((120.0, 1587.7), (860.0, 1587.7), (860.0, 1611.7), (120.0, 1611.7)),
+                    (120.0, 1587.7, 860.0, 1611.7),
+                    0.95,
+                    1,
+                ),
+            ],
+            True,
+        )
+
+    import time
+
+    with patch.object(local_ocr, "_run_det_ribbon_rec_on_crop", side_effect=_fake_crop_runner):
+        # 6a. 预算充足：必触发 boundary_lines 补裁，且最终仅保留 1 条完整行
+        b_ok = _PageOcrBudget(DEFAULT_DET_AREA_BUDGET, DEFAULT_REC_AREA_BUDGET, 8, time.monotonic() + 30.0)
+        res_jitter_ok = _run_foveated_ocr(object(), jitter_rgb, baseline_jitter, [], budget=b_ok, medium_rec=None)
+        assert strip_recrop_called == 1
+        assert [ln.text for ln in res_jitter_ok] == ["跨切线亚像素抖动核验行"]
+
+        # 6b. 预算刚好耗尽于双片后（max_crops=2，无法执行补裁）：回退保留跨界候选与基线行去重，绝不丢行
+        strip_recrop_called = 0
+        b_tight = _PageOcrBudget(DEFAULT_DET_AREA_BUDGET, DEFAULT_REC_AREA_BUDGET, 2, time.monotonic() + 30.0)
+        res_jitter_tight = _run_foveated_ocr(object(), jitter_rgb, baseline_jitter, [], budget=b_tight, medium_rec=None)
+        assert strip_recrop_called == 0
+        assert b_tight.degraded is True
+        assert [ln.text for ln in res_jitter_tight] == ["跨切线亚像素抖动核验行"]
+
+    # 7. P2-1 反例：页级截止时间 1ms 触发超时降级（budget_degraded=True、跳过高密对焦）并返回有效基线结果
+    deadline_res = run_local_ocr(
         hi_res_png,
         offline_strict=True,
         layout_enabled=False,
         det_area_budget=DEFAULT_DET_AREA_BUDGET,
-        rec_area_budget=tight_rec_budget,
+        rec_area_budget=DEFAULT_REC_AREA_BUDGET,
         max_crops=DEFAULT_MAX_CROPS,
+        page_deadline_ms=1,
     )
-    assert rec_limited.budget_degraded is True
-    assert rec_limited.rec_area_used <= tight_rec_budget
+    assert deadline_res.budget_degraded is True
+    assert deadline_res.crops_used == 0
+    assert deadline_res.lines
+    assert any("ALPHA-3901" in ln.text or "BOTTOM-9920" in ln.text for ln in deadline_res.lines)
 
 
 def test_pr39_ac04_scanned_table_lynxtsr_single_assignment_fallback_and_offline_fail_fast(
@@ -555,6 +745,35 @@ def test_pr39_ac04_scanned_table_lynxtsr_single_assignment_fallback_and_offline_
     assert "核心指标汇总" in fallback_plain
     assert "98.5%" in fallback_plain
     assert "99.1%" in fallback_plain
+
+    # 4. P1-4 反例：2 行 6 列有线表 + 跨全行 OCR 框，6 列全部独立归属无首尾粘连无空列
+    t6_w, t6_h = 620, 140
+    t6_img = Image.new("RGB", (t6_w, t6_h), (255, 255, 255))
+    t6_draw = ImageDraw.Draw(t6_img)
+    t6_draw.rectangle((10, 10, 610, 130), outline=(20, 20, 20), width=3)
+    t6_draw.line([(10, 70), (610, 70)], fill=(20, 20, 20), width=2)
+    for col_x in (110, 210, 310, 410, 510):
+        t6_draw.line([(col_x, 10), (col_x, 130)], fill=(20, 20, 20), width=2)
+    t6_rgb = np.asarray(t6_img, dtype=np.uint8)
+    six_col_table = LynxTable(
+        grid=np.zeros((2, 6), dtype=np.int64),
+        row_edges=[10.0, 70.0, 130.0],
+        col_edges=[10.0, 110.0, 210.0, 310.0, 410.0, 510.0, 610.0],
+    )
+    six_col_lines = [
+        ((20.0, 24.0, 600.0, 54.0), "科目 一季 二季 三季 四季 全年"),
+        ((20.0, 84.0, 600.0, 114.0), "营收 100 200 300 400 1000"),
+    ]
+    with patch.object(local_ocr, "get_optional_table_engine", return_value=(_MockTableReader(six_col_table), threading.Lock())):
+        six_extracted = extract_scanned_table_grid(t6_rgb, six_col_lines, offline_strict=True)
+    assert six_extracted is not None
+    six_grid, six_notes = six_extracted
+    assert six_notes == []
+    assert (six_grid.num_rows, six_grid.num_cols) == (2, 6)
+    assert six_grid.to_expanded_rows() == [
+        ["科目", "一季", "二季", "三季", "四季", "全年"],
+        ["营收", "100", "200", "300", "400", "1000"],
+    ]
 
     # 3. 显式损坏 table_model_dir + offline_strict=True：快抛 FileNotFoundError -> VisionProviderUnavailableError
     broken_dir = tmp_path / "broken_lynxtsr"
