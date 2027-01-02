@@ -22,6 +22,7 @@
 - **OmniDocBench**（OpenDataLab）：文档解析端到端基准（正文、复杂表格 TEDS、公式 LaTeX、阅读顺序）。
 - **ViDoRe**：ColPali / ColQwen 视觉文档多向量检索基准。
 - **VersionQA**（`VersionRAG` 配套）/ **Time-LongQA**（`T-GRAG` 配套）：版本演进冲突与长周期时态检索准确率基准。
+- **可复用旗舰评测手册（横向消融 + 纵向三方对比）**：见 [`rag-flagship-benchmark-guide.md`](rag-flagship-benchmark-guide.md)（脚本位于 [`scripts/benchmarks/colab_flagship/`](../../scripts/benchmarks/colab_flagship/)），涵盖 `loom-rag` 内部 CPU OCR vs GPU VLM / 检索融合精排消融，以及与 `RAGFlow v1.1.0`、`FastGPT v4.18.4` 在 9 套 2024–2026 公开基准上的同源对比方法。
 
 ### 1.3 离线业务回归样本
 
