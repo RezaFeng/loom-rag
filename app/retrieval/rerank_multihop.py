@@ -2,22 +2,67 @@
 # @Time    : 2026-12-24 23:10:00
 # @Author  : yangyuexiong
 # @File    : rerank_multihop.py
-"""统计多跳扩展（高区分度 ASCII 标识与书名/引号实体抽取）、40 窗口 3 段配额精排与 MMR 多样性重排。"""
+"""统计多跳扩展（高区分度 ASCII 标识与书名/引号实体抽取）、查询锚定选窗严格精排与 MMR 多样性重排。"""
 
 import math
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any
 
-from app.integrations.model_gateway import ModelGatewayClient
+from app.core.enums import QoSPriority
+from app.integrations.model_gateway import (
+    ModelGatewayClient,
+    ModelGatewayHTTPError,
+    ModelGatewayInvalidResponseError,
+    ModelGatewayQoSRejectedError,
+    ModelGatewayTimeoutError,
+)
+from app.integrations.qos import compute_rerank_workload
 from app.pipelines.contracts import ChunkRecord, QueryPlan, RecallHit
 from app.retrieval.text_tokens import compute_lexical_tf, tokenize_text
+from app.utils.deadline import RequestDeadline
 
 _DEFAULT_RERANKER_MODEL = "cross-encoder-default"
 _HARD_MAX_REMOTE_RERANK_CANDIDATES = 64
-_MAX_REMOTE_RERANK_DOC_CHARS = 1200
+_DEFAULT_RERANK_MAX_PAIR_TOKENS = 512
+_DEFAULT_RERANK_MAX_QUERY_TOKENS = 128
+_SPECIAL_RERANK_TOKENS = 4
+_MIN_RERANK_DOC_TOKENS = 64
+_TOKEN_ESTIMATE_PATTERN = re.compile(r"[A-Za-z0-9_]+|[\u3400-\u4dbf\u4e00-\u9fff]|[^\sA-Za-z0-9_\u3400-\u4dbf\u4e00-\u9fff]")
+_WINDOW_UNIT_PATTERN = re.compile(r"[A-Za-z0-9_](?:[A-Za-z0-9_./-]*[A-Za-z0-9_])?|[\u3400-\u4dbf\u4e00-\u9fff]|[^\sA-Za-z0-9_\u3400-\u4dbf\u4e00-\u9fff]")
 _ASCII_PHRASE_PATTERN = re.compile(r"[A-Za-z][A-Za-z0-9_./-]{2,}")
 _QUOTED_ENTITY_PATTERN = re.compile(r"《([^《》\n]{2,32})》|“([^“”\n]{2,24})”|\"([^\"\n]{2,24})\"")
+
+
+class RerankInvalidResponseError(ModelGatewayInvalidResponseError):
+    """远端 /v1/rerank 响应违反 A-05 完整性双射、截断 JSON 或有限实数契约异常。"""
+
+    def __init__(self, message: str, *, reason: str = "invalid_response") -> None:
+        """保存协议违规描述与结构化原因码。"""
+        super().__init__(message, reason=reason)
+
+
+@dataclass(frozen=True, slots=True)
+class RerankWindowSelection:
+    """查询锚定连续精排窗口选择结果。"""
+
+    text: str
+    window_start: int
+    window_end: int
+    estimated_tokens: int
+    matched_weight: float
+
+
+@dataclass(frozen=True, slots=True)
+class _WindowUnit:
+    """正文滑动窗口切分的单个自然词元/标点单元。"""
+
+    text: str
+    start: int
+    end: int
+    tokens: int
+
 
 _STOP_TERMS: frozenset[str] = frozenset(
     {
@@ -234,36 +279,354 @@ def should_trigger_stat_multihop(
     return top_score < confidence_threshold
 
 
-def _parse_remote_rerank_scores(response: dict[str, Any], candidate_count: int) -> dict[int, float]:
-    """解析常见 /v1/rerank 响应格式为 ``{candidate_index: score}`` 映射。"""
-    index_scores: dict[int, float] = {}
+def _validate_rerank_score(raw_score: Any) -> float:
+    """校验单条远端精排分值必须为非布尔有限实数。"""
+    if isinstance(raw_score, bool) or not isinstance(raw_score, (int, float)):
+        raise RerankInvalidResponseError(f"invalid_response:non_numeric_score:{type(raw_score).__name__}")
+    val = float(raw_score)
+    if not math.isfinite(val):
+        raise RerankInvalidResponseError(f"invalid_response:non_finite_score:{val}")
+    return val
 
-    entries: Any = response.get("results")
-    if not isinstance(entries, list):
-        entries = response.get("data")
-    if isinstance(entries, list):
-        for pos, item in enumerate(entries):
+
+def _validate_rerank_index(raw_idx: Any, candidate_count: int) -> int:
+    """校验单条远端精排索引必须为落入 ``[0, candidate_count)`` 的严格整数。"""
+    if isinstance(raw_idx, bool) or not isinstance(raw_idx, int):
+        raise RerankInvalidResponseError(f"invalid_response:invalid_index_type:{type(raw_idx).__name__}")
+    if raw_idx < 0 or raw_idx >= candidate_count:
+        raise RerankInvalidResponseError(f"invalid_response:out_of_range_index:{raw_idx}")
+    return raw_idx
+
+
+def _parse_remote_rerank_scores(response: Any, candidate_count: int) -> dict[int, float]:
+    """按 A-05 完整性契约解析 /v1/rerank 响应，强制返回索引构成 ``{0..W-1}`` 精确双射且全为有限实数。"""
+    if candidate_count <= 0:
+        return {}
+    if not isinstance(response, dict):
+        raise RerankInvalidResponseError("invalid_response:non_dict_payload")
+
+    index_scores: dict[int, float] = {}
+    has_entries_key = "results" in response or "data" in response
+    if has_entries_key:
+        entries: Any = response.get("results")
+        if entries is None and "data" in response:
+            entries = response.get("data")
+        if not isinstance(entries, list):
+            raise RerankInvalidResponseError("invalid_response:entries_not_list")
+        for item in entries:
             if not isinstance(item, dict):
-                continue
-            raw_idx = item.get("index", pos)
-            raw_score = item.get("relevance_score")
-            if raw_score is None:
-                raw_score = item.get("score")
-            if raw_score is None:
-                continue
-            idx = int(raw_idx)
-            if 0 <= idx < candidate_count:
-                index_scores[idx] = float(raw_score)
+                raise RerankInvalidResponseError("invalid_response:entry_not_dict")
+            if "index" not in item:
+                raise RerankInvalidResponseError("invalid_response:missing_index")
+            idx = _validate_rerank_index(item["index"], candidate_count)
+            if idx in index_scores:
+                raise RerankInvalidResponseError(f"invalid_response:duplicate_index:{idx}")
+            raw_score = item["relevance_score"] if ("relevance_score" in item and item["relevance_score"] is not None) else item.get("score")
+            index_scores[idx] = _validate_rerank_score(raw_score)
+        if len(index_scores) != candidate_count:
+            raise RerankInvalidResponseError(
+                f"invalid_response:incomplete_indices:expected={candidate_count},actual={len(index_scores)}",
+            )
         return index_scores
 
-    flat_scores = response.get("scores")
-    if isinstance(flat_scores, list):
+    if "scores" in response:
+        flat_scores = response.get("scores")
+        if not isinstance(flat_scores, list):
+            raise RerankInvalidResponseError("invalid_response:scores_not_list")
+        if len(flat_scores) != candidate_count:
+            raise RerankInvalidResponseError(
+                f"invalid_response:scores_length_mismatch:expected={candidate_count},actual={len(flat_scores)}",
+            )
         for idx, raw_score in enumerate(flat_scores):
-            if idx >= candidate_count:
-                break
-            if isinstance(raw_score, (int, float)):
-                index_scores[idx] = float(raw_score)
-    return index_scores
+            index_scores[idx] = _validate_rerank_score(raw_score)
+        return index_scores
+
+    raise RerankInvalidResponseError("invalid_response:missing_results_and_scores")
+
+
+def estimate_rerank_tokens(text: str) -> int:
+    """保守估算精排输入文本子词 Token 数（中日韩表意字计 1、ASCII 片段计 ceil(len/3)、标点符号计 1）。"""
+    if not text:
+        return 0
+    total = 0
+    for match in _TOKEN_ESTIMATE_PATTERN.finditer(text):
+        token = match.group(0)
+        first = token[0]
+        if first.isascii() and (first.isalnum() or first == "_"):
+            total += (len(token) + 2) // 3
+        else:
+            total += 1
+    return total
+
+
+def _truncate_text_to_token_budget(text: str, max_tokens: int) -> str:
+    """在不突破 ``max_tokens`` 估算上限的前提下安全截断文本副本。"""
+    cleaned = text.strip()
+    if max_tokens <= 0 or not cleaned:
+        return ""
+    used = 0
+    end_pos = 0
+    for match in _TOKEN_ESTIMATE_PATTERN.finditer(cleaned):
+        token = match.group(0)
+        first = token[0]
+        is_ascii_word = first.isascii() and (first.isalnum() or first == "_")
+        tok_cost = (len(token) + 2) // 3 if is_ascii_word else 1
+        if used + tok_cost <= max_tokens:
+            used += tok_cost
+            end_pos = match.end()
+            continue
+        if is_ascii_word and used < max_tokens:
+            rem_tokens = max_tokens - used
+            end_pos = match.start() + rem_tokens * 3
+        break
+    return cleaned[:end_pos].strip()
+
+
+def _is_identifier_term(term: str) -> bool:
+    """判断词元是否含数字、连字符、斜杠或下划线等高区分度编码特征。"""
+    return any(ch.isdigit() or ch in "-/_" for ch in term)
+
+
+def _split_rerank_prefix_and_body(chunk: ChunkRecord) -> tuple[str, str]:
+    """拆分去重后的标题/路径前缀与正文（优先使用 ``raw_text``，严禁修改原 ``ChunkRecord``）。"""
+    raw_body = (chunk.raw_text or "").strip()
+    body = raw_body or (chunk.chunk_text or "").strip()
+    title = (chunk.doc_title or "").strip()
+    heading = (chunk.heading_path or "").strip()
+
+    prefix_parts: list[str] = []
+    if title and (not heading or not heading.lower().startswith(title.lower())):
+        prefix_parts.append(title)
+    if heading:
+        prefix_parts.append(heading)
+
+    if not raw_body and body:
+        body_lower = body.lower()
+        joined_prefix = " ".join(prefix_parts).strip()
+        if joined_prefix and body_lower.startswith(joined_prefix.lower()):
+            prefix_parts = []
+        else:
+            prefix_parts = [part for part in prefix_parts if not body_lower.startswith(part.lower())]
+
+    return (" ".join(prefix_parts).strip(), body)
+
+
+def _segment_window_units(body: str, max_unit_tokens: int) -> list[_WindowUnit]:
+    """将正文切分为带精确字符偏移与估算 Token 数的自然单元列表。
+
+    常规词项/短标识符在不超过 ``max_unit_tokens`` 时保持完整以匹配复合编码；超长串（如长 URL/斜杠路径或连续编码串）
+    退化为与 ``estimate_rerank_tokens`` 完全同构的词元切分单元，严格保证单单元与任意滑窗均不突破 Token 预算。
+    """
+    cap = max(1, int(max_unit_tokens))
+    slice_tokens = min(cap, 16)
+    slice_chars = slice_tokens * 3
+    units: list[_WindowUnit] = []
+    for match in _WINDOW_UNIT_PATTERN.finditer(body):
+        seg = match.group(0)
+        seg_start = match.start()
+        seg_end = match.end()
+        seg_tokens = estimate_rerank_tokens(seg)
+        if seg_tokens <= cap:
+            units.append(_WindowUnit(text=seg, start=seg_start, end=seg_end, tokens=seg_tokens))
+            continue
+
+        # 超长复合串（含 / . - 长路径等）使用与 estimate_rerank_tokens 完全一致的原子切分。
+        for atom in _TOKEN_ESTIMATE_PATTERN.finditer(seg):
+            atom_text = atom.group(0)
+            atom_start = seg_start + atom.start()
+            atom_end = seg_start + atom.end()
+            atom_tokens = estimate_rerank_tokens(atom_text)
+            if atom_tokens <= cap:
+                units.append(_WindowUnit(text=atom_text, start=atom_start, end=atom_end, tokens=atom_tokens))
+                continue
+            # 仅纯 [A-Za-z0-9_]+ 超长串可能超 cap，按 3 字符对齐切分以保持精确可加性。
+            cursor = 0
+            while cursor < len(atom_text):
+                piece = atom_text[cursor : cursor + slice_chars]
+                piece_tokens = (len(piece) + 2) // 3
+                units.append(
+                    _WindowUnit(
+                        text=piece,
+                        start=atom_start + cursor,
+                        end=atom_start + cursor + len(piece),
+                        tokens=piece_tokens,
+                    ),
+                )
+                cursor += len(piece)
+    return units
+
+
+def select_query_anchored_rerank_window(
+    chunk: ChunkRecord,
+    query_plan: QueryPlan,
+    candidate_df: Mapping[str, int],
+    candidate_count: int,
+    doc_token_budget: int,
+) -> RerankWindowSelection:
+    """在保留标题前缀的前提下，沿正文选择查询词项 IDF+标识符权重最大的连续字符窗口。
+
+    不会修改 ``chunk.raw_text``、``chunk.chunk_text`` 或 ``query_plan.raw_query``。
+    """
+    effective_doc_budget = max(1, int(doc_token_budget))
+    prefix, body = _split_rerank_prefix_and_body(chunk)
+    prefix_budget = effective_doc_budget // 4
+    trimmed_prefix = _truncate_text_to_token_budget(prefix, prefix_budget) if (prefix and prefix_budget > 0) else ""
+    prefix_tokens = estimate_rerank_tokens(trimmed_prefix)
+    body_budget = max(1, effective_doc_budget - prefix_tokens)
+
+    if not body:
+        return RerankWindowSelection(
+            text=trimmed_prefix,
+            window_start=0,
+            window_end=0,
+            estimated_tokens=prefix_tokens,
+            matched_weight=0.0,
+        )
+
+    full_body_tokens = estimate_rerank_tokens(body)
+    if full_body_tokens <= body_budget:
+        final_text = f"{trimmed_prefix}\n{body}" if trimmed_prefix else body
+        return RerankWindowSelection(
+            text=final_text,
+            window_start=0,
+            window_end=len(body),
+            estimated_tokens=prefix_tokens + full_body_tokens,
+            matched_weight=0.0,
+        )
+
+    units = _segment_window_units(body, body_budget)
+    if not units:
+        return RerankWindowSelection(
+            text=trimmed_prefix,
+            window_start=0,
+            window_end=0,
+            estimated_tokens=prefix_tokens,
+            matched_weight=0.0,
+        )
+
+    query_terms = set(tokenize_text(query_plan.raw_query))
+    pool_size = max(1, int(candidate_count))
+    term_weights: dict[str, float] = {
+        term: 1.0 + math.log((pool_size + 1.0) / (max(0, int(candidate_df.get(term, 0))) + 1.0)) + (1.0 if _is_identifier_term(term) else 0.0)
+        for term in query_terms
+    }
+
+    unit_matched_terms: list[tuple[str, ...]] = []
+    pair_matched_terms: list[tuple[str, ...]] = [()]
+    for idx, unit in enumerate(units):
+        u_terms = tuple(dict.fromkeys(tok for tok in tokenize_text(unit.text) if tok in term_weights)) if term_weights else ()
+        unit_matched_terms.append(u_terms)
+        if idx > 0:
+            prev = units[idx - 1]
+            if term_weights and prev.end == unit.start:
+                existing = set(unit_matched_terms[idx - 1]) | set(u_terms)
+                boundary_terms = tuple(
+                    dict.fromkeys(tok for tok in tokenize_text(f"{prev.text}{unit.text}") if tok in term_weights and tok not in existing),
+                )
+                pair_matched_terms.append(boundary_terms)
+            else:
+                pair_matched_terms.append(())
+
+    term_counts: dict[str, int] = {}
+    term_last_start: dict[str, int] = {}
+    term_last_end: dict[str, int] = {}
+    current_weight = 0.0
+    window_tokens = 0
+    left = 0
+
+    best_weight = 0.0
+    best_core_span = math.inf
+    best_core_start_char = math.inf
+    best_core_l = 0
+    best_core_r = 0
+
+    def _add_terms(terms: tuple[str, ...], start_idx: int, end_idx: int) -> None:
+        nonlocal current_weight
+        for term in terms:
+            prev_cnt = term_counts.get(term, 0)
+            if prev_cnt == 0:
+                current_weight += term_weights[term]
+            term_counts[term] = prev_cnt + 1
+            term_last_start[term] = start_idx
+            term_last_end[term] = end_idx
+
+    def _remove_terms(terms: tuple[str, ...]) -> None:
+        nonlocal current_weight
+        for term in terms:
+            prev_cnt = term_counts.get(term, 0)
+            if prev_cnt <= 1:
+                term_counts.pop(term, None)
+                term_last_start.pop(term, None)
+                term_last_end.pop(term, None)
+                if prev_cnt == 1:
+                    current_weight -= term_weights[term]
+            else:
+                term_counts[term] = prev_cnt - 1
+
+    for right, unit in enumerate(units):
+        window_tokens += unit.tokens
+        if right > left and pair_matched_terms[right]:
+            _add_terms(pair_matched_terms[right], right - 1, right)
+        if unit_matched_terms[right]:
+            _add_terms(unit_matched_terms[right], right, right)
+
+        while window_tokens > body_budget and left < right:
+            _remove_terms(unit_matched_terms[left])
+            if left + 1 <= right and pair_matched_terms[left + 1]:
+                _remove_terms(pair_matched_terms[left + 1])
+            window_tokens -= units[left].tokens
+            left += 1
+
+        if current_weight > 0.0 and current_weight >= best_weight - 1e-12 and term_counts:
+            core_l = max(left, min(term_last_start[t] for t in term_counts))
+            core_r = min(right, max(term_last_end[t] for t in term_counts))
+            core_start_char = float(units[core_l].start)
+            core_span = float(units[core_r].end - units[core_l].start)
+            is_better = current_weight > best_weight + 1e-12 or (
+                abs(current_weight - best_weight) <= 1e-12
+                and (core_span < best_core_span or (core_span == best_core_span and core_start_char < best_core_start_char))
+            )
+            if is_better:
+                best_weight = current_weight
+                best_core_span = core_span
+                best_core_start_char = core_start_char
+                best_core_l = core_l
+                best_core_r = core_r
+
+    if best_weight <= 0.0:
+        win_l = 0
+        win_r = 0
+        win_tokens = units[0].tokens
+        while win_r + 1 < len(units) and win_tokens + units[win_r + 1].tokens <= body_budget:
+            win_r += 1
+            win_tokens += units[win_r].tokens
+    else:
+        win_l = best_core_l
+        win_r = best_core_r
+        win_tokens = sum(u.tokens for u in units[win_l : win_r + 1])
+        expanded = True
+        while expanded:
+            expanded = False
+            if win_r + 1 < len(units) and win_tokens + units[win_r + 1].tokens <= body_budget:
+                win_r += 1
+                win_tokens += units[win_r].tokens
+                expanded = True
+            if win_l > 0 and win_tokens + units[win_l - 1].tokens <= body_budget:
+                win_l -= 1
+                win_tokens += units[win_l].tokens
+                expanded = True
+
+    c_start = units[win_l].start
+    c_end = units[win_r].end
+    selected_body = body[c_start:c_end]
+    final_text = f"{trimmed_prefix}\n{selected_body}" if trimmed_prefix else selected_body
+    return RerankWindowSelection(
+        text=final_text,
+        window_start=c_start,
+        window_end=c_end,
+        estimated_tokens=prefix_tokens + win_tokens,
+        matched_weight=round(best_weight, 6),
+    )
 
 
 def _ordered_bigram_proximity_ratio(query_tokens: list[str], doc_tokens: list[str], max_window: int = 4) -> float:
@@ -297,26 +660,7 @@ def _ordered_bigram_proximity_ratio(query_tokens: list[str], doc_tokens: list[st
 
 def _build_rerank_document_text(chunk: ChunkRecord) -> str:
     """构建去重后的精排输入文本：优先使用纯正文 raw_text，仅拼接一次标题与路径前缀。"""
-    raw_body = (chunk.raw_text or "").strip()
-    body = raw_body or (chunk.chunk_text or "").strip()
-    title = (chunk.doc_title or "").strip()
-    heading = (chunk.heading_path or "").strip()
-
-    prefix_parts: list[str] = []
-    if title and (not heading or not heading.lower().startswith(title.lower())):
-        prefix_parts.append(title)
-    if heading:
-        prefix_parts.append(heading)
-
-    if not raw_body and body:
-        body_lower = body.lower()
-        joined_prefix = " ".join(prefix_parts).strip()
-        if joined_prefix and body_lower.startswith(joined_prefix.lower()):
-            prefix_parts = []
-        else:
-            prefix_parts = [part for part in prefix_parts if not body_lower.startswith(part.lower())]
-
-    prefix = " ".join(prefix_parts).strip()
+    prefix, body = _split_rerank_prefix_and_body(chunk)
     if prefix and body:
         return f"{prefix}\n{body}"
     return prefix or body
@@ -417,11 +761,17 @@ async def rerank_cross_encoder(
     limit: int = 40,
     model_gateway: ModelGatewayClient | None = None,
     reranker_model: str = "",
+    request_deadline: RequestDeadline | None = None,
+    window_size: int | None = None,
+    max_pair_tokens: int = _DEFAULT_RERANK_MAX_PAIR_TOKENS,
+    max_query_tokens: int = _DEFAULT_RERANK_MAX_QUERY_TOKENS,
+    reserve_delivery_ms: float = 0.0,
+    operator_timeout_ms: float | None = None,
+    diagnostics_sink: dict[str, Any] | None = None,
 ) -> list[RecallHit]:
-    """执行交叉编码器精排：尊重 ``limit``（硬上限 ``64``）并按 3 段配额保底送审扩展证据。
+    """执行纯净单调交叉编码器精排（查询锚定选窗、联合 Token 预算、A-05 完整双射校验与截止时间传播）。
 
-    当远端模型网关调用发生超时或异常时直接向上抛出，交由流水线执行器的
-    ``timeout_ms`` 与 ``on_unavailable`` 降级策略接管。
+    任意远端响应违例、超时或事前准入拒绝均向上抛出，由流水线执行器触发整批原子回退，严禁混排 DBSF 与精排分。
     """
     if limit <= 0 or not hits:
         return []
@@ -430,51 +780,146 @@ async def rerank_cross_encoder(
     has_query = query_plan is not None and bool(query_plan.raw_query.strip())
     use_remote = model_gateway is not None and bool(model_gateway.base_url.strip()) and has_query
 
-    reranked_pairs: list[tuple[int, RecallHit]] = []
+    # (orig_idx, hit, is_tail, raw_sort_score)
+    reranked_entries: list[tuple[int, RecallHit, bool, float]] = []
     if use_remote and model_gateway is not None and query_plan is not None:
         effective_model = reranker_model.strip() or _DEFAULT_RERANKER_MODEL
-        window_size = min(len(candidates), max(limit, 1), _HARD_MAX_REMOTE_RERANK_CANDIDATES)
-        remote_candidates, tail_candidates = _select_rerank_window(candidates, window_size)
+        requested_window = limit if window_size is None else int(window_size)
+        effective_window = min(len(candidates), max(1, requested_window), _HARD_MAX_REMOTE_RERANK_CANDIDATES)
+        remote_candidates, tail_candidates = _select_rerank_window(candidates, effective_window)
+
+        effective_pair_tokens = max(_MIN_RERANK_DOC_TOKENS + _SPECIAL_RERANK_TOKENS + 1, int(max_pair_tokens))
+        query_token_cap = min(
+            max(1, int(max_query_tokens)),
+            max(1, effective_pair_tokens - _MIN_RERANK_DOC_TOKENS - _SPECIAL_RERANK_TOKENS),
+        )
+        rerank_query = _truncate_text_to_token_budget(query_plan.raw_query, query_token_cap)
+        query_tokens = estimate_rerank_tokens(rerank_query)
+        doc_token_budget = max(
+            _MIN_RERANK_DOC_TOKENS,
+            effective_pair_tokens - query_tokens - _SPECIAL_RERANK_TOKENS,
+        )
+
+        query_term_set = set(tokenize_text(query_plan.raw_query))
+        candidate_df: dict[str, int] = {}
+        if query_term_set:
+            for _orig_idx, hit in remote_candidates:
+                _prefix, body_text = _split_rerank_prefix_and_body(hit.chunk)
+                doc_terms = set(tokenize_text(body_text)) & query_term_set
+                for term in doc_terms:
+                    candidate_df[term] = candidate_df.get(term, 0) + 1
+
+        selections: list[RerankWindowSelection] = [
+            select_query_anchored_rerank_window(
+                hit.chunk,
+                query_plan,
+                candidate_df,
+                len(remote_candidates),
+                doc_token_budget,
+            )
+            for _orig_idx, hit in remote_candidates
+        ]
+        pair_token_lengths = [query_tokens + sel.estimated_tokens + _SPECIAL_RERANK_TOKENS for sel in selections]
+        workload_bucket, workload_score = compute_rerank_workload(effective_model, pair_token_lengths)
+
+        if diagnostics_sink is not None:
+            diagnostics_sink["window_size"] = len(remote_candidates)
+            diagnostics_sink["workload_score"] = workload_score
+            diagnostics_sink["query_tokens"] = query_tokens
+            diagnostics_sink["max_pair_tokens"] = effective_pair_tokens
+            diagnostics_sink["windows"] = [
+                {
+                    "chunk_uid": hit.chunk.chunk_uid,
+                    "rerank_window_start": sel.window_start,
+                    "rerank_window_end": sel.window_end,
+                    "estimated_tokens": sel.estimated_tokens,
+                }
+                for (_orig_idx, hit), sel in zip(remote_candidates, selections, strict=True)
+            ]
+
         payload: dict[str, Any] = {
             "model": effective_model,
-            "query": query_plan.raw_query,
-            "documents": [_build_rerank_document_text(hit.chunk)[:_MAX_REMOTE_RERANK_DOC_CHARS] for _orig_idx, hit in remote_candidates],
-            "top_n": min(limit, len(remote_candidates)),
+            "query": rerank_query,
+            "documents": [sel.text for sel in selections],
+            "top_n": len(remote_candidates),
         }
+        gw_rerank_timeout_ms = getattr(model_gateway, "rerank_timeout_ms", None)
+        timeout_caps_ms: list[float] = []
+        if isinstance(gw_rerank_timeout_ms, int) and not isinstance(gw_rerank_timeout_ms, bool) and gw_rerank_timeout_ms > 0:
+            timeout_caps_ms.append(float(gw_rerank_timeout_ms))
+        if operator_timeout_ms is not None and operator_timeout_ms > 0:
+            timeout_caps_ms.append(float(operator_timeout_ms))
+        timeout_override = min(timeout_caps_ms) / 1000.0 if timeout_caps_ms else None
         try:
-            response = await model_gateway.post_json(
-                "/v1/rerank",
+            response = await model_gateway.rerank(
                 payload=payload,
-                timeout_seconds=model_gateway.rerank_timeout_seconds,
+                priority=QoSPriority.P0_ONLINE,
+                timeout_seconds=timeout_override,
+                request_deadline=request_deadline,
+                reserve_delivery_ms=reserve_delivery_ms,
+                workload_bucket=workload_bucket,
+                workload_score=workload_score,
+                diagnostics_sink=diagnostics_sink,
             )
+        except ModelGatewayInvalidResponseError as exc:
+            if diagnostics_sink is not None:
+                diagnostics_sink["skip_reason"] = "invalid_response"
+            raise RerankInvalidResponseError(str(exc), reason="invalid_response") from exc
+        except (ModelGatewayTimeoutError, ModelGatewayQoSRejectedError, ModelGatewayHTTPError):
+            raise
         except Exception as exc:
+            if diagnostics_sink is not None and not diagnostics_sink.get("skip_reason"):
+                diagnostics_sink["skip_reason"] = f"gateway_error:{type(exc).__name__}"
             raise RuntimeError(f"rerank_gateway_failed:{type(exc).__name__}") from exc
-        remote_scores = _parse_remote_rerank_scores(response, len(remote_candidates))
+
+        try:
+            remote_scores = _parse_remote_rerank_scores(response, len(remote_candidates))
+        except RerankInvalidResponseError:
+            if diagnostics_sink is not None:
+                diagnostics_sink["skip_reason"] = "invalid_response"
+            raise
 
         for pos, (orig_idx, hit) in enumerate(remote_candidates):
             updated = _clone_hit(hit)
-            new_score = round(remote_scores[pos], 6) if pos in remote_scores else round(hit.score, 6)
-            updated.score = new_score
-            updated.channel_scores["cross_encoder"] = new_score
-            reranked_pairs.append((orig_idx, updated))
-        min_remote_score = min((item.score for _idx, item in reranked_pairs), default=0.0)
+            raw_score = remote_scores[pos]
+            updated.score = raw_score
+            updated.channel_scores["cross_encoder"] = raw_score
+            reranked_entries.append((orig_idx, updated, False, raw_score))
+
+        min_remote_score = min(remote_scores.values())
         for tail_offset, (orig_idx, hit) in enumerate(tail_candidates, start=1):
             updated = _clone_hit(hit)
-            updated.score = round(min_remote_score - 1e-4 * tail_offset, 6)
-            reranked_pairs.append((orig_idx, updated))
+            tail_score = min_remote_score - 1e-4 * tail_offset
+            updated.score = tail_score
+            reranked_entries.append((orig_idx, updated, True, tail_score))
     else:
         for orig_idx, hit in enumerate(candidates):
             updated = _clone_hit(hit)
+            raw_score = updated.score
             if query_plan is not None and has_query:
-                new_score = _compute_local_cross_interaction_score(query_plan, hit)
-                updated.score = new_score
-                updated.channel_scores["cross_encoder"] = new_score
-            reranked_pairs.append((orig_idx, updated))
+                raw_score = _compute_local_cross_interaction_score(query_plan, hit)
+                updated.score = raw_score
+                updated.channel_scores["cross_encoder"] = raw_score
+            reranked_entries.append((orig_idx, updated, False, raw_score))
 
-    reranked_pairs.sort(key=lambda pair: (not pair[1].is_amendment, not pair[1].protected, -pair[1].score, pair[0], pair[1].chunk.chunk_uid))
-    trimmed = [hit for _orig_idx, hit in reranked_pairs[:limit]]
-    for rank_idx, hit in enumerate(trimmed, start=1):
+    reranked_entries.sort(
+        key=lambda entry: (
+            not entry[1].is_amendment,
+            not entry[1].protected,
+            entry[2],
+            -entry[3],
+            entry[0],
+            entry[1].chunk.chunk_uid,
+        ),
+    )
+    trimmed: list[RecallHit] = []
+    for rank_idx, (_orig_idx, hit, is_tail, raw_score) in enumerate(reranked_entries[:limit], start=1):
+        rounded = round(raw_score, 6)
+        hit.score = rounded
+        if not is_tail and "cross_encoder" in hit.channel_scores:
+            hit.channel_scores["cross_encoder"] = rounded
         hit.rank = rank_idx
+        trimmed.append(hit)
     return trimmed
 
 
@@ -540,8 +985,12 @@ def rerank_mmr(
 
 
 __all__ = [
+    "RerankInvalidResponseError",
+    "RerankWindowSelection",
+    "estimate_rerank_tokens",
     "extract_high_idf_expansion_terms",
     "rerank_cross_encoder",
     "rerank_mmr",
+    "select_query_anchored_rerank_window",
     "should_trigger_stat_multihop",
 ]

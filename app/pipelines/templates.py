@@ -364,7 +364,6 @@ DEFAULT_HYBRID_RETRIEVE_PIPELINE: dict[str, Any] = {
             "with": {
                 "limit": 40,
             },
-            "timeout_ms": 450,
             "on_unavailable": {
                 "use": "amended",
             },

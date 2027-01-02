@@ -10,7 +10,7 @@ import math
 import time
 import uuid
 from collections import deque
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime
@@ -22,10 +22,14 @@ from redis.exceptions import RedisError
 
 from app.core.custom_exception import QoSDeferred, QoSWeightError
 from app.core.enums import CircuitCompartment, CircuitState, QoSPriority
+from app.utils.deadline import RequestDeadline
 
 WEIGHT_VLM_PAGE = 3
 WEIGHT_VLM_ELEMENT = 2
 WEIGHT_TEXT_UNIT = 1
+RERANK_WORKLOAD_ALPHA = 1.0
+RERANK_WORKLOAD_BETA = 1.0 / 512.0
+_RERANK_MICRO_BATCH_SIZE = 8
 THROTTLE_STATUS_CODES = frozenset(
     {
         429,
@@ -185,6 +189,383 @@ local key = KEYS[1]
 local member = ARGV[1]
 return redis.call('ZREM', key, member)
 """
+
+LUA_RECORD_RERANK_LATENCY = """
+local key = KEYS[1]
+local sample = ARGV[1]
+local max_len = tonumber(ARGV[2])
+local ttl_seconds = tonumber(ARGV[3])
+local reset_bucket = ARGV[4]
+if reset_bucket == '1' then
+    redis.call('DEL', key)
+end
+redis.call('LPUSH', key, sample)
+redis.call('LTRIM', key, 0, max_len - 1)
+redis.call('EXPIRE', key, ttl_seconds)
+return redis.call('LRANGE', key, 0, max_len - 1)
+"""
+
+LUA_LOAD_RERANK_LATENCY = """
+local key = KEYS[1]
+local max_len = tonumber(ARGV[1])
+local items = redis.call('LRANGE', key, 0, max_len - 1)
+local pttl = redis.call('PTTL', key)
+return {pttl, items}
+"""
+
+
+def compute_rerank_workload(
+    model_name: str,
+    pair_token_lengths: Sequence[int],
+    *,
+    alpha: float = RERANK_WORKLOAD_ALPHA,
+    beta: float = RERANK_WORKLOAD_BETA,
+    micro_batch_size: int = _RERANK_MICRO_BATCH_SIZE,
+) -> tuple[tuple[str, str, str], float]:
+    """计算精排批次工作量分桶 ``(model_name, cand_bucket, len_bucket)`` 与工作量得分 ``W``。
+
+    按固定微批填充公式 ``W = sum_b n_b * (alpha * L_b + beta * L_b^2)`` 计量批次计算量。
+    """
+    norm_model = (model_name or "").strip().lower() or "default"
+    lengths = [max(1, int(length)) for length in pair_token_lengths]
+    cand_count = len(lengths)
+    if cand_count == 0:
+        return ((norm_model, "c0", "l0"), 0.0)
+
+    if cand_count <= 8:
+        cand_bucket = "c8"
+    elif cand_count <= 16:
+        cand_bucket = "c16"
+    elif cand_count <= 24:
+        cand_bucket = "c24"
+    elif cand_count <= 40:
+        cand_bucket = "c40"
+    else:
+        cand_bucket = "c64"
+
+    max_len = max(lengths)
+    if max_len <= 128:
+        len_bucket = "l128"
+    elif max_len <= 256:
+        len_bucket = "l256"
+    elif max_len <= 384:
+        len_bucket = "l384"
+    elif max_len <= 512:
+        len_bucket = "l512"
+    else:
+        len_bucket = "l1024"
+
+    ordered = sorted(lengths, reverse=True)
+    batch_cap = max(1, int(micro_batch_size))
+    workload = 0.0
+    for start in range(0, cand_count, batch_cap):
+        batch = ordered[start : start + batch_cap]
+        n_b = len(batch)
+        l_b = float(batch[0])
+        workload += n_b * (alpha * l_b + beta * (l_b * l_b))
+
+    return ((norm_model, cand_bucket, len_bucket), round(workload, 3))
+
+
+@dataclass(frozen=True, slots=True)
+class RerankAdmissionDecision:
+    """精排工作量分桶事前准入判定结果。"""
+
+    admitted: bool
+    predicted_ms: float | None
+    is_cold_start: bool
+    reason: str | None = None
+    is_probe: bool = False
+
+
+class RerankAdmissionController:
+    """方案 B 固定窗口工作量分桶尾延迟预测与事前准入控制器（纳入右删失超时样本，冷启动可探测防死锁）。"""
+
+    def __init__(
+        self,
+        *,
+        sample_window_size: int = 32,
+        quantile: float = 0.90,
+        probe_min_budget_ms: float = 150.0,
+        stale_recovery_seconds: float = 30.0,
+        local_cache_ttl_seconds: float = 2.0,
+        redis_key_ttl_seconds: int = 3600,
+        clock: Callable[[], float] = time.monotonic,
+        redis_client: Any | None = None,
+        redis_prefix: str = "loom_rag:qos",
+    ) -> None:
+        """初始化分桶样本窗、尾延迟分位、冷启动探测阈值与可选 Redis 共享状态。"""
+        self.sample_window_size = max(1, int(sample_window_size))
+        self.quantile = min(0.99, max(0.5, float(quantile)))
+        self.probe_min_budget_ms = max(1.0, float(probe_min_budget_ms))
+        self.stale_recovery_seconds = max(1.0, float(stale_recovery_seconds))
+        self.local_cache_ttl_seconds = max(0.05, float(local_cache_ttl_seconds))
+        self.redis_key_ttl_seconds = max(60, int(redis_key_ttl_seconds))
+        self._clock = clock
+        self._redis = redis_client
+        self.redis_prefix = redis_prefix
+        self._local_samples: dict[str, deque[float]] = {}
+        self._last_updated: dict[str, float] = {}
+        self._last_probe_at: dict[str, float] = {}
+        self._redis_cache: dict[str, tuple[float, list[float]]] = {}
+
+    @staticmethod
+    def normalize_bucket_key(bucket: tuple[str, str, str] | str) -> str:
+        """将工作量分桶三元组或字符串规整为稳定存储键。"""
+        if isinstance(bucket, tuple):
+            return "|".join(str(part).strip().lower() for part in bucket)
+        return str(bucket).strip().lower() or "default|c0|l0"
+
+    def _redis_key(self, bucket_key: str) -> str:
+        """返回分桶样本在 Redis 中的键名。"""
+        return f"{self.redis_prefix}:rerank_lat:{bucket_key}"
+
+    def _compute_quantile(self, samples: Sequence[float]) -> float:
+        """基于有界样本计算指定上分位尾延迟（默认 P90）。"""
+        ordered = sorted(samples)
+        idx = min(len(ordered) - 1, max(0, math.ceil(self.quantile * len(ordered)) - 1))
+        return float(ordered[idx])
+
+    @staticmethod
+    def _parse_raw_samples(raw_items: Sequence[Any]) -> list[float]:
+        """解析 Redis 返回的原始样本列表并过滤非法值。"""
+        parsed: list[float] = []
+        for raw in raw_items:
+            text = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
+            try:
+                val = float(text)
+            except ValueError:
+                continue
+            if math.isfinite(val) and val > 0.0:
+                parsed.append(val)
+        return parsed
+
+    def record_observation(
+        self,
+        bucket: tuple[str, str, str] | str,
+        latency_ms: float,
+        *,
+        is_timeout: bool = False,
+        timeout_budget_ms: float | None = None,
+        reset_bucket: bool = False,
+    ) -> float:
+        """记录一次精排实测延迟；超时时以 ``max(elapsed_ms, B_timeout_ms)`` 作为右删失样本入桶。
+
+        当 ``reset_bucket=True`` 且为非超时健康观测（陈旧恢复探测成功）时，清空该桶历史陈旧样本并以本次观测重建滑窗。
+        """
+        key = self.normalize_bucket_key(bucket)
+        observed_ms = max(float(latency_ms), float(timeout_budget_ms or 0.0), 0.1) if is_timeout else max(0.1, float(latency_ms))
+        if reset_bucket and not is_timeout:
+            self._local_samples[key] = deque([observed_ms], maxlen=self.sample_window_size)
+            self._last_probe_at.pop(key, None)
+        else:
+            samples = self._local_samples.get(key)
+            if samples is None:
+                samples = deque(maxlen=self.sample_window_size)
+                self._local_samples[key] = samples
+            samples.append(observed_ms)
+        now = float(self._clock())
+        self._last_updated[key] = now
+        self._redis_cache.pop(key, None)
+        return observed_ms
+
+    async def record_observation_async(
+        self,
+        bucket: tuple[str, str, str] | str,
+        latency_ms: float,
+        *,
+        is_timeout: bool = False,
+        timeout_budget_ms: float | None = None,
+        reset_bucket: bool = False,
+    ) -> float:
+        """异步记录精排延迟样本，并在 Redis 可用时同步更新共享分桶窗与本地镜像。"""
+        effective_reset = bool(reset_bucket and not is_timeout)
+        observed_ms = self.record_observation(
+            bucket,
+            latency_ms,
+            is_timeout=is_timeout,
+            timeout_budget_ms=timeout_budget_ms,
+            reset_bucket=effective_reset,
+        )
+        if self._redis is None:
+            return observed_ms
+        key = self.normalize_bucket_key(bucket)
+        try:
+            raw_list = await self._redis.eval(
+                LUA_RECORD_RERANK_LATENCY,
+                1,
+                self._redis_key(key),
+                f"{observed_ms:.3f}",
+                self.sample_window_size,
+                self.redis_key_ttl_seconds,
+                "1" if effective_reset else "0",
+            )
+            if isinstance(raw_list, list):
+                parsed = self._parse_raw_samples(raw_list)
+                self._redis_cache[key] = (float(self._clock()), parsed)
+                if parsed:
+                    self._local_samples[key] = deque(reversed(parsed), maxlen=self.sample_window_size)
+        except (RedisError, OSError):
+            logger.warning("精排分桶样本写入 Redis 失败，保留进程本地样本: {}", key)
+        return observed_ms
+
+    async def _load_samples_async(self, key: str) -> list[float]:
+        """优先读取 Redis 短期缓存或共享分桶样本及真实桶龄（通过 PTTL 反推），并同步刷新本地镜像。"""
+        if self._redis is None:
+            local = self._local_samples.get(key)
+            return list(local) if local else []
+
+        now = float(self._clock())
+        cached = self._redis_cache.get(key)
+        if cached is not None and (now - cached[0]) < self.local_cache_ttl_seconds:
+            return list(cached[1])
+        try:
+            raw_res = await self._redis.eval(
+                LUA_LOAD_RERANK_LATENCY,
+                1,
+                self._redis_key(key),
+                self.sample_window_size,
+            )
+            pttl_ms = -2
+            raw_list: Any = []
+            if isinstance(raw_res, (list, tuple)) and len(raw_res) == 2:
+                try:
+                    pttl_ms = int(raw_res[0])
+                except (TypeError, ValueError):
+                    pttl_ms = -2
+                raw_list = raw_res[1]
+            parsed = self._parse_raw_samples(raw_list) if isinstance(raw_list, list) else []
+            self._redis_cache[key] = (now, parsed)
+            if parsed:
+                self._local_samples[key] = deque(reversed(parsed), maxlen=self.sample_window_size)
+                if pttl_ms > 0:
+                    age_seconds = max(0.0, float(self.redis_key_ttl_seconds) - float(pttl_ms) / 1000.0)
+                    self._last_updated[key] = now - age_seconds
+                elif pttl_ms == -1:
+                    self._last_updated.setdefault(key, now)
+                return parsed
+        except (RedisError, OSError):
+            logger.warning("精排分桶样本读取 Redis 失败，回退进程本地样本: {}", key)
+        local = self._local_samples.get(key)
+        return list(local) if local else []
+
+    def _evaluate_samples(
+        self,
+        key: str,
+        samples: list[float],
+        *,
+        workload_score: float,
+        remaining_budget_ms: float,
+    ) -> RerankAdmissionDecision:
+        """结合分桶尾延迟预测与冷启动有界探测规则给出事前准入结论。"""
+        if remaining_budget_ms <= 0.0:
+            return RerankAdmissionDecision(
+                admitted=False,
+                predicted_ms=None,
+                is_cold_start=not samples,
+                reason="deadline_exhausted",
+            )
+
+        if not samples:
+            prior_ms = round(max(20.0, min(600.0, 20.0 + max(0.0, float(workload_score)) * 0.01)), 3)
+            if remaining_budget_ms >= self.probe_min_budget_ms or prior_ms <= remaining_budget_ms:
+                return RerankAdmissionDecision(
+                    admitted=True,
+                    predicted_ms=prior_ms,
+                    is_cold_start=True,
+                    reason=None,
+                    is_probe=True,
+                )
+            return RerankAdmissionDecision(
+                admitted=False,
+                predicted_ms=prior_ms,
+                is_cold_start=True,
+                reason="capacity_rejected",
+                is_probe=False,
+            )
+
+        predicted_ms = round(self._compute_quantile(samples), 3)
+        if predicted_ms <= remaining_budget_ms:
+            return RerankAdmissionDecision(
+                admitted=True,
+                predicted_ms=predicted_ms,
+                is_cold_start=False,
+                reason=None,
+            )
+
+        now = float(self._clock())
+        last_ts = self._last_updated.get(key)
+        last_probe = self._last_probe_at.get(key, -math.inf)
+        if (
+            last_ts is not None
+            and (now - last_ts) >= self.stale_recovery_seconds
+            and (now - last_probe) >= self.stale_recovery_seconds
+            and remaining_budget_ms >= self.probe_min_budget_ms
+        ):
+            self._last_probe_at[key] = now
+            return RerankAdmissionDecision(
+                admitted=True,
+                predicted_ms=predicted_ms,
+                is_cold_start=False,
+                reason=None,
+                is_probe=True,
+            )
+
+        return RerankAdmissionDecision(
+            admitted=False,
+            predicted_ms=predicted_ms,
+            is_cold_start=False,
+            reason="capacity_rejected",
+        )
+
+    async def evaluate_async(
+        self,
+        bucket: tuple[str, str, str] | str,
+        *,
+        workload_score: float,
+        remaining_budget_ms: float,
+    ) -> RerankAdmissionDecision:
+        """基于共享 Redis 缓存或本地分桶样本异步评估精排请求是否允许准入。"""
+        key = self.normalize_bucket_key(bucket)
+        samples = await self._load_samples_async(key)
+        return self._evaluate_samples(
+            key,
+            samples,
+            workload_score=workload_score,
+            remaining_budget_ms=remaining_budget_ms,
+        )
+
+    def snapshot(self) -> dict[str, Any]:
+        """导出精排分桶尾延迟预测观测快照。"""
+        buckets: dict[str, dict[str, Any]] = {}
+        for key, samples in self._local_samples.items():
+            if not samples:
+                continue
+            buckets[key] = {
+                "sample_count": len(samples),
+                "p90_ms": round(self._compute_quantile(samples), 3),
+            }
+        return {
+            "sample_window_size": self.sample_window_size,
+            "quantile": self.quantile,
+            "probe_min_budget_ms": self.probe_min_budget_ms,
+            "buckets": buckets,
+        }
+
+    async def snapshot_async(self) -> dict[str, Any]:
+        """异步导出包含 Redis 跨进程共享分桶的尾延迟预测观测快照。"""
+        if self._redis is not None and hasattr(self._redis, "scan_iter"):
+            prefix = f"{self.redis_prefix}:rerank_lat:"
+            try:
+                async for raw_key in self._redis.scan_iter(match=f"{prefix}*"):
+                    key_text = raw_key.decode("utf-8") if isinstance(raw_key, bytes) else str(raw_key)
+                    if key_text.startswith(prefix):
+                        bucket_key = key_text[len(prefix) :]
+                        if bucket_key:
+                            await self._load_samples_async(bucket_key)
+            except (RedisError, OSError):
+                logger.warning("扫描 Redis 精排共享分桶快照失败，回退本地镜像")
+        return self.snapshot()
 
 
 @dataclass(frozen=True, slots=True)
@@ -722,6 +1103,12 @@ class CompartmentCircuitBreaker:
             return True
         return False
 
+    def release_half_open_probe(self, compartment: CircuitCompartment | str) -> None:
+        """在半开探测请求因截止时间耗尽未发出前归还探测槽位，避免半开态永久锁死。"""
+        bucket = self._buckets[self._coerce_compartment(compartment)]
+        if bucket.state == CircuitState.HALF_OPEN:
+            bucket.half_open_in_flight = False
+
     def record_success(self, compartment: CircuitCompartment | str) -> CircuitState:
         """记录指定隔离舱成功调用，并在半开探测通过后恢复 CLOSED。"""
         bucket = self._buckets[self._coerce_compartment(compartment)]
@@ -778,8 +1165,9 @@ class QoSGovernor:
         circuit_breaker: CompartmentCircuitBreaker,
         redis_client: Any | None = None,
         redis_prefix: str = "loom_rag:qos",
+        clock: Callable[[], float] | None = None,
     ) -> None:
-        """装配三大反压与熔断组件及可选的跨实例 Redis 客户端。"""
+        """装配反压、熔断与方案 B 精排准入组件及可选的跨实例 Redis 客户端。"""
         self.semaphore = semaphore
         self.aimd = aimd
         self.circuit_breaker = circuit_breaker
@@ -788,10 +1176,16 @@ class QoSGovernor:
         self._day_bulk_quota = semaphore.idle_quota
         self._night_bulk_quota = semaphore.idle_quota
         self._pause_bulk: bool = False
-        self._wall_clock: Callable[[], float] = time.time
+        self._wall_clock: Callable[[], float] = clock or time.time
+        self._mono_clock: Callable[[], float] = clock or time.monotonic
         self._day_hours = (8, 20)
         self._short_wait_seconds = 0.25
         self._compartment_pools: dict[str, QoSGovernor] = {}
+        self.rerank_admission = RerankAdmissionController(
+            clock=self._mono_clock,
+            redis_client=redis_client,
+            redis_prefix=redis_prefix,
+        )
 
     def update_runtime_policy(
         self,
@@ -877,8 +1271,8 @@ class QoSGovernor:
             circuit_breaker=circuit_breaker,
             redis_client=redis_client,
             redis_prefix=redis_prefix,
+            clock=clock,
         )
-        governor._wall_clock = clock or time.time
         governor._day_hours = (settings.QOS_DAY_START_HOUR, settings.QOS_DAY_END_HOUR)
         start, end = governor._day_hours
         if not 0 <= start < end <= 24:
@@ -966,13 +1360,38 @@ class QoSGovernor:
             return None
         return token
 
-    async def acquire_for_request(self, compartment: CircuitCompartment | str, priority: QoSPriority | str, weight: int) -> LeaseToken:
-        """Acquire within the short wait budget or return a typed deferral."""
+    async def acquire_for_request(
+        self,
+        compartment: CircuitCompartment | str,
+        priority: QoSPriority | str,
+        weight: int,
+        *,
+        max_wait_seconds: float | None = None,
+        request_deadline: RequestDeadline | None = None,
+        reserve_ms: float = 0.0,
+    ) -> LeaseToken:
+        """在收敛后的短等待预算内申请租约；获租后二次复核剩余预算，不足则立即释放并拒绝。"""
         tier = QoSPriority(str(priority))
         maximum = self._maximum_weight(tier)
         if weight > maximum:
             raise QoSWeightError(f"pool={self.redis_prefix}, priority={tier}, weight={weight}, maximum={maximum}")
-        deadline = time.monotonic() + self._short_wait_seconds
+
+        if max_wait_seconds is not None and float(max_wait_seconds) <= 0.0:
+            raise QoSDeferred("deadline_exhausted")
+        if request_deadline is not None and request_deadline.is_exhausted(reserve_ms=reserve_ms):
+            raise QoSDeferred("deadline_exhausted")
+
+        now = float(self._mono_clock())
+        wait_cap = self._short_wait_seconds
+        overall_deadline: float | None = None
+        if max_wait_seconds is not None:
+            bounded_wait = float(max_wait_seconds)
+            wait_cap = min(wait_cap, bounded_wait)
+            overall_deadline = now + bounded_wait
+        if request_deadline is not None:
+            wait_cap = min(wait_cap, request_deadline.remaining_seconds(reserve_ms=reserve_ms))
+
+        wait_deadline = now + wait_cap
         while True:
             if tier == QoSPriority.P2_BULK:
                 deferred = await self.bulk_deferral()
@@ -980,21 +1399,78 @@ class QoSGovernor:
                     raise deferred
             if self.circuit_breaker.get_state(compartment) == CircuitState.OPEN:
                 raise QoSDeferred("pool_circuit_open", math.ceil(self.circuit_breaker.recovery_timeout_seconds))
+            if request_deadline is not None and request_deadline.is_exhausted(reserve_ms=reserve_ms):
+                raise QoSDeferred("deadline_exhausted")
             token = await self.acquire(compartment, tier, weight)
             if token is not None:
+                post_now = float(self._mono_clock())
+                budget_gone = (overall_deadline is not None and post_now >= overall_deadline) or (
+                    request_deadline is not None and request_deadline.is_exhausted(reserve_ms=reserve_ms)
+                )
+                if budget_gone:
+                    self.circuit_breaker.release_half_open_probe(compartment)
+                    await self.release(token)
+                    raise QoSDeferred("deadline_exhausted")
                 return token
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
+            remaining = wait_deadline - float(self._mono_clock())
+            if remaining <= 0.0:
+                if request_deadline is not None and request_deadline.is_exhausted(reserve_ms=reserve_ms):
+                    raise QoSDeferred("deadline_exhausted")
                 raise QoSDeferred("pool_capacity")
             await asyncio.sleep(min(0.05, remaining))
 
+    async def evaluate_rerank_admission_async(
+        self,
+        bucket: tuple[str, str, str] | str,
+        *,
+        workload_score: float,
+        remaining_budget_ms: float,
+    ) -> RerankAdmissionDecision:
+        """执行方案 B 精排事前准入判定（熔断态 + 剩余预算 + 分桶 P90 尾延迟）。"""
+        if self.circuit_breaker.get_state(CircuitCompartment.RERANKER) == CircuitState.OPEN:
+            return RerankAdmissionDecision(
+                admitted=False,
+                predicted_ms=None,
+                is_cold_start=False,
+                reason="circuit_open",
+            )
+        return await self.rerank_admission.evaluate_async(
+            bucket,
+            workload_score=workload_score,
+            remaining_budget_ms=remaining_budget_ms,
+        )
+
+    async def record_rerank_observation_async(
+        self,
+        bucket: tuple[str, str, str] | str,
+        latency_ms: float,
+        *,
+        is_timeout: bool = False,
+        timeout_budget_ms: float | None = None,
+        reset_bucket: bool = False,
+    ) -> float:
+        """异步登记一次精排实测或右删失超时观测样本。"""
+        return await self.rerank_admission.record_observation_async(
+            bucket,
+            latency_ms,
+            is_timeout=is_timeout,
+            timeout_budget_ms=timeout_budget_ms,
+            reset_bucket=reset_bucket,
+        )
+
     @asynccontextmanager
-    async def active_request(self, token: LeaseToken) -> AsyncIterator[None]:
-        """Keep the lease renewed until the request exits."""
+    async def active_request(
+        self,
+        token: LeaseToken,
+        compartment: CircuitCompartment | str | None = None,
+    ) -> AsyncIterator[None]:
+        """Keep the lease renewed until the request exits and release any unfinished half-open probe."""
         heartbeat = asyncio.create_task(self.semaphore.renew_while_active(token))
         try:
             yield
         finally:
+            if compartment is not None:
+                self.circuit_breaker.release_half_open_probe(compartment)
             heartbeat.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await heartbeat
@@ -1025,14 +1501,14 @@ class QoSGovernor:
             self.aimd.record_throttle(status_code=status_code)
 
     async def record_failure_async(self, compartment: CircuitCompartment | str, status_code: int | None = None) -> bool:
-        """异步记录失败调用；遇 429/503 时通过分布式节流锁触发全局离线退避冷却。"""
+        """异步记录失败调用；同步推进隔离舱熔断状态，遇 429/503 时联动触发分布式离线退避冷却。"""
+        self.circuit_breaker.record_failure(compartment)
         if status_code in THROTTLE_STATUS_CODES:
             try:
                 return await self.aimd.record_throttle_async(status_code=status_code)
             except (RedisError, OSError):
                 logger.warning("模型池限流状态登记失败: {}", self.redis_prefix)
                 return False
-        self.circuit_breaker.record_failure(compartment)
         return False
 
     def snapshot_metrics(self) -> dict[str, Any]:
@@ -1042,6 +1518,7 @@ class QoSGovernor:
             "aimd": self.aimd.snapshot(),
             "circuits": self.circuit_breaker.snapshot(),
             "runtime_policy": self.runtime_policy_snapshot(),
+            "rerank_admission": self.rerank_admission.snapshot(),
         }
 
     async def snapshot_metrics_async(self) -> dict[str, Any]:
@@ -1061,4 +1538,5 @@ class QoSGovernor:
             "aimd": aimd_snapshot,
             "circuits": self.circuit_breaker.snapshot(),
             "runtime_policy": self.runtime_policy_snapshot(),
+            "rerank_admission": await self.rerank_admission.snapshot_async(),
         }

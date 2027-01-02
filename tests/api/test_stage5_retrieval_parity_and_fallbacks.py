@@ -2,7 +2,7 @@
 # @Time    : 2026-12-24 23:25:00
 # @Author  : yangyuexiong
 # @File    : test_stage5_retrieval_parity_and_fallbacks.py
-"""PR #5 端到端 API 测试：Qdrant 单引擎全意图/多 Profile 检索、450ms 超时与故障降级、现行版本历史门控及 MCP 对等。"""
+"""PR #5 端到端 API 测试：Qdrant 单引擎全意图/多 Profile 检索、精排超时与故障降级、现行版本历史门控及 MCP 对等。"""
 
 import asyncio
 import json
@@ -336,12 +336,12 @@ def test_qdrant_single_track_retrieval_across_intents_and_profiles(isolated_db: 
 
 
 # ---------------------------------------------------------------------------
-# 4. Timeout (>450ms Reranker) & Qdrant / Embedding Fallback vs Strict 503
+# 4. Timeout (Slow Reranker) & Qdrant / Embedding Fallback vs Strict 503
 # ---------------------------------------------------------------------------
 
 
 def test_slow_reranker_timeout_and_qdrant_fallback_modes(isolated_db: Path) -> None:
-    """验证 >450ms 慢精排回退、Qdrant 不可用 503、allow_lexical_fallback=True 稀疏降级及 allow_lexical_fallback=False 严格 503。"""
+    """验证慢精排超时回退、Qdrant 不可用 503、allow_lexical_fallback=True 稀疏降级及 allow_lexical_fallback=False 严格 503。"""
     del isolated_db
     tenant_id = "tenant-fallback"
     kb_id = "kb-fallback"
@@ -351,7 +351,7 @@ def test_slow_reranker_timeout_and_qdrant_fallback_modes(isolated_db: Path) -> N
     app = create_ingest_app(BaseConfig(ENV="test", KB_OFFLINE_STRICT=True), vector_store=fake_vs)
 
     class _SlowRerankerTransport(httpx.AsyncBaseTransport):
-        """模拟 /v1/embeddings 正常返回但 /v1/rerank 超过 450ms 硬预算的远端网关。"""
+        """模拟 /v1/embeddings 正常返回但 /v1/rerank 超过配置超时预算的远端网关。"""
 
         async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
             if request.url.path.endswith("/embeddings"):
@@ -360,7 +360,7 @@ def test_slow_reranker_timeout_and_qdrant_fallback_modes(isolated_db: Path) -> N
                 texts = [str(raw_in)] if isinstance(raw_in, str) else [str(x) for x in raw_in]
                 data = [{"object": "embedding", "index": idx, "embedding": deterministic_unit_vector(txt, dim=1024)} for idx, txt in enumerate(texts)]
                 return httpx.Response(200, json={"object": "list", "data": data})
-            await asyncio.sleep(0.65)
+            await asyncio.sleep(0.55)
             return httpx.Response(200, json={"results": []})
 
     class _FailingEmbeddingTransport(httpx.AsyncBaseTransport):
@@ -384,10 +384,10 @@ def test_slow_reranker_timeout_and_qdrant_fallback_modes(isolated_db: Path) -> N
         assert doc_resp.status_code == 200
         doc_uid = doc_resp.json()["data"]["doc_uid"]
 
-        # 1. 慢 Cross-Encoder (>450ms) -> 节点 reranked 触发 on_unavailable: {use: amended}
+        # 1. 慢 Cross-Encoder 超过配置的 rerank_timeout_ms -> 节点 reranked 触发 on_unavailable: {use: amended}
         app.state.model_gateway = ModelGatewayClient(
             base_url="http://slow-rerank.internal",
-            rerank_timeout_ms=1000,
+            rerank_timeout_ms=200,
             transport=_SlowRerankerTransport(),
         )
         slow_resp = client.post(
@@ -407,7 +407,8 @@ def test_slow_reranker_timeout_and_qdrant_fallback_modes(isolated_db: Path) -> N
         stages = {st["node_id"]: st for st in slow_data["trace"]["stages"]}
         assert stages["reranked"]["status"] == "fallback"
         assert stages["reranked"]["detail"]["fallback_node"] == "amended"
-        assert any("reranked" in r for r in slow_data["_meta"]["degradation_reasons"])
+        assert stages["reranked"]["detail"]["reason"] == "remote_timeout"
+        assert any("reranked" in r and "remote_timeout" in r for r in slow_data["_meta"]["degradation_reasons"])
 
         # 2. Qdrant 整体故障（vector_store.healthy = False）-> 单轨 fail-closed 返回 503 (50310)
         app.state.model_gateway = DeterministicEmbeddingGateway()

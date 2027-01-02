@@ -51,6 +51,12 @@ class RetrieveIn(BaseModel):
         description="可选查询事实槽位键值对（供本体适用性算子按开放世界语义判定条款）",
         examples=[None],
     )
+    timeout_ms: int | None = Field(
+        default=None,
+        ge=1,
+        description="可选调用方请求截止时间预算（毫秒），可收紧但不可突破服务端 RETRIEVE_REQUEST_BUDGET_MS 上限",
+        examples=[None],
+    )
     debug_trace: bool = Field(
         default=False,
         description="是否返回逐算子耗时与融合明细的白盒诊断瀑布流",

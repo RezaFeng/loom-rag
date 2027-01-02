@@ -94,6 +94,8 @@ RETIRED = {
     "_anchor_recall_callback",
     "_handle_recall_anchor",
     "_MAX_REMOTE_RERANK_CANDIDATES",
+    "_MAX_REMOTE_RERANK_DOC_CHARS",
+    "HARD_RERANK_BUDGET_MS",
     "_extract_controlled_three_line_tables",
     "extract_table_grid_with_slanet",
     "reconstruct_native_digital_table_grid",
@@ -486,6 +488,9 @@ def test_no_retired_paths() -> None:
         ("app/services/evidence/search.py", "def _tag_value_matches(tags, target): return False"),
         ("app/services/evidence/search.py", "def _evaluate_dify_field_operator(val, op, exp): return False"),
         ("app/services/evidence/search.py", "def _matches_dify_metadata_condition(fields, cond): return True"),
+        ("app/integrations/model_gateway.py", "HARD_RERANK_BUDGET_MS = 450"),
+        ("app/integrations/__init__.py", "from app.integrations.model_gateway import HARD_RERANK_BUDGET_MS"),
+        ("app/retrieval/rerank_multihop.py", "_MAX_REMOTE_RERANK_DOC_CHARS = 1200"),
     ],
 )
 def test_reintroduced_paths_are_detected(path: str, source: str) -> None:

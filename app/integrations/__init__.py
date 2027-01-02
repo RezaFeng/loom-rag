@@ -5,10 +5,11 @@
 """外部基础设施客户端与共享算力 QoS 治理导出入口。"""
 
 from app.integrations.model_gateway import (
-    HARD_RERANK_BUDGET_MS,
+    DEFAULT_RERANK_TIMEOUT_MS,
     ModelGatewayClient,
     ModelGatewayError,
     ModelGatewayHTTPError,
+    ModelGatewayInvalidResponseError,
     ModelGatewayQoSRejectedError,
     ModelGatewayTimeoutError,
 )
@@ -29,8 +30,11 @@ from app.integrations.qos import (
     LeaseToken,
     QoSGovernor,
     QoSPriority,
+    RerankAdmissionController,
+    RerankAdmissionDecision,
     WeightedLeaseSemaphore,
     WindowedMinRttAimd,
+    compute_rerank_workload,
 )
 from app.integrations.storage import (
     RustFSClient,
@@ -55,8 +59,8 @@ from app.integrations.vector_store import (
 __all__ = [
     "ALLOWED_PAYLOAD_SCALAR_KEYS",
     "DEFAULT_DENSE_VECTOR_DIM",
+    "DEFAULT_RERANK_TIMEOUT_MS",
     "DENSE_VECTOR_NAME",
-    "HARD_RERANK_BUDGET_MS",
     "LUA_ACQUIRE_LEASE",
     "LUA_RELEASE_LEASE",
     "PG_EVIDENCE_TARGET_NAME",
@@ -73,11 +77,14 @@ __all__ = [
     "ModelGatewayClient",
     "ModelGatewayError",
     "ModelGatewayHTTPError",
+    "ModelGatewayInvalidResponseError",
     "ModelGatewayQoSRejectedError",
     "ModelGatewayTimeoutError",
     "QdrantHybridVectorStore",
     "QoSGovernor",
     "QoSPriority",
+    "RerankAdmissionController",
+    "RerankAdmissionDecision",
     "RustFSClient",
     "VectorCollectionTarget",
     "WeightedLeaseSemaphore",
@@ -85,6 +92,7 @@ __all__ = [
     "build_docpack_key",
     "build_parquet_key",
     "build_raw_key",
+    "compute_rerank_workload",
     "freeze_vector_contract",
     "normalize_tag_tokens",
     "qdrant_session",

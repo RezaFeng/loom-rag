@@ -36,6 +36,7 @@ from app.pipelines.contracts import (
     UnifiedDOM,
 )
 from app.pipelines.registry import global_operator_registry
+from app.utils.deadline import RequestDeadline
 
 PIPELINE_INPUT_NODE_ID = "__pipeline_input__"
 FALLBACK_INPUT_SLOT = "fallback_payload"
@@ -343,6 +344,75 @@ def _run_awaitable_sync(awaitable: Awaitable[Any], timeout_ms: int | None) -> An
     return asyncio.run(_driver())
 
 
+_RERANK_OUTER_GRACE_SECONDS = 0.05
+
+
+def _resolve_effective_node_timeout_seconds(
+    node: CompiledNode,
+    exec_context: dict[str, Any],
+) -> tuple[float | None, bool]:
+    """结合节点声明超时与请求级 ``RequestDeadline`` 计算有效超时秒数及是否已提前耗尽。"""
+    node_timeout_s = node.timeout_ms / 1000.0 if node.timeout_ms is not None else None
+    deadline = exec_context.get("request_deadline")
+
+    if node.op == "rank.cross_encoder@1.0.0":
+        # 精排算子内层已按 min(D - t_now - R_delivery, B_operator, B_node) 执行精确 wait_for；
+        # 外层安全兜底始终在内层有效上限之上保留固定宽限，确保内层先捕获超时并完成右删失与熔断记账。
+        inner_caps_s: list[float] = []
+        if node_timeout_s is not None:
+            inner_caps_s.append(node_timeout_s)
+        raw_op_timeout = exec_context.get("rerank_operator_timeout_ms")
+        if isinstance(raw_op_timeout, (int, float)) and not isinstance(raw_op_timeout, bool) and raw_op_timeout > 0:
+            inner_caps_s.append(float(raw_op_timeout) / 1000.0)
+        if isinstance(deadline, RequestDeadline):
+            reserve_ms = float(exec_context.get("retrieve_delivery_reserve_ms", 0.0) or 0.0)
+            inner_caps_s.append(deadline.remaining_seconds(reserve_ms=reserve_ms))
+        if not inner_caps_s:
+            return (None, False)
+        return (min(inner_caps_s) + _RERANK_OUTER_GRACE_SECONDS, False)
+
+    if not isinstance(deadline, RequestDeadline):
+        return (node_timeout_s, False)
+
+    if node.op == "evidence.pack@1.0.0":
+        remaining_total = deadline.remaining_seconds(reserve_ms=0.0)
+        if remaining_total <= 0.0:
+            return (node_timeout_s, False)
+        return (min(node_timeout_s, remaining_total) if node_timeout_s is not None else remaining_total, False)
+
+    if _is_fail_closed_node(node):
+        remaining_total = deadline.remaining_seconds(reserve_ms=0.0)
+        if remaining_total <= 0.0:
+            return (0.0, True)
+        return (min(node_timeout_s, remaining_total) if node_timeout_s is not None else remaining_total, False)
+
+    reserve_ms = float(exec_context.get("retrieve_delivery_reserve_ms", 0.0) or 0.0)
+    remaining_before_reserve = deadline.remaining_seconds(reserve_ms=reserve_ms)
+    if remaining_before_reserve <= 0.0:
+        if node.on_unavailable is not None:
+            return (0.0, True)
+        remaining_total = deadline.remaining_seconds(reserve_ms=0.0)
+        if remaining_total <= 0.0:
+            return (0.0, True)
+        return (min(node_timeout_s, remaining_total) if node_timeout_s is not None else remaining_total, False)
+
+    effective = min(node_timeout_s, remaining_before_reserve) if node_timeout_s is not None else remaining_before_reserve
+    return (effective, False)
+
+
+def _attach_rerank_diagnostics(node: CompiledNode, exec_context: dict[str, Any], detail: dict[str, Any]) -> None:
+    """将精排算子写入执行上下文的结构化诊断摘要附着到节点追踪详情。"""
+    if node.op != "rank.cross_encoder@1.0.0":
+        return
+    raw_diag = exec_context.get("_rerank_diagnostics")
+    if isinstance(raw_diag, dict) and raw_diag:
+        detail["rerank"] = {
+            key: raw_diag[key]
+            for key in ("window_size", "workload_score", "remaining_budget_ms", "predicted_ms", "actual_ms", "skip_reason")
+            if key in raw_diag
+        }
+
+
 def _raise_node_failure(node: CompiledNode, exc: Exception) -> None:
     """按既有错误码协议重抛或包装不可恢复节点异常。"""
     if isinstance(exc, CustomException):
@@ -442,19 +512,21 @@ class CompiledOperatorComponent:
         """在遵守 fail_closed 不可绕过前提下执行降级回退或抛出标准异常。"""
         duration_ms = round((time.perf_counter() - started_at) * 1000.0, 3)
         is_fail_closed = _is_fail_closed_node(self._node, exc)
+        structured_reason = str(getattr(exc, "reason", "") or str(exc) or type(exc).__name__)
         fallback = (
             None
             if is_fail_closed
             else _resolve_fallback_from_kwargs(
                 node=self._node,
                 kwargs=kwargs,
-                reason=str(exc) or type(exc).__name__,
+                reason=structured_reason,
                 error_type=type(exc).__name__,
                 duration_ms=duration_ms,
             )
         )
         if fallback is not None:
             fallback_output, stage_trace = fallback
+            _attach_rerank_diagnostics(self._node, self._exec_context, stage_trace.detail)
             span.set_attribute("status", stage_trace.status)
             span.set_attribute("degraded", True)
             span.set_status(Status(StatusCode.OK))
@@ -464,7 +536,7 @@ class CompiledOperatorComponent:
         span.set_attribute("status", "error")
         span.set_attribute("fail_closed", is_fail_closed)
         span.record_exception(exc)
-        span.set_status(Status(StatusCode.ERROR, str(exc) or type(exc).__name__))
+        span.set_status(Status(StatusCode.ERROR, structured_reason))
         _raise_node_failure(self._node, exc)
         return {"payload": None}
 
@@ -533,10 +605,16 @@ class CompiledOperatorComponent:
             semaphore = _get_operator_semaphore(self._node.op, _resolve_node_max_concurrency(self._node))
             is_async = _is_async_handler(handler)
 
+            node_params = (
+                {**self._node.params, "_node_timeout_ms": self._node.timeout_ms}
+                if self._node.op == "rank.cross_encoder@1.0.0" and self._node.timeout_ms is not None
+                else self._node.params
+            )
+
             async def _invoke_handler() -> Any:
                 if is_async:
-                    return await handler(node_input, self._node.params, self._exec_context)
-                raw_result = await asyncio.to_thread(handler, node_input, self._node.params, self._exec_context)
+                    return await handler(node_input, node_params, self._exec_context)
+                raw_result = await asyncio.to_thread(handler, node_input, node_params, self._exec_context)
                 if inspect.isawaitable(raw_result):
                     return await raw_result
                 return raw_result
@@ -547,21 +625,26 @@ class CompiledOperatorComponent:
                 async with semaphore:
                     return await _invoke_handler()
 
+            effective_timeout_s, pre_exhausted = _resolve_effective_node_timeout_seconds(self._node, self._exec_context)
             try:
-                if self._node.timeout_ms is not None:
-                    output = await asyncio.wait_for(_invoke_guarded(), timeout=self._node.timeout_ms / 1000.0)
+                if pre_exhausted:
+                    raise TimeoutError("deadline_exhausted")
+                if effective_timeout_s is not None:
+                    output = await asyncio.wait_for(_invoke_guarded(), timeout=effective_timeout_s)
                 else:
                     output = await _invoke_guarded()
             except _RECOVERABLE_NODE_ERRORS as exc:
                 return self._handle_recoverable_error(exc, kwargs, started_at, span)
 
             duration_ms = round((time.perf_counter() - started_at) * 1000.0, 3)
+            stage_detail = summarize_stage_output(output)
+            _attach_rerank_diagnostics(self._node, self._exec_context, stage_detail)
             stage_trace = PipelineStageTrace(
                 node_id=self._node.node_id,
                 op=self._node.op,
                 duration_ms=duration_ms,
                 status="ok",
-                detail=summarize_stage_output(output),
+                detail=stage_detail,
             )
             span.set_attribute("status", "ok")
             span.set_status(Status(StatusCode.OK))

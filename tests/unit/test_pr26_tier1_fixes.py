@@ -4,10 +4,11 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any
 
+import httpx
 from sqlalchemy import select
 
 from app.core.enums import (
@@ -122,21 +123,17 @@ def test_rerank_cross_encoder_and_local_score_avoid_duplicate_prefix() -> None:
     hit = RecallHit(chunk=chunk, score=0.5, channel="dbsf")
     observed_docs: list[str] = []
 
-    class _CaptureGateway(ModelGatewayClient):
-        def __init__(self) -> None:
-            super().__init__(base_url="http://capture-rerank.local")
-
-        async def post_json(self, path: str, *, payload: dict[str, Any], timeout_seconds: float | None = None) -> dict[str, Any]:
-            del path, timeout_seconds
-            observed_docs.extend(str(doc) for doc in payload["documents"])
-            return {"results": [{"index": 0, "relevance_score": 0.91}]}
+    def _capture_handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content.decode("utf-8"))
+        observed_docs.extend(str(doc) for doc in payload["documents"])
+        return httpx.Response(200, json={"results": [{"index": 0, "relevance_score": 0.91}]})
 
     asyncio.run(
         rerank_cross_encoder(
             QueryPlan(raw_query="deduplicated evidence passages", expanded_terms=[]),
             [hit],
             limit=5,
-            model_gateway=_CaptureGateway(),
+            model_gateway=ModelGatewayClient(base_url="http://capture-rerank.local", transport=httpx.MockTransport(_capture_handler)),
         ),
     )
     assert len(observed_docs) == 1

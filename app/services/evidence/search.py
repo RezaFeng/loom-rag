@@ -72,6 +72,7 @@ from app.services.vocabulary.concepts import (
     load_concept_nodes_and_seeds,
     recall_chunks_by_concepts,
 )
+from app.utils.deadline import RequestDeadline
 from app.utils.tag_filter_ops import matches_boolean_tag_filters
 
 
@@ -930,11 +931,13 @@ async def _resolve_online_query_dense_vector(
     embedding_model: str,
     query_instruction: str = "",
     expected_dim: int = DEFAULT_DENSE_VECTOR_DIM,
+    request_deadline: RequestDeadline | None = None,
+    reserve_delivery_ms: float = 0.0,
 ) -> tuple[list[float] | None, str | None]:
-    """以 P0_ONLINE 优先级生成查询稠密向量，支持非对称查询指令前缀与维度一致性校验（PR14-AC06）。
+    """以 P0_ONLINE 优先级生成查询稠密向量，遵循统一请求级 ``RequestDeadline``（零 1.5s 硬封顶）。
 
-    当向量接口超时、熔断、异常或返回维度与契约不符时记录降级原因并返回 ``None``，
-    使在线检索在方案允许时平滑降级为 Qdrant 稀疏向量与 PG 文号锚点词法召回。
+    当剩余预算耗尽、向量接口超时、熔断、异常或返回维度与契约不符时记录降级原因并返回 ``None``，
+    使在线检索在方案允许时平滑降级为 Qdrant 稀疏词法召回。
     """
     if model_gateway is None or not model_gateway.base_url.strip():
         return (None, None)
@@ -943,16 +946,27 @@ async def _resolve_online_query_dense_vector(
     if not cleaned_query:
         return (None, None)
 
+    read_cap = max(0.05, float(model_gateway.read_timeout_seconds))
+    if request_deadline is not None:
+        remaining = request_deadline.remaining_seconds(reserve_ms=reserve_delivery_ms)
+        if remaining <= 0.0:
+            return (None, "query_embedding_skipped:deadline_exhausted")
+        online_timeout = min(remaining, read_cap)
+    else:
+        online_timeout = read_cap
+
     embedding_input = f"{query_instruction}{cleaned_query}" if query_instruction.strip() else cleaned_query
-    online_timeout = min(max(0.05, float(model_gateway.read_timeout_seconds)), 1.5)
     try:
-        response = await model_gateway.embeddings(
-            payload={
-                "model": embedding_model or "embedding-default",
-                "input": [embedding_input],
-            },
-            priority=QoSPriority.P0_ONLINE,
-            timeout_seconds=online_timeout,
+        response = await asyncio.wait_for(
+            model_gateway.embeddings(
+                payload={
+                    "model": embedding_model or "embedding-default",
+                    "input": [embedding_input],
+                },
+                priority=QoSPriority.P0_ONLINE,
+                timeout_seconds=online_timeout,
+            ),
+            timeout=online_timeout,
         )
         vector = _parse_single_embedding_response(response)
         if vector is None:
@@ -1014,12 +1028,15 @@ async def execute_retrieval(
     synonyms: dict[str, list[str]] | None = None,
     include_advisory_synonyms: bool = False,
     query_facts: dict[str, Any] | None = None,
+    caller_timeout_ms: int | float | None = None,
+    request_deadline: RequestDeadline | None = None,
     storage_client: RustFSClient | None = None,
     vector_store: HybridVectorStore | None = None,
     model_gateway: ModelGatewayClient | None = None,
     settings: BaseConfig | None = None,
 ) -> dict[str, Any]:
     """执行 Qdrant 单引擎双路检索、PG kb_chunk_evidences 锚点/回读与 O(K) 可见性门控、策略驱动修订置顶与双层引用打包。"""
+    request_started_at = time.monotonic()
     if authorized_kb_ids is not None:
         intersect_authorized_kbs(authorized_kb_ids=authorized_kb_ids, default_kb_id=kb_id)
 
@@ -1136,6 +1153,36 @@ async def execute_retrieval(
 
         ensure_builtin_operators_registered()
         compiled = compile_pipeline(resolve_pipeline_reference(profile_definition, expected_kind="retrieve"))
+
+        service_budget_ms = max(1, int(getattr(cfg, "RETRIEVE_REQUEST_BUDGET_MS", 3000)))
+        reserve_delivery_ms = max(0, int(getattr(cfg, "RETRIEVE_DELIVERY_RESERVE_MS", 120)))
+        cfg_rerank_timeout_ms = max(1, int(getattr(cfg, "MODEL_RERANK_TIMEOUT_MS", 1500)))
+        rerank_window_size = max(1, min(64, int(getattr(cfg, "MODEL_RERANK_WINDOW_SIZE", 24))))
+        rerank_max_pair_tokens = max(69, int(getattr(cfg, "MODEL_RERANK_MAX_PAIR_TOKENS", 512)))
+        rerank_max_query_tokens = max(1, int(getattr(cfg, "MODEL_RERANK_MAX_QUERY_TOKENS", 128)))
+        gw_rerank_timeout_ms = getattr(active_model_gateway, "rerank_timeout_ms", None)
+        effective_rerank_timeout_ms = (
+            min(cfg_rerank_timeout_ms, max(1, int(gw_rerank_timeout_ms)))
+            if isinstance(gw_rerank_timeout_ms, int) and not isinstance(gw_rerank_timeout_ms, bool) and gw_rerank_timeout_ms > 0
+            else cfg_rerank_timeout_ms
+        )
+        rerank_node_timeouts = [node.timeout_ms for node in compiled.nodes.values() if node.op == "rank.cross_encoder@1.0.0" and node.timeout_ms is not None]
+        if rerank_node_timeouts:
+            effective_rerank_timeout_ms = min(effective_rerank_timeout_ms, min(rerank_node_timeouts))
+
+        if request_deadline is not None:
+            active_deadline = request_deadline.tighten(
+                service_budget_ms=float(service_budget_ms),
+                profile_budget_ms=float(compiled.timeout_ms) if compiled.timeout_ms is not None else None,
+                caller_timeout_ms=float(caller_timeout_ms) if caller_timeout_ms is not None else None,
+            )
+        else:
+            active_deadline = RequestDeadline.from_budgets(
+                service_budget_ms=float(service_budget_ms),
+                profile_budget_ms=float(compiled.timeout_ms) if compiled.timeout_ms is not None else None,
+                caller_timeout_ms=float(caller_timeout_ms) if caller_timeout_ms is not None else None,
+                started_at=request_started_at,
+            )
 
         normalized_tag_filters = list(tag_filters or [])
         db_lock = asyncio.Lock()
@@ -1322,6 +1369,8 @@ async def execute_retrieval(
                 embedding_model=embedding_model,
                 query_instruction=query_instruction,
                 expected_dim=embedding_dim,
+                request_deadline=active_deadline,
+                reserve_delivery_ms=float(reserve_delivery_ms),
             )
             if query_dense_vector is None and not vector_target.allow_lexical_fallback:
                 raise CustomException(
@@ -1371,6 +1420,12 @@ async def execute_retrieval(
                 "seed_concept_uids": seed_concept_uids,
                 "concept_recall_port": _concept_recall_port,
                 "applicability_rules_port": _applicability_rules_port,
+                "request_deadline": active_deadline,
+                "retrieve_delivery_reserve_ms": float(reserve_delivery_ms),
+                "rerank_window_size": rerank_window_size,
+                "rerank_max_pair_tokens": rerank_max_pair_tokens,
+                "rerank_max_query_tokens": rerank_max_query_tokens,
+                "rerank_operator_timeout_ms": float(effective_rerank_timeout_ms),
             }
             if exclude_builds:
                 ctx["_exclude_build_uids"] = list(exclude_builds)
@@ -1508,10 +1563,14 @@ async def execute_retrieval(
             "degraded": degraded,
             "degradation_reasons": degradation_reasons,
             "stage_latencies_ms": stage_latencies_ms,
+            "request_budget_ms": round(active_deadline.budget_ms, 3),
             "validation": dict(evidence_set.validation_summary),
             "visibility_gate_retried": visibility_gate_retried,
             "excluded_stale_builds": excluded_stale_builds_count,
         }
+        raw_rerank_diagnostics = exec_context.get("_rerank_diagnostics")
+        if isinstance(raw_rerank_diagnostics, dict) and raw_rerank_diagnostics:
+            meta_payload["rerank"] = dict(raw_rerank_diagnostics)
         raw_applicability_summary = exec_context.get("_applicability_summary")
         if isinstance(raw_applicability_summary, dict):
             meta_payload["applicability"] = dict(raw_applicability_summary)
@@ -1554,6 +1613,7 @@ async def execute_retrieval(
                 "stages": [stage.to_dict() for stage in traces],
                 "fusion_metrics": dict(raw_fusion_metrics) if isinstance(raw_fusion_metrics, dict) else {},
                 "multihop_terms": [str(term) for term in raw_multihop_terms] if isinstance(raw_multihop_terms, list) else [],
+                **({"rerank_diagnostics": dict(raw_rerank_diagnostics)} if isinstance(raw_rerank_diagnostics, dict) and raw_rerank_diagnostics else {}),
                 **({"ontology_metrics": dict(raw_ontology_metrics)} if isinstance(raw_ontology_metrics, dict) else {}),
             }
         return response

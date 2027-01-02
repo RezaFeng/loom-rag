@@ -568,7 +568,12 @@ async def _run_pr09_ac03() -> None:
 
             settings_with_reranker = _make_settings(db_name=db_name, model_gateway_url="http://mock-model")
             async with httpx.AsyncClient(transport=httpx.MockTransport(_timeout_rerank_transport), base_url="http://mock-model") as mock_http:
-                slow_rerank_gw = ModelGatewayClient(base_url="http://mock-model", client=mock_http, read_timeout_seconds=1.5)
+                slow_rerank_gw = ModelGatewayClient(
+                    base_url="http://mock-model",
+                    client=mock_http,
+                    read_timeout_seconds=1.5,
+                    rerank_timeout_ms=250,
+                )
                 rerank_deg_res = await execute_retrieval(
                     db,
                     tenant_id=tenant_id,
