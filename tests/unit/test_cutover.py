@@ -109,6 +109,8 @@ RETIRED = {
     "DifyRetrievalIn",
     "DifyRecordOut",
     "DifyRetrievalOut",
+    "_resolve_target_kb_ids",
+    "surviving_host_uids",
 }
 WORKER_ENTRIES = {"execute_claimed_ingest_run", "execute_ingest_job", "run_ingest_task"}
 
@@ -491,6 +493,8 @@ def test_no_retired_paths() -> None:
         ("app/integrations/model_gateway.py", "HARD_RERANK_BUDGET_MS = 450"),
         ("app/integrations/__init__.py", "from app.integrations.model_gateway import HARD_RERANK_BUDGET_MS"),
         ("app/retrieval/rerank_multihop.py", "_MAX_REMOTE_RERANK_DOC_CHARS = 1200"),
+        ("app/services/mcp_service.py", "def _resolve_target_kb_ids(requested_kb_ids): return []"),
+        ("app/services/mcp_service.py", "surviving_host_uids: set[str] = set()"),
     ],
 )
 def test_reintroduced_paths_are_detected(path: str, source: str) -> None:

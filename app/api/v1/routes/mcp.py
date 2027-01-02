@@ -33,11 +33,12 @@ async def mcp_streamable_http_endpoint(
     vector_store = getattr(request.app.state, "vector_store", None)
     model_gateway = getattr(request.app.state, "model_gateway", None)
 
-    effective_kb_id, effective_authorized_kb_ids = resolve_mcp_request_kb_scope(
+    connection_scope = resolve_mcp_request_kb_scope(
         default_kb_id=scope.kb_id,
         authorized_kb_ids=scope.authorized_kb_ids,
         auth_mode=settings.AUTH_MODE,
         has_explicit_authorized_header="x-authorized-kb-ids" in request.headers,
+        has_explicit_single_kb=scope.explicit_single_kb,
         query_kb_id=request.query_params.get("kb_id"),
         query_kb_ids=request.query_params.get("kb_ids"),
     )
@@ -47,9 +48,10 @@ async def mcp_streamable_http_endpoint(
         scope=request.scope,
         raw_body=raw_body,
         tenant_id=scope.tenant_id,
-        kb_id=effective_kb_id,
-        authorized_kb_ids=effective_authorized_kb_ids,
+        kb_id=connection_scope.default_kb_id,
+        authorized_kb_ids=connection_scope.authorized_kb_ids,
         allow_historical=scope.allow_historical,
+        connection_scope=connection_scope,
         principal_id=scope.principal_id,
         storage_client=storage_client,
         vector_store=vector_store,

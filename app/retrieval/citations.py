@@ -5,6 +5,7 @@
 """双通道证据与溯源引用装配器（可见性门控、出处完整性、Token 预算与短锚点打包）。"""
 
 import re
+from collections.abc import Mapping
 from dataclasses import replace
 from typing import Any
 
@@ -170,7 +171,8 @@ def validate_and_pack_evidence(
     *,
     top_k: int = 8,
     max_tokens: int = 3500,
-    visibility_map: dict[str, DocVisibilitySnapshot] | None = None,
+    visibility_map: Mapping[str, DocVisibilitySnapshot] | None = None,
+    composite_visibility_map: Mapping[tuple[str, str, str], DocVisibilitySnapshot] | None = None,
     enforce_current_version: bool = True,
     enforce_source_required: bool = True,
     include_abolished: bool = False,
@@ -182,7 +184,8 @@ def validate_and_pack_evidence(
         hits: 待打包候选命中列表。
         top_k: 最终输出证据条数上限。
         max_tokens: 证据正文总 Token 预算上限（至少放行 1 条合法证据）。
-        visibility_map: 可选文档当前可见性快照映射表（键为 ``doc_uid``）。
+        visibility_map: 单库文档可见性快照映射表（键为 ``doc_uid``）。
+        composite_visibility_map: 跨库复合键文档可见性快照映射表（键为 ``(tenant_id, kb_id, doc_uid)``）。
         enforce_current_version: 是否强制校验文档当前有效版本、生效构建及生命周期状态。
         enforce_source_required: 是否强制校验 ``doc_uid``、``build_uid``、``chunk_uid`` 与 ``page_start >= 1``。
         include_abolished: 是否请求包含已废止文档。
@@ -203,14 +206,18 @@ def validate_and_pack_evidence(
     dropped_duplicate = 0
 
     validated: list[tuple[RecallHit, str, list[dict[str, Any]], int]] = []
-    seen_keys: set[tuple[str, int, str, str]] = set()
+    seen_keys: set[tuple[str, str, str, int, str, str]] = set()
 
     for hit in hits:
         chunk = hit.chunk
         lifecycle_status = DocumentLifecycleStatus.ACTIVE.value
 
-        if visibility_map is not None:
-            snapshot = visibility_map.get(chunk.doc_uid)
+        if composite_visibility_map is not None or visibility_map is not None:
+            snapshot = (
+                composite_visibility_map.get((chunk.tenant_id, chunk.kb_id, chunk.doc_uid))
+                if composite_visibility_map is not None
+                else (visibility_map.get(chunk.doc_uid) if visibility_map is not None else None)
+            )
             if snapshot is None:
                 dropped_missing_doc += 1
                 continue
@@ -235,7 +242,7 @@ def validate_and_pack_evidence(
                 dropped_missing_source += 1
                 continue
 
-        dedup_key = (chunk.doc_uid, chunk.doc_version, chunk.build_uid, chunk.chunk_uid)
+        dedup_key = (chunk.tenant_id, chunk.kb_id, chunk.doc_uid, chunk.doc_version, chunk.build_uid, chunk.chunk_uid)
         if dedup_key in seen_keys:
             dropped_duplicate += 1
             continue
@@ -249,15 +256,16 @@ def validate_and_pack_evidence(
     protected_tier = [entry for entry in validated if entry[0].protected and not entry[0].is_amendment]
     ordinary_tier = [entry for entry in validated if not entry[0].is_amendment and not entry[0].protected]
 
-    # 将每条修订块与其配对的受保护宿主块紧邻成对排列，避免多修订单场景在 top_k/预算裁剪时出现孤立修订单。
+    # 将每条修订块与其配对的同库受保护宿主块紧邻成对排列，避免多修订单或跨库同名 doc_uid 场景出现错配。
     paired_protected_indices: set[int] = set()
     paired_priority: list[tuple[RecallHit, str, list[dict[str, Any]], int]] = []
     for amend_entry in amendment_tier:
         paired_priority.append(amend_entry)
         host_uid = amend_entry[0].amendment_of_doc_uid
+        amend_kb_id = amend_entry[0].chunk.kb_id
         if host_uid:
             for p_idx, prot_entry in enumerate(protected_tier):
-                if p_idx not in paired_protected_indices and prot_entry[0].chunk.doc_uid == host_uid:
+                if p_idx not in paired_protected_indices and prot_entry[0].chunk.kb_id == amend_kb_id and prot_entry[0].chunk.doc_uid == host_uid:
                     paired_priority.append(prot_entry)
                     paired_protected_indices.add(p_idx)
                     break
@@ -339,6 +347,7 @@ def validate_and_pack_evidence(
             {
                 "ref_id": ref_id,
                 "anchor": anchor,
+                "kb_id": chunk.kb_id,
                 "chunk_uid": chunk.chunk_uid,
                 "doc_uid": chunk.doc_uid,
                 "doc_title": chunk.doc_title,
@@ -361,6 +370,7 @@ def validate_and_pack_evidence(
             {
                 "ref_id": ref_id,
                 "anchor": anchor,
+                "kb_id": chunk.kb_id,
                 "chunk_uid": chunk.chunk_uid,
                 "doc_uid": chunk.doc_uid,
                 "doc_version": chunk.doc_version,
