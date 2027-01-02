@@ -38,7 +38,10 @@ try:
     from scripts.benchmarks.colab_flagship.ocr_error_attribution import (
         FURNITURE_BLOCK_KINDS,
         TABLE_BLOCK_KINDS,
+        OcrErrorAttribution,
+        aggregate_ocr_attributions,
         assert_complete_ocr_run,
+        attribute_ocr_errors,
         compute_three_view_ocr_metrics,
         extract_html_tables,
         group_by_source_page_id,
@@ -55,7 +58,10 @@ except ModuleNotFoundError:
     from ocr_error_attribution import (  # type: ignore[no-redef]
         FURNITURE_BLOCK_KINDS,
         TABLE_BLOCK_KINDS,
+        OcrErrorAttribution,
+        aggregate_ocr_attributions,
         assert_complete_ocr_run,
+        attribute_ocr_errors,
         compute_three_view_ocr_metrics,
         extract_html_tables,
         group_by_source_page_id,
@@ -337,8 +343,9 @@ def _score_gt_pages(
             headers=fg_auth["auth_headers"],
         )["data"]
     rows: list[dict[str, Any]] = []
+    loom_attrs: list[OcrErrorAttribution] = []
 
-    async def _ocr_loom(img_b: bytes, mime: str) -> tuple[str, str, list[str], float, str | None, float, float, bool, bool]:
+    async def _ocr_loom(img_b: bytes, mime: str) -> tuple[str, str, list[str], list[Any], float, str | None, float, float, bool, bool]:
         t0 = time.perf_counter()
         try:
             res, skew_angle, needs_deskew, has_red_seal = await recognize_page_with_production_probes(reg, img_b, page_no=1, mime_type=mime)
@@ -347,6 +354,7 @@ def _score_gt_pages(
                 pred_body,
                 pred_all,
                 pred_tables,
+                list(res.blocks),
                 round(time.perf_counter() - t0, 2),
                 None,
                 round(float(res.confidence), 4),
@@ -355,7 +363,7 @@ def _score_gt_pages(
                 has_red_seal,
             )
         except Exception as exc:  # noqa: BLE001
-            return "", "", [], round(time.perf_counter() - t0, 2), f"{type(exc).__name__}: {exc}", 0.0, 0.0, False, False
+            return "", "", [], [], round(time.perf_counter() - t0, 2), f"{type(exc).__name__}: {exc}", 0.0, 0.0, False, False
 
     active_keys = [k for s, k in (("loom", "loom_pr27"), ("ragflow", "ragflow_deepdoc"), ("fastgpt", "fastgpt_pdf")) if s in systems]
     for i, pi in enumerate(pages_info, 1):
@@ -379,7 +387,7 @@ def _score_gt_pages(
         }
         parts: list[str] = []
         if "loom" in systems and reg is not None:
-            l_body, l_all, l_tbls, l_s, l_err, l_conf, skew_deg, deskew_flag, seal_flag = asyncio.run(_ocr_loom(img_bytes, mime))
+            l_body, l_all, l_tbls, l_blocks, l_s, l_err, l_conf, skew_deg, deskew_flag, seal_flag = asyncio.run(_ocr_loom(img_bytes, mime))
             views = compute_three_view_ocr_metrics(
                 gt_body_text=gt_body,
                 pred_body_text=l_body,
@@ -388,6 +396,14 @@ def _score_gt_pages(
                 gt_tables=gt_tables,
                 pred_tables=l_tbls,
             )
+            attr = attribute_ocr_errors(
+                gt_body,
+                l_blocks,
+                gt_tables=gt_tables,
+                pred_tables=l_tbls,
+                gt_furniture_text=str(pi.get("gt_furniture_text") or ""),
+            )
+            loom_attrs.append(attr)
             row["loom_pr27"] = {
                 "s": l_s,
                 **views,
@@ -398,6 +414,7 @@ def _score_gt_pages(
                 "skew_angle": skew_deg,
                 "needs_deskew": deskew_flag,
                 "has_red_seal": seal_flag,
+                "attribution": attr.to_dict(),
                 "error": l_err,
             }
             parts.append(f"loom:{l_s}s/body={views['body_only_1_ned']}/all={views['all_content_1_ned']}")
@@ -484,6 +501,7 @@ def _score_gt_pages(
         "overall": {k: _agg_sys(k, rows) for k in active_keys},
         "by_category": by_cat,
         "source_page_grouped": source_grouped,
+        "error_attribution": {"loom_pr27": aggregate_ocr_attributions(loom_attrs)} if "loom" in systems else {},
         "pages": rows,
         "_manifest_pages": [
             {

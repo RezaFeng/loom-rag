@@ -26,7 +26,9 @@
 | [`bootstrap_fastgpt.py`](../../scripts/benchmarks/colab_flagship/bootstrap_fastgpt.py) | 初始化 `FastGPT v4.18.4` MongoDB `ai_models`、`ai_default_models`（`catalogRevision: 3`）和 `personal` OpenAPI key 至 `fastgpt_auth.json` | 纵向 |
 | [`run_retrieval_3way.py`](../../scripts/benchmarks/colab_flagship/run_retrieval_3way.py) | Suites 1–6 文本检索评测；SHA-256 指纹绑定 `.npz` 向量缓存、PR35 等价查询锚定连续选窗与 5 类精排状态计数；通过 `--systems loom`（横向）或 `--systems loom,ragflow,fastgpt`（纵向）切换；支持 `--skip-existing` 断点续跑 | 横向 + 纵向 |
 | [`run_ocr_vision_3way.py`](../../scripts/benchmarks/colab_flagship/run_ocr_vision_3way.py) | Suites 7、8a、8b、9（ViDoRe TAT-DQA、OmniDocBench v1.5、Real5-OmniDocBench 5 类真实退化扫描件、三栈资源快照）；接入生产歪斜/红章探针、三视图分离指标、同源页面分组与严格非零退出门禁；同步导出 `vision_manifest.json` 与 `vidore_manifest.json` | 横向 + 纵向 |
-| [`run_loom_vlm_ablation.py`](../../scripts/benchmarks/colab_flagship/run_loom_vlm_ablation.py) | 在 `loom-rag` venv 内通过真实 `VisionProviderRegistry.from_settings(cfg).recognize_page(...)` 接入生产歪斜/红章探针，端到端测试 `PaddleOCR-VL-1.8`（`POST /layout-parsing`）与 `MinerU2.5-Pro`（OpenAI `/v1` `aio_two_step_extract`）；输出三视图分离指标、同源页面分组并执行严格非零退出门禁 | 横向 |
+| [`run_loom_vlm_ablation.py`](../../scripts/benchmarks/colab_flagship/run_loom_vlm_ablation.py) | 在 `loom-rag` venv 内通过真实 `VisionProviderRegistry.from_settings(cfg).recognize_page(...)` 接入生产歪斜/红章探针，端到端测试 `PaddleOCR-VL-1.8`（`POST /layout-parsing`）与 `MinerU2.5-Pro`（OpenAI `/v1` `aio_two_step_extract`）；输出三视图分离指标、同源页面分组、6 类归因并执行严格非零退出门禁 | 横向 |
+| [`run_unseen_scanned_generalization.py`](../../scripts/benchmarks/colab_flagship/run_unseen_scanned_generalization.py) | 在 5 套与锁定集零重叠的公开扫描/拍照/多语种表格基准（异源 Real5、FUNSD、OmniAI PHOTO/LOW_QUALITY 排除 CAPTCHA、ViDoRe DocVQA、ViDoRe TabFQuAD）上对 `cpu` / `paddleocr` / `mineru` 执行同清单泛化对照 | 横向 |
+| [`start_paddleocr_vl_server.sh`](../../scripts/benchmarks/colab_flagship/start_paddleocr_vl_server.sh) | 导出官方 `PaddleOCR-VL-1.8.yaml` 并强制开启 `use_doc_preprocessor: True`（初始化 `PP-LCNet_x1_0_doc_ori` + `UVDoc`），启动 `:8118` `/layout-parsing` 服务并等待就绪，避免生产歪斜探针传 `useDocUnwarping: True` 时触发 PaddleX 500 | 横向 |
 | [`ocr_error_attribution.py`](../../scripts/benchmarks/colab_flagship/ocr_error_attribution.py) | 数据集无关 6 类 OCR 错误归因器、规范 HTML 表格树编辑距离 `compute_html_table_teds`、三视图指标、同源页面分组 `group_by_source_page_id` 与严格完成门禁 `assert_complete_ocr_run`（提供纯函数与 CLI 入口） | 横向 + 诊断 |
 | [`mineru_openai_server.py`](../../scripts/benchmarks/colab_flagship/mineru_openai_server.py) | `opendatalab/MinerU2.5-Pro-2605-1.2B` 的 OpenAI 兼容 `/v1/chat/completions` 服务（FP16/BF16 CUDA，保留 MinerU 特殊 token，支持 `no_repeat_ngram_size` 与 `repetition_penalty`，免 Colab T4 上编译 vLLM） | 横向 |
 | [`eval_vidore_helper.py`](../../scripts/benchmarks/colab_flagship/eval_vidore_helper.py) | 在 `loom-rag` venv 内将任意解析器产出的 ViDoRe 页面文本写入 Qdrant 并统一执行混合检索 + 严格双射校验精排评分 | 横向 |
@@ -57,7 +59,8 @@
 3. **长文本与截断追踪**：`gpu_model_server.py` 对 `embedding` 开启 `max_length=8192`、对 `rerank` 开启 `max_length=2048`，并按长度排序动态分批，返回 `truncated_count` 用于监控长文档精排截断率。
 4. **`/v1/rerank` 必须默认返回 `[0, 1]` 归一化概率（`normalize=True`）**：Jina / Cohere 标准重排协议返回 `[0.0, 1.0]` 概率。若直接返回 BGE 原始负 logit（如 `-11..+5`），FastGPT `v4.18.4` 会过滤负分候选导致大批空结果（实测 MultiHop-RAG 中 `117/500` 题返回空结果、`nDCG@10` 虚假跌至 `0.4844`），RAGFlow 的 `Recall@40` 也会被误伤截断。
 5. **`PaddleOCR-VL-1.8` 部署与协议细节**：
-   - 生产对接优先部署官方完整产线：`paddlex --serve --pipeline PaddleOCR-VL-1.8 --host 127.0.0.1 --port 8118 --device gpu:0`（`paddlex==3.8.0` / `paddleocr==3.8.0` / `paddle==3.2.1`，内置 `PP-DocLayoutV4` + `PaddleOCR-VL-1.8-0.9B`，暴露 `POST /layout-parsing`），避免绕过版面检测与切块直接对整页发 `"OCR:"`（实测完整产线在复杂页上快 5.3 倍、F1 翻倍）。
+   - 生产对接优先部署官方完整产线，且**必须**使用 [`start_paddleocr_vl_server.sh`](../../scripts/benchmarks/colab_flagship/start_paddleocr_vl_server.sh)（先导出 `PaddleOCR-VL-1.8.yaml` 并将 `use_doc_preprocessor: False` 改为 `True` 后再运行 `paddlex --serve --pipeline <yaml> --host 127.0.0.1 --port 8118 --device gpu:0`）。原因：默认 `PaddleOCR-VL-1.8.yaml` 关闭 `use_doc_preprocessor`，而生产 `PaddleOCRProvider` 在 CPU 歪斜探针检出 `needs_deskew=True` 时会随请求传 `useDocUnwarping: True`，未初始化 `DocPreprocessor`（`PP-LCNet_x1_0_doc_ori` + `UVDoc`）会导致 PaddleX 直接返回 HTTP 500（`Set use_doc_preprocessor, but the models for doc preprocessor are not initialized.`）。
+   - 在 15 GiB Tesla T4 上跑完大规模向量化（如 `LeCaRDv2/full` 4.2 万块）后，`:8090` 的 PyTorch CUDA allocator 可能驻留约 `2.6 GiB` 缓存显存（`~4.9 GiB`）；启动 `:8118` 前应先重启一次 `:8090` 释放至 `~2.3 GiB`，避免与 `PaddleOCR-VL-1.8` + `DocPreprocessor` 叠加逼近 15 GiB 上限。
    - 若直接用 `transformers 5.24.1` 加载 `PaddleOCR-VL-1.8`，须使用 `trust_remote_code=False`（原生内置 `PaddleOCRVLForConditionalGeneration` 才正确维护 KV-cache）。
 6. **`VisionPageResult` 评测取文口径**：`plain_text()` 默认跳过 `blk.kind == "table"`（正式入库时表格另存结构化表块）。在 OCR 质量与 ViDoRe 端到端检索对照中，VLM SPI 评测脚本统一提取全部非失败、非 `furniture` 块（含表格），确保表格内容参与评估且记录 `exact_bbox_pages`（匹配 `BBoxPrecision.EXACT_ELEMENT.value == "PrecExactElement"`）。
 7. **FastGPT `next-server` 进程名与 RSS 统计**：FastGPT `v4.18.4` standalone 在 `ps` 中的进程名为 `next-server (v16.4.6)` 而非 `projects/app/server.js`，早期快照 `s9_resources_3way.json` 将 `fastgpt_app` 计为 `0.0`，实测真实 RSS 为 `2,183.0 MiB`（全栈真实总计 `3,629.4 MiB`）。仓库 `run_ocr_vision_3way.py` 已修正匹配规则。
@@ -120,9 +123,8 @@ curl -fsS http://127.0.0.1:6333/readyz
 /content/loom-rag/.venv/bin/python -u scripts/benchmarks/colab_flagship/run_ocr_vision_3way.py \
   --systems loom --results-dir /content/results
 
-# 步骤 2A：启动官方 PaddleOCR-VL-1.8 完整产线（隔离 venv，:8118）并跑 Stage A
-/content/paddle_venv/bin/paddlex --serve --pipeline PaddleOCR-VL-1.8 \
-  --host 127.0.0.1 --port 8118 --device gpu:0 > /content/logs/paddle_serve.log 2>&1 &
+# 步骤 2A：启动官方 PaddleOCR-VL-1.8 完整产线（自动开启 use_doc_preprocessor: True，隔离 venv，:8118）并跑 Stage A
+bash scripts/benchmarks/colab_flagship/start_paddleocr_vl_server.sh
 /content/loom-rag/.venv/bin/python -u scripts/benchmarks/colab_flagship/run_loom_vlm_ablation.py \
   --models paddleocr --paddle-url http://127.0.0.1:8118 --paddle-model PaddleOCR-VL-1.8 \
   --results-dir /content/results --loom-root /content/loom-rag --loom-python /content/loom-rag/.venv/bin/python

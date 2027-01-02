@@ -27,7 +27,10 @@ from typing import Any
 
 try:
     from scripts.benchmarks.colab_flagship.ocr_error_attribution import (
+        OcrErrorAttribution,
+        aggregate_ocr_attributions,
         assert_complete_ocr_run,
+        attribute_ocr_errors,
         compute_three_view_ocr_metrics,
         group_by_source_page_id,
         normalize_ocr_text,
@@ -40,7 +43,10 @@ try:
     )
 except ModuleNotFoundError:
     from ocr_error_attribution import (  # type: ignore[no-redef]
+        OcrErrorAttribution,
+        aggregate_ocr_attributions,
         assert_complete_ocr_run,
+        attribute_ocr_errors,
         compute_three_view_ocr_metrics,
         group_by_source_page_id,
         normalize_ocr_text,
@@ -143,6 +149,7 @@ async def _recognize_manifest(
 ) -> dict[str, Any]:
     """Run ``recognize_page`` with production skew/red-seal probes and emit 3-view + source-grouped metrics."""
     rows: list[dict[str, Any]] = []
+    attrs: list[OcrErrorAttribution] = []
     for i, pi in enumerate(pages_info, 1):
         img_path = Path(pi["img_path"])
         img_bytes = await asyncio.to_thread(img_path.read_bytes)
@@ -152,6 +159,7 @@ async def _recognize_manifest(
         pred_body = ""
         pred_all = ""
         pred_tables: list[str] = []
+        pred_blocks: list[Any] = []
         provider_kind = ""
         bbox_precision = ""
         block_count = 0
@@ -163,6 +171,7 @@ async def _recognize_manifest(
         try:
             res, skew_angle, needs_deskew, has_red_seal = await recognize_page_with_production_probes(reg, img_bytes, page_no=1, mime_type=mime)
             pred_body, pred_all, pred_tables = extract_vision_page_views(res)
+            pred_blocks = list(res.blocks)
             provider_kind = str(getattr(res.provider_kind, "value", res.provider_kind))
             bbox_precision = str(getattr(res.bbox_precision, "value", res.bbox_precision))
             block_count = len(res.blocks)
@@ -182,6 +191,14 @@ async def _recognize_manifest(
             gt_tables=gt_tables,
             pred_tables=pred_tables,
         )
+        attr = attribute_ocr_errors(
+            gt_body,
+            pred_blocks,
+            gt_tables=gt_tables,
+            pred_tables=pred_tables,
+            gt_furniture_text=str(pi.get("gt_furniture_text") or ""),
+        )
+        attrs.append(attr)
         cf = char_f1_rec(gt_all, pred_all)
         source_page_id = str(pi.get("source_page_id") or img_path.stem)
         rows.append(
@@ -204,6 +221,7 @@ async def _recognize_manifest(
                 "skew_angle": skew_angle,
                 "needs_deskew": needs_deskew,
                 "has_red_seal": has_red_seal,
+                "attribution": attr.to_dict(),
                 "error": err,
             },
         )
@@ -252,6 +270,7 @@ async def _recognize_manifest(
         "overall": _agg(rows),
         "by_category": by_cat,
         "source_page_grouped": group_by_source_page_id(rows),
+        "error_attribution": aggregate_ocr_attributions(attrs),
         "pages": rows,
     }
 
