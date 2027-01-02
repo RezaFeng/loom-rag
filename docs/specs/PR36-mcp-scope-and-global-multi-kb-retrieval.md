@@ -104,12 +104,12 @@
 
 ## PR 证据表（复制到实际 PR）
 
-- 目标分支与基线：`feat/pr34-39-post-audit-roadmap`
+- 目标分支与基线：`feat/pr34-39-post-audit-roadmap`（PR36 提交 `c75d0fb` -> 审计整改 `5681597`，整分支减法收口 `8a106a5` / `ec31223`，独立审计模型 `Gemini Carbon (High)`：**APPROVE**，已闭环 2 P0 + 2 P1 + 1 P2）
 
 | 编号及场景 | 实现位置 | 环境、入口与命令 | 实际结果及证据 | 状态 | 缺口、影响及复验 |
 | --- | --- | --- | --- | --- | --- |
-| PR36-AC01 | 待填 | 待填 | 待填 | UNVERIFIED | 待执行 |
-| PR36-AC02 | 待填 | 待填 | 待填 | UNVERIFIED | 待执行 |
-| PR36-AC03 | 待填 | 待填 | 待填 | UNVERIFIED | 待执行 |
-| PR36-AC04 | 待填 | 待填 | 待填 | UNVERIFIED | 待执行 |
-| PR36-AC05 | 待填 | 待填 | 待填 | UNVERIFIED | 待执行 |
+| PR36-AC01 | `app/api/deps.py`、`app/api/v1/routes/mcp.py`、`app/services/mcp_service.py` | `.venv/bin/pytest -q --tb=short tests/unit/test_pr36_mcp_scope_and_multi_kb.py tests/unit/test_stage10_mcp_sdk.py tests/api/test_stage7_mcp.py`（`ec31223`） | 省略 `X-KB-ID` 不误报 403；`?kb_ids=a,b` 省略工具目标完整继承不丢库；冲突/空白/空列表/混 `*`/越权（含非通配 `?kb_id=*`）全拦截 | PASS | 无缺口 |
+| PR36-AC02 | `app/services/catalog/service.py`（`discover_tenant_kb_ids_bounded`）、`app/services/mcp_service.py` | `test_pr36_mcp_scope_and_multi_kb.py`（`ec31223`） | 0 库返回空（零回退 `default`）；3 库全检索；17 库触发 `LIMIT 17` 报错引导 `kb_list_kbs`；3 种 `kb_ids` 排列输出完全一致 | PASS | 无缺口 |
+| PR36-AC03 | `app/services/evidence/search.py`（`execute_multi_kb_retrieval`）、`app/retrieval/rerank_multihop.py`（`preserve_kb_diversity`）、`app/retrieval/citations.py` | `test_pr36_mcp_scope_and_multi_kb.py`（`ec31223`） | 4 同模型库 `embed=1, rerank<=1, pack=1`；正仿射噪声与负余弦噪声（`d_global=0.0` 保护 IIA）下真答案库占满 100% TopK，零混排 DBSF | PASS | 无缺口 |
+| PR36-AC04 | `app/services/evidence/search.py`（单/多库共享 `_compile_kb_retrieve_plan`、`_verify_live_principal_authorization`）、`app/profiles/policies.py` | `test_pr36_mcp_scope_and_multi_kb.py`（`ec31223`） | 异构 `embed=2` + `global_lexical_base`；单库与多库禁外发零 `/v1/rerank` 外发；冲突计划报 `400/40024`；复合键 `(tenant_id, kb_id, doc_uid)` 零串库；中途部分撤权原子拒收零本体泄漏；并发会话重入探针 `max_concurrent_db_calls == 1` | PASS | 无缺口 |
+| PR36-AC05 | `tests/unit/test_cutover.py`、全套静态门禁与 MCP/检索回归 | 5 项静态门禁 + 21 文件集成 pytest（`ec31223`） | `_resolve_target_kb_ids`、`surviving_host_uids` 已登记 `RETIRED` 拦截；静态门禁全 `0`，集成测试 290/290 全绿 | PASS | 真实 PG19 并发连接池压测需在容器环境另行验证 |

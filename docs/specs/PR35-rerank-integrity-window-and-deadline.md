@@ -125,12 +125,12 @@
 
 ## PR 证据表（复制到实际 PR）
 
-- 目标分支与基线：`feat/pr34-39-post-audit-roadmap`
+- 目标分支与基线：`feat/pr34-39-post-audit-roadmap`（PR35 提交 `f908805` -> 审计整改 `619a71a`，整分支减法收口 `8a106a5` / `ec31223`，独立审计模型 `Gemini Carbon (High)`：**APPROVE**，已闭环 1 P0 + 3 P1 + 1 P2）
 
 | 编号及场景 | 实现位置 | 环境、入口与命令 | 实际结果及证据 | 状态 | 缺口、影响及复验 |
 | --- | --- | --- | --- | --- | --- |
-| PR35-AC01 | 待填 | 待填 | 待填 | UNVERIFIED | 待执行 |
-| PR35-AC02 | 待填 | 待填 | 待填 | UNVERIFIED | 待执行 |
-| PR35-AC03 | 待填 | 待填 | 待填 | UNVERIFIED | 待执行 |
-| PR35-AC04 | 待填 | 待填 | 待填 | UNVERIFIED | 待执行 |
-| PR35-AC05 | 待填 | 待填 | 待填 | UNVERIFIED | 待执行 |
+| PR35-AC01 | `app/retrieval/rerank_multihop.py`（`parse_remote_rerank_scores`、`RerankInvalidResponseError`）、`app/integrations/model_gateway.py` | `.venv/bin/pytest -q --tb=short tests/unit/test_pr35_rerank_integrity_and_deadline.py`（`ec31223`） | 缺失/重复/越界/非有限实数/HTTP 200 截断 JSON 均触发整批原子回退，零 DBSF 混排，精确记录 `invalid_response` | PASS | 无缺口 |
+| PR35-AC02 | `app/retrieval/rerank_multihop.py`（`estimate_rerank_tokens`、`truncate_text_to_token_budget`、`select_query_anchored_rerank_window`） | `test_pr35_rerank_integrity_and_deadline.py` + `Gemini Carbon (High)` 200 组随机/斜杠路径模糊对拍（`ec31223`） | 尾部 2,000+ 字符精确编号与右侧答案完整保留，严格满足联合 Token 预算，`raw_text` 与 `query_plan.raw_query` 零修改 | PASS | 无缺口 |
+| PR35-AC03 | `app/utils/deadline.py`、`app/core/config.py`、`app/integrations/model_gateway.py`、`app/pipelines/haystack_runtime.py`、`app/services/evidence/search.py` | `test_pr35_rerank_integrity_and_deadline.py`、`test_qos_and_integrations.py`、`test_stage5_retrieval_parity_and_fallbacks.py`（`ec31223`） | 700ms 模拟精排在 1200ms 预算下成功（无 450ms 隐式封顶）；单调 `RequestDeadline` 贯穿向量化/DAG/QoS/网关，外层 `+50ms` 宽限不抢跑内层记账 | PASS | 无缺口 |
+| PR35-AC04 | `app/integrations/qos.py`（`RerankAdmissionController`、`compute_rerank_workload`、`LUA_LOAD_RERANK_LATENCY`、`active_request`） | `test_pr35_rerank_integrity_and_deadline.py`（含 `P0-01` 半开零泄漏、`P1-02` 跨 Worker `PTTL` 与快恢复、`capacity_rejected` 零 HTTP） | 右删失超时入桶后零远端 HTTP 快拒，冷启动探测与陈旧桶原子快恢复生效，`HALF_OPEN` 取消/503/400 零泄漏 | PASS | 多进程真实 Redis 集群压测需在线上/容器环境另行验证 |
+| PR35-AC05 | `tests/unit/test_cutover.py`、`docs/ARCHITECTURE.md`、`docs/PIPELINES.md`、`pipelines/enterprise-hybrid.yaml` | 5 项静态门禁 + 21 文件集成 pytest（`ec31223`） | `HARD_RERANK_BUDGET_MS` 与 `_MAX_REMOTE_RERANK_DOC_CHARS` 零残留且受门禁拦截；静态门禁全 `0`，集成测试 290/290 全绿 | PASS | 无缺口 |

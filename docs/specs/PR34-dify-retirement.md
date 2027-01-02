@@ -93,12 +93,12 @@
 
 ## PR 证据表（复制到实际 PR）
 
-- 目标分支与基线：`feat/pr34-39-post-audit-roadmap`（`cea7b0b`）
+- 目标分支与基线：`feat/pr34-39-post-audit-roadmap`（规格基线 `5dbf4db`，PR34 提交 `3408ac4`，整分支收口 `ec31223`，独立审计模型 `Gemini Carbon (High)`：**APPROVE**）
 
 | 编号及场景 | 实现位置 | 环境、入口与命令 | 实际结果及证据 | 状态 | 缺口、影响及复验 |
 | --- | --- | --- | --- | --- | --- |
-| PR34-AC01 | 待填 | 待填 | 待填 | UNVERIFIED | 待执行 |
-| PR34-AC02 | 待填 | 待填 | 待填 | UNVERIFIED | 待执行 |
-| PR34-AC03 | 待填 | 待填 | 待填 | UNVERIFIED | 待执行 |
-| PR34-AC04 | 待填 | 待填 | 待填 | UNVERIFIED | 待执行 |
-| PR34-AC05 | 待填 | 待填 | 待填 | UNVERIFIED | 待执行 |
+| PR34-AC01 | `app/api/v1/router.py`（已删 `routes/dify.py`）、`app/schemas/retrieval.py`、`app/services/evidence/search.py`、`tests/unit/test_cutover.py` | `.venv/bin/pytest -q --tb=short tests/unit/test_cutover.py tests/api/test_stage5_retrieval_parity_and_fallbacks.py`（`ec31223`） | `POST /v1/dify/retrieval` 实测返回 `404`，`/openapi.json` 路径/Schema/Tags 零 Dify 条目；`/v1/retrieve` 与 `/mcp` 返回 `200` | PASS | 无缺口 |
+| PR34-AC02 | `tests/unit/test_cutover.py`、权威文档 8 份 | `rg -i 'dify\|retrieval_setting\|knowledge_id\|metadata_condition\|score_threshold' app web/src web/tests` + `tests/unit/test_cutover.py`（`ec31223`） | `app/`、`web/src/`、`web/tests/`、`web/dist/` 零残留；10 退役符号 + 2 路径字面量回流反例全部被 `test_cutover.py` 拦截 | PASS | 无缺口 |
+| PR34-AC03 | 12 份迁移后的单测/API/集成测试文件 | 集成 21 文件 pytest（`ec31223`，含 `test_pr01`、`test_stage3`、`test_stage5`、`test_codex_audit_regressions`、`test_carbon_audit_fixes`、`test_codex_reaudit_fixes`、`test_pr23`、`test_console_dynamic_endpoints`）+ 集成测试 `--collect-only` | 290/290 全部通过（`test_pr23` 复跑 `7 passed`）；3 份外部容器集成测试收集 `11 tests collected` | PASS | 真实 PG19/RustFS/Qdrant 多容器集成回放（`tests/integration/test_pr08..13_*.py`）需在 Docker 集成环境另行复演 |
+| PR34-AC04 | `web/src/lib/api-client.ts`、`RetrievalPage.tsx`、`IntegrationsPage.tsx`、`App.tsx`、`demo-data.ts`、`web/tests/pr12-integrations-console.test.tsx`、`web/dist/` | `pnpm install --frozen-lockfile --prefer-offline && NODE_OPTIONS="--no-experimental-webstorage" pnpm test && pnpm typecheck && pnpm lint && pnpm build`（`3408ac4`） | `pnpm test` 10 文件 50/50 通过（含 `PR34-FE-01`）；`typecheck`/`lint`/`build` 全绿；`web/dist` 零 `/v1/dify/retrieval` 残留 | PASS | 无缺口 |
+| PR34-AC05 | 全仓静态门禁与修订文档 | `.venv/bin/ruff check`、`ruff format --check`、`lint-imports`、`deptry .`、`mypy app` + 10 份文档 164 条相对链接校验（`ec31223`） | 5 项静态门禁全部退出码 `0`（`lint-imports` 8/8、`mypy` 173 文件 0 错、`deptry` 174 文件 0 问题）；相对链接 `broken=0` | PASS | 无缺口 |

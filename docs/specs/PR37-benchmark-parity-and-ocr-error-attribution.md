@@ -93,12 +93,12 @@
 
 ## PR 证据表（复制到实际 PR）
 
-- 目标分支与基线：`feat/pr34-39-post-audit-roadmap`
+- 目标分支与基线：`feat/pr34-39-post-audit-roadmap`（PR37 提交 `95ec5e6` -> 审计整改 `16ea89f`，整分支复用生产选窗收口 `8a106a5` / `ec31223`，独立审计模型 `Gemini Carbon (High)`：**APPROVE**，已闭环 2 P1 + 2 P2 + 跨 PR 选窗统一）
 
 | 编号及场景 | 实现位置 | 环境、入口与命令 | 实际结果及证据 | 状态 | 缺口、影响及复验 |
 | --- | --- | --- | --- | --- | --- |
-| PR37-AC01 | 待填 | 待填 | 待填 | UNVERIFIED | 待执行 |
-| PR37-AC02 | 待填 | 待填 | 待填 | UNVERIFIED | 待执行 |
-| PR37-AC03 | 待填 | 待填 | 待填 | UNVERIFIED | 待执行 |
-| PR37-AC04 | 待填 | 待填 | 待填 | UNVERIFIED | 待执行 |
-| PR37-AC05 | 待填 | 待填 | 待填 | UNVERIFIED | 待执行 |
+| PR37-AC01 | `scripts/benchmarks/colab_flagship/run_retrieval_3way.py`（直接复用 `app.retrieval.rerank_multihop`）、`gpu_model_server.py` | `.venv/bin/pytest -q --tb=short tests/unit/test_pr37_benchmark_harness_and_attribution.py`（`ec31223`） | 64 位 SHA-256 指纹与 L2 `normalize` 变更自动重建缓存；精排选窗与校验 100% 复用生产 `rerank_multihop`（保留 `"不少于 180 天"`）；5 类异常分桶精确分离 | PASS | 无缺口 |
+| PR37-AC02 | `scripts/benchmarks/colab_flagship/run_ocr_vision_3way.py`、`run_loom_vlm_ablation.py`、`eval_vidore_helper.py`、`run_all_colab.sh` | `test_pr37_benchmark_harness_and_attribution.py` + `bash -n run_all_colab.sh`（`ec31223`） | 透传真实 `estimate_pil_skew_angle` 与 `probe_pil_red_seal`；Suite 7 ViDoRe 精排走生产选窗；任一页错误或缺失清理旧 `DONE` 并以非零退出 | PASS | 实机 Colab GPU 全套重跑不在本 PR 范围 |
+| PR37-AC03 | `scripts/benchmarks/colab_flagship/ocr_error_attribution.py`（`compute_three_view_ocr_metrics`、`group_by_source_page_id`、`compute_html_table_teds`） | `test_pr37_benchmark_harness_and_attribution.py`（`ec31223`） | `body_only_1_ned`、`all_content_1_ned`、`table_teds`/`table_teds_struct` 精确分离；5 同源退化样本聚合为 `unique_source_pages=1` 并标注配对诊断 | PASS | 无缺口 |
+| PR37-AC04 | `scripts/benchmarks/colab_flagship/ocr_error_attribution.py` | `test_pr37_benchmark_harness_and_attribution.py` + `Gemini Carbon (High)` 400 组编辑距离 / 300 组树编辑距离随机对拍（`ec31223`） | 完美样本 6 桶全 0；6 类孤立合成反例（含裸页码/眉题正文子串反例）正交命中目标桶；AST 扫描零公开数据集名硬编码 | PASS | 无缺口 |
+| PR37-AC05 | `docs/reference/rag-flagship-benchmark-guide.md`、全部脚本 | `.venv/bin/ruff check`、`ruff format --check`、`bash -n`、13 条指南相对链接校验（`ec31223`） | 全部静态检查退出码 `0`，相对链接 `broken=0` | PASS | 无缺口 |

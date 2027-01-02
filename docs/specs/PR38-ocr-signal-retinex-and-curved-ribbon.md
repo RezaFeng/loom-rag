@@ -107,12 +107,12 @@ $$F(I) = \begin{cases} I, & \text{缺乏足够独立的物理或几何形变证�
 
 ## PR 证据表（复制到实际 PR）
 
-- 目标分支与基线：`feat/pr34-39-post-audit-roadmap`
+- 目标分支与基线：`feat/pr34-39-post-audit-roadmap`（PR38 提交 `78546e5` -> 审计整改 `7db6139`，整分支减法收口 `8a106a5` / `ec31223`，独立审计模型 `Gemini Carbon (High)`：**APPROVE**，已闭环 4 P1）
 
 | 编号及场景 | 实现位置 | 环境、入口与命令 | 实际结果及证据 | 状态 | 缺口、影响及复验 |
 | --- | --- | --- | --- | --- | --- |
-| PR38-AC01 | 待填 | 待填 | 待填 | UNVERIFIED | 待执行 |
-| PR38-AC02 | 待填 | 待填 | 待填 | UNVERIFIED | 待执行 |
-| PR38-AC03 | 待填 | 待填 | 待填 | UNVERIFIED | 待执行 |
-| PR38-AC04 | 待填 | 待填 | 待填 | UNVERIFIED | 待执行 |
-| PR38-AC05 | 待填 | 待填 | 待填 | UNVERIFIED | 待执行 |
+| PR38-AC01 | `app/utils/image_ops.py`（`probe_pil_skew_geometry`）、`app/utils/ocr_signal_ribbon.py`（`probe_illumination_degradation`、`enhance_dual_polarity_retinex`） | `.venv/bin/pytest -q --tb=short tests/unit/test_pr38_ocr_signal_ribbon.py`（`ec31223`） | 干净白底/均匀暗底页 `needs_deskew=False (0.0°)`、`needs_retinex=False`，Retinex 同引用 `is` 零重编码返回，直线行走 `is_curved=False` 零曲线重采样 | PASS | 无缺口 |
+| PR38-AC02 | `app/utils/image_ops.py`、`app/utils/ocr_signal_ribbon.py` | `test_pr38_ocr_signal_ribbon.py`（`ec31223`） | `±12.5°`（含竖条/块状干扰）估角误差 `<= 0.5°`；阴影区对比度恢复；蓝底与 `chroma=0` 深灰底反白横幅保留；空白区无底噪放大；红章与连续色调照片完整保护 | PASS | 无缺口 |
+| PR38-AC03 | `app/utils/ocr_signal_ribbon.py`（`verify_displacement_contraction`、`_check_micro_quads_positive`、`_check_simple_closed_polygon`） | `test_pr38_ocr_signal_ribbon.py` + `Gemini Carbon (High)` 独立反例（`ec31223`） | 闭式谱范数拦截 `J=diag(100,0.01)` 与纯剪切；`392°` 重叠螺旋与窄颈 Ω 精确回退 `normal_self_intersection`；紧邻双弯行触发 `neighbor_collision`；单遍 `O(HW)` 600 碎点耗时 `38.7ms`（`1984×1408` `120.4ms`） | PASS | 无缺口 |
+| PR38-AC04 | `app/utils/ocr_signal_ribbon.py`（`run_dbnet_probability_map`、`extract_text_ribbons_from_prob_map`） | 真实本地 `PP-OCRv6_det_small.onnx` + `PP-OCRv6_rec_small.onnx` 端到端测试（`test_pr38_ocr_signal_ribbon.py`，`ec31223`） | 圆弧 `acc 1.000`（外接框 `0.417`）、正弦 `acc 0.957`（外接框 `0.087`）、`-59°` 上倾 `1.000`、`210°` 马蹄拱形 `1.000`、公章圆弧 `1.000`，密集多边形贴合原图笔画 | PASS | 无缺口 |
+| PR38-AC05 | `app/utils/image_ops.py`、`app/utils/ocr_signal_ribbon.py` | 5 项静态门禁 + `test_architecture_constraints.py`（`ec31223`） | `app.utils` 零外部业务耦合，`lint-imports` 8/8、`mypy` 173 文件 0 错、`deptry`/`ruff` 全 `0`，零 `openvino`/PyMuPDF/数据集硬编码 | PASS | 无缺口 |

@@ -128,12 +128,12 @@ PR27 已为纯 CPU 环境提供零配置的 `LocalRapidOCRProvider` 兜底，但
 
 ## PR 证据表（复制到实际 PR）
 
-- 目标分支与基线：`feat/pr34-39-post-audit-roadmap`
+- 目标分支与基线：`feat/pr34-39-post-audit-roadmap`（PR39 提交 `36e51a3` -> 审计整改 `6327f3f` -> `a3e23a0`，整分支去桩减法收口 `8a106a5` -> `ec31223`，独立审计模型 `Gemini Carbon (High)`：**APPROVE**，已闭环全部 P1/P2）
 
 | 编号及场景 | 实现位置 | 环境、入口与命令 | 实际结果及证据 | 状态 | 缺口、影响及复验 |
 | --- | --- | --- | --- | --- | --- |
-| PR39-AC01 | 待填 | 待填 | 待填 | UNVERIFIED | 待执行 |
-| PR39-AC02 | 待填 | 待填 | 待填 | UNVERIFIED | 待执行 |
-| PR39-AC03 | 待填 | 待填 | 待填 | UNVERIFIED | 待执行 |
-| PR39-AC04 | 待填 | 待填 | 待填 | UNVERIFIED | 待执行 |
-| PR39-AC05 | 待填 | 待填 | 待填 | UNVERIFIED | 待执行 |
+| PR39-AC01 | `app/utils/reading_order.py`（`sort_blocks_topological_reading_order`、几何前沿扫描、Tarjan SCC） | `.venv/bin/pytest -q --tb=short tests/unit/test_pr39_cpu_ocr_layout_foveation_tables.py`（`ec31223`） | 3 栏报纸、齐平/错位 L 型环绕、风车、双栏+底表、非对称段高、不等高双栏尾页、交错双栏、KV 表单、`<=7` 与 `>7` 软环、硬环回退与退化块均通过 20 次随机打乱 100% 排列不变 | PASS | 无缺口 |
+| PR39-AC02 | `app/utils/onnx_layout_table.py`、`app/documents/pdf_onnx.py`、`app/integrations/local_ocr.py`、`app/integrations/vision_spi.py` | `test_pr39_cpu_ocr_layout_foveation_tables.py` + 离线 `test_pr27_pdf_onnx.py`（`ec31223`） | 共享 ONNX 单例零重复加载；内置 `layout_cdla.onnx` + `PP-OCRv6` 实测分离 `furniture` 且保留 `[0,1000]` 坐标；`pdf_onnx.py` 维持 `allow_cdla_fallback=False` 严格离线快败 | PASS | 本地 `.venv` 未预置外部 204 MB `pp_doc_layoutv2.onnx` 与 `LynxTSR` 实权重，2 条数字 PDF 实权重用例（`test_pr27_pdf_onnx.py`）需在挂载权重后复演 |
+| PR39-AC03 | `app/integrations/local_ocr.py`（单次解码无中间 PNG、`O(K log K)` 实际微批填充 `B_rec`、跨界保护与基线提升）、`app/utils/html_table.py`（`fade_red_seal_rgb`） | `test_pr39_cpu_ocr_layout_foveation_tables.py` + `test_pr27_local_ocr.py`（`ec31223`） | 3200×4400 原生对焦、跨水平/垂直切线及亚像素抖动零丢行零双读；spy `infer_argmax` 验证真实 ONNX 张量面积 `sum(B*H*W) == rec_area_used <= B_rec`；`max_crops=0` 与 `page_deadline_ms=1` 均精确生效 | PASS | 无缺口 |
+| PR39-AC04 | `app/integrations/local_ocr.py`（`extract_scanned_table_grid`、`_verify_table_visual_evidence`、`_split_cross_column_ocr_line`） | `test_pr39_cpu_ocr_layout_foveation_tables.py`（`ec31223`） | 3×3 合并表与 6/8 列跨全行 OCR 框按行高定标精确拆分、单次归属零复制、表外附注守恒；纯白图与纯正文假表/无权重安全回退 `paragraph` 不造假表；显式坏路径快抛 `VisionProviderUnavailableError` | PASS | 扫描表真实 `LynxTSR` 权重端到端实测需在挂载 `eyes_splitter.onnx`/`head.onnx` 后复演 |
+| PR39-AC05 | `tests/unit/test_cutover.py`、`app/core/config.py`、`app/integrations/vision_spi.py` | 5 项静态门禁 + 21 文件集成 pytest（`ec31223`） | 11 个旧光照/旧排序/测试桩符号（含 `_run_stub_ocr_engine`、`deskew_image_bytes`、`estimate_skew_angle`）已彻底删除并登记 `RETIRED`；GPU 互斥 100% 保持；`lint-imports` 8/8、`mypy` 173 文件 0 错 | PASS | 无缺口 |
