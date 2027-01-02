@@ -416,11 +416,17 @@ def resolve_mcp_request_kb_scope(
                 is_wildcard=True,
                 has_explicit_single_kb=False,
             )
+        if "*" not in authorized_kb_ids:
+            raise CustomException(
+                status_code=403,
+                detail="当前连接未获通配知识库访问授权",
+                custom_code=40301,
+            )
         return McpConnectionScope(
             default_kb_id=default_kb_id,
             scoped_kb_ids=None,
             authorized_kb_ids=authorized_kb_ids,
-            is_wildcard=("*" in authorized_kb_ids),
+            is_wildcard=True,
             has_explicit_single_kb=False,
         )
 
@@ -1087,7 +1093,6 @@ async def execute_mcp_search(
         tag_filters=merged_tag_filters,
         doc_year=filter_year,
         std_code=filter_std_code,
-        debug_trace=False,
         storage_client=storage_client,
         vector_store=vector_store,
         model_gateway=model_gateway,

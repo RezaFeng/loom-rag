@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import inspect
 import json
 import time
 from collections.abc import Mapping, Sequence
@@ -26,6 +27,7 @@ from app.core.enums import (
     DocRelationType,
     DocumentIngestStatus,
     DocumentLifecycleStatus,
+    OntologyReviewStatus,
 )
 from app.db import session as db_session
 from app.integrations.model_gateway import ModelGatewayClient
@@ -38,11 +40,14 @@ from app.integrations.qos import (
 from app.integrations.storage import RustFSClient
 from app.integrations.vector_store import HybridSearchBatchResult, VectorCollectionTarget
 from app.main import create_app
+from app.models.access import KbCredential
 from app.models.document import KbActivePointer, KbDocBuild, KbDocument
 from app.models.lineage import KbDocReference
+from app.models.ontology import KbConcept, KbOntologyProcess
 from app.models.release import KbBinding, KbRelease
 from app.pipelines.contracts import ChunkRecord, DocVisibilitySnapshot, RecallHit
 from app.pipelines.templates import DEFAULT_LEXICAL_RETRIEVE_PIPELINE, DEFAULT_RELEASE_DEFINITION
+from app.profiles.policies import POLICY_FORBID_REMOTE_RERANK, POLICY_REQUIRE_REMOTE_RERANK
 from app.retrieval.citations import validate_and_pack_evidence
 from app.retrieval.fusion_dpp import fuse_adaptive_dbsf
 from app.services.access import create_api_credential, revoke_api_credential
@@ -1735,3 +1740,550 @@ def test_pr36_ac04_direct_invalid_params_exception_contract() -> None:
 
     err = McpInvalidParamsError("bad", error_code="INVALID_KB_IDS")
     assert err.error_code == "INVALID_KB_IDS"
+
+
+# ---------------------------------------------------------------------------
+# Carbon Audit Remediation: P0-1, P0-2, P1-1, P1-2, P2-1 Independent Counterexamples
+# ---------------------------------------------------------------------------
+
+
+def test_pr36_p0_1_non_wildcard_credential_rejects_url_wildcard_and_preserves_single_kb_binding(isolated_db: Path) -> None:
+    """[P0-1] 非通配凭据（含单库显式绑定与多库集合）请求 /mcp?kb_id=* 或 /mcp?kb_ids=* 均必须返回 HTTP 403/40301。"""
+    del isolated_db
+    tenant_id = "tenant-pr36-p0-1"
+    svc_creds = json.dumps(
+        {
+            "tok-single-bound": {
+                "tenant_id": tenant_id,
+                "kb_id": "hr_kb",
+                "authorized_kb_ids": ["hr_kb", "legal_kb"],
+                "allow_historical": False,
+            },
+            "tok-multi-unbound": {
+                "tenant_id": tenant_id,
+                "authorized_kb_ids": ["hr_kb", "legal_kb"],
+                "allow_historical": False,
+            },
+            "tok-wildcard": {
+                "tenant_id": tenant_id,
+                "authorized_kb_ids": ["*"],
+                "allow_historical": False,
+            },
+        },
+    )
+    settings = _make_settings(
+        AUTH_MODE=AuthMode.SERVICE_TOKEN,
+        AUTH_SERVICE_CREDENTIALS_JSON=svc_creds,
+    )
+    fake_vs = InMemoryHybridVectorStore()
+    gw = _CountingGateway()
+
+    async def _seed() -> None:
+        storage = RustFSClient.from_settings(settings)
+        async with db_session.AsyncSessionLocal() as session:
+            for kb_id in ("hr_kb", "legal_kb"):
+                await _seed_kb_release(session, tenant_id=tenant_id, kb_id=kb_id)
+                await _seed_doc_with_chunks(
+                    session,
+                    storage=storage,
+                    vector_store=fake_vs,
+                    tenant_id=tenant_id,
+                    kb_id=kb_id,
+                    title=f"{kb_id} 文档",
+                    chunks_text=[f"P01_TOKEN {kb_id} 正文内容"],
+                )
+            await session.commit()
+
+    asyncio.run(_seed())
+
+    app = create_app(settings)
+    with TestClient(app) as client:
+        app.state.vector_store = fake_vs
+        app.state.model_gateway = gw
+
+        # 非通配凭据（单库显式绑定 & 多库非通配）请求 ?kb_id=* 与 ?kb_ids=* 一律 HTTP 403/40301
+        for tok in ("tok-single-bound", "tok-multi-unbound"):
+            for wild_path in ("/mcp?kb_id=*", "/mcp?kb_ids=*"):
+                resp = _rpc_post(
+                    client,
+                    path=wild_path,
+                    headers={"Authorization": f"Bearer {tok}"},
+                    params={"name": "kb_search", "arguments": {"query": "P01_TOKEN"}},
+                    req_id=901,
+                )
+                assert resp.status_code == 403, f"Expected 403 for {tok} on {wild_path}, got {resp.status_code}"
+                assert resp.json()["code"] == 40301
+
+        # 合法通配凭据请求 ?kb_id=* 与 ?kb_ids=* 正常 200 并检索全库
+        for wild_path in ("/mcp?kb_id=*", "/mcp?kb_ids=*"):
+            ok_resp = _rpc_post(
+                client,
+                path=wild_path,
+                headers={"Authorization": "Bearer tok-wildcard"},
+                params={"name": "kb_search", "arguments": {"query": "P01_TOKEN"}},
+                req_id=902,
+            )
+            assert ok_resp.status_code == 200, ok_resp.text
+            assert ok_resp.json()["result"]["structuredContent"]["kb_ids"] == ["hr_kb", "legal_kb"]
+
+    # DEV_PASSTHROUGH 带显式非通配 X-Authorized-KB-IDs 请求 ?kb_id=* 同样必须 403/40301
+    dev_app = create_app(_make_settings(AUTH_MODE=AuthMode.DEV_PASSTHROUGH))
+    with TestClient(dev_app) as client:
+        dev_app.state.vector_store = fake_vs
+        dev_app.state.model_gateway = gw
+        dev_forbid = _rpc_post(
+            client,
+            path="/mcp?kb_id=*",
+            headers={"X-Tenant-ID": tenant_id, "X-KB-ID": "hr_kb", "X-Authorized-KB-IDs": "hr_kb,legal_kb"},
+            params={"name": "kb_search", "arguments": {"query": "P01_TOKEN"}},
+            req_id=903,
+        )
+        assert dev_forbid.status_code == 403
+        assert dev_forbid.json()["code"] == 40301
+
+
+def test_pr36_p0_2_single_kb_fast_path_enforces_egress_require_profile_budget_and_revocation(isolated_db: Path) -> None:
+    """[P0-2] 单目标快路径 (|T|=1) 强制执行 allow_remote_rerank=False 零外发、强制精排 fail-closed、显式 profile 校验、max_tokens 与凭证吊销复核。"""
+    del isolated_db
+    tenant_id = "tenant-pr36-p0-2"
+    settings = _make_settings()
+    storage = RustFSClient.from_settings(settings)
+    fake_vs = InMemoryHybridVectorStore()
+
+    async def _seed() -> str:
+        async with db_session.AsyncSessionLocal() as session:
+            # 1. kb-secret: 禁止正文外发远端精排（顶层字段与正式策略常量分别测试）
+            secret_def = copy.deepcopy(DEFAULT_RELEASE_DEFINITION)
+            secret_def["allow_remote_rerank"] = False
+            await _seed_kb_release(session, tenant_id=tenant_id, kb_id="kb-secret", definition_json=secret_def)
+            await _seed_doc_with_chunks(
+                session,
+                storage=storage,
+                vector_store=fake_vs,
+                tenant_id=tenant_id,
+                kb_id="kb-secret",
+                title="涉密单库规范",
+                chunks_text=[
+                    "P02_SECRET_TOKEN 涉密正文禁止外发远端精排服务 " + ("补充详尽条款内容说明文字 " * 20),
+                    "P02_SECRET_TOKEN 第二条涉密补充细则 " + ("更多详细规定条款文字 " * 20),
+                ],
+            )
+
+            # 2. kb-secret-policy: 通过正式策略常量 POLICY_FORBID_REMOTE_RERANK 禁止外发（即便顶层 allow_remote_rerank=True）
+            pol_forbid_def = copy.deepcopy(DEFAULT_RELEASE_DEFINITION)
+            pol_forbid_def["allow_remote_rerank"] = True
+            pol_forbid_def["policies"] = [*list(pol_forbid_def["policies"]), POLICY_FORBID_REMOTE_RERANK]
+            await _seed_kb_release(session, tenant_id=tenant_id, kb_id="kb-secret-policy", definition_json=pol_forbid_def)
+            await _seed_doc_with_chunks(
+                session,
+                storage=storage,
+                vector_store=fake_vs,
+                tenant_id=tenant_id,
+                kb_id="kb-secret-policy",
+                title="策略常量禁外发规范",
+                chunks_text=["P02_SECRET_TOKEN 策略常量单调禁止远端精排外发。"],
+            )
+
+            # 3. kb-strict: 通过正式策略常量 POLICY_REQUIRE_REMOTE_RERANK 强制远端精排
+            strict_def = copy.deepcopy(DEFAULT_RELEASE_DEFINITION)
+            strict_def["policies"] = [*list(strict_def["policies"]), POLICY_REQUIRE_REMOTE_RERANK]
+            await _seed_kb_release(session, tenant_id=tenant_id, kb_id="kb-strict", definition_json=strict_def)
+            await _seed_doc_with_chunks(
+                session,
+                storage=storage,
+                vector_store=fake_vs,
+                tenant_id=tenant_id,
+                kb_id="kb-strict",
+                title="强制精排单库规范",
+                chunks_text=[
+                    "P02_STRICT_TOKEN 单库强制要求远端精排通过条款一。",
+                    "P02_STRICT_TOKEN 单库强制要求远端精排通过条款二。",
+                ],
+            )
+
+            # 4. kb-normal: 常规单库用于测试单库中段吊销凭证与 max_tokens
+            await _seed_kb_release(session, tenant_id=tenant_id, kb_id="kb-normal")
+            await _seed_doc_with_chunks(
+                session,
+                storage=storage,
+                vector_store=fake_vs,
+                tenant_id=tenant_id,
+                kb_id="kb-normal",
+                title="单库撤权与预算规范",
+                chunks_text=["P02_REVOKE_TOKEN 常规单库检索期吊销与预算验证条款。"],
+            )
+
+            cred = await create_api_credential(
+                session,
+                tenant_id=tenant_id,
+                name="single-kb-cred",
+                scope="retrieve_only",
+                authorized_kb_ids=["kb-normal", "kb-secret", "kb-strict"],
+            )
+            await session.commit()
+            return str(cred["credential_uid"])
+
+    cred_uid = asyncio.run(_seed())
+
+    # 1. 单库 allow_remote_rerank=False 与 POLICY_FORBID_REMOTE_RERANK -> 零 /v1/rerank 外发调用
+    for secret_kb in ("kb-secret", "kb-secret-policy"):
+        gw_secret = _CountingGateway()
+
+        async def _run_secret(target_kb: str = secret_kb, gw_ref: _CountingGateway = gw_secret) -> dict[str, Any]:
+            async with db_session.AsyncSessionLocal() as session:
+                return await execute_multi_kb_retrieval(
+                    session,
+                    tenant_id=tenant_id,
+                    kb_ids=[target_kb],
+                    query="P02_SECRET_TOKEN",
+                    top_k=5,
+                    max_tokens=40,
+                    storage_client=storage,
+                    vector_store=fake_vs,
+                    model_gateway=gw_ref,
+                    settings=settings,
+                )
+
+        res_secret = asyncio.run(_run_secret())
+        assert len(gw_secret.rerank_calls) == 0, f"{secret_kb} 禁止外发远端精排却触发了 {len(gw_secret.rerank_calls)} 次 /v1/rerank"
+        assert res_secret["_meta"]["remote_rerank_skipped_by_policy"] is True
+        assert len(res_secret["evidences"]) >= 1
+        assert sum(int(ev["token_count"]) for ev in res_secret["evidences"]) <= 40
+        if secret_kb == "kb-secret":
+            assert len(res_secret["evidences"]) == 1
+            assert res_secret["_meta"]["validation"]["dropped_by_budget"] >= 1
+
+    # 2. 单库显式传入不存在 profile="no-such-profile" -> 400 / 40020
+    async def _run_single_bad_profile() -> None:
+        async with db_session.AsyncSessionLocal() as session:
+            await execute_multi_kb_retrieval(
+                session,
+                tenant_id=tenant_id,
+                kb_ids=["kb-secret"],
+                query="P02_SECRET_TOKEN",
+                profile="no-such-profile",
+                storage_client=storage,
+                vector_store=fake_vs,
+                model_gateway=_CountingGateway(),
+                settings=settings,
+            )
+
+    with pytest.raises(CustomException) as prof_exc:
+        asyncio.run(_run_single_bad_profile())
+    assert prof_exc.value.status_code == 400
+    assert prof_exc.value.custom_code == 40020
+
+    # 3. 单库 require_remote_rerank=True：网关未就绪 -> 503/50312；精排降级/畸形 -> 503/50312；lexical-fast -> 400/40024
+    async def _run_strict_no_gw() -> None:
+        async with db_session.AsyncSessionLocal() as session:
+            await execute_multi_kb_retrieval(
+                session,
+                tenant_id=tenant_id,
+                kb_ids=["kb-strict"],
+                query="P02_STRICT_TOKEN",
+                storage_client=storage,
+                vector_store=fake_vs,
+                model_gateway=None,
+                settings=settings,
+            )
+
+    with pytest.raises(CustomException) as no_gw_exc:
+        asyncio.run(_run_strict_no_gw())
+    assert no_gw_exc.value.status_code == 503
+    assert no_gw_exc.value.custom_code == 50312
+
+    async def _run_strict_malformed() -> None:
+        async with db_session.AsyncSessionLocal() as session:
+            await execute_multi_kb_retrieval(
+                session,
+                tenant_id=tenant_id,
+                kb_ids=["kb-strict"],
+                query="P02_STRICT_TOKEN",
+                storage_client=storage,
+                vector_store=fake_vs,
+                model_gateway=_CountingGateway(malformed_rerank=True),
+                settings=settings,
+            )
+
+    with pytest.raises(CustomException) as mal_exc:
+        asyncio.run(_run_strict_malformed())
+    assert mal_exc.value.status_code == 503
+    assert mal_exc.value.custom_code == 50312
+
+    async def _run_strict_lexical() -> None:
+        async with db_session.AsyncSessionLocal() as session:
+            await execute_multi_kb_retrieval(
+                session,
+                tenant_id=tenant_id,
+                kb_ids=["kb-strict"],
+                query="P02_STRICT_TOKEN",
+                profile="lexical-fast",
+                storage_client=storage,
+                vector_store=fake_vs,
+                model_gateway=_CountingGateway(),
+                settings=settings,
+            )
+
+    with pytest.raises(CustomException) as lex_exc:
+        asyncio.run(_run_strict_lexical())
+    assert lex_exc.value.status_code == 400
+    assert lex_exc.value.custom_code == 40024
+
+    # 4. 单库检索期吊销 principal_id 凭据 -> 交付前拦截 403 / 40301
+    async def _revoke_during_single_rerank(_payload: dict[str, Any]) -> None:
+        async with db_session.AsyncSessionLocal() as other_session:
+            await revoke_api_credential(other_session, tenant_id=tenant_id, cred_id=cred_uid, reason="single-kb mid-flight revoke")
+
+    async def _run_single_revoked() -> None:
+        async with db_session.AsyncSessionLocal() as session:
+            await execute_multi_kb_retrieval(
+                session,
+                tenant_id=tenant_id,
+                kb_ids=["kb-normal"],
+                query="P02_REVOKE_TOKEN",
+                principal_id=cred_uid,
+                storage_client=storage,
+                vector_store=fake_vs,
+                model_gateway=_CountingGateway(on_rerank_hook=_revoke_during_single_rerank),
+                settings=settings,
+            )
+
+    with pytest.raises(CustomException) as single_rev_exc:
+        asyncio.run(_run_single_revoked())
+    assert single_rev_exc.value.status_code == 403
+    assert single_rev_exc.value.custom_code == 40301
+
+
+def test_pr36_p1_1_negative_cosine_noise_never_outranks_sparse_bm25_hit_and_preserves_iia(isolated_db: Path) -> None:
+    """[P1-1] 负余弦噪声 [-0.10, -0.90] 固定下界 0.0（d_global == 0.0），绝不反超 kb-a 稀疏 BM25 命中且保持 IIA。"""
+    del isolated_db
+    tenant_id = "tenant-pr36-p1-1"
+    settings = _make_settings()
+    storage = RustFSClient.from_settings(settings)
+    store = _AffineDenseOverrideVectorStore()
+
+    a_points: list[str] = []
+    b_points: list[str] = []
+
+    async def _seed() -> None:
+        async with db_session.AsyncSessionLocal() as session:
+            for kb_id in ("kb-a", "kb-b"):
+                await _seed_kb_release(session, tenant_id=tenant_id, kb_id=kb_id, embedding_model="shared-embed-v1")
+            _, _, pa = await _seed_doc_with_chunks(
+                session,
+                storage=storage,
+                vector_store=store,
+                tenant_id=tenant_id,
+                kb_id="kb-a",
+                title="核心网关容错规范",
+                chunks_text=["ERR_CIRCUIT_42901 限流降级熔断处置标准操作条款。"],
+            )
+            a_points.extend(pa)
+            _, _, pb = await _seed_doc_with_chunks(
+                session,
+                storage=storage,
+                vector_store=store,
+                tenant_id=tenant_id,
+                kb_id="kb-b",
+                title="无关园区后勤公告",
+                chunks_text=[
+                    "秋季花卉盆栽养护与绿地喷灌时间表。",
+                    "员工班车停靠站点调整与候车区指引。",
+                ],
+            )
+            b_points.extend(pb)
+            await session.commit()
+
+    asyncio.run(_seed())
+
+    # kb-a 仅由稀疏 BM25 召回（raw_dense=None）；kb-b 仅有反相关负余弦噪声 [-0.10, -0.90] 且零词法重叠
+    store.dense_overrides = {
+        "kb-a": [],
+        "kb-b": [(b_points[0], -0.10), (b_points[1], -0.90)],
+    }
+    store.sparse_overrides = {
+        "kb-a": [(a_points[0], 5.2)],
+        "kb-b": [],
+    }
+
+    async def _run() -> dict[str, Any]:
+        async with db_session.AsyncSessionLocal() as session:
+            return await execute_multi_kb_retrieval(
+                session,
+                tenant_id=tenant_id,
+                kb_ids=["kb-a", "kb-b"],
+                query="ERR_CIRCUIT_42901 限流降级",
+                top_k=3,
+                storage_client=storage,
+                vector_store=store,
+                model_gateway=_CountingGateway(malformed_rerank=True),
+                settings=settings,
+            )
+
+    res = asyncio.run(_run())
+    assert res["_meta"]["ranking_mode"] == "global_hybrid_base"
+    assert res["_meta"]["degraded"] is True
+    assert len(res["evidences"]) == 3
+    assert res["evidences"][0]["kb_id"] == "kb-a"
+    assert res["evidences"][0]["score"] > 0.0
+    # 负余弦噪声在零下界截断下 d_global == 0.0 且零词法重叠 -> 最终 S_base 严格等于 0.0
+    noise_evidences = [ev for ev in res["evidences"] if ev["kb_id"] == "kb-b"]
+    assert len(noise_evidences) == 2
+    assert all(ev["score"] == 0.0 for ev in noise_evidences)
+
+
+def test_pr36_p1_2_partial_kb_revocation_mid_request_fails_atomically_with_zero_ontology_leak(isolated_db: Path) -> None:
+    """[P1-2] 初始授权 [kb-a, kb-b]，检索中途仅撤权 kb-b -> 整次 MCP kb_search 原子拒绝 403/40301 且零泄露 kb-b 术语与流程卡。"""
+    del isolated_db
+    tenant_id = "tenant-pr36-p1-2"
+    settings = _make_settings(
+        AUTH_MODE=AuthMode.SERVICE_TOKEN,
+        AUTH_GATEWAY_TOKEN="gw-secret-pr36-p1-2",
+    )
+    storage = RustFSClient.from_settings(settings)
+    fake_vs = InMemoryHybridVectorStore()
+
+    async def _seed() -> tuple[str, str]:
+        async with db_session.AsyncSessionLocal() as session:
+            for kb_id in ("kb-a", "kb-b"):
+                await _seed_kb_release(session, tenant_id=tenant_id, kb_id=kb_id)
+            doc_a, _, _ = await _seed_doc_with_chunks(
+                session,
+                storage=storage,
+                vector_store=fake_vs,
+                tenant_id=tenant_id,
+                kb_id="kb-a",
+                title="A 库业务规程",
+                chunks_text=["PARTIAL_REVOKE_TOKEN Alpha 公开条款说明。"],
+            )
+            doc_b, _, _ = await _seed_doc_with_chunks(
+                session,
+                storage=storage,
+                vector_store=fake_vs,
+                tenant_id=tenant_id,
+                kb_id="kb-b",
+                title="B 库涉密规程",
+                chunks_text=["PARTIAL_REVOKE_TOKEN Bravo 涉密术语与审批流程。"],
+            )
+            # 在 kb-b 植入已认证术语与流程契约卡，验证部分撤权后绝不泄露
+            session.add(
+                KbConcept(
+                    concept_uid=generate_uuid7(),
+                    tenant_id=tenant_id,
+                    kb_id="kb-b",
+                    concept_code="TERM_BRAVO_SECRET",
+                    canonical_label="PARTIAL_REVOKE_TOKEN",
+                    aliases_json=["BRAVO_SECRET_ALIAS"],
+                    dimension="lexicon_term",
+                    attributes_schema_json={"definition": "绝密流程术语定义，撤权后禁止泄露"},
+                    source_doc_uid=doc_b,
+                    review_status=OntologyReviewStatus.ENFORCED.value,
+                    is_deleted=0,
+                    status=1,
+                ),
+            )
+            session.add(
+                KbOntologyProcess(
+                    process_uid=generate_uuid7(),
+                    tenant_id=tenant_id,
+                    kb_id="kb-b",
+                    module_code="default",
+                    process_code="proc_bravo_secret",
+                    name="PARTIAL_REVOKE_TOKEN 绝密审批流程",
+                    stages_json=[{"code": "init", "name": "发起"}],
+                    transitions_json=[],
+                    actor_roles_json=["security_officer"],
+                    required_slots_json=["clearance"],
+                    sub_process_refs_json=[],
+                    source_doc_uid=doc_b,
+                    review_status=OntologyReviewStatus.ENFORCED.value,
+                    revision=1,
+                    is_deleted=0,
+                    status=1,
+                ),
+            )
+            del doc_a
+            cred = await create_api_credential(
+                session,
+                tenant_id=tenant_id,
+                name="partial-revoke-cred",
+                scope="retrieve_only",
+                authorized_kb_ids=["kb-a", "kb-b"],
+            )
+            await session.commit()
+            return (str(cred["credential_uid"]), str(cred["secret_once"]))
+
+    cred_uid, raw_token = asyncio.run(_seed())
+
+    async def _narrow_to_kb_a_only(_payload: dict[str, Any]) -> None:
+        async with db_session.AsyncSessionLocal() as other_session:
+            await other_session.execute(
+                update(KbCredential)
+                .where(KbCredential.tenant_id == tenant_id, KbCredential.credential_uid == cred_uid)
+                .values(authorized_kb_ids_json=["kb-a"]),
+            )
+            await other_session.commit()
+
+    gw = _CountingGateway(on_rerank_hook=_narrow_to_kb_a_only)
+    app = create_app(settings)
+    with TestClient(app) as client:
+        app.state.vector_store = fake_vs
+        app.state.model_gateway = gw
+
+        resp = _rpc_post(
+            client,
+            headers={"Authorization": f"Bearer {raw_token}"},
+            params={
+                "name": "kb_search",
+                "arguments": {
+                    "query": "PARTIAL_REVOKE_TOKEN",
+                    "kb_ids": ["kb-a", "kb-b"],
+                    "top_k": 5,
+                },
+            },
+            req_id=912,
+        )
+        assert resp.status_code == 200
+        result = resp.json()["result"]
+        assert result["isError"] is True
+        sc = result["structuredContent"]
+        assert sc["status_code"] == 403
+        assert sc["custom_code"] == 40301
+        raw_text = json.dumps(result, ensure_ascii=False)
+        assert "TERM_BRAVO_SECRET" not in raw_text
+        assert "proc_bravo_secret" not in raw_text
+        assert "certified_terms" not in sc
+        assert "matched_processes" not in sc
+
+
+def test_pr36_p2_1_authoritative_policy_constants_and_zero_dead_params() -> None:
+    """[P2-1] 校验权威策略常量单调语义、拒绝未登记嵌套/别名键，并确认多库用例零死参数。"""
+    sig = inspect.signature(execute_multi_kb_retrieval)
+    assert "debug_trace" not in sig.parameters
+    assert "query_facts" not in sig.parameters
+
+    assert POLICY_FORBID_REMOTE_RERANK == "forbid-remote-rerank@1"
+    assert POLICY_REQUIRE_REMOTE_RERANK == "require-remote-rerank@1"
+
+    from app.pipelines.compiler import compile_pipeline
+    from app.pipelines.templates import DEFAULT_HYBRID_RETRIEVE_PIPELINE
+
+    compiled = compile_pipeline(DEFAULT_HYBRID_RETRIEVE_PIPELINE)
+
+    # 未登记的嵌套字典与臆造别名一律不生效
+    allow_u, req_u, _, _, _ = evidence_search_module._resolve_kb_rerank_flags(
+        release_definition={"rerank_policy": {"allow_remote_rerank": False}, "security": {"require_remote_rerank": True}},
+        compiled=compiled,
+        active_policies=("no-remote-rerank@1", "strict-remote-rerank@1"),
+    )
+    assert allow_u is True
+    assert req_u is False
+
+    # 正式策略常量与顶层布尔单调组合：allow 取逻辑与，require 取逻辑或
+    allow_m, req_m, _, _, _ = evidence_search_module._resolve_kb_rerank_flags(
+        release_definition={"allow_remote_rerank": True, "require_remote_rerank": False},
+        compiled=compiled,
+        active_policies=(POLICY_FORBID_REMOTE_RERANK, POLICY_REQUIRE_REMOTE_RERANK),
+    )
+    assert allow_m is False
+    assert req_m is True

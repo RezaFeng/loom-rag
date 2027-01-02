@@ -61,6 +61,8 @@ from app.pipelines.templates import (
 from app.profiles.policies import (
     POLICY_AMENDS_CO_RECALL,
     POLICY_CURRENT_VERSION,
+    POLICY_FORBID_REMOTE_RERANK,
+    POLICY_REQUIRE_REMOTE_RERANK,
     POLICY_SOURCE_REQUIRED,
 )
 from app.retrieval.citations import index_citations_by_ref_id, validate_and_pack_evidence
@@ -1032,11 +1034,13 @@ async def execute_retrieval(
     tenant_id: str,
     kb_id: str,
     query: str,
-    profile: str = "default",
+    profile: str | None = None,
     top_k: int = 8,
+    max_tokens: int = 3500,
     include_abolished: bool = False,
     allow_historical: bool = False,
     authorized_kb_ids: frozenset[str] | None = None,
+    principal_id: str | None = None,
     tag_filters: list[str] | None = None,
     debug_trace: bool = False,
     synonyms: dict[str, list[str]] | None = None,
@@ -1105,13 +1109,6 @@ async def execute_retrieval(
         active_generation = int(binding_row.active_generation) if binding_row is not None and int(binding_row.active_generation) >= 1 else 1
         release_code = binding_row.active_release_code if binding_row is not None else DEFAULT_RELEASE_CODE
 
-        explicit_embedding_model = str(getattr(cfg, "MODEL_EMBEDDING_NAME", "") or "").strip()
-        embedding_dim = max(
-            1,
-            int(getattr(cfg, "MODEL_EMBEDDING_DIMENSIONS", DEFAULT_DENSE_VECTOR_DIM) or DEFAULT_DENSE_VECTOR_DIM),
-        )
-        query_instruction = str(getattr(cfg, "MODEL_EMBEDDING_QUERY_INSTRUCTION", "") or "")
-
         release_row = (
             await db.execute(
                 select(KbRelease).where(
@@ -1136,16 +1133,30 @@ async def execute_retrieval(
             kb_id=kb_id,
             generation=active_generation,
         )
-        explicit_embedding_model = explicit_embedding_model or vector_target.model
-        embedding_dim = vector_target.dimensions or embedding_dim
+        explicit_embedding_model, embedding_dim, query_instruction = _resolve_kb_embedding_contract(
+            vector_target=vector_target,
+            index_contract=effective_contract,
+            cfg=cfg,
+        )
 
         retrieve_profiles = release_definition.get("retrieve_profiles", {})
-        if isinstance(retrieve_profiles, dict) and profile in retrieve_profiles:
-            resolved_profile = profile
-            profile_definition = retrieve_profiles[profile]
-        elif profile in RETRIEVE_PIPELINE_TEMPLATES:
-            resolved_profile = profile
-            profile_definition = RETRIEVE_PIPELINE_TEMPLATES[profile]
+        if profile is not None:
+            if isinstance(retrieve_profiles, dict) and profile in retrieve_profiles:
+                resolved_profile = profile
+                profile_definition = retrieve_profiles[profile]
+            elif profile in RETRIEVE_PIPELINE_TEMPLATES:
+                resolved_profile = profile
+                profile_definition = RETRIEVE_PIPELINE_TEMPLATES[profile]
+            elif profile == "default" and (not isinstance(retrieve_profiles, dict) or not retrieve_profiles):
+                resolved_profile = "default"
+                profile_definition = DEFAULT_HYBRID_RETRIEVE_PIPELINE
+            else:
+                raise CustomException(
+                    status_code=400,
+                    detail=f"知识库 {kb_id} 不存在请求的检索 Profile: {profile}",
+                    custom_code=40020,
+                    data={"error_code": "PROFILE_NOT_FOUND", "kb_id": kb_id, "profile": profile},
+                )
         elif isinstance(retrieve_profiles, dict) and "default" in retrieve_profiles:
             resolved_profile = "default"
             profile_definition = retrieve_profiles["default"]
@@ -1167,6 +1178,35 @@ async def execute_retrieval(
 
         ensure_builtin_operators_registered()
         compiled = compile_pipeline(resolve_pipeline_reference(profile_definition, expected_kind="retrieve"))
+
+        allow_remote_rerank, require_remote_rerank, has_ce_node, node_rerank_model, _ = _resolve_kb_rerank_flags(
+            release_definition=release_definition,
+            compiled=compiled,
+            active_policies=active_policies,
+        )
+        if require_remote_rerank and not allow_remote_rerank:
+            raise CustomException(
+                status_code=400,
+                detail=f"知识库 {kb_id} 检索策略冲突：同时声明强制远端精排与禁止正文外发远端精排",
+                custom_code=40024,
+                data={"error_code": "INCOMPATIBLE_RERANK_POLICY", "kb_id": kb_id},
+            )
+        if require_remote_rerank and not has_ce_node:
+            raise CustomException(
+                status_code=400,
+                detail=f"知识库 {kb_id} 策略强制要求远端精排，与所选 Profile ({resolved_profile}) 不兼容",
+                custom_code=40024,
+                data={"error_code": "INCOMPATIBLE_RERANK_POLICY", "kb_id": kb_id, "profile": resolved_profile},
+            )
+        remote_gateway_ready = active_model_gateway is not None and bool(active_model_gateway.base_url.strip())
+        if require_remote_rerank and not remote_gateway_ready:
+            raise CustomException(
+                status_code=503,
+                detail=f"知识库 {kb_id} 策略强制要求远端精排，但模型网关未配置或不可用",
+                custom_code=50312,
+                data={"error_code": "REQUIRED_REMOTE_RERANK_UNAVAILABLE", "kb_id": kb_id},
+            )
+        effective_max_tokens = max(1, int(max_tokens))
 
         service_budget_ms = max(1, int(getattr(cfg, "RETRIEVE_REQUEST_BUDGET_MS", 3000)))
         reserve_delivery_ms = max(0, int(getattr(cfg, "RETRIEVE_DELIVERY_RESERVE_MS", 120)))
@@ -1346,7 +1386,7 @@ async def execute_retrieval(
                 query,
             )
 
-        reranker_model = str(getattr(cfg, "MODEL_RERANKER_NAME", "") or "")
+        reranker_model = node_rerank_model or str(getattr(cfg, "MODEL_RERANKER_NAME", "") or "")
         embedding_model = explicit_embedding_model or "embedding-default"
         db_synonyms = await load_kb_synonyms(
             db,
@@ -1400,7 +1440,7 @@ async def execute_retrieval(
 
         handlers = build_retrieve_handlers(
             vector_store=store,
-            model_gateway=active_model_gateway,
+            model_gateway=active_model_gateway if allow_remote_rerank else None,
             reranker_model=reranker_model,
             evidence_hydrate_callback=_evidence_hydrate_callback,
             visibility_gate_callback=_visibility_gate_callback,
@@ -1422,6 +1462,7 @@ async def execute_retrieval(
                 "_has_dense_recall": has_dense_recall,
                 "_has_sparse_recall": has_sparse_recall,
                 "top_k": top_k,
+                "max_tokens": effective_max_tokens,
                 "dpp_top_k": max(top_k * 2, 16),
                 "mmr_top_k": max(top_k * 2, 16),
                 "tag_filters": normalized_tag_filters,
@@ -1529,6 +1570,7 @@ async def execute_retrieval(
             packed_set = validate_and_pack_evidence(
                 verified_hits,
                 top_k=top_k,
+                max_tokens=effective_max_tokens,
                 visibility_map=visibility_map,
                 enforce_current_version=enforce_current_version,
                 enforce_source_required=enforce_source_required,
@@ -1537,7 +1579,17 @@ async def execute_retrieval(
             )
             return (packed_set, stage_traces, ctx)
 
-        evidence_set, traces, exec_context = await _execute_once(exclude_builds=None)
+        try:
+            evidence_set, traces, exec_context = await _execute_once(exclude_builds=None)
+        except (ModelGatewayError, RuntimeError, TimeoutError) as exc:
+            if require_remote_rerank:
+                raise CustomException(
+                    status_code=503,
+                    detail=f"知识库 {kb_id} 策略强制要求远端精排，但远端精排失败: {exc}",
+                    custom_code=50312,
+                    data={"error_code": "REQUIRED_REMOTE_RERANK_FAILED", "kb_id": kb_id, "reason": type(exc).__name__},
+                ) from exc
+            raise
 
         # PR14-AC04: 当 PG O(K) 可见性门控淘汰过期/废止构建导致结果不足 top_k 时，最多执行 1 次带小集合 must_not 的重试。
         visibility_gate_retried = False
@@ -1551,6 +1603,37 @@ async def execute_retrieval(
                 evidence_set = retry_evidence_set
                 traces = retry_traces
                 exec_context = retry_ctx
+
+        if require_remote_rerank:
+            failed_ce = next((st for st in traces if st.op == "rank.cross_encoder@1.0.0" and st.status in ("fallback", "skipped", "error")), None)
+            raw_ce_diag = exec_context.get("_rerank_diagnostics")
+            diag_skip_reason = str(raw_ce_diag.get("skip_reason") or "").strip() if isinstance(raw_ce_diag, dict) else ""
+            if failed_ce is not None or diag_skip_reason:
+                fail_reason = str(failed_ce.detail.get("reason") or failed_ce.status) if failed_ce is not None else diag_skip_reason
+                raise CustomException(
+                    status_code=503,
+                    detail=f"知识库 {kb_id} 策略强制要求远端精排，但远端精排失败或降级: {fail_reason}",
+                    custom_code=50312,
+                    data={
+                        "error_code": "REQUIRED_REMOTE_RERANK_FAILED",
+                        "kb_id": kb_id,
+                        "reason": fail_reason,
+                    },
+                )
+
+        # 交付前复核凭证吊销与单库实时授权边界，防止检索在途撤权泄漏结果
+        if principal_id and principal_id.strip():
+            if db.in_transaction():
+                await db.rollback()
+            db.expire_all()
+            await _verify_live_principal_authorization(
+                db,
+                tenant_id=tenant_id,
+                principal_id=principal_id,
+                target_kb_ids=(kb_id,),
+            )
+            if db.in_transaction():
+                await db.rollback()
 
         degraded, degradation_reasons = _collect_degradation_signals(
             traces=traces,
@@ -1574,6 +1657,7 @@ async def execute_retrieval(
             "retrieval_backend": retrieval_backend,
             "vector_provider": vector_target.provider,
             "active_generation": active_generation,
+            "remote_rerank_skipped_by_policy": not allow_remote_rerank,
             "degraded": degraded,
             "degradation_reasons": degradation_reasons,
             "stage_latencies_ms": stage_latencies_ms,
@@ -1643,19 +1727,50 @@ async def execute_retrieval(
 
 
 _GENERIC_EMBEDDING_PLACEHOLDERS: frozenset[str] = frozenset({"", "sparse_local_v1", "embedding-default"})
-_FORBID_REMOTE_RERANK_POLICIES: frozenset[str] = frozenset(
-    {
-        "forbid-remote-rerank@1",
-        "no-remote-rerank@1",
-        "disallow-remote-rerank@1",
-    },
-)
-_REQUIRE_REMOTE_RERANK_POLICIES: frozenset[str] = frozenset(
-    {
-        "require-remote-rerank@1",
-        "strict-remote-rerank@1",
-    },
-)
+
+
+async def _verify_live_principal_authorization(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    principal_id: str | None,
+    target_kb_ids: Sequence[str],
+) -> None:
+    """交付前从数据库复核凭证未吊销且全部目标知识库仍在实时授权集合内（任一库被撤权整次 403/40301）。"""
+    if not principal_id or not principal_id.strip():
+        return
+    cred_row = (
+        await db.execute(
+            select(KbCredential).where(
+                KbCredential.tenant_id == tenant_id,
+                KbCredential.credential_uid == principal_id.strip(),
+            ),
+        )
+    ).scalar_one_or_none()
+    if cred_row is None:
+        return
+    if bool(cred_row.revoked) or int(cred_row.is_deleted or 0) != 0:
+        raise CustomException(
+            status_code=403,
+            detail="当前接入凭证在检索期间已被吊销，拒绝交付结果",
+            custom_code=40301,
+        )
+    raw_live_kbs = [str(item).strip() for item in (cred_row.authorized_kb_ids_json or []) if str(item).strip()]
+    if not raw_live_kbs and cred_row.kb_id and str(cred_row.kb_id).strip():
+        raw_live_kbs = [str(cred_row.kb_id).strip()]
+    if not raw_live_kbs:
+        raise CustomException(
+            status_code=403,
+            detail="当前接入凭证在检索期间已无有效授权知识库，拒绝交付结果",
+            custom_code=40301,
+        )
+    live_auth_kbs = frozenset(raw_live_kbs)
+    if "*" not in live_auth_kbs and not all(kid in live_auth_kbs for kid in target_kb_ids):
+        raise CustomException(
+            status_code=403,
+            detail="当前接入凭证的知识库授权范围在检索期间已被收回，拒绝交付结果",
+            custom_code=40301,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -1721,27 +1836,18 @@ def _resolve_kb_rerank_flags(
     compiled: CompiledPipeline,
     active_policies: tuple[str, ...],
 ) -> tuple[bool, bool, bool, str, int | None]:
-    """解析单库的远端精排外发边界与强制策略，返回 ``(allow, require, has_node, model, timeout_ms)``。"""
+    """按顶层发布声明与正式策略常量单调组合解析单库远端精排边界与强制策略，返回 ``(allow, require, has_node, model, timeout_ms)``。"""
     allow_remote = True
     require_remote = False
 
     if isinstance(release_definition.get("allow_remote_rerank"), bool):
-        allow_remote = bool(release_definition["allow_remote_rerank"])
+        allow_remote = allow_remote and bool(release_definition["allow_remote_rerank"])
     if isinstance(release_definition.get("require_remote_rerank"), bool):
-        require_remote = bool(release_definition["require_remote_rerank"])
+        require_remote = require_remote or bool(release_definition["require_remote_rerank"])
 
-    for section_key in ("rerank_policy", "egress_policy", "security"):
-        sub = release_definition.get(section_key)
-        if isinstance(sub, dict):
-            if isinstance(sub.get("allow_remote_rerank"), bool):
-                allow_remote = bool(sub["allow_remote_rerank"])
-            if isinstance(sub.get("require_remote_rerank"), bool):
-                require_remote = bool(sub["require_remote_rerank"])
-
-    lower_policies = {policy.strip().lower() for policy in active_policies}
-    if lower_policies & _FORBID_REMOTE_RERANK_POLICIES:
+    if POLICY_FORBID_REMOTE_RERANK in active_policies:
         allow_remote = False
-    if lower_policies & _REQUIRE_REMOTE_RERANK_POLICIES:
+    if POLICY_REQUIRE_REMOTE_RERANK in active_policies:
         require_remote = True
 
     rerank_nodes = [node for node in compiled.nodes.values() if node.op == "rank.cross_encoder@1.0.0"]
@@ -2004,6 +2110,9 @@ async def _load_multi_kb_plans(
             elif explicit_profile in RETRIEVE_PIPELINE_TEMPLATES:
                 resolved_profile = explicit_profile
                 profile_definition = RETRIEVE_PIPELINE_TEMPLATES[explicit_profile]
+            elif explicit_profile == "default" and (not isinstance(retrieve_profiles, dict) or not retrieve_profiles):
+                resolved_profile = "default"
+                profile_definition = DEFAULT_HYBRID_RETRIEVE_PIPELINE
             else:
                 raise CustomException(
                     status_code=400,
@@ -2133,10 +2242,8 @@ async def execute_multi_kb_retrieval(
     tag_filters: list[str] | None = None,
     doc_year: int | None = None,
     std_code: str | None = None,
-    debug_trace: bool = False,
     synonyms: dict[str, list[str]] | None = None,
     include_advisory_synonyms: bool = False,
-    query_facts: dict[str, Any] | None = None,
     caller_timeout_ms: int | float | None = None,
     request_deadline: RequestDeadline | None = None,
     storage_client: RustFSClient | None = None,
@@ -2191,16 +2298,16 @@ async def execute_multi_kb_retrieval(
             tenant_id=tenant_id,
             kb_id=single_kb_id,
             query=query,
-            profile=profile or "default",
+            profile=profile,
             top_k=single_fetch_k,
+            max_tokens=effective_max_tokens,
             include_abolished=include_abolished,
             allow_historical=allow_historical,
             authorized_kb_ids=authorized_kb_ids,
+            principal_id=principal_id,
             tag_filters=normalized_tag_filters,
-            debug_trace=debug_trace,
             synonyms=synonyms,
             include_advisory_synonyms=include_advisory_synonyms,
-            query_facts=query_facts,
             caller_timeout_ms=caller_timeout_ms,
             request_deadline=request_deadline,
             storage_client=storage_client,
@@ -2525,16 +2632,11 @@ async def execute_multi_kb_retrieval(
 
         scored_non_amend: list[RecallHit] = []
         if all_share_dense_space and raw_dense_values:
-            g_floor = min(0.0, min(raw_dense_values))
             g_ceil = max(1.0, max(raw_dense_values))
-            g_span = g_ceil - g_floor
             base_ranking_mode = "global_hybrid_base"
             for hit, lex_score in zip(non_amend_raw, lexical_scores, strict=True):
                 raw_d = hit.channel_scores.get("raw_dense")
-                if raw_d is not None and math.isfinite(float(raw_d)):
-                    d_global = (float(raw_d) - g_floor) / g_span if g_span > 1e-12 else min(1.0, max(0.0, float(raw_d)))
-                else:
-                    d_global = 0.0
+                d_global = min(1.0, max(0.0, float(raw_d)) / g_ceil) if (raw_d is not None and math.isfinite(float(raw_d))) else 0.0
                 s_base = round(0.60 * d_global + 0.40 * lex_score, 6)
                 scored_non_amend.append(
                     RecallHit(
@@ -2729,40 +2831,12 @@ async def execute_multi_kb_retrieval(
             await db.rollback()
         db.expire_all()
 
-        if principal_id and principal_id.strip():
-            cred_row = (
-                await db.execute(
-                    select(KbCredential).where(
-                        KbCredential.tenant_id == tenant_id,
-                        KbCredential.credential_uid == principal_id.strip(),
-                    ),
-                )
-            ).scalar_one_or_none()
-            if cred_row is not None:
-                if bool(cred_row.revoked) or int(cred_row.is_deleted or 0) != 0:
-                    raise CustomException(
-                        status_code=403,
-                        detail="当前接入凭证在检索期间已被吊销，拒绝交付结果",
-                        custom_code=40301,
-                    )
-                raw_live_kbs = [str(item).strip() for item in (cred_row.authorized_kb_ids_json or []) if str(item).strip()]
-                if not raw_live_kbs and cred_row.kb_id and str(cred_row.kb_id).strip():
-                    raw_live_kbs = [str(cred_row.kb_id).strip()]
-                if not raw_live_kbs:
-                    raise CustomException(
-                        status_code=403,
-                        detail="当前接入凭证在检索期间已无有效授权知识库，拒绝交付结果",
-                        custom_code=40301,
-                    )
-                live_auth_kbs = frozenset(raw_live_kbs)
-                if "*" not in live_auth_kbs:
-                    if not any(kid in live_auth_kbs for kid in target_kb_ids):
-                        raise CustomException(
-                            status_code=403,
-                            detail="当前接入凭证的知识库授权范围在检索期间已被收回，拒绝交付结果",
-                            custom_code=40301,
-                        )
-                    final_ranked_hits = [h for h in final_ranked_hits if h.chunk.kb_id in live_auth_kbs]
+        await _verify_live_principal_authorization(
+            db,
+            tenant_id=tenant_id,
+            principal_id=principal_id,
+            target_kb_ids=target_kb_ids,
+        )
 
         doc_uids_by_kb: dict[str, set[str]] = {}
         for hit in final_ranked_hits:
