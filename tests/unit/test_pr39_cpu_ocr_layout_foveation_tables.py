@@ -254,6 +254,42 @@ def test_pr39_ac01_non_guillotine_topological_reading_order_and_permutation_inva
         got, _ = sort_blocks_topological_reading_order(shuffled)
         assert [b.block_id for b in got] == expected_bot_tbl
 
+    # 10. P1-1-Residual 反例：非对称长短段双栏 + 底部通栏表（单块行高窗口失效场景），及下方短标题对称变体
+    asym_2col = [
+        OrderableBlock("c1_p1", (50, 100, 460, 200), kind="paragraph"),
+        OrderableBlock("c1_p2", (50, 220, 460, 320), kind="paragraph"),
+        OrderableBlock("c1_p3", (50, 380, 460, 430), kind="paragraph"),
+        OrderableBlock("c1_p4", (50, 460, 460, 700), kind="paragraph"),
+        OrderableBlock("c2_p1", (520, 100, 940, 360), kind="paragraph"),
+        OrderableBlock("c2_p2", (520, 460, 940, 700), kind="paragraph"),
+        OrderableBlock("bot_tbl", (50, 720, 940, 900), kind="table", is_atomic=True),
+    ]
+    expected_asym = ["c1_p1", "c1_p2", "c1_p3", "c1_p4", "c2_p1", "c2_p2", "bot_tbl"]
+    res_asym, _ = sort_blocks_topological_reading_order(asym_2col)
+    assert [b.block_id for b in res_asym] == expected_asym
+    for _ in range(20):
+        shuffled = list(asym_2col)
+        rng.shuffle(shuffled)
+        got, _ = sort_blocks_topological_reading_order(shuffled)
+        assert [b.block_id for b in got] == expected_asym
+
+    asym_2col_lower_short = [
+        OrderableBlock("top_title", (50, 40, 940, 90), kind="heading"),
+        OrderableBlock("c1_p1", (50, 110, 460, 340), kind="paragraph"),
+        OrderableBlock("c1_sub", (50, 370, 460, 415), kind="heading"),
+        OrderableBlock("c1_p2", (50, 440, 460, 700), kind="paragraph"),
+        OrderableBlock("c2_p1", (520, 110, 940, 340), kind="paragraph"),
+        OrderableBlock("c2_p2", (520, 440, 940, 700), kind="paragraph"),
+    ]
+    expected_asym_lower = ["top_title", "c1_p1", "c1_sub", "c1_p2", "c2_p1", "c2_p2"]
+    res_asym_low, _ = sort_blocks_topological_reading_order(asym_2col_lower_short)
+    assert [b.block_id for b in res_asym_low] == expected_asym_lower
+    for _ in range(20):
+        shuffled = list(asym_2col_lower_short)
+        rng.shuffle(shuffled)
+        got, _ = sort_blocks_topological_reading_order(shuffled)
+        assert [b.block_id for b in got] == expected_asym_lower
+
 
 def test_pr39_ac02_real_cdla_layout_furniture_isolation_and_shared_singleton(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """PR39-AC02: 真实本地 layout_cdla.onnx + PP-OCRv6 处理页眉页脚与多栏正文，furniture 隔离且默认离线零报错。"""
@@ -561,6 +597,63 @@ def test_pr39_ac03_high_res_foveation_boundary_line_protection_and_tensor_budget
         assert strip_recrop_called == 0
         assert b_tight.degraded is True
         assert [ln.text for ln in res_jitter_tight] == ["跨切线亚像素抖动核验行"]
+
+    # 6c. P1-3-Residual 反例：3200x1000 垂直切线 x=1600、max_crops=2 预算耗尽，完整基线行提升至 source_rank=2 淘汰两侧截断残片
+    xcut_rgb = np.full((1000, 3200, 3), 255, dtype=np.uint8)
+    baseline_xcut = [
+        _UprightOcrLine(
+            "CROSS-LEFT-HALF-RIGHT-HALF-END",
+            ((1100.0, 488.0), (2100.0, 488.0), (2100.0, 512.0), (1100.0, 512.0)),
+            (1100.0, 488.0, 2100.0, 512.0),
+            0.90,
+            0,
+        ),
+    ]
+
+    def _fake_xcut_crop_runner(
+        _engine: Any,
+        _rgb_crop: np.ndarray,
+        *,
+        offset_x: int,
+        offset_y: int,
+        max_side_len: int,
+        budget: _PageOcrBudget,
+        medium_rec: Any,
+        source_rank: int,
+        allow_shrink_to_budget: bool = False,
+    ) -> tuple[list[_UprightOcrLine], bool]:
+        del _engine, _rgb_crop, offset_y, max_side_len, budget, medium_rec, source_rank, allow_shrink_to_budget
+        if offset_x == 0:
+            return (
+                [
+                    _UprightOcrLine(
+                        "CROSS-LEFT-HALF",
+                        ((1100.0, 488.0), (1728.0, 488.0), (1728.0, 512.0), (1100.0, 512.0)),
+                        (1100.0, 488.0, 1728.0, 512.0),
+                        0.96,
+                        1,
+                    ),
+                ],
+                True,
+            )
+        return (
+            [
+                _UprightOcrLine(
+                    "RIGHT-HALF-END",
+                    ((1472.0, 488.0), (2100.0, 488.0), (2100.0, 512.0), (1472.0, 512.0)),
+                    (1472.0, 488.0, 2100.0, 512.0),
+                    0.96,
+                    1,
+                ),
+            ],
+            True,
+        )
+
+    with patch.object(local_ocr, "_run_det_ribbon_rec_on_crop", side_effect=_fake_xcut_crop_runner):
+        b_xcut_tight = _PageOcrBudget(DEFAULT_DET_AREA_BUDGET, DEFAULT_REC_AREA_BUDGET, 2, time.monotonic() + 30.0)
+        res_xcut = _run_foveated_ocr(object(), xcut_rgb, baseline_xcut, [], budget=b_xcut_tight, medium_rec=None)
+        assert b_xcut_tight.degraded is True
+        assert [ln.text for ln in res_xcut] == ["CROSS-LEFT-HALF-RIGHT-HALF-END"]
 
     # 7. P2-1 反例：页级截止时间 1ms 触发超时降级（budget_degraded=True、跳过高密对焦）并返回有效基线结果
     deadline_res = run_local_ocr(

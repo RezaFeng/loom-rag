@@ -985,6 +985,23 @@ def _line_touches_internal_cut(
     return bx1 >= span_lo and bx0 <= span_hi and by0 < (cut_pos + eps_edge) and by1 > (cut_pos - eps_edge)
 
 
+def _line_straddles_internal_cut(
+    ln: _UprightOcrLine,
+    axis: str,
+    cut_pos: float,
+    span_lo: float,
+    span_hi: float,
+) -> bool:
+    """判定检测行是否真实横跨指定内部切线两侧。"""
+    bx0, by0, bx1, by1 = ln.bbox_px
+    lh = max(8.0, by1 - by0)
+    if axis == "x":
+        eps_x = max(8.0, 0.25 * lh)
+        return by1 >= span_lo and by0 <= span_hi and bx0 < (cut_pos - eps_x) and bx1 > (cut_pos + eps_x)
+    eps_y = min(max(2.0, 0.25 * lh), 0.45 * lh)
+    return bx1 >= span_lo and bx0 <= span_hi and by0 < (cut_pos - eps_y) and by1 > (cut_pos + eps_y)
+
+
 def _run_foveated_ocr(
     engine: Any,
     ocr_rgb: np.ndarray,
@@ -1132,14 +1149,26 @@ def _run_foveated_ocr(
             if cut_had_fallback:
                 unrecropped_cuts.append((axis, cut_pos, span_lo, span_hi))
 
-    # 未被完整对焦覆盖的区域，以及预算耗尽未能补裁的内部切线跨界基线行，均平滑保留参与联合去重
+    # 未被完整对焦覆盖的区域，以及预算耗尽未能补裁的内部切线跨界基线行，均平滑保留参与联合去重；
+    # 对真实横跨未补裁切线两侧的完整基线行提升至 source_rank=2，确保去重阶段淘汰单侧截断残片（source_rank=1）
     retained_baseline: list[_UprightOcrLine] = []
     for bln in baseline_lines:
         bx = (bln.bbox_px[0] + bln.bbox_px[2]) / 2.0
         by = (bln.bbox_px[1] + bln.bbox_px[3]) / 2.0
         in_covered = any(_point_in_core(bx, by, core, rot_w, rot_h) for core in covered_cores)
-        touches_unrecropped = any(_line_touches_internal_cut(bln, ax, cp, slo, shi) for ax, cp, slo, shi in unrecropped_cuts)
-        if not in_covered or touches_unrecropped:
+        straddles_unrecropped = any(_line_straddles_internal_cut(bln, ax, cp, slo, shi) for ax, cp, slo, shi in unrecropped_cuts)
+        touches_unrecropped = straddles_unrecropped or any(_line_touches_internal_cut(bln, ax, cp, slo, shi) for ax, cp, slo, shi in unrecropped_cuts)
+        if straddles_unrecropped:
+            retained_baseline.append(
+                _UprightOcrLine(
+                    text=bln.text,
+                    polygon_px=bln.polygon_px,
+                    bbox_px=bln.bbox_px,
+                    confidence=bln.confidence,
+                    source_rank=2,
+                ),
+            )
+        elif not in_covered or touches_unrecropped:
             retained_baseline.append(bln)
 
     return _deduplicate_ocr_lines([*boundary_lines, *foveated_lines, *uncut_fallback_lines, *retained_baseline])

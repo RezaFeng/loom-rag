@@ -180,10 +180,11 @@ def _horizontal_cut_severs_multicolumn_flow(
     v_min_gap: int,
     median_h: float,
 ) -> bool:
-    """判定候选水平切口是否腰斩紧邻上下窗口内共享同一合法多栏垂直中缝的纵向列流。
+    """判定候选水平切口是否腰斩紧邻上下连续分栏区共享的合法垂直中缝。
 
-    若属于大断层（``is_major_h_break``），或切口一侧存在跨栏通栏块（如顶部标题、底部通栏表），
-    或分栏列宽低于 ``_MIN_MULTICOLUMN_WIDTH`` / 中缝宽于列宽（如窄键值 KV 表单），返回 ``False``。
+    从水平切口向正上方（按 ``-nd.y1``）与正下方（按 ``+nd.y0``）执行几何前沿扫描，
+    遇到首个侵入候选垂直中缝的跨缝/通栏阻断块即停止该侧扩展；若四象限均非空且满足合法正文多栏几何约束
+    （非大断层、``min_col_w >= _MIN_MULTICOLUMN_WIDTH`` 且 ``v_gap <= min_col_w``），则判定该水平切口切断纵向列流。
     """
     h_gap, h_start, h_end = h_gap_tuple
     above_all = [nd for nd in nodes if nd.y1 <= h_start]
@@ -191,41 +192,55 @@ def _horizontal_cut_severs_multicolumn_flow(
     if not above_all or not below_all:
         return False
 
-    # 定位紧邻切口上方的局部行带与紧邻切口下方的局部行带
-    top_y_max = max(nd.y1 for nd in above_all)
-    anchor_above = [nd for nd in above_all if nd.y1 == top_y_max]
-    band_y0_above = min(nd.y0 for nd in anchor_above)
-    above_local = [nd for nd in above_all if nd.y1 > band_y0_above or (nd.y0 == band_y0_above and nd.y1 == band_y0_above)]
-
-    bot_y_min = min(nd.y0 for nd in below_all)
-    anchor_below = [nd for nd in below_all if nd.y0 == bot_y_min]
-    band_y1_below = max(nd.y1 for nd in anchor_below)
-    below_local = [nd for nd in below_all if nd.y0 < band_y1_below or (nd.y0 == band_y1_below and nd.y1 == band_y1_below)]
-
-    if len(above_local) < 2 or len(below_local) < 2:
-        return False
-
-    local_window = above_local + below_local
-    local_v_gaps = [g for g in _find_clean_gaps([(nd.x0, nd.x1) for nd in local_window]) if g[0] >= v_min_gap]
-    if not local_v_gaps:
-        return False
-
+    above_scan = sorted(above_all, key=lambda nd: (-nd.y1, nd.canon_key))
+    below_scan = sorted(below_all, key=lambda nd: (nd.y0, nd.canon_key))
+    v_starts = sorted({nd.x1 for nd in nodes})
     ref_h = min(median_h, 60.0)
-    for v_gap, v_start, v_end in local_v_gaps:
-        above_left = [nd for nd in above_local if nd.x1 <= v_start]
-        above_right = [nd for nd in above_local if nd.x0 >= v_end]
-        below_left = [nd for nd in below_local if nd.x1 <= v_start]
-        below_right = [nd for nd in below_local if nd.x0 >= v_end]
-        if not (above_left and above_right and below_left and below_right):
+
+    for v_start in v_starts:
+        v_probe_end = v_start + v_min_gap
+
+        above_left: list[_NormNode] = []
+        above_right: list[_NormNode] = []
+        for nd in above_scan:
+            if nd.x1 <= v_start:
+                above_left.append(nd)
+            elif nd.x0 >= v_probe_end:
+                above_right.append(nd)
+            else:
+                break
+        if not above_left or not above_right:
             continue
+
+        below_left: list[_NormNode] = []
+        below_right: list[_NormNode] = []
+        for nd in below_scan:
+            if nd.x1 <= v_start:
+                below_left.append(nd)
+            elif nd.x0 >= v_probe_end:
+                below_right.append(nd)
+            else:
+                break
+        if not below_left or not below_right:
+            continue
+
         left_all = above_left + below_left
         right_all = above_right + below_right
-        left_w = max(nd.x1 for nd in left_all) - min(nd.x0 for nd in left_all)
-        right_w = max(nd.x1 for nd in right_all) - min(nd.x0 for nd in right_all)
-        min_col_w = min(left_w, right_w)
-        if min_col_w < _MIN_MULTICOLUMN_WIDTH or v_gap > min_col_w:
+        actual_v_start = max(nd.x1 for nd in left_all)
+        actual_v_end = min(nd.x0 for nd in right_all)
+        actual_v_gap = actual_v_end - actual_v_start
+        if actual_v_gap < v_min_gap:
             continue
-        is_major_h_break = h_gap >= max(60.0, 1.8 * ref_h) and h_gap >= v_gap
+        if any(nd.x1 > actual_v_start and nd.x0 < actual_v_end for nd in (*left_all, *right_all)):
+            continue
+
+        left_w = actual_v_start - min(nd.x0 for nd in left_all)
+        right_w = max(nd.x1 for nd in right_all) - actual_v_end
+        min_col_w = min(left_w, right_w)
+        if min_col_w < _MIN_MULTICOLUMN_WIDTH or actual_v_gap > min_col_w:
+            continue
+
+        is_major_h_break = h_gap >= max(60.0, 1.8 * ref_h) and h_gap >= actual_v_gap
         if not is_major_h_break:
             return True
     return False
