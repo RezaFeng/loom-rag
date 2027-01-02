@@ -269,6 +269,14 @@ def _extract_npz_scalar_str(npz: Any, key: str) -> str | None:
     return None
 
 
+def _l2_normalize_rows(vecs: np.ndarray) -> np.ndarray:
+    """Apply idempotent row-wise L2 normalization to a 2D float32 embedding array."""
+    if vecs.size == 0:
+        return vecs
+    norms = np.maximum(np.linalg.norm(vecs, axis=1, keepdims=True), 1e-12)
+    return (vecs / norms).astype(np.float32, copy=False)
+
+
 def load_or_build_embedding_cache(
     *,
     cache_dir: Path,
@@ -323,6 +331,10 @@ def load_or_build_embedding_cache(
     if q_vecs.shape != expected_q_shape:
         raise RuntimeError(f"Embedding query shape mismatch: got {q_vecs.shape}, expected {expected_q_shape}")
 
+    if normalize:
+        chunk_vecs = _l2_normalize_rows(chunk_vecs)
+        q_vecs = _l2_normalize_rows(q_vecs)
+
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = cache_path.with_name(f".{cache_path.name}.{uuid.uuid4().hex[:8]}.tmp")
     with tmp_path.open("wb") as fh:
@@ -354,25 +366,22 @@ def estimate_rerank_tokens(text: str) -> int:
 
 
 def truncate_text_to_token_budget(text: str, max_tokens: int) -> str:
-    """Truncate text along token boundaries without exceeding ``max_tokens``."""
+    """Truncate text along ``_TOKEN_UNIT_RE`` boundaries so ``estimate_rerank_tokens(out) <= max_tokens``."""
     if max_tokens <= 0 or not text:
         return ""
-    if estimate_rerank_tokens(text) <= max_tokens:
-        return text
     used = 0
     cut_pos = 0
-    for match in _BODY_SPAN_RE.finditer(text):
-        span = match.group(0)
-        span_tokens = 0 if span.isspace() else estimate_rerank_tokens(span)
-        if used + span_tokens > max_tokens:
-            if used == 0 and not span.isspace():
-                # Hard-cut an oversized single token to respect strict token budget
-                char_cap = max(1, max_tokens * 3 if span.isascii() else max_tokens)
-                return text[: match.start() + char_cap].strip()
-            break
-        used += span_tokens
+    for match in _TOKEN_UNIT_RE.finditer(text):
+        tok = match.group(0)
+        tok_cost = 1 if len(tok) == 1 else (math.ceil(len(tok) / 3.0) if tok.isascii() else len(tok))
+        if used + tok_cost > max_tokens:
+            rem = max_tokens - used
+            if rem > 0 and len(tok) > 1 and tok.isascii():
+                cut_pos = match.start() + rem * 3
+            return text[:cut_pos].strip()
+        used += tok_cost
         cut_pos = match.end()
-    return text[:cut_pos].strip()
+    return text.strip()
 
 
 def _is_identifier_term(term: str) -> bool:
@@ -435,13 +444,17 @@ def select_query_anchored_rerank_window(
     doc_token_budget: int,
 ) -> RerankWindowResult:
     """Select a contiguous query-anchored body window respecting ``doc_token_budget`` (PR35 parity)."""
+    budget = max(0, int(doc_token_budget))
+    if budget == 0:
+        return RerankWindowResult(text="", window_start=0, window_end=0, prefix_tokens=0, body_tokens=0, total_doc_tokens=0)
+
     prefix_raw, body = _build_dedup_prefix_and_body(item)
-    prefix_cap = max(0, int(doc_token_budget) // 4)
+    prefix_cap = budget // 4
     prefix = truncate_text_to_token_budget(prefix_raw, prefix_cap) if prefix_raw and prefix_cap > 0 else ""
     prefix_tokens = estimate_rerank_tokens(prefix)
-    body_budget = max(1, int(doc_token_budget) - prefix_tokens)
+    body_budget = max(0, budget - prefix_tokens)
 
-    if not body:
+    if not body or body_budget == 0:
         return RerankWindowResult(
             text=prefix,
             window_start=0,
@@ -564,6 +577,9 @@ def select_query_anchored_rerank_window(
             best_tokens = estimate_rerank_tokens(window_body)
     else:
         window_body = body[best_start:best_end].strip()
+        if estimate_rerank_tokens(window_body) > body_budget:
+            window_body = truncate_text_to_token_budget(window_body, body_budget)
+            best_end = best_start + len(window_body)
         best_tokens = estimate_rerank_tokens(window_body)
 
     combined = f"{prefix}\n{window_body}" if prefix and window_body else (prefix or window_body)
@@ -585,9 +601,11 @@ def build_rerank_window_inputs(
     max_query_tokens: int = DEFAULT_RERANK_MAX_QUERY_TOKENS,
 ) -> tuple[str, list[RerankWindowResult]]:
     """Construct truncated rerank query copy and query-anchored document windows under joint token budget."""
-    q_rerank = truncate_text_to_token_budget(query, max_query_tokens)
+    available_pair_tokens = max(0, int(max_pair_tokens) - RERANK_SPECIAL_TOKENS)
+    effective_query_cap = min(max(0, int(max_query_tokens)), available_pair_tokens)
+    q_rerank = truncate_text_to_token_budget(query, effective_query_cap)
     q_tokens = estimate_rerank_tokens(q_rerank)
-    doc_budget = max(64, int(max_pair_tokens) - q_tokens - RERANK_SPECIAL_TOKENS)
+    doc_budget = max(0, available_pair_tokens - q_tokens)
 
     query_terms = set(_extract_rerank_anchor_terms(q_rerank))
     candidate_df: Counter[str] = Counter()
@@ -691,13 +709,21 @@ def classify_rerank_exception(exc: BaseException) -> str:
     return "rerank_protocol_error"
 
 
-def gpu_embed(gpu_url: str, texts: Sequence[str], batch_size: int = 32, *, model_name: str = "BAAI/bge-m3", dimensions: int | None = None) -> np.ndarray:
+def gpu_embed(
+    gpu_url: str,
+    texts: Sequence[str],
+    batch_size: int = 32,
+    *,
+    model_name: str = "BAAI/bge-m3",
+    dimensions: int | None = None,
+    normalize: bool = True,
+) -> np.ndarray:
     """Embed texts via the shared GPU server with deterministic input ordering."""
     vecs: list[list[float]] = []
     t0 = time.perf_counter()
     for i in range(0, len(texts), batch_size):
         batch = [t[:8000] if t else " " for t in texts[i : i + batch_size]]
-        payload: dict[str, Any] = {"model": model_name, "input": batch}
+        payload: dict[str, Any] = {"model": model_name, "input": batch, "normalize": bool(normalize)}
         if dimensions is not None:
             payload["dimensions"] = int(dimensions)
         res = http_json("POST", f"{gpu_url}/v1/embeddings", payload, timeout=180)
@@ -1089,6 +1115,7 @@ async def eval_loom_rag(
             batch_size=32,
             model_name=ctx.embed_model,
             dimensions=ctx.embed_dimensions,
+            normalize=ctx.normalize_embeddings,
         ),
     )
     log.info("[loom-rag:%s] Embedding cache %s (fp=%s)", name, "HIT" if cache_hit else "REBUILT", emb_fingerprint[:16])

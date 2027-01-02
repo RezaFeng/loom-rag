@@ -18,7 +18,6 @@ import asyncio
 import io
 import json
 import logging
-import math
 import os
 import subprocess
 import sys
@@ -35,6 +34,7 @@ import numpy as np
 from PIL import Image
 
 try:
+    from scripts.benchmarks.colab_flagship.eval_vidore_helper import recall_metrics
     from scripts.benchmarks.colab_flagship.ocr_error_attribution import (
         FURNITURE_BLOCK_KINDS,
         TABLE_BLOCK_KINDS,
@@ -47,6 +47,7 @@ try:
     )
     from scripts.benchmarks.colab_flagship.run_retrieval_3way import validate_rerank_response
 except ModuleNotFoundError:
+    from eval_vidore_helper import recall_metrics  # type: ignore[no-redef]
     from ocr_error_attribution import (  # type: ignore[no-redef]
         FURNITURE_BLOCK_KINDS,
         TABLE_BLOCK_KINDS,
@@ -201,30 +202,6 @@ def gpu_rerank(gpu_url: str, query: str, docs: list[str]) -> list[float]:
     return validate_rerank_response(res, len(docs))
 
 
-def _recall_metrics(ranks_list: list[list[str]], gold_list: list[str]) -> dict[str, float]:
-    """Compute Recall@1/5/10, MRR@10, and nDCG@10 for single-gold page retrieval."""
-    r1 = r5 = r10 = mrr = ndcg = 0.0
-    n = max(1, len(gold_list))
-    for ranked, gold in zip(ranks_list, gold_list, strict=True):
-        dedup = list(dict.fromkeys(ranked))
-        if gold in dedup[:1]:
-            r1 += 1.0
-        if gold in dedup[:5]:
-            r5 += 1.0
-        if gold in dedup[:10]:
-            r10 += 1.0
-            pos = dedup.index(gold) + 1
-            mrr += 1.0 / pos
-            ndcg += 1.0 / math.log2(pos + 1.0)
-    return {
-        "Recall@1": round(r1 / n, 4),
-        "Recall@5": round(r5 / n, 4),
-        "Recall@10": round(r10 / n, 4),
-        "MRR@10": round(mrr / n, 4),
-        "nDCG@10": round(ndcg / n, 4),
-    }
-
-
 def rf_parse_pdf(rf_auth: dict[str, Any], ds_id: str, fname: str, pdf_bytes: bytes, max_wait: int = 180) -> dict[str, Any]:
     """Upload one PDF to RAGFlow v1.1.0, trigger DeepDoc parsing, and fetch all chunk texts."""
     base, hdr = rf_auth["base_url"], {"Authorization": rf_auth["auth_header"]}
@@ -314,7 +291,7 @@ def fg_parse_pdf(ctx: VisionCtx, fg_auth: dict[str, Any], ds_id: str, fname: str
         return {"ok": False, "col_id": "", "s": round(time.perf_counter() - t0, 2), "text": "", "tables": 0, "error": str(exc)[:200]}
 
 
-def _mean_optional(values: Sequence[float | None]) -> float | None:
+def mean_optional(values: Sequence[float | None]) -> float | None:
     """Average non-None finite floats rounded to 4 decimals, or return None when empty."""
     valid = [float(v) for v in values if v is not None]
     return round(sum(valid) / len(valid), 4) if valid else None
@@ -468,8 +445,8 @@ def _score_gt_pages(
             "avg_s": round(sum(float(r[k]["s"]) for r in subset) / n, 2),
             "avg_body_only_1_ned": round(sum(float(r[k]["body_only_1_ned"]) for r in subset) / n, 4),
             "avg_all_content_1_ned": round(sum(float(r[k]["all_content_1_ned"]) for r in subset) / n, 4),
-            "avg_table_teds": _mean_optional(teds_vals),
-            "avg_table_teds_struct": _mean_optional(teds_struct_vals),
+            "avg_table_teds": mean_optional(teds_vals),
+            "avg_table_teds_struct": mean_optional(teds_struct_vals),
             "table_pages": len(teds_vals),
             "avg_char_recall": round(sum(float(r[k]["char_recall"]) for r in subset) / n, 4),
             "avg_char_f1": round(sum(float(r[k]["char_f1"]) for r in subset) / n, 4),
@@ -806,8 +783,8 @@ def run_suite_7_vidore_tatdqa(
             "processed_pages": len(loom_texts),
             "error_pages": len(loom_errors),
             "errors": loom_errors,
-            "hybrid": _recall_metrics(loom_hybrid_ranks, gold_list),
-            "rerank": _recall_metrics(loom_rr_ranks, gold_list),
+            "hybrid": recall_metrics(loom_hybrid_ranks, gold_list),
+            "rerank": recall_metrics(loom_rr_ranks, gold_list),
         }
 
     if "ragflow" in systems and rf_auth is not None:
@@ -818,11 +795,14 @@ def run_suite_7_vidore_tatdqa(
             headers={"Authorization": rf_auth["auth_header"]},
         )["data"]["id"]
         rf_doc_map: dict[str, str] = {}
+        rf_errors: list[dict[str, Any]] = []
         t_rf = time.perf_counter()
         for i, fn in enumerate(page_list):
             r = rf_parse_pdf(rf_auth, rf_ds, f"vd_{i:03d}.pdf", img_to_pdf_bytes(page_bytes[fn]))
             if r["doc_id"]:
                 rf_doc_map[r["doc_id"]] = fn
+            if not r.get("ok") or r.get("error"):
+                rf_errors.append({"suite": "s7_vidore", "system": "ragflow_v1_1_0", "page": fn, "error": str(r.get("error") or "parse_failed")})
         rf_ing_s = round(time.perf_counter() - t_rf, 2)
         rf_ranks: list[list[str]] = []
         rf_rr_ranks: list[list[str]] = []
@@ -849,7 +829,14 @@ def run_suite_7_vidore_tatdqa(
                 headers={"Authorization": rf_auth["auth_header"]},
             )
             rf_rr_ranks.append([rf_doc_map.get(str(c.get("document_id")), "") for c in ((s2.get("data") or {}).get("chunks") or [])])
-        out["ragflow_v1_1_0"] = {"ingest_sec": rf_ing_s, "hybrid": _recall_metrics(rf_ranks, gold_list), "rerank": _recall_metrics(rf_rr_ranks, gold_list)}
+        out["ragflow_v1_1_0"] = {
+            "ingest_sec": rf_ing_s,
+            "processed_pages": len(page_list),
+            "error_pages": len(rf_errors),
+            "errors": rf_errors,
+            "hybrid": recall_metrics(rf_ranks, gold_list),
+            "rerank": recall_metrics(rf_rr_ranks, gold_list),
+        }
 
     if "fastgpt" in systems and fg_auth is not None:
         fg_ds = http_json(
@@ -859,11 +846,14 @@ def run_suite_7_vidore_tatdqa(
             headers=fg_auth["auth_headers"],
         )["data"]
         fg_col_map: dict[str, str] = {}
+        fg_errors: list[dict[str, Any]] = []
         t_fg = time.perf_counter()
         for i, fn in enumerate(page_list):
             r = fg_parse_pdf(ctx, fg_auth, fg_ds, f"vd_{i:03d}.pdf", img_to_pdf_bytes(page_bytes[fn]))
             if r["col_id"]:
                 fg_col_map[r["col_id"]] = fn
+            if not r.get("ok") or r.get("error"):
+                fg_errors.append({"suite": "s7_vidore", "system": "fastgpt_v4_18_4", "page": fn, "error": str(r.get("error") or "parse_failed")})
         fg_ing_s = round(time.perf_counter() - t_fg, 2)
         fg_ranks: list[list[str]] = []
         fg_rr_ranks: list[list[str]] = []
@@ -892,7 +882,14 @@ def run_suite_7_vidore_tatdqa(
                 headers=fg_auth["auth_headers"],
             )
             fg_rr_ranks.append([fg_col_map.get(str(c.get("collectionId")), "") for c in ((s2.get("data") or {}).get("list") or [])])
-        out["fastgpt_v4_18_4"] = {"ingest_sec": fg_ing_s, "hybrid": _recall_metrics(fg_ranks, gold_list), "rerank": _recall_metrics(fg_rr_ranks, gold_list)}
+        out["fastgpt_v4_18_4"] = {
+            "ingest_sec": fg_ing_s,
+            "processed_pages": len(page_list),
+            "error_pages": len(fg_errors),
+            "errors": fg_errors,
+            "hybrid": recall_metrics(fg_ranks, gold_list),
+            "rerank": recall_metrics(fg_rr_ranks, gold_list),
+        }
 
     return out
 
@@ -1014,9 +1011,10 @@ def main() -> None:
     s9 = collect_suite_9_resources()
     (ctx.results_dir / "s9_resources_3way.json").write_text(json.dumps(s9, indent=2, ensure_ascii=False), encoding="utf-8")
 
-    # Enforce strict completeness & zero-error gate across s8a, s8b, and s7 before marking DONE.
+    # Enforce strict completeness & zero-error gate across s8a, s8b, and s7 (all active stacks) before marking DONE.
     active_keys = [k for s, k in (("loom", "loom_pr27"), ("ragflow", "ragflow_deepdoc"), ("fastgpt", "fastgpt_pdf")) if s in systems]
-    expected_pages = (24 + 25) * len(active_keys) + (int(s7.get("n_pages", 0)) if "loom" in systems else 0)
+    s7_sys_keys = [k for s, k in (("loom", "loom_pr27"), ("ragflow", "ragflow_v1_1_0"), ("fastgpt", "fastgpt_v4_18_4")) if s in systems]
+    expected_pages = (24 + 25) * len(active_keys) + int(s7.get("n_pages", 0)) * len(s7_sys_keys)
     processed_pages = 0
     error_count = 0
     error_details: list[dict[str, Any]] = []
@@ -1030,10 +1028,13 @@ def main() -> None:
                 if sys_rec.get("error"):
                     error_count += 1
                     error_details.append({"suite": suite_label, "system": sys_key, "idx": page_row.get("idx"), "error": sys_rec["error"]})
-    if "loom" in systems and "loom_pr27" in s7:
-        processed_pages += int(s7["loom_pr27"].get("processed_pages", 0))
-        error_count += int(s7["loom_pr27"].get("error_pages", 0))
-        error_details.extend(s7["loom_pr27"].get("errors", []))
+    for s7_key in s7_sys_keys:
+        s7_rec = s7.get(s7_key)
+        if not isinstance(s7_rec, dict):
+            continue
+        processed_pages += int(s7_rec.get("processed_pages", 0))
+        error_count += int(s7_rec.get("error_pages", 0))
+        error_details.extend(s7_rec.get("errors", []))
 
     assert_complete_ocr_run(
         expected_pages,

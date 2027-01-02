@@ -116,7 +116,7 @@ def levenshtein_distance(a: str, b: str) -> int:
         return len(a)
 
     try:
-        from rapidfuzz.distance import Levenshtein
+        from rapidfuzz.distance import Levenshtein  # type: ignore[import-not-found]
 
         return int(Levenshtein.distance(a, b))
     except ImportError:
@@ -660,25 +660,17 @@ def _in_furniture_margin_band(bbox: tuple[float, float, float, float], norm_len:
     return bool((x1 <= 0.07 or x0 >= 0.93) and norm_len <= 24)
 
 
-def _best_overlap_with_segments(norm_text: str, segments: Sequence[_GtSegment], full_norm: str) -> float:
-    """Estimate maximum sequence-preserving similarity of ``norm_text`` against a ground-truth body."""
-    if not norm_text or not full_norm:
-        return 0.0
-    if norm_text in full_norm:
-        return 1.0
-    best = 0.0
-    for seg in segments:
-        f1, cont, _ = _ngram_overlap_stats(seg.norm_text, norm_text)
-        score = max(_norm_edit_sim_pre(seg.norm_text, norm_text), f1)
-        if cont >= 0.60 and len(norm_text) <= len(seg.norm_text) * 1.1:
-            _, sub_sim = _find_best_substring_offset(norm_text, seg.norm_text)
-            score = max(score, sub_sim)
-        if score > best:
-            best = score
-    if best < 0.55 and 8 <= len(norm_text) <= len(full_norm):
-        _, full_sub_sim = _find_best_substring_offset(norm_text, full_norm)
-        best = max(best, full_sub_sim)
-    return best
+def _matches_furniture_text(blk: _PredBlock, furn_segments: Sequence[_GtSegment], furn_norm: str) -> bool:
+    """Return True when ``blk`` matches explicit ground-truth furniture text."""
+    if not furn_norm:
+        return False
+    if blk.norm_text in furn_norm:
+        return True
+    for fseg in furn_segments:
+        f1, cont, _ = _ngram_overlap_stats(fseg.norm_text, blk.norm_text)
+        if max(_norm_edit_sim_pre(fseg.norm_text, blk.norm_text), f1, cont) >= 0.60:
+            return True
+    return False
 
 
 def _filter_furniture_leakage(
@@ -691,34 +683,54 @@ def _filter_furniture_leakage(
     furn_segments = _split_body_segments(gt_furniture_text) if gt_furniture_text else []
     furn_norm = normalize_ocr_text(gt_furniture_text) if gt_furniture_text else ""
 
+    active_blocks = [blk for blk in pred_blocks if blk.kind not in FURNITURE_BLOCK_KINDS]
+    classified: list[tuple[_PredBlock, bool, bool, bool]] = []
+    for blk in active_blocks:
+        matches_gt_furn = _matches_furniture_text(blk, furn_segments, furn_norm)
+        is_page_num = bool(_PAGE_NUMBER_RE.match(blk.text.strip()))
+        in_margin = blk.bbox is not None and _in_furniture_margin_band(blk.bbox, len(blk.norm_text))
+        classified.append((blk, matches_gt_furn, is_page_num, in_margin))
+
+    interior_blocks = [blk for blk, m_furn, is_pnum, in_m in classified if not (m_furn or is_pnum or in_m)]
+    interior_norm = "".join(blk.norm_text for blk in interior_blocks)
+
+    uncovered_gt_segments = [
+        seg
+        for seg in gt_segments
+        if seg.norm_text not in interior_norm and not any(_norm_edit_sim_pre(seg.norm_text, iblk.norm_text) >= 0.55 for iblk in interior_blocks)
+    ]
+
     kept: list[_PredBlock] = []
     leaked_chars = 0
-    for blk in pred_blocks:
-        if blk.kind in FURNITURE_BLOCK_KINDS:
-            continue
-        if _best_overlap_with_segments(blk.norm_text, gt_segments, gt_body_norm) >= 0.55:
+    kept_margin_norm_parts: list[str] = []
+
+    for blk, matches_gt_furn, is_page_num, in_margin in classified:
+        if not (matches_gt_furn or is_page_num or in_margin):
             kept.append(blk)
             continue
 
-        is_furniture = False
-        if furn_norm:
-            if blk.norm_text in furn_norm:
-                is_furniture = True
+        covered_norm = interior_norm + "".join(kept_margin_norm_parts)
+        gt_occ = gt_body_norm.count(blk.norm_text) if gt_body_norm else 0
+        covered_occ = covered_norm.count(blk.norm_text) if covered_norm else 0
+
+        if matches_gt_furn or is_page_num:
+            # Explicit furniture or standalone page number already covered in body (or not matching any uncovered segment) is leakage.
+            if covered_occ >= gt_occ or not any(_norm_edit_sim_pre(seg.norm_text, blk.norm_text) >= 0.65 for seg in uncovered_gt_segments):
+                leaked_chars += len(blk.norm_text)
             else:
-                for fseg in furn_segments:
-                    f1, cont, _ = _ngram_overlap_stats(fseg.norm_text, blk.norm_text)
-                    if max(_norm_edit_sim_pre(fseg.norm_text, blk.norm_text), f1, cont) >= 0.60:
-                        is_furniture = True
-                        break
-        if not is_furniture and blk.bbox is not None and _in_furniture_margin_band(blk.bbox, len(blk.norm_text)):
-            is_furniture = True
-        if not is_furniture and _PAGE_NUMBER_RE.match(blk.text.strip()):
-            is_furniture = True
+                kept.append(blk)
+                kept_margin_norm_parts.append(blk.norm_text)
+            continue
 
-        if is_furniture:
-            leaked_chars += len(blk.norm_text)
-        else:
+        # Margin-band only (not explicit furniture and not a standalone page number): keep only if genuine uncovered body content.
+        matches_uncovered_seg = any(_norm_edit_sim_pre(seg.norm_text, blk.norm_text) >= 0.55 for seg in uncovered_gt_segments)
+        covers_missing_long_span = len(blk.norm_text) >= 8 and covered_occ < gt_occ
+        if matches_uncovered_seg or covers_missing_long_span:
             kept.append(blk)
+            kept_margin_norm_parts.append(blk.norm_text)
+        else:
+            leaked_chars += len(blk.norm_text)
+
     return kept, leaked_chars
 
 
@@ -864,7 +876,6 @@ def _find_best_substring_offset(needle: str, haystack: str) -> tuple[int, float]
 def _align_segments_and_score(
     gt_segments: Sequence[_GtSegment],
     pred_blocks: Sequence[_PredBlock],
-    gt_body_norm: str,
 ) -> tuple[int, int, int, list[tuple[int, int]]]:
     """Align GT segments and deduplicated pred blocks independently of global reading order."""
     if not gt_segments:
@@ -986,10 +997,6 @@ def _align_segments_and_score(
             gseg = gt_segments[min(matched_pred_to_gts[pi])]
             local_pos, _ = _find_best_substring_offset(pblk.norm_text, gseg.norm_text)
             pred_anchors.append((pi, gseg.start_offset + max(0, local_pos)))
-        else:
-            pos, sub_sim = _find_best_substring_offset(pblk.norm_text, gt_body_norm)
-            if pos >= 0 and sub_sim >= 0.55:
-                pred_anchors.append((pi, pos))
 
     return missed_chars, cer_chars, len(matched_gt_to_preds), pred_anchors
 
@@ -1029,7 +1036,6 @@ def attribute_ocr_errors(
     missed_chars, cer_chars, matched_gt_count, pred_anchors = _align_segments_and_score(
         gt_segments,
         dedup_blocks,
-        gt_body_norm,
     )
 
     anchor_map = dict(pred_anchors)

@@ -53,7 +53,7 @@ def _gpu_rerank(gpu_url: str, query: str, docs: list[str]) -> list[float]:
     return validate_rerank_response(res, len(docs))
 
 
-def _recall_metrics(ranks_list: list[list[str]], gold_list: list[str]) -> dict[str, float]:
+def recall_metrics(ranks_list: list[list[str]], gold_list: list[str]) -> dict[str, float]:
     """Compute Recall@1/5/10, MRR@10, and nDCG@10 for single-gold page retrieval."""
     r1 = r5 = r10 = mrr = ndcg = 0.0
     n = max(1, len(gold_list))
@@ -163,7 +163,7 @@ async def _run(args: argparse.Namespace, inp: dict[str, Any]) -> dict[str, dict[
         await raw.close()
 
     golds = [q["fn"] for q in queries]
-    return {"hybrid": _recall_metrics(hyb_ranks, golds), "rerank": _recall_metrics(rr_ranks, golds)}
+    return {"hybrid": recall_metrics(hyb_ranks, golds), "rerank": recall_metrics(rr_ranks, golds)}
 
 
 def main() -> None:

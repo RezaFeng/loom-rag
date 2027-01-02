@@ -81,6 +81,7 @@ class EmbedRequest(BaseModel):
     model: str = EMBED_MODEL_ID
     encoding_format: str | None = None
     dimensions: int | None = None
+    normalize: bool = True
 
 
 class RerankRequest(BaseModel):
@@ -156,10 +157,12 @@ def embeddings(req: EmbedRequest) -> dict[str, Any]:
             total_tokens += int(enc["attention_mask"].sum().item())
             out = _embed_model(**enc)
             vecs = out.last_hidden_state[:, 0].float()
-            vecs = torch.nn.functional.normalize(vecs, p=2, dim=1)
+            if req.normalize:
+                vecs = torch.nn.functional.normalize(vecs, p=2, dim=1)
             if req.dimensions is not None and 0 < req.dimensions < vecs.shape[1]:
                 vecs = vecs[:, : req.dimensions]
-                vecs = torch.nn.functional.normalize(vecs, p=2, dim=1)
+                if req.normalize:
+                    vecs = torch.nn.functional.normalize(vecs, p=2, dim=1)
             vecs_list = vecs.cpu().tolist()
             for idx, vec in zip(batch_idx, vecs_list, strict=True):
                 results[idx] = vec

@@ -8,6 +8,7 @@ import io
 import json
 import math
 import urllib.error
+from collections.abc import Callable, Collection
 from pathlib import Path
 from typing import Any
 
@@ -273,12 +274,19 @@ def test_rerank_protocol_bijection_and_five_bucket_accounting() -> None:
         {"results": [{"index": 0, "relevance_score": math.inf}, {"index": 1, "relevance_score": 0.8}]},
         {"results": [{"index": 0, "relevance_score": True}, {"index": 1, "relevance_score": 0.8}]},
     ]
+
+    def _make_static_transport(resp: Any) -> Callable[[str, str, Any, float], Any]:
+        def _transport(_m: str, _u: str, _p: Any, _t: float) -> Any:
+            return resp
+
+        return _transport
+
     for bad in bad_responses:
         sc_p, _, _, st_p = ret_mod.execute_rerank_with_accounting(
             query="q",
             docs=["d0", "d1"],
             counters=counters,
-            transport=lambda _m, _u, _p, _t, resp=bad: resp,
+            transport=_make_static_transport(bad),
         )
         assert sc_p is None
         assert st_p == "rerank_protocol_error"
@@ -593,7 +601,7 @@ def test_group_by_source_page_id_aggregates_five_degraded_variants() -> None:
 # ---------- PR37-AC04: 6-Category Dataset-Agnostic OCR Error Attribution & Anti-Overfitting ----------
 
 
-def _assert_zero_buckets(attr: attr_mod.OcrErrorAttribution, *, exclude: set[str] = frozenset()) -> None:
+def _assert_zero_buckets(attr: attr_mod.OcrErrorAttribution, *, exclude: Collection[str] = frozenset()) -> None:
     """Assert all non-excluded orthogonal error buckets equal zero."""
     buckets = {
         "furniture_leakage_chars": float(attr.furniture_leakage_chars),
@@ -854,3 +862,87 @@ def test_attribution_handles_margin_only_furniture_adjacent_dups_and_merged_line
     assert exact_scores == {"teds_full": 1.0, "teds_struct": 1.0}
     assert broken_scores["teds_struct"] < 1.0
     assert broken_scores["teds_full"] <= broken_scores["teds_struct"]
+
+
+def test_furniture_substring_of_body_does_not_leak_or_pollute_reading_order() -> None:
+    """PR37-AC04 (P1-1 counterexamples): Bare page number and header matching body substrings count as furniture with zero inversions."""
+    gt_body = "Section 12 defines the 2026 audit rules.\nSection 13 details quarterly reconciliation."
+    body_blocks = [
+        {"kind": "paragraph", "text": "Section 12 defines the 2026 audit rules.", "bbox": [100, 180, 900, 260]},
+        {"kind": "paragraph", "text": "Section 13 details quarterly reconciliation.", "bbox": [100, 300, 900, 380]},
+    ]
+
+    # Counterexample A: bare page number "12" in footer while "12" also appears inside body
+    r_bare_pnum = attr_mod.attribute_ocr_errors(
+        gt_body,
+        [*body_blocks, {"kind": "paragraph", "text": "12", "bbox": [480, 945, 520, 980]}],
+    )
+    assert r_bare_pnum.furniture_leakage_chars == len("12")
+    _assert_zero_buckets(r_bare_pnum, exclude={"furniture_leakage_chars"})
+
+    # Counterexample B: top running header "2026 Audit Rules" matching gt_furniture_text while also a substring of body
+    r_header_sub = attr_mod.attribute_ocr_errors(
+        gt_body,
+        [{"kind": "paragraph", "text": "2026 Audit Rules", "bbox": [80, 18, 920, 52]}, *body_blocks],
+        gt_furniture_text="2026 Audit Rules",
+    )
+    assert r_header_sub.furniture_leakage_chars == len("2026auditrules")
+    _assert_zero_buckets(r_header_sub, exclude={"furniture_leakage_chars"})
+
+
+def test_rerank_truncation_and_joint_budget_hold_on_slash_heavy_paths_and_small_caps() -> None:
+    """PR37-AC01 (P1-2 counterexample): Slash/dot-heavy paths strictly respect query cap and joint W_pair token budget."""
+    q = "/".join(f"p{i}" for i in range(120))
+    doc_path = "a/b/c/" * 300
+    q_rr, wins = ret_mod.build_rerank_window_inputs(
+        q,
+        [ret_mod.RerankInput(body=doc_path, doc_title="Path Index", heading_path="a/b/c")],
+        max_pair_tokens=512,
+        max_query_tokens=128,
+    )
+    q_toks = ret_mod.estimate_rerank_tokens(q_rr)
+    assert q_toks <= 128
+    assert ret_mod.estimate_rerank_tokens(wins[0].text) == wins[0].total_doc_tokens
+    assert q_toks + wins[0].total_doc_tokens + ret_mod.RERANK_SPECIAL_TOKENS <= 512
+
+    # Small max_pair_tokens also strictly honors the joint budget
+    q_small, wins_small = ret_mod.build_rerank_window_inputs(
+        q,
+        [ret_mod.RerankInput(body=doc_path, doc_title="Path Index")],
+        max_pair_tokens=48,
+        max_query_tokens=128,
+    )
+    assert ret_mod.estimate_rerank_tokens(q_small) + wins_small[0].total_doc_tokens + ret_mod.RERANK_SPECIAL_TOKENS <= 48
+
+
+def test_embedding_cache_normalize_flag_enforces_unit_l2_norm(tmp_path: Path) -> None:
+    """PR37-AC01 (P2-1): normalize=True applies idempotent row-wise L2 normalization; normalize=False preserves raw scale."""
+
+    def _unnormalized_embed(texts: Any) -> np.ndarray:
+        return np.full((len(list(texts)), 4), 3.0, dtype=np.float32)
+
+    c_norm, q_norm, _, _ = ret_mod.load_or_build_embedding_cache(
+        cache_dir=tmp_path,
+        name="norm_true",
+        corpus_texts=["doc a", "doc b"],
+        query_texts=["query a"],
+        model_name="BAAI/bge-m3",
+        dimensions=4,
+        normalize=True,
+        embed_fn=_unnormalized_embed,
+    )
+    assert np.allclose(np.linalg.norm(c_norm, axis=1), 1.0, atol=1e-5)
+    assert np.allclose(np.linalg.norm(q_norm, axis=1), 1.0, atol=1e-5)
+
+    c_raw, q_raw, _, _ = ret_mod.load_or_build_embedding_cache(
+        cache_dir=tmp_path,
+        name="norm_false",
+        corpus_texts=["doc a", "doc b"],
+        query_texts=["query a"],
+        model_name="BAAI/bge-m3",
+        dimensions=4,
+        normalize=False,
+        embed_fn=_unnormalized_embed,
+    )
+    assert np.allclose(np.linalg.norm(c_raw, axis=1), 6.0, atol=1e-5)
+    assert np.allclose(np.linalg.norm(q_raw, axis=1), 6.0, atol=1e-5)

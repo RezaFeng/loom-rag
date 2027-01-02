@@ -22,7 +22,6 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +35,7 @@ try:
     from scripts.benchmarks.colab_flagship.run_ocr_vision_3way import (
         char_f1_rec,
         extract_vision_page_views,
+        mean_optional,
         recognize_page_with_production_probes,
     )
 except ModuleNotFoundError:
@@ -48,17 +48,12 @@ except ModuleNotFoundError:
     from run_ocr_vision_3way import (  # type: ignore[no-redef]
         char_f1_rec,
         extract_vision_page_views,
+        mean_optional,
         recognize_page_with_production_probes,
     )
 
 logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(message)s", datefmt="%H:%M:%S")
 log = logging.getLogger("run_loom_vlm_ablation")
-
-
-def _mean_optional(values: Sequence[float | None]) -> float | None:
-    """Average non-None finite floats rounded to 4 decimals, or return None when empty."""
-    valid = [float(v) for v in values if v is not None]
-    return round(sum(valid) / len(valid), 4) if valid else None
 
 
 def _eval_vidore_texts(
@@ -241,8 +236,8 @@ async def _recognize_manifest(
             "avg_s": round(sum(float(r["s"]) for r in sub) / n, 2),
             "avg_body_only_1_ned": round(sum(float(r["body_only_1_ned"]) for r in sub) / n, 4),
             "avg_all_content_1_ned": round(sum(float(r["all_content_1_ned"]) for r in sub) / n, 4),
-            "avg_table_teds": _mean_optional(teds_vals),
-            "avg_table_teds_struct": _mean_optional(teds_struct_vals),
+            "avg_table_teds": mean_optional(teds_vals),
+            "avg_table_teds_struct": mean_optional(teds_struct_vals),
             "table_pages": len(teds_vals),
             "avg_char_recall": round(sum(float(r["char_recall"]) for r in sub) / n, 4),
             "avg_char_f1": round(sum(float(r["char_f1"]) for r in sub) / n, 4),
