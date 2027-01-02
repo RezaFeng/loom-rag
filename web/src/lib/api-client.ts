@@ -625,23 +625,6 @@ export const kbApi = {
       body: JSON.stringify(payload),
     }),
 
-  difyRetrieve: (
-    kbId: string,
-    payload: {
-      knowledge_id: string;
-      query: string;
-      retrieval_setting: { top_k: number; score_threshold: number };
-    },
-  ) =>
-    apiFetch<{ records: Array<{ content: string; score: number; title: string; metadata: Record<string, unknown> }> }>(
-      '/v1/dify/retrieval',
-      {
-        method: 'POST',
-        kbId,
-        body: JSON.stringify(payload),
-      },
-    ),
-
   listTables: (kbId: string, docUid?: string) => {
     const docQuery = docUid ? `&doc_uid=${encodeURIComponent(docUid)}` : '';
     return apiFetch<Array<Record<string, unknown>>>(`/v1/tables?limit=50${docQuery}`, { kbId });

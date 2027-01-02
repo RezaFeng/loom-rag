@@ -986,7 +986,7 @@ export function App() {
       />
     );
   } else if (activeNav === 'integrations') {
-    const labelMap = { mcp: 'MCP 工具调测', rest: 'REST 与 Dify 接入', events: '事件通知与同步' };
+    const labelMap = { mcp: 'MCP 工具调测', rest: 'REST 接入', events: '事件通知与同步' };
     breadcrumbs = [{ label: '开放接入' }, { label: labelMap[integrationsTab] }];
     headerActions = (
       <AppButton variant="primary" size="sm" onClick={() => setKeysOpen(true)}>
@@ -1000,7 +1000,7 @@ export function App() {
         onValueChange={(v) => setIntegrationsTab(v as typeof integrationsTab)}
         items={[
           { value: 'mcp', label: 'MCP 工具调测' },
-          { value: 'rest', label: 'REST 与 Dify 接入' },
+          { value: 'rest', label: 'REST 接入' },
           { value: 'events', label: '事件通知与同步' },
         ]}
       />

@@ -517,45 +517,6 @@
         }
       }
     },
-    "13_dify_retrieval_200": {
-      "phase": "current_and_target",
-      "description": "Dify 外部知识库标准检索协议返回 records 数组与溯源 metadata",
-      "request": {
-        "method": "POST",
-        "path": "/v1/dify/retrieval",
-        "headers": {
-          "Authorization": "Bearer kb-demo-token",
-          "X-Tenant-Id": "tenant-baseline",
-          "X-Authorized-KB-IDs": "kb-alpha"
-        },
-        "body": {
-          "knowledge_id": "kb-alpha",
-          "query": "信息安全风险评估执行周期",
-          "retrieval_setting": {
-            "top_k": 5,
-            "score_threshold": 0.0
-          }
-        }
-      },
-      "response": {
-        "http_status": 200,
-        "body": {
-          "records": [
-            {
-              "content": "[ref:c1] 组织应每十二个月执行一次全面风险评估，并记录风险处置计划。",
-              "score": 0.92,
-              "title": "ISO/IEC 27001-2022 信息安全管理体系要求",
-              "metadata": {
-                "kb_id": "kb-alpha",
-                "doc_uid": "0194b1a0-0000-7000-8000-000000000101",
-                "doc_version": 1,
-                "page_start": 1
-              }
-            }
-          ]
-        }
-      }
-    },
     "14_unauthorized_kb_forbidden_403": {
       "phase": "current_and_target",
       "description": "调用方仅获 kb-alpha 授权但越权请求 kb-bravo，服务端统一拒绝并返回 HTTP 403 / 40301",

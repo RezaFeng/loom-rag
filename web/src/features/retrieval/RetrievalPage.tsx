@@ -217,7 +217,6 @@ export function RetrievalPage({
   const [hasSearched, setHasSearched] = useState(false);
   const [result, setResult] = useState<RetrievalResponseView>(isLiveMode ? EMPTY_LIVE_RESULT : INITIAL_RETRIEVAL_DEMO);
   const [selectedRef, setSelectedRef] = useState<string>(isLiveMode ? '' : 'c1');
-  const [difySummary, setDifySummary] = useState<string>('');
 
   const [planA, setPlanA] = useState('default');
   const [planB, setPlanB] = useState('fast');
@@ -252,7 +251,6 @@ export function RetrievalPage({
       if (!q) return;
       setRunning(true);
       setSearchError(null);
-      setDifySummary('');
       try {
         const res = await kbApi.retrieve(
           activeKbId,
@@ -382,23 +380,6 @@ export function RetrievalPage({
     await executeLiveSearch(query, false);
   };
 
-  const runDifyCheck = async () => {
-    if (!isLiveMode) {
-      setDifySummary('离线演示模式：Dify 外部知识库协议格式校验正常');
-      return;
-    }
-    try {
-      const res = await kbApi.difyRetrieve(activeKbId, {
-        knowledge_id: activeKbId,
-        query: query.trim() || INITIAL_RETRIEVAL_DEMO.query,
-        retrieval_setting: { top_k: 5, score_threshold: 0.0 },
-      });
-      setDifySummary(`Dify 兼容协议验证通过，返回 ${res.records.length} 条记录`);
-    } catch (err) {
-      pushToast(`Dify 协议校验失败：${formatApiError(err)}`, 'danger');
-    }
-  };
-
   return (
     <div className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-y-auto lg:overflow-hidden">
       <div className="flex-1 min-w-0 lg:overflow-y-auto scrollbar-thin px-3.5 py-3.5 sm:px-6 sm:py-4 flex flex-col gap-4">
@@ -450,9 +431,6 @@ export function RetrievalPage({
               <AppSwitch checked={includeAbolished} onCheckedChange={setIncludeAbolished} ariaLabel="含已废止文档" />
               <span>含已废止</span>
             </label>
-            <AppButton variant="outline" size="sm" onClick={() => void runDifyCheck()} className="sm:ml-auto">
-              校验 Dify 协议
-            </AppButton>
           </div>
           <div
             aria-label="多维布尔标签筛选"
@@ -525,11 +503,6 @@ export function RetrievalPage({
               </div>
             )}
           </div>
-          {difySummary && (
-            <div className="px-3 py-2 rounded-[8px] bg-semantic-success-bg border border-semantic-success-border text-[12px] text-semantic-success-ink">
-              {difySummary}
-            </div>
-          )}
         </div>
 
         {searchError && (

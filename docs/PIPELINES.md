@@ -6,7 +6,7 @@
 
 ## 1. 产品边界与总体结构
 
-将 rag-pro 交付为独立的无头知识库服务。上游业务系统负责用户身份、授权和对话，知识库负责把文件转成可追溯的证据，支持按需精读和表格计算。默认按 REST、Dify 和 MCP 接入，内部 Python 包可随服务演进。客户差异用知识库绑定的方案表达。
+将 rag-pro 交付为独立的无头知识库服务。上游业务系统负责用户身份、授权和对话，知识库负责把文件转成可追溯的证据，支持按需精读和表格计算。默认按 REST 和 MCP 接入，内部 Python 包可随服务演进。客户差异用知识库绑定的方案表达。
 
 **建议每个知识库绑定一个发布版本。** 一个版本包含文件路由表、若干入库图、索引契约、若干检索图和强制策略。一个库可以同时装 PDF、Excel、Markdown，也可以对同一份索引选择快速检索和精排检索。文档格式决定如何解析，业务场景决定如何检索，两者通过索引契约衔接。
 
@@ -168,7 +168,7 @@ output: evidence
 | 5 融合 | 纯净等权 DBSF 或 RRF，标签可软提权（无特权锚点通道） |
 | 6 层级引用、7 补查 | 父子扩展（批量 SQL）、RefWalk、`AMENDS` 共召回默认开启；`recall.stat_multihop` 作为可选算子按需编排 |
 | 8 精排、9 多样性 | Cross Encoder 默认 40 窗口 3 段保底配额（超时沿用上一步排序）；`rank.dpp`/`rank.mmr` 保留为可选算子 |
-| 10 引用 | 服务端校验有效版本与出处，按 REST、Dify、MCP 格式输出，诊断信息按权限返回 |
+| 10 引用 | 服务端校验有效版本与出处，按 REST、MCP 格式输出，诊断信息按权限返回 |
 
 **强制规则**。从可信网关或服务凭证取得租户和授权库集合，请求库与之求交，空集直接拒绝。检索、分面、目录、表查询、精读、原件下载和缓存命中均使用同一范围。索引过滤后按 PG 当前版本、构建、有效期与生命周期复核。历史模式需专门授权。PG 校验失败时关闭本次读取。原始索引聚合可能包含废止文档，分面默认按已验证候选统计并标注口径。
 
@@ -241,7 +241,7 @@ policies: [current-version@1, source-required@1]
 | POST /v1/documents 与 POST /v1/documents/upload | 沿用 wait_timeout_ms、200/202 和预检 422/413。受理时返回 doc_uid、run_uid、release_code（未认领前 build_uid 可为空） |
 | GET /v1/runs/{run_uid} 与 POST /v1/runs/{run_uid}/cancel | 返回阶段、进度、告警、失败原因与可重试状态；协作取消按精确 run_uid 生效 |
 | POST /v1/retrieve | 可选 profile 指向授权库已发布的检索方案。响应包含证据、出处、降级原因、trace_id |
-| Dify /v1/dify/retrieval 与 MCP 工具契约（现行 5 工具 + PR 11 第 6 工具 `kb_verify_process`） | 适配原协议，外部知识库 ID 由服务端映射到授权范围，协议专用字段在适配层转换；MCP 现行提供 `kb_search`、`kb_inspect_doc`、`kb_read`、`kb_query_table` 与 `kb_list_kbs`，PR 11 新增确定性流程校验工具 `kb_verify_process` |
+| MCP 工具契约（现行 6 工具，含 `kb_verify_process`） | 外部知识库 ID 由服务端映射到授权范围，协议专用字段在适配层转换；MCP 提供 `kb_search`、`kb_inspect_doc`、`kb_read`、`kb_query_table`、`kb_list_kbs` 与确定性流程校验工具 `kb_verify_process` |
 | GET /v1/admin/operators | 建议新增。按类型返回端口、参数约束、可用版本和依赖健康状态 |
 | POST /v1/admin/releases/validate、/preview | 建议新增。校验返回编译诊断和重建范围。预览隔离写入，支持样例解析及检索对照 |
 | POST /v1/admin/kbs/{id}/releases | 建议新增。携带期望 revision 和目标方案，返回发布结果或回填任务 ID。回滚复用同一流程 |
@@ -260,7 +260,7 @@ app/
 │   ├── deps.py                 # 身份、授权范围、请求级数据库会话
 │   └── v1/
 │       ├── router.py           # 聚合 APIRouter
-│       └── routes/             # health、documents、retrieve、ontology、dify
+│       └── routes/             # health、documents、retrieve、ontology、mcp
 ├── schemas/                    # 共享请求和响应模型
 ├── services/                   # 应用用例与事务
 ├── db/                         # SQLAlchemy 引擎、会话和连接管理
@@ -305,5 +305,5 @@ app/
 
 1. **跑通最小闭环**。先做 Markdown 与原生 PDF 两条入库路径，共享 DOM、切块、BM25 与引用。实现注册、串并行、端口校验、单库绑定、任务恢复和版本门控。用同一问题验证上传、检索、精读、换版、删除。
 2. **证明组合能力**。加入向量、RRF、DBSF、精排和降级，交付两套检索模板和回放评测。验收同一份索引切换排序、同一套切块处理不同格式、错误组合在发布前被定位。
-3. **完成原规范一期覆盖**。补齐 Office、OFD、图片、扫描与混合 PDF、HTML、CSV、TXT、复杂表格、行业策略、MCP、Dify、调试控制台和离线交付矩阵。执行故障注入与权限回归。
+3. **完成原规范一期覆盖**。补齐 Office、OFD、图片、扫描与混合 PDF、HTML、CSV、TXT、复杂表格、行业策略、MCP、调试控制台和离线交付矩阵。执行故障注入与权限回归。
 4. **进入规模化交付**。用真实分布验证增量回填、双代切换、容量与恢复，再按需求扩展 CAD、行业文件和独立向量库。

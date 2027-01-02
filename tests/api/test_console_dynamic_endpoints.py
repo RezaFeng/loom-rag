@@ -143,7 +143,7 @@ def test_console_dynamic_endpoints_roundtrip(isolated_db: Path) -> None:
             assert r_qos.status_code == 200, r_qos.text
             assert r_qos.json()["data"]["runtime_policy"]["pause_bulk"] is True
 
-            r_cred = await client.post("/v1/admin/credentials", headers=headers, json={"name": "Dify 生产接入"})
+            r_cred = await client.post("/v1/admin/credentials", headers=headers, json={"name": "生产智能体接入"})
             assert r_cred.status_code == 201, r_cred.text
             cred_id = r_cred.json()["data"]["id"]
             r_creds = await client.get("/v1/admin/credentials", headers=headers)

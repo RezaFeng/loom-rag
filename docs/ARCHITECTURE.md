@@ -7,7 +7,7 @@
 ## 第 1 章：设计目标、业务约束与核心架构原则
 
 ### 1.1 业务场景与文档复杂度
-本组件作为独立的外部知识库底座，外挂服务于任意智能体平台（Dify、Coze、FastGPT、自研 ReAct Agent 等），承载国企生产与管理全生命周期文档：
+本组件作为独立的外部知识库底座，外挂服务于任意智能体平台（如 Loom、Coze、FastGPT、自研 ReAct Agent 等），承载国企生产与管理全生命周期文档：
 - **长规范文档**：《电力安全工作规程》、国标/行标/企标（`GB/T`、`DL/T`、`Q/GDW`、`Q/CSG`）、继电保护作业指导书（100–1,000 页，强条款层级作用域、密集跨条款引用、**严禁召回已废止旧版**）。
 - **复杂结构化表格**：继电保护定值单、主变压器预防性试验报告、设备台账 BOM（上半截 KV 表单头 + 下半截多级复合表头、跨行跨列合并单元格 `rowspan/colspan`、跨 3–10 页续表）。
 - **扫描件与公文**：红头发文、圆/椭圆红章压字、倾斜/弯曲拍照件、满页斜向防泄密工号水印、老旧方正/WPS 导出的 CMap 乱码伪文字层 PDF、国产 OFD。
@@ -20,7 +20,7 @@
 4. **模态分期策略**：
    - **一期（MVP 必保）**：Office 全系（`.docx/.xlsx/.pptx/.xlsb` + 97–2003 `.doc/.xls/.ppt`）、国产 `.ofd`、`.pdf`（原生数字 / 图文混排 / 扫描红头盖章 / 长规范 / 复杂表格）、图片（单/多页 TIFF/PNG/JPEG）、HTML/Markdown/CSV/TXT。
    - **二期（一期预留扩展槽）**：CAD（`.dwg/.dxf`）、知网（`.caj`）、电力专用文件（IEC 61850 `.scd/.icd`、CIM/E、COMTRADE 元数据）、以及按专题库可选开启的异步 **Topic Wiki 编译层**。
-5. **交付**。uv 锁定依赖，API 与 Celery Worker 使用同一应用镜像分进程运行。通过 REST、Dify 与 Python MCP SDK 提供服务。
+5. **交付**。uv 锁定依赖，API 与 Celery Worker 使用同一应用镜像分进程运行。通过 REST 与 Python MCP SDK 提供服务。
 
 ---
 
@@ -227,13 +227,13 @@ PR21–PR22 基线暂存 OpenSearch 映射，**[PR23](specs/PR23-qdrant-single-e
 
 ## 第 10 章：外部智能体接入协议（REST OpenAPI & 原生 MCP 工具契约）
 
-### 10.1 双态入库与 Dify 兼容检索 REST API
+### 10.1 双态入库与标准混合检索 REST API
 - **文档入库 `POST /v1/documents?wait_timeout_ms=8000` 与 `POST /v1/documents/upload`**：
   - 前置 `< 15ms` 同步预检（加密/坏包/无视觉纯扫描直接同步返回 `422`，超限返回 `413`）；
   - 受理固定原件引用、方案、代际与提交幂等键，返回 `doc_uid`、`run_uid`、`release_code`（未认领前 `build_uid` 可为空）；客户端统一通过 `GET /v1/runs/{run_uid}` 查询进度、通过 `POST /v1/runs/{run_uid}/cancel` 主动取消；
   - 控制台默认 `wait_timeout_ms=0` 直返 `202 Accepted` + `run_uid`；可选短等待仅观察已提交运行结果，超时平滑返回 `202 Accepted`；
   - 批量同步基于 `(tenant_id, kb_id, client_doc_id) + sha256` 及提交幂等键防重，通过 `kb_outbox_events` 同时提供 **2s 微批防风暴 Webhook** 与 **`GET /v1/events?after_seq=...` 增量拉取游标**（完美穿透国网单向防火墙隔离区）。
-- **编排态直连检索**：提供标准 `/v1/retrieve` 及开箱即用的 **Dify 外部知识库协议 `/v1/dify/retrieval`**。
+- **编排态直连检索**：提供标准混合检索接口 `/v1/retrieve`（支持 `profile`、`tag_filters`、`include_abolished` 与 `debug_trace`）。
 
 ### 10.2 无状态 MCP (`Streamable HTTP`) 原生工具契约（现行 5 工具 + PR 11 目标第 6 校验工具）
 
@@ -297,12 +297,12 @@ PR21–PR22 基线暂存 OpenSearch 映射，**[PR23](specs/PR23-qdrant-single-e
      - `Chunks`：虚拟滚动检视 `HybridChunker` 切片、前置注入的 `heading_path` 祖先链与 Token 统计；
      - `Trace & Warnings`：展示逐页三级微观探针耗时、外部引擎路由明细（原生 vs PaddleOCR vs MinerU vs Qwen VLM）及非致命告警。
 3. **10 算子混合检索白盒瀑布流沙盘（Retrieval Pipeline Debugger）**：
-   - 支持切换 `/v1/retrieve`（开启 `debug_trace: true`）与 `/v1/dify/retrieval` 协议，配置 `top_k`、`include_abolished` 与显式 `tag_facets` 过滤；
+   - 支持调用 `/v1/retrieve`（开启 `debug_trace: true`），配置 `top_k`、`include_abolished` 与显式 `tag_filters` 过滤；
    - 左侧输出带 `[ref:c1]` 锚点的最终结果与 `facets` 分面分布（悬浮/点击 `[ref:c1]` 由 Base UI `PreviewCard` / `Sheet` 丝滑弹出原页截图并高亮对应 `BBox`，并醒目展示置顶注入的 **`AMENDS` 局部修订警示卡**）；
    - 右侧以 `@animate-ui/react/primitives/base-ui/accordion` 展开 **检索算子耗时与中间态瀑布流**：对比 BM25/Dense 原始分 → 纯净等权 DBSF 归一化分 → 标签 Soft Boost → `RefWalk` 引用补召回 → `AMENDS` 共召回 → Rerank 名次位移。
 4. **原生 MCP 工具交互调测台（MCP Tool Playground）**：
    - **单工具协议调测模式**：内置无状态 MCP `Streamable HTTP` 客户端，提供表单化调用 `kb_list_kbs`、`kb_search`、`kb_inspect_doc`、`kb_read`（一键沿 HMAC `next_cursor` 翻页并校验版本失效提示）与 `kb_query_table`（可视化拼装 JSON 过滤聚合 DSL，校验模糊列名纠偏与 `summary_stats`），双栏对比“送给上游智能体的精简正文 Token 数”与“旁路 `_meta.citations` 坐标 JSON（基于 Animate UI `CodeBlock` + `CopyButton`）”。
-   - **产品边界说明**：多轮对话、智能体 ReAct 编排与最终答案生成由上游智能体平台（如 Loom / Dify）承担，本控制台不内置聊天问答模块。
+   - **产品边界说明**：多轮对话、智能体 ReAct 编排与最终答案生成由上游智能体平台（如 Loom 或自研编排平台）承担，本控制台不内置聊天问答模块。
 5. **可配置业务标签池、受控同义词闭环与新旧版本血缘台（Tagging, Lexicon & Lineage）**：
    - 按知识库配置管理 `kb_concepts` 业务分类标签池与同义词表（支持 YAML/CSV 行业数据包批量导入/导出、文档入库自动抽词待审确认及 `Spec-Diff Veto` 拦截日志审计，PR23 同步移除原 IK 扩展词典导出）；
    - 可视化展示同标准系列的新旧替换链、`AMENDS` 挂载关系及文档血缘，便于现场演示“先传 2025 版、再传 2018 版”乱序拦截效果。

@@ -2,7 +2,7 @@
 # @Time    : 2026-12-24 23:25:00
 # @Author  : yangyuexiong
 # @File    : test_stage5_retrieval_parity_and_fallbacks.py
-"""PR #5 端到端 API 测试：Qdrant 单引擎全意图/多 Profile 检索、450ms 超时与故障降级、现行版本历史门控及 Dify 对等。"""
+"""PR #5 端到端 API 测试：Qdrant 单引擎全意图/多 Profile 检索、450ms 超时与故障降级、现行版本历史门控及 MCP 对等。"""
 
 import asyncio
 import json
@@ -639,15 +639,15 @@ def test_current_version_superseded_cascade_historical_and_custom_safety_net(iso
 
 
 # ---------------------------------------------------------------------------
-# 6. Dify Parity Over Qdrant Single-Engine Backend
+# 6. MCP Parity Over Qdrant Single-Engine Backend
 # ---------------------------------------------------------------------------
 
 
-def test_dify_retrieval_parity_with_retrieve_over_qdrant(isolated_db: Path) -> None:
-    """验证 /v1/dify/retrieval 在 Qdrant 单引擎下与 /v1/retrieve 完全对等（含 AMENDS、阈值与 15 项引用元数据）。"""
+def test_mcp_kb_search_parity_with_retrieve_over_qdrant(isolated_db: Path) -> None:
+    """验证 MCP kb_search 在 Qdrant 单引擎下与 /v1/retrieve 完全对等（含 AMENDS、15 项引用元数据与跨库 403/40301）。"""
     del isolated_db
-    tenant_id = "tenant-dify-parity"
-    kb_id = "kb-dify-parity"
+    tenant_id = "tenant-mcp-parity"
+    kb_id = "kb-mcp-parity"
     hdrs = _headers(tenant_id, kb_id, authorized_kb_ids=kb_id)
 
     fake_vs = InMemoryHybridVectorStore()
@@ -660,15 +660,17 @@ def test_dify_retrieval_parity_with_retrieve_over_qdrant(isolated_db: Path) -> N
         "chunk_uid",
         "node_id",
         "page_start",
+        "preview_url",
+        "doc_title",
         "heading_path",
         "std_code",
         "doc_year",
         "lifecycle_status",
         "is_amendment",
         "amendment_of_doc_uid",
-        "is_ref_walk",
         "prov_boxes",
         "ref_id",
+        "anchor",
     }
 
     with TestClient(app) as client:
@@ -683,70 +685,69 @@ def test_dify_retrieval_parity_with_retrieve_over_qdrant(isolated_db: Path) -> N
         assert ret_resp.status_code == 200, ret_resp.text
         ret_data = ret_resp.json()["data"]
 
-        dify_resp = client.post(
-            "/v1/dify/retrieval",
+        mcp_resp = client.post(
+            "/mcp",
             headers=hdrs,
             json={
-                "knowledge_id": kb_id,
-                "query": query_text,
-                "retrieval_setting": {
-                    "top_k": 5,
-                    "score_threshold": 0.0,
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "kb_search",
+                    "arguments": {"query": query_text, "kb_ids": [kb_id], "top_k": 5},
                 },
             },
         )
-        assert dify_resp.status_code == 200, dify_resp.text
-        records = dify_resp.json()["records"]
+        assert mcp_resp.status_code == 200, mcp_resp.text
+        mcp_sc = mcp_resp.json()["result"]["structuredContent"]
+        hits = mcp_sc["hits"]
+        mcp_citations = mcp_sc["citations"]
 
         # 与 /v1/retrieve 逐条严格对等
-        assert len(records) == len(ret_data["evidences"])
-        assert records[0]["metadata"]["doc_uid"] == ids["amend_doc_uid"]
-        assert records[0]["metadata"]["is_amendment"] is True
-        assert records[0]["metadata"]["amendment_of_doc_uid"] == ids["doc_2025_uid"]
+        assert len(hits) == len(ret_data["evidences"])
+        assert len(mcp_citations) == len(ret_data["_meta"]["citations"])
+        assert hits[0]["doc_uid"] == ids["amend_doc_uid"]
+        assert hits[0]["is_amendment"] is True
+        assert hits[0]["amendment_of_doc_uid"] == ids["doc_2025_uid"]
 
-        for rec, ev, cit in zip(records, ret_data["evidences"], ret_data["_meta"]["citations"], strict=True):
-            meta = rec["metadata"]
-            assert expected_metadata_keys.issubset(meta.keys())
-            assert rec["content"] == ev["content"]
-            assert meta["doc_uid"] == cit["doc_uid"]
-            assert meta["doc_version"] == cit["doc_version"]
-            assert meta["build_uid"] == cit["build_uid"]
-            assert meta["chunk_uid"] == cit["chunk_uid"]
-            assert meta["node_id"] == cit["node_id"]
-            assert meta["page_start"] == cit["page_start"]
-            assert meta["lifecycle_status"] == cit["lifecycle_status"] == "ACTIVE"
-            assert meta["ref_id"] == cit["ref_id"]
-            assert meta["prov_boxes"] == cit["prov_boxes"]
-            assert meta["doc_uid"] not in {ids["doc_2018_uid"], ids["other_doc_uid"]}
-            assert meta["build_uid"] != ids["bg_v1_build"]
+        for hit, mcp_cit, ev, cit in zip(hits, mcp_citations, ret_data["evidences"], ret_data["_meta"]["citations"], strict=True):
+            assert expected_metadata_keys.issubset(mcp_cit.keys())
+            assert "is_ref_walk" in ev
+            assert hit["content"] == ev["content"]
+            assert mcp_cit["doc_uid"] == cit["doc_uid"]
+            assert mcp_cit["doc_version"] == cit["doc_version"]
+            assert mcp_cit["build_uid"] == cit["build_uid"]
+            assert mcp_cit["chunk_uid"] == cit["chunk_uid"]
+            assert mcp_cit["node_id"] == cit["node_id"]
+            assert mcp_cit["page_start"] == cit["page_start"]
+            assert mcp_cit["lifecycle_status"] == cit["lifecycle_status"] == "ACTIVE"
+            assert mcp_cit["ref_id"] == cit["ref_id"]
+            assert mcp_cit["prov_boxes"] == cit["prov_boxes"]
+            assert mcp_cit["doc_uid"] not in {ids["doc_2018_uid"], ids["other_doc_uid"]}
+            assert mcp_cit["build_uid"] != ids["bg_v1_build"]
 
-        # 验证 score_threshold 过滤生效（高阈值过滤低分记录）
-        min_score = min(float(r["score"]) for r in records)
-        max_score = max(float(r["score"]) for r in records)
-        if max_score > min_score:
-            mid_threshold = min(round((min_score + max_score) / 2.0, 4), 1.0)
-            thresh_resp = client.post(
-                "/v1/dify/retrieval",
-                headers=hdrs,
-                json={
-                    "knowledge_id": kb_id,
-                    "query": query_text,
-                    "retrieval_setting": {
-                        "top_k": 5,
-                        "score_threshold": mid_threshold,
-                    },
-                },
-            )
-            assert thresh_resp.status_code == 200
-            filtered_records = thresh_resp.json()["records"]
-            assert len(filtered_records) < len(records)
-            assert all(float(r["score"]) >= mid_threshold for r in filtered_records)
-
-        # 未授权知识库访问返回 403 / 40301
-        unauth_resp = client.post(
-            "/v1/dify/retrieval",
-            headers=_headers(tenant_id, "kb-other", authorized_kb_ids="kb-other"),
-            json={"knowledge_id": kb_id, "query": query_text},
+        # 未授权知识库访问：REST 返回 403 / 40301，MCP kb_search 明确拒绝
+        unauth_rest = client.post(
+            "/v1/retrieve",
+            headers=_headers(tenant_id, kb_id, authorized_kb_ids="kb-other"),
+            json={"query": query_text, "top_k": 5},
         )
-        assert unauth_resp.status_code == 403
-        assert unauth_resp.json()["code"] == 40301
+        assert unauth_rest.status_code == 403
+        assert unauth_rest.json()["code"] == 40301
+
+        unauth_mcp = client.post(
+            "/mcp",
+            headers=_headers(tenant_id, "kb-other", authorized_kb_ids="kb-other"),
+            json={
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "kb_search",
+                    "arguments": {"query": query_text, "kb_ids": [kb_id], "top_k": 5},
+                },
+            },
+        )
+        assert unauth_mcp.status_code == 200
+        unauth_mcp_body = unauth_mcp.json()
+        assert unauth_mcp_body.get("error") is not None or unauth_mcp_body.get("result", {}).get("isError") is True

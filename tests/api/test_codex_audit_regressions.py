@@ -908,7 +908,7 @@ def test_finding_7_auth_enforcement_service_token_and_gateway_hmac_on_v1_routes(
     isolated_db: Path,
     isolated_rustfs_local_dir: Path,
 ) -> None:
-    """验证 Finding #7（service_token 与 gateway_hmac 在 /v1/documents、/v1/retrieve 及 /v1/dify/retrieval 上强制生效）。"""
+    """验证 Finding #7（service_token 与 gateway_hmac 在 /v1/documents、/v1/retrieve 及 /mcp 上强制生效）。"""
     del isolated_db
 
     # 1. service_token 模式：绑定凭据严格限定 tenant_id 与 authorized_kb_ids
@@ -982,24 +982,39 @@ def test_finding_7_auth_enforcement_service_token_and_gateway_hmac_on_v1_routes(
         assert unauth_kb.status_code == 403
         assert unauth_kb.json()["code"] == 40301
 
-        # Dify 兼容路由同样强制校验 service_token
-        dify_no_tok = client.post(
-            "/v1/dify/retrieval",
-            json={"knowledge_id": "kb-bound", "query": "AUTH_ENFORCED_MARKER_303"},
-        )
-        assert dify_no_tok.status_code == 401
-
-        dify_ok = client.post(
-            "/v1/dify/retrieval",
+        # 合法服务令牌可经 REST /v1/retrieve 与 MCP /mcp 检索，MCP 无令牌同样强制返回 401
+        ret_ok = client.post(
+            "/v1/retrieve",
             headers={"Authorization": "Bearer svc-token-alpha"},
+            json={"query": "AUTH_ENFORCED_MARKER_303", "top_k": 5},
+        )
+        assert ret_ok.status_code == 200
+        assert len(ret_ok.json()["data"]["evidences"]) >= 1
+
+        mcp_no_tok = client.post(
+            "/mcp",
             json={
-                "knowledge_id": "kb-bound",
-                "query": "AUTH_ENFORCED_MARKER_303",
-                "retrieval_setting": {"top_k": 5, "score_threshold": 0.0},
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "kb_search", "arguments": {"query": "AUTH_ENFORCED_MARKER_303", "kb_ids": ["kb-bound"]}},
             },
         )
-        assert dify_ok.status_code == 200
-        assert len(dify_ok.json()["records"]) >= 1
+        assert mcp_no_tok.status_code == 401
+        assert mcp_no_tok.json()["code"] == 40101
+
+        mcp_ok = client.post(
+            "/mcp",
+            headers={"Authorization": "Bearer svc-token-alpha"},
+            json={
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "kb_search", "arguments": {"query": "AUTH_ENFORCED_MARKER_303", "kb_ids": ["kb-bound"], "top_k": 5}},
+            },
+        )
+        assert mcp_ok.status_code == 200
+        assert len(mcp_ok.json()["result"]["structuredContent"]["hits"]) >= 1
 
     # 2. gateway_hmac 模式：验证签名校验、篡改拦截与合法请求放行
     hmac_secret = "super-secret-gateway-hmac-key-2026"

@@ -396,6 +396,10 @@ def test_pr08_ac01_ac02_upload_publish_and_cross_protocol_provenance(pr08_pg_db:
                     )
                 ).json()["result"]["structuredContent"]
                 assert any(h["doc_uid"] == md_uid for h in mcp_search["hits"])
+                md_mcp_cits = [c for c in mcp_search["citations"] if c["doc_uid"] == md_uid]
+                assert md_mcp_cits
+                assert md_mcp_cits[0]["doc_version"] == 1
+                assert md_mcp_cits[0]["build_uid"] == md_build
 
                 mcp_inspect = (
                     await _mcp_call(
@@ -429,24 +433,6 @@ def test_pr08_ac01_ac02_upload_publish_and_cross_protocol_provenance(pr08_pg_db:
                     )
                 ).json()["result"]["structuredContent"]
                 assert (mcp_tbl["doc_uid"], mcp_tbl["build_uid"]) == (md_uid, md_build)
-
-                # Dify 外部知识库回放
-                dify_resp = await client.post(
-                    "/v1/dify/retrieval",
-                    headers=hdrs,
-                    json={
-                        "knowledge_id": kb_alpha,
-                        "query": EXPECTED_EVIDENCE["markdown_sample"]["v1_query"],
-                        "retrieval_setting": {"top_k": 5, "score_threshold": 0.0},
-                    },
-                )
-                assert dify_resp.status_code == 200, dify_resp.text
-                dify_records = dify_resp.json()["records"]
-                assert dify_records
-                md_dify = [r for r in dify_records if r["metadata"]["doc_uid"] == md_uid]
-                assert md_dify
-                assert md_dify[0]["metadata"]["doc_version"] == 1
-                assert md_dify[0]["metadata"]["build_uid"] == md_build
         finally:
             await _cleanup_qdrant_collection(vector_store, tenant_id, kb_alpha)
             await vector_store.close()
@@ -571,19 +557,17 @@ def test_pr08_ac03_ac07_replace_v2_failure_recovery_cursor_and_revocation(pr08_p
                 ]["structuredContent"]
                 assert (mcp_inspect_v1["active_version"], mcp_inspect_v1["active_build_uid"]) == (1, v1_build)
 
-                dify_v1 = (
-                    await client.post(
-                        "/v1/dify/retrieval",
+                mcp_search_v1 = (
+                    await _mcp_call(
+                        client,
                         headers=hdrs,
-                        json={
-                            "knowledge_id": kb_alpha,
-                            "query": EXPECTED_EVIDENCE["markdown_sample"]["v1_query"],
-                            "retrieval_setting": {"top_k": 5, "score_threshold": 0.0},
-                        },
+                        tool_name="kb_search",
+                        arguments={"query": EXPECTED_EVIDENCE["markdown_sample"]["v1_query"], "top_k": 5},
+                        req_id=210,
                     )
-                ).json()["records"]
-                assert dify_v1
-                assert dify_v1[0]["metadata"]["build_uid"] == v1_build
+                ).json()["result"]["structuredContent"]
+                assert mcp_search_v1["citations"]
+                assert mcp_search_v1["citations"][0]["build_uid"] == v1_build
 
                 # 4. 恢复并重新解析发布 v2 (或替换 v3 -> 成功发布新版)
                 r_reparse = await client.post(
@@ -744,10 +728,12 @@ def test_pr08_ac03_ac07_replace_v2_failure_recovery_cursor_and_revocation(pr08_p
                 assert (await client.get(f"/v1/documents/{doc_uid}/chunks", headers=hdrs)).status_code == 401
                 assert (await _mcp_call(client, headers=hdrs, tool_name="kb_read", arguments={"doc_uid": doc_uid}, req_id=23)).status_code == 401
                 assert (
-                    await client.post(
-                        "/v1/dify/retrieval",
+                    await _mcp_call(
+                        client,
                         headers=hdrs,
-                        json={"knowledge_id": kb_alpha, "query": "风险评估", "retrieval_setting": {"top_k": 3}},
+                        tool_name="kb_search",
+                        arguments={"query": "风险评估", "kb_ids": [kb_alpha], "top_k": 3},
+                        req_id=24,
                     )
                 ).status_code == 401
         finally:
@@ -837,7 +823,7 @@ def test_pr08_ac04_ac05_dual_principal_isolation_and_delete_all_endpoints(pr08_p
                 b_cursor = b_read["next_cursor"]
                 assert b_cursor
 
-                # 2. Principal A 越权尝试（改库、复用 B 的 doc_uid / cursor、Dify 改库、MCP 发现）-> 零泄露
+                # 2. Principal A 越权尝试（改库、复用 B 的 doc_uid / cursor、MCP 跨库检索与发现）-> 零泄露
                 a_switch = await client.post(
                     "/v1/retrieve",
                     headers={"Authorization": f"Bearer {cred_a['secret_once']}", "X-KB-ID": kb_bravo},
@@ -872,13 +858,17 @@ def test_pr08_ac04_ac05_dual_principal_isolation_and_delete_all_endpoints(pr08_p
                 ).json()
                 assert a_replay_cursor.get("error") is not None or a_replay_cursor.get("result", {}).get("isError") is True
 
-                # A 调用 Dify 指向 kb-bravo
-                a_dify = await client.post(
-                    "/v1/dify/retrieval",
-                    headers=hdrs_a,
-                    json={"knowledge_id": kb_bravo, "query": "风险评估", "retrieval_setting": {"top_k": 3}},
-                )
-                assert a_dify.status_code == 403
+                # A 调用 MCP kb_search 指向 kb-bravo
+                a_mcp_bravo = (
+                    await _mcp_call(
+                        client,
+                        headers=hdrs_a,
+                        tool_name="kb_search",
+                        arguments={"query": "风险评估", "kb_ids": [kb_bravo], "top_k": 3},
+                        req_id=310,
+                    )
+                ).json()
+                assert a_mcp_bravo.get("error") is not None or a_mcp_bravo.get("result", {}).get("isError") is True
 
                 # A 调用 MCP kb_list_kbs 不泄露 kb-bravo
                 a_kbs = (await _mcp_call(client, headers=hdrs_a, tool_name="kb_list_kbs", arguments={}, req_id=32)).json()["result"]["structuredContent"]

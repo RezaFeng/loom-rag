@@ -344,8 +344,8 @@ def test_tombstone_draft_exemption_and_amends_policy_cascade(isolated_db: Path) 
         assert client.get(f"/v1/documents/{uid_amend}", headers=hdrs).json()["data"]["lifecycle_status"] == "SUPERSEDED_CASCADE"
 
 
-def test_precheck_mixed_pdf_isolation_dify_and_admin_endpoints(isolated_db: Path) -> None:
-    """验证上传预检（纯图/混合 PDF）、多租户授权隔离、Dify 协议与全部 /v1/admin 接口。"""
+def test_precheck_mixed_pdf_isolation_mcp_and_admin_endpoints(isolated_db: Path) -> None:
+    """验证上传预检（纯图/混合 PDF）、多租户授权隔离、MCP 协议与全部 /v1/admin 接口。"""
     del isolated_db
     app = create_ingest_app(BaseConfig(ENV="test", VISION_LOCAL_OCR_ENABLED=False))
     hdrs = _headers(kb_id="kb-ops")
@@ -417,33 +417,51 @@ def test_precheck_mixed_pdf_isolation_dify_and_admin_endpoints(isolated_db: Path
         assert unauth_kb_ret.status_code == 403
         assert unauth_kb_ret.json()["code"] == 40301
 
-        # 4. Dify 外部知识库标准检索协议
-        dify_ok = client.post(
-            "/v1/dify/retrieval",
+        # 4. REST 多库交集放行与 MCP kb_search 跨库隔离
+        rest_ok = client.post(
+            "/v1/retrieve",
+            headers=_headers(kb_id="kb-ops", authorized_kb_ids="kb-ops,kb-hr"),
+            json={"query": "Digital Operations Manual", "top_k": 5},
+        )
+        assert rest_ok.status_code == 200
+        rest_evidences = rest_ok.json()["data"]["evidences"]
+        assert len(rest_evidences) >= 1
+        assert rest_evidences[0]["doc_uid"] == partial_data["doc_uid"]
+
+        mcp_ok = client.post(
+            "/mcp",
             headers=_headers(kb_id="kb-ops", authorized_kb_ids="kb-ops,kb-hr"),
             json={
-                "knowledge_id": "kb-ops",
-                "query": "Digital Operations Manual",
-                "retrieval_setting": {
-                    "top_k": 5,
-                    "score_threshold": 0.0,
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "kb_search",
+                    "arguments": {"query": "Digital Operations Manual", "kb_ids": ["kb-ops"], "top_k": 5},
                 },
             },
         )
-        assert dify_ok.status_code == 200
-        dify_records = dify_ok.json()["records"]
-        assert len(dify_records) >= 1
-        assert dify_records[0]["metadata"]["doc_uid"] == partial_data["doc_uid"]
+        assert mcp_ok.status_code == 200
+        mcp_hits = mcp_ok.json()["result"]["structuredContent"]["hits"]
+        assert len(mcp_hits) >= 1
+        assert mcp_hits[0]["doc_uid"] == partial_data["doc_uid"]
 
-        dify_forbidden = client.post(
-            "/v1/dify/retrieval",
+        mcp_forbidden = client.post(
+            "/mcp",
             headers=_headers(kb_id="kb-hr", authorized_kb_ids="kb-hr"),
             json={
-                "knowledge_id": "kb-ops",
-                "query": "Digital Operations Manual",
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "kb_search",
+                    "arguments": {"query": "Digital Operations Manual", "kb_ids": ["kb-ops"], "top_k": 5},
+                },
             },
         )
-        assert dify_forbidden.status_code == 403
+        assert mcp_forbidden.status_code == 200
+        mcp_forbidden_body = mcp_forbidden.json()
+        assert mcp_forbidden_body.get("error") is not None or mcp_forbidden_body.get("result", {}).get("isError") is True
 
         # 5. 管理与诊断端点：operators / releases/validate / qos/metrics / tags/pool
         ops_resp = client.get("/v1/admin/operators", headers=hdrs)

@@ -259,11 +259,14 @@ export function IntegrationsPage({
   };
 
   if (activeTab === 'rest') {
-    const difySnippet = JSON.stringify(
+    const retrieveSnippet = JSON.stringify(
       {
-        knowledge_id: kbId,
         query: 'L3 核心系统权限复核周期',
-        retrieval_setting: { top_k: 5, score_threshold: 0.2 },
+        profile: 'default',
+        top_k: 8,
+        include_abolished: false,
+        tag_filters: [],
+        debug_trace: false,
       },
       null,
       2,
@@ -273,7 +276,6 @@ export function IntegrationsPage({
         {[
           { label: 'MCP 服务地址（当前目标知识库）', tag: 'Streamable HTTP', url: boundMcpUrl },
           { label: 'MCP 服务地址（授权全部知识库）', tag: 'Streamable HTTP', url: `${originBase}/mcp?kb_id=*` },
-          { label: 'Dify 外部知识库接口', tag: 'REST JSON', url: `${originBase}/v1/dify/retrieval` },
           { label: '标准混合检索接口', tag: 'REST JSON', url: `${originBase}/v1/retrieve` },
         ].map((ep) => (
           <div key={ep.label} className="bg-canvas border border-nw-line rounded-[12px] p-4 flex flex-col gap-2">
@@ -290,11 +292,11 @@ export function IntegrationsPage({
 
         <div className="bg-canvas border border-nw-line rounded-[12px] p-4 flex flex-col gap-2.5">
           <div className="flex items-center justify-between">
-            <span className="text-[13px] font-semibold text-nw-ink">Dify 检索请求示例</span>
-            <AppCopyButton content={difySnippet} label="复制示例" />
+            <span className="text-[13px] font-semibold text-nw-ink">标准混合检索请求示例</span>
+            <AppCopyButton content={retrieveSnippet} label="复制示例" />
           </div>
           <pre className="font-mono text-[12px] bg-surface-subtle border border-nw-line rounded-[8px] p-3.5 overflow-x-auto text-nw-ink leading-[1.6]">
-            {difySnippet}
+            {retrieveSnippet}
           </pre>
         </div>
       </div>
@@ -603,7 +605,7 @@ export function IntegrationsPage({
           onKeysOpenChange(nextOpen);
         }}
         title="API 密钥与接入凭证"
-        description="用于外部智能体平台、Dify 与 MCP 客户端鉴权"
+        description="用于外部智能体平台、REST 与 MCP 客户端鉴权"
         width="sm"
         footer={
           <div className="w-full flex justify-end">
@@ -706,7 +708,6 @@ export function IntegrationsPage({
           {[
             ['MCP 服务（当前目标库）', boundMcpUrl],
             ['MCP 服务（全部授权库）', `${originBase}/mcp?kb_id=*`],
-            ['Dify 外部知识库', `${originBase}/v1/dify/retrieval`],
             ['标准混合检索', `${originBase}/v1/retrieve`],
           ].map(([label, url]) => (
             <div key={label} className="flex items-center justify-between gap-2 bg-surface-subtle border border-nw-line rounded-[8px] px-3 py-2">

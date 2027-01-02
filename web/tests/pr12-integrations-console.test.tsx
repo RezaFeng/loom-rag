@@ -275,7 +275,7 @@ describe('PR12 开放接入 6 工具调测、本体错误横幅与五大控制�
             code: 200,
             data: {
               cred_id: 'cred-live-01',
-              name: 'Dify 生产接入',
+              name: '生产智能体接入',
               prefix: 'rk_live_ab...99',
               scope: 'retrieve_only',
               secret_once: 'rk_live_secret_once_9876543210abcdef',
@@ -303,7 +303,7 @@ describe('PR12 开放接入 6 工具调测、本体错误横幅与五大控制�
     );
 
     const nameInput = screen.getByPlaceholderText('输入凭证用途名称...');
-    await user.type(nameInput, 'Dify 生产接入');
+    await user.type(nameInput, '生产智能体接入');
     await user.click(screen.getByRole('button', { name: '生成新凭证' }));
 
     const secretBanner = await screen.findByTestId('credential-secret-once-banner');
@@ -425,5 +425,22 @@ describe('PR12 开放接入 6 工具调测、本体错误横幅与五大控制�
     await user.click(await screen.findByRole('button', { name: '重试任务' }));
     await user.click(await screen.findByRole('button', { name: '重放死信' }));
     expect(calledOps).toEqual(['retry:run-failed-01', 'replay:88']);
+  });
+
+  it('PR34-FE-01: 开放接入 REST 页签仅展示标准 /v1/retrieve 与 MCP 入口及标准混合检索示例', () => {
+    renderWithProviders(
+      <IntegrationsPage
+        kbId="kb-alpha"
+        isLiveMode={false}
+        activeTab="rest"
+        keysOpen={false}
+        onKeysOpenChange={() => undefined}
+      />,
+    );
+
+    expect(screen.getByText('标准混合检索接口')).toBeInTheDocument();
+    expect(screen.getByText('标准混合检索请求示例')).toBeInTheDocument();
+    expect(screen.getByText(/\/v1\/retrieve$/)).toBeInTheDocument();
+    expect(screen.getByText(/\/mcp\?kb_id=\*$/)).toBeInTheDocument();
   });
 });

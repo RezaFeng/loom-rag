@@ -774,7 +774,7 @@ export const INITIAL_RELEASE_HISTORY: ReleaseHistoryRow[] = [
 
 export const INITIAL_CREDENTIALS: ApiCredentialRow[] = [
   { id: 'cred-1', name: '智能客服生产环境', prefix: 'lk-rag-843a...6c19', scope: 'retrieve_only', scopeLabel: '仅限检索', createdAt: '2026-12-10', revoked: false },
-  { id: 'cred-2', name: 'Dify 工作流编排', prefix: 'lk-rag-2091...47f3', scope: 'retrieve_only', scopeLabel: '仅限检索与读取', createdAt: '2026-12-14', revoked: false },
+  { id: 'cred-2', name: '外部编排平台接入', prefix: 'lk-rag-2091...47f3', scope: 'retrieve_only', scopeLabel: '仅限检索与读取', createdAt: '2026-12-14', revoked: false },
   { id: 'cred-3', name: '文档同步定时任务', prefix: 'lk-rag-9e84...4ab8', scope: 'ingest_write', scopeLabel: '读写维护', createdAt: '2026-11-28', revoked: false },
 ];
 

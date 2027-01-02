@@ -617,12 +617,12 @@ def test_indexed_zip64_docpack_and_range_random_access_api(isolated_db: Path) ->
 
 
 # ---------------------------------------------------------------------------
-# Finding #4: Online Retrieval via Qdrant HybridVectorStore (+ Dify + AMENDS + PG Gate)
+# Finding #4: Online Retrieval via Qdrant HybridVectorStore (+ MCP + AMENDS + PG Gate)
 # ---------------------------------------------------------------------------
 
 
-def test_qdrant_online_retrieval_amends_pg_gate_and_dify(isolated_db: Path) -> None:
-    """验证在线检索与 Dify 接口均真实走 Qdrant HybridVectorStore 读路径并执行 PG 门控与 AMENDS 置顶。"""
+def test_qdrant_online_retrieval_amends_pg_gate_and_mcp(isolated_db: Path) -> None:
+    """验证在线检索与 MCP 接口均真实走 Qdrant HybridVectorStore 读路径并执行 PG 门控与 AMENDS 置顶。"""
     del isolated_db
     fake_vs = InMemoryHybridVectorStore()
     app = create_ingest_app(BaseConfig(ENV="test", KB_OFFLINE_STRICT=True), vector_store=fake_vs)
@@ -744,27 +744,33 @@ def test_qdrant_online_retrieval_amends_pg_gate_and_dify(isolated_db: Path) -> N
         assert citations[0]["doc_uid"] == amend_doc_uid
         assert citations[0]["is_amendment"] is True
 
-        # 5. 调用 POST /v1/dify/retrieval
-        calls_before_dify = len(fake_vs.search_history)
-        dify_resp = client.post(
-            "/v1/dify/retrieval",
+        # 5. 调用 POST /mcp (kb_search)
+        calls_before_mcp = len(fake_vs.search_history)
+        mcp_resp = client.post(
+            "/mcp",
             headers=hdrs,
             json={
-                "knowledge_id": "kb-os-live",
-                "query": "ISO/IEC 27001 第4.2条 关键凭证轮换周期",
-                "retrieval_setting": {
-                    "top_k": 5,
-                    "score_threshold": 0.0,
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "kb_search",
+                    "arguments": {
+                        "query": "ISO/IEC 27001 第4.2条 关键凭证轮换周期",
+                        "kb_ids": ["kb-os-live"],
+                        "top_k": 5,
+                    },
                 },
             },
         )
-        assert dify_resp.status_code == 200, dify_resp.text
-        assert len(fake_vs.search_history) > calls_before_dify
-        records = dify_resp.json()["records"]
-        assert len(records) >= 2
-        assert all(rec["metadata"]["doc_uid"] != ghost_doc_uid for rec in records)
-        assert records[0]["metadata"]["doc_uid"] == amend_doc_uid
-        assert records[0]["metadata"]["is_amendment"] is True
+        assert mcp_resp.status_code == 200, mcp_resp.text
+        assert len(fake_vs.search_history) > calls_before_mcp
+        mcp_sc = mcp_resp.json()["result"]["structuredContent"]
+        mcp_hits = mcp_sc["hits"]
+        assert len(mcp_hits) >= 2
+        assert all(hit["doc_uid"] != ghost_doc_uid for hit in mcp_hits)
+        assert mcp_hits[0]["doc_uid"] == amend_doc_uid
+        assert mcp_hits[0]["is_amendment"] is True
 
 
 # ---------------------------------------------------------------------------

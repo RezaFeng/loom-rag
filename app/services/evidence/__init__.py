@@ -14,10 +14,7 @@ from app.services.evidence.reader import (
     list_documents,
     read_document_docpack,
 )
-from app.services.evidence.search import (
-    execute_dify_retrieval,
-    execute_retrieval,
-)
+from app.services.evidence.search import execute_retrieval
 from app.services.evidence.tables import (
     list_structured_tables,
     query_structured_table,
@@ -37,7 +34,6 @@ from app.services.evidence.visibility import (
 __all__ = [
     "VisibleDocumentRef",
     "build_page_preview_key",
-    "execute_dify_retrieval",
     "execute_retrieval",
     "get_document_detail",
     "get_document_dom",

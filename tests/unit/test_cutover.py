@@ -8,8 +8,11 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from fastapi.testclient import TestClient
 
+from app.core.config import BaseConfig
 from app.core.domain_contracts import RETIRED_IN_PR03_TABLES, RETIRED_IN_PR14_TABLES
+from tests.ingest_support import create_ingest_app
 
 ROOT = Path(__file__).resolve().parents[2]
 ARCH_TEST = "tests/unit/test_architecture_constraints.py"
@@ -94,13 +97,23 @@ RETIRED = {
     "_extract_controlled_three_line_tables",
     "extract_table_grid_with_slanet",
     "reconstruct_native_digital_table_grid",
+    "dify_retrieval",
+    "execute_dify_retrieval",
+    "_normalize_dify_scores",
+    "_tag_value_matches",
+    "_evaluate_dify_field_operator",
+    "_matches_dify_metadata_condition",
+    "DifyRetrievalSettingIn",
+    "DifyRetrievalIn",
+    "DifyRecordOut",
+    "DifyRetrievalOut",
 }
 WORKER_ENTRIES = {"execute_claimed_ingest_run", "execute_ingest_job", "run_ingest_task"}
 
 
 def symbol(node: ast.AST) -> str | None:
     """识别定义、导入和限定访问的符号。"""
-    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.alias)):
+    if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef, ast.alias)):
         return node.name.rsplit(".", 1)[-1]
     if isinstance(node, ast.Attribute):
         return node.attr
@@ -166,7 +179,9 @@ def cutover_errors(path: str, tree: ast.Module, stage: int = 0) -> list[str]:
                     "recall.anchor",
                     "ExactAnchor",
                     "channel_deltas",
+                    "/v1/dify/retrieval",
                 }
+                or "/dify/retrieval" in node.value
                 or node.value.startswith("local-queued:")
                 or "directories.json" in node.value
                 or "credentials.json" in node.value
@@ -459,6 +474,18 @@ def test_no_retired_paths() -> None:
         ("app/documents/chunker.py", "def _extract_rule_tags(text): return []"),
         ("app/documents/decoders.py", "def _extract_controlled_three_line_tables(plumber_page): return []"),
         ("app/services/vocabulary/packages.py", 'pkg = Path("examples/lexicon_packages/power_grid_om.yaml")'),
+        ("app/api/v1/routes/dify.py", "async def dify_retrieval(): pass"),
+        ("app/api/v1/routes/dify.py", 'route = "/v1/dify/retrieval"'),
+        ("app/api/v1/routes/dify.py", 'route = "/dify/retrieval"'),
+        ("app/schemas/retrieval.py", "class DifyRetrievalSettingIn: pass"),
+        ("app/schemas/retrieval.py", "class DifyRetrievalIn: pass"),
+        ("app/schemas/retrieval.py", "class DifyRecordOut: pass"),
+        ("app/schemas/retrieval.py", "class DifyRetrievalOut: pass"),
+        ("app/services/evidence/search.py", "async def execute_dify_retrieval(): return []"),
+        ("app/services/evidence/search.py", "def _normalize_dify_scores(scores): return scores"),
+        ("app/services/evidence/search.py", "def _tag_value_matches(tags, target): return False"),
+        ("app/services/evidence/search.py", "def _evaluate_dify_field_operator(val, op, exp): return False"),
+        ("app/services/evidence/search.py", "def _matches_dify_metadata_condition(fields, cond): return True"),
     ],
 )
 def test_reintroduced_paths_are_detected(path: str, source: str) -> None:
@@ -559,3 +586,44 @@ def test_legacy_diff_detects_added_column_and_postponed_exit() -> None:
     assert legacy_entries(changed) - legacy_entries(baseline) == {("LEGACY_PRE_REFACTOR_WRITE_ALLOWLIST", "svc", ("doc", "version"))}
     deadline = 'LEGACY_PRE_REFACTOR_EXIT_PR: dict = {"svc": "PR04"}'
     assert legacy_entries(deadline.replace("PR04", "PR05")) - legacy_entries(deadline)
+
+
+def test_retired_dify_endpoint_returns_404_and_absent_from_openapi(isolated_db: Path) -> None:
+    """PR34-AC01: 已退役的 POST /v1/dify/retrieval 返回 404 且 OpenAPI 零 Dify 条目，同时 REST 与 MCP 正常。"""
+    del isolated_db
+    app = create_ingest_app(BaseConfig(ENV="test", DOCS_ENABLE=True, KB_OFFLINE_STRICT=True))
+    with TestClient(app) as client:
+        openapi_resp = client.get("/openapi.json")
+        assert openapi_resp.status_code == 200
+        schema = openapi_resp.json()
+        paths = schema.get("paths", {})
+        assert "/v1/dify/retrieval" not in paths
+        assert not any("dify" in path.lower() for path in paths)
+        assert not any("dify" in name.lower() for name in schema.get("components", {}).get("schemas", {}))
+        assert not any("dify" in str(tag).lower() for tag in schema.get("tags", []))
+        for ops in paths.values():
+            for op in ops.values():
+                if isinstance(op, dict):
+                    assert not any("dify" in str(tag).lower() for tag in op.get("tags", []))
+
+        retired_resp = client.post(
+            "/v1/dify/retrieval",
+            headers={"X-Tenant-ID": "tenant-pr34", "X-KB-ID": "kb-pr34", "X-Authorized-KB-IDs": "kb-pr34"},
+            json={"knowledge_id": "kb-pr34", "query": "test"},
+        )
+        assert retired_resp.status_code == 404
+
+        rest_resp = client.post(
+            "/v1/retrieve",
+            headers={"X-Tenant-ID": "tenant-pr34", "X-KB-ID": "kb-pr34", "X-Authorized-KB-IDs": "kb-pr34"},
+            json={"query": "test", "top_k": 3},
+        )
+        assert rest_resp.status_code == 200
+
+        mcp_resp = client.post(
+            "/mcp",
+            headers={"X-Tenant-ID": "tenant-pr34", "X-KB-ID": "kb-pr34", "X-Authorized-KB-IDs": "kb-pr34"},
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+        )
+        assert mcp_resp.status_code == 200
+        assert "tools" in mcp_resp.json().get("result", {})

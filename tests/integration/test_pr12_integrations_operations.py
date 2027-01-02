@@ -2,7 +2,7 @@
 # @Time    : 2026-12-27 03:20:00
 # @Author  : yangyuexiong
 # @File    : test_pr12_integrations_operations.py
-"""PR12 真实 PG + RustFS + Qdrant 开放接入（6 工具 MCP / Dify / REST）、跨实例 QoS、运维授权与事件游标集成验收（PR12-AC01..AC10）。"""
+"""PR12 真实 PG + RustFS + Qdrant 开放接入（6 工具 MCP / REST）、跨实例 QoS、运维授权与事件游标集成验收（PR12-AC01..AC10）。"""
 
 from __future__ import annotations
 
@@ -434,7 +434,7 @@ def test_pr12_integrations_qos_operations_real_infrastructure() -> None:
                     table_uid = table_row.table_uid
 
                 # =====================================================================
-                # PR12-AC01: REST & Dify 版本/引用一致、跨库拒绝、空命中 vs 错误、瞬时吊销
+                # PR12-AC01: REST & MCP 版本/引用一致、跨库拒绝、空命中 vs 错误、瞬时吊销
                 # =====================================================================
                 rest_ret = await client.post(
                     "/v1/retrieve",
@@ -446,46 +446,54 @@ def test_pr12_integrations_qos_operations_real_infrastructure() -> None:
                 assert len(rest_data["evidences"]) >= 1
                 assert "BRAVO_SENTINEL_ONLY" not in json.dumps(rest_data, ensure_ascii=False)
 
-                dify_ret = await client.post(
-                    "/v1/dify/retrieval",
-                    headers=alpha_a_headers,
-                    json={
-                        "knowledge_id": kb_alpha,
-                        "query": "核心系统 L3 账号 两小时内回收",
-                        "retrieval_setting": {"top_k": 5, "score_threshold": 0.0},
-                    },
+                mcp_ret = _parse_mcp_json(
+                    await _mcp_rpc(
+                        client,
+                        "/mcp",
+                        method="tools/call",
+                        params={
+                            "name": "kb_search",
+                            "arguments": {"query": "核心系统 L3 账号 两小时内回收", "kb_ids": [kb_alpha], "top_k": 5},
+                        },
+                        headers=alpha_a_headers,
+                    ),
                 )
-                assert dify_ret.status_code == 200, dify_ret.text
-                dify_records = dify_ret.json()["records"]
-                assert len(dify_records) >= 1
-                assert dify_records[0]["metadata"]["doc_uid"] == rest_data["evidences"][0]["doc_uid"]
-                assert dify_records[0]["metadata"]["doc_version"] == rest_data["evidences"][0]["doc_version"]
+                mcp_sc = mcp_ret["result"]["structuredContent"]
+                assert len(mcp_sc["hits"]) >= 1
+                assert mcp_sc["citations"][0]["doc_uid"] == rest_data["evidences"][0]["doc_uid"]
+                assert mcp_sc["citations"][0]["doc_version"] == rest_data["evidences"][0]["doc_version"]
 
-                # Dify 跨库拒绝 (403/40301)
-                dify_cross = await client.post(
-                    "/v1/dify/retrieval",
-                    headers=alpha_a_headers,
-                    json={
-                        "knowledge_id": kb_bravo,
-                        "query": "BRAVO_SENTINEL_ONLY",
-                        "retrieval_setting": {"top_k": 3, "score_threshold": 0.0},
-                    },
+                # REST 跨库拒绝 (403/40301) 与 MCP 跨库拒绝
+                rest_cross = await client.post(
+                    "/v1/retrieve",
+                    headers={**alpha_a_headers, "X-KB-ID": kb_bravo},
+                    json={"query": "BRAVO_SENTINEL_ONLY", "top_k": 3},
                 )
-                assert dify_cross.status_code == 403
-                assert dify_cross.json()["code"] == 40301
+                assert rest_cross.status_code == 403
+                assert rest_cross.json()["code"] == 40301
 
-                # Dify 空命中（200, records=[]）与权限/故障错误（403/401）清晰区分
-                dify_empty = await client.post(
-                    "/v1/dify/retrieval",
-                    headers=alpha_a_headers,
-                    json={
-                        "knowledge_id": kb_alpha,
-                        "query": "完全不存在的量子火星殖民条例XYZ999",
-                        "retrieval_setting": {"top_k": 3, "score_threshold": 0.99},
-                    },
+                mcp_cross = _parse_mcp_json(
+                    await _mcp_rpc(
+                        client,
+                        "/mcp",
+                        method="tools/call",
+                        params={
+                            "name": "kb_search",
+                            "arguments": {"query": "BRAVO_SENTINEL_ONLY", "kb_ids": [kb_bravo], "top_k": 3},
+                        },
+                        headers=alpha_a_headers,
+                    ),
                 )
-                assert dify_empty.status_code == 200
-                assert dify_empty.json()["records"] == []
+                assert mcp_cross.get("error") is not None or mcp_cross.get("result", {}).get("isError") is True
+
+                # REST 空命中（200, evidences=[]）与权限/故障错误（403/401）清晰区分
+                rest_empty = await client.post(
+                    "/v1/retrieve",
+                    headers=alpha_a_headers,
+                    json={"query": "完全不存在的量子火星殖民条例XYZ999", "top_k": 3, "tag_filters": ["doc_type:不存在的标签XYZ"]},
+                )
+                assert rest_empty.status_code == 200
+                assert rest_empty.json()["data"]["evidences"] == []
 
                 # =====================================================================
                 # PR12-AC02: /mcp 与 /v1/mcp 精确 6 工具、禁 kb_list_docs、双主体交集隔离
@@ -740,7 +748,7 @@ def test_pr12_integrations_qos_operations_real_infrastructure() -> None:
                 assert stale_cursor_read["error"]["code"] == -32602
                 assert stale_cursor_read["error"]["data"]["error_code"] == "CURSOR_BUILD_MISMATCH"
 
-                # 5. 吊销主体 B 凭证后，翻页与 Dify/REST 立即返回 401/40101
+                # 5. 吊销主体 B 凭证后，翻页与 MCP/REST 立即返回 401/40101
                 async with session_factory() as db:
                     await revoke_api_credential(
                         db,
@@ -759,17 +767,13 @@ def test_pr12_integrations_qos_operations_real_infrastructure() -> None:
                 assert revoked_mcp.status_code == 401
                 assert revoked_mcp.json()["code"] == 40101
 
-                revoked_dify = await client.post(
-                    "/v1/dify/retrieval",
+                revoked_rest = await client.post(
+                    "/v1/retrieve",
                     headers=alpha_b_headers,
-                    json={
-                        "knowledge_id": kb_alpha,
-                        "query": "L3",
-                        "retrieval_setting": {"top_k": 3, "score_threshold": 0.0},
-                    },
+                    json={"query": "L3", "top_k": 3},
                 )
-                assert revoked_dify.status_code == 401
-                assert revoked_dify.json()["code"] == 40101
+                assert revoked_rest.status_code == 401
+                assert revoked_rest.json()["code"] == 40101
 
                 # =====================================================================
                 # PR12-AC06 & AC10: 跨实例 QoS 策略持久化 + P2 积压保护 P0

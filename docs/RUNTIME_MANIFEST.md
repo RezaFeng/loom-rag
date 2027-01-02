@@ -24,7 +24,7 @@
 | 服务名 | 启动命令 | 职责与边界 | 端口 |
 | --- | --- | --- | --- |
 | `init` | `python scripts/pr02_runtime.py bootstrap` | 一次性初始化：配置预检、Alembic 升级、创建 RustFS 三桶、校验 Qdrant/Redis | 无 |
-| `api` | `uvicorn app.main:app --host 0.0.0.0 --port 8080` | 在线 HTTP/MCP/Dify 接口与 `/console/` 静态托管；禁止后台接管解析 | `28080 -> 8080` |
+| `api` | `uvicorn app.main:app --host 0.0.0.0 --port 8080` | 在线 HTTP/MCP 接口与 `/console/` 静态托管；禁止后台接管解析 | `28080 -> 8080` |
 | `worker-p1` | `celery -A app.tasks.celery_app:celery_app worker -Q p1_fasttrack --autoscale=2,1 -l info -n worker-p1@%h` | P1 交互式实时入库队列消费者 | 无 |
 | `worker-p2` | `celery -A app.tasks.celery_app:celery_app worker -Q p2_bulk --autoscale=2,1 -l info -n worker-p2@%h` | P2 批量导入与回填队列消费者 | 无 |
 | `worker-maintenance` | `celery -A app.tasks.celery_app:celery_app worker -Q maintenance -c 1 -l info -n worker-maint@%h` | 运维巡检、对账、孤儿清理与队列探针消费者 | 无 |

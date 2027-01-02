@@ -286,7 +286,7 @@ def load_expected_evidence() -> dict[str, Any]:
 
 
 def load_protocol_examples() -> dict[str, Any]:
-    """读取 15 场景对外协议请求与响应样例集（REST/MCP/Dify/取消/错误码）。"""
+    """读取 15 场景对外协议请求与响应样例集（REST/MCP/取消/错误码）。"""
     raw = (FIXTURE_DIR / "protocol_examples.json").read_text(encoding="utf-8")
     parsed: dict[str, Any] = json.loads(raw)
     return parsed

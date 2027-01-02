@@ -81,7 +81,7 @@ from app.schemas.mcp import (
     McpToolCallParams,
     get_mcp_tool_descriptors,
 )
-from app.schemas.retrieval import DifyRetrievalIn, DifyRetrievalOut, RetrieveIn, RetrieveOut
+from app.schemas.retrieval import RetrieveIn, RetrieveOut
 from tests.fixtures.pr01_baseline import (
     BASELINE_AUTHORIZED_KB_ID,
     BASELINE_BRAVO_CLIENT_DOC_ID,
@@ -751,7 +751,6 @@ def test_pr01_ac07_external_protocols_mcp_openapi_and_15_examples(isolated_db: P
         "/v1/runs/{run_uid}",
         "/v1/runs/{run_uid}/cancel",
         "/v1/retrieve",
-        "/v1/dify/retrieval",
         "/v1/events",
         "/v1/mcp",
         "/mcp",
@@ -777,7 +776,7 @@ def test_pr01_ac07_external_protocols_mcp_openapi_and_15_examples(isolated_db: P
 
     examples = load_protocol_examples()
     scenarios = examples["scenarios"]
-    assert len(scenarios) == 16
+    assert len(scenarios) == 15
     for name, item in scenarios.items():
         assert item["phase"] in {"current_and_target", "target_pr04", "target_pr08", "target_pr11"}, f"{name} 缺少有效切换阶段标记"
         if item["phase"] != "current_and_target":
@@ -824,10 +823,6 @@ def test_pr01_ac07_external_protocols_mcp_openapi_and_15_examples(isolated_db: P
     read_rpc = JsonRpcRequest.model_validate(s12["kb_read"]["request"])
     McpReadArgs.model_validate(McpToolCallParams.model_validate(read_rpc.params).arguments)
 
-    s13 = scenarios["13_dify_retrieval_200"]
-    DifyRetrievalIn.model_validate(s13["request"]["body"])
-    DifyRetrievalOut.model_validate(s13["response"]["body"])
-
     s15 = scenarios["15_deleted_doc_read_not_found_404"]
     assert s15["phase"] == "target_pr08"
     assert s15["cutover_pr"] == "PR08"
@@ -864,7 +859,7 @@ def test_pr01_ac07_external_protocols_mcp_openapi_and_15_examples(isolated_db: P
         assert resp["http_status"] == http_code
         assert resp["body"]["code"] == custom_code
 
-    # 实测回放场景 14（原样头 X-Authorized-KB-IDs）、场景 13（Dify）与场景 12（MCP kb_search / kb_read structuredContent 结构一致性）
+    # 实测回放场景 14（原样头 X-Authorized-KB-IDs）、场景 11（REST）与场景 12（MCP kb_search / kb_read structuredContent 结构一致性）
     dev_settings = BaseConfig(
         ENV="test",
         SECRET_KEY="pr01-protocol-replay-secret",
@@ -889,7 +884,7 @@ def test_pr01_ac07_external_protocols_mcp_openapi_and_15_examples(isolated_db: P
         assert s14_resp.status_code == s14["response"]["http_status"]
         assert s14_resp.json()["code"] == s14["response"]["body"]["code"]
 
-        # 2. 写入基线 Markdown v1 后，原样回放场景 13（Dify）与场景 12（MCP kb_search / kb_read）
+        # 2. 写入基线 Markdown v1 后，原样回放场景 11（REST）与场景 12（MCP kb_search / kb_read）
         seed_headers = {
             "X-Tenant-Id": BASELINE_TENANT_ID,
             "X-Kb-Id": BASELINE_AUTHORIZED_KB_ID,
@@ -917,16 +912,6 @@ def test_pr01_ac07_external_protocols_mcp_openapi_and_15_examples(isolated_db: P
         live_ret_data = live_ret.json()["data"]
         assert isinstance(live_ret_data["_meta"]["citations"], list)
         assert live_ret_data["_meta"]["citations"]
-
-        s13_resp = client.request(
-            s13["request"]["method"],
-            s13["request"]["path"],
-            headers=s13["request"]["headers"],
-            json=s13["request"]["body"],
-        )
-        assert s13_resp.status_code == 200
-        DifyRetrievalOut.model_validate(s13_resp.json())
-        assert s13_resp.json()["records"]
 
         live_search = _mcp_rpc(
             client,
@@ -1190,7 +1175,7 @@ def test_pr01_ac09_markdown_diff_pdf_visible_bounds_per_char_render_and_diagnost
 
 
 def test_pr01_ac10_dual_principal_isolation_retrieve_read_upgrade_and_delete(isolated_db: Path) -> None:
-    """PR01-AC10：先以 B 授权主体写入并检出哨兵句，再以仅 A 主体验证发现/检索/Dify/MCP 隔离、越权拒收、换版及删除。"""
+    """PR01-AC10：先以 B 授权主体写入并检出哨兵句，再以仅 A 主体验证发现/检索/MCP 隔离、越权拒收、换版及删除。"""
     del isolated_db
     expected = load_expected_evidence()
     md_v1 = load_baseline_markdown_v1()
@@ -1305,7 +1290,7 @@ def test_pr01_ac10_dual_principal_isolation_retrieve_read_upgrade_and_delete(iso
             ]
             assert matched_pdf, f"PDF {page_key} 未按 ref_id 匹配到目标短语与页码: {pdf_ret_data}"
 
-        # 3. A 主体发现/检索隔离：kb_list_kbs 不返回 kb-bravo，REST/Dify/MCP 零泄露哨兵句
+        # 3. A 主体发现/检索隔离：kb_list_kbs 不返回 kb-bravo，REST/MCP 零泄露哨兵句
         mcp_kbs = _mcp_rpc(client, headers=alpha_headers, method="tools/call", params={"name": "kb_list_kbs", "arguments": {}}, req_id=10)
         listed_kb_ids = {item["kb_id"] for item in mcp_kbs["result"]["structuredContent"]["knowledge_bases"]}
         assert BASELINE_AUTHORIZED_KB_ID in listed_kb_ids
@@ -1325,27 +1310,27 @@ def test_pr01_ac10_dual_principal_isolation_retrieve_read_upgrade_and_delete(iso
         )
         assert bravo_sentinel not in "\n".join(part.get("text", "") for part in alpha_overlap_mcp["result"]["content"])
 
-        dify_alpha = client.post(
-            "/v1/dify/retrieval",
+        alpha_v1_mcp = _mcp_rpc(
+            client,
             headers=alpha_headers,
-            json={"knowledge_id": BASELINE_AUTHORIZED_KB_ID, "query": expected["markdown_sample"]["v1_query"], "retrieval_setting": {"top_k": 5}},
+            method="tools/call",
+            params={
+                "name": "kb_search",
+                "arguments": {
+                    "query": expected["markdown_sample"]["v1_query"],
+                    "kb_ids": [BASELINE_AUTHORIZED_KB_ID],
+                    "top_k": 5,
+                },
+            },
+            req_id=110,
         )
-        assert dify_alpha.status_code == 200
-        assert any(expected["markdown_sample"]["v1_expected_phrase"] in rec["content"] for rec in dify_alpha.json()["records"])
+        assert any(expected["markdown_sample"]["v1_expected_phrase"] in hit["content"] for hit in alpha_v1_mcp["result"]["structuredContent"]["hits"])
 
-        # 4. A 主体显式越权请求 kb-bravo（REST、Dify、MCP kb_search）全部拒绝
+        # 4. A 主体显式越权请求 kb-bravo（REST、MCP kb_search）全部拒绝
         unauth_bravo_headers = _scope_headers(bearer_credential="tok-alpha", kb_id=BASELINE_UNAUTHORIZED_KB_ID)
         unauth_rest = client.post("/v1/retrieve", headers=unauth_bravo_headers, json={"query": overlap_query, "top_k": 5})
         assert unauth_rest.status_code == expected["access_control"]["unauthorized_http_status"]
         assert unauth_rest.json()["code"] == expected["access_control"]["unauthorized_custom_code"]
-
-        unauth_dify = client.post(
-            "/v1/dify/retrieval",
-            headers=alpha_headers,
-            json={"knowledge_id": BASELINE_UNAUTHORIZED_KB_ID, "query": overlap_query, "retrieval_setting": {"top_k": 5}},
-        )
-        assert unauth_dify.status_code == expected["access_control"]["unauthorized_http_status"]
-        assert unauth_dify.json()["code"] == expected["access_control"]["unauthorized_custom_code"]
 
         unauth_mcp = _mcp_rpc(
             client,

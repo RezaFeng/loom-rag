@@ -90,7 +90,7 @@ class _SwitchableEmbeddingGateway(DeterministicEmbeddingGateway):
 
 
 def test_pr23_ac01_single_engine_ingest_protocols_and_zero_text_payload(isolated_db: Path) -> None:
-    """PR23-AC01: 零 OpenSearch 端到端上传 Markdown/PDF/含表文档，校验 REST/Dify/MCP/DocPack 与 Qdrant 零正文 Payload。"""
+    """PR23-AC01: 零 OpenSearch 端到端上传 Markdown/PDF/含表文档，校验 REST/MCP/DocPack 与 Qdrant 零正文 Payload。"""
     del isolated_db
     tenant_id = "tenant-pr23-ac01"
     kb_id = "kb-pr23-ac01"
@@ -171,7 +171,7 @@ def test_pr23_ac01_single_engine_ingest_protocols_and_zero_text_payload(isolated
             assert len(pt["dense_vector"]) == 1024
             assert len(pt["sparse_vector"]) > 0
 
-        # 4. REST /v1/retrieve、Dify、MCP (kb_search / kb_read / kb_query_table) 与 DocPack 精读全通
+        # 4. REST /v1/retrieve、MCP (kb_search / kb_read / kb_query_table) 与 DocPack 精读全通
         ret_resp = client.post(
             "/v1/retrieve",
             headers=hdrs,
@@ -180,18 +180,6 @@ def test_pr23_ac01_single_engine_ingest_protocols_and_zero_text_payload(isolated
         assert ret_resp.status_code == 200, ret_resp.text
         evidences = ret_resp.json()["data"]["evidences"]
         assert any(ev["doc_uid"] == tbl_doc_uid for ev in evidences)
-
-        dify_resp = client.post(
-            "/v1/dify/retrieval",
-            headers=hdrs,
-            json={
-                "knowledge_id": kb_id,
-                "query": "主变压器交接试验耐压标准",
-                "retrieval_setting": {"top_k": 5, "score_threshold": 0.0},
-            },
-        )
-        assert dify_resp.status_code == 200, dify_resp.text
-        assert len(dify_resp.json()["records"]) >= 1
 
         mcp_search = client.post(
             "/mcp",
@@ -205,6 +193,7 @@ def test_pr23_ac01_single_engine_ingest_protocols_and_zero_text_payload(isolated
         )
         assert mcp_search.status_code == 200
         assert not mcp_search.json()["result"].get("isError")
+        assert len(mcp_search.json()["result"]["structuredContent"]["hits"]) >= 1
 
         mcp_read = client.post(
             "/mcp",

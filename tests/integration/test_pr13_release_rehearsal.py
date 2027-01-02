@@ -397,10 +397,10 @@ def _run_headless_chrome_check(url: str) -> dict[str, Any]:
 
 
 # =============================================================================
-# PR13-AC02: 双样本全链路 + v2 失败保留 v1 + 恢复 + REST/MCP/Dify 一致性 + 撤权删除 + 实时控制台
+# PR13-AC02: 双样本全链路 + v2 失败保留 v1 + 恢复 + REST/MCP 一致性 + 撤权删除 + 实时控制台
 # =============================================================================
 def test_pr13_ac02_end_to_end_dual_samples_cross_protocol_and_live_console() -> None:
-    """PR13-AC02: 双样本上传、换版失败保活 v1、恢复、REST/MCP/Dify 一致性、撤权删除及无头 Chrome 控制台校验。"""
+    """PR13-AC02: 双样本上传、换版失败保活 v1、恢复、REST/MCP 一致性、撤权删除及无头 Chrome 控制台校验。"""
 
     async def _run() -> None:
         db_name = f"loom_rag_pr13_ac02_{generate_uuid7()[:8]}"
@@ -569,7 +569,7 @@ def test_pr13_ac02_end_to_end_dual_samples_cross_protocol_and_live_console() -> 
                 v2_build_uid = str(res_md_v2["build_uid"])
                 assert v2_build_uid != v1_build_uid
 
-                # 4. REST / MCP / Dify 跨协议一致性与越权拦截
+                # 4. REST / MCP 跨协议一致性与越权拦截
                 v2_query = str(md_spec["v1_query"])
                 rest_resp = await client.post("/v1/retrieve", headers=auth_headers, json={"query": v2_query, "top_k": 5})
                 assert rest_resp.status_code == 200, rest_resp.text
@@ -610,23 +610,25 @@ def test_pr13_ac02_end_to_end_dual_samples_cross_protocol_and_live_console() -> 
                 assert inspect_sc["doc_uid"] == md_doc_uid
                 assert int(inspect_sc.get("doc_version") or inspect_sc.get("active_version") or 0) == 2
 
-                dify_resp = await client.post(
-                    "/v1/dify/retrieval",
-                    headers=auth_headers,
-                    json={"knowledge_id": kb_alpha, "query": v2_query, "retrieval_setting": {"top_k": 5, "score_threshold": 0.0}},
+                # 跨库越权拒绝（REST 403/40301 + MCP 拒绝）
+                rest_unauth = await client.post(
+                    "/v1/retrieve",
+                    headers={**auth_headers, "X-KB-ID": kb_bravo},
+                    json={"query": v2_query, "top_k": 3},
                 )
-                assert dify_resp.status_code == 200, dify_resp.text
-                dify_hits = [r for r in dify_resp.json()["records"] if r["metadata"]["doc_uid"] == md_doc_uid]
-                assert dify_hits
-                assert dify_hits[0]["metadata"]["doc_version"] == 2
+                assert rest_unauth.status_code == 403
+                assert rest_unauth.json()["code"] == 40301
 
-                # 跨库越权拒绝
-                dify_unauth = await client.post(
-                    "/v1/dify/retrieval",
-                    headers=auth_headers,
-                    json={"knowledge_id": kb_bravo, "query": v2_query, "retrieval_setting": {"top_k": 3}},
+                mcp_unauth = _parse_mcp_json(
+                    await _mcp_rpc(
+                        client,
+                        "/v1/mcp",
+                        method="tools/call",
+                        params={"name": "kb_search", "arguments": {"query": v2_query, "kb_ids": [kb_bravo], "top_k": 3}},
+                        headers=auth_headers,
+                    ),
                 )
-                assert dify_unauth.status_code == 403
+                assert mcp_unauth.get("error") is not None or mcp_unauth.get("result", {}).get("isError") is True
 
                 # 5. 删除文档后立即不可检索（零复活）
                 del_resp = await client.delete(f"/v1/documents/{md_doc_uid}", headers=auth_headers)
@@ -635,15 +637,19 @@ def test_pr13_ac02_end_to_end_dual_samples_cross_protocol_and_live_console() -> 
                 assert post_del_ret.status_code == 200
                 assert all(e["doc_uid"] != md_doc_uid for e in post_del_ret.json()["data"]["evidences"])
 
-                # 6. 撤权后 REST / MCP / Dify 全部拒绝
+                # 6. 撤权后 REST / MCP 全部拒绝
                 async with session_factory() as db:
                     await revoke_api_credential(db, tenant_id=tenant_id, cred_id=cred_uid)
-                for method, path, body in (
-                    ("POST", "/v1/retrieve", {"query": v2_query, "top_k": 3}),
-                    ("POST", "/v1/dify/retrieval", {"knowledge_id": kb_alpha, "query": v2_query}),
-                ):
-                    revoked_resp = await client.request(method, path, headers=auth_headers, json=body)
-                    assert revoked_resp.status_code in {401, 403}, f"{path} expected 401/403, got {revoked_resp.status_code}"
+                revoked_rest = await client.post("/v1/retrieve", headers=auth_headers, json={"query": v2_query, "top_k": 3})
+                assert revoked_rest.status_code in {401, 403}, f"/v1/retrieve expected 401/403, got {revoked_rest.status_code}"
+                revoked_mcp = await _mcp_rpc(
+                    client,
+                    "/v1/mcp",
+                    method="tools/call",
+                    params={"name": "kb_search", "arguments": {"query": v2_query, "kb_ids": [kb_alpha], "top_k": 3}},
+                    headers=auth_headers,
+                )
+                assert revoked_mcp.status_code in {401, 403}, f"/v1/mcp expected 401/403, got {revoked_mcp.status_code}"
 
         # 7. 无头 Chrome 校验运行中网关 /console/ 与 /console/kb
         console_checks = [
