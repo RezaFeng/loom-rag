@@ -39,17 +39,18 @@ def _gpu_embed(gpu_url: str, texts: list[str], batch_size: int = 32) -> np.ndarr
 
 
 def _gpu_rerank(gpu_url: str, query: str, docs: list[str]) -> list[float]:
-    """Score candidate documents via the shared GPU reranker endpoint."""
+    """Score candidate documents via ``/v1/rerank`` with full ``top_n`` and strict bijection check."""
     if not docs:
         return []
     res = _http_json(
         f"{gpu_url}/v1/rerank",
-        {"model": "BAAI/bge-reranker-v2-m3", "query": query, "documents": docs, "max_length": 2048},
+        {"model": "BAAI/bge-reranker-v2-m3", "query": query, "documents": docs, "top_n": len(docs), "max_length": 2048},
     )
-    scores = [0.0] * len(docs)
-    for item in res.get("results", []):
-        scores[int(item["index"])] = float(item["relevance_score"])
-    return scores
+    try:
+        from scripts.benchmarks.colab_flagship.run_retrieval_3way import validate_rerank_response
+    except ModuleNotFoundError:
+        from run_retrieval_3way import validate_rerank_response  # type: ignore[no-redef]
+    return validate_rerank_response(res, len(docs))
 
 
 def _recall_metrics(ranks_list: list[list[str]], gold_list: list[str]) -> dict[str, float]:

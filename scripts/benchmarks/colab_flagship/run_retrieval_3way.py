@@ -13,7 +13,7 @@ serving BAAI/bge-m3 (1024-dim) and BAAI/bge-reranker-v2-m3:
 Datasets (Suites 1-6):
   - Suite 1: MultiHop-RAG (yixuantt/MultiHopRAG, 2024, EN multi-hop)
   - Suite 2: BRIGHT (xlangai/BRIGHT, ICLR 2025, EN reasoning-intensive, 5 domains)
-  - Suite 3: LeCaRDv2 (mteb/LeCaRDv2, SIGIR 2024, ZH long legal docs + 450ms budget check)
+  - Suite 3: LeCaRDv2 (mteb/LeCaRDv2, SIGIR 2024, ZH long legal docs + production rerank parity)
   - Suite 4: DuRetrieval (C-MTEB/DuRetrieval, ZH real search QA)
   - Suite 5: CmedqaRetrieval (mteb/CmedqaRetrieval, ZH medical QA)
   - Suite 6: RAGBench (galileo-ai/ragbench, 2024-2025, EN enterprise: finqa, techqa, cuad)
@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import logging
 import math
@@ -32,10 +33,11 @@ import re
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 import uuid
 from collections import Counter, defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
@@ -50,6 +52,60 @@ _DEFAULT_MULTIHOP_REV = "71ac0d0bd1f951d2d6b70311f7d2ae404e1ffa82"
 _DEFAULT_LECARD_REV = "566865fc50a5"
 _DEFAULT_DURETRIEVAL_REV = "a1a333e290fe30b10f3f56498e3a0d911a693ced"
 _DEFAULT_DURETRIEVAL_QRELS_REV = "497b7bd1bbb25cb3757ff34d95a8be50a3de2279"
+
+RERANK_SPECIAL_TOKENS = 4
+DEFAULT_RERANK_MAX_PAIR_TOKENS = 512
+DEFAULT_RERANK_MAX_QUERY_TOKENS = 128
+RERANK_STATUS_BUCKETS: tuple[str, ...] = (
+    "rerank_ok",
+    "rerank_timeout",
+    "rerank_http_error",
+    "rerank_protocol_error",
+    "rerank_capacity_skipped",
+)
+
+_TOKEN_UNIT_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf]|[A-Za-z0-9_]+|[^\s]")
+_BODY_SPAN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_./-]*|[\u4e00-\u9fff\u3400-\u4dbf]|[^\sA-Za-z0-9\u4e00-\u9fff\u3400-\u4dbf]+|\s+")
+_ASCII_IDENT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_./-]*")
+_CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf]+")
+
+
+class RerankHTTPError(RuntimeError):
+    """Remote reranker returned a non-2xx HTTP status code."""
+
+    def __init__(self, status_code: int, message: str = "") -> None:
+        """Store HTTP status code and error summary."""
+        super().__init__(message or f"HTTP {status_code}")
+        self.status_code = int(status_code)
+
+
+class RerankProtocolError(RuntimeError):
+    """Remote reranker returned malformed JSON, broken bijection, or non-finite scores."""
+
+
+class RerankCapacitySkippedError(RuntimeError):
+    """Reranker call was skipped before transport due to capacity or deadline budget."""
+
+
+@dataclass(frozen=True)
+class RerankInput:
+    """Single candidate document payload passed into query-anchored rerank window selection."""
+
+    body: str
+    doc_title: str = ""
+    heading_path: str = ""
+
+
+@dataclass(frozen=True)
+class RerankWindowResult:
+    """Query-anchored rerank document window plus token accounting metadata."""
+
+    text: str
+    window_start: int
+    window_end: int
+    prefix_tokens: int
+    body_tokens: int
+    total_doc_tokens: int
 
 
 @dataclass(frozen=True)
@@ -72,7 +128,7 @@ class Query:
 
 @dataclass(frozen=True)
 class BenchCtx:
-    """Runtime endpoints and filesystem locations shared across suites."""
+    """Runtime endpoints, filesystem locations, and embedding/rerank contract shared across suites."""
 
     gpu_url: str
     qdrant_url: str
@@ -80,6 +136,12 @@ class BenchCtx:
     cache_dir: Path
     loom_root: Path
     mongo_uri: str
+    embed_model: str = "BAAI/bge-m3"
+    embed_dimensions: int = 1024
+    query_instruction: str = ""
+    normalize_embeddings: bool = True
+    rerank_max_pair_tokens: int = DEFAULT_RERANK_MAX_PAIR_TOKENS
+    rerank_max_query_tokens: int = DEFAULT_RERANK_MAX_QUERY_TOKENS
 
 
 def http_json(method: str, url: str, payload: Any = None, headers: dict[str, str] | None = None, timeout: int = 120) -> Any:
@@ -163,13 +225,482 @@ def pct(vals: Sequence[float], p: float) -> float:
     return round(float(arr[idx]), 2)
 
 
-def gpu_embed(gpu_url: str, texts: Sequence[str], batch_size: int = 32) -> np.ndarray:
+def compute_embedding_cache_fingerprint(
+    *,
+    corpus_texts: Sequence[str],
+    model_name: str,
+    dimensions: int,
+    query_instruction: str = "",
+    normalize: bool = True,
+) -> str:
+    """Compute a deterministic 64-hex SHA-256 cache fingerprint bound to corpus and embedding contract."""
+    corpus_hasher = hashlib.sha256()
+    for idx, text in enumerate(corpus_texts):
+        encoded = str(text).encode("utf-8")
+        corpus_hasher.update(f"{idx}:{len(encoded)}:".encode("ascii"))
+        corpus_hasher.update(encoded)
+        corpus_hasher.update(b"\n")
+    contract = {
+        "corpus_sha256": corpus_hasher.hexdigest(),
+        "model_name": str(model_name),
+        "dimensions": int(dimensions),
+        "query_instruction": str(query_instruction),
+        "normalize": bool(normalize),
+    }
+    canonical = json.dumps(contract, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def embedding_cache_path(cache_dir: Path, name: str, fingerprint: str) -> Path:
+    """Build deterministic `.npz` embedding cache path embedding the 16-char fingerprint prefix."""
+    safe_name = re.sub(r"[^a-zA-Z0-9_.-]", "_", name)
+    return Path(cache_dir) / f"cache_emb_{safe_name}_{fingerprint[:16]}.npz"
+
+
+def _extract_npz_scalar_str(npz: Any, key: str) -> str | None:
+    """Read a scalar string field from a loaded `.npz` archive safely."""
+    if key not in npz.files:
+        return None
+    arr = npz[key]
+    if getattr(arr, "ndim", 0) == 0:
+        return str(arr.item())
+    if getattr(arr, "size", 0) == 1:
+        return str(arr.reshape(-1)[0])
+    return None
+
+
+def load_or_build_embedding_cache(
+    *,
+    cache_dir: Path,
+    name: str,
+    corpus_texts: Sequence[str],
+    query_texts: Sequence[str],
+    model_name: str,
+    dimensions: int,
+    query_instruction: str = "",
+    normalize: bool = True,
+    embed_fn: Callable[[Sequence[str]], np.ndarray],
+) -> tuple[np.ndarray, np.ndarray, str, bool]:
+    """Load embeddings from a fingerprint-verified `.npz` cache or rebuild and atomically persist."""
+    fingerprint = compute_embedding_cache_fingerprint(
+        corpus_texts=corpus_texts,
+        model_name=model_name,
+        dimensions=dimensions,
+        query_instruction=query_instruction,
+        normalize=normalize,
+    )
+    query_fingerprint = compute_embedding_cache_fingerprint(
+        corpus_texts=query_texts,
+        model_name=model_name,
+        dimensions=dimensions,
+        query_instruction=query_instruction,
+        normalize=normalize,
+    )
+    cache_path = embedding_cache_path(cache_dir, name, fingerprint)
+    expected_c_shape = (len(corpus_texts), int(dimensions))
+    expected_q_shape = (len(query_texts), int(dimensions))
+
+    if cache_path.exists():
+        try:
+            with np.load(cache_path, allow_pickle=False) as z:
+                stored_fp = _extract_npz_scalar_str(z, "fingerprint")
+                stored_q_fp = _extract_npz_scalar_str(z, "query_fingerprint")
+                if stored_fp == fingerprint and stored_q_fp == query_fingerprint and "c" in z.files and "q" in z.files:
+                    chunk_vecs = np.asarray(z["c"], dtype=np.float32)
+                    q_vecs = np.asarray(z["q"], dtype=np.float32)
+                    if chunk_vecs.shape == expected_c_shape and q_vecs.shape == expected_q_shape:
+                        return chunk_vecs, q_vecs, fingerprint, True
+                log.warning("Embedding cache invalidated for %s (fingerprint/shape mismatch); rebuilding.", cache_path.name)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Failed reading embedding cache %s (%s); rebuilding.", cache_path.name, exc)
+
+    chunk_vecs = np.asarray(embed_fn(list(corpus_texts)), dtype=np.float32) if corpus_texts else np.empty(expected_c_shape, dtype=np.float32)
+    formatted_queries = [f"{query_instruction}{q}" for q in query_texts] if query_instruction else list(query_texts)
+    q_vecs = np.asarray(embed_fn(formatted_queries), dtype=np.float32) if query_texts else np.empty(expected_q_shape, dtype=np.float32)
+
+    if chunk_vecs.shape != expected_c_shape:
+        raise RuntimeError(f"Embedding corpus shape mismatch: got {chunk_vecs.shape}, expected {expected_c_shape}")
+    if q_vecs.shape != expected_q_shape:
+        raise RuntimeError(f"Embedding query shape mismatch: got {q_vecs.shape}, expected {expected_q_shape}")
+
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = cache_path.with_name(f".{cache_path.name}.{uuid.uuid4().hex[:8]}.tmp")
+    with tmp_path.open("wb") as fh:
+        np.savez(
+            fh,
+            c=chunk_vecs,
+            q=q_vecs,
+            fingerprint=np.asarray(fingerprint),
+            query_fingerprint=np.asarray(query_fingerprint),
+        )
+    tmp_path.replace(cache_path)
+    return chunk_vecs, q_vecs, fingerprint, False
+
+
+def estimate_rerank_tokens(text: str) -> int:
+    """Conservatively estimate subword tokens matching PR35 production rerank budget accounting."""
+    if not text:
+        return 0
+    total = 0
+    for match in _TOKEN_UNIT_RE.finditer(text):
+        tok = match.group(0)
+        if len(tok) == 1:
+            total += 1
+        elif tok.isascii():
+            total += math.ceil(len(tok) / 3.0)
+        else:
+            total += len(tok)
+    return total
+
+
+def truncate_text_to_token_budget(text: str, max_tokens: int) -> str:
+    """Truncate text along token boundaries without exceeding ``max_tokens``."""
+    if max_tokens <= 0 or not text:
+        return ""
+    if estimate_rerank_tokens(text) <= max_tokens:
+        return text
+    used = 0
+    cut_pos = 0
+    for match in _BODY_SPAN_RE.finditer(text):
+        span = match.group(0)
+        span_tokens = 0 if span.isspace() else estimate_rerank_tokens(span)
+        if used + span_tokens > max_tokens:
+            if used == 0 and not span.isspace():
+                # Hard-cut an oversized single token to respect strict token budget
+                char_cap = max(1, max_tokens * 3 if span.isascii() else max_tokens)
+                return text[: match.start() + char_cap].strip()
+            break
+        used += span_tokens
+        cut_pos = match.end()
+    return text[:cut_pos].strip()
+
+
+def _is_identifier_term(term: str) -> bool:
+    """Return True when a term carries numeric or delimited identifier structure."""
+    return any(ch.isdigit() or ch in "-/_" for ch in term)
+
+
+def _extract_rerank_anchor_terms(text: str) -> list[str]:
+    """Extract normalized ASCII words/identifiers and CJK unigrams/bigrams for window anchoring."""
+    if not text:
+        return []
+    terms: list[str] = []
+    for m in _ASCII_IDENT_RE.finditer(text):
+        raw = m.group(0).strip("._/-").lower()
+        if len(raw) >= 2:
+            terms.append(raw)
+            if any(sep in raw for sep in ("-", "/", "_", ".")):
+                terms.extend(part for part in re.split(r"[-/_.]", raw) if len(part) >= 2)
+    for m in _CJK_RUN_RE.finditer(text):
+        run = m.group(0)
+        if len(run) == 1:
+            terms.append(run)
+        else:
+            for idx in range(len(run)):
+                terms.append(run[idx])
+                if idx + 1 < len(run):
+                    terms.append(run[idx : idx + 2])
+    return terms
+
+
+def _build_dedup_prefix_and_body(item: RerankInput) -> tuple[str, str]:
+    """Deduplicate title and heading prefix against body without mutating input."""
+    body = item.body.strip()
+    title = item.doc_title.strip()
+    heading = item.heading_path.strip()
+
+    prefix_parts: list[str] = []
+    if title and (not heading or not heading.lower().startswith(title.lower())):
+        prefix_parts.append(title)
+    if heading:
+        prefix_parts.append(heading)
+
+    if body and prefix_parts:
+        body_lower = body.lower()
+        joined_prefix = " ".join(prefix_parts).strip()
+        if joined_prefix and body_lower.startswith(joined_prefix.lower()):
+            prefix_parts = []
+        else:
+            prefix_parts = [part for part in prefix_parts if not body_lower.startswith(part.lower())]
+
+    return " ".join(prefix_parts).strip(), body
+
+
+def select_query_anchored_rerank_window(
+    item: RerankInput,
+    query: str,
+    *,
+    candidate_df: Mapping[str, int],
+    candidate_count: int,
+    doc_token_budget: int,
+) -> RerankWindowResult:
+    """Select a contiguous query-anchored body window respecting ``doc_token_budget`` (PR35 parity)."""
+    prefix_raw, body = _build_dedup_prefix_and_body(item)
+    prefix_cap = max(0, int(doc_token_budget) // 4)
+    prefix = truncate_text_to_token_budget(prefix_raw, prefix_cap) if prefix_raw and prefix_cap > 0 else ""
+    prefix_tokens = estimate_rerank_tokens(prefix)
+    body_budget = max(1, int(doc_token_budget) - prefix_tokens)
+
+    if not body:
+        return RerankWindowResult(
+            text=prefix,
+            window_start=0,
+            window_end=0,
+            prefix_tokens=prefix_tokens,
+            body_tokens=0,
+            total_doc_tokens=prefix_tokens,
+        )
+
+    full_body_tokens = estimate_rerank_tokens(body)
+    if full_body_tokens <= body_budget:
+        combined = f"{prefix}\n{body}" if prefix else body
+        return RerankWindowResult(
+            text=combined,
+            window_start=0,
+            window_end=len(body),
+            prefix_tokens=prefix_tokens,
+            body_tokens=full_body_tokens,
+            total_doc_tokens=prefix_tokens + full_body_tokens,
+        )
+
+    query_terms = set(_extract_rerank_anchor_terms(query))
+    n_cands = max(1, int(candidate_count))
+    term_weights: dict[str, float] = {
+        term: 1.0 + math.log((n_cands + 1.0) / (float(candidate_df.get(term, 0)) + 1.0)) + (1.0 if _is_identifier_term(term) else 0.0) for term in query_terms
+    }
+
+    spans: list[tuple[int, int, int, tuple[str, ...]]] = []
+    raw_matches = list(_BODY_SPAN_RE.finditer(body))
+    for idx, match in enumerate(raw_matches):
+        span_text = match.group(0)
+        if span_text.isspace():
+            spans.append((match.start(), match.end(), 0, ()))
+            continue
+        span_tokens = estimate_rerank_tokens(span_text)
+        matched: set[str] = set()
+        if query_terms:
+            for t in _extract_rerank_anchor_terms(span_text):
+                if t in query_terms:
+                    matched.add(t)
+            # Capture cross-span CJK bigram when consecutive single CJK chars form a query bigram
+            if len(span_text) == 1 and _CJK_RUN_RE.fullmatch(span_text) and idx + 1 < len(raw_matches):
+                nxt = raw_matches[idx + 1].group(0)
+                if len(nxt) == 1 and _CJK_RUN_RE.fullmatch(nxt):
+                    bg = span_text + nxt
+                    if bg in query_terms:
+                        matched.add(bg)
+        spans.append((match.start(), match.end(), span_tokens, tuple(sorted(matched))))
+
+    # Two-pointer sliding window maximizing deduplicated matched query term weight within body_budget
+    best_weight = 0.0
+    best_span_len = sys.maxsize
+    best_start = 0
+    best_end = 0
+    best_tokens = 0
+
+    left = 0
+    cur_tokens = 0
+    cur_weight = 0.0
+    term_counts: Counter[str] = Counter()
+
+    for right, (_r_start, r_end, r_toks, r_terms) in enumerate(spans):
+        if r_toks > body_budget:
+            left = right + 1
+            cur_tokens = 0
+            cur_weight = 0.0
+            term_counts.clear()
+            continue
+
+        cur_tokens += r_toks
+        for t in r_terms:
+            if term_counts[t] == 0:
+                cur_weight += term_weights[t]
+            term_counts[t] += 1
+
+        while cur_tokens > body_budget and left <= right:
+            _, _, l_toks, l_terms = spans[left]
+            cur_tokens -= l_toks
+            for t in l_terms:
+                term_counts[t] -= 1
+                if term_counts[t] == 0:
+                    cur_weight -= term_weights[t]
+            left += 1
+
+        # Trim leading whitespace spans without reducing weight
+        while left < right and spans[left][2] == 0 and not spans[left][3]:
+            left += 1
+
+        if left <= right and cur_weight > 0.0:
+            c_start = spans[left][0]
+            c_end = r_end
+            c_len = c_end - c_start
+            if (
+                cur_weight > best_weight + 1e-12
+                or (abs(cur_weight - best_weight) <= 1e-12 and c_len < best_span_len)
+                or (abs(cur_weight - best_weight) <= 1e-12 and c_len == best_span_len and c_start < best_start)
+            ):
+                best_weight = cur_weight
+                best_span_len = c_len
+                best_start = c_start
+                best_end = c_end
+                best_tokens = cur_tokens
+
+    if best_weight <= 0.0:
+        # Deterministic fallback to body prefix [0, c_end) when query has zero hits in body
+        used = 0
+        c_end = 0
+        for _s_start, s_end, s_toks, _s_terms in spans:
+            if used + s_toks > body_budget:
+                break
+            used += s_toks
+            c_end = s_end
+        if c_end == 0:
+            window_body = truncate_text_to_token_budget(body, body_budget)
+            best_start, best_end = 0, len(window_body)
+            best_tokens = estimate_rerank_tokens(window_body)
+        else:
+            window_body = body[:c_end].strip()
+            best_start, best_end = 0, len(window_body)
+            best_tokens = estimate_rerank_tokens(window_body)
+    else:
+        window_body = body[best_start:best_end].strip()
+        best_tokens = estimate_rerank_tokens(window_body)
+
+    combined = f"{prefix}\n{window_body}" if prefix and window_body else (prefix or window_body)
+    return RerankWindowResult(
+        text=combined,
+        window_start=best_start,
+        window_end=best_end,
+        prefix_tokens=prefix_tokens,
+        body_tokens=best_tokens,
+        total_doc_tokens=prefix_tokens + best_tokens,
+    )
+
+
+def build_rerank_window_inputs(
+    query: str,
+    candidates: Sequence[RerankInput],
+    *,
+    max_pair_tokens: int = DEFAULT_RERANK_MAX_PAIR_TOKENS,
+    max_query_tokens: int = DEFAULT_RERANK_MAX_QUERY_TOKENS,
+) -> tuple[str, list[RerankWindowResult]]:
+    """Construct truncated rerank query copy and query-anchored document windows under joint token budget."""
+    q_rerank = truncate_text_to_token_budget(query, max_query_tokens)
+    q_tokens = estimate_rerank_tokens(q_rerank)
+    doc_budget = max(64, int(max_pair_tokens) - q_tokens - RERANK_SPECIAL_TOKENS)
+
+    query_terms = set(_extract_rerank_anchor_terms(q_rerank))
+    candidate_df: Counter[str] = Counter()
+    for cand in candidates:
+        _, body = _build_dedup_prefix_and_body(cand)
+        if not body or not query_terms:
+            continue
+        for term in set(_extract_rerank_anchor_terms(body)) & query_terms:
+            candidate_df[term] += 1
+
+    windows = [
+        select_query_anchored_rerank_window(
+            cand,
+            q_rerank,
+            candidate_df=candidate_df,
+            candidate_count=len(candidates),
+            doc_token_budget=doc_budget,
+        )
+        for cand in candidates
+    ]
+    return q_rerank, windows
+
+
+def make_rerank_status_counters() -> dict[str, int]:
+    """Create a zero-initialized 5-bucket rerank outcome counter dict."""
+    return dict.fromkeys(RERANK_STATUS_BUCKETS, 0)
+
+
+def validate_rerank_response(response: Any, expected_count: int) -> list[float]:
+    """Strictly verify ``results`` bijection onto ``{0..expected_count-1}`` and finite non-bool scores."""
+    if not isinstance(response, Mapping):
+        raise RerankProtocolError(f"Expected JSON object from rerank endpoint, got {type(response).__name__}")
+    if expected_count < 0:
+        raise RerankProtocolError(f"Invalid expected_count: {expected_count}")
+
+    entries = response.get("results")
+    if not isinstance(entries, list):
+        raise RerankProtocolError("Rerank response missing 'results' list")
+    if len(entries) != expected_count:
+        raise RerankProtocolError(f"Rerank entry count mismatch: got {len(entries)}, expected {expected_count}")
+
+    scores_by_idx: dict[int, float] = {}
+    for pos, item in enumerate(entries):
+        if not isinstance(item, Mapping):
+            raise RerankProtocolError(f"Rerank entry at position {pos} is not an object")
+        raw_idx = item.get("index")
+        if isinstance(raw_idx, bool) or not isinstance(raw_idx, int):
+            raise RerankProtocolError(f"Rerank entry at position {pos} has non-integer index: {raw_idx!r}")
+        if raw_idx < 0 or raw_idx >= expected_count:
+            raise RerankProtocolError(f"Rerank index out of range [0, {expected_count}): {raw_idx}")
+        if raw_idx in scores_by_idx:
+            raise RerankProtocolError(f"Duplicate rerank index: {raw_idx}")
+        raw_score = item.get("relevance_score")
+        if isinstance(raw_score, bool) or not isinstance(raw_score, (int, float)):
+            raise RerankProtocolError(f"Rerank score for index {raw_idx} is not numeric: {raw_score!r}")
+        score_val = float(raw_score)
+        if not math.isfinite(score_val):
+            raise RerankProtocolError(f"Rerank score for index {raw_idx} is non-finite: {raw_score!r}")
+        scores_by_idx[raw_idx] = score_val
+
+    return [scores_by_idx[idx] for idx in range(expected_count)]
+
+
+def _gateway_exception_types() -> tuple[tuple[type[BaseException], ...], tuple[type[BaseException], ...], tuple[type[BaseException], ...]]:
+    """Resolve optional production gateway exception classes for exact type-based classification."""
+    try:
+        from app.core.custom_exception import QoSDeferred
+        from app.integrations.model_gateway import (
+            ModelGatewayHTTPError,
+            ModelGatewayQoSRejectedError,
+            ModelGatewayTimeoutError,
+        )
+
+        return (ModelGatewayQoSRejectedError, QoSDeferred), (ModelGatewayHTTPError,), (ModelGatewayTimeoutError,)
+    except ImportError:
+        return (), (), ()
+
+
+def classify_rerank_exception(exc: BaseException) -> str:
+    """Classify a reranker exception chain by concrete exception type into one of four failure buckets."""
+    cap_types, http_types, timeout_types = _gateway_exception_types()
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, (RerankCapacitySkippedError, *cap_types)):
+            return "rerank_capacity_skipped"
+        if isinstance(cur, (RerankProtocolError, json.JSONDecodeError, UnicodeDecodeError)):
+            return "rerank_protocol_error"
+        if isinstance(cur, (RerankHTTPError, urllib.error.HTTPError, *http_types)):
+            return "rerank_http_error"
+        if isinstance(cur, (TimeoutError, *timeout_types)):
+            return "rerank_timeout"
+        if isinstance(cur, urllib.error.URLError):
+            reason = cur.reason
+            if isinstance(reason, BaseException):
+                cur = reason
+                continue
+            return "rerank_http_error"
+        cur = cur.__cause__ or cur.__context__
+    return "rerank_protocol_error"
+
+
+def gpu_embed(gpu_url: str, texts: Sequence[str], batch_size: int = 32, *, model_name: str = "BAAI/bge-m3", dimensions: int | None = None) -> np.ndarray:
     """Embed texts via the shared GPU server with deterministic input ordering."""
     vecs: list[list[float]] = []
     t0 = time.perf_counter()
     for i in range(0, len(texts), batch_size):
         batch = [t[:8000] if t else " " for t in texts[i : i + batch_size]]
-        res = http_json("POST", f"{gpu_url}/v1/embeddings", {"model": "BAAI/bge-m3", "input": batch}, timeout=180)
+        payload: dict[str, Any] = {"model": model_name, "input": batch}
+        if dimensions is not None:
+            payload["dimensions"] = int(dimensions)
+        res = http_json("POST", f"{gpu_url}/v1/embeddings", payload, timeout=180)
         ordered = sorted(res["data"], key=lambda x: x["index"])
         vecs.extend(x["embedding"] for x in ordered)
         if len(texts) > 300 and (i // batch_size) % 20 == 0:
@@ -177,22 +708,82 @@ def gpu_embed(gpu_url: str, texts: Sequence[str], batch_size: int = 32) -> np.nd
     return np.asarray(vecs, dtype=np.float32)
 
 
-def gpu_rerank(gpu_url: str, query: str, docs: Sequence[str], max_length: int = 2048) -> tuple[list[float], float, int]:
-    """Score query-document pairs via the shared GPU reranker endpoint."""
+def gpu_rerank(
+    gpu_url: str,
+    query: str,
+    docs: Sequence[str],
+    *,
+    max_length: int = 2048,
+    timeout: float = 120.0,
+    transport: Callable[[str, str, Any, float], Any] | None = None,
+) -> tuple[list[float], float, int]:
+    """Score query-document pairs via ``/v1/rerank`` with full ``top_n=len(docs)`` and strict validation."""
+    doc_list = list(docs)
+    if not doc_list:
+        return [], 0.0, 0
+    payload = {
+        "model": "BAAI/bge-reranker-v2-m3",
+        "query": query,
+        "documents": doc_list,
+        "top_n": len(doc_list),
+        "max_length": max_length,
+    }
     t0 = time.perf_counter()
-    res = http_json(
-        "POST",
-        f"{gpu_url}/v1/rerank",
-        {"model": "BAAI/bge-reranker-v2-m3", "query": query, "documents": list(docs), "max_length": max_length},
-        timeout=120,
-    )
+    try:
+        if transport is not None:
+            res = transport("POST", f"{gpu_url}/v1/rerank", payload, timeout)
+        else:
+            res = http_json("POST", f"{gpu_url}/v1/rerank", payload, timeout=max(1, round(timeout)))
+    except urllib.error.HTTPError as exc:
+        raise RerankHTTPError(exc.code, f"HTTP {exc.code}: {exc.reason}") from exc
+    except urllib.error.URLError as exc:
+        if isinstance(exc.reason, TimeoutError):
+            raise TimeoutError(str(exc.reason)) from exc
+        raise RerankHTTPError(0, f"URLError: {exc.reason}") from exc
+    except TimeoutError:
+        raise
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise RerankProtocolError(f"Malformed JSON from rerank endpoint: {exc}") from exc
+
     ms = (time.perf_counter() - t0) * 1000.0
-    scores = [0.0] * len(docs)
-    for item in res.get("results", []):
-        idx = int(item["index"])
-        if 0 <= idx < len(docs):
-            scores[idx] = float(item["relevance_score"])
-    return scores, ms, int(res.get("truncated_count", 0))
+    scores = validate_rerank_response(res, len(doc_list))
+    truncated = int(res.get("truncated_count", 0)) if isinstance(res, Mapping) else 0
+    return scores, ms, truncated
+
+
+def execute_rerank_with_accounting(
+    *,
+    query: str,
+    docs: Sequence[str],
+    counters: dict[str, int],
+    gpu_url: str = "",
+    max_length: int = 2048,
+    timeout: float = 120.0,
+    remaining_budget_ms: float | None = None,
+    estimated_ms: float | None = None,
+    transport: Callable[[str, str, Any, float], Any] | None = None,
+) -> tuple[list[float] | None, float, int, str]:
+    """Invoke remote reranker with pre-admission budget check and 5-bucket outcome accounting."""
+    if remaining_budget_ms is not None and (remaining_budget_ms <= 0.0 or (estimated_ms is not None and estimated_ms > remaining_budget_ms)):
+        counters["rerank_capacity_skipped"] = counters.get("rerank_capacity_skipped", 0) + 1
+        return None, 0.0, 0, "rerank_capacity_skipped"
+
+    t0 = time.perf_counter()
+    try:
+        scores, ms, trunc = gpu_rerank(
+            gpu_url,
+            query,
+            docs,
+            max_length=max_length,
+            timeout=timeout,
+            transport=transport,
+        )
+        counters["rerank_ok"] = counters.get("rerank_ok", 0) + 1
+        return scores, ms, trunc, "rerank_ok"
+    except Exception as exc:  # noqa: BLE001
+        bucket = classify_rerank_exception(exc)
+        counters[bucket] = counters.get(bucket, 0) + 1
+        return None, (time.perf_counter() - t0) * 1000.0, 0, bucket
 
 
 def _bm25_pool(docs: Sequence[Doc], queries: Sequence[Query], pool_size: int, max_queries: int = 150, seed: int = 2026) -> tuple[list[Doc], list[Query]]:
@@ -462,7 +1053,7 @@ async def eval_loom_rag(
     target_tokens: int = 512,
     budget_test: bool = False,
 ) -> dict[str, Any]:
-    """Index chunks into Qdrant and evaluate dense, sparse, DBSF, rerank, blend, and optional 450ms budget."""
+    """Index chunks into Qdrant and evaluate dense, sparse, DBSF, rerank, blend, and optional budget check."""
     from qdrant_client import AsyncQdrantClient, models
 
     from app.core.config import BaseConfig
@@ -471,7 +1062,7 @@ async def eval_loom_rag(
     from app.integrations.vector_store import VectorCollectionTarget
     from app.pipelines.contracts import QueryPlan, RecallHit
     from app.retrieval.fusion_dpp import fuse_adaptive_dbsf
-    from app.retrieval.rerank_multihop import _build_rerank_document_text, rerank_cross_encoder
+    from app.retrieval.rerank_multihop import rerank_cross_encoder
     from app.utils.sparse_encoder import encode_document_sparse_terms, encode_query_sparse_terms
 
     col_name = re.sub(r"[^a-zA-Z0-9_]", "_", f"b3_{name}_{len(docs)}")
@@ -483,24 +1074,30 @@ async def eval_loom_rag(
         raise RuntimeError(f"Duplicate chunk_uid detected: {len(chunks)} chunks vs {len(unique_uids)} unique UIDs")
     log.info("[loom-rag:%s] %d unique chunks in %.1fs. Embedding...", name, len(chunks), time.perf_counter() - t_ing0)
 
-    cache_path = ctx.cache_dir / f"cache_emb_{name}_{len(docs)}_{len(chunks)}.npz"
-    if cache_path.exists():
-        z = np.load(cache_path)
-        chunk_vecs, q_vecs = z["c"], z["q"]
-        if len(chunk_vecs) != len(chunks):
-            chunk_vecs = gpu_embed(ctx.gpu_url, [c.chunk_text for c in chunks], batch_size=32)
-        if len(q_vecs) != len(queries):
-            q_vecs = gpu_embed(ctx.gpu_url, [q.text for q in queries], batch_size=32)
-    else:
-        chunk_vecs = gpu_embed(ctx.gpu_url, [c.chunk_text for c in chunks], batch_size=32)
-        q_vecs = gpu_embed(ctx.gpu_url, [q.text for q in queries], batch_size=32)
-        np.savez(cache_path, c=chunk_vecs, q=q_vecs)
+    chunk_vecs, q_vecs, emb_fingerprint, cache_hit = load_or_build_embedding_cache(
+        cache_dir=ctx.cache_dir,
+        name=name,
+        corpus_texts=[c.chunk_text for c in chunks],
+        query_texts=[q.text for q in queries],
+        model_name=ctx.embed_model,
+        dimensions=ctx.embed_dimensions,
+        query_instruction=ctx.query_instruction,
+        normalize=ctx.normalize_embeddings,
+        embed_fn=lambda batch: gpu_embed(
+            ctx.gpu_url,
+            batch,
+            batch_size=32,
+            model_name=ctx.embed_model,
+            dimensions=ctx.embed_dimensions,
+        ),
+    )
+    log.info("[loom-rag:%s] Embedding cache %s (fp=%s)", name, "HIT" if cache_hit else "REBUILT", emb_fingerprint[:16])
 
-    dim = int(chunk_vecs.shape[1])
+    dim = int(chunk_vecs.shape[1]) if chunk_vecs.size else int(ctx.embed_dimensions)
     cfg = BaseConfig(ENV="test", QDRANT_URL=ctx.qdrant_url, QDRANT_PREFER_GRPC=False)
     store = QdrantHybridVectorStore(settings=cfg)
     raw_client = AsyncQdrantClient(url=ctx.qdrant_url, check_compatibility=False, timeout=60)
-    target = VectorCollectionTarget(tenant_id="bench", kb_id=col_name, generation=1, dimensions=dim, model="BAAI/bge-m3", allow_lexical_fallback=True)
+    target = VectorCollectionTarget(tenant_id="bench", kb_id=col_name, generation=1, dimensions=dim, model=ctx.embed_model, allow_lexical_fallback=True)
     try:
         if await raw_client.collection_exists(target.collection):
             await raw_client.delete_collection(target.collection)
@@ -559,10 +1156,12 @@ async def eval_loom_rag(
             "rerank_blend_30_70": [],
         }
         if budget_test:
-            methods["rerank_450ms_budget"] = []
+            methods["rerank_budget_parity"] = []
         lat_h: list[float] = []
         lat_r: list[float] = []
-        trunc_total = cand_total = budget_timeouts = 0
+        trunc_total = cand_total = 0
+        rerank_status_counts = make_rerank_status_counters()
+        budget_status_counts = make_rerank_status_counters()
         gw = ModelGatewayClient.from_settings(cfg) if budget_test else None
         try:
             for qi, q in enumerate(queries):
@@ -580,30 +1179,58 @@ async def eval_loom_rag(
 
                 top_c = dbsf[:40]
                 if top_c:
-                    rr_sc, rr_ms, tn = gpu_rerank(ctx.gpu_url, q.text, [_build_rerank_document_text(h.chunk) for h in top_c], max_length=2048)
+                    q_rerank, windows = build_rerank_window_inputs(
+                        q.text,
+                        [
+                            RerankInput(
+                                body=(h.chunk.raw_text or h.chunk.chunk_text),
+                                doc_title=h.chunk.doc_title,
+                                heading_path=h.chunk.heading_path,
+                            )
+                            for h in top_c
+                        ],
+                        max_pair_tokens=ctx.rerank_max_pair_tokens,
+                        max_query_tokens=ctx.rerank_max_query_tokens,
+                    )
+                    rr_sc, rr_ms, tn, _status = execute_rerank_with_accounting(
+                        query=q_rerank,
+                        docs=[w.text for w in windows],
+                        counters=rerank_status_counts,
+                        gpu_url=ctx.gpu_url,
+                        max_length=max(2048, ctx.rerank_max_pair_tokens),
+                    )
                     lat_r.append(lat_h[-1] + rr_ms)
                     trunc_total += tn
                     cand_total += len(top_c)
                     tail = [h.chunk.doc_uid for h in dbsf[40:]]
-                    op = sorted(range(len(top_c)), key=lambda i: rr_sc[i], reverse=True)
-                    methods["rerank_pure"].append(compute_metrics([top_c[i].chunk.doc_uid for i in op] + tail, q.qrels))
-                    lo_r, hi_r = min(rr_sc), max(rr_sc)
-                    sp_r = max(1e-6, hi_r - lo_r)
-                    ds = [h.score for h in top_c]
-                    lo_d, hi_d = min(ds), max(ds)
-                    sp_d = max(1e-6, hi_d - lo_d)
-                    o50 = sorted(range(len(top_c)), key=lambda i: 0.5 * ((ds[i] - lo_d) / sp_d) + 0.5 * ((rr_sc[i] - lo_r) / sp_r), reverse=True)
-                    o30 = sorted(range(len(top_c)), key=lambda i: 0.3 * ((ds[i] - lo_d) / sp_d) + 0.7 * ((rr_sc[i] - lo_r) / sp_r), reverse=True)
-                    methods["rerank_blend_50_50"].append(compute_metrics([top_c[i].chunk.doc_uid for i in o50] + tail, q.qrels))
-                    methods["rerank_blend_30_70"].append(compute_metrics([top_c[i].chunk.doc_uid for i in o30] + tail, q.qrels))
+                    if rr_sc is not None:
+                        op = sorted(range(len(top_c)), key=lambda i: rr_sc[i], reverse=True)
+                        methods["rerank_pure"].append(compute_metrics([top_c[i].chunk.doc_uid for i in op] + tail, q.qrels))
+                        lo_r, hi_r = min(rr_sc), max(rr_sc)
+                        sp_r = max(1e-6, hi_r - lo_r)
+                        ds = [h.score for h in top_c]
+                        lo_d, hi_d = min(ds), max(ds)
+                        sp_d = max(1e-6, hi_d - lo_d)
+                        o50 = sorted(range(len(top_c)), key=lambda i: 0.5 * ((ds[i] - lo_d) / sp_d) + 0.5 * ((rr_sc[i] - lo_r) / sp_r), reverse=True)
+                        o30 = sorted(range(len(top_c)), key=lambda i: 0.3 * ((ds[i] - lo_d) / sp_d) + 0.7 * ((rr_sc[i] - lo_r) / sp_r), reverse=True)
+                        methods["rerank_blend_50_50"].append(compute_metrics([top_c[i].chunk.doc_uid for i in o50] + tail, q.qrels))
+                        methods["rerank_blend_30_70"].append(compute_metrics([top_c[i].chunk.doc_uid for i in o30] + tail, q.qrels))
+                    else:
+                        fallback_ids = [h.chunk.doc_uid for h in dbsf]
+                        fallback_metrics = compute_metrics(fallback_ids, q.qrels)
+                        methods["rerank_pure"].append(fallback_metrics)
+                        methods["rerank_blend_50_50"].append(fallback_metrics)
+                        methods["rerank_blend_30_70"].append(fallback_metrics)
                     if budget_test and gw is not None:
                         try:
                             qp = QueryPlan(raw_query=q.text, expanded_terms=[], intent="StandardHybrid")
                             rh = await rerank_cross_encoder(qp, dbsf, limit=40, model_gateway=gw, reranker_model="BAAI/bge-reranker-v2-m3")
-                            methods["rerank_450ms_budget"].append(compute_metrics([h.chunk.doc_uid for h in rh], q.qrels))
-                        except Exception:  # noqa: BLE001
-                            budget_timeouts += 1
-                            methods["rerank_450ms_budget"].append(compute_metrics([h.chunk.doc_uid for h in dbsf], q.qrels))
+                            budget_status_counts["rerank_ok"] += 1
+                            methods["rerank_budget_parity"].append(compute_metrics([h.chunk.doc_uid for h in rh], q.qrels))
+                        except Exception as exc:  # noqa: BLE001
+                            bucket = classify_rerank_exception(exc)
+                            budget_status_counts[bucket] += 1
+                            methods["rerank_budget_parity"].append(compute_metrics([h.chunk.doc_uid for h in dbsf], q.qrels))
                 else:
                     for mk in methods:
                         methods[mk].append(compute_metrics([], q.qrels))
@@ -612,14 +1239,17 @@ async def eval_loom_rag(
                 await gw.close()
         agg_metrics = {k: aggregate(v) for k, v in methods.items()}
         log.info(
-            "[loom-rag:%s] DONE ingest=%.2fs dbsf_nDCG@10=%.4f rr_nDCG@10=%.4f",
+            "[loom-rag:%s] DONE ingest=%.2fs dbsf_nDCG@10=%.4f rr_nDCG@10=%.4f status=%s",
             name,
             ingest_sec,
             agg_metrics["dbsf_hybrid"]["nDCG@10"],
             agg_metrics["rerank_pure"]["nDCG@10"],
+            rerank_status_counts,
         )
-        return {
+        result: dict[str, Any] = {
             "system": "loom-rag (Qdrant v1.21.0)",
+            "embedding_cache_fingerprint": emb_fingerprint,
+            "embedding_cache_hit": cache_hit,
             "num_docs": len(docs),
             "num_chunks": len(chunks),
             "num_queries": len(queries),
@@ -628,9 +1258,12 @@ async def eval_loom_rag(
             "hybrid_latency_ms": {"p50": pct(lat_h, 0.5), "p95": pct(lat_h, 0.95), "p99": pct(lat_h, 0.99)},
             "rerank_latency_ms": {"p50": pct(lat_r, 0.5), "p95": pct(lat_r, 0.95), "p99": pct(lat_r, 0.99)},
             "rerank_truncation_rate": round(trunc_total / max(1, cand_total), 4),
-            "rerank_450ms_timeouts": budget_timeouts,
+            "rerank_status_counts": rerank_status_counts,
             "metrics": agg_metrics,
         }
+        if budget_test:
+            result["budget_rerank_status_counts"] = budget_status_counts
+        return result
     finally:
         await store.close()
         await raw_client.close()
@@ -1059,6 +1692,12 @@ def main() -> None:
     parser.add_argument("--rf-auth", default="/content/ragflow_auth.json")
     parser.add_argument("--fg-auth", default="/content/fastgpt_auth.json")
     parser.add_argument("--rf-multihop-ds", default="")
+    parser.add_argument("--embed-model", default="BAAI/bge-m3")
+    parser.add_argument("--embed-dimensions", type=int, default=1024)
+    parser.add_argument("--query-instruction", default="")
+    parser.add_argument("--no-normalize-embeddings", action="store_true")
+    parser.add_argument("--rerank-max-pair-tokens", type=int, default=DEFAULT_RERANK_MAX_PAIR_TOKENS)
+    parser.add_argument("--rerank-max-query-tokens", type=int, default=DEFAULT_RERANK_MAX_QUERY_TOKENS)
     parser.add_argument("--skip-existing", action="store_true")
     args = parser.parse_args()
 
@@ -1069,6 +1708,12 @@ def main() -> None:
         cache_dir=Path(args.cache_dir),
         loom_root=Path(args.loom_root),
         mongo_uri=args.mongo_uri,
+        embed_model=args.embed_model,
+        embed_dimensions=args.embed_dimensions,
+        query_instruction=args.query_instruction,
+        normalize_embeddings=not args.no_normalize_embeddings,
+        rerank_max_pair_tokens=args.rerank_max_pair_tokens,
+        rerank_max_query_tokens=args.rerank_max_query_tokens,
     )
     ctx.results_dir.mkdir(parents=True, exist_ok=True)
     ctx.cache_dir.mkdir(parents=True, exist_ok=True)
@@ -1079,8 +1724,8 @@ def main() -> None:
     os.environ["QDRANT_URL"] = ctx.qdrant_url
     os.environ["QDRANT_PREFER_GRPC"] = "false"
     os.environ["MODEL_GATEWAY_BASE_URL"] = ctx.gpu_url
-    os.environ["MODEL_EMBEDDING_NAME"] = "BAAI/bge-m3"
-    os.environ["MODEL_EMBEDDING_DIMENSIONS"] = "1024"
+    os.environ["MODEL_EMBEDDING_NAME"] = ctx.embed_model
+    os.environ["MODEL_EMBEDDING_DIMENSIONS"] = str(ctx.embed_dimensions)
     os.environ["MODEL_RERANKER_NAME"] = "BAAI/bge-reranker-v2-m3"
 
     systems = {s.strip().lower() for s in args.systems.split(",") if s.strip()}
